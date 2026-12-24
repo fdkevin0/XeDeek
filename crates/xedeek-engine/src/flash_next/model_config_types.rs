@@ -91,7 +91,7 @@ pub struct FlashNextLoadOptions {
     pub prefill_chunk_m: usize,
     /// Reserved PCIe staging capacity in experts (default `MAX_PCIE_MISSES`).
     pub pcie_miss_cap: usize,
-    /// Extra VRAM headroom subtracted from the effective budget cap (e.g. for DFlash2 drafter).
+    /// Extra VRAM headroom subtracted from the effective budget cap (e.g. for embedded MTP drafter).
     pub vram_extra_reserve_bytes: u64,
     /// Optional L2 NVMe SSD persistent prefix cache directory (`None` disables L2 NVMe).
     pub kv_cache_dir: Option<PathBuf>,

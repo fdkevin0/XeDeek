@@ -1,81 +1,19 @@
-//! `M=1..8` speculative target verification (`verify_batch_topk64`),
-//! 1-launch GDN + QSA/PLE/KV rollback (`commit_verify`), and chunked prompt aux capture.
+//! `M=1..8` speculative target verification (`verify_batch_topk64`, `verify_batch_argmax`),
+//! 1-launch GDN + QSA/PLE/KV rollback (`commit_verify`), and shifted MTP prompt prefill.
 
 use super::mtp_runner::Qwen4MtpRunner;
 use super::verify_ws::{
     supports_fused_verify_m1_4, GdnVerifyMode, VerifyWorkspace, GPU_VERIFY_TOPK,
 };
-use crate::dflash2::runner::DFlash2Runner;
 use crate::flash_next::decode::{
     attn_hc_fuse_params, run_gdn_layer_contiguous, run_hc_input_norm, run_layer_attn_norm,
     run_layer_post_attn, run_ple_at_layer_slot, run_target_qsa, GdnRecurrentMode,
 };
-use crate::flash_next::loader::experts::apply_prompt_hot_fill;
 use crate::flash_next::model_types::{LayerDeviceWeights, LoadedModel, TokenMixerDeviceWeights};
 use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M};
 use crate::flash_next::runtime_ops::stage_token_embeddings;
 use crate::flash_next::runtime_ple_lm::{begin_ple_prefetch_slot, stage_ple_host_slot};
 use crate::EngineError;
-
-/// Prefills `prompt_ids` in `M <= 8` chunks while capturing 5-layer aux hidden states into `dflash2`.
-/// For prompts `> 128` tokens, fast-prefills the prefix via `prefill_tokens` and captures aux over the final 64 tokens.
-pub fn prefill_prompt_with_aux(
-    model: &mut LoadedModel,
-    vws: &mut VerifyWorkspace,
-    dflash2: &mut DFlash2Runner,
-    prompt_ids: &[i32],
-    pos_start: usize,
-) -> Result<i32, EngineError> {
-    if prompt_ids.is_empty() {
-        return Err(EngineError::Runtime(
-            "prefill_prompt_with_aux requires non-empty prompt".into(),
-        ));
-    }
-    let aux_ids = dflash2.aux_layer_ids();
-    vws.ensure_allocated(model, &aux_ids)?;
-    let (mut off, mut first_tok) = (0usize, 0i32);
-    let prefix_len = prompt_ids.len() - crate::spec_driver::prefill_tail_len(prompt_ids.len());
-    if prefix_len > 0 {
-        crate::flash_next::prefill::prefill_tokens(
-            model,
-            &prompt_ids[..prefix_len],
-            pos_start,
-            false,
-            false,
-        )?;
-        off = prefix_len;
-    }
-    let (mut topk_vals, mut topk_ids) = (
-        vec![0.0f32; MAX_VERIFY_M * GPU_VERIFY_TOPK],
-        vec![0i32; MAX_VERIFY_M * GPU_VERIFY_TOPK],
-    );
-    while off < prompt_ids.len() {
-        let take = (prompt_ids.len() - off).min(MAX_VERIFY_M);
-        let is_last = off + take == prompt_ids.len();
-        run_batch_verify_core(
-            model,
-            vws,
-            &prompt_ids[off..off + take],
-            pos_start + off,
-            false,
-            if is_last {
-                VerifyOutput::TopK(&mut topk_vals, &mut topk_ids)
-            } else {
-                VerifyOutput::AuxOnly
-            },
-        )?;
-        let list = model.runtime.compute()?;
-        let aux = vws.d_aux_hidden_ref()?;
-        dflash2.append_context_aux(&model.catalog, list, aux, take, pos_start + off)?;
-        list.synchronize()?;
-        if is_last {
-            first_tok = topk_ids[(take - 1) * GPU_VERIFY_TOPK];
-        }
-        off += take;
-    }
-    apply_prompt_hot_fill(model, false, pos_start + prompt_ids.len())?;
-    Ok(first_tok)
-}
 
 /// Prefills `prompt_ids` while feeding shifted `(tok[i+1], target_hc_hidden[i])` pairs into
 /// [`Qwen4MtpRunner`]'s 1-layer QSA KV cache and saving `target_hc_hidden[last]` for the first draft.
@@ -111,7 +49,7 @@ pub(crate) fn prefill_prompt_with_mtp(
     )
 }
 
-/// Runs batched `M=1..8` Target verification with state snapshot, aux capture, and GPU Top-64 logits.
+/// Runs batched `M=1..8` Target verification with state snapshot and GPU Top-64 logits.
 pub fn verify_batch_topk64(
     model: &mut LoadedModel,
     vws: &mut VerifyWorkspace,
@@ -136,7 +74,6 @@ pub fn verify_batch_topk64(
         vws,
         toks,
         pos_start,
-        true,
         VerifyOutput::TopK(out_topk_vals, out_topk_ids),
     )
 }
@@ -165,7 +102,6 @@ pub fn verify_batch_argmax(
         vws,
         toks,
         pos_start,
-        true,
         VerifyOutput::Argmax(out_argmax_ids),
     )
 }
@@ -181,7 +117,6 @@ pub fn commit_verify(
 }
 
 enum VerifyOutput<'a> {
-    AuxOnly,
     TopK(&'a mut [f32], &'a mut [i32]),
     Argmax(&'a mut [i32]),
 }
@@ -191,43 +126,28 @@ fn run_batch_verify_core(
     vws: &mut VerifyWorkspace,
     toks: &[i32],
     pos_start: usize,
-    record_replay: bool,
     mut output: VerifyOutput<'_>,
 ) -> Result<(), EngineError> {
     // Keep a single rollback boundary. Wider GEMMs round differently from decode.
-    let width = if record_replay {
-        vws.snapshot(model, toks, pos_start)?;
-        MAX_FUSED_VERIFY_M
-    } else {
-        MAX_VERIFY_M
-    };
-    let vram_prefix = vws.prepare_kv_backing(model, pos_start, toks.len(), record_replay)?;
+    vws.snapshot(model, toks, pos_start)?;
+    let width = MAX_FUSED_VERIFY_M;
+    let vram_prefix = vws.prepare_kv_backing(model, pos_start, toks.len(), true)?;
     model.ensure_mrope_pos(pos_start + toks.len())?;
     let mut clamped = [0; MAX_VERIFY_M];
     let vmax = model.config.vocab_size.saturating_sub(1) as i32;
     for (dst, &tok) in clamped.iter_mut().zip(toks) {
         *dst = tok.clamp(0, vmax);
     }
-    let capture_aux = !matches!(output, VerifyOutput::Argmax(_));
     for (i, rows) in clamped[..toks.len()].chunks(width).enumerate() {
         let row = i * width;
         let pos = pos_start + row;
-        let replay_row = record_replay.then_some(row);
         model
             .step_tracker
             .record_gpu_pass(&model.step_bytes, pos + rows.len() - 1);
         stage_token_embeddings(model, rows, pos)?;
-        run_verify_layers(
-            model,
-            vws,
-            rows,
-            pos,
-            capture_aux,
-            replay_row,
-            vram_prefix.saturating_sub(row),
-        )?;
+        run_verify_layers(model, vws, rows, pos, row, vram_prefix.saturating_sub(row))?;
         model.advance_tok_hist_slot(0, rows);
-        finish_verify_rows(model, vws, rows.len(), replay_row, &mut output)?;
+        finish_verify_rows(model, vws, rows.len(), row, &mut output)?;
     }
     Ok(())
 }
@@ -236,22 +156,9 @@ fn finish_verify_rows(
     model: &mut LoadedModel,
     vws: &mut VerifyWorkspace,
     m: usize,
-    replay_row: Option<usize>,
+    row: usize,
     output: &mut VerifyOutput<'_>,
 ) -> Result<(), EngineError> {
-    let row = replay_row.unwrap_or(0);
-    let compute_logits = !matches!(output, VerifyOutput::AuxOnly);
-    let capture_aux = !matches!(output, VerifyOutput::Argmax(_));
-    let final_aux_slot = if capture_aux {
-        vws.aux_slot_for_final_mixer()
-    } else {
-        None
-    };
-    if !compute_logits && final_aux_slot.is_none() {
-        model.runtime.compute()?.synchronize()?;
-        return Ok(());
-    }
-
     let t_lm = std::time::Instant::now();
     let final_dhc = model.final_dhc;
     run_hc_input_norm(
@@ -262,30 +169,18 @@ fn finish_verify_rows(
         model.final_norm,
         m,
         false,
-        compute_logits,
+        true,
     )?;
-    if let Some(slot) = final_aux_slot {
-        let mixed_addr = if final_dhc.active {
-            model.ws.norm.addr
-        } else {
-            model.ws.x_in.addr
-        };
-        vws.capture_aux_from_mixed_input(model, slot, mixed_addr, m as i32, row)?;
-    }
     match output {
-        VerifyOutput::AuxOnly => {
-            model.runtime.compute()?.synchronize()?;
-            Ok(())
-        }
         VerifyOutput::Argmax(ids) => {
-            vws.compute_lm_head_argmax(model, m, replay_row.is_some(), t_lm, &mut ids[row..])
+            vws.compute_lm_head_argmax(model, m, true, t_lm, &mut ids[row..])
         }
         VerifyOutput::TopK(vals, ids) => {
             let start = row * GPU_VERIFY_TOPK;
             vws.compute_lm_head_topk64(
                 model,
                 m,
-                replay_row.is_some(),
+                true,
                 t_lm,
                 Some(&mut vals[start..]),
                 Some(&mut ids[start..]),
@@ -300,11 +195,10 @@ fn run_verify_layers(
     vws: &mut VerifyWorkspace,
     clamped: &[i32],
     pos_start: usize,
-    capture_aux: bool,
-    replay_row: Option<usize>,
+    replay_row: usize,
     vram_prefix_m: usize,
 ) -> Result<(), EngineError> {
-    let (m, m_i32) = (clamped.len(), clamped.len() as i32);
+    let m = clamped.len();
     if model.ple.is_real() {
         begin_ple_prefetch_slot(model, 0, clamped, pos_start)?;
     }
@@ -314,23 +208,6 @@ fn run_verify_layers(
     for (l, dl) in layers.iter().enumerate() {
         run_ple_at_layer_slot(model, 0, dl, l, clamped, pos_start, ple_overlap)?;
         run_layer_attn_norm(model, dl, m)?;
-        // Capture previous layer's HC-4 logical output right after this layer's `hc_input_mix`.
-        if capture_aux {
-            if let Some(slot) = vws.aux_slot_for_layer_input(l) {
-                let mixed_addr = if dl.attn_hc.is_dhc_active() {
-                    model.ws.norm.addr
-                } else {
-                    model.ws.x_in.addr
-                };
-                vws.capture_aux_from_mixed_input(
-                    model,
-                    slot,
-                    mixed_addr,
-                    m_i32,
-                    replay_row.unwrap_or(0),
-                )?;
-            }
-        }
         let fuse_hc = attn_hc_fuse_params(model, dl, supports_fused_verify_m1_4(m));
         run_pre_moe_attn_or_gdn(
             model,
@@ -343,7 +220,7 @@ fn run_verify_layers(
             fuse_hc,
         )?;
         run_layer_post_attn(model, dl, m, fuse_hc.0)?;
-        vws.run_moe_verify_batch(model, l, m, replay_row)?;
+        vws.run_moe_verify_batch(model, l, m, Some(replay_row))?;
         if l == 0 && ple_overlap {
             stage_ple_host_slot(model, 0, clamped, pos_start)?;
         }
@@ -361,23 +238,19 @@ fn run_pre_moe_attn_or_gdn(
     dl: &LayerDeviceWeights,
     m: usize,
     pos_start: usize,
-    replay_row: Option<usize>,
+    replay_row: usize,
     vram_prefix_m: usize,
     fuse_hc: (bool, u64, i32),
 ) -> Result<(), EngineError> {
     let m_i32 = m as i32;
     match &dl.mixer {
         TokenMixerDeviceWeights::Gdn(gdn) => {
-            let gdn_mode = if replay_row.is_some() {
-                vws.gdn_verify_mode()
-            } else {
-                GdnVerifyMode::Standard
-            };
+            let gdn_mode = vws.gdn_verify_mode();
             let gl = gdn.gdn_idx;
             if gdn_mode != GdnVerifyMode::PingPongM2 {
                 vws.wait_gdn_snapshot_for_layer(model, gl)?;
             }
-            let replay = replay_row.filter(|_| gdn_mode != GdnVerifyMode::PingPongM2);
+            let replay = (gdn_mode != GdnVerifyMode::PingPongM2).then_some(replay_row);
             let rec_mode = match gdn_mode {
                 GdnVerifyMode::PingPongM2 => {
                     let (s_cur, s_spec) = model.gdn_rec_pingpong_addrs(gl)?;
@@ -386,9 +259,6 @@ fn run_pre_moe_attn_or_gdn(
                 GdnVerifyMode::PingPongBatched => {
                     let (s_cur, s_spec) = model.gdn_rec_pingpong_addrs(gl)?;
                     GdnRecurrentMode::PingPongBatched(s_cur, s_spec)
-                }
-                GdnVerifyMode::Standard if m > 1 && replay_row.is_none() => {
-                    GdnRecurrentMode::Chunked
                 }
                 GdnVerifyMode::Standard => GdnRecurrentMode::Standard,
             };
@@ -410,8 +280,13 @@ fn run_pre_moe_attn_or_gdn(
             )
         }
         TokenMixerDeviceWeights::Qsa(qsa) => {
-            let replay_idx_qk =
-                vws.qsa_idx_qk_replay_dst(model, qsa.qsa_idx, qsa.has_indexer(), replay_row, m)?;
+            let replay_idx_qk = vws.qsa_idx_qk_replay_dst(
+                model,
+                qsa.qsa_idx,
+                qsa.has_indexer(),
+                Some(replay_row),
+                m,
+            )?;
             run_target_qsa(
                 model,
                 qsa,
@@ -453,7 +328,7 @@ mod tests {
         let mut model = load_verify_model(16_384)?;
         let pos = sparse_budget_for(&model) - 1;
         let mut ws = VerifyWorkspace::new();
-        ws.ensure_allocated(&mut model, &[])?;
+        ws.ensure_allocated(&mut model)?;
         let prompt = [100, 101, 102, 103, 104, 105, 106, 107].repeat(pos.div_ceil(8));
         let (tok, _) = prefill_tokens(&mut model, &prompt[..pos], 0, true, false)?;
         let (next, first) = forward_single_token(
@@ -520,7 +395,7 @@ mod tests {
     fn verify_across_kv_migration_matches_decode() -> Result<(), EngineError> {
         let mut model = load_verify_model(32768)?;
         let mut ws = VerifyWorkspace::new();
-        ws.ensure_allocated(&mut model, &[])?;
+        ws.ensure_allocated(&mut model)?;
         let pos = model.qsa_vram_cap_tokens - 1;
         assert!(pos > sparse_budget_for(&model));
         let prompt = [100, 101, 102, 103, 104, 105, 106, 107].repeat(pos.div_ceil(8));
@@ -567,7 +442,7 @@ mod tests {
     fn verify_matches_decode_and_only_counts_accepted_routes() -> Result<(), EngineError> {
         let mut model = load_verify_model(4096)?;
         let mut ws = VerifyWorkspace::new();
-        ws.ensure_allocated(&mut model, &[])?;
+        ws.ensure_allocated(&mut model)?;
         let prompt = [100, 101, 102, 103, 104, 105, 106, 107];
         let (tok, _) = prefill_tokens(&mut model, &prompt, 0, true, false)?;
         let pos = prompt.len();
@@ -613,7 +488,7 @@ mod tests {
     fn wide_verify_gdn_state_matches_replay() -> Result<(), EngineError> {
         let mut model = load_verify_model(4096)?;
         let mut ws = VerifyWorkspace::new();
-        ws.ensure_allocated(&mut model, &[])?;
+        ws.ensure_allocated(&mut model)?;
         let prompt = [100, 101, 102, 103, 104, 105, 106, 107];
         prefill_tokens(&mut model, &prompt, 0, false, false)?;
         let tokens = [119, 120, 98, 102, 511, 72, 88, 109];
@@ -646,23 +521,18 @@ mod tests {
 
     #[test]
     #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
-    fn wide_verify_preserves_aux_logits_and_partial_commit() -> Result<(), EngineError> {
+    fn wide_verify_preserves_logits_and_partial_commit() -> Result<(), EngineError> {
         let mut model = load_verify_model(4096)?;
         let mut ws = VerifyWorkspace::new();
-        let layers = [1, 9, 17, 25, 39];
-        ws.ensure_allocated(&mut model, &layers)?;
+        ws.ensure_allocated(&mut model)?;
         let prompt = [100, 101, 102, 103, 104, 105, 106, 107];
         let pos = prompt.len();
         let toks = [119, 120, 98, 102, 511, 72, 88, 109];
-        let n = toks.len() * layers.len() * model.config.hidden_size as usize * 2;
-        let mut stage = xedeek_l0::PinnedHostBuffer::alloc_aligned(model.runtime.context(), n)?;
         let (mut vals, mut ids) = ([0.0; 8 * GPU_VERIFY_TOPK], [0; 8 * GPU_VERIFY_TOPK]);
 
         prefill_tokens(&mut model, &prompt, 0, false, false)?;
         let routed = model.residency.stats(0)?.total_routed;
         verify_batch_topk64(&mut model, &mut ws, &toks, pos, &mut vals, &mut ids)?;
-        assert!(ws.copy_aux_hidden_d2h(&mut model, &mut stage, n)?);
-        let aux = stage.as_bytes()[..n].to_vec();
         commit_verify(&mut model, &mut ws, 5)?;
         assert_eq!(model.kv_alloc.allocated_tokens(), pos + 5);
         assert_eq!(model.tok_hist, [102, 511]);
@@ -689,14 +559,6 @@ mod tests {
             &mut expected,
             &mut expected_ids,
         )?;
-        assert!(ws.copy_aux_hidden_d2h(&mut model, &mut stage, n / 2)?);
-        assert_eq!(
-            aux[..n / 2]
-                .iter()
-                .zip(stage.as_bytes())
-                .position(|(x, y)| x != y),
-            None
-        );
         commit_verify(&mut model, &mut ws, 4)?;
         verify_batch_topk64(
             &mut model,
@@ -706,14 +568,6 @@ mod tests {
             &mut expected[4 * GPU_VERIFY_TOPK..],
             &mut expected_ids[4 * GPU_VERIFY_TOPK..],
         )?;
-        assert!(ws.copy_aux_hidden_d2h(&mut model, &mut stage, n / 2)?);
-        assert_eq!(
-            aux[n / 2..]
-                .iter()
-                .zip(stage.as_bytes())
-                .position(|(x, y)| x != y),
-            None
-        );
         assert_eq!(ids, expected_ids);
         assert_eq!(vals.map(f32::to_bits), expected.map(f32::to_bits));
         commit_verify(&mut model, &mut ws, 1)?;

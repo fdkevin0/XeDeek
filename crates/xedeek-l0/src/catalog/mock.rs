@@ -651,8 +651,7 @@ fn align_up_u64(addr: u64, align: u64) -> L0Result<u64> {
     })
 }
 
-/// Synthesize the non-hot ESIMD kernels in [`crate::KernelUnit::LoopOps`] used by `LoopKernels`
-/// and `dspark_ops`.
+/// Synthesize the non-hot ESIMD kernels in [`crate::KernelUnit::LoopOps`] used by `LoopKernels`.
 pub(crate) fn loop_ops_mock_kernels() -> Vec<Kernel> {
     const NAMES: &[&str] = &[
         "_ZTS_mock_launch_inkling_depth_norm_integral_constantIbLb0EEE",
@@ -677,19 +676,6 @@ pub(crate) fn loop_ops_mock_kernels() -> Vec<Kernel> {
         "_ZTS_mock_launch_inkling_f16_softcap_argmax_nd_itemILi1EEEE_",
         "_ZTS_mock_launch_inkling_f16_softcap_argmax_nd_itemILi1EEEE0_",
         "_ZTS_mock_launch_inkling_sconv_res_batched",
-        "_ZTS_mock_launch_inkling_dspark_mix",
-        "_ZTS_mock_launch_inkling_dspark_store_ctx_kv",
-        "_ZTS_mock_launch_inkling_dspark_init_block",
-        "_ZTS_mock_launch_inkling_dspark_block_qk_rope",
-        "_ZTS_mock_launch_inkling_dspark_attn",
-        "_ZTS_mock_launch_inkling_dspark_swiglu",
-        "_ZTS_mock_launch_inkling_dspark_markov_pre",
-        "_ZTS_mock_launch_inkling_dspark_topk256_f16",
-        "_ZTS_mock_launch_inkling_dspark_markov_step_nd_itemILi1EEEE_",
-        "_ZTS_mock_launch_inkling_dspark_markov_step_nd_itemILi1EEEE0_",
-        "_ZTS_mock_launch_inkling_dspark_markov_step_nd_itemILi1EEEE1_",
-        "_ZTS_mock_launch_inkling_dspark_markov_rerank_argmax_nd_itemILi1EEEE_",
-        "_ZTS_mock_launch_inkling_dspark_markov_rerank_argmax_nd_itemILi1EEEE0_",
     ];
     NAMES.iter().copied().map(Kernel::synthetic_esimd).collect()
 }

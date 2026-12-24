@@ -11,14 +11,13 @@ use xedeek_core::quant::nvfp4::quantize_pack_nvfp4_g16;
 use xedeek_core::quant::w4a16::dequantize_unpack_w4a16_g128;
 use xedeek_core::{ModelFamily, TensorDType};
 use xedeek_hf::{
-    compute_hf_dir_fingerprint, concat_packed_linears, dequantize_ple_q8_row, dir_has_dspark_mtp,
-    dir_has_embedded_mtp, dir_has_vision_weights, has_available_draft, inspect_hf_dir,
-    inspect_hf_draft_dir, load_deinterleaved_q_gate, load_dspark_mtp_weights, load_dynamic_hc,
-    load_fused_gate_up, load_fused_qkv, load_inkling_experts_layer, load_inkling_f32, load_linear,
-    load_moe_experts_layer, load_norm_f32, load_ple_meta, load_tensor_f16_bytes, pack_f32_linear,
-    pack_ple_ram_table, resolve_tokenizer_path, HfDraftFamily, HfPleDtype, HfPleMeta,
-    HfPleShardSpan, MoeQuantMode, PackedExpertBank, PleRamQuant, SafetensorsLoader,
-    EXPECTED_MTP_TENSORS, MTP_TENSORS_FILENAME,
+    compute_hf_dir_fingerprint, dequantize_ple_q8_row, dir_has_embedded_mtp,
+    dir_has_vision_weights, has_available_draft, inspect_hf_dir, inspect_hf_draft_dir,
+    load_deinterleaved_q_gate, load_dynamic_hc, load_fused_gate_up, load_fused_qkv,
+    load_inkling_experts_layer, load_inkling_f32, load_linear, load_moe_experts_layer,
+    load_norm_f32, load_ple_meta, load_tensor_f16_bytes, pack_ple_ram_table,
+    resolve_tokenizer_path, HfDraftFamily, HfPleDtype, HfPleMeta, HfPleShardSpan, MoeQuantMode,
+    PackedExpertBank, PleRamQuant, SafetensorsLoader, EXPECTED_MTP_TENSORS,
 };
 
 fn write_hf_dir(cfg: Option<&str>, entries: &[StEntry]) -> TempDir {
@@ -166,43 +165,6 @@ fn ar_batch(specs: &[(&str, usize, usize, u32, f32)]) -> Vec<StEntry> {
     out
 }
 
-fn build_dspark_entries() -> Vec<StEntry> {
-    let mut entries = vec![
-        bf16_fill("fuse_weight", &[4, 4], 0.25),
-        bf16_fill("mask_embed", &[256], 0.1),
-        bf16_fill("norm.weight", &[256], 1.0),
-        bf16_fill("markov_head.dflare_norm.weight", &[256], 1.0),
-        bf16_fill("markov_head.hidden_out.weight", &[256, 16], 0.01),
-        bf16_fill("markov_head.hidden_out.bias", &[256], 0.0),
-        bf16_fill("markov_head.markov_w1.weight", &[64, 16], 0.02),
-        bf16_fill("markov_head.rnn_proj.weight", &[48, 2 * 16 + 2 * 256], 0.03),
-        bf16_fill("markov_head.rnn_proj.bias", &[48], 0.0),
-    ];
-    let layer_specs: &[(&str, &[usize], f32)] = &[
-        ("input_layernorm.weight", &[256], 1.0),
-        ("dflare_norm.weight", &[256], 1.0),
-        ("post_attention_layernorm.weight", &[256], 1.0),
-        ("self_attn.q_proj.weight", &[256, 256], 0.01),
-        ("self_attn.k_proj.weight", &[128, 256], 0.01),
-        ("self_attn.v_proj.weight", &[128, 256], 0.01),
-        ("self_attn.k_proj_ctx.weight", &[128, 256], 0.01),
-        ("self_attn.v_proj_ctx.weight", &[128, 256], 0.01),
-        ("self_attn.o_proj.weight", &[256, 256], 0.01),
-        ("self_attn.q_norm.weight", &[64], 1.0),
-        ("self_attn.k_norm.weight", &[64], 1.0),
-        ("self_attn.k_norm_ctx.weight", &[64], 1.0),
-        ("mlp.gate_proj.weight", &[128, 256], 0.125),
-        ("mlp.up_proj.weight", &[128, 256], 0.5),
-        ("mlp.down_proj.weight", &[256, 128], 0.01),
-    ];
-    for l in 0..3 {
-        for &(sfx, sh, val) in layer_specs {
-            entries.push(bf16_fill(format!("layers.{l}.{sfx}"), sh, val));
-        }
-    }
-    entries
-}
-
 fn build_mtp_core_entries() -> Vec<StEntry> {
     let dummy = f32_to_bf16_bytes(&[0.5; 4]);
     EXPECTED_MTP_TENSORS
@@ -265,12 +227,8 @@ fn inspect_hf_dir_detects_qwen38_flash_next_ple_mtp_vision_and_fingerprint() {
     let m = inspect_hf_dir(dir.path()).unwrap();
     assert_eq!(m.family, ModelFamily::FlashNextMoe);
     assert_eq!((m.config.hidden_size, m.config.num_hidden_layers), (256, 4));
-    assert!(m.has_vision && !m.has_dspark_mtp);
-    assert!(
-        dir_has_vision_weights(dir.path())
-            && !dir_has_dspark_mtp(dir.path())
-            && !dir_has_embedded_mtp(dir.path())
-    );
+    assert!(m.has_vision);
+    assert!(dir_has_vision_weights(dir.path()) && !dir_has_embedded_mtp(dir.path()));
 
     let ple = m.ple_meta.expect("real PLE detected");
     assert_eq!((ple.total_rows, ple.ple_dim, ple.shards.len()), (32, 16, 1));
@@ -295,7 +253,7 @@ fn inspect_hf_dir_detects_qwen38_flash_next_ple_mtp_vision_and_fingerprint() {
 }
 
 #[test]
-fn inspect_hf_dir_detects_inkling_dspark_and_dflash2_draft() {
+fn inspect_hf_dir_detects_inkling_and_dflash2_draft() {
     let cfg = r#"{
         "architectures": ["Inkling2LoopForConditionalGeneration"], "model_type": "inkling2_loop",
         "text_config": {
@@ -340,10 +298,6 @@ fn inspect_hf_dir_detects_inkling_dspark_and_dflash2_draft() {
             ),
         ],
     );
-    write_st(
-        &dir.path().join(MTP_TENSORS_FILENAME),
-        &build_dspark_entries(),
-    );
 
     let m = inspect_hf_dir(dir.path()).unwrap();
     let c = &m.config;
@@ -357,7 +311,6 @@ fn inspect_hf_dir_detects_inkling_dspark_and_dflash2_draft() {
         (m.gu_dtype, m.dn_dtype),
         (TensorDType::Nvfp4G16, TensorDType::Nvfp4G16)
     );
-    assert!(m.has_dspark_mtp && dir_has_dspark_mtp(dir.path()));
 
     let main_loader = SafetensorsLoader::open(dir.path()).unwrap();
     assert!(!main_loader.has("layers.0.input_layernorm.weight"));
@@ -372,21 +325,6 @@ fn inspect_hf_dir_detects_inkling_dspark_and_dflash2_draft() {
         &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0][..]
     );
     assert_eq!(dn_bank.global_scales(), &[0.25, 0.5, 0.75, 1.0][..]);
-
-    let ds = load_dspark_mtp_weights(dir.path(), &m.config).unwrap();
-    assert_eq!((ds.layers.len(), ds.rank, ds.fuse_alpha.len()), (3, 16, 16));
-    assert_eq!(
-        (ds.markov_w1_f16.len(), ds.rnn_w_sp_f16.len()),
-        (64 * 16 * 2, 48 * 32 * 2)
-    );
-    // Regression guard: `launch_inkling_dspark_swiglu` requires contiguous `[gate; up]` rows.
-    let exp_gu = concat_packed_linears(&[
-        pack_f32_linear(&vec![0.125; 128 * 256], 128, 256, TensorDType::W4A16G128).unwrap(),
-        pack_f32_linear(&vec![0.5; 128 * 256], 128, 256, TensorDType::W4A16G128).unwrap(),
-    ])
-    .unwrap();
-    assert_eq!(ds.layers[0].gate_up.qweight_bytes(), exp_gu.qweight_bytes());
-    assert_eq!(ds.layers[0].gate_up.scale_bytes(), exp_gu.scale_bytes());
 
     let draft_cfg = r#"{
         "architectures": ["DFlashDraftModel"], "model_type": "dflash_qwen3",
@@ -770,11 +708,8 @@ fn has_available_draft_and_resolve_tokenizer_path_cover_all_tiers() {
     ));
 
     write_st(
-        &dir.path().join(MTP_TENSORS_FILENAME),
-        &[
-            f32_fill("markov_head.markov_w1.weight", &[4], 0.0),
-            f32_fill("fuse_weight", &[4], 0.0),
-        ],
+        &dir.path().join("model.safetensors"),
+        &[f32_fill("mtp_layers.0.gate.weight", &[4], 0.0)],
     );
     assert!(has_available_draft(dir.path(), None));
     assert_eq!(resolve_tokenizer_path(dir.path(), None), None);

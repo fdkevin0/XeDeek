@@ -859,56 +859,6 @@ fields = [
 ]
 
 [[structs]]
-name = "DsparkTopk256F16Params"
-doc = "32-byte by-value parameter block for `launch_inkling_dspark_topk256_f16`."
-by_value = true
-fields = [
-  { name = "base_logits_f16", ty = "const_ptr", doc = "Input FP16 base logits `[num_drafts, vocab_stride]`." },
-  { name = "cand_val", ty = "f32_ptr", doc = "Output FP32 striped candidate values `[num_drafts, 256]`." },
-  { name = "cand_tok", ty = "i32_ptr", doc = "Output INT32 striped candidate token IDs `[num_drafts, 256]`." },
-  { name = "vocab_stride", ty = "i32", doc = "Row stride of `base_logits_f16`." },
-  { name = "argmax_vocab", ty = "i32", doc = "Active vocabulary span to scan." },
-]
-
-[[structs]]
-name = "DsparkInitBlockParams"
-doc = "48-byte by-value parameter block for `launch_inkling_dspark_init_block`."
-by_value = true
-fields = [
-  { name = "h_embed_tokens", ty = "const_ptr", doc = "Token embedding table `[vocab, hidden]` FP16." },
-  { name = "embed_norm", ty = "const_f32_ptr", doc = "FP32 embedding RMSNorm weights `[hidden]`." },
-  { name = "mask_embed", ty = "const_ptr", doc = "FP16 mask embedding vector `[hidden]`." },
-  { name = "block_x", ty = "ptr", doc = "Output FP16 block activations `[block_size, hidden]`." },
-  { name = "anchor_tok", ty = "i32", doc = "Anchor token ID for row 0." },
-  { name = "hidden", ty = "i32", doc = "Hidden dimension." },
-  { name = "eps", ty = "f32", doc = "RMSNorm epsilon." },
-  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
-]
-
-[[structs]]
-name = "DsparkAttnParams"
-doc = "80-byte by-value parameter block for `launch_inkling_dspark_attn`."
-by_value = true
-fields = [
-  { name = "qkv", ty = "const_ptr", doc = "Block FP16 QKV tensor `[block_size, qkv_stride]`." },
-  { name = "k_cache", ty = "const_ptr", doc = "Context ring FP16 K cache `[cap, n_kv, head_dim]`." },
-  { name = "v_cache", ty = "const_ptr", doc = "Context ring FP16 V cache `[cap, n_kv, head_dim]`." },
-  { name = "attn_out", ty = "ptr", doc = "Output FP16 attention tensor `[block_size, q_dim]`." },
-  { name = "block_size", ty = "i32", doc = "Block token count." },
-  { name = "n_heads", ty = "i32", doc = "Number of query heads." },
-  { name = "n_kv", ty = "i32", doc = "Number of KV heads." },
-  { name = "gqa_ratio", ty = "i32", doc = "`n_heads / n_kv`." },
-  { name = "head_dim", ty = "i32", doc = "Per-head dimension." },
-  { name = "q_dim", ty = "i32", doc = "`n_heads * head_dim`." },
-  { name = "kv_dim", ty = "i32", doc = "`n_kv * head_dim`." },
-  { name = "qkv_stride", ty = "i32", doc = "`q_dim + 2 * kv_dim`." },
-  { name = "cap", ty = "i32", doc = "Context ring capacity." },
-  { name = "max_win", ty = "i32", doc = "Maximum context attention window." },
-  { name = "pos_start", ty = "i32", doc = "Starting context token position." },
-  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
-]
-
-[[structs]]
 name = "MoeRouter512PrefillParams"
 doc = "104-byte by-value parameter block for `launch_moe_router_512_topk_prefill` Stage 2."
 by_value = true

@@ -19,8 +19,6 @@ pub enum SpecStrategy {
     DFlash2,
     /// External 1-layer EAGLE-3 autoregressive draft head.
     Eagle3,
-    /// Built-in 3-layer DSpark MTP + Markov rerank drafter for looped-depth MoE.
-    DSpark,
 }
 
 impl SpecStrategy {
@@ -31,7 +29,6 @@ impl SpecStrategy {
             Self::EmbeddedMtp => "embedded_mtp",
             Self::DFlash2 => "dflash2",
             Self::Eagle3 => "eagle3",
-            Self::DSpark => "dspark",
         }
     }
 }
@@ -257,7 +254,6 @@ fn estimate_strategy_round(
 ) -> (f64, f64, &'static str) {
     let k = input.draft_k.clamp(1, 7) as f64;
     let is_moe = input.family.is_moe();
-    let is_looped = matches!(input.family, ModelFamily::InklingLoopedMoe);
     match input.strategy {
         SpecStrategy::EmbeddedMtp => {
             // Embedded MTP shares hot-expert VRAM (zero eviction) and drafts 1..3 lightweight layers.
@@ -308,20 +304,6 @@ fn estimate_strategy_round(
                 expected,
                 draft_ms + target_step_ms * 1.12,
                 "EAGLE-3 draft overhead exceeds single-token target latency",
-            )
-        }
-        SpecStrategy::DSpark => {
-            // 3-layer DSpark + Markov top-256 rerank on looped-depth MoE scales verify linearly.
-            let draft_ms = 15.0 + 0.5 * k.min(3.0);
-            let verify_mult = if is_looped {
-                1.0 + 0.45 * k.min(3.0)
-            } else {
-                1.35
-            };
-            (
-                1.75,
-                draft_ms + target_step_ms * verify_mult,
-                "DSpark draft + looped verify overhead regresses decode speed (< 1.0x)",
             )
         }
     }

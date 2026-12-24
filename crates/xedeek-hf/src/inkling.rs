@@ -1,18 +1,13 @@
-//! Inkling-2-Mini & DSpark MTP weight loaders (MXFP8, NVFP4, BF16).
+//! Inkling-2-Mini weight loaders (MXFP8, NVFP4, BF16).
 
-use std::path::Path;
-
-use bytemuck::cast_slice;
 use xedeek_core::quant::nvfp4::{
     interleave_nvfp4_gate_up, repack_row_major_nvfp4_g16, Nvfp4G16Spec,
 };
-use xedeek_core::{ModelConfig, TensorDType};
+use xedeek_core::TensorDType;
 
 use crate::load::{
-    assemble_expert_bank_nvfp4, assemble_expert_bank_w4_or_w3, concat_packed_linears,
-    extract_pruned_lm_head_for_key, f32_slice_to_f16_bits, load_fused_qkv, load_linear,
-    load_linear_with_fallback, load_moe_experts_layer, load_tensor_f16_bytes, par_collect_experts,
-    PackedExpertBank, PackedLinear,
+    assemble_expert_bank_nvfp4, assemble_expert_bank_w4_or_w3, load_linear_with_fallback,
+    load_moe_experts_layer, par_collect_experts, PackedExpertBank, PackedLinear,
 };
 use crate::prequant::MoeQuantMode;
 use crate::quant_ext::{
@@ -20,68 +15,8 @@ use crate::quant_ext::{
     interleave_gate_up, quantize_pack_w4a16_g128, quantize_pack_w4a16_g128_mxfp8,
     quantize_pack_w4a16_g128_mxfp8_w13,
 };
-use crate::safetensors::{SafetensorsLoader, MTP_TENSORS_FILENAME};
+use crate::safetensors::SafetensorsLoader;
 use crate::HfError;
-
-/// One packed layer of Inkling-2-Mini's 3-layer DSpark MTP drafter.
-#[derive(Debug, Clone)]
-pub struct DsparkLayerPacked {
-    /// Input RMSNorm FP32 `[H]`.
-    pub attn_norm: Vec<f32>,
-    /// DFlare RMSNorm FP32 `[H]`.
-    pub dflare_norm: Vec<f32>,
-    /// Query RMSNorm FP32 `[head_dim]`.
-    pub q_norm: Vec<f32>,
-    /// Key RMSNorm FP32 `[head_dim]`.
-    pub k_norm: Vec<f32>,
-    /// Context key RMSNorm FP32 `[head_dim]`.
-    pub k_norm_ctx: Vec<f32>,
-    /// Post-attention RMSNorm FP32 `[H]`.
-    pub mlp_norm: Vec<f32>,
-    /// Fused QKV `W4A16_G128`.
-    pub qkv: PackedLinear,
-    /// Fused context KV `W4A16_G128`.
-    pub kv_ctx: PackedLinear,
-    /// Attention output projection `W4A16_G128`.
-    pub o_proj: PackedLinear,
-    /// Interleaved MLP gate+up `W4A16_G128`.
-    pub gate_up: PackedLinear,
-    /// MLP down projection `W4A16_G128`.
-    pub down: PackedLinear,
-}
-
-/// Complete typed packed weights for Inkling-2-Mini's 3-layer DSpark MTP drafter (`mtp.safetensors`).
-#[derive(Debug, Clone)]
-pub struct DsparkMtpPacked {
-    /// Validated 3-layer drafter config derived from target config + `mtp.safetensors`.
-    pub config: ModelConfig,
-    /// Markov RNN rank (`256`).
-    pub rank: usize,
-    /// Softmax-normalized fuse weights FP32 `[4, 4]`.
-    pub fuse_alpha: Vec<f32>,
-    /// Mask token embedding FP16 LE bytes `[H]`.
-    pub mask_embed_f16: Vec<u8>,
-    /// Final RMSNorm FP32 `[H]`.
-    pub final_norm: Vec<f32>,
-    /// Markov DFlare RMSNorm FP32 `[H]`.
-    pub markov_dflare_norm: Vec<f32>,
-    /// Pinned-DDR5 Markov W1 embedding table FP16 LE bytes `[V, rank]`.
-    pub markov_w1_f16: Vec<u8>,
-    /// Markov RNN `[state, prev_w1]` projection FP16 LE bytes `[3*rank, 2*rank]`.
-    pub rnn_w_sp_f16: Vec<u8>,
-    /// Markov RNN `normed_h` projection FP16 LE bytes `[3*rank, H]`.
-    pub rnn_w_h_f16: Vec<u8>,
-    /// Markov RNN `f_prev` projection FP16 LE bytes `[3*rank, H]`.
-    pub rnn_w_f_f16: Vec<u8>,
-    /// Markov RNN bias FP32 `[3*rank]`.
-    pub rnn_bias: Vec<f32>,
-    /// Markov hidden-out weight FP16 LE bytes `[H, rank]`.
-    pub hidden_out_w_f16: Vec<u8>,
-    /// Markov hidden-out bias FP32 `[H]`.
-    pub hidden_out_b: Vec<f32>,
-    /// Three DSpark transformer layers.
-    pub layers: Vec<DsparkLayerPacked>,
-}
 
 /// Loads an Inkling-2-Mini weight tensor as FP32 (transparently dequantizing MXFP8, NVFP4, or float).
 pub fn load_inkling_f32(
@@ -397,176 +332,4 @@ fn deinterleave_nvfp4_w13_rows(
             .copy_from_slice(&raw_s[(2 * r + 1) * s_row..(2 * r + 2) * s_row]);
     }
     (gw, gs, uw, us)
-}
-
-fn load_dspark_fuse_alpha(loader: &SafetensorsLoader) -> Result<Vec<f32>, HfError> {
-    let (fw_sh, fw_raw) = loader.load_f32("fuse_weight")?;
-    if fw_sh != [4, 4] {
-        return Err(HfError::InvalidShape(format!(
-            "expected DSpark fuse_weight [4, 4], got {fw_sh:?}"
-        )));
-    }
-    let mut fuse_alpha = vec![0.0f32; 16];
-    for (row_in, row_out) in fw_raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(fuse_alpha.as_chunks_mut::<4>().0.iter_mut())
-    {
-        let max_v = row_in.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut sum = 0.0f32;
-        for (dst, &v) in row_out.iter_mut().zip(row_in) {
-            *dst = (v - max_v).exp();
-            sum += *dst;
-        }
-        for v in row_out.iter_mut() {
-            *v /= sum;
-        }
-    }
-    Ok(fuse_alpha)
-}
-
-fn load_dspark_layer(
-    loader: &SafetensorsLoader,
-    layer_idx: usize,
-) -> Result<(DsparkLayerPacked, u32), HfError> {
-    let load_w4 = |pfx: String| load_linear(loader, &pfx, TensorDType::W4A16G128, (128, 128));
-    let lp = format!("layers.{layer_idx}");
-    let gate = load_w4(format!("{lp}.mlp.gate_proj"))?;
-    let inter_size = gate.rows() as u32;
-    let up = load_w4(format!("{lp}.mlp.up_proj"))?;
-    let k_ctx = load_w4(format!("{lp}.self_attn.k_proj_ctx"))?;
-    let v_ctx = load_w4(format!("{lp}.self_attn.v_proj_ctx"))?;
-    let packed = DsparkLayerPacked {
-        attn_norm: loader.load_f32(&format!("{lp}.input_layernorm.weight"))?.1,
-        dflare_norm: loader.load_f32(&format!("{lp}.dflare_norm.weight"))?.1,
-        q_norm: loader.load_f32(&format!("{lp}.self_attn.q_norm.weight"))?.1,
-        k_norm: loader.load_f32(&format!("{lp}.self_attn.k_norm.weight"))?.1,
-        k_norm_ctx: loader
-            .load_f32(&format!("{lp}.self_attn.k_norm_ctx.weight"))?
-            .1,
-        mlp_norm: loader
-            .load_f32(&format!("{lp}.post_attention_layernorm.weight"))?
-            .1,
-        qkv: load_fused_qkv(
-            loader,
-            &format!("{lp}.self_attn.q_proj"),
-            &format!("{lp}.self_attn.k_proj"),
-            &format!("{lp}.self_attn.v_proj"),
-            TensorDType::W4A16G128,
-            (128, 128),
-        )?,
-        kv_ctx: concat_packed_linears(&[k_ctx, v_ctx])?,
-        o_proj: load_w4(format!("{lp}.self_attn.o_proj"))?,
-        // `launch_inkling_dspark_swiglu` expects contiguous `[gate; up]` rows, not TILE_N=16 interleaved.
-        gate_up: concat_packed_linears(&[gate, up])?,
-        down: load_w4(format!("{lp}.mlp.down_proj"))?,
-    };
-    Ok((packed, inter_size))
-}
-
-/// Loads Inkling-2-Mini's built-in 3-layer DSpark MTP drafter directly from `mtp.safetensors`.
-pub fn load_dspark_mtp_weights(
-    path: impl AsRef<Path>,
-    target_cfg: &ModelConfig,
-) -> Result<DsparkMtpPacked, HfError> {
-    let path = path.as_ref();
-    let st_path = if path.is_dir() {
-        path.join(MTP_TENSORS_FILENAME)
-    } else {
-        path.to_path_buf()
-    };
-    let loader = SafetensorsLoader::open_single_file(&st_path)?;
-    let hidden = target_cfg.hidden_size as usize;
-
-    let fuse_alpha = load_dspark_fuse_alpha(&loader)?;
-    let (_, mask_embed_f16) = load_tensor_f16_bytes(&loader, "mask_embed")?;
-    let (_, final_norm) = loader.load_f32("norm.weight")?;
-    let (_, markov_dflare_norm) = loader.load_f32("markov_head.dflare_norm.weight")?;
-    let (w1_sh, markov_w1_f16) = load_tensor_f16_bytes(&loader, "markov_head.markov_w1.weight")?;
-    if w1_sh.len() != 2 {
-        return Err(HfError::InvalidShape(format!(
-            "expected 2D markov_w1, got {w1_sh:?}"
-        )));
-    }
-    let rank = w1_sh[1];
-    let (rp_sh, rp_f32) = loader.load_f32("markov_head.rnn_proj.weight")?;
-    let expected_cols = 2 * rank + 2 * hidden;
-    if rp_sh != [3 * rank, expected_cols] {
-        return Err(HfError::InvalidShape(format!(
-            "expected rnn_proj.weight [{}, {expected_cols}], got {rp_sh:?}",
-            3 * rank
-        )));
-    }
-    let out_dim = 3 * rank;
-    let (mut w_sp, mut w_h, mut w_f) = (
-        Vec::with_capacity(out_dim * 2 * rank),
-        Vec::with_capacity(out_dim * hidden),
-        Vec::with_capacity(out_dim * hidden),
-    );
-    for row in rp_f32.chunks_exact(expected_cols) {
-        w_sp.extend_from_slice(&row[..2 * rank]);
-        w_h.extend_from_slice(&row[2 * rank..2 * rank + hidden]);
-        w_f.extend_from_slice(&row[2 * rank + hidden..]);
-    }
-    let to_f16 = |v: &[f32]| cast_slice::<u16, u8>(&f32_slice_to_f16_bits(v)).to_vec();
-    let (_, rnn_bias) = loader.load_f32("markov_head.rnn_proj.bias")?;
-    let (_, hidden_out_w_f16) = load_tensor_f16_bytes(&loader, "markov_head.hidden_out.weight")?;
-    let (_, hidden_out_b) = loader.load_f32("markov_head.hidden_out.bias")?;
-
-    let mut layers = Vec::with_capacity(3);
-    let mut inter_size = 0u32;
-    for l in 0..3 {
-        let (layer, inter) = load_dspark_layer(&loader, l)?;
-        inter_size = inter;
-        layers.push(layer);
-    }
-
-    let mut config = *target_cfg;
-    config.family = xedeek_core::ModelFamily::Qwen3Dense;
-    config.num_hidden_layers = 3;
-    config.intermediate_size = inter_size;
-    Ok(DsparkMtpPacked {
-        config,
-        rank,
-        fuse_alpha,
-        mask_embed_f16,
-        final_norm,
-        markov_dflare_norm,
-        markov_w1_f16,
-        rnn_w_sp_f16: to_f16(&w_sp),
-        rnn_w_h_f16: to_f16(&w_h),
-        rnn_w_f_f16: to_f16(&w_f),
-        rnn_bias,
-        hidden_out_w_f16,
-        hidden_out_b,
-        layers,
-    })
-}
-
-/// Extracts and `W4A16_G128`-packs `row_ids` from an Inkling-2-Mini target HF directory's
-/// `unembed.weight` / `lm_head.weight` directly.
-pub fn extract_inkling_pruned_lm_head(
-    target_hf_dir: impl AsRef<Path>,
-    row_ids: &[u32],
-) -> Result<(Vec<u32>, Vec<u16>), HfError> {
-    let loader = SafetensorsLoader::open(target_hf_dir.as_ref())?;
-    let w_key = loader
-        .find_first(&[
-            "model.llm.unembed.weight",
-            "model.unembed.weight",
-            "lm_head.weight",
-            "model.llm.embed.weight",
-            "model.embed_tokens.weight",
-        ])
-        .ok_or_else(|| {
-            HfError::MissingAsset(format!(
-                "Inkling HF dir {} missing unembed/lm_head weight",
-                loader.model_dir().display()
-            ))
-        })?
-        .to_owned();
-    extract_pruned_lm_head_for_key(&loader, &w_key, row_ids, false, |l, _| {
-        load_inkling_f32(l, &w_key)
-    })
 }

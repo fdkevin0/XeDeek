@@ -1,5 +1,5 @@
-//! Shared speculative-decoding round machinery used by the DFlash2 (`causal_actor`,
-//! `flash_next`), EAGLE-3, and prefix-cached runners: prompt-lookup / chain indexes,
+//! Shared speculative-decoding round machinery used by the DFlash2 (`causal_actor`),
+//! EAGLE-3, `NemoChonk`, and `flash_next` MTP runners: prompt-lookup / chain indexes,
 //! drafting helpers, lossless verification, and per-round adaptive-k / cooldown policy.
 
 use std::time::Instant;
@@ -123,7 +123,7 @@ pub(crate) fn decode_target_only(
 
 /// Prompt-lookup and optional chain-lookup indexes of one request, borrowed from the runner's state.
 pub(crate) struct SpecIndexes<'a> {
-    lookup: &'a mut PromptLookupIndex,
+    lookup: Option<&'a mut PromptLookupIndex>,
     chain: Option<&'a mut ChainLookupIndex>,
     use_lookup: bool,
     lookup_chain: usize,
@@ -136,7 +136,7 @@ impl<'a> SpecIndexes<'a> {
         cfg: &SpecDecodeConfig,
     ) -> Self {
         Self {
-            lookup,
+            lookup: Some(lookup),
             chain: (cfg.use_prompt_lookup && cfg.lookup_chain > 0).then_some(chain),
             use_lookup: cfg.use_prompt_lookup,
             lookup_chain: cfg.lookup_chain,
@@ -145,16 +145,27 @@ impl<'a> SpecIndexes<'a> {
 
     pub(crate) fn prompt_lookup_only(lookup: &'a mut PromptLookupIndex, use_lookup: bool) -> Self {
         Self {
-            lookup,
+            lookup: Some(lookup),
             chain: None,
             use_lookup,
             lookup_chain: 0,
         }
     }
 
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            lookup: None,
+            chain: None,
+            use_lookup: false,
+            lookup_chain: 0,
+        }
+    }
+
     pub(crate) fn push(&mut self, tok: i32) {
         if self.use_lookup {
-            self.lookup.push(tok);
+            if let Some(lookup) = self.lookup.as_deref_mut() {
+                lookup.push(tok);
+            }
         }
         if let Some(chain) = self.chain.as_deref_mut() {
             chain.push(tok);
@@ -196,7 +207,10 @@ impl<'a> SpecIndexes<'a> {
         if !self.use_lookup {
             return 0;
         }
-        let k = self.lookup.match_draft(max_dk, max_rem, &mut batch[1..]);
+        let Some(lookup) = self.lookup.as_deref_mut() else {
+            return 0;
+        };
+        let k = lookup.match_draft(max_dk, max_rem, &mut batch[1..]);
         if k > 0 {
             batch[0] = cur_tok;
         }

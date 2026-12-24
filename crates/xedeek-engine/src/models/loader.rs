@@ -12,9 +12,7 @@ use xedeek_l0::{
 };
 
 use crate::arena_upload::{check_packed_shape, WeightPass};
-use crate::causal_target::{
-    qkv_scales_equal, upload_buf, upload_bytes_arena, with_upload_ring, DenseNvfp4SeqBuf, DevSlice,
-};
+use crate::causal_target::{qkv_scales_equal, upload_buf, DenseNvfp4SeqBuf, DevSlice};
 use crate::linear_dispatch::{
     dispatch_qkv_nvfp4_arena, dispatch_shared_gu_silu, LinearWeight, LinearWeightRef, WeightQuant,
 };
@@ -43,34 +41,6 @@ pub(crate) fn upload_rope_tables_buf(
         upload_buf(ctx, list, &cos_b)?,
         upload_buf(ctx, list, &sin_b)?,
     ))
-}
-
-/// Builds and uploads FP32 Neox RoPE `(d_rope_cos, d_rope_sin)` into pre-reserved arena slices
-/// with optional `YaRN`, Llama-3.1 smooth wavelength scaling, or pre-baked `rope_freqs`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "uploads synthesized Neox RoPE cos/sin tables into device arena slices"
-)]
-pub(crate) fn upload_rope_tables_arena(
-    ctx: &L0Context,
-    arena: &mut DeviceArena,
-    list: &mut ImmediateList,
-    d_cos: DevSlice,
-    d_sin: DevSlice,
-    max_ctx: usize,
-    rot_dim: usize,
-    theta: f32,
-    yarn: Option<RopeYarnParams>,
-    llama3: Option<RopeLlama3Params>,
-    rope_freqs: Option<&[f32]>,
-) -> Result<(), EngineError> {
-    let (cos_b, sin_b) =
-        build_rope_cos_sin_f32_with_freqs(max_ctx, rot_dim, theta, yarn, llama3, rope_freqs)?;
-    with_upload_ring(ctx, list, |ring, list| {
-        upload_bytes_arena(arena, list, ring, d_cos, &cos_b)?;
-        upload_bytes_arena(arena, list, ring, d_sin, &sin_b)?;
-        Ok(())
-    })
 }
 
 /// Stages FP16 embedding rows for `toks` from host `embed_mmap` into `stage`, returning byte count.

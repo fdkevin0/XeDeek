@@ -14,10 +14,9 @@ use xedeek_core::quant::q8::dequantize_unpack_q8_g128;
 use xedeek_core::quant::w4a16_g32_asym::dequantize_unpack_w4a16_g32_asym;
 use xedeek_core::{ModelFamily, TensorDType};
 use xedeek_hf::{
-    dir_has_dspark_mtp, dir_has_embedded_mtp, dir_has_vision_weights,
-    estimate_draft_vram_reserve_bytes, has_available_draft, inspect_model_path,
-    is_supported_model_path, CheckpointSource, GgmlType, HfError, MoeQuantMode, PackedExpertBank,
-    PackedLinear,
+    dir_has_embedded_mtp, dir_has_vision_weights, estimate_draft_vram_reserve_bytes,
+    has_available_draft, inspect_model_path, is_supported_model_path, CheckpointSource, GgmlType,
+    HfError, MoeQuantMode, PackedExpertBank, PackedLinear,
 };
 
 fn base_dense_gguf(arch: &str, vocab: u64) -> GgufBuilder {
@@ -141,7 +140,6 @@ fn qwen3_mixed_q4k_q6k_joins_to_q8_and_unaligned_vocab_locks_active_lm_head_voca
     assert_eq!(estimate_draft_vram_reserve_bytes(&path, None), 0);
     assert!(!dir_has_vision_weights(&path));
     assert!(!dir_has_embedded_mtp(&path));
-    assert!(!dir_has_dspark_mtp(&path));
 
     let manifest = inspect_model_path(&path).unwrap();
     assert_eq!(manifest.family, ModelFamily::Qwen3Dense);

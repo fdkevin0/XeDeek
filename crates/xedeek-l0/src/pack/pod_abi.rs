@@ -848,53 +848,6 @@ pod_abi_struct! {
 }
 
 pod_abi_struct! {
-    /// 32-byte by-value parameter block for `launch_inkling_dspark_topk256_f16`.
-    pub struct DsparkTopk256F16Params (size = 32, align = 8) {
-        0..8 => #[doc = "Input FP16 base logits `[num_drafts, vocab_stride]`."] base_logits_f16: u64,
-        8..16 => #[doc = "Output FP32 striped candidate values `[num_drafts, 256]`."] cand_val: u64,
-        16..24 => #[doc = "Output INT32 striped candidate token IDs `[num_drafts, 256]`."] cand_tok: u64,
-        24..28 => #[doc = "Row stride of `base_logits_f16`."] vocab_stride: i32,
-        28..32 => #[doc = "Active vocabulary span to scan."] argmax_vocab: i32,
-    }
-}
-
-pod_abi_struct! {
-    /// 48-byte by-value parameter block for `launch_inkling_dspark_init_block`.
-    pub struct DsparkInitBlockParams (size = 48, align = 8) {
-        0..8 => #[doc = "Token embedding table `[vocab, hidden]` FP16."] h_embed_tokens: u64,
-        8..16 => #[doc = "FP32 embedding RMSNorm weights `[hidden]`."] embed_norm: u64,
-        16..24 => #[doc = "FP16 mask embedding vector `[hidden]`."] mask_embed: u64,
-        24..32 => #[doc = "Output FP16 block activations `[block_size, hidden]`."] block_x: u64,
-        32..36 => #[doc = "Anchor token ID for row 0."] anchor_tok: i32,
-        36..40 => #[doc = "Hidden dimension."] hidden: i32,
-        40..44 => #[doc = "RMSNorm epsilon."] eps: f32,
-        44..48 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
-    }
-}
-
-pod_abi_struct! {
-    /// 80-byte by-value parameter block for `launch_inkling_dspark_attn`.
-    pub struct DsparkAttnParams (size = 80, align = 8) {
-        0..8 => #[doc = "Block FP16 QKV tensor `[block_size, qkv_stride]`."] qkv: u64,
-        8..16 => #[doc = "Context ring FP16 K cache `[cap, n_kv, head_dim]`."] k_cache: u64,
-        16..24 => #[doc = "Context ring FP16 V cache `[cap, n_kv, head_dim]`."] v_cache: u64,
-        24..32 => #[doc = "Output FP16 attention tensor `[block_size, q_dim]`."] attn_out: u64,
-        32..36 => #[doc = "Block token count."] block_size: i32,
-        36..40 => #[doc = "Number of query heads."] n_heads: i32,
-        40..44 => #[doc = "Number of KV heads."] n_kv: i32,
-        44..48 => #[doc = "`n_heads / n_kv`."] gqa_ratio: i32,
-        48..52 => #[doc = "Per-head dimension."] head_dim: i32,
-        52..56 => #[doc = "`n_heads * head_dim`."] q_dim: i32,
-        56..60 => #[doc = "`n_kv * head_dim`."] kv_dim: i32,
-        60..64 => #[doc = "`q_dim + 2 * kv_dim`."] qkv_stride: i32,
-        64..68 => #[doc = "Context ring capacity."] cap: i32,
-        68..72 => #[doc = "Maximum context attention window."] max_win: i32,
-        72..76 => #[doc = "Starting context token position."] pos_start: i32,
-        76..80 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
-    }
-}
-
-pod_abi_struct! {
     /// 104-byte by-value parameter block for `launch_moe_router_512_topk_prefill` Stage 2.
     pub struct MoeRouter512PrefillParams (size = 104, align = 8) {
         0..8 => #[doc = "Input FP16 activations `[m, hidden]`."] x: u64,

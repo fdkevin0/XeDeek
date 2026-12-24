@@ -12,20 +12,16 @@ use std::time::Instant;
 use xedeek_l0::PinnedHostBuffer;
 use xedeek_runtime::api::PromptCachePlan;
 
-use crate::dflash2::DFlash2Runner;
 use crate::flash_next::model_types::{FlashNextLoadOptions, LoadedModel};
 use crate::flash_next::prep::budget::PrefillPlan;
 use crate::flash_next::runtime_ops::{reset_slot_state, reset_states};
-use crate::flash_next::verify::VerifyWorkspace;
 use crate::models::nvme_cache::NvmeStateCache;
 use crate::EngineError;
 use store::{
     compute_state_layout, finalize_staged_checkpoint, load_nvme_snapshot, match_nvme_meta,
-    AuxTailSnapshot, PrefixSnapshot, StagedSnapshot,
+    PrefixSnapshot, StagedSnapshot,
 };
-use transfer::{
-    capture_tail_aux, ensure_stage_buf, restore_snapshot_slot, stage_snapshot_d2h_slot,
-};
+use transfer::{ensure_stage_buf, restore_snapshot_slot, stage_snapshot_d2h_slot};
 
 pub use crate::causal_target::PrefixRestore as CacheLookupOutcome;
 pub use store::{build_checkpoints, compute_model_fingerprint, MIN_EXACT_PREFIX_LEN};
@@ -107,7 +103,6 @@ pub struct PrefixCacheManager {
     // The remaining resident tokens entered the cache through decode.
     l1_prompt_len: usize,
     l1_next_argmax: Option<i32>,
-    l1_dflash2_synced: bool,
     recent_prompts: VecDeque<Vec<i32>>,
     l1_hits: u64,
     l2_hits: u64,
@@ -119,17 +114,12 @@ impl PrefixCacheManager {
         q3a_path: impl AsRef<Path>,
         model: &mut LoadedModel,
         opts: &FlashNextLoadOptions,
-        draft: Option<&DFlash2Runner>,
     ) -> Result<Self, EngineError> {
         let nvme = NvmeStateCache::open(
             opts.kv_cache_dir.as_deref(),
             opts.kv_cache_disk_gb,
             opts.kv_cache_ttl_hours,
-            compute_model_fingerprint(
-                q3a_path.as_ref(),
-                model,
-                draft.map(|d| d.config().aux_layers()),
-            ),
+            compute_model_fingerprint(q3a_path.as_ref(), model),
         )?;
         let mut stage = None;
         if nvme.enabled() {
@@ -149,7 +139,6 @@ impl PrefixCacheManager {
             l1_resident_tokens: Vec::new(),
             l1_prompt_len: 0,
             l1_next_argmax: None,
-            l1_dflash2_synced: false,
             recent_prompts: VecDeque::with_capacity(MAX_RECENT_PROMPTS),
             l1_hits: 0,
             l2_hits: 0,
@@ -160,17 +149,6 @@ impl PrefixCacheManager {
     #[must_use]
     pub fn effective_allow_nvme(&self, plan: &PromptCachePlan) -> bool {
         self.nvme.enabled() && (plan.allow_nvme_spill || *plan == PromptCachePlan::default())
-    }
-
-    pub(crate) fn capture_tail_aux(
-        &mut self,
-        model: &mut LoadedModel,
-        vws: &VerifyWorkspace,
-        dflash2: &DFlash2Runner,
-        pos_start: usize,
-        m: usize,
-    ) -> Result<Option<AuxTailSnapshot>, EngineError> {
-        capture_tail_aux(model, &mut self.stage, vws, dflash2, pos_start, m)
     }
 
     pub(crate) fn finalize_staged_checkpoint(&mut self, staged: StagedSnapshot) {
@@ -187,7 +165,6 @@ impl PrefixCacheManager {
         self.l1_resident_tokens.clear();
         self.l1_prompt_len = 0;
         self.l1_next_argmax = None;
-        self.l1_dflash2_synced = false;
     }
 
     /// Flushes any pending async L2 NVMe writes to disk.
@@ -221,7 +198,6 @@ impl PrefixCacheManager {
         prompt_ids: &[i32],
         generated: &[i32],
         next_argmax: Option<i32>,
-        draft_ctx_len: Option<usize>,
     ) {
         self.l1_resident_tokens.clear();
         self.l1_prompt_len = prompt_ids.len();
@@ -231,7 +207,6 @@ impl PrefixCacheManager {
                 .extend_from_slice(&generated[..generated.len() - 1]);
         }
         self.l1_next_argmax = next_argmax;
-        self.l1_dflash2_synced = draft_ctx_len == Some(self.l1_resident_tokens.len());
     }
 
     /// Records `prompt_ids` in the recent-prompt window for LCP checkpoint prediction.
@@ -266,9 +241,8 @@ impl PrefixCacheManager {
         model: &mut LoadedModel,
         prompt_ids: &[i32],
         need_logits: bool,
-        dflash2_ctx: Option<(&mut DFlash2Runner, &mut VerifyWorkspace)>,
     ) -> Result<CacheLookupOutcome, EngineError> {
-        self.lookup_and_restore_slot(model, 0, prompt_ids, need_logits, dflash2_ctx, true)
+        self.lookup_and_restore_slot(model, 0, prompt_ids, need_logits, true)
     }
 
     fn restore_snap_into_outcome(
@@ -277,10 +251,9 @@ impl PrefixCacheManager {
         slot: usize,
         prompt_ids: &[i32],
         snap: &PrefixSnapshot,
-        dflash2_ctx: Option<(&mut DFlash2Runner, &mut VerifyWorkspace)>,
         t0: Instant,
     ) -> Result<CacheLookupOutcome, EngineError> {
-        restore_snapshot_slot(model, slot, &mut self.stage, snap, dflash2_ctx)?;
+        restore_snapshot_slot(model, slot, &mut self.stage, snap)?;
         let cached_tokens = snap.tokens.len();
         Ok(CacheLookupOutcome {
             cache_tier: 2,
@@ -299,29 +272,15 @@ impl PrefixCacheManager {
         slot: usize,
         prompt_ids: &[i32],
         need_logits: bool,
-        mut dflash2_ctx: Option<(&mut DFlash2Runner, &mut VerifyWorkspace)>,
         allow_l1: bool,
     ) -> Result<CacheLookupOutcome, EngineError> {
-        let is_dflash2 = dflash2_ctx.is_some();
-        let draft_synced = self.l1_dflash2_synced;
         let compatible = model.prefill_plan.accepts_resident(
             self.l1_prompt_len,
             self.l1_resident_tokens.len(),
             prompt_ids.len(),
         );
-        let l1 = self.take_l1_match(
-            prompt_ids,
-            need_logits,
-            is_dflash2,
-            allow_l1 && slot == 0 && compatible,
-        );
+        let l1 = self.take_l1_match(prompt_ids, need_logits, allow_l1 && slot == 0 && compatible);
         let l1_len = l1.cached_tokens;
-        if let Some((df2, _)) = dflash2_ctx
-            .as_mut()
-            .filter(|_| !draft_synced || l1_len == 0)
-        {
-            df2.reset_context();
-        }
 
         if prompt_ids.len() > l1_len && prompt_ids.len() >= MIN_EXACT_PREFIX_LEN {
             let nvme_meta = match_nvme_meta(
@@ -329,7 +288,6 @@ impl PrefixCacheManager {
                 model.prefill_plan,
                 prompt_ids,
                 need_logits,
-                is_dflash2,
                 l1_len,
             );
             if let Some(meta) = nvme_meta {
@@ -339,14 +297,7 @@ impl PrefixCacheManager {
                     .store()
                     .and_then(|n| load_nvme_snapshot(n, model, &meta))
                 {
-                    let out = self.restore_snap_into_outcome(
-                        model,
-                        slot,
-                        prompt_ids,
-                        &snap,
-                        dflash2_ctx,
-                        t0,
-                    )?;
+                    let out = self.restore_snap_into_outcome(model, slot, prompt_ids, &snap, t0)?;
                     self.l2_hits += 1;
                     return Ok(out);
                 }
@@ -373,7 +324,6 @@ impl PrefixCacheManager {
         slot: usize,
         tokens: &[i32],
         next_token: Option<i32>,
-        aux_tail: Option<AuxTailSnapshot>,
         allow_nvme: bool,
     ) -> Result<Option<StagedSnapshot>, EngineError> {
         let Some(nvme) = self.nvme.store().filter(|_| allow_nvme) else {
@@ -382,16 +332,10 @@ impl PrefixCacheManager {
         if tokens.len() < MIN_EXACT_PREFIX_LEN || tokens.len() > model.max_ctx {
             return Ok(None);
         }
-        if nvme.has_exact(
-            self.nvme.fingerprint(),
-            tokens,
-            next_token.is_some(),
-            aux_tail.is_some(),
-        ) {
+        if nvme.has_exact(self.nvme.fingerprint(), tokens, next_token.is_some(), false) {
             return Ok(None);
         }
-        stage_snapshot_d2h_slot(model, slot, &mut self.stage, tokens, next_token, aux_tail)
-            .map(Some)
+        stage_snapshot_d2h_slot(model, slot, &mut self.stage, tokens, next_token).map(Some)
     }
 
     /// Captures and stores a checkpoint of slot `0` at `tokens` into L2 NVMe when permitted.
@@ -400,10 +344,9 @@ impl PrefixCacheManager {
         model: &mut LoadedModel,
         tokens: &[i32],
         next_token: Option<i32>,
-        aux_tail: Option<AuxTailSnapshot>,
         allow_nvme: bool,
     ) -> Result<(), EngineError> {
-        self.save_checkpoint_slot(model, 0, tokens, next_token, aux_tail, allow_nvme)
+        self.save_checkpoint_slot(model, 0, tokens, next_token, allow_nvme)
     }
 
     /// Captures and stores a checkpoint of `slot` at `tokens` into L2 NVMe when permitted.
@@ -413,11 +356,10 @@ impl PrefixCacheManager {
         slot: usize,
         tokens: &[i32],
         next_token: Option<i32>,
-        aux_tail: Option<AuxTailSnapshot>,
         allow_nvme: bool,
     ) -> Result<(), EngineError> {
         if let Some(staged) =
-            self.stage_checkpoint_slot(model, slot, tokens, next_token, aux_tail, allow_nvme)?
+            self.stage_checkpoint_slot(model, slot, tokens, next_token, allow_nvme)?
         {
             self.finalize_staged_checkpoint(staged);
         }
@@ -429,10 +371,9 @@ impl PrefixCacheManager {
         model: &mut LoadedModel,
         tokens: &[i32],
         next_token: Option<i32>,
-        aux_tail: Option<AuxTailSnapshot>,
         allow_nvme: bool,
     ) -> Result<Option<StagedSnapshot>, EngineError> {
-        self.stage_checkpoint_slot(model, 0, tokens, next_token, aux_tail, allow_nvme)
+        self.stage_checkpoint_slot(model, 0, tokens, next_token, allow_nvme)
     }
 
     /// Taking slot zero for a request consumes the previous mapping before any
@@ -441,14 +382,11 @@ impl PrefixCacheManager {
         &mut self,
         prompt_ids: &[i32],
         need_logits: bool,
-        is_dflash2: bool,
         allow_l1: bool,
     ) -> CacheLookupOutcome {
         let len = self.l1_resident_tokens.len();
         let exact = len == prompt_ids.len();
-        let exact_next_token = self
-            .l1_next_argmax
-            .filter(|_| exact && !need_logits && (!is_dflash2 || self.l1_dflash2_synced));
+        let exact_next_token = self.l1_next_argmax.filter(|_| exact && !need_logits);
         let matches = allow_l1
             && len >= MIN_EXACT_PREFIX_LEN
             && (!exact || exact_next_token.is_some())
@@ -479,7 +417,6 @@ mod tests {
             l1_resident_tokens: Vec::new(),
             l1_prompt_len: 0,
             l1_next_argmax: None,
-            l1_dflash2_synced: false,
             recent_prompts: VecDeque::new(),
             l1_hits: 0,
             l2_hits: 0,
@@ -533,56 +470,26 @@ mod tests {
     #[test]
     fn exact_hit_after_sampling_uses_the_target_argmax_and_consumes_the_mapping() {
         let mut cache = memory_only_cache();
-        cache.record_l1_resident(&PROMPT, &[7], Some(42), None);
-        let hit = cache.take_l1_match(&PROMPT, false, false, true);
+        cache.record_l1_resident(&PROMPT, &[7], Some(42));
+        let hit = cache.take_l1_match(&PROMPT, false, true);
         assert_eq!(hit.exact_next_token, Some(42));
         // A failed restore or decode never publishes a replacement mapping.
-        assert_eq!(
-            cache
-                .take_l1_match(&PROMPT, false, false, true)
-                .cached_tokens,
-            0
-        );
+        assert_eq!(cache.take_l1_match(&PROMPT, false, true).cached_tokens, 0);
     }
 
     #[test]
     fn sampled_verify_round_without_raw_argmax_only_reuses_the_committed_prefix() {
         let mut cache = memory_only_cache();
         let committed = [PROMPT.as_slice(), &[7]].concat();
-        cache.record_l1_resident(&PROMPT, &[7, 9], None, None);
+        cache.record_l1_resident(&PROMPT, &[7, 9], None);
         assert_eq!(
-            cache
-                .take_l1_match(&committed, false, false, true)
-                .cached_tokens,
+            cache.take_l1_match(&committed, false, true).cached_tokens,
             0
         );
-        cache.record_l1_resident(&PROMPT, &[7, 9], None, None);
+        cache.record_l1_resident(&PROMPT, &[7, 9], None);
         let extended = [PROMPT.as_slice(), &[7, 15]].concat();
-        let hit = cache.take_l1_match(&extended, false, false, true);
+        let hit = cache.take_l1_match(&extended, false, true);
         assert_eq!(hit.cached_tokens, committed.len());
         assert_eq!(hit.exact_next_token, None);
-    }
-
-    #[test]
-    fn target_only_extension_invalidates_exact_dflash2_reuse() {
-        let mut cache = memory_only_cache();
-        let extended = [PROMPT.as_slice(), &[7]].concat();
-        cache.record_l1_resident(&PROMPT, &[7], Some(7), Some(PROMPT.len()));
-        let hit = cache.take_l1_match(&extended, false, true, true);
-        assert_eq!(hit.cached_tokens, PROMPT.len());
-        cache.record_l1_resident(&extended, &[9], Some(9), Some(PROMPT.len()));
-        assert_eq!(
-            cache
-                .take_l1_match(&extended, false, true, true)
-                .cached_tokens,
-            0
-        );
-        cache.record_l1_resident(&extended, &[9], Some(9), Some(extended.len()));
-        assert_eq!(
-            cache
-                .take_l1_match(&extended, false, true, true)
-                .exact_next_token,
-            Some(9)
-        );
     }
 }

@@ -117,14 +117,8 @@ impl RunnerState {
             .map_or(PleCacheStats::default(), |rp| rp.cache.stats())
     }
 
-    fn dflash2_vram(&self) -> u64 {
+    fn draft_vram(&self) -> u64 {
         self.spec.as_ref().map_or(0, SpeculativeDecoder::vram_bytes)
-    }
-
-    fn rls_slope_ms(&self) -> f64 {
-        self.spec
-            .as_ref()
-            .map_or(0.0, |s| s.adaptive_ctrl.rls_slope_ms())
     }
 
     fn begin_request_metrics(&mut self) {
@@ -149,9 +143,9 @@ impl RunnerState {
             &self.model.residency,
             self.model.runtime.counters(),
             self.ple_stats(),
-            self.dflash2_vram(),
+            self.draft_vram(),
             prompt_new,
-            self.rls_slope_ms(),
+            0.0,
         );
     }
 
@@ -230,14 +224,14 @@ impl RunnerState {
             &self.capture_in_process_step_snapshot().with_proc(p1),
             counters,
         );
-        let dflash2_vram = self.dflash2_vram();
+        let draft_vram = self.draft_vram();
         let b = slots.len();
         for (bi, &slot) in slots.iter().enumerate() {
             if let Some(tr) = self.slot_trackers.get_mut(slot).and_then(Option::as_mut) {
                 tr.record_step_delta(
                     &delta,
                     &self.model.step_bytes,
-                    dflash2_vram,
+                    draft_vram,
                     bi,
                     b,
                     is_prefill,
@@ -273,14 +267,8 @@ impl BatchSlotBackend for RunnerState {
         allow_l1: bool,
     ) -> Result<PrefixRestore, EngineError> {
         self.run_with_step_delta(&[slot], true, 0, |st| {
-            st.cache.lookup_and_restore_slot(
-                &mut st.model,
-                slot,
-                prompt_ids,
-                need_logits,
-                None,
-                allow_l1,
-            )
+            st.cache
+                .lookup_and_restore_slot(&mut st.model, slot, prompt_ids, need_logits, allow_l1)
         })
     }
     fn save_prefix_checkpoint_slot(
@@ -291,14 +279,8 @@ impl BatchSlotBackend for RunnerState {
         cache_plan: &PromptCachePlan,
     ) -> Result<(), EngineError> {
         let allow_nvme = self.cache.effective_allow_nvme(cache_plan);
-        self.cache.save_checkpoint_slot(
-            &mut self.model,
-            slot,
-            prompt_ids,
-            next_tok,
-            None,
-            allow_nvme,
-        )
+        self.cache
+            .save_checkpoint_slot(&mut self.model, slot, prompt_ids, next_tok, allow_nvme)
     }
     fn prefill_chunk_slot(
         &mut self,
@@ -377,13 +359,13 @@ impl BatchSlotBackend for RunnerState {
         }
     }
     fn adopt_slot_metrics(&mut self, slot: usize, prompt_new_tokens: usize) {
-        let (ple_now, dflash2_vram) = (self.ple_stats(), self.dflash2_vram());
+        let (ple_now, draft_vram) = (self.ple_stats(), self.draft_vram());
         let end_proc = self.model.step_tracker.flush_live_window(
             &self.model.step_bytes,
             &self.model.residency,
             self.model.runtime.counters(),
             ple_now,
-            dflash2_vram,
+            draft_vram,
             prompt_new_tokens,
         );
         if self.batch_proc_cursor.is_none() {
@@ -689,15 +671,6 @@ impl ServingActorBackend for RunnerState {
             };
             spec_state.reset_draft_context(r.cur_pos);
             spec_state.reset_round_state();
-            let use_chain = spec_state.cfg.use_prompt_lookup && spec_state.cfg.lookup_chain > 0;
-            for &t in r.req.prompt_ids.iter().chain(r.generated.iter()) {
-                if spec_state.cfg.use_prompt_lookup {
-                    spec_state.lookup.push(t);
-                }
-                if use_chain {
-                    spec_state.chain_lookup.push(t);
-                }
-            }
             let mut on_batch = |batch: &[i32]| {
                 send_stream_event(&r.tx, TokenBatch::from_tokens(batch.to_vec()), &r.cancel)
             };
@@ -791,7 +764,7 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
             Ok(PrefixRestore::default())
         } else {
             self.cache
-                .lookup_and_restore(self.model, prompt_ids, need_logits, None)
+                .lookup_and_restore(self.model, prompt_ids, need_logits)
         }
     }
     fn checkpoints(
@@ -825,7 +798,7 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
         if !self.is_multimodal {
             let _ = self
                 .cache
-                .save_checkpoint(self.model, prefix, next_tok, None, self.allow_nvme);
+                .save_checkpoint(self.model, prefix, next_tok, self.allow_nvme);
         }
     }
     fn decode_one(
@@ -857,7 +830,7 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
     fn on_finish(&mut self, prompt_ids: &[i32], generated: &[i32], next_argmax: Option<i32>) {
         if !self.is_multimodal {
             self.cache
-                .record_l1_resident(prompt_ids, generated, next_argmax, None);
+                .record_l1_resident(prompt_ids, generated, next_argmax);
             self.cache.record_recent_prompt(prompt_ids);
         }
     }
@@ -879,7 +852,7 @@ fn execute_forward_greedy_parity_cached(
         cache.best_recent_lcp(prompt_ids),
     );
     let t_pre = Instant::now();
-    let outcome = cache.lookup_and_restore(model, prompt_ids, true, None)?;
+    let outcome = cache.lookup_and_restore(model, prompt_ids, true)?;
     let mut off = outcome.cached_tokens;
     for cp in
         model
@@ -887,23 +860,18 @@ fn execute_forward_greedy_parity_cached(
             .checkpoints(prompt_ids.len(), off, prior_lcp, cache_plan, allow_nvme)
     {
         prefill_tokens(model, &prompt_ids[off..cp], off, false, false)?;
-        cache.save_checkpoint(model, &prompt_ids[..cp], None, None, allow_nvme)?;
+        cache.save_checkpoint(model, &prompt_ids[..cp], None, allow_nvme)?;
         off = cp;
     }
     let (first_tok, logits_opt) = prefill_tokens(model, &prompt_ids[off..], off, true, true)?;
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-    cache.save_checkpoint(model, prompt_ids, Some(first_tok), None, allow_nvme)?;
+    cache.save_checkpoint(model, prompt_ids, Some(first_tok), allow_nvme)?;
 
     let (generated_ids, decode_ms) =
         run_greedy_decode_steps(prompt_ids.len(), first_tok, gen_steps, |tok, pos| {
             Ok(forward_single_token(model, tok, pos, SingleTokenDecodeOpts::decode_greedy())?.0)
         })?;
-    cache.record_l1_resident(
-        prompt_ids,
-        &generated_ids,
-        generated_ids.last().copied(),
-        None,
-    );
+    cache.record_l1_resident(prompt_ids, &generated_ids, generated_ids.last().copied());
     cache.record_recent_prompt(prompt_ids);
     Ok(CachedParityOutput {
         parity: ParityOutput {
@@ -927,7 +895,7 @@ impl FlashNextRunner {
         Self::load_with_spec(hf_dir, opts, None, SpecDecodeConfig::default())
     }
 
-    /// Loads a Target HuggingFace directory and optional DFlash2/MTP drafter directory onto
+    /// Loads a Target HuggingFace directory and optional embedded MTP drafter directory onto
     /// Arc A770 + CPU inside the dedicated immortal `xedeek-gpu` thread.
     pub fn load_with_spec(
         hf_dir: impl AsRef<Path>,
@@ -948,8 +916,7 @@ impl FlashNextRunner {
                 .as_deref()
                 .map(|dp| SpeculativeDecoder::new(&mut m, dp, spec_cfg))
                 .transpose()?;
-            let draft = spec.as_ref().and_then(SpeculativeDecoder::dflash2);
-            let cache = PrefixCacheManager::new(&hf_buf, &mut m, &opts_owned, draft)?;
+            let cache = PrefixCacheManager::new(&hf_buf, &mut m, &opts_owned)?;
             let moe_quant = if m.gu_quant == m.dn_quant {
                 m.gu_quant.label().to_string()
             } else {

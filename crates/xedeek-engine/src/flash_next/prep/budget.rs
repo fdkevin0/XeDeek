@@ -1115,7 +1115,6 @@ mod tests {
             layer_prefix: "model.language_model.layers.".to_owned(),
             has_vision: false,
             has_embedded_mtp: false,
-            has_dspark_mtp: false,
             has_real_ple: true,
             ple_meta: None,
             layer_dhc,

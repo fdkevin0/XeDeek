@@ -1,22 +1,17 @@
-//! GPU/host prefix state D2H snapshot capture, H2D restoration, and DFlash2 aux tail replay.
-
-use std::sync::Arc;
+//! GPU/host prefix state D2H snapshot capture and H2D restoration.
 
 use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Result, L0Runtime, PinnedHostBuffer};
 
 use super::store::{
-    compute_state_layout, AuxTailSnapshot, LayerOffsets, PrefixSnapshot, StagedPayload,
-    StagedSnapshot, StateLayout, SKETCH_TOP_K,
+    compute_state_layout, LayerOffsets, PrefixSnapshot, StagedPayload, StagedSnapshot, StateLayout,
+    SKETCH_TOP_K,
 };
-use crate::dflash2::DFlash2Runner;
 use crate::flash_next::loader::experts::apply_prompt_hot_fill;
 use crate::flash_next::model_types::{
     align64, DevSlice, LoadedModel, QsaHostSparseKv, QsaLayerKvBuffers,
 };
-use crate::flash_next::prep::budget::MAX_VERIFY_M;
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
 use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
-use crate::flash_next::verify::VerifyWorkspace;
 use crate::kv::paged::kv_page_byte_strides;
 use crate::models::nvme_cache::{copy_dev_slice_h2d_chunked, copy_host_to_dev_at_chunked};
 use crate::EngineError;
@@ -417,7 +412,6 @@ pub(crate) fn stage_snapshot_d2h_slot(
     stage: &mut Option<PinnedHostBuffer>,
     tokens: &[i32],
     next_token: Option<i32>,
-    aux_tail: Option<AuxTailSnapshot>,
 ) -> Result<StagedSnapshot, EngineError> {
     let layout = compute_state_layout(model, tokens.len());
     let migrated = model.host_sparse_kv_slot(slot).is_some_and(|h| h.migrated);
@@ -505,7 +499,6 @@ pub(crate) fn stage_snapshot_d2h_slot(
         tok_hist: slot_tok_hist,
         layout,
         payload,
-        aux_tail,
         hot_expert_sketch,
     })
 }
@@ -668,10 +661,8 @@ fn restore_one_qsa_layer(
 fn finish_restore_metadata(
     model: &mut LoadedModel,
     slot: usize,
-    stage_buf: &mut PinnedHostBuffer,
     snap: &PrefixSnapshot,
     use_paged_vram: bool,
-    dflash2_ctx: Option<(&mut DFlash2Runner, &mut VerifyWorkspace)>,
 ) -> Result<(), EngineError> {
     model.set_tok_hist_slot(slot, snap.tok_hist);
     if !use_paged_vram {
@@ -692,30 +683,18 @@ fn finish_restore_metadata(
     {
         apply_prompt_hot_fill(model, true, snap.tokens.len())?;
     }
-    if let Some((df2, vws)) = dflash2_ctx {
-        df2.reset_context();
-        if let Some(aux) = snap.aux_tail.as_ref() {
-            restore_dflash2_aux(model, stage_buf, df2, vws, aux)?;
-        }
-    }
-    let aux_bytes = snap
-        .aux_tail
-        .as_ref()
-        .map_or(0, |a| (a.data.len() * 2) as u64);
     model
         .step_tracker
-        .record_kv_restore((snap.state_bytes.len() as u64) + aux_bytes);
+        .record_kv_restore(snap.state_bytes.len() as u64);
     Ok(())
 }
 
-/// Restores a [`PrefixSnapshot`] into `slot`'s GPU/host state (+ optional DFlash2 ring KV on slot `0`),
-/// leaving all other active slots untouched.
+/// Restores a [`PrefixSnapshot`] into `slot`'s GPU/host state, leaving all other active slots untouched.
 pub(crate) fn restore_snapshot_slot(
     model: &mut LoadedModel,
     slot: usize,
     stage: &mut Option<PinnedHostBuffer>,
     snap: &PrefixSnapshot,
-    dflash2_ctx: Option<(&mut DFlash2Runner, &mut VerifyWorkspace)>,
 ) -> Result<(), EngineError> {
     let layout = snap.layout;
     let max_xfer = layout
@@ -791,70 +770,5 @@ pub(crate) fn restore_snapshot_slot(
             stage_buf,
         )?;
     }
-    finish_restore_metadata(model, slot, stage_buf, snap, use_paged_vram, dflash2_ctx)
-}
-
-/// Captures the final `rows` (`<= 8`) aux hidden-state rows left in `vws.gpu.d_aux_hidden`.
-pub(crate) fn capture_tail_aux(
-    model: &mut LoadedModel,
-    stage: &mut Option<PinnedHostBuffer>,
-    vws: &VerifyWorkspace,
-    dflash2: &DFlash2Runner,
-    start_pos: usize,
-    rows: usize,
-) -> Result<Option<AuxTailSnapshot>, EngineError> {
-    if rows == 0 || rows > MAX_VERIFY_M {
-        return Ok(None);
-    }
-    let num_aux = dflash2.aux_layer_ids().len();
-    let n_bytes = rows * num_aux * (model.config.hidden_size as usize) * 2;
-    let stage_buf = ensure_stage_buf(stage, model, n_bytes)?;
-    if !vws.copy_aux_hidden_d2h(model, stage_buf, n_bytes)? {
-        return Ok(None);
-    }
-    Ok(Some(AuxTailSnapshot {
-        data: Arc::from(bytemuck::cast_slice::<u8, u16>(
-            &stage_buf.as_bytes()[..n_bytes],
-        )),
-        start_pos: start_pos as i32,
-        rows: rows as u32,
-        num_aux_layers: num_aux as u32,
-    }))
-}
-
-/// Replays saved `AuxTailSnapshot` rows into `dflash2` in `MAX_VERIFY_M` (`<= 8`) chunks.
-pub(crate) fn restore_dflash2_aux(
-    model: &mut LoadedModel,
-    stage: &mut PinnedHostBuffer,
-    dflash2: &mut DFlash2Runner,
-    vws: &mut VerifyWorkspace,
-    aux: &AuxTailSnapshot,
-) -> Result<(), EngineError> {
-    let rows = aux.rows as usize;
-    let aux_ids = dflash2.aux_layer_ids();
-    let row_elems = (aux.num_aux_layers as usize) * (model.config.hidden_size as usize);
-    if rows == 0
-        || aux.start_pos < 0
-        || aux.num_aux_layers as usize != aux_ids.len()
-        || row_elems == 0
-        || aux.data.len() != rows * row_elems
-    {
-        return Ok(());
-    }
-    vws.ensure_allocated(model, &aux_ids)?;
-    for off in (0..rows).step_by(MAX_VERIFY_M) {
-        let cm = (rows - off).min(MAX_VERIFY_M);
-        stage.write_bytes(bytemuck::cast_slice(
-            &aux.data[off * row_elems..(off + cm) * row_elems],
-        ))?;
-        vws.restore_aux_hidden_chunk(
-            model,
-            stage,
-            dflash2,
-            cm * row_elems * 2,
-            cm,
-            (aux.start_pos as usize) + off,
-        )?;
-    }
-    Ok(())
+    finish_restore_metadata(model, slot, snap, use_paged_vram)
 }

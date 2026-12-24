@@ -336,9 +336,6 @@ pub fn write_safetensors(
 /// Unindexed companion shard emitted by AutoRound 0.18+ (e.g. holding `mtp.*` weights).
 pub const EXTRA_TENSORS_FILENAME: &str = "model_extra_tensors.safetensors";
 
-/// Standalone companion MTP shard filename (e.g. Inkling-2-Mini DSpark `mtp.safetensors`).
-pub const MTP_TENSORS_FILENAME: &str = "mtp.safetensors";
-
 pub(crate) fn read_exact_at_file(path: &Path, offset: u64, dst: &mut [u8]) -> Result<(), HfError> {
     File::open(path)?.read_exact_at(dst, offset)?;
     Ok(())

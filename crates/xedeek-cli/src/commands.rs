@@ -680,13 +680,14 @@ mod tests {
         }
     }
 
-    fn write_minimal_dspark_mtp(dir: &std::path::Path) {
-        let hdr = br#"{"markov_head.markov_w1.weight":{"dtype":"F16","shape":[1],"data_offsets":[0,2]},"fuse_weight":{"dtype":"F16","shape":[1],"data_offsets":[2,4]}}"#;
-        let mut bytes = Vec::with_capacity(8 + hdr.len() + 4);
+    fn write_minimal_embedded_mtp(dir: &std::path::Path) {
+        let hdr =
+            br#"{"mtp_layers.0.gate.weight":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}"#;
+        let mut bytes = Vec::with_capacity(8 + hdr.len() + 2);
         bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
         bytes.extend_from_slice(hdr);
-        bytes.extend_from_slice(&[0u8; 4]);
-        fs::write(dir.join("mtp.safetensors"), bytes).expect("write valid mtp.safetensors");
+        bytes.extend_from_slice(&[0u8; 2]);
+        fs::write(dir.join("model.safetensors"), bytes).expect("write valid model.safetensors");
     }
 
     #[test]
@@ -697,7 +698,7 @@ mod tests {
         let (mtp_dir, plain_dir) = (models_dir.join("qwen4-mtp"), models_dir.join("plain-model"));
         fs::create_dir_all(&mtp_dir).expect("mkdir mtp");
         fs::create_dir_all(&plain_dir).expect("mkdir plain");
-        write_minimal_dspark_mtp(&mtp_dir);
+        write_minimal_embedded_mtp(&mtp_dir);
 
         let mut reg = ModelRegistry::new();
         reg.insert("qwen4-mtp", ModelSpec::new("qwen4-mtp"))

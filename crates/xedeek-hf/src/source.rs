@@ -61,7 +61,6 @@ pub fn inspect_gguf(gguf: &GgufLoader, model_path: &Path) -> Result<HfDirManifes
         layer_prefix: GGUF_VIRTUAL_LAYER_PREFIX.to_owned(),
         has_vision: false,
         has_embedded_mtp: false,
-        has_dspark_mtp: false,
         has_real_ple: false,
         ple_meta: None,
         layer_dhc: Vec::new(),

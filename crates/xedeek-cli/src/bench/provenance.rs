@@ -238,28 +238,30 @@ mod tests {
             data_dir: tmp.path().join("data"),
             runtime_dir: tmp.path().join("run"),
         };
-        let model_dir = tmp.path().join("inkling-2-mini");
+        let model_dir = tmp.path().join("nemochonk-mtp");
         fs::create_dir_all(&model_dir).expect("mkdir");
-        let hdr = br#"{"markov_head.markov_w1.weight":{"dtype":"F16","shape":[1],"data_offsets":[0,2]},"fuse_weight":{"dtype":"F16","shape":[1],"data_offsets":[2,4]}}"#;
-        let mut bytes = Vec::with_capacity(8 + hdr.len() + 4);
+        let hdr =
+            br#"{"mtp_layers.0.gate.weight":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}"#;
+        let mut bytes = Vec::with_capacity(8 + hdr.len() + 2);
         bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
         bytes.extend_from_slice(hdr);
-        bytes.extend_from_slice(&[0u8; 4]);
-        fs::write(model_dir.join("mtp.safetensors"), bytes).expect("write valid mtp.safetensors");
+        bytes.extend_from_slice(&[0u8; 2]);
+        fs::write(model_dir.join("model.safetensors"), bytes)
+            .expect("write valid model.safetensors");
 
         let mut spec = ModelSpec::new(&model_dir);
         assert!(
-            !collect_bench_provenance("inkling-2-mini", &spec, &xdg, 8192, CacheMode::Cold, true)
+            !collect_bench_provenance("nemochonk-mtp", &spec, &xdg, 8192, CacheMode::Cold, true)
                 .spec_enabled
         );
         spec.weight_precision = Some(xedeek_core::model_registry::WeightPrecision::W4);
         assert!(
-            collect_bench_provenance("inkling-2-mini", &spec, &xdg, 8192, CacheMode::Cold, true)
+            collect_bench_provenance("nemochonk-mtp", &spec, &xdg, 8192, CacheMode::Cold, true)
                 .spec_enabled
         );
         spec.spec_enabled = Some(false);
         assert!(
-            !collect_bench_provenance("inkling-2-mini", &spec, &xdg, 8192, CacheMode::Cold, true)
+            !collect_bench_provenance("nemochonk-mtp", &spec, &xdg, 8192, CacheMode::Cold, true)
                 .spec_enabled
         );
     }

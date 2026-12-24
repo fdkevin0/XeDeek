@@ -664,7 +664,7 @@ fn misc_ops_dhc4_rmsnorm_and_argmax_sequences() {
 }
 
 #[test]
-fn loop_and_dspark_ops_multi_kernel_sequences() {
+fn loop_ops_multi_kernel_sequences() {
     let catalog = KernelCatalog::mock_all();
     let loops = LoopKernels::new(&catalog);
     let mut sink = RecordingComputeSink::strict();
@@ -843,53 +843,6 @@ fn loop_and_dspark_ops_multi_kernel_sequences() {
         )
         .unwrap();
     assert_eq!(sink.launch_count(), 2);
-
-    // DSpark 3-stage Markov RNN step + 2-stage rerank argmax.
-    sink.clear_launches();
-    loops
-        .inkling_dspark_markov_step(
-            &mut sink,
-            &DsparkMarkovStepArgs {
-                h_markov_w1: b0,
-                rnn_w_sp: b1,
-                rnn_bias: b2,
-                c_h_i: b3,
-                c_f: b4,
-                hidden_out_w: b5,
-                hidden_out_b: b6,
-                prev_tok_dev: b7,
-                state: b8,
-                raw_rnn: b9,
-                delta_h: b10,
-                hidden: 2048,
-                rank: DSPARK_MARKOV_RANK as i32,
-            },
-        )
-        .unwrap();
-    assert_eq!(sink.launch_count(), 3);
-    assert_eq!(sink.launches()[2].group_count, GroupCount::d1(2048 / 4));
-
-    sink.clear_launches();
-    loops
-        .inkling_dspark_markov_rerank_argmax(
-            &mut sink,
-            &DsparkMarkovRerankArgmaxArgs {
-                lm_head_w: b0,
-                lm_head_s: b1,
-                delta_h: b2,
-                cand_val: b3,
-                cand_tok: b4,
-                cand_scores: b5,
-                out_tok: b6,
-                hidden: 2048,
-            },
-        )
-        .unwrap();
-    assert_eq!(sink.launch_count(), 2);
-    assert_eq!(
-        sink.launches()[0].group_count,
-        GroupCount::d1(DSPARK_CANDS as u32)
-    );
 }
 
 #[test]

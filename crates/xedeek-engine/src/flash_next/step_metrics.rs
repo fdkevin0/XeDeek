@@ -347,21 +347,14 @@ impl EngineStepTracker {
         r: &ExpertResidencyTracker,
         l0: L0Counters,
         ple: PleCacheStats,
-        dflash2_vram_bytes: u64,
+        draft_vram_bytes: u64,
         prompt_new_tokens: usize,
     ) -> Option<RequestResourceSnapshot> {
         let start = self.live_start.take()?;
         let end = StepResourceSnapshot::capture(r, bytes.n_layers, l0, ple);
         let delta = StepDelta::between(&start, &end, self.take_step_counters());
         let wins = (prompt_new_tokens as u64).div_ceil(4096).max(1);
-        self.record_delta_inner(
-            &delta,
-            bytes,
-            dflash2_vram_bytes,
-            (0, 1),
-            (true, true),
-            wins,
-        );
+        self.record_delta_inner(&delta, bytes, draft_vram_bytes, (0, 1), (true, true), wins);
         Some(end.proc)
     }
 
@@ -470,7 +463,7 @@ impl EngineStepTracker {
         &mut self,
         delta: &StepDelta,
         bytes: &PrecomputedStepBytes,
-        dflash2_vram_bytes: u64,
+        draft_vram_bytes: u64,
         bi: usize,
         b: usize,
         is_prefill_step: bool,
@@ -478,14 +471,14 @@ impl EngineStepTracker {
     ) {
         let wins = (prefill_chunk_tokens as u64).div_ceil(4096).max(1);
         let flags = (is_prefill_step, !is_prefill_step);
-        self.record_delta_inner(delta, bytes, dflash2_vram_bytes, (bi, b), flags, wins);
+        self.record_delta_inner(delta, bytes, draft_vram_bytes, (bi, b), flags, wins);
     }
 
     fn record_delta_inner(
         &mut self,
         delta: &StepDelta,
         bytes: &PrecomputedStepBytes,
-        dflash2_vram_bytes: u64,
+        draft_vram_bytes: u64,
         (bi, b): (usize, usize),
         (inc_prefill, inc_decode): (bool, bool),
         lbl_wins: u64,
@@ -532,7 +525,7 @@ impl EngineStepTracker {
         let vram = c[9] * (bytes.trunk_pass_bytes + bytes.gdn_state_rw_bytes)
             + (c[8] + c[7] + p_hot) * bytes.expert_bytes
             + c[11]
-            + c[10] * dflash2_vram_bytes;
+            + c[10] * draft_vram_bytes;
         self.acc_hw.ddr5_read_bytes += sh(ddr5);
         self.acc_hw.vram_read_bytes += sh(vram);
         self.acc_cnt[9] += sh(c[9]);
@@ -579,12 +572,11 @@ impl EngineStepTracker {
         r: &ExpertResidencyTracker,
         l0_end: L0Counters,
         ple: PleCacheStats,
-        dflash2_vram_bytes: u64,
+        draft_vram_bytes: u64,
         prompt_new_tokens: usize,
         rls_slope_ms: f64,
     ) {
-        let _ =
-            self.flush_live_window(bytes, r, l0_end, ple, dflash2_vram_bytes, prompt_new_tokens);
+        let _ = self.flush_live_window(bytes, r, l0_end, ple, draft_vram_bytes, prompt_new_tokens);
         let res = self.acc_res;
         let c = self.acc_cnt;
         let ms = |i: usize| (self.acc_ns[i] as f64) * 1e-6;

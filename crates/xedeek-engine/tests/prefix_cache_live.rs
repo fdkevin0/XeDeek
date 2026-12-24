@@ -5,12 +5,10 @@ mod common;
 use std::sync::Mutex;
 
 use common::{
-    assert_logits_bit_exact, generate_synthetic_fixture, kernels_dir, require_hf_pair,
+    assert_logits_bit_exact, generate_synthetic_fixture, kernels_dir, require_hf_model,
     run_generate_sync, QWEN38_SHORT_PROMPT,
 };
 use xedeek_engine::build_checkpoints;
-use xedeek_engine::policy::AdaptiveKMode;
-use xedeek_engine::spec_decode::SpecDecodeConfig;
 use xedeek_engine::{FlashNextLoadOptions, FlashNextRunner};
 use xedeek_runtime::api::{GenMetrics, PromptCachePlan};
 use xedeek_runtime::sampler::SamplingParams;
@@ -190,7 +188,7 @@ fn prefix_cache_r60_180b_4k_l1_l2_l3_live() {
     let _gpu_guard = GPU_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some((model_path, draft_path)) = require_hf_pair("qwen3.8-flash-next", "dflash2") else {
+    let Some(model_path) = require_hf_model("qwen3.8-flash-next") else {
         return;
     };
     let l3_dir = std::env::temp_dir().join("xedeek_prefix_cache_r60_l3");
@@ -202,20 +200,12 @@ fn prefix_cache_r60_180b_4k_l1_l2_l3_live() {
         kernels_dir: kernels_dir(),
         max_ctx: 4608,
         vram_cap_bytes: Some((14.35_f64 * 1024.0 * 1024.0 * 1024.0) as u64),
-        vram_extra_reserve_bytes: 640 * 1024 * 1024,
         nonuniform_slots: true,
         enable_eplb: false,
         cpu_threads: 6,
         prefill_chunk_m: 512,
         kv_cache_dir: Some(l3_dir),
         ..FlashNextLoadOptions::default()
-    };
-    let spec_cfg = SpecDecodeConfig {
-        draft_k: 5,
-        adaptive_k: AdaptiveKMode::Calibrated,
-        draft_conf: 0.05,
-        lookup_chain: 3,
-        use_prompt_lookup: true,
     };
 
     let sys_4k: Vec<i32> = QWEN38_SHORT_PROMPT
@@ -236,8 +226,7 @@ fn prefix_cache_r60_180b_4k_l1_l2_l3_live() {
         ..PromptCachePlan::default()
     };
 
-    let runner1 = FlashNextRunner::load_with_spec(&model_path, &opts, Some(&draft_path), spec_cfg)
-        .expect("load runner1");
+    let runner1 = FlashNextRunner::load(&model_path, &opts).expect("load runner1");
     let cold_b = runner1
         .forward_greedy_parity(&prompt_b_1tok, 24)
         .expect("cold baseline prompt_b_1tok");
@@ -247,10 +236,7 @@ fn prefix_cache_r60_180b_4k_l1_l2_l3_live() {
 
     let (m2, ttft2) = run_greedy_cached(&runner1, &prompt_b_1tok, plan.clone(), 24, 248046);
     assert_eq!((m2.cache_tier, m2.cached_tokens), (2, 4096));
-    assert_eq!(
-        m2.generated, cold_b.generated_ids,
-        "L2 4K DFlash2 greedy parity"
-    );
+    assert_eq!(m2.generated, cold_b.generated_ids, "L2 4K greedy parity");
 
     let mut prompt_l1 = prompt_b_1tok.clone();
     prompt_l1.extend_from_slice(&m2.generated[..m2.generated.len() - 1]);
@@ -268,8 +254,7 @@ fn prefix_cache_r60_180b_4k_l1_l2_l3_live() {
     runner1.flush_nvme_cache().expect("flush L2 NVMe");
     drop(runner1);
 
-    let runner2 = FlashNextRunner::load_with_spec(&model_path, &opts, Some(&draft_path), spec_cfg)
-        .expect("reload runner2");
+    let runner2 = FlashNextRunner::load(&model_path, &opts).expect("reload runner2");
     let cold_c = runner2
         .forward_greedy_parity(&prompt_c_1tok, 24)
         .expect("cold baseline prompt_c_1tok");

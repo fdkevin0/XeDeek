@@ -62,8 +62,6 @@ pub enum HfDraftFamily {
     Eagle3,
     /// Qwen4 Native MTP (`mtp.*` inside target dir / `model_extra_tensors.safetensors` or standalone dir).
     Qwen4Mtp,
-    /// Inkling-2-Mini 3-layer DSpark MTP (`mtp.safetensors`).
-    DsparkMtp,
     /// Mistral 5 (`NemoChonk`) embedded depth-3 MoE MTP (`mtp_layers.0.*`).
     NemoChonkMtp,
 }
@@ -82,10 +80,6 @@ pub struct HfDynamicHcMeta {
 }
 
 /// Complete Pass-1 metadata manifest for a local HuggingFace Safetensors directory.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "public manifest struct with independent checkpoint capability flags"
-)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct HfDirManifest {
     /// Canonical or supplied HuggingFace checkpoint directory path.
@@ -116,8 +110,6 @@ pub struct HfDirManifest {
     pub has_vision: bool,
     /// `true` if all 31 Qwen4 Native `mtp.*` tensors are present in this HF directory.
     pub has_embedded_mtp: bool,
-    /// `true` if Inkling-2-Mini `mtp.safetensors` DSpark weights are present in this HF directory.
-    pub has_dspark_mtp: bool,
     /// `true` if Layer-1 real PLE weights (`ple.key_proj` + `ngram_embedding.shard_*`) are present.
     pub has_real_ple: bool,
     /// Parsed Layer-1 PLE metadata and zero-copy shard spans when `has_real_ple == true`.
@@ -160,7 +152,6 @@ impl HfDirManifest {
             layer_prefix,
             has_vision: false,
             has_embedded_mtp: false,
-            has_dspark_mtp: false,
             has_real_ple: false,
             ple_meta: None,
             layer_dhc: Vec::new(),

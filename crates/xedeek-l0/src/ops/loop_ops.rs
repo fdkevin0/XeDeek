@@ -1,5 +1,5 @@
-//! Sliding-window attention (`esimd_swa_attn.cpp.o`, `head_dim=128`) and Inkling-2-Mini /
-//! DSpark looped-depth ESIMD (`esimd_loop_ops.cpp.o`) launchers.
+//! Sliding-window attention (`esimd_swa_attn.cpp.o`, `head_dim=128`) and Inkling-2-Mini
+//! looped-depth ESIMD (`esimd_loop_ops.cpp.o`) launchers.
 
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 

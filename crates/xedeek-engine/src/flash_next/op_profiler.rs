@@ -15,7 +15,7 @@ use crate::flash_next::runtime_ops::reset_states;
 #[cfg(test)]
 use crate::flash_next::verify::target_verify::{commit_verify, verify_batch_argmax};
 #[cfg(test)]
-use crate::flash_next::verify::VerifyWorkspace;
+use crate::flash_next::verify::verify_ws::VerifyWorkspace;
 use crate::linear_dispatch::LinearWeight;
 use crate::EngineError;
 
@@ -493,7 +493,7 @@ pub(crate) fn profile_verify_m2_ops(
 ) -> Result<OpProfileReport, EngineError> {
     let s = measure_steps.max(1);
     if !prompt_ids.is_empty() {
-        vws.ensure_allocated(model, &[])?;
+        vws.ensure_allocated(model)?;
     }
     let mut draft = None;
     let mut ids = [0i32; 2];

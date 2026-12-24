@@ -3,10 +3,9 @@
 
 use xedeek_l0::{
     AttnKernels, DeviceBuffer, Event, EventPool, GdnKernels, GdnRestoreReplay36lParams,
-    MiscKernels, PinnedHostBuffer,
+    PinnedHostBuffer,
 };
 
-use crate::dflash2::runner::DFlash2Runner;
 use crate::flash_next::decode::moe::{run_single_moe_step, SingleMoeRoutes};
 use crate::flash_next::decode::run_target_moe;
 use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
@@ -27,7 +26,6 @@ struct GdnReplayBuffers {
 }
 
 struct VerifyGpuBuffers {
-    d_aux_hidden: DeviceBuffer,
     gdn_replay: Option<GdnReplayBuffers>,
     d_qsa_k_idx_snap: Option<DeviceBuffer>,
     d_qsa_replay_qk: Option<DeviceBuffer>,
@@ -35,69 +33,6 @@ struct VerifyGpuBuffers {
     batch_moe: BatchDecodeScratch,
     ev_gdn_src_ready: Event,
     ev_gdn_snap_stages: [Event; 3],
-}
-
-/// Maps 0-indexed DFlash2 target `aux_layer_ids` onto Qwen4 HC-4 capture points.
-///
-/// Under Hyper-Connections (`HC-4`), layer `l`'s logical 1-stream output is produced by
-/// the next layer's (`l + 1`) `attn_hyper_connection` input mixer (`hc_input_mix`), and
-/// the final layer (`n_layers - 1`) is collapsed by `final_dhc` / final mixer.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct AuxCapturePlan {
-    capture_at_layer_input: Vec<i32>,
-    capture_at_final_mixer: Option<i32>,
-    num_aux: usize,
-}
-
-impl AuxCapturePlan {
-    pub(crate) const fn new() -> Self {
-        Self {
-            capture_at_layer_input: Vec::new(),
-            capture_at_final_mixer: None,
-            num_aux: 0,
-        }
-    }
-
-    pub(crate) fn build(aux_layer_ids: &[u32], n_layers: usize) -> Result<Self, EngineError> {
-        let mut capture_at_layer_input = vec![-1i32; n_layers];
-        let mut capture_at_final_mixer = None;
-        for (slot, &lid) in aux_layer_ids.iter().enumerate() {
-            let idx = lid as usize;
-            if idx >= n_layers {
-                return Err(EngineError::Runtime(format!(
-                    "aux_layer_id {lid} out of range (num_hidden_layers={n_layers})"
-                )));
-            }
-            if idx + 1 < n_layers {
-                capture_at_layer_input[idx + 1] = slot as i32;
-            } else {
-                capture_at_final_mixer = Some(slot as i32);
-            }
-        }
-        Ok(Self {
-            capture_at_layer_input,
-            capture_at_final_mixer,
-            num_aux: aux_layer_ids.len(),
-        })
-    }
-
-    #[must_use]
-    pub(crate) fn slot_for_layer_input(&self, layer: usize) -> Option<i32> {
-        self.capture_at_layer_input
-            .get(layer)
-            .copied()
-            .filter(|&slot| slot >= 0)
-    }
-
-    #[must_use]
-    pub(crate) const fn slot_for_final_mixer(&self) -> Option<i32> {
-        self.capture_at_final_mixer
-    }
-
-    #[must_use]
-    pub(crate) const fn num_aux(&self) -> i32 {
-        self.num_aux as i32
-    }
 }
 
 /// Active GDN state rollback strategy for the current speculative verify step.
@@ -157,8 +92,6 @@ impl VerifyQsaSnap {
 /// Allocates `0 B` VRAM until [`VerifyWorkspace::ensure_allocated`] is called.
 pub struct VerifyWorkspace {
     gpu: Option<VerifyGpuBuffers>,
-    aux_layer_ids: Vec<u32>,
-    aux_plan: AuxCapturePlan,
     tok_hist_snap: [i32; 2],
     last_verify_tokens: [i32; MAX_VERIFY_M],
     last_verify_pos_start: usize,
@@ -183,8 +116,6 @@ impl VerifyWorkspace {
     pub const fn new() -> Self {
         Self {
             gpu: None,
-            aux_layer_ids: Vec::new(),
-            aux_plan: AuxCapturePlan::new(),
             tok_hist_snap: [0, 0],
             last_verify_tokens: [0; MAX_VERIFY_M],
             last_verify_pos_start: 0,
@@ -211,28 +142,16 @@ impl VerifyWorkspace {
     }
 
     /// Lazily allocates GPU/pinned verify & rollback buffers on first use.
-    pub fn ensure_allocated(
-        &mut self,
-        model: &mut LoadedModel,
-        aux_layer_ids: &[u32],
-    ) -> Result<(), EngineError> {
-        if self.gpu.is_some() && self.aux_layer_ids == aux_layer_ids {
-            return Ok(());
-        }
-        let n_layers = model.layers.len();
-        let aux_plan = AuxCapturePlan::build(aux_layer_ids, n_layers)?;
-        self.aux_layer_ids = aux_layer_ids.to_vec();
-        self.aux_plan = aux_plan;
+    pub fn ensure_allocated(&mut self, model: &mut LoadedModel) -> Result<(), EngineError> {
         if self.gpu.is_some() {
             return Ok(());
         }
-
+        let n_layers = model.layers.len();
         model.ensure_gdn_rec_alt()?;
         let ctx = model.runtime.context().clone();
         let cfg = &model.config;
         let hidden = cfg.hidden_size as usize;
         let alloc = |n| DeviceBuffer::alloc_aligned(&ctx, n);
-        let d_aux_hidden = alloc((MAX_VERIFY_M * aux_layer_ids.len().max(1) * hidden * 2).max(64))?;
 
         let num_gdn = model.num_gdn_layers;
         let gdn_replay = if num_gdn > 0 {
@@ -293,7 +212,6 @@ impl VerifyWorkspace {
         let topk_bytes = MAX_VERIFY_M * GPU_VERIFY_TOPK * 4;
         self.verify_routes.ensure_layers(n_layers);
         self.gpu = Some(VerifyGpuBuffers {
-            d_aux_hidden,
             gdn_replay,
             d_qsa_k_idx_snap,
             d_qsa_replay_qk,
@@ -303,22 +221,6 @@ impl VerifyWorkspace {
             ev_gdn_snap_stages,
         });
         Ok(())
-    }
-
-    /// Returns device address of captured `[m, num_aux, hidden]` FP16 Target aux states.
-    #[must_use]
-    pub fn d_aux_hidden_addr(&self) -> u64 {
-        self.gpu
-            .as_ref()
-            .map_or(0, |g| g.d_aux_hidden.device_addr())
-    }
-
-    /// Borrows captured `[max_m, num_aux, hidden]` FP16 Target aux states as a typed [`DevBufRef`].
-    pub fn d_aux_hidden_ref(&self) -> Result<xedeek_l0::DevBufRef<'_, u16>, EngineError> {
-        self.gpu()?
-            .d_aux_hidden
-            .as_typed_ref::<u16>()
-            .map_err(EngineError::from)
     }
 
     /// Returns the active GDN rollback mode for the current verify step.
@@ -453,43 +355,6 @@ impl VerifyWorkspace {
         } else {
             0
         })
-    }
-
-    #[must_use]
-    pub(crate) fn aux_slot_for_layer_input(&self, layer: usize) -> Option<i32> {
-        self.aux_plan.slot_for_layer_input(layer)
-    }
-
-    #[must_use]
-    pub(crate) const fn aux_slot_for_final_mixer(&self) -> Option<i32> {
-        self.aux_plan.slot_for_final_mixer()
-    }
-
-    /// Captures a collapsed 1-stream `[m, hidden]` FP16 `hc_input_mix` tensor into
-    /// `d_aux_hidden[tok, slot, :]` (aligned with `RadixArk/Qwen4-35B-A3B-Dflash2`).
-    pub(crate) fn capture_aux_from_mixed_input(
-        &self,
-        model: &mut LoadedModel,
-        slot: i32,
-        mixed_addr: u64,
-        m_i32: i32,
-        row: usize,
-    ) -> Result<(), EngineError> {
-        let list = model.runtime.compute()?;
-        MiscKernels::new(&model.catalog).capture_aux_slice(
-            list,
-            mixed_addr,
-            self.d_aux_hidden_addr()
-                + (row * model.config.hidden_size as usize * self.aux_plan.num_aux() as usize * 2)
-                    as u64,
-            m_i32,
-            model.config.hidden_size as i32,
-            self.aux_plan.num_aux(),
-            slot,
-            None,
-            &[],
-        )?;
-        Ok(())
     }
 
     pub(crate) fn gdn_replay_targets(
@@ -665,58 +530,6 @@ impl VerifyWorkspace {
             model.ev_promo.wait()?;
             self.promo_ev_pending = false;
         }
-        Ok(())
-    }
-
-    pub(crate) fn read_tail_topk64(
-        &self,
-        tail_len: usize,
-        out_vals: &mut [f32; GPU_VERIFY_TOPK],
-        out_ids: &mut [i32; GPU_VERIFY_TOPK],
-    ) -> Result<(), EngineError> {
-        let gpu = self.gpu()?;
-        let last_row = (tail_len - 1) % MAX_VERIFY_M;
-        let start = last_row * GPU_VERIFY_TOPK * 4;
-        let end = start + GPU_VERIFY_TOPK * 4;
-        out_vals.copy_from_slice(bytemuck::cast_slice(
-            &gpu.batch_moe.h_topk_vals.as_bytes()[start..end],
-        ));
-        out_ids.copy_from_slice(bytemuck::cast_slice(
-            &gpu.batch_moe.h_topk_ids.as_bytes()[start..end],
-        ));
-        Ok(())
-    }
-
-    pub(crate) fn copy_aux_hidden_d2h(
-        &self,
-        model: &mut LoadedModel,
-        stage_buf: &mut PinnedHostBuffer,
-        n_bytes: usize,
-    ) -> Result<bool, EngineError> {
-        let Some(gpu) = self.gpu.as_ref() else {
-            return Ok(false);
-        };
-        let list = model.runtime.compute()?;
-        list.copy_d2h_at(stage_buf, 0, &gpu.d_aux_hidden, 0, n_bytes, None, &[])?;
-        list.synchronize()?;
-        Ok(true)
-    }
-
-    pub(crate) fn restore_aux_hidden_chunk(
-        &mut self,
-        model: &mut LoadedModel,
-        stage: &PinnedHostBuffer,
-        dflash2: &mut DFlash2Runner,
-        bytes: usize,
-        cm: usize,
-        pos: usize,
-    ) -> Result<(), EngineError> {
-        let gpu = self.gpu_mut()?;
-        let list = model.runtime.compute()?;
-        list.copy_h2d(&mut gpu.d_aux_hidden, stage, bytes, None, &[])?;
-        let aux = gpu.d_aux_hidden.as_typed_ref::<u16>()?;
-        dflash2.append_context_aux(&model.catalog, list, aux, cm, pos)?;
-        list.synchronize()?;
         Ok(())
     }
 
@@ -1107,7 +920,7 @@ mod tests {
         let mut model = load_flash_next_model(&dir, &opts)?;
         assert_eq!(model.lm_head.quant, expected);
         let mut vws = VerifyWorkspace::new();
-        vws.ensure_allocated(&mut model, &[])?;
+        vws.ensure_allocated(&mut model)?;
         let prompt = [100, 101, 102, 103, 104, 105, 106, 107];
         let (winner, logits) = prefill_tokens(&mut model, &prompt, 0, true, true)?;
         let score = logits.unwrap()[winner as usize];
@@ -1148,28 +961,6 @@ mod tests {
             [score.to_bits(); 2]
         );
         Ok(())
-    }
-
-    #[test]
-    fn aux_capture_plan_maps_each_layer_to_next_layer_hc_input_mix_and_handles_final_layer() {
-        let plan = AuxCapturePlan::build(&[1, 9, 17, 25, 33], 40).expect("valid 40L DFlash2 plan");
-        assert_eq!(plan.num_aux(), 5);
-        assert_eq!(plan.slot_for_layer_input(0), None);
-        assert_eq!(plan.slot_for_layer_input(1), None);
-        assert_eq!(plan.slot_for_layer_input(2), Some(0));
-        assert_eq!(plan.slot_for_layer_input(10), Some(1));
-        assert_eq!(plan.slot_for_layer_input(18), Some(2));
-        assert_eq!(plan.slot_for_layer_input(26), Some(3));
-        assert_eq!(plan.slot_for_layer_input(34), Some(4));
-        assert_eq!(plan.slot_for_final_mixer(), None);
-
-        let boundary = AuxCapturePlan::build(&[0, 39], 40).expect("valid boundary plan");
-        assert_eq!(boundary.num_aux(), 2);
-        assert_eq!(boundary.slot_for_layer_input(1), Some(0));
-        assert_eq!(boundary.slot_for_layer_input(39), None);
-        assert_eq!(boundary.slot_for_final_mixer(), Some(1));
-
-        assert!(AuxCapturePlan::build(&[40], 40).is_err());
     }
 
     #[test]

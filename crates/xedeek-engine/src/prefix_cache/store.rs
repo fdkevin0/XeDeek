@@ -31,15 +31,6 @@ pub(crate) struct StateLayout {
     pub total_bytes: usize,
 }
 
-/// Captured DFlash2 auxiliary hidden-state tail window (`<= 8` rows).
-#[derive(Debug, Clone)]
-pub(crate) struct AuxTailSnapshot {
-    pub data: Arc<[u16]>,
-    pub start_pos: i32,
-    pub rows: u32,
-    pub num_aux_layers: u32,
-}
-
 /// Transient checkpoint snapshot materialized only during D2H store or H2D restore from L2 NVMe.
 #[derive(Debug, Clone)]
 pub(crate) struct PrefixSnapshot {
@@ -48,7 +39,6 @@ pub(crate) struct PrefixSnapshot {
     pub tok_hist: [i32; 2],
     pub layout: StateLayout,
     pub state_bytes: Arc<Vec<u8>>,
-    pub aux_tail: Option<AuxTailSnapshot>,
     pub hot_expert_sketch: Vec<u16>,
 }
 
@@ -66,7 +56,6 @@ pub(crate) struct StagedSnapshot {
     pub tok_hist: [i32; 2],
     pub layout: StateLayout,
     pub payload: StagedPayload,
-    pub aux_tail: Option<AuxTailSnapshot>,
     pub hot_expert_sketch: Vec<u16>,
 }
 
@@ -97,7 +86,6 @@ impl StagedSnapshot {
             tok_hist: self.tok_hist,
             layout: self.layout,
             state_bytes: Arc::new(buf),
-            aux_tail: self.aux_tail,
             hot_expert_sketch: self.hot_expert_sketch,
         }
     }
@@ -237,7 +225,6 @@ pub(crate) fn match_nvme_meta(
     plan: PrefillPlan,
     prompt_ids: &[i32],
     need_logits: bool,
-    is_dflash2: bool,
     min_len: usize,
 ) -> Option<DiskCheckpointMeta> {
     let total = prompt_ids.len();
@@ -245,10 +232,6 @@ pub(crate) fn match_nvme_meta(
     while cap > min_len {
         let meta = nvme.find_longest(prompt_ids, cap, need_logits)?;
         let n = meta.token_count as usize;
-        if n == total && is_dflash2 && !meta.has_aux {
-            cap = n - 1;
-            continue;
-        }
         cap = plan.checkpoint(n, total);
         if cap == n {
             return (n > min_len).then_some(meta);
@@ -264,31 +247,14 @@ pub(crate) fn load_nvme_snapshot(
 ) -> Option<PrefixSnapshot> {
     let layout = layout_from_disk_meta(model, meta)?;
     let mut state = vec![0u8; layout.total_bytes];
-    let mut aux_vec = if meta.has_aux && meta.aux_elems > 0 {
-        vec![0u16; meta.aux_elems as usize]
-    } else {
-        Vec::new()
-    };
-    nvme.load_blob(
-        meta,
-        &mut state,
-        layout.total_bytes,
-        (!aux_vec.is_empty()).then_some(aux_vec.as_mut_slice()),
-    )
-    .ok()?;
-    let aux_tail = (!aux_vec.is_empty()).then(|| AuxTailSnapshot {
-        data: Arc::from(aux_vec),
-        start_pos: meta.aux_start_pos,
-        rows: meta.aux_rows,
-        num_aux_layers: meta.num_aux_layers,
-    });
+    nvme.load_blob(meta, &mut state, layout.total_bytes, None)
+        .ok()?;
     Some(PrefixSnapshot {
         tokens: meta.tokens.clone(),
         next_token: meta.has_next_token.then_some(meta.next_token),
         tok_hist: meta.tok_hist,
         layout,
         state_bytes: Arc::new(state),
-        aux_tail,
         hot_expert_sketch: meta.hot_expert_sketch.clone(),
     })
 }
@@ -310,13 +276,6 @@ pub(crate) fn finalize_staged_checkpoint(
     );
     meta.has_next_token = snap.next_token.is_some();
     meta.next_token = snap.next_token.unwrap_or(0);
-    if let Some(aux) = snap.aux_tail.as_ref() {
-        meta.has_aux = true;
-        meta.aux_start_pos = aux.start_pos;
-        meta.aux_rows = aux.rows;
-        meta.num_aux_layers = aux.num_aux_layers;
-        meta.aux_elems = aux.data.len() as u64;
-    }
     meta.gdn_conv_bytes = snap.layout.gdn_conv_bytes as u64;
     meta.gdn_rec_bytes = snap.layout.gdn_rec_bytes as u64;
     meta.qsa_num_pages = snap.layout.qsa_num_pages as u64;
@@ -327,12 +286,7 @@ pub(crate) fn finalize_staged_checkpoint(
     meta.tok_hist = snap.tok_hist;
     meta.hot_expert_sketch = snap.hot_expert_sketch;
     let state_len = snap.state_bytes.len();
-    store.store_async(
-        meta,
-        Some(snap.state_bytes),
-        state_len,
-        snap.aux_tail.map(|a| a.data),
-    );
+    store.store_async(meta, Some(snap.state_bytes), state_len, None);
 }
 
 #[inline]
@@ -393,20 +347,10 @@ pub(crate) fn format_moe_pruning_fingerprint(moe_top_p: f32, moe_min_k: i32) -> 
     }
 }
 
-// Aux rows concatenate target features in draft layer order. Equal widths can
-// describe different layers, even for two drafts of the same target.
-fn draft_layout_suffix(aux_layers: Option<&[u32]>) -> String {
-    aux_layers.map_or_else(String::new, |ids| format!("|df2_aux={ids:?}"))
-}
-
 /// Computes a deterministic model fingerprint invalidating stale L2 NVMe `.blk` pools across
-/// model, quantization, context, and draft feature layout edits.
+/// model, quantization, and context edits.
 #[must_use]
-pub fn compute_model_fingerprint(
-    hf_dir: &Path,
-    model: &LoadedModel,
-    aux_layers: Option<&[u32]>,
-) -> String {
+pub fn compute_model_fingerprint(hf_dir: &Path, model: &LoadedModel) -> String {
     let dir_fp = if model.hf_fingerprint.is_empty() {
         xedeek_hf::compute_hf_dir_fingerprint(hf_dir)
             .unwrap_or_else(|_| hf_dir.to_string_lossy().into_owned())
@@ -432,7 +376,6 @@ pub fn compute_model_fingerprint(
         }),
     );
     let moe_pruning = format_moe_pruning_fingerprint(model.moe_top_p, model.moe_min_k);
-    let draft = draft_layout_suffix(aux_layers);
     let arith = match model.prefill_plan {
         PrefillPlan::PageTail => 5,
         PrefillPlan::Chunked(_) if model.has_indirect_experts() => 4,
@@ -441,7 +384,7 @@ pub fn compute_model_fingerprint(
     // CPU and GPU reductions affect both recurrent state and the next token.
     // Bump this tag only for incompatible arithmetic changes.
     format!(
-        "xedeek-hf-fp32|dir={dir_fp}|gu={:?}|dn={:?}|kv={:?}|ple={ple_tag}|prec={prec_hash:016x}{moe_pruning}|ctx={}|vcap={}|l={}|h={}|layers=0..{}{draft}|arith={arith}",
+        "xedeek-hf-fp32|dir={dir_fp}|gu={:?}|dn={:?}|kv={:?}|ple={ple_tag}|prec={prec_hash:016x}{moe_pruning}|ctx={}|vcap={}|l={}|h={}|layers=0..{}|arith={arith}",
         model.gu_quant,
         model.dn_quant,
         model.kv_quant,
@@ -456,14 +399,6 @@ pub fn compute_model_fingerprint(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dflash2_cache_key_identifies_ordered_features_and_preserves_target_only_keys() {
-        let layout = draft_layout_suffix(Some(&[3, 12, 21]));
-        assert_ne!(layout, draft_layout_suffix(Some(&[3, 12, 22])));
-        assert_ne!(layout, draft_layout_suffix(Some(&[21, 12, 3])));
-        assert_eq!(draft_layout_suffix(None), "");
-    }
 
     #[test]
     fn offsets_follow_align64_section_order() {

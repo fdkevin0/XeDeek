@@ -9,7 +9,7 @@ use xedeek_l0::{
 };
 
 use crate::arena_upload::{define_arena_workspace, ArenaPlanner};
-use crate::causal_target::{DevSlice, MAX_VERIFY_M};
+use crate::causal_target::DevSlice;
 use crate::linear_dispatch::LinearWeight;
 use crate::moe::{DEV_HOT_META_SIZE_BYTES, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE};
 use crate::EngineError;
@@ -23,8 +23,6 @@ pub(crate) const INKLING_MAX_MOE_GROUPS: usize = 384;
 pub(crate) const INKLING_PREFILL_MOE_META_BYTES: usize = INKLING_MAX_MOE_GROUPS
     * (4 + 4 + PREFILL_META_GROUP_STRIDE * 12)
     + INKLING_BATCH_M * (4 + MAX_ROUTED_EXPERTS_CAP * 4);
-/// Pruned W4A16 draft LM head vocabulary size for DSpark (`6.1x` smaller than full 200K vocab).
-pub(crate) const INKLING_DSPARK_DRAFT_VOCAB: usize = 32_768;
 
 /// Options for loading [`InklingRunner`].
 #[derive(Debug, Clone)]
@@ -37,10 +35,6 @@ pub struct InklingLoadOptions {
     pub moe_top_p: f32,
     /// Minimum experts retained when `moe_top_p < 1.0`.
     pub moe_min_k: usize,
-    /// Optional built-in 3L DSpark MTP drafter path (HF directory with `mtp.safetensors` or direct `.safetensors` file).
-    pub dspark_mtp_path: Option<PathBuf>,
-    /// Speculative draft burst length `k` for DSpark (`1..=7`, default `7`).
-    pub dspark_draft_k: usize,
 }
 
 impl Default for InklingLoadOptions {
@@ -50,8 +44,6 @@ impl Default for InklingLoadOptions {
             max_ctx: 4096,
             moe_top_p: 1.0,
             moe_min_k: 8,
-            dspark_mtp_path: None,
-            dspark_draft_k: 7,
         }
     }
 }
@@ -141,7 +133,7 @@ define_arena_workspace! {
 }
 
 define_arena_workspace! {
-    /// Unified scratch workspace for `M=1` decode, `M=2..=8` speculative verify, and `M<=256` prefill.
+    /// Unified scratch workspace for `M=1` decode and `M<=256` chunked prefill.
     pub(crate) struct InklingWorkspace {
         spec: InklingWorkspaceSpec,
         plan: InklingWorkspacePlan,
@@ -179,91 +171,13 @@ define_arena_workspace! {
             d_slot_table_id,
             d_dev_hot_batch_meta,
             d_prefill_moe_meta,
-            d_swa_kv_backup,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct DsparkLayerWeights {
-    pub(crate) attn_norm: DevSlice,
-    pub(crate) dflare_norm: DevSlice,
-    pub(crate) q_norm: DevSlice,
-    pub(crate) k_norm: DevSlice,
-    pub(crate) k_norm_ctx: DevSlice,
-    pub(crate) mlp_norm: DevSlice,
-    pub(crate) qkv_w: DevSlice,
-    pub(crate) qkv_s: DevSlice,
-    pub(crate) kv_ctx_w: DevSlice,
-    pub(crate) kv_ctx_s: DevSlice,
-    pub(crate) o_w: DevSlice,
-    pub(crate) o_s: DevSlice,
-    pub(crate) gate_up_w: DevSlice,
-    pub(crate) gate_up_s: DevSlice,
-    pub(crate) down_w: DevSlice,
-    pub(crate) down_s: DevSlice,
-    pub(crate) is_local: bool,
-    pub(crate) kv_cap: usize,
-    pub(crate) k_cache: DevSlice,
-    pub(crate) v_cache: DevSlice,
-}
-
-pub(crate) struct DsparkState {
-    pub(crate) capture_taps: bool,
-    pub(crate) inter: usize,
-    pub(crate) weight_vram_bytes: u64,
-    pub(crate) kv_vram_bytes: u64,
-    pub(crate) ws_vram_bytes: u64,
-    pub(crate) weight_arena: DeviceArena,
-    #[expect(dead_code, reason = "owns resident DSpark KV slabs")]
-    pub(crate) kv_arena: DeviceArena,
-    pub(crate) ws_arena: DeviceArena,
-    pub(crate) h_markov_w1: PinnedHostBuffer,
-    pub(crate) h_draft_toks: PinnedHostBuffer,
-    pub(crate) layers: [DsparkLayerWeights; 3],
-    pub(crate) d_fuse_alpha: DevSlice,
-    pub(crate) d_mask_embed: DevSlice,
-    pub(crate) d_final_norm: DevSlice,
-    pub(crate) d_markov_dflare_norm: DevSlice,
-    pub(crate) d_rnn_w_sp: DevSlice,
-    pub(crate) d_rnn_w_h: DevSlice,
-    pub(crate) d_rnn_w_f: DevSlice,
-    pub(crate) d_rnn_bias: DevSlice,
-    pub(crate) d_hidden_out_w: DevSlice,
-    pub(crate) d_hidden_out_b: DevSlice,
-    pub(crate) d_rope_cos: DevSlice,
-    pub(crate) d_rope_sin: DevSlice,
-    pub(crate) d_taps: DevSlice,
-    pub(crate) d_mix: DevSlice,
-    pub(crate) d_kv_tmp: DevSlice,
-    pub(crate) d_f_ring: DevSlice,
-    pub(crate) d_block_x: DevSlice,
-    pub(crate) d_normed: DevSlice,
-    pub(crate) d_qkv: DevSlice,
-    pub(crate) d_attn_out: DevSlice,
-    pub(crate) d_gu: DevSlice,
-    pub(crate) d_swiglu: DevSlice,
-    pub(crate) d_c_f: DevSlice,
-    pub(crate) d_c_h: DevSlice,
-    pub(crate) d_state: DevSlice,
-    pub(crate) d_raw_rnn: DevSlice,
-    pub(crate) d_delta_h: DevSlice,
-    pub(crate) d_cand_val: DevSlice,
-    pub(crate) d_cand_tok_raw: DevSlice,
-    pub(crate) d_cand_tok: DevSlice,
-    pub(crate) d_cand_scores: DevSlice,
-    pub(crate) d_draft_toks: DevSlice,
-    pub(crate) draft_vocab: usize,
-    pub(crate) d_draft_lm_w: DevSlice,
-    pub(crate) d_draft_lm_s: DevSlice,
-    pub(crate) d_draft_vocab_map: DevSlice,
-}
-
-/// Pure Safe Rust `Inkling-2-Mini` Looped MoE runner with optional built-in 3L `DSparkMtpDrafter`.
+/// Pure Safe Rust `Inkling-2-Mini` Looped MoE runner.
 pub struct InklingRunner {
     pub(crate) model_name: String,
-    pub(crate) hf_dir: PathBuf,
-    pub(crate) ctx: L0Context,
     pub(crate) runtime: L0Runtime,
     pub(crate) catalog: KernelCatalog,
     pub(crate) cfg: ModelConfig,
@@ -274,6 +188,7 @@ pub struct InklingRunner {
     pub(crate) kv_vram_bytes: u64,
     pub(crate) workspace_vram_bytes: u64,
     pub(crate) weight_arena: DeviceArena,
+    #[expect(dead_code, reason = "owns resident Inkling Q8 KV slabs")]
     pub(crate) kv_arena: DeviceArena,
     pub(crate) workspace_arena: DeviceArena,
     pub(crate) h_embed_tokens: PinnedHostBuffer,
@@ -285,25 +200,19 @@ pub struct InklingRunner {
     pub(crate) d_cross_pass_kv_q: DevSlice,
     pub(crate) d_final_norm: DevSlice,
     pub(crate) lm_head: LinearWeight,
-    pub(crate) d_draft_vocab_map: DevSlice,
     pub(crate) layers: Vec<InklingLayerWeights>,
     pub(crate) visits: Vec<InklingVisit>,
     pub(crate) ws: InklingWorkspace,
-    pub(crate) num_local_visits: usize,
-    pub(crate) swa_snapshot_pos_start: i32,
-    pub(crate) swa_snapshot_m: usize,
     pub(crate) moe_top_p: f32,
     pub(crate) moe_min_k: usize,
     pub(crate) moe_k_eff_calls: u64,
-    pub(crate) dspark_draft_k: usize,
-    pub(crate) dspark: Option<DsparkState>,
 }
 
 pub(crate) fn alloc_visits(
     ctx: &L0Context,
     cfg: &ModelConfig,
     max_ctx: usize,
-) -> Result<(DeviceArena, Vec<InklingVisit>, u64, usize), EngineError> {
+) -> Result<(DeviceArena, Vec<InklingVisit>, u64), EngineError> {
     let (n_layers, loop_s, loop_e, loop_c) = (
         cfg.num_hidden_layers as usize,
         cfg.loop_start_layer as usize,
@@ -326,10 +235,9 @@ pub(crate) fn alloc_visits(
     let mut planner = ArenaPlanner::for_device(ctx);
     let (kv_dim, n_kv_heads) = (cfg.kv_dim() as usize, cfg.num_key_value_heads as usize);
     let mut kv_plans = Vec::with_capacity(schedule.len());
-    let (mut kv_bytes, mut num_local) = (0u64, 0usize);
+    let mut kv_bytes = 0u64;
     for &(l, _) in &schedule {
         let g = is_glob(l);
-        num_local += usize::from(!g);
         let slots = if g { max_ctx } else { swa_win };
         // Per-head Q8_0: int8[slots, num_kv_heads, 128] + f32[slots, num_kv_heads].
         let (data_b, scale_b) = (slots * kv_dim, slots * n_kv_heads * 4);
@@ -361,14 +269,13 @@ pub(crate) fn alloc_visits(
             v_sconv_ring: DevSlice::null(),
         });
     }
-    Ok((materialized.into_arena(), visits, kv_bytes, num_local))
+    Ok((materialized.into_arena(), visits, kv_bytes))
 }
 
 pub(crate) fn alloc_workspace(
     ctx: &L0Context,
     cfg: &ModelConfig,
     mut visits: Vec<InklingVisit>,
-    num_local: usize,
     max_qrgs: usize,
 ) -> Result<(DeviceArena, InklingWorkspace, Vec<InklingVisit>, u64), EngineError> {
     let mut planner = ArenaPlanner::for_device(ctx);
@@ -381,17 +288,12 @@ pub(crate) fn alloc_workspace(
         cfg.active_lm_head_vocab as usize,
         cfg.num_experts as usize,
     );
-    let (qrgs, rank, swa) = (
-        max_qrgs.max(6560),
-        INKLING_CROSS_PASS_RANK as usize,
-        cfg.swa_window_size as usize,
-    );
+    let (qrgs, rank) = (max_qrgs.max(6560), INKLING_CROSS_PASS_RANK as usize);
     let (m, pairs) = (INKLING_BATCH_M, INKLING_BATCH_M * tk);
-    let swa_slot_bytes = kv + (cfg.num_key_value_heads as usize) * 4;
 
     let ws_plan = planner.reserve_layout::<InklingWorkspace>(InklingWorkspaceSpec {
         d_tokens: m * 4,
-        d_out_tokens: MAX_VERIFY_M * 4,
+        d_out_tokens: 4,
         d_residual: m * h * 2,
         d_res_post_attn: m * h * 2,
         d_prelude: m * h * 2,
@@ -416,18 +318,13 @@ pub(crate) fn alloc_workspace(
         d_ctrl_d: m * 3 * rank * 4,
         d_router_logits: m * ne * 4,
         d_logits: vocab * 4,
-        d_logits_f16: MAX_VERIFY_M * vocab * 2,
+        d_logits_f16: vocab * 2,
         d_argmax_vals: 64 * 4,
         d_argmax_idxs: 64 * 4,
         d_moe_k_eff_accum: 4,
         d_slot_table_id: ne * 2,
         d_dev_hot_batch_meta: DEV_HOT_META_SIZE_BYTES,
         d_prefill_moe_meta: INKLING_PREFILL_MOE_META_BYTES,
-        d_swa_kv_backup: if num_local > 0 && swa > 0 {
-            num_local * (MAX_VERIFY_M - 1) * 2 * swa_slot_bytes
-        } else {
-            0
-        },
     })?;
 
     let (rb, kv_rb) = (

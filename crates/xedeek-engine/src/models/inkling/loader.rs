@@ -18,7 +18,7 @@ use xedeek_l0::{
 };
 
 use crate::arena_upload::{run_two_pass, WeightPass};
-use crate::causal_target::{DevSlice, ExpertQuant, MAX_VERIFY_M};
+use crate::causal_target::{DevSlice, ExpertQuant};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::EngineError;
 
@@ -28,8 +28,7 @@ use super::state::{
 };
 
 impl InklingRunner {
-    /// Loads a real `Inkling-2-Mini` HuggingFace Safetensors directory (and optional `DSpark` MTP
-    /// drafter) 100% into VRAM.
+    /// Loads a real `Inkling-2-Mini` HuggingFace Safetensors directory 100% into VRAM.
     pub fn load(hf_dir: impl AsRef<Path>, opts: &InklingLoadOptions) -> Result<Self, EngineError> {
         let t0 = Instant::now();
         let hf_dir = hf_dir.as_ref();
@@ -71,13 +70,8 @@ impl InklingRunner {
         let active_vocab = cfg.active_lm_head_vocab as usize;
         let mut runner = Self {
             model_name,
-            hf_dir: hf_dir.to_path_buf(),
-            h_io_buf: PinnedHostBuffer::alloc_aligned(
-                &ctx,
-                (INKLING_BATCH_M + MAX_VERIFY_M + 1) * 4,
-            )?,
+            h_io_buf: PinnedHostBuffer::alloc_aligned(&ctx, (INKLING_BATCH_M + 2) * 4)?,
             h_logits_f32: PinnedHostBuffer::alloc_aligned(&ctx, active_vocab * 4)?,
-            ctx,
             runtime,
             catalog,
             cfg,
@@ -97,22 +91,13 @@ impl InklingRunner {
             d_cross_pass_kv_q: loaded.d_cross_pass_kv_q,
             d_final_norm: loaded.d_final_norm,
             lm_head: loaded.lm_head,
-            d_draft_vocab_map: DevSlice::null(),
             layers: loaded.layers,
             visits: arenas.visits,
             ws: arenas.ws,
-            num_local_visits: arenas.num_local_visits,
-            swa_snapshot_pos_start: -1,
-            swa_snapshot_m: 0,
             moe_top_p: opts.moe_top_p.clamp(0.01, 1.0),
             moe_min_k: opts.moe_min_k.clamp(1, cfg.num_experts_per_tok as usize),
             moe_k_eff_calls: 0,
-            dspark_draft_k: opts.dspark_draft_k.clamp(1, xedeek_l0::DSPARK_MAX_DRAFTS),
-            dspark: None,
         };
-        if let Some(dp) = &opts.dspark_mtp_path {
-            runner.load_dspark_mtp(dp)?;
-        }
         runner.reset_state()?;
         runner.load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(runner)
@@ -126,7 +111,6 @@ struct InklingRuntimeArenas {
     ws: super::state::InklingWorkspace,
     kv_vram_bytes: u64,
     workspace_vram_bytes: u64,
-    num_local_visits: usize,
 }
 
 fn alloc_inkling_runtime_arenas(
@@ -136,9 +120,9 @@ fn alloc_inkling_runtime_arenas(
     max_ctx: usize,
     max_qrgs_rows: usize,
 ) -> Result<InklingRuntimeArenas, EngineError> {
-    let (kv_arena, visits, kv_vram_bytes, num_local_visits) = alloc_visits(ctx, cfg, max_ctx)?;
+    let (kv_arena, visits, kv_vram_bytes) = alloc_visits(ctx, cfg, max_ctx)?;
     let (mut workspace_arena, ws, visits, workspace_vram_bytes) =
-        alloc_workspace(ctx, cfg, visits, num_local_visits, max_qrgs_rows)?;
+        alloc_workspace(ctx, cfg, visits, max_qrgs_rows)?;
     let list = runtime.compute()?;
     init_identity_slot_table(
         ctx,
@@ -154,7 +138,6 @@ fn alloc_inkling_runtime_arenas(
         ws,
         kv_vram_bytes,
         workspace_vram_bytes,
-        num_local_visits,
     })
 }
 

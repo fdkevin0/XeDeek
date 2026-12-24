@@ -39,11 +39,11 @@ pub mod vocab;
 pub use config_parse::draft_parse::should_offload_qwen4_mtp_experts;
 pub use config_parse::sniffer;
 pub use config_parse::{
-    compute_hf_dir_fingerprint, detect_draft_family, detect_model_family, dir_has_dspark_mtp,
-    dir_has_embedded_mtp, dir_has_vision_weights, estimate_draft_vram_reserve_bytes,
-    has_available_draft, inspect_hf_dir, inspect_hf_draft_dir, load_qwen4_mtp_manifest_and_vocab,
-    resolve_tokenizer_path, HfDirManifest, HfDraftFamily, HfDynamicHcMeta, HfPleDtype, HfPleMeta,
-    HfPleShardSpan, PleRamQuant, EXPECTED_MTP_TENSORS,
+    compute_hf_dir_fingerprint, detect_draft_family, detect_model_family, dir_has_embedded_mtp,
+    dir_has_vision_weights, estimate_draft_vram_reserve_bytes, has_available_draft, inspect_hf_dir,
+    inspect_hf_draft_dir, load_qwen4_mtp_manifest_and_vocab, resolve_tokenizer_path, HfDirManifest,
+    HfDraftFamily, HfDynamicHcMeta, HfPleDtype, HfPleMeta, HfPleShardSpan, PleRamQuant,
+    EXPECTED_MTP_TENSORS,
 };
 pub use error::HfError;
 pub use gguf::{
@@ -56,10 +56,7 @@ pub use hf::{
     select_gguf_repo_files, HfClient, RepoDownloadOptions, RepoDownloadProgress, RepoFileEntry,
     RepoProgressCallback,
 };
-pub use inkling::{
-    extract_inkling_pruned_lm_head, load_dspark_mtp_weights, load_inkling_experts_layer,
-    load_inkling_f32, load_inkling_linear, DsparkLayerPacked,
-};
+pub use inkling::{load_inkling_experts_layer, load_inkling_f32, load_inkling_linear};
 pub use load::{
     concat_packed_linears, extract_pruned_lm_head_from_hf, f32_slice_to_f16_bits,
     load_conv1d_tap_major_f32, load_deinterleaved_q_gate, load_dynamic_hc, load_fused_gate_up,
@@ -76,8 +73,6 @@ pub use mxfp4::{
 };
 pub use prequant::{loader_has_nvfp4, loader_has_prequant, MoeQuantMode};
 pub use quant_ext::{dequantize_ple_q8_row, fp8_e4m3fn_lut};
-pub use safetensors::{
-    write_safetensors, SafetensorsLoader, SafetensorsOutputTensor, MTP_TENSORS_FILENAME,
-};
+pub use safetensors::{write_safetensors, SafetensorsLoader, SafetensorsOutputTensor};
 pub use source::{inspect_gguf, inspect_model_path, is_supported_model_path, CheckpointSource};
 pub use vocab::{build_byte_level_vocab, byte_level_char, load_split_bpe_pruned_vocab_map};

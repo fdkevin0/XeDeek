@@ -227,7 +227,6 @@ fn qwen4_mtp_live_parity_and_acceptance() {
     let mut model = load_flash_next_model(&model_path, &parity_options()).expect("load target");
     let mut dec = SpeculativeDecoder::new(&mut model, &model_path, SpecDecodeConfig::default())
         .expect("load MTP");
-    assert!(dec.is_mtp(), "expected Qwen4 MTP backend");
     let _ = dec
         .generate(
             &mut model,
@@ -306,7 +305,6 @@ fn check_draft_widths<const N: usize>(
     let greedy = SamplingParams::greedy();
     let mut check = |tag: &str, cfg, widths: std::ops::RangeInclusive<usize>| {
         let mut dec = SpeculativeDecoder::new(&mut model, model_path, cfg).expect("load MTP");
-        assert!(dec.is_mtp());
         let _ = dec
             .generate(&mut model, warmup, 16, -1, &greedy)
             .expect("warmup MTP");

@@ -32,7 +32,7 @@ use crate::prequant::{
     MoeQuantMode, PreQuantFormat,
 };
 use crate::quant_ext::align_up_u64;
-use crate::safetensors::{SafetensorsLoader, MTP_TENSORS_FILENAME};
+use crate::safetensors::SafetensorsLoader;
 use crate::HfError;
 use draft_parse::{
     estimate_qwen4_mtp_vram, has_dflash2_config_markers, has_eagle3_config_markers,
@@ -46,9 +46,6 @@ use family::{detect_model_family_raw, is_nemochonk_params};
 
 /// Auto-detects the speculative drafter family ([`HfDraftFamily`]) from a local HF directory.
 pub fn detect_draft_family(hf_dir: &Path) -> Result<HfDraftFamily, HfError> {
-    if dir_has_dspark_mtp(hf_dir) {
-        return Ok(HfDraftFamily::DsparkMtp);
-    }
     if dir_has_nemochonk_mtp(hf_dir) {
         return Ok(HfDraftFamily::NemoChonkMtp);
     }
@@ -86,7 +83,7 @@ pub fn detect_draft_family(hf_dir: &Path) -> Result<HfDraftFamily, HfError> {
         }
     }
     Err(HfError::InvalidInput(format!(
-        "could not detect supported drafter family (DFlash2, EAGLE-3, Qwen4-MTP, or DSpark-MTP) in {}",
+        "could not detect supported drafter family (DFlash2, EAGLE-3, or Qwen4/NemoChonk MTP) in {}",
         hf_dir.display()
     )))
 }
@@ -153,22 +150,6 @@ pub fn dir_has_embedded_mtp(hf_dir: &Path) -> bool {
         && SafetensorsLoader::open(hf_dir).is_ok_and(|l| loader_has_embedded_mtp(&l))
 }
 
-/// Returns `true` if `path` contains Inkling-2-Mini 3-layer DSpark MTP weights.
-#[must_use]
-pub fn dir_has_dspark_mtp(path: &Path) -> bool {
-    if crate::gguf::is_gguf_model_path(path) {
-        return false;
-    }
-    let st_path = if path.is_dir() {
-        path.join(MTP_TENSORS_FILENAME)
-    } else {
-        path.to_path_buf()
-    };
-    st_path.is_file()
-        && SafetensorsLoader::open_single_file(&st_path)
-            .is_ok_and(|l| l.has("markov_head.markov_w1.weight") && l.has("fuse_weight"))
-}
-
 /// Returns `true` if a standalone `draft_model` is configured or `model_dir` has embedded MTP.
 #[must_use]
 pub fn has_available_draft(model_dir: &Path, draft_model: Option<&Path>) -> bool {
@@ -177,9 +158,7 @@ pub fn has_available_draft(model_dir: &Path, draft_model: Option<&Path>) -> bool
     {
         return false;
     }
-    draft_model.is_some_and(|p| !p.as_os_str().is_empty())
-        || dir_has_embedded_mtp(model_dir)
-        || dir_has_dspark_mtp(model_dir)
+    draft_model.is_some_and(|p| !p.as_os_str().is_empty()) || dir_has_embedded_mtp(model_dir)
 }
 
 /// Resolves the tokenizer JSON path for `model_dir`.
@@ -210,7 +189,7 @@ pub fn estimate_draft_vram_reserve_bytes(target_dir: &Path, draft_dir: Option<&P
     }
     let dir = match draft_dir {
         Some(d) => d,
-        None if dir_has_embedded_mtp(target_dir) || dir_has_dspark_mtp(target_dir) => target_dir,
+        None if dir_has_embedded_mtp(target_dir) => target_dir,
         None => return 0,
     };
     inspect_hf_draft_dir(dir).map_or(512 * 1024 * 1024, |m| m.draft_reserve_bytes)
@@ -241,7 +220,6 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
     });
     let has_nemochonk_mtp = is_nc && loader_has_nemochonk_mtp(&loader);
     let has_embedded_mtp = loader_has_qwen4_mtp(&loader) || has_nemochonk_mtp;
-    let has_dspark_mtp = dir_has_dspark_mtp(hf_dir);
 
     let parsed = match family {
         ModelFamily::FlashNextMoe => parse_flash_next_manifest(&raw, &hf_cfg, &loader, prequant)?,
@@ -256,9 +234,7 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
         }
     };
 
-    let draft_family = if has_dspark_mtp {
-        Some(HfDraftFamily::DsparkMtp)
-    } else if has_nemochonk_mtp {
+    let draft_family = if has_nemochonk_mtp {
         Some(HfDraftFamily::NemoChonkMtp)
     } else if has_embedded_mtp {
         Some(HfDraftFamily::Qwen4Mtp)
@@ -267,7 +243,6 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
     };
     let draft_reserve_bytes = match draft_family {
         Some(HfDraftFamily::Qwen4Mtp) => estimate_qwen4_mtp_vram(&parsed.config),
-        Some(HfDraftFamily::DsparkMtp) => 384 * 1024 * 1024,
         Some(HfDraftFamily::NemoChonkMtp) => 128 * 1024 * 1024,
         _ => 0,
     };
@@ -287,7 +262,6 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
         layer_prefix: parsed.layer_prefix,
         has_vision,
         has_embedded_mtp,
-        has_dspark_mtp,
         has_real_ple: parsed.ple_meta.is_some(),
         ple_meta: parsed.ple_meta,
         layer_dhc: parsed.layer_dhc,
@@ -302,12 +276,6 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
 /// Inspects a local HuggingFace speculative drafter directory in `< 5 ms`.
 pub fn inspect_hf_draft_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
     match detect_draft_family(hf_dir)? {
-        HfDraftFamily::DsparkMtp => {
-            let mut m = inspect_hf_dir(hf_dir)?;
-            m.draft_family = Some(HfDraftFamily::DsparkMtp);
-            m.draft_reserve_bytes = 384 * 1024 * 1024;
-            Ok(m)
-        }
         HfDraftFamily::Qwen4Mtp => {
             let hf_cfg = read_config_json(hf_dir)?;
             let config = parse_qwen4_mtp_config(&hf_cfg, 32_768)?;

@@ -712,7 +712,7 @@ pub struct DFlashTargetRef<'a> {
 }
 
 /// Lazy device buffer (`0 B` VRAM until [`AuxCaptureBuf::ensure_allocated`]) capturing
-/// multi-layer Target hidden states `[m, num_aux, hidden]` FP16 for DFlash2 / EAGLE-3 / DSpark.
+/// multi-layer Target hidden states `[m, num_aux, hidden]` FP16 for DFlash2 / EAGLE-3.
 #[derive(Default)]
 pub struct AuxCaptureBuf {
     d_aux_hidden: Option<DeviceBuffer>,
@@ -855,7 +855,7 @@ pub struct PrefixRestore {
     pub exact_next_token: Option<i32>,
 }
 
-/// Output returned by [`CausalTarget::generate_custom_speculative`] (EAGLE-3 / DSpark MTP).
+/// Output returned by [`CausalTarget::generate_custom_speculative`] (EAGLE-3 / embedded MTP).
 #[derive(Debug, Clone, Default)]
 pub struct CustomSpecOutput {
     /// Generated token IDs (including EOS if reached).
@@ -957,7 +957,7 @@ pub trait CausalTarget: Send + 'static {
     fn commit_verify(&mut self, _n_valid: usize) -> Result<(), EngineError> {
         Err(EngineError::Runtime("commit_verify not supported".into()))
     }
-    /// Returns `true` when target owns a custom speculative drafter (EAGLE-3 or DSpark MTP).
+    /// Returns `true` when target owns a custom speculative drafter (EAGLE-3 or embedded MTP).
     fn has_custom_speculative(&self) -> bool {
         false
     }

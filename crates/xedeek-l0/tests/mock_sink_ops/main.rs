@@ -4,13 +4,12 @@
 use xedeek_l0::{
     AttnGateType, AttnKernels, ComputeSink, Dflash2FusedRmsnormConvPrepParams, Dflash2Kernels,
     Dflash2KvAppendArgs, DhcFused2kArgs, DhcWeightFormat, DsaIndexerScoresArgs, DsaKvScatterArgs,
-    DsaMqa256FwdArgs, DsparkMarkovRerankArgmaxArgs, DsparkMarkovStepArgs, GdnAbConv1dSiluParams,
-    GdnConv1dArgs, GdnKernels, GdnRecurrentBatchedParams, GptOssRouterArgs, Gqa64SinkKernels,
-    Gqa64SinkParams, GqaDecode256Args, GqaFlashDecodeParams, GqaXmxPrefill128Args, GroupCount,
-    GroupSize, HotKernel, InklingControllerV2Params, InklingDepthNormParams,
-    InklingF16SoftcapArgmaxArgs, InklingMoeRouterTopkParams, Kernel, KernelArg, KernelCatalog,
-    KernelUnit, L0Error, LaunchArgs, LayerNormF16Args, LoopKernels, MiscKernels,
-    MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams,
+    DsaMqa256FwdArgs, GdnAbConv1dSiluParams, GdnConv1dArgs, GdnKernels, GdnRecurrentBatchedParams,
+    GptOssRouterArgs, Gqa64SinkKernels, Gqa64SinkParams, GqaDecode256Args, GqaFlashDecodeParams,
+    GqaXmxPrefill128Args, GroupCount, GroupSize, HotKernel, InklingControllerV2Params,
+    InklingDepthNormParams, InklingF16SoftcapArgmaxArgs, InklingMoeRouterTopkParams, Kernel,
+    KernelArg, KernelCatalog, KernelUnit, L0Error, LaunchArgs, LayerNormF16Args, LoopKernels,
+    MiscKernels, MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams,
     MlaRouterArgs, MoeBuildPrefillHotMetaParams, MoeDownReduceArgs, MoeKernels,
     MoeM1DownAccumParams, MoeM1GateUpParams, MoeW4a16DownAccumHcInjectParams, Mxfp4Kernels,
     NemoChonkGdpStepArgs, NemoChonkKernels, NemoChonkRouterArgs, Nvfp4Kernels, PagedKvBufs,
@@ -18,7 +17,7 @@ use xedeek_l0::{
     RecordingComputeSink, SwaAttnDecodeParams, W4a16HcInjectArgs, W4a16Kernels,
     W4a16LinearSplitArgs, WideResReadRmsNormArgs, WideResWriteArgs, ZeArgKind, ZeArgSchema,
     ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZePayloadArg, ZebinBlob, ZebinBundle, ZebinPack,
-    ZebinPackEntry, DEFAULT_DEVICE_ARCH, DSPARK_CANDS, DSPARK_MARKOV_RANK, INKLING_HIDDEN,
+    ZebinPackEntry, DEFAULT_DEVICE_ARCH, INKLING_HIDDEN,
 };
 
 mod core_ops;

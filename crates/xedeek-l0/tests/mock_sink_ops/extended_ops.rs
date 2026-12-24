@@ -8,13 +8,11 @@ use xedeek_l0::{
     Dflash2FusedConvFinishRmsnormArgs, Dflash2FusedConvProjPrepArgs,
     Dflash2FusedQkvBidirAttnParams, Dflash2Kernels, Dflash2RmsnormF32ToF16Params,
     Dflash2SelectorGatesArgs, Dflash2TopkCandidatesArgs, Dhc4NormDownSiluParams, DhcUpGatedMixArgs,
-    DhcWeightFormat, DsparkAttnParams, DsparkBlockQkRopeArgs, DsparkInitBlockParams,
-    DsparkMarkovPreArgs, DsparkMixArgs, DsparkStoreCtxKvArgs, DsparkTopk256F16Params, GdnKernels,
-    GdnRecurrentBatchedParams, GdnRestoreReplay36lParams, GqaSparseDecode256Params,
-    GqaUsmSparseDecode256Params, GroupCount, GroupSize, InklingAttnPrepStoreQ8Params,
-    InklingOProjSconvResArgs, InklingQrgsKvW4a16Params, InklingSconvResBatchedArgs, LoopKernels,
-    MiscKernels, MoeDownSconvResParams, NemoChonkKernels, QknormPropeKvwriteWithIdxParams,
-    SwaAttnVerifyParams, ZebinPack, DSPARK_MARKOV_RANK, INKLING_HIDDEN,
+    DhcWeightFormat, GdnKernels, GdnRecurrentBatchedParams, GdnRestoreReplay36lParams,
+    GqaSparseDecode256Params, GqaUsmSparseDecode256Params, GroupCount, GroupSize,
+    InklingAttnPrepStoreQ8Params, InklingOProjSconvResArgs, InklingQrgsKvW4a16Params,
+    InklingSconvResBatchedArgs, LoopKernels, MiscKernels, MoeDownSconvResParams, NemoChonkKernels,
+    QknormPropeKvwriteWithIdxParams, SwaAttnVerifyParams, ZebinPack, INKLING_HIDDEN,
 };
 
 pub(crate) fn make_sink(require_schema: bool) -> RecordingComputeSink {
@@ -827,234 +825,6 @@ fn run_extended_dflash2_ops(catalog: &KernelCatalog, require_schema: bool) {
         .is_err());
 }
 
-fn run_extended_dspark_ops(catalog: &KernelCatalog, require_schema: bool) {
-    let loops = LoopKernels::new(catalog);
-    let mut sink = make_sink(require_schema);
-
-    let b0 = sink.alloc("b0", 65_536).unwrap();
-    let b1 = sink.alloc("b1", 65_536).unwrap();
-    let b2 = sink.alloc("b2", 65_536).unwrap();
-    let b3 = sink.alloc("b3", 65_536).unwrap();
-    let b4 = sink.alloc("b4", 65_536).unwrap();
-    let b5 = sink.alloc("b5", 65_536).unwrap();
-    let b6 = sink.alloc("b6", 65_536).unwrap();
-    let b7 = sink.alloc("b7", 65_536).unwrap();
-
-    loops
-        .inkling_dspark_mix(
-            &mut sink,
-            &DsparkMixArgs {
-                taps: b0,
-                b_count: 4,
-                tap_stride: 8,
-                fuse_alpha: b1,
-                n0: b2,
-                n1: b3,
-                n2: b4,
-                n3: b5,
-                out_mix: b6,
-                f_ring: b7,
-                hidden: 2048,
-                eps: 1e-6,
-                pos_start: 0,
-            },
-        )
-        .unwrap();
-    assert!(sink
-        .last_launch()
-        .unwrap()
-        .kernel_name
-        .contains("launch_inkling_dspark_mix"));
-    assert_eq!(sink.last_launch().unwrap().group_size, GroupSize::d1(16));
-    assert_eq!(sink.last_launch().unwrap().group_count, GroupCount::d1(16));
-
-    loops
-        .inkling_dspark_store_ctx_kv(
-            &mut sink,
-            &DsparkStoreCtxKvArgs {
-                kv_in: b0,
-                k_norm_ctx: b1,
-                rope_cos: b2,
-                rope_sin: b3,
-                k_cache: b4,
-                v_cache: b5,
-                b_count: 4,
-                n_kv: 4,
-                head_dim: 128,
-                cap: 512,
-                eps: 1e-6,
-                pos_start: 16,
-            },
-        )
-        .unwrap();
-    assert!(sink
-        .last_launch()
-        .unwrap()
-        .kernel_name
-        .contains("launch_inkling_dspark_store_ctx_kv"));
-    assert_eq!(sink.last_launch().unwrap().group_count, GroupCount::d1(16));
-
-    loops
-        .inkling_dspark_init_block(
-            &mut sink,
-            &DsparkInitBlockParams {
-                h_embed_tokens: b0,
-                embed_norm: b1,
-                mask_embed: b2,
-                block_x: b3,
-                anchor_tok: 42,
-                hidden: 2048,
-                eps: 1e-6,
-                ..Default::default()
-            },
-            8,
-        )
-        .unwrap();
-    assert!(sink
-        .last_launch()
-        .unwrap()
-        .kernel_name
-        .contains("launch_inkling_dspark_init_block"));
-    assert_eq!(sink.last_launch().unwrap().group_count, GroupCount::d1(8));
-
-    loops
-        .inkling_dspark_block_qk_rope(
-            &mut sink,
-            &DsparkBlockQkRopeArgs {
-                qkv: b0,
-                q_norm: b1,
-                k_norm: b2,
-                rope_cos: b3,
-                rope_sin: b4,
-                block_size: 8,
-                n_heads: 12,
-                n_kv: 3,
-                head_dim: 128,
-                eps: 1e-6,
-                pos_start: 16,
-            },
-        )
-        .unwrap();
-    assert!(sink
-        .last_launch()
-        .unwrap()
-        .kernel_name
-        .contains("launch_inkling_dspark_block_qk_rope"));
-    assert_eq!(
-        sink.last_launch().unwrap().group_count,
-        GroupCount::d1(8 * 15)
-    );
-
-    loops
-        .inkling_dspark_attn(
-            &mut sink,
-            &DsparkAttnParams {
-                qkv: b0,
-                k_cache: b1,
-                v_cache: b2,
-                attn_out: b3,
-                block_size: 8,
-                n_heads: 12,
-                n_kv: 3,
-                head_dim: 128,
-                cap: 512,
-                max_win: 256,
-                pos_start: 32,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(sink
-        .last_launch()
-        .unwrap()
-        .kernel_name
-        .contains("launch_inkling_dspark_attn"));
-    assert_eq!(
-        sink.last_launch().unwrap().group_count,
-        GroupCount::d1(8 * 12)
-    );
-
-    loops
-        .inkling_dspark_swiglu(&mut sink, b0, b1, 8, 1024)
-        .unwrap();
-    assert!(sink
-        .last_launch()
-        .unwrap()
-        .kernel_name
-        .contains("launch_inkling_dspark_swiglu"));
-    assert_eq!(
-        sink.last_launch().unwrap().group_count,
-        GroupCount::d1(8 * 16)
-    );
-    assert!(loops
-        .inkling_dspark_swiglu(&mut sink, b0, b1, 8, 96)
-        .is_err());
-
-    loops
-        .inkling_dspark_markov_pre(
-            &mut sink,
-            &DsparkMarkovPreArgs {
-                f_ring: b0,
-                normed_h: b1,
-                rnn_w_f: b2,
-                rnn_w_h: b3,
-                c_f: b4,
-                c_h: b5,
-                state: b6,
-                num_drafts: 7,
-                hidden: 2048,
-                rank: DSPARK_MARKOV_RANK as i32,
-                pos_start: 16,
-            },
-        )
-        .unwrap();
-    assert!(sink
-        .last_launch()
-        .unwrap()
-        .kernel_name
-        .contains("launch_inkling_dspark_markov_pre"));
-    assert_eq!(
-        sink.last_launch().unwrap().group_count,
-        GroupCount::d1(3 * DSPARK_MARKOV_RANK as u32)
-    );
-
-    loops
-        .inkling_dspark_topk256_f16(
-            &mut sink,
-            &DsparkTopk256F16Params {
-                base_logits_f16: b0,
-                cand_val: b1,
-                cand_tok: b2,
-                vocab_stride: 65_536,
-                argmax_vocab: 65_000,
-            },
-            7,
-        )
-        .unwrap();
-    assert!(sink
-        .last_launch()
-        .unwrap()
-        .kernel_name
-        .contains("launch_inkling_dspark_topk256_f16"));
-    assert_eq!(
-        sink.last_launch().unwrap().group_count,
-        GroupCount::d1(7 * 32)
-    );
-    assert!(loops
-        .inkling_dspark_topk256_f16(
-            &mut sink,
-            &DsparkTopk256F16Params {
-                base_logits_f16: b0,
-                cand_val: b1,
-                cand_tok: b2,
-                vocab_stride: 65_000,
-                argmax_vocab: 65_536,
-            },
-            7,
-        )
-        .is_err());
-}
-
 fn run_extended_loop_ops(catalog: &KernelCatalog, require_schema: bool) {
     let loops = LoopKernels::new(catalog);
     let mut sink = make_sink(require_schema);
@@ -1295,9 +1065,8 @@ fn run_extended_loop_ops(catalog: &KernelCatalog, require_schema: bool) {
         .is_err());
 }
 
-fn run_extended_dflash2_dspark_loop_ops(catalog: &KernelCatalog, require_schema: bool) {
+fn run_extended_dflash2_and_loop_ops(catalog: &KernelCatalog, require_schema: bool) {
     run_extended_dflash2_ops(catalog, require_schema);
-    run_extended_dspark_ops(catalog, require_schema);
     run_extended_loop_ops(catalog, require_schema);
 }
 
@@ -1308,9 +1077,9 @@ fn extended_attn_gdn_misc_and_nemochonk_ops() {
 }
 
 #[test]
-fn extended_dflash2_dspark_and_loop_ops() {
+fn extended_dflash2_and_loop_ops() {
     let catalog = KernelCatalog::mock_all();
-    run_extended_dflash2_dspark_loop_ops(&catalog, false);
+    run_extended_dflash2_and_loop_ops(&catalog, false);
 }
 
 #[test]
@@ -1337,6 +1106,6 @@ fn offline_real_zebin_pack_validates_extended_ops_against_ze_info() {
         pack.device_arch(),
     );
     run_extended_attn_gdn_misc_ops(&catalog, true);
-    run_extended_dflash2_dspark_loop_ops(&catalog, true);
+    run_extended_dflash2_and_loop_ops(&catalog, true);
     super::extended_moe_ops::run_extended_moe_mla_quant_ops(&catalog, true);
 }

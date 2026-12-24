@@ -231,7 +231,7 @@ impl fmt::Debug for KernelCatalog {
 
 impl KernelCatalog {
     /// Construct an offline catalog containing synthetic kernels for every [`HotKernel`] slot
-    /// across all [`KernelUnit`]s plus the non-hot `LoopOps` / `dspark` ESIMD kernels.
+    /// across all [`KernelUnit`]s plus the non-hot `LoopOps` ESIMD kernels.
     ///
     /// Intended for CPU-only tests paired with [`crate::RecordingComputeSink`]. Requires no
     /// `libze_loader.so.1` or Intel Arc GPU.

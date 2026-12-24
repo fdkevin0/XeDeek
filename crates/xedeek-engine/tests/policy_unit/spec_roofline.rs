@@ -106,17 +106,6 @@ fn roofline_gates_negative_speedup_paths_from_benchmarks() {
     ));
     assert!(!flash_next_dflash.is_allow());
     assert!(flash_next_dflash.predicted_speedup() < 1.0);
-
-    // Inkling-2-Mini + DSpark (measured 0.54x) -> Skip.
-    let inkling_dspark = evaluate_spec_roofline(&SpecRooflineInput::from_model_config(
-        &inkling_2_mini_cfg(),
-        SpecStrategy::DSpark,
-        3,
-        0,
-        15 * GIB,
-    ));
-    assert!(!inkling_dspark.is_allow());
-    assert!(inkling_dspark.predicted_speedup() < 1.0);
 }
 
 #[test]

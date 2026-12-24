@@ -1,7 +1,6 @@
-// Umbrella compilation unit for Inkling-2-Mini looped-depth, AttnRes, MoE,
-// and DSpark MTP drafter ESIMD kernels.
+// Umbrella compilation unit for Inkling-2-Mini looped-depth, AttnRes, and MoE
+// ESIMD kernels.
 
-#include "kernels/esimd_dspark.hpp"
 #include "kernels/esimd_loop_attnres.hpp"
 #include "kernels/esimd_loop_moe.hpp"
 

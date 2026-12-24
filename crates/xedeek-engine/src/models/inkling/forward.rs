@@ -1,5 +1,5 @@
-//! Unified `M=1` decode, chunked prefill (`M<=256`), 0-ULP speculative verification (`M<=8`),
-//! local SWA KV snapshot/restore, and dynamic MoE top-p telemetry for `Inkling-2-Mini`.
+//! Unified `M=1` decode, chunked prefill (`M<=256`), and dynamic MoE top-p telemetry for
+//! `Inkling-2-Mini`.
 
 use xedeek_core::TensorDType;
 use xedeek_l0::{
@@ -21,12 +21,12 @@ use crate::moe::{
 use crate::EngineError;
 
 use super::state::{
-    DsparkState, InklingLayerWeights, InklingRunner, INKLING_BATCH_M, INKLING_MAX_MOE_GROUPS,
+    InklingLayerWeights, InklingRunner, INKLING_BATCH_M, INKLING_MAX_MOE_GROUPS,
     INKLING_UNPADDED_VOCAB,
 };
 
 const IO_OUT_OFF: usize = INKLING_BATCH_M * 4;
-const IO_KEFF_OFF: usize = (INKLING_BATCH_M + MAX_VERIFY_M) * 4;
+const IO_KEFF_OFF: usize = (INKLING_BATCH_M + 1) * 4;
 
 /// Output mode for [`InklingRunner::run_forward`].
 #[derive(Clone, Copy)]
@@ -35,8 +35,6 @@ pub(crate) enum BatchLmMode {
     Skip,
     /// Single-token decode or final prefill chunk: LM head + argmax on last token (`d_out_tokens[0]`).
     LastOnly { write_logits_f32: bool },
-    /// Speculative verify (`M <= MAX_VERIFY_M`): LM head + argmax on all `M` tokens.
-    VerifyAll,
 }
 
 #[derive(Clone, Copy)]
@@ -47,7 +45,7 @@ struct VisitStepCtx {
 }
 
 impl InklingRunner {
-    /// Resets all 48-visit SConv rings, MoE tracking, and optional DSpark context ring.
+    /// Resets all 48-visit SConv rings and MoE tracking.
     pub fn reset_state(&mut self) -> Result<(), EngineError> {
         let h = self.cfg.hidden_size as usize;
         let kv = self.cfg.kv_dim() as usize;
@@ -71,9 +69,6 @@ impl InklingRunner {
             .fill_zero(&mut self.workspace_arena, list, 4)?;
         self.moe_k_eff_calls = 0;
 
-        if let Some(ds) = self.dspark.as_mut() {
-            ds.d_f_ring.fill_zero(&mut ds.ws_arena, list, 16 * h * 2)?;
-        }
         list.synchronize()?;
         Ok(())
     }
@@ -179,139 +174,6 @@ impl InklingRunner {
         self.read_step_output(want_logits)
     }
 
-    /// Runs 0-ULP batched verification of `1 <= tokens.len() <= 8` starting at `pos_start`.
-    pub fn verify_batch(
-        &mut self,
-        tokens: &[i32],
-        pos_start: usize,
-        out_tokens: &mut [i32],
-    ) -> Result<(), EngineError> {
-        let m = tokens.len();
-        if m == 0 || m > MAX_VERIFY_M || out_tokens.len() < m || pos_start + m > self.max_ctx {
-            return Err(EngineError::Runtime(format!(
-                "InklingRunner::verify_batch invalid m={m}, pos_start={pos_start}"
-            )));
-        }
-        if m == 1 {
-            let (tok, _) = self.decode_one_token(tokens[0], pos_start, false)?;
-            out_tokens[0] = tok;
-            return Ok(());
-        }
-        self.snapshot_swa_kv(pos_start, m)?;
-        self.run_forward(tokens, pos_start, BatchLmMode::VerifyAll)?;
-        let list = self.runtime.compute()?;
-        self.ws.d_out_tokens.copy_d2h(
-            &self.workspace_arena,
-            list,
-            &mut self.h_io_buf,
-            IO_OUT_OFF,
-            m * 4,
-            None,
-            &[],
-        )?;
-        list.synchronize()?;
-        for (i, c) in self.h_io_buf.as_bytes()[IO_OUT_OFF..IO_OUT_OFF + m * 4]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .enumerate()
-        {
-            out_tokens[i] = i32::from_le_bytes(*c);
-        }
-        Ok(())
-    }
-
-    /// Restores `count` rejected local SWA KV slots starting at `reject_pos_start`.
-    pub fn restore_swa_kv(
-        &mut self,
-        reject_pos_start: usize,
-        count: usize,
-    ) -> Result<(), EngineError> {
-        let swa = self.cfg.swa_window_size as usize;
-        let offset = (reject_pos_start as i32) - self.swa_snapshot_pos_start;
-        let valid = count > 0
-            && self.swa_snapshot_pos_start >= 0
-            && self.swa_snapshot_m > 0
-            && swa > 0
-            && self.ws.d_swa_kv_backup.addr != 0
-            && offset >= 0
-            && ((offset as usize) + count) <= self.swa_snapshot_m;
-        if valid {
-            self.transfer_swa_kv(true, reject_pos_start, offset as usize, count)?;
-        }
-        self.swa_snapshot_pos_start = -1;
-        self.swa_snapshot_m = 0;
-        Ok(())
-    }
-
-    fn snapshot_swa_kv(&mut self, pos_start: usize, m: usize) -> Result<(), EngineError> {
-        let swa = self.cfg.swa_window_size as usize;
-        self.swa_snapshot_pos_start = -1;
-        self.swa_snapshot_m = 0;
-        if m <= 1
-            || swa == 0
-            || self.num_local_visits == 0
-            || self.ws.d_swa_kv_backup.addr == 0
-            || pos_start + m <= swa
-        {
-            return Ok(());
-        }
-        self.transfer_swa_kv(false, pos_start + 1, 0, m - 1)?;
-        self.swa_snapshot_pos_start = (pos_start + 1) as i32;
-        self.swa_snapshot_m = m - 1;
-        Ok(())
-    }
-
-    fn transfer_swa_kv(
-        &mut self,
-        restore: bool,
-        start_pos: usize,
-        start_j: usize,
-        count: usize,
-    ) -> Result<(), EngineError> {
-        let swa = self.cfg.swa_window_size as usize;
-        let data_b = self.cfg.kv_dim() as usize;
-        let scale_b = (self.cfg.num_key_value_heads as usize) * 4;
-        let slot_b = data_b + scale_b;
-        let visit_stride = (MAX_VERIFY_M - 1) * 2 * slot_b;
-        let bk = self.ws.d_swa_kv_backup;
-        let list = self.runtime.compute()?;
-
-        let mut loc_idx = 0usize;
-        for v in &self.visits {
-            if v.is_global {
-                continue;
-            }
-            for r in 0..count {
-                let slot = (start_pos + r) % swa;
-                let bk_off = bk.alloc.offset
-                    + bk.inner_off
-                    + loc_idx * visit_stride
-                    + (start_j + r) * 2 * slot_b;
-                let parts = [
-                    (v.k_cache, 0usize, data_b),
-                    (v.k_scales, data_b, scale_b),
-                    (v.v_cache, slot_b, data_b),
-                    (v.v_scales, slot_b + data_b, scale_b),
-                ];
-                for (kv_sl, bk_sub, bytes) in parts {
-                    let kv_off = kv_sl.alloc.offset + kv_sl.inner_off + slot * bytes;
-                    if restore {
-                        let dst = self.kv_arena.slab_mut(kv_sl.alloc.slab_idx)?;
-                        let src = self.workspace_arena.slab(bk.alloc.slab_idx)?;
-                        list.copy_d2d_at(dst, kv_off, src, bk_off + bk_sub, bytes, None, &[])?;
-                    } else {
-                        let dst = self.workspace_arena.slab_mut(bk.alloc.slab_idx)?;
-                        let src = self.kv_arena.slab(kv_sl.alloc.slab_idx)?;
-                        list.copy_d2d_at(dst, bk_off + bk_sub, src, kv_off, bytes, None, &[])?;
-                    }
-                }
-            }
-            loc_idx += 1;
-        }
-        Ok(())
-    }
-
     pub(crate) fn run_forward(
         &mut self,
         tokens: &[i32],
@@ -325,10 +187,9 @@ impl InklingRunner {
             )));
         }
         let hidden = self.cfg.hidden_size as usize;
-        let (h_i32, m_i32, m_hidden_bytes) = (hidden as i32, m as i32, m * hidden * 2);
+        let (h_i32, m_i32) = (hidden as i32, m as i32);
         let top_k = self.cfg.num_experts_per_tok as usize;
         let track_keff = self.moe_top_p < 1.0 && self.moe_min_k < top_k;
-        let capture_taps = self.dspark.as_ref().is_some_and(|d| d.capture_taps);
 
         for (i, &tok) in tokens.iter().enumerate() {
             self.h_io_buf.as_bytes_mut()[i * 4..(i + 1) * 4].copy_from_slice(&tok.to_le_bytes());
@@ -384,28 +245,15 @@ impl InklingRunner {
                 &mut has_prior,
             )?;
             self.run_visit_moe(visit_idx, m, pos_start, block_count, use_prior, track_keff)?;
-            if capture_taps {
-                if let Some(slot) = tap_slot_for_visit(visit_idx) {
-                    let list = self.runtime.compute()?;
-                    copy_tap_to_dspark(
-                        &self.workspace_arena,
-                        self.dspark.as_mut(),
-                        list,
-                        self.ws.d_residual,
-                        slot,
-                        m_hidden_bytes,
-                    )?;
-                }
-            }
         }
 
         if track_keff {
             self.moe_k_eff_calls += (m * self.visits.len()) as u64;
         }
-        if matches!(lm_mode, BatchLmMode::Skip) && !capture_taps {
+        let BatchLmMode::LastOnly { write_logits_f32 } = lm_mode else {
             return Ok(());
-        }
-        self.run_final_lm_head(m, pos_start, block_count, lm_mode, capture_taps)
+        };
+        self.run_final_lm_head(m, block_count, write_logits_f32)
     }
 
     fn run_visit_attention(
@@ -1217,85 +1065,53 @@ impl InklingRunner {
     fn run_final_lm_head(
         &mut self,
         m: usize,
-        pos_start: usize,
         block_count: usize,
-        lm_mode: BatchLmMode,
-        capture_taps: bool,
+        write_logits_f32: bool,
     ) -> Result<(), EngineError> {
         let hidden = self.cfg.hidden_size as usize;
-        let (h_i32, m_i32, m_hidden_bytes) = (hidden as i32, m as i32, m * hidden * 2);
+        let (h_i32, m_i32) = (hidden as i32, m as i32);
         let active_vocab = self.cfg.active_lm_head_vocab as i32;
         let argmax_vocab = active_vocab.min(INKLING_UNPADDED_VOCAB as i32);
-        {
-            let list = self.runtime.compute()?;
-            LoopKernels::new(&self.catalog).inkling_depth_norm(
-                list,
-                &InklingDepthNormParams {
-                    x: self.ws.d_residual.addr,
-                    blocks: self.ws.d_block_states.addr,
-                    n_blocks: block_count as i32,
-                    queries: self.d_output_query.addr,
-                    norm0: self.d_final_norm.addr,
-                    out0: self.ws.d_norm.addr,
-                    n_out: 1,
-                    hidden: h_i32,
-                    eps: self.cfg.rms_norm_eps,
-                    ..Default::default()
-                },
-                m_i32,
-            )?;
-            if capture_taps {
-                copy_tap_to_dspark(
-                    &self.workspace_arena,
-                    self.dspark.as_mut(),
-                    list,
-                    self.ws.d_norm,
-                    3,
-                    m_hidden_bytes,
-                )?;
-            }
-        }
-        if capture_taps && !matches!(lm_mode, BatchLmMode::VerifyAll) {
-            self.commit_dspark_ctx(m, INKLING_BATCH_M, pos_start)?;
-        }
         let list = self.runtime.compute()?;
-        let (lm_in, lm_m, write_f32) = match lm_mode {
-            BatchLmMode::Skip => return Ok(()),
-            BatchLmMode::LastOnly { write_logits_f32 } => (
-                self.ws.d_norm.offset_bytes((m - 1) * hidden * 2),
-                1usize,
-                write_logits_f32,
-            ),
-            BatchLmMode::VerifyAll => (self.ws.d_norm, m, false),
-        };
+        LoopKernels::new(&self.catalog).inkling_depth_norm(
+            list,
+            &InklingDepthNormParams {
+                x: self.ws.d_residual.addr,
+                blocks: self.ws.d_block_states.addr,
+                n_blocks: block_count as i32,
+                queries: self.d_output_query.addr,
+                norm0: self.d_final_norm.addr,
+                out0: self.ws.d_norm.addr,
+                n_out: 1,
+                hidden: h_i32,
+                eps: self.cfg.rms_norm_eps,
+                ..Default::default()
+            },
+            m_i32,
+        )?;
+        let lm_in = self.ws.d_norm.offset_bytes((m - 1) * hidden * 2);
         self.lm_head.linear_f16(
             &self.catalog,
             list,
             &self.weight_arena,
             &mut self.workspace_arena,
             (lm_in, self.ws.d_logits_f16),
-            lm_m as i32,
+            1,
         )?;
-        for i in 0..lm_m {
-            LoopKernels::new(&self.catalog).inkling_f16_softcap_argmax(
-                list,
-                &InklingF16SoftcapArgmaxArgs {
-                    logits_f16: self
-                        .ws
-                        .d_logits_f16
-                        .offset_bytes(i * (active_vocab as usize) * 2)
-                        .addr,
-                    logits_f32_out: write_f32.then_some(self.ws.d_logits.addr),
-                    out_token: self.ws.d_out_tokens.offset_bytes(i * 4).addr,
-                    draft_vocab_map: self.d_draft_vocab_map.opt_addr(),
-                    argmax_vals: self.ws.d_argmax_vals.addr,
-                    argmax_idxs: self.ws.d_argmax_idxs.addr,
-                    active_vocab,
-                    argmax_vocab,
-                    softcap: self.cfg.final_logit_softcap,
-                },
-            )?;
-        }
+        LoopKernels::new(&self.catalog).inkling_f16_softcap_argmax(
+            list,
+            &InklingF16SoftcapArgmaxArgs {
+                logits_f16: self.ws.d_logits_f16.addr,
+                logits_f32_out: write_logits_f32.then_some(self.ws.d_logits.addr),
+                out_token: self.ws.d_out_tokens.addr,
+                draft_vocab_map: None,
+                argmax_vals: self.ws.d_argmax_vals.addr,
+                argmax_idxs: self.ws.d_argmax_idxs.addr,
+                active_vocab,
+                argmax_vocab,
+                softcap: self.cfg.final_logit_softcap,
+            },
+        )?;
         Ok(())
     }
 
@@ -1401,32 +1217,4 @@ fn pre_attn_stream_cfg(
         out2: is_global.then_some(in2.addr),
         n_out: if is_global { 3 } else { 1 },
     }
-}
-
-const fn tap_slot_for_visit(visit_idx: usize) -> Option<usize> {
-    match visit_idx {
-        4 => Some(0),
-        22 => Some(1),
-        40 => Some(2),
-        _ => None,
-    }
-}
-
-fn copy_tap_to_dspark(
-    ws_arena: &DeviceArena,
-    ds: Option<&mut DsparkState>,
-    list: &mut ImmediateList,
-    src: DevSlice,
-    tap_slot: usize,
-    bytes: usize,
-) -> Result<(), EngineError> {
-    let Some(ds) = ds else {
-        return Ok(());
-    };
-    let hidden_bytes = ds.d_delta_h.alloc_bytes().max(1);
-    let dst = ds
-        .d_taps
-        .offset_bytes(tap_slot * INKLING_BATCH_M * hidden_bytes);
-    src.copy_d2d_to_arena(ws_arena, &mut ds.ws_arena, dst, list, bytes, None, &[])
-        .map_err(EngineError::from)
 }

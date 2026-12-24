@@ -1,4 +1,4 @@
-//! DFlash2/MTP speculative decoding loop integrated with [`PrefixCacheManager`]
+//! Native Qwen4 MTP speculative decoding loop integrated with [`PrefixCacheManager`]
 //! so multi-turn and shared-prefix requests skip cold prefill while preserving
 //! lossless Target verification.
 
@@ -7,15 +7,12 @@ use std::time::Instant;
 use xedeek_runtime::api::{PromptCachePlan, StopTokens};
 use xedeek_runtime::sampler::SamplingParams;
 
-use super::{AuxTailSnapshot, CacheLookupOutcome, PrefixCacheManager};
-use crate::dflash2::DFlash2Runner;
+use super::{CacheLookupOutcome, PrefixCacheManager};
 use crate::flash_next::model_types::LoadedModel;
 use crate::flash_next::prefill::prefill_tokens;
-use crate::flash_next::prep::budget::MAX_VERIFY_M;
-use crate::flash_next::spec_decode::{SpeculativeBackend, SpeculativeDecoder, SpeculativeStats};
+use crate::flash_next::spec_decode::{SpeculativeDecoder, SpeculativeStats};
 use crate::spec_driver::{
-    initial_recent, ms_since, new_sampler_from_params, prefill_tail_len, sample_or_argmax,
-    SpecContinuation, SpecIndexes,
+    initial_recent, ms_since, new_sampler_from_params, sample_or_argmax, SpecContinuation,
 };
 use crate::EngineError;
 
@@ -47,7 +44,7 @@ fn prefill_checkpoints(
             allow_nvme,
         ) {
             prefill_tokens(model, &prompt_ids[off..cp], off, false, false)?;
-            cache.save_checkpoint(model, &prompt_ids[..cp], None, None, allow_nvme)?;
+            cache.save_checkpoint(model, &prompt_ids[..cp], None, allow_nvme)?;
             off = cp;
         }
     }
@@ -73,19 +70,13 @@ struct SpecPrepCtx {
 
 fn finish_outcome(
     cache: &mut PrefixCacheManager,
-    spec: &SpeculativeDecoder,
     is_multimodal: bool,
     prompt_ids: &[i32],
     out: SpecRunOutput,
     next_argmax: Option<i32>,
 ) -> SpecRunOutcome {
     if !is_multimodal {
-        cache.record_l1_resident(
-            prompt_ids,
-            &out.generated,
-            next_argmax,
-            spec.dflash2().map(DFlash2Runner::ctx_len),
-        );
+        cache.record_l1_resident(prompt_ids, &out.generated, next_argmax);
         cache.record_recent_prompt(prompt_ids);
     }
     SpecRunOutcome::Finished(out)
@@ -109,20 +100,10 @@ fn prepare_prefix_for_spec(
         spec.reset_draft_context(0);
         CacheLookupOutcome::default()
     } else {
-        match &mut spec.backend {
-            SpeculativeBackend::DFlash2(dflash2) => cache.lookup_and_restore(
-                model,
-                req.prompt_ids,
-                !pure_greedy,
-                Some((dflash2, &mut spec.vws)),
-            )?,
-            SpeculativeBackend::Qwen4Mtp(mtp, _) => {
-                // An exact greedy hit has no pending HC. The first target-only step supplies it.
-                let o = cache.lookup_and_restore(model, req.prompt_ids, !pure_greedy, None)?;
-                mtp.reset_context(o.cached_tokens);
-                o
-            }
-        }
+        // An exact greedy hit has no pending HC. The first target-only step supplies it.
+        let o = cache.lookup_and_restore(model, req.prompt_ids, !pure_greedy)?;
+        spec.reset_draft_context(o.cached_tokens);
+        o
     };
     Ok(SpecPrepCtx {
         is_multimodal,
@@ -135,7 +116,6 @@ fn prepare_prefix_for_spec(
 
 fn run_single_token_spec<F>(
     model: &mut LoadedModel,
-    spec: &mut SpeculativeDecoder,
     cache: &mut PrefixCacheManager,
     req: &SpecCacheRunReq<'_>,
     prep: &SpecPrepCtx,
@@ -166,13 +146,7 @@ where
         stats.prefill_ms = ms_since(tp0);
         let tok = sample_or_argmax(sampler.as_mut(), argmax_tok, logits_opt, &recent_tokens);
         if !prep.is_multimodal {
-            let _ = cache.save_checkpoint(
-                model,
-                req.prompt_ids,
-                Some(argmax_tok),
-                None,
-                prep.allow_nvme,
-            );
+            let _ = cache.save_checkpoint(model, req.prompt_ids, Some(argmax_tok), prep.allow_nvme);
         }
         (tok, argmax_tok)
     };
@@ -189,7 +163,6 @@ where
     };
     Ok(finish_outcome(
         cache,
-        spec,
         prep.is_multimodal,
         req.prompt_ids,
         out,
@@ -199,7 +172,7 @@ where
 
 struct MultiTokenPrefill {
     cur_tok: i32,
-    tail_save: Option<(i32, Option<AuxTailSnapshot>)>,
+    tail_argmax: Option<i32>,
     prefill_ms: f64,
 }
 
@@ -222,7 +195,7 @@ fn prefill_for_multi_token_spec(
             .ok_or_else(|| EngineError::Runtime("exact prefix hit missing next_token".into()))?;
         return Ok(MultiTokenPrefill {
             cur_tok: tok,
-            tail_save: None,
+            tail_argmax: None,
             prefill_ms: prep.outcome.restore_ms,
         });
     }
@@ -238,27 +211,14 @@ fn prefill_for_multi_token_spec(
     )?;
     let (tok, argmax_tok) =
         spec.prefill_prompt(model, &req.prompt_ids[off..], off, sampler, recent_tokens)?;
-    let aux_tail = if let Some(dflash2) = spec.dflash2() {
-        let tail_len = prefill_tail_len(req.prompt_ids.len() - off);
-        let last_take = ((tail_len - 1) % MAX_VERIFY_M) + 1;
-        cache.capture_tail_aux(
-            model,
-            &spec.vws,
-            dflash2,
-            req.prompt_ids.len() - last_take,
-            last_take,
-        )?
-    } else {
-        None
-    };
     Ok(MultiTokenPrefill {
         cur_tok: tok,
-        tail_save: Some((argmax_tok, aux_tail)),
+        tail_argmax: Some(argmax_tok),
         prefill_ms: ms_since(tp0),
     })
 }
 
-/// Executes prefix-cached DFlash2/MTP speculative generation for `req.prompt_ids`.
+/// Executes prefix-cached MTP speculative generation for `req.prompt_ids`.
 pub(crate) fn run_speculative_with_cache<F>(
     model: &mut LoadedModel,
     spec: &mut SpeculativeDecoder,
@@ -277,28 +237,20 @@ where
 
 fn finish_early_stop_spec(
     model: &mut LoadedModel,
-    spec: &SpeculativeDecoder,
     cache: &mut PrefixCacheManager,
     req: &SpecCacheRunReq<'_>,
     prep: &SpecPrepCtx,
-    (cur_tok, tail_save, batch_ok): (i32, Option<(i32, Option<AuxTailSnapshot>)>, bool),
+    (cur_tok, tail_argmax, batch_ok): (i32, Option<i32>, bool),
     (generated, mut stats): (Vec<i32>, SpeculativeStats),
 ) -> SpecRunOutcome {
-    let next_argmax = tail_save.as_ref().map_or(cur_tok, |(argmax, _)| *argmax);
+    let next_argmax = tail_argmax.unwrap_or(cur_tok);
     if !prep.is_multimodal {
-        if let Some((argmax_tok, aux_tail)) = tail_save {
-            let _ = cache.save_checkpoint(
-                model,
-                req.prompt_ids,
-                Some(argmax_tok),
-                aux_tail,
-                prep.allow_nvme,
-            );
+        if let Some(argmax_tok) = tail_argmax {
+            let _ = cache.save_checkpoint(model, req.prompt_ids, Some(argmax_tok), prep.allow_nvme);
         }
     }
     stats.cancelled = !batch_ok;
     stats.total_emitted = 1;
-    stats.k_choice_counts = *spec.adaptive_ctrl.k_choice_counts();
     let out = SpecRunOutput {
         generated,
         stats,
@@ -308,7 +260,6 @@ fn finish_early_stop_spec(
     };
     finish_outcome(
         cache,
-        spec,
         prep.is_multimodal,
         req.prompt_ids,
         out,
@@ -318,7 +269,6 @@ fn finish_early_stop_spec(
 
 fn finalize_multi_token_spec(
     cache: &mut PrefixCacheManager,
-    spec: &SpeculativeDecoder,
     req: &SpecCacheRunReq<'_>,
     prep: &SpecPrepCtx,
     yielded: Option<(i32, usize)>,
@@ -352,14 +302,7 @@ fn finalize_multi_token_spec(
         cached_tokens: restored_len,
         restore_ms: prep.outcome.restore_ms,
     };
-    finish_outcome(
-        cache,
-        spec,
-        prep.is_multimodal,
-        req.prompt_ids,
-        out,
-        next_argmax,
-    )
+    finish_outcome(cache, prep.is_multimodal, req.prompt_ids, out, next_argmax)
 }
 
 /// Executes prefix-cached speculative generation on Slot `0`, yielding cleanly after
@@ -382,7 +325,7 @@ where
     let prep = prepare_prefix_for_spec(model, spec, cache, req)?;
     spec.reset_round_state();
     if req.max_new_tokens == 1 {
-        return run_single_token_spec(model, spec, cache, req, &prep, on_batch);
+        return run_single_token_spec(model, cache, req, &prep, on_batch);
     }
 
     let mut stats = SpeculativeStats::default();
@@ -390,7 +333,7 @@ where
     let mut recent_tokens = initial_recent(req.prompt_ids, req.sampling, req.max_new_tokens);
     let MultiTokenPrefill {
         cur_tok,
-        tail_save,
+        tail_argmax,
         prefill_ms,
     } = prefill_for_multi_token_spec(
         model,
@@ -409,38 +352,27 @@ where
     );
 
     let mut generated = Vec::with_capacity(req.max_new_tokens);
-    SpecIndexes::new(&mut spec.lookup, &mut spec.chain_lookup, &spec.cfg).begin(
-        req.prompt_ids,
-        &mut generated,
-        cur_tok,
-    );
+    generated.push(cur_tok);
     let batch_ok = on_batch(&[cur_tok]);
     model.step_tracker.mark_first_token();
     if !batch_ok || req.stops.contains(cur_tok) {
         return Ok(finish_early_stop_spec(
             model,
-            spec,
             cache,
             req,
             &prep,
-            (cur_tok, tail_save, batch_ok),
+            (cur_tok, tail_argmax, batch_ok),
             (generated, stats),
         ));
     }
 
     // Stage only the BCS D2H transfer before decode mutates GPU state; assemble Vec<u8> + L2 NVMe write after decode finishes.
     let staged_tail = (!prep.is_multimodal)
-        .then_some(tail_save.as_ref())
+        .then_some(tail_argmax)
         .flatten()
-        .and_then(|(argmax_tok, aux_tail)| {
+        .and_then(|argmax_tok| {
             cache
-                .stage_prompt_checkpoint(
-                    model,
-                    req.prompt_ids,
-                    Some(*argmax_tok),
-                    aux_tail.clone(),
-                    prep.allow_nvme,
-                )
+                .stage_prompt_checkpoint(model, req.prompt_ids, Some(argmax_tok), prep.allow_nvme)
                 .ok()
                 .flatten()
         });
@@ -465,7 +397,6 @@ where
     }
     Ok(finalize_multi_token_spec(
         cache,
-        spec,
         req,
         &prep,
         yielded,
@@ -493,7 +424,7 @@ mod tests {
         };
         let mut model = load_flash_next_model(&dir, &opts)?;
         let mut spec = SpeculativeDecoder::new(&mut model, &dir, SpecDecodeConfig::default())?;
-        let mut cache = PrefixCacheManager::new(&dir, &mut model, &opts, None)?;
+        let mut cache = PrefixCacheManager::new(&dir, &mut model, &opts)?;
         let prompt = [
             100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115,
         ];
@@ -532,7 +463,7 @@ mod tests {
         assert_eq!(out.generated, first);
         assert!(!out.stats.cancelled);
         assert_eq!(out.stats.verify_rounds, 0);
-        let hit = cache.lookup_and_restore(&mut model, &prompt, false, None)?;
+        let hit = cache.lookup_and_restore(&mut model, &prompt, false)?;
         assert_eq!(hit.cached_tokens, prompt.len());
         assert_eq!(hit.exact_next_token, Some(argmax));
         Ok(())

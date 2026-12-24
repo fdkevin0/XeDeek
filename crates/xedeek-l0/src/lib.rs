@@ -35,8 +35,6 @@ pub mod context;
 #[path = "ops/dflash2.rs"]
 pub mod dflash2_ops;
 pub mod doctor_probe;
-#[path = "ops/dspark.rs"]
-mod dspark_ops;
 pub mod error;
 pub mod event;
 mod ffi;
@@ -95,11 +93,6 @@ pub use doctor_probe::{
     GpuOpRegime, OpCorrectnessResult, COLD_L2_TARGET_BYTES, D2D_PROBE_BYTES, F16_CANARY_NAN,
     GPU_DIFF_MAX_ABS_TOL, GPU_DIFF_MIN_COS_SIM, PCIE_PROBE_BYTES,
 };
-pub use dspark_ops::{
-    DsparkBlockQkRopeArgs, DsparkMarkovPreArgs, DsparkMarkovRerankArgmaxArgs, DsparkMarkovStepArgs,
-    DsparkMixArgs, DsparkStoreCtxKvArgs, DSPARK_BLOCK_SIZE, DSPARK_CANDS, DSPARK_MARKOV_RANK,
-    DSPARK_MAX_DRAFTS, DSPARK_RING_SLOTS,
-};
 pub use error::{L0Error, L0Result};
 pub use event::{
     ticks_delta, ticks_to_ns, valid_bits_mask, Event, EventPool, TimestampEventPool,
@@ -135,20 +128,19 @@ pub use nvfp4_ops::Nvfp4Kernels;
 pub use ops_common::clamp_split_k_pow2;
 pub use pack::pod_abi::{
     Dflash2FusedQkvBidirAttnParams, Dflash2FusedRmsnormConvPrepParams,
-    Dflash2RmsnormF32ToF16Params, Dhc4NormDownSiluParams, DsparkAttnParams, DsparkInitBlockParams,
-    DsparkTopk256F16Params, Eagle3DualRmsnormConcatParams, FusedQknormRopeKvwriteParams,
-    GdnAbConv1dSiluParams, GdnChunkedPrefillParams, GdnRecurrentBatchedParams, GdnReplayLayerPtrs,
-    GdnRestoreReplay36lParams, Gqa64SinkParams, GqaFlashDecodeParams, GqaSparseDecode256Params,
-    GqaUsmSparseDecode256Params, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
-    InklingDepthNormParams, InklingMoeRouterTopkParams, InklingQrgsKvW4a16Params,
-    MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams,
-    MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
-    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeM1DownAccumParams, MoeM1GateUpParams,
-    MoeRouter512PrefillParams, MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params,
-    MoeW4a16DownAccumHcInjectParams, MoeW4a16DownMbHcInjectParams, QknormPropeKvwriteParams,
-    QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params, QsaIndexerScoreTopkParams,
-    QsaStepBuffer, RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
-    DEVICE_HOT_BATCH_META_BYTES,
+    Dflash2RmsnormF32ToF16Params, Dhc4NormDownSiluParams, Eagle3DualRmsnormConcatParams,
+    FusedQknormRopeKvwriteParams, GdnAbConv1dSiluParams, GdnChunkedPrefillParams,
+    GdnRecurrentBatchedParams, GdnReplayLayerPtrs, GdnRestoreReplay36lParams, Gqa64SinkParams,
+    GqaFlashDecodeParams, GqaSparseDecode256Params, GqaUsmSparseDecode256Params,
+    InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
+    InklingMoeRouterTopkParams, InklingQrgsKvW4a16Params, MlaAbsorbedDecodeParams,
+    MlaFlashPrefillParams, MlaRopeKvWriteParams, MoeBuildPrefillHotMetaParams,
+    MoeDownReduceHcInjectParams, MoeDownSconvResParams, MoeGroupedDownStage1Params,
+    MoeGroupedGateUpParams, MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512PrefillParams,
+    MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, MoeW4a16DownAccumHcInjectParams,
+    MoeW4a16DownMbHcInjectParams, QknormPropeKvwriteParams, QknormPropeKvwriteWithIdxParams,
+    QkvBiasRopeKvwrite64Params, QsaIndexerScoreTopkParams, QsaStepBuffer, RealPleGateConvAddParams,
+    SwaAttnDecodeParams, SwaAttnVerifyParams, DEVICE_HOT_BATCH_META_BYTES,
 };
 pub use typed_buf::{
     ArenaAccess, ArenaId, DevBufMut, DevBufRef, SyntheticDeviceRegion, TypedArenaSlice,

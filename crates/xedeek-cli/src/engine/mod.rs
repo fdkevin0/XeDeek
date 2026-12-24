@@ -34,9 +34,9 @@ pub use xedeek_hf::is_supported_model_path;
 use xedeek_hf::sniffer::ModelSniffer;
 use xedeek_hf::tokenizer::ModelTokenizer;
 use xedeek_hf::{
-    build_byte_level_vocab, detect_draft_family, estimate_draft_vram_reserve_bytes,
-    has_available_draft, inspect_model_path, is_gguf_model_path, resolve_tokenizer_path,
-    GgufLoader, HfDraftFamily, PleRamQuant,
+    build_byte_level_vocab, detect_draft_family, dir_has_embedded_mtp,
+    estimate_draft_vram_reserve_bytes, has_available_draft, inspect_model_path, is_gguf_model_path,
+    resolve_tokenizer_path, GgufLoader, HfDraftFamily, PleRamQuant,
 };
 use xedeek_server::{InferenceEngine, InferenceError, SessionConfig};
 
@@ -231,18 +231,35 @@ fn resolve_effective_draft_path(spec: &ModelSpec) -> Option<&Path> {
     normalize_optional_path(spec.draft_model.as_deref()).or(Some(spec.model.as_path()))
 }
 
-fn infer_spec_strategy(family: ModelFamily, model_path: &Path, draft_path: &Path) -> SpecStrategy {
-    if matches!(family, ModelFamily::InklingLoopedMoe) {
-        return SpecStrategy::DSpark;
-    }
+fn infer_spec_strategy(model_path: &Path, draft_path: &Path) -> SpecStrategy {
     if draft_path == model_path {
         return SpecStrategy::EmbeddedMtp;
     }
     match detect_draft_family(draft_path) {
         Ok(HfDraftFamily::Eagle3) => SpecStrategy::Eagle3,
-        Ok(HfDraftFamily::DsparkMtp) => SpecStrategy::DSpark,
         Ok(HfDraftFamily::Qwen4Mtp | HfDraftFamily::NemoChonkMtp) => SpecStrategy::EmbeddedMtp,
         Ok(HfDraftFamily::DFlash2) | Err(_) => SpecStrategy::DFlash2,
+    }
+}
+
+fn validate_draft_for_family(
+    model_id: &str,
+    family: ModelFamily,
+    model_path: &Path,
+    effective_draft: Option<&Path>,
+) -> Result<()> {
+    let Some(dp) = effective_draft else {
+        return Ok(());
+    };
+    match family {
+        ModelFamily::InklingLoopedMoe => bail!(
+            "speculative decoding (--draft-model) is not supported for Inkling-2-Mini ('{model_id}')"
+        ),
+        ModelFamily::FlashNextMoe if dp != model_path && !dir_has_embedded_mtp(dp) => bail!(
+            "FlashNext ('{model_id}') only supports embedded Qwen4 MTP weights; external DFlash2 drafters are not supported ({})",
+            dp.display()
+        ),
+        _ => Ok(()),
     }
 }
 
@@ -256,10 +273,10 @@ fn gate_draft_by_roofline<'a>(
     vram_cap_bytes: u64,
 ) -> Option<&'a Path> {
     let draft_path = effective_draft?;
-    let strategy = infer_spec_strategy(cfg.family, &spec.model, draft_path);
+    let strategy = infer_spec_strategy(&spec.model, draft_path);
     let draft_k = spec.draft_k.unwrap_or(match strategy {
         SpecStrategy::EmbeddedMtp => 2,
-        SpecStrategy::DSpark | SpecStrategy::Eagle3 => 3,
+        SpecStrategy::Eagle3 => 3,
         SpecStrategy::DFlash2 => 4,
     });
     let verdict = evaluate_spec_roofline(&SpecRooflineInput::from_model_config_with_dtype(
@@ -558,8 +575,6 @@ impl EngineBuildContext<'_> {
                     max_ctx: self.max_ctx,
                     moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
                     moe_min_k: self.spec.moe_min_k.unwrap_or(2),
-                    dspark_mtp_path: self.effective_draft.map(Path::to_path_buf),
-                    dspark_draft_k: self.spec.draft_k.map_or(7, |k| k.clamp(1, 7)),
                 };
                 Ok(Arc::new(ManagedCausalEngine::new(InklingRunner::load(
                     self.model_path,
@@ -774,6 +789,7 @@ impl DefaultEngineBuilder {
         })?;
 
         let family = manifest.family;
+        validate_draft_for_family(model_id, family, model_path, effective_draft)?;
         let vram_cap_bytes = resolve_vram_cap_bytes(spec, xdg);
         let (effective_draft, draft_reserve, spec_cfg) = resolve_gated_draft(
             model_id,
@@ -1392,5 +1408,47 @@ mod tests {
             15 * 1024 * 1024 * 1024,
         );
         assert_eq!(embedded_out, Some(model_dir));
+    }
+
+    #[test]
+    fn validate_draft_rejects_inkling_and_flash_next_external_dflash2() {
+        let model = Path::new("/tmp/target-model");
+        let draft = Path::new("/tmp/external-dflash2");
+        assert!(
+            validate_draft_for_family("inkling", ModelFamily::InklingLoopedMoe, model, None)
+                .is_ok()
+        );
+        assert!(validate_draft_for_family(
+            "inkling",
+            ModelFamily::InklingLoopedMoe,
+            model,
+            Some(draft),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("Inkling"));
+        assert!(validate_draft_for_family(
+            "flash-next",
+            ModelFamily::FlashNextMoe,
+            model,
+            Some(model),
+        )
+        .is_ok());
+        assert!(validate_draft_for_family(
+            "flash-next",
+            ModelFamily::FlashNextMoe,
+            model,
+            Some(draft),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("DFlash2"));
+        assert!(validate_draft_for_family(
+            "qwen3.5-27b",
+            ModelFamily::Qwen38Dense,
+            model,
+            Some(draft),
+        )
+        .is_ok());
     }
 }

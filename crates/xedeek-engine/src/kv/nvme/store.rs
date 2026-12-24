@@ -499,6 +499,9 @@ impl NvmePrefixStore {
         meta.state_bytes = state_bytes as u64;
         meta.aux_elems = aux_n as u64;
         meta.has_aux = meta.has_aux && aux_n > 0;
+        if !meta.has_aux {
+            meta.num_aux_layers = 0;
+        }
         if meta.created_epoch_s == 0 {
             meta.created_epoch_s = now;
         }

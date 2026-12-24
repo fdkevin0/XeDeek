@@ -1,6 +1,6 @@
 #pragma once
 
-// Shared ESIMD device helpers for Inkling-2-Mini looped-depth & DSpark MTP kernels.
+// Shared ESIMD device helpers for Inkling-2-Mini looped-depth kernels.
 
 #include <algorithm>
 #include <cmath>
@@ -15,12 +15,11 @@
 namespace xedeek::kernels {
 
 inline constexpr int kInklingCrossPassRank = 64;
-inline constexpr int kInklingDsparkCands = 256;
 
 namespace esimd = sycl::ext::intel::esimd;
 
 // ---------------------------------------------------------------------------
-// Shared ESIMD Device Helpers for Inkling-2-Mini & DSpark MTP Drafter
+// Shared ESIMD Device Helpers for Inkling-2-Mini
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -351,25 +350,6 @@ LOOP_INLINE void sconv4_static_res_store(const esimd::simd<float, kVec>& sum, sy
   sconv4_apply_res_store<kVec>(cur_h, cur, h1, h2, h3, w0, w1, w2, w3,
                                ring + static_cast<size_t>(p & 15) * stride + c,
                                (res_in != nullptr) ? (res_in + c) : nullptr, out + c);
-}
-
-// Per-head 128-dim RMSNorm + NeoX RoPE (pair i, i+64) -> store FP16.
-// Parameter order preserves baseline lambda capture order (eps, norm_w, rope_cos, half_d, rope_sin).
-LOOP_INLINE void dspark_head_rmsnorm_rope128(const sycl::half* src, sycl::half* dst, int head_dim,
-                                             float eps, const float* norm_w, const float* rope_cos,
-                                             int pos, int half_d, const float* rope_sin) {
-  esimd::simd<float, 64> v0 = esimd::block_load<sycl::half, 64>(src);
-  esimd::simd<float, 64> v1 = esimd::block_load<sycl::half, 64>(src + 64);
-  const float inv_rms = esimd::rsqrt(
-      esimd::reduce<float>(v0 * v0 + v1 * v1, std::plus<>{}) / static_cast<float>(head_dim) + eps);
-  v0 *= inv_rms * esimd::block_load<float, 64>(norm_w);
-  v1 *= inv_rms * esimd::block_load<float, 64>(norm_w + 64);
-  const esimd::simd<float, 64> cs =
-      esimd::block_load<float, 64>(rope_cos + static_cast<size_t>(pos) * half_d);
-  const esimd::simd<float, 64> sn =
-      esimd::block_load<float, 64>(rope_sin + static_cast<size_t>(pos) * half_d);
-  esimd::block_store<sycl::half, 64>(dst, esimd::simd<sycl::half, 64>(v0 * cs - v1 * sn));
-  esimd::block_store<sycl::half, 64>(dst + 64, esimd::simd<sycl::half, 64>(v0 * sn + v1 * cs));
 }
 
 }  // namespace
