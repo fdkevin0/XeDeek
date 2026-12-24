@@ -44,7 +44,6 @@ pub(crate) mod moe;
 pub mod policy;
 pub(crate) mod prefix_cache;
 pub(crate) mod spec_driver;
-pub(crate) use arena_upload as workspace_layout;
 
 pub use models::{cpu_ref, gpt_oss, inkling, mla_moe, nemochonk, paged_causal};
 

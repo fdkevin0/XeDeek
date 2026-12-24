@@ -1,8 +1,8 @@
 //! GPU forward pass (decode `M=1` and chunked prefill `M<=256`) for [`MlaMoeState`].
 
 use xedeek_l0::{
-    ImmediateList, KernelCatalog, MlaAbsorbedDecodeArgs, MlaFlashPrefillArgs, MlaKernels,
-    MlaRopeKvWriteArgs, MlaRouterArgs, MlaUnabsorbedPrefillSlabArgs, W4a16Kernels,
+    DeviceArena, ImmediateList, KernelCatalog, MlaAbsorbedDecodeArgs, MlaFlashPrefillArgs,
+    MlaKernels, MlaRopeKvWriteArgs, MlaRouterArgs, MlaUnabsorbedPrefillSlabArgs, W4a16Kernels,
 };
 
 use crate::linear_dispatch::WeightQuant;
@@ -44,27 +44,24 @@ pub(crate) fn prefill_tokens(
 fn run_mla_mlp_accum(
     catalog: &KernelCatalog,
     list: &mut ImmediateList,
+    weight_arena: &DeviceArena,
+    ws_arena: &mut DeviceArena,
     mlp: &MlaMlpWeights,
     ws: &MlaWorkspace,
     m: i32,
 ) -> Result<(), EngineError> {
-    let (d_x, d_gate, d_up, d_res) = (
-        ws.d_norm.addr,
-        ws.d_mlp_gate.addr,
-        ws.d_mlp_up.addr,
-        ws.d_residual.addr,
-    );
+    let (d_x, d_gate, d_up, d_res) = (ws.d_norm, ws.d_mlp_gate, ws.d_mlp_up, ws.d_residual);
     let inter = mlp.gate.out_features;
     if m <= 8 && mlp.gate.quant == WeightQuant::Q8G128 && mlp.up.quant == WeightQuant::Q8G128 {
         W4a16Kernels::new(catalog).q8_g128_gate_up_silu_f16(
             list,
             &xedeek_l0::Q8GateUpSiluArgs {
-                x: d_x,
+                x: d_x.addr,
                 gate_qw: mlp.gate.w.addr,
                 gate_sc: mlp.gate.s.addr,
                 up_qw: mlp.up.w.addr,
                 up_sc: mlp.up.s.addr,
-                out: d_gate,
+                out: d_gate.addr,
                 m,
                 inter_features: inter,
                 in_features: mlp.gate.in_features,
@@ -73,12 +70,29 @@ fn run_mla_mlp_accum(
             &[],
         )?;
     } else {
-        mlp.gate.linear_f16(catalog, list, d_x, d_gate, m)?;
-        mlp.up.linear_f16(catalog, list, d_x, d_up, m)?;
-        MlaKernels::new(catalog).silu_mul_f16(list, d_gate, d_up, d_gate, m, inter, None, &[])?;
+        mlp.gate
+            .linear_f16(catalog, list, weight_arena, ws_arena, (d_x, d_gate), m)?;
+        mlp.up
+            .linear_f16(catalog, list, weight_arena, ws_arena, (d_x, d_up), m)?;
+        MlaKernels::new(catalog).silu_mul_f16(
+            list,
+            d_gate.addr,
+            d_up.addr,
+            d_gate.addr,
+            m,
+            inter,
+            None,
+            &[],
+        )?;
     }
-    mlp.down
-        .linear_f16_residual(catalog, list, d_gate, d_res, m, Some(d_res))?;
+    mlp.down.linear_f16_residual(
+        catalog,
+        list,
+        weight_arena,
+        ws_arena,
+        (d_gate, d_res, Some(d_res)),
+        m,
+    )?;
     Ok(())
 }
 
@@ -130,10 +144,10 @@ pub(crate) fn forward_chunk(
             lw.o_proj.linear_f16_residual(
                 &st.catalog,
                 list,
-                st.ws.d_o_h.addr,
-                st.ws.d_residual.addr,
+                &st.weight_arena,
+                &mut st.ws_arena,
+                (st.ws.d_o_h, st.ws.d_residual, Some(st.ws.d_residual)),
                 m as i32,
-                Some(st.ws.d_residual.addr),
             )?;
             rmsnorm_f16_typed(
                 &st.catalog,
@@ -176,9 +190,15 @@ pub(crate) fn forward_chunk(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "MLA Q/KV LoRA projection helper taking weight/workspace arenas"
+)]
 fn run_mla_qa_kva_proj(
     catalog: &KernelCatalog,
     list: &mut ImmediateList,
+    weight_arena: &DeviceArena,
+    ws_arena: &mut DeviceArena,
     lw: &MlaLayerWeights,
     ws: &MlaWorkspace,
     q_lora: i32,
@@ -207,10 +227,22 @@ fn run_mla_qa_kva_proj(
             &[],
         )?;
     } else {
-        lw.q_a_proj
-            .linear_f16(catalog, list, ws.d_norm.addr, ws.d_q_a.addr, m_i32)?;
-        lw.kv_a_proj
-            .linear_f16(catalog, list, ws.d_norm.addr, ws.d_kv_a.addr, m_i32)?;
+        lw.q_a_proj.linear_f16(
+            catalog,
+            list,
+            weight_arena,
+            ws_arena,
+            (ws.d_norm, ws.d_q_a),
+            m_i32,
+        )?;
+        lw.kv_a_proj.linear_f16(
+            catalog,
+            list,
+            weight_arena,
+            ws_arena,
+            (ws.d_norm, ws.d_kv_a),
+            m_i32,
+        )?;
     }
     Ok(())
 }
@@ -243,7 +275,17 @@ fn run_mla_qkv_rope(
         hidden,
         eps,
     )?;
-    run_mla_qa_kva_proj(&st.catalog, list, lw, &st.ws, q_lora, hidden, m)?;
+    run_mla_qa_kva_proj(
+        &st.catalog,
+        list,
+        &st.weight_arena,
+        &mut st.ws_arena,
+        lw,
+        &st.ws,
+        q_lora,
+        hidden,
+        m,
+    )?;
     rmsnorm_f16_typed(
         &st.catalog,
         list,
@@ -259,8 +301,9 @@ fn run_mla_qkv_rope(
     lw.q_b_proj.linear_f16(
         &st.catalog,
         list,
-        st.ws.d_q_a_norm.addr,
-        st.ws.d_q_b.addr,
+        &st.weight_arena,
+        &mut st.ws_arena,
+        (st.ws.d_q_a_norm, st.ws.d_q_b),
         m_i32,
     )?;
     MlaKernels::new(&st.catalog).rope_kv_write(
@@ -335,8 +378,9 @@ fn run_mla_unabsorbed_prefill(
         lw.kv_b_proj.linear_f16(
             &st.catalog,
             list,
-            d_c_kv_f16_addr,
-            d_kv_b_addr,
+            &st.weight_arena,
+            &mut st.ws_arena,
+            (st.ws.d_part_o, st.ws.d_q_abs),
             slab_len as i32,
         )?;
         mla.unabsorbed_flash_prefill_slab(
@@ -464,7 +508,15 @@ fn run_mla_ffn(
     match ffn {
         MlaChannelMixer::Dense(dense) => {
             let list = st.runtime.compute()?;
-            run_mla_mlp_accum(&st.catalog, list, dense, &st.ws, m_i32)?;
+            run_mla_mlp_accum(
+                &st.catalog,
+                list,
+                &st.weight_arena,
+                &mut st.ws_arena,
+                dense,
+                &st.ws,
+                m_i32,
+            )?;
         }
         MlaChannelMixer::Moe(moe) => {
             let sc = st.ws.moe;
@@ -513,7 +565,15 @@ fn run_mla_ffn(
             )?;
             if let Some(ref sh) = moe.shared_mlp {
                 let list = st.runtime.compute()?;
-                run_mla_mlp_accum(&st.catalog, list, sh, &st.ws, m_i32)?;
+                run_mla_mlp_accum(
+                    &st.catalog,
+                    list,
+                    &st.weight_arena,
+                    &mut st.ws_arena,
+                    sh,
+                    &st.ws,
+                    m_i32,
+                )?;
             }
         }
     }

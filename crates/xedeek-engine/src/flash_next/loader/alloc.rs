@@ -5,6 +5,7 @@ use std::path::Path;
 use xedeek_core::{build_rope_cos_sin_f32, ModelConfig};
 use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 
+use crate::arena_upload::{define_arena_workspace, ArenaLayout};
 use crate::causal_target::{upload_buf, upload_bytes_arena, with_upload_ring};
 use crate::flash_next::model_config_types::{FlashNextLoadOptions, MAX_FLASH_NEXT_BATCH_SIZE};
 use crate::flash_next::model_types::{
@@ -21,7 +22,6 @@ use crate::flash_next::prep::qsa_cold_pool::{
 };
 use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
 use crate::moe::{DispatchPack, RoutedPack, GPU_VERIFY_TOPK};
-use crate::workspace_layout::{define_arena_workspace, ArenaLayout};
 use crate::EngineError;
 
 /// Output bundle returned by [`alloc_kv_buffers`].

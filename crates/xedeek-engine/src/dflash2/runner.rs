@@ -6,17 +6,19 @@ use std::path::Path;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{DFlash2Config, ModelConfig, TensorDType};
 use xedeek_l0::{
-    Dflash2FusedConvFinishRmsnormArgs, Dflash2FusedConvProjPrepArgs, Dflash2FusedQkvBidirAttnArgs,
-    Dflash2FusedRmsnormConvPrepArgs, Dflash2Kernels, Dflash2KvAppendArgs,
-    Dflash2RmsnormF32ToF16Args, Dflash2SelectorGatesArgs, Dflash2TopkCandidatesArgs, ImmediateList,
-    KernelCatalog, L0Context, MiscKernels, PinnedHostBuffer, W4a16Kernels,
+    DevBufRef, Dflash2FusedConvFinishRmsnormArgs, Dflash2FusedConvProjPrepArgs,
+    Dflash2FusedQkvBidirAttnArgs, Dflash2FusedRmsnormConvPrepArgs, Dflash2Kernels,
+    Dflash2KvAppendArgs, Dflash2RmsnormF32ToF16Args, Dflash2SelectorGatesArgs,
+    Dflash2TopkCandidatesArgs, ImmediateList, KernelCatalog, L0Context, MiscKernels,
+    PinnedHostBuffer, TypedResidual, W4a16Kernels,
 };
 
 pub use crate::causal_target::DFlashTargetRef;
+use crate::causal_target::DevSlice;
 use crate::dflash2::loader::{
     load_dflash2_state, ConvSlices, DFlash2LoadedState, DFLASH2_MAX_CTX_CHUNK, DFLASH2_TOPK,
 };
-use crate::linear_dispatch::{dispatch_linear_f16, WeightQuant};
+use crate::linear_dispatch::{LinearWeightRef, WeightQuant};
 use crate::policy::{topk_softmax_prob, DFlash2PathSelector};
 use crate::EngineError;
 
@@ -45,11 +47,8 @@ fn embed_row<'a>(
 }
 
 #[derive(Clone, Copy)]
-struct DraftLmHead {
-    weight: u64,
-    scales: u64,
-    dtype: TensorDType,
-    global_scale: f32,
+struct DraftLmHead<'a> {
+    weights: LinearWeightRef<'a>,
     vocab_map: Option<u64>,
     vocab: i32,
     f32_scratch: Option<u64>,
@@ -193,23 +192,30 @@ impl DFlash2Runner {
         &mut self,
         catalog: &KernelCatalog,
         list: &mut ImmediateList,
-        aux_hidden_dev: u64,
+        aux_hidden: DevBufRef<'_, u16>,
         m: usize,
-    ) -> Result<u64, EngineError> {
-        if aux_hidden_dev == 0 || m == 0 || m > DFLASH2_MAX_CTX_CHUNK {
+    ) -> Result<DevSlice, EngineError> {
+        if m == 0 || m > DFLASH2_MAX_CTX_CHUNK {
             return Err(EngineError::Runtime(format!(
                 "DFlash2 project_aux_chunk invalid m={m}"
             )));
         }
+        let h = self.st.cfg.hidden_size as usize;
         let has_hn = self.st.d_hidden_norm.addr != 0;
-        let lin_out = if has_hn {
-            self.st.ws.ctx_fc_tmp.addr
+        let lin_out_slice = if has_hn {
+            self.st.ws.ctx_fc_tmp
         } else {
-            self.st.ws.ctx_fc_out.addr
+            self.st.ws.ctx_fc_out
         };
-        self.st
-            .d_fc
-            .linear_f16(catalog, list, aux_hidden_dev, lin_out, m as i32)?;
+        let out_buf = lin_out_slice.as_typed_mut::<u16>(&mut self.st.workspace_arena, m * h)?;
+        self.st.d_fc.borrow(&self.st.weight_arena)?.dispatch(
+            catalog,
+            list,
+            aux_hidden,
+            out_buf,
+            TypedResidual::None,
+            m as i32,
+        )?;
         if has_hn {
             crate::causal_target::rmsnorm_f16_typed(
                 catalog,
@@ -224,7 +230,7 @@ impl DFlash2Runner {
                 self.st.cfg.rms_norm_eps,
             )?;
         }
-        Ok(self.st.ws.ctx_fc_out.addr)
+        Ok(self.st.ws.ctx_fc_out)
     }
 
     /// Projects `m` Target aux hidden states and appends K/V into DFlash2 circular context KV.
@@ -232,7 +238,7 @@ impl DFlash2Runner {
         &mut self,
         catalog: &KernelCatalog,
         list: &mut ImmediateList,
-        aux_hidden_dev: u64,
+        aux_hidden: DevBufRef<'_, u16>,
         m: usize,
         pos_start: usize,
     ) -> Result<(), EngineError> {
@@ -250,12 +256,8 @@ impl DFlash2Runner {
         let mut off = start_off;
         while off < m {
             let cm = (m - off).min(chunk_cap);
-            let fc_out = self.project_aux_chunk(
-                catalog,
-                list,
-                aux_hidden_dev + (off * fc_in * 2) as u64,
-                cm,
-            )?;
+            let aux_chunk = aux_hidden.subslice(off * fc_in, cm * fc_in)?;
+            let fc_out = self.project_aux_chunk(catalog, list, aux_chunk, cm)?;
             self.append_projected_chunk_layers(catalog, list, fc_out, cm, pos_start + off)?;
             off += cm;
         }
@@ -273,11 +275,11 @@ impl DFlash2Runner {
         &mut self,
         cat: &KernelCatalog,
         list: &mut ImmediateList,
-        fc_out_dev: u64,
+        fc_out: DevSlice,
         cm: usize,
         pos_start: usize,
     ) -> Result<(), EngineError> {
-        let st = &self.st;
+        let st = &mut self.st;
         let (h, q_dim, kv_dim) = (
             st.cfg.hidden_size as usize,
             st.cfg.q_dim() as usize,
@@ -286,19 +288,24 @@ impl DFlash2Runner {
         let kv_w_off = W4A16G128Spec::qweight_u32_count(q_dim, h) * 4;
         let kv_s_off = W4A16G128Spec::scale_f16_count(q_dim, h) * 2;
         for (l, &lw) in st.layers.iter().enumerate() {
-            dispatch_linear_f16(
-                cat,
-                list,
-                WeightQuant::W4A16G128,
-                fc_out_dev,
-                lw.qkv.w.offset_bytes(kv_w_off).addr,
-                lw.qkv.s.offset_bytes(kv_s_off).addr,
-                1.0,
-                st.ws.ctx_kv_tmp.addr,
-                cm as i32,
-                (2 * kv_dim) as i32,
-                h as i32,
-            )?;
+            {
+                let mut scope = st.workspace_arena.disjoint_scope();
+                let x = fc_out.borrow_ref::<u16>(&mut scope, cm * h)?;
+                let out = st
+                    .ws
+                    .ctx_kv_tmp
+                    .borrow_mut::<u16>(&mut scope, cm * 2 * kv_dim)?;
+                LinearWeightRef::from_slices(
+                    WeightQuant::W4A16G128,
+                    &st.weight_arena,
+                    lw.qkv.w.offset_bytes(kv_w_off),
+                    lw.qkv.s.offset_bytes(kv_s_off),
+                    1.0,
+                    (2 * kv_dim) as i32,
+                    h as i32,
+                )?
+                .dispatch(cat, list, x, out, TypedResidual::None, cm as i32)?;
+            }
             Dflash2Kernels::new(cat).dflash2_kv_append(
                 list,
                 &Dflash2KvAppendArgs {
@@ -408,31 +415,41 @@ impl DFlash2Runner {
     }
 
     fn dispatch_draft_lm_head(
-        &self,
+        &mut self,
         cat: &KernelCatalog,
         list: &mut ImmediateList,
-        lm: DraftLmHead,
+        target_lm: (LinearWeightRef<'_>, u32, Option<u64>),
         b: usize,
         steps: usize,
     ) -> Result<DraftLogitsOut, EngineError> {
-        let h = self.st.cfg.hidden_size as usize;
-        let ws = self.st.ws;
-        match lm.dtype {
-            TensorDType::F16 | TensorDType::W4A16G128 | TensorDType::Nvfp4G16 => {
-                let quant = WeightQuant::from_tensor_dtype(lm.dtype)?;
-                dispatch_linear_f16(
-                    cat,
-                    list,
-                    quant,
-                    ws.norm.addr,
-                    lm.weight,
-                    lm.scales,
-                    lm.global_scale,
-                    ws.logits_f16.addr,
-                    steps as i32,
-                    lm.vocab,
-                    h as i32,
-                )?;
+        let (target_lm_head, target_active_vocab, target_f32_scratch) = target_lm;
+        let st = &mut self.st;
+        let h = st.cfg.hidden_size as usize;
+        let ws = st.ws;
+        let lm = if st.has_own_lm_head {
+            DraftLmHead {
+                weights: st.d_lm_head.borrow(&st.weight_arena)?,
+                vocab_map: st.d_draft_vocab_map.opt_addr(),
+                vocab: st.cfg.active_lm_head_vocab as i32,
+                f32_scratch: target_f32_scratch,
+            }
+        } else {
+            DraftLmHead {
+                weights: target_lm_head,
+                vocab_map: None,
+                vocab: target_active_vocab as i32,
+                f32_scratch: target_f32_scratch,
+            }
+        };
+        match lm.weights.quant() {
+            WeightQuant::F16 | WeightQuant::W4A16G128 | WeightQuant::Nvfp4G16 => {
+                let mut scope = st.workspace_arena.disjoint_scope();
+                let x = ws.norm.borrow_ref::<u16>(&mut scope, steps * h)?;
+                let out = ws
+                    .logits_f16
+                    .borrow_mut::<u16>(&mut scope, steps * (lm.vocab as usize))?;
+                lm.weights
+                    .dispatch(cat, list, x, out, TypedResidual::None, steps as i32)?;
                 Ok(DraftLogitsOut {
                     is_f16: true,
                     addr: ws.logits_f16.addr,
@@ -440,7 +457,7 @@ impl DFlash2Runner {
                     vocab: lm.vocab,
                 })
             }
-            TensorDType::Q8_0 => {
+            WeightQuant::Q8G128 => {
                 let out = lm
                     .f32_scratch
                     .or_else(|| (steps * 2 <= b).then_some(ws.logits_f16.addr))
@@ -452,8 +469,8 @@ impl DFlash2Runner {
                 W4a16Kernels::new(cat).q8_lm_head(
                     list,
                     ws.norm.addr,
-                    lm.weight,
-                    lm.scales,
+                    lm.weights.weight_addr(),
+                    lm.weights.scale_addr(),
                     out,
                     steps as i32,
                     lm.vocab,
@@ -466,8 +483,8 @@ impl DFlash2Runner {
                     vocab: lm.vocab,
                 })
             }
-            other => Err(EngineError::Runtime(format!(
-                "DFlash2 unsupported LM head dtype {other:?}"
+            other @ WeightQuant::W4A16G32Asym => Err(EngineError::Runtime(format!(
+                "DFlash2 unsupported LM head quant {other:?}"
             ))),
         }
     }
@@ -536,27 +553,11 @@ impl DFlash2Runner {
     ) -> Result<(usize, usize), EngineError> {
         let h = self.st.cfg.hidden_size as usize;
         let emb_bytes = h * 2;
-        let lm = if self.st.has_own_lm_head {
-            DraftLmHead {
-                weight: self.st.d_lm_head.w.addr,
-                scales: self.st.d_lm_head.s.addr,
-                dtype: TensorDType::W4A16G128,
-                global_scale: 1.0,
-                vocab_map: self.st.d_draft_vocab_map.opt_addr(),
-                vocab: self.st.cfg.active_lm_head_vocab as i32,
-                f32_scratch: target.logits_f32_scratch,
-            }
-        } else {
-            DraftLmHead {
-                weight: target.lm_head_w,
-                scales: target.lm_head_s,
-                dtype: target.lm_head_dtype,
-                global_scale: target.lm_head_global_scale,
-                vocab_map: None,
-                vocab: target.active_vocab as i32,
-                f32_scratch: target.logits_f32_scratch,
-            }
-        };
+        let target_lm = (
+            target.lm_head,
+            target.active_vocab,
+            target.logits_f32_scratch,
+        );
         let cat = target.catalog;
         let list = target.runtime.compute()?;
         let ws = self.st.ws;
@@ -582,7 +583,7 @@ impl DFlash2Runner {
         )?;
         self.run_drafter_layers(cat, list, b, steps, eff_swa)?;
 
-        let logits = self.dispatch_draft_lm_head(cat, list, lm, b, steps)?;
+        let logits = self.dispatch_draft_lm_head(cat, list, target_lm, b, steps)?;
         Dflash2Kernels::new(cat).dflash2_topk_candidates(
             list,
             &Dflash2TopkCandidatesArgs {
@@ -663,10 +664,10 @@ impl DFlash2Runner {
         list: &mut ImmediateList,
         conv: Option<ConvSlices>,
         run: bool,
-    ) -> Result<u64, EngineError> {
+    ) -> Result<DevSlice, EngineError> {
         let ws = self.st.ws;
         let Some(c) = conv else {
-            return Ok(ws.norm.addr);
+            return Ok(ws.norm);
         };
         if run {
             Dflash2Kernels::new(cat).dflash2_fused_conv_proj_prep(
@@ -683,7 +684,7 @@ impl DFlash2Runner {
                 },
             )?;
         }
-        Ok(ws.conv_tmp.addr)
+        Ok(ws.conv_tmp)
     }
 
     fn finish_conv(
@@ -716,27 +717,18 @@ impl DFlash2Runner {
     }
 
     fn run_drafter_layers(
-        &self,
+        &mut self,
         cat: &KernelCatalog,
         list: &mut ImmediateList,
         b: usize,
         steps: usize,
         eff_swa: usize,
     ) -> Result<(), EngineError> {
-        let (st, ws) = (&self.st, self.st.ws);
-        let (n_layers, h, inter) = (
-            st.layers.len(),
-            st.cfg.hidden_size as i32,
-            st.cfg.intermediate_size as i32,
-        );
-        let (n_heads, n_kv) = (
-            st.cfg.num_attention_heads as i32,
-            st.cfg.num_key_value_heads as i32,
-        );
-        let (eps, causal_blk, gated_conv, b_i32) = (
-            st.cfg.rms_norm_eps,
-            st.ext.causal_block_enabled(),
-            st.ext.gated_conv_enabled(),
+        let ws = self.st.ws;
+        let (n_layers, h, eps, b_i32) = (
+            self.st.layers.len(),
+            self.st.cfg.hidden_size as i32,
+            self.st.cfg.rms_norm_eps,
             b as i32,
         );
         if n_layers == 0 {
@@ -746,7 +738,7 @@ impl DFlash2Runner {
                     list,
                     &Dflash2RmsnormF32ToF16Args {
                         x_f32: res_off,
-                        weight: st.d_final_norm.addr,
+                        weight: self.st.d_final_norm.addr,
                         out_f16: ws.norm.addr,
                         m: steps as i32,
                         hidden: h,
@@ -756,60 +748,109 @@ impl DFlash2Runner {
                 .map_err(EngineError::from);
         }
 
-        let lw0 = &st.layers[0];
+        let gated_conv = self.st.ext.gated_conv_enabled();
+        let lw0 = self.st.layers[0];
         let ac0 = (gated_conv && lw0.attn_conv.is_active()).then_some(lw0.attn_conv);
         self.prepare_drafter_layer0(cat, list, lw0.attn_norm.addr, ac0, b_i32)?;
 
-        for (l, lw) in st.layers.iter().enumerate() {
-            let ac = (gated_conv && lw.attn_conv.is_active()).then_some(lw.attn_conv);
-            let attn_in = self.conv_prep(cat, list, ac, l > 0)?;
-            lw.qkv.linear_f16(cat, list, attn_in, ws.qkv.addr, b_i32)?;
-            Dflash2Kernels::new(cat).dflash2_fused_qkv_bidir_attn_dev(
-                list,
-                &Dflash2FusedQkvBidirAttnArgs {
-                    qkv: ws.qkv.addr,
-                    q_norm: lw.q_norm.opt_addr(),
-                    k_norm: lw.k_norm.opt_addr(),
-                    rope_lo: Some(ws.rope_lo.addr),
-                    rope_hi: Some(ws.rope_hi.addr),
-                    k_ctx: Some(st.d_k_ctx[l].addr),
-                    v_ctx: Some(st.d_v_ctx[l].addr),
-                    attn_out: ws.attn_out.addr,
-                    pos_ctx_dev: ws.ctrl.addr,
-                    block_size: b_i32,
-                    n_heads,
-                    n_kv_heads: n_kv,
-                    sliding_window: eff_swa as i32,
-                    causal_block: causal_blk,
-                    kv_ring_cap: st.kv_ring_cap as i32,
-                    rms_eps: eps,
-                },
-            )?;
-            lw.o.linear_f16(cat, list, ws.attn_out.addr, ws.conv_tmp.addr, b_i32)?;
-            self.finish_conv(cat, list, ac, lw.mlp_norm.addr, (0, b_i32))?;
-
-            let mc = (gated_conv && lw.mlp_conv.is_active()).then_some(lw.mlp_conv);
-            let mlp_in = self.conv_prep(cat, list, mc, true)?;
-            W4a16Kernels::new(cat).fused_w4a16_gate_up_silu(
-                list,
-                mlp_in,
-                lw.gate_up.w.addr,
-                lw.gate_up.s.addr,
-                ws.mlp_mid.addr,
-                b_i32,
-                inter,
-                h,
-            )?;
-            lw.down
-                .linear_f16(cat, list, ws.mlp_mid.addr, ws.conv_tmp.addr, b_i32)?;
-            let (next_norm, rows) = if l + 1 < n_layers {
-                (st.layers[l + 1].attn_norm.addr, (0, b_i32))
-            } else {
-                (st.d_final_norm.addr, (1, steps as i32))
-            };
-            self.finish_conv(cat, list, mc, next_norm, rows)?;
+        for l in 0..n_layers {
+            self.run_drafter_layer(cat, list, l, b_i32, steps as i32, eff_swa as i32)?;
         }
         Ok(())
+    }
+
+    fn run_drafter_layer(
+        &mut self,
+        cat: &KernelCatalog,
+        list: &mut ImmediateList,
+        l: usize,
+        b_i32: i32,
+        steps_i32: i32,
+        eff_swa_i32: i32,
+    ) -> Result<(), EngineError> {
+        let ws = self.st.ws;
+        let (n_layers, h, inter) = (
+            self.st.layers.len(),
+            self.st.cfg.hidden_size as i32,
+            self.st.cfg.intermediate_size as i32,
+        );
+        let (n_heads, n_kv) = (
+            self.st.cfg.num_attention_heads as i32,
+            self.st.cfg.num_key_value_heads as i32,
+        );
+        let (eps, causal_blk, gated_conv) = (
+            self.st.cfg.rms_norm_eps,
+            self.st.ext.causal_block_enabled(),
+            self.st.ext.gated_conv_enabled(),
+        );
+        let lw = self.st.layers[l];
+        let ac = (gated_conv && lw.attn_conv.is_active()).then_some(lw.attn_conv);
+        let attn_in = self.conv_prep(cat, list, ac, l > 0)?;
+        lw.qkv.linear_f16(
+            cat,
+            list,
+            &self.st.weight_arena,
+            &mut self.st.workspace_arena,
+            (attn_in, ws.qkv),
+            b_i32,
+        )?;
+        Dflash2Kernels::new(cat).dflash2_fused_qkv_bidir_attn_dev(
+            list,
+            &Dflash2FusedQkvBidirAttnArgs {
+                qkv: ws.qkv.addr,
+                q_norm: lw.q_norm.opt_addr(),
+                k_norm: lw.k_norm.opt_addr(),
+                rope_lo: Some(ws.rope_lo.addr),
+                rope_hi: Some(ws.rope_hi.addr),
+                k_ctx: Some(self.st.d_k_ctx[l].addr),
+                v_ctx: Some(self.st.d_v_ctx[l].addr),
+                attn_out: ws.attn_out.addr,
+                pos_ctx_dev: ws.ctrl.addr,
+                block_size: b_i32,
+                n_heads,
+                n_kv_heads: n_kv,
+                sliding_window: eff_swa_i32,
+                causal_block: causal_blk,
+                kv_ring_cap: self.st.kv_ring_cap as i32,
+                rms_eps: eps,
+            },
+        )?;
+        lw.o.linear_f16(
+            cat,
+            list,
+            &self.st.weight_arena,
+            &mut self.st.workspace_arena,
+            (ws.attn_out, ws.conv_tmp),
+            b_i32,
+        )?;
+        self.finish_conv(cat, list, ac, lw.mlp_norm.addr, (0, b_i32))?;
+
+        let mc = (gated_conv && lw.mlp_conv.is_active()).then_some(lw.mlp_conv);
+        let mlp_in = self.conv_prep(cat, list, mc, true)?;
+        W4a16Kernels::new(cat).fused_w4a16_gate_up_silu(
+            list,
+            mlp_in.addr,
+            lw.gate_up.w.addr,
+            lw.gate_up.s.addr,
+            ws.mlp_mid.addr,
+            b_i32,
+            inter,
+            h,
+        )?;
+        lw.down.linear_f16(
+            cat,
+            list,
+            &self.st.weight_arena,
+            &mut self.st.workspace_arena,
+            (ws.mlp_mid, ws.conv_tmp),
+            b_i32,
+        )?;
+        let (next_norm, rows) = if l + 1 < n_layers {
+            (self.st.layers[l + 1].attn_norm.addr, (0, b_i32))
+        } else {
+            (self.st.d_final_norm.addr, (1, steps_i32))
+        };
+        self.finish_conv(cat, list, mc, next_norm, rows)
     }
 
     fn prepare_drafter_layer0(

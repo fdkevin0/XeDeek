@@ -705,7 +705,7 @@ impl SpecSession for FlashNextSpecSession<'_> {
                 if emitted > 0 {
                     let td0 = Instant::now();
                     let list = self.model.runtime.compute()?;
-                    let aux = self.vws.d_aux_hidden_addr();
+                    let aux = self.vws.d_aux_hidden_ref()?;
                     df2.append_context_aux(
                         &self.model.catalog,
                         list,

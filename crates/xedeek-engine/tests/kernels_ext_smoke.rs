@@ -4,8 +4,8 @@ use half::f16;
 use xedeek_l0::{
     AttnGateType, AttnKernels, DeviceBuffer, GdnKernels, GqaDecode256Args, GqaSparseDecode256Args,
     GqaUsmSparseDecode256Args, KernelCatalog, L0Context, L0Runtime, MiscKernels, MoeKernels,
-    PagedKvBufs, PinnedHostBuffer, Q8LinearArgs, QsaIndexerLaunchParams, SharedGuFusedArgs,
-    W4a16Kernels, W4a16LinearSplitArgs,
+    PagedKvBufs, PinnedHostBuffer, QsaIndexerLaunchParams, SharedGuFusedArgs, TypedQ8LinearArgs,
+    TypedResidual, W4a16Kernels, W4a16LinearSplitArgs,
 };
 
 fn try_open_l0() -> Option<(L0Context, KernelCatalog, L0Runtime)> {
@@ -1136,7 +1136,7 @@ fn q8_lm_head_fp32_breaks_sub_fp16_ulp_margin_without_lower_id_tie() {
     let d_sc = upload_slice(&ctx, &mut rt, &sc);
     let d_large_f32 = upload_slice(&ctx, &mut rt, &large_logits);
     let d_tiny_f32 = upload_slice(&ctx, &mut rt, &tiny_logits);
-    let d_logits_f16 = DeviceBuffer::alloc_aligned(&ctx, VOCAB * 2).unwrap();
+    let mut d_logits_f16 = DeviceBuffer::alloc_aligned(&ctx, VOCAB * 2).unwrap();
     let mut d_out_tok_f16 = DeviceBuffer::alloc_aligned(&ctx, 64).unwrap();
     let d_logits_f32 = DeviceBuffer::alloc_aligned(&ctx, VOCAB * 4).unwrap();
     let d_out_tok_f32 = DeviceBuffer::alloc_aligned(&ctx, 64).unwrap();
@@ -1149,18 +1149,22 @@ fn q8_lm_head_fp32_breaks_sub_fp16_ulp_margin_without_lower_id_tie() {
         let sink = rt.compute().unwrap();
         let misc = MiscKernels::new(&catalog);
         W4a16Kernels::new(&catalog)
-            .q8_g128_linear_f16_bias_residual(
+            .q8_g128_linear_f16(
                 sink,
-                &Q8LinearArgs {
-                    x: d_x.device_addr(),
-                    qweight: d_qw.device_addr(),
-                    scales: d_sc.device_addr(),
-                    out: d_logits_f16.device_addr(),
+                TypedQ8LinearArgs {
+                    x: d_x.typed_subslice_ref::<u16>(0, HIDDEN).unwrap(),
+                    qweight: d_qw
+                        .typed_subslice_ref::<u32>(0, VOCAB * (HIDDEN / 4))
+                        .unwrap(),
+                    scales: d_sc
+                        .typed_subslice_ref::<u16>(0, VOCAB * (HIDDEN / 128))
+                        .unwrap(),
+                    out: d_logits_f16.typed_subslice_mut::<u16>(0, VOCAB).unwrap(),
                     m: 1,
                     out_features: VOCAB as i32,
                     in_features: HIDDEN as i32,
                     bias: None,
-                    residual_add: None,
+                    residual: TypedResidual::None,
                 },
                 None,
                 &[],

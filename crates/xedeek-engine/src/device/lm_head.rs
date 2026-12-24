@@ -4,12 +4,12 @@
 use xedeek_core::TensorDType;
 use xedeek_hf::PackedLinear;
 use xedeek_l0::{
-    ComputeSink, DevBufMut, DevBufRef, DeviceBuffer, ImmediateList, KernelCatalog, L0Context,
-    L0Result, MiscKernels, PinnedHostBuffer, W4a16Kernels,
+    ComputeSink, DevBufMut, DevBufRef, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog,
+    L0Context, L0Result, MiscKernels, PinnedHostBuffer, TypedResidual, W4a16Kernels,
 };
 
-use crate::causal_target::{argmax_tie_smallest, upload_buf, with_upload_ring};
-use crate::linear_dispatch::{dispatch_linear_f16, LinearWeight, WeightQuant};
+use crate::causal_target::{argmax_tie_smallest, upload_buf, with_upload_ring, DevSlice};
+use crate::linear_dispatch::{LinearWeight, LinearWeightRef, WeightQuant};
 use crate::EngineError;
 
 /// Top-K candidates returned per verified token by [`LmHeadDevice::forward_verify_topk64`].
@@ -165,18 +165,6 @@ impl LmHeadDevice {
     pub const fn dtype(&self) -> TensorDType {
         self.dtype
     }
-    /// FP32 global scale (`weight_scale_2`) for `Nvfp4G16` (`1.0` otherwise).
-    #[inline]
-    #[must_use]
-    pub const fn global_scale(&self) -> f32 {
-        self.global_scale
-    }
-    /// Device address of LM head weight matrix.
-    #[inline]
-    #[must_use]
-    pub fn weight_addr(&self) -> u64 {
-        self.d_w.device_addr()
-    }
     /// Device address of LM head group scales, zero for FP16.
     #[inline]
     #[must_use]
@@ -189,6 +177,20 @@ impl LmHeadDevice {
     pub fn logits_f32_addr(&self) -> u64 {
         self.d_logits_f32.device_addr()
     }
+    /// Borrows this LM head's weight/scale buffers as a typed [`LinearWeightRef`].
+    pub fn weight_ref(&self) -> Result<LinearWeightRef<'_>, EngineError> {
+        let quant = WeightQuant::from_tensor_dtype(self.dtype)?;
+        LinearWeightRef::from_device_buffers(
+            quant,
+            &self.d_w,
+            self.d_s.as_ref(),
+            self.global_scale,
+            self.vocab as i32,
+            self.hidden as i32,
+        )
+        .map_err(EngineError::from)
+    }
+
     /// Total VRAM consumed by weights and logit buffers in bytes.
     #[inline]
     #[must_use]
@@ -200,32 +202,29 @@ impl LmHeadDevice {
         &mut self,
         catalog: &KernelCatalog,
         list: &mut ImmediateList,
-        norm_hidden_dev: u64,
+        norm_hidden: DevBufRef<'_, u16>,
         m: i32,
     ) -> Result<Option<u64>, EngineError> {
         debug_assert!(self.active_vocab == self.vocab || self.d_pad_neg_inf.is_some());
         let (v_i32, h_i32, m_u) = (self.vocab as i32, self.hidden as i32, m as usize);
-        let sc_addr = self.scale_addr();
         match self.dtype {
             TensorDType::W4A16G128 | TensorDType::W4A16G32Asym | TensorDType::Nvfp4G16 => {
+                let quant = WeightQuant::from_tensor_dtype(self.dtype)?;
+                let weights = LinearWeightRef::from_device_buffers(
+                    quant,
+                    &self.d_w,
+                    self.d_s.as_ref(),
+                    self.global_scale,
+                    v_i32,
+                    h_i32,
+                )?;
                 let logits_f16 = self
                     .d_logits_f16
                     .as_mut()
                     .ok_or_else(|| EngineError::Runtime("missing d_logits_f16".into()))?;
                 let f16_addr = logits_f16.device_addr();
-                dispatch_linear_f16(
-                    catalog,
-                    list,
-                    WeightQuant::from_tensor_dtype(self.dtype)?,
-                    norm_hidden_dev,
-                    self.d_w.device_addr(),
-                    sc_addr,
-                    self.global_scale,
-                    f16_addr,
-                    m,
-                    v_i32,
-                    h_i32,
-                )?;
+                let out_buf = logits_f16.typed_subslice_mut::<u16>(0, m_u * self.vocab)?;
+                weights.dispatch(catalog, list, norm_hidden, out_buf, TypedResidual::None, m)?;
                 if let Some(pad_buf) = self.d_pad_neg_inf.as_ref() {
                     let pad_bytes = (self.vocab - self.active_vocab) * 2;
                     for r in 0..m_u {
@@ -240,7 +239,7 @@ impl LmHeadDevice {
                     catalog,
                     list,
                     WeightQuant::from_tensor_dtype(self.dtype)?,
-                    norm_hidden_dev,
+                    norm_hidden.device_addr(),
                     self.d_w.device_addr(),
                     self.scale_addr(),
                     self.d_logits_f32.device_addr(),
@@ -269,19 +268,19 @@ impl LmHeadDevice {
         }
     }
 
-    /// Evaluates single-token LM head on `norm_hidden_dev` and returns `(argmax_id, optional_logits)`.
+    /// Evaluates single-token LM head on `norm_hidden` and returns `(argmax_id, optional_logits)`.
     pub fn forward_last_token(
         &mut self,
         catalog: &KernelCatalog,
         list: &mut ImmediateList,
-        norm_hidden_dev: u64,
+        norm_hidden: DevBufRef<'_, u16>,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
         let v_i32 = self.vocab as i32;
         let gpu_fast_ok = !want_logits
             && (self.active_vocab == self.vocab || self.d_pad_neg_inf.is_some())
             && self.vocab >= 64;
-        if let Some(f16_addr) = self.dispatch_logits(catalog, list, norm_hidden_dev, 1)? {
+        if let Some(f16_addr) = self.dispatch_logits(catalog, list, norm_hidden, 1)? {
             if gpu_fast_ok && self.vocab.is_multiple_of(64) {
                 let logits_buf = self
                     .d_logits_f16
@@ -343,7 +342,7 @@ impl LmHeadDevice {
         &mut self,
         catalog: &KernelCatalog,
         list: &mut ImmediateList,
-        norm_hidden_dev: u64,
+        norm_hidden: DevBufRef<'_, u16>,
         m: usize,
         out_vals: &mut [f32],
         out_ids: &mut [i32],
@@ -358,7 +357,7 @@ impl LmHeadDevice {
             ));
         }
         let (m_i32, v_i32) = (m as i32, self.vocab as i32);
-        if let Some(f16_addr) = self.dispatch_logits(catalog, list, norm_hidden_dev, m_i32)? {
+        if let Some(f16_addr) = self.dispatch_logits(catalog, list, norm_hidden, m_i32)? {
             MiscKernels::new(catalog).gpu_topk64_logits_f16(
                 list,
                 f16_addr,
@@ -449,24 +448,71 @@ pub(crate) fn dispatch_f16_argmax(
 pub(crate) fn dispatch_lm_head_topk64_f16(
     catalog: &KernelCatalog,
     list: &mut ImmediateList,
-    lm: &LinearWeight,
-    norm_hidden: u64,
-    logits_f16: u64,
+    lm: LinearWeightRef<'_>,
+    norm_hidden: DevBufRef<'_, u16>,
+    logits_f16: DevBufMut<'_, u16>,
     topk_vals: u64,
     topk_ids: u64,
     m: i32,
     vocab: i32,
 ) -> L0Result<()> {
-    lm.linear_f16(catalog, list, norm_hidden, logits_f16, m)?;
+    let logits_addr = logits_f16.device_addr();
+    lm.dispatch(
+        catalog,
+        list,
+        norm_hidden,
+        logits_f16,
+        TypedResidual::None,
+        m,
+    )?;
     MiscKernels::new(catalog).gpu_topk64_logits_f16(
         list,
-        logits_f16,
+        logits_addr,
         topk_vals,
         topk_ids,
         m,
         vocab,
         None,
         &[],
+    )
+}
+
+/// Convenience wrapper for [`dispatch_lm_head_topk64_f16`] when both `norm_hidden` and `logits_f16`
+/// live in `ws_arena` and `lm` lives in `weight_arena`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors arena-backed LM head projection + Top-64 operands"
+)]
+pub(crate) fn dispatch_lm_head_topk64_f16_arena(
+    catalog: &KernelCatalog,
+    list: &mut ImmediateList,
+    weight_arena: &DeviceArena,
+    ws_arena: &mut DeviceArena,
+    lm: &LinearWeight,
+    norm_hidden: DevSlice,
+    logits_f16: DevSlice,
+    topk_vals: u64,
+    topk_ids: u64,
+    m: i32,
+) -> L0Result<()> {
+    let (m_u, v_u, h_u) = (
+        m as usize,
+        lm.out_features as usize,
+        lm.in_features as usize,
+    );
+    let mut scope = ws_arena.disjoint_scope();
+    let x_buf = norm_hidden.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
+    let out_buf = logits_f16.borrow_mut::<u16>(&mut scope, m_u * v_u)?;
+    dispatch_lm_head_topk64_f16(
+        catalog,
+        list,
+        lm.borrow(weight_arena)?,
+        x_buf,
+        out_buf,
+        topk_vals,
+        topk_ids,
+        m,
+        lm.out_features,
     )
 }
 

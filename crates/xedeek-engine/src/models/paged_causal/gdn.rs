@@ -215,6 +215,65 @@ pub(crate) fn load_gqa256_mixer_pass(
 }
 
 impl PagedCausalState {
+    fn dispatch_gdn_qkv_z_proj(
+        &mut self,
+        gdn_w: &GdnLayerWeights,
+        m: usize,
+        record: bool,
+    ) -> Result<(u64, u64, u64), EngineError> {
+        let (hidden_u, gdn_vh_u, gdn_qkv_u, gdn_v_u) = (
+            self.cfg.hidden_size as usize,
+            self.cfg.gdn_num_v_heads as usize,
+            self.cfg.gdn_qkv_dim() as usize,
+            self.cfg.gdn_v_dim() as usize,
+        );
+        let list = self.runtime.compute()?;
+        let mut scope = self.ws_arena.disjoint_scope();
+        let x_buf = self
+            .ws
+            .s
+            .d_norm
+            .borrow_ref::<u16>(&mut scope, m * hidden_u)?;
+        let y_z = self
+            .ws
+            .s
+            .d_gdn_z
+            .borrow_mut::<u16>(&mut scope, m * gdn_v_u)?;
+        let (y_qkv, a_dst, b_dst) = if let (true, Some(rb)) = (record, self.spec_rollback.as_mut())
+        {
+            let qkv_off = gdn_w.gdn_layer_idx * MAX_VERIFY_M * gdn_qkv_u * 2;
+            let ab_off = (gdn_w.gdn_layer_idx * MAX_VERIFY_M * gdn_vh_u * 2) as u64;
+            (
+                rb.d_replay_qkv
+                    .typed_subslice_mut::<u16>(qkv_off, m * gdn_qkv_u)?,
+                rb.d_replay_a.device_addr() + ab_off,
+                rb.d_replay_b.device_addr() + ab_off,
+            )
+        } else {
+            (
+                self.ws
+                    .s
+                    .d_gdn_qkv
+                    .borrow_mut::<u16>(&mut scope, m * gdn_qkv_u)?,
+                self.ws.s.d_gdn_a.addr,
+                self.ws.s.d_gdn_b.addr,
+            )
+        };
+        let qkv_dst = y_qkv.device_addr();
+        dispatch_gdn_qkv_z(
+            &self.catalog,
+            list,
+            &self.weight_arena,
+            &gdn_w.qkv,
+            Some(&gdn_w.z),
+            x_buf,
+            y_qkv,
+            Some(y_z),
+            m as i32,
+        )?;
+        Ok((qkv_dst, a_dst, b_dst))
+    }
+
     pub(crate) fn dispatch_gdn_mixer(
         &mut self,
         gdn_w: &GdnLayerWeights,
@@ -234,32 +293,8 @@ impl PagedCausalState {
                 ..
             }
         );
-        let (qkv_dst, a_dst, b_dst) = match (record, self.spec_rollback.as_ref()) {
-            (true, Some(rb)) => (
-                rb.d_replay_qkv.device_addr()
-                    + (gdn_w.gdn_layer_idx * MAX_VERIFY_M * gdn_qkv_u * 2) as u64,
-                rb.d_replay_a.device_addr()
-                    + (gdn_w.gdn_layer_idx * MAX_VERIFY_M * gdn_vh_u * 2) as u64,
-                rb.d_replay_b.device_addr()
-                    + (gdn_w.gdn_layer_idx * MAX_VERIFY_M * gdn_vh_u * 2) as u64,
-            ),
-            _ => (
-                self.ws.s.d_gdn_qkv.addr,
-                self.ws.s.d_gdn_a.addr,
-                self.ws.s.d_gdn_b.addr,
-            ),
-        };
+        let (qkv_dst, a_dst, b_dst) = self.dispatch_gdn_qkv_z_proj(gdn_w, m, record)?;
         let list = self.runtime.compute()?;
-        dispatch_gdn_qkv_z(
-            &self.catalog,
-            list,
-            &gdn_w.qkv,
-            Some(&gdn_w.z),
-            self.ws.s.d_norm.addr,
-            qkv_dst,
-            self.ws.s.d_gdn_z.addr,
-            m_i32,
-        )?;
         GdnKernels::new(&self.catalog).gdn_ab_proj_f16(
             list,
             self.ws.s.d_norm.addr,
@@ -313,10 +348,14 @@ impl PagedCausalState {
             .linear_f16_residual(
                 &self.catalog,
                 list,
-                self.ws.s.d_gdn_out.addr,
-                self.ws.s.d_residual.addr,
+                &self.weight_arena,
+                &mut self.ws_arena,
+                (
+                    self.ws.s.d_gdn_out,
+                    self.ws.s.d_residual,
+                    Some(self.ws.s.d_residual),
+                ),
                 m_i32,
-                Some(self.ws.s.d_residual.addr),
             )
             .map_err(EngineError::from)
     }
@@ -489,9 +528,10 @@ impl PagedCausalState {
         let list = self.runtime.compute()?;
         qkv.dispatch_arena(
             &self.catalog,
+            &self.weight_arena,
             &mut self.ws_arena,
             list,
-            self.ws.s.d_norm.addr,
+            self.ws.s.d_norm,
             self.ws.s.d_qkv,
             self.ws.s.d_qkv_planar,
             m_i32,
@@ -503,8 +543,9 @@ impl PagedCausalState {
             g.linear_f16(
                 &self.catalog,
                 list,
-                self.ws.s.d_norm.addr,
-                self.ws.s.d_attn_gate.addr,
+                &self.weight_arena,
+                &mut self.ws_arena,
+                (self.ws.s.d_norm, self.ws.s.d_attn_gate),
                 m_i32,
             )?;
             true
@@ -554,10 +595,14 @@ impl PagedCausalState {
             .linear_f16_residual(
                 &self.catalog,
                 list,
-                self.ws.s.d_attn_out.addr,
-                self.ws.s.d_residual.addr,
+                &self.weight_arena,
+                &mut self.ws_arena,
+                (
+                    self.ws.s.d_attn_out,
+                    self.ws.s.d_residual,
+                    Some(self.ws.s.d_residual),
+                ),
                 m_i32,
-                Some(self.ws.s.d_residual.addr),
             )
             .map_err(EngineError::from)
     }

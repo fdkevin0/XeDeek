@@ -147,8 +147,9 @@ impl NemoChonkTarget {
         linear_e.linear_f16(
             &self.catalog,
             list,
-            self.ws.d_attn_in.addr,
-            self.ws.d_mtp_x.addr,
+            &self.weight_arena,
+            &mut self.ws_arena,
+            (self.ws.d_attn_in, self.ws.d_mtp_x),
             m_i32,
         )?;
         rmsnorm_f16_typed(
@@ -166,10 +167,10 @@ impl NemoChonkTarget {
         linear_h.linear_f16_residual(
             &self.catalog,
             list,
-            self.ws.d_attn_in.addr,
-            self.ws.d_mtp_x.addr,
+            &self.weight_arena,
+            &mut self.ws_arena,
+            (self.ws.d_attn_in, self.ws.d_mtp_x, Some(self.ws.d_mtp_x)),
             m_i32,
-            Some(self.ws.d_mtp_x.addr),
         )?;
         Ok(())
     }
@@ -214,8 +215,9 @@ impl NemoChonkTarget {
         h.dsa.wqkv.linear_f16(
             &self.catalog,
             list,
-            self.ws.d_attn_in.addr,
-            self.ws.d_qkv.addr,
+            &self.weight_arena,
+            &mut self.ws_arena,
+            (self.ws.d_attn_in, self.ws.d_qkv),
             m_i32,
         )?;
         nc_k.dsa_kv_scatter(
@@ -236,8 +238,9 @@ impl NemoChonkTarget {
         h.dsa.idx_wk.linear_f16(
             &self.catalog,
             list,
-            self.ws.d_attn_in.addr,
-            self.ws.d_idx_k_raw.addr,
+            &self.weight_arena,
+            &mut self.ws_arena,
+            (self.ws.d_attn_in, self.ws.d_idx_k_raw),
             m_i32,
         )?;
         let ik_dst = h
@@ -291,7 +294,15 @@ impl NemoChonkTarget {
                 eps,
             )?;
             let params = DsaMixerParams::from_config(&self.cfg, m_i32, pos_start as i32);
-            run_dsa_mixer(&self.catalog, list, &h.dsa, &self.ws, &params)?;
+            run_dsa_mixer(
+                &self.catalog,
+                list,
+                &self.weight_arena,
+                &mut self.ws_arena,
+                &h.dsa,
+                &self.ws,
+                &params,
+            )?;
             {
                 let mut scope = self.ws_arena.disjoint_scope();
                 let a = self.ws.d_mtp_x.borrow_ref::<u16>(&mut scope, elems)?;
@@ -363,9 +374,11 @@ impl NemoChonkTarget {
         )?;
         self.mtp_seq_pos = pos_start + m;
         if let Some((vals, ids)) = topk_out {
-            let last_h_addr = out_h.addr + ((m - 1) * dim * 2) as u64;
+            let last_h = out_h
+                .offset_bytes((m - 1) * dim * 2)
+                .as_typed_ref::<u16>(&self.ws_arena, dim)?;
             self.lm_head
-                .forward_verify_topk64(&self.catalog, list, last_h_addr, 1, vals, ids)?;
+                .forward_verify_topk64(&self.catalog, list, last_h, 1, vals, ids)?;
             Ok(ids[0])
         } else {
             Ok(-1)
@@ -464,10 +477,14 @@ impl NemoChonkTarget {
         )?;
         list.synchronize()?;
         let h_out_bytes = self.ws.h_embed_stage.as_bytes()[..n_b].to_vec();
-        let last_h_addr = self.ws.d_last_h.offset_bytes((m - 1) * dim * 2).addr;
+        let last_h = self
+            .ws
+            .d_last_h
+            .offset_bytes((m - 1) * dim * 2)
+            .as_typed_ref::<u16>(&self.ws_arena, dim)?;
         let (pred_tok, logits) =
             self.lm_head
-                .forward_last_token(&self.catalog, list, last_h_addr, want_logits)?;
+                .forward_last_token(&self.catalog, list, last_h, want_logits)?;
         Ok(NemoChonkMtpOutput {
             pred_token: pred_tok,
             hidden_f16: h_out_bytes,
@@ -612,12 +629,16 @@ impl NemoChonkTarget {
             }
 
             if is_last {
-                let last_h_addr = self.ws.d_last_h.offset_bytes((m - 1) * dim_bytes).addr;
+                let last_h_buf = self
+                    .ws
+                    .d_last_h
+                    .offset_bytes((m - 1) * dim_bytes)
+                    .as_typed_ref::<u16>(&self.ws_arena, dim)?;
                 let list = self.runtime.compute()?;
                 self.lm_head.forward_verify_topk64(
                     &self.catalog,
                     list,
-                    last_h_addr,
+                    last_h_buf,
                     1,
                     &mut topk_vals,
                     &mut topk_ids,

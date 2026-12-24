@@ -313,6 +313,14 @@ impl VerifyWorkspace {
             .map_or(0, |g| g.d_aux_hidden.device_addr())
     }
 
+    /// Borrows captured `[max_m, num_aux, hidden]` FP16 Target aux states as a typed [`DevBufRef`].
+    pub fn d_aux_hidden_ref(&self) -> Result<xedeek_l0::DevBufRef<'_, u16>, EngineError> {
+        self.gpu()?
+            .d_aux_hidden
+            .as_typed_ref::<u16>()
+            .map_err(EngineError::from)
+    }
+
     /// Returns the active GDN rollback mode for the current verify step.
     #[must_use]
     pub(crate) const fn gdn_verify_mode(&self) -> GdnVerifyMode {
@@ -483,56 +491,59 @@ impl VerifyWorkspace {
         Ok(())
     }
 
-    pub(crate) fn gdn_replay_addrs(
-        &self,
+    pub(crate) fn gdn_replay_targets(
+        &mut self,
         model: &LoadedModel,
         gdn_idx: usize,
         replay_row: Option<usize>,
-    ) -> Result<(u64, u64, u64), EngineError> {
-        let gpu = self.gpu()?;
+        m: usize,
+    ) -> Result<(Option<xedeek_l0::DevBufMut<'_, u16>>, u64, u64), EngineError> {
         let Some(row) = replay_row else {
-            return Ok((
-                model.ws.gdn_qkv.addr,
-                model.ws.gdn_a.addr,
-                model.ws.gdn_b.addr,
-            ));
+            return Ok((None, model.ws.gdn_a.addr, model.ws.gdn_b.addr));
         };
         let (gdn_qkv, gdn_vh) = (
             model.config.gdn_qkv_dim() as usize,
             model.config.gdn_num_v_heads as usize,
         );
-        let gdn = gpu
+        let gdn = self
+            .gpu_mut()?
             .gdn_replay
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| EngineError::Runtime("GDN replay buffers unallocated".into()))?;
         let base = gdn_idx * MAX_VERIFY_M + row;
+        let qkv_buf = gdn
+            .replay_qkv
+            .typed_subslice_mut::<u16>(base * gdn_qkv * 2, m * gdn_qkv)?;
         Ok((
-            gdn.replay_qkv.device_addr() + (base * gdn_qkv * 2) as u64,
+            Some(qkv_buf),
             gdn.replay_a.device_addr() + (base * gdn_vh * 2) as u64,
             gdn.replay_b.device_addr() + (base * gdn_vh * 2) as u64,
         ))
     }
 
-    pub(crate) fn qsa_idx_qk_dst(
+    pub(crate) fn qsa_idx_qk_replay_dst(
         &mut self,
         model: &LoadedModel,
         qsa_idx: usize,
         has_idx: bool,
         replay_row: Option<usize>,
-    ) -> Result<u64, EngineError> {
-        let rqk_addr = has_idx
-            .then_some(self.gpu()?.d_qsa_replay_qk.as_ref())
-            .flatten()
-            .map(DeviceBuffer::device_addr);
+        m: usize,
+    ) -> Result<Option<xedeek_l0::DevBufMut<'_, u16>>, EngineError> {
+        let Some(row) = replay_row.filter(|_| has_idx) else {
+            return Ok(None);
+        };
         let idx_qk_dim =
             ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim) as usize;
-        Ok(match rqk_addr.zip(replay_row) {
-            Some((base, row)) => {
-                self.qsa_snap.replayed = true;
-                base + ((qsa_idx * MAX_VERIFY_M + row) * idx_qk_dim * 2) as u64
-            }
-            None => model.ws.qsa_idx_qk_f16.addr,
-        })
+        let gpu = self.gpu.as_mut().ok_or_else(|| {
+            EngineError::Runtime("VerifyWorkspace GPU buffers not allocated".into())
+        })?;
+        let Some(rqk) = gpu.d_qsa_replay_qk.as_mut() else {
+            return Ok(None);
+        };
+        let off = (qsa_idx * MAX_VERIFY_M + row) * idx_qk_dim * 2;
+        let buf = rqk.typed_subslice_mut::<u16>(off, m * idx_qk_dim)?;
+        self.qsa_snap.replayed = true;
+        Ok(Some(buf))
     }
 
     pub(crate) fn compute_lm_head_topk64(
@@ -702,8 +713,8 @@ impl VerifyWorkspace {
         let gpu = self.gpu_mut()?;
         let list = model.runtime.compute()?;
         list.copy_h2d(&mut gpu.d_aux_hidden, stage, bytes, None, &[])?;
-        let addr = gpu.d_aux_hidden.device_addr();
-        dflash2.append_context_aux(&model.catalog, list, addr, cm, pos)?;
+        let aux = gpu.d_aux_hidden.as_typed_ref::<u16>()?;
+        dflash2.append_context_aux(&model.catalog, list, aux, cm, pos)?;
         list.synchronize()?;
         Ok(())
     }

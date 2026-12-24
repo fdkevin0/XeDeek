@@ -241,25 +241,43 @@ pub(crate) fn attn_hc_fuse_params(
     )
 }
 
-/// Dispatches GDN QKV + optional Z projection into `qkv_dst` and `ws.gdn_z`, returning `has_z`.
+/// Dispatches GDN QKV + optional Z projection into `replay_qkv` (or `ws.gdn_qkv`) and `ws.gdn_z`,
+/// returning `has_z`.
 pub(crate) fn run_gdn_qkv_z_proj(
     model: &mut LoadedModel,
     gdn: &GdnLayerDeviceWeights,
-    qkv_dst: u64,
+    replay_qkv: Option<xedeek_l0::DevBufMut<'_, u16>>,
     m: i32,
 ) -> Result<bool, EngineError> {
     let cfg = &model.config;
     let has_z = gdn.has_z_proj() && cfg.effective_gdn_gate_type() != AttnGateType::None;
+    let (m_u, h_u) = (m as usize, cfg.hidden_size as usize);
+    let qkv_u = gdn.qkv.out_features as usize;
+    let ws = model.ws;
     let list = model.runtime.compute()?;
     list.set_profile_tag(OP_TAG_GDN_QKV_Z);
+    let mut scope = model.workspace_arena.disjoint_scope();
+    let x = ws.norm.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
+    let y_qkv = match replay_qkv {
+        Some(buf) => buf,
+        None => ws.gdn_qkv.borrow_mut::<u16>(&mut scope, m_u * qkv_u)?,
+    };
+    let z_w = has_z.then_some(gdn.z.as_ref()).flatten();
+    let y_z = z_w
+        .map(|zw| {
+            ws.gdn_z
+                .borrow_mut::<u16>(&mut scope, m_u * (zw.out_features as usize))
+        })
+        .transpose()?;
     crate::linear_dispatch::dispatch_gdn_qkv_z(
         &model.catalog,
         list,
+        &model.weight_arena,
         &gdn.qkv,
-        has_z.then_some(gdn.z.as_ref()).flatten(),
-        model.ws.norm.addr,
-        qkv_dst,
-        model.ws.gdn_z.addr,
+        z_w,
+        x,
+        y_qkv,
+        y_z,
         m,
     )?;
     Ok(has_z)
@@ -273,7 +291,7 @@ pub(crate) fn run_gdn_qkv_z_proj(
 pub(crate) fn run_gdn_layer_contiguous(
     model: &mut LoadedModel,
     gdn: &GdnLayerDeviceWeights,
-    qkv_dst: u64,
+    replay_qkv: Option<xedeek_l0::DevBufMut<'_, u16>>,
     a_dst: u64,
     b_dst: u64,
     conv_state: u64,
@@ -284,7 +302,10 @@ pub(crate) fn run_gdn_layer_contiguous(
     rec_mode: GdnRecurrentMode,
     fuse_hc: (bool, u64, i32),
 ) -> Result<(), EngineError> {
-    let has_z = run_gdn_qkv_z_proj(model, gdn, qkv_dst, m)?;
+    let qkv_dst = replay_qkv
+        .as_ref()
+        .map_or(model.ws.gdn_qkv.addr, xedeek_l0::DevBufMut::device_addr);
+    let has_z = run_gdn_qkv_z_proj(model, gdn, replay_qkv, m)?;
     run_gdn_ab_conv(
         model,
         gdn,
@@ -330,22 +351,15 @@ pub(crate) fn run_gdn_layer_contiguous(
         }
     }
     model.runtime.compute()?.set_profile_tag(OP_TAG_GDN_OUT);
-    launch_linear_or_hc_inject(
-        model,
-        model.ws.gdn_out.addr,
-        &gdn.out,
-        m,
-        fuse_hc.0,
-        fuse_hc.1,
-        fuse_hc.2,
-    )
+    let gdn_out = model.ws.gdn_out;
+    launch_linear_or_hc_inject(model, gdn_out, &gdn.out, m, fuse_hc.0, fuse_hc.1, fuse_hc.2)
 }
 
 /// Dispatches QSA QKV + optional gate + optional indexer projection, returning `(has_gate, has_idx)`.
 pub(crate) fn run_qsa_qkv_proj(
     model: &mut LoadedModel,
     qsa: &QsaLayerDeviceWeights,
-    idx_qk_dst: u64,
+    replay_idx_qk: Option<xedeek_l0::DevBufMut<'_, u16>>,
     m: i32,
     use_arena_planar: bool,
 ) -> Result<(bool, bool), EngineError> {
@@ -363,16 +377,15 @@ pub(crate) fn run_qsa_qkv_proj(
         let planar = (ws.qkv_planar.addr != 0).then_some(ws.qkv_planar);
         dispatch_qsa_qkv_gate_idx_arena(
             &model.catalog,
+            &model.weight_arena,
             &mut model.workspace_arena,
             list,
             qsa,
-            ws.norm.addr,
+            ws.norm,
             ws.qkv,
             planar,
-            ws.attn_gate.addr,
-            idx_qk_dst,
-            has_gate,
-            has_idx,
+            has_gate.then_some(ws.attn_gate),
+            has_idx.then_some(ws.qsa_idx_qk_f16),
             m,
             q_dim,
             kv_dim,
@@ -380,16 +393,38 @@ pub(crate) fn run_qsa_qkv_proj(
             hidden,
         )?;
     } else {
+        let (m_u, qkv_u, q_u, id_u, h_u) = (
+            m as usize,
+            (q_dim + 2 * kv_dim) as usize,
+            q_dim as usize,
+            idx_qk_dim as usize,
+            hidden as usize,
+        );
+        let mut scope = model.workspace_arena.disjoint_scope();
+        let x = ws.norm.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
+        let y_qkv = ws.qkv.borrow_mut::<u16>(&mut scope, m_u * qkv_u)?;
+        let y_gate = has_gate
+            .then(|| ws.attn_gate.borrow_mut::<u16>(&mut scope, m_u * q_u))
+            .transpose()?;
+        let y_idx = if has_idx {
+            Some(match replay_idx_qk {
+                Some(buf) => buf,
+                None => ws
+                    .qsa_idx_qk_f16
+                    .borrow_mut::<u16>(&mut scope, m_u * id_u)?,
+            })
+        } else {
+            None
+        };
         dispatch_qsa_qkv_gate_idx(
             &model.catalog,
             list,
+            &model.weight_arena,
             qsa,
-            ws.norm.addr,
-            ws.qkv.addr,
-            ws.attn_gate.addr,
-            idx_qk_dst,
-            has_gate,
-            has_idx,
+            x,
+            y_qkv,
+            y_gate,
+            y_idx,
             m,
             q_dim,
             kv_dim,
@@ -641,6 +676,7 @@ pub(crate) fn run_hc_input_norm(
         return run_dynamic_hc_input(
             model,
             dhc,
+            None,
             model.ws.x_hc,
             model.ws.norm,
             write_post.then_some(model.ws.hc_post.addr),
@@ -732,7 +768,7 @@ pub(crate) fn inject_hc_block(
 /// Launches either fused `w4a16_linear_hc_inject` directly into `ws.x_hc` or standard `linear_f16` into `ws.attn_proj`.
 pub(crate) fn launch_linear_or_hc_inject(
     model: &mut LoadedModel,
-    x_addr: u64,
+    x: DevSlice,
     weight: &LinearWeight,
     m: i32,
     fuse_hc_inject: bool,
@@ -744,7 +780,7 @@ pub(crate) fn launch_linear_or_hc_inject(
         xedeek_l0::W4a16Kernels::new(&model.catalog).w4a16_linear_hc_inject(
             list,
             &xedeek_l0::W4a16HcInjectArgs {
-                x: x_addr,
+                x: x.addr,
                 qweight: weight.w.addr,
                 scales: weight.s.addr,
                 x_hc: model.ws.x_hc.addr,
@@ -758,7 +794,14 @@ pub(crate) fn launch_linear_or_hc_inject(
             &[],
         )?;
     } else {
-        weight.linear_f16(&model.catalog, list, x_addr, model.ws.attn_proj.addr, m)?;
+        weight.linear_f16(
+            &model.catalog,
+            list,
+            &model.weight_arena,
+            &mut model.workspace_arena,
+            (x, model.ws.attn_proj),
+            m,
+        )?;
     }
     Ok(())
 }
@@ -832,7 +875,7 @@ pub(crate) fn run_dense_qsa_kvwrite(
 pub(crate) fn run_target_qsa(
     model: &mut LoadedModel,
     qsa: &QsaLayerDeviceWeights,
-    idx_qk_dst: u64,
+    replay_idx_qk: Option<xedeek_l0::DevBufMut<'_, u16>>,
     m: usize,
     pos_start: usize,
     vram_prefix_m: usize,
@@ -842,7 +885,11 @@ pub(crate) fn run_target_qsa(
     let gate_type = model.config.attn_gate_type;
     let sparse_budget = sparse_budget_for(model);
     let qi = qsa.qsa_idx;
-    let (has_gate, has_idx) = run_qsa_qkv_proj(model, qsa, idx_qk_dst, m_i32, false)?;
+    let idx_qk_dst = replay_idx_qk.as_ref().map_or(
+        model.ws.qsa_idx_qk_f16.addr,
+        xedeek_l0::DevBufMut::device_addr,
+    );
+    let (has_gate, has_idx) = run_qsa_qkv_proj(model, qsa, replay_idx_qk, m_i32, false)?;
     let host_migrated = model.host_sparse_kv.as_ref().is_some_and(|h| h.migrated);
     let vram_m = if host_migrated {
         vram_prefix_m.min(m)
@@ -893,9 +940,10 @@ pub(crate) fn run_target_qsa(
         mirror_vram_kv_pages_to_host(model, qi, pos_start, vram_m)?;
         run_host_sparse_qsa_rows(model, qsa, idx_qk_dst, pos_start, m, vram_m)?;
     }
+    let attn_out = model.ws.attn_out;
     launch_linear_or_hc_inject(
         model,
-        model.ws.attn_out.addr,
+        attn_out,
         &qsa.o_proj,
         m_i32,
         fuse_hc.0,
@@ -1000,7 +1048,7 @@ pub(super) fn run_layers_m1_slot(
                 run_gdn_layer_contiguous(
                     model,
                     gdn,
-                    model.ws.gdn_qkv.addr,
+                    None,
                     model.ws.gdn_a.addr,
                     model.ws.gdn_b.addr,
                     conv_state,
@@ -1013,8 +1061,7 @@ pub(super) fn run_layers_m1_slot(
                 )?;
             }
             TokenMixerDeviceWeights::Qsa(qsa) => {
-                let (has_gate, has_idx) =
-                    run_qsa_qkv_proj(model, qsa, model.ws.qsa_idx_qk_f16.addr, 1, false)?;
+                let (has_gate, has_idx) = run_qsa_qkv_proj(model, qsa, None, 1, false)?;
                 run_qsa_row_slot(
                     model,
                     l,
@@ -1030,9 +1077,10 @@ pub(super) fn run_layers_m1_slot(
                     sparse_budget,
                     gate_type,
                 )?;
+                let attn_out = model.ws.attn_out;
                 launch_linear_or_hc_inject(
                     model,
-                    model.ws.attn_out.addr,
+                    attn_out,
                     &qsa.o_proj,
                     1,
                     fuse_attn_hc,

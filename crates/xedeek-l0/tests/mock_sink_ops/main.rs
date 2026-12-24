@@ -15,12 +15,11 @@ use xedeek_l0::{
     MoeDownReduceArgs, MoeGroupBufs, MoeKernels, MoeMxfp4DownAccumArgs, MoeMxfp4GateUpArgs,
     MoeNvfp4DownAccumArgs, MoeNvfp4GateUpArgs, MoeW3a16GateUpArgs, MoeW4a16DownAccumArgs,
     Mxfp4Kernels, NemoChonkGdpStepArgs, NemoChonkKernels, NemoChonkRouterArgs, Nvfp4Kernels,
-    PagedKvBufs, PlanarSplit3, Q8GateUpSiluArgs, Q8LinearArgs, QknormPropeKvwriteArgs,
-    QkvBiasRopeKvwrite64Args, RecordingComputeSink, SwaAttnBufs, SwaAttnParams, W4a16HcInjectArgs,
-    W4a16Kernels, W4a16LinearSplitArgs, WideResReadRmsNormArgs, WideResWriteArgs, ZeArgKind,
-    ZeArgSchema, ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZePayloadArg, ZebinBlob, ZebinBundle,
-    ZebinPack, ZebinPackEntry, DEFAULT_DEVICE_ARCH, DSPARK_CANDS, DSPARK_MARKOV_RANK,
-    INKLING_HIDDEN,
+    PagedKvBufs, PlanarSplit3, Q8GateUpSiluArgs, QknormPropeKvwriteArgs, QkvBiasRopeKvwrite64Args,
+    RecordingComputeSink, SwaAttnBufs, SwaAttnParams, W4a16HcInjectArgs, W4a16Kernels,
+    W4a16LinearSplitArgs, WideResReadRmsNormArgs, WideResWriteArgs, ZeArgKind, ZeArgSchema,
+    ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZePayloadArg, ZebinBlob, ZebinBundle, ZebinPack,
+    ZebinPackEntry, DEFAULT_DEVICE_ARCH, DSPARK_CANDS, DSPARK_MARKOV_RANK, INKLING_HIDDEN,
 };
 
 mod core_ops;

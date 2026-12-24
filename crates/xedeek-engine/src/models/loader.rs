@@ -8,7 +8,7 @@ use xedeek_core::{
 use xedeek_hf::{loader_has_nvfp4, loader_has_prequant, CheckpointSource, SafetensorsLoader};
 use xedeek_l0::{
     DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context, MlaKernels,
-    PinnedHostBuffer, W4a16Kernels,
+    PinnedHostBuffer, TypedQ8LinearArgs, TypedResidual, W4a16Kernels,
 };
 
 use crate::arena_upload::{check_packed_shape, WeightPass};
@@ -16,8 +16,7 @@ use crate::causal_target::{
     qkv_scales_equal, upload_buf, upload_bytes_arena, with_upload_ring, DenseNvfp4SeqBuf, DevSlice,
 };
 use crate::linear_dispatch::{
-    dispatch_linear_f16, dispatch_qkv_nvfp4_arena, dispatch_shared_gu_silu, LinearWeight,
-    WeightQuant,
+    dispatch_qkv_nvfp4_arena, dispatch_shared_gu_silu, LinearWeight, LinearWeightRef, WeightQuant,
 };
 use crate::lm_head::LmHeadDevice;
 use crate::EngineError;
@@ -314,9 +313,10 @@ impl QkvWeight {
     pub(crate) fn dispatch_arena(
         &self,
         catalog: &KernelCatalog,
+        weight_arena: &DeviceArena,
         ws_arena: &mut DeviceArena,
         list: &mut ImmediateList,
-        d_norm: u64,
+        d_norm: DevSlice,
         d_qkv: DevSlice,
         d_qkv_planar: DevSlice,
         m: i32,
@@ -324,25 +324,37 @@ impl QkvWeight {
         kv_dim: i32,
         hidden: i32,
     ) -> Result<(), EngineError> {
-        if let Some(bias_addr) = self.bias.opt_addr() {
+        let qkv_dim = q_dim + 2 * kv_dim;
+        let (m_u, qkv_u, h_u) = (m as usize, qkv_dim as usize, hidden as usize);
+        if self.bias.addr != 0 {
             if self.quant != WeightQuant::Q8G128 {
                 return Err(EngineError::Runtime(format!(
                     "QKV bias requires WeightQuant::Q8G128 (got {:?})",
                     self.quant
                 )));
             }
-            W4a16Kernels::new(catalog).q8_g128_linear_f16_bias_residual(
+            let mut scope = ws_arena.disjoint_scope();
+            let x = d_norm.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
+            let out = d_qkv.borrow_mut::<u16>(&mut scope, m_u * qkv_u)?;
+            let qweight = self
+                .w
+                .as_typed_ref::<u32>(weight_arena, qkv_u * (h_u / 4))?;
+            let scales = self
+                .s
+                .as_typed_ref::<u16>(weight_arena, qkv_u * (h_u / 128))?;
+            let bias = self.bias.as_typed_ref::<u16>(weight_arena, qkv_u)?;
+            W4a16Kernels::new(catalog).q8_g128_linear_f16(
                 list,
-                &xedeek_l0::Q8LinearArgs {
-                    x: d_norm,
-                    qweight: self.w.addr,
-                    scales: self.s.addr,
-                    out: d_qkv.addr,
+                TypedQ8LinearArgs {
+                    x,
+                    qweight,
+                    scales,
+                    out,
                     m,
-                    out_features: q_dim + 2 * kv_dim,
+                    out_features: qkv_dim,
                     in_features: hidden,
-                    bias: Some(bias_addr),
-                    residual_add: None,
+                    bias: Some(bias),
+                    residual: TypedResidual::None,
                 },
                 None,
                 &[],
@@ -352,7 +364,7 @@ impl QkvWeight {
                 catalog,
                 ws_arena,
                 list,
-                d_norm,
+                d_norm.addr,
                 self.w.addr,
                 self.s.addr,
                 self.gs,
@@ -364,19 +376,19 @@ impl QkvWeight {
                 hidden,
             )?;
         } else {
-            dispatch_linear_f16(
-                catalog,
-                list,
+            let mut scope = ws_arena.disjoint_scope();
+            let x = d_norm.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
+            let out = d_qkv.borrow_mut::<u16>(&mut scope, m_u * qkv_u)?;
+            LinearWeightRef::from_slices(
                 self.quant,
-                d_norm,
-                self.w.addr,
-                self.s.addr,
+                weight_arena,
+                self.w,
+                self.s,
                 self.gs[0],
-                d_qkv.addr,
-                m,
-                q_dim + 2 * kv_dim,
+                qkv_dim,
                 hidden,
-            )?;
+            )?
+            .dispatch(catalog, list, x, out, TypedResidual::None, m)?;
         }
         Ok(())
     }
@@ -455,54 +467,73 @@ impl DenseMlpWeights {
     pub(crate) fn dispatch_from_norm(
         &self,
         catalog: &KernelCatalog,
+        weight_arena: &DeviceArena,
+        ws_arena: &mut DeviceArena,
         list: &mut ImmediateList,
-        d_norm: u64,
-        d_mlp_mid: u64,
-        d_mlp_up: Option<u64>,
-        d_res_add: u64,
-        d_out: u64,
+        d_norm: DevSlice,
+        d_mlp_mid: DevSlice,
+        d_mlp_up: Option<DevSlice>,
+        d_res_add: DevSlice,
+        d_out: DevSlice,
         nvfp4_seq: Option<&DenseNvfp4SeqBuf>,
         m: i32,
         hidden: i32,
         inter: i32,
     ) -> Result<(), EngineError> {
         if self.gate_up_quant == WeightQuant::Q8G128 && m > 8 {
-            if let Some(up_addr) = d_mlp_up.filter(|&a| a != 0) {
-                let half_qw =
-                    WeightQuant::Q8G128.qweight_bytes(inter as usize, hidden as usize) as u64;
-                let half_sc =
-                    WeightQuant::Q8G128.scale_bytes(inter as usize, hidden as usize) as u64;
-                dispatch_linear_f16(
-                    catalog,
-                    list,
-                    WeightQuant::Q8G128,
-                    d_norm,
-                    self.gate_up_w.addr,
-                    self.gate_up_s.addr,
-                    1.0,
-                    d_mlp_mid,
-                    m,
-                    inter,
-                    hidden,
-                )?;
-                dispatch_linear_f16(
-                    catalog,
-                    list,
-                    WeightQuant::Q8G128,
-                    d_norm,
-                    self.gate_up_w.addr + half_qw,
-                    self.gate_up_s.addr + half_sc,
-                    1.0,
-                    up_addr,
-                    m,
-                    inter,
-                    hidden,
-                )?;
+            if let Some(up_slice) = d_mlp_up.filter(|s| s.addr != 0) {
+                let (m_u, inter_u, h_u) = (m as usize, inter as usize, hidden as usize);
+                let half_qw = WeightQuant::Q8G128.qweight_bytes(inter_u, h_u);
+                let half_sc = WeightQuant::Q8G128.scale_bytes(inter_u, h_u);
+                {
+                    let mut scope = ws_arena.disjoint_scope();
+                    let x = d_norm.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
+                    let gate_out = d_mlp_mid.borrow_mut::<u16>(&mut scope, m_u * inter_u)?;
+                    LinearWeightRef::from_slices(
+                        WeightQuant::Q8G128,
+                        weight_arena,
+                        self.gate_up_w,
+                        self.gate_up_s,
+                        1.0,
+                        inter,
+                        hidden,
+                    )?
+                    .dispatch(
+                        catalog,
+                        list,
+                        x,
+                        gate_out,
+                        TypedResidual::None,
+                        m,
+                    )?;
+                }
+                {
+                    let mut scope = ws_arena.disjoint_scope();
+                    let x = d_norm.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
+                    let up_out = up_slice.borrow_mut::<u16>(&mut scope, m_u * inter_u)?;
+                    LinearWeightRef::from_slices(
+                        WeightQuant::Q8G128,
+                        weight_arena,
+                        self.gate_up_w.offset_bytes(half_qw),
+                        self.gate_up_s.offset_bytes(half_sc),
+                        1.0,
+                        inter,
+                        hidden,
+                    )?
+                    .dispatch(
+                        catalog,
+                        list,
+                        x,
+                        up_out,
+                        TypedResidual::None,
+                        m,
+                    )?;
+                }
                 MlaKernels::new(catalog).silu_mul_f16(
                     list,
-                    d_mlp_mid,
-                    up_addr,
-                    d_mlp_mid,
+                    d_mlp_mid.addr,
+                    up_slice.addr,
+                    d_mlp_mid.addr,
                     m,
                     inter,
                     None,
@@ -513,12 +544,12 @@ impl DenseMlpWeights {
                     catalog,
                     list,
                     self.gate_up_quant,
-                    d_norm,
+                    d_norm.addr,
                     self.gate_up_w.addr,
                     self.gate_up_s.addr,
                     self.gate_up_gs.addr,
                     nvfp4_seq,
-                    d_mlp_mid,
+                    d_mlp_mid.addr,
                     m,
                     inter,
                     hidden,
@@ -529,19 +560,25 @@ impl DenseMlpWeights {
                 catalog,
                 list,
                 self.gate_up_quant,
-                d_norm,
+                d_norm.addr,
                 self.gate_up_w.addr,
                 self.gate_up_s.addr,
                 self.gate_up_gs.addr,
                 nvfp4_seq,
-                d_mlp_mid,
+                d_mlp_mid.addr,
                 m,
                 inter,
                 hidden,
             )?;
         }
-        self.down
-            .linear_f16_residual(catalog, list, d_mlp_mid, d_out, m, Some(d_res_add))?;
+        self.down.linear_f16_residual(
+            catalog,
+            list,
+            weight_arena,
+            ws_arena,
+            (d_mlp_mid, d_out, Some(d_res_add)),
+            m,
+        )?;
         Ok(())
     }
 

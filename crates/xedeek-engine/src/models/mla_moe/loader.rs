@@ -15,6 +15,7 @@ use xedeek_l0::{
     DeviceArena, ImmediateList, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer,
 };
 
+use crate::arena_upload::{define_arena_workspace, ArenaLayout, ArenaPlanner};
 use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::{upload_buf, DevSlice, ExpertByteLens, ExpertQuant};
 use crate::flash_next::prep::budget::{
@@ -28,7 +29,6 @@ use crate::moe::{
     OwnedLayerExperts, SIZEOF_PREFILL_MOE_META,
 };
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
-use crate::workspace_layout::{define_arena_workspace, ArenaLayout, ArenaPlanner};
 use crate::EngineError;
 
 use super::state::{

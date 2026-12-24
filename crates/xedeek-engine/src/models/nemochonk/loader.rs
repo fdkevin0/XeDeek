@@ -18,6 +18,7 @@ use xedeek_l0::{
     DEFAULT_ARENA_ALIGNMENT,
 };
 
+use crate::arena_upload::{define_arena_workspace, ArenaPlanner};
 use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant};
 use crate::flash_next::prep::budget::compute_auto_vram_cap_bytes;
@@ -32,7 +33,6 @@ use crate::policy::hot_order::{
     hot_order_cache_path, seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
 };
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
-use crate::workspace_layout::{define_arena_workspace, ArenaPlanner};
 use crate::EngineError;
 
 use super::state::{
@@ -1668,8 +1668,8 @@ mod tests {
         NEMOCHONK_DSA_MAX_SPLITS, NEMOCHONK_MAX_TOPK, NEMOCHONK_MTP_MAX_K,
     };
     use crate::arena_upload::reserve_if;
-    use crate::workspace_layout::test_support::{assert_slots_well_formed, SyntheticResolver};
-    use crate::workspace_layout::{ArenaLayout, InspectPlan};
+    use crate::arena_upload::test_support::{assert_slots_well_formed, SyntheticResolver};
+    use crate::arena_upload::{ArenaLayout, InspectPlan};
 
     fn test_dims(has_mtp: bool) -> (ModelConfig, NemoChonkDims) {
         let mut nc = NemoChonkConfig::DEFAULT;

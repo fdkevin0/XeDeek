@@ -174,12 +174,13 @@ impl PagedCausalState {
         Ok(())
     }
 
-    pub(crate) fn dflash_target_ref(&mut self) -> DFlashTargetRef<'_> {
+    pub(crate) fn dflash_target_ref(&mut self) -> Option<DFlashTargetRef<'_>> {
         make_dflash_target_ref(
             &mut self.runtime,
             &self.catalog,
             &self.embed_tokens_f16,
             &self.lm_head,
+            &self.aux,
             &self.cfg,
         )
     }
@@ -632,12 +633,14 @@ impl PagedCausalState {
                 let list = self.runtime.compute()?;
                 mlp.dispatch_from_norm(
                     &self.catalog,
+                    &self.weight_arena,
+                    &mut self.ws_arena,
                     list,
-                    self.ws.s.d_norm.addr,
-                    self.ws.s.d_mlp_mid.addr,
-                    self.ws.s.d_mlp_up.opt_addr(),
-                    self.ws.s.d_residual.addr,
-                    self.ws.s.d_residual.addr,
+                    self.ws.s.d_norm,
+                    self.ws.s.d_mlp_mid,
+                    (self.ws.s.d_mlp_up.addr != 0).then_some(self.ws.s.d_mlp_up),
+                    self.ws.s.d_residual,
+                    self.ws.s.d_residual,
                     self.ws.nvfp4_seq.as_ref(),
                     m_i32,
                     hidden,

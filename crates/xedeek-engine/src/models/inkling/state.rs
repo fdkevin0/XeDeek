@@ -8,10 +8,10 @@ use xedeek_l0::{
     INKLING_CROSS_PASS_RANK, INKLING_SCONV_RING_SLOTS,
 };
 
+use crate::arena_upload::{define_arena_workspace, ArenaPlanner};
 use crate::causal_target::{DevSlice, MAX_VERIFY_M};
 use crate::linear_dispatch::LinearWeight;
 use crate::moe::{DEV_HOT_META_SIZE_BYTES, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE};
-use crate::workspace_layout::{define_arena_workspace, ArenaPlanner};
 use crate::EngineError;
 
 pub(crate) const INKLING_UNPADDED_VOCAB: usize = 200_058;

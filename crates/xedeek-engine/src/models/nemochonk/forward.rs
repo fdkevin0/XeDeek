@@ -6,9 +6,9 @@ use std::time::Instant;
 use bytemuck::cast_slice;
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
-    DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdArgs, GdnConv1dArgs, GdnKernels,
-    ImmediateList, KernelCatalog, LayerNormF16Args, NemoChonkGdpStepArgs, NemoChonkKernels,
-    NemoChonkRouterArgs, WideResReadRmsNormArgs, WideResWriteArgs,
+    DeviceArena, DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdArgs, GdnConv1dArgs,
+    GdnKernels, ImmediateList, KernelCatalog, LayerNormF16Args, NemoChonkGdpStepArgs,
+    NemoChonkKernels, NemoChonkRouterArgs, WideResReadRmsNormArgs, WideResWriteArgs,
 };
 
 use crate::causal_target::PrefixRestore;
@@ -35,16 +35,30 @@ struct GdpMixerParams {
 fn run_gdp_mixer(
     catalog: &KernelCatalog,
     list: &mut ImmediateList,
+    weight_arena: &DeviceArena,
+    ws_arena: &mut DeviceArena,
     gdp: &GdpWeights,
     ws: &NemoChonkWorkspace,
     p: &GdpMixerParams,
 ) -> Result<(), EngineError> {
     let gdn = GdnKernels::new(catalog);
     let nc = NemoChonkKernels::new(catalog);
-    gdp.wqkv
-        .linear_f16(catalog, list, ws.d_attn_in.addr, ws.d_qkv.addr, p.m)?;
-    gdp.w_dbg
-        .linear_f16(catalog, list, ws.d_attn_in.addr, ws.d_dbg.addr, p.m)?;
+    gdp.wqkv.linear_f16(
+        catalog,
+        list,
+        weight_arena,
+        ws_arena,
+        (ws.d_attn_in, ws.d_qkv),
+        p.m,
+    )?;
+    gdp.w_dbg.linear_f16(
+        catalog,
+        list,
+        weight_arena,
+        ws_arena,
+        (ws.d_attn_in, ws.d_dbg),
+        p.m,
+    )?;
     gdn.gdn_conv1d_silu(
         list,
         &GdnConv1dArgs {
@@ -80,8 +94,14 @@ fn run_gdp_mixer(
         None,
         &[],
     )?;
-    gdp.wo
-        .linear_f16(catalog, list, ws.d_mixer_mid.addr, ws.d_mixer_out.addr, p.m)?;
+    gdp.wo.linear_f16(
+        catalog,
+        list,
+        weight_arena,
+        ws_arena,
+        (ws.d_mixer_mid, ws.d_mixer_out),
+        p.m,
+    )?;
     Ok(())
 }
 
@@ -118,6 +138,8 @@ impl DsaMixerParams {
 fn run_dsa_kv_and_indexer_k(
     catalog: &KernelCatalog,
     list: &mut ImmediateList,
+    weight_arena: &DeviceArena,
+    ws_arena: &mut DeviceArena,
     dsa: &DsaWeights,
     ws: &NemoChonkWorkspace,
     p: &DsaMixerParams,
@@ -127,8 +149,14 @@ fn run_dsa_kv_and_indexer_k(
     let qkv_stride = q_dim + 2 * p.head_dim;
 
     // 1. QKV projection + scatter K/V into planar FP16 KV caches.
-    dsa.wqkv
-        .linear_f16(catalog, list, ws.d_attn_in.addr, ws.d_qkv.addr, p.m)?;
+    dsa.wqkv.linear_f16(
+        catalog,
+        list,
+        weight_arena,
+        ws_arena,
+        (ws.d_attn_in, ws.d_qkv),
+        p.m,
+    )?;
     nc.dsa_kv_scatter(
         list,
         &DsaKvScatterArgs {
@@ -147,8 +175,14 @@ fn run_dsa_kv_and_indexer_k(
 
     // 2. Always populate indexer key cache `ik_cache[pos_start..total_len, idx_dim]` so
     //    future tokens crossing `dsa_topk` have full historical indexer keys.
-    dsa.idx_wk
-        .linear_f16(catalog, list, ws.d_attn_in.addr, ws.d_idx_k_raw.addr, p.m)?;
+    dsa.idx_wk.linear_f16(
+        catalog,
+        list,
+        weight_arena,
+        ws_arena,
+        (ws.d_attn_in, ws.d_idx_k_raw),
+        p.m,
+    )?;
     let ik_dst = dsa
         .ik_cache
         .offset_bytes((p.pos_start as usize) * (p.idx_dim as usize) * 2)
@@ -173,6 +207,8 @@ fn run_dsa_kv_and_indexer_k(
 fn run_dsa_indexer_topk(
     catalog: &KernelCatalog,
     list: &mut ImmediateList,
+    weight_arena: &DeviceArena,
+    ws_arena: &mut DeviceArena,
     dsa: &DsaWeights,
     ws: &NemoChonkWorkspace,
     p: &DsaMixerParams,
@@ -196,10 +232,22 @@ fn run_dsa_indexer_topk(
         None,
         &[],
     )?;
-    dsa.idx_wq_b
-        .linear_f16(catalog, list, ws.d_idx_q_norm.addr, ws.d_idx_q.addr, p.m)?;
-    dsa.idx_weights_proj
-        .linear_f16(catalog, list, ws.d_attn_in.addr, ws.d_idx_w.addr, p.m)?;
+    dsa.idx_wq_b.linear_f16(
+        catalog,
+        list,
+        weight_arena,
+        ws_arena,
+        (ws.d_idx_q_norm, ws.d_idx_q),
+        p.m,
+    )?;
+    dsa.idx_weights_proj.linear_f16(
+        catalog,
+        list,
+        weight_arena,
+        ws_arena,
+        (ws.d_attn_in, ws.d_idx_w),
+        p.m,
+    )?;
     let inv_sqrt_hd = ((p.idx_heads * p.idx_dim) as f32).sqrt().recip();
     nc.dsa_indexer_scores(
         list,
@@ -232,9 +280,15 @@ fn run_dsa_indexer_topk(
     Ok(Some(ws.d_idx_topk.addr))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "DSA attention + Wo projection helper taking weight/workspace arenas"
+)]
 fn run_dsa_attention_and_out(
     catalog: &KernelCatalog,
     list: &mut ImmediateList,
+    weight_arena: &DeviceArena,
+    ws_arena: &mut DeviceArena,
     dsa: &DsaWeights,
     ws: &NemoChonkWorkspace,
     p: &DsaMixerParams,
@@ -291,21 +345,29 @@ fn run_dsa_attention_and_out(
             &[],
         )?;
     }
-    dsa.wo
-        .linear_f16(catalog, list, ws.d_mixer_mid.addr, ws.d_mixer_out.addr, p.m)?;
+    dsa.wo.linear_f16(
+        catalog,
+        list,
+        weight_arena,
+        ws_arena,
+        (ws.d_mixer_mid, ws.d_mixer_out),
+        p.m,
+    )?;
     Ok(())
 }
 
 pub(super) fn run_dsa_mixer(
     catalog: &KernelCatalog,
     list: &mut ImmediateList,
+    weight_arena: &DeviceArena,
+    ws_arena: &mut DeviceArena,
     dsa: &DsaWeights,
     ws: &NemoChonkWorkspace,
     p: &DsaMixerParams,
 ) -> Result<(), EngineError> {
-    run_dsa_kv_and_indexer_k(catalog, list, dsa, ws, p)?;
-    let topk_ptr = run_dsa_indexer_topk(catalog, list, dsa, ws, p)?;
-    run_dsa_attention_and_out(catalog, list, dsa, ws, p, topk_ptr)
+    run_dsa_kv_and_indexer_k(catalog, list, weight_arena, ws_arena, dsa, ws, p)?;
+    let topk_ptr = run_dsa_indexer_topk(catalog, list, weight_arena, ws_arena, dsa, ws, p)?;
+    run_dsa_attention_and_out(catalog, list, weight_arena, ws_arena, dsa, ws, p, topk_ptr)
 }
 
 impl NemoChonkTarget {
@@ -577,8 +639,9 @@ impl NemoChonkTarget {
         moe.down_proj.linear_f16(
             &self.catalog,
             list,
-            self.ws.d_shortcut_in.addr,
-            self.ws.moe.d_x.addr,
+            &self.weight_arena,
+            &mut self.ws_arena,
+            (self.ws.d_shortcut_in, self.ws.moe.d_x),
             m_i32,
         )?;
         self.moe_exec
@@ -599,8 +662,9 @@ impl NemoChonkTarget {
         moe.shared_w1.linear_f16(
             &self.catalog,
             list,
-            self.ws.d_ffn_in.addr,
-            self.ws.d_shared_mid.addr,
+            &self.weight_arena,
+            &mut self.ws_arena,
+            (self.ws.d_ffn_in, self.ws.d_shared_mid),
             m_i32,
         )?;
         nc_k.clamped_relu2_inplace(
@@ -614,8 +678,9 @@ impl NemoChonkTarget {
         moe.shared_w2.linear_f16(
             &self.catalog,
             list,
-            self.ws.d_shared_mid.addr,
-            self.ws.d_shared_out.addr,
+            &self.weight_arena,
+            &mut self.ws_arena,
+            (self.ws.d_shared_mid, self.ws.d_shared_out),
             m_i32,
         )?;
         Ok(())
@@ -669,8 +734,9 @@ impl NemoChonkTarget {
         moe.up_proj.linear_f16(
             &self.catalog,
             list,
-            self.ws.d_latent_norm.addr,
-            self.ws.d_routed_out.addr,
+            &self.weight_arena,
+            &mut self.ws_arena,
+            (self.ws.d_latent_norm, self.ws.d_routed_out),
             m_i32,
         )?;
         Ok(probe_out)
@@ -771,11 +837,27 @@ impl NemoChonkTarget {
                     norm_eps: self.cfg.rms_norm_eps,
                     state_snaps: gdp_snap,
                 };
-                run_gdp_mixer(&self.catalog, list, gdp, &self.ws, &params)?;
+                run_gdp_mixer(
+                    &self.catalog,
+                    list,
+                    &self.weight_arena,
+                    &mut self.ws_arena,
+                    gdp,
+                    &self.ws,
+                    &params,
+                )?;
             }
             NemoChonkMixerWeights::Dsa(dsa) => {
                 let params = DsaMixerParams::from_config(&self.cfg, m_i32, pos_start as i32);
-                run_dsa_mixer(&self.catalog, list, dsa, &self.ws, &params)?;
+                run_dsa_mixer(
+                    &self.catalog,
+                    list,
+                    &self.weight_arena,
+                    &mut self.ws_arena,
+                    dsa,
+                    &self.ws,
+                    &params,
+                )?;
             }
         }
         NemoChonkKernels::new(&self.catalog).wide_res_write(
@@ -824,8 +906,9 @@ impl NemoChonkTarget {
         df.w1.linear_f16(
             &self.catalog,
             list,
-            self.ws.d_ffn_in.addr,
-            self.ws.d_dense_mid.addr,
+            &self.weight_arena,
+            &mut self.ws_arena,
+            (self.ws.d_ffn_in, self.ws.d_dense_mid),
             m_i32,
         )?;
         nc_k.clamped_relu2_inplace(
@@ -839,8 +922,9 @@ impl NemoChonkTarget {
         df.w2.linear_f16(
             &self.catalog,
             list,
-            self.ws.d_dense_mid.addr,
-            self.ws.d_routed_out.addr,
+            &self.weight_arena,
+            &mut self.ws_arena,
+            (self.ws.d_dense_mid, self.ws.d_routed_out),
             m_i32,
         )?;
         nc_k.wide_res_write(
@@ -1084,9 +1168,13 @@ impl NemoChonkTarget {
                 self.ws.h_embed_stage.as_bytes()[..n_b].to_vec()
             };
             let (tok, logits) = if compute_last {
-                let last_h_addr = self.ws.d_last_h.offset_bytes((m - 1) * dim * 2).addr;
+                let last_h = self
+                    .ws
+                    .d_last_h
+                    .offset_bytes((m - 1) * dim * 2)
+                    .as_typed_ref::<u16>(&self.ws_arena, dim)?;
                 self.lm_head
-                    .forward_last_token(&self.catalog, list, last_h_addr, want_logits)?
+                    .forward_last_token(&self.catalog, list, last_h, want_logits)?
             } else {
                 list.synchronize()?;
                 (-1, None)
@@ -1121,13 +1209,12 @@ impl NemoChonkTarget {
         }
         let _ = self.run_trunk_and_readout(tokens, pos_start, true, m > 1, &[])?;
         let list = self.runtime.compute()?;
-        self.lm_head.forward_verify_topk64(
-            &self.catalog,
-            list,
-            self.ws.d_last_h.addr,
-            m,
-            out_vals,
-            out_ids,
-        )
+        let dim = self.cfg.hidden_size as usize;
+        let last_h = self
+            .ws
+            .d_last_h
+            .as_typed_ref::<u16>(&self.ws_arena, m * dim)?;
+        self.lm_head
+            .forward_verify_topk64(&self.catalog, list, last_h, m, out_vals, out_ids)
     }
 }

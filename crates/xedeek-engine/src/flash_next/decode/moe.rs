@@ -157,8 +157,9 @@ pub(crate) fn launch_shared_expert(
         sh.dn.linear_f16(
             &model.catalog,
             list,
-            ws.shared_mid.addr,
-            ws.shared_out.addr,
+            &model.weight_arena,
+            &mut model.workspace_arena,
+            (ws.shared_mid, ws.shared_out),
             m,
         )?;
     }

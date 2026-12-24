@@ -24,7 +24,7 @@ use crate::memory::DeviceBuffer;
 use crate::misc_ops::MiscKernels;
 use crate::moe_ops::{MoeKernels, MoeW3a16GateUpArgs, MoeW4a16DownAccumArgs};
 use crate::unit::resolve_kernels_path_for_arch;
-use crate::w4a16_ops::{W4a16Kernels, W4a16LinearSplitArgs};
+use crate::w4a16_ops::{TypedResidual, TypedW4a16LinearArgs, W4a16Kernels, W4a16LinearSplitArgs};
 
 /// Cold-L2 rotation pool target (`48 MiB`, `>= 3x` Arc A770's 16 MiB L2 cache).
 pub const COLD_L2_TARGET_BYTES: usize = 48 * 1024 * 1024;
@@ -1154,38 +1154,46 @@ pub fn verify_w4a16_linear_m2(
         .collect();
     let qw_dev = upload_slice(rt, &qw_vals)?;
     let sc_dev = upload_slice(rt, &rand_f16_vec(&mut rng, nu * (ku / 128), 0.004, 0.016))?;
-    let (ref_y, fast_y) = (
+    let (mut ref_y, mut fast_y) = (
         upload_slice(rt, &vec![F16_CANARY_NAN; 2 * nu])?,
         upload_slice(rt, &vec![F16_CANARY_NAN; 2 * nu])?,
     );
     let w4 = W4a16Kernels::new(cat);
     {
         let list = rt.compute()?;
-        for row in 0..2u64 {
+        let x_ref = x_dev.as_typed_ref::<u16>()?;
+        let qw_ref = qw_dev.as_typed_ref::<u32>()?;
+        let sc_ref = sc_dev.as_typed_ref::<u16>()?;
+        let (ref_y0, ref_y1) = ref_y.as_typed_mut::<u16>()?.into_split_at_mut(nu)?;
+        for (row, y_row) in [ref_y0, ref_y1].into_iter().enumerate() {
             w4.w4a16_linear(
                 list,
-                x_dev.device_addr() + row * (ku * 2) as u64,
-                qw_dev.device_addr(),
-                sc_dev.device_addr(),
-                ref_y.device_addr() + row * (nu * 2) as u64,
-                1,
-                n,
-                k,
-                None,
+                TypedW4a16LinearArgs {
+                    x: x_ref.subslice(row * ku, ku)?,
+                    qweight: qw_ref,
+                    scales: sc_ref,
+                    y: y_row,
+                    m: 1,
+                    n,
+                    k,
+                    residual: TypedResidual::None,
+                },
                 None,
                 &[],
             )?;
         }
         w4.w4a16_linear(
             list,
-            x_dev.device_addr(),
-            qw_dev.device_addr(),
-            sc_dev.device_addr(),
-            fast_y.device_addr(),
-            2,
-            n,
-            k,
-            None,
+            TypedW4a16LinearArgs {
+                x: x_ref,
+                qweight: qw_ref,
+                scales: sc_ref,
+                y: fast_y.as_typed_mut::<u16>()?,
+                m: 2,
+                n,
+                k,
+                residual: TypedResidual::None,
+            },
             None,
             &[],
         )?;

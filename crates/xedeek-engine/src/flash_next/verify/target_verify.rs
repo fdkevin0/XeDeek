@@ -65,13 +65,8 @@ pub fn prefill_prompt_with_aux(
             },
         )?;
         let list = model.runtime.compute()?;
-        dflash2.append_context_aux(
-            &model.catalog,
-            list,
-            vws.d_aux_hidden_addr(),
-            take,
-            pos_start + off,
-        )?;
+        let aux = vws.d_aux_hidden_ref()?;
+        dflash2.append_context_aux(&model.catalog, list, aux, take, pos_start + off)?;
         list.synchronize()?;
         if is_last {
             first_tok = topk_ids[(take - 1) * GPU_VERIFY_TOPK];
@@ -383,7 +378,6 @@ fn run_pre_moe_attn_or_gdn(
                 vws.wait_gdn_snapshot_for_layer(model, gl)?;
             }
             let replay = replay_row.filter(|_| gdn_mode != GdnVerifyMode::PingPongM2);
-            let (qkv_dst, a_dst, b_dst) = vws.gdn_replay_addrs(model, gl, replay)?;
             let rec_mode = match gdn_mode {
                 GdnVerifyMode::PingPongM2 => {
                     let (s_cur, s_spec) = model.gdn_rec_pingpong_addrs(gl)?;
@@ -399,10 +393,11 @@ fn run_pre_moe_attn_or_gdn(
                 GdnVerifyMode::Standard => GdnRecurrentMode::Standard,
             };
             let rec_state_addr = model.gdn_rec_addr(gdn, 0);
+            let (replay_qkv, a_dst, b_dst) = vws.gdn_replay_targets(model, gl, replay, m)?;
             run_gdn_layer_contiguous(
                 model,
                 gdn,
-                qkv_dst,
+                replay_qkv,
                 a_dst,
                 b_dst,
                 gdn.conv_state.addr,
@@ -415,9 +410,17 @@ fn run_pre_moe_attn_or_gdn(
             )
         }
         TokenMixerDeviceWeights::Qsa(qsa) => {
-            let idx_qk_dst =
-                vws.qsa_idx_qk_dst(model, qsa.qsa_idx, qsa.has_indexer(), replay_row)?;
-            run_target_qsa(model, qsa, idx_qk_dst, m, pos_start, vram_prefix_m, fuse_hc)
+            let replay_idx_qk =
+                vws.qsa_idx_qk_replay_dst(model, qsa.qsa_idx, qsa.has_indexer(), replay_row, m)?;
+            run_target_qsa(
+                model,
+                qsa,
+                replay_idx_qk,
+                m,
+                pos_start,
+                vram_prefix_m,
+                fuse_hc,
+            )
         }
     }
 }

@@ -455,15 +455,18 @@ fn finalize_dflash2_spec_run(
 fn append_dflash_aux<T: CausalTarget>(
     target: &mut T,
     dflash2: &mut DFlash2Runner,
-    aux_addr: u64,
+    _aux_addr: u64,
     m: usize,
     pos_start: usize,
 ) -> Result<(), EngineError> {
     let tref = target
         .dflash_target_ref()
         .ok_or_else(|| EngineError::Runtime("missing dflash_target_ref".into()))?;
+    let aux_hidden = tref
+        .aux_hidden
+        .ok_or_else(|| EngineError::Runtime("missing aux_hidden buffer".into()))?;
     let list = tref.runtime.compute()?;
-    dflash2.append_context_aux(tref.catalog, list, aux_addr, m, pos_start)?;
+    dflash2.append_context_aux(tref.catalog, list, aux_hidden, m, pos_start)?;
     list.synchronize().map_err(EngineError::from)
 }
 

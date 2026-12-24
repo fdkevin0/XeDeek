@@ -638,6 +638,57 @@ pub struct SpeculativeStats {
     pub cancelled: bool,
 }
 
+/// Borrowed, bounds-checked device weight buffers for a single [`xedeek_core::WeightQuant`] projection.
+#[derive(Debug, Clone, Copy)]
+pub enum LinearWeightData<'a> {
+    /// Row-major FP16 weights `[out_features, in_features]`.
+    F16 {
+        /// FP16 weights (`out_features * in_features` elements).
+        weight: DevBufRef<'a, u16>,
+    },
+    /// Packed `W4A16_G128` weights and FP16 group scales.
+    W4A16G128 {
+        /// Packed 4-bit weights (`out_features * (in_features / 8)` `u32` words).
+        qweight: DevBufRef<'a, u32>,
+        /// FP16 group scales (`out_features * (in_features / 128)` `u16` values).
+        scales: DevBufRef<'a, u16>,
+    },
+    /// Packed asymmetric `W4A16_G32` weights and scale/min metadata.
+    W4A16G32Asym {
+        /// Packed 4-bit weights (`qweight_bytes(n, k)` bytes).
+        qweight: DevBufRef<'a, u8>,
+        /// Scale/min metadata (`scale_bytes(n, k)` bytes).
+        scales: DevBufRef<'a, u8>,
+    },
+    /// Packed `Q8_0_G128` weights and FP16 group scales.
+    Q8G128 {
+        /// Packed 8-bit weights (`out_features * (in_features / 4)` `u32` words).
+        qweight: DevBufRef<'a, u32>,
+        /// FP16 group scales (`out_features * (in_features / 128)` `u16` values).
+        scales: DevBufRef<'a, u16>,
+    },
+    /// Packed `NVFP4_G16` weights, E4M3 group scales, and per-tensor FP32 global scale.
+    Nvfp4G16 {
+        /// Packed 4-bit weights (`qweight_bytes(n, k)` bytes).
+        qweight: DevBufRef<'a, u8>,
+        /// E4M3 group scales (`scale_bytes(n, k)` bytes).
+        scales: DevBufRef<'a, u8>,
+        /// Per-tensor FP32 global scale (`weight_scale_2`).
+        global_scale: f32,
+    },
+}
+
+/// Borrowed, typed, dimension-validated linear projection weight `[out_features, in_features]`.
+#[derive(Debug, Clone, Copy)]
+pub struct LinearWeightRef<'a> {
+    /// Typed weight and scale buffer views.
+    pub data: LinearWeightData<'a>,
+    /// Output projection width (`N > 0`).
+    pub out_features: i32,
+    /// Input projection width (`K > 0`).
+    pub in_features: i32,
+}
+
 /// Borrowed Target execution context passed to `DFlash2Runner::draft_step_ref`
 /// so all target runners share `DFlash2Runner` without depending on `Qwen38FlashNext`'s `LoadedModel`.
 pub struct DFlashTargetRef<'a> {
@@ -647,21 +698,17 @@ pub struct DFlashTargetRef<'a> {
     pub catalog: &'a KernelCatalog,
     /// Raw FP16 `embed_tokens` slice (`[vocab_size, hidden_size]` little-endian FP16 bytes).
     pub embed_mmap: &'a [u8],
-    /// Device address of Target LM head quantized weights.
-    pub lm_head_w: u64,
-    /// Device address of Target LM head group scales.
-    pub lm_head_s: u64,
-    /// Quantization format of Target LM head (`W4A16G128`, `Q8_0`, or `Nvfp4G16`).
-    pub lm_head_dtype: TensorDType,
-    /// FP32 global scale (`weight_scale_2`) when `lm_head_dtype == TensorDType::Nvfp4G16` (`1.0` otherwise).
-    pub lm_head_global_scale: f32,
+    /// Borrowed, typed Target LM head weights.
+    pub lm_head: LinearWeightRef<'a>,
     /// Full vocabulary size (`embed_tokens` row count).
     pub vocab_size: u32,
     /// Active LM head vocabulary size (`<= vocab_size`).
     pub active_vocab: u32,
     /// Optional FP32 logits scratch (`>= (block_size - 1) * active_vocab * 4` bytes)
-    /// when `lm_head_dtype == TensorDType::Q8_0` and the drafter shares Target's LM head.
+    /// when `lm_head.quant() == WeightQuant::Q8G128` and the drafter shares Target's LM head.
     pub logits_f32_scratch: Option<u64>,
+    /// Optional borrowed `[max_m, num_aux, hidden]` FP16 aux hidden capture buffer.
+    pub aux_hidden: Option<DevBufRef<'a, u16>>,
 }
 
 /// Lazy device buffer (`0 B` VRAM until [`AuxCaptureBuf::ensure_allocated`]) capturing
@@ -730,6 +777,16 @@ impl AuxCaptureBuf {
         Ok(())
     }
 
+    /// Borrows `[max_m, num_aux, hidden]` FP16 aux hidden states as a bounds-checked [`DevBufRef`].
+    pub fn as_f16_ref(&self) -> Result<DevBufRef<'_, u16>, EngineError> {
+        let buf = self
+            .d_aux_hidden
+            .as_ref()
+            .ok_or_else(|| EngineError::Runtime("AuxCaptureBuf not allocated".into()))?;
+        let elems = self.max_m * self.aux_layer_ids.len() * self.hidden;
+        buf.typed_subslice_ref::<u16>(0, elems)
+            .map_err(EngineError::from)
+    }
     /// Device address of `[max_m, num_aux, hidden]` buffer (`0` if unallocated).
     #[inline]
     #[must_use]

@@ -101,16 +101,31 @@ fn launch_ple_gpu_common(
         rp.norm_conv_w.addr,
         rp.conv_w.addr,
     );
-    let (cat, arena, l) = (
+    let (cat, w_arena, arena, l) = (
         &model.catalog,
+        &model.weight_arena,
         &mut model.workspace_arena,
         model.runtime.compute()?,
     );
     let (pe, nb) = (&model.h_ple_emb, count * h * 2);
     l.set_profile_tag(OP_TAG_PLE_EMBED);
     ws.ple_emb.copy_h2d(arena, l, pe, 0, nb, None, NO_WAIT)?;
-    kp.linear_f16(cat, l, ws.ple_emb.addr, ws.ple_key.addr, count as i32)?;
-    vp.linear_f16(cat, l, ws.ple_emb.addr, ws.ple_val.addr, count as i32)?;
+    kp.linear_f16(
+        cat,
+        l,
+        w_arena,
+        arena,
+        (ws.ple_emb, ws.ple_key),
+        count as i32,
+    )?;
+    vp.linear_f16(
+        cat,
+        l,
+        w_arena,
+        arena,
+        (ws.ple_emb, ws.ple_val),
+        count as i32,
+    )?;
     for i in 0..count {
         let (ka, va, xa, ha, pa) = (
             ws.ple_key.offset_bytes(i * 8 * h).addr,
@@ -302,9 +317,27 @@ pub(crate) fn run_target_lm_head(
             TargetReadout::Logits => {}
         }
     } else if matches!(readout, TargetReadout::TopK64) {
-        crate::lm_head::dispatch_lm_head_topk64_f16(cat, list, &lm, x, f16_out, vals, ids, m, v)?;
+        crate::lm_head::dispatch_lm_head_topk64_f16_arena(
+            cat,
+            list,
+            &model.weight_arena,
+            &mut model.workspace_arena,
+            &lm,
+            ws.norm,
+            ws.logits_f16,
+            vals,
+            ids,
+            m,
+        )?;
     } else {
-        lm.linear_f16(cat, list, x, f16_out, m)?;
+        lm.linear_f16(
+            cat,
+            list,
+            &model.weight_arena,
+            &mut model.workspace_arena,
+            (ws.norm, ws.logits_f16),
+            m,
+        )?;
         if matches!(readout, TargetReadout::Argmax) {
             let mut scope = model.workspace_arena.disjoint_scope();
             let logits_buf = ws
@@ -345,7 +378,7 @@ pub fn run_last_token_lm_head(
     );
     if model.final_dhc.active {
         let dhc = model.final_dhc;
-        run_dynamic_hc_input(model, &dhc, last_x_hc, ws.norm, None, 1)?;
+        run_dynamic_hc_input(model, &dhc, None, last_x_hc, ws.norm, None, 1)?;
     } else {
         let (cat, l) = (&model.catalog, model.runtime.compute()?);
         MiscKernels::new(cat).hc_input_mix(

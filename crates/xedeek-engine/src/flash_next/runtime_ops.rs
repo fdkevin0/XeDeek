@@ -468,6 +468,7 @@ pub fn stage_token_embeddings(
 pub fn run_dynamic_hc_input(
     model: &mut LoadedModel,
     dhc: &DynamicHcDeviceWeights,
+    weight_arena: Option<&xedeek_l0::DeviceArena>,
     x_hc: DevSlice,
     out_mixed: DevSlice,
     out_post: Option<u64>,
@@ -476,7 +477,9 @@ pub fn run_dynamic_hc_input(
     let h = model.config.hidden_size as i32;
     let eps = model.config.rms_norm_eps;
     let cat = &model.catalog;
-    let ws = &model.ws;
+    let ws = model.ws;
+    let w_arena = weight_arena.unwrap_or(&model.weight_arena);
+    let ws_arena = &mut model.workspace_arena;
     let list = model.runtime.compute()?;
     list.set_profile_tag(OP_TAG_DHC);
     let (normed, mid, mid_pad, gate) = (
@@ -506,9 +509,9 @@ pub fn run_dynamic_hc_input(
     let (nw, inj) = (dhc.hc_norm.addr, dhc.inject_w.opt_addr());
     let misc = MiscKernels::new(cat);
     misc.dhc_4stream_rmsnorm_inject_post(list, x_hc.addr, nw, inj, normed, out_post, h, eps, m)?;
-    dhc.down_linear_f16(cat, list, normed, mid, m)?;
+    dhc.down_linear_f16(cat, list, w_arena, ws_arena, (ws.hc_normed, ws.hc_mid), m)?;
     misc.dhc_silu_pad(list, mid, mid_pad, dhc.lowrank, dhc.up_k_pad, m)?;
-    dhc.up_linear_f16(cat, list, mid_pad, gate, m)?;
+    dhc.up_linear_f16(cat, list, w_arena, ws_arena, (ws.hc_mid_pad, ws.hc_gate), m)?;
     misc.dhc_gated_mix(list, gate, normed, out_mixed.addr, h, m)?;
     Ok(())
 }

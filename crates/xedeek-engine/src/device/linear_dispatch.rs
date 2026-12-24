@@ -4,12 +4,16 @@
 pub use xedeek_core::WeightQuant;
 
 use xedeek_hf::PackedLinear;
-use xedeek_l0::{ComputeSink, DeviceArena, ImmediateList, KernelCatalog, L0Error, L0Result};
+use xedeek_l0::{
+    ComputeSink, DevBufMut, DevBufRef, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog,
+    L0Error, L0Result, TypedQ8LinearArgs, TypedResidual, TypedW4a16LinearArgs,
+};
 
 use crate::causal_target::{
     nvfp4_qkv_part_byte_offsets, qkv_scales_equal, upload_bytes_arena, DenseNvfp4SeqBuf, DevSlice,
     UploadStagingRing,
 };
+pub(crate) use crate::causal_target::{LinearWeightData, LinearWeightRef};
 use crate::EngineError;
 
 /// Device-resident linear projection weight `[out_features, in_features]`.
@@ -64,48 +68,350 @@ pub(crate) fn upload_packed_linear_arena(
     })
 }
 
+impl<'a> LinearWeightRef<'a> {
+    /// Borrows typed weight/scale views for `[out_features, in_features]` from `weight_arena`.
+    pub fn from_slices(
+        quant: WeightQuant,
+        weight_arena: &'a DeviceArena,
+        w: DevSlice,
+        s: DevSlice,
+        global_scale: f32,
+        out_features: i32,
+        in_features: i32,
+    ) -> L0Result<Self> {
+        if out_features <= 0 || in_features <= 0 {
+            return Err(L0Error::InvalidArgument(format!(
+                "LinearWeightRef invalid dims: n={out_features}, k={in_features}"
+            )));
+        }
+        let (n, k) = (out_features as usize, in_features as usize);
+        let data = match quant {
+            WeightQuant::F16 => LinearWeightData::F16 {
+                weight: w.as_typed_ref::<u16>(weight_arena, n * k)?,
+            },
+            WeightQuant::W4A16G128 => LinearWeightData::W4A16G128 {
+                qweight: w.as_typed_ref::<u32>(weight_arena, n * (k / 8))?,
+                scales: s.as_typed_ref::<u16>(weight_arena, n * (k / 128))?,
+            },
+            WeightQuant::W4A16G32Asym => LinearWeightData::W4A16G32Asym {
+                qweight: w.as_typed_ref::<u8>(weight_arena, quant.qweight_bytes(n, k))?,
+                scales: s.as_typed_ref::<u8>(weight_arena, quant.scale_bytes(n, k))?,
+            },
+            WeightQuant::Q8G128 => LinearWeightData::Q8G128 {
+                qweight: w.as_typed_ref::<u32>(weight_arena, n * (k / 4))?,
+                scales: s.as_typed_ref::<u16>(weight_arena, n * (k / 128))?,
+            },
+            WeightQuant::Nvfp4G16 => LinearWeightData::Nvfp4G16 {
+                qweight: w.as_typed_ref::<u8>(weight_arena, quant.qweight_bytes(n, k))?,
+                scales: s.as_typed_ref::<u8>(weight_arena, quant.scale_bytes(n, k))?,
+                global_scale,
+            },
+        };
+        Ok(Self {
+            data,
+            out_features,
+            in_features,
+        })
+    }
+
+    /// Borrows typed weight/scale views for `[out_features, in_features]` from standalone
+    /// [`DeviceBuffer`]s (e.g. [`crate::lm_head::LmHeadDevice`]).
+    pub fn from_device_buffers(
+        quant: WeightQuant,
+        w: &'a DeviceBuffer,
+        s: Option<&'a DeviceBuffer>,
+        global_scale: f32,
+        out_features: i32,
+        in_features: i32,
+    ) -> L0Result<Self> {
+        if out_features <= 0 || in_features <= 0 {
+            return Err(L0Error::InvalidArgument(format!(
+                "LinearWeightRef invalid dims: n={out_features}, k={in_features}"
+            )));
+        }
+        let (n, k) = (out_features as usize, in_features as usize);
+        let req_s = || {
+            s.ok_or_else(|| {
+                L0Error::InvalidArgument(format!("missing scale buffer for {quant:?} weight"))
+            })
+        };
+        let data = match quant {
+            WeightQuant::F16 => LinearWeightData::F16 {
+                weight: w.typed_subslice_ref::<u16>(0, n * k)?,
+            },
+            WeightQuant::W4A16G128 => LinearWeightData::W4A16G128 {
+                qweight: w.typed_subslice_ref::<u32>(0, n * (k / 8))?,
+                scales: req_s()?.typed_subslice_ref::<u16>(0, n * (k / 128))?,
+            },
+            WeightQuant::W4A16G32Asym => LinearWeightData::W4A16G32Asym {
+                qweight: w.typed_subslice_ref::<u8>(0, quant.qweight_bytes(n, k))?,
+                scales: req_s()?.typed_subslice_ref::<u8>(0, quant.scale_bytes(n, k))?,
+            },
+            WeightQuant::Q8G128 => LinearWeightData::Q8G128 {
+                qweight: w.typed_subslice_ref::<u32>(0, n * (k / 4))?,
+                scales: req_s()?.typed_subslice_ref::<u16>(0, n * (k / 128))?,
+            },
+            WeightQuant::Nvfp4G16 => LinearWeightData::Nvfp4G16 {
+                qweight: w.typed_subslice_ref::<u8>(0, quant.qweight_bytes(n, k))?,
+                scales: req_s()?.typed_subslice_ref::<u8>(0, quant.scale_bytes(n, k))?,
+                global_scale,
+            },
+        };
+        Ok(Self {
+            data,
+            out_features,
+            in_features,
+        })
+    }
+
+    /// Quantization format of this weight view.
+    #[inline]
+    #[must_use]
+    pub const fn quant(&self) -> WeightQuant {
+        match self.data {
+            LinearWeightData::F16 { .. } => WeightQuant::F16,
+            LinearWeightData::W4A16G128 { .. } => WeightQuant::W4A16G128,
+            LinearWeightData::W4A16G32Asym { .. } => WeightQuant::W4A16G32Asym,
+            LinearWeightData::Q8G128 { .. } => WeightQuant::Q8G128,
+            LinearWeightData::Nvfp4G16 { .. } => WeightQuant::Nvfp4G16,
+        }
+    }
+
+    /// Raw weight device address for legacy kernels not yet migrated to typed buffer args.
+    #[inline]
+    #[must_use]
+    pub const fn weight_addr(&self) -> u64 {
+        match self.data {
+            LinearWeightData::F16 { weight } => weight.device_addr(),
+            LinearWeightData::W4A16G128 { qweight, .. }
+            | LinearWeightData::Q8G128 { qweight, .. } => qweight.device_addr(),
+            LinearWeightData::W4A16G32Asym { qweight, .. }
+            | LinearWeightData::Nvfp4G16 { qweight, .. } => qweight.device_addr(),
+        }
+    }
+
+    /// Raw scale device address (`0` for FP16) for legacy kernels not yet migrated to typed args.
+    #[inline]
+    #[must_use]
+    pub const fn scale_addr(&self) -> u64 {
+        match self.data {
+            LinearWeightData::F16 { .. } => 0,
+            LinearWeightData::W4A16G128 { scales, .. }
+            | LinearWeightData::Q8G128 { scales, .. } => scales.device_addr(),
+            LinearWeightData::W4A16G32Asym { scales, .. }
+            | LinearWeightData::Nvfp4G16 { scales, .. } => scales.device_addr(),
+        }
+    }
+
+    /// Launches `out_f16[m, out_features] = x_f16[m, in_features] * W^T [+ residual]`.
+    pub fn dispatch<S: ComputeSink + ?Sized>(
+        &self,
+        catalog: &KernelCatalog,
+        sink: &mut S,
+        x: DevBufRef<'_, u16>,
+        out: DevBufMut<'_, u16>,
+        residual: TypedResidual<'_>,
+        m: i32,
+    ) -> L0Result<()> {
+        let (n, k) = (self.out_features, self.in_features);
+        match self.data {
+            LinearWeightData::W4A16G128 { qweight, scales } => {
+                xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear(
+                    sink,
+                    TypedW4a16LinearArgs {
+                        x,
+                        qweight,
+                        scales,
+                        y: out,
+                        m,
+                        n,
+                        k,
+                        residual,
+                    },
+                    None,
+                    &[],
+                )
+            }
+            LinearWeightData::Q8G128 { qweight, scales } => xedeek_l0::W4a16Kernels::new(catalog)
+                .q8_g128_linear_f16(
+                    sink,
+                    TypedQ8LinearArgs {
+                        x,
+                        qweight,
+                        scales,
+                        out,
+                        m,
+                        out_features: n,
+                        in_features: k,
+                        bias: None,
+                        residual,
+                    },
+                    None,
+                    &[],
+                ),
+            LinearWeightData::F16 { weight } => {
+                let res_addr = validate_linear_io(x, &out, residual, m, n, k)?;
+                xedeek_l0::W4a16Kernels::new(catalog).f16_linear(
+                    sink,
+                    &xedeek_l0::F16LinearArgs {
+                        x: x.device_addr(),
+                        weight: weight.device_addr(),
+                        out: out.device_addr(),
+                        m,
+                        n,
+                        k,
+                        epilogue: xedeek_l0::F16Epilogue::Linear { residual: res_addr },
+                    },
+                    None,
+                    &[],
+                )
+            }
+            LinearWeightData::W4A16G32Asym { qweight, scales } => {
+                let res_addr = validate_linear_io(x, &out, residual, m, n, k)?;
+                xedeek_l0::W4a16G32AsymKernels::new(catalog).w4a16_g32_asym_linear(
+                    sink,
+                    x.device_addr(),
+                    qweight.device_addr(),
+                    scales.device_addr(),
+                    out.device_addr(),
+                    m,
+                    n,
+                    k,
+                    res_addr,
+                    None,
+                    &[],
+                )
+            }
+            LinearWeightData::Nvfp4G16 {
+                qweight,
+                scales,
+                global_scale,
+            } => {
+                let res_addr = validate_linear_io(x, &out, residual, m, n, k)?;
+                xedeek_l0::Nvfp4Kernels::new(catalog).nvfp4_linear(
+                    sink,
+                    x.device_addr(),
+                    qweight.device_addr(),
+                    scales.device_addr(),
+                    global_scale,
+                    out.device_addr(),
+                    m,
+                    n,
+                    k,
+                    res_addr,
+                    None,
+                    &[],
+                )
+            }
+        }
+    }
+}
+
+fn validate_linear_io(
+    x: DevBufRef<'_, u16>,
+    out: &DevBufMut<'_, u16>,
+    residual: TypedResidual<'_>,
+    m: i32,
+    n: i32,
+    k: i32,
+) -> L0Result<Option<u64>> {
+    if m <= 0 || n <= 0 || k <= 0 {
+        return Err(L0Error::InvalidArgument(format!(
+            "linear dispatch invalid dims: m={m}, n={n}, k={k}"
+        )));
+    }
+    let (need_x, need_y) = ((m as usize) * (k as usize), (m as usize) * (n as usize));
+    if x.len() < need_x || out.len() < need_y {
+        return Err(L0Error::InvalidArgument(format!(
+            "linear dispatch buffer too small: x={} (need >={need_x}), out={} (need >={need_y})",
+            x.len(),
+            out.len()
+        )));
+    }
+    match residual {
+        TypedResidual::None => Ok(None),
+        TypedResidual::InPlace => Ok(Some(out.device_addr())),
+        TypedResidual::Separate(res) => {
+            if res.len() < need_y {
+                return Err(L0Error::InvalidArgument(format!(
+                    "linear dispatch residual len {} < {need_y}",
+                    res.len()
+                )));
+            }
+            Ok(Some(res.device_addr()))
+        }
+    }
+}
+
 impl LinearWeight {
-    /// Launches `out_f16[m, out_features] = x_f16[m, in_features] * W^T`.
+    /// Borrows this weight as a bounds-checked [`LinearWeightRef`] from `weight_arena`.
+    pub(crate) fn borrow<'a>(
+        &self,
+        weight_arena: &'a DeviceArena,
+    ) -> L0Result<LinearWeightRef<'a>> {
+        LinearWeightRef::from_slices(
+            self.quant,
+            weight_arena,
+            self.w,
+            self.s,
+            self.global_scale,
+            self.out_features,
+            self.in_features,
+        )
+    }
+
+    /// Launches `out_f16[m, out_features] = x_f16[m, in_features] * W^T` for workspace slices
+    /// residing in `ws_arena`.
     pub fn linear_f16<S: ComputeSink + ?Sized>(
         &self,
         catalog: &KernelCatalog,
         sink: &mut S,
-        x: u64,
-        out: u64,
+        weight_arena: &DeviceArena,
+        ws_arena: &mut DeviceArena,
+        io: (DevSlice, DevSlice),
         m: i32,
     ) -> L0Result<()> {
-        self.linear_f16_residual(catalog, sink, x, out, m, None)
+        self.linear_f16_residual(catalog, sink, weight_arena, ws_arena, (io.0, io.1, None), m)
     }
 
-    /// Launches `out_f16[m, out_features] = x_f16[m, in_features] * W^T + residual_add`.
+    /// Launches `out_f16[m, out_features] = x_f16[m, in_features] * W^T [+ residual]` for workspace
+    /// slices residing in `ws_arena`. When `residual == Some(r)` with `r.addr == out.addr`,
+    /// dispatches with [`TypedResidual::InPlace`] without aliasing `out`.
     pub fn linear_f16_residual<S: ComputeSink + ?Sized>(
         &self,
         catalog: &KernelCatalog,
         sink: &mut S,
-        x: u64,
-        out: u64,
+        weight_arena: &DeviceArena,
+        ws_arena: &mut DeviceArena,
+        (x, out, residual): (DevSlice, DevSlice, Option<DevSlice>),
         m: i32,
-        residual_add: Option<u64>,
     ) -> L0Result<()> {
-        dispatch_linear_residual(
-            catalog,
-            sink,
-            self.quant,
-            x,
-            self.w.addr,
-            self.s.addr,
-            self.global_scale,
-            out,
-            m,
-            self.out_features,
-            self.in_features,
-            residual_add,
-        )
+        if m <= 0 || self.out_features <= 0 || self.in_features <= 0 {
+            return Err(L0Error::InvalidArgument(format!(
+                "LinearWeight::linear_f16_residual invalid dims: m={m}, n={}, k={}",
+                self.out_features, self.in_features
+            )));
+        }
+        let (m_u, n_u, k_u) = (
+            m as usize,
+            self.out_features as usize,
+            self.in_features as usize,
+        );
+        let mut scope = ws_arena.disjoint_scope();
+        let x_buf = x.borrow_ref::<u16>(&mut scope, m_u * k_u)?;
+        let out_buf = out.borrow_mut::<u16>(&mut scope, m_u * n_u)?;
+        let res_mode = match residual {
+            None => TypedResidual::None,
+            Some(r) if r.addr == out.addr => TypedResidual::InPlace,
+            Some(r) => TypedResidual::Separate(r.borrow_ref::<u16>(&mut scope, m_u * n_u)?),
+        };
+        self.borrow(weight_arena)?
+            .dispatch(catalog, sink, x_buf, out_buf, res_mode, m)
     }
 }
 
 /// Dispatches fused `W4A16` split linear for GDN `in_proj_qkv` + optional `in_proj_z`,
-/// falling back to separate `linear_f16` launches for non-`W4A16` projections.
+/// falling back to separate typed linear launches for non-`W4A16` projections.
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors fused GDN in_proj_qkv + in_proj_z kernel operands"
@@ -113,23 +419,27 @@ impl LinearWeight {
 pub(crate) fn dispatch_gdn_qkv_z<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
+    weight_arena: &DeviceArena,
     qkv: &LinearWeight,
     z: Option<&LinearWeight>,
-    x: u64,
-    y_qkv: u64,
-    y_z: u64,
+    x: DevBufRef<'_, u16>,
+    y_qkv: DevBufMut<'_, u16>,
+    y_z: Option<DevBufMut<'_, u16>>,
     m: i32,
 ) -> L0Result<()> {
     let w4 = WeightQuant::W4A16G128;
     if qkv.quant == w4 && z.is_none_or(|zw| zw.quant == w4) {
-        let (yz, n1) = z.map_or((0, 0), |zw| (y_z, zw.out_features));
+        let (yz, n1) = match (z, y_z.as_ref()) {
+            (Some(zw), Some(yb)) => (yb.device_addr(), zw.out_features),
+            _ => (0, 0),
+        };
         return xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear_split(
             sink,
             &xedeek_l0::W4a16LinearSplitArgs {
-                x,
+                x: x.device_addr(),
                 qweight: qkv.w.addr,
                 scales: qkv.s.addr,
-                y0: y_qkv,
+                y0: y_qkv.device_addr(),
                 n0: qkv.out_features,
                 y1: yz,
                 n1,
@@ -142,130 +452,13 @@ pub(crate) fn dispatch_gdn_qkv_z<S: ComputeSink + ?Sized>(
             &[],
         );
     }
-    qkv.linear_f16(catalog, sink, x, y_qkv, m)?;
-    if let Some(zw) = z {
-        zw.linear_f16(catalog, sink, x, y_z, m)?;
+    qkv.borrow(weight_arena)?
+        .dispatch(catalog, sink, x, y_qkv, TypedResidual::None, m)?;
+    if let (Some(zw), Some(yz)) = (z, y_z) {
+        zw.borrow(weight_arena)?
+            .dispatch(catalog, sink, x, yz, TypedResidual::None, m)?;
     }
     Ok(())
-}
-
-/// Unified linear dispatch without residual add.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors flat linear projection operands across quantization formats"
-)]
-pub(crate) fn dispatch_linear_f16<S: ComputeSink + ?Sized>(
-    catalog: &KernelCatalog,
-    sink: &mut S,
-    quant: WeightQuant,
-    x: u64,
-    w: u64,
-    s: u64,
-    global_scale: f32,
-    y: u64,
-    m: i32,
-    n: i32,
-    k: i32,
-) -> L0Result<()> {
-    dispatch_linear_residual(
-        catalog,
-        sink,
-        quant,
-        x,
-        w,
-        s,
-        global_scale,
-        y,
-        m,
-        n,
-        k,
-        None,
-    )
-}
-
-/// Unified linear dispatch with optional residual add.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors flat linear projection operands across quantization formats"
-)]
-pub(crate) fn dispatch_linear_residual<S: ComputeSink + ?Sized>(
-    catalog: &KernelCatalog,
-    sink: &mut S,
-    quant: WeightQuant,
-    x: u64,
-    w: u64,
-    s: u64,
-    global_scale: f32,
-    y: u64,
-    m: i32,
-    n: i32,
-    k: i32,
-    residual_add: Option<u64>,
-) -> L0Result<()> {
-    match quant {
-        WeightQuant::F16 => xedeek_l0::W4a16Kernels::new(catalog).f16_linear(
-            sink,
-            &xedeek_l0::F16LinearArgs {
-                x,
-                weight: w,
-                out: y,
-                m,
-                n,
-                k,
-                epilogue: xedeek_l0::F16Epilogue::Linear {
-                    residual: residual_add,
-                },
-            },
-            None,
-            &[],
-        ),
-        WeightQuant::W4A16G128 => xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear(
-            sink,
-            x,
-            w,
-            s,
-            y,
-            m,
-            n,
-            k,
-            residual_add,
-            None,
-            &[],
-        ),
-        WeightQuant::W4A16G32Asym => xedeek_l0::W4a16G32AsymKernels::new(catalog)
-            .w4a16_g32_asym_linear(sink, x, w, s, y, m, n, k, residual_add, None, &[]),
-        WeightQuant::Q8G128 => xedeek_l0::W4a16Kernels::new(catalog)
-            .q8_g128_linear_f16_bias_residual(
-                sink,
-                &xedeek_l0::Q8LinearArgs {
-                    x,
-                    qweight: w,
-                    scales: s,
-                    out: y,
-                    m,
-                    out_features: n,
-                    in_features: k,
-                    bias: None,
-                    residual_add,
-                },
-                None,
-                &[],
-            ),
-        WeightQuant::Nvfp4G16 => xedeek_l0::Nvfp4Kernels::new(catalog).nvfp4_linear(
-            sink,
-            x,
-            w,
-            s,
-            global_scale,
-            y,
-            m,
-            n,
-            k,
-            residual_add,
-            None,
-            &[],
-        ),
-    }
 }
 
 /// Dispatches `NVFP4_G16` QKV projection with per-part `[q_s2, k_s2, v_s2]` global scales on any

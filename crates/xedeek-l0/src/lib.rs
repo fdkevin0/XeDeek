@@ -186,8 +186,8 @@ pub use unit::{
 };
 pub use w4a16_g32_asym_ops::W4a16G32AsymKernels;
 pub use w4a16_ops::{
-    F16Epilogue, F16LinearArgs, PlanarSplit3, Q8GateUpSiluArgs, Q8LinearArgs, TypedQ8LinearArgs,
-    TypedResidual, TypedW4a16LinearArgs, W4a16HcInjectArgs, W4a16Kernels, W4a16LinearSplitArgs,
+    F16Epilogue, F16LinearArgs, PlanarSplit3, Q8GateUpSiluArgs, TypedQ8LinearArgs, TypedResidual,
+    TypedW4a16LinearArgs, W4a16HcInjectArgs, W4a16Kernels, W4a16LinearSplitArgs,
 };
 pub use zebin::{
     parse_ze_info, parse_ze_info_from_zebin, parse_zebin_blob, ZeArgKind, ZeArgSchema,

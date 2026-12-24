@@ -923,21 +923,21 @@ macro_rules! define_arena_workspace {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         $vis struct $plan {
             $(
-                $vis $field: $crate::workspace_layout::SliceSlot,
+                $vis $field: $crate::arena_upload::SliceSlot,
             )+
         }
 
-        impl $crate::workspace_layout::ArenaLayout for $slices {
+        impl $crate::arena_upload::ArenaLayout for $slices {
             type Spec = $spec;
             type Plan = $plan;
 
             fn plan(
-                planner: &mut $crate::workspace_layout::ArenaPlanner,
+                planner: &mut $crate::arena_upload::ArenaPlanner,
                 spec: Self::Spec,
             ) -> Result<Self::Plan, $crate::EngineError> {
                 Ok($plan {
                     $(
-                        $field: $crate::workspace_layout::define_arena_workspace!(
+                        $field: $crate::arena_upload::define_arena_workspace!(
                             @reserve planner, spec.$field $(, $align)?
                         ),
                     )+
@@ -946,7 +946,7 @@ macro_rules! define_arena_workspace {
 
             fn resolve(
                 plan: Self::Plan,
-                resolver: &impl $crate::workspace_layout::SliceResolver,
+                resolver: &impl $crate::arena_upload::SliceResolver,
             ) -> Result<Self, $crate::EngineError> {
                 Ok(Self {
                     $(
@@ -957,8 +957,8 @@ macro_rules! define_arena_workspace {
         }
 
         #[cfg(test)]
-        impl $crate::workspace_layout::InspectPlan for $plan {
-            fn named_slots(&self) -> Vec<(&'static str, $crate::workspace_layout::SliceSlot)> {
+        impl $crate::arena_upload::InspectPlan for $plan {
+            fn named_slots(&self) -> Vec<(&'static str, $crate::arena_upload::SliceSlot)> {
                 vec![
                     $(
                         (stringify!($field), self.$field),

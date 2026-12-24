@@ -398,7 +398,7 @@ fn run_prefill_qsa_mixer(
     (pos_start, m): (usize, usize),
 ) -> Result<(), EngineError> {
     let (ws, m_i, pos_i) = (model.ws, m as i32, pos_start as i32);
-    let (has_g, has_ix) = run_qsa_qkv_proj(model, qsa, ws.qsa_idx_qk_f16.addr, m_i, true)?;
+    let (has_g, has_ix) = run_qsa_qkv_proj(model, qsa, None, m_i, true)?;
     let cfg = &model.config;
     let (q_d, kv_d) = (
         cfg.q_dim() as i32,
@@ -469,8 +469,14 @@ fn run_prefill_qsa_mixer(
         launch_gqa(model, vram_kv, has_g, m_i, pos_i)?;
     }
     let (cat, list) = (&model.catalog, model.runtime.compute()?);
-    qsa.o_proj
-        .linear_f16(cat, list, ws.attn_out.addr, ws.attn_proj.addr, m_i)?;
+    qsa.o_proj.linear_f16(
+        cat,
+        list,
+        &model.weight_arena,
+        &mut model.workspace_arena,
+        (ws.attn_out, ws.attn_proj),
+        m_i,
+    )?;
     Ok(())
 }
 
@@ -511,7 +517,7 @@ fn run_layer_pre_moe_slot(
             run_gdn_layer_contiguous(
                 model,
                 gdn,
-                ws.gdn_qkv.addr,
+                None,
                 ws.gdn_a.addr,
                 ws.gdn_b.addr,
                 conv_s,
@@ -524,7 +530,7 @@ fn run_layer_pre_moe_slot(
             )?;
         }
         TokenMixerDeviceWeights::Qsa(qsa) if target_tile => {
-            run_target_qsa(model, qsa, ws.qsa_idx_qk_f16.addr, m, pos_start, 0, fuse_hc)?;
+            run_target_qsa(model, qsa, None, m, pos_start, 0, fuse_hc)?;
         }
         TokenMixerDeviceWeights::Qsa(qsa) => {
             run_prefill_qsa_mixer(model, slot, l, qsa, (pos_start, m))?;

@@ -273,20 +273,41 @@ fn w4a16_ops_linear_split_hc_and_q8_dispatch_and_errors() {
     let w4 = W4a16Kernels::new(&catalog);
     let mut sink = RecordingComputeSink::strict();
 
-    let x = sink.alloc("x", 65_536).unwrap();
-    let qw = sink.alloc("qw", 262_144).unwrap();
-    let sc = sink.alloc("sc", 65_536).unwrap();
-    let y0 = sink.alloc("y0", 65_536).unwrap();
+    let x = sink.alloc("x", 256 * 1024).unwrap();
+    let qw = sink.alloc("qw", 64 * 1024 * 1024).unwrap();
+    let sc = sink.alloc("sc", 4 * 1024 * 1024).unwrap();
+    let y0 = sink.alloc("y0", 512 * 1024).unwrap();
     let y1 = sink.alloc("y1", 65_536).unwrap();
     let y2 = sink.alloc("y2", 65_536).unwrap();
-    let res = sink.alloc("res", 65_536).unwrap();
+    let res = sink.alloc("res", 512 * 1024).unwrap();
     let bias = sink.alloc("bias", 16_384).unwrap();
     let x_hc = sink.alloc("x_hc", 65_536).unwrap();
     let hc_post = sink.alloc("hc_post", 4_096).unwrap();
 
+    let reg_x = xedeek_l0::SyntheticDeviceRegion::new(x, 256 * 1024).unwrap();
+    let reg_qw = xedeek_l0::SyntheticDeviceRegion::new(qw, 64 * 1024 * 1024).unwrap();
+    let reg_sc = xedeek_l0::SyntheticDeviceRegion::new(sc, 4 * 1024 * 1024).unwrap();
+    let mut reg_y0 = xedeek_l0::SyntheticDeviceRegion::new(y0, 512 * 1024).unwrap();
+    let reg_res = xedeek_l0::SyntheticDeviceRegion::new(res, 512 * 1024).unwrap();
+    let reg_bias = xedeek_l0::SyntheticDeviceRegion::new(bias, 16_384).unwrap();
+
     // M=1 small N=1024, K=2048 -> num_n_tiles=64 <= 128, num_k=16 -> sk=16, wg_tiles=1.
-    w4.w4a16_linear(&mut sink, x, qw, sc, y0, 1, 1024, 2048, None, None, &[])
-        .unwrap();
+    w4.w4a16_linear(
+        &mut sink,
+        TypedW4a16LinearArgs {
+            x: reg_x.as_typed_ref::<u16>().unwrap(),
+            qweight: reg_qw.as_typed_ref::<u32>().unwrap(),
+            scales: reg_sc.as_typed_ref::<u16>().unwrap(),
+            y: reg_y0.as_typed_mut::<u16>().unwrap(),
+            m: 1,
+            n: 1024,
+            k: 2048,
+            residual: TypedResidual::None,
+        },
+        None,
+        &[],
+    )
+    .unwrap();
     let l0 = sink.last_launch().unwrap();
     assert!(l0.kernel_name.contains("launch_w4a16_gemv_slmILi16ELb0E"));
     assert_eq!(l0.group_size, GroupSize::d1(16));
@@ -300,14 +321,16 @@ fn w4a16_ops_linear_split_hc_and_q8_dispatch_and_errors() {
     // M=1 large N=65536 (num_n_tiles=4096) -> sk=1, wg_tiles=32.
     w4.w4a16_linear(
         &mut sink,
-        x,
-        qw,
-        sc,
-        y0,
-        1,
-        65_536,
-        2048,
-        Some(res),
+        TypedW4a16LinearArgs {
+            x: reg_x.as_typed_ref::<u16>().unwrap(),
+            qweight: reg_qw.as_typed_ref::<u32>().unwrap(),
+            scales: reg_sc.as_typed_ref::<u16>().unwrap(),
+            y: reg_y0.as_typed_mut::<u16>().unwrap(),
+            m: 1,
+            n: 65_536,
+            k: 2048,
+            residual: TypedResidual::Separate(reg_res.as_typed_ref::<u16>().unwrap()),
+        },
         None,
         &[],
     )
@@ -319,8 +342,22 @@ fn w4a16_ops_linear_split_hc_and_q8_dispatch_and_errors() {
     assert_eq!(l1.device_ptr(5), Some(res));
 
     // M=4 verify -> W4a16DpasVerify m=4, N=4096, K=2048 -> sk=8, wg_tiles=2.
-    w4.w4a16_linear(&mut sink, x, qw, sc, y0, 4, 4096, 2048, None, None, &[])
-        .unwrap();
+    w4.w4a16_linear(
+        &mut sink,
+        TypedW4a16LinearArgs {
+            x: reg_x.as_typed_ref::<u16>().unwrap(),
+            qweight: reg_qw.as_typed_ref::<u32>().unwrap(),
+            scales: reg_sc.as_typed_ref::<u16>().unwrap(),
+            y: reg_y0.as_typed_mut::<u16>().unwrap(),
+            m: 4,
+            n: 4096,
+            k: 2048,
+            residual: TypedResidual::None,
+        },
+        None,
+        &[],
+    )
+    .unwrap();
     let l2 = sink.last_launch().unwrap();
     assert!(l2
         .kernel_name
@@ -330,16 +367,44 @@ fn w4a16_ops_linear_split_hc_and_q8_dispatch_and_errors() {
     assert_eq!(l2.args.len(), 9);
 
     // M=16 prefill (9..=31 -> DPAS prefill, 2D grid).
-    w4.w4a16_linear(&mut sink, x, qw, sc, y0, 16, 4096, 2048, None, None, &[])
-        .unwrap();
+    w4.w4a16_linear(
+        &mut sink,
+        TypedW4a16LinearArgs {
+            x: reg_x.as_typed_ref::<u16>().unwrap(),
+            qweight: reg_qw.as_typed_ref::<u32>().unwrap(),
+            scales: reg_sc.as_typed_ref::<u16>().unwrap(),
+            y: reg_y0.as_typed_mut::<u16>().unwrap(),
+            m: 16,
+            n: 4096,
+            k: 2048,
+            residual: TypedResidual::None,
+        },
+        None,
+        &[],
+    )
+    .unwrap();
     let l3 = sink.last_launch().unwrap();
     assert!(l3.kernel_name.contains("launch_w4a16_dpas_prefillILb0E"));
     assert_eq!(l3.group_size, GroupSize::new(16, 1, 1));
     assert_eq!(l3.group_count, GroupCount::new(16, 2, 1));
 
     // M=32 prefill (m >= 32 -> DPAS SLM prefill, 1D grid).
-    w4.w4a16_linear(&mut sink, x, qw, sc, y0, 32, 4096, 2048, None, None, &[])
-        .unwrap();
+    w4.w4a16_linear(
+        &mut sink,
+        TypedW4a16LinearArgs {
+            x: reg_x.as_typed_ref::<u16>().unwrap(),
+            qweight: reg_qw.as_typed_ref::<u32>().unwrap(),
+            scales: reg_sc.as_typed_ref::<u16>().unwrap(),
+            y: reg_y0.as_typed_mut::<u16>().unwrap(),
+            m: 32,
+            n: 4096,
+            k: 2048,
+            residual: TypedResidual::None,
+        },
+        None,
+        &[],
+    )
+    .unwrap();
     let l3_slm = sink.last_launch().unwrap();
     assert!(l3_slm
         .kernel_name
@@ -478,18 +543,18 @@ fn w4a16_ops_linear_split_hc_and_q8_dispatch_and_errors() {
         (4, "launch_q8_g128_linear_f16_verify_slmILi4ELi8EE"),
         (16, "launch_q8_g128_dpas_prefill_slmE"),
     ] {
-        w4.q8_g128_linear_f16_bias_residual(
+        w4.q8_g128_linear_f16(
             &mut sink,
-            &Q8LinearArgs {
-                x,
-                qweight: qw,
-                scales: sc,
-                out: y0,
+            TypedQ8LinearArgs {
+                x: reg_x.as_typed_ref::<u16>().unwrap(),
+                qweight: reg_qw.as_typed_ref::<u32>().unwrap(),
+                scales: reg_sc.as_typed_ref::<u16>().unwrap(),
+                out: reg_y0.as_typed_mut::<u16>().unwrap(),
                 m,
                 out_features: 2048,
                 in_features: 2048,
-                bias: Some(bias),
-                residual_add: Some(res),
+                bias: Some(reg_bias.as_typed_ref::<u16>().unwrap()),
+                residual: TypedResidual::Separate(reg_res.as_typed_ref::<u16>().unwrap()),
             },
             None,
             &[],
@@ -525,15 +590,25 @@ fn w4a16_ops_linear_split_hc_and_q8_dispatch_and_errors() {
         .contains("launch_q8_g128_gate_up_silu_f16_slmILi8EE"));
 
     // Error paths: invalid dimensions.
-    assert!(w4
-        .w4a16_linear(&mut sink, x, qw, sc, y0, 0, 1024, 2048, None, None, &[])
-        .is_err());
-    assert!(w4
-        .w4a16_linear(&mut sink, x, qw, sc, y0, 1, 1000, 2048, None, None, &[])
-        .is_err());
-    assert!(w4
-        .w4a16_linear(&mut sink, x, qw, sc, y0, 1, 1024, 2000, None, None, &[])
-        .is_err());
+    for (m, n, k) in [(0, 1024, 2048), (1, 1000, 2048), (1, 1024, 2000)] {
+        assert!(w4
+            .w4a16_linear(
+                &mut sink,
+                TypedW4a16LinearArgs {
+                    x: reg_x.as_typed_ref::<u16>().unwrap(),
+                    qweight: reg_qw.as_typed_ref::<u32>().unwrap(),
+                    scales: reg_sc.as_typed_ref::<u16>().unwrap(),
+                    y: reg_y0.as_typed_mut::<u16>().unwrap(),
+                    m,
+                    n,
+                    k,
+                    residual: TypedResidual::None,
+                },
+                None,
+                &[],
+            )
+            .is_err());
+    }
 }
 
 #[test]
@@ -1074,7 +1149,7 @@ fn typed_dev_buf_ops_validate_bounds_and_dispatch_through_recording_sink() {
     assert_eq!(sink.launch_count(), 4);
 
     let w4 = W4a16Kernels::new(&cat);
-    w4.w4a16_linear_typed(
+    w4.w4a16_linear(
         &mut sink,
         TypedW4a16LinearArgs {
             x: reg_x.as_typed_ref::<u16>().unwrap(),
@@ -1094,7 +1169,7 @@ fn typed_dev_buf_ops_validate_bounds_and_dispatch_through_recording_sink() {
 
     // Under-sized qweight is rejected without launching.
     assert!(w4
-        .w4a16_linear_typed(
+        .w4a16_linear(
             &mut sink,
             TypedW4a16LinearArgs {
                 x: reg_x.as_typed_ref::<u16>().unwrap(),
@@ -1112,7 +1187,7 @@ fn typed_dev_buf_ops_validate_bounds_and_dispatch_through_recording_sink() {
         .is_err());
     assert_eq!(sink.launch_count(), 5);
 
-    w4.q8_g128_linear_f16_typed(
+    w4.q8_g128_linear_f16(
         &mut sink,
         TypedQ8LinearArgs {
             x: reg_x.as_typed_ref::<u16>().unwrap(),

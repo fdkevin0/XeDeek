@@ -631,14 +631,14 @@ impl InklingRunner {
         let kv_dim = self.cfg.kv_dim() as i32;
         let m_i32 = step.m as i32;
         let lw = &self.layers[self.visits[step.visit_idx].phys_layer];
-        let in_q = self.ws.d_attn_in_0.addr;
+        let in_q = self.ws.d_attn_in_0;
         let in_k = if distinct_inputs {
-            self.ws.d_attn_in_1.addr
+            self.ws.d_attn_in_1
         } else {
             in_q
         };
         let in_v = if distinct_inputs {
-            self.ws.d_attn_in_2.addr
+            self.ws.d_attn_in_2
         } else {
             in_q
         };
@@ -652,9 +652,9 @@ impl InklingRunner {
             LoopKernels::new(&self.catalog).inkling_qrgs_kv_w4a16(
                 list,
                 &InklingQrgsKvW4a16Args {
-                    in_q,
-                    in_k,
-                    in_v,
+                    in_q: in_q.addr,
+                    in_k: in_k.addr,
+                    in_v: in_v.addr,
                     qrgs_w: lw.qkv.w.addr,
                     qrgs_s: lw.qkv.s.addr,
                     wk_w: lw.wk.w.addr,
@@ -670,12 +670,30 @@ impl InklingRunner {
                 },
             )?;
         } else {
-            lw.qkv
-                .linear_f16(&self.catalog, list, in_q, self.ws.d_qrgs.addr, m_i32)?;
-            lw.wk
-                .linear_f16(&self.catalog, list, in_k, self.ws.d_k_proj.addr, m_i32)?;
-            lw.wv
-                .linear_f16(&self.catalog, list, in_v, self.ws.d_v_proj.addr, m_i32)?;
+            lw.qkv.linear_f16(
+                &self.catalog,
+                list,
+                &self.weight_arena,
+                &mut self.workspace_arena,
+                (in_q, self.ws.d_qrgs),
+                m_i32,
+            )?;
+            lw.wk.linear_f16(
+                &self.catalog,
+                list,
+                &self.weight_arena,
+                &mut self.workspace_arena,
+                (in_k, self.ws.d_k_proj),
+                m_i32,
+            )?;
+            lw.wv.linear_f16(
+                &self.catalog,
+                list,
+                &self.weight_arena,
+                &mut self.workspace_arena,
+                (in_v, self.ws.d_v_proj),
+                m_i32,
+            )?;
         }
         Ok(())
     }
@@ -850,8 +868,9 @@ impl InklingRunner {
             lw.o_proj.linear_f16(
                 &self.catalog,
                 list,
-                self.ws.d_attn_out.addr,
-                self.ws.d_conv_out.addr,
+                &self.weight_arena,
+                &mut self.workspace_arena,
+                (self.ws.d_attn_out, self.ws.d_conv_out),
                 m_i32,
             )?;
             LoopKernels::new(&self.catalog).inkling_sconv_res_batched(
@@ -1245,17 +1264,18 @@ impl InklingRunner {
         let (lm_in, lm_m, write_f32) = match lm_mode {
             BatchLmMode::Skip => return Ok(()),
             BatchLmMode::LastOnly { write_logits_f32 } => (
-                self.ws.d_norm.offset_bytes((m - 1) * hidden * 2).addr,
+                self.ws.d_norm.offset_bytes((m - 1) * hidden * 2),
                 1usize,
                 write_logits_f32,
             ),
-            BatchLmMode::VerifyAll => (self.ws.d_norm.addr, m, false),
+            BatchLmMode::VerifyAll => (self.ws.d_norm, m, false),
         };
         self.lm_head.linear_f16(
             &self.catalog,
             list,
-            lm_in,
-            self.ws.d_logits_f16.addr,
+            &self.weight_arena,
+            &mut self.workspace_arena,
+            (lm_in, self.ws.d_logits_f16),
             lm_m as i32,
         )?;
         for i in 0..lm_m {

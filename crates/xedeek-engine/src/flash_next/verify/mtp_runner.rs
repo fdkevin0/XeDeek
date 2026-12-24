@@ -5,8 +5,8 @@ use std::path::Path;
 use bytemuck::cast_slice;
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
-    AttnGateType, Dflash2Kernels, Dflash2TopkCandidatesArgs, ImmediateList, KernelCatalog,
-    MiscKernels, W4a16Kernels,
+    AttnGateType, DeviceArena, Dflash2Kernels, Dflash2TopkCandidatesArgs, ImmediateList,
+    KernelCatalog, MiscKernels, TypedResidual, W4a16Kernels,
 };
 
 use crate::causal_target::cpu_moe_fmt_to_expert_quant;
@@ -339,9 +339,7 @@ impl Qwen4MtpRunner {
         }
 
         let x_hc = self.s.d_x_hc.device_addr();
-        let d_emb_n = self.s.d_embed_norm.device_addr();
         let d_fc_e = self.s.d_fc_embed_out.device_addr();
-        let d_hc_n = self.s.d_hc_norm8k.device_addr();
         let cat = &model.catalog;
         let list = model.runtime.compute()?;
         let w = &self.w;
@@ -356,7 +354,24 @@ impl Qwen4MtpRunner {
             .as_typed_ref::<f32>(&w.weight_arena, h_u)?;
         let emb_out = self.s.d_embed_norm.typed_subslice_mut::<u16>(0, m * h_u)?;
         misc.rmsnorm(list, emb_ref, emb_nw, emb_out, mi, hi, eps, None, ev)?;
-        w.fc_embed.linear_f16(cat, list, d_emb_n, d_fc_e, mi)?;
+        {
+            let x = self
+                .s
+                .d_embed_norm
+                .typed_subslice_ref::<u16>(0, m * (w.fc_embed.in_features as usize))?;
+            let out = self
+                .s
+                .d_fc_embed_out
+                .typed_subslice_mut::<u16>(0, m * (w.fc_embed.out_features as usize))?;
+            w.fc_embed.borrow(&w.weight_arena)?.dispatch(
+                cat,
+                list,
+                x,
+                out,
+                TypedResidual::None,
+                mi,
+            )?;
+        }
         let hc_elems = m * 4 * h_u;
         let hc_ref = match target_hc {
             MtpTargetHcSrc::ModelWs(sl) => {
@@ -376,7 +391,25 @@ impl Qwen4MtpRunner {
             .as_typed_ref::<f32>(&w.weight_arena, 4 * h_u)?;
         let hc_out = self.s.d_hc_norm8k.typed_subslice_mut::<u16>(0, hc_elems)?;
         misc.rmsnorm(list, hc_ref, hc_nw, hc_out, mi, 4 * hi, eps, None, ev)?;
-        w.fc_hidden.linear_f16(cat, list, d_hc_n, x_hc, mi * 4)?;
+        {
+            let rows = m * 4;
+            let x = self
+                .s
+                .d_hc_norm8k
+                .typed_subslice_ref::<u16>(0, rows * (w.fc_hidden.in_features as usize))?;
+            let out = self
+                .s
+                .d_x_hc
+                .typed_subslice_mut::<u16>(0, rows * (w.fc_hidden.out_features as usize))?;
+            w.fc_hidden.borrow(&w.weight_arena)?.dispatch(
+                cat,
+                list,
+                x,
+                out,
+                TypedResidual::None,
+                mi * 4,
+            )?;
+        }
         hc_inj(cat, list, x_hc, d_fc_e, w.d_ones_post.addr, hi, mi)?;
         Ok(())
     }
@@ -384,7 +417,7 @@ impl Qwen4MtpRunner {
     fn run_mtp_qkv_proj(
         &self,
         model: &mut LoadedModel,
-        norm: u64,
+        norm: DevSlice,
         mi: i32,
         has_gate: bool,
     ) -> Result<(), EngineError> {
@@ -393,7 +426,7 @@ impl Qwen4MtpRunner {
             self.cfg.q_dim() as i32,
             self.cfg.qkv_dim() as i32,
         );
-        let (cat, ws, list, w) = (&model.catalog, &model.ws, model.runtime.compute()?, &self.w);
+        let (cat, ws, list, w) = (&model.catalog, model.ws, model.runtime.compute()?, &self.w);
         let (y1, n1) = if w.qsa_gate_concat && has_gate {
             (ws.attn_gate.addr, q_dim)
         } else {
@@ -403,7 +436,7 @@ impl Qwen4MtpRunner {
         w4.w4a16_linear_split(
             list,
             &xedeek_l0::W4a16LinearSplitArgs {
-                x: norm,
+                x: norm.addr,
                 qweight: w.qkv_w.addr,
                 scales: w.qkv_s.addr,
                 y0: ws.qkv.addr,
@@ -419,7 +452,14 @@ impl Qwen4MtpRunner {
             &[],
         )?;
         if has_gate && !w.qsa_gate_concat {
-            w.gate.linear_f16(cat, list, norm, ws.attn_gate.addr, mi)?;
+            w.gate.linear_f16(
+                cat,
+                list,
+                &w.weight_arena,
+                &mut model.workspace_arena,
+                (norm, ws.attn_gate),
+                mi,
+            )?;
         }
         Ok(())
     }
@@ -434,22 +474,23 @@ impl Qwen4MtpRunner {
         let hi = self.cfg.hidden_size as i32;
         let eps = self.cfg.rms_norm_eps;
         let x_hc = self.s.d_x_hc.device_addr();
-        let norm = model.ws.norm.addr;
+        let norm_slice = model.ws.norm;
         dhc_input(
             model,
             &self.w.attn_dhc,
+            &self.w.weight_arena,
             x_hc,
-            norm,
+            norm_slice.addr,
             Some(model.ws.hc_post.addr),
             mi,
         )?;
         let gt = self.cfg.attn_gate_type;
         let has_gate = self.w.gate.w.addr != 0 && gt != AttnGateType::None;
-        self.run_mtp_qkv_proj(model, norm, mi, has_gate)?;
+        self.run_mtp_qkv_proj(model, norm_slice, mi, has_gate)?;
 
         let nh = self.cfg.num_attention_heads as i32;
         let nkv = self.cfg.num_key_value_heads as i32;
-        let (cat, ws, list, w) = (&model.catalog, &model.ws, model.runtime.compute()?, &self.w);
+        let (cat, ws, list, w) = (&model.catalog, model.ws, model.runtime.compute()?, &self.w);
         let ev = &[];
         let (qkv, qr) = (ws.qkv.addr, ws.q_rot.addr);
         let attn = xedeek_l0::AttnKernels::new(cat);
@@ -502,7 +543,14 @@ impl Qwen4MtpRunner {
             None,
             ev,
         )?;
-        w.o_proj.linear_f16(cat, list, ao, ws.attn_proj.addr, mi)?;
+        w.o_proj.linear_f16(
+            cat,
+            list,
+            &w.weight_arena,
+            &mut model.workspace_arena,
+            (ws.attn_out, ws.attn_proj),
+            mi,
+        )?;
         hc_inj(cat, list, x_hc, ws.attn_proj.addr, ws.hc_post.addr, hi, mi)?;
         Ok(())
     }
@@ -532,7 +580,15 @@ impl Qwen4MtpRunner {
         self.run_mtp_attention_block(model, m, pos_local)?;
         self.kv_len += m;
 
-        dhc_input(model, &self.w.mlp_dhc, x_hc, norm, post, mi)?;
+        dhc_input(
+            model,
+            &self.w.mlp_dhc,
+            &self.w.weight_arena,
+            x_hc,
+            norm,
+            post,
+            mi,
+        )?;
         self.run_mtp_moe(model, m)?;
         self.last_out_row = m - 1;
         let Some(readout) = readout else {
@@ -542,8 +598,51 @@ impl Qwen4MtpRunner {
         };
 
         let last_hc = x_hc + ((m - 1) * 4 * emb_b) as u64;
-        dhc_input(model, &self.w.final_dhc, last_hc, norm, None, 1)?;
+        dhc_input(
+            model,
+            &self.w.final_dhc,
+            &self.w.weight_arena,
+            last_hc,
+            norm,
+            None,
+            1,
+        )?;
         self.run_mtp_lm_head(model, toks[m - 1], readout).map(Some)
+    }
+
+    fn dispatch_mtp_lm_linear(
+        &mut self,
+        model: &mut LoadedModel,
+        full: bool,
+    ) -> Result<(u64, i32), EngineError> {
+        let cat = &model.catalog;
+        let ws = model.ws;
+        let list = model.runtime.compute()?;
+        if full {
+            let lm = model.lm_head;
+            lm.linear_f16(
+                cat,
+                list,
+                &model.weight_arena,
+                &mut model.workspace_arena,
+                (ws.norm, ws.logits_f16),
+                1,
+            )?;
+            Ok((ws.logits_f16.addr, lm.out_features))
+        } else {
+            let lm = self.w.lm_head;
+            let x = ws
+                .norm
+                .as_typed_ref::<u16>(&model.workspace_arena, lm.in_features as usize)?;
+            let out = self
+                .s
+                .d_logits_f16
+                .typed_subslice_mut::<u16>(0, lm.out_features as usize)?;
+            let logits_addr = out.device_addr();
+            lm.borrow(&self.w.weight_arena)?
+                .dispatch(cat, list, x, out, TypedResidual::None, 1)?;
+            Ok((logits_addr, lm.out_features))
+        }
     }
 
     fn run_mtp_lm_head(
@@ -559,25 +658,16 @@ impl Qwen4MtpRunner {
             .select_lm_head(&self.w.vocab_map, tok, compat);
         self.vocab_fallback.record_mode(mode);
         let full = mode == MtpLmHeadMode::TargetFullVocab;
+        let map_p = !full && !self.w.vocab_map.is_empty();
+        let (logits, vocab) = self.dispatch_mtp_lm_linear(model, full)?;
 
         let cat = &model.catalog;
-        let ws = &model.ws;
+        let ws = model.ws;
         let list = model.runtime.compute()?;
-        let (lm, logits, map_p) = if full {
-            (model.lm_head, ws.logits_f16.addr, false)
-        } else {
-            (
-                self.w.lm_head,
-                self.s.d_logits_f16.device_addr(),
-                !self.w.vocab_map.is_empty(),
-            )
-        };
-        let vocab = lm.out_features;
         match readout {
             MtpReadoutMode::GreedyWithProb => {
                 // Use the 32-WG 2-stage Top-16 kernel (with on-GPU vocab mapping) instead of the
                 // 1-WG Top-64 kernel to eliminate single-Xe-core tail latency on `m = 1` drafts.
-                lm.linear_f16(cat, list, ws.norm.addr, logits, 1)?;
                 let vm = (!full).then(|| self.w.d_vocab_map.opt_addr()).flatten();
                 Dflash2Kernels::new(cat).dflash2_topk_candidates(
                     list,
@@ -602,11 +692,8 @@ impl Qwen4MtpRunner {
                 let prob = crate::policy::topk_softmax_prob(vals_s, 0);
                 Ok(MtpDraftOutput::Greedy { tok, prob })
             }
-            MtpReadoutMode::TopK64 => {
-                self.readout_mtp_topk64(cat, list, &lm, ws.norm.addr, logits, map_p)
-            }
+            MtpReadoutMode::TopK64 => self.readout_mtp_topk64(cat, list, logits, vocab, map_p),
             MtpReadoutMode::GreedyArgmax => {
-                lm.linear_f16(cat, list, ws.norm.addr, logits, 1)?;
                 let v_u = vocab as usize;
                 let logits_buf = if full {
                     ws.logits_f16
@@ -648,22 +735,20 @@ impl Qwen4MtpRunner {
         &mut self,
         cat: &KernelCatalog,
         list: &mut ImmediateList,
-        lm: &crate::LinearWeight,
-        norm_addr: u64,
         logits: u64,
+        vocab: i32,
         map_p: bool,
     ) -> Result<MtpDraftOutput, EngineError> {
         let nb = GPU_VERIFY_TOPK * 4;
-        crate::lm_head::dispatch_lm_head_topk64_f16(
-            cat,
+        MiscKernels::new(cat).gpu_topk64_logits_f16(
             list,
-            lm,
-            norm_addr,
             logits,
             self.s.d_topk_vals.device_addr(),
             self.s.d_topk_ids.device_addr(),
             1,
-            lm.out_features,
+            vocab,
+            None,
+            &[],
         )?;
         list.copy_d2h(&mut self.s.h_topk_vals, &self.s.d_topk_vals, nb, None, &[])?;
         list.copy_d2h(&mut self.s.h_topk_ids, &self.s.d_topk_ids, nb, None, &[])?;
@@ -731,7 +816,7 @@ impl Qwen4MtpRunner {
         if self.w.shared_gu.w.addr == 0 {
             return Ok(());
         }
-        let (cat, ws, list) = (&model.catalog, &model.ws, model.runtime.compute()?);
+        let (cat, ws, list) = (&model.catalog, model.ws, model.runtime.compute()?);
         let si = self.cfg.shared_inter.max(128) as i32;
         let (x, guw, gus, mid) = (
             ws.norm.addr,
@@ -740,9 +825,14 @@ impl Qwen4MtpRunner {
             ws.shared_mid.addr,
         );
         W4a16Kernels::new(cat).fused_w4a16_gate_up_silu(list, x, guw, gus, mid, m, si, h)?;
-        self.w
-            .shared_dn
-            .linear_f16(cat, list, mid, ws.shared_out.addr, m)?;
+        self.w.shared_dn.linear_f16(
+            cat,
+            list,
+            &self.w.weight_arena,
+            &mut model.workspace_arena,
+            (ws.shared_mid, ws.shared_out),
+            m,
+        )?;
         Ok(())
     }
 
@@ -985,6 +1075,7 @@ fn hc_inj(
 fn dhc_input(
     m: &mut LoadedModel,
     dhc: &DynamicHcDeviceWeights,
+    weight_arena: &DeviceArena,
     x: u64,
     out: u64,
     post: Option<u64>,
@@ -994,7 +1085,7 @@ fn dhc_input(
         addr,
         ..DevSlice::null()
     };
-    run_dynamic_hc_input(m, dhc, s(x), s(out), post, n)
+    run_dynamic_hc_input(m, dhc, Some(weight_arena), s(x), s(out), post, n)
 }
 
 #[cfg(test)]

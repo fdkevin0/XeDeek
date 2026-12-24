@@ -18,6 +18,7 @@ use xedeek_l0::{
     DSPARK_BLOCK_SIZE, DSPARK_CANDS, DSPARK_MARKOV_RANK, DSPARK_MAX_DRAFTS, DSPARK_RING_SLOTS,
 };
 
+use crate::arena_upload::{define_arena_workspace, ArenaLayout};
 use crate::causal_target::{
     upload_bytes_arena, with_upload_ring, DevSlice, MAX_VERIFY_M, ZERO_ALLOC,
 };
@@ -25,7 +26,6 @@ use crate::flash_next::runtime_ops::pinned_addr;
 use crate::linear_dispatch::LinearWeight;
 use crate::models::causal::rmsnorm_f16_typed;
 use crate::models::loader::upload_rope_tables_arena;
-use crate::workspace_layout::{define_arena_workspace, ArenaLayout};
 use crate::EngineError;
 
 use super::state::{
@@ -190,7 +190,7 @@ impl InklingRunner {
             for l in 0..3 {
                 let dl = ds.layers[l];
                 let mix_l = ds.d_mix.offset_bytes(l * sub * h_bytes);
-                dspark_w4a16_linear_typed(
+                dspark_w4a16_linear(
                     &self.catalog,
                     list,
                     &mut ds.ws_arena,
@@ -271,6 +271,8 @@ impl InklingRunner {
             list,
             &self.cfg,
             ds,
+            &self.weight_arena,
+            &mut self.workspace_arena,
             DsparkCandidateArgs {
                 lm_head: self.lm_head,
                 d_logits_f16: self.ws.d_logits_f16,
@@ -552,7 +554,7 @@ fn alloc_dspark_workspace(
     clippy::too_many_arguments,
     reason = "typed DSpark W4A16 linear helper bundling workspace/weight arenas and dims"
 )]
-fn dspark_w4a16_linear_typed(
+fn dspark_w4a16_linear(
     catalog: &KernelCatalog,
     list: &mut ImmediateList,
     ws_arena: &mut DeviceArena,
@@ -572,7 +574,7 @@ fn dspark_w4a16_linear_typed(
     let y_buf = y.borrow_mut::<u16>(&mut scope, m_u * n_u)?;
     let qw_buf = qw.as_typed_ref::<u32>(weight_arena, n_u * (k_u / 8))?;
     let sc_buf = sc.as_typed_ref::<u16>(weight_arena, n_u * (k_u / 128))?;
-    W4a16Kernels::new(catalog).w4a16_linear_typed(
+    W4a16Kernels::new(catalog).w4a16_linear(
         list,
         TypedW4a16LinearArgs {
             x: x_buf,
@@ -632,7 +634,7 @@ fn run_dspark_layer(
         h,
         eps,
     )?;
-    dspark_w4a16_linear_typed(
+    dspark_w4a16_linear(
         catalog,
         list,
         &mut ds.ws_arena,
@@ -679,7 +681,7 @@ fn run_dspark_layer(
             pos_start,
         },
     )?;
-    dspark_w4a16_linear_typed(
+    dspark_w4a16_linear(
         catalog,
         list,
         &mut ds.ws_arena,
@@ -719,7 +721,7 @@ fn run_dspark_layer_mlp(
         h,
         eps,
     )?;
-    dspark_w4a16_linear_typed(
+    dspark_w4a16_linear(
         catalog,
         list,
         &mut ds.ws_arena,
@@ -734,7 +736,7 @@ fn run_dspark_layer_mlp(
         false,
     )?;
     lk.inkling_dspark_swiglu(list, ds.d_gu.addr, ds.d_swiglu.addr, b_sz, ds_inter)?;
-    dspark_w4a16_linear_typed(
+    dspark_w4a16_linear(
         catalog,
         list,
         &mut ds.ws_arena,
@@ -756,6 +758,8 @@ fn run_dspark_candidates(
     list: &mut ImmediateList,
     cfg: &ModelConfig,
     ds: &mut DsparkState,
+    target_weight_arena: &DeviceArena,
+    target_ws_arena: &mut DeviceArena,
     args: DsparkCandidateArgs,
 ) -> Result<(), EngineError> {
     let h = cfg.hidden_size as i32;
@@ -792,37 +796,50 @@ fn run_dspark_candidates(
             pos_start: args.pos_start,
         },
     )?;
-    let (lm_w, lm_s, lm_v, lm_av, cand_dst) = if ds.draft_vocab > 0 {
+    let (lm_arena, lm_w, lm_s, lm_v, lm_av, cand_dst) = if ds.draft_vocab > 0 {
         let dv = ds.draft_vocab as i32;
         (
-            ds.d_draft_lm_w.addr,
-            ds.d_draft_lm_s.addr,
+            &ds.weight_arena,
+            ds.d_draft_lm_w,
+            ds.d_draft_lm_s,
             dv,
             dv,
             ds.d_cand_tok_raw.addr,
         )
     } else {
         (
-            args.lm_head.w.addr,
-            args.lm_head.s.addr,
+            target_weight_arena,
+            args.lm_head.w,
+            args.lm_head.s,
             active_vocab,
             argmax_vocab,
             ds.d_cand_tok.addr,
         )
     };
-    xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear(
-        list,
-        ds.d_normed.addr,
-        lm_w,
-        lm_s,
-        args.d_logits_f16.addr,
-        args.num_drafts,
-        lm_v,
-        h,
-        None,
-        None,
-        &[],
-    )?;
+    {
+        let (m_u, v_u, h_u) = (args.num_drafts as usize, lm_v as usize, h as usize);
+        let x = ds.d_normed.as_typed_ref::<u16>(&ds.ws_arena, m_u * h_u)?;
+        let qweight = lm_w.as_typed_ref::<u32>(lm_arena, v_u * (h_u / 8))?;
+        let scales = lm_s.as_typed_ref::<u16>(lm_arena, v_u * (h_u / 128))?;
+        let y = args
+            .d_logits_f16
+            .as_typed_mut::<u16>(target_ws_arena, m_u * v_u)?;
+        W4a16Kernels::new(catalog).w4a16_linear(
+            list,
+            TypedW4a16LinearArgs {
+                x,
+                qweight,
+                scales,
+                y,
+                m: args.num_drafts,
+                n: lm_v,
+                k: h,
+                residual: TypedResidual::None,
+            },
+            None,
+            &[],
+        )?;
+    }
     lk.inkling_dspark_topk256_f16(
         list,
         &DsparkTopk256F16Args {

@@ -12,12 +12,12 @@ use xedeek_l0::{
     DeviceArena, ImmediateList, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer,
 };
 
+use crate::arena_upload::{define_arena_workspace, ArenaLayout, ArenaPlanner};
 use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::{upload_buf, DevSlice, ExpertByteLens, ExpertQuant};
 use crate::linear_dispatch::WeightQuant;
 use crate::lm_head::LmHeadDevice;
 use crate::moe::{resident_prefill_max_groups, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE};
-use crate::workspace_layout::{define_arena_workspace, ArenaLayout, ArenaPlanner};
 use crate::EngineError;
 
 use super::state::{

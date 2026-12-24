@@ -802,19 +802,24 @@ fn run_extended_w4a16_and_g32_asym_ops(catalog: &KernelCatalog, require_schema: 
         )
         .is_err());
 
-    // q8_g128_linear_f16_bias_residual (no bias/residual)
-    w4.q8_g128_linear_f16_bias_residual(
+    // q8_g128_linear_f16 (no bias/residual)
+    let reg_x = xedeek_l0::SyntheticDeviceRegion::new(x, 65_536).unwrap();
+    let q8_w = sink.alloc("q8_w", 2048 * 2048).unwrap();
+    let reg_q8_w = xedeek_l0::SyntheticDeviceRegion::new(q8_w, 2048 * 2048).unwrap();
+    let reg_sc = xedeek_l0::SyntheticDeviceRegion::new(scales, 65_536).unwrap();
+    let mut reg_out = xedeek_l0::SyntheticDeviceRegion::new(out, 65_536).unwrap();
+    w4.q8_g128_linear_f16(
         &mut sink,
-        &xedeek_l0::Q8LinearArgs {
-            x,
-            qweight: weight,
-            scales,
-            out,
+        xedeek_l0::TypedQ8LinearArgs {
+            x: reg_x.as_typed_ref::<u16>().unwrap(),
+            qweight: reg_q8_w.as_typed_ref::<u32>().unwrap(),
+            scales: reg_sc.as_typed_ref::<u16>().unwrap(),
+            out: reg_out.as_typed_mut::<u16>().unwrap(),
             m: 1,
             out_features: 2048,
             in_features: 2048,
             bias: None,
-            residual_add: None,
+            residual: xedeek_l0::TypedResidual::None,
         },
         None,
         &[],
@@ -826,18 +831,18 @@ fn run_extended_w4a16_and_g32_asym_ops(catalog: &KernelCatalog, require_schema: 
         .kernel_name
         .contains("launch_q8_g128_linear_f16_slmILi8EE"));
     assert!(w4
-        .q8_g128_linear_f16_bias_residual(
+        .q8_g128_linear_f16(
             &mut sink,
-            &xedeek_l0::Q8LinearArgs {
-                x,
-                qweight: weight,
-                scales,
-                out,
+            xedeek_l0::TypedQ8LinearArgs {
+                x: reg_x.as_typed_ref::<u16>().unwrap(),
+                qweight: reg_q8_w.as_typed_ref::<u32>().unwrap(),
+                scales: reg_sc.as_typed_ref::<u16>().unwrap(),
+                out: reg_out.as_typed_mut::<u16>().unwrap(),
                 m: 1,
                 out_features: 2048,
                 in_features: 64,
                 bias: None,
-                residual_add: None,
+                residual: xedeek_l0::TypedResidual::None,
             },
             None,
             &[],

@@ -7,7 +7,8 @@ use xedeek_core::quant::{nvfp4, q8, w3a16, w4a16};
 pub(crate) use xedeek_l0::resolve_kernels_path as kernels_dir;
 use xedeek_l0::{
     ComputeSink, DeviceBuffer, GroupCount, GroupSize, HotKernel, Kernel, KernelCatalog, KernelUnit,
-    L0Context, L0Runtime, LaunchArgs, PagedKvBufs, PinnedHostBuffer, ZebinBundle,
+    L0Context, L0Runtime, LaunchArgs, PagedKvBufs, PinnedHostBuffer, TypedQ8LinearArgs,
+    TypedResidual, TypedW4a16LinearArgs, W4a16Kernels, ZebinBundle,
 };
 
 pub(crate) trait TestPod: Copy {
@@ -114,6 +115,104 @@ impl GpuTestCtx {
 
     pub(crate) fn buf(&self, h: DevHandle) -> &DeviceBuffer {
         &self.bufs[h.idx]
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test harness helper dispatching typed w4a16_linear across DevHandles"
+    )]
+    pub(crate) fn launch_w4a16_linear(
+        &mut self,
+        x: DevHandle,
+        qw: DevHandle,
+        sc: DevHandle,
+        y: DevHandle,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) {
+        assert!(x.idx != y.idx && qw.idx != y.idx && sc.idx != y.idx);
+        let (left, right) = self.bufs.split_at_mut(y.idx);
+        let (y_buf, tail) = right.split_first_mut().unwrap();
+        let get = |h: DevHandle| {
+            if h.idx < y.idx {
+                &left[h.idx]
+            } else {
+                &tail[h.idx - y.idx - 1]
+            }
+        };
+        let list = self.rt.compute().unwrap();
+        W4a16Kernels::new(&self.catalog)
+            .w4a16_linear(
+                list,
+                TypedW4a16LinearArgs {
+                    x: get(x).typed_subslice_ref::<u16>(0, m * k).unwrap(),
+                    qweight: get(qw).typed_subslice_ref::<u32>(0, n * (k / 8)).unwrap(),
+                    scales: get(sc).typed_subslice_ref::<u16>(0, n * (k / 128)).unwrap(),
+                    y: y_buf.typed_subslice_mut::<u16>(0, m * n).unwrap(),
+                    m: m as i32,
+                    n: n as i32,
+                    k: k as i32,
+                    residual: TypedResidual::None,
+                },
+                None,
+                &[],
+            )
+            .unwrap();
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test harness helper dispatching typed q8_g128_linear_f16 across DevHandles"
+    )]
+    pub(crate) fn launch_q8_linear(
+        &mut self,
+        x: DevHandle,
+        qw: DevHandle,
+        sc: DevHandle,
+        out: DevHandle,
+        bias: Option<DevHandle>,
+        in_place_residual: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) {
+        assert!(x.idx != out.idx && qw.idx != out.idx && sc.idx != out.idx);
+        if let Some(b) = bias {
+            assert_ne!(b.idx, out.idx);
+        }
+        let (left, right) = self.bufs.split_at_mut(out.idx);
+        let (out_buf, tail) = right.split_first_mut().unwrap();
+        let get = |h: DevHandle| {
+            if h.idx < out.idx {
+                &left[h.idx]
+            } else {
+                &tail[h.idx - out.idx - 1]
+            }
+        };
+        let list = self.rt.compute().unwrap();
+        W4a16Kernels::new(&self.catalog)
+            .q8_g128_linear_f16(
+                list,
+                TypedQ8LinearArgs {
+                    x: get(x).typed_subslice_ref::<u16>(0, m * k).unwrap(),
+                    qweight: get(qw).typed_subslice_ref::<u32>(0, n * (k / 4)).unwrap(),
+                    scales: get(sc).typed_subslice_ref::<u16>(0, n * (k / 128)).unwrap(),
+                    out: out_buf.typed_subslice_mut::<u16>(0, m * n).unwrap(),
+                    m: m as i32,
+                    out_features: n as i32,
+                    in_features: k as i32,
+                    bias: bias.map(|b| get(b).typed_subslice_ref::<u16>(0, n).unwrap()),
+                    residual: if in_place_residual {
+                        TypedResidual::InPlace
+                    } else {
+                        TypedResidual::None
+                    },
+                },
+                None,
+                &[],
+            )
+            .unwrap();
     }
 
     pub(crate) fn zero(&mut self, h: DevHandle) {

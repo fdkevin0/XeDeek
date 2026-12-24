@@ -42,7 +42,7 @@ fn run_batch_gdn_mixer(
         conv_states[bi] = model.gdn_conv_slot(gdn, inp.slot_id).addr;
         rec_states[bi] = model.gdn_rec_addr(gdn, inp.slot_id);
     }
-    let has_z = run_gdn_qkv_z_proj(model, gdn, model.ws.gdn_qkv.addr, b_i32)?;
+    let has_z = run_gdn_qkv_z_proj(model, gdn, None, b_i32)?;
     let list = model.runtime.compute()?;
     xedeek_l0::GdnKernels::new(&model.catalog).gdn_ab_proj_f16(
         list,
@@ -108,8 +108,9 @@ fn run_batch_gdn_mixer(
     gdn.out.linear_f16(
         &model.catalog,
         list,
-        model.ws.gdn_out.addr,
-        model.ws.attn_proj.addr,
+        &model.weight_arena,
+        &mut model.workspace_arena,
+        (model.ws.gdn_out, model.ws.attn_proj),
         b_i32,
     )?;
     Ok(())
@@ -128,8 +129,7 @@ fn run_batch_qsa_mixer(
     let gate_type = model.config.attn_gate_type;
     let idx_qk_dim =
         ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim) as usize;
-    let (has_gate, has_idx) =
-        run_qsa_qkv_proj(model, qsa, model.ws.qsa_idx_qk_f16.addr, b_i32, false)?;
+    let (has_gate, has_idx) = run_qsa_qkv_proj(model, qsa, None, b_i32, false)?;
     for (bi, inp) in slots.iter().enumerate() {
         run_qsa_row_slot(
             model,
@@ -155,8 +155,9 @@ fn run_batch_qsa_mixer(
     qsa.o_proj.linear_f16(
         &model.catalog,
         list,
-        model.ws.attn_out.addr,
-        model.ws.attn_proj.addr,
+        &model.weight_arena,
+        &mut model.workspace_arena,
+        (model.ws.attn_out, model.ws.attn_proj),
         b_i32,
     )?;
     Ok(())

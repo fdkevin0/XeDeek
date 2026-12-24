@@ -127,7 +127,7 @@ impl CausalTarget for PagedCausalTarget {
     }
 
     fn dflash_target_ref(&mut self) -> Option<DFlashTargetRef<'_>> {
-        Some(self.state.dflash_target_ref())
+        self.state.dflash_target_ref()
     }
 
     fn has_custom_speculative(&self) -> bool {

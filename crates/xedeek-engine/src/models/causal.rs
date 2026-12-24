@@ -377,9 +377,10 @@ pub(crate) fn dispatch_paged_gqa_128_block(
     )?;
     lw.qkv.dispatch_arena(
         catalog,
+        weight_arena,
         ws_arena,
         list,
-        ws.d_norm.addr,
+        ws.d_norm,
         ws.d_qkv,
         ws.d_qkv_planar,
         m_i32,
@@ -433,10 +434,10 @@ pub(crate) fn dispatch_paged_gqa_128_block(
         .linear_f16_residual(
             catalog,
             list,
-            ws.d_attn_out.addr,
-            ws.d_residual.addr,
+            weight_arena,
+            ws_arena,
+            (ws.d_attn_out, ws.d_residual, Some(ws.d_residual)),
             m_i32,
-            Some(ws.d_residual.addr),
         )
         .map_err(EngineError::from)
 }
@@ -553,7 +554,8 @@ pub(crate) fn finalize_last_token_lm_head(
         hidden as i32,
         eps,
     )?;
-    lm_head.forward_last_token(catalog, list, d_norm.addr, want_logits)
+    let norm_buf = d_norm.as_typed_ref::<u16>(ws_arena, hidden)?;
+    lm_head.forward_last_token(catalog, list, norm_buf, want_logits)
 }
 
 /// Applies final RMSNorm to all `m` tokens in `d_residual[m, hidden]` and evaluates batched Top-64
@@ -589,7 +591,8 @@ pub(crate) fn finalize_verify_topk64(
         hidden as i32,
         eps,
     )?;
-    lm_head.forward_verify_topk64(catalog, list, d_norm.addr, m, out_vals, out_ids)
+    let norm_buf = d_norm.as_typed_ref::<u16>(ws_arena, m * hidden)?;
+    lm_head.forward_verify_topk64(catalog, list, norm_buf, m, out_vals, out_ids)
 }
 
 /// Truncates `kv` to `last_verify_pos_start + n_valid` and updates `last_verify_m`.
@@ -615,21 +618,20 @@ pub(crate) fn make_dflash_target_ref<'a>(
     runtime: &'a mut L0Runtime,
     catalog: &'a KernelCatalog,
     embed_tokens_f16: &'a [u8],
-    lm_head: &LmHeadDevice,
+    lm_head: &'a LmHeadDevice,
+    aux: &'a AuxCaptureBuf,
     cfg: &ModelConfig,
-) -> DFlashTargetRef<'a> {
-    DFlashTargetRef {
+) -> Option<DFlashTargetRef<'a>> {
+    Some(DFlashTargetRef {
         runtime,
         catalog,
         embed_mmap: embed_tokens_f16,
-        lm_head_w: lm_head.weight_addr(),
-        lm_head_s: lm_head.scale_addr(),
-        lm_head_dtype: lm_head.dtype(),
-        lm_head_global_scale: lm_head.global_scale(),
+        lm_head: lm_head.weight_ref().ok()?,
         vocab_size: cfg.vocab_size,
         active_vocab: cfg.active_lm_head_vocab,
         logits_f32_scratch: Some(lm_head.logits_f32_addr()),
-    }
+        aux_hidden: aux.as_f16_ref().ok(),
+    })
 }
 
 /// Loads a `DFlash2Runner` sharing `runtime`'s L0 context and Target LM head dtype, validating

@@ -468,12 +468,13 @@ impl PagedCausalState {
                 catalog: &self.catalog,
                 list: self.runtime.compute()?,
             };
+            let aux_ref = self.aux.as_f16_ref()?;
             if is_last {
                 if m > 1 {
                     eagle.prefill_kv_chunk(
                         &mut exec,
                         &prompt_ids[off + 1..off + m],
-                        aux_addr,
+                        aux_ref,
                         off,
                     )?;
                 }
@@ -485,7 +486,7 @@ impl PagedCausalState {
                 eagle.prefill_kv_chunk(
                     &mut exec,
                     &prompt_ids[off + 1..off + 1 + m],
-                    aux_addr,
+                    aux_ref,
                     off,
                 )?;
             }

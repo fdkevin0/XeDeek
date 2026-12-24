@@ -4,7 +4,7 @@ use half::f16;
 use xedeek_l0::{
     AttnGateType, AttnKernels, DhcWeightFormat, GdnAbProjArgs, GdnConv1dArgs, GdnKernels,
     GdnRecurrentArgs, GdnRestoreReplay36lArgs, GqaDecode256Args, GqaSparseDecode256Args,
-    GqaUsmSparseDecode256Args, MiscKernels, QknormPropeKvwriteArgs, QsaIdxPrepArgs, W4a16Kernels,
+    GqaUsmSparseDecode256Args, MiscKernels, QknormPropeKvwriteArgs, QsaIdxPrepArgs,
 };
 
 use crate::harness::{
@@ -256,76 +256,64 @@ fn live_a770_family3_dhc4_q8_fused_2k() {
         let (d_out_mixed_u, d_out_post_u) = (g.alloc(3 * h * 2), g.alloc(3 * 16));
 
         for m in [1usize, 2, 3] {
-            let (misc, w4, c) = (
-                MiscKernels::new(&g.catalog),
-                W4a16Kernels::new(&g.catalog),
-                g.rt.compute().unwrap(),
+            {
+                let (misc, c) = (MiscKernels::new(&g.catalog), g.rt.compute().unwrap());
+                misc.dhc4_fused_2k(c, &dhc.args(m), None, &[]).unwrap();
+                misc.dhc_4stream_rmsnorm_inject_post(
+                    c,
+                    dhc.d_x_hc.addr,
+                    dhc.d_norm_w.addr,
+                    Some(dhc.d_inj_w.addr),
+                    d_normed_u.addr,
+                    Some(d_out_post_u.addr),
+                    h as i32,
+                    EPS,
+                    m as i32,
+                )
+                .unwrap();
+            }
+            g.launch_q8_linear(
+                d_normed_u,
+                dhc.d_dn_qw,
+                dhc.d_dn_sc,
+                d_mid_u,
+                None,
+                false,
+                m,
+                lr,
+                4 * h,
             );
-            misc.dhc4_fused_2k(c, &dhc.args(m), None, &[]).unwrap();
-            misc.dhc_4stream_rmsnorm_inject_post(
-                c,
-                dhc.d_x_hc.addr,
-                dhc.d_norm_w.addr,
-                Some(dhc.d_inj_w.addr),
-                d_normed_u.addr,
-                Some(d_out_post_u.addr),
-                h as i32,
-                EPS,
-                m as i32,
-            )
-            .unwrap();
-            w4.q8_g128_linear_f16_bias_residual(
-                c,
-                &xedeek_l0::Q8LinearArgs {
-                    x: d_normed_u.addr,
-                    qweight: dhc.d_dn_qw.addr,
-                    scales: dhc.d_dn_sc.addr,
-                    out: d_mid_u.addr,
-                    m: m as i32,
-                    out_features: lr as i32,
-                    in_features: (4 * h) as i32,
-                    bias: None,
-                    residual_add: None,
-                },
+            MiscKernels::new(&g.catalog)
+                .dhc_silu_pad(
+                    g.rt.compute().unwrap(),
+                    d_mid_u.addr,
+                    d_mid_pad_u.addr,
+                    lr as i32,
+                    ukp as i32,
+                    m as i32,
+                )
+                .unwrap();
+            g.launch_q8_linear(
+                d_mid_pad_u,
+                dhc.d_up_qw,
+                dhc.d_up_sc,
+                d_gate_u,
                 None,
-                &[],
-            )
-            .unwrap();
-            misc.dhc_silu_pad(
-                c,
-                d_mid_u.addr,
-                d_mid_pad_u.addr,
-                lr as i32,
-                ukp as i32,
-                m as i32,
-            )
-            .unwrap();
-            w4.q8_g128_linear_f16_bias_residual(
-                c,
-                &xedeek_l0::Q8LinearArgs {
-                    x: d_mid_pad_u.addr,
-                    qweight: dhc.d_up_qw.addr,
-                    scales: dhc.d_up_sc.addr,
-                    out: d_gate_u.addr,
-                    m: m as i32,
-                    out_features: (4 * h) as i32,
-                    in_features: ukp as i32,
-                    bias: None,
-                    residual_add: None,
-                },
-                None,
-                &[],
-            )
-            .unwrap();
-            misc.dhc_gated_mix(
-                c,
-                d_gate_u.addr,
-                d_normed_u.addr,
-                d_out_mixed_u.addr,
-                h as i32,
-                m as i32,
-            )
-            .unwrap();
+                false,
+                m,
+                4 * h,
+                ukp,
+            );
+            MiscKernels::new(&g.catalog)
+                .dhc_gated_mix(
+                    g.rt.compute().unwrap(),
+                    d_gate_u.addr,
+                    d_normed_u.addr,
+                    d_out_mixed_u.addr,
+                    h as i32,
+                    m as i32,
+                )
+                .unwrap();
             g.sync();
             g.assert_f16_pair(
                 &format!("dhc4_q8_fused_2k H={h} M={m}"),

@@ -1,6 +1,8 @@
 //! GPU forward pass (decode `M=1` and chunked prefill `M<=256`) for `GptOssTarget` (`MXFP4_G32`).
 
-use xedeek_l0::{Gqa64SinkKernels, MiscKernels, Mxfp4Kernels, W4a16Kernels};
+use xedeek_l0::{
+    Gqa64SinkKernels, MiscKernels, Mxfp4Kernels, TypedQ8LinearArgs, TypedResidual, W4a16Kernels,
+};
 
 use crate::causal_target::ExpertQuant;
 use crate::models::causal::{rmsnorm_f16_typed, run_prefill_chunks, update_l1_cached_tokens};
@@ -95,10 +97,19 @@ impl GptOssTarget {
             return Ok((0, None));
         }
         let last_res = self.ws.d_residual.offset_bytes((m - 1) * hidden * 2);
-        let lm_in_addr = self.rmsnorm_into_norm_or_pad(last_res, self.final_norm, 1, needs_pad)?;
+        self.rmsnorm_into_norm_or_pad(last_res, self.final_norm, 1, needs_pad)?;
         let list = self.runtime.compute()?;
+        let lm_in = if needs_pad {
+            self.ws
+                .d_norm_pad_m1
+                .typed_subslice_ref::<u16>(0, self.pad_k)?
+        } else {
+            self.ws
+                .d_norm
+                .as_typed_ref::<u16>(&self.ws_arena, self.pad_k)?
+        };
         self.lm_head
-            .forward_last_token(&self.catalog, list, lm_in_addr, want_logits)
+            .forward_last_token(&self.catalog, list, lm_in, want_logits)
     }
 
     fn rmsnorm_into_norm_or_pad(
@@ -107,7 +118,7 @@ impl GptOssTarget {
         weight: crate::causal_target::DevSlice,
         m: usize,
         use_pad_m1: bool,
-    ) -> Result<u64, EngineError> {
+    ) -> Result<(), EngineError> {
         let hidden = self.cfg.hidden_size as usize;
         let list = self.runtime.compute()?;
         if use_pad_m1 {
@@ -125,7 +136,7 @@ impl GptOssTarget {
                 None,
                 &[],
             )?;
-            return Ok(self.ws.d_norm_pad_m1.device_addr());
+            return Ok(());
         }
         rmsnorm_f16_typed(
             &self.catalog,
@@ -139,30 +150,21 @@ impl GptOssTarget {
             hidden as i32,
             self.cfg.rms_norm_eps,
         )?;
-        Ok(self.ws.d_norm.addr)
+        Ok(())
     }
 
-    fn dispatch_layer_attention(
-        &mut self,
-        layer_idx: usize,
-        m: usize,
-        pos_start: usize,
-    ) -> Result<(), EngineError> {
+    fn dispatch_layer_qkv_proj(&mut self, layer_idx: usize, m: usize) -> Result<(), EngineError> {
         let lw = self.layers[layer_idx];
         let hidden = self.cfg.hidden_size as usize;
-        let n_heads = self.cfg.num_attention_heads as i32;
-        let n_kv = self.cfg.num_key_value_heads as i32;
         let needs_pad = self.pad_k > hidden;
         let m_i32 = m as i32;
-
         // On M=1 decode, write directly into `d_norm_pad_m1` whose `[hidden..pad_k]` tail
         // is permanently zero-initialized at load time (eliminates 24 zero_pad launches/tok).
-        let norm_dst =
-            self.rmsnorm_into_norm_or_pad(self.ws.d_residual, lw.input_ln, m, needs_pad && m == 1)?;
-        let gqa = Gqa64SinkKernels::new(&self.catalog);
+        let use_pad_m1 = needs_pad && m == 1;
+        self.rmsnorm_into_norm_or_pad(self.ws.d_residual, lw.input_ln, m, use_pad_m1)?;
         let list = self.runtime.compute()?;
-        let qkv_in_addr = if needs_pad && m > 1 {
-            gqa.zero_pad_rows_f16(
+        if needs_pad && m > 1 {
+            Gqa64SinkKernels::new(&self.catalog).zero_pad_rows_f16(
                 list,
                 self.ws.d_norm.addr,
                 self.ws.d_norm_pad.addr,
@@ -172,12 +174,58 @@ impl GptOssTarget {
                 None,
                 &[],
             )?;
-            self.ws.d_norm_pad.addr
+            lw.qkv.linear_f16(
+                &self.catalog,
+                list,
+                &self.weight_arena,
+                &mut self.ws_arena,
+                (self.ws.d_norm_pad, self.ws.d_qkv),
+                m_i32,
+            )?;
+        } else if use_pad_m1 {
+            let x_buf = self
+                .ws
+                .d_norm_pad_m1
+                .typed_subslice_ref::<u16>(0, self.pad_k)?;
+            let out_buf = self
+                .ws
+                .d_qkv
+                .as_typed_mut::<u16>(&mut self.ws_arena, lw.qkv.out_features as usize)?;
+            lw.qkv.borrow(&self.weight_arena)?.dispatch(
+                &self.catalog,
+                list,
+                x_buf,
+                out_buf,
+                TypedResidual::None,
+                m_i32,
+            )?;
         } else {
-            norm_dst
-        };
-        lw.qkv
-            .linear_f16(&self.catalog, list, qkv_in_addr, self.ws.d_qkv.addr, m_i32)?;
+            lw.qkv.linear_f16(
+                &self.catalog,
+                list,
+                &self.weight_arena,
+                &mut self.ws_arena,
+                (self.ws.d_norm, self.ws.d_qkv),
+                m_i32,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_layer_attention(
+        &mut self,
+        layer_idx: usize,
+        m: usize,
+        pos_start: usize,
+    ) -> Result<(), EngineError> {
+        let lw = self.layers[layer_idx];
+        let n_heads = self.cfg.num_attention_heads as i32;
+        let n_kv = self.cfg.num_key_value_heads as i32;
+        let m_i32 = m as i32;
+
+        self.dispatch_layer_qkv_proj(layer_idx, m)?;
+        let gqa = Gqa64SinkKernels::new(&self.catalog);
+        let list = self.runtime.compute()?;
 
         let kv = xedeek_l0::PagedKvBufs {
             k_pages: lw.k_pages.addr,
@@ -224,18 +272,39 @@ impl GptOssTarget {
             gqa.gqa64_sink_prefill(list, &gqa_args, None, &[])?;
         }
 
-        W4a16Kernels::new(&self.catalog).q8_g128_linear_f16_bias_residual(
+        let (o_out, o_in) = (
+            lw.o_proj.out_features as usize,
+            lw.o_proj.in_features as usize,
+        );
+        let mut scope = self.ws_arena.disjoint_scope();
+        let x = self.ws.d_attn_out.borrow_ref::<u16>(&mut scope, m * o_in)?;
+        let out = self
+            .ws
+            .d_residual
+            .borrow_mut::<u16>(&mut scope, m * o_out)?;
+        let qweight = lw
+            .o_proj
+            .w
+            .as_typed_ref::<u32>(&self.weight_arena, o_out * (o_in / 4))?;
+        let scales = lw
+            .o_proj
+            .s
+            .as_typed_ref::<u16>(&self.weight_arena, o_out * (o_in / 128))?;
+        let bias = (lw.o_bias.addr != 0)
+            .then(|| lw.o_bias.as_typed_ref::<u16>(&self.weight_arena, o_out))
+            .transpose()?;
+        W4a16Kernels::new(&self.catalog).q8_g128_linear_f16(
             list,
-            &xedeek_l0::Q8LinearArgs {
-                x: self.ws.d_attn_out.addr,
-                qweight: lw.o_proj.w.addr,
-                scales: lw.o_proj.s.addr,
-                out: self.ws.d_residual.addr,
+            TypedQ8LinearArgs {
+                x,
+                qweight,
+                scales,
+                out,
                 m: m_i32,
                 out_features: lw.o_proj.out_features,
                 in_features: lw.o_proj.in_features,
-                bias: lw.o_bias.opt_addr(),
-                residual_add: Some(self.ws.d_residual.addr),
+                bias,
+                residual: TypedResidual::InPlace,
             },
             None,
             &[],

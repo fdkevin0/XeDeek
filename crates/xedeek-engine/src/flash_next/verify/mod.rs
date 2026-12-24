@@ -61,17 +61,16 @@ pub(crate) fn draft_step_for_model(
     let logits_f32_scratch = (model.ws.moe_pair_out.inner_off == 0
         && model.ws.moe_pair_out.alloc.size >= needed_f32_bytes)
         .then_some(model.ws.moe_pair_out.addr);
+    let lm_head = model.lm_head.borrow(&model.weight_arena)?;
     let mut target = DFlashTargetRef {
         runtime: &mut model.runtime,
         catalog: &model.catalog,
         embed_mmap,
-        lm_head_w: model.lm_head.w.addr,
-        lm_head_s: model.lm_head.s.addr,
-        lm_head_dtype: model.lm_head.quant.to_tensor_dtype(),
-        lm_head_global_scale: model.lm_head.global_scale,
+        lm_head,
         vocab_size: model.config.vocab_size,
         active_vocab: model.config.active_lm_head_vocab,
         logits_f32_scratch,
+        aux_hidden: None,
     };
     dflash2.draft_step_ref(
         &mut target,

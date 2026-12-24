@@ -13,6 +13,7 @@ use xedeek_l0::{
     L0Runtime, PinnedHostBuffer,
 };
 
+use crate::arena_upload::{define_arena_workspace, ArenaLayout};
 use crate::causal_target::{upload_buf, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, MAX_VERIFY_M};
 use crate::flash_next::prep::budget::DEFAULT_VRAM_HEADROOM_BYTES;
 use crate::kv::paged::PagedKvDevice;
@@ -23,7 +24,6 @@ use crate::models::nvme_cache::{
     NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS,
 };
 use crate::moe::{HotExpertSlices, MoeDeviceScratch, MoeExecutor};
-use crate::workspace_layout::{define_arena_workspace, ArenaLayout};
 use crate::EngineError;
 
 /// Maximum concurrent continuous-batching slots for GQA-128 dense and HybridMoE targets (`8`).

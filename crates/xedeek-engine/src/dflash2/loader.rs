@@ -11,11 +11,11 @@ use xedeek_hf::{
 };
 use xedeek_l0::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
 
+use crate::arena_upload::{define_arena_workspace, ArenaLayout, ArenaPlanner, SliceResolver};
 use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::{upload_bytes_arena, with_upload_ring, DevSlice};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::policy::{DFlash2FactoredRope, DFlash2PathSelector, DFlash2RingKvLayout};
-use crate::workspace_layout::{define_arena_workspace, ArenaLayout, ArenaPlanner, SliceResolver};
 use crate::EngineError;
 
 pub(crate) const DFLASH2_TOPK: usize = 16;

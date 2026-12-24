@@ -2,7 +2,7 @@ use half::f16;
 use xedeek_l0::{
     ComputeSink, DeviceArena, GroupCount, GroupSize, HotKernel, KernelCatalog, KernelUnit,
     L0Context, L0Runtime, LaunchArgs, MiscKernels, Module, PinnedHostPool, Q8GateUpSiluArgs,
-    Q8LinearArgs, W4a16Kernels, W4a16LinearSplitArgs,
+    W4a16Kernels, W4a16LinearSplitArgs,
 };
 
 use crate::harness::{
@@ -348,21 +348,7 @@ fn live_a770_family1_w4a16_linear_and_split() {
         );
     }
 
-    W4a16Kernels::new(&g.catalog)
-        .w4a16_linear(
-            g.rt.compute().unwrap(),
-            d_x.addr,
-            d_qw.addr,
-            d_sc.addr,
-            d_y.addr,
-            M_MAX as i32,
-            N as i32,
-            K as i32,
-            None,
-            None,
-            &[],
-        )
-        .unwrap();
+    g.launch_w4a16_linear(d_x, d_qw, d_sc, d_y, M_MAX, N, K);
     let exp_pf = ref_w4a16_linear(&x_f16, &qw, &sc, M_MAX, N, K, None);
     g.sync_assert_f16("w4a16_linear prefill_slm", d_y, &exp_pf, 0.05, 0.99999);
     g.finish();
@@ -385,47 +371,23 @@ fn check_q8_linear(
     let (d_out, exp) = match bias_res {
         None => {
             let d_out = g.alloc(m * n * 2);
-            W4a16Kernels::new(&g.catalog)
-                .q8_g128_linear_f16_bias_residual(
-                    g.rt.compute().unwrap(),
-                    &Q8LinearArgs {
-                        x: d_x.addr,
-                        qweight: d_qw.addr,
-                        scales: d_sc.addr,
-                        out: d_out.addr,
-                        m: m as i32,
-                        out_features: n as i32,
-                        in_features: k as i32,
-                        bias: None,
-                        residual_add: None,
-                    },
-                    None,
-                    &[],
-                )
-                .unwrap();
+            g.launch_q8_linear(d_x, d_qw, d_sc, d_out, None, false, m, n, k);
             (d_out, ref_q8_g128_linear(&x, &qw, &sc, m, n, k, None, None))
         }
         Some(with_br) => {
             let d_bias = g.upload(&bias);
             let d_out = g.upload(&res_init);
-            W4a16Kernels::new(&g.catalog)
-                .q8_g128_linear_f16_bias_residual(
-                    g.rt.compute().unwrap(),
-                    &Q8LinearArgs {
-                        x: d_x.addr,
-                        qweight: d_qw.addr,
-                        scales: d_sc.addr,
-                        out: d_out.addr,
-                        m: m as i32,
-                        out_features: n as i32,
-                        in_features: k as i32,
-                        bias: with_br.then_some(d_bias.addr),
-                        residual_add: with_br.then_some(d_out.addr),
-                    },
-                    None,
-                    &[],
-                )
-                .unwrap();
+            g.launch_q8_linear(
+                d_x,
+                d_qw,
+                d_sc,
+                d_out,
+                with_br.then_some(d_bias),
+                with_br,
+                m,
+                n,
+                k,
+            );
             (
                 d_out,
                 ref_q8_g128_linear(

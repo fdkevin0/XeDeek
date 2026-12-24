@@ -1,51 +1,57 @@
 //! Flash-Next QSA input-projection dispatch helpers.
 
-use xedeek_l0::{ComputeSink, DeviceArena, ImmediateList, KernelCatalog, L0Result, W4a16Kernels};
+use xedeek_l0::{
+    ComputeSink, DevBufMut, DevBufRef, DeviceArena, ImmediateList, KernelCatalog, L0Result,
+    TypedResidual, W4a16Kernels,
+};
 
 use crate::causal_target::DevSlice;
 use crate::flash_next::model_types::QsaLayerDeviceWeights;
 use crate::linear_dispatch::{
-    dispatch_linear_f16, dispatch_qkv_nvfp4, dispatch_qkv_nvfp4_arena, WeightQuant,
+    dispatch_qkv_nvfp4, dispatch_qkv_nvfp4_arena, LinearWeightRef, WeightQuant,
 };
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors optional Flash-Next QSA gate and indexer tail projections"
+)]
 fn dispatch_qsa_tail<S: ComputeSink + ?Sized>(
     cat: &KernelCatalog,
     sink: &mut S,
+    weight_arena: &DeviceArena,
     qsa: &QsaLayerDeviceWeights,
-    x: u64,
-    [yg, yi]: [u64; 2],
-    [hg, hi]: [bool; 2],
+    x: DevBufRef<'_, u16>,
+    y_gate: Option<DevBufMut<'_, u16>>,
+    y_idx: Option<DevBufMut<'_, u16>>,
     [m, qd, id, h]: [i32; 4],
 ) -> L0Result<()> {
-    if hg && !qsa.gate_concat {
-        dispatch_linear_f16(
-            cat,
-            sink,
-            qsa.gate_quant,
-            x,
-            qsa.gate_w.addr,
-            qsa.gate_s.addr,
-            qsa.gate_gs.0,
-            yg,
-            m,
-            qd,
-            h,
-        )?;
+    if !qsa.gate_concat {
+        if let Some(yg) = y_gate {
+            LinearWeightRef::from_slices(
+                qsa.gate_quant,
+                weight_arena,
+                qsa.gate_w,
+                qsa.gate_s,
+                qsa.gate_gs.0,
+                qd,
+                h,
+            )?
+            .dispatch(cat, sink, x, yg, TypedResidual::None, m)?;
+        }
     }
-    if hi && !qsa.idx_concat {
-        dispatch_linear_f16(
-            cat,
-            sink,
-            qsa.idx_qk_quant,
-            x,
-            qsa.idx_qk_w.addr,
-            qsa.idx_qk_s.addr,
-            qsa.idx_qk_gs.0,
-            yi,
-            m,
-            id,
-            h,
-        )?;
+    if !qsa.idx_concat {
+        if let Some(yi) = y_idx {
+            LinearWeightRef::from_slices(
+                qsa.idx_qk_quant,
+                weight_arena,
+                qsa.idx_qk_w,
+                qsa.idx_qk_s,
+                qsa.idx_qk_gs.0,
+                id,
+                h,
+            )?
+            .dispatch(cat, sink, x, yi, TypedResidual::None, m)?;
+        }
     }
     Ok(())
 }
@@ -58,13 +64,12 @@ fn dispatch_qsa_tail<S: ComputeSink + ?Sized>(
 pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
     cat: &KernelCatalog,
     sink: &mut S,
+    weight_arena: &DeviceArena,
     qsa: &QsaLayerDeviceWeights,
-    x: u64,
-    y_qkv: u64,
-    y_gate: u64,
-    y_idx: u64,
-    has_gate: bool,
-    has_idx: bool,
+    x: DevBufRef<'_, u16>,
+    y_qkv: DevBufMut<'_, u16>,
+    y_gate: Option<DevBufMut<'_, u16>>,
+    y_idx: Option<DevBufMut<'_, u16>>,
     m: i32,
     q_dim: i32,
     kv_dim: i32,
@@ -74,23 +79,21 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
     let qkv_dim = q_dim + 2 * kv_dim;
     match qsa.qkv_quant {
         WeightQuant::W4A16G128 => {
-            let (y1, n1) = if qsa.gate_concat && has_gate {
-                (y_gate, q_dim)
-            } else {
-                (0, 0)
+            let (y1, n1) = match (qsa.gate_concat, y_gate.as_ref()) {
+                (true, Some(yg)) => (yg.device_addr(), q_dim),
+                _ => (0, 0),
             };
-            let (y2, n2) = if qsa.idx_concat && has_idx {
-                (y_idx, idx_dim)
-            } else {
-                (0, 0)
+            let (y2, n2) = match (qsa.idx_concat, y_idx.as_ref()) {
+                (true, Some(yi)) => (yi.device_addr(), idx_dim),
+                _ => (0, 0),
             };
             W4a16Kernels::new(cat).w4a16_linear_split(
                 sink,
                 &xedeek_l0::W4a16LinearSplitArgs {
-                    x,
+                    x: x.device_addr(),
                     qweight: qsa.qkv_w.addr,
                     scales: qsa.qkv_s.addr,
-                    y0: y_qkv,
+                    y0: y_qkv.device_addr(),
                     n0: qkv_dim,
                     y1,
                     n1,
@@ -108,11 +111,11 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
             dispatch_qkv_nvfp4(
                 cat,
                 sink,
-                x,
+                x.device_addr(),
                 qsa.qkv_w.addr,
                 qsa.qkv_s.addr,
                 gs,
-                y_qkv,
+                y_qkv.device_addr(),
                 m,
                 q_dim,
                 kv_dim,
@@ -120,28 +123,26 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
             )?;
         }
         WeightQuant::F16 | WeightQuant::Q8G128 | WeightQuant::W4A16G32Asym => {
-            dispatch_linear_f16(
-                cat,
-                sink,
+            LinearWeightRef::from_slices(
                 qsa.qkv_quant,
-                x,
-                qsa.qkv_w.addr,
-                qsa.qkv_s.addr,
+                weight_arena,
+                qsa.qkv_w,
+                qsa.qkv_s,
                 qsa.qkv_gs[0].0,
-                y_qkv,
-                m,
                 qkv_dim,
                 h,
-            )?;
+            )?
+            .dispatch(cat, sink, x, y_qkv, TypedResidual::None, m)?;
         }
     }
     dispatch_qsa_tail(
         cat,
         sink,
+        weight_arena,
         qsa,
         x,
-        [y_gate, y_idx],
-        [has_gate, has_idx],
+        y_gate,
+        y_idx,
         [m, q_dim, idx_dim, h],
     )
 }
@@ -153,29 +154,35 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
 )]
 pub(crate) fn dispatch_qsa_qkv_gate_idx_arena(
     cat: &KernelCatalog,
-    arena: &mut DeviceArena,
+    weight_arena: &DeviceArena,
+    ws_arena: &mut DeviceArena,
     list: &mut ImmediateList,
     qsa: &QsaLayerDeviceWeights,
-    x: u64,
+    d_x: DevSlice,
     d_qkv: DevSlice,
     planar: Option<DevSlice>,
-    y_gate: u64,
-    y_idx: u64,
-    has_gate: bool,
-    has_idx: bool,
+    d_gate: Option<DevSlice>,
+    d_idx: Option<DevSlice>,
     m: i32,
     q_dim: i32,
     kv_dim: i32,
     idx_dim: i32,
     h: i32,
 ) -> L0Result<()> {
+    let (m_u, qkv_u, q_u, id_u, h_u) = (
+        m as usize,
+        (q_dim + 2 * kv_dim) as usize,
+        q_dim as usize,
+        idx_dim as usize,
+        h as usize,
+    );
     if qsa.qkv_quant == WeightQuant::Nvfp4G16 {
         let gs = qsa.qkv_gs.map(|g| g.0);
         dispatch_qkv_nvfp4_arena(
             cat,
-            arena,
+            ws_arena,
             list,
-            x,
+            d_x.addr,
             qsa.qkv_w.addr,
             qsa.qkv_s.addr,
             gs,
@@ -186,18 +193,47 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx_arena(
             kv_dim,
             h,
         )?;
+        let mut scope = ws_arena.disjoint_scope();
+        let x = d_x.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
+        let y_gate = d_gate
+            .map(|s| s.borrow_mut::<u16>(&mut scope, m_u * q_u))
+            .transpose()?;
+        let y_idx = d_idx
+            .map(|s| s.borrow_mut::<u16>(&mut scope, m_u * id_u))
+            .transpose()?;
         return dispatch_qsa_tail(
             cat,
             list,
+            weight_arena,
             qsa,
             x,
-            [y_gate, y_idx],
-            [has_gate, has_idx],
+            y_gate,
+            y_idx,
             [m, q_dim, idx_dim, h],
         );
     }
+    let mut scope = ws_arena.disjoint_scope();
+    let x = d_x.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
+    let y_qkv = d_qkv.borrow_mut::<u16>(&mut scope, m_u * qkv_u)?;
+    let y_gate = d_gate
+        .map(|s| s.borrow_mut::<u16>(&mut scope, m_u * q_u))
+        .transpose()?;
+    let y_idx = d_idx
+        .map(|s| s.borrow_mut::<u16>(&mut scope, m_u * id_u))
+        .transpose()?;
     dispatch_qsa_qkv_gate_idx(
-        cat, list, qsa, x, d_qkv.addr, y_gate, y_idx, has_gate, has_idx, m, q_dim, kv_dim, idx_dim,
+        cat,
+        list,
+        weight_arena,
+        qsa,
+        x,
+        y_qkv,
+        y_gate,
+        y_idx,
+        m,
+        q_dim,
+        kv_dim,
+        idx_dim,
         h,
     )
 }

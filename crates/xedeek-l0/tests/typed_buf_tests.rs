@@ -501,7 +501,7 @@ fn typed_inplace_ops_dispatch_disjoint_arena_views_on_recording_sink() {
         let qw = weights.resolve_ref(qw_sl).unwrap();
         let sc = weights.resolve_ref(sc_sl).unwrap();
         xedeek_l0::W4a16Kernels::new(&cat)
-            .w4a16_linear_typed(
+            .w4a16_linear(
                 &mut sink,
                 xedeek_l0::TypedW4a16LinearArgs {
                     x,

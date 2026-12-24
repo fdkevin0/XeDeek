@@ -320,21 +320,8 @@ fn live_a770_w4a16_linear_hc_inject_parity() {
                 &[],
             )
             .unwrap();
-            w4.w4a16_linear(
-                c,
-                d_x.addr,
-                d_qw.addr,
-                d_sc.addr,
-                d_tmp_y.addr,
-                m as i32,
-                n as i32,
-                k as i32,
-                None,
-                None,
-                &[],
-            )
-            .unwrap();
         }
+        g.launch_w4a16_linear(d_x, d_qw, d_sc, d_tmp_y, m, n, k);
         let slices: Vec<(u64, u64, i32)> = if post_stride == 4 || m == 1 {
             vec![(d_tmp_y.addr, d_xhc_u.addr, m as i32)]
         } else {
@@ -428,11 +415,7 @@ fn live_a770_moe_w4a16_down_accum_hc_inject_parity() {
         g.write(d_xhc_f, &h_xhc_init);
         g.write(d_xhc_u, &h_xhc_init);
         {
-            let (moe, w4, c) = (
-                MoeKernels::new(&g.catalog),
-                W4a16Kernels::new(&g.catalog),
-                g.rt.compute().unwrap(),
-            );
+            let (moe, c) = (MoeKernels::new(&g.catalog), g.rt.compute().unwrap());
             if m == 1 {
                 let (so, sdn) = if folded_sh {
                     (None, Some((d_sh_mid.addr, d_sh_qw.addr, d_sh_sc.addr)))
@@ -527,22 +510,9 @@ fn live_a770_moe_w4a16_down_accum_hc_inject_parity() {
                 )
                 .unwrap();
             }
-            if folded_sh {
-                w4.w4a16_linear(
-                    c,
-                    d_sh_mid.addr,
-                    d_sh_qw.addr,
-                    d_sh_sc.addr,
-                    d_sh_out.addr,
-                    m as i32,
-                    hidden as i32,
-                    inter as i32,
-                    None,
-                    None,
-                    &[],
-                )
-                .unwrap();
-            }
+        }
+        if folded_sh {
+            g.launch_w4a16_linear(d_sh_mid, d_sh_qw, d_sh_sc, d_sh_out, m, hidden, inter);
         }
         if m > 1 {
             g.launch(k_red2, (8, 1), (num_wgs_x, m as u32), &red_args);
@@ -1033,21 +1003,8 @@ fn check_w4_verify_rows(n: usize, k: usize) {
     let initial = f16_vec(4 * n, 200000, 0.3).repeat(4);
     let mut project = |m: usize| {
         g.write(hc, &initial);
+        g.launch_w4a16_linear(x, weights, scales, y, m, n, k);
         let (w4, list) = (W4a16Kernels::new(&g.catalog), g.rt.compute().unwrap());
-        w4.w4a16_linear(
-            list,
-            x.addr,
-            weights.addr,
-            scales.addr,
-            y.addr,
-            m as i32,
-            n as i32,
-            k as i32,
-            None,
-            None,
-            &[],
-        )
-        .unwrap();
         w4.w4a16_linear_hc_inject(
             list,
             &W4a16HcInjectArgs {
