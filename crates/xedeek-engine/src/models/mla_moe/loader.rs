@@ -441,12 +441,8 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
     for ml in 0..moe_layers {
         residency.init_hot_order(ml as u32, &init_order)?;
     }
-    let mut h_slot_table = vec![-1i16; moe_layers.max(1) * num_experts];
-    for ml in 0..moe_layers {
-        for e in 0..num_experts {
-            h_slot_table[ml * num_experts + e] = residency.slot_of(ml as u32, e as u32)?;
-        }
-    }
+    let h_slot_table =
+        crate::flash_next::moe_exec::populate_slot_table(&residency, moe_layers, num_experts)?;
 
     // 4. Two-pass declarative weight reserve + stream upload from HF -> VRAM.
     let keep_cold_on_host = hot_cap < num_experts;

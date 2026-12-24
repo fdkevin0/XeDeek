@@ -1,7 +1,6 @@
 //! Hybrid GPU-hot + CPU-cold forward pass (decode `M=1`, chunked prefill `M<=128`,
 //! Shortcut MoE overlap with GPU mixer, and embedded Depth-3 MoE MTP) for [`NemoChonkTarget`].
 
-use std::collections::BTreeMap;
 use std::time::Instant;
 
 use bytemuck::{cast_slice, cast_slice_mut};
@@ -18,6 +17,7 @@ use xedeek_l0::{
 };
 
 use crate::causal_target::PrefixRestore;
+use crate::flash_next::moe_exec::{partition_m1_routes, GroupedMoeRoutes};
 use crate::models::causal::{rmsnorm_f16, run_prefill_chunks, update_l1_cached_tokens};
 use crate::models::loader::stage_embed_to_dev;
 use crate::models::nvme_cache::l1_lcp_prefix_len;
@@ -710,49 +710,26 @@ impl NemoChonkTarget {
         let latent_src_addr: u64;
 
         if m == 1 {
-            let mut hot_slots = [0i32; 16];
-            let mut hot_wts = [0.0f32; 16];
-            let mut hot_cnt = 0usize;
-            let mut cold_eids = [0usize; 16];
-            let mut cold_wts = [0.0f32; 16];
-            let mut cold_cnt = 0usize;
-
-            for k in 0..top_k {
-                let eid = ids_all[k];
-                let wt = wts_all[k];
-                if eid < 0 {
-                    continue;
-                }
-                let slot = if has_hot_pool {
-                    self.residency
-                        .slot_of(moe.moe_layer_idx as u32, eid as u32)
-                        .unwrap_or(-1)
-                } else {
-                    -1
-                };
-                if slot >= 0 {
-                    hot_slots[hot_cnt] = i32::from(slot);
-                    hot_wts[hot_cnt] = wt;
-                    hot_cnt += 1;
-                } else {
-                    cold_eids[cold_cnt] = eid as usize;
-                    cold_wts[cold_cnt] = wt;
-                    cold_cnt += 1;
-                }
-            }
+            let split = partition_m1_routes(
+                &self.residency,
+                moe.moe_layer_idx,
+                self.cfg.num_experts as usize,
+                has_hot_pool,
+                &ids_all[..top_k],
+                &wts_all[..top_k],
+                false,
+            )?;
+            let (hot_slots, hot_wts, hot_cnt) =
+                (split.hot_slots(), split.hot_wts(), split.hot_count());
+            let (cold_eids, cold_wts, cold_cnt) =
+                (split.cold_eids(), split.cold_wts(), split.cold_count());
 
             if cold_cnt > 0 {
                 let cold = cold_override.unwrap_or_else(|| &self.cold_layers[moe.moe_layer_idx]);
-                let views: Vec<Mxfp4Relu2ExpertView<'_>> = (0..cold_cnt)
-                    .map(|i| {
-                        make_expert_view(
-                            cold,
-                            cold_eids[i],
-                            w1_qw_u32,
-                            w1_sc_u8,
-                            w2_qw_u32,
-                            w2_sc_u8,
-                        )
+                let views: Vec<Mxfp4Relu2ExpertView<'_>> = cold_eids
+                    .iter()
+                    .map(|&eid| {
+                        make_expert_view(cold, eid, w1_qw_u32, w1_sc_u8, w2_qw_u32, w2_sc_u8)
                     })
                     .collect();
                 let x_f16: &[u16] = cast_slice(&self.ws.h_latent_in.as_bytes()[..latent * 2]);
@@ -762,7 +739,7 @@ impl NemoChonkTarget {
                     .eval_mxfp4_relu2_experts_f16(
                         x_f16,
                         &views,
-                        &cold_wts[..cold_cnt],
+                        cold_wts,
                         latent,
                         inter,
                         clamp_scale,
@@ -787,9 +764,9 @@ impl NemoChonkTarget {
                     self.ws.ev_hot_moe.reset()?;
                 }
                 self.ws.h_hot_ids.as_bytes_mut()[..hot_cnt * 4]
-                    .copy_from_slice(cast_slice(&hot_slots[..hot_cnt]));
+                    .copy_from_slice(cast_slice(hot_slots));
                 self.ws.h_hot_wts.as_bytes_mut()[..hot_cnt * 4]
-                    .copy_from_slice(cast_slice(&hot_wts[..hot_cnt]));
+                    .copy_from_slice(cast_slice(hot_wts));
                 let list = self.runtime.compute()?;
                 self.ws.d_hot_ids.copy_h2d(
                     &mut self.ws_arena,
@@ -857,39 +834,21 @@ impl NemoChonkTarget {
             }
         } else {
             // Multi-token prefill (M >= 2): group hot & cold experts separately.
-            let mut hot_by_slot: BTreeMap<i32, Vec<(i32, f32)>> = BTreeMap::new();
-            let mut cold_by_eid: BTreeMap<usize, (Vec<usize>, Vec<f32>)> = BTreeMap::new();
-            for tok in 0..m {
-                for k in 0..top_k {
-                    let eid = ids_all[tok * top_k + k];
-                    let wt = wts_all[tok * top_k + k];
-                    if eid < 0 {
-                        continue;
-                    }
-                    let slot = if has_hot_pool {
-                        self.residency
-                            .slot_of(moe.moe_layer_idx as u32, eid as u32)
-                            .unwrap_or(-1)
-                    } else {
-                        -1
-                    };
-                    if slot >= 0 {
-                        hot_by_slot
-                            .entry(i32::from(slot))
-                            .or_default()
-                            .push((tok as i32, wt));
-                    } else {
-                        let entry = cold_by_eid.entry(eid as usize).or_default();
-                        entry.0.push(tok);
-                        entry.1.push(wt);
-                    }
-                }
-            }
+            let grouped = GroupedMoeRoutes::partition(
+                &self.residency,
+                moe.moe_layer_idx,
+                has_hot_pool,
+                m,
+                top_k,
+                ids_all,
+                wts_all,
+            );
 
-            let has_cold = !cold_by_eid.is_empty();
+            let has_cold = !grouped.cold_by_eid.is_empty();
             if has_cold {
                 let cold = cold_override.unwrap_or_else(|| &self.cold_layers[moe.moe_layer_idx]);
-                let groups: Vec<Mxfp4Relu2Group<'_>> = cold_by_eid
+                let groups: Vec<Mxfp4Relu2Group<'_>> = grouped
+                    .cold_by_eid
                     .iter()
                     .map(|(&eid, (toks, wts))| Mxfp4Relu2Group {
                         expert: make_expert_view(
@@ -928,39 +887,13 @@ impl NemoChonkTarget {
                 )?;
             }
 
-            let has_hot_groups = !hot_by_slot.is_empty();
-            if hot_by_slot.is_empty() {
-                latent_src_addr = self.ws.d_y_cpu.addr;
-            } else {
+            let has_hot_groups = grouped.hot_csr.is_some();
+            if let Some(csr) = grouped.hot_csr {
                 if signal_hot_for_eplb {
                     self.ws.ev_hot_moe.reset()?;
                 }
-                let num_groups = hot_by_slot.len();
+                let num_groups = csr.slots.len();
                 let stride = m;
-                let mut slots = vec![0i32; num_groups];
-                let mut cnts = vec![0i32; num_groups];
-                let mut tids = vec![0i32; num_groups * stride];
-                let mut pids = vec![0i32; num_groups * stride];
-                let mut wts = vec![0.0f32; num_groups * stride];
-                let mut tok_cnt = vec![0i32; m];
-                let mut tok_pair_ids = vec![0i32; m * top_k];
-                let mut pair_cursor = 0i32;
-
-                for (g, (&slot, pairs)) in hot_by_slot.iter().enumerate() {
-                    slots[g] = slot;
-                    cnts[g] = pairs.len() as i32;
-                    for (j, &(tok, wt)) in pairs.iter().enumerate() {
-                        let pid = pair_cursor;
-                        pair_cursor += 1;
-                        tids[g * stride + j] = tok;
-                        pids[g * stride + j] = pid;
-                        wts[g * stride + j] = wt;
-                        let tu = tok as usize;
-                        let c = tok_cnt[tu] as usize;
-                        tok_pair_ids[tu * top_k + c] = pid;
-                        tok_cnt[tu] += 1;
-                    }
-                }
 
                 let meta_buf = self.ws.h_grp_meta.as_bytes_mut();
                 let mut off = 0usize;
@@ -970,13 +903,13 @@ impl NemoChonkTarget {
                     off += bytes.len();
                     (start, bytes.len())
                 };
-                let s_slots = push_slice(cast_slice(&slots));
-                let s_cnts = push_slice(cast_slice(&cnts));
-                let s_tids = push_slice(cast_slice(&tids));
-                let s_pids = push_slice(cast_slice(&pids));
-                let s_wts = push_slice(cast_slice(&wts));
-                let s_tcnt = push_slice(cast_slice(&tok_cnt));
-                let s_tpids = push_slice(cast_slice(&tok_pair_ids));
+                let s_slots = push_slice(cast_slice(&csr.slots));
+                let s_cnts = push_slice(cast_slice(&csr.cnts));
+                let s_tids = push_slice(cast_slice(&csr.tids));
+                let s_pids = push_slice(cast_slice(&csr.pids));
+                let s_wts = push_slice(cast_slice(&csr.wts));
+                let s_tcnt = push_slice(cast_slice(&csr.tok_cnt));
+                let s_tpids = push_slice(cast_slice(&csr.tok_pair_ids));
 
                 let list = self.runtime.compute()?;
                 for (dst, (start, len)) in [
@@ -1057,6 +990,8 @@ impl NemoChonkTarget {
                     &[],
                 )?;
                 latent_src_addr = self.ws.d_latent_out.addr;
+            } else {
+                latent_src_addr = self.ws.d_y_cpu.addr;
             }
             if has_hot_pool && m <= 4 {
                 self.maybe_schedule_eplb_swap(

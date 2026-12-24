@@ -358,12 +358,8 @@ pub(crate) fn load_state(
         (tp.arena, tp.value, tp.need_qkv_planar);
     let weight_vram_bytes = weight_arena.total_allocated_bytes() as u64;
 
-    let mut h_slot_table = vec![-1i16; n_layers * num_experts];
-    for (l, row) in h_slot_table.chunks_exact_mut(num_experts).enumerate() {
-        for (e, dst) in row.iter_mut().enumerate() {
-            *dst = residency.slot_of(l as u32, e as u32)?;
-        }
-    }
+    let h_slot_table =
+        crate::flash_next::moe_exec::populate_slot_table(&residency, n_layers, num_experts)?;
 
     let max_slots = opts.max_batch_size.clamp(1, MAX_HYBRID_MOE_BATCH_SIZE);
     let kv = PagedKvDevice::new_with_shared_pool(

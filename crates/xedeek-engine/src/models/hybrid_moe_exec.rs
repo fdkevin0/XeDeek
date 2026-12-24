@@ -20,8 +20,9 @@ use crate::causal_target::{
 use crate::flash_next::model_types::{HostColdLayerSource, HostLayerColdExperts};
 pub(crate) use crate::flash_next::moe_exec::HotExpertSlices;
 use crate::flash_next::moe_exec::{
-    eval_cold_experts_batch, eval_cold_experts_m1, eval_cold_experts_prefill,
-    stage_and_copy_expert_swap, ColdBatchRoutes, ColdMoeSpec, ExpertSwapBuffers, ExpertSwapPayload,
+    eval_cold_experts_batch, eval_cold_experts_m1, eval_cold_experts_prefill, partition_m1_routes,
+    push_batch_row_routes, stage_and_copy_expert_swap, ColdBatchRoutes, ColdMoeSpec,
+    ExpertSwapBuffers, ExpertSwapPayload,
 };
 use crate::flash_next::moe_packs::{
     moe_meta_addrs, PrefillMoeScratch, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_MAX_GROUPS,
@@ -605,20 +606,16 @@ impl HybridMoeExec {
             std::iter::once(&ids[..k_eff]),
         )?;
 
-        let mut cold_eids = [0usize; MAX_ROUTED_EXPERTS_CAP];
-        let mut cold_wts = [0.0f32; MAX_ROUTED_EXPERTS_CAP];
-        let mut n_cold = 0usize;
-        for (&eid, &wt) in ids[..k_eff].iter().zip(&wts[..k_eff]) {
-            if eid >= 0
-                && (eid as usize) < num_e
-                && self.residency.slot_of(moe_idx as u32, eid as u32)? < 0
-            {
-                cold_eids[n_cold] = eid as usize;
-                cold_wts[n_cold] = wt;
-                n_cold += 1;
-            }
-        }
-        if n_cold > 0 {
+        let split = partition_m1_routes(
+            &self.residency,
+            moe_idx,
+            num_e,
+            true,
+            &ids[..k_eff],
+            &wts[..k_eff],
+            false,
+        )?;
+        if split.cold_count() > 0 {
             let act_b = self.cfg.hidden * 2;
             let source = self.expert_store.layer_source(moe_idx)?;
             let x_u16: &[u16] = cast_slice(&self.h_x_norm.as_bytes()[..act_b]);
@@ -627,8 +624,8 @@ impl HybridMoeExec {
                 &self.cpu_engine,
                 &source,
                 self.cfg.cold_moe_spec(),
-                &cold_eids[..n_cold],
-                &cold_wts[..n_cold],
+                split.cold_eids(),
+                split.cold_wts(),
                 x_u16,
                 y_u16,
             )?;
@@ -705,15 +702,16 @@ impl HybridMoeExec {
             let k_eff = self.read_keff(t);
             let row = t * top_k;
             *ids = &ids_all[row..row + k_eff];
-            for (j, &eid) in ids.iter().enumerate() {
-                if eid < 0 || (eid as usize) >= num_e {
-                    continue;
-                }
-                let eu = eid as usize;
-                if self.residency.slot_of(moe_idx as u32, eid as u32)? < 0 {
-                    cold.push(t, eu, wts_all[row + j]);
-                }
-            }
+            push_batch_row_routes(
+                &self.residency,
+                moe_idx,
+                num_e,
+                t,
+                ids,
+                &wts_all[row..row + k_eff],
+                &mut cold,
+                None,
+            )?;
         }
         pass.record_rows(
             &mut self.residency,

@@ -17,7 +17,10 @@ use crate::flash_next::model_types::{
     HostColdLayerSource, LayerDeviceWeights, LoadedModel, MoeLayerMode, SharedExpertWeights,
     WorkspaceSlices,
 };
-use crate::flash_next::moe_exec::{eval_cold_experts_batch, eval_cold_experts_m1, ColdBatchRoutes};
+use crate::flash_next::moe_exec::{
+    eval_cold_experts_batch, eval_cold_experts_m1, partition_m1_routes, push_batch_row_routes,
+    ColdBatchRoutes, HotExpertBitset,
+};
 use crate::flash_next::moe_packs::{
     RoutedPack, VerifyRouteEntry, BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF,
     DEV_HOT_META_GROUP_CNT_OFF, DEV_HOT_META_GROUP_PAIRS_OFF, DEV_HOT_META_GROUP_SLOTS_OFF,
@@ -418,8 +421,6 @@ fn run_moe_m1_hybrid(
         .min(top_k as usize)
         .min(MAX_ROUTED_EXPERTS_CAP);
 
-    let (mut cold_eids, mut cold_wts, mut hot_cnt) =
-        (Vec::with_capacity(k_eff), Vec::with_capacity(k_eff), 0u64);
     let ids = &rp.ids[..k_eff];
     match &mut routes {
         SingleMoeRoutes::Prefill => {
@@ -434,23 +435,20 @@ fn run_moe_m1_hybrid(
         }
         SingleMoeRoutes::Verify(entry) => entry.capture(ids),
     }
-    for (&eid, &wt) in ids.iter().zip(rp.wts[..k_eff].iter()) {
-        if eid >= num_e {
-            return Err(EngineError::Runtime(format!(
-                "router returned out-of-range expert id {eid} (num_e={num_e}) at layer={layer} k_eff={k_eff} ids={:?} wts={:?}",
-                &rp.ids[..k_eff],
-                &rp.wts[..k_eff]
-            )));
-        }
-        if eid >= 0 {
-            if model.residency.slot_of(layer as u32, eid as u32)? < 0 {
-                cold_eids.push(eid as usize);
-                cold_wts.push(wt);
-            } else {
-                hot_cnt += 1;
-            }
-        }
-    }
+    let split = partition_m1_routes(
+        &model.residency,
+        layer,
+        num_e as usize,
+        true,
+        ids,
+        &rp.wts[..k_eff],
+        true,
+    )?;
+    let (cold_eids, cold_wts, hot_cnt) = (
+        split.cold_eids(),
+        split.cold_wts(),
+        split.hot_count() as u64,
+    );
 
     let cpu = model.expert_banks[layer]
         .host()
@@ -481,8 +479,8 @@ fn run_moe_m1_hybrid(
             &model.cpu_engine,
             &source,
             spec,
-            &cold_eids,
-            &cold_wts,
+            cold_eids,
+            cold_wts,
             x_u16,
             y_u16,
         )?;
@@ -827,43 +825,25 @@ where
         bytemuck::cast_slice(&pack_bytes[BATCH_ROUTED_WTS_OFF..BATCH_ROUTED_KEFF_OFF]);
     let keff_all: &[i32] =
         bytemuck::cast_slice(&pack_bytes[BATCH_ROUTED_KEFF_OFF..SIZEOF_BATCH_ROUTED_PACK]);
-    let mut hot_seen_stack = [0u64; 8];
-    let mut hot_seen_heap = if num_e > 512 {
-        vec![0u64; num_e.div_ceil(64)]
-    } else {
-        Vec::new()
-    };
-    let hot_seen: &mut [u64] = if num_e > 512 {
-        &mut hot_seen_heap
-    } else {
-        &mut hot_seen_stack
-    };
-    let mut hot_unique = 0u64;
+    let mut hot_seen = HotExpertBitset::new(num_e);
     for (t, &keff_raw) in keff_all.iter().enumerate().take(m) {
         let k_eff = (keff_raw.max(0) as usize)
             .min(top_k)
             .min(MAX_ROUTED_EXPERTS_CAP);
         let row = t * top_k;
         on_row(t, &ids_all[row..row + k_eff], &mut model.residency)?;
-        for j in 0..k_eff {
-            let eid = ids_all[row + j];
-            if eid >= 0 && (eid as usize) < num_e {
-                let eu = eid as usize;
-                if model.residency.slot_of(layer as u32, eid as u32)? < 0 {
-                    cold.push(t, eu, wts_all[row + j]);
-                } else {
-                    let mask = 1u64 << (eu & 63);
-                    if let Some(slot) = hot_seen.get_mut(eu >> 6) {
-                        if (*slot & mask) == 0 {
-                            *slot |= mask;
-                            hot_unique += 1;
-                        }
-                    }
-                }
-            }
-        }
+        push_batch_row_routes(
+            &model.residency,
+            layer,
+            num_e,
+            t,
+            &ids_all[row..row + k_eff],
+            &wts_all[row..row + k_eff],
+            cold,
+            Some(&mut hot_seen),
+        )?;
     }
-    Ok(hot_unique)
+    Ok(hot_seen.unique())
 }
 
 /// Evaluates batched cold experts on CPU `SpinPool`, records metrics, and uploads H2D (or zero-fills `moe_out`).
