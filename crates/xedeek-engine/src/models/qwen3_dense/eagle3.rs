@@ -8,7 +8,8 @@ use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_hf::{inspect_hf_draft_dir, load_linear, HfDraftFamily, SafetensorsLoader};
 use xedeek_l0::{
     AttnKernels, ComputeSink, DeviceArena, DeviceBuffer, GroupCount, GroupSize, HotKernel,
-    ImmediateList, KernelCatalog, L0Context, L0Result, L0Runtime, MiscKernels, PinnedHostBuffer,
+    ImmediateList, KernelCatalog, L0Context, L0Result, L0Runtime, PinnedHostBuffer, TypedResidual,
+    TypedW4a16LinearArgs, W4a16Kernels,
 };
 
 use crate::arena_upload::{reserve_if, ArenaUploader, LinearAlloc};
@@ -16,6 +17,7 @@ use crate::causal_target::{capture_aux_slice, with_upload_ring, DevSlice};
 use crate::kv::paged::{fused_qknorm_rope_kvwrite, PagedKvConfig, PagedKvDevice};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::lm_head::{LmHeadDevice, LM_VERIFY_TOPK};
+use crate::models::causal::rmsnorm_f16_typed;
 use crate::models::loader::{
     stage_embed_to_dev, upload_rope_tables_buf, DenseMlpWeights, QkvWeight,
 };
@@ -124,7 +126,6 @@ struct DualRmsnormConcatArgs {
 pub(crate) struct Eagle3Drafter {
     cfg: ModelConfig,
     pub(crate) max_ctx: usize,
-    #[expect(dead_code, reason = "owns device weight slabs referenced via DevSlice")]
     weight_arena: DeviceArena,
     ws_arena: DeviceArena,
     w: Eagle3Weights,
@@ -335,19 +336,40 @@ impl Eagle3Drafter {
                 norm_before_residual: self.cfg.norm_before_residual,
             },
         )?;
-        xedeek_l0::W4a16Kernels::new(exec.catalog).w4a16_linear(
-            exec.list,
-            self.d_eagle_qkv_in.addr,
-            self.w.qkv.w.addr,
-            self.w.qkv.s.addr,
-            self.d_qkv.addr,
-            m_i32,
-            qkv_dim,
-            qkv_in,
-            None,
-            None,
-            &[],
-        )?;
+        {
+            let m_u = tokens.len();
+            let (qkv_dim_u, qkv_in_u) = (qkv_dim as usize, qkv_in as usize);
+            let mut ws = self.ws_arena.disjoint_scope();
+            let x = self
+                .d_eagle_qkv_in
+                .borrow_ref::<u16>(&mut ws, m_u * qkv_in_u)?;
+            let y = self.d_qkv.borrow_mut::<u16>(&mut ws, m_u * qkv_dim_u)?;
+            let qw = self
+                .w
+                .qkv
+                .w
+                .as_typed_ref::<u32>(&self.weight_arena, qkv_dim_u * (qkv_in_u / 8))?;
+            let sc = self
+                .w
+                .qkv
+                .s
+                .as_typed_ref::<u16>(&self.weight_arena, qkv_dim_u * (qkv_in_u / 128))?;
+            W4a16Kernels::new(exec.catalog).w4a16_linear_typed(
+                exec.list,
+                TypedW4a16LinearArgs {
+                    x,
+                    qweight: qw,
+                    scales: sc,
+                    y,
+                    m: m_i32,
+                    n: qkv_dim,
+                    k: qkv_in,
+                    residual: TypedResidual::None,
+                },
+                None,
+                &[],
+            )?;
+        }
         Ok(())
     }
 
@@ -439,7 +461,7 @@ impl Eagle3Drafter {
     }
 
     fn forward_mlp_and_norm(
-        &self,
+        &mut self,
         exec: &mut Eagle3Exec<'_>,
         m: usize,
         opts: ForwardOpts,
@@ -450,17 +472,17 @@ impl Eagle3Drafter {
             self.cfg.intermediate_size as i32,
             self.cfg.rms_norm_eps,
         );
-        let misc = MiscKernels::new(exec.catalog);
-        misc.rmsnorm(
+        rmsnorm_f16_typed(
+            exec.catalog,
             exec.list,
-            self.d_residual.addr,
-            self.w.mlp_norm.addr,
-            self.d_norm.addr,
+            &mut self.ws_arena,
+            &self.weight_arena,
+            self.d_residual,
+            self.w.mlp_norm,
+            self.d_norm,
             m_i32,
             hidden,
             eps,
-            None,
-            &[],
         )?;
         let final_src = if m == 1 && opts.save_h_state {
             self.w.mlp.dispatch_from_norm(
@@ -476,7 +498,7 @@ impl Eagle3Drafter {
                 hidden,
                 inter,
             )?;
-            self.d_eagle_h_state.addr
+            self.d_eagle_h_state
         } else {
             self.w.mlp.dispatch_from_norm(
                 exec.catalog,
@@ -493,13 +515,12 @@ impl Eagle3Drafter {
             )?;
             let last_row = self
                 .d_residual
-                .offset_bytes((m - 1) * (hidden as usize) * 2)
-                .addr;
+                .offset_bytes((m - 1) * (hidden as usize) * 2);
             if opts.save_h_state {
                 capture_aux_slice(
                     exec.catalog,
                     exec.list,
-                    last_row,
+                    last_row.addr,
                     self.d_eagle_h_state.addr,
                     1,
                     hidden,
@@ -510,16 +531,17 @@ impl Eagle3Drafter {
             last_row
         };
         if opts.run_lm_head {
-            misc.rmsnorm(
+            rmsnorm_f16_typed(
+                exec.catalog,
                 exec.list,
+                &mut self.ws_arena,
+                &self.weight_arena,
                 final_src,
-                self.w.final_norm.addr,
-                self.d_norm.addr,
+                self.w.final_norm,
+                self.d_norm,
                 1,
                 hidden,
                 eps,
-                None,
-                &[],
             )?;
         }
         Ok(())

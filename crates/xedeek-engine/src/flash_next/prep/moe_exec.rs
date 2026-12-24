@@ -260,7 +260,7 @@ pub(crate) fn slot_row_stage_offset(
 /// while resetting and signaling `ev_promo`.
 pub(crate) fn stage_and_copy_expert_swap(
     swap: &PreparedSwap<'_>,
-    hot: HotExpertSlices,
+    hot: &HotExpertSlices,
     payload: ExpertSwapPayload<'_>,
     bufs: &mut ExpertSwapBuffers<'_>,
     first_copy_wait: &[&Event],

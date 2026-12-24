@@ -1459,20 +1459,10 @@ fn copy_tap_to_dspark(
     let Some(ds) = ds else {
         return Ok(());
     };
-    let hidden_bytes = ds.d_delta_h.alloc.size.max(1);
+    let hidden_bytes = ds.d_delta_h.alloc_bytes().max(1);
     let dst = ds
         .d_taps
         .offset_bytes(tap_slot * INKLING_BATCH_M * hidden_bytes);
-    let src_slab = ws_arena.slab(src.alloc.slab_idx)?;
-    let dst_slab = ds.ws_arena.slab_mut(dst.alloc.slab_idx)?;
-    list.copy_d2d_at(
-        dst_slab,
-        dst.alloc.offset + dst.inner_off,
-        src_slab,
-        src.alloc.offset + src.inner_off,
-        bytes,
-        None,
-        &[],
-    )?;
-    Ok(())
+    src.copy_d2d_to_arena(ws_arena, &mut ds.ws_arena, dst, list, bytes, None, &[])
+        .map_err(EngineError::from)
 }

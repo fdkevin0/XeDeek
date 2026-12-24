@@ -186,7 +186,7 @@ define_arena_workspace! {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DsparkLayerWeights {
     pub(crate) attn_norm: DevSlice,
     pub(crate) dflare_norm: DevSlice,
@@ -216,7 +216,6 @@ pub(crate) struct DsparkState {
     pub(crate) weight_vram_bytes: u64,
     pub(crate) kv_vram_bytes: u64,
     pub(crate) ws_vram_bytes: u64,
-    #[expect(dead_code, reason = "owns resident DSpark weight slabs")]
     pub(crate) weight_arena: DeviceArena,
     #[expect(dead_code, reason = "owns resident DSpark KV slabs")]
     pub(crate) kv_arena: DeviceArena,

@@ -1,5 +1,5 @@
 use super::*;
-use xedeek_l0::{TypedQ8LinearArgs, TypedW4a16LinearArgs};
+use xedeek_l0::{TypedQ8LinearArgs, TypedResidual, TypedW4a16LinearArgs};
 
 #[test]
 fn mock_catalog_loads_all_units_and_passes_indirect_moe_check() {
@@ -1039,7 +1039,7 @@ fn typed_dev_buf_ops_validate_bounds_and_dispatch_through_recording_sink() {
             m: 2,
             n: 256,
             k: 256,
-            residual_add: None,
+            residual: TypedResidual::None,
         },
         None,
         &[],
@@ -1059,7 +1059,7 @@ fn typed_dev_buf_ops_validate_bounds_and_dispatch_through_recording_sink() {
                 m: 2,
                 n: 256,
                 k: 256,
-                residual_add: None,
+                residual: TypedResidual::None,
             },
             None,
             &[],
@@ -1078,7 +1078,7 @@ fn typed_dev_buf_ops_validate_bounds_and_dispatch_through_recording_sink() {
             out_features: 256,
             in_features: 256,
             bias: None,
-            residual_add: None,
+            residual: TypedResidual::None,
         },
         None,
         &[],

@@ -567,6 +567,53 @@ impl MiscKernels<'_> {
         )
     }
 
+    /// Bounds-checked, anti-aliased in-place ESIMD FP16 residual accumulate (`acc += addend`).
+    ///
+    /// Makes the in-place read-modify-write explicit in the type system while statically
+    /// forbidding `addend` from aliasing `acc`.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "takes non-Copy DevBufMut by value to statically enforce exclusive write access"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ergonomic typed primitive wrapper mirroring residual_add_f16"
+    )]
+    pub fn residual_add_f16_inplace_typed<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        acc: DevBufMut<'_, u16>,
+        addend: DevBufRef<'_, u16>,
+        m: i32,
+        hidden: i32,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        crate::ops_common::check_sink_synthetic(sink, acc.is_synthetic() || addend.is_synthetic())?;
+        ensure_l0_arg!(
+            m > 0 && hidden > 0,
+            "residual_add_f16_inplace_typed requires m>0, hidden>0 (got m={m}, hidden={hidden})"
+        );
+        let need_elems = (m as usize) * (hidden as usize);
+        ensure_l0_arg!(
+            acc.len() >= need_elems && addend.len() >= need_elems,
+            "residual_add_f16_inplace_typed buffer too small: acc={}, addend={} (need >={need_elems})",
+            acc.len(),
+            addend.len()
+        );
+        let acc_addr = acc.device_addr();
+        self.residual_add_f16(
+            sink,
+            acc_addr,
+            addend.device_addr(),
+            acc_addr,
+            m,
+            hidden,
+            signal,
+            wait,
+        )
+    }
+
     /// Bounds-checked, anti-aliased FP16 embedding table lookup.
     #[expect(
         clippy::needless_pass_by_value,

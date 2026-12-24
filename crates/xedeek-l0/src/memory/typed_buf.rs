@@ -17,7 +17,7 @@ use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::ArenaAlloc;
+use super::{ArenaAlloc, DeviceArena};
 use crate::error::{L0Error, L0Result};
 
 static NEXT_ARENA_ID: AtomicU64 = AtomicU64::new(1);
@@ -755,6 +755,227 @@ impl<T> TypedArenaSlice<T> {
             len_elems: len,
             _marker: PhantomData,
         })
+    }
+}
+
+const ARENA_ACCESS_INLINE_CAP: usize = 16;
+
+/// Checked, zero-allocation (up to 16 active spans) disjoint multi-slice borrow scope over a
+/// single [`DeviceArena`].
+///
+/// Created via [`DeviceArena::disjoint_scope`], which borrows `&'a mut DeviceArena` exclusively.
+/// Every [`DevBufRef<'a, T>`](DevBufRef) and [`DevBufMut<'a, T>`](DevBufMut) handed out by this
+/// scope inherits lifetime `'a` from the underlying arena borrow, so Rust statically prevents
+/// calling [`DeviceArena::reset`] or opening another mutable borrow until all returned views are
+/// dropped — even if the `ArenaAccess` handle itself is dropped earlier.
+///
+/// Within one scope, `ArenaAccess` dynamically enforces Rust's aliasing rules per slab byte range:
+/// - Multiple read-only (`ref_*`) borrows of overlapping regions are permitted.
+/// - Any mutable (`mut_*`) borrow overlapping an already-borrowed read-only or mutable span in
+///   the same slab is rejected with [`L0Error::InvalidArgument`].
+/// - Any read-only (`ref_*`) borrow overlapping an already-borrowed mutable span in the same slab
+///   is rejected with [`L0Error::InvalidArgument`].
+///
+/// ```compile_fail
+/// use xedeek_l0::DeviceArena;
+///
+/// let mut arena = DeviceArena::new();
+/// let a = arena.reserve_typed::<u16>(64).unwrap();
+/// let b = arena.reserve_typed::<u16>(64).unwrap();
+/// arena.materialize_synthetic(0x4000_0000).unwrap();
+///
+/// let mut scope = arena.disjoint_scope();
+/// let x = scope.ref_slice(a).unwrap();
+/// let y = scope.mut_slice(b).unwrap();
+/// drop(scope);
+/// // ERROR: `arena` is still mutably borrowed for `'a` while `x` and `y` remain alive.
+/// arena.reset();
+/// let _ = (x.device_addr(), y.device_addr());
+/// ```
+pub struct ArenaAccess<'a> {
+    arena: &'a DeviceArena,
+    inline: [BorrowSpan; ARENA_ACCESS_INLINE_CAP],
+    inline_len: usize,
+    overflow: Vec<BorrowSpan>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BorrowSpan {
+    slab_idx: usize,
+    start: usize,
+    end: usize,
+    is_mut: bool,
+}
+
+impl<'a> ArenaAccess<'a> {
+    #[inline]
+    pub(crate) fn new(arena: &'a mut DeviceArena) -> Self {
+        Self {
+            arena: &*arena,
+            inline: [BorrowSpan::default(); ARENA_ACCESS_INLINE_CAP],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    /// Ownership/generation identifier of the borrowed [`DeviceArena`].
+    #[inline]
+    pub const fn arena_id(&self) -> ArenaId {
+        self.arena.arena_id()
+    }
+
+    fn record_span(
+        &mut self,
+        slab_idx: usize,
+        start: usize,
+        byte_len: usize,
+        is_mut: bool,
+    ) -> L0Result<()> {
+        if byte_len == 0 {
+            return Ok(());
+        }
+        let end = start.checked_add(byte_len).ok_or_else(|| {
+            L0Error::InvalidArgument(format!("arena borrow byte overflow ({start} + {byte_len})"))
+        })?;
+        for span in self.inline[..self.inline_len]
+            .iter()
+            .chain(self.overflow.iter())
+        {
+            if span.slab_idx == slab_idx
+                && (is_mut || span.is_mut)
+                && span.start < end
+                && start < span.end
+            {
+                return Err(L0Error::InvalidArgument(format!(
+                    "overlapping arena borrow on slab {slab_idx}: requested {} [{start}..{end}) conflicts with active {} [{}..{})",
+                    if is_mut { "mutable" } else { "shared" },
+                    if span.is_mut { "mutable" } else { "shared" },
+                    span.start,
+                    span.end,
+                )));
+            }
+        }
+        let entry = BorrowSpan {
+            slab_idx,
+            start,
+            end,
+            is_mut,
+        };
+        if self.inline_len < ARENA_ACCESS_INLINE_CAP {
+            self.inline[self.inline_len] = entry;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(entry);
+        }
+        Ok(())
+    }
+
+    /// Borrow a [`TypedArenaSlice<T>`] as a read-only [`DevBufRef<'a, T>`].
+    pub fn ref_slice<T>(&mut self, slice: TypedArenaSlice<T>) -> L0Result<DevBufRef<'a, T>> {
+        let addr = self.arena.resolve_slice_addr(slice)?;
+        let view = DevBufRef::new_checked(
+            addr,
+            slice.len(),
+            self.arena.arena_id(),
+            self.arena.is_synthetic(),
+        )?;
+        self.record_span(
+            slice.alloc().slab_idx,
+            slice.alloc().offset,
+            view.byte_len(),
+            false,
+        )?;
+        Ok(view)
+    }
+
+    /// Borrow a [`TypedArenaSlice<T>`] as an exclusive mutable [`DevBufMut<'a, T>`].
+    pub fn mut_slice<T>(&mut self, slice: TypedArenaSlice<T>) -> L0Result<DevBufMut<'a, T>> {
+        let addr = self.arena.resolve_slice_addr(slice)?;
+        let view = DevBufMut::new_checked(
+            addr,
+            slice.len(),
+            self.arena.arena_id(),
+            self.arena.is_synthetic(),
+        )?;
+        self.record_span(
+            slice.alloc().slab_idx,
+            slice.alloc().offset,
+            view.byte_len(),
+            true,
+        )?;
+        Ok(view)
+    }
+
+    /// Borrow a byte-offset sub-range of `alloc` as a read-only [`DevBufRef<'a, T>`].
+    pub fn ref_alloc<T>(
+        &mut self,
+        alloc: ArenaAlloc,
+        byte_offset: usize,
+        len_elems: usize,
+    ) -> L0Result<DevBufRef<'a, T>> {
+        let base_addr = self.arena.device_addr(alloc)?;
+        let addr = sub_region_addr::<T>(base_addr, alloc.size, byte_offset, len_elems)?;
+        let view = DevBufRef::new_checked(
+            addr,
+            len_elems,
+            self.arena.arena_id(),
+            self.arena.is_synthetic(),
+        )?;
+        let start = alloc
+            .offset
+            .checked_add(byte_offset)
+            .ok_or_else(|| L0Error::InvalidArgument("arena borrow offset overflow".into()))?;
+        self.record_span(alloc.slab_idx, start, view.byte_len(), false)?;
+        Ok(view)
+    }
+
+    /// Borrow a byte-offset sub-range of `alloc` as an exclusive mutable [`DevBufMut<'a, T>`].
+    pub fn mut_alloc<T>(
+        &mut self,
+        alloc: ArenaAlloc,
+        byte_offset: usize,
+        len_elems: usize,
+    ) -> L0Result<DevBufMut<'a, T>> {
+        let base_addr = self.arena.device_addr(alloc)?;
+        let addr = sub_region_addr::<T>(base_addr, alloc.size, byte_offset, len_elems)?;
+        let view = DevBufMut::new_checked(
+            addr,
+            len_elems,
+            self.arena.arena_id(),
+            self.arena.is_synthetic(),
+        )?;
+        let start = alloc
+            .offset
+            .checked_add(byte_offset)
+            .ok_or_else(|| L0Error::InvalidArgument("arena borrow offset overflow".into()))?;
+        self.record_span(alloc.slab_idx, start, view.byte_len(), true)?;
+        Ok(view)
+    }
+
+    /// Borrow a byte-offset sub-range of `alloc` as a read-only [`DevBufRef<'a, T>`] after
+    /// verifying that `expected_arena` matches this arena's current [`ArenaId`].
+    pub fn ref_alloc_checked<T>(
+        &mut self,
+        expected_arena: ArenaId,
+        alloc: ArenaAlloc,
+        byte_offset: usize,
+        len_elems: usize,
+    ) -> L0Result<DevBufRef<'a, T>> {
+        self.arena.check_arena_id(expected_arena)?;
+        self.ref_alloc(alloc, byte_offset, len_elems)
+    }
+
+    /// Borrow a byte-offset sub-range of `alloc` as an exclusive mutable [`DevBufMut<'a, T>`]
+    /// after verifying that `expected_arena` matches this arena's current [`ArenaId`].
+    pub fn mut_alloc_checked<T>(
+        &mut self,
+        expected_arena: ArenaId,
+        alloc: ArenaAlloc,
+        byte_offset: usize,
+        len_elems: usize,
+    ) -> L0Result<DevBufMut<'a, T>> {
+        self.arena.check_arena_id(expected_arena)?;
+        self.mut_alloc(alloc, byte_offset, len_elems)
     }
 }
 

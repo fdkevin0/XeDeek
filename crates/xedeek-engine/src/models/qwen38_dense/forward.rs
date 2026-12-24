@@ -27,6 +27,7 @@ impl PagedForwardTarget for Qwen38DenseTarget {
             kv: &mut self.kv,
             embed_tokens_f16: &self.embed_tokens_f16,
             h_embed_stage: &mut self.ws.h_embed_stage,
+            weight_arena: &self.weight_arena,
             ws_arena: &mut self.ws_arena,
             d_residual: self.ws.d_residual,
             final_norm: self.final_norm,

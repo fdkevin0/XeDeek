@@ -13,9 +13,9 @@ pub(crate) use xedeek_core::ExpertQuant;
 use xedeek_core::TensorDType;
 use xedeek_cpu_moe::MoeWeightFormat;
 use xedeek_l0::{
-    ArenaAlloc, ComputeSink, DevBufMut, DevBufRef, DeviceArena, DeviceBuffer, Event, EventPool,
-    HotKernel, ImmediateList, KernelCatalog, L0Context, L0Error, L0Result, L0Runtime,
-    PinnedHostBuffer,
+    ArenaAccess, ArenaAlloc, ArenaId, ComputeSink, DevBufMut, DevBufRef, DeviceArena, DeviceBuffer,
+    Event, EventPool, HotKernel, ImmediateList, KernelCatalog, L0Context, L0Error, L0Result,
+    L0Runtime, PinnedHostBuffer,
 };
 use xedeek_runtime::api::{GenMetrics, GenerateRequest, ResponseFormatMode, TokenBatch};
 use xedeek_runtime::sampler::{
@@ -36,8 +36,8 @@ pub const ZERO_ALLOC: ArenaAlloc = ArenaAlloc {
     size: 0,
 };
 
-/// Sub-slice of a [`DeviceArena`] allocation carrying both its GPU virtual address
-/// and its slab location for safe Level Zero DMA operations.
+/// Sub-slice of a [`DeviceArena`] allocation carrying its GPU virtual address,
+/// slab location, and owning [`ArenaId`] generation for safe Level Zero DMA and typed views.
 #[derive(Debug, Clone, Copy)]
 pub struct DevSlice {
     /// Device virtual address (`0` when unset).
@@ -46,6 +46,8 @@ pub struct DevSlice {
     pub alloc: ArenaAlloc,
     /// Byte offset inside `alloc`.
     pub inner_off: usize,
+    /// Owning [`DeviceArena`] generation ID (`None` for [`DevSlice::null`] or synthetic tests).
+    pub arena_id: Option<ArenaId>,
 }
 
 impl Default for DevSlice {
@@ -62,26 +64,66 @@ impl DevSlice {
             addr: 0,
             alloc: ZERO_ALLOC,
             inner_off: 0,
+            arena_id: None,
         }
     }
 
-    /// Resolves a materialized `ArenaAlloc` into a [`DevSlice`].
+    /// Resolves a materialized `ArenaAlloc` into a [`DevSlice`] tagged with `arena.arena_id()`.
     pub fn from_alloc(arena: &DeviceArena, alloc: ArenaAlloc) -> L0Result<Self> {
         Ok(Self {
             addr: arena.device_addr(alloc)?,
             alloc,
             inner_off: 0,
+            arena_id: Some(arena.arena_id()),
         })
     }
 
-    /// Returns a byte-offset sub-slice inside the same allocation.
+    /// Returns a byte-offset sub-slice inside the same allocation, preserving [`Self::arena_id`].
     #[must_use]
     pub const fn offset_bytes(self, byte_off: usize) -> Self {
         Self {
             addr: self.addr + (byte_off as u64),
             alloc: self.alloc,
             inner_off: self.inner_off + byte_off,
+            arena_id: self.arena_id,
         }
+    }
+
+    /// Returns the reserved byte size of the backing [`ArenaAlloc`].
+    #[must_use]
+    pub const fn alloc_bytes(self) -> usize {
+        self.alloc.size
+    }
+
+    /// Enqueues a device-to-device copy from `self` in `src_arena` to `dst` in `dst_arena`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Level Zero cross-arena D2D copy operands and event sync"
+    )]
+    pub fn copy_d2d_to_arena(
+        self,
+        src_arena: &DeviceArena,
+        dst_arena: &mut DeviceArena,
+        dst: Self,
+        list: &mut ImmediateList,
+        len: usize,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let src_slab = src_arena.slab(self.alloc.slab_idx)?;
+        let dst_slab = dst_arena.slab_mut(dst.alloc.slab_idx)?;
+        list.copy_d2d_at(
+            dst_slab,
+            dst.alloc.offset + dst.inner_off,
+            src_slab,
+            self.alloc.offset + self.inner_off,
+            len,
+            signal,
+            wait,
+        )
     }
 
     /// Returns `Some(self.addr)` if non-zero, otherwise `None`.
@@ -94,24 +136,59 @@ impl DevSlice {
         }
     }
 
+    fn require_arena_id(self) -> L0Result<ArenaId> {
+        self.arena_id.ok_or_else(|| {
+            L0Error::InvalidArgument(
+                "DevSlice has no owning ArenaId (null or unbacked slice cannot be borrowed typed)"
+                    .into(),
+            )
+        })
+    }
+
     /// Resolves `len_elems` elements of `T` starting at `self` inside `arena` into an unforgeable
-    /// read-only [`DevBufRef`].
+    /// read-only [`DevBufRef`], enforcing [`ArenaId`] ownership/generation matching.
     pub fn as_typed_ref<T>(
         self,
         arena: &DeviceArena,
         len_elems: usize,
     ) -> L0Result<DevBufRef<'_, T>> {
-        arena.resolve_alloc_ref(self.alloc, self.inner_off, len_elems)
+        let id = self.require_arena_id()?;
+        arena.resolve_alloc_ref_checked(id, self.alloc, self.inner_off, len_elems)
     }
 
     /// Resolves `len_elems` elements of `T` starting at `self` inside `arena` into an exclusive
-    /// mutable [`DevBufMut`].
+    /// mutable [`DevBufMut`], enforcing [`ArenaId`] ownership/generation matching.
     pub fn as_typed_mut<T>(
         self,
         arena: &mut DeviceArena,
         len_elems: usize,
     ) -> L0Result<DevBufMut<'_, T>> {
-        arena.resolve_alloc_mut(self.alloc, self.inner_off, len_elems)
+        let id = self.require_arena_id()?;
+        arena.resolve_alloc_mut_checked(id, self.alloc, self.inner_off, len_elems)
+    }
+
+    /// Borrows `len_elems` elements of `T` as a read-only [`DevBufRef`] from a disjoint
+    /// [`ArenaAccess`] scope, enforcing both [`ArenaId`] generation and non-overlap with active
+    /// mutable borrows in the same arena.
+    pub fn borrow_ref<'a, T>(
+        self,
+        scope: &mut ArenaAccess<'a>,
+        len_elems: usize,
+    ) -> L0Result<DevBufRef<'a, T>> {
+        let id = self.require_arena_id()?;
+        scope.ref_alloc_checked(id, self.alloc, self.inner_off, len_elems)
+    }
+
+    /// Borrows `len_elems` elements of `T` as an exclusive mutable [`DevBufMut`] from a disjoint
+    /// [`ArenaAccess`] scope, enforcing both [`ArenaId`] generation and non-overlap with every
+    /// other active borrow in the same arena.
+    pub fn borrow_mut<'a, T>(
+        self,
+        scope: &mut ArenaAccess<'a>,
+        len_elems: usize,
+    ) -> L0Result<DevBufMut<'a, T>> {
+        let id = self.require_arena_id()?;
+        scope.mut_alloc_checked(id, self.alloc, self.inner_off, len_elems)
     }
 
     /// Enqueues a host-to-device copy from `src[src_offset..src_offset + len]` into `self`.

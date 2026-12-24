@@ -8,7 +8,8 @@ use std::ptr;
 use std::sync::Mutex;
 
 use self::typed_buf::{
-    full_region_elem_count, sub_region_addr, ArenaId, DevBufMut, DevBufRef, TypedArenaSlice,
+    full_region_elem_count, sub_region_addr, ArenaAccess, ArenaId, DevBufMut, DevBufRef,
+    TypedArenaSlice,
 };
 use crate::context::L0Context;
 use crate::error::{ze_check, L0Error, L0Result};
@@ -644,14 +645,18 @@ impl DeviceArena {
             .ok_or_else(|| L0Error::InvalidArgument("arena device address overflow".into()))
     }
 
-    fn resolve_slice_addr<T>(&self, slice: TypedArenaSlice<T>) -> L0Result<u64> {
-        if slice.arena_id() != self.arena_id {
+    pub(crate) fn check_arena_id(&self, expected: ArenaId) -> L0Result<()> {
+        if expected != self.arena_id {
             return Err(L0Error::InvalidArgument(format!(
-                "TypedArenaSlice belongs to {}, but DeviceArena is {} (wrong arena or stale after reset)",
-                slice.arena_id(),
+                "handle belongs to {expected}, but DeviceArena is {} (wrong arena or stale after reset)",
                 self.arena_id
             )));
         }
+        Ok(())
+    }
+
+    pub(crate) fn resolve_slice_addr<T>(&self, slice: TypedArenaSlice<T>) -> L0Result<u64> {
+        self.check_arena_id(slice.arena_id())?;
         if slice.byte_len() > slice.alloc().size {
             return Err(L0Error::InvalidArgument(format!(
                 "TypedArenaSlice byte_len ({}) exceeds reservation size ({})",
@@ -660,6 +665,16 @@ impl DeviceArena {
             )));
         }
         self.device_addr(slice.alloc())
+    }
+
+    /// Open a checked disjoint multi-slice borrow scope over this arena.
+    ///
+    /// Allows simultaneously borrowing read-only [`DevBufRef`] and non-overlapping mutable
+    /// [`DevBufMut`] views from different reservations in the same [`DeviceArena`] while
+    /// statically tying every returned view's lifetime to this `&mut DeviceArena` borrow.
+    #[inline]
+    pub fn disjoint_scope(&mut self) -> ArenaAccess<'_> {
+        ArenaAccess::new(self)
     }
 
     /// Resolve a [`TypedArenaSlice<T>`] into a bounds-checked read-only [`DevBufRef<'_, T>`].
@@ -693,6 +708,19 @@ impl DeviceArena {
         DevBufRef::new_checked(addr, len_elems, self.arena_id, self.is_synthetic())
     }
 
+    /// Resolve a sub-range of `alloc` into a read-only [`DevBufRef<'_, T>`] after verifying
+    /// `expected_arena` matches this arena's current [`ArenaId`].
+    pub fn resolve_alloc_ref_checked<T>(
+        &self,
+        expected_arena: ArenaId,
+        alloc: ArenaAlloc,
+        byte_offset: usize,
+        len_elems: usize,
+    ) -> L0Result<DevBufRef<'_, T>> {
+        self.check_arena_id(expected_arena)?;
+        self.resolve_alloc_ref(alloc, byte_offset, len_elems)
+    }
+
     /// Resolve a sub-range `[byte_offset..byte_offset + len_elems * size_of::<T>())` inside
     /// `alloc` into an exclusive mutable [`DevBufMut<'_, T>`].
     pub fn resolve_alloc_mut<T>(
@@ -704,6 +732,19 @@ impl DeviceArena {
         let base_addr = self.device_addr(alloc)?;
         let addr = typed_buf::sub_region_addr::<T>(base_addr, alloc.size, byte_offset, len_elems)?;
         DevBufMut::new_checked(addr, len_elems, self.arena_id, self.is_synthetic())
+    }
+
+    /// Resolve a sub-range of `alloc` into an exclusive mutable [`DevBufMut<'_, T>`] after
+    /// verifying `expected_arena` matches this arena's current [`ArenaId`].
+    pub fn resolve_alloc_mut_checked<T>(
+        &mut self,
+        expected_arena: ArenaId,
+        alloc: ArenaAlloc,
+        byte_offset: usize,
+        len_elems: usize,
+    ) -> L0Result<DevBufMut<'_, T>> {
+        self.check_arena_id(expected_arena)?;
+        self.resolve_alloc_mut(alloc, byte_offset, len_elems)
     }
 
     /// Borrow an allocated slab by index.

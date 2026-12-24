@@ -161,6 +161,8 @@ pub(crate) fn forward_chunk(
     finalize_last_token_lm_head(
         &st.catalog,
         list,
+        &mut st.ws_arena,
+        &st.weight_arena,
         st.ws.d_residual,
         st.final_norm,
         st.ws.d_norm,
@@ -488,7 +490,7 @@ fn run_mla_ffn(
             st.moe_exec.exec_routed(
                 moe.moe_layer_idx,
                 m,
-                moe.hot,
+                &moe.hot,
                 &sc,
                 &mut st.weight_arena,
                 &mut st.ws_arena,

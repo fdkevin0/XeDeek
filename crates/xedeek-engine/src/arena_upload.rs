@@ -1126,6 +1126,7 @@ pub(crate) mod test_support {
                 addr: base + (slot.offset() as u64),
                 alloc: slot.alloc(),
                 inner_off: 0,
+                arena_id: None,
             })
         }
     }
