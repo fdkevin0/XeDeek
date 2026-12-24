@@ -7,14 +7,13 @@ use crate::flash_next::model_types::{
     BatchDecodeScratch, GdnLayerDeviceWeights, LoadedModel, MoeLayerMode, QsaLayerDeviceWeights,
     TokenMixerDeviceWeights,
 };
-use crate::flash_next::moe_exec::ColdBatchRoutes;
-use crate::flash_next::moe_packs::{VerifyRouteEntry, GPU_VERIFY_TOPK, SIZEOF_BATCH_ROUTED_PACK};
 use crate::flash_next::runtime_ops::{ensure_kv_backing_for_range_slot, stage_token_embeddings};
 use crate::flash_next::runtime_ple_lm::{
     begin_ple_prefetch_batch, launch_ple_gpu_batch, run_ple_batch_slots, run_target_lm_head,
     stage_ple_host_batch, PleSlotInput, TargetReadout,
 };
 use crate::flash_next::sparse_qsa::sparse_budget_for;
+use crate::moe::{ColdBatchRoutes, VerifyRouteEntry, GPU_VERIFY_TOPK, SIZEOF_BATCH_ROUTED_PACK};
 use crate::policy::ExpertResidencyTracker;
 use crate::EngineError;
 
@@ -538,12 +537,13 @@ where
     pack_copy.copy_from_slice(&scratch.h_batch_routed_pack.as_bytes()[..SIZEOF_BATCH_ROUTED_PACK]);
     let mut cold = ColdBatchRoutes::new();
     let hot_unique = collect_batch_cold_routes(model, layer, m, &pack_copy, &mut cold, on_row)?;
+    let (_, cold_unique, cold_visits) = cold.stats();
     model.step_tracker.record_moe_step(
         opts.record_metrics,
         opts.record_metrics,
         hot_unique,
-        cold.unique(),
-        cold.visits(),
+        cold_unique,
+        cold_visits,
         model.step_bytes.expert_bytes,
     );
     let has_cpu = eval_and_upload_cold_moe_batch(

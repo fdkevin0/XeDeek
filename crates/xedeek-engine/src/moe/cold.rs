@@ -1,10 +1,11 @@
-//! Shared MoE expert-swap H2D staging and CPU/NVFP4 cold-expert evaluation helpers
-//! used across both `flash_next/*` and `models/hybrid_moe_exec.rs`.
+//! Shared MoE expert-swap H2D staging, route partitioning, and CPU/NVFP4/MXFP4 cold-expert
+//! evaluation helpers shared across all MoE runners (`flash_next`, `hybrid_moe_exec`, `nemochonk`).
 
 use std::collections::BTreeMap;
 
 use xedeek_cpu_moe::{
     CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuMoeEngine, MoeWeightFormat,
+    Mxfp4Relu2ExpertView, Mxfp4Relu2Group,
 };
 use xedeek_l0::{DeviceArena, DeviceBuffer, Event, ImmediateList, PinnedHostBuffer};
 
@@ -12,9 +13,11 @@ use crate::causal_target::{
     eval_cold_nvfp4_experts_f16, expert_quant_cpu_moe_fmt, DevSlice, ExpertByteLens, ExpertQuant,
     Nvfp4ColdExpertGroup, Nvfp4ColdExpertView, MAX_VERIFY_M,
 };
-use crate::flash_next::prep::moe_packs::MAX_ROUTED_EXPERTS_CAP;
 use crate::policy::residency::{ExpertResidencyTracker, PreparedSwap, MAX_EXPERTS};
 use crate::EngineError;
+
+use super::kernels::{HotExpertAddrs, MoeActivation};
+use super::packs::MAX_ROUTED_EXPERTS_CAP;
 
 /// Maximum cold expert groups in a batched decode/verify step (`MAX_VERIFY_M * MAX_ROUTED_EXPERTS_CAP`).
 const MAX_COLD_GROUPS: usize = MAX_VERIFY_M * MAX_ROUTED_EXPERTS_CAP;
@@ -27,8 +30,8 @@ struct ColdGroup {
     len: usize,
 }
 
-/// A common supersequence of the rows' cold routes. At most one group
-/// is needed per visit, and each group contains at most one visit per row.
+/// A common supersequence of the rows' cold routes, plus distinct hot-expert tracking.
+/// At most one group is needed per visit, and each group contains at most one visit per row.
 pub(crate) struct ColdBatchRoutes {
     groups: [ColdGroup; MAX_COLD_GROUPS],
     order: [usize; MAX_COLD_GROUPS],
@@ -37,6 +40,7 @@ pub(crate) struct ColdBatchRoutes {
     next: usize,
     unique: u64,
     visits: u64,
+    hot_seen: HotExpertBitset,
 }
 
 impl ColdBatchRoutes {
@@ -49,6 +53,7 @@ impl ColdBatchRoutes {
             next: 0,
             unique: 0,
             visits: 0,
+            hot_seen: HotExpertBitset::new(),
         }
     }
 
@@ -87,16 +92,33 @@ impl ColdBatchRoutes {
         self.visits += 1;
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.count == 0
+    /// Partitions one token's routed `(ids, wts)` into cold groups and hot-expert bitset tracking.
+    pub(crate) fn push_row(
+        &mut self,
+        residency: &ExpertResidencyTracker,
+        layer: usize,
+        num_experts: usize,
+        token_idx: usize,
+        ids: &[i32],
+        wts: &[f32],
+    ) -> Result<(), EngineError> {
+        for (&eid, &wt) in ids.iter().zip(wts.iter()) {
+            if eid < 0 || (eid as usize) >= num_experts {
+                continue;
+            }
+            let eu = eid as usize;
+            if residency.slot_of(layer as u32, eid as u32)? < 0 {
+                self.push(token_idx, eu, wt);
+            } else {
+                self.hot_seen.mark(eu);
+            }
+        }
+        Ok(())
     }
 
-    pub(crate) fn unique(&self) -> u64 {
-        self.unique
-    }
-
-    pub(crate) fn visits(&self) -> u64 {
-        self.visits
+    /// Returns `(hot_unique, cold_unique, cold_visits)`.
+    pub(crate) fn stats(&self) -> (u64, u64, u64) {
+        (self.hot_seen.unique(), self.unique, self.visits)
     }
 
     pub(crate) fn groups(&self) -> impl ExactSizeIterator<Item = (usize, &[usize], &[f32])> {
@@ -135,10 +157,24 @@ impl HotExpertSlices {
     /// Returns `[gu_qw, gu_sc, dn_qw, dn_sc, gu_gs, dn_gs]` matching swap staging order.
     #[inline]
     #[must_use]
-    pub(crate) const fn as_swap_array(self) -> [DevSlice; 6] {
+    const fn as_swap_array(self) -> [DevSlice; 6] {
         [
             self.gu_qw, self.gu_sc, self.dn_qw, self.dn_sc, self.gu_gs, self.dn_gs,
         ]
+    }
+
+    /// Returns the 6 raw device addresses for kernel dispatch.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn addrs(self) -> HotExpertAddrs {
+        HotExpertAddrs {
+            gu_qw: self.gu_qw.addr,
+            gu_sc: self.gu_sc.addr,
+            gu_gs: self.gu_gs.addr,
+            dn_qw: self.dn_qw.addr,
+            dn_sc: self.dn_sc.addr,
+            dn_gs: self.dn_gs.addr,
+        }
     }
 }
 
@@ -158,27 +194,26 @@ pub(crate) enum ExpertSwapPayload<'a> {
     },
 }
 
-/// Mutable staging + slot-table buffers shared by [`stage_and_copy_expert_swap`].
+/// Mutable staging + optional slot-table buffers shared by [`stage_and_copy_expert_swap`].
 pub(crate) struct ExpertSwapBuffers<'a> {
     pub(crate) weight_arena: &'a mut DeviceArena,
     pub(crate) list: &'a mut ImmediateList,
     pub(crate) h_promo_stage: &'a mut PinnedHostBuffer,
-    pub(crate) h_slot_table: &'a mut [i16],
-    pub(crate) d_slot_table: &'a mut DeviceBuffer,
+    pub(crate) slot_table: Option<(&'a mut [i16], &'a mut DeviceBuffer)>,
     pub(crate) ev_promo: &'a Event,
 }
 
 /// Byte offsets and lengths of the 6 staged expert slices inside `h_promo_stage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SwapStageLayout {
-    pub(crate) offs: [usize; 6],
-    pub(crate) lens: [usize; 6],
-    pub(crate) used: usize,
+struct SwapStageLayout {
+    offs: [usize; 6],
+    lens: [usize; 6],
+    used: usize,
 }
 
 /// Placement decision for staging the updated `d_slot_table` row inside `h_promo_stage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SlotRowStage {
+enum SlotRowStage {
     /// Append directly after the staged expert payload without synchronizing.
     Append(usize),
     /// Synchronize prior copies and wrap to offset `0` in `h_promo_stage`.
@@ -186,7 +221,7 @@ pub(crate) enum SlotRowStage {
 }
 
 /// Packs `[gu_qw, gu_sc, dn_qw, dn_sc, optional gu_gs (8 B), optional dn_gs (4 B)]` sequentially into `stage`.
-pub(crate) fn stage_expert_swap_payload(
+fn stage_expert_swap_payload(
     stage: &mut [u8],
     raws: [&[u8]; 4],
     gu_gs: Option<[f32; 2]>,
@@ -235,7 +270,7 @@ pub(crate) fn stage_expert_swap_payload(
 }
 
 /// Determines whether the updated slot-table row can append after `used` bytes or must wrap to offset `0`.
-pub(crate) fn slot_row_stage_offset(
+fn slot_row_stage_offset(
     stage_len: usize,
     used: usize,
     row_bytes: usize,
@@ -255,64 +290,75 @@ pub(crate) fn slot_row_stage_offset(
     }
 }
 
-/// Stages one promoted expert + optional NVFP4 global scales into `h_promo_stage`, copies them H2D
-/// into `hot` at `dec.vram_slot`, updates `h_slot_table`, and copies the updated `d_slot_table` row
-/// while resetting and signaling `ev_promo`.
-pub(crate) fn stage_and_copy_expert_swap(
-    swap: &PreparedSwap<'_>,
-    hot: &HotExpertSlices,
-    payload: ExpertSwapPayload<'_>,
+fn validate_and_copy_slot_row(
     bufs: &mut ExpertSwapBuffers<'_>,
-    first_copy_wait: &[&Event],
+    row: &[i16],
+    row_base: usize,
+    row_stage: SlotRowStage,
+    wait: &[&Event],
 ) -> Result<(), EngineError> {
-    let dec = swap.decision();
-    let slot = dec.vram_slot as usize;
-    let mut scratch = [0; MAX_EXPERTS];
-    let row = swap.slot_row(&mut scratch);
-    let row_base = dec.layer_idx as usize * row.len();
-    let row_end = row_base + row.len();
-    let host_row = bufs
-        .h_slot_table
-        .get_mut(row_base..row_end)
-        .ok_or_else(|| EngineError::Runtime("expert swap host slot table is too small".into()))?;
-    if row_end * 2 > bufs.d_slot_table.len() {
-        return Err(EngineError::Runtime(
-            "expert swap device slot table is too small".into(),
-        ));
-    }
-    let mut exchange = None;
-    let layout = match payload {
-        ExpertSwapPayload::Packed { raws, gu_gs, dn_gs } => stage_expert_swap_payload(
-            bufs.h_promo_stage.as_bytes_mut(),
-            raws,
-            (hot.gu_gs.addr != 0).then_some(gu_gs).flatten(),
-            (hot.dn_gs.addr != 0).then_some(dn_gs).flatten(),
-        )?,
-        ExpertSwapPayload::Exchange {
-            cold,
-            hot_slots,
-            lens,
-        } => {
-            let promote = dec.promote_expert as usize;
-            let off =
-                ((host_row[promote] - INDIRECT_SLOT) as usize - hot_slots) * lens.total_bytes();
-            let mut src = &cold.as_bytes()[off..off + lens.total_bytes()];
-            let raws = lens
-                .as_bytes_array()
-                .map(|n| src.split_off(..n).expect("packed expert plane"));
-            let layout =
-                stage_expert_swap_payload(bufs.h_promo_stage.as_bytes_mut(), raws, None, None)?;
-            row.copy_from_slice(host_row);
-            row.swap(promote, dec.evict_expert as usize);
-            exchange = Some((cold, off));
-            layout
-        }
+    let Some((h_slot_table, d_slot_table)) = bufs.slot_table.as_mut() else {
+        return Ok(());
     };
     let row_data: &[u8] = bytemuck::cast_slice(row);
-    let row_stage = slot_row_stage_offset(bufs.h_promo_stage.len(), layout.used, row_data.len())?;
-    bufs.ev_promo.reset()?;
-    let mut wait = first_copy_wait;
-    // Snapshot the evicted planes before the in-order H2D and publish both slots together.
+    let row_off = match row_stage {
+        SlotRowStage::Append(off) => off,
+        SlotRowStage::WrapZero => {
+            bufs.list.synchronize()?;
+            0
+        }
+    };
+    bufs.h_promo_stage.as_bytes_mut()[row_off..row_off + row_data.len()].copy_from_slice(row_data);
+    bufs.list.copy_h2d_at(
+        d_slot_table,
+        row_base * 2,
+        bufs.h_promo_stage,
+        row_off,
+        row_data.len(),
+        Some(bufs.ev_promo),
+        wait,
+    )?;
+    h_slot_table[row_base..row_base + row.len()].copy_from_slice(row);
+    Ok(())
+}
+
+fn stage_exchange_payload(
+    bufs: &mut ExpertSwapBuffers<'_>,
+    dec: &crate::policy::SwapDecision,
+    row: &mut [i16],
+    row_base: usize,
+    cold: &PinnedHostBuffer,
+    hot_slots: usize,
+    lens: ExpertByteLens,
+) -> Result<(SwapStageLayout, usize), EngineError> {
+    let (h_slot_table, _) = bufs
+        .slot_table
+        .as_ref()
+        .ok_or_else(|| EngineError::Runtime("Exchange expert swap requires a slot table".into()))?;
+    let host_row = h_slot_table
+        .get(row_base..row_base + row.len())
+        .ok_or_else(|| EngineError::Runtime("expert swap host slot table is too small".into()))?;
+    let promote = dec.promote_expert as usize;
+    let off = ((host_row[promote] - INDIRECT_SLOT) as usize - hot_slots) * lens.total_bytes();
+    let mut src = &cold.as_bytes()[off..off + lens.total_bytes()];
+    let raws = lens
+        .as_bytes_array()
+        .map(|n| src.split_off(..n).expect("packed expert plane"));
+    let layout = stage_expert_swap_payload(bufs.h_promo_stage.as_bytes_mut(), raws, None, None)?;
+    row.copy_from_slice(host_row);
+    row.swap(promote, dec.evict_expert as usize);
+    Ok((layout, off))
+}
+
+fn copy_weight_planes<'a>(
+    bufs: &mut ExpertSwapBuffers<'_>,
+    hot: &HotExpertSlices,
+    slot: usize,
+    layout: &SwapStageLayout,
+    exchange: Option<(&mut PinnedHostBuffer, usize)>,
+    signal_last: bool,
+    mut wait: &'a [&'a Event],
+) -> Result<&'a [&'a Event], EngineError> {
     if let Some((cold, base)) = exchange {
         for (i, src) in hot.as_swap_array().into_iter().take(4).enumerate() {
             let len = layout.lens[i];
@@ -328,110 +374,248 @@ pub(crate) fn stage_and_copy_expert_swap(
             wait = &[];
         }
     }
+    let last_plane = signal_last
+        .then(|| layout.lens.iter().rposition(|&len| len > 0))
+        .flatten();
     for (i, dst) in hot.as_swap_array().into_iter().enumerate() {
         let len = layout.lens[i];
         if len > 0 {
+            let sig = (last_plane == Some(i)).then_some(bufs.ev_promo);
             dst.offset_bytes(slot * len).copy_h2d(
                 bufs.weight_arena,
                 bufs.list,
                 bufs.h_promo_stage,
                 layout.offs[i],
                 len,
-                None,
+                sig,
                 wait,
             )?;
             wait = &[];
         }
     }
+    Ok(wait)
+}
 
-    let row_off = match row_stage {
-        SlotRowStage::Append(off) => off,
-        SlotRowStage::WrapZero => {
-            bufs.list.synchronize()?;
-            0
+/// Stages one promoted expert + optional NVFP4 global scales into `h_promo_stage`, copies them H2D
+/// into `hot` at `dec.vram_slot`, optionally updates `h_slot_table` + copies the `d_slot_table`
+/// row, and resets/signals `ev_promo` on the final copy.
+pub(crate) fn stage_and_copy_expert_swap(
+    swap: &PreparedSwap<'_>,
+    hot: &HotExpertSlices,
+    payload: ExpertSwapPayload<'_>,
+    bufs: &mut ExpertSwapBuffers<'_>,
+    first_copy_wait: &[&Event],
+) -> Result<(), EngineError> {
+    let dec = swap.decision();
+    let (slot, mut scratch) = (dec.vram_slot as usize, [0; MAX_EXPERTS]);
+    let row = swap.slot_row(&mut scratch);
+    let row_base = dec.layer_idx as usize * row.len();
+    let mut exchange = None;
+    let layout = match payload {
+        ExpertSwapPayload::Packed { raws, gu_gs, dn_gs } => stage_expert_swap_payload(
+            bufs.h_promo_stage.as_bytes_mut(),
+            raws,
+            (hot.gu_gs.addr != 0).then_some(gu_gs).flatten(),
+            (hot.dn_gs.addr != 0).then_some(dn_gs).flatten(),
+        )?,
+        ExpertSwapPayload::Exchange {
+            cold,
+            hot_slots,
+            lens,
+        } => {
+            let (layout, off) =
+                stage_exchange_payload(bufs, &dec, row, row_base, cold, hot_slots, lens)?;
+            exchange = Some((cold, off));
+            layout
         }
     };
-    bufs.h_promo_stage.as_bytes_mut()[row_off..row_off + row_data.len()].copy_from_slice(row_data);
-    bufs.list.copy_h2d_at(
-        bufs.d_slot_table,
-        row_base * 2,
-        bufs.h_promo_stage,
-        row_off,
-        row_data.len(),
-        Some(bufs.ev_promo),
-        wait,
+    let row_stage = match bufs.slot_table.as_ref() {
+        Some((h_st, d_st))
+            if row_base + row.len() > h_st.len() || (row_base + row.len()) * 2 > d_st.len() =>
+        {
+            return Err(EngineError::Runtime(
+                "expert swap slot table is too small".into(),
+            ));
+        }
+        Some(_) => Some(slot_row_stage_offset(
+            bufs.h_promo_stage.len(),
+            layout.used,
+            row.len() * 2,
+        )?),
+        None => None,
+    };
+    bufs.ev_promo.reset()?;
+    let wait = copy_weight_planes(
+        bufs,
+        hot,
+        slot,
+        &layout,
+        exchange,
+        row_stage.is_none(),
+        first_copy_wait,
     )?;
-    host_row.copy_from_slice(row);
+    if let Some(stage) = row_stage {
+        validate_and_copy_slot_row(bufs, row, row_base, stage, wait)?;
+    }
     Ok(())
 }
 
-/// Geometry and quantization specification for CPU (`W3A16`/`W4A16`) or `NVFP4` cold-expert eval.
-#[derive(Debug, Clone, Copy)]
+/// Geometry, quantization, and activation specification for CPU cold-expert evaluation.
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ColdMoeSpec {
     pub(crate) gu_quant: ExpertQuant,
     pub(crate) dn_quant: ExpertQuant,
     pub(crate) hidden: usize,
     pub(crate) inter: usize,
-    pub(crate) swiglu_gate_cap: f32,
-    pub(crate) swiglu_up_cap: f32,
+    pub(crate) activation: MoeActivation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ColdExpertBackend {
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ColdMoeBackend {
     Cpu(MoeWeightFormat, MoeWeightFormat),
-    Nvfp4,
+    Nvfp4 { gate_cap: f32, up_cap: f32 },
+    Mxfp4Relu2 { clamp_scale: f32 },
 }
 
 impl ColdMoeSpec {
-    /// Constructs a CPU-only (`W3A16`/`W4A16`) [`ColdMoeSpec`] from [`MoeWeightFormat`] pairs.
-    #[must_use]
-    pub(crate) const fn from_cpu_fmts(
-        gu_fmt: MoeWeightFormat,
-        dn_fmt: MoeWeightFormat,
-        hidden: usize,
-        inter: usize,
-    ) -> Self {
-        const fn to_quant(fmt: MoeWeightFormat) -> ExpertQuant {
-            match fmt {
-                MoeWeightFormat::W3A16G64 => ExpertQuant::W3A16G64,
-                MoeWeightFormat::W4A16G128 => ExpertQuant::W4A16G128,
-                MoeWeightFormat::W4A16G32Asym => ExpertQuant::W4A16G32Asym,
+    fn backend(self) -> Result<ColdMoeBackend, EngineError> {
+        match (self.gu_quant, self.dn_quant, self.activation) {
+            (
+                ExpertQuant::Mxfp4G32,
+                ExpertQuant::Mxfp4G32,
+                MoeActivation::ClampedRelu2 { clamp_scale },
+            ) => Ok(ColdMoeBackend::Mxfp4Relu2 { clamp_scale }),
+            (
+                ExpertQuant::Nvfp4G16,
+                ExpertQuant::Nvfp4G16,
+                MoeActivation::SwiGlu { gate_cap, up_cap },
+            ) => Ok(ColdMoeBackend::Nvfp4 { gate_cap, up_cap }),
+            (gq, dq, MoeActivation::SwiGlu { .. }) => {
+                match (expert_quant_cpu_moe_fmt(gq), expert_quant_cpu_moe_fmt(dq)) {
+                    (Some(gf), Some(df)) => Ok(ColdMoeBackend::Cpu(gf, df)),
+                    _ => Err(EngineError::Runtime(format!(
+                        "unsupported mixed cold expert formats ({gq:?}, {dq:?})"
+                    ))),
+                }
             }
-        }
-        Self {
-            gu_quant: to_quant(gu_fmt),
-            dn_quant: to_quant(dn_fmt),
-            hidden,
-            inter,
-            swiglu_gate_cap: 0.0,
-            swiglu_up_cap: 0.0,
-        }
-    }
-
-    fn backend(self) -> Result<ColdExpertBackend, EngineError> {
-        if self.gu_quant == ExpertQuant::Nvfp4G16 && self.dn_quant == ExpertQuant::Nvfp4G16 {
-            Ok(ColdExpertBackend::Nvfp4)
-        } else if let (Some(gf), Some(df)) = (
-            expert_quant_cpu_moe_fmt(self.gu_quant),
-            expert_quant_cpu_moe_fmt(self.dn_quant),
-        ) {
-            Ok(ColdExpertBackend::Cpu(gf, df))
-        } else {
-            Err(EngineError::Runtime(format!(
-                "unsupported mixed NVFP4/non-NVFP4 CPU cold expert formats ({:?}, {:?})",
-                self.gu_quant, self.dn_quant
-            )))
+            (gq, dq, act) => Err(EngineError::Runtime(format!(
+                "unsupported cold MoE backend ({gq:?}, {dq:?}, {act:?})"
+            ))),
         }
     }
 }
 
-/// Zero-copy cold expert view provider for CPU (`W3A16`/`W4A16`) and `NVFP4` evaluation.
+/// Zero-copy cold expert view provider for CPU (`W3A16`/`W4A16`), `NVFP4`, and `MXFP4` evaluation.
 pub(crate) trait ColdExpertSource<'a> {
-    fn cpu_view(&self, eid: usize) -> Result<CpuExpertView<'a>, EngineError>;
-    fn nvfp4_view(&self, eid: usize) -> Result<Nvfp4ColdExpertView<'a>, EngineError>;
+    fn cpu_view(&self, _eid: usize) -> Result<CpuExpertView<'a>, EngineError> {
+        Err(EngineError::Runtime("cpu_view unsupported".into()))
+    }
+    fn nvfp4_view(&self, _eid: usize) -> Result<Nvfp4ColdExpertView<'a>, EngineError> {
+        Err(EngineError::Runtime("nvfp4_view unsupported".into()))
+    }
+    fn mxfp4_relu2_view(&self, _eid: usize) -> Result<Mxfp4Relu2ExpertView<'a>, EngineError> {
+        Err(EngineError::Runtime("mxfp4_relu2_view unsupported".into()))
+    }
 }
 
-/// Evaluates `M = 1` cold experts on CPU (`W3A16`/`W4A16`) or `NVFP4` into `y_u16`.
+fn eval_cold_cpu_m1<'a, S: ColdExpertSource<'a>>(
+    cpu: &CpuMoeEngine,
+    source: &S,
+    fmts: (MoeWeightFormat, MoeWeightFormat),
+    spec: ColdMoeSpec,
+    (cold_eids, cold_wts): (&[usize], &[f32]),
+    x_u16: &[u16],
+    y_u16: &mut [u16],
+) -> Result<(), EngineError> {
+    if cold_eids.len() <= MAX_ROUTED_EXPERTS_CAP {
+        let mut views = [EMPTY_BATCH_GROUP.expert; MAX_ROUTED_EXPERTS_CAP];
+        for (dst, &eid) in views.iter_mut().zip(cold_eids) {
+            *dst = source.cpu_view(eid)?;
+        }
+        return Ok(cpu.eval_cold_experts_f16(
+            fmts.0,
+            fmts.1,
+            x_u16,
+            &views[..cold_eids.len()],
+            cold_wts,
+            spec.hidden,
+            spec.inter,
+            y_u16,
+        )?);
+    }
+    let views: Vec<_> = cold_eids
+        .iter()
+        .map(|&eid| source.cpu_view(eid))
+        .collect::<Result<_, _>>()?;
+    Ok(cpu.eval_cold_experts_f16(
+        fmts.0,
+        fmts.1,
+        x_u16,
+        &views,
+        cold_wts,
+        spec.hidden,
+        spec.inter,
+        y_u16,
+    )?)
+}
+
+fn eval_cold_nvfp4_m1<'a, S: ColdExpertSource<'a>>(
+    source: &S,
+    spec: ColdMoeSpec,
+    caps: (f32, f32),
+    (eids, wts): (&[usize], &[f32]),
+    x_u16: &[u16],
+    y_u16: &mut [u16],
+) -> Result<(), EngineError> {
+    let tok0 = [0usize; 1];
+    let groups: Vec<_> = eids
+        .iter()
+        .enumerate()
+        .map(|(i, &eid)| {
+            Ok(Nvfp4ColdExpertGroup {
+                expert: source.nvfp4_view(eid)?,
+                token_indices: &tok0,
+                route_weights: &wts[i..=i],
+            })
+        })
+        .collect::<Result<_, EngineError>>()?;
+    eval_cold_nvfp4_experts_f16(
+        x_u16,
+        1,
+        &groups,
+        spec.hidden,
+        spec.inter,
+        caps.0,
+        caps.1,
+        y_u16,
+    )
+}
+
+fn eval_cold_mxfp4_m1<'a, S: ColdExpertSource<'a>>(
+    cpu: &CpuMoeEngine,
+    source: &S,
+    spec: ColdMoeSpec,
+    clamp_scale: f32,
+    (eids, wts): (&[usize], &[f32]),
+    x_u16: &[u16],
+    y_u16: &mut [u16],
+) -> Result<(), EngineError> {
+    let views: Vec<_> = eids
+        .iter()
+        .map(|&eid| source.mxfp4_relu2_view(eid))
+        .collect::<Result<_, _>>()?;
+    Ok(cpu.eval_mxfp4_relu2_experts_f16(
+        x_u16,
+        &views,
+        wts,
+        spec.hidden,
+        spec.inter,
+        clamp_scale,
+        y_u16,
+    )?)
+}
+
+/// Evaluates `M = 1` cold experts on CPU (`W3A16`/`W4A16`/`MXFP4`) or `NVFP4` into `y_u16`.
 ///
 /// Uses stack-allocated view storage for `<= MAX_ROUTED_EXPERTS_CAP` experts (zero heap alloc).
 pub(crate) fn eval_cold_experts_m1<'a, S: ColdExpertSource<'a>>(
@@ -446,61 +630,16 @@ pub(crate) fn eval_cold_experts_m1<'a, S: ColdExpertSource<'a>>(
     if cold_eids.is_empty() {
         return Ok(());
     }
+    let routes = (cold_eids, cold_wts);
     match spec.backend()? {
-        ColdExpertBackend::Cpu(gu_fmt, dn_fmt) => {
-            if cold_eids.len() <= MAX_ROUTED_EXPERTS_CAP {
-                let mut views = [EMPTY_BATCH_GROUP.expert; MAX_ROUTED_EXPERTS_CAP];
-                for (dst, &eid) in views.iter_mut().zip(cold_eids) {
-                    *dst = source.cpu_view(eid)?;
-                }
-                cpu_engine.eval_cold_experts_f16(
-                    gu_fmt,
-                    dn_fmt,
-                    x_u16,
-                    &views[..cold_eids.len()],
-                    cold_wts,
-                    spec.hidden,
-                    spec.inter,
-                    y_u16,
-                )?;
-            } else {
-                let mut views = Vec::with_capacity(cold_eids.len());
-                for &eid in cold_eids {
-                    views.push(source.cpu_view(eid)?);
-                }
-                cpu_engine.eval_cold_experts_f16(
-                    gu_fmt,
-                    dn_fmt,
-                    x_u16,
-                    &views,
-                    cold_wts,
-                    spec.hidden,
-                    spec.inter,
-                    y_u16,
-                )?;
-            }
-            Ok(())
+        ColdMoeBackend::Cpu(gf, df) => {
+            eval_cold_cpu_m1(cpu_engine, source, (gf, df), spec, routes, x_u16, y_u16)
         }
-        ColdExpertBackend::Nvfp4 => {
-            let tok0 = [0usize; 1];
-            let mut groups = Vec::with_capacity(cold_eids.len());
-            for (i, &eid) in cold_eids.iter().enumerate() {
-                groups.push(Nvfp4ColdExpertGroup {
-                    expert: source.nvfp4_view(eid)?,
-                    token_indices: &tok0,
-                    route_weights: &cold_wts[i..=i],
-                });
-            }
-            eval_cold_nvfp4_experts_f16(
-                x_u16,
-                1,
-                &groups,
-                spec.hidden,
-                spec.inter,
-                spec.swiglu_gate_cap,
-                spec.swiglu_up_cap,
-                y_u16,
-            )
+        ColdMoeBackend::Nvfp4 { gate_cap, up_cap } => {
+            eval_cold_nvfp4_m1(source, spec, (gate_cap, up_cap), routes, x_u16, y_u16)
+        }
+        ColdMoeBackend::Mxfp4Relu2 { clamp_scale } => {
+            eval_cold_mxfp4_m1(cpu_engine, source, spec, clamp_scale, routes, x_u16, y_u16)
         }
     }
 }
@@ -527,39 +666,66 @@ fn make_cpu_batch_group<'a>(
     clippy::too_many_arguments,
     reason = "stack-tiered helper avoids heap allocation on batched CPU MoE hot paths"
 )]
-fn eval_cold_cpu_batch_cap<'a, const CAP: usize, S>(
-    cpu_engine: &CpuMoeEngine,
+fn eval_cold_cpu_batch_cap<'a, const CAP: usize, S: ColdExpertSource<'a>>(
+    cpu: &CpuMoeEngine,
     source: &S,
-    gu_fmt: MoeWeightFormat,
-    dn_fmt: MoeWeightFormat,
+    fmts: (MoeWeightFormat, MoeWeightFormat),
     spec: ColdMoeSpec,
     m: usize,
     routes: impl ExactSizeIterator<Item = (usize, &'a [usize], &'a [f32])>,
     x_u16: &[u16],
     y_u16: &mut [u16],
-) -> Result<(), EngineError>
-where
-    S: ColdExpertSource<'a>,
-{
+) -> Result<(), EngineError> {
     let mut groups = [EMPTY_BATCH_GROUP; CAP];
     let num_groups = routes.len();
     for (dst, (eid, toks, wts)) in groups[..num_groups].iter_mut().zip(routes) {
         *dst = make_cpu_batch_group(source.cpu_view(eid)?, toks, wts);
     }
-    cpu_engine.eval_cold_experts_batch_f16(
-        gu_fmt,
-        dn_fmt,
+    Ok(cpu.eval_cold_experts_batch_f16(
+        fmts.0,
+        fmts.1,
         x_u16,
         m,
         &groups[..num_groups],
         spec.hidden,
         spec.inter,
         y_u16,
-    )?;
-    Ok(())
+    )?)
 }
 
-/// Evaluates `M = 2..=8` batched cold experts on CPU (`W3A16`/`W4A16`) or `NVFP4` into `y_u16`.
+fn collect_nvfp4_groups<'a, S: ColdExpertSource<'a>>(
+    source: &S,
+    routes: impl IntoIterator<Item = (usize, &'a [usize], &'a [f32])>,
+) -> Result<Vec<Nvfp4ColdExpertGroup<'a>>, EngineError> {
+    routes
+        .into_iter()
+        .map(|(eid, token_indices, route_weights)| {
+            Ok(Nvfp4ColdExpertGroup {
+                expert: source.nvfp4_view(eid)?,
+                token_indices,
+                route_weights,
+            })
+        })
+        .collect()
+}
+
+fn collect_mxfp4_groups<'a, S: ColdExpertSource<'a>>(
+    source: &S,
+    routes: impl IntoIterator<Item = (usize, &'a [usize], &'a [f32])>,
+) -> Result<Vec<Mxfp4Relu2Group<'a>>, EngineError> {
+    routes
+        .into_iter()
+        .map(|(eid, token_indices, route_weights)| {
+            Ok(Mxfp4Relu2Group {
+                expert: source.mxfp4_relu2_view(eid)?,
+                token_indices,
+                route_weights,
+            })
+        })
+        .collect()
+}
+
+/// Evaluates `M = 2..=8` batched cold experts on CPU (`W3A16`/`W4A16`/`MXFP4`) or `NVFP4` into `y_u16`.
 ///
 /// Stack-tiers CPU views by group count. A route pack has at most
 /// `MAX_VERIFY_M * MAX_ROUTED_EXPERTS_CAP` visits, even when every order conflicts.
@@ -573,120 +739,108 @@ pub(crate) fn eval_cold_experts_batch<'a, S: ColdExpertSource<'a>>(
     y_u16: &mut [u16],
 ) -> Result<(), EngineError> {
     match spec.backend()? {
-        ColdExpertBackend::Cpu(gu_fmt, dn_fmt) => {
+        ColdMoeBackend::Cpu(gf, df) => {
             let run = match routes.len() {
                 0..=24 => eval_cold_cpu_batch_cap::<24, _>,
                 25..=64 => eval_cold_cpu_batch_cap::<64, _>,
                 _ => eval_cold_cpu_batch_cap::<MAX_COLD_GROUPS, _>,
             };
-            run(
-                cpu_engine, source, gu_fmt, dn_fmt, spec, m, routes, x_u16, y_u16,
-            )
+            run(cpu_engine, source, (gf, df), spec, m, routes, x_u16, y_u16)
         }
-        ColdExpertBackend::Nvfp4 => {
-            let mut groups = Vec::with_capacity(routes.len());
-            for (eid, token_indices, route_weights) in routes {
-                groups.push(Nvfp4ColdExpertGroup {
-                    expert: source.nvfp4_view(eid)?,
-                    token_indices,
-                    route_weights,
-                });
-            }
+        ColdMoeBackend::Nvfp4 { gate_cap, up_cap } => {
+            let groups = collect_nvfp4_groups(source, routes)?;
             eval_cold_nvfp4_experts_f16(
                 x_u16,
                 m,
                 &groups,
                 spec.hidden,
                 spec.inter,
-                spec.swiglu_gate_cap,
-                spec.swiglu_up_cap,
+                gate_cap,
+                up_cap,
                 y_u16,
             )
+        }
+        ColdMoeBackend::Mxfp4Relu2 { clamp_scale } => {
+            let groups = collect_mxfp4_groups(source, routes)?;
+            Ok(cpu_engine.eval_mxfp4_relu2_grouped_f16(
+                x_u16,
+                m,
+                &groups,
+                spec.hidden,
+                spec.inter,
+                clamp_scale,
+                y_u16,
+            )?)
         }
     }
 }
 
-/// Prepared CPU (`W3A16`/`W4A16`) or `NVFP4` cold-expert groups for prefill (`M > 8`).
+/// Prepared CPU (`W3A16`/`W4A16`/`MXFP4`) or `NVFP4` cold-expert groups for prefill (`M >= 2`).
 ///
 /// Separates view construction from evaluation so `flash_next/prefill/waves.rs` can build
 /// views before spawning a scoped CPU thread overlapped with 2-bank PCIe GPU waves.
 pub(crate) enum PreparedColdPrefill<'a> {
-    Empty,
-    Nvfp4(Vec<Nvfp4ColdExpertGroup<'a>>),
+    Nvfp4(f32, f32, Vec<Nvfp4ColdExpertGroup<'a>>),
     Cpu(
         MoeWeightFormat,
         MoeWeightFormat,
         Vec<CpuExpertPrefillGroup<'a>>,
     ),
+    Mxfp4Relu2(f32, Vec<Mxfp4Relu2Group<'a>>),
 }
 
 impl<'a> PreparedColdPrefill<'a> {
-    /// Builds prefill cold-expert groups from `(expert_id, token_indices, route_weights)` tuples.
-    pub(crate) fn build<S, I>(source: &S, spec: ColdMoeSpec, groups: I) -> Result<Self, EngineError>
+    /// Builds prefill cold-expert groups from `(expert_id, token_indices, route_weights)` tuples,
+    /// returning `Ok(None)` when `groups` is empty.
+    pub(crate) fn build<S: ColdExpertSource<'a>, I>(
+        source: &S,
+        spec: ColdMoeSpec,
+        groups: I,
+    ) -> Result<Option<Self>, EngineError>
     where
-        S: ColdExpertSource<'a>,
         I: IntoIterator<Item = (usize, &'a [usize], &'a [f32])>,
     {
         let mut iter = groups.into_iter().peekable();
         if iter.peek().is_none() {
-            return Ok(Self::Empty);
+            return Ok(None);
         }
-        match spec.backend()? {
-            ColdExpertBackend::Nvfp4 => {
-                let (_, hi) = iter.size_hint();
-                let mut out = Vec::with_capacity(hi.unwrap_or(0));
-                for (eid, token_indices, route_weights) in iter {
-                    out.push(Nvfp4ColdExpertGroup {
-                        expert: source.nvfp4_view(eid)?,
-                        token_indices,
-                        route_weights,
-                    });
-                }
-                Ok(Self::Nvfp4(out))
+        let built = match spec.backend()? {
+            ColdMoeBackend::Nvfp4 { gate_cap, up_cap } => {
+                Self::Nvfp4(gate_cap, up_cap, collect_nvfp4_groups(source, iter)?)
             }
-            ColdExpertBackend::Cpu(gu_fmt, dn_fmt) => {
-                let (_, hi) = iter.size_hint();
-                let mut out = Vec::with_capacity(hi.unwrap_or(0));
-                for (eid, token_indices, route_weights) in iter {
-                    out.push(CpuExpertPrefillGroup {
+            ColdMoeBackend::Cpu(gf, df) => Self::Cpu(
+                gf,
+                df,
+                iter.map(|(eid, token_indices, route_weights)| {
+                    Ok(CpuExpertPrefillGroup {
                         expert: source.cpu_view(eid)?,
                         token_indices,
                         route_weights,
-                    });
-                }
-                Ok(Self::Cpu(gu_fmt, dn_fmt, out))
+                    })
+                })
+                .collect::<Result<_, EngineError>>()?,
+            ),
+            ColdMoeBackend::Mxfp4Relu2 { clamp_scale } => {
+                Self::Mxfp4Relu2(clamp_scale, collect_mxfp4_groups(source, iter)?)
             }
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
+        };
+        Ok(Some(built))
     }
 
     /// Evaluates the prepared prefill groups into `y_u16`.
     pub(crate) fn eval(
         &self,
-        cpu_engine: &CpuMoeEngine,
+        cpu: &CpuMoeEngine,
         spec: ColdMoeSpec,
         m: usize,
         x_u16: &[u16],
         y_u16: &mut [u16],
     ) -> Result<(), EngineError> {
         match self {
-            Self::Empty => Ok(()),
-            Self::Nvfp4(g) => eval_cold_nvfp4_experts_f16(
-                x_u16,
-                m,
-                g,
-                spec.hidden,
-                spec.inter,
-                spec.swiglu_gate_cap,
-                spec.swiglu_up_cap,
-                y_u16,
-            ),
-            Self::Cpu(gf, df, g) => Ok(cpu_engine.eval_cold_experts_prefill_f16(
+            Self::Nvfp4(gc, uc, g) => {
+                eval_cold_nvfp4_experts_f16(x_u16, m, g, spec.hidden, spec.inter, *gc, *uc, y_u16)
+            }
+            Self::Cpu(gf, df, g) => Ok(cpu.eval_cold_experts_prefill_f16(
                 *gf,
                 *df,
                 x_u16,
@@ -694,6 +848,15 @@ impl<'a> PreparedColdPrefill<'a> {
                 g,
                 spec.hidden,
                 spec.inter,
+                y_u16,
+            )?),
+            Self::Mxfp4Relu2(cs, g) => Ok(cpu.eval_mxfp4_relu2_grouped_f16(
+                x_u16,
+                m,
+                g,
+                spec.hidden,
+                spec.inter,
+                *cs,
                 y_u16,
             )?),
         }
@@ -715,40 +878,24 @@ pub(crate) struct M1RouteSplit {
 }
 
 impl M1RouteSplit {
+    /// Returns `(hot_slots, hot_weights)` for GPU-resident routed experts.
     #[inline]
     #[must_use]
-    pub(crate) fn hot_slots(&self) -> &[i32] {
-        &self.hot_slots[..self.hot_cnt]
+    pub(crate) fn hot(&self) -> (&[i32], &[f32]) {
+        (
+            &self.hot_slots[..self.hot_cnt],
+            &self.hot_wts[..self.hot_cnt],
+        )
     }
 
+    /// Returns `(cold_eids, cold_weights)` for CPU-evaluated routed experts.
     #[inline]
     #[must_use]
-    pub(crate) fn hot_wts(&self) -> &[f32] {
-        &self.hot_wts[..self.hot_cnt]
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn hot_count(&self) -> usize {
-        self.hot_cnt
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn cold_eids(&self) -> &[usize] {
-        &self.cold_eids[..self.cold_cnt]
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn cold_wts(&self) -> &[f32] {
-        &self.cold_wts[..self.cold_cnt]
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn cold_count(&self) -> usize {
-        self.cold_cnt
+    pub(crate) fn cold(&self) -> (&[usize], &[f32]) {
+        (
+            &self.cold_eids[..self.cold_cnt],
+            &self.cold_wts[..self.cold_cnt],
+        )
     }
 }
 
@@ -807,76 +954,48 @@ pub(crate) fn partition_m1_routes(
 }
 
 /// Bitset tracker for counting distinct GPU-hot expert IDs across a batched (`M=2..=8`) decode step.
-pub(crate) struct HotExpertBitset {
+struct HotExpertBitset {
     stack: [u64; 8],
     heap: Vec<u64>,
     unique: u64,
 }
 
 impl HotExpertBitset {
-    pub(crate) fn new(num_experts: usize) -> Self {
+    const fn new() -> Self {
         Self {
             stack: [0u64; 8],
-            heap: if num_experts > 512 {
-                vec![0u64; num_experts.div_ceil(64)]
-            } else {
-                Vec::new()
-            },
+            heap: Vec::new(),
             unique: 0,
         }
     }
 
     #[inline]
-    pub(crate) fn mark(&mut self, eid: usize) {
-        let bits: &mut [u64] = if self.heap.is_empty() {
+    fn mark(&mut self, eid: usize) {
+        let word_idx = eid >> 6;
+        let bits: &mut [u64] = if word_idx < 8 && self.heap.is_empty() {
             &mut self.stack
         } else {
+            if self.heap.is_empty() {
+                self.heap = self.stack.to_vec();
+            }
+            if word_idx >= self.heap.len() {
+                self.heap.resize(word_idx + 1, 0);
+            }
             &mut self.heap
         };
         let mask = 1u64 << (eid & 63);
-        if let Some(word) = bits.get_mut(eid >> 6) {
-            if (*word & mask) == 0 {
-                *word |= mask;
-                self.unique += 1;
-            }
+        let word = &mut bits[word_idx];
+        if (*word & mask) == 0 {
+            *word |= mask;
+            self.unique += 1;
         }
     }
 
     #[inline]
     #[must_use]
-    pub(crate) const fn unique(&self) -> u64 {
+    const fn unique(&self) -> u64 {
         self.unique
     }
-}
-
-/// Pushes one token's routes into `cold` (for cold experts) or `hot_seen` (for hot experts).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared cross-module MoE route partition helper called from models/hybrid_moe_exec"
-)]
-pub(crate) fn push_batch_row_routes(
-    residency: &ExpertResidencyTracker,
-    layer: usize,
-    num_experts: usize,
-    token_idx: usize,
-    ids: &[i32],
-    wts: &[f32],
-    cold: &mut ColdBatchRoutes,
-    hot_seen: Option<&mut HotExpertBitset>,
-) -> Result<(), EngineError> {
-    let mut hot_seen = hot_seen;
-    for (&eid, &wt) in ids.iter().zip(wts.iter()) {
-        if eid < 0 || (eid as usize) >= num_experts {
-            continue;
-        }
-        let eu = eid as usize;
-        if residency.slot_of(layer as u32, eid as u32)? < 0 {
-            cold.push(token_idx, eu, wt);
-        } else if let Some(hs) = hot_seen.as_deref_mut() {
-            hs.mark(eu);
-        }
-    }
-    Ok(())
 }
 
 /// Dense grouped-expert CSR metadata ready to upload for multi-token (`M >= 2`) GPU MoE kernels.
@@ -1000,34 +1119,41 @@ pub(crate) fn populate_slot_table(
     Ok(table)
 }
 
-/// Evaluates prefill (`M > 8`) cold experts on CPU (`W3A16`/`W4A16`) or `NVFP4` into `y_u16`.
-pub(crate) fn eval_cold_experts_prefill<'a, S, I>(
-    cpu_engine: &CpuMoeEngine,
-    source: &S,
-    spec: ColdMoeSpec,
-    m: usize,
-    groups: I,
-    x_u16: &[u16],
-    y_u16: &mut [u16],
-) -> Result<(), EngineError>
-where
-    S: ColdExpertSource<'a>,
-    I: IntoIterator<Item = (usize, &'a [usize], &'a [f32])>,
-{
-    let prepared = PreparedColdPrefill::build(source, spec, groups)?;
-    prepared.eval(cpu_engine, spec, m, x_u16, y_u16)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         eval_cold_experts_batch, slot_row_stage_offset, stage_expert_swap_payload, ColdBatchRoutes,
-        ColdExpertBackend, ColdMoeSpec, SlotRowStage, SwapStageLayout, EMPTY_BATCH_GROUP,
-        MAX_COLD_GROUPS,
+        ColdExpertSource, ColdMoeBackend, ColdMoeSpec, SlotRowStage, SwapStageLayout,
+        EMPTY_BATCH_GROUP, MAX_COLD_GROUPS,
     };
     use crate::causal_target::{ExpertByteLens, ExpertQuant};
-    use crate::flash_next::model_types::{HostColdLayerSource, HostLayerColdExperts};
-    use xedeek_cpu_moe::{CpuMoeEngine, CpuMoeIsa, MoeWeightFormat};
+    use crate::EngineError;
+    use xedeek_cpu_moe::{CpuExpertView, CpuMoeEngine, CpuMoeIsa, MoeWeightFormat};
+
+    struct TestCpuSource {
+        gu_qw: Vec<u32>,
+        gu_sc: Vec<u16>,
+        dn_qw: Vec<u32>,
+        dn_sc: Vec<u16>,
+        lens: ExpertByteLens,
+    }
+
+    impl<'a> ColdExpertSource<'a> for &'a TestCpuSource {
+        fn cpu_view(&self, eid: usize) -> Result<CpuExpertView<'a>, EngineError> {
+            let (gq, gs, dq, ds) = (
+                self.lens.gu_qw_u32(),
+                self.lens.gu_sc_f16(),
+                self.lens.dn_qw_u32(),
+                self.lens.dn_sc_f16(),
+            );
+            Ok(CpuExpertView {
+                gate_up_qw: &self.gu_qw[eid * gq..(eid + 1) * gq],
+                gate_up_sc: &self.gu_sc[eid * gs..(eid + 1) * gs],
+                down_qw: &self.dn_qw[eid * dq..(eid + 1) * dq],
+                down_sc: &self.dn_sc[eid * ds..(eid + 1) * ds],
+            })
+        }
+    }
 
     #[test]
     fn cold_batch_preserves_route_order_for_every_row() {
@@ -1040,7 +1166,7 @@ mod tests {
         routes.push(2, 7, 0.9);
         routes.push(2, 5, 0.1);
 
-        assert_eq!((routes.unique(), routes.visits()), (3, 7));
+        assert_eq!(routes.stats(), (0, 3, 7));
         let groups: Vec<_> = routes.groups().collect();
         assert_eq!(
             groups,
@@ -1058,20 +1184,27 @@ mod tests {
         let engine = CpuMoeEngine::with_isa(1, CpuMoeIsa::Scalar);
         let q = ExpertQuant::W4A16G128;
         let lens = ExpertByteLens::compute(q, q, 128, 128);
-        let fmt = MoeWeightFormat::W4A16G128;
-        let spec = ColdMoeSpec::from_cpu_fmts(fmt, fmt, 128, 128);
+        let spec = ColdMoeSpec {
+            gu_quant: q,
+            dn_quant: q,
+            hidden: 128,
+            inter: 128,
+            activation: crate::moe::MoeActivation::SwiGlu {
+                gate_cap: 0.0,
+                up_cap: 0.0,
+            },
+        };
         // Gate/up project ones to one. Only expert 127 has a nonzero down projection.
-        let mut down = vec![0x8888_8888; 128 * 2048];
-        down[127 * 2048..].fill(0x9999_9999);
-        let host = HostLayerColdExperts::from_heap(
-            vec![0x9999_9999; 128 * 4096],
-            vec![0x2000; 128 * 256],
-            vec![],
-            down,
-            vec![0x2000; 128 * 128],
-            vec![],
-        );
-        let source = HostColdLayerSource::new(&host, lens, &[], &[]);
+        let mut dn_qw = vec![0x8888_8888; 128 * 2048];
+        dn_qw[127 * 2048..].fill(0x9999_9999);
+        let host = TestCpuSource {
+            gu_qw: vec![0x9999_9999; 128 * 4096],
+            gu_sc: vec![0x2000; 128 * 256],
+            dn_qw,
+            dn_sc: vec![0x2000; 128 * 128],
+            lens,
+        };
+        let source = &host;
         let tokens = [0, 1, 2, 3, 4, 5, 6, 7];
         let mut y = [0x7e00; 1024];
         eval_cold_experts_batch(
@@ -1231,15 +1364,19 @@ mod tests {
         assert_eq!(EMPTY_BATCH_GROUP.num_tokens, 0);
         assert_eq!(EMPTY_BATCH_GROUP.expert.gate_up_qw, [0u32; 0]);
 
-        let cpu = ColdMoeSpec::from_cpu_fmts(
-            MoeWeightFormat::W3A16G64,
-            MoeWeightFormat::W4A16G128,
-            2560,
-            640,
-        );
+        let cpu = ColdMoeSpec {
+            gu_quant: ExpertQuant::W3A16G64,
+            dn_quant: ExpertQuant::W4A16G128,
+            hidden: 2560,
+            inter: 640,
+            activation: crate::moe::MoeActivation::SwiGlu {
+                gate_cap: 0.0,
+                up_cap: 0.0,
+            },
+        };
         assert_eq!(
             cpu.backend().unwrap(),
-            ColdExpertBackend::Cpu(MoeWeightFormat::W3A16G64, MoeWeightFormat::W4A16G128)
+            ColdMoeBackend::Cpu(MoeWeightFormat::W3A16G64, MoeWeightFormat::W4A16G128)
         );
 
         let nvfp4 = ColdMoeSpec {
@@ -1247,28 +1384,47 @@ mod tests {
             dn_quant: ExpertQuant::Nvfp4G16,
             hidden: 2560,
             inter: 640,
-            swiglu_gate_cap: 7.0,
-            swiglu_up_cap: 7.0,
+            activation: crate::moe::MoeActivation::SwiGlu {
+                gate_cap: 7.0,
+                up_cap: 7.0,
+            },
         };
-        assert_eq!(nvfp4.backend().unwrap(), ColdExpertBackend::Nvfp4);
+        assert_eq!(
+            nvfp4.backend().unwrap(),
+            ColdMoeBackend::Nvfp4 {
+                gate_cap: 7.0,
+                up_cap: 7.0,
+            }
+        );
+
+        let mxfp4 = ColdMoeSpec {
+            gu_quant: ExpertQuant::Mxfp4G32,
+            dn_quant: ExpertQuant::Mxfp4G32,
+            hidden: 1024,
+            inter: 1536,
+            activation: crate::moe::MoeActivation::ClampedRelu2 { clamp_scale: 16.0 },
+        };
+        assert_eq!(
+            mxfp4.backend().unwrap(),
+            ColdMoeBackend::Mxfp4Relu2 { clamp_scale: 16.0 }
+        );
 
         let mixed = ColdMoeSpec {
             gu_quant: ExpertQuant::Nvfp4G16,
             dn_quant: ExpertQuant::W4A16G128,
             hidden: 2560,
             inter: 640,
-            swiglu_gate_cap: 0.0,
-            swiglu_up_cap: 0.0,
+            activation: crate::moe::MoeActivation::SwiGlu {
+                gate_cap: 0.0,
+                up_cap: 0.0,
+            },
         };
         assert!(mixed.backend().is_err());
     }
 
     #[test]
     fn unified_route_partitioning_and_slot_table_cover_m1_batch_and_grouped() {
-        use super::{
-            partition_m1_routes, populate_slot_table, push_batch_row_routes, GroupedMoeRoutes,
-            HotExpertBitset,
-        };
+        use super::{partition_m1_routes, populate_slot_table, GroupedMoeRoutes};
         use crate::policy::residency::{ExpertResidencyConfig, ExpertResidencyTracker};
 
         let mut tracker = ExpertResidencyTracker::new(ExpertResidencyConfig {
@@ -1296,41 +1452,19 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(split.hot_slots(), &[1, 0]);
-        assert_eq!(split.hot_wts(), &[0.4, 0.2]);
-        assert_eq!(split.cold_eids(), &[2]);
-        assert_eq!(split.cold_wts(), &[0.3]);
+        assert_eq!(split.hot(), (&[1, 0][..], &[0.4, 0.2][..]));
+        assert_eq!(split.cold(), (&[2][..], &[0.3][..]));
 
         // Strict bounds check rejects out-of-range expert ID.
         assert!(partition_m1_routes(&tracker, 0, 6, true, &[6], &[1.0], true).is_err());
 
         // Batched row collector counts unique hot experts and groups cold routes.
         let mut cold = ColdBatchRoutes::new();
-        let mut hot_seen = HotExpertBitset::new(6);
-        push_batch_row_routes(
-            &tracker,
-            0,
-            6,
-            0,
-            &[1, 3],
-            &[0.6, 0.4],
-            &mut cold,
-            Some(&mut hot_seen),
-        )
-        .unwrap();
-        push_batch_row_routes(
-            &tracker,
-            0,
-            6,
-            1,
-            &[1, 4, 3],
-            &[0.5, 0.3, 0.2],
-            &mut cold,
-            Some(&mut hot_seen),
-        )
-        .unwrap();
-        assert_eq!(hot_seen.unique(), 2);
-        assert_eq!((cold.unique(), cold.visits()), (1, 2));
+        cold.push_row(&tracker, 0, 6, 0, &[1, 3], &[0.6, 0.4])
+            .unwrap();
+        cold.push_row(&tracker, 0, 6, 1, &[1, 4, 3], &[0.5, 0.3, 0.2])
+            .unwrap();
+        assert_eq!(cold.stats(), (2, 1, 2));
 
         // Grouped M>=2 partition builds sorted CSR tables and cold groups.
         let grouped = GroupedMoeRoutes::partition(

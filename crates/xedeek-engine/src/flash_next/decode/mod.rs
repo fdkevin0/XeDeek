@@ -13,8 +13,7 @@ pub(crate) use batch::supports_fused_verify_mb;
 use xedeek_core::AttnGateType;
 
 use crate::flash_next::kernels::{
-    dispatch_qsa_qkv_gate_idx, dispatch_qsa_qkv_gate_idx_arena,
-    hc_block_inject, hc_input_mix,
+    dispatch_qsa_qkv_gate_idx, dispatch_qsa_qkv_gate_idx_arena, hc_block_inject, hc_input_mix,
 };
 use crate::flash_next::model_config_types::{
     DevSlice, DynamicHcDeviceWeights, LinearWeight, OP_TAG_GDN_AB_CONV, OP_TAG_GDN_OUT,

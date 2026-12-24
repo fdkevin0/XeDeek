@@ -13,33 +13,21 @@ use xedeek_l0::{
     L0Runtime, MiscKernels, MoeKernels, PinnedHostBuffer,
 };
 
+use crate::causal_target::MAX_VERIFY_M;
 use crate::causal_target::{
     split_expert_bank, upload_bytes_arena, upload_f32_arena, DevSlice, ExpertByteLens, ExpertQuant,
     UploadStagingRing,
 };
 use crate::flash_next::model_types::{HostColdLayerSource, HostLayerColdExperts};
-pub(crate) use crate::flash_next::moe_exec::HotExpertSlices;
-use crate::flash_next::moe_exec::{
-    eval_cold_experts_batch, eval_cold_experts_m1, eval_cold_experts_prefill, partition_m1_routes,
-    push_batch_row_routes, stage_and_copy_expert_swap, ColdBatchRoutes, ColdMoeSpec,
-    ExpertSwapBuffers, ExpertSwapPayload,
-};
-use crate::flash_next::moe_packs::{
-    moe_meta_addrs, PrefillMoeScratch, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_MAX_GROUPS,
-    SIZEOF_PREFILL_MOE_META,
-};
-use crate::flash_next::prefill::moe::{
-    launch_build_prefill_hot_meta_dev, pack_prefill_hot_and_cold_groups,
-    resident_prefill_max_groups,
-};
-use crate::flash_next::prep::budget::{MAX_VERIFY_M, PREFILL_CHUNK_M};
-use crate::flash_next::verify::verify_ws::{
-    VerifyRouteEntry, DEV_HOT_META_GROUP_CNT_OFF, DEV_HOT_META_GROUP_PAIRS_OFF,
-    DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF, DEV_HOT_META_GROUP_WTS_OFF,
-    DEV_HOT_META_SIZE_BYTES, DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF,
-};
-use crate::linear_dispatch::{
-    dispatch_moe_dn_grouped, dispatch_moe_dn_m1, dispatch_moe_gu_grouped, dispatch_moe_gu_m1,
+pub(crate) use crate::moe::HotExpertSlices;
+use crate::moe::{
+    build_batch_hot_meta_dev, build_prefill_hot_meta_dev, dispatch_grouped_moe_pair,
+    dispatch_m1_moe_pair, eval_cold_experts_batch, eval_cold_experts_m1,
+    pack_prefill_hot_and_cold_groups, partition_m1_routes, resident_prefill_max_groups,
+    stage_and_copy_expert_swap, ColdBatchRoutes, ColdMoeSpec, ExpertSwapBuffers, ExpertSwapPayload,
+    GroupedHotMeta, GroupedMoeDispatch, GroupedMoeIo, M1MoeDispatch, MoeActivation, MoeMetaTarget,
+    PrefillMoeScratch, PreparedColdPrefill, VerifyRouteEntry, DEV_HOT_META_SIZE_BYTES,
+    MAX_ROUTED_EXPERTS_CAP, PREFILL_CHUNK_M, PREFILL_META_MAX_GROUPS, SIZEOF_PREFILL_MOE_META,
 };
 use crate::policy::eplb::EplbRounds;
 use crate::policy::hot_order::save_persisted_hot_order;
@@ -156,8 +144,10 @@ impl HybridMoeExecConfig {
             dn_quant: self.dn_quant,
             hidden: self.hidden,
             inter: self.inter,
-            swiglu_gate_cap: self.swiglu_gate_cap,
-            swiglu_up_cap: self.swiglu_up_cap,
+            activation: MoeActivation::SwiGlu {
+                gate_cap: self.swiglu_gate_cap,
+                up_cap: self.swiglu_up_cap,
+            },
         }
     }
 }
@@ -233,20 +223,6 @@ pub(crate) fn upload_initial_hot_experts(
         upload_f32_arena(weight_arena, list, ring, hot.dn_gs, &dn_gs_buf)?;
     }
     Ok(())
-}
-
-/// Grouped MoE hot-expert dispatch table addresses (shared by verify and prefill paths).
-#[derive(Clone, Copy)]
-struct GroupedHotMeta {
-    slots: u64,
-    cnt: u64,
-    tids: u64,
-    pids: u64,
-    wts: u64,
-    hcnt: u64,
-    hpids: u64,
-    num_groups: i32,
-    tok_pair_stride: i32,
 }
 
 /// A one-row prompt and a multi-slot decode share kernels with other passes.
@@ -615,7 +591,8 @@ impl HybridMoeExec {
             &wts[..k_eff],
             false,
         )?;
-        if split.cold_count() > 0 {
+        let (cold_eids, cold_wts) = split.cold();
+        if !cold_eids.is_empty() {
             let act_b = self.cfg.hidden * 2;
             let source = self.expert_store.layer_source(moe_idx)?;
             let x_u16: &[u16] = cast_slice(&self.h_x_norm.as_bytes()[..act_b]);
@@ -624,8 +601,8 @@ impl HybridMoeExec {
                 &self.cpu_engine,
                 &source,
                 self.cfg.cold_moe_spec(),
-                split.cold_eids(),
-                split.cold_wts(),
+                cold_eids,
+                cold_wts,
                 x_u16,
                 y_u16,
             )?;
@@ -702,15 +679,13 @@ impl HybridMoeExec {
             let k_eff = self.read_keff(t);
             let row = t * top_k;
             *ids = &ids_all[row..row + k_eff];
-            push_batch_row_routes(
+            cold.push_row(
                 &self.residency,
                 moe_idx,
                 num_e,
                 t,
                 ids,
                 &wts_all[row..row + k_eff],
-                &mut cold,
-                None,
             )?;
         }
         pass.record_rows(
@@ -720,7 +695,7 @@ impl HybridMoeExec {
             top_k,
             rows[..m].iter().copied(),
         )?;
-        if !cold.is_empty() {
+        if cold.stats().2 > 0 {
             let act_b = m * self.cfg.hidden * 2;
             let source = self.expert_store.layer_source(moe_idx)?;
             let x_u16: &[u16] = cast_slice(&self.h_x_norm.as_bytes()[..act_b]);
@@ -766,21 +741,24 @@ impl HybridMoeExec {
             if max_groups == 0 {
                 return Ok(());
             }
-            let meta = self.prefill_grouped_meta(max_groups);
             let d_slot_row = self.d_slot_table.device_addr() + ((moe_idx * num_e * 2) as u64);
+            let target = MoeMetaTarget::Flat {
+                base: self.d_prefill_moe_meta.device_addr(),
+                max_groups: PREFILL_META_MAX_GROUPS,
+                max_m: PREFILL_CHUNK_M,
+            };
             let list = runtime.compute()?;
-            launch_build_prefill_hot_meta_dev(
+            let meta = build_prefill_hot_meta_dev(
                 catalog,
                 list,
-                sc.d_router_ids.addr,
-                sc.d_router_wts.addr,
-                Some(sc.d_router_keff.addr),
+                (
+                    sc.d_router_ids.addr,
+                    sc.d_router_wts.addr,
+                    Some(sc.d_router_keff.addr),
+                ),
                 d_slot_row,
-                self.d_prefill_moe_meta.device_addr(),
-                m,
-                num_e,
-                top_k,
-                max_groups,
+                target,
+                (m, num_e, top_k, max_groups),
             )?;
             return self.launch_grouped_hot(catalog, list, hot, sc, meta, d_norm.addr, d_res, m);
         }
@@ -793,7 +771,12 @@ impl HybridMoeExec {
 
         let num_groups = self.pack_host_prefill_groups(moe_idx, m, is_hybrid)?;
         if num_groups > 0 {
-            let meta = self.prefill_grouped_meta(num_groups);
+            let meta = GroupedHotMeta::from_prefill_base(
+                self.d_prefill_moe_meta.device_addr(),
+                PREFILL_META_MAX_GROUPS,
+                PREFILL_CHUNK_M,
+                num_groups,
+            );
             let list = runtime.compute()?;
             list.copy_h2d(
                 &mut self.d_prefill_moe_meta,
@@ -811,11 +794,10 @@ impl HybridMoeExec {
             let x_u16: &[u16] = cast_slice(&self.h_x_norm.as_bytes()[..act_b]);
             let y_u16: &mut [u16] = cast_slice_mut(&mut self.h_y_cpu.as_bytes_mut()[..act_b]);
             let sc_ref = &self.moe_scratch;
-            eval_cold_experts_prefill(
-                &self.cpu_engine,
+            let spec = self.cfg.cold_moe_spec();
+            if let Some(prepared) = PreparedColdPrefill::build(
                 &source,
-                self.cfg.cold_moe_spec(),
-                m,
+                spec,
                 (0..num_e).filter_map(|e| {
                     let c = sc_ref.cold_cnt[e] as usize;
                     (c > 0).then(|| {
@@ -827,9 +809,9 @@ impl HybridMoeExec {
                         )
                     })
                 }),
-                x_u16,
-                y_u16,
-            )?;
+            )? {
+                prepared.eval(&self.cpu_engine, spec, m, x_u16, y_u16)?;
+            }
             self.upload_and_accum_cpu_out(ws_arena, runtime, catalog, sc.d_y_cpu, d_res, m)?;
         }
         Ok(())
@@ -1004,8 +986,7 @@ impl HybridMoeExec {
                 weight_arena,
                 list: copy,
                 h_promo_stage: &mut self.h_promo_stage,
-                h_slot_table: &mut self.h_slot_table,
-                d_slot_table: &mut self.d_slot_table,
+                slot_table: Some((&mut self.h_slot_table, &mut self.d_slot_table)),
                 ev_promo: &self.ev_promo,
             },
             first_copy_wait,
@@ -1063,60 +1044,26 @@ impl HybridMoeExec {
         d_wts: u64,
         num_active: i32,
     ) -> Result<(), EngineError> {
-        let (hidden, inter) = (self.cfg.hidden as i32, self.cfg.inter as i32);
-        dispatch_moe_gu_m1(
-            catalog,
-            list,
-            self.cfg.gu_quant,
-            d_x,
-            hot.gu_qw.addr,
-            hot.gu_sc.addr,
-            hot.gu_gs.addr,
-            d_ids,
-            d_moe_mid,
+        let d = M1MoeDispatch {
+            quants: (self.cfg.gu_quant, self.cfg.dn_quant),
+            activation: MoeActivation::SwiGlu {
+                gate_cap: self.cfg.swiglu_gate_cap,
+                up_cap: self.cfg.swiglu_up_cap,
+            },
+            weights: hot.addrs(),
+            x: d_x,
+            mid: d_moe_mid,
+            y: d_res,
+            active_ids: d_ids,
+            active_wts: d_wts,
             num_active,
-            inter,
-            hidden,
-            self.cfg.swiglu_gate_cap,
-            self.cfg.swiglu_up_cap,
-        )?;
-        dispatch_moe_dn_m1(
-            catalog,
-            list,
-            self.cfg.dn_quant,
-            d_moe_mid,
-            hot.dn_qw.addr,
-            hot.dn_sc.addr,
-            hot.dn_gs.addr,
-            d_ids,
-            d_wts,
-            d_res,
-            num_active,
-            hidden,
-            inter,
-            Some(d_res),
-            self.cfg.dn_split_k,
-        )?;
-        Ok(())
-    }
-
-    fn prefill_grouped_meta(&self, num_groups: usize) -> GroupedHotMeta {
-        let a = moe_meta_addrs(
-            self.d_prefill_moe_meta.device_addr(),
-            PREFILL_META_MAX_GROUPS,
-            PREFILL_CHUNK_M,
-        );
-        GroupedHotMeta {
-            slots: a.slots,
-            cnt: a.cnt,
-            tids: a.tids,
-            pids: a.pids,
-            wts: a.wts,
-            hcnt: a.hcnt,
-            hpids: a.hpids,
-            num_groups: num_groups as i32,
-            tok_pair_stride: MAX_ROUTED_EXPERTS_CAP as i32,
-        }
+            hidden: self.cfg.hidden as i32,
+            inter: self.cfg.inter as i32,
+            residual_add: Some(d_res),
+            w4_split_k: self.cfg.dn_split_k,
+            ..Default::default()
+        };
+        Ok(dispatch_m1_moe_pair(catalog, list, &d, None)?)
     }
 
     #[expect(
@@ -1144,29 +1091,18 @@ impl HybridMoeExec {
             .device_addr();
         let d_slot_row = self.d_slot_table.device_addr() + ((moe_idx * num_e * 2) as u64);
         let list = runtime.compute()?;
-        MoeKernels::new(catalog).moe_build_batch_hot_meta_dev(
+        let meta = build_batch_hot_meta_dev(
+            catalog,
             list,
-            sc.d_router_ids.addr,
-            sc.d_router_wts.addr,
-            Some(sc.d_router_keff.addr),
+            (
+                sc.d_router_ids.addr,
+                sc.d_router_wts.addr,
+                Some(sc.d_router_keff.addr),
+            ),
             d_slot_row,
             dm,
-            m as i32,
-            top_k as i32,
-            None,
-            &[],
+            (m, top_k),
         )?;
-        let meta = GroupedHotMeta {
-            slots: dm + (DEV_HOT_META_GROUP_SLOTS_OFF as u64),
-            cnt: dm + (DEV_HOT_META_GROUP_CNT_OFF as u64),
-            tids: dm + (DEV_HOT_META_GROUP_TOKS_OFF as u64),
-            pids: dm + (DEV_HOT_META_GROUP_PAIRS_OFF as u64),
-            wts: dm + (DEV_HOT_META_GROUP_WTS_OFF as u64),
-            hcnt: dm + (DEV_HOT_META_TOK_CNT_OFF as u64),
-            hpids: dm + (DEV_HOT_META_TOK_PAIRS_OFF as u64),
-            num_groups: (m * top_k) as i32,
-            tok_pair_stride: top_k as i32,
-        };
         self.launch_grouped_hot(catalog, list, hot, sc, meta, d_x, d_res, m)
     }
 
@@ -1185,47 +1121,30 @@ impl HybridMoeExec {
         d_res: u64,
         m: usize,
     ) -> Result<(), EngineError> {
-        dispatch_moe_gu_grouped(
+        dispatch_grouped_moe_pair(
             catalog,
             list,
-            self.cfg.gu_quant,
-            d_x,
-            hot.gu_qw.addr,
-            hot.gu_sc.addr,
-            hot.gu_gs.addr,
-            meta.slots,
-            meta.cnt,
-            meta.tids,
-            meta.pids,
-            sc.d_moe_mid.addr,
-            meta.num_groups,
-            self.cfg.inter as i32,
-            self.cfg.hidden as i32,
-            self.cfg.swiglu_gate_cap,
-            self.cfg.swiglu_up_cap,
-        )?;
-        dispatch_moe_dn_grouped(
-            catalog,
-            list,
-            self.cfg.dn_quant,
-            sc.d_moe_mid.addr,
-            hot.dn_qw.addr,
-            hot.dn_sc.addr,
-            hot.dn_gs.addr,
-            meta.slots,
-            meta.cnt,
-            meta.pids,
-            meta.wts,
-            meta.hcnt,
-            meta.hpids,
-            sc.d_moe_pair_out.addr,
-            d_res,
-            m as i32,
-            meta.tok_pair_stride,
-            meta.num_groups,
-            self.cfg.hidden as i32,
-            self.cfg.inter as i32,
-            Some(d_res),
+            &GroupedMoeDispatch {
+                quants: (self.cfg.gu_quant, self.cfg.dn_quant),
+                activation: MoeActivation::SwiGlu {
+                    gate_cap: self.cfg.swiglu_gate_cap,
+                    up_cap: self.cfg.swiglu_up_cap,
+                },
+                weights: hot.addrs(),
+                meta,
+                io: GroupedMoeIo {
+                    x: d_x,
+                    mid: sc.d_moe_mid.addr,
+                    pair_out: sc.d_moe_pair_out.addr,
+                    y: d_res,
+                    residual_add: Some(d_res),
+                },
+                m: m as i32,
+                hidden: self.cfg.hidden as i32,
+                inter: self.cfg.inter as i32,
+                ..Default::default()
+            },
+            None,
         )?;
         Ok(())
     }

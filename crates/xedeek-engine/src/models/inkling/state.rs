@@ -9,10 +9,8 @@ use xedeek_l0::{
 };
 
 use crate::causal_target::{DevSlice, MAX_VERIFY_M};
-use crate::flash_next::moe_packs::{
-    DEV_HOT_META_SIZE_BYTES, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE,
-};
 use crate::linear_dispatch::LinearWeight;
+use crate::moe::{DEV_HOT_META_SIZE_BYTES, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE};
 use crate::workspace_layout::{define_arena_workspace, ArenaPlanner};
 use crate::EngineError;
 

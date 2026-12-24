@@ -1,18 +1,19 @@
 //! VRAM budget estimation and 48-layer non-uniform hot-slot water-fill planner.
 
+pub use crate::flash_next::model_config_types::MAX_PCIE_MISSES;
 use crate::flash_next::model_config_types::{ColdExpertBackingOverride, MAX_FLASH_NEXT_BATCH_SIZE};
-pub use crate::flash_next::model_config_types::{MAX_PCIE_MISSES, PREFILL_CHUNK_M};
-use crate::flash_next::moe_packs::{
-    DEV_HOT_META_SIZE_BYTES as SIZEOF_DEVICE_HOT_BATCH_META, SIZEOF_BATCH_ROUTED_PACK,
-    SIZEOF_DISPATCH_PACK, SIZEOF_MOE_BATCH_META, SIZEOF_PREFILL_MOE_META,
-    SIZEOF_PREFILL_ROUTED_PACK, SIZEOF_QSA_STEP_BUFFER, SIZEOF_ROUTED_PACK,
-};
 use crate::flash_next::prep::ple_table::{PLE_CACHE_SETS, PLE_CACHE_WAYS};
 use crate::flash_next::prep::qsa_cold_pool::{
     DEFAULT_QSA_COLD_WINDOW_PAGES, DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
 };
 use crate::kv::KV_PAGE_TOKENS;
 use crate::linear_dispatch::WeightQuant;
+pub use crate::moe::PREFILL_CHUNK_M;
+use crate::moe::{
+    DEV_HOT_META_SIZE_BYTES as SIZEOF_DEVICE_HOT_BATCH_META, SIZEOF_BATCH_ROUTED_PACK,
+    SIZEOF_DISPATCH_PACK, SIZEOF_MOE_BATCH_META, SIZEOF_PREFILL_MOE_META,
+    SIZEOF_PREFILL_ROUTED_PACK, SIZEOF_ROUTED_PACK,
+};
 use crate::policy::{compute_greedy_waterfill_caps, compute_nonuniform_layer_caps};
 use crate::EngineError;
 use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
@@ -102,7 +103,7 @@ const FIXED_WS_ARENA_BYTES: usize = align_arena_sum(&[
     MAX_VERIFY_M * 2048,
     MAX_VERIFY_M * 512,
     MAX_VERIFY_M * 4,
-    SIZEOF_QSA_STEP_BUFFER,
+    xedeek_l0::QsaStepBuffer::BYTE_SIZE,
     SIZEOF_ROUTED_PACK,
     SIZEOF_DISPATCH_PACK,
     SIZEOF_PREFILL_MOE_META,

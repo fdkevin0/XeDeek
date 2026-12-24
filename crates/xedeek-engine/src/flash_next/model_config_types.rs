@@ -35,8 +35,7 @@ impl ColdExpertBackingOverride {
 
 /// Maximum concurrent continuous-batching slots supported by `FlashNextRunner` (`1..=8`).
 pub const MAX_FLASH_NEXT_BATCH_SIZE: usize = 8;
-/// Maximum prefill chunk token count (`512`).
-pub const PREFILL_CHUNK_M: usize = 512;
+pub use crate::moe::PREFILL_CHUNK_M;
 /// Maximum PCIe cold-miss staging slots per prefill wave (`16`).
 pub const MAX_PCIE_MISSES: usize = 16;
 

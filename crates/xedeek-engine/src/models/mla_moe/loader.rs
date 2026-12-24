@@ -17,7 +17,6 @@ use xedeek_l0::{
 
 use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::{upload_buf, DevSlice, ExpertByteLens, ExpertQuant};
-use crate::flash_next::moe_packs::SIZEOF_PREFILL_MOE_META;
 use crate::flash_next::prep::budget::{
     compute_auto_vram_cap_bytes, PREFILL_CHUNK_M, VRAM_ARENA_ALIGN,
 };
@@ -28,6 +27,7 @@ use crate::models::hybrid_moe_exec::{
 };
 use crate::models::loader::load_embed_and_lm_head;
 use crate::models::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
+use crate::moe::SIZEOF_PREFILL_MOE_META;
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::workspace_layout::{define_arena_workspace, ArenaLayout, ArenaPlanner};
 use crate::EngineError;
@@ -705,11 +705,8 @@ fn init_mla_residency(
     for ml in 0..dims.moe_layers {
         residency.init_hot_order(ml as u32, &init_order)?;
     }
-    let h_slot_table = crate::flash_next::moe_exec::populate_slot_table(
-        &residency,
-        dims.moe_layers,
-        dims.num_experts,
-    )?;
+    let h_slot_table =
+        crate::moe::populate_slot_table(&residency, dims.moe_layers, dims.num_experts)?;
     Ok((residency, init_order, h_slot_table))
 }
 

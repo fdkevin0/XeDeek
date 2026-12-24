@@ -11,7 +11,6 @@ use crate::flash_next::model_types::{
     align64, BatchDecodeScratch, DevSlice, FlashNextKvPool, QsaHostSparseKv, QsaLayerKvBuffers,
     WorkspaceSlices,
 };
-use crate::flash_next::moe_packs::{DispatchPack, RoutedPack, GPU_VERIFY_TOPK};
 use crate::flash_next::prep::budget::{
     host_sparse_kv_vram_cap_for_layers, MAX_VERIFY_M, PREFILL_CHUNK_M,
 };
@@ -21,6 +20,7 @@ use crate::flash_next::prep::qsa_cold_pool::{
     DEFAULT_QSA_COLD_WRITE_RING_PAGES, DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
 };
 use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
+use crate::moe::{DispatchPack, RoutedPack, GPU_VERIFY_TOPK};
 use crate::workspace_layout::{define_arena_workspace, ArenaLayout};
 use crate::EngineError;
 

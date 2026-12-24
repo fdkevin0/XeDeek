@@ -42,6 +42,7 @@ pub(crate) mod linear_dispatch;
 #[path = "device/lm_head.rs"]
 pub(crate) mod lm_head;
 pub(crate) mod models;
+pub(crate) mod moe;
 pub mod policy;
 pub(crate) mod prefix_cache;
 pub(crate) mod spec_driver;

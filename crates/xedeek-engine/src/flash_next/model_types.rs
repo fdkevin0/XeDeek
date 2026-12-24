@@ -18,16 +18,69 @@ pub use crate::flash_next::model_config_types::{
     ColdExpertBackingOverride, DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions,
     LinearWeight, PleRamQuant, WeightQuant, MAX_FLASH_NEXT_BATCH_SIZE,
 };
-use crate::flash_next::moe_exec::{ColdExpertSource, ColdMoeSpec, HotExpertSlices};
-use crate::flash_next::moe_packs::{LblHostWorkspace, PrefillMoeScratch};
-use crate::policy::hot_order::save_persisted_hot_order;
 use crate::flash_next::prep::kv_paged::{KvPageLayout, KvSlotAllocator};
 use crate::flash_next::prep::ple_table::{PleCache, PleMetaBlob, PleTableBacking};
 use crate::flash_next::prep::qsa_cold_pool::QsaColdBlockPool;
 use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
 use crate::flash_next::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::kv::paged::MultiSlotPagePool;
+use crate::moe::{
+    ColdExpertSource, ColdMoeSpec, HotExpertSlices, MoeActivation, PrefillMoeScratch,
+    SIZEOF_LBL_MOE_WAVE_META, SIZEOF_PREFILL_MOE_META,
+};
+use crate::policy::hot_order::save_persisted_hot_order;
 use crate::EngineError;
+
+/// Lazily allocated pinned host buffers for `win_m <= 4096` Layer-by-Layer prefill.
+pub(crate) struct LblHostWorkspace {
+    pub(crate) cap_w: usize,
+    pub(crate) x_hc: PinnedHostBuffer,
+    pub(crate) x_norm: PinnedHostBuffer,
+    pub(crate) shared_out: PinnedHostBuffer,
+    pub(crate) hot_out: PinnedHostBuffer,
+    pub(crate) y_cpu: PinnedHostBuffer,
+    pub(crate) mlp_post: PinnedHostBuffer,
+    pub(crate) shared_hc_post: PinnedHostBuffer,
+    pub(crate) routed_ids: PinnedHostBuffer,
+    pub(crate) routed_wts: PinnedHostBuffer,
+    pub(crate) routed_keff: PinnedHostBuffer,
+    pub(crate) h_hot_meta: [PinnedHostBuffer; 2],
+    pub(crate) h_wave_meta: [PinnedHostBuffer; 2],
+    pub(crate) hot_meta_ev: [Event; 2],
+    pub(crate) clamped_toks: Vec<i32>,
+    pub(crate) chunk_has_hot: Vec<bool>,
+}
+
+impl LblHostWorkspace {
+    pub(crate) fn alloc(
+        rt: &L0Runtime,
+        want_w: usize,
+        chunk_cap: usize,
+        hidden: usize,
+        top_k: usize,
+    ) -> Result<Self, EngineError> {
+        let ev_pool = rt.create_event_pool(2)?;
+        let (h_bytes, a) = (want_w * hidden * 2, |n| rt.alloc_pinned_aligned(n));
+        Ok(Self {
+            cap_w: want_w,
+            x_hc: a(h_bytes * 4)?,
+            x_norm: a(h_bytes)?,
+            shared_out: a(h_bytes)?,
+            hot_out: a(h_bytes)?,
+            y_cpu: a(h_bytes)?,
+            mlp_post: a(want_w * 16)?,
+            shared_hc_post: a(want_w * 16)?,
+            routed_ids: a(want_w * top_k * 4)?,
+            routed_wts: a(want_w * top_k * 4)?,
+            routed_keff: a(want_w * 4)?,
+            h_hot_meta: [a(SIZEOF_PREFILL_MOE_META)?, a(SIZEOF_PREFILL_MOE_META)?],
+            h_wave_meta: [a(SIZEOF_LBL_MOE_WAVE_META)?, a(SIZEOF_LBL_MOE_WAVE_META)?],
+            hot_meta_ev: [ev_pool.create_event()?, ev_pool.create_event()?],
+            clamped_toks: vec![0; want_w],
+            chunk_has_hot: vec![false; want_w.div_ceil(chunk_cap)],
+        })
+    }
+}
 
 /// Per-tensor FP32 global scale defaulting to `1.0`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -953,7 +1006,7 @@ pub struct BatchDecodeScratch {
 
 impl BatchDecodeScratch {
     pub(crate) fn alloc(ctx: &L0Context, topk_bytes: usize) -> Result<Self, EngineError> {
-        use crate::flash_next::moe_packs::{DEV_HOT_META_SIZE_BYTES, SIZEOF_BATCH_ROUTED_PACK};
+        use crate::moe::{DEV_HOT_META_SIZE_BYTES, SIZEOF_BATCH_ROUTED_PACK};
         Ok(Self {
             d_batch_routed_pack: DeviceBuffer::alloc_aligned(ctx, SIZEOF_BATCH_ROUTED_PACK)?,
             h_batch_routed_pack: PinnedHostBuffer::alloc_aligned(ctx, SIZEOF_BATCH_ROUTED_PACK)?,
@@ -976,7 +1029,7 @@ impl BatchDecodeScratch {
         out_vals: Option<&mut [f32]>,
         out_ids: Option<&mut [i32]>,
     ) {
-        let n = m * crate::flash_next::moe_packs::GPU_VERIFY_TOPK;
+        let n = m * crate::moe::GPU_VERIFY_TOPK;
         let bytes = n * 4;
         if let Some(dv) = out_vals {
             dv[..n].copy_from_slice(bytemuck::cast_slice(&self.h_topk_vals.as_bytes()[..bytes]));
@@ -1212,8 +1265,10 @@ impl LoadedModel {
             dn_quant: self.dn_quant,
             hidden: self.config.hidden_size as usize,
             inter: self.config.moe_intermediate_size as usize,
-            swiglu_gate_cap: self.config.swiglu_gate_cap,
-            swiglu_up_cap: self.config.swiglu_up_cap,
+            activation: MoeActivation::SwiGlu {
+                gate_cap: self.config.swiglu_gate_cap,
+                up_cap: self.config.swiglu_up_cap,
+            },
         }
     }
 
@@ -1706,7 +1761,10 @@ mod tests {
             dn_sc: fake_slice(0x50),
             dn_gs: fake_slice(0x60),
         };
-        let swap = layer.hot_slices().as_swap_array().map(|s| s.addr);
-        assert_eq!(swap, [0x10, 0x20, 0x40, 0x50, 0x30, 0x60]);
+        let a = layer.hot_slices().addrs();
+        assert_eq!(
+            [a.gu_qw, a.gu_sc, a.dn_qw, a.dn_sc, a.gu_gs, a.dn_gs],
+            [0x10, 0x20, 0x40, 0x50, 0x30, 0x60]
+        );
     }
 }

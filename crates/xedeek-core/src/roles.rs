@@ -1,5 +1,6 @@
 //! Typed enum definitions for packed tensor data types and attention output gates (C++ ESIMD ABI).
 
+use crate::quant::mxfp4::Mxfp4G32Spec;
 use crate::quant::nvfp4::Nvfp4G16Spec;
 use crate::quant::q8::Q8G128Spec;
 use crate::quant::w3a16::W3A16G64Spec;
@@ -175,7 +176,7 @@ impl_quant_conversions!(WeightQuant, "linear weight", "F16, W4A16G128, W4A16G32A
     Nvfp4G16 => (Nvfp4G16, "nvfp4_g16"),
 });
 
-/// Routed MoE expert quantization format across all engines (`W3A16G64`, `W4A16G128`, `W4A16G32Asym`, `Nvfp4G16`).
+/// Routed MoE expert quantization format across all engines (`W3A16G64`, `W4A16G128`, `W4A16G32Asym`, `Nvfp4G16`, `Mxfp4G32`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ExpertQuant {
     /// 3-bit asymmetric group-64 (`W3A16_G64`).
@@ -187,6 +188,8 @@ pub enum ExpertQuant {
     W4A16G32Asym,
     /// 4-bit E2M1 group-16 + FP8 E4M3FN scales + FP32 global scale (`NVFP4_G16`).
     Nvfp4G16,
+    /// 4-bit E2M1 group-32 + UE8M0 scales (`MXFP4_G32`).
+    Mxfp4G32,
 }
 
 impl ExpertQuant {
@@ -199,6 +202,7 @@ impl ExpertQuant {
             Self::W4A16G128 => W4A16G128Spec::qweight_u32_count(out_features, in_features),
             Self::W4A16G32Asym => W4A16G32AsymSpec::qweight_u32_count(out_features, in_features),
             Self::Nvfp4G16 => Nvfp4G16Spec::qweight_u32_count(out_features, in_features),
+            Self::Mxfp4G32 => Mxfp4G32Spec::qweight_u32_count(out_features, in_features),
         }
     }
 
@@ -218,13 +222,15 @@ impl ExpertQuant {
             Self::W4A16G128 => W4A16G128Spec::scale_f16_count(out_features, in_features) * 2,
             Self::W4A16G32Asym => W4A16G32AsymSpec::scale_min_bytes(out_features, in_features),
             Self::Nvfp4G16 => Nvfp4G16Spec::scale_u8_count(out_features, in_features),
+            Self::Mxfp4G32 => Mxfp4G32Spec::scale_u8_count(out_features, in_features),
         }
     }
 }
 
-impl_quant_conversions!(ExpertQuant, "MoE expert", "W3A16G64, W4A16G128, W4A16G32Asym, or Nvfp4G16", {
+impl_quant_conversions!(ExpertQuant, "MoE expert", "W3A16G64, W4A16G128, W4A16G32Asym, Nvfp4G16, or Mxfp4G32", {
     W3A16G64 => (W3A16G64, "w3a16_g64"),
     W4A16G128 => (W4A16G128, "w4a16_g128"),
     W4A16G32Asym => (W4A16G32Asym, "w4a16_g32_asym"),
     Nvfp4G16 => (Nvfp4G16, "nvfp4_g16"),
+    Mxfp4G32 => (Mxfp4G32, "mxfp4_g32"),
 });

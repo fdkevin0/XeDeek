@@ -5,25 +5,26 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use bytemuck::{cast_slice, cast_slice_mut};
-use xedeek_core::quant::mxfp4::Mxfp4G32Spec;
 use xedeek_core::ModelConfig;
-use xedeek_cpu_moe::{Mxfp4Relu2ExpertView, Mxfp4Relu2Group};
+use xedeek_cpu_moe::Mxfp4Relu2ExpertView;
 use xedeek_l0::event::ROUTE_SPIN_BUDGET_US;
 use xedeek_l0::{
     DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdArgs, GdnConv1dArgs, GdnKernels,
-    ImmediateList, KernelCatalog, LayerNormF16Args, MoeDownReduceArgs, MoeGroupBufs, MoeKernels,
-    MoeMxfp4DownAccumArgs, MoeMxfp4DownGroupedStage1Args, MoeMxfp4UpRelu2Args,
-    MoeMxfp4UpRelu2GroupedArgs, Mxfp4Kernels, NemoChonkGdpStepArgs, NemoChonkKernels,
+    ImmediateList, KernelCatalog, LayerNormF16Args, NemoChonkGdpStepArgs, NemoChonkKernels,
     NemoChonkRouterArgs, WideResReadRmsNormArgs, WideResWriteArgs,
 };
 
-use crate::causal_target::PrefixRestore;
-use crate::flash_next::moe_exec::{
-    partition_m1_routes, GroupedHotCsr, GroupedMoeRoutes, M1RouteSplit,
-};
+use crate::causal_target::{ExpertByteLens, ExpertQuant, PrefixRestore};
 use crate::models::causal::{rmsnorm_f16, run_prefill_chunks, update_l1_cached_tokens};
 use crate::models::loader::stage_embed_to_dev;
 use crate::models::nvme_cache::l1_lcp_prefix_len;
+use crate::moe::{
+    dispatch_grouped_moe_pair, dispatch_m1_moe_pair, eval_cold_experts_m1, partition_m1_routes,
+    stage_and_copy_expert_swap, ColdExpertSource, ColdMoeSpec, ExpertSwapBuffers,
+    ExpertSwapPayload, GroupedHotCsr, GroupedHotMeta, GroupedMoeDispatch, GroupedMoeIo,
+    GroupedMoeRoutes, HotExpertAddrs, HotExpertSlices, M1MoeDispatch, M1RouteSplit, MoeActivation,
+    PreparedColdPrefill,
+};
 use crate::EngineError;
 
 use super::state::{
@@ -316,31 +317,54 @@ pub(super) fn run_dsa_mixer(
     run_dsa_attention_and_out(catalog, list, dsa, ws, p, topk_ptr)
 }
 
-#[derive(Clone, Copy)]
-struct Mxfp4LayerStrides {
-    w1_qw_u32: usize,
-    w1_sc_u8: usize,
-    w2_qw_u32: usize,
-    w2_sc_u8: usize,
+struct ColdMxfp4Source<'a> {
+    cold: &'a ColdMxfp4Layer,
+    lens: ExpertByteLens,
 }
 
-impl Mxfp4LayerStrides {
-    const fn from_dims(latent: usize, inter: usize) -> Self {
+impl<'a> ColdMxfp4Source<'a> {
+    fn new(cold: &'a ColdMxfp4Layer, latent: usize, inter: usize) -> Self {
         Self {
-            w1_qw_u32: Mxfp4G32Spec::qweight_u32_count(inter, latent),
-            w1_sc_u8: Mxfp4G32Spec::scale_u8_count(inter, latent),
-            w2_qw_u32: Mxfp4G32Spec::qweight_u32_count(latent, inter),
-            w2_sc_u8: Mxfp4G32Spec::scale_u8_count(latent, inter),
+            cold,
+            lens: ExpertByteLens::compute_non_gated(
+                ExpertQuant::Mxfp4G32,
+                ExpertQuant::Mxfp4G32,
+                latent,
+                inter,
+            ),
         }
     }
 
-    fn expert_view<'a>(&self, cold: &'a ColdMxfp4Layer, eid: usize) -> Mxfp4Relu2ExpertView<'a> {
-        Mxfp4Relu2ExpertView {
-            w1_qw: &cold.w1_qw[eid * self.w1_qw_u32..(eid + 1) * self.w1_qw_u32],
-            w1_sc: &cold.w1_sc[eid * self.w1_sc_u8..(eid + 1) * self.w1_sc_u8],
-            w2_qw: &cold.w2_qw[eid * self.w2_qw_u32..(eid + 1) * self.w2_qw_u32],
-            w2_sc: &cold.w2_sc[eid * self.w2_sc_u8..(eid + 1) * self.w2_sc_u8],
-        }
+    fn raw_bytes(&self, eid: usize) -> [&'a [u8]; 4] {
+        let (w1_qw, w1_sc, w2_qw, w2_sc) = (
+            self.lens.gu_qw_u32(),
+            self.lens.gu_sc,
+            self.lens.dn_qw_u32(),
+            self.lens.dn_sc,
+        );
+        [
+            cast_slice(&self.cold.w1_qw[eid * w1_qw..(eid + 1) * w1_qw]),
+            &self.cold.w1_sc[eid * w1_sc..(eid + 1) * w1_sc],
+            cast_slice(&self.cold.w2_qw[eid * w2_qw..(eid + 1) * w2_qw]),
+            &self.cold.w2_sc[eid * w2_sc..(eid + 1) * w2_sc],
+        ]
+    }
+}
+
+impl<'a> ColdExpertSource<'a> for ColdMxfp4Source<'a> {
+    fn mxfp4_relu2_view(&self, eid: usize) -> Result<Mxfp4Relu2ExpertView<'a>, EngineError> {
+        let (w1_qw, w1_sc, w2_qw, w2_sc) = (
+            self.lens.gu_qw_u32(),
+            self.lens.gu_sc,
+            self.lens.dn_qw_u32(),
+            self.lens.dn_sc,
+        );
+        Ok(Mxfp4Relu2ExpertView {
+            w1_qw: &self.cold.w1_qw[eid * w1_qw..(eid + 1) * w1_qw],
+            w1_sc: &self.cold.w1_sc[eid * w1_sc..(eid + 1) * w1_sc],
+            w2_qw: &self.cold.w2_qw[eid * w2_qw..(eid + 1) * w2_qw],
+            w2_sc: &self.cold.w2_sc[eid * w2_sc..(eid + 1) * w2_sc],
+        })
     }
 }
 
@@ -621,69 +645,38 @@ impl NemoChonkTarget {
         };
         let inter = self.cfg.moe_intermediate_size as usize;
         let latent = self.cfg.nemochonk.moe_latent_dim as usize;
-        let s = Mxfp4LayerStrides::from_dims(latent, inter);
-        let eid = swap.promote_expert as usize;
-        let slot = swap.vram_slot as usize;
-
-        let cold = &self.cold_layers[moe_idx];
-        let b0: &[u8] = cast_slice(&cold.w1_qw[eid * s.w1_qw_u32..(eid + 1) * s.w1_qw_u32]);
-        let b1: &[u8] = &cold.w1_sc[eid * s.w1_sc_u8..(eid + 1) * s.w1_sc_u8];
-        let b2: &[u8] = cast_slice(&cold.w2_qw[eid * s.w2_qw_u32..(eid + 1) * s.w2_qw_u32]);
-        let b3: &[u8] = &cold.w2_sc[eid * s.w2_sc_u8..(eid + 1) * s.w2_sc_u8];
-
-        let dst = self.ws.h_promo_stage.as_bytes_mut();
-        let o0 = 0;
-        let o1 = o0 + b0.len();
-        let o2 = o1 + b1.len();
-        let o3 = o2 + b2.len();
-        dst[o0..o1].copy_from_slice(b0);
-        dst[o1..o2].copy_from_slice(b1);
-        dst[o2..o3].copy_from_slice(b2);
-        dst[o3..o3 + b3.len()].copy_from_slice(b3);
-
-        self.residency
-            .begin_swap(&swap)
-            .map_err(|e| EngineError::Runtime(format!("begin_swap failed: {e}")))?;
+        let prepared = self.residency.prepare_swap(&swap)?;
+        let source = ColdMxfp4Source::new(&self.cold_layers[moe_idx], latent, inter);
+        let raws = source.raw_bytes(swap.promote_expert as usize);
+        let hot = HotExpertSlices {
+            gu_qw: blk_moe.hot_w1_qw,
+            gu_sc: blk_moe.hot_w1_sc,
+            dn_qw: blk_moe.hot_w2_qw,
+            dn_sc: blk_moe.hot_w2_sc,
+            ..HotExpertSlices::default()
+        };
 
         let copy = self.runtime.copy()?;
         let hot_wait_arr = [&self.ws.ev_hot_moe];
         let first_wait: &[&xedeek_l0::Event] = if wait_hot_moe { &hot_wait_arr } else { &[] };
-        blk_moe.hot_w1_qw.offset_bytes(slot * b0.len()).copy_h2d(
-            &mut self.weight_arena,
-            copy,
-            &self.ws.h_promo_stage,
-            o0,
-            b0.len(),
-            None,
+        stage_and_copy_expert_swap(
+            &prepared,
+            &hot,
+            ExpertSwapPayload::Packed {
+                raws,
+                gu_gs: None,
+                dn_gs: None,
+            },
+            &mut ExpertSwapBuffers {
+                weight_arena: &mut self.weight_arena,
+                list: copy,
+                h_promo_stage: &mut self.ws.h_promo_stage,
+                slot_table: None,
+                ev_promo: &self.ws.ev_promo,
+            },
             first_wait,
         )?;
-        blk_moe.hot_w1_sc.offset_bytes(slot * b1.len()).copy_h2d(
-            &mut self.weight_arena,
-            copy,
-            &self.ws.h_promo_stage,
-            o1,
-            b1.len(),
-            None,
-            &[],
-        )?;
-        blk_moe.hot_w2_qw.offset_bytes(slot * b2.len()).copy_h2d(
-            &mut self.weight_arena,
-            copy,
-            &self.ws.h_promo_stage,
-            o2,
-            b2.len(),
-            None,
-            &[],
-        )?;
-        blk_moe.hot_w2_sc.offset_bytes(slot * b3.len()).copy_h2d(
-            &mut self.weight_arena,
-            copy,
-            &self.ws.h_promo_stage,
-            o3,
-            b3.len(),
-            Some(&self.ws.ev_promo),
-            &[],
-        )?;
+        prepared.begin();
         self.pending_promo = Some(swap);
         Ok(())
     }
@@ -792,6 +785,42 @@ impl NemoChonkTarget {
         Ok(())
     }
 
+    fn cold_moe_spec(&self) -> ColdMoeSpec {
+        ColdMoeSpec {
+            gu_quant: ExpertQuant::Mxfp4G32,
+            dn_quant: ExpertQuant::Mxfp4G32,
+            hidden: self.cfg.nemochonk.moe_latent_dim as usize,
+            inter: self.cfg.moe_intermediate_size as usize,
+            activation: MoeActivation::ClampedRelu2 {
+                clamp_scale: self.cfg.nemochonk.relu2_clamp_scale,
+            },
+        }
+    }
+
+    fn resolve_cold_layer<'a>(
+        cold_layers: &'a [ColdMxfp4Layer],
+        moe_layer_idx: Option<usize>,
+        cold_override: Option<&'a ColdMxfp4Layer>,
+    ) -> Result<&'a ColdMxfp4Layer, EngineError> {
+        match (cold_override, moe_layer_idx) {
+            (Some(c), _) => Ok(c),
+            (None, Some(idx)) => Ok(&cold_layers[idx]),
+            (None, None) => Err(EngineError::Runtime(
+                "MTP cold MXFP4 evaluation requires cold_override".into(),
+            )),
+        }
+    }
+
+    fn hot_moe_addrs(moe: &MoeWeights) -> HotExpertAddrs {
+        HotExpertAddrs {
+            gu_qw: moe.hot_w1_qw.addr,
+            gu_sc: moe.hot_w1_sc.addr,
+            dn_qw: moe.hot_w2_qw.addr,
+            dn_sc: moe.hot_w2_sc.addr,
+            ..Default::default()
+        }
+    }
+
     fn eval_cold_m1(
         &mut self,
         moe_layer_idx: Option<usize>,
@@ -799,43 +828,29 @@ impl NemoChonkTarget {
         cold_eids: &[usize],
         cold_wts: &[f32],
     ) -> Result<(), EngineError> {
-        let latent = self.cfg.nemochonk.moe_latent_dim as usize;
-        let inter = self.cfg.moe_intermediate_size as usize;
-        let clamp_scale = self.cfg.nemochonk.relu2_clamp_scale;
-        let strides = Mxfp4LayerStrides::from_dims(latent, inter);
-        let cold = match (cold_override, moe_layer_idx) {
-            (Some(c), _) => c,
-            (None, Some(idx)) => &self.cold_layers[idx],
-            (None, None) => {
-                return Err(EngineError::Runtime(
-                    "MTP cold MXFP4 evaluation requires cold_override".into(),
-                ));
-            }
-        };
-        let views: Vec<Mxfp4Relu2ExpertView<'_>> = cold_eids
-            .iter()
-            .map(|&eid| strides.expert_view(cold, eid))
-            .collect();
-        let x_f16: &[u16] = cast_slice(&self.ws.h_latent_in.as_bytes()[..latent * 2]);
-        let y_f16: &mut [u16] = cast_slice_mut(&mut self.ws.h_y_cpu.as_bytes_mut()[..latent * 2]);
-        self.cpu_engine
-            .eval_mxfp4_relu2_experts_f16(
-                x_f16,
-                &views,
-                cold_wts,
-                latent,
-                inter,
-                clamp_scale,
-                y_f16,
-            )
-            .map_err(|e| EngineError::Runtime(format!("CPU MXFP4 MoE failed: {e}")))?;
+        let spec = self.cold_moe_spec();
+        let source = ColdMxfp4Source::new(
+            Self::resolve_cold_layer(&self.cold_layers, moe_layer_idx, cold_override)?,
+            spec.hidden,
+            spec.inter,
+        );
+        let bytes = spec.hidden * 2;
+        eval_cold_experts_m1(
+            &self.cpu_engine,
+            &source,
+            spec,
+            cold_eids,
+            cold_wts,
+            cast_slice(&self.ws.h_latent_in.as_bytes()[..bytes]),
+            cast_slice_mut(&mut self.ws.h_y_cpu.as_bytes_mut()[..bytes]),
+        )?;
         let list = self.runtime.compute()?;
         self.ws.d_y_cpu.copy_h2d(
             &mut self.ws_arena,
             list,
             &self.ws.h_y_cpu,
             0,
-            latent * 2,
+            bytes,
             None,
             &[],
         )?;
@@ -848,19 +863,13 @@ impl NemoChonkTarget {
         split: &M1RouteSplit,
         signal_hot_for_eplb: bool,
     ) -> Result<(), EngineError> {
-        let hot_cnt = split.hot_count();
-        let has_cold = split.cold_count() > 0;
-        let latent = self.cfg.nemochonk.moe_latent_dim as usize;
-        let inter = self.cfg.moe_intermediate_size as usize;
-        let clamp_scale = self.cfg.nemochonk.relu2_clamp_scale;
-
+        let (hot_slots, hot_wts) = split.hot();
+        let (hot_cnt, has_cold) = (hot_slots.len(), !split.cold().0.is_empty());
         if signal_hot_for_eplb {
             self.ws.ev_hot_moe.reset()?;
         }
-        self.ws.h_hot_ids.as_bytes_mut()[..hot_cnt * 4]
-            .copy_from_slice(cast_slice(split.hot_slots()));
-        self.ws.h_hot_wts.as_bytes_mut()[..hot_cnt * 4]
-            .copy_from_slice(cast_slice(split.hot_wts()));
+        self.ws.h_hot_ids.as_bytes_mut()[..hot_cnt * 4].copy_from_slice(cast_slice(hot_slots));
+        self.ws.h_hot_wts.as_bytes_mut()[..hot_cnt * 4].copy_from_slice(cast_slice(hot_wts));
         let list = self.runtime.compute()?;
         self.ws.d_hot_ids.copy_h2d(
             &mut self.ws_arena,
@@ -880,40 +889,28 @@ impl NemoChonkTarget {
             None,
             &[],
         )?;
-        let mxfp4 = Mxfp4Kernels::new(&self.catalog);
-        mxfp4.moe_mxfp4_up_relu2(
-            list,
-            &MoeMxfp4UpRelu2Args {
-                x: self.ws.d_latent_in.addr,
-                experts_qw: moe.hot_w1_qw.addr,
-                experts_sc: moe.hot_w1_sc.addr,
-                active_expert_ids: self.ws.d_hot_ids.addr,
-                out_mid: self.ws.d_moe_mid.addr,
-                num_active: hot_cnt as i32,
-                inter: inter as i32,
-                hidden: latent as i32,
-                clamp_scale,
+        let d = M1MoeDispatch {
+            quants: (ExpertQuant::Mxfp4G32, ExpertQuant::Mxfp4G32),
+            activation: MoeActivation::ClampedRelu2 {
+                clamp_scale: self.cfg.nemochonk.relu2_clamp_scale,
             },
-            None,
-            &[],
-        )?;
-        mxfp4.moe_mxfp4_down_accum(
+            weights: Self::hot_moe_addrs(moe),
+            x: self.ws.d_latent_in.addr,
+            mid: self.ws.d_moe_mid.addr,
+            y: self.ws.d_latent_out.addr,
+            active_ids: self.ws.d_hot_ids.addr,
+            active_wts: self.ws.d_hot_wts.addr,
+            num_active: hot_cnt as i32,
+            hidden: self.cfg.nemochonk.moe_latent_dim as i32,
+            inter: self.cfg.moe_intermediate_size as i32,
+            residual_add: has_cold.then_some(self.ws.d_y_cpu.addr),
+            ..Default::default()
+        };
+        dispatch_m1_moe_pair(
+            &self.catalog,
             list,
-            &MoeMxfp4DownAccumArgs {
-                x_mid: self.ws.d_moe_mid.addr,
-                experts_qw: moe.hot_w2_qw.addr,
-                experts_sc: moe.hot_w2_sc.addr,
-                experts_bias: None,
-                active_expert_ids: self.ws.d_hot_ids.addr,
-                active_expert_weights: self.ws.d_hot_wts.addr,
-                y: self.ws.d_latent_out.addr,
-                num_active: hot_cnt as i32,
-                hidden: latent as i32,
-                inter: inter as i32,
-                residual_add: has_cold.then_some(self.ws.d_y_cpu.addr),
-            },
+            &d,
             signal_hot_for_eplb.then_some(&self.ws.ev_hot_moe),
-            &[],
         )?;
         Ok(())
     }
@@ -937,15 +934,13 @@ impl NemoChonkTarget {
             wts_all,
             false,
         )?;
-        if split.cold_count() > 0 {
-            self.eval_cold_m1(
-                moe.moe_layer_idx,
-                cold_override,
-                split.cold_eids(),
-                split.cold_wts(),
-            )?;
+        let (hot_slots, _) = split.hot();
+        let (cold_eids, cold_wts) = split.cold();
+        if !cold_eids.is_empty() {
+            self.eval_cold_m1(moe.moe_layer_idx, cold_override, cold_eids, cold_wts)?;
         }
-        let latent_src_addr = if split.hot_count() > 0 {
+        let has_hot = !hot_slots.is_empty();
+        let latent_src_addr = if has_hot {
             self.eval_hot_m1(moe, &split, signal_hot_for_eplb)?;
             self.ws.d_latent_out.addr
         } else {
@@ -953,10 +948,7 @@ impl NemoChonkTarget {
         };
         if has_hot_pool {
             if let Some(moe_idx) = moe.moe_layer_idx {
-                self.maybe_schedule_eplb_swap(
-                    moe_idx,
-                    signal_hot_for_eplb && split.hot_count() > 0,
-                )?;
+                self.maybe_schedule_eplb_swap(moe_idx, signal_hot_for_eplb && has_hot)?;
             }
         }
         Ok(latent_src_addr)
@@ -969,40 +961,35 @@ impl NemoChonkTarget {
         m: usize,
         cold_by_eid: &BTreeMap<usize, (Vec<usize>, Vec<f32>)>,
     ) -> Result<(), EngineError> {
-        let latent = self.cfg.nemochonk.moe_latent_dim as usize;
-        let inter = self.cfg.moe_intermediate_size as usize;
-        let clamp_scale = self.cfg.nemochonk.relu2_clamp_scale;
-        let strides = Mxfp4LayerStrides::from_dims(latent, inter);
-        let cold = match (cold_override, moe_layer_idx) {
-            (Some(c), _) => c,
-            (None, Some(idx)) => &self.cold_layers[idx],
-            (None, None) => {
-                return Err(EngineError::Runtime(
-                    "MTP cold MXFP4 evaluation requires cold_override".into(),
-                ));
-            }
-        };
-        let groups: Vec<Mxfp4Relu2Group<'_>> = cold_by_eid
-            .iter()
-            .map(|(&eid, (toks, wts))| Mxfp4Relu2Group {
-                expert: strides.expert_view(cold, eid),
-                token_indices: toks,
-                route_weights: wts,
-            })
-            .collect();
-        let x_f16: &[u16] = cast_slice(&self.ws.h_latent_in.as_bytes()[..m * latent * 2]);
-        let y_f16: &mut [u16] =
-            cast_slice_mut(&mut self.ws.h_y_cpu.as_bytes_mut()[..m * latent * 2]);
-        self.cpu_engine
-            .eval_mxfp4_relu2_grouped_f16(x_f16, m, &groups, latent, inter, clamp_scale, y_f16)
-            .map_err(|e| EngineError::Runtime(format!("CPU grouped MXFP4 MoE failed: {e}")))?;
+        let spec = self.cold_moe_spec();
+        let source = ColdMxfp4Source::new(
+            Self::resolve_cold_layer(&self.cold_layers, moe_layer_idx, cold_override)?,
+            spec.hidden,
+            spec.inter,
+        );
+        let bytes = m * spec.hidden * 2;
+        if let Some(prepared) = PreparedColdPrefill::build(
+            &source,
+            spec,
+            cold_by_eid
+                .iter()
+                .map(|(&eid, (toks, wts))| (eid, toks.as_slice(), wts.as_slice())),
+        )? {
+            prepared.eval(
+                &self.cpu_engine,
+                spec,
+                m,
+                cast_slice(&self.ws.h_latent_in.as_bytes()[..bytes]),
+                cast_slice_mut(&mut self.ws.h_y_cpu.as_bytes_mut()[..bytes]),
+            )?;
+        }
         let list = self.runtime.compute()?;
         self.ws.d_y_cpu.copy_h2d(
             &mut self.ws_arena,
             list,
             &self.ws.h_y_cpu,
             0,
-            m * latent * 2,
+            bytes,
             None,
             &[],
         )?;
@@ -1066,65 +1053,40 @@ impl NemoChonkTarget {
         let inter = self.cfg.moe_intermediate_size as i32;
         let top_k = self.cfg.num_experts_per_tok as i32;
         let clamp_scale = self.cfg.nemochonk.relu2_clamp_scale;
-        let num_groups = csr.slots.len() as i32;
-        let stride = m as i32;
         let list = self.runtime.compute()?;
-        let mxfp4 = Mxfp4Kernels::new(&self.catalog);
-        let groups = MoeGroupBufs {
+        let meta = GroupedHotMeta {
             slots: self.ws.d_grp_slots.addr,
-            tok_cnt: self.ws.d_grp_cnt.addr,
-            tok_ids: self.ws.d_grp_tok_ids.addr,
-            pair_ids: self.ws.d_grp_pair_ids.addr,
-            tok_wts: self.ws.d_grp_wts.addr,
+            cnt: self.ws.d_grp_cnt.addr,
+            tids: self.ws.d_grp_tok_ids.addr,
+            pids: self.ws.d_grp_pair_ids.addr,
+            wts: self.ws.d_grp_wts.addr,
+            hcnt: self.ws.d_tok_cnt.addr,
+            hpids: self.ws.d_tok_pair_ids.addr,
+            num_groups: csr.slots.len() as i32,
+            group_stride: m as i32,
+            tok_pair_stride: top_k,
         };
-        mxfp4.moe_mxfp4_up_relu2_grouped(
+        dispatch_grouped_moe_pair(
+            &self.catalog,
             list,
-            &MoeMxfp4UpRelu2GroupedArgs {
-                x: self.ws.d_latent_in.addr,
-                experts_qw: moe.hot_w1_qw.addr,
-                experts_sc: moe.hot_w1_sc.addr,
-                groups,
-                out_mid: self.ws.d_moe_mid.addr,
-                num_groups,
-                group_stride: stride,
-                inter,
-                hidden: latent,
-                clamp_scale,
-            },
-            None,
-            &[],
-        )?;
-        mxfp4.moe_mxfp4_down_grouped_stage1(
-            list,
-            &MoeMxfp4DownGroupedStage1Args {
-                x_mid: self.ws.d_moe_mid.addr,
-                experts_qw: moe.hot_w2_qw.addr,
-                experts_sc: moe.hot_w2_sc.addr,
-                experts_bias: None,
-                groups,
-                pair_out_half: self.ws.d_moe_pair_out.addr,
-                num_groups,
-                group_stride: stride,
+            &GroupedMoeDispatch {
+                quants: (ExpertQuant::Mxfp4G32, ExpertQuant::Mxfp4G32),
+                activation: MoeActivation::ClampedRelu2 { clamp_scale },
+                weights: Self::hot_moe_addrs(moe),
+                meta,
+                io: GroupedMoeIo {
+                    x: self.ws.d_latent_in.addr,
+                    mid: self.ws.d_moe_mid.addr,
+                    pair_out: self.ws.d_moe_pair_out.addr,
+                    y: self.ws.d_latent_out.addr,
+                    residual_add: has_cold.then_some(self.ws.d_y_cpu.addr),
+                },
+                m: m as i32,
                 hidden: latent,
                 inter,
+                ..Default::default()
             },
             signal_hot_for_eplb.then_some(&self.ws.ev_hot_moe),
-            &[],
-        )?;
-        MoeKernels::new(&self.catalog).moe_w4a16_down_reduce_stage2(
-            list,
-            &MoeDownReduceArgs {
-                pair_out_half: self.ws.d_moe_pair_out.addr,
-                tok_hot_cnt: self.ws.d_tok_cnt.addr,
-                tok_hot_pair_ids: self.ws.d_tok_pair_ids.addr,
-                y: self.ws.d_latent_out.addr,
-                m: m as i32,
-                top_k,
-                hidden: latent,
-                residual_add: has_cold.then_some(self.ws.d_y_cpu.addr),
-            },
-            None,
-            &[],
         )?;
         Ok(())
     }

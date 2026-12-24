@@ -7,7 +7,7 @@ use xedeek_l0::{DeviceArena, Event, EventPool, ImmediateList, L0Context, PinnedH
 
 use crate::causal_target::{split_expert_bank, ExpertByteLens};
 use crate::flash_next::model_types::{DevSlice, HostLayerColdExperts, LoadedModel, RoutedExperts};
-use crate::flash_next::moe_exec::{
+use crate::moe::{
     stage_and_copy_expert_swap, ExpertSwapBuffers, ExpertSwapPayload, HotExpertSlices,
     INDIRECT_SLOT,
 };
@@ -51,8 +51,14 @@ pub(super) fn map_cold_slots(
     for (eid, slot) in row.iter_mut().enumerate() {
         if *slot >= 0 {
             let i = *slot as usize;
+            let addrs = [
+                hot.gu_qw.addr,
+                hot.gu_sc.addr,
+                hot.dn_qw.addr,
+                hot.dn_sc.addr,
+            ];
             for (k, bytes) in sizes.into_iter().enumerate() {
-                planes[k * n + i] = hot.as_swap_array()[k].addr + (i * bytes) as u64;
+                planes[k * n + i] = addrs[k] + (i * bytes) as u64;
             }
         } else {
             let mut offset = (next - hot_slots) * lens.total_bytes();
@@ -198,8 +204,7 @@ pub(crate) fn execute_expert_swap(
             weight_arena: &mut model.weight_arena,
             list,
             h_promo_stage: &mut model.h_promo_stage,
-            h_slot_table: &mut model.h_slot_table,
-            d_slot_table: &mut model.d_slot_table,
+            slot_table: Some((&mut model.h_slot_table, &mut model.d_slot_table)),
             ev_promo: &model.ev_promo,
         },
         NO_WAIT,
@@ -251,7 +256,7 @@ pub(crate) fn apply_prompt_hot_fill(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flash_next::moe_packs::RoutedPack;
+    use crate::moe::RoutedPack;
     use crate::{
         forward_single_token, load_flash_next_model, prefill_tokens, reset_states,
         FlashNextLoadOptions, SingleTokenDecodeOpts,

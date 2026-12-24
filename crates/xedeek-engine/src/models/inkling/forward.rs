@@ -6,19 +6,19 @@ use xedeek_l0::{
     AttnPrepStoreQ8Args, ControllerV2Args, DepthNormArgs, DeviceArena, ImmediateList,
     InklingF16SoftcapArgmaxArgs, InklingMoeDownSconvResArgs, InklingMoeGateUpSwigluArgs,
     InklingMoeRouterTopkArgs, InklingOProjSconvResArgs, InklingQrgsKvW4a16Args,
-    InklingSconvResBatchedArgs, LoopKernels, MoeKernels, SwaAttnParams, INKLING_CROSS_PASS_RANK,
+    InklingSconvResBatchedArgs, LoopKernels, SwaAttnParams, INKLING_CROSS_PASS_RANK,
     INKLING_SCONV_RING_SLOTS,
 };
 
 use crate::causal_target::{DevSlice, ExpertQuant, MAX_VERIFY_M};
-use crate::flash_next::moe_packs::{
-    moe_meta_addrs, DEV_HOT_META_GROUP_CNT_OFF, DEV_HOT_META_GROUP_PAIRS_OFF,
-    DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF, DEV_HOT_META_GROUP_WTS_OFF,
-    DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF, MAX_ROUTED_EXPERTS_CAP,
-};
 use crate::flash_next::runtime_ops::pinned_addr;
-use crate::linear_dispatch::{dispatch_moe_dn_grouped, dispatch_moe_gu_grouped, WeightQuant};
+use crate::linear_dispatch::WeightQuant;
 use crate::models::causal::rmsnorm_f16;
+use crate::moe::{
+    build_batch_hot_meta_dev, build_prefill_hot_meta_dev, dispatch_grouped_moe_pair,
+    resident_prefill_max_groups, GroupedHotMeta, GroupedMoeDispatch, GroupedMoeIo, HotExpertAddrs,
+    MoeActivation, MoeMetaTarget,
+};
 use crate::EngineError;
 
 use super::state::{
@@ -45,19 +45,6 @@ struct VisitStepCtx {
     visit_idx: usize,
     m: usize,
     pos_start: usize,
-}
-
-#[derive(Clone, Copy)]
-struct BatchMoeMeta {
-    slots: u64,
-    cnt: u64,
-    tids: u64,
-    pids: u64,
-    wts: u64,
-    hcnt: u64,
-    hpids: u64,
-    num_groups: i32,
-    tok_pair_stride: i32,
 }
 
 impl InklingRunner {
@@ -1102,82 +1089,44 @@ impl InklingRunner {
         Ok(())
     }
 
-    fn build_visit_moe_batch_meta(&mut self, m: usize) -> Result<BatchMoeMeta, EngineError> {
-        let m_i32 = m as i32;
-        let num_experts = self.cfg.num_experts as i32;
-        let top_k = self.cfg.num_experts_per_tok as i32;
+    fn build_visit_moe_batch_meta(&mut self, m: usize) -> Result<GroupedHotMeta, EngineError> {
+        let num_experts = self.cfg.num_experts as usize;
+        let top_k = self.cfg.num_experts_per_tok as usize;
         let list = self.runtime.compute()?;
 
         if m <= MAX_VERIFY_M {
-            let dm = self.ws.d_dev_hot_batch_meta.addr;
-            MoeKernels::new(&self.catalog).moe_build_batch_hot_meta_dev(
+            return build_batch_hot_meta_dev(
+                &self.catalog,
                 list,
+                (
+                    self.ws.d_expert_ids.addr,
+                    self.ws.d_expert_weights.addr,
+                    None,
+                ),
+                self.ws.d_slot_table_id.addr,
+                self.ws.d_dev_hot_batch_meta.addr,
+                (m, top_k),
+            );
+        }
+
+        let max_groups =
+            resident_prefill_max_groups(m, top_k, num_experts).min(INKLING_MAX_MOE_GROUPS);
+        build_prefill_hot_meta_dev(
+            &self.catalog,
+            list,
+            (
                 self.ws.d_expert_ids.addr,
                 self.ws.d_expert_weights.addr,
                 None,
-                self.ws.d_slot_table_id.addr,
-                dm,
-                m_i32,
-                top_k,
-                None,
-                &[],
-            )?;
-            return Ok(BatchMoeMeta {
-                slots: dm + (DEV_HOT_META_GROUP_SLOTS_OFF as u64),
-                cnt: dm + (DEV_HOT_META_GROUP_CNT_OFF as u64),
-                tids: dm + (DEV_HOT_META_GROUP_TOKS_OFF as u64),
-                pids: dm + (DEV_HOT_META_GROUP_PAIRS_OFF as u64),
-                wts: dm + (DEV_HOT_META_GROUP_WTS_OFF as u64),
-                hcnt: dm + (DEV_HOT_META_TOK_CNT_OFF as u64),
-                hpids: dm + (DEV_HOT_META_TOK_PAIRS_OFF as u64),
-                num_groups: m_i32 * top_k,
-                tok_pair_stride: top_k,
-            });
-        }
-
-        let max_groups = (m * (top_k as usize))
-            .min((num_experts as usize) + (m * (top_k as usize)) / 8)
-            .min(INKLING_MAX_MOE_GROUPS);
-        let addrs = moe_meta_addrs(
-            self.ws.d_prefill_moe_meta.addr,
-            INKLING_MAX_MOE_GROUPS,
-            INKLING_BATCH_M,
-        );
-        MoeKernels::new(&self.catalog).moe_build_prefill_hot_meta_dev(
-            list,
-            &xedeek_l0::MoeBuildPrefillHotMetaArgs {
-                d_routed_ids: self.ws.d_expert_ids.addr,
-                d_routed_wts: self.ws.d_expert_weights.addr,
-                d_k_eff: None,
-                d_slot_table_layer: self.ws.d_slot_table_id.addr,
-                groups: xedeek_l0::MoeGroupBufs {
-                    slots: addrs.slots,
-                    tok_cnt: addrs.cnt,
-                    tok_ids: addrs.tids,
-                    pair_ids: addrs.pids,
-                    tok_wts: addrs.wts,
-                },
-                tok_hot_cnt: addrs.hcnt,
-                tok_hot_pair_ids: addrs.hpids,
-                m: m_i32,
-                num_experts,
-                top_k,
-                max_groups_bound: max_groups as i32,
+            ),
+            self.ws.d_slot_table_id.addr,
+            MoeMetaTarget::Flat {
+                base: self.ws.d_prefill_moe_meta.addr,
+                max_groups: INKLING_MAX_MOE_GROUPS,
+                max_m: INKLING_BATCH_M,
             },
-            None,
-            &[],
-        )?;
-        Ok(BatchMoeMeta {
-            slots: addrs.slots,
-            cnt: addrs.cnt,
-            tids: addrs.tids,
-            pids: addrs.pids,
-            wts: addrs.wts,
-            hcnt: addrs.hcnt,
-            hpids: addrs.hpids,
-            num_groups: max_groups as i32,
-            tok_pair_stride: MAX_ROUTED_EXPERTS_CAP as i32,
-        })
+            (m, num_experts, top_k, max_groups),
+        )
     }
 
     fn run_visit_moe_batched(&mut self, step: VisitStepCtx) -> Result<(), EngineError> {
@@ -1192,46 +1141,36 @@ impl InklingRunner {
         let dn_eq = ExpertQuant::from_tensor_dtype(lw.experts_dn_quant)?;
         let list = self.runtime.compute()?;
 
-        dispatch_moe_gu_grouped(
+        dispatch_grouped_moe_pair(
             &self.catalog,
             list,
-            gu_eq,
-            self.ws.d_norm.addr,
-            lw.experts_gate_up_w.addr,
-            lw.experts_gate_up_s.addr,
-            lw.experts_gu_gs.addr,
-            meta.slots,
-            meta.cnt,
-            meta.tids,
-            meta.pids,
-            self.ws.d_moe_mid.addr,
-            meta.num_groups,
-            moe_inter,
-            h_i32,
-            self.cfg.swiglu_gate_cap,
-            self.cfg.swiglu_up_cap,
-        )?;
-        dispatch_moe_dn_grouped(
-            &self.catalog,
-            list,
-            dn_eq,
-            self.ws.d_moe_mid.addr,
-            lw.experts_down_w.addr,
-            lw.experts_down_s.addr,
-            lw.experts_dn_gs.addr,
-            meta.slots,
-            meta.cnt,
-            meta.pids,
-            meta.wts,
-            meta.hcnt,
-            meta.hpids,
-            self.ws.d_moe_pair_out.addr,
-            self.ws.d_conv_out.addr,
-            m_i32,
-            meta.tok_pair_stride,
-            meta.num_groups,
-            h_i32,
-            moe_inter,
+            &GroupedMoeDispatch {
+                quants: (gu_eq, dn_eq),
+                activation: MoeActivation::SwiGlu {
+                    gate_cap: self.cfg.swiglu_gate_cap,
+                    up_cap: self.cfg.swiglu_up_cap,
+                },
+                weights: HotExpertAddrs {
+                    gu_qw: lw.experts_gate_up_w.addr,
+                    gu_sc: lw.experts_gate_up_s.addr,
+                    gu_gs: lw.experts_gu_gs.addr,
+                    dn_qw: lw.experts_down_w.addr,
+                    dn_sc: lw.experts_down_s.addr,
+                    dn_gs: lw.experts_dn_gs.addr,
+                },
+                meta,
+                io: GroupedMoeIo {
+                    x: self.ws.d_norm.addr,
+                    mid: self.ws.d_moe_mid.addr,
+                    pair_out: self.ws.d_moe_pair_out.addr,
+                    y: self.ws.d_conv_out.addr,
+                    ..Default::default()
+                },
+                m: m_i32,
+                hidden: h_i32,
+                inter: moe_inter,
+                ..Default::default()
+            },
             None,
         )?;
         LoopKernels::new(&self.catalog).inkling_sconv_res_batched(

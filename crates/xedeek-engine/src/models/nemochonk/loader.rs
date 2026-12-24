@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use bytemuck::cast_slice;
-use xedeek_core::quant::mxfp4::Mxfp4G32Spec;
 use xedeek_core::{
     ModelConfig, ModelFamily, NemoChonkBlock, NemoChonkFfnKind, NemoChonkMixerKind, TensorDType,
 };
@@ -21,7 +20,7 @@ use xedeek_l0::{
 };
 
 use crate::arena_upload::{run_two_pass, WeightPass};
-use crate::causal_target::DevSlice;
+use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant};
 use crate::flash_next::prep::budget::compute_auto_vram_cap_bytes;
 use crate::flash_next::verify::mtp_k::MtpAdaptiveKController;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
@@ -380,15 +379,18 @@ fn upload_moe_hot_and_cold(
     seed: (Vec<u8>, Option<Vec<f32>>),
     store: MoeExpertStore<'_>,
 ) -> Result<HotExpertSlices4, EngineError> {
-    let w1_qw_u32 = Mxfp4G32Spec::qweight_u32_count(dims.moe_inter, dims.latent);
-    let w1_sc_u8 = Mxfp4G32Spec::scale_u8_count(dims.moe_inter, dims.latent);
-    let w2_qw_u32 = Mxfp4G32Spec::qweight_u32_count(dims.latent, dims.moe_inter);
-    let w2_sc_u8 = Mxfp4G32Spec::scale_u8_count(dims.latent, dims.moe_inter);
-
-    let a_w1_qw = p.step_alloc(target.hot_cap * w1_qw_u32 * 4)?;
-    let a_w1_sc = p.step_alloc(target.hot_cap * w1_sc_u8)?;
-    let a_w2_qw = p.step_alloc(target.hot_cap * w2_qw_u32 * 4)?;
-    let a_w2_sc = p.step_alloc(target.hot_cap * w2_sc_u8)?;
+    let lens = ExpertByteLens::compute_non_gated(
+        ExpertQuant::Mxfp4G32,
+        ExpertQuant::Mxfp4G32,
+        dims.latent,
+        dims.moe_inter,
+    );
+    let (w1_qw_u32, w1_sc_u8, w2_qw_u32, w2_sc_u8) =
+        (lens.gu_qw_u32(), lens.gu_sc, lens.dn_qw_u32(), lens.dn_sc);
+    let a_w1_qw = p.step_alloc(target.hot_cap * lens.gu_qw)?;
+    let a_w1_sc = p.step_alloc(target.hot_cap * lens.gu_sc)?;
+    let a_w2_qw = p.step_alloc(target.hot_cap * lens.dn_qw)?;
+    let a_w2_sc = p.step_alloc(target.hot_cap * lens.dn_sc)?;
 
     if !p.is_upload() {
         return Ok(HotExpertSlices4::null());
@@ -699,12 +701,14 @@ impl NemoChonkDims {
     }
 
     #[inline]
-    const fn one_expert_bytes(&self) -> usize {
-        let w1_qw_b = Mxfp4G32Spec::qweight_u32_count(self.moe_inter, self.latent) * 4;
-        let w1_sc_b = Mxfp4G32Spec::scale_u8_count(self.moe_inter, self.latent);
-        let w2_qw_b = Mxfp4G32Spec::qweight_u32_count(self.latent, self.moe_inter) * 4;
-        let w2_sc_b = Mxfp4G32Spec::scale_u8_count(self.latent, self.moe_inter);
-        w1_qw_b + w1_sc_b + w2_qw_b + w2_sc_b
+    fn one_expert_bytes(&self) -> usize {
+        ExpertByteLens::compute_non_gated(
+            ExpertQuant::Mxfp4G32,
+            ExpertQuant::Mxfp4G32,
+            self.latent,
+            self.moe_inter,
+        )
+        .total_bytes()
     }
 }
 

@@ -5,7 +5,6 @@ use std::path::Path;
 use std::time::Instant;
 
 use bytemuck::cast_slice;
-use xedeek_core::quant::mxfp4::Mxfp4G32Spec;
 use xedeek_core::rope::build_rope_cos_sin_f16_with_freqs;
 use xedeek_core::{ModelConfig, ModelFamily, TensorDType};
 use xedeek_hf::{inspect_model_path, CheckpointSource};
@@ -14,11 +13,10 @@ use xedeek_l0::{
 };
 
 use crate::arena_upload::{run_two_pass, WeightPass};
-use crate::causal_target::{upload_buf, DevSlice};
-use crate::flash_next::moe_packs::{MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE};
-use crate::flash_next::prefill::moe::resident_prefill_max_groups;
+use crate::causal_target::{upload_buf, DevSlice, ExpertByteLens, ExpertQuant};
 use crate::linear_dispatch::WeightQuant;
 use crate::lm_head::LmHeadDevice;
+use crate::moe::{resident_prefill_max_groups, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE};
 use crate::workspace_layout::{define_arena_workspace, ArenaLayout, ArenaPlanner};
 use crate::EngineError;
 
@@ -109,6 +107,8 @@ impl GptOssLoadDims {
         let swa_pages = (swa_window + prefill_chunk_m.max(512))
             .div_ceil(GPT_OSS_KV_PAGE_TOKENS)
             .max(1);
+        let lens =
+            ExpertByteLens::compute(ExpertQuant::Mxfp4G32, ExpertQuant::Mxfp4G32, hidden, inter);
         Self {
             n_layers: cfg.num_hidden_layers as usize,
             hidden,
@@ -126,11 +126,11 @@ impl GptOssLoadDims {
             swa_window,
             swa_pages,
             swa_ring_cap: (swa_pages * GPT_OSS_KV_PAGE_TOKENS) as i32,
-            gu_qw_bytes: num_experts * Mxfp4G32Spec::qweight_u32_count(2 * inter, hidden) * 4,
-            gu_sc_bytes: num_experts * Mxfp4G32Spec::scale_u8_count(2 * inter, hidden),
+            gu_qw_bytes: num_experts * lens.gu_qw,
+            gu_sc_bytes: num_experts * lens.gu_sc,
             gu_bias_bytes: num_experts * (2 * inter) * 2,
-            dn_qw_bytes: num_experts * Mxfp4G32Spec::qweight_u32_count(hidden, inter) * 4,
-            dn_sc_bytes: num_experts * Mxfp4G32Spec::scale_u8_count(hidden, inter),
+            dn_qw_bytes: num_experts * lens.dn_qw,
+            dn_sc_bytes: num_experts * lens.dn_sc,
             dn_bias_bytes: num_experts * hidden * 2,
         }
     }

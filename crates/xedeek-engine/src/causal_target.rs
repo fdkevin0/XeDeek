@@ -1148,6 +1148,22 @@ impl ExpertByteLens {
         }
     }
 
+    /// Computes per-expert packed byte lengths `(w1_qw, w1_sc, w2_qw, w2_sc)` for non-gated MoE (`[inter, hidden]`).
+    #[must_use]
+    pub(crate) fn compute_non_gated(
+        up_quant: ExpertQuant,
+        dn_quant: ExpertQuant,
+        hidden: usize,
+        inter: usize,
+    ) -> Self {
+        Self {
+            gu_qw: up_quant.qweight_u32_count(inter, hidden) * 4,
+            gu_sc: up_quant.scale_bytes(inter, hidden),
+            dn_qw: dn_quant.qweight_u32_count(hidden, inter) * 4,
+            dn_sc: dn_quant.scale_bytes(hidden, inter),
+        }
+    }
+
     #[must_use]
     pub(crate) const fn total_bytes(self) -> usize {
         self.gu_qw + self.gu_sc + self.dn_qw + self.dn_sc
@@ -1264,7 +1280,7 @@ pub fn capture_aux_slice<S: ComputeSink + ?Sized>(
 }
 
 /// Returns the matching `xedeek-cpu-moe` [`MoeWeightFormat`] for `W3A16G64`/`W4A16G128`/`W4A16G32Asym`
-/// (`None` for `Nvfp4G16`, which uses the native NVFP4 CPU fallback).
+/// (`None` for `Nvfp4G16`/`Mxfp4G32`, which use dedicated FP4 CPU backends).
 #[inline]
 #[must_use]
 pub(crate) const fn expert_quant_cpu_moe_fmt(quant: ExpertQuant) -> Option<MoeWeightFormat> {
@@ -1272,7 +1288,18 @@ pub(crate) const fn expert_quant_cpu_moe_fmt(quant: ExpertQuant) -> Option<MoeWe
         ExpertQuant::W3A16G64 => Some(MoeWeightFormat::W3A16G64),
         ExpertQuant::W4A16G128 => Some(MoeWeightFormat::W4A16G128),
         ExpertQuant::W4A16G32Asym => Some(MoeWeightFormat::W4A16G32Asym),
-        ExpertQuant::Nvfp4G16 => None,
+        ExpertQuant::Nvfp4G16 | ExpertQuant::Mxfp4G32 => None,
+    }
+}
+
+/// Converts a `xedeek-cpu-moe` [`MoeWeightFormat`] back to [`ExpertQuant`].
+#[inline]
+#[must_use]
+pub(crate) const fn cpu_moe_fmt_to_expert_quant(fmt: MoeWeightFormat) -> ExpertQuant {
+    match fmt {
+        MoeWeightFormat::W3A16G64 => ExpertQuant::W3A16G64,
+        MoeWeightFormat::W4A16G128 => ExpertQuant::W4A16G128,
+        MoeWeightFormat::W4A16G32Asym => ExpertQuant::W4A16G32Asym,
     }
 }
 
@@ -1557,6 +1584,12 @@ mod nvfp4_meta_tests {
             Some(MoeWeightFormat::W4A16G128)
         );
         assert_eq!(expert_quant_cpu_moe_fmt(ExpertQuant::Nvfp4G16), None);
+        assert_eq!(expert_quant_cpu_moe_fmt(ExpertQuant::Mxfp4G32), None);
+        assert_eq!(
+            ExpertQuant::from_tensor_dtype(TensorDType::Mxfp4G32).unwrap(),
+            ExpertQuant::Mxfp4G32
+        );
+        assert_eq!(ExpertQuant::Mxfp4G32.label(), "mxfp4_g32");
 
         let (n, k) = (256usize, 1024usize);
         assert_eq!(

@@ -1,7 +1,6 @@
 //! Single-token (`M=1`) MoE routing, hot/cold hybrid execution, and EPLB swap helpers.
 
 use crate::policy::{ExpertResidencyTracker, SwapDecision};
-use xedeek_l0::MoeKernels;
 
 use crate::causal_target::ExpertQuant;
 use crate::flash_next::kernels::{
@@ -17,19 +16,13 @@ use crate::flash_next::model_types::{
     HostColdLayerSource, LayerDeviceWeights, LoadedModel, MoeLayerMode, SharedExpertWeights,
     WorkspaceSlices,
 };
-use crate::flash_next::moe_exec::{
-    eval_cold_experts_batch, eval_cold_experts_m1, partition_m1_routes, push_batch_row_routes,
-    ColdBatchRoutes, HotExpertBitset,
-};
-use crate::flash_next::moe_packs::{
-    RoutedPack, VerifyRouteEntry, BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF,
-    DEV_HOT_META_GROUP_CNT_OFF, DEV_HOT_META_GROUP_PAIRS_OFF, DEV_HOT_META_GROUP_SLOTS_OFF,
-    DEV_HOT_META_GROUP_TOKS_OFF, DEV_HOT_META_GROUP_WTS_OFF, DEV_HOT_META_TOK_CNT_OFF,
-    DEV_HOT_META_TOK_PAIRS_OFF, MAX_ROUTED_EXPERTS_CAP, SIZEOF_BATCH_ROUTED_PACK,
-};
-use crate::linear_dispatch::{
-    dispatch_moe_dn_grouped, dispatch_moe_dn_m1, dispatch_moe_gu_grouped, dispatch_moe_gu_m1,
-    dispatch_shared_gu_silu, WeightQuant,
+use crate::linear_dispatch::{dispatch_shared_gu_silu, WeightQuant};
+use crate::moe::{
+    build_batch_hot_meta_dev, dispatch_moe_dn_grouped, dispatch_moe_dn_m1, dispatch_moe_gu_grouped,
+    dispatch_moe_gu_m1, eval_cold_experts_batch, eval_cold_experts_m1, partition_m1_routes,
+    ColdBatchRoutes, GroupedHotMeta, GroupedMoeDispatch, GroupedMoeIo, M1MoeDispatch,
+    MoeActivation, RoutedPack, VerifyRouteEntry, BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF,
+    MAX_ROUTED_EXPERTS_CAP, SIZEOF_BATCH_ROUTED_PACK,
 };
 use crate::EngineError;
 
@@ -145,56 +138,39 @@ pub(crate) fn launch_shared_expert(
     Ok(())
 }
 
+fn m1_moe_dispatch(model: &LoadedModel, layer: usize) -> M1MoeDispatch {
+    let (cfg, ws) = (&model.config, model.ws);
+    M1MoeDispatch {
+        quants: (model.gu_quant, model.dn_quant),
+        activation: MoeActivation::SwiGlu {
+            gate_cap: cfg.swiglu_gate_cap,
+            up_cap: cfg.swiglu_up_cap,
+        },
+        weights: model.layers[layer].hot_experts.addrs(),
+        x: ws.norm.addr,
+        mid: ws.moe_mid.addr,
+        y: ws.moe_out.addr,
+        active_ids: ws.hot_pack.addr,
+        active_wts: ws.hot_pack.offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4).addr,
+        num_active: cfg.num_experts_per_tok as i32,
+        hidden: cfg.hidden_size as i32,
+        inter: cfg.moe_intermediate_size as i32,
+        ..Default::default()
+    }
+}
+
 fn dispatch_moe_m1_gu(model: &mut LoadedModel, layer: usize) -> Result<(), EngineError> {
-    let hot = model.layers[layer].hot_experts;
+    let d = m1_moe_dispatch(model, layer);
     let list = model.runtime.compute()?;
     list.set_profile_tag(OP_TAG_MOE_W3_GU);
-    dispatch_moe_gu_m1(
-        &model.catalog,
-        list,
-        model.gu_quant,
-        model.ws.norm.addr,
-        hot.gu_qw.addr,
-        hot.gu_sc.addr,
-        hot.gu_gs.addr,
-        model.ws.hot_pack.addr,
-        model.ws.moe_mid.addr,
-        model.config.num_experts_per_tok as i32,
-        model.config.moe_intermediate_size as i32,
-        model.config.hidden_size as i32,
-        model.config.swiglu_gate_cap,
-        model.config.swiglu_up_cap,
-    )?;
-    Ok(())
+    Ok(dispatch_moe_gu_m1(&model.catalog, list, &d)?)
 }
 
 fn dispatch_moe_m1_dn(model: &mut LoadedModel, layer: usize) -> Result<(), EngineError> {
-    let hot = model.layers[layer].hot_experts;
-    let hp_wts = model
-        .ws
-        .hot_pack
-        .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4)
-        .addr;
+    let d = m1_moe_dispatch(model, layer);
     let list = model.runtime.compute()?;
     list.set_profile_tag(OP_TAG_MOE_W4_DN);
-    dispatch_moe_dn_m1(
-        &model.catalog,
-        list,
-        model.dn_quant,
-        model.ws.moe_mid.addr,
-        hot.dn_qw.addr,
-        hot.dn_sc.addr,
-        hot.dn_gs.addr,
-        model.ws.hot_pack.addr,
-        hp_wts,
-        model.ws.moe_out.addr,
-        model.config.num_experts_per_tok as i32,
-        model.config.hidden_size as i32,
-        model.config.moe_intermediate_size as i32,
-        None,
-        0,
-    )?;
-    Ok(())
+    Ok(dispatch_moe_dn_m1(&model.catalog, list, &d, None)?)
 }
 
 fn dispatch_moe_m1_dn_hc_inject(
@@ -509,21 +485,17 @@ fn run_moe_m1_hybrid(
         &rp.wts[..k_eff],
         true,
     )?;
+    let (hot_slots, _) = split.hot();
+    let (cold_eids, cold_wts) = split.cold();
     model.step_tracker.record_moe_step(
         !is_prefill,
         is_verify,
-        split.hot_count() as u64,
-        split.cold_eids().len() as u64,
-        split.cold_eids().len() as u64,
+        hot_slots.len() as u64,
+        cold_eids.len() as u64,
+        cold_eids.len() as u64,
         model.step_bytes.expert_bytes,
     );
-    let has_cold = eval_and_upload_cold_m1(
-        model,
-        layer,
-        split.cold_eids(),
-        split.cold_wts(),
-        is_prefill,
-    )?;
+    let has_cold = eval_and_upload_cold_m1(model, layer, cold_eids, cold_wts, is_prefill)?;
 
     if fuse_hc_inject {
         if has_cold {
@@ -706,7 +678,6 @@ fn launch_moe_grouped_dn_hc_inject(
         model.config.moe_intermediate_size as i32,
     );
     let top_k = model.config.num_experts_per_tok as usize;
-    let n_grp = (m * top_k) as i32;
     let mlp_dhc_active = dl.mlp_hc.is_dhc_active();
     let (mlp_post, sh_post, has_shared, has_sh_gate) = mlp_post_addrs(dl, &model.ws);
     let mlp_post_stride = dl.mlp_hc.post_stride();
@@ -716,6 +687,7 @@ fn launch_moe_grouped_dn_hc_inject(
         .flatten()
         .map(|sh| (model.ws.shared_mid.addr, sh.dn.w.addr, sh.dn.s.addr));
     let sh_out = (has_shared && !fuse_shared_dn).then_some(model.ws.shared_out.addr);
+    let meta = GroupedHotMeta::from_batch_meta_addr(dm, m, top_k);
     let list = model.runtime.compute()?;
     moe_w4a16_down_grouped_accum_hc_inject(
         &model.catalog,
@@ -723,13 +695,13 @@ fn launch_moe_grouped_dn_hc_inject(
         model.ws.moe_mid.addr,
         hot.dn_qw.addr,
         hot.dn_sc.addr,
-        dm + DEV_HOT_META_GROUP_SLOTS_OFF as u64,
-        dm + DEV_HOT_META_GROUP_CNT_OFF as u64,
-        dm + DEV_HOT_META_GROUP_TOKS_OFF as u64,
-        dm + DEV_HOT_META_GROUP_PAIRS_OFF as u64,
-        dm + DEV_HOT_META_GROUP_WTS_OFF as u64,
-        dm + DEV_HOT_META_TOK_CNT_OFF as u64,
-        dm + DEV_HOT_META_TOK_PAIRS_OFF as u64,
+        meta.slots,
+        meta.cnt,
+        meta.tids,
+        meta.pids,
+        meta.wts,
+        meta.hcnt,
+        meta.hpids,
         model.ws.moe_pair_out.addr,
         model.ws.x_hc.addr,
         mlp_post,
@@ -739,8 +711,8 @@ fn launch_moe_grouped_dn_hc_inject(
         sh_post_stride,
         sh_dn,
         m as i32,
-        top_k as i32,
-        n_grp,
+        meta.tok_pair_stride,
+        meta.num_groups,
         hidden,
         inter,
     )?;
@@ -777,71 +749,47 @@ pub(crate) fn launch_moe_grouped_hot(
         pack_addr + BATCH_ROUTED_KEFF_OFF as u64,
     );
     let d_slot_row = model.d_slot_table.device_addr() + ((layer * num_e * 2) as u64);
-    let n_grp = (m * top_k) as i32;
     let list = model.runtime.compute()?;
-    if !meta_ready {
+    let meta = if meta_ready {
+        GroupedHotMeta::from_batch_meta_addr(dm, m, top_k)
+    } else {
         list.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
-        MoeKernels::new(&model.catalog).moe_build_batch_hot_meta_dev(
+        build_batch_hot_meta_dev(
+            &model.catalog,
             list,
-            pack_addr,
-            wts_addr,
-            Some(keff_addr),
+            (pack_addr, wts_addr, Some(keff_addr)),
             d_slot_row,
             dm,
-            m as i32,
-            top_k as i32,
-            None,
-            &[],
-        )?;
-    }
-    list.set_profile_tag(OP_TAG_MOE_W3_GU);
-    dispatch_moe_gu_grouped(
-        &model.catalog,
-        list,
-        model.gu_quant,
-        model.ws.norm.addr,
-        hot.gu_qw.addr,
-        hot.gu_sc.addr,
-        hot.gu_gs.addr,
-        dm + DEV_HOT_META_GROUP_SLOTS_OFF as u64,
-        dm + DEV_HOT_META_GROUP_CNT_OFF as u64,
-        dm + DEV_HOT_META_GROUP_TOKS_OFF as u64,
-        dm + DEV_HOT_META_GROUP_PAIRS_OFF as u64,
-        model.ws.moe_mid.addr,
-        n_grp,
-        inter,
+            (m, top_k),
+        )?
+    };
+    let d = GroupedMoeDispatch {
+        quants: (model.gu_quant, model.dn_quant),
+        activation: MoeActivation::SwiGlu {
+            gate_cap: model.config.swiglu_gate_cap,
+            up_cap: model.config.swiglu_up_cap,
+        },
+        weights: hot.addrs(),
+        meta,
+        io: GroupedMoeIo {
+            x: model.ws.norm.addr,
+            mid: model.ws.moe_mid.addr,
+            pair_out: model.ws.moe_pair_out.addr,
+            y: model.ws.moe_out.addr,
+            ..Default::default()
+        },
+        m: m as i32,
         hidden,
-        model.config.swiglu_gate_cap,
-        model.config.swiglu_up_cap,
-    )?;
+        inter,
+        ..Default::default()
+    };
+    list.set_profile_tag(OP_TAG_MOE_W3_GU);
+    dispatch_moe_gu_grouped(&model.catalog, list, &d)?;
     list.set_profile_tag(OP_TAG_MOE_W4_DN);
     if fuse_hc_inject {
         return launch_moe_grouped_dn_hc_inject(model, layer, m, dm, fuse_shared_dn);
     }
-    dispatch_moe_dn_grouped(
-        &model.catalog,
-        list,
-        model.dn_quant,
-        model.ws.moe_mid.addr,
-        hot.dn_qw.addr,
-        hot.dn_sc.addr,
-        hot.dn_gs.addr,
-        dm + DEV_HOT_META_GROUP_SLOTS_OFF as u64,
-        dm + DEV_HOT_META_GROUP_CNT_OFF as u64,
-        dm + DEV_HOT_META_GROUP_PAIRS_OFF as u64,
-        dm + DEV_HOT_META_GROUP_WTS_OFF as u64,
-        dm + DEV_HOT_META_TOK_CNT_OFF as u64,
-        dm + DEV_HOT_META_TOK_PAIRS_OFF as u64,
-        model.ws.moe_pair_out.addr,
-        model.ws.moe_out.addr,
-        m as i32,
-        top_k as i32,
-        n_grp,
-        hidden,
-        inter,
-        None,
-    )?;
-    Ok(())
+    Ok(dispatch_moe_dn_grouped(&model.catalog, list, &d, None)?)
 }
 
 /// Collects ordered cold routes and returns the number of distinct hot experts.
@@ -865,25 +813,22 @@ where
         bytemuck::cast_slice(&pack_bytes[BATCH_ROUTED_WTS_OFF..BATCH_ROUTED_KEFF_OFF]);
     let keff_all: &[i32] =
         bytemuck::cast_slice(&pack_bytes[BATCH_ROUTED_KEFF_OFF..SIZEOF_BATCH_ROUTED_PACK]);
-    let mut hot_seen = HotExpertBitset::new(num_e);
     for (t, &keff_raw) in keff_all.iter().enumerate().take(m) {
         let k_eff = (keff_raw.max(0) as usize)
             .min(top_k)
             .min(MAX_ROUTED_EXPERTS_CAP);
         let row = t * top_k;
         on_row(t, &ids_all[row..row + k_eff], &mut model.residency)?;
-        push_batch_row_routes(
+        cold.push_row(
             &model.residency,
             layer,
             num_e,
             t,
             &ids_all[row..row + k_eff],
             &wts_all[row..row + k_eff],
-            cold,
-            Some(&mut hot_seen),
         )?;
     }
-    Ok(hot_seen.unique())
+    Ok(cold.stats().0)
 }
 
 /// Evaluates batched cold experts on CPU `SpinPool`, records metrics, and uploads H2D (or zero-fills `moe_out`).
@@ -899,7 +844,7 @@ pub(crate) fn eval_and_upload_cold_moe_batch(
     let hidden = model.config.hidden_size as usize;
     let cpu = model.expert_banks[layer]
         .host()
-        .filter(|_| !cold.is_empty());
+        .filter(|_| cold.stats().2 > 0);
     if let Some(host) = cpu {
         let t_cold = std::time::Instant::now();
         let spec = model.cold_moe_spec();

@@ -1,11 +1,15 @@
 //! GPU forward pass (decode `M=1` and chunked prefill `M<=256`) for `GptOssTarget` (`MXFP4_G32`).
 
-use xedeek_l0::{Gqa64SinkKernels, MoeKernels, Mxfp4Kernels, W4a16Kernels};
+use xedeek_l0::{Gqa64SinkKernels, Mxfp4Kernels, W4a16Kernels};
 
-use crate::flash_next::moe_packs::{MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE};
-use crate::flash_next::prefill::moe::resident_prefill_max_groups;
+use crate::causal_target::ExpertQuant;
 use crate::models::causal::{rmsnorm_f16, run_prefill_chunks, update_l1_cached_tokens};
 use crate::models::loader::stage_embed_to_dev;
+use crate::moe::{
+    build_prefill_hot_meta_dev, dispatch_grouped_moe_pair, dispatch_m1_moe_pair,
+    resident_prefill_max_groups, GroupedMoeDispatch, GroupedMoeIo, HotExpertAddrs, HotExpertBiases,
+    M1MoeDispatch, MoeActivation, MoeMetaAddrs, MoeMetaTarget,
+};
 use crate::EngineError;
 
 use super::state::{GptOssTarget, GPT_OSS_SWIGLU_ALPHA};
@@ -226,176 +230,126 @@ impl GptOssTarget {
         Ok(())
     }
 
-    fn dispatch_layer_moe(&mut self, layer_idx: usize, m: usize) -> Result<(), EngineError> {
+    fn dispatch_layer_moe_router(&mut self, layer_idx: usize, m: usize) -> Result<(), EngineError> {
         let lw = self.layers[layer_idx];
-        let hidden = self.cfg.hidden_size as usize;
-        let inter = self.cfg.moe_intermediate_size as usize;
-        let num_experts = self.cfg.num_experts as usize;
-        let top_k = self.cfg.num_experts_per_tok as usize;
-        let m_i32 = m as i32;
-        {
-            let mxfp4 = Mxfp4Kernels::new(&self.catalog);
-            let list = self.runtime.compute()?;
-            rmsnorm_f16(
-                &self.catalog,
-                list,
-                self.ws.d_residual.addr,
-                lw.post_ln.addr,
-                self.ws.d_norm.addr,
-                m_i32,
-                hidden as i32,
-                self.cfg.rms_norm_eps,
-            )?;
-            mxfp4.gpt_oss_router_topk(
-                list,
-                &xedeek_l0::GptOssRouterArgs {
-                    x: self.ws.d_norm.addr,
-                    router_w: lw.router_w.addr,
-                    router_bias: lw.router_bias.opt_addr(),
-                    out_ids: self.ws.d_router_ids.addr,
-                    out_wts: self.ws.d_router_wts.addr,
-                    num_experts: num_experts as i32,
-                    hidden: hidden as i32,
-                    top_k: top_k as i32,
-                    m: m_i32,
-                },
-                None,
-                &[],
-            )?;
-            if m == 1 {
-                mxfp4.moe_mxfp4_gate_up_swiglu(
-                    list,
-                    &xedeek_l0::MoeMxfp4GateUpArgs {
-                        x: self.ws.d_norm.addr,
-                        experts_qw: lw.experts_gu_qw.addr,
-                        experts_sc: lw.experts_gu_sc.addr,
-                        experts_bias: lw.experts_gu_bias.opt_addr(),
-                        active_expert_ids: self.ws.d_router_ids.addr,
-                        out_mid: self.ws.d_moe_mid.addr,
-                        num_active: top_k as i32,
-                        inter: inter as i32,
-                        hidden: hidden as i32,
-                        alpha: GPT_OSS_SWIGLU_ALPHA,
-                        limit: self.cfg.swiglu_limit,
-                    },
-                    None,
-                    &[],
-                )?;
-                mxfp4.moe_mxfp4_down_accum(
-                    list,
-                    &xedeek_l0::MoeMxfp4DownAccumArgs {
-                        x_mid: self.ws.d_moe_mid.addr,
-                        experts_qw: lw.experts_dn_qw.addr,
-                        experts_sc: lw.experts_dn_sc.addr,
-                        experts_bias: lw.experts_dn_bias.opt_addr(),
-                        active_expert_ids: self.ws.d_router_ids.addr,
-                        active_expert_weights: self.ws.d_router_wts.addr,
-                        y: self.ws.d_residual.addr,
-                        num_active: top_k as i32,
-                        hidden: hidden as i32,
-                        inter: inter as i32,
-                        residual_add: Some(self.ws.d_residual.addr),
-                    },
-                    None,
-                    &[],
-                )?;
-                return Ok(());
-            }
-        }
-        self.dispatch_grouped_mxfp4_moe(layer_idx, m, num_experts, top_k, hidden, inter)
-    }
-
-    fn dispatch_grouped_mxfp4_moe(
-        &mut self,
-        layer_idx: usize,
-        m: usize,
-        num_experts: usize,
-        top_k: usize,
-        hidden: usize,
-        inter: usize,
-    ) -> Result<(), EngineError> {
-        let max_groups = resident_prefill_max_groups(m, top_k, num_experts);
-        if max_groups == 0 {
-            return Ok(());
-        }
-        let lw = self.layers[layer_idx];
-        let moe = MoeKernels::new(&self.catalog);
-        let mxfp4 = Mxfp4Kernels::new(&self.catalog);
-        let list = self.runtime.compute()?;
-
-        let groups = xedeek_l0::MoeGroupBufs {
-            slots: self.ws.d_grp_slots.addr,
-            tok_cnt: self.ws.d_grp_cnt.addr,
-            tok_ids: self.ws.d_grp_tok_ids.addr,
-            pair_ids: self.ws.d_grp_pair_ids.addr,
-            tok_wts: self.ws.d_grp_wts.addr,
-        };
-        // Zero-sync device-side MoE token bucketing (eliminates per-layer D2H + sync + H2D).
-        moe.moe_build_prefill_hot_meta_dev(
+        let (ws, cat, list) = (&self.ws, &self.catalog, self.runtime.compute()?);
+        rmsnorm_f16(
+            cat,
             list,
-            &xedeek_l0::MoeBuildPrefillHotMetaArgs {
-                d_routed_ids: self.ws.d_router_ids.addr,
-                d_routed_wts: self.ws.d_router_wts.addr,
-                d_k_eff: None,
-                d_slot_table_layer: self.ws.d_slot_table_identity.device_addr(),
-                groups,
-                tok_hot_cnt: self.ws.d_tok_cnt.addr,
-                tok_hot_pair_ids: self.ws.d_tok_pair_ids.addr,
-                m: m as i32,
-                num_experts: num_experts as i32,
-                top_k: top_k as i32,
-                max_groups_bound: max_groups as i32,
-            },
-            None,
-            &[],
+            ws.d_residual.addr,
+            lw.post_ln.addr,
+            ws.d_norm.addr,
+            m as i32,
+            self.cfg.hidden_size as i32,
+            self.cfg.rms_norm_eps,
         )?;
-
-        mxfp4.moe_mxfp4_gate_up_swiglu_grouped(
+        Mxfp4Kernels::new(cat).gpt_oss_router_topk(
             list,
-            &xedeek_l0::MoeMxfp4GateUpGroupedArgs {
-                x: self.ws.d_norm.addr,
-                experts_qw: lw.experts_gu_qw.addr,
-                experts_sc: lw.experts_gu_sc.addr,
-                experts_bias: lw.experts_gu_bias.opt_addr(),
-                groups,
-                out_mid: self.ws.d_moe_mid.addr,
-                num_groups: max_groups as i32,
-                group_stride: PREFILL_META_GROUP_STRIDE as i32,
-                inter: inter as i32,
-                hidden: hidden as i32,
-                alpha: GPT_OSS_SWIGLU_ALPHA,
-                limit: self.cfg.swiglu_limit,
-            },
-            None,
-            &[],
-        )?;
-        mxfp4.moe_mxfp4_down_grouped_accum(
-            list,
-            &xedeek_l0::MoeMxfp4DownGroupedStage1Args {
-                x_mid: self.ws.d_moe_mid.addr,
-                experts_qw: lw.experts_dn_qw.addr,
-                experts_sc: lw.experts_dn_sc.addr,
-                experts_bias: lw.experts_dn_bias.opt_addr(),
-                groups,
-                pair_out_half: self.ws.d_pair_out.addr,
-                num_groups: max_groups as i32,
-                group_stride: PREFILL_META_GROUP_STRIDE as i32,
-                hidden: hidden as i32,
-                inter: inter as i32,
-            },
-            &xedeek_l0::MoeDownReduceArgs {
-                pair_out_half: self.ws.d_pair_out.addr,
-                tok_hot_cnt: self.ws.d_tok_cnt.addr,
-                tok_hot_pair_ids: self.ws.d_tok_pair_ids.addr,
-                y: self.ws.d_residual.addr,
+            &xedeek_l0::GptOssRouterArgs {
+                x: ws.d_norm.addr,
+                router_w: lw.router_w.addr,
+                router_bias: lw.router_bias.opt_addr(),
+                out_ids: ws.d_router_ids.addr,
+                out_wts: ws.d_router_wts.addr,
+                num_experts: self.cfg.num_experts as i32,
+                hidden: self.cfg.hidden_size as i32,
+                top_k: self.cfg.num_experts_per_tok as i32,
                 m: m as i32,
-                top_k: MAX_ROUTED_EXPERTS_CAP as i32,
-                hidden: hidden as i32,
-                residual_add: Some(self.ws.d_residual.addr),
             },
             None,
             &[],
         )?;
         Ok(())
+    }
+
+    fn dispatch_layer_moe(&mut self, layer_idx: usize, m: usize) -> Result<(), EngineError> {
+        self.dispatch_layer_moe_router(layer_idx, m)?;
+        let lw = self.layers[layer_idx];
+        let (num_e, top_k) = (
+            self.cfg.num_experts as usize,
+            self.cfg.num_experts_per_tok as usize,
+        );
+        let (hi, ii) = (
+            self.cfg.hidden_size as i32,
+            self.cfg.moe_intermediate_size as i32,
+        );
+        let addrs = MoeMetaAddrs {
+            slots: self.ws.d_grp_slots.addr,
+            cnt: self.ws.d_grp_cnt.addr,
+            tids: self.ws.d_grp_tok_ids.addr,
+            pids: self.ws.d_grp_pair_ids.addr,
+            wts: self.ws.d_grp_wts.addr,
+            hcnt: self.ws.d_tok_cnt.addr,
+            hpids: self.ws.d_tok_pair_ids.addr,
+        };
+        let (ws, cat, list) = (&self.ws, &self.catalog, self.runtime.compute()?);
+        let act = MoeActivation::GptOssSwiGlu {
+            alpha: GPT_OSS_SWIGLU_ALPHA,
+            limit: self.cfg.swiglu_limit,
+        };
+        let weights = HotExpertAddrs {
+            gu_qw: lw.experts_gu_qw.addr,
+            gu_sc: lw.experts_gu_sc.addr,
+            dn_qw: lw.experts_dn_qw.addr,
+            dn_sc: lw.experts_dn_sc.addr,
+            ..Default::default()
+        };
+        let biases = HotExpertBiases {
+            gu: lw.experts_gu_bias.opt_addr(),
+            dn: lw.experts_dn_bias.opt_addr(),
+        };
+        let (quants, res) = (
+            (ExpertQuant::Mxfp4G32, ExpertQuant::Mxfp4G32),
+            ws.d_residual.addr,
+        );
+        if m == 1 {
+            let d = M1MoeDispatch {
+                quants,
+                activation: act,
+                weights,
+                biases,
+                x: ws.d_norm.addr,
+                mid: ws.d_moe_mid.addr,
+                y: res,
+                active_ids: ws.d_router_ids.addr,
+                active_wts: ws.d_router_wts.addr,
+                num_active: top_k as i32,
+                hidden: hi,
+                inter: ii,
+                residual_add: Some(res),
+                ..Default::default()
+            };
+            return Ok(dispatch_m1_moe_pair(cat, list, &d, None)?);
+        }
+        let max_g = resident_prefill_max_groups(m, top_k, num_e);
+        if max_g == 0 {
+            return Ok(());
+        }
+        let meta = build_prefill_hot_meta_dev(
+            cat,
+            list,
+            (ws.d_router_ids.addr, ws.d_router_wts.addr, None),
+            ws.d_slot_table_identity.device_addr(),
+            MoeMetaTarget::Split(addrs),
+            (m, num_e, top_k, max_g),
+        )?;
+        let d = GroupedMoeDispatch {
+            quants,
+            activation: act,
+            weights,
+            biases,
+            meta,
+            io: GroupedMoeIo {
+                x: ws.d_norm.addr,
+                mid: ws.d_moe_mid.addr,
+                pair_out: ws.d_pair_out.addr,
+                y: res,
+                residual_add: Some(res),
+            },
+            m: m as i32,
+            hidden: hi,
+            inter: ii,
+        };
+        Ok(dispatch_grouped_moe_pair(cat, list, &d, None)?)
     }
 }

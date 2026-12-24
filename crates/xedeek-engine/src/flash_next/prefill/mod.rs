@@ -16,7 +16,6 @@ use crate::flash_next::kernels::{
 };
 use crate::flash_next::loader::experts::apply_prompt_hot_fill;
 use crate::flash_next::model_types::{DevSlice, LoadedModel, TokenMixerDeviceWeights};
-use crate::flash_next::moe_packs::{MoeMetaMut, MAX_ROUTED_EXPERTS_CAP};
 use crate::flash_next::prefill::moe::run_moe_prefill;
 use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M, PREFILL_CHUNK_M};
 use crate::flash_next::runtime_ops::{
@@ -65,13 +64,6 @@ pub(super) fn d2h_slice(
     n: usize,
 ) -> Result<(), EngineError> {
     Ok(s.copy_d2h(a, l, d, o, n, None, NO_WAIT)?)
-}
-
-pub(super) fn record_meta_pair(m: &mut MoeMetaMut<'_>, g: usize, tok: usize, pid: i32, wt: f32) {
-    (m.group_tok_ids[g], m.group_pair_ids[g], m.group_tok_wts[g]) = (tok as i32, pid, wt);
-    let th = m.tok_hot_cnt[tok] as usize;
-    m.tok_hot_pair_ids[tok * MAX_ROUTED_EXPERTS_CAP + th] = pid;
-    m.tok_hot_cnt[tok] = (th + 1) as i32;
 }
 
 /// Stages CPU cold-expert output into `ws.y_cpu` or `ws.moe_out`, optionally zeroing `ws.moe_out`.

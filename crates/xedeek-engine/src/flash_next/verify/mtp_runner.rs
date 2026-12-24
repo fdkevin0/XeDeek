@@ -4,11 +4,11 @@ use std::path::Path;
 
 use bytemuck::{cast_slice, cast_slice_mut};
 use xedeek_core::ModelConfig;
-use xedeek_cpu_moe::MoeWeightFormat;
 use xedeek_l0::{
     AttnGateType, Dflash2Kernels, Dflash2TopkCandidatesArgs, ImmediateList, KernelCatalog,
-    MoeKernels,
 };
+
+use crate::causal_target::cpu_moe_fmt_to_expert_quant;
 
 use crate::dflash2::loader::DFLASH2_TOPK;
 use crate::flash_next::kernels::{
@@ -16,16 +16,14 @@ use crate::flash_next::kernels::{
     moe_router_512_topk_with_hot_pack,
 };
 use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, LoadedModel};
-use crate::flash_next::moe_exec::{
-    eval_cold_experts_batch, eval_cold_experts_m1, ColdBatchRoutes, ColdMoeSpec,
-};
-use crate::flash_next::moe_packs::{
-    BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF, DEV_HOT_META_GROUP_CNT_OFF,
-    DEV_HOT_META_GROUP_PAIRS_OFF, DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF,
-    DEV_HOT_META_GROUP_WTS_OFF, DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF,
-    GPU_VERIFY_TOPK, MAX_ROUTED_EXPERTS_CAP, SIZEOF_BATCH_ROUTED_PACK,
-};
 use crate::flash_next::runtime_ops::run_dynamic_hc_input;
+use crate::moe::{
+    build_batch_hot_meta_dev, dispatch_grouped_moe_pair, dispatch_m1_moe_pair,
+    eval_cold_experts_batch, eval_cold_experts_m1, ColdBatchRoutes, ColdMoeSpec,
+    GroupedMoeDispatch, GroupedMoeIo, HotExpertAddrs, M1MoeDispatch, MoeActivation,
+    BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF, GPU_VERIFY_TOPK, MAX_ROUTED_EXPERTS_CAP,
+    SIZEOF_BATCH_ROUTED_PACK,
+};
 use crate::EngineError;
 
 use super::mtp_loader::{
@@ -758,7 +756,13 @@ impl Qwen4MtpRunner {
         let wts_all: &[f32] = cast_slice(&rp[BATCH_ROUTED_WTS_OFF..BATCH_ROUTED_KEFF_OFF]);
         let keff_all: &[i32] = cast_slice(&rp[BATCH_ROUTED_KEFF_OFF..SIZEOF_BATCH_ROUTED_PACK]);
         let cap = tk.min(MAX_ROUTED_EXPERTS_CAP);
-        let spec = ColdMoeSpec::from_cpu_fmts(self.w.gu_fmt, self.w.dn_fmt, h, inter);
+        let spec = ColdMoeSpec {
+            gu_quant: cpu_moe_fmt_to_expert_quant(self.w.gu_fmt),
+            dn_quant: cpu_moe_fmt_to_expert_quant(self.w.dn_fmt),
+            hidden: h,
+            inter,
+            ..Default::default()
+        };
         let source = &self.w.experts;
 
         if m == 1 {
@@ -800,7 +804,7 @@ impl Qwen4MtpRunner {
                     }
                 }
             }
-            if cold.is_empty() {
+            if cold.stats().2 == 0 {
                 y.fill(0);
             } else {
                 eval_cold_experts_batch(&model.cpu_engine, &source, spec, m, cold.groups(), x, y)?;
@@ -815,82 +819,97 @@ impl Qwen4MtpRunner {
         Ok(())
     }
 
-    fn run_mtp_moe(&mut self, model: &mut LoadedModel, m: usize) -> Result<(), EngineError> {
+    fn run_mtp_moe_gpu_resident(
+        &self,
+        model: &mut LoadedModel,
+        m: usize,
+        has_sh: bool,
+        mlp_post: u64,
+        [gu_qw, gu_sc, dn_qw, dn_sc, st]: [DevSlice; 5],
+    ) -> Result<(), EngineError> {
         let h = self.cfg.hidden_size as i32;
         let inter = self.cfg.moe_intermediate_size as i32;
         let tk = self.cfg.num_experts_per_tok as i32;
+        let act = MoeActivation::SwiGlu {
+            gate_cap: self.cfg.swiglu_gate_cap,
+            up_cap: self.cfg.swiglu_up_cap,
+        };
+        let weights = HotExpertAddrs {
+            gu_qw: gu_qw.addr,
+            gu_sc: gu_sc.addr,
+            dn_qw: dn_qw.addr,
+            dn_sc: dn_sc.addr,
+            ..Default::default()
+        };
+        let quants = (
+            cpu_moe_fmt_to_expert_quant(self.w.gu_fmt),
+            cpu_moe_fmt_to_expert_quant(self.w.dn_fmt),
+        );
+        if m == 1 {
+            let hs = model.ws.hot_pack.addr;
+            let hw = model
+                .ws
+                .hot_pack
+                .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4)
+                .addr;
+            self.launch_mtp_router(model, 1, mlp_post, has_sh, Some((st.addr, hs, hw)))?;
+            self.launch_mtp_shared_expert(model, 1, h)?;
+            let (cat, ws, list) = (&model.catalog, &model.ws, model.runtime.compute()?);
+            let d = M1MoeDispatch {
+                quants,
+                activation: act,
+                weights,
+                x: ws.norm.addr,
+                mid: ws.moe_mid.addr,
+                y: ws.moe_out.addr,
+                active_ids: hs,
+                active_wts: hw,
+                num_active: tk,
+                hidden: h,
+                inter,
+                ..Default::default()
+            };
+            return Ok(dispatch_m1_moe_pair(cat, list, &d, None)?);
+        }
+        let (pack, wts, keff) = self.launch_mtp_router(model, m, mlp_post, has_sh, None)?;
+        self.launch_mtp_shared_expert(model, m as i32, h)?;
+        let (cat, ws, list) = (&model.catalog, &model.ws, model.runtime.compute()?);
+        let meta = build_batch_hot_meta_dev(
+            cat,
+            list,
+            (pack, wts, Some(keff)),
+            st.addr,
+            self.s.d_batch_meta.device_addr(),
+            (m, tk as usize),
+        )?;
+        let d = GroupedMoeDispatch {
+            quants,
+            activation: act,
+            weights,
+            meta,
+            io: GroupedMoeIo {
+                x: ws.norm.addr,
+                mid: ws.moe_mid.addr,
+                pair_out: ws.moe_pair_out.addr,
+                y: ws.moe_out.addr,
+                ..Default::default()
+            },
+            m: m as i32,
+            hidden: h,
+            inter,
+            ..Default::default()
+        };
+        Ok(dispatch_grouped_moe_pair(cat, list, &d, None)?)
+    }
+
+    fn run_mtp_moe(&mut self, model: &mut LoadedModel, m: usize) -> Result<(), EngineError> {
+        let h = self.cfg.hidden_size as i32;
         let has_sh = self.w.shared_gu.w.addr != 0;
         let has_shg = self.w.shared_gate_w.addr != 0;
         let mlp_post = model.ws.hc_post.addr;
 
-        if let MtpRoutedExperts::GpuResident([gu_qw, gu_sc, dn_qw, dn_sc, st]) = self.w.experts {
-            let (gc, uc) = (self.cfg.swiglu_gate_cap, self.cfg.swiglu_up_cap);
-            let (gq, gs, dq, ds) = (gu_qw.addr, gu_sc.addr, dn_qw.addr, dn_sc.addr);
-            let q_of = |fmt| match fmt {
-                MoeWeightFormat::W3A16G64 => crate::causal_target::ExpertQuant::W3A16G64,
-                MoeWeightFormat::W4A16G128 => crate::causal_target::ExpertQuant::W4A16G128,
-                MoeWeightFormat::W4A16G32Asym => crate::causal_target::ExpertQuant::W4A16G32Asym,
-            };
-            let (gu_q, dn_q) = (q_of(self.w.gu_fmt), q_of(self.w.dn_fmt));
-            if m == 1 {
-                let hs = model.ws.hot_pack.addr;
-                let hw = model
-                    .ws
-                    .hot_pack
-                    .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4)
-                    .addr;
-                self.launch_mtp_router(model, 1, mlp_post, has_sh, Some((st.addr, hs, hw)))?;
-                self.launch_mtp_shared_expert(model, 1, h)?;
-                let (cat, ws, list) = (&model.catalog, &model.ws, model.runtime.compute()?);
-                let (n, mid, out) = (ws.norm.addr, ws.moe_mid.addr, ws.moe_out.addr);
-                crate::linear_dispatch::dispatch_moe_gu_m1(
-                    cat, list, gu_q, n, gq, gs, 0, hs, mid, tk, inter, h, gc, uc,
-                )?;
-                crate::linear_dispatch::dispatch_moe_dn_m1(
-                    cat, list, dn_q, mid, dq, ds, 0, hs, hw, out, tk, h, inter, None, 0,
-                )?;
-            } else {
-                let (pack, wts, keff) = self.launch_mtp_router(model, m, mlp_post, has_sh, None)?;
-                self.launch_mtp_shared_expert(model, m as i32, h)?;
-                let (cat, ws, list) = (&model.catalog, &model.ws, model.runtime.compute()?);
-                let dm = self.s.d_batch_meta.device_addr();
-                let [gs_, gc_, gt_, gp_, gw_, tc_, tp_] = [
-                    DEV_HOT_META_GROUP_SLOTS_OFF,
-                    DEV_HOT_META_GROUP_CNT_OFF,
-                    DEV_HOT_META_GROUP_TOKS_OFF,
-                    DEV_HOT_META_GROUP_PAIRS_OFF,
-                    DEV_HOT_META_GROUP_WTS_OFF,
-                    DEV_HOT_META_TOK_CNT_OFF,
-                    DEV_HOT_META_TOK_PAIRS_OFF,
-                ]
-                .map(|o| dm + o as u64);
-                let (mi, ng) = (m as i32, (m as i32) * tk);
-                let (n, mid, pair, out) = (
-                    ws.norm.addr,
-                    ws.moe_mid.addr,
-                    ws.moe_pair_out.addr,
-                    ws.moe_out.addr,
-                );
-                MoeKernels::new(cat).moe_build_batch_hot_meta_dev(
-                    list,
-                    pack,
-                    wts,
-                    Some(keff),
-                    st.addr,
-                    dm,
-                    mi,
-                    tk,
-                    None,
-                    &[],
-                )?;
-                crate::linear_dispatch::dispatch_moe_gu_grouped(
-                    cat, list, gu_q, n, gq, gs, 0, gs_, gc_, gt_, gp_, mid, ng, inter, h, gc, uc,
-                )?;
-                crate::linear_dispatch::dispatch_moe_dn_grouped(
-                    cat, list, dn_q, mid, dq, ds, 0, gs_, gc_, gp_, gw_, tc_, tp_, pair, out, mi,
-                    tk, ng, h, inter, None,
-                )?;
-            }
+        if let MtpRoutedExperts::GpuResident(slices) = self.w.experts {
+            self.run_mtp_moe_gpu_resident(model, m, has_sh, mlp_post, slices)?;
         } else {
             self.run_mtp_moe_cpu_offload(model, m, has_sh, mlp_post)?;
         }

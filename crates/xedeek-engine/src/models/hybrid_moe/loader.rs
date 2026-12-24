@@ -13,9 +13,6 @@ use xedeek_l0::{
 use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::{AuxCaptureBuf, DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M};
 use crate::flash_next::prep::budget::PREFILL_CHUNK_M;
-use crate::policy::hot_order::{
-    hot_order_cache_path, seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
-};
 use crate::hybrid_moe::types::{
     resolve_vram_budget, HybridMoeLayerWeights, HybridMoeOptions, MAX_HYBRID_MOE_BATCH_SIZE,
 };
@@ -28,6 +25,9 @@ use crate::models::hybrid_moe_exec::{
 };
 use crate::models::loader::{embed_and_lm_keys, load_embed_and_lm_head, QkvWeight};
 use crate::models::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
+use crate::policy::hot_order::{
+    hot_order_cache_path, seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
+};
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::EngineError;
 
@@ -341,8 +341,7 @@ fn init_hybrid_moe_runtime(
 ) -> Result<HybridMoeRuntimeParts, EngineError> {
     let n_layers = init.cfg.num_hidden_layers as usize;
     let num_experts = init.cfg.num_experts as usize;
-    let h_slot_table =
-        crate::flash_next::moe_exec::populate_slot_table(&residency, n_layers, num_experts)?;
+    let h_slot_table = crate::moe::populate_slot_table(&residency, n_layers, num_experts)?;
     let max_slots = init.opts.max_batch_size.clamp(1, MAX_HYBRID_MOE_BATCH_SIZE);
     let kv = PagedKvDevice::new_with_shared_pool(
         init.ctx,

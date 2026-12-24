@@ -23,9 +23,9 @@ use crate::flash_next::model_types::{
     LayerDeviceWeights, QsaLayerDeviceWeights, RoutedExperts, SharedExpertWeights,
     TokenMixerDeviceWeights,
 };
-use crate::flash_next::moe_exec::HotExpertSlices;
 use crate::flash_next::prep::dhc::DEFAULT_HC_PARAMS;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
+use crate::moe::HotExpertSlices;
 use crate::policy::ExpertResidencyTracker;
 use crate::EngineError;
 

@@ -33,10 +33,6 @@ use crate::flash_next::model_types::{
     BatchDecodeScratch, DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions, LinearWeight,
     LoadedModel, PleBackend, WeightQuant, WorkspaceSlices, MAX_FLASH_NEXT_BATCH_SIZE,
 };
-use crate::flash_next::moe_packs::{
-    PrefillMoeScratch, RoutedPack, GPU_VERIFY_TOPK, SIZEOF_PREFILL_MOE_META,
-    SIZEOF_PREFILL_ROUTED_PACK,
-};
 use crate::flash_next::prep::budget::{
     compute_auto_vram_cap_bytes, estimate_vram_budget_slots, host_sparse_kv_vram_cap_for_layers,
     plan_nonuniform_hot_caps, summarize_manifest_dhc, ColdExpertBacking, HostMemoryInput,
@@ -44,6 +40,10 @@ use crate::flash_next::prep::budget::{
     PREFILL_CHUNK_M,
 };
 use crate::flash_next::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
+use crate::moe::{
+    PrefillMoeScratch, RoutedPack, GPU_VERIFY_TOPK, SIZEOF_PREFILL_MOE_META,
+    SIZEOF_PREFILL_ROUTED_PACK,
+};
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::EngineError;
 

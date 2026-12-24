@@ -6,19 +6,19 @@ use xedeek_l0::{
     DeviceArena, DeviceBuffer, Event, ImmediateList, KernelCatalog, L0Runtime, PinnedHostBuffer,
 };
 
-use super::{d2h_slice, h2d_slice, record_meta_pair, NO_WAIT};
+use super::{d2h_slice, h2d_slice, NO_WAIT};
 use crate::causal_target::{ExpertByteLens, ExpertQuant};
 use crate::flash_next::model_types::{
-    DevSlice, HostColdLayerSource, HostLayerColdExperts, LoadedModel,
+    DevSlice, HostColdLayerSource, HostLayerColdExperts, LblHostWorkspace, LoadedModel,
 };
-use crate::flash_next::moe_exec::PreparedColdPrefill;
-use crate::flash_next::moe_packs::{
-    moe_meta_addrs, GpuColdEntry, LblHostWorkspace, MoeMetaMut, PrefillMoeScratch,
-    LBL_META_MAX_GROUPS, LBL_WINDOW_TOKENS, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE,
-    PREFILL_META_MAX_GROUPS, SIZEOF_LBL_MOE_WAVE_META, SIZEOF_PREFILL_MOE_META,
+use crate::flash_next::prep::budget::VRAM_ARENA_ALIGN;
+use crate::moe::{
+    dispatch_grouped_moe_pair, ColdMoeSpec, GpuColdEntry, GroupedHotMeta, GroupedMoeDispatch,
+    GroupedMoeIo, HotExpertAddrs, MoeActivation, MoeMetaMut, PrefillMoeScratch,
+    PreparedColdPrefill, LBL_META_MAX_GROUPS, LBL_WINDOW_TOKENS, PREFILL_CHUNK_M,
+    PREFILL_META_GROUP_STRIDE, PREFILL_META_MAX_GROUPS, SIZEOF_LBL_MOE_WAVE_META,
+    SIZEOF_PREFILL_MOE_META,
 };
-use crate::flash_next::prep::budget::{PREFILL_CHUNK_M, VRAM_ARENA_ALIGN};
-use crate::linear_dispatch::{dispatch_moe_dn_grouped, dispatch_moe_gu_grouped};
 use crate::policy::{
     BranchReadyUs, CostCurve, DeviceTopologyProfile, ExpertStorage, ExpertWork,
     HeterogeneousMakespanPlanner, Placement,
@@ -28,59 +28,6 @@ use crate::EngineError;
 #[inline]
 pub(super) const fn align256(n: usize) -> usize {
     (n + VRAM_ARENA_ALIGN - 1) & !(VRAM_ARENA_ALIGN - 1)
-}
-
-pub(super) struct MoeLaunchCtx<'a> {
-    cat: &'a KernelCatalog,
-    gu_q: ExpertQuant,
-    dn_q: ExpertQuant,
-    h: i32,
-    inter: i32,
-    caps: (f32, f32),
-    d_mid: u64,
-}
-
-impl<'a> MoeLaunchCtx<'a> {
-    pub(super) fn new(
-        cat: &'a KernelCatalog,
-        cfg: &ModelConfig,
-        q: (ExpertQuant, ExpertQuant),
-        d_mid: u64,
-    ) -> Self {
-        Self {
-            cat,
-            gu_q: q.0,
-            dn_q: q.1,
-            h: cfg.hidden_size as i32,
-            inter: cfg.moe_intermediate_size as i32,
-            caps: (cfg.swiglu_gate_cap, cfg.swiglu_up_cap),
-            d_mid,
-        }
-    }
-}
-
-/// Dispatches grouped Gate+Up SwiGLU and Down GEMM + scatter-reduce for hot or PCIe cold experts.
-pub(super) fn dispatch_grouped_moe(
-    c: &MoeLaunchCtx<'_>,
-    l: &mut ImmediateList,
-    w: [u64; 6],
-    io: [u64; 3],
-    meta: (u64, usize, usize),
-    counts: (i32, i32, bool),
-) -> Result<(), EngineError> {
-    let a = moe_meta_addrs(meta.0, meta.1, meta.2);
-    let (m, ng, accum) = counts;
-    let ([w0, w1, w2, w3, w4, w5], [x, po, y]) = (w, io);
-    let (cat, gq, dq, h, inter, (gc, uc), mid) =
-        (c.cat, c.gu_q, c.dn_q, c.h, c.inter, c.caps, c.d_mid);
-    let (sl, cn, ti, pi, wt, hc, hp) = (a.slots, a.cnt, a.tids, a.pids, a.wts, a.hcnt, a.hpids);
-    let (mk, acc) = (MAX_ROUTED_EXPERTS_CAP as i32, accum.then_some(y));
-    dispatch_moe_gu_grouped(
-        cat, l, gq, x, w0, w1, w2, sl, cn, ti, pi, mid, ng, inter, h, gc, uc,
-    )?;
-    Ok(dispatch_moe_dn_grouped(
-        cat, l, dq, mid, w3, w4, w5, sl, cn, pi, wt, hc, hp, po, y, m, mk, ng, h, inter, acc,
-    )?)
 }
 
 pub(super) enum ColdWaveMode<'a> {
@@ -388,12 +335,12 @@ fn pack_wave_sub_meta(
         let (slot, pbeg, pend) = ((sbase + i) as i32, cur[i], next_cur[i]);
         for p in (pbeg..pend).step_by(PREFILL_META_GROUP_STRIDE) {
             let gc = (pend - p).min(PREFILL_META_GROUP_STRIDE);
-            (meta.group_slots[wg], meta.group_tok_cnt[wg]) = (slot, gc as i32);
+            meta.init_group(wg, slot, gc as i32);
             let gb = wg * PREFILL_META_GROUP_STRIDE;
             for r in 0..gc {
                 let idx = ge.off + p + r;
                 let (tok, wt) = (sc.cold_tok_ids[idx] - tok_lo, sc.cold_wts[idx]);
-                record_meta_pair(&mut meta, gb + r, tok, wp, wt);
+                meta.record_pair(gb + r, tok, wp, wt);
                 wp += 1;
             }
             wg += 1;
@@ -414,7 +361,10 @@ struct GpuWaveLoopCtx<'a> {
     ev_dma: &'a [Event; 2],
     ev_wc: &'a [Event; 2],
     ev_wm: &'a [Event; 2],
-    mctx: &'a MoeLaunchCtx<'a>,
+    cat: &'a KernelCatalog,
+    cfg: &'a ModelConfig,
+    quants: (ExpertQuant, ExpertQuant),
+    d_mid: u64,
     dma: &'a WaveDmaSpec,
     geom: &'a ColdWaveGeom,
     d_meta: &'a mut MetaDst<'a>,
@@ -461,12 +411,35 @@ fn dispatch_wave_sub_chunk(
         }
     };
     meta_used[mbk] = true;
-    let (mio, meta, cnt) = (
-        [x_src.addr, g.geom.io[1].addr, y_dst.addr],
-        (m_addr, g.geom.mcfg.0, g.geom.mcfg.1),
-        (sub_m as i32, wg as i32, prior_w),
-    );
-    dispatch_grouped_moe(g.mctx, cl, g.dma.pw, mio, meta, cnt)
+    let pw = g.dma.pw;
+    let dispatch = GroupedMoeDispatch {
+        quants: g.quants,
+        activation: MoeActivation::SwiGlu {
+            gate_cap: g.cfg.swiglu_gate_cap,
+            up_cap: g.cfg.swiglu_up_cap,
+        },
+        weights: HotExpertAddrs {
+            gu_qw: pw[0],
+            gu_sc: pw[1],
+            gu_gs: pw[2],
+            dn_qw: pw[3],
+            dn_sc: pw[4],
+            dn_gs: pw[5],
+        },
+        meta: GroupedHotMeta::from_prefill_base(m_addr, g.geom.mcfg.0, g.geom.mcfg.1, wg),
+        io: GroupedMoeIo {
+            x: x_src.addr,
+            mid: g.d_mid,
+            pair_out: g.geom.io[1].addr,
+            y: y_dst.addr,
+            residual_add: prior_w.then_some(y_dst.addr),
+        },
+        m: sub_m as i32,
+        hidden: g.cfg.hidden_size as i32,
+        inter: g.cfg.moe_intermediate_size as i32,
+        ..Default::default()
+    };
+    Ok(dispatch_grouped_moe_pair(g.cat, cl, &dispatch, None)?)
 }
 
 fn run_gpu_cold_waves(
@@ -572,10 +545,10 @@ fn prepare_chunk_wave_geom(
 
 fn build_cpu_cold_prefill<'a>(
     source: &'a HostColdLayerSource<'a>,
-    spec: crate::flash_next::moe_exec::ColdMoeSpec,
+    spec: ColdMoeSpec,
     sc: &'a PrefillMoeScratch,
     num_e: usize,
-) -> Result<PreparedColdPrefill<'a>, EngineError> {
+) -> Result<Option<PreparedColdPrefill<'a>>, EngineError> {
     PreparedColdPrefill::build(
         source,
         spec,
@@ -641,19 +614,15 @@ pub(super) fn run_cold_waves(
         &model.layer_experts_gu_gs[layer][..],
         &model.layer_experts_dn_gs[layer][..],
     );
-    let mctx = MoeLaunchCtx::new(
-        &model.catalog,
-        &model.config,
-        (model.gu_quant, model.dn_quant),
-        ws.moe_mid.addr,
-    );
     let source = HostColdLayerSource::new(host, lens, lgs.0, lgs.1);
     let cpu_g = build_cpu_cold_prefill(&source, spec, sc, num_e)?;
-    let (has_cpu, row_b) = (!cpu_g.is_empty(), geom.total_m * h * 2);
+    let (has_cpu, row_b) = (cpu_g.is_some(), geom.total_m * h * 2);
     let x_u16: &[u16] = bytemuck::cast_slice(&x_buf.as_bytes()[..row_b]);
     let y_u16: &mut [u16] = bytemuck::cast_slice_mut(&mut y_buf.as_bytes_mut()[..row_b]);
     if sc.gpu_cold_list.is_empty() {
-        cpu_g.eval(cpu, spec, geom.total_m, x_u16, y_u16)?;
+        if let Some(ref g) = cpu_g {
+            g.eval(cpu, spec, geom.total_m, x_u16, y_u16)?;
+        }
         return Ok((false, has_cpu));
     }
 
@@ -670,7 +639,10 @@ pub(super) fn run_cold_waves(
         ev_dma: &model.ev_dma,
         ev_wc: &model.ev_wave_compute,
         ev_wm: &model.ev_wave_meta,
-        mctx: &mctx,
+        cat: &model.catalog,
+        cfg: &model.config,
+        quants: (model.gu_quant, model.dn_quant),
+        d_mid: ws.moe_mid.addr,
         dma: &dma,
         geom: &geom,
         d_meta: &mut d_meta,
@@ -678,7 +650,9 @@ pub(super) fn run_cold_waves(
         h,
     };
     std::thread::scope(|s| {
-        let cpu_h = has_cpu.then(|| s.spawn(|| cpu_g.eval(cpu, spec, geom.total_m, x_u16, y_u16)));
+        let cpu_h = cpu_g
+            .as_ref()
+            .map(|g| s.spawn(|| g.eval(cpu, spec, geom.total_m, x_u16, y_u16)));
         gpu_res = run_gpu_cold_waves(&mut gctx, x_buf, hot_buf, row_b);
         if let Some(ch) = cpu_h {
             cpu_res = ch

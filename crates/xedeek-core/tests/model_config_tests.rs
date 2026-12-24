@@ -191,6 +191,19 @@ fn model_family_strings_capabilities_quant_and_xdg_serde() {
         TensorDType::from(ExpertQuant::Nvfp4G16),
         TensorDType::Nvfp4G16
     );
+    assert_eq!(
+        ExpertQuant::try_from(TensorDType::Mxfp4G32).unwrap(),
+        ExpertQuant::Mxfp4G32
+    );
+    assert_eq!(
+        TensorDType::from(ExpertQuant::Mxfp4G32),
+        TensorDType::Mxfp4G32
+    );
+    assert_eq!(ExpertQuant::Mxfp4G32.label(), "mxfp4_g32");
+    assert_eq!(
+        ExpertQuant::Mxfp4G32.total_weight_bytes(16, 64),
+        16 * 64 / 2 + 16 * (64 / 32)
+    );
     assert!(ExpertQuant::from_tensor_dtype(TensorDType::Q8_0).is_err());
 
     let cfg_def = ModelConfig::default();

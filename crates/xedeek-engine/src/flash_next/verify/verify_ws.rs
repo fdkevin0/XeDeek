@@ -13,15 +13,11 @@ use crate::flash_next::decode::run_target_moe;
 use crate::flash_next::kernels::qsa_indexer_prep_qk;
 use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
 use crate::flash_next::model_types::{BatchDecodeScratch, LayerDeviceWeights, LoadedModel};
-pub use crate::flash_next::moe_packs::GPU_VERIFY_TOPK;
-pub(crate) use crate::flash_next::moe_packs::{
-    VerifyRouteEntry, DEV_HOT_META_GROUP_CNT_OFF, DEV_HOT_META_GROUP_PAIRS_OFF,
-    DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF, DEV_HOT_META_GROUP_WTS_OFF,
-    DEV_HOT_META_SIZE_BYTES, DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF,
-};
 use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M};
 use crate::flash_next::runtime_ops::ensure_kv_backing_for_range;
 use crate::flash_next::runtime_ple_lm::{run_target_lm_head, TargetReadout};
+use crate::moe::VerifyRouteEntry;
+pub use crate::moe::GPU_VERIFY_TOPK;
 use crate::EngineError;
 
 struct GdnReplayBuffers {
