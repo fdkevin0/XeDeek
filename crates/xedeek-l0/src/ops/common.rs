@@ -268,28 +268,31 @@ macro_rules! define_args {
 }
 
 /// Resolves a kernel from [`crate::KernelCatalog`] (via `hot: HotKernel` or `esimd(unit, pats)`),
-/// packs [`crate::LaunchArgs`] via [`crate::launch_args!`], and submits a 1D/2D/3D launch to a
-/// [`crate::ComputeSink`].
+/// packs [`crate::LaunchArgs`] via [`crate::launch_args!`], enforces synthetic-buffer safety once,
+/// and submits a 1D/2D/3D launch to a [`crate::ComputeSink`].
 ///
-/// Supports optional `schemas(ident)` binding for schema-adaptive `u64s(ident)` arguments and
-/// optional trailing `, signal, wait` event arguments (omitted for unsignaled `exec_1d`/`exec_2d`).
-#[macro_export]
+/// Crate-internal so raw kernel dispatch remains encapsulated inside `xedeek-l0`.
 macro_rules! dispatch_kernel {
-    (@submit $sink:expr, $k:expr, 1d($l:expr, $g:expr), $args:expr) => {
+    (@submit $sink:expr, $k:expr, 1d($l:expr, $g:expr), $args:expr) => {{
+        $crate::ops_common::check_sink_synthetic($sink, $args.has_synthetic())?;
         $sink.exec_1d($k, ($l) as u32, ($g) as u32, &$args)
-    };
-    (@submit $sink:expr, $k:expr, 2d($l:expr, $g:expr), $args:expr) => {
+    }};
+    (@submit $sink:expr, $k:expr, 2d($l:expr, $g:expr), $args:expr) => {{
+        $crate::ops_common::check_sink_synthetic($sink, $args.has_synthetic())?;
         $sink.exec_2d($k, $l, $g, &$args)
-    };
-    (@submit $sink:expr, $k:expr, 1d($l:expr, $g:expr), $args:expr, $sig:expr, $wait:expr) => {
+    }};
+    (@submit $sink:expr, $k:expr, 1d($l:expr, $g:expr), $args:expr, $sig:expr, $wait:expr) => {{
+        $crate::ops_common::check_sink_synthetic($sink, $args.has_synthetic())?;
         $sink.launch_1d($k, $l, $g, &$args, $sig, $wait)
-    };
-    (@submit $sink:expr, $k:expr, 2d($l:expr, $g:expr), $args:expr, $sig:expr, $wait:expr) => {
+    }};
+    (@submit $sink:expr, $k:expr, 2d($l:expr, $g:expr), $args:expr, $sig:expr, $wait:expr) => {{
+        $crate::ops_common::check_sink_synthetic($sink, $args.has_synthetic())?;
         $sink.launch_2d($k, $l, $g, &$args, $sig, $wait)
-    };
-    (@submit $sink:expr, $k:expr, 3d($l:expr, $g:expr), $args:expr, $sig:expr, $wait:expr) => {
+    }};
+    (@submit $sink:expr, $k:expr, 3d($l:expr, $g:expr), $args:expr, $sig:expr, $wait:expr) => {{
+        $crate::ops_common::check_sink_synthetic($sink, $args.has_synthetic())?;
         $sink.launch_kernel($k, $l, $g, &$args, $sig, $wait)
-    };
+    }};
     ($cat:expr, $sink:expr, hot: $key:expr, $dim:tt($l:expr, $g:expr), [$($args:tt)*] $(, $sig:expr, $wait:expr)?) => {{
         let __k = $cat.hot_kernel($key)?;
         let __a = $crate::launch_args![$($args)*];
@@ -313,3 +316,4 @@ macro_rules! dispatch_kernel {
         $crate::dispatch_kernel!(@submit $sink, __k, $dim($l, $g), __a $(, $sig, $wait)?)
     }};
 }
+pub(crate) use dispatch_kernel;

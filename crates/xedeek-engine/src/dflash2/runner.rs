@@ -9,16 +9,14 @@ use xedeek_l0::{
     Dflash2FusedConvFinishRmsnormArgs, Dflash2FusedConvProjPrepArgs, Dflash2FusedQkvBidirAttnArgs,
     Dflash2FusedRmsnormConvPrepArgs, Dflash2Kernels, Dflash2KvAppendArgs,
     Dflash2RmsnormF32ToF16Args, Dflash2SelectorGatesArgs, Dflash2TopkCandidatesArgs, ImmediateList,
-    KernelCatalog, L0Context, PinnedHostBuffer,
+    KernelCatalog, L0Context, MiscKernels, PinnedHostBuffer, W4a16Kernels,
 };
 
 pub use crate::causal_target::DFlashTargetRef;
 use crate::dflash2::loader::{
     load_dflash2_state, ConvSlices, DFlash2LoadedState, DFLASH2_MAX_CTX_CHUNK, DFLASH2_TOPK,
 };
-use crate::kernels::fused_w4a16_gate_up_silu;
 use crate::linear_dispatch::{dispatch_linear_f16, WeightQuant};
-use crate::lm_head::{f16_to_f32, q8_lm_head};
 use crate::policy::{topk_softmax_prob, DFlash2PathSelector};
 use crate::EngineError;
 
@@ -203,29 +201,30 @@ impl DFlash2Runner {
                 "DFlash2 project_aux_chunk invalid m={m}"
             )));
         }
-        let st = &self.st;
-        let has_hn = st.d_hidden_norm.addr != 0;
+        let has_hn = self.st.d_hidden_norm.addr != 0;
         let lin_out = if has_hn {
-            st.ws.ctx_fc_tmp.addr
+            self.st.ws.ctx_fc_tmp.addr
         } else {
-            st.ws.ctx_fc_out.addr
+            self.st.ws.ctx_fc_out.addr
         };
-        st.d_fc
+        self.st
+            .d_fc
             .linear_f16(catalog, list, aux_hidden_dev, lin_out, m as i32)?;
         if has_hn {
-            xedeek_l0::MiscKernels::new(catalog).rmsnorm(
+            crate::causal_target::rmsnorm_f16_typed(
+                catalog,
                 list,
-                lin_out,
-                st.d_hidden_norm.addr,
-                st.ws.ctx_fc_out.addr,
+                &mut self.st.workspace_arena,
+                &self.st.weight_arena,
+                self.st.ws.ctx_fc_tmp,
+                self.st.d_hidden_norm,
+                self.st.ws.ctx_fc_out,
                 m as i32,
-                st.cfg.hidden_size as i32,
-                st.cfg.rms_norm_eps,
-                None,
-                &[],
+                self.st.cfg.hidden_size as i32,
+                self.st.cfg.rms_norm_eps,
             )?;
         }
-        Ok(st.ws.ctx_fc_out.addr)
+        Ok(self.st.ws.ctx_fc_out.addr)
     }
 
     /// Projects `m` Target aux hidden states and appends K/V into DFlash2 circular context KV.
@@ -450,8 +449,7 @@ impl DFlash2Runner {
                             "DFlash2 shared Q8_0 LM head requires logits_f32_scratch".into(),
                         )
                     })?;
-                q8_lm_head(
-                    cat,
+                W4a16Kernels::new(cat).q8_lm_head(
                     list,
                     ws.norm.addr,
                     lm.weight,
@@ -574,7 +572,14 @@ impl DFlash2Runner {
             None,
             &[],
         )?;
-        f16_to_f32(cat, list, ws.norm.addr, ws.residual.addr, (b * h) as u64)?;
+        MiscKernels::new(cat).f16_to_f32(
+            list,
+            ws.norm.addr,
+            ws.residual.addr,
+            (b * h) as u64,
+            None,
+            &[],
+        )?;
         self.run_drafter_layers(cat, list, b, steps, eff_swa)?;
 
         let logits = self.dispatch_draft_lm_head(cat, list, lm, b, steps)?;
@@ -785,8 +790,7 @@ impl DFlash2Runner {
 
             let mc = (gated_conv && lw.mlp_conv.is_active()).then_some(lw.mlp_conv);
             let mlp_in = self.conv_prep(cat, list, mc, true)?;
-            fused_w4a16_gate_up_silu(
-                cat,
+            W4a16Kernels::new(cat).fused_w4a16_gate_up_silu(
                 list,
                 mlp_in,
                 lw.gate_up.w.addr,

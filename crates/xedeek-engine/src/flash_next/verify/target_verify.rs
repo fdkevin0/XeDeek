@@ -109,7 +109,7 @@ pub(crate) fn prefill_prompt_with_mtp(
             mtp.feed_pending_hc(model, tokens[skip])?;
             let row_bytes = 8 * model.config.hidden_size as usize;
             let hc = model.ws.x_hc.offset_bytes(skip * row_bytes);
-            mtp.prefill_context(model, &tokens[skip + 1..], hc.addr)?;
+            mtp.prefill_context(model, &tokens[skip + 1..], hc)?;
             mtp.save_last_target_hc(model, tokens.len() - 1)?;
             Ok(())
         },

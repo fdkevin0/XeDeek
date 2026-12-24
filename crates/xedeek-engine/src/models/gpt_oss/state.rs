@@ -120,10 +120,6 @@ pub struct GptOssTarget {
     pub(crate) max_ctx: usize,
     pub(crate) prefill_chunk_m: usize,
     pub(crate) pad_k: usize,
-    #[expect(
-        dead_code,
-        reason = "owns device weight arena slabs referenced via DevSlice"
-    )]
     pub(crate) weight_arena: DeviceArena,
     #[expect(
         dead_code,

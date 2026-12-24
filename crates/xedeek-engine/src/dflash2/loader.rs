@@ -116,10 +116,6 @@ pub(crate) struct DFlash2LoadedState {
     pub(crate) max_ctx: usize,
     pub(crate) kv_ring_cap: usize,
     pub(crate) has_own_lm_head: bool,
-    #[expect(
-        dead_code,
-        reason = "owns device weight allocations referenced via DevSlice"
-    )]
     pub(crate) weight_arena: DeviceArena,
     #[expect(
         dead_code,

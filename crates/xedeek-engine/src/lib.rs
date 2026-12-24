@@ -34,7 +34,6 @@ pub(crate) mod causal_target;
 pub(crate) mod dflash2;
 pub(crate) mod flash_next;
 pub(crate) mod flash_next_actor;
-pub(crate) mod kernels;
 pub mod kv;
 #[path = "device/linear_dispatch.rs"]
 pub(crate) mod linear_dispatch;
@@ -56,7 +55,6 @@ pub use causal_target::{
 pub use flash_next::decode::{
     forward_single_token, LogitReadout, SingleTokenDecodeOpts, SingleTokenPhase,
 };
-pub use flash_next::kernels as kernels_ext;
 pub use flash_next::loader::load_flash_next_model;
 pub use flash_next::model_types::{ColdExpertBackingOverride, FlashNextLoadOptions, PleRamQuant};
 pub use flash_next::op_profiler::{OpClass, OpProfileEntry, OpProfileReport};

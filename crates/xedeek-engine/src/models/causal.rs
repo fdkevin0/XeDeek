@@ -5,67 +5,17 @@ use std::path::Path;
 
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
-    AttnKernels, ComputeSink, DeviceArena, ImmediateList, KernelCatalog, L0Runtime, MiscKernels,
-    PinnedHostBuffer,
+    AttnKernels, DeviceArena, ImmediateList, KernelCatalog, L0Runtime, PinnedHostBuffer,
 };
 
+pub(crate) use crate::causal_target::rmsnorm_f16_typed;
 use crate::causal_target::{AuxCaptureBuf, DFlashTargetRef, DevSlice, MAX_VERIFY_M};
 use crate::dflash2::DFlash2Runner;
-use crate::kv::paged::{fused_qknorm_rope_kvwrite, PagedKvDevice};
+use crate::kv::paged::PagedKvDevice;
 use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
 use crate::models::loader::{stage_embed_to_dev, QkvWeight};
 use crate::EngineError;
-
-/// Bounds-checked, anti-aliased RMSNorm (`out = rmsnorm(x, w, eps)`) borrowing disjoint
-/// `x`/`out` slices from `ws_arena` and read-only weights `w` from `weight_arena`.
-#[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors MiscKernels::rmsnorm_typed with owning arenas"
-)]
-pub(crate) fn rmsnorm_f16_typed<S: ComputeSink + ?Sized>(
-    catalog: &KernelCatalog,
-    sink: &mut S,
-    ws_arena: &mut DeviceArena,
-    weight_arena: &DeviceArena,
-    x: DevSlice,
-    w: DevSlice,
-    out: DevSlice,
-    m: i32,
-    hidden: i32,
-    eps: f32,
-) -> Result<(), EngineError> {
-    let elems = (m as usize) * (hidden as usize);
-    let mut scope = ws_arena.disjoint_scope();
-    let x_buf = x.borrow_ref::<u16>(&mut scope, elems)?;
-    let out_buf = out.borrow_mut::<u16>(&mut scope, elems)?;
-    let w_buf = w.as_typed_ref::<f32>(weight_arena, hidden as usize)?;
-    MiscKernels::new(catalog)
-        .rmsnorm_typed(sink, x_buf, w_buf, out_buf, m, hidden, eps, None, &[])
-        .map_err(EngineError::from)
-}
-
-/// Applies RMSNorm (`out = rmsnorm(x, w, eps)`) on `list` with no event dependencies.
-#[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors MiscKernels::rmsnorm without trailing None/&[] boilerplate"
-)]
-pub(crate) fn rmsnorm_f16(
-    catalog: &KernelCatalog,
-    list: &mut ImmediateList,
-    x: u64,
-    w: u64,
-    out: u64,
-    m: i32,
-    hidden: i32,
-    eps: f32,
-) -> Result<(), EngineError> {
-    MiscKernels::new(catalog)
-        .rmsnorm(list, x, w, out, m, hidden, eps, None, &[])
-        .map_err(EngineError::from)
-}
 
 /// Updates contiguous L1 resident token prefix history after executing `[pos_start..pos_start+m)`.
 pub(crate) fn update_l1_cached_tokens(cached: &mut Vec<i32>, pos_start: usize, tokens: &[i32]) {
@@ -324,8 +274,8 @@ fn dispatch_paged_gqa_128_slot(
     let (slot, pos, count) = slot_pos_count;
     let (qkv_a, qrot_a, out_a) = addrs;
     let pt = kv.page_table_addr_slot(slot);
-    fused_qknorm_rope_kvwrite(
-        catalog,
+    let attn = AttnKernels::new(catalog);
+    attn.fused_qknorm_rope_kvwrite(
         list,
         qkv_a,
         ctx.q_norm,

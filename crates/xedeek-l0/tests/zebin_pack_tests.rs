@@ -334,18 +334,24 @@ fn live_a770_load_from_pack_and_execute_esimd_zero_error() {
             .unwrap();
         copy.synchronize().unwrap();
     }
-    xedeek_l0::MiscKernels::new(&catalog)
-        .residual_add_f16(
-            rt.compute().unwrap(),
-            arena.device_addr(a_al).unwrap(),
-            arena.device_addr(b_al).unwrap(),
-            arena.device_addr(c_al).unwrap(),
-            1,
-            N as i32,
-            None,
-            &[],
-        )
-        .unwrap();
+    {
+        let mut scope = arena.disjoint_scope();
+        let a_ref = scope.ref_alloc::<u16>(a_al, 0, N).unwrap();
+        let b_ref = scope.ref_alloc::<u16>(b_al, 0, N).unwrap();
+        let c_mut = scope.mut_alloc::<u16>(c_al, 0, N).unwrap();
+        xedeek_l0::MiscKernels::new(&catalog)
+            .residual_add_f16(
+                rt.compute().unwrap(),
+                a_ref,
+                b_ref,
+                c_mut,
+                1,
+                N as i32,
+                None,
+                &[],
+            )
+            .unwrap();
+    }
     rt.compute().unwrap().synchronize().unwrap();
     {
         let (slab, out_host, copy) = (

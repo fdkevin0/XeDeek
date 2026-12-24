@@ -2,14 +2,13 @@
 //! speculative verification, device-side hot MoE batch grouping, and GDN/QSA/PLE rollback.
 
 use xedeek_l0::{
-    DeviceBuffer, Event, EventPool, GdnKernels, GdnRestoreReplay36lArgs, PinnedHostBuffer,
+    AttnKernels, DeviceBuffer, Event, EventPool, GdnKernels, GdnRestoreReplay36lArgs, MiscKernels,
+    PinnedHostBuffer,
 };
 
-use crate::causal_target::capture_aux_slice;
 use crate::dflash2::runner::DFlash2Runner;
 use crate::flash_next::decode::moe::{run_single_moe_step, SingleMoeRoutes};
 use crate::flash_next::decode::run_target_moe;
-use crate::flash_next::kernels::qsa_indexer_prep_qk;
 use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
 use crate::flash_next::model_types::{BatchDecodeScratch, LayerDeviceWeights, LoadedModel};
 use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M};
@@ -468,8 +467,7 @@ impl VerifyWorkspace {
         row: usize,
     ) -> Result<(), EngineError> {
         let list = model.runtime.compute()?;
-        capture_aux_slice(
-            &model.catalog,
+        MiscKernels::new(&model.catalog).capture_aux_slice(
             list,
             mixed_addr,
             self.d_aux_hidden_addr()
@@ -479,6 +477,8 @@ impl VerifyWorkspace {
             model.config.hidden_size as i32,
             self.aux_plan.num_aux(),
             slot,
+            None,
+            &[],
         )?;
         Ok(())
     }
@@ -1003,8 +1003,7 @@ impl VerifyWorkspace {
                     )?;
                     if n_valid > 0 && self.qsa_snap.replayed {
                         if let Some(rqk) = g.d_qsa_replay_qk.as_ref() {
-                            qsa_indexer_prep_qk(
-                                &model.catalog,
+                            AttnKernels::new(&model.catalog).qsa_indexer_prep_qk(
                                 list,
                                 rqk.device_addr() + (qi * MAX_VERIFY_M * qkd * 2) as u64,
                                 qsa.idx_q_norm.opt_addr(),

@@ -7,7 +7,7 @@ use xedeek_core::{
 };
 use xedeek_hf::{loader_has_nvfp4, loader_has_prequant, CheckpointSource, SafetensorsLoader};
 use xedeek_l0::{
-    DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context, MiscKernels, MlaKernels,
+    DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context, MlaKernels,
     PinnedHostBuffer, W4a16Kernels,
 };
 
@@ -445,43 +445,6 @@ impl DenseMlpWeights {
             gate_up_gs,
             down,
         })
-    }
-
-    /// Runs `rmsnorm(d_residual, mlp_norm) -> gate_up+SwiGLU -> down + d_residual`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "dispatches complete dense MLP block with optional Q8 up scratch and NVFP4 sequence buffer"
-    )]
-    pub(crate) fn dispatch(
-        &self,
-        catalog: &KernelCatalog,
-        list: &mut ImmediateList,
-        d_residual: u64,
-        mlp_norm: u64,
-        d_norm: u64,
-        d_mlp_mid: u64,
-        d_mlp_up: Option<u64>,
-        nvfp4_seq: Option<&DenseNvfp4SeqBuf>,
-        m: i32,
-        hidden: i32,
-        inter: i32,
-        eps: f32,
-    ) -> Result<(), EngineError> {
-        MiscKernels::new(catalog).rmsnorm(
-            list,
-            d_residual,
-            mlp_norm,
-            d_norm,
-            m,
-            hidden,
-            eps,
-            None,
-            &[],
-        )?;
-        self.dispatch_from_norm(
-            catalog, list, d_norm, d_mlp_mid, d_mlp_up, d_residual, d_residual, nvfp4_seq, m,
-            hidden, inter,
-        )
     }
 
     /// Runs `gate_up+SwiGLU -> down(d_mlp_mid) + d_res_add -> d_out` from pre-normalized `d_norm`.

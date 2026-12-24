@@ -6,10 +6,7 @@ use crate::kv::{KvError, KV_PAGE_TOKENS};
 use crate::EngineError;
 use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
 use xedeek_core::ModelConfig;
-use xedeek_l0::{
-    ComputeSink, DeviceArena, DeviceBuffer, HotKernel, ImmediateList, KernelCatalog, L0Context,
-    L0Result, PinnedHostBuffer,
-};
+use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 
 macro_rules! ensure_plan {
     ($c:expr, $m:expr) => {
@@ -630,76 +627,6 @@ impl PagedKvDevice {
     }
 }
 
-const DENSE_HEAD_DIM: i32 = 128;
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "thin Level Zero kernel dispatch wrapper mirroring fused QK-norm/RoPE/KV-write ABI"
-)]
-pub fn fused_qknorm_rope_kvwrite<S: ComputeSink + ?Sized>(
-    catalog: &KernelCatalog,
-    sink: &mut S,
-    qkv: u64,
-    q_norm: Option<u64>,
-    k_norm: Option<u64>,
-    rope_cos: u64,
-    rope_sin: u64,
-    q_out: u64,
-    k_pages: u64,
-    k_scales: u64,
-    v_pages: u64,
-    v_scales: u64,
-    page_table: u64,
-    m: i32,
-    pos_start_imm: i32,
-    pos_start_dev: Option<u64>,
-    n_heads: i32,
-    n_kv_heads: i32,
-    eps: f32,
-    is_q4: bool,
-) -> L0Result<()> {
-    xedeek_l0::ensure_l0_arg!(
-        m > 0 && n_heads > 0 && n_kv_heads > 0 && (n_heads % n_kv_heads) == 0,
-        "fused_qknorm_rope_kvwrite invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}"
-    );
-    let has_qk_norm = q_norm.is_some() && k_norm.is_some();
-    let kernel = catalog.hot_kernel(HotKernel::FusedQknormRopeKvwrite { has_qk_norm, is_q4 })?;
-    let (total_heads, q_dim, kv_dim) = (
-        n_heads + 2 * n_kv_heads,
-        n_heads * DENSE_HEAD_DIM,
-        n_kv_heads * DENSE_HEAD_DIM,
-    );
-    let params = xedeek_l0::FusedQknormRopeKvwriteParams {
-        qkv,
-        q_norm: if has_qk_norm { q_norm.unwrap_or(0) } else { 0 },
-        k_norm: if has_qk_norm { k_norm.unwrap_or(0) } else { 0 },
-        rope_cos,
-        rope_sin,
-        q_out,
-        page_table,
-        k_pages,
-        k_scales,
-        v_pages,
-        v_scales,
-        pos_start_dev: pos_start_dev.unwrap_or(0),
-        total_heads,
-        pos_start_imm,
-        qkv_dim: q_dim + 2 * kv_dim,
-        n_heads,
-        q_dim,
-        n_kv_heads,
-        kv_dim,
-        eps: if has_qk_norm { eps } else { 0.0 },
-    };
-    let args = xedeek_l0::launch_args![pod: &params.to_le_bytes()];
-    sink.exec_2d(
-        kernel,
-        (8, 1),
-        (((total_heads + 7) / 8) as u32, m as u32),
-        &args,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,6 +637,7 @@ mod tests {
         use crate::causal_target::upload_buf;
         use crate::models::loader::upload_rope_tables_buf;
         use half::f16;
+        use xedeek_l0::KernelCatalog;
 
         let ctx = L0Context::new()?;
         let catalog = KernelCatalog::load_from_dir(&ctx, xedeek_l0::resolve_kernels_path())?;
@@ -732,8 +660,7 @@ mod tests {
         let norm = upload_buf(&ctx, list, bytemuck::cast_slice(&[127.0f32; 128]))?;
         let (cos, sin) = upload_rope_tables_buf(&ctx, list, 1, 128, 1e6, None, None, None)?;
         let out = DeviceBuffer::alloc_aligned(&ctx, 256)?;
-        fused_qknorm_rope_kvwrite(
-            &catalog,
+        xedeek_l0::AttnKernels::new(&catalog).fused_qknorm_rope_kvwrite(
             list,
             qkv.device_addr(),
             Some(norm.device_addr()),

@@ -1,7 +1,6 @@
 //! Batched (`M=B`) continuous-batching decode pipeline and batched MoE execution.
 
 use crate::causal_target::ExpertQuant;
-use crate::flash_next::kernels::gdn_ab_proj_f16;
 use crate::flash_next::model_config_types::MAX_FLASH_NEXT_BATCH_SIZE;
 use crate::flash_next::model_types::{
     BatchDecodeScratch, GdnLayerDeviceWeights, LoadedModel, QsaLayerDeviceWeights,
@@ -45,8 +44,7 @@ fn run_batch_gdn_mixer(
     }
     let has_z = run_gdn_qkv_z_proj(model, gdn, model.ws.gdn_qkv.addr, b_i32)?;
     let list = model.runtime.compute()?;
-    gdn_ab_proj_f16(
-        &model.catalog,
+    xedeek_l0::GdnKernels::new(&model.catalog).gdn_ab_proj_f16(
         list,
         model.ws.norm.addr,
         gdn.a_w.addr,

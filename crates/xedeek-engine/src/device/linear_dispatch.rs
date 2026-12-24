@@ -582,9 +582,8 @@ pub(crate) fn dispatch_shared_gu_silu<S: ComputeSink + ?Sized>(
             )?;
         }
         WeightQuant::W4A16G128 => {
-            crate::kernels::fused_w4a16_gate_up_silu(
-                catalog, sink, x, w, s, out_mid, m, inter, hidden,
-            )?;
+            xedeek_l0::W4a16Kernels::new(catalog)
+                .fused_w4a16_gate_up_silu(sink, x, w, s, out_mid, m, inter, hidden)?;
         }
     }
     Ok(())

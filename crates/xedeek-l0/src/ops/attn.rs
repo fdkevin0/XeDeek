@@ -122,6 +122,93 @@ define_args! {
     }
 }
 
+/// Parameters for [`AttnKernels::qsa_indexer_score_topk`] matching C++ `QsaIndexerParams`.
+#[derive(Debug, Clone, Copy)]
+pub struct QsaIndexerLaunchParams {
+    /// Number of indexer query heads (must be `4`).
+    pub num_q_heads: i32,
+    /// Indexer head dimension (must be `128`).
+    pub head_dim: i32,
+    /// Compressed indexer block size in tokens (typically `4` or `16`).
+    pub compress: i32,
+    /// Sparse KV selection token budget (e.g. `2048`).
+    pub budget: i32,
+    /// Active KV token count (overridden by `step_buf->n_kv` when non-zero).
+    pub kv_len: i32,
+    /// Launch upper bound in compressed blocks (`0` uses `ceil(kv_len / compress)`).
+    pub max_blocks: i32,
+    /// Attention score scale (`1 / sqrt(head_dim)`).
+    pub scale: f32,
+    /// Apply ReLU before weighted head reduction.
+    pub use_relu: bool,
+}
+
+impl Default for QsaIndexerLaunchParams {
+    fn default() -> Self {
+        Self {
+            num_q_heads: 4,
+            head_dim: 128,
+            compress: 4,
+            budget: 2048,
+            kv_len: 0,
+            max_blocks: 0,
+            scale: 1.0 / (128.0_f32).sqrt(),
+            use_relu: true,
+        }
+    }
+}
+
+impl GqaUsmSparseDecode256Args {
+    #[inline]
+    fn to_pod_params(
+        self,
+        attn_gate: u64,
+        out: u64,
+    ) -> crate::pack::pod_abi::GqaUsmSparseDecode256Params {
+        crate::pack::pod_abi::GqaUsmSparseDecode256Params {
+            q_rot: self.q_rot,
+            attn_gate,
+            k_pages_v: self.kv_vram.k_pages,
+            k_scales_v: self.kv_vram.k_scales,
+            v_pages_v: self.kv_vram.v_pages,
+            v_scales_v: self.kv_vram.v_scales,
+            page_table_v: self.kv_vram.page_table,
+            k_pages_h: self.kv_host.k_pages,
+            k_scales_h: self.kv_host.k_scales,
+            v_pages_h: self.kv_host.v_pages,
+            v_scales_h: self.kv_host.v_scales,
+            page_table_h: self.kv_host.page_table,
+            row_slots: self.row_slots,
+            row_counts: self.row_counts,
+            out,
+            m: self.m,
+            n_heads: self.n_heads,
+            n_kv_heads: self.n_kv_heads,
+            gqa_ratio: self.n_heads / self.n_kv_heads,
+            q_dim: self.n_heads * 256,
+            row_slot_stride: self.row_slot_stride,
+            vram_cap_tokens: self.vram_cap_tokens,
+            pad: 0,
+        }
+    }
+}
+
+fn indexer_blocks(p: QsaIndexerLaunchParams, n_toks: i32) -> L0Result<(i32, i32)> {
+    ensure_l0_arg!(
+        p.num_q_heads == 4 && p.head_dim == 128 && p.compress > 0 && p.budget > 0,
+        "qsa_indexer invalid params"
+    );
+    let n_bid = ceil_div(n_toks, p.compress);
+    Ok((
+        n_bid,
+        if p.max_blocks > 0 {
+            p.max_blocks
+        } else {
+            n_bid
+        },
+    ))
+}
+
 define_kernel_facade!(
     /// Zero-cost borrowed facade for GQA/QSA and dense FlashAttention kernels.
     AttnKernels
@@ -445,31 +532,7 @@ impl AttnKernels<'_> {
         if gqa_ratio > 16 {
             return self.gqa_usm_sparse_decode_256(sink, p, signal, wait);
         }
-        let params_s1 = crate::pack::pod_abi::GqaUsmSparseDecode256Params {
-            q_rot: p.q_rot,
-            attn_gate: 0,
-            k_pages_v: p.kv_vram.k_pages,
-            k_scales_v: p.kv_vram.k_scales,
-            v_pages_v: p.kv_vram.v_pages,
-            v_scales_v: p.kv_vram.v_scales,
-            page_table_v: p.kv_vram.page_table,
-            k_pages_h: p.kv_host.k_pages,
-            k_scales_h: p.kv_host.k_scales,
-            v_pages_h: p.kv_host.v_pages,
-            v_scales_h: p.kv_host.v_scales,
-            page_table_h: p.kv_host.page_table,
-            row_slots: p.row_slots,
-            row_counts: p.row_counts,
-            out: split_scratch,
-            m: p.m,
-            n_heads: p.n_heads,
-            n_kv_heads: p.n_kv_heads,
-            gqa_ratio,
-            q_dim: p.n_heads * 256,
-            row_slot_stride: p.row_slot_stride,
-            vram_cap_tokens: p.vram_cap_tokens,
-            pad: 0,
-        };
+        let params_s1 = p.to_pod_params(0, split_scratch);
         let args_s1 = launch_args![pod: &params_s1.to_le_bytes()];
         self.launch_split_s1_s2(
             sink,
@@ -535,35 +598,14 @@ impl AttnKernels<'_> {
             p.vram_cap_tokens
         );
         let (has_gate, gate_idx) = resolve_gate(p.attn_gate, p.gate_type);
-        let params = crate::pack::pod_abi::GqaUsmSparseDecode256Params {
-            q_rot: p.q_rot,
-            attn_gate: if has_gate {
+        let params = p.to_pod_params(
+            if has_gate {
                 p.attn_gate.unwrap_or(0)
             } else {
                 0
             },
-            k_pages_v: p.kv_vram.k_pages,
-            k_scales_v: p.kv_vram.k_scales,
-            v_pages_v: p.kv_vram.v_pages,
-            v_scales_v: p.kv_vram.v_scales,
-            page_table_v: p.kv_vram.page_table,
-            k_pages_h: p.kv_host.k_pages,
-            k_scales_h: p.kv_host.k_scales,
-            v_pages_h: p.kv_host.v_pages,
-            v_scales_h: p.kv_host.v_scales,
-            page_table_h: p.kv_host.page_table,
-            row_slots: p.row_slots,
-            row_counts: p.row_counts,
-            out: p.attn_out,
-            m: p.m,
-            n_heads: p.n_heads,
-            n_kv_heads: p.n_kv_heads,
-            gqa_ratio: p.n_heads / p.n_kv_heads,
-            q_dim: p.n_heads * 256,
-            row_slot_stride: p.row_slot_stride,
-            vram_cap_tokens: p.vram_cap_tokens,
-            pad: 0,
-        };
+            p.attn_out,
+        );
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa256UsmSparseDecode { gate_idx },
             1d(GQA256_SPLITS, (p.m * p.n_heads) as u32),
@@ -662,6 +704,237 @@ impl AttnKernels<'_> {
                 ptr: p.kv.v_pages, ptr: p.kv.v_scales, ptr: p.attn_out,
             ],
             signal, wait
+        )
+    }
+
+    /// Launch `head_dim == 256` XMX causal GQA FlashAttention prefill (`m > 8`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+    )]
+    pub fn gqa_prefill_256<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        q_rot: u64,
+        attn_gate: Option<u64>,
+        k_pages: u64,
+        k_scales: u64,
+        v_pages: u64,
+        v_scales: u64,
+        page_table: u64,
+        attn_out: u64,
+        m: i32,
+        pos_start: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        gate_type: AttnGateType,
+    ) -> L0Result<()> {
+        check_gqa_dims("gqa_prefill_256", m, n_heads, n_kv_heads)?;
+        let (has_gate, gate_idx) = resolve_gate(attn_gate, gate_type);
+        let q_wg_tiles = ceil_div(m, 32);
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::Gqa256Prefill { gate_idx },
+            1d(16, n_heads * q_wg_tiles),
+            [i32: q_wg_tiles, i32: n_heads / n_kv_heads, i32: m, i32: pos_start, ptr: q_rot,
+             i32: n_heads * 256, ptr: page_table, i32: n_kv_heads, ptr: k_scales, ptr: k_pages,
+             ptr: v_pages, ptr: v_scales, if has_gate => { opt: attn_gate }, ptr: attn_out]
+        )
+    }
+
+    /// Launch `head_dim == 128` fused Q/K RMSNorm + RoPE + paged KV write (`Q8_0` or `Q4_0`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin Level Zero kernel dispatch wrapper mirroring fused QK-norm/RoPE/KV-write ABI"
+    )]
+    pub fn fused_qknorm_rope_kvwrite<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        qkv: u64,
+        q_norm: Option<u64>,
+        k_norm: Option<u64>,
+        rope_cos: u64,
+        rope_sin: u64,
+        q_out: u64,
+        k_pages: u64,
+        k_scales: u64,
+        v_pages: u64,
+        v_scales: u64,
+        page_table: u64,
+        m: i32,
+        pos_start_imm: i32,
+        pos_start_dev: Option<u64>,
+        n_heads: i32,
+        n_kv_heads: i32,
+        eps: f32,
+        is_q4: bool,
+    ) -> L0Result<()> {
+        check_gqa_dims("fused_qknorm_rope_kvwrite", m, n_heads, n_kv_heads)?;
+        let has_qk_norm = q_norm.is_some() && k_norm.is_some();
+        let (total_heads, q_dim, kv_dim) =
+            (n_heads + 2 * n_kv_heads, n_heads * 128, n_kv_heads * 128);
+        let params = crate::pack::pod_abi::FusedQknormRopeKvwriteParams {
+            qkv,
+            q_norm: if has_qk_norm { q_norm.unwrap_or(0) } else { 0 },
+            k_norm: if has_qk_norm { k_norm.unwrap_or(0) } else { 0 },
+            rope_cos,
+            rope_sin,
+            q_out,
+            page_table,
+            k_pages,
+            k_scales,
+            v_pages,
+            v_scales,
+            pos_start_dev: pos_start_dev.unwrap_or(0),
+            total_heads,
+            pos_start_imm,
+            qkv_dim: q_dim + 2 * kv_dim,
+            n_heads,
+            q_dim,
+            n_kv_heads,
+            kv_dim,
+            eps: if has_qk_norm { eps } else { 0.0 },
+        };
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::FusedQknormRopeKvwrite { has_qk_norm, is_q4 },
+            2d((8, 1), (ceil_div(total_heads, 8) as u32, m as u32)),
+            [pod: &params.to_le_bytes()]
+        )
+    }
+
+    /// Normalize QSA indexer Q/K and update compressed key cache (`4Q x 128`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors flat QSA indexer Q/K prep kernel launch operands"
+    )]
+    pub fn qsa_indexer_prep_qk<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        qk_f16: u64,
+        q_norm: Option<u64>,
+        k_norm: Option<u64>,
+        q_idx_out: Option<u64>,
+        k_idx_cache: Option<u64>,
+        m: i32,
+        pos_start_imm: i32,
+        pos_start_dev: Option<u64>,
+        compress: i32,
+        eps: f32,
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            m > 0 && compress > 0,
+            "qsa_indexer_prep_qk invalid dims: m={m}, compress={compress}"
+        );
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::QsaIndexerPrepQk, 1d(5, 1),
+            [opt: q_idx_out, ptr: qk_f16, i32: m, i32: 5 * 128, opt: q_norm, f32: 1.0 / 128.0, f32: eps,
+             opt: k_idx_cache, opt: pos_start_dev, i32: pos_start_imm, i32: compress, opt: k_norm,
+             f32: 1.0 / (compress as f32)]
+        )
+    }
+
+    /// Batched `m`-row QSA indexer Q/K normalization + compressed K-cache update (`4Q x 128`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors flat batched QSA indexer Q/K prep kernel launch operands"
+    )]
+    pub fn qsa_indexer_prep_qk_batched<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        qk_f16: u64,
+        q_norm: Option<u64>,
+        k_norm: Option<u64>,
+        q_idx_out: Option<u64>,
+        k_idx_cache: Option<u64>,
+        k_idx_causal_out: Option<u64>,
+        m: i32,
+        pos_start_imm: i32,
+        pos_start_dev: Option<u64>,
+        compress: i32,
+        eps: f32,
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            m > 0 && compress > 0,
+            "qsa_indexer_prep_qk_batched invalid dims: m={m}, compress={compress}"
+        );
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::QsaIndexerPrepQkBatched, 1d(5, 1),
+            [opt: q_idx_out, opt: q_norm, i32: m, ptr: qk_f16, i32: 5 * 128, f32: 1.0 / 128.0, f32: eps,
+             opt: k_idx_cache, opt: k_norm, opt: pos_start_dev, i32: pos_start_imm, i32: compress,
+             f32: 1.0 / (compress as f32), opt: k_idx_causal_out]
+        )
+    }
+
+    /// Score compressed indexer blocks and run 4-pass radix Top-K block selection.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors flat QSA indexer score+topk kernel launch operands"
+    )]
+    pub fn qsa_indexer_score_topk<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        q_idx: u64,
+        k_idx: u64,
+        head_weights: Option<u64>,
+        scores_scratch: u64,
+        out_indices: u64,
+        out_count: Option<u64>,
+        params: QsaIndexerLaunchParams,
+        step_buf: Option<u64>,
+    ) -> L0Result<()> {
+        let (n_bid, launch_blocks) = indexer_blocks(params, params.kv_len)?;
+        ensure_l0_arg!(
+            launch_blocks > 0 || step_buf.is_some(),
+            "qsa_indexer_score_topk: kv_len <= 0"
+        );
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::QsaIndexerScoreTopkStage1, 1d(16, ceil_div(launch_blocks, 16)),
+            [opt: step_buf, i32: n_bid, ptr: k_idx, ptr: q_idx, f32: params.scale,
+             bool: params.use_relu, opt: head_weights, ptr: scores_scratch]
+        )?;
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::QsaIndexerScoreTopkStage2, 1d(32, 1),
+            [opt: step_buf, i32: params.kv_len, i32: n_bid, i32: params.budget, ptr: out_indices,
+             opt: out_count, i32: params.compress, ptr: scores_scratch]
+        )
+    }
+
+    /// Batched `m`-row causal QSA indexer scoring + 4-pass radix Top-K selection.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors flat batched QSA indexer score+topk kernel launch operands"
+    )]
+    pub fn qsa_indexer_score_topk_batched<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        q_idx: u64,
+        k_idx: u64,
+        k_idx_causal: Option<u64>,
+        head_weights: Option<u64>,
+        scores_scratch: u64,
+        out_indices: u64,
+        out_count: u64,
+        m: i32,
+        score_stride: i32,
+        out_stride: i32,
+        pos_start_imm: i32,
+        pos_start_dev: Option<u64>,
+        params: QsaIndexerLaunchParams,
+    ) -> L0Result<()> {
+        let (_, lb) = indexer_blocks(params, pos_start_imm + m)?;
+        ensure_l0_arg!(
+            m > 0 && out_stride >= params.budget && lb > 0 && score_stride >= lb,
+            "qsa_indexer_score_topk_batched invalid params"
+        );
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::QsaIndexerScoreTopkBatchedStage1, 1d(16, ceil_div(lb, 16)),
+            [opt: pos_start_dev, i32: pos_start_imm, i32: m, i32: params.compress, ptr: q_idx,
+             opt: k_idx_causal, ptr: k_idx, ptr: scores_scratch, i32: score_stride,
+             opt: head_weights, f32: params.scale, bool: params.use_relu]
+        )?;
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::QsaIndexerScoreTopkBatchedStage2, 1d(32, m),
+            [opt: pos_start_dev, i32: pos_start_imm, i32: params.compress, ptr: scores_scratch,
+             i32: score_stride, ptr: out_indices, i32: out_stride, i32: params.budget, ptr: out_count]
         )
     }
 }

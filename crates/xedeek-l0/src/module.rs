@@ -150,12 +150,15 @@ impl KernelArg {
 /// Arguments are bound by 0-based `arg_index` matching `.ze_info` `payload_arguments`.
 ///
 /// ```
-/// use xedeek_l0::LaunchArgs;
+/// use xedeek_l0::{LaunchArgs, SyntheticDeviceRegion};
 ///
+/// let input = SyntheticDeviceRegion::new(0x1000_0000, 64).unwrap();
+/// let mut output = SyntheticDeviceRegion::new(0x2000_0000, 64).unwrap();
 /// let args = LaunchArgs::new()
-///     .scalar_u64(16)
+///     .buf_ref(input.as_typed_ref::<u16>().unwrap())
+///     .buf_mut(output.as_typed_mut::<u16>().unwrap())
 ///     .scalar_f32(1e-6);
-/// assert_eq!(args.len(), 2);
+/// assert_eq!(args.len(), 3);
 /// ```
 #[derive(Debug, Default, Clone)]
 pub struct LaunchArgs {
@@ -200,8 +203,15 @@ impl LaunchArgs {
 
     /// Append a raw device USM address (e.g., an offset slice inside a `DeviceBuffer`).
     #[inline]
-    pub fn device_addr(mut self, addr: u64) -> Self {
+    pub(crate) fn device_addr(mut self, addr: u64) -> Self {
         self.args.push(KernelArg::DevicePtr(addr));
+        self
+    }
+
+    /// Record whether an internal typed-op dispatch includes any synthetic offline buffer.
+    #[inline]
+    pub(crate) fn with_synthetic(mut self, synthetic: bool) -> Self {
+        self.has_synthetic |= synthetic;
         self
     }
 
@@ -283,7 +293,7 @@ impl LaunchArgs {
 
     /// Append a `u64` argument matching `schemas[self.len()]` (`DevicePtr` or scalar `u64`).
     #[inline]
-    pub fn u64_for_schema(self, schemas: &[ZeArgSchema], v: u64) -> Self {
+    pub(crate) fn u64_for_schema(self, schemas: &[ZeArgSchema], v: u64) -> Self {
         match schemas.get(self.args.len()).map(|s| s.kind) {
             Some(ZeArgKind::DevicePtr { .. }) => self.device_addr(v),
             _ => self.scalar_u64(v),
@@ -316,9 +326,7 @@ impl LaunchArgs {
 
 /// Builds a [`LaunchArgs`] list from typed kernel ABI arguments in exact Clang capture order.
 ///
-/// Supported tags: `i32`, `u64`, `f32`, `bool`, `ptr` (`u64`), `opt` (`Option<u64>` -> `0`),
-/// `pod` (`&[u8]` -> `pod_bytes`), `slm` (`usize` -> `local_mem`), `if cond => { ... }`.
-#[macro_export]
+/// Crate-internal so raw `ptr:`/`opt:`/`u64s:` tags cannot escape `xedeek-l0`.
 macro_rules! launch_args {
     (@push $args:ident $(,)?) => {};
     (@push $args:ident, i32: $v:expr $(, $($rest:tt)*)?) => { $args = $args.scalar_i32($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
@@ -333,6 +341,7 @@ macro_rules! launch_args {
     (@push $args:ident, opt: $v:expr $(, $($rest:tt)*)?) => { $args = $args.device_addr($v.unwrap_or(0)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, pod: $v:expr $(, $($rest:tt)*)?) => { $args = $args.pod_bytes($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, slm: $v:expr $(, $($rest:tt)*)?) => { $args = $args.local_mem($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, synthetic: $v:expr $(, $($rest:tt)*)?) => { $args = $args.with_synthetic($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, u64s($schemas:expr): $v:expr $(, $($rest:tt)*)?) => { $args = $args.u64_for_schema($schemas, $v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, if $cond:expr => { $($inner:tt)* } $(, $($rest:tt)*)?) => {
         if $cond { $crate::launch_args!(@push $args, $($inner)*); }
@@ -349,6 +358,7 @@ macro_rules! launch_args {
         __args
     }};
 }
+pub(crate) use launch_args;
 
 struct ModuleInner {
     ctx: L0Context,
@@ -878,5 +888,25 @@ mod tests {
             .local_mem(0)
             .pod_bytes(&[0u8; 40]);
         assert!(validate_launch_args("test_k", &schemas, bad_local.as_slice()).is_err());
+    }
+
+    #[test]
+    fn launch_args_macro_typed_tags_preserve_addresses_and_synthetic_flag() {
+        use crate::memory::typed_buf::SyntheticDeviceRegion;
+
+        let reg_x = SyntheticDeviceRegion::new(0x1000_0000, 64).unwrap();
+        let mut reg_out = SyntheticDeviceRegion::new(0x2000_0000, 64).unwrap();
+        let mut reg_toks = SyntheticDeviceRegion::new(0x3000_0000, 16).unwrap();
+        let args = launch_args![
+            buf_ref: reg_x.as_typed_ref::<u16>().unwrap(),
+            buf_mut: reg_out.as_typed_mut::<u16>().unwrap(),
+            opt_buf_ref: Option::<DevBufRef<'_, u16>>::None,
+            opt_buf_mut: Some(reg_toks.as_typed_mut::<i32>().unwrap()),
+        ];
+        assert!(args.has_synthetic());
+        assert_eq!(args.args()[0].as_device_ptr(), Some(reg_x.device_addr()));
+        assert_eq!(args.args()[1].as_device_ptr(), Some(reg_out.device_addr()));
+        assert_eq!(args.args()[2].as_device_ptr(), Some(0));
+        assert_eq!(args.args()[3].as_device_ptr(), Some(reg_toks.device_addr()));
     }
 }

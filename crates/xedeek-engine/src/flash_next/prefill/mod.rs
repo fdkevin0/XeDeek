@@ -4,15 +4,14 @@
 pub(crate) mod moe;
 mod waves;
 
-use xedeek_l0::{DeviceArena, Event, ImmediateList, PinnedHostBuffer};
+use xedeek_l0::{
+    AttnKernels, DeviceArena, Event, ImmediateList, PinnedHostBuffer, QsaIndexerLaunchParams,
+};
 
 use crate::flash_next::decode::{
     attn_hc_fuse_params, dispatch_gqa_decode_256, forward_single_token_slot, run_dense_qsa_kvwrite,
     run_gdn_layer_contiguous, run_layer_attn_norm, run_layer_post_attn, run_ple_at_layer_slot,
     run_qsa_qkv_proj, run_target_moe, run_target_qsa, GdnRecurrentMode, SingleTokenDecodeOpts,
-};
-use crate::flash_next::kernels::{
-    gqa_prefill_256, qsa_indexer_prep_qk, qsa_indexer_score_topk, QsaIndexerLaunchParams,
 };
 use crate::flash_next::loader::experts::apply_prompt_hot_fill;
 use crate::flash_next::model_types::{DevSlice, LoadedModel, TokenMixerDeviceWeights};
@@ -285,8 +284,8 @@ fn launch_gqa(
             cfg.num_key_value_heads as i32,
         );
         let (cat, list) = (&model.catalog, model.runtime.compute()?);
-        gqa_prefill_256(
-            cat, list, qr, gate, kp, ks, vp, vs, pt, ao, m, n_base, nh, nkv, gt,
+        AttnKernels::new(cat).gqa_prefill_256(
+            list, qr, gate, kp, ks, vp, vs, pt, ao, m, n_base, nh, nkv, gt,
         )?;
         return Ok(());
     }
@@ -371,9 +370,8 @@ fn run_prefill_qsa_host_sparse_large_chunk(
             qsa.idx_k_norm.opt_addr(),
         );
         let (qi_o, ki_o) = (Some(ws.qsa_q_idx.addr), k_idx.opt_addr());
-        qsa_indexer_prep_qk(
-            cat, list, ix, iqn, ikn, qi_o, ki_o, m_i, pos_i, None, comp, eps,
-        )?;
+        let attn = AttnKernels::new(cat);
+        attn.qsa_indexer_prep_qk(list, ix, iqn, ikn, qi_o, ki_o, m_i, pos_i, None, comp, eps)?;
         let lp = QsaIndexerLaunchParams {
             compress: comp,
             budget,
@@ -386,7 +384,7 @@ fn run_prefill_qsa_host_sparse_large_chunk(
             ws.qsa_indices.addr,
             Some(ws.qsa_count.addr),
         );
-        qsa_indexer_score_topk(cat, list, qi, ki, wt, sc, id, cnt, lp, None)?;
+        attn.qsa_indexer_score_topk(list, qi, ki, wt, sc, id, cnt, lp, None)?;
     }
     let n_base = stage_host_sparse_kv_layer_slot(model, slot, q_idx, pos_start, m, has_ix)?;
     launch_gqa(model, vram_kv, has_g, m_i, n_base as i32)

@@ -627,20 +627,21 @@ impl PagedCausalState {
     ) -> Result<(), EngineError> {
         match lw.channel {
             PagedChannelMixer::Dense { mlp, inter } => {
+                let _ = eps;
+                self.rmsnorm_residual(lw.mlp_norm, m_i32)?;
                 let list = self.runtime.compute()?;
-                mlp.dispatch(
+                mlp.dispatch_from_norm(
                     &self.catalog,
                     list,
-                    self.ws.s.d_residual.addr,
-                    lw.mlp_norm.addr,
                     self.ws.s.d_norm.addr,
                     self.ws.s.d_mlp_mid.addr,
                     self.ws.s.d_mlp_up.opt_addr(),
+                    self.ws.s.d_residual.addr,
+                    self.ws.s.d_residual.addr,
                     self.ws.nvfp4_seq.as_ref(),
                     m_i32,
                     hidden,
                     inter,
-                    eps,
                 )
             }
             PagedChannelMixer::HybridMoe {
@@ -686,7 +687,7 @@ impl PagedCausalState {
                         hot: &hot_experts,
                         sc: &self.ws.moe,
                         d_norm: self.ws.s.d_norm,
-                        d_res: self.ws.s.d_residual.addr,
+                        d_res: self.ws.s.d_residual,
                         pass,
                     },
                     &mut gpu,

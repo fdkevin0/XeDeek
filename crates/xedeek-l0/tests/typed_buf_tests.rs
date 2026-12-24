@@ -525,7 +525,7 @@ fn typed_inplace_ops_dispatch_disjoint_arena_views_on_recording_sink() {
         let acc = scope.mut_slice(y_sl).unwrap();
         let addend = scope.ref_slice(add_sl).unwrap();
         xedeek_l0::MiscKernels::new(&cat)
-            .residual_add_f16_inplace_typed(&mut sink, acc, addend, 2, 256, None, &[])
+            .residual_add_f16_inplace(&mut sink, acc, addend, 2, 256, None, &[])
             .unwrap();
     }
     assert_eq!(sink.launch_count(), 2);

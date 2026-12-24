@@ -497,7 +497,7 @@ impl FlashNextSpecSession<'_> {
             copy_recent_window(&mut self.draft_rec, ctx.recent, self.penalty_window);
         }
         let mut first = Some(if self.pend_len > 0 {
-            let hc = self.model.ws.x_hc.addr;
+            let hc = self.model.ws.x_hc;
             mtp.draft_from_verify_hc(
                 self.model,
                 &self.pend_toks[..self.pend_len],

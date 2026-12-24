@@ -1,9 +1,8 @@
 //! Shared device execution primitives used by both `M=1` decode and chunked prefill.
 
 use xedeek_core::quant::kv_q4::KvQ4G32Spec;
-use xedeek_l0::{DeviceBuffer, ImmediateList, PinnedHostBuffer};
+use xedeek_l0::{DeviceBuffer, ImmediateList, MiscKernels, PinnedHostBuffer};
 
-use crate::flash_next::kernels::{dhc_4stream_rmsnorm_inject_post, dhc_gated_mix, dhc_silu_pad};
 use crate::flash_next::model_config_types::{DhcFusedLaunchArgs, OP_TAG_DHC};
 use crate::flash_next::model_types::{
     DevSlice, DynamicHcDeviceWeights, LoadedModel, QsaHostSparseKv, QsaLayerKvBuffers,
@@ -505,11 +504,12 @@ pub fn run_dynamic_hc_input(
             .map_err(EngineError::from);
     }
     let (nw, inj) = (dhc.hc_norm.addr, dhc.inject_w.opt_addr());
-    dhc_4stream_rmsnorm_inject_post(cat, list, x_hc.addr, nw, inj, normed, out_post, h, eps, m)?;
+    let misc = MiscKernels::new(cat);
+    misc.dhc_4stream_rmsnorm_inject_post(list, x_hc.addr, nw, inj, normed, out_post, h, eps, m)?;
     dhc.down_linear_f16(cat, list, normed, mid, m)?;
-    dhc_silu_pad(cat, list, mid, mid_pad, dhc.lowrank, dhc.up_k_pad, m)?;
+    misc.dhc_silu_pad(list, mid, mid_pad, dhc.lowrank, dhc.up_k_pad, m)?;
     dhc.up_linear_f16(cat, list, mid_pad, gate, m)?;
-    dhc_gated_mix(cat, list, gate, normed, out_mixed.addr, h, m)?;
+    misc.dhc_gated_mix(list, gate, normed, out_mixed.addr, h, m)?;
     Ok(())
 }
 

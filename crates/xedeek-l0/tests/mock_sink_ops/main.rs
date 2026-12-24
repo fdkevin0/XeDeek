@@ -24,6 +24,7 @@ use xedeek_l0::{
 };
 
 mod core_ops;
+mod engine_kernels;
 mod extended_moe_ops;
 mod extended_ops;
 mod model_ops;

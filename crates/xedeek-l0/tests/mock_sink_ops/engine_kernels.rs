@@ -1,7 +1,7 @@
-use super::*;
 use xedeek_l0::{
-    resolve_kernels_path, resolve_pack_path, GroupCount, GroupSize, L0Error, RecordingComputeSink,
-    ZebinPack,
+    resolve_kernels_path, resolve_pack_path, AttnGateType, AttnKernels, GdnKernels, GroupCount,
+    GroupSize, KernelCatalog, L0Error, L0Result, MoeKernels, RecordingComputeSink,
+    SharedGuFusedArgs, W4a16Kernels, ZebinPack,
 };
 
 type HcShared = (Option<u64>, Option<u64>, Option<(u64, u64, u64)>);
@@ -69,8 +69,7 @@ impl TestBufs {
         dims: (i32, i32, i32),
         gate: AttnGateType,
     ) -> L0Result<()> {
-        gdn_chunked_prefill(
-            cat,
+        GdnKernels::new(cat).gdn_chunked_prefill(
             sink,
             self.x,
             z,
@@ -98,8 +97,8 @@ impl TestBufs {
         dims: (i32, i32, i32, i32),
         gate: AttnGateType,
     ) -> L0Result<()> {
-        gqa_prefill_256(
-            cat, sink, self.x, gate_ptr, self.aux0, self.aux1, self.aux2, self.aux3, self.meta0,
+        AttnKernels::new(cat).gqa_prefill_256(
+            sink, self.x, gate_ptr, self.aux0, self.aux1, self.aux2, self.aux3, self.meta0,
             self.out, dims.0, dims.1, dims.2, dims.3, gate,
         )
     }
@@ -112,9 +111,9 @@ impl TestBufs {
         dims: (i32, i32, i32),
         cap: f32,
     ) -> L0Result<()> {
-        moe_gate_up_swiglu_grouped(
-            cat, sink, is_w3, self.x, self.qw, self.sc, self.meta0, self.meta1, self.meta2,
-            self.meta3, self.out, dims.0, dims.1, dims.2, cap, cap,
+        MoeKernels::new(cat).moe_gate_up_swiglu_grouped(
+            sink, is_w3, self.x, self.qw, self.sc, self.meta0, self.meta1, self.meta2, self.meta3,
+            self.out, dims.0, dims.1, dims.2, cap, cap,
         )
     }
 
@@ -126,10 +125,10 @@ impl TestBufs {
         dims: (i32, i32, i32, i32),
         residual: Option<u64>,
     ) -> L0Result<()> {
-        moe_down_grouped_accum(
-            cat, sink, is_w3, self.x, self.qw, self.sc, self.meta0, self.meta1, self.meta2,
-            self.meta3, self.meta4, self.meta5, self.aux0, self.out, dims.0, 8, dims.1, dims.2,
-            dims.3, residual,
+        MoeKernels::new(cat).moe_down_grouped_accum(
+            sink, is_w3, self.x, self.qw, self.sc, self.meta0, self.meta1, self.meta2, self.meta3,
+            self.meta4, self.meta5, self.aux0, self.out, dims.0, 8, dims.1, dims.2, dims.3,
+            residual,
         )
     }
 
@@ -140,8 +139,8 @@ impl TestBufs {
         dims: (i32, i32, i32, i32),
         shared: HcShared,
     ) -> L0Result<()> {
-        moe_w4a16_down_grouped_accum_hc_inject(
-            cat, sink, self.x, self.qw, self.sc, self.meta0, self.meta1, self.meta2, self.meta3,
+        MoeKernels::new(cat).moe_w4a16_down_grouped_accum_hc_inject(
+            sink, self.x, self.qw, self.sc, self.meta0, self.meta1, self.meta2, self.meta3,
             self.meta4, self.meta5, self.meta6, self.aux0, self.out, self.aux1, 4, shared.0,
             shared.1, 4, shared.2, dims.0, 8, dims.1, dims.2, dims.3,
         )
@@ -154,10 +153,10 @@ impl TestBufs {
         dims: (i32, i32, i32, i32),
         shared_gu: Option<SharedGuFusedArgs>,
     ) -> L0Result<()> {
-        moe_router_512_topk_with_hot_pack(
-            cat, sink, self.x, self.aux1, None, self.aux3, self.meta0, self.meta1, None, dims.0,
-            dims.1, dims.2, false, true, 1.0, 0.0, dims.2, None, None, None, dims.3, true, None,
-            None, None, shared_gu,
+        MoeKernels::new(cat).moe_router_512_topk_with_hot_pack(
+            sink, self.x, self.aux1, None, self.aux3, self.meta0, self.meta1, None, dims.0, dims.1,
+            dims.2, false, true, 1.0, 0.0, dims.2, None, None, None, dims.3, true, None, None,
+            None, shared_gu,
         )
     }
 
@@ -167,8 +166,7 @@ impl TestBufs {
         sink: &mut RecordingComputeSink,
         dims: (i32, i32, i32, i32),
     ) -> L0Result<()> {
-        moe_router_512_topk_with_hot_pack(
-            cat,
+        MoeKernels::new(cat).moe_router_512_topk_with_hot_pack(
             sink,
             self.x,
             self.aux1,
@@ -218,7 +216,9 @@ fn fused_w4a16_gate_up_silu_dispatches_all_tiers_and_rejects_bad_dims() {
     let (cat, mut sink, b) = setup_mock();
 
     // M=1 GEMV (sk=16, wg_tiles=1)
-    fused_w4a16_gate_up_silu(&cat, &mut sink, b.x, b.qw, b.sc, b.out, 1, 512, 2048).unwrap();
+    W4a16Kernels::new(&cat)
+        .fused_w4a16_gate_up_silu(&mut sink, b.x, b.qw, b.sc, b.out, 1, 512, 2048)
+        .unwrap();
     let l0 = sink.last_launch().unwrap();
     assert!(l0.kernel_name.contains("fused_gate_up_silu_m1ILi16EE"));
     assert_eq!(l0.group_size, GroupSize::new(16, 1, 1));
@@ -228,7 +228,9 @@ fn fused_w4a16_gate_up_silu_dispatches_all_tiers_and_rejects_bad_dims() {
     assert_eq!(l0.device_ptr(2), Some(b.x));
 
     // M=2 verify sk=16
-    fused_w4a16_gate_up_silu(&cat, &mut sink, b.x, b.qw, b.sc, b.out, 2, 512, 2048).unwrap();
+    W4a16Kernels::new(&cat)
+        .fused_w4a16_gate_up_silu(&mut sink, b.x, b.qw, b.sc, b.out, 2, 512, 2048)
+        .unwrap();
     let l1 = sink.last_launch().unwrap();
     assert!(l1
         .kernel_name
@@ -239,7 +241,9 @@ fn fused_w4a16_gate_up_silu_dispatches_all_tiers_and_rejects_bad_dims() {
     assert_eq!(l1.scalar_i32(7), Some(512));
 
     // M=4 verify sk=8 (inter > 512)
-    fused_w4a16_gate_up_silu(&cat, &mut sink, b.x, b.qw, b.sc, b.out, 4, 1024, 2048).unwrap();
+    W4a16Kernels::new(&cat)
+        .fused_w4a16_gate_up_silu(&mut sink, b.x, b.qw, b.sc, b.out, 4, 1024, 2048)
+        .unwrap();
     let l2 = sink.last_launch().unwrap();
     assert!(l2
         .kernel_name
@@ -248,7 +252,9 @@ fn fused_w4a16_gate_up_silu_dispatches_all_tiers_and_rejects_bad_dims() {
     assert_eq!(l2.group_count, GroupCount::new(32, 1, 1));
 
     // M=6 verify sk=4 (num_kg=4)
-    fused_w4a16_gate_up_silu(&cat, &mut sink, b.x, b.qw, b.sc, b.out, 6, 512, 512).unwrap();
+    W4a16Kernels::new(&cat)
+        .fused_w4a16_gate_up_silu(&mut sink, b.x, b.qw, b.sc, b.out, 6, 512, 512)
+        .unwrap();
     let l3 = sink.last_launch().unwrap();
     assert!(l3
         .kernel_name
@@ -256,7 +262,9 @@ fn fused_w4a16_gate_up_silu_dispatches_all_tiers_and_rejects_bad_dims() {
     assert_eq!(l3.group_count, GroupCount::new(8, 1, 1));
 
     // M>=24 prefill SLM
-    fused_w4a16_gate_up_silu(&cat, &mut sink, b.x, b.qw, b.sc, b.out, 32, 512, 2048).unwrap();
+    W4a16Kernels::new(&cat)
+        .fused_w4a16_gate_up_silu(&mut sink, b.x, b.qw, b.sc, b.out, 32, 512, 2048)
+        .unwrap();
     let l4 = sink.last_launch().unwrap();
     assert!(l4.kernel_name.contains("fused_gate_up_silu_prefill_slmERN"));
     assert_eq!(l4.group_size, GroupSize::new(16, 1, 1));
@@ -264,7 +272,9 @@ fn fused_w4a16_gate_up_silu_dispatches_all_tiers_and_rejects_bad_dims() {
     assert_eq!(l4.scalar_i32(3), Some(32));
 
     // 9..23 DPAS fallback
-    fused_w4a16_gate_up_silu(&cat, &mut sink, b.x, b.qw, b.sc, b.out, 16, 512, 2048).unwrap();
+    W4a16Kernels::new(&cat)
+        .fused_w4a16_gate_up_silu(&mut sink, b.x, b.qw, b.sc, b.out, 16, 512, 2048)
+        .unwrap();
     let l5 = sink.last_launch().unwrap();
     assert!(l5.kernel_name.contains("fused_gate_up_silu_dpasERN"));
     assert_eq!(l5.group_size, GroupSize::new(16, 1, 1));
@@ -272,15 +282,18 @@ fn fused_w4a16_gate_up_silu_dispatches_all_tiers_and_rejects_bad_dims() {
     assert_eq!(sink.launch_count(), 6);
 
     // Invalid dimensions
-    assert_invalid_arg(fused_w4a16_gate_up_silu(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.out, 0, 512, 2048,
-    ));
-    assert_invalid_arg(fused_w4a16_gate_up_silu(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.out, 1, 15, 2048,
-    ));
-    assert_invalid_arg(fused_w4a16_gate_up_silu(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.out, 1, 512, 64,
-    ));
+    assert_invalid_arg(
+        W4a16Kernels::new(&cat)
+            .fused_w4a16_gate_up_silu(&mut sink, b.x, b.qw, b.sc, b.out, 0, 512, 2048),
+    );
+    assert_invalid_arg(
+        W4a16Kernels::new(&cat)
+            .fused_w4a16_gate_up_silu(&mut sink, b.x, b.qw, b.sc, b.out, 1, 15, 2048),
+    );
+    assert_invalid_arg(
+        W4a16Kernels::new(&cat)
+            .fused_w4a16_gate_up_silu(&mut sink, b.x, b.qw, b.sc, b.out, 1, 512, 64),
+    );
     assert_eq!(sink.launch_count(), 6);
 }
 
@@ -395,10 +408,9 @@ fn gdn_ab_proj_f16_dispatches_k40_chunking_k16_and_rejects_bad_dims() {
     let (cat, mut sink, b) = setup_mock();
 
     // hidden % 1280 == 0 -> k_local=40, m=10 splits into cm=8 + cm=2
-    gdn_ab_proj_f16(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.out, b.aux0, 16, 2560, 10,
-    )
-    .unwrap();
+    GdnKernels::new(&cat)
+        .gdn_ab_proj_f16(&mut sink, b.x, b.qw, b.sc, b.out, b.aux0, 16, 2560, 10)
+        .unwrap();
     let launches = sink.take_launches();
     assert_eq!(launches.len(), 2);
     assert!(launches[0]
@@ -417,22 +429,26 @@ fn gdn_ab_proj_f16_dispatches_k40_chunking_k16_and_rejects_bad_dims() {
     assert_eq!(launches[1].device_ptr(7), Some(b.aux0 + 8 * 16 * 2));
 
     // hidden % 1280 != 0, m=1 -> k_local=16, no hidden/32 or num_v_heads scalars
-    gdn_ab_proj_f16(&cat, &mut sink, b.x, b.qw, b.sc, b.out, b.aux0, 8, 1024, 1).unwrap();
+    GdnKernels::new(&cat)
+        .gdn_ab_proj_f16(&mut sink, b.x, b.qw, b.sc, b.out, b.aux0, 8, 1024, 1)
+        .unwrap();
     let l = sink.last_launch().unwrap();
     assert!(l.kernel_name.contains("gdn_ab_proj_f16_implILi1ELi16EE"));
     assert_eq!(l.group_size, GroupSize::new(16, 1, 1));
     assert_eq!(l.args.len(), 6);
 
     // Invalid dimensions
-    assert_invalid_arg(gdn_ab_proj_f16(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.out, b.aux0, 0, 1024, 1,
-    ));
-    assert_invalid_arg(gdn_ab_proj_f16(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.out, b.aux0, 8, 30, 1,
-    ));
-    assert_invalid_arg(gdn_ab_proj_f16(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.out, b.aux0, 8, 1024, 0,
-    ));
+    assert_invalid_arg(
+        GdnKernels::new(&cat)
+            .gdn_ab_proj_f16(&mut sink, b.x, b.qw, b.sc, b.out, b.aux0, 0, 1024, 1),
+    );
+    assert_invalid_arg(
+        GdnKernels::new(&cat).gdn_ab_proj_f16(&mut sink, b.x, b.qw, b.sc, b.out, b.aux0, 8, 30, 1),
+    );
+    assert_invalid_arg(
+        GdnKernels::new(&cat)
+            .gdn_ab_proj_f16(&mut sink, b.x, b.qw, b.sc, b.out, b.aux0, 8, 1024, 0),
+    );
     assert_eq!(sink.launch_count(), 1);
 }
 
@@ -441,10 +457,11 @@ fn moe_w4a16_gate_up_swiglu_dispatches_sk_softcap_and_rejects_bad_dims() {
     let (cat, mut sink, b) = setup_mock();
 
     // Auto sk=8, no softcap
-    moe_w4a16_gate_up_swiglu(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.meta0, b.out, 4, 256, 2048, 0.0, 0.0, 0,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_w4a16_gate_up_swiglu(
+            &mut sink, b.x, b.qw, b.sc, b.meta0, b.out, 4, 256, 2048, 0.0, 0.0, 0,
+        )
+        .unwrap();
     let l0 = sink.last_launch().unwrap();
     assert!(l0.kernel_name.contains("moe_gate_up_swiglu_implILi8ELb0EE"));
     assert_eq!(l0.group_size, GroupSize::new(16, 1, 1));
@@ -452,10 +469,11 @@ fn moe_w4a16_gate_up_swiglu_dispatches_sk_softcap_and_rejects_bad_dims() {
     assert_eq!(l0.args.len(), 11);
 
     // Explicit sk=4, with softcap
-    moe_w4a16_gate_up_swiglu(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.meta0, b.out, 2, 256, 512, 7.0, 7.0, 4,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_w4a16_gate_up_swiglu(
+            &mut sink, b.x, b.qw, b.sc, b.meta0, b.out, 2, 256, 512, 7.0, 7.0, 4,
+        )
+        .unwrap();
     let l1 = sink.last_launch().unwrap();
     assert!(l1.kernel_name.contains("moe_gate_up_swiglu_implILi4ELb1EE"));
     assert_eq!(l1.group_size, GroupSize::new(16, 1, 1));
@@ -464,24 +482,25 @@ fn moe_w4a16_gate_up_swiglu_dispatches_sk_softcap_and_rejects_bad_dims() {
     assert_eq!(l1.scalar_f32(9), Some(7.0));
 
     // Auto sk=1 (num_kg=3)
-    moe_w4a16_gate_up_swiglu(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.meta0, b.out, 2, 256, 384, 0.0, 0.0, 0,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_w4a16_gate_up_swiglu(
+            &mut sink, b.x, b.qw, b.sc, b.meta0, b.out, 2, 256, 384, 0.0, 0.0, 0,
+        )
+        .unwrap();
     let l2 = sink.last_launch().unwrap();
     assert!(l2.kernel_name.contains("moe_gate_up_swiglu_implILi1ELb0EE"));
     assert_eq!(l2.group_size, GroupSize::new(32, 1, 1));
     assert_eq!(l2.group_count, GroupCount::new(1, 1, 1));
 
     // Invalid dimensions
-    assert_invalid_arg(moe_w4a16_gate_up_swiglu(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.meta0, b.out, 0, 256, 2048, 0.0, 0.0, 0,
+    assert_invalid_arg(MoeKernels::new(&cat).moe_w4a16_gate_up_swiglu(
+        &mut sink, b.x, b.qw, b.sc, b.meta0, b.out, 0, 256, 2048, 0.0, 0.0, 0,
     ));
-    assert_invalid_arg(moe_w4a16_gate_up_swiglu(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.meta0, b.out, 2, 12, 2048, 0.0, 0.0, 0,
+    assert_invalid_arg(MoeKernels::new(&cat).moe_w4a16_gate_up_swiglu(
+        &mut sink, b.x, b.qw, b.sc, b.meta0, b.out, 2, 12, 2048, 0.0, 0.0, 0,
     ));
-    assert_invalid_arg(moe_w4a16_gate_up_swiglu(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.meta0, b.out, 2, 256, 64, 0.0, 0.0, 0,
+    assert_invalid_arg(MoeKernels::new(&cat).moe_w4a16_gate_up_swiglu(
+        &mut sink, b.x, b.qw, b.sc, b.meta0, b.out, 2, 256, 64, 0.0, 0.0, 0,
     ));
     assert_eq!(sink.launch_count(), 3);
 }
@@ -491,52 +510,57 @@ fn moe_gate_up_swiglu_grouped_dispatches_w4_w3_sk_xmx_and_rejects_bad_dims() {
     let (cat, mut sink, b) = setup_mock();
 
     // num_groups <= 0 is a no-op
-    moe_gate_up_swiglu_grouped(
-        &cat, &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 0, 256,
-        2048, 0.0, 0.0,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_gate_up_swiglu_grouped(
+            &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 0, 256,
+            2048, 0.0, 0.0,
+        )
+        .unwrap();
     assert_eq!(sink.launch_count(), 0);
 
     // W4A16 sk=8, sk=4, sk=1, and XMX (num_groups > 128)
-    moe_gate_up_swiglu_grouped(
-        &cat, &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 4, 256,
-        2048, 0.0, 0.0,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_gate_up_swiglu_grouped(
+            &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 4, 256,
+            2048, 0.0, 0.0,
+        )
+        .unwrap();
     assert!(sink
         .last_launch()
         .unwrap()
         .kernel_name
         .contains("moe_gate_up_swiglu_grouped_implILi8ELb0EE"));
 
-    moe_gate_up_swiglu_grouped(
-        &cat, &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 4, 256,
-        512, 7.0, 7.0,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_gate_up_swiglu_grouped(
+            &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 4, 256,
+            512, 7.0, 7.0,
+        )
+        .unwrap();
     assert!(sink
         .last_launch()
         .unwrap()
         .kernel_name
         .contains("moe_gate_up_swiglu_grouped_implILi4ELb1EE"));
 
-    moe_gate_up_swiglu_grouped(
-        &cat, &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 4, 256,
-        384, 0.0, 0.0,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_gate_up_swiglu_grouped(
+            &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 4, 256,
+            384, 0.0, 0.0,
+        )
+        .unwrap();
     assert!(sink
         .last_launch()
         .unwrap()
         .kernel_name
         .contains("moe_gate_up_swiglu_grouped_implILi1ELb0EE"));
 
-    moe_gate_up_swiglu_grouped(
-        &cat, &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 130,
-        256, 2048, 0.0, 0.0,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_gate_up_swiglu_grouped(
+            &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 130, 256,
+            2048, 0.0, 0.0,
+        )
+        .unwrap();
     assert!(sink
         .last_launch()
         .unwrap()
@@ -572,17 +596,17 @@ fn moe_gate_up_swiglu_grouped_dispatches_w4_w3_sk_xmx_and_rejects_bad_dims() {
         .contains("moe_w3a16_gate_up_swiglu_xmx_implILb1EE"));
 
     // Invalid dimensions
-    assert_invalid_arg(moe_gate_up_swiglu_grouped(
-        &cat, &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 4, 12,
-        2048, 0.0, 0.0,
+    assert_invalid_arg(MoeKernels::new(&cat).moe_gate_up_swiglu_grouped(
+        &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 4, 12, 2048,
+        0.0, 0.0,
     ));
-    assert_invalid_arg(moe_gate_up_swiglu_grouped(
-        &cat, &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 4, 256,
-        64, 0.0, 0.0,
+    assert_invalid_arg(MoeKernels::new(&cat).moe_gate_up_swiglu_grouped(
+        &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 4, 256, 64,
+        0.0, 0.0,
     ));
-    assert_invalid_arg(moe_gate_up_swiglu_grouped(
-        &cat, &mut sink, true, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 4, 256,
-        32, 0.0, 0.0,
+    assert_invalid_arg(MoeKernels::new(&cat).moe_gate_up_swiglu_grouped(
+        &mut sink, true, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.out, 4, 256, 32,
+        0.0, 0.0,
     ));
     assert_eq!(sink.launch_count(), 7);
 }
@@ -592,29 +616,29 @@ fn moe_down_grouped_accum_dispatches_stage1_stage2_and_rejects_bad_dims() {
     let (cat, mut sink, b) = setup_mock();
 
     // W4A16 m=4 (sk=4) + stage2 vec64
-    moe_down_grouped_accum(
-        &cat,
-        &mut sink,
-        false,
-        b.x,
-        b.qw,
-        b.sc,
-        b.meta0,
-        b.meta1,
-        b.meta2,
-        b.meta3,
-        b.meta4,
-        b.meta5,
-        b.aux0,
-        b.out,
-        4,
-        8,
-        6,
-        2048,
-        1024,
-        Some(b.aux1),
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_down_grouped_accum(
+            &mut sink,
+            false,
+            b.x,
+            b.qw,
+            b.sc,
+            b.meta0,
+            b.meta1,
+            b.meta2,
+            b.meta3,
+            b.meta4,
+            b.meta5,
+            b.aux0,
+            b.out,
+            4,
+            8,
+            6,
+            2048,
+            1024,
+            Some(b.aux1),
+        )
+        .unwrap();
     let launches = sink.take_launches();
     assert_eq!(launches.len(), 2);
     assert!(launches[0]
@@ -626,11 +650,12 @@ fn moe_down_grouped_accum_dispatches_stage1_stage2_and_rejects_bad_dims() {
     assert_eq!(launches[1].device_ptr(6), Some(b.aux1));
 
     // W4A16 m=4 (sk=5, inter=640) + stage2 vec16 (hidden=80)
-    moe_down_grouped_accum(
-        &cat, &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.meta4,
-        b.meta5, b.aux0, b.out, 4, 8, 3, 80, 640, None,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_down_grouped_accum(
+            &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.meta4,
+            b.meta5, b.aux0, b.out, 4, 8, 3, 80, 640, None,
+        )
+        .unwrap();
     let launches = sink.take_launches();
     assert_eq!(launches.len(), 2);
     assert!(launches[0]
@@ -642,29 +667,29 @@ fn moe_down_grouped_accum_dispatches_stage1_stage2_and_rejects_bad_dims() {
         .contains("moe_w4a16_down_reduce_stage2ERN_E0_"));
 
     // W3A16 m=16 (XMX stage1) + stage2 vec64
-    moe_down_grouped_accum(
-        &cat,
-        &mut sink,
-        true,
-        b.x,
-        b.qw,
-        b.sc,
-        b.meta0,
-        b.meta1,
-        b.meta2,
-        b.meta3,
-        b.meta4,
-        b.meta5,
-        b.aux0,
-        b.out,
-        16,
-        8,
-        12,
-        2048,
-        512,
-        Some(b.aux1),
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_down_grouped_accum(
+            &mut sink,
+            true,
+            b.x,
+            b.qw,
+            b.sc,
+            b.meta0,
+            b.meta1,
+            b.meta2,
+            b.meta3,
+            b.meta4,
+            b.meta5,
+            b.aux0,
+            b.out,
+            16,
+            8,
+            12,
+            2048,
+            512,
+            Some(b.aux1),
+        )
+        .unwrap();
     let launches = sink.take_launches();
     assert_eq!(launches.len(), 2);
     assert!(launches[0]
@@ -677,17 +702,17 @@ fn moe_down_grouped_accum_dispatches_stage1_stage2_and_rejects_bad_dims() {
     assert_eq!(launches[1].group_count, GroupCount::new(4, 16, 1));
 
     // Invalid dimensions
-    assert_invalid_arg(moe_down_grouped_accum(
-        &cat, &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.meta4,
-        b.meta5, b.aux0, b.out, 0, 8, 6, 2048, 1024, None,
+    assert_invalid_arg(MoeKernels::new(&cat).moe_down_grouped_accum(
+        &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.meta4, b.meta5,
+        b.aux0, b.out, 0, 8, 6, 2048, 1024, None,
     ));
-    assert_invalid_arg(moe_down_grouped_accum(
-        &cat, &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.meta4,
-        b.meta5, b.aux0, b.out, 4, 8, 6, 2048, 64, None,
+    assert_invalid_arg(MoeKernels::new(&cat).moe_down_grouped_accum(
+        &mut sink, false, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.meta4, b.meta5,
+        b.aux0, b.out, 4, 8, 6, 2048, 64, None,
     ));
-    assert_invalid_arg(moe_down_grouped_accum(
-        &cat, &mut sink, true, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.meta4,
-        b.meta5, b.aux0, b.out, 4, 8, 6, 12, 512, None,
+    assert_invalid_arg(MoeKernels::new(&cat).moe_down_grouped_accum(
+        &mut sink, true, b.x, b.qw, b.sc, b.meta0, b.meta1, b.meta2, b.meta3, b.meta4, b.meta5,
+        b.aux0, b.out, 4, 8, 6, 12, 512, None,
     ));
     assert_eq!(sink.launch_count(), 0);
 }
@@ -762,7 +787,8 @@ fn moe_router_stage1_with_shared_gu_dispatches_and_rejects_bad_dims() {
     };
 
     // m=1 -> 13 args (no trailing sh_inter)
-    moe_router_stage1_with_shared_gu(&cat, &mut sink, b.x, b.aux1, None, b.out, 128, 2048, sh, 1)
+    MoeKernels::new(&cat)
+        .moe_router_stage1_with_shared_gu(&mut sink, b.x, b.aux1, None, b.out, 128, 2048, sh, 1)
         .unwrap();
     let l0 = sink.last_launch().unwrap();
     assert!(l0
@@ -773,19 +799,19 @@ fn moe_router_stage1_with_shared_gu_dispatches_and_rejects_bad_dims() {
     assert_eq!(l0.args.len(), 13);
 
     // m=4 with router_bias -> 14 args (trailing sh_inter)
-    moe_router_stage1_with_shared_gu(
-        &cat,
-        &mut sink,
-        b.x,
-        b.aux1,
-        Some(b.aux2),
-        b.out,
-        128,
-        2048,
-        sh,
-        4,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_router_stage1_with_shared_gu(
+            &mut sink,
+            b.x,
+            b.aux1,
+            Some(b.aux2),
+            b.out,
+            128,
+            2048,
+            sh,
+            4,
+        )
+        .unwrap();
     let l1 = sink.last_launch().unwrap();
     assert!(l1
         .kernel_name
@@ -795,18 +821,25 @@ fn moe_router_stage1_with_shared_gu_dispatches_and_rejects_bad_dims() {
     assert_eq!(l1.scalar_i32(13), Some(256));
 
     // Invalid dimensions
-    assert_invalid_arg(moe_router_stage1_with_shared_gu(
-        &cat, &mut sink, b.x, b.aux1, None, b.out, 128, 2048, sh, 0,
-    ));
-    assert_invalid_arg(moe_router_stage1_with_shared_gu(
-        &cat, &mut sink, b.x, b.aux1, None, b.out, 128, 2048, sh, 5,
-    ));
-    assert_invalid_arg(moe_router_stage1_with_shared_gu(
-        &cat, &mut sink, b.x, b.aux1, None, b.out, 513, 2048, sh, 1,
-    ));
-    assert_invalid_arg(moe_router_stage1_with_shared_gu(
-        &cat, &mut sink, b.x, b.aux1, None, b.out, 128, 64, sh, 1,
-    ));
+    assert_invalid_arg(
+        MoeKernels::new(&cat).moe_router_stage1_with_shared_gu(
+            &mut sink, b.x, b.aux1, None, b.out, 128, 2048, sh, 0,
+        ),
+    );
+    assert_invalid_arg(
+        MoeKernels::new(&cat).moe_router_stage1_with_shared_gu(
+            &mut sink, b.x, b.aux1, None, b.out, 128, 2048, sh, 5,
+        ),
+    );
+    assert_invalid_arg(
+        MoeKernels::new(&cat).moe_router_stage1_with_shared_gu(
+            &mut sink, b.x, b.aux1, None, b.out, 513, 2048, sh, 1,
+        ),
+    );
+    assert_invalid_arg(
+        MoeKernels::new(&cat)
+            .moe_router_stage1_with_shared_gu(&mut sink, b.x, b.aux1, None, b.out, 128, 64, sh, 1),
+    );
     assert_eq!(sink.launch_count(), 2);
 }
 
@@ -869,34 +902,34 @@ fn moe_router_512_topk_mb_with_batch_meta_dispatches_and_rejects_bad_dims() {
     };
 
     // M=2 with shared_gu + shared HC post
-    moe_router_512_topk_mb_with_batch_meta(
-        &cat,
-        &mut sink,
-        b.x,
-        b.aux1,
-        None,
-        b.aux3,
-        b.meta0,
-        b.meta1,
-        Some(b.meta2),
-        256,
-        2048,
-        8,
-        true,
-        true,
-        1.0,
-        0.0,
-        8,
-        Some(b.aux4),
-        Some(b.aux5),
-        Some(b.aux6),
-        true,
-        b.meta3,
-        b.meta4,
-        Some(sh),
-        2,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_router_512_topk_mb_with_batch_meta(
+            &mut sink,
+            b.x,
+            b.aux1,
+            None,
+            b.aux3,
+            b.meta0,
+            b.meta1,
+            Some(b.meta2),
+            256,
+            2048,
+            8,
+            true,
+            true,
+            1.0,
+            0.0,
+            8,
+            Some(b.aux4),
+            Some(b.aux5),
+            Some(b.aux6),
+            true,
+            b.meta3,
+            b.meta4,
+            Some(sh),
+            2,
+        )
+        .unwrap();
     let launches = sink.take_launches();
     assert_eq!(launches.len(), 2);
     assert!(launches[0]
@@ -923,11 +956,12 @@ fn moe_router_512_topk_mb_with_batch_meta_dispatches_and_rejects_bad_dims() {
     );
 
     // M=3 without shared_gu
-    moe_router_512_topk_mb_with_batch_meta(
-        &cat, &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 256, 2048, 8, false,
-        true, 1.0, 0.0, 8, None, None, None, false, b.meta3, b.meta4, None, 3,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_router_512_topk_mb_with_batch_meta(
+            &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 256, 2048, 8, false,
+            true, 1.0, 0.0, 8, None, None, None, false, b.meta3, b.meta4, None, 3,
+        )
+        .unwrap();
     let launches = sink.take_launches();
     assert_eq!(launches.len(), 2);
     assert!(launches[0]
@@ -951,18 +985,24 @@ fn moe_router_512_topk_mb_with_batch_meta_dispatches_and_rejects_bad_dims() {
     );
 
     // Invalid dimensions (m=1, m=5, hidden%32 != 0)
-    assert_invalid_arg(moe_router_512_topk_mb_with_batch_meta(
-        &cat, &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 256, 2048, 8, false,
-        true, 1.0, 0.0, 8, None, None, None, false, b.meta3, b.meta4, None, 1,
-    ));
-    assert_invalid_arg(moe_router_512_topk_mb_with_batch_meta(
-        &cat, &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 256, 2048, 8, false,
-        true, 1.0, 0.0, 8, None, None, None, false, b.meta3, b.meta4, None, 5,
-    ));
-    assert_invalid_arg(moe_router_512_topk_mb_with_batch_meta(
-        &cat, &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 256, 16, 8, false,
-        true, 1.0, 0.0, 8, None, None, None, false, b.meta3, b.meta4, None, 2,
-    ));
+    assert_invalid_arg(
+        MoeKernels::new(&cat).moe_router_512_topk_mb_with_batch_meta(
+            &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 256, 2048, 8, false,
+            true, 1.0, 0.0, 8, None, None, None, false, b.meta3, b.meta4, None, 1,
+        ),
+    );
+    assert_invalid_arg(
+        MoeKernels::new(&cat).moe_router_512_topk_mb_with_batch_meta(
+            &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 256, 2048, 8, false,
+            true, 1.0, 0.0, 8, None, None, None, false, b.meta3, b.meta4, None, 5,
+        ),
+    );
+    assert_invalid_arg(
+        MoeKernels::new(&cat).moe_router_512_topk_mb_with_batch_meta(
+            &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 256, 16, 8, false, true,
+            1.0, 0.0, 8, None, None, None, false, b.meta3, b.meta4, None, 2,
+        ),
+    );
     assert_eq!(sink.launch_count(), 0);
 }
 
@@ -971,31 +1011,31 @@ fn moe_router_512_topk_prefill_dispatches_and_rejects_bad_dims() {
     let (cat, mut sink, b) = setup_mock();
 
     // With shared HC post (m=16 -> n_m_tiles=2, stage2 grid = 16 + 2 = 18)
-    moe_router_512_topk_prefill(
-        &cat,
-        &mut sink,
-        b.x,
-        b.aux1,
-        Some(b.aux2),
-        b.aux3,
-        b.meta0,
-        b.meta1,
-        Some(b.meta2),
-        128,
-        2048,
-        8,
-        true,
-        true,
-        1.0,
-        0.0,
-        8,
-        Some(b.aux4),
-        Some(b.aux5),
-        Some(b.aux6),
-        16,
-        true,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_router_512_topk_prefill(
+            &mut sink,
+            b.x,
+            b.aux1,
+            Some(b.aux2),
+            b.aux3,
+            b.meta0,
+            b.meta1,
+            Some(b.meta2),
+            128,
+            2048,
+            8,
+            true,
+            true,
+            1.0,
+            0.0,
+            8,
+            Some(b.aux4),
+            Some(b.aux5),
+            Some(b.aux6),
+            16,
+            true,
+        )
+        .unwrap();
     let launches = sink.take_launches();
     assert_eq!(launches.len(), 2);
     assert!(launches[0]
@@ -1010,27 +1050,28 @@ fn moe_router_512_topk_prefill_dispatches_and_rejects_bad_dims() {
     assert_eq!(launches[1].group_count, GroupCount::new(18, 1, 1));
 
     // Without shared HC post (m=10 -> stage2 grid = 10)
-    moe_router_512_topk_prefill(
-        &cat, &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 64, 1024, 4, false,
-        false, 1.0, 0.0, 4, None, None, None, 10, false,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_router_512_topk_prefill(
+            &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 64, 1024, 4, false,
+            false, 1.0, 0.0, 4, None, None, None, 10, false,
+        )
+        .unwrap();
     let launches = sink.take_launches();
     assert_eq!(launches.len(), 2);
     assert_eq!(launches[1].group_count, GroupCount::new(10, 1, 1));
 
     // Invalid dimensions
-    assert_invalid_arg(moe_router_512_topk_prefill(
-        &cat, &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 128, 2048, 8, false,
-        true, 1.0, 0.0, 8, None, None, None, 0, false,
+    assert_invalid_arg(MoeKernels::new(&cat).moe_router_512_topk_prefill(
+        &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 128, 2048, 8, false, true,
+        1.0, 0.0, 8, None, None, None, 0, false,
     ));
-    assert_invalid_arg(moe_router_512_topk_prefill(
-        &cat, &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 128, 2048, 8, false,
-        true, 1.0, 0.0, 8, None, None, None, 513, false,
+    assert_invalid_arg(MoeKernels::new(&cat).moe_router_512_topk_prefill(
+        &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 128, 2048, 8, false, true,
+        1.0, 0.0, 8, None, None, None, 513, false,
     ));
-    assert_invalid_arg(moe_router_512_topk_prefill(
-        &cat, &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 128, 16, 8, false,
-        true, 1.0, 0.0, 8, None, None, None, 16, false,
+    assert_invalid_arg(MoeKernels::new(&cat).moe_router_512_topk_prefill(
+        &mut sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 128, 16, 8, false, true, 1.0,
+        0.0, 8, None, None, None, 16, false,
     ));
     assert_eq!(sink.launch_count(), 0);
 }
@@ -1040,22 +1081,22 @@ fn moe_w3a16_down_accum_dispatches_sk_tiers_and_rejects_bad_dims() {
     let (cat, mut sink, b) = setup_mock();
 
     // Auto sk=2 (inter=256 -> num_kg=4) with residual_add
-    moe_w3a16_down_accum(
-        &cat,
-        &mut sink,
-        b.x,
-        b.qw,
-        b.sc,
-        b.meta0,
-        b.meta1,
-        b.out,
-        8,
-        2048,
-        256,
-        Some(b.aux0),
-        0,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_w3a16_down_accum(
+            &mut sink,
+            b.x,
+            b.qw,
+            b.sc,
+            b.meta0,
+            b.meta1,
+            b.out,
+            8,
+            2048,
+            256,
+            Some(b.aux0),
+            0,
+        )
+        .unwrap();
     let l0 = sink.last_launch().unwrap();
     assert!(l0.kernel_name.contains("moe_w3a16_down_accum_implILi2EE"));
     assert_eq!(l0.group_size, GroupSize::new(16, 1, 1));
@@ -1063,10 +1104,11 @@ fn moe_w3a16_down_accum_dispatches_sk_tiers_and_rejects_bad_dims() {
     assert_eq!(l0.device_ptr(11), Some(b.aux0));
 
     // Auto sk=1 (inter=192 -> num_kg=3), residual_add=None
-    moe_w3a16_down_accum(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.meta0, b.meta1, b.out, 4, 2048, 192, None, 0,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_w3a16_down_accum(
+            &mut sink, b.x, b.qw, b.sc, b.meta0, b.meta1, b.out, 4, 2048, 192, None, 0,
+        )
+        .unwrap();
     let l1 = sink.last_launch().unwrap();
     assert!(l1.kernel_name.contains("moe_w3a16_down_accum_implILi1EE"));
     assert_eq!(l1.group_size, GroupSize::new(16, 1, 1));
@@ -1074,24 +1116,25 @@ fn moe_w3a16_down_accum_dispatches_sk_tiers_and_rejects_bad_dims() {
     assert_eq!(l1.device_ptr(11), Some(0));
 
     // Explicit sk=4
-    moe_w3a16_down_accum(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.meta0, b.meta1, b.out, 8, 2048, 256, None, 4,
-    )
-    .unwrap();
+    MoeKernels::new(&cat)
+        .moe_w3a16_down_accum(
+            &mut sink, b.x, b.qw, b.sc, b.meta0, b.meta1, b.out, 8, 2048, 256, None, 4,
+        )
+        .unwrap();
     let l2 = sink.last_launch().unwrap();
     assert!(l2.kernel_name.contains("moe_w3a16_down_accum_implILi4EE"));
     assert_eq!(l2.group_size, GroupSize::new(32, 1, 1));
     assert_eq!(l2.group_count, GroupCount::new(128, 1, 1));
 
     // Invalid dimensions
-    assert_invalid_arg(moe_w3a16_down_accum(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.meta0, b.meta1, b.out, 0, 2048, 256, None, 0,
+    assert_invalid_arg(MoeKernels::new(&cat).moe_w3a16_down_accum(
+        &mut sink, b.x, b.qw, b.sc, b.meta0, b.meta1, b.out, 0, 2048, 256, None, 0,
     ));
-    assert_invalid_arg(moe_w3a16_down_accum(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.meta0, b.meta1, b.out, 8, 12, 256, None, 0,
+    assert_invalid_arg(MoeKernels::new(&cat).moe_w3a16_down_accum(
+        &mut sink, b.x, b.qw, b.sc, b.meta0, b.meta1, b.out, 8, 12, 256, None, 0,
     ));
-    assert_invalid_arg(moe_w3a16_down_accum(
-        &cat, &mut sink, b.x, b.qw, b.sc, b.meta0, b.meta1, b.out, 8, 2048, 32, None, 0,
+    assert_invalid_arg(MoeKernels::new(&cat).moe_w3a16_down_accum(
+        &mut sink, b.x, b.qw, b.sc, b.meta0, b.meta1, b.out, 8, 2048, 32, None, 0,
     ));
     assert_eq!(sink.launch_count(), 3);
 }
@@ -1101,13 +1144,27 @@ fn validate_dense_and_attn_ze_info(
     sink: &mut RecordingComputeSink,
     b: &TestBufs,
 ) {
-    fused_w4a16_gate_up_silu(cat, sink, b.x, b.qw, b.sc, b.out, 1, 512, 2048).unwrap();
-    fused_w4a16_gate_up_silu(cat, sink, b.x, b.qw, b.sc, b.out, 1, 1024, 1024).unwrap();
-    fused_w4a16_gate_up_silu(cat, sink, b.x, b.qw, b.sc, b.out, 2, 512, 2048).unwrap();
-    fused_w4a16_gate_up_silu(cat, sink, b.x, b.qw, b.sc, b.out, 4, 1024, 2048).unwrap();
-    fused_w4a16_gate_up_silu(cat, sink, b.x, b.qw, b.sc, b.out, 6, 512, 512).unwrap();
-    fused_w4a16_gate_up_silu(cat, sink, b.x, b.qw, b.sc, b.out, 32, 512, 2048).unwrap();
-    fused_w4a16_gate_up_silu(cat, sink, b.x, b.qw, b.sc, b.out, 16, 512, 2048).unwrap();
+    W4a16Kernels::new(cat)
+        .fused_w4a16_gate_up_silu(sink, b.x, b.qw, b.sc, b.out, 1, 512, 2048)
+        .unwrap();
+    W4a16Kernels::new(cat)
+        .fused_w4a16_gate_up_silu(sink, b.x, b.qw, b.sc, b.out, 1, 1024, 1024)
+        .unwrap();
+    W4a16Kernels::new(cat)
+        .fused_w4a16_gate_up_silu(sink, b.x, b.qw, b.sc, b.out, 2, 512, 2048)
+        .unwrap();
+    W4a16Kernels::new(cat)
+        .fused_w4a16_gate_up_silu(sink, b.x, b.qw, b.sc, b.out, 4, 1024, 2048)
+        .unwrap();
+    W4a16Kernels::new(cat)
+        .fused_w4a16_gate_up_silu(sink, b.x, b.qw, b.sc, b.out, 6, 512, 512)
+        .unwrap();
+    W4a16Kernels::new(cat)
+        .fused_w4a16_gate_up_silu(sink, b.x, b.qw, b.sc, b.out, 32, 512, 2048)
+        .unwrap();
+    W4a16Kernels::new(cat)
+        .fused_w4a16_gate_up_silu(sink, b.x, b.qw, b.sc, b.out, 16, 512, 2048)
+        .unwrap();
 
     b.gdn_prefill(cat, sink, Some(b.aux0), (16, 4, 8), AttnGateType::Swish)
         .unwrap();
@@ -1129,10 +1186,18 @@ fn validate_dense_and_attn_ze_info(
     b.gqa_prefill(cat, sink, None, (32, 0, 16, 4), AttnGateType::None)
         .unwrap();
 
-    gdn_ab_proj_f16(cat, sink, b.x, b.qw, b.sc, b.out, b.aux0, 16, 2560, 10).unwrap();
-    gdn_ab_proj_f16(cat, sink, b.x, b.qw, b.sc, b.out, b.aux0, 16, 2560, 1).unwrap();
-    gdn_ab_proj_f16(cat, sink, b.x, b.qw, b.sc, b.out, b.aux0, 8, 1024, 1).unwrap();
-    gdn_ab_proj_f16(cat, sink, b.x, b.qw, b.sc, b.out, b.aux0, 8, 1024, 4).unwrap();
+    GdnKernels::new(cat)
+        .gdn_ab_proj_f16(sink, b.x, b.qw, b.sc, b.out, b.aux0, 16, 2560, 10)
+        .unwrap();
+    GdnKernels::new(cat)
+        .gdn_ab_proj_f16(sink, b.x, b.qw, b.sc, b.out, b.aux0, 16, 2560, 1)
+        .unwrap();
+    GdnKernels::new(cat)
+        .gdn_ab_proj_f16(sink, b.x, b.qw, b.sc, b.out, b.aux0, 8, 1024, 1)
+        .unwrap();
+    GdnKernels::new(cat)
+        .gdn_ab_proj_f16(sink, b.x, b.qw, b.sc, b.out, b.aux0, 8, 1024, 4)
+        .unwrap();
 }
 
 fn validate_moe_gate_up_ze_info(
@@ -1140,18 +1205,21 @@ fn validate_moe_gate_up_ze_info(
     sink: &mut RecordingComputeSink,
     b: &TestBufs,
 ) {
-    moe_w4a16_gate_up_swiglu(
-        cat, sink, b.x, b.qw, b.sc, b.meta0, b.out, 4, 256, 2048, 0.0, 0.0, 0,
-    )
-    .unwrap();
-    moe_w4a16_gate_up_swiglu(
-        cat, sink, b.x, b.qw, b.sc, b.meta0, b.out, 2, 256, 512, 7.0, 7.0, 4,
-    )
-    .unwrap();
-    moe_w4a16_gate_up_swiglu(
-        cat, sink, b.x, b.qw, b.sc, b.meta0, b.out, 2, 256, 384, 7.0, 7.0, 0,
-    )
-    .unwrap();
+    MoeKernels::new(cat)
+        .moe_w4a16_gate_up_swiglu(
+            sink, b.x, b.qw, b.sc, b.meta0, b.out, 4, 256, 2048, 0.0, 0.0, 0,
+        )
+        .unwrap();
+    MoeKernels::new(cat)
+        .moe_w4a16_gate_up_swiglu(
+            sink, b.x, b.qw, b.sc, b.meta0, b.out, 2, 256, 512, 7.0, 7.0, 4,
+        )
+        .unwrap();
+    MoeKernels::new(cat)
+        .moe_w4a16_gate_up_swiglu(
+            sink, b.x, b.qw, b.sc, b.meta0, b.out, 2, 256, 384, 7.0, 7.0, 0,
+        )
+        .unwrap();
 
     b.moe_gu_grp(cat, sink, false, (4, 256, 2048), 0.0).unwrap();
     b.moe_gu_grp(cat, sink, false, (4, 256, 2048), 7.0).unwrap();
@@ -1206,49 +1274,42 @@ fn validate_moe_down_ze_info(cat: &KernelCatalog, sink: &mut RecordingComputeSin
     )
     .unwrap();
 
-    moe_w3a16_down_accum(
-        cat,
-        sink,
-        b.x,
-        b.qw,
-        b.sc,
-        b.meta0,
-        b.meta1,
-        b.out,
-        8,
-        2048,
-        256,
-        Some(b.aux0),
-        0,
-    )
-    .unwrap();
-    moe_w3a16_down_accum(
-        cat, sink, b.x, b.qw, b.sc, b.meta0, b.meta1, b.out, 4, 2048, 192, None, 0,
-    )
-    .unwrap();
-    moe_w3a16_down_accum(
-        cat, sink, b.x, b.qw, b.sc, b.meta0, b.meta1, b.out, 8, 2048, 256, None, 4,
-    )
-    .unwrap();
+    MoeKernels::new(cat)
+        .moe_w3a16_down_accum(
+            sink,
+            b.x,
+            b.qw,
+            b.sc,
+            b.meta0,
+            b.meta1,
+            b.out,
+            8,
+            2048,
+            256,
+            Some(b.aux0),
+            0,
+        )
+        .unwrap();
+    MoeKernels::new(cat)
+        .moe_w3a16_down_accum(
+            sink, b.x, b.qw, b.sc, b.meta0, b.meta1, b.out, 4, 2048, 192, None, 0,
+        )
+        .unwrap();
+    MoeKernels::new(cat)
+        .moe_w3a16_down_accum(
+            sink, b.x, b.qw, b.sc, b.meta0, b.meta1, b.out, 8, 2048, 256, None, 4,
+        )
+        .unwrap();
 }
 
 fn validate_moe_router_ze_info(cat: &KernelCatalog, sink: &mut RecordingComputeSink, b: &TestBufs) {
     let sh = b.sh_args();
-    moe_router_stage1_with_shared_gu(cat, sink, b.x, b.aux1, None, b.out, 128, 2048, sh, 1)
+    MoeKernels::new(cat)
+        .moe_router_stage1_with_shared_gu(sink, b.x, b.aux1, None, b.out, 128, 2048, sh, 1)
         .unwrap();
-    moe_router_stage1_with_shared_gu(
-        cat,
-        sink,
-        b.x,
-        b.aux1,
-        Some(b.aux2),
-        b.out,
-        128,
-        2048,
-        sh,
-        4,
-    )
-    .unwrap();
+    MoeKernels::new(cat)
+        .moe_router_stage1_with_shared_gu(sink, b.x, b.aux1, Some(b.aux2), b.out, 128, 2048, sh, 4)
+        .unwrap();
 
     b.router_hot_full(cat, sink, (128, 2048, 8, 1)).unwrap();
     b.router_hot_plain(cat, sink, (512, 2048, 8, 1), None)
@@ -1256,69 +1317,71 @@ fn validate_moe_router_ze_info(cat: &KernelCatalog, sink: &mut RecordingComputeS
     b.router_hot_plain(cat, sink, (256, 2048, 8, 4), None)
         .unwrap();
 
-    moe_router_512_topk_mb_with_batch_meta(
-        cat,
-        sink,
-        b.x,
-        b.aux1,
-        None,
-        b.aux3,
-        b.meta0,
-        b.meta1,
-        Some(b.meta2),
-        256,
-        2048,
-        8,
-        true,
-        true,
-        1.0,
-        0.0,
-        8,
-        Some(b.aux4),
-        Some(b.aux5),
-        Some(b.aux6),
-        true,
-        b.meta3,
-        b.meta4,
-        Some(sh),
-        2,
-    )
-    .unwrap();
-    moe_router_512_topk_mb_with_batch_meta(
-        cat, sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 256, 2048, 8, false, true,
-        1.0, 0.0, 8, None, None, None, false, b.meta3, b.meta4, None, 3,
-    )
-    .unwrap();
-    moe_router_512_topk_mb_with_batch_meta(
-        cat, sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 256, 2048, 8, false, true,
-        1.0, 0.0, 8, None, None, None, false, b.meta3, b.meta4, None, 4,
-    )
-    .unwrap();
-    moe_router_512_topk_prefill(
-        cat,
-        sink,
-        b.x,
-        b.aux1,
-        Some(b.aux2),
-        b.aux3,
-        b.meta0,
-        b.meta1,
-        Some(b.meta2),
-        128,
-        2048,
-        8,
-        true,
-        true,
-        1.0,
-        0.0,
-        8,
-        Some(b.aux4),
-        Some(b.aux5),
-        Some(b.aux6),
-        16,
-        true,
-    )
-    .unwrap();
+    MoeKernels::new(cat)
+        .moe_router_512_topk_mb_with_batch_meta(
+            sink,
+            b.x,
+            b.aux1,
+            None,
+            b.aux3,
+            b.meta0,
+            b.meta1,
+            Some(b.meta2),
+            256,
+            2048,
+            8,
+            true,
+            true,
+            1.0,
+            0.0,
+            8,
+            Some(b.aux4),
+            Some(b.aux5),
+            Some(b.aux6),
+            true,
+            b.meta3,
+            b.meta4,
+            Some(sh),
+            2,
+        )
+        .unwrap();
+    MoeKernels::new(cat)
+        .moe_router_512_topk_mb_with_batch_meta(
+            sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 256, 2048, 8, false, true,
+            1.0, 0.0, 8, None, None, None, false, b.meta3, b.meta4, None, 3,
+        )
+        .unwrap();
+    MoeKernels::new(cat)
+        .moe_router_512_topk_mb_with_batch_meta(
+            sink, b.x, b.aux1, None, b.aux3, b.meta0, b.meta1, None, 256, 2048, 8, false, true,
+            1.0, 0.0, 8, None, None, None, false, b.meta3, b.meta4, None, 4,
+        )
+        .unwrap();
+    MoeKernels::new(cat)
+        .moe_router_512_topk_prefill(
+            sink,
+            b.x,
+            b.aux1,
+            Some(b.aux2),
+            b.aux3,
+            b.meta0,
+            b.meta1,
+            Some(b.meta2),
+            128,
+            2048,
+            8,
+            true,
+            true,
+            1.0,
+            0.0,
+            8,
+            Some(b.aux4),
+            Some(b.aux5),
+            Some(b.aux6),
+            16,
+            true,
+        )
+        .unwrap();
 }
 
 #[test]

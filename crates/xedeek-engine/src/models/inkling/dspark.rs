@@ -843,7 +843,7 @@ fn run_dspark_candidates(
         let mut scope = ds.ws_arena.disjoint_scope();
         let ids = ds.d_cand_tok_raw.borrow_ref::<i32>(&mut scope, count)?;
         let out = ds.d_cand_tok.borrow_mut::<u16>(&mut scope, count * 2)?;
-        misc.embed_lookup_typed(list, embed_map, ids, out, count as i32, 2, None, &[])?;
+        misc.embed_lookup(list, embed_map, ids, out, count as i32, 2, None, &[])?;
     }
     Ok(())
 }

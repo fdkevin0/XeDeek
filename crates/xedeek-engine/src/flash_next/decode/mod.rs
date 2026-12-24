@@ -12,9 +12,7 @@ pub(crate) use moe::supports_fused_verify_mb;
 
 use xedeek_core::AttnGateType;
 
-use crate::flash_next::kernels::{
-    dispatch_qsa_qkv_gate_idx, dispatch_qsa_qkv_gate_idx_arena, hc_block_inject, hc_input_mix,
-};
+use crate::flash_next::kernels::{dispatch_qsa_qkv_gate_idx, dispatch_qsa_qkv_gate_idx_arena};
 use crate::flash_next::model_config_types::{
     DevSlice, DynamicHcDeviceWeights, LinearWeight, OP_TAG_GDN_AB_CONV, OP_TAG_GDN_OUT,
     OP_TAG_GDN_QKV_Z, OP_TAG_GDN_RECURRENT, OP_TAG_HC_INJECT, OP_TAG_QSA_ALL,
@@ -453,8 +451,8 @@ pub(crate) fn run_gdn_ab_conv(
             &[],
         )?;
     } else {
-        crate::flash_next::kernels::gdn_ab_proj_f16(
-            &model.catalog,
+        let gdn_k = xedeek_l0::GdnKernels::new(&model.catalog);
+        gdn_k.gdn_ab_proj_f16(
             list,
             model.ws.norm.addr,
             gdn.a_w.addr,
@@ -465,7 +463,7 @@ pub(crate) fn run_gdn_ab_conv(
             hidden,
             m,
         )?;
-        xedeek_l0::GdnKernels::new(&model.catalog).gdn_conv1d_silu(list, &conv_args, None, &[])?;
+        gdn_k.gdn_conv1d_silu(list, &conv_args, None, &[])?;
     }
     Ok(())
 }
@@ -508,9 +506,9 @@ pub(crate) fn run_gdn_recurrent(
 ) -> Result<(), EngineError> {
     let (cat, list) = (&model.catalog, model.runtime.compute()?);
     list.set_profile_tag(OP_TAG_GDN_RECURRENT);
+    let gdn_k = xedeek_l0::GdnKernels::new(cat);
     if use_chunked {
-        crate::flash_next::kernels::gdn_chunked_prefill(
-            cat,
+        gdn_k.gdn_chunked_prefill(
             list,
             args.qkv_conv,
             args.z,
@@ -529,7 +527,7 @@ pub(crate) fn run_gdn_recurrent(
             args.gate_type,
         )?;
     } else {
-        xedeek_l0::GdnKernels::new(cat).gdn_recurrent_step(list, args, None, &[])?;
+        gdn_k.gdn_recurrent_step(list, args, None, &[])?;
     }
     Ok(())
 }
@@ -657,8 +655,7 @@ pub(crate) fn run_hc_input_norm(
             .offset_bytes(ti * 4 * (hidden as usize) * 2)
             .addr;
         let xin_t = model.ws.x_in.offset_bytes(ti * (hidden as usize) * 2).addr;
-        hc_input_mix(
-            &model.catalog,
+        xedeek_l0::MiscKernels::new(&model.catalog).hc_input_mix(
             list,
             xhc_t,
             hc_pre.addr,
@@ -670,16 +667,17 @@ pub(crate) fn run_hc_input_norm(
         )?;
     }
     if run_rmsnorm {
-        xedeek_l0::MiscKernels::new(&model.catalog).rmsnorm(
+        crate::causal_target::rmsnorm_f16_typed(
+            &model.catalog,
             list,
-            model.ws.x_in.addr,
-            norm_w.addr,
-            model.ws.norm.addr,
+            &mut model.workspace_arena,
+            &model.weight_arena,
+            model.ws.x_in,
+            norm_w,
+            model.ws.norm,
             m as i32,
             hidden,
             eps,
-            None,
-            &[],
         )?;
     }
     Ok(())
@@ -696,9 +694,9 @@ pub(crate) fn inject_hc_block(
     let hidden = model.config.hidden_size as i32;
     let list = model.runtime.compute()?;
     list.set_profile_tag(OP_TAG_HC_INJECT);
+    let misc = xedeek_l0::MiscKernels::new(&model.catalog);
     if dhc_active {
-        hc_block_inject(
-            &model.catalog,
+        misc.hc_block_inject(
             list,
             model.ws.x_hc.addr,
             block_out.addr,
@@ -717,8 +715,7 @@ pub(crate) fn inject_hc_block(
             .offset_bytes(ti * 4 * (hidden as usize) * 2)
             .addr;
         let bo_t = block_out.offset_bytes(ti * (hidden as usize) * 2).addr;
-        hc_block_inject(
-            &model.catalog,
+        misc.hc_block_inject(
             list,
             xhc_t,
             bo_t,

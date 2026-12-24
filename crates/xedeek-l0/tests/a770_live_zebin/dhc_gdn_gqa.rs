@@ -4,13 +4,11 @@ use half::f16;
 use xedeek_l0::{
     AttnGateType, AttnKernels, DhcWeightFormat, GdnAbProjArgs, GdnConv1dArgs, GdnKernels,
     GdnRecurrentArgs, GdnRestoreReplay36lArgs, GqaDecode256Args, GqaSparseDecode256Args,
-    GqaUsmSparseDecode256Args, HotKernel, KernelUnit, LaunchArgs, MiscKernels,
-    QknormPropeKvwriteArgs, QsaIdxPrepArgs, W4a16Kernels,
+    GqaUsmSparseDecode256Args, MiscKernels, QknormPropeKvwriteArgs, QsaIdxPrepArgs, W4a16Kernels,
 };
 
 use crate::harness::{
-    assert_parity, cosine_sim_f32, f16_vec, f32_vec, find_esimd, largs, max_abs_err_f32, paged_kv,
-    GpuTestCtx,
+    assert_parity, cosine_sim_f32, f16_vec, f32_vec, max_abs_err_f32, paged_kv, GpuTestCtx,
 };
 use crate::refs::{
     ref_gdn_conv1d_and_recurrent, ref_qwen38_qknorm_prope_and_gqa_decode, Dhc4Fixture,
@@ -250,27 +248,7 @@ fn live_a770_family5_qwen38_qknorm_prope_and_gqa_decode() {
 #[ignore = "requires live Intel Arc A770 and compiled kernel objects"]
 fn live_a770_family3_dhc4_q8_fused_2k() {
     let mut g = GpuTestCtx::new();
-    let cat = Rc::clone(&g.catalog);
     const EPS: f32 = 1e-6;
-    let k_rms = find_esimd(
-        &cat,
-        Some(HotKernel::Dhc4StreamRmsnormInjectPost),
-        KernelUnit::HcQsaPle,
-        "launch_dhc_4stream_rmsnorm_inject_postERN",
-    );
-    let k_pad = find_esimd(
-        &cat,
-        Some(HotKernel::DhcSiluPad),
-        KernelUnit::HcQsaPle,
-        "launch_dhc_silu_padERN",
-    );
-    let k_mix = find_esimd(
-        &cat,
-        Some(HotKernel::DhcGatedMix),
-        KernelUnit::HcQsaPle,
-        "launch_dhc_gated_mixERN",
-    );
-
     for (h, lr, ukp) in [(2048usize, 256usize, 256usize), (2560, 320, 384)] {
         let dhc = Dhc4Fixture::new(&mut g, DhcWeightFormat::Q8_0, 3, h, lr, ukp, EPS);
         let (d_normed_u, d_gate_u) = g.alloc_pair(3 * 4 * h * 2);
@@ -278,59 +256,76 @@ fn live_a770_family3_dhc4_q8_fused_2k() {
         let (d_out_mixed_u, d_out_post_u) = (g.alloc(3 * h * 2), g.alloc(3 * 16));
 
         for m in [1usize, 2, 3] {
-            MiscKernels::new(&g.catalog)
-                .dhc4_fused_2k(g.rt.compute().unwrap(), &dhc.args(m), None, &[])
-                .unwrap();
-            let rms_args = largs![
-                i32: h as i32, ptr: dhc.d_x_hc.addr, ptr: dhc.d_norm_w.addr, ptr: d_normed_u.addr,
-                f32: 1.0 / (h as f32), f32: EPS, i32: (4 * h) as i32, bool: true,
-                ptr: dhc.d_inj_w.addr, ptr: d_out_post_u.addr,
-            ];
-            g.launch(k_rms, (32, 1), (1, m as u32), &rms_args);
-            W4a16Kernels::new(&g.catalog)
-                .q8_g128_linear_f16(
-                    g.rt.compute().unwrap(),
-                    d_normed_u.addr,
-                    dhc.d_dn_qw.addr,
-                    dhc.d_dn_sc.addr,
-                    d_mid_u.addr,
-                    m as i32,
-                    lr as i32,
-                    (4 * h) as i32,
-                    None,
-                    &[],
-                )
-                .unwrap();
-            let (pc, pl) = ((ukp / 16) as i32, ((ukp / 16) as i32).min(16));
-            let pad_args = largs![i32: pc, ptr: d_mid_u.addr, i32: lr as i32, ptr: d_mid_pad_u.addr, i32: ukp as i32];
-            g.launch(
-                k_pad,
-                (pl as u32, 1),
-                (((pc + pl - 1) / pl) as u32, m as u32),
-                &pad_args,
+            let (misc, w4, c) = (
+                MiscKernels::new(&g.catalog),
+                W4a16Kernels::new(&g.catalog),
+                g.rt.compute().unwrap(),
             );
-            W4a16Kernels::new(&g.catalog)
-                .q8_g128_linear_f16(
-                    g.rt.compute().unwrap(),
-                    d_mid_pad_u.addr,
-                    dhc.d_up_qw.addr,
-                    dhc.d_up_sc.addr,
-                    d_gate_u.addr,
-                    m as i32,
-                    (4 * h) as i32,
-                    ukp as i32,
-                    None,
-                    &[],
-                )
-                .unwrap();
-            let mc = (h / 32) as i32;
-            let mix_args = largs![i32: mc, i32: h as i32, ptr: d_gate_u.addr, ptr: d_normed_u.addr, ptr: d_out_mixed_u.addr];
-            g.launch(
-                k_mix,
-                (16, 1),
-                (((mc + 15) / 16) as u32, m as u32),
-                &mix_args,
-            );
+            misc.dhc4_fused_2k(c, &dhc.args(m), None, &[]).unwrap();
+            misc.dhc_4stream_rmsnorm_inject_post(
+                c,
+                dhc.d_x_hc.addr,
+                dhc.d_norm_w.addr,
+                Some(dhc.d_inj_w.addr),
+                d_normed_u.addr,
+                Some(d_out_post_u.addr),
+                h as i32,
+                EPS,
+                m as i32,
+            )
+            .unwrap();
+            w4.q8_g128_linear_f16_bias_residual(
+                c,
+                &xedeek_l0::Q8LinearArgs {
+                    x: d_normed_u.addr,
+                    qweight: dhc.d_dn_qw.addr,
+                    scales: dhc.d_dn_sc.addr,
+                    out: d_mid_u.addr,
+                    m: m as i32,
+                    out_features: lr as i32,
+                    in_features: (4 * h) as i32,
+                    bias: None,
+                    residual_add: None,
+                },
+                None,
+                &[],
+            )
+            .unwrap();
+            misc.dhc_silu_pad(
+                c,
+                d_mid_u.addr,
+                d_mid_pad_u.addr,
+                lr as i32,
+                ukp as i32,
+                m as i32,
+            )
+            .unwrap();
+            w4.q8_g128_linear_f16_bias_residual(
+                c,
+                &xedeek_l0::Q8LinearArgs {
+                    x: d_mid_pad_u.addr,
+                    qweight: dhc.d_up_qw.addr,
+                    scales: dhc.d_up_sc.addr,
+                    out: d_gate_u.addr,
+                    m: m as i32,
+                    out_features: (4 * h) as i32,
+                    in_features: ukp as i32,
+                    bias: None,
+                    residual_add: None,
+                },
+                None,
+                &[],
+            )
+            .unwrap();
+            misc.dhc_gated_mix(
+                c,
+                d_gate_u.addr,
+                d_normed_u.addr,
+                d_out_mixed_u.addr,
+                h as i32,
+                m as i32,
+            )
+            .unwrap();
             g.sync();
             g.assert_f16_pair(
                 &format!("dhc4_q8_fused_2k H={h} M={m}"),
@@ -366,19 +361,9 @@ fn live_a770_gdn_ab_conv1d_silu_fused_parity() {
     let (d_st_f, d_st_u) = g.alloc_pair(4 * channels * 2);
     let (d_qkv_f, d_qkv_u) = g.alloc_pair(2 * channels * 2);
 
-    let cat = Rc::clone(&g.catalog);
     for m in [1usize, 2] {
         g.write(d_st_f, &h_st_init);
         g.write(d_st_u, &h_st_init);
-        let k_ab = find_esimd(
-            &cat,
-            Some(HotKernel::GdnAbProjF16 {
-                cm_idx: m - 1,
-                k40: false,
-            }),
-            KernelUnit::HcQsaPle,
-            &format!("launch_gdn_ab_proj_f16_implILi{m}ELi16EE"),
-        );
         let conv_f = GdnConv1dArgs {
             qkv_in: d_qkv_in.addr,
             conv_w: d_conv_w.addr,
@@ -390,41 +375,47 @@ fn live_a770_gdn_ab_conv1d_silu_fused_parity() {
             ring_pos_imm: ring_pos,
             ring_pos_dev: None,
         };
-        GdnKernels::new(&g.catalog)
-            .gdn_ab_conv1d_silu_fused(
-                g.rt.compute().unwrap(),
-                &GdnAbProjArgs {
-                    x: d_x.addr,
-                    wa: d_wa.addr,
-                    wb: d_wb.addr,
-                    out_a: d_a_f.addr,
-                    out_b: d_b_f.addr,
-                    num_v_heads: nv as i32,
-                    hidden: hidden as i32,
-                },
-                &conv_f,
-                None,
-                &[],
-            )
-            .unwrap();
-        let mut ab_args = largs![i32: hidden as i32, ptr: d_wa.addr, ptr: d_wb.addr, ptr: d_x.addr];
-        if m > 1 {
-            ab_args = ab_args.scalar_i32(nv as i32);
-        }
-        ab_args = ab_args.device_addr(d_a_u.addr).device_addr(d_b_u.addr);
-        g.launch(k_ab, (16, 1), (1, nv as u32), &ab_args);
-        GdnKernels::new(&g.catalog)
-            .gdn_conv1d_silu(
-                g.rt.compute().unwrap(),
-                &GdnConv1dArgs {
-                    conv_state: d_st_u.addr,
-                    qkv_out: d_qkv_u.addr,
-                    ..conv_f
-                },
-                None,
-                &[],
-            )
-            .unwrap();
+        let gdn = GdnKernels::new(&g.catalog);
+        let c = g.rt.compute().unwrap();
+        gdn.gdn_ab_conv1d_silu_fused(
+            c,
+            &GdnAbProjArgs {
+                x: d_x.addr,
+                wa: d_wa.addr,
+                wb: d_wb.addr,
+                out_a: d_a_f.addr,
+                out_b: d_b_f.addr,
+                num_v_heads: nv as i32,
+                hidden: hidden as i32,
+            },
+            &conv_f,
+            None,
+            &[],
+        )
+        .unwrap();
+        gdn.gdn_ab_proj_f16(
+            c,
+            d_x.addr,
+            d_wa.addr,
+            d_wb.addr,
+            d_a_u.addr,
+            d_b_u.addr,
+            nv as i32,
+            hidden as i32,
+            m as i32,
+        )
+        .unwrap();
+        gdn.gdn_conv1d_silu(
+            c,
+            &GdnConv1dArgs {
+                conv_state: d_st_u.addr,
+                qkv_out: d_qkv_u.addr,
+                ..conv_f
+            },
+            None,
+            &[],
+        )
+        .unwrap();
         g.sync();
 
         for (tag, hf, hu, n) in [
@@ -509,14 +500,6 @@ fn live_qwen38_qknorm_prope_kvwrite_with_idx_parity() {
     let (d_vs_f, d_vs_u) = g.alloc_pair(kv_scale_b);
     let (d_qi_f, d_qi_u) = g.alloc_pair(q_idx_b);
     let (d_ki_f, d_ki_u) = g.alloc_pair(k_idx_b);
-
-    let cat = Rc::clone(&g.catalog);
-    let k_prep = find_esimd(
-        &cat,
-        Some(HotKernel::QsaIndexerPrepQk),
-        KernelUnit::HcQsaPle,
-        "launch_qsa_indexer_prep_qkERN",
-    );
 
     for (label, m, pos_start, has_qk_norm, write_q_idx) in [
         (
@@ -607,13 +590,21 @@ fn live_qwen38_qknorm_prope_kvwrite_with_idx_parity() {
                 &[],
             )
             .unwrap();
+            attn.qsa_indexer_prep_qk(
+                c,
+                d_idx_qk.addr,
+                Some(d_idx_qn.addr),
+                Some(d_idx_kn.addr),
+                write_q_idx.then_some(d_qi_u.addr),
+                Some(d_ki_u.addr),
+                m,
+                pos_start,
+                None,
+                COMPRESS,
+                EPS,
+            )
+            .unwrap();
         }
-        let prep_args = largs![
-            ptr: if write_q_idx { d_qi_u.addr } else { 0 }, ptr: d_idx_qk.addr, i32: m,
-            i32: IDX_ROW as i32, ptr: d_idx_qn.addr, f32: 1.0 / (IDX_HD as f32), f32: EPS,
-            ptr: d_ki_u.addr, ptr: 0, i32: pos_start, i32: COMPRESS, ptr: d_idx_kn.addr, f32: 1.0 / (COMPRESS as f32),
-        ];
-        g.launch(k_prep, (5, 1), (1, 1), &prep_args);
         g.sync();
 
         for (name, hf, hu, len) in [

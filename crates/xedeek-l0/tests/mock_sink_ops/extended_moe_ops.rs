@@ -797,16 +797,46 @@ fn run_extended_w4a16_and_g32_asym_ops(catalog: &KernelCatalog, require_schema: 
         )
         .is_err());
 
-    // q8_g128_linear_f16
-    w4.q8_g128_linear_f16(&mut sink, x, weight, scales, out, 1, 2048, 2048, None, &[])
-        .unwrap();
+    // q8_g128_linear_f16_bias_residual (no bias/residual)
+    w4.q8_g128_linear_f16_bias_residual(
+        &mut sink,
+        &xedeek_l0::Q8LinearArgs {
+            x,
+            qweight: weight,
+            scales,
+            out,
+            m: 1,
+            out_features: 2048,
+            in_features: 2048,
+            bias: None,
+            residual_add: None,
+        },
+        None,
+        &[],
+    )
+    .unwrap();
     assert!(sink
         .last_launch()
         .unwrap()
         .kernel_name
         .contains("launch_q8_g128_linear_f16_slmILi8EE"));
     assert!(w4
-        .q8_g128_linear_f16(&mut sink, x, weight, scales, out, 1, 2048, 64, None, &[])
+        .q8_g128_linear_f16_bias_residual(
+            &mut sink,
+            &xedeek_l0::Q8LinearArgs {
+                x,
+                qweight: weight,
+                scales,
+                out,
+                m: 1,
+                out_features: 2048,
+                in_features: 64,
+                bias: None,
+                residual_add: None,
+            },
+            None,
+            &[],
+        )
         .is_err());
 
     // w4a16_g32_asym_linear across M=1, verify M=4, prefill small M=16, prefill SLM M=32.

@@ -1,9 +1,8 @@
 //! Layer-1 PLE N-gram execution and Final LM Head / argmax helpers split from `runtime_ops.rs`.
 
 use xedeek_core::WeightQuant;
-use xedeek_l0::{DeviceArena, Event, ImmediateList, PinnedHostBuffer};
+use xedeek_l0::{DeviceArena, Event, ImmediateList, MiscKernels, PinnedHostBuffer};
 
-use crate::flash_next::kernels::{f16_to_f32, hc_input_mix, real_ple_gate_conv_add};
 use crate::flash_next::model_config_types::{OP_TAG_LM_HEAD_ARGMAX, OP_TAG_PLE_EMBED};
 use crate::flash_next::model_types::{DevSlice, LoadedModel, MAX_FLASH_NEXT_BATCH_SIZE};
 use crate::flash_next::prep::ple_table::PleNgramWindow;
@@ -120,7 +119,8 @@ fn launch_ple_gpu_common(
             hist_at(i),
             pos_at(i),
         );
-        real_ple_gate_conv_add(cat, l, ka, va, xa, nk, nq, nc, cw, ha, h_i, pa, eps)?;
+        MiscKernels::new(cat)
+            .real_ple_gate_conv_add(l, ka, va, xa, nk, nq, nc, cw, ha, h_i, pa, eps)?;
     }
     Ok(())
 }
@@ -289,7 +289,7 @@ pub(crate) fn run_target_lm_head(
             f32_out,
             (m, v, lm.in_features),
         )?;
-        let misc = xedeek_l0::MiscKernels::new(cat);
+        let misc = MiscKernels::new(cat);
         match readout {
             TargetReadout::Argmax if v >= 32_768 => misc
                 .gpu_argmax_f32_2stage(list, f32_out, out, None, vals, ids, m, v, None, NO_WAIT)?,
@@ -297,7 +297,7 @@ pub(crate) fn run_target_lm_head(
                 misc.gpu_argmax_f32_single(list, f32_out, out, None, m, v, None, NO_WAIT)?;
             }
             TargetReadout::TopK64 => {
-                crate::lm_head::gpu_topk64_logits_f32(cat, list, f32_out, vals, ids, m, v)?;
+                misc.gpu_topk64_logits_f32(list, f32_out, vals, ids, m, v, None, NO_WAIT)?;
             }
             TargetReadout::Logits => {}
         }
@@ -306,11 +306,23 @@ pub(crate) fn run_target_lm_head(
     } else {
         lm.linear_f16(cat, list, x, f16_out, m)?;
         if matches!(readout, TargetReadout::Argmax) {
+            let mut scope = model.workspace_arena.disjoint_scope();
+            let logits_buf = ws
+                .logits_f16
+                .borrow_ref::<u16>(&mut scope, (m * v) as usize)?;
+            let out_buf = ws.out_token.borrow_mut::<i32>(&mut scope, m as usize)?;
             crate::lm_head::dispatch_f16_argmax(
-                cat, list, f16_out, out, None, vals, ids, m, v, false,
+                cat, list, logits_buf, out_buf, None, vals, ids, m, v, false,
             )?;
         } else {
-            f16_to_f32(cat, list, f16_out, f32_out, m as u64 * v as u64)?;
+            MiscKernels::new(cat).f16_to_f32(
+                list,
+                f16_out,
+                f32_out,
+                m as u64 * v as u64,
+                None,
+                NO_WAIT,
+            )?;
         }
     }
     Ok(())
@@ -336,15 +348,28 @@ pub fn run_last_token_lm_head(
         run_dynamic_hc_input(model, &dhc, last_x_hc, ws.norm, None, 1)?;
     } else {
         let (cat, l) = (&model.catalog, model.runtime.compute()?);
-        let (xhc, mw, xin, fnw, nrm) = (
+        MiscKernels::new(cat).hc_input_mix(
+            l,
             last_x_hc.addr,
             model.mean_hc_weights.addr,
             ws.x_in.addr,
-            model.final_norm.addr,
-            ws.norm.addr,
-        );
-        hc_input_mix(cat, l, xhc, mw, xin, h, 1, None, None)?;
-        xedeek_l0::MiscKernels::new(cat).rmsnorm(l, xin, fnw, nrm, 1, h, eps, None, NO_WAIT)?;
+            h,
+            1,
+            None,
+            None,
+        )?;
+        crate::causal_target::rmsnorm_f16_typed(
+            cat,
+            l,
+            &mut model.workspace_arena,
+            &model.weight_arena,
+            ws.x_in,
+            model.final_norm,
+            ws.norm,
+            1,
+            h,
+            eps,
+        )?;
     }
 
     let readout = if want_logits {

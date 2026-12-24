@@ -1,10 +1,7 @@
 //! Native `> qsa_vram_cap_tokens` zero-sync USM sparse QSA execution and straddle migration helpers.
 
-use xedeek_l0::AttnGateType;
+use xedeek_l0::{AttnGateType, AttnKernels, QsaIndexerLaunchParams};
 
-use crate::flash_next::kernels::{
-    qsa_indexer_prep_qk_batched, qsa_indexer_score_topk_batched, QsaIndexerLaunchParams,
-};
 use crate::flash_next::model_types::{DevSlice, LoadedModel, QsaLayerDeviceWeights};
 use crate::flash_next::prep::budget::MAX_VERIFY_M;
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
@@ -41,8 +38,8 @@ fn run_qsa_indexer_batched(
     let eps = model.config.rms_norm_eps;
     let list = model.runtime.compute()?;
     let (m, pos, ws) = (call.m as i32, call.pos_start as i32, &model.ws);
-    qsa_indexer_prep_qk_batched(
-        &model.catalog,
+    let attn = AttnKernels::new(&model.catalog);
+    attn.qsa_indexer_prep_qk_batched(
         list,
         call.idx_qk,
         qsa.idx_q_norm.opt_addr(),
@@ -61,8 +58,7 @@ fn run_qsa_indexer_batched(
         budget: budget as i32,
         ..Default::default()
     };
-    qsa_indexer_score_topk_batched(
-        &model.catalog,
+    attn.qsa_indexer_score_topk_batched(
         list,
         ws.qsa_q_idx.addr,
         call.k_idx_cache.addr,

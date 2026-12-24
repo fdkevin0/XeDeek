@@ -7,14 +7,13 @@ use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_hf::{inspect_hf_draft_dir, CheckpointSource, HfDraftFamily, SafetensorsLoader};
 use xedeek_l0::{
-    AttnKernels, ComputeSink, DeviceArena, DeviceBuffer, GroupCount, GroupSize, HotKernel,
-    ImmediateList, KernelCatalog, L0Context, L0Result, L0Runtime, PinnedHostBuffer, TypedResidual,
-    TypedW4a16LinearArgs, W4a16Kernels,
+    AttnKernels, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context, L0Runtime,
+    PinnedHostBuffer, TypedResidual, TypedW4a16LinearArgs, W4a16Kernels,
 };
 
 use crate::arena_upload::run_two_pass;
-use crate::causal_target::{capture_aux_slice, DevSlice};
-use crate::kv::paged::{fused_qknorm_rope_kvwrite, PagedKvConfig, PagedKvDevice};
+use crate::causal_target::DevSlice;
+use crate::kv::paged::{PagedKvConfig, PagedKvDevice};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::lm_head::{LmHeadDevice, LM_VERIFY_TOPK};
 use crate::models::causal::rmsnorm_f16_typed;
@@ -108,19 +107,6 @@ struct Eagle3Meta {
     fp8_block: (usize, usize),
     fingerprint: String,
     keys: Eagle3TensorKeys,
-}
-
-struct DualRmsnormConcatArgs {
-    embed: u64,
-    h_state: u64,
-    input_ln_w: u64,
-    hidden_ln_w: u64,
-    qkv_in_2h: u64,
-    residual_out: Option<u64>,
-    m: i32,
-    hidden: i32,
-    eps: f32,
-    norm_before_residual: bool,
 }
 
 pub(crate) struct Eagle3Drafter {
@@ -320,10 +306,9 @@ impl Eagle3Drafter {
             exec.list,
             self.d_eagle_emb,
         )?;
-        eagle3_dual_rmsnorm_concat(
-            exec.catalog,
+        xedeek_l0::MiscKernels::new(exec.catalog).eagle3_dual_rmsnorm_concat(
             exec.list,
-            &DualRmsnormConcatArgs {
+            &xedeek_l0::DualRmsnormConcatArgs {
                 embed: self.d_eagle_emb.addr,
                 h_state: self.d_eagle_h_state.addr,
                 input_ln_w: self.w.attn_norm.addr,
@@ -335,6 +320,8 @@ impl Eagle3Drafter {
                 eps: self.cfg.rms_norm_eps,
                 norm_before_residual: self.cfg.norm_before_residual,
             },
+            None,
+            &[],
         )?;
         {
             let m_u = tokens.len();
@@ -392,8 +379,8 @@ impl Eagle3Drafter {
             kv_l.v_pages_addr(),
             kv_l.v_scales_addr(),
         );
-        fused_qknorm_rope_kvwrite(
-            exec.catalog,
+        let attn = AttnKernels::new(exec.catalog);
+        attn.fused_qknorm_rope_kvwrite(
             exec.list,
             self.d_qkv.addr,
             self.w.q_norm.opt_addr(),
@@ -414,7 +401,6 @@ impl Eagle3Drafter {
             eps,
             is_q4,
         )?;
-        let attn = AttnKernels::new(exec.catalog);
         let kv_bufs = xedeek_l0::PagedKvBufs {
             k_pages: kp,
             k_scales: ks,
@@ -517,8 +503,7 @@ impl Eagle3Drafter {
                 .d_residual
                 .offset_bytes((m - 1) * (hidden as usize) * 2);
             if opts.save_h_state {
-                capture_aux_slice(
-                    exec.catalog,
+                xedeek_l0::MiscKernels::new(exec.catalog).capture_aux_slice(
                     exec.list,
                     last_row.addr,
                     self.d_eagle_h_state.addr,
@@ -526,6 +511,8 @@ impl Eagle3Drafter {
                     hidden,
                     1,
                     0,
+                    None,
+                    &[],
                 )?;
             }
             last_row
@@ -595,8 +582,7 @@ impl Eagle3Drafter {
     ) -> Result<Vec<u8>, EngineError> {
         let fc_in = self.cfg.eagle_fc_in_dim() as usize;
         let aux_row_bytes = fc_in * 2;
-        capture_aux_slice(
-            catalog,
+        xedeek_l0::MiscKernels::new(catalog).capture_aux_slice(
             list,
             src_row,
             self.d_boundary_aux.device_addr(),
@@ -604,6 +590,8 @@ impl Eagle3Drafter {
             fc_in as i32,
             1,
             0,
+            None,
+            &[],
         )?;
         list.copy_d2h(
             &mut self.h_boundary_aux,
@@ -626,17 +614,19 @@ impl Eagle3Drafter {
     ) -> Result<(), EngineError> {
         let fc_in = self.cfg.eagle_fc_in_dim() as usize;
         let dst_q = self.d_aux_queue.device_addr() + (queue_slot * fc_in * 2) as u64;
-        capture_aux_slice(
-            catalog,
-            list,
-            src_addr,
-            dst_q,
-            count as i32,
-            fc_in as i32,
-            1,
-            0,
-        )
-        .map_err(EngineError::from)
+        xedeek_l0::MiscKernels::new(catalog)
+            .capture_aux_slice(
+                list,
+                src_addr,
+                dst_q,
+                count as i32,
+                fc_in as i32,
+                1,
+                0,
+                None,
+                &[],
+            )
+            .map_err(EngineError::from)
     }
 
     pub(super) fn flush_aux_queue(
@@ -651,8 +641,7 @@ impl Eagle3Drafter {
         self.prefill_kv_chunk(exec, tokens, q_addr, kv_pos)?;
         if keep_tail {
             let tail_aux = q_addr + (tokens.len() * fc_in * 2) as u64;
-            capture_aux_slice(
-                exec.catalog,
+            xedeek_l0::MiscKernels::new(exec.catalog).capture_aux_slice(
                 exec.list,
                 tail_aux,
                 q_addr,
@@ -660,6 +649,8 @@ impl Eagle3Drafter {
                 fc_in as i32,
                 1,
                 0,
+                None,
+                &[],
             )?;
         }
         Ok(())
@@ -1020,57 +1011,5 @@ fn allocate_eagle3_workspace(
             d_attn_out: EAGLE_CHUNK_M * q_dim * 2,
             d_mlp_mid: EAGLE_CHUNK_M * inter * 2,
         },
-    )
-}
-
-/// EAGLE-3 fused dual RMSNorm (`embed` + `h_state` -> `[m, 2*hidden]`) + optional residual select.
-fn eagle3_dual_rmsnorm_concat<S: ComputeSink + ?Sized>(
-    catalog: &KernelCatalog,
-    sink: &mut S,
-    spec: &DualRmsnormConcatArgs,
-) -> L0Result<()> {
-    let (m, hidden) = (spec.m, spec.hidden);
-    xedeek_l0::ensure_l0_arg!(
-        m > 0 && hidden > 0 && (hidden % 32) == 0,
-        "eagle3_dual_rmsnorm_concat invalid dims: m={m}, hidden={hidden}"
-    );
-    let (threads, chunks, hot) = if (hidden % 64) == 0 && hidden <= 8192 {
-        let (t, idx) = match hidden {
-            ..=1024 => (16, 0),
-            1025..=2048 => (32, 1),
-            2049..=4096 => (64, 2),
-            _ => (64, 3),
-        };
-        (
-            t,
-            hidden / 64,
-            HotKernel::Eagle3DualRmsnormConcatFast { idx },
-        )
-    } else {
-        (32, hidden / 32, HotKernel::Eagle3DualRmsnormConcatGeneric)
-    };
-    let kernel = catalog.hot_kernel(hot)?;
-    let params = xedeek_l0::Eagle3DualRmsnormConcatParams {
-        h_state: spec.h_state,
-        embed: spec.embed,
-        hidden_ln_w: spec.hidden_ln_w,
-        input_ln_w: spec.input_ln_w,
-        qkv_in_2h: spec.qkv_in_2h,
-        residual_out: spec.residual_out.unwrap_or(0),
-        hidden,
-        chunks,
-        inv_hidden: 1.0f32 / (hidden as f32),
-        eps: spec.eps,
-        norm_before_residual: u32::from(spec.norm_before_residual),
-        pad: 0,
-    };
-    let args = xedeek_l0::launch_args![pod: &params.to_le_bytes()];
-    sink.launch_kernel(
-        kernel,
-        GroupSize::d1(threads),
-        GroupCount::new(1, 2, m as u32),
-        &args,
-        None,
-        &[],
     )
 }

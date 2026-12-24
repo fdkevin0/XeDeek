@@ -380,6 +380,90 @@ impl GdnKernels<'_> {
             signal, wait
         )
     }
+
+    /// Chunked WY-form Gated DeltaNet prefill (`m > 8`, `head_dim == 128`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+    )]
+    pub fn gdn_chunked_prefill<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        qkv_conv: u64,
+        z: Option<u64>,
+        a: u64,
+        b: u64,
+        a_log: u64,
+        dt_bias: u64,
+        norm_w: u64,
+        rec_state: u64,
+        out: u64,
+        m: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        eps: f32,
+        q_scale: f32,
+        gate_type: AttnGateType,
+    ) -> L0Result<()> {
+        let (kv_ratio, q_dim, v_dim) =
+            gdn_dims("gdn_chunked_prefill", m, num_v_heads, num_k_heads)?;
+        let (has_gate, gate_idx) = resolve_gate(z, gate_type);
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GdnChunkedPrefillStageA { gate_idx },
+            2d((32, 1), (1, (num_v_heads * 2) as u32)),
+            [i32: kv_ratio, ptr: a_log, ptr: dt_bias, ptr: rec_state, i32: m,
+             ptr: qkv_conv, u64: 2 * q_dim + v_dim, u64: q_dim, f32: eps, ptr: a, i32: num_v_heads,
+             ptr: b, f32: q_scale, ptr: out, u64: v_dim]
+        )?;
+        let total_heads = (m as u64) * (num_v_heads as u64);
+        let num_wgs = check_grid_u32("gdn_chunked_prefill", total_heads.div_ceil(16))?;
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GdnChunkedPrefillStageB { gate_idx },
+            1d(16, num_wgs),
+            [u64: total_heads, ptr: out, f32: eps, ptr: norm_w, if has_gate => { opt: z }]
+        )
+    }
+
+    /// Dispatch fused GDN `a` and `b` FP16 projections across `[m, hidden] -> [m, num_v_heads]`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+    )]
+    pub fn gdn_ab_proj_f16<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        x: u64,
+        wa: u64,
+        wb: u64,
+        out_a: u64,
+        out_b: u64,
+        num_v_heads: i32,
+        hidden: i32,
+        m: i32,
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            num_v_heads > 0 && hidden > 0 && (hidden % 32) == 0 && m > 0,
+            "gdn_ab_proj_f16 invalid dims: nv={num_v_heads}, hidden={hidden}, m={m}"
+        );
+        let k_local = if (hidden % 1280) == 0 { 40 } else { 16 };
+        let mut off = 0i32;
+        while off < m {
+            let cm = (m - off).min(8);
+            dispatch_kernel!(
+                self.0, sink,
+                hot: HotKernel::GdnAbProjF16 { cm_idx: (cm - 1) as usize, k40: k_local == 40 },
+                2d((k_local as u32, 1), (1, num_v_heads as u32)),
+                [i32: hidden, ptr: wa, ptr: wb,
+                 if k_local == 40 => { i32: hidden / 32 },
+                 ptr: x + (off as u64) * (hidden as u64) * 2,
+                 if cm > 1 => { i32: num_v_heads },
+                 ptr: out_a + (off as u64) * (num_v_heads as u64) * 2,
+                 ptr: out_b + (off as u64) * (num_v_heads as u64) * 2]
+            )?;
+            off += cm;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

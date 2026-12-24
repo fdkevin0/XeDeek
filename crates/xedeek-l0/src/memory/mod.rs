@@ -243,6 +243,7 @@ pub struct PinnedHostBuffer {
     ctx: L0Context,
     ptr: *mut u8,
     len: usize,
+    arena_id: ArenaId,
 }
 
 // SAFETY: Pinned host USM buffer is exclusively owned and safe to move across threads.
@@ -284,6 +285,7 @@ impl PinnedHostBuffer {
             ctx: ctx.clone(),
             ptr: raw.cast::<u8>(),
             len,
+            arena_id: ArenaId::next(),
         })
     }
 
@@ -329,6 +331,14 @@ impl PinnedHostBuffer {
         }
         self.as_bytes_mut()[..src.len()].copy_from_slice(src);
         Ok(())
+    }
+
+    /// Borrow this pinned host USM allocation as a bounds-checked read-only [`DevBufRef`]
+    /// for kernels with `ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST` enabled.
+    pub fn as_typed_ref<T>(&self) -> L0Result<DevBufRef<'_, T>> {
+        let addr = self.ptr as u64;
+        let len_elems = full_region_elem_count::<T>(addr, self.len)?;
+        DevBufRef::new_checked(addr, len_elems, self.arena_id, false)
     }
 
     #[inline]

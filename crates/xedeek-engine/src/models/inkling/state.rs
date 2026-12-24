@@ -273,10 +273,6 @@ pub struct InklingRunner {
     pub(crate) weight_vram_bytes: u64,
     pub(crate) kv_vram_bytes: u64,
     pub(crate) workspace_vram_bytes: u64,
-    #[expect(
-        dead_code,
-        reason = "owns resident VRAM weight slabs referenced via DevSlice"
-    )]
     pub(crate) weight_arena: DeviceArena,
     pub(crate) kv_arena: DeviceArena,
     pub(crate) workspace_arena: DeviceArena,

@@ -4,8 +4,10 @@ use crate::catalog::ComputeSink;
 use crate::error::{L0Error, L0Result};
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
+use crate::launch_args;
 use crate::ops_common::{
-    ceil_div, check_moe_dims, check_moe_grouped_dims, wg_tiles_slm, SplitKPolicy,
+    ceil_div, check_moe_dims, check_moe_grouped_dims, clamp_split_k_pow2, wg_tiles_slm,
+    SplitKPolicy,
 };
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
@@ -208,6 +210,36 @@ define_args! {
         "Hidden width (`> 0`, `% 16 == 0`)." hidden: i32,
         "Intermediate width (`> 0`, `% 32 == 0`)." inter: i32,
     }
+
+    /// Optional shared-expert `W4A16_G128` Gate+Up+SiLU arguments for heterogeneous-WG
+    /// fusion with MoE Router Stage 1 (`m in {1..4}`, `hidden % 128 == 0`, `sh_inter % 16 == 0`).
+    pub struct SharedGuFusedArgs {
+        "Device address of interleaved `W4A16_G128` gate+up packed weights." qw: u64,
+        "Device address of interleaved `W4A16_G128` gate+up scales." sc: u64,
+        "Device address of output `[m, sh_inter]` FP16 activation buffer." out_mid: u64,
+        "Shared-expert intermediate dimension (`sh_inter % 16 == 0`)." sh_inter: i32,
+    }
+}
+
+#[inline]
+fn check_router_512_dims(
+    name: &str,
+    m: i32,
+    max_m: i32,
+    num_experts: i32,
+    top_k: i32,
+    hidden: i32,
+) -> L0Result<()> {
+    ensure_l0_arg!(
+        (1..=max_m).contains(&m)
+            && (1..=512).contains(&num_experts)
+            && (1..=16).contains(&top_k)
+            && top_k <= num_experts
+            && hidden > 0
+            && (hidden % 32) == 0,
+        "{name} invalid params: m={m}, E={num_experts}, top_k={top_k}, hidden={hidden}"
+    );
+    Ok(())
 }
 
 define_kernel_facade!(
@@ -735,6 +767,807 @@ impl MoeKernels<'_> {
         );
         self.moe_w4a16_g32_asym_down_grouped_stage1(sink, s1, None, wait)?;
         self.moe_w4a16_down_reduce_stage2(sink, s2, signal, &[])
+    }
+
+    /// Batched active-expert `W4A16_G128` Gate+Up+SwiGLU for decode (`M=1`, pairs with [`Self::moe_w4a16_down_accum`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+    )]
+    pub fn moe_w4a16_gate_up_swiglu<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        x: u64,
+        experts_qw: u64,
+        experts_sc: u64,
+        active_expert_ids: u64,
+        out_mid: u64,
+        num_active: i32,
+        inter: i32,
+        hidden: i32,
+        gate_cap: f32,
+        up_cap: f32,
+        split_k: i32,
+    ) -> L0Result<()> {
+        check_moe_dims("moe_w4a16_gate_up_swiglu", num_active, inter, hidden, 128)?;
+        let num_kg = hidden / 128;
+        let base_sk = if split_k <= 0 {
+            if (num_kg % 8) == 0 {
+                8
+            } else if (num_kg % 4) == 0 {
+                4
+            } else {
+                1
+            }
+        } else {
+            split_k.min(8)
+        };
+        let sk = clamp_split_k_pow2(base_sk, num_kg);
+        let softcap = gate_cap > 0.0 || up_cap > 0.0;
+        let wg_tiles = wg_tiles_slm(sk);
+        let (num_tiles, total_tiles) = (inter / 16, num_active * (inter / 16));
+        dispatch_kernel!(
+            self.0, sink,
+            hot: HotKernel::MoeW4a16GateUpSwiglu { sk_idx: HotKernel::moe_gu_sk_idx(sk).unwrap_or(0), softcap },
+            schemas(schemas),
+            1d(wg_tiles * sk, ceil_div(total_tiles, wg_tiles)),
+            [i32: num_tiles, i32: total_tiles, ptr: active_expert_ids, i32: num_kg, ptr: experts_qw,
+             u64s(schemas): ((2 * inter) as u64 / 16) * (num_kg as u64) * 256,
+             ptr: experts_sc, u64s(schemas): ((2 * inter) as u64) * (num_kg as u64), ptr: x,
+             if softcap => { f32: gate_cap, f32: up_cap }, ptr: out_mid, i32: inter]
+        )
+    }
+
+    /// Grouped multi-token MoE Gate+Up+SwiGLU for verify/prefill (`W3A16_G64` or `W4A16_G128`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+    )]
+    pub fn moe_gate_up_swiglu_grouped<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        is_w3a16: bool,
+        x: u64,
+        experts_qw: u64,
+        experts_sc: u64,
+        group_slots: u64,
+        group_tok_cnt: u64,
+        group_tok_ids: u64,
+        group_pair_ids: u64,
+        out_mid: u64,
+        num_groups: i32,
+        inter: i32,
+        hidden: i32,
+        gate_cap: f32,
+        up_cap: f32,
+    ) -> L0Result<()> {
+        if num_groups <= 0 {
+            return Ok(());
+        }
+        let group_size = if is_w3a16 { 64 } else { 128 };
+        ensure_l0_arg!(
+            inter > 0 && (inter % 16) == 0 && hidden > 0 && (hidden % group_size) == 0,
+            "moe_gate_up_swiglu_grouped invalid dims: inter={inter}, hidden={hidden}"
+        );
+        let softcap = gate_cap > 0.0 || up_cap > 0.0;
+        let (num_kg, num_tiles) = (hidden / group_size, inter / 16);
+        let qw_stride =
+            ((2 * inter) as u64 / 16) * (num_kg as u64) * if is_w3a16 { 96 } else { 256 };
+        let sc_stride = ((2 * inter) as u64) * (num_kg as u64);
+
+        if num_groups > 128 {
+            let key = if is_w3a16 {
+                HotKernel::MoeW3a16GateUpSwigluXmx { softcap }
+            } else {
+                HotKernel::MoeW4a16GateUpSwigluXmx { softcap }
+            };
+            let wgs_per_bundle = ceil_div(num_tiles, 4);
+            return dispatch_kernel!(
+                self.0, sink, hot: key, schemas(schemas),
+                1d(16, num_groups * wgs_per_bundle),
+                [i32: wgs_per_bundle, i32: 1, ptr: group_slots, ptr: group_tok_cnt, i32: 8, i32: num_groups,
+                 ptr: x, ptr: experts_qw, u64s(schemas): qw_stride, ptr: experts_sc, u64s(schemas): sc_stride,
+                 ptr: group_tok_ids, ptr: group_pair_ids, ptr: out_mid, i32: 8, i32: num_tiles, i32: num_kg,
+                 i32: inter, i32: hidden, if softcap => { f32: gate_cap, f32: up_cap }]
+            );
+        }
+
+        let sk = if (num_kg % 8) == 0 {
+            8
+        } else if (num_kg % 4) == 0 {
+            4
+        } else {
+            1
+        };
+        let sk_idx = HotKernel::moe_gu_sk_idx(sk).unwrap_or(0);
+        let key = if is_w3a16 {
+            HotKernel::MoeW3a16GateUpSwigluGrouped { sk_idx, softcap }
+        } else {
+            HotKernel::MoeW4a16GateUpSwigluGrouped { sk_idx, softcap }
+        };
+        let kernel = self.0.hot_kernel(key)?;
+        let schemas = kernel.arg_schemas();
+        let wg_tiles = if sk == 1 { 16 } else { 16 / sk };
+        let wgs_per_group = ceil_div(num_tiles, wg_tiles);
+        let has_num_groups = schemas.len() == 16 + 2 * usize::from(softcap);
+        let args = if has_num_groups {
+            launch_args![
+                i32: wgs_per_group, ptr: group_slots, ptr: group_tok_cnt, i32: num_groups, ptr: x,
+                ptr: experts_qw, u64s(schemas): qw_stride, ptr: experts_sc, u64s(schemas): sc_stride,
+                ptr: group_tok_ids, ptr: group_pair_ids, ptr: out_mid, i32: num_tiles, i32: num_kg,
+                i32: inter, i32: hidden, if softcap => { f32: gate_cap, f32: up_cap },
+            ]
+        } else if !is_w3a16 {
+            launch_args![
+                i32: wgs_per_group, ptr: group_slots, ptr: group_tok_cnt, i32: num_tiles,
+                ptr: experts_qw, u64s(schemas): qw_stride, ptr: experts_sc, u64s(schemas): sc_stride,
+                i32: num_kg, ptr: group_tok_ids, ptr: group_pair_ids,
+                if softcap => { f32: gate_cap, f32: up_cap },
+                ptr: out_mid, i32: inter, ptr: x, i32: hidden,
+            ]
+        } else {
+            launch_args![
+                i32: wgs_per_group, ptr: group_slots, ptr: group_tok_cnt, i32: num_tiles,
+                ptr: experts_qw, u64s(schemas): qw_stride, ptr: experts_sc, u64s(schemas): sc_stride,
+                i32: num_kg, ptr: group_tok_ids, ptr: group_pair_ids, ptr: x, i32: hidden,
+                if softcap => { f32: gate_cap, f32: up_cap }, ptr: out_mid, i32: inter,
+            ]
+        };
+        sink.exec_1d(kernel, 16, (num_groups * wgs_per_group) as u32, &args)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal grouped MoE down stage-1 dispatcher"
+    )]
+    fn moe_down_grouped_stage1<S: ComputeSink + ?Sized>(
+        self,
+        sink: &mut S,
+        is_w3a16: bool,
+        x_mid: u64,
+        experts_qw: u64,
+        experts_sc: u64,
+        group_slots: u64,
+        group_tok_cnt: u64,
+        group_pair_ids: u64,
+        group_tok_wts: u64,
+        pair_out_scratch: u64,
+        m: i32,
+        num_groups: i32,
+        hidden: i32,
+        inter: i32,
+    ) -> L0Result<()> {
+        if num_groups <= 0 {
+            return Ok(());
+        }
+        let (num_n_tiles, num_kg) = (hidden / 16, inter / if is_w3a16 { 64 } else { 128 });
+        let qw_stride = (num_n_tiles as u64) * (num_kg as u64) * if is_w3a16 { 96 } else { 256 };
+        let sc_stride = (hidden as u64) * (num_kg as u64);
+
+        if m > 8 {
+            let key = if is_w3a16 {
+                HotKernel::MoeW3a16DownGroupedXmxStage1
+            } else {
+                HotKernel::MoeW4a16DownGroupedXmxStage1
+            };
+            let wgs_per_bundle = ceil_div(num_n_tiles, 16);
+            return dispatch_kernel!(
+                self.0, sink, hot: key, schemas(schemas),
+                1d(16, num_groups * wgs_per_bundle),
+                [i32: wgs_per_bundle, i32: 1, ptr: group_slots, ptr: group_tok_cnt, i32: 4,
+                 i32: num_groups, i32: num_n_tiles, ptr: group_pair_ids, i32: 8, i32: inter,
+                 ptr: experts_qw, u64s(schemas): qw_stride, ptr: experts_sc, u64s(schemas): sc_stride,
+                 i32: num_kg, ptr: x_mid, ptr: group_tok_wts, ptr: pair_out_scratch, i32: hidden]
+            );
+        }
+
+        let sk = if (num_kg % 4) == 0 && num_kg >= 8 {
+            4
+        } else if !is_w3a16 && (num_kg % 5) == 0 {
+            5
+        } else if num_kg >= 4 {
+            2
+        } else {
+            1
+        };
+        let key = if is_w3a16 {
+            HotKernel::MoeW3a16DownGroupedStage1 {
+                sk_idx: HotKernel::moe_dn_sk_idx(sk).unwrap_or(0),
+            }
+        } else {
+            HotKernel::MoeW4a16DownGroupedStage1 {
+                sk_idx: HotKernel::moe_dn_grp_sk_idx(sk).unwrap_or(0),
+            }
+        };
+        let wg_tiles = if sk == 5 { 4 } else { 16 / sk };
+        let wgs_per_group = ceil_div(num_n_tiles, wg_tiles);
+        dispatch_kernel!(
+            self.0, sink, hot: key, schemas(schemas),
+            1d(wg_tiles * sk, num_groups * wgs_per_group),
+            [i32: wgs_per_group, ptr: group_slots, ptr: group_tok_cnt, i32: num_n_tiles,
+             ptr: experts_qw, u64s(schemas): qw_stride, ptr: experts_sc, u64s(schemas): sc_stride,
+             i32: num_kg, ptr: group_pair_ids, ptr: group_tok_wts, ptr: x_mid, i32: inter,
+             ptr: pair_out_scratch, i32: hidden]
+        )
+    }
+
+    /// Grouped multi-token MoE Down-projection + deterministic token reduction (`W3A16_G64` or `W4A16_G128`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+    )]
+    pub fn moe_down_grouped_accum<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        is_w3a16: bool,
+        x_mid: u64,
+        experts_qw: u64,
+        experts_sc: u64,
+        group_slots: u64,
+        group_tok_cnt: u64,
+        group_pair_ids: u64,
+        group_tok_wts: u64,
+        tok_hot_cnt: u64,
+        tok_hot_pair_ids: u64,
+        pair_out_scratch: u64,
+        y: u64,
+        m: i32,
+        top_k: i32,
+        num_groups: i32,
+        hidden: i32,
+        inter: i32,
+        residual_add: Option<u64>,
+    ) -> L0Result<()> {
+        let group_size = if is_w3a16 { 64 } else { 128 };
+        ensure_l0_arg!(
+            m > 0 && hidden > 0 && (hidden % 16) == 0 && inter > 0 && (inter % group_size) == 0,
+            "moe_down_grouped_accum invalid dims: m={m}, hidden={hidden}, inter={inter}"
+        );
+        self.moe_down_grouped_stage1(
+            sink,
+            is_w3a16,
+            x_mid,
+            experts_qw,
+            experts_sc,
+            group_slots,
+            group_tok_cnt,
+            group_pair_ids,
+            group_tok_wts,
+            pair_out_scratch,
+            m,
+            num_groups,
+            hidden,
+            inter,
+        )?;
+        if !is_w3a16 {
+            return self.moe_w4a16_down_reduce_stage2(
+                sink,
+                &MoeDownReduceArgs {
+                    pair_out_half: pair_out_scratch,
+                    tok_hot_cnt,
+                    tok_hot_pair_ids,
+                    y,
+                    m,
+                    top_k,
+                    hidden,
+                    residual_add,
+                },
+                None,
+                &[],
+            );
+        }
+        let (vec64, num_vec_tiles, local_w) = reduce_stage2_geom(hidden);
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeW3a16DownReduceStage2 { vec64 },
+            2d((local_w as u32, 1), (ceil_div(num_vec_tiles, local_w) as u32, m as u32)),
+            [i32: num_vec_tiles, ptr: tok_hot_cnt, ptr: tok_hot_pair_ids, i32: top_k,
+             ptr: pair_out_scratch, i32: hidden, opt: residual_add, ptr: y]
+        )
+    }
+
+    /// Grouped multi-token `W4A16_G128` MoE Down-projection + fused 4-stream HC post-injection,
+    /// with optional folded `W4A16_G128` `shared_dn` GEMV for `M = 1..4`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+    )]
+    pub fn moe_w4a16_down_grouped_accum_hc_inject<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        x_mid: u64,
+        experts_qw: u64,
+        experts_sc: u64,
+        group_slots: u64,
+        group_tok_cnt: u64,
+        group_tok_ids: u64,
+        group_pair_ids: u64,
+        group_tok_wts: u64,
+        tok_hot_cnt: u64,
+        tok_hot_pair_ids: u64,
+        pair_out_scratch: u64,
+        x_hc: u64,
+        mlp_post: u64,
+        mlp_post_stride: i32,
+        shared_out: Option<u64>,
+        sh_post: Option<u64>,
+        sh_post_stride: i32,
+        shared_dn: Option<(u64, u64, u64)>,
+        m: i32,
+        top_k: i32,
+        num_groups: i32,
+        hidden: i32,
+        inter: i32,
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            m > 0 && hidden > 0 && (hidden % 16) == 0 && inter > 0 && (inter % 128) == 0,
+            "moe_w4a16_down_grouped_accum_hc_inject invalid dims: m={m}, hidden={hidden}, inter={inter}"
+        );
+        if (2..=4).contains(&m) {
+            let groups = MoeGroupBufs {
+                slots: group_slots,
+                tok_cnt: group_tok_cnt,
+                tok_ids: group_tok_ids,
+                pair_ids: group_pair_ids,
+                tok_wts: group_tok_wts,
+            };
+            return self.moe_w4a16_down_mb_hc_inject(
+                sink,
+                &MoeDownMbHcInjectArgs {
+                    x_mid,
+                    experts_qw,
+                    experts_sc,
+                    groups,
+                    tok_hot_cnt,
+                    x_hc,
+                    mlp_post,
+                    mlp_post_stride,
+                    shared_out,
+                    sh_post,
+                    sh_post_stride,
+                    shared_dn,
+                    m,
+                    num_groups,
+                    hidden,
+                    inter,
+                    split_k: 0,
+                },
+                None,
+                &[],
+            );
+        }
+        self.moe_down_grouped_stage1(
+            sink,
+            false,
+            x_mid,
+            experts_qw,
+            experts_sc,
+            group_slots,
+            group_tok_cnt,
+            group_pair_ids,
+            group_tok_wts,
+            pair_out_scratch,
+            m,
+            num_groups,
+            hidden,
+            inter,
+        )?;
+        if let (Some((shared_mid, shared_dn_qw, shared_dn_sc)), Some(sp)) = (shared_dn, sh_post) {
+            return self.moe_w4a16_down_reduce_stage2_hc_inject_shared_dn(
+                sink,
+                &MoeDownReduceHcInjectSharedDnArgs {
+                    pair_out_scratch,
+                    tok_hot_cnt,
+                    tok_hot_pair_ids,
+                    shared_mid,
+                    shared_dn_qw,
+                    shared_dn_sc,
+                    x_hc,
+                    mlp_post,
+                    mlp_post_stride,
+                    sh_post: sp,
+                    sh_post_stride,
+                    m,
+                    top_k,
+                    hidden,
+                    inter,
+                    split_k: 0,
+                },
+                None,
+                &[],
+            );
+        }
+        self.moe_w4a16_down_reduce_stage2_hc_inject(
+            sink,
+            &MoeDownReduceHcInjectArgs {
+                pair_out_scratch,
+                tok_hot_cnt,
+                tok_hot_pair_ids,
+                x_hc,
+                mlp_post,
+                mlp_post_stride,
+                shared_out,
+                sh_post,
+                sh_post_stride,
+                m,
+                top_k,
+                hidden,
+            },
+            None,
+            &[],
+        )
+    }
+
+    /// Heterogeneous-WG fused MoE Router Stage-1 GEMV + Shared-Expert `W4A16_G128` Gate+Up+SiLU (`m in {1..4}`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+    )]
+    pub fn moe_router_stage1_with_shared_gu<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        x: u64,
+        router_w: u64,
+        router_bias: Option<u64>,
+        logits_scratch: u64,
+        num_experts: i32,
+        hidden: i32,
+        shared_gu: SharedGuFusedArgs,
+        m: i32,
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            (1..=512).contains(&num_experts)
+                && hidden > 0
+                && (hidden % 128) == 0
+                && shared_gu.sh_inter > 0
+                && (shared_gu.sh_inter % 16) == 0
+                && (1..=4).contains(&m),
+            "moe_router_stage1_with_shared_gu invalid params: E={num_experts}, hidden={hidden}, sh_inter={}, m={m}",
+            shared_gu.sh_inter
+        );
+        let (router_wgs, num_sh_tiles) = (ceil_div(num_experts, 4), shared_gu.sh_inter / 16);
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeRouterStage1WithSharedGu { m_idx: (m - 1) as usize },
+            1d(16, router_wgs + num_sh_tiles),
+            [i32: router_wgs, i32: hidden / 32, i32: num_experts, i32: hidden, ptr: router_w, ptr: x,
+             ptr: logits_scratch, opt: router_bias, i32: hidden / 128, i32: num_sh_tiles,
+             ptr: shared_gu.qw, ptr: shared_gu.sc, ptr: shared_gu.out_mid,
+             if m >= 2 => { i32: shared_gu.sh_inter }]
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared MoE router stage-1 helper"
+    )]
+    fn launch_router_512_stage1<S: ComputeSink + ?Sized>(
+        self,
+        sink: &mut S,
+        x: u64,
+        router_w: u64,
+        router_bias: Option<u64>,
+        logits_scratch: u64,
+        num_experts: i32,
+        hidden: i32,
+        shared_gu: Option<SharedGuFusedArgs>,
+        m: i32,
+    ) -> L0Result<()> {
+        let num_c32 = hidden / 32;
+        if m == 1 {
+            if let Some(sh) = shared_gu
+                .filter(|sh| (hidden % 128) == 0 && sh.sh_inter > 0 && (sh.sh_inter % 16) == 0)
+            {
+                let (router_wgs, num_sh_tiles) = (ceil_div(num_experts, 8), sh.sh_inter / 16);
+                return dispatch_kernel!(
+                    self.0, sink, hot: HotKernel::MoeRouterStage1SharedGuGateM1,
+                    1d(16, router_wgs + num_sh_tiles),
+                    [i32: router_wgs, i32: num_c32, i32: num_experts, ptr: router_w, i32: hidden,
+                     ptr: x, ptr: logits_scratch, opt: router_bias, i32: hidden / 128, i32: num_sh_tiles,
+                     ptr: sh.qw, ptr: sh.sc, ptr: sh.out_mid]
+                );
+            }
+        }
+        if let Some(sh) = shared_gu {
+            return self.moe_router_stage1_with_shared_gu(
+                sink,
+                x,
+                router_w,
+                router_bias,
+                logits_scratch,
+                num_experts,
+                hidden,
+                sh,
+                m,
+            );
+        }
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeRouter512TopkStage1 { m_idx: (m - 1) as usize },
+            1d(32, ceil_div(num_experts, 8)),
+            [i32: num_c32, i32: num_experts, i32: hidden, ptr: router_w, ptr: x,
+             ptr: logits_scratch, opt: router_bias]
+        )
+    }
+
+    /// 2-stage MoE router GEMV + Top-K + optional fused `hot_pack` slot mapping.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+    )]
+    pub fn moe_router_512_topk_with_hot_pack<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        x: u64,
+        router_w: u64,
+        router_bias: Option<u64>,
+        logits_scratch: u64,
+        out_ids: u64,
+        out_wts: u64,
+        out_k_eff: Option<u64>,
+        num_experts: i32,
+        hidden: i32,
+        top_k: i32,
+        use_sigmoid: bool,
+        norm_topk_prob: bool,
+        route_scale: f32,
+        moe_top_p: f32,
+        moe_min_k: i32,
+        shared_gate_w: Option<u64>,
+        mlp_hc_post: Option<u64>,
+        out_shared_hc_post: Option<u64>,
+        m: i32,
+        broadcast_mlp_post: bool,
+        slot_table_layer: Option<u64>,
+        out_hot_slots: Option<u64>,
+        out_hot_wts: Option<u64>,
+        shared_gu: Option<SharedGuFusedArgs>,
+    ) -> L0Result<()> {
+        check_router_512_dims("moe_router_512_topk", m, 8, num_experts, top_k, hidden)?;
+        let (num_c32, do_shared) = (
+            hidden / 32,
+            out_shared_hc_post.is_some() && mlp_hc_post.is_some(),
+        );
+        self.launch_router_512_stage1(
+            sink,
+            x,
+            router_w,
+            router_bias,
+            logits_scratch,
+            num_experts,
+            hidden,
+            shared_gu,
+            m,
+        )?;
+        let params = crate::pack::pod_abi::MoeRouter512Stage2Params {
+            x,
+            logits_scratch,
+            out_ids,
+            out_wts,
+            out_k_eff: out_k_eff.unwrap_or(0),
+            shared_gate_w: shared_gate_w.unwrap_or(0),
+            mlp_hc_post: mlp_hc_post.unwrap_or(0),
+            out_shared_hc_post: out_shared_hc_post.unwrap_or(0),
+            slot_table_layer: slot_table_layer.unwrap_or(0),
+            out_hot_slots: out_hot_slots.unwrap_or(0),
+            out_hot_wts: out_hot_wts.unwrap_or(0),
+            num_experts,
+            hidden,
+            num_c32,
+            top_k,
+            moe_min_k,
+            use_sigmoid: u32::from(use_sigmoid),
+            norm_topk_prob: u32::from(norm_topk_prob),
+            broadcast_mlp_post: u32::from(m > 1 && broadcast_mlp_post),
+            route_scale,
+            moe_top_p,
+        };
+        if m == 1 {
+            let key = if num_experts <= 256 {
+                HotKernel::MoeRouterStage2Fast256M1
+            } else {
+                HotKernel::MoeRouterStage2Fast512M1
+            };
+            return dispatch_kernel!(
+                self.0, sink, hot: key,
+                1d(16, 1 + i32::from(do_shared)),
+                [pod: &params.to_le_bytes()]
+            );
+        }
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeRouter512TopkStage2 { m_idx: (m - 1) as usize },
+            1d(16, m + i32::from(do_shared)),
+            [pod: &params.to_le_bytes()]
+        )
+    }
+
+    /// 2-stage `M=2..4` MoE router GEMV + fused Top-K + `DeviceHotBatchMeta` builder.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+    )]
+    pub fn moe_router_512_topk_mb_with_batch_meta<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        x: u64,
+        router_w: u64,
+        router_bias: Option<u64>,
+        logits_scratch: u64,
+        out_ids: u64,
+        out_wts: u64,
+        out_k_eff: Option<u64>,
+        num_experts: i32,
+        hidden: i32,
+        top_k: i32,
+        use_sigmoid: bool,
+        norm_topk_prob: bool,
+        route_scale: f32,
+        moe_top_p: f32,
+        moe_min_k: i32,
+        shared_gate_w: Option<u64>,
+        mlp_hc_post: Option<u64>,
+        out_shared_hc_post: Option<u64>,
+        broadcast_mlp_post: bool,
+        slot_table_layer: u64,
+        out_batch_meta: u64,
+        shared_gu: Option<SharedGuFusedArgs>,
+        m: i32,
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            m >= 2,
+            "moe_router_512_topk_mb_with_batch_meta requires m >= 2 (got {m})"
+        );
+        check_router_512_dims(
+            "moe_router_512_topk_mb_with_batch_meta",
+            m,
+            4,
+            num_experts,
+            top_k,
+            hidden,
+        )?;
+        self.launch_router_512_stage1(
+            sink,
+            x,
+            router_w,
+            router_bias,
+            logits_scratch,
+            num_experts,
+            hidden,
+            shared_gu,
+            m,
+        )?;
+        let key = if m == 2 {
+            HotKernel::MoeRouter512TopkM2Stage2Meta
+        } else {
+            HotKernel::MoeRouter512TopkMbStage2Meta {
+                m_idx: (m - 3) as usize,
+            }
+        };
+        let do_shared = out_shared_hc_post.is_some() && mlp_hc_post.is_some();
+        let params = crate::pack::pod_abi::MoeRouter512Stage2MetaParams {
+            x,
+            logits_scratch,
+            out_ids,
+            out_wts,
+            out_k_eff: out_k_eff.unwrap_or(0),
+            shared_gate_w: shared_gate_w.unwrap_or(0),
+            mlp_hc_post: mlp_hc_post.unwrap_or(0),
+            out_shared_hc_post: out_shared_hc_post.unwrap_or(0),
+            slot_table_layer,
+            out_batch_meta,
+            num_experts,
+            hidden,
+            top_k,
+            moe_min_k,
+            use_sigmoid: u32::from(use_sigmoid),
+            norm_topk_prob: u32::from(norm_topk_prob),
+            broadcast_mlp_post: u32::from(broadcast_mlp_post),
+            route_scale,
+            moe_top_p,
+            pad: 0,
+        };
+        dispatch_kernel!(
+            self.0, sink, hot: key,
+            1d(if m == 2 { 32 } else { 64 }, 1 + i32::from(do_shared)),
+            [pod: &params.to_le_bytes()]
+        )
+    }
+
+    /// 2-launch chunk-batched MoE router GEMM + exact Top-K + optional shared gate for prefill (`1 <= m <= 512`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+    )]
+    pub fn moe_router_512_topk_prefill<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        x: u64,
+        router_w: u64,
+        router_bias: Option<u64>,
+        logits_scratch: u64,
+        out_ids: u64,
+        out_wts: u64,
+        out_k_eff: Option<u64>,
+        num_experts: i32,
+        hidden: i32,
+        top_k: i32,
+        use_sigmoid: bool,
+        norm_topk_prob: bool,
+        route_scale: f32,
+        moe_top_p: f32,
+        moe_min_k: i32,
+        shared_gate_w: Option<u64>,
+        mlp_hc_post: Option<u64>,
+        out_shared_hc_post: Option<u64>,
+        m: i32,
+        broadcast_mlp_post: bool,
+    ) -> L0Result<()> {
+        check_router_512_dims(
+            "moe_router_512_topk_prefill",
+            m,
+            512,
+            num_experts,
+            top_k,
+            hidden,
+        )?;
+        let (n_m_tiles, n_e_wgs) = (ceil_div(m, 8), ceil_div(num_experts, 8));
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeRouter512TopkPrefillStage1,
+            2d((32, 1), (n_e_wgs as u32, n_m_tiles as u32)),
+            [i32: m, i32: hidden / 32, i32: num_experts, i32: hidden, ptr: router_w, ptr: x,
+             ptr: logits_scratch, opt: router_bias]
+        )?;
+        let do_shared = out_shared_hc_post.is_some() && mlp_hc_post.is_some();
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeRouter512TopkPrefillStage2,
+            1d(16, m + if do_shared { n_m_tiles } else { 0 }),
+            [i32: m, opt: shared_gate_w, bool: broadcast_mlp_post, opt: mlp_hc_post,
+             opt: out_shared_hc_post, i32: hidden, ptr: x, ptr: logits_scratch, i32: num_experts,
+             ptr: out_ids, i32: top_k, ptr: out_wts, bool: use_sigmoid, f32: moe_top_p, i32: moe_min_k,
+             bool: norm_topk_prob, f32: route_scale, opt: out_k_eff]
+        )
+    }
+
+    /// Batched active-expert `W3A16_G64` Down+Weighted-Accum for decode (`M=1`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+    )]
+    pub fn moe_w3a16_down_accum<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        x_mid: u64,
+        experts_qw: u64,
+        experts_sc: u64,
+        active_expert_ids: u64,
+        active_expert_weights: u64,
+        y: u64,
+        num_active: i32,
+        hidden: i32,
+        inter: i32,
+        residual_add: Option<u64>,
+        split_k: i32,
+    ) -> L0Result<()> {
+        check_moe_dims("moe_w3a16_down_accum", num_active, hidden, inter, 64)?;
+        let num_kg = inter / 64;
+        let base_sk = if split_k <= 0 {
+            if (num_kg % 2) == 0 {
+                2
+            } else {
+                1
+            }
+        } else {
+            split_k.min(4)
+        };
+        let sk = clamp_split_k_pow2(base_sk, num_kg);
+        let (wg_tiles, num_n_tiles) = (if sk == 1 { 2 } else { 1 }, hidden / 16);
+        dispatch_kernel!(
+            self.0, sink,
+            hot: HotKernel::MoeW3a16DownAccum { sk_idx: HotKernel::moe_dn_sk_idx(sk).unwrap_or(0) },
+            schemas(schemas),
+            1d(wg_tiles * 8 * sk, ceil_div(num_n_tiles, wg_tiles)),
+            [i32: num_kg, i32: num_n_tiles, i32: num_active, ptr: active_expert_ids,
+             ptr: active_expert_weights, ptr: x_mid, i32: inter, ptr: experts_qw,
+             u64s(schemas): ((hidden as u64) / 16) * (num_kg as u64) * 96,
+             ptr: experts_sc, u64s(schemas): (hidden as u64) * (num_kg as u64), opt: residual_add, ptr: y]
+        )
     }
 }
 

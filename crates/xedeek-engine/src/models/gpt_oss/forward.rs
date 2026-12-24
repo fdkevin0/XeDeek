@@ -1,9 +1,9 @@
 //! GPU forward pass (decode `M=1` and chunked prefill `M<=256`) for `GptOssTarget` (`MXFP4_G32`).
 
-use xedeek_l0::{Gqa64SinkKernels, Mxfp4Kernels, W4a16Kernels};
+use xedeek_l0::{Gqa64SinkKernels, MiscKernels, Mxfp4Kernels, W4a16Kernels};
 
 use crate::causal_target::ExpertQuant;
-use crate::models::causal::{rmsnorm_f16, run_prefill_chunks, update_l1_cached_tokens};
+use crate::models::causal::{rmsnorm_f16_typed, run_prefill_chunks, update_l1_cached_tokens};
 use crate::models::loader::stage_embed_to_dev;
 use crate::moe::{
     build_prefill_hot_meta_dev, dispatch_grouped_moe_pair, dispatch_m1_moe_pair,
@@ -59,7 +59,6 @@ impl GptOssTarget {
         }
 
         let hidden = self.cfg.hidden_size as usize;
-        let eps = self.cfg.rms_norm_eps;
         let needs_pad = self.pad_k > hidden;
 
         {
@@ -95,25 +94,52 @@ impl GptOssTarget {
             self.runtime.compute()?.synchronize()?;
             return Ok((0, None));
         }
-        let last_res_addr = self.ws.d_residual.addr + (((m - 1) * hidden * 2) as u64);
+        let last_res = self.ws.d_residual.offset_bytes((m - 1) * hidden * 2);
+        let lm_in_addr = self.rmsnorm_into_norm_or_pad(last_res, self.final_norm, 1, needs_pad)?;
         let list = self.runtime.compute()?;
-        let lm_in_addr = if needs_pad {
-            self.ws.d_norm_pad_m1.device_addr()
-        } else {
-            self.ws.d_norm.addr
-        };
-        rmsnorm_f16(
-            &self.catalog,
-            list,
-            last_res_addr,
-            self.final_norm.addr,
-            lm_in_addr,
-            1,
-            hidden as i32,
-            eps,
-        )?;
         self.lm_head
             .forward_last_token(&self.catalog, list, lm_in_addr, want_logits)
+    }
+
+    fn rmsnorm_into_norm_or_pad(
+        &mut self,
+        src: crate::causal_target::DevSlice,
+        weight: crate::causal_target::DevSlice,
+        m: usize,
+        use_pad_m1: bool,
+    ) -> Result<u64, EngineError> {
+        let hidden = self.cfg.hidden_size as usize;
+        let list = self.runtime.compute()?;
+        if use_pad_m1 {
+            let x_buf = src.as_typed_ref::<u16>(&self.ws_arena, hidden)?;
+            let w_buf = weight.as_typed_ref::<f32>(&self.weight_arena, hidden)?;
+            let out_buf = self.ws.d_norm_pad_m1.typed_subslice_mut::<u16>(0, hidden)?;
+            MiscKernels::new(&self.catalog).rmsnorm(
+                list,
+                x_buf,
+                w_buf,
+                out_buf,
+                1,
+                hidden as i32,
+                self.cfg.rms_norm_eps,
+                None,
+                &[],
+            )?;
+            return Ok(self.ws.d_norm_pad_m1.device_addr());
+        }
+        rmsnorm_f16_typed(
+            &self.catalog,
+            list,
+            &mut self.ws_arena,
+            &self.weight_arena,
+            src,
+            weight,
+            self.ws.d_norm,
+            m as i32,
+            hidden as i32,
+            self.cfg.rms_norm_eps,
+        )?;
+        Ok(self.ws.d_norm.addr)
     }
 
     fn dispatch_layer_attention(
@@ -128,26 +154,13 @@ impl GptOssTarget {
         let n_kv = self.cfg.num_key_value_heads as i32;
         let needs_pad = self.pad_k > hidden;
         let m_i32 = m as i32;
-        let gqa = Gqa64SinkKernels::new(&self.catalog);
-        let list = self.runtime.compute()?;
 
         // On M=1 decode, write directly into `d_norm_pad_m1` whose `[hidden..pad_k]` tail
         // is permanently zero-initialized at load time (eliminates 24 zero_pad launches/tok).
-        let norm_dst = if needs_pad && m == 1 {
-            self.ws.d_norm_pad_m1.device_addr()
-        } else {
-            self.ws.d_norm.addr
-        };
-        rmsnorm_f16(
-            &self.catalog,
-            list,
-            self.ws.d_residual.addr,
-            lw.input_ln.addr,
-            norm_dst,
-            m_i32,
-            hidden as i32,
-            self.cfg.rms_norm_eps,
-        )?;
+        let norm_dst =
+            self.rmsnorm_into_norm_or_pad(self.ws.d_residual, lw.input_ln, m, needs_pad && m == 1)?;
+        let gqa = Gqa64SinkKernels::new(&self.catalog);
+        let list = self.runtime.compute()?;
         let qkv_in_addr = if needs_pad && m > 1 {
             gqa.zero_pad_rows_f16(
                 list,
@@ -232,17 +245,20 @@ impl GptOssTarget {
 
     fn dispatch_layer_moe_router(&mut self, layer_idx: usize, m: usize) -> Result<(), EngineError> {
         let lw = self.layers[layer_idx];
-        let (ws, cat, list) = (&self.ws, &self.catalog, self.runtime.compute()?);
-        rmsnorm_f16(
-            cat,
+        let list = self.runtime.compute()?;
+        rmsnorm_f16_typed(
+            &self.catalog,
             list,
-            ws.d_residual.addr,
-            lw.post_ln.addr,
-            ws.d_norm.addr,
+            &mut self.ws_arena,
+            &self.weight_arena,
+            self.ws.d_residual,
+            lw.post_ln,
+            self.ws.d_norm,
             m as i32,
             self.cfg.hidden_size as i32,
             self.cfg.rms_norm_eps,
         )?;
+        let (ws, cat) = (&self.ws, &self.catalog);
         Mxfp4Kernels::new(cat).gpt_oss_router_topk(
             list,
             &xedeek_l0::GptOssRouterArgs {

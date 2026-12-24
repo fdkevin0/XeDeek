@@ -2,9 +2,10 @@ use std::rc::Rc;
 
 use xedeek_l0::{
     ticks_delta, ticks_to_ns, ComputeSink, DhcWeightFormat, Event, GroupCount, GroupSize,
-    HotKernel, KernelUnit, LaunchArgs, MoeDownAccumHcInjectArgs, MoeDownMbHcInjectArgs,
-    MoeDownReduceHcInjectArgs, MoeDownReduceHcInjectSharedDnArgs, MoeKernels, MoeW3a16GateUpArgs,
-    MoeW4a16DownAccumArgs, PinnedHostBuffer, TimestampEventPool, W4a16HcInjectArgs, W4a16Kernels,
+    HotKernel, KernelUnit, LaunchArgs, MiscKernels, MoeDownAccumHcInjectArgs,
+    MoeDownMbHcInjectArgs, MoeDownReduceHcInjectArgs, MoeDownReduceHcInjectSharedDnArgs,
+    MoeKernels, MoeW3a16GateUpArgs, MoeW4a16DownAccumArgs, PinnedHostBuffer, TimestampEventPool,
+    W4a16HcInjectArgs, W4a16Kernels,
 };
 
 use crate::harness::{
@@ -296,13 +297,6 @@ fn live_a770_w4a16_linear_hc_inject_parity() {
     let d_post = g.upload(&f32_vec(max_m * 4, 300000, 0.6, 0.5));
     let (d_xhc_f, d_xhc_u) = g.alloc_pair(h_x_hc_init.len() * 2);
     let d_tmp_y = g.alloc(max_m * n * 2);
-    let cat = Rc::clone(&g.catalog);
-    let k_hc_inj = find_esimd(
-        &cat,
-        Some(HotKernel::HcBlockInject),
-        KernelUnit::HcQsaPle,
-        "launch_hc_block_inject_implILi32ELi16EE",
-    );
 
     for (m, post_stride) in [(1usize, 0i32), (2, 4), (2, 0)] {
         g.write(d_xhc_f, &h_x_hc_init);
@@ -341,9 +335,8 @@ fn live_a770_w4a16_linear_hc_inject_parity() {
             )
             .unwrap();
         }
-        let (num_chunks, num_wgs_x) = ((n / 32) as i32, (n / 32).div_ceil(16) as u32);
-        let slices: Vec<(u64, u64, u32)> = if post_stride == 4 || m == 1 {
-            vec![(d_tmp_y.addr, d_xhc_u.addr, m as u32)]
+        let slices: Vec<(u64, u64, i32)> = if post_stride == 4 || m == 1 {
+            vec![(d_tmp_y.addr, d_xhc_u.addr, m as i32)]
         } else {
             (0..m)
                 .map(|ti| {
@@ -355,9 +348,12 @@ fn live_a770_w4a16_linear_hc_inject_parity() {
                 })
                 .collect()
         };
-        for (bo, xhc, gy) in slices {
-            let args = largs![i32: num_chunks, i32: n as i32, ptr: bo, ptr: d_post.addr, ptr: xhc, ptr: xhc, bool: false, ptr: 0];
-            g.launch(k_hc_inj, (16, 1), (num_wgs_x, gy), &args);
+        {
+            let (misc, c) = (MiscKernels::new(&g.catalog), g.rt.compute().unwrap());
+            for (bo, xhc, rows) in slices {
+                misc.hc_block_inject(c, xhc, bo, d_post.addr, xhc, n as i32, rows, None)
+                    .unwrap();
+            }
         }
         g.sync();
         g.assert_f16_pair(
@@ -415,12 +411,12 @@ fn live_a770_moe_w4a16_down_accum_hc_inject_parity() {
 
     let (num_chunks, num_wgs_x) = ((hidden / 64) as i32, (hidden / 64).div_ceil(8) as u32);
     let dual_args = largs![
-        i32: num_chunks, i32: hidden as i32, ptr: d_moe_out.addr, ptr: d_mlp_post.addr,
-        ptr: d_xhc_u.addr, ptr: d_xhc_u.addr, ptr: d_sh_out.addr, ptr: d_sh_post.addr,
+        i32: num_chunks, i32: hidden as i32, buf: g.buf(d_moe_out), buf: g.buf(d_mlp_post),
+        buf: g.buf(d_xhc_u), buf: g.buf(d_xhc_u), buf: g.buf(d_sh_out), buf: g.buf(d_sh_post),
     ];
     let red_args = largs![
-        i32: num_chunks, ptr: d_tok_cnt.addr, ptr: d_tok_pairs.addr, i32: top_k as i32,
-        ptr: d_pair_out.addr, i32: hidden as i32, ptr: 0, ptr: d_moe_out.addr,
+        i32: num_chunks, buf: g.buf(d_tok_cnt), buf: g.buf(d_tok_pairs), i32: top_k as i32,
+        buf: g.buf(d_pair_out), i32: hidden as i32, null, buf: g.buf(d_moe_out),
     ];
 
     for (label, m, folded_sh) in [
@@ -594,16 +590,16 @@ fn live_a770_moe_router_stage1_with_shared_gu_parity() {
         let rwgs = E.div_ceil(4) as i32;
         let mut fused_args = largs![
             i32: rwgs, i32: (HIDDEN / 32) as i32, i32: E as i32, i32: HIDDEN as i32,
-            ptr: d_rw.addr, ptr: d_x.addr, ptr: d_logits_f.addr, ptr: d_rb.addr,
+            buf: g.buf(d_rw), buf: g.buf(d_x), buf: g.buf(d_logits_f), buf: g.buf(d_rb),
             i32: (HIDDEN / 128) as i32, i32: NUM_SH_TILES as i32,
-            ptr: d_sh_qw.addr, ptr: d_sh_sc.addr, ptr: d_mid_f.addr,
+            buf: g.buf(d_sh_qw), buf: g.buf(d_sh_sc), buf: g.buf(d_mid_f),
         ];
         if m == 2 {
             fused_args = fused_args.scalar_i32(SH_INTER as i32);
         }
         let router_u_args = largs![
             i32: (HIDDEN / 32) as i32, i32: E as i32, i32: HIDDEN as i32,
-            ptr: d_rw.addr, ptr: d_x.addr, ptr: d_logits_u.addr, ptr: d_rb.addr,
+            buf: g.buf(d_rw), buf: g.buf(d_x), buf: g.buf(d_logits_u), buf: g.buf(d_rb),
         ];
         let (k_sh_u, sh_args) = if m == 2 {
             (
@@ -613,7 +609,7 @@ fn live_a770_moe_router_stage1_with_shared_gu_parity() {
                     KernelUnit::W4a16Gemv,
                     "launch_fused_gate_up_silu_verify_slmILi2ELi16EE",
                 ),
-                largs![i32: (HIDDEN / 128) as i32, i32: NUM_SH_TILES as i32, ptr: d_sh_qw.addr, ptr: d_x.addr, i32: HIDDEN as i32, ptr: d_sh_sc.addr, ptr: d_mid_u.addr, i32: SH_INTER as i32],
+                largs![i32: (HIDDEN / 128) as i32, i32: NUM_SH_TILES as i32, buf: g.buf(d_sh_qw), buf: g.buf(d_x), i32: HIDDEN as i32, buf: g.buf(d_sh_sc), buf: g.buf(d_mid_u), i32: SH_INTER as i32],
             )
         } else {
             (
@@ -625,7 +621,7 @@ fn live_a770_moe_router_stage1_with_shared_gu_parity() {
                     KernelUnit::W4a16Gemv,
                     "launch_fused_gate_up_silu_m1ILi16EE",
                 ),
-                largs![i32: (HIDDEN / 128) as i32, i32: NUM_SH_TILES as i32, ptr: d_x.addr, ptr: d_sh_qw.addr, ptr: d_sh_sc.addr, ptr: d_mid_u.addr],
+                largs![i32: (HIDDEN / 128) as i32, i32: NUM_SH_TILES as i32, buf: g.buf(d_x), buf: g.buf(d_sh_qw), buf: g.buf(d_sh_sc), buf: g.buf(d_mid_u)],
             )
         };
         g.launch(
@@ -728,8 +724,8 @@ fn live_a770_rank6_dhc_and_moe_router_v2_parity_and_timing() {
 
     let args_s1_b = largs![
         i32: (E / 4) as i32, i32: (HIDDEN / 32) as i32, i32: E as i32, i32: HIDDEN as i32,
-        ptr: rrw.addr, ptr: rx.addr, ptr: r_logits_b.addr, ptr: rrb.addr,
-        i32: (HIDDEN / 128) as i32, i32: (SH_INTER / 16) as i32, ptr: rsh_qw.addr, ptr: rsh_sc.addr, ptr: r_mid_b.addr,
+        buf: g.buf(rrw), buf: g.buf(rx), buf: g.buf(r_logits_b), buf: g.buf(rrb),
+        i32: (HIDDEN / 128) as i32, i32: (SH_INTER / 16) as i32, buf: g.buf(rsh_qw), buf: g.buf(rsh_sc), buf: g.buf(r_mid_b),
     ];
     let args_s2_b = LaunchArgs::new().pod_bytes(
         &xedeek_l0::MoeRouter512Stage2Params {
@@ -758,9 +754,9 @@ fn live_a770_rank6_dhc_and_moe_router_v2_parity_and_timing() {
         .to_le_bytes(),
     );
     let args_s1_n = largs![
-        i32: (E / 8) as i32, i32: (HIDDEN / 32) as i32, i32: E as i32, ptr: rrw.addr,
-        i32: HIDDEN as i32, ptr: rx.addr, ptr: r_logits_n.addr, ptr: rrb.addr,
-        i32: (HIDDEN / 128) as i32, i32: (SH_INTER / 16) as i32, ptr: rsh_qw.addr, ptr: rsh_sc.addr, ptr: r_mid_n.addr,
+        i32: (E / 8) as i32, i32: (HIDDEN / 32) as i32, i32: E as i32, buf: g.buf(rrw),
+        i32: HIDDEN as i32, buf: g.buf(rx), buf: g.buf(r_logits_n), buf: g.buf(rrb),
+        i32: (HIDDEN / 128) as i32, i32: (SH_INTER / 16) as i32, buf: g.buf(rsh_qw), buf: g.buf(rsh_sc), buf: g.buf(r_mid_n),
     ];
     let args_s2_n = LaunchArgs::new().pod_bytes(
         &xedeek_l0::MoeRouter512Stage2Params {

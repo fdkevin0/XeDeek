@@ -6,14 +6,12 @@ use bytemuck::cast_slice;
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
     AttnGateType, Dflash2Kernels, Dflash2TopkCandidatesArgs, ImmediateList, KernelCatalog,
+    MiscKernels, W4a16Kernels,
 };
 
 use crate::causal_target::cpu_moe_fmt_to_expert_quant;
 
 use crate::dflash2::loader::DFLASH2_TOPK;
-use crate::flash_next::kernels::{
-    fused_w4a16_gate_up_silu, hc_block_inject, hc_dual_block_inject_with_residual,
-};
 use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, LoadedModel};
 use crate::flash_next::runtime_ops::run_dynamic_hc_input;
 use crate::moe::{
@@ -28,6 +26,14 @@ use crate::EngineError;
 use super::mtp_loader::{
     load_mtp_hf_dir, MtpDeviceWeights, MtpRoutedExperts, MtpScratch, MTP_MAX_M,
 };
+
+/// Owning source of `[m, 4 * hidden]` FP16 target HC hidden states for MTP input fusion.
+#[derive(Clone, Copy)]
+enum MtpTargetHcSrc {
+    ModelWs(DevSlice),
+    Pending,
+    SelfRow(usize),
+}
 
 /// Maximum autoregressive speculative draft steps per round for native Qwen4 MTP (`M = k + 1 <= 4`).
 pub(crate) const MTP_MAX_DRAFT_K: usize = 3;
@@ -225,17 +231,17 @@ impl Qwen4MtpRunner {
         Ok(())
     }
 
-    /// Feeds `toks` paired with `target_hc_addr` into MTP's 1-layer QSA KV cache (no LM head).
+    /// Feeds `toks` paired with `hc` (from `model.workspace_arena`) into MTP's 1-layer QSA KV cache (no LM head).
     pub fn prefill_context(
         &mut self,
         model: &mut LoadedModel,
         toks: &[i32],
-        hc: u64,
+        hc: DevSlice,
     ) -> Result<(), EngineError> {
-        let row_b = (4 * (self.cfg.hidden_size as usize) * 2) as u64;
+        let row_b = 4 * (self.cfg.hidden_size as usize) * 2;
         for (i, chunk) in toks.chunks(MTP_MAX_M).enumerate() {
-            let addr = hc + (i * MTP_MAX_M) as u64 * row_b;
-            let _ = self.forward_chunk(model, chunk, addr, None)?;
+            let slice = hc.offset_bytes(i * MTP_MAX_M * row_b);
+            let _ = self.forward_chunk(model, chunk, MtpTargetHcSrc::ModelWs(slice), None)?;
         }
         Ok(())
     }
@@ -247,8 +253,7 @@ impl Qwen4MtpRunner {
         next_tok: i32,
     ) -> Result<(), EngineError> {
         if self.has_pending_hc {
-            let hc = self.s.d_last_target_hc.device_addr();
-            let _ = self.forward_chunk(model, &[next_tok], hc, None)?;
+            let _ = self.forward_chunk(model, &[next_tok], MtpTargetHcSrc::Pending, None)?;
             self.has_pending_hc = false;
         }
         Ok(())
@@ -258,7 +263,7 @@ impl Qwen4MtpRunner {
         &mut self,
         m: &mut LoadedModel,
         toks: &[i32],
-        hc: u64,
+        hc: MtpTargetHcSrc,
         readout: MtpReadoutMode,
     ) -> Result<MtpDraftOutput, EngineError> {
         self.forward_chunk(m, toks, hc, Some(readout))?
@@ -276,16 +281,15 @@ impl Qwen4MtpRunner {
                 "MTP draft_from_pending_hc without pending hc".into(),
             ));
         }
-        let hc = self.s.d_last_target_hc.device_addr();
         self.has_pending_hc = false;
-        self.forward_draft(m, &[tok], hc, readout)
+        self.forward_draft(m, &[tok], MtpTargetHcSrc::Pending, readout)
     }
 
     pub(crate) fn draft_from_verify_hc(
         &mut self,
         m: &mut LoadedModel,
         toks: &[i32],
-        hc: u64,
+        hc: DevSlice,
         readout: MtpReadoutMode,
     ) -> Result<MtpDraftOutput, EngineError> {
         if toks.is_empty() || toks.len() > MTP_MAX_M {
@@ -295,7 +299,7 @@ impl Qwen4MtpRunner {
             )));
         }
         self.has_pending_hc = false;
-        self.forward_draft(m, toks, hc, readout)
+        self.forward_draft(m, toks, MtpTargetHcSrc::ModelWs(hc), readout)
     }
 
     pub(crate) fn draft_step_from_self_hc(
@@ -304,17 +308,20 @@ impl Qwen4MtpRunner {
         prev_tok: i32,
         readout: MtpReadoutMode,
     ) -> Result<MtpDraftOutput, EngineError> {
-        let row_b = (4 * (self.cfg.hidden_size as usize) * 2) as u64;
         // Safe to alias `d_x_hc`: `forward_chunk` writes into `d_hc_norm8k` before overwriting `d_x_hc`.
-        let hc = self.s.d_x_hc.device_addr() + (self.last_out_row as u64) * row_b;
-        self.forward_draft(m, &[prev_tok], hc, readout)
+        self.forward_draft(
+            m,
+            &[prev_tok],
+            MtpTargetHcSrc::SelfRow(self.last_out_row),
+            readout,
+        )
     }
 
     fn embed_and_fuse_chunk_input(
         &mut self,
         model: &mut LoadedModel,
         toks: &[i32],
-        target_hc_addr: u64,
+        target_hc: MtpTargetHcSrc,
     ) -> Result<(), EngineError> {
         let m = toks.len();
         let mi = m as i32;
@@ -332,7 +339,6 @@ impl Qwen4MtpRunner {
         }
 
         let x_hc = self.s.d_x_hc.device_addr();
-        let d_emb = self.s.d_embed.device_addr();
         let d_emb_n = self.s.d_embed_norm.device_addr();
         let d_fc_e = self.s.d_fc_embed_out.device_addr();
         let d_hc_n = self.s.d_hc_norm8k.device_addr();
@@ -342,13 +348,34 @@ impl Qwen4MtpRunner {
         let ev = &[];
         let (de, he) = (&mut self.s.d_embed, &self.s.h_embed_stage);
         list.copy_h2d(de, he, m * emb_b, None, ev)?;
-        let misc = xedeek_l0::MiscKernels::new(cat);
-        let rms =
-            |l: &mut ImmediateList, x, nw, y, d| misc.rmsnorm(l, x, nw, y, mi, d, eps, None, ev);
-        rms(list, d_emb, w.pre_fc_norm_embed.addr, d_emb_n, hi)?;
+        let misc = MiscKernels::new(cat);
+        let h_u = self.cfg.hidden_size as usize;
+        let emb_ref = self.s.d_embed.typed_subslice_ref::<u16>(0, m * h_u)?;
+        let emb_nw = w
+            .pre_fc_norm_embed
+            .as_typed_ref::<f32>(&w.weight_arena, h_u)?;
+        let emb_out = self.s.d_embed_norm.typed_subslice_mut::<u16>(0, m * h_u)?;
+        misc.rmsnorm(list, emb_ref, emb_nw, emb_out, mi, hi, eps, None, ev)?;
         w.fc_embed.linear_f16(cat, list, d_emb_n, d_fc_e, mi)?;
-        let nw = w.pre_fc_norm_hidden.addr;
-        rms(list, target_hc_addr, nw, d_hc_n, 4 * hi)?;
+        let hc_elems = m * 4 * h_u;
+        let hc_ref = match target_hc {
+            MtpTargetHcSrc::ModelWs(sl) => {
+                sl.as_typed_ref::<u16>(&model.workspace_arena, hc_elems)?
+            }
+            MtpTargetHcSrc::Pending => self
+                .s
+                .d_last_target_hc
+                .typed_subslice_ref::<u16>(0, hc_elems)?,
+            MtpTargetHcSrc::SelfRow(row) => self
+                .s
+                .d_x_hc
+                .typed_subslice_ref::<u16>(row * 4 * emb_b, hc_elems)?,
+        };
+        let hc_nw = w
+            .pre_fc_norm_hidden
+            .as_typed_ref::<f32>(&w.weight_arena, 4 * h_u)?;
+        let hc_out = self.s.d_hc_norm8k.typed_subslice_mut::<u16>(0, hc_elems)?;
+        misc.rmsnorm(list, hc_ref, hc_nw, hc_out, mi, 4 * hi, eps, None, ev)?;
         w.fc_hidden.linear_f16(cat, list, d_hc_n, x_hc, mi * 4)?;
         hc_inj(cat, list, x_hc, d_fc_e, w.d_ones_post.addr, hi, mi)?;
         Ok(())
@@ -484,7 +511,7 @@ impl Qwen4MtpRunner {
         &mut self,
         model: &mut LoadedModel,
         toks: &[i32],
-        target_hc_addr: u64,
+        target_hc: MtpTargetHcSrc,
         readout: Option<MtpReadoutMode>,
     ) -> Result<Option<MtpDraftOutput>, EngineError> {
         let m = toks.len();
@@ -501,7 +528,7 @@ impl Qwen4MtpRunner {
         let norm = model.ws.norm.addr;
         let post = Some(model.ws.hc_post.addr);
 
-        self.embed_and_fuse_chunk_input(model, toks, target_hc_addr)?;
+        self.embed_and_fuse_chunk_input(model, toks, target_hc)?;
         self.run_mtp_attention_block(model, m, pos_local)?;
         self.kv_len += m;
 
@@ -580,12 +607,28 @@ impl Qwen4MtpRunner {
             }
             MtpReadoutMode::GreedyArgmax => {
                 lm.linear_f16(cat, list, ws.norm.addr, logits, 1)?;
-                let vm = (!full).then(|| self.w.d_vocab_map.opt_addr()).flatten();
+                let v_u = vocab as usize;
+                let logits_buf = if full {
+                    ws.logits_f16
+                        .as_typed_ref::<u16>(&model.workspace_arena, v_u)?
+                } else {
+                    self.s.d_logits_f16.typed_subslice_ref::<u16>(0, v_u)?
+                };
+                let vm = if !full && self.w.d_vocab_map.addr != 0 {
+                    Some(
+                        self.w
+                            .d_vocab_map
+                            .as_typed_ref::<i32>(&self.w.weight_arena, v_u)?,
+                    )
+                } else {
+                    None
+                };
+                let out_tok = self.s.d_argmax_out.typed_subslice_mut::<i32>(0, 1)?;
                 crate::lm_head::dispatch_f16_argmax(
                     cat,
                     list,
-                    logits,
-                    self.s.d_argmax_out.device_addr(),
+                    logits_buf,
+                    out_tok,
                     vm,
                     ws.argmax_vals.addr,
                     ws.argmax_idxs.addr,
@@ -696,7 +739,7 @@ impl Qwen4MtpRunner {
             self.w.shared_gu.s.addr,
             ws.shared_mid.addr,
         );
-        fused_w4a16_gate_up_silu(cat, list, x, guw, gus, mid, m, si, h)?;
+        W4a16Kernels::new(cat).fused_w4a16_gate_up_silu(list, x, guw, gus, mid, m, si, h)?;
         self.w
             .shared_dn
             .linear_f16(cat, list, mid, ws.shared_out.addr, m)?;
@@ -910,8 +953,7 @@ impl Qwen4MtpRunner {
         } else {
             mlp_post
         });
-        hc_dual_block_inject_with_residual(
-            cat,
+        MiscKernels::new(cat).hc_dual_block_inject_with_residual(
             list,
             x_hc,
             ws.moe_out.addr,
@@ -936,7 +978,7 @@ fn hc_inj(
     h: i32,
     m: i32,
 ) -> Result<(), EngineError> {
-    hc_block_inject(cat, list, x_hc, out, post, x_hc, h, m, None)?;
+    MiscKernels::new(cat).hc_block_inject(list, x_hc, out, post, x_hc, h, m, None)?;
     Ok(())
 }
 

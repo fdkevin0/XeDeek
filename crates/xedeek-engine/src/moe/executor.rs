@@ -463,7 +463,7 @@ pub(crate) struct RoutedStep<'a> {
     pub(crate) hot: &'a HotExpertSlices,
     pub(crate) sc: &'a MoeDeviceScratch,
     pub(crate) d_norm: DevSlice,
-    pub(crate) d_res: u64,
+    pub(crate) d_res: DevSlice,
     pub(crate) pass: MoePass,
 }
 
@@ -473,8 +473,8 @@ impl RoutedStep<'_> {
             x: self.d_norm.addr,
             mid: self.sc.d_moe_mid.addr,
             pair_out: self.sc.d_moe_pair_out.addr,
-            y: self.d_res,
-            residual_add: Some(self.d_res),
+            y: self.d_res.addr,
+            residual_add: Some(self.d_res.addr),
         }
     }
 }
@@ -826,7 +826,7 @@ impl MoeExecutor {
         &mut self,
         s: &SplitRoutedStep<'_>,
         gpu: &mut MoeGpuCtx<'_>,
-    ) -> Result<(u64, Option<RouteProbe>), EngineError> {
+    ) -> Result<(DevSlice, Option<RouteProbe>), EngineError> {
         self.ev_route.wait_bounded_spin_us(ROUTE_SPIN_BUDGET_US)?;
         let (m, tk) = (s.m, self.cfg.top_k);
         let eplb_max_m = match self.cfg.mode {
@@ -955,7 +955,12 @@ impl MoeExecutor {
         gpu: &mut MoeGpuCtx<'_>,
     ) -> Result<(), EngineError> {
         let (num_e, tk, sc) = (self.cfg.num_experts, self.cfg.top_k, s.sc);
-        let io = (s.d_norm.addr, sc.d_moe_mid.addr, s.d_res, Some(s.d_res));
+        let io = (
+            s.d_norm.addr,
+            sc.d_moe_mid.addr,
+            s.d_res.addr,
+            Some(s.d_res.addr),
+        );
         if self.cfg.hot_cap == num_e {
             let list = gpu.runtime.compute()?;
             let act = (sc.d_router_ids.addr, sc.d_router_wts.addr, tk as i32);
@@ -1131,7 +1136,7 @@ impl MoeExecutor {
         gpu: &mut MoeGpuCtx<'_>,
         has_hot_pool: bool,
         sig_eplb: bool,
-    ) -> Result<(u64, bool), EngineError> {
+    ) -> Result<(DevSlice, bool), EngineError> {
         let (ids, wts) = route_slices(&self.h_router_ids, &self.h_router_wts, self.cfg.top_k);
         let split = partition_m1_routes(
             &self.residency,
@@ -1156,7 +1161,7 @@ impl MoeExecutor {
             )?;
         }
         if hot_slots.is_empty() {
-            return Ok((s.sc.d_y_cpu.addr, false));
+            return Ok((s.sc.d_y_cpu, false));
         }
         if sig_eplb {
             self.ev_hot_moe.reset()?;
@@ -1193,7 +1198,7 @@ impl MoeExecutor {
             act,
             sig_eplb.then_some(&self.ev_hot_moe),
         )?;
-        Ok((sc.d_out.addr, true))
+        Ok((sc.d_out, true))
     }
 
     fn finish_split_grouped(
@@ -1202,7 +1207,7 @@ impl MoeExecutor {
         gpu: &mut MoeGpuCtx<'_>,
         has_hot_pool: bool,
         sig_eplb: bool,
-    ) -> Result<(u64, bool), EngineError> {
+    ) -> Result<(DevSlice, bool), EngineError> {
         let (m, tk, sc) = (s.m, self.cfg.top_k, s.sc);
         let (ids, wts) = route_slices(&self.h_router_ids, &self.h_router_wts, m * tk);
         let grouped = GroupedMoeRoutes::partition(
@@ -1220,7 +1225,7 @@ impl MoeExecutor {
             self.eval_cold(s.moe_layer_idx, s.cold_override, job, sc.d_y_cpu, None, gpu)?;
         }
         let Some(ref csr) = grouped.hot_csr else {
-            return Ok((sc.d_y_cpu.addr, false));
+            return Ok((sc.d_y_cpu, false));
         };
         if sig_eplb {
             self.ev_hot_moe.reset()?;
@@ -1249,7 +1254,7 @@ impl MoeExecutor {
         };
         let sig = sig_eplb.then_some(&self.ev_hot_moe);
         self.launch_grouped_hot(gpu.catalog, list, s.hot, (meta, io, m), sig)?;
-        Ok((sc.d_out.addr, true))
+        Ok((sc.d_out, true))
     }
 
     fn eval_cold<'a>(
@@ -1258,7 +1263,7 @@ impl MoeExecutor {
         override_layer: Option<&'a OwnedLayerExperts>,
         job: ColdJob<'a>,
         d_y_cpu: DevSlice,
-        accum_res: Option<u64>,
+        accum_res: Option<DevSlice>,
         gpu: &mut MoeGpuCtx<'_>,
     ) -> Result<(), EngineError> {
         let source =
@@ -1301,11 +1306,14 @@ impl MoeExecutor {
         eval_and_upload_cold_dev(&self.cpu_engine, &source, spec, work, None, &mut bufs)?;
         if let Some(d_res) = accum_res {
             let h = self.cfg.hidden as i32;
-            MiscKernels::new(gpu.catalog).residual_add_f16(
+            let elems = m * self.cfg.hidden;
+            let mut scope = gpu.ws_arena.disjoint_scope();
+            let acc = d_res.borrow_mut::<u16>(&mut scope, elems)?;
+            let addend = d_y_cpu.borrow_ref::<u16>(&mut scope, elems)?;
+            MiscKernels::new(gpu.catalog).residual_add_f16_inplace(
                 list,
-                d_res,
-                d_y_cpu.addr,
-                d_res,
+                acc,
+                addend,
                 m as i32,
                 h,
                 None,

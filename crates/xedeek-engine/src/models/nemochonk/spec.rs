@@ -19,7 +19,7 @@ use crate::causal_target::{
 };
 use crate::flash_next::verify::mtp_k::{DraftStepDecision, MtpDraftSession};
 use crate::lm_head::LM_VERIFY_TOPK;
-use crate::models::causal::{rmsnorm_f16, rmsnorm_f16_typed};
+use crate::models::causal::rmsnorm_f16_typed;
 use crate::models::loader::stage_embed_to_dev;
 use crate::policy::PromptLookupIndex;
 use crate::spec_driver::{
@@ -110,8 +110,8 @@ impl NemoChonkTarget {
         })
     }
 
-    /// Projects `tokens` + `h_prev_dev` through Megatron MTP input norms and linear mix into `ws.d_mtp_x`.
-    fn run_mtp_input_mix(&mut self, tokens: &[i32], h_prev_dev: u64) -> Result<(), EngineError> {
+    /// Projects `tokens` + `h_prev` through Megatron MTP input norms and linear mix into `ws.d_mtp_x`.
+    fn run_mtp_input_mix(&mut self, tokens: &[i32], h_prev: DevSlice) -> Result<(), EngineError> {
         let m_i32 = tokens.len() as i32;
         let dim = self.cfg.hidden_size as usize;
         let eps = self.cfg.rms_norm_eps;
@@ -132,12 +132,14 @@ impl NemoChonkTarget {
             list,
             self.ws.d_embed,
         )?;
-        rmsnorm_f16(
+        rmsnorm_f16_typed(
             &self.catalog,
             list,
-            self.ws.d_embed.addr,
-            norm_e.addr,
-            self.ws.d_attn_in.addr,
+            &mut self.ws_arena,
+            &self.weight_arena,
+            self.ws.d_embed,
+            norm_e,
+            self.ws.d_attn_in,
             m_i32,
             dim as i32,
             eps,
@@ -149,12 +151,14 @@ impl NemoChonkTarget {
             self.ws.d_mtp_x.addr,
             m_i32,
         )?;
-        rmsnorm_f16(
+        rmsnorm_f16_typed(
             &self.catalog,
             list,
-            h_prev_dev,
-            norm_h.addr,
-            self.ws.d_attn_in.addr,
+            &mut self.ws_arena,
+            &self.weight_arena,
+            h_prev,
+            norm_h,
+            self.ws.d_attn_in,
             m_i32,
             dim as i32,
             eps,
@@ -176,7 +180,7 @@ impl NemoChonkTarget {
     fn prefill_mtp_kv_only(
         &mut self,
         tokens: &[i32],
-        h_prev_dev: u64,
+        h_prev: DevSlice,
         pos_start: usize,
     ) -> Result<(), EngineError> {
         let m = tokens.len();
@@ -192,14 +196,16 @@ impl NemoChonkTarget {
         let eps = self.cfg.rms_norm_eps;
         let m_i32 = m as i32;
 
-        self.run_mtp_input_mix(tokens, h_prev_dev)?;
+        self.run_mtp_input_mix(tokens, h_prev)?;
         let list = self.runtime.compute()?;
-        rmsnorm_f16(
+        rmsnorm_f16_typed(
             &self.catalog,
             list,
-            self.ws.d_mtp_x.addr,
-            h.attn_norm.addr,
-            self.ws.d_attn_in.addr,
+            &mut self.ws_arena,
+            &self.weight_arena,
+            self.ws.d_mtp_x,
+            h.attn_norm,
+            self.ws.d_attn_in,
             m_i32,
             dim,
             eps,
@@ -291,7 +297,7 @@ impl NemoChonkTarget {
                 let a = self.ws.d_mtp_x.borrow_ref::<u16>(&mut scope, elems)?;
                 let b = self.ws.d_mixer_out.borrow_ref::<u16>(&mut scope, elems)?;
                 let out = self.ws.d_mtp_res.borrow_mut::<u16>(&mut scope, elems)?;
-                MiscKernels::new(&self.catalog).residual_add_f16_typed(
+                MiscKernels::new(&self.catalog).residual_add_f16(
                     list,
                     a,
                     b,
@@ -321,7 +327,7 @@ impl NemoChonkTarget {
     fn finish_mtp_output(
         &mut self,
         out_norm: DevSlice,
-        out_h_dev: u64,
+        out_h: DevSlice,
         m: usize,
         pos_start: usize,
         topk_out: Option<(&mut [f32], &mut [i32])>,
@@ -335,27 +341,29 @@ impl NemoChonkTarget {
             let mut scope = self.ws_arena.disjoint_scope();
             let acc = self.ws.d_mtp_res.borrow_mut::<u16>(&mut scope, elems)?;
             let routed = self.ws.d_routed_out.borrow_ref::<u16>(&mut scope, elems)?;
-            misc.residual_add_f16_inplace_typed(list, acc, routed, m_i32, dim as i32, None, &[])?;
+            misc.residual_add_f16_inplace(list, acc, routed, m_i32, dim as i32, None, &[])?;
         }
         {
             let mut scope = self.ws_arena.disjoint_scope();
             let acc = self.ws.d_mtp_res.borrow_mut::<u16>(&mut scope, elems)?;
             let shared = self.ws.d_shared_out.borrow_ref::<u16>(&mut scope, elems)?;
-            misc.residual_add_f16_inplace_typed(list, acc, shared, m_i32, dim as i32, None, &[])?;
+            misc.residual_add_f16_inplace(list, acc, shared, m_i32, dim as i32, None, &[])?;
         }
-        rmsnorm_f16(
+        rmsnorm_f16_typed(
             &self.catalog,
             list,
-            self.ws.d_mtp_res.addr,
-            out_norm.addr,
-            out_h_dev,
+            &mut self.ws_arena,
+            &self.weight_arena,
+            self.ws.d_mtp_res,
+            out_norm,
+            out_h,
             m_i32,
             dim as i32,
             self.cfg.rms_norm_eps,
         )?;
         self.mtp_seq_pos = pos_start + m;
         if let Some((vals, ids)) = topk_out {
-            let last_h_addr = out_h_dev + ((m - 1) * dim * 2) as u64;
+            let last_h_addr = out_h.addr + ((m - 1) * dim * 2) as u64;
             self.lm_head
                 .forward_verify_topk64(&self.catalog, list, last_h_addr, 1, vals, ids)?;
             Ok(ids[0])
@@ -364,13 +372,13 @@ impl NemoChonkTarget {
         }
     }
 
-    /// Runs the embedded Depth-3 MoE MTP layer directly from GPU `h_prev_dev` -> GPU `out_h_dev`
-    /// (`out_h_dev` may safely differ from `ws.d_last_h` so trunk verify hiddens remain intact).
+    /// Runs the embedded Depth-3 MoE MTP layer directly from GPU `h_prev` -> GPU `out_h`
+    /// (`out_h` may safely differ from `ws.d_last_h` so trunk verify hiddens remain intact).
     fn forward_mtp_device(
         &mut self,
         tokens: &[i32],
-        h_prev_dev: u64,
-        out_h_dev: u64,
+        h_prev: DevSlice,
+        out_h: DevSlice,
         pos_start: usize,
         topk_out: Option<(&mut [f32], &mut [i32])>,
     ) -> Result<i32, EngineError> {
@@ -380,15 +388,17 @@ impl NemoChonkTarget {
         let dim = self.cfg.hidden_size as i32;
         let eps = self.cfg.rms_norm_eps;
 
-        self.run_mtp_input_mix(tokens, h_prev_dev)?;
+        self.run_mtp_input_mix(tokens, h_prev)?;
         {
             let list = self.runtime.compute()?;
-            rmsnorm_f16(
+            rmsnorm_f16_typed(
                 &self.catalog,
                 list,
-                self.ws.d_mtp_x.addr,
-                h.moe.shortcut_norm.addr,
-                self.ws.d_shortcut_in.addr,
+                &mut self.ws_arena,
+                &self.weight_arena,
+                self.ws.d_mtp_x,
+                h.moe.shortcut_norm,
+                self.ws.d_shortcut_in,
                 m as i32,
                 dim,
                 eps,
@@ -405,7 +415,7 @@ impl NemoChonkTarget {
         self.mtp = Some(mtp_owned);
         let _ = res?;
 
-        self.finish_mtp_output(h.out_norm, out_h_dev, m, pos_start, topk_out)
+        self.finish_mtp_output(h.out_norm, out_h, m, pos_start, topk_out)
     }
 
     /// Runs one step of the embedded Depth-3 MoE MTP layer (`mtp_layers.0`) with Megatron norms,
@@ -440,13 +450,8 @@ impl NemoChonkTarget {
             )?;
             list.synchronize()?;
         }
-        let _ = self.forward_mtp_device(
-            tokens,
-            self.ws.d_mtp_h_a.addr,
-            self.ws.d_last_h.addr,
-            pos_start,
-            None,
-        )?;
+        let _ =
+            self.forward_mtp_device(tokens, self.ws.d_mtp_h_a, self.ws.d_last_h, pos_start, None)?;
         let list = self.runtime.compute()?;
         self.ws.d_last_h.copy_d2h(
             &self.ws_arena,
@@ -601,9 +606,9 @@ impl NemoChonkTarget {
                         &[],
                     )?;
                 }
-                self.prefill_mtp_kv_only(chunk, self.ws.d_mtp_h_a.addr, off - 1)?;
+                self.prefill_mtp_kv_only(chunk, self.ws.d_mtp_h_a, off - 1)?;
             } else if m > 1 {
-                self.prefill_mtp_kv_only(&chunk[1..], self.ws.d_last_h.addr, off)?;
+                self.prefill_mtp_kv_only(&chunk[1..], self.ws.d_last_h, off)?;
             }
 
             if is_last {
@@ -653,7 +658,7 @@ impl NemoChonkTarget {
         pending: PendingMtpSync,
         out_vals: &mut [f32; LM_VERIFY_TOPK],
         out_ids: &mut [i32; LM_VERIFY_TOPK],
-    ) -> Result<u64, EngineError> {
+    ) -> Result<DevSlice, EngineError> {
         let dim_bytes = (self.cfg.hidden_size as usize) * 2;
         match pending {
             PendingMtpSync::OnDeviceLastH {
@@ -662,17 +667,17 @@ impl NemoChonkTarget {
                 len,
             } => {
                 if len > 1 {
-                    self.prefill_mtp_kv_only(&tokens[..len - 1], self.ws.d_last_h.addr, pos_start)?;
+                    self.prefill_mtp_kv_only(&tokens[..len - 1], self.ws.d_last_h, pos_start)?;
                 }
-                let last_h_in = self.ws.d_last_h.offset_bytes((len - 1) * dim_bytes).addr;
+                let last_h_in = self.ws.d_last_h.offset_bytes((len - 1) * dim_bytes);
                 let _ = self.forward_mtp_device(
                     &tokens[len - 1..len],
                     last_h_in,
-                    self.ws.d_mtp_h_a.addr,
+                    self.ws.d_mtp_h_a,
                     pos_start + len - 1,
                     Some((out_vals, out_ids)),
                 )?;
-                Ok(self.ws.d_mtp_h_a.addr)
+                Ok(self.ws.d_mtp_h_a)
             }
             PendingMtpSync::OnHost {
                 pos_start,
@@ -689,23 +694,19 @@ impl NemoChonkTarget {
                     let end = (off + chunk_m).min(prefix_len);
                     let slice_bytes = &h_f16[off * dim_bytes..end * dim_bytes];
                     self.upload_host_h_to_dev(self.ws.d_last_h, slice_bytes)?;
-                    self.prefill_mtp_kv_only(
-                        &tokens[off..end],
-                        self.ws.d_last_h.addr,
-                        pos_start + off,
-                    )?;
+                    self.prefill_mtp_kv_only(&tokens[off..end], self.ws.d_last_h, pos_start + off)?;
                     off = end;
                 }
                 let last_slice = &h_f16[prefix_len * dim_bytes..total * dim_bytes];
                 self.upload_host_h_to_dev(self.ws.d_mtp_h_b, last_slice)?;
                 let _ = self.forward_mtp_device(
                     &tokens[prefix_len..total],
-                    self.ws.d_mtp_h_b.addr,
-                    self.ws.d_mtp_h_a.addr,
+                    self.ws.d_mtp_h_b,
+                    self.ws.d_mtp_h_a,
                     pos_start + prefix_len,
                     Some((out_vals, out_ids)),
                 )?;
-                Ok(self.ws.d_mtp_h_a.addr)
+                Ok(self.ws.d_mtp_h_a)
             }
         }
     }
@@ -894,21 +895,21 @@ impl NemoChonkTarget {
                     break;
                 }
                 let ts0 = Instant::now();
-                let out_h_dev = if write_to_b {
-                    self.ws.d_mtp_h_b.addr
+                let out_h = if write_to_b {
+                    self.ws.d_mtp_h_b
                 } else {
-                    self.ws.d_mtp_h_a.addr
+                    self.ws.d_mtp_h_a
                 };
                 let _ = self.forward_mtp_device(
                     &[prev_tok],
                     cur_h_dev,
-                    out_h_dev,
+                    out_h,
                     committed_mtp_pos + step - 1,
                     Some((&mut st.d_vals, &mut st.d_ids)),
                 )?;
                 d_self_ms += ms_since(ts0);
                 d_self_steps += 1;
-                cur_h_dev = out_h_dev;
+                cur_h_dev = out_h;
                 write_to_b = !write_to_b;
             }
 

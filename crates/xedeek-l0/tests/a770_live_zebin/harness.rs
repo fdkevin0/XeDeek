@@ -33,7 +33,8 @@ macro_rules! largs {
     (@p $a:ident, u64: $v:expr $(, $($r:tt)*)?) => { $a = $a.scalar_u64($v); largs!(@p $a $(, $($r)*)?); };
     (@p $a:ident, f32: $v:expr $(, $($r:tt)*)?) => { $a = $a.scalar_f32($v); largs!(@p $a $(, $($r)*)?); };
     (@p $a:ident, bool: $v:expr $(, $($r:tt)*)?) => { $a = $a.scalar_bool($v); largs!(@p $a $(, $($r)*)?); };
-    (@p $a:ident, ptr: $v:expr $(, $($r:tt)*)?) => { $a = $a.device_addr($v); largs!(@p $a $(, $($r)*)?); };
+    (@p $a:ident, buf: $v:expr $(, $($r:tt)*)?) => { $a = $a.device_buffer($v); largs!(@p $a $(, $($r)*)?); };
+    (@p $a:ident, null $(, $($r:tt)*)?) => { $a = $a.null_ptr(); largs!(@p $a $(, $($r)*)?); };
     ($($t:tt)*) => {{ let mut _a = LaunchArgs::new(); largs!(@p _a, $($t)*); _a }};
 }
 pub(crate) use largs;
@@ -109,6 +110,10 @@ impl GpuTestCtx {
 
     pub(crate) fn alloc_pair(&mut self, bytes: usize) -> (DevHandle, DevHandle) {
         (self.alloc(bytes), self.alloc(bytes))
+    }
+
+    pub(crate) fn buf(&self, h: DevHandle) -> &DeviceBuffer {
+        &self.bufs[h.idx]
     }
 
     pub(crate) fn zero(&mut self, h: DevHandle) {

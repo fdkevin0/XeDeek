@@ -119,7 +119,7 @@ fn take_bank(bank: PackedExpertBank) -> Result<(Vec<u32>, Vec<u16>, usize, usize
 
 /// All GPU weights and host vocab map loaded directly from Qwen4 Native MTP HF weights.
 pub(crate) struct MtpDeviceWeights {
-    pub(crate) _weight_arena: DeviceArena,
+    pub(crate) weight_arena: DeviceArena,
     pub(crate) pre_fc_norm_embed: DevSlice,
     pub(crate) pre_fc_norm_hidden: DevSlice,
     pub(crate) fc_embed: LinearWeight,
@@ -478,7 +478,7 @@ fn build_mtp_device_weights(
         d_vocab_map: u.d_vocab_map,
         vocab_map: vmap_u32.iter().map(|&id| id as i32).collect(),
         d_ones_post: u.d_ones_post,
-        _weight_arena: arena,
+        weight_arena: arena,
     })
 }
 

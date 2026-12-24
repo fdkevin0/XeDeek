@@ -457,14 +457,35 @@ fn run_extended_misc_and_nemochonk_ops(catalog: &KernelCatalog, require_schema: 
         .is_err());
 
     // embed_lookup
-    misc.embed_lookup(&mut sink, embed, tok_ids, out, 4, 2048, None, &[])
-        .unwrap();
+    let emb_reg = xedeek_l0::SyntheticDeviceRegion::new(embed, 65_536).unwrap();
+    let ids_reg = xedeek_l0::SyntheticDeviceRegion::new(tok_ids, 256).unwrap();
+    let mut out_reg = xedeek_l0::SyntheticDeviceRegion::new(out, 65_536).unwrap();
+    misc.embed_lookup(
+        &mut sink,
+        emb_reg.as_typed_ref::<u16>().unwrap(),
+        ids_reg.as_typed_ref::<i32>().unwrap(),
+        out_reg.as_typed_mut::<u16>().unwrap(),
+        4,
+        2048,
+        None,
+        &[],
+    )
+    .unwrap();
     let emb_rec = sink.last_launch().unwrap();
     assert!(emb_rec.kernel_name.contains("launch_embed_lookup"));
     assert_eq!(emb_rec.group_size, GroupSize::d1(256));
     assert_eq!(emb_rec.group_count, GroupCount::d1(32));
     assert!(misc
-        .embed_lookup(&mut sink, embed, tok_ids, out, 0, 2048, None, &[])
+        .embed_lookup(
+            &mut sink,
+            emb_reg.as_typed_ref::<u16>().unwrap(),
+            ids_reg.as_typed_ref::<i32>().unwrap(),
+            out_reg.as_typed_mut::<u16>().unwrap(),
+            0,
+            2048,
+            None,
+            &[],
+        )
         .is_err());
 
     // gpu_argmax_f32_single & gpu_argmax_f32_2stage

@@ -68,13 +68,16 @@ pub mod w4a16_g32_asym_ops;
 #[path = "ops/quant/w4a16.rs"]
 pub mod w4a16_ops;
 
+pub(crate) use module::launch_args;
+pub(crate) use ops_common::dispatch_kernel;
+
 pub use catalog::hot_kernels;
 pub use pack::{unit, zebin, zebin_pack};
 
 pub use attn_ops::{
     AttnGateType, AttnKernels, GqaDecode256Args, GqaFlashDecodeArgs, GqaSparseDecode256Args,
     GqaUsmSparseDecode256Args, GqaXmxPrefill128Args, PagedKvBufs, QknormPropeKvwriteArgs,
-    QsaIdxPrepArgs,
+    QsaIdxPrepArgs, QsaIndexerLaunchParams,
 };
 pub use catalog::{mock, AsL0Context, ComputeSink, KernelCatalog};
 pub use cmdlist::{
@@ -124,7 +127,8 @@ pub use memory::{
     DEFAULT_ARENA_ALIGNMENT, DEFAULT_MAX_SLAB_BYTES, DEFAULT_USM_ALIGNMENT,
 };
 pub use misc_ops::{
-    DhcFused2kArgs, DhcNormDownSiluArgs, DhcUpGatedMixArgs, DhcWeightFormat, MiscKernels,
+    DhcFused2kArgs, DhcNormDownSiluArgs, DhcUpGatedMixArgs, DhcWeightFormat, DualRmsnormConcatArgs,
+    MiscKernels,
 };
 pub use mla_ops::{
     MlaAbsorbedDecodeArgs, MlaFlashPrefillArgs, MlaKernels, MlaRopeKvWriteArgs, MlaRouterArgs,
@@ -140,7 +144,7 @@ pub use moe_ops::{
     MoeDownReduceHcInjectArgs, MoeDownReduceHcInjectSharedDnArgs, MoeGroupBufs, MoeKernels,
     MoeW3a16GateUpArgs, MoeW4a16DownAccumArgs, MoeW4a16G32AsymDownAccumArgs,
     MoeW4a16G32AsymDownGroupedStage1Args, MoeW4a16G32AsymGateUpArgs,
-    MoeW4a16G32AsymGateUpGroupedArgs,
+    MoeW4a16G32AsymGateUpGroupedArgs, SharedGuFusedArgs,
 };
 pub use mxfp4_ops::{
     GptOssRouterArgs, MoeMxfp4DownAccumArgs, MoeMxfp4DownGroupedStage1Args, MoeMxfp4GateUpArgs,

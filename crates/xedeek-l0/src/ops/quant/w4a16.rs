@@ -6,7 +6,7 @@ use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::launch_args;
 use crate::memory::typed_buf::{DevBufMut, DevBufRef};
-use crate::ops_common::{ceil_div, wg_tiles_slm, SplitKPolicy};
+use crate::ops_common::{ceil_div, clamp_split_k_pow2, wg_tiles_slm, SplitKPolicy};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 /// FP16 dense projection output mode.
@@ -276,7 +276,7 @@ impl W4a16Kernels<'_> {
         validate_w4a16_dims(m, n, k)?;
         let (sk, res) = (SplitKPolicy::linear_w4a16(n, k), residual_add.unwrap_or(0));
         self.dispatch_w4a16(
-            sink, x, qweight, scales, y, m, n, k, sk, res, None, signal, wait,
+            sink, x, qweight, scales, y, m, n, k, sk, res, None, false, signal, wait,
         )
     }
 
@@ -329,6 +329,7 @@ impl W4a16Kernels<'_> {
             sk,
             0,
             Some(split),
+            false,
             signal,
             wait,
         )
@@ -351,6 +352,7 @@ impl W4a16Kernels<'_> {
         sk: i32,
         residual_add: u64,
         split: Option<PlanarSplit3>,
+        synthetic: bool,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -367,7 +369,7 @@ impl W4a16Kernels<'_> {
                 self.0, sink, hot: HotKernel::W4a16GemvSlm { sk_idx, split: is_split },
                 1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
                 [
-                    i32: num_k_groups, i32: num_n_tiles, ptr: x, ptr: qweight, ptr: scales,
+                    synthetic: synthetic, i32: num_k_groups, i32: num_n_tiles, ptr: x, ptr: qweight, ptr: scales,
                     if let Some(sp) = sp_bytes => { pod: &sp } else { ptr: residual_add, ptr: y },
                 ],
                 signal, wait
@@ -380,7 +382,7 @@ impl W4a16Kernels<'_> {
                 self.0, sink, hot: HotKernel::W4a16DpasVerify { m_idx: (m - 1) as usize, sk_idx, split: is_split },
                 1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
                 [
-                    i32: num_k_groups, i32: num_n_tiles, ptr: qweight, ptr: x, i32: k, ptr: scales,
+                    synthetic: synthetic, i32: num_k_groups, i32: num_n_tiles, ptr: qweight, ptr: x, i32: k, ptr: scales,
                     if let Some(sp) = sp_bytes => { pod: &sp } else { i32: n, ptr: residual_add, ptr: y },
                 ],
                 signal, wait
@@ -392,7 +394,7 @@ impl W4a16Kernels<'_> {
                 self.0, sink, hot: HotKernel::W4a16DpasPrefillSlm { split: is_split },
                 1d(32, (num_m_wgs * num_n_wgs) as u32),
                 [
-                    i32: num_n_wgs, i32: num_m_wgs, i32: num_n_tiles, i32: m, i32: k, i32: num_k_groups,
+                    synthetic: synthetic, i32: num_n_wgs, i32: num_m_wgs, i32: num_n_tiles, i32: m, i32: k, i32: num_k_groups,
                     ptr: scales, ptr: qweight, ptr: x, i32: num_k_groups * 4,
                     if let Some(sp) = sp_bytes => { pod: &sp } else { i32: n, ptr: residual_add, ptr: y },
                 ],
@@ -403,7 +405,7 @@ impl W4a16Kernels<'_> {
             self.0, sink, hot: HotKernel::W4a16DpasPrefill { split: is_split },
             2d((16, 1), (ceil_div(num_n_tiles, 16) as u32, ceil_div(m, 8) as u32)),
             [
-                i32: num_n_tiles, i32: m, i32: num_k_groups, ptr: qweight, ptr: x, i32: k, ptr: scales,
+                synthetic: synthetic, i32: num_n_tiles, i32: m, i32: num_k_groups, ptr: qweight, ptr: x, i32: k, ptr: scales,
                 if let Some(sp) = sp_bytes => { pod: &sp } else { i32: n, ptr: residual_add, ptr: y },
             ],
             signal, wait
@@ -460,40 +462,22 @@ impl W4a16Kernels<'_> {
         )
     }
 
-    /// Launch `Q8_0_G128` linear projection `out_f16[m, out_features] = x_f16[m, in_features] * W_q8^T`.
-    #[expect(clippy::too_many_arguments, reason = "compact 7-arg Q8 linear kernel")]
-    pub fn q8_g128_linear_f16<S: ComputeSink + ?Sized>(
-        &self,
-        sink: &mut S,
-        x: u64,
-        qweight: u64,
-        scales: u64,
-        out: u64,
-        m: i32,
-        out_features: i32,
-        in_features: i32,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        let p = Q8LinearArgs {
-            x,
-            qweight,
-            scales,
-            out,
-            m,
-            out_features,
-            in_features,
-            bias: None,
-            residual_add: None,
-        };
-        self.q8_g128_linear_f16_bias_residual(sink, &p, signal, wait)
-    }
-
     /// Launch `Q8_0_G128` linear projection with optional fused `bias` and `residual_add`.
     pub fn q8_g128_linear_f16_bias_residual<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
         p: &Q8LinearArgs,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        self.dispatch_q8_linear(sink, p, false, signal, wait)
+    }
+
+    fn dispatch_q8_linear<S: ComputeSink + ?Sized>(
+        self,
+        sink: &mut S,
+        p: &Q8LinearArgs,
+        synthetic: bool,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -505,7 +489,7 @@ impl W4a16Kernels<'_> {
                 self.0, sink, hot: HotKernel::Q8G128DpasPrefillSlm,
                 1d(32, (num_m_wgs * num_n_wgs) as u32),
                 [
-                    i32: num_n_wgs, i32: num_m_wgs, i32: num_n_tiles, i32: p.m, i32: p.in_features,
+                    synthetic: synthetic, i32: num_n_wgs, i32: num_m_wgs, i32: num_n_tiles, i32: p.m, i32: p.in_features,
                     i32: num_k_groups, ptr: p.scales, ptr: p.qweight, ptr: p.x, i32: num_k_groups * 4,
                     opt: p.bias, i32: p.out_features, opt: p.residual_add, ptr: p.out,
                 ],
@@ -521,7 +505,7 @@ impl W4a16Kernels<'_> {
                 self.0, sink, hot: HotKernel::Q8G128LinearF16Verify { m_idx: (p.m - 2) as usize, split_k_idx },
                 1d(16, num_wgs),
                 [
-                    i32: kg_per_split, i32: num_k_groups, i32: num_n_tiles, ptr: p.qweight, ptr: p.x,
+                    synthetic: synthetic, i32: kg_per_split, i32: num_k_groups, i32: num_n_tiles, ptr: p.qweight, ptr: p.x,
                     i32: p.in_features, ptr: p.scales, opt: p.bias, i32: p.out_features,
                     opt: p.residual_add, ptr: p.out,
                 ],
@@ -532,11 +516,126 @@ impl W4a16Kernels<'_> {
             self.0, sink, hot: HotKernel::Q8G128LinearF16 { split_k_idx },
             2d((16, 1), (num_wgs, p.m as u32)),
             [
-                i32: kg_per_split, i32: num_k_groups, i32: num_n_tiles, ptr: p.x, i32: p.in_features,
+                synthetic: synthetic, i32: kg_per_split, i32: num_k_groups, i32: num_n_tiles, ptr: p.x, i32: p.in_features,
                 ptr: p.qweight, ptr: p.scales, i32: p.out_features, opt: p.bias, opt: p.residual_add,
                 ptr: p.out,
             ],
             signal, wait
+        )
+    }
+
+    /// Launch fused `W4A16_G128` shared-expert `SiLU(gate) * up` GEMM/GEMV for arbitrary `m >= 1`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+    )]
+    pub fn fused_w4a16_gate_up_silu<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        x: u64,
+        qw_interleaved: u64,
+        sc_interleaved: u64,
+        out_mid: u64,
+        m: i32,
+        inter: i32,
+        hidden: i32,
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            m > 0 && inter > 0 && (inter % 16) == 0 && hidden > 0 && (hidden % 128) == 0,
+            "fused_w4a16_gate_up_silu invalid dims: m={m}, inter={inter}, hidden={hidden}"
+        );
+        let (num_kg, num_tiles) = (hidden / 128, inter / 16);
+        let sk = clamp_split_k_pow2(
+            if m <= 4 && inter <= 512 && num_kg >= 16 {
+                16
+            } else {
+                8
+            },
+            num_kg,
+        );
+        if m == 1 {
+            let wg_tiles = if sk <= 4 { 32 / sk } else { 16 / sk };
+            return dispatch_kernel!(
+                self.0, sink,
+                hot: HotKernel::FusedGateUpSiluM1 { sk_idx: HotKernel::silu_m1_sk_idx(sk).unwrap_or(0) },
+                1d(wg_tiles * sk, ceil_div(num_tiles, wg_tiles)),
+                [i32: num_kg, i32: num_tiles, ptr: x, ptr: qw_interleaved, ptr: sc_interleaved, ptr: out_mid]
+            );
+        }
+        if m <= 8 && sk >= 4 {
+            let m_idx = (m - 2) as usize;
+            let key = if sk == 16 {
+                HotKernel::FusedGateUpSiluVerifySk16 { m_idx }
+            } else {
+                HotKernel::FusedGateUpSiluVerify {
+                    m_idx,
+                    sk8: sk == 8,
+                }
+            };
+            let wg_tiles = 16 / sk;
+            return dispatch_kernel!(
+                self.0, sink, hot: key,
+                1d(wg_tiles * sk, ceil_div(num_tiles, wg_tiles)),
+                [i32: num_kg, i32: num_tiles, ptr: qw_interleaved, ptr: x, i32: hidden,
+                 ptr: sc_interleaved, ptr: out_mid, i32: inter]
+            );
+        }
+        if m >= 24 {
+            let (num_m_wgs, num_n_wgs) = (ceil_div(m, 64), ceil_div(num_tiles, 4));
+            return dispatch_kernel!(
+                self.0, sink, hot: HotKernel::FusedGateUpSiluPrefillSlm,
+                1d(16, num_m_wgs * num_n_wgs),
+                [i32: num_n_wgs, i32: num_m_wgs, i32: num_tiles, i32: m, i32: num_kg,
+                 ptr: sc_interleaved, ptr: qw_interleaved, ptr: x, i32: hidden, ptr: out_mid, i32: inter]
+            );
+        }
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::FusedGateUpSiluDpas,
+            2d((16, 1), (ceil_div(num_tiles, 16) as u32, ceil_div(m, 8) as u32)),
+            [i32: num_tiles, i32: m, i32: num_kg, ptr: qw_interleaved, ptr: x, i32: hidden,
+             ptr: sc_interleaved, ptr: out_mid, i32: inter]
+        )
+    }
+
+    /// Launch `Q8_0` (`g128`) SLM Split-K LM head outputting FP32 logits `[m, vocab]`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin Level Zero kernel dispatch wrapper mirroring Q8_0 LM head ABI"
+    )]
+    pub fn q8_lm_head<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        x: u64,
+        qweight: u64,
+        scales: u64,
+        logits_out: u64,
+        m: i32,
+        vocab: i32,
+        hidden: i32,
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            m > 0 && vocab > 0 && (vocab % 16) == 0 && hidden > 0 && (hidden % 128) == 0,
+            "q8_lm_head invalid dims: m={m}, vocab={vocab}, hidden={hidden}"
+        );
+        let (split_k, num_n_tiles, num_k_groups) =
+            (if hidden >= 4096 { 4 } else { 2 }, vocab / 16, hidden / 128);
+        let kg_per_split = ceil_div(num_k_groups, split_k);
+        if (2..=8).contains(&m) {
+            let wg_tiles = 16 / split_k;
+            return dispatch_kernel!(
+                self.0, sink,
+                hot: HotKernel::Q8LmHeadVerify { m_idx: (m - 2) as usize, sk4: split_k == 4 },
+                1d(16, ceil_div(num_n_tiles, wg_tiles)),
+                [i32: kg_per_split, i32: num_k_groups, i32: num_n_tiles, ptr: qweight, ptr: x,
+                 i32: hidden, ptr: scales, ptr: logits_out, i32: vocab]
+            );
+        }
+        let wg_tiles = 32 / split_k;
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::Q8LmHeadSlm { sk4: split_k == 4 },
+            2d((32, 1), (ceil_div(num_n_tiles, wg_tiles) as u32, m as u32)),
+            [i32: kg_per_split, i32: num_k_groups, i32: num_n_tiles, ptr: x, i32: hidden,
+             ptr: qweight, ptr: scales, ptr: logits_out, i32: vocab]
         )
     }
 
@@ -577,14 +676,6 @@ impl W4a16Kernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        crate::ops_common::check_sink_synthetic(
-            sink,
-            p.x.is_synthetic()
-                || p.qweight.is_synthetic()
-                || p.scales.is_synthetic()
-                || p.y.is_synthetic()
-                || p.residual.is_synthetic(),
-        )?;
         validate_w4a16_dims(p.m, p.n, p.k)?;
         let (m, n, k) = (p.m as usize, p.n as usize, p.k as usize);
         let (need_x, need_qw, need_sc, need_y) = (m * k, n * (k / 8), n * (k / 128), m * n);
@@ -599,11 +690,17 @@ impl W4a16Kernels<'_> {
             p.scales.len(),
             p.y.len()
         );
+        let synthetic = p.x.is_synthetic()
+            || p.qweight.is_synthetic()
+            || p.scales.is_synthetic()
+            || p.y.is_synthetic()
+            || p.residual.is_synthetic();
         let y_addr = p.y.device_addr();
         let residual_add = p
             .residual
             .resolve_addr(y_addr, need_y, "w4a16_linear_typed")?;
-        self.w4a16_linear(
+        let sk = SplitKPolicy::linear_w4a16(p.n, p.k);
+        self.dispatch_w4a16(
             sink,
             p.x.device_addr(),
             p.qweight.device_addr(),
@@ -612,7 +709,10 @@ impl W4a16Kernels<'_> {
             p.m,
             p.n,
             p.k,
-            residual_add,
+            sk,
+            residual_add.unwrap_or(0),
+            None,
+            synthetic,
             signal,
             wait,
         )
@@ -630,15 +730,6 @@ impl W4a16Kernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        crate::ops_common::check_sink_synthetic(
-            sink,
-            p.x.is_synthetic()
-                || p.qweight.is_synthetic()
-                || p.scales.is_synthetic()
-                || p.out.is_synthetic()
-                || p.bias.is_some_and(|b| b.is_synthetic())
-                || p.residual.is_synthetic(),
-        )?;
         ensure_l0_arg!(
             p.m > 0
                 && p.out_features > 0
@@ -674,11 +765,17 @@ impl W4a16Kernels<'_> {
                 bias.len()
             );
         }
+        let synthetic = p.x.is_synthetic()
+            || p.qweight.is_synthetic()
+            || p.scales.is_synthetic()
+            || p.out.is_synthetic()
+            || p.bias.is_some_and(|b| b.is_synthetic())
+            || p.residual.is_synthetic();
         let out_addr = p.out.device_addr();
         let residual_add = p
             .residual
             .resolve_addr(out_addr, need_y, "q8_g128_linear_f16_typed")?;
-        self.q8_g128_linear_f16_bias_residual(
+        self.dispatch_q8_linear(
             sink,
             &Q8LinearArgs {
                 x: p.x.device_addr(),
@@ -691,6 +788,7 @@ impl W4a16Kernels<'_> {
                 bias: p.bias.map(|b| b.device_addr()),
                 residual_add,
             },
+            synthetic,
             signal,
             wait,
         )

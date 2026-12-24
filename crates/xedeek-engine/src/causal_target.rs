@@ -14,8 +14,8 @@ use xedeek_core::TensorDType;
 use xedeek_cpu_moe::MoeWeightFormat;
 use xedeek_l0::{
     ArenaAccess, ArenaAlloc, ArenaId, ComputeSink, DevBufMut, DevBufRef, DeviceArena, DeviceBuffer,
-    Event, EventPool, HotKernel, ImmediateList, KernelCatalog, L0Context, L0Error, L0Result,
-    L0Runtime, PinnedHostBuffer,
+    Event, EventPool, ImmediateList, KernelCatalog, L0Context, L0Error, L0Result, L0Runtime,
+    PinnedHostBuffer,
 };
 use xedeek_runtime::api::{GenMetrics, GenerateRequest, ResponseFormatMode, TokenBatch};
 use xedeek_runtime::sampler::{
@@ -770,8 +770,7 @@ impl AuxCaptureBuf {
         if aux_addr == 0 {
             return Err(EngineError::Runtime("AuxCaptureBuf not allocated".into()));
         }
-        capture_aux_slice(
-            catalog,
+        xedeek_l0::MiscKernels::new(catalog).capture_aux_slice(
             sink,
             residual_dev,
             aux_addr,
@@ -779,6 +778,8 @@ impl AuxCaptureBuf {
             self.hidden as i32,
             self.aux_layer_ids.len() as i32,
             slot,
+            None,
+            &[],
         )?;
         Ok(())
     }
@@ -1252,31 +1253,33 @@ pub(crate) fn fill_custom_spec(metrics: &mut GenMetrics, out: CustomSpecOutput) 
     metrics.tok_s = crate::compute_decode_tok_s(metrics.generated.len(), out.stats.decode_ms);
 }
 
-/// Captures `residual[m, hidden]` into `aux_hidden[tok, aux_slot, :]` (`hidden % 128 == 0`).
+/// Bounds-checked, anti-aliased RMSNorm (`out = rmsnorm(x, w, eps)`) borrowing disjoint
+/// `x`/`out` slices from `ws_arena` and read-only weights `w` from `weight_arena`.
+#[inline]
 #[expect(
     clippy::too_many_arguments,
-    reason = "thin Level Zero kernel dispatch wrapper mirroring aux-capture ABI"
+    reason = "mirrors MiscKernels::rmsnorm with owning arenas"
 )]
-pub fn capture_aux_slice<S: ComputeSink + ?Sized>(
+pub(crate) fn rmsnorm_f16_typed<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
-    residual: u64,
-    aux_hidden: u64,
+    ws_arena: &mut DeviceArena,
+    weight_arena: &DeviceArena,
+    x: DevSlice,
+    w: DevSlice,
+    out: DevSlice,
     m: i32,
     hidden: i32,
-    num_aux: i32,
-    aux_slot: i32,
-) -> L0Result<()> {
-    xedeek_l0::ensure_l0_arg!(
-        m > 0 && hidden > 0 && (hidden % 128) == 0 && num_aux > 0 && (0..num_aux).contains(&aux_slot),
-        "capture_aux_slice invalid dims: m={m}, hidden={hidden}, num_aux={num_aux}, aux_slot={aux_slot}"
-    );
-    let kernel = catalog.hot_kernel(HotKernel::CaptureAuxSlice)?;
-    let chunks = hidden / 128;
-    let args = xedeek_l0::launch_args![
-        i32: chunks, i32: hidden, i32: num_aux, i32: aux_slot, ptr: residual, ptr: aux_hidden,
-    ];
-    sink.exec_2d(kernel, (8, 1), (((chunks + 7) / 8) as u32, m as u32), &args)
+    eps: f32,
+) -> Result<(), EngineError> {
+    let elems = (m as usize) * (hidden as usize);
+    let mut scope = ws_arena.disjoint_scope();
+    let x_buf = x.borrow_ref::<u16>(&mut scope, elems)?;
+    let out_buf = out.borrow_mut::<u16>(&mut scope, elems)?;
+    let w_buf = w.as_typed_ref::<f32>(weight_arena, hidden as usize)?;
+    xedeek_l0::MiscKernels::new(catalog)
+        .rmsnorm(sink, x_buf, w_buf, out_buf, m, hidden, eps, None, &[])
+        .map_err(EngineError::from)
 }
 
 /// Returns the matching `xedeek-cpu-moe` [`MoeWeightFormat`] for `W3A16G64`/`W4A16G128`/`W4A16G32Asym`
@@ -1717,7 +1720,7 @@ mod nvfp4_meta_tests {
             .unwrap();
 
         xedeek_l0::MiscKernels::new(&cat)
-            .rmsnorm_typed(
+            .rmsnorm(
                 &mut sink,
                 x_slice.as_typed_ref::<u16>(&x_arena, 2 * 256).unwrap(),
                 w_slice.as_typed_ref::<f32>(&x_arena, 256).unwrap(),

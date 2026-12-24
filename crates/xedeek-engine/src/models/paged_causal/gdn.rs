@@ -10,7 +10,6 @@ use xedeek_l0::{AttnKernels, GdnKernels, GdnRestoreReplay36lArgs};
 
 use crate::arena_upload::{opt_slice, WeightPass};
 use crate::causal_target::{qkv_scales_equal, DevSlice, MAX_VERIFY_M};
-use crate::kernels::{gdn_ab_proj_f16, gdn_chunked_prefill, gqa_prefill_256};
 use crate::linear_dispatch::{
     dispatch_gdn_qkv_z, upload_packed_linear_arena, LinearWeight, WeightQuant,
 };
@@ -261,8 +260,7 @@ impl PagedCausalState {
             self.ws.s.d_gdn_z.addr,
             m_i32,
         )?;
-        gdn_ab_proj_f16(
-            &self.catalog,
+        GdnKernels::new(&self.catalog).gdn_ab_proj_f16(
             list,
             self.ws.s.d_norm.addr,
             gdn_w.a_w.addr,
@@ -365,8 +363,7 @@ impl PagedCausalState {
             &[],
         )?;
         if cnt > 1 {
-            gdn_chunked_prefill(
-                &self.catalog,
+            gdn.gdn_chunked_prefill(
                 list,
                 conv,
                 Some(z),
@@ -609,8 +606,7 @@ impl PagedCausalState {
             &[],
         )?;
         if cnt > 8 {
-            gqa_prefill_256(
-                &self.catalog,
+            attn.gqa_prefill_256(
                 list,
                 q_rot,
                 gate,

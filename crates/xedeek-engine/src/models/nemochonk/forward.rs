@@ -12,7 +12,7 @@ use xedeek_l0::{
 };
 
 use crate::causal_target::PrefixRestore;
-use crate::models::causal::{rmsnorm_f16, run_prefill_chunks, update_l1_cached_tokens};
+use crate::models::causal::{rmsnorm_f16_typed, run_prefill_chunks, update_l1_cached_tokens};
 use crate::models::loader::stage_embed_to_dev;
 use crate::models::nvme_cache::l1_lcp_prefix_len;
 use crate::moe::{MoeGpuCtx, OwnedLayerExperts, RouteProbe, SplitRoutedStep};
@@ -640,7 +640,7 @@ impl NemoChonkTarget {
             runtime: &mut self.runtime,
             catalog: &self.catalog,
         };
-        let (latent_src_addr, probe_out) = self.moe_exec.finish_split_routed(
+        let (latent_src, probe_out) = self.moe_exec.finish_split_routed(
             &SplitRoutedStep {
                 moe_layer_idx: moe.moe_layer_idx,
                 hot: &moe.hot,
@@ -654,12 +654,14 @@ impl NemoChonkTarget {
 
         // RMSNorm(latent) -> up_proj [latent -> dim] -> d_routed_out.
         let list = self.runtime.compute()?;
-        rmsnorm_f16(
+        rmsnorm_f16_typed(
             &self.catalog,
             list,
-            latent_src_addr,
-            moe.expert_norm.addr,
-            self.ws.d_latent_norm.addr,
+            &mut self.ws_arena,
+            &self.weight_arena,
+            latent_src,
+            moe.expert_norm,
+            self.ws.d_latent_norm,
             m_i32,
             latent,
             eps,

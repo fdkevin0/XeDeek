@@ -1,11 +1,9 @@
 //! Unified `M=1` and `M=2..=8` Flash-Next MoE routing, hot/cold hybrid execution, and EPLB swap helpers.
 
+use xedeek_l0::{MiscKernels, MoeKernels, SharedGuFusedArgs};
+
 use crate::causal_target::{ExpertQuant, MAX_VERIFY_M};
 use crate::flash_next::decode::inject_hc_block;
-use crate::flash_next::kernels::{
-    hc_block_inject, hc_dual_block_inject_with_residual, moe_w4a16_down_grouped_accum_hc_inject,
-    SharedGuFusedArgs,
-};
 use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
 use crate::flash_next::model_config_types::{
     OP_TAG_HC_INJECT, OP_TAG_MOE_ROUTER_PACK, OP_TAG_MOE_W3_GU, OP_TAG_MOE_W4_DN,
@@ -324,33 +322,34 @@ fn launch_moe_grouped_hot(
     if !fuse_hc {
         return Ok(dispatch_moe_dn_grouped(&model.catalog, list, &d, None)?);
     }
-    Ok(moe_w4a16_down_grouped_accum_hc_inject(
-        &model.catalog,
-        list,
-        ws.moe_mid.addr,
-        d.weights.dn_qw,
-        d.weights.dn_sc,
-        meta.slots,
-        meta.cnt,
-        meta.tids,
-        meta.pids,
-        meta.wts,
-        meta.hcnt,
-        meta.hpids,
-        ws.moe_pair_out.addr,
-        ws.x_hc.addr,
-        mlp_post,
-        p_st,
-        sh_out,
-        sh_post,
-        sh_st,
-        sh_dn,
-        m as i32,
-        meta.tok_pair_stride,
-        meta.num_groups,
-        cfg.hidden_size as i32,
-        cfg.moe_intermediate_size as i32,
-    )?)
+    Ok(
+        MoeKernels::new(&model.catalog).moe_w4a16_down_grouped_accum_hc_inject(
+            list,
+            ws.moe_mid.addr,
+            d.weights.dn_qw,
+            d.weights.dn_sc,
+            meta.slots,
+            meta.cnt,
+            meta.tids,
+            meta.pids,
+            meta.wts,
+            meta.hcnt,
+            meta.hpids,
+            ws.moe_pair_out.addr,
+            ws.x_hc.addr,
+            mlp_post,
+            p_st,
+            sh_out,
+            sh_post,
+            sh_st,
+            sh_dn,
+            m as i32,
+            meta.tok_pair_stride,
+            meta.num_groups,
+            cfg.hidden_size as i32,
+            cfg.moe_intermediate_size as i32,
+        )?,
+    )
 }
 
 /// Only ordinary decode can promote immediately. A verified row can still be rejected.
@@ -827,16 +826,17 @@ pub(crate) fn inject_moe_residual(
             })
         };
         let yt = y_add.map(|b| b + (ti * 2 * h) as u64);
+        let misc = MiscKernels::new(cat);
         if moe_active && (has_sh || yt.is_some()) {
-            hc_dual_block_inject_with_residual(
-                cat, list, xhc, moe, mlp_post, sh, shp, xhc, h as i32, bn, yt,
+            misc.hc_dual_block_inject_with_residual(
+                list, xhc, moe, mlp_post, sh, shp, xhc, h as i32, bn, yt,
             )?;
         } else if let Some((out, post)) = if moe_active {
             Some((moe, mlp_post))
         } else {
             sh.zip(shp)
         } {
-            hc_block_inject(cat, list, xhc, out, post, xhc, h as i32, bn, None)?;
+            misc.hc_block_inject(list, xhc, out, post, xhc, h as i32, bn, None)?;
         }
     }
     Ok(())

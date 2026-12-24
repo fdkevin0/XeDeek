@@ -76,7 +76,7 @@ fn live_a770_esimd_residual_add_f16_zero_sycl() {
         .collect();
 
     let (d_a, d_b, d_out) = (g.upload(&a_vals), g.upload(&b_vals), g.alloc_zeroed(N * 2));
-    let args = largs![u64: CHUNKS, ptr: d_a.addr, ptr: d_b.addr, ptr: d_out.addr];
+    let args = largs![u64: CHUNKS, buf: g.buf(d_a), buf: g.buf(d_b), buf: g.buf(d_out)];
     g.launch(&kernel, (8, 1), ((CHUNKS as u32).div_ceil(8), 1), &args);
     g.sync();
 
@@ -131,8 +131,8 @@ fn live_a770_esimd_rmsnorm_2d_slm_zero_sycl() {
         g.alloc(M * HIDDEN * 2),
     );
     let args = largs![
-        ptr: d_x.addr, i32: HIDDEN as i32, ptr: d_out.addr, i32: (HIDDEN / 64) as i32,
-        ptr: d_w.addr, f32: 1.0 / (HIDDEN as f32), f32: EPS,
+        buf: g.buf(d_x), i32: HIDDEN as i32, buf: g.buf(d_out), i32: (HIDDEN / 64) as i32,
+        buf: g.buf(d_w), f32: 1.0 / (HIDDEN as f32), f32: EPS,
     ];
     g.launch(&kernel, (16, 1), (1, M as u32), &args);
     g.sync_assert_f16("rmsnorm_fast<16,1>", d_out, &expected, 2e-3, 0.99999);
@@ -210,12 +210,16 @@ fn live_a770_device_arena_pinned_pool_recorded_graph_and_schema_guard() {
         .is_err());
 
     for _ in 0..2 {
+        let mut scope = arena.disjoint_scope();
+        let a_ref = scope.ref_alloc::<u16>(a_al, 0, N).unwrap();
+        let b_ref = scope.ref_alloc::<u16>(b_al, 0, N).unwrap();
+        let c_mut = scope.mut_alloc::<u16>(c_al, 0, N).unwrap();
         MiscKernels::new(&catalog)
             .residual_add_f16(
                 rt.compute().unwrap(),
-                arena.device_addr(a_al).unwrap(),
-                arena.device_addr(b_al).unwrap(),
-                arena.device_addr(c_al).unwrap(),
+                a_ref,
+                b_ref,
+                c_mut,
                 1,
                 N as i32,
                 None,
@@ -240,7 +244,7 @@ fn live_a770_device_arena_pinned_pool_recorded_graph_and_schema_guard() {
     let mut synth_out = xedeek_l0::SyntheticDeviceRegion::new(0x2000_0000, BYTES).unwrap();
     let synth_mut = synth_out.as_typed_mut::<u16>().unwrap();
     assert!(MiscKernels::new(&catalog)
-        .residual_add_f16_typed(
+        .residual_add_f16(
             rt.compute().unwrap(),
             synth_ref,
             synth_ref,
@@ -382,15 +386,19 @@ fn check_q8_linear(
         None => {
             let d_out = g.alloc(m * n * 2);
             W4a16Kernels::new(&g.catalog)
-                .q8_g128_linear_f16(
+                .q8_g128_linear_f16_bias_residual(
                     g.rt.compute().unwrap(),
-                    d_x.addr,
-                    d_qw.addr,
-                    d_sc.addr,
-                    d_out.addr,
-                    m as i32,
-                    n as i32,
-                    k as i32,
+                    &Q8LinearArgs {
+                        x: d_x.addr,
+                        qweight: d_qw.addr,
+                        scales: d_sc.addr,
+                        out: d_out.addr,
+                        m: m as i32,
+                        out_features: n as i32,
+                        in_features: k as i32,
+                        bias: None,
+                        residual_add: None,
+                    },
                     None,
                     &[],
                 )
@@ -699,7 +707,7 @@ fn check_fused_qknorm_rope_kvwrite_case(
         kv_dim: KV_DIM as i32,
         eps: if has_qk_norm { EPS } else { 0.0 },
     };
-    let args = xedeek_l0::launch_args![pod: &params.to_le_bytes()];
+    let args = LaunchArgs::new().pod_bytes(&params.to_le_bytes());
     let kernel = g
         .catalog
         .hot_kernel(HotKernel::FusedQknormRopeKvwrite { has_qk_norm, is_q4 })

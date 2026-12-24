@@ -573,6 +573,9 @@ fn misc_ops_dhc4_rmsnorm_and_argmax_sequences() {
 
     // RMSNorm fast tiers + generic fallback.
     sink.clear_launches();
+    let x_reg = xedeek_l0::SyntheticDeviceRegion::new(x_hc, 65_536).unwrap();
+    let nw_reg = xedeek_l0::SyntheticDeviceRegion::new(norm_w, 65_536).unwrap();
+    let mut out_reg = xedeek_l0::SyntheticDeviceRegion::new(out, 65_536).unwrap();
     for (hidden, expected_sub, expected_tpr) in [
         (1024, "launch_rmsnorm_fastILi16ELi1EE", 16),
         (2048, "launch_rmsnorm_fastILi32ELi1EE", 32),
@@ -580,8 +583,18 @@ fn misc_ops_dhc4_rmsnorm_and_argmax_sequences() {
         (6144, "launch_rmsnorm_fastILi64ELi2EE", 64),
         (3000, "launch_rmsnormERN", 32),
     ] {
-        misc.rmsnorm(&mut sink, x_hc, norm_w, out, 3, hidden, 1e-6, None, &[])
-            .unwrap();
+        misc.rmsnorm(
+            &mut sink,
+            x_reg.as_typed_ref::<u16>().unwrap(),
+            nw_reg.as_typed_ref::<f32>().unwrap(),
+            out_reg.as_typed_mut::<u16>().unwrap(),
+            3,
+            hidden,
+            1e-6,
+            None,
+            &[],
+        )
+        .unwrap();
         let rec = sink.last_launch().unwrap();
         assert!(rec.kernel_name.contains(expected_sub));
         assert_eq!(rec.group_size, GroupSize::new(expected_tpr, 1, 1));
@@ -589,8 +602,19 @@ fn misc_ops_dhc4_rmsnorm_and_argmax_sequences() {
 
     // Argmax single vs 2-stage sequence + misaligned logits error.
     sink.clear_launches();
-    misc.gpu_argmax_f16_single(&mut sink, logits, tok_out, None, 1, 1024, None, &[])
-        .unwrap();
+    let logits_reg = xedeek_l0::SyntheticDeviceRegion::new(logits, 131_072).unwrap();
+    let mut tok_reg = xedeek_l0::SyntheticDeviceRegion::new(tok_out, 256).unwrap();
+    misc.gpu_argmax_f16_single(
+        &mut sink,
+        logits_reg.as_typed_ref::<u16>().unwrap(),
+        tok_reg.as_typed_mut::<i32>().unwrap(),
+        None,
+        1,
+        1024,
+        None,
+        &[],
+    )
+    .unwrap();
     assert_eq!(sink.launch_count(), 1);
 
     misc.gpu_argmax_f16_2stage(
@@ -613,8 +637,18 @@ fn misc_ops_dhc4_rmsnorm_and_argmax_sequences() {
     assert!(sink.launches()[2]
         .kernel_name
         .contains("launch_gpu_argmax_f16_nd_itemILi1EEEE_"));
+    let misaligned_logits = xedeek_l0::SyntheticDeviceRegion::new(logits + 32, 4096).unwrap();
     assert!(misc
-        .gpu_argmax_f16_single(&mut sink, logits + 32, tok_out, None, 1, 1024, None, &[])
+        .gpu_argmax_f16_single(
+            &mut sink,
+            misaligned_logits.as_typed_ref::<u16>().unwrap(),
+            tok_reg.as_typed_mut::<i32>().unwrap(),
+            None,
+            1,
+            1024,
+            None,
+            &[],
+        )
         .is_err());
 }
 

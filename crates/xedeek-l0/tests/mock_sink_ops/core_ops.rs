@@ -77,13 +77,23 @@ fn offline_zebin_pack_enforces_exact_schema_and_esimd_dedup() {
     assert_eq!(k.arg_schemas().len(), 6);
 
     let mut sink = RecordingComputeSink::strict().with_require_schema(true);
-    let x = sink.alloc("x", 8_192).unwrap();
-    let w = sink.alloc("w", 8_192).unwrap();
-    let out = sink.alloc("out", 8_192).unwrap();
+    let x = sink.alloc_region("x", 16_384).unwrap();
+    let w = sink.alloc_region("w", 16_384).unwrap();
+    let mut out = sink.alloc_region("out", 16_384).unwrap();
 
     // Generic RMSNorm takes 6 args matching our schema (hidden=3000 is not % 64).
     MiscKernels::new(&catalog)
-        .rmsnorm(&mut sink, x, w, out, 2, 3000, 1e-6, None, &[])
+        .rmsnorm(
+            &mut sink,
+            x.as_typed_ref::<u16>().unwrap(),
+            w.as_typed_ref::<f32>().unwrap(),
+            out.as_typed_mut::<u16>().unwrap(),
+            2,
+            3000,
+            1e-6,
+            None,
+            &[],
+        )
         .unwrap();
     assert_eq!(sink.launch_count(), 1);
     let rec = sink.last_launch().unwrap();
@@ -93,7 +103,9 @@ fn offline_zebin_pack_enforces_exact_schema_and_esimd_dedup() {
     assert_eq!(rec.scalar_i32(3), Some(3000 / 32));
 
     // Wrong arg count fails schema validation without recording.
-    let bad = LaunchArgs::new().device_addr(x).scalar_i32(3000);
+    let bad = LaunchArgs::new()
+        .buf_ref(x.as_typed_ref::<u16>().unwrap())
+        .scalar_i32(3000);
     assert!(matches!(
         sink.exec_1d(k, 32, 1, &bad),
         Err(L0Error::InvalidArgument(_))
@@ -155,12 +167,16 @@ fn bounds_alignment_null_rules_and_grid_validation() {
     // Overlapping range rejected.
     assert!(sink.register_range("overlap", 0x10_0800, 64).is_err());
 
+    let reg = |addr: u64| xedeek_l0::SyntheticDeviceRegion::new(addr, 512).unwrap();
+    let (a_ok, b_ok, mut out_ok) = (reg(0x10_0040), reg(0x20_0020), reg(0x30_0010));
+    let (a_base, b_base, mut out_base) = (reg(0x10_0000), reg(0x20_0000), reg(0x30_0000));
+
     // Valid launch at aligned bases and interior offsets.
     misc.residual_add_f16(
         &mut sink,
-        0x10_0040,
-        0x20_0020,
-        0x30_0010,
+        a_ok.as_typed_ref::<u16>().unwrap(),
+        b_ok.as_typed_ref::<u16>().unwrap(),
+        out_ok.as_typed_mut::<u16>().unwrap(),
         1,
         256,
         None,
@@ -170,12 +186,13 @@ fn bounds_alignment_null_rules_and_grid_validation() {
     assert_eq!(sink.launch_count(), 1);
 
     // Out-of-bounds: exact exclusive end (base + len) is rejected.
+    let a_oob_end = reg(0x10_1000);
     assert!(misc
         .residual_add_f16(
             &mut sink,
-            0x10_1000,
-            0x20_0000,
-            0x30_0000,
+            a_oob_end.as_typed_ref::<u16>().unwrap(),
+            b_base.as_typed_ref::<u16>().unwrap(),
+            out_base.as_typed_mut::<u16>().unwrap(),
             1,
             256,
             None,
@@ -183,12 +200,13 @@ fn bounds_alignment_null_rules_and_grid_validation() {
         )
         .is_err());
     // Out-of-bounds: base - 16 is rejected.
+    let a_oob_pre = reg(0x0f_fff0);
     assert!(misc
         .residual_add_f16(
             &mut sink,
-            0x0f_fff0,
-            0x20_0000,
-            0x30_0000,
+            a_oob_pre.as_typed_ref::<u16>().unwrap(),
+            b_base.as_typed_ref::<u16>().unwrap(),
+            out_base.as_typed_mut::<u16>().unwrap(),
             1,
             256,
             None,
@@ -196,12 +214,13 @@ fn bounds_alignment_null_rules_and_grid_validation() {
         )
         .is_err());
     // Per-range alignment violation: 0x10_0020 is 16B-aligned but range "a" requires 64B.
+    let a_bad_align = reg(0x10_0020);
     assert!(misc
         .residual_add_f16(
             &mut sink,
-            0x10_0020,
-            0x20_0000,
-            0x30_0000,
+            a_bad_align.as_typed_ref::<u16>().unwrap(),
+            b_base.as_typed_ref::<u16>().unwrap(),
+            out_base.as_typed_mut::<u16>().unwrap(),
             1,
             256,
             None,
@@ -209,12 +228,13 @@ fn bounds_alignment_null_rules_and_grid_validation() {
         )
         .is_err());
     // Global alignment violation: 0x30_0008 is inside "out" (min_align=1) but fails global 16B.
+    let mut out_bad_align = reg(0x30_0008);
     assert!(misc
         .residual_add_f16(
             &mut sink,
-            0x10_0000,
-            0x20_0000,
-            0x30_0008,
+            a_base.as_typed_ref::<u16>().unwrap(),
+            b_base.as_typed_ref::<u16>().unwrap(),
+            out_bad_align.as_typed_mut::<u16>().unwrap(),
             1,
             256,
             None,
@@ -222,19 +242,22 @@ fn bounds_alignment_null_rules_and_grid_validation() {
         )
         .is_err());
     // Required non-null rule catches null arg[1].
-    assert!(misc
-        .residual_add_f16(&mut sink, 0, 0x20_0000, 0x30_0000, 1, 256, None, &[])
-        .is_err());
+    let k = catalog.hot_kernel(HotKernel::ResidualAddF16).unwrap();
+    let null_args = LaunchArgs::new()
+        .scalar_u64(2)
+        .null_ptr()
+        .buf_ref(b_base.as_typed_ref::<u16>().unwrap())
+        .buf_mut(out_base.as_typed_mut::<u16>().unwrap());
+    assert!(sink.exec_1d(k, 8, 1, &null_args).is_err());
     // Failed validations never mutate recorded launches.
     assert_eq!(sink.launch_count(), 1);
 
     // Zero group_size and zero LocalMem rejected directly on sink.
-    let k = catalog.hot_kernel(HotKernel::ResidualAddF16).unwrap();
     let valid_args = LaunchArgs::new()
         .scalar_u64(2)
-        .device_addr(0x10_0000)
-        .device_addr(0x20_0000)
-        .device_addr(0x30_0000);
+        .buf_ref(a_base.as_typed_ref::<u16>().unwrap())
+        .buf_ref(b_base.as_typed_ref::<u16>().unwrap())
+        .buf_mut(out_base.as_typed_mut::<u16>().unwrap());
     assert!(sink.exec_1d(k, 0, 1, &valid_args).is_err());
     assert!(sink.exec_1d(k, 8, 0, &valid_args).is_err());
     let slm_k = Kernel::synthetic_esimd("slm_test");
@@ -963,7 +986,7 @@ fn typed_dev_buf_ops_validate_bounds_and_dispatch_through_recording_sink() {
     let reg_small = sink.alloc_region("small", 16 * 2).unwrap();
 
     let misc = MiscKernels::new(&cat);
-    misc.rmsnorm_typed(
+    misc.rmsnorm(
         &mut sink,
         reg_x.as_typed_ref::<u16>().unwrap(),
         reg_w.as_typed_ref::<f32>().unwrap(),
@@ -987,7 +1010,7 @@ fn typed_dev_buf_ops_validate_bounds_and_dispatch_through_recording_sink() {
 
     // Under-sized input is rejected before kernel dispatch.
     assert!(misc
-        .rmsnorm_typed(
+        .rmsnorm(
             &mut sink,
             reg_small.as_typed_ref::<u16>().unwrap(),
             reg_w.as_typed_ref::<f32>().unwrap(),
@@ -1001,7 +1024,7 @@ fn typed_dev_buf_ops_validate_bounds_and_dispatch_through_recording_sink() {
         .is_err());
     assert_eq!(sink.launch_count(), 1);
 
-    misc.residual_add_f16_typed(
+    misc.residual_add_f16(
         &mut sink,
         reg_x.as_typed_ref::<u16>().unwrap(),
         reg_x.as_typed_ref::<u16>().unwrap(),
@@ -1012,7 +1035,7 @@ fn typed_dev_buf_ops_validate_bounds_and_dispatch_through_recording_sink() {
         &[],
     )
     .unwrap();
-    misc.embed_lookup_typed(
+    misc.embed_lookup(
         &mut sink,
         reg_x.as_typed_ref::<u16>().unwrap(),
         reg_ids.as_typed_ref::<i32>().unwrap(),
@@ -1023,7 +1046,7 @@ fn typed_dev_buf_ops_validate_bounds_and_dispatch_through_recording_sink() {
         &[],
     )
     .unwrap();
-    misc.gpu_argmax_f16_single_typed(
+    misc.gpu_argmax_f16_single(
         &mut sink,
         reg_logits.as_typed_ref::<u16>().unwrap(),
         reg_toks.as_typed_mut::<i32>().unwrap(),
@@ -1093,16 +1116,4 @@ fn typed_dev_buf_ops_validate_bounds_and_dispatch_through_recording_sink() {
     )
     .unwrap();
     assert_eq!(sink.launch_count(), 6);
-
-    // Verify `launch_args!` typed buffer tags match raw pointers.
-    let args = xedeek_l0::launch_args![
-        buf_ref: reg_x.as_typed_ref::<u16>().unwrap(),
-        buf_mut: reg_out.as_typed_mut::<u16>().unwrap(),
-        opt_buf_ref: Option::<xedeek_l0::DevBufRef<'_, u16>>::None,
-        opt_buf_mut: Some(reg_toks.as_typed_mut::<i32>().unwrap()),
-    ];
-    assert_eq!(args.args()[0].as_device_ptr(), Some(reg_x.device_addr()));
-    assert_eq!(args.args()[1].as_device_ptr(), Some(reg_out.device_addr()));
-    assert_eq!(args.args()[2].as_device_ptr(), Some(0));
-    assert_eq!(args.args()[3].as_device_ptr(), Some(reg_toks.device_addr()));
 }

@@ -7,7 +7,7 @@ use xedeek_l0::{
 
 use crate::linear_dispatch::WeightQuant;
 use crate::models::causal::{
-    finalize_last_token_lm_head, rmsnorm_f16, run_prefill_chunks, update_l1_cached_tokens,
+    finalize_last_token_lm_head, rmsnorm_f16_typed, run_prefill_chunks, update_l1_cached_tokens,
 };
 use crate::models::loader::stage_embed_to_dev;
 use crate::moe::{MoeGpuCtx, MoePass, RoutedStep};
@@ -135,12 +135,14 @@ pub(crate) fn forward_chunk(
                 m as i32,
                 Some(st.ws.d_residual.addr),
             )?;
-            rmsnorm_f16(
+            rmsnorm_f16_typed(
                 &st.catalog,
                 list,
-                st.ws.d_residual.addr,
-                lw.post_norm.addr,
-                st.ws.d_norm.addr,
+                &mut st.ws_arena,
+                &st.weight_arena,
+                st.ws.d_residual,
+                lw.post_norm,
+                st.ws.d_norm,
                 m as i32,
                 hidden as i32,
                 eps,
@@ -229,23 +231,27 @@ fn run_mla_qkv_rope(
     let rope_sin = st.ws.d_rope_sin.device_addr();
     let list = st.runtime.compute()?;
 
-    rmsnorm_f16(
+    rmsnorm_f16_typed(
         &st.catalog,
         list,
-        st.ws.d_residual.addr,
-        lw.in_norm.addr,
-        st.ws.d_norm.addr,
+        &mut st.ws_arena,
+        &st.weight_arena,
+        st.ws.d_residual,
+        lw.in_norm,
+        st.ws.d_norm,
         m_i32,
         hidden,
         eps,
     )?;
     run_mla_qa_kva_proj(&st.catalog, list, lw, &st.ws, q_lora, hidden, m)?;
-    rmsnorm_f16(
+    rmsnorm_f16_typed(
         &st.catalog,
         list,
-        st.ws.d_q_a.addr,
-        lw.q_a_norm.addr,
-        st.ws.d_q_a_norm.addr,
+        &mut st.ws_arena,
+        &st.weight_arena,
+        st.ws.d_q_a,
+        lw.q_a_norm,
+        st.ws.d_q_a_norm,
         m_i32,
         q_lora,
         eps,
@@ -500,7 +506,7 @@ fn run_mla_ffn(
                     hot: &moe.hot,
                     sc: &sc,
                     d_norm: st.ws.d_norm,
-                    d_res: st.ws.d_residual.addr,
+                    d_res: st.ws.d_residual,
                     pass,
                 },
                 &mut gpu,

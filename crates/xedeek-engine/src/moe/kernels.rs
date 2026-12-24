@@ -5,7 +5,7 @@
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
     ComputeSink, Event, KernelCatalog, L0Error, L0Result, MoeDownReduceArgs, MoeKernels,
-    Mxfp4Kernels, Nvfp4Kernels,
+    Mxfp4Kernels, Nvfp4Kernels, SharedGuFusedArgs,
 };
 
 use crate::causal_target::ExpertQuant;
@@ -53,7 +53,7 @@ pub(crate) struct Router512Dispatch {
     /// Optional `(base_addr, is_dynamic_hc)` for Hyper-Connections post weights.
     pub(crate) hc_post: Option<(u64, bool)>,
     pub(crate) shared_hc_post: Option<u64>,
-    pub(crate) shared_gu: Option<crate::kernels::SharedGuFusedArgs>,
+    pub(crate) shared_gu: Option<SharedGuFusedArgs>,
     pub(crate) mode: Router512Mode,
 }
 
@@ -82,10 +82,11 @@ pub(crate) fn dispatch_router_512_topk<S: ComputeSink + ?Sized>(
     d: &Router512Dispatch,
 ) -> L0Result<()> {
     let bcast = d.hc_post.is_some_and(|(_, dhc)| !dhc);
+    let moe = MoeKernels::new(cat);
     macro_rules! call_router {
         ($fn:ident, $x:expr, $oi:expr, $ow:expr, $ok:expr, $po:expr, $sp:expr, $($tail:expr),+) => {
-            crate::kernels::$fn(
-                cat, sink, $x, d.router_w, d.router_bias, d.router_logits, $oi, $ow, $ok,
+            moe.$fn(
+                sink, $x, d.router_w, d.router_bias, d.router_logits, $oi, $ow, $ok,
                 d.num_experts, d.hidden, d.top_k, d.use_sigmoid, d.norm_topk_prob, d.route_scale,
                 d.top_p, d.min_k, d.shared_gate_w, $po, $sp, $($tail),+
             )
@@ -412,8 +413,7 @@ pub(crate) fn dispatch_moe_gu_m1<S: ComputeSink + ?Sized>(
             MoeKernels::new(cat).moe_w3a16_gate_up_swiglu(sink, &a, None, &[])
         }
         (ExpertQuant::W4A16G128, MoeActivation::SwiGlu { gate_cap, up_cap }) => {
-            crate::kernels::moe_w4a16_gate_up_swiglu(
-                cat,
+            MoeKernels::new(cat).moe_w4a16_gate_up_swiglu(
                 sink,
                 d.x,
                 w.gu_qw,
@@ -454,8 +454,7 @@ pub(crate) fn dispatch_moe_dn_m1<S: ComputeSink + ?Sized>(
                     "moe_w3a16_down_accum does not support signal events".into(),
                 ));
             }
-            crate::kernels::moe_w3a16_down_accum(
-                cat,
+            MoeKernels::new(cat).moe_w3a16_down_accum(
                 sink,
                 d.mid,
                 d.weights.dn_qw,
@@ -495,8 +494,7 @@ pub(crate) fn dispatch_moe_gu_grouped<S: ComputeSink + ?Sized>(
         (
             ExpertQuant::W3A16G64 | ExpertQuant::W4A16G128,
             MoeActivation::SwiGlu { gate_cap, up_cap },
-        ) => crate::kernels::moe_gate_up_swiglu_grouped(
-            cat,
+        ) => MoeKernels::new(cat).moe_gate_up_swiglu_grouped(
             sink,
             d.quants.0 == ExpertQuant::W3A16G64,
             d.io.x,
@@ -545,8 +543,7 @@ pub(crate) fn dispatch_moe_dn_grouped<S: ComputeSink + ?Sized>(
                     "moe_down_grouped_accum does not support signal events".into(),
                 ));
             }
-            crate::kernels::moe_down_grouped_accum(
-                cat,
+            MoeKernels::new(cat).moe_down_grouped_accum(
                 sink,
                 d.quants.1 == ExpertQuant::W3A16G64,
                 d.io.mid,

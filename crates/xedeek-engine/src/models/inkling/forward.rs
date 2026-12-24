@@ -11,9 +11,8 @@ use xedeek_l0::{
 };
 
 use crate::causal_target::{DevSlice, ExpertQuant, MAX_VERIFY_M};
-use crate::flash_next::runtime_ops::pinned_addr;
 use crate::linear_dispatch::WeightQuant;
-use crate::models::causal::rmsnorm_f16;
+use crate::models::causal::rmsnorm_f16_typed;
 use crate::moe::{
     build_batch_hot_meta_dev, build_prefill_hot_meta_dev, dispatch_grouped_moe_pair,
     resident_prefill_max_groups, GroupedHotMeta, GroupedMoeDispatch, GroupedMoeIo, HotExpertAddrs,
@@ -345,22 +344,30 @@ impl InklingRunner {
                 None,
                 &[],
             )?;
-            xedeek_l0::MiscKernels::new(&self.catalog).embed_lookup(
-                list,
-                pinned_addr(&self.h_embed_tokens),
-                self.ws.d_tokens.addr,
-                self.ws.d_norm.addr,
-                m_i32,
-                h_i32,
-                None,
-                &[],
-            )?;
-            rmsnorm_f16(
+            {
+                let embed_ref = self.h_embed_tokens.as_typed_ref::<u16>()?;
+                let mut scope = self.workspace_arena.disjoint_scope();
+                let ids_ref = self.ws.d_tokens.borrow_ref::<i32>(&mut scope, m)?;
+                let norm_out = self.ws.d_norm.borrow_mut::<u16>(&mut scope, m * hidden)?;
+                xedeek_l0::MiscKernels::new(&self.catalog).embed_lookup(
+                    list,
+                    embed_ref,
+                    ids_ref,
+                    norm_out,
+                    m_i32,
+                    h_i32,
+                    None,
+                    &[],
+                )?;
+            }
+            rmsnorm_f16_typed(
                 &self.catalog,
                 list,
-                self.ws.d_norm.addr,
-                self.d_embed_norm.addr,
-                self.ws.d_residual.addr,
+                &mut self.workspace_arena,
+                &self.weight_arena,
+                self.ws.d_norm,
+                self.d_embed_norm,
+                self.ws.d_residual,
                 m_i32,
                 h_i32,
                 self.cfg.rms_norm_eps,

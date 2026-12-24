@@ -1,10 +1,10 @@
 //! Live A770 schema & launch smoke test for `kernels_ext` dispatch wrappers.
 
 use half::f16;
-use xedeek_engine::kernels_ext::*;
 use xedeek_l0::{
-    AttnGateType, AttnKernels, DeviceBuffer, GqaDecode256Args, GqaSparseDecode256Args,
-    GqaUsmSparseDecode256Args, KernelCatalog, L0Context, L0Runtime, PagedKvBufs, PinnedHostBuffer,
+    AttnGateType, AttnKernels, DeviceBuffer, GdnKernels, GqaDecode256Args, GqaSparseDecode256Args,
+    GqaUsmSparseDecode256Args, KernelCatalog, L0Context, L0Runtime, MiscKernels, MoeKernels,
+    PagedKvBufs, PinnedHostBuffer, Q8LinearArgs, QsaIndexerLaunchParams, SharedGuFusedArgs,
     W4a16Kernels, W4a16LinearSplitArgs,
 };
 
@@ -59,141 +59,140 @@ fn kernels_ext_a770_smoke() {
     sink.synchronize().unwrap();
     let [pa, pb, pc] = bufs.each_ref().map(DeviceBuffer::device_addr);
 
-    hc_input_mix(&catalog, sink, pa, pb, pc, 2560, 1, Some(pb), Some(pa)).unwrap();
-    hc_block_inject(&catalog, sink, pa, pb, pc, pa, 2560, 1, None).unwrap();
-    hc_dual_block_inject_with_residual(
-        &catalog,
-        sink,
-        pa,
-        pb,
-        pc,
-        Some(pb),
-        Some(pc),
-        pa,
-        2560,
-        1,
-        Some(pb),
-    )
-    .unwrap();
-    dhc_4stream_rmsnorm_inject_post(
-        &catalog,
-        sink,
-        pa,
-        pb,
-        Some(pc),
-        pb,
-        Some(pc),
-        2560,
-        1e-6,
-        1,
-    )
-    .unwrap();
-    dhc_silu_pad(&catalog, sink, pa, pb, 320, 384, 1).unwrap();
-    dhc_gated_mix(&catalog, sink, pa, pb, pc, 2560, 1).unwrap();
+    MiscKernels::new(&catalog)
+        .hc_input_mix(sink, pa, pb, pc, 2560, 1, Some(pb), Some(pa))
+        .unwrap();
+    MiscKernels::new(&catalog)
+        .hc_block_inject(sink, pa, pb, pc, pa, 2560, 1, None)
+        .unwrap();
+    MiscKernels::new(&catalog)
+        .hc_dual_block_inject_with_residual(
+            sink,
+            pa,
+            pb,
+            pc,
+            Some(pb),
+            Some(pc),
+            pa,
+            2560,
+            1,
+            Some(pb),
+        )
+        .unwrap();
+    MiscKernels::new(&catalog)
+        .dhc_4stream_rmsnorm_inject_post(sink, pa, pb, Some(pc), pb, Some(pc), 2560, 1e-6, 1)
+        .unwrap();
+    MiscKernels::new(&catalog)
+        .dhc_silu_pad(sink, pa, pb, 320, 384, 1)
+        .unwrap();
+    MiscKernels::new(&catalog)
+        .dhc_gated_mix(sink, pa, pb, pc, 2560, 1)
+        .unwrap();
     for (vh, h, m) in [(32, 2560, 1), (4, 256, 4)] {
-        gdn_ab_proj_f16(&catalog, sink, pa, pb, pb, pc, pc, vh, h, m).unwrap();
+        GdnKernels::new(&catalog)
+            .gdn_ab_proj_f16(sink, pa, pb, pb, pc, pc, vh, h, m)
+            .unwrap();
     }
-    moe_router_512_topk_with_hot_pack(
-        &catalog,
-        sink,
-        pa,
-        pb,
-        Some(pc),
-        pc,
-        pb,
-        pc,
-        Some(pc),
-        512,
-        2560,
-        10,
-        false,
-        true,
-        1.0,
-        1.0,
-        10,
-        Some(pb),
-        Some(pc),
-        Some(pc),
-        1,
-        true,
-        None,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
-    real_ple_gate_conv_add(
-        &catalog, sink, pa, pb, pb, pc, pc, pc, pc, pc, 2560, 0, 1e-6,
-    )
-    .unwrap();
-    qsa_indexer_prep_qk(
-        &catalog,
-        sink,
-        pa,
-        Some(pb),
-        Some(pc),
-        Some(pc),
-        Some(pb),
-        1,
-        0,
-        None,
-        4,
-        1e-6,
-    )
-    .unwrap();
-    qsa_indexer_prep_qk_batched(
-        &catalog,
-        sink,
-        pa,
-        Some(pb),
-        Some(pc),
-        Some(pc),
-        Some(pb),
-        Some(pc),
-        4,
-        0,
-        None,
-        4,
-        1e-6,
-    )
-    .unwrap();
-    qsa_indexer_score_topk(
-        &catalog,
-        sink,
-        pa,
-        pb,
-        Some(pc),
-        pc,
-        pb,
-        Some(pc),
-        QsaIndexerLaunchParams {
-            kv_len: 16,
-            ..Default::default()
-        },
-        None,
-    )
-    .unwrap();
-    qsa_indexer_score_topk_batched(
-        &catalog,
-        sink,
-        pa,
-        pb,
-        Some(pc),
-        Some(pc),
-        pc,
-        pb,
-        pc,
-        4,
-        64,
-        2048,
-        16,
-        None,
-        QsaIndexerLaunchParams {
-            budget: 2048,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    MoeKernels::new(&catalog)
+        .moe_router_512_topk_with_hot_pack(
+            sink,
+            pa,
+            pb,
+            Some(pc),
+            pc,
+            pb,
+            pc,
+            Some(pc),
+            512,
+            2560,
+            10,
+            false,
+            true,
+            1.0,
+            1.0,
+            10,
+            Some(pb),
+            Some(pc),
+            Some(pc),
+            1,
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    MiscKernels::new(&catalog)
+        .real_ple_gate_conv_add(sink, pa, pb, pb, pc, pc, pc, pc, pc, 2560, 0, 1e-6)
+        .unwrap();
+    AttnKernels::new(&catalog)
+        .qsa_indexer_prep_qk(
+            sink,
+            pa,
+            Some(pb),
+            Some(pc),
+            Some(pc),
+            Some(pb),
+            1,
+            0,
+            None,
+            4,
+            1e-6,
+        )
+        .unwrap();
+    AttnKernels::new(&catalog)
+        .qsa_indexer_prep_qk_batched(
+            sink,
+            pa,
+            Some(pb),
+            Some(pc),
+            Some(pc),
+            Some(pb),
+            Some(pc),
+            4,
+            0,
+            None,
+            4,
+            1e-6,
+        )
+        .unwrap();
+    AttnKernels::new(&catalog)
+        .qsa_indexer_score_topk(
+            sink,
+            pa,
+            pb,
+            Some(pc),
+            pc,
+            pb,
+            Some(pc),
+            QsaIndexerLaunchParams {
+                kv_len: 16,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    AttnKernels::new(&catalog)
+        .qsa_indexer_score_topk_batched(
+            sink,
+            pa,
+            pb,
+            Some(pc),
+            Some(pc),
+            pc,
+            pb,
+            pc,
+            4,
+            64,
+            2048,
+            16,
+            None,
+            QsaIndexerLaunchParams {
+                budget: 2048,
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
     let attn = AttnKernels::new(&catalog);
     let dummy_kv = PagedKvBufs {
@@ -267,58 +266,65 @@ fn kernels_ext_a770_smoke() {
         .unwrap();
     }
     for m in [1, 4, 32] {
-        fused_w4a16_gate_up_silu(&catalog, sink, pa, pb, pc, pc, m, 640, 2560).unwrap();
+        W4a16Kernels::new(&catalog)
+            .fused_w4a16_gate_up_silu(sink, pa, pb, pc, pc, m, 640, 2560)
+            .unwrap();
     }
-    gdn_chunked_prefill(
-        &catalog,
-        sink,
-        pa,
-        Some(pb),
-        pc,
-        pc,
-        pb,
-        pb,
-        pb,
-        pb,
-        pb,
-        32,
-        16,
-        32,
-        1e-6,
-        1.0 / (128.0_f32).sqrt(),
-        AttnGateType::Sigmoid,
-    )
-    .unwrap();
-    gqa_prefill_256(
-        &catalog,
-        sink,
-        pa,
-        Some(pb),
-        pb,
-        pc,
-        pb,
-        pc,
-        pc,
-        pc,
-        16,
-        0,
-        24,
-        2,
-        AttnGateType::Sigmoid,
-    )
-    .unwrap();
-    f16_to_f32(&catalog, sink, pa, pb, 4096).unwrap();
-    moe_w4a16_gate_up_swiglu(&catalog, sink, pa, pb, pc, pc, pc, 1, 128, 256, 0.0, 0.0, 0).unwrap();
+    GdnKernels::new(&catalog)
+        .gdn_chunked_prefill(
+            sink,
+            pa,
+            Some(pb),
+            pc,
+            pc,
+            pb,
+            pb,
+            pb,
+            pb,
+            pb,
+            32,
+            16,
+            32,
+            1e-6,
+            1.0 / (128.0_f32).sqrt(),
+            AttnGateType::Sigmoid,
+        )
+        .unwrap();
+    AttnKernels::new(&catalog)
+        .gqa_prefill_256(
+            sink,
+            pa,
+            Some(pb),
+            pb,
+            pc,
+            pb,
+            pc,
+            pc,
+            pc,
+            16,
+            0,
+            24,
+            2,
+            AttnGateType::Sigmoid,
+        )
+        .unwrap();
+    MiscKernels::new(&catalog)
+        .f16_to_f32(sink, pa, pb, 4096, None, &[])
+        .unwrap();
+    MoeKernels::new(&catalog)
+        .moe_w4a16_gate_up_swiglu(sink, pa, pb, pc, pc, pc, 1, 128, 256, 0.0, 0.0, 0)
+        .unwrap();
     for (is_w4, ng, inter, hidden) in [
         (true, 4, 640, 2560),
         (true, 160, 640, 2560),
         (false, 4, 128, 256),
         (false, 160, 128, 256),
     ] {
-        moe_gate_up_swiglu_grouped(
-            &catalog, sink, is_w4, pa, pb, pc, pc, pc, pc, pc, pb, ng, inter, hidden, 0.0, 0.0,
-        )
-        .unwrap();
+        MoeKernels::new(&catalog)
+            .moe_gate_up_swiglu_grouped(
+                sink, is_w4, pa, pb, pc, pc, pc, pc, pc, pb, ng, inter, hidden, 0.0, 0.0,
+            )
+            .unwrap();
     }
     for (is_w4, m, top_k, ng, hidden, inter) in [
         (true, 4, 10, 4, 2560, 640),
@@ -326,11 +332,12 @@ fn kernels_ext_a770_smoke() {
         (false, 4, 4, 4, 256, 128),
         (false, 32, 4, 160, 256, 128),
     ] {
-        moe_down_grouped_accum(
-            &catalog, sink, is_w4, pa, pb, pc, pc, pc, pc, pc, pc, pc, pb, pc, m, top_k, ng,
-            hidden, inter, None,
-        )
-        .unwrap();
+        MoeKernels::new(&catalog)
+            .moe_down_grouped_accum(
+                sink, is_w4, pa, pb, pc, pc, pc, pc, pc, pc, pc, pb, pc, m, top_k, ng, hidden,
+                inter, None,
+            )
+            .unwrap();
     }
     sink.synchronize().unwrap();
 }
@@ -735,44 +742,44 @@ fn batched_qsa_indexer_matches_single_row_bit_exact() {
         );
         {
             let sink = rt.compute().unwrap();
-            qsa_indexer_prep_qk_batched(
-                &catalog,
-                sink,
-                d_qk.device_addr(),
-                Some(d_qn.device_addr()),
-                Some(d_kn.device_addr()),
-                Some(d_q_bat.device_addr()),
-                Some(d_k_bat.device_addr()),
-                Some(d_k_causal.device_addr()),
-                m as i32,
-                pos_start as i32,
-                None,
-                COMPRESS as i32,
-                1e-6,
-            )
-            .unwrap();
-            qsa_indexer_score_topk_batched(
-                &catalog,
-                sink,
-                d_q_bat.device_addr(),
-                d_k_bat.device_addr(),
-                Some(d_k_causal.device_addr()),
-                Some(d_hw.device_addr()),
-                d_sc_bat.device_addr(),
-                d_idx_bat.device_addr(),
-                d_cnt_bat.device_addr(),
-                m as i32,
-                max_blocks as i32,
-                budget as i32,
-                pos_start as i32,
-                None,
-                QsaIndexerLaunchParams {
-                    compress: COMPRESS as i32,
-                    budget: budget as i32,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+            AttnKernels::new(&catalog)
+                .qsa_indexer_prep_qk_batched(
+                    sink,
+                    d_qk.device_addr(),
+                    Some(d_qn.device_addr()),
+                    Some(d_kn.device_addr()),
+                    Some(d_q_bat.device_addr()),
+                    Some(d_k_bat.device_addr()),
+                    Some(d_k_causal.device_addr()),
+                    m as i32,
+                    pos_start as i32,
+                    None,
+                    COMPRESS as i32,
+                    1e-6,
+                )
+                .unwrap();
+            AttnKernels::new(&catalog)
+                .qsa_indexer_score_topk_batched(
+                    sink,
+                    d_q_bat.device_addr(),
+                    d_k_bat.device_addr(),
+                    Some(d_k_causal.device_addr()),
+                    Some(d_hw.device_addr()),
+                    d_sc_bat.device_addr(),
+                    d_idx_bat.device_addr(),
+                    d_cnt_bat.device_addr(),
+                    m as i32,
+                    max_blocks as i32,
+                    budget as i32,
+                    pos_start as i32,
+                    None,
+                    QsaIndexerLaunchParams {
+                        compress: COMPRESS as i32,
+                        budget: budget as i32,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
         }
         assert_eq!(
             bytemuck::cast_slice::<u8, f32>(&download_bytes(&ctx, &mut rt, &d_hw, 16)),
@@ -794,39 +801,39 @@ fn batched_qsa_indexer_matches_single_row_bit_exact() {
             let pos_r = pos_start + r;
             {
                 let sink = rt.compute().unwrap();
-                qsa_indexer_prep_qk(
-                    &catalog,
-                    sink,
-                    d_qk.device_addr() + (r * QK_DIM * 2) as u64,
-                    Some(d_qn.device_addr()),
-                    Some(d_kn.device_addr()),
-                    Some(d_q_ref.device_addr()),
-                    Some(d_k_ref.device_addr()),
-                    1,
-                    pos_r as i32,
-                    None,
-                    COMPRESS as i32,
-                    1e-6,
-                )
-                .unwrap();
-                qsa_indexer_score_topk(
-                    &catalog,
-                    sink,
-                    d_q_ref.device_addr(),
-                    d_k_ref.device_addr(),
-                    Some(d_hw.device_addr()),
-                    d_sc_ref.device_addr(),
-                    d_idx_ref.device_addr(),
-                    Some(d_cnt_ref.device_addr()),
-                    QsaIndexerLaunchParams {
-                        compress: COMPRESS as i32,
-                        budget: budget as i32,
-                        kv_len: (pos_r + 1) as i32,
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .unwrap();
+                AttnKernels::new(&catalog)
+                    .qsa_indexer_prep_qk(
+                        sink,
+                        d_qk.device_addr() + (r * QK_DIM * 2) as u64,
+                        Some(d_qn.device_addr()),
+                        Some(d_kn.device_addr()),
+                        Some(d_q_ref.device_addr()),
+                        Some(d_k_ref.device_addr()),
+                        1,
+                        pos_r as i32,
+                        None,
+                        COMPRESS as i32,
+                        1e-6,
+                    )
+                    .unwrap();
+                AttnKernels::new(&catalog)
+                    .qsa_indexer_score_topk(
+                        sink,
+                        d_q_ref.device_addr(),
+                        d_k_ref.device_addr(),
+                        Some(d_hw.device_addr()),
+                        d_sc_ref.device_addr(),
+                        d_idx_ref.device_addr(),
+                        Some(d_cnt_ref.device_addr()),
+                        QsaIndexerLaunchParams {
+                            compress: COMPRESS as i32,
+                            budget: budget as i32,
+                            kv_len: (pos_r + 1) as i32,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .unwrap();
             }
             let n_bid_r = (pos_r + 1).div_ceil(COMPRESS);
             let (one_idx_b, one_cnt_b, one_sc_b) = (
@@ -959,25 +966,25 @@ fn eval_w4_gu_grouped_splitk1_bn4_errors(
 
     {
         let sink = rt.compute().unwrap();
-        moe_gate_up_swiglu_grouped(
-            catalog,
-            sink,
-            false,
-            d_x.device_addr(),
-            d_qw.device_addr(),
-            d_sc.device_addr(),
-            d_slots.device_addr(),
-            d_cnt.device_addr(),
-            d_tok_ids.device_addr(),
-            d_pair_ids.device_addr(),
-            d_out_mid.device_addr(),
-            1,
-            INTER as i32,
-            HIDDEN as i32,
-            0.0,
-            0.0,
-        )
-        .unwrap();
+        MoeKernels::new(catalog)
+            .moe_gate_up_swiglu_grouped(
+                sink,
+                false,
+                d_x.device_addr(),
+                d_qw.device_addr(),
+                d_sc.device_addr(),
+                d_slots.device_addr(),
+                d_cnt.device_addr(),
+                d_tok_ids.device_addr(),
+                d_pair_ids.device_addr(),
+                d_out_mid.device_addr(),
+                1,
+                INTER as i32,
+                HIDDEN as i32,
+                0.0,
+                0.0,
+            )
+            .unwrap();
         sink.synchronize().unwrap();
     }
 
@@ -1020,25 +1027,25 @@ fn inkling_w4_grouped_and_xmx_use_raw_gate_for_sigmoid() {
     let ids = upload_slice(&ctx, &mut rt, &[0i32, 1, 0, 0, 0, 0, 0, 0]);
     let mut check = |groups| {
         let out = upload_slice(&ctx, &mut rt, &[f16::NAN.to_bits(); 2 * INTER]);
-        moe_gate_up_swiglu_grouped(
-            &catalog,
-            rt.compute().unwrap(),
-            false,
-            x.device_addr(),
-            qw.device_addr(),
-            sc.device_addr(),
-            slots.device_addr(),
-            counts.device_addr(),
-            ids.device_addr(),
-            ids.device_addr(),
-            out.device_addr(),
-            groups,
-            INTER as i32,
-            HIDDEN as i32,
-            4.0,
-            25.0,
-        )
-        .unwrap();
+        MoeKernels::new(&catalog)
+            .moe_gate_up_swiglu_grouped(
+                rt.compute().unwrap(),
+                false,
+                x.device_addr(),
+                qw.device_addr(),
+                sc.device_addr(),
+                slots.device_addr(),
+                counts.device_addr(),
+                ids.device_addr(),
+                ids.device_addr(),
+                out.device_addr(),
+                groups,
+                INTER as i32,
+                HIDDEN as i32,
+                4.0,
+                25.0,
+            )
+            .unwrap();
         let raw = download_bytes(&ctx, &mut rt, &out, 4 * INTER);
         let values: &[u16] = bytemuck::cast_slice(&raw);
         // Inkling's cap(g) * sigmoid(g) * cap(u) rounds to -0.01001 in FP16.
@@ -1130,7 +1137,7 @@ fn q8_lm_head_fp32_breaks_sub_fp16_ulp_margin_without_lower_id_tie() {
     let d_large_f32 = upload_slice(&ctx, &mut rt, &large_logits);
     let d_tiny_f32 = upload_slice(&ctx, &mut rt, &tiny_logits);
     let d_logits_f16 = DeviceBuffer::alloc_aligned(&ctx, VOCAB * 2).unwrap();
-    let d_out_tok_f16 = DeviceBuffer::alloc_aligned(&ctx, 64).unwrap();
+    let mut d_out_tok_f16 = DeviceBuffer::alloc_aligned(&ctx, 64).unwrap();
     let d_logits_f32 = DeviceBuffer::alloc_aligned(&ctx, VOCAB * 4).unwrap();
     let d_out_tok_f32 = DeviceBuffer::alloc_aligned(&ctx, 64).unwrap();
     let d_out_tok_2stage = DeviceBuffer::alloc_aligned(&ctx, 64).unwrap();
@@ -1142,23 +1149,27 @@ fn q8_lm_head_fp32_breaks_sub_fp16_ulp_margin_without_lower_id_tie() {
         let sink = rt.compute().unwrap();
         let misc = MiscKernels::new(&catalog);
         W4a16Kernels::new(&catalog)
-            .q8_g128_linear_f16(
+            .q8_g128_linear_f16_bias_residual(
                 sink,
-                d_x.device_addr(),
-                d_qw.device_addr(),
-                d_sc.device_addr(),
-                d_logits_f16.device_addr(),
-                1,
-                VOCAB as i32,
-                HIDDEN as i32,
+                &Q8LinearArgs {
+                    x: d_x.device_addr(),
+                    qweight: d_qw.device_addr(),
+                    scales: d_sc.device_addr(),
+                    out: d_logits_f16.device_addr(),
+                    m: 1,
+                    out_features: VOCAB as i32,
+                    in_features: HIDDEN as i32,
+                    bias: None,
+                    residual_add: None,
+                },
                 None,
                 &[],
             )
             .unwrap();
         misc.gpu_argmax_f16_single(
             sink,
-            d_logits_f16.device_addr(),
-            d_out_tok_f16.device_addr(),
+            d_logits_f16.as_typed_ref::<u16>().unwrap(),
+            d_out_tok_f16.as_typed_mut::<i32>().unwrap(),
             None,
             1,
             VOCAB as i32,
@@ -1166,18 +1177,18 @@ fn q8_lm_head_fp32_breaks_sub_fp16_ulp_margin_without_lower_id_tie() {
             &[],
         )
         .unwrap();
-        q8_lm_head(
-            &catalog,
-            sink,
-            d_x.device_addr(),
-            d_qw.device_addr(),
-            d_sc.device_addr(),
-            d_logits_f32.device_addr(),
-            1,
-            VOCAB as i32,
-            HIDDEN as i32,
-        )
-        .unwrap();
+        W4a16Kernels::new(&catalog)
+            .q8_lm_head(
+                sink,
+                d_x.device_addr(),
+                d_qw.device_addr(),
+                d_sc.device_addr(),
+                d_logits_f32.device_addr(),
+                1,
+                VOCAB as i32,
+                HIDDEN as i32,
+            )
+            .unwrap();
         misc.gpu_argmax_f32_single(
             sink,
             d_logits_f32.device_addr(),
@@ -1316,35 +1327,35 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
         Some(post.device_addr()),
     );
     let run = |rt: &mut L0Runtime, m: i32| {
-        moe_router_512_topk_with_hot_pack(
-            &catalog,
-            rt.compute().unwrap(),
-            x_addr,
-            r,
-            None,
-            l,
-            id,
-            w,
-            None,
-            E as i32,
-            H as i32,
-            8,
-            false,
-            true,
-            1.,
-            1.,
-            0,
-            g,
-            p,
-            Some(sh),
-            m,
-            false,
-            None,
-            None,
-            None,
-            gu,
-        )
-        .unwrap();
+        MoeKernels::new(&catalog)
+            .moe_router_512_topk_with_hot_pack(
+                rt.compute().unwrap(),
+                x_addr,
+                r,
+                None,
+                l,
+                id,
+                w,
+                None,
+                E as i32,
+                H as i32,
+                8,
+                false,
+                true,
+                1.,
+                1.,
+                0,
+                g,
+                p,
+                Some(sh),
+                m,
+                false,
+                None,
+                None,
+                None,
+                gu,
+            )
+            .unwrap();
     };
     run(&mut rt, 1);
     let outputs = [
@@ -1372,34 +1383,34 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
         check_output(4);
     };
     let mut check = |m: usize| {
-        moe_router_512_topk_mb_with_batch_meta(
-            &catalog,
-            rt.compute().unwrap(),
-            x_addr,
-            r,
-            None,
-            l,
-            id,
-            w,
-            None,
-            E as i32,
-            H as i32,
-            8,
-            false,
-            true,
-            1.,
-            1.,
-            0,
-            g,
-            p,
-            Some(sh),
-            false,
-            slots.device_addr(),
-            meta.device_addr(),
-            gu,
-            m as i32,
-        )
-        .unwrap();
+        MoeKernels::new(&catalog)
+            .moe_router_512_topk_mb_with_batch_meta(
+                rt.compute().unwrap(),
+                x_addr,
+                r,
+                None,
+                l,
+                id,
+                w,
+                None,
+                E as i32,
+                H as i32,
+                8,
+                false,
+                true,
+                1.,
+                1.,
+                0,
+                g,
+                p,
+                Some(sh),
+                false,
+                slots.device_addr(),
+                meta.device_addr(),
+                gu,
+                m as i32,
+            )
+            .unwrap();
         verify(&mut rt, m);
         run(&mut rt, m as i32);
         verify(&mut rt, m);
@@ -1434,18 +1445,18 @@ fn qwen4_shared_gu_preserves_small_terms_across_verify_rows() {
     let x = upload_slice(&ctx, &mut rt, &row.repeat(4));
     let out = alloc_dev(&ctx, 4 * I * 2);
     let mut run = |m: usize| {
-        fused_w4a16_gate_up_silu(
-            &cat,
-            rt.compute().unwrap(),
-            x.device_addr(),
-            qw.device_addr(),
-            sc.device_addr(),
-            out.device_addr(),
-            m as i32,
-            I as i32,
-            H as i32,
-        )
-        .unwrap();
+        W4a16Kernels::new(&cat)
+            .fused_w4a16_gate_up_silu(
+                rt.compute().unwrap(),
+                x.device_addr(),
+                qw.device_addr(),
+                sc.device_addr(),
+                out.device_addr(),
+                m as i32,
+                I as i32,
+                H as i32,
+            )
+            .unwrap();
         let bytes = download_bytes(&ctx, &mut rt, &out, m * I * 2);
         assert_eq!(
             bytemuck::cast_slice::<u8, u16>(&bytes),
