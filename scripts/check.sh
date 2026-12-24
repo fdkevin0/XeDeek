@@ -102,7 +102,7 @@ collect_offline_integration_tests() {
     if [[ "$test_file" == */main.rs ]]; then test_name="$(basename "$(dirname "$test_file")")"
     else test_name="$(basename "$test_file" .rs)"; fi
     # Exclude live-GPU / hardware-only integration test binaries from offline runs.
-    if [ "$crate_name" = "xedeek-engine" ] && [[ "$test_name" != @(prep_unit|kv_unit|policy_unit) ]]; then continue; fi
+    if [ "$crate_name" = "xedeek-engine" ] && [[ "$test_name" != @(prep_unit|kv_unit|policy_unit|tiny_ref_offline) ]]; then continue; fi
     if [ "$crate_name" = "xedeek-l0" ] && [ "$test_name" = "a770_live_zebin" ]; then continue; fi
     if [ "$crate_name" = "xedeek-hf" ] && [ "$test_name" = "vision_golden_parity" ]; then continue; fi
     OFFLINE_INTEGRATION_TEST_ARGS+=(--test "$test_name")
