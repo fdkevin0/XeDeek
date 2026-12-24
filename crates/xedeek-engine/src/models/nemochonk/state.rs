@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use xedeek_core::{ModelConfig, NemoChonkFfnKind, NemoChonkMixerKind};
+use xedeek_core::ModelConfig;
 use xedeek_cpu_moe::CpuMoeEngine;
 use xedeek_l0::{DeviceArena, Event, EventPool, KernelCatalog, L0Runtime, PinnedHostBuffer};
 
@@ -119,8 +119,8 @@ pub(crate) struct DenseFfnWeights {
 /// Device-resident weights and hot `MXFP4_G32` pool slices for one Latent Shortcut MoE (`E`) block.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MoeWeights {
-    /// Index into `cold_layers` (`0..num_moe_layers`), or `usize::MAX` for MTP (separate cold store).
-    pub(crate) moe_layer_idx: usize,
+    /// Trunk MoE layer index (`Some(0..num_moe_layers)`), or `None` for the embedded MTP layer.
+    pub(crate) moe_layer_idx: Option<usize>,
     pub(crate) shortcut_read_w: DevSlice,
     pub(crate) shortcut_norm: DevSlice,
     pub(crate) router_w: DevSlice,
@@ -136,19 +136,75 @@ pub(crate) struct MoeWeights {
     pub(crate) hot_w2_sc: DevSlice,
 }
 
+/// Orthogonal token-mixer device weights for one [`NemoChonkBlockWeights`] block.
+#[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stored inline in a 40-element Vec at load time to avoid per-layer heap indirection while keeping Copy"
+)]
+pub(crate) enum NemoChonkMixerWeights {
+    Gdp(GdpWeights),
+    Dsa(DsaWeights),
+}
+
+/// Orthogonal FFN device weights for one [`NemoChonkBlockWeights`] block.
+#[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stored inline in a 40-element Vec at load time to avoid per-layer heap indirection while keeping Copy"
+)]
+pub(crate) enum NemoChonkFfnWeights {
+    None,
+    Dense {
+        conn: WideResConn,
+        norm: DevSlice,
+        weights: DenseFfnWeights,
+    },
+    Moe {
+        conn: WideResConn,
+        norm: DevSlice,
+        weights: MoeWeights,
+    },
+}
+
 /// Device-resident weights for one fused decoder block (`0..40`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NemoChonkBlockWeights {
-    pub(crate) mixer_kind: NemoChonkMixerKind,
-    pub(crate) ffn_kind: NemoChonkFfnKind,
     pub(crate) attn_conn: WideResConn,
     pub(crate) attn_norm: DevSlice,
-    pub(crate) gdp: Option<GdpWeights>,
-    pub(crate) dsa: Option<DsaWeights>,
-    pub(crate) ffn_conn: Option<WideResConn>,
-    pub(crate) ffn_norm: DevSlice,
-    pub(crate) dense_ffn: Option<DenseFfnWeights>,
-    pub(crate) moe: Option<MoeWeights>,
+    pub(crate) mixer: NemoChonkMixerWeights,
+    pub(crate) ffn: NemoChonkFfnWeights,
+}
+
+impl NemoChonkBlockWeights {
+    #[inline]
+    pub(crate) const fn gdp(&self) -> Option<&GdpWeights> {
+        match &self.mixer {
+            NemoChonkMixerWeights::Gdp(g) => Some(g),
+            NemoChonkMixerWeights::Dsa(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_gdp(&self) -> bool {
+        matches!(self.mixer, NemoChonkMixerWeights::Gdp(_))
+    }
+
+    #[inline]
+    pub(crate) const fn moe(&self) -> Option<&MoeWeights> {
+        match &self.ffn {
+            NemoChonkFfnWeights::Moe { weights, .. } => Some(weights),
+            NemoChonkFfnWeights::None | NemoChonkFfnWeights::Dense { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn moe_with_conn(&self) -> Option<(WideResConn, &MoeWeights)> {
+        match &self.ffn {
+            NemoChonkFfnWeights::Moe { conn, weights, .. } => Some((*conn, weights)),
+            NemoChonkFfnWeights::None | NemoChonkFfnWeights::Dense { .. } => None,
+        }
+    }
 }
 
 /// Host-resident native `MXFP4_G32` expert weights for one MoE layer (zero dequantization).
