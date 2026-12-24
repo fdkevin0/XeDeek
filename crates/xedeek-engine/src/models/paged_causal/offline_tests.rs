@@ -1192,7 +1192,10 @@ fn strict_sink_rejects_unregistered_address_and_stale_arena() {
     .unwrap();
     let valid_launches = sink.launch_count();
     assert_eq!(valid_launches, 16);
-    assert!(has_real_pack || resolve_pack_path(&resolve_kernels_path()).is_none());
+    assert_eq!(
+        has_real_pack,
+        resolve_pack_path(&resolve_kernels_path()).is_some_and(|p| p.is_file())
+    );
 
     // 1. Corrupting a direct kernel pointer (d_mlp_mid) outside registered ranges must be rejected.
     let saved_mid = h.ws.d_mlp_mid;
