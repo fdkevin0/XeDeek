@@ -2,7 +2,7 @@
 //! [`ProcessRunnerBackend`] implementing [`xedeek_server::RunnerBackend`].
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -320,9 +320,9 @@ impl RunnerBackend for ProcessRunnerBackend {
 /// then hands `stdin` to a dedicated EOF orphan-guard thread so if the parent supervisor
 /// dies (even via `SIGKILL`), this runner exits immediately and releases GPU VRAM.
 pub async fn run_runner_subprocess(args: &RunnerArgs) -> Result<()> {
-    let mut stdin_reader = BufReader::new(std::io::stdin());
     let mut launch_line = String::new();
-    let read_bytes = (&mut stdin_reader)
+    let read_bytes = std::io::stdin()
+        .lock()
         .take(MAX_LAUNCH_PAYLOAD_BYTES + 1)
         .read_line(&mut launch_line)
         .context("failed to read runner launch payload from stdin")?;
@@ -340,9 +340,10 @@ pub async fn run_runner_subprocess(args: &RunnerArgs) -> Result<()> {
     std::thread::Builder::new()
         .name("xedeek-orphan-guard".into())
         .spawn(move || {
+            let mut stdin = std::io::stdin().lock();
             let mut buf = [0u8; 64];
             loop {
-                match stdin_reader.read(&mut buf) {
+                match stdin.read(&mut buf) {
                     Ok(0) | Err(_) => {
                         orphan_trigger.cancel();
                         // Allow graceful L2 NVMe index flush & engine teardown before hard exit.

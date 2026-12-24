@@ -1005,7 +1005,7 @@ impl ExpertResidencyTracker {
         }
         let total_sum: f64 = counts.iter().map(|&c| c as f64).sum();
         let scale = (max_total_cap > 0 && total_sum > max_total_cap as f64)
-            .then(|| (max_total_cap as f64) / total_sum);
+            .then_some((max_total_cap as f64) / total_sum);
         let mut seeded_total = 0u64;
         for (l, st) in self.layers.iter_mut().enumerate() {
             for (dst, &src) in st

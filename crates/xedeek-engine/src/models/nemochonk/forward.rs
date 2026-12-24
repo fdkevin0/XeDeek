@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use bytemuck::{cast_slice, cast_slice_mut};
 use xedeek_core::quant::mxfp4::Mxfp4G32Spec;
-use xedeek_core::{ModelConfig, NemoChonkFfnKind, NemoChonkMixerKind};
+use xedeek_core::ModelConfig;
 use xedeek_cpu_moe::{Mxfp4Relu2ExpertView, Mxfp4Relu2Group};
 use xedeek_l0::event::ROUTE_SPIN_BUDGET_US;
 use xedeek_l0::{
@@ -28,8 +28,8 @@ use crate::EngineError;
 
 use super::state::{
     ColdMxfp4Layer, DenseFfnWeights, DsaWeights, GdpWeights, MoeWeights, NemoChonkBlockProbe,
-    NemoChonkBlockWeights, NemoChonkProbeOutput, NemoChonkTarget, NemoChonkWorkspace, WideResConn,
-    NEMOCHONK_DSA_MAX_SPLITS,
+    NemoChonkBlockWeights, NemoChonkFfnWeights, NemoChonkMixerWeights, NemoChonkProbeOutput,
+    NemoChonkTarget, NemoChonkWorkspace, WideResConn, NEMOCHONK_DSA_MAX_SPLITS,
 };
 
 struct GdpMixerParams {
@@ -372,7 +372,7 @@ impl NemoChonkTarget {
         let list = self.runtime.compute()?;
         let mut gdp_idx = 0usize;
         for blk in &self.blocks {
-            let Some(gdp) = blk.gdp else { continue };
+            let Some(gdp) = blk.gdp() else { continue };
             gdp.conv_state.copy_d2d_to_slice(
                 &self.state_arena,
                 &mut self.ws_arena,
@@ -404,7 +404,7 @@ impl NemoChonkTarget {
         let list = self.runtime.compute()?;
         let mut gdp_idx = 0usize;
         for blk in &self.blocks {
-            let Some(gdp) = blk.gdp else { continue };
+            let Some(gdp) = blk.gdp() else { continue };
             self.ws.d_gdp_rec_snaps[gdp_idx]
                 .offset_bytes(accepted * rec_b)
                 .copy_d2d_to_slice(
@@ -451,7 +451,7 @@ impl NemoChonkTarget {
         let gdp_heads = self.cfg.nemochonk.gdp_num_heads as usize;
         let conv_b = 4 * gdp_heads * 704 * 2;
         let rec_b = gdp_heads * 64 * 128 * 4;
-        let num_gdp = self.blocks.iter().filter(|b| b.gdp.is_some()).count();
+        let num_gdp = self.blocks.iter().filter(|b| b.is_gdp()).count();
         let total_b = num_gdp * (conv_b + rec_b);
         if self.gdp_checkpoint_bytes.len() != total_b {
             self.gdp_checkpoint_bytes.resize(total_b, 0);
@@ -460,7 +460,7 @@ impl NemoChonkTarget {
         let list = self.runtime.compute()?;
         let mut off = 0usize;
         for blk in &self.blocks {
-            let Some(gdp) = blk.gdp else { continue };
+            let Some(gdp) = blk.gdp() else { continue };
             for (slice, len) in [(gdp.conv_state, conv_b), (gdp.rec_state, rec_b)] {
                 slice.copy_d2h(
                     &self.state_arena,
@@ -510,7 +510,7 @@ impl NemoChonkTarget {
         let list = self.runtime.compute()?;
         let mut off = 0usize;
         for blk in &self.blocks {
-            let Some(gdp) = blk.gdp else { continue };
+            let Some(gdp) = blk.gdp() else { continue };
             for (slice, len) in [(gdp.conv_state, conv_b), (gdp.rec_state, rec_b)] {
                 self.ws.h_gdp_ckpt_stage.as_bytes_mut()[..len]
                     .copy_from_slice(&self.gdp_checkpoint_bytes[off..off + len]);
@@ -613,8 +613,9 @@ impl NemoChonkTarget {
         let Some(blk_moe) = self
             .blocks
             .iter()
-            .filter_map(|b| b.moe)
-            .find(|m| m.moe_layer_idx == moe_idx)
+            .filter_map(NemoChonkBlockWeights::moe)
+            .find(|m| m.moe_layer_idx == Some(moe_idx))
+            .copied()
         else {
             return Ok(());
         };
@@ -793,7 +794,7 @@ impl NemoChonkTarget {
 
     fn eval_cold_m1(
         &mut self,
-        moe_layer_idx: usize,
+        moe_layer_idx: Option<usize>,
         cold_override: Option<&ColdMxfp4Layer>,
         cold_eids: &[usize],
         cold_wts: &[f32],
@@ -802,7 +803,15 @@ impl NemoChonkTarget {
         let inter = self.cfg.moe_intermediate_size as usize;
         let clamp_scale = self.cfg.nemochonk.relu2_clamp_scale;
         let strides = Mxfp4LayerStrides::from_dims(latent, inter);
-        let cold = cold_override.unwrap_or_else(|| &self.cold_layers[moe_layer_idx]);
+        let cold = match (cold_override, moe_layer_idx) {
+            (Some(c), _) => c,
+            (None, Some(idx)) => &self.cold_layers[idx],
+            (None, None) => {
+                return Err(EngineError::Runtime(
+                    "MTP cold MXFP4 evaluation requires cold_override".into(),
+                ));
+            }
+        };
         let views: Vec<Mxfp4Relu2ExpertView<'_>> = cold_eids
             .iter()
             .map(|&eid| strides.expert_view(cold, eid))
@@ -921,7 +930,7 @@ impl NemoChonkTarget {
         let wts_all: &[f32] = cast_slice(&self.ws.h_router_wts.as_bytes()[..top_k * 4]);
         let split = partition_m1_routes(
             &self.residency,
-            moe.moe_layer_idx,
+            moe.moe_layer_idx.unwrap_or(0),
             self.cfg.num_experts as usize,
             has_hot_pool,
             ids_all,
@@ -943,17 +952,19 @@ impl NemoChonkTarget {
             self.ws.d_y_cpu.addr
         };
         if has_hot_pool {
-            self.maybe_schedule_eplb_swap(
-                moe.moe_layer_idx,
-                signal_hot_for_eplb && split.hot_count() > 0,
-            )?;
+            if let Some(moe_idx) = moe.moe_layer_idx {
+                self.maybe_schedule_eplb_swap(
+                    moe_idx,
+                    signal_hot_for_eplb && split.hot_count() > 0,
+                )?;
+            }
         }
         Ok(latent_src_addr)
     }
 
     fn eval_cold_grouped(
         &mut self,
-        moe_layer_idx: usize,
+        moe_layer_idx: Option<usize>,
         cold_override: Option<&ColdMxfp4Layer>,
         m: usize,
         cold_by_eid: &BTreeMap<usize, (Vec<usize>, Vec<f32>)>,
@@ -962,7 +973,15 @@ impl NemoChonkTarget {
         let inter = self.cfg.moe_intermediate_size as usize;
         let clamp_scale = self.cfg.nemochonk.relu2_clamp_scale;
         let strides = Mxfp4LayerStrides::from_dims(latent, inter);
-        let cold = cold_override.unwrap_or_else(|| &self.cold_layers[moe_layer_idx]);
+        let cold = match (cold_override, moe_layer_idx) {
+            (Some(c), _) => c,
+            (None, Some(idx)) => &self.cold_layers[idx],
+            (None, None) => {
+                return Err(EngineError::Runtime(
+                    "MTP cold MXFP4 evaluation requires cold_override".into(),
+                ));
+            }
+        };
         let groups: Vec<Mxfp4Relu2Group<'_>> = cold_by_eid
             .iter()
             .map(|(&eid, (toks, wts))| Mxfp4Relu2Group {
@@ -1123,7 +1142,7 @@ impl NemoChonkTarget {
         let wts_all: &[f32] = cast_slice(&self.ws.h_router_wts.as_bytes()[..m * top_k * 4]);
         let grouped = GroupedMoeRoutes::partition(
             &self.residency,
-            moe.moe_layer_idx,
+            moe.moe_layer_idx.unwrap_or(0),
             has_hot_pool,
             m,
             top_k,
@@ -1142,10 +1161,9 @@ impl NemoChonkTarget {
             self.ws.d_y_cpu.addr
         };
         if has_hot_pool && m <= 4 {
-            self.maybe_schedule_eplb_swap(
-                moe.moe_layer_idx,
-                signal_hot_for_eplb && has_hot_groups,
-            )?;
+            if let Some(moe_idx) = moe.moe_layer_idx {
+                self.maybe_schedule_eplb_swap(moe_idx, signal_hot_for_eplb && has_hot_groups)?;
+            }
         }
         Ok(latent_src_addr)
     }
@@ -1170,12 +1188,12 @@ impl NemoChonkTarget {
             .wait_bounded_spin_us(ROUTE_SPIN_BUDGET_US)?;
         self.ws.ev_route.reset()?;
 
-        let is_mtp = cold_override.is_some();
-        let has_hot_pool = !is_mtp && self.hot_cap > 0;
+        let has_hot_pool =
+            cold_override.is_none() && moe.moe_layer_idx.is_some() && self.hot_cap > 0;
         if has_hot_pool
             && self
                 .pending_promo
-                .is_some_and(|s| s.layer_idx as usize == moe.moe_layer_idx)
+                .is_some_and(|s| Some(s.layer_idx as usize) == moe.moe_layer_idx)
         {
             self.drain_pending_promo()?;
         }
@@ -1190,9 +1208,11 @@ impl NemoChonkTarget {
             )
         });
         if has_hot_pool && m <= 4 {
-            let _ = self
-                .residency
-                .record_decode_round(moe.moe_layer_idx as u32, ids_all, m, top_k);
+            if let Some(moe_idx) = moe.moe_layer_idx {
+                let _ = self
+                    .residency
+                    .record_decode_round(moe_idx as u32, ids_all, m, top_k);
+            }
         }
         let signal_hot_for_eplb =
             has_hot_pool && m <= 4 && self.enable_eplb && self.pending_promo.is_none();
@@ -1282,7 +1302,7 @@ impl NemoChonkTarget {
                 None,
                 &[],
             )?;
-            if let Some(moe) = blk.moe {
+            if let Some(moe) = blk.moe() {
                 // Launch Shortcut MoE router + latent down_proj BEFORE mixer so cold CPU
                 // MXFP4_G32 evaluation overlaps 100% with the GPU GDP/DSA mixer + shared expert!
                 nc_k.wide_res_read_rmsnorm(
@@ -1301,15 +1321,14 @@ impl NemoChonkTarget {
                 )?;
             }
         }
-        if let Some(moe) = blk.moe {
-            self.dispatch_shortcut_moe_route(&moe, m)?;
+        if let Some(moe) = blk.moe() {
+            self.dispatch_shortcut_moe_route(moe, m)?;
         }
         Ok(())
     }
 
     fn dispatch_block_mixer(
         &mut self,
-        bid: usize,
         blk: &NemoChonkBlockWeights,
         m: usize,
         pos_start: usize,
@@ -1318,11 +1337,8 @@ impl NemoChonkTarget {
         let m_i32 = m as i32;
         let dim = self.cfg.hidden_size as i32;
         let list = self.runtime.compute()?;
-        match blk.mixer_kind {
-            NemoChonkMixerKind::Gdp => {
-                let gdp = blk.gdp.as_ref().ok_or_else(|| {
-                    EngineError::Runtime(format!("missing GDP weights on block {bid}"))
-                })?;
+        match &blk.mixer {
+            NemoChonkMixerWeights::Gdp(gdp) => {
                 let params = GdpMixerParams {
                     m: m_i32,
                     pos_start: pos_start as i32,
@@ -1332,10 +1348,7 @@ impl NemoChonkTarget {
                 };
                 run_gdp_mixer(&self.catalog, list, gdp, &self.ws, &params)?;
             }
-            NemoChonkMixerKind::Dsa => {
-                let dsa = blk.dsa.as_ref().ok_or_else(|| {
-                    EngineError::Runtime(format!("missing DSA weights on block {bid}"))
-                })?;
+            NemoChonkMixerWeights::Dsa(dsa) => {
                 let params = DsaMixerParams::from_config(&self.cfg, m_i32, pos_start as i32);
                 run_dsa_mixer(&self.catalog, list, dsa, &self.ws, &params)?;
             }
@@ -1424,37 +1437,29 @@ impl NemoChonkTarget {
 
     fn dispatch_block_ffn_gpu(
         &mut self,
-        bid: usize,
         blk: &NemoChonkBlockWeights,
         m: usize,
     ) -> Result<(), EngineError> {
-        match blk.ffn_kind {
-            NemoChonkFfnKind::None => Ok(()),
-            NemoChonkFfnKind::Dense => {
-                let fc = blk.ffn_conn.ok_or_else(|| {
-                    EngineError::Runtime(format!("missing ffn_conn on block {bid}"))
-                })?;
-                let df = blk.dense_ffn.as_ref().ok_or_else(|| {
-                    EngineError::Runtime(format!("missing dense_ffn on block {bid}"))
-                })?;
-                self.dispatch_dense_ffn(fc, blk.ffn_norm.addr, df, m)
-            }
-            NemoChonkFfnKind::Moe => {
-                let fc = blk.ffn_conn.ok_or_else(|| {
-                    EngineError::Runtime(format!("missing ffn_conn on block {bid}"))
-                })?;
-                let moe = blk
-                    .moe
-                    .as_ref()
-                    .ok_or_else(|| EngineError::Runtime(format!("missing moe on block {bid}")))?;
+        match &blk.ffn {
+            NemoChonkFfnWeights::None => Ok(()),
+            NemoChonkFfnWeights::Dense {
+                conn,
+                norm,
+                weights,
+            } => self.dispatch_dense_ffn(*conn, norm.addr, weights, m),
+            NemoChonkFfnWeights::Moe {
+                conn,
+                norm,
+                weights,
+            } => {
                 {
                     let list = self.runtime.compute()?;
                     NemoChonkKernels::new(&self.catalog).wide_res_read_rmsnorm(
                         list,
                         &WideResReadRmsNormArgs {
                             streams: self.ws.d_streams.addr,
-                            read_w: fc.read_w.addr,
-                            norm_w: blk.ffn_norm.addr,
+                            read_w: conn.read_w.addr,
+                            norm_w: norm.addr,
                             out: self.ws.d_ffn_in.addr,
                             m: m as i32,
                             dim: self.cfg.hidden_size as i32,
@@ -1464,7 +1469,7 @@ impl NemoChonkTarget {
                         &[],
                     )?;
                 }
-                self.dispatch_shared_expert_ffn(moe, m)
+                self.dispatch_shared_expert_ffn(weights, m)
             }
         }
     }
@@ -1517,16 +1522,13 @@ impl NemoChonkTarget {
     ) -> Result<Option<NemoChonkBlockProbe>, EngineError> {
         let blk = self.blocks[bid];
         self.dispatch_block_pre_mixer(&blk, m)?;
-        self.dispatch_block_mixer(bid, &blk, m, pos_start, gdp_snap)?;
-        self.dispatch_block_ffn_gpu(bid, &blk, m)?;
+        self.dispatch_block_mixer(&blk, m, pos_start, gdp_snap)?;
+        self.dispatch_block_ffn_gpu(&blk, m)?;
 
         let mut p_moe_ids = Vec::new();
         let mut p_moe_wts = Vec::new();
-        if let Some(moe) = blk.moe {
-            let fc = blk
-                .ffn_conn
-                .ok_or_else(|| EngineError::Runtime(format!("missing ffn_conn on block {bid}")))?;
-            if let Some((ids, wts)) = self.finish_routed_moe(&moe, None, m, want_probe)? {
+        if let Some((fc, moe)) = blk.moe_with_conn() {
+            if let Some((ids, wts)) = self.finish_routed_moe(moe, None, m, want_probe)? {
                 p_moe_ids = ids;
                 p_moe_wts = wts;
             }
@@ -1586,7 +1588,7 @@ impl NemoChonkTarget {
         let num_blocks = self.blocks.len();
         let mut gdp_idx = 0usize;
         for bid in 0..num_blocks {
-            let gdp_snap = if matches!(self.blocks[bid].mixer_kind, NemoChonkMixerKind::Gdp) {
+            let gdp_snap = if self.blocks[bid].is_gdp() {
                 let snap = record_gdp_snaps.then(|| self.ws.d_gdp_rec_snaps[gdp_idx].addr);
                 gdp_idx += 1;
                 snap

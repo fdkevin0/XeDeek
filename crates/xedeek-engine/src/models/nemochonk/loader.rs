@@ -35,8 +35,9 @@ use crate::EngineError;
 
 use super::state::{
     ColdMxfp4Layer, DenseFfnWeights, DsaWeights, GdpWeights, MoeWeights, MtpLayerDevice,
-    NemoChonkBlockWeights, NemoChonkLoadOptions, NemoChonkTarget, NemoChonkWorkspace, WideResConn,
-    NEMOCHONK_DSA_MAX_SPLITS, NEMOCHONK_MAX_TOPK, NEMOCHONK_MTP_MAX_K, NEMOCHONK_PREFILL_CHUNK_M,
+    NemoChonkBlockWeights, NemoChonkFfnWeights, NemoChonkLoadOptions, NemoChonkMixerWeights,
+    NemoChonkTarget, NemoChonkWorkspace, WideResConn, NEMOCHONK_DSA_MAX_SPLITS, NEMOCHONK_MAX_TOPK,
+    NEMOCHONK_MTP_MAX_K, NEMOCHONK_PREFILL_CHUNK_M,
 };
 
 #[inline]
@@ -240,7 +241,7 @@ fn load_dsa_weights(
 struct MoeLayerTarget<'a> {
     prefix: &'a str,
     has_wide_shortcut_reader: bool,
-    moe_layer_idx: usize,
+    moe_layer_idx: Option<usize>,
     hot_cap: usize,
 }
 
@@ -401,17 +402,20 @@ fn upload_moe_hot_and_cold(
         dims.latent,
     )?;
     let slices = if target.hot_cap > 0 {
+        let moe_idx = target.moe_layer_idx.ok_or_else(|| {
+            EngineError::Runtime("hot MoE layer requires a trunk moe_layer_idx".into())
+        })?;
         let res = store.residency.ok_or_else(|| {
             EngineError::Runtime("missing residency tracker for hot MoE layer".into())
         })?;
         if target.hot_cap == dims.num_experts {
             let id_order: Vec<u32> = (0..dims.num_experts as u32).collect();
-            res.init_hot_order(target.moe_layer_idx as u32, &id_order)?;
+            res.init_hot_order(moe_idx as u32, &id_order)?;
         } else {
             let (rw_f16, rb_vals) = seed;
             seed_layer_hot_order(
                 res,
-                target.moe_layer_idx,
+                moe_idx,
                 dims.num_experts,
                 dims.dim,
                 &rw_f16,
@@ -419,7 +423,7 @@ fn upload_moe_hot_and_cold(
                 store.persisted,
             )?;
         }
-        let owners = res.slot_owner(target.moe_layer_idx as u32)?;
+        let owners = res.slot_owner(moe_idx as u32)?;
         let mut h_w1_qw = Vec::with_capacity(target.hot_cap * w1_qw_u32);
         let mut h_w1_sc = Vec::with_capacity(target.hot_cap * w1_sc_u8);
         let mut h_w2_qw = Vec::with_capacity(target.hot_cap * w2_qw_u32);
@@ -1131,13 +1135,6 @@ fn load_gdp_weights(
     })
 }
 
-type BlockFfnParts = (
-    Option<WideResConn>,
-    DevSlice,
-    Option<DenseFfnWeights>,
-    Option<MoeWeights>,
-);
-
 fn load_block_ffn(
     p: &mut WeightPass<'_>,
     loader: &SafetensorsLoader,
@@ -1145,19 +1142,19 @@ fn load_block_ffn(
     dims: &NemoChonkDims,
     moe_idx: &mut usize,
     ctx: &mut TrunkLoadCtx<'_>,
-) -> Result<BlockFfnParts, EngineError> {
+) -> Result<NemoChonkFfnWeights, EngineError> {
     let fp = format!("layers.{}", blk.ffn_sublayer);
     let dim = dims.dim;
     match blk.ffn {
-        NemoChonkFfnKind::None => Ok((None, DevSlice::null(), None, None)),
+        NemoChonkFfnKind::None => Ok(NemoChonkFfnWeights::None),
         NemoChonkFfnKind::Dense => {
-            let fc = load_wide_conn(
+            let conn = load_wide_conn(
                 p,
                 loader,
                 &format!("{fp}.ffn_connection"),
                 dims.wide_residual_max_forget,
             )?;
-            let fn_w = p.norm(&format!("{fp}.ffn_norm.weight"), false, dim)?;
+            let norm = p.norm(&format!("{fp}.ffn_norm.weight"), false, dim)?;
             let w1 = p.linear_fixed(
                 &format!("{fp}.ffn.ffn.w1"),
                 WeightQuant::Q8G128,
@@ -1172,26 +1169,30 @@ fn load_block_ffn(
                 dim,
                 dims.dense_inter,
             )?;
-            Ok((Some(fc), fn_w, Some(DenseFfnWeights { w1, w2 }), None))
+            Ok(NemoChonkFfnWeights::Dense {
+                conn,
+                norm,
+                weights: DenseFfnWeights { w1, w2 },
+            })
         }
         NemoChonkFfnKind::Moe => {
-            let fc = load_wide_conn(
+            let conn = load_wide_conn(
                 p,
                 loader,
                 &format!("{fp}.ffn_connection"),
                 dims.wide_residual_max_forget,
             )?;
-            let fn_w = p.norm(&format!("{fp}.ffn_norm.weight"), false, dim)?;
+            let norm = p.norm(&format!("{fp}.ffn_norm.weight"), false, dim)?;
             let cur_moe = *moe_idx;
             *moe_idx += 1;
-            let mw = load_moe_weights(
+            let weights = load_moe_weights(
                 p,
                 loader,
                 dims,
                 MoeLayerTarget {
                     prefix: &fp,
                     has_wide_shortcut_reader: true,
-                    moe_layer_idx: cur_moe,
+                    moe_layer_idx: Some(cur_moe),
                     hot_cap: ctx.hot_cap,
                 },
                 MoeExpertStore {
@@ -1200,7 +1201,11 @@ fn load_block_ffn(
                     cold_dst: &mut ctx.cold_layers[cur_moe],
                 },
             )?;
-            Ok((Some(fc), fn_w, None, Some(mw)))
+            Ok(NemoChonkFfnWeights::Moe {
+                conn,
+                norm,
+                weights,
+            })
         }
     }
 }
@@ -1229,32 +1234,25 @@ fn load_layers(
         )?;
         let attn_norm = p.norm(&format!("{mp}.attention_norm.weight"), false, dims.dim)?;
         let ap = format!("{mp}.attention");
-        let (gdp, dsa) = match blk.mixer {
+        let mixer = match blk.mixer {
             NemoChonkMixerKind::Gdp => {
                 let st = state_slices.gdp[gdp_idx];
                 gdp_idx += 1;
-                (Some(load_gdp_weights(p, loader, &ap, dims, st)?), None)
+                NemoChonkMixerWeights::Gdp(load_gdp_weights(p, loader, &ap, dims, st)?)
             }
             NemoChonkMixerKind::Dsa => {
                 let st = state_slices.dsa[dsa_idx];
                 dsa_idx += 1;
-                (None, Some(load_dsa_weights(p, loader, &ap, dims, st)?))
+                NemoChonkMixerWeights::Dsa(load_dsa_weights(p, loader, &ap, dims, st)?)
             }
         };
-        let (ffn_conn, ffn_norm, dense_ffn, moe) =
-            load_block_ffn(p, loader, blk, dims, &mut moe_idx, ctx)?;
+        let ffn = load_block_ffn(p, loader, blk, dims, &mut moe_idx, ctx)?;
 
         blocks.push(NemoChonkBlockWeights {
-            mixer_kind: blk.mixer,
-            ffn_kind: blk.ffn,
             attn_conn,
             attn_norm,
-            gdp,
-            dsa,
-            ffn_conn,
-            ffn_norm,
-            dense_ffn,
-            moe,
+            mixer,
+            ffn,
         });
     }
 
@@ -1315,7 +1313,7 @@ fn load_mtp(
         MoeLayerTarget {
             prefix: "mtp_layers.0",
             has_wide_shortcut_reader: false,
-            moe_layer_idx: usize::MAX,
+            moe_layer_idx: None,
             hot_cap: 0,
         },
         MoeExpertStore {

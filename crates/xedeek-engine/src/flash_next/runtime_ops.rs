@@ -285,11 +285,7 @@ pub(crate) fn migrate_vram_kv_to_host_slot(
         .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
     hsk.ensure_host_backing_capacity(&ctx, None, needed_tokens.max(n_tok))?;
 
-    let is_id = if n_tok > 0 {
-        copy_vram_kv_layers_to_host(model, slot, n_tok)?
-    } else {
-        false
-    };
+    let is_id = n_tok > 0 && copy_vram_kv_layers_to_host(model, slot, n_tok)?;
 
     if let Some(hsk) = model.host_sparse_kv_slot_mut(slot) {
         if hsk.is_nvme_streaming() && needed_tokens > n_tok {
