@@ -90,6 +90,47 @@ define_args! {
     }
 }
 
+/// Residual add mode for typed linear projection launchers (`w4a16_linear_typed`,
+/// `q8_g128_linear_f16_typed`).
+///
+/// Using [`TypedResidual::InPlace`] makes `y += x @ W^T` explicit in the type system without
+/// needing to alias `y` as both a [`DevBufMut`] and a [`DevBufRef`].
+#[derive(Debug, Clone, Copy, Default)]
+pub enum TypedResidual<'a> {
+    /// Write `y = x @ W^T` with no residual add.
+    #[default]
+    None,
+    /// Write `y = x @ W^T + residual` from a disjoint read-only buffer.
+    Separate(DevBufRef<'a, u16>),
+    /// Accumulate `y += x @ W^T` in place on the exclusive output buffer.
+    InPlace,
+}
+
+impl TypedResidual<'_> {
+    #[inline]
+    const fn is_synthetic(&self) -> bool {
+        match self {
+            Self::Separate(r) => r.is_synthetic(),
+            Self::None | Self::InPlace => false,
+        }
+    }
+
+    fn resolve_addr(&self, out_addr: u64, need_y: usize, op: &str) -> L0Result<Option<u64>> {
+        match self {
+            Self::None => Ok(None),
+            Self::InPlace => Ok(Some(out_addr)),
+            Self::Separate(res) => {
+                ensure_l0_arg!(
+                    res.len() >= need_y,
+                    "{op} residual_add len {} < {need_y}",
+                    res.len()
+                );
+                Ok(Some(res.device_addr()))
+            }
+        }
+    }
+}
+
 /// Bounds-checked, anti-aliased launch arguments for [`W4a16Kernels::w4a16_linear_typed`].
 pub struct TypedW4a16LinearArgs<'a> {
     /// Input activations `[m, k]` (FP16).
@@ -106,8 +147,8 @@ pub struct TypedW4a16LinearArgs<'a> {
     pub n: i32,
     /// Input width (`k > 0`, `% 128 == 0`).
     pub k: i32,
-    /// Optional residual add `[m, n]` (FP16).
-    pub residual_add: Option<DevBufRef<'a, u16>>,
+    /// Optional residual add mode (`None`, disjoint [`TypedResidual::Separate`], or [`TypedResidual::InPlace`]).
+    pub residual: TypedResidual<'a>,
 }
 
 /// Bounds-checked, anti-aliased launch arguments for [`W4a16Kernels::q8_g128_linear_f16_typed`].
@@ -128,8 +169,8 @@ pub struct TypedQ8LinearArgs<'a> {
     pub in_features: i32,
     /// Optional bias `[out_features]` (FP16).
     pub bias: Option<DevBufRef<'a, u16>>,
-    /// Optional residual add `[m, out_features]` (FP16).
-    pub residual_add: Option<DevBufRef<'a, u16>>,
+    /// Optional residual add mode (`None`, disjoint [`TypedResidual::Separate`], or [`TypedResidual::InPlace`]).
+    pub residual: TypedResidual<'a>,
 }
 
 pub use crate::pack::pod_abi::PlanarSplit3;
@@ -542,7 +583,7 @@ impl W4a16Kernels<'_> {
                 || p.qweight.is_synthetic()
                 || p.scales.is_synthetic()
                 || p.y.is_synthetic()
-                || p.residual_add.is_some_and(|r| r.is_synthetic()),
+                || p.residual.is_synthetic(),
         )?;
         validate_w4a16_dims(p.m, p.n, p.k)?;
         let (m, n, k) = (p.m as usize, p.n as usize, p.k as usize);
@@ -558,23 +599,20 @@ impl W4a16Kernels<'_> {
             p.scales.len(),
             p.y.len()
         );
-        if let Some(res) = p.residual_add {
-            ensure_l0_arg!(
-                res.len() >= need_y,
-                "w4a16_linear_typed residual_add len {} < {need_y}",
-                res.len()
-            );
-        }
+        let y_addr = p.y.device_addr();
+        let residual_add = p
+            .residual
+            .resolve_addr(y_addr, need_y, "w4a16_linear_typed")?;
         self.w4a16_linear(
             sink,
             p.x.device_addr(),
             p.qweight.device_addr(),
             p.scales.device_addr(),
-            p.y.device_addr(),
+            y_addr,
             p.m,
             p.n,
             p.k,
-            p.residual_add.map(|r| r.device_addr()),
+            residual_add,
             signal,
             wait,
         )
@@ -599,7 +637,7 @@ impl W4a16Kernels<'_> {
                 || p.scales.is_synthetic()
                 || p.out.is_synthetic()
                 || p.bias.is_some_and(|b| b.is_synthetic())
-                || p.residual_add.is_some_and(|r| r.is_synthetic()),
+                || p.residual.is_synthetic(),
         )?;
         ensure_l0_arg!(
             p.m > 0
@@ -636,25 +674,22 @@ impl W4a16Kernels<'_> {
                 bias.len()
             );
         }
-        if let Some(res) = p.residual_add {
-            ensure_l0_arg!(
-                res.len() >= need_y,
-                "q8_g128_linear_f16_typed residual_add len {} < {need_y}",
-                res.len()
-            );
-        }
+        let out_addr = p.out.device_addr();
+        let residual_add = p
+            .residual
+            .resolve_addr(out_addr, need_y, "q8_g128_linear_f16_typed")?;
         self.q8_g128_linear_f16_bias_residual(
             sink,
             &Q8LinearArgs {
                 x: p.x.device_addr(),
                 qweight: p.qweight.device_addr(),
                 scales: p.scales.device_addr(),
-                out: p.out.device_addr(),
+                out: out_addr,
                 m: p.m,
                 out_features: p.out_features,
                 in_features: p.in_features,
                 bias: p.bias.map(|b| b.device_addr()),
-                residual_add: p.residual_add.map(|r| r.device_addr()),
+                residual_add,
             },
             signal,
             wait,

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
-    AttnKernels, DeviceArena, ImmediateList, KernelCatalog, L0Runtime, MiscKernels,
+    AttnKernels, ComputeSink, DeviceArena, ImmediateList, KernelCatalog, L0Runtime, MiscKernels,
     PinnedHostBuffer,
 };
 
@@ -16,6 +16,35 @@ use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
 use crate::models::loader::{stage_embed_to_dev, QkvWeight};
 use crate::EngineError;
+
+/// Bounds-checked, anti-aliased RMSNorm (`out = rmsnorm(x, w, eps)`) borrowing disjoint
+/// `x`/`out` slices from `ws_arena` and read-only weights `w` from `weight_arena`.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors MiscKernels::rmsnorm_typed with owning arenas"
+)]
+pub(crate) fn rmsnorm_f16_typed<S: ComputeSink + ?Sized>(
+    catalog: &KernelCatalog,
+    sink: &mut S,
+    ws_arena: &mut DeviceArena,
+    weight_arena: &DeviceArena,
+    x: DevSlice,
+    w: DevSlice,
+    out: DevSlice,
+    m: i32,
+    hidden: i32,
+    eps: f32,
+) -> Result<(), EngineError> {
+    let elems = (m as usize) * (hidden as usize);
+    let mut scope = ws_arena.disjoint_scope();
+    let x_buf = x.borrow_ref::<u16>(&mut scope, elems)?;
+    let out_buf = out.borrow_mut::<u16>(&mut scope, elems)?;
+    let w_buf = w.as_typed_ref::<f32>(weight_arena, hidden as usize)?;
+    MiscKernels::new(catalog)
+        .rmsnorm_typed(sink, x_buf, w_buf, out_buf, m, hidden, eps, None, &[])
+        .map_err(EngineError::from)
+}
 
 /// Applies RMSNorm (`out = rmsnorm(x, w, eps)`) on `list` with no event dependencies.
 #[inline]
@@ -57,6 +86,7 @@ pub(crate) struct PagedIo<'a> {
     pub(crate) kv: &'a mut PagedKvDevice,
     pub(crate) embed_tokens_f16: &'a [u8],
     pub(crate) h_embed_stage: &'a mut PinnedHostBuffer,
+    pub(crate) weight_arena: &'a DeviceArena,
     pub(crate) ws_arena: &'a mut DeviceArena,
     pub(crate) d_residual: DevSlice,
     pub(crate) final_norm: DevSlice,
@@ -95,6 +125,8 @@ impl PagedIo<'_> {
         finalize_verify_topk64(
             self.catalog,
             list,
+            self.ws_arena,
+            self.weight_arena,
             self.d_residual,
             self.final_norm,
             self.d_norm,
@@ -148,6 +180,8 @@ pub(crate) fn run_paged_chunk_slot<M: PagedForwardTarget>(
     finalize_last_token_lm_head(
         io.catalog,
         list,
+        io.ws_arena,
+        io.weight_arena,
         io.d_residual,
         io.final_norm,
         io.d_norm,
@@ -366,24 +400,27 @@ fn dispatch_paged_gqa_128_slot(
 )]
 pub(crate) fn dispatch_paged_gqa_128_block(
     catalog: &KernelCatalog,
+    weight_arena: &DeviceArena,
     ws_arena: &mut DeviceArena,
     list: &mut ImmediateList,
     kv: &PagedKvDevice,
     layer: usize,
     cfg: &ModelConfig,
     lw: Gqa128Layer<'_>,
-    ws: Gqa128Scratch,
+    ws: &Gqa128Scratch,
     m: usize,
     slots: PagedAttnSlots<'_>,
 ) -> Result<(), EngineError> {
     let m_i32 = m as i32;
     let hidden = cfg.hidden_size as i32;
-    rmsnorm_f16(
+    rmsnorm_f16_typed(
         catalog,
         list,
-        ws.d_residual.addr,
-        lw.attn_norm.addr,
-        ws.d_norm.addr,
+        ws_arena,
+        weight_arena,
+        ws.d_residual,
+        lw.attn_norm,
+        ws.d_norm,
         m_i32,
         hidden,
         cfg.rms_norm_eps,
@@ -542,6 +579,8 @@ pub(crate) fn validate_batch_decode(
 pub(crate) fn finalize_last_token_lm_head(
     catalog: &KernelCatalog,
     list: &mut ImmediateList,
+    ws_arena: &mut DeviceArena,
+    weight_arena: &DeviceArena,
     d_residual: DevSlice,
     final_norm: DevSlice,
     d_norm: DevSlice,
@@ -552,12 +591,14 @@ pub(crate) fn finalize_last_token_lm_head(
     want_logits: bool,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
     let last_off = (m - 1) * hidden * 2;
-    rmsnorm_f16(
+    rmsnorm_f16_typed(
         catalog,
         list,
-        d_residual.offset_bytes(last_off).addr,
-        final_norm.addr,
-        d_norm.addr,
+        ws_arena,
+        weight_arena,
+        d_residual.offset_bytes(last_off),
+        final_norm,
+        d_norm,
         1,
         hidden as i32,
         eps,
@@ -574,6 +615,8 @@ pub(crate) fn finalize_last_token_lm_head(
 pub(crate) fn finalize_verify_topk64(
     catalog: &KernelCatalog,
     list: &mut ImmediateList,
+    ws_arena: &mut DeviceArena,
+    weight_arena: &DeviceArena,
     d_residual: DevSlice,
     final_norm: DevSlice,
     d_norm: DevSlice,
@@ -584,12 +627,14 @@ pub(crate) fn finalize_verify_topk64(
     out_vals: &mut [f32],
     out_ids: &mut [i32],
 ) -> Result<(), EngineError> {
-    rmsnorm_f16(
+    rmsnorm_f16_typed(
         catalog,
         list,
-        d_residual.addr,
-        final_norm.addr,
-        d_norm.addr,
+        ws_arena,
+        weight_arena,
+        d_residual,
+        final_norm,
+        d_norm,
         m as i32,
         hidden as i32,
         eps,
@@ -663,4 +708,73 @@ pub(crate) fn load_dflash2_for_target(
         ));
     }
     Ok(dflash2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xedeek_l0::RecordingComputeSink;
+
+    #[test]
+    fn rmsnorm_f16_typed_enforces_arena_id_and_disjoint_workspace_borrows() {
+        let cat = KernelCatalog::mock_all();
+        let mut sink = RecordingComputeSink::strict();
+
+        let mut ws = DeviceArena::new();
+        let x_alloc = ws.reserve(2 * 256 * 2).unwrap();
+        let out_alloc = ws.reserve(2 * 256 * 2).unwrap();
+        ws.materialize_synthetic(0x1000_0000).unwrap();
+        sink.register_range("ws", 0x1000_0000, ws.total_reserved_bytes() as u64)
+            .unwrap();
+
+        let mut weights = DeviceArena::new();
+        let w_alloc = weights.reserve(256 * 4).unwrap();
+        weights.materialize_synthetic(0x2000_0000).unwrap();
+        sink.register_range("w", 0x2000_0000, weights.total_reserved_bytes() as u64)
+            .unwrap();
+
+        let x = DevSlice::from_alloc(&ws, x_alloc).unwrap();
+        let out = DevSlice::from_alloc(&ws, out_alloc).unwrap();
+        let w = DevSlice::from_alloc(&weights, w_alloc).unwrap();
+        assert_eq!(x.arena_id, Some(ws.arena_id()));
+        assert_eq!(w.arena_id, Some(weights.arena_id()));
+
+        // Valid disjoint workspace + weight arena launch succeeds.
+        rmsnorm_f16_typed(&cat, &mut sink, &mut ws, &weights, x, w, out, 2, 256, 1e-6).unwrap();
+        assert_eq!(sink.launch_count(), 1);
+
+        // Aliased x == out inside ws_arena is rejected by ArenaAccess.
+        assert!(
+            rmsnorm_f16_typed(&cat, &mut sink, &mut ws, &weights, x, w, x, 2, 256, 1e-6).is_err()
+        );
+
+        // Cross-arena handle (weight slice passed as workspace x) is rejected via ArenaId.
+        assert!(
+            rmsnorm_f16_typed(&cat, &mut sink, &mut ws, &weights, w, w, out, 2, 256, 1e-6).is_err()
+        );
+
+        // Null DevSlice (no ArenaId) is rejected.
+        assert!(rmsnorm_f16_typed(
+            &cat,
+            &mut sink,
+            &mut ws,
+            &weights,
+            DevSlice::null(),
+            w,
+            out,
+            2,
+            256,
+            1e-6
+        )
+        .is_err());
+
+        // Stale DevSlice after ws.reset() is rejected via rotated ArenaId.
+        ws.reset();
+        let _ = ws.reserve(2 * 256 * 2).unwrap();
+        ws.materialize_synthetic(0x3000_0000).unwrap();
+        assert!(
+            rmsnorm_f16_typed(&cat, &mut sink, &mut ws, &weights, x, w, out, 2, 256, 1e-6).is_err()
+        );
+        assert_eq!(sink.launch_count(), 1);
+    }
 }

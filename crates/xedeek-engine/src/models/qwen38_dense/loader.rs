@@ -252,11 +252,7 @@ pub struct Qwen38DenseTarget {
     pub(crate) max_ctx: usize,
     pub(crate) prefill_chunk_m: usize,
     pub(crate) num_gdn_layers: usize,
-    #[expect(
-        dead_code,
-        reason = "owns device weight arena slabs referenced via DevSlice"
-    )]
-    weight_arena: DeviceArena,
+    pub(crate) weight_arena: DeviceArena,
     pub(crate) ws_arena: DeviceArena,
     pub(crate) final_norm: DevSlice,
     pub(crate) lm_head: LmHeadDevice,

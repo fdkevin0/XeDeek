@@ -172,7 +172,7 @@ pub(crate) fn upload_initial_hot_experts(
     weight_arena: &mut DeviceArena,
     list: &mut ImmediateList,
     ring: &mut UploadStagingRing,
-    hot: HotExpertSlices,
+    hot: &HotExpertSlices,
     hot_eids: &[u32],
     gu_bank: &PackedExpertBank,
     dn_bank: &PackedExpertBank,
@@ -473,7 +473,7 @@ impl HybridMoeExec {
         &mut self,
         moe_idx: usize,
         m: usize,
-        hot: HotExpertSlices,
+        hot: &HotExpertSlices,
         sc: &MoeDeviceScratch,
         weight_arena: &mut DeviceArena,
         ws_arena: &mut DeviceArena,
@@ -535,7 +535,7 @@ impl HybridMoeExec {
     fn exec_routed_m1(
         &mut self,
         moe_idx: usize,
-        hot: HotExpertSlices,
+        hot: &HotExpertSlices,
         sc: &MoeDeviceScratch,
         weight_arena: &mut DeviceArena,
         ws_arena: &mut DeviceArena,
@@ -653,7 +653,7 @@ impl HybridMoeExec {
         &mut self,
         moe_idx: usize,
         m: usize,
-        hot: HotExpertSlices,
+        hot: &HotExpertSlices,
         sc: &MoeDeviceScratch,
         ws_arena: &mut DeviceArena,
         runtime: &mut L0Runtime,
@@ -749,7 +749,7 @@ impl HybridMoeExec {
         &mut self,
         moe_idx: usize,
         m: usize,
-        hot: HotExpertSlices,
+        hot: &HotExpertSlices,
         sc: &MoeDeviceScratch,
         ws_arena: &mut DeviceArena,
         runtime: &mut L0Runtime,
@@ -866,7 +866,7 @@ impl HybridMoeExec {
             for i in 0..self.planned_swaps.len() {
                 let dec = self.planned_swaps[i];
                 let hot = hot_for_layer(dec.layer_idx as usize);
-                self.submit_promotion(dec, hot, weight_arena, runtime, false)?;
+                self.submit_promotion(dec, &hot, weight_arena, runtime, false)?;
             }
         }
         Ok(())
@@ -971,7 +971,7 @@ impl HybridMoeExec {
     fn submit_promotion(
         &mut self,
         dec: SwapDecision,
-        hot: HotExpertSlices,
+        hot: &HotExpertSlices,
         weight_arena: &mut DeviceArena,
         runtime: &mut L0Runtime,
         wait_hot_moe: bool,
@@ -1055,7 +1055,7 @@ impl HybridMoeExec {
         &self,
         catalog: &KernelCatalog,
         list: &mut ImmediateList,
-        hot: HotExpertSlices,
+        hot: &HotExpertSlices,
         d_x: u64,
         d_res: u64,
         d_moe_mid: u64,
@@ -1127,7 +1127,7 @@ impl HybridMoeExec {
         &self,
         runtime: &mut L0Runtime,
         catalog: &KernelCatalog,
-        hot: HotExpertSlices,
+        hot: &HotExpertSlices,
         sc: &MoeDeviceScratch,
         moe_idx: usize,
         m: usize,
@@ -1178,7 +1178,7 @@ impl HybridMoeExec {
         &self,
         catalog: &KernelCatalog,
         list: &mut ImmediateList,
-        hot: HotExpertSlices,
+        hot: &HotExpertSlices,
         sc: &MoeDeviceScratch,
         meta: GroupedHotMeta,
         d_x: u64,

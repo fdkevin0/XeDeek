@@ -6,7 +6,7 @@ use crate::flash_next::prep::budget::PREFILL_CHUNK_M;
 use crate::hybrid_moe::loader::HybridMoeState;
 use crate::kernels::{moe_router_512_topk_prefill, moe_router_512_topk_with_hot_pack};
 use crate::models::causal::{
-    commit_paged_verify, dispatch_paged_gqa_128_block, rmsnorm_f16, run_paged_batch_decode,
+    commit_paged_verify, dispatch_paged_gqa_128_block, rmsnorm_f16_typed, run_paged_batch_decode,
     run_paged_chunk_slot, run_paged_verify_batch, run_prefill_chunks, Gqa128Layer, Gqa128Scratch,
     PagedAttnSlots, PagedForwardTarget, PagedIo,
 };
@@ -22,6 +22,7 @@ impl PagedForwardTarget for HybridMoeState {
             kv: &mut self.kv,
             embed_tokens_f16: &self.embed_tokens_f16,
             h_embed_stage: &mut self.ws.h_embed_stage,
+            weight_arena: &self.weight_arena,
             ws_arena: &mut self.ws.arena,
             d_residual: self.ws.d_residual,
             final_norm: self.d_final_norm,
@@ -251,6 +252,7 @@ fn run_layers(
             }
             dispatch_paged_gqa_128_block(
                 &target.catalog,
+                &target.weight_arena,
                 &mut target.ws.arena,
                 list,
                 &target.kv,
@@ -263,16 +265,18 @@ fn run_layers(
                     k_norm: lw.k_norm.opt_addr(),
                     o_proj: &lw.o_proj,
                 },
-                gqa_ws,
+                &gqa_ws,
                 m,
                 attn_slots,
             )?;
-            rmsnorm_f16(
+            rmsnorm_f16_typed(
                 &target.catalog,
                 list,
-                target.ws.d_residual.addr,
-                lw.mlp_norm.addr,
-                target.ws.d_norm.addr,
+                &mut target.ws.arena,
+                &target.weight_arena,
+                target.ws.d_residual,
+                lw.mlp_norm,
+                target.ws.d_norm,
                 m_i32,
                 hidden,
                 eps,
@@ -292,7 +296,7 @@ fn run_layers(
         target.moe_exec.exec_routed(
             l,
             m,
-            lw.hot,
+            &lw.hot,
             &target.ws.moe,
             &mut target.weight_arena,
             &mut target.ws.arena,

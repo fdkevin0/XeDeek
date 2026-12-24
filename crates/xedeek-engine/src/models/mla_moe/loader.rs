@@ -1035,7 +1035,7 @@ fn load_mla_ffn_pass(
                     arena,
                     list,
                     ring,
-                    hot,
+                    &hot,
                     &uctx.init_order[..uctx.hot_cap],
                     &gu_bank,
                     &dn_bank,

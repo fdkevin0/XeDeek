@@ -276,7 +276,7 @@ fn load_layer_experts(
     if indirect {
         let row = &mut st.slots[l * num_e..];
         let hot = hot_experts;
-        let (cold, planes) = super::experts::map_cold_slots(u.ctx, &cold, row, hot, u.lens, lcap)?;
+        let (cold, planes) = super::experts::map_cold_slots(u.ctx, &cold, row, &hot, u.lens, lcap)?;
         let table = p.upload_alloc(addr_table, cast_slice(&planes))?;
         [
             hot_experts.gu_qw,

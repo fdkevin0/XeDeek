@@ -19,7 +19,7 @@ use crate::causal_target::{
 };
 use crate::flash_next::verify::mtp_k::{DraftStepDecision, MtpDraftSession};
 use crate::lm_head::LM_VERIFY_TOPK;
-use crate::models::causal::rmsnorm_f16;
+use crate::models::causal::{rmsnorm_f16, rmsnorm_f16_typed};
 use crate::models::loader::stage_embed_to_dev;
 use crate::policy::PromptLookupIndex;
 use crate::spec_driver::{
@@ -269,36 +269,47 @@ impl NemoChonkTarget {
         let dim = self.cfg.hidden_size as i32;
         let eps = self.cfg.rms_norm_eps;
         let m_i32 = m as i32;
+        let elems = m * (self.cfg.hidden_size as usize);
         {
             let list = self.runtime.compute()?;
-            rmsnorm_f16(
+            rmsnorm_f16_typed(
                 &self.catalog,
                 list,
-                self.ws.d_mtp_x.addr,
-                h.attn_norm.addr,
-                self.ws.d_attn_in.addr,
+                &mut self.ws_arena,
+                &self.weight_arena,
+                self.ws.d_mtp_x,
+                h.attn_norm,
+                self.ws.d_attn_in,
                 m_i32,
                 dim,
                 eps,
             )?;
             let params = DsaMixerParams::from_config(&self.cfg, m_i32, pos_start as i32);
             run_dsa_mixer(&self.catalog, list, &h.dsa, &self.ws, &params)?;
-            MiscKernels::new(&self.catalog).residual_add_f16(
-                list,
-                self.ws.d_mtp_x.addr,
-                self.ws.d_mixer_out.addr,
-                self.ws.d_mtp_res.addr,
-                m_i32,
-                dim,
-                None,
-                &[],
-            )?;
-            rmsnorm_f16(
+            {
+                let mut scope = self.ws_arena.disjoint_scope();
+                let a = self.ws.d_mtp_x.borrow_ref::<u16>(&mut scope, elems)?;
+                let b = self.ws.d_mixer_out.borrow_ref::<u16>(&mut scope, elems)?;
+                let out = self.ws.d_mtp_res.borrow_mut::<u16>(&mut scope, elems)?;
+                MiscKernels::new(&self.catalog).residual_add_f16_typed(
+                    list,
+                    a,
+                    b,
+                    out,
+                    m_i32,
+                    dim,
+                    None,
+                    &[],
+                )?;
+            }
+            rmsnorm_f16_typed(
                 &self.catalog,
                 list,
-                self.ws.d_mtp_res.addr,
-                h.ffn_norm.addr,
-                self.ws.d_ffn_in.addr,
+                &mut self.ws_arena,
+                &self.weight_arena,
+                self.ws.d_mtp_res,
+                h.ffn_norm,
+                self.ws.d_ffn_in,
                 m_i32,
                 dim,
                 eps,
@@ -317,28 +328,21 @@ impl NemoChonkTarget {
     ) -> Result<i32, EngineError> {
         let dim = self.cfg.hidden_size as usize;
         let m_i32 = m as i32;
+        let elems = m * dim;
         let list = self.runtime.compute()?;
         let misc = MiscKernels::new(&self.catalog);
-        misc.residual_add_f16(
-            list,
-            self.ws.d_mtp_res.addr,
-            self.ws.d_routed_out.addr,
-            self.ws.d_mtp_res.addr,
-            m_i32,
-            dim as i32,
-            None,
-            &[],
-        )?;
-        misc.residual_add_f16(
-            list,
-            self.ws.d_mtp_res.addr,
-            self.ws.d_shared_out.addr,
-            self.ws.d_mtp_res.addr,
-            m_i32,
-            dim as i32,
-            None,
-            &[],
-        )?;
+        {
+            let mut scope = self.ws_arena.disjoint_scope();
+            let acc = self.ws.d_mtp_res.borrow_mut::<u16>(&mut scope, elems)?;
+            let routed = self.ws.d_routed_out.borrow_ref::<u16>(&mut scope, elems)?;
+            misc.residual_add_f16_inplace_typed(list, acc, routed, m_i32, dim as i32, None, &[])?;
+        }
+        {
+            let mut scope = self.ws_arena.disjoint_scope();
+            let acc = self.ws.d_mtp_res.borrow_mut::<u16>(&mut scope, elems)?;
+            let shared = self.ws.d_shared_out.borrow_ref::<u16>(&mut scope, elems)?;
+            misc.residual_add_f16_inplace_typed(list, acc, shared, m_i32, dim as i32, None, &[])?;
+        }
         rmsnorm_f16(
             &self.catalog,
             list,

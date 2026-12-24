@@ -375,3 +375,158 @@ fn synthetic_views_propagate_synthetic_flag_into_launch_args() {
     let args_none = xedeek_l0::LaunchArgs::new().opt_buf_ref::<f32>(None);
     assert!(!args_none.has_synthetic());
 }
+
+#[test]
+fn disjoint_scope_allows_non_overlapping_and_shared_reads_and_rejects_mutable_overlap() {
+    let mut arena = DeviceArena::with_max_slab_bytes(8192).unwrap();
+    let s0 = arena.reserve_typed::<u16>(128).unwrap(); // [0..256)
+    let s1 = arena.reserve_typed::<u16>(128).unwrap(); // [256..512)
+    let s2 = arena.reserve_typed::<f32>(64).unwrap(); // [512..768)
+    let mut extra = Vec::new();
+    for _ in 0..18 {
+        extra.push(arena.reserve_typed::<u16>(128).unwrap());
+    }
+    arena.materialize_synthetic(0x9000_0000).unwrap();
+
+    // Disjoint read + read + write succeeds; overlapping read + read also succeeds.
+    {
+        let mut scope = arena.disjoint_scope();
+        let r0a = scope.ref_slice(s0).unwrap();
+        let r0b = scope.ref_slice(s0).unwrap();
+        let w1 = scope.mut_slice(s1).unwrap();
+        let w2 = scope.mut_slice(s2).unwrap();
+        assert_eq!(r0a.device_addr(), r0b.device_addr());
+        assert_ne!(r0a.device_addr(), w1.device_addr());
+        assert_ne!(w1.device_addr(), w2.device_addr());
+
+        // Mutable borrow overlapping an existing shared borrow is rejected.
+        assert!(matches!(
+            scope.mut_slice(s0),
+            Err(L0Error::InvalidArgument(_))
+        ));
+        // Shared borrow overlapping an existing mutable borrow is rejected.
+        assert!(matches!(
+            scope.ref_slice(s1),
+            Err(L0Error::InvalidArgument(_))
+        ));
+        // Second mutable borrow overlapping an existing mutable borrow is rejected.
+        assert!(matches!(
+            scope.mut_slice(s1),
+            Err(L0Error::InvalidArgument(_))
+        ));
+        // Partial byte-range overlap inside the same allocation is rejected.
+        assert!(matches!(
+            scope.ref_alloc::<u16>(s1.alloc(), 128, 32),
+            Err(L0Error::InvalidArgument(_))
+        ));
+    }
+
+    // Overflow past the 16-entry inline span table still tracks overlaps accurately.
+    {
+        let mut scope = arena.disjoint_scope();
+        for &sl in &extra {
+            let _ = scope.mut_slice(sl).unwrap();
+        }
+        assert!(matches!(
+            scope.ref_slice(extra[0]),
+            Err(L0Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            scope.mut_slice(extra[17]),
+            Err(L0Error::InvalidArgument(_))
+        ));
+    }
+
+    // Wrong ArenaId / post-reset stale handles are rejected by disjoint_scope.
+    let mut other = DeviceArena::new();
+    let other_s = other.reserve_typed::<u16>(64).unwrap();
+    other.materialize_synthetic(0xA000_0000).unwrap();
+    {
+        let mut scope = arena.disjoint_scope();
+        assert!(matches!(
+            scope.ref_slice(other_s),
+            Err(L0Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            scope.mut_alloc_checked::<u16>(other.arena_id(), s0.alloc(), 0, 64),
+            Err(L0Error::InvalidArgument(_))
+        ));
+    }
+
+    let stale_id = arena.arena_id();
+    arena.reset();
+    let fresh = arena.reserve_typed::<u16>(64).unwrap();
+    arena.materialize_synthetic(0xB000_0000).unwrap();
+    let mut scope = arena.disjoint_scope();
+    assert!(matches!(
+        scope.ref_slice(s0),
+        Err(L0Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        scope.ref_alloc_checked::<u16>(stale_id, fresh.alloc(), 0, 64),
+        Err(L0Error::InvalidArgument(_))
+    ));
+    assert!(scope.mut_slice(fresh).is_ok());
+}
+
+#[test]
+fn typed_inplace_ops_dispatch_disjoint_arena_views_on_recording_sink() {
+    let cat = xedeek_l0::KernelCatalog::mock_all();
+    let mut sink = xedeek_l0::RecordingComputeSink::strict();
+
+    let mut ws = DeviceArena::new();
+    let x_sl = ws.reserve_typed::<u16>(512).unwrap();
+    let y_sl = ws.reserve_typed::<u16>(512).unwrap();
+    let add_sl = ws.reserve_typed::<u16>(512).unwrap();
+    ws.materialize_synthetic(0xC000_0000).unwrap();
+    sink.register_range("ws", 0xC000_0000, ws.total_reserved_bytes() as u64)
+        .unwrap();
+
+    let mut weights = DeviceArena::new();
+    let qw_sl = weights.reserve_typed::<u32>(256 * 32).unwrap();
+    let sc_sl = weights.reserve_typed::<u16>(256 * 2).unwrap();
+    weights.materialize_synthetic(0xD000_0000).unwrap();
+    sink.register_range(
+        "weights",
+        0xD000_0000,
+        weights.total_reserved_bytes() as u64,
+    )
+    .unwrap();
+
+    // Out-of-place and in-place W4A16 linear from single ws arena via disjoint_scope.
+    {
+        let mut scope = ws.disjoint_scope();
+        let x = scope.ref_slice(x_sl).unwrap();
+        let y = scope.mut_slice(y_sl).unwrap();
+        let qw = weights.resolve_ref(qw_sl).unwrap();
+        let sc = weights.resolve_ref(sc_sl).unwrap();
+        xedeek_l0::W4a16Kernels::new(&cat)
+            .w4a16_linear_typed(
+                &mut sink,
+                xedeek_l0::TypedW4a16LinearArgs {
+                    x,
+                    qweight: qw,
+                    scales: sc,
+                    y,
+                    m: 2,
+                    n: 256,
+                    k: 256,
+                    residual: xedeek_l0::TypedResidual::InPlace,
+                },
+                None,
+                &[],
+            )
+            .unwrap();
+    }
+
+    // In-place residual add (`y += add`) from single ws arena via disjoint_scope.
+    {
+        let mut scope = ws.disjoint_scope();
+        let acc = scope.mut_slice(y_sl).unwrap();
+        let addend = scope.ref_slice(add_sl).unwrap();
+        xedeek_l0::MiscKernels::new(&cat)
+            .residual_add_f16_inplace_typed(&mut sink, acc, addend, 2, 256, None, &[])
+            .unwrap();
+    }
+    assert_eq!(sink.launch_count(), 2);
+}

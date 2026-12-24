@@ -35,6 +35,7 @@ impl PagedForwardTarget for DenseLoaded {
             kv: &mut self.kv,
             embed_tokens_f16: &self.embed_tokens_f16,
             h_embed_stage: &mut self.ws.h_embed_stage,
+            weight_arena: &self.weight_arena,
             ws_arena: &mut self.ws_arena,
             d_residual: self.ws.d_residual,
             final_norm: self.final_norm,
@@ -217,6 +218,7 @@ impl DenseLoaded {
             }
             dispatch_paged_gqa_128_block(
                 &self.catalog,
+                &self.weight_arena,
                 &mut self.ws_arena,
                 list,
                 &self.kv,
@@ -229,7 +231,7 @@ impl DenseLoaded {
                     k_norm: lw.k_norm.opt_addr(),
                     o_proj: &lw.o_proj,
                 },
-                gqa_ws,
+                &gqa_ws,
                 m,
                 attn_slots,
             )?;

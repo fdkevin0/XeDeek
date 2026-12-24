@@ -283,10 +283,16 @@ impl LmHeadDevice {
             && self.vocab >= 64;
         if let Some(f16_addr) = self.dispatch_logits(catalog, list, norm_hidden_dev, 1)? {
             if gpu_fast_ok && self.vocab.is_multiple_of(64) {
-                xedeek_l0::MiscKernels::new(catalog).gpu_argmax_f16_single(
+                let logits_buf = self
+                    .d_logits_f16
+                    .as_ref()
+                    .expect("f16 logits buffer allocated when dispatch_logits returns Some")
+                    .typed_subslice_ref::<u16>(0, self.vocab)?;
+                let out_tok_buf = self.d_out_token.as_typed_mut::<i32>()?;
+                xedeek_l0::MiscKernels::new(catalog).gpu_argmax_f16_single_typed(
                     list,
-                    f16_addr,
-                    self.d_out_token.device_addr(),
+                    logits_buf,
+                    out_tok_buf,
                     None,
                     1,
                     v_i32,

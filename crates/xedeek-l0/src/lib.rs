@@ -165,7 +165,9 @@ pub use pack::pod_abi::{
     RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
     DEVICE_HOT_BATCH_META_BYTES,
 };
-pub use typed_buf::{ArenaId, DevBufMut, DevBufRef, SyntheticDeviceRegion, TypedArenaSlice};
+pub use typed_buf::{
+    ArenaAccess, ArenaId, DevBufMut, DevBufRef, SyntheticDeviceRegion, TypedArenaSlice,
+};
 pub use unit::{
     pack_filename_for_arch, resolve_kernels_path, resolve_kernels_path_for_arch, KernelUnit,
     BMG_G21_PACK_FILENAME, DEFAULT_PACK_FILENAME,
@@ -173,7 +175,7 @@ pub use unit::{
 pub use w4a16_g32_asym_ops::W4a16G32AsymKernels;
 pub use w4a16_ops::{
     F16Epilogue, F16LinearArgs, PlanarSplit3, Q8GateUpSiluArgs, Q8LinearArgs, TypedQ8LinearArgs,
-    TypedW4a16LinearArgs, W4a16HcInjectArgs, W4a16Kernels, W4a16LinearSplitArgs,
+    TypedResidual, TypedW4a16LinearArgs, W4a16HcInjectArgs, W4a16Kernels, W4a16LinearSplitArgs,
 };
 pub use zebin::{
     parse_ze_info, parse_ze_info_from_zebin, parse_zebin_blob, ZeArgKind, ZeArgSchema,

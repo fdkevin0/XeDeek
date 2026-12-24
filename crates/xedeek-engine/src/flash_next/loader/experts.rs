@@ -39,7 +39,7 @@ pub(super) fn map_cold_slots(
     ctx: &L0Context,
     src: &HostLayerColdExperts,
     row: &mut [i16],
-    hot: HotExpertSlices,
+    hot: &HotExpertSlices,
     lens: ExpertByteLens,
     hot_slots: usize,
 ) -> Result<(PinnedHostBuffer, Vec<u64>), EngineError> {
@@ -192,7 +192,7 @@ pub(crate) fn execute_expert_swap(
     };
     stage_and_copy_expert_swap(
         &swap,
-        hot,
+        &hot,
         payload,
         &mut ExpertSwapBuffers {
             weight_arena: &mut model.weight_arena,
