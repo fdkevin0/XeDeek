@@ -428,6 +428,7 @@ mod tests {
     use crate::flash_next::sparse_qsa::sparse_budget_for;
     use crate::{
         forward_single_token, load_flash_next_model, prefill_tokens, FlashNextLoadOptions,
+        SingleTokenDecodeOpts,
     };
     use std::path::PathBuf;
 
@@ -452,10 +453,24 @@ mod tests {
         ws.ensure_allocated(&mut model, &[])?;
         let prompt = [100, 101, 102, 103, 104, 105, 106, 107].repeat(pos.div_ceil(8));
         let (tok, _) = prefill_tokens(&mut model, &prompt[..pos], 0, true, false)?;
-        let (next, first) = forward_single_token(&mut model, tok, pos, true, true, false, false)?;
-        let (last, second) =
-            forward_single_token(&mut model, next, pos + 1, true, true, false, false)?;
-        let (_, third) = forward_single_token(&mut model, last, pos + 2, true, true, false, false)?;
+        let (next, first) = forward_single_token(
+            &mut model,
+            tok,
+            pos,
+            SingleTokenDecodeOpts::decode_no_eplb(true),
+        )?;
+        let (last, second) = forward_single_token(
+            &mut model,
+            next,
+            pos + 1,
+            SingleTokenDecodeOpts::decode_no_eplb(true),
+        )?;
+        let (_, third) = forward_single_token(
+            &mut model,
+            last,
+            pos + 2,
+            SingleTokenDecodeOpts::decode_no_eplb(true),
+        )?;
 
         crate::reset_states(&mut model)?;
         prefill_tokens(&mut model, &prompt[..pos], 0, false, false)?;
@@ -479,8 +494,12 @@ mod tests {
         commit_verify(&mut model, &mut ws, 2)?;
         assert_eq!(model.kv_alloc.allocated_tokens(), pos + 2);
         assert_eq!(model.tok_hist, [tok, next]);
-        let (_, replay) =
-            forward_single_token(&mut model, last, pos + 2, true, true, false, false)?;
+        let (_, replay) = forward_single_token(
+            &mut model,
+            last,
+            pos + 2,
+            SingleTokenDecodeOpts::decode_no_eplb(true),
+        )?;
         let (third, replay) = (third.unwrap(), replay.unwrap());
         assert_eq!(third.len(), replay.len());
         assert_eq!(
@@ -518,9 +537,18 @@ mod tests {
         commit_verify(&mut model, &mut ws, 0)?;
         assert!(!model.host_sparse_kv.as_ref().unwrap().migrated);
         assert_eq!(model.kv_alloc.allocated_tokens(), pos);
-        let (next, first) = forward_single_token(&mut model, tok, pos, true, true, false, false)?;
-        let (last, second) =
-            forward_single_token(&mut model, 42, pos + 1, true, true, false, false)?;
+        let (next, first) = forward_single_token(
+            &mut model,
+            tok,
+            pos,
+            SingleTokenDecodeOpts::decode_no_eplb(true),
+        )?;
+        let (last, second) = forward_single_token(
+            &mut model,
+            42,
+            pos + 1,
+            SingleTokenDecodeOpts::decode_no_eplb(true),
+        )?;
         assert_eq!(ids[0], next);
         assert_eq!(vals[0].to_bits(), first.unwrap()[next as usize].to_bits());
         assert_eq!(ids[GPU_VERIFY_TOPK], last);
@@ -553,7 +581,12 @@ mod tests {
         assert_eq!(model.tok_hist, history);
         assert_eq!(model.kv_alloc.allocated_tokens(), pos);
 
-        let (next, logits) = forward_single_token(&mut model, tok, pos, true, true, false, false)?;
+        let (next, logits) = forward_single_token(
+            &mut model,
+            tok,
+            pos,
+            SingleTokenDecodeOpts::decode_no_eplb(true),
+        )?;
         assert_eq!(ids[0], next);
         assert_eq!(vals[0].to_bits(), logits.unwrap()[next as usize].to_bits());
 
@@ -634,7 +667,12 @@ mod tests {
             model.residency.stats(0)?.total_routed - routed,
             5 * u64::from(model.config.num_experts_per_tok)
         );
-        let (_, wide) = forward_single_token(&mut model, 42, pos + 5, true, true, false, false)?;
+        let (_, wide) = forward_single_token(
+            &mut model,
+            42,
+            pos + 5,
+            SingleTokenDecodeOpts::decode_no_eplb(true),
+        )?;
 
         crate::reset_states(&mut model)?;
         prefill_tokens(&mut model, &prompt, 0, false, false)?;
@@ -676,7 +714,12 @@ mod tests {
         assert_eq!(ids, expected_ids);
         assert_eq!(vals.map(f32::to_bits), expected.map(f32::to_bits));
         commit_verify(&mut model, &mut ws, 1)?;
-        let (_, split) = forward_single_token(&mut model, 42, pos + 5, true, true, false, false)?;
+        let (_, split) = forward_single_token(
+            &mut model,
+            42,
+            pos + 5,
+            SingleTokenDecodeOpts::decode_no_eplb(true),
+        )?;
         let (wide, split) = (wide.unwrap(), split.unwrap());
         assert_eq!(wide.len(), split.len());
         assert_eq!(

@@ -24,7 +24,7 @@ use crate::models::loader::stage_embed_to_dev;
 use crate::policy::PromptLookupIndex;
 use crate::spec_driver::{
     copy_recent_window, initial_recent, ms_since, new_sampler, run_spec_loop, CommitAccounting,
-    DraftRoundCtx, DraftedBurst, SpecIndexes, SpecLoopState, SpecRoundSummary, SpecSession,
+    DraftRoundCtx, DraftedBurst, RoundReport, SpecIndexes, SpecLoopState, SpecSession,
     VerifyCommit,
 };
 use crate::EngineError;
@@ -979,7 +979,7 @@ impl NemoChonkTarget {
     fn mtp_on_spec_round_complete(
         &mut self,
         st: &NemoChonkMtpState,
-        summary: &SpecRoundSummary,
+        summary: &RoundReport,
         stats: &mut SpeculativeStats,
     ) {
         stats.total_draft_proposed += summary.k;
@@ -1070,7 +1070,7 @@ impl SpecSession for (&mut NemoChonkTarget, NemoChonkMtpState) {
         })
     }
 
-    fn on_spec_round_complete(&mut self, summary: &SpecRoundSummary, stats: &mut SpeculativeStats) {
+    fn on_spec_round_complete(&mut self, summary: &RoundReport, stats: &mut SpeculativeStats) {
         self.0.mtp_on_spec_round_complete(&self.1, summary, stats);
     }
 

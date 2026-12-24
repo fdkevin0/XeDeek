@@ -259,7 +259,7 @@ impl<'a> SpecIndexes<'a> {
 
 /// Confidence-truncates / stochastically re-samples a DFlash2 block draft already written
 /// to `batch[1..=k]`, then chain-extends it. Returns the final burst length.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "per-round scratch buffers are owned by the runner loops"
 )]
@@ -335,7 +335,7 @@ pub(crate) fn record_draft_round_stats(
 
 /// Greedy or Leviathan verification of `batch[1..=k]` against Target top-k rows
 /// (`vvals`/`vids`), emitting accepted tokens plus the correction/bonus token.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "per-round scratch buffers are owned by the runner loops"
 )]
@@ -400,6 +400,9 @@ pub(crate) fn verify_round(
 }
 
 /// One verified round as seen by the policy.
+/// Completed speculative round report passed to [`RoundPolicy::observe`] and
+/// [`SpecSession::on_spec_round_complete`].
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct RoundReport {
     pub used_lookup: bool,
     pub planned_k: usize,
@@ -697,18 +700,6 @@ pub(crate) enum CommitAccounting {
     Split { draft_ms: f64, verify_ms: f64 },
 }
 
-/// Completed speculative round summary passed to [`SpecSession::on_spec_round_complete`].
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SpecRoundSummary {
-    pub(crate) used_lookup: bool,
-    pub(crate) planned_k: usize,
-    pub(crate) k: usize,
-    pub(crate) accepted: usize,
-    pub(crate) all_accepted: bool,
-    pub(crate) draft_ms: f64,
-    pub(crate) verify_ms: f64,
-}
-
 /// Unified zero-overhead speculative decoding session combining a target verifier, drafter,
 /// commit/rollback hook, and round-policy observer.
 ///
@@ -758,12 +749,7 @@ pub(crate) trait SpecSession {
     ) -> Result<i32, EngineError>;
 
     /// Updates adaptive-K / controller state and session-specific counters after a verified round.
-    fn on_spec_round_complete(
-        &mut self,
-        _summary: &SpecRoundSummary,
-        _stats: &mut SpeculativeStats,
-    ) {
-    }
+    fn on_spec_round_complete(&mut self, _report: &RoundReport, _stats: &mut SpeculativeStats) {}
 
     /// Updates bypass counters and target-only hooks after a target-only `M=1` step.
     fn on_target_only_step(
@@ -935,9 +921,9 @@ impl<T: SpecTarget, D: SpecDrafter> SpecSession for SpecPair<T, D> {
         })
     }
 
-    fn on_spec_round_complete(&mut self, summary: &SpecRoundSummary, stats: &mut SpeculativeStats) {
-        record_draft_round_stats(stats, summary.used_lookup, summary.k, summary.accepted);
-        stats.k_choice_counts[summary.k.min(stats.k_choice_counts.len() - 1)] += 1;
+    fn on_spec_round_complete(&mut self, report: &RoundReport, stats: &mut SpeculativeStats) {
+        record_draft_round_stats(stats, report.used_lookup, report.k, report.accepted);
+        stats.k_choice_counts[report.k.min(stats.k_choice_counts.len() - 1)] += 1;
     }
 
     fn on_target_only_step(
@@ -1055,7 +1041,7 @@ where
     state.stats.verify_rounds += 1;
     state.stats.total_emitted += emitted;
 
-    let summary = SpecRoundSummary {
+    let report = RoundReport {
         used_lookup: burst.used_lookup,
         planned_k: burst.planned_k,
         k: burst.k,
@@ -1064,7 +1050,7 @@ where
         draft_ms: round_draft_ms,
         verify_ms: round_verify_ms,
     };
-    session.on_spec_round_complete(&summary, state.stats);
+    session.on_spec_round_complete(&report, state.stats);
     if let Some(gate) = roofline_gate {
         gate.observe_spec_round(round_draft_ms, round_verify_ms, emitted);
     }

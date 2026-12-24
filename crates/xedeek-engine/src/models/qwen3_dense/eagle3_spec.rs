@@ -22,7 +22,7 @@ use crate::qwen3_dense::loader::DenseLoaded;
 use crate::spec_driver::{
     copy_recent_window, initial_recent, new_sampler, run_spec_loop, sample_or_argmax,
     CommitAccounting, DraftRoundCtx, DraftedBurst, RoundPolicy, RoundReport, SpecIndexes,
-    SpecLoopState, SpecRoundSummary, SpecSession, VerifyCommit,
+    SpecLoopState, SpecSession, VerifyCommit,
 };
 use crate::EngineError;
 
@@ -319,20 +319,8 @@ impl SpecSession for (&mut DenseLoaded, Eagle3SpecState<'_>) {
         Ok(sample_or_argmax(sampler, nt, nl, recent))
     }
 
-    fn on_spec_round_complete(&mut self, summary: &SpecRoundSummary, stats: &mut SpeculativeStats) {
-        self.1.policy.observe(
-            &mut self.1.adaptive,
-            stats,
-            &RoundReport {
-                used_lookup: summary.used_lookup,
-                planned_k: summary.planned_k,
-                k: summary.k,
-                accepted: summary.accepted,
-                all_accepted: summary.all_accepted,
-                draft_ms: summary.draft_ms,
-                verify_ms: summary.verify_ms,
-            },
-        );
+    fn on_spec_round_complete(&mut self, report: &RoundReport, stats: &mut SpeculativeStats) {
+        self.1.policy.observe(&mut self.1.adaptive, stats, report);
     }
 
     fn on_target_only_step(

@@ -2,9 +2,9 @@
 
 ## Crates (`6/8` `#![forbid(unsafe_code)]`, zero `libsycl`/Python)
 
-- **Safe**: `xedeek-core` (configs/XDG/quant), `xedeek-runtime` (trait, `llguidance`, `/metrics`, `/dashboard`), `xedeek-hf` (Safetensors & GGUF v2/v3 repacker, `pull` `<repo>[:<quant>]`, embedded GGUF & multi-EOS/ChatML/Inkling/Harmony/GLM-4/DS-V3/Tekken tokenizers, 0-VRAM ViT), `xedeek-server` (Axum OpenAI/SSE, UDS daemon), `xedeek-engine` (single `xedeek-gpu` thread isolating `libze_intel_gpu` TLS, family runners, spec decode, L1–L2 VRAM+NVMe KV, `TinyLFU`), `xedeek-cli` (CLI/`tui`).
-- **Quarantined `unsafe`**: `xedeek-l0` (`libze_loader.so.1` FFI, `DeviceArena`, `ZebinPack`), `xedeek-cpu-moe` (AVX-512/AVX2 cold MoE, CCX `SpinPool`, `O_DIRECT`+`io_uring` `DirectIo`).
-- **AOT (`src/kernels/`)**: ESIMD TUs → SHA-256 `XZBP` packs (`128-GRF`, `0 B` spill on `acm-g10`/`bmg-g21`; B580 untested).
+- **Safe**: `xedeek-core` (configs/`ModelPlan`/XDG/quant), `xedeek-runtime` (trait, `llguidance`, `/metrics`, `/dashboard`), `xedeek-hf` (Safetensors & GGUF v2/v3 repacker, `pull` `<repo>[:<quant>]`, table-driven `config_parse`, embedded GGUF & multi-EOS/ChatML/Inkling/Harmony/GLM-4/DS-V3/Tekken tokenizers, 0-VRAM ViT), `xedeek-server` (Axum OpenAI/SSE, UDS daemon), `xedeek-engine` (single `xedeek-gpu` thread isolating `libze_intel_gpu` TLS, declarative `define_arena_workspace!` layouts, unified `spec_driver` + static `spec_roofline` cost gate, family runners + offline `CpuRefCausalTarget`, L1–L2 VRAM+NVMe KV, `TinyLFU`), `xedeek-cli` (CLI/`tui`).
+- **Quarantined `unsafe`**: `xedeek-l0` (`libze_loader.so.1` FFI, `DeviceArena`, typed `DevBufRef`/`DevBufMut` with `ArenaId` generation & synthetic-buffer guards, offline `RecordingComputeSink`, `ZebinPack`), `xedeek-cpu-moe` (AVX-512/AVX2 cold MoE, CCX `SpinPool`, `O_DIRECT`+`io_uring` `DirectBlockIo`/`DirectPleReader`).
+- **AOT (`src/kernels/`)**: Operator-modular ESIMD TUs + single-source `pod_abi.toml` (`#[repr(C)]` C++/Rust ABI codegen & offline layout checks) → SHA-256 `XZBP` packs (`128-GRF`, `0 B` spill on `acm-g10`/`bmg-g21`; B580 untested).
 
 ## Invariants
 

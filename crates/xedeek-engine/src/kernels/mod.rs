@@ -375,7 +375,7 @@ pub fn moe_gate_up_swiglu_grouped<S: ComputeSink + ?Sized>(
     sink.exec_1d(kernel, 16, (num_groups * wgs_per_group) as u32, &args)
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "internal grouped MoE down stage-1 dispatcher"
 )]
@@ -713,7 +713,7 @@ pub fn moe_router_stage1_with_shared_gu<S: ComputeSink + ?Sized>(
     )
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "shared MoE router stage-1 helper"
 )]
