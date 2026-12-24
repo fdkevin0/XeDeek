@@ -882,6 +882,15 @@ struct AllocatedRuntimeParts {
     staging: RuntimeStaging,
 }
 
+#[derive(Clone, Copy)]
+struct RuntimeAllocSpec<'a> {
+    spill_dir: &'a Path,
+    opts: &'a FlashNextLoadOptions,
+    indirect: bool,
+    nvfp4_gu: bool,
+    nvfp4_dn: bool,
+}
+
 fn alloc_kv_workspace_and_staging(
     ctx: &L0Context,
     list: &mut ImmediateList,
@@ -889,29 +898,45 @@ fn alloc_kv_workspace_and_staging(
     o: &OpenedFlashNext,
     plan: &ResidencyLoadPlan,
     weights: &UploadedWeights,
-    (spill_dir, opts, indirect, nvfp4): (&Path, &FlashNextLoadOptions, bool, (bool, bool)),
+    spec: RuntimeAllocSpec<'_>,
 ) -> Result<AllocatedRuntimeParts, EngineError> {
     let num_e = o.cfg.num_experts as usize;
-    let mut kv = alloc_kv_buffers(&o.cfg, plan.num_qsa, ctx, list, o.max_ctx, spill_dir, opts)?;
-    let prefill_plan = if indirect && o.max_batch_size == 1 && o.prefill_chunk_m == PREFILL_CHUNK_M
-    {
-        kv.batch_scratch = Some(BatchDecodeScratch::alloc(ctx, GPU_VERIFY_TOPK * 4)?);
-        PrefillPlan::PageTail
-    } else {
-        PrefillPlan::Chunked(o.prefill_chunk_m)
-    };
-    let pcie_miss_cap = if indirect || plan.layer_hot_caps.iter().all(|&c| (c as usize) >= num_e) {
-        0
-    } else {
-        opts.pcie_miss_cap
-    };
+    let mut kv = alloc_kv_buffers(
+        &o.cfg,
+        plan.num_qsa,
+        ctx,
+        list,
+        o.max_ctx,
+        spec.spill_dir,
+        spec.opts,
+    )?;
+    let prefill_plan =
+        if spec.indirect && o.max_batch_size == 1 && o.prefill_chunk_m == PREFILL_CHUNK_M {
+            kv.batch_scratch = Some(BatchDecodeScratch::alloc(ctx, GPU_VERIFY_TOPK * 4)?);
+            PrefillPlan::PageTail
+        } else {
+            PrefillPlan::Chunked(o.prefill_chunk_m)
+        };
+    let pcie_miss_cap =
+        if spec.indirect || plan.layer_hot_caps.iter().all(|&c| (c as usize) >= num_e) {
+            0
+        } else {
+            spec.opts.pcie_miss_cap
+        };
     let workspace = alloc_workspace(
         &o.cfg,
         ctx,
         list,
-        (o.max_ctx, plan.dhc_lr, plan.dhc_upk, pcie_miss_cap),
-        o.lens.as_bytes_array(),
-        (weights.need_qkv_planar, nvfp4.0, nvfp4.1),
+        alloc::WorkspaceAllocConfig {
+            max_ctx: o.max_ctx,
+            dhc_lowrank: plan.dhc_lr,
+            dhc_up_k: plan.dhc_upk,
+            pcie_miss_cap,
+            expert_bytes: o.lens.as_bytes_array(),
+            need_qkv_planar: weights.need_qkv_planar,
+            nvfp4_gu: spec.nvfp4_gu,
+            nvfp4_dn: spec.nvfp4_dn,
+        },
     )?;
     let staging = alloc_runtime_staging(
         ctx,
@@ -923,7 +948,7 @@ fn alloc_kv_workspace_and_staging(
             o.prefill_chunk_m,
             pcie_miss_cap,
             o.lens.total_bytes(),
-            opts.cpu_threads,
+            spec.opts.cpu_threads,
         ),
     )?;
     Ok(AllocatedRuntimeParts {
@@ -1005,7 +1030,13 @@ pub fn load_flash_next_model(
         &o,
         &plan,
         &weights,
-        (&spill_dir, opts, indirect, nvfp4),
+        RuntimeAllocSpec {
+            spill_dir: &spill_dir,
+            opts,
+            indirect,
+            nvfp4_gu: nvfp4.0,
+            nvfp4_dn: nvfp4.1,
+        },
     )?;
 
     Ok(assemble_loaded_model(LoadedModelInputs {

@@ -16,7 +16,7 @@ pub use crate::causal_target::{
     parse_adaptive_k_mode, AdaptiveKMode, SpecDecodeConfig, SpeculativeStats,
 };
 use crate::dflash2::DFlash2Runner;
-use crate::flash_next::decode::forward_single_token;
+use crate::flash_next::decode::{forward_single_token, SingleTokenDecodeOpts};
 use crate::flash_next::model_types::LoadedModel;
 use crate::flash_next::prefill::prefill_tokens;
 use crate::flash_next::prep::budget::PrefillPlan;
@@ -31,7 +31,7 @@ use crate::spec_driver::{
     clamp_spec_max_k, copy_recent_window, decode_target_only, finish_dflash2_draft, initial_recent,
     ms_since, new_sampler_from_params, prefill_tail_len, run_spec_loop, sample_or_argmax,
     CommitAccounting, DraftRoundCtx, DraftedBurst, RoundPolicy, RoundReport, SpecIndexes,
-    SpecLoopOutcome, SpecLoopState, SpecRoundSummary, SpecSession, VerifyCommit,
+    SpecLoopOutcome, SpecLoopState, SpecSession, VerifyCommit,
 };
 use crate::EngineError;
 
@@ -733,7 +733,12 @@ impl SpecSession for FlashNextSpecSession<'_> {
         // Drain any in-flight VerifyCopy EPLB promotion before M=1 decode touches slot tables or staging.
         self.vws.wait_pending_promo(self.model)?;
         let next = decode_target_only(sampler, recent, |want_logits| {
-            forward_single_token(self.model, cur_tok, pos, true, want_logits, true, false)
+            forward_single_token(
+                self.model,
+                cur_tok,
+                pos,
+                SingleTokenDecodeOpts::decode(want_logits),
+            )
         })?;
         if let SpeculativeBackend::Qwen4Mtp(mtp, _) = self.backend {
             // A target-only step discards the pending rows even when the draft KV filled.
@@ -745,40 +750,28 @@ impl SpecSession for FlashNextSpecSession<'_> {
         Ok(next)
     }
 
-    fn on_spec_round_complete(&mut self, summary: &SpecRoundSummary, stats: &mut SpeculativeStats) {
+    fn on_spec_round_complete(&mut self, report: &RoundReport, stats: &mut SpeculativeStats) {
         match self.backend {
             SpeculativeBackend::Qwen4Mtp(_, mtp_ctrl) => {
                 mtp_ctrl.observe_spec_round(
-                    &self.mtp.round_probs[..summary.k.min(MTP_MAX_DRAFT_K)],
-                    summary.accepted,
+                    &self.mtp.round_probs[..report.k.min(MTP_MAX_DRAFT_K)],
+                    report.accepted,
                     self.mtp.d1_ms,
                     self.mtp.d_self_ms,
                     self.mtp.d_self_steps,
-                    summary.verify_ms,
+                    report.verify_ms,
                     self.mtp.is_probe,
                 );
-                stats.k_choice_counts[summary.k.min(stats.k_choice_counts.len() - 1)] += 1;
-                stats.total_draft_proposed += summary.k;
-                stats.total_draft_accepted += summary.accepted;
+                stats.k_choice_counts[report.k.min(stats.k_choice_counts.len() - 1)] += 1;
+                stats.total_draft_proposed += report.k;
+                stats.total_draft_accepted += report.accepted;
             }
             SpeculativeBackend::DFlash2(_) => {
-                self.policy.observe(
-                    self.adaptive_ctrl,
-                    stats,
-                    &RoundReport {
-                        used_lookup: summary.used_lookup,
-                        planned_k: summary.planned_k,
-                        k: summary.k,
-                        accepted: summary.accepted,
-                        all_accepted: summary.all_accepted,
-                        draft_ms: summary.draft_ms,
-                        verify_ms: summary.verify_ms,
-                    },
-                );
+                self.policy.observe(self.adaptive_ctrl, stats, report);
             }
         }
         if self.track_metrics {
-            self.model.step_tracker.record_accept_len(summary.accepted);
+            self.model.step_tracker.record_accept_len(report.accepted);
         }
     }
 

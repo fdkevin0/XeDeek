@@ -51,47 +51,109 @@ pub struct DecodeSlotInput {
     pub pos: usize,
 }
 
+/// Output readout mode for [`forward_single_token`] (`M=1` decode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogitReadout {
+    /// Skip LM head and synchronize state updates only.
+    Skip,
+    /// Compute LM head and return argmax token ID only.
+    ArgmaxOnly,
+    /// Compute LM head and return both argmax token ID and full FP32 logits.
+    FullLogits,
+}
+
+impl LogitReadout {
+    /// Builds a [`LogitReadout`] from `(compute_logits, want_logits)`.
+    #[must_use]
+    pub const fn from_flags(compute_logits: bool, want_logits: bool) -> Self {
+        if !compute_logits {
+            Self::Skip
+        } else if want_logits {
+            Self::FullLogits
+        } else {
+            Self::ArgmaxOnly
+        }
+    }
+}
+
+/// Execution phase for [`forward_single_token`] (`M=1` forward).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleTokenPhase {
+    /// Autoregressive decode step (records LM-head timing in step tracker).
+    Decode,
+    /// Single-token prompt prefill step.
+    Prefill,
+}
+
+/// Typed options for [`forward_single_token`] (`M=1` forward).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SingleTokenDecodeOpts {
+    /// Whether to skip the LM head, return argmax only, or copy full FP32 logits.
+    pub readout: LogitReadout,
+    /// Whether this step belongs to prompt prefill or decode.
+    pub phase: SingleTokenPhase,
+    /// Whether asynchronous TinyLFU EPLB expert swaps are permitted during this step.
+    pub allow_eplb: bool,
+}
+
+impl SingleTokenDecodeOpts {
+    /// Standard decode step with EPLB enabled (`ArgmaxOnly` or `FullLogits`).
+    #[must_use]
+    pub const fn decode(want_logits: bool) -> Self {
+        Self {
+            readout: if want_logits {
+                LogitReadout::FullLogits
+            } else {
+                LogitReadout::ArgmaxOnly
+            },
+            phase: SingleTokenPhase::Decode,
+            allow_eplb: true,
+        }
+    }
+
+    /// Standard greedy decode step (`ArgmaxOnly`, EPLB enabled).
+    #[must_use]
+    pub const fn decode_greedy() -> Self {
+        Self::decode(false)
+    }
+
+    /// Decode step with EPLB disabled (used by profiling and parity tests).
+    #[must_use]
+    pub const fn decode_no_eplb(want_logits: bool) -> Self {
+        Self {
+            allow_eplb: false,
+            ..Self::decode(want_logits)
+        }
+    }
+
+    /// Single-token prefill step (EPLB disabled).
+    #[must_use]
+    pub const fn prefill(compute_logits: bool, want_logits: bool) -> Self {
+        Self {
+            readout: LogitReadout::from_flags(compute_logits, want_logits),
+            phase: SingleTokenPhase::Prefill,
+            allow_eplb: false,
+        }
+    }
+}
+
 /// Executes a single-token (`M=1`) forward pass on slot `0` at logical sequence position `pos`.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "public M=1 decode API called from flash_next_actor and integration tests"
-)]
 pub fn forward_single_token(
     model: &mut LoadedModel,
     tok_id: i32,
     pos: usize,
-    compute_logits: bool,
-    want_logits: bool,
-    allow_eplb: bool,
-    is_prefill: bool,
+    opts: SingleTokenDecodeOpts,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-    forward_single_token_slot(
-        model,
-        0,
-        tok_id,
-        pos,
-        compute_logits,
-        want_logits,
-        allow_eplb,
-        is_prefill,
-    )
+    forward_single_token_slot(model, 0, tok_id, pos, opts)
 }
 
 /// Executes a single-token (`M=1`) forward pass on `slot` at logical sequence position `pos`.
-#[expect(
-    clippy::too_many_arguments,
-    clippy::fn_params_excessive_bools,
-    reason = "public slot-indexed M=1 decode API called from flash_next_actor"
-)]
 pub fn forward_single_token_slot(
     model: &mut LoadedModel,
     slot: usize,
     tok_id: i32,
     pos: usize,
-    compute_logits: bool,
-    want_logits: bool,
-    allow_eplb: bool,
-    is_prefill: bool,
+    opts: SingleTokenDecodeOpts,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
     if slot >= model.max_batch_size.max(1) {
         return Err(EngineError::Runtime(format!(
@@ -101,11 +163,12 @@ pub fn forward_single_token_slot(
     }
     let vocab_max = model.config.vocab_size.saturating_sub(1) as i32;
     let clamped_tok = tok_id.clamp(0, vocab_max);
+    let is_prefill = opts.phase == SingleTokenPhase::Prefill;
     ensure_kv_backing_for_range_slot(model, slot, pos, 1)?;
     model.ensure_mrope_pos(pos + 1)?;
     model.step_tracker.record_gpu_pass(&model.step_bytes, pos);
     stage_token_embeddings(model, &[clamped_tok], pos)?;
-    run_layers_m1_slot(model, slot, clamped_tok, pos, allow_eplb, is_prefill)?;
+    run_layers_m1_slot(model, slot, clamped_tok, pos, opts.allow_eplb, is_prefill)?;
 
     let prev1 = if pos >= 1 {
         model.tok_hist_slot(slot)[1]
@@ -113,10 +176,14 @@ pub fn forward_single_token_slot(
         0
     };
     model.set_tok_hist_slot(slot, [prev1, clamped_tok]);
-    if !compute_logits {
-        model.runtime.compute()?.synchronize()?;
-        return Ok((0, None));
-    }
+    let want_logits = match opts.readout {
+        LogitReadout::Skip => {
+            model.runtime.compute()?.synchronize()?;
+            return Ok((0, None));
+        }
+        LogitReadout::ArgmaxOnly => false,
+        LogitReadout::FullLogits => true,
+    };
     let last_hc = model.ws.x_hc;
     let t_lm = std::time::Instant::now();
     let out = run_last_token_lm_head(model, last_hc, want_logits);

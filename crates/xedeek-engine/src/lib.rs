@@ -1,8 +1,9 @@
-//! Pure Safe Rust inference engine for XeDeek `Qwen3.8-Flash-Next` (`#![forbid(unsafe_code)]`).
+//! Pure Safe Rust inference engine for XeDeek (`#![forbid(unsafe_code)]`).
 //!
-//! Covers both Wave 3A host preparation (`budget`, `dhc`, `ple_table`, `kv_paged`,
-//! `sparse_slot_cache`) and heterogeneous Level Zero GPU + Zen 4 CPU execution
-//! across `flash_next`, `hybrid_moe`, `inkling`, `qwen3_dense`, and `qwen38_dense`.
+//! Covers host preparation (`policy`, `kv::paged`, `kv::nvme`, `arena_upload`, `prefix_cache`,
+//! `spec_driver`) and heterogeneous Intel Arc Level Zero GPU + CPU MoE execution across
+//! `flash_next`, `hybrid_moe`, `mla_moe`, `nemochonk`, `gpt_oss`, `inkling`, `qwen3_dense`,
+//! `qwen38_dense`, `composable`, and offline `cpu_ref`.
 //!
 //! # Example
 //!
@@ -52,7 +53,9 @@ pub use causal_actor::ManagedCausalEngine;
 pub use causal_target::{
     CausalTarget, CustomSpecOutput, ParityOutput, PrefixRestore, SpeculativeStats,
 };
-pub use flash_next::decode::forward_single_token;
+pub use flash_next::decode::{
+    forward_single_token, LogitReadout, SingleTokenDecodeOpts, SingleTokenPhase,
+};
 pub use flash_next::kernels as kernels_ext;
 pub use flash_next::loader::load_flash_next_model;
 pub use flash_next::model_types::{ColdExpertBackingOverride, FlashNextLoadOptions, PleRamQuant};

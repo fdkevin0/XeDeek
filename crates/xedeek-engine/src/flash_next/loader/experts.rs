@@ -254,7 +254,7 @@ mod tests {
     use crate::flash_next::moe_packs::RoutedPack;
     use crate::{
         forward_single_token, load_flash_next_model, prefill_tokens, reset_states,
-        FlashNextLoadOptions,
+        FlashNextLoadOptions, SingleTokenDecodeOpts,
     };
     use std::path::PathBuf;
 
@@ -317,8 +317,12 @@ mod tests {
             reset_states(model)?;
             let prompt = [100, 101, 102, 103, 104, 105, 106, 107];
             let (tok, _) = prefill_tokens(model, &prompt, 0, true, false)?;
-            let (_, logits) =
-                forward_single_token(model, tok, prompt.len(), true, true, false, false)?;
+            let (_, logits) = forward_single_token(
+                model,
+                tok,
+                prompt.len(),
+                SingleTokenDecodeOpts::decode_no_eplb(true),
+            )?;
             let logits = logits.unwrap();
             assert_eq!(logits.len(), model.config.active_lm_head_vocab as usize);
             Ok(logits.into_iter().map(f32::to_bits).collect())

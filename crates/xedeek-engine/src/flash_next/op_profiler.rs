@@ -6,7 +6,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use xedeek_l0::StepGpuTimestamps;
 
-use crate::flash_next::decode::forward_single_token;
+use crate::flash_next::decode::{forward_single_token, SingleTokenDecodeOpts};
 use crate::flash_next::model_types::{
     DevSlice, DynamicHcDeviceWeights, LoadedModel, TokenMixerDeviceWeights,
 };
@@ -462,7 +462,8 @@ pub fn profile_decode_ops(
     let cfg = [warmup_steps, s, s / 2];
     let step = |m: &mut LoadedModel, tok: &mut i32, pos: &mut usize, out: SampleOut<'_>| {
         let t0 = Instant::now();
-        let (next, _) = forward_single_token(m, *tok, *pos, true, false, false, false)?;
+        let (next, _) =
+            forward_single_token(m, *tok, *pos, SingleTokenDecodeOpts::decode_no_eplb(false))?;
         record_sample(m, t0, out)?;
         *tok = next;
         *pos += 1;

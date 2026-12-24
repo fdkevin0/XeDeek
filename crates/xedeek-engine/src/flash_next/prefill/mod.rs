@@ -9,7 +9,7 @@ use xedeek_l0::{DeviceArena, Event, ImmediateList, PinnedHostBuffer};
 use crate::flash_next::decode::{
     attn_hc_fuse_params, dispatch_gqa_decode_256, forward_single_token_slot, run_dense_qsa_kvwrite,
     run_gdn_layer_contiguous, run_layer_attn_norm, run_layer_post_attn, run_ple_at_layer_slot,
-    run_qsa_qkv_proj, run_target_moe, run_target_qsa, GdnRecurrentMode,
+    run_qsa_qkv_proj, run_target_moe, run_target_qsa, GdnRecurrentMode, SingleTokenDecodeOpts,
 };
 use crate::flash_next::kernels::{
     gqa_prefill_256, qsa_indexer_prep_qk, qsa_indexer_score_topk, QsaIndexerLaunchParams,
@@ -257,7 +257,13 @@ pub fn prefill_chunk_slot(
     let (comp, want) = (compute_logits, want_logits);
     if toks.len() == 1 {
         let t0 = toks[0];
-        return forward_single_token_slot(model, slot, t0, pos_start, comp, want, false, true);
+        return forward_single_token_slot(
+            model,
+            slot,
+            t0,
+            pos_start,
+            SingleTokenDecodeOpts::prefill(comp, want),
+        );
     }
     if let Some(first) = vram_cap_split(model, slot, pos_start, toks.len()) {
         prefill_chunk_slot(model, slot, &toks[..first], pos_start, false, false)?;

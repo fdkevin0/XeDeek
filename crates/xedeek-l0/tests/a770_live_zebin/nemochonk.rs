@@ -71,7 +71,7 @@ fn ref_layernorm(x: &[f16], w: &[f32], b: &[f32], m: usize, dim: usize, eps: f32
     out
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "direct reference implementation of GDP Householder=3 recurrence"
 )]
