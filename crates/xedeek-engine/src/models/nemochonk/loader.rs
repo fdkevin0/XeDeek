@@ -8,15 +8,14 @@ use bytemuck::cast_slice;
 use xedeek_core::{
     ModelConfig, ModelFamily, NemoChonkBlock, NemoChonkFfnKind, NemoChonkMixerKind, TensorDType,
 };
-use xedeek_cpu_moe::CpuMoeEngine;
 use xedeek_hf::{
     inspect_model_path, load_conv1d_tap_major_f32, load_fused_qkv_q8_padded_k, load_linear,
     load_nemochonk_mxfp4_experts_layer, load_tensor_f16_bytes, pack_f32_linear, CheckpointSource,
     SafetensorsLoader,
 };
 use xedeek_l0::{
-    DeviceArena, Event, EventPool, KernelCatalog, KernelUnit, L0Context, L0Runtime,
-    PinnedHostBuffer, DEFAULT_ARENA_ALIGNMENT,
+    DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer,
+    DEFAULT_ARENA_ALIGNMENT,
 };
 
 use crate::arena_upload::{run_two_pass, WeightPass};
@@ -25,6 +24,10 @@ use crate::flash_next::prep::budget::compute_auto_vram_cap_bytes;
 use crate::flash_next::verify::mtp_k::MtpAdaptiveKController;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::lm_head::LmHeadDevice;
+use crate::moe::{
+    HotExpertSlices, MoeActivation, MoeExecConfig, MoeExecMode, MoeExecutor, OwnedLayerExperts,
+    SplitMoeScratch,
+};
 use crate::policy::hot_order::{
     hot_order_cache_path, seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
 };
@@ -33,9 +36,9 @@ use crate::workspace_layout::{define_arena_workspace, ArenaPlanner};
 use crate::EngineError;
 
 use super::state::{
-    ColdMxfp4Layer, DenseFfnWeights, DsaWeights, GdpWeights, MoeWeights, MtpLayerDevice,
-    NemoChonkBlockWeights, NemoChonkFfnWeights, NemoChonkLoadOptions, NemoChonkMixerWeights,
-    NemoChonkTarget, NemoChonkWorkspace, WideResConn, NEMOCHONK_DSA_MAX_SPLITS, NEMOCHONK_MAX_TOPK,
+    DenseFfnWeights, DsaWeights, GdpWeights, MoeWeights, MtpLayerDevice, NemoChonkBlockWeights,
+    NemoChonkFfnWeights, NemoChonkLoadOptions, NemoChonkMixerWeights, NemoChonkTarget,
+    NemoChonkWorkspace, WideResConn, NEMOCHONK_DSA_MAX_SPLITS, NEMOCHONK_MAX_TOPK,
     NEMOCHONK_MTP_MAX_K, NEMOCHONK_PREFILL_CHUNK_M,
 };
 
@@ -247,7 +250,7 @@ struct MoeLayerTarget<'a> {
 struct MoeExpertStore<'a> {
     residency: Option<&'a mut ExpertResidencyTracker>,
     persisted: Option<&'a PersistedHotOrder>,
-    cold_dst: &'a mut Option<ColdMxfp4Layer>,
+    cold_dst: &'a mut Option<OwnedLayerExperts>,
 }
 
 struct MoeDenseParts {
@@ -262,24 +265,6 @@ struct MoeDenseParts {
     shared_w2: LinearWeight,
     seed_rw_f16: Vec<u8>,
     seed_rb_vals: Option<Vec<f32>>,
-}
-
-struct HotExpertSlices4 {
-    w1_qw: DevSlice,
-    w1_sc: DevSlice,
-    w2_qw: DevSlice,
-    w2_sc: DevSlice,
-}
-
-impl HotExpertSlices4 {
-    const fn null() -> Self {
-        Self {
-            w1_qw: DevSlice::null(),
-            w1_sc: DevSlice::null(),
-            w2_qw: DevSlice::null(),
-            w2_sc: DevSlice::null(),
-        }
-    }
 }
 
 fn load_moe_dense_weights(
@@ -378,7 +363,7 @@ fn upload_moe_hot_and_cold(
     target: MoeLayerTarget<'_>,
     seed: (Vec<u8>, Option<Vec<f32>>),
     store: MoeExpertStore<'_>,
-) -> Result<HotExpertSlices4, EngineError> {
+) -> Result<HotExpertSlices, EngineError> {
     let lens = ExpertByteLens::compute_non_gated(
         ExpertQuant::Mxfp4G32,
         ExpertQuant::Mxfp4G32,
@@ -393,7 +378,7 @@ fn upload_moe_hot_and_cold(
     let a_w2_sc = p.step_alloc(target.hot_cap * lens.dn_sc)?;
 
     if !p.is_upload() {
-        return Ok(HotExpertSlices4::null());
+        return Ok(HotExpertSlices::default());
     }
 
     let ex = load_nemochonk_mxfp4_experts_layer(
@@ -437,21 +422,19 @@ fn upload_moe_hot_and_cold(
             h_w2_qw.extend_from_slice(&ex.w2_qw[eid * w2_qw_u32..(eid + 1) * w2_qw_u32]);
             h_w2_sc.extend_from_slice(&ex.w2_sc[eid * w2_sc_u8..(eid + 1) * w2_sc_u8]);
         }
-        HotExpertSlices4 {
-            w1_qw: p.upload_alloc(a_w1_qw, cast_slice(&h_w1_qw))?,
-            w1_sc: p.upload_alloc(a_w1_sc, &h_w1_sc)?,
-            w2_qw: p.upload_alloc(a_w2_qw, cast_slice(&h_w2_qw))?,
-            w2_sc: p.upload_alloc(a_w2_sc, &h_w2_sc)?,
+        HotExpertSlices {
+            gu_qw: p.upload_alloc(a_w1_qw, cast_slice(&h_w1_qw))?,
+            gu_sc: p.upload_alloc(a_w1_sc, &h_w1_sc)?,
+            dn_qw: p.upload_alloc(a_w2_qw, cast_slice(&h_w2_qw))?,
+            dn_sc: p.upload_alloc(a_w2_sc, &h_w2_sc)?,
+            ..HotExpertSlices::default()
         }
     } else {
-        HotExpertSlices4::null()
+        HotExpertSlices::default()
     };
-    *store.cold_dst = Some(ColdMxfp4Layer {
-        w1_qw: ex.w1_qw,
-        w1_sc: ex.w1_sc,
-        w2_qw: ex.w2_qw,
-        w2_sc: ex.w2_sc,
-    });
+    *store.cold_dst = Some(OwnedLayerExperts::from_mxfp4(
+        ex.w1_qw, ex.w1_sc, ex.w2_qw, ex.w2_sc,
+    ));
     Ok(slices)
 }
 
@@ -482,10 +465,7 @@ fn load_moe_weights(
         up_proj: dense.up_proj,
         shared_w1: dense.shared_w1,
         shared_w2: dense.shared_w2,
-        hot_w1_qw: hot.w1_qw,
-        hot_w1_sc: hot.w1_sc,
-        hot_w2_qw: hot.w2_qw,
-        hot_w2_sc: hot.w2_sc,
+        hot,
     })
 }
 
@@ -868,61 +848,11 @@ fn plan_workspace_arena(
     Ok((planner, NemoChonkWsFullPlan { fixed, gdp_snaps }))
 }
 
-struct WorkspaceHostAndEvents {
-    h_embed_stage: PinnedHostBuffer,
-    h_router_ids: PinnedHostBuffer,
-    h_router_wts: PinnedHostBuffer,
-    h_latent_in: PinnedHostBuffer,
-    h_y_cpu: PinnedHostBuffer,
-    h_hot_ids: PinnedHostBuffer,
-    h_hot_wts: PinnedHostBuffer,
-    h_grp_meta: PinnedHostBuffer,
-    h_promo_stage: PinnedHostBuffer,
-    h_gdp_ckpt_stage: PinnedHostBuffer,
-    ev_pool: EventPool,
-    ev_route: Event,
-    ev_hot_moe: Event,
-    ev_promo: Event,
-}
-
-fn alloc_workspace_host_and_events(
-    ctx: &L0Context,
-    dims: &NemoChonkDims,
-) -> Result<WorkspaceHostAndEvents, EngineError> {
-    let m = dims.prefill_chunk_m;
-    let max_groups = dims.max_groups();
-    let grp_stride = dims.grp_stride();
-    let grp_meta_bytes = (max_groups * 2 + max_groups * grp_stride * 3 + m + m * dims.top_k) * 4;
-    let ev_pool = EventPool::new(ctx, 4)?;
-    let ev_route = ev_pool.create_event()?;
-    let ev_hot_moe = ev_pool.create_event()?;
-    let ev_promo = ev_pool.create_event()?;
-
-    Ok(WorkspaceHostAndEvents {
-        h_embed_stage: PinnedHostBuffer::alloc_aligned(ctx, m.max(6) * dims.dim * 2)?,
-        h_router_ids: PinnedHostBuffer::alloc_aligned(ctx, m * dims.top_k * 4)?,
-        h_router_wts: PinnedHostBuffer::alloc_aligned(ctx, m * dims.top_k * 4)?,
-        h_latent_in: PinnedHostBuffer::alloc_aligned(ctx, m * dims.latent * 2)?,
-        h_y_cpu: PinnedHostBuffer::alloc_aligned(ctx, m * dims.latent * 2)?,
-        h_hot_ids: PinnedHostBuffer::alloc_aligned(ctx, NEMOCHONK_MAX_TOPK * 4)?,
-        h_hot_wts: PinnedHostBuffer::alloc_aligned(ctx, NEMOCHONK_MAX_TOPK * 4)?,
-        h_grp_meta: PinnedHostBuffer::alloc_aligned(ctx, grp_meta_bytes.max(256))?,
-        h_promo_stage: PinnedHostBuffer::alloc_aligned(ctx, dims.one_expert_bytes().max(256))?,
-        h_gdp_ckpt_stage: PinnedHostBuffer::alloc_aligned(
-            ctx,
-            dims.gdp_rec_bytes().max(dims.gdp_conv_bytes()).max(256),
-        )?,
-        ev_pool,
-        ev_route,
-        ev_hot_moe,
-        ev_promo,
-    })
-}
-
 fn assemble_workspace(
     s: &NemoChonkWsSlices,
     snaps: (Vec<DevSlice>, Vec<DevSlice>),
-    host: WorkspaceHostAndEvents,
+    h_embed_stage: PinnedHostBuffer,
+    h_gdp_ckpt_stage: PinnedHostBuffer,
 ) -> NemoChonkWorkspace {
     NemoChonkWorkspace {
         d_embed: s.d_embed,
@@ -946,24 +876,28 @@ fn assemble_workspace(
         d_dense_mid: s.d_dense_mid,
         d_shared_mid: s.d_shared_mid,
         d_shared_out: s.d_shared_out,
-        d_latent_in: s.d_latent_in,
-        d_latent_out: s.d_latent_out,
         d_latent_norm: s.d_latent_norm,
         d_routed_out: s.d_routed_out,
-        d_y_cpu: s.d_y_cpu,
-        d_router_ids: s.d_router_ids,
-        d_router_wts: s.d_router_wts,
-        d_hot_ids: s.d_hot_ids,
-        d_hot_wts: s.d_hot_wts,
-        d_moe_mid: s.d_moe_mid,
-        d_moe_pair_out: s.d_moe_pair_out,
-        d_grp_slots: s.d_grp_slots,
-        d_grp_cnt: s.d_grp_cnt,
-        d_grp_tok_ids: s.d_grp_tok_ids,
-        d_grp_pair_ids: s.d_grp_pair_ids,
-        d_grp_wts: s.d_grp_wts,
-        d_tok_cnt: s.d_tok_cnt,
-        d_tok_pair_ids: s.d_tok_pair_ids,
+        moe: SplitMoeScratch {
+            d_x: s.d_latent_in,
+            d_out: s.d_latent_out,
+            d_y_cpu: s.d_y_cpu,
+            d_router_ids: s.d_router_ids,
+            d_router_wts: s.d_router_wts,
+            d_hot_ids: s.d_hot_ids,
+            d_hot_wts: s.d_hot_wts,
+            d_moe_mid: s.d_moe_mid,
+            d_moe_pair_out: s.d_moe_pair_out,
+            d_grp: [
+                s.d_grp_slots,
+                s.d_grp_cnt,
+                s.d_grp_tok_ids,
+                s.d_grp_pair_ids,
+                s.d_grp_wts,
+                s.d_tok_cnt,
+                s.d_tok_pair_ids,
+            ],
+        },
         d_mtp_x: s.d_mtp_x,
         d_mtp_res: s.d_mtp_res,
         d_mtp_h_a: s.d_mtp_h_a,
@@ -971,24 +905,12 @@ fn assemble_workspace(
         d_last_h: s.d_last_h,
         d_gdp_conv_snaps: snaps.0,
         d_gdp_rec_snaps: snaps.1,
-        h_embed_stage: host.h_embed_stage,
-        h_router_ids: host.h_router_ids,
-        h_router_wts: host.h_router_wts,
-        h_latent_in: host.h_latent_in,
-        h_y_cpu: host.h_y_cpu,
-        h_hot_ids: host.h_hot_ids,
-        h_hot_wts: host.h_hot_wts,
-        h_grp_meta: host.h_grp_meta,
-        h_promo_stage: host.h_promo_stage,
-        h_gdp_ckpt_stage: host.h_gdp_ckpt_stage,
-        _ev_pool: host.ev_pool,
-        ev_route: host.ev_route,
-        ev_hot_moe: host.ev_hot_moe,
-        ev_promo: host.ev_promo,
+        h_embed_stage,
+        h_gdp_ckpt_stage,
     }
 }
 
-/// Allocates and materializes `ws_arena`, pinned host staging buffers, and sync events.
+/// Allocates and materializes `ws_arena` and pinned host staging buffers.
 fn alloc_workspace(
     ctx: &L0Context,
     dims: &NemoChonkDims,
@@ -1002,8 +924,16 @@ fn alloc_workspace(
         .map(|s| (s.conv, s.rec))
         .unzip();
     let ws_arena = materialized.into_arena();
-    let host = alloc_workspace_host_and_events(ctx, dims)?;
-    Ok((ws_arena, assemble_workspace(&fixed, snaps, host)))
+    let h_embed_stage =
+        PinnedHostBuffer::alloc_aligned(ctx, dims.prefill_chunk_m.max(6) * dims.dim * 2)?;
+    let h_gdp_ckpt_stage = PinnedHostBuffer::alloc_aligned(
+        ctx,
+        dims.gdp_rec_bytes().max(dims.gdp_conv_bytes()).max(256),
+    )?;
+    Ok((
+        ws_arena,
+        assemble_workspace(&fixed, snaps, h_embed_stage, h_gdp_ckpt_stage),
+    ))
 }
 
 /// Computes the exact dense weight VRAM footprint used to auto-size `hot_cap`.
@@ -1080,7 +1010,7 @@ struct TrunkLoadCtx<'a> {
     hot_cap: usize,
     residency: &'a mut ExpertResidencyTracker,
     persisted: Option<&'a PersistedHotOrder>,
-    cold_layers: &'a mut [Option<ColdMxfp4Layer>],
+    cold_layers: &'a mut [Option<OwnedLayerExperts>],
 }
 
 fn load_gdp_weights(
@@ -1293,7 +1223,7 @@ fn load_mtp(
     loader: &SafetensorsLoader,
     dims: &NemoChonkDims,
     state_slices: &NemoChonkStateSlices,
-    mtp_cold: &mut Option<ColdMxfp4Layer>,
+    mtp_cold: &mut Option<OwnedLayerExperts>,
 ) -> Result<Option<MtpDeviceParts>, EngineError> {
     if !dims.has_mtp {
         return Ok(None);
@@ -1519,7 +1449,7 @@ struct UploadedWeights {
     readout_w: DevSlice,
     final_norm: DevSlice,
     blocks: Vec<NemoChonkBlockWeights>,
-    cold_layers: Vec<ColdMxfp4Layer>,
+    cold_layers: Vec<OwnedLayerExperts>,
     mtp: Option<MtpLayerDevice>,
 }
 
@@ -1532,8 +1462,8 @@ fn upload_model_weights(
     plan: &mut ResidencyPlan,
 ) -> Result<UploadedWeights, EngineError> {
     let dims = &ckpt.dims;
-    let mut cold_layers: Vec<Option<ColdMxfp4Layer>> = (0..dims.num_moe).map(|_| None).collect();
-    let mut mtp_cold: Option<ColdMxfp4Layer> = None;
+    let mut cold_layers: Vec<Option<OwnedLayerExperts>> = (0..dims.num_moe).map(|_| None).collect();
+    let mut mtp_cold: Option<OwnedLayerExperts> = None;
 
     let tp = {
         let list = runtime.compute()?;
@@ -1563,7 +1493,7 @@ fn upload_model_weights(
     };
 
     let (readout_w, final_norm, blocks, mtp_parts) = tp.value;
-    let cold_layers: Vec<ColdMxfp4Layer> = cold_layers
+    let cold_layers: Vec<OwnedLayerExperts> = cold_layers
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
@@ -1601,6 +1531,44 @@ fn upload_model_weights(
     })
 }
 
+fn build_nemochonk_moe_exec(
+    ctx: &L0Context,
+    list: &mut xedeek_l0::ImmediateList,
+    ckpt: &OpenedCheckpoint,
+    opts: &NemoChonkLoadOptions,
+    hot_cap: usize,
+    residency: ExpertResidencyTracker,
+    cold_layers: Vec<OwnedLayerExperts>,
+) -> Result<MoeExecutor, EngineError> {
+    let moe_cfg = MoeExecConfig {
+        num_moe_layers: ckpt.dims.num_moe,
+        hidden: ckpt.dims.latent,
+        activation: MoeActivation::ClampedRelu2 {
+            clamp_scale: ckpt.cfg.nemochonk.relu2_clamp_scale,
+        },
+        mode: MoeExecMode::SplitPhase {
+            max_groups: ckpt.dims.max_groups(),
+            eplb_max_m: 4,
+        },
+        ..MoeExecConfig::from_model_cfg(
+            &ckpt.cfg,
+            hot_cap,
+            (ExpertQuant::Mxfp4G32, ExpertQuant::Mxfp4G32),
+            ckpt.dims.prefill_chunk_m,
+            opts.enable_eplb && hot_cap > 0 && hot_cap < ckpt.dims.num_experts,
+        )
+    };
+    MoeExecutor::new(
+        ctx,
+        list,
+        moe_cfg,
+        residency,
+        cold_layers,
+        opts.cpu_threads,
+        Vec::new(),
+    )
+}
+
 impl NemoChonkTarget {
     /// Loads a Mistral 5 (`NemoChonk`) HuggingFace Safetensors directory into hybrid VRAM + host RAM.
     pub fn load(hf_dir: &Path, opts: &NemoChonkLoadOptions) -> Result<Self, EngineError> {
@@ -1624,8 +1592,15 @@ impl NemoChonkTarget {
             &state_slices,
             &mut plan,
         )?;
-
-        let cpu_engine = CpuMoeEngine::new(opts.cpu_threads);
+        let moe_exec = build_nemochonk_moe_exec(
+            &l0.ctx,
+            l0.runtime.compute()?,
+            &ckpt,
+            opts,
+            plan.hot_cap,
+            plan.residency,
+            uploaded.cold_layers,
+        )?;
         let vram_used_bytes = l0.lm_head.vram_bytes()
             + (uploaded.weight_arena.total_reserved_bytes()
                 + state_arena.total_reserved_bytes()
@@ -1652,10 +1627,6 @@ impl NemoChonkTarget {
             embed_tokens_f16: l0.embed_tokens_f16,
             max_ctx: ckpt.dims.max_ctx,
             prefill_chunk_m: ckpt.dims.prefill_chunk_m,
-            hot_cap: plan.hot_cap,
-            enable_eplb: opts.enable_eplb
-                && plan.hot_cap > 0
-                && plan.hot_cap < ckpt.dims.num_experts,
             weight_arena: uploaded.weight_arena,
             state_arena,
             ws_arena,
@@ -1663,11 +1634,8 @@ impl NemoChonkTarget {
             final_norm: uploaded.final_norm,
             lm_head: l0.lm_head,
             blocks: uploaded.blocks,
-            cold_layers: uploaded.cold_layers,
-            residency: plan.residency,
+            moe_exec,
             hot_order_path: plan.hot_order_path,
-            pending_promo: None,
-            cpu_engine,
             mtp: uploaded.mtp,
             mtp_seq_pos: 0,
             mtp_ctrl,

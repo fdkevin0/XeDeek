@@ -1,11 +1,10 @@
-//! Single-token (`M=1`) MoE routing, hot/cold hybrid execution, and EPLB swap helpers.
+//! Unified `M=1` and `M=2..=8` Flash-Next MoE routing, hot/cold hybrid execution, and EPLB swap helpers.
 
-use crate::policy::{ExpertResidencyTracker, SwapDecision};
-
-use crate::causal_target::ExpertQuant;
+use crate::causal_target::{ExpertQuant, MAX_VERIFY_M};
+use crate::flash_next::decode::inject_hc_block;
 use crate::flash_next::kernels::{
-    hc_block_inject, hc_dual_block_inject_with_residual, moe_router_512_topk_mb_with_batch_meta,
-    moe_router_512_topk_with_hot_pack, moe_w4a16_down_grouped_accum_hc_inject, SharedGuFusedArgs,
+    hc_block_inject, hc_dual_block_inject_with_residual, moe_w4a16_down_grouped_accum_hc_inject,
+    SharedGuFusedArgs,
 };
 use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
 use crate::flash_next::model_config_types::{
@@ -13,27 +12,24 @@ use crate::flash_next::model_config_types::{
     OP_TAG_SHARED_EXPERT,
 };
 use crate::flash_next::model_types::{
-    HostColdLayerSource, LayerDeviceWeights, LoadedModel, MoeLayerMode, SharedExpertWeights,
+    BatchDecodeScratch, LayerDeviceWeights, LoadedModel, MoeLayerMode, SharedExpertWeights,
     WorkspaceSlices,
 };
 use crate::linear_dispatch::{dispatch_shared_gu_silu, WeightQuant};
 use crate::moe::{
-    build_batch_hot_meta_dev, dispatch_moe_dn_grouped, dispatch_moe_dn_m1, dispatch_moe_gu_grouped,
-    dispatch_moe_gu_m1, eval_cold_experts_batch, eval_cold_experts_m1, partition_m1_routes,
-    ColdBatchRoutes, GroupedHotMeta, GroupedMoeDispatch, GroupedMoeIo, M1MoeDispatch,
-    MoeActivation, RoutedPack, VerifyRouteEntry, BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF,
+    build_batch_hot_meta_dev, collect_batch_routed_pack, dispatch_moe_dn_grouped,
+    dispatch_moe_dn_m1, dispatch_moe_gu_grouped, dispatch_moe_gu_m1, dispatch_router_512_topk,
+    eval_and_upload_cold_dev, partition_m1_routes, record_decode_rows, ColdBatchRoutes,
+    ColdEvalWork, ColdUploadBufs, GroupedHotMeta, GroupedMoeDispatch, GroupedMoeIo,
+    HostColdLayerSource, M1MoeDispatch, MoeActivation, RoutedPack, Router512Dispatch,
+    Router512Mode, VerifyRouteEntry, BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF,
     MAX_ROUTED_EXPERTS_CAP, SIZEOF_BATCH_ROUTED_PACK,
 };
+use crate::policy::SwapDecision;
 use crate::EngineError;
 
-/// Maximum `shared_inter` eligible for fused router + `shared_gu` stage-1 dispatch (`1024`).
-///
-/// Both `launch_moe_router_stage1_shared_gu_gate_m1` and `launch_moe_router_stage1_with_shared_gu_impl`
-/// assign one independent 16-row workgroup per tile (`sh_inter / 16`) with fixed per-WG SLM (`2-8 KiB`),
-/// so `Qwen3.8-Flash-Next` (`sh_inter = 640`) executes cleanly with zero SLM/GRF growth.
-pub(crate) const MAX_FUSED_ROUTER_SHARED_INTER: i32 = 1024;
+const MAX_FUSED_ROUTER_SHARED_INTER: i32 = 1024;
 
-/// Returns `true` when the layer's `shared_expert` gate+up projection can be fused into router stage 1.
 #[must_use]
 const fn supports_fused_router_shared_gu(
     has_shared: bool,
@@ -53,44 +49,74 @@ const fn supports_fused_router_shared_gu(
         && num_e <= 512
 }
 
-/// Returns `true` when `shared_dn` can fuse into `moe_w4a16_down[_grouped]_accum_hc_inject`.
 #[must_use]
-pub(crate) fn can_fuse_shared_dn(model: &LoadedModel, layer: usize, m: usize) -> bool {
-    let dl = &model.layers[layer];
+fn can_fuse_shared_dn(model: &LoadedModel, layer: usize, m: usize) -> bool {
     let inter = model.config.moe_intermediate_size as i32;
     let sh_inter = model.config.shared_inter.max(128) as i32;
-    dl.shared_expert().is_some_and(|sh| {
+    model.layers[layer].shared_expert().is_some_and(|sh| {
         sh_inter == inter && (1..=4).contains(&m) && sh.dn.quant == WeightQuant::W4A16G128
     })
 }
 
-fn launch_moe_m1_router(
+/// Device byte address of `layer`'s row in `model.d_slot_table`.
+#[inline]
+#[must_use]
+pub(crate) fn slot_row_addr(model: &LoadedModel, layer: usize) -> u64 {
+    model.d_slot_table.device_addr() + ((layer * (model.config.num_experts as usize) * 2) as u64)
+}
+
+/// Unified 512-expert router dispatch across `M=1`, `M=2..=8` batch/verify, and prefill chunks.
+pub(crate) fn launch_moe_router(
     model: &mut LoadedModel,
     layer: usize,
-    has_hot_slots: bool,
+    m: usize,
+    (out_ids, out_wts, out_keff): (u64, u64, u64),
+    mode: Router512Mode,
+    allow_fused_shared_gu: bool,
 ) -> Result<bool, EngineError> {
-    let rp = model.ws.routed_pack;
-    let hot_pack = has_hot_slots.then_some((
-        model.ws.hot_pack.addr,
-        model
-            .ws
-            .hot_pack
-            .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4)
-            .addr,
-    ));
-    launch_moe_router_impl(
-        model,
-        layer,
-        1,
-        (
-            rp.addr,
-            rp.offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4).addr,
-            rp.offset_bytes(MAX_ROUTED_EXPERTS_CAP * 8).addr,
-        ),
-        None,
-        hot_pack,
-        true,
-    )
+    let (dl, cfg, ws) = (&model.layers[layer], &model.config, model.ws);
+    let shared = dl.shared_expert();
+    let sh_inter = cfg.shared_inter.max(128) as i32;
+    let shared_gu = shared
+        .filter(|sh| {
+            allow_fused_shared_gu
+                && (1..=4).contains(&m)
+                && supports_fused_router_shared_gu(
+                    true,
+                    sh.gu_quant,
+                    cfg.hidden_size as i32,
+                    sh_inter,
+                    cfg.num_experts as i32,
+                )
+        })
+        .map(|sh| SharedGuFusedArgs {
+            qw: sh.gu_w.addr,
+            sc: sh.gu_s.addr,
+            out_mid: ws.shared_mid.addr,
+            sh_inter,
+        });
+    let d = Router512Dispatch {
+        x: ws.norm.addr,
+        router_w: dl.router_w.addr,
+        router_bias: dl.router_bias.opt_addr(),
+        router_logits: ws.router_logits.addr,
+        out_ids,
+        out_wts,
+        out_keff: Some(out_keff),
+        m,
+        top_p: model.moe_top_p,
+        min_k: model.moe_min_k,
+        shared_gate_w: shared.and_then(|sh| sh.gate_w.opt_addr()),
+        hc_post: Some((dl.mlp_hc.post_addr(ws.hc_post), dl.mlp_hc.is_dhc_active())),
+        shared_hc_post: shared.is_some().then_some(ws.shared_hc_post.addr),
+        shared_gu,
+        mode,
+        ..Router512Dispatch::from_config(cfg)
+    };
+    let list = model.runtime.compute()?;
+    list.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
+    dispatch_router_512_topk(&model.catalog, list, &d)?;
+    Ok(shared_gu.is_some())
 }
 
 pub(crate) fn launch_shared_expert(
@@ -106,8 +132,11 @@ pub(crate) fn launch_shared_expert(
     if skip_gu && skip_dn {
         return Ok(());
     }
-    let hidden = model.config.hidden_size as i32;
-    let sh_inter = model.config.shared_inter.max(128) as i32;
+    let (h, si, ws) = (
+        model.config.hidden_size as i32,
+        model.config.shared_inter.max(128) as i32,
+        model.ws,
+    );
     let list = model.runtime.compute()?;
     list.set_profile_tag(OP_TAG_SHARED_EXPERT);
     if !skip_gu {
@@ -115,32 +144,66 @@ pub(crate) fn launch_shared_expert(
             &model.catalog,
             list,
             sh.gu_quant,
-            model.ws.norm.addr,
+            ws.norm.addr,
             sh.gu_w.addr,
             sh.gu_s.addr,
             sh.gu_gs.addr,
             model.nvfp4_seq.as_ref(),
-            model.ws.shared_mid.addr,
+            ws.shared_mid.addr,
             m,
-            sh_inter,
-            hidden,
+            si,
+            h,
         )?;
     }
     if !skip_dn {
         sh.dn.linear_f16(
             &model.catalog,
             list,
-            model.ws.shared_mid.addr,
-            model.ws.shared_out.addr,
+            ws.shared_mid.addr,
+            ws.shared_out.addr,
             m,
         )?;
     }
     Ok(())
 }
 
-fn m1_moe_dispatch(model: &LoadedModel, layer: usize) -> M1MoeDispatch {
+type SharedDnTuple = Option<(u64, u64, u64)>;
+
+#[inline]
+fn mlp_post_addrs(dl: &LayerDeviceWeights, ws: &WorkspaceSlices) -> (u64, Option<u64>, bool, bool) {
+    let sh = dl.shared_expert();
+    let has_sh_gate = sh.is_some_and(SharedExpertWeights::has_gate);
+    let mlp_post = dl.mlp_hc.post_addr(ws.hc_post);
+    let sh_post = sh.is_some().then_some(if has_sh_gate {
+        ws.shared_hc_post.addr
+    } else {
+        mlp_post
+    });
+    (mlp_post, sh_post, sh.is_some(), has_sh_gate)
+}
+
+fn hc_shared_dn_args(
+    dl: &LayerDeviceWeights,
+    ws: &WorkspaceSlices,
+    fuse_sh_dn: bool,
+) -> (u64, Option<u64>, bool, Option<u64>, SharedDnTuple) {
+    let (mlp_post, sh_post, has_sh, has_sh_gate) = mlp_post_addrs(dl, ws);
+    let sh_dn = fuse_sh_dn
+        .then(|| dl.shared_expert())
+        .flatten()
+        .map(|sh| (ws.shared_mid.addr, sh.dn.w.addr, sh.dn.s.addr));
+    let sh_out = (has_sh && !fuse_sh_dn).then_some(ws.shared_out.addr);
+    (mlp_post, sh_post, has_sh_gate, sh_out, sh_dn)
+}
+
+fn launch_moe_m1_hot(
+    model: &mut LoadedModel,
+    layer: usize,
+    fuse_hc: bool,
+    fuse_sh_dn: bool,
+) -> Result<(), EngineError> {
     let (cfg, ws) = (&model.config, model.ws);
-    M1MoeDispatch {
+    let d = M1MoeDispatch {
         quants: (model.gu_quant, model.dn_quant),
         activation: MoeActivation::SwiGlu {
             gate_cap: cfg.swiglu_gate_cap,
@@ -156,92 +219,138 @@ fn m1_moe_dispatch(model: &LoadedModel, layer: usize) -> M1MoeDispatch {
         hidden: cfg.hidden_size as i32,
         inter: cfg.moe_intermediate_size as i32,
         ..Default::default()
+    };
+    let (mlp_post, sh_post, _, sh_out, sh_dn) =
+        hc_shared_dn_args(&model.layers[layer], &ws, fuse_sh_dn);
+    let list = model.runtime.compute()?;
+    list.set_profile_tag(OP_TAG_MOE_W3_GU);
+    dispatch_moe_gu_m1(&model.catalog, list, &d)?;
+    list.set_profile_tag(OP_TAG_MOE_W4_DN);
+    if !fuse_hc {
+        return Ok(dispatch_moe_dn_m1(&model.catalog, list, &d, None)?);
+    }
+    let a = xedeek_l0::MoeDownAccumHcInjectArgs {
+        x_mid: ws.moe_mid.addr,
+        experts_qw: d.weights.dn_qw,
+        experts_sc: d.weights.dn_sc,
+        active_expert_ids: d.active_ids,
+        active_expert_weights: d.active_wts,
+        x_hc: ws.x_hc.addr,
+        mlp_post,
+        shared_out: sh_out,
+        sh_post,
+        shared_dn: sh_dn,
+        num_active: d.num_active,
+        hidden: d.hidden,
+        inter: d.inter,
+        split_k: 0,
+    };
+    Ok(
+        xedeek_l0::MoeKernels::new(&model.catalog).moe_w4a16_down_accum_hc_inject(
+            list,
+            &a,
+            None,
+            &[],
+        )?,
+    )
+}
+
+/// Builds a [`GroupedMoeDispatch`] for `layer` using `model`'s workspace and config.
+pub(crate) fn grouped_moe_dispatch(
+    model: &LoadedModel,
+    layer: usize,
+    m: usize,
+    meta: GroupedHotMeta,
+) -> GroupedMoeDispatch {
+    let (cfg, ws) = (&model.config, model.ws);
+    GroupedMoeDispatch {
+        quants: (model.gu_quant, model.dn_quant),
+        activation: MoeActivation::SwiGlu {
+            gate_cap: cfg.swiglu_gate_cap,
+            up_cap: cfg.swiglu_up_cap,
+        },
+        weights: model.layers[layer].hot_experts.addrs(),
+        meta,
+        io: GroupedMoeIo {
+            x: ws.norm.addr,
+            mid: ws.moe_mid.addr,
+            pair_out: ws.moe_pair_out.addr,
+            y: ws.moe_out.addr,
+            ..Default::default()
+        },
+        m: m as i32,
+        hidden: cfg.hidden_size as i32,
+        inter: cfg.moe_intermediate_size as i32,
+        ..Default::default()
     }
 }
 
-fn dispatch_moe_m1_gu(model: &mut LoadedModel, layer: usize) -> Result<(), EngineError> {
-    let d = m1_moe_dispatch(model, layer);
+fn launch_moe_grouped_hot(
+    model: &mut LoadedModel,
+    layer: usize,
+    m: usize,
+    (pack_addr, dm, meta_ready): (u64, u64, bool),
+    (fuse_hc, fuse_sh_dn): (bool, bool),
+) -> Result<(), EngineError> {
+    let top_k = model.config.num_experts_per_tok as usize;
+    let meta = if meta_ready {
+        GroupedHotMeta::from_batch_meta_addr(dm, m, top_k)
+    } else {
+        let sr = slot_row_addr(model, layer);
+        let list = model.runtime.compute()?;
+        list.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
+        let routed = (
+            pack_addr,
+            pack_addr + BATCH_ROUTED_WTS_OFF as u64,
+            Some(pack_addr + BATCH_ROUTED_KEFF_OFF as u64),
+        );
+        build_batch_hot_meta_dev(&model.catalog, list, routed, sr, dm, (m, top_k))?
+    };
+    let d = grouped_moe_dispatch(model, layer, m, meta);
+    let (dl, ws, cfg) = (&model.layers[layer], model.ws, &model.config);
+    let (mlp_post, sh_post, has_sh_gate, sh_out, sh_dn) = hc_shared_dn_args(dl, &ws, fuse_sh_dn);
+    let (p_st, sh_st) = (
+        dl.mlp_hc.post_stride(),
+        if dl.mlp_hc.is_dhc_active() || has_sh_gate {
+            4
+        } else {
+            0
+        },
+    );
     let list = model.runtime.compute()?;
     list.set_profile_tag(OP_TAG_MOE_W3_GU);
-    Ok(dispatch_moe_gu_m1(&model.catalog, list, &d)?)
-}
-
-fn dispatch_moe_m1_dn(model: &mut LoadedModel, layer: usize) -> Result<(), EngineError> {
-    let d = m1_moe_dispatch(model, layer);
-    let list = model.runtime.compute()?;
+    dispatch_moe_gu_grouped(&model.catalog, list, &d)?;
     list.set_profile_tag(OP_TAG_MOE_W4_DN);
-    Ok(dispatch_moe_dn_m1(&model.catalog, list, &d, None)?)
-}
-
-fn dispatch_moe_m1_dn_hc_inject(
-    model: &mut LoadedModel,
-    layer: usize,
-    mlp_post: u64,
-    sh_post: Option<u64>,
-    has_shared: bool,
-    fuse_shared_dn: bool,
-) -> Result<(), EngineError> {
-    let dl = &model.layers[layer];
-    let hot = dl.hot_experts;
-    let hidden = model.config.hidden_size as i32;
-    let inter = model.config.moe_intermediate_size as i32;
-    let top_k = model.config.num_experts_per_tok as i32;
-    let hp_wts = model
-        .ws
-        .hot_pack
-        .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4)
-        .addr;
-    let sh_dn = fuse_shared_dn
-        .then(|| dl.shared_expert())
-        .flatten()
-        .map(|sh| (model.ws.shared_mid.addr, sh.dn.w.addr, sh.dn.s.addr));
-    let sh_out = (has_shared && !fuse_shared_dn).then_some(model.ws.shared_out.addr);
-    let list = model.runtime.compute()?;
-    list.set_profile_tag(OP_TAG_MOE_W4_DN);
-    xedeek_l0::MoeKernels::new(&model.catalog).moe_w4a16_down_accum_hc_inject(
+    if !fuse_hc {
+        return Ok(dispatch_moe_dn_grouped(&model.catalog, list, &d, None)?);
+    }
+    Ok(moe_w4a16_down_grouped_accum_hc_inject(
+        &model.catalog,
         list,
-        &xedeek_l0::MoeDownAccumHcInjectArgs {
-            x_mid: model.ws.moe_mid.addr,
-            experts_qw: hot.dn_qw.addr,
-            experts_sc: hot.dn_sc.addr,
-            active_expert_ids: model.ws.hot_pack.addr,
-            active_expert_weights: hp_wts,
-            x_hc: model.ws.x_hc.addr,
-            mlp_post,
-            shared_out: sh_out,
-            sh_post,
-            shared_dn: sh_dn,
-            num_active: top_k,
-            hidden,
-            inter,
-            split_k: 0,
-        },
-        None,
-        &[],
-    )?;
-    Ok(())
-}
-
-fn launch_moe_m1_hot_experts(model: &mut LoadedModel, layer: usize) -> Result<(), EngineError> {
-    dispatch_moe_m1_gu(model, layer)?;
-    dispatch_moe_m1_dn(model, layer)
-}
-
-pub(super) fn run_moe_m1(
-    model: &mut LoadedModel,
-    layer: usize,
-    allow_eplb: bool,
-    is_prefill: bool,
-    promo_ev_pending: &mut bool,
-) -> Result<(), EngineError> {
-    let routes = if is_prefill {
-        SingleMoeRoutes::Prefill
-    } else {
-        SingleMoeRoutes::Decode {
-            promo_pending: (allow_eplb && model.enable_eplb).then_some(promo_ev_pending),
-        }
-    };
-    run_single_moe_step(model, layer, routes)
+        ws.moe_mid.addr,
+        d.weights.dn_qw,
+        d.weights.dn_sc,
+        meta.slots,
+        meta.cnt,
+        meta.tids,
+        meta.pids,
+        meta.wts,
+        meta.hcnt,
+        meta.hpids,
+        ws.moe_pair_out.addr,
+        ws.x_hc.addr,
+        mlp_post,
+        p_st,
+        sh_out,
+        sh_post,
+        sh_st,
+        sh_dn,
+        m as i32,
+        meta.tok_pair_stride,
+        meta.num_groups,
+        cfg.hidden_size as i32,
+        cfg.moe_intermediate_size as i32,
+    )?)
 }
 
 /// Only ordinary decode can promote immediately. A verified row can still be rejected.
@@ -251,218 +360,255 @@ pub(crate) enum SingleMoeRoutes<'a> {
     Verify(&'a mut VerifyRouteEntry),
 }
 
+/// Route accounting mode for batched (`M=2..=8`) Flash-Next MoE steps.
+pub(super) enum BatchMoeRoutes<'a> {
+    Prefill,
+    Decode,
+    Verify(&'a mut [VerifyRouteEntry]),
+}
+
+/// Configuration for [`run_batched_moe_step`].
+pub(super) struct BatchMoeStep<'a> {
+    pub(super) scratch: &'a mut BatchDecodeScratch,
+    pub(super) layer: usize,
+    pub(super) m: usize,
+    pub(super) allow_fused_verify: bool,
+    pub(super) fuse_hc_inject: bool,
+    pub(super) record_metrics: bool,
+    pub(super) promo_ev_pending: &'a mut bool,
+    pub(super) routes: BatchMoeRoutes<'a>,
+}
+
+enum FlashMoeExec<'a> {
+    Single(SingleMoeRoutes<'a>),
+    Batch(BatchMoeStep<'a>),
+}
+
 pub(crate) fn run_single_moe_step(
     model: &mut LoadedModel,
     layer: usize,
     routes: SingleMoeRoutes<'_>,
 ) -> Result<(), EngineError> {
-    let lcap = model.layer_hot_caps[layer] as usize;
-    match MoeLayerMode::for_layer(lcap, model.config.num_experts as usize) {
-        MoeLayerMode::ResidentGpu => {
-            run_moe_m1_resident(model, layer, matches!(routes, SingleMoeRoutes::Prefill))
-        }
-        MoeLayerMode::HybridOffload => run_moe_m1_hybrid(model, layer, routes),
-    }
+    run_flash_moe_step(model, layer, FlashMoeExec::Single(routes))
 }
 
-/// Computes `(mlp_post, sh_post, has_shared, has_sh_gate)` device addresses for `dl`.
-#[inline]
-fn mlp_post_addrs(dl: &LayerDeviceWeights, ws: &WorkspaceSlices) -> (u64, Option<u64>, bool, bool) {
-    let shared = dl.shared_expert();
-    let has_shared = shared.is_some();
-    let has_sh_gate = shared.is_some_and(SharedExpertWeights::has_gate);
-    let mlp_post = dl.mlp_hc.post_addr(ws.hc_post);
-    let sh_post = has_shared.then_some(if has_sh_gate {
-        ws.shared_hc_post.addr
-    } else {
-        mlp_post
-    });
-    (mlp_post, sh_post, has_shared, has_sh_gate)
-}
-
-fn run_moe_m1_resident(
+pub(super) fn run_batched_moe_step(
     model: &mut LoadedModel,
-    layer: usize,
-    is_prefill: bool,
+    step: BatchMoeStep<'_>,
 ) -> Result<(), EngineError> {
-    let top_k = model.config.num_experts_per_tok as i32;
-    let (mlp_post, sh_post, has_shared, _) = mlp_post_addrs(&model.layers[layer], &model.ws);
-
-    let fuse_hc_inject = model.dn_quant == ExpertQuant::W4A16G128 && model.config.hc_count == 4;
-    let fuse_shared_dn = fuse_hc_inject && can_fuse_shared_dn(model, layer, 1);
-
-    let fused_sh_gu = launch_moe_m1_router(model, layer, true)?;
-    launch_shared_expert(model, layer, 1, fused_sh_gu, fuse_shared_dn)?;
-
-    if fuse_hc_inject {
-        dispatch_moe_m1_gu(model, layer)?;
-        dispatch_moe_m1_dn_hc_inject(model, layer, mlp_post, sh_post, has_shared, fuse_shared_dn)?;
-    } else {
-        launch_moe_m1_hot_experts(model, layer)?;
-    }
-    model.step_tracker.record_moe_step(
-        !is_prefill,
-        false,
-        top_k as u64,
-        0,
-        0,
-        model.step_bytes.expert_bytes,
-    );
-    if fuse_hc_inject {
-        return Ok(());
-    }
-    inject_moe_residual(model, layer, 1, true, false)
+    let layer = step.layer;
+    run_flash_moe_step(model, layer, FlashMoeExec::Batch(step))
 }
 
-fn launch_moe_m1_hybrid_gpu(
+/// Returns whether `m` is eligible for `M=2..4` fused verify router-to-meta and 1-stage MoE down paths.
+#[must_use]
+pub(crate) const fn supports_fused_verify_mb(m: usize) -> bool {
+    m >= 2 && m <= 4
+}
+
+fn enqueue_flash_route_d2h(
     model: &mut LoadedModel,
     layer: usize,
-    (mlp_post, sh_post, has_shared): (u64, Option<u64>, bool),
-) -> Result<bool, EngineError> {
-    let hidden = model.config.hidden_size as usize;
-    let lcap = model.layer_hot_caps[layer];
-    let fused_sh_gu = launch_moe_m1_router(model, layer, lcap > 0)?;
-    {
-        let list = model.runtime.compute()?;
-        let ev_route = &model.ev_route;
-        ev_route.reset()?;
-        if model.expert_banks[layer].host().is_some() {
-            model.ws.norm.copy_d2h(
-                &model.workspace_arena,
-                list,
-                &mut model.h_x_norm,
-                0,
-                hidden * 2,
-                None,
-                &[],
-            )?;
-        }
-        model.ws.routed_pack.copy_d2h(
+    m: usize,
+    exec: &mut FlashMoeExec<'_>,
+) -> Result<(), EngineError> {
+    let list = model.runtime.compute()?;
+    model.ev_route.reset()?;
+    if model.expert_banks[layer].host().is_some() {
+        let nb = m * (model.config.hidden_size as usize) * 2;
+        model.ws.norm.copy_d2h(
+            &model.workspace_arena,
+            list,
+            &mut model.h_x_norm,
+            0,
+            nb,
+            None,
+            &[],
+        )?;
+    }
+    match exec {
+        FlashMoeExec::Single(_) => model.ws.routed_pack.copy_d2h(
             &model.workspace_arena,
             list,
             &mut model.h_routed_pack,
             0,
             std::mem::size_of::<RoutedPack>(),
-            Some(ev_route),
+            Some(&model.ev_route),
             &[],
-        )?;
-    }
-    let fuse_hc_inject =
-        lcap > 0 && model.dn_quant == ExpertQuant::W4A16G128 && model.config.hc_count == 4;
-    let fuse_shared_dn = fuse_hc_inject && can_fuse_shared_dn(model, layer, 1);
-    launch_shared_expert(model, layer, 1, fused_sh_gu, fuse_shared_dn)?;
-    if fuse_hc_inject {
-        model.ev_hot_moe.reset()?;
-        dispatch_moe_m1_gu(model, layer)?;
-        dispatch_moe_m1_dn_hc_inject(model, layer, mlp_post, sh_post, has_shared, fuse_shared_dn)?;
-        model
-            .runtime
-            .compute()?
-            .barrier(Some(&model.ev_hot_moe), &[])?;
-    } else if lcap > 0 {
-        model.ev_hot_moe.reset()?;
-        launch_moe_m1_hot_experts(model, layer)?;
-        model
-            .runtime
-            .compute()?
-            .barrier(Some(&model.ev_hot_moe), &[])?;
-    } else {
-        model.runtime.compute()?.fill_zero_at(
-            model
-                .workspace_arena
-                .slab_mut(model.ws.moe_out.alloc.slab_idx)?,
-            model.ws.moe_out.alloc.offset + model.ws.moe_out.inner_off,
-            hidden * 2,
-            None,
+        )?,
+        FlashMoeExec::Batch(b) => list.copy_d2h(
+            &mut b.scratch.h_batch_routed_pack,
+            &b.scratch.d_batch_routed_pack,
+            SIZEOF_BATCH_ROUTED_PACK,
+            Some(&model.ev_route),
             &[],
-        )?;
+        )?,
     }
-    Ok(fuse_hc_inject)
+    Ok(())
 }
 
-fn eval_and_upload_cold_m1(
+fn launch_flash_moe_gpu(
     model: &mut LoadedModel,
     layer: usize,
-    cold_eids: &[usize],
-    cold_wts: &[f32],
-    is_prefill: bool,
-) -> Result<bool, EngineError> {
-    let Some(host) = model.expert_banks[layer]
-        .host()
-        .filter(|_| !cold_eids.is_empty())
-    else {
-        return Ok(false);
-    };
-    let hidden = model.config.hidden_size as usize;
-    let lcap = model.layer_hot_caps[layer];
-    let t_cold = std::time::Instant::now();
-    let spec = model.cold_moe_spec();
-    let source = HostColdLayerSource::new(
-        host,
-        model.expert_lens,
-        &model.layer_experts_gu_gs[layer],
-        &model.layer_experts_dn_gs[layer],
+    (m, lcap, is_resident, fuse_hc): (usize, usize, bool, bool),
+    exec: &mut FlashMoeExec<'_>,
+) -> Result<(), EngineError> {
+    let (fuse_sh_dn, sr) = (
+        fuse_hc && can_fuse_shared_dn(model, layer, m),
+        slot_row_addr(model, layer),
     );
-    let x_u16: &[u16] = bytemuck::cast_slice(&model.h_x_norm.as_bytes()[..hidden * 2]);
-    let y_u16: &mut [u16] =
-        bytemuck::cast_slice_mut(&mut model.h_y_cpu.as_bytes_mut()[..hidden * 2]);
-    eval_cold_experts_m1(
-        &model.cpu_engine,
-        &source,
-        spec,
-        cold_eids,
-        cold_wts,
-        x_u16,
-        y_u16,
-    )?;
-    if !is_prefill {
-        model.step_tracker.record_cpu_cold(t_cold.elapsed());
-        if lcap > 0 {
+    let (fused_sh_gu, fuse_meta) = match exec {
+        FlashMoeExec::Single(_) => {
+            let (rp, hp, s) = (
+                model.ws.routed_pack,
+                model.ws.hot_pack,
+                MAX_ROUTED_EXPERTS_CAP * 4,
+            );
+            let pack = (
+                rp.addr,
+                rp.offset_bytes(s).addr,
+                rp.offset_bytes(2 * s).addr,
+            );
+            let mode = if lcap > 0 {
+                Router512Mode::M1HotPack {
+                    d_slot_row: sr,
+                    hot_slots: hp.addr,
+                    hot_wts: hp.offset_bytes(s).addr,
+                }
+            } else {
+                Router512Mode::Chunked
+            };
+            (launch_moe_router(model, layer, 1, pack, mode, true)?, false)
+        }
+        FlashMoeExec::Batch(b) => {
+            // Consume the previous promotion before ev_route lets the host reuse ev_promo.
+            if !is_resident && lcap > 0 && *b.promo_ev_pending {
+                model.runtime.compute()?.barrier(None, &[&model.ev_promo])?;
+                *b.promo_ev_pending = false;
+            }
+            let (pa, dm) = b.scratch.moe_addrs();
+            let fm = b.allow_fused_verify && supports_fused_verify_mb(m) && lcap > 0;
+            let pack = (
+                pa,
+                pa + BATCH_ROUTED_WTS_OFF as u64,
+                pa + BATCH_ROUTED_KEFF_OFF as u64,
+            );
+            let mode = if fm {
+                Router512Mode::BatchMeta { d_slot_row: sr, dm }
+            } else {
+                Router512Mode::Chunked
+            };
+            let gu = launch_moe_router(model, layer, m, pack, mode, b.allow_fused_verify)?;
+            (gu, fm)
+        }
+    };
+    if !is_resident {
+        enqueue_flash_route_d2h(model, layer, m, exec)?;
+    }
+    launch_shared_expert(model, layer, m as i32, fused_sh_gu, fuse_sh_dn)?;
+    if lcap > 0 {
+        if !is_resident {
+            model.ev_hot_moe.reset()?;
+        }
+        match exec {
+            FlashMoeExec::Single(_) => launch_moe_m1_hot(model, layer, fuse_hc, fuse_sh_dn)?,
+            FlashMoeExec::Batch(b) => {
+                let (pa, dm) = b.scratch.moe_addrs();
+                launch_moe_grouped_hot(
+                    model,
+                    layer,
+                    m,
+                    (pa, dm, fuse_meta),
+                    (fuse_hc, fuse_sh_dn),
+                )?;
+            }
+        }
+        if !is_resident {
             model
-                .step_tracker
-                .record_cpu_dominance(model.ev_hot_moe.is_complete()?);
+                .runtime
+                .compute()?
+                .barrier(Some(&model.ev_hot_moe), &[])?;
         }
     }
-    let list = model.runtime.compute()?;
-    model.ws.y_cpu.copy_h2d(
-        &mut model.workspace_arena,
-        list,
-        &model.h_y_cpu,
-        0,
-        hidden * 2,
-        None,
-        &[],
-    )?;
-    Ok(true)
+    Ok(())
 }
 
-fn run_moe_m1_hybrid(
+fn run_flash_moe_step(
     model: &mut LoadedModel,
     layer: usize,
-    mut routes: SingleMoeRoutes<'_>,
+    mut exec: FlashMoeExec<'_>,
 ) -> Result<(), EngineError> {
-    let is_prefill = matches!(routes, SingleMoeRoutes::Prefill);
-    let is_verify = matches!(routes, SingleMoeRoutes::Verify(_));
-    let hidden = model.config.hidden_size as i32;
-    let top_k = model.config.num_experts_per_tok as i32;
-    let num_e = model.config.num_experts as i32;
-    let (mlp_post, sh_post, has_shared, _) = mlp_post_addrs(&model.layers[layer], &model.ws);
-    let fuse_hc_inject = launch_moe_m1_hybrid_gpu(model, layer, (mlp_post, sh_post, has_shared))?;
-
-    let t_rw = std::time::Instant::now();
+    let lcap = model.layer_hot_caps[layer] as usize;
+    let (num_e, top_k) = (
+        model.config.num_experts as usize,
+        model.config.num_experts_per_tok as usize,
+    );
+    let is_resident = MoeLayerMode::for_layer(lcap, num_e) == MoeLayerMode::ResidentGpu;
+    let (m, fuse_hc, record_metrics, res_verify) = match &exec {
+        FlashMoeExec::Single(r) => (
+            1,
+            lcap > 0 && model.dn_quant == ExpertQuant::W4A16G128 && model.config.hc_count == 4,
+            !matches!(r, SingleMoeRoutes::Prefill),
+            false,
+        ),
+        FlashMoeExec::Batch(b) => (
+            b.m,
+            lcap > 0 && b.fuse_hc_inject,
+            b.record_metrics,
+            b.record_metrics,
+        ),
+    };
+    launch_flash_moe_gpu(model, layer, (m, lcap, is_resident, fuse_hc), &mut exec)?;
+    if is_resident {
+        if !fuse_hc {
+            inject_moe_residual(model, layer, m, true, false)?;
+        }
+        let hot_u = if matches!(exec, FlashMoeExec::Single(_)) {
+            top_k
+        } else {
+            (m * top_k).min(num_e)
+        } as u64;
+        model.step_tracker.record_moe_step(
+            record_metrics,
+            res_verify,
+            hot_u,
+            0,
+            0,
+            model.step_bytes.expert_bytes,
+        );
+        return Ok(());
+    }
+    let t0 = std::time::Instant::now();
     model
         .ev_route
         .wait_bounded_spin_us(xedeek_l0::event::ROUTE_SPIN_BUDGET_US)?;
-    if !is_prefill {
-        model.step_tracker.record_route_wait(t_rw.elapsed());
+    if record_metrics {
+        model.step_tracker.record_route_wait(t0.elapsed());
     }
+    match exec {
+        FlashMoeExec::Single(r) => finish_single_hybrid(model, layer, fuse_hc, record_metrics, r),
+        FlashMoeExec::Batch(b) => finish_batch_hybrid(model, b, fuse_hc),
+    }
+}
+
+fn finish_single_hybrid(
+    model: &mut LoadedModel,
+    layer: usize,
+    fuse_hc: bool,
+    record_metrics: bool,
+    mut routes: SingleMoeRoutes<'_>,
+) -> Result<(), EngineError> {
+    let (num_e, top_k) = (
+        model.config.num_experts as usize,
+        model.config.num_experts_per_tok as usize,
+    );
     let rp: RoutedPack =
         *bytemuck::from_bytes(&model.h_routed_pack.as_bytes()[..std::mem::size_of::<RoutedPack>()]);
     let k_eff = (rp.k_eff.max(0) as usize)
-        .min(top_k as usize)
+        .min(top_k)
         .min(MAX_ROUTED_EXPERTS_CAP);
-
     let ids = &rp.ids[..k_eff];
+    let is_verify = matches!(routes, SingleMoeRoutes::Verify(_));
     match &mut routes {
         SingleMoeRoutes::Prefill => {
             model
@@ -472,61 +618,90 @@ fn run_moe_m1_hybrid(
         SingleMoeRoutes::Decode { .. } => {
             model
                 .residency
-                .record_decode_round(layer as u32, ids, 1, top_k as usize)?;
+                .record_decode_round(layer as u32, ids, 1, top_k)?;
         }
         SingleMoeRoutes::Verify(entry) => entry.capture(ids),
     }
     let split = partition_m1_routes(
         &model.residency,
         layer,
-        num_e as usize,
+        num_e,
         true,
         ids,
         &rp.wts[..k_eff],
         true,
     )?;
-    let (hot_slots, _) = split.hot();
-    let (cold_eids, cold_wts) = split.cold();
-    model.step_tracker.record_moe_step(
-        !is_prefill,
-        is_verify,
-        hot_slots.len() as u64,
-        cold_eids.len() as u64,
-        cold_eids.len() as u64,
-        model.step_bytes.expert_bytes,
-    );
-    let has_cold = eval_and_upload_cold_m1(model, layer, cold_eids, cold_wts, is_prefill)?;
-
-    if fuse_hc_inject {
-        if has_cold {
-            let list = model.runtime.compute()?;
-            list.set_profile_tag(OP_TAG_HC_INJECT);
-            hc_block_inject(
-                &model.catalog,
-                list,
-                model.ws.x_hc.addr,
-                model.ws.y_cpu.addr,
-                mlp_post,
-                model.ws.x_hc.addr,
-                hidden,
-                1,
-                None,
-            )?;
-        }
-    } else {
-        inject_moe_residual(model, layer, 1, true, has_cold)?;
-    }
-
+    let ((hot_slots, _), (eids, wts)) = (split.hot(), split.cold());
+    let (h, c) = (hot_slots.len() as u64, eids.len() as u64);
+    finish_hybrid_cold_and_residual(
+        model,
+        (layer, 1),
+        (fuse_hc, record_metrics, is_verify),
+        (h, c, c),
+        ColdEvalWork::M1 { eids, wts },
+    )?;
     if let SingleMoeRoutes::Decode {
-        promo_pending: Some(promo_ev_pending),
+        promo_pending: Some(p),
     } = routes
     {
-        maybe_apply_eplb_swap(model, layer, promo_ev_pending)?;
+        maybe_apply_eplb_swap(model, layer, p)?;
     }
     Ok(())
 }
 
-pub(super) fn maybe_apply_eplb_swap(
+fn finish_batch_hybrid(
+    model: &mut LoadedModel,
+    mut step: BatchMoeStep<'_>,
+    fuse_hc: bool,
+) -> Result<(), EngineError> {
+    let (layer, m) = (step.layer, step.m);
+    let (num_e, top_k) = (
+        model.config.num_experts as usize,
+        model.config.num_experts_per_tok as usize,
+    );
+    let mut pack_copy = [0u8; SIZEOF_BATCH_ROUTED_PACK];
+    pack_copy
+        .copy_from_slice(&step.scratch.h_batch_routed_pack.as_bytes()[..SIZEOF_BATCH_ROUTED_PACK]);
+    let (mut cold, mut captured) = (
+        ColdBatchRoutes::new(),
+        [VerifyRouteEntry::default(); MAX_VERIFY_M],
+    );
+    let hot_unique = collect_batch_routed_pack(
+        &mut model.residency,
+        layer,
+        (m, num_e, top_k),
+        &pack_copy,
+        &mut cold,
+        |t, row_ids, res| {
+            match &mut step.routes {
+                BatchMoeRoutes::Prefill => {
+                    res.record_prefill_token(layer as u32, row_ids, top_k as u32)?;
+                }
+                BatchMoeRoutes::Verify(rows) => rows[t].capture(row_ids),
+                BatchMoeRoutes::Decode => captured[t].capture(row_ids),
+            }
+            Ok(())
+        },
+    )?;
+    let (_, cold_u, cold_v) = cold.stats();
+    finish_hybrid_cold_and_residual(
+        model,
+        (layer, m),
+        (fuse_hc, step.record_metrics, step.record_metrics),
+        (hot_unique, cold_u, cold_v),
+        ColdEvalWork::Batch { m, cold: &cold },
+    )?;
+    if matches!(step.routes, BatchMoeRoutes::Decode) {
+        let it = captured[..m].iter().map(|e| &e.ids[..e.k_eff as usize]);
+        record_decode_rows(&mut model.residency, layer, top_k, it)?;
+        if model.enable_eplb {
+            maybe_apply_eplb_swap(model, layer, step.promo_ev_pending)?;
+        }
+    }
+    Ok(())
+}
+
+fn maybe_apply_eplb_swap(
     model: &mut LoadedModel,
     layer: usize,
     promo_ev_pending: &mut bool,
@@ -541,367 +716,84 @@ pub(super) fn maybe_apply_eplb_swap(
     Ok(())
 }
 
-/// Launches batched (`M = 1..=8`) MoE router top-k (+ optional fused `shared_gu` and/or `M=2..4` batch hot meta).
-pub(crate) fn launch_moe_batch_router(
+fn finish_hybrid_cold_and_residual(
     model: &mut LoadedModel,
-    layer: usize,
-    m: usize,
-    pack_addr: u64,
-    fused_meta_dm: Option<u64>,
-    allow_fused_shared_gu: bool,
-) -> Result<bool, EngineError> {
-    launch_moe_router_impl(
-        model,
-        layer,
-        m,
-        (
-            pack_addr,
-            pack_addr + BATCH_ROUTED_WTS_OFF as u64,
-            pack_addr + BATCH_ROUTED_KEFF_OFF as u64,
-        ),
-        fused_meta_dm,
-        None,
-        allow_fused_shared_gu,
-    )
-}
-
-fn launch_moe_router_impl(
-    model: &mut LoadedModel,
-    layer: usize,
-    m: usize,
-    (pack_addr, wts_addr, keff_addr): (u64, u64, u64),
-    fused_meta_dm: Option<u64>,
-    m1_hot_pack: Option<(u64, u64)>,
-    allow_fused_shared_gu: bool,
-) -> Result<bool, EngineError> {
-    let dl = &model.layers[layer];
-    let hidden = model.config.hidden_size as i32;
-    let (top_k, num_e) = (
-        model.config.num_experts_per_tok as i32,
-        model.config.num_experts as i32,
-    );
-    let shared = dl.shared_expert();
-    let (has_shared, mlp_dhc_active) = (shared.is_some(), dl.mlp_hc.is_dhc_active());
-    let sh_inter = model.config.shared_inter.max(128) as i32;
-    let mlp_post = dl.mlp_hc.post_addr(model.ws.hc_post);
-    let sh_gate_addr = shared.and_then(|sh| sh.gate_w.opt_addr());
-    let shared_gu = shared
-        .filter(|sh| {
-            allow_fused_shared_gu
-                && (1..=4).contains(&m)
-                && supports_fused_router_shared_gu(true, sh.gu_quant, hidden, sh_inter, num_e)
-        })
-        .map(|sh| SharedGuFusedArgs {
-            qw: sh.gu_w.addr,
-            sc: sh.gu_s.addr,
-            out_mid: model.ws.shared_mid.addr,
-            sh_inter,
-        });
-    let d_slot_row = model.d_slot_table.device_addr() + ((layer * (num_e as usize) * 2) as u64);
-    let list = model.runtime.compute()?;
-    list.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
-    if (2..=4).contains(&m) {
-        if let Some(dm) = fused_meta_dm {
-            moe_router_512_topk_mb_with_batch_meta(
-                &model.catalog,
-                list,
-                model.ws.norm.addr,
-                dl.router_w.addr,
-                dl.router_bias.opt_addr(),
-                model.ws.router_logits.addr,
-                pack_addr,
-                wts_addr,
-                Some(keff_addr),
-                num_e,
-                hidden,
-                top_k,
-                model.config.router_use_sigmoid,
-                model.config.norm_topk_prob,
-                model.config.route_scale,
-                model.moe_top_p,
-                model.moe_min_k,
-                sh_gate_addr,
-                Some(mlp_post),
-                has_shared.then_some(model.ws.shared_hc_post.addr),
-                !mlp_dhc_active,
-                d_slot_row,
-                dm,
-                shared_gu,
-                m as i32,
-            )?;
-            return Ok(shared_gu.is_some());
-        }
-    }
-    let (hot_slots, hot_wts) = m1_hot_pack.unzip();
-    moe_router_512_topk_with_hot_pack(
-        &model.catalog,
-        list,
-        model.ws.norm.addr,
-        dl.router_w.addr,
-        dl.router_bias.opt_addr(),
-        model.ws.router_logits.addr,
-        pack_addr,
-        wts_addr,
-        Some(keff_addr),
-        num_e,
-        hidden,
-        top_k,
-        model.config.router_use_sigmoid,
-        model.config.norm_topk_prob,
-        model.config.route_scale,
-        model.moe_top_p,
-        model.moe_min_k,
-        sh_gate_addr,
-        Some(mlp_post),
-        has_shared.then_some(model.ws.shared_hc_post.addr),
-        m as i32,
-        !mlp_dhc_active,
-        m1_hot_pack.map(|_| d_slot_row),
-        hot_slots,
-        hot_wts,
-        shared_gu,
-    )?;
-    Ok(shared_gu.is_some())
-}
-
-fn launch_moe_grouped_dn_hc_inject(
-    model: &mut LoadedModel,
-    layer: usize,
-    m: usize,
-    dm: u64,
-    fuse_shared_dn: bool,
+    (layer, m): (usize, usize),
+    (fuse_hc, record_metrics, is_verify): (bool, bool, bool),
+    (hot_u, cold_u, cold_v): (u64, u64, u64),
+    work: ColdEvalWork<'_>,
 ) -> Result<(), EngineError> {
-    let dl = &model.layers[layer];
-    let hot = dl.hot_experts;
-    let (hidden, inter) = (
-        model.config.hidden_size as i32,
-        model.config.moe_intermediate_size as i32,
+    model.step_tracker.record_moe_step(
+        record_metrics,
+        is_verify,
+        hot_u,
+        cold_u,
+        cold_v,
+        model.step_bytes.expert_bytes,
     );
-    let top_k = model.config.num_experts_per_tok as usize;
-    let mlp_dhc_active = dl.mlp_hc.is_dhc_active();
-    let (mlp_post, sh_post, has_shared, has_sh_gate) = mlp_post_addrs(dl, &model.ws);
-    let mlp_post_stride = dl.mlp_hc.post_stride();
-    let sh_post_stride = if mlp_dhc_active || has_sh_gate { 4 } else { 0 };
-    let sh_dn = fuse_shared_dn
-        .then(|| dl.shared_expert())
-        .flatten()
-        .map(|sh| (model.ws.shared_mid.addr, sh.dn.w.addr, sh.dn.s.addr));
-    let sh_out = (has_shared && !fuse_shared_dn).then_some(model.ws.shared_out.addr);
-    let meta = GroupedHotMeta::from_batch_meta_addr(dm, m, top_k);
-    let list = model.runtime.compute()?;
-    moe_w4a16_down_grouped_accum_hc_inject(
-        &model.catalog,
-        list,
-        model.ws.moe_mid.addr,
-        hot.dn_qw.addr,
-        hot.dn_sc.addr,
-        meta.slots,
-        meta.cnt,
-        meta.tids,
-        meta.pids,
-        meta.wts,
-        meta.hcnt,
-        meta.hpids,
-        model.ws.moe_pair_out.addr,
-        model.ws.x_hc.addr,
-        mlp_post,
-        mlp_post_stride,
-        sh_out,
-        sh_post,
-        sh_post_stride,
-        sh_dn,
-        m as i32,
-        meta.tok_pair_stride,
-        meta.num_groups,
-        hidden,
-        inter,
-    )?;
-    Ok(())
-}
-
-/// Launches batched (`M = 1..=8`) GPU hot-MoE meta build + grouped gate/up + grouped down (or fused HC-inject down).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors batched grouped MoE hot-expert kernel dispatch state"
-)]
-pub(crate) fn launch_moe_grouped_hot(
-    model: &mut LoadedModel,
-    layer: usize,
-    m: usize,
-    pack_addr: u64,
-    dm: u64,
-    meta_ready: bool,
-    fuse_hc_inject: bool,
-    fuse_shared_dn: bool,
-) -> Result<(), EngineError> {
-    let dl = &model.layers[layer];
-    let hot = dl.hot_experts;
-    let (hidden, inter) = (
-        model.config.hidden_size as i32,
-        model.config.moe_intermediate_size as i32,
+    let (has_hot, has_sh) = (
+        model.layer_hot_caps[layer] > 0,
+        model.layers[layer].shared_expert().is_some(),
     );
-    let (top_k, num_e) = (
-        model.config.num_experts_per_tok as usize,
-        model.config.num_experts as usize,
-    );
-    let (wts_addr, keff_addr) = (
-        pack_addr + BATCH_ROUTED_WTS_OFF as u64,
-        pack_addr + BATCH_ROUTED_KEFF_OFF as u64,
-    );
-    let d_slot_row = model.d_slot_table.device_addr() + ((layer * num_e * 2) as u64);
-    let list = model.runtime.compute()?;
-    let meta = if meta_ready {
-        GroupedHotMeta::from_batch_meta_addr(dm, m, top_k)
-    } else {
-        list.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
-        build_batch_hot_meta_dev(
-            &model.catalog,
-            list,
-            (pack_addr, wts_addr, Some(keff_addr)),
-            d_slot_row,
-            dm,
-            (m, top_k),
-        )?
+    let has_work = match &work {
+        ColdEvalWork::M1 { eids, .. } => !eids.is_empty(),
+        ColdEvalWork::Batch { cold, .. } => cold.stats().2 > 0,
+        ColdEvalWork::Prefill { .. } => true,
     };
-    let d = GroupedMoeDispatch {
-        quants: (model.gu_quant, model.dn_quant),
-        activation: MoeActivation::SwiGlu {
-            gate_cap: model.config.swiglu_gate_cap,
-            up_cap: model.config.swiglu_up_cap,
-        },
-        weights: hot.addrs(),
-        meta,
-        io: GroupedMoeIo {
-            x: model.ws.norm.addr,
-            mid: model.ws.moe_mid.addr,
-            pair_out: model.ws.moe_pair_out.addr,
-            y: model.ws.moe_out.addr,
-            ..Default::default()
-        },
-        m: m as i32,
-        hidden,
-        inter,
-        ..Default::default()
-    };
-    list.set_profile_tag(OP_TAG_MOE_W3_GU);
-    dispatch_moe_gu_grouped(&model.catalog, list, &d)?;
-    list.set_profile_tag(OP_TAG_MOE_W4_DN);
-    if fuse_hc_inject {
-        return launch_moe_grouped_dn_hc_inject(model, layer, m, dm, fuse_shared_dn);
-    }
-    Ok(dispatch_moe_dn_grouped(&model.catalog, list, &d, None)?)
-}
-
-/// Collects ordered cold routes and returns the number of distinct hot experts.
-pub(crate) fn collect_batch_cold_routes<F>(
-    model: &mut LoadedModel,
-    layer: usize,
-    m: usize,
-    pack_bytes: &[u8],
-    cold: &mut ColdBatchRoutes,
-    mut on_row: F,
-) -> Result<u64, EngineError>
-where
-    F: FnMut(usize, &[i32], &mut ExpertResidencyTracker) -> Result<(), EngineError>,
-{
-    let (top_k, num_e) = (
-        model.config.num_experts_per_tok as usize,
-        model.config.num_experts as usize,
-    );
-    let ids_all: &[i32] = bytemuck::cast_slice(&pack_bytes[..BATCH_ROUTED_WTS_OFF]);
-    let wts_all: &[f32] =
-        bytemuck::cast_slice(&pack_bytes[BATCH_ROUTED_WTS_OFF..BATCH_ROUTED_KEFF_OFF]);
-    let keff_all: &[i32] =
-        bytemuck::cast_slice(&pack_bytes[BATCH_ROUTED_KEFF_OFF..SIZEOF_BATCH_ROUTED_PACK]);
-    for (t, &keff_raw) in keff_all.iter().enumerate().take(m) {
-        let k_eff = (keff_raw.max(0) as usize)
-            .min(top_k)
-            .min(MAX_ROUTED_EXPERTS_CAP);
-        let row = t * top_k;
-        on_row(t, &ids_all[row..row + k_eff], &mut model.residency)?;
-        cold.push_row(
-            &model.residency,
-            layer,
-            num_e,
-            t,
-            &ids_all[row..row + k_eff],
-            &wts_all[row..row + k_eff],
-        )?;
-    }
-    Ok(cold.stats().0)
-}
-
-/// Evaluates batched cold experts on CPU `SpinPool`, records metrics, and uploads H2D (or zero-fills `moe_out`).
-pub(crate) fn eval_and_upload_cold_moe_batch(
-    model: &mut LoadedModel,
-    layer: usize,
-    m: usize,
-    cold: &ColdBatchRoutes,
-    record_metrics: bool,
-    gpu_wrote_moe_out: bool,
-    has_shared: bool,
-) -> Result<bool, EngineError> {
-    let hidden = model.config.hidden_size as usize;
-    let cpu = model.expert_banks[layer]
-        .host()
-        .filter(|_| cold.stats().2 > 0);
-    if let Some(host) = cpu {
-        let t_cold = std::time::Instant::now();
-        let spec = model.cold_moe_spec();
-        let source = HostColdLayerSource::new(
-            host,
-            model.expert_lens,
+    let has_cold = if let Some(host) = model.expert_banks[layer].host().filter(|_| has_work) {
+        let (spec, lens) = (model.cold_moe_spec(), model.expert_lens);
+        let (gg, dg) = (
             &model.layer_experts_gu_gs[layer],
             &model.layer_experts_dn_gs[layer],
         );
-        let x_u16: &[u16] = bytemuck::cast_slice(&model.h_x_norm.as_bytes()[..m * hidden * 2]);
-        let y_u16: &mut [u16] =
-            bytemuck::cast_slice_mut(&mut model.h_y_cpu.as_bytes_mut()[..m * hidden * 2]);
-        eval_cold_experts_batch(
-            &model.cpu_engine,
-            &source,
-            spec,
-            m,
-            cold.groups(),
-            x_u16,
-            y_u16,
-        )?;
-        if record_metrics {
-            model.step_tracker.record_cpu_cold(t_cold.elapsed());
-            if gpu_wrote_moe_out {
-                model
-                    .step_tracker
-                    .record_cpu_dominance(model.ev_hot_moe.is_complete()?);
-            }
-        }
-        let list = model.runtime.compute()?;
-        let dst = if gpu_wrote_moe_out {
+        let src = HostColdLayerSource::new(host, lens, gg, dg);
+        let check_hot = (record_metrics && has_hot).then_some(&model.ev_hot_moe);
+        let d_dst = if has_hot {
             model.ws.y_cpu
         } else {
             model.ws.moe_out
         };
-        dst.copy_h2d(
-            &mut model.workspace_arena,
+        let list = model.runtime.compute()?;
+        let mut bufs = ColdUploadBufs {
+            h_x_norm: &model.h_x_norm,
+            h_y_cpu: &mut model.h_y_cpu,
+            ws_arena: &mut model.workspace_arena,
             list,
-            &model.h_y_cpu,
-            0,
-            m * hidden * 2,
-            None,
-            &[],
-        )?;
-    } else if !gpu_wrote_moe_out && !has_shared {
-        let slab = model
-            .workspace_arena
-            .slab_mut(model.ws.moe_out.alloc.slab_idx)?;
-        model.runtime.compute()?.fill_zero_at(
-            slab,
-            model.ws.moe_out.alloc.offset + model.ws.moe_out.inner_off,
-            m * hidden * 2,
-            None,
-            &[],
-        )?;
+            d_dst,
+        };
+        let st =
+            eval_and_upload_cold_dev(&model.cpu_engine, &src, spec, work, check_hot, &mut bufs)?;
+        if record_metrics {
+            model.step_tracker.record_cpu_cold(st.elapsed);
+            if has_hot {
+                model.step_tracker.record_cpu_dominance(st.cpu_dominated);
+            }
+        }
+        true
+    } else {
+        if !has_hot && !has_sh {
+            let slab = model
+                .workspace_arena
+                .slab_mut(model.ws.moe_out.alloc.slab_idx)?;
+            let off = model.ws.moe_out.alloc.offset + model.ws.moe_out.inner_off;
+            model.runtime.compute()?.fill_zero_at(
+                slab,
+                off,
+                m * (model.config.hidden_size as usize) * 2,
+                None,
+                &[],
+            )?;
+        }
+        false
+    };
+    if fuse_hc {
+        if has_cold {
+            let hc = model.layers[layer].mlp_hc;
+            inject_hc_block(model, hc.is_dhc_active(), model.ws.y_cpu, hc.hc_post, m)?;
+        }
+        return Ok(());
     }
-    Ok(cpu.is_some())
+    inject_moe_residual(model, layer, m, has_hot, has_cold)
 }
 
 /// Injects batched (`M = 1..=8`) MoE + optional shared-expert + optional CPU cold residual into `ws.x_hc`.
@@ -912,68 +804,39 @@ pub(crate) fn inject_moe_residual(
     gpu_wrote_moe_out: bool,
     has_cold: bool,
 ) -> Result<(), EngineError> {
-    let mlp_dhc_active = model.layers[layer].mlp_hc.is_dhc_active();
-    let hidden = model.config.hidden_size as usize;
-    let (mlp_post, sh_post, has_shared, has_sh_gate) =
-        mlp_post_addrs(&model.layers[layer], &model.ws);
+    let dhc = model.layers[layer].mlp_hc.is_dhc_active();
+    let h = model.config.hidden_size as usize;
+    let (mlp_post, sh_post, has_sh, has_sh_gate) = mlp_post_addrs(&model.layers[layer], &model.ws);
+    let (ws, cat) = (model.ws, &model.catalog);
     let list = model.runtime.compute()?;
     list.set_profile_tag(OP_TAG_HC_INJECT);
-    let y_add = (gpu_wrote_moe_out && has_cold).then_some(model.ws.y_cpu.addr);
+    let y_add = (gpu_wrote_moe_out && has_cold).then_some(ws.y_cpu.addr);
     let moe_active = gpu_wrote_moe_out || has_cold;
-    let count = if mlp_dhc_active { 1 } else { m };
-    for ti in 0..count {
-        let batch_n = if mlp_dhc_active { m as i32 } else { 1 };
-        let xhc_t = model.ws.x_hc.offset_bytes(ti * 4 * hidden * 2).addr;
-        let moe_t = model.ws.moe_out.offset_bytes(ti * hidden * 2).addr;
-        let sh_t = has_shared.then_some(model.ws.shared_out.offset_bytes(ti * hidden * 2).addr);
-        let sh_p = if mlp_dhc_active {
+    for ti in 0..if dhc { 1 } else { m } {
+        let bn = if dhc { m as i32 } else { 1 };
+        let xhc = ws.x_hc.offset_bytes(ti * 8 * h).addr;
+        let moe = ws.moe_out.offset_bytes(ti * 2 * h).addr;
+        let sh = has_sh.then_some(ws.shared_out.offset_bytes(ti * 2 * h).addr);
+        let shp = if dhc {
             sh_post
         } else {
-            has_shared.then_some(if has_sh_gate {
-                model.ws.shared_hc_post.offset_bytes(ti * 16).addr
+            has_sh.then_some(if has_sh_gate {
+                ws.shared_hc_post.offset_bytes(ti * 16).addr
             } else {
                 mlp_post
             })
         };
-        let y_t = y_add.map(|base| base + (ti * hidden * 2) as u64);
-        if moe_active && (has_shared || y_t.is_some()) {
+        let yt = y_add.map(|b| b + (ti * 2 * h) as u64);
+        if moe_active && (has_sh || yt.is_some()) {
             hc_dual_block_inject_with_residual(
-                &model.catalog,
-                list,
-                xhc_t,
-                moe_t,
-                mlp_post,
-                sh_t,
-                sh_p,
-                xhc_t,
-                hidden as i32,
-                batch_n,
-                y_t,
+                cat, list, xhc, moe, mlp_post, sh, shp, xhc, h as i32, bn, yt,
             )?;
-        } else if moe_active {
-            hc_block_inject(
-                &model.catalog,
-                list,
-                xhc_t,
-                moe_t,
-                mlp_post,
-                xhc_t,
-                hidden as i32,
-                batch_n,
-                None,
-            )?;
-        } else if let (Some(so), Some(sp)) = (sh_t, sh_p) {
-            hc_block_inject(
-                &model.catalog,
-                list,
-                xhc_t,
-                so,
-                sp,
-                xhc_t,
-                hidden as i32,
-                batch_n,
-                None,
-            )?;
+        } else if let Some((out, post)) = if moe_active {
+            Some((moe, mlp_post))
+        } else {
+            sh.zip(shp)
+        } {
+            hc_block_inject(cat, list, xhc, out, post, xhc, h as i32, bn, None)?;
         }
     }
     Ok(())
@@ -986,64 +849,17 @@ mod tests {
 
     #[test]
     fn supports_fused_router_shared_gu_accepts_qwen4_512_and_qwen38_640() {
-        // Qwen4-35B-A3B geometry
-        assert!(supports_fused_router_shared_gu(
-            true,
-            WeightQuant::W4A16G128,
-            2048,
-            512,
-            256,
-        ));
-        // Qwen3.8-Flash-Next 180B geometry (`shared_inter = 640`, `H = 2560`, `E = 512`)
-        assert!(supports_fused_router_shared_gu(
-            true,
-            WeightQuant::W4A16G128,
-            2560,
-            640,
-            512,
-        ));
-        // Upper bound and alignment / quant / expert-count rejection guards
-        assert!(supports_fused_router_shared_gu(
-            true,
-            WeightQuant::W4A16G128,
-            2560,
-            1024,
-            512,
-        ));
-        assert!(!supports_fused_router_shared_gu(
-            true,
-            WeightQuant::W4A16G128,
-            2560,
-            1040,
-            512,
-        ));
-        assert!(!supports_fused_router_shared_gu(
-            true,
-            WeightQuant::W4A16G128,
-            2560,
-            648,
-            512,
-        ));
-        assert!(!supports_fused_router_shared_gu(
-            true,
-            WeightQuant::Q8G128,
-            2560,
-            640,
-            512,
-        ));
-        assert!(!supports_fused_router_shared_gu(
-            true,
-            WeightQuant::W4A16G128,
-            2560,
-            640,
-            513,
-        ));
-        assert!(!supports_fused_router_shared_gu(
-            false,
-            WeightQuant::W4A16G128,
-            2560,
-            640,
-            512,
-        ));
+        for (ok, has, q, h, si, ne) in [
+            (true, true, WeightQuant::W4A16G128, 2048, 512, 256),
+            (true, true, WeightQuant::W4A16G128, 2560, 640, 512),
+            (true, true, WeightQuant::W4A16G128, 2560, 1024, 512),
+            (false, true, WeightQuant::W4A16G128, 2560, 1040, 512),
+            (false, true, WeightQuant::W4A16G128, 2560, 648, 512),
+            (false, true, WeightQuant::Q8G128, 2560, 640, 512),
+            (false, true, WeightQuant::W4A16G128, 2560, 640, 513),
+            (false, false, WeightQuant::W4A16G128, 2560, 640, 512),
+        ] {
+            assert_eq!(supports_fused_router_shared_gu(has, q, h, si, ne), ok);
+        }
     }
 }

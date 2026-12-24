@@ -8,8 +8,8 @@ use xedeek_l0::{DeviceArena, Event, EventPool, ImmediateList, L0Context, PinnedH
 use crate::causal_target::{split_expert_bank, ExpertByteLens};
 use crate::flash_next::model_types::{DevSlice, HostLayerColdExperts, LoadedModel, RoutedExperts};
 use crate::moe::{
-    stage_and_copy_expert_swap, ExpertSwapBuffers, ExpertSwapPayload, HotExpertSlices,
-    INDIRECT_SLOT,
+    submit_expert_swap, ExpertSwapBuffers, ExpertSwapCommit, ExpertSwapPayload,
+    HostColdLayerSource, HotExpertSlices, INDIRECT_SLOT,
 };
 pub(crate) use crate::policy::hot_order::{
     seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
@@ -164,23 +164,16 @@ pub(crate) fn execute_expert_swap(
         model.ev_promo.wait()?;
         *promo_ev_pending = false;
     }
-    let swap = model.residency.prepare_swap(dec)?;
     let (l, eid) = (dec.layer_idx as usize, dec.promote_expert as usize);
     let (hot, payload) = match &mut model.expert_banks[l] {
         RoutedExperts::Hybrid(cpu) => {
             let hot = model.layers[l].hot_slices();
-            let raws = cpu.view_raw_bytes(eid, model.expert_lens)?;
-            let gu_gs = (hot.gu_gs.addr != 0).then(|| {
-                let s = &model.layer_experts_gu_gs[l][2 * eid..2 * eid + 2];
-                [s[0], s[1]]
-            });
-            let dn_gs = (hot.dn_gs.addr != 0).then(|| {
-                model.layer_experts_dn_gs[l]
-                    .get(eid)
-                    .copied()
-                    .unwrap_or(0.0)
-            });
-            (hot, ExpertSwapPayload::Packed { raws, gu_gs, dn_gs })
+            let (gg, dg) = (&model.layer_experts_gu_gs[l], &model.layer_experts_dn_gs[l]);
+            let src = HostColdLayerSource::new(cpu, model.expert_lens, gg, dg);
+            (
+                hot,
+                src.swap_payload(eid, hot.gu_gs.addr != 0, hot.dn_gs.addr != 0)?,
+            )
         }
         RoutedExperts::Direct { hot, cold } => (
             *hot,
@@ -196,8 +189,14 @@ pub(crate) fn execute_expert_swap(
     } else {
         model.runtime.compute()?
     };
-    stage_and_copy_expert_swap(
-        &swap,
+    let commit = if mode == ExpertSwapMode::PromptFill {
+        ExpertSwapCommit::PromptFill
+    } else {
+        ExpertSwapCommit::Immediate
+    };
+    submit_expert_swap(
+        &mut model.residency,
+        dec,
         &hot,
         payload,
         &mut ExpertSwapBuffers {
@@ -208,14 +207,9 @@ pub(crate) fn execute_expert_swap(
             ev_promo: &model.ev_promo,
         },
         NO_WAIT,
+        commit,
     )?;
     *promo_ev_pending = true;
-    if mode == ExpertSwapMode::PromptFill {
-        swap.commit(true);
-    } else {
-        swap.begin();
-        model.residency.finish_swap(dec)?;
-    }
     Ok(())
 }
 
@@ -232,11 +226,10 @@ pub(crate) fn apply_prompt_hot_fill(
     let is_cold = !from_sketch && model.residency.is_cold_warmup();
     for l in 0..model.layers.len() {
         let lcap = model.layer_hot_caps[l] as usize;
-        let max_sw = if lcap == 0 || lcap >= num_e {
-            0
-        } else {
-            prompt_fill_swap_budget(lcap, prompt_tokens, is_cold)
-        };
+        if lcap == 0 || lcap >= num_e {
+            continue;
+        }
+        let max_sw = prompt_fill_swap_budget(lcap, prompt_tokens, is_cold);
         if max_sw == 0 {
             continue;
         }

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use bytemuck::{cast_slice, cast_slice_mut};
+use bytemuck::cast_slice;
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
     AttnGateType, Dflash2Kernels, Dflash2TopkCandidatesArgs, ImmediateList, KernelCatalog,
@@ -13,16 +13,15 @@ use crate::causal_target::cpu_moe_fmt_to_expert_quant;
 use crate::dflash2::loader::DFLASH2_TOPK;
 use crate::flash_next::kernels::{
     fused_w4a16_gate_up_silu, hc_block_inject, hc_dual_block_inject_with_residual,
-    moe_router_512_topk_with_hot_pack,
 };
 use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, LoadedModel};
 use crate::flash_next::runtime_ops::run_dynamic_hc_input;
 use crate::moe::{
     build_batch_hot_meta_dev, dispatch_grouped_moe_pair, dispatch_m1_moe_pair,
-    eval_cold_experts_batch, eval_cold_experts_m1, ColdBatchRoutes, ColdMoeSpec,
-    GroupedMoeDispatch, GroupedMoeIo, HotExpertAddrs, M1MoeDispatch, MoeActivation,
-    BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF, GPU_VERIFY_TOPK, MAX_ROUTED_EXPERTS_CAP,
-    SIZEOF_BATCH_ROUTED_PACK,
+    dispatch_router_512_topk, eval_and_upload_cold_dev, ColdBatchRoutes, ColdEvalWork, ColdMoeSpec,
+    ColdUploadBufs, GroupedMoeDispatch, GroupedMoeIo, HotExpertAddrs, M1MoeDispatch, MoeActivation,
+    Router512Dispatch, Router512Mode, BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF, GPU_VERIFY_TOPK,
+    MAX_ROUTED_EXPERTS_CAP, SIZEOF_BATCH_ROUTED_PACK,
 };
 use crate::EngineError;
 
@@ -652,40 +651,31 @@ impl Qwen4MtpRunner {
         let base = self.s.d_batch_routed_pack.device_addr();
         let wts = base + BATCH_ROUTED_WTS_OFF as u64;
         let keff = base + BATCH_ROUTED_KEFF_OFF as u64;
-        let (st, hs, hw) = match hot {
-            Some((a, b, c)) => (Some(a), Some(b), Some(c)),
-            None => (None, None, None),
+        let mode = match hot {
+            Some((d_slot_row, hot_slots, hot_wts)) => Router512Mode::M1HotPack {
+                d_slot_row,
+                hot_slots,
+                hot_wts,
+            },
+            None => Router512Mode::Chunked,
         };
-        let (cat, ws, list, w, c) = (
-            &model.catalog,
-            &model.ws,
-            model.runtime.compute()?,
-            &self.w,
-            &self.cfg,
-        );
-        let (x, rw, rb, rl) = (
-            ws.norm.addr,
-            w.router_w.addr,
-            w.router_bias.opt_addr(),
-            ws.router_logits.addr,
-        );
-        let (ne, h, tk, mi) = (
-            c.num_experts as i32,
-            c.hidden_size as i32,
-            c.num_experts_per_tok as i32,
-            m as i32,
-        );
-        let (sig, norm_p, rsc) = (c.router_use_sigmoid, c.norm_topk_prob, c.route_scale);
-        let (shg, mp, shp, kf) = (
-            w.shared_gate_w.opt_addr(),
-            Some(mlp_post),
-            has_sh.then_some(ws.shared_hc_post.addr),
-            Some(keff),
-        );
-        moe_router_512_topk_with_hot_pack(
-            cat, list, x, rw, rb, rl, base, wts, kf, ne, h, tk, sig, norm_p, rsc, 1.0, tk, shg, mp,
-            shp, mi, false, st, hs, hw, None,
-        )?;
+        let (ws, w, c) = (&model.ws, &self.w, &self.cfg);
+        let d = Router512Dispatch {
+            x: ws.norm.addr,
+            router_w: w.router_w.addr,
+            router_bias: w.router_bias.opt_addr(),
+            router_logits: ws.router_logits.addr,
+            out_ids: base,
+            out_wts: wts,
+            out_keff: Some(keff),
+            m,
+            shared_gate_w: w.shared_gate_w.opt_addr(),
+            hc_post: Some((mlp_post, true)),
+            shared_hc_post: has_sh.then_some(ws.shared_hc_post.addr),
+            mode,
+            ..Router512Dispatch::from_config(c)
+        };
+        dispatch_router_512_topk(&model.catalog, model.runtime.compute()?, &d)?;
         Ok((base, wts, keff))
     }
 
@@ -749,8 +739,6 @@ impl Qwen4MtpRunner {
             .ev_route
             .wait_bounded_spin_us(xedeek_l0::event::ROUTE_SPIN_BUDGET_US)?;
 
-        let x: &[u16] = cast_slice(&model.h_x_norm.as_bytes()[..act_b]);
-        let y: &mut [u16] = cast_slice_mut(&mut model.h_y_cpu.as_bytes_mut()[..act_b]);
         let rp = self.s.h_batch_routed_pack.as_bytes();
         let ids_all: &[i32] = cast_slice(&rp[..BATCH_ROUTED_WTS_OFF]);
         let wts_all: &[f32] = cast_slice(&rp[BATCH_ROUTED_WTS_OFF..BATCH_ROUTED_KEFF_OFF]);
@@ -763,59 +751,50 @@ impl Qwen4MtpRunner {
             inter,
             ..Default::default()
         };
-        let source = &self.w.experts;
-
-        if m == 1 {
-            let k_eff = (keff_all[0].max(0) as usize).min(cap);
-            let mut eids = [0usize; MAX_ROUTED_EXPERTS_CAP];
-            let mut wts = [0.0f32; MAX_ROUTED_EXPERTS_CAP];
-            let mut n = 0usize;
-            for (&eid, &wt) in ids_all[..k_eff].iter().zip(&wts_all[..k_eff]) {
-                if (0..num_e).contains(&eid) {
-                    eids[n] = eid as usize;
-                    wts[n] = wt;
-                    n += 1;
+        let list = model.runtime.compute()?;
+        let mut bufs = ColdUploadBufs {
+            h_x_norm: &model.h_x_norm,
+            h_y_cpu: &mut model.h_y_cpu,
+            ws_arena: &mut model.workspace_arena,
+            list,
+            d_dst: model.ws.moe_out,
+        };
+        let (mut eids, mut wts, mut n, mut cold) = (
+            [0; MAX_ROUTED_EXPERTS_CAP],
+            [0.0; MAX_ROUTED_EXPERTS_CAP],
+            0,
+            ColdBatchRoutes::new(),
+        );
+        for (tok, &k_raw) in keff_all.iter().enumerate().take(m) {
+            let (ke, base) = ((k_raw.max(0) as usize).min(cap), tok * tk);
+            for (&eid, &wt) in ids_all[base..base + ke]
+                .iter()
+                .zip(&wts_all[base..base + ke])
+                .filter(|(&e, _)| (0..num_e).contains(&e))
+            {
+                if m == 1 {
+                    (eids[n], wts[n], n) = (eid as usize, wt, n + 1);
+                } else {
+                    cold.push(tok, eid as usize, wt);
                 }
-            }
-            if n == 0 {
-                y.fill(0);
-            } else {
-                eval_cold_experts_m1(
-                    &model.cpu_engine,
-                    &source,
-                    spec,
-                    &eids[..n],
-                    &wts[..n],
-                    x,
-                    y,
-                )?;
-            }
-        } else {
-            let mut cold = ColdBatchRoutes::new();
-            for (tok, &k_raw) in keff_all.iter().enumerate().take(m) {
-                let k_eff = (k_raw.max(0) as usize).min(cap);
-                let base = tok * tk;
-                for (&eid, &wt) in ids_all[base..base + k_eff]
-                    .iter()
-                    .zip(&wts_all[base..base + k_eff])
-                {
-                    if (0..num_e).contains(&eid) {
-                        cold.push(tok, eid as usize, wt);
-                    }
-                }
-            }
-            if cold.stats().2 == 0 {
-                y.fill(0);
-            } else {
-                eval_cold_experts_batch(&model.cpu_engine, &source, spec, m, cold.groups(), x, y)?;
             }
         }
-        let list = model.runtime.compute()?;
-        let arena = &mut model.workspace_arena;
-        model
-            .ws
-            .moe_out
-            .copy_h2d(arena, list, &model.h_y_cpu, 0, act_b, None, &[])?;
+        let work = if m == 1 {
+            (n > 0).then_some(ColdEvalWork::M1 {
+                eids: &eids[..n],
+                wts: &wts[..n],
+            })
+        } else {
+            (cold.stats().2 > 0).then_some(ColdEvalWork::Batch { m, cold: &cold })
+        };
+        if let Some(w) = work {
+            let source = &self.w.experts;
+            eval_and_upload_cold_dev(&model.cpu_engine, &source, spec, w, None, &mut bufs)?;
+        } else {
+            bufs.h_y_cpu.as_bytes_mut()[..act_b].fill(0);
+            bufs.d_dst
+                .copy_h2d(bufs.ws_arena, bufs.list, bufs.h_y_cpu, 0, act_b, None, &[])?;
+        }
         Ok(())
     }
 
@@ -827,10 +806,12 @@ impl Qwen4MtpRunner {
         mlp_post: u64,
         [gu_qw, gu_sc, dn_qw, dn_sc, st]: [DevSlice; 5],
     ) -> Result<(), EngineError> {
-        let h = self.cfg.hidden_size as i32;
-        let inter = self.cfg.moe_intermediate_size as i32;
-        let tk = self.cfg.num_experts_per_tok as i32;
-        let act = MoeActivation::SwiGlu {
+        let (h, inter, tk) = (
+            self.cfg.hidden_size as i32,
+            self.cfg.moe_intermediate_size as i32,
+            self.cfg.num_experts_per_tok as i32,
+        );
+        let activation = MoeActivation::SwiGlu {
             gate_cap: self.cfg.swiglu_gate_cap,
             up_cap: self.cfg.swiglu_up_cap,
         };
@@ -845,19 +826,27 @@ impl Qwen4MtpRunner {
             cpu_moe_fmt_to_expert_quant(self.w.gu_fmt),
             cpu_moe_fmt_to_expert_quant(self.w.dn_fmt),
         );
-        if m == 1 {
-            let hs = model.ws.hot_pack.addr;
-            let hw = model
+        let (hs, hw) = (
+            model.ws.hot_pack.addr,
+            model
                 .ws
                 .hot_pack
                 .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4)
-                .addr;
-            self.launch_mtp_router(model, 1, mlp_post, has_sh, Some((st.addr, hs, hw)))?;
-            self.launch_mtp_shared_expert(model, 1, h)?;
-            let (cat, ws, list) = (&model.catalog, &model.ws, model.runtime.compute()?);
+                .addr,
+        );
+        let (pack, wts, keff) = self.launch_mtp_router(
+            model,
+            m,
+            mlp_post,
+            has_sh,
+            (m == 1).then_some((st.addr, hs, hw)),
+        )?;
+        self.launch_mtp_shared_expert(model, m as i32, h)?;
+        let (cat, ws, list) = (&model.catalog, &model.ws, model.runtime.compute()?);
+        if m == 1 {
             let d = M1MoeDispatch {
                 quants,
-                activation: act,
+                activation,
                 weights,
                 x: ws.norm.addr,
                 mid: ws.moe_mid.addr,
@@ -871,29 +860,28 @@ impl Qwen4MtpRunner {
             };
             return Ok(dispatch_m1_moe_pair(cat, list, &d, None)?);
         }
-        let (pack, wts, keff) = self.launch_mtp_router(model, m, mlp_post, has_sh, None)?;
-        self.launch_mtp_shared_expert(model, m as i32, h)?;
-        let (cat, ws, list) = (&model.catalog, &model.ws, model.runtime.compute()?);
+        let dm = self.s.d_batch_meta.device_addr();
         let meta = build_batch_hot_meta_dev(
             cat,
             list,
             (pack, wts, Some(keff)),
             st.addr,
-            self.s.d_batch_meta.device_addr(),
+            dm,
             (m, tk as usize),
         )?;
+        let io = GroupedMoeIo {
+            x: ws.norm.addr,
+            mid: ws.moe_mid.addr,
+            pair_out: ws.moe_pair_out.addr,
+            y: ws.moe_out.addr,
+            ..Default::default()
+        };
         let d = GroupedMoeDispatch {
             quants,
-            activation: act,
+            activation,
             weights,
             meta,
-            io: GroupedMoeIo {
-                x: ws.norm.addr,
-                mid: ws.moe_mid.addr,
-                pair_out: ws.moe_pair_out.addr,
-                y: ws.moe_out.addr,
-                ..Default::default()
-            },
+            io,
             m: m as i32,
             hidden: h,
             inter,

@@ -313,4 +313,20 @@ impl PrefillMoeScratch {
             self.cold_off[e] -= self.cold_cnt[e];
         }
     }
+
+    /// Iterates non-empty CSR cold-expert `(eid, tok_ids, wts)` groups, optionally skipping GPU-masked experts.
+    pub(crate) fn cold_csr_groups(
+        &self,
+        num_e: usize,
+        skip_gpu_masked: bool,
+    ) -> impl Iterator<Item = (usize, &[usize], &[f32])> {
+        (0..num_e)
+            .filter(move |&e| {
+                self.cold_cnt[e] > 0 && (!skip_gpu_masked || self.gpu_cold_mask[e] == 0)
+            })
+            .map(|e| {
+                let (o, c) = (self.cold_off[e] as usize, self.cold_cnt[e] as usize);
+                (e, &self.cold_tok_ids[o..o + c], &self.cold_wts[o..o + c])
+            })
+    }
 }

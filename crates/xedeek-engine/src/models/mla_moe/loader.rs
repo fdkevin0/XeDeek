@@ -21,13 +21,12 @@ use crate::flash_next::prep::budget::{
     compute_auto_vram_cap_bytes, PREFILL_CHUNK_M, VRAM_ARENA_ALIGN,
 };
 use crate::linear_dispatch::{upload_packed_linear_arena, LinearWeight, WeightQuant};
-use crate::models::hybrid_moe_exec::{
-    upload_initial_hot_experts, HotExpertSlices, HybridMoeExec, HybridMoeExecConfig,
-    MoeDeviceScratch, OwnedExpertStore, OwnedLayerExperts,
-};
 use crate::models::loader::load_embed_and_lm_head;
 use crate::models::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
-use crate::moe::SIZEOF_PREFILL_MOE_META;
+use crate::moe::{
+    alloc_hot_experts, upload_initial_hot_experts, MoeDeviceScratch, MoeExecConfig, MoeExecutor,
+    OwnedLayerExperts, SIZEOF_PREFILL_MOE_META,
+};
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::workspace_layout::{define_arena_workspace, ArenaLayout, ArenaPlanner};
 use crate::EngineError;
@@ -262,7 +261,7 @@ struct MlaDeviceState {
     ws_arena: DeviceArena,
     layers: Vec<MlaLayerWeights>,
     final_norm: DevSlice,
-    moe_exec: HybridMoeExec,
+    moe_exec: MoeExecutor,
     ws: MlaWorkspace,
 }
 
@@ -299,16 +298,30 @@ fn load_mla_device_state(
 
     let moe_exec = {
         let list = runtime.compute()?;
-        let init = MlaMoeExecInit {
-            dims: spec.dims,
-            hot_cap: spec.hot_cap,
-            gu_quant: spec.gu_quant,
-            dn_quant: spec.dn_quant,
-            lens: spec.lens,
-            enable_eplb: spec.opts.enable_eplb,
-            cpu_threads: spec.opts.cpu_threads,
+        let moe_cfg = MoeExecConfig {
+            num_moe_layers: spec.dims.moe_layers.max(1),
+            dn_split_k: if (spec.dims.moe_inter / 128).is_multiple_of(4) {
+                4
+            } else {
+                0
+            },
+            ..MoeExecConfig::from_model_cfg(
+                spec.cfg,
+                spec.hot_cap,
+                (spec.gu_quant, spec.dn_quant),
+                spec.dims.prefill_chunk_m,
+                spec.opts.enable_eplb,
+            )
         };
-        build_mla_moe_exec(ctx, list, &init, residency, host_layers, h_slot_table)?
+        MoeExecutor::new(
+            ctx,
+            list,
+            moe_cfg,
+            residency,
+            host_layers,
+            spec.opts.cpu_threads,
+            h_slot_table,
+        )?
     };
 
     Ok(MlaDeviceState {
@@ -383,16 +396,6 @@ struct MlaUploadCtx<'a> {
     lens: ExpertByteLens,
     hot_cap: usize,
     init_order: &'a [u32],
-}
-
-struct MlaMoeExecInit {
-    dims: MlaDims,
-    hot_cap: usize,
-    gu_quant: ExpertQuant,
-    dn_quant: ExpertQuant,
-    lens: ExpertByteLens,
-    enable_eplb: bool,
-    cpu_threads: usize,
 }
 
 fn open_mla_checkpoint(hf_dir: &Path) -> Result<(HfDirManifest, CheckpointSource), EngineError> {
@@ -992,29 +995,12 @@ fn load_mla_ffn_pass(
         false,
         dims.num_experts,
     )?;
-    let hot = HotExpertSlices {
-        gu_qw: p.alloc_slice(if has_hot {
-            uctx.hot_cap * uctx.lens.gu_qw
-        } else {
-            0
-        })?,
-        gu_sc: p.alloc_slice(if has_hot {
-            uctx.hot_cap * uctx.lens.gu_sc
-        } else {
-            0
-        })?,
-        dn_qw: p.alloc_slice(if has_hot {
-            uctx.hot_cap * uctx.lens.dn_qw
-        } else {
-            0
-        })?,
-        dn_sc: p.alloc_slice(if has_hot {
-            uctx.hot_cap * uctx.lens.dn_sc
-        } else {
-            0
-        })?,
-        ..Default::default()
-    };
+    let hot = alloc_hot_experts(
+        p,
+        uctx.hot_cap,
+        uctx.lens,
+        (ExpertQuant::W4A16G128, ExpertQuant::W4A16G128),
+    )?;
     if p.is_upload() {
         let (gu_bank, dn_bank) = load_moe_experts_layer(
             uctx.loader,
@@ -1051,45 +1037,4 @@ fn load_mla_ffn_pass(
         hot,
         shared_mlp,
     }))
-}
-
-fn build_mla_moe_exec(
-    ctx: &L0Context,
-    list: &mut ImmediateList,
-    init: &MlaMoeExecInit,
-    residency: ExpertResidencyTracker,
-    host_layers: Vec<OwnedLayerExperts>,
-    h_slot_table: Vec<i16>,
-) -> Result<HybridMoeExec, EngineError> {
-    let dims = init.dims;
-    let dn_split_k = if (dims.moe_inter / 128).is_multiple_of(4) {
-        4
-    } else {
-        0
-    };
-    HybridMoeExec::new(
-        ctx,
-        list,
-        HybridMoeExecConfig {
-            num_moe_layers: dims.moe_layers.max(1),
-            num_experts: dims.num_experts,
-            hot_cap: init.hot_cap,
-            top_k: dims.top_k,
-            hidden: dims.hidden,
-            inter: dims.moe_inter,
-            max_chunk_m: dims.prefill_chunk_m,
-            gu_quant: init.gu_quant,
-            dn_quant: init.dn_quant,
-            swiglu_gate_cap: 0.0,
-            swiglu_up_cap: 0.0,
-            enable_eplb: init.enable_eplb,
-            use_dynamic_keff: false,
-            dn_split_k,
-            enable_verify_batch: false,
-        },
-        residency,
-        OwnedExpertStore::new(host_layers, init.lens),
-        init.cpu_threads,
-        h_slot_table,
-    )
 }

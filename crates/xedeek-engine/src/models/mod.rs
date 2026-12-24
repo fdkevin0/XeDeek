@@ -3,7 +3,6 @@
 pub(crate) mod causal;
 pub mod composable;
 pub mod cpu_ref;
-pub(crate) mod hybrid_moe_exec;
 pub(crate) mod loader;
 pub(crate) mod nvme_cache;
 

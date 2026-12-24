@@ -11,10 +11,10 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, DevSlice, PrefixRestore};
-use crate::models::hybrid_moe_exec::MoePass;
 use crate::models::nvme_cache::{
     l1_lcp_prefix_len, restore_arena_segments, save_device_segments, SegmentSrc,
 };
+use crate::moe::MoePass;
 use crate::EngineError;
 
 use state::{MlaLayerWeights, MlaMoeState};

@@ -13,11 +13,10 @@ use crate::flash_next::model_types::{
 };
 use crate::flash_next::prep::budget::VRAM_ARENA_ALIGN;
 use crate::moe::{
-    dispatch_grouped_moe_pair, ColdMoeSpec, GpuColdEntry, GroupedHotMeta, GroupedMoeDispatch,
-    GroupedMoeIo, HotExpertAddrs, MoeActivation, MoeMetaMut, PrefillMoeScratch,
-    PreparedColdPrefill, LBL_META_MAX_GROUPS, LBL_WINDOW_TOKENS, PREFILL_CHUNK_M,
-    PREFILL_META_GROUP_STRIDE, PREFILL_META_MAX_GROUPS, SIZEOF_LBL_MOE_WAVE_META,
-    SIZEOF_PREFILL_MOE_META,
+    dispatch_grouped_moe_pair, GpuColdEntry, GroupedHotMeta, GroupedMoeDispatch, GroupedMoeIo,
+    HotExpertAddrs, MoeActivation, MoeMetaMut, PrefillMoeScratch, PreparedColdPrefill,
+    LBL_META_MAX_GROUPS, LBL_WINDOW_TOKENS, PREFILL_CHUNK_M, PREFILL_META_GROUP_STRIDE,
+    PREFILL_META_MAX_GROUPS, SIZEOF_LBL_MOE_WAVE_META, SIZEOF_PREFILL_MOE_META,
 };
 use crate::policy::{
     BranchReadyUs, CostCurve, DeviceTopologyProfile, ExpertStorage, ExpertWork,
@@ -543,24 +542,6 @@ fn prepare_chunk_wave_geom(
     })
 }
 
-fn build_cpu_cold_prefill<'a>(
-    source: &'a HostColdLayerSource<'a>,
-    spec: ColdMoeSpec,
-    sc: &'a PrefillMoeScratch,
-    num_e: usize,
-) -> Result<Option<PreparedColdPrefill<'a>>, EngineError> {
-    PreparedColdPrefill::build(
-        source,
-        spec,
-        (0..num_e)
-            .filter(|&e| sc.cold_cnt[e] > 0 && sc.gpu_cold_mask[e] == 0)
-            .map(|e| {
-                let (o, c) = (sc.cold_off[e] as usize, sc.cold_cnt[e] as usize);
-                (e, &sc.cold_tok_ids[o..o + c], &sc.cold_wts[o..o + c])
-            }),
-    )
-}
-
 /// Partitions cold experts and executes concurrent CPU sparse-tail + 2-bank PCIe wave streaming.
 pub(super) fn run_cold_waves(
     model: &mut LoadedModel,
@@ -615,7 +596,7 @@ pub(super) fn run_cold_waves(
         &model.layer_experts_dn_gs[layer][..],
     );
     let source = HostColdLayerSource::new(host, lens, lgs.0, lgs.1);
-    let cpu_g = build_cpu_cold_prefill(&source, spec, sc, num_e)?;
+    let cpu_g = PreparedColdPrefill::build(&source, spec, sc.cold_csr_groups(num_e, true))?;
     let (has_cpu, row_b) = (cpu_g.is_some(), geom.total_m * h * 2);
     let x_u16: &[u16] = bytemuck::cast_slice(&x_buf.as_bytes()[..row_b]);
     let y_u16: &mut [u16] = bytemuck::cast_slice_mut(&mut y_buf.as_bytes_mut()[..row_b]);

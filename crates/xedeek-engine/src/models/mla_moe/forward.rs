@@ -9,8 +9,8 @@ use crate::linear_dispatch::WeightQuant;
 use crate::models::causal::{
     finalize_last_token_lm_head, rmsnorm_f16, run_prefill_chunks, update_l1_cached_tokens,
 };
-use crate::models::hybrid_moe_exec::MoePass;
 use crate::models::loader::stage_embed_to_dev;
+use crate::moe::{MoeGpuCtx, MoePass, RoutedStep};
 use crate::EngineError;
 
 use super::state::{
@@ -487,18 +487,23 @@ fn run_mla_ffn(
                     mla.router_noaux_tc(list, &router_args, None, &[])?;
                 }
             }
+            let mut gpu = MoeGpuCtx {
+                weight_arena: &mut st.weight_arena,
+                ws_arena: &mut st.ws_arena,
+                runtime: &mut st.runtime,
+                catalog: &st.catalog,
+            };
             st.moe_exec.exec_routed(
-                moe.moe_layer_idx,
-                m,
-                &moe.hot,
-                &sc,
-                &mut st.weight_arena,
-                &mut st.ws_arena,
-                &mut st.runtime,
-                &st.catalog,
-                st.ws.d_norm,
-                st.ws.d_residual.addr,
-                pass,
+                &RoutedStep {
+                    moe_idx: moe.moe_layer_idx,
+                    m,
+                    hot: &moe.hot,
+                    sc: &sc,
+                    d_norm: st.ws.d_norm,
+                    d_res: st.ws.d_residual.addr,
+                    pass,
+                },
+                &mut gpu,
             )?;
             if let Some(ref sh) = moe.shared_mlp {
                 let list = st.runtime.compute()?;

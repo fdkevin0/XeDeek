@@ -4,8 +4,8 @@ use xedeek_core::ModelConfig;
 use xedeek_l0::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
 
 use crate::causal_target::DevSlice;
-use crate::models::hybrid_moe_exec::MoeDeviceScratch;
 use crate::models::loader::upload_rope_tables_arena;
+use crate::moe::MoeDeviceScratch;
 use crate::workspace_layout::{define_arena_workspace, ArenaLayout};
 use crate::EngineError;
 

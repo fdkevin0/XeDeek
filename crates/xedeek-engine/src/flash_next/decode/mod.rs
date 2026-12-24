@@ -8,7 +8,7 @@ mod sparse_qsa_nvme;
 pub use batch::forward_batch_decode_slots;
 pub(crate) use batch::run_target_moe;
 #[cfg(test)]
-pub(crate) use batch::supports_fused_verify_mb;
+pub(crate) use moe::supports_fused_verify_mb;
 
 use xedeek_core::AttnGateType;
 
@@ -37,7 +37,7 @@ use crate::flash_next::sparse_qsa::{
 use crate::linear_dispatch::WeightQuant;
 use crate::EngineError;
 
-use self::moe::run_moe_m1;
+use self::moe::{run_single_moe_step, SingleMoeRoutes};
 
 /// Per-slot input descriptor for one batched `M = B` (`k = 0`) decode step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1046,7 +1046,14 @@ pub(super) fn run_layers_m1_slot(
         }
 
         run_layer_post_attn(model, dl, 1, fuse_attn_hc)?;
-        run_moe_m1(model, l, allow_eplb, is_prefill, &mut promo_ev_pending)?;
+        let routes = if is_prefill {
+            SingleMoeRoutes::Prefill
+        } else {
+            SingleMoeRoutes::Decode {
+                promo_pending: (allow_eplb && model.enable_eplb).then_some(&mut promo_ev_pending),
+            }
+        };
+        run_single_moe_step(model, l, routes)?;
         if l == 0 && ple_overlap {
             stage_ple_host_slot(model, slot, &[clamped_tok], pos)?;
         }

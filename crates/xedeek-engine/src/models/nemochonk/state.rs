@@ -3,15 +3,14 @@
 use std::path::PathBuf;
 
 use xedeek_core::ModelConfig;
-use xedeek_cpu_moe::CpuMoeEngine;
-use xedeek_l0::{DeviceArena, Event, EventPool, KernelCatalog, L0Runtime, PinnedHostBuffer};
+use xedeek_l0::{DeviceArena, KernelCatalog, L0Runtime, PinnedHostBuffer};
 
 use crate::causal_target::{AdaptiveKMode, DevSlice};
 use crate::flash_next::prep::budget::DEFAULT_VRAM_HEADROOM_BYTES;
 use crate::flash_next::verify::mtp_k::MtpAdaptiveKController;
 use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
-use crate::policy::{ExpertResidencyTracker, SwapDecision};
+use crate::moe::{HotExpertSlices, MoeExecutor, OwnedLayerExperts, SplitMoeScratch};
 
 /// Maximum tokens per prefill chunk (`M <= 128` keeps FP32 3-stream + GDP workspace compact).
 pub(crate) const NEMOCHONK_PREFILL_CHUNK_M: usize = 128;
@@ -130,10 +129,7 @@ pub(crate) struct MoeWeights {
     pub(crate) up_proj: LinearWeight,
     pub(crate) shared_w1: LinearWeight,
     pub(crate) shared_w2: LinearWeight,
-    pub(crate) hot_w1_qw: DevSlice,
-    pub(crate) hot_w1_sc: DevSlice,
-    pub(crate) hot_w2_qw: DevSlice,
-    pub(crate) hot_w2_sc: DevSlice,
+    pub(crate) hot: HotExpertSlices,
 }
 
 /// Orthogonal token-mixer device weights for one [`NemoChonkBlockWeights`] block.
@@ -207,14 +203,6 @@ impl NemoChonkBlockWeights {
     }
 }
 
-/// Host-resident native `MXFP4_G32` expert weights for one MoE layer (zero dequantization).
-pub(crate) struct ColdMxfp4Layer {
-    pub(crate) w1_qw: Vec<u32>,
-    pub(crate) w1_sc: Vec<u8>,
-    pub(crate) w2_qw: Vec<u32>,
-    pub(crate) w2_sc: Vec<u8>,
-}
-
 /// Embedded Depth-3 MoE MTP layer (`mtp_layers.0`) weights (dense in VRAM, experts in host RAM).
 pub(crate) struct MtpLayerDevice {
     pub(crate) norm_e: DevSlice,
@@ -226,7 +214,7 @@ pub(crate) struct MtpLayerDevice {
     pub(crate) dsa: DsaWeights,
     pub(crate) ffn_norm: DevSlice,
     pub(crate) moe: MoeWeights,
-    pub(crate) cold: ColdMxfp4Layer,
+    pub(crate) cold: OwnedLayerExperts,
 }
 
 /// Diagnostic probe snapshot captured from selected blocks during golden parity verification.
@@ -289,24 +277,9 @@ pub(crate) struct NemoChonkWorkspace {
     pub(crate) d_dense_mid: DevSlice,
     pub(crate) d_shared_mid: DevSlice,
     pub(crate) d_shared_out: DevSlice,
-    pub(crate) d_latent_in: DevSlice,
-    pub(crate) d_latent_out: DevSlice,
     pub(crate) d_latent_norm: DevSlice,
     pub(crate) d_routed_out: DevSlice,
-    pub(crate) d_y_cpu: DevSlice,
-    pub(crate) d_router_ids: DevSlice,
-    pub(crate) d_router_wts: DevSlice,
-    pub(crate) d_hot_ids: DevSlice,
-    pub(crate) d_hot_wts: DevSlice,
-    pub(crate) d_moe_mid: DevSlice,
-    pub(crate) d_moe_pair_out: DevSlice,
-    pub(crate) d_grp_slots: DevSlice,
-    pub(crate) d_grp_cnt: DevSlice,
-    pub(crate) d_grp_tok_ids: DevSlice,
-    pub(crate) d_grp_pair_ids: DevSlice,
-    pub(crate) d_grp_wts: DevSlice,
-    pub(crate) d_tok_cnt: DevSlice,
-    pub(crate) d_tok_pair_ids: DevSlice,
+    pub(crate) moe: SplitMoeScratch,
     pub(crate) d_mtp_x: DevSlice,
     pub(crate) d_mtp_res: DevSlice,
     pub(crate) d_mtp_h_a: DevSlice,
@@ -317,19 +290,7 @@ pub(crate) struct NemoChonkWorkspace {
     /// Per-GDP-layer post-step `rec_state` snapshots (`3 * H * 64 * 128 * 4` each, empty if `!has_mtp`).
     pub(crate) d_gdp_rec_snaps: Vec<DevSlice>,
     pub(crate) h_embed_stage: PinnedHostBuffer,
-    pub(crate) h_router_ids: PinnedHostBuffer,
-    pub(crate) h_router_wts: PinnedHostBuffer,
-    pub(crate) h_latent_in: PinnedHostBuffer,
-    pub(crate) h_y_cpu: PinnedHostBuffer,
-    pub(crate) h_hot_ids: PinnedHostBuffer,
-    pub(crate) h_hot_wts: PinnedHostBuffer,
-    pub(crate) h_grp_meta: PinnedHostBuffer,
-    pub(crate) h_promo_stage: PinnedHostBuffer,
     pub(crate) h_gdp_ckpt_stage: PinnedHostBuffer,
-    pub(crate) _ev_pool: EventPool,
-    pub(crate) ev_route: Event,
-    pub(crate) ev_hot_moe: Event,
-    pub(crate) ev_promo: Event,
 }
 
 /// Hybrid GPU-hot + CPU-cold `MXFP4_G32` Mistral 5 (`NemoChonk`) target implementing
@@ -342,8 +303,6 @@ pub struct NemoChonkTarget {
     pub(crate) embed_tokens_f16: Vec<u8>,
     pub(crate) max_ctx: usize,
     pub(crate) prefill_chunk_m: usize,
-    pub(crate) hot_cap: usize,
-    pub(crate) enable_eplb: bool,
     pub(crate) weight_arena: DeviceArena,
     pub(crate) state_arena: DeviceArena,
     pub(crate) ws_arena: DeviceArena,
@@ -351,11 +310,8 @@ pub struct NemoChonkTarget {
     pub(crate) final_norm: DevSlice,
     pub(crate) lm_head: LmHeadDevice,
     pub(crate) blocks: Vec<NemoChonkBlockWeights>,
-    pub(crate) cold_layers: Vec<ColdMxfp4Layer>,
-    pub(crate) residency: ExpertResidencyTracker,
+    pub(crate) moe_exec: MoeExecutor,
     pub(crate) hot_order_path: Option<PathBuf>,
-    pub(crate) pending_promo: Option<SwapDecision>,
-    pub(crate) cpu_engine: CpuMoeEngine,
     pub(crate) mtp: Option<MtpLayerDevice>,
     pub(crate) mtp_seq_pos: usize,
     pub(crate) mtp_ctrl: MtpAdaptiveKController,

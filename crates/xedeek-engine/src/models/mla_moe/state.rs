@@ -9,10 +9,10 @@ use crate::causal_target::DevSlice;
 use crate::flash_next::prep::budget::DEFAULT_VRAM_HEADROOM_BYTES;
 use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
-use crate::models::hybrid_moe_exec::{HotExpertSlices, HybridMoeExec, MoeDeviceScratch};
 use crate::models::nvme_cache::{
     NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS,
 };
+use crate::moe::{HotExpertSlices, MoeDeviceScratch, MoeExecutor};
 
 /// Compressed MLA KV latent rank (`512`).
 pub const MLA_KV_LORA_RANK: usize = 512;
@@ -165,7 +165,7 @@ pub(crate) struct MlaMoeState {
     pub(crate) layers: Vec<MlaLayerWeights>,
     pub(crate) final_norm: DevSlice,
     pub(crate) lm_head: LmHeadDevice,
-    pub(crate) moe_exec: HybridMoeExec,
+    pub(crate) moe_exec: MoeExecutor,
     pub(crate) ws: MlaWorkspace,
     pub(crate) cached_tokens: Vec<i32>,
     pub(crate) nvme_cache: NvmeStateCache,

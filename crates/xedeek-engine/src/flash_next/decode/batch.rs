@@ -4,7 +4,7 @@ use crate::causal_target::ExpertQuant;
 use crate::flash_next::kernels::gdn_ab_proj_f16;
 use crate::flash_next::model_config_types::MAX_FLASH_NEXT_BATCH_SIZE;
 use crate::flash_next::model_types::{
-    BatchDecodeScratch, GdnLayerDeviceWeights, LoadedModel, MoeLayerMode, QsaLayerDeviceWeights,
+    BatchDecodeScratch, GdnLayerDeviceWeights, LoadedModel, QsaLayerDeviceWeights,
     TokenMixerDeviceWeights,
 };
 use crate::flash_next::runtime_ops::{ensure_kv_backing_for_range_slot, stage_token_embeddings};
@@ -13,18 +13,13 @@ use crate::flash_next::runtime_ple_lm::{
     stage_ple_host_batch, PleSlotInput, TargetReadout,
 };
 use crate::flash_next::sparse_qsa::sparse_budget_for;
-use crate::moe::{ColdBatchRoutes, VerifyRouteEntry, GPU_VERIFY_TOPK, SIZEOF_BATCH_ROUTED_PACK};
-use crate::policy::ExpertResidencyTracker;
+use crate::moe::{VerifyRouteEntry, GPU_VERIFY_TOPK};
 use crate::EngineError;
 
-use super::moe::{
-    can_fuse_shared_dn, collect_batch_cold_routes, eval_and_upload_cold_moe_batch,
-    inject_moe_residual, launch_moe_batch_router, launch_moe_grouped_hot, launch_shared_expert,
-    maybe_apply_eplb_swap,
-};
+use super::moe::{run_batched_moe_step, BatchMoeRoutes, BatchMoeStep};
 use super::{
-    inject_hc_block, run_gdn_qkv_z_proj, run_hc_input_norm, run_layer_attn_norm,
-    run_layer_post_attn, run_layers_m1_slot, run_qsa_qkv_proj, run_qsa_row_slot, DecodeSlotInput,
+    run_gdn_qkv_z_proj, run_hc_input_norm, run_layer_attn_norm, run_layer_post_attn,
+    run_layers_m1_slot, run_qsa_qkv_proj, run_qsa_row_slot, DecodeSlotInput,
 };
 
 fn run_batch_gdn_mixer(
@@ -341,235 +336,33 @@ pub fn forward_batch_decode_slots(
     readout_batch_topk64(model, b, out_topk_vals, out_topk_ids)
 }
 
-/// Returns whether `m` is eligible for `M=2..4` fused verify router-to-meta and 1-stage MoE down paths.
-#[must_use]
-pub(crate) const fn supports_fused_verify_mb(m: usize) -> bool {
-    m >= 2 && m <= 4
-}
-
 pub(crate) fn run_target_moe(
     model: &mut LoadedModel,
     scratch: &mut BatchDecodeScratch,
     layer: usize,
     m: usize,
-    promo_pending: &mut bool,
-    mut routes: Option<&mut [VerifyRouteEntry]>,
+    promo_ev_pending: &mut bool,
+    routes: Option<&mut [VerifyRouteEntry]>,
 ) -> Result<(), EngineError> {
-    let top_k = model.config.num_experts_per_tok;
-    let opts = BatchMoeStepOpts {
-        layer,
-        m,
-        allow_fused_verify: true,
-        fuse_hc_inject: model.dn_quant == ExpertQuant::W4A16G128 && model.config.hc_count == 4,
-        record_metrics: routes.is_some(),
+    let record_metrics = routes.is_some();
+    let fuse_hc_inject = model.dn_quant == ExpertQuant::W4A16G128 && model.config.hc_count == 4;
+    let routes = match routes {
+        Some(rows) => BatchMoeRoutes::Verify(rows),
+        None => BatchMoeRoutes::Prefill,
     };
     run_batched_moe_step(
         model,
-        scratch,
-        opts,
-        promo_pending,
-        |t, row_ids, residency| {
-            if let Some(rows) = routes.as_mut() {
-                rows[t].capture(row_ids);
-            } else {
-                residency.record_prefill_token(layer as u32, row_ids, top_k)?;
-            }
-            Ok(())
-        },
-    )
-}
-
-/// Configuration for a shared batched (`M=1..8`) MoE layer step across decode, prefill and verify.
-#[derive(Clone, Copy)]
-struct BatchMoeStepOpts {
-    layer: usize,
-    m: usize,
-    allow_fused_verify: bool,
-    fuse_hc_inject: bool,
-    record_metrics: bool,
-}
-
-fn run_batched_moe_resident(
-    model: &mut LoadedModel,
-    opts: BatchMoeStepOpts,
-    (pack_addr, dm): (u64, u64),
-) -> Result<(), EngineError> {
-    let (layer, m) = (opts.layer, opts.m);
-    let num_e = model.config.num_experts as usize;
-    let top_k = model.config.num_experts_per_tok as usize;
-    let fuse_meta = opts.allow_fused_verify && supports_fused_verify_mb(m);
-    let fuse_shared_dn = opts.fuse_hc_inject && can_fuse_shared_dn(model, layer, m);
-    let fused_sh_gu = launch_moe_batch_router(
-        model,
-        layer,
-        m,
-        pack_addr,
-        fuse_meta.then_some(dm),
-        opts.allow_fused_verify,
-    )?;
-    launch_shared_expert(model, layer, m as i32, fused_sh_gu, fuse_shared_dn)?;
-    launch_moe_grouped_hot(
-        model,
-        layer,
-        m,
-        pack_addr,
-        dm,
-        fuse_meta,
-        opts.fuse_hc_inject,
-        fuse_shared_dn,
-    )?;
-    model.step_tracker.record_moe_step(
-        opts.record_metrics,
-        opts.record_metrics,
-        (m * top_k).min(num_e) as u64,
-        0,
-        0,
-        model.step_bytes.expert_bytes,
-    );
-    if !opts.fuse_hc_inject {
-        inject_moe_residual(model, layer, m, true, false)?;
-    }
-    Ok(())
-}
-
-fn launch_batched_moe_hybrid_gpu(
-    model: &mut LoadedModel,
-    scratch: &mut BatchDecodeScratch,
-    opts: BatchMoeStepOpts,
-    promo_ev_pending: &mut bool,
-    (pack_addr, dm): (u64, u64),
-) -> Result<bool, EngineError> {
-    let (layer, m) = (opts.layer, opts.m);
-    let lcap = model.layer_hot_caps[layer] as usize;
-    let hidden = model.config.hidden_size as usize;
-    let fuse_hc_inject = lcap > 0 && opts.fuse_hc_inject;
-    let fuse_meta = opts.allow_fused_verify && supports_fused_verify_mb(m) && lcap > 0;
-    // Consume the previous promotion before ev_route lets the host reuse ev_promo.
-    if lcap > 0 && *promo_ev_pending {
-        model.runtime.compute()?.barrier(None, &[&model.ev_promo])?;
-        *promo_ev_pending = false;
-    }
-    let fused_sh_gu = launch_moe_batch_router(
-        model,
-        layer,
-        m,
-        pack_addr,
-        fuse_meta.then_some(dm),
-        opts.allow_fused_verify,
-    )?;
-    {
-        let list = model.runtime.compute()?;
-        model.ev_route.reset()?;
-        if model.expert_banks[layer].host().is_some() {
-            model.ws.norm.copy_d2h(
-                &model.workspace_arena,
-                list,
-                &mut model.h_x_norm,
-                0,
-                m * hidden * 2,
-                None,
-                &[],
-            )?;
-        }
-        list.copy_d2h(
-            &mut scratch.h_batch_routed_pack,
-            &scratch.d_batch_routed_pack,
-            SIZEOF_BATCH_ROUTED_PACK,
-            Some(&model.ev_route),
-            &[],
-        )?;
-    }
-    let fuse_shared_dn = fuse_hc_inject && can_fuse_shared_dn(model, layer, m);
-    launch_shared_expert(model, layer, m as i32, fused_sh_gu, fuse_shared_dn)?;
-    if lcap > 0 {
-        model.ev_hot_moe.reset()?;
-        launch_moe_grouped_hot(
-            model,
+        BatchMoeStep {
+            scratch,
             layer,
             m,
-            pack_addr,
-            dm,
-            fuse_meta,
+            allow_fused_verify: true,
             fuse_hc_inject,
-            fuse_shared_dn,
-        )?;
-        model
-            .runtime
-            .compute()?
-            .barrier(Some(&model.ev_hot_moe), &[])?;
-    }
-    Ok(fuse_hc_inject)
-}
-
-/// Executes one batched (`M=1..8`) MoE layer (resident GPU or hybrid GPU-hot + CPU-cold)
-/// using a caller-owned [`BatchDecodeScratch`].
-fn run_batched_moe_step<F>(
-    model: &mut LoadedModel,
-    scratch: &mut BatchDecodeScratch,
-    opts: BatchMoeStepOpts,
-    promo_ev_pending: &mut bool,
-    on_row: F,
-) -> Result<(), EngineError>
-where
-    F: FnMut(usize, &[i32], &mut ExpertResidencyTracker) -> Result<(), EngineError>,
-{
-    let (layer, m) = (opts.layer, opts.m);
-    let lcap = model.layer_hot_caps[layer] as usize;
-    let num_e = model.config.num_experts as usize;
-    let addrs = scratch.moe_addrs();
-
-    if MoeLayerMode::for_layer(lcap, num_e) == MoeLayerMode::ResidentGpu {
-        return run_batched_moe_resident(model, opts, addrs);
-    }
-
-    let has_shared = model.layers[layer].shared_expert().is_some();
-    let fuse_hc_inject =
-        launch_batched_moe_hybrid_gpu(model, scratch, opts, promo_ev_pending, addrs)?;
-
-    let t_rw = std::time::Instant::now();
-    model
-        .ev_route
-        .wait_bounded_spin_us(xedeek_l0::event::ROUTE_SPIN_BUDGET_US)?;
-    if opts.record_metrics {
-        model.step_tracker.record_route_wait(t_rw.elapsed());
-    }
-    let mut pack_copy = [0u8; SIZEOF_BATCH_ROUTED_PACK];
-    pack_copy.copy_from_slice(&scratch.h_batch_routed_pack.as_bytes()[..SIZEOF_BATCH_ROUTED_PACK]);
-    let mut cold = ColdBatchRoutes::new();
-    let hot_unique = collect_batch_cold_routes(model, layer, m, &pack_copy, &mut cold, on_row)?;
-    let (_, cold_unique, cold_visits) = cold.stats();
-    model.step_tracker.record_moe_step(
-        opts.record_metrics,
-        opts.record_metrics,
-        hot_unique,
-        cold_unique,
-        cold_visits,
-        model.step_bytes.expert_bytes,
-    );
-    let has_cpu = eval_and_upload_cold_moe_batch(
-        model,
-        layer,
-        m,
-        &cold,
-        opts.record_metrics,
-        lcap > 0,
-        has_shared,
-    )?;
-
-    if fuse_hc_inject {
-        if has_cpu {
-            let mlp_hc = model.layers[layer].mlp_hc;
-            inject_hc_block(
-                model,
-                mlp_hc.is_dhc_active(),
-                model.ws.y_cpu,
-                mlp_hc.hc_post,
-                m,
-            )?;
-        }
-        return Ok(());
-    }
-    inject_moe_residual(model, layer, m, lcap > 0, has_cpu)
+            record_metrics,
+            promo_ev_pending,
+            routes,
+        },
+    )
 }
 
 fn run_moe_batch_slots(
@@ -578,31 +371,21 @@ fn run_moe_batch_slots(
     b: usize,
     promo_ev_pending: &mut bool,
 ) -> Result<(), EngineError> {
-    let top_k = model.config.num_experts_per_tok as usize;
-    let mut flat_ids = Vec::with_capacity(b * top_k);
-    let opts = BatchMoeStepOpts {
-        layer,
-        m: b,
-        allow_fused_verify: false,
-        fuse_hc_inject: false,
-        record_metrics: true,
-    };
     model.with_batch_scratch(|model, scratch| {
-        run_batched_moe_step(model, scratch, opts, promo_ev_pending, |_, row_ids, _| {
-            flat_ids.extend_from_slice(row_ids);
-            flat_ids.resize(flat_ids.len() + top_k - row_ids.len(), -1);
-            Ok(())
-        })
-    })?;
-    if !flat_ids.is_empty() {
-        model
-            .residency
-            .record_decode_round(layer as u32, &flat_ids, b, top_k)?;
-        if model.enable_eplb {
-            maybe_apply_eplb_swap(model, layer, promo_ev_pending)?;
-        }
-    }
-    Ok(())
+        run_batched_moe_step(
+            model,
+            BatchMoeStep {
+                scratch,
+                layer,
+                m: b,
+                allow_fused_verify: false,
+                fuse_hc_inject: false,
+                record_metrics: true,
+                promo_ev_pending,
+                routes: BatchMoeRoutes::Decode,
+            },
+        )
+    })
 }
 
 #[cfg(test)]

@@ -2,15 +2,13 @@
 //! `forward_batch_decode`, `commit_verify`) for [`HybridMoeState`].
 
 use crate::causal_target::MAX_VERIFY_M;
-use crate::flash_next::prep::budget::PREFILL_CHUNK_M;
 use crate::hybrid_moe::loader::HybridMoeState;
-use crate::kernels::{moe_router_512_topk_prefill, moe_router_512_topk_with_hot_pack};
 use crate::models::causal::{
     commit_paged_verify, dispatch_paged_gqa_128_block, rmsnorm_f16_typed, run_paged_batch_decode,
     run_paged_chunk_slot, run_paged_verify_batch, run_prefill_chunks, Gqa128Layer, Gqa128Scratch,
     PagedAttnSlots, PagedForwardTarget, PagedIo,
 };
-use crate::models::hybrid_moe_exec::MoePass;
+use crate::moe::{dispatch_router_512_topk, MoeGpuCtx, MoePass, RoutedStep, Router512Dispatch};
 use crate::EngineError;
 
 impl PagedForwardTarget for HybridMoeState {
@@ -222,10 +220,6 @@ fn run_layers(
     capture_aux: bool,
 ) -> Result<(), EngineError> {
     let (hidden, eps) = (target.cfg.hidden_size as i32, target.cfg.rms_norm_eps);
-    let (num_e, top_k) = (
-        target.cfg.num_experts as i32,
-        target.cfg.num_experts_per_tok as usize,
-    );
     let m_i32 = m as i32;
     let gqa_ws = Gqa128Scratch {
         d_residual: target.ws.d_residual,
@@ -281,30 +275,27 @@ fn run_layers(
                 hidden,
                 eps,
             )?;
-            dispatch_router(
-                target,
-                lw.router_w.addr,
-                lw.router_bias.opt_addr(),
-                m,
-                num_e,
-                hidden,
-                top_k,
-            )?;
+            dispatch_router(target, lw.router_w.addr, lw.router_bias.opt_addr(), m)?;
         }
 
         target.total_layer_tokens += m as u64;
+        let mut gpu = MoeGpuCtx {
+            weight_arena: &mut target.weight_arena,
+            ws_arena: &mut target.ws.arena,
+            runtime: &mut target.runtime,
+            catalog: &target.catalog,
+        };
         target.moe_exec.exec_routed(
-            l,
-            m,
-            &lw.hot,
-            &target.ws.moe,
-            &mut target.weight_arena,
-            &mut target.ws.arena,
-            &mut target.runtime,
-            &target.catalog,
-            target.ws.d_norm,
-            target.ws.d_residual.addr,
-            pass,
+            &RoutedStep {
+                moe_idx: l,
+                m,
+                hot: &lw.hot,
+                sc: &target.ws.moe,
+                d_norm: target.ws.d_norm,
+                d_res: target.ws.d_residual.addr,
+                pass,
+            },
+            &mut gpu,
         )?;
     }
     Ok(())
@@ -315,75 +306,21 @@ fn dispatch_router(
     router_w: u64,
     router_bias: Option<u64>,
     m: usize,
-    num_e: i32,
-    hidden: i32,
-    top_k: usize,
 ) -> Result<(), EngineError> {
     let list = target.runtime.compute()?;
     let sc = target.ws.moe;
-    if m > 8 && m <= PREFILL_CHUNK_M {
-        moe_router_512_topk_prefill(
-            &target.catalog,
-            list,
-            target.ws.d_norm.addr,
-            router_w,
-            router_bias,
-            target.ws.d_router_logits.addr,
-            sc.d_router_ids.addr,
-            sc.d_router_wts.addr,
-            Some(sc.d_router_keff.addr),
-            num_e,
-            hidden,
-            top_k as i32,
-            target.cfg.router_use_sigmoid,
-            target.cfg.norm_topk_prob,
-            target.cfg.route_scale,
-            target.moe_top_p,
-            target.moe_min_k,
-            None,
-            None,
-            None,
-            m as i32,
-            false,
-        )?;
-        return Ok(());
-    }
-    let mut off = 0usize;
-    while off < m {
-        let sub_m = (m - off).min(8);
-        moe_router_512_topk_with_hot_pack(
-            &target.catalog,
-            list,
-            target
-                .ws
-                .d_norm
-                .offset_bytes(off * (hidden as usize) * 2)
-                .addr,
-            router_w,
-            router_bias,
-            target.ws.d_router_logits.addr,
-            sc.d_router_ids.offset_bytes(off * top_k * 4).addr,
-            sc.d_router_wts.offset_bytes(off * top_k * 4).addr,
-            Some(sc.d_router_keff.offset_bytes(off * 4).addr),
-            num_e,
-            hidden,
-            top_k as i32,
-            target.cfg.router_use_sigmoid,
-            target.cfg.norm_topk_prob,
-            target.cfg.route_scale,
-            target.moe_top_p,
-            target.moe_min_k,
-            None,
-            None,
-            None,
-            sub_m as i32,
-            false,
-            None,
-            None,
-            None,
-            None,
-        )?;
-        off += sub_m;
-    }
-    Ok(())
+    let d = Router512Dispatch {
+        x: target.ws.d_norm.addr,
+        router_w,
+        router_bias,
+        router_logits: target.ws.d_router_logits.addr,
+        out_ids: sc.d_router_ids.addr,
+        out_wts: sc.d_router_wts.addr,
+        out_keff: Some(sc.d_router_keff.addr),
+        m,
+        top_p: target.moe_top_p,
+        min_k: target.moe_min_k,
+        ..Router512Dispatch::from_config(&target.cfg)
+    };
+    Ok(dispatch_router_512_topk(&target.catalog, list, &d)?)
 }

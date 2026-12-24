@@ -22,7 +22,6 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, CustomSpecOutput, PrefixRestore};
-use crate::policy::hot_order::save_persisted_hot_order;
 use crate::EngineError;
 
 pub use state::{
@@ -45,8 +44,8 @@ impl NemoChonkTarget {
 
     /// Hot `MXFP4_G32` experts pinned per MoE layer in VRAM.
     #[must_use]
-    pub const fn hot_cap(&self) -> usize {
-        self.hot_cap
+    pub fn hot_cap(&self) -> usize {
+        self.moe_exec.runtime_meta().0
     }
 
     /// Whether the embedded Depth-3 MoE MTP layer (`mtp_layers.0`) is loaded.
@@ -56,13 +55,10 @@ impl NemoChonkTarget {
     }
 
     fn flush_and_save_hot_order(&mut self) -> Result<(), EngineError> {
-        self.drain_pending_promo()?;
-        if let Some(ref path) = self.hot_order_path {
-            if self.residency.stats(0).is_ok_and(|s| s.total_routed > 0) {
-                let _ = save_persisted_hot_order(path, &self.residency);
-            }
-        }
-        Ok(())
+        let path = (self.moe_exec.aggregate_stats().0 > 0)
+            .then_some(self.hot_order_path.as_deref())
+            .flatten();
+        self.moe_exec.flush_and_save(path)
     }
 }
 
@@ -71,7 +67,7 @@ impl CausalTarget for NemoChonkTarget {
         ModelRuntimeInfo {
             model_name: self.model_name.clone(),
             max_ctx: self.max_ctx as i32,
-            hot_cap: self.hot_cap as i32,
+            hot_cap: self.hot_cap() as i32,
             num_experts: self.cfg.num_experts as i32,
             moe_quant: "mxfp4_g32".into(),
             vram_used_bytes: self.vram_used_bytes,

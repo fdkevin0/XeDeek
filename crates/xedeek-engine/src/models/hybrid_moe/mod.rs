@@ -2,7 +2,7 @@
 //!
 //! Reuses `crate::causal_actor` (`ManagedCausalEngine`), [`CausalTarget`],
 //! `PagedKvDevice`, `LmHeadDevice`, `AuxCaptureBuf`, `DFlashTargetRef`, and the shared
-//! `HybridMoeExec` engine.
+//! `MoeExecutor` engine.
 
 mod forward;
 mod loader;
@@ -16,8 +16,8 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, DFlashTargetRef, PrefixRestore, SpecDecodeConfig};
 use crate::models::causal::{load_dflash2_for_target, make_dflash_target_ref};
-use crate::models::hybrid_moe_exec::MoePass;
 use crate::models::nvme_cache::{restore_paged_kv_nvme_slot, save_paged_kv_nvme_slot};
+use crate::moe::MoePass;
 use crate::EngineError;
 
 use forward::{

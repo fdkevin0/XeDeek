@@ -1,7 +1,6 @@
 //! Standalone lazy `VerifyWorkspace` (`0 B` VRAM when unused) for `M=1..8`
 //! speculative verification, device-side hot MoE batch grouping, and GDN/QSA/PLE rollback.
 
-use crate::policy::{eplb::EplbRounds, SwapDecision};
 use xedeek_l0::{
     DeviceBuffer, Event, EventPool, GdnKernels, GdnRestoreReplay36lArgs, PinnedHostBuffer,
 };
@@ -16,7 +15,7 @@ use crate::flash_next::model_types::{BatchDecodeScratch, LayerDeviceWeights, Loa
 use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M};
 use crate::flash_next::runtime_ops::ensure_kv_backing_for_range;
 use crate::flash_next::runtime_ple_lm::{run_target_lm_head, TargetReadout};
-use crate::moe::VerifyRouteEntry;
+use crate::moe::VerifyRouteBuffer;
 pub use crate::moe::GPU_VERIFY_TOPK;
 use crate::EngineError;
 
@@ -166,14 +165,11 @@ pub struct VerifyWorkspace {
     last_verify_pos_start: usize,
     last_verify_m: usize,
     qsa_snap: VerifyQsaSnap,
-    last_verify_routes: Vec<VerifyRouteEntry>,
-    last_verify_routes_pending: bool,
+    verify_routes: VerifyRouteBuffer,
     gdn_snap_stage_pending: [bool; 3],
     gdn_snap_mid_layer: usize,
     promo_ev_pending: bool,
     last_verify_gdn_mode: GdnVerifyMode,
-    eplb_rounds: EplbRounds,
-    planned_swaps: Vec<SwapDecision>,
 }
 
 impl Default for VerifyWorkspace {
@@ -195,14 +191,11 @@ impl VerifyWorkspace {
             last_verify_pos_start: 0,
             last_verify_m: 0,
             qsa_snap: VerifyQsaSnap::new(),
-            last_verify_routes: Vec::new(),
-            last_verify_routes_pending: false,
+            verify_routes: VerifyRouteBuffer::empty(),
             gdn_snap_stage_pending: [false; 3],
             gdn_snap_mid_layer: 0,
             promo_ev_pending: false,
             last_verify_gdn_mode: GdnVerifyMode::Standard,
-            eplb_rounds: EplbRounds::new(),
-            planned_swaps: Vec::new(),
         }
     }
 
@@ -299,8 +292,7 @@ impl VerifyWorkspace {
         ];
 
         let topk_bytes = MAX_VERIFY_M * GPU_VERIFY_TOPK * 4;
-        self.last_verify_routes
-            .resize(n_layers * MAX_VERIFY_M, VerifyRouteEntry::default());
+        self.verify_routes.ensure_layers(n_layers);
         self.gpu = Some(VerifyGpuBuffers {
             d_aux_hidden,
             gdn_replay,
@@ -636,16 +628,13 @@ impl VerifyWorkspace {
                 self.promo_ev_pending = false;
             }
             let routes = if let Some(row) = replay_row {
-                SingleMoeRoutes::Verify(&mut self.last_verify_routes[layer * MAX_VERIFY_M + row])
+                SingleMoeRoutes::Verify(self.verify_routes.entry_mut(layer, row))
             } else {
                 SingleMoeRoutes::Prefill
             };
             return run_single_moe_step(model, layer, routes);
         }
-        let routes = replay_row.map(|row| {
-            let start = layer * MAX_VERIFY_M + row;
-            &mut self.last_verify_routes[start..start + m]
-        });
+        let routes = replay_row.map(|row| self.verify_routes.slice_mut(layer, row, m));
         run_target_moe(
             model,
             &mut gpu.batch_moe,
@@ -944,7 +933,7 @@ impl VerifyWorkspace {
         self.last_verify_pos_start = pos_start;
         self.last_verify_m = m;
         self.qsa_snap = VerifyQsaSnap::new();
-        self.last_verify_routes_pending = true;
+        self.verify_routes.mark_pending();
         self.snapshot_qsa_k_idx(model, pos_start, m)
     }
 
@@ -953,46 +942,20 @@ impl VerifyWorkspace {
         model: &mut LoadedModel,
         n_valid: usize,
     ) -> Result<(), EngineError> {
-        if !self.last_verify_routes_pending {
-            return Ok(());
-        }
-        self.last_verify_routes_pending = false;
-        if n_valid == 0 {
-            return Ok(());
-        }
-        let (num_e, top_k) = (
-            model.config.num_experts as usize,
+        let swaps = self.verify_routes.commit_and_plan(
+            &mut model.residency,
+            model.layers.len(),
             model.config.num_experts_per_tok as usize,
-        );
-        let mut rr = Vec::with_capacity(n_valid * top_k);
-        for l in 0..model.layers.len() {
-            rr.clear();
-            for t in 0..n_valid {
-                let e = &self.last_verify_routes[l * MAX_VERIFY_M + t];
-                rr.extend(
-                    e.ids[..e.k_eff as usize]
-                        .iter()
-                        .copied()
-                        .filter(|&id| id >= 0 && (id as usize) < num_e),
-                );
-            }
-            if !rr.is_empty() {
-                model
-                    .residency
-                    .record_decode_round(l as u32, &rr, n_valid, top_k)?;
-            }
-        }
-        if model.enable_eplb {
-            self.eplb_rounds
-                .plan(&mut model.residency, &mut self.planned_swaps)?;
-            for dec in &self.planned_swaps {
-                execute_expert_swap(
-                    model,
-                    dec,
-                    ExpertSwapMode::VerifyCopy,
-                    &mut self.promo_ev_pending,
-                )?;
-            }
+            n_valid,
+            model.enable_eplb,
+        )?;
+        for dec in swaps {
+            execute_expert_swap(
+                model,
+                dec,
+                ExpertSwapMode::VerifyCopy,
+                &mut self.promo_ev_pending,
+            )?;
         }
         Ok(())
     }

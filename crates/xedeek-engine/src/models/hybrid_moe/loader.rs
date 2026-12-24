@@ -19,12 +19,12 @@ use crate::hybrid_moe::types::{
 use crate::hybrid_moe::workspace::HybridMoeWorkspace;
 use crate::kv::paged::{PagedKvConfig, PagedKvDevice};
 use crate::lm_head::LmHeadDevice;
-use crate::models::hybrid_moe_exec::{
-    upload_initial_hot_experts, HotExpertSlices, HybridMoeExec, HybridMoeExecConfig,
-    OwnedExpertStore, OwnedLayerExperts,
-};
 use crate::models::loader::{embed_and_lm_keys, load_embed_and_lm_head, QkvWeight};
 use crate::models::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
+use crate::moe::{
+    alloc_hot_experts, upload_initial_hot_experts, HotExpertSlices, MoeExecConfig, MoeExecMode,
+    MoeExecutor, OwnedLayerExperts,
+};
 use crate::policy::hot_order::{
     hot_order_cache_path, seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
 };
@@ -51,7 +51,7 @@ pub(crate) struct HybridMoeState {
     pub(crate) lm_head: LmHeadDevice,
     pub(crate) aux: AuxCaptureBuf,
     pub(crate) ws: HybridMoeWorkspace,
-    pub(crate) moe_exec: HybridMoeExec,
+    pub(crate) moe_exec: MoeExecutor,
     pub(crate) moe_top_p: f32,
     pub(crate) moe_min_k: i32,
     pub(crate) total_layer_tokens: u64,
@@ -219,7 +219,6 @@ fn load_hybrid_moe_layer(
         lc.cfg.qkv_dim() as usize,
         lc.cfg.head_dim as usize,
     );
-    let has_hot = lc.hot_cap > 0;
     let lp = format!("{}{l}", lc.manifest.layer_prefix);
     let attn_norm = p.norm(&format!("{lp}.input_layernorm.weight"), false, hidden)?;
     let qkv = QkvWeight::load_pass(p, &lp, qkv_dim, hidden, lc.attn)?;
@@ -248,38 +247,7 @@ fn load_hybrid_moe_layer(
         &format!("{lp}.mlp.gate.bias"),
         num_experts,
     )?;
-    let hot = HotExpertSlices {
-        gu_qw: p.alloc_slice(if has_hot {
-            lc.hot_cap * lc.lens.gu_qw
-        } else {
-            0
-        })?,
-        gu_sc: p.alloc_slice(if has_hot {
-            lc.hot_cap * lc.lens.gu_sc
-        } else {
-            0
-        })?,
-        dn_qw: p.alloc_slice(if has_hot {
-            lc.hot_cap * lc.lens.dn_qw
-        } else {
-            0
-        })?,
-        dn_sc: p.alloc_slice(if has_hot {
-            lc.hot_cap * lc.lens.dn_sc
-        } else {
-            0
-        })?,
-        gu_gs: p.alloc_slice(if has_hot && lc.gu_quant == ExpertQuant::Nvfp4G16 {
-            lc.hot_cap * 8
-        } else {
-            0
-        })?,
-        dn_gs: p.alloc_slice(if has_hot && lc.dn_quant == ExpertQuant::Nvfp4G16 {
-            lc.hot_cap * 4
-        } else {
-            0
-        })?,
-    };
+    let hot = alloc_hot_experts(p, lc.hot_cap, lc.lens, (lc.gu_quant, lc.dn_quant))?;
     if p.is_upload() {
         upload_hybrid_moe_layer_experts(
             p,
@@ -318,7 +286,6 @@ struct HybridMoeRuntimeInit<'a> {
     hot_cap: usize,
     gu_quant: ExpertQuant,
     dn_quant: ExpertQuant,
-    lens: ExpertByteLens,
     need_qkv_planar: bool,
     need_f16_dense: bool,
 }
@@ -330,7 +297,7 @@ struct HybridMoeRuntimeParts {
     embed_tokens_f16: Vec<u8>,
     lm_head: LmHeadDevice,
     ws: HybridMoeWorkspace,
-    moe_exec: HybridMoeExec,
+    moe_exec: MoeExecutor,
 }
 
 fn init_hybrid_moe_runtime(
@@ -386,28 +353,25 @@ fn init_hybrid_moe_runtime(
         init.max_chunk_m,
         init.need_qkv_planar,
     )?;
-    let moe_exec = HybridMoeExec::new(
+    let moe_exec = MoeExecutor::new(
         init.ctx,
         list,
-        HybridMoeExecConfig {
-            num_moe_layers: n_layers,
-            num_experts,
-            hot_cap: init.hot_cap,
-            top_k: init.cfg.num_experts_per_tok as usize,
-            hidden: init.cfg.hidden_size as usize,
-            inter: init.cfg.moe_intermediate_size as usize,
-            max_chunk_m: init.max_chunk_m,
-            gu_quant: init.gu_quant,
-            dn_quant: init.dn_quant,
-            swiglu_gate_cap: init.cfg.swiglu_gate_cap,
-            swiglu_up_cap: init.cfg.swiglu_up_cap,
-            enable_eplb: init.opts.enable_eplb,
-            use_dynamic_keff: true,
+        MoeExecConfig {
             dn_split_k: 1,
-            enable_verify_batch: true,
+            mode: MoeExecMode::Standard {
+                use_dynamic_keff: true,
+                enable_verify_batch: true,
+            },
+            ..MoeExecConfig::from_model_cfg(
+                init.cfg,
+                init.hot_cap,
+                (init.gu_quant, init.dn_quant),
+                init.max_chunk_m,
+                init.opts.enable_eplb,
+            )
         },
         residency,
-        OwnedExpertStore::new(host_layers, init.lens),
+        host_layers,
         init.opts.cpu_threads,
         h_slot_table,
     )?;
@@ -681,7 +645,6 @@ pub(crate) fn load_state(
             hot_cap: budget.hot_cap,
             gu_quant: layout.gu_quant,
             dn_quant: layout.dn_quant,
-            lens: layout.lens,
             need_qkv_planar: uploaded.need_qkv_planar,
             need_f16_dense: uploaded.need_f16_dense,
         },

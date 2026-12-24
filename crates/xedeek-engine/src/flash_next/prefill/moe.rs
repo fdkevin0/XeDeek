@@ -1,26 +1,26 @@
 //! Chunked (`M <= 512`) and Layer-by-Layer (`LBL`, `win_m <= 4096`) MoE prefill dispatch
 //! with zero-alloc CSR routing, full-resident GPU fast path, and 2-bank PCIe wave overlap.
 
-use xedeek_core::ModelConfig;
 use xedeek_l0::PinnedHostBuffer;
 
 use super::waves::{align256, run_cold_waves, ColdWaveMode};
 use super::{
     advance_tok_hist, d2h_slice, h2d_slice, run_layer_pre_moe, stage_cpu_moe_residual, NO_WAIT,
 };
-use crate::flash_next::decode::moe::{inject_moe_residual, launch_shared_expert};
-use crate::flash_next::kernels::{moe_router_512_topk_prefill, moe_router_512_topk_with_hot_pack};
+use crate::flash_next::decode::moe::{
+    grouped_moe_dispatch, inject_moe_residual, launch_moe_router, launch_shared_expert,
+    slot_row_addr,
+};
 use crate::flash_next::model_types::{DevSlice, LblHostWorkspace, LoadedModel};
 use crate::flash_next::runtime_ops::ensure_kv_backing_for_range;
 use crate::flash_next::runtime_ple_lm::run_last_token_lm_head;
 use crate::moe::{
-    build_prefill_hot_meta_dev, dispatch_grouped_moe_pair, pack_prefill_hot_and_cold_groups,
-    resident_prefill_max_groups, ChunkHotHit, GroupedHotMeta, GroupedMoeDispatch, GroupedMoeIo,
-    MoeActivation, MoeMetaMut, MoeMetaTarget, PrefillMoeScratch, LBL_WINDOW_TOKENS,
-    MAX_ROUTED_EXPERTS_CAP, PREFILL_CHUNK_M, PREFILL_META_GROUP_STRIDE, PREFILL_META_MAX_GROUPS,
-    SIZEOF_LBL_MOE_WAVE_META, SIZEOF_PREFILL_MOE_META, SIZEOF_PREFILL_ROUTED_PACK,
+    dispatch_grouped_moe_pair, pack_prefill_hot_and_cold_groups, route_prefill_tokens,
+    try_build_resident_prefill_meta_dev, ChunkHotHit, GroupedHotMeta, MoeMetaMut,
+    PrefillMoeScratch, Router512Mode, LBL_WINDOW_TOKENS, MAX_ROUTED_EXPERTS_CAP, PREFILL_CHUNK_M,
+    PREFILL_META_GROUP_STRIDE, PREFILL_META_MAX_GROUPS, SIZEOF_LBL_MOE_WAVE_META,
+    SIZEOF_PREFILL_MOE_META, SIZEOF_PREFILL_ROUTED_PACK,
 };
-use crate::policy::ExpertResidencyTracker;
 use crate::EngineError;
 
 fn routed_pack_slices(bytes: &[u8]) -> (&[i32], &[f32], &[i32]) {
@@ -48,168 +48,24 @@ fn launch_hot_moe_chunk(
     m: usize,
     meta: GroupedHotMeta,
 ) -> Result<(), EngineError> {
-    let (hot, ws, cfg) = (model.layers[layer].hot_experts, model.ws, &model.config);
-    let dispatch = GroupedMoeDispatch {
-        quants: (model.gu_quant, model.dn_quant),
-        activation: MoeActivation::SwiGlu {
-            gate_cap: cfg.swiglu_gate_cap,
-            up_cap: cfg.swiglu_up_cap,
-        },
-        weights: hot.addrs(),
-        meta,
-        io: GroupedMoeIo {
-            x: ws.norm.addr,
-            mid: ws.moe_mid.addr,
-            pair_out: ws.moe_pair_out.addr,
-            y: ws.moe_out.addr,
-            ..Default::default()
-        },
-        m: m as i32,
-        hidden: cfg.hidden_size as i32,
-        inter: cfg.moe_intermediate_size as i32,
-        ..Default::default()
-    };
+    let dispatch = grouped_moe_dispatch(model, layer, m, meta);
     dispatch_grouped_moe_pair(&model.catalog, model.runtime.compute()?, &dispatch, None)?;
     Ok(())
 }
 
-fn route_chunk_tokens<F>(
-    residency: &mut ExpertResidencyTracker,
-    sc: &mut PrefillMoeScratch,
-    slot_row: &[i16],
-    cfg: &ModelConfig,
-    spec: (usize, bool, usize, usize),
-    pack: (&[i32], &[f32], &[i32]),
-    mut on_hot: F,
-) -> Result<(), EngineError>
-where
-    F: FnMut(&mut PrefillMoeScratch, usize, usize, i16, f32),
-{
-    let ((layer, can_hot, tok_base, cm), (ids, wts, keff)) = (spec, pack);
-    let (num_e, top_k) = (cfg.num_experts as usize, cfg.num_experts_per_tok as usize);
-    for tl in 0..cm {
-        let t = tok_base + tl;
-        let k_eff = (keff[t].max(0) as usize)
-            .min(top_k)
-            .min(MAX_ROUTED_EXPERTS_CAP);
-        let row = t * top_k;
-        residency.record_prefill_token(layer as u32, &ids[row..row + k_eff], top_k as u32)?;
-        for j in 0..k_eff {
-            let eid = ids[row + j];
-            if eid < 0 || eid >= num_e as i32 {
-                continue;
-            }
-            let (eu, wt) = (eid as usize, wts[row + j]);
-            let slot = if can_hot { slot_row[eu] } else { -1 };
-            if slot >= 0 {
-                on_hot(sc, tl, eu, slot, wt);
-            } else {
-                sc.cold_cnt[eu] += 1;
-                sc.cold_pairs.push((t, eid, wt));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn launch_router_only(model: &mut LoadedModel, layer: usize, m: usize) -> Result<(), EngineError> {
-    let layers = std::sync::Arc::clone(&model.layers);
-    let (dl, cfg, ws) = (&layers[layer], &model.config, model.ws);
-    let (h, h_i, tk, tk_i, ne) = (
-        cfg.hidden_size as usize,
-        cfg.hidden_size as i32,
-        cfg.num_experts_per_tok as usize,
-        cfg.num_experts_per_tok as i32,
-        cfg.num_experts as i32,
+fn launch_hot_moe_meta_ng(
+    model: &mut LoadedModel,
+    layer: usize,
+    m: usize,
+    ng: usize,
+) -> Result<(), EngineError> {
+    let meta = GroupedHotMeta::from_prefill_base(
+        model.d_prefill_moe_meta.device_addr(),
+        PREFILL_META_MAX_GROUPS,
+        PREFILL_CHUNK_M,
+        ng,
     );
-    let shared = dl.shared_expert();
-    let (has_sh, dhc) = (shared.is_some(), dl.mlp_hc.is_dhc_active());
-    let mlp_post = dl.mlp_hc.post_addr(ws.hc_post);
-    let (b_ids, b_wts, b_keff) = routed_pack_addrs(model);
-    let (cat, list) = (&model.catalog, model.runtime.compute()?);
-    let prefill = m > 8 && m <= PREFILL_CHUNK_M;
-    let step = if prefill { m } else { 8 };
-    let (rw, rb, rl, sg, sig, nrm, rsc, bcast) = (
-        dl.router_w.addr,
-        dl.router_bias.opt_addr(),
-        ws.router_logits.addr,
-        shared.and_then(|sh| sh.gate_w.opt_addr()),
-        cfg.router_use_sigmoid,
-        cfg.norm_topk_prob,
-        cfg.route_scale,
-        !dhc,
-    );
-    for off in (0..m).step_by(step) {
-        let sm = (m - off).min(step) as i32;
-        let x = ws.norm.offset_bytes(off * h * 2).addr;
-        let (oi, ow, ok) = (
-            b_ids + (off * tk * 4) as u64,
-            b_wts + (off * tk * 4) as u64,
-            Some(b_keff + (off * 4) as u64),
-        );
-        let po = Some(if dhc {
-            mlp_post + (off * 16) as u64
-        } else {
-            mlp_post
-        });
-        let sp = has_sh.then_some(ws.shared_hc_post.offset_bytes(off * 16).addr);
-        if prefill {
-            moe_router_512_topk_prefill(
-                cat,
-                list,
-                x,
-                rw,
-                rb,
-                rl,
-                oi,
-                ow,
-                ok,
-                ne,
-                h_i,
-                tk_i,
-                sig,
-                nrm,
-                rsc,
-                model.moe_top_p,
-                model.moe_min_k,
-                sg,
-                po,
-                sp,
-                sm,
-                bcast,
-            )?;
-        } else {
-            moe_router_512_topk_with_hot_pack(
-                cat,
-                list,
-                x,
-                rw,
-                rb,
-                rl,
-                oi,
-                ow,
-                ok,
-                ne,
-                h_i,
-                tk_i,
-                sig,
-                nrm,
-                rsc,
-                model.moe_top_p,
-                model.moe_min_k,
-                sg,
-                po,
-                sp,
-                sm,
-                bcast,
-                None,
-                None,
-                None,
-                None,
-            )?;
-        }
-    }
-    Ok(())
+    launch_hot_moe_chunk(model, layer, m, meta)
 }
 
 pub(super) fn run_moe_prefill(
@@ -224,91 +80,66 @@ pub(super) fn run_moe_prefill(
         model.layer_hot_caps[layer],
     );
 
+    let pack = routed_pack_addrs(model);
+    launch_moe_router(model, layer, m, pack, Router512Mode::Chunked, false)?;
     // Waterfilling can fill one layer. Keep its token order consistent with the mixed
     // layers: the GPU builder assigns rows to full and partial groups by atomic arrival.
     let resident = lcap as usize >= num_e;
-    if resident
-        && !model.has_indirect_experts()
-        && m <= PREFILL_CHUNK_M
-        && num_e <= 512
-        && top_k <= MAX_ROUTED_EXPERTS_CAP
-    {
-        let max_g = resident_prefill_max_groups(m, top_k, num_e);
-        if max_g > 0 {
-            launch_router_only(model, layer, m)?;
+    if resident && !model.has_indirect_experts() {
+        let ((bi, bw, bk), sr, base) = (
+            routed_pack_addrs(model),
+            slot_row_addr(model, layer),
+            model.d_prefill_moe_meta.device_addr(),
+        );
+        if let Some(meta) = try_build_resident_prefill_meta_dev(
+            &model.catalog,
+            model.runtime.compute()?,
+            (bi, bw, Some(bk)),
+            sr,
+            base,
+            (m, num_e, top_k),
+        )? {
             launch_shared_expert(model, layer, m as i32, false, false)?;
-            let (bi, bw, bk) = routed_pack_addrs(model);
-            let sr = model.d_slot_table.device_addr() + (layer * num_e * 2) as u64;
-            let target = MoeMetaTarget::Flat {
-                base: model.d_prefill_moe_meta.device_addr(),
-                max_groups: PREFILL_META_MAX_GROUPS,
-                max_m: PREFILL_CHUNK_M,
-            };
-            let meta = build_prefill_hot_meta_dev(
-                &model.catalog,
-                model.runtime.compute()?,
-                (bi, bw, Some(bk)),
-                sr,
-                target,
-                (m, num_e, top_k, max_g),
-            )?;
             launch_hot_moe_chunk(model, layer, m, meta)?;
             return inject_moe_residual(model, layer, m, true, false);
         }
     }
 
-    launch_router_only(model, layer, m)?;
     {
         let (a, l, ws) = (&model.workspace_arena, model.runtime.compute()?, model.ws);
         model.ev_route.reset()?;
         if !resident && model.expert_banks[layer].host().is_some() {
             d2h_slice(a, l, ws.norm, &mut model.h_x_norm, 0, m * h * 2)?;
         }
-        let (hp, dp, ev) = (
+        l.copy_d2h(
             &mut model.h_prefill_routed_pack,
             &model.d_prefill_routed_pack,
+            SIZEOF_PREFILL_ROUTED_PACK,
             Some(&model.ev_route),
-        );
-        l.copy_d2h(hp, dp, SIZEOF_PREFILL_ROUTED_PACK, ev, NO_WAIT)?;
+            NO_WAIT,
+        )?;
     }
     launch_shared_expert(model, layer, m as i32, false, false)?;
     model.ev_route.wait()?;
 
-    let num_groups = {
-        let (ids, wts, keff) = routed_pack_slices(
-            &model.h_prefill_routed_pack.as_bytes()[..SIZEOF_PREFILL_ROUTED_PACK],
-        );
-        pack_prefill_hot_and_cold_groups(
-            &mut model.residency,
-            &mut model.moe_scratch,
-            model.h_prefill_moe_meta.as_bytes_mut(),
-            &model.h_slot_table[layer * num_e..(layer + 1) * num_e],
-            layer,
-            m,
-            num_e,
-            top_k,
-            lcap > 0,
-            true,
-            ids,
-            wts,
-            Some(keff),
-        )?
-    };
+    let (ids, wts, keff) =
+        routed_pack_slices(&model.h_prefill_routed_pack.as_bytes()[..SIZEOF_PREFILL_ROUTED_PACK]);
+    let num_groups = pack_prefill_hot_and_cold_groups(
+        &mut model.residency,
+        &mut model.moe_scratch,
+        model.h_prefill_moe_meta.as_bytes_mut(),
+        &model.h_slot_table[layer * num_e..(layer + 1) * num_e],
+        (layer, m, num_e, top_k),
+        (lcap > 0, true),
+        (ids, wts, Some(keff)),
+    )?;
 
     let mut gpu_wrote = false;
     if num_groups > 0 {
-        {
-            let l = model.runtime.compute()?;
-            let (dm, hm) = (&mut model.d_prefill_moe_meta, &model.h_prefill_moe_meta);
-            l.copy_h2d(dm, hm, SIZEOF_PREFILL_MOE_META, None, NO_WAIT)?;
-        }
-        let meta = GroupedHotMeta::from_prefill_base(
-            model.d_prefill_moe_meta.device_addr(),
-            PREFILL_META_MAX_GROUPS,
-            PREFILL_CHUNK_M,
-            num_groups,
-        );
-        launch_hot_moe_chunk(model, layer, m, meta)?;
+        let l = model.runtime.compute()?;
+        let (dm, hm) = (&mut model.d_prefill_moe_meta, &model.h_prefill_moe_meta);
+        l.copy_h2d(dm, hm, SIZEOF_PREFILL_MOE_META, None, NO_WAIT)?;
+        launch_hot_moe_meta_ng(model, layer, m, num_groups)?;
         gpu_wrote = true;
     }
 
@@ -564,7 +395,8 @@ fn lbl_phase_a(
         win.pos + co,
         adv,
     )?;
-    launch_router_only(model, layer, cm)?;
+    let pack = routed_pack_addrs(model);
+    launch_moe_router(model, layer, cm, pack, Router512Mode::Chunked, false)?;
     launch_shared_expert(model, layer, cm as i32, false, false)?;
 
     let (a, l) = (&model.workspace_arena, model.runtime.compute()?);
@@ -627,11 +459,8 @@ fn dispatch_lbl_hot_chunk(
             if ng >= PREFILL_META_MAX_GROUPS {
                 break;
             }
-            meta.init_group(
-                ng,
-                i32::from(slot),
-                (cnt as usize - p).min(PREFILL_META_GROUP_STRIDE) as i32,
-            );
+            let c = (cnt as usize - p).min(PREFILL_META_GROUP_STRIDE) as i32;
+            meta.init_group(ng, i32::from(slot), c);
             ng += 1;
         }
         next_pid += cnt;
@@ -642,8 +471,12 @@ fn dispatch_lbl_hot_chunk(
         let g = (sc.hot_grp_base[eu] as usize) + pos / PREFILL_META_GROUP_STRIDE;
         if g < ng {
             let goff = g * PREFILL_META_GROUP_STRIDE + (pos % PREFILL_META_GROUP_STRIDE);
-            let pid = sc.hot_pair_base[eu] + pos as i32;
-            meta.record_pair(goff, hh.tok as usize, pid, hh.wt);
+            meta.record_pair(
+                goff,
+                hh.tok as usize,
+                sc.hot_pair_base[eu] + pos as i32,
+                hh.wt,
+            );
         }
     }
     if ng == 0 {
@@ -654,21 +487,17 @@ fn dispatch_lbl_hot_chunk(
         let (a, l) = (&mut model.workspace_arena, model.runtime.compute()?);
         h2d_slice(a, l, ws.norm, &lbl_ws.x_norm, xoff, xlen)?;
         lbl_ws.hot_meta_ev[hbank].reset()?;
-        let (dm, hm, ev) = (
+        let ev = Some(&lbl_ws.hot_meta_ev[hbank]);
+        l.copy_h2d(
             &mut model.d_prefill_moe_meta,
             &lbl_ws.h_hot_meta[hbank],
-            Some(&lbl_ws.hot_meta_ev[hbank]),
-        );
-        l.copy_h2d(dm, hm, SIZEOF_PREFILL_MOE_META, ev, NO_WAIT)?;
+            SIZEOF_PREFILL_MOE_META,
+            ev,
+            NO_WAIT,
+        )?;
     }
     hm_used[hbank] = true;
-    let meta = GroupedHotMeta::from_prefill_base(
-        model.d_prefill_moe_meta.device_addr(),
-        PREFILL_META_MAX_GROUPS,
-        PREFILL_CHUNK_M,
-        ng,
-    );
-    launch_hot_moe_chunk(model, layer, cm, meta)?;
+    launch_hot_moe_meta_ng(model, layer, cm, ng)?;
     let (a, l) = (&model.workspace_arena, model.runtime.compute()?);
     d2h_slice(a, l, ws.moe_out, &mut lbl_ws.hot_out, xoff, xlen)?;
     Ok(true)
@@ -690,30 +519,32 @@ fn lbl_phase_b(
 
     model.moe_scratch.cold_cnt[..num_e].fill(0);
     model.moe_scratch.cold_pairs.clear();
+    let on_hot = |sc: &mut PrefillMoeScratch, tl, eu, _, wt| {
+        sc.chunk_hot_cnt[eu] += 1;
+        sc.chunk_hot_hits.push(ChunkHotHit {
+            tok: tl as u16,
+            eid: eu as u16,
+            wt,
+        });
+    };
     for c in 0..win.chunks {
         lbl_ws.chunk_has_hot[c] = false;
         let (co, cm) = win.slice(c);
         model.moe_scratch.chunk_hot_cnt[..num_e].fill(0);
         model.moe_scratch.chunk_hot_hits.clear();
-        {
-            let pack = (
-                bytemuck::cast_slice::<u8, i32>(&lbl_ws.routed_ids.as_bytes()[..win.m * tk * 4]),
-                bytemuck::cast_slice::<u8, f32>(&lbl_ws.routed_wts.as_bytes()[..win.m * tk * 4]),
-                bytemuck::cast_slice::<u8, i32>(&lbl_ws.routed_keff.as_bytes()[..win.m * 4]),
-            );
-            let sr = &model.h_slot_table[layer * num_e..(layer + 1) * num_e];
-            let spec = (layer, lcap > 0, co, cm);
-            let on_hot = |sc: &mut PrefillMoeScratch, tl, eu, _, wt| {
-                sc.chunk_hot_cnt[eu] += 1;
-                sc.chunk_hot_hits.push(ChunkHotHit {
-                    tok: tl as u16,
-                    eid: eu as u16,
-                    wt,
-                });
-            };
-            let (res, sc, cfg) = (&mut model.residency, &mut model.moe_scratch, &model.config);
-            route_chunk_tokens(res, sc, sr, cfg, spec, pack, on_hot)?;
-        }
+        let sr = &model.h_slot_table[layer * num_e..(layer + 1) * num_e];
+        let ids: &[i32] = bytemuck::cast_slice(&lbl_ws.routed_ids.as_bytes()[..win.m * tk * 4]);
+        let wts: &[f32] = bytemuck::cast_slice(&lbl_ws.routed_wts.as_bytes()[..win.m * tk * 4]);
+        let keff: &[i32] = bytemuck::cast_slice(&lbl_ws.routed_keff.as_bytes()[..win.m * 4]);
+        route_prefill_tokens(
+            &mut model.residency,
+            &mut model.moe_scratch,
+            sr,
+            (layer, num_e, tk, co, cm),
+            (can_hot, true),
+            (ids, wts, Some(keff)),
+            on_hot,
+        )?;
         if !can_hot || model.moe_scratch.chunk_hot_hits.is_empty() {
             continue;
         }

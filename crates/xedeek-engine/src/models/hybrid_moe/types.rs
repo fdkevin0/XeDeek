@@ -10,9 +10,9 @@ use crate::causal_target::{DevSlice, MAX_VERIFY_M};
 use crate::flash_next::prep::budget::{compute_auto_vram_cap_bytes, DEFAULT_VRAM_HEADROOM_BYTES};
 use crate::kv::paged::PagedKvConfig;
 use crate::linear_dispatch::LinearWeight;
-use crate::models::hybrid_moe_exec::HotExpertSlices;
 use crate::models::loader::QkvWeight;
 use crate::models::nvme_cache::{DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS};
+use crate::moe::HotExpertSlices;
 use crate::EngineError;
 
 const WORKSPACE_BUDGET_MARGIN_BYTES: usize = 64 * 1024 * 1024;

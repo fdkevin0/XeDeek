@@ -2,6 +2,7 @@
 //! (`W3A16G64`, `W4A16G128`, `W4A16G32Asym`, `Nvfp4G16`, `Mxfp4G32`) and all 3 activations
 //! (`SwiGlu`, `GptOssSwiGlu`, `ClampedRelu2`).
 
+use xedeek_core::ModelConfig;
 use xedeek_l0::{
     ComputeSink, Event, KernelCatalog, L0Error, L0Result, MoeDownReduceArgs, MoeKernels,
     Mxfp4Kernels, Nvfp4Kernels,
@@ -10,6 +11,156 @@ use xedeek_l0::{
 use crate::causal_target::ExpertQuant;
 
 use super::meta::GroupedHotMeta;
+use super::packs::PREFILL_CHUNK_M;
+
+/// Dispatch variant for [`dispatch_router_512_topk`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum Router512Mode {
+    /// Chunked prefill (`8 < m <= 512`) or 8-token batched routing without hot-pack/batch-meta.
+    #[default]
+    Chunked,
+    /// `M=1` fused router + device hot-slot pack (`hot_slots`, `hot_wts`).
+    M1HotPack {
+        d_slot_row: u64,
+        hot_slots: u64,
+        hot_wts: u64,
+    },
+    /// `M=2..=4` fused router + device batch hot metadata (`dm`).
+    BatchMeta { d_slot_row: u64, dm: u64 },
+}
+
+/// Configuration for 512-expert router top-K dispatch (`m <= 8` batched, `M=1` hot-pack,
+/// `M=2..=4` batch-meta, or `m <= 512` prefill).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Router512Dispatch {
+    pub(crate) x: u64,
+    pub(crate) router_w: u64,
+    pub(crate) router_bias: Option<u64>,
+    pub(crate) router_logits: u64,
+    pub(crate) out_ids: u64,
+    pub(crate) out_wts: u64,
+    pub(crate) out_keff: Option<u64>,
+    pub(crate) num_experts: i32,
+    pub(crate) hidden: i32,
+    pub(crate) top_k: i32,
+    pub(crate) m: usize,
+    pub(crate) use_sigmoid: bool,
+    pub(crate) norm_topk_prob: bool,
+    pub(crate) route_scale: f32,
+    pub(crate) top_p: f32,
+    pub(crate) min_k: i32,
+    pub(crate) shared_gate_w: Option<u64>,
+    /// Optional `(base_addr, is_dynamic_hc)` for Hyper-Connections post weights.
+    pub(crate) hc_post: Option<(u64, bool)>,
+    pub(crate) shared_hc_post: Option<u64>,
+    pub(crate) shared_gu: Option<crate::kernels::SharedGuFusedArgs>,
+    pub(crate) mode: Router512Mode,
+}
+
+impl Router512Dispatch {
+    #[must_use]
+    pub(crate) fn from_config(cfg: &ModelConfig) -> Self {
+        Self {
+            num_experts: cfg.num_experts as i32,
+            hidden: cfg.hidden_size as i32,
+            top_k: cfg.num_experts_per_tok as i32,
+            use_sigmoid: cfg.router_use_sigmoid,
+            norm_topk_prob: cfg.norm_topk_prob,
+            route_scale: cfg.route_scale,
+            top_p: 1.0,
+            min_k: cfg.num_experts_per_tok as i32,
+            ..Self::default()
+        }
+    }
+}
+
+/// Dispatches 512-expert top-K routing across prefill (`8 < m <= 512`), `M=2..=4` fused batch-meta,
+/// `M=1` fused hot-pack, and 8-token chunked paths.
+pub(crate) fn dispatch_router_512_topk<S: ComputeSink + ?Sized>(
+    cat: &KernelCatalog,
+    sink: &mut S,
+    d: &Router512Dispatch,
+) -> L0Result<()> {
+    let bcast = d.hc_post.is_some_and(|(_, dhc)| !dhc);
+    macro_rules! call_router {
+        ($fn:ident, $x:expr, $oi:expr, $ow:expr, $ok:expr, $po:expr, $sp:expr, $($tail:expr),+) => {
+            crate::kernels::$fn(
+                cat, sink, $x, d.router_w, d.router_bias, d.router_logits, $oi, $ow, $ok,
+                d.num_experts, d.hidden, d.top_k, d.use_sigmoid, d.norm_topk_prob, d.route_scale,
+                d.top_p, d.min_k, d.shared_gate_w, $po, $sp, $($tail),+
+            )
+        };
+    }
+    if let Router512Mode::BatchMeta { d_slot_row, dm } = d.mode {
+        if (2..=4).contains(&d.m) {
+            return call_router!(
+                moe_router_512_topk_mb_with_batch_meta,
+                d.x,
+                d.out_ids,
+                d.out_wts,
+                d.out_keff,
+                d.hc_post.map(|(b, _)| b),
+                d.shared_hc_post,
+                bcast,
+                d_slot_row,
+                dm,
+                d.shared_gu,
+                d.m as i32
+            );
+        }
+    }
+    let prefill = matches!(d.mode, Router512Mode::Chunked) && d.m > 8 && d.m <= PREFILL_CHUNK_M;
+    let step = if prefill { d.m } else { 8 };
+    let (slot_row, hot_slots, hot_wts) = match d.mode {
+        Router512Mode::M1HotPack {
+            d_slot_row,
+            hot_slots,
+            hot_wts,
+        } => (Some(d_slot_row), Some(hot_slots), Some(hot_wts)),
+        Router512Mode::Chunked | Router512Mode::BatchMeta { .. } => (None, None, None),
+    };
+    for off in (0..d.m).step_by(step) {
+        let sm = (d.m - off).min(step) as i32;
+        let x = d.x + (off * (d.hidden as usize) * 2) as u64;
+        let oi = d.out_ids + (off * (d.top_k as usize) * 4) as u64;
+        let ow = d.out_wts + (off * (d.top_k as usize) * 4) as u64;
+        let ok = d.out_keff.map(|b| b + (off * 4) as u64);
+        let po = d
+            .hc_post
+            .map(|(b, dhc)| if dhc { b + (off * 16) as u64 } else { b });
+        let sp = d.shared_hc_post.map(|b| b + (off * 16) as u64);
+        if prefill {
+            call_router!(
+                moe_router_512_topk_prefill,
+                x,
+                oi,
+                ow,
+                ok,
+                po,
+                sp,
+                sm,
+                bcast
+            )?;
+        } else {
+            call_router!(
+                moe_router_512_topk_with_hot_pack,
+                x,
+                oi,
+                ow,
+                ok,
+                po,
+                sp,
+                sm,
+                bcast,
+                slot_row,
+                hot_slots,
+                hot_wts,
+                d.shared_gu
+            )?;
+        }
+    }
+    Ok(())
+}
 
 /// Static zero-cost MoE gate/up activation specification.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -446,8 +597,9 @@ pub(crate) fn dispatch_grouped_moe_pair<S: ComputeSink + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::{
-        dispatch_grouped_moe_pair, dispatch_m1_moe_pair, dispatch_moe_gu_m1, GroupedMoeDispatch,
-        GroupedMoeIo, HotExpertAddrs, HotExpertBiases, M1MoeDispatch, MoeActivation,
+        dispatch_grouped_moe_pair, dispatch_m1_moe_pair, dispatch_moe_gu_m1,
+        dispatch_router_512_topk, GroupedMoeDispatch, GroupedMoeIo, HotExpertAddrs,
+        HotExpertBiases, M1MoeDispatch, MoeActivation, Router512Dispatch,
     };
     use crate::causal_target::ExpertQuant;
     use crate::moe::meta::GroupedHotMeta;
@@ -516,5 +668,29 @@ mod tests {
             }
         )
         .is_err());
+
+        let router = Router512Dispatch {
+            x: 0x100,
+            router_w: 0x200,
+            router_logits: 0x300,
+            out_ids: 0x400,
+            out_wts: 0x500,
+            out_keff: Some(0x600),
+            num_experts: 128,
+            hidden: 2048,
+            top_k: 8,
+            m: 1,
+            norm_topk_prob: true,
+            route_scale: 1.0,
+            top_p: 1.0,
+            min_k: 8,
+            ..Router512Dispatch::default()
+        };
+        let before = sink.launch_count();
+        dispatch_router_512_topk(&cat, &mut sink, &router).unwrap();
+        let after_m1 = sink.launch_count();
+        assert!(after_m1 > before);
+        dispatch_router_512_topk(&cat, &mut sink, &Router512Dispatch { m: 32, ..router }).unwrap();
+        assert!(sink.launch_count() > after_m1);
     }
 }
