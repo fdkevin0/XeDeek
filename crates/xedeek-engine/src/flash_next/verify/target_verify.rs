@@ -8,12 +8,13 @@ use super::verify_ws::{
 use crate::causal_target::MAX_VERIFY_M;
 use crate::flash_next::decode::{
     dispatch_gdn_mixer, run_live_flash_layers, run_target_qsa, with_model_ctx, FlashExecMode,
-    GdnRecurrentMode, GdnStepArgs, LiveModeHook,
+    LiveModeHook,
 };
-use crate::flash_next::model_types::{GdnLayerDeviceWeights, LoadedModel, QsaLayerDeviceWeights};
+use crate::flash_next::model_types::{LoadedModel, QsaLayerDeviceWeights};
 use crate::flash_next::prep::budget::MAX_FUSED_VERIFY_M;
 use crate::flash_next::runtime_ops::{run_final_hc_norm, stage_token_embeddings};
 use crate::flash_next::runtime_ple_lm::{BatchLmOut, PleTarget};
+use crate::gdn::{GdnLayerWeights, GdnRecurrentMode, GdnStepArgs};
 use crate::EngineError;
 
 /// Prefills `prompt_ids` while feeding shifted `(tok[i+1], target_hc_hidden[i])` pairs into
@@ -190,7 +191,7 @@ impl LiveModeHook for VerifyHook<'_> {
     fn run_gdn(
         &mut self,
         model: &mut LoadedModel,
-        gdn: &GdnLayerDeviceWeights,
+        gdn: &GdnLayerWeights,
         _mode: FlashExecMode<'_>,
         fuse_hc: (bool, u64, i32),
     ) -> Result<bool, EngineError> {

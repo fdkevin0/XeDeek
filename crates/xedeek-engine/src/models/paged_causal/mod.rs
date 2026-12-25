@@ -15,9 +15,10 @@ use crate::causal_target::{CausalTarget, CustomSpecOutput, DFlashTargetRef};
 use crate::moe::MoePass;
 use crate::EngineError;
 
+pub use crate::gdn::gdn_slot_state_bytes;
 pub use types::{
-    gdn_slot_state_bytes, PagedCausalMoeStats, PagedCausalOptions, PagedCausalTarget,
-    MAX_GDN_BATCH_SIZE, MAX_PAGED_CAUSAL_BATCH_SIZE,
+    PagedCausalMoeStats, PagedCausalOptions, PagedCausalTarget, MAX_GDN_BATCH_SIZE,
+    MAX_PAGED_CAUSAL_BATCH_SIZE,
 };
 
 impl CausalTarget for PagedCausalTarget {

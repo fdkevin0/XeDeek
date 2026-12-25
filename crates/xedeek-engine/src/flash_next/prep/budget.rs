@@ -470,10 +470,8 @@ pub(crate) fn estimate_vram_budget_slots(
 
     let backbone_weights_bytes =
         estimate_backbone_weights_bytes(cfg, params, (n_gdn, n_qsa), projection);
-    let gdn_hd = cfg.gdn_head_dim as usize;
-    let gdn_state_bytes = slots
-        * n_gdn
-        * ((cfg.gdn_num_v_heads as usize) * gdn_hd * gdn_hd * 4 + 8 * (cfg.gdn_qkv_dim() as usize));
+    let (gdn_conv_b, gdn_rec_b) = crate::gdn::gdn_layer_state_bytes(cfg);
+    let gdn_state_bytes = slots * n_gdn * (gdn_conv_b + gdn_rec_b);
     let (kv_vram_bytes, kv_host_bytes) = estimate_kv_bytes(cfg, params, (slots, n_qsa, max_ctx));
     let idx_cache_bytes = usize::from(cfg.qsa_indexer_heads > 0)
         * slots

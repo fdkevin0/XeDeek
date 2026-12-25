@@ -10,10 +10,8 @@ pub use batch::forward_batch_decode_slots;
 #[cfg(test)]
 pub(crate) use moe::supports_fused_verify_mb;
 
-use xedeek_core::{AttnGateType, ModelConfig};
-use xedeek_l0::{
-    ComputeSink, DevBufMut, DeviceArena, GdnKernels, ImmediateList, KernelCatalog, PagedKvBufs,
-};
+use xedeek_core::ModelConfig;
+use xedeek_l0::{ComputeSink, DevBufMut, DeviceArena, ImmediateList, KernelCatalog, PagedKvBufs};
 
 use crate::causal_target::{DenseNvfp4SeqBuf, ExpertQuant};
 use crate::flash_next::kernels::{
@@ -24,8 +22,8 @@ use crate::flash_next::model_config_types::{
     OP_TAG_GDN_QKV_Z, OP_TAG_GDN_RECURRENT, OP_TAG_HC_INJECT,
 };
 use crate::flash_next::model_types::{
-    GdnLayerDeviceWeights, LayerDeviceWeights, LoadedModel, QsaLayerDeviceWeights,
-    TokenMixerDeviceWeights, WorkspaceSlices,
+    LayerDeviceWeights, LoadedModel, QsaLayerDeviceWeights, TokenMixerDeviceWeights,
+    WorkspaceSlices,
 };
 use crate::flash_next::runtime_ops::{
     dispatch_hc_input_norm, ensure_kv_backing_for_range_slot, stage_token_embeddings,
@@ -35,6 +33,9 @@ use crate::flash_next::runtime_ple_lm::{run_last_token_lm_head, run_ple, PleStag
 use crate::flash_next::sparse_qsa::{
     mirror_vram_kv_pages_to_host, run_host_sparse_qsa_rows, run_in_vram_sparse_qsa,
     run_sparse_qsa_row_slot, sparse_budget_for,
+};
+use crate::gdn::{
+    dispatch_gdn_core, GdnDispatchEnv, GdnLayerWeights, GdnRecurrentMode, GdnStepArgs,
 };
 use crate::linear_dispatch::WeightQuant;
 use crate::EngineError;
@@ -187,28 +188,6 @@ pub(crate) fn with_model_ctx<R>(
     f(&mut ctx, model.runtime.compute()?)
 }
 
-/// Dispatch mode for GDN recurrent state update across decode, prefill, and speculative verify.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum GdnRecurrentMode {
-    Standard,
-    Chunked,
-    PingPongM2(u64, u64),
-    PingPongBatched(u64, u64),
-}
-
-/// Input layout for [`dispatch_gdn_mixer`].
-pub(crate) struct GdnStepArgs<'a> {
-    pub(crate) replay_qkv: Option<DevBufMut<'a, u16>>,
-    pub(crate) a_dst: u64,
-    pub(crate) b_dst: u64,
-    pub(crate) conv_states: &'a [u64],
-    pub(crate) rec_states: &'a [u64],
-    pub(crate) positions: &'a [i32],
-    pub(crate) step_m: i32,
-    pub(crate) use_fused_ab_conv: bool,
-    pub(crate) rec_mode: GdnRecurrentMode,
-}
-
 /// Execution geometry shared by [`dispatch_flash_layer_pre_moe`] and [`dispatch_flash_layers`].
 #[derive(Clone, Copy)]
 pub(crate) enum FlashExecMode<'a> {
@@ -263,7 +242,7 @@ pub(crate) trait FlashLayerBackend {
         f: impl FnOnce(&mut FlashDispatchCtx<'_>, &mut Self::Sink) -> Result<R, EngineError>,
     ) -> Result<R, EngineError>;
     fn kv_bufs(&self, qsa_idx: usize, slot: usize) -> PagedKvBufs;
-    fn gdn_state_addrs(&self, gdn: &GdnLayerDeviceWeights, slot: usize) -> (u64, u64);
+    fn gdn_state_addrs(&self, gdn: &GdnLayerWeights, slot: usize) -> (u64, u64);
     fn qsa_k_idx(&self, qsa_idx: usize, slot: usize) -> DevSlice;
     fn on_stage(
         &mut self,
@@ -275,7 +254,7 @@ pub(crate) trait FlashLayerBackend {
     }
     fn run_gdn_layer(
         &mut self,
-        gdn: &GdnLayerDeviceWeights,
+        gdn: &GdnLayerWeights,
         mode: FlashExecMode<'_>,
         fuse_hc: (bool, u64, i32),
     ) -> Result<(), EngineError> {
@@ -312,7 +291,7 @@ pub(crate) trait LiveModeHook {
     fn run_gdn(
         &mut self,
         _model: &mut LoadedModel,
-        _gdn: &GdnLayerDeviceWeights,
+        _gdn: &GdnLayerWeights,
         _mode: FlashExecMode<'_>,
         _fuse_hc: (bool, u64, i32),
     ) -> Result<bool, EngineError> {
@@ -368,7 +347,7 @@ impl<H: LiveModeHook> FlashLayerBackend for LiveFlashBackend<'_, H> {
         self.model.kv_layers[qsa_idx]
             .paged_bufs(self.model.slots[slot].d_kv_page_table.device_addr())
     }
-    fn gdn_state_addrs(&self, gdn: &GdnLayerDeviceWeights, slot: usize) -> (u64, u64) {
+    fn gdn_state_addrs(&self, gdn: &GdnLayerWeights, slot: usize) -> (u64, u64) {
         (
             self.model.gdn_conv_slot(gdn, slot).addr(),
             self.model.gdn_rec_addr(gdn, slot),
@@ -408,7 +387,7 @@ impl<H: LiveModeHook> FlashLayerBackend for LiveFlashBackend<'_, H> {
     }
     fn run_gdn_layer(
         &mut self,
-        gdn: &GdnLayerDeviceWeights,
+        gdn: &GdnLayerWeights,
         mode: FlashExecMode<'_>,
         fuse_hc: (bool, u64, i32),
     ) -> Result<(), EngineError> {
@@ -556,185 +535,23 @@ pub(crate) fn dispatch_linear_or_hc_inject<S: ComputeSink + ?Sized>(
 pub(crate) fn dispatch_gdn_mixer<S: ComputeSink + ?Sized>(
     ctx: &mut FlashDispatchCtx<'_>,
     sink: &mut S,
-    gdn: &GdnLayerDeviceWeights,
-    mut a: GdnStepArgs<'_>,
+    gdn: &GdnLayerWeights,
+    args: GdnStepArgs<'_>,
     fuse_hc: (bool, u64, i32),
 ) -> Result<(), EngineError> {
-    let (cfg, ws) = (ctx.cfg, ctx.ws);
-    let has_z = gdn.z.is_some() && cfg.effective_gdn_gate_type() != AttnGateType::None;
-    let m = (a.positions.len() as i32) * a.step_m;
-    let (m_u, h_u, qkv_u) = (
-        m as usize,
-        cfg.hidden_size as usize,
-        gdn.qkv.out_features as usize,
-    );
-    let qkv_dst = a
-        .replay_qkv
-        .as_ref()
-        .map_or(ws.gdn_qkv.addr(), DevBufMut::device_addr);
-
-    sink.set_profile_tag(OP_TAG_GDN_QKV_Z);
-    {
-        let mut scope = ctx.ws_arena.disjoint_scope();
-        let x = ws.norm.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
-        let y_qkv = match a.replay_qkv.take() {
-            Some(buf) => buf,
-            None => ws.gdn_qkv.borrow_mut::<u16>(&mut scope, m_u * qkv_u)?,
-        };
-        let z_w = has_z.then_some(gdn.z.as_ref()).flatten();
-        let y_z = z_w
-            .map(|zw| {
-                ws.gdn_z
-                    .borrow_mut::<u16>(&mut scope, m_u * zw.out_features as usize)
-            })
-            .transpose()?;
-        crate::linear_dispatch::dispatch_gdn_qkv_z(
-            ctx.catalog,
-            sink,
-            ctx.weight_arena,
-            &gdn.qkv,
-            z_w,
-            x,
-            y_qkv,
-            y_z,
-            m,
-        )?;
-    }
-
-    let (hidden, gdn_qkv, gdn_v, gdn_vh) = (
-        cfg.hidden_size as i32,
-        cfg.gdn_qkv_dim() as i32,
-        cfg.gdn_v_dim() as usize,
-        cfg.gdn_num_v_heads as i32,
-    );
-    let gdn_k = GdnKernels::new(ctx.catalog);
-    sink.set_profile_tag(OP_TAG_GDN_AB_CONV);
-    if a.use_fused_ab_conv {
-        let p = xedeek_l0::GdnAbConv1dSiluParams {
-            x: ws.norm.addr(),
-            wa: gdn.a_w.addr(),
-            wb: gdn.b_w.addr(),
-            out_a: a.a_dst,
-            out_b: a.b_dst,
-            qkv_in: qkv_dst,
-            conv_w: gdn.conv_w.addr(),
-            conv_state: a.conv_states[0],
-            qkv_out: ws.gdn_qkv_conv.addr(),
-            num_v_heads: gdn_vh,
-            hidden,
-            channels: gdn_qkv,
-            ring_pos_imm: a.positions[0],
-            ..Default::default()
-        };
-        gdn_k.gdn_ab_conv1d_silu_fused(sink, &p, a.step_m, None, &[])?;
-    } else {
-        gdn_k.gdn_ab_proj_f16(
-            sink,
-            ws.norm.addr(),
-            gdn.a_w.addr(),
-            gdn.b_w.addr(),
-            a.a_dst,
-            a.b_dst,
-            gdn_vh,
-            hidden,
-            m,
-        )?;
-    }
-    dispatch_gdn_conv_and_recurrent(ctx, sink, gdn, &a, (qkv_dst, has_z, gdn_qkv, gdn_v, gdn_vh))?;
+    let ws = ctx.ws;
+    let mut env = GdnDispatchEnv {
+        catalog: ctx.catalog,
+        cfg: ctx.cfg,
+        weight_arena: ctx.weight_arena,
+        ws_arena: ctx.ws_arena,
+        ws: [ws.norm, ws.gdn_qkv, ws.gdn_qkv_conv, ws.gdn_z, ws.gdn_out],
+        gate_type: ctx.cfg.effective_gdn_gate_type(),
+        profile_tags: Some([OP_TAG_GDN_QKV_Z, OP_TAG_GDN_AB_CONV, OP_TAG_GDN_RECURRENT]),
+    };
+    let m = dispatch_gdn_core(&mut env, sink, gdn, args)?;
     sink.set_profile_tag(OP_TAG_GDN_OUT);
     dispatch_linear_or_hc_inject(ctx, sink, ws.gdn_out, &gdn.out, m, fuse_hc)
-}
-
-fn dispatch_gdn_conv_and_recurrent<S: ComputeSink + ?Sized>(
-    ctx: &FlashDispatchCtx<'_>,
-    sink: &mut S,
-    gdn: &GdnLayerDeviceWeights,
-    a: &GdnStepArgs<'_>,
-    (qkv_dst, has_z, gdn_qkv, gdn_v, gdn_vh): (u64, bool, i32, usize, i32),
-) -> Result<(), EngineError> {
-    let (cfg, ws, gdn_k) = (ctx.cfg, ctx.ws, GdnKernels::new(ctx.catalog));
-    let (gdn_kh, eps, q_scale, gate_type) = (
-        cfg.gdn_num_k_heads as i32,
-        cfg.rms_norm_eps,
-        1.0f32 / (cfg.gdn_head_dim as f32).sqrt(),
-        cfg.effective_gdn_gate_type(),
-    );
-    let (gqkv_b, gvh_b, gv_b) = (gdn_qkv as usize * 2, gdn_vh as usize * 2, gdn_v * 2);
-    for (bi, &pos) in a.positions.iter().enumerate() {
-        let qkv_conv = ws.gdn_qkv_conv.offset_bytes(bi * gqkv_b).addr();
-        if !a.use_fused_ab_conv {
-            let c = xedeek_l0::GdnConv1dArgs {
-                qkv_in: qkv_dst + (bi * gqkv_b) as u64,
-                conv_w: gdn.conv_w.addr(),
-                conv_bias: None,
-                conv_state: a.conv_states[bi],
-                qkv_out: qkv_conv,
-                m: a.step_m,
-                channels: gdn_qkv,
-                ring_pos_imm: pos,
-                ring_pos_dev: None,
-            };
-            gdn_k.gdn_conv1d_silu(sink, &c, None, &[])?;
-        }
-        let z = if has_z {
-            ws.gdn_z.offset_bytes(bi * gv_b).addr()
-        } else {
-            0
-        };
-        let (rec_src, rec_dst) = match a.rec_mode {
-            GdnRecurrentMode::PingPongM2(s, d) | GdnRecurrentMode::PingPongBatched(s, d) => (s, d),
-            _ => (a.rec_states[bi], a.rec_states[bi]),
-        };
-        let rec = xedeek_l0::GdnRecurrentBatchedParams {
-            qkv_conv,
-            z,
-            a: a.a_dst + (bi * gvh_b) as u64,
-            b: a.b_dst + (bi * gvh_b) as u64,
-            a_log: gdn.a_log.addr(),
-            dt_bias: gdn.dt_bias.addr(),
-            norm_w: gdn.norm_w.addr(),
-            rec_src,
-            rec_dst,
-            out: ws.gdn_out.offset_bytes(bi * gv_b).addr(),
-            m: a.step_m,
-            num_v_heads: gdn_vh,
-            eps,
-            q_scale,
-            ..Default::default()
-        };
-        sink.set_profile_tag(OP_TAG_GDN_RECURRENT);
-        match a.rec_mode {
-            GdnRecurrentMode::Standard => {
-                gdn_k.gdn_recurrent_step(sink, &rec, gdn_kh, gate_type, None, &[])?;
-            }
-            GdnRecurrentMode::PingPongM2(..) => {
-                gdn_k.gdn_recurrent_m2_pingpong(sink, &rec, gdn_kh, gate_type, None, &[])?;
-            }
-            GdnRecurrentMode::PingPongBatched(..) => {
-                gdn_k.gdn_recurrent_batched_pingpong(sink, &rec, gdn_kh, gate_type, None, &[])?;
-            }
-            GdnRecurrentMode::Chunked => {
-                let p = xedeek_l0::GdnChunkedPrefillParams {
-                    qkv_conv: rec.qkv_conv,
-                    z: rec.z,
-                    a: rec.a,
-                    b: rec.b,
-                    a_log: rec.a_log,
-                    dt_bias: rec.dt_bias,
-                    norm_w: rec.norm_w,
-                    rec_state: rec.rec_src,
-                    out: rec.out,
-                    m: rec.m,
-                    num_v_heads: rec.num_v_heads,
-                    eps: rec.eps,
-                    q_scale: rec.q_scale,
-                    ..Default::default()
-                };
-                gdn_k.gdn_chunked_prefill(sink, &p, gdn_kh, gate_type)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Dispatches dense QSA `qknorm_prope_kvwrite[_with_idx]` + GQA (`prefill_256` or `decode_256[_split]`).
@@ -794,7 +611,7 @@ pub(crate) fn dispatch_dense_qsa_attn<S: ComputeSink + ?Sized>(
 
 fn dispatch_gdn_layer_default<B: FlashLayerBackend + ?Sized>(
     backend: &mut B,
-    gdn: &GdnLayerDeviceWeights,
+    gdn: &GdnLayerWeights,
     mode: FlashExecMode<'_>,
     fuse_hc: (bool, u64, i32),
 ) -> Result<(), EngineError> {

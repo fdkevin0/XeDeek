@@ -341,13 +341,14 @@ pub(crate) fn dispatch_gqa_256<S: ComputeSink + ?Sized>(
 mod tests {
     use crate::causal_target::qkv_scales_equal;
     use crate::flash_next::model_types::{
-        GdnLayerDeviceWeights, LayerDeviceWeights, QsaLayerDeviceWeights, SharedExpertWeights,
+        LayerDeviceWeights, QsaLayerDeviceWeights, SharedExpertWeights,
     };
+    use crate::gdn::GdnLayerWeights;
     use crate::linear_dispatch::WeightQuant;
 
     #[test]
     fn mixed_layer_quant_defaults_and_selection() {
-        let gdn = GdnLayerDeviceWeights::default();
+        let gdn = GdnLayerWeights::default();
         let qsa = QsaLayerDeviceWeights::default();
         let shared = SharedExpertWeights::default();
         let one = 1.0f32.to_bits();

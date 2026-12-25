@@ -6,9 +6,9 @@ use std::path::Path;
 use bytemuck::cast_slice;
 use xedeek_core::TensorDType;
 use xedeek_hf::{
-    concat_packed_linears, load_conv1d_tap_major_f32, load_deinterleaved_q_gate,
-    load_fused_gate_up, load_fused_qkv, load_linear, load_moe_experts_layer, probe_gate_up_dtype,
-    probe_linear_dtype, probe_qkv_dtype, HfDirManifest, HfDynamicHcMeta, SafetensorsLoader,
+    concat_packed_linears, load_deinterleaved_q_gate, load_fused_gate_up, load_fused_qkv,
+    load_linear, load_moe_experts_layer, probe_gate_up_dtype, probe_linear_dtype, probe_qkv_dtype,
+    HfDirManifest, HfDynamicHcMeta, SafetensorsLoader,
 };
 use xedeek_l0::L0Context;
 
@@ -19,10 +19,11 @@ use crate::flash_next::loader::experts::{
 };
 use crate::flash_next::loader::ple::load_dhc_pass;
 use crate::flash_next::model_types::{
-    DevSlice, DynamicHcDeviceWeights, GdnLayerDeviceWeights, HcLayerWeights, LayerDeviceWeights,
-    QsaLayerDeviceWeights, RoutedExperts, SharedExpertWeights, TokenMixerDeviceWeights,
+    DevSlice, DynamicHcDeviceWeights, HcLayerWeights, LayerDeviceWeights, QsaLayerDeviceWeights,
+    RoutedExperts, SharedExpertWeights, TokenMixerDeviceWeights,
 };
-use crate::linear_dispatch::{LinearWeight, WeightQuant};
+use crate::gdn::load_gdn_layer_pass;
+use crate::linear_dispatch::WeightQuant;
 use crate::moe::{upload_initial_hot_experts, HotExpertSlices};
 use crate::policy::ExpertResidencyTracker;
 use crate::EngineError;
@@ -220,7 +221,7 @@ pub(crate) fn load_all_layers_pass(
             )?;
             let mixer = if cfg.is_gdn_layer(l as u32) {
                 gdn_seq += 1;
-                TokenMixerDeviceWeights::Gdn(load_gdn_branch(p, u, gdn_seq - 1)?)
+                TokenMixerDeviceWeights::Gdn(load_gdn_layer_pass(p, cfg, u.fallback, gdn_seq - 1)?)
             } else {
                 qsa_seq += 1;
                 TokenMixerDeviceWeights::Qsa(load_qsa_branch(p, u, qsa_seq - 1)?)
@@ -300,78 +301,6 @@ fn load_shared_expert_pass(
         dn,
         gate_w,
     }))
-}
-
-fn load_gdn_branch(
-    p: &mut WeightPass<'_>,
-    u: &LayerUploadCtx<'_>,
-    gdn_idx: usize,
-) -> Result<GdnLayerDeviceWeights, EngineError> {
-    let loader = p.loader()?;
-    let (cfg, fallback) = (&u.manifest.config, u.fallback);
-    let h = cfg.hidden_size as usize;
-    let (qd, vd) = (cfg.gdn_qkv_dim() as usize, cfg.gdn_v_dim() as usize);
-    let (vh, hd, ck) = (
-        cfg.gdn_num_v_heads as usize,
-        cfg.gdn_head_dim as usize,
-        cfg.gdn_conv_k as usize,
-    );
-    let (qkv_k, z_k) = (
-        p.key("linear_attn.in_proj_qkv").into_owned(),
-        p.key("linear_attn.in_proj_z").into_owned(),
-    );
-    let qq = WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, &qkv_k, fallback))?;
-    let (qw, qs) = (qq.qweight_bytes(qd, h), qq.scale_bytes(qd, h));
-    let (has_z, zw, zs) = if has_proj(loader, &z_k) {
-        let zq = WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, &z_k, fallback))?;
-        (true, zq.qweight_bytes(vd, h), zq.scale_bytes(vd, h))
-    } else {
-        (false, 0, 0)
-    };
-    let (qkv_w, qkv_s) = (p.alloc_slice(qw + zw)?, p.alloc_slice(qs + zs)?);
-    let (mut qkv, mut z) = (LinearWeight::default(), None);
-    if p.is_upload() {
-        let qp = load_linear(loader, &qkv_k, fallback, p.fp8_block())?;
-        let (quant, global_scale) = p.packed_at(qkv_w, qkv_s, &qp)?;
-        qkv = LinearWeight {
-            quant,
-            w: qkv_w,
-            s: qkv_s,
-            global_scale,
-            out_features: qd as i32,
-            in_features: h as i32,
-        };
-        if has_z {
-            let zp = load_linear(loader, &z_k, fallback, p.fp8_block())?;
-            let (zw_s, zs_s) = (qkv_w.offset_bytes(qw), qkv_s.offset_bytes(qs));
-            let (quant, global_scale) = p.packed_at(zw_s, zs_s, &zp)?;
-            z = Some(LinearWeight {
-                quant,
-                w: zw_s,
-                s: zs_s,
-                global_scale,
-                out_features: vd as i32,
-                in_features: h as i32,
-            });
-        }
-    }
-    let conv_k = p.key("linear_attn.conv1d.weight").into_owned();
-    Ok(GdnLayerDeviceWeights {
-        gdn_idx,
-        qkv,
-        z,
-        a_w: p.f16("linear_attn.in_proj_a.weight", vh * h)?,
-        b_w: p.f16("linear_attn.in_proj_b.weight", vh * h)?,
-        conv_w: p.custom_f32s(
-            ck * qd,
-            || Ok(load_conv1d_tap_major_f32(loader, &conv_k)?.2),
-        )?,
-        a_log: p.f32("linear_attn.A_log", vh)?,
-        dt_bias: p.f32("linear_attn.dt_bias", vh)?,
-        // `linear_attn.norm.weight` is unshifted in Qwen3.8/Qwen4 (no +1.0 offset).
-        norm_w: p.norm("linear_attn.norm.weight", false, hd)?,
-        out: p.linear_probed("linear_attn.out_proj", fallback, h, vd)?,
-    })
 }
 
 #[derive(Clone, Copy)]

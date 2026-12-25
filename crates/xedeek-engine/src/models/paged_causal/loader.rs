@@ -19,6 +19,7 @@ use crate::causal_target::{
 };
 use crate::drafters::dflash2::DFlash2Runner;
 use crate::drafters::eagle3::Eagle3Drafter;
+use crate::gdn::{gdn_layer_state_bytes, load_gdn_layer_pass};
 use crate::kv::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
 use crate::kv::paged::{PagedKvConfig, PagedKvDevice};
 use crate::kv::KV_PAGE_TOKENS;
@@ -36,12 +37,12 @@ use crate::policy::hot_order::{
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::EngineError;
 
-use super::gdn::{load_gdn_mixer_pass, load_gqa256_mixer_pass};
+use super::gdn::load_gqa256_mixer_pass;
 use super::moe_budget::{projection_bytes, resolve_vram_budget};
 use super::types::{
-    gdn_slot_state_bytes, plan_to_paged_config, PagedCausalOptions, PagedCausalTarget,
-    PagedCausalWorkspace, PagedChannelMixer, PagedLayerWeights, PagedPlanMeta, PagedTokenMixer,
-    PagedWsFlags, MAX_GDN_BATCH_SIZE, MAX_PAGED_CAUSAL_BATCH_SIZE,
+    plan_to_paged_config, PagedCausalOptions, PagedCausalTarget, PagedCausalWorkspace,
+    PagedChannelMixer, PagedLayerWeights, PagedPlanMeta, PagedTokenMixer, PagedWsFlags,
+    MAX_GDN_BATCH_SIZE, MAX_PAGED_CAUSAL_BATCH_SIZE,
 };
 
 struct ProbedMoeLayout {
@@ -961,23 +962,12 @@ fn load_token_mixer_pass(
                 ),
             )
         }
-        TokenMixerSpec::Gdn { gate_type, .. } => {
-            let loader = uc.source.as_safetensors().ok_or_else(|| {
-                EngineError::Runtime(
-                    "GDN checkpoints currently require a Safetensors directory".into(),
-                )
-            })?;
-            let gdn_layer_idx = *gdn_seq;
+        TokenMixerSpec::Gdn { .. } => {
+            let gdn_idx = *gdn_seq;
             *gdn_seq += 1;
-            Ok(PagedTokenMixer::Gdn(load_gdn_mixer_pass(
-                p,
-                loader,
-                uc.cfg,
-                uc.proj_fb,
-                lp,
-                gdn_layer_idx,
-                gate_type,
-            )?))
+            Ok(PagedTokenMixer::Gdn(p.with_prefix(lp, |p| {
+                load_gdn_layer_pass(p, uc.cfg, uc.proj_fb, gdn_idx)
+            })?))
         }
         ref other => Err(EngineError::InvalidInput(format!(
             "unsupported token mixer: {other:?}"
@@ -1089,12 +1079,8 @@ fn alloc_gdn_slot_states(
     if num_gdn_layers == 0 {
         return Ok((Vec::new(), Vec::new(), NVME_STAGE_CAP_BYTES));
     }
-    let (conv_b, rec_b) = gdn_slot_state_bytes(
-        num_gdn_layers,
-        cfg.gdn_qkv_dim() as usize,
-        cfg.gdn_num_v_heads as usize,
-        cfg.gdn_head_dim as usize,
-    );
+    let (c1, r1) = gdn_layer_state_bytes(cfg);
+    let (conv_b, rec_b) = (num_gdn_layers * c1, num_gdn_layers * r1);
     let (mut conv, mut rec) = (Vec::with_capacity(max_slots), Vec::with_capacity(max_slots));
     for _ in 0..max_slots {
         let (mut c, mut r) = (
