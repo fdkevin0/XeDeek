@@ -164,7 +164,10 @@ impl KernelArg {
 pub struct LaunchArgs {
     args: Vec<KernelArg>,
     has_synthetic: bool,
+    pod_ptr_fields: [Option<(usize, PodPtrFields)>; 2],
 }
+
+type PodPtrFields = &'static [(&'static str, usize)];
 
 macro_rules! impl_scalar_arg {
     ($($(#[$doc:meta])* $fn_name:ident ($ty:ty)),* $(,)?) => {
@@ -186,6 +189,7 @@ impl LaunchArgs {
         Self {
             args: Vec::new(),
             has_synthetic: false,
+            pod_ptr_fields: [None, None],
         }
     }
 
@@ -268,6 +272,22 @@ impl LaunchArgs {
         self
     }
 
+    pub(crate) fn pod_struct<P: crate::pack::pod_abi::PodAbi>(mut self, params: &P) -> Self {
+        let mut bytes = Vec::new();
+        params.write_le_bytes(&mut bytes);
+        if let Some(s) = (!P::PTR_FIELDS.is_empty())
+            .then(|| self.pod_ptr_fields.iter_mut().find(|s| s.is_none()))
+            .flatten()
+        {
+            *s = Some((self.args.len(), P::PTR_FIELDS));
+        }
+        self.args.push(KernelArg::Scalar(bytes));
+        self
+    }
+    pub(crate) fn pod_ptr_fields(&self) -> [Option<(usize, PodPtrFields)>; 2] {
+        self.pod_ptr_fields
+    }
+
     /// Append a dynamic shared local memory (SLM) buffer size in bytes.
     #[inline]
     pub fn local_mem(mut self, bytes: usize) -> Self {
@@ -331,6 +351,7 @@ macro_rules! launch_args {
     (@push $args:ident, opt_buf_mut: $v:expr $(, $($rest:tt)*)?) => { $args = $args.opt_buf_mut($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, opt: $v:expr $(, $($rest:tt)*)?) => { $args = $args.device_addr($v.unwrap_or(0)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, pod: $v:expr $(, $($rest:tt)*)?) => { $args = $args.pod_bytes($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, pod_struct: $v:expr $(, $($rest:tt)*)?) => { $args = $args.pod_struct($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, slm: $v:expr $(, $($rest:tt)*)?) => { $args = $args.local_mem($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, synthetic: $v:expr $(, $($rest:tt)*)?) => { $args = $args.with_synthetic($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, if $cond:expr => { $($inner:tt)* } $(, $($rest:tt)*)?) => {
@@ -705,7 +726,8 @@ impl Kernel {
                 self.name
             )));
         }
-        validate_launch_args(&self.name, &self.arg_schemas, args.as_slice())?;
+        let raw_args = args.as_slice();
+        validate_launch_args(&self.name, &self.arg_schemas, raw_args)?;
         let lib = &module.ctx.inner.lib;
         // SAFETY: `self.handle` is a live kernel handle and `group_size` dimensions are non-zero.
         let rc = unsafe {
@@ -713,7 +735,7 @@ impl Kernel {
         };
         ze_check("zeKernelSetGroupSize", rc)?;
 
-        for (idx, arg) in args.as_slice().iter().enumerate() {
+        for (idx, arg) in raw_args.iter().enumerate() {
             let arg_index = u32::try_from(idx)
                 .map_err(|_| L0Error::InvalidArgument("too many kernel arguments".into()))?;
             let raw_ptr: *const c_void;

@@ -142,12 +142,12 @@ pub(super) fn max_lbl_window_tokens(model: &LoadedModel) -> usize {
     let (h, tk, pb) = (
         model.config.hidden_size as usize,
         model.config.num_experts_per_tok as usize,
-        model.ws.moe_pair_out.alloc.size,
+        model.ws.moe_pair_out.alloc_bytes(),
     );
     if h == 0 || tk == 0 {
         return PREFILL_CHUNK_M;
     }
-    let meta_b = usize::from(model.ws.x_hc.alloc.size < SIZEOF_LBL_MOE_WAVE_META)
+    let meta_b = usize::from(model.ws.x_hc.alloc_bytes() < SIZEOF_LBL_MOE_WAVE_META)
         * align256(SIZEOF_LBL_MOE_WAVE_META);
     let min_pair = align256(128 * h * 2);
     (1..=LBL_WINDOW_TOKENS / PREFILL_CHUNK_M)
@@ -409,7 +409,7 @@ fn lbl_phase_b(
         model.config.num_experts as usize,
         model.layer_hot_caps[layer],
     );
-    let can_hot = lcap > 0 && model.layers[layer].hot_experts.gu_qw.addr != 0;
+    let can_hot = lcap > 0 && model.layers[layer].hot_experts.gu_qw.addr() != 0;
     let (mut any_hot, mut hm_used, mut hm_cur) = (false, [false, false], 0usize);
 
     model.moe_scratch.cold_cnt[..num_e].fill(0);

@@ -222,7 +222,7 @@ impl Qwen4MtpRunner {
             .ws
             .x_hc
             .offset_bytes(row_idx * row_b)
-            .copy_d2d_to_arena(
+            .copy_d2d_to_slice(
                 &model.workspace_arena,
                 &mut self.s.arena,
                 self.s.d.last_target_hc,
@@ -358,10 +358,10 @@ impl Qwen4MtpRunner {
         w.fc[1].linear_f16(cat, list, wa, sa, (d.hc_norm8k, d.x_hc), mi * 4)?;
         misc.hc_block_inject(
             list,
-            d.x_hc.addr,
-            d.embed.addr,
-            w.d_ones_post.addr,
-            d.x_hc.addr,
+            d.x_hc.addr(),
+            d.embed.addr(),
+            w.d_ones_post.addr(),
+            d.x_hc.addr(),
             hi,
             mi,
             None,
@@ -375,10 +375,7 @@ impl Qwen4MtpRunner {
         f: impl FnOnce(&mut FlashDispatchCtx<'_>, &mut ImmediateList) -> Result<R, EngineError>,
     ) -> Result<R, EngineError> {
         let mut ws = model.ws;
-        ws.base.x_hc = DevSlice {
-            addr: self.s.d.x_hc.addr,
-            ..DevSlice::null()
-        };
+        ws.base.x_hc = self.s.d.x_hc;
         let mut ctx = FlashDispatchCtx {
             catalog: &model.catalog,
             cfg: &self.cfg,
@@ -386,10 +383,10 @@ impl Qwen4MtpRunner {
             ws_arena: &mut model.workspace_arena,
             ws,
             nvfp4_seq: None,
-            rope_addrs: (ws.rope_cos.addr, ws.rope_sin.addr),
+            rope_addrs: (ws.rope_cos.addr(), ws.rope_sin.addr()),
             gu_quant: self.w.moe_quants[0],
             dn_quant: self.w.moe_quants[1],
-            d_slot_table: self.w.d_slot_table.addr,
+            d_slot_table: self.w.d_slot_table.addr(),
             max_ctx: self.max_ctx,
             sparse_budget: self.max_ctx,
             moe_top_p: 0.0,
@@ -414,11 +411,11 @@ impl Qwen4MtpRunner {
         self.embed_and_fuse_chunk_input(model, toks, target_hc)?;
         let (mi, d) = (m as i32, self.s.d);
         let kv = PagedKvBufs {
-            k_pages: d.k_pages.addr,
-            k_scales: d.k_scales.addr,
-            v_pages: d.v_pages.addr,
-            v_scales: d.v_scales.addr,
-            page_table: d.page_table.addr,
+            k_pages: d.k_pages.addr(),
+            k_scales: d.k_scales.addr(),
+            v_pages: d.v_pages.addr(),
+            v_scales: d.v_scales.addr(),
+            page_table: d.page_table.addr(),
         };
         let qsa = self
             .w
@@ -433,7 +430,7 @@ impl Qwen4MtpRunner {
                 list,
                 ctx.ws_arena,
                 &self.w.layer.attn_hc.dhc,
-                (ws.x_hc, ws.norm, Some(ws.hc_post.addr)),
+                (ws.x_hc, ws.norm, Some(ws.hc_post.addr())),
                 mi,
             )?;
             let (has_g, _) = dispatch_qsa_qkv_gate_idx(
@@ -449,10 +446,10 @@ impl Qwen4MtpRunner {
                 false,
             )?;
             let addrs = (
-                ws.qkv.addr,
-                ws.q_rot.addr,
-                has_g.then_some(ws.attn_gate.addr),
-                ws.attn_out.addr,
+                ws.qkv.addr(),
+                ws.q_rot.addr(),
+                has_g.then_some(ws.attn_gate.addr()),
+                ws.attn_out.addr(),
                 0,
             );
             dispatch_dense_qsa_attn(
@@ -480,7 +477,7 @@ impl Qwen4MtpRunner {
                 list,
                 ctx.ws_arena,
                 &self.w.layer.mlp_hc.dhc,
-                (ws.x_hc, ws.norm, Some(ws.hc_post.addr)),
+                (ws.x_hc, ws.norm, Some(ws.hc_post.addr())),
                 mi,
             )
         })?;
@@ -530,7 +527,7 @@ impl Qwen4MtpRunner {
                 (ws.norm, ws.logits_f16),
                 1,
             )?;
-            (ws.logits_f16.addr, lm.out_features)
+            (ws.logits_f16.addr(), lm.out_features)
         } else {
             let lm = self.w.lm_head;
             let x = ws
@@ -541,7 +538,7 @@ impl Qwen4MtpRunner {
                 .as_typed_mut::<u16>(&mut self.s.arena, lm.out_features as usize)?;
             lm.borrow(&self.w.weight_arena)?
                 .dispatch(cat, list, x, out, TypedResidual::None, 1)?;
-            (d.logits_f16.addr, lm.out_features)
+            (d.logits_f16.addr(), lm.out_features)
         };
         self.readout_mtp_logits(model, logits, vocab, full, readout)
     }
@@ -564,11 +561,11 @@ impl Qwen4MtpRunner {
                     &Dflash2TopkCandidatesArgs {
                         is_f16: true,
                         logits,
-                        out_vals: d.topk_vals.addr,
-                        out_ids: d.topk_ids.addr,
+                        out_vals: d.topk_vals.addr(),
+                        out_ids: d.topk_ids.addr(),
                         draft_vocab_map: vm,
-                        scratch_vals: d.topk16_scratch_vals.addr,
-                        scratch_ids: d.topk16_scratch_ids.addr,
+                        scratch_vals: d.topk16_scratch_vals.addr(),
+                        scratch_ids: d.topk16_scratch_ids.addr(),
                         block_size: 1,
                         vocab,
                     },
@@ -584,8 +581,8 @@ impl Qwen4MtpRunner {
                 MiscKernels::new(cat).gpu_topk64_logits_f16(
                     list,
                     logits,
-                    d.topk_vals.addr,
-                    d.topk_ids.addr,
+                    d.topk_vals.addr(),
+                    d.topk_ids.addr(),
                     1,
                     vocab,
                     None,
@@ -616,7 +613,7 @@ impl Qwen4MtpRunner {
                     } else {
                         d.logits_f16.borrow_ref::<u16>(&mut sc, v_u)?
                     };
-                    let vm = (!full && self.w.d_vocab_map.addr != 0)
+                    let vm = (!full && self.w.d_vocab_map.addr() != 0)
                         .then(|| {
                             self.w
                                 .d_vocab_map
@@ -630,8 +627,8 @@ impl Qwen4MtpRunner {
                         logits_buf,
                         out_tok,
                         vm,
-                        ws.argmax_vals.addr,
-                        ws.argmax_idxs.addr,
+                        ws.argmax_vals.addr(),
+                        ws.argmax_idxs.addr(),
                         1,
                         vocab,
                         !full,
@@ -647,7 +644,10 @@ impl Qwen4MtpRunner {
     }
 
     fn run_mtp_moe(&mut self, model: &mut LoadedModel, m: usize) -> Result<(), EngineError> {
-        let (pa, dm) = (self.s.d.batch_routed_pack.addr, self.s.d.batch_meta.addr);
+        let (pa, dm) = (
+            self.s.d.batch_routed_pack.addr(),
+            self.s.d.batch_meta.addr(),
+        );
         if self.w.host_experts.is_none() {
             // MTP writes directly into `ws.moe_out` (`residual_add: None`, `fuse_hc: false`) before HC inject.
             self.with_mtp_ctx(model, |ctx, list| {

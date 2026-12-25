@@ -109,9 +109,9 @@ pub(crate) fn dispatch_ple_gpu_kernels<S: ComputeSink + ?Sized>(
     let misc = MiscKernels::new(cat);
     for i in 0..count {
         let p = xedeek_l0::RealPleGateConvAddParams {
-            ple_key: ws.ple_key.offset_bytes(i * 8 * h).addr,
-            ple_val: ws.ple_val.offset_bytes(i * 2 * h).addr,
-            x_hc_inout: ws.x_hc.offset_bytes(i * 8 * h).addr,
+            ple_key: ws.ple_key.offset_bytes(i * 8 * h).addr(),
+            ple_val: ws.ple_val.offset_bytes(i * 2 * h).addr(),
+            x_hc_inout: ws.x_hc.offset_bytes(i * 8 * h).addr(),
             norm_key_w,
             norm_query_w,
             norm_conv_w,
@@ -222,18 +222,18 @@ fn run_ple_gpu(
         key_proj: rp.key_proj,
         val_proj: rp.val_proj,
         norms: [
-            rp.norm_key_w.addr,
-            rp.norm_query_w.addr,
-            rp.norm_conv_w.addr,
-            rp.conv_w.addr,
+            rp.norm_key_w.addr(),
+            rp.norm_query_w.addr(),
+            rp.norm_conv_w.addr(),
+            rp.conv_w.addr(),
         ],
     };
     let mut addrs = [0u64; MAX_FLASH_NEXT_BATCH_SIZE];
     let slot_hist = match target {
-        PleTarget::Slot(slot, _, _) => model.slots[slot].ple_conv_hist.addr,
+        PleTarget::Slot(slot, _, _) => model.slots[slot].ple_conv_hist.addr(),
         PleTarget::Batch(slots) => {
             for (dst, &s) in addrs.iter_mut().zip(slots) {
-                *dst = model.slots[s.slot_id].ple_conv_hist.addr;
+                *dst = model.slots[s.slot_id].ple_conv_hist.addr();
             }
             0
         }
@@ -290,10 +290,10 @@ pub(crate) fn run_target_lm_head(
     );
     let (v, f32_out, out, vals, ids) = (
         lm.out_features,
-        ws.logits_f32.addr,
-        ws.out_token.addr,
-        ws.argmax_vals.addr,
-        ws.argmax_idxs.addr,
+        ws.logits_f32.addr(),
+        ws.out_token.addr(),
+        ws.argmax_vals.addr(),
+        ws.argmax_idxs.addr(),
     );
     list.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
     let misc = MiscKernels::new(cat);
@@ -302,9 +302,9 @@ pub(crate) fn run_target_lm_head(
             cat,
             list,
             lm.quant,
-            ws.norm.addr,
-            lm.w.addr,
-            lm.s.addr,
+            ws.norm.addr(),
+            lm.w.addr(),
+            lm.s.addr(),
             f32_out,
             (m, v, lm.in_features),
         )?;
@@ -356,7 +356,7 @@ pub(crate) fn run_target_lm_head(
         } else {
             misc.f16_to_f32(
                 list,
-                ws.logits_f16.addr,
+                ws.logits_f16.addr(),
                 f32_out,
                 m as u64 * v as u64,
                 None,

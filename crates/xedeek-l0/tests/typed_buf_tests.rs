@@ -297,7 +297,7 @@ fn stale_after_reset_and_cross_arena_handles_are_rejected() {
     ));
 
     // Reset rotates ArenaId and invalidates pre-reset slices even after identical re-materialization.
-    arena_a.reset();
+    arena_a.reset().unwrap();
     assert!(!arena_a.is_materialized());
     assert!(arena_a.arena_id() > id_before_reset);
 
@@ -341,7 +341,7 @@ fn over_aligned_element_type_enforces_alignment_on_resolve() {
     ));
 
     // Reset and materialize at a 512B-aligned base -> succeeds.
-    arena.reset();
+    arena.reset().unwrap();
     let _pad2 = arena.reserve_typed::<u8>(16).unwrap();
     let aligned2 = arena.reserve_typed::<Block512>(2).unwrap();
     arena.materialize_synthetic(0x7000_0200).unwrap();
@@ -454,7 +454,7 @@ fn disjoint_scope_allows_non_overlapping_and_shared_reads_and_rejects_mutable_ov
     }
 
     let stale_id = arena.arena_id();
-    arena.reset();
+    arena.reset().unwrap();
     let fresh = arena.reserve_typed::<u16>(64).unwrap();
     arena.materialize_synthetic(0xB000_0000).unwrap();
     let mut scope = arena.disjoint_scope();

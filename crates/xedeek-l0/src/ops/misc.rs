@@ -123,7 +123,7 @@ impl MiscKernels<'_> {
         params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: key, 1d((4 * st) as u32, (num_down_tiles + role2_wgs) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -681,7 +681,7 @@ impl MiscKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: hot,
             3d(GroupSize::d1(threads), GroupCount::new(1, 2, m as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -863,7 +863,7 @@ impl MiscKernels<'_> {
         params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::RealPleGateConvAdd, 2d((16, 1), (1, 4)),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 }

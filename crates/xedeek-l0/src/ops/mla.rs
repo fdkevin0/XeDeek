@@ -5,7 +5,7 @@ use crate::error::{L0Error, L0Result};
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::module::{GroupCount, GroupSize};
-use crate::ops_common::ceil_div;
+use crate::ops_common::{ceil_div, check_non_null_ptrs};
 use crate::pack::pod_abi::{
     MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
 };
@@ -58,12 +58,15 @@ impl MlaKernels<'_> {
             p.n_heads,
             p.d_nope
         );
+        let op = "mla_rope_kv_write";
+        check_non_null_ptrs(op, &[p.kv_a, p.kv_a_norm_w, p.q_b, p.rope_cos])?;
+        check_non_null_ptrs(op, &[p.rope_sin, p.c_kv_i8, p.c_kv_sc, p.k_pe_f16])?;
         let mut params = *p;
         params.d_qk = p.d_nope + MLA_ROPE_DIM;
         params.rope_interleave = i32::from(p.rope_interleave != 0);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaRopeKvWrite, 2d((16, 1), (1, m as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -147,7 +150,7 @@ impl MlaKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaAbsorbedDecode { single_split },
             3d(GroupSize::d1((wg_h * 2) as u32), GroupCount::new(1, p.num_splits as u32, (m * num_h_wgs) as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             if single_split { signal } else { None }, wait
         )?;
         if !single_split {
@@ -262,7 +265,7 @@ impl MlaKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaFlashPrefill,
             3d(GroupSize::d1(16), GroupCount::new(1, ceil_div(p.m, 16) as u32, p.n_heads as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -281,7 +284,7 @@ impl MlaKernels<'_> {
         params.norm_topk_prob = u32::from(p.norm_topk_prob != 0);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaRouterNoAuxTc, 2d((64, 1), (1, p.m as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -309,7 +312,7 @@ impl MlaKernels<'_> {
         params.norm_topk_prob = u32::from(p.norm_topk_prob != 0);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaRouterSelectM1, 1d(1, 1),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, &[]
         )
     }
@@ -406,7 +409,7 @@ impl MlaKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaUnabsorbedFlashPrefillSlab { is_d128 },
             3d(GroupSize::d1(if is_d128 { 16 } else { 32 }), GroupCount::new(1, ceil_div(p.m, 64) as u32, p.n_heads as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }

@@ -19,6 +19,11 @@ pub(crate) fn check_sink_synthetic<S: ComputeSink + ?Sized>(
     Ok(())
 }
 
+pub(crate) fn check_non_null_ptrs(op: &str, ptrs: &[u64]) -> L0Result<()> {
+    ensure_l0_arg!(ptrs.iter().all(|&p| p != 0), "{op}: null required ptr");
+    Ok(())
+}
+
 /// Clamps a power-of-two split-K factor down by repeated halving until `sk <= limit` or `sk <= 1`.
 #[inline]
 #[must_use]

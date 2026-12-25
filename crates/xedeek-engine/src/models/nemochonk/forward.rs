@@ -62,11 +62,11 @@ fn run_gdp_mixer(
     gdn.gdn_conv1d_silu(
         list,
         &GdnConv1dArgs {
-            qkv_in: ws.d_qkv.addr,
-            conv_w: gdp.qkv_conv_w.addr,
+            qkv_in: ws.d_qkv.addr(),
+            conv_w: gdp.qkv_conv_w.addr(),
             conv_bias: None,
-            conv_state: gdp.conv_state.addr,
-            qkv_out: ws.d_qkv_conv.addr,
+            conv_state: gdp.conv_state.addr(),
+            qkv_out: ws.d_qkv_conv.addr(),
             m: p.m,
             channels: p.gdp_heads * 704,
             ring_pos_imm: p.pos_start,
@@ -78,13 +78,13 @@ fn run_gdp_mixer(
     nc.gdp_step(
         list,
         &NemoChonkGdpStepParams {
-            qkv_in: ws.d_qkv_conv.addr,
-            dbg_in: ws.d_dbg.addr,
-            a_log: gdp.a_log.addr,
-            dt_bias: gdp.dt_bias.addr,
-            o_norm_w: gdp.o_norm.addr,
-            state: gdp.rec_state.addr,
-            out: ws.d_mixer_mid.addr,
+            qkv_in: ws.d_qkv_conv.addr(),
+            dbg_in: ws.d_dbg.addr(),
+            a_log: gdp.a_log.addr(),
+            dt_bias: gdp.dt_bias.addr(),
+            o_norm_w: gdp.o_norm.addr(),
+            state: gdp.rec_state.addr(),
+            out: ws.d_mixer_mid.addr(),
             state_snaps: p.state_snaps.unwrap_or(0),
             m: p.m,
             n_heads: p.gdp_heads,
@@ -161,9 +161,9 @@ fn run_dsa_kv_and_indexer_k(
     nc.dsa_kv_scatter(
         list,
         &DsaKvScatterArgs {
-            qkv_in: ws.d_qkv.addr,
-            k_cache: dsa.k_cache.addr,
-            v_cache: dsa.v_cache.addr,
+            qkv_in: ws.d_qkv.addr(),
+            k_cache: dsa.k_cache.addr(),
+            v_cache: dsa.v_cache.addr(),
             m: p.m,
             q_dim,
             head_dim: p.head_dim,
@@ -187,13 +187,13 @@ fn run_dsa_kv_and_indexer_k(
     let ik_dst = dsa
         .ik_cache
         .offset_bytes((p.pos_start as usize) * (p.idx_dim as usize) * 2)
-        .addr;
+        .addr();
     nc.layernorm_f16(
         list,
         &LayerNormF16Args {
-            x: ws.d_idx_k_raw.addr,
-            w: dsa.idx_k_norm_w.addr,
-            b: dsa.idx_k_norm_b.addr,
+            x: ws.d_idx_k_raw.addr(),
+            w: dsa.idx_k_norm_w.addr(),
+            b: dsa.idx_k_norm_b.addr(),
             out: ik_dst,
             m: p.m,
             dim: p.idx_dim,
@@ -222,10 +222,10 @@ fn run_dsa_indexer_topk(
     nc.layernorm_f16(
         list,
         &LayerNormF16Args {
-            x: ws.d_attn_in.addr,
-            w: dsa.idx_q_norm_w.addr,
-            b: dsa.idx_q_norm_b.addr,
-            out: ws.d_idx_q_norm.addr,
+            x: ws.d_attn_in.addr(),
+            w: dsa.idx_q_norm_w.addr(),
+            b: dsa.idx_q_norm_b.addr(),
+            out: ws.d_idx_q_norm.addr(),
             m: p.m,
             dim: p.dim,
             eps: p.idx_eps,
@@ -253,10 +253,10 @@ fn run_dsa_indexer_topk(
     nc.dsa_indexer_scores(
         list,
         &DsaIndexerScoresArgs {
-            iq: ws.d_idx_q.addr,
-            ik_cache: dsa.ik_cache.addr,
-            iw: ws.d_idx_w.addr,
-            scores_out: ws.d_idx_scores.addr,
+            iq: ws.d_idx_q.addr(),
+            ik_cache: dsa.ik_cache.addr(),
+            iw: ws.d_idx_w.addr(),
+            scores_out: ws.d_idx_scores.addr(),
             q_len: p.m,
             kv_len: total_len,
             start_pos: p.pos_start,
@@ -269,8 +269,8 @@ fn run_dsa_indexer_topk(
     )?;
     nc.dsa_radix_topk(
         list,
-        ws.d_idx_scores.addr,
-        ws.d_idx_topk.addr,
+        ws.d_idx_scores.addr(),
+        ws.d_idx_topk.addr(),
         p.m,
         p.pos_start,
         total_len,
@@ -278,7 +278,7 @@ fn run_dsa_indexer_topk(
         None,
         &[],
     )?;
-    Ok(Some(ws.d_idx_topk.addr))
+    Ok(Some(ws.d_idx_topk.addr()))
 }
 
 #[expect(
@@ -304,20 +304,20 @@ fn run_dsa_attention_and_out(
         1
     };
     let (out, partial_o, partial_ml) = if num_splits == 1 {
-        (Some(ws.d_mixer_mid.addr), None, None)
+        (Some(ws.d_mixer_mid.addr()), None, None)
     } else {
         (
             None,
-            Some(ws.d_dsa_part_o.addr),
-            Some(ws.d_dsa_part_ml.addr),
+            Some(ws.d_dsa_part_o.addr()),
+            Some(ws.d_dsa_part_ml.addr()),
         )
     };
     nc.dsa_mqa256_fwd(
         list,
         &DsaMqa256FwdParams {
-            q_in: ws.d_qkv.addr,
-            k_cache: dsa.k_cache.addr,
-            v_cache: dsa.v_cache.addr,
+            q_in: ws.d_qkv.addr(),
+            k_cache: dsa.k_cache.addr(),
+            v_cache: dsa.v_cache.addr(),
             topk_ids: topk_ptr.unwrap_or(0),
             out: out.unwrap_or(0),
             partial_o: partial_o.unwrap_or(0),
@@ -337,9 +337,9 @@ fn run_dsa_attention_and_out(
     if num_splits > 1 {
         nc.dsa_mqa256_split_reduce(
             list,
-            ws.d_dsa_part_o.addr,
-            ws.d_dsa_part_ml.addr,
-            ws.d_mixer_mid.addr,
+            ws.d_dsa_part_o.addr(),
+            ws.d_dsa_part_ml.addr(),
+            ws.d_mixer_mid.addr(),
             p.m,
             p.n_heads,
             num_splits,
@@ -623,11 +623,11 @@ impl NemoChonkTarget {
         nc_k.router_topk(
             list,
             &NemoChonkRouterParams {
-                x: self.ws.d_shortcut_in.addr,
-                router_w: moe.router_w.addr,
+                x: self.ws.d_shortcut_in.addr(),
+                router_w: moe.router_w.addr(),
                 router_bias: moe.router_bias.opt_addr().unwrap_or(0),
-                out_ids: self.ws.moe.d_router_ids.addr,
-                out_wts: self.ws.moe.d_router_wts.addr,
+                out_ids: self.ws.moe.d_router_ids.addr(),
+                out_wts: self.ws.moe.d_router_wts.addr(),
                 num_experts: self.cfg.num_experts as i32,
                 hidden: dim,
                 top_k,
@@ -672,7 +672,7 @@ impl NemoChonkTarget {
         )?;
         nc_k.clamped_relu2_inplace(
             list,
-            self.ws.d_shared_mid.addr,
+            self.ws.d_shared_mid.addr(),
             (m * moe_inter) as i32,
             clamp_scale,
             None,
@@ -760,8 +760,8 @@ impl NemoChonkTarget {
         )?;
         NemoChonkKernels::new(&self.catalog).wide_res_init(
             list,
-            self.ws.d_embed.addr,
-            self.ws.d_streams.addr,
+            self.ws.d_embed.addr(),
+            self.ws.d_streams.addr(),
             tokens.len() as i32,
             dim as i32,
             3,
@@ -785,10 +785,10 @@ impl NemoChonkTarget {
             nc_k.wide_res_read_rmsnorm(
                 list,
                 &WideResReadRmsNormArgs {
-                    streams: self.ws.d_streams.addr,
-                    read_w: blk.attn_conn.read_w.addr,
-                    norm_w: blk.attn_norm.addr,
-                    out: self.ws.d_attn_in.addr,
+                    streams: self.ws.d_streams.addr(),
+                    read_w: blk.attn_conn.read_w.addr(),
+                    norm_w: blk.attn_norm.addr(),
+                    out: self.ws.d_attn_in.addr(),
                     m: m_i32,
                     dim,
                     eps,
@@ -802,10 +802,10 @@ impl NemoChonkTarget {
                 nc_k.wide_res_read_rmsnorm(
                     list,
                     &WideResReadRmsNormArgs {
-                        streams: self.ws.d_streams.addr,
-                        read_w: moe.shortcut_read_w.addr,
-                        norm_w: moe.shortcut_norm.addr,
-                        out: self.ws.d_shortcut_in.addr,
+                        streams: self.ws.d_streams.addr(),
+                        read_w: moe.shortcut_read_w.addr(),
+                        norm_w: moe.shortcut_norm.addr(),
+                        out: self.ws.d_shortcut_in.addr(),
                         m: m_i32,
                         dim,
                         eps,
@@ -866,11 +866,11 @@ impl NemoChonkTarget {
         NemoChonkKernels::new(&self.catalog).wide_res_write(
             list,
             &WideResWriteArgs {
-                streams: self.ws.d_streams.addr,
-                u: self.ws.d_mixer_out.addr,
+                streams: self.ws.d_streams.addr(),
+                u: self.ws.d_mixer_out.addr(),
                 extra: None,
-                ret_w: blk.attn_conn.ret_w.addr,
-                write_w: blk.attn_conn.write_w.addr,
+                ret_w: blk.attn_conn.ret_w.addr(),
+                write_w: blk.attn_conn.write_w.addr(),
                 m: m_i32,
                 dim,
             },
@@ -895,10 +895,10 @@ impl NemoChonkTarget {
         nc_k.wide_res_read_rmsnorm(
             list,
             &WideResReadRmsNormArgs {
-                streams: self.ws.d_streams.addr,
-                read_w: fc.read_w.addr,
+                streams: self.ws.d_streams.addr(),
+                read_w: fc.read_w.addr(),
                 norm_w: ffn_norm,
-                out: self.ws.d_ffn_in.addr,
+                out: self.ws.d_ffn_in.addr(),
                 m: m_i32,
                 dim,
                 eps: self.cfg.rms_norm_eps,
@@ -916,7 +916,7 @@ impl NemoChonkTarget {
         )?;
         nc_k.clamped_relu2_inplace(
             list,
-            self.ws.d_dense_mid.addr,
+            self.ws.d_dense_mid.addr(),
             (m * dense_inter) as i32,
             self.cfg.nemochonk.relu2_clamp_scale,
             None,
@@ -933,11 +933,11 @@ impl NemoChonkTarget {
         nc_k.wide_res_write(
             list,
             &WideResWriteArgs {
-                streams: self.ws.d_streams.addr,
-                u: self.ws.d_routed_out.addr,
+                streams: self.ws.d_streams.addr(),
+                u: self.ws.d_routed_out.addr(),
                 extra: None,
-                ret_w: fc.ret_w.addr,
-                write_w: fc.write_w.addr,
+                ret_w: fc.ret_w.addr(),
+                write_w: fc.write_w.addr(),
                 m: m_i32,
                 dim,
             },
@@ -958,7 +958,7 @@ impl NemoChonkTarget {
                 conn,
                 norm,
                 weights,
-            } => self.dispatch_dense_ffn(*conn, norm.addr, weights, m),
+            } => self.dispatch_dense_ffn(*conn, norm.addr(), weights, m),
             NemoChonkFfnWeights::Moe {
                 conn,
                 norm,
@@ -969,10 +969,10 @@ impl NemoChonkTarget {
                     NemoChonkKernels::new(&self.catalog).wide_res_read_rmsnorm(
                         list,
                         &WideResReadRmsNormArgs {
-                            streams: self.ws.d_streams.addr,
-                            read_w: conn.read_w.addr,
-                            norm_w: norm.addr,
-                            out: self.ws.d_ffn_in.addr,
+                            streams: self.ws.d_streams.addr(),
+                            read_w: conn.read_w.addr(),
+                            norm_w: norm.addr(),
+                            out: self.ws.d_ffn_in.addr(),
                             m: m as i32,
                             dim: self.cfg.hidden_size as i32,
                             eps: self.cfg.rms_norm_eps,
@@ -1048,11 +1048,11 @@ impl NemoChonkTarget {
             NemoChonkKernels::new(&self.catalog).wide_res_write(
                 list,
                 &WideResWriteArgs {
-                    streams: self.ws.d_streams.addr,
-                    u: self.ws.d_routed_out.addr,
-                    extra: Some(self.ws.d_shared_out.addr),
-                    ret_w: fc.ret_w.addr,
-                    write_w: fc.write_w.addr,
+                    streams: self.ws.d_streams.addr(),
+                    u: self.ws.d_routed_out.addr(),
+                    extra: Some(self.ws.d_shared_out.addr()),
+                    ret_w: fc.ret_w.addr(),
+                    write_w: fc.write_w.addr(),
                     m: m as i32,
                     dim: self.cfg.hidden_size as i32,
                 },
@@ -1101,7 +1101,7 @@ impl NemoChonkTarget {
         let mut gdp_idx = 0usize;
         for bid in 0..num_blocks {
             let gdp_snap = if self.blocks[bid].is_gdp() {
-                let snap = record_gdp_snaps.then(|| self.ws.d_gdp_rec_snaps[gdp_idx].addr);
+                let snap = record_gdp_snaps.then(|| self.ws.d_gdp_rec_snaps[gdp_idx].addr());
                 gdp_idx += 1;
                 snap
             } else {
@@ -1122,10 +1122,10 @@ impl NemoChonkTarget {
             NemoChonkKernels::new(&self.catalog).wide_res_read_rmsnorm(
                 list,
                 &WideResReadRmsNormArgs {
-                    streams: self.ws.d_streams.addr,
-                    read_w: self.readout_w.addr,
-                    norm_w: self.final_norm.addr,
-                    out: self.ws.d_last_h.addr,
+                    streams: self.ws.d_streams.addr(),
+                    read_w: self.readout_w.addr(),
+                    norm_w: self.final_norm.addr(),
+                    out: self.ws.d_last_h.addr(),
                     m: m as i32,
                     dim: self.cfg.hidden_size as i32,
                     eps: self.cfg.rms_norm_eps,

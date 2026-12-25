@@ -61,8 +61,8 @@ fn dispatch_gpt_oss_attention<S: ComputeSink + ?Sized>(
     let qkv_in = if needs_pad && m > 1 {
         gqa.zero_pad_rows_f16(
             sink,
-            ws.d_norm.addr,
-            ws.d_norm_pad.addr,
+            ws.d_norm.addr(),
+            ws.d_norm_pad.addr(),
             m_i32,
             h as i32,
             pad_k as i32,
@@ -84,17 +84,17 @@ fn dispatch_gpt_oss_attention<S: ComputeSink + ?Sized>(
 
     let (swa_window, swa_ring_cap) = lw.window.kernel_args();
     let (kp, ks, vp, vs) = (
-        lw.kv.k_pages.addr,
-        lw.kv.k_scales.addr,
-        lw.kv.v_pages.addr,
-        lw.kv.v_scales.addr,
+        lw.kv.k_pages.addr(),
+        lw.kv.k_scales.addr(),
+        lw.kv.v_pages.addr(),
+        lw.kv.v_scales.addr(),
     );
     let kv_p = xedeek_l0::QkvBiasRopeKvwrite64Params {
-        qkv: ws.d_qkv.addr,
+        qkv: ws.d_qkv.addr(),
         qkv_bias: lw.qkv_bias.opt_addr().unwrap_or(0),
         rope_cos: addrs.rope_cos,
         rope_sin: addrs.rope_sin,
-        q_out: ws.d_q_rot.addr,
+        q_out: ws.d_q_rot.addr(),
         k_pages: kp,
         k_scales: ks,
         v_pages: vp,
@@ -108,14 +108,14 @@ fn dispatch_gpt_oss_attention<S: ComputeSink + ?Sized>(
     };
     gqa.qkv_bias_rope_kvwrite_64(sink, &kv_p, m_i32, None, &[])?;
     let gqa_p = xedeek_l0::Gqa64SinkParams {
-        q_rot: ws.d_q_rot.addr,
+        q_rot: ws.d_q_rot.addr(),
         k_pages: kp,
         k_scales: ks,
         v_pages: vp,
         v_scales: vs,
         page_table: addrs.page_table,
         sinks: lw.sinks.opt_addr().unwrap_or(0),
-        out: ws.d_attn_out.addr,
+        out: ws.d_attn_out.addr(),
         m: m_i32,
         pos_start: pos,
         n_heads,
@@ -147,7 +147,7 @@ pub(crate) fn dispatch_gpt_oss_layers<S: ComputeSink + ?Sized>(
     let (m_i32, hidden) = (m as i32, cfg.hidden_size as i32);
     let moe_sc = gpt_oss_moe_scratch(ws);
     let prefill_target = MoeMetaTarget::Flat {
-        base: ws.d_moe_meta.addr,
+        base: ws.d_moe_meta.addr(),
         max_groups: gpt_oss_max_groups(cfg, prefill_chunk_m),
         max_m: prefill_chunk_m,
     };
@@ -194,11 +194,11 @@ pub(crate) fn dispatch_gpt_oss_layers<S: ComputeSink + ?Sized>(
         mxfp4.gpt_oss_router_topk(
             sink,
             &xedeek_l0::GptOssRouterArgs {
-                x: ws.d_norm.addr,
-                router_w: lw.router_w.addr,
+                x: ws.d_norm.addr(),
+                router_w: lw.router_w.addr(),
                 router_bias: lw.router_bias.opt_addr(),
-                out_ids: ws.d_router_ids.addr,
-                out_wts: ws.d_router_wts.addr,
+                out_ids: ws.d_router_ids.addr(),
+                out_wts: ws.d_router_wts.addr(),
                 num_experts: cfg.num_experts as i32,
                 hidden,
                 top_k: cfg.num_experts_per_tok as i32,

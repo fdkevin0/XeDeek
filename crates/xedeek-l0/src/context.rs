@@ -3,8 +3,8 @@
 use std::ffi::CStr;
 use std::fmt;
 use std::ptr;
-use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::error::{ze_check, L0Error, L0Result};
 use crate::ffi::{
@@ -78,6 +78,58 @@ pub struct QueueOrdinals {
     pub has_dedicated_bcs: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct ListSync {
+    submitted: AtomicU64,
+    completed: AtomicU64,
+    last_submit_epoch: AtomicU64,
+}
+
+impl ListSync {
+    pub(crate) fn record_submit(&self, epoch: u64) -> u64 {
+        self.last_submit_epoch.fetch_max(epoch, Ordering::AcqRel);
+        self.submitted.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    pub(crate) fn mark_completed_up_to(&self, seq: u64) {
+        self.completed.fetch_max(seq, Ordering::AcqRel);
+    }
+    pub(crate) fn mark_all_completed(&self) {
+        self.mark_completed_up_to(self.submitted.load(Ordering::Acquire));
+    }
+    pub(crate) fn has_in_flight_since(&self, since_epoch: u64) -> bool {
+        self.submitted.load(Ordering::Acquire) > self.completed.load(Ordering::Acquire)
+            && self.last_submit_epoch.load(Ordering::Acquire) > since_epoch
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SyncTracker {
+    pub(crate) submit_epoch: AtomicU64,
+    pub(crate) unsynced_buffer_drops: AtomicU64,
+    lists: Mutex<Vec<Weak<ListSync>>>,
+}
+
+impl SyncTracker {
+    pub(crate) fn register_list(&self) -> Arc<ListSync> {
+        let list = Arc::new(ListSync::default());
+        let mut g = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
+        g.retain(|w| w.strong_count() > 0);
+        g.push(Arc::downgrade(&list));
+        list
+    }
+    pub(crate) fn next_submit_epoch(&self) -> u64 {
+        self.submit_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    pub(crate) fn has_in_flight_since(&self, since_epoch: u64) -> bool {
+        self.lists
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|l| l.has_in_flight_since(since_epoch))
+    }
+}
+
 pub(crate) struct ContextInner {
     pub(crate) lib: ZeLib,
     pub(crate) _driver: ze_driver_handle_t,
@@ -85,6 +137,7 @@ pub(crate) struct ContextInner {
     pub(crate) context: ze_context_handle_t,
     pub(crate) info: DeviceInfo,
     pub(crate) ordinals: QueueOrdinals,
+    pub(crate) sync: SyncTracker,
     pub(crate) flushed_h2d_bytes: AtomicU64,
     pub(crate) flushed_d2h_bytes: AtomicU64,
     pub(crate) flushed_d2d_bytes: AtomicU64,
@@ -203,6 +256,7 @@ impl L0Context {
                 context,
                 info,
                 ordinals,
+                sync: SyncTracker::default(),
                 flushed_h2d_bytes: AtomicU64::new(0),
                 flushed_d2h_bytes: AtomicU64::new(0),
                 flushed_d2d_bytes: AtomicU64::new(0),
@@ -222,6 +276,26 @@ impl L0Context {
     /// Return discovered Compute and BCS Copy queue group ordinals.
     pub fn queue_ordinals(&self) -> QueueOrdinals {
         self.inner.ordinals
+    }
+
+    /// Monotonic context-wide GPU command submission epoch.
+    pub fn submit_epoch(&self) -> u64 {
+        self.inner.sync.submit_epoch.load(Ordering::Acquire)
+    }
+    /// Returns `true` if any live [`ImmediateList`](crate::ImmediateList) has unsynchronized GPU work.
+    pub fn has_in_flight_work(&self) -> bool {
+        self.inner.sync.has_in_flight_since(0)
+    }
+    /// Returns `true` if any live command list has unsynchronized GPU work submitted after `since_epoch`.
+    pub fn has_in_flight_work_since(&self, since_epoch: u64) -> bool {
+        self.inner.sync.has_in_flight_since(since_epoch)
+    }
+    /// Cumulative buffer drops while unsynchronized GPU work submitted after allocation was in flight.
+    pub fn unsynced_buffer_drops(&self) -> u64 {
+        self.inner
+            .sync
+            .unsynced_buffer_drops
+            .load(Ordering::Relaxed)
     }
 }
 
@@ -412,5 +486,55 @@ mod tests {
         info.vendor_id = 0x10DE;
         info.device_id = 0x56A0;
         assert_eq!(info.expected_device_arch(), None);
+    }
+
+    #[test]
+    fn sync_tracker_tracks_multi_list_epochs_and_in_order_event_completion() {
+        let tracker = SyncTracker::default();
+        let l1 = tracker.register_list();
+        let l2 = tracker.register_list();
+        assert!(!tracker.has_in_flight_since(0));
+
+        let e1 = tracker.next_submit_epoch();
+        let s1 = l1.record_submit(e1);
+        let e2 = tracker.next_submit_epoch();
+        let s2 = l1.record_submit(e2);
+        assert_eq!((e1, s1, e2, s2), (1, 1, 2, 2));
+        assert!(tracker.has_in_flight_since(0));
+
+        // Buffer allocated after l1's submits must not see l1's earlier work as unsynced.
+        let alloc_epoch = tracker.submit_epoch.load(Ordering::Acquire);
+        assert_eq!(alloc_epoch, 2);
+        assert!(!tracker.has_in_flight_since(alloc_epoch));
+
+        // Subsequent submit on independent l2 marks work in-flight after alloc_epoch.
+        let e3 = tracker.next_submit_epoch();
+        let s3 = l2.record_submit(e3);
+        assert!(tracker.has_in_flight_since(alloc_epoch));
+
+        // Partial in-order completion on l1 leaves s2 in-flight on l1 and s3 on l2.
+        l1.mark_completed_up_to(s1);
+        assert!(l1.has_in_flight_since(0));
+        assert!(tracker.has_in_flight_since(alloc_epoch));
+
+        // Completing l2 clears work after alloc_epoch even while l1 still has s2 in-flight.
+        l2.mark_completed_up_to(s3);
+        assert!(!l2.has_in_flight_since(0));
+        assert!(!tracker.has_in_flight_since(alloc_epoch));
+        assert!(tracker.has_in_flight_since(0));
+
+        // Full completion on l1 clears all in-flight state.
+        l1.mark_all_completed();
+        assert!(!tracker.has_in_flight_since(0));
+
+        // Unsynced drop counter increments atomically and dead Weak list entries are pruned.
+        tracker
+            .unsynced_buffer_drops
+            .fetch_add(1, Ordering::Relaxed);
+        assert_eq!(tracker.unsynced_buffer_drops.load(Ordering::Relaxed), 1);
+        drop(l1);
+        let l3 = tracker.register_list();
+        assert!(!l3.has_in_flight_since(0));
+        assert!(!tracker.has_in_flight_since(0));
     }
 }

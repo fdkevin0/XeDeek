@@ -87,14 +87,14 @@ impl W4a16G32AsymKernels<'_> {
             return dispatch_kernel!(
                 self.0, sink, hot: HotKernel::W4a16G32AsymDpasPrefillSlm,
                 1d(32, (num_m_wgs * num_n_wgs) as u32),
-                [pod: &params.to_le_bytes()],
+                [pod_struct: &params],
                 signal, wait
             );
         }
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::W4a16G32AsymDpasPrefillSmall,
             2d((16, 1), (ceil_div(num_n_tiles, 16) as u32, ceil_div(m, 8) as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -168,7 +168,7 @@ impl W4a16G32AsymKernels<'_> {
             return dispatch_kernel!(
                 self.0, sink, hot: HotKernel::W4a16G32AsymGateUpSiluPrefillSlm,
                 1d(16, (num_m_wgs * num_n_wgs) as u32),
-                [pod: &params.to_le_bytes()],
+                [pod_struct: &params],
                 signal, wait
             );
         }

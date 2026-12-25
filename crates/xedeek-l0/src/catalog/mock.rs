@@ -482,8 +482,9 @@ impl RecordingComputeSink {
                 "group count dimensions must be > 0, got {group_count:?}"
             )));
         }
+        let raw_args = args.args();
         if kernel.has_arg_schema() {
-            validate_launch_args(kernel.name(), kernel.arg_schemas(), args.args())?;
+            validate_launch_args(kernel.name(), kernel.arg_schemas(), raw_args)?;
         } else if self.require_schema {
             return Err(L0Error::InvalidArgument(format!(
                 "kernel `{}` lacks an explicit .ze_info argument schema (require_schema enabled)",
@@ -491,8 +492,7 @@ impl RecordingComputeSink {
             )));
         }
 
-        let check_bounds = self.strict_bounds || !self.ranges.is_empty();
-        for (idx, arg) in args.args().iter().enumerate() {
+        for (idx, arg) in raw_args.iter().enumerate() {
             match *arg {
                 KernelArg::LocalMem(0) => {
                     return Err(L0Error::InvalidArgument(format!(
@@ -500,48 +500,52 @@ impl RecordingComputeSink {
                         kernel.name()
                     )));
                 }
-                KernelArg::DevicePtr(0) => {
-                    if self.reject_null_ptrs {
-                        return Err(L0Error::InvalidArgument(format!(
-                            "kernel `{}` arg[{idx}] is null (reject_null_ptrs enabled)",
-                            kernel.name()
-                        )));
-                    }
-                    if self.is_required_non_null(kernel.name(), idx) {
-                        return Err(L0Error::InvalidArgument(format!(
-                            "kernel `{}` arg[{idx}] is a required non-null device pointer",
-                            kernel.name()
-                        )));
-                    }
-                }
                 KernelArg::DevicePtr(addr) => {
-                    if self.min_ptr_align > 1 && !addr.is_multiple_of(self.min_ptr_align) {
-                        return Err(L0Error::InvalidArgument(format!(
-                            "kernel `{}` arg[{idx}] device pointer 0x{addr:x} is not aligned to {} bytes",
-                            kernel.name(),
-                            self.min_ptr_align
-                        )));
-                    }
-                    if check_bounds {
-                        let Some(range) = self.find_range(addr) else {
-                            return Err(L0Error::InvalidArgument(format!(
-                                "kernel `{}` arg[{idx}] device pointer 0x{addr:x} is outside all {} registered memory ranges",
-                                kernel.name(),
-                                self.ranges.len()
-                            )));
-                        };
-                        if range.min_align > 1 && !addr.is_multiple_of(range.min_align) {
-                            return Err(L0Error::InvalidArgument(format!(
-                                "kernel `{}` arg[{idx}] device pointer 0x{addr:x} in range `{}` is not aligned to {} bytes",
-                                kernel.name(),
-                                range.label,
-                                range.min_align
-                            )));
-                        }
-                    }
+                    let req = self.is_required_non_null(kernel.name(), idx);
+                    self.validate_ptr(kernel.name(), &format!("arg[{idx}]"), addr, req)?;
                 }
                 KernelArg::LocalMem(_) | KernelArg::Scalar(_) => {}
             }
+        }
+        for (i, fields) in args.pod_ptr_fields().into_iter().flatten() {
+            if let Some(KernelArg::Scalar(b)) = raw_args.get(i) {
+                for &(f, o) in fields {
+                    if let Some(raw) = b.get(o..o + 8) {
+                        let a = u64::from_le_bytes(raw.try_into().expect("8-byte"));
+                        self.validate_ptr(kernel.name(), &format!("arg[{i}].{f}"), a, false)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_ptr(&self, k: &str, lbl: &str, addr: u64, req: bool) -> L0Result<()> {
+        if addr == 0 {
+            crate::ensure_l0_arg!(
+                !(self.reject_null_ptrs || req),
+                "kernel `{k}` {lbl} is null"
+            );
+            return Ok(());
+        }
+        let ma = self.min_ptr_align;
+        crate::ensure_l0_arg!(
+            ma <= 1 || addr.is_multiple_of(ma),
+            "kernel `{k}` {lbl} ptr 0x{addr:x} unaligned ({ma}B)"
+        );
+        if self.strict_bounds || !self.ranges.is_empty() {
+            let n = self.ranges.len();
+            let r = self.find_range(addr).ok_or_else(|| {
+                L0Error::InvalidArgument(format!(
+                    "kernel `{k}` {lbl} ptr 0x{addr:x} is outside all {n} registered ranges"
+                ))
+            })?;
+            crate::ensure_l0_arg!(
+                r.min_align <= 1 || addr.is_multiple_of(r.min_align),
+                "kernel `{k}` {lbl} ptr 0x{addr:x} in `{}` unaligned ({}B)",
+                r.label,
+                r.min_align
+            );
         }
         Ok(())
     }

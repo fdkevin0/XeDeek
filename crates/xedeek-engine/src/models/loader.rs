@@ -326,7 +326,7 @@ impl QkvWeight {
     ) -> Result<(), EngineError> {
         let qkv_dim = q_dim + 2 * kv_dim;
         let (m_u, qkv_u, h_u) = (m as usize, qkv_dim as usize, hidden as usize);
-        if self.bias.addr != 0 {
+        if self.bias.addr() != 0 {
             let lw = LinearWeight {
                 quant: self.quant,
                 w: self.w,
@@ -348,12 +348,12 @@ impl QkvWeight {
                 catalog,
                 ws_arena,
                 sink,
-                d_norm.addr,
-                self.w.addr,
-                self.s.addr,
+                d_norm.addr(),
+                self.w.addr(),
+                self.s.addr(),
                 self.gs,
                 d_qkv,
-                (d_qkv_planar.addr != 0).then_some(d_qkv_planar),
+                (d_qkv_planar.addr() != 0).then_some(d_qkv_planar),
                 m,
                 q_dim,
                 kv_dim,
@@ -465,7 +465,7 @@ impl DenseMlpWeights {
         inter: i32,
     ) -> Result<(), EngineError> {
         if self.gate_up_quant == WeightQuant::Q8G128 && m > 8 {
-            if let Some(up_slice) = d_mlp_up.filter(|s| s.addr != 0) {
+            if let Some(up_slice) = d_mlp_up.filter(|s| s.addr() != 0) {
                 let (m_u, inter_u, h_u) = (m as usize, inter as usize, hidden as usize);
                 let half_qw = WeightQuant::Q8G128.qweight_bytes(inter_u, h_u);
                 let half_sc = WeightQuant::Q8G128.scale_bytes(inter_u, h_u);
@@ -515,9 +515,9 @@ impl DenseMlpWeights {
                 }
                 MlaKernels::new(catalog).silu_mul_f16(
                     sink,
-                    d_mlp_mid.addr,
-                    up_slice.addr,
-                    d_mlp_mid.addr,
+                    d_mlp_mid.addr(),
+                    up_slice.addr(),
+                    d_mlp_mid.addr(),
                     m,
                     inter,
                     None,
@@ -528,12 +528,12 @@ impl DenseMlpWeights {
                     catalog,
                     sink,
                     self.gate_up_quant,
-                    d_norm.addr,
-                    self.gate_up_w.addr,
-                    self.gate_up_s.addr,
-                    self.gate_up_gs.addr,
+                    d_norm.addr(),
+                    self.gate_up_w.addr(),
+                    self.gate_up_s.addr(),
+                    self.gate_up_gs.addr(),
                     nvfp4_seq,
-                    d_mlp_mid.addr,
+                    d_mlp_mid.addr(),
                     m,
                     inter,
                     hidden,
@@ -544,12 +544,12 @@ impl DenseMlpWeights {
                 catalog,
                 sink,
                 self.gate_up_quant,
-                d_norm.addr,
-                self.gate_up_w.addr,
-                self.gate_up_s.addr,
-                self.gate_up_gs.addr,
+                d_norm.addr(),
+                self.gate_up_w.addr(),
+                self.gate_up_s.addr(),
+                self.gate_up_gs.addr(),
                 nvfp4_seq,
-                d_mlp_mid.addr,
+                d_mlp_mid.addr(),
                 m,
                 inter,
                 hidden,

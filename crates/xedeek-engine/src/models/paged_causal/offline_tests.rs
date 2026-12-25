@@ -1187,7 +1187,7 @@ fn strict_sink_rejects_unregistered_address_and_stale_arena() {
 
     // 1. Corrupting a direct kernel pointer (d_mlp_mid) outside registered ranges must be rejected.
     let saved_mid = h.ws.d_mlp_mid;
-    h.ws.d_mlp_mid.addr = 0xDEAD_BEEF_0000;
+    h.ws.d_mlp_mid = DevSlice::from_raw_test_addr(0xDEAD_BEEF_0000);
     let err = h
         .run(
             &cat,
@@ -1205,9 +1205,49 @@ fn strict_sink_rejects_unregistered_address_and_stale_arena() {
     assert!(err.to_string().contains("outside all"));
     h.ws.d_mlp_mid = saved_mid;
 
+    // 1b. Corrupting a POD-embedded pointer (page_table in FusedQknormRopeKvwriteParams) must be rejected.
+    let saved_pt = h.page_table_addrs[0];
+    h.page_table_addrs[0] = 0xDEAD_BEEF_1000;
+    let pod_err = h
+        .run(
+            &cat,
+            &mut sink,
+            1,
+            PagedExecMode::Single {
+                slot: 0,
+                pos_start: 0,
+                capture_aux: false,
+                record_replay: false,
+            },
+            MoePass::Decode,
+        )
+        .expect_err("strict sink must reject corrupt POD page_table pointer");
+    assert!(pod_err.to_string().contains("page_table"));
+    h.page_table_addrs[0] = saved_pt;
+
+    // 1c. Corrupting q_out (ws.d_q_rot) is caught by DevSlice::checked_addr before launch.
+    let saved_qrot = h.ws.d_q_rot;
+    h.ws.d_q_rot = DevSlice::from_raw_test_addr(0xDEAD_BEEF_2000);
+    let qrot_err = h
+        .run(
+            &cat,
+            &mut sink,
+            1,
+            PagedExecMode::Single {
+                slot: 0,
+                pos_start: 0,
+                capture_aux: false,
+                record_replay: false,
+            },
+            MoePass::Decode,
+        )
+        .expect_err("DevSlice::checked_addr must reject unbacked d_q_rot before launch");
+    assert!(qrot_err.to_string().contains("ArenaId"));
+    h.ws.d_q_rot = saved_qrot;
+
     // 2. Rotating ws_arena invalidates ArenaId on existing DevSlice handles before any launch.
     let before_stale = sink.launch_count();
-    h.ws_arena.reset();
+    h.ws_arena.reset().unwrap();
     let _ = h.ws_arena.reserve(4096).unwrap();
     let fresh_base = sink.alloc("ws_arena_rotated", 4096).unwrap();
     h.ws_arena.materialize_synthetic(fresh_base).unwrap();

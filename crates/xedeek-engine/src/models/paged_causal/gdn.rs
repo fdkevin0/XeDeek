@@ -250,8 +250,8 @@ fn dispatch_gdn_qkv_z_proj<S: ComputeSink + ?Sized>(
             ctx.ws
                 .d_gdn_qkv
                 .borrow_mut::<u16>(&mut scope, m * gdn_qkv_u)?,
-            ctx.ws.d_gdn_a.addr,
-            ctx.ws.d_gdn_b.addr,
+            ctx.ws.d_gdn_a.addr(),
+            ctx.ws.d_gdn_b.addr(),
         )
     };
     let qkv_dst = y_qkv.device_addr();
@@ -292,9 +292,9 @@ pub(crate) fn dispatch_gdn_mixer<S: ComputeSink + ?Sized>(
     let (qkv_dst, a_dst, b_dst) = dispatch_gdn_qkv_z_proj(ctx, sink, gdn_w, m, record)?;
     GdnKernels::new(ctx.catalog).gdn_ab_proj_f16(
         sink,
-        ctx.ws.d_norm.addr,
-        gdn_w.a_w.addr,
-        gdn_w.b_w.addr,
+        ctx.ws.d_norm.addr(),
+        gdn_w.a_w.addr(),
+        gdn_w.b_w.addr(),
         a_dst,
         b_dst,
         gdn_vh_u as i32,
@@ -311,11 +311,11 @@ pub(crate) fn dispatch_gdn_mixer<S: ComputeSink + ?Sized>(
             (slot, pos_start as i32, m_i32),
             [
                 qkv_dst,
-                ctx.ws.d_gdn_qkv_conv.addr,
-                ctx.ws.d_gdn_z.addr,
+                ctx.ws.d_gdn_qkv_conv.addr(),
+                ctx.ws.d_gdn_z.addr(),
                 a_dst,
                 b_dst,
-                ctx.ws.d_gdn_out.addr,
+                ctx.ws.d_gdn_out.addr(),
             ],
         )?,
         PagedExecMode::Multi { slots, positions } => {
@@ -326,12 +326,12 @@ pub(crate) fn dispatch_gdn_mixer<S: ComputeSink + ?Sized>(
                     gdn_w,
                     (slots[i], positions[i] as i32, 1),
                     [
-                        ctx.ws.d_gdn_qkv.offset_bytes(i * gdn_qkv_u * 2).addr,
-                        ctx.ws.d_gdn_qkv_conv.offset_bytes(i * gdn_qkv_u * 2).addr,
-                        ctx.ws.d_gdn_z.offset_bytes(i * gdn_v_u * 2).addr,
-                        ctx.ws.d_gdn_a.offset_bytes(i * gdn_vh_u * 2).addr,
-                        ctx.ws.d_gdn_b.offset_bytes(i * gdn_vh_u * 2).addr,
-                        ctx.ws.d_gdn_out.offset_bytes(i * gdn_v_u * 2).addr,
+                        ctx.ws.d_gdn_qkv.offset_bytes(i * gdn_qkv_u * 2).addr(),
+                        ctx.ws.d_gdn_qkv_conv.offset_bytes(i * gdn_qkv_u * 2).addr(),
+                        ctx.ws.d_gdn_z.offset_bytes(i * gdn_v_u * 2).addr(),
+                        ctx.ws.d_gdn_a.offset_bytes(i * gdn_vh_u * 2).addr(),
+                        ctx.ws.d_gdn_b.offset_bytes(i * gdn_vh_u * 2).addr(),
+                        ctx.ws.d_gdn_out.offset_bytes(i * gdn_v_u * 2).addr(),
                     ],
                 )?;
             }
@@ -385,7 +385,7 @@ fn run_gdn_step<S: ComputeSink + ?Sized>(
         sink,
         &xedeek_l0::GdnConv1dArgs {
             qkv_in: qkv,
-            conv_w: gdn_w.conv_w.addr,
+            conv_w: gdn_w.conv_w.addr(),
             conv_bias: None,
             conv_state: conv_st,
             qkv_out: conv,
@@ -405,9 +405,9 @@ fn run_gdn_step<S: ComputeSink + ?Sized>(
                 z,
                 a,
                 b,
-                a_log: gdn_w.a_log.addr,
-                dt_bias: gdn_w.dt_bias.addr,
-                norm_w: gdn_w.norm_w.addr,
+                a_log: gdn_w.a_log.addr(),
+                dt_bias: gdn_w.dt_bias.addr(),
+                norm_w: gdn_w.norm_w.addr(),
                 rec_state: rec_st,
                 out,
                 m: cnt,
@@ -427,9 +427,9 @@ fn run_gdn_step<S: ComputeSink + ?Sized>(
                 z,
                 a,
                 b,
-                a_log: gdn_w.a_log.addr,
-                dt_bias: gdn_w.dt_bias.addr,
-                norm_w: gdn_w.norm_w.addr,
+                a_log: gdn_w.a_log.addr(),
+                dt_bias: gdn_w.dt_bias.addr(),
+                norm_w: gdn_w.norm_w.addr(),
                 rec_src: rec_st,
                 out,
                 m: cnt,
@@ -551,10 +551,10 @@ pub(crate) fn dispatch_gqa256_mixer<S: ComputeSink + ?Sized>(
             eff_gate,
             (slot, pos_start as i32, m_i32),
             (
-                ctx.ws.d_qkv.addr,
-                ctx.ws.d_q_rot.addr,
-                has_gate.then_some(ctx.ws.d_attn_gate.addr),
-                ctx.ws.d_attn_out.addr,
+                ctx.ws.d_qkv.addr(),
+                ctx.ws.d_q_rot.addr(),
+                has_gate.then_some(ctx.ws.d_attn_gate.addr()),
+                ctx.ws.d_attn_out.addr(),
             ),
         )?,
         PagedExecMode::Multi { slots, positions } => {
@@ -567,10 +567,10 @@ pub(crate) fn dispatch_gqa256_mixer<S: ComputeSink + ?Sized>(
                     eff_gate,
                     (slots[i], positions[i] as i32, 1),
                     (
-                        ctx.ws.d_qkv.offset_bytes(i * qkv_dim * 2).addr,
-                        ctx.ws.d_q_rot.offset_bytes(i * q_dim * 2).addr,
-                        has_gate.then(|| ctx.ws.d_attn_gate.offset_bytes(i * q_dim * 2).addr),
-                        ctx.ws.d_attn_out.offset_bytes(i * q_dim * 2).addr,
+                        ctx.ws.d_qkv.offset_bytes(i * qkv_dim * 2).addr(),
+                        ctx.ws.d_q_rot.offset_bytes(i * q_dim * 2).addr(),
+                        has_gate.then(|| ctx.ws.d_attn_gate.offset_bytes(i * q_dim * 2).addr()),
+                        ctx.ws.d_attn_out.offset_bytes(i * q_dim * 2).addr(),
                     ),
                 )?;
             }

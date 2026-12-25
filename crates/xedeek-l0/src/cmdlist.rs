@@ -4,11 +4,12 @@ use std::ffi::c_void;
 use std::fmt;
 use std::ptr;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::context::L0Context;
+use crate::context::{L0Context, ListSync};
 use crate::error::{ze_check, L0Error, L0Result};
 use crate::event::{ticks_delta, ticks_to_ns, Event, EventPool, TimestampEventPool};
 use crate::ffi::{
@@ -47,6 +48,8 @@ pub struct L0Counters {
     pub event_futex_fallbacks: u64,
     /// Alias of `event_futex_fallbacks` (total OS futex synchronization fallbacks).
     pub spin_wait_fallbacks: u64,
+    /// Buffers dropped while GPU work submitted after their allocation was still unsynchronized.
+    pub unsynced_buffer_drops: u64,
 }
 
 impl L0Counters {
@@ -66,6 +69,9 @@ impl L0Counters {
             spin_wait_fallbacks: self
                 .spin_wait_fallbacks
                 .saturating_sub(start.spin_wait_fallbacks),
+            unsynced_buffer_drops: self
+                .unsynced_buffer_drops
+                .saturating_sub(start.unsynced_buffer_drops),
         }
     }
 }
@@ -239,6 +245,7 @@ pub struct ImmediateList {
     d2h_bytes: u64,
     d2d_bytes: u64,
     kernel_launches: u64,
+    sync: Arc<ListSync>,
     profiler: Option<KernelTimestampRecorder>,
 }
 
@@ -352,8 +359,15 @@ impl ImmediateList {
             d2h_bytes: 0,
             d2d_bytes: 0,
             kernel_launches: 0,
+            sync: ctx.inner.sync.register_list(),
             profiler: None,
         })
+    }
+
+    /// Returns `true` if this immediate command list has unsynchronized commands in flight.
+    #[inline]
+    pub fn has_in_flight_work(&self) -> bool {
+        self.sync.has_in_flight_since(0)
     }
 
     /// Enable per-kernel hardware timestamp profiling with a preallocated pool of `capacity` events.
@@ -460,6 +474,7 @@ impl ImmediateList {
                 wait,
             )?;
         }
+        record_list_submit(&self.ctx, &self.sync, signal);
         self.d2d_bytes = self.d2d_bytes.saturating_add(len as u64);
         Ok(())
     }
@@ -505,6 +520,7 @@ impl ImmediateList {
             )?;
         }
         *counter = counter.saturating_add(len as u64);
+        record_list_submit(&self.ctx, &self.sync, signal);
         Ok(())
     }
 
@@ -541,12 +557,16 @@ impl ImmediateList {
                 .cast::<c_void>()
         };
         // SAFETY: `validate_fill_range` verified `[dst_offset..dst_offset + len)` inside live `dst`.
-        unsafe { append_fill_zero_raw(&self.ctx, self.handle, dst_ptr, len, signal, wait) }
+        unsafe { append_fill_zero_raw(&self.ctx, self.handle, dst_ptr, len, signal, wait)? };
+        record_list_submit(&self.ctx, &self.sync, signal);
+        Ok(())
     }
 
     /// Enqueue an execution/memory barrier on this immediate command list.
     pub fn barrier(&mut self, signal: Option<&Event>, wait: &[&Event]) -> L0Result<()> {
-        append_barrier_raw(&self.ctx, self.handle, signal, wait)
+        append_barrier_raw(&self.ctx, self.handle, signal, wait)?;
+        record_list_submit(&self.ctx, &self.sync, signal);
+        Ok(())
     }
 
     /// Configure group size + arguments and enqueue a kernel launch on this Compute list.
@@ -580,6 +600,7 @@ impl ImmediateList {
             eff_signal,
             wait,
         )?;
+        record_list_submit(&self.ctx, &self.sync, eff_signal);
         self.kernel_launches = self.kernel_launches.saturating_add(1);
         Ok(())
     }
@@ -589,7 +610,16 @@ impl ImmediateList {
         // SAFETY: `self.handle` is a live immediate command list owned by `self`.
         let rc =
             unsafe { (self.ctx.inner.lib.ze_command_list_host_synchronize)(self.handle, u64::MAX) };
-        ze_check("zeCommandListHostSynchronize", rc)
+        ze_check("zeCommandListHostSynchronize", rc)?;
+        self.sync.mark_all_completed();
+        Ok(())
+    }
+}
+
+fn record_list_submit(ctx: &L0Context, sync: &Arc<ListSync>, signal: Option<&Event>) {
+    let seq = sync.record_submit(ctx.inner.sync.next_submit_epoch());
+    if let Some(ev) = signal {
+        ev.bind_list_sync(sync, seq);
     }
 }
 
@@ -612,6 +642,7 @@ impl Drop for ImmediateList {
                 let _ = (inner.lib.ze_command_list_host_synchronize)(self.handle, u64::MAX);
                 let _ = (inner.lib.ze_command_list_destroy)(self.handle);
             }
+            self.sync.mark_all_completed();
         }
     }
 }
@@ -731,6 +762,7 @@ impl L0Runtime {
             spin_wait_hits: inner.spin_wait_hits.load(Ordering::Relaxed),
             event_futex_fallbacks: fallbacks,
             spin_wait_fallbacks: fallbacks,
+            unsynced_buffer_drops: self.ctx.unsynced_buffer_drops(),
         }
     }
 }
@@ -1099,6 +1131,7 @@ mod tests {
             spin_wait_hits: 4,
             event_futex_fallbacks: 1,
             spin_wait_fallbacks: 1,
+            unsynced_buffer_drops: 1,
         };
         let end = L0Counters {
             h2d_bytes: 4096,
@@ -1109,6 +1142,7 @@ mod tests {
             spin_wait_hits: 7,
             event_futex_fallbacks: 2,
             spin_wait_fallbacks: 2,
+            unsynced_buffer_drops: 3,
         };
         let delta = end.delta_since(&start);
         assert_eq!(delta.h2d_bytes, 3072);
@@ -1119,5 +1153,6 @@ mod tests {
         assert_eq!(delta.spin_wait_hits, 3);
         assert_eq!(delta.event_futex_fallbacks, 1);
         assert_eq!(delta.spin_wait_fallbacks, 1);
+        assert_eq!(delta.unsynced_buffer_drops, 2);
     }
 }

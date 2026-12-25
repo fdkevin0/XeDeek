@@ -103,7 +103,7 @@ impl Dflash2Kernels<'_> {
         params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Dflash2KvAppend, 2d((1, 1), (p.n_kv_heads as u32, p.m as u32)),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -125,7 +125,7 @@ impl Dflash2Kernels<'_> {
         params.inv_hidden = 1.0 / (p.hidden as f32);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Dflash2RmsnormF32ToF16 { idx }, 2d((threads, 1), (1, m as u32)),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -207,7 +207,7 @@ impl Dflash2Kernels<'_> {
             self.0, sink,
             hot: HotKernel::Dflash2FusedRmsnormConvPrep { b_idx: (block_size - 1) as usize },
             1d(32, 3 * ng_tiles),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -247,7 +247,7 @@ impl Dflash2Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Dflash2FusedQkvBidirAttnDev,
             2d((16, 1), (p.block_size as u32, p.n_heads as u32)),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -284,7 +284,7 @@ impl Dflash2Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Dflash2FusedConvFinishRmsnorm { idx, has_conv },
             2d((threads, 1), (1, p.block_size as u32)),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 

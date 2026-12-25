@@ -67,7 +67,7 @@ impl Mxfp4Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeMxfp4GateUpSwiglu { sk_idx },
             1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -101,7 +101,7 @@ impl Mxfp4Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeMxfp4DownAccum { sk_idx },
             1d((wg_tiles * 4 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -138,7 +138,7 @@ impl Mxfp4Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeMxfp4GateUpSwigluGrouped,
             1d(16, (p.num_groups * wgs_per_group) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -174,7 +174,7 @@ impl Mxfp4Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeMxfp4DownGroupedStage1,
             1d(16, (p.num_groups * wgs_per_group) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -266,7 +266,7 @@ impl Mxfp4Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeMxfp4UpRelu2 { sk_idx },
             1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -305,7 +305,7 @@ impl Mxfp4Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeMxfp4UpRelu2Grouped,
             1d(16, (p.num_groups * wgs_per_group) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }

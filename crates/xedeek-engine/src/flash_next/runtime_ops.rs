@@ -329,15 +329,8 @@ pub fn reset_slot_state(model: &mut LoadedModel, slot: usize) -> Result<(), Engi
         .iter()
         .chain(&s.qsa_k_idx)
     {
-        if sl.addr != 0 && sl.alloc.size > 0 {
-            let slab = model.state_arena.slab_mut(sl.alloc.slab_idx)?;
-            list.fill_zero_at(
-                slab,
-                sl.alloc.offset + sl.inner_off,
-                sl.alloc.size,
-                None,
-                &[],
-            )?;
+        if !sl.is_null() && sl.alloc_bytes() > 0 {
+            sl.fill_zero(&mut model.state_arena, list, sl.alloc_bytes())?;
         }
     }
     model.runtime.synchronize_active()?;
@@ -455,10 +448,10 @@ pub(crate) fn dispatch_dynamic_hc_input<S: ComputeSink + ?Sized>(
     sink.set_profile_tag(OP_TAG_DHC);
     if dhc.supports_fused_2k(h, m) {
         let a = DhcFusedLaunchArgs {
-            x_hc: x_hc.addr,
-            hc_normed_scratch: ws.hc_normed.addr,
-            hc_mid_pad_scratch: ws.hc_mid_pad.addr,
-            out_mixed: out_mixed.addr,
+            x_hc: x_hc.addr(),
+            hc_normed_scratch: ws.hc_normed.addr(),
+            hc_mid_pad_scratch: ws.hc_mid_pad.addr(),
+            out_mixed: out_mixed.addr(),
             out_post,
             hidden: h,
             eps,
@@ -470,10 +463,10 @@ pub(crate) fn dispatch_dynamic_hc_input<S: ComputeSink + ?Sized>(
     let (normed, mid, mid_pad, gate) = (ws.hc_normed, ws.hc_mid, ws.hc_mid_pad, ws.hc_gate);
     misc.dhc_4stream_rmsnorm_inject_post(
         sink,
-        x_hc.addr,
-        dhc.hc_norm.addr,
+        x_hc.addr(),
+        dhc.hc_norm.addr(),
         dhc.inject_w.opt_addr(),
-        normed.addr,
+        normed.addr(),
         out_post,
         h,
         eps,
@@ -481,10 +474,17 @@ pub(crate) fn dispatch_dynamic_hc_input<S: ComputeSink + ?Sized>(
     )?;
     dhc.down
         .linear_f16(cat, sink, w_arena, ws_arena, (normed, mid), m)?;
-    misc.dhc_silu_pad(sink, mid.addr, mid_pad.addr, dhc.lowrank, dhc.up_k_pad, m)?;
+    misc.dhc_silu_pad(
+        sink,
+        mid.addr(),
+        mid_pad.addr(),
+        dhc.lowrank,
+        dhc.up_k_pad,
+        m,
+    )?;
     dhc.up
         .linear_f16(cat, sink, w_arena, ws_arena, (mid_pad, gate), m)?;
-    Ok(misc.dhc_gated_mix(sink, gate.addr, normed.addr, out_mixed.addr, h, m)?)
+    Ok(misc.dhc_gated_mix(sink, gate.addr(), normed.addr(), out_mixed.addr(), h, m)?)
 }
 
 /// Dispatches HC/DHC 4-stream collapse (`x_hc -> ws.norm`) with optional static RMSNorm on `sink`.
@@ -499,7 +499,7 @@ pub(crate) fn dispatch_hc_input_norm<S: ComputeSink + ?Sized>(
 ) -> Result<(), EngineError> {
     let (cat, cfg, w_arena, ws) = ctx;
     if dhc.active {
-        let post = write_post.then_some(ws.hc_post.addr);
+        let post = write_post.then_some(ws.hc_post.addr());
         return dispatch_dynamic_hc_input(
             ctx,
             sink,
@@ -511,13 +511,13 @@ pub(crate) fn dispatch_hc_input_norm<S: ComputeSink + ?Sized>(
     }
     let (h, eps) = (cfg.hidden_size as i32, cfg.rms_norm_eps);
     for ti in 0..m {
-        let xhc_t = x_hc.offset_bytes(ti * 8 * h as usize).addr;
-        let xin_t = ws.x_in.offset_bytes(ti * 2 * h as usize).addr;
-        let res = hc_res.map(|r| r.addr);
+        let xhc_t = x_hc.offset_bytes(ti * 8 * h as usize).addr();
+        let xin_t = ws.x_in.offset_bytes(ti * 2 * h as usize).addr();
+        let res = hc_res.map(DevSlice::addr);
         MiscKernels::new(cat).hc_input_mix(
             sink,
             xhc_t,
-            hc_pre.addr,
+            hc_pre.addr(),
             xin_t,
             h,
             1,

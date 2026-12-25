@@ -40,14 +40,10 @@ pub const ZERO_ALLOC: ArenaAlloc = ArenaAlloc {
 /// slab location, and owning [`ArenaId`] generation for safe Level Zero DMA and typed views.
 #[derive(Debug, Clone, Copy)]
 pub struct DevSlice {
-    /// Device virtual address (`0` when unset).
-    pub addr: u64,
-    /// Owning arena allocation handle.
-    pub alloc: ArenaAlloc,
-    /// Byte offset inside `alloc`.
-    pub inner_off: usize,
-    /// Owning [`DeviceArena`] generation ID (`None` for [`DevSlice::null`] or synthetic tests).
-    pub arena_id: Option<ArenaId>,
+    addr: u64,
+    alloc: ArenaAlloc,
+    inner_off: usize,
+    arena_id: Option<ArenaId>,
 }
 
 impl Default for DevSlice {
@@ -78,52 +74,108 @@ impl DevSlice {
         })
     }
 
-    /// Returns a byte-offset sub-slice inside the same allocation, preserving [`Self::arena_id`].
+    /// Test-only constructor for synthetic unbacked addresses.
+    #[cfg(test)]
     #[must_use]
+    pub(crate) const fn from_raw_test_addr(addr: u64) -> Self {
+        Self {
+            addr,
+            ..Self::null()
+        }
+    }
+
+    /// Test-only constructor for synthetic arena resolvers.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn from_synthetic_test(addr: u64, alloc: ArenaAlloc) -> Self {
+        Self {
+            addr,
+            alloc,
+            inner_off: 0,
+            arena_id: None,
+        }
+    }
+
+    /// Returns the raw device virtual address (`0` when null).
+    pub const fn addr(self) -> u64 {
+        self.addr
+    }
+    /// Returns `true` when this slice is unset (`addr == 0`).
+    pub const fn is_null(self) -> bool {
+        self.addr == 0
+    }
+    /// Returns the owning [`ArenaAlloc`] handle.
+    pub const fn alloc(self) -> ArenaAlloc {
+        self.alloc
+    }
+    /// Returns the byte offset inside [`Self::alloc`].
+    pub const fn inner_off(self) -> usize {
+        self.inner_off
+    }
+    /// Returns the owning [`ArenaId`] generation (`None` for null/synthetic slices).
+    pub const fn arena_id(self) -> Option<ArenaId> {
+        self.arena_id
+    }
+
+    /// Returns a byte-offset sub-slice inside the same allocation, preserving [`Self::arena_id`].
     pub const fn offset_bytes(self, byte_off: usize) -> Self {
         Self {
             addr: self.addr + (byte_off as u64),
-            alloc: self.alloc,
             inner_off: self.inner_off + byte_off,
-            arena_id: self.arena_id,
+            ..self
+        }
+    }
+
+    /// Checked byte-offset sub-slice inside `self.alloc`, rejecting null, overflow, or OOB.
+    pub fn checked_offset_bytes(self, byte_off: usize) -> L0Result<Self> {
+        match (
+            self.addr != 0,
+            self.inner_off.checked_add(byte_off),
+            self.addr.checked_add(byte_off as u64),
+        ) {
+            (true, Some(inner_off), Some(addr)) if inner_off <= self.alloc.size => Ok(Self {
+                addr,
+                inner_off,
+                ..self
+            }),
+            _ => Err(L0Error::InvalidArgument(
+                "DevSlice::checked_offset_bytes out of bounds".into(),
+            )),
         }
     }
 
     /// Returns the reserved byte size of the backing [`ArenaAlloc`].
-    #[must_use]
     pub const fn alloc_bytes(self) -> usize {
         self.alloc.size
     }
 
-    /// Enqueues a device-to-device copy from `self` in `src_arena` to `dst` in `dst_arena`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors Level Zero cross-arena D2D copy operands and event sync"
-    )]
-    pub fn copy_d2d_to_arena(
-        self,
-        src_arena: &DeviceArena,
-        dst_arena: &mut DeviceArena,
-        dst: Self,
-        list: &mut ImmediateList,
-        len: usize,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        if len == 0 {
-            return Ok(());
+    /// Validates that `self` belongs to `arena` and covers at least `min_bytes`, returning its address.
+    pub fn checked_addr(self, arena: &DeviceArena, min_bytes: usize) -> L0Result<u64> {
+        let _ = self.checked_slab_offset(arena, min_bytes)?;
+        let exp = arena
+            .device_addr(self.alloc)?
+            .checked_add(self.inner_off as u64);
+        (self.addr != 0 && exp == Some(self.addr))
+            .then_some(self.addr)
+            .ok_or_else(|| L0Error::InvalidArgument("DevSlice::checked_addr mismatch".into()))
+    }
+
+    fn checked_slab_offset(self, arena: &DeviceArena, len: usize) -> L0Result<usize> {
+        let id = self.require_arena_id()?;
+        let end = self
+            .inner_off
+            .checked_add(len)
+            .filter(|&e| e <= self.alloc.size);
+        match (
+            id == arena.arena_id(),
+            end,
+            self.alloc.offset.checked_add(self.inner_off),
+        ) {
+            (true, Some(_), Some(off)) => Ok(off),
+            _ => Err(L0Error::InvalidArgument(
+                "DevSlice out of bounds or arena mismatch".into(),
+            )),
         }
-        let src_slab = src_arena.slab(self.alloc.slab_idx)?;
-        let dst_slab = dst_arena.slab_mut(dst.alloc.slab_idx)?;
-        list.copy_d2d_at(
-            dst_slab,
-            dst.alloc.offset + dst.inner_off,
-            src_slab,
-            self.alloc.offset + self.inner_off,
-            len,
-            signal,
-            wait,
-        )
     }
 
     /// Returns `Some(self.addr)` if non-zero, otherwise `None`.
@@ -145,170 +197,10 @@ impl DevSlice {
         })
     }
 
-    /// Resolves `len_elems` elements of `T` starting at `self` inside `arena` into an unforgeable
-    /// read-only [`DevBufRef`], enforcing [`ArenaId`] ownership/generation matching.
-    pub fn as_typed_ref<T>(
-        self,
-        arena: &DeviceArena,
-        len_elems: usize,
-    ) -> L0Result<DevBufRef<'_, T>> {
-        let id = self.require_arena_id()?;
-        arena.resolve_alloc_ref_checked(id, self.alloc, self.inner_off, len_elems)
-    }
-
-    /// Resolves `len_elems` elements of `T` starting at `self` inside `arena` into an exclusive
-    /// mutable [`DevBufMut`], enforcing [`ArenaId`] ownership/generation matching.
-    pub fn as_typed_mut<T>(
-        self,
-        arena: &mut DeviceArena,
-        len_elems: usize,
-    ) -> L0Result<DevBufMut<'_, T>> {
-        let id = self.require_arena_id()?;
-        arena.resolve_alloc_mut_checked(id, self.alloc, self.inner_off, len_elems)
-    }
-
-    /// Borrows `len_elems` elements of `T` as a read-only [`DevBufRef`] from a disjoint
-    /// [`ArenaAccess`] scope, enforcing both [`ArenaId`] generation and non-overlap with active
-    /// mutable borrows in the same arena.
-    pub fn borrow_ref<'a, T>(
-        self,
-        scope: &mut ArenaAccess<'a>,
-        len_elems: usize,
-    ) -> L0Result<DevBufRef<'a, T>> {
-        let id = self.require_arena_id()?;
-        scope.ref_alloc_checked(id, self.alloc, self.inner_off, len_elems)
-    }
-
-    /// Borrows `len_elems` elements of `T` as an exclusive mutable [`DevBufMut`] from a disjoint
-    /// [`ArenaAccess`] scope, enforcing both [`ArenaId`] generation and non-overlap with every
-    /// other active borrow in the same arena.
-    pub fn borrow_mut<'a, T>(
-        self,
-        scope: &mut ArenaAccess<'a>,
-        len_elems: usize,
-    ) -> L0Result<DevBufMut<'a, T>> {
-        let id = self.require_arena_id()?;
-        scope.mut_alloc_checked(id, self.alloc, self.inner_off, len_elems)
-    }
-
-    /// Enqueues a host-to-device copy from `src[src_offset..src_offset + len]` into `self`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors Level Zero arena H2D copy operands and event sync"
-    )]
-    pub fn copy_h2d(
-        self,
-        arena: &mut DeviceArena,
-        list: &mut ImmediateList,
-        src: &PinnedHostBuffer,
-        src_offset: usize,
-        len: usize,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let slab = arena.slab_mut(self.alloc.slab_idx)?;
-        list.copy_h2d_at(
-            slab,
-            self.alloc.offset + self.inner_off,
-            src,
-            src_offset,
-            len,
-            signal,
-            wait,
-        )
-    }
-
-    /// Enqueues a device-to-host copy from `self` into `dst[dst_offset..dst_offset + len]`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors Level Zero arena D2H copy operands and event sync"
-    )]
-    pub fn copy_d2h(
-        self,
-        arena: &DeviceArena,
-        list: &mut ImmediateList,
-        dst: &mut PinnedHostBuffer,
-        dst_offset: usize,
-        len: usize,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let slab = arena.slab(self.alloc.slab_idx)?;
-        list.copy_d2h_at(
-            dst,
-            dst_offset,
-            slab,
-            self.alloc.offset + self.inner_off,
-            len,
-            signal,
-            wait,
-        )
-    }
-
-    /// Enqueues a device-to-device copy from `self` into `dst[dst_offset..dst_offset + len]`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors Level Zero arena-to-buffer D2D copy operands and event sync"
-    )]
-    pub fn copy_d2d_to_buf(
-        self,
-        arena: &DeviceArena,
-        list: &mut ImmediateList,
-        dst: &mut DeviceBuffer,
-        dst_offset: usize,
-        len: usize,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        let slab = arena.slab(self.alloc.slab_idx)?;
-        list.copy_d2d_at(
-            dst,
-            dst_offset,
-            slab,
-            self.alloc.offset + self.inner_off,
-            len,
-            signal,
-            wait,
-        )
-    }
-
-    /// Enqueues a device-to-device copy from `src[src_offset..src_offset + len]` into `self`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors Level Zero buffer-to-arena D2D copy operands and event sync"
-    )]
-    pub fn copy_d2d_from_buf(
-        self,
-        arena: &mut DeviceArena,
-        list: &mut ImmediateList,
-        src: &DeviceBuffer,
-        src_offset: usize,
-        len: usize,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        let slab = arena.slab_mut(self.alloc.slab_idx)?;
-        list.copy_d2d_at(
-            slab,
-            self.alloc.offset + self.inner_off,
-            src,
-            src_offset,
-            len,
-            signal,
-            wait,
-        )
-    }
-
     /// Enqueues a device-to-device copy from `self` (`src_arena`) into `dst` (`dst_arena`).
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors Level Zero arena-to-arena D2D copy operands and event sync"
+        reason = "mirrors Level Zero DMA operands and event sync"
     )]
     pub fn copy_d2d_to_slice(
         self,
@@ -323,13 +215,44 @@ impl DevSlice {
         if len == 0 {
             return Ok(());
         }
-        let src_slab = src_arena.slab(self.alloc.slab_idx)?;
-        let dst_slab = dst_arena.slab_mut(dst.alloc.slab_idx)?;
+        let (so, doff) = (
+            self.checked_slab_offset(src_arena, len)?,
+            dst.checked_slab_offset(dst_arena, len)?,
+        );
         list.copy_d2d_at(
-            dst_slab,
-            dst.alloc.offset + dst.inner_off,
-            src_slab,
-            self.alloc.offset + self.inner_off,
+            dst_arena.slab_mut(dst.alloc.slab_idx)?,
+            doff,
+            src_arena.slab(self.alloc.slab_idx)?,
+            so,
+            len,
+            signal,
+            wait,
+        )
+    }
+
+    /// Enqueues a bounds-checked same-arena D2D copy from `self` to `dst` through any [`ComputeSink`].
+    pub fn copy_d2d_same_arena<S: ComputeSink + ?Sized>(
+        self,
+        arena: &mut DeviceArena,
+        dst: Self,
+        sink: &mut S,
+        len: usize,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let _ = (
+            self.checked_slab_offset(arena, len)?,
+            dst.checked_slab_offset(arena, len)?,
+        );
+        sink.copy_d2d_arena(
+            arena,
+            dst.alloc,
+            dst.inner_off,
+            self.alloc,
+            self.inner_off,
             len,
             signal,
             wait,
@@ -346,9 +269,63 @@ impl DevSlice {
         if len == 0 {
             return Ok(());
         }
-        let slab = arena.slab_mut(self.alloc.slab_idx)?;
-        list.fill_zero_at(slab, self.alloc.offset + self.inner_off, len, None, &[])
+        let off = self.checked_slab_offset(arena, len)?;
+        list.fill_zero_at(arena.slab_mut(self.alloc.slab_idx)?, off, len, None, &[])
     }
+}
+
+macro_rules! impl_dev_slice_borrow {
+    ($($(#[$doc:meta])* $name:ident<$($lt:lifetime,)? $t:ident>($owner:ty => $ret:ty, $call:ident);)*) => {
+        impl DevSlice {
+            $(
+                $(#[$doc])*
+                pub fn $name<$($lt,)? $t>(self, owner: $owner, len_elems: usize) -> L0Result<$ret> {
+                    owner.$call(self.require_arena_id()?, self.alloc, self.inner_off, len_elems)
+                }
+            )*
+        }
+    };
+}
+
+impl_dev_slice_borrow! {
+    /// Resolves `len_elems` elements of `T` as a read-only [`DevBufRef`] enforcing [`ArenaId`].
+    as_typed_ref<T>(&DeviceArena => DevBufRef<'_, T>, resolve_alloc_ref_checked);
+    /// Resolves `len_elems` elements of `T` as an exclusive [`DevBufMut`] enforcing [`ArenaId`].
+    as_typed_mut<T>(&mut DeviceArena => DevBufMut<'_, T>, resolve_alloc_mut_checked);
+    /// Borrows `len_elems` elements of `T` as a read-only [`DevBufRef`] from [`ArenaAccess`].
+    borrow_ref<'a, T>(&mut ArenaAccess<'a> => DevBufRef<'a, T>, ref_alloc_checked);
+    /// Borrows `len_elems` elements of `T` as an exclusive [`DevBufMut`] from [`ArenaAccess`].
+    borrow_mut<'a, T>(&mut ArenaAccess<'a> => DevBufMut<'a, T>, mut_alloc_checked);
+}
+
+macro_rules! impl_dev_slice_dma {
+    ($($(#[$d:meta])* $name:ident($a_ty:ty, $b_ty:ty, $slab:ident, $copy:ident, $skip:expr, $dir:tt);)*) => {
+        impl DevSlice {
+            $(
+                $(#[$d])*
+                #[expect(clippy::too_many_arguments, reason = "Level Zero DMA operands")]
+                pub fn $name(self, arena: $a_ty, list: &mut ImmediateList, buf: $b_ty, buf_offset: usize, len: usize, signal: Option<&Event>, wait: &[&Event]) -> L0Result<()> {
+                    if $skip && len == 0 { return Ok(()); }
+                    let off = self.checked_slab_offset(arena, len)?;
+                    let slab = arena.$slab(self.alloc.slab_idx)?;
+                    impl_dev_slice_dma!(@call list, $copy, slab, off, buf, buf_offset, len, signal, wait, $dir)
+                }
+            )*
+        }
+    };
+    (@call $l:ident, $c:ident, $s:ident, $so:ident, $b:ident, $bo:ident, $n:ident, $sig:ident, $w:ident, to_slab) => { $l.$c($s, $so, $b, $bo, $n, $sig, $w) };
+    (@call $l:ident, $c:ident, $s:ident, $so:ident, $b:ident, $bo:ident, $n:ident, $sig:ident, $w:ident, from_slab) => { $l.$c($b, $bo, $s, $so, $n, $sig, $w) };
+}
+
+impl_dev_slice_dma! {
+    /// Enqueues an H2D copy from `buf[buf_offset..buf_offset + len]` into `self`.
+    copy_h2d(&mut DeviceArena, &PinnedHostBuffer, slab_mut, copy_h2d_at, true, to_slab);
+    /// Enqueues a D2H copy from `self` into `buf[buf_offset..buf_offset + len]`.
+    copy_d2h(&DeviceArena, &mut PinnedHostBuffer, slab, copy_d2h_at, true, from_slab);
+    /// Enqueues a D2D copy from `self` into `buf[buf_offset..buf_offset + len]`.
+    copy_d2d_to_buf(&DeviceArena, &mut DeviceBuffer, slab, copy_d2d_at, false, from_slab);
+    /// Enqueues a D2D copy from `buf[buf_offset..buf_offset + len]` into `self`.
+    copy_d2d_from_buf(&mut DeviceArena, &DeviceBuffer, slab_mut, copy_d2d_at, false, to_slab);
 }
 
 /// Aligns `n` up to `64 B`.

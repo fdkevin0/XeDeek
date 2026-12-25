@@ -160,7 +160,7 @@ pub struct OpProfileReport {
 fn sbytes(slices: &[DevSlice]) -> u64 {
     slices
         .iter()
-        .map(|s| if s.addr != 0 { s.alloc.size as u64 } else { 0 })
+        .map(|s| u64::from(!s.is_null()) * s.alloc_bytes() as u64)
         .sum()
 }
 

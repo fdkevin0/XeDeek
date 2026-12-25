@@ -349,7 +349,7 @@ fn gpt_oss_strict_sink_rejects_unregistered_pointer_and_rotated_ws_arena() {
 
     // 1. Corrupting a direct pointer (d_router_ids) outside registered ranges must fail.
     let saved_ids = h.ws.d_router_ids;
-    h.ws.d_router_ids.addr = 0xDEAD_BEEF_0000;
+    h.ws.d_router_ids = DevSlice::from_raw_test_addr(0xDEAD_BEEF_0000);
     let err = h
         .run(&cat, &mut sink, 1, 0)
         .expect_err("strict sink must reject unregistered pointer");
@@ -358,7 +358,7 @@ fn gpt_oss_strict_sink_rejects_unregistered_pointer_and_rotated_ws_arena() {
 
     // 2. Rotating ws_arena invalidates ArenaId on stale DevSlice handles before any launch.
     let before_stale = sink.launch_count();
-    h.ws_arena.reset();
+    h.ws_arena.reset().unwrap();
     let _ = h.ws_arena.reserve(4096).unwrap();
     let fresh_base = sink.alloc("gpt_oss_ws_rotated", 4096).unwrap();
     h.ws_arena.materialize_synthetic(fresh_base).unwrap();

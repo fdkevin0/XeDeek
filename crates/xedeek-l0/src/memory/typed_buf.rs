@@ -789,7 +789,7 @@ const ARENA_ACCESS_INLINE_CAP: usize = 16;
 /// let y = scope.mut_slice(b).unwrap();
 /// drop(scope);
 /// // ERROR: `arena` is still mutably borrowed for `'a` while `x` and `y` remain alive.
-/// arena.reset();
+/// arena.reset()?;
 /// let _ = (x.device_addr(), y.device_addr());
 /// ```
 pub struct ArenaAccess<'a> {

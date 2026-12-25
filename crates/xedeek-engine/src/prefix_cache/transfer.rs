@@ -289,7 +289,7 @@ fn calc_stage_d2h_bytes(
         } else {
             0
         };
-        if k_idx.addr != 0 && layout.qsa_idx_bytes_per_layer > 0 {
+        if k_idx.addr() != 0 && layout.qsa_idx_bytes_per_layer > 0 {
             d2h_bytes += align64(layout.qsa_idx_bytes_per_layer);
         }
     }
@@ -437,7 +437,7 @@ pub(crate) fn stage_snapshot_d2h_slot(
     let ple_is_real = model.ple.is_some();
     let qsa_layers: Vec<(usize, DevSlice)> = s.qsa_k_idx.iter().copied().enumerate().collect();
     let (k_plan, s_plan) = make_kv_plans(&page_table, use_paged_vram, dims);
-    let offs = layout.offsets(qsa_layers.iter().map(|(_, k_idx)| k_idx.addr != 0));
+    let offs = layout.offsets(qsa_layers.iter().map(|(_, k_idx)| k_idx.addr() != 0));
     let mut batch = D2hBatch::new(&mut model.runtime, stage_buf, layout.total_bytes);
     let arena = &model.state_arena;
     batch.queue_slice(arena, gdn_conv, offs.gdn_conv, layout.gdn_conv_bytes)?;
@@ -614,7 +614,7 @@ fn restore_one_qsa_layer(
         }
     }
     if let Some(idx_off) = lo.k_idx {
-        let copy_b = ctx.layout.qsa_idx_bytes_per_layer.min(k_idx.alloc.size);
+        let copy_b = ctx.layout.qsa_idx_bytes_per_layer.min(k_idx.alloc_bytes());
         if copy_b > 0 {
             copy_dev_slice_h2d_chunked(
                 &mut model.state_arena,
@@ -624,15 +624,12 @@ fn restore_one_qsa_layer(
                 stage_buf,
             )?;
         }
-        if k_idx.alloc.size > copy_b {
-            let slab = model.state_arena.slab_mut(k_idx.alloc.slab_idx)?;
+        if k_idx.alloc_bytes() > copy_b {
             let list = model.runtime.compute()?;
-            list.fill_zero_at(
-                slab,
-                k_idx.alloc.offset + k_idx.inner_off + copy_b,
-                k_idx.alloc.size - copy_b,
-                None,
-                &[],
+            k_idx.offset_bytes(copy_b).fill_zero(
+                &mut model.state_arena,
+                list,
+                k_idx.alloc_bytes() - copy_b,
             )?;
             list.synchronize()?;
         }
@@ -694,7 +691,7 @@ pub(crate) fn restore_snapshot_slot(
     let s = &model.slots[slot];
     let (gdn_conv, gdn_rec, ple_hist) = (s.gdn_conv_all, s.gdn_rec_all, s.ple_conv_hist);
     let qsa_layers: Vec<(usize, DevSlice)> = s.qsa_k_idx.iter().copied().enumerate().collect();
-    let offs = layout.offsets(qsa_layers.iter().map(|(_, k_idx)| k_idx.addr != 0));
+    let offs = layout.offsets(qsa_layers.iter().map(|(_, k_idx)| k_idx.addr() != 0));
 
     if layout.gdn_conv_bytes > 0 {
         copy_dev_slice_h2d_chunked(

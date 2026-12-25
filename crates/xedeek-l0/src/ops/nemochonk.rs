@@ -209,7 +209,7 @@ impl NemoChonkKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::NemoChonkRouterTopk,
             1d(32, p.m as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -234,7 +234,7 @@ impl NemoChonkKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::NemoChonkGdpStep,
             1d(32, p.n_heads as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -390,7 +390,7 @@ impl NemoChonkKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::NemoChonkDsaMqa256Fwd,
             2d((16, 1), (p.num_splits as u32, p.q_len as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }

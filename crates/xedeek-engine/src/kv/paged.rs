@@ -391,16 +391,16 @@ impl PagedKvLayer {
         Self(slices)
     }
     pub const fn k_pages_addr(&self) -> u64 {
-        self.0[0].addr
+        self.0[0].addr()
     }
     pub const fn k_scales_addr(&self) -> u64 {
-        self.0[1].addr
+        self.0[1].addr()
     }
     pub const fn v_pages_addr(&self) -> u64 {
-        self.0[2].addr
+        self.0[2].addr()
     }
     pub const fn v_scales_addr(&self) -> u64 {
-        self.0[3].addr
+        self.0[3].addr()
     }
 }
 

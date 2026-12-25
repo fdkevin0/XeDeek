@@ -38,7 +38,7 @@ impl Gqa64SinkKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::QkvBiasRopeKvwrite64,
             2d((16, 1), (ceil_div(total_heads, 16) as u32, m as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -77,7 +77,7 @@ impl Gqa64SinkKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa64SinkDecode { sk_idx },
             2d((sk as u32, 1), (1, p.n_heads as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -107,7 +107,7 @@ impl Gqa64SinkKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa64SinkPrefill,
             1d(16, (p.n_heads * q_wg_tiles) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }

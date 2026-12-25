@@ -152,10 +152,18 @@ def render_rust(layouts: list[StructLayout]) -> str:
         "//! `@generated` by `scripts/gen_kernel_pod_abi.py` from `src/kernels/pod_abi.toml`.",
         "//! Do not edit by hand; run `python3 scripts/gen_kernel_pod_abi.py`.",
         "",
+        "/// Crate-internal reflection metadata for generated POD kernel parameter structs.",
+        "pub(crate) trait PodAbi {",
+        "    /// `(field_name, byte_offset)` pairs for every device-pointer field in this struct.",
+        "    const PTR_FIELDS: &'static [(&'static str, usize)];",
+        "    /// Appends little-endian ABI bytes for `LaunchArgs::pod_struct`.",
+        "    fn write_le_bytes(&self, out: &mut Vec<u8>);",
+        "}",
+        "",
         "macro_rules! pod_abi_struct {",
         "    (",
         "        $(#[$meta:meta])*",
-        "        pub struct $name:ident (size = $size:literal, align = $align:literal) {",
+        "        pub struct $name:ident (size = $size:literal, align = $align:literal, ptrs = [$(($pname:literal, $poff:literal)),* $(,)?]) {",
         "            $($off:literal..$end:literal => $(#[$fmeta:meta])* $field:ident: $ty:ty),* $(,)?",
         "        }",
         "    ) => {",
@@ -182,6 +190,15 @@ def render_rust(layouts: list[StructLayout]) -> str:
         "            }",
         "        }",
         "",
+        "        impl PodAbi for $name {",
+        "            const PTR_FIELDS: &'static [(&'static str, usize)] = &[$(($pname, $poff)),*];",
+        "",
+        "            #[inline]",
+        "            fn write_le_bytes(&self, out: &mut Vec<u8>) {",
+        "                out.extend_from_slice(&self.to_le_bytes());",
+        "            }",
+        "        }",
+        "",
         "        const _: () = {",
         "            assert!(core::mem::size_of::<$name>() == $size);",
         "            assert!(core::mem::align_of::<$name>() == $align);",
@@ -197,9 +214,16 @@ def render_rust(layouts: list[StructLayout]) -> str:
             lines.append(f"pub const {to_upper_snake(st.name)}_BYTES: usize = {st.size};")
             lines.append("")
             continue
+        ptr_entries = ", ".join(
+            f'("{f.rust_name}", {f.offset})'
+            for f in st.fields
+            if f.ty == "ptr" or f.ty.endswith("_ptr")
+        )
         lines.append("pod_abi_struct! {")
         lines.append(f"    /// {st.doc}")
-        lines.append(f"    pub struct {st.name} (size = {st.size}, align = {st.align}) {{")
+        lines.append(
+            f"    pub struct {st.name} (size = {st.size}, align = {st.align}, ptrs = [{ptr_entries}]) {{"
+        )
         for f in st.fields:
             _, _, rs_ty, _, _ = TYPE_MAP[f.ty]
             if f.count is not None:

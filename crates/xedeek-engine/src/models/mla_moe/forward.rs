@@ -153,12 +153,12 @@ fn run_mla_mlp_accum<S: ComputeSink + ?Sized>(
     let inter = mlp.gate.out_features;
     if m <= 8 && mlp.gate.quant == WeightQuant::Q8G128 && mlp.up.quant == WeightQuant::Q8G128 {
         let args = xedeek_l0::Q8GateUpSiluParams {
-            x: ws.d_norm.addr,
-            gate_qw: mlp.gate.w.addr,
-            gate_sc: mlp.gate.s.addr,
-            up_qw: mlp.up.w.addr,
-            up_sc: mlp.up.s.addr,
-            out: ws.d_mlp_gate.addr,
+            x: ws.d_norm.addr(),
+            gate_qw: mlp.gate.w.addr(),
+            gate_sc: mlp.gate.s.addr(),
+            up_qw: mlp.up.w.addr(),
+            up_sc: mlp.up.s.addr(),
+            out: ws.d_mlp_gate.addr(),
             m,
             inter_features: inter,
             in_features: mlp.gate.in_features,
@@ -170,9 +170,9 @@ fn run_mla_mlp_accum<S: ComputeSink + ?Sized>(
         ctx.lin(sink, &mlp.up, (ws.d_norm, ws.d_mlp_up), false, m)?;
         MlaKernels::new(ctx.catalog).silu_mul_f16(
             sink,
-            ws.d_mlp_gate.addr,
-            ws.d_mlp_up.addr,
-            ws.d_mlp_gate.addr,
+            ws.d_mlp_gate.addr(),
+            ws.d_mlp_up.addr(),
+            ws.d_mlp_gate.addr(),
             m,
             inter,
             None,
@@ -199,12 +199,12 @@ fn run_mla_qkv_rope<S: ComputeSink + ?Sized>(
     ctx.norm(sink, (ws.d_residual, lw.in_norm, ws.d_norm), (m_i32, h))?;
     if m <= 8 && lw.qkv_a_fused {
         let args = xedeek_l0::W4a16LinearSplitArgs {
-            x: ws.d_norm.addr,
-            qweight: lw.q_a_proj.w.addr,
-            scales: lw.q_a_proj.s.addr,
-            y0: ws.d_q_a.addr,
+            x: ws.d_norm.addr(),
+            qweight: lw.q_a_proj.w.addr(),
+            scales: lw.q_a_proj.s.addr(),
+            y0: ws.d_q_a.addr(),
             n0: q_l,
-            y1: ws.d_kv_a.addr,
+            y1: ws.d_kv_a.addr(),
             n1: (MLA_KV_LORA_RANK + MLA_ROPE_DIM) as i32,
             y2: 0,
             n2: 0,
@@ -219,14 +219,14 @@ fn run_mla_qkv_rope<S: ComputeSink + ?Sized>(
     ctx.norm(sink, (ws.d_q_a, lw.q_a_norm, ws.d_q_a_norm), (m_i32, q_l))?;
     ctx.lin(sink, &lw.q_b_proj, (ws.d_q_a_norm, ws.d_q_b), false, m_i32)?;
     let params = MlaRopeKvWriteParams {
-        kv_a: ws.d_kv_a.addr,
-        kv_a_norm_w: lw.kv_a_norm.addr,
-        q_b: ws.d_q_b.addr,
+        kv_a: ws.d_kv_a.addr(),
+        kv_a_norm_w: lw.kv_a_norm.addr(),
+        q_b: ws.d_q_b.addr(),
         rope_cos: ctx.rope_addrs.0,
         rope_sin: ctx.rope_addrs.1,
-        c_kv_i8: lw.kv.kv_c_i8.addr,
-        c_kv_sc: lw.kv.kv_c_sc.addr,
-        k_pe_f16: lw.kv.kv_k_pe.addr,
+        c_kv_i8: lw.kv.kv_c_i8.addr(),
+        c_kv_sc: lw.kv.kv_c_sc.addr(),
+        k_pe_f16: lw.kv.kv_k_pe.addr(),
         pos_start: pos_start as i32,
         n_heads: nh,
         d_nope: dn,
@@ -258,7 +258,8 @@ fn run_mla_unabsorbed_prefill<S: ComputeSink + ?Sized>(
         .min(part_o_b.saturating_sub(2 * ml_b) / (MLA_KV_LORA_RANK * 2))
         .min(ctx.prefill_chunk_m)
         .max(1);
-    let state_m = ws.d_part_o.addr + (slab_kv * MLA_KV_LORA_RANK * 2).next_multiple_of(256) as u64;
+    let state_m =
+        ws.d_part_o.addr() + (slab_kv * MLA_KV_LORA_RANK * 2).next_multiple_of(256) as u64;
     let state_l = state_m + ml_b as u64;
     let softmax_scale = ctx.cfg.mla_softmax_scale();
 
@@ -267,9 +268,9 @@ fn run_mla_unabsorbed_prefill<S: ComputeSink + ?Sized>(
         let slab_len = (kv_total - kv_start).min(slab_kv);
         MlaKernels::new(ctx.catalog).dequant_c_kv(
             sink,
-            lw.kv.kv_c_i8.addr,
-            lw.kv.kv_c_sc.addr,
-            ws.d_part_o.addr,
+            lw.kv.kv_c_i8.addr(),
+            lw.kv.kv_c_sc.addr(),
+            ws.d_part_o.addr(),
             kv_start as i32,
             slab_len as i32,
             None,
@@ -283,13 +284,13 @@ fn run_mla_unabsorbed_prefill<S: ComputeSink + ?Sized>(
             slab_len as i32,
         )?;
         let params = MlaFlashPrefillParams {
-            q_b: ws.d_q_b.addr,
-            kv_b: ws.d_q_abs.addr,
-            k_pe_f16: lw.kv.kv_k_pe.addr,
-            state_o: ws.d_o_latent.addr,
+            q_b: ws.d_q_b.addr(),
+            kv_b: ws.d_q_abs.addr(),
+            k_pe_f16: lw.kv.kv_k_pe.addr(),
+            state_o: ws.d_o_latent.addr(),
             state_m,
             state_l,
-            out: ws.d_o_h.addr,
+            out: ws.d_o_h.addr(),
             m: m as i32,
             pos_start: pos_start as i32,
             n_heads: nh,
@@ -323,10 +324,10 @@ fn run_mla_absorbed_attn<S: ComputeSink + ?Sized>(
     let mla = MlaKernels::new(ctx.catalog);
     mla.absorb_q(
         sink,
-        ws.d_q_b.addr,
-        lw.w_uk_t_q8.addr,
-        lw.w_uk_t_sc.addr,
-        ws.d_q_abs.addr,
+        ws.d_q_b.addr(),
+        lw.w_uk_t_q8.addr(),
+        lw.w_uk_t_sc.addr(),
+        ws.d_q_abs.addr(),
         m_i32,
         nh,
         dn,
@@ -335,15 +336,15 @@ fn run_mla_absorbed_attn<S: ComputeSink + ?Sized>(
     )?;
     if m <= 8 {
         let p = MlaAbsorbedDecodeParams {
-            q_abs: ws.d_q_abs.addr,
-            q_b: ws.d_q_b.addr,
-            c_kv_i8: kv.kv_c_i8.addr,
-            c_kv_sc: kv.kv_c_sc.addr,
-            k_pe_f16: kv.kv_k_pe.addr,
-            o_latent: ws.d_o_latent.addr,
-            part_o: ws.d_part_o.addr,
-            part_m: ws.d_part_m.addr,
-            part_l: ws.d_part_l.addr,
+            q_abs: ws.d_q_abs.addr(),
+            q_b: ws.d_q_b.addr(),
+            c_kv_i8: kv.kv_c_i8.addr(),
+            c_kv_sc: kv.kv_c_sc.addr(),
+            k_pe_f16: kv.kv_k_pe.addr(),
+            o_latent: ws.d_o_latent.addr(),
+            part_o: ws.d_part_o.addr(),
+            part_m: ws.d_part_m.addr(),
+            part_l: ws.d_part_l.addr(),
             n_heads: nh,
             pos_start: pos_start as i32,
             num_splits: MlaKernels::choose_num_splits(pos_start + m, m),
@@ -354,12 +355,12 @@ fn run_mla_absorbed_attn<S: ComputeSink + ?Sized>(
         mla.absorbed_decode(sink, &p, m_i32, None, &[])?;
     } else {
         let p = MlaFlashPrefillParams {
-            q_abs: ws.d_q_abs.addr,
-            q_b: ws.d_q_b.addr,
-            c_kv_i8: kv.kv_c_i8.addr,
-            c_kv_sc: kv.kv_c_sc.addr,
-            k_pe_f16: kv.kv_k_pe.addr,
-            out: ws.d_o_latent.addr,
+            q_abs: ws.d_q_abs.addr(),
+            q_b: ws.d_q_b.addr(),
+            c_kv_i8: kv.kv_c_i8.addr(),
+            c_kv_sc: kv.kv_c_sc.addr(),
+            k_pe_f16: kv.kv_k_pe.addr(),
+            out: ws.d_o_latent.addr(),
             m: m_i32,
             pos_start: pos_start as i32,
             n_heads: nh,
@@ -371,10 +372,10 @@ fn run_mla_absorbed_attn<S: ComputeSink + ?Sized>(
     }
     Ok(mla.expand_v(
         sink,
-        ws.d_o_latent.addr,
-        lw.kv_b_proj.w.addr,
-        lw.kv_b_proj.s.addr,
-        ws.d_o_h.addr,
+        ws.d_o_latent.addr(),
+        lw.kv_b_proj.w.addr(),
+        lw.kv_b_proj.s.addr(),
+        ws.d_o_h.addr(),
         m_i32,
         nh,
         dn,
@@ -402,12 +403,12 @@ fn run_mla_ffn<B: MlaLayerBackend>(
     };
     let sc = mla_moe_scratch(ctx.ws);
     let router_args = MlaRouterNoAuxTcParams {
-        x: ctx.ws.d_norm.addr,
-        gate_w: moe.router_w.addr,
+        x: ctx.ws.d_norm.addr(),
+        gate_w: moe.router_w.addr(),
         e_bias: moe.router_e_bias.opt_addr().unwrap_or(0),
-        out_ids: sc.d_router_ids.addr,
-        out_wts: sc.d_router_wts.addr,
-        out_keff: sc.d_router_keff.addr,
+        out_ids: sc.d_router_ids.addr(),
+        out_wts: sc.d_router_wts.addr(),
+        out_keff: sc.d_router_keff.addr(),
         m: m_i32,
         hidden: ctx.cfg.hidden_size as i32,
         num_experts: ctx.cfg.num_experts as i32,
@@ -422,7 +423,7 @@ fn run_mla_ffn<B: MlaLayerBackend>(
         let sink = backend.compute_sink()?;
         let mla = MlaKernels::new(ctx.catalog);
         if m == 1 {
-            mla.router_noaux_tc_m1(sink, &router_args, ctx.ws.d_proj_tmp.addr, None, &[])?;
+            mla.router_noaux_tc_m1(sink, &router_args, ctx.ws.d_proj_tmp.addr(), None, &[])?;
         } else {
             mla.router_noaux_tc(sink, &router_args, None, &[])?;
         }

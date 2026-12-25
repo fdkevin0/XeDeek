@@ -291,8 +291,8 @@ fn load_mla_qa_kva_pass(
     };
     let fused = qa.quant == WeightQuant::W4A16G128
         && kva.quant == WeightQuant::W4A16G128
-        && qa.w.addr + qa_wb as u64 == kva.w.addr
-        && qa.s.addr + qa_sb as u64 == kva.s.addr;
+        && qa.w.addr() + qa_wb as u64 == kva.w.addr()
+        && qa.s.addr() + qa_sb as u64 == kva.s.addr();
     Ok((qa, kva, fused))
 }
 

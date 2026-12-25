@@ -91,7 +91,7 @@ pub(crate) struct ConvSlices {
 impl ConvSlices {
     #[inline]
     pub(crate) const fn is_active(self) -> bool {
-        self.base.addr != 0 && self.proj.w.addr != 0
+        self.base.addr() != 0 && self.proj.w.addr() != 0
     }
 }
 
@@ -757,7 +757,7 @@ pub(crate) fn load_dflash2_state(
     let weights = upload_dflash2_weights(ctx, list, &source, manifest.fp8_block_size, &cfg, &keys)?;
     let (selector, host_selector_bytes) = load_dflash2_selector(
         ld,
-        ext.has_selector && weights.d_selector_h_proj.addr != 0,
+        ext.has_selector && weights.d_selector_h_proj.addr() != 0,
         keys.sel_a_key.as_deref(),
         keys.sel_b_key.as_deref(),
     )?;

@@ -97,6 +97,13 @@ fn w4_down_geom(
     Ok((num_kg, sk, sk_idx, if sk == 1 { 2 } else { 1 }, hidden / 16))
 }
 
+macro_rules! check_router_512_ptrs {
+    ($op:expr, $rw:expr, $p:expr $(, $e:expr)*) => {{
+        crate::ops_common::check_non_null_ptrs($op, &[$rw, $p.x, $p.logits_scratch, $p.out_ids, $p.out_wts $(, $e)*])?;
+        ensure_l0_arg!(($p.out_shared_hc_post != 0) == ($p.mlp_hc_post != 0), "{}: unpaired hc_post", $op);
+    }};
+}
+
 impl MoeKernels<'_> {
     /// Launch Stage 2 deterministic FP32 reduction (`pair_out_half` -> `y[m, hidden]`).
     pub fn moe_w4a16_down_reduce_stage2<S: ComputeSink + ?Sized>(
@@ -154,7 +161,7 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW3a16GateUpSwiglu { sk_idx, softcap },
             1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -182,7 +189,7 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16DownAccum { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -222,7 +229,7 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16DownAccumHcInject { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -257,7 +264,7 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16DownReduceStage2HcInject { vec64 },
             2d((local_w as u32, 1), (ceil_div(num_vec_tiles, local_w) as u32, p.m as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -285,7 +292,7 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16DownReduceStage2HcInjectSharedDn { sk_idx },
             1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -362,7 +369,7 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: key,
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -388,7 +395,7 @@ impl MoeKernels<'_> {
         );
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeBuildPrefillHotMetaDev, 1d(32, 1),
-            [pod: &p.to_le_bytes()],
+            [pod_struct: p],
             signal, wait
         )
     }
@@ -466,7 +473,7 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16G32AsymGateUpSwiglu { sk_idx, softcap },
             1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -508,7 +515,7 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16G32AsymDownAccum { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -553,7 +560,7 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16G32AsymGateUpSwigluGrouped { softcap },
             1d(16, (p.num_groups * wgs_per_group) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -592,7 +599,7 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16G32AsymDownGroupedStage1,
             1d(16, (p.num_groups * wgs_per_group) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -661,7 +668,7 @@ impl MoeKernels<'_> {
             self.0, sink,
             hot: HotKernel::MoeW4a16GateUpSwiglu { sk_idx: HotKernel::moe_gu_sk_idx(sk).unwrap_or(0), softcap },
             1d(wg_tiles * sk, ceil_div(total_tiles, wg_tiles)),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -729,7 +736,7 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: key,
             1d(16, p.num_groups * wgs_per_group),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -789,7 +796,7 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: key,
             1d(local_x, p.num_groups * wgs_per_group),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -913,7 +920,7 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeRouterStage1WithSharedGu { m_idx: (m - 1) as usize },
             1d(16, router_wgs + num_sh_tiles),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -935,6 +942,8 @@ impl MoeKernels<'_> {
     ) -> L0Result<()> {
         let num_c32 = hidden / 32;
         if let Some(sh) = shared_gu {
+            let sh_ptrs = [sh.shared_gu_qw, sh.shared_gu_sc, sh.shared_mid];
+            crate::ops_common::check_non_null_ptrs("moe_router_stage1_shared_gu", &sh_ptrs)?;
             let mut params = *sh;
             params.x = x;
             params.router_w = router_w;
@@ -952,7 +961,7 @@ impl MoeKernels<'_> {
                 return dispatch_kernel!(
                     self.0, sink, hot: HotKernel::MoeRouterStage1SharedGuGateM1,
                     1d(16, router_wgs + num_sh_tiles),
-                    [pod: &params.to_le_bytes()]
+                    [pod_struct: &params]
                 );
             }
             return self.moe_router_stage1_with_shared_gu(sink, &params, m);
@@ -983,6 +992,10 @@ impl MoeKernels<'_> {
             p.top_k,
             p.hidden,
         )?;
+        check_router_512_ptrs!("moe_router_512_topk", router_w, p);
+        let hp = p.slot_table_layer != 0;
+        let hp_ok = hp == (p.out_hot_slots != 0) && hp == (p.out_hot_wts != 0);
+        ensure_l0_arg!(hp_ok, "moe_router_512_topk: unpaired hot_pack");
         let do_shared = p.out_shared_hc_post != 0 && p.mlp_hc_post != 0;
         self.launch_router_512_stage1(
             sink,
@@ -1009,13 +1022,13 @@ impl MoeKernels<'_> {
             return dispatch_kernel!(
                 self.0, sink, hot: key,
                 1d(16, 1 + i32::from(do_shared)),
-                [pod: &params.to_le_bytes()]
+                [pod_struct: &params]
             );
         }
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeRouter512TopkStage2 { m_idx: (m - 1) as usize },
             1d(16, m + i32::from(do_shared)),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -1029,18 +1042,10 @@ impl MoeKernels<'_> {
         m: i32,
         shared_gu: Option<&MoeRouterStage1SharedGuParams>,
     ) -> L0Result<()> {
-        ensure_l0_arg!(
-            m >= 2,
-            "moe_router_512_topk_mb_with_batch_meta requires m >= 2 (got {m})"
-        );
-        check_router_512_dims(
-            "moe_router_512_topk_mb_with_batch_meta",
-            m,
-            4,
-            p.num_experts,
-            p.top_k,
-            p.hidden,
-        )?;
+        let op = "moe_router_512_topk_mb_with_batch_meta";
+        ensure_l0_arg!(m >= 2, "{op} requires m >= 2 (got {m})");
+        check_router_512_dims(op, m, 4, p.num_experts, p.top_k, p.hidden)?;
+        check_router_512_ptrs!(op, router_w, p, p.slot_table_layer, p.out_batch_meta);
         self.launch_router_512_stage1(
             sink,
             p.x,
@@ -1068,7 +1073,7 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: key,
             1d(if m == 2 { 32 } else { 64 }, 1 + i32::from(do_shared)),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -1088,6 +1093,7 @@ impl MoeKernels<'_> {
             p.top_k,
             p.hidden,
         )?;
+        check_router_512_ptrs!("moe_router_512_topk_prefill", router_w, p);
         let (n_m_tiles, n_e_wgs) = (ceil_div(p.m, 8), ceil_div(p.num_experts, 8));
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeRouter512TopkPrefillStage1,
@@ -1103,7 +1109,7 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeRouter512TopkPrefillStage2,
             1d(16, p.m + if do_shared { n_m_tiles } else { 0 }),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -1139,7 +1145,7 @@ impl MoeKernels<'_> {
             self.0, sink,
             hot: HotKernel::MoeW3a16DownAccum { sk_idx: HotKernel::moe_dn_sk_idx(sk).unwrap_or(0) },
             1d(wg_tiles * 8 * sk, ceil_div(num_n_tiles, wg_tiles)),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 }

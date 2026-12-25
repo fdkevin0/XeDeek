@@ -622,7 +622,7 @@ pub(crate) fn dispatch_paged_layers<B: PagedLayerBackend>(
     };
     for (l, lw) in layers.iter().enumerate() {
         if capture_aux {
-            backend.capture_aux(ctx.catalog, l, ctx.ws.d_residual.addr, m_i32)?;
+            backend.capture_aux(ctx.catalog, l, ctx.ws.d_residual.addr(), m_i32)?;
         }
         {
             let sink = backend.compute_sink()?;
@@ -631,7 +631,7 @@ pub(crate) fn dispatch_paged_layers<B: PagedLayerBackend>(
         dispatch_channel_mixer(ctx, backend, lw, m, (m_i32, hidden), pass)?;
     }
     if capture_aux {
-        backend.capture_aux(ctx.catalog, layers.len(), ctx.ws.d_residual.addr, m_i32)?;
+        backend.capture_aux(ctx.catalog, layers.len(), ctx.ws.d_residual.addr(), m_i32)?;
     }
     Ok(())
 }
@@ -721,7 +721,7 @@ fn dispatch_channel_mixer<B: PagedLayerBackend>(
                 sink,
                 ctx.ws.d_norm,
                 ctx.ws.d_mlp_mid,
-                (ctx.ws.d_mlp_up.addr != 0).then_some(ctx.ws.d_mlp_up),
+                (ctx.ws.d_mlp_up.addr() != 0).then_some(ctx.ws.d_mlp_up),
                 ctx.ws.d_residual,
                 ctx.ws.d_residual,
                 ctx.nvfp4_seq,
@@ -741,13 +741,13 @@ fn dispatch_channel_mixer<B: PagedLayerBackend>(
                 rmsnorm_residual(ctx, sink, lw.mlp_norm, m_i32)?;
                 let sc = ctx.moe_sc;
                 let router = Router512Dispatch {
-                    x: ctx.ws.d_norm.addr,
-                    router_w: router_w.addr,
+                    x: ctx.ws.d_norm.addr(),
+                    router_w: router_w.addr(),
                     router_bias: router_bias.opt_addr(),
-                    router_logits: ctx.ws.d_router_logits.addr,
-                    out_ids: sc.d_router_ids.addr,
-                    out_wts: sc.d_router_wts.addr,
-                    out_keff: Some(sc.d_router_keff.addr),
+                    router_logits: ctx.ws.d_router_logits.addr(),
+                    out_ids: sc.d_router_ids.addr(),
+                    out_wts: sc.d_router_wts.addr(),
+                    out_keff: Some(sc.d_router_keff.addr()),
                     m,
                     top_p: ctx.moe_top_p,
                     min_k: ctx.moe_min_k,

@@ -32,8 +32,8 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
     use_planar_qkv: bool,
 ) -> L0Result<(bool, bool)> {
     let (has_gate, has_idx) = (
-        qsa.gate_w.addr != 0 && cfg.attn_gate_type != AttnGateType::None,
-        qsa.idx_qk_w.addr != 0,
+        qsa.gate_w.addr() != 0 && cfg.attn_gate_type != AttnGateType::None,
+        qsa.idx_qk_w.addr() != 0,
     );
     let (q_dim, qkv_dim, idx_dim, h) = (
         cfg.q_dim() as i32,
@@ -42,7 +42,7 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
         cfg.hidden_size as i32,
     );
     let (planar, nvfp4, m_u) = (
-        (use_planar_qkv && ws.qkv_planar.addr != 0).then_some(ws.qkv_planar),
+        (use_planar_qkv && ws.qkv_planar.addr() != 0).then_some(ws.qkv_planar),
         qsa.qkv_quant == WeightQuant::Nvfp4G16,
         m as usize,
     );
@@ -52,9 +52,9 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
             cat,
             ws_arena,
             sink,
-            ws.norm.addr,
-            qsa.qkv_w.addr,
-            qsa.qkv_s.addr,
+            ws.norm.addr(),
+            qsa.qkv_w.addr(),
+            qsa.qkv_s.addr(),
             qsa.qkv_gs,
             ws.qkv,
             planar,
@@ -96,8 +96,8 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
                 .map_or((0, 0), |i| (i.device_addr(), idx_dim));
             let args = xedeek_l0::W4a16LinearSplitArgs {
                 x: x.device_addr(),
-                qweight: qsa.qkv_w.addr,
-                scales: qsa.qkv_s.addr,
+                qweight: qsa.qkv_w.addr(),
+                scales: qsa.qkv_s.addr(),
                 y0: y_qkv.device_addr(),
                 n0: qkv_dim,
                 y1,
@@ -161,6 +161,7 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
 pub(crate) fn dispatch_qknorm_prope_kvwrite<S: ComputeSink + ?Sized>(
     cat: &KernelCatalog,
     sink: &mut S,
+    w: &DeviceArena,
     cfg: &ModelConfig,
     (q_norm, k_norm): (DevSlice, DevSlice),
     (rope_cos, rope_sin): (u64, u64),
@@ -174,7 +175,16 @@ pub(crate) fn dispatch_qknorm_prope_kvwrite<S: ComputeSink + ?Sized>(
         cfg.num_key_value_heads as i32,
         cfg.rms_norm_eps,
     );
-    let (qn, kn, attn) = (q_norm.addr, k_norm.addr, AttnKernels::new(cat));
+    let chk = |s: DevSlice, n| {
+        s.is_null()
+            .then_some(0)
+            .map_or_else(|| s.checked_addr(w, n), Ok)
+    };
+    let (qn, kn, attn) = (
+        chk(q_norm, 1024)?,
+        chk(k_norm, 1024)?,
+        AttnKernels::new(cat),
+    );
     if let Some((idx_qk_f16, iqn, ikn, k_idx)) = idx {
         let p = QknormPropeKvwriteWithIdxParams {
             qkv,
@@ -189,9 +199,9 @@ pub(crate) fn dispatch_qknorm_prope_kvwrite<S: ComputeSink + ?Sized>(
             v_scales: kv.v_scales,
             page_table: kv.page_table,
             idx_qk_f16,
-            idx_q_norm: iqn.addr,
-            idx_k_norm: ikn.addr,
-            k_idx_cache: k_idx.addr,
+            idx_q_norm: chk(iqn, 128 * 4)?,
+            idx_k_norm: chk(ikn, 128 * 4)?,
+            k_idx_cache: k_idx.addr(),
             pos_start_imm: pos_start,
             n_heads,
             n_kv_heads,
@@ -247,15 +257,15 @@ pub(crate) fn dispatch_qsa_indexer<S: ComputeSink + ?Sized>(
     let (iqn, ikn, q_idx) = (
         qsa.idx_q_norm.opt_addr(),
         qsa.idx_k_norm.opt_addr(),
-        Some(ws.qsa_q_idx.addr),
+        Some(ws.qsa_q_idx.addr()),
     );
     let mut sp = QsaIndexerScoreTopkParams {
-        q_idx: ws.qsa_q_idx.addr,
-        k_idx: k_idx_cache.addr,
-        head_weights: qsa.idx_wt.addr,
-        scores_scratch: ws.qsa_scores.addr,
-        out_indices: ws.qsa_indices.addr,
-        out_count: ws.qsa_count.addr,
+        q_idx: ws.qsa_q_idx.addr(),
+        k_idx: k_idx_cache.addr(),
+        head_weights: qsa.idx_wt.addr(),
+        scores_scratch: ws.qsa_scores.addr(),
+        out_indices: ws.qsa_indices.addr(),
+        out_count: ws.qsa_count.addr(),
         compress: comp,
         budget,
         use_relu: 1,
@@ -275,7 +285,7 @@ pub(crate) fn dispatch_qsa_indexer<S: ComputeSink + ?Sized>(
         ..Default::default()
     };
     if batched {
-        prep.k_idx_causal_out = ws.qsa_k_idx_causal.addr;
+        prep.k_idx_causal_out = ws.qsa_k_idx_causal.addr();
         attn.qsa_indexer_prep_qk_batched(sink, &prep)?;
         (
             sp.k_idx_causal,
@@ -283,7 +293,7 @@ pub(crate) fn dispatch_qsa_indexer<S: ComputeSink + ?Sized>(
             sp.pos_start_imm,
             sp.score_stride,
             sp.out_stride,
-        ) = (ws.qsa_k_idx_causal.addr, m, pos, max_blocks, budget);
+        ) = (ws.qsa_k_idx_causal.addr(), m, pos, max_blocks, budget);
         attn.qsa_indexer_score_topk_batched(sink, &sp, 0)
     } else {
         attn.qsa_indexer_prep_qk(sink, &prep)?;

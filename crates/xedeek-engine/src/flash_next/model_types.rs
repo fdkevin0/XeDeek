@@ -101,9 +101,9 @@ impl HcLayerWeights {
     #[must_use]
     pub(crate) const fn post_addr(&self, ws_hc_post: DevSlice) -> u64 {
         if self.dhc.active {
-            ws_hc_post.addr
+            ws_hc_post.addr()
         } else {
-            self.hc_post.addr
+            self.hc_post.addr()
         }
     }
 
@@ -282,7 +282,7 @@ impl LayerDeviceWeights {
     #[inline]
     #[must_use]
     pub(crate) fn shared_expert(&self) -> Option<&SharedExpertWeights> {
-        self.shared_expert.as_ref().filter(|sh| sh.gu_w.addr != 0)
+        self.shared_expert.as_ref().filter(|sh| sh.gu_w.addr() != 0)
     }
 }
 
@@ -889,7 +889,7 @@ impl LoadedModel {
     #[must_use]
     pub(crate) fn rope_addrs(&self) -> (u64, u64) {
         self.active_multimodal.as_ref().map_or(
-            (self.ws.rope_cos.addr, self.ws.rope_sin.addr),
+            (self.ws.rope_cos.addr(), self.ws.rope_sin.addr()),
             crate::flash_next::multimodal::ActiveMultimodalState::rope_addrs,
         )
     }
@@ -983,7 +983,7 @@ impl LoadedModel {
             .ok_or_else(|| EngineError::Runtime("GDN ping-pong buffer unallocated".into()))?;
         let off = (gdn_idx * self.gdn_rec_layer_bytes) as u64;
         let (primary_addr, alt_addr) = (
-            self.slots[0].gdn_rec_all.addr + off,
+            self.slots[0].gdn_rec_all.addr() + off,
             alt.device_addr() + off,
         );
         Ok(if self.gdn_rec_swapped {
@@ -1025,7 +1025,7 @@ impl LoadedModel {
                 return alt.device_addr() + off;
             }
         }
-        self.slots[slot].gdn_rec_all.addr + off
+        self.slots[slot].gdn_rec_all.addr() + off
     }
 
     pub(crate) fn ensure_slot_host_kv_capacity(
@@ -1078,10 +1078,7 @@ mod tests {
     use super::*;
 
     fn fake_slice(addr: u64) -> DevSlice {
-        DevSlice {
-            addr,
-            ..DevSlice::null()
-        }
+        DevSlice::from_raw_test_addr(addr)
     }
 
     #[test]
@@ -1105,7 +1102,7 @@ mod tests {
         assert_eq!(gdn.gdn_idx, 3);
         assert!(gdn.z.is_some());
         assert_eq!(gdn_layer.mixer.out_proj().quant, WeightQuant::Q8G128);
-        assert_eq!(gdn_layer.mixer.out_proj().w.addr, 0x1000);
+        assert_eq!(gdn_layer.mixer.out_proj().w.addr(), 0x1000);
 
         let qsa_out = LinearWeight {
             quant: WeightQuant::Nvfp4G16,
@@ -1122,10 +1119,10 @@ mod tests {
         assert!(qsa_layer.gdn().is_none());
         let qsa = qsa_layer.qsa().expect("QSA variant");
         assert_eq!(qsa.qsa_idx, 2);
-        assert_ne!(qsa.gate_w.addr, 0);
-        assert_ne!(qsa.idx_qk_w.addr, 0);
+        assert_ne!(qsa.gate_w.addr(), 0);
+        assert_ne!(qsa.idx_qk_w.addr(), 0);
         assert_eq!(qsa_layer.mixer.out_proj().quant, WeightQuant::Nvfp4G16);
-        assert_eq!(qsa_layer.mixer.out_proj().w.addr, 0x3000);
+        assert_eq!(qsa_layer.mixer.out_proj().w.addr(), 0x3000);
 
         assert!(
             std::mem::size_of::<TokenMixerDeviceWeights>()
@@ -1169,8 +1166,8 @@ mod tests {
             ..SharedExpertWeights::default()
         });
         let sh = layer.shared_expert().expect("populated shared expert");
-        assert_ne!(sh.gu_w.addr, 0);
-        assert_ne!(sh.gate_w.addr, 0);
+        assert_ne!(sh.gu_w.addr(), 0);
+        assert_ne!(sh.gate_w.addr(), 0);
 
         layer.hot_experts = HotExpertSlices {
             gu_qw: fake_slice(0x10),

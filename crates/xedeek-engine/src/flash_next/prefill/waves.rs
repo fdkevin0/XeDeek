@@ -44,13 +44,13 @@ fn partition_and_list_cold(
     let num_e = model.config.num_experts as usize;
     let exp_b = model.expert_lens.total_bytes();
     let stride = exp_b
-        + usize::from(model.ws.pcie_gu_gs.addr != 0) * 8
-        + usize::from(model.ws.pcie_dn_gs.addr != 0) * 4;
+        + usize::from(model.ws.pcie_gu_gs.addr() != 0) * 8
+        + usize::from(model.ws.pcie_dn_gs.addr() != 0) * 4;
     let sc = &mut model.moe_scratch;
     sc.gpu_cold_mask[..num_e].fill(0);
     sc.gpu_cold_list.clear();
 
-    let can_stream = model.ws.pcie_gu_qw.addr != 0
+    let can_stream = model.ws.pcie_gu_qw.addr() != 0
         && model.pcie_miss_cap >= 2
         && exp_b > 0
         && model.staging.h_pcie_stage.len() >= model.pcie_miss_cap * stride;
@@ -264,9 +264,9 @@ fn run_gpu_cold_waves(
     let eb = [
         pb[0],
         pb[1],
-        usize::from(ws.pcie_gu_gs.addr != 0) * 8,
+        usize::from(ws.pcie_gu_gs.addr() != 0) * 8,
         pb[2],
-        usize::from(ws.pcie_dn_gs.addr != 0) * 4,
+        usize::from(ws.pcie_dn_gs.addr() != 0) * 4,
         pb[3],
     ];
     let dsts = [
@@ -278,12 +278,12 @@ fn run_gpu_cold_waves(
         ws.pcie_dn_sc,
     ];
     let weights = HotExpertAddrs {
-        gu_qw: dsts[0].addr,
-        gu_sc: dsts[1].addr,
-        gu_gs: dsts[2].addr,
-        dn_qw: dsts[3].addr,
-        dn_sc: dsts[5].addr,
-        dn_gs: dsts[4].addr,
+        gu_qw: dsts[0].addr(),
+        gu_sc: dsts[1].addr(),
+        gu_gs: dsts[2].addr(),
+        dn_qw: dsts[3].addr(),
+        dn_sc: dsts[5].addr(),
+        dn_gs: dsts[4].addr(),
     };
     if let Some(ref hb) = hot_buf {
         let cl = rt.compute()?;
@@ -352,14 +352,10 @@ fn run_gpu_cold_waves(
             let dep: &[&Event] = if need_dep { &[&ev_dma[pbk]] } else { NO_WAIT };
             if wg == 0 {
                 if !prior_w {
-                    let sl = arena.slab_mut(y_dst.alloc.slab_idx)?;
-                    cl.fill_zero_at(
-                        sl,
-                        y_dst.alloc.offset + y_dst.inner_off,
-                        sub_m * h * 2,
-                        None,
-                        dep,
-                    )?;
+                    if !dep.is_empty() {
+                        cl.barrier(None, dep)?;
+                    }
+                    y_dst.fill_zero(arena, cl, sub_m * h * 2)?;
                 } else if !dep.is_empty() {
                     cl.barrier(None, dep)?;
                 }
@@ -373,16 +369,16 @@ fn run_gpu_cold_waves(
                     }
                     Err(s) => {
                         s.copy_h2d(arena, cl, hm, 0, len, sig, dep)?;
-                        s.addr
+                        s.addr()
                     }
                 };
                 meta_used[mbk] = true;
                 let io = GroupedMoeIo {
-                    x: x_src.addr,
-                    mid: ws.moe_mid.addr,
-                    pair_out: geom.io[1].addr,
-                    y: y_dst.addr,
-                    residual_add: prior_w.then_some(y_dst.addr),
+                    x: x_src.addr(),
+                    mid: ws.moe_mid.addr(),
+                    pair_out: geom.io[1].addr(),
+                    y: y_dst.addr(),
+                    residual_add: prior_w.then_some(y_dst.addr()),
                 };
                 let dispatch = make_grouped_moe_dispatch(
                     cfg,
@@ -435,10 +431,10 @@ fn build_lbl_wave_geom(
         }
     }
     let (io_b, base) = (align256(win_m * h * 2), model.ws.moe_pair_out);
-    let in_xhc = model.ws.x_hc.alloc.size >= SIZEOF_LBL_MOE_WAVE_META;
+    let in_xhc = model.ws.x_hc.alloc_bytes() >= SIZEOF_LBL_MOE_WAVE_META;
     let off_p = 2 * io_b + usize::from(!in_xhc) * align256(SIZEOF_LBL_MOE_WAVE_META);
     let mut mwp = (cap * tk)
-        .min((base.alloc.size - off_p) / (h * 2))
+        .min((base.alloc_bytes() - off_p) / (h * 2))
         .min(LBL_META_MAX_GROUPS * PREFILL_META_GROUP_STRIDE);
     if mwp >= 16 {
         mwp &= !7;

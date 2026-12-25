@@ -4,13 +4,14 @@
 //! to `zeEventHostSynchronize` eliminates OS futex wakeup jitter on microsecond-scale
 //! GPU kernels.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use crate::context::L0Context;
+use crate::context::{L0Context, ListSync};
 use crate::error::{ze_check, L0Error, L0Result};
 use crate::ffi::{
     ze_event_desc_t, ze_event_handle_t, ze_event_pool_desc_t, ze_event_pool_handle_t,
@@ -151,6 +152,7 @@ impl EventPool {
         Ok(Event {
             pool: Arc::clone(&self.inner),
             handle,
+            bound_sync: RefCell::new(None),
         })
     }
 }
@@ -159,6 +161,7 @@ impl EventPool {
 pub struct Event {
     pool: Arc<EventPoolInner>,
     handle: ze_event_handle_t,
+    bound_sync: RefCell<Option<(Weak<ListSync>, u64)>>,
 }
 
 // SAFETY: Level Zero event handles are opaque driver objects safe to send across threads.
@@ -174,12 +177,26 @@ impl fmt::Debug for Event {
 }
 
 impl Event {
+    pub(crate) fn bind_list_sync(&self, sync: &Arc<ListSync>, seq: u64) {
+        *self.bound_sync.borrow_mut() = Some((Arc::downgrade(sync), seq));
+    }
+    fn notify_signaled(&self) {
+        if let Some((w, seq)) = self.bound_sync.borrow_mut().take() {
+            if let Some(s) = w.upgrade() {
+                s.mark_completed_up_to(seq);
+            }
+        }
+    }
+
     /// Non-blocking status check (`true` if signaled, `false` if still in flight).
     pub fn is_complete(&self) -> L0Result<bool> {
         // SAFETY: `self.handle` is a live event handle kept alive by `self.pool`.
         let rc = unsafe { (self.pool.ctx.inner.lib.ze_event_query_status)(self.handle) };
         match rc {
-            ZE_RESULT_SUCCESS => Ok(true),
+            ZE_RESULT_SUCCESS => {
+                self.notify_signaled();
+                Ok(true)
+            }
             ZE_RESULT_NOT_READY => Ok(false),
             other => Err(L0Error::ZeCall {
                 api: "zeEventQueryStatus",
@@ -190,6 +207,7 @@ impl Event {
 
     /// Reset this event to the unsignaled state for reuse.
     pub fn reset(&self) -> L0Result<()> {
+        *self.bound_sync.borrow_mut() = None;
         // SAFETY: `self.handle` is a live event handle kept alive by `self.pool`.
         let rc = unsafe { (self.pool.ctx.inner.lib.ze_event_host_reset)(self.handle) };
         ze_check("zeEventHostReset", rc)
@@ -238,7 +256,9 @@ impl Event {
         // SAFETY: `self.handle` is a live event handle kept alive by `self.pool`.
         let rc =
             unsafe { (self.pool.ctx.inner.lib.ze_event_host_synchronize)(self.handle, u64::MAX) };
-        ze_check("zeEventHostSynchronize", rc)
+        ze_check("zeEventHostSynchronize", rc)?;
+        self.notify_signaled();
+        Ok(())
     }
 
     /// Query hardware global kernel execution timestamps `(kernel_start_tick, kernel_end_tick)`

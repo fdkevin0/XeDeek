@@ -541,7 +541,7 @@ fn compute_step_and_vram_metrics(
         cfg,
         KvQuantMode::Q8_0,
         weight_vram_bytes,
-        (slots[0].gdn_conv_all.alloc.size + slots[0].gdn_rec_all.alloc.size) as u64,
+        (slots[0].gdn_conv_all.alloc_bytes() + slots[0].gdn_rec_all.alloc_bytes()) as u64,
         qsa_vram_cap_tokens,
         &plan.layer_hot_caps,
         exp_bytes,
