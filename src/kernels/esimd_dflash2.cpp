@@ -906,53 +906,47 @@ ESIMD_INLINE esimd::simd<float, 64> finish_conv_chunk64(const sycl::half* x_in,
 }
 
 template <int kThreadsPerRow, int kMaxChunks, bool HAS_CONV>
-sycl::event launch_dflash2_fused_conv_finish_rmsnorm_fast(sycl::queue& q, const sycl::half* x_in,
-                                                          const sycl::half* base_kernel_finish,
-                                                          const sycl::half* delta_kernels,
-                                                          float* residual_f32, const float* norm_w,
-                                                          sycl::half* out_norm_f16, int block_size,
-                                                          int hidden, float eps,
-                                                          int norm_row_offset, int eff_norm_rows) {
+sycl::event launch_dflash2_fused_conv_finish_rmsnorm_fast(
+    sycl::queue& q, ::xedeek::Dflash2FusedConvFinishRmsnormParams p) {
   static_assert(kMaxChunks == 1 || kMaxChunks == 2);
   constexpr uint32_t kSlmBytes = kThreadsPerRow * sizeof(float);
-  const int chunks64 = hidden / 64;
-  const int num_groups = hidden / kDFlash2ConvGroupSize;
-  const float inv_hidden = 1.0f / static_cast<float>(hidden);
 
   return q.parallel_for(
-      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(block_size), kThreadsPerRow),
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(p.block_size), kThreadsPerRow),
                         sycl::range<2>(1, kThreadsPerRow)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int t = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(1));
-        const size_t h_sz = static_cast<size_t>(hidden);
-        const size_t ng_sz = static_cast<size_t>(num_groups);
-        const bool do_norm = (t >= norm_row_offset) && (t < norm_row_offset + eff_norm_rows);
+        const size_t h_sz = static_cast<size_t>(p.hidden);
+        const size_t ng_sz = static_cast<size_t>(p.num_groups);
+        const bool do_norm = (t >= p.norm_row_offset) && (t < p.norm_row_offset + p.norm_rows);
 
         constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached32;
-        const bool has0 = (lid < chunks64);
-        const bool has1 = (kMaxChunks == 2) && (lid + kThreadsPerRow < chunks64);
+        const auto* x_p = static_cast<const sycl::half*>(p.x_in);
+        const auto* base_p = static_cast<const sycl::half*>(p.base_kernel_finish);
+        const auto* delta_p = static_cast<const sycl::half*>(p.delta_kernels);
+        const bool has0 = (lid < p.chunks64);
+        const bool has1 = (kMaxChunks == 2) && (lid + kThreadsPerRow < p.chunks64);
         esimd::simd<float, 64> rf0 = 0.0f, wf0 = 0.0f, rf1 = 0.0f, wf1 = 0.0f;
         if (has0) {
-          rf0 = finish_conv_chunk64<HAS_CONV>(x_in, base_kernel_finish, delta_kernels, residual_f32,
-                                              t, lid, h_sz, ng_sz);
-          if (do_norm) wf0 = esimd::block_load<float, 64>(norm_w + lid * 64, kLoadProps);
+          rf0 = finish_conv_chunk64<HAS_CONV>(x_p, base_p, delta_p, p.residual_f32, t, lid, h_sz,
+                                              ng_sz);
+          if (do_norm) wf0 = esimd::block_load<float, 64>(p.norm_w + lid * 64, kLoadProps);
         }
         if constexpr (kMaxChunks == 2) {
           if (has1) {
             const int c1 = lid + kThreadsPerRow;
-            rf1 = finish_conv_chunk64<HAS_CONV>(x_in, base_kernel_finish, delta_kernels,
-                                                residual_f32, t, c1, h_sz, ng_sz);
-            if (do_norm) wf1 = esimd::block_load<float, 64>(norm_w + c1 * 64, kLoadProps);
+            rf1 = finish_conv_chunk64<HAS_CONV>(x_p, base_p, delta_p, p.residual_f32, t, c1, h_sz,
+                                                ng_sz);
+            if (do_norm) wf1 = esimd::block_load<float, 64>(p.norm_w + c1 * 64, kLoadProps);
           }
         }
         if (!do_norm) return;
-        const float ih = inv_hidden;
-        const float ep = eps;
-        sycl::half* o_row = out_norm_f16 + static_cast<size_t>(t - norm_row_offset) * h_sz;
+        sycl::half* o_row = static_cast<sycl::half*>(p.out_norm_f16) +
+                            static_cast<size_t>(t - p.norm_row_offset) * h_sz;
         dflash2_rmsnorm_slm_store<kThreadsPerRow, kMaxChunks>(rf0, wf0, rf1, wf1, has0, has1, lid,
-                                                              ih, ep, o_row);
+                                                              p.inv_hidden, p.eps, o_row);
       });
 }
 
@@ -1004,41 +998,35 @@ sycl::event launch_dflash2_topk_candidates(sycl::queue& q, const float* logits, 
                         });
 }
 
-sycl::event launch_dflash2_kv_append(sycl::queue& q, const sycl::half* kv_in, const float* k_norm,
-                                     const float* rope_lo, const float* rope_hi, sycl::half* k_ctx,
-                                     sycl::half* v_ctx, int m, int pos_start, int n_kv_heads,
-                                     int kv_ring_cap, float rms_eps) {
-  const int kv_dim = n_kv_heads * kHeadDim;
-  const int ring_mask =
-      (kv_ring_cap > 0 && (kv_ring_cap & (kv_ring_cap - 1)) == 0) ? (kv_ring_cap - 1) : 0;
-
+sycl::event launch_dflash2_kv_append(sycl::queue& q, ::xedeek::Dflash2KvAppendParams p) {
   return q.parallel_for(
-      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m), static_cast<size_t>(n_kv_heads)),
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(p.m), static_cast<size_t>(p.n_kv_heads)),
                         sycl::range<2>(1, 1)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         const int row = static_cast<int>(item.get_group(0));
         const int kvh = static_cast<int>(item.get_group(1));
-        const int logical_pos = pos_start + row;
-        const int phys_pos = ring_wrap_pos(logical_pos, ring_mask, kv_ring_cap);
-        const size_t in_base = static_cast<size_t>(row) * (2u * kv_dim);
+        const int logical_pos = p.pos_start + row;
+        const int phys_pos = ring_wrap_pos(logical_pos, p.ring_mask, p.kv_ring_cap);
+        const size_t in_base = static_cast<size_t>(row) * (2u * p.kv_dim);
         const size_t head_off = static_cast<size_t>(kvh) * kHeadDim;
-        const size_t dst_off = (static_cast<size_t>(phys_pos) * n_kv_heads + kvh) * kHeadDim;
+        const size_t dst_off = (static_cast<size_t>(phys_pos) * p.n_kv_heads + kvh) * kHeadDim;
+        const auto* kv_p = static_cast<const sycl::half*>(p.kv_in);
 
         esimd::simd<float, kHalfDim> k0, k1;
-        load_head128_f32(kv_in + in_base + head_off, k0, k1);
-        apply_optional_rmsnorm_rope_factored(k0, k1, k_norm, rope_lo, rope_hi, logical_pos,
-                                             rms_eps);
-        store_head128_f16(k_ctx + dst_off, k0, k1);
+        load_head128_f32(kv_p + in_base + head_off, k0, k1);
+        apply_optional_rmsnorm_rope_factored(k0, k1, p.k_norm, p.rope_lo, p.rope_hi, logical_pos,
+                                             p.rms_eps);
+        store_head128_f16(static_cast<sycl::half*>(p.k_ctx) + dst_off, k0, k1);
 
         constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached64;
         constexpr auto kStoreProps = xedeek::esimd_lsc::kStoreStream64;
-        const sycl::half* v_src = kv_in + in_base + kv_dim + head_off;
+        const sycl::half* v_src = kv_p + in_base + p.kv_dim + head_off;
+        auto* v_dst = static_cast<sycl::half*>(p.v_ctx) + dst_off;
         esimd::block_store<sycl::half, kHalfDim>(
-            v_ctx + dst_off, esimd::block_load<sycl::half, kHalfDim>(v_src, kLoadProps),
+            v_dst, esimd::block_load<sycl::half, kHalfDim>(v_src, kLoadProps), kStoreProps);
+        esimd::block_store<sycl::half, kHalfDim>(
+            v_dst + kHalfDim, esimd::block_load<sycl::half, kHalfDim>(v_src + kHalfDim, kLoadProps),
             kStoreProps);
-        esimd::block_store<sycl::half, kHalfDim>(
-            v_ctx + dst_off + kHalfDim,
-            esimd::block_load<sycl::half, kHalfDim>(v_src + kHalfDim, kLoadProps), kStoreProps);
       });
 }
 

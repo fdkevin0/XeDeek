@@ -72,9 +72,7 @@ pub(crate) use ops_common::dispatch_kernel;
 pub use catalog::hot_kernels;
 pub use pack::{unit, zebin, zebin_pack};
 
-pub use attn_ops::{
-    AttnGateType, AttnKernels, GqaDecode256Args, GqaXmxPrefill128Args, PagedKvBufs,
-};
+pub use attn_ops::{AttnGateType, AttnKernels, PagedKvBufs};
 pub use catalog::{mock, AsL0Context, ComputeSink, KernelCatalog};
 pub use cmdlist::{
     measure_d2d_copy_bandwidth_gb_s, D2dBandwidthReport, ImmediateList, KernelTimestampRecord,
@@ -82,8 +80,8 @@ pub use cmdlist::{
 };
 pub use context::{DeviceInfo, L0Context, QueueOrdinals};
 pub use dflash2_ops::{
-    Dflash2FusedConvFinishRmsnormArgs, Dflash2FusedConvProjPrepArgs, Dflash2Kernels,
-    Dflash2KvAppendArgs, Dflash2SelectorGatesArgs, Dflash2TopkCandidatesArgs,
+    Dflash2FusedConvProjPrepArgs, Dflash2Kernels, Dflash2SelectorGatesArgs,
+    Dflash2TopkCandidatesArgs,
 };
 pub use doctor_probe::{
     evaluate_f16_differential, evaluate_f32_differential, f16_bits_to_f32, f32_to_f16_bits,
@@ -102,7 +100,7 @@ pub use gdn_ops::{GdnConv1dArgs, GdnKernels};
 pub use gqa64_sink_ops::Gqa64SinkKernels;
 pub use hot_kernels::HotKernel;
 pub use loop_ops::{
-    InklingF16SoftcapArgmaxArgs, InklingOProjSconvResArgs, InklingSconvResBatchedArgs, LoopKernels,
+    InklingF16SoftcapArgmaxArgs, InklingSconvResBatchedArgs, LoopKernels,
     INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK, INKLING_HIDDEN, INKLING_SCONV_RING_SLOTS,
 };
 pub use memory::typed_buf;
@@ -111,36 +109,40 @@ pub use memory::{
     DEFAULT_ARENA_ALIGNMENT, DEFAULT_MAX_SLAB_BYTES, DEFAULT_USM_ALIGNMENT,
 };
 pub use misc_ops::{DhcFused2kArgs, DhcUpGatedMixArgs, DhcWeightFormat, MiscKernels};
-pub use mla_ops::{MlaKernels, MlaRouterArgs};
+pub use mla_ops::MlaKernels;
 pub use mock::{
     MockMemoryRange, RecordedLaunch, RecordingComputeSink, DEFAULT_MOCK_ALLOC_ALIGN,
     DEFAULT_MOCK_BASE_ADDR,
 };
 pub use module::{GroupCount, GroupSize, Kernel, KernelArg, LaunchArgs, Module};
-pub use moe_ops::{MoeDownReduceArgs, MoeKernels, SharedGuFusedArgs};
+pub use moe_ops::{MoeDownReduceArgs, MoeKernels};
 pub use mxfp4_ops::{GptOssRouterArgs, Mxfp4Kernels};
 pub use nemochonk_ops::{
-    DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdArgs, LayerNormF16Args,
-    NemoChonkGdpStepArgs, NemoChonkKernels, NemoChonkRouterArgs, WideResReadRmsNormArgs,
-    WideResWriteArgs,
+    DsaIndexerScoresArgs, DsaKvScatterArgs, LayerNormF16Args, NemoChonkKernels,
+    WideResReadRmsNormArgs, WideResWriteArgs,
 };
 pub use nvfp4_ops::Nvfp4Kernels;
 pub use ops_common::clamp_split_k_pow2;
 pub use pack::pod_abi::{
-    Dflash2FusedQkvBidirAttnParams, Dflash2FusedRmsnormConvPrepParams,
-    Dflash2RmsnormF32ToF16Params, Dhc4NormDownSiluParams, Eagle3DualRmsnormConcatParams,
-    FusedQknormRopeKvwriteParams, GdnAbConv1dSiluParams, GdnChunkedPrefillParams,
-    GdnRecurrentBatchedParams, GdnReplayLayerPtrs, GdnRestoreReplay36lParams, Gqa64SinkParams,
-    GqaFlashDecodeParams, GqaSparseDecode256Params, GqaUsmSparseDecode256Params,
+    Dflash2FusedConvFinishRmsnormParams, Dflash2FusedQkvBidirAttnParams,
+    Dflash2FusedRmsnormConvPrepParams, Dflash2KvAppendParams, Dflash2RmsnormF32ToF16Params,
+    Dhc4NormDownSiluParams, DsaMqa256FwdParams, Eagle3DualRmsnormConcatParams,
+    FusedGateUpSiluPrefillSlmParams, FusedQknormRopeKvwriteParams, GdnAbConv1dSiluParams,
+    GdnChunkedPrefillParams, GdnRecurrentBatchedParams, GdnReplayLayerPtrs,
+    GdnRestoreReplay36lParams, Gqa256Params, Gqa64SinkParams, GqaFlashDecodeParams,
+    GqaSparseDecode256Params, GqaUsmSparseDecode256Params, GqaXmxPrefill128Params,
     InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
-    InklingMoeRouterTopkParams, InklingQrgsKvW4a16Params, MlaAbsorbedDecodeParams,
-    MlaFlashPrefillParams, MlaRopeKvWriteParams, MoeBuildPrefillHotMetaParams,
-    MoeDownReduceHcInjectParams, MoeDownSconvResParams, MoeGroupedDownStage1Params,
-    MoeGroupedGateUpParams, MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512PrefillParams,
-    MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, MoeW4a16DownAccumHcInjectParams,
-    MoeW4a16DownMbHcInjectParams, QknormPropeKvwriteParams, QknormPropeKvwriteWithIdxParams,
-    QkvBiasRopeKvwrite64Params, QsaIndexerScoreTopkParams, QsaStepBuffer, RealPleGateConvAddParams,
-    SwaAttnDecodeParams, SwaAttnVerifyParams, DEVICE_HOT_BATCH_META_BYTES,
+    InklingMoeRouterTopkParams, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
+    MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
+    MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
+    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeM1DownAccumParams, MoeM1GateUpParams,
+    MoeRouter512PrefillParams, MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params,
+    MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams, MoeW4a16DownMbHcInjectParams,
+    NemoChonkGdpStepParams, NemoChonkRouterParams, Nvfp4DpasPrefillParams, Q8G128LinearParams,
+    Q8GateUpSiluParams, QknormPropeKvwriteParams, QknormPropeKvwriteWithIdxParams,
+    QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams, QsaStepBuffer,
+    RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams, W4a16DpasPrefillSlmParams,
+    W4a16G32AsymLinearParams, DEVICE_HOT_BATCH_META_BYTES,
 };
 pub use typed_buf::{
     ArenaAccess, ArenaId, DevBufMut, DevBufRef, SyntheticDeviceRegion, TypedArenaSlice,
@@ -151,7 +153,7 @@ pub use unit::{
 };
 pub use w4a16_g32_asym_ops::W4a16G32AsymKernels;
 pub use w4a16_ops::{
-    F16Epilogue, F16LinearArgs, PlanarSplit3, Q8GateUpSiluArgs, TypedQ8LinearArgs, TypedResidual,
+    F16Epilogue, F16LinearArgs, PlanarSplit3, TypedQ8LinearArgs, TypedResidual,
     TypedW4a16LinearArgs, W4a16HcInjectArgs, W4a16Kernels, W4a16LinearSplitArgs,
 };
 pub use zebin::{

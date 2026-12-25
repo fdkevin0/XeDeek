@@ -1167,3 +1167,358 @@ fields = [
   { name = "inv_hidden", ty = "f32", doc = "`1.0f / hidden`." },
   { name = "eps", ty = "f32", doc = "RMSNorm epsilon." },
 ]
+
+[[structs]]
+name = "Gqa256Params"
+doc = "104-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill."
+by_value = true
+fields = [
+  { name = "q_rot", ty = "const_ptr", doc = "Rotated FP16 queries `[m, n_heads * 256]`." },
+  { name = "attn_gate", ty = "const_ptr", doc = "Optional FP16 attention output gate (`0` if unused or split-S1)." },
+  { name = "k_pages", ty = "const_i8_ptr", doc = "INT8 paged K cache storage." },
+  { name = "k_scales", ty = "const_ptr", doc = "FP16 paged K per-head scales." },
+  { name = "v_pages", ty = "const_i8_ptr", doc = "INT8 paged V cache storage." },
+  { name = "v_scales", ty = "const_ptr", doc = "FP16 paged V per-head scales." },
+  { name = "page_table", ty = "const_i32_ptr", doc = "Logical-to-physical KV page table." },
+  { name = "pos_start_dev", ty = "const_i32_ptr", doc = "Optional device pointer holding `pos_start` (`0` uses `pos_start_imm`)." },
+  { name = "out", ty = "ptr", doc = "Output buffer (`attn_out` FP16 for decode/prefill, `split_scratch` FP32 for split-S1)." },
+  { name = "m", ty = "i32", doc = "Batch token count." },
+  { name = "pos_start_imm", ty = "i32", doc = "Immediate starting token position (`pos_start` for prefill)." },
+  { name = "n_heads", ty = "i32", doc = "Number of query attention heads." },
+  { name = "n_kv_heads", ty = "i32", doc = "Number of KV attention heads." },
+  { name = "gqa_ratio", ty = "i32", doc = "`n_heads / n_kv_heads`." },
+  { name = "q_dim", ty = "i32", doc = "`n_heads * 256`." },
+  { name = "q_wg_tiles", ty = "i32", doc = "Prefill query WG tiles `ceil(m / 32)` (`0` for decode)." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+]
+
+[[structs]]
+name = "GqaXmxPrefill128Params"
+doc = "88-byte by-value parameter block for head_dim=128 XMX causal GQA prefill (`Q8_0` or `Q4_0`)."
+by_value = true
+fields = [
+  { name = "q_rot", ty = "const_ptr", doc = "Rotated FP16 queries `[m, n_heads * 128]`." },
+  { name = "k_pages", ty = "const_i8_ptr", doc = "Quantized paged K cache storage." },
+  { name = "k_scales", ty = "const_ptr", doc = "FP16 paged K quantization scales." },
+  { name = "v_pages", ty = "const_i8_ptr", doc = "Quantized paged V cache storage." },
+  { name = "v_scales", ty = "const_ptr", doc = "FP16 paged V quantization scales." },
+  { name = "page_table", ty = "const_i32_ptr", doc = "Logical-to-physical KV page table." },
+  { name = "attn_out", ty = "ptr", doc = "Output FP16 attention tensor `[m, n_heads * 128]`." },
+  { name = "m", ty = "i32", doc = "Query token count." },
+  { name = "pos_start", ty = "i32", doc = "Starting token position." },
+  { name = "n_heads", ty = "i32", doc = "Number of query attention heads." },
+  { name = "n_kv_heads", ty = "i32", doc = "Number of KV attention heads." },
+  { name = "gqa_ratio", ty = "i32", doc = "`n_heads / n_kv_heads`." },
+  { name = "q_dim", ty = "i32", doc = "`n_heads * 128`." },
+  { name = "q_wg_tiles", ty = "i32", doc = "`ceil(m / 64)`." },
+  { name = "inv_sqrt_d", ty = "f32", doc = "`1.0f / sqrt(128.0f)`." },
+]
+
+[[structs]]
+name = "QsaIndexerPrepQkParams"
+doc = "88-byte by-value parameter block shared by single-row and batched QSA indexer Q/K prep kernels."
+by_value = true
+fields = [
+  { name = "qk_f16", ty = "const_ptr", doc = "Input FP16 packed indexer Q/K tensor `[m, 5 * 128]`." },
+  { name = "q_norm", ty = "const_f32_ptr", doc = "Optional FP32 Q RMSNorm weights `[128]`." },
+  { name = "k_norm", ty = "const_f32_ptr", doc = "Optional FP32 K RMSNorm weights `[128]`." },
+  { name = "q_idx_out", ty = "f32_ptr", doc = "Optional FP32 normalized indexer Q output `[m, 4, 128]`." },
+  { name = "k_idx_cache", ty = "f32_ptr", doc = "Optional FP32 compressed indexer K cache." },
+  { name = "k_idx_causal_out", ty = "f32_ptr", doc = "Optional batched FP32 causal partial-block K output (`0` for single-row)." },
+  { name = "pos_start_dev", ty = "const_i32_ptr", doc = "Optional device pointer holding `pos_start` (`0` uses `pos_start_imm`)." },
+  { name = "m", ty = "i32", doc = "Batch token count." },
+  { name = "pos_start_imm", ty = "i32", doc = "Immediate starting token position." },
+  { name = "row_stride", ty = "i32", doc = "FP16 row stride of `qk_f16` (`5 * 128`)." },
+  { name = "compress", ty = "i32", doc = "Indexer block compression factor." },
+  { name = "inv_compress", ty = "f32", doc = "`1.0f / compress`." },
+  { name = "inv_hd", ty = "f32", doc = "`1.0f / 128.0f`." },
+  { name = "eps", ty = "f32", doc = "RMSNorm epsilon." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+]
+
+[[structs]]
+name = "Dflash2KvAppendParams"
+doc = "80-byte by-value parameter block for `launch_dflash2_kv_append`."
+by_value = true
+fields = [
+  { name = "kv_in", ty = "const_ptr", doc = "Projected FP16 context K/V input buffer `[m, 2 * n_kv_heads * 128]`." },
+  { name = "k_norm", ty = "const_f32_ptr", doc = "Optional FP32 per-head K RMSNorm weight `[128]`." },
+  { name = "rope_lo", ty = "const_f32_ptr", doc = "Optional FP32 2D factored RoPE low-frequency table." },
+  { name = "rope_hi", ty = "const_f32_ptr", doc = "Optional FP32 2D factored RoPE high-frequency table." },
+  { name = "k_ctx", ty = "ptr", doc = "Destination circular FP16 K context cache." },
+  { name = "v_ctx", ty = "ptr", doc = "Destination circular FP16 V context cache." },
+  { name = "m", ty = "i32", doc = "Token count to append." },
+  { name = "pos_start", ty = "i32", doc = "Starting sequence position." },
+  { name = "n_kv_heads", ty = "i32", doc = "Number of KV heads." },
+  { name = "kv_dim", ty = "i32", doc = "`n_kv_heads * 128`." },
+  { name = "kv_ring_cap", ty = "i32", doc = "Circular KV ring capacity (`0` = linear)." },
+  { name = "ring_mask", ty = "i32", doc = "Power-of-two ring mask (`kv_ring_cap - 1` or `0`)." },
+  { name = "rms_eps", ty = "f32", doc = "RMSNorm epsilon." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+]
+
+[[structs]]
+name = "Dflash2FusedConvFinishRmsnormParams"
+doc = "80-byte by-value parameter block for `launch_dflash2_fused_conv_finish_rmsnorm_fast`."
+by_value = true
+fields = [
+  { name = "x_in", ty = "const_ptr", doc = "Sublayer FP16 output buffer `[block_size, hidden]`." },
+  { name = "base_kernel_finish", ty = "const_ptr", doc = "Optional finish-side base conv kernel weights (`0` if no conv)." },
+  { name = "delta_kernels", ty = "const_ptr", doc = "Optional delta conv kernels from prep stage (`0` if no conv)." },
+  { name = "residual_f32", ty = "f32_ptr", doc = "In-place FP32 residual buffer `[block_size, hidden]`." },
+  { name = "norm_w", ty = "const_f32_ptr", doc = "Next-layer FP32 RMSNorm weight vector `[hidden]`." },
+  { name = "out_norm_f16", ty = "ptr", doc = "Output FP16 normalized activations." },
+  { name = "block_size", ty = "i32", doc = "Block size (`1..=16`)." },
+  { name = "hidden", ty = "i32", doc = "Hidden width (`64..=8192`, `% 64 == 0`)." },
+  { name = "num_groups", ty = "i32", doc = "`hidden / 16`." },
+  { name = "chunks64", ty = "i32", doc = "`hidden / 64`." },
+  { name = "norm_row_offset", ty = "i32", doc = "First row offset to normalize." },
+  { name = "norm_rows", ty = "i32", doc = "Number of rows to normalize (`< 0` = `block_size - norm_row_offset`)." },
+  { name = "inv_hidden", ty = "f32", doc = "`1.0f / hidden`." },
+  { name = "eps", ty = "f32", doc = "RMSNorm epsilon." },
+]
+
+[[structs]]
+name = "MlaRouterNoAuxTcParams"
+doc = "88-byte by-value parameter block shared by `launch_mla_router_noaux_tc` and `launch_mla_router_select_m1`."
+by_value = true
+fields = [
+  { name = "x", ty = "const_ptr", doc = "Input FP16 normalized hidden states `[m, hidden]` (`0` for `select_m1`)." },
+  { name = "gate_w", ty = "const_ptr", doc = "FP16 router weights `[num_experts, hidden]` (`0` for `select_m1`)." },
+  { name = "logits", ty = "const_f32_ptr", doc = "Stage-1 FP32 logits (`0` for 1-stage `router_noaux_tc`)." },
+  { name = "e_bias", ty = "const_f32_ptr", doc = "Optional FP32 `e_score_correction_bias[num_experts]`." },
+  { name = "out_ids", ty = "i32_ptr", doc = "Output INT32 selected expert IDs `[m, top_k]`." },
+  { name = "out_wts", ty = "f32_ptr", doc = "Output FP32 scaled routing weights `[m, top_k]`." },
+  { name = "out_keff", ty = "i32_ptr", doc = "Optional output INT32 effective `k_eff[m]`." },
+  { name = "m", ty = "i32", doc = "Token count (`>= 1`)." },
+  { name = "hidden", ty = "i32", doc = "Hidden dimension (`% 64 == 0`)." },
+  { name = "num_experts", ty = "i32", doc = "Total routed experts (`1..=256`)." },
+  { name = "top_k", ty = "i32", doc = "Active experts per token (`1..=16`)." },
+  { name = "n_group", ty = "i32", doc = "Router expert group count (`1..=16`)." },
+  { name = "topk_group", ty = "i32", doc = "Active expert groups retained (`1..=n_group`)." },
+  { name = "norm_topk_prob", ty = "u32", doc = "Non-zero to renormalize selected top-k probabilities." },
+  { name = "routed_scaling_factor", ty = "f32", doc = "Multiplicative scaling factor applied to selected routing weights." },
+]
+
+[[structs]]
+name = "MoeRouterStage1SharedGuParams"
+doc = "88-byte by-value parameter block shared by `launch_moe_router_stage1_with_shared_gu_impl` and `launch_moe_router_stage1_shared_gu_gate_m1`."
+by_value = true
+fields = [
+  { name = "x", ty = "const_ptr", doc = "Input FP16 activations `[m, hidden]`." },
+  { name = "router_w", ty = "const_ptr", doc = "FP16 router weights `[num_experts, hidden]`." },
+  { name = "router_bias", ty = "const_f32_ptr", doc = "Optional FP32 router bias `[num_experts]`." },
+  { name = "logits_scratch", ty = "f32_ptr", doc = "Output Stage-1 FP32 logits `[m, num_experts]`." },
+  { name = "shared_gu_qw", ty = "const_u32_ptr", doc = "Interleaved `W4A16_G128` shared-expert gate+up packed weights." },
+  { name = "shared_gu_sc", ty = "const_ptr", doc = "Interleaved FP16 shared-expert gate+up scales." },
+  { name = "shared_mid", ty = "ptr", doc = "Output FP16 shared-expert intermediate activations `[m, sh_inter]`." },
+  { name = "router_wgs", ty = "i32", doc = "Router expert workgroups (`ceil(num_experts / 4)` or `/ 8`)." },
+  { name = "num_c32", ty = "i32", doc = "`hidden / 32`." },
+  { name = "num_experts", ty = "i32", doc = "Total routed expert count (`1..=512`)." },
+  { name = "hidden", ty = "i32", doc = "Hidden dimension (`% 128 == 0`)." },
+  { name = "num_k_groups", ty = "i32", doc = "`hidden / 128`." },
+  { name = "num_sh_tiles", ty = "i32", doc = "`sh_inter / 16`." },
+  { name = "sh_inter", ty = "i32", doc = "Shared-expert intermediate width (`% 16 == 0`)." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+]
+
+[[structs]]
+name = "NemoChonkRouterParams"
+doc = "72-byte by-value parameter block for `launch_nemochonk_router_topk`."
+by_value = true
+fields = [
+  { name = "x", ty = "const_ptr", doc = "Normalized shortcut FP16 hidden states `[m, hidden]`." },
+  { name = "router_w", ty = "const_ptr", doc = "FP16 router weights `[num_experts, hidden]`." },
+  { name = "router_bias", ty = "const_f32_ptr", doc = "Optional FP32 load-balancing router biases `[num_experts]`." },
+  { name = "out_ids", ty = "i32_ptr", doc = "Output INT32 selected expert IDs `[m, top_k]`." },
+  { name = "out_wts", ty = "f32_ptr", doc = "Output FP32 renormalized routing weights `[m, top_k]`." },
+  { name = "num_experts", ty = "i32", doc = "Total routed experts (`1..=512`)." },
+  { name = "hidden", ty = "i32", doc = "Hidden width (`% 32 == 0`)." },
+  { name = "num_c32", ty = "i32", doc = "`hidden / 32`." },
+  { name = "top_k", ty = "i32", doc = "Active experts per token (`1..=16`)." },
+  { name = "routed_scale", ty = "f32", doc = "Routing weight multiplier." },
+  { name = "bias_in_score_space", ty = "u32", doc = "Non-zero for score-space bias (`sigmoid(z) + b`)." },
+  { name = "m", ty = "i32", doc = "Batch token count." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+]
+
+[[structs]]
+name = "NemoChonkGdpStepParams"
+doc = "88-byte by-value parameter block for `launch_gdp_step`."
+by_value = true
+fields = [
+  { name = "qkv_in", ty = "const_ptr", doc = "Fused post-conv1d+SiLU FP16 `[m, n_heads * 704]`." },
+  { name = "dbg_in", ty = "const_ptr", doc = "Fused FP16 `[m, n_heads * 68]` (`decay, beta, gate`)." },
+  { name = "a_log", ty = "const_f32_ptr", doc = "Per-head FP32 log-decay scale `[n_heads]`." },
+  { name = "dt_bias", ty = "const_f32_ptr", doc = "Per-head FP32 decay bias `[n_heads]`." },
+  { name = "o_norm_w", ty = "const_f32_ptr", doc = "Gated RMSNorm FP32 weight `[n_heads * 64]`." },
+  { name = "state", ty = "f32_ptr", doc = "In-place FP32 recurrent state `[n_heads, 64, 128]`." },
+  { name = "out", ty = "ptr", doc = "Output FP16 `[m, n_heads * 64]`." },
+  { name = "state_snaps", ty = "f32_ptr", doc = "Optional per-step FP32 state snapshots `[m - 1, n_heads, 64, 128]`." },
+  { name = "m", ty = "i32", doc = "Batch token count." },
+  { name = "n_heads", ty = "i32", doc = "Number of GDP heads." },
+  { name = "qkv_stride", ty = "i32", doc = "`n_heads * 704`." },
+  { name = "dbg_stride", ty = "i32", doc = "`n_heads * 68`." },
+  { name = "norm_eps", ty = "f32", doc = "RMSNorm epsilon." },
+  { name = "decay_lb", ty = "f32", doc = "Optional decay log lower bound (`-1e30` when disabled)." },
+]
+
+[[structs]]
+name = "DsaMqa256FwdParams"
+doc = "88-byte by-value parameter block for `launch_dsa_mqa256_fwd`."
+by_value = true
+fields = [
+  { name = "q_in", ty = "const_ptr", doc = "Query FP16 activations `[q_len, q_stride]`." },
+  { name = "k_cache", ty = "const_ptr", doc = "Planar MQA-1 FP16 K cache `[max_kv, 256]`." },
+  { name = "v_cache", ty = "const_ptr", doc = "Planar MQA-1 FP16 V cache `[max_kv, 256]`." },
+  { name = "topk_ids", ty = "const_i32_ptr", doc = "Optional sparse INT32 top-K indices `[q_len, topk]`." },
+  { name = "out", ty = "ptr", doc = "Direct FP16 output `[q_len, n_heads * 256]` (`num_splits == 1`)." },
+  { name = "partial_o", ty = "f32_ptr", doc = "Split-KV FP32 partial output (`num_splits > 1`)." },
+  { name = "partial_ml", ty = "f32_ptr", doc = "Split-KV FP32 partial `(m, l)` (`num_splits > 1`)." },
+  { name = "q_len", ty = "i32", doc = "Query token count." },
+  { name = "start_pos", ty = "i32", doc = "Starting sequence position." },
+  { name = "topk", ty = "i32", doc = "DSA top-K budget." },
+  { name = "q_stride", ty = "i32", doc = "Row stride of `q_in` (`>= n_heads * 256`)." },
+  { name = "n_heads", ty = "i32", doc = "Query head count (`1..=16`)." },
+  { name = "num_splits", ty = "i32", doc = "KV split factor (`>= 1`)." },
+  { name = "scale", ty = "f32", doc = "Attention softmax scale." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+]
+
+[[structs]]
+name = "Nvfp4DpasPrefillParams"
+doc = "64-byte by-value parameter block for `launch_nvfp4_dpas_prefill`."
+by_value = true
+fields = [
+  { name = "x", ty = "const_ptr", doc = "Input FP16 activations `[m, k]`." },
+  { name = "qweight", ty = "const_u32_ptr", doc = "Packed `NVFP4_G16` weights." },
+  { name = "scales", ty = "const_ptr", doc = "FP8 E4M3 (`uint8_t`) group scales." },
+  { name = "residual_add", ty = "const_ptr", doc = "Optional FP16 residual tensor `[m, n]`." },
+  { name = "y", ty = "ptr", doc = "Output FP16 tensor `[m, n]`." },
+  { name = "m", ty = "i32", doc = "Batch token count." },
+  { name = "n", ty = "i32", doc = "Output width (`% 16 == 0`)." },
+  { name = "k", ty = "i32", doc = "Input width (`% 64 == 0`)." },
+  { name = "num_n_tiles", ty = "i32", doc = "`n / 16`." },
+  { name = "num_k_blocks", ty = "i32", doc = "`k / 64`." },
+  { name = "global_scale", ty = "f32", doc = "FP32 per-tensor global scale." },
+]
+
+[[structs]]
+name = "FusedGateUpSiluPrefillSlmParams"
+doc = "64-byte by-value parameter block shared by `launch_fused_gate_up_silu_prefill_slm` and `launch_w4a16_g32_asym_gate_up_silu_prefill_slm`."
+by_value = true
+fields = [
+  { name = "x", ty = "const_ptr", doc = "Input FP16 activations `[m, hidden]`." },
+  { name = "qw_interleaved", ty = "const_u32_ptr", doc = "Tile-interleaved packed quantized gate+up weights." },
+  { name = "sc_interleaved", ty = "const_ptr", doc = "Tile-interleaved FP16 group scales (`scale_min` for G32 asym)." },
+  { name = "out_mid", ty = "ptr", doc = "Output FP16 SwiGLU intermediate `[m, inter]`." },
+  { name = "m", ty = "i32", doc = "Batch token count." },
+  { name = "inter", ty = "i32", doc = "Intermediate width (`% 16 == 0`)." },
+  { name = "hidden", ty = "i32", doc = "Hidden dimension." },
+  { name = "num_tiles", ty = "i32", doc = "`inter / 16`." },
+  { name = "num_k_groups", ty = "i32", doc = "Active K-group count (`hidden / 128` or `hidden / 32`)." },
+  { name = "padded_k_groups", ty = "i32", doc = "Padded K-group stride (G32 asym; `0` for W4A16_G128)." },
+  { name = "num_m_wgs", ty = "i32", doc = "`ceil(m / 64)`." },
+  { name = "num_n_wgs", ty = "i32", doc = "`ceil(num_tiles / 4)`." },
+]
+
+[[structs]]
+name = "Q8GateUpSiluParams"
+doc = "72-byte by-value parameter block for `launch_q8_g128_gate_up_silu_f16_slm`."
+by_value = true
+fields = [
+  { name = "x", ty = "const_ptr", doc = "Input FP16 activations `[m, in_features]`." },
+  { name = "gate_qw", ty = "const_u32_ptr", doc = "Gate packed `Q8_0_G128` weights." },
+  { name = "gate_sc", ty = "const_ptr", doc = "Gate FP16 group scales." },
+  { name = "up_qw", ty = "const_u32_ptr", doc = "Up packed `Q8_0_G128` weights." },
+  { name = "up_sc", ty = "const_ptr", doc = "Up FP16 group scales." },
+  { name = "out", ty = "ptr", doc = "Output FP16 `[m, inter_features]`." },
+  { name = "m", ty = "i32", doc = "Batch token count." },
+  { name = "inter_features", ty = "i32", doc = "Intermediate width (`% 16 == 0`)." },
+  { name = "in_features", ty = "i32", doc = "Input width (`% 128 == 0`)." },
+  { name = "num_n_tiles", ty = "i32", doc = "`inter_features / 16`." },
+  { name = "num_k_groups", ty = "i32", doc = "`in_features / 128`." },
+  { name = "kg_per_split", ty = "i32", doc = "`ceil(num_k_groups / split_k)`." },
+]
+
+[[structs]]
+name = "Q8G128LinearParams"
+doc = "80-byte by-value parameter block shared by `launch_q8_g128_{linear_f16,linear_f16_verify,dpas_prefill}_slm`."
+by_value = true
+fields = [
+  { name = "x", ty = "const_ptr", doc = "Input FP16 activations `[m, in_features]`." },
+  { name = "qweight", ty = "const_u32_ptr", doc = "Packed `Q8_0_G128` weights." },
+  { name = "scales", ty = "const_ptr", doc = "FP16 group scales." },
+  { name = "bias", ty = "const_ptr", doc = "Optional FP16 bias `[out_features]`." },
+  { name = "residual_add", ty = "const_ptr", doc = "Optional FP16 residual `[m, out_features]`." },
+  { name = "out", ty = "ptr", doc = "Output FP16 `[m, out_features]`." },
+  { name = "m", ty = "i32", doc = "Batch token count." },
+  { name = "out_features", ty = "i32", doc = "Output width (`% 16 == 0`)." },
+  { name = "in_features", ty = "i32", doc = "Input width (`% 128 == 0`)." },
+  { name = "num_n_tiles", ty = "i32", doc = "`out_features / 16`." },
+  { name = "num_k_groups", ty = "i32", doc = "`in_features / 128`." },
+  { name = "kg_per_split", ty = "i32", doc = "`ceil(num_k_groups / split_k)` (`0` for prefill)." },
+  { name = "num_m_wgs", ty = "i32", doc = "Prefill M workgroups `ceil(m / 128)` (`0` for GEMV/verify)." },
+  { name = "num_n_wgs", ty = "i32", doc = "Prefill N workgroups `ceil(num_n_tiles / 8)` (`0` for GEMV/verify)." },
+]
+
+[[structs]]
+name = "W4a16G32AsymLinearParams"
+doc = "72-byte by-value parameter block shared by `launch_w4a16_g32_asym_dpas_prefill_{slm,small}`."
+by_value = true
+fields = [
+  { name = "x", ty = "const_ptr", doc = "Input FP16 activations `[m, k]`." },
+  { name = "qweight", ty = "const_u32_ptr", doc = "Packed `W4A16_G32_ASYM` weights." },
+  { name = "scale_min", ty = "const_ptr", doc = "Interleaved FP16 `(scale, min)` group descriptors." },
+  { name = "residual_add", ty = "const_ptr", doc = "Optional FP16 residual `[m, n]`." },
+  { name = "y", ty = "ptr", doc = "Output FP16 `[m, n]`." },
+  { name = "m", ty = "i32", doc = "Batch token count." },
+  { name = "n", ty = "i32", doc = "Output width (`% 16 == 0`)." },
+  { name = "k", ty = "i32", doc = "Input width (`% 32 == 0`)." },
+  { name = "num_n_tiles", ty = "i32", doc = "`n / 16`." },
+  { name = "active_kg", ty = "i32", doc = "`k / 32`." },
+  { name = "padded_kg", ty = "i32", doc = "`ceil(k / 64) * 2`." },
+  { name = "num_m_wgs", ty = "i32", doc = "SLM prefill M workgroups `ceil(m / 128)` (`0` for small)." },
+  { name = "num_n_wgs", ty = "i32", doc = "SLM prefill N workgroups `ceil(num_n_tiles / 8)` (`0` for small)." },
+]
+
+[[structs]]
+name = "W4a16DpasPrefillSlmParams"
+doc = "72-byte by-value parameter block for `launch_w4a16_dpas_prefill_slm` (paired with `PlanarSplit3` when `SPLIT_OUT=true`)."
+by_value = true
+fields = [
+  { name = "x", ty = "const_ptr", doc = "Input FP16 activations `[m, k]`." },
+  { name = "qweight", ty = "const_u32_ptr", doc = "Packed `W4A16_G128` weights." },
+  { name = "scales", ty = "const_ptr", doc = "FP16 group scales." },
+  { name = "residual_add", ty = "const_ptr", doc = "Optional FP16 residual `[m, n]` (`0` when split)." },
+  { name = "y", ty = "ptr", doc = "Output FP16 `[m, n]` (`0` when split)." },
+  { name = "m", ty = "i32", doc = "Batch token count." },
+  { name = "n", ty = "i32", doc = "Output width (`% 16 == 0`)." },
+  { name = "k", ty = "i32", doc = "Input width (`% 128 == 0`)." },
+  { name = "num_n_tiles", ty = "i32", doc = "`n / 16`." },
+  { name = "num_k_groups", ty = "i32", doc = "`k / 128`." },
+  { name = "total_chunks", ty = "i32", doc = "`num_k_groups * 4`." },
+  { name = "num_m_wgs", ty = "i32", doc = "`ceil(m / 128)`." },
+  { name = "num_n_wgs", ty = "i32", doc = "`ceil(num_n_tiles / 8)`." },
+]
+
+[[structs]]
+name = "InklingOProjSconvResParams"
+doc = "88-byte by-value parameter block for `launch_inkling_o_proj_sconv_res`."
+by_value = true
+fields = [
+  { name = "x", ty = "const_ptr", doc = "Input FP16 attention output `[q_dim]`." },
+  { name = "o_w", ty = "const_u32_ptr", doc = "Packed `W4A16_G128` O-projection weights." },
+  { name = "o_s", ty = "const_ptr", doc = "FP16 O-projection group scales." },
+  { name = "w_static", ty = "const_f32_ptr", doc = "FP32 static 4-tap sconv weights." },
+  { name = "ring", ty = "ptr", doc = "FP16 16-slot sconv history ring." },
+  { name = "res_in", ty = "const_ptr", doc = "Optional FP16 residual input `[hidden]`." },
+  { name = "out", ty = "ptr", doc = "Output FP16 `[hidden]`." },
+  { name = "pos_dev", ty = "const_i32_ptr", doc = "Optional device pointer holding token position (`0` uses `pos_imm`)." },
+  { name = "hidden", ty = "i32", doc = "Hidden dimension (`% 16 == 0`)." },
+  { name = "q_dim", ty = "i32", doc = "Attention input width (`% 128 == 0`)." },
+  { name = "pos_imm", ty = "i32", doc = "Immediate token position when `pos_dev == 0`." },
+  { name = "num_n_tiles", ty = "i32", doc = "`hidden / 16`." },
+  { name = "num_k_groups", ty = "i32", doc = "`q_dim / 128`." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+]

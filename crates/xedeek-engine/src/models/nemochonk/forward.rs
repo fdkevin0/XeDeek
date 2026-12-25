@@ -6,9 +6,9 @@ use std::time::Instant;
 use bytemuck::cast_slice;
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
-    DeviceArena, DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdArgs, GdnConv1dArgs,
-    GdnKernels, ImmediateList, KernelCatalog, LayerNormF16Args, NemoChonkGdpStepArgs,
-    NemoChonkKernels, NemoChonkRouterArgs, WideResReadRmsNormArgs, WideResWriteArgs,
+    DeviceArena, DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdParams, GdnConv1dArgs,
+    GdnKernels, ImmediateList, KernelCatalog, LayerNormF16Args, NemoChonkGdpStepParams,
+    NemoChonkKernels, NemoChonkRouterParams, WideResReadRmsNormArgs, WideResWriteArgs,
 };
 
 use crate::causal_target::PrefixRestore;
@@ -77,7 +77,7 @@ fn run_gdp_mixer(
     )?;
     nc.gdp_step(
         list,
-        &NemoChonkGdpStepArgs {
+        &NemoChonkGdpStepParams {
             qkv_in: ws.d_qkv_conv.addr,
             dbg_in: ws.d_dbg.addr,
             a_log: gdp.a_log.addr,
@@ -85,11 +85,12 @@ fn run_gdp_mixer(
             o_norm_w: gdp.o_norm.addr,
             state: gdp.rec_state.addr,
             out: ws.d_mixer_mid.addr,
+            state_snaps: p.state_snaps.unwrap_or(0),
             m: p.m,
             n_heads: p.gdp_heads,
             norm_eps: p.norm_eps,
             decay_lb: -1e30,
-            state_snaps: p.state_snaps,
+            ..Default::default()
         },
         None,
         &[],
@@ -313,14 +314,14 @@ fn run_dsa_attention_and_out(
     };
     nc.dsa_mqa256_fwd(
         list,
-        &DsaMqa256FwdArgs {
+        &DsaMqa256FwdParams {
             q_in: ws.d_qkv.addr,
             k_cache: dsa.k_cache.addr,
             v_cache: dsa.v_cache.addr,
-            topk_ids: topk_ptr,
-            out,
-            partial_o,
-            partial_ml,
+            topk_ids: topk_ptr.unwrap_or(0),
+            out: out.unwrap_or(0),
+            partial_o: partial_o.unwrap_or(0),
+            partial_ml: partial_ml.unwrap_or(0),
             q_len: p.m,
             start_pos: p.pos_start,
             topk: p.dsa_topk,
@@ -328,6 +329,7 @@ fn run_dsa_attention_and_out(
             n_heads: p.n_heads,
             num_splits,
             scale: (p.head_dim as f32).sqrt().recip(),
+            ..Default::default()
         },
         None,
         &[],
@@ -620,18 +622,19 @@ impl NemoChonkTarget {
         let list = self.runtime.compute()?;
         nc_k.router_topk(
             list,
-            &NemoChonkRouterArgs {
+            &NemoChonkRouterParams {
                 x: self.ws.d_shortcut_in.addr,
                 router_w: moe.router_w.addr,
-                router_bias: moe.router_bias.opt_addr(),
+                router_bias: moe.router_bias.opt_addr().unwrap_or(0),
                 out_ids: self.ws.moe.d_router_ids.addr,
                 out_wts: self.ws.moe.d_router_wts.addr,
                 num_experts: self.cfg.num_experts as i32,
                 hidden: dim,
                 top_k,
                 routed_scale: self.cfg.route_scale,
-                bias_in_score_space: !nc.router_bias_on_logits,
+                bias_in_score_space: u32::from(!nc.router_bias_on_logits),
                 m: m_i32,
+                ..Default::default()
             },
             None,
             &[],

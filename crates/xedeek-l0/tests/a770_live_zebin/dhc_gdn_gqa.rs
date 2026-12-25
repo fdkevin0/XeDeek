@@ -3,9 +3,9 @@ use std::rc::Rc;
 use half::f16;
 use xedeek_l0::{
     AttnGateType, AttnKernels, DhcWeightFormat, GdnAbConv1dSiluParams, GdnConv1dArgs, GdnKernels,
-    GdnRecurrentBatchedParams, GdnRestoreReplay36lParams, GqaDecode256Args,
-    GqaSparseDecode256Params, GqaUsmSparseDecode256Params, MiscKernels, QknormPropeKvwriteParams,
-    QknormPropeKvwriteWithIdxParams,
+    GdnRecurrentBatchedParams, GdnRestoreReplay36lParams, Gqa256Params, GqaSparseDecode256Params,
+    GqaUsmSparseDecode256Params, MiscKernels, QknormPropeKvwriteParams,
+    QknormPropeKvwriteWithIdxParams, QsaIndexerPrepQkParams,
 };
 
 use crate::harness::{
@@ -222,18 +222,22 @@ fn live_a770_family5_qwen38_qknorm_prope_and_gqa_decode() {
     }
     attn.gqa_decode_256(
         c,
-        &GqaDecode256Args {
+        &Gqa256Params {
             q_rot: d_q_rot.addr,
-            attn_gate: Some(d_gate.addr),
-            kv,
-            attn_out: d_attn_out.addr,
+            attn_gate: d_gate.addr,
+            k_pages: kv.k_pages,
+            k_scales: kv.k_scales,
+            v_pages: kv.v_pages,
+            v_scales: kv.v_scales,
+            page_table: kv.page_table,
+            out: d_attn_out.addr,
             m: 1,
             pos_start_imm: PREFILL_M as i32,
-            pos_start_dev: None,
             n_heads: N_HEADS as i32,
             n_kv_heads: N_KV as i32,
-            gate_type: AttnGateType::Sigmoid,
+            ..Default::default()
         },
+        AttnGateType::Sigmoid,
         None,
         &[],
     )
@@ -598,16 +602,18 @@ fn live_qwen38_qknorm_prope_kvwrite_with_idx_parity() {
             .unwrap();
             attn.qsa_indexer_prep_qk(
                 c,
-                d_idx_qk.addr,
-                Some(d_idx_qn.addr),
-                Some(d_idx_kn.addr),
-                write_q_idx.then_some(d_qi_u.addr),
-                Some(d_ki_u.addr),
-                m,
-                pos_start,
-                None,
-                COMPRESS,
-                EPS,
+                &QsaIndexerPrepQkParams {
+                    qk_f16: d_idx_qk.addr,
+                    q_norm: d_idx_qn.addr,
+                    k_norm: d_idx_kn.addr,
+                    q_idx_out: if write_q_idx { d_qi_u.addr } else { 0 },
+                    k_idx_cache: d_ki_u.addr,
+                    m,
+                    pos_start_imm: pos_start,
+                    compress: COMPRESS,
+                    eps: EPS,
+                    ..Default::default()
+                },
             )
             .unwrap();
         }

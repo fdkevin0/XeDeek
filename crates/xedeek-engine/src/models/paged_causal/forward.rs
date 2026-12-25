@@ -15,9 +15,7 @@ use crate::models::nvme_cache::{
     restore_paged_kv_nvme_slot, restore_paged_kv_with_buffers, save_device_segments,
     save_paged_kv_nvme_slot, SegmentSrc,
 };
-use crate::moe::{
-    dispatch_router_512_topk, MoeExecutor, MoeGpuCtx, MoePass, RoutedStep, Router512Dispatch,
-};
+use crate::moe::{MoeExecutor, MoeGpuCtx, MoePass, RoutedStep, Router512Dispatch};
 use crate::EngineError;
 
 use super::gdn::{dispatch_gdn_mixer, dispatch_gqa256_mixer};
@@ -755,7 +753,7 @@ fn dispatch_channel_mixer<B: PagedLayerBackend>(
                     min_k: ctx.moe_min_k,
                     ..Router512Dispatch::from_config(ctx.cfg)
                 };
-                dispatch_router_512_topk(ctx.catalog, sink, &router)?;
+                router.dispatch(ctx.catalog, sink)?;
             }
             let sc = ctx.moe_sc;
             let step = RoutedStep {

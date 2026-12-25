@@ -568,7 +568,7 @@ fn w4a16_ops_linear_split_hc_and_q8_dispatch_and_errors() {
     }
     w4.q8_g128_gate_up_silu_f16(
         &mut sink,
-        &Q8GateUpSiluArgs {
+        &Q8GateUpSiluParams {
             x,
             gate_qw: qw,
             gate_sc: sc,
@@ -578,6 +578,7 @@ fn w4a16_ops_linear_split_hc_and_q8_dispatch_and_errors() {
             m: 2,
             inter_features: 1024,
             in_features: 2048,
+            ..Default::default()
         },
         None,
         &[],
@@ -898,18 +899,22 @@ fn attn_ops_prope_gqa256_split_and_flash() {
     sink.clear_launches();
     attn.gqa_decode_256_split(
         &mut sink,
-        &GqaDecode256Args {
+        &Gqa256Params {
             q_rot: q_out,
-            attn_gate: Some(gate),
-            kv,
-            attn_out,
+            attn_gate: gate,
+            k_pages: kv.k_pages,
+            k_scales: kv.k_scales,
+            v_pages: kv.v_pages,
+            v_scales: kv.v_scales,
+            page_table: kv.page_table,
+            out: attn_out,
             m: 2,
             pos_start_imm: 512,
-            pos_start_dev: None,
             n_heads: 16,
             n_kv_heads: 2,
-            gate_type: AttnGateType::Sigmoid,
+            ..Default::default()
         },
+        AttnGateType::Sigmoid,
         scratch,
         None,
         None,
@@ -930,18 +935,21 @@ fn attn_ops_prope_gqa256_split_and_flash() {
     sink.clear_launches();
     attn.gqa_decode_256_split(
         &mut sink,
-        &GqaDecode256Args {
+        &Gqa256Params {
             q_rot: q_out,
-            attn_gate: None,
-            kv,
-            attn_out,
+            k_pages: kv.k_pages,
+            k_scales: kv.k_scales,
+            v_pages: kv.v_pages,
+            v_scales: kv.v_scales,
+            page_table: kv.page_table,
+            out: attn_out,
             m: 1,
             pos_start_imm: 512,
-            pos_start_dev: None,
             n_heads: 24,
             n_kv_heads: 2,
-            gate_type: AttnGateType::None,
+            ..Default::default()
         },
+        AttnGateType::None,
         scratch,
         None,
         None,
@@ -977,16 +985,21 @@ fn attn_ops_prope_gqa256_split_and_flash() {
     .unwrap();
     attn.gqa_xmx_prefill_128(
         &mut sink,
-        &GqaXmxPrefill128Args {
+        &GqaXmxPrefill128Params {
             q_rot: q_out,
-            kv,
+            k_pages: kv.k_pages,
+            k_scales: kv.k_scales,
+            v_pages: kv.v_pages,
+            v_scales: kv.v_scales,
+            page_table: kv.page_table,
             attn_out,
             m: 64,
             pos_start: 0,
             n_heads: 16,
             n_kv_heads: 4,
-            is_q4: false,
+            ..Default::default()
         },
+        false,
         None,
         &[],
     )
@@ -1001,18 +1014,20 @@ fn attn_ops_prope_gqa256_split_and_flash() {
     assert!(attn
         .gqa_decode_256(
             &mut sink,
-            &GqaDecode256Args {
+            &Gqa256Params {
                 q_rot: q_out,
-                attn_gate: None,
-                kv,
-                attn_out,
+                k_pages: kv.k_pages,
+                k_scales: kv.k_scales,
+                v_pages: kv.v_pages,
+                v_scales: kv.v_scales,
+                page_table: kv.page_table,
+                out: attn_out,
                 m: 1,
-                pos_start_imm: 0,
-                pos_start_dev: None,
                 n_heads: 10,
                 n_kv_heads: 4,
-                gate_type: AttnGateType::None,
+                ..Default::default()
             },
+            AttnGateType::None,
             None,
             &[],
         )

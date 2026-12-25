@@ -449,16 +449,21 @@ impl Eagle3Drafter {
         } else {
             attn.gqa_xmx_prefill_128(
                 exec.list,
-                &xedeek_l0::GqaXmxPrefill128Args {
+                &xedeek_l0::GqaXmxPrefill128Params {
                     q_rot: self.d_q_rot.addr,
-                    kv: kv_bufs,
+                    k_pages: kv_bufs.k_pages,
+                    k_scales: kv_bufs.k_scales,
+                    v_pages: kv_bufs.v_pages,
+                    v_scales: kv_bufs.v_scales,
+                    page_table: kv_bufs.page_table,
                     attn_out: self.d_attn_out.addr,
                     m: m_i32,
                     pos_start,
                     n_heads,
                     n_kv_heads: n_kv,
-                    is_q4,
+                    ..Default::default()
                 },
+                is_q4,
                 None,
                 &[],
             )?;

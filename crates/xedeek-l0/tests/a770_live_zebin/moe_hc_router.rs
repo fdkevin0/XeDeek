@@ -567,15 +567,26 @@ fn live_a770_moe_router_stage1_with_shared_gu_parity() {
             .expect("unfused router stage1");
 
         let rwgs = E.div_ceil(4) as i32;
-        let mut fused_args = largs![
-            i32: rwgs, i32: (HIDDEN / 32) as i32, i32: E as i32, i32: HIDDEN as i32,
-            buf: g.buf(d_rw), buf: g.buf(d_x), buf: g.buf(d_logits_f), buf: g.buf(d_rb),
-            i32: (HIDDEN / 128) as i32, i32: NUM_SH_TILES as i32,
-            buf: g.buf(d_sh_qw), buf: g.buf(d_sh_sc), buf: g.buf(d_mid_f),
-        ];
-        if m == 2 {
-            fused_args = fused_args.scalar_i32(SH_INTER as i32);
-        }
+        let fused_args = LaunchArgs::new().pod_bytes(
+            &xedeek_l0::MoeRouterStage1SharedGuParams {
+                x: d_x.addr,
+                router_w: d_rw.addr,
+                router_bias: d_rb.addr,
+                logits_scratch: d_logits_f.addr,
+                shared_gu_qw: d_sh_qw.addr,
+                shared_gu_sc: d_sh_sc.addr,
+                shared_mid: d_mid_f.addr,
+                router_wgs: rwgs,
+                num_c32: (HIDDEN / 32) as i32,
+                num_experts: E as i32,
+                hidden: HIDDEN as i32,
+                num_k_groups: (HIDDEN / 128) as i32,
+                num_sh_tiles: NUM_SH_TILES as i32,
+                sh_inter: SH_INTER as i32,
+                pad: 0,
+            }
+            .to_le_bytes(),
+        );
         let router_u_args = largs![
             i32: (HIDDEN / 32) as i32, i32: E as i32, i32: HIDDEN as i32,
             buf: g.buf(d_rw), buf: g.buf(d_x), buf: g.buf(d_logits_u), buf: g.buf(d_rb),
@@ -701,11 +712,26 @@ fn live_a770_rank6_dhc_and_moe_router_v2_parity_and_timing() {
         "launch_moe_router_stage2_fast_256_m1ERN",
     );
 
-    let args_s1_b = largs![
-        i32: (E / 4) as i32, i32: (HIDDEN / 32) as i32, i32: E as i32, i32: HIDDEN as i32,
-        buf: g.buf(rrw), buf: g.buf(rx), buf: g.buf(r_logits_b), buf: g.buf(rrb),
-        i32: (HIDDEN / 128) as i32, i32: (SH_INTER / 16) as i32, buf: g.buf(rsh_qw), buf: g.buf(rsh_sc), buf: g.buf(r_mid_b),
-    ];
+    let args_s1_b = LaunchArgs::new().pod_bytes(
+        &xedeek_l0::MoeRouterStage1SharedGuParams {
+            x: rx.addr,
+            router_w: rrw.addr,
+            router_bias: rrb.addr,
+            logits_scratch: r_logits_b.addr,
+            shared_gu_qw: rsh_qw.addr,
+            shared_gu_sc: rsh_sc.addr,
+            shared_mid: r_mid_b.addr,
+            router_wgs: (E / 4) as i32,
+            num_c32: (HIDDEN / 32) as i32,
+            num_experts: E as i32,
+            hidden: HIDDEN as i32,
+            num_k_groups: (HIDDEN / 128) as i32,
+            num_sh_tiles: (SH_INTER / 16) as i32,
+            sh_inter: SH_INTER as i32,
+            pad: 0,
+        }
+        .to_le_bytes(),
+    );
     let args_s2_b = LaunchArgs::new().pod_bytes(
         &xedeek_l0::MoeRouter512Stage2Params {
             x: rx.addr,
@@ -732,11 +758,26 @@ fn live_a770_rank6_dhc_and_moe_router_v2_parity_and_timing() {
         }
         .to_le_bytes(),
     );
-    let args_s1_n = largs![
-        i32: (E / 8) as i32, i32: (HIDDEN / 32) as i32, i32: E as i32, buf: g.buf(rrw),
-        i32: HIDDEN as i32, buf: g.buf(rx), buf: g.buf(r_logits_n), buf: g.buf(rrb),
-        i32: (HIDDEN / 128) as i32, i32: (SH_INTER / 16) as i32, buf: g.buf(rsh_qw), buf: g.buf(rsh_sc), buf: g.buf(r_mid_n),
-    ];
+    let args_s1_n = LaunchArgs::new().pod_bytes(
+        &xedeek_l0::MoeRouterStage1SharedGuParams {
+            x: rx.addr,
+            router_w: rrw.addr,
+            router_bias: rrb.addr,
+            logits_scratch: r_logits_n.addr,
+            shared_gu_qw: rsh_qw.addr,
+            shared_gu_sc: rsh_sc.addr,
+            shared_mid: r_mid_n.addr,
+            router_wgs: (E / 8) as i32,
+            num_c32: (HIDDEN / 32) as i32,
+            num_experts: E as i32,
+            hidden: HIDDEN as i32,
+            num_k_groups: (HIDDEN / 128) as i32,
+            num_sh_tiles: (SH_INTER / 16) as i32,
+            sh_inter: SH_INTER as i32,
+            pad: 0,
+        }
+        .to_le_bytes(),
+    );
     let args_s2_n = LaunchArgs::new().pod_bytes(
         &xedeek_l0::MoeRouter512Stage2Params {
             x: rx.addr,

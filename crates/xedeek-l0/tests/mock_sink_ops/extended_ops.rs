@@ -5,12 +5,12 @@
 use super::{alloc_paged_kv, KernelCatalog, RecordingComputeSink};
 use xedeek_l0::{
     resolve_kernels_path, resolve_pack_path, AttnGateType, AttnKernels,
-    Dflash2FusedConvFinishRmsnormArgs, Dflash2FusedConvProjPrepArgs,
+    Dflash2FusedConvFinishRmsnormParams, Dflash2FusedConvProjPrepArgs,
     Dflash2FusedQkvBidirAttnParams, Dflash2Kernels, Dflash2RmsnormF32ToF16Params,
     Dflash2SelectorGatesArgs, Dflash2TopkCandidatesArgs, Dhc4NormDownSiluParams, DhcUpGatedMixArgs,
     DhcWeightFormat, GdnKernels, GdnRecurrentBatchedParams, GdnRestoreReplay36lParams,
     GqaSparseDecode256Params, GqaUsmSparseDecode256Params, GroupCount, GroupSize,
-    InklingAttnPrepStoreQ8Params, InklingOProjSconvResArgs, InklingQrgsKvW4a16Params,
+    InklingAttnPrepStoreQ8Params, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
     InklingSconvResBatchedArgs, LoopKernels, MiscKernels, MoeDownSconvResParams, NemoChonkKernels,
     QknormPropeKvwriteWithIdxParams, SwaAttnVerifyParams, ZebinPack, INKLING_HIDDEN,
 };
@@ -705,18 +705,17 @@ fn run_extended_dflash2_ops(catalog: &KernelCatalog, require_schema: bool) {
     // dflash2_fused_conv_finish_rmsnorm (without and with conv)
     df2.dflash2_fused_conv_finish_rmsnorm(
         &mut sink,
-        &Dflash2FusedConvFinishRmsnormArgs {
+        &Dflash2FusedConvFinishRmsnormParams {
             x_in: b0,
-            base_kernel_finish: None,
-            delta_kernels: None,
             residual_f32: b1,
             norm_w: b2,
             out_norm_f16: b3,
             block_size: 4,
             hidden: 2048,
-            eps: 1e-6,
             norm_row_offset: 0,
             norm_rows: -1,
+            eps: 1e-6,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -724,21 +723,23 @@ fn run_extended_dflash2_ops(catalog: &KernelCatalog, require_schema: bool) {
     assert!(cf0
         .kernel_name
         .contains("launch_dflash2_fused_conv_finish_rmsnorm_fastILi32ELi1ELb0EE"));
+    assert_eq!(cf0.args.len(), 1);
 
     df2.dflash2_fused_conv_finish_rmsnorm(
         &mut sink,
-        &Dflash2FusedConvFinishRmsnormArgs {
+        &Dflash2FusedConvFinishRmsnormParams {
             x_in: b0,
-            base_kernel_finish: Some(b4),
-            delta_kernels: Some(b5),
+            base_kernel_finish: b4,
+            delta_kernels: b5,
             residual_f32: b1,
             norm_w: b2,
             out_norm_f16: b3,
             block_size: 4,
             hidden: 4096,
-            eps: 1e-6,
             norm_row_offset: 1,
             norm_rows: 3,
+            eps: 1e-6,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -746,7 +747,7 @@ fn run_extended_dflash2_ops(catalog: &KernelCatalog, require_schema: bool) {
     assert!(cf1
         .kernel_name
         .contains("launch_dflash2_fused_conv_finish_rmsnorm_fastILi64ELi1ELb1EE"));
-    assert_eq!(cf1.args.len(), cf0.args.len() + 3);
+    assert_eq!(cf1.args.len(), 1);
 
     // dflash2_topk_candidates (FP16 and FP32)
     sink.clear_launches();
@@ -979,18 +980,18 @@ fn run_extended_loop_ops(catalog: &KernelCatalog, require_schema: bool) {
     loops
         .inkling_o_proj_sconv_res(
             &mut sink,
-            &InklingOProjSconvResArgs {
+            &InklingOProjSconvResParams {
                 x: b0,
                 o_w: b1,
                 o_s: b2,
                 w_static: b3,
                 ring: b4,
-                res_in: Some(b5),
+                res_in: b5,
                 out: b6,
                 hidden: INKLING_HIDDEN,
                 q_dim: 2048,
                 pos_imm: 12,
-                pos_dev: None,
+                ..Default::default()
             },
         )
         .unwrap();

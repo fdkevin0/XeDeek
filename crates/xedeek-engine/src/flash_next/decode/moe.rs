@@ -1,7 +1,7 @@
 //! Unified `M=1` and `M=2..=8` Flash-Next MoE routing, hot/cold hybrid execution, and EPLB swap helpers.
 
 use xedeek_core::ModelConfig;
-use xedeek_l0::{ComputeSink, MiscKernels, MoeKernels, SharedGuFusedArgs};
+use xedeek_l0::{ComputeSink, MiscKernels, MoeKernels, MoeRouterStage1SharedGuParams};
 
 use crate::causal_target::{ExpertQuant, MAX_VERIFY_M};
 use crate::flash_next::decode::{dispatch_inject_hc_block, with_model_ctx, FlashDispatchCtx};
@@ -17,7 +17,7 @@ use crate::linear_dispatch::{dispatch_shared_gu_silu, WeightQuant};
 use crate::moe::{
     build_batch_hot_meta_dev, collect_batch_routed_pack, dispatch_grouped_moe_pair,
     dispatch_moe_dn_grouped, dispatch_moe_dn_m1, dispatch_moe_gu_grouped, dispatch_moe_gu_m1,
-    dispatch_router_512_topk, eval_and_upload_cold_dev, partition_m1_routes, record_decode_rows,
+    eval_and_upload_cold_dev, partition_m1_routes, record_decode_rows,
     try_build_resident_prefill_meta_dev, ColdBatchRoutes, ColdEvalWork, ColdUploadBufs,
     GroupedHotMeta, GroupedMoeDispatch, GroupedMoeIo, HostColdLayerSource, HotExpertAddrs,
     M1MoeDispatch, MoeActivation, MoeMetaTarget, RoutedPack, Router512Dispatch, Router512Mode,
@@ -178,11 +178,12 @@ pub(crate) fn dispatch_flash_router<S: ComputeSink + ?Sized>(
                     cfg.num_experts as i32,
                 )
         })
-        .map(|sh| SharedGuFusedArgs {
-            qw: sh.gu_w.addr,
-            sc: sh.gu_s.addr,
-            out_mid: ws.shared_mid.addr,
+        .map(|sh| MoeRouterStage1SharedGuParams {
+            shared_gu_qw: sh.gu_w.addr,
+            shared_gu_sc: sh.gu_s.addr,
+            shared_mid: ws.shared_mid.addr,
             sh_inter,
+            ..Default::default()
         });
     let d = Router512Dispatch {
         x: ws.norm.addr,
@@ -203,7 +204,7 @@ pub(crate) fn dispatch_flash_router<S: ComputeSink + ?Sized>(
         ..Router512Dispatch::from_config(cfg)
     };
     sink.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
-    dispatch_router_512_topk(ctx.catalog, sink, &d)?;
+    d.dispatch(ctx.catalog, sink)?;
     Ok((shared_gu.is_some(), fm))
 }
 

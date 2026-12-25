@@ -2,12 +2,13 @@
 
 use half::f16;
 use xedeek_l0::{
-    AttnGateType, AttnKernels, DeviceBuffer, GdnChunkedPrefillParams, GdnKernels, GqaDecode256Args,
+    AttnGateType, AttnKernels, DeviceBuffer, GdnChunkedPrefillParams, GdnKernels, Gqa256Params,
     GqaSparseDecode256Params, GqaUsmSparseDecode256Params, KernelCatalog, L0Context, L0Runtime,
     MiscKernels, MoeDownReduceArgs, MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels,
-    MoeM1GateUpParams, MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, PagedKvBufs,
-    PinnedHostBuffer, QsaIndexerScoreTopkParams, RealPleGateConvAddParams, SharedGuFusedArgs,
-    TypedQ8LinearArgs, TypedResidual, W4a16Kernels, W4a16LinearSplitArgs,
+    MoeM1GateUpParams, MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params,
+    MoeRouterStage1SharedGuParams, PinnedHostBuffer, QsaIndexerPrepQkParams,
+    QsaIndexerScoreTopkParams, RealPleGateConvAddParams, TypedQ8LinearArgs, TypedResidual,
+    W4a16Kernels, W4a16LinearSplitArgs,
 };
 
 fn try_open_l0() -> Option<(L0Context, KernelCatalog, L0Runtime)> {
@@ -145,32 +146,34 @@ fn kernels_ext_a770_smoke() {
     AttnKernels::new(&catalog)
         .qsa_indexer_prep_qk(
             sink,
-            pa,
-            Some(pb),
-            Some(pc),
-            Some(pc),
-            Some(pb),
-            1,
-            0,
-            None,
-            4,
-            1e-6,
+            &QsaIndexerPrepQkParams {
+                qk_f16: pa,
+                q_norm: pb,
+                k_norm: pc,
+                q_idx_out: pc,
+                k_idx_cache: pb,
+                m: 1,
+                compress: 4,
+                eps: 1e-6,
+                ..Default::default()
+            },
         )
         .unwrap();
     AttnKernels::new(&catalog)
         .qsa_indexer_prep_qk_batched(
             sink,
-            pa,
-            Some(pb),
-            Some(pc),
-            Some(pc),
-            Some(pb),
-            Some(pc),
-            4,
-            0,
-            None,
-            4,
-            1e-6,
+            &QsaIndexerPrepQkParams {
+                qk_f16: pa,
+                q_norm: pb,
+                k_norm: pc,
+                q_idx_out: pc,
+                k_idx_cache: pb,
+                k_idx_causal_out: pc,
+                m: 4,
+                compress: 4,
+                eps: 1e-6,
+                ..Default::default()
+            },
         )
         .unwrap();
     let idx_scale = 1.0 / (128.0_f32).sqrt();
@@ -328,18 +331,20 @@ fn kernels_ext_a770_smoke() {
     AttnKernels::new(&catalog)
         .gqa_prefill_256(
             sink,
-            pa,
-            Some(pb),
-            pb,
-            pc,
-            pb,
-            pc,
-            pc,
-            pc,
-            16,
-            0,
-            24,
-            2,
+            &Gqa256Params {
+                q_rot: pa,
+                attn_gate: pb,
+                k_pages: pb,
+                k_scales: pc,
+                v_pages: pb,
+                v_scales: pc,
+                page_table: pc,
+                out: pc,
+                m: 16,
+                n_heads: 24,
+                n_kv_heads: 2,
+                ..Default::default()
+            },
             AttnGateType::Sigmoid,
         )
         .unwrap();
@@ -691,25 +696,26 @@ fn check_sparse_decode_zero_ulp(
         AttnKernels::new(catalog)
             .gqa_decode_256(
                 sink,
-                &GqaDecode256Args {
+                &Gqa256Params {
                     q_rot: d_q.device_addr() + off,
-                    attn_gate: (gate_type != AttnGateType::None)
-                        .then_some(d_gate.device_addr() + off),
-                    kv: PagedKvBufs {
-                        k_pages: kv_ref[0].device_addr(),
-                        k_scales: kv_ref[2].device_addr(),
-                        v_pages: kv_ref[1].device_addr(),
-                        v_scales: kv_ref[3].device_addr(),
-                        page_table: pt_ref_addr,
+                    attn_gate: if gate_type == AttnGateType::None {
+                        0
+                    } else {
+                        d_gate.device_addr() + off
                     },
-                    attn_out: d_out_ref.device_addr() + off,
+                    k_pages: kv_ref[0].device_addr(),
+                    k_scales: kv_ref[2].device_addr(),
+                    v_pages: kv_ref[1].device_addr(),
+                    v_scales: kv_ref[3].device_addr(),
+                    page_table: pt_ref_addr,
+                    out: d_out_ref.device_addr() + off,
                     m: 1,
                     pos_start_imm: cnt - 1,
-                    pos_start_dev: None,
                     n_heads: N_HEADS as i32,
                     n_kv_heads: N_KV_HEADS as i32,
-                    gate_type,
+                    ..Default::default()
                 },
+                gate_type,
                 None,
                 &[],
             )
@@ -833,17 +839,19 @@ fn batched_qsa_indexer_matches_single_row_bit_exact() {
             AttnKernels::new(&catalog)
                 .qsa_indexer_prep_qk_batched(
                     sink,
-                    d_qk.device_addr(),
-                    Some(d_qn.device_addr()),
-                    Some(d_kn.device_addr()),
-                    Some(d_q_bat.device_addr()),
-                    Some(d_k_bat.device_addr()),
-                    Some(d_k_causal.device_addr()),
-                    m as i32,
-                    pos_start as i32,
-                    None,
-                    COMPRESS as i32,
-                    1e-6,
+                    &QsaIndexerPrepQkParams {
+                        qk_f16: d_qk.device_addr(),
+                        q_norm: d_qn.device_addr(),
+                        k_norm: d_kn.device_addr(),
+                        q_idx_out: d_q_bat.device_addr(),
+                        k_idx_cache: d_k_bat.device_addr(),
+                        k_idx_causal_out: d_k_causal.device_addr(),
+                        m: m as i32,
+                        pos_start_imm: pos_start as i32,
+                        compress: COMPRESS as i32,
+                        eps: 1e-6,
+                        ..Default::default()
+                    },
                 )
                 .unwrap();
             AttnKernels::new(&catalog)
@@ -894,16 +902,18 @@ fn batched_qsa_indexer_matches_single_row_bit_exact() {
                 AttnKernels::new(&catalog)
                     .qsa_indexer_prep_qk(
                         sink,
-                        d_qk.device_addr() + (r * QK_DIM * 2) as u64,
-                        Some(d_qn.device_addr()),
-                        Some(d_kn.device_addr()),
-                        Some(d_q_ref.device_addr()),
-                        Some(d_k_ref.device_addr()),
-                        1,
-                        pos_r as i32,
-                        None,
-                        COMPRESS as i32,
-                        1e-6,
+                        &QsaIndexerPrepQkParams {
+                            qk_f16: d_qk.device_addr() + (r * QK_DIM * 2) as u64,
+                            q_norm: d_qn.device_addr(),
+                            k_norm: d_kn.device_addr(),
+                            q_idx_out: d_q_ref.device_addr(),
+                            k_idx_cache: d_k_ref.device_addr(),
+                            m: 1,
+                            pos_start_imm: pos_r as i32,
+                            compress: COMPRESS as i32,
+                            eps: 1e-6,
+                            ..Default::default()
+                        },
                     )
                     .unwrap();
                 AttnKernels::new(&catalog)
@@ -1414,12 +1424,13 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
     let [logits, ids, wts, shared, mid] =
         [4 * E, 32, 32, 16, 2 * I].map(|row| alloc_dev(&ctx, 4 * row));
     let [l, id, w, sh, out] = [&logits, &ids, &wts, &shared, &mid].map(DeviceBuffer::device_addr);
-    let gu = Some(SharedGuFusedArgs {
-        qw: qw.device_addr(),
-        sc: sc.device_addr(),
-        out_mid: out,
+    let gu = MoeRouterStage1SharedGuParams {
+        shared_gu_qw: qw.device_addr(),
+        shared_gu_sc: sc.device_addr(),
+        shared_mid: out,
         sh_inter: I as i32,
-    });
+        ..Default::default()
+    };
     let (x_addr, r, g, p) = (
         x.device_addr(),
         router.device_addr(),
@@ -1449,7 +1460,7 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
                     ..Default::default()
                 },
                 m,
-                gu,
+                Some(&gu),
             )
             .unwrap();
     };
@@ -1503,7 +1514,7 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
                     ..Default::default()
                 },
                 m as i32,
-                gu,
+                Some(&gu),
             )
             .unwrap();
         verify(&mut rt, m);

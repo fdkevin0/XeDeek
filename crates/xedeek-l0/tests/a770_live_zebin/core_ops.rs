@@ -1,7 +1,7 @@
 use half::f16;
 use xedeek_l0::{
     ComputeSink, DeviceArena, GroupCount, GroupSize, HotKernel, KernelCatalog, KernelUnit,
-    L0Context, L0Runtime, LaunchArgs, MiscKernels, Module, PinnedHostPool, Q8GateUpSiluArgs,
+    L0Context, L0Runtime, LaunchArgs, MiscKernels, Module, PinnedHostPool, Q8GateUpSiluParams,
     W4a16Kernels, W4a16LinearSplitArgs,
 };
 
@@ -459,7 +459,7 @@ fn live_a770_q8_g128_gate_up_silu_parity() {
         W4a16Kernels::new(&g.catalog)
             .q8_g128_gate_up_silu_f16(
                 g.rt.compute().unwrap(),
-                &Q8GateUpSiluArgs {
+                &Q8GateUpSiluParams {
                     x: d_x.addr,
                     gate_qw: d_gqw.addr,
                     gate_sc: d_gsc.addr,
@@ -469,6 +469,7 @@ fn live_a770_q8_g128_gate_up_silu_parity() {
                     m: m as i32,
                     inter_features: n as i32,
                     in_features: k as i32,
+                    ..Default::default()
                 },
                 None,
                 &[],

@@ -9,8 +9,8 @@ use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::pack::pod_abi::{
     InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
-    InklingMoeRouterTopkParams, InklingQrgsKvW4a16Params, MoeDownSconvResParams, MoeM1GateUpParams,
-    SwaAttnDecodeParams, SwaAttnVerifyParams,
+    InklingMoeRouterTopkParams, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
+    MoeDownSconvResParams, MoeM1GateUpParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
 };
 use crate::unit::KernelUnit;
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
@@ -25,21 +25,6 @@ pub const INKLING_SCONV_RING_SLOTS: usize = 16;
 pub const INKLING_ATTNRES_MAX_BLOCKS: usize = 5;
 
 define_args! {
-    /// Typed arguments for [`LoopKernels::inkling_o_proj_sconv_res`].
-    pub struct InklingOProjSconvResArgs {
-        "Attention output activations `[q_dim]` FP16." x: u64,
-        "O-projection `W4A16_G128` weights." o_w: u64,
-        "O-projection FP16 group scales." o_s: u64,
-        "Static 4-tap sconv weights." w_static: u64,
-        "Static 4-tap sconv 16-slot ring buffer." ring: u64,
-        "Optional residual input `[hidden]` FP16." res_in: Option<u64>,
-        "Output buffer `[hidden]` FP16." out: u64,
-        "Model hidden dimension (`% 16 == 0`)." hidden: i32,
-        "Query projection width (`% 128 == 0`)." q_dim: i32,
-        "Immediate token position (used when `pos_dev` is `None`)." pos_imm: i32,
-        "Optional device-side token position override." pos_dev: Option<u64>,
-    }
-
     /// Typed arguments for [`LoopKernels::inkling_f16_softcap_argmax`].
     pub struct InklingF16SoftcapArgmaxArgs {
         "Input FP16 logits `[active_vocab]`." logits_f16: u64,
@@ -460,14 +445,17 @@ impl LoopKernels<'_> {
     pub fn inkling_o_proj_sconv_res<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &InklingOProjSconvResArgs,
+        p: &InklingOProjSconvResParams,
     ) -> L0Result<()> {
         let num_n_tiles = p.hidden / 16;
+        let mut params = *p;
+        params.num_n_tiles = num_n_tiles;
+        params.num_k_groups = p.q_dim / 128;
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_o_proj_sconv_res"]),
             1d(12, (num_n_tiles + 1) / 2),
-            [i32: p.q_dim / 128, i32: num_n_tiles, ptr: p.o_w, ptr: p.o_s, ptr: p.x, opt: p.pos_dev,
-             i32: p.pos_imm, ptr: p.ring, i32: p.hidden, ptr: p.w_static, opt: p.res_in, ptr: p.out]
+            [pod: &params.to_le_bytes()]
         )
     }
 
@@ -524,14 +512,23 @@ impl LoopKernels<'_> {
             1
         };
         let sym = format!("launch_inkling_moe_gate_up_swiglu_implILi{split_k}EE");
+        let mut params = *p;
+        params.experts_global_scales = 0;
+        params.experts_bias = 0;
+        params.expert_qw_stride =
+            W4A16G128Spec::qweight_u32_count((2 * p.inter) as usize, hidden as usize) as u64;
+        params.expert_sc_stride =
+            W4A16G128Spec::scale_f16_count((2 * p.inter) as usize, hidden as usize) as u64;
+        params.expert_bias_stride = 0;
+        params.num_tiles = num_tiles;
+        params.total_tiles = total_tiles;
+        params.num_k_groups = num_k_groups;
+        params.padded_k_groups = 0;
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &[&sym]),
             1d(8 * split_k, (total_tiles + 7) / 8),
-            [i32: num_tiles, i32: total_tiles, ptr: p.active_expert_ids, i32: num_k_groups, ptr: p.experts_qw,
-             u64: W4A16G128Spec::qweight_u32_count((2 * p.inter) as usize, hidden as usize) as u64,
-             ptr: p.experts_sc,
-             u64: W4A16G128Spec::scale_f16_count((2 * p.inter) as usize, hidden as usize) as u64,
-             ptr: p.x, f32: p.act_p0, f32: p.act_p1, ptr: p.out_mid, i32: p.inter]
+            [pod: &params.to_le_bytes()]
         )
     }
 

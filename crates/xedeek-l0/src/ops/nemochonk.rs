@@ -7,6 +7,7 @@ use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::ops_common::ceil_div;
+use crate::pack::pod_abi::{DsaMqa256FwdParams, NemoChonkGdpStepParams, NemoChonkRouterParams};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 define_args! {
@@ -30,37 +31,6 @@ define_args! {
         "Precomputed write weights `[3]` FP32 (`2 * sigmoid(write_logit)`)." write_w: u64,
         "Batch token count (`m > 0`)." m: i32,
         "Model hidden width (`> 0`, `% 64 == 0`)." dim: i32,
-    }
-
-    /// Typed arguments for [`NemoChonkKernels::router_topk`].
-    pub struct NemoChonkRouterArgs {
-        "Normalized shortcut hidden states `[m, hidden]` FP16." x: u64,
-        "Router weights `[num_experts, hidden]` FP16." router_w: u64,
-        "Optional FP32 load-balancing router biases `[num_experts]`." router_bias: Option<u64>,
-        "Output selected expert IDs `[m, top_k]` i32." out_ids: u64,
-        "Output renormalized routing weights `[m, top_k]` f32 (scaled by `routed_scale`)." out_wts: u64,
-        "Total routed experts (`1..=512`)." num_experts: i32,
-        "Hidden width (`> 0`, `% 32 == 0`)." hidden: i32,
-        "Active experts per token (`1..=16`)." top_k: i32,
-        "Routing weight multiplier (`3.16`)." routed_scale: f32,
-        "`true` for score-space bias (`sigmoid(z) + b`), `false` for logit-space (`sigmoid(z + b)`)." bias_in_score_space: bool,
-        "Batch token count (`m > 0`)." m: i32,
-    }
-
-    /// Typed arguments for [`NemoChonkKernels::gdp_step`].
-    pub struct NemoChonkGdpStepArgs {
-        "Fused post-conv1d+SiLU `[m, n_heads * 704]` FP16 (`q[H*128], k[H*3*128], v[H*3*64]`)." qkv_in: u64,
-        "Fused `[m, n_heads * 68]` FP16 (`decay[H], beta[H*3], gate[H*64]`)." dbg_in: u64,
-        "Per-head log-decay scale `[n_heads]` FP32." a_log: u64,
-        "Per-head decay bias `[n_heads]` FP32." dt_bias: u64,
-        "Gated RMSNorm weight `[n_heads * 64]` FP32." o_norm_w: u64,
-        "In-place FP32 recurrent state `[n_heads, 64, 128]`." state: u64,
-        "Output `[m, n_heads * 64]` FP16 (ready for `wo`)." out: u64,
-        "Batch token count (`m > 0`)." m: i32,
-        "Number of GDP heads (`> 0`, `24` for NemoChonk Nano)." n_heads: i32,
-        "RMSNorm epsilon (`1e-5`)." norm_eps: f32,
-        "Optional decay log lower bound (pass `-1e30` when disabled)." decay_lb: f32,
-        "Optional per-step FP32 state snapshots `[m - 1, n_heads, 64, 128]` for speculative verify rollback." state_snaps: Option<u64>,
     }
 
     /// Typed arguments for [`NemoChonkKernels::layernorm_f16`].
@@ -98,24 +68,6 @@ define_args! {
         "Row stride of `scores_out` (`>= kv_len`)." score_stride: i32,
         "Row stride of `iw` (`>= 4`, `% 4 == 0`)." iw_stride: i32,
         "Weight scale `1 / sqrt(idx_heads * idx_dim)` (`1 / sqrt(512)`)." inv_sqrt_hd: f32,
-    }
-
-    /// Typed arguments for [`NemoChonkKernels::dsa_mqa256_fwd`].
-    pub struct DsaMqa256FwdArgs {
-        "Query activations `[q_len, q_stride]` FP16 (`n_heads * 256` active per row)." q_in: u64,
-        "Planar MQA-1 K cache `[max_kv, 256]` FP16." k_cache: u64,
-        "Planar MQA-1 V cache `[max_kv, 256]` FP16." v_cache: u64,
-        "Optional sparse top-K indices `[q_len, topk]` i32 (ignored when `causal_len <= topk`)." topk_ids: Option<u64>,
-        "Direct output `[q_len, n_heads * 256]` FP16 (used when `num_splits == 1`)." out: Option<u64>,
-        "Split-KV partial output `[q_len, num_splits, n_heads, 256]` FP32 (used when `num_splits > 1`)." partial_o: Option<u64>,
-        "Split-KV partial `(m, l)` `[q_len, num_splits, n_heads, 2]` FP32 (used when `num_splits > 1`)." partial_ml: Option<u64>,
-        "Query token count (`> 0`)." q_len: i32,
-        "Starting sequence position (`>= 0`)." start_pos: i32,
-        "DSA top-K budget (`2048`)." topk: i32,
-        "Row stride of `q_in` (`>= n_heads * 256`)." q_stride: i32,
-        "Query head count (`1..=16`)." n_heads: i32,
-        "KV split factor (`>= 1`)." num_splits: i32,
-        "Attention softmax scale (`1 / sqrt(256) = 0.0625`)." scale: f32,
     }
 }
 
@@ -233,7 +185,7 @@ impl NemoChonkKernels<'_> {
     pub fn router_topk<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &NemoChonkRouterArgs,
+        p: &NemoChonkRouterParams,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -250,14 +202,14 @@ impl NemoChonkKernels<'_> {
             p.top_k,
             p.hidden
         );
+        let mut params = *p;
+        params.num_c32 = p.hidden / 32;
+        params.bias_in_score_space = u32::from(p.bias_in_score_space != 0);
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::NemoChonkRouterTopk,
             1d(32, p.m as u32),
-            [
-                ptr: p.x, i32: p.hidden, i32: p.hidden / 32, i32: p.num_experts,
-                ptr: p.router_w, opt: p.router_bias, i32: p.top_k, f32: p.routed_scale,
-                i32: i32::from(p.bias_in_score_space), ptr: p.out_ids, ptr: p.out_wts,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -266,7 +218,7 @@ impl NemoChonkKernels<'_> {
     pub fn gdp_step<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &NemoChonkGdpStepArgs,
+        p: &NemoChonkGdpStepParams,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -276,15 +228,13 @@ impl NemoChonkKernels<'_> {
             p.m,
             p.n_heads
         );
+        let mut params = *p;
+        params.qkv_stride = p.n_heads * 704;
+        params.dbg_stride = p.n_heads * 68;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::NemoChonkGdpStep,
             1d(32, p.n_heads as u32),
-            [
-                ptr: p.qkv_in, ptr: p.dbg_in, ptr: p.a_log, ptr: p.dt_bias, ptr: p.o_norm_w,
-                ptr: p.state, ptr: p.out, i32: p.m, i32: p.n_heads,
-                i32: p.n_heads * 704, i32: p.n_heads * 68, f32: p.norm_eps, f32: p.decay_lb,
-                opt: p.state_snaps,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -416,7 +366,7 @@ impl NemoChonkKernels<'_> {
     pub fn dsa_mqa256_fwd<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &DsaMqa256FwdArgs,
+        p: &DsaMqa256FwdParams,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -427,23 +377,20 @@ impl NemoChonkKernels<'_> {
                 && (1..=16).contains(&p.n_heads)
                 && p.q_stride >= p.n_heads * 256
                 && p.num_splits >= 1
-                && ((p.num_splits == 1 && p.out.is_some())
-                    || (p.num_splits > 1 && p.partial_o.is_some() && p.partial_ml.is_some())),
+                && ((p.num_splits == 1 && p.out != 0)
+                    || (p.num_splits > 1 && p.partial_o != 0 && p.partial_ml != 0)),
             "dsa_mqa256_fwd invalid args: q_len={}, start_pos={}, n_heads={}, num_splits={}",
             p.q_len,
             p.start_pos,
             p.n_heads,
             p.num_splits
         );
+        let mut params = *p;
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::NemoChonkDsaMqa256Fwd,
             2d((16, 1), (p.num_splits as u32, p.q_len as u32)),
-            [
-                ptr: p.q_in, ptr: p.k_cache, ptr: p.v_cache, opt: p.topk_ids,
-                opt: p.out, opt: p.partial_o, opt: p.partial_ml,
-                i32: p.start_pos, i32: p.topk, i32: p.q_stride,
-                i32: p.n_heads, i32: p.num_splits, f32: p.scale,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }

@@ -3,7 +3,7 @@
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
     ComputeSink, DeviceArena, ImmediateList, KernelCatalog, L0Runtime, MlaAbsorbedDecodeParams,
-    MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams, MlaRouterArgs, W4a16Kernels,
+    MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams, W4a16Kernels,
 };
 
 use crate::causal_target::DevSlice;
@@ -152,7 +152,7 @@ fn run_mla_mlp_accum<S: ComputeSink + ?Sized>(
     let ws = *ctx.ws;
     let inter = mlp.gate.out_features;
     if m <= 8 && mlp.gate.quant == WeightQuant::Q8G128 && mlp.up.quant == WeightQuant::Q8G128 {
-        let args = xedeek_l0::Q8GateUpSiluArgs {
+        let args = xedeek_l0::Q8GateUpSiluParams {
             x: ws.d_norm.addr,
             gate_qw: mlp.gate.w.addr,
             gate_sc: mlp.gate.s.addr,
@@ -162,6 +162,7 @@ fn run_mla_mlp_accum<S: ComputeSink + ?Sized>(
             m,
             inter_features: inter,
             in_features: mlp.gate.in_features,
+            ..Default::default()
         };
         W4a16Kernels::new(ctx.catalog).q8_g128_gate_up_silu_f16(sink, &args, None, &[])?;
     } else {
@@ -400,21 +401,22 @@ fn run_mla_ffn<B: MlaLayerBackend>(
         return run_mla_mlp_accum(ctx, sink, dense, m_i32);
     };
     let sc = mla_moe_scratch(ctx.ws);
-    let router_args = MlaRouterArgs {
+    let router_args = MlaRouterNoAuxTcParams {
         x: ctx.ws.d_norm.addr,
         gate_w: moe.router_w.addr,
-        e_bias: moe.router_e_bias.opt_addr(),
+        e_bias: moe.router_e_bias.opt_addr().unwrap_or(0),
         out_ids: sc.d_router_ids.addr,
         out_wts: sc.d_router_wts.addr,
-        out_keff: Some(sc.d_router_keff.addr),
+        out_keff: sc.d_router_keff.addr,
         m: m_i32,
         hidden: ctx.cfg.hidden_size as i32,
         num_experts: ctx.cfg.num_experts as i32,
         top_k: ctx.cfg.num_experts_per_tok as i32,
         n_group: ctx.cfg.n_group as i32,
         topk_group: ctx.cfg.topk_group as i32,
-        norm_topk_prob: ctx.cfg.norm_topk_prob,
+        norm_topk_prob: u32::from(ctx.cfg.norm_topk_prob),
         routed_scaling_factor: ctx.cfg.routed_scaling_factor,
+        ..Default::default()
     };
     {
         let sink = backend.compute_sink()?;

@@ -7,6 +7,10 @@ use crate::hot_kernels::HotKernel;
 use crate::launch_args;
 use crate::memory::typed_buf::{DevBufMut, DevBufRef};
 use crate::ops_common::{ceil_div, clamp_split_k_pow2, wg_tiles_slm, SplitKPolicy};
+use crate::pack::pod_abi::{
+    FusedGateUpSiluPrefillSlmParams, Q8G128LinearParams, Q8GateUpSiluParams,
+    W4a16DpasPrefillSlmParams,
+};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 /// FP16 dense projection output mode.
@@ -61,19 +65,6 @@ define_args! {
         "Batch size (`1..=4`)." m: i32,
         "Output width (`n > 0`, `% 16 == 0`)." n: i32,
         "Input width (`k > 0`, `% 128 == 0`)." k: i32,
-    }
-
-    /// Typed arguments for [`W4a16Kernels::q8_g128_gate_up_silu_f16`].
-    pub struct Q8GateUpSiluArgs {
-        "Input activations `[m, in_features]` FP16." x: u64,
-        "Gate packed Q8_0_G128 weights." gate_qw: u64,
-        "Gate FP16 group scales." gate_sc: u64,
-        "Up packed Q8_0_G128 weights." up_qw: u64,
-        "Up FP16 group scales." up_sc: u64,
-        "Output `[m, inter_features]` FP16." out: u64,
-        "Batch size (`m > 0`)." m: i32,
-        "Intermediate width (`> 0`, `% 16 == 0`)." inter_features: i32,
-        "Input width (`> 0`, `% 128 == 0`)." in_features: i32,
     }
 }
 
@@ -368,13 +359,28 @@ impl W4a16Kernels<'_> {
         }
         if m >= 32 {
             let (num_m_wgs, num_n_wgs) = (ceil_div(m, 128), ceil_div(num_n_tiles, 8));
+            let params = W4a16DpasPrefillSlmParams {
+                x,
+                qweight,
+                scales,
+                residual_add: if is_split { 0 } else { residual_add },
+                y: if is_split { 0 } else { y },
+                m,
+                n,
+                k,
+                num_n_tiles,
+                num_k_groups,
+                total_chunks: num_k_groups * 4,
+                num_m_wgs,
+                num_n_wgs,
+            };
+            let pod = params.to_le_bytes();
             return dispatch_kernel!(
                 self.0, sink, hot: HotKernel::W4a16DpasPrefillSlm { split: is_split },
                 1d(32, (num_m_wgs * num_n_wgs) as u32),
                 [
-                    synthetic: synthetic, i32: num_n_wgs, i32: num_m_wgs, i32: num_n_tiles, i32: m, i32: k, i32: num_k_groups,
-                    ptr: scales, ptr: qweight, ptr: x, i32: num_k_groups * 4,
-                    if let Some(sp) = sp_bytes => { pod: &sp } else { i32: n, ptr: residual_add, ptr: y },
+                    synthetic: synthetic,
+                    if let Some(sp) = sp_bytes => { pod: &pod, pod: &sp } else { pod: &pod },
                 ],
                 signal, wait
             );
@@ -498,11 +504,24 @@ impl W4a16Kernels<'_> {
         }
         if m >= 24 {
             let (num_m_wgs, num_n_wgs) = (ceil_div(m, 64), ceil_div(num_tiles, 4));
+            let params = FusedGateUpSiluPrefillSlmParams {
+                x,
+                qw_interleaved,
+                sc_interleaved,
+                out_mid,
+                m,
+                inter,
+                hidden,
+                num_tiles,
+                num_k_groups: num_kg,
+                padded_k_groups: 0,
+                num_m_wgs,
+                num_n_wgs,
+            };
             return dispatch_kernel!(
                 self.0, sink, hot: HotKernel::FusedGateUpSiluPrefillSlm,
                 1d(16, num_m_wgs * num_n_wgs),
-                [i32: num_n_wgs, i32: num_m_wgs, i32: num_tiles, i32: m, i32: num_kg,
-                 ptr: sc_interleaved, ptr: qw_interleaved, ptr: x, i32: hidden, ptr: out_mid, i32: inter]
+                [pod: &params.to_le_bytes()]
             );
         }
         dispatch_kernel!(
@@ -559,7 +578,7 @@ impl W4a16Kernels<'_> {
     pub fn q8_g128_gate_up_silu_f16<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &Q8GateUpSiluArgs,
+        p: &Q8GateUpSiluParams,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -568,14 +587,14 @@ impl W4a16Kernels<'_> {
         let split_k = SplitKPolicy::q8(num_k_groups);
         let split_k_idx = HotKernel::q8_linear_sk_idx(split_k).unwrap_or(0);
         let wg_tiles = 16 / split_k;
+        let mut params = *p;
+        params.num_n_tiles = num_n_tiles;
+        params.num_k_groups = num_k_groups;
+        params.kg_per_split = ceil_div(num_k_groups, split_k);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Q8G128GateUpSiluF16 { split_k_idx },
             2d((16, 1), (ceil_div(num_n_tiles, wg_tiles) as u32, p.m as u32)),
-            [
-                i32: ceil_div(num_k_groups, split_k), i32: num_k_groups, i32: num_n_tiles,
-                ptr: p.x, i32: p.in_features, ptr: p.gate_qw, ptr: p.up_qw, ptr: p.gate_sc,
-                ptr: p.up_sc, i32: p.inter_features, ptr: p.out,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -684,43 +703,50 @@ impl W4a16Kernels<'_> {
         );
         let residual_add = p.residual.resolve_addr(out, need_y, "q8_g128_linear_f16")?;
         let (num_n_tiles, num_k_groups) = (p.out_features / 16, p.in_features / 128);
+        let mut params = Q8G128LinearParams {
+            x,
+            qweight,
+            scales,
+            bias: bias.unwrap_or(0),
+            residual_add: residual_add.unwrap_or(0),
+            out,
+            m: p.m,
+            out_features: p.out_features,
+            in_features: p.in_features,
+            num_n_tiles,
+            num_k_groups,
+            kg_per_split: 0,
+            num_m_wgs: 0,
+            num_n_wgs: 0,
+        };
         if p.m > 8 {
             let (num_m_wgs, num_n_wgs) = (ceil_div(p.m, 128), ceil_div(num_n_tiles, 8));
+            params.num_m_wgs = num_m_wgs;
+            params.num_n_wgs = num_n_wgs;
             return dispatch_kernel!(
                 self.0, sink, hot: HotKernel::Q8G128DpasPrefillSlm,
                 1d(32, (num_m_wgs * num_n_wgs) as u32),
-                [
-                    synthetic: synthetic, i32: num_n_wgs, i32: num_m_wgs, i32: num_n_tiles, i32: p.m, i32: p.in_features,
-                    i32: num_k_groups, ptr: scales, ptr: qweight, ptr: x, i32: num_k_groups * 4,
-                    opt: bias, i32: p.out_features, opt: residual_add, ptr: out,
-                ],
+                [synthetic: synthetic, pod: &params.to_le_bytes()],
                 signal, wait
             );
         }
         let split_k = SplitKPolicy::q8(num_k_groups);
         let split_k_idx = HotKernel::q8_linear_sk_idx(split_k).unwrap_or(0);
         let (kg_per_split, wg_tiles) = (ceil_div(num_k_groups, split_k), 16 / split_k);
+        params.kg_per_split = kg_per_split;
         let num_wgs = ceil_div(num_n_tiles, wg_tiles) as u32;
         if (2..=8).contains(&p.m) {
             return dispatch_kernel!(
                 self.0, sink, hot: HotKernel::Q8G128LinearF16Verify { m_idx: (p.m - 2) as usize, split_k_idx },
                 1d(16, num_wgs),
-                [
-                    synthetic: synthetic, i32: kg_per_split, i32: num_k_groups, i32: num_n_tiles, ptr: qweight, ptr: x,
-                    i32: p.in_features, ptr: scales, opt: bias, i32: p.out_features,
-                    opt: residual_add, ptr: out,
-                ],
+                [synthetic: synthetic, pod: &params.to_le_bytes()],
                 signal, wait
             );
         }
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Q8G128LinearF16 { split_k_idx },
             2d((16, 1), (num_wgs, p.m as u32)),
-            [
-                synthetic: synthetic, i32: kg_per_split, i32: num_k_groups, i32: num_n_tiles, ptr: x, i32: p.in_features,
-                ptr: qweight, ptr: scales, i32: p.out_features, opt: bias, opt: residual_add,
-                ptr: out,
-            ],
+            [synthetic: synthetic, pod: &params.to_le_bytes()],
             signal, wait
         )
     }

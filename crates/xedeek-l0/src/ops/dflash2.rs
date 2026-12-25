@@ -4,7 +4,8 @@ use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::hot_kernels::HotKernel;
 use crate::pack::pod_abi::{
-    Dflash2FusedQkvBidirAttnParams, Dflash2FusedRmsnormConvPrepParams, Dflash2RmsnormF32ToF16Params,
+    Dflash2FusedConvFinishRmsnormParams, Dflash2FusedQkvBidirAttnParams,
+    Dflash2FusedRmsnormConvPrepParams, Dflash2KvAppendParams, Dflash2RmsnormF32ToF16Params,
 };
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
@@ -14,21 +15,6 @@ const DFLASH2_TOPK: i32 = 16;
 const DFLASH2_TOPK_BLOCKS: u32 = 32;
 
 define_args! {
-    /// Typed arguments for [`Dflash2Kernels::dflash2_kv_append`].
-    pub struct Dflash2KvAppendArgs {
-        "Projected context K/V input buffer `[m, 2 * n_kv_heads * 128]` FP16." kv_in: u64,
-        "Optional per-head K RMSNorm weight." k_norm: Option<u64>,
-        "Optional 2D factored RoPE low-frequency table." rope_lo: Option<u64>,
-        "Optional 2D factored RoPE high-frequency table." rope_hi: Option<u64>,
-        "Destination circular K context cache." k_ctx: u64,
-        "Destination circular V context cache." v_ctx: u64,
-        "Token count to append (`m > 0`)." m: i32,
-        "Starting sequence position." pos_start: i32,
-        "Number of KV heads (`> 0`)." n_kv_heads: i32,
-        "Circular KV ring capacity (`>= 0`, `0` = linear)." kv_ring_cap: i32,
-        "RMSNorm epsilon." rms_eps: f32,
-    }
-
     /// Typed arguments for [`Dflash2Kernels::dflash2_fused_conv_proj_prep`].
     pub struct Dflash2FusedConvProjPrepArgs {
         "Normalized input activations `[block_size, hidden]` FP16." norm_x: u64,
@@ -39,21 +25,6 @@ define_args! {
         "Output prepared conv activations `[block_size, hidden]` FP16." out_conv_f16: u64,
         "Block size (`1..=8`)." block_size: i32,
         "Hidden width (`>= 256`, `% 256 == 0`)." hidden: i32,
-    }
-
-    /// Typed arguments for [`Dflash2Kernels::dflash2_fused_conv_finish_rmsnorm`].
-    pub struct Dflash2FusedConvFinishRmsnormArgs {
-        "Sublayer output buffer `[block_size, hidden]` FP16." x_in: u64,
-        "Optional finish-side base conv kernel weights." base_kernel_finish: Option<u64>,
-        "Optional delta conv kernels from prep stage." delta_kernels: Option<u64>,
-        "In-place FP32 residual buffer `[block_size, hidden]`." residual_f32: u64,
-        "Next-layer RMSNorm weight vector `[hidden]`." norm_w: u64,
-        "Output normalized activations FP16." out_norm_f16: u64,
-        "Block size (`1..=16`)." block_size: i32,
-        "Hidden width (`64..=8192`, `% 64 == 0`)." hidden: i32,
-        "RMSNorm epsilon." eps: f32,
-        "First row offset to normalize." norm_row_offset: i32,
-        "Number of rows to normalize (`< 0` = `block_size - norm_row_offset`)." norm_rows: i32,
     }
 
     /// Typed arguments for [`Dflash2Kernels::dflash2_topk_candidates`].
@@ -118,7 +89,7 @@ impl Dflash2Kernels<'_> {
     pub fn dflash2_kv_append<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &Dflash2KvAppendArgs,
+        p: &Dflash2KvAppendParams,
     ) -> L0Result<()> {
         ensure_l0_arg!(
             p.m > 0 && p.n_kv_heads > 0 && p.kv_ring_cap >= 0,
@@ -126,11 +97,13 @@ impl Dflash2Kernels<'_> {
             p.m,
             p.n_kv_heads
         );
+        let mut params = *p;
+        params.kv_dim = p.n_kv_heads * DFLASH2_HEAD_DIM;
+        params.ring_mask = power_of_two_mask(p.kv_ring_cap);
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Dflash2KvAppend, 2d((1, 1), (p.n_kv_heads as u32, p.m as u32)),
-            [i32: p.pos_start, i32: power_of_two_mask(p.kv_ring_cap), i32: p.kv_ring_cap,
-             i32: p.n_kv_heads * DFLASH2_HEAD_DIM, i32: p.n_kv_heads, ptr: p.kv_in, opt: p.k_norm,
-             opt: p.rope_lo, opt: p.rope_hi, f32: p.rms_eps, ptr: p.k_ctx, ptr: p.v_ctx]
+            [pod: &params.to_le_bytes()]
         )
     }
 
@@ -282,7 +255,7 @@ impl Dflash2Kernels<'_> {
     pub fn dflash2_fused_conv_finish_rmsnorm<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &Dflash2FusedConvFinishRmsnormArgs,
+        p: &Dflash2FusedConvFinishRmsnormParams,
     ) -> L0Result<()> {
         ensure_l0_arg!(
             (1..=16).contains(&p.block_size)
@@ -298,15 +271,20 @@ impl Dflash2Kernels<'_> {
             p.norm_rows
         };
         let (idx, threads) = dflash2_rms_tier(p.hidden);
-        let has_conv = p.base_kernel_finish.is_some() && p.delta_kernels.is_some();
+        let has_conv = p.base_kernel_finish != 0 && p.delta_kernels != 0;
+        let mut params = *p;
+        if !has_conv {
+            params.base_kernel_finish = 0;
+            params.delta_kernels = 0;
+        }
+        params.num_groups = p.hidden / DFLASH2_CONV_GROUP;
+        params.chunks64 = p.hidden / 64;
+        params.norm_rows = eff_norm_rows;
+        params.inv_hidden = 1.0 / (p.hidden as f32);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Dflash2FusedConvFinishRmsnorm { idx, has_conv },
             2d((threads, 1), (1, p.block_size as u32)),
-            [i32: p.hidden,
-             if has_conv => { i32: p.hidden / DFLASH2_CONV_GROUP },
-             i32: p.norm_row_offset, i32: eff_norm_rows, i32: p.hidden / 64, ptr: p.x_in,
-             if has_conv => { opt: p.base_kernel_finish, opt: p.delta_kernels },
-             ptr: p.residual_f32, ptr: p.norm_w, f32: 1.0 / (p.hidden as f32), f32: p.eps, ptr: p.out_norm_f16]
+            [pod: &params.to_le_bytes()]
         )
     }
 

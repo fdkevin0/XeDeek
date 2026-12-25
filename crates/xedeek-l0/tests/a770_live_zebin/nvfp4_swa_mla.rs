@@ -2,9 +2,10 @@ use half::f16;
 use xedeek_core::quant::nvfp4::{ref_gemm_nvfp4_g16, Nvfp4G16Spec};
 use xedeek_l0::{
     Gqa64SinkKernels, Gqa64SinkParams, KernelUnit, LoopKernels, MlaAbsorbedDecodeParams,
-    MlaFlashPrefillParams, MlaKernels, MlaRouterArgs, MoeDownReduceArgs, MoeDownSconvResParams,
-    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeM1DownAccumParams, MoeM1GateUpParams,
-    Nvfp4Kernels, SwaAttnDecodeParams, SwaAttnVerifyParams,
+    MlaFlashPrefillParams, MlaKernels, MlaRouterNoAuxTcParams, MoeDownReduceArgs,
+    MoeDownSconvResParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
+    MoeM1DownAccumParams, MoeM1GateUpParams, Nvfp4Kernels, SwaAttnDecodeParams,
+    SwaAttnVerifyParams,
 };
 
 use crate::harness::{cosine_sim_f32, f16_bits, f16_vec, f32_vec, make_nvfp4_matrix, GpuTestCtx};
@@ -879,26 +880,26 @@ fn live_a770_mla_router_m1_parity() {
         let (d_wts_ref, d_wts_m1) = g.alloc_pair(top_k * 4);
 
         let (mla, c) = (MlaKernels::new(&g.catalog), g.rt.compute().unwrap());
-        let base_args = MlaRouterArgs {
+        let base_args = MlaRouterNoAuxTcParams {
             x: d_x.addr,
             gate_w: d_w.addr,
-            e_bias: Some(d_b.addr),
+            e_bias: d_b.addr,
             out_ids: d_ids_ref.addr,
             out_wts: d_wts_ref.addr,
-            out_keff: None,
             m: 1,
             hidden: hidden as i32,
             num_experts: num_experts as i32,
             top_k: top_k as i32,
             n_group: n_group as i32,
             topk_group: topk_group as i32,
-            norm_topk_prob: true,
+            norm_topk_prob: 1,
             routed_scaling_factor: 1.8,
+            ..Default::default()
         };
         mla.router_noaux_tc(c, &base_args, None, &[]).unwrap();
         mla.router_noaux_tc_m1(
             c,
-            &MlaRouterArgs {
+            &MlaRouterNoAuxTcParams {
                 out_ids: d_ids_m1.addr,
                 out_wts: d_wts_m1.addr,
                 ..base_args

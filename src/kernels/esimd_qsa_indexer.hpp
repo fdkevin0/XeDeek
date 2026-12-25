@@ -601,44 +601,26 @@ ESIMD_INLINE void qsa_indexer_prep_qk_body(int tid, const sycl::half* qk_f16, co
 
 }  // namespace
 
-sycl::event launch_qsa_indexer_prep_qk(sycl::queue& q, const sycl::half* qk_f16,
-                                       const float* q_norm, const float* k_norm, float* q_idx_out,
-                                       float* k_idx_cache, int m, int pos_start_imm,
-                                       const int32_t* pos_start_dev, int num_q_heads, int head_dim,
-                                       int compress, float eps) {
-  const int row_stride = (num_q_heads + 1) * head_dim;
-  const float inv_compress = 1.0f / static_cast<float>(compress);
-  const float inv_hd = 1.0f / static_cast<float>(head_dim);
-
+sycl::event launch_qsa_indexer_prep_qk(sycl::queue& q, ::xedeek::QsaIndexerPrepQkParams p) {
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(5u), sycl::range<1>(5u)),
-      [q_idx_out, qk_f16, m, row_stride, q_norm, inv_hd, eps, k_idx_cache, pos_start_dev,
-       pos_start_imm, compress, k_norm, inv_compress](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        qsa_indexer_prep_qk_body<false>(static_cast<int>(item.get_local_id(0)), qk_f16, q_norm,
-                                        k_norm, q_idx_out, k_idx_cache, nullptr, m, pos_start_imm,
-                                        pos_start_dev, row_stride, compress, inv_compress, inv_hd,
-                                        eps);
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        qsa_indexer_prep_qk_body<false>(
+            static_cast<int>(item.get_local_id(0)), static_cast<const sycl::half*>(p.qk_f16),
+            p.q_norm, p.k_norm, p.q_idx_out, p.k_idx_cache, nullptr, p.m, p.pos_start_imm,
+            p.pos_start_dev, p.row_stride, p.compress, p.inv_compress, p.inv_hd, p.eps);
       });
 }
 
-sycl::event launch_qsa_indexer_prep_qk_batched(sycl::queue& q, const sycl::half* qk_f16,
-                                               const float* q_norm, const float* k_norm,
-                                               float* q_idx_out, float* k_idx_cache,
-                                               float* k_idx_causal_out, int m, int pos_start_imm,
-                                               const int32_t* pos_start_dev, int num_q_heads,
-                                               int head_dim, int compress, float eps) {
-  const int row_stride = (num_q_heads + 1) * head_dim;
-  const float inv_compress = 1.0f / static_cast<float>(compress);
-  const float inv_hd = 1.0f / static_cast<float>(head_dim);
-
+sycl::event launch_qsa_indexer_prep_qk_batched(sycl::queue& q, ::xedeek::QsaIndexerPrepQkParams p) {
   return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(5u), sycl::range<1>(5u)),
-                        [q_idx_out, q_norm, m, qk_f16, row_stride, inv_hd, eps, k_idx_cache, k_norm,
-                         pos_start_dev, pos_start_imm, compress, inv_compress,
-                         k_idx_causal_out](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
                           qsa_indexer_prep_qk_body<true>(
-                              static_cast<int>(item.get_local_id(0)), qk_f16, q_norm, k_norm,
-                              q_idx_out, k_idx_cache, k_idx_causal_out, m, pos_start_imm,
-                              pos_start_dev, row_stride, compress, inv_compress, inv_hd, eps);
+                              static_cast<int>(item.get_local_id(0)),
+                              static_cast<const sycl::half*>(p.qk_f16), p.q_norm, p.k_norm,
+                              p.q_idx_out, p.k_idx_cache, p.k_idx_causal_out, p.m, p.pos_start_imm,
+                              p.pos_start_dev, p.row_stride, p.compress, p.inv_compress, p.inv_hd,
+                              p.eps);
                         });
 }
 
