@@ -254,35 +254,38 @@ where
     Ok(())
 }
 
-/// Packs routed prefill tokens into `MoeMetaMut` hot groups (8 tokens/group) and builds
-/// flat CSR cold-expert arrays in `sc`. Shared by `flash_next` and `MoeExecutor`.
-pub(crate) fn pack_prefill_hot_and_cold_groups(
+/// Packs routed prefill tokens for one chunk (`tok_base..tok_base + cm`) into optional
+/// `MoeMetaMut` hot groups (8 tokens/group) while appending cold hits into `sc.cold_{cnt,pairs}`.
+pub(crate) fn pack_prefill_chunk_hot_and_cold(
     residency: &mut ExpertResidencyTracker,
     sc: &mut PrefillMoeScratch,
-    meta_bytes: &mut [u8],
+    meta_bytes: Option<&mut [u8]>,
     slot_row: &[i16],
-    (layer, m, num_e, top_k): (usize, usize, usize, usize),
+    (layer, tok_base, cm, num_e, top_k): (usize, usize, usize, usize, usize),
     (can_hot, record_residency): (bool, bool),
     pack: (&[i32], &[f32], Option<&[i32]>),
 ) -> Result<usize, EngineError> {
-    let mut meta = MoeMetaMut::from_bytes_mut(
-        &mut meta_bytes[..SIZEOF_PREFILL_MOE_META],
-        PREFILL_META_MAX_GROUPS,
-        PREFILL_CHUNK_M,
-        m,
-    );
-    sc.hot_eid_to_grp[..num_e].fill(-1);
-    sc.cold_cnt[..num_e].fill(0);
-    sc.cold_pairs.clear();
+    let mut meta = meta_bytes.map(|b| {
+        MoeMetaMut::from_bytes_mut(
+            &mut b[..SIZEOF_PREFILL_MOE_META],
+            PREFILL_META_MAX_GROUPS,
+            PREFILL_CHUNK_M,
+            cm,
+        )
+    });
+    if can_hot && meta.is_some() {
+        sc.hot_eid_to_grp[..num_e].fill(-1);
+    }
     let (mut ng, mut pair_cur) = (0usize, 0i32);
     route_prefill_tokens(
         residency,
         sc,
         slot_row,
-        (layer, num_e, top_k, 0, m),
-        (can_hot, record_residency),
+        (layer, num_e, top_k, tok_base, cm),
+        (can_hot && meta.is_some(), record_residency),
         pack,
         |sc, ti, eu, slot, wt| {
+            let Some(ref mut meta) = meta else { return };
             let mut g = sc.hot_eid_to_grp[eu];
             if g < 0 || meta.group_is_full(g as usize) {
                 if ng >= PREFILL_META_MAX_GROUPS {
@@ -295,6 +298,31 @@ pub(crate) fn pack_prefill_hot_and_cold_groups(
             meta.push_group_pair(g as usize, ti, pair_cur, wt);
             pair_cur += 1;
         },
+    )?;
+    Ok(ng)
+}
+
+/// Packs routed prefill tokens into `MoeMetaMut` hot groups (8 tokens/group) and builds
+/// flat CSR cold-expert arrays in `sc`. Shared by `flash_next` and `MoeExecutor`.
+pub(crate) fn pack_prefill_hot_and_cold_groups(
+    residency: &mut ExpertResidencyTracker,
+    sc: &mut PrefillMoeScratch,
+    meta_bytes: &mut [u8],
+    slot_row: &[i16],
+    (layer, m, num_e, top_k): (usize, usize, usize, usize),
+    (can_hot, record_residency): (bool, bool),
+    pack: (&[i32], &[f32], Option<&[i32]>),
+) -> Result<usize, EngineError> {
+    sc.cold_cnt[..num_e].fill(0);
+    sc.cold_pairs.clear();
+    let ng = pack_prefill_chunk_hot_and_cold(
+        residency,
+        sc,
+        Some(meta_bytes),
+        slot_row,
+        (layer, 0, m, num_e, top_k),
+        (can_hot, record_residency),
+        pack,
     )?;
     sc.build_csr_cold(num_e);
     Ok(ng)

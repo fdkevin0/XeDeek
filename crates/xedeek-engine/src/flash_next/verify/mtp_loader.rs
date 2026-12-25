@@ -21,7 +21,10 @@ use crate::causal_target::{
 };
 use crate::dflash2::loader::{DFLASH2_TOPK, DFLASH2_TOPK_BLOCKS};
 use crate::flash_next::loader::ple::upload_dhc_packed_pass;
-use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, QsaLayerDeviceWeights};
+use crate::flash_next::model_types::{
+    DevSlice, DynamicHcDeviceWeights, HcLayerWeights, LayerDeviceWeights, QsaLayerDeviceWeights,
+    SharedExpertWeights, TokenMixerDeviceWeights,
+};
 use crate::flash_next::prep::budget::MAX_VERIFY_M;
 use crate::flash_next::prep::kv_paged::KvPageLayout;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
@@ -50,13 +53,6 @@ pub(crate) const fn effective_mtp_kv_ctx(model_max_ctx: usize) -> usize {
     }
 }
 
-/// Backing storage for MTP's 1-layer routed experts (`GpuResident` on `<=35B`, `HostCpu` on `180B+`).
-pub(crate) enum MtpRoutedExperts {
-    /// `(hot_experts, d_slot_table)`.
-    GpuResident(HotExpertSlices, DevSlice),
-    HostCpu(OwnedLayerExperts),
-}
-
 /// All GPU weights and host vocab map loaded directly from Qwen4 Native MTP HF weights.
 pub(crate) struct MtpDeviceWeights {
     pub(crate) weight_arena: DeviceArena,
@@ -64,15 +60,11 @@ pub(crate) struct MtpDeviceWeights {
     pub(crate) pre_fc_norm: [DevSlice; 2],
     /// `[fc_embed, fc_hidden]`.
     pub(crate) fc: [LinearWeight; 2],
-    /// `[attn_dhc, mlp_dhc, final_dhc]`.
-    pub(crate) dhc: [DynamicHcDeviceWeights; 3],
-    pub(crate) qsa: QsaLayerDeviceWeights,
-    /// `[shared_gu, shared_dn]`.
-    pub(crate) shared: [LinearWeight; 2],
-    pub(crate) shared_gate_w: DevSlice,
-    pub(crate) router_w: DevSlice,
-    pub(crate) router_bias: DevSlice,
-    pub(crate) experts: MtpRoutedExperts,
+    pub(crate) layer: LayerDeviceWeights,
+    pub(crate) final_dhc: DynamicHcDeviceWeights,
+    pub(crate) d_slot_table: DevSlice,
+    /// Host-CPU routed expert bank (`180B+` offload; `None` when GPU-resident).
+    pub(crate) host_experts: Option<OwnedLayerExperts>,
     /// `[gu_quant, dn_quant]`.
     pub(crate) moe_quants: [ExpertQuant; 2],
     pub(crate) lm_head: LinearWeight,
@@ -261,7 +253,7 @@ fn load_mtp_experts_pass(
     cfg: &ModelConfig,
     [gq, dq]: [ExpertQuant; 2],
     gpu_experts: bool,
-) -> Result<MtpRoutedExperts, EngineError> {
+) -> Result<(HotExpertSlices, DevSlice, Option<OwnedLayerExperts>), EngineError> {
     let (h, ne, mi) = (
         cfg.hidden_size as usize,
         cfg.num_experts as usize,
@@ -276,7 +268,7 @@ fn load_mtp_experts_pass(
         DevSlice::null()
     };
     if !p.is_upload() {
-        return Ok(MtpRoutedExperts::GpuResident(hot, d_slots));
+        return Ok((hot, d_slots, None));
     }
     let (gu, dn) = load_moe_experts_layer(
         p.loader()?,
@@ -289,13 +281,79 @@ fn load_mtp_experts_pass(
         p.fp8_block(),
     )?;
     if !gpu_experts {
-        return Ok(MtpRoutedExperts::HostCpu(OwnedLayerExperts::from_banks(
-            gu, dn,
-        )));
+        return Ok((hot, d_slots, Some(OwnedLayerExperts::from_banks(gu, dn))));
     }
     let eids: Vec<u32> = (0..ne as u32).collect();
     p.upload_with(|a, l, r| upload_initial_hot_experts(a, l, r, &hot, &eids, &gu, &dn, lens))?;
-    Ok(MtpRoutedExperts::GpuResident(hot, d_slots))
+    Ok((hot, d_slots, None))
+}
+
+fn load_mtp_layer_pass(
+    p: &mut WeightPass<'_>,
+    cfg: &ModelConfig,
+    moe_quants: [ExpertQuant; 2],
+    gpu_experts: bool,
+) -> Result<(LayerDeviceWeights, DevSlice, Option<OwnedLayerExperts>), EngineError> {
+    let (h, num_e, fp8, ld) = (
+        cfg.hidden_size as usize,
+        cfg.num_experts as usize,
+        p.fp8_block(),
+        p.loader()?,
+    );
+    let [g, u] =
+        ["mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"].map(|k| p.key(k).into_owned());
+    let (has_sh, si) = (
+        ld.has(&format!("{g}.weight")),
+        cfg.shared_inter.max(128) as usize,
+    );
+    let (shg, rb) = (
+        "mlp.shared_expert_gate.weight",
+        "mlp.gate.e_score_correction_bias",
+    );
+    let shared_expert = has_sh
+        .then(|| -> Result<SharedExpertWeights, EngineError> {
+            let q = WeightQuant::from_tensor_dtype(probe_gate_up_dtype(ld, &g, &u, W4_DT))?;
+            let gu = p.custom_packed(q, 2 * si, h, || {
+                Ok(load_fused_gate_up(ld, &g, &u, W4_DT, fp8)?)
+            })?;
+            let dn = p.linear_probed("mlp.shared_expert.down_proj", W4_DT, h, si)?;
+            let gate_w = p.f16_if(ld.has(&p.key(shg)), shg, h)?;
+            Ok(SharedExpertWeights {
+                gu_quant: gu.quant,
+                gu_w: gu.w,
+                gu_s: gu.s,
+                gu_gs: DevSlice::null(),
+                dn,
+                gate_w,
+            })
+        })
+        .transpose()?;
+    let attn_hc = HcLayerWeights {
+        dhc: load_mtp_dhc_pass(p, "attn_hyper_connection", true, h)?,
+        ..Default::default()
+    };
+    let mlp_hc = HcLayerWeights {
+        dhc: load_mtp_dhc_pass(p, "mlp_hyper_connection", true, h)?,
+        ..Default::default()
+    };
+    let qsa = load_mtp_qsa_pass(p, cfg)?;
+    let router_w = p.f16("mlp.gate.weight", num_e * h)?;
+    let router_bias = p.f32_if(ld.has(&p.key(rb)), rb, num_e)?;
+    let (hot_experts, d_slot_table, host_experts) =
+        load_mtp_experts_pass(p, cfg, moe_quants, gpu_experts)?;
+    Ok((
+        LayerDeviceWeights {
+            attn_hc,
+            mlp_hc,
+            mixer: TokenMixerDeviceWeights::Qsa(qsa),
+            shared_expert,
+            router_w,
+            router_bias,
+            hot_experts,
+        },
+        d_slot_table,
+        host_experts,
+    ))
 }
 
 fn load_mtp_weights_pass(
@@ -305,11 +363,7 @@ fn load_mtp_weights_pass(
     gpu_experts: bool,
     (lm_dir, active_vocab, vmap_u32): (&Path, usize, &[u32]),
 ) -> Result<MtpDeviceWeights, EngineError> {
-    let (h, num_e, fp8) = (
-        cfg.hidden_size as usize,
-        cfg.num_experts as usize,
-        p.fp8_block(),
-    );
+    let (h, fp8) = (cfg.hidden_size as usize, p.fp8_block());
     let pre_fc_norm = [
         p.norm("mtp.pre_fc_norm_embedding.weight", true, h)?,
         p.norm("mtp.pre_fc_norm_hidden.weight", true, 4 * h)?,
@@ -348,50 +402,22 @@ fn load_mtp_weights_pass(
     };
     let d_ones_post = p.slice(&[1.0f32; MTP_MAX_M * 4])?;
     let d_vocab_map = p.opt_slice((!vmap_u32.is_empty()).then_some(vmap_u32))?;
-    p.with_prefix("mtp.layers.0", |p| {
-        let ld = p.loader()?;
-        let [g, u] = ["mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"]
-            .map(|k| p.key(k).into_owned());
-        let (has_sh, si) = (
-            ld.has(&format!("{g}.weight")),
-            cfg.shared_inter.max(128) as usize,
-        );
-        let shared = if has_sh {
-            let q = WeightQuant::from_tensor_dtype(probe_gate_up_dtype(ld, &g, &u, W4_DT))?;
-            [
-                p.custom_packed(q, 2 * si, h, || {
-                    Ok(load_fused_gate_up(ld, &g, &u, W4_DT, fp8)?)
-                })?,
-                p.linear_probed("mlp.shared_expert.down_proj", W4_DT, h, si)?,
-            ]
-        } else {
-            [LinearWeight::default(); 2]
-        };
-        let (shg, rb) = (
-            "mlp.shared_expert_gate.weight",
-            "mlp.gate.e_score_correction_bias",
-        );
-        Ok(MtpDeviceWeights {
-            weight_arena: DeviceArena::new(),
-            pre_fc_norm,
-            fc,
-            dhc: [
-                load_mtp_dhc_pass(p, "attn_hyper_connection", true, h)?,
-                load_mtp_dhc_pass(p, "mlp_hyper_connection", true, h)?,
-                final_dhc,
-            ],
-            qsa: load_mtp_qsa_pass(p, cfg)?,
-            shared,
-            shared_gate_w: p.f16_if(has_sh && ld.has(&p.key(shg)), shg, h)?,
-            router_w: p.f16("mlp.gate.weight", num_e * h)?,
-            router_bias: p.f32_if(ld.has(&p.key(rb)), rb, num_e)?,
-            experts: load_mtp_experts_pass(p, cfg, moe_quants, gpu_experts)?,
-            moe_quants,
-            lm_head,
-            d_ones_post,
-            d_vocab_map,
-            vocab_map: vmap_u32.iter().map(|&id| id as i32).collect(),
-        })
+    let (layer, d_slot_table, host_experts) = p.with_prefix("mtp.layers.0", |p| {
+        load_mtp_layer_pass(p, cfg, moe_quants, gpu_experts)
+    })?;
+    Ok(MtpDeviceWeights {
+        weight_arena: DeviceArena::new(),
+        pre_fc_norm,
+        fc,
+        layer,
+        final_dhc,
+        d_slot_table,
+        host_experts,
+        moe_quants,
+        lm_head,
+        d_ones_post,
+        d_vocab_map,
+        vocab_map: vmap_u32.iter().map(|&id| id as i32).collect(),
     })
 }
 

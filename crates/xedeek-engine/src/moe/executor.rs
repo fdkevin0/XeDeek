@@ -233,10 +233,6 @@ impl VerifyRouteBuffer {
         self.pending = false;
     }
 
-    pub(crate) fn entry_mut(&mut self, layer: usize, row: usize) -> &mut VerifyRouteEntry {
-        &mut self.routes[layer * MAX_VERIFY_M + row]
-    }
-
     pub(crate) fn slice_mut(&mut self, l: usize, row: usize, m: usize) -> &mut [VerifyRouteEntry] {
         let start = l * MAX_VERIFY_M + row;
         &mut self.routes[start..start + m]

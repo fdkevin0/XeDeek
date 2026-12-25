@@ -1,11 +1,14 @@
 //! Shared device execution primitives used by `M=1` decode, batched decode, and chunked prefill.
 
-use xedeek_core::quant::kv_q4::KvQ4G32Spec;
-use xedeek_l0::{DeviceBuffer, ImmediateList, MiscKernels, PinnedHostBuffer};
+use xedeek_core::ModelConfig;
+use xedeek_l0::{
+    ComputeSink, DeviceArena, ImmediateList, KernelCatalog, MiscKernels, PinnedHostBuffer,
+};
 
 use crate::flash_next::model_config_types::{DhcFusedLaunchArgs, OP_TAG_DHC};
 use crate::flash_next::model_types::{
     DevSlice, DynamicHcDeviceWeights, LoadedModel, QsaHostSparseKv, QsaLayerKvBuffers,
+    WorkspaceSlices,
 };
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
 use crate::flash_next::prep::qsa_cold_pool::QsaColdBlockPool;
@@ -147,7 +150,8 @@ pub(crate) fn ensure_kv_backing_for_range_slot(
     }
 }
 
-fn copy_kv_quad_d2h(
+/// Copies 4 KV planes (`k_pages`, `v_pages`, `k_scales`, `v_scales`) D2H into `hsk` for QSA layer `qi`.
+pub(crate) fn copy_kv_quad_d2h(
     list: &mut ImmediateList,
     hsk: &mut QsaHostSparseKv,
     kv: &QsaLayerKvBuffers,
@@ -155,13 +159,15 @@ fn copy_kv_quad_d2h(
     [dk, sk, kb]: [usize; 3],
     [ds, ss, sb]: [usize; 3],
 ) -> Result<(), EngineError> {
-    let mut cp = |d: &mut PinnedHostBuffer, doff, s: &DeviceBuffer, soff, n| {
-        list.copy_d2h_at(d, doff, s, soff, n, None, &[])
-    };
-    cp(&mut hsk.host_k_pages[qi], dk, &kv.k_pages, sk, kb)?;
-    cp(&mut hsk.host_v_pages[qi], dk, &kv.v_pages, sk, kb)?;
-    cp(&mut hsk.host_k_scales[qi], ds, &kv.k_scales, ss, sb)?;
-    cp(&mut hsk.host_v_scales[qi], ds, &kv.v_scales, ss, sb)?;
+    let pairs = [
+        (&mut hsk.host_k_pages[qi], &kv.k_pages, dk, sk, kb),
+        (&mut hsk.host_v_pages[qi], &kv.v_pages, dk, sk, kb),
+        (&mut hsk.host_k_scales[qi], &kv.k_scales, ds, ss, sb),
+        (&mut hsk.host_v_scales[qi], &kv.v_scales, ds, ss, sb),
+    ];
+    for (dst, src, doff, soff, n) in pairs {
+        list.copy_d2h_at(dst, doff, src, soff, n, None, &[])?;
+    }
     Ok(())
 }
 
@@ -172,13 +178,11 @@ fn copy_vram_kv_layers_to_host(
 ) -> Result<bool, EngineError> {
     ensure_vram_kv_tokens(model, slot, n_tok)?;
     let n_pages = n_tok.div_ceil(KV_PAGE_TOKENS);
-    let (n_kvh, hd) = (
+    let (pk_b, ps_b) = crate::kv::paged::kv_page_byte_strides(
+        model.kv_quant,
         model.config.num_key_value_heads as usize,
         model.config.head_dim as usize,
     );
-    let pk_b = n_kvh * KV_PAGE_TOKENS * KvQ4G32Spec::data_bytes_per_head_token(model.kv_quant, hd);
-    let ps_b =
-        n_kvh * KV_PAGE_TOKENS * KvQ4G32Spec::scale_halves_per_head_token(model.kv_quant, hd) * 2;
     let pt = model.kv_page_table_host_slot(slot).to_vec();
     let is_id = model.kv_pool.is_none()
         && pt.len() >= n_pages
@@ -203,8 +207,7 @@ fn copy_vram_kv_layers_to_host(
     let list = model.runtime.compute()?;
 
     for (qi, kv) in kv_layers.iter().enumerate() {
-        let mut p_off = 0usize;
-        while p_off < n_pages {
+        for p_off in (0..n_pages).step_by(win) {
             let chunk = (n_pages - p_off).min(win);
             if is_id {
                 copy_kv_quad_d2h(
@@ -244,7 +247,6 @@ fn copy_vram_kv_layers_to_host(
                     )?;
                 }
             }
-            p_off += chunk;
         }
     }
     if !is_nvme {
@@ -289,52 +291,27 @@ pub(crate) fn migrate_vram_kv_to_host_slot(
     Ok(())
 }
 
-/// Returns active `(k_pages, k_scales, v_pages, v_scales, page_table)` GPU-visible addresses for QSA layer `q_idx`.
-#[inline]
-pub(crate) fn kv_backing_addrs(
-    host_sparse_kv: Option<&QsaHostSparseKv>,
-    kv_layers: &[QsaLayerKvBuffers],
-    d_kv_page_table: &DeviceBuffer,
-    q_idx: usize,
-) -> (u64, u64, u64, u64, u64) {
-    if let Some(h) = host_sparse_kv.filter(|h| h.migrated) {
-        (
-            pinned_addr(&h.host_k_pages[q_idx]),
-            pinned_addr(&h.host_k_scales[q_idx]),
-            pinned_addr(&h.host_v_pages[q_idx]),
-            pinned_addr(&h.host_v_scales[q_idx]),
-            h.d_host_page_table.device_addr(),
-        )
-    } else {
-        let kv = &kv_layers[q_idx];
-        (
-            kv.k_pages.device_addr(),
-            kv.k_scales.device_addr(),
-            kv.v_pages.device_addr(),
-            kv.v_scales.device_addr(),
-            d_kv_page_table.device_addr(),
-        )
-    }
-}
-
 /// Returns the GPU-visible virtual address of a USM pinned host buffer.
 #[inline]
 pub(crate) fn pinned_addr(buf: &PinnedHostBuffer) -> u64 {
     (buf.as_bytes().as_ptr() as usize) as u64
 }
 
-fn reset_host_sparse_kv(hsk: &mut QsaHostSparseKv, max_ctx: usize) {
-    hsk.migrated = false;
-    if let Some(ref mut pool) = hsk.cold_pool {
-        pool.reset();
-    }
-    let cap = hsk
-        .slot_caches
-        .first()
-        .map_or(0, HostSparseKvSlotCache::slot_cap);
-    for sc in &mut hsk.slot_caches {
-        sc.ensure_initialized(max_ctx, hsk.slot_cache_begin, cap);
-        sc.reset();
+fn reset_slot_host_state(slot: &mut crate::flash_next::model_types::SlotState, max_ctx: usize) {
+    slot.tok_hist = [0, 0];
+    if let Some(hsk) = slot.host_sparse_kv.as_mut() {
+        hsk.migrated = false;
+        if let Some(ref mut pool) = hsk.cold_pool {
+            pool.reset();
+        }
+        let cap = hsk
+            .slot_caches
+            .first()
+            .map_or(0, HostSparseKvSlotCache::slot_cap);
+        for sc in &mut hsk.slot_caches {
+            sc.ensure_initialized(max_ctx, hsk.slot_cache_begin, cap);
+            sc.reset();
+        }
     }
 }
 
@@ -370,11 +347,7 @@ pub fn reset_slot_state(model: &mut LoadedModel, slot: usize) -> Result<(), Engi
     if slot == 0 {
         model.kv_alloc.reset();
     }
-    let max_ctx = model.max_ctx;
-    model.slots[slot].tok_hist = [0, 0];
-    if let Some(hsk) = model.slots[slot].host_sparse_kv.as_mut() {
-        reset_host_sparse_kv(hsk, max_ctx);
-    }
+    reset_slot_host_state(&mut model.slots[slot], model.max_ctx);
     Ok(())
 }
 
@@ -396,12 +369,40 @@ pub fn reset_states(model: &mut LoadedModel) -> Result<(), EngineError> {
     model.residency.reset_prefill_window(0);
     let max_ctx = model.max_ctx;
     for slot in &mut model.slots {
-        slot.tok_hist = [0, 0];
-        if let Some(hsk) = slot.host_sparse_kv.as_mut() {
-            reset_host_sparse_kv(hsk, max_ctx);
-        }
+        reset_slot_host_state(slot, max_ctx);
     }
     Ok(())
+}
+
+/// Replicates FP16 token embeddings across 4 HC streams into `dst` and overlays multimodal tokens.
+pub(crate) fn fill_replicated_embeddings(
+    raw: &[u8],
+    cfg: &ModelConfig,
+    mm: Option<&crate::flash_next::multimodal::ActiveMultimodalState>,
+    toks: &[i32],
+    pos_start: usize,
+    dst: &mut [u8],
+    mut clamped_out: Option<&mut [i32]>,
+) {
+    let (h, vmax) = (
+        cfg.hidden_size as usize,
+        cfg.vocab_size.saturating_sub(1) as i32,
+    );
+    let emb_b = h * 2;
+    for (ti, &tok) in toks.iter().enumerate() {
+        let c = tok.clamp(0, vmax);
+        if let Some(out) = clamped_out.as_deref_mut() {
+            out[ti] = c;
+        }
+        let src = &raw[(c as usize) * emb_b..(c as usize + 1) * emb_b];
+        for s in 0..4 {
+            let b = (ti * 4 + s) * emb_b;
+            dst[b..b + emb_b].copy_from_slice(src);
+        }
+    }
+    if let Some(mm) = mm {
+        mm.overlay_embeddings(pos_start, toks.len(), h, dst);
+    }
 }
 
 /// Stages `[m, 4, hidden]` FP16 replicated embeddings into `ws.x_hc`,
@@ -417,23 +418,17 @@ pub fn stage_token_embeddings(
             "stage_token_embeddings invalid batch size {m}"
         )));
     }
-    let hidden = model.config.hidden_size as usize;
-    let emb_b = hidden * 2;
+    let emb_b = (model.config.hidden_size as usize) * 2;
     model.step_tracker.record_embed_read((m * emb_b) as u64);
-    let vmax = model.config.vocab_size.saturating_sub(1) as i32;
-    let raw = model.embed_tokens_f16.as_slice();
-    let dst = model.staging.h_embed_stage.as_bytes_mut();
-    for (ti, &tok) in toks.iter().enumerate() {
-        let src_off = (tok.clamp(0, vmax) as usize) * emb_b;
-        let src = &raw[src_off..src_off + emb_b];
-        let base = ti * 4 * emb_b;
-        for s in 0..4 {
-            dst[base + s * emb_b..base + (s + 1) * emb_b].copy_from_slice(src);
-        }
-    }
-    if let Some(ref mm) = model.active_multimodal {
-        mm.overlay_embeddings(pos_start, m, hidden, dst);
-    }
+    fill_replicated_embeddings(
+        &model.embed_tokens_f16,
+        &model.config,
+        model.active_multimodal.as_ref(),
+        toks,
+        pos_start,
+        model.staging.h_embed_stage.as_bytes_mut(),
+        None,
+    );
     let list = model.runtime.compute()?;
     model.ws.x_hc.copy_h2d(
         &mut model.workspace_arena,
@@ -447,137 +442,115 @@ pub fn stage_token_embeddings(
     Ok(())
 }
 
-/// Runs Dynamic Hyper-Connections input mix (`dhc4_fused_2k` for `m <= 8`, generic 5-step for `m > 8`).
-pub fn run_dynamic_hc_input(
-    model: &mut LoadedModel,
+/// Dispatches Dynamic Hyper-Connections input mix (`dhc4_fused_2k` for `m <= 8`, generic 5-step for `m > 8`).
+pub(crate) fn dispatch_dynamic_hc_input<S: ComputeSink + ?Sized>(
+    (cat, cfg, w_arena, ws): (&KernelCatalog, &ModelConfig, &DeviceArena, &WorkspaceSlices),
+    sink: &mut S,
+    ws_arena: &mut DeviceArena,
     dhc: &DynamicHcDeviceWeights,
-    weight_arena: Option<&xedeek_l0::DeviceArena>,
-    x_hc: DevSlice,
-    out_mixed: DevSlice,
-    out_post: Option<u64>,
+    (x_hc, out_mixed, out_post): (DevSlice, DevSlice, Option<u64>),
     m: i32,
 ) -> Result<(), EngineError> {
-    let (h, eps, cat, ws) = (
-        model.config.hidden_size as i32,
-        model.config.rms_norm_eps,
-        &model.catalog,
-        model.ws,
-    );
-    let w_arena = weight_arena.unwrap_or(&model.weight_arena);
-    let ws_arena = &mut model.workspace_arena;
-    let list = model.runtime.compute()?;
-    list.set_profile_tag(OP_TAG_DHC);
+    let (h, eps) = (cfg.hidden_size as i32, cfg.rms_norm_eps);
+    sink.set_profile_tag(OP_TAG_DHC);
     if dhc.supports_fused_2k(h, m) {
-        return dhc
-            .fused_2k(
-                cat,
-                list,
-                DhcFusedLaunchArgs {
-                    x_hc: x_hc.addr,
-                    hc_normed_scratch: ws.hc_normed.addr,
-                    hc_mid_pad_scratch: ws.hc_mid_pad.addr,
-                    out_mixed: out_mixed.addr,
-                    out_post,
-                    hidden: h,
-                    eps,
-                    m,
-                },
-            )
-            .map_err(EngineError::from);
+        let a = DhcFusedLaunchArgs {
+            x_hc: x_hc.addr,
+            hc_normed_scratch: ws.hc_normed.addr,
+            hc_mid_pad_scratch: ws.hc_mid_pad.addr,
+            out_mixed: out_mixed.addr,
+            out_post,
+            hidden: h,
+            eps,
+            m,
+        };
+        return Ok(dhc.fused_2k(cat, sink, a)?);
     }
     let misc = MiscKernels::new(cat);
+    let (normed, mid, mid_pad, gate) = (ws.hc_normed, ws.hc_mid, ws.hc_mid_pad, ws.hc_gate);
     misc.dhc_4stream_rmsnorm_inject_post(
-        list,
+        sink,
         x_hc.addr,
         dhc.hc_norm.addr,
         dhc.inject_w.opt_addr(),
-        ws.hc_normed.addr,
+        normed.addr,
         out_post,
         h,
         eps,
         m,
     )?;
     dhc.down
-        .linear_f16(cat, list, w_arena, ws_arena, (ws.hc_normed, ws.hc_mid), m)?;
-    misc.dhc_silu_pad(
-        list,
-        ws.hc_mid.addr,
-        ws.hc_mid_pad.addr,
-        dhc.lowrank,
-        dhc.up_k_pad,
-        m,
-    )?;
+        .linear_f16(cat, sink, w_arena, ws_arena, (normed, mid), m)?;
+    misc.dhc_silu_pad(sink, mid.addr, mid_pad.addr, dhc.lowrank, dhc.up_k_pad, m)?;
     dhc.up
-        .linear_f16(cat, list, w_arena, ws_arena, (ws.hc_mid_pad, ws.hc_gate), m)?;
-    misc.dhc_gated_mix(
-        list,
-        ws.hc_gate.addr,
-        ws.hc_normed.addr,
-        out_mixed.addr,
-        h,
-        m,
-    )?;
-    Ok(())
+        .linear_f16(cat, sink, w_arena, ws_arena, (mid_pad, gate), m)?;
+    Ok(misc.dhc_gated_mix(sink, gate.addr, normed.addr, out_mixed.addr, h, m)?)
 }
 
-/// Runs HC/DHC 4-stream collapse (`x_hc -> ws.norm`) with optional static RMSNorm.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared HC/DHC input mix + RMSNorm dispatch across decode, batch, verify, and LM head"
-)]
-pub(crate) fn run_hc_input_norm(
-    model: &mut LoadedModel,
+/// Dispatches HC/DHC 4-stream collapse (`x_hc -> ws.norm`) with optional static RMSNorm on `sink`.
+pub(crate) fn dispatch_hc_input_norm<S: ComputeSink + ?Sized>(
+    ctx: (&KernelCatalog, &ModelConfig, &DeviceArena, &WorkspaceSlices),
+    sink: &mut S,
+    ws_arena: &mut DeviceArena,
     dhc: &DynamicHcDeviceWeights,
-    hc_pre: DevSlice,
-    hc_res: Option<DevSlice>,
-    norm_w: DevSlice,
-    x_hc: DevSlice,
+    (hc_pre, hc_res, norm_w, x_hc): (DevSlice, Option<DevSlice>, DevSlice, DevSlice),
     m: usize,
     write_post: bool,
-    run_rmsnorm: bool,
 ) -> Result<(), EngineError> {
-    let (hidden, eps) = (model.config.hidden_size as i32, model.config.rms_norm_eps);
+    let (cat, cfg, w_arena, ws) = ctx;
     if dhc.active {
-        return run_dynamic_hc_input(
-            model,
+        let post = write_post.then_some(ws.hc_post.addr);
+        return dispatch_dynamic_hc_input(
+            ctx,
+            sink,
+            ws_arena,
             dhc,
-            None,
-            x_hc,
-            model.ws.norm,
-            write_post.then_some(model.ws.hc_post.addr),
+            (x_hc, ws.norm, post),
             m as i32,
         );
     }
-    let list = model.runtime.compute()?;
+    let (h, eps) = (cfg.hidden_size as i32, cfg.rms_norm_eps);
     for ti in 0..m {
-        let xhc_t = x_hc.offset_bytes(ti * 4 * (hidden as usize) * 2).addr;
-        let xin_t = model.ws.x_in.offset_bytes(ti * (hidden as usize) * 2).addr;
-        MiscKernels::new(&model.catalog).hc_input_mix(
-            list,
+        let xhc_t = x_hc.offset_bytes(ti * 8 * h as usize).addr;
+        let xin_t = ws.x_in.offset_bytes(ti * 2 * h as usize).addr;
+        let res = hc_res.map(|r| r.addr);
+        MiscKernels::new(cat).hc_input_mix(
+            sink,
             xhc_t,
             hc_pre.addr,
             xin_t,
-            hidden,
+            h,
             1,
-            hc_res.map(|r| r.addr),
-            hc_res.map(|_| xhc_t),
+            res,
+            res.map(|_| xhc_t),
         )?;
     }
-    if run_rmsnorm {
-        crate::causal_target::rmsnorm_f16_typed(
-            &model.catalog,
-            list,
-            &mut model.workspace_arena,
-            &model.weight_arena,
-            model.ws.x_in,
-            norm_w,
-            model.ws.norm,
-            m as i32,
-            hidden,
-            eps,
-        )?;
-    }
-    Ok(())
+    crate::causal_target::rmsnorm_f16_typed(
+        cat, sink, ws_arena, w_arena, ws.x_in, norm_w, ws.norm, m as i32, h, eps,
+    )
+}
+
+/// Runs final 4-stream collapse (`final_dhc` or mean `[0.25; 4]`) -> `final_norm` into `ws.norm`.
+pub(crate) fn run_final_hc_norm(
+    model: &mut LoadedModel,
+    x_hc: DevSlice,
+    m: usize,
+) -> Result<(), EngineError> {
+    let (dhc, hc, ws) = (
+        model.final_dhc,
+        (model.mean_hc_weights, None, model.final_norm, x_hc),
+        model.ws,
+    );
+    let ctx = (&model.catalog, &model.config, &model.weight_arena, &ws);
+    dispatch_hc_input_norm(
+        ctx,
+        model.runtime.compute()?,
+        &mut model.workspace_arena,
+        &dhc,
+        hc,
+        m,
+        false,
+    )
 }
 
 #[cfg(test)]

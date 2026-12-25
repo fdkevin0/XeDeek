@@ -6,13 +6,13 @@ use super::verify_ws::{
     supports_fused_verify_m1_4, GdnVerifyMode, VerifyWorkspace, GPU_VERIFY_TOPK,
 };
 use crate::flash_next::decode::{
-    attn_hc_fuse_params, run_gdn_layer_contiguous, run_layer_attn_norm, run_layer_post_attn,
-    run_ple_at_layer_slot, run_target_qsa, GdnRecurrentMode,
+    dispatch_gdn_mixer, run_live_flash_layers, run_target_qsa, with_model_ctx, FlashExecMode,
+    GdnRecurrentMode, GdnStepArgs, LiveModeHook,
 };
-use crate::flash_next::model_types::{LayerDeviceWeights, LoadedModel, TokenMixerDeviceWeights};
+use crate::flash_next::model_types::{GdnLayerDeviceWeights, LoadedModel, QsaLayerDeviceWeights};
 use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M};
-use crate::flash_next::runtime_ops::{run_hc_input_norm, stage_token_embeddings};
-use crate::flash_next::runtime_ple_lm::{run_ple, PleStage, PleTarget};
+use crate::flash_next::runtime_ops::{run_final_hc_norm, stage_token_embeddings};
+use crate::flash_next::runtime_ple_lm::{BatchLmOut, PleTarget};
 use crate::EngineError;
 
 /// Prefills `prompt_ids` while feeding shifted `(tok[i+1], target_hc_hidden[i])` pairs into
@@ -58,23 +58,12 @@ pub fn verify_batch_topk64(
     out_topk_vals: &mut [f32],
     out_topk_ids: &mut [i32],
 ) -> Result<(), EngineError> {
-    let m = toks.len();
-    if !(1..=MAX_VERIFY_M).contains(&m) {
-        return Err(EngineError::Runtime(format!(
-            "verify_batch_topk64 requires 1<=m<=8 (got {m})"
-        )));
-    }
-    if out_topk_vals.len() < m * GPU_VERIFY_TOPK || out_topk_ids.len() < m * GPU_VERIFY_TOPK {
-        return Err(EngineError::Runtime(
-            "verify_batch_topk64 output slice too small".into(),
-        ));
-    }
     run_batch_verify_core(
         model,
         vws,
         toks,
         pos_start,
-        VerifyOutput::TopK(out_topk_vals, out_topk_ids),
+        BatchLmOut::TopK64(out_topk_vals, out_topk_ids),
     )
 }
 
@@ -86,23 +75,12 @@ pub fn verify_batch_argmax(
     pos_start: usize,
     out_argmax_ids: &mut [i32],
 ) -> Result<(), EngineError> {
-    let m = toks.len();
-    if !(1..=MAX_VERIFY_M).contains(&m) {
-        return Err(EngineError::Runtime(format!(
-            "verify_batch_argmax requires 1<=m<=8 (got {m})"
-        )));
-    }
-    if out_argmax_ids.len() < m {
-        return Err(EngineError::Runtime(
-            "verify_batch_argmax output slice too small".into(),
-        ));
-    }
     run_batch_verify_core(
         model,
         vws,
         toks,
         pos_start,
-        VerifyOutput::Argmax(out_argmax_ids),
+        BatchLmOut::Argmax(out_argmax_ids),
     )
 }
 
@@ -116,198 +94,177 @@ pub fn commit_verify(
     vws.commit_verify(model, n_valid)
 }
 
-enum VerifyOutput<'a> {
-    TopK(&'a mut [f32], &'a mut [i32]),
-    Argmax(&'a mut [i32]),
-}
-
 fn run_batch_verify_core(
     model: &mut LoadedModel,
     vws: &mut VerifyWorkspace,
     toks: &[i32],
     pos_start: usize,
-    mut output: VerifyOutput<'_>,
+    mut output: BatchLmOut<'_>,
 ) -> Result<(), EngineError> {
+    let m_tot = toks.len();
+    if !(1..=MAX_VERIFY_M).contains(&m_tot) {
+        return Err(EngineError::Runtime(format!(
+            "verify_batch requires 1<=m<={MAX_VERIFY_M} (got {m_tot})"
+        )));
+    }
+    let small = match &output {
+        BatchLmOut::TopK64(v, i) => {
+            v.len() < m_tot * GPU_VERIFY_TOPK || i.len() < m_tot * GPU_VERIFY_TOPK
+        }
+        BatchLmOut::Argmax(i) => i.len() < m_tot,
+    };
+    if small {
+        return Err(EngineError::Runtime(
+            "verify_batch output slice too small".into(),
+        ));
+    }
     // Keep a single rollback boundary. Wider GEMMs round differently from decode.
     vws.snapshot(model, toks, pos_start)?;
-    let width = MAX_FUSED_VERIFY_M;
-    let vram_prefix = vws.prepare_kv_backing(model, pos_start, toks.len(), true)?;
-    model.ensure_mrope_pos(pos_start + toks.len())?;
-    let mut clamped = [0; MAX_VERIFY_M];
-    let vmax = model.config.vocab_size.saturating_sub(1) as i32;
+    let vram_prefix = vws.prepare_kv_backing(model, pos_start, m_tot)?;
+    model.ensure_mrope_pos(pos_start + m_tot)?;
+    let (mut clamped, vmax) = (
+        [0; MAX_VERIFY_M],
+        model.config.vocab_size.saturating_sub(1) as i32,
+    );
     for (dst, &tok) in clamped.iter_mut().zip(toks) {
         *dst = tok.clamp(0, vmax);
     }
-    for (i, rows) in clamped[..toks.len()].chunks(width).enumerate() {
-        let row = i * width;
-        let pos = pos_start + row;
+    for (i, rows) in clamped[..m_tot].chunks(MAX_FUSED_VERIFY_M).enumerate() {
+        let (row, pos, m) = (
+            i * MAX_FUSED_VERIFY_M,
+            pos_start + i * MAX_FUSED_VERIFY_M,
+            rows.len(),
+        );
         model
             .step_tracker
-            .record_gpu_pass(&model.step_bytes, pos + rows.len() - 1);
+            .record_gpu_pass(&model.step_bytes, pos + m - 1);
         stage_token_embeddings(model, rows, pos)?;
-        run_verify_layers(model, vws, rows, pos, row, vram_prefix.saturating_sub(row))?;
-        model.slots[0].advance_tok_hist(rows);
-        finish_verify_rows(model, vws, rows.len(), row, &mut output)?;
-    }
-    Ok(())
-}
-
-fn finish_verify_rows(
-    model: &mut LoadedModel,
-    vws: &mut VerifyWorkspace,
-    m: usize,
-    row: usize,
-    output: &mut VerifyOutput<'_>,
-) -> Result<(), EngineError> {
-    let t_lm = std::time::Instant::now();
-    let final_dhc = model.final_dhc;
-    let x_hc = model.ws.x_hc;
-    run_hc_input_norm(
-        model,
-        &final_dhc,
-        model.mean_hc_weights,
-        None,
-        model.final_norm,
-        x_hc,
-        m,
-        false,
-        true,
-    )?;
-    match output {
-        VerifyOutput::Argmax(ids) => {
-            vws.compute_lm_head_argmax(model, m, true, t_lm, &mut ids[row..])
-        }
-        VerifyOutput::TopK(vals, ids) => {
-            let start = row * GPU_VERIFY_TOPK;
-            vws.compute_lm_head_topk64(
-                model,
+        run_live_flash_layers(
+            model,
+            PleTarget::Slot(0, rows, pos),
+            true,
+            FlashExecMode::Contiguous {
+                slot: 0,
                 m,
-                true,
-                t_lm,
-                Some(&mut vals[start..]),
-                Some(&mut ids[start..]),
-            )
-        }
-    }
-}
-
-/// Executes local `0..model.layers.len()` layers for a verification batch (`m <= 8`) staged in `ws.x_hc`.
-fn run_verify_layers(
-    model: &mut LoadedModel,
-    vws: &mut VerifyWorkspace,
-    clamped: &[i32],
-    pos_start: usize,
-    replay_row: usize,
-    vram_prefix_m: usize,
-) -> Result<(), EngineError> {
-    let m = clamped.len();
-    if model.ple.is_some() {
-        run_ple(
-            model,
-            PleTarget::Slot(0, clamped, pos_start),
-            PleStage::Prefetch,
+                pos_start: pos,
+                allow_fuse_hc: supports_fused_verify_m1_4(m),
+                use_fused_ab_conv: supports_fused_verify_m1_4(m),
+                use_chunked_gdn: false,
+                use_planar_qkv: false,
+                use_split_gqa: true,
+            },
+            VerifyHook {
+                vws,
+                clamped: rows,
+                pos_start: pos,
+                replay_row: row,
+                vram_prefix_m: vram_prefix.saturating_sub(row),
+            },
         )?;
-    }
-
-    let layers = std::sync::Arc::clone(&model.layers);
-    let ple_overlap = model.ple_overlap_active();
-    for (l, dl) in layers.iter().enumerate() {
-        run_ple_at_layer_slot(model, 0, dl, l, clamped, pos_start, ple_overlap)?;
-        run_layer_attn_norm(model, dl, m)?;
-        let fuse_hc = attn_hc_fuse_params(model, dl, supports_fused_verify_m1_4(m));
-        run_pre_moe_attn_or_gdn(
-            model,
-            vws,
-            dl,
-            m,
-            pos_start,
-            replay_row,
-            vram_prefix_m,
-            fuse_hc,
-        )?;
-        run_layer_post_attn(model, dl, m, fuse_hc.0)?;
-        vws.run_moe_verify_batch(model, l, m, Some(replay_row))?;
-        if l == 0 && ple_overlap {
-            run_ple(
-                model,
-                PleTarget::Slot(0, clamped, pos_start),
-                PleStage::Host,
-            )?;
-        }
+        model.slots[0].advance_tok_hist(rows);
+        let t_lm = std::time::Instant::now();
+        let x_hc = model.ws.x_hc;
+        run_final_hc_norm(model, x_hc, m)?;
+        let lm_out = match &mut output {
+            BatchLmOut::Argmax(ids) => BatchLmOut::Argmax(&mut ids[row..]),
+            BatchLmOut::TopK64(v, ids) => {
+                let s = row * GPU_VERIFY_TOPK;
+                BatchLmOut::TopK64(&mut v[s..], &mut ids[s..])
+            }
+        };
+        vws.readout_lm_head(model, m, true, t_lm, lm_out)?;
     }
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "dispatches GDN or QSA verify layer with replay and optional fused HC inject"
-)]
-fn run_pre_moe_attn_or_gdn(
-    model: &mut LoadedModel,
-    vws: &mut VerifyWorkspace,
-    dl: &LayerDeviceWeights,
-    m: usize,
+struct VerifyHook<'a> {
+    vws: &'a mut VerifyWorkspace,
+    clamped: &'a [i32],
     pos_start: usize,
     replay_row: usize,
     vram_prefix_m: usize,
-    fuse_hc: (bool, u64, i32),
-) -> Result<(), EngineError> {
-    let m_i32 = m as i32;
-    match &dl.mixer {
-        TokenMixerDeviceWeights::Gdn(gdn) => {
-            let gdn_mode = vws.gdn_verify_mode();
-            let gl = gdn.gdn_idx;
-            if gdn_mode != GdnVerifyMode::PingPongM2 {
-                vws.wait_gdn_snapshot_for_layer(model, gl)?;
+}
+
+impl LiveModeHook for VerifyHook<'_> {
+    fn run_gdn(
+        &mut self,
+        model: &mut LoadedModel,
+        gdn: &GdnLayerDeviceWeights,
+        _mode: FlashExecMode<'_>,
+        fuse_hc: (bool, u64, i32),
+    ) -> Result<bool, EngineError> {
+        let (m, gdn_mode, gl) = (self.clamped.len(), self.vws.gdn_verify_mode(), gdn.gdn_idx);
+        if gdn_mode != GdnVerifyMode::PingPongM2 {
+            self.vws.wait_gdn_snapshot_for_layer(model, gl)?;
+        }
+        let replay = (gdn_mode != GdnVerifyMode::PingPongM2).then_some(self.replay_row);
+        let rec_mode = match gdn_mode {
+            GdnVerifyMode::Standard => GdnRecurrentMode::Standard,
+            GdnVerifyMode::PingPongM2 => {
+                let (s, d) = model.gdn_rec_pingpong_addrs(gl)?;
+                GdnRecurrentMode::PingPongM2(s, d)
             }
-            let replay = (gdn_mode != GdnVerifyMode::PingPongM2).then_some(replay_row);
-            let rec_mode = match gdn_mode {
-                GdnVerifyMode::PingPongM2 => {
-                    let (s_cur, s_spec) = model.gdn_rec_pingpong_addrs(gl)?;
-                    GdnRecurrentMode::PingPongM2(s_cur, s_spec)
-                }
-                GdnVerifyMode::PingPongBatched => {
-                    let (s_cur, s_spec) = model.gdn_rec_pingpong_addrs(gl)?;
-                    GdnRecurrentMode::PingPongBatched(s_cur, s_spec)
-                }
-                GdnVerifyMode::Standard => GdnRecurrentMode::Standard,
-            };
-            let conv_state_addr = model.gdn_conv_slot(gdn, 0).addr;
-            let rec_state_addr = model.gdn_rec_addr(gdn, 0);
-            let (replay_qkv, a_dst, b_dst) = vws.gdn_replay_targets(model, gl, replay, m)?;
-            run_gdn_layer_contiguous(
-                model,
-                gdn,
+            GdnVerifyMode::PingPongBatched => {
+                let (s, d) = model.gdn_rec_pingpong_addrs(gl)?;
+                GdnRecurrentMode::PingPongBatched(s, d)
+            }
+        };
+        let (replay_qkv, a_dst, b_dst) = self.vws.gdn_replay_targets(model, gl, replay, m)?;
+        let (cs, rs, ps) = (
+            [model.gdn_conv_slot(gdn, 0).addr],
+            [model.gdn_rec_addr(gdn, 0)],
+            [self.pos_start as i32],
+        );
+        with_model_ctx(model, |ctx, list| {
+            let a = GdnStepArgs {
                 replay_qkv,
                 a_dst,
                 b_dst,
-                conv_state_addr,
-                rec_state_addr,
-                m_i32,
-                pos_start as i32,
-                supports_fused_verify_m1_4(m),
+                conv_states: &cs,
+                rec_states: &rs,
+                positions: &ps,
+                step_m: m as i32,
+                use_fused_ab_conv: supports_fused_verify_m1_4(m),
                 rec_mode,
-                fuse_hc,
-            )
-        }
-        TokenMixerDeviceWeights::Qsa(qsa) => {
-            let replay_idx_qk = vws.qsa_idx_qk_replay_dst(
-                model,
-                qsa.qsa_idx,
-                qsa.idx_qk_w.addr != 0,
-                Some(replay_row),
-                m,
-            )?;
-            run_target_qsa(
-                model,
-                qsa,
-                replay_idx_qk,
-                m,
-                pos_start,
-                vram_prefix_m,
-                fuse_hc,
-            )
-        }
+            };
+            dispatch_gdn_mixer(ctx, list, gdn, a, fuse_hc)
+        })?;
+        Ok(true)
+    }
+
+    fn run_qsa(
+        &mut self,
+        model: &mut LoadedModel,
+        qsa: &QsaLayerDeviceWeights,
+        _mode: FlashExecMode<'_>,
+        fuse_hc: (bool, u64, i32),
+    ) -> Result<bool, EngineError> {
+        let m = self.clamped.len();
+        let replay_idx_qk = self.vws.qsa_idx_qk_replay_dst(
+            model,
+            qsa.qsa_idx,
+            qsa.idx_qk_w.addr != 0,
+            self.replay_row,
+            m,
+        )?;
+        run_target_qsa(
+            model,
+            qsa,
+            replay_idx_qk,
+            (m, self.pos_start, self.vram_prefix_m),
+            fuse_hc,
+        )?;
+        Ok(true)
+    }
+
+    fn run_moe(
+        &mut self,
+        model: &mut LoadedModel,
+        layer: usize,
+        m: usize,
+    ) -> Result<(), EngineError> {
+        self.vws
+            .run_moe_verify_batch(model, layer, m, self.replay_row)
     }
 }
 

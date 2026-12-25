@@ -2,7 +2,7 @@
 //! double-buffered pinned H2D hot expert upload, owned host cold expert banks, and
 //! zero-copy HF PLE shard mmap.
 
-mod alloc;
+pub(crate) mod alloc;
 pub(crate) mod experts;
 mod layers;
 pub(crate) mod ple;

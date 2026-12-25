@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use xedeek_l0::event::ROUTE_SPIN_BUDGET_US;
-use xedeek_l0::{AttnGateType, DeviceBuffer, ImmediateList, PinnedHostBuffer};
+use xedeek_l0::{ImmediateList, PagedKvBufs, PinnedHostBuffer};
 
-use crate::flash_next::model_types::{DevSlice, LoadedModel, QsaHostSparseKv, QsaLayerKvBuffers};
+use crate::flash_next::model_types::{LoadedModel, QsaHostSparseKv, QsaLayerKvBuffers};
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
 use crate::flash_next::prep::qsa_cold_pool::QsaColdBlockPool;
 use crate::flash_next::prep::sparse_slot_cache::gather_kv_byte_pairs;
@@ -16,16 +16,12 @@ use EngineError::SparseSlotCache as CacheErr;
 pub(super) const ROW_COUNTS_ALIGNED_BYTES: usize = 64;
 
 #[inline]
-pub(super) fn rt_err(msg: &str) -> EngineError {
-    EngineError::Runtime(msg.into())
-}
-
-#[inline]
-pub(super) fn hsk_ref(model: &LoadedModel, slot: usize) -> Result<&QsaHostSparseKv, EngineError> {
-    model.slots[slot]
-        .host_sparse_kv
+pub(crate) fn hsk_ref(
+    slot: &crate::flash_next::model_types::SlotState,
+) -> Result<&QsaHostSparseKv, EngineError> {
+    slot.host_sparse_kv
         .as_ref()
-        .ok_or_else(|| rt_err("missing host_sparse_kv"))
+        .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))
 }
 
 #[inline]
@@ -36,7 +32,7 @@ pub(super) fn hsk_mut(
     model.slots[slot]
         .host_sparse_kv
         .as_mut()
-        .ok_or_else(|| rt_err("missing host_sparse_kv"))
+        .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))
 }
 
 macro_rules! kv4 {
@@ -59,131 +55,40 @@ macro_rules! kv4 {
 }
 
 #[inline]
-pub(super) fn hsk_stage_bufs(h: &QsaHostSparseKv) -> [&PinnedHostBuffer; 4] {
-    [
-        &h.stage_k_pages,
-        &h.stage_v_pages,
-        &h.stage_k_scales,
-        &h.stage_v_scales,
-    ]
-}
-
-/// Device addresses `[k_pages, k_scales, v_pages, v_scales]` + page table `pt`.
-#[derive(Clone, Copy)]
-pub(super) struct KvPlaneAddrs {
-    pub(super) p: [u64; 4],
-    pub(super) pt: u64,
-}
-
-impl KvPlaneAddrs {
-    #[inline]
-    pub(super) fn vram(model: &LoadedModel, qi: usize, slot: usize) -> Self {
-        let kv = &model.kv_layers[qi];
-        let p =
-            [&kv.k_pages, &kv.k_scales, &kv.v_pages, &kv.v_scales].map(DeviceBuffer::device_addr);
-        Self {
-            p,
-            pt: model.slots[slot].d_kv_page_table.device_addr(),
-        }
-    }
-
-    #[inline]
-    pub(super) fn host(h: &QsaHostSparseKv, qi: usize) -> Self {
-        let p = [
-            &h.host_k_pages[qi],
-            &h.host_k_scales[qi],
-            &h.host_v_pages[qi],
-            &h.host_v_scales[qi],
-        ]
-        .map(pinned_addr);
-        Self {
-            p,
-            pt: h.d_host_page_table.device_addr(),
-        }
-    }
-
-    #[inline]
-    fn with_read_pt(mut self, h: &QsaHostSparseKv) -> Result<Self, EngineError> {
-        self.pt = h
-            .d_read_page_table
+pub(crate) fn host_kv_bufs(
+    h: &QsaHostSparseKv,
+    qi: Option<usize>,
+    read_pt: bool,
+) -> Result<PagedKvBufs, EngineError> {
+    let page_table = if read_pt {
+        h.d_read_page_table
             .as_ref()
-            .ok_or_else(|| rt_err("missing d_read_page_table"))?
-            .device_addr();
-        Ok(self)
-    }
-
-    #[inline]
-    fn stage(h: &QsaHostSparseKv) -> Result<Self, EngineError> {
-        let p = [
+            .ok_or_else(|| EngineError::Runtime("missing d_read_page_table".into()))?
+            .device_addr()
+    } else {
+        h.d_host_page_table.device_addr()
+    };
+    let [kp, ks, vp, vs] = match qi {
+        Some(q) => [
+            &h.host_k_pages[q],
+            &h.host_k_scales[q],
+            &h.host_v_pages[q],
+            &h.host_v_scales[q],
+        ],
+        None => [
             &h.stage_k_pages,
             &h.stage_k_scales,
             &h.stage_v_pages,
             &h.stage_v_scales,
-        ]
-        .map(pinned_addr);
-        Self { p, pt: 0 }.with_read_pt(h)
-    }
-
-    #[inline]
-    pub(super) const fn to_paged_kv_bufs(self) -> xedeek_l0::PagedKvBufs {
-        xedeek_l0::PagedKvBufs {
-            k_pages: self.p[0],
-            k_scales: self.p[1],
-            v_pages: self.p[2],
-            v_scales: self.p[3],
-            page_table: self.pt,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct SparseDecodeTarget {
-    pub(super) q_rot: u64,
-    pub(super) gate: Option<u64>,
-    pub(super) attn_out: u64,
-    pub(super) n_heads: i32,
-    pub(super) n_kv: i32,
-    pub(super) gate_type: AttnGateType,
-}
-
-impl SparseDecodeTarget {
-    #[inline]
-    pub(super) fn from_model(
-        m: &LoadedModel,
-        q_rot: u64,
-        gate: Option<u64>,
-        attn_out: u64,
-        gate_type: AttnGateType,
-    ) -> Self {
-        Self {
-            q_rot,
-            gate,
-            attn_out,
-            n_heads: m.config.num_attention_heads as i32,
-            n_kv: m.config.num_key_value_heads as i32,
-            gate_type,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct QsaCall {
-    pub(super) slot: usize,
-    pub(super) qkv: u64,
-    pub(super) target: SparseDecodeTarget,
-    pub(super) idx_qk: u64,
-    pub(super) k_idx_cache: DevSlice,
-    pub(super) pos_start: usize,
-    pub(super) m: usize,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct DecodeCtx {
-    pub(super) slot: usize,
-    pub(super) qi: usize,
-    pub(super) budget: usize,
-    pub(super) vram_cap: usize,
-    pub(super) target: SparseDecodeTarget,
+        ],
+    };
+    Ok(PagedKvBufs {
+        k_pages: pinned_addr(kp),
+        k_scales: pinned_addr(ks),
+        v_pages: pinned_addr(vp),
+        v_scales: pinned_addr(vs),
+        page_table,
+    })
 }
 
 #[inline]
@@ -202,34 +107,13 @@ pub(super) fn copy_kv_h2d_pages(
     (dp, sp, n): (usize, usize, usize),
     (pk, ps): (usize, usize),
 ) -> Result<(), EngineError> {
-    let pairs = [
+    for (dev, host, st) in [
         (&mut kv.k_pages, src[0], pk),
         (&mut kv.v_pages, src[1], pk),
         (&mut kv.k_scales, src[2], ps),
         (&mut kv.v_scales, src[3], ps),
-    ];
-    for (dev, host, st) in pairs {
+    ] {
         list.copy_h2d_at(dev, dp * st, host, sp * st, n * st, None, &[])?;
-    }
-    Ok(())
-}
-
-pub(super) fn copy_kv_d2h_host(
-    list: &mut ImmediateList,
-    hsk: &mut QsaHostSparseKv,
-    qi: usize,
-    kv: &QsaLayerKvBuffers,
-    (dp, sp, n): (usize, usize, usize),
-    (pk, ps): (usize, usize),
-) -> Result<(), EngineError> {
-    let pairs = [
-        (&mut hsk.host_k_pages[qi], &kv.k_pages, pk),
-        (&mut hsk.host_v_pages[qi], &kv.v_pages, pk),
-        (&mut hsk.host_k_scales[qi], &kv.k_scales, ps),
-        (&mut hsk.host_v_scales[qi], &kv.v_scales, ps),
-    ];
-    for (host, dev, st) in pairs {
-        list.copy_d2h_at(host, dp * st, dev, sp * st, n * st, None, &[])?;
     }
     Ok(())
 }
@@ -248,7 +132,7 @@ pub(super) fn sync_qsa_indexer_d2h(
         let hsk = model.slots[slot]
             .host_sparse_kv
             .as_mut()
-            .ok_or_else(|| rt_err("missing host_sparse_kv"))?;
+            .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
         model.staging.ev_qsa_sync.reset()?;
         if copy_indices {
             let (arena, ev) = (&model.workspace_arena, Some(&model.staging.ev_qsa_sync));
@@ -269,11 +153,10 @@ pub(super) fn sync_qsa_indexer_d2h(
             list.barrier(Some(&model.staging.ev_qsa_sync), &[])?;
         }
     }
-    model
+    Ok(model
         .staging
         .ev_qsa_sync
-        .wait_bounded_spin_us(ROUTE_SPIN_BUDGET_US)?;
-    Ok(())
+        .wait_bounded_spin_us(ROUTE_SPIN_BUDGET_US)?)
 }
 
 pub(super) fn ensure_qsa_upload_buf(
@@ -284,22 +167,24 @@ pub(super) fn ensure_qsa_upload_buf(
 ) -> Result<(), EngineError> {
     let cap = model.ws.q_rot.addr.saturating_sub(model.ws.attn_proj.addr) as usize;
     if cap < upload_bytes {
-        return Err(rt_err(&format!(
+        return Err(EngineError::Runtime(format!(
             "qsa upload d_scratch_cap={cap} < {upload_bytes}"
         )));
     }
-    let need = model.slots[slot]
+    if model.slots[slot]
         .host_sparse_kv
         .as_ref()
         .and_then(|h| h.h_qsa_upload_buf.as_ref())
-        .is_none_or(|b| b.len() < upload_bytes);
-    if need {
+        .is_none_or(|b| b.len() < upload_bytes)
+    {
         if sync_on_realloc {
             model.runtime.synchronize_active()?;
         }
         let ctx = model.runtime.context().clone();
-        let buf = PinnedHostBuffer::alloc_aligned(&ctx, upload_bytes.max(262_144))?;
-        hsk_mut(model, slot)?.h_qsa_upload_buf = Some(buf);
+        hsk_mut(model, slot)?.h_qsa_upload_buf = Some(PinnedHostBuffer::alloc_aligned(
+            &ctx,
+            upload_bytes.max(262_144),
+        )?);
     }
     Ok(())
 }
@@ -311,93 +196,102 @@ pub(super) fn split_upload_i32_mut(
 ) -> Result<(&mut [i32], &mut [i32]), EngineError> {
     let (sb, cb) = buf.as_bytes_mut()[..row_slots_bytes + ROW_COUNTS_ALIGNED_BYTES]
         .split_at_mut(row_slots_bytes);
-    let slots =
-        bytemuck::try_cast_slice_mut(sb).map_err(|_| CacheErr("unaligned upload row_slots"))?;
-    let counts = bytemuck::try_cast_slice_mut(&mut cb[..counts_len * 4])
-        .map_err(|_| CacheErr("unaligned upload row_counts"))?;
-    Ok((slots, counts))
+    Ok((
+        bytemuck::try_cast_slice_mut(sb).map_err(|_| CacheErr("unaligned upload row_slots"))?,
+        bytemuck::try_cast_slice_mut(&mut cb[..counts_len * 4])
+            .map_err(|_| CacheErr("unaligned upload row_counts"))?,
+    ))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct UsmDecodeCtx {
+    pub(super) slot: usize,
+    pub(super) qi: usize,
+    pub(super) budget: usize,
+    pub(super) vram_cap: usize,
+    pub(super) q_rot: u64,
+    pub(super) gate: Option<u64>,
+    pub(super) attn_out: u64,
 }
 
 pub(super) fn dispatch_usm_sparse_decode(
     model: &mut LoadedModel,
-    ctx: &DecodeCtx,
+    ctx: &UsmDecodeCtx,
     row_off: u64,
-    vram: KvPlaneAddrs,
-    host: KvPlaneAddrs,
+    (vram, host): (PagedKvBufs, PagedKvBufs),
     (d_idx, d_cnt, stride, m_sparse): (u64, u64, usize, usize),
 ) -> Result<(), EngineError> {
-    let (t, list) = (ctx.target, model.runtime.compute()?);
-    xedeek_l0::AttnKernels::new(&model.catalog).gqa_usm_sparse_decode_256_split(
-        list,
-        &xedeek_l0::GqaUsmSparseDecode256Params {
-            q_rot: t.q_rot + row_off,
-            attn_gate: t.gate.map_or(0, |a| a + row_off),
-            k_pages_v: vram.p[0],
-            k_scales_v: vram.p[1],
-            v_pages_v: vram.p[2],
-            v_scales_v: vram.p[3],
-            page_table_v: vram.pt,
-            k_pages_h: host.p[0],
-            k_scales_h: host.p[1],
-            v_pages_h: host.p[2],
-            v_scales_h: host.p[3],
-            page_table_h: host.pt,
-            row_slots: d_idx,
-            row_counts: d_cnt,
-            out: t.attn_out + row_off,
-            m: m_sparse as i32,
-            n_heads: t.n_heads,
-            n_kv_heads: t.n_kv,
-            row_slot_stride: stride as i32,
-            vram_cap_tokens: ctx.vram_cap as i32,
-            ..Default::default()
-        },
-        t.gate_type,
-        model.ws.gqa_split_scratch.addr,
-        None,
-        &[],
-    )?;
-    Ok(())
+    let (cfg, list) = (&model.config, model.runtime.compute()?);
+    Ok(
+        xedeek_l0::AttnKernels::new(&model.catalog).gqa_usm_sparse_decode_256_split(
+            list,
+            &xedeek_l0::GqaUsmSparseDecode256Params {
+                q_rot: ctx.q_rot + row_off,
+                attn_gate: ctx.gate.map_or(0, |a| a + row_off),
+                k_pages_v: vram.k_pages,
+                k_scales_v: vram.k_scales,
+                v_pages_v: vram.v_pages,
+                v_scales_v: vram.v_scales,
+                page_table_v: vram.page_table,
+                k_pages_h: host.k_pages,
+                k_scales_h: host.k_scales,
+                v_pages_h: host.v_pages,
+                v_scales_h: host.v_scales,
+                page_table_h: host.page_table,
+                row_slots: d_idx,
+                row_counts: d_cnt,
+                out: ctx.attn_out + row_off,
+                m: m_sparse as i32,
+                n_heads: cfg.num_attention_heads as i32,
+                n_kv_heads: cfg.num_key_value_heads as i32,
+                row_slot_stride: stride as i32,
+                vram_cap_tokens: ctx.vram_cap as i32,
+                ..Default::default()
+            },
+            cfg.attn_gate_type,
+            model.ws.gqa_split_scratch.addr,
+            None,
+            &[],
+        )?,
+    )
 }
 
 pub(super) fn upload_and_dispatch_usm(
     model: &mut LoadedModel,
-    ctx: &DecodeCtx,
+    ctx: &UsmDecodeCtx,
     row_off: u64,
-    vram: KvPlaneAddrs,
-    host: KvPlaneAddrs,
+    kv: (PagedKvBufs, PagedKvBufs),
     (row_slots_bytes, stride, chunk_m): (usize, usize, usize),
 ) -> Result<(), EngineError> {
     let d_scratch = model.ws.attn_proj;
-    let upload_bytes = row_slots_bytes + ROW_COUNTS_ALIGNED_BYTES;
     {
         let list = model.runtime.compute()?;
-        let h = model.slots[ctx.slot]
+        let h_up = model.slots[ctx.slot]
             .host_sparse_kv
             .as_ref()
-            .ok_or_else(|| rt_err("missing host_sparse_kv"))?;
-        let h_up = h
-            .h_qsa_upload_buf
-            .as_ref()
-            .ok_or_else(|| rt_err("h_qsa_upload_buf missing"))?;
+            .and_then(|h| h.h_qsa_upload_buf.as_ref())
+            .ok_or_else(|| EngineError::Runtime("h_qsa_upload_buf missing".into()))?;
         d_scratch.copy_h2d(
             &mut model.workspace_arena,
             list,
             h_up,
             0,
-            upload_bytes,
+            row_slots_bytes + ROW_COUNTS_ALIGNED_BYTES,
             None,
             &[],
         )?;
     }
-    let d_cnt = d_scratch.addr + row_slots_bytes as u64;
     dispatch_usm_sparse_decode(
         model,
         ctx,
         row_off,
-        vram,
-        host,
-        (d_scratch.addr, d_cnt, stride, chunk_m),
+        kv,
+        (
+            d_scratch.addr,
+            d_scratch.addr + row_slots_bytes as u64,
+            stride,
+            chunk_m,
+        ),
     )
 }
 
@@ -413,8 +307,7 @@ fn gather_cold_positions_chunked(
         return Ok(());
     }
     let lru_cap = pool.lru_cap().max(1);
-    let mut resident = Vec::new();
-    let mut missing: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    let (mut resident, mut missing) = (Vec::new(), BTreeMap::<usize, Vec<(usize, usize)>>::new());
     for (dst_idx, &p_i32) in positions.iter().enumerate() {
         let pos = usize::try_from(p_i32)
             .map_err(|_| CacheErr("negative token position in chunked cold gather"))?;
@@ -536,10 +429,7 @@ pub(super) fn upload_vram_prefix_layer(
     let strides @ (pk, ps) = kv_page_byte_strides(model);
     if !is_nvme {
         let list = model.runtime.compute()?;
-        let h = model.slots[0]
-            .host_sparse_kv
-            .as_ref()
-            .ok_or_else(|| rt_err("missing host_sparse_kv"))?;
+        let h = hsk_ref(&model.slots[0])?;
         let src = [
             &h.host_k_pages[qi],
             &h.host_v_pages[qi],
@@ -562,14 +452,11 @@ pub(super) fn upload_vram_prefix_layer(
     while p_off < n_pages {
         let chunk = (n_pages - p_off).min(stage_pages);
         {
-            let h = model.slots[0]
-                .host_sparse_kv
-                .as_mut()
-                .ok_or_else(|| rt_err("missing host_sparse_kv"))?;
+            let h = hsk_mut(model, 0)?;
             let pool = h
                 .cold_pool
                 .as_mut()
-                .ok_or_else(|| rt_err("missing QsaColdBlockPool"))?;
+                .ok_or_else(|| EngineError::Runtime("missing QsaColdBlockPool".into()))?;
             let mut st = [
                 &mut h.stage_k_pages.as_bytes_mut()[..chunk * pk],
                 &mut h.stage_v_pages.as_bytes_mut()[..chunk * pk],
@@ -579,14 +466,17 @@ pub(super) fn upload_vram_prefix_layer(
             pool.read_logical_planes(qi, p_off, chunk, kv4!(h, qi, as_bytes), &mut st)?;
         }
         let list = model.runtime.compute()?;
-        let h = model.slots[0]
-            .host_sparse_kv
-            .as_ref()
-            .ok_or_else(|| rt_err("missing host_sparse_kv"))?;
+        let h = hsk_ref(&model.slots[0])?;
+        let st = [
+            &h.stage_k_pages,
+            &h.stage_v_pages,
+            &h.stage_k_scales,
+            &h.stage_v_scales,
+        ];
         copy_kv_h2d_pages(
             list,
             &mut model.kv_layers[qi],
-            hsk_stage_bufs(h),
+            st,
             (p_off, 0, chunk),
             strides,
         )?;
@@ -596,49 +486,39 @@ pub(super) fn upload_vram_prefix_layer(
     Ok(())
 }
 
-/// Streams cold pages selected by the GPU QSA indexer and dispatches remapped USM sparse decode.
-pub(super) fn dispatch_nvme_streamed_sparse_decode(
+fn collect_nvme_raw_rows(
     model: &mut LoadedModel,
-    ctx: &DecodeCtx,
-    m_sparse: usize,
-) -> Result<(), EngineError> {
-    sync_qsa_indexer_d2h(model, ctx.slot, m_sparse, ctx.budget, true)?;
-    let rows = {
-        let h = hsk_ref(model, ctx.slot)?;
-        let cnts: &[i32] = bytemuck::try_cast_slice(&h.h_qsa_count.as_bytes()[..m_sparse * 4])
-            .map_err(|_| CacheErr("unaligned h_qsa_count"))?;
-        let idxs: &[i32] =
-            bytemuck::try_cast_slice(&h.h_qsa_indices.as_bytes()[..m_sparse * ctx.budget * 4])
-                .map_err(|_| CacheErr("unaligned h_qsa_indices"))?;
-        cnts.iter()
-            .enumerate()
-            .take(m_sparse)
-            .map(|(r, &c)| {
-                idxs[r * ctx.budget..r * ctx.budget + c.clamp(0, ctx.budget as i32) as usize]
-                    .to_vec()
-            })
-            .collect::<Vec<_>>()
-    };
-    dispatch_nvme_remapped_rows(model, ctx, &rows)
-}
-
-/// Indexer-free sliding-window fallback for NVMe-streamed decode/verify rows.
-pub(super) fn dispatch_nvme_sliding_window(
-    model: &mut LoadedModel,
-    ctx: &DecodeCtx,
+    ctx: &UsmDecodeCtx,
     pos_start: usize,
     m_sparse: usize,
-) -> Result<(), EngineError> {
-    model.runtime.synchronize_active()?;
-    let max_hist = ctx.budget.saturating_sub(1);
-    let rows: Vec<Vec<i32>> = (0..m_sparse)
-        .map(|s| {
-            ((pos_start + s).saturating_sub(max_hist)..=(pos_start + s))
-                .map(|p| p as i32)
-                .collect()
+    use_indexer: bool,
+) -> Result<Vec<Vec<i32>>, EngineError> {
+    if !use_indexer {
+        model.runtime.synchronize_active()?;
+        let max_hist = ctx.budget.saturating_sub(1);
+        return Ok((0..m_sparse)
+            .map(|s| {
+                ((pos_start + s).saturating_sub(max_hist)..=(pos_start + s))
+                    .map(|p| p as i32)
+                    .collect()
+            })
+            .collect());
+    }
+    sync_qsa_indexer_d2h(model, ctx.slot, m_sparse, ctx.budget, true)?;
+    let h = hsk_ref(&model.slots[ctx.slot])?;
+    let cnts: &[i32] = bytemuck::try_cast_slice(&h.h_qsa_count.as_bytes()[..m_sparse * 4])
+        .map_err(|_| CacheErr("unaligned h_qsa_count"))?;
+    let idxs: &[i32] =
+        bytemuck::try_cast_slice(&h.h_qsa_indices.as_bytes()[..m_sparse * ctx.budget * 4])
+            .map_err(|_| CacheErr("unaligned h_qsa_indices"))?;
+    Ok(cnts
+        .iter()
+        .enumerate()
+        .take(m_sparse)
+        .map(|(r, &c)| {
+            idxs[r * ctx.budget..r * ctx.budget + c.clamp(0, ctx.budget as i32) as usize].to_vec()
         })
-        .collect();
-    dispatch_nvme_remapped_rows(model, ctx, &rows)
+        .collect())
 }
 
 fn collect_cold_pages(rows: &[Vec<i32>], vram_cap: usize) -> Vec<usize> {
@@ -654,33 +534,38 @@ fn collect_cold_pages(rows: &[Vec<i32>], vram_cap: usize) -> Vec<usize> {
     pages
 }
 
-fn dispatch_nvme_remapped_rows(
+/// Streams cold pages (either GPU-indexer selected or sliding-window) and dispatches remapped USM sparse decode.
+pub(super) fn dispatch_nvme_sparse_decode(
     model: &mut LoadedModel,
-    ctx: &DecodeCtx,
-    raw_rows: &[Vec<i32>],
+    ctx: &UsmDecodeCtx,
+    pos_start: usize,
+    m_sparse: usize,
+    use_indexer: bool,
 ) -> Result<(), EngineError> {
-    let m_sparse = raw_rows.len();
-    let (q_dim, dims) = (
+    let raw_rows = collect_nvme_raw_rows(model, ctx, pos_start, m_sparse, use_indexer)?;
+    let (q_dim, dims, stride) = (
         model.config.q_dim() as usize,
         (
             model.config.num_key_value_heads as usize,
             model.config.head_dim as usize,
         ),
+        (ctx.budget + 15) & !15,
     );
-    let stride = (ctx.budget + 15) & !15;
     ensure_qsa_upload_buf(
         model,
         ctx.slot,
         m_sparse * stride * 4 + ROW_COUNTS_ALIGNED_BYTES,
         false,
     )?;
-    let lru_cap = hsk_ref(model, ctx.slot)?
-        .cold_pool
+    let lru_cap = model.slots[ctx.slot]
+        .host_sparse_kv
         .as_ref()
+        .and_then(|h| h.cold_pool.as_ref())
         .map_or(0, QsaColdBlockPool::lru_cap);
-    let all_pages = collect_cold_pages(raw_rows, ctx.vram_cap);
+    let all_pages = collect_cold_pages(&raw_rows, ctx.vram_cap);
     let single_batch = all_pages.len() <= lru_cap;
-    let vram = KvPlaneAddrs::vram(model, ctx.qi, ctx.slot);
+    let vram =
+        model.kv_layers[ctx.qi].paged_bufs(model.slots[ctx.slot].d_kv_page_table.device_addr());
 
     for ci in 0..if single_batch { 1 } else { m_sparse } {
         if ci > 0 {
@@ -702,48 +587,51 @@ fn dispatch_nvme_remapped_rows(
             let pool = h
                 .cold_pool
                 .as_mut()
-                .ok_or_else(|| rt_err("missing QsaColdBlockPool"))?;
+                .ok_or_else(|| EngineError::Runtime("missing QsaColdBlockPool".into()))?;
             let h_up = h
                 .h_qsa_upload_buf
                 .as_mut()
-                .ok_or_else(|| rt_err("h_qsa_upload_buf missing"))?;
+                .ok_or_else(|| EngineError::Runtime("h_qsa_upload_buf missing".into()))?;
             let (h_slots, h_counts) = split_upload_i32_mut(h_up, row_slots_bytes, chunk_m)?;
             let mut host_b = kv4!(h, ctx.qi, as_bytes_mut);
             if pages.len() > lru_cap {
                 let row = &raw_rows[range.start];
                 h_counts[0] = row.len() as i32;
                 let mut st_b = kv4!(stage h);
+                let spec = StageRemapSpec {
+                    qi: ctx.qi,
+                    vram_cap: ctx.vram_cap,
+                    dims,
+                };
                 pack_and_remap_decode_row_via_stage(
                     pool,
-                    StageRemapSpec {
-                        qi: ctx.qi,
-                        vram_cap: ctx.vram_cap,
-                        dims,
-                    },
+                    spec,
                     row,
                     &mut host_b,
                     &mut st_b,
                     &mut h_slots[..row.len()],
                 )?;
-                (KvPlaneAddrs::stage(h)?, true)
+                (host_kv_bufs(h, None, true)?, true)
             } else {
                 pool.ensure_layer_pages_resident(ctx.qi, &pages, &mut host_b)?;
                 for (lr, r) in range.clone().enumerate() {
                     let row = &raw_rows[r];
                     h_counts[lr] = row.len() as i32;
-                    let dst = &mut h_slots[lr * stride..lr * stride + row.len()];
-                    pool.remap_positions_for_decode(ctx.qi, row, ctx.vram_cap, dst)?;
+                    pool.remap_positions_for_decode(
+                        ctx.qi,
+                        row,
+                        ctx.vram_cap,
+                        &mut h_slots[lr * stride..lr * stride + row.len()],
+                    )?;
                 }
-                (KvPlaneAddrs::host(h, ctx.qi).with_read_pt(h)?, false)
+                (host_kv_bufs(h, Some(ctx.qi), true)?, false)
             }
         };
-        let off = (range.start * q_dim * 2) as u64;
         upload_and_dispatch_usm(
             model,
             ctx,
-            off,
-            vram,
-            host,
+            (range.start * q_dim * 2) as u64,
+            (vram, host),
             (row_slots_bytes, stride, chunk_m),
         )?;
         if used_stage {
