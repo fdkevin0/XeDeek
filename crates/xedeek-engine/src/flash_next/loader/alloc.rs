@@ -226,7 +226,7 @@ pub(crate) struct WorkspaceAllocConfig {
     pub(crate) nvfp4_dn: bool,
 }
 
-fn alias_workspace_phases(base: &BaseWsSlices, dims: [usize; 10]) -> WorkspaceSlices {
+pub(crate) fn alias_workspace_phases(base: &BaseWsSlices, dims: [usize; 10]) -> WorkspaceSlices {
     let [h_b, hc_b, m_lr, m_upk, gqkv_b, gv_b, gvh_b, qkv_b, q_b, lf32] = dims;
     let p = base.moe_pair_out;
     let [ple_emb, ple_key, ple_val] = phase_slices(p, [h_b, hc_b, 0]);
@@ -262,18 +262,16 @@ fn alias_workspace_phases(base: &BaseWsSlices, dims: [usize; 10]) -> WorkspaceSl
     }
 }
 
-/// Reserves, materializes, and populates `workspace_arena` (including precomputed Partial RoPE).
-pub(crate) fn alloc_workspace(
+pub(crate) fn flash_next_ws_spec(
     cfg: &ModelConfig,
-    ctx: &L0Context,
-    list: &mut ImmediateList,
     ws_cfg: WorkspaceAllocConfig,
-) -> Result<(DeviceArena, WorkspaceSlices), EngineError> {
+    max_m: usize,
+) -> (FlashNextWsSpec, [usize; 10]) {
     let nz = |v: u32, d: usize| if v > 0 { v as usize } else { d };
     let (h, top_k, m, vocab) = (
         cfg.hidden_size as usize,
         cfg.num_experts_per_tok as usize,
-        PREFILL_CHUNK_M,
+        max_m,
         cfg.active_lm_head_vocab as usize,
     );
     let (half_rot, qsa_b) = (
@@ -358,14 +356,30 @@ pub(crate) fn alloc_workspace(
         pcie_dn_gs: opt(hp && ws_cfg.nvfp4_dn, cap * 4),
         qkv_planar: opt(ws_cfg.need_qkv_planar, qkv_b),
     };
+    let dims = [
+        h_b, hc_b, m_lr, m_upk, gqkv_b, gv_b, gvh_b, qkv_b, q_b, lf32,
+    ];
+    (spec, dims)
+}
+
+/// Reserves, materializes, and populates `workspace_arena` (including precomputed Partial RoPE).
+pub(crate) fn alloc_workspace(
+    cfg: &ModelConfig,
+    ctx: &L0Context,
+    list: &mut ImmediateList,
+    ws_cfg: WorkspaceAllocConfig,
+) -> Result<(DeviceArena, WorkspaceSlices), EngineError> {
+    let half_rot = if cfg.partial_rotary_dim > 0 {
+        cfg.partial_rotary_dim as usize
+    } else {
+        cfg.head_dim as usize
+    } / 2;
+    let (spec, dims) = flash_next_ws_spec(cfg, ws_cfg, PREFILL_CHUNK_M);
     let (mut a, base) = BaseWsSlices::allocate(ctx, DeviceArena::for_device(ctx), spec)?;
     let (cos_b, sin_b) = build_rope_cos_sin_f32(ws_cfg.max_ctx, half_rot * 2, cfg.rope_theta, None);
     with_upload_ring(ctx, list, |ring, list| {
         upload_bytes_arena(&mut a, list, ring, base.rope_cos, &cos_b)?;
         upload_bytes_arena(&mut a, list, ring, base.rope_sin, &sin_b)
     })?;
-    let dims = [
-        h_b, hc_b, m_lr, m_upk, gqkv_b, gv_b, gvh_b, qkv_b, q_b, lf32,
-    ];
     Ok((a, alias_workspace_phases(&base, dims)))
 }

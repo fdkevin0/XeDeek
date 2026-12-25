@@ -1,29 +1,37 @@
 //! Layer-1 PLE N-gram execution and Final LM Head / argmax helpers.
 
-use xedeek_core::WeightQuant;
-use xedeek_l0::{Event, MiscKernels};
+use xedeek_core::{ModelConfig, WeightQuant};
+use xedeek_l0::{ComputeSink, DeviceArena, Event, KernelCatalog, MiscKernels};
 
 pub(crate) use crate::causal_target::argmax_tie_smallest;
-use crate::flash_next::model_config_types::{OP_TAG_LM_HEAD_ARGMAX, OP_TAG_PLE_EMBED};
-use crate::flash_next::model_types::{DevSlice, LoadedModel, MAX_FLASH_NEXT_BATCH_SIZE};
+use crate::flash_next::model_config_types::{
+    LinearWeight, OP_TAG_LM_HEAD_ARGMAX, OP_TAG_PLE_EMBED,
+};
+use crate::flash_next::model_types::{
+    BatchDecodeScratch, DevSlice, LoadedModel, WorkspaceSlices, MAX_FLASH_NEXT_BATCH_SIZE,
+};
 use crate::flash_next::prep::ple_table::PleNgramWindow;
-use crate::flash_next::runtime_ops::run_hc_input_norm;
+use crate::flash_next::runtime_ops::run_final_hc_norm;
+use crate::moe::GPU_VERIFY_TOPK;
 use crate::EngineError;
 
 const NO_WAIT: &[&Event] = &[];
 
-/// Per-slot token descriptor for batched Layer-1 PLE staging (`M = B` decode).
+/// Per-slot input descriptor for one batched `M = B` (`k = 0`) decode step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PleSlotInput {
+pub struct DecodeSlotInput {
+    /// Physical state slot index (`0..model.max_batch_size`).
     pub slot_id: usize,
+    /// Input token ID for this decode step.
     pub tok_id: i32,
+    /// Logical sequence position of `tok_id` in this slot.
     pub pos: usize,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum PleTarget<'a> {
     Slot(usize, &'a [i32], usize),
-    Batch(&'a [PleSlotInput]),
+    Batch(&'a [DecodeSlotInput]),
 }
 
 #[derive(Clone, Copy)]
@@ -47,92 +55,73 @@ fn ple_ngram_window_for_slot(tok_cur: i32, hist: [i32; 2], pos: usize) -> PleNgr
 
 fn batch_windows(
     model: &LoadedModel,
-    slots: &[PleSlotInput],
+    slots: &[DecodeSlotInput],
 ) -> [PleNgramWindow; MAX_FLASH_NEXT_BATCH_SIZE] {
+    let vmax = model.config.vocab_size.saturating_sub(1) as i32;
     let mut wins = [PleNgramWindow::default(); MAX_FLASH_NEXT_BATCH_SIZE];
     for (dst, &s) in wins.iter_mut().zip(slots) {
-        *dst = ple_ngram_window_for_slot(s.tok_id, model.slots[s.slot_id].tok_hist, s.pos);
+        *dst = ple_ngram_window_for_slot(
+            s.tok_id.clamp(0, vmax),
+            model.slots[s.slot_id].tok_hist,
+            s.pos,
+        );
     }
     wins
 }
 
-fn launch_ple_gpu(
-    model: &mut LoadedModel,
+/// GPU-side PLE projection and causal conv-add weights (shared between live runtime and offline tests).
+#[derive(Clone, Copy)]
+pub(crate) struct PleGpuWeights {
+    pub(crate) key_proj: LinearWeight,
+    pub(crate) val_proj: LinearWeight,
+    pub(crate) norms: [u64; 4], // [norm_key_w, norm_query_w, norm_conv_w, conv_w]
+}
+
+/// Dispatches PLE `key_proj`, `val_proj`, and per-token `real_ple_gate_conv_add` on `sink`.
+pub(crate) fn dispatch_ple_gpu_kernels<S: ComputeSink + ?Sized>(
+    (cat, cfg, w_arena, ws): (&KernelCatalog, &ModelConfig, &DeviceArena, &WorkspaceSlices),
+    sink: &mut S,
+    ws_arena: &mut DeviceArena,
+    w: PleGpuWeights,
     count: usize,
     hist_at: impl Fn(usize) -> u64,
     pos_at: impl Fn(usize) -> i32,
 ) -> Result<(), EngineError> {
-    if count == 0 {
-        return Ok(());
-    }
-    let (h, h_i, ws, eps) = (
-        model.config.hidden_size as usize,
-        model.config.hidden_size as i32,
-        model.ws,
-        model.config.rms_norm_eps,
-    );
-    let rp = model
-        .ple
-        .as_deref()
-        .ok_or(EngineError::InvalidPle("missing real_ple state"))?;
-    let (kp, vp, nk, nq, nc, cw) = (
-        rp.key_proj,
-        rp.val_proj,
-        rp.norm_key_w.addr,
-        rp.norm_query_w.addr,
-        rp.norm_conv_w.addr,
-        rp.conv_w.addr,
-    );
-    let (cat, w_arena, arena, l) = (
-        &model.catalog,
-        &model.weight_arena,
-        &mut model.workspace_arena,
-        model.runtime.compute()?,
-    );
-    l.set_profile_tag(OP_TAG_PLE_EMBED);
-    ws.ple_emb.copy_h2d(
-        arena,
-        l,
-        &model.staging.h_ple_emb,
-        0,
-        count * h * 2,
-        None,
-        NO_WAIT,
-    )?;
-    kp.linear_f16(
+    let (h, eps, [norm_key_w, norm_query_w, norm_conv_w, conv_w]) =
+        (cfg.hidden_size as usize, cfg.rms_norm_eps, w.norms);
+    sink.set_profile_tag(OP_TAG_PLE_EMBED);
+    w.key_proj.linear_f16(
         cat,
-        l,
+        sink,
         w_arena,
-        arena,
+        ws_arena,
         (ws.ple_emb, ws.ple_key),
         count as i32,
     )?;
-    vp.linear_f16(
+    w.val_proj.linear_f16(
         cat,
-        l,
+        sink,
         w_arena,
-        arena,
+        ws_arena,
         (ws.ple_emb, ws.ple_val),
         count as i32,
     )?;
+    let misc = MiscKernels::new(cat);
     for i in 0..count {
-        MiscKernels::new(cat).real_ple_gate_conv_add(
-            l,
-            &xedeek_l0::RealPleGateConvAddParams {
-                ple_key: ws.ple_key.offset_bytes(i * 8 * h).addr,
-                ple_val: ws.ple_val.offset_bytes(i * 2 * h).addr,
-                x_hc_inout: ws.x_hc.offset_bytes(i * 8 * h).addr,
-                norm_key_w: nk,
-                norm_query_w: nq,
-                norm_conv_w: nc,
-                conv_w: cw,
-                conv_hist: hist_at(i),
-                hidden: h_i,
-                eps,
-                ..Default::default()
-            },
-            pos_at(i),
-        )?;
+        let p = xedeek_l0::RealPleGateConvAddParams {
+            ple_key: ws.ple_key.offset_bytes(i * 8 * h).addr,
+            ple_val: ws.ple_val.offset_bytes(i * 2 * h).addr,
+            x_hc_inout: ws.x_hc.offset_bytes(i * 8 * h).addr,
+            norm_key_w,
+            norm_query_w,
+            norm_conv_w,
+            conv_w,
+            conv_hist: hist_at(i),
+            hidden: h as i32,
+            eps,
+            ..Default::default()
+        };
+        misc.real_ple_gate_conv_add(sink, &p, pos_at(i))?;
     }
     Ok(())
 }
@@ -151,66 +140,133 @@ pub(crate) fn run_ple(
         return Ok(());
     }
     match stage {
-        PleStage::Prefetch => match target {
-            PleTarget::Slot(slot, toks, pos) => {
-                let hist = model.slots[slot].tok_hist;
-                let Some(rp) = model.ple.as_deref_mut() else {
-                    return Ok(());
-                };
-                rp.cache
-                    .begin_direct_prefetch_tokens(&rp.backing, &rp.meta, hist, toks, pos)
-            }
-            PleTarget::Batch(slots) => {
-                let wins = batch_windows(model, slots);
-                let Some(rp) = model.ple.as_deref_mut() else {
-                    return Ok(());
-                };
-                rp.cache
-                    .begin_direct_prefetch_windows(&rp.backing, &rp.meta, &wins[..count])
-            }
-        },
-        PleStage::Host => {
-            let h = model.config.hidden_size as usize;
-            let hist_or_wins = match target {
-                PleTarget::Slot(slot, _, _) => Ok(model.slots[slot].tok_hist),
+        PleStage::Prefetch | PleStage::Host => {
+            let ctx = match target {
+                PleTarget::Slot(slot, toks, pos) => Ok((model.slots[slot].tok_hist, toks, pos)),
                 PleTarget::Batch(slots) => Err(batch_windows(model, slots)),
             };
-            let rp = model
-                .ple
-                .as_deref_mut()
-                .ok_or(EngineError::InvalidPle("missing real_ple state"))?;
-            let out: &mut [u16] =
-                &mut bytemuck::cast_slice_mut(model.staging.h_ple_emb.as_bytes_mut())[..count * h];
-            match (target, hist_or_wins) {
-                (PleTarget::Slot(_, toks, pos), Ok(hist)) => {
-                    rp.cache
-                        .stage_batch_f16(&rp.backing, &rp.meta, hist, toks, pos, h, out)
+            let h = model.config.hidden_size as usize;
+            let Some(rp) = model.ple.as_deref_mut() else {
+                return if matches!(stage, PleStage::Prefetch) {
+                    Ok(())
+                } else {
+                    Err(EngineError::InvalidPle("missing real_ple state"))
+                };
+            };
+            match (stage, ctx) {
+                (PleStage::Prefetch, Ok((hist, toks, pos))) => {
+                    rp.cache.begin_direct_prefetch_tokens(
+                        &rp.backing,
+                        &rp.meta,
+                        hist,
+                        toks,
+                        pos,
+                    )?;
                 }
-                (_, Err(wins)) => {
-                    rp.cache
-                        .stage_windows_f16(&rp.backing, &rp.meta, &wins[..count], h, out)
+                (PleStage::Prefetch, Err(wins)) => {
+                    rp.cache.begin_direct_prefetch_windows(
+                        &rp.backing,
+                        &rp.meta,
+                        &wins[..count],
+                    )?;
                 }
-                _ => Ok(()),
+                (_, ctx) => {
+                    let out: &mut [u16] =
+                        &mut bytemuck::cast_slice_mut(model.staging.h_ple_emb.as_bytes_mut())
+                            [..count * h];
+                    match ctx {
+                        Ok((hist, toks, pos)) => {
+                            rp.cache.stage_batch_f16(
+                                &rp.backing,
+                                &rp.meta,
+                                hist,
+                                toks,
+                                pos,
+                                h,
+                                out,
+                            )?;
+                        }
+                        Err(wins) => {
+                            rp.cache.stage_windows_f16(
+                                &rp.backing,
+                                &rp.meta,
+                                &wins[..count],
+                                h,
+                                out,
+                            )?;
+                        }
+                    }
+                }
             }
         }
-        PleStage::Gpu => match target {
-            PleTarget::Slot(slot, _, pos) => {
-                let hist = model.slots[slot].ple_conv_hist.addr;
-                launch_ple_gpu(model, count, |_| hist, |i| (pos + i) as i32)
-            }
-            PleTarget::Batch(slots) => {
-                let mut addrs = [0u64; MAX_FLASH_NEXT_BATCH_SIZE];
-                for (dst, &s) in addrs.iter_mut().zip(slots) {
-                    *dst = model.slots[s.slot_id].ple_conv_hist.addr;
-                }
-                launch_ple_gpu(model, count, |i| addrs[i], |i| slots[i].pos as i32)
-            }
-        },
+        PleStage::Gpu => run_ple_gpu(model, target, count)?,
         PleStage::Full => {
             run_ple(model, target, PleStage::Host)?;
-            run_ple(model, target, PleStage::Gpu)
+            run_ple_gpu(model, target, count)?;
         }
     }
+    Ok(())
+}
+
+fn run_ple_gpu(
+    model: &mut LoadedModel,
+    target: PleTarget<'_>,
+    count: usize,
+) -> Result<(), EngineError> {
+    let (h, ws) = (model.config.hidden_size as usize, model.ws);
+    let rp = model
+        .ple
+        .as_deref()
+        .ok_or(EngineError::InvalidPle("missing real_ple state"))?;
+    let w = PleGpuWeights {
+        key_proj: rp.key_proj,
+        val_proj: rp.val_proj,
+        norms: [
+            rp.norm_key_w.addr,
+            rp.norm_query_w.addr,
+            rp.norm_conv_w.addr,
+            rp.conv_w.addr,
+        ],
+    };
+    let mut addrs = [0u64; MAX_FLASH_NEXT_BATCH_SIZE];
+    let slot_hist = match target {
+        PleTarget::Slot(slot, _, _) => model.slots[slot].ple_conv_hist.addr,
+        PleTarget::Batch(slots) => {
+            for (dst, &s) in addrs.iter_mut().zip(slots) {
+                *dst = model.slots[s.slot_id].ple_conv_hist.addr;
+            }
+            0
+        }
+    };
+    let l = model.runtime.compute()?;
+    l.set_profile_tag(OP_TAG_PLE_EMBED);
+    ws.ple_emb.copy_h2d(
+        &mut model.workspace_arena,
+        l,
+        &model.staging.h_ple_emb,
+        0,
+        count * h * 2,
+        None,
+        NO_WAIT,
+    )?;
+    dispatch_ple_gpu_kernels(
+        (&model.catalog, &model.config, &model.weight_arena, &ws),
+        l,
+        &mut model.workspace_arena,
+        w,
+        count,
+        |i| {
+            if matches!(target, PleTarget::Slot(..)) {
+                slot_hist
+            } else {
+                addrs[i]
+            }
+        },
+        |i| match target {
+            PleTarget::Slot(_, _, pos) => (pos + i) as i32,
+            PleTarget::Batch(s) => s[i].pos as i32,
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -232,29 +288,32 @@ pub(crate) fn run_target_lm_head(
         &model.catalog,
         model.runtime.compute()?,
     );
-    let (v, x, f32_out, f16_out) = (
+    let (v, f32_out, out, vals, ids) = (
         lm.out_features,
-        ws.norm.addr,
         ws.logits_f32.addr,
-        ws.logits_f16.addr,
+        ws.out_token.addr,
+        ws.argmax_vals.addr,
+        ws.argmax_idxs.addr,
     );
-    let (out, vals, ids) = (ws.out_token.addr, ws.argmax_vals.addr, ws.argmax_idxs.addr);
     list.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
+    let misc = MiscKernels::new(cat);
     if matches!(lm.quant, WeightQuant::F16 | WeightQuant::Q8G128) {
         crate::lm_head::dispatch_lm_head_f32(
             cat,
             list,
             lm.quant,
-            x,
+            ws.norm.addr,
             lm.w.addr,
             lm.s.addr,
             f32_out,
             (m, v, lm.in_features),
         )?;
-        let misc = MiscKernels::new(cat);
         match readout {
-            TargetReadout::Argmax if v >= 32_768 => misc
-                .gpu_argmax_f32_2stage(list, f32_out, out, None, vals, ids, m, v, None, NO_WAIT)?,
+            TargetReadout::Argmax if v >= 32_768 => {
+                misc.gpu_argmax_f32_2stage(
+                    list, f32_out, out, None, vals, ids, m, v, None, NO_WAIT,
+                )?;
+            }
             TargetReadout::Argmax => {
                 misc.gpu_argmax_f32_single(list, f32_out, out, None, m, v, None, NO_WAIT)?;
             }
@@ -295,9 +354,9 @@ pub(crate) fn run_target_lm_head(
                 cat, list, logits_buf, out_buf, None, vals, ids, m, v, false,
             )?;
         } else {
-            MiscKernels::new(cat).f16_to_f32(
+            misc.f16_to_f32(
                 list,
-                f16_out,
+                ws.logits_f16.addr,
                 f32_out,
                 m as u64 * v as u64,
                 None,
@@ -308,28 +367,70 @@ pub(crate) fn run_target_lm_head(
     Ok(())
 }
 
+/// Output destination for [`readout_batch_lm`].
+pub(crate) enum BatchLmOut<'a> {
+    TopK64(&'a mut [f32], &'a mut [i32]),
+    Argmax(&'a mut [i32]),
+}
+
+/// Runs target LM head + D2H copy + sync into `out` using `scratch` (shared by batch decode & verify).
+pub(crate) fn readout_batch_lm(
+    model: &mut LoadedModel,
+    scratch: &mut BatchDecodeScratch,
+    m: usize,
+    record_metrics: bool,
+    t_lm: std::time::Instant,
+    out: BatchLmOut<'_>,
+) -> Result<(), EngineError> {
+    let readout = match out {
+        BatchLmOut::TopK64(..) => TargetReadout::TopK64,
+        BatchLmOut::Argmax(_) => TargetReadout::Argmax,
+    };
+    run_target_lm_head(model, m as i32, readout)?;
+    let (arena, list, ws) = (&model.workspace_arena, model.runtime.compute()?, model.ws);
+    match &out {
+        BatchLmOut::TopK64(..) => {
+            let nb = m * GPU_VERIFY_TOPK * 4;
+            ws.argmax_vals
+                .copy_d2h(arena, list, &mut scratch.h_topk_vals, 0, nb, None, NO_WAIT)?;
+            ws.argmax_idxs
+                .copy_d2h(arena, list, &mut scratch.h_topk_ids, 0, nb, None, NO_WAIT)?;
+        }
+        BatchLmOut::Argmax(_) => {
+            ws.out_token.copy_d2h(
+                arena,
+                list,
+                &mut scratch.h_topk_ids,
+                0,
+                m * 4,
+                None,
+                NO_WAIT,
+            )?;
+        }
+    }
+    list.synchronize()?;
+    match out {
+        BatchLmOut::TopK64(vals, ids) => scratch.copy_topk64_slices(m, Some(vals), Some(ids)),
+        BatchLmOut::Argmax(ids) => {
+            ids[..m].copy_from_slice(bytemuck::cast_slice(
+                &scratch.h_topk_ids.as_bytes()[..m * 4],
+            ));
+        }
+    }
+    if record_metrics {
+        model.step_tracker.record_lm_head(t_lm.elapsed());
+    }
+    Ok(())
+}
+
 /// Runs Final 4-stream collapse (`final_dhc` or mean `[0.25; 4]`) -> FinalNorm -> LM Head -> Argmax/Logits.
 pub fn run_last_token_lm_head(
     model: &mut LoadedModel,
     last_x_hc: DevSlice,
     want_logits: bool,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-    let (ws, v, final_dhc) = (
-        model.ws,
-        model.config.active_lm_head_vocab as usize,
-        model.final_dhc,
-    );
-    run_hc_input_norm(
-        model,
-        &final_dhc,
-        model.mean_hc_weights,
-        None,
-        model.final_norm,
-        last_x_hc,
-        1,
-        false,
-        true,
-    )?;
+    let (ws, v) = (model.ws, model.config.active_lm_head_vocab as usize);
+    run_final_hc_norm(model, last_x_hc, 1)?;
     run_target_lm_head(
         model,
         1,

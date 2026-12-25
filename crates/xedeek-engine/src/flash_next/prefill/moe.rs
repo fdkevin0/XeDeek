@@ -6,50 +6,20 @@ use xedeek_l0::PinnedHostBuffer;
 use super::waves::{align256, run_cold_waves, ColdWaveMode};
 use super::{d2h_slice, h2d_slice, run_layer_pre_moe, stage_cpu_moe_residual, NO_WAIT};
 use crate::flash_next::decode::moe::{
-    grouped_moe_dispatch, inject_moe_residual, launch_moe_router, launch_shared_expert,
-    slot_row_addr,
+    default_grouped_io, dispatch_flash_router, dispatch_resident_flash_moe, dispatch_shared_expert,
+    inject_moe_residual, make_grouped_moe_dispatch, FlashRouterTarget,
 };
+use crate::flash_next::decode::with_model_ctx;
 use crate::flash_next::model_types::{DevSlice, LblHostWorkspace, LoadedModel};
 use crate::flash_next::runtime_ops::ensure_kv_backing_for_range_slot;
 use crate::flash_next::runtime_ple_lm::run_last_token_lm_head;
 use crate::moe::{
-    dispatch_grouped_moe_pair, pack_prefill_hot_and_cold_groups, route_prefill_tokens,
-    try_build_resident_prefill_meta_dev, ChunkHotHit, GroupedHotMeta, MoeMetaMut, MoeMetaTarget,
-    PrefillMoeScratch, Router512Mode, LBL_WINDOW_TOKENS, MAX_ROUTED_EXPERTS_CAP, PREFILL_CHUNK_M,
-    PREFILL_META_GROUP_STRIDE, PREFILL_META_MAX_GROUPS, SIZEOF_LBL_MOE_WAVE_META,
-    SIZEOF_PREFILL_MOE_META, SIZEOF_PREFILL_ROUTED_PACK,
+    dispatch_grouped_moe_pair, pack_prefill_chunk_hot_and_cold, pack_prefill_hot_and_cold_groups,
+    GroupedHotMeta, LBL_WINDOW_TOKENS, MAX_ROUTED_EXPERTS_CAP, PREFILL_CHUNK_M,
+    PREFILL_META_MAX_GROUPS, SIZEOF_LBL_MOE_WAVE_META, SIZEOF_PREFILL_MOE_META,
+    SIZEOF_PREFILL_ROUTED_PACK,
 };
 use crate::EngineError;
-
-fn routed_pack_slices(bytes: &[u8]) -> (&[i32], &[f32], &[i32]) {
-    let (part, keff_b) = (
-        PREFILL_CHUNK_M * MAX_ROUTED_EXPERTS_CAP * 4,
-        PREFILL_CHUNK_M * 4,
-    );
-    (
-        bytemuck::cast_slice(&bytes[..part]),
-        bytemuck::cast_slice(&bytes[part..part * 2]),
-        bytemuck::cast_slice(&bytes[part * 2..part * 2 + keff_b]),
-    )
-}
-
-#[inline]
-fn routed_pack_addrs(model: &LoadedModel) -> (u64, u64, u64) {
-    let stride = (PREFILL_CHUNK_M * MAX_ROUTED_EXPERTS_CAP * 4) as u64;
-    let base = model.staging.d_prefill_routed_pack.device_addr();
-    (base, base + stride, base + 2 * stride)
-}
-
-fn launch_hot_moe_chunk(
-    model: &mut LoadedModel,
-    layer: usize,
-    m: usize,
-    meta: GroupedHotMeta,
-) -> Result<(), EngineError> {
-    let dispatch = grouped_moe_dispatch(model, layer, m, meta);
-    dispatch_grouped_moe_pair(&model.catalog, model.runtime.compute()?, &dispatch, None)?;
-    Ok(())
-}
 
 fn launch_hot_moe_meta_ng(
     model: &mut LoadedModel,
@@ -63,7 +33,20 @@ fn launch_hot_moe_meta_ng(
         PREFILL_CHUNK_M,
         ng,
     );
-    launch_hot_moe_chunk(model, layer, m, meta)
+    let d = make_grouped_moe_dispatch(
+        &model.config,
+        (model.gu_quant, model.dn_quant),
+        model.layers[layer].hot_experts.addrs(),
+        meta,
+        default_grouped_io(&model.ws),
+        m,
+    );
+    Ok(dispatch_grouped_moe_pair(
+        &model.catalog,
+        model.runtime.compute()?,
+        &d,
+        None,
+    )?)
 }
 
 pub(super) fn run_moe_prefill(
@@ -77,30 +60,24 @@ pub(super) fn run_moe_prefill(
         model.config.num_experts as usize,
         model.layer_hot_caps[layer],
     );
-
-    let pack = routed_pack_addrs(model);
-    launch_moe_router(model, layer, m, pack, Router512Mode::Chunked, false)?;
-    // Waterfilling can fill one layer. Keep its token order consistent with the mixed
-    // layers: the GPU builder assigns rows to full and partial groups by atomic arrival.
+    let layers = std::sync::Arc::clone(&model.layers);
+    let dl = &layers[layer];
     let resident = lcap as usize >= num_e;
     if resident && !model.has_indirect_experts() {
-        let ((bi, bw, bk), sr, base) = (
-            routed_pack_addrs(model),
-            slot_row_addr(model, layer),
+        let p_addrs = (
+            model.staging.d_prefill_routed_pack.device_addr(),
             model.staging.d_prefill_moe_meta.device_addr(),
         );
-        if let Some(meta) = try_build_resident_prefill_meta_dev(
-            &model.catalog,
-            model.runtime.compute()?,
-            (bi, bw, Some(bk)),
-            sr,
-            MoeMetaTarget::flat_prefill(base),
-            (m, num_e, top_k),
-        )? {
-            launch_shared_expert(model, layer, m as i32, false, false)?;
-            launch_hot_moe_chunk(model, layer, m, meta)?;
-            return inject_moe_residual(model, layer, m, true, false);
+        if with_model_ctx(model, |ctx, list| {
+            dispatch_resident_flash_moe(ctx, list, dl, (layer, m), None, p_addrs, (false, false))
+        })? {
+            return Ok(());
         }
+    } else {
+        let base = model.staging.d_prefill_routed_pack.device_addr();
+        with_model_ctx(model, |ctx, list| {
+            dispatch_flash_router(ctx, list, dl, layer, m, FlashRouterTarget::Prefill(base))
+        })?;
     }
 
     {
@@ -117,12 +94,16 @@ pub(super) fn run_moe_prefill(
             NO_WAIT,
         )?;
     }
-    launch_shared_expert(model, layer, m as i32, false, false)?;
+    with_model_ctx(model, |ctx, list| {
+        dispatch_shared_expert(ctx, list, dl, m as i32, false, false)
+    })?;
     model.staging.ev_route.wait()?;
 
-    let (ids, wts, keff) = routed_pack_slices(
-        &model.staging.h_prefill_routed_pack.as_bytes()[..SIZEOF_PREFILL_ROUTED_PACK],
+    let (part, kb) = (
+        PREFILL_CHUNK_M * MAX_ROUTED_EXPERTS_CAP * 4,
+        PREFILL_CHUNK_M * 4,
     );
+    let b = &model.staging.h_prefill_routed_pack.as_bytes()[..SIZEOF_PREFILL_ROUTED_PACK];
     let num_groups = pack_prefill_hot_and_cold_groups(
         &mut model.residency,
         &mut model.moe_scratch,
@@ -130,7 +111,11 @@ pub(super) fn run_moe_prefill(
         &model.h_slot_table[layer * num_e..(layer + 1) * num_e],
         (layer, m, num_e, top_k),
         (lcap > 0, true),
-        (ids, wts, Some(keff)),
+        (
+            bytemuck::cast_slice(&b[..part]),
+            bytemuck::cast_slice(&b[part..part * 2]),
+            Some(bytemuck::cast_slice(&b[part * 2..part * 2 + kb])),
+        ),
     )?;
 
     let mut gpu_wrote = false;
@@ -150,22 +135,6 @@ pub(super) fn run_moe_prefill(
     gpu_wrote |= gpu_cold;
     let (_, yc) = stage_cpu_moe_residual(model, None, 0, m * h * 2, has_cpu, gpu_wrote, true)?;
     inject_moe_residual(model, layer, m, true, yc)
-}
-
-#[derive(Clone, Copy)]
-struct LblWin {
-    m: usize,
-    cap: usize,
-    pos: usize,
-    chunks: usize,
-}
-
-impl LblWin {
-    #[inline]
-    fn slice(self, c: usize) -> (usize, usize) {
-        let o = c * self.cap;
-        (o, (self.m - o).min(self.cap))
-    }
 }
 
 /// Returns the maximum LBL window token count supported by `phase` scratch memory.
@@ -188,93 +157,32 @@ pub(super) fn max_lbl_window_tokens(model: &LoadedModel) -> usize {
         .unwrap_or(PREFILL_CHUNK_M)
 }
 
-fn stage_lbl_window_embeddings(
+fn transfer_lbl_chunk(
     model: &mut LoadedModel,
     lbl_ws: &mut LblHostWorkspace,
-    toks: &[i32],
-    pos_start: usize,
+    (co, cm, has_sh, mlp_dhc): (usize, usize, bool, bool),
+    to_dev: bool,
 ) -> Result<(), EngineError> {
-    let h = model.config.hidden_size as usize;
-    let vmax = model.config.vocab_size.saturating_sub(1) as i32;
-    let (raw, emb_b, dst) = (
-        model.embed_tokens_f16.as_slice(),
-        h * 2,
-        lbl_ws.x_hc.as_bytes_mut(),
-    );
-    for (t, &tok) in toks.iter().enumerate() {
-        let c = tok.clamp(0, vmax);
-        lbl_ws.clamped_toks[t] = c;
-        let src = &raw[(c as usize) * emb_b..(c as usize + 1) * emb_b];
-        for s in 0..4 {
-            let b = (t * 4 + s) * emb_b;
-            dst[b..b + emb_b].copy_from_slice(src);
-        }
-    }
-    if let Some(ref mm) = model.active_multimodal {
-        mm.overlay_embeddings(pos_start, toks.len(), h, dst);
-    }
-    let win_hist = model.slots[0].tok_hist;
-    if let Some(rp) = model.ple.as_deref_mut() {
-        let ct = &lbl_ws.clamped_toks[..toks.len().min(64)];
-        rp.cache
-            .begin_direct_prefetch_tokens(&rp.backing, &rp.meta, win_hist, ct, pos_start)?;
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-struct LblLayerFinish {
-    layer: usize,
-    gpu_wrote: bool,
-    has_cpu: bool,
-    is_last: bool,
-    win_hist: [i32; 2],
-}
-
-fn finish_lbl_layer_chunks(
-    model: &mut LoadedModel,
-    lbl_ws: &mut LblHostWorkspace,
-    win: LblWin,
-    toks: &[i32],
-    fin: LblLayerFinish,
-    on_hc: &mut impl FnMut(&mut LoadedModel, usize, &[i32]) -> Result<(), EngineError>,
-) -> Result<(), EngineError> {
-    let (h, ple_l) = (
+    let (h, ws, a, l) = (
         model.config.hidden_size as usize,
-        model.config.ple_layer as usize,
+        model.ws,
+        &mut model.workspace_arena,
+        model.runtime.compute()?,
     );
-    for c in 0..win.chunks {
-        let (dl, (co, cm), ws) = (&model.layers[fin.layer], win.slice(c), model.ws);
-        let (has_sh, mlp_dhc) = (dl.shared_expert().is_some(), dl.mlp_hc.dhc.active);
-        let gw = fin.gpu_wrote || lbl_ws.chunk_has_hot[c];
-        {
-            let (a, li) = (&mut model.workspace_arena, model.runtime.compute()?);
-            let mut h2d =
-                |d: DevSlice, s: &PinnedHostBuffer, st| h2d_slice(a, li, d, s, co * st, cm * st);
-            h2d(ws.x_hc, &lbl_ws.x_hc, 8 * h)?;
-            if mlp_dhc {
-                h2d(ws.hc_post, &lbl_ws.mlp_post, 16)?;
-            }
-            if has_sh {
-                h2d(ws.shared_out, &lbl_ws.shared_out, 2 * h)?;
-                h2d(ws.shared_hc_post, &lbl_ws.shared_hc_post, 16)?;
-            }
-            if gw {
-                h2d(ws.moe_out, &lbl_ws.hot_out, 2 * h)?;
-            }
-        }
-        let (yc, xoff, xlen) = (Some(&lbl_ws.y_cpu), co * 2 * h, cm * 2 * h);
-        let (has_moe, yc_add) =
-            stage_cpu_moe_residual(model, yc, xoff, xlen, fin.has_cpu, gw, false)?;
-        inject_moe_residual(model, fin.layer, cm, has_moe, yc_add)?;
-        if fin.is_last {
-            on_hc(model, win.pos + co, &toks[co..co + cm])?;
+    let mut xfer = |dev: DevSlice, host: &mut PinnedHostBuffer, st| {
+        if to_dev {
+            h2d_slice(a, l, dev, host, co * st, cm * st)
         } else {
-            if c == 0 && fin.layer + 1 == ple_l {
-                model.slots[0].tok_hist = fin.win_hist;
-            }
-            lbl_phase_a(model, lbl_ws, win, fin.layer + 1, c, false)?;
+            d2h_slice(a, l, dev, host, co * st, cm * st)
         }
+    };
+    xfer(ws.x_hc, &mut lbl_ws.x_hc, 8 * h)?;
+    if mlp_dhc {
+        xfer(ws.hc_post, &mut lbl_ws.mlp_post, 16)?;
+    }
+    if has_sh {
+        xfer(ws.shared_out, &mut lbl_ws.shared_out, 2 * h)?;
+        xfer(ws.shared_hc_post, &mut lbl_ws.shared_hc_post, 16)?;
     }
     Ok(())
 }
@@ -300,18 +208,15 @@ pub(super) fn run_lbl_window(
         ws
     } else {
         model.runtime.compute()?.synchronize()?;
-        let (h, tk) = (
+        LblHostWorkspace::alloc(
+            &model.runtime,
+            want,
+            cap,
             model.config.hidden_size as usize,
             (model.config.num_experts_per_tok as usize).max(1),
-        );
-        LblHostWorkspace::alloc(&model.runtime, want, cap, h, tk)?
+        )?
     };
-    let win = LblWin {
-        m: toks.len(),
-        cap,
-        pos: pos_start,
-        chunks: toks.len().div_ceil(cap),
-    };
+    let win = (toks.len(), cap, pos_start, toks.len().div_ceil(cap));
 
     let res = (|| -> Result<(i32, Option<Vec<f32>>), EngineError> {
         let (h, nl, ple_l) = (
@@ -320,103 +225,167 @@ pub(super) fn run_lbl_window(
             model.config.ple_layer as usize,
         );
         let win_hist = model.slots[0].tok_hist;
-        stage_lbl_window_embeddings(model, &mut lbl_ws, toks, pos_start)?;
+        crate::flash_next::runtime_ops::fill_replicated_embeddings(
+            &model.embed_tokens_f16,
+            &model.config,
+            model.active_multimodal.as_ref(),
+            toks,
+            pos_start,
+            lbl_ws.x_hc.as_bytes_mut(),
+            Some(&mut lbl_ws.clamped_toks),
+        );
+        if let Some(rp) = model.ple.as_deref_mut() {
+            rp.cache.begin_direct_prefetch_tokens(
+                &rp.backing,
+                &rp.meta,
+                win_hist,
+                &lbl_ws.clamped_toks[..toks.len().min(64)],
+                pos_start,
+            )?;
+        }
         if nl > 0 {
             if ple_l == 0 {
                 model.slots[0].tok_hist = win_hist;
             }
             model.staging.ev_route.reset()?;
-            for c in 0..win.chunks {
+            for c in 0..win.3 {
                 lbl_phase_a(model, &mut lbl_ws, win, 0, c, true)?;
             }
         }
         for l in 0..nl {
-            model.staging.ev_route.wait()?;
-            let (gpu_wrote, has_cpu) = lbl_phase_b(model, &mut lbl_ws, win, l)?;
-            let is_last = l + 1 == nl;
-            if !is_last {
-                model.staging.ev_route.reset()?;
-            }
-            finish_lbl_layer_chunks(
+            lbl_commit_layer(
                 model,
                 &mut lbl_ws,
                 win,
+                (l, nl, ple_l, win_hist),
                 toks,
-                LblLayerFinish {
-                    layer: l,
-                    gpu_wrote,
-                    has_cpu,
-                    is_last,
-                    win_hist,
-                },
                 on_hc,
             )?;
         }
         model.slots[0].tok_hist = win_hist;
-        model.slots[0].advance_tok_hist(&lbl_ws.clamped_toks[..win.m]);
+        model.slots[0].advance_tok_hist(&lbl_ws.clamped_toks[..win.0]);
         if !compute_logits {
             model.runtime.compute()?.synchronize()?;
             return Ok((0, None));
         }
-        let last_hc = model
-            .ws
-            .x_hc
-            .offset_bytes((win.slice(win.chunks - 1).1 - 1) * 8 * h);
-        run_last_token_lm_head(model, last_hc, want_logits)
+        let last_cm = (win.0 - (win.3 - 1) * cap).min(cap);
+        run_last_token_lm_head(
+            model,
+            model.ws.x_hc.offset_bytes((last_cm - 1) * 8 * h),
+            want_logits,
+        )
     })();
     model.lbl_ws = Some(lbl_ws);
     res
 }
 
+fn lbl_commit_layer(
+    model: &mut LoadedModel,
+    lbl_ws: &mut LblHostWorkspace,
+    win @ (win_m, cap, pos_start, chunks): (usize, usize, usize, usize),
+    (l, nl, ple_l, win_hist): (usize, usize, usize, [i32; 2]),
+    toks: &[i32],
+    on_hc: &mut impl FnMut(&mut LoadedModel, usize, &[i32]) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let h = model.config.hidden_size as usize;
+    model.staging.ev_route.wait()?;
+    let (gpu_wrote, has_cpu) = lbl_phase_b(model, lbl_ws, win, l)?;
+    let is_last = l + 1 == nl;
+    if !is_last {
+        model.staging.ev_route.reset()?;
+    }
+    let (has_sh, mlp_dhc) = (
+        model.layers[l].shared_expert().is_some(),
+        model.layers[l].mlp_hc.dhc.active,
+    );
+    for c in 0..chunks {
+        let (co, cm) = (c * cap, (win_m - c * cap).min(cap));
+        let gw = gpu_wrote || lbl_ws.chunk_has_hot[c];
+        transfer_lbl_chunk(model, lbl_ws, (co, cm, has_sh, mlp_dhc), true)?;
+        if gw {
+            let (a, li, mo) = (
+                &mut model.workspace_arena,
+                model.runtime.compute()?,
+                model.ws.moe_out,
+            );
+            h2d_slice(a, li, mo, &lbl_ws.hot_out, co * 2 * h, cm * 2 * h)?;
+        }
+        let (has_moe, yc_add) = stage_cpu_moe_residual(
+            model,
+            Some(&lbl_ws.y_cpu),
+            co * 2 * h,
+            cm * 2 * h,
+            has_cpu,
+            gw,
+            false,
+        )?;
+        inject_moe_residual(model, l, cm, has_moe, yc_add)?;
+        if is_last {
+            on_hc(model, pos_start + co, &toks[co..co + cm])?;
+        } else {
+            if c == 0 && l + 1 == ple_l {
+                model.slots[0].tok_hist = win_hist;
+            }
+            lbl_phase_a(model, lbl_ws, win, l + 1, c, false)?;
+        }
+    }
+    Ok(())
+}
+
 fn lbl_phase_a(
     model: &mut LoadedModel,
     lbl_ws: &mut LblHostWorkspace,
-    win: LblWin,
+    (win_m, cap, pos_start, chunks): (usize, usize, usize, usize),
     layer: usize,
     c: usize,
     upload_xhc: bool,
 ) -> Result<(), EngineError> {
-    let dl = &model.layers[layer];
-    let (has_sh, mlp_dhc) = (dl.shared_expert().is_some(), dl.mlp_hc.dhc.active);
-    let (h, tk, (co, cm), ws) = (
+    let (has_sh, mlp_dhc) = (
+        model.layers[layer].shared_expert().is_some(),
+        model.layers[layer].mlp_hc.dhc.active,
+    );
+    let (h, tk, co, ws) = (
         model.config.hidden_size as usize,
         model.config.num_experts_per_tok as usize,
-        win.slice(c),
+        c * cap,
         model.ws,
     );
-
+    let cm = (win_m - co).min(cap);
     if upload_xhc {
         let (a, l) = (&mut model.workspace_arena, model.runtime.compute()?);
         h2d_slice(a, l, ws.x_hc, &lbl_ws.x_hc, co * 8 * h, cm * 8 * h)?;
     }
-    let adv = layer == model.config.ple_layer as usize;
     run_layer_pre_moe(
         model,
         layer,
         &lbl_ws.clamped_toks[co..co + cm],
-        win.pos + co,
-        adv,
+        pos_start + co,
     )?;
-    let pack = routed_pack_addrs(model);
-    launch_moe_router(model, layer, cm, pack, Router512Mode::Chunked, false)?;
-    launch_shared_expert(model, layer, cm as i32, false, false)?;
-
+    if layer == model.config.ple_layer as usize {
+        model.slots[0].advance_tok_hist(&lbl_ws.clamped_toks[co..co + cm]);
+    }
+    let (base, layers) = (
+        model.staging.d_prefill_routed_pack.device_addr(),
+        std::sync::Arc::clone(&model.layers),
+    );
+    with_model_ctx(model, |ctx, list| {
+        dispatch_flash_router(
+            ctx,
+            list,
+            &layers[layer],
+            layer,
+            cm,
+            FlashRouterTarget::Prefill(base),
+        )?;
+        dispatch_shared_expert(ctx, list, &layers[layer], cm as i32, false, false)
+    })?;
+    transfer_lbl_chunk(model, lbl_ws, (co, cm, has_sh, mlp_dhc), false)?;
     let (a, l) = (&model.workspace_arena, model.runtime.compute()?);
-    let mut d2h =
-        |s: DevSlice, d: &mut PinnedHostBuffer, st| d2h_slice(a, l, s, d, co * st, cm * st);
-    d2h(ws.x_hc, &mut lbl_ws.x_hc, 8 * h)?;
-    d2h(ws.norm, &mut lbl_ws.x_norm, 2 * h)?;
-    if mlp_dhc {
-        d2h(ws.hc_post, &mut lbl_ws.mlp_post, 16)?;
-    }
-    if has_sh {
-        d2h(ws.shared_out, &mut lbl_ws.shared_out, 2 * h)?;
-        d2h(ws.shared_hc_post, &mut lbl_ws.shared_hc_post, 16)?;
-    }
+    d2h_slice(a, l, ws.norm, &mut lbl_ws.x_norm, co * 2 * h, cm * 2 * h)?;
     let woff = PREFILL_CHUNK_M * MAX_ROUTED_EXPERTS_CAP * 4;
     let (pk, sig) = (
         &model.staging.d_prefill_routed_pack,
-        (c + 1 == win.chunks).then_some(&model.staging.ev_route),
+        (c + 1 == chunks).then_some(&model.staging.ev_route),
     );
     for (dst, doff, soff, len, ev) in [
         (&mut lbl_ws.routed_ids, co * tk * 4, 0, cm * tk * 4, None),
@@ -428,90 +397,14 @@ fn lbl_phase_a(
     Ok(())
 }
 
-fn dispatch_lbl_hot_chunk(
-    model: &mut LoadedModel,
-    lbl_ws: &mut LblHostWorkspace,
-    layer: usize,
-    (co, cm): (usize, usize),
-    hbank: usize,
-    hm_used: &mut [bool; 2],
-) -> Result<bool, EngineError> {
-    let (h, num_e) = (
-        model.config.hidden_size as usize,
-        model.config.num_experts as usize,
-    );
-    if hm_used[hbank] {
-        lbl_ws.hot_meta_ev[hbank].wait()?;
-    }
-    let sr = &model.h_slot_table[layer * num_e..(layer + 1) * num_e];
-    let sc = &mut model.moe_scratch;
-    let mb = &mut lbl_ws.h_hot_meta[hbank].as_bytes_mut()[..SIZEOF_PREFILL_MOE_META];
-    let mut meta = MoeMetaMut::from_bytes_mut(mb, PREFILL_META_MAX_GROUPS, PREFILL_CHUNK_M, cm);
-    let (mut ng, mut next_pid) = (0usize, 0i32);
-    for (e, (&cnt, &slot)) in sc.chunk_hot_cnt[..num_e]
-        .iter()
-        .zip(&sr[..num_e])
-        .enumerate()
-    {
-        if cnt <= 0 || slot < 0 {
-            continue;
-        }
-        (sc.hot_grp_base[e], sc.hot_pair_base[e], sc.hot_cur[e]) = (ng as i32, next_pid, 0);
-        for p in (0..cnt as usize).step_by(PREFILL_META_GROUP_STRIDE) {
-            if ng >= PREFILL_META_MAX_GROUPS {
-                break;
-            }
-            let c = (cnt as usize - p).min(PREFILL_META_GROUP_STRIDE) as i32;
-            meta.init_group(ng, i32::from(slot), c);
-            ng += 1;
-        }
-        next_pid += cnt;
-    }
-    for &hh in &sc.chunk_hot_hits {
-        let (eu, pos) = (hh.eid as usize, sc.hot_cur[hh.eid as usize] as usize);
-        sc.hot_cur[eu] += 1;
-        let g = (sc.hot_grp_base[eu] as usize) + pos / PREFILL_META_GROUP_STRIDE;
-        if g < ng {
-            let goff = g * PREFILL_META_GROUP_STRIDE + (pos % PREFILL_META_GROUP_STRIDE);
-            meta.record_pair(
-                goff,
-                hh.tok as usize,
-                sc.hot_pair_base[eu] + pos as i32,
-                hh.wt,
-            );
-        }
-    }
-    if ng == 0 {
-        return Ok(false);
-    }
-    let (ws, xoff, xlen) = (model.ws, co * 2 * h, cm * 2 * h);
-    {
-        let (a, l) = (&mut model.workspace_arena, model.runtime.compute()?);
-        h2d_slice(a, l, ws.norm, &lbl_ws.x_norm, xoff, xlen)?;
-        lbl_ws.hot_meta_ev[hbank].reset()?;
-        let ev = Some(&lbl_ws.hot_meta_ev[hbank]);
-        l.copy_h2d(
-            &mut model.staging.d_prefill_moe_meta,
-            &lbl_ws.h_hot_meta[hbank],
-            SIZEOF_PREFILL_MOE_META,
-            ev,
-            NO_WAIT,
-        )?;
-    }
-    hm_used[hbank] = true;
-    launch_hot_moe_meta_ng(model, layer, cm, ng)?;
-    let (a, l) = (&model.workspace_arena, model.runtime.compute()?);
-    d2h_slice(a, l, ws.moe_out, &mut lbl_ws.hot_out, xoff, xlen)?;
-    Ok(true)
-}
-
 fn lbl_phase_b(
     model: &mut LoadedModel,
     lbl_ws: &mut LblHostWorkspace,
-    win: LblWin,
+    (win_m, cap, _, chunks): (usize, usize, usize, usize),
     layer: usize,
 ) -> Result<(bool, bool), EngineError> {
-    let (tk, num_e, lcap) = (
+    let (h, tk, num_e, lcap) = (
+        model.config.hidden_size as usize,
         model.config.num_experts_per_tok as usize,
         model.config.num_experts as usize,
         model.layer_hot_caps[layer],
@@ -521,45 +414,54 @@ fn lbl_phase_b(
 
     model.moe_scratch.cold_cnt[..num_e].fill(0);
     model.moe_scratch.cold_pairs.clear();
-    let on_hot = |sc: &mut PrefillMoeScratch, tl, eu, _, wt| {
-        sc.chunk_hot_cnt[eu] += 1;
-        sc.chunk_hot_hits.push(ChunkHotHit {
-            tok: tl as u16,
-            eid: eu as u16,
-            wt,
-        });
-    };
-    for c in 0..win.chunks {
+    for c in 0..chunks {
         lbl_ws.chunk_has_hot[c] = false;
-        let (co, cm) = win.slice(c);
-        model.moe_scratch.chunk_hot_cnt[..num_e].fill(0);
-        model.moe_scratch.chunk_hot_hits.clear();
-        let sr = &model.h_slot_table[layer * num_e..(layer + 1) * num_e];
-        let ids: &[i32] = bytemuck::cast_slice(&lbl_ws.routed_ids.as_bytes()[..win.m * tk * 4]);
-        let wts: &[f32] = bytemuck::cast_slice(&lbl_ws.routed_wts.as_bytes()[..win.m * tk * 4]);
-        let keff: &[i32] = bytemuck::cast_slice(&lbl_ws.routed_keff.as_bytes()[..win.m * 4]);
-        route_prefill_tokens(
+        let (co, cm) = (c * cap, (win_m - c * cap).min(cap));
+        let hbank = hm_cur & 1;
+        if can_hot && hm_used[hbank] {
+            lbl_ws.hot_meta_ev[hbank].wait()?;
+            hm_used[hbank] = false;
+        }
+        let ids: &[i32] = bytemuck::cast_slice(&lbl_ws.routed_ids.as_bytes()[..win_m * tk * 4]);
+        let wts: &[f32] = bytemuck::cast_slice(&lbl_ws.routed_wts.as_bytes()[..win_m * tk * 4]);
+        let keff: &[i32] = bytemuck::cast_slice(&lbl_ws.routed_keff.as_bytes()[..win_m * 4]);
+        let meta_buf = can_hot.then(|| lbl_ws.h_hot_meta[hbank].as_bytes_mut());
+        let ng = pack_prefill_chunk_hot_and_cold(
             &mut model.residency,
             &mut model.moe_scratch,
-            sr,
-            (layer, num_e, tk, co, cm),
+            meta_buf,
+            &model.h_slot_table[layer * num_e..(layer + 1) * num_e],
+            (layer, co, cm, num_e, tk),
             (can_hot, true),
             (ids, wts, Some(keff)),
-            on_hot,
         )?;
-        if !can_hot || model.moe_scratch.chunk_hot_hits.is_empty() {
+        if ng == 0 {
             continue;
         }
-        let hbank = hm_cur & 1;
         hm_cur += 1;
-        if dispatch_lbl_hot_chunk(model, lbl_ws, layer, (co, cm), hbank, &mut hm_used)? {
-            lbl_ws.chunk_has_hot[c] = true;
-            any_hot = true;
+        let (ws, xoff, xlen) = (model.ws, co * 2 * h, cm * 2 * h);
+        {
+            let (a, l) = (&mut model.workspace_arena, model.runtime.compute()?);
+            h2d_slice(a, l, ws.norm, &lbl_ws.x_norm, xoff, xlen)?;
+            lbl_ws.hot_meta_ev[hbank].reset()?;
+            l.copy_h2d(
+                &mut model.staging.d_prefill_moe_meta,
+                &lbl_ws.h_hot_meta[hbank],
+                SIZEOF_PREFILL_MOE_META,
+                Some(&lbl_ws.hot_meta_ev[hbank]),
+                NO_WAIT,
+            )?;
         }
+        hm_used[hbank] = true;
+        launch_hot_moe_meta_ng(model, layer, cm, ng)?;
+        let (a, l) = (&model.workspace_arena, model.runtime.compute()?);
+        d2h_slice(a, l, ws.moe_out, &mut lbl_ws.hot_out, xoff, xlen)?;
+        lbl_ws.chunk_has_hot[c] = true;
+        any_hot = true;
     }
     model.moe_scratch.build_csr_cold(num_e);
 
-    let mode = ColdWaveMode::Lbl(lbl_ws, win.m, win.cap, win.chunks, any_hot);
+    let mode = ColdWaveMode::Lbl(lbl_ws, win_m, cap, chunks, any_hot);
     let res = run_cold_waves(model, layer, mode)?;
     for (u, ev) in hm_used.into_iter().zip(&lbl_ws.hot_meta_ev) {
         if u {

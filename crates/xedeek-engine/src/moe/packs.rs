@@ -244,14 +244,6 @@ pub(crate) struct GpuColdEntry {
     pub(crate) cnt: usize,
 }
 
-/// Per-chunk hot expert routing hit used by LBL CSR grouping.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct ChunkHotHit {
-    pub(crate) tok: u16,
-    pub(crate) eid: u16,
-    pub(crate) wt: f32,
-}
-
 /// Reusable zero-alloc flat CSR routing and makespan scratch buffers for prefill MoE execution.
 pub(crate) struct PrefillMoeScratch {
     pub(crate) hot_eid_to_grp: Vec<i16>,
@@ -264,11 +256,6 @@ pub(crate) struct PrefillMoeScratch {
     pub(crate) gpu_cold_list: Vec<GpuColdEntry>,
     pub(crate) works: Vec<ExpertWork>,
     pub(crate) placements: Vec<Placement>,
-    pub(crate) chunk_hot_cnt: Vec<i32>,
-    pub(crate) hot_grp_base: Vec<i32>,
-    pub(crate) hot_pair_base: Vec<i32>,
-    pub(crate) hot_cur: Vec<i32>,
-    pub(crate) chunk_hot_hits: Vec<ChunkHotHit>,
 }
 
 impl PrefillMoeScratch {
@@ -285,11 +272,6 @@ impl PrefillMoeScratch {
             gpu_cold_list: Vec::with_capacity(num_experts),
             works: Vec::with_capacity(num_experts),
             placements: Vec::with_capacity(num_experts),
-            chunk_hot_cnt: vec![0; num_experts],
-            hot_grp_base: vec![0; num_experts],
-            hot_pair_base: vec![0; num_experts],
-            hot_cur: vec![0; num_experts],
-            chunk_hot_hits: Vec::with_capacity(cap),
         }
     }
 

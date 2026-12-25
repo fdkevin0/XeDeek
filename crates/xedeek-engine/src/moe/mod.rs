@@ -23,22 +23,22 @@ pub(crate) use executor::{
     ResidentMoeBufs, RouteProbe, RoutedStep, SplitMoeScratch, SplitRoutedStep, VerifyRouteBuffer,
 };
 pub(crate) use kernels::{
-    dispatch_grouped_moe_pair, dispatch_m1_moe_pair, dispatch_moe_dn_grouped, dispatch_moe_dn_m1,
+    dispatch_grouped_moe_pair, dispatch_moe_dn_grouped, dispatch_moe_dn_m1,
     dispatch_moe_gu_grouped, dispatch_moe_gu_m1, dispatch_router_512_topk, GroupedMoeDispatch,
     GroupedMoeIo, HotExpertAddrs, HotExpertBiases, M1MoeDispatch, MoeActivation, Router512Dispatch,
     Router512Mode,
 };
 pub(crate) use meta::{
-    build_batch_hot_meta_dev, build_prefill_hot_meta_dev, pack_prefill_hot_and_cold_groups,
-    resident_prefill_max_groups, route_prefill_tokens, try_build_resident_prefill_meta_dev,
-    GroupedHotMeta, MoeMetaTarget,
+    build_batch_hot_meta_dev, build_prefill_hot_meta_dev, pack_prefill_chunk_hot_and_cold,
+    pack_prefill_hot_and_cold_groups, resident_prefill_max_groups,
+    try_build_resident_prefill_meta_dev, GroupedHotMeta, MoeMetaTarget,
 };
 pub(crate) use packs::{
-    moe_meta_bytes, ChunkHotHit, DispatchPack, GpuColdEntry, MoeMetaMut, PrefillMoeScratch,
-    RoutedPack, VerifyRouteEntry, BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF,
-    DEV_HOT_META_SIZE_BYTES, LBL_META_MAX_GROUPS, LBL_WINDOW_TOKENS, MAX_ROUTED_EXPERTS_CAP,
-    PREFILL_META_GROUP_STRIDE, PREFILL_META_MAX_GROUPS, SIZEOF_BATCH_ROUTED_PACK,
-    SIZEOF_DISPATCH_PACK, SIZEOF_LBL_MOE_WAVE_META, SIZEOF_MOE_BATCH_META, SIZEOF_PREFILL_MOE_META,
+    moe_meta_bytes, DispatchPack, GpuColdEntry, MoeMetaMut, PrefillMoeScratch, RoutedPack,
+    VerifyRouteEntry, BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF, DEV_HOT_META_SIZE_BYTES,
+    LBL_META_MAX_GROUPS, LBL_WINDOW_TOKENS, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE,
+    PREFILL_META_MAX_GROUPS, SIZEOF_BATCH_ROUTED_PACK, SIZEOF_DISPATCH_PACK,
+    SIZEOF_LBL_MOE_WAVE_META, SIZEOF_MOE_BATCH_META, SIZEOF_PREFILL_MOE_META,
     SIZEOF_PREFILL_ROUTED_PACK, SIZEOF_ROUTED_PACK,
 };
 pub use packs::{GPU_VERIFY_TOPK, PREFILL_CHUNK_M};

@@ -54,6 +54,10 @@ pub trait ComputeSink {
         false
     }
 
+    /// Sets the profiling tag attached to subsequent kernel launches (no-op on non-profiling sinks).
+    #[inline]
+    fn set_profile_tag(&mut self, _tag: u8) {}
+
     /// Enqueue a kernel launch on this compute command list.
     fn launch_kernel(
         &mut self,
@@ -154,6 +158,11 @@ pub trait ComputeSink {
 }
 
 impl ComputeSink for ImmediateList {
+    #[inline]
+    fn set_profile_tag(&mut self, tag: u8) {
+        ImmediateList::set_profile_tag(self, tag);
+    }
+
     #[inline]
     fn launch_kernel(
         &mut self,
