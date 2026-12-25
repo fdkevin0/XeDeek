@@ -991,6 +991,9 @@ fn load_channel_mixer_pass(
 ) -> Result<PagedChannelMixer, EngineError> {
     let hidden = uc.cfg.hidden_size as usize;
     match *spec {
+        ChannelMixerSpec::None => Err(EngineError::InvalidInput(
+            "PagedCausalTarget does not support ChannelMixerSpec::None".into(),
+        )),
         ChannelMixerSpec::DenseMlp {
             intermediate_size, ..
         } => Ok(PagedChannelMixer::Dense {

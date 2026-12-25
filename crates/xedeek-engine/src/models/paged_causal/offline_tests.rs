@@ -386,6 +386,7 @@ impl SyntheticPagedHarness {
     ) -> SyntheticChannelPlan {
         let q = WeightQuant::W4A16G128;
         match *cm {
+            ChannelMixerSpec::None => panic!("unexpected ChannelMixerSpec::None"),
             ChannelMixerSpec::DenseMlp {
                 intermediate_size, ..
             } => {
