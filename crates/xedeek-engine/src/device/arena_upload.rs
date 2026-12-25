@@ -499,27 +499,6 @@ impl<'a> WeightPass<'a> {
         self.upload_packed_allocs(aw, as_, &packed)
     }
 
-    /// Reserves for an already-loaded [`PackedLinear`] in Pass 1 and uploads it in Pass 2.
-    pub(crate) fn packed(&mut self, packed: &PackedLinear) -> Result<LinearWeight, EngineError> {
-        let aw = self.step_alloc(packed.qweight_bytes().len())?;
-        let as_ = self.step_alloc(packed.scale_bytes().len())?;
-        if self.upload.is_none() {
-            return Ok(LinearWeight::default());
-        }
-        self.upload_packed_allocs(aw, as_, packed)
-    }
-
-    /// Reserves for an optional already-loaded [`PackedLinear`].
-    pub(crate) fn opt_packed(
-        &mut self,
-        packed: Option<&PackedLinear>,
-    ) -> Result<LinearWeight, EngineError> {
-        match packed {
-            Some(p) => self.packed(p),
-            None => Ok(LinearWeight::default()),
-        }
-    }
-
     /// Reserves for `(quant, rows, cols)` in Pass 1; in Pass 2 calls `load()` and uploads.
     pub(crate) fn custom_packed(
         &mut self,
@@ -584,37 +563,6 @@ impl<'a> WeightPass<'a> {
             out_features: rows as i32,
             in_features: cols as i32,
         })
-    }
-
-    /// Reserves and uploads two already-loaded [`PackedLinear`]s either concatenated into one
-    /// contiguous `(w, s)` slab (when `concat == true`) or as separate slabs.
-    pub(crate) fn packed_concat(
-        &mut self,
-        first: &PackedLinear,
-        second: &PackedLinear,
-        concat: bool,
-    ) -> Result<(DevSlice, DevSlice, LinearWeight), EngineError> {
-        if !concat {
-            let fw = self.bytes(first.qweight_bytes())?;
-            let fs = self.bytes(first.scale_bytes())?;
-            self.need_f16_dense |= first.dtype() == TensorDType::F16;
-            let sec = self.packed(second)?;
-            return Ok((fw, fs, sec));
-        }
-        let (fw_b, fs_b) = (first.qweight_bytes(), first.scale_bytes());
-        let aw = self.step_alloc(fw_b.len() + second.qweight_bytes().len())?;
-        let as_ = self.step_alloc(fs_b.len() + second.scale_bytes().len())?;
-        if self.upload.is_none() {
-            return Ok((DevSlice::null(), DevSlice::null(), LinearWeight::default()));
-        }
-        let fw = self.upload_alloc(aw, fw_b)?;
-        let fs = self.upload_alloc(as_, fs_b)?;
-        let sw = fw.offset_bytes(fw_b.len());
-        let ss = fs.offset_bytes(fs_b.len());
-        let (list, ring) = self.upload.as_mut().expect("upload mode");
-        let sec = upload_packed_linear_arena(self.arena, list, ring, second, sw, ss)?;
-        self.need_f16_dense |= first.dtype() == TensorDType::F16 || sec.quant == WeightQuant::F16;
-        Ok((fw, fs, sec))
     }
 
     /// Uploads a [`PackedLinear`] at explicit materialized `(w, s)` slices.

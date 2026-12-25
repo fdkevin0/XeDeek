@@ -53,21 +53,54 @@ impl MtpDraftSession {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct EmaTiming {
+    hat: f64,
+    cnt: u64,
+}
+
+impl EmaTiming {
+    const fn new(prior: f64) -> Self {
+        Self { hat: prior, cnt: 0 }
+    }
+
+    fn observe(&mut self, sample_ms: f64, stall_floor_ms: f64) {
+        if !sample_ms.is_finite() || sample_ms <= 0.0 {
+            return;
+        }
+        if self.cnt == 0 || (self.cnt == 1 && sample_ms < 0.6 * self.hat) {
+            (self.hat, self.cnt) = (sample_ms, 1);
+            return;
+        }
+        if self.cnt >= 2 && sample_ms > (TIMING_STALL_GATE * self.hat).max(stall_floor_ms) {
+            return;
+        }
+        let alpha = (2.0 / (self.cnt as f64 + 2.0)).max(0.15);
+        self.hat = (1.0 - alpha) * self.hat + alpha * sample_ms;
+        self.cnt = self.cnt.saturating_add(1);
+    }
+}
+
+#[inline]
+fn clamp_prob(p: f64) -> f64 {
+    if p.is_finite() {
+        p.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 /// Dual-loop optimal-stopping controller for Qwen4 MTP (`k in 0..=3`).
 #[derive(Clone, Debug)]
 pub struct MtpAdaptiveKController {
     mode: AdaptiveKMode,
     max_k: usize,
     probe_interval: usize,
-    v0_ms: f64,
-    v1_ms: f64,
-    v_slope_ms: f64,
-    v_count: [u64; 2],
-    v_slope_count: u64,
-    d1_ms: f64,
-    d1_count: u64,
-    d_self_ms: f64,
-    d_self_count: u64,
+    v0: EmaTiming,
+    v1: EmaTiming,
+    v_slope: EmaTiming,
+    d1: EmaTiming,
+    d_self: EmaTiming,
     cal_scale: f64,
     s1_accept_ema: f64,
     rounds_since_exit: u32,
@@ -83,15 +116,11 @@ impl MtpAdaptiveKController {
             mode,
             max_k: max_k.clamp(1, MTP_MAX_K),
             probe_interval: DEFAULT_PROBE_INTERVAL,
-            v0_ms: DEFAULT_V0_MS,
-            v1_ms: DEFAULT_V1_MS,
-            v_slope_ms: DEFAULT_V_SLOPE_MS,
-            v_count: [0; 2],
-            v_slope_count: 0,
-            d1_ms: DEFAULT_D1_MS,
-            d1_count: 0,
-            d_self_ms: DEFAULT_D_SELF_MS,
-            d_self_count: 0,
+            v0: EmaTiming::new(DEFAULT_V0_MS),
+            v1: EmaTiming::new(DEFAULT_V1_MS),
+            v_slope: EmaTiming::new(DEFAULT_V_SLOPE_MS),
+            d1: EmaTiming::new(DEFAULT_D1_MS),
+            d_self: EmaTiming::new(DEFAULT_D_SELF_MS),
             cal_scale: 1.0,
             s1_accept_ema: 0.60,
             rounds_since_exit: 0,
@@ -111,11 +140,11 @@ impl MtpAdaptiveKController {
         d1_ms: f64,
         d_self_ms: f64,
     ) -> Self {
-        self.v0_ms = v0_ms;
-        self.v1_ms = v1_ms;
-        self.v_slope_ms = v_slope_ms;
-        self.d1_ms = d1_ms;
-        self.d_self_ms = d_self_ms;
+        self.v0.hat = v0_ms;
+        self.v1.hat = v1_ms;
+        self.v_slope.hat = v_slope_ms;
+        self.d1.hat = d1_ms;
+        self.d_self.hat = d_self_ms;
         self
     }
 
@@ -126,8 +155,10 @@ impl MtpAdaptiveKController {
 
     /// Resets prompt/language-dependent state while preserving hardware verify latency estimates.
     pub fn reset_for_request(&mut self) {
-        (self.d1_ms, self.d1_count) = (DEFAULT_D1_MS, 0);
-        (self.d_self_ms, self.d_self_count) = (DEFAULT_D_SELF_MS, 0);
+        (self.d1, self.d_self) = (
+            EmaTiming::new(DEFAULT_D1_MS),
+            EmaTiming::new(DEFAULT_D_SELF_MS),
+        );
         (self.cal_scale, self.s1_accept_ema) = (1.0, 0.60);
         (self.rounds_since_exit, self.consec_zero) = (0, 0);
         (self.bypass_active, self.bypass_steps) = (false, 0);
@@ -135,22 +166,17 @@ impl MtpAdaptiveKController {
 
     #[must_use]
     pub fn estimated_v_ms(&self, k: usize) -> f64 {
-        let v1 = if self.v_count[1] > 0 {
-            self.v1_ms
-        } else if self.v_count[0] > 0 {
-            (DEFAULT_V1_MS * (self.v0_ms / DEFAULT_V0_MS)).max(MIN_DELTA_T_MS)
-        } else {
-            DEFAULT_V1_MS
+        let pick = |a: EmaTiming, b: EmaTiming, da: f64, db: f64| match (a.cnt > 0, b.cnt > 0) {
+            (true, _) => a.hat,
+            (false, true) => (da * (b.hat / db)).max(MIN_DELTA_T_MS),
+            (false, false) => da,
         };
-        let v0 = if self.v_count[0] > 0 {
-            self.v0_ms
-        } else if self.v_count[1] > 0 {
-            (DEFAULT_V0_MS * (self.v1_ms / DEFAULT_V1_MS)).max(MIN_DELTA_T_MS)
-        } else {
-            DEFAULT_V0_MS
-        };
-        let slope = if self.v_slope_count > 0 {
-            self.v_slope_ms
+        let (v0, v1) = (
+            pick(self.v0, self.v1, DEFAULT_V0_MS, DEFAULT_V1_MS),
+            pick(self.v1, self.v0, DEFAULT_V1_MS, DEFAULT_V0_MS),
+        );
+        let slope = if self.v_slope.cnt > 0 {
+            self.v_slope.hat
         } else {
             (DEFAULT_V_SLOPE_MS * (v1 / DEFAULT_V1_MS)).max(MIN_DELTA_T_MS)
         };
@@ -167,7 +193,7 @@ impl MtpAdaptiveKController {
         let draft = if idx == 0 {
             0.0
         } else {
-            self.d1_ms + ((idx - 1) as f64) * self.d_self_ms
+            self.d1.hat + ((idx - 1) as f64) * self.d_self.hat
         };
         self.estimated_v_ms(idx) + draft
     }
@@ -181,7 +207,11 @@ impl MtpAdaptiveKController {
     #[must_use]
     pub fn delta_t_ms(&self, j: usize) -> f64 {
         let jc = j.clamp(1, MTP_MAX_K);
-        let d = if jc == 1 { self.d1_ms } else { self.d_self_ms };
+        let d = if jc == 1 {
+            self.d1.hat
+        } else {
+            self.d_self.hat
+        };
         (d + self.delta_v_ms(jc)).max(MIN_DELTA_T_MS)
     }
 
@@ -192,12 +222,7 @@ impl MtpAdaptiveKController {
 
     #[must_use]
     pub fn calibrated_alpha(&self, p: f64) -> f64 {
-        let pc = if p.is_finite() {
-            p.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        (pc.powf(PROB_GAMMA) * self.cal_scale).clamp(0.0, 1.0)
+        (clamp_prob(p).powf(PROB_GAMMA) * self.cal_scale).clamp(0.0, 1.0)
     }
 
     /// Plans `(budget_k, is_probe)` for the upcoming round given `avail_k` remaining slots.
@@ -220,26 +245,23 @@ impl MtpAdaptiveKController {
         p_j: f32,
         budget_k: usize,
     ) -> DraftStepDecision {
-        let j = s.accepted_k + 1;
-        let max_j = budget_k.min(MTP_MAX_K);
+        let (j, max_j) = (s.accepted_k + 1, budget_k.min(MTP_MAX_K));
         if j > max_j {
             return DraftStepDecision::StopDrop;
         }
         let s_j = s.survival * self.calibrated_alpha(f64::from(p_j));
-        if j >= 2 {
-            let t_sunk = self.estimated_t_ms(j - 1) + self.d_self_ms;
-            if s_j <= (s.expected_emitted / t_sunk) * self.delta_v_ms(j) {
-                return DraftStepDecision::StopDrop;
-            }
+        if j >= 2
+            && s_j
+                <= (s.expected_emitted / (self.estimated_t_ms(j - 1) + self.d_self.hat))
+                    * self.delta_v_ms(j)
+        {
+            return DraftStepDecision::StopDrop;
         }
-        s.accepted_k = j;
-        s.survival = s_j;
-        s.expected_emitted += s_j;
-        if j >= max_j {
-            return DraftStepDecision::StopKeep;
-        }
-        let cont_thresh = (s.expected_emitted / self.estimated_t_ms(j)) * self.delta_t_ms(j + 1);
-        if s.survival * LOOKAHEAD_DISCOUNT <= cont_thresh {
+        (s.accepted_k, s.survival, s.expected_emitted) = (j, s_j, s.expected_emitted + s_j);
+        if j >= max_j
+            || s.survival * LOOKAHEAD_DISCOUNT
+                <= (s.expected_emitted / self.estimated_t_ms(j)) * self.delta_t_ms(j + 1)
+        {
             DraftStepDecision::StopKeep
         } else {
             DraftStepDecision::Continue
@@ -267,34 +289,21 @@ impl MtpAdaptiveKController {
         }
         let acc = accepted.min(k);
         self.observe_verify_timing(k, verify_ms);
-        Self::observe_ema_timing(
-            &mut self.d1_ms,
-            &mut self.d1_count,
-            d1_ms,
-            DRAFT_STALL_FLOOR_MS,
-        );
+        self.d1.observe(d1_ms, DRAFT_STALL_FLOOR_MS);
         if d_self_steps > 0 {
-            Self::observe_ema_timing(
-                &mut self.d_self_ms,
-                &mut self.d_self_count,
-                d_self_ms / d_self_steps as f64,
-                DRAFT_STALL_FLOOR_MS,
-            );
+            self.d_self
+                .observe(d_self_ms / d_self_steps as f64, DRAFT_STALL_FLOOR_MS);
         }
         if !self.is_enabled() {
             return;
         }
         if !is_probe && !self.bypass_active {
             for (i, &p) in step_probs[..(acc + 1).min(k)].iter().enumerate() {
-                let pc = if p.is_finite() {
-                    p.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let base = f64::from(pc).powf(PROB_GAMMA);
+                let base = clamp_prob(f64::from(p)).powf(PROB_GAMMA);
                 let pred = (base * self.cal_scale).clamp(0.0, 1.0);
-                let ok = if i < acc { 1.0 } else { 0.0 };
-                self.cal_scale = (self.cal_scale + CAL_LR * base * (ok - pred)).clamp(0.45, 1.50);
+                self.cal_scale = (self.cal_scale
+                    + CAL_LR * base * (f64::from(u8::from(i < acc)) - pred))
+                    .clamp(0.45, 1.50);
             }
         }
         let be1 = self.break_even_alpha_1();
@@ -309,8 +318,8 @@ impl MtpAdaptiveKController {
             return;
         }
         self.rounds_since_exit = self.rounds_since_exit.saturating_add(1);
-        let s1_ok = if acc >= 1 { 1.0 } else { 0.0 };
-        self.s1_accept_ema = (1.0 - S1_EMA_ALPHA) * self.s1_accept_ema + S1_EMA_ALPHA * s1_ok;
+        self.s1_accept_ema = (1.0 - S1_EMA_ALPHA) * self.s1_accept_ema
+            + S1_EMA_ALPHA * f64::from(u8::from(acc >= 1));
         self.consec_zero = if acc == 0 {
             self.consec_zero.saturating_add(1)
         } else {
@@ -337,37 +346,16 @@ impl MtpAdaptiveKController {
             return;
         }
         match k {
-            0 => Self::observe_ema_timing(&mut self.v0_ms, &mut self.v_count[0], verify_ms, 0.0),
-            1 => Self::observe_ema_timing(&mut self.v1_ms, &mut self.v_count[1], verify_ms, 0.0),
+            0 => self.v0.observe(verify_ms, 0.0),
+            1 => self.v1.observe(verify_ms, 0.0),
             n => {
                 let base_v1 = self.estimated_v_ms(1);
-                let sample_slope = ((verify_ms - base_v1) / ((n - 1) as f64)).max(MIN_DELTA_T_MS);
-                if sample_slope <= (base_v1 * 0.6).max(MIN_DELTA_T_MS) {
-                    Self::observe_ema_timing(
-                        &mut self.v_slope_ms,
-                        &mut self.v_slope_count,
-                        sample_slope,
-                        0.0,
-                    );
+                let slope = ((verify_ms - base_v1) / ((n - 1) as f64)).max(MIN_DELTA_T_MS);
+                if slope <= (base_v1 * 0.6).max(MIN_DELTA_T_MS) {
+                    self.v_slope.observe(slope, 0.0);
                 }
             }
         }
-    }
-
-    fn observe_ema_timing(hat: &mut f64, cnt: &mut u64, sample_ms: f64, stall_floor_ms: f64) {
-        if !sample_ms.is_finite() || sample_ms <= 0.0 {
-            return;
-        }
-        if *cnt == 0 || (*cnt == 1 && sample_ms < 0.6 * *hat) {
-            (*hat, *cnt) = (sample_ms, 1);
-            return;
-        }
-        if *cnt >= 2 && sample_ms > (TIMING_STALL_GATE * *hat).max(stall_floor_ms) {
-            return;
-        }
-        let alpha = (2.0 / (*cnt as f64 + 2.0)).max(0.15);
-        *hat = (1.0 - alpha) * *hat + alpha * sample_ms;
-        *cnt = cnt.saturating_add(1);
     }
 }
 
@@ -442,7 +430,7 @@ mod tests {
 
         c.observe_spec_round(&[0.9, 0.9], 2, 1.40, 1.50, 1, 48.25, false);
         c.observe_spec_round(&[0.9, 0.9, 0.9], 3, 1.40, 3.00, 2, 49.75, false);
-        assert!(c.d_self_ms > 0.50);
+        assert!(c.d_self.hat > 0.50);
         assert!((c.delta_v_ms(2) - c.delta_v_ms(3)).abs() < 1e-9);
 
         c.reset_for_request();
