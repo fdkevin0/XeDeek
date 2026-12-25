@@ -18,6 +18,7 @@ use crate::causal_target::{
     upload_buf, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, SpecDecodeConfig, MAX_VERIFY_M,
 };
 use crate::drafters::eagle3::Eagle3Drafter;
+use crate::gdn::{gdn_layer_state_bytes, GdnLayerWeights};
 use crate::kv::nvme_cache::{
     NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS,
 };
@@ -135,21 +136,6 @@ impl PagedCausalMoeStats {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct GdnLayerWeights {
-    pub(crate) gdn_layer_idx: usize,
-    pub(crate) qkv: LinearWeight,
-    pub(crate) z: LinearWeight,
-    pub(crate) a_w: DevSlice,
-    pub(crate) b_w: DevSlice,
-    pub(crate) conv_w: DevSlice,
-    pub(crate) a_log: DevSlice,
-    pub(crate) dt_bias: DevSlice,
-    pub(crate) norm_w: DevSlice,
-    pub(crate) out: LinearWeight,
-    pub(crate) gate_type: AttnGateType,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum PagedTokenMixer {
     Gqa128 {
@@ -184,7 +170,13 @@ impl PagedTokenMixer {
                 }
                 out.push(o_proj.quant);
             }
-            Self::Gdn(g) => out.extend([g.qkv.quant, g.z.quant, g.out.quant]),
+            Self::Gdn(g) => {
+                out.push(g.qkv.quant);
+                if let Some(z) = g.z {
+                    out.push(z.quant);
+                }
+                out.push(g.out.quant);
+            }
         }
     }
 }
@@ -225,25 +217,6 @@ pub(crate) enum PagedExecMode<'a> {
     },
 }
 
-/// Computes per-slot `(conv_state_bytes, rec_state_bytes)` for `num_gdn_layers` GDN layers.
-#[must_use]
-pub const fn gdn_slot_state_bytes(
-    num_gdn_layers: usize,
-    gdn_qkv_dim: usize,
-    gdn_num_v_heads: usize,
-    gdn_head_dim: usize,
-) -> (usize, usize) {
-    let layers = if num_gdn_layers == 0 {
-        1
-    } else {
-        num_gdn_layers
-    };
-    (
-        layers * 4 * gdn_qkv_dim * 2,
-        layers * gdn_num_v_heads * gdn_head_dim * gdn_head_dim * 4,
-    )
-}
-
 pub(crate) fn encode_gdn_replay_layer_ptrs(
     layers: &[PagedLayerWeights],
     num_gdn: usize,
@@ -281,14 +254,11 @@ impl GdnSpecRollback {
         layers: &[PagedLayerWeights],
         num_gdn: usize,
     ) -> Result<Self, EngineError> {
-        let (qkv, vh, hd) = (
-            cfg.gdn_qkv_dim() as usize,
-            cfg.gdn_num_v_heads as usize,
-            cfg.gdn_head_dim as usize,
-        );
+        let (qkv, vh) = (cfg.gdn_qkv_dim() as usize, cfg.gdn_num_v_heads as usize);
+        let (c1, r1) = gdn_layer_state_bytes(cfg);
         Ok(Self {
-            d_conv_snap: DeviceBuffer::alloc_aligned(ctx, num_gdn * 4 * qkv * 2)?,
-            d_rec_snap: DeviceBuffer::alloc_aligned(ctx, num_gdn * vh * hd * hd * 4)?,
+            d_conv_snap: DeviceBuffer::alloc_aligned(ctx, num_gdn * c1)?,
+            d_rec_snap: DeviceBuffer::alloc_aligned(ctx, num_gdn * r1)?,
             d_replay_qkv: DeviceBuffer::alloc_aligned(ctx, num_gdn * MAX_VERIFY_M * qkv * 2)?,
             d_replay_a: DeviceBuffer::alloc_aligned(ctx, num_gdn * MAX_VERIFY_M * vh * 2)?,
             d_replay_b: DeviceBuffer::alloc_aligned(ctx, num_gdn * MAX_VERIFY_M * vh * 2)?,
@@ -922,7 +892,7 @@ mod tests {
             ),
             (1, 4)
         );
-        let (conv_b, rec_b) = gdn_slot_state_bytes(48, 10_240, 48, 128);
+        let (conv_b, rec_b) = crate::gdn::gdn_slot_state_bytes(48, 10_240, 48, 128);
         assert_eq!(
             (conv_b * MAX_GDN_BATCH_SIZE, rec_b * MAX_GDN_BATCH_SIZE),
             (15_728_640, 603_979_776)
@@ -944,7 +914,7 @@ mod tests {
         };
         let gdn_l = wrap(PagedTokenMixer::Gdn(GdnLayerWeights {
             qkv: lin(WeightQuant::W4A16G128),
-            z: lin(WeightQuant::W4A16G128),
+            z: Some(lin(WeightQuant::W4A16G128)),
             out: lin(WeightQuant::Nvfp4G16),
             conv_w: addr(0x1111_0000),
             a_log: addr(0x2222_0000),

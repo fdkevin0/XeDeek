@@ -616,8 +616,7 @@ pub fn load_flash_next_model(
     )?;
     let mut runtime = L0Runtime::new(ctx.clone());
     let catalog = load_flash_next_catalog(&ctx, &opts.kernels_dir)?;
-    let gdn_conv_b = 4 * (cfg.gdn_qkv_dim() as usize) * 2;
-    let gdn_rec_b = (cfg.gdn_num_v_heads as usize) * (cfg.gdn_head_dim as usize).pow(2) * 4;
+    let (gdn_conv_b, gdn_rec_b) = crate::gdn::gdn_layer_state_bytes(&cfg);
     let max_blk = if cfg.qsa_compress > 0 {
         max_ctx.div_ceil(cfg.qsa_compress as usize).max(1)
     } else {

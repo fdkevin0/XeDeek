@@ -17,6 +17,7 @@ use crate::flash_next::prep::ple_table::{PleCache, PleMetaBlob, PleTableBacking}
 use crate::flash_next::prep::qsa_cold_pool::QsaColdBlockPool;
 use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
 use crate::flash_next::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
+use crate::gdn::GdnLayerWeights;
 use crate::kv::paged::MultiSlotPagePool;
 pub(crate) use crate::moe::HostColdLayerSource;
 pub use crate::moe::HostLayerColdExperts;
@@ -119,21 +120,6 @@ impl HcLayerWeights {
     }
 }
 
-/// Device weight slices for a Gated DeltaNet (`GDN`) token-mixer layer.
-#[derive(Debug, Clone, Default)]
-pub struct GdnLayerDeviceWeights {
-    pub(crate) gdn_idx: usize,
-    pub(crate) qkv: LinearWeight,
-    pub(crate) z: Option<LinearWeight>,
-    pub(crate) a_w: DevSlice,
-    pub(crate) b_w: DevSlice,
-    pub(crate) conv_w: DevSlice,
-    pub(crate) a_log: DevSlice,
-    pub(crate) dt_bias: DevSlice,
-    pub(crate) norm_w: DevSlice,
-    pub(crate) out: LinearWeight,
-}
-
 /// Device weight slices for a Quadratic Sparse Attention (`QSA`) token-mixer layer.
 #[derive(Debug, Clone)]
 pub struct QsaLayerDeviceWeights {
@@ -192,7 +178,7 @@ impl Default for QsaLayerDeviceWeights {
 #[derive(Debug, Clone)]
 pub enum TokenMixerDeviceWeights {
     /// Gated DeltaNet linear-attention / recurrent layer.
-    Gdn(GdnLayerDeviceWeights),
+    Gdn(GdnLayerWeights),
     /// Quadratic Sparse Attention (`QSA` / GQA) layer.
     Qsa(QsaLayerDeviceWeights),
 }
@@ -235,11 +221,11 @@ pub struct LayerDeviceWeights {
 impl LayerDeviceWeights {
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn new_gdn(gdn: GdnLayerDeviceWeights) -> Self {
+    pub(crate) fn new_gdn(gdn: &GdnLayerWeights) -> Self {
         Self {
             attn_hc: HcLayerWeights::default(),
             mlp_hc: HcLayerWeights::default(),
-            mixer: TokenMixerDeviceWeights::Gdn(gdn),
+            mixer: TokenMixerDeviceWeights::Gdn(*gdn),
             shared_expert: None,
             router_w: DevSlice::null(),
             router_bias: DevSlice::null(),
@@ -263,7 +249,7 @@ impl LayerDeviceWeights {
 
     #[inline]
     #[must_use]
-    pub(crate) const fn gdn(&self) -> Option<&GdnLayerDeviceWeights> {
+    pub(crate) const fn gdn(&self) -> Option<&GdnLayerWeights> {
         match &self.mixer {
             TokenMixerDeviceWeights::Gdn(g) => Some(g),
             TokenMixerDeviceWeights::Qsa(_) => None,
@@ -956,7 +942,7 @@ impl LoadedModel {
         Ok(())
     }
 
-    pub(crate) fn gdn_conv_slot(&self, gdn: &GdnLayerDeviceWeights, slot: usize) -> DevSlice {
+    pub(crate) fn gdn_conv_slot(&self, gdn: &GdnLayerWeights, slot: usize) -> DevSlice {
         self.slots[slot]
             .gdn_conv_all
             .offset_bytes(gdn.gdn_idx * self.gdn_conv_layer_bytes)
@@ -1018,7 +1004,7 @@ impl LoadedModel {
     }
 
     /// Per-layer authoritative GDN recurrent state device address for `slot`.
-    pub(crate) fn gdn_rec_addr(&self, gdn: &GdnLayerDeviceWeights, slot: usize) -> u64 {
+    pub(crate) fn gdn_rec_addr(&self, gdn: &GdnLayerWeights, slot: usize) -> u64 {
         let off = (gdn.gdn_idx * self.gdn_rec_layer_bytes) as u64;
         if slot == 0 && self.gdn_rec_swapped {
             if let Some(alt) = self.gdn_rec_alt.as_ref() {
@@ -1088,14 +1074,14 @@ mod tests {
             w: fake_slice(0x1000),
             ..LinearWeight::default()
         };
-        let gdn_layer = LayerDeviceWeights::new_gdn(GdnLayerDeviceWeights {
+        let gdn_layer = LayerDeviceWeights::new_gdn(&GdnLayerWeights {
             gdn_idx: 3,
             z: Some(LinearWeight {
                 w: fake_slice(0x2000),
                 ..LinearWeight::default()
             }),
             out: gdn_out,
-            ..GdnLayerDeviceWeights::default()
+            ..GdnLayerWeights::default()
         });
         assert!(gdn_layer.qsa().is_none());
         let gdn = gdn_layer.gdn().expect("GDN variant");
@@ -1126,7 +1112,7 @@ mod tests {
 
         assert!(
             std::mem::size_of::<TokenMixerDeviceWeights>()
-                < std::mem::size_of::<GdnLayerDeviceWeights>()
+                < std::mem::size_of::<GdnLayerWeights>()
                     + std::mem::size_of::<QsaLayerDeviceWeights>()
         );
     }
@@ -1154,7 +1140,7 @@ mod tests {
         assert_eq!(dynamic_hc.post_addr(ws_post), 0x9900);
         assert_eq!(dynamic_hc.post_stride(), 4);
 
-        let mut layer = LayerDeviceWeights::new_gdn(GdnLayerDeviceWeights::default());
+        let mut layer = LayerDeviceWeights::new_gdn(&GdnLayerWeights::default());
         assert!(layer.shared_expert().is_none());
 
         layer.shared_expert = Some(SharedExpertWeights::default());

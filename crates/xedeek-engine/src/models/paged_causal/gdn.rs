@@ -3,114 +3,27 @@
 
 use xedeek_core::{AttnGateType, ModelConfig, TensorDType};
 use xedeek_hf::{
-    concat_packed_linears, load_conv1d_tap_major_f32, load_deinterleaved_q_gate, load_linear,
-    probe_linear_dtype, probe_qkv_dtype, SafetensorsLoader,
+    concat_packed_linears, load_deinterleaved_q_gate, load_linear, probe_linear_dtype,
+    probe_qkv_dtype, SafetensorsLoader,
 };
 use xedeek_l0::{
-    AttnKernels, ComputeSink, GdnChunkedPrefillParams, GdnKernels, GdnRecurrentBatchedParams,
-    GdnRestoreReplay36lParams, KernelCatalog, QknormPropeKvwriteParams,
+    AttnKernels, ComputeSink, GdnKernels, GdnRestoreReplay36lParams, KernelCatalog,
+    QknormPropeKvwriteParams,
 };
 
 use crate::arena_upload::{opt_slice, WeightPass};
 use crate::causal_target::{qkv_scales_equal, DevSlice, MAX_VERIFY_M};
-use crate::linear_dispatch::{
-    dispatch_gdn_qkv_z, upload_packed_linear_arena, LinearWeight, WeightQuant,
+use crate::gdn::{
+    dispatch_gdn_core, gdn_layer_state_bytes, GdnDispatchEnv, GdnLayerWeights, GdnRecurrentMode,
+    GdnStepArgs,
 };
+use crate::linear_dispatch::{upload_packed_linear_arena, LinearWeight, WeightQuant};
 use crate::model_loader::QkvWeight;
 use crate::EngineError;
 
 use super::types::{
-    GdnLayerWeights, PagedCausalTarget, PagedDispatchCtx, PagedExecMode, PagedTokenMixer,
+    PagedCausalTarget, PagedDispatchCtx, PagedExecMode, PagedTokenMixer, MAX_GDN_BATCH_SIZE,
 };
-
-/// Two-pass weight reserve/upload for a Gated DeltaNet (`linear_attn`) layer.
-pub(crate) fn load_gdn_mixer_pass(
-    p: &mut WeightPass<'_>,
-    loader: &SafetensorsLoader,
-    cfg: &ModelConfig,
-    fallback: TensorDType,
-    lp: &str,
-    gdn_layer_idx: usize,
-    gate_type: AttnGateType,
-) -> Result<GdnLayerWeights, EngineError> {
-    let (fp8_block, hidden) = (p.fp8_block(), cfg.hidden_size as usize);
-    let (gdn_qkv, gdn_v, gdn_vh, gdn_hd, gdn_conv_k) = (
-        cfg.gdn_qkv_dim() as usize,
-        cfg.gdn_v_dim() as usize,
-        cfg.gdn_num_v_heads as usize,
-        cfg.gdn_head_dim as usize,
-        cfg.gdn_conv_k as usize,
-    );
-    let (qkv_k, z_k) = (
-        format!("{lp}.linear_attn.in_proj_qkv"),
-        format!("{lp}.linear_attn.in_proj_z"),
-    );
-    let qkv_q = WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, &qkv_k, fallback))?;
-    let z_q = WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, &z_k, fallback))?;
-    let (mut qkv, mut z) = (LinearWeight::default(), LinearWeight::default());
-    if qkv_q == WeightQuant::W4A16G128 && z_q == WeightQuant::W4A16G128 {
-        let (qkv_wb, qkv_sb) = (
-            qkv_q.qweight_bytes(gdn_qkv, hidden),
-            qkv_q.scale_bytes(gdn_qkv, hidden),
-        );
-        let (aw, as_) = (
-            p.step_alloc(qkv_wb + z_q.qweight_bytes(gdn_v, hidden))?,
-            p.step_alloc(qkv_sb + z_q.scale_bytes(gdn_v, hidden))?,
-        );
-        if p.is_upload() {
-            let (gq, gz) = (
-                load_linear(loader, &qkv_k, fallback, fp8_block)?,
-                load_linear(loader, &z_k, fallback, fp8_block)?,
-            );
-            p.upload_with(|arena, list, ring| {
-                let (w, s) = (
-                    DevSlice::from_alloc(arena, aw)?,
-                    DevSlice::from_alloc(arena, as_)?,
-                );
-                qkv = upload_packed_linear_arena(arena, list, ring, &gq, w, s)?;
-                z = upload_packed_linear_arena(
-                    arena,
-                    list,
-                    ring,
-                    &gz,
-                    w.offset_bytes(qkv_wb),
-                    s.offset_bytes(qkv_sb),
-                )?;
-                Ok(())
-            })?;
-        }
-    } else {
-        qkv = p.linear_fixed(&qkv_k, qkv_q, fallback, gdn_qkv, hidden)?;
-        z = p.linear_fixed(&z_k, z_q, fallback, gdn_v, hidden)?;
-    }
-    Ok(GdnLayerWeights {
-        gdn_layer_idx,
-        qkv,
-        z,
-        a_w: p.f16(
-            &format!("{lp}.linear_attn.in_proj_a.weight"),
-            gdn_vh * hidden,
-        )?,
-        b_w: p.f16(
-            &format!("{lp}.linear_attn.in_proj_b.weight"),
-            gdn_vh * hidden,
-        )?,
-        conv_w: p.custom_f32s(gdn_conv_k * gdn_qkv, || {
-            Ok(load_conv1d_tap_major_f32(loader, &format!("{lp}.linear_attn.conv1d.weight"))?.2)
-        })?,
-        a_log: p.f32(&format!("{lp}.linear_attn.A_log"), gdn_vh)?,
-        dt_bias: p.f32(&format!("{lp}.linear_attn.dt_bias"), gdn_vh)?,
-        // Standard ones-initialized RMSNormGated: must remain unshifted (false).
-        norm_w: p.norm(&format!("{lp}.linear_attn.norm.weight"), false, gdn_hd)?,
-        out: p.linear_probed(
-            &format!("{lp}.linear_attn.out_proj"),
-            fallback,
-            hidden,
-            gdn_v,
-        )?,
-        gate_type,
-    })
-}
 
 /// Two-pass weight reserve/upload for a `head_dim=256` PRoPE full-attention layer.
 pub(crate) fn load_gqa256_mixer_pass(
@@ -219,56 +132,6 @@ pub(crate) fn load_gqa256_mixer_pass(
     })
 }
 
-fn dispatch_gdn_qkv_z_proj<S: ComputeSink + ?Sized>(
-    ctx: &mut PagedDispatchCtx<'_>,
-    sink: &mut S,
-    gdn_w: &GdnLayerWeights,
-    m: usize,
-    record: bool,
-) -> Result<(u64, u64, u64), EngineError> {
-    let (hidden_u, gdn_vh_u, gdn_qkv_u, gdn_v_u) = (
-        ctx.cfg.hidden_size as usize,
-        ctx.cfg.gdn_num_v_heads as usize,
-        ctx.cfg.gdn_qkv_dim() as usize,
-        ctx.cfg.gdn_v_dim() as usize,
-    );
-    let mut scope = ctx.ws_arena.disjoint_scope();
-    let x_buf = ctx.ws.d_norm.borrow_ref::<u16>(&mut scope, m * hidden_u)?;
-    let y_z = ctx.ws.d_gdn_z.borrow_mut::<u16>(&mut scope, m * gdn_v_u)?;
-    let (y_qkv, a_dst, b_dst) = if let (true, Some(rb)) = (record, ctx.spec_rollback.as_deref_mut())
-    {
-        let qkv_off = gdn_w.gdn_layer_idx * MAX_VERIFY_M * gdn_qkv_u * 2;
-        let ab_off = (gdn_w.gdn_layer_idx * MAX_VERIFY_M * gdn_vh_u * 2) as u64;
-        (
-            rb.d_replay_qkv
-                .typed_subslice_mut::<u16>(qkv_off, m * gdn_qkv_u)?,
-            rb.d_replay_a.device_addr() + ab_off,
-            rb.d_replay_b.device_addr() + ab_off,
-        )
-    } else {
-        (
-            ctx.ws
-                .d_gdn_qkv
-                .borrow_mut::<u16>(&mut scope, m * gdn_qkv_u)?,
-            ctx.ws.d_gdn_a.addr(),
-            ctx.ws.d_gdn_b.addr(),
-        )
-    };
-    let qkv_dst = y_qkv.device_addr();
-    dispatch_gdn_qkv_z(
-        ctx.catalog,
-        sink,
-        ctx.weight_arena,
-        &gdn_w.qkv,
-        Some(&gdn_w.z),
-        x_buf,
-        y_qkv,
-        Some(y_z),
-        m as i32,
-    )?;
-    Ok((qkv_dst, a_dst, b_dst))
-}
-
 pub(crate) fn dispatch_gdn_mixer<S: ComputeSink + ?Sized>(
     ctx: &mut PagedDispatchCtx<'_>,
     sink: &mut S,
@@ -276,67 +139,90 @@ pub(crate) fn dispatch_gdn_mixer<S: ComputeSink + ?Sized>(
     m: usize,
     mode: PagedExecMode<'_>,
 ) -> Result<(), EngineError> {
-    let (m_i32, hidden) = (m as i32, ctx.cfg.hidden_size as i32);
-    let (gdn_vh_u, gdn_qkv_u, gdn_v_u) = (
-        ctx.cfg.gdn_num_v_heads as usize,
-        ctx.cfg.gdn_qkv_dim() as usize,
-        ctx.cfg.gdn_v_dim() as usize,
-    );
-    let record = matches!(
-        mode,
+    let (conv_b, rec_b) = gdn_layer_state_bytes(ctx.cfg);
+    let (single_slot, single_pos);
+    let (slots, ps, step_m, record) = match mode {
         PagedExecMode::Single {
-            record_replay: true,
+            slot,
+            pos_start,
+            record_replay,
             ..
+        } => {
+            (single_slot, single_pos) = ([slot], [pos_start]);
+            (&single_slot[..], &single_pos[..], m as i32, record_replay)
         }
+        PagedExecMode::Multi { slots, positions } => (&slots[..m], &positions[..m], 1, false),
+    };
+    if slots.len() > MAX_GDN_BATCH_SIZE {
+        return Err(EngineError::Runtime(format!(
+            "GDN batch size {} exceeds max {MAX_GDN_BATCH_SIZE}",
+            slots.len()
+        )));
+    }
+    let (mut cs, mut rs, mut pos) = (
+        [0u64; MAX_GDN_BATCH_SIZE],
+        [0u64; MAX_GDN_BATCH_SIZE],
+        [0i32; MAX_GDN_BATCH_SIZE],
     );
-    let (qkv_dst, a_dst, b_dst) = dispatch_gdn_qkv_z_proj(ctx, sink, gdn_w, m, record)?;
-    GdnKernels::new(ctx.catalog).gdn_ab_proj_f16(
-        sink,
-        ctx.ws.d_norm.addr(),
-        gdn_w.a_w.addr(),
-        gdn_w.b_w.addr(),
+    for (bi, (&slot, &p)) in slots.iter().zip(ps).enumerate() {
+        let oob = || EngineError::Runtime(format!("GDN state slot {slot} out of bounds"));
+        cs[bi] = *ctx.gdn_conv_addrs.get(slot).ok_or_else(oob)? + (gdn_w.gdn_idx * conv_b) as u64;
+        rs[bi] = *ctx.gdn_rec_addrs.get(slot).ok_or_else(oob)? + (gdn_w.gdn_idx * rec_b) as u64;
+        pos[bi] = p as i32;
+    }
+    let (gqkv, gvh) = (
+        ctx.cfg.gdn_qkv_dim() as usize,
+        ctx.cfg.gdn_num_v_heads as usize,
+    );
+    let (replay_qkv, a_dst, b_dst) =
+        if let (true, Some(rb)) = (record, ctx.spec_rollback.as_deref_mut()) {
+            let (qo, ao) = (
+                gdn_w.gdn_idx * MAX_VERIFY_M * gqkv * 2,
+                (gdn_w.gdn_idx * MAX_VERIFY_M * gvh * 2) as u64,
+            );
+            (
+                Some(rb.d_replay_qkv.typed_subslice_mut::<u16>(qo, m * gqkv)?),
+                rb.d_replay_a.device_addr() + ao,
+                rb.d_replay_b.device_addr() + ao,
+            )
+        } else {
+            (None, ctx.ws.d_gdn_a.addr(), ctx.ws.d_gdn_b.addr())
+        };
+    let (ws, n) = (ctx.ws, slots.len());
+    let mut env = GdnDispatchEnv {
+        catalog: ctx.catalog,
+        cfg: ctx.cfg,
+        weight_arena: ctx.weight_arena,
+        ws_arena: ctx.ws_arena,
+        ws: [
+            ws.d_norm,
+            ws.d_gdn_qkv,
+            ws.d_gdn_qkv_conv,
+            ws.d_gdn_z,
+            ws.d_gdn_out,
+        ],
+        gate_type: match ctx.cfg.gdn_gate_type {
+            AttnGateType::None => AttnGateType::Swish,
+            other => other,
+        },
+        profile_tags: None,
+    };
+    let args = GdnStepArgs {
+        replay_qkv,
         a_dst,
         b_dst,
-        gdn_vh_u as i32,
-        hidden,
-        m_i32,
-    )?;
-    match mode {
-        PagedExecMode::Single {
-            slot, pos_start, ..
-        } => run_gdn_step(
-            ctx,
-            sink,
-            gdn_w,
-            (slot, pos_start as i32, m_i32),
-            [
-                qkv_dst,
-                ctx.ws.d_gdn_qkv_conv.addr(),
-                ctx.ws.d_gdn_z.addr(),
-                a_dst,
-                b_dst,
-                ctx.ws.d_gdn_out.addr(),
-            ],
-        )?,
-        PagedExecMode::Multi { slots, positions } => {
-            for i in 0..m {
-                run_gdn_step(
-                    ctx,
-                    sink,
-                    gdn_w,
-                    (slots[i], positions[i] as i32, 1),
-                    [
-                        ctx.ws.d_gdn_qkv.offset_bytes(i * gdn_qkv_u * 2).addr(),
-                        ctx.ws.d_gdn_qkv_conv.offset_bytes(i * gdn_qkv_u * 2).addr(),
-                        ctx.ws.d_gdn_z.offset_bytes(i * gdn_v_u * 2).addr(),
-                        ctx.ws.d_gdn_a.offset_bytes(i * gdn_vh_u * 2).addr(),
-                        ctx.ws.d_gdn_b.offset_bytes(i * gdn_vh_u * 2).addr(),
-                        ctx.ws.d_gdn_out.offset_bytes(i * gdn_v_u * 2).addr(),
-                    ],
-                )?;
-            }
-        }
-    }
+        conv_states: &cs[..n],
+        rec_states: &rs[..n],
+        positions: &pos[..n],
+        step_m,
+        use_fused_ab_conv: false,
+        rec_mode: if step_m > 1 {
+            GdnRecurrentMode::Chunked
+        } else {
+            GdnRecurrentMode::Standard
+        },
+    };
+    let m_i32 = dispatch_gdn_core(&mut env, sink, gdn_w, args)?;
     gdn_w
         .out
         .linear_f16_residual(
@@ -344,107 +230,10 @@ pub(crate) fn dispatch_gdn_mixer<S: ComputeSink + ?Sized>(
             sink,
             ctx.weight_arena,
             ctx.ws_arena,
-            (ctx.ws.d_gdn_out, ctx.ws.d_residual, Some(ctx.ws.d_residual)),
+            (ws.d_gdn_out, ws.d_residual, Some(ws.d_residual)),
             m_i32,
         )
         .map_err(EngineError::from)
-}
-
-fn run_gdn_step<S: ComputeSink + ?Sized>(
-    ctx: &PagedDispatchCtx<'_>,
-    sink: &mut S,
-    gdn_w: &GdnLayerWeights,
-    (slot, pos, cnt): (usize, i32, i32),
-    [qkv, conv, z, a, b, out]: [u64; 6],
-) -> Result<(), EngineError> {
-    let (gdn_kh, gdn_vh_u, gdn_qkv_u, gdn_hd) = (
-        ctx.cfg.gdn_num_k_heads as i32,
-        ctx.cfg.gdn_num_v_heads as usize,
-        ctx.cfg.gdn_qkv_dim() as usize,
-        ctx.cfg.gdn_head_dim as i32,
-    );
-    let q_scale = 1.0f32 / (gdn_hd as f32).sqrt();
-    let gl = gdn_w.gdn_layer_idx as u64;
-    let conv_base = *ctx
-        .gdn_conv_addrs
-        .get(slot)
-        .ok_or_else(|| EngineError::Runtime(format!("GDN conv state slot {slot} out of bounds")))?;
-    let rec_base = *ctx
-        .gdn_rec_addrs
-        .get(slot)
-        .ok_or_else(|| EngineError::Runtime(format!("GDN rec state slot {slot} out of bounds")))?;
-    let conv_st = conv_base + gl * (4u64 * (gdn_qkv_u as u64) * 2);
-    let rec_st = rec_base + gl * ((gdn_vh_u as u64) * (gdn_hd as u64) * (gdn_hd as u64) * 4);
-    let gate_type = if gdn_w.gate_type == AttnGateType::None {
-        AttnGateType::Swish
-    } else {
-        gdn_w.gate_type
-    };
-    let gdn = GdnKernels::new(ctx.catalog);
-    gdn.gdn_conv1d_silu(
-        sink,
-        &xedeek_l0::GdnConv1dArgs {
-            qkv_in: qkv,
-            conv_w: gdn_w.conv_w.addr(),
-            conv_bias: None,
-            conv_state: conv_st,
-            qkv_out: conv,
-            m: cnt,
-            channels: gdn_qkv_u as i32,
-            ring_pos_imm: pos,
-            ring_pos_dev: None,
-        },
-        None,
-        &[],
-    )?;
-    if cnt > 1 {
-        gdn.gdn_chunked_prefill(
-            sink,
-            &GdnChunkedPrefillParams {
-                qkv_conv: conv,
-                z,
-                a,
-                b,
-                a_log: gdn_w.a_log.addr(),
-                dt_bias: gdn_w.dt_bias.addr(),
-                norm_w: gdn_w.norm_w.addr(),
-                rec_state: rec_st,
-                out,
-                m: cnt,
-                num_v_heads: gdn_vh_u as i32,
-                eps: ctx.cfg.rms_norm_eps,
-                q_scale,
-                ..Default::default()
-            },
-            gdn_kh,
-            gate_type,
-        )?;
-    } else {
-        gdn.gdn_recurrent_step(
-            sink,
-            &GdnRecurrentBatchedParams {
-                qkv_conv: conv,
-                z,
-                a,
-                b,
-                a_log: gdn_w.a_log.addr(),
-                dt_bias: gdn_w.dt_bias.addr(),
-                norm_w: gdn_w.norm_w.addr(),
-                rec_src: rec_st,
-                out,
-                m: cnt,
-                num_v_heads: gdn_vh_u as i32,
-                eps: ctx.cfg.rms_norm_eps,
-                q_scale,
-                ..Default::default()
-            },
-            gdn_kh,
-            gate_type,
-            None,
-            &[],
-        )?;
-    }
-    Ok(())
 }
 
 pub(crate) fn dispatch_snapshot_gdn_slot0<S: ComputeSink + ?Sized>(

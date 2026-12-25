@@ -16,12 +16,12 @@ use crate::flash_next::loader::alloc::{
     alias_workspace_phases, flash_next_ws_spec, WorkspaceAllocConfig,
 };
 use crate::flash_next::model_types::{
-    BaseWsSlices, DevSlice, DynamicHcDeviceWeights, GdnLayerDeviceWeights, HcLayerWeights,
-    LayerDeviceWeights, QsaLayerDeviceWeights, SharedExpertWeights, TokenMixerDeviceWeights,
-    WorkspaceSlices,
+    BaseWsSlices, DevSlice, DynamicHcDeviceWeights, HcLayerWeights, LayerDeviceWeights,
+    QsaLayerDeviceWeights, SharedExpertWeights, TokenMixerDeviceWeights, WorkspaceSlices,
 };
 use crate::flash_next::prep::kv_paged::KvPageLayout;
 use crate::flash_next::runtime_ple_lm::{dispatch_ple_gpu_kernels, PleGpuWeights};
+use crate::gdn::{GdnLayerWeights, GdnRecurrentMode, GdnStepArgs};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::models::causal::open_offline_catalog_and_sink;
 use crate::moe::{
@@ -33,7 +33,7 @@ use crate::EngineError;
 use super::moe::dispatch_resident_flash_moe;
 use super::{
     dispatch_flash_layers, dispatch_gdn_mixer, DecodeSlotInput, FlashDispatchCtx, FlashExecMode,
-    FlashLayerBackend, GdnRecurrentMode, GdnStepArgs,
+    FlashLayerBackend,
 };
 
 const MAX_CTX: usize = 256;
@@ -396,7 +396,7 @@ impl SyntheticFlashHarness {
         let s = |al: ArenaAlloc| DevSlice::from_alloc(a, al).unwrap();
         let mixer = if la.is_gdn {
             let (qkv, z, out, [aw, bw, cw, a_log, dtb, nw]) = la.gdn.unwrap();
-            TokenMixerDeviceWeights::Gdn(GdnLayerDeviceWeights {
+            TokenMixerDeviceWeights::Gdn(GdnLayerWeights {
                 gdn_idx: 0,
                 qkv: qkv.resolve(a),
                 z: Some(z.resolve(a)),
@@ -621,7 +621,7 @@ impl FlashLayerBackend for ResidentFlashSinkBackend<'_> {
     fn kv_bufs(&self, _: usize, slot: usize) -> PagedKvBufs {
         self.h.kv_bufs[slot]
     }
-    fn gdn_state_addrs(&self, _: &GdnLayerDeviceWeights, slot: usize) -> (u64, u64) {
+    fn gdn_state_addrs(&self, _: &GdnLayerWeights, slot: usize) -> (u64, u64) {
         (self.h.gdn_conv[slot], self.h.gdn_rec[slot])
     }
     fn qsa_k_idx(&self, _: usize, slot: usize) -> DevSlice {
@@ -629,7 +629,7 @@ impl FlashLayerBackend for ResidentFlashSinkBackend<'_> {
     }
     fn run_gdn_layer(
         &mut self,
-        gdn: &GdnLayerDeviceWeights,
+        gdn: &GdnLayerWeights,
         mode: FlashExecMode<'_>,
         fuse_hc: (bool, u64, i32),
     ) -> Result<(), EngineError> {

@@ -34,6 +34,7 @@ pub(crate) mod causal_target;
 pub(crate) mod drafters;
 pub(crate) mod flash_next;
 pub(crate) mod flash_next_actor;
+pub(crate) mod gdn;
 pub mod kv;
 #[path = "device/linear_dispatch.rs"]
 pub(crate) mod linear_dispatch;

@@ -13,6 +13,7 @@ use xedeek_l0::{
 
 use crate::arena_upload::{ArenaLayout, ArenaPlanner};
 use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M};
+use crate::gdn::{gdn_slot_state_bytes, GdnLayerWeights};
 use crate::kv::paged::{KvPageLayout, PagedKvLayer, PagedKvView};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::model_loader::{DenseMlpWeights, QkvWeight};
@@ -27,9 +28,9 @@ use crate::EngineError;
 use super::forward::dispatch_paged_layers;
 use super::gdn::{dispatch_replay_gdn_slot0, dispatch_snapshot_gdn_slot0};
 use super::types::{
-    gdn_slot_state_bytes, paged_causal_ws_spec, paged_moe_scratch, plan_to_paged_config,
-    GdnLayerWeights, PagedCausalWsSlices, PagedChannelMixer, PagedDispatchCtx, PagedExecMode,
-    PagedLayerBackend, PagedLayerWeights, PagedPlanMeta, PagedTokenMixer, PagedWsFlags,
+    paged_causal_ws_spec, paged_moe_scratch, plan_to_paged_config, PagedCausalWsSlices,
+    PagedChannelMixer, PagedDispatchCtx, PagedExecMode, PagedLayerBackend, PagedLayerWeights,
+    PagedPlanMeta, PagedTokenMixer, PagedWsFlags,
 };
 
 const MAX_CTX: usize = 256;
@@ -129,7 +130,7 @@ enum SyntheticTokenPlan {
         gate_type: AttnGateType,
     },
     Gdn {
-        gdn_layer_idx: usize,
+        gdn_idx: usize,
         qkv_z_w: ArenaAlloc,
         qkv_z_s: ArenaAlloc,
         qkv_w_bytes: usize,
@@ -144,7 +145,6 @@ enum SyntheticTokenPlan {
         dt_bias: ArenaAlloc,
         norm_w: ArenaAlloc,
         out: SyntheticLinearPlan,
-        gate_type: AttnGateType,
     },
 }
 
@@ -344,7 +344,7 @@ impl SyntheticPagedHarness {
                     gate_type: output_gate,
                 }
             }
-            TokenMixerSpec::Gdn { gate_type, .. } => {
+            TokenMixerSpec::Gdn { .. } => {
                 let cur = *gdn_idx;
                 *gdn_idx += 1;
                 let (gq, gv, gvh, ghd, gck) = (
@@ -357,7 +357,7 @@ impl SyntheticPagedHarness {
                 let qkv_wb = q.qweight_bytes(gq, h);
                 let qkv_sb = q.scale_bytes(gq, h);
                 SyntheticTokenPlan::Gdn {
-                    gdn_layer_idx: cur,
+                    gdn_idx: cur,
                     qkv_z_w: arena.reserve(qkv_wb + q.qweight_bytes(gv, h)).unwrap(),
                     qkv_z_s: arena.reserve(qkv_sb + q.scale_bytes(gv, h)).unwrap(),
                     qkv_w_bytes: qkv_wb,
@@ -372,7 +372,6 @@ impl SyntheticPagedHarness {
                     dt_bias: arena.reserve(gvh * 4).unwrap(),
                     norm_w: arena.reserve(ghd * 4).unwrap(),
                     out: SyntheticLinearPlan::reserve(arena, q, h, gv),
-                    gate_type,
                 }
             }
             ref other => panic!("unexpected token mixer {other:?}"),
@@ -582,7 +581,7 @@ impl SyntheticPagedHarness {
                 gate_type,
             },
             SyntheticTokenPlan::Gdn {
-                gdn_layer_idx,
+                gdn_idx,
                 qkv_z_w,
                 qkv_z_s,
                 qkv_w_bytes,
@@ -597,12 +596,11 @@ impl SyntheticPagedHarness {
                 dt_bias,
                 norm_w,
                 out,
-                gate_type,
             } => {
                 let w = DevSlice::from_alloc(arena, qkv_z_w).unwrap();
                 let s = DevSlice::from_alloc(arena, qkv_z_s).unwrap();
                 PagedTokenMixer::Gdn(GdnLayerWeights {
-                    gdn_layer_idx,
+                    gdn_idx,
                     qkv: LinearWeight {
                         quant: WeightQuant::W4A16G128,
                         w,
@@ -611,14 +609,14 @@ impl SyntheticPagedHarness {
                         out_features: qkv_dim,
                         in_features: hidden,
                     },
-                    z: LinearWeight {
+                    z: Some(LinearWeight {
                         quant: WeightQuant::W4A16G128,
                         w: w.offset_bytes(qkv_w_bytes),
                         s: s.offset_bytes(qkv_s_bytes),
                         global_scale: 1.0,
                         out_features: v_dim,
                         in_features: hidden,
-                    },
+                    }),
                     a_w: DevSlice::from_alloc(arena, a_w).unwrap(),
                     b_w: DevSlice::from_alloc(arena, b_w).unwrap(),
                     conv_w: DevSlice::from_alloc(arena, conv_w).unwrap(),
@@ -626,7 +624,6 @@ impl SyntheticPagedHarness {
                     dt_bias: DevSlice::from_alloc(arena, dt_bias).unwrap(),
                     norm_w: DevSlice::from_alloc(arena, norm_w).unwrap(),
                     out: out.resolve(arena),
-                    gate_type,
                 })
             }
         }
