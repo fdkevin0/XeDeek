@@ -4,8 +4,8 @@ use xedeek_core::ModelConfig;
 use xedeek_l0::{ComputeSink, DeviceArena, Gqa64SinkKernels, KernelCatalog, Mxfp4Kernels};
 
 use crate::causal_target::ExpertQuant;
+use crate::model_loader::stage_embed_to_dev;
 use crate::models::causal::{rmsnorm_f16_typed, update_l1_cached_tokens};
-use crate::models::loader::stage_embed_to_dev;
 use crate::moe::{
     dispatch_resident_moe_step, HotExpertBiases, MoeActivation, MoeExecConfig, MoeMetaTarget,
     MoePass, ResidentMoeBufs, RoutedStep,

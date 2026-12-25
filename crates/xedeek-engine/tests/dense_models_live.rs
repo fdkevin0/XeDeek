@@ -8,9 +8,10 @@ use common::{
 };
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_engine::paged_causal::{PagedCausalOptions, PagedCausalRunner};
+use xedeek_engine::paged_causal::PagedCausalOptions;
 use xedeek_engine::policy::AdaptiveKMode;
 use xedeek_engine::spec_decode::SpecDecodeConfig;
+use xedeek_engine::PagedCausalRunner;
 use xedeek_runtime::api::PromptCachePlan;
 
 const QWEN3_PROMPT: [i32; 68] = [

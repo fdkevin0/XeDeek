@@ -24,7 +24,7 @@ use xedeek_l0::{
 };
 
 use crate::arena_upload::{opt_slice, reserve_if, run_two_pass};
-use crate::causal_target::{DenseNvfp4SeqBuf, ExpertByteLens, ExpertQuant};
+use crate::causal_target::{DenseNvfp4SeqBuf, ExpertByteLens, ExpertQuant, MAX_VERIFY_M};
 use crate::flash_next::loader::alloc::{alloc_kv_and_slots, alloc_workspace, WorkspaceAllocConfig};
 use crate::flash_next::loader::experts::{try_load_persisted_hot_order, PersistedHotOrder};
 use crate::flash_next::loader::layers::{load_all_layers_pass, LayerUploadCtx};
@@ -35,17 +35,19 @@ use crate::flash_next::model_types::{
     RuntimeStaging, WeightQuant, MAX_FLASH_NEXT_BATCH_SIZE,
 };
 use crate::flash_next::prep::budget::{
-    compute_auto_vram_cap_bytes, estimate_vram_budget_slots, host_sparse_kv_vram_cap_for_layers,
-    plan_nonuniform_hot_caps, summarize_manifest_dhc, ColdExpertBacking, HostMemoryInput,
-    HostMemoryPlan, PrefillPlan, VramBudgetParams, DEFAULT_VRAM_HEADROOM_BYTES, MAX_VERIFY_M,
-    PREFILL_CHUNK_M,
+    estimate_vram_budget_slots, host_sparse_kv_vram_cap_for_layers, plan_nonuniform_hot_caps,
+    summarize_manifest_dhc, ColdExpertBacking, HostMemoryInput, HostMemoryPlan, PrefillPlan,
+    VramBudgetParams,
 };
 use crate::flash_next::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::moe::{
-    PrefillMoeScratch, RoutedPack, GPU_VERIFY_TOPK, SIZEOF_PREFILL_MOE_META,
+    PrefillMoeScratch, RoutedPack, GPU_VERIFY_TOPK, PREFILL_CHUNK_M, SIZEOF_PREFILL_MOE_META,
     SIZEOF_PREFILL_ROUTED_PACK,
 };
-use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
+use crate::policy::{
+    compute_auto_vram_cap_bytes, ExpertResidencyConfig, ExpertResidencyTracker,
+    DEFAULT_VRAM_HEADROOM_BYTES,
+};
 use crate::EngineError;
 
 const NO_WAIT: &[&Event] = &[];

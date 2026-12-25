@@ -9,7 +9,6 @@ use xedeek_hf::dir_has_embedded_mtp;
 use xedeek_runtime::api::StopTokens;
 use xedeek_runtime::sampler::{DraftDist, SamplingParams, TokenSampler};
 
-use super::mtp_k::{DraftStepDecision, MtpAdaptiveKController, MtpDraftSession};
 use super::mtp_runner::{
     MtpDraftOutput, MtpReadoutMode, MtpTargetHcSrc, Qwen4MtpRunner, MTP_MAX_DRAFT_K,
 };
@@ -26,8 +25,9 @@ use crate::flash_next::verify::target_verify::{
 use crate::flash_next::verify::verify_ws::{VerifyWorkspace, GPU_VERIFY_TOPK};
 use crate::spec_driver::{
     copy_recent_window, decode_target_only, initial_recent, ms_since, new_sampler_from_params,
-    run_spec_loop, sample_or_argmax, CommitAccounting, DraftRoundCtx, DraftedBurst, RoundReport,
-    SpecIndexes, SpecLoopOutcome, SpecLoopState, SpecSession, VerifyCommit,
+    run_spec_loop, sample_or_argmax, CommitAccounting, DraftRoundCtx, DraftStepDecision,
+    DraftedBurst, MtpAdaptiveKController, MtpDraftSession, RoundReport, SpecIndexes,
+    SpecLoopOutcome, SpecLoopState, SpecSession, VerifyCommit,
 };
 use crate::EngineError;
 

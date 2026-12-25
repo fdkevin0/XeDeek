@@ -17,7 +17,7 @@ use crate::arena_upload::{run_two_pass, ArenaLayout, ArenaPlanner, WeightPass};
 use crate::causal_target::{upload_buf, upload_bytes_arena, DevSlice, ExpertByteLens, ExpertQuant};
 use crate::linear_dispatch::WeightQuant;
 use crate::lm_head::LmHeadDevice;
-use crate::models::loader::open_routed_checkpoint;
+use crate::model_loader::open_routed_checkpoint;
 use crate::moe::{alloc_hot_experts, HotExpertSlices};
 use crate::EngineError;
 

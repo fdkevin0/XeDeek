@@ -17,15 +17,14 @@ use xedeek_l0::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
 use crate::arena_upload::{define_arena_workspace, run_two_pass, ArenaLayout, WeightPass};
 use crate::causal_target::{
     cpu_moe_fmt_to_expert_quant, tensor_dtype_cpu_moe_fmt, upload_bytes_arena, with_upload_ring,
-    ExpertByteLens, ExpertQuant,
+    ExpertByteLens, ExpertQuant, MAX_VERIFY_M,
 };
-use crate::dflash2::loader::{DFLASH2_TOPK, DFLASH2_TOPK_BLOCKS};
+use crate::drafters::dflash2::loader::{DFLASH2_TOPK, DFLASH2_TOPK_BLOCKS};
 use crate::flash_next::loader::ple::upload_dhc_packed_pass;
 use crate::flash_next::model_types::{
     DevSlice, DynamicHcDeviceWeights, HcLayerWeights, LayerDeviceWeights, QsaLayerDeviceWeights,
     SharedExpertWeights, TokenMixerDeviceWeights,
 };
-use crate::flash_next::prep::budget::MAX_VERIFY_M;
 use crate::flash_next::prep::kv_paged::KvPageLayout;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::moe::{

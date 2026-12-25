@@ -10,7 +10,7 @@ use xedeek_l0::{
 };
 
 use crate::causal_target::ExpertByteLens;
-use crate::dflash2::loader::DFLASH2_TOPK;
+use crate::drafters::dflash2::loader::DFLASH2_TOPK;
 use crate::flash_next::decode::moe::{
     dispatch_flash_router, dispatch_inject_moe_residual, dispatch_resident_flash_moe,
     dispatch_shared_expert, FlashRouterTarget,

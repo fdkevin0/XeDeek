@@ -3,24 +3,23 @@
 mod forward;
 mod loader;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use xedeek_core::ModelConfig;
 use xedeek_l0::{DeviceArena, DeviceBuffer, KernelCatalog, L0Runtime, PinnedHostBuffer};
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::arena_upload::define_arena_workspace;
-use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, DevSlice, PrefixRestore};
-use crate::flash_next::prep::budget::DEFAULT_VRAM_HEADROOM_BYTES;
-use crate::linear_dispatch::LinearWeight;
-use crate::lm_head::LmHeadDevice;
-use crate::models::causal::run_prefill_chunks;
-use crate::models::nvme_cache::{
+use crate::kv::nvme_cache::{
     l1_lcp_prefix_len, restore_arena_segments, save_device_segments, NvmeStateCache, SegmentSrc,
     DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS,
 };
+use crate::linear_dispatch::LinearWeight;
+use crate::lm_head::LmHeadDevice;
+use crate::models::causal::run_prefill_chunks;
 use crate::moe::{HotExpertSlices, MoeDeviceScratch, MoeExecutor, MoePass};
+use crate::policy::DEFAULT_VRAM_HEADROOM_BYTES;
 use crate::EngineError;
 
 /// Compressed MLA KV latent rank (`512`).
@@ -367,16 +366,6 @@ impl CausalTarget for MlaMoeTarget {
     fn clear_prefix_cache(&mut self) {
         self.cached_tokens.clear();
         self.nvme_cache.flush();
-    }
-}
-
-/// High-level Safe Rust runner for Unified MLA Sparse MoE models (`GLM-4.7-Flash`, `DeepSeek-V3`).
-pub type MlaMoeRunner = ManagedCausalEngine<MlaMoeTarget>;
-
-impl MlaMoeRunner {
-    /// Loads a `ModelFamily::MlaMoe` HuggingFace Safetensors directory.
-    pub fn load(hf_dir: impl AsRef<Path>, opts: &MlaLoadOptions) -> Result<Self, EngineError> {
-        Ok(Self::new(MlaMoeTarget::load(hf_dir.as_ref(), opts)?))
     }
 }
 

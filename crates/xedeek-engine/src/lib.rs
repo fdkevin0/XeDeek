@@ -31,7 +31,7 @@
 pub(crate) mod arena_upload;
 pub(crate) mod causal_actor;
 pub(crate) mod causal_target;
-pub(crate) mod dflash2;
+pub(crate) mod drafters;
 pub(crate) mod flash_next;
 pub(crate) mod flash_next_actor;
 pub mod kv;
@@ -39,6 +39,8 @@ pub mod kv;
 pub(crate) mod linear_dispatch;
 #[path = "device/lm_head.rs"]
 pub(crate) mod lm_head;
+#[path = "device/model_loader.rs"]
+pub(crate) mod model_loader;
 pub(crate) mod models;
 pub(crate) mod moe;
 pub mod policy;
@@ -47,33 +49,38 @@ pub(crate) mod spec_driver;
 
 pub use models::{cpu_ref, gpt_oss, inkling, mla_moe, nemochonk, paged_causal};
 
-pub use causal_actor::ManagedCausalEngine;
+pub use causal_actor::{
+    GptOssRunner, ManagedCausalEngine, MlaMoeRunner, NemoChonkRunner, PagedCausalRunner,
+};
 pub use causal_target::{
-    CausalTarget, CustomSpecOutput, ParityOutput, PrefixRestore, SpeculativeStats,
+    CausalTarget, CustomSpecOutput, ParityOutput, PrefixRestore, SpeculativeStats, MAX_VERIFY_M,
 };
 pub use flash_next::decode::{
     forward_single_token, LogitReadout, SingleTokenDecodeOpts, SingleTokenPhase,
 };
 pub use flash_next::loader::load_flash_next_model;
-pub use flash_next::model_config_types::PrefillParityMode;
+pub use flash_next::model_config_types::{PrefillParityMode, MAX_PCIE_MISSES};
 pub use flash_next::model_types::{ColdExpertBackingOverride, FlashNextLoadOptions, PleRamQuant};
 pub use flash_next::op_profiler::{OpClass, OpProfileEntry, OpProfileReport};
 pub use flash_next::prefill::prefill_tokens;
 pub use flash_next::prep::{
-    compute_auto_vram_cap_bytes, compute_ple_global_rows, dhc_block_weight_bytes,
-    estimate_vram_budget, gather_host_kv_tokens, host_sparse_kv_vram_cap_for_layers,
-    plan_nonuniform_hot_caps, summarize_manifest_dhc, HostSparseKvPlan, HostSparseKvSlotCache,
-    KvPageLayout, KvSlotAllocator, ManifestDhcSummary, PleCache, PleCacheStats,
-    PleCompressedFormat, PleMetaBlob, PleMmapSpan, PleNgramWindow, PleTableBacking,
-    SparseSlotCacheStats, VramBudgetEstimate, VramBudgetParams, CALIBRATED_MIN_VRAM_RESERVE_BYTES,
-    DEFAULT_VRAM_HEADROOM_BYTES, HOST_SPARSE_KV_VRAM_CAP_TOKENS, KV_PAGE_TOKENS, MAX_PCIE_MISSES,
-    MAX_VERIFY_M, MIN_VRAM_DRIVER_RESERVE_BYTES, PLE_CACHE_SETS, PLE_CACHE_WAYS, PREFILL_CHUNK_M,
+    compute_ple_global_rows, dhc_block_weight_bytes, estimate_vram_budget, gather_host_kv_tokens,
+    host_sparse_kv_vram_cap_for_layers, plan_nonuniform_hot_caps, summarize_manifest_dhc,
+    HostSparseKvPlan, HostSparseKvSlotCache, KvPageLayout, KvSlotAllocator, ManifestDhcSummary,
+    PleCache, PleCacheStats, PleCompressedFormat, PleMetaBlob, PleMmapSpan, PleNgramWindow,
+    PleTableBacking, SparseSlotCacheStats, VramBudgetEstimate, VramBudgetParams,
+    HOST_SPARSE_KV_VRAM_CAP_TOKENS, KV_PAGE_TOKENS, PLE_CACHE_SETS, PLE_CACHE_WAYS,
     QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS, VRAM_ARENA_ALIGN,
 };
 pub use flash_next::runtime_ops::reset_states;
 pub use flash_next::spec_decode;
 pub use flash_next_actor::FlashNextRunner;
 pub use linear_dispatch::{LinearWeight, WeightQuant};
+pub use moe::PREFILL_CHUNK_M;
+pub use policy::{
+    compute_auto_vram_cap_bytes, CALIBRATED_MIN_VRAM_RESERVE_BYTES, DEFAULT_VRAM_HEADROOM_BYTES,
+    MIN_VRAM_DRIVER_RESERVE_BYTES,
+};
 pub use prefix_cache::build_checkpoints;
 
 use crate::kv::KvError;

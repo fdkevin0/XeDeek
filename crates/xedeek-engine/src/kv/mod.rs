@@ -18,6 +18,7 @@
 
 pub mod error;
 pub mod nvme;
+pub(crate) mod nvme_cache;
 pub(crate) mod paged;
 
 pub use error::KvError;

@@ -11,11 +11,11 @@ use xedeek_l0::{
 
 pub(crate) use crate::causal_target::rmsnorm_f16_typed;
 use crate::causal_target::{AuxCaptureBuf, DFlashTargetRef, DevSlice, MAX_VERIFY_M};
-use crate::dflash2::DFlash2Runner;
+use crate::drafters::dflash2::DFlash2Runner;
 use crate::kv::paged::{PagedKvDevice, PagedKvView};
 use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
-use crate::models::loader::{stage_embed_to_dev, QkvWeight};
+use crate::model_loader::{stage_embed_to_dev, QkvWeight};
 use crate::EngineError;
 
 /// Updates contiguous L1 resident token prefix history after executing `[pos_start..pos_start+m)`.

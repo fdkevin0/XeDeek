@@ -12,9 +12,9 @@ use xedeek_l0::{
 };
 
 use crate::causal_target::PrefixRestore;
+use crate::kv::nvme_cache::l1_lcp_prefix_len;
+use crate::model_loader::stage_embed_to_dev;
 use crate::models::causal::{rmsnorm_f16_typed, run_prefill_chunks, update_l1_cached_tokens};
-use crate::models::loader::stage_embed_to_dev;
-use crate::models::nvme_cache::l1_lcp_prefix_len;
 use crate::moe::{MoeGpuCtx, OwnedLayerExperts, RouteProbe, SplitRoutedStep};
 use crate::EngineError;
 

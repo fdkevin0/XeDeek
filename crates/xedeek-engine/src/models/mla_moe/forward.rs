@@ -8,10 +8,10 @@ use xedeek_l0::{
 
 use crate::causal_target::DevSlice;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
+use crate::model_loader::stage_embed_to_dev;
 use crate::models::causal::{
     finalize_last_token_lm_head, rmsnorm_f16_typed, update_l1_cached_tokens,
 };
-use crate::models::loader::stage_embed_to_dev;
 use crate::moe::{MoeExecutor, MoeGpuCtx, MoePass, RoutedStep};
 use crate::EngineError;
 

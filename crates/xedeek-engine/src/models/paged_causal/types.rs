@@ -1,5 +1,5 @@
 //! Unified types, options, static per-layer mixer enums, [`ModelPlan`] lowering,
-//! workspace allocation, and `PagedCausalState` for [`super::PagedCausalTarget`].
+//! workspace allocation, and [`PagedCausalTarget`].
 
 use std::path::PathBuf;
 
@@ -14,16 +14,19 @@ use xedeek_l0::{
 };
 
 use crate::arena_upload::{define_arena_workspace, ArenaLayout};
-use crate::causal_target::{upload_buf, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, MAX_VERIFY_M};
-use crate::flash_next::prep::budget::DEFAULT_VRAM_HEADROOM_BYTES;
+use crate::causal_target::{
+    upload_buf, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, SpecDecodeConfig, MAX_VERIFY_M,
+};
+use crate::drafters::eagle3::Eagle3Drafter;
+use crate::kv::nvme_cache::{
+    NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS,
+};
 use crate::kv::paged::{PagedKvDevice, PagedKvView};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::lm_head::LmHeadDevice;
-use crate::models::loader::{upload_rope_tables_buf, DenseMlpWeights, QkvWeight};
-use crate::models::nvme_cache::{
-    NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS,
-};
+use crate::model_loader::{upload_rope_tables_buf, DenseMlpWeights, QkvWeight};
 use crate::moe::{HotExpertSlices, MoeDeviceScratch, MoeExecutor, RoutedStep};
+use crate::policy::DEFAULT_VRAM_HEADROOM_BYTES;
 use crate::EngineError;
 
 /// Maximum concurrent continuous-batching slots for GQA-128 dense and HybridMoE targets (`8`).
@@ -32,7 +35,7 @@ pub const MAX_PAGED_CAUSAL_BATCH_SIZE: usize = MAX_VERIFY_M;
 /// Maximum concurrent continuous-batching slots when GDN recurrent layers are present (`4`).
 pub const MAX_GDN_BATCH_SIZE: usize = 4;
 
-/// Unified loader and runtime configuration for [`super::PagedCausalRunner`].
+/// Unified loader and runtime configuration for [`crate::PagedCausalRunner`].
 #[derive(Debug, Clone)]
 pub struct PagedCausalOptions {
     /// Directory containing `xedeek_acm_g10.zebin_pack` or `.cpp.o` kernel bundles.
@@ -395,7 +398,7 @@ pub(crate) fn paged_causal_ws_spec(
     }
 }
 
-/// Borrowed execution context shared by production [`PagedCausalState::run_layers`] and offline
+/// Borrowed execution context shared by production [`PagedCausalTarget::run_layers`] and offline
 /// [`xedeek_l0::RecordingComputeSink`] layer dispatch tests.
 pub(crate) struct PagedDispatchCtx<'a> {
     pub(crate) catalog: &'a KernelCatalog,
@@ -513,8 +516,9 @@ impl PagedCausalWorkspace {
     }
 }
 
-/// Owned GPU/host runtime state shared by all Tier-1 paged-KV causal models.
-pub(crate) struct PagedCausalState {
+/// Unified [`crate::CausalTarget`] implementation driven by zero-overhead per-layer static enums
+/// (`Gqa128` / `Gqa256Gated` / `Gdn` × `Dense` / `HybridMoe`) with optional `EAGLE-3` drafter.
+pub struct PagedCausalTarget {
     pub(crate) model_name: String,
     pub(crate) weight_label: &'static str,
     pub(crate) hf_fingerprint: String,
@@ -532,6 +536,8 @@ pub(crate) struct PagedCausalState {
     pub(crate) lm_head: LmHeadDevice,
     pub(crate) kv: PagedKvDevice,
     pub(crate) nvme_cache: NvmeStateCache,
+    pub(crate) eagle3: Option<Box<(Eagle3Drafter, SpecDecodeConfig)>>,
+    pub(crate) eagle3_nvme: Option<NvmeStateCache>,
     pub(crate) nvme_stage: Option<PinnedHostBuffer>,
     pub(crate) last_slot_argmax: Vec<Option<(usize, i32)>>,
     pub(crate) d_gdn_conv_states: Vec<DeviceBuffer>,

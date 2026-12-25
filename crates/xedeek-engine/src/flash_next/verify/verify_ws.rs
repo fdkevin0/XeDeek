@@ -5,10 +5,11 @@ use xedeek_l0::{
     AttnKernels, DeviceBuffer, Event, EventPool, GdnKernels, GdnRestoreReplay36lParams,
 };
 
+use crate::causal_target::MAX_VERIFY_M;
 use crate::flash_next::decode::moe::{run_flash_moe_step, FlashMoeRoutes};
 use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
 use crate::flash_next::model_types::{BatchDecodeScratch, LayerDeviceWeights, LoadedModel};
-use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M};
+use crate::flash_next::prep::budget::MAX_FUSED_VERIFY_M;
 use crate::flash_next::runtime_ops::ensure_kv_backing_for_range_slot;
 use crate::flash_next::runtime_ple_lm::{readout_batch_lm, BatchLmOut};
 use crate::moe::VerifyRouteBuffer;

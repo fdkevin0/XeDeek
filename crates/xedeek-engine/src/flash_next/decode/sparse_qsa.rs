@@ -2,11 +2,11 @@
 
 use xedeek_l0::{AttnGateType, AttnKernels, GqaSparseDecode256Params, PagedKvBufs};
 
+use crate::causal_target::MAX_VERIFY_M;
 use crate::flash_next::kernels::{
     dispatch_gqa_256, dispatch_qknorm_prope_kvwrite, dispatch_qsa_indexer,
 };
 use crate::flash_next::model_types::{DevSlice, LoadedModel, QsaLayerDeviceWeights};
-use crate::flash_next::prep::budget::MAX_VERIFY_M;
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
 use crate::flash_next::prep::qsa_cold_pool::QsaColdBlockPool;
 use crate::flash_next::runtime_ops::copy_kv_quad_d2h;

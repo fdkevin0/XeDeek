@@ -7,7 +7,7 @@
 //! - L1 prefix cache restoration preserving both GDP checkpoints and MTP KV + `h_last`
 //! - Lossless greedy and stochastic Leviathan verification via [`crate::spec_driver::verify_round`]
 //! - Dual-loop Bellman optimal-stopping dynamic burst length (`k in 0..=3`) via
-//!   [`crate::flash_next::verify::mtp_k::MtpAdaptiveKController`]
+//!   [`crate::spec_driver::MtpAdaptiveKController`]
 
 use std::time::Instant;
 
@@ -17,15 +17,14 @@ use xedeek_runtime::api::GenerateRequest;
 use crate::causal_target::{
     CustomSpecOutput, DevSlice, PrefixRestore, SpeculativeStats, MAX_VERIFY_M,
 };
-use crate::flash_next::verify::mtp_k::{DraftStepDecision, MtpDraftSession};
 use crate::lm_head::LM_VERIFY_TOPK;
+use crate::model_loader::stage_embed_to_dev;
 use crate::models::causal::rmsnorm_f16_typed;
-use crate::models::loader::stage_embed_to_dev;
 use crate::policy::PromptLookupIndex;
 use crate::spec_driver::{
     copy_recent_window, initial_recent, ms_since, new_sampler, run_spec_loop, CommitAccounting,
-    DraftRoundCtx, DraftedBurst, RoundReport, SpecIndexes, SpecLoopState, SpecSession,
-    VerifyCommit,
+    DraftRoundCtx, DraftStepDecision, DraftedBurst, MtpDraftSession, RoundReport, SpecIndexes,
+    SpecLoopState, SpecSession, VerifyCommit,
 };
 use crate::EngineError;
 

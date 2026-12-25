@@ -12,8 +12,8 @@ use crate::flash_next::model_types::{
 };
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
 use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
+use crate::kv::nvme_cache::{copy_dev_slice_h2d_chunked, copy_host_to_dev_at_chunked};
 use crate::kv::paged::kv_page_byte_strides;
-use crate::models::nvme_cache::{copy_dev_slice_h2d_chunked, copy_host_to_dev_at_chunked};
 use crate::EngineError;
 
 const STAGE_CAP_BYTES: usize = 256 * 1024 * 1024;

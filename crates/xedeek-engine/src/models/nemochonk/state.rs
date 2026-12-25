@@ -6,11 +6,11 @@ use xedeek_core::ModelConfig;
 use xedeek_l0::{DeviceArena, KernelCatalog, L0Runtime, PinnedHostBuffer};
 
 use crate::causal_target::{AdaptiveKMode, DevSlice};
-use crate::flash_next::prep::budget::DEFAULT_VRAM_HEADROOM_BYTES;
-use crate::flash_next::verify::mtp_k::MtpAdaptiveKController;
 use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
 use crate::moe::{HotExpertSlices, MoeExecutor, OwnedLayerExperts, SplitMoeScratch};
+use crate::policy::DEFAULT_VRAM_HEADROOM_BYTES;
+use crate::spec_driver::MtpAdaptiveKController;
 
 /// Maximum tokens per prefill chunk (`M <= 128` keeps FP32 3-stream + GDP workspace compact).
 pub(crate) const NEMOCHONK_PREFILL_CHUNK_M: usize = 128;
@@ -21,7 +21,7 @@ pub(crate) const NEMOCHONK_DSA_MAX_SPLITS: usize = 32;
 /// Maximum embedded Depth-3 MoE MTP draft burst (`k in 1..=3`, `M = k + 1 <= 4`).
 pub(crate) const NEMOCHONK_MTP_MAX_K: usize = 3;
 
-/// Loader and runtime options for [`super::NemoChonkRunner`].
+/// Loader and runtime options for [`crate::NemoChonkRunner`].
 #[derive(Debug, Clone)]
 pub struct NemoChonkLoadOptions {
     /// Directory or `.zebin_pack` file containing compiled ESIMD kernels.

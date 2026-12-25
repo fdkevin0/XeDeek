@@ -13,11 +13,11 @@ use xedeek_l0::{
     PinnedHostBuffer, TypedResidual, W4a16Kernels,
 };
 
-pub use crate::causal_target::DFlashTargetRef;
-use crate::causal_target::DevSlice;
-use crate::dflash2::loader::{
+use super::loader::{
     load_dflash2_state, ConvSlices, DFlash2LoadedState, DFLASH2_MAX_CTX_CHUNK, DFLASH2_TOPK,
 };
+pub use crate::causal_target::DFlashTargetRef;
+use crate::causal_target::DevSlice;
 use crate::linear_dispatch::{LinearWeightRef, WeightQuant};
 use crate::policy::{topk_softmax_prob, DFlash2PathSelector};
 use crate::EngineError;

@@ -8,21 +8,15 @@ use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_hf::{inspect_hf_draft_dir, CheckpointSource, HfDraftFamily, SafetensorsLoader};
 use xedeek_l0::{
     AttnKernels, DevBufRef, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context,
-    L0Runtime, PinnedHostBuffer, TypedResidual, TypedW4a16LinearArgs, W4a16Kernels,
+    PinnedHostBuffer, TypedResidual, TypedW4a16LinearArgs, W4a16Kernels,
 };
 
 use crate::arena_upload::{define_arena_workspace, run_two_pass, ArenaLayout};
-use crate::causal_target::DevSlice;
+use crate::causal_target::{rmsnorm_f16_typed, DevSlice};
 use crate::kv::paged::{PagedKvConfig, PagedKvDevice};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::lm_head::{LmHeadDevice, LM_VERIFY_TOPK};
-use crate::models::causal::rmsnorm_f16_typed;
-use crate::models::loader::{
-    stage_embed_to_dev, upload_rope_tables_buf, DenseMlpWeights, QkvWeight,
-};
-use crate::models::nvme_cache::{
-    save_device_segments, LoadedSegmentBlob, NvmeStateCache, SegmentSrc,
-};
+use crate::model_loader::{stage_embed_to_dev, upload_rope_tables_buf, DenseMlpWeights, QkvWeight};
 use crate::EngineError;
 
 pub(crate) const EAGLE_CHUNK_M: usize = 256;
@@ -60,37 +54,10 @@ struct Eagle3Weights {
     mlp: DenseMlpWeights,
 }
 
-pub(super) struct Eagle3LoadSpec<'a> {
-    pub(super) draft_dir: &'a Path,
-    pub(super) target_cfg: &'a ModelConfig,
-    pub(super) target_fp: &'a str,
-    pub(super) max_ctx: usize,
-    pub(super) kv_quant: KvQuantMode,
-    pub(super) target_cache: &'a NvmeStateCache,
-}
-
-pub(super) struct Eagle3Exec<'a> {
-    pub(super) embed_mmap: &'a [u8],
-    pub(super) catalog: &'a KernelCatalog,
-    pub(super) list: &'a mut ImmediateList,
-}
-
-pub(super) struct DraftTopkOut<'a> {
-    pub(super) vals: &'a mut [f32; LM_VERIFY_TOPK],
-    pub(super) ids: &'a mut [i32; LM_VERIFY_TOPK],
-}
-
-pub(super) struct NvmeBoundaryRestore<'a> {
-    pub(super) cached_tokens: usize,
-    pub(super) kv_bytes: &'a [u8],
-    pub(super) b_aux: &'a [u8],
-    pub(super) next_tok: i32,
-}
-
-#[derive(Clone, Copy)]
-struct ForwardOpts {
-    run_lm_head: bool,
-    save_h_state: bool,
+pub(crate) struct Eagle3Exec<'a> {
+    pub(crate) embed_mmap: &'a [u8],
+    pub(crate) catalog: &'a KernelCatalog,
+    pub(crate) list: &'a mut ImmediateList,
 }
 
 struct Eagle3TensorKeys {
@@ -117,7 +84,7 @@ pub(crate) struct Eagle3Drafter {
     lm_head: LmHeadDevice,
     draft_vocab_map: Vec<i32>,
     kv: PagedKvDevice,
-    nvme_cache: NvmeStateCache,
+    fingerprint: String,
     d_rope_cos: DeviceBuffer,
     d_rope_sin: DeviceBuffer,
     d_eagle_emb: DevSlice,
@@ -137,26 +104,22 @@ pub(crate) struct Eagle3Drafter {
 }
 
 impl Eagle3Drafter {
-    pub(super) fn load(
+    pub(crate) fn load(
         ctx: &L0Context,
         list: &mut ImmediateList,
-        spec: &Eagle3LoadSpec<'_>,
+        draft_dir: &Path,
+        target_cfg: &ModelConfig,
+        max_ctx: usize,
+        kv_quant: KvQuantMode,
     ) -> Result<Self, EngineError> {
-        let mut meta = inspect_eagle3_meta(spec)?;
-        let (lm_head, draft_vocab_map) =
-            load_eagle3_lm_head(ctx, list, &mut meta, spec.target_cfg)?;
+        let mut meta = inspect_eagle3_meta(draft_dir, target_cfg)?;
+        let (lm_head, draft_vocab_map) = load_eagle3_lm_head(ctx, list, &mut meta, target_cfg)?;
         let cfg = meta.cfg;
-        let max_ctx = spec.max_ctx.clamp(1, cfg.max_position_embeddings as usize);
+        let max_ctx = max_ctx.clamp(1, cfg.max_position_embeddings as usize);
         let kv = PagedKvDevice::new(
             ctx,
-            PagedKvConfig::from_qwen3_config(&cfg, max_ctx, spec.kv_quant)?,
+            PagedKvConfig::from_qwen3_config(&cfg, max_ctx, kv_quant)?,
         )?;
-        let eagle_fp = format!(
-            "qwen3-eagle3|target={}|draft={}|kv={:?}|ctx={max_ctx}",
-            spec.target_fp, meta.fingerprint, spec.kv_quant
-        );
-        let nvme_cache = spec.target_cache.with_fingerprint(eagle_fp);
-
         let (weight_arena, w) = upload_eagle3_weights(ctx, list, &meta)?;
         let (ws_arena, ws) = allocate_eagle3_workspace(ctx, &cfg)?;
         let (d_rope_cos, d_rope_sin) = upload_rope_tables_buf(
@@ -191,7 +154,7 @@ impl Eagle3Drafter {
             lm_head,
             draft_vocab_map,
             kv,
-            nvme_cache,
+            fingerprint: meta.fingerprint,
             d_rope_cos,
             d_rope_sin,
             d_eagle_emb: ws.d_eagle_emb,
@@ -215,19 +178,36 @@ impl Eagle3Drafter {
         self.cfg.aux_layers().to_vec()
     }
 
-    pub(super) fn prefill_kv_chunk(
+    pub(crate) fn prefill_kv_chunk(
         &mut self,
         exec: &mut Eagle3Exec<'_>,
         tokens: &[i32],
         aux: DevBufRef<'_, u16>,
         pos_start: usize,
     ) -> Result<(), EngineError> {
+        self.prefill_aux_chunks(exec, tokens, Some(aux), pos_start)
+    }
+
+    fn prefill_aux_chunks(
+        &mut self,
+        exec: &mut Eagle3Exec<'_>,
+        tokens: &[i32],
+        ext_aux: Option<DevBufRef<'_, u16>>,
+        pos_start: usize,
+    ) -> Result<(), EngineError> {
+        let (fc_in, hidden) = (
+            self.cfg.eagle_fc_in_dim() as usize,
+            self.cfg.hidden_size as usize,
+        );
         let mut off = 0usize;
-        let fc_in = self.cfg.eagle_fc_in_dim() as usize;
-        let hidden = self.cfg.hidden_size as usize;
         while off < tokens.len() {
             let cm = (tokens.len() - off).min(EAGLE_CHUNK_M);
-            let aux_chunk = aux.subslice(off * fc_in, cm * fc_in)?;
+            let aux_chunk = match ext_aux {
+                Some(aux) => aux.subslice(off * fc_in, cm * fc_in)?,
+                None => self
+                    .d_aux_queue
+                    .typed_subslice_ref::<u16>(off * fc_in * 2, cm * fc_in)?,
+            };
             let h_state = self
                 .d_eagle_h_state
                 .as_typed_mut::<u16>(&mut self.ws_arena, cm * hidden)?;
@@ -243,10 +223,7 @@ impl Eagle3Drafter {
                 exec,
                 &tokens[off..off + cm],
                 pos_start + off,
-                ForwardOpts {
-                    run_lm_head: false,
-                    save_h_state: false,
-                },
+                (false, false),
             )?;
             off += cm;
         }
@@ -281,7 +258,7 @@ impl Eagle3Drafter {
         exec: &mut Eagle3Exec<'_>,
         tokens: &[i32],
         pos_start: usize,
-        opts: ForwardOpts,
+        (run_lm_head, save_h_state): (bool, bool),
     ) -> Result<(), EngineError> {
         let m = tokens.len();
         let m_i32 = m as i32;
@@ -296,7 +273,7 @@ impl Eagle3Drafter {
             (self.d_attn_out, self.d_residual, Some(self.d_residual)),
             m_i32,
         )?;
-        self.forward_mlp_and_norm(exec, m, opts)
+        self.forward_mlp_and_norm(exec, m, (run_lm_head, save_h_state))
     }
 
     fn forward_qkv(
@@ -418,13 +395,6 @@ impl Eagle3Drafter {
             m_i32,
             is_q4,
         )?;
-        let kv_bufs = xedeek_l0::PagedKvBufs {
-            k_pages: kp,
-            k_scales: ks,
-            v_pages: vp,
-            v_scales: vs,
-            page_table: pt_addr,
-        };
         if m_i32 <= 8 {
             attn.gqa_flash_decoding(
                 exec.list,
@@ -451,11 +421,11 @@ impl Eagle3Drafter {
                 exec.list,
                 &xedeek_l0::GqaXmxPrefill128Params {
                     q_rot: self.d_q_rot.addr(),
-                    k_pages: kv_bufs.k_pages,
-                    k_scales: kv_bufs.k_scales,
-                    v_pages: kv_bufs.v_pages,
-                    v_scales: kv_bufs.v_scales,
-                    page_table: kv_bufs.page_table,
+                    k_pages: kp,
+                    k_scales: ks,
+                    v_pages: vp,
+                    v_scales: vs,
+                    page_table: pt_addr,
                     attn_out: self.d_attn_out.addr(),
                     m: m_i32,
                     pos_start,
@@ -475,7 +445,7 @@ impl Eagle3Drafter {
         &mut self,
         exec: &mut Eagle3Exec<'_>,
         m: usize,
-        opts: ForwardOpts,
+        (run_lm_head, save_h_state): (bool, bool),
     ) -> Result<(), EngineError> {
         let (m_i32, hidden, inter, eps) = (
             m as i32,
@@ -495,43 +465,34 @@ impl Eagle3Drafter {
             hidden,
             eps,
         )?;
-        let final_src = if m == 1 && opts.save_h_state {
-            self.w.mlp.dispatch_from_norm(
-                exec.catalog,
-                &self.weight_arena,
-                &mut self.ws_arena,
-                exec.list,
-                self.d_norm,
-                self.d_mlp_mid,
-                None,
-                self.d_residual,
-                self.d_eagle_h_state,
-                None,
-                1,
-                hidden,
-                inter,
-            )?;
+        let direct_h = m == 1 && save_h_state;
+        let dst = if direct_h {
             self.d_eagle_h_state
         } else {
-            self.w.mlp.dispatch_from_norm(
-                exec.catalog,
-                &self.weight_arena,
-                &mut self.ws_arena,
-                exec.list,
-                self.d_norm,
-                self.d_mlp_mid,
-                None,
-                self.d_residual,
-                self.d_residual,
-                None,
-                m_i32,
-                hidden,
-                inter,
-            )?;
+            self.d_residual
+        };
+        self.w.mlp.dispatch_from_norm(
+            exec.catalog,
+            &self.weight_arena,
+            &mut self.ws_arena,
+            exec.list,
+            self.d_norm,
+            self.d_mlp_mid,
+            None,
+            self.d_residual,
+            dst,
+            None,
+            m_i32,
+            hidden,
+            inter,
+        )?;
+        let final_src = if direct_h {
+            self.d_eagle_h_state
+        } else {
             let last_row = self
                 .d_residual
                 .offset_bytes((m - 1) * (hidden as usize) * 2);
-            if opts.save_h_state {
+            if save_h_state {
                 xedeek_l0::MiscKernels::new(exec.catalog).capture_aux_slice(
                     exec.list,
                     last_row.addr(),
@@ -546,7 +507,7 @@ impl Eagle3Drafter {
             }
             last_row
         };
-        if opts.run_lm_head {
+        if run_lm_head {
             rmsnorm_f16_typed(
                 exec.catalog,
                 exec.list,
@@ -567,14 +528,14 @@ impl Eagle3Drafter {
         &mut self,
         catalog: &KernelCatalog,
         list: &mut ImmediateList,
-        out: &mut DraftTopkOut<'_>,
+        (vals, ids): (&mut [f32; LM_VERIFY_TOPK], &mut [i32; LM_VERIFY_TOPK]),
     ) -> Result<(), EngineError> {
         let hidden = self.cfg.hidden_size as usize;
         let norm_buf = self.d_norm.as_typed_ref::<u16>(&self.ws_arena, hidden)?;
         self.lm_head
-            .forward_verify_topk64(catalog, list, norm_buf, 1, out.vals, out.ids)?;
+            .forward_verify_topk64(catalog, list, norm_buf, 1, vals, ids)?;
         if !self.draft_vocab_map.is_empty() {
-            for id in out.ids.iter_mut() {
+            for id in ids.iter_mut() {
                 if let Some(&mapped) = self.draft_vocab_map.get(*id as usize) {
                     *id = mapped;
                 }
@@ -587,8 +548,21 @@ impl Eagle3Drafter {
         (self.cfg.eagle_fc_in_dim() as usize) * 2
     }
 
-    pub(crate) fn nvme_hits(&self) -> u64 {
-        self.nvme_cache.hits()
+    pub(crate) fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    pub(crate) fn kv_bytes_per_page(&self) -> usize {
+        self.kv.bytes_per_page()
+    }
+
+    pub(crate) fn capture_kv_pages_d2h(
+        &self,
+        list: &mut ImmediateList,
+        stage: &mut PinnedHostBuffer,
+        n_tokens: usize,
+    ) -> Result<Vec<u8>, EngineError> {
+        Ok(self.kv.capture_slot_pages_d2h(0, list, stage, n_tokens)?)
     }
 
     pub(crate) fn reset_kv(&mut self) {
@@ -661,37 +635,9 @@ impl Eagle3Drafter {
         kv_pos: usize,
         keep_tail: bool,
     ) -> Result<(), EngineError> {
-        let fc_in = self.cfg.eagle_fc_in_dim() as usize;
-        let hidden = self.cfg.hidden_size as usize;
-        let mut off = 0usize;
-        while off < tokens.len() {
-            let cm = (tokens.len() - off).min(EAGLE_CHUNK_M);
-            let aux_chunk = self
-                .d_aux_queue
-                .typed_subslice_ref::<u16>(off * fc_in * 2, cm * fc_in)?;
-            let h_state = self
-                .d_eagle_h_state
-                .as_typed_mut::<u16>(&mut self.ws_arena, cm * hidden)?;
-            self.w.fc.borrow(&self.weight_arena)?.dispatch(
-                exec.catalog,
-                exec.list,
-                aux_chunk,
-                h_state,
-                TypedResidual::None,
-                cm as i32,
-            )?;
-            self.forward_1layer(
-                exec,
-                &tokens[off..off + cm],
-                kv_pos + off,
-                ForwardOpts {
-                    run_lm_head: false,
-                    save_h_state: false,
-                },
-            )?;
-            off += cm;
-        }
+        self.prefill_aux_chunks(exec, tokens, None, kv_pos)?;
         if keep_tail {
+            let fc_in = self.cfg.eagle_fc_in_dim() as usize;
             let q_addr = self.d_aux_queue.device_addr();
             let tail_aux = q_addr + (tokens.len() * fc_in * 2) as u64;
             xedeek_l0::MiscKernels::new(exec.catalog).capture_aux_slice(
@@ -715,18 +661,10 @@ impl Eagle3Drafter {
         tokens: &[i32],
         kv_pos: usize,
         save_h_state: bool,
-        out: &mut DraftTopkOut<'_>,
+        out: (&mut [f32; LM_VERIFY_TOPK], &mut [i32; LM_VERIFY_TOPK]),
     ) -> Result<(), EngineError> {
         self.project_fc_from_queue(exec.catalog, exec.list, tokens.len())?;
-        self.forward_1layer(
-            exec,
-            tokens,
-            kv_pos,
-            ForwardOpts {
-                run_lm_head: true,
-                save_h_state,
-            },
-        )?;
+        self.forward_1layer(exec, tokens, kv_pos, (true, save_h_state))?;
         self.draft_topk64_mapped(exec.catalog, exec.list, out)
     }
 
@@ -736,100 +674,37 @@ impl Eagle3Drafter {
         tok: i32,
         pos: usize,
         save_h_state: bool,
-        out: &mut DraftTopkOut<'_>,
+        out: (&mut [f32; LM_VERIFY_TOPK], &mut [i32; LM_VERIFY_TOPK]),
     ) -> Result<(), EngineError> {
-        self.forward_1layer(
-            exec,
-            &[tok],
-            pos,
-            ForwardOpts {
-                run_lm_head: true,
-                save_h_state,
-            },
-        )?;
+        self.forward_1layer(exec, &[tok], pos, (true, save_h_state))?;
         self.draft_topk64_mapped(exec.catalog, exec.list, out)
     }
 
-    pub(crate) fn load_nvme_checkpoint(
-        &self,
-        prompt_ids: &[i32],
-        target_bytes_per_page: usize,
-    ) -> Option<LoadedSegmentBlob> {
-        let max_toks = prompt_ids.len().saturating_sub(1);
-        self.nvme_cache
-            .find_and_load_segments(prompt_ids, max_toks, true, |cached_tokens| {
-                if cached_tokens == 0 || !cached_tokens.is_multiple_of(crate::kv::KV_PAGE_TOKENS) {
-                    return None;
-                }
-                let blocks = cached_tokens / crate::kv::KV_PAGE_TOKENS;
-                Some(vec![
-                    blocks * target_bytes_per_page,
-                    blocks * self.kv.bytes_per_page(),
-                    self.h_boundary_aux.len(),
-                ])
-            })
-    }
-
-    pub(crate) fn save_nvme_checkpoint(
-        &self,
-        target_kv: &PagedKvDevice,
-        runtime: &mut L0Runtime,
-        stage: &mut PinnedHostBuffer,
-        prefix: &[i32],
-        final_b_aux: &[u8],
-    ) -> Result<(), EngineError> {
-        if final_b_aux.len() != self.h_boundary_aux.len() {
-            return Ok(());
-        }
-        save_device_segments(
-            &self.nvme_cache,
-            runtime,
-            stage,
-            prefix,
-            None,
-            &[
-                SegmentSrc::PagedKv {
-                    kv: target_kv,
-                    slot: 0,
-                    n_tokens: prefix.len(),
-                },
-                SegmentSrc::PagedKv {
-                    kv: &self.kv,
-                    slot: 0,
-                    n_tokens: prefix.len(),
-                },
-                SegmentSrc::HostBytes(final_b_aux),
-            ],
-        )
-    }
-
-    pub(super) fn restore_nvme_with_boundary(
+    pub(crate) fn restore_nvme_with_boundary(
         &mut self,
         exec: &mut Eagle3Exec<'_>,
         stage: &mut PinnedHostBuffer,
-        restore: &NvmeBoundaryRestore<'_>,
+        (cached_tokens, next_tok): (usize, i32),
+        (kv_bytes, b_aux): (&[u8], &[u8]),
     ) -> Result<bool, EngineError> {
-        if restore.b_aux.len() != self.h_boundary_aux.len() {
+        if b_aux.len() != self.h_boundary_aux.len() {
             self.kv.reset();
             return Ok(false);
         }
-        self.kv.restore_slot_pages_h2d(
-            0,
-            exec.list,
-            stage,
-            restore.cached_tokens,
-            restore.kv_bytes,
-        )?;
-        self.h_boundary_aux.write_bytes(restore.b_aux)?;
+        self.kv
+            .restore_slot_pages_h2d(0, exec.list, stage, cached_tokens, kv_bytes)?;
+        self.h_boundary_aux.write_bytes(b_aux)?;
         exec.list.copy_h2d(
             &mut self.d_boundary_aux,
             &self.h_boundary_aux,
-            restore.b_aux.len(),
+            b_aux.len(),
             None,
             &[],
         )?;
-        let fc_in = self.cfg.eagle_fc_in_dim() as usize;
-        let hidden = self.cfg.hidden_size as usize;
+        let (fc_in, hidden) = (
+            self.cfg.eagle_fc_in_dim() as usize,
+            self.cfg.hidden_size as usize,
+        );
         let aux = self.d_boundary_aux.typed_subslice_ref::<u16>(0, fc_in)?;
         let h_state = self
             .d_eagle_h_state
@@ -842,29 +717,24 @@ impl Eagle3Drafter {
             TypedResidual::None,
             1,
         )?;
-        self.forward_1layer(
-            exec,
-            &[restore.next_tok],
-            restore.cached_tokens - 1,
-            ForwardOpts {
-                run_lm_head: false,
-                save_h_state: false,
-            },
-        )?;
+        self.forward_1layer(exec, &[next_tok], cached_tokens - 1, (false, false))?;
         exec.list.synchronize()?;
         Ok(true)
     }
 }
 
-fn inspect_eagle3_meta(spec: &Eagle3LoadSpec<'_>) -> Result<Eagle3Meta, EngineError> {
-    let manifest = inspect_hf_draft_dir(spec.draft_dir)?;
+fn inspect_eagle3_meta(
+    draft_dir: &Path,
+    target_cfg: &ModelConfig,
+) -> Result<Eagle3Meta, EngineError> {
+    let manifest = inspect_hf_draft_dir(draft_dir)?;
     if manifest.draft_family != Some(HfDraftFamily::Eagle3) {
         return Err(EngineError::Runtime(format!(
             "expected EAGLE-3 HF directory at {}",
-            spec.draft_dir.display()
+            draft_dir.display()
         )));
     }
-    let loader = SafetensorsLoader::open(spec.draft_dir)?;
+    let loader = SafetensorsLoader::open(draft_dir)?;
     let mut cfg = manifest.config;
 
     let lp = ["layers.0", "midlayer", "model.layers.0"]
@@ -873,7 +743,7 @@ fn inspect_eagle3_meta(spec: &Eagle3LoadSpec<'_>) -> Result<Eagle3Meta, EngineEr
         .ok_or_else(|| {
             EngineError::Runtime(format!(
                 "could not detect EAGLE-3 layer prefix in {}",
-                spec.draft_dir.display()
+                draft_dir.display()
             ))
         })?;
     cfg.has_qk_norm = loader.has(&format!("{lp}.self_attn.q_norm.weight"))
@@ -881,11 +751,11 @@ fn inspect_eagle3_meta(spec: &Eagle3LoadSpec<'_>) -> Result<Eagle3Meta, EngineEr
 
     if cfg.aux_layers().iter().all(|&id| id == 0)
         && cfg.num_aux_layers == 3
-        && spec.target_cfg.num_hidden_layers >= 4
+        && target_cfg.num_hidden_layers >= 4
     {
         cfg.aux_layer_ids[0] = 2;
-        cfg.aux_layer_ids[1] = spec.target_cfg.num_hidden_layers / 2;
-        cfg.aux_layer_ids[2] = spec.target_cfg.num_hidden_layers.saturating_sub(3);
+        cfg.aux_layer_ids[1] = target_cfg.num_hidden_layers / 2;
+        cfg.aux_layer_ids[2] = target_cfg.num_hidden_layers.saturating_sub(3);
     }
 
     let fc_prefix = loader

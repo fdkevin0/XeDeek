@@ -1,30 +1,35 @@
 //! Unified batched forward execution (`prefill`, `decode_one`, `verify_batch_topk64`,
-//! `forward_batch_decode`, `commit_verify`, NVMe state checkpointing) for [`PagedCausalState`].
+//! `forward_batch_decode`, `commit_verify`, NVMe state checkpointing) for [`PagedCausalTarget`].
+
+use std::time::Instant;
 
 use xedeek_l0::{ComputeSink, ImmediateList, KernelCatalog, L0Runtime};
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_target::{AuxCaptureBuf, DFlashTargetRef, DevSlice, PrefixRestore, MAX_VERIFY_M};
+use crate::drafters::eagle3::{Eagle3Drafter, Eagle3Exec, EAGLE_CHUNK_M};
+use crate::drafters::eagle3_spec::{Eagle3PrefillResult, Eagle3Target};
+use crate::kv::nvme_cache::{
+    restore_paged_kv_nvme_slot, restore_paged_kv_with_buffers, save_device_segments,
+    save_paged_kv_nvme_slot, NvmeStateCache, SegmentSrc,
+};
+use crate::kv::KV_PAGE_TOKENS;
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::models::causal::{
     commit_paged_verify, dispatch_paged_gqa_128_block, make_dflash_target_ref, rmsnorm_f16_typed,
     run_paged_batch_decode, run_paged_chunk_slot, run_paged_verify_batch, run_prefill_chunks,
     Gqa128Layer, Gqa128Scratch, PagedAttnSlots, PagedForwardTarget, PagedIo,
 };
-use crate::models::nvme_cache::{
-    restore_paged_kv_nvme_slot, restore_paged_kv_with_buffers, save_device_segments,
-    save_paged_kv_nvme_slot, SegmentSrc,
-};
 use crate::moe::{MoeExecutor, MoeGpuCtx, MoePass, RoutedStep, Router512Dispatch};
 use crate::EngineError;
 
 use super::gdn::{dispatch_gdn_mixer, dispatch_gqa256_mixer};
 use super::types::{
-    GdnSpecRollback, PagedCausalMoeStats, PagedCausalState, PagedChannelMixer, PagedDispatchCtx,
+    GdnSpecRollback, PagedCausalMoeStats, PagedCausalTarget, PagedChannelMixer, PagedDispatchCtx,
     PagedExecMode, PagedLayerBackend, PagedLayerWeights, PagedTokenMixer, MAX_GDN_BATCH_SIZE,
 };
 
-impl PagedForwardTarget for PagedCausalState {
+impl PagedForwardTarget for PagedCausalTarget {
     fn paged_io(&mut self) -> PagedIo<'_> {
         PagedIo {
             runtime: &mut self.runtime,
@@ -44,7 +49,11 @@ impl PagedForwardTarget for PagedCausalState {
     }
 }
 
-impl PagedCausalState {
+impl PagedCausalTarget {
+    pub(crate) fn load_ms(&self) -> f64 {
+        self.load_ms
+    }
+
     pub(crate) fn runtime_info(&self) -> ModelRuntimeInfo {
         let spec_vram = self
             .spec_rollback
@@ -75,7 +84,9 @@ impl PagedCausalState {
         }
     }
 
-    pub(crate) fn moe_runtime_stats(&self) -> PagedCausalMoeStats {
+    /// Returns cumulative MoE routing and EPLB residency statistics (zeroed for dense models).
+    #[must_use]
+    pub fn moe_runtime_stats(&self) -> PagedCausalMoeStats {
         let (total_routed, vram_hits, cpu_misses, eplb_promotions) = self
             .moe_exec
             .as_ref()
@@ -89,16 +100,29 @@ impl PagedCausalState {
         }
     }
 
-    pub(crate) fn kv_nvme_hits(&self) -> u64 {
+    /// Returns cumulative L2 NVMe prefix cache hits for the target model.
+    #[must_use]
+    pub fn kv_nvme_hits(&self) -> u64 {
         self.nvme_cache.hits()
     }
+
+    /// Returns cumulative atomic L2 NVMe prefix cache hits for EAGLE-3 if active.
+    #[must_use]
+    pub fn eagle3_nvme_hits(&self) -> u64 {
+        self.eagle3_nvme.as_ref().map_or(0, NvmeStateCache::hits)
+    }
+
     pub(crate) fn flush_nvme(&mut self) {
         self.nvme_cache.flush();
     }
+
     pub(crate) fn max_batch_size(&self) -> usize {
         self.kv.max_slots()
     }
-    pub(crate) fn hot_cap(&self) -> usize {
+
+    /// Returns active hot experts pinned in VRAM per MoE layer (`0` for dense models).
+    #[must_use]
+    pub fn hot_cap(&self) -> usize {
         self.moe_exec.as_ref().map_or(0, |m| m.runtime_meta().0)
     }
 
@@ -588,7 +612,7 @@ impl PagedLayerBackend for LivePagedBackend<'_> {
     }
 }
 
-/// Unified [`ComputeSink`]-generic layer loop shared by live [`PagedCausalState::run_layers`]
+/// Unified [`ComputeSink`]-generic layer loop shared by live [`PagedCausalTarget::run_layers`]
 /// and offline [`xedeek_l0::RecordingComputeSink`] tests.
 pub(crate) fn dispatch_paged_layers<B: PagedLayerBackend>(
     layers: &[PagedLayerWeights],
@@ -767,5 +791,213 @@ fn dispatch_channel_mixer<B: PagedLayerBackend>(
             };
             backend.exec_moe_layer(ctx, &step)
         }
+    }
+}
+
+impl PagedCausalTarget {
+    fn restore_eagle_nvme(
+        &mut self,
+        eagle: &mut Eagle3Drafter,
+        prompt_ids: &[i32],
+    ) -> Result<(usize, usize, f64), EngineError> {
+        let (t_bpp, e_bpp, b_aux_len) = (
+            self.kv.bytes_per_page(),
+            eagle.kv_bytes_per_page(),
+            eagle.aux_row_bytes(),
+        );
+        let loaded = self.eagle3_nvme.as_ref().and_then(|cache| {
+            self.nvme_stage.as_ref()?;
+            cache.find_and_load_segments(
+                prompt_ids,
+                prompt_ids.len().saturating_sub(1),
+                true,
+                |n| {
+                    (n > 0 && n.is_multiple_of(KV_PAGE_TOKENS)).then(|| {
+                        let b = n / KV_PAGE_TOKENS;
+                        vec![b * t_bpp, b * e_bpp, b_aux_len]
+                    })
+                },
+            )
+        });
+        if let (Some(loaded), Some(stage)) = (loaded, self.nvme_stage.as_mut()) {
+            if let Some(segs) = loaded.segments() {
+                let cached_tokens = loaded.token_count();
+                let list = self.runtime.compute()?;
+                self.kv
+                    .restore_slot_pages_h2d(0, list, stage, cached_tokens, segs[0])?;
+                let mut exec = Eagle3Exec {
+                    embed_mmap: &self.embed_tokens_f16,
+                    catalog: &self.catalog,
+                    list,
+                };
+                if eagle.restore_nvme_with_boundary(
+                    &mut exec,
+                    stage,
+                    (cached_tokens, prompt_ids[cached_tokens]),
+                    (segs[1], segs[2]),
+                )? {
+                    return Ok((
+                        cached_tokens,
+                        cached_tokens / KV_PAGE_TOKENS,
+                        loaded.elapsed_ms(),
+                    ));
+                }
+            }
+        }
+        self.kv.reset();
+        eagle.reset_kv();
+        Ok((0, 0, 0.0))
+    }
+
+    fn save_eagle_nvme(
+        &mut self,
+        eagle: &Eagle3Drafter,
+        prompt_ids: &[i32],
+        cached_blocks: usize,
+        full_blocks: usize,
+        final_b_aux: &[u8],
+    ) -> Result<(), EngineError> {
+        if full_blocks <= cached_blocks || final_b_aux.len() != eagle.aux_row_bytes() {
+            return Ok(());
+        }
+        let prefix = &prompt_ids[..full_blocks * KV_PAGE_TOKENS];
+        let (Some(cache), Some(stage)) = (self.eagle3_nvme.as_ref(), self.nvme_stage.as_mut())
+        else {
+            return Ok(());
+        };
+        if !cache.can_store_exact(prefix, false) {
+            return Ok(());
+        }
+        let list = self.runtime.compute()?;
+        let eagle_kv = eagle.capture_kv_pages_d2h(list, stage, prefix.len())?;
+        save_device_segments(
+            cache,
+            &mut self.runtime,
+            stage,
+            prefix,
+            None,
+            &[
+                SegmentSrc::PagedKv {
+                    kv: &self.kv,
+                    slot: 0,
+                    n_tokens: prefix.len(),
+                },
+                SegmentSrc::HostBytes(&eagle_kv),
+                SegmentSrc::HostBytes(final_b_aux),
+            ],
+        )
+    }
+}
+
+impl Eagle3Target for PagedCausalTarget {
+    fn eagle3_max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+
+    fn eagle3_exec(&mut self) -> Result<Eagle3Exec<'_>, EngineError> {
+        Ok(Eagle3Exec {
+            embed_mmap: &self.embed_tokens_f16,
+            catalog: &self.catalog,
+            list: self.runtime.compute()?,
+        })
+    }
+
+    fn eagle3_truncate_kv(&mut self, pos: usize) {
+        self.kv.truncate_to_tokens(pos);
+    }
+
+    fn eagle3_prefill(
+        &mut self,
+        eagle: &mut Eagle3Drafter,
+        prompt_ids: &[i32],
+        aux_layers: &[u32],
+        greedy: bool,
+    ) -> Result<Eagle3PrefillResult, EngineError> {
+        let aux_row_bytes = eagle.aux_row_bytes();
+        let tp0 = Instant::now();
+        let (cached_tokens, cached_blocks, restore_ms) =
+            self.restore_eagle_nvme(eagle, prompt_ids)?;
+        let ctx = self.runtime.context().clone();
+        let prefill_cap = self.prefill_chunk_m.min(EAGLE_CHUNK_M);
+        self.aux.ensure_allocated(
+            &ctx,
+            prefill_cap,
+            aux_layers,
+            self.cfg.hidden_size as usize,
+            self.cfg.num_hidden_layers as usize + 1,
+        )?;
+        let full_blocks = prompt_ids.len().saturating_sub(1) / KV_PAGE_TOKENS;
+        let final_b_end = full_blocks
+            .checked_sub(1)
+            .filter(|_| full_blocks > cached_blocks)
+            .map(|b| b * KV_PAGE_TOKENS + (KV_PAGE_TOKENS - 1));
+        let mut final_b_aux = Vec::new();
+        let (mut off, mut cur_tok, mut logits_opt) = (cached_tokens, 0i32, None);
+        while off < prompt_ids.len() {
+            let m = (prompt_ids.len() - off).min(prefill_cap);
+            let is_last = off + m == prompt_ids.len();
+            let (tok, lopt) = self.forward_chunk(
+                &prompt_ids[off..off + m],
+                off,
+                is_last,
+                is_last && !greedy,
+                true,
+            )?;
+            let aux_addr = self.aux.addr();
+            if let Some(b_end) = final_b_end.filter(|&e| e >= off && e < off + m) {
+                let list = self.runtime.compute()?;
+                let src_row = aux_addr + ((b_end - off) * aux_row_bytes) as u64;
+                final_b_aux = eagle.capture_boundary_aux(&self.catalog, list, src_row)?;
+            }
+            let mut exec = Eagle3Exec {
+                embed_mmap: &self.embed_tokens_f16,
+                catalog: &self.catalog,
+                list: self.runtime.compute()?,
+            };
+            let aux_ref = self.aux.as_f16_ref()?;
+            let kv_m = m - usize::from(is_last);
+            if kv_m > 0 {
+                eagle.prefill_kv_chunk(
+                    &mut exec,
+                    &prompt_ids[off + 1..off + 1 + kv_m],
+                    aux_ref,
+                    off,
+                )?;
+            }
+            if is_last {
+                let last_aux = aux_addr + ((m - 1) * aux_row_bytes) as u64;
+                eagle.push_aux_to_queue(exec.catalog, exec.list, last_aux, 1, 0)?;
+                (cur_tok, logits_opt) = (tok, lopt);
+            }
+            off += m;
+        }
+        self.save_eagle_nvme(eagle, prompt_ids, cached_blocks, full_blocks, &final_b_aux)?;
+        Ok(Eagle3PrefillResult {
+            cur_tok,
+            logits_opt,
+            cached_tokens,
+            restore_ms,
+            prefill_ms: tp0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    fn eagle3_verify_batch_topk64(
+        &mut self,
+        batch: &[i32],
+        pos: usize,
+        aux_layers: &[u32],
+        vvals: &mut [f32],
+        vids: &mut [i32],
+    ) -> Result<u64, EngineError> {
+        self.verify_batch_topk64(batch, pos, aux_layers, true, vvals, vids)
+    }
+
+    fn eagle3_decode_one(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        want_logits: bool,
+    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
+        self.forward_chunk(&[cur_tok], pos, true, want_logits, false)
     }
 }

@@ -2,8 +2,8 @@
 
 use xedeek_core::{ModelConfig, TensorDType, WeightQuant};
 
-use crate::flash_next::prep::budget::compute_auto_vram_cap_bytes;
 use crate::kv::paged::PagedKvConfig;
+use crate::policy::compute_auto_vram_cap_bytes;
 use crate::EngineError;
 
 use super::types::{PagedCausalOptions, MAX_PAGED_CAUSAL_BATCH_SIZE};

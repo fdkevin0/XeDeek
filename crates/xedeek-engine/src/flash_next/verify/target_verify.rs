@@ -5,12 +5,13 @@ use super::mtp_runner::Qwen4MtpRunner;
 use super::verify_ws::{
     supports_fused_verify_m1_4, GdnVerifyMode, VerifyWorkspace, GPU_VERIFY_TOPK,
 };
+use crate::causal_target::MAX_VERIFY_M;
 use crate::flash_next::decode::{
     dispatch_gdn_mixer, run_live_flash_layers, run_target_qsa, with_model_ctx, FlashExecMode,
     GdnRecurrentMode, GdnStepArgs, LiveModeHook,
 };
 use crate::flash_next::model_types::{GdnLayerDeviceWeights, LoadedModel, QsaLayerDeviceWeights};
-use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M};
+use crate::flash_next::prep::budget::MAX_FUSED_VERIFY_M;
 use crate::flash_next::runtime_ops::{run_final_hc_norm, stage_token_embeddings};
 use crate::flash_next::runtime_ple_lm::{BatchLmOut, PleTarget};
 use crate::EngineError;
