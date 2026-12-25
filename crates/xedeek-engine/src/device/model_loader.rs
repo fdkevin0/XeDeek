@@ -22,6 +22,7 @@ use crate::linear_dispatch::{
     dispatch_qkv_nvfp4_arena, dispatch_shared_gu_silu, LinearWeight, LinearWeightRef, WeightQuant,
 };
 use crate::lm_head::LmHeadDevice;
+use crate::policy::compute_auto_vram_cap_bytes;
 use crate::EngineError;
 
 /// Inspects a checkpoint directory, lowers its config into a validated [`ModelPlan`], verifies
@@ -47,6 +48,55 @@ pub(crate) fn open_routed_checkpoint(
         .unwrap_or(default_name)
         .to_owned();
     Ok((manifest, source, plan, name))
+}
+
+/// Inspects and routes a Safetensors checkpoint directory, passing the opened manifest, source,
+/// Safetensors loader, validated [`ModelPlan`], and display name into `f`.
+pub(crate) fn open_routed_safetensors<T>(
+    model_path: &Path,
+    expected: EngineRoute,
+    default_name: &str,
+    f: impl FnOnce(
+        HfDirManifest,
+        &CheckpointSource,
+        &SafetensorsLoader,
+        ModelPlan,
+        String,
+    ) -> Result<T, EngineError>,
+) -> Result<T, EngineError> {
+    let (manifest, source, plan, name) =
+        open_routed_checkpoint(model_path, expected, default_name)?;
+    let loader = source.as_safetensors().ok_or_else(|| {
+        EngineError::Runtime(format!(
+            "{default_name} requires a Safetensors checkpoint directory"
+        ))
+    })?;
+    f(manifest, &source, loader, plan, name)
+}
+
+/// Computes `(vram_cap_bytes, hot_experts_per_layer)` for a hybrid hot/cold MoE runner.
+pub(crate) fn plan_moe_vram_budget(
+    ctx: &L0Context,
+    fixed_vram: u64,
+    per_slot_vram: u64,
+    num_experts: usize,
+    req_hot: Option<usize>,
+    cap_override: Option<u64>,
+    headroom_bytes: usize,
+) -> (u64, usize) {
+    let global_mem = usize::try_from(ctx.device_info().total_vram_bytes).unwrap_or(usize::MAX);
+    let vram_cap = compute_auto_vram_cap_bytes(
+        global_mem,
+        global_mem,
+        headroom_bytes,
+        cap_override.map_or(0, |b| usize::try_from(b).unwrap_or(usize::MAX)),
+        0,
+    ) as u64;
+    let auto_hot = vram_cap
+        .saturating_sub(fixed_vram)
+        .checked_div(per_slot_vram)
+        .map_or(num_experts, |n| (n as usize).min(num_experts));
+    (vram_cap, req_hot.map_or(auto_hot, |r| r.min(num_experts)))
 }
 
 /// Builds and uploads FP32 Neox RoPE `(d_rope_cos, d_rope_sin)` standalone device buffers

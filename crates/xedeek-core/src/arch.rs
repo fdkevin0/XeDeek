@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use crate::config::{ModelConfig, ModelFamily, ModelFamilyCapabilities};
+use crate::config::{
+    ModelConfig, ModelFamily, ModelFamilyCapabilities, NemoChonkFfnKind, NemoChonkMixerKind,
+};
 use crate::error::CoreError;
 use crate::roles::{AttnGateType, TensorDType, WeightQuant};
 use crate::rope::{RopeFreqs, RopeLlama3Params, RopeYarnParams};
@@ -18,6 +20,8 @@ pub enum EngineRoute {
     MlaSpecialized,
     /// Specialized MXFP4 + Sinks GQA-64 runner (`GptOssRunner`).
     GptOssSpecialized,
+    /// Specialized Mistral 5 (`NemoChonk`) GDP/DSA + Wide Residual + Latent MXFP4 MoE runner.
+    NemoChonkSpecialized,
     /// Tier-1 composable paged-KV execution (`PagedCausalRunner::load_from_plan`).
     ComposableTier1,
 }
@@ -131,6 +135,11 @@ pub enum ResidualSpec {
         /// Number of layers per AttnRes block boundary.
         block_size: u32,
     },
+    /// Static multi-stream Wide Residual connection (`NemoChonk`).
+    WideResidual {
+        /// Number of parallel FP32 residual streams (e.g. `3`).
+        streams: u32,
+    },
 }
 
 /// Execution schedule over physical transformer layers.
@@ -229,11 +238,24 @@ pub enum TokenMixerSpec {
         /// Value head dimension.
         v_head_dim: u32,
     },
+    /// Gated DeltaProduct (`GDP`) Householder linear attention (`NemoChonk`).
+    Gdp {
+        /// Number of GDP heads.
+        n_heads: u32,
+        /// Per-head query/key dimension.
+        qk_head_dim: u32,
+        /// Per-head value dimension.
+        v_head_dim: u32,
+        /// Causal depthwise `conv1d` kernel width.
+        conv_k: u32,
+    },
 }
 
 /// Per-layer channel-mixing operator specification.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChannelMixerSpec {
+    /// No trailing channel mixer (mixer-only decoder block).
+    None,
     /// Dense SwiGLU feed-forward network.
     DenseMlp {
         /// MLP intermediate width.
@@ -327,7 +349,11 @@ impl ModelPlan {
             cfg.family,
             ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe
         );
-        let residual = if cfg.hc_count > 0 {
+        let residual = if matches!(cfg.family, ModelFamily::NemoChonk) {
+            ResidualSpec::WideResidual {
+                streams: cfg.nemochonk.num_residual_streams,
+            }
+        } else if cfg.hc_count > 0 {
             ResidualSpec::DynamicHc {
                 streams: cfg.hc_count,
                 lowrank: cfg.hc_lowrank.max(1),
@@ -349,7 +375,7 @@ impl ModelPlan {
         } else {
             ScheduleSpec::Linear
         };
-        let moe_dt = if matches!(cfg.family, ModelFamily::GptOssMoe) {
+        let moe_dt = if matches!(cfg.family, ModelFamily::GptOssMoe | ModelFamily::NemoChonk) {
             TensorDType::Mxfp4G32
         } else {
             TensorDType::W4A16G128
@@ -447,6 +473,12 @@ impl ModelPlan {
         {
             return EngineRoute::InklingSoL;
         }
+        if !self.layers.is_empty()
+            && matches!(self.residual, ResidualSpec::WideResidual { streams: 3 })
+            && matches!(self.schedule, ScheduleSpec::Linear)
+        {
+            return EngineRoute::NemoChonkSpecialized;
+        }
         if self
             .layers
             .iter()
@@ -472,6 +504,10 @@ impl ModelPlan {
             .layers
             .iter()
             .any(|l| matches!(l.token_mixer, TokenMixerSpec::Gdn { .. }));
+        let has_gdp = self
+            .layers
+            .iter()
+            .any(|l| matches!(l.token_mixer, TokenMixerSpec::Gdp { .. }));
         let has_mla = self
             .layers
             .iter()
@@ -482,6 +518,7 @@ impl ModelPlan {
             .any(|l| matches!(l.token_mixer, TokenMixerSpec::Gqa { sinks: true, .. }));
         let is_looped = matches!(self.schedule, ScheduleSpec::Looped { .. });
         let has_dhc = matches!(self.residual, ResidualSpec::DynamicHc { .. });
+        let has_wide = matches!(self.residual, ResidualSpec::WideResidual { .. });
         let has_moe = self
             .layers
             .iter()
@@ -489,10 +526,15 @@ impl ModelPlan {
         let has_mxfp4 = self.has_mxfp4_moe();
         ModelFamilyCapabilities {
             supports_ple_quant: !self.ple_layers.is_empty(),
-            supports_kv_quant: !has_gdn && !has_mla && !has_sinks && !is_looped,
-            supports_vram_headroom: has_moe && !has_dhc && !is_looped && !has_mxfp4,
-            supports_moe_pruning: has_moe && !has_mla && !has_mxfp4,
-            max_batch_size: if has_mla || is_looped || has_sinks {
+            supports_kv_quant: !has_gdn
+                && !has_gdp
+                && !has_mla
+                && !has_sinks
+                && !is_looped
+                && !has_wide,
+            supports_vram_headroom: (has_moe && !has_dhc && !is_looped && !has_mxfp4) || has_wide,
+            supports_moe_pruning: has_moe && !has_mla && !has_mxfp4 && !has_wide,
+            max_batch_size: if has_mla || is_looped || has_sinks || has_wide {
                 1
             } else if has_gdn && !has_dhc {
                 4
@@ -561,6 +603,9 @@ impl ModelPlan {
             )?,
             ResidualSpec::AttnRes { block_size } => {
                 ensure_plan(block_size > 0, "AttnRes requires positive block_size")?;
+            }
+            ResidualSpec::WideResidual { streams } => {
+                ensure_plan(streams > 0, "WideResidual requires positive streams")?;
             }
         }
         if let ScheduleSpec::Looped {
@@ -654,6 +699,15 @@ impl ModelPlan {
                     && *v_head_dim > 0,
                 "invalid MLA dimensions",
             )?,
+            TokenMixerSpec::Gdp {
+                n_heads,
+                qk_head_dim,
+                v_head_dim,
+                conv_k,
+            } => ensure_plan(
+                *n_heads > 0 && *qk_head_dim > 0 && *v_head_dim > 0 && *conv_k > 0,
+                "invalid GDP dimensions",
+            )?,
         }
         Ok(())
     }
@@ -664,6 +718,7 @@ impl ModelPlan {
         mixer: &ChannelMixerSpec,
     ) -> Result<(), CoreError> {
         match mixer {
+            ChannelMixerSpec::None => Ok(()),
             ChannelMixerSpec::DenseMlp {
                 intermediate_size, ..
             } => ensure_plan(
@@ -721,7 +776,65 @@ impl ModelPlan {
     }
 }
 
+fn sparse_moe_from_config(cfg: &ModelConfig, moe_dt: TensorDType) -> ChannelMixerSpec {
+    ChannelMixerSpec::SparseMoe {
+        num_experts: cfg.num_experts,
+        top_k: cfg.num_experts_per_tok,
+        moe_intermediate_size: cfg.moe_intermediate_size,
+        gu_dtype: moe_dt,
+        dn_dtype: moe_dt,
+        norm_topk_prob: cfg.norm_topk_prob,
+        route_scale: cfg.route_scale,
+        swiglu_gate_cap: cfg.swiglu_gate_cap,
+        swiglu_up_cap: cfg.swiglu_up_cap,
+        tied_expert_layer: None,
+    }
+}
+
+fn nemochonk_layer_plan(cfg: &ModelConfig, l: u32, moe_dt: TensorDType) -> LayerPlan {
+    let nc = &cfg.nemochonk;
+    let blk = nc.blocks[l as usize];
+    let token_mixer = match blk.mixer {
+        NemoChonkMixerKind::Gdp => TokenMixerSpec::Gdp {
+            n_heads: nc.gdp_num_heads,
+            qk_head_dim: nc.gdp_qk_head_dim,
+            v_head_dim: nc.gdp_v_head_dim,
+            conv_k: nc.gdp_conv_k,
+        },
+        NemoChonkMixerKind::Dsa => TokenMixerSpec::Gqa {
+            n_heads: cfg.num_attention_heads,
+            n_kv_heads: 1,
+            head_dim: 256,
+            qk_norm: false,
+            attn_bias: false,
+            has_o_bias: false,
+            output_gate: AttnGateType::None,
+            interleaved_q_gate: false,
+            window: AttnWindow::Full,
+            sinks: false,
+            qsa_indexer: true,
+            kv_source_layer: None,
+        },
+    };
+    let channel_mixer = match blk.ffn {
+        NemoChonkFfnKind::None => ChannelMixerSpec::None,
+        NemoChonkFfnKind::Dense => ChannelMixerSpec::DenseMlp {
+            intermediate_size: cfg.intermediate_size,
+            bias: false,
+        },
+        NemoChonkFfnKind::Moe => sparse_moe_from_config(cfg, moe_dt),
+    };
+    LayerPlan {
+        layer_idx: l,
+        token_mixer,
+        channel_mixer,
+    }
+}
+
 fn layer_plan_from_config(cfg: &ModelConfig, l: u32, moe_dt: TensorDType) -> LayerPlan {
+    if matches!(cfg.family, ModelFamily::NemoChonk) {
+        return nemochonk_layer_plan(cfg, l, moe_dt);
+    }
     let token_mixer = if cfg.family.is_mla() {
         TokenMixerSpec::Mla {
             n_heads: cfg.num_attention_heads,
@@ -761,18 +874,7 @@ fn layer_plan_from_config(cfg: &ModelConfig, l: u32, moe_dt: TensorDType) -> Lay
         }
     };
     let channel_mixer = if cfg.family.is_moe() && !cfg.is_dense_mlp_layer(l) {
-        ChannelMixerSpec::SparseMoe {
-            num_experts: cfg.num_experts,
-            top_k: cfg.num_experts_per_tok,
-            moe_intermediate_size: cfg.moe_intermediate_size,
-            gu_dtype: moe_dt,
-            dn_dtype: moe_dt,
-            norm_topk_prob: cfg.norm_topk_prob,
-            route_scale: cfg.route_scale,
-            swiglu_gate_cap: cfg.swiglu_gate_cap,
-            swiglu_up_cap: cfg.swiglu_up_cap,
-            tied_expert_layer: None,
-        }
+        sparse_moe_from_config(cfg, moe_dt)
     } else {
         ChannelMixerSpec::DenseMlp {
             intermediate_size: cfg.intermediate_size,

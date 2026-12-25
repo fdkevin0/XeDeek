@@ -5,7 +5,8 @@ use xedeek_core::arch::{
     ResidualSpec, RopeSpec, ScheduleSpec, TensorNamingSpec, TokenMixerSpec,
 };
 use xedeek_core::{
-    AttnGateType, ModelConfig, ModelFamily, RopeFreqs, RopeLlama3Params, TensorDType,
+    AttnGateType, ModelConfig, ModelFamily, NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind,
+    NemoChonkMixerKind, RopeFreqs, RopeLlama3Params, TensorDType,
 };
 
 fn gqa(head_dim: u32, sinks: bool, qsa_indexer: bool) -> TokenMixerSpec {
@@ -184,6 +185,27 @@ fn capabilities_and_routes_match_all_model_families() {
             ),
             ModelFamily::InklingLoopedMoe,
             EngineRoute::InklingSoL,
+        ),
+        (
+            make_plan(
+                vec![
+                    (
+                        TokenMixerSpec::Gdp {
+                            n_heads: 4,
+                            qk_head_dim: 128,
+                            v_head_dim: 64,
+                            conv_k: 4,
+                        },
+                        moe(TensorDType::Mxfp4G32),
+                    ),
+                    (gqa(256, false, true), ChannelMixerSpec::None),
+                ],
+                ResidualSpec::WideResidual { streams: 3 },
+                ScheduleSpec::Linear,
+                vec![],
+            ),
+            ModelFamily::NemoChonk,
+            EngineRoute::NemoChonkSpecialized,
         ),
     ];
     for (plan, fam, expected_route) in cases {
@@ -400,4 +422,93 @@ fn from_config_populates_tier1_families_and_extended_fields() {
             && (swiglu_gate_cap - 4.0).abs() < 1e-6
             && (swiglu_up_cap - 25.0).abs() < 1e-6
     ));
+}
+
+#[test]
+fn from_config_lowers_nemochonk_blocks_and_routes() {
+    let mut nc = NemoChonkConfig::DEFAULT;
+    nc.num_blocks = 3;
+    nc.num_sublayers = 5;
+    nc.gdp_num_heads = 4;
+    nc.gdp_qk_head_dim = 128;
+    nc.gdp_v_head_dim = 64;
+    nc.gdp_num_householder = 3;
+    nc.gdp_conv_k = 4;
+    nc.dsa_topk = 128;
+    nc.dsa_idx_heads = 4;
+    nc.dsa_idx_head_dim = 128;
+    nc.moe_latent_dim = 256;
+    nc.blocks[0] = NemoChonkBlock {
+        mixer: NemoChonkMixerKind::Gdp,
+        ffn: NemoChonkFfnKind::Dense,
+        mixer_sublayer: 0,
+        ffn_sublayer: 1,
+    };
+    nc.blocks[1] = NemoChonkBlock {
+        mixer: NemoChonkMixerKind::Gdp,
+        ffn: NemoChonkFfnKind::Moe,
+        mixer_sublayer: 2,
+        ffn_sublayer: 3,
+    };
+    nc.blocks[2] = NemoChonkBlock {
+        mixer: NemoChonkMixerKind::Dsa,
+        ffn: NemoChonkFfnKind::None,
+        mixer_sublayer: 4,
+        ffn_sublayer: 0,
+    };
+    let cfg = ModelConfig {
+        family: ModelFamily::NemoChonk,
+        num_hidden_layers: 3,
+        hidden_size: 512,
+        intermediate_size: 512,
+        moe_intermediate_size: 256,
+        num_attention_heads: 4,
+        num_key_value_heads: 1,
+        head_dim: 256,
+        num_experts: 16,
+        num_experts_per_tok: 4,
+        nemochonk: nc,
+        ..ModelConfig::default()
+    };
+    let plan = ModelPlan::from_config(&cfg).unwrap();
+    assert_eq!(plan.route(), EngineRoute::NemoChonkSpecialized);
+    assert_eq!(plan.capabilities(), ModelFamily::NemoChonk.capabilities());
+    assert_eq!(plan.residual, ResidualSpec::WideResidual { streams: 3 });
+    assert!(matches!(
+        plan.layers[0].token_mixer,
+        TokenMixerSpec::Gdp {
+            n_heads: 4,
+            qk_head_dim: 128,
+            v_head_dim: 64,
+            conv_k: 4,
+        }
+    ));
+    assert!(matches!(
+        plan.layers[0].channel_mixer,
+        ChannelMixerSpec::DenseMlp {
+            intermediate_size: 512,
+            ..
+        }
+    ));
+    assert!(matches!(
+        plan.layers[1].channel_mixer,
+        ChannelMixerSpec::SparseMoe {
+            num_experts: 16,
+            top_k: 4,
+            gu_dtype: TensorDType::Mxfp4G32,
+            dn_dtype: TensorDType::Mxfp4G32,
+            ..
+        }
+    ));
+    assert!(matches!(
+        plan.layers[2].token_mixer,
+        TokenMixerSpec::Gqa {
+            n_heads: 4,
+            n_kv_heads: 1,
+            head_dim: 256,
+            qsa_indexer: true,
+            ..
+        }
+    ));
+    assert_eq!(plan.layers[2].channel_mixer, ChannelMixerSpec::None);
 }

@@ -20,12 +20,11 @@ use crate::arena_upload::{run_two_pass, ArenaLayout, ArenaPlanner, WeightPass};
 use crate::causal_target::{upload_buf, DevSlice, ExpertByteLens, ExpertQuant};
 use crate::kv::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
 use crate::linear_dispatch::{upload_packed_linear_arena, LinearWeight, WeightQuant};
-use crate::model_loader::{load_embed_and_lm_head, open_routed_checkpoint};
+use crate::model_loader::{load_embed_and_lm_head, open_routed_safetensors, plan_moe_vram_budget};
 use crate::moe::{
     alloc_hot_experts, init_default_residency, upload_initial_hot_experts, MoeExecConfig,
     MoeExecutor, OwnedLayerExperts, PREFILL_CHUNK_M, SIZEOF_PREFILL_MOE_META,
 };
-use crate::policy::compute_auto_vram_cap_bytes;
 use crate::EngineError;
 
 use super::{
@@ -115,6 +114,7 @@ fn probe_mla_backbone_bytes(
             + align_up(q_l * 4)
             + align_up(kv_l * 2);
         match layer.channel_mixer {
+            ChannelMixerSpec::None => {}
             ChannelMixerSpec::DenseMlp {
                 intermediate_size, ..
             } => {
@@ -172,32 +172,22 @@ fn plan_mla_vram_budget(
     let _ = ws_planner.reserve_layout::<MlaWsSlices>(mla_ws_spec(cfg, prefill_chunk_m))?;
     let ws_est = ws_planner.total_reserved_bytes() + SIZEOF_PREFILL_MOE_META + 64 * 1024 * 1024;
     let kv_total = cfg.num_hidden_layers as usize * max_ctx * MLA_KV_BYTES_PER_TOK_LAYER;
-    let global_mem = usize::try_from(ctx.device_info().total_vram_bytes).unwrap_or(usize::MAX);
-    let vram_cap = compute_auto_vram_cap_bytes(
-        global_mem,
-        global_mem,
-        opts.vram_headroom_bytes,
-        opts.vram_cap_bytes
-            .map_or(0, |b| usize::try_from(b).unwrap_or(usize::MAX)),
-        0,
-    ) as u64;
     let fixed = (backbone_bytes + kv_total + ws_est) as u64;
     let per_slot = (moe_layers
         * (align_up(lens.gu_qw)
             + align_up(lens.gu_sc)
             + align_up(lens.dn_qw)
             + align_up(lens.dn_sc))) as u64;
-    let num_e = cfg.num_experts as usize;
-    let auto_hot = if moe_layers == 0 || per_slot == 0 {
-        num_e
-    } else {
-        ((vram_cap.saturating_sub(fixed)) / per_slot) as usize
-    }
-    .min(num_e);
-    let hot_cap = opts
-        .hot_experts_per_layer
-        .map_or(auto_hot, |r| r.min(num_e));
-    Ok(((vram_cap, hot_cap), (moe_layers, quants, lens)))
+    let budget = plan_moe_vram_budget(
+        ctx,
+        fixed,
+        per_slot,
+        cfg.num_experts as usize,
+        opts.hot_experts_per_layer,
+        opts.vram_cap_bytes,
+        opts.vram_headroom_bytes,
+    );
+    Ok((budget, (moe_layers, quants, lens)))
 }
 
 fn alloc_mla_workspace(
@@ -588,100 +578,100 @@ impl MlaMoeTarget {
     /// Loads a Unified MLA (`glm4_moe_lite` or `deepseek_v3`) HuggingFace Safetensors directory.
     pub fn load(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<Self, EngineError> {
         let t0 = Instant::now();
-        let (manifest, source, plan, model_name) =
-            open_routed_checkpoint(hf_dir, EngineRoute::MlaSpecialized, "mla-moe")?;
-        let cfg = manifest.config;
-        let loader = source.as_safetensors().ok_or_else(|| {
-            EngineError::Runtime(
-                "MlaMoeTarget GGUF loading is deferred to Milestone 2 (Safetensors required)"
-                    .into(),
-            )
-        })?;
-        let max_ctx = opts.max_ctx.clamp(16, cfg.max_position_embeddings as usize);
-        let prefill_chunk_m = opts.prefill_chunk_m.clamp(1, PREFILL_CHUNK_M);
-        let ctx = L0Context::new()?;
-        let mut runtime = L0Runtime::new(ctx.clone());
-        let catalog = KernelCatalog::load_units_from_dir(
-            &ctx,
-            &opts.kernels_dir,
-            &[
-                KernelUnit::W4a16Gemv,
-                KernelUnit::MoeW4a16,
-                KernelUnit::MoeW3a16,
-                KernelUnit::NormsRope,
-                KernelUnit::EmbedSample,
-                KernelUnit::Mla,
-            ],
-        )?;
-        let ((vram_cap_bytes, hot_cap), (moe_layers, quants, lens)) = plan_mla_vram_budget(
-            &ctx,
-            loader,
-            &manifest,
-            &plan,
-            (max_ctx, prefill_chunk_m),
-            opts,
-        )?;
-        let (embed_tokens_f16, lm_head) = load_embed_and_lm_head(
-            &source,
-            &ctx,
-            runtime.compute()?,
-            None,
-            manifest.lm_head_dtype,
-            manifest.fp8_block_size,
-            &cfg,
-            1,
-        )?;
-        let (ws_arena, ws, rope_bufs, h_embed_stage, h_nvme_stage) =
-            alloc_mla_workspace(&ctx, runtime.compute()?, &cfg, max_ctx, prefill_chunk_m)?;
-        let (weight_arena, kv_arena, final_norm, layers, moe_exec) = load_mla_kv_weights_and_exec(
-            &ctx,
-            runtime.compute()?,
-            (&source, loader),
-            (&manifest, &plan),
-            (max_ctx, prefill_chunk_m, quants, lens, hot_cap, moe_layers),
-            opts,
-        )?;
-        let vram_used_bytes = (weight_arena.total_allocated_bytes()
-            + kv_arena.total_allocated_bytes()
-            + ws_arena.total_allocated_bytes()
-            + rope_bufs[0].len()
-            + rope_bufs[1].len()) as u64
-            + moe_exec.runtime_meta().1
-            + lm_head.vram_bytes();
-        let fp = format!(
-            "mla-moe|fp={}|ctx={max_ctx}|l={}|h={}",
-            manifest.fingerprint, cfg.num_hidden_layers, cfg.hidden_size
-        );
-        let nvme_cache = NvmeStateCache::open(
-            opts.kv_cache_dir.as_deref(),
-            opts.kv_cache_disk_gb,
-            opts.kv_cache_ttl_hours,
-            fp,
-        )?;
-        Ok(Self {
-            cfg,
-            model_name,
-            max_ctx,
-            prefill_chunk_m,
-            load_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            vram_used_bytes,
-            vram_cap_bytes,
-            runtime,
-            catalog,
-            weight_arena,
-            kv_arena,
-            ws_arena,
-            embed_tokens_f16,
-            layers,
-            final_norm,
-            lm_head,
-            moe_exec,
-            ws,
-            rope_bufs,
-            h_embed_stage,
-            h_nvme_stage,
-            cached_tokens: Vec::new(),
-            nvme_cache,
-        })
+        open_routed_safetensors(
+            hf_dir,
+            EngineRoute::MlaSpecialized,
+            "mla-moe",
+            |manifest, source, loader, plan, model_name| {
+                let cfg = manifest.config;
+                let max_ctx = opts.max_ctx.clamp(16, cfg.max_position_embeddings as usize);
+                let prefill_chunk_m = opts.prefill_chunk_m.clamp(1, PREFILL_CHUNK_M);
+                let ctx = L0Context::new()?;
+                let mut runtime = L0Runtime::new(ctx.clone());
+                let catalog = KernelCatalog::load_units_from_dir(
+                    &ctx,
+                    &opts.kernels_dir,
+                    &[
+                        KernelUnit::W4a16Gemv,
+                        KernelUnit::MoeW4a16,
+                        KernelUnit::MoeW3a16,
+                        KernelUnit::NormsRope,
+                        KernelUnit::EmbedSample,
+                        KernelUnit::Mla,
+                    ],
+                )?;
+                let ((vram_cap_bytes, hot_cap), (moe_layers, quants, lens)) = plan_mla_vram_budget(
+                    &ctx,
+                    loader,
+                    &manifest,
+                    &plan,
+                    (max_ctx, prefill_chunk_m),
+                    opts,
+                )?;
+                let (embed_tokens_f16, lm_head) = load_embed_and_lm_head(
+                    source,
+                    &ctx,
+                    runtime.compute()?,
+                    None,
+                    manifest.lm_head_dtype,
+                    manifest.fp8_block_size,
+                    &cfg,
+                    1,
+                )?;
+                let (ws_arena, ws, rope_bufs, h_embed_stage, h_nvme_stage) =
+                    alloc_mla_workspace(&ctx, runtime.compute()?, &cfg, max_ctx, prefill_chunk_m)?;
+                let (weight_arena, kv_arena, final_norm, layers, moe_exec) =
+                    load_mla_kv_weights_and_exec(
+                        &ctx,
+                        runtime.compute()?,
+                        (source, loader),
+                        (&manifest, &plan),
+                        (max_ctx, prefill_chunk_m, quants, lens, hot_cap, moe_layers),
+                        opts,
+                    )?;
+                let vram_used_bytes = (weight_arena.total_allocated_bytes()
+                    + kv_arena.total_allocated_bytes()
+                    + ws_arena.total_allocated_bytes()
+                    + rope_bufs[0].len()
+                    + rope_bufs[1].len()) as u64
+                    + moe_exec.runtime_meta().1
+                    + lm_head.vram_bytes();
+                let fp = format!(
+                    "mla-moe|fp={}|ctx={max_ctx}|l={}|h={}",
+                    manifest.fingerprint, cfg.num_hidden_layers, cfg.hidden_size
+                );
+                let nvme_cache = NvmeStateCache::open(
+                    opts.kv_cache_dir.as_deref(),
+                    opts.kv_cache_disk_gb,
+                    opts.kv_cache_ttl_hours,
+                    fp,
+                )?;
+                Ok(Self {
+                    cfg,
+                    model_name,
+                    max_ctx,
+                    prefill_chunk_m,
+                    load_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    vram_used_bytes,
+                    vram_cap_bytes,
+                    runtime,
+                    catalog,
+                    weight_arena,
+                    kv_arena,
+                    ws_arena,
+                    embed_tokens_f16,
+                    layers,
+                    final_norm,
+                    lm_head,
+                    moe_exec,
+                    ws,
+                    rope_bufs,
+                    h_embed_stage,
+                    h_nvme_stage,
+                    cached_tokens: Vec::new(),
+                    nvme_cache,
+                })
+            },
+        )
     }
 }

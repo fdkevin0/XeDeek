@@ -1,7 +1,7 @@
 //! Embedded Depth-3 MoE MTP (`mtp_layers.0`) lossless speculative decoding for [`NemoChonkTarget`].
 //!
 //! Combines:
-//! - GPU-resident hidden-state handoff (`ws.d_last_h` -> `ws.d_mtp_h_a` <-> `ws.d_mtp_h_b`) with
+//! - GPU-resident hidden-state handoff (`ws.s.d_last_h` -> `ws.s.d_mtp_h_a` <-> `ws.s.d_mtp_h_b`) with
 //!   zero per-step hidden D2H/H2D roundtrips in the decode loop
 //! - Exact `O(1)` async D2D GDP `rec_state` + `conv_state` rollback (`~0.06 ms`)
 //! - L1 prefix cache restoration preserving both GDP checkpoints and MTP KV + `h_last`
@@ -11,7 +11,7 @@
 
 use std::time::Instant;
 
-use xedeek_l0::{DsaKvScatterArgs, LayerNormF16Args, MiscKernels, NemoChonkKernels};
+use xedeek_l0::MiscKernels;
 use xedeek_runtime::api::GenerateRequest;
 
 use crate::causal_target::{
@@ -19,7 +19,6 @@ use crate::causal_target::{
 };
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::model_loader::stage_embed_to_dev;
-use crate::models::causal::rmsnorm_f16_typed;
 use crate::policy::PromptLookupIndex;
 use crate::spec_driver::{
     copy_recent_window, initial_recent, ms_since, new_sampler, run_spec_loop, CommitAccounting,
@@ -28,10 +27,11 @@ use crate::spec_driver::{
 };
 use crate::EngineError;
 
-use super::forward::{run_dsa_mixer, DsaMixerParams};
-use super::state::{
-    DsaWeights, MoeWeights, NemoChonkMtpOutput, NemoChonkTarget, NEMOCHONK_MTP_MAX_K,
+use super::forward::{
+    dispatch_shared_expert_ffn, dispatch_shortcut_moe_route, finish_routed_moe,
+    run_dsa_kv_and_indexer_k, run_dsa_mixer, LiveNemoChonkBackend, NemoChonkDispatchCtx,
 };
+use super::{MtpDeviceWeights, NemoChonkMtpOutput, NemoChonkTarget, NEMOCHONK_MTP_MAX_K};
 
 #[inline]
 fn topk_top1_prob(vals: &[f32]) -> f32 {
@@ -55,7 +55,7 @@ struct MtpPrefillOut {
 
 /// Pending true trunk `(token, hidden)` pairs waiting to be fed into MTP before the next draft.
 enum PendingMtpSync {
-    /// Lives directly in `ws.d_last_h[0..len]` on GPU (zero copy).
+    /// Lives directly in `ws.s.d_last_h[0..len]` on GPU (zero copy).
     OnDeviceLastH {
         pos_start: usize,
         tokens: [i32; MAX_VERIFY_M],
@@ -67,14 +67,6 @@ enum PendingMtpSync {
         tokens: Vec<i32>,
         h_f16: Vec<u8>,
     },
-}
-
-struct MtpDeviceHandles {
-    out_norm: DevSlice,
-    attn_norm: DevSlice,
-    dsa: DsaWeights,
-    ffn_norm: DevSlice,
-    moe: MoeWeights,
 }
 
 impl NemoChonkTarget {
@@ -95,31 +87,25 @@ impl NemoChonkTarget {
         Ok(())
     }
 
-    fn mtp_handles(&self) -> Result<MtpDeviceHandles, EngineError> {
-        let mtp = self
-            .mtp
+    fn mtp_weights(&self) -> Result<MtpDeviceWeights, EngineError> {
+        self.mtp
             .as_ref()
-            .ok_or_else(|| EngineError::Runtime("MTP layer not loaded".into()))?;
-        Ok(MtpDeviceHandles {
-            out_norm: mtp.out_norm,
-            attn_norm: mtp.attn_norm,
-            dsa: mtp.dsa,
-            ffn_norm: mtp.ffn_norm,
-            moe: mtp.moe,
-        })
+            .map(|m| m.w)
+            .ok_or_else(|| EngineError::Runtime("MTP layer not loaded".into()))
     }
 
-    /// Projects `tokens` + `h_prev` through Megatron MTP input norms and linear mix into `ws.d_mtp_x`.
-    fn run_mtp_input_mix(&mut self, tokens: &[i32], h_prev: DevSlice) -> Result<(), EngineError> {
-        let m_i32 = tokens.len() as i32;
-        let dim = self.cfg.hidden_size as usize;
-        let eps = self.cfg.rms_norm_eps;
-        let mtp = self
-            .mtp
-            .as_ref()
-            .ok_or_else(|| EngineError::Runtime("MTP layer not loaded".into()))?;
-        let (norm_e, norm_h, linear_e, linear_h) =
-            (mtp.norm_e, mtp.norm_h, mtp.linear_e, mtp.linear_h);
+    /// Projects `tokens` + `h_prev` through Megatron MTP input norms and linear mix into `ws.s.d_mtp_x`.
+    fn run_mtp_input_mix(
+        &mut self,
+        w: &MtpDeviceWeights,
+        tokens: &[i32],
+        h_prev: DevSlice,
+    ) -> Result<(), EngineError> {
+        let (m_i32, dim, ws) = (
+            tokens.len() as i32,
+            self.cfg.hidden_size as usize,
+            self.ws.s,
+        );
         let list = self.runtime.compute()?;
         stage_embed_to_dev(
             &self.embed_tokens_f16,
@@ -129,49 +115,23 @@ impl NemoChonkTarget {
             &mut self.ws.h_embed_stage,
             &mut self.ws_arena,
             list,
-            self.ws.d_embed,
+            ws.d_embed,
         )?;
-        rmsnorm_f16_typed(
-            &self.catalog,
+        let mut ctx = NemoChonkDispatchCtx {
+            catalog: &self.catalog,
+            cfg: &self.cfg,
+            weight_arena: &mut self.weight_arena,
+            ws_arena: &mut self.ws_arena,
+            ws: &ws,
+        };
+        ctx.norm(
             list,
-            &mut self.ws_arena,
-            &self.weight_arena,
-            self.ws.d_embed,
-            norm_e,
-            self.ws.d_attn_in,
-            m_i32,
-            dim as i32,
-            eps,
+            (ws.d_embed, w.norm_e, ws.d_attn_in),
+            (m_i32, dim as i32),
         )?;
-        linear_e.linear_f16(
-            &self.catalog,
-            list,
-            &self.weight_arena,
-            &mut self.ws_arena,
-            (self.ws.d_attn_in, self.ws.d_mtp_x),
-            m_i32,
-        )?;
-        rmsnorm_f16_typed(
-            &self.catalog,
-            list,
-            &mut self.ws_arena,
-            &self.weight_arena,
-            h_prev,
-            norm_h,
-            self.ws.d_attn_in,
-            m_i32,
-            dim as i32,
-            eps,
-        )?;
-        linear_h.linear_f16_residual(
-            &self.catalog,
-            list,
-            &self.weight_arena,
-            &mut self.ws_arena,
-            (self.ws.d_attn_in, self.ws.d_mtp_x, Some(self.ws.d_mtp_x)),
-            m_i32,
-        )?;
-        Ok(())
+        ctx.lin(list, &w.linear_e, (ws.d_attn_in, ws.d_mtp_x), false, m_i32)?;
+        ctx.norm(list, (h_prev, w.norm_h, ws.d_attn_in), (m_i32, dim as i32))?;
+        ctx.lin(list, &w.linear_h, (ws.d_attn_in, ws.d_mtp_x), true, m_i32)
     }
 
     /// Populates only MTP's persistent DSA KV + indexer-K caches (`k_cache`, `v_cache`, `ik_cache`)
@@ -185,82 +145,19 @@ impl NemoChonkTarget {
     ) -> Result<(), EngineError> {
         let m = tokens.len();
         self.validate_mtp_range("prefill_mtp_kv_only", m, pos_start)?;
-        let h = self.mtp_handles()?;
-        let dim = self.cfg.hidden_size as i32;
-        let nc = self.cfg.nemochonk;
-        let n_heads = self.cfg.num_attention_heads as i32;
-        let head_dim = self.cfg.head_dim as i32;
-        let idx_dim = nc.dsa_idx_head_dim as i32;
-        let q_dim = n_heads * head_dim;
-        let qkv_stride = q_dim + 2 * head_dim;
-        let eps = self.cfg.rms_norm_eps;
-        let m_i32 = m as i32;
-
-        self.run_mtp_input_mix(tokens, h_prev)?;
+        let w = self.mtp_weights()?;
+        self.run_mtp_input_mix(&w, tokens, h_prev)?;
+        let (m_i32, dim, ws) = (m as i32, self.cfg.hidden_size as i32, self.ws.s);
         let list = self.runtime.compute()?;
-        rmsnorm_f16_typed(
-            &self.catalog,
-            list,
-            &mut self.ws_arena,
-            &self.weight_arena,
-            self.ws.d_mtp_x,
-            h.attn_norm,
-            self.ws.d_attn_in,
-            m_i32,
-            dim,
-            eps,
-        )?;
-        let nc_k = NemoChonkKernels::new(&self.catalog);
-        h.dsa.wqkv.linear_f16(
-            &self.catalog,
-            list,
-            &self.weight_arena,
-            &mut self.ws_arena,
-            (self.ws.d_attn_in, self.ws.d_qkv),
-            m_i32,
-        )?;
-        nc_k.dsa_kv_scatter(
-            list,
-            &DsaKvScatterArgs {
-                qkv_in: self.ws.d_qkv.addr(),
-                k_cache: h.dsa.k_cache.addr(),
-                v_cache: h.dsa.v_cache.addr(),
-                m: m_i32,
-                q_dim,
-                head_dim,
-                qkv_stride,
-                start_pos: pos_start as i32,
-            },
-            None,
-            &[],
-        )?;
-        h.dsa.idx_wk.linear_f16(
-            &self.catalog,
-            list,
-            &self.weight_arena,
-            &mut self.ws_arena,
-            (self.ws.d_attn_in, self.ws.d_idx_k_raw),
-            m_i32,
-        )?;
-        let ik_dst = h
-            .dsa
-            .ik_cache
-            .offset_bytes(pos_start * (idx_dim as usize) * 2)
-            .addr();
-        nc_k.layernorm_f16(
-            list,
-            &LayerNormF16Args {
-                x: self.ws.d_idx_k_raw.addr(),
-                w: h.dsa.idx_k_norm_w.addr(),
-                b: h.dsa.idx_k_norm_b.addr(),
-                out: ik_dst,
-                m: m_i32,
-                dim: idx_dim,
-                eps: nc.dsa_idx_norm_eps,
-            },
-            None,
-            &[],
-        )?;
+        let mut ctx = NemoChonkDispatchCtx {
+            catalog: &self.catalog,
+            cfg: &self.cfg,
+            weight_arena: &mut self.weight_arena,
+            ws_arena: &mut self.ws_arena,
+            ws: &ws,
+        };
+        ctx.norm(list, (ws.d_mtp_x, w.attn_norm, ws.d_attn_in), (m_i32, dim))?;
+        run_dsa_kv_and_indexer_k(&mut ctx, list, &w.dsa, (m_i32, pos_start as i32))?;
         // Synchronize before returning so callers can safely reuse `h_embed_stage`, `d_last_h`,
         // and `d_mtp_h_a` on the next chunk or subsequent full MTP draft step.
         list.synchronize()?;
@@ -268,111 +165,109 @@ impl NemoChonkTarget {
         Ok(())
     }
 
-    fn dispatch_mtp_dsa_and_shared(
+    /// Runs the embedded Depth-3 MoE MTP layer directly from GPU `h_prev` -> GPU `out_h`
+    /// (`out_h` may safely differ from `ws.s.d_last_h` so trunk verify hiddens remain intact).
+    fn forward_mtp_device(
         &mut self,
-        h: &MtpDeviceHandles,
-        m: usize,
-        pos_start: usize,
-    ) -> Result<(), EngineError> {
-        let dim = self.cfg.hidden_size as i32;
-        let eps = self.cfg.rms_norm_eps;
-        let m_i32 = m as i32;
-        let elems = m * (self.cfg.hidden_size as usize);
-        {
-            let list = self.runtime.compute()?;
-            rmsnorm_f16_typed(
-                &self.catalog,
-                list,
-                &mut self.ws_arena,
-                &self.weight_arena,
-                self.ws.d_mtp_x,
-                h.attn_norm,
-                self.ws.d_attn_in,
-                m_i32,
-                dim,
-                eps,
-            )?;
-            let params = DsaMixerParams::from_config(&self.cfg, m_i32, pos_start as i32);
-            run_dsa_mixer(
-                &self.catalog,
-                list,
-                &self.weight_arena,
-                &mut self.ws_arena,
-                &h.dsa,
-                &self.ws,
-                &params,
-            )?;
-            {
-                let mut scope = self.ws_arena.disjoint_scope();
-                let a = self.ws.d_mtp_x.borrow_ref::<u16>(&mut scope, elems)?;
-                let b = self.ws.d_mixer_out.borrow_ref::<u16>(&mut scope, elems)?;
-                let out = self.ws.d_mtp_res.borrow_mut::<u16>(&mut scope, elems)?;
-                MiscKernels::new(&self.catalog).residual_add_f16(
-                    list,
-                    a,
-                    b,
-                    out,
-                    m_i32,
-                    dim,
-                    None,
-                    &[],
-                )?;
-            }
-            rmsnorm_f16_typed(
-                &self.catalog,
-                list,
-                &mut self.ws_arena,
-                &self.weight_arena,
-                self.ws.d_mtp_res,
-                h.ffn_norm,
-                self.ws.d_ffn_in,
-                m_i32,
-                dim,
-                eps,
-            )?;
-        }
-        self.dispatch_shared_expert_ffn(&h.moe, m)
-    }
-
-    fn finish_mtp_output(
-        &mut self,
-        out_norm: DevSlice,
+        tokens: &[i32],
+        h_prev: DevSlice,
         out_h: DevSlice,
-        m: usize,
         pos_start: usize,
         topk_out: Option<(&mut [f32], &mut [i32])>,
     ) -> Result<i32, EngineError> {
-        let dim = self.cfg.hidden_size as usize;
-        let m_i32 = m as i32;
+        let m = tokens.len();
+        self.validate_mtp_range("forward_mtp_device", m, pos_start)?;
+        let w = self.mtp_weights()?;
+        let (m_i32, dim, ws) = (m as i32, self.cfg.hidden_size as usize, self.ws.s);
         let elems = m * dim;
-        let list = self.runtime.compute()?;
-        let misc = MiscKernels::new(&self.catalog);
-        {
-            let mut scope = self.ws_arena.disjoint_scope();
-            let acc = self.ws.d_mtp_res.borrow_mut::<u16>(&mut scope, elems)?;
-            let routed = self.ws.d_routed_out.borrow_ref::<u16>(&mut scope, elems)?;
-            misc.residual_add_f16_inplace(list, acc, routed, m_i32, dim as i32, None, &[])?;
-        }
-        {
-            let mut scope = self.ws_arena.disjoint_scope();
-            let acc = self.ws.d_mtp_res.borrow_mut::<u16>(&mut scope, elems)?;
-            let shared = self.ws.d_shared_out.borrow_ref::<u16>(&mut scope, elems)?;
-            misc.residual_add_f16_inplace(list, acc, shared, m_i32, dim as i32, None, &[])?;
-        }
-        rmsnorm_f16_typed(
-            &self.catalog,
-            list,
-            &mut self.ws_arena,
-            &self.weight_arena,
-            self.ws.d_mtp_res,
-            out_norm,
-            out_h,
-            m_i32,
-            dim as i32,
-            self.cfg.rms_norm_eps,
-        )?;
+        self.run_mtp_input_mix(&w, tokens, h_prev)?;
+
+        let mtp_owned = self
+            .mtp
+            .take()
+            .ok_or_else(|| EngineError::Runtime("MTP layer vanished".into()))?;
+        let mut dummy_probes = Vec::new();
+        let step_res = {
+            let mut ctx = NemoChonkDispatchCtx {
+                catalog: &self.catalog,
+                cfg: &self.cfg,
+                weight_arena: &mut self.weight_arena,
+                ws_arena: &mut self.ws_arena,
+                ws: &ws,
+            };
+            let mut backend = LiveNemoChonkBackend {
+                runtime: &mut self.runtime,
+                moe_exec: &mut self.moe_exec,
+                h_embed_stage: &mut self.ws.h_embed_stage,
+                probes: &mut dummy_probes,
+            };
+            let mut run = || -> Result<(), EngineError> {
+                {
+                    let list = backend.runtime.compute()?;
+                    ctx.norm(
+                        list,
+                        (ws.d_mtp_x, w.moe.shortcut_norm, ws.d_shortcut_in),
+                        (m_i32, dim as i32),
+                    )?;
+                }
+                dispatch_shortcut_moe_route(&mut ctx, &mut backend, &w.moe, m)?;
+                {
+                    let list = backend.runtime.compute()?;
+                    ctx.norm(
+                        list,
+                        (ws.d_mtp_x, w.attn_norm, ws.d_attn_in),
+                        (m_i32, dim as i32),
+                    )?;
+                    run_dsa_mixer(&mut ctx, list, &w.dsa, (m_i32, pos_start as i32))?;
+                    {
+                        let mut scope = ctx.ws_arena.disjoint_scope();
+                        let a = ws.d_mtp_x.borrow_ref::<u16>(&mut scope, elems)?;
+                        let b = ws.d_mixer_out.borrow_ref::<u16>(&mut scope, elems)?;
+                        let out = ws.d_mtp_res.borrow_mut::<u16>(&mut scope, elems)?;
+                        MiscKernels::new(ctx.catalog).residual_add_f16(
+                            list,
+                            a,
+                            b,
+                            out,
+                            m_i32,
+                            dim as i32,
+                            None,
+                            &[],
+                        )?;
+                    }
+                    ctx.norm(
+                        list,
+                        (ws.d_mtp_res, w.ffn_norm, ws.d_ffn_in),
+                        (m_i32, dim as i32),
+                    )?;
+                    dispatch_shared_expert_ffn(&mut ctx, list, &w.moe, m)?;
+                }
+                let _ = finish_routed_moe(
+                    &mut ctx,
+                    &mut backend,
+                    &w.moe,
+                    Some(&mtp_owned.cold),
+                    m,
+                    false,
+                )?;
+                let list = backend.runtime.compute()?;
+                let misc = MiscKernels::new(ctx.catalog);
+                for add_slice in [ws.d_routed_out, ws.d_shared_out] {
+                    let mut scope = ctx.ws_arena.disjoint_scope();
+                    let acc = ws.d_mtp_res.borrow_mut::<u16>(&mut scope, elems)?;
+                    let src = add_slice.borrow_ref::<u16>(&mut scope, elems)?;
+                    misc.residual_add_f16_inplace(list, acc, src, m_i32, dim as i32, None, &[])?;
+                }
+                ctx.norm(list, (ws.d_mtp_res, w.out_norm, out_h), (m_i32, dim as i32))
+            };
+            run()
+        };
+        self.mtp = Some(mtp_owned);
+        step_res?;
+
         self.mtp_seq_pos = pos_start + m;
         if let Some((vals, ids)) = topk_out {
+            let list = self.runtime.compute()?;
             let last_h = out_h
                 .offset_bytes((m - 1) * dim * 2)
                 .as_typed_ref::<u16>(&self.ws_arena, dim)?;
@@ -384,52 +279,6 @@ impl NemoChonkTarget {
         }
     }
 
-    /// Runs the embedded Depth-3 MoE MTP layer directly from GPU `h_prev` -> GPU `out_h`
-    /// (`out_h` may safely differ from `ws.d_last_h` so trunk verify hiddens remain intact).
-    fn forward_mtp_device(
-        &mut self,
-        tokens: &[i32],
-        h_prev: DevSlice,
-        out_h: DevSlice,
-        pos_start: usize,
-        topk_out: Option<(&mut [f32], &mut [i32])>,
-    ) -> Result<i32, EngineError> {
-        let m = tokens.len();
-        self.validate_mtp_range("forward_mtp_device", m, pos_start)?;
-        let h = self.mtp_handles()?;
-        let dim = self.cfg.hidden_size as i32;
-        let eps = self.cfg.rms_norm_eps;
-
-        self.run_mtp_input_mix(tokens, h_prev)?;
-        {
-            let list = self.runtime.compute()?;
-            rmsnorm_f16_typed(
-                &self.catalog,
-                list,
-                &mut self.ws_arena,
-                &self.weight_arena,
-                self.ws.d_mtp_x,
-                h.moe.shortcut_norm,
-                self.ws.d_shortcut_in,
-                m as i32,
-                dim,
-                eps,
-            )?;
-        }
-        self.dispatch_shortcut_moe_route(&h.moe, m)?;
-        self.dispatch_mtp_dsa_and_shared(&h, m, pos_start)?;
-
-        let mtp_owned = self
-            .mtp
-            .take()
-            .ok_or_else(|| EngineError::Runtime("MTP layer vanished".into()))?;
-        let res = self.finish_routed_moe(&h.moe, Some(&mtp_owned.cold), m, false);
-        self.mtp = Some(mtp_owned);
-        let _ = res?;
-
-        self.finish_mtp_output(h.out_norm, out_h, m, pos_start, topk_out)
-    }
-
     /// Runs one step of the embedded Depth-3 MoE MTP layer (`mtp_layers.0`) with Megatron norms,
     /// single-stream residual DSA MQA-1, and Shortcut Latent MoE (cold `MXFP4_G32` on CPU).
     pub fn forward_mtp_step(
@@ -439,8 +288,7 @@ impl NemoChonkTarget {
         pos_start: usize,
         want_logits: bool,
     ) -> Result<NemoChonkMtpOutput, EngineError> {
-        let m = tokens.len();
-        let dim = self.cfg.hidden_size as usize;
+        let (m, dim) = (tokens.len(), self.cfg.hidden_size as usize);
         let n_b = m * dim * 2;
         if h_prev_f16.len() != n_b {
             return Err(EngineError::Runtime(format!(
@@ -448,44 +296,27 @@ impl NemoChonkTarget {
                 h_prev_f16.len(),
             )));
         }
-        {
-            let list = self.runtime.compute()?;
-            self.ws.h_embed_stage.as_bytes_mut()[..n_b].copy_from_slice(h_prev_f16);
-            self.ws.d_mtp_h_a.copy_h2d(
-                &mut self.ws_arena,
-                list,
-                &self.ws.h_embed_stage,
-                0,
-                n_b,
-                None,
-                &[],
-            )?;
-            list.synchronize()?;
-        }
-        let _ =
-            self.forward_mtp_device(tokens, self.ws.d_mtp_h_a, self.ws.d_last_h, pos_start, None)?;
-        let list = self.runtime.compute()?;
-        self.ws.d_last_h.copy_d2h(
-            &self.ws_arena,
-            list,
-            &mut self.ws.h_embed_stage,
-            0,
-            n_b,
+        self.upload_host_h_to_dev(self.ws.s.d_mtp_h_a, h_prev_f16)?;
+        let _ = self.forward_mtp_device(
+            tokens,
+            self.ws.s.d_mtp_h_a,
+            self.ws.s.d_last_h,
+            pos_start,
             None,
-            &[],
         )?;
-        list.synchronize()?;
-        let h_out_bytes = self.ws.h_embed_stage.as_bytes()[..n_b].to_vec();
+        let h_out_bytes = self.copy_last_h_slice_d2h(0, m)?;
+        let list = self.runtime.compute()?;
         let last_h = self
             .ws
+            .s
             .d_last_h
             .offset_bytes((m - 1) * dim * 2)
             .as_typed_ref::<u16>(&self.ws_arena, dim)?;
-        let (pred_tok, logits) =
+        let (pred_token, logits) =
             self.lm_head
                 .forward_last_token(&self.catalog, list, last_h, want_logits)?;
         Ok(NemoChonkMtpOutput {
-            pred_token: pred_tok,
+            pred_token,
             hidden_f16: h_out_bytes,
             logits,
         })
@@ -500,6 +331,7 @@ impl NemoChonkTarget {
         let bytes = count * dim * 2;
         let list = self.runtime.compute()?;
         self.ws
+            .s
             .d_last_h
             .offset_bytes(token_offset * dim * 2)
             .copy_d2h(
@@ -515,11 +347,7 @@ impl NemoChonkTarget {
         Ok(self.ws.h_embed_stage.as_bytes()[..bytes].to_vec())
     }
 
-    fn upload_host_h_to_dev(
-        &mut self,
-        dst: crate::causal_target::DevSlice,
-        h_f16: &[u8],
-    ) -> Result<(), EngineError> {
+    fn upload_host_h_to_dev(&mut self, dst: DevSlice, h_f16: &[u8]) -> Result<(), EngineError> {
         let list = self.runtime.compute()?;
         self.ws.h_embed_stage.as_bytes_mut()[..h_f16.len()].copy_from_slice(h_f16);
         dst.copy_h2d(
@@ -545,7 +373,7 @@ impl NemoChonkTarget {
             .len()
             .saturating_sub(1)
             .min(self.mtp_checkpoint_len);
-        let restore = if max_restore > 0
+        if max_restore > 0
             && self.mtp_checkpoint_len > 0
             && self.mtp_checkpoint_len == self.gdp_checkpoint_len
             && self.mtp_checkpoint_h_last.len() == dim_bytes
@@ -553,16 +381,11 @@ impl NemoChonkTarget {
             let r = self.try_restore_prefix_impl(prompt_ids, max_restore)?;
             if r.cached_tokens == self.mtp_checkpoint_len && r.cached_tokens < prompt_ids.len() {
                 self.mtp_seq_pos = r.cached_tokens - 1;
-                (r, Some(self.mtp_checkpoint_h_last.clone()))
-            } else {
-                self.reset_recurrent_and_kv_state()?;
-                (PrefixRestore::default(), None)
+                return Ok((r, Some(self.mtp_checkpoint_h_last.clone())));
             }
-        } else {
-            self.reset_recurrent_and_kv_state()?;
-            (PrefixRestore::default(), None)
-        };
-        Ok(restore)
+        }
+        self.reset_recurrent_and_kv_state()?;
+        Ok((PrefixRestore::default(), None))
     }
 
     /// Prefills `prompt_ids[start_off..]` in trunk AND MTP KV caches (aligned through `P - 1`),
@@ -575,15 +398,14 @@ impl NemoChonkTarget {
     ) -> Result<MtpPrefillOut, EngineError> {
         let dim = self.cfg.hidden_size as usize;
         let dim_bytes = dim * 2;
-        let chunk_m = self.prefill_chunk_m;
-        let total = prompt_ids.len();
+        let (chunk_m, total, ws) = (self.prefill_chunk_m, prompt_ids.len(), self.ws.s);
         let mut off = start_off;
         let mut topk_vals = [0.0f32; LM_VERIFY_TOPK];
         let mut topk_ids = [0i32; LM_VERIFY_TOPK];
         let mut has_carry = false;
 
         if let Some(prev_h) = carry_h_f16 {
-            self.upload_host_h_to_dev(self.ws.d_mtp_h_b, &prev_h)?;
+            self.upload_host_h_to_dev(ws.d_mtp_h_b, &prev_h)?;
             has_carry = true;
         }
 
@@ -600,32 +422,31 @@ impl NemoChonkTarget {
                 // Assemble `[prev_chunk_last_h, d_last_h[0..m-1]]` on-device into `d_mtp_h_a`
                 // so all `m` tokens populate MTP KV in one batched GPU-only call.
                 let list = self.runtime.compute()?;
-                self.ws.d_mtp_h_b.copy_d2d_same_arena(
+                ws.d_mtp_h_b.copy_d2d_same_arena(
                     &mut self.ws_arena,
-                    self.ws.d_mtp_h_a,
+                    ws.d_mtp_h_a,
                     list,
                     dim_bytes,
                     None,
                     &[],
                 )?;
                 if m > 1 {
-                    self.ws.d_last_h.copy_d2d_same_arena(
+                    ws.d_last_h.copy_d2d_same_arena(
                         &mut self.ws_arena,
-                        self.ws.d_mtp_h_a.offset_bytes(dim_bytes),
+                        ws.d_mtp_h_a.offset_bytes(dim_bytes),
                         list,
                         (m - 1) * dim_bytes,
                         None,
                         &[],
                     )?;
                 }
-                self.prefill_mtp_kv_only(chunk, self.ws.d_mtp_h_a, off - 1)?;
+                self.prefill_mtp_kv_only(chunk, ws.d_mtp_h_a, off - 1)?;
             } else if m > 1 {
-                self.prefill_mtp_kv_only(&chunk[1..], self.ws.d_last_h, off)?;
+                self.prefill_mtp_kv_only(&chunk[1..], ws.d_last_h, off)?;
             }
 
             if is_last {
-                let last_h_buf = self
-                    .ws
+                let last_h_buf = ws
                     .d_last_h
                     .offset_bytes((m - 1) * dim_bytes)
                     .as_typed_ref::<u16>(&self.ws_arena, dim)?;
@@ -642,12 +463,11 @@ impl NemoChonkTarget {
             } else {
                 // Keep chunk carry hidden state GPU-resident across chunks (`0` D2H/H2D syncs).
                 let list = self.runtime.compute()?;
-                self.ws
-                    .d_last_h
+                ws.d_last_h
                     .offset_bytes((m - 1) * dim_bytes)
                     .copy_d2d_same_arena(
                         &mut self.ws_arena,
-                        self.ws.d_mtp_h_b,
+                        ws.d_mtp_h_b,
                         list,
                         dim_bytes,
                         None,
@@ -676,7 +496,7 @@ impl NemoChonkTarget {
         out_vals: &mut [f32; LM_VERIFY_TOPK],
         out_ids: &mut [i32; LM_VERIFY_TOPK],
     ) -> Result<DevSlice, EngineError> {
-        let dim_bytes = (self.cfg.hidden_size as usize) * 2;
+        let (dim_bytes, ws) = ((self.cfg.hidden_size as usize) * 2, self.ws.s);
         match pending {
             PendingMtpSync::OnDeviceLastH {
                 pos_start,
@@ -684,17 +504,16 @@ impl NemoChonkTarget {
                 len,
             } => {
                 if len > 1 {
-                    self.prefill_mtp_kv_only(&tokens[..len - 1], self.ws.d_last_h, pos_start)?;
+                    self.prefill_mtp_kv_only(&tokens[..len - 1], ws.d_last_h, pos_start)?;
                 }
-                let last_h_in = self.ws.d_last_h.offset_bytes((len - 1) * dim_bytes);
                 let _ = self.forward_mtp_device(
                     &tokens[len - 1..len],
-                    last_h_in,
-                    self.ws.d_mtp_h_a,
+                    ws.d_last_h.offset_bytes((len - 1) * dim_bytes),
+                    ws.d_mtp_h_a,
                     pos_start + len - 1,
                     Some((out_vals, out_ids)),
                 )?;
-                Ok(self.ws.d_mtp_h_a)
+                Ok(ws.d_mtp_h_a)
             }
             PendingMtpSync::OnHost {
                 pos_start,
@@ -705,25 +524,28 @@ impl NemoChonkTarget {
                 let prefix_len = total.checked_sub(1).ok_or_else(|| {
                     EngineError::Runtime("PendingMtpSync::OnHost must be non-empty".into())
                 })?;
-                let chunk_m = self.prefill_chunk_m;
                 let mut off = 0usize;
                 while off < prefix_len {
-                    let end = (off + chunk_m).min(prefix_len);
-                    let slice_bytes = &h_f16[off * dim_bytes..end * dim_bytes];
-                    self.upload_host_h_to_dev(self.ws.d_last_h, slice_bytes)?;
-                    self.prefill_mtp_kv_only(&tokens[off..end], self.ws.d_last_h, pos_start + off)?;
+                    let end = (off + self.prefill_chunk_m).min(prefix_len);
+                    self.upload_host_h_to_dev(
+                        ws.d_last_h,
+                        &h_f16[off * dim_bytes..end * dim_bytes],
+                    )?;
+                    self.prefill_mtp_kv_only(&tokens[off..end], ws.d_last_h, pos_start + off)?;
                     off = end;
                 }
-                let last_slice = &h_f16[prefix_len * dim_bytes..total * dim_bytes];
-                self.upload_host_h_to_dev(self.ws.d_mtp_h_b, last_slice)?;
+                self.upload_host_h_to_dev(
+                    ws.d_mtp_h_b,
+                    &h_f16[prefix_len * dim_bytes..total * dim_bytes],
+                )?;
                 let _ = self.forward_mtp_device(
                     &tokens[prefix_len..total],
-                    self.ws.d_mtp_h_b,
-                    self.ws.d_mtp_h_a,
+                    ws.d_mtp_h_b,
+                    ws.d_mtp_h_a,
                     pos_start + prefix_len,
                     Some((out_vals, out_ids)),
                 )?;
-                Ok(self.ws.d_mtp_h_a)
+                Ok(ws.d_mtp_h_a)
             }
         }
     }
@@ -898,12 +720,9 @@ impl NemoChonkTarget {
         let committed_mtp_pos = self.mtp_seq_pos;
 
         ctx.batch[0] = ctx.cur_tok;
-        let mut k = 0usize;
-        let mut d_self_ms = 0.0f64;
-        let mut d_self_steps = 0usize;
+        let (mut k, mut d_self_ms, mut d_self_steps) = (0usize, 0.0f64, 0usize);
         let mut session = MtpDraftSession::new();
-        let mut cur_h_dev = h1_dev;
-        let mut write_to_b = true;
+        let (mut cur_h_dev, mut write_to_b) = (h1_dev, true);
 
         for step in 0..budget_k {
             if step > 0 {
@@ -913,9 +732,9 @@ impl NemoChonkTarget {
                 }
                 let ts0 = Instant::now();
                 let out_h = if write_to_b {
-                    self.ws.d_mtp_h_b
+                    self.ws.s.d_mtp_h_b
                 } else {
-                    self.ws.d_mtp_h_a
+                    self.ws.s.d_mtp_h_a
                 };
                 let _ = self.forward_mtp_device(
                     &[prev_tok],

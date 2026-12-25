@@ -310,6 +310,7 @@ impl SyntheticMlaHarness {
                 let qa_sb = w4.scale_bytes(q_lora, h);
                 let kva_sb = w4.scale_bytes(kv_lora + MLA_ROPE_DIM, h);
                 let ffn = match lp.channel_mixer {
+                    ChannelMixerSpec::None => unreachable!("MLA has no mixer-only layers"),
                     ChannelMixerSpec::DenseMlp {
                         intermediate_size, ..
                     } => SyntheticFfn::Dense(SyntheticMlp::reserve(
