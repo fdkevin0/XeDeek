@@ -57,8 +57,10 @@ impl PrecomputedStepBytes {
         expert_bytes: u64,
         ple_row_bytes: u64,
     ) -> Self {
-        let n_kv_l = (cfg.num_full_attn_layers() as usize).max(1) as u64;
-        let hd = cfg.head_dim as usize;
+        let (n_kv_l, hd) = (
+            (cfg.num_full_attn_layers() as usize).max(1) as u64,
+            cfg.head_dim as usize,
+        );
         let per_ht = KvQ4G32Spec::data_bytes_per_head_token(kv_quant, hd) as u64
             + KvQ4G32Spec::scale_halves_per_head_token(kv_quant, hd) as u64 * 2;
         let total_hot_slots: u64 = layer_hot_caps.iter().map(|&c| u64::from(c)).sum();
@@ -77,33 +79,27 @@ impl PrecomputedStepBytes {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct ResidencySnapshot([u64; 10]);
-
-impl ResidencySnapshot {
-    fn capture(tracker: &ExpertResidencyTracker, n_layers: usize) -> Self {
-        let mut a = [0u64; 10];
-        for l in 0..n_layers {
-            if let Ok(s) = tracker.stats(l as u32) {
-                let row = [
-                    s.vram_hits,
-                    s.total_routed,
-                    s.decode_vram_hits,
-                    s.decode_routed,
-                    s.prefill_vram_hits,
-                    s.prefill_routed,
-                    s.prefill_promotions,
-                    s.decode_promotions,
-                    s.evicted_promoted_count,
-                    s.evicted_promoted_hits_sum,
-                ];
-                for (dst, v) in a.iter_mut().zip(row) {
-                    *dst += v;
-                }
+fn capture_residency(tracker: &ExpertResidencyTracker, n_layers: usize) -> [u64; 10] {
+    let mut a = [0u64; 10];
+    for l in 0..n_layers {
+        if let Ok(s) = tracker.stats(l as u32) {
+            for (d, v) in a.iter_mut().zip([
+                s.vram_hits,
+                s.total_routed,
+                s.decode_vram_hits,
+                s.decode_routed,
+                s.prefill_vram_hits,
+                s.prefill_routed,
+                s.prefill_promotions,
+                s.decode_promotions,
+                s.evicted_promoted_count,
+                s.evicted_promoted_hits_sum,
+            ]) {
+                *d += v;
             }
         }
-        Self(a)
     }
+    a
 }
 
 #[inline]
@@ -113,32 +109,25 @@ const fn apportion_u64(val: u64, bi: usize, b: usize) -> u64 {
 }
 
 #[inline]
-fn proc_cycle_deltas(
-    b: &RequestResourceSnapshot,
-    a: &RequestResourceSnapshot,
-) -> ((u64, u64), (u64, u64)) {
-    let diff =
-        |c0: Option<u64>, t0: Option<u64>, c1: Option<u64>, t1: Option<u64>| match (c0, t0, c1, t1)
-        {
-            (Some(c0), Some(t0), Some(c1), Some(t1)) => {
-                (c1.saturating_sub(c0), t1.saturating_sub(t0))
-            }
-            _ => (0, 0),
-        };
-    (
-        diff(
+fn proc_cycle_deltas(b: &RequestResourceSnapshot, a: &RequestResourceSnapshot) -> [(u64, u64); 2] {
+    [
+        (
             b.ccs_cycles,
             b.ccs_total_cycles,
             a.ccs_cycles,
             a.ccs_total_cycles,
         ),
-        diff(
+        (
             b.bcs_cycles,
             b.bcs_total_cycles,
             a.bcs_cycles,
             a.bcs_total_cycles,
         ),
-    )
+    ]
+    .map(|(c0, t0, c1, t1)| match (c0, t0, c1, t1) {
+        (Some(c0), Some(t0), Some(c1), Some(t1)) => (c1.saturating_sub(c0), t1.saturating_sub(t0)),
+        _ => (0, 0),
+    })
 }
 
 #[inline]
@@ -162,7 +151,7 @@ fn unit_ratio(num: u64, denom: u64) -> f64 {
 /// Point-in-time snapshot of global residency, L0, PLE, and `/proc` counters.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct StepResourceSnapshot {
-    residency: ResidencySnapshot,
+    residency: [u64; 10],
     l0: L0Counters,
     ple: PleCacheStats,
     proc: RequestResourceSnapshot,
@@ -197,7 +186,7 @@ impl StepResourceSnapshot {
         proc: RequestResourceSnapshot,
     ) -> Self {
         Self {
-            residency: ResidencySnapshot::capture(r, n),
+            residency: capture_residency(r, n),
             l0,
             ple,
             proc,
@@ -213,8 +202,7 @@ pub(crate) struct StepDelta {
     l0_d: L0Counters,
     ple_misses: u64,
     proc_hw: HardwareCostMetrics,
-    ccs_d: (u64, u64),
-    bcs_d: (u64, u64),
+    cycles_d: [(u64, u64); 2],
 }
 
 impl StepDelta {
@@ -225,17 +213,15 @@ impl StepDelta {
     ) -> Self {
         let lookups = after.ple.lookups.saturating_sub(before.ple.lookups);
         let hits = after.ple.hits.saturating_sub(before.ple.hits);
-        let (ccs_d, bcs_d) = proc_cycle_deltas(&before.proc, &after.proc);
-        let residency_d =
-            core::array::from_fn(|i| after.residency.0[i].saturating_sub(before.residency.0[i]));
         Self {
             counters,
-            residency_d,
+            residency_d: core::array::from_fn(|i| {
+                after.residency[i].saturating_sub(before.residency[i])
+            }),
             l0_d: after.l0.delta_since(&before.l0),
             ple_misses: lookups.saturating_sub(hits),
             proc_hw: after.proc.delta_since(&before.proc),
-            ccs_d,
-            bcs_d,
+            cycles_d: proc_cycle_deltas(&before.proc, &after.proc),
         }
     }
 }
@@ -249,6 +235,13 @@ pub(crate) struct StepCountersDelta {
     cnt: [u64; 14],
 }
 
+macro_rules! counter_mutators {
+    ($(ns $ns_fn:ident [$ni:expr]),+; $(cnt $c_fn:ident [$ci:expr]),+; inc $inc_fn:ident [$ii:expr]) => {
+        $(#[inline] pub(crate) fn $ns_fn(&mut self, d: Duration) { self.live_ns[$ni] += d.as_nanos() as u64; })+
+        $(#[inline] pub(crate) fn $c_fn(&mut self, bytes: u64) { self.live_cnt[$ci] += bytes; })+
+        #[inline] pub(crate) fn $inc_fn(&mut self) { self.live_cnt[$ii] += 1; }
+    };
+}
 /// Per-request non-atomic step accumulator owned by `LoadedModel` (`B == 1`) and per-slot (`B >= 2`).
 #[derive(Debug, Default)]
 pub(crate) struct EngineStepTracker {
@@ -258,14 +251,12 @@ pub(crate) struct EngineStepTracker {
     step_latencies_ms: Vec<f32>,
     last_emit_instant: Option<Instant>,
     accept_len_hist: [u64; 9],
-    acc_ns: [u64; 4],
-    acc_cnt: [u64; 14],
+    acc: StepCountersDelta,
     acc_res: [u64; 10],
     acc_decode_routed_ext: u64,
     acc_total_routed_ext: u64,
     acc_l0_waits: (u64, u64),
-    acc_ccs: (u64, u64),
-    acc_bcs: (u64, u64),
+    acc_cycles: [(u64, u64); 2],
     acc_hw: HardwareCostMetrics,
 }
 
@@ -292,19 +283,11 @@ impl EngineStepTracker {
 
     #[inline]
     pub(crate) fn has_proc_sample(&self) -> bool {
-        self.acc_ccs.1 > 0 || self.acc_hw.gpu_joules > 0.0 || self.acc_hw.cpu_utime_ms > 0.0
+        self.acc_cycles[0].1 > 0 || self.acc_hw.gpu_joules > 0.0 || self.acc_hw.cpu_utime_ms > 0.0
     }
 
-    fn add_proc_hw(
-        &mut self,
-        hw: &HardwareCostMetrics,
-        ccs: (u64, u64),
-        bcs: (u64, u64),
-        bi: usize,
-        b: usize,
-    ) {
-        let sh = |v| apportion_u64(v, bi, b);
-        let inv_b = 1.0 / (b as f64);
+    fn add_proc_hw(&mut self, hw: &HardwareCostMetrics, cyc: [(u64, u64); 2], bi: usize, b: usize) {
+        let (sh, inv_b) = (|v| apportion_u64(v, bi, b), 1.0 / (b as f64));
         self.acc_hw.nvme_read_bytes += sh(hw.nvme_read_bytes);
         self.acc_hw.nvme_write_bytes += sh(hw.nvme_write_bytes);
         self.acc_hw.majflt += sh(hw.majflt);
@@ -312,10 +295,9 @@ impl EngineStepTracker {
         self.acc_hw.gpu_joules += hw.gpu_joules * inv_b;
         self.acc_hw.cpu_utime_ms += hw.cpu_utime_ms * inv_b;
         self.acc_hw.cpu_stime_ms += hw.cpu_stime_ms * inv_b;
-        self.acc_ccs.0 += ccs.0;
-        self.acc_ccs.1 += ccs.1;
-        self.acc_bcs.0 += bcs.0;
-        self.acc_bcs.1 += bcs.1;
+        for (dst, d) in self.acc_cycles.iter_mut().zip(cyc) {
+            *dst = (dst.0 + d.0, dst.1 + d.1);
+        }
     }
 
     pub(crate) fn record_proc_delta(
@@ -325,8 +307,12 @@ impl EngineStepTracker {
         bi: usize,
         b: usize,
     ) {
-        let (ccs, bcs) = proc_cycle_deltas(before, after);
-        self.add_proc_hw(&after.delta_since(before), ccs, bcs, bi, b.max(1));
+        self.add_proc_hw(
+            &after.delta_since(before),
+            proc_cycle_deltas(before, after),
+            bi,
+            b.max(1),
+        );
     }
 
     pub(crate) fn resume_live_window_with_proc(
@@ -353,38 +339,21 @@ impl EngineStepTracker {
         let start = self.live_start.take()?;
         let end = StepResourceSnapshot::capture(r, bytes.n_layers, l0, ple);
         let delta = StepDelta::between(&start, &end, self.take_step_counters());
-        let wins = (prompt_new_tokens as u64).div_ceil(4096).max(1);
-        self.record_delta_inner(&delta, bytes, draft_vram_bytes, (0, 1), (true, true), wins);
+        self.record_delta_inner(
+            &delta,
+            bytes,
+            draft_vram_bytes,
+            (0, 1),
+            (true, true),
+            (prompt_new_tokens as u64).div_ceil(4096).max(1),
+        );
         Some(end.proc)
     }
 
-    #[inline]
-    pub(crate) fn record_route_wait(&mut self, d: Duration) {
-        self.live_ns[0] += d.as_nanos() as u64;
-    }
-    #[inline]
-    pub(crate) fn record_cpu_cold(&mut self, d: Duration) {
-        self.live_ns[1] += d.as_nanos() as u64;
-    }
-    #[inline]
-    pub(crate) fn record_lm_head(&mut self, d: Duration) {
-        self.live_ns[2] += d.as_nanos() as u64;
-    }
-    #[inline]
-    pub(crate) fn record_commit(&mut self, d: Duration) {
-        self.live_ns[3] += d.as_nanos() as u64;
-    }
-    #[inline]
-    pub(crate) fn record_draft_pass(&mut self) {
-        self.live_cnt[10] += 1;
-    }
-    #[inline]
-    pub(crate) fn record_embed_read(&mut self, bytes: u64) {
-        self.live_cnt[12] += bytes;
-    }
-    #[inline]
-    pub(crate) fn record_kv_restore(&mut self, bytes: u64) {
-        self.live_cnt[13] += bytes;
+    counter_mutators! {
+        ns record_route_wait[0], ns record_cpu_cold[1], ns record_lm_head[2], ns record_commit[3];
+        cnt record_embed_read[12], cnt record_kv_restore[13];
+        inc record_draft_pass[10]
     }
     #[inline]
     pub(crate) fn record_accept_len(&mut self, accepted: usize) {
@@ -394,13 +363,10 @@ impl EngineStepTracker {
     pub(crate) fn mark_first_token(&mut self) {
         self.last_emit_instant = Some(Instant::now());
     }
-
     #[inline]
     pub(crate) fn clear_step_counters(&mut self) {
-        self.live_ns = [0; 4];
-        self.live_cnt = [0; 14];
+        (self.live_ns, self.live_cnt) = ([0; 4], [0; 14]);
     }
-
     #[inline]
     pub(crate) fn take_step_counters(&mut self) -> StepCountersDelta {
         StepCountersDelta {
@@ -408,7 +374,6 @@ impl EngineStepTracker {
             cnt: std::mem::take(&mut self.live_cnt),
         }
     }
-
     #[inline]
     pub(crate) fn record_cpu_dominance(&mut self, cpu_dom: bool) {
         self.live_cnt[3] += 1;
@@ -470,8 +435,14 @@ impl EngineStepTracker {
         prefill_chunk_tokens: usize,
     ) {
         let wins = (prefill_chunk_tokens as u64).div_ceil(4096).max(1);
-        let flags = (is_prefill_step, !is_prefill_step);
-        self.record_delta_inner(delta, bytes, draft_vram_bytes, (bi, b), flags, wins);
+        self.record_delta_inner(
+            delta,
+            bytes,
+            draft_vram_bytes,
+            (bi, b),
+            (is_prefill_step, !is_prefill_step),
+            wins,
+        );
     }
 
     fn record_delta_inner(
@@ -485,12 +456,11 @@ impl EngineStepTracker {
     ) {
         let b_eff = b.max(1);
         let sh = |v| apportion_u64(v, bi, b_eff);
-        let c = &delta.counters.cnt;
-        let d = delta.residency_d;
-        for (dst, v) in self.acc_ns.iter_mut().zip(delta.counters.ns) {
+        let (c, d) = (&delta.counters.cnt, delta.residency_d);
+        for (dst, v) in self.acc.ns.iter_mut().zip(delta.counters.ns) {
             *dst += v;
         }
-        for (dst, &v) in self.acc_cnt[..5].iter_mut().zip(&c[..5]) {
+        for (dst, &v) in self.acc.cnt[..5].iter_mut().zip(&c[..5]) {
             *dst += v;
         }
         self.acc_l0_waits.0 += delta.l0_d.event_waits;
@@ -499,18 +469,18 @@ impl EngineStepTracker {
             self.acc_res[i] += d[i];
         }
         if inc_decode {
-            self.acc_res[2] += d[2];
-            self.acc_res[3] += d[3];
-            self.acc_res[7] += sh(d[7]);
+            for (i, v) in [(2, d[2]), (3, d[3]), (7, sh(d[7]))] {
+                self.acc_res[i] += v;
+            }
             self.acc_decode_routed_ext += sh(d[3]);
         }
         if inc_prefill {
-            self.acc_res[4] += d[4];
-            self.acc_res[5] += d[5];
-            self.acc_res[6] += sh(d[6]);
+            for (i, v) in [(4, d[4]), (5, d[5]), (6, sh(d[6]))] {
+                self.acc_res[i] += v;
+            }
         }
         self.acc_total_routed_ext += sh(d[1]);
-        self.add_proc_hw(&delta.proc_hw, delta.ccs_d, delta.bcs_d, bi, b_eff);
+        self.add_proc_hw(&delta.proc_hw, delta.cycles_d, bi, b_eff);
         self.acc_hw.pcie_h2d_bytes += sh(delta.l0_d.h2d_bytes);
         self.acc_hw.pcie_d2h_bytes += sh(delta.l0_d.d2h_bytes);
 
@@ -528,8 +498,8 @@ impl EngineStepTracker {
             + c[10] * draft_vram_bytes;
         self.acc_hw.ddr5_read_bytes += sh(ddr5);
         self.acc_hw.vram_read_bytes += sh(vram);
-        self.acc_cnt[9] += sh(c[9]);
-        self.acc_cnt[12] += sh(c[12]);
+        self.acc.cnt[9] += sh(c[9]);
+        self.acc.cnt[12] += sh(c[12]);
     }
 
     pub(crate) fn account_prefill_untracked(
@@ -545,17 +515,16 @@ impl EngineStepTracker {
         if self.live_start.is_some() {
             self.live_cnt[12] = self.live_cnt[12].max(exp_emb);
             if self.live_cnt[9] == 0 && new_tokens > 0 {
-                self.live_cnt[9] += passes;
-                self.live_cnt[11] += lbl_kv;
+                (self.live_cnt[9], self.live_cnt[11]) = (passes, self.live_cnt[11] + lbl_kv);
             }
             return;
         }
-        if self.acc_cnt[12] < exp_emb {
-            self.acc_hw.ddr5_read_bytes += exp_emb - self.acc_cnt[12];
-            self.acc_cnt[12] = exp_emb;
+        if self.acc.cnt[12] < exp_emb {
+            self.acc_hw.ddr5_read_bytes += exp_emb - self.acc.cnt[12];
+            self.acc.cnt[12] = exp_emb;
         }
-        if self.acc_cnt[9] == 0 && new_tokens > 0 {
-            self.acc_cnt[9] += passes;
+        if self.acc.cnt[9] == 0 && new_tokens > 0 {
+            self.acc.cnt[9] = passes;
             self.acc_hw.vram_read_bytes +=
                 passes * (bytes.trunk_pass_bytes + bytes.gdn_state_rw_bytes) + lbl_kv;
         }
@@ -577,45 +546,49 @@ impl EngineStepTracker {
         rls_slope_ms: f64,
     ) {
         let _ = self.flush_live_window(bytes, r, l0_end, ple, draft_vram_bytes, prompt_new_tokens);
-        let res = self.acc_res;
-        let c = self.acc_cnt;
-        let ms = |i: usize| (self.acc_ns[i] as f64) * 1e-6;
-        m.vram_hit_rate = ratio_or(res[0], res[1], -1.0);
-        m.decode_vram_hit_rate = ratio_or(res[2], res[3], -1.0);
-        m.prefill_vram_hit_rate = ratio_or(res[4], res[5], -1.0);
-        m.prefill_promotions = res[6];
-        m.decode_promotions = res[7];
-        m.adaptive_k_rls_slope_ms = rls_slope_ms;
-        m.route_wait_ms = ms(0);
-        m.cpu_cold_ms = ms(1);
-        m.lm_head_ms = ms(2);
-        m.commit_ms = ms(3);
-        m.host_ram_gb_s = if m.cpu_cold_ms > 0.0 && c[0] > 0 {
-            (c[0] as f64) / (m.cpu_cold_ms * 1_000_000.0)
+        let (res, c) = (self.acc_res, self.acc.cnt);
+        let [route_ms, cold_ms, lm_ms, commit_ms] = self.acc.ns.map(|ns| (ns as f64) * 1e-6);
+        (
+            m.vram_hit_rate,
+            m.decode_vram_hit_rate,
+            m.prefill_vram_hit_rate,
+        ) = (
+            ratio_or(res[0], res[1], -1.0),
+            ratio_or(res[2], res[3], -1.0),
+            ratio_or(res[4], res[5], -1.0),
+        );
+        (
+            m.prefill_promotions,
+            m.decode_promotions,
+            m.adaptive_k_rls_slope_ms,
+        ) = (res[6], res[7], rls_slope_ms);
+        (m.route_wait_ms, m.cpu_cold_ms, m.lm_head_ms, m.commit_ms) =
+            (route_ms, cold_ms, lm_ms, commit_ms);
+        m.host_ram_gb_s = if cold_ms > 0.0 && c[0] > 0 {
+            (c[0] as f64) / (cold_ms * 1e6)
         } else {
             0.0
         };
-        m.submit_gap_ms = compute_submit_gap_ms(
-            m.decode_ms,
-            m.route_wait_ms,
-            m.cpu_cold_ms,
-            m.draft_ms,
-            m.lm_head_ms,
-            m.commit_ms,
-        );
+        m.submit_gap_ms =
+            compute_submit_gap_ms(m.decode_ms, route_ms, cold_ms, m.draft_ms, lm_ms, commit_ms);
         let dec_toks = m.generated.len().saturating_sub(1);
-        if self.acc_decode_routed_ext > 0 && dec_toks > 0 && bytes.n_layers > 0 {
-            m.mean_active_experts =
-                (self.acc_decode_routed_ext as f64) / ((dec_toks * bytes.n_layers) as f64);
-        } else if self.acc_total_routed_ext > 0 && bytes.n_layers > 0 {
-            let tot_toks = (prompt_new_tokens + m.generated.len()).max(1);
-            m.mean_active_experts =
-                (self.acc_total_routed_ext as f64) / ((tot_toks * bytes.n_layers) as f64);
+        let active = if self.acc_decode_routed_ext > 0 && dec_toks > 0 {
+            Some((self.acc_decode_routed_ext, dec_toks))
+        } else if self.acc_total_routed_ext > 0 {
+            Some((
+                self.acc_total_routed_ext,
+                (prompt_new_tokens + m.generated.len()).max(1),
+            ))
+        } else {
+            None
+        };
+        if let Some((num, toks)) = active.filter(|_| bytes.n_layers > 0) {
+            m.mean_active_experts = (num as f64) / ((toks * bytes.n_layers) as f64);
         }
 
         let mut hw = self.acc_hw;
-        hw.gpu_ccs_busy_ratio = unit_ratio(self.acc_ccs.0, self.acc_ccs.1);
-        hw.gpu_bcs_busy_ratio = unit_ratio(self.acc_bcs.0, self.acc_bcs.1);
+        hw.gpu_ccs_busy_ratio = unit_ratio(self.acc_cycles[0].0, self.acc_cycles[0].1);
+        hw.gpu_bcs_busy_ratio = unit_ratio(self.acc_cycles[1].0, self.acc_cycles[1].1);
         hw.spin_wait_fallback_rate = unit_ratio(self.acc_l0_waits.1, self.acc_l0_waits.0);
         hw.cpu_dominated_layers_pct = if c[3] > 0 {
             ratio_or(c[4], c[3], 0.0) * 100.0
@@ -628,8 +601,9 @@ impl EngineStepTracker {
         if !self.step_latencies_ms.is_empty() {
             self.step_latencies_ms.sort_unstable_by(f32::total_cmp);
             let n = self.step_latencies_ms.len();
-            let p95 = (n * 95).div_ceil(100).saturating_sub(1).min(n - 1);
-            hw.itl_p95_ms = f64::from(self.step_latencies_ms[p95]);
+            hw.itl_p95_ms = f64::from(
+                self.step_latencies_ms[(n * 95).div_ceil(100).saturating_sub(1).min(n - 1)],
+            );
             hw.max_stall_ms = f64::from(self.step_latencies_ms[n - 1]);
         }
         m.hw = hw;
