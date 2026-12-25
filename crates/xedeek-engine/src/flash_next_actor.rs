@@ -37,13 +37,13 @@ use crate::flash_next::op_profiler::{
     profile_decode_ops as run_profile_decode_ops, OpProfileReport,
 };
 use crate::flash_next::prefill::{prefill_chunk_slot, prefill_tokens};
-use crate::flash_next::prep::budget::PREFILL_CHUNK_M;
 use crate::flash_next::prep::ple_table::PleCacheStats;
 use crate::flash_next::runtime_ops::{reset_slot_state, reset_states};
 use crate::flash_next::spec_decode::{SpecDecodeConfig, SpeculativeDecoder};
 use crate::flash_next::step_metrics::{
     EngineStepTracker, StepDelta, StepResourceSnapshot, SLOT_PROC_CACHE_TTL,
 };
+use crate::moe::PREFILL_CHUNK_M;
 use crate::prefix_cache::spec_runner::{
     run_speculative_with_cache, run_speculative_with_cache_interruptible, SpecCacheRunReq,
     SpecRunOutcome, SpecRunOutput,

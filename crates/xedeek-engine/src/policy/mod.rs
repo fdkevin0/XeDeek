@@ -60,6 +60,37 @@ pub use spec_roofline::{
     DEFAULT_VRAM_BANDWIDTH_GB_S,
 };
 
+/// 1 MiB in bytes (`1024 * 1024`).
+pub const VRAM_MIB: usize = 1024 * 1024;
+/// Default headroom subtracted from probed free VRAM (`900 MiB`).
+pub const DEFAULT_VRAM_HEADROOM_BYTES: usize = 900 * VRAM_MIB;
+/// Hard safety reserve below total VRAM for uncalibrated auto-probing (`768 MiB`).
+pub const MIN_VRAM_DRIVER_RESERVE_BYTES: usize = 768 * VRAM_MIB;
+/// Relaxed hard safety reserve when using a calibrated/explicit cap (`384 MiB`).
+pub const CALIBRATED_MIN_VRAM_RESERVE_BYTES: usize = 384 * VRAM_MIB;
+
+/// Computes the effective VRAM cap for hot-expert auto-sizing from probed free/total VRAM.
+#[must_use]
+pub fn compute_auto_vram_cap_bytes(
+    free_vram_bytes: usize,
+    global_mem_bytes: usize,
+    headroom_bytes: usize,
+    explicit_vram_cap_bytes: usize,
+    extra_reserve_bytes: usize,
+) -> usize {
+    let mut cap = explicit_vram_cap_bytes;
+    if cap == 0 {
+        cap = free_vram_bytes.saturating_sub(headroom_bytes);
+        if global_mem_bytes > 0 {
+            cap = cap.min(global_mem_bytes.saturating_sub(MIN_VRAM_DRIVER_RESERVE_BYTES));
+        }
+    } else if global_mem_bytes > 0 {
+        // Explicit/calibrated caps already include their safety margin; clamp only at `global_mem_bytes`.
+        cap = cap.min(global_mem_bytes);
+    }
+    cap.saturating_sub(extra_reserve_bytes)
+}
+
 /// Errors returned by policy validation, DFlash2 selection, makespan planning,
 /// TinyLFU residency tracking, and PLE N-gram table loading.
 #[non_exhaustive]

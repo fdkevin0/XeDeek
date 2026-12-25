@@ -3,7 +3,7 @@
 mod forward;
 mod loader;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use xedeek_core::arch::{AttnWindow, LayerPlan, TokenMixerSpec};
 use xedeek_core::ModelConfig;
@@ -11,12 +11,11 @@ use xedeek_l0::{DeviceArena, DeviceBuffer, KernelCatalog, L0Runtime, PinnedHostB
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::arena_upload::define_arena_workspace;
-use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, DevSlice, PrefixRestore};
+use crate::kv::nvme_cache::l1_lcp_prefix_len;
 use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
 use crate::models::causal::run_prefill_chunks;
-use crate::models::nvme_cache::l1_lcp_prefix_len;
 use crate::moe::{moe_meta_bytes, resident_prefill_max_groups, HotExpertSlices, MoeDeviceScratch};
 use crate::EngineError;
 
@@ -25,7 +24,7 @@ pub(crate) const GPT_OSS_KV_PAGE_TOKENS: usize = 64;
 pub(crate) const GPT_OSS_HEAD_DIM: usize = 64;
 pub(crate) const GPT_OSS_SWIGLU_ALPHA: f32 = 1.702;
 
-/// Loader and runtime options for [`GptOssRunner`].
+/// Loader and runtime options for [`crate::GptOssRunner`].
 #[derive(Debug, Clone)]
 pub struct GptOssLoadOptions {
     /// Directory containing `xedeek_acm_g10.zebin_pack` (or `.cpp.o` kernel bundles).
@@ -274,16 +273,6 @@ impl CausalTarget for GptOssTarget {
     fn clear_prefix_cache(&mut self) {
         self.cached_tokens.clear();
         self.kv_high_water = 0;
-    }
-}
-
-/// High-level Safe Rust runner for `openai/gpt-oss-20b` (`MXFP4_G32`).
-pub type GptOssRunner = ManagedCausalEngine<GptOssTarget>;
-
-impl GptOssRunner {
-    /// Loads a `GptOssMoe` HuggingFace Safetensors directory 100% into VRAM.
-    pub fn load(hf_dir: impl AsRef<Path>, opts: &GptOssLoadOptions) -> Result<Self, EngineError> {
-        Ok(Self::new(GptOssTarget::load(hf_dir.as_ref(), opts)?))
     }
 }
 

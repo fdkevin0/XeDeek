@@ -24,7 +24,7 @@ use crate::causal_target::{
     fill_custom_spec, requires_full_logits, send_stream_event, CausalTarget, ConstrainedSampler,
     ParityOutput, PrefixRestore, SpecDecodeConfig, StructuredOutputCache, MAX_VERIFY_M,
 };
-use crate::dflash2::DFlash2Runner;
+use crate::drafters::dflash2::DFlash2Runner;
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::spec_driver::SpecContinuation;
 use crate::EngineError;

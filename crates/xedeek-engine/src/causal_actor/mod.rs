@@ -4,25 +4,123 @@
 pub mod causal_engine;
 pub(crate) mod slot_pool;
 
+use std::path::Path;
 use std::time::Instant;
 
-use crate::policy::{AdaptiveKConfig, AdaptiveKController, ChainLookupIndex, PromptLookupIndex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use xedeek_core::arch::ModelPlan;
 use xedeek_runtime::api::{GenMetrics, GenerateRequest, TokenBatch};
+use xedeek_runtime::sampler::{DraftDist, TokenSampler};
 
 use crate::causal_target::{fill_custom_spec, send_stream_event, CausalTarget, CustomSpecOutput};
 use crate::causal_target::{SpecDecodeConfig, SpeculativeStats, MAX_VERIFY_M};
-use crate::dflash2::DFlash2Runner;
+use crate::drafters::dflash2::{loader::DFLASH2_TOPK, DFlash2Runner};
 use crate::lm_head::LM_VERIFY_TOPK;
+use crate::models::gpt_oss::{GptOssLoadOptions, GptOssTarget};
+use crate::models::mla_moe::{MlaLoadOptions, MlaMoeTarget};
+use crate::models::nemochonk::{NemoChonkLoadOptions, NemoChonkTarget};
+use crate::models::paged_causal::{PagedCausalOptions, PagedCausalTarget};
+use crate::policy::{
+    sample_dflash2_stochastic_draft, truncate_draft_by_confidence, AdaptiveKConfig,
+    AdaptiveKController, ChainLookupIndex, DraftStepSampler, PromptLookupIndex,
+};
 use crate::spec_driver::{
-    clamp_spec_max_k, decode_target_only, finish_dflash2_draft, initial_recent, new_sampler,
+    clamp_spec_max_k, copy_recent_window, decode_target_only, initial_recent, new_sampler,
     run_spec_loop, CommitAccounting, DraftRoundCtx, DraftedBurst, RoundPolicy, RoundReport,
     SpecContinuation, SpecIndexes, SpecLoopOutcome, SpecLoopState, SpecSession, VerifyCommit,
 };
 use crate::EngineError;
 
 pub use causal_engine::ManagedCausalEngine;
+
+/// High-level Safe Rust runner for `openai/gpt-oss-20b` (`MXFP4_G32`).
+pub type GptOssRunner = ManagedCausalEngine<GptOssTarget>;
+/// High-level Safe Rust runner for Unified MLA Sparse MoE models (`GLM-4.7-Flash`, `DeepSeek-V3`).
+pub type MlaMoeRunner = ManagedCausalEngine<MlaMoeTarget>;
+/// High-level Safe Rust runner for Mistral 5 (`NemoChonk`).
+pub type NemoChonkRunner = ManagedCausalEngine<NemoChonkTarget>;
+/// High-level Safe Rust runner for Tier-1 paged-KV causal models (`Qwen3Dense`, `Qwen38Dense`, `HybridMoe`).
+pub type PagedCausalRunner = ManagedCausalEngine<PagedCausalTarget>;
+
+impl GptOssRunner {
+    /// Loads a `GptOssMoe` HuggingFace Safetensors directory 100% into VRAM.
+    pub fn load(hf_dir: impl AsRef<Path>, opts: &GptOssLoadOptions) -> Result<Self, EngineError> {
+        Ok(Self::new(GptOssTarget::load(hf_dir.as_ref(), opts)?))
+    }
+}
+
+impl MlaMoeRunner {
+    /// Loads a `ModelFamily::MlaMoe` HuggingFace Safetensors directory.
+    pub fn load(hf_dir: impl AsRef<Path>, opts: &MlaLoadOptions) -> Result<Self, EngineError> {
+        Ok(Self::new(MlaMoeTarget::load(hf_dir.as_ref(), opts)?))
+    }
+}
+
+impl NemoChonkRunner {
+    /// Loads a Mistral 5 (`NemoChonk`) HuggingFace Safetensors directory into hybrid VRAM + host RAM.
+    pub fn load(
+        hf_dir: impl AsRef<Path>,
+        opts: &NemoChonkLoadOptions,
+    ) -> Result<Self, EngineError> {
+        Ok(Self::new(NemoChonkTarget::load(hf_dir.as_ref(), opts)?))
+    }
+}
+
+impl PagedCausalRunner {
+    /// Loads a Tier-1 paged-KV checkpoint (`Safetensors` or `GGUF`) without speculative decoding.
+    pub fn load(
+        model_path: impl AsRef<Path>,
+        opts: &PagedCausalOptions,
+    ) -> Result<Self, EngineError> {
+        Ok(Self::new(PagedCausalTarget::load(
+            model_path.as_ref(),
+            opts,
+        )?))
+    }
+
+    /// Loads any Tier-1 [`ModelPlan`] (GQA-128, GDN + GQA-256, DenseMlp, or SparseMoE).
+    pub fn load_from_plan(
+        model_path: impl AsRef<Path>,
+        plan: &ModelPlan,
+        fingerprint: Option<&str>,
+        opts: &PagedCausalOptions,
+    ) -> Result<Self, EngineError> {
+        Ok(Self::new(PagedCausalTarget::load_from_plan(
+            model_path.as_ref(),
+            plan,
+            fingerprint,
+            opts,
+        )?))
+    }
+
+    /// Loads a Tier-1 target paired with a `DFlash2` block-diffusion drafter.
+    pub fn load_with_dflash2(
+        model_path: impl AsRef<Path>,
+        draft_path: impl AsRef<Path>,
+        opts: &PagedCausalOptions,
+        spec_cfg: SpecDecodeConfig,
+    ) -> Result<Self, EngineError> {
+        let (target, dflash2) =
+            PagedCausalTarget::load_with_dflash2(model_path.as_ref(), draft_path.as_ref(), opts)?;
+        Self::with_dflash2(target, dflash2, spec_cfg)
+    }
+
+    /// Loads a Tier-1 target paired with a 1-layer linear-chain `EAGLE-3` drafter.
+    pub fn load_with_eagle3(
+        model_path: impl AsRef<Path>,
+        draft_path: impl AsRef<Path>,
+        opts: &PagedCausalOptions,
+        spec_cfg: SpecDecodeConfig,
+    ) -> Result<Self, EngineError> {
+        Ok(Self::new(PagedCausalTarget::load_with_eagle3(
+            model_path.as_ref(),
+            draft_path.as_ref(),
+            opts,
+            spec_cfg,
+        )?))
+    }
+}
 
 pub(crate) struct DFlashSpecState {
     dflash2: DFlash2Runner,
@@ -450,6 +548,72 @@ fn finalize_dflash2_spec_run(
         },
     );
     None
+}
+
+struct SamplerBridge<'a>(&'a mut TokenSampler);
+impl DraftStepSampler for SamplerBridge<'_> {
+    fn build_draft_dist_from_topk(
+        &mut self,
+        topk_vals: &[f32],
+        topk_ids: &[i32],
+        recent_tokens: &[i32],
+    ) -> DraftDist {
+        self.0
+            .build_draft_dist_from_topk(topk_vals, topk_ids, recent_tokens)
+    }
+    fn sample_from_draft_dist(&mut self, dist: &DraftDist) -> i32 {
+        self.0.sample_from_draft_dist(dist)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "per-round scratch buffers are owned by the runner loops"
+)]
+fn finish_dflash2_draft(
+    dflash2: &mut DFlash2Runner,
+    idx: &mut SpecIndexes<'_>,
+    sampler: Option<&mut TokenSampler>,
+    cur_tok: i32,
+    mut k: usize,
+    max_rem: usize,
+    cutoff: f32,
+    penalty_window: usize,
+    recent: &[i32],
+    draft_recent: &mut Vec<i32>,
+    step_probs: &[f32],
+    batch: &mut [i32; 8],
+    ddists: &mut [DraftDist; 8],
+) -> usize {
+    let greedy = sampler.is_none();
+    let min_keep = k.min(2);
+    match sampler {
+        None if cutoff > 0.0 => {
+            k = truncate_draft_by_confidence(&step_probs[..k], cutoff, min_keep);
+        }
+        None => {}
+        Some(smp) => {
+            copy_recent_window(draft_recent, recent, penalty_window);
+            let (u_vals, u_ids, gates, selector) = dflash2.draft_outputs_and_selector_mut();
+            k = sample_dflash2_stochastic_draft(
+                &mut SamplerBridge(smp),
+                selector,
+                cur_tok,
+                u_vals,
+                u_ids,
+                Some(gates),
+                k,
+                DFLASH2_TOPK,
+                cutoff,
+                draft_recent,
+                penalty_window > 0,
+                &mut batch[1..],
+                ddists,
+                min_keep,
+            );
+        }
+    }
+    idx.extend_chain(k, max_rem, batch, ddists, greedy)
 }
 
 fn append_dflash_aux<T: CausalTarget>(

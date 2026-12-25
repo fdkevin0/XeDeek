@@ -6,9 +6,10 @@ use std::time::Instant;
 
 use common::{assert_zero_gtt_spill, require_hf_pair, run_generate_greedy, tok_s};
 use xedeek_core::model_registry::WeightPrecision;
-use xedeek_engine::paged_causal::{PagedCausalOptions, PagedCausalRunner};
+use xedeek_engine::paged_causal::PagedCausalOptions;
 use xedeek_engine::policy::AdaptiveKMode;
 use xedeek_engine::spec_decode::SpecDecodeConfig;
+use xedeek_engine::PagedCausalRunner;
 use xedeek_runtime::api::InferenceEngine;
 
 const EOS_ID: i32 = 151_645;

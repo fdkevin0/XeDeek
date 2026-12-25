@@ -21,8 +21,6 @@ use xedeek_l0::{
 use crate::arena_upload::{define_arena_workspace, ArenaPlanner};
 use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant};
-use crate::flash_next::prep::budget::compute_auto_vram_cap_bytes;
-use crate::flash_next::verify::mtp_k::MtpAdaptiveKController;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::lm_head::LmHeadDevice;
 use crate::moe::{
@@ -32,7 +30,8 @@ use crate::moe::{
 use crate::policy::hot_order::{
     hot_order_cache_path, seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
 };
-use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
+use crate::policy::{compute_auto_vram_cap_bytes, ExpertResidencyConfig, ExpertResidencyTracker};
+use crate::spec_driver::MtpAdaptiveKController;
 use crate::EngineError;
 
 use super::state::{

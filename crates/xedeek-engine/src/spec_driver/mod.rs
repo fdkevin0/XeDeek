@@ -2,15 +2,15 @@
 //! EAGLE-3, `NemoChonk`, and `flash_next` MTP runners: prompt-lookup / chain indexes,
 //! drafting helpers, lossless verification, and per-round adaptive-k / cooldown policy.
 
+pub(crate) mod mtp_k;
+pub(crate) use mtp_k::{DraftStepDecision, MtpAdaptiveKController, MtpDraftSession};
+
 use std::time::Instant;
 
 use crate::causal_target::{SpecDecodeConfig, SpeculativeStats, MAX_VERIFY_M};
-use crate::dflash2::loader::DFLASH2_TOPK;
-use crate::dflash2::DFlash2Runner;
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::policy::{
-    dflash2_survival_cutoff, sample_dflash2_stochastic_draft, truncate_draft_by_confidence,
-    AdaptiveKController, ChainLookupIndex, DraftStepSampler, PromptLookupIndex,
+    dflash2_survival_cutoff, AdaptiveKController, ChainLookupIndex, PromptLookupIndex,
     CHAIN_DEFAULT_MIN_MATCH_LEN,
 };
 use crate::EngineError;
@@ -30,22 +30,6 @@ pub(crate) struct SpecContinuation {
     pub(crate) cache_tier: i32,
     pub(crate) cached_tokens: usize,
     pub(crate) restore_ms: f64,
-}
-
-struct SamplerBridge<'a>(&'a mut TokenSampler);
-impl DraftStepSampler for SamplerBridge<'_> {
-    fn build_draft_dist_from_topk(
-        &mut self,
-        topk_vals: &[f32],
-        topk_ids: &[i32],
-        recent_tokens: &[i32],
-    ) -> DraftDist {
-        self.0
-            .build_draft_dist_from_topk(topk_vals, topk_ids, recent_tokens)
-    }
-    fn sample_from_draft_dist(&mut self, dist: &DraftDist) -> i32 {
-        self.0.sample_from_draft_dist(dist)
-    }
 }
 
 /// Clamps maximum speculative burst `k` (`<= 7`) to remaining target and draft context.
@@ -269,58 +253,6 @@ impl<'a> SpecIndexes<'a> {
         }
         k + n
     }
-}
-
-/// Confidence-truncates / stochastically re-samples a DFlash2 block draft already written
-/// to `batch[1..=k]`, then chain-extends it. Returns the final burst length.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "per-round scratch buffers are owned by the runner loops"
-)]
-pub(crate) fn finish_dflash2_draft(
-    dflash2: &mut DFlash2Runner,
-    idx: &mut SpecIndexes<'_>,
-    sampler: Option<&mut TokenSampler>,
-    cur_tok: i32,
-    mut k: usize,
-    max_rem: usize,
-    cutoff: f32,
-    penalty_window: usize,
-    recent: &[i32],
-    draft_recent: &mut Vec<i32>,
-    step_probs: &[f32],
-    batch: &mut [i32; 8],
-    ddists: &mut [DraftDist; 8],
-) -> usize {
-    let greedy = sampler.is_none();
-    let min_keep = k.min(2);
-    match sampler {
-        None if cutoff > 0.0 => {
-            k = truncate_draft_by_confidence(&step_probs[..k], cutoff, min_keep);
-        }
-        None => {}
-        Some(smp) => {
-            copy_recent_window(draft_recent, recent, penalty_window);
-            let (u_vals, u_ids, gates, selector) = dflash2.draft_outputs_and_selector_mut();
-            k = sample_dflash2_stochastic_draft(
-                &mut SamplerBridge(smp),
-                selector,
-                cur_tok,
-                u_vals,
-                u_ids,
-                Some(gates),
-                k,
-                DFLASH2_TOPK,
-                cutoff,
-                draft_recent,
-                penalty_window > 0,
-                &mut batch[1..],
-                ddists,
-                min_keep,
-            );
-        }
-    }
-    idx.extend_chain(k, max_rem, batch, ddists, greedy)
 }
 
 /// Outcome of verifying one drafted burst.

@@ -1,5 +1,5 @@
 //! Gated DeltaNet (`linear_attn`) and gated PRoPE GQA-256 weight loading, forward dispatch,
-//! and single-launch speculative snapshot/replay rollback for [`PagedCausalState`].
+//! and single-launch speculative snapshot/replay rollback for [`PagedCausalTarget`].
 
 use xedeek_core::{AttnGateType, ModelConfig, TensorDType};
 use xedeek_hf::{
@@ -16,11 +16,11 @@ use crate::causal_target::{qkv_scales_equal, DevSlice, MAX_VERIFY_M};
 use crate::linear_dispatch::{
     dispatch_gdn_qkv_z, upload_packed_linear_arena, LinearWeight, WeightQuant,
 };
-use crate::models::loader::QkvWeight;
+use crate::model_loader::QkvWeight;
 use crate::EngineError;
 
 use super::types::{
-    GdnLayerWeights, PagedCausalState, PagedDispatchCtx, PagedExecMode, PagedTokenMixer,
+    GdnLayerWeights, PagedCausalTarget, PagedDispatchCtx, PagedExecMode, PagedTokenMixer,
 };
 
 /// Two-pass weight reserve/upload for a Gated DeltaNet (`linear_attn`) layer.
@@ -662,7 +662,7 @@ fn run_gqa256_step<S: ComputeSink + ?Sized>(
     Ok(())
 }
 
-impl PagedCausalState {
+impl PagedCausalTarget {
     pub(crate) fn snapshot_gdn_slot0(&mut self) -> Result<(), EngineError> {
         let Some(rb) = self.spec_rollback.as_ref() else {
             return Ok(());

@@ -13,21 +13,19 @@ use xedeek_hf::{
 };
 use xedeek_l0::{
     DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, KernelUnit, L0Context, L0Runtime,
-    PinnedHostBuffer,
+    PinnedHostBuffer, DEFAULT_ARENA_ALIGNMENT,
 };
 
 use crate::arena_upload::{run_two_pass, ArenaLayout, ArenaPlanner, WeightPass};
 use crate::causal_target::{upload_buf, DevSlice, ExpertByteLens, ExpertQuant};
-use crate::flash_next::prep::budget::{
-    compute_auto_vram_cap_bytes, PREFILL_CHUNK_M, VRAM_ARENA_ALIGN,
-};
+use crate::kv::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
 use crate::linear_dispatch::{upload_packed_linear_arena, LinearWeight, WeightQuant};
-use crate::models::loader::{load_embed_and_lm_head, open_routed_checkpoint};
-use crate::models::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
+use crate::model_loader::{load_embed_and_lm_head, open_routed_checkpoint};
 use crate::moe::{
     alloc_hot_experts, init_default_residency, upload_initial_hot_experts, MoeExecConfig,
-    MoeExecutor, OwnedLayerExperts, SIZEOF_PREFILL_MOE_META,
+    MoeExecutor, OwnedLayerExperts, PREFILL_CHUNK_M, SIZEOF_PREFILL_MOE_META,
 };
+use crate::policy::compute_auto_vram_cap_bytes;
 use crate::EngineError;
 
 use super::{
@@ -37,7 +35,7 @@ use super::{
 };
 
 const fn align_up(v: usize) -> usize {
-    (v + VRAM_ARENA_ALIGN - 1) & !(VRAM_ARENA_ALIGN - 1)
+    v.next_multiple_of(DEFAULT_ARENA_ALIGNMENT)
 }
 
 fn linear_sizes(dt: TensorDType, rows: usize, cols: usize) -> (usize, usize) {
@@ -254,8 +252,8 @@ fn load_mla_qa_kva_pass(
     let (kva_wb, kva_sb) = linear_sizes(kva_dt, kva_rows, h);
     let can_fuse = qa_dt != TensorDType::Q8_0
         && kva_dt != TensorDType::Q8_0
-        && (qa_wb % VRAM_ARENA_ALIGN) == 0
-        && (qa_sb % VRAM_ARENA_ALIGN) == 0;
+        && (qa_wb % DEFAULT_ARENA_ALIGNMENT) == 0
+        && (qa_sb % DEFAULT_ARENA_ALIGNMENT) == 0;
     let (qa, kva) = if can_fuse {
         let a = [
             p.step_alloc(qa_wb)?,

@@ -1,39 +1,30 @@
 //! VRAM budget estimation and 48-layer non-uniform hot-slot water-fill planner.
 
-use crate::causal_target::{ExpertByteLens, ExpertQuant};
-pub use crate::flash_next::model_config_types::MAX_PCIE_MISSES;
-use crate::flash_next::model_config_types::{ColdExpertBackingOverride, MAX_FLASH_NEXT_BATCH_SIZE};
+use crate::causal_target::{ExpertByteLens, ExpertQuant, MAX_VERIFY_M};
+use crate::flash_next::model_config_types::{
+    ColdExpertBackingOverride, MAX_FLASH_NEXT_BATCH_SIZE, MAX_PCIE_MISSES,
+};
 use crate::flash_next::prep::ple_table::{PLE_CACHE_SETS, PLE_CACHE_WAYS};
 use crate::flash_next::prep::qsa_cold_pool::{
     DEFAULT_QSA_COLD_WINDOW_PAGES, DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
 };
 use crate::kv::KV_PAGE_TOKENS;
 use crate::linear_dispatch::WeightQuant;
-pub use crate::moe::PREFILL_CHUNK_M;
 use crate::moe::{
-    DEV_HOT_META_SIZE_BYTES as SIZEOF_DEVICE_HOT_BATCH_META, SIZEOF_BATCH_ROUTED_PACK,
-    SIZEOF_DISPATCH_PACK, SIZEOF_MOE_BATCH_META, SIZEOF_PREFILL_MOE_META,
+    DEV_HOT_META_SIZE_BYTES as SIZEOF_DEVICE_HOT_BATCH_META, PREFILL_CHUNK_M,
+    SIZEOF_BATCH_ROUTED_PACK, SIZEOF_DISPATCH_PACK, SIZEOF_MOE_BATCH_META, SIZEOF_PREFILL_MOE_META,
     SIZEOF_PREFILL_ROUTED_PACK, SIZEOF_ROUTED_PACK,
 };
-use crate::policy::{compute_greedy_waterfill_caps, compute_nonuniform_layer_caps};
+use crate::policy::{compute_greedy_waterfill_caps, compute_nonuniform_layer_caps, VRAM_MIB};
 use crate::EngineError;
 use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
 use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_hf::{HfDirManifest, HfDynamicHcMeta, PleRamQuant};
 
-/// 1 MiB in bytes (`1024 * 1024`).
-pub const VRAM_MIB: usize = 1024 * 1024;
-/// Default headroom subtracted from probed free VRAM (`900 MiB`).
-pub const DEFAULT_VRAM_HEADROOM_BYTES: usize = 900 * VRAM_MIB;
-/// Hard safety reserve below total VRAM for uncalibrated auto-probing (`768 MiB`).
-pub const MIN_VRAM_DRIVER_RESERVE_BYTES: usize = 768 * VRAM_MIB;
-/// Relaxed hard safety reserve when using a calibrated/explicit cap (`384 MiB`).
-pub const CALIBRATED_MIN_VRAM_RESERVE_BYTES: usize = 384 * VRAM_MIB;
 /// Device VRAM arena sub-allocation alignment (`256 B`).
 pub const VRAM_ARENA_ALIGN: usize = 256;
 /// Maximum KV tokens retained in VRAM when `host_sparse_kv` is enabled (`16,384`).
 pub const HOST_SPARSE_KV_VRAM_CAP_TOKENS: usize = 16_384;
-pub use crate::causal_target::MAX_VERIFY_M;
 
 pub(crate) const MAX_FUSED_VERIFY_M: usize = 4;
 
@@ -119,28 +110,6 @@ const fn nz_or(v: u32, default: usize) -> usize {
     } else {
         default
     }
-}
-
-/// Computes the effective VRAM cap for hot-expert auto-sizing from probed free/total VRAM.
-#[must_use]
-pub fn compute_auto_vram_cap_bytes(
-    free_vram_bytes: usize,
-    global_mem_bytes: usize,
-    headroom_bytes: usize,
-    explicit_vram_cap_bytes: usize,
-    extra_reserve_bytes: usize,
-) -> usize {
-    let mut cap = explicit_vram_cap_bytes;
-    if cap == 0 {
-        cap = free_vram_bytes.saturating_sub(headroom_bytes);
-        if global_mem_bytes > 0 {
-            cap = cap.min(global_mem_bytes.saturating_sub(MIN_VRAM_DRIVER_RESERVE_BYTES));
-        }
-    } else if global_mem_bytes > 0 {
-        // Explicit/calibrated caps already include their safety margin; clamp only at `global_mem_bytes`.
-        cap = cap.min(global_mem_bytes);
-    }
-    cap.saturating_sub(extra_reserve_bytes)
 }
 
 /// Input parameters for [`estimate_vram_budget`].
@@ -794,6 +763,7 @@ pub(crate) fn compute_direct_ple_cache_sets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::{compute_auto_vram_cap_bytes, DEFAULT_VRAM_HEADROOM_BYTES};
 
     const GIB: u64 = 1024 * 1024 * 1024;
 

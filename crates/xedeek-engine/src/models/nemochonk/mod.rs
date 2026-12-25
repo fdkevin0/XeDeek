@@ -14,13 +14,10 @@ mod loader;
 mod spec;
 mod state;
 
-use std::path::Path;
-
 use xedeek_core::ModelConfig;
 use xedeek_runtime::api::GenerateRequest;
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
-use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, CustomSpecOutput, PrefixRestore};
 use crate::EngineError;
 
@@ -131,19 +128,5 @@ impl Drop for NemoChonkTarget {
     fn drop(&mut self) {
         let _ = self.flush_and_save_hot_order();
         let _ = self.runtime.enter_idle();
-    }
-}
-
-/// High-level Safe Rust runner for Mistral 5 (`NemoChonk`).
-pub type NemoChonkRunner = ManagedCausalEngine<NemoChonkTarget>;
-
-impl NemoChonkRunner {
-    /// Loads a Mistral 5 (`NemoChonk`) HuggingFace Safetensors directory into hybrid VRAM + host RAM.
-    pub fn load(
-        hf_dir: impl AsRef<Path>,
-        opts: &NemoChonkLoadOptions,
-    ) -> Result<Self, EngineError> {
-        let target = NemoChonkTarget::load(hf_dir.as_ref(), opts)?;
-        Ok(Self::new(target))
     }
 }

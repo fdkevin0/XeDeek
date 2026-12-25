@@ -687,7 +687,7 @@ mod tests {
     #[ignore = "requires an Intel GPU and the XeDeek kernel pack"]
     fn q8_kv_page_table_and_key_scale_live() -> Result<(), Box<dyn std::error::Error>> {
         use crate::causal_target::upload_buf;
-        use crate::models::loader::upload_rope_tables_buf;
+        use crate::model_loader::upload_rope_tables_buf;
         use half::f16;
         use xedeek_l0::KernelCatalog;
 

@@ -15,8 +15,8 @@ use crate::arena_upload::{ArenaLayout, ArenaPlanner};
 use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M};
 use crate::kv::paged::{KvPageLayout, PagedKvLayer, PagedKvView};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
+use crate::model_loader::{DenseMlpWeights, QkvWeight};
 use crate::models::causal::open_offline_catalog_and_sink;
-use crate::models::loader::{DenseMlpWeights, QkvWeight};
 use crate::moe::{
     dispatch_resident_moe_step, HotExpertBiases, HotExpertSlices, MoeExecConfig, MoeExecMode,
     MoeMetaTarget, MoePass, ResidentMoeBufs, RoutedStep, DEV_HOT_META_SIZE_BYTES,

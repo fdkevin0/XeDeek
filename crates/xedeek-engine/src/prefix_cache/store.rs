@@ -8,10 +8,10 @@ use xedeek_l0::PinnedHostBuffer;
 use crate::flash_next::model_types::{align64, LoadedModel, WeightQuant};
 use crate::flash_next::prep::budget::PrefillPlan;
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
+use crate::kv::nvme_cache::NvmeStateCache;
 use crate::kv::paged::kv_page_byte_strides;
 pub use crate::kv::{build_checkpoints, MIN_EXACT_PREFIX_LEN};
 use crate::kv::{DiskCheckpointMeta, NvmePrefixStore};
-use crate::models::nvme_cache::NvmeStateCache;
 
 /// Number of top routed experts captured per layer in a snapshot's TinyLFU sketch.
 pub(crate) const SKETCH_TOP_K: usize = 16;

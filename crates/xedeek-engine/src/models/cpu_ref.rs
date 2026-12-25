@@ -21,9 +21,9 @@ use crate::causal_target::{
     argmax_tie_smallest, CausalTarget, CustomSpecOutput, PrefixRestore, SpeculativeStats,
     MAX_VERIFY_M,
 };
+use crate::kv::nvme_cache::NvmeStateCache;
 use crate::kv::{build_checkpoints, KV_PAGE_TOKENS};
 use crate::lm_head::LM_VERIFY_TOPK;
-use crate::models::nvme_cache::NvmeStateCache;
 use crate::policy::PromptLookupIndex;
 use crate::spec_driver::{
     initial_recent, ms_since, new_sampler, record_draft_round_stats, verify_round, SpecIndexes,

@@ -1,4 +1,4 @@
-//! Unified 2-pass [`ModelPlan`]-driven loader for [`PagedCausalState`] covering dense GQA-128
+//! Unified 2-pass [`ModelPlan`]-driven loader for [`PagedCausalTarget`] covering dense GQA-128
 //! (`Qwen3`/`Llama`/`Mistral`), hybrid GDN + GQA-256 (`Qwen3.8`), and HybridMoE.
 
 use std::path::{Path, PathBuf};
@@ -14,18 +14,21 @@ use xedeek_l0::{
 };
 
 use crate::arena_upload::{run_two_pass, WeightPass};
-use crate::causal_target::{AuxCaptureBuf, DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M};
-use crate::flash_next::prep::budget::PREFILL_CHUNK_M;
+use crate::causal_target::{
+    AuxCaptureBuf, DevSlice, ExpertByteLens, ExpertQuant, SpecDecodeConfig, MAX_VERIFY_M,
+};
+use crate::drafters::dflash2::DFlash2Runner;
+use crate::drafters::eagle3::Eagle3Drafter;
+use crate::kv::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
 use crate::kv::paged::{PagedKvConfig, PagedKvDevice};
 use crate::kv::KV_PAGE_TOKENS;
 use crate::linear_dispatch::WeightQuant;
-use crate::models::loader::{
+use crate::model_loader::{
     dense_weight_label, embed_and_lm_keys, load_embed_and_lm_head, DenseMlpWeights, QkvWeight,
 };
-use crate::models::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
 use crate::moe::{
     alloc_hot_experts, populate_slot_table, upload_initial_hot_experts, MoeExecConfig, MoeExecMode,
-    MoeExecutor, OwnedLayerExperts,
+    MoeExecutor, OwnedLayerExperts, PREFILL_CHUNK_M,
 };
 use crate::policy::hot_order::{
     hot_order_cache_path, seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
@@ -36,7 +39,7 @@ use crate::EngineError;
 use super::gdn::{load_gdn_mixer_pass, load_gqa256_mixer_pass};
 use super::moe_budget::{projection_bytes, resolve_vram_budget};
 use super::types::{
-    gdn_slot_state_bytes, plan_to_paged_config, PagedCausalOptions, PagedCausalState,
+    gdn_slot_state_bytes, plan_to_paged_config, PagedCausalOptions, PagedCausalTarget,
     PagedCausalWorkspace, PagedChannelMixer, PagedLayerWeights, PagedPlanMeta, PagedTokenMixer,
     PagedWsFlags, MAX_GDN_BATCH_SIZE, MAX_PAGED_CAUSAL_BATCH_SIZE,
 };
@@ -81,7 +84,7 @@ struct UploadedWeights {
     need_f16_dense: bool,
 }
 
-impl PagedCausalState {
+impl PagedCausalTarget {
     /// Inspects a Safetensors or GGUF checkpoint, lowers it to a [`ModelPlan`], and loads it.
     pub(crate) fn load(model_path: &Path, opts: &PagedCausalOptions) -> Result<Self, EngineError> {
         validate_options(opts)?;
@@ -369,6 +372,8 @@ impl PagedCausalState {
             lm_head,
             kv,
             nvme_cache,
+            eagle3: None,
+            eagle3_nvme: None,
             nvme_stage,
             last_slot_argmax: vec![None; max_slots],
             d_gdn_conv_states,
@@ -390,19 +395,58 @@ impl PagedCausalState {
         })
     }
 
-    pub(crate) fn load_dflash2(
-        &mut self,
-        draft_dir: &Path,
-        hf_dir: &Path,
-    ) -> Result<crate::dflash2::DFlash2Runner, EngineError> {
-        crate::models::causal::load_dflash2_for_target(
-            &mut self.runtime,
-            &self.lm_head,
-            &self.cfg,
-            draft_dir,
-            hf_dir,
-            self.max_ctx,
-        )
+    pub(crate) fn load_with_dflash2(
+        model_path: &Path,
+        draft_path: &Path,
+        opts: &PagedCausalOptions,
+    ) -> Result<(Self, DFlash2Runner), EngineError> {
+        xedeek_hf::precision::require_w4_draft(opts.weight_precision)?;
+        let mut target = Self::load(model_path, opts)?;
+        let dflash2 = crate::models::causal::load_dflash2_for_target(
+            &mut target.runtime,
+            &target.lm_head,
+            &target.cfg,
+            draft_path,
+            model_path,
+            target.max_ctx,
+        )?;
+        Ok((target, dflash2))
+    }
+
+    pub(crate) fn load_with_eagle3(
+        model_path: &Path,
+        draft_path: &Path,
+        opts: &PagedCausalOptions,
+        spec_cfg: SpecDecodeConfig,
+    ) -> Result<Self, EngineError> {
+        if !(1..=7).contains(&spec_cfg.draft_k) {
+            return Err(EngineError::InvalidInput(format!(
+                "EAGLE-3 draft_k must be in 1..=7 (got {})",
+                spec_cfg.draft_k
+            )));
+        }
+        xedeek_hf::precision::require_w4_draft(opts.weight_precision)?;
+        let mut target = Self::load(model_path, opts)?;
+        let ctx = target.runtime.context().clone();
+        let list = target.runtime.compute()?;
+        let eagle = Eagle3Drafter::load(
+            &ctx,
+            list,
+            draft_path,
+            &target.cfg,
+            target.max_ctx,
+            opts.kv_quant,
+        )?;
+        let fp = format!(
+            "qwen3-eagle3|target={}|draft={}|kv={:?}|ctx={}",
+            target.hf_fingerprint,
+            eagle.fingerprint(),
+            opts.kv_quant,
+            eagle.max_ctx
+        );
+        target.eagle3_nvme = Some(target.nvme_cache.with_fingerprint(fp));
+        target.eagle3 = Some(Box::new((eagle, spec_cfg)));
+        Ok(target)
     }
 }
 
