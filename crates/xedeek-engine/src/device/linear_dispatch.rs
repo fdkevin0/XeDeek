@@ -781,7 +781,7 @@ pub(crate) fn dispatch_shared_gu_silu<S: ComputeSink + ?Sized>(
             let (n, k) = (inter as usize, hidden as usize);
             xedeek_l0::W4a16Kernels::new(catalog).q8_g128_gate_up_silu_f16(
                 sink,
-                &xedeek_l0::Q8GateUpSiluArgs {
+                &xedeek_l0::Q8GateUpSiluParams {
                     x,
                     gate_qw: w,
                     gate_sc: s,
@@ -791,6 +791,7 @@ pub(crate) fn dispatch_shared_gu_silu<S: ComputeSink + ?Sized>(
                     m,
                     inter_features: inter,
                     in_features: hidden,
+                    ..Default::default()
                 },
                 None,
                 &[],

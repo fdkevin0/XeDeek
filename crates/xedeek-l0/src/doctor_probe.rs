@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::attn_ops::{AttnGateType, AttnKernels, GqaDecode256Args, PagedKvBufs};
+use crate::attn_ops::{AttnGateType, AttnKernels};
 use crate::catalog::{ComputeSink, KernelCatalog};
 use crate::cmdlist::{measure_d2d_copy_bandwidth_gb_s, ImmediateList, L0Runtime};
 use crate::context::L0Context;
@@ -24,7 +24,8 @@ use crate::memory::DeviceBuffer;
 use crate::misc_ops::MiscKernels;
 use crate::moe_ops::MoeKernels;
 use crate::pack::pod_abi::{
-    Dhc4NormDownSiluParams, GdnRecurrentBatchedParams, MoeM1DownAccumParams, MoeM1GateUpParams,
+    Dhc4NormDownSiluParams, GdnRecurrentBatchedParams, Gqa256Params, MoeM1DownAccumParams,
+    MoeM1GateUpParams,
 };
 use crate::unit::resolve_kernels_path_for_arch;
 use crate::w4a16_ops::{TypedResidual, TypedW4a16LinearArgs, W4a16Kernels, W4a16LinearSplitArgs};
@@ -599,24 +600,22 @@ impl ProbeRunner<'_> {
             let b = pool.slot_addr(slot);
             attn.gqa_decode_256_split(
                 l,
-                &GqaDecode256Args {
+                &Gqa256Params {
                     q_rot: q_rot.device_addr(),
-                    attn_gate: Some(gate.device_addr()),
-                    kv: PagedKvBufs {
-                        k_pages: b + off_kp,
-                        k_scales: b + off_ks,
-                        v_pages: b + off_vp,
-                        v_scales: b + off_vs,
-                        page_table: pt.device_addr(),
-                    },
-                    attn_out: out.device_addr(),
+                    attn_gate: gate.device_addr(),
+                    k_pages: b + off_kp,
+                    k_scales: b + off_ks,
+                    v_pages: b + off_vp,
+                    v_scales: b + off_vs,
+                    page_table: pt.device_addr(),
+                    out: out.device_addr(),
                     m: 1,
                     pos_start_imm: pos,
-                    pos_start_dev: None,
                     n_heads,
                     n_kv_heads: n_kv,
-                    gate_type: AttnGateType::Sigmoid,
+                    ..Default::default()
                 },
+                AttnGateType::Sigmoid,
                 scratch.device_addr(),
                 ev1,
                 ev2,
@@ -1099,33 +1098,31 @@ pub fn verify_qsa_gqa_decode_256_split(
     let split_scratch = upload_slice(rt, &vec![f32::NAN; scratch_elems])?;
 
     let attn = AttnKernels::new(cat);
-    let base = GqaDecode256Args {
+    let base = Gqa256Params {
         q_rot: q_dev.device_addr(),
-        attn_gate: Some(gate_dev.device_addr()),
-        kv: PagedKvBufs {
-            k_pages: kp_dev.device_addr(),
-            k_scales: ks_dev.device_addr(),
-            v_pages: vp_dev.device_addr(),
-            v_scales: vs_dev.device_addr(),
-            page_table: pt_dev.device_addr(),
-        },
-        attn_out: ref_out.device_addr(),
+        attn_gate: gate_dev.device_addr(),
+        k_pages: kp_dev.device_addr(),
+        k_scales: ks_dev.device_addr(),
+        v_pages: vp_dev.device_addr(),
+        v_scales: vs_dev.device_addr(),
+        page_table: pt_dev.device_addr(),
+        out: ref_out.device_addr(),
         m: 1,
         pos_start_imm: pos,
-        pos_start_dev: None,
         n_heads,
         n_kv_heads: n_kv,
-        gate_type: AttnGateType::Sigmoid,
+        ..Default::default()
     };
     {
         let list = rt.compute()?;
-        attn.gqa_decode_256(list, &base, None, &[])?;
+        attn.gqa_decode_256(list, &base, AttnGateType::Sigmoid, None, &[])?;
         attn.gqa_decode_256_split(
             list,
-            &GqaDecode256Args {
-                attn_out: fast_out.device_addr(),
+            &Gqa256Params {
+                out: fast_out.device_addr(),
                 ..base
             },
+            AttnGateType::Sigmoid,
             split_scratch.device_addr(),
             None,
             None,

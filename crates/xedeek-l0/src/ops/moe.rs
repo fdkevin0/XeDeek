@@ -11,8 +11,8 @@ use crate::ops_common::{
 use crate::pack::pod_abi::{
     MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams, MoeGroupedDownStage1Params,
     MoeGroupedGateUpParams, MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512PrefillParams,
-    MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, MoeW4a16DownAccumHcInjectParams,
-    MoeW4a16DownMbHcInjectParams,
+    MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams,
+    MoeW4a16DownAccumHcInjectParams, MoeW4a16DownMbHcInjectParams,
 };
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
@@ -27,15 +27,6 @@ define_args! {
         "Active experts per token (`top_k > 0`)." top_k: i32,
         "Hidden dimension (`% 16 == 0`)." hidden: i32,
         "Optional residual add `[m, hidden]` FP16." residual_add: Option<u64>,
-    }
-
-    /// Optional shared-expert `W4A16_G128` Gate+Up+SiLU arguments for heterogeneous-WG
-    /// fusion with MoE Router Stage 1 (`m in {1..4}`, `hidden % 128 == 0`, `sh_inter % 16 == 0`).
-    pub struct SharedGuFusedArgs {
-        "Device address of interleaved `W4A16_G128` gate+up packed weights." qw: u64,
-        "Device address of interleaved `W4A16_G128` gate+up scales." sc: u64,
-        "Device address of output `[m, sh_inter]` FP16 activation buffer." out_mid: u64,
-        "Shared-expert intermediate dimension (`sh_inter % 16 == 0`)." sh_inter: i32,
     }
 }
 
@@ -894,40 +885,35 @@ impl MoeKernels<'_> {
     }
 
     /// Heterogeneous-WG fused MoE Router Stage-1 GEMV + Shared-Expert `W4A16_G128` Gate+Up+SiLU (`m in {1..4}`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
-    )]
     pub fn moe_router_stage1_with_shared_gu<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        x: u64,
-        router_w: u64,
-        router_bias: Option<u64>,
-        logits_scratch: u64,
-        num_experts: i32,
-        hidden: i32,
-        shared_gu: SharedGuFusedArgs,
+        p: &MoeRouterStage1SharedGuParams,
         m: i32,
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            (1..=512).contains(&num_experts)
-                && hidden > 0
-                && (hidden % 128) == 0
-                && shared_gu.sh_inter > 0
-                && (shared_gu.sh_inter % 16) == 0
+            (1..=512).contains(&p.num_experts)
+                && p.hidden > 0
+                && (p.hidden % 128) == 0
+                && p.sh_inter > 0
+                && (p.sh_inter % 16) == 0
                 && (1..=4).contains(&m),
-            "moe_router_stage1_with_shared_gu invalid params: E={num_experts}, hidden={hidden}, sh_inter={}, m={m}",
-            shared_gu.sh_inter
+            "moe_router_stage1_with_shared_gu invalid params: E={}, hidden={}, sh_inter={}, m={m}",
+            p.num_experts,
+            p.hidden,
+            p.sh_inter
         );
-        let (router_wgs, num_sh_tiles) = (ceil_div(num_experts, 4), shared_gu.sh_inter / 16);
+        let (router_wgs, num_sh_tiles) = (ceil_div(p.num_experts, 4), p.sh_inter / 16);
+        let mut params = *p;
+        params.router_wgs = router_wgs;
+        params.num_c32 = p.hidden / 32;
+        params.num_k_groups = p.hidden / 128;
+        params.num_sh_tiles = num_sh_tiles;
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeRouterStage1WithSharedGu { m_idx: (m - 1) as usize },
             1d(16, router_wgs + num_sh_tiles),
-            [i32: router_wgs, i32: hidden / 32, i32: num_experts, i32: hidden, ptr: router_w, ptr: x,
-             ptr: logits_scratch, opt: router_bias, i32: hidden / 128, i32: num_sh_tiles,
-             ptr: shared_gu.qw, ptr: shared_gu.sc, ptr: shared_gu.out_mid,
-             if m >= 2 => { i32: shared_gu.sh_inter }]
+            [pod: &params.to_le_bytes()]
         )
     }
 
@@ -944,36 +930,32 @@ impl MoeKernels<'_> {
         logits_scratch: u64,
         num_experts: i32,
         hidden: i32,
-        shared_gu: Option<SharedGuFusedArgs>,
+        shared_gu: Option<&MoeRouterStage1SharedGuParams>,
         m: i32,
     ) -> L0Result<()> {
         let num_c32 = hidden / 32;
-        if m == 1 {
-            if let Some(sh) = shared_gu
-                .filter(|sh| (hidden % 128) == 0 && sh.sh_inter > 0 && (sh.sh_inter % 16) == 0)
-            {
+        if let Some(sh) = shared_gu {
+            let mut params = *sh;
+            params.x = x;
+            params.router_w = router_w;
+            params.router_bias = router_bias.unwrap_or(0);
+            params.logits_scratch = logits_scratch;
+            params.num_experts = num_experts;
+            params.hidden = hidden;
+            if m == 1 && (hidden % 128) == 0 && sh.sh_inter > 0 && (sh.sh_inter % 16) == 0 {
                 let (router_wgs, num_sh_tiles) = (ceil_div(num_experts, 8), sh.sh_inter / 16);
+                params.router_wgs = router_wgs;
+                params.num_c32 = num_c32;
+                params.num_k_groups = hidden / 128;
+                params.num_sh_tiles = num_sh_tiles;
+                params.pad = 0;
                 return dispatch_kernel!(
                     self.0, sink, hot: HotKernel::MoeRouterStage1SharedGuGateM1,
                     1d(16, router_wgs + num_sh_tiles),
-                    [i32: router_wgs, i32: num_c32, i32: num_experts, ptr: router_w, i32: hidden,
-                     ptr: x, ptr: logits_scratch, opt: router_bias, i32: hidden / 128, i32: num_sh_tiles,
-                     ptr: sh.qw, ptr: sh.sc, ptr: sh.out_mid]
+                    [pod: &params.to_le_bytes()]
                 );
             }
-        }
-        if let Some(sh) = shared_gu {
-            return self.moe_router_stage1_with_shared_gu(
-                sink,
-                x,
-                router_w,
-                router_bias,
-                logits_scratch,
-                num_experts,
-                hidden,
-                sh,
-                m,
-            );
+            return self.moe_router_stage1_with_shared_gu(sink, &params, m);
         }
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeRouter512TopkStage1 { m_idx: (m - 1) as usize },
@@ -991,7 +973,7 @@ impl MoeKernels<'_> {
         router_bias: Option<u64>,
         p: &MoeRouter512Stage2Params,
         m: i32,
-        shared_gu: Option<SharedGuFusedArgs>,
+        shared_gu: Option<&MoeRouterStage1SharedGuParams>,
     ) -> L0Result<()> {
         check_router_512_dims(
             "moe_router_512_topk",
@@ -1045,7 +1027,7 @@ impl MoeKernels<'_> {
         router_bias: Option<u64>,
         p: &MoeRouter512Stage2MetaParams,
         m: i32,
-        shared_gu: Option<SharedGuFusedArgs>,
+        shared_gu: Option<&MoeRouterStage1SharedGuParams>,
     ) -> L0Result<()> {
         ensure_l0_arg!(
             m >= 2,

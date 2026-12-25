@@ -639,41 +639,25 @@ fn run_gqa256_step<S: ComputeSink + ?Sized>(
         None,
         &[],
     )?;
+    let params = xedeek_l0::Gqa256Params {
+        q_rot,
+        attn_gate: gate.unwrap_or(0),
+        k_pages: kv.k_pages,
+        k_scales: kv.k_scales,
+        v_pages: kv.v_pages,
+        v_scales: kv.v_scales,
+        page_table: kv.page_table,
+        out,
+        m: cnt,
+        pos_start_imm: pos,
+        n_heads,
+        n_kv_heads: n_kv,
+        ..Default::default()
+    };
     if cnt > 8 {
-        attn.gqa_prefill_256(
-            sink,
-            q_rot,
-            gate,
-            kv.k_pages,
-            kv.k_scales,
-            kv.v_pages,
-            kv.v_scales,
-            kv.page_table,
-            out,
-            cnt,
-            pos,
-            n_heads,
-            n_kv,
-            gate_type,
-        )?;
+        attn.gqa_prefill_256(sink, &params, gate_type)?;
     } else {
-        attn.gqa_decode_256(
-            sink,
-            &xedeek_l0::GqaDecode256Args {
-                q_rot,
-                attn_gate: gate,
-                kv,
-                attn_out: out,
-                m: cnt,
-                pos_start_imm: pos,
-                pos_start_dev: None,
-                n_heads,
-                n_kv_heads: n_kv,
-                gate_type,
-            },
-            None,
-            &[],
-        )?;
+        attn.gqa_decode_256(sink, &params, gate_type, None, &[])?;
     }
     Ok(())
 }

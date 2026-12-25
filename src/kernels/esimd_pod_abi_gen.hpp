@@ -2060,4 +2060,612 @@ static_assert(offsetof(Dflash2FusedRmsnormConvPrepParams, write_norm) == 84);
 static_assert(offsetof(Dflash2FusedRmsnormConvPrepParams, inv_hidden) == 88);
 static_assert(offsetof(Dflash2FusedRmsnormConvPrepParams, eps) == 92);
 
+// 104-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill.
+struct Gqa256Params {
+  const void* q_rot = nullptr;
+  const void* attn_gate = nullptr;
+  const int8_t* k_pages = nullptr;
+  const void* k_scales = nullptr;
+  const int8_t* v_pages = nullptr;
+  const void* v_scales = nullptr;
+  const int32_t* page_table = nullptr;
+  const int32_t* pos_start_dev = nullptr;
+  void* out = nullptr;
+  int32_t m = 0;
+  int32_t pos_start_imm = 0;
+  int32_t n_heads = 0;
+  int32_t n_kv_heads = 0;
+  int32_t gqa_ratio = 0;
+  int32_t q_dim = 0;
+  int32_t q_wg_tiles = 0;
+  uint32_t pad = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<Gqa256Params>);
+static_assert(sizeof(Gqa256Params) == 104);
+static_assert(alignof(Gqa256Params) == 8);
+static_assert(offsetof(Gqa256Params, q_rot) == 0);
+static_assert(offsetof(Gqa256Params, attn_gate) == 8);
+static_assert(offsetof(Gqa256Params, k_pages) == 16);
+static_assert(offsetof(Gqa256Params, k_scales) == 24);
+static_assert(offsetof(Gqa256Params, v_pages) == 32);
+static_assert(offsetof(Gqa256Params, v_scales) == 40);
+static_assert(offsetof(Gqa256Params, page_table) == 48);
+static_assert(offsetof(Gqa256Params, pos_start_dev) == 56);
+static_assert(offsetof(Gqa256Params, out) == 64);
+static_assert(offsetof(Gqa256Params, m) == 72);
+static_assert(offsetof(Gqa256Params, pos_start_imm) == 76);
+static_assert(offsetof(Gqa256Params, n_heads) == 80);
+static_assert(offsetof(Gqa256Params, n_kv_heads) == 84);
+static_assert(offsetof(Gqa256Params, gqa_ratio) == 88);
+static_assert(offsetof(Gqa256Params, q_dim) == 92);
+static_assert(offsetof(Gqa256Params, q_wg_tiles) == 96);
+static_assert(offsetof(Gqa256Params, pad) == 100);
+
+// 88-byte by-value parameter block for head_dim=128 XMX causal GQA prefill (`Q8_0` or `Q4_0`).
+struct GqaXmxPrefill128Params {
+  const void* q_rot = nullptr;
+  const int8_t* k_pages = nullptr;
+  const void* k_scales = nullptr;
+  const int8_t* v_pages = nullptr;
+  const void* v_scales = nullptr;
+  const int32_t* page_table = nullptr;
+  void* attn_out = nullptr;
+  int32_t m = 0;
+  int32_t pos_start = 0;
+  int32_t n_heads = 0;
+  int32_t n_kv_heads = 0;
+  int32_t gqa_ratio = 0;
+  int32_t q_dim = 0;
+  int32_t q_wg_tiles = 0;
+  float inv_sqrt_d = 0.0f;
+};
+
+static_assert(std::is_trivially_copyable_v<GqaXmxPrefill128Params>);
+static_assert(sizeof(GqaXmxPrefill128Params) == 88);
+static_assert(alignof(GqaXmxPrefill128Params) == 8);
+static_assert(offsetof(GqaXmxPrefill128Params, q_rot) == 0);
+static_assert(offsetof(GqaXmxPrefill128Params, k_pages) == 8);
+static_assert(offsetof(GqaXmxPrefill128Params, k_scales) == 16);
+static_assert(offsetof(GqaXmxPrefill128Params, v_pages) == 24);
+static_assert(offsetof(GqaXmxPrefill128Params, v_scales) == 32);
+static_assert(offsetof(GqaXmxPrefill128Params, page_table) == 40);
+static_assert(offsetof(GqaXmxPrefill128Params, attn_out) == 48);
+static_assert(offsetof(GqaXmxPrefill128Params, m) == 56);
+static_assert(offsetof(GqaXmxPrefill128Params, pos_start) == 60);
+static_assert(offsetof(GqaXmxPrefill128Params, n_heads) == 64);
+static_assert(offsetof(GqaXmxPrefill128Params, n_kv_heads) == 68);
+static_assert(offsetof(GqaXmxPrefill128Params, gqa_ratio) == 72);
+static_assert(offsetof(GqaXmxPrefill128Params, q_dim) == 76);
+static_assert(offsetof(GqaXmxPrefill128Params, q_wg_tiles) == 80);
+static_assert(offsetof(GqaXmxPrefill128Params, inv_sqrt_d) == 84);
+
+// 88-byte by-value parameter block shared by single-row and batched QSA indexer Q/K prep kernels.
+struct QsaIndexerPrepQkParams {
+  const void* qk_f16 = nullptr;
+  const float* q_norm = nullptr;
+  const float* k_norm = nullptr;
+  float* q_idx_out = nullptr;
+  float* k_idx_cache = nullptr;
+  float* k_idx_causal_out = nullptr;
+  const int32_t* pos_start_dev = nullptr;
+  int32_t m = 0;
+  int32_t pos_start_imm = 0;
+  int32_t row_stride = 0;
+  int32_t compress = 0;
+  float inv_compress = 0.0f;
+  float inv_hd = 0.0f;
+  float eps = 0.0f;
+  uint32_t pad = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<QsaIndexerPrepQkParams>);
+static_assert(sizeof(QsaIndexerPrepQkParams) == 88);
+static_assert(alignof(QsaIndexerPrepQkParams) == 8);
+static_assert(offsetof(QsaIndexerPrepQkParams, qk_f16) == 0);
+static_assert(offsetof(QsaIndexerPrepQkParams, q_norm) == 8);
+static_assert(offsetof(QsaIndexerPrepQkParams, k_norm) == 16);
+static_assert(offsetof(QsaIndexerPrepQkParams, q_idx_out) == 24);
+static_assert(offsetof(QsaIndexerPrepQkParams, k_idx_cache) == 32);
+static_assert(offsetof(QsaIndexerPrepQkParams, k_idx_causal_out) == 40);
+static_assert(offsetof(QsaIndexerPrepQkParams, pos_start_dev) == 48);
+static_assert(offsetof(QsaIndexerPrepQkParams, m) == 56);
+static_assert(offsetof(QsaIndexerPrepQkParams, pos_start_imm) == 60);
+static_assert(offsetof(QsaIndexerPrepQkParams, row_stride) == 64);
+static_assert(offsetof(QsaIndexerPrepQkParams, compress) == 68);
+static_assert(offsetof(QsaIndexerPrepQkParams, inv_compress) == 72);
+static_assert(offsetof(QsaIndexerPrepQkParams, inv_hd) == 76);
+static_assert(offsetof(QsaIndexerPrepQkParams, eps) == 80);
+static_assert(offsetof(QsaIndexerPrepQkParams, pad) == 84);
+
+// 80-byte by-value parameter block for `launch_dflash2_kv_append`.
+struct Dflash2KvAppendParams {
+  const void* kv_in = nullptr;
+  const float* k_norm = nullptr;
+  const float* rope_lo = nullptr;
+  const float* rope_hi = nullptr;
+  void* k_ctx = nullptr;
+  void* v_ctx = nullptr;
+  int32_t m = 0;
+  int32_t pos_start = 0;
+  int32_t n_kv_heads = 0;
+  int32_t kv_dim = 0;
+  int32_t kv_ring_cap = 0;
+  int32_t ring_mask = 0;
+  float rms_eps = 0.0f;
+  uint32_t pad = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<Dflash2KvAppendParams>);
+static_assert(sizeof(Dflash2KvAppendParams) == 80);
+static_assert(alignof(Dflash2KvAppendParams) == 8);
+static_assert(offsetof(Dflash2KvAppendParams, kv_in) == 0);
+static_assert(offsetof(Dflash2KvAppendParams, k_norm) == 8);
+static_assert(offsetof(Dflash2KvAppendParams, rope_lo) == 16);
+static_assert(offsetof(Dflash2KvAppendParams, rope_hi) == 24);
+static_assert(offsetof(Dflash2KvAppendParams, k_ctx) == 32);
+static_assert(offsetof(Dflash2KvAppendParams, v_ctx) == 40);
+static_assert(offsetof(Dflash2KvAppendParams, m) == 48);
+static_assert(offsetof(Dflash2KvAppendParams, pos_start) == 52);
+static_assert(offsetof(Dflash2KvAppendParams, n_kv_heads) == 56);
+static_assert(offsetof(Dflash2KvAppendParams, kv_dim) == 60);
+static_assert(offsetof(Dflash2KvAppendParams, kv_ring_cap) == 64);
+static_assert(offsetof(Dflash2KvAppendParams, ring_mask) == 68);
+static_assert(offsetof(Dflash2KvAppendParams, rms_eps) == 72);
+static_assert(offsetof(Dflash2KvAppendParams, pad) == 76);
+
+// 80-byte by-value parameter block for `launch_dflash2_fused_conv_finish_rmsnorm_fast`.
+struct Dflash2FusedConvFinishRmsnormParams {
+  const void* x_in = nullptr;
+  const void* base_kernel_finish = nullptr;
+  const void* delta_kernels = nullptr;
+  float* residual_f32 = nullptr;
+  const float* norm_w = nullptr;
+  void* out_norm_f16 = nullptr;
+  int32_t block_size = 0;
+  int32_t hidden = 0;
+  int32_t num_groups = 0;
+  int32_t chunks64 = 0;
+  int32_t norm_row_offset = 0;
+  int32_t norm_rows = 0;
+  float inv_hidden = 0.0f;
+  float eps = 0.0f;
+};
+
+static_assert(std::is_trivially_copyable_v<Dflash2FusedConvFinishRmsnormParams>);
+static_assert(sizeof(Dflash2FusedConvFinishRmsnormParams) == 80);
+static_assert(alignof(Dflash2FusedConvFinishRmsnormParams) == 8);
+static_assert(offsetof(Dflash2FusedConvFinishRmsnormParams, x_in) == 0);
+static_assert(offsetof(Dflash2FusedConvFinishRmsnormParams, base_kernel_finish) == 8);
+static_assert(offsetof(Dflash2FusedConvFinishRmsnormParams, delta_kernels) == 16);
+static_assert(offsetof(Dflash2FusedConvFinishRmsnormParams, residual_f32) == 24);
+static_assert(offsetof(Dflash2FusedConvFinishRmsnormParams, norm_w) == 32);
+static_assert(offsetof(Dflash2FusedConvFinishRmsnormParams, out_norm_f16) == 40);
+static_assert(offsetof(Dflash2FusedConvFinishRmsnormParams, block_size) == 48);
+static_assert(offsetof(Dflash2FusedConvFinishRmsnormParams, hidden) == 52);
+static_assert(offsetof(Dflash2FusedConvFinishRmsnormParams, num_groups) == 56);
+static_assert(offsetof(Dflash2FusedConvFinishRmsnormParams, chunks64) == 60);
+static_assert(offsetof(Dflash2FusedConvFinishRmsnormParams, norm_row_offset) == 64);
+static_assert(offsetof(Dflash2FusedConvFinishRmsnormParams, norm_rows) == 68);
+static_assert(offsetof(Dflash2FusedConvFinishRmsnormParams, inv_hidden) == 72);
+static_assert(offsetof(Dflash2FusedConvFinishRmsnormParams, eps) == 76);
+
+// 88-byte by-value parameter block shared by `launch_mla_router_noaux_tc` and `launch_mla_router_select_m1`.
+struct MlaRouterNoAuxTcParams {
+  const void* x = nullptr;
+  const void* gate_w = nullptr;
+  const float* logits = nullptr;
+  const float* e_bias = nullptr;
+  int32_t* out_ids = nullptr;
+  float* out_wts = nullptr;
+  int32_t* out_keff = nullptr;
+  int32_t m = 0;
+  int32_t hidden = 0;
+  int32_t num_experts = 0;
+  int32_t top_k = 0;
+  int32_t n_group = 0;
+  int32_t topk_group = 0;
+  uint32_t norm_topk_prob = 0;
+  float routed_scaling_factor = 0.0f;
+};
+
+static_assert(std::is_trivially_copyable_v<MlaRouterNoAuxTcParams>);
+static_assert(sizeof(MlaRouterNoAuxTcParams) == 88);
+static_assert(alignof(MlaRouterNoAuxTcParams) == 8);
+static_assert(offsetof(MlaRouterNoAuxTcParams, x) == 0);
+static_assert(offsetof(MlaRouterNoAuxTcParams, gate_w) == 8);
+static_assert(offsetof(MlaRouterNoAuxTcParams, logits) == 16);
+static_assert(offsetof(MlaRouterNoAuxTcParams, e_bias) == 24);
+static_assert(offsetof(MlaRouterNoAuxTcParams, out_ids) == 32);
+static_assert(offsetof(MlaRouterNoAuxTcParams, out_wts) == 40);
+static_assert(offsetof(MlaRouterNoAuxTcParams, out_keff) == 48);
+static_assert(offsetof(MlaRouterNoAuxTcParams, m) == 56);
+static_assert(offsetof(MlaRouterNoAuxTcParams, hidden) == 60);
+static_assert(offsetof(MlaRouterNoAuxTcParams, num_experts) == 64);
+static_assert(offsetof(MlaRouterNoAuxTcParams, top_k) == 68);
+static_assert(offsetof(MlaRouterNoAuxTcParams, n_group) == 72);
+static_assert(offsetof(MlaRouterNoAuxTcParams, topk_group) == 76);
+static_assert(offsetof(MlaRouterNoAuxTcParams, norm_topk_prob) == 80);
+static_assert(offsetof(MlaRouterNoAuxTcParams, routed_scaling_factor) == 84);
+
+// 88-byte by-value parameter block shared by `launch_moe_router_stage1_with_shared_gu_impl` and `launch_moe_router_stage1_shared_gu_gate_m1`.
+struct MoeRouterStage1SharedGuParams {
+  const void* x = nullptr;
+  const void* router_w = nullptr;
+  const float* router_bias = nullptr;
+  float* logits_scratch = nullptr;
+  const uint32_t* shared_gu_qw = nullptr;
+  const void* shared_gu_sc = nullptr;
+  void* shared_mid = nullptr;
+  int32_t router_wgs = 0;
+  int32_t num_c32 = 0;
+  int32_t num_experts = 0;
+  int32_t hidden = 0;
+  int32_t num_k_groups = 0;
+  int32_t num_sh_tiles = 0;
+  int32_t sh_inter = 0;
+  uint32_t pad = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<MoeRouterStage1SharedGuParams>);
+static_assert(sizeof(MoeRouterStage1SharedGuParams) == 88);
+static_assert(alignof(MoeRouterStage1SharedGuParams) == 8);
+static_assert(offsetof(MoeRouterStage1SharedGuParams, x) == 0);
+static_assert(offsetof(MoeRouterStage1SharedGuParams, router_w) == 8);
+static_assert(offsetof(MoeRouterStage1SharedGuParams, router_bias) == 16);
+static_assert(offsetof(MoeRouterStage1SharedGuParams, logits_scratch) == 24);
+static_assert(offsetof(MoeRouterStage1SharedGuParams, shared_gu_qw) == 32);
+static_assert(offsetof(MoeRouterStage1SharedGuParams, shared_gu_sc) == 40);
+static_assert(offsetof(MoeRouterStage1SharedGuParams, shared_mid) == 48);
+static_assert(offsetof(MoeRouterStage1SharedGuParams, router_wgs) == 56);
+static_assert(offsetof(MoeRouterStage1SharedGuParams, num_c32) == 60);
+static_assert(offsetof(MoeRouterStage1SharedGuParams, num_experts) == 64);
+static_assert(offsetof(MoeRouterStage1SharedGuParams, hidden) == 68);
+static_assert(offsetof(MoeRouterStage1SharedGuParams, num_k_groups) == 72);
+static_assert(offsetof(MoeRouterStage1SharedGuParams, num_sh_tiles) == 76);
+static_assert(offsetof(MoeRouterStage1SharedGuParams, sh_inter) == 80);
+static_assert(offsetof(MoeRouterStage1SharedGuParams, pad) == 84);
+
+// 72-byte by-value parameter block for `launch_nemochonk_router_topk`.
+struct NemoChonkRouterParams {
+  const void* x = nullptr;
+  const void* router_w = nullptr;
+  const float* router_bias = nullptr;
+  int32_t* out_ids = nullptr;
+  float* out_wts = nullptr;
+  int32_t num_experts = 0;
+  int32_t hidden = 0;
+  int32_t num_c32 = 0;
+  int32_t top_k = 0;
+  float routed_scale = 0.0f;
+  uint32_t bias_in_score_space = 0;
+  int32_t m = 0;
+  uint32_t pad = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<NemoChonkRouterParams>);
+static_assert(sizeof(NemoChonkRouterParams) == 72);
+static_assert(alignof(NemoChonkRouterParams) == 8);
+static_assert(offsetof(NemoChonkRouterParams, x) == 0);
+static_assert(offsetof(NemoChonkRouterParams, router_w) == 8);
+static_assert(offsetof(NemoChonkRouterParams, router_bias) == 16);
+static_assert(offsetof(NemoChonkRouterParams, out_ids) == 24);
+static_assert(offsetof(NemoChonkRouterParams, out_wts) == 32);
+static_assert(offsetof(NemoChonkRouterParams, num_experts) == 40);
+static_assert(offsetof(NemoChonkRouterParams, hidden) == 44);
+static_assert(offsetof(NemoChonkRouterParams, num_c32) == 48);
+static_assert(offsetof(NemoChonkRouterParams, top_k) == 52);
+static_assert(offsetof(NemoChonkRouterParams, routed_scale) == 56);
+static_assert(offsetof(NemoChonkRouterParams, bias_in_score_space) == 60);
+static_assert(offsetof(NemoChonkRouterParams, m) == 64);
+static_assert(offsetof(NemoChonkRouterParams, pad) == 68);
+
+// 88-byte by-value parameter block for `launch_gdp_step`.
+struct NemoChonkGdpStepParams {
+  const void* qkv_in = nullptr;
+  const void* dbg_in = nullptr;
+  const float* a_log = nullptr;
+  const float* dt_bias = nullptr;
+  const float* o_norm_w = nullptr;
+  float* state = nullptr;
+  void* out = nullptr;
+  float* state_snaps = nullptr;
+  int32_t m = 0;
+  int32_t n_heads = 0;
+  int32_t qkv_stride = 0;
+  int32_t dbg_stride = 0;
+  float norm_eps = 0.0f;
+  float decay_lb = 0.0f;
+};
+
+static_assert(std::is_trivially_copyable_v<NemoChonkGdpStepParams>);
+static_assert(sizeof(NemoChonkGdpStepParams) == 88);
+static_assert(alignof(NemoChonkGdpStepParams) == 8);
+static_assert(offsetof(NemoChonkGdpStepParams, qkv_in) == 0);
+static_assert(offsetof(NemoChonkGdpStepParams, dbg_in) == 8);
+static_assert(offsetof(NemoChonkGdpStepParams, a_log) == 16);
+static_assert(offsetof(NemoChonkGdpStepParams, dt_bias) == 24);
+static_assert(offsetof(NemoChonkGdpStepParams, o_norm_w) == 32);
+static_assert(offsetof(NemoChonkGdpStepParams, state) == 40);
+static_assert(offsetof(NemoChonkGdpStepParams, out) == 48);
+static_assert(offsetof(NemoChonkGdpStepParams, state_snaps) == 56);
+static_assert(offsetof(NemoChonkGdpStepParams, m) == 64);
+static_assert(offsetof(NemoChonkGdpStepParams, n_heads) == 68);
+static_assert(offsetof(NemoChonkGdpStepParams, qkv_stride) == 72);
+static_assert(offsetof(NemoChonkGdpStepParams, dbg_stride) == 76);
+static_assert(offsetof(NemoChonkGdpStepParams, norm_eps) == 80);
+static_assert(offsetof(NemoChonkGdpStepParams, decay_lb) == 84);
+
+// 88-byte by-value parameter block for `launch_dsa_mqa256_fwd`.
+struct DsaMqa256FwdParams {
+  const void* q_in = nullptr;
+  const void* k_cache = nullptr;
+  const void* v_cache = nullptr;
+  const int32_t* topk_ids = nullptr;
+  void* out = nullptr;
+  float* partial_o = nullptr;
+  float* partial_ml = nullptr;
+  int32_t q_len = 0;
+  int32_t start_pos = 0;
+  int32_t topk = 0;
+  int32_t q_stride = 0;
+  int32_t n_heads = 0;
+  int32_t num_splits = 0;
+  float scale = 0.0f;
+  uint32_t pad = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<DsaMqa256FwdParams>);
+static_assert(sizeof(DsaMqa256FwdParams) == 88);
+static_assert(alignof(DsaMqa256FwdParams) == 8);
+static_assert(offsetof(DsaMqa256FwdParams, q_in) == 0);
+static_assert(offsetof(DsaMqa256FwdParams, k_cache) == 8);
+static_assert(offsetof(DsaMqa256FwdParams, v_cache) == 16);
+static_assert(offsetof(DsaMqa256FwdParams, topk_ids) == 24);
+static_assert(offsetof(DsaMqa256FwdParams, out) == 32);
+static_assert(offsetof(DsaMqa256FwdParams, partial_o) == 40);
+static_assert(offsetof(DsaMqa256FwdParams, partial_ml) == 48);
+static_assert(offsetof(DsaMqa256FwdParams, q_len) == 56);
+static_assert(offsetof(DsaMqa256FwdParams, start_pos) == 60);
+static_assert(offsetof(DsaMqa256FwdParams, topk) == 64);
+static_assert(offsetof(DsaMqa256FwdParams, q_stride) == 68);
+static_assert(offsetof(DsaMqa256FwdParams, n_heads) == 72);
+static_assert(offsetof(DsaMqa256FwdParams, num_splits) == 76);
+static_assert(offsetof(DsaMqa256FwdParams, scale) == 80);
+static_assert(offsetof(DsaMqa256FwdParams, pad) == 84);
+
+// 64-byte by-value parameter block for `launch_nvfp4_dpas_prefill`.
+struct Nvfp4DpasPrefillParams {
+  const void* x = nullptr;
+  const uint32_t* qweight = nullptr;
+  const void* scales = nullptr;
+  const void* residual_add = nullptr;
+  void* y = nullptr;
+  int32_t m = 0;
+  int32_t n = 0;
+  int32_t k = 0;
+  int32_t num_n_tiles = 0;
+  int32_t num_k_blocks = 0;
+  float global_scale = 0.0f;
+};
+
+static_assert(std::is_trivially_copyable_v<Nvfp4DpasPrefillParams>);
+static_assert(sizeof(Nvfp4DpasPrefillParams) == 64);
+static_assert(alignof(Nvfp4DpasPrefillParams) == 8);
+static_assert(offsetof(Nvfp4DpasPrefillParams, x) == 0);
+static_assert(offsetof(Nvfp4DpasPrefillParams, qweight) == 8);
+static_assert(offsetof(Nvfp4DpasPrefillParams, scales) == 16);
+static_assert(offsetof(Nvfp4DpasPrefillParams, residual_add) == 24);
+static_assert(offsetof(Nvfp4DpasPrefillParams, y) == 32);
+static_assert(offsetof(Nvfp4DpasPrefillParams, m) == 40);
+static_assert(offsetof(Nvfp4DpasPrefillParams, n) == 44);
+static_assert(offsetof(Nvfp4DpasPrefillParams, k) == 48);
+static_assert(offsetof(Nvfp4DpasPrefillParams, num_n_tiles) == 52);
+static_assert(offsetof(Nvfp4DpasPrefillParams, num_k_blocks) == 56);
+static_assert(offsetof(Nvfp4DpasPrefillParams, global_scale) == 60);
+
+// 64-byte by-value parameter block shared by `launch_fused_gate_up_silu_prefill_slm` and `launch_w4a16_g32_asym_gate_up_silu_prefill_slm`.
+struct FusedGateUpSiluPrefillSlmParams {
+  const void* x = nullptr;
+  const uint32_t* qw_interleaved = nullptr;
+  const void* sc_interleaved = nullptr;
+  void* out_mid = nullptr;
+  int32_t m = 0;
+  int32_t inter = 0;
+  int32_t hidden = 0;
+  int32_t num_tiles = 0;
+  int32_t num_k_groups = 0;
+  int32_t padded_k_groups = 0;
+  int32_t num_m_wgs = 0;
+  int32_t num_n_wgs = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<FusedGateUpSiluPrefillSlmParams>);
+static_assert(sizeof(FusedGateUpSiluPrefillSlmParams) == 64);
+static_assert(alignof(FusedGateUpSiluPrefillSlmParams) == 8);
+static_assert(offsetof(FusedGateUpSiluPrefillSlmParams, x) == 0);
+static_assert(offsetof(FusedGateUpSiluPrefillSlmParams, qw_interleaved) == 8);
+static_assert(offsetof(FusedGateUpSiluPrefillSlmParams, sc_interleaved) == 16);
+static_assert(offsetof(FusedGateUpSiluPrefillSlmParams, out_mid) == 24);
+static_assert(offsetof(FusedGateUpSiluPrefillSlmParams, m) == 32);
+static_assert(offsetof(FusedGateUpSiluPrefillSlmParams, inter) == 36);
+static_assert(offsetof(FusedGateUpSiluPrefillSlmParams, hidden) == 40);
+static_assert(offsetof(FusedGateUpSiluPrefillSlmParams, num_tiles) == 44);
+static_assert(offsetof(FusedGateUpSiluPrefillSlmParams, num_k_groups) == 48);
+static_assert(offsetof(FusedGateUpSiluPrefillSlmParams, padded_k_groups) == 52);
+static_assert(offsetof(FusedGateUpSiluPrefillSlmParams, num_m_wgs) == 56);
+static_assert(offsetof(FusedGateUpSiluPrefillSlmParams, num_n_wgs) == 60);
+
+// 72-byte by-value parameter block for `launch_q8_g128_gate_up_silu_f16_slm`.
+struct Q8GateUpSiluParams {
+  const void* x = nullptr;
+  const uint32_t* gate_qw = nullptr;
+  const void* gate_sc = nullptr;
+  const uint32_t* up_qw = nullptr;
+  const void* up_sc = nullptr;
+  void* out = nullptr;
+  int32_t m = 0;
+  int32_t inter_features = 0;
+  int32_t in_features = 0;
+  int32_t num_n_tiles = 0;
+  int32_t num_k_groups = 0;
+  int32_t kg_per_split = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<Q8GateUpSiluParams>);
+static_assert(sizeof(Q8GateUpSiluParams) == 72);
+static_assert(alignof(Q8GateUpSiluParams) == 8);
+static_assert(offsetof(Q8GateUpSiluParams, x) == 0);
+static_assert(offsetof(Q8GateUpSiluParams, gate_qw) == 8);
+static_assert(offsetof(Q8GateUpSiluParams, gate_sc) == 16);
+static_assert(offsetof(Q8GateUpSiluParams, up_qw) == 24);
+static_assert(offsetof(Q8GateUpSiluParams, up_sc) == 32);
+static_assert(offsetof(Q8GateUpSiluParams, out) == 40);
+static_assert(offsetof(Q8GateUpSiluParams, m) == 48);
+static_assert(offsetof(Q8GateUpSiluParams, inter_features) == 52);
+static_assert(offsetof(Q8GateUpSiluParams, in_features) == 56);
+static_assert(offsetof(Q8GateUpSiluParams, num_n_tiles) == 60);
+static_assert(offsetof(Q8GateUpSiluParams, num_k_groups) == 64);
+static_assert(offsetof(Q8GateUpSiluParams, kg_per_split) == 68);
+
+// 80-byte by-value parameter block shared by `launch_q8_g128_{linear_f16,linear_f16_verify,dpas_prefill}_slm`.
+struct Q8G128LinearParams {
+  const void* x = nullptr;
+  const uint32_t* qweight = nullptr;
+  const void* scales = nullptr;
+  const void* bias = nullptr;
+  const void* residual_add = nullptr;
+  void* out = nullptr;
+  int32_t m = 0;
+  int32_t out_features = 0;
+  int32_t in_features = 0;
+  int32_t num_n_tiles = 0;
+  int32_t num_k_groups = 0;
+  int32_t kg_per_split = 0;
+  int32_t num_m_wgs = 0;
+  int32_t num_n_wgs = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<Q8G128LinearParams>);
+static_assert(sizeof(Q8G128LinearParams) == 80);
+static_assert(alignof(Q8G128LinearParams) == 8);
+static_assert(offsetof(Q8G128LinearParams, x) == 0);
+static_assert(offsetof(Q8G128LinearParams, qweight) == 8);
+static_assert(offsetof(Q8G128LinearParams, scales) == 16);
+static_assert(offsetof(Q8G128LinearParams, bias) == 24);
+static_assert(offsetof(Q8G128LinearParams, residual_add) == 32);
+static_assert(offsetof(Q8G128LinearParams, out) == 40);
+static_assert(offsetof(Q8G128LinearParams, m) == 48);
+static_assert(offsetof(Q8G128LinearParams, out_features) == 52);
+static_assert(offsetof(Q8G128LinearParams, in_features) == 56);
+static_assert(offsetof(Q8G128LinearParams, num_n_tiles) == 60);
+static_assert(offsetof(Q8G128LinearParams, num_k_groups) == 64);
+static_assert(offsetof(Q8G128LinearParams, kg_per_split) == 68);
+static_assert(offsetof(Q8G128LinearParams, num_m_wgs) == 72);
+static_assert(offsetof(Q8G128LinearParams, num_n_wgs) == 76);
+
+// 72-byte by-value parameter block shared by `launch_w4a16_g32_asym_dpas_prefill_{slm,small}`.
+struct W4a16G32AsymLinearParams {
+  const void* x = nullptr;
+  const uint32_t* qweight = nullptr;
+  const void* scale_min = nullptr;
+  const void* residual_add = nullptr;
+  void* y = nullptr;
+  int32_t m = 0;
+  int32_t n = 0;
+  int32_t k = 0;
+  int32_t num_n_tiles = 0;
+  int32_t active_kg = 0;
+  int32_t padded_kg = 0;
+  int32_t num_m_wgs = 0;
+  int32_t num_n_wgs = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<W4a16G32AsymLinearParams>);
+static_assert(sizeof(W4a16G32AsymLinearParams) == 72);
+static_assert(alignof(W4a16G32AsymLinearParams) == 8);
+static_assert(offsetof(W4a16G32AsymLinearParams, x) == 0);
+static_assert(offsetof(W4a16G32AsymLinearParams, qweight) == 8);
+static_assert(offsetof(W4a16G32AsymLinearParams, scale_min) == 16);
+static_assert(offsetof(W4a16G32AsymLinearParams, residual_add) == 24);
+static_assert(offsetof(W4a16G32AsymLinearParams, y) == 32);
+static_assert(offsetof(W4a16G32AsymLinearParams, m) == 40);
+static_assert(offsetof(W4a16G32AsymLinearParams, n) == 44);
+static_assert(offsetof(W4a16G32AsymLinearParams, k) == 48);
+static_assert(offsetof(W4a16G32AsymLinearParams, num_n_tiles) == 52);
+static_assert(offsetof(W4a16G32AsymLinearParams, active_kg) == 56);
+static_assert(offsetof(W4a16G32AsymLinearParams, padded_kg) == 60);
+static_assert(offsetof(W4a16G32AsymLinearParams, num_m_wgs) == 64);
+static_assert(offsetof(W4a16G32AsymLinearParams, num_n_wgs) == 68);
+
+// 72-byte by-value parameter block for `launch_w4a16_dpas_prefill_slm` (paired with `PlanarSplit3` when `SPLIT_OUT=true`).
+struct W4a16DpasPrefillSlmParams {
+  const void* x = nullptr;
+  const uint32_t* qweight = nullptr;
+  const void* scales = nullptr;
+  const void* residual_add = nullptr;
+  void* y = nullptr;
+  int32_t m = 0;
+  int32_t n = 0;
+  int32_t k = 0;
+  int32_t num_n_tiles = 0;
+  int32_t num_k_groups = 0;
+  int32_t total_chunks = 0;
+  int32_t num_m_wgs = 0;
+  int32_t num_n_wgs = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<W4a16DpasPrefillSlmParams>);
+static_assert(sizeof(W4a16DpasPrefillSlmParams) == 72);
+static_assert(alignof(W4a16DpasPrefillSlmParams) == 8);
+static_assert(offsetof(W4a16DpasPrefillSlmParams, x) == 0);
+static_assert(offsetof(W4a16DpasPrefillSlmParams, qweight) == 8);
+static_assert(offsetof(W4a16DpasPrefillSlmParams, scales) == 16);
+static_assert(offsetof(W4a16DpasPrefillSlmParams, residual_add) == 24);
+static_assert(offsetof(W4a16DpasPrefillSlmParams, y) == 32);
+static_assert(offsetof(W4a16DpasPrefillSlmParams, m) == 40);
+static_assert(offsetof(W4a16DpasPrefillSlmParams, n) == 44);
+static_assert(offsetof(W4a16DpasPrefillSlmParams, k) == 48);
+static_assert(offsetof(W4a16DpasPrefillSlmParams, num_n_tiles) == 52);
+static_assert(offsetof(W4a16DpasPrefillSlmParams, num_k_groups) == 56);
+static_assert(offsetof(W4a16DpasPrefillSlmParams, total_chunks) == 60);
+static_assert(offsetof(W4a16DpasPrefillSlmParams, num_m_wgs) == 64);
+static_assert(offsetof(W4a16DpasPrefillSlmParams, num_n_wgs) == 68);
+
+// 88-byte by-value parameter block for `launch_inkling_o_proj_sconv_res`.
+struct InklingOProjSconvResParams {
+  const void* x = nullptr;
+  const uint32_t* o_w = nullptr;
+  const void* o_s = nullptr;
+  const float* w_static = nullptr;
+  void* ring = nullptr;
+  const void* res_in = nullptr;
+  void* out = nullptr;
+  const int32_t* pos_dev = nullptr;
+  int32_t hidden = 0;
+  int32_t q_dim = 0;
+  int32_t pos_imm = 0;
+  int32_t num_n_tiles = 0;
+  int32_t num_k_groups = 0;
+  uint32_t pad = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<InklingOProjSconvResParams>);
+static_assert(sizeof(InklingOProjSconvResParams) == 88);
+static_assert(alignof(InklingOProjSconvResParams) == 8);
+static_assert(offsetof(InklingOProjSconvResParams, x) == 0);
+static_assert(offsetof(InklingOProjSconvResParams, o_w) == 8);
+static_assert(offsetof(InklingOProjSconvResParams, o_s) == 16);
+static_assert(offsetof(InklingOProjSconvResParams, w_static) == 24);
+static_assert(offsetof(InklingOProjSconvResParams, ring) == 32);
+static_assert(offsetof(InklingOProjSconvResParams, res_in) == 40);
+static_assert(offsetof(InklingOProjSconvResParams, out) == 48);
+static_assert(offsetof(InklingOProjSconvResParams, pos_dev) == 56);
+static_assert(offsetof(InklingOProjSconvResParams, hidden) == 64);
+static_assert(offsetof(InklingOProjSconvResParams, q_dim) == 68);
+static_assert(offsetof(InklingOProjSconvResParams, pos_imm) == 72);
+static_assert(offsetof(InklingOProjSconvResParams, num_n_tiles) == 76);
+static_assert(offsetof(InklingOProjSconvResParams, num_k_groups) == 80);
+static_assert(offsetof(InklingOProjSconvResParams, pad) == 84);
+
 }  // namespace xedeek

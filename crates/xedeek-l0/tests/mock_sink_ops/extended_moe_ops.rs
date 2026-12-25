@@ -5,7 +5,7 @@
 use super::KernelCatalog;
 use xedeek_l0::{
     F16Epilogue, F16LinearArgs, GroupCount, GroupSize, MlaFlashPrefillParams, MlaKernels,
-    MlaRouterArgs, MoeDownReduceArgs, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
+    MlaRouterNoAuxTcParams, MoeDownReduceArgs, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
     MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels, MoeM1DownAccumParams,
     MoeM1GateUpParams, MoeW4a16DownMbHcInjectParams, Mxfp4Kernels, Nvfp4Kernels,
     W4a16G32AsymKernels, W4a16Kernels,
@@ -83,21 +83,22 @@ fn run_extended_mla_ops(catalog: &KernelCatalog, require_schema: bool) {
 
     // router_noaux_tc_m1 (2-stage)
     sink.clear_launches();
-    let mut r_m1 = MlaRouterArgs {
+    let mut r_m1 = MlaRouterNoAuxTcParams {
         x: b0,
         gate_w: b1,
-        e_bias: Some(b2),
+        e_bias: b2,
         out_ids: b3,
         out_wts: b4,
-        out_keff: Some(b5),
+        out_keff: b5,
         m: 1,
         hidden: 2048,
         num_experts: 64,
         top_k: 4,
         n_group: 8,
         topk_group: 2,
-        norm_topk_prob: true,
+        norm_topk_prob: 1,
         routed_scaling_factor: 1.5,
+        ..Default::default()
     };
     mla.router_noaux_tc_m1(&mut sink, &r_m1, b6, None, &[])
         .unwrap();

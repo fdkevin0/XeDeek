@@ -1143,3 +1143,341 @@ pod_abi_struct! {
         92..96 => #[doc = "RMSNorm epsilon."] eps: f32,
     }
 }
+
+pod_abi_struct! {
+    /// 104-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill.
+    pub struct Gqa256Params (size = 104, align = 8) {
+        0..8 => #[doc = "Rotated FP16 queries `[m, n_heads * 256]`."] q_rot: u64,
+        8..16 => #[doc = "Optional FP16 attention output gate (`0` if unused or split-S1)."] attn_gate: u64,
+        16..24 => #[doc = "INT8 paged K cache storage."] k_pages: u64,
+        24..32 => #[doc = "FP16 paged K per-head scales."] k_scales: u64,
+        32..40 => #[doc = "INT8 paged V cache storage."] v_pages: u64,
+        40..48 => #[doc = "FP16 paged V per-head scales."] v_scales: u64,
+        48..56 => #[doc = "Logical-to-physical KV page table."] page_table: u64,
+        56..64 => #[doc = "Optional device pointer holding `pos_start` (`0` uses `pos_start_imm`)."] pos_start_dev: u64,
+        64..72 => #[doc = "Output buffer (`attn_out` FP16 for decode/prefill, `split_scratch` FP32 for split-S1)."] out: u64,
+        72..76 => #[doc = "Batch token count."] m: i32,
+        76..80 => #[doc = "Immediate starting token position (`pos_start` for prefill)."] pos_start_imm: i32,
+        80..84 => #[doc = "Number of query attention heads."] n_heads: i32,
+        84..88 => #[doc = "Number of KV attention heads."] n_kv_heads: i32,
+        88..92 => #[doc = "`n_heads / n_kv_heads`."] gqa_ratio: i32,
+        92..96 => #[doc = "`n_heads * 256`."] q_dim: i32,
+        96..100 => #[doc = "Prefill query WG tiles `ceil(m / 32)` (`0` for decode)."] q_wg_tiles: i32,
+        100..104 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
+    }
+}
+
+pod_abi_struct! {
+    /// 88-byte by-value parameter block for head_dim=128 XMX causal GQA prefill (`Q8_0` or `Q4_0`).
+    pub struct GqaXmxPrefill128Params (size = 88, align = 8) {
+        0..8 => #[doc = "Rotated FP16 queries `[m, n_heads * 128]`."] q_rot: u64,
+        8..16 => #[doc = "Quantized paged K cache storage."] k_pages: u64,
+        16..24 => #[doc = "FP16 paged K quantization scales."] k_scales: u64,
+        24..32 => #[doc = "Quantized paged V cache storage."] v_pages: u64,
+        32..40 => #[doc = "FP16 paged V quantization scales."] v_scales: u64,
+        40..48 => #[doc = "Logical-to-physical KV page table."] page_table: u64,
+        48..56 => #[doc = "Output FP16 attention tensor `[m, n_heads * 128]`."] attn_out: u64,
+        56..60 => #[doc = "Query token count."] m: i32,
+        60..64 => #[doc = "Starting token position."] pos_start: i32,
+        64..68 => #[doc = "Number of query attention heads."] n_heads: i32,
+        68..72 => #[doc = "Number of KV attention heads."] n_kv_heads: i32,
+        72..76 => #[doc = "`n_heads / n_kv_heads`."] gqa_ratio: i32,
+        76..80 => #[doc = "`n_heads * 128`."] q_dim: i32,
+        80..84 => #[doc = "`ceil(m / 64)`."] q_wg_tiles: i32,
+        84..88 => #[doc = "`1.0f / sqrt(128.0f)`."] inv_sqrt_d: f32,
+    }
+}
+
+pod_abi_struct! {
+    /// 88-byte by-value parameter block shared by single-row and batched QSA indexer Q/K prep kernels.
+    pub struct QsaIndexerPrepQkParams (size = 88, align = 8) {
+        0..8 => #[doc = "Input FP16 packed indexer Q/K tensor `[m, 5 * 128]`."] qk_f16: u64,
+        8..16 => #[doc = "Optional FP32 Q RMSNorm weights `[128]`."] q_norm: u64,
+        16..24 => #[doc = "Optional FP32 K RMSNorm weights `[128]`."] k_norm: u64,
+        24..32 => #[doc = "Optional FP32 normalized indexer Q output `[m, 4, 128]`."] q_idx_out: u64,
+        32..40 => #[doc = "Optional FP32 compressed indexer K cache."] k_idx_cache: u64,
+        40..48 => #[doc = "Optional batched FP32 causal partial-block K output (`0` for single-row)."] k_idx_causal_out: u64,
+        48..56 => #[doc = "Optional device pointer holding `pos_start` (`0` uses `pos_start_imm`)."] pos_start_dev: u64,
+        56..60 => #[doc = "Batch token count."] m: i32,
+        60..64 => #[doc = "Immediate starting token position."] pos_start_imm: i32,
+        64..68 => #[doc = "FP16 row stride of `qk_f16` (`5 * 128`)."] row_stride: i32,
+        68..72 => #[doc = "Indexer block compression factor."] compress: i32,
+        72..76 => #[doc = "`1.0f / compress`."] inv_compress: f32,
+        76..80 => #[doc = "`1.0f / 128.0f`."] inv_hd: f32,
+        80..84 => #[doc = "RMSNorm epsilon."] eps: f32,
+        84..88 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
+    }
+}
+
+pod_abi_struct! {
+    /// 80-byte by-value parameter block for `launch_dflash2_kv_append`.
+    pub struct Dflash2KvAppendParams (size = 80, align = 8) {
+        0..8 => #[doc = "Projected FP16 context K/V input buffer `[m, 2 * n_kv_heads * 128]`."] kv_in: u64,
+        8..16 => #[doc = "Optional FP32 per-head K RMSNorm weight `[128]`."] k_norm: u64,
+        16..24 => #[doc = "Optional FP32 2D factored RoPE low-frequency table."] rope_lo: u64,
+        24..32 => #[doc = "Optional FP32 2D factored RoPE high-frequency table."] rope_hi: u64,
+        32..40 => #[doc = "Destination circular FP16 K context cache."] k_ctx: u64,
+        40..48 => #[doc = "Destination circular FP16 V context cache."] v_ctx: u64,
+        48..52 => #[doc = "Token count to append."] m: i32,
+        52..56 => #[doc = "Starting sequence position."] pos_start: i32,
+        56..60 => #[doc = "Number of KV heads."] n_kv_heads: i32,
+        60..64 => #[doc = "`n_kv_heads * 128`."] kv_dim: i32,
+        64..68 => #[doc = "Circular KV ring capacity (`0` = linear)."] kv_ring_cap: i32,
+        68..72 => #[doc = "Power-of-two ring mask (`kv_ring_cap - 1` or `0`)."] ring_mask: i32,
+        72..76 => #[doc = "RMSNorm epsilon."] rms_eps: f32,
+        76..80 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
+    }
+}
+
+pod_abi_struct! {
+    /// 80-byte by-value parameter block for `launch_dflash2_fused_conv_finish_rmsnorm_fast`.
+    pub struct Dflash2FusedConvFinishRmsnormParams (size = 80, align = 8) {
+        0..8 => #[doc = "Sublayer FP16 output buffer `[block_size, hidden]`."] x_in: u64,
+        8..16 => #[doc = "Optional finish-side base conv kernel weights (`0` if no conv)."] base_kernel_finish: u64,
+        16..24 => #[doc = "Optional delta conv kernels from prep stage (`0` if no conv)."] delta_kernels: u64,
+        24..32 => #[doc = "In-place FP32 residual buffer `[block_size, hidden]`."] residual_f32: u64,
+        32..40 => #[doc = "Next-layer FP32 RMSNorm weight vector `[hidden]`."] norm_w: u64,
+        40..48 => #[doc = "Output FP16 normalized activations."] out_norm_f16: u64,
+        48..52 => #[doc = "Block size (`1..=16`)."] block_size: i32,
+        52..56 => #[doc = "Hidden width (`64..=8192`, `% 64 == 0`)."] hidden: i32,
+        56..60 => #[doc = "`hidden / 16`."] num_groups: i32,
+        60..64 => #[doc = "`hidden / 64`."] chunks64: i32,
+        64..68 => #[doc = "First row offset to normalize."] norm_row_offset: i32,
+        68..72 => #[doc = "Number of rows to normalize (`< 0` = `block_size - norm_row_offset`)."] norm_rows: i32,
+        72..76 => #[doc = "`1.0f / hidden`."] inv_hidden: f32,
+        76..80 => #[doc = "RMSNorm epsilon."] eps: f32,
+    }
+}
+
+pod_abi_struct! {
+    /// 88-byte by-value parameter block shared by `launch_mla_router_noaux_tc` and `launch_mla_router_select_m1`.
+    pub struct MlaRouterNoAuxTcParams (size = 88, align = 8) {
+        0..8 => #[doc = "Input FP16 normalized hidden states `[m, hidden]` (`0` for `select_m1`)."] x: u64,
+        8..16 => #[doc = "FP16 router weights `[num_experts, hidden]` (`0` for `select_m1`)."] gate_w: u64,
+        16..24 => #[doc = "Stage-1 FP32 logits (`0` for 1-stage `router_noaux_tc`)."] logits: u64,
+        24..32 => #[doc = "Optional FP32 `e_score_correction_bias[num_experts]`."] e_bias: u64,
+        32..40 => #[doc = "Output INT32 selected expert IDs `[m, top_k]`."] out_ids: u64,
+        40..48 => #[doc = "Output FP32 scaled routing weights `[m, top_k]`."] out_wts: u64,
+        48..56 => #[doc = "Optional output INT32 effective `k_eff[m]`."] out_keff: u64,
+        56..60 => #[doc = "Token count (`>= 1`)."] m: i32,
+        60..64 => #[doc = "Hidden dimension (`% 64 == 0`)."] hidden: i32,
+        64..68 => #[doc = "Total routed experts (`1..=256`)."] num_experts: i32,
+        68..72 => #[doc = "Active experts per token (`1..=16`)."] top_k: i32,
+        72..76 => #[doc = "Router expert group count (`1..=16`)."] n_group: i32,
+        76..80 => #[doc = "Active expert groups retained (`1..=n_group`)."] topk_group: i32,
+        80..84 => #[doc = "Non-zero to renormalize selected top-k probabilities."] norm_topk_prob: u32,
+        84..88 => #[doc = "Multiplicative scaling factor applied to selected routing weights."] routed_scaling_factor: f32,
+    }
+}
+
+pod_abi_struct! {
+    /// 88-byte by-value parameter block shared by `launch_moe_router_stage1_with_shared_gu_impl` and `launch_moe_router_stage1_shared_gu_gate_m1`.
+    pub struct MoeRouterStage1SharedGuParams (size = 88, align = 8) {
+        0..8 => #[doc = "Input FP16 activations `[m, hidden]`."] x: u64,
+        8..16 => #[doc = "FP16 router weights `[num_experts, hidden]`."] router_w: u64,
+        16..24 => #[doc = "Optional FP32 router bias `[num_experts]`."] router_bias: u64,
+        24..32 => #[doc = "Output Stage-1 FP32 logits `[m, num_experts]`."] logits_scratch: u64,
+        32..40 => #[doc = "Interleaved `W4A16_G128` shared-expert gate+up packed weights."] shared_gu_qw: u64,
+        40..48 => #[doc = "Interleaved FP16 shared-expert gate+up scales."] shared_gu_sc: u64,
+        48..56 => #[doc = "Output FP16 shared-expert intermediate activations `[m, sh_inter]`."] shared_mid: u64,
+        56..60 => #[doc = "Router expert workgroups (`ceil(num_experts / 4)` or `/ 8`)."] router_wgs: i32,
+        60..64 => #[doc = "`hidden / 32`."] num_c32: i32,
+        64..68 => #[doc = "Total routed expert count (`1..=512`)."] num_experts: i32,
+        68..72 => #[doc = "Hidden dimension (`% 128 == 0`)."] hidden: i32,
+        72..76 => #[doc = "`hidden / 128`."] num_k_groups: i32,
+        76..80 => #[doc = "`sh_inter / 16`."] num_sh_tiles: i32,
+        80..84 => #[doc = "Shared-expert intermediate width (`% 16 == 0`)."] sh_inter: i32,
+        84..88 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
+    }
+}
+
+pod_abi_struct! {
+    /// 72-byte by-value parameter block for `launch_nemochonk_router_topk`.
+    pub struct NemoChonkRouterParams (size = 72, align = 8) {
+        0..8 => #[doc = "Normalized shortcut FP16 hidden states `[m, hidden]`."] x: u64,
+        8..16 => #[doc = "FP16 router weights `[num_experts, hidden]`."] router_w: u64,
+        16..24 => #[doc = "Optional FP32 load-balancing router biases `[num_experts]`."] router_bias: u64,
+        24..32 => #[doc = "Output INT32 selected expert IDs `[m, top_k]`."] out_ids: u64,
+        32..40 => #[doc = "Output FP32 renormalized routing weights `[m, top_k]`."] out_wts: u64,
+        40..44 => #[doc = "Total routed experts (`1..=512`)."] num_experts: i32,
+        44..48 => #[doc = "Hidden width (`% 32 == 0`)."] hidden: i32,
+        48..52 => #[doc = "`hidden / 32`."] num_c32: i32,
+        52..56 => #[doc = "Active experts per token (`1..=16`)."] top_k: i32,
+        56..60 => #[doc = "Routing weight multiplier."] routed_scale: f32,
+        60..64 => #[doc = "Non-zero for score-space bias (`sigmoid(z) + b`)."] bias_in_score_space: u32,
+        64..68 => #[doc = "Batch token count."] m: i32,
+        68..72 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
+    }
+}
+
+pod_abi_struct! {
+    /// 88-byte by-value parameter block for `launch_gdp_step`.
+    pub struct NemoChonkGdpStepParams (size = 88, align = 8) {
+        0..8 => #[doc = "Fused post-conv1d+SiLU FP16 `[m, n_heads * 704]`."] qkv_in: u64,
+        8..16 => #[doc = "Fused FP16 `[m, n_heads * 68]` (`decay, beta, gate`)."] dbg_in: u64,
+        16..24 => #[doc = "Per-head FP32 log-decay scale `[n_heads]`."] a_log: u64,
+        24..32 => #[doc = "Per-head FP32 decay bias `[n_heads]`."] dt_bias: u64,
+        32..40 => #[doc = "Gated RMSNorm FP32 weight `[n_heads * 64]`."] o_norm_w: u64,
+        40..48 => #[doc = "In-place FP32 recurrent state `[n_heads, 64, 128]`."] state: u64,
+        48..56 => #[doc = "Output FP16 `[m, n_heads * 64]`."] out: u64,
+        56..64 => #[doc = "Optional per-step FP32 state snapshots `[m - 1, n_heads, 64, 128]`."] state_snaps: u64,
+        64..68 => #[doc = "Batch token count."] m: i32,
+        68..72 => #[doc = "Number of GDP heads."] n_heads: i32,
+        72..76 => #[doc = "`n_heads * 704`."] qkv_stride: i32,
+        76..80 => #[doc = "`n_heads * 68`."] dbg_stride: i32,
+        80..84 => #[doc = "RMSNorm epsilon."] norm_eps: f32,
+        84..88 => #[doc = "Optional decay log lower bound (`-1e30` when disabled)."] decay_lb: f32,
+    }
+}
+
+pod_abi_struct! {
+    /// 88-byte by-value parameter block for `launch_dsa_mqa256_fwd`.
+    pub struct DsaMqa256FwdParams (size = 88, align = 8) {
+        0..8 => #[doc = "Query FP16 activations `[q_len, q_stride]`."] q_in: u64,
+        8..16 => #[doc = "Planar MQA-1 FP16 K cache `[max_kv, 256]`."] k_cache: u64,
+        16..24 => #[doc = "Planar MQA-1 FP16 V cache `[max_kv, 256]`."] v_cache: u64,
+        24..32 => #[doc = "Optional sparse INT32 top-K indices `[q_len, topk]`."] topk_ids: u64,
+        32..40 => #[doc = "Direct FP16 output `[q_len, n_heads * 256]` (`num_splits == 1`)."] out: u64,
+        40..48 => #[doc = "Split-KV FP32 partial output (`num_splits > 1`)."] partial_o: u64,
+        48..56 => #[doc = "Split-KV FP32 partial `(m, l)` (`num_splits > 1`)."] partial_ml: u64,
+        56..60 => #[doc = "Query token count."] q_len: i32,
+        60..64 => #[doc = "Starting sequence position."] start_pos: i32,
+        64..68 => #[doc = "DSA top-K budget."] topk: i32,
+        68..72 => #[doc = "Row stride of `q_in` (`>= n_heads * 256`)."] q_stride: i32,
+        72..76 => #[doc = "Query head count (`1..=16`)."] n_heads: i32,
+        76..80 => #[doc = "KV split factor (`>= 1`)."] num_splits: i32,
+        80..84 => #[doc = "Attention softmax scale."] scale: f32,
+        84..88 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
+    }
+}
+
+pod_abi_struct! {
+    /// 64-byte by-value parameter block for `launch_nvfp4_dpas_prefill`.
+    pub struct Nvfp4DpasPrefillParams (size = 64, align = 8) {
+        0..8 => #[doc = "Input FP16 activations `[m, k]`."] x: u64,
+        8..16 => #[doc = "Packed `NVFP4_G16` weights."] qweight: u64,
+        16..24 => #[doc = "FP8 E4M3 (`uint8_t`) group scales."] scales: u64,
+        24..32 => #[doc = "Optional FP16 residual tensor `[m, n]`."] residual_add: u64,
+        32..40 => #[doc = "Output FP16 tensor `[m, n]`."] y: u64,
+        40..44 => #[doc = "Batch token count."] m: i32,
+        44..48 => #[doc = "Output width (`% 16 == 0`)."] n: i32,
+        48..52 => #[doc = "Input width (`% 64 == 0`)."] k: i32,
+        52..56 => #[doc = "`n / 16`."] num_n_tiles: i32,
+        56..60 => #[doc = "`k / 64`."] num_k_blocks: i32,
+        60..64 => #[doc = "FP32 per-tensor global scale."] global_scale: f32,
+    }
+}
+
+pod_abi_struct! {
+    /// 64-byte by-value parameter block shared by `launch_fused_gate_up_silu_prefill_slm` and `launch_w4a16_g32_asym_gate_up_silu_prefill_slm`.
+    pub struct FusedGateUpSiluPrefillSlmParams (size = 64, align = 8) {
+        0..8 => #[doc = "Input FP16 activations `[m, hidden]`."] x: u64,
+        8..16 => #[doc = "Tile-interleaved packed quantized gate+up weights."] qw_interleaved: u64,
+        16..24 => #[doc = "Tile-interleaved FP16 group scales (`scale_min` for G32 asym)."] sc_interleaved: u64,
+        24..32 => #[doc = "Output FP16 SwiGLU intermediate `[m, inter]`."] out_mid: u64,
+        32..36 => #[doc = "Batch token count."] m: i32,
+        36..40 => #[doc = "Intermediate width (`% 16 == 0`)."] inter: i32,
+        40..44 => #[doc = "Hidden dimension."] hidden: i32,
+        44..48 => #[doc = "`inter / 16`."] num_tiles: i32,
+        48..52 => #[doc = "Active K-group count (`hidden / 128` or `hidden / 32`)."] num_k_groups: i32,
+        52..56 => #[doc = "Padded K-group stride (G32 asym; `0` for W4A16_G128)."] padded_k_groups: i32,
+        56..60 => #[doc = "`ceil(m / 64)`."] num_m_wgs: i32,
+        60..64 => #[doc = "`ceil(num_tiles / 4)`."] num_n_wgs: i32,
+    }
+}
+
+pod_abi_struct! {
+    /// 72-byte by-value parameter block for `launch_q8_g128_gate_up_silu_f16_slm`.
+    pub struct Q8GateUpSiluParams (size = 72, align = 8) {
+        0..8 => #[doc = "Input FP16 activations `[m, in_features]`."] x: u64,
+        8..16 => #[doc = "Gate packed `Q8_0_G128` weights."] gate_qw: u64,
+        16..24 => #[doc = "Gate FP16 group scales."] gate_sc: u64,
+        24..32 => #[doc = "Up packed `Q8_0_G128` weights."] up_qw: u64,
+        32..40 => #[doc = "Up FP16 group scales."] up_sc: u64,
+        40..48 => #[doc = "Output FP16 `[m, inter_features]`."] out: u64,
+        48..52 => #[doc = "Batch token count."] m: i32,
+        52..56 => #[doc = "Intermediate width (`% 16 == 0`)."] inter_features: i32,
+        56..60 => #[doc = "Input width (`% 128 == 0`)."] in_features: i32,
+        60..64 => #[doc = "`inter_features / 16`."] num_n_tiles: i32,
+        64..68 => #[doc = "`in_features / 128`."] num_k_groups: i32,
+        68..72 => #[doc = "`ceil(num_k_groups / split_k)`."] kg_per_split: i32,
+    }
+}
+
+pod_abi_struct! {
+    /// 80-byte by-value parameter block shared by `launch_q8_g128_{linear_f16,linear_f16_verify,dpas_prefill}_slm`.
+    pub struct Q8G128LinearParams (size = 80, align = 8) {
+        0..8 => #[doc = "Input FP16 activations `[m, in_features]`."] x: u64,
+        8..16 => #[doc = "Packed `Q8_0_G128` weights."] qweight: u64,
+        16..24 => #[doc = "FP16 group scales."] scales: u64,
+        24..32 => #[doc = "Optional FP16 bias `[out_features]`."] bias: u64,
+        32..40 => #[doc = "Optional FP16 residual `[m, out_features]`."] residual_add: u64,
+        40..48 => #[doc = "Output FP16 `[m, out_features]`."] out: u64,
+        48..52 => #[doc = "Batch token count."] m: i32,
+        52..56 => #[doc = "Output width (`% 16 == 0`)."] out_features: i32,
+        56..60 => #[doc = "Input width (`% 128 == 0`)."] in_features: i32,
+        60..64 => #[doc = "`out_features / 16`."] num_n_tiles: i32,
+        64..68 => #[doc = "`in_features / 128`."] num_k_groups: i32,
+        68..72 => #[doc = "`ceil(num_k_groups / split_k)` (`0` for prefill)."] kg_per_split: i32,
+        72..76 => #[doc = "Prefill M workgroups `ceil(m / 128)` (`0` for GEMV/verify)."] num_m_wgs: i32,
+        76..80 => #[doc = "Prefill N workgroups `ceil(num_n_tiles / 8)` (`0` for GEMV/verify)."] num_n_wgs: i32,
+    }
+}
+
+pod_abi_struct! {
+    /// 72-byte by-value parameter block shared by `launch_w4a16_g32_asym_dpas_prefill_{slm,small}`.
+    pub struct W4a16G32AsymLinearParams (size = 72, align = 8) {
+        0..8 => #[doc = "Input FP16 activations `[m, k]`."] x: u64,
+        8..16 => #[doc = "Packed `W4A16_G32_ASYM` weights."] qweight: u64,
+        16..24 => #[doc = "Interleaved FP16 `(scale, min)` group descriptors."] scale_min: u64,
+        24..32 => #[doc = "Optional FP16 residual `[m, n]`."] residual_add: u64,
+        32..40 => #[doc = "Output FP16 `[m, n]`."] y: u64,
+        40..44 => #[doc = "Batch token count."] m: i32,
+        44..48 => #[doc = "Output width (`% 16 == 0`)."] n: i32,
+        48..52 => #[doc = "Input width (`% 32 == 0`)."] k: i32,
+        52..56 => #[doc = "`n / 16`."] num_n_tiles: i32,
+        56..60 => #[doc = "`k / 32`."] active_kg: i32,
+        60..64 => #[doc = "`ceil(k / 64) * 2`."] padded_kg: i32,
+        64..68 => #[doc = "SLM prefill M workgroups `ceil(m / 128)` (`0` for small)."] num_m_wgs: i32,
+        68..72 => #[doc = "SLM prefill N workgroups `ceil(num_n_tiles / 8)` (`0` for small)."] num_n_wgs: i32,
+    }
+}
+
+pod_abi_struct! {
+    /// 72-byte by-value parameter block for `launch_w4a16_dpas_prefill_slm` (paired with `PlanarSplit3` when `SPLIT_OUT=true`).
+    pub struct W4a16DpasPrefillSlmParams (size = 72, align = 8) {
+        0..8 => #[doc = "Input FP16 activations `[m, k]`."] x: u64,
+        8..16 => #[doc = "Packed `W4A16_G128` weights."] qweight: u64,
+        16..24 => #[doc = "FP16 group scales."] scales: u64,
+        24..32 => #[doc = "Optional FP16 residual `[m, n]` (`0` when split)."] residual_add: u64,
+        32..40 => #[doc = "Output FP16 `[m, n]` (`0` when split)."] y: u64,
+        40..44 => #[doc = "Batch token count."] m: i32,
+        44..48 => #[doc = "Output width (`% 16 == 0`)."] n: i32,
+        48..52 => #[doc = "Input width (`% 128 == 0`)."] k: i32,
+        52..56 => #[doc = "`n / 16`."] num_n_tiles: i32,
+        56..60 => #[doc = "`k / 128`."] num_k_groups: i32,
+        60..64 => #[doc = "`num_k_groups * 4`."] total_chunks: i32,
+        64..68 => #[doc = "`ceil(m / 128)`."] num_m_wgs: i32,
+        68..72 => #[doc = "`ceil(num_n_tiles / 8)`."] num_n_wgs: i32,
+    }
+}
+
+pod_abi_struct! {
+    /// 88-byte by-value parameter block for `launch_inkling_o_proj_sconv_res`.
+    pub struct InklingOProjSconvResParams (size = 88, align = 8) {
+        0..8 => #[doc = "Input FP16 attention output `[q_dim]`."] x: u64,
+        8..16 => #[doc = "Packed `W4A16_G128` O-projection weights."] o_w: u64,
+        16..24 => #[doc = "FP16 O-projection group scales."] o_s: u64,
+        24..32 => #[doc = "FP32 static 4-tap sconv weights."] w_static: u64,
+        32..40 => #[doc = "FP16 16-slot sconv history ring."] ring: u64,
+        40..48 => #[doc = "Optional FP16 residual input `[hidden]`."] res_in: u64,
+        48..56 => #[doc = "Output FP16 `[hidden]`."] out: u64,
+        56..64 => #[doc = "Optional device pointer holding token position (`0` uses `pos_imm`)."] pos_dev: u64,
+        64..68 => #[doc = "Hidden dimension (`% 16 == 0`)."] hidden: i32,
+        68..72 => #[doc = "Attention input width (`% 128 == 0`)."] q_dim: i32,
+        72..76 => #[doc = "Immediate token position when `pos_dev == 0`."] pos_imm: i32,
+        76..80 => #[doc = "`hidden / 16`."] num_n_tiles: i32,
+        80..84 => #[doc = "`q_dim / 128`."] num_k_groups: i32,
+        84..88 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
+    }
+}

@@ -6,9 +6,9 @@ use std::path::Path;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{DFlash2Config, ModelConfig, TensorDType};
 use xedeek_l0::{
-    DevBufRef, Dflash2FusedConvFinishRmsnormArgs, Dflash2FusedConvProjPrepArgs,
+    DevBufRef, Dflash2FusedConvFinishRmsnormParams, Dflash2FusedConvProjPrepArgs,
     Dflash2FusedQkvBidirAttnParams, Dflash2FusedRmsnormConvPrepParams, Dflash2Kernels,
-    Dflash2KvAppendArgs, Dflash2RmsnormF32ToF16Params, Dflash2SelectorGatesArgs,
+    Dflash2KvAppendParams, Dflash2RmsnormF32ToF16Params, Dflash2SelectorGatesArgs,
     Dflash2TopkCandidatesArgs, ImmediateList, KernelCatalog, L0Context, MiscKernels,
     PinnedHostBuffer, TypedResidual, W4a16Kernels,
 };
@@ -308,11 +308,11 @@ impl DFlash2Runner {
             }
             Dflash2Kernels::new(cat).dflash2_kv_append(
                 list,
-                &Dflash2KvAppendArgs {
+                &Dflash2KvAppendParams {
                     kv_in: st.ws.ctx_kv_tmp.addr,
-                    k_norm: lw.k_norm.opt_addr(),
-                    rope_lo: Some(st.ws.rope_lo.addr),
-                    rope_hi: Some(st.ws.rope_hi.addr),
+                    k_norm: lw.k_norm.opt_addr().unwrap_or(0),
+                    rope_lo: st.ws.rope_lo.addr,
+                    rope_hi: st.ws.rope_hi.addr,
                     k_ctx: st.d_k_ctx[l].addr,
                     v_ctx: st.d_v_ctx[l].addr,
                     m: cm as i32,
@@ -320,6 +320,7 @@ impl DFlash2Runner {
                     n_kv_heads: st.cfg.num_key_value_heads as i32,
                     kv_ring_cap: st.kv_ring_cap as i32,
                     rms_eps: st.cfg.rms_norm_eps,
+                    ..Default::default()
                 },
             )?;
         }
@@ -699,18 +700,19 @@ impl DFlash2Runner {
         let h = st.cfg.hidden_size as i32;
         Dflash2Kernels::new(cat).dflash2_fused_conv_finish_rmsnorm(
             list,
-            &Dflash2FusedConvFinishRmsnormArgs {
+            &Dflash2FusedConvFinishRmsnormParams {
                 x_in: ws.conv_tmp.addr,
-                base_kernel_finish: conv.map(|c| c.base.offset_bytes((h as usize) * 4).addr),
-                delta_kernels: conv.map(|_| ws.conv_delta.addr),
+                base_kernel_finish: conv.map_or(0, |c| c.base.offset_bytes((h as usize) * 4).addr),
+                delta_kernels: conv.map_or(0, |_| ws.conv_delta.addr),
                 residual_f32: ws.residual.addr,
                 norm_w: next_norm,
                 out_norm_f16: ws.norm.addr,
                 block_size: st.ext.block_size as i32,
                 hidden: h,
-                eps: st.cfg.rms_norm_eps,
                 norm_row_offset: rows.0,
                 norm_rows: rows.1,
+                eps: st.cfg.rms_norm_eps,
+                ..Default::default()
             },
         )?;
         Ok(())

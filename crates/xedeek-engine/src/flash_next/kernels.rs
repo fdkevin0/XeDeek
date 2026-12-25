@@ -2,8 +2,8 @@
 
 use xedeek_core::{AttnGateType, ModelConfig};
 use xedeek_l0::{
-    AttnKernels, ComputeSink, DevBufMut, DeviceArena, GqaDecode256Args, KernelCatalog, L0Result,
-    PagedKvBufs, QknormPropeKvwriteParams, QknormPropeKvwriteWithIdxParams,
+    AttnKernels, ComputeSink, DevBufMut, DeviceArena, Gqa256Params, KernelCatalog, L0Result,
+    PagedKvBufs, QknormPropeKvwriteParams, QknormPropeKvwriteWithIdxParams, QsaIndexerPrepQkParams,
     QsaIndexerScoreTopkParams, TypedResidual, W4a16Kernels,
 };
 
@@ -262,22 +262,21 @@ pub(crate) fn dispatch_qsa_indexer<S: ComputeSink + ?Sized>(
         scale: 1.0 / (128.0_f32).sqrt(),
         ..Default::default()
     };
+    let mut prep = QsaIndexerPrepQkParams {
+        qk_f16: idx_qk,
+        q_norm: iqn.unwrap_or(0),
+        k_norm: ikn.unwrap_or(0),
+        q_idx_out: q_idx.unwrap_or(0),
+        k_idx_cache: k_idx_cache.opt_addr().unwrap_or(0),
+        m,
+        pos_start_imm: pos,
+        compress: comp,
+        eps,
+        ..Default::default()
+    };
     if batched {
-        let kc = Some(ws.qsa_k_idx_causal.addr);
-        attn.qsa_indexer_prep_qk_batched(
-            sink,
-            idx_qk,
-            iqn,
-            ikn,
-            q_idx,
-            k_idx_cache.opt_addr(),
-            kc,
-            m,
-            pos,
-            None,
-            comp,
-            eps,
-        )?;
+        prep.k_idx_causal_out = ws.qsa_k_idx_causal.addr;
+        attn.qsa_indexer_prep_qk_batched(sink, &prep)?;
         (
             sp.k_idx_causal,
             sp.m,
@@ -287,19 +286,7 @@ pub(crate) fn dispatch_qsa_indexer<S: ComputeSink + ?Sized>(
         ) = (ws.qsa_k_idx_causal.addr, m, pos, max_blocks, budget);
         attn.qsa_indexer_score_topk_batched(sink, &sp, 0)
     } else {
-        attn.qsa_indexer_prep_qk(
-            sink,
-            idx_qk,
-            iqn,
-            ikn,
-            q_idx,
-            k_idx_cache.opt_addr(),
-            m,
-            pos,
-            None,
-            comp,
-            eps,
-        )?;
+        attn.qsa_indexer_prep_qk(sink, &prep)?;
         sp.kv_len_imm = pos + m;
         attn.qsa_indexer_score_topk(sink, &sp, 0)
     }
@@ -315,46 +302,28 @@ pub(crate) fn dispatch_gqa_256<S: ComputeSink + ?Sized>(
     (m, pos_start): (i32, i32),
     use_split: bool,
 ) -> L0Result<()> {
-    let (nh, nkv, gt, attn) = (
-        cfg.num_attention_heads as i32,
-        cfg.num_key_value_heads as i32,
-        cfg.attn_gate_type,
-        AttnKernels::new(cat),
-    );
-    if m > 8 {
-        return attn.gqa_prefill_256(
-            sink,
-            q_rot,
-            attn_gate,
-            kv.k_pages,
-            kv.k_scales,
-            kv.v_pages,
-            kv.v_scales,
-            kv.page_table,
-            attn_out,
-            m,
-            pos_start,
-            nh,
-            nkv,
-            gt,
-        );
-    }
-    let args = GqaDecode256Args {
+    let (gt, attn) = (cfg.attn_gate_type, AttnKernels::new(cat));
+    let params = Gqa256Params {
         q_rot,
-        attn_gate,
-        kv,
-        attn_out,
+        attn_gate: attn_gate.unwrap_or(0),
+        k_pages: kv.k_pages,
+        k_scales: kv.k_scales,
+        v_pages: kv.v_pages,
+        v_scales: kv.v_scales,
+        page_table: kv.page_table,
+        out: attn_out,
         m,
         pos_start_imm: pos_start,
-        pos_start_dev: None,
-        n_heads: nh,
-        n_kv_heads: nkv,
-        gate_type: gt,
+        n_heads: cfg.num_attention_heads as i32,
+        n_kv_heads: cfg.num_key_value_heads as i32,
+        ..Default::default()
     };
-    if use_split {
-        attn.gqa_decode_256_split(sink, &args, split_scratch, None, None, &[])
+    if m > 8 {
+        attn.gqa_prefill_256(sink, &params, gt)
+    } else if use_split {
+        attn.gqa_decode_256_split(sink, &params, gt, split_scratch, None, None, &[])
     } else {
-        attn.gqa_decode_256(sink, &args, None, &[])
+        attn.gqa_decode_256(sink, &params, gt, None, &[])
     }
 }
 

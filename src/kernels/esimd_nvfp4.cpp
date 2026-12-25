@@ -215,41 +215,37 @@ inline sycl::event launch_nvfp4_dpas_verify_slm(sycl::queue& q, const sycl::half
       });
 }
 
-inline sycl::event launch_nvfp4_dpas_prefill(sycl::queue& q, const sycl::half* x,
-                                             const uint32_t* qweight, const uint8_t* scales,
-                                             float global_scale, sycl::half* y, int m, int n, int k,
-                                             const sycl::half* residual_add) {
+inline sycl::event launch_nvfp4_dpas_prefill(sycl::queue& q, ::xedeek::Nvfp4DpasPrefillParams p) {
   constexpr int kTileN = Nvfp4G16Spec::kTileN, kLocalN = 16;
-  const int num_n_tiles = n / kTileN;
-  const int num_k_blocks = k / Nvfp4G16Spec::kKBlock;
-  const int m_blocks = (m + 7) / 8;
-  const int n_wgs = (num_n_tiles + kLocalN - 1) / kLocalN;
+  const int m_blocks = (p.m + 7) / 8;
+  const int n_wgs = (p.num_n_tiles + kLocalN - 1) / kLocalN;
 
   return q.parallel_for(
       sycl::nd_range<2>(
           sycl::range<2>(static_cast<size_t>(m_blocks), static_cast<size_t>(n_wgs) * kLocalN),
           sycl::range<2>(1, kLocalN)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<1024u>();
         const int mb = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(1));
         const int nt = static_cast<int>(item.get_group(1)) * kLocalN + lid;
         const int m_base = mb * 8;
-        const bool valid_nt = (nt < num_n_tiles);
+        const bool valid_nt = (nt < p.num_n_tiles);
         const int a_row_rel = lid / 2, a_col_off = (lid & 1) * 32, g_base = (lid & 1) * 2;
-        const int a_row_clamped = ((m_base + a_row_rel) < m) ? (m_base + a_row_rel) : (m - 1);
+        const int a_row_clamped = ((m_base + a_row_rel) < p.m) ? (m_base + a_row_rel) : (p.m - 1);
 
         esimd::simd<float, 64> C0 = 0.0f, C1 = 0.0f;
-        const size_t tile_w_base = static_cast<size_t>(valid_nt ? nt : 0) * num_k_blocks * 128u;
-        const size_t tile_s_base = static_cast<size_t>(valid_nt ? nt : 0) * num_k_blocks * 64u;
+        const size_t tile_w_base = static_cast<size_t>(valid_nt ? nt : 0) * p.num_k_blocks * 128u;
+        const size_t tile_s_base = static_cast<size_t>(valid_nt ? nt : 0) * p.num_k_blocks * 64u;
+        const auto* x_p = static_cast<const sycl::half*>(p.x);
+        const auto* s_p = static_cast<const uint8_t*>(p.scales);
 #pragma nounroll
-        for (int kb = 0; kb < num_k_blocks; ++kb) {
-          const int kk = k;
-          fp4::slm_stage_a_8x64(x, a_row_clamped, kk, kb, a_col_off, g_base, a_row_rel);
+        for (int kb = 0; kb < p.num_k_blocks; ++kb) {
+          fp4::slm_stage_a_8x64(x_p, a_row_clamped, p.k, kb, a_col_off, g_base, a_row_rel);
           esimd::barrier();
           if (valid_nt) {
-            const uint8_t* s_kb = scales + tile_s_base + static_cast<size_t>(kb) * 64u;
-            const uint32_t* w_kb = qweight + tile_w_base + static_cast<size_t>(kb) * 128u;
+            const uint8_t* s_kb = s_p + tile_s_base + static_cast<size_t>(kb) * 64u;
+            const uint32_t* w_kb = p.qweight + tile_w_base + static_cast<size_t>(kb) * 128u;
 #pragma nounroll
             for (int g = 0; g < 4; ++g) {
               const auto A =
@@ -260,11 +256,13 @@ inline sycl::event launch_nvfp4_dpas_prefill(sycl::queue& q, const sycl::half* x
           esimd::barrier();
         }
         if (valid_nt) {
-          const int valid_m = ((m - m_base) < 8) ? (m - m_base) : 8;
+          const int valid_m = ((p.m - m_base) < 8) ? (p.m - m_base) : 8;
+          const auto* res_p = static_cast<const sycl::half*>(p.residual_add);
+          auto* y_p = static_cast<sycl::half*>(p.y);
           for (int r = 0; r < valid_m; ++r) {
-            const float gs = global_scale;
-            const size_t y_off = static_cast<size_t>(m_base + r) * n + nt * kTileN;
-            store_nvfp4_tile16(moe_detail::join_dpas_row16(C0, C1, r), gs, residual_add, y, y_off);
+            const size_t y_off = static_cast<size_t>(m_base + r) * p.n + nt * kTileN;
+            store_nvfp4_tile16(moe_detail::join_dpas_row16(C0, C1, r), p.global_scale, res_p, y_p,
+                               y_off);
           }
         }
       });

@@ -24,9 +24,8 @@ pub(crate) use executor::{
 };
 pub(crate) use kernels::{
     dispatch_grouped_moe_pair, dispatch_moe_dn_grouped, dispatch_moe_dn_m1,
-    dispatch_moe_gu_grouped, dispatch_moe_gu_m1, dispatch_router_512_topk, GroupedMoeDispatch,
-    GroupedMoeIo, HotExpertAddrs, HotExpertBiases, M1MoeDispatch, MoeActivation, Router512Dispatch,
-    Router512Mode,
+    dispatch_moe_gu_grouped, dispatch_moe_gu_m1, GroupedMoeDispatch, GroupedMoeIo, HotExpertAddrs,
+    HotExpertBiases, M1MoeDispatch, MoeActivation, Router512Dispatch, Router512Mode,
 };
 pub(crate) use meta::{
     build_batch_hot_meta_dev, build_prefill_hot_meta_dev, pack_prefill_chunk_hot_and_cold,

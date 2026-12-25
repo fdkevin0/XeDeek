@@ -355,152 +355,133 @@ inline sycl::event launch_q8_lm_head_verify_slm(sycl::queue& q, const sycl::half
 }
 
 template <int SPLIT_K>
-inline sycl::event launch_q8_g128_linear_f16_slm(sycl::queue& q, const sycl::half* x,
-                                                 const uint32_t* qweight, const sycl::half* scales,
-                                                 sycl::half* out, int m, int out_features,
-                                                 int in_features, const sycl::half* bias = nullptr,
-                                                 const sycl::half* residual_add = nullptr) {
+inline sycl::event launch_q8_g128_linear_f16_slm(sycl::queue& q,
+                                                 const ::xedeek::Q8G128LinearParams& p) {
   static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4 || SPLIT_K == 8);
   constexpr int kTileN = Q8G128Spec::kTileN;
   constexpr int kWgTiles = 16 / SPLIT_K;
   constexpr int kLocal = kWgTiles * SPLIT_K;
-  const int num_n_tiles = out_features / kTileN;
-  const int num_wgs_n = (num_n_tiles + kWgTiles - 1) / kWgTiles;
-  const int num_k_groups = in_features / Q8G128Spec::kGroupSize;
-  const int kg_per_split = (num_k_groups + SPLIT_K - 1) / SPLIT_K;
+  const int num_wgs_n = (p.num_n_tiles + kWgTiles - 1) / kWgTiles;
 
   return q.parallel_for(
       sycl::nd_range<2>(
-          sycl::range<2>(static_cast<size_t>(m), static_cast<size_t>(num_wgs_n) * kLocal),
+          sycl::range<2>(static_cast<size_t>(p.m), static_cast<size_t>(num_wgs_n) * kLocal),
           sycl::range<2>(1, kLocal)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         int row_m = 0, nt = 0;
         esimd::simd<float, kTileN> sum;
-        if (q8_g128_slm_m1_accum<SPLIT_K, kWgTiles>(item, kg_per_split, num_k_groups, num_n_tiles,
-                                                    x, in_features, qweight, scales, row_m, nt,
-                                                    sum)) {
-          const size_t out_off = static_cast<size_t>(row_m) * out_features + nt * kTileN;
-          if (bias != nullptr) {
-            sum += esimd::simd<float, kTileN>(
-                esimd::block_load<sycl::half, kTileN>(bias + nt * kTileN, kActProps));
+        if (q8_g128_slm_m1_accum<SPLIT_K, kWgTiles>(
+                item, p.kg_per_split, p.num_k_groups, p.num_n_tiles,
+                static_cast<const sycl::half*>(p.x), p.in_features, p.qweight,
+                static_cast<const sycl::half*>(p.scales), row_m, nt, sum)) {
+          const size_t out_off = static_cast<size_t>(row_m) * p.out_features + nt * kTileN;
+          if (p.bias != nullptr) {
+            sum += esimd::simd<float, kTileN>(esimd::block_load<sycl::half, kTileN>(
+                static_cast<const sycl::half*>(p.bias) + nt * kTileN, kActProps));
           }
-          q8_store_linear_tile16(sum, residual_add, out, out_off, xedeek::esimd_lsc::kAlign32);
+          q8_store_linear_tile16(sum, static_cast<const sycl::half*>(p.residual_add),
+                                 static_cast<sycl::half*>(p.out), out_off,
+                                 xedeek::esimd_lsc::kAlign32);
         }
       });
 }
 
 template <int M_TILE, int SPLIT_K>
-inline sycl::event launch_q8_g128_linear_f16_verify_slm(sycl::queue& q, const sycl::half* x,
-                                                        const uint32_t* qweight,
-                                                        const sycl::half* scales, sycl::half* out,
-                                                        int out_features, int in_features,
-                                                        const sycl::half* bias = nullptr,
-                                                        const sycl::half* residual_add = nullptr) {
+inline sycl::event launch_q8_g128_linear_f16_verify_slm(sycl::queue& q,
+                                                        const ::xedeek::Q8G128LinearParams& p) {
   static_assert(M_TILE >= 2 && M_TILE <= 8);
   static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4 || SPLIT_K == 8);
   constexpr int kTileN = Q8G128Spec::kTileN;
   constexpr int kWgTiles = 16 / SPLIT_K;
   constexpr int kLocal = kWgTiles * SPLIT_K;
-  const int num_n_tiles = out_features / kTileN;
-  const int num_wgs = (num_n_tiles + kWgTiles - 1) / kWgTiles;
-  const int num_k_groups = in_features / Q8G128Spec::kGroupSize;
-  const int kg_per_split = (num_k_groups + SPLIT_K - 1) / SPLIT_K;
+  const int num_wgs = (p.num_n_tiles + kWgTiles - 1) / kWgTiles;
 
-  return q.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
-                        sycl::range<1>(kLocal)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        int nt = 0;
-        esimd::simd<float, kTileN> acc[M_TILE];
-        if (q8_g128_slm_verify_accum<M_TILE, SPLIT_K>(item, kg_per_split, num_k_groups, num_n_tiles,
-                                                      qweight, x, in_features, scales, nt, acc)) {
-          esimd::simd<float, kTileN> b_vec = 0.0f;
-          if (bias != nullptr) {
-            b_vec = esimd::block_load<sycl::half, kTileN>(bias + nt * kTileN, kActProps);
-          }
+  return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
+                                          sycl::range<1>(kLocal)),
+                        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                          int nt = 0;
+                          esimd::simd<float, kTileN> acc[M_TILE];
+                          if (q8_g128_slm_verify_accum<M_TILE, SPLIT_K>(
+                                  item, p.kg_per_split, p.num_k_groups, p.num_n_tiles, p.qweight,
+                                  static_cast<const sycl::half*>(p.x), p.in_features,
+                                  static_cast<const sycl::half*>(p.scales), nt, acc)) {
+                            esimd::simd<float, kTileN> b_vec = 0.0f;
+                            if (p.bias != nullptr) {
+                              b_vec = esimd::block_load<sycl::half, kTileN>(
+                                  static_cast<const sycl::half*>(p.bias) + nt * kTileN, kActProps);
+                            }
+                            const auto* res_p = static_cast<const sycl::half*>(p.residual_add);
+                            auto* out_p = static_cast<sycl::half*>(p.out);
 #pragma unroll
-          for (int r = 0; r < M_TILE; ++r) {
-            const size_t out_off = static_cast<size_t>(r) * out_features + nt * kTileN;
-            q8_store_linear_tile16(acc[r] + b_vec, residual_add, out, out_off,
-                                   xedeek::esimd_lsc::kAlign32);
-          }
-        }
-      });
+                            for (int r = 0; r < M_TILE; ++r) {
+                              const size_t out_off =
+                                  static_cast<size_t>(r) * p.out_features + nt * kTileN;
+                              q8_store_linear_tile16(acc[r] + b_vec, res_p, out_p, out_off,
+                                                     xedeek::esimd_lsc::kAlign32);
+                            }
+                          }
+                        });
 }
 
-inline sycl::event launch_q8_g128_dpas_prefill_slm(sycl::queue& q, const sycl::half* x,
-                                                   const uint32_t* qweight,
-                                                   const sycl::half* scales, sycl::half* out, int m,
-                                                   int out_features, int in_features,
-                                                   const sycl::half* bias = nullptr,
-                                                   const sycl::half* residual_add = nullptr) {
+inline sycl::event launch_q8_g128_dpas_prefill_slm(sycl::queue& q,
+                                                   const ::xedeek::Q8G128LinearParams& p) {
   constexpr int kTileN = Q8G128Spec::kTileN;
-  constexpr int kBM = 128;
-  constexpr int kBNTiles = 8;
-
-  const int num_n_tiles = out_features / kTileN;
-  const int num_k_groups = in_features / Q8G128Spec::kGroupSize;
-  const int total_chunks = num_k_groups * 4;
-  const int num_m_wgs = (m + kBM - 1) / kBM;
-  const int num_n_wgs = (num_n_tiles + kBNTiles - 1) / kBNTiles;
-  const int total_wgs = num_m_wgs * num_n_wgs;
+  const int total_wgs = p.num_m_wgs * p.num_n_wgs;
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * 32u), sycl::range<1>(32)),
-      [num_n_wgs, num_m_wgs, num_n_tiles, m, in_features, num_k_groups, scales, qweight, x,
-       total_chunks, bias, out_features, residual_add, out](sycl::nd_item<1> item)
-          SYCL_ESIMD_KERNEL {
-            dpas_prefill_slm_128x128_kernel<Q8PrefillSlmTrait>(
-                item, num_m_wgs, num_n_wgs, num_n_tiles, m, in_features, num_k_groups, total_chunks,
-                x, qweight, scales,
-                [&](int row, int my_nt, esimd::simd<float, 16> sum) SYCL_ESIMD_FUNCTION {
-                  if (bias != nullptr) {
-                    sum += esimd::simd<float, 16>(
-                        esimd::block_load<sycl::half, 16>(bias + my_nt * kTileN, kActProps));
-                  }
-                  const size_t out_off = static_cast<size_t>(row) * out_features + my_nt * kTileN;
-                  q8_store_linear_tile16(sum, residual_add, out, out_off, kStoreStreamingProps);
-                });
-          });
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        dpas_prefill_slm_128x128_kernel<Q8PrefillSlmTrait>(
+            item, p.num_m_wgs, p.num_n_wgs, p.num_n_tiles, p.m, p.in_features, p.num_k_groups,
+            p.num_k_groups * 4, static_cast<const sycl::half*>(p.x), p.qweight,
+            static_cast<const sycl::half*>(p.scales),
+            [&](int row, int my_nt, esimd::simd<float, 16> sum) SYCL_ESIMD_FUNCTION {
+              if (p.bias != nullptr) {
+                sum += esimd::simd<float, 16>(esimd::block_load<sycl::half, 16>(
+                    static_cast<const sycl::half*>(p.bias) + my_nt * kTileN, kActProps));
+              }
+              const size_t out_off = static_cast<size_t>(row) * p.out_features + my_nt * kTileN;
+              q8_store_linear_tile16(sum, static_cast<const sycl::half*>(p.residual_add),
+                                     static_cast<sycl::half*>(p.out), out_off,
+                                     kStoreStreamingProps);
+            });
+      });
 }
 
 template <int SPLIT_K>
-inline sycl::event launch_q8_g128_gate_up_silu_f16_slm(sycl::queue& q, const sycl::half* x,
-                                                       const uint32_t* gate_qw,
-                                                       const sycl::half* gate_sc,
-                                                       const uint32_t* up_qw,
-                                                       const sycl::half* up_sc, sycl::half* out,
-                                                       int m, int inter_features, int in_features) {
+inline sycl::event launch_q8_g128_gate_up_silu_f16_slm(sycl::queue& q,
+                                                       const ::xedeek::Q8GateUpSiluParams& p) {
   static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4 || SPLIT_K == 8);
   constexpr int kTileN = Q8G128Spec::kTileN;
   constexpr int kGroup = Q8G128Spec::kGroupSize;
   constexpr int kSubs = Q8G128Spec::kSubsPerGroup;
   constexpr int kWgTiles = 16 / SPLIT_K;
   constexpr int kLocal = kWgTiles * SPLIT_K;
-  constexpr uint32_t kHalfSlmBytes = static_cast<uint32_t>(kLocal * kTileN * sizeof(float));
+  static constexpr uint32_t kHalfSlmBytes = static_cast<uint32_t>(kLocal * kTileN * sizeof(float));
 
-  const int num_n_tiles = inter_features / kTileN;
-  const int num_wgs_n = (num_n_tiles + kWgTiles - 1) / kWgTiles;
-  const int num_k_groups = in_features / kGroup;
-  const int kg_per_split = (num_k_groups + SPLIT_K - 1) / SPLIT_K;
+  const int num_wgs_n = (p.num_n_tiles + kWgTiles - 1) / kWgTiles;
 
   return q.parallel_for(
       sycl::nd_range<2>(
-          sycl::range<2>(static_cast<size_t>(m), static_cast<size_t>(num_wgs_n) * kLocal),
+          sycl::range<2>(static_cast<size_t>(p.m), static_cast<size_t>(num_wgs_n) * kLocal),
           sycl::range<2>(1, kLocal)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         if constexpr (SPLIT_K > 1) esimd::slm_init<2u * kHalfSlmBytes>();
         const int row_m = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(1));
         int local_nt = 0, s = 0, nt = 0, kg_begin = 0, kg_end = 0;
-        q8_splitk_bounds<SPLIT_K, kWgTiles>(static_cast<int>(item.get_group(1)), lid, kg_per_split,
-                                            num_k_groups, local_nt, s, nt, kg_begin, kg_end);
+        q8_splitk_bounds<SPLIT_K, kWgTiles>(static_cast<int>(item.get_group(1)), lid,
+                                            p.kg_per_split, p.num_k_groups, local_nt, s, nt,
+                                            kg_begin, kg_end);
 
         esimd::simd<float, kTileN> gate_acc = 0.0f, up_acc = 0.0f;
-        if (nt < num_n_tiles && kg_begin < kg_end) {
-          const sycl::half* x_row = x + static_cast<size_t>(row_m) * in_features;
-          const size_t tile_w_base = static_cast<size_t>(nt) * num_k_groups * (kSubs * kTileN);
-          const size_t tile_s_base = static_cast<size_t>(nt) * num_k_groups * kTileN;
+        if (nt < p.num_n_tiles && kg_begin < kg_end) {
+          const sycl::half* x_row =
+              static_cast<const sycl::half*>(p.x) + static_cast<size_t>(row_m) * p.in_features;
+          const auto* gsc_p = static_cast<const sycl::half*>(p.gate_sc);
+          const auto* usc_p = static_cast<const sycl::half*>(p.up_sc);
+          const size_t tile_w_base = static_cast<size_t>(nt) * p.num_k_groups * (kSubs * kTileN);
+          const size_t tile_s_base = static_cast<size_t>(nt) * p.num_k_groups * kTileN;
           for (int kg = kg_begin; kg < kg_end; ++kg) {
             const sycl::half* x_ptr = x_row + static_cast<size_t>(kg) * kGroup;
             const size_t kg_w_off = tile_w_base + static_cast<size_t>(kg) * (kSubs * kTileN);
@@ -509,9 +490,9 @@ inline sycl::event launch_q8_g128_gate_up_silu_f16_slm(sycl::queue& q, const syc
               esimd::simd<float, 16> xf =
                   esimd::block_load<sycl::half, 16>(x_ptr + chunk * 16, kActProps);
               auto g64 =
-                  esimd::block_load<uint32_t, 64>(gate_qw + kg_w_off + chunk * 64, kWeightProps);
+                  esimd::block_load<uint32_t, 64>(p.gate_qw + kg_w_off + chunk * 64, kWeightProps);
               auto u64 =
-                  esimd::block_load<uint32_t, 64>(up_qw + kg_w_off + chunk * 64, kWeightProps);
+                  esimd::block_load<uint32_t, 64>(p.up_qw + kg_w_off + chunk * 64, kWeightProps);
 #pragma unroll
               for (int sub = 0; sub < 4; ++sub) {
                 const float x0 = static_cast<float>(xf[sub * 4 + 0]);
@@ -524,9 +505,9 @@ inline sycl::event launch_q8_g128_gate_up_silu_f16_slm(sycl::queue& q, const syc
             }
             const size_t s_off = tile_s_base + static_cast<size_t>(kg) * kTileN;
             gate_acc += g_grp * esimd::simd<float, kTileN>(esimd::block_load<sycl::half, kTileN>(
-                                    gate_sc + s_off, kScaleProps));
+                                    gsc_p + s_off, kScaleProps));
             up_acc += u_grp * esimd::simd<float, kTileN>(esimd::block_load<sycl::half, kTileN>(
-                                  up_sc + s_off, kScaleProps));
+                                  usc_p + s_off, kScaleProps));
           }
         }
         if constexpr (SPLIT_K > 1) {
@@ -543,10 +524,11 @@ inline sycl::event launch_q8_g128_gate_up_silu_f16_slm(sycl::queue& q, const syc
             up_acc += esimd::slm_block_load<float, kTileN>(kHalfSlmBytes + off);
           }
         }
-        if (nt < num_n_tiles) {
+        if (nt < p.num_n_tiles) {
           const auto y = (gate_acc / (1.0f + esimd::exp(-gate_acc))) * up_acc;
-          const size_t out_off = static_cast<size_t>(row_m) * inter_features + nt * kTileN;
-          esimd::block_store<sycl::half, kTileN>(out + out_off, esimd::simd<sycl::half, kTileN>(y),
+          const size_t out_off = static_cast<size_t>(row_m) * p.inter_features + nt * kTileN;
+          esimd::block_store<sycl::half, kTileN>(static_cast<sycl::half*>(p.out) + out_off,
+                                                 esimd::simd<sycl::half, kTileN>(y),
                                                  xedeek::esimd_lsc::kAlign32);
         }
       });

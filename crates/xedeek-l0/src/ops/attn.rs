@@ -8,9 +8,9 @@ use crate::launch_args;
 use crate::module::LaunchArgs;
 use crate::ops_common::{ceil_div, check_gqa_dims, check_grid_u32, resolve_gate};
 use crate::pack::pod_abi::{
-    FusedQknormRopeKvwriteParams, GqaFlashDecodeParams, GqaSparseDecode256Params,
-    GqaUsmSparseDecode256Params, QknormPropeKvwriteParams, QknormPropeKvwriteWithIdxParams,
-    QsaIndexerScoreTopkParams,
+    FusedQknormRopeKvwriteParams, Gqa256Params, GqaFlashDecodeParams, GqaSparseDecode256Params,
+    GqaUsmSparseDecode256Params, GqaXmxPrefill128Params, QknormPropeKvwriteParams,
+    QknormPropeKvwriteWithIdxParams, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams,
 };
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
@@ -25,32 +25,6 @@ define_args! {
         "Device address of V cache pages." v_pages: u64,
         "Device address of V page quantization scales." v_scales: u64,
         "Device address of logical-to-physical page table." page_table: u64,
-    }
-
-    /// Typed arguments for [`AttnKernels::gqa_decode_256`] and [`AttnKernels::gqa_decode_256_split`].
-    pub struct GqaDecode256Args {
-        "Rotated Q input `[m, n_heads * 256]` FP16." q_rot: u64,
-        "Optional attention output gate tensor." attn_gate: Option<u64>,
-        "Paged KV cache buffers." kv: PagedKvBufs,
-        "Attention output `[m, n_heads * 256]` FP16." attn_out: u64,
-        "Token count (`m > 0`)." m: i32,
-        "Immediate starting position." pos_start_imm: i32,
-        "Optional device-side starting position override." pos_start_dev: Option<u64>,
-        "Query head count." n_heads: i32,
-        "KV head count." n_kv_heads: i32,
-        "Output gate activation type." gate_type: AttnGateType,
-    }
-
-    /// Typed arguments for [`AttnKernels::gqa_xmx_prefill_128`].
-    pub struct GqaXmxPrefill128Args {
-        "Rotated Q input `[m, n_heads * 128]` FP16." q_rot: u64,
-        "Paged KV cache buffers." kv: PagedKvBufs,
-        "Attention output `[m, n_heads * 128]` FP16." attn_out: u64,
-        "Query token count (`m > 0`)." m: i32,
-        "Starting token position." pos_start: i32,
-        "Query head count." n_heads: i32,
-        "KV head count." n_kv_heads: i32,
-        "`true` for `Q4_0` KV cache, `false` for `Q8_0`." is_q4: bool,
     }
 }
 
@@ -161,21 +135,25 @@ impl AttnKernels<'_> {
     pub fn gqa_decode_256<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &GqaDecode256Args,
+        p: &Gqa256Params,
+        gate_type: AttnGateType,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
         check_gqa_dims("gqa_decode_256", p.m, p.n_heads, p.n_kv_heads)?;
-        let (has_gate, gate_idx) = resolve_gate(p.attn_gate, p.gate_type);
+        let (has_gate, gate_idx) = resolve_gate(opt_ptr(p.attn_gate), gate_type);
+        let mut params = *p;
+        if !has_gate {
+            params.attn_gate = 0;
+        }
+        params.gqa_ratio = p.n_heads / p.n_kv_heads;
+        params.q_dim = p.n_heads * 256;
+        params.q_wg_tiles = 0;
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa256Decode { gate_idx },
             1d(GQA256_SPLITS, (p.m * p.n_heads) as u32),
-            [
-                i32: p.n_heads, i32: p.n_heads / p.n_kv_heads, opt: p.pos_start_dev, i32: p.pos_start_imm,
-                ptr: p.q_rot, i32: p.n_heads * 256, ptr: p.kv.page_table, i32: p.n_kv_heads,
-                ptr: p.kv.k_scales, ptr: p.kv.v_scales, ptr: p.kv.k_pages, ptr: p.kv.v_pages,
-                if has_gate => { opt: p.attn_gate }, ptr: p.attn_out,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -234,10 +212,15 @@ impl AttnKernels<'_> {
     }
 
     /// Launch 2-Stage GQA-Grouped Split-KV `head_dim=256` FlashDecoding.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "split launcher takes params, gate_type, scratch buffer, and dual event sync"
+    )]
     pub fn gqa_decode_256_split<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &GqaDecode256Args,
+        p: &Gqa256Params,
+        gate_type: AttnGateType,
         split_scratch: u64,
         s1_signal: Option<&Event>,
         signal: Option<&Event>,
@@ -246,14 +229,16 @@ impl AttnKernels<'_> {
         check_gqa_dims("gqa_decode_256_split", p.m, p.n_heads, p.n_kv_heads)?;
         let gqa_ratio = p.n_heads / p.n_kv_heads;
         if gqa_ratio > 16 {
-            return self.gqa_decode_256(sink, p, signal, wait);
+            return self.gqa_decode_256(sink, p, gate_type, signal, wait);
         }
-        let args_s1 = launch_args![
-            i32: gqa_ratio, i32: p.n_kv_heads, opt: p.pos_start_dev, i32: p.pos_start_imm,
-            ptr: p.q_rot, i32: p.n_heads * 256, ptr: p.kv.page_table, ptr: p.kv.k_scales,
-            ptr: p.kv.v_scales, ptr: p.kv.k_pages, ptr: p.kv.v_pages, i32: p.m, i32: p.n_heads,
-            ptr: split_scratch,
-        ];
+        let mut params_s1 = *p;
+        params_s1.attn_gate = 0;
+        params_s1.out = split_scratch;
+        params_s1.gqa_ratio = gqa_ratio;
+        params_s1.q_dim = p.n_heads * 256;
+        params_s1.q_wg_tiles = 0;
+        params_s1.pad = 0;
+        let args_s1 = launch_args![pod: &params_s1.to_le_bytes()];
         self.launch_split_s1_s2(
             sink,
             p.m,
@@ -265,9 +250,9 @@ impl AttnKernels<'_> {
             ),
             &args_s1,
             split_scratch,
-            p.attn_gate,
-            p.attn_out,
-            p.gate_type,
+            opt_ptr(p.attn_gate),
+            p.out,
+            gate_type,
             s1_signal,
             signal,
             wait,
@@ -502,56 +487,49 @@ impl AttnKernels<'_> {
     pub fn gqa_xmx_prefill_128<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &GqaXmxPrefill128Args,
+        p: &GqaXmxPrefill128Params,
+        is_q4: bool,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
         check_gqa_dims("gqa_xmx_prefill_128", p.m, p.n_heads, p.n_kv_heads)?;
         let q_wg_tiles = ceil_div(p.m, 64);
+        let mut params = *p;
+        params.gqa_ratio = p.n_heads / p.n_kv_heads;
+        params.q_dim = p.n_heads * 128;
+        params.q_wg_tiles = q_wg_tiles;
+        params.inv_sqrt_d = 1.0f32 / (128.0f32).sqrt();
         dispatch_kernel!(
-            self.0, sink, hot: HotKernel::GqaXmxPrefill128 { is_q4: p.is_q4 },
+            self.0, sink, hot: HotKernel::GqaXmxPrefill128 { is_q4 },
             1d(16, (p.n_heads * q_wg_tiles) as u32),
-            [
-                i32: q_wg_tiles, i32: p.n_heads / p.n_kv_heads, i32: p.m, i32: p.pos_start,
-                ptr: p.q_rot, i32: p.n_heads * 128, ptr: p.kv.page_table, i32: p.n_kv_heads,
-                ptr: p.kv.k_pages, ptr: p.kv.k_scales, f32: 1.0f32 / (128.0f32).sqrt(),
-                ptr: p.kv.v_pages, ptr: p.kv.v_scales, ptr: p.attn_out,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
 
     /// Launch `head_dim == 256` XMX causal GQA FlashAttention prefill (`m > 8`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
-    )]
     pub fn gqa_prefill_256<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        q_rot: u64,
-        attn_gate: Option<u64>,
-        k_pages: u64,
-        k_scales: u64,
-        v_pages: u64,
-        v_scales: u64,
-        page_table: u64,
-        attn_out: u64,
-        m: i32,
-        pos_start: i32,
-        n_heads: i32,
-        n_kv_heads: i32,
+        p: &Gqa256Params,
         gate_type: AttnGateType,
     ) -> L0Result<()> {
-        check_gqa_dims("gqa_prefill_256", m, n_heads, n_kv_heads)?;
-        let (has_gate, gate_idx) = resolve_gate(attn_gate, gate_type);
-        let q_wg_tiles = ceil_div(m, 32);
+        check_gqa_dims("gqa_prefill_256", p.m, p.n_heads, p.n_kv_heads)?;
+        let (has_gate, gate_idx) = resolve_gate(opt_ptr(p.attn_gate), gate_type);
+        let q_wg_tiles = ceil_div(p.m, 32);
+        let mut params = *p;
+        if !has_gate {
+            params.attn_gate = 0;
+        }
+        params.pos_start_dev = 0;
+        params.gqa_ratio = p.n_heads / p.n_kv_heads;
+        params.q_dim = p.n_heads * 256;
+        params.q_wg_tiles = q_wg_tiles;
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa256Prefill { gate_idx },
-            1d(16, n_heads * q_wg_tiles),
-            [i32: q_wg_tiles, i32: n_heads / n_kv_heads, i32: m, i32: pos_start, ptr: q_rot,
-             i32: n_heads * 256, ptr: page_table, i32: n_kv_heads, ptr: k_scales, ptr: k_pages,
-             ptr: v_pages, ptr: v_scales, if has_gate => { opt: attn_gate }, ptr: attn_out]
+            1d(16, p.n_heads * q_wg_tiles),
+            [pod: &params.to_le_bytes()]
         )
     }
 
@@ -588,65 +566,49 @@ impl AttnKernels<'_> {
     }
 
     /// Normalize QSA indexer Q/K and update compressed key cache (`4Q x 128`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors flat QSA indexer Q/K prep kernel launch operands"
-    )]
     pub fn qsa_indexer_prep_qk<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        qk_f16: u64,
-        q_norm: Option<u64>,
-        k_norm: Option<u64>,
-        q_idx_out: Option<u64>,
-        k_idx_cache: Option<u64>,
-        m: i32,
-        pos_start_imm: i32,
-        pos_start_dev: Option<u64>,
-        compress: i32,
-        eps: f32,
+        p: &QsaIndexerPrepQkParams,
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            m > 0 && compress > 0,
-            "qsa_indexer_prep_qk invalid dims: m={m}, compress={compress}"
+            p.m > 0 && p.compress > 0,
+            "qsa_indexer_prep_qk invalid dims: m={}, compress={}",
+            p.m,
+            p.compress
         );
+        let mut params = *p;
+        params.k_idx_causal_out = 0;
+        params.row_stride = 5 * 128;
+        params.inv_compress = 1.0 / (p.compress as f32);
+        params.inv_hd = 1.0 / 128.0;
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::QsaIndexerPrepQk, 1d(5, 1),
-            [opt: q_idx_out, ptr: qk_f16, i32: m, i32: 5 * 128, opt: q_norm, f32: 1.0 / 128.0, f32: eps,
-             opt: k_idx_cache, opt: pos_start_dev, i32: pos_start_imm, i32: compress, opt: k_norm,
-             f32: 1.0 / (compress as f32)]
+            [pod: &params.to_le_bytes()]
         )
     }
 
     /// Batched `m`-row QSA indexer Q/K normalization + compressed K-cache update (`4Q x 128`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors flat batched QSA indexer Q/K prep kernel launch operands"
-    )]
     pub fn qsa_indexer_prep_qk_batched<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        qk_f16: u64,
-        q_norm: Option<u64>,
-        k_norm: Option<u64>,
-        q_idx_out: Option<u64>,
-        k_idx_cache: Option<u64>,
-        k_idx_causal_out: Option<u64>,
-        m: i32,
-        pos_start_imm: i32,
-        pos_start_dev: Option<u64>,
-        compress: i32,
-        eps: f32,
+        p: &QsaIndexerPrepQkParams,
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            m > 0 && compress > 0,
-            "qsa_indexer_prep_qk_batched invalid dims: m={m}, compress={compress}"
+            p.m > 0 && p.compress > 0,
+            "qsa_indexer_prep_qk_batched invalid dims: m={}, compress={}",
+            p.m,
+            p.compress
         );
+        let mut params = *p;
+        params.row_stride = 5 * 128;
+        params.inv_compress = 1.0 / (p.compress as f32);
+        params.inv_hd = 1.0 / 128.0;
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::QsaIndexerPrepQkBatched, 1d(5, 1),
-            [opt: q_idx_out, opt: q_norm, i32: m, ptr: qk_f16, i32: 5 * 128, f32: 1.0 / 128.0, f32: eps,
-             opt: k_idx_cache, opt: k_norm, opt: pos_start_dev, i32: pos_start_imm, i32: compress,
-             f32: 1.0 / (compress as f32), opt: k_idx_causal_out]
+            [pod: &params.to_le_bytes()]
         )
     }
 

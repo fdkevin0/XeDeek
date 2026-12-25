@@ -10,7 +10,7 @@ use crate::ops_common::{
 };
 use crate::pack::pod_abi::{
     MoeDownSconvResParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
-    MoeM1DownAccumParams, MoeM1GateUpParams,
+    MoeM1DownAccumParams, MoeM1GateUpParams, Nvfp4DpasPrefillParams,
 };
 use crate::{define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
@@ -71,13 +71,23 @@ impl Nvfp4Kernels<'_> {
                 signal, wait
             );
         }
+        let params = Nvfp4DpasPrefillParams {
+            x,
+            qweight,
+            scales,
+            residual_add: residual_add.unwrap_or(0),
+            y,
+            m,
+            n,
+            k,
+            num_n_tiles,
+            num_k_blocks,
+            global_scale,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Nvfp4DpasPrefill,
             2d((16, 1), (ceil_div(num_n_tiles, 16) as u32, ceil_div(m, 8) as u32)),
-            [
-                i32: num_n_tiles, i32: m, i32: num_k_blocks, i32: k, ptr: x, ptr: scales,
-                ptr: qweight, f32: global_scale, i32: n, opt: residual_add, ptr: y,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }

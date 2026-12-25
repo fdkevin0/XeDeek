@@ -181,40 +181,35 @@ inline sycl::event launch_wide_res_write(sycl::queue& q, float* streams, const s
 }
 
 // 5. NemoChonk MoE router (num_experts <= 512, top_k <= 16, sigmoid + score/logit bias + renorm * scale).
-inline sycl::event launch_nemochonk_router_topk(sycl::queue& q, const sycl::half* x,
-                                                const sycl::half* router_w,
-                                                const float* router_bias, int32_t* out_ids,
-                                                float* out_wts, int num_experts, int hidden,
-                                                int top_k, float routed_scale,
-                                                int bias_in_score_space, int m) {
+inline sycl::event launch_nemochonk_router_topk(sycl::queue& q, ::xedeek::NemoChonkRouterParams p) {
   constexpr int kLocal = 32;
-  const int num_c32 = hidden / 32;
   return q.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(m) * kLocal), sycl::range<1>(kLocal)),
-      [x, hidden, num_c32, num_experts, router_w, router_bias, top_k, routed_scale,
-       bias_in_score_space, out_ids, out_wts](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(p.m) * kLocal), sycl::range<1>(kLocal)),
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         constexpr uint32_t kMaxE = 512u;
         constexpr uint32_t kKeysOff = kMaxE * sizeof(float);
         esimd::slm_init<kMaxE * 2u * sizeof(float)>();
         const int tok = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(0));
-        const sycl::half* x_row = x + static_cast<size_t>(tok) * hidden;
+        const sycl::half* x_row =
+            static_cast<const sycl::half*>(p.x) + static_cast<size_t>(tok) * p.hidden;
+        const auto* rw_p = static_cast<const sycl::half*>(p.router_w);
 
         for (int e = lid; e < static_cast<int>(kMaxE); e += kLocal) {
           float score = 0.0f;
           float key = -1e38f;
-          if (e < num_experts) {
-            const sycl::half* w_row = router_w + static_cast<size_t>(e) * hidden;
+          if (e < p.num_experts) {
+            const sycl::half* w_row = rw_p + static_cast<size_t>(e) * p.hidden;
             esimd::simd<float, 32> acc = 0.0f;
-            for (int c = 0; c < num_c32; ++c) {
+            for (int c = 0; c < p.num_c32; ++c) {
               acc += esimd::simd<float, 32>(esimd::block_load<sycl::half, 32>(
                          x_row + c * 32, xedeek::esimd_lsc::kLoadCached32)) *
                      esimd::simd<float, 32>(esimd::block_load<sycl::half, 32>(
                          w_row + c * 32, xedeek::esimd_lsc::kLoadStream32));
             }
             const float logit = esimd::reduce<float>(acc, std::plus<>{});
-            const float bias = (router_bias != nullptr) ? router_bias[e] : 0.0f;
-            if (bias_in_score_space != 0) {
+            const float bias = (p.router_bias != nullptr) ? p.router_bias[e] : 0.0f;
+            if (p.bias_in_score_space != 0u) {
               score = nc_sigmoid(logit);
               key = score + bias;
             } else {
@@ -228,11 +223,11 @@ inline sycl::event launch_nemochonk_router_topk(sycl::queue& q, const sycl::half
         esimd::barrier();
 
         if (lid == 0) {
-          const int n_chunks = (num_experts + 31) / 32;
+          const int n_chunks = (p.num_experts + 31) / 32;
           int32_t best_ids[16];
           float best_scores[16];
           float sum_scores = 0.0f;
-          for (int k = 0; k < top_k; ++k) {
+          for (int k = 0; k < p.top_k; ++k) {
             float mx = -1e37f;
             int idx = 0;
             for (int ch = 0; ch < n_chunks; ++ch) {
@@ -241,7 +236,7 @@ inline sycl::event launch_nemochonk_router_topk(sycl::queue& q, const sycl::half
               const float cm = esimd::hmax<float>(kv);
               if (cm > mx) {
                 const int base_e = ch * 32;
-                const int lim = (base_e + 32 < num_experts) ? 32 : (num_experts - base_e);
+                const int lim = (base_e + 32 < p.num_experts) ? 32 : (p.num_experts - base_e);
                 for (int lane = 0; lane < lim; ++lane) {
                   const float v = kv[lane];
                   if (v > mx) {
@@ -259,10 +254,10 @@ inline sycl::event launch_nemochonk_router_topk(sycl::queue& q, const sycl::half
             esimd::slm_scalar_store<float>(kKeysOff + static_cast<uint32_t>(idx) * sizeof(float),
                                            -1e38f);
           }
-          const float scale_inv = (sum_scores > 0.0f) ? (routed_scale / sum_scores) : 0.0f;
-          int32_t* id_dst = out_ids + static_cast<size_t>(tok) * top_k;
-          float* wt_dst = out_wts + static_cast<size_t>(tok) * top_k;
-          for (int k = 0; k < top_k; ++k) {
+          const float scale_inv = (sum_scores > 0.0f) ? (p.routed_scale / sum_scores) : 0.0f;
+          int32_t* id_dst = p.out_ids + static_cast<size_t>(tok) * p.top_k;
+          float* wt_dst = p.out_wts + static_cast<size_t>(tok) * p.top_k;
+          for (int k = 0; k < p.top_k; ++k) {
             id_dst[k] = best_ids[k];
             wt_dst[k] = best_scores[k] * scale_inv;
           }
@@ -274,19 +269,12 @@ inline sycl::event launch_nemochonk_router_topk(sycl::queue& q, const sycl::half
 // State layout: [n_heads, 64, 128] FP32 (32 threads/WG x 2 rows = 32 GRFs/thread -> 0 B spill).
 // qkv_in layout per token: [q: H*128, k: H*3*128, v: H*3*64] FP16 (post-conv1d+SiLU).
 // dbg_in layout per token: [decay: H, beta: H*3, gate: H*64] FP16.
-inline sycl::event launch_gdp_step(sycl::queue& q, const sycl::half* qkv_in,
-                                   const sycl::half* dbg_in, const float* a_log,
-                                   const float* dt_bias, const float* o_norm_w, float* state,
-                                   sycl::half* out, int m, int n_heads, float norm_eps,
-                                   float decay_lb, float* state_snaps) {
+inline sycl::event launch_gdp_step(sycl::queue& q, ::xedeek::NemoChonkGdpStepParams p) {
   constexpr int kLocal = 32;
-  const int qkv_stride = n_heads * 704;
-  const int dbg_stride = n_heads * 68;
   return q.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(n_heads) * kLocal),
+      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(p.n_heads) * kLocal),
                         sycl::range<1>(kLocal)),
-      [qkv_in, dbg_in, a_log, dt_bias, o_norm_w, state, out, m, n_heads, qkv_stride, dbg_stride,
-       norm_eps, decay_lb, state_snaps](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         // SLM: [0..512) q_scaled, [512..1024) k0, [1024..1536) k1, [1536..2048) k2, [2048..2176) sq[32]
         constexpr uint32_t kSqOff = 2048u;
         esimd::slm_init<kSqOff + static_cast<uint32_t>(kLocal) * sizeof(float)>();
@@ -294,8 +282,11 @@ inline sycl::event launch_gdp_step(sycl::queue& q, const sycl::half* qkv_in,
         const int h = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(0));
         const int v_base = lid * 2;
+        const auto* qkv_p = static_cast<const sycl::half*>(p.qkv_in);
+        const auto* dbg_p = static_cast<const sycl::half*>(p.dbg_in);
+        auto* out_base = static_cast<sycl::half*>(p.out);
 
-        float* st_head = state + static_cast<size_t>(h) * 64u * 128u;
+        float* st_head = p.state + static_cast<size_t>(h) * 64u * 128u;
         esimd::simd<float, 64> s0_lo = esimd::block_load<float, 64>(
             st_head + static_cast<size_t>(v_base + 0) * 128u, xedeek::esimd_lsc::kLoadStream64);
         esimd::simd<float, 64> s0_hi =
@@ -307,23 +298,23 @@ inline sycl::event launch_gdp_step(sycl::queue& q, const sycl::half* qkv_in,
             esimd::block_load<float, 64>(st_head + static_cast<size_t>(v_base + 1) * 128u + 64u,
                                          xedeek::esimd_lsc::kLoadStream64);
 
-        const float neg_exp_a = -esimd::exp(a_log[h]);
-        const float dtb = dt_bias[h];
-        const float nw0 = o_norm_w[static_cast<size_t>(h) * 64u + v_base + 0];
-        const float nw1 = o_norm_w[static_cast<size_t>(h) * 64u + v_base + 1];
+        const float neg_exp_a = -esimd::exp(p.a_log[h]);
+        const float dtb = p.dt_bias[h];
+        const float nw0 = p.o_norm_w[static_cast<size_t>(h) * 64u + v_base + 0];
+        const float nw1 = p.o_norm_w[static_cast<size_t>(h) * 64u + v_base + 1];
         const size_t q_head_off = static_cast<size_t>(h) * 128u;
         const size_t k_head_off =
-            static_cast<size_t>(n_heads) * 128u + static_cast<size_t>(h) * 384u;
+            static_cast<size_t>(p.n_heads) * 128u + static_cast<size_t>(h) * 384u;
         const size_t v_head_off =
-            static_cast<size_t>(n_heads) * 512u + static_cast<size_t>(h) * 192u;
-        const size_t beta_head_off = static_cast<size_t>(n_heads) + static_cast<size_t>(h) * 3u;
+            static_cast<size_t>(p.n_heads) * 512u + static_cast<size_t>(h) * 192u;
+        const size_t beta_head_off = static_cast<size_t>(p.n_heads) + static_cast<size_t>(h) * 3u;
         const size_t gate_head_off =
-            static_cast<size_t>(n_heads) * 4u + static_cast<size_t>(h) * 64u;
+            static_cast<size_t>(p.n_heads) * 4u + static_cast<size_t>(h) * 64u;
         constexpr float kInvSqrt128 = 0.08838834764831845f;
 
-        for (int t = 0; t < m; ++t) {
-          const sycl::half* qkv_t = qkv_in + static_cast<size_t>(t) * qkv_stride;
-          const sycl::half* dbg_t = dbg_in + static_cast<size_t>(t) * dbg_stride;
+        for (int t = 0; t < p.m; ++t) {
+          const sycl::half* qkv_t = qkv_p + static_cast<size_t>(t) * p.qkv_stride;
+          const sycl::half* dbg_t = dbg_p + static_cast<size_t>(t) * p.dbg_stride;
 
           // Threads 0..3 collaboratively load and L2-normalize q (scaled by 1/sqrt(128)) and k[0..2].
           if (lid < 4) {
@@ -345,7 +336,7 @@ inline sycl::event launch_gdp_step(sycl::queue& q, const sycl::half* qkv_in,
           esimd::barrier();
 
           float g_log = neg_exp_a * nc_softplus(static_cast<float>(dbg_t[h]) + dtb);
-          if (decay_lb > -1e20f && g_log < decay_lb) g_log = decay_lb;
+          if (p.decay_lb > -1e20f && g_log < p.decay_lb) g_log = p.decay_lb;
           const float g = esimd::exp(g_log);
           s0_lo *= g;
           s0_hi *= g;
@@ -389,16 +380,17 @@ inline sycl::event launch_gdp_step(sycl::queue& q, const sycl::half* qkv_in,
                                            esimd::simd<float, 1>(local_sq));
           esimd::barrier();
           const auto all_sq = esimd::slm_block_load<float, kLocal>(kSqOff);
-          const float inv_rms =
-              nc_rsqrt_nr(esimd::reduce<float>(all_sq, std::plus<>{}) * (1.0f / 64.0f) + norm_eps);
-          sycl::half* out_p =
-              out + (static_cast<size_t>(t) * n_heads + static_cast<size_t>(h)) * 64u + v_base;
+          const float inv_rms = nc_rsqrt_nr(
+              esimd::reduce<float>(all_sq, std::plus<>{}) * (1.0f / 64.0f) + p.norm_eps);
+          sycl::half* out_p = out_base +
+                              (static_cast<size_t>(t) * p.n_heads + static_cast<size_t>(h)) * 64u +
+                              v_base;
           out_p[0] = sycl::half((z0 * inv_rms) * nw0);
           out_p[1] = sycl::half((z1 * inv_rms) * nw1);
-          if (state_snaps != nullptr && t + 1 < m) {
+          if (p.state_snaps != nullptr && t + 1 < p.m) {
             float* snap_head =
-                state_snaps +
-                (static_cast<size_t>(t) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) *
+                p.state_snaps +
+                (static_cast<size_t>(t) * static_cast<size_t>(p.n_heads) + static_cast<size_t>(h)) *
                     64u * 128u;
             esimd::block_store<float, 64>(snap_head + static_cast<size_t>(v_base + 0) * 128u, s0_lo,
                                           xedeek::esimd_lsc::kStoreStream64);
@@ -409,7 +401,7 @@ inline sycl::event launch_gdp_step(sycl::queue& q, const sycl::half* qkv_in,
             esimd::block_store<float, 64>(snap_head + static_cast<size_t>(v_base + 1) * 128u + 64u,
                                           s1_hi, xedeek::esimd_lsc::kStoreStream64);
           }
-          if (t + 1 < m) esimd::barrier();
+          if (t + 1 < p.m) esimd::barrier();
         }
 
         esimd::block_store<float, 64>(st_head + static_cast<size_t>(v_base + 0) * 128u, s0_lo,
@@ -758,18 +750,13 @@ inline sycl::event launch_dsa_radix_topk(sycl::queue& q, const float* scores, in
 // 11. NoPE MQA-1 Attention (n_heads <= 16, n_kv_heads=1, head_dim=256) with SLM K/V broadcast.
 // Supports both dense causal (topk_ids == nullptr or causal_len <= topk) and sparse top-K gather,
 // as well as split-KV decode (num_splits > 1 -> partial_o / partial_ml).
-inline sycl::event launch_dsa_mqa256_fwd(sycl::queue& q, const sycl::half* q_in,
-                                         const sycl::half* k_cache, const sycl::half* v_cache,
-                                         const int32_t* topk_ids, sycl::half* out, float* partial_o,
-                                         float* partial_ml, int q_len, int start_pos, int topk,
-                                         int q_stride, int n_heads, int num_splits, float scale) {
+inline sycl::event launch_dsa_mqa256_fwd(sycl::queue& q, ::xedeek::DsaMqa256FwdParams prm) {
   constexpr int kLocal = 16;
   return q.parallel_for(
-      sycl::nd_range<2>(
-          sycl::range<2>(static_cast<size_t>(q_len), static_cast<size_t>(num_splits * kLocal)),
-          sycl::range<2>(1, kLocal)),
-      [q_in, k_cache, v_cache, topk_ids, out, partial_o, partial_ml, start_pos, topk, q_stride,
-       n_heads, num_splits, scale](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(prm.q_len),
+                                       static_cast<size_t>(prm.num_splits * kLocal)),
+                        sycl::range<2>(1, kLocal)),
+      [prm](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         // SLM: [0..1024) K[256] FP32, [1024..2048) V[256] FP32.
         constexpr uint32_t kVOff = 1024u;
         esimd::slm_init<2048u>();
@@ -777,22 +764,25 @@ inline sycl::event launch_dsa_mqa256_fwd(sycl::queue& q, const sycl::half* q_in,
         const int q_idx = static_cast<int>(item.get_group(0));
         const int sp = static_cast<int>(item.get_group(1));
         const int h = static_cast<int>(item.get_local_id(1));
-        const bool active_h = (h < n_heads);
+        const bool active_h = (h < prm.n_heads);
+        const auto* k_p = static_cast<const sycl::half*>(prm.k_cache);
+        const auto* v_p = static_cast<const sycl::half*>(prm.v_cache);
 
         esimd::simd<float, 64> q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
         if (active_h) {
-          const sycl::half* q_ptr =
-              q_in + static_cast<size_t>(q_idx) * q_stride + static_cast<size_t>(h) * 256u;
+          const sycl::half* q_ptr = static_cast<const sycl::half*>(prm.q_in) +
+                                    static_cast<size_t>(q_idx) * prm.q_stride +
+                                    static_cast<size_t>(h) * 256u;
           q0 = esimd::block_load<sycl::half, 64>(q_ptr + 0, xedeek::esimd_lsc::kLoadCached64);
           q1 = esimd::block_load<sycl::half, 64>(q_ptr + 64, xedeek::esimd_lsc::kLoadCached64);
           q2 = esimd::block_load<sycl::half, 64>(q_ptr + 128, xedeek::esimd_lsc::kLoadCached64);
           q3 = esimd::block_load<sycl::half, 64>(q_ptr + 192, xedeek::esimd_lsc::kLoadCached64);
         }
 
-        const int causal_len = start_pos + q_idx + 1;
-        const bool use_sparse = (topk_ids != nullptr) && (causal_len > topk);
-        const int eff_len = use_sparse ? topk : causal_len;
-        const int per_split = (eff_len + num_splits - 1) / num_splits;
+        const int causal_len = prm.start_pos + q_idx + 1;
+        const bool use_sparse = (prm.topk_ids != nullptr) && (causal_len > prm.topk);
+        const int eff_len = use_sparse ? prm.topk : causal_len;
+        const int per_split = (eff_len + prm.num_splits - 1) / prm.num_splits;
         const int j_start = sp * per_split;
         const int j_end = (j_start + per_split < eff_len) ? (j_start + per_split) : eff_len;
 
@@ -801,15 +791,16 @@ inline sycl::event launch_dsa_mqa256_fwd(sycl::queue& q, const sycl::half* q_in,
         float l_i = 0.0f;
 
         for (int j = j_start; j < j_end; ++j) {
-          const int k_idx = use_sparse ? topk_ids[static_cast<size_t>(q_idx) * topk + j] : j;
+          const int k_idx =
+              use_sparse ? prm.topk_ids[static_cast<size_t>(q_idx) * prm.topk + j] : j;
           if (k_idx < 0 || k_idx >= causal_len) continue;
 
           // All 16 threads cooperatively load K[k_idx] & V[k_idx] (16 FP16 each) into SLM.
           const size_t kv_off = static_cast<size_t>(k_idx) * 256u + static_cast<size_t>(h) * 16u;
           const esimd::simd<float, 16> kf =
-              esimd::block_load<sycl::half, 16>(k_cache + kv_off, xedeek::esimd_lsc::kLoadStream32);
+              esimd::block_load<sycl::half, 16>(k_p + kv_off, xedeek::esimd_lsc::kLoadStream32);
           const esimd::simd<float, 16> vf =
-              esimd::block_load<sycl::half, 16>(v_cache + kv_off, xedeek::esimd_lsc::kLoadStream32);
+              esimd::block_load<sycl::half, 16>(v_p + kv_off, xedeek::esimd_lsc::kLoadStream32);
           esimd::slm_block_store<float, 16>(static_cast<uint32_t>(h) * 64u, kf);
           esimd::slm_block_store<float, 16>(kVOff + static_cast<uint32_t>(h) * 64u, vf);
           esimd::barrier();
@@ -820,7 +811,7 @@ inline sycl::event launch_dsa_mqa256_fwd(sycl::queue& q, const sycl::half* q_in,
             dot += esimd::reduce<float>(q1 * esimd::slm_block_load<float, 64>(256u), std::plus<>{});
             dot += esimd::reduce<float>(q2 * esimd::slm_block_load<float, 64>(512u), std::plus<>{});
             dot += esimd::reduce<float>(q3 * esimd::slm_block_load<float, 64>(768u), std::plus<>{});
-            const float score = dot * scale;
+            const float score = dot * prm.scale;
             const float m_new = (score > m_i) ? score : m_i;
             const float alpha = esimd::exp(m_i - m_new);
             const float p = esimd::exp(score - m_new);
@@ -835,10 +826,11 @@ inline sycl::event launch_dsa_mqa256_fwd(sycl::queue& q, const sycl::half* q_in,
         }
 
         if (!active_h) return;
-        if (num_splits == 1) {
+        if (prm.num_splits == 1) {
           const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
           sycl::half* dst =
-              out + (static_cast<size_t>(q_idx) * n_heads + static_cast<size_t>(h)) * 256u;
+              static_cast<sycl::half*>(prm.out) +
+              (static_cast<size_t>(q_idx) * prm.n_heads + static_cast<size_t>(h)) * 256u;
           esimd::block_store<sycl::half, 64>(dst + 0, esimd::simd<sycl::half, 64>(a0 * inv_l),
                                              xedeek::esimd_lsc::kStoreStream64);
           esimd::block_store<sycl::half, 64>(dst + 64, esimd::simd<sycl::half, 64>(a1 * inv_l),
@@ -848,16 +840,17 @@ inline sycl::event launch_dsa_mqa256_fwd(sycl::queue& q, const sycl::half* q_in,
           esimd::block_store<sycl::half, 64>(dst + 192, esimd::simd<sycl::half, 64>(a3 * inv_l),
                                              xedeek::esimd_lsc::kStoreStream64);
         } else {
-          const size_t slot = (static_cast<size_t>(q_idx) * num_splits + static_cast<size_t>(sp)) *
-                                  static_cast<size_t>(n_heads) +
-                              static_cast<size_t>(h);
-          float* dst_o = partial_o + slot * 256u;
+          const size_t slot =
+              (static_cast<size_t>(q_idx) * prm.num_splits + static_cast<size_t>(sp)) *
+                  static_cast<size_t>(prm.n_heads) +
+              static_cast<size_t>(h);
+          float* dst_o = prm.partial_o + slot * 256u;
           esimd::block_store<float, 64>(dst_o + 0, a0, xedeek::esimd_lsc::kStoreStream64);
           esimd::block_store<float, 64>(dst_o + 64, a1, xedeek::esimd_lsc::kStoreStream64);
           esimd::block_store<float, 64>(dst_o + 128, a2, xedeek::esimd_lsc::kStoreStream64);
           esimd::block_store<float, 64>(dst_o + 192, a3, xedeek::esimd_lsc::kStoreStream64);
-          partial_ml[slot * 2u + 0u] = m_i;
-          partial_ml[slot * 2u + 1u] = l_i;
+          prm.partial_ml[slot * 2u + 0u] = m_i;
+          prm.partial_ml[slot * 2u + 1u] = l_i;
         }
       });
 }

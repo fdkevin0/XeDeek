@@ -988,100 +988,90 @@ namespace {
 
 template <int M_TILE>
 sycl::event launch_moe_router_stage1_with_shared_gu_impl(
-    sycl::queue& q, const sycl::half* x, const sycl::half* router_w, const float* router_bias,
-    float* logits_scratch, int num_experts, int hidden, const uint32_t* shared_gu_qw,
-    const sycl::half* shared_gu_sc, sycl::half* shared_mid, int sh_inter) {
+    sycl::queue& q, const ::xedeek::MoeRouterStage1SharedGuParams& p) {
   static_assert(M_TILE >= 1 && M_TILE <= 4, "M_TILE must be in 1..4");
   constexpr int kLocal = 16;
   constexpr int kExpertsPerWg = 4;
   constexpr int kRouterSplitK = M_TILE == 1 ? 4 : 2;
   constexpr int kTileN = 16;
-  constexpr int kGroup = 128;
   constexpr int kSharedSplitK = 16;
   constexpr uint32_t kRowBytes = static_cast<uint32_t>(kTileN * sizeof(float));
   constexpr uint32_t kBranchBytes = static_cast<uint32_t>(M_TILE) * kRowBytes;
   constexpr uint32_t kThreadSlmBytes = 2u * kBranchBytes;
   constexpr uint32_t kSlmBytes = static_cast<uint32_t>(kLocal) * kThreadSlmBytes;
 
-  const int router_wgs = (num_experts + kExpertsPerWg - 1) / kExpertsPerWg;
-  const int num_c32 = hidden / 32;
-  const int num_k_groups = hidden / kGroup;
-  const int num_sh_tiles = sh_inter / kTileN;
-  const int total_wgs = router_wgs + num_sh_tiles;
+  const int total_wgs = p.router_wgs + p.num_sh_tiles;
 
-  return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * kLocal),
-                                          sycl::range<1>(kLocal)),
-                        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-                          esimd::slm_init<kSlmBytes>();
-                          const int wg = static_cast<int>(item.get_group(0));
-                          const int lid = static_cast<int>(item.get_local_id(0));
+  return q.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * kLocal),
+                        sycl::range<1>(kLocal)),
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+        const int wg = static_cast<int>(item.get_group(0));
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const auto* x_p = static_cast<const sycl::half*>(p.x);
 
-                          if (wg < router_wgs) {
-                            moe_router_stage1_gemv_wg<M_TILE, kExpertsPerWg, kRouterSplitK, false>(
-                                wg, lid, 0, M_TILE, num_c32, num_experts, hidden, router_w, x,
-                                logits_scratch, router_bias);
-                            return;
-                          }
+        if (wg < p.router_wgs) {
+          moe_router_stage1_gemv_wg<M_TILE, kExpertsPerWg, kRouterSplitK, false>(
+              wg, lid, 0, M_TILE, p.num_c32, p.num_experts, p.hidden,
+              static_cast<const sycl::half*>(p.router_w), x_p, p.logits_scratch, p.router_bias);
+          return;
+        }
 
-                          const int nt = wg - router_wgs;
-                          const int s = lid;
-                          if constexpr (M_TILE == 1) {
-                            moe_shared_gu_m1_wg(nt, s, num_k_groups, num_sh_tiles, x, shared_gu_qw,
-                                                shared_gu_sc, shared_mid);
-                          } else {
-                            kernels::moe_detail::w4a16_shared_gu_rows<M_TILE, kSharedSplitK>(
-                                lid, 0, s, nt, num_k_groups, num_sh_tiles, shared_gu_qw, x, hidden,
-                                shared_gu_sc, shared_mid, sh_inter, kScaleProps);
-                          }
-                        });
+        const int nt = wg - p.router_wgs;
+        if constexpr (M_TILE == 1) {
+          moe_shared_gu_m1_wg(nt, lid, p.num_k_groups, p.num_sh_tiles, x_p, p.shared_gu_qw,
+                              static_cast<const sycl::half*>(p.shared_gu_sc),
+                              static_cast<sycl::half*>(p.shared_mid));
+        } else {
+          kernels::moe_detail::w4a16_shared_gu_rows<M_TILE, kSharedSplitK>(
+              lid, 0, lid, nt, p.num_k_groups, p.num_sh_tiles, p.shared_gu_qw, x_p, p.hidden,
+              static_cast<const sycl::half*>(p.shared_gu_sc),
+              static_cast<sycl::half*>(p.shared_mid), p.sh_inter, kScaleProps);
+        }
+      });
 }
 
 }  // namespace
 
 sycl::event launch_moe_router_stage1_shared_gu_gate_m1(
-    sycl::queue& q, const sycl::half* x, const sycl::half* router_w, const float* router_bias,
-    float* logits_scratch, int num_experts, int hidden, const uint32_t* shared_gu_qw,
-    const sycl::half* shared_gu_sc, sycl::half* shared_mid, int sh_inter) {
+    sycl::queue& q, const ::xedeek::MoeRouterStage1SharedGuParams& p) {
   constexpr int kLocal = 16;
   constexpr int kExpertsPerWg = 8;
   constexpr int kRouterSplitK = 2;
   constexpr int kTileN = 16;
-  constexpr int kGroup = 128;
   constexpr uint32_t kRowBytes = static_cast<uint32_t>(kTileN * sizeof(float));
   constexpr uint32_t kThreadSlmBytes = 2u * kRowBytes;
   constexpr uint32_t kSlmBytes = static_cast<uint32_t>(kLocal) * kThreadSlmBytes;  // 2 KB
 
-  const int router_wgs = (num_experts + kExpertsPerWg - 1) / kExpertsPerWg;
-  const int num_c32 = hidden / 32;
-  const int num_k_groups = hidden / kGroup;
-  const int num_sh_tiles = sh_inter / kTileN;
-  const int total_wgs = router_wgs + num_sh_tiles;  // exact 64 WGs for E=256, sh_inter=512!
+  const int total_wgs = p.router_wgs + p.num_sh_tiles;  // exact 64 WGs for E=256, sh_inter=512!
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * kLocal),
                         sycl::range<1>(kLocal)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int wg = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(0));
+        const auto* x_p = static_cast<const sycl::half*>(p.x);
 
-        if (wg < router_wgs) {
+        if (wg < p.router_wgs) {
           const int local_e = lid / kRouterSplitK;
           const int s = lid % kRouterSplitK;
           const int e = wg * kExpertsPerWg + local_e;
-          const int k_begin = ((s * num_c32) / kRouterSplitK) * 32;
-          const int k_end = (((s + 1) * num_c32) / kRouterSplitK) * 32;
+          const int k_begin = ((s * p.num_c32) / kRouterSplitK) * 32;
+          const int k_end = (((s + 1) * p.num_c32) / kRouterSplitK) * 32;
 
           esimd::simd<float, 32> acc = 0.0f;
-          if (e < num_experts) {
-            const sycl::half* w_row =
-                router_w + static_cast<size_t>(e) * static_cast<size_t>(hidden);
-            if ((hidden % 256) == 0) {
+          if (e < p.num_experts) {
+            const sycl::half* w_row = static_cast<const sycl::half*>(p.router_w) +
+                                      static_cast<size_t>(e) * static_cast<size_t>(p.hidden);
+            if ((p.hidden % 256) == 0) {
               for (int c = k_begin; c + 128 <= k_end; c += 128) {
                 esimd::simd<sycl::half, 128> wh =
                     esimd::block_load<sycl::half, 128>(w_row + c, kWeightProps);
                 esimd::simd<sycl::half, 128> xh =
-                    esimd::block_load<sycl::half, 128>(x + c, kActProps);
+                    esimd::block_load<sycl::half, 128>(x_p + c, kActProps);
                 acc += esimd::simd<float, 32>(wh.select<32, 1>(0)) *
                            esimd::simd<float, 32>(xh.select<32, 1>(0)) +
                        esimd::simd<float, 32>(wh.select<32, 1>(32)) *
@@ -1092,11 +1082,11 @@ sycl::event launch_moe_router_stage1_shared_gu_gate_m1(
                            esimd::simd<float, 32>(xh.select<32, 1>(96));
               }
             } else {
-              for (int c = s * 32; c < hidden; c += kRouterSplitK * 32) {
+              for (int c = s * 32; c < p.hidden; c += kRouterSplitK * 32) {
                 const esimd::simd<float, 32> wv =
                     esimd::block_load<sycl::half, 32>(w_row + c, kWeightProps);
                 const esimd::simd<float, 32> xv =
-                    esimd::block_load<sycl::half, 32>(x + c, kActProps);
+                    esimd::block_load<sycl::half, 32>(x_p + c, kActProps);
                 acc += xv * wv;
               }
             }
@@ -1110,18 +1100,18 @@ sycl::event launch_moe_router_stage1_shared_gu_gate_m1(
             esimd::simd<float, 16> parts = esimd::slm_block_load<float, 16>(0u);
             esimd::simd<float, 8> logits8 = parts.select<8, 2>(0) + parts.select<8, 2>(1);
             const int e_base = wg * kExpertsPerWg;
-            float* dst = logits_scratch + static_cast<size_t>(e_base);
-            if (e_base + 8 <= num_experts) {
-              if (router_bias != nullptr) {
-                logits8 += esimd::block_load<float, 8>(router_bias + e_base, kMetaProps);
+            float* dst = p.logits_scratch + static_cast<size_t>(e_base);
+            if (e_base + 8 <= p.num_experts) {
+              if (p.router_bias != nullptr) {
+                logits8 += esimd::block_load<float, 8>(p.router_bias + e_base, kMetaProps);
               }
               esimd::block_store<float, 8>(dst, logits8, kLogitStoreProps);
             } else {
               const esimd::simd<int32_t, 8> lane(0, 1);
-              const auto mask = (e_base + lane) < num_experts;
+              const auto mask = (e_base + lane) < p.num_experts;
               const esimd::simd<uint32_t, 8> byte_off(0u, 4u);
-              if (router_bias != nullptr) {
-                logits8 += esimd::gather<float, 8>(router_bias + e_base, byte_off, mask);
+              if (p.router_bias != nullptr) {
+                logits8 += esimd::gather<float, 8>(p.router_bias + e_base, byte_off, mask);
               }
               esimd::scatter<float, 8>(dst, byte_off, logits8, mask);
             }
@@ -1130,8 +1120,9 @@ sycl::event launch_moe_router_stage1_shared_gu_gate_m1(
         }
 
         // Shared-Expert W4A16_G128 Gate+Up+SiLU (1 tile/WG x 16 Split-K = 16 threads/WG)
-        moe_shared_gu_m1_wg(wg - router_wgs, lid, num_k_groups, num_sh_tiles, x, shared_gu_qw,
-                            shared_gu_sc, shared_mid);
+        moe_shared_gu_m1_wg(wg - p.router_wgs, lid, p.num_k_groups, p.num_sh_tiles, x_p,
+                            p.shared_gu_qw, static_cast<const sycl::half*>(p.shared_gu_sc),
+                            static_cast<sycl::half*>(p.shared_mid));
       });
 }
 

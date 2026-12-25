@@ -1374,52 +1374,49 @@ sycl::event launch_mla_flash_prefill(sycl::queue& q, const sycl::half* q_abs, co
       });
 }
 
-sycl::event launch_mla_router_noaux_tc(sycl::queue& q, const sycl::half* x,
-                                       const sycl::half* gate_w, const float* e_bias,
-                                       int32_t* out_ids, float* out_wts, int32_t* out_keff, int m,
-                                       int hidden, int num_experts, int top_k, int n_group,
-                                       int topk_group, int norm_topk_prob,
-                                       float routed_scaling_factor) {
+sycl::event launch_mla_router_noaux_tc(sycl::queue& q, const ::xedeek::MlaRouterNoAuxTcParams& p) {
   constexpr int kLocal = 64;
   constexpr uint32_t kScoreOff = 0u, kChoiceOff = 1024u, kGroupOff = 2048u;
   return q.parallel_for(
-      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m), static_cast<size_t>(kLocal)),
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(p.m), static_cast<size_t>(kLocal)),
                         sycl::range<2>(1u, static_cast<size_t>(kLocal))),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<2112u>();
         const int tok = static_cast<int>(item.get_group(0));
         const int tid = static_cast<int>(item.get_local_id(1));
-        const sycl::half* x_row = x + static_cast<size_t>(tok) * hidden;
+        const sycl::half* x_row =
+            static_cast<const sycl::half*>(p.x) + static_cast<size_t>(tok) * p.hidden;
+        const auto* gw_p = static_cast<const sycl::half*>(p.gate_w);
 
-        if (tid >= num_experts) {
+        if (tid >= p.num_experts) {
           esimd::slm_scalar_store<float>(kScoreOff + static_cast<uint32_t>(tid) * 4u, 0.0f);
           esimd::slm_scalar_store<float>(kChoiceOff + static_cast<uint32_t>(tid) * 4u, -1e30f);
         }
-        for (int e = tid; e < num_experts; e += kLocal) {
-          const sycl::half* w_row = gate_w + static_cast<size_t>(e) * hidden;
+        for (int e = tid; e < p.num_experts; e += kLocal) {
+          const sycl::half* w_row = gw_p + static_cast<size_t>(e) * p.hidden;
           esimd::simd<float, 64> acc0 = 0.0f, acc1 = 0.0f;
           int k = 0;
-          for (; k + 128 <= hidden; k += 128) {
+          for (; k + 128 <= p.hidden; k += 128) {
             acc0 += prod_f16_64(x_row + k, w_row + k);
             acc1 += prod_f16_64(x_row + k + 64, w_row + k + 64);
           }
-          for (; k < hidden; k += 64) acc0 += prod_f16_64(x_row + k, w_row + k);
+          for (; k < p.hidden; k += 64) acc0 += prod_f16_64(x_row + k, w_row + k);
           const float sig =
               1.0f / (1.0f + esimd::exp(-esimd::reduce<float>(acc0 + acc1, std::plus<>{})));
-          const float b = (e_bias != nullptr) ? e_bias[e] : 0.0f;
+          const float b = (p.e_bias != nullptr) ? p.e_bias[e] : 0.0f;
           esimd::slm_scalar_store<float>(kScoreOff + static_cast<uint32_t>(e) * 4u, sig);
           esimd::slm_scalar_store<float>(kChoiceOff + static_cast<uint32_t>(e) * 4u, sig + b);
         }
         esimd::barrier();
 
         if (tid == 0) {
-          const size_t out_base = static_cast<size_t>(tok) * top_k;
+          const size_t out_base = static_cast<size_t>(tok) * p.top_k;
           int32_t ids_buf[16];
           float wts_buf[16], sum_w = 0.0f;
-          if (num_experts <= 64 && !(n_group > 1 && topk_group < n_group)) {
+          if (p.num_experts <= 64 && !(p.n_group > 1 && p.topk_group < p.n_group)) {
             auto ch = esimd::slm_block_load<float, 64>(kChoiceOff);
             const auto sc = esimd::slm_block_load<float, 64>(kScoreOff);
-            mla_router_topk_simd64(ch, sc, top_k, ids_buf, wts_buf, sum_w);
+            mla_router_topk_simd64(ch, sc, p.top_k, ids_buf, wts_buf, sum_w);
           } else {
             mla_router_group_mask_and_topk(
                 [&](int idx) SYCL_ESIMD_FUNCTION {
@@ -1438,13 +1435,12 @@ sycl::event launch_mla_router_noaux_tc(sycl::queue& q, const sycl::half* x,
                 [&](int g, float v) SYCL_ESIMD_FUNCTION {
                   esimd::slm_scalar_store<float>(kGroupOff + static_cast<uint32_t>(g) * 4u, v);
                 },
-                num_experts, top_k, n_group, topk_group, ids_buf, wts_buf, sum_w);
+                p.num_experts, p.top_k, p.n_group, p.topk_group, ids_buf, wts_buf, sum_w);
           }
-          const int np = norm_topk_prob;
-          const float rsf = routed_scaling_factor;
-          mla_router_write_outputs(ids_buf, wts_buf, sum_w, top_k, np, rsf, out_ids + out_base,
-                                   out_wts + out_base,
-                                   (out_keff != nullptr) ? (out_keff + tok) : nullptr);
+          mla_router_write_outputs(ids_buf, wts_buf, sum_w, p.top_k, p.norm_topk_prob != 0u ? 1 : 0,
+                                   p.routed_scaling_factor, p.out_ids + out_base,
+                                   p.out_wts + out_base,
+                                   (p.out_keff != nullptr) ? (p.out_keff + tok) : nullptr);
         }
       });
 }
@@ -1479,51 +1475,46 @@ sycl::event launch_mla_router_logits_m1(sycl::queue& q, const sycl::half* x,
                         });
 }
 
-sycl::event launch_mla_router_select_m1(sycl::queue& q, const float* logits, const float* e_bias,
-                                        int32_t* out_ids, float* out_wts, int32_t* out_keff,
-                                        int num_experts, int top_k, int n_group, int topk_group,
-                                        int norm_topk_prob, float routed_scaling_factor) {
-  return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(1u), sycl::range<1>(1u)),
-                        [=](sycl::nd_item<1>) SYCL_ESIMD_KERNEL {
-                          int32_t ids_buf[16];
-                          float wts_buf[16], sum_w = 0.0f;
-                          if (num_experts <= 64 && !(n_group > 1 && topk_group < n_group)) {
-                            esimd::simd<float, 64> raw_l = 0.0f, bias_v = 0.0f;
-                            if (num_experts == 64) {
-                              raw_l = esimd::block_load<float, 64>(logits, kLoadProps64);
-                              if (e_bias != nullptr)
-                                bias_v = esimd::block_load<float, 64>(e_bias, kLoadProps64);
-                            } else {
-                              for (int e = 0; e < num_experts; ++e) {
-                                raw_l[e] = logits[e];
-                                bias_v[e] = (e_bias != nullptr) ? e_bias[e] : 0.0f;
-                              }
-                            }
-                            const esimd::simd<int32_t, 64> idx64(0, 1);
-                            const esimd::simd<float, 64> sc = 1.0f / (1.0f + esimd::exp(-raw_l));
-                            esimd::simd<float, 64> ch = sc + bias_v;
-                            ch.merge(-1e30f, idx64 >= num_experts);
-                            mla_router_topk_simd64(ch, sc, top_k, ids_buf, wts_buf, sum_w);
-                          } else {
-                            float sc_arr[256], ch_arr[256], g_scores[16];
-                            for (int e = 0; e < num_experts; ++e) {
-                              const float s = 1.0f / (1.0f + esimd::exp(-logits[e]));
-                              sc_arr[e] = s;
-                              ch_arr[e] = s + ((e_bias != nullptr) ? e_bias[e] : 0.0f);
-                            }
-                            mla_router_group_mask_and_topk(
-                                [&](int idx) SYCL_ESIMD_FUNCTION { return ch_arr[idx]; },
-                                [&](int idx, float v) SYCL_ESIMD_FUNCTION { ch_arr[idx] = v; },
-                                [&](int idx) SYCL_ESIMD_FUNCTION { return sc_arr[idx]; },
-                                [&](int g) SYCL_ESIMD_FUNCTION { return g_scores[g]; },
-                                [&](int g, float v) SYCL_ESIMD_FUNCTION { g_scores[g] = v; },
-                                num_experts, top_k, n_group, topk_group, ids_buf, wts_buf, sum_w);
-                          }
-                          const int np = norm_topk_prob;
-                          const float rsf = routed_scaling_factor;
-                          mla_router_write_outputs(ids_buf, wts_buf, sum_w, top_k, np, rsf, out_ids,
-                                                   out_wts, out_keff);
-                        });
+sycl::event launch_mla_router_select_m1(sycl::queue& q, const ::xedeek::MlaRouterNoAuxTcParams& p) {
+  return q.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(1u), sycl::range<1>(1u)),
+      [p](sycl::nd_item<1>) SYCL_ESIMD_KERNEL {
+        int32_t ids_buf[16];
+        float wts_buf[16], sum_w = 0.0f;
+        if (p.num_experts <= 64 && !(p.n_group > 1 && p.topk_group < p.n_group)) {
+          esimd::simd<float, 64> raw_l = 0.0f, bias_v = 0.0f;
+          if (p.num_experts == 64) {
+            raw_l = esimd::block_load<float, 64>(p.logits, kLoadProps64);
+            if (p.e_bias != nullptr) bias_v = esimd::block_load<float, 64>(p.e_bias, kLoadProps64);
+          } else {
+            for (int e = 0; e < p.num_experts; ++e) {
+              raw_l[e] = p.logits[e];
+              bias_v[e] = (p.e_bias != nullptr) ? p.e_bias[e] : 0.0f;
+            }
+          }
+          const esimd::simd<int32_t, 64> idx64(0, 1);
+          const esimd::simd<float, 64> sc = 1.0f / (1.0f + esimd::exp(-raw_l));
+          esimd::simd<float, 64> ch = sc + bias_v;
+          ch.merge(-1e30f, idx64 >= p.num_experts);
+          mla_router_topk_simd64(ch, sc, p.top_k, ids_buf, wts_buf, sum_w);
+        } else {
+          float sc_arr[256], ch_arr[256], g_scores[16];
+          for (int e = 0; e < p.num_experts; ++e) {
+            const float s = 1.0f / (1.0f + esimd::exp(-p.logits[e]));
+            sc_arr[e] = s;
+            ch_arr[e] = s + ((p.e_bias != nullptr) ? p.e_bias[e] : 0.0f);
+          }
+          mla_router_group_mask_and_topk(
+              [&](int idx) SYCL_ESIMD_FUNCTION { return ch_arr[idx]; },
+              [&](int idx, float v) SYCL_ESIMD_FUNCTION { ch_arr[idx] = v; },
+              [&](int idx) SYCL_ESIMD_FUNCTION { return sc_arr[idx]; },
+              [&](int g) SYCL_ESIMD_FUNCTION { return g_scores[g]; },
+              [&](int g, float v) SYCL_ESIMD_FUNCTION { g_scores[g] = v; }, p.num_experts, p.top_k,
+              p.n_group, p.topk_group, ids_buf, wts_buf, sum_w);
+        }
+        mla_router_write_outputs(ids_buf, wts_buf, sum_w, p.top_k, p.norm_topk_prob != 0u ? 1 : 0,
+                                 p.routed_scaling_factor, p.out_ids, p.out_wts, p.out_keff);
+      });
 }
 
 sycl::event launch_mla_silu_mul_f16(sycl::queue& q, const sycl::half* gate, const sycl::half* up,

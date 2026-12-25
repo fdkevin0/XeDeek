@@ -4,9 +4,9 @@
 use half::f16;
 use xedeek_core::quant::mxfp4::{dequantize_unpack_mxfp4_g32, pack_mxfp4_from_hf_blocks};
 use xedeek_l0::{
-    DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdArgs, KernelUnit, LayerNormF16Args,
-    MoeGroupedGateUpParams, MoeM1GateUpParams, Mxfp4Kernels, NemoChonkGdpStepArgs,
-    NemoChonkKernels, NemoChonkRouterArgs, WideResReadRmsNormArgs, WideResWriteArgs,
+    DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdParams, KernelUnit, LayerNormF16Args,
+    MoeGroupedGateUpParams, MoeM1GateUpParams, Mxfp4Kernels, NemoChonkGdpStepParams,
+    NemoChonkKernels, NemoChonkRouterParams, WideResReadRmsNormArgs, WideResWriteArgs,
 };
 
 use crate::harness::{assert_parity, f16_vec, f32_vec, GpuTestCtx};
@@ -335,18 +335,19 @@ fn nemochonk_wide_res_layernorm_relu2_router_live() {
     let d_wts = g.alloc(r_m * r_k * 4);
     nc.router_topk(
         g.rt.compute().unwrap(),
-        &NemoChonkRouterArgs {
+        &NemoChonkRouterParams {
             x: d_rx.addr,
             router_w: d_rw.addr,
-            router_bias: Some(d_rb.addr),
+            router_bias: d_rb.addr,
             out_ids: d_ids.addr,
             out_wts: d_wts.addr,
             num_experts: r_e as i32,
             hidden: r_h as i32,
             top_k: r_k as i32,
             routed_scale: 3.16,
-            bias_in_score_space: true,
+            bias_in_score_space: 1,
             m: r_m as i32,
+            ..Default::default()
         },
         None,
         &[],
@@ -412,7 +413,7 @@ fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
     let list = g.rt.compute().unwrap();
     nc.gdp_step(
         list,
-        &NemoChonkGdpStepArgs {
+        &NemoChonkGdpStepParams {
             qkv_in: d_qkv_pre.addr,
             dbg_in: d_dbg_pre.addr,
             a_log: d_a_log.addr,
@@ -424,7 +425,7 @@ fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
             n_heads: h as i32,
             norm_eps: 1e-5,
             decay_lb: -1e30,
-            state_snaps: None,
+            ..Default::default()
         },
         None,
         &[],
@@ -432,7 +433,7 @@ fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
     .expect("gdp_step prefill");
     nc.gdp_step(
         list,
-        &NemoChonkGdpStepArgs {
+        &NemoChonkGdpStepParams {
             qkv_in: d_qkv_dec.addr,
             dbg_in: d_dbg_dec.addr,
             a_log: d_a_log.addr,
@@ -444,7 +445,7 @@ fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
             n_heads: h as i32,
             norm_eps: 1e-5,
             decay_lb: -1e30,
-            state_snaps: None,
+            ..Default::default()
         },
         None,
         &[],
@@ -555,14 +556,12 @@ fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
     let list = g.rt.compute().unwrap();
     nc.dsa_mqa256_fwd(
         list,
-        &DsaMqa256FwdArgs {
+        &DsaMqa256FwdParams {
             q_in: d_q_tail.addr,
             k_cache: d_k_cache.addr,
             v_cache: d_v_cache.addr,
-            topk_ids: Some(d_topk.addr),
-            out: Some(d_mqa_out1.addr),
-            partial_o: None,
-            partial_ml: None,
+            topk_ids: d_topk.addr,
+            out: d_mqa_out1.addr,
             q_len: 2,
             start_pos: (kv_len - 2) as i32,
             topk: topk as i32,
@@ -570,6 +569,7 @@ fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
             n_heads: n_heads as i32,
             num_splits: 1,
             scale: 1.0 / 16.0,
+            ..Default::default()
         },
         None,
         &[],
@@ -577,14 +577,13 @@ fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
     .expect("dsa_mqa256_fwd single");
     nc.dsa_mqa256_fwd(
         list,
-        &DsaMqa256FwdArgs {
+        &DsaMqa256FwdParams {
             q_in: d_q_tail.addr,
             k_cache: d_k_cache.addr,
             v_cache: d_v_cache.addr,
-            topk_ids: Some(d_topk.addr),
-            out: None,
-            partial_o: Some(d_part_o.addr),
-            partial_ml: Some(d_part_ml.addr),
+            topk_ids: d_topk.addr,
+            partial_o: d_part_o.addr,
+            partial_ml: d_part_ml.addr,
             q_len: 2,
             start_pos: (kv_len - 2) as i32,
             topk: topk as i32,
@@ -592,6 +591,7 @@ fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
             n_heads: n_heads as i32,
             num_splits: 4,
             scale: 1.0 / 16.0,
+            ..Default::default()
         },
         None,
         &[],

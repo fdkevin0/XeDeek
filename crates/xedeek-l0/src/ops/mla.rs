@@ -6,33 +6,15 @@ use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::module::{GroupCount, GroupSize};
 use crate::ops_common::ceil_div;
-use crate::pack::pod_abi::{MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams};
-use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
+use crate::pack::pod_abi::{
+    MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
+};
+use crate::{define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 const MLA_KV_LORA_RANK: i32 = 512;
 const MLA_ROPE_DIM: i32 = 64;
 
-define_args! {
-    /// Arguments for [`MlaKernels::router_noaux_tc`].
-    pub struct MlaRouterArgs {
-        "Device pointer to normalized hidden states `x[m, hidden]` FP16." x: u64,
-        "Device pointer to router weights `gate_w[num_experts, hidden]` FP16." gate_w: u64,
-        "Optional device pointer to `e_score_correction_bias[num_experts]` FP32." e_bias: Option<u64>,
-        "Output device pointer to selected expert IDs `out_ids[m, top_k]` `i32`." out_ids: u64,
-        "Output device pointer to scaled routing weights `out_wts[m, top_k]` `f32`." out_wts: u64,
-        "Optional output device pointer to effective `k_eff[m]` `i32`." out_keff: Option<u64>,
-        "Token count (`m >= 1`)." m: i32,
-        "Hidden dimension (`hidden % 64 == 0`)." hidden: i32,
-        "Total routed experts (`1..=256`)." num_experts: i32,
-        "Active experts per token (`1..=16`)." top_k: i32,
-        "Router expert group count (`1..=16`, divides `num_experts`)." n_group: i32,
-        "Active expert groups retained (`1..=n_group`)." topk_group: i32,
-        "Whether to renormalize selected top-k probabilities (`+ 1e-20`)." norm_topk_prob: bool,
-        "Multiplicative scaling factor applied to selected routing weights." routed_scaling_factor: f32,
-    }
-}
-
-fn validate_router_args(p: &MlaRouterArgs, name: &str, require_m1: bool) -> L0Result<()> {
+fn validate_router_args(p: &MlaRouterNoAuxTcParams, name: &str, require_m1: bool) -> L0Result<()> {
     ensure_l0_arg!(
         (if require_m1 { p.m == 1 } else { p.m > 0 })
             && p.hidden > 0
@@ -289,18 +271,17 @@ impl MlaKernels<'_> {
     pub fn router_noaux_tc<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &MlaRouterArgs,
+        p: &MlaRouterNoAuxTcParams,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
         validate_router_args(p, "mla_router_noaux_tc", false)?;
+        let mut params = *p;
+        params.logits = 0;
+        params.norm_topk_prob = u32::from(p.norm_topk_prob != 0);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaRouterNoAuxTc, 2d((64, 1), (1, p.m as u32)),
-            [
-                ptr: p.x, i32: p.hidden, i32: p.num_experts, ptr: p.gate_w, opt: p.e_bias,
-                i32: p.top_k, i32: p.n_group, i32: p.topk_group, i32: i32::from(p.norm_topk_prob),
-                f32: p.routed_scaling_factor, ptr: p.out_ids, ptr: p.out_wts, opt: p.out_keff,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -309,7 +290,7 @@ impl MlaKernels<'_> {
     pub fn router_noaux_tc_m1<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &MlaRouterArgs,
+        p: &MlaRouterNoAuxTcParams,
         logits_scratch: u64,
         signal: Option<&Event>,
         wait: &[&Event],
@@ -321,13 +302,14 @@ impl MlaKernels<'_> {
             [i32: ceil_div(k_chunks, 16), i32: k_chunks, ptr: p.gate_w, i32: p.hidden, ptr: p.x, ptr: logits_scratch],
             None, wait
         )?;
+        let mut params = *p;
+        params.x = 0;
+        params.gate_w = 0;
+        params.logits = logits_scratch;
+        params.norm_topk_prob = u32::from(p.norm_topk_prob != 0);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaRouterSelectM1, 1d(1, 1),
-            [
-                i32: p.num_experts, i32: p.n_group, i32: p.topk_group, ptr: logits_scratch, opt: p.e_bias,
-                i32: p.top_k, i32: i32::from(p.norm_topk_prob), f32: p.routed_scaling_factor,
-                ptr: p.out_ids, ptr: p.out_wts, opt: p.out_keff,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, &[]
         )
     }

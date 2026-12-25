@@ -5,7 +5,7 @@ use xedeek_core::TensorDType;
 use xedeek_l0::{
     DeviceArena, ImmediateList, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
     InklingDepthNormParams, InklingF16SoftcapArgmaxArgs, InklingMoeRouterTopkParams,
-    InklingOProjSconvResArgs, InklingQrgsKvW4a16Params, InklingSconvResBatchedArgs, LoopKernels,
+    InklingOProjSconvResParams, InklingQrgsKvW4a16Params, InklingSconvResBatchedArgs, LoopKernels,
     MoeDownSconvResParams, MoeM1GateUpParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
     INKLING_CROSS_PASS_RANK, INKLING_SCONV_RING_SLOTS,
 };
@@ -724,18 +724,18 @@ impl InklingRunner {
         if step.m == 1 && lw.o_proj.quant == WeightQuant::W4A16G128 {
             LoopKernels::new(&self.catalog).inkling_o_proj_sconv_res(
                 list,
-                &InklingOProjSconvResArgs {
+                &InklingOProjSconvResParams {
                     x: self.ws.d_attn_out.addr,
                     o_w: lw.o_proj.w.addr,
                     o_s: lw.o_proj.s.addr,
                     w_static: lw.sconv_w_static.addr,
                     ring: sconv_ring.addr,
-                    res_in: res_addr,
+                    res_in: res_addr.unwrap_or(0),
                     out: self.ws.d_res_post_attn.addr,
                     hidden: h_i32,
                     q_dim,
                     pos_imm: step.pos_start as i32,
-                    pos_dev: None,
+                    ..Default::default()
                 },
             )?;
         } else {

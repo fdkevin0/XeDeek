@@ -5,6 +5,7 @@ use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::ops_common::{ceil_div, clamp_split_k_pow2, wg_tiles_slm, SplitKPolicy};
+use crate::pack::pod_abi::{FusedGateUpSiluPrefillSlmParams, W4a16G32AsymLinearParams};
 use crate::{define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 define_kernel_facade!(
@@ -64,26 +65,36 @@ impl W4a16G32AsymKernels<'_> {
                 signal, wait
             );
         }
+        let mut params = W4a16G32AsymLinearParams {
+            x,
+            qweight,
+            scale_min,
+            residual_add: residual_add.unwrap_or(0),
+            y,
+            m,
+            n,
+            k,
+            num_n_tiles,
+            active_kg,
+            padded_kg,
+            num_m_wgs: 0,
+            num_n_wgs: 0,
+        };
         if m >= 32 {
             let (num_m_wgs, num_n_wgs) = (ceil_div(m, 128), ceil_div(num_n_tiles, 8));
+            params.num_m_wgs = num_m_wgs;
+            params.num_n_wgs = num_n_wgs;
             return dispatch_kernel!(
                 self.0, sink, hot: HotKernel::W4a16G32AsymDpasPrefillSlm,
                 1d(32, (num_m_wgs * num_n_wgs) as u32),
-                [
-                    i32: num_n_wgs, i32: num_m_wgs, i32: num_n_tiles, i32: m, i32: k,
-                    i32: padded_kg, i32: active_kg, ptr: x, ptr: qweight, ptr: scale_min,
-                    i32: n, opt: residual_add, ptr: y,
-                ],
+                [pod: &params.to_le_bytes()],
                 signal, wait
             );
         }
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::W4a16G32AsymDpasPrefillSmall,
             2d((16, 1), (ceil_div(num_n_tiles, 16) as u32, ceil_div(m, 8) as u32)),
-            [
-                i32: num_n_tiles, i32: m, i32: active_kg, i32: padded_kg, i32: k, ptr: x,
-                ptr: qweight, ptr: scale_min, i32: n, opt: residual_add, ptr: y,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -140,14 +151,24 @@ impl W4a16G32AsymKernels<'_> {
         }
         if m >= 32 {
             let (num_m_wgs, num_n_wgs) = (ceil_div(m, 64), ceil_div(num_tiles, 4));
+            let params = FusedGateUpSiluPrefillSlmParams {
+                x,
+                qw_interleaved,
+                sc_interleaved: sm_interleaved,
+                out_mid,
+                m,
+                inter,
+                hidden,
+                num_tiles,
+                num_k_groups: active_kg,
+                padded_k_groups: padded_kg,
+                num_m_wgs,
+                num_n_wgs,
+            };
             return dispatch_kernel!(
                 self.0, sink, hot: HotKernel::W4a16G32AsymGateUpSiluPrefillSlm,
                 1d(16, (num_m_wgs * num_n_wgs) as u32),
-                [
-                    i32: num_n_wgs, i32: num_m_wgs, i32: num_tiles, i32: m, i32: hidden,
-                    i32: active_kg, i32: padded_kg, ptr: x, ptr: qw_interleaved,
-                    ptr: sm_interleaved, i32: inter, ptr: out_mid,
-                ],
+                [pod: &params.to_le_bytes()],
                 signal, wait
             );
         }

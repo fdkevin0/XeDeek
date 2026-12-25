@@ -303,21 +303,21 @@ fn mla_ops_rope_absorb_split_decode_slab_and_router() {
         .is_err());
 
     // Router noaux_tc valid + invalid n_group divisibility error.
-    let mut rargs = MlaRouterArgs {
+    let mut rargs = MlaRouterNoAuxTcParams {
         x,
         gate_w,
-        e_bias: Some(e_bias),
+        e_bias,
         out_ids,
         out_wts,
-        out_keff: None,
         m: 2,
         hidden: 2048,
         num_experts: 64,
         top_k: 4,
         n_group: 8,
         topk_group: 2,
-        norm_topk_prob: true,
+        norm_topk_prob: 1,
         routed_scaling_factor: 1.5,
+        ..Default::default()
     };
     mla.router_noaux_tc(&mut sink, &rargs, None, &[]).unwrap();
     assert!(sink
@@ -384,18 +384,19 @@ fn nemochonk_ops_wide_res_gdp_router_and_dsa() {
     .unwrap();
     nc.router_topk(
         &mut sink,
-        &NemoChonkRouterArgs {
+        &NemoChonkRouterParams {
             x: out,
             router_w: w,
-            router_bias: Some(b),
+            router_bias: b,
             out_ids: ids,
             out_wts: wts,
             num_experts: 512,
             hidden: 2048,
             top_k: 8,
             routed_scale: 3.16,
-            bias_in_score_space: true,
+            bias_in_score_space: 1,
             m: 2,
+            ..Default::default()
         },
         None,
         &[],
@@ -403,7 +404,7 @@ fn nemochonk_ops_wide_res_gdp_router_and_dsa() {
     .unwrap();
     nc.gdp_step(
         &mut sink,
-        &NemoChonkGdpStepArgs {
+        &NemoChonkGdpStepParams {
             qkv_in: buf,
             dbg_in: extra,
             a_log: w,
@@ -415,7 +416,7 @@ fn nemochonk_ops_wide_res_gdp_router_and_dsa() {
             n_heads: 24,
             norm_eps: 1e-5,
             decay_lb: -1e30,
-            state_snaps: None,
+            ..Default::default()
         },
         None,
         &[],
@@ -474,14 +475,11 @@ fn nemochonk_ops_wide_res_gdp_router_and_dsa() {
     // DSA MQA-256 forward: num_splits=1 (direct) vs num_splits=4 (partial_o + partial_ml).
     nc.dsa_mqa256_fwd(
         &mut sink,
-        &DsaMqa256FwdArgs {
+        &DsaMqa256FwdParams {
             q_in: buf,
             k_cache,
             v_cache,
-            topk_ids: None,
-            out: Some(out),
-            partial_o: None,
-            partial_ml: None,
+            out,
             q_len: 1,
             start_pos: 128,
             topk: 2048,
@@ -489,6 +487,7 @@ fn nemochonk_ops_wide_res_gdp_router_and_dsa() {
             n_heads: 8,
             num_splits: 1,
             scale: 0.0625,
+            ..Default::default()
         },
         None,
         &[],
@@ -496,14 +495,13 @@ fn nemochonk_ops_wide_res_gdp_router_and_dsa() {
     .unwrap();
     nc.dsa_mqa256_fwd(
         &mut sink,
-        &DsaMqa256FwdArgs {
+        &DsaMqa256FwdParams {
             q_in: buf,
             k_cache,
             v_cache,
-            topk_ids: Some(ids),
-            out: None,
-            partial_o: Some(part_o),
-            partial_ml: Some(part_ml),
+            topk_ids: ids,
+            partial_o: part_o,
+            partial_ml: part_ml,
             q_len: 1,
             start_pos: 4096,
             topk: 2048,
@@ -511,6 +509,7 @@ fn nemochonk_ops_wide_res_gdp_router_and_dsa() {
             n_heads: 8,
             num_splits: 4,
             scale: 0.0625,
+            ..Default::default()
         },
         None,
         &[],
@@ -819,10 +818,14 @@ fn loop_ops_multi_kernel_sequences() {
             2048,
         )
         .unwrap();
-    assert!(matches!(
-        sink.last_launch().unwrap().arg(5),
-        Some(KernelArg::Scalar(_))
-    ));
+    assert_eq!(
+        sink.last_launch()
+            .unwrap()
+            .arg(0)
+            .and_then(KernelArg::as_scalar_bytes)
+            .map(<[u8]>::len),
+        Some(MoeM1GateUpParams::BYTE_SIZE)
+    );
 
     // Softcap argmax emits 2 kernels.
     sink.clear_launches();
@@ -1081,11 +1084,8 @@ fn mxfp4_nvfp4_gqa64_and_dflash2_ops_coverage() {
     let df2 = Dflash2Kernels::new(&catalog);
     df2.dflash2_kv_append(
         &mut sink,
-        &Dflash2KvAppendArgs {
+        &Dflash2KvAppendParams {
             kv_in: b0,
-            k_norm: None,
-            rope_lo: None,
-            rope_hi: None,
             k_ctx: b1,
             v_ctx: b2,
             m: 4,
@@ -1093,6 +1093,7 @@ fn mxfp4_nvfp4_gqa64_and_dflash2_ops_coverage() {
             n_kv_heads: 8,
             kv_ring_cap: 128,
             rms_eps: 1e-6,
+            ..Default::default()
         },
     )
     .unwrap();

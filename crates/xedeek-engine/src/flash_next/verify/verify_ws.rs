@@ -584,16 +584,17 @@ impl VerifyWorkspace {
             if let (true, Some(rqk)) = (n_valid > 0 && replayed, g.d_qsa_replay_qk.as_ref()) {
                 AttnKernels::new(&model.catalog).qsa_indexer_prep_qk(
                     list,
-                    rqk.device_addr() + (qsa.qsa_idx * MAX_VERIFY_M * qkd * 2) as u64,
-                    qsa.idx_q_norm.opt_addr(),
-                    qsa.idx_k_norm.opt_addr(),
-                    None,
-                    k_idx.opt_addr(),
-                    n_valid as i32,
-                    pos0,
-                    None,
-                    model.config.qsa_compress as i32,
-                    model.config.rms_norm_eps,
+                    &xedeek_l0::QsaIndexerPrepQkParams {
+                        qk_f16: rqk.device_addr() + (qsa.qsa_idx * MAX_VERIFY_M * qkd * 2) as u64,
+                        q_norm: qsa.idx_q_norm.opt_addr().unwrap_or(0),
+                        k_norm: qsa.idx_k_norm.opt_addr().unwrap_or(0),
+                        k_idx_cache: k_idx.opt_addr().unwrap_or(0),
+                        m: n_valid as i32,
+                        pos_start_imm: pos0,
+                        compress: model.config.qsa_compress as i32,
+                        eps: model.config.rms_norm_eps,
+                        ..Default::default()
+                    },
                 )?;
             }
         }

@@ -1,10 +1,10 @@
 use xedeek_l0::{
     resolve_kernels_path, resolve_pack_path, AttnGateType, AttnKernels, GdnChunkedPrefillParams,
-    GdnKernels, GroupCount, GroupSize, KernelCatalog, L0Error, L0Result, MoeDownReduceArgs,
-    MoeDownReduceHcInjectParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels,
-    MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512PrefillParams,
-    MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, RecordingComputeSink,
-    SharedGuFusedArgs, W4a16Kernels, ZebinPack,
+    GdnKernels, Gqa256Params, GroupCount, GroupSize, KernelCatalog, L0Error, L0Result,
+    MoeDownReduceArgs, MoeDownReduceHcInjectParams, MoeGroupedDownStage1Params,
+    MoeGroupedGateUpParams, MoeKernels, MoeM1DownAccumParams, MoeM1GateUpParams,
+    MoeRouter512PrefillParams, MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params,
+    MoeRouterStage1SharedGuParams, RecordingComputeSink, W4a16Kernels, ZebinPack,
 };
 
 type HcShared = (Option<u64>, Option<u64>, Option<(u64, u64, u64)>);
@@ -55,12 +55,13 @@ impl TestBufs {
         }
     }
 
-    fn sh_args(&self) -> SharedGuFusedArgs {
-        SharedGuFusedArgs {
-            qw: self.qw,
-            sc: self.sc,
-            out_mid: self.aux0,
+    fn sh_args(&self) -> MoeRouterStage1SharedGuParams {
+        MoeRouterStage1SharedGuParams {
+            shared_gu_qw: self.qw,
+            shared_gu_sc: self.sc,
+            shared_mid: self.aux0,
             sh_inter: 256,
+            ..Default::default()
         }
     }
 
@@ -104,8 +105,23 @@ impl TestBufs {
         gate: AttnGateType,
     ) -> L0Result<()> {
         AttnKernels::new(cat).gqa_prefill_256(
-            sink, self.x, gate_ptr, self.aux0, self.aux1, self.aux2, self.aux3, self.meta0,
-            self.out, dims.0, dims.1, dims.2, dims.3, gate,
+            sink,
+            &Gqa256Params {
+                q_rot: self.x,
+                attn_gate: gate_ptr.unwrap_or(0),
+                k_pages: self.aux0,
+                k_scales: self.aux1,
+                v_pages: self.aux2,
+                v_scales: self.aux3,
+                page_table: self.meta0,
+                out: self.out,
+                m: dims.0,
+                pos_start_imm: dims.1,
+                n_heads: dims.2,
+                n_kv_heads: dims.3,
+                ..Default::default()
+            },
+            gate,
         )
     }
 
@@ -282,7 +298,7 @@ impl TestBufs {
         cat: &KernelCatalog,
         sink: &mut RecordingComputeSink,
         dims: (i32, i32, i32, i32),
-        shared_gu: Option<SharedGuFusedArgs>,
+        shared_gu: Option<&MoeRouterStage1SharedGuParams>,
     ) -> L0Result<()> {
         MoeKernels::new(cat).moe_router_512_topk_with_hot_pack(
             sink,
@@ -339,7 +355,7 @@ impl TestBufs {
                 ..Default::default()
             },
             dims.3,
-            Some(self.sh_args()),
+            Some(&self.sh_args()),
         )
     }
 
@@ -351,6 +367,7 @@ impl TestBufs {
         m: i32,
         with_shared: bool,
     ) -> L0Result<()> {
+        let sh = self.sh_args();
         MoeKernels::new(cat).moe_router_512_topk_mb_with_batch_meta(
             sink,
             self.aux1,
@@ -377,7 +394,7 @@ impl TestBufs {
                 ..Default::default()
             },
             m,
-            with_shared.then(|| self.sh_args()),
+            with_shared.then_some(&sh),
         )
     }
 
@@ -489,7 +506,7 @@ fn fused_w4a16_gate_up_silu_dispatches_all_tiers_and_rejects_bad_dims() {
     assert!(l4.kernel_name.contains("fused_gate_up_silu_prefill_slmERN"));
     assert_eq!(l4.group_size, GroupSize::new(16, 1, 1));
     assert_eq!(l4.group_count, GroupCount::new(8, 1, 1));
-    assert_eq!(l4.scalar_i32(3), Some(32));
+    assert_eq!(l4.args.len(), 1);
 
     // 9..23 DPAS fallback
     W4a16Kernels::new(&cat)
@@ -603,10 +620,7 @@ fn gqa_prefill_256_dispatches_gate_variants_and_rejects_bad_dims() {
     assert!(l0.kernel_name.contains("AttnGateTypeE0ELb0"));
     assert_eq!(l0.group_size, GroupSize::new(16, 1, 1));
     assert_eq!(l0.group_count, GroupCount::new(32, 1, 1));
-    assert_eq!(l0.args.len(), 13);
-    assert_eq!(l0.scalar_i32(0), Some(2));
-    assert_eq!(l0.scalar_i32(1), Some(4));
-    assert_eq!(l0.device_ptr(12), Some(b.out));
+    assert_eq!(l0.args.len(), 1);
 
     // Sigmoid gated
     b.gqa_prefill(
@@ -619,9 +633,7 @@ fn gqa_prefill_256_dispatches_gate_variants_and_rejects_bad_dims() {
     .unwrap();
     let l1 = sink.last_launch().unwrap();
     assert!(l1.kernel_name.contains("AttnGateTypeE2ELb1"));
-    assert_eq!(l1.args.len(), 14);
-    assert_eq!(l1.device_ptr(12), Some(b.aux4));
-    assert_eq!(l1.device_ptr(13), Some(b.out));
+    assert_eq!(l1.args.len(), 1);
 
     // Swish gated
     b.gqa_prefill(
@@ -947,16 +959,22 @@ fn moe_w4a16_down_grouped_accum_hc_inject_covers_shared_dn_and_guards() {
 #[test]
 fn moe_router_stage1_with_shared_gu_dispatches_and_rejects_bad_dims() {
     let (cat, mut sink, b) = setup_mock();
-    let sh = SharedGuFusedArgs {
-        qw: b.qw,
-        sc: b.sc,
-        out_mid: b.aux0,
+    let base = MoeRouterStage1SharedGuParams {
+        x: b.x,
+        router_w: b.aux1,
+        logits_scratch: b.out,
+        shared_gu_qw: b.qw,
+        shared_gu_sc: b.sc,
+        shared_mid: b.aux0,
+        num_experts: 128,
+        hidden: 2048,
         sh_inter: 256,
+        ..Default::default()
     };
 
-    // m=1 -> 13 args (no trailing sh_inter)
+    // m=1 -> 1 POD arg
     MoeKernels::new(&cat)
-        .moe_router_stage1_with_shared_gu(&mut sink, b.x, b.aux1, None, b.out, 128, 2048, sh, 1)
+        .moe_router_stage1_with_shared_gu(&mut sink, &base, 1)
         .unwrap();
     let l0 = sink.last_launch().unwrap();
     assert!(l0
@@ -964,19 +982,16 @@ fn moe_router_stage1_with_shared_gu_dispatches_and_rejects_bad_dims() {
         .contains("moe_router_stage1_with_shared_gu_implILi1EE"));
     assert_eq!(l0.group_size, GroupSize::new(16, 1, 1));
     assert_eq!(l0.group_count, GroupCount::new(48, 1, 1));
-    assert_eq!(l0.args.len(), 13);
+    assert_eq!(l0.args.len(), 1);
 
-    // m=4 with router_bias -> 14 args (trailing sh_inter)
+    // m=4 with router_bias -> 1 POD arg
     MoeKernels::new(&cat)
         .moe_router_stage1_with_shared_gu(
             &mut sink,
-            b.x,
-            b.aux1,
-            Some(b.aux2),
-            b.out,
-            128,
-            2048,
-            sh,
+            &MoeRouterStage1SharedGuParams {
+                router_bias: b.aux2,
+                ..base
+            },
             4,
         )
         .unwrap();
@@ -984,30 +999,24 @@ fn moe_router_stage1_with_shared_gu_dispatches_and_rejects_bad_dims() {
     assert!(l1
         .kernel_name
         .contains("moe_router_stage1_with_shared_gu_implILi4EE"));
-    assert_eq!(l1.args.len(), 14);
-    assert_eq!(l1.device_ptr(7), Some(b.aux2));
-    assert_eq!(l1.scalar_i32(13), Some(256));
+    assert_eq!(l1.args.len(), 1);
 
     // Invalid dimensions
-    assert_invalid_arg(
-        MoeKernels::new(&cat).moe_router_stage1_with_shared_gu(
-            &mut sink, b.x, b.aux1, None, b.out, 128, 2048, sh, 0,
-        ),
-    );
-    assert_invalid_arg(
-        MoeKernels::new(&cat).moe_router_stage1_with_shared_gu(
-            &mut sink, b.x, b.aux1, None, b.out, 128, 2048, sh, 5,
-        ),
-    );
-    assert_invalid_arg(
-        MoeKernels::new(&cat).moe_router_stage1_with_shared_gu(
-            &mut sink, b.x, b.aux1, None, b.out, 513, 2048, sh, 1,
-        ),
-    );
-    assert_invalid_arg(
-        MoeKernels::new(&cat)
-            .moe_router_stage1_with_shared_gu(&mut sink, b.x, b.aux1, None, b.out, 128, 64, sh, 1),
-    );
+    assert_invalid_arg(MoeKernels::new(&cat).moe_router_stage1_with_shared_gu(&mut sink, &base, 0));
+    assert_invalid_arg(MoeKernels::new(&cat).moe_router_stage1_with_shared_gu(&mut sink, &base, 5));
+    assert_invalid_arg(MoeKernels::new(&cat).moe_router_stage1_with_shared_gu(
+        &mut sink,
+        &MoeRouterStage1SharedGuParams {
+            num_experts: 513,
+            ..base
+        },
+        1,
+    ));
+    assert_invalid_arg(MoeKernels::new(&cat).moe_router_stage1_with_shared_gu(
+        &mut sink,
+        &MoeRouterStage1SharedGuParams { hidden: 64, ..base },
+        1,
+    ));
     assert_eq!(sink.launch_count(), 2);
 }
 
@@ -1041,7 +1050,7 @@ fn moe_router_512_topk_with_hot_pack_dispatches_and_rejects_bad_dims() {
         .contains("moe_router_stage2_fast_512_m1ERN"));
 
     // M=4 multi-token stage2
-    b.router_hot_plain(&cat, &mut sink, (256, 2048, 8, 4), Some(b.sh_args()))
+    b.router_hot_plain(&cat, &mut sink, (256, 2048, 8, 4), Some(&b.sh_args()))
         .unwrap();
     let launches = sink.take_launches();
     assert_eq!(launches.len(), 2);
@@ -1334,12 +1343,26 @@ fn validate_moe_down_ze_info(cat: &KernelCatalog, sink: &mut RecordingComputeSin
 }
 
 fn validate_moe_router_ze_info(cat: &KernelCatalog, sink: &mut RecordingComputeSink, b: &TestBufs) {
-    let sh = b.sh_args();
+    let base = MoeRouterStage1SharedGuParams {
+        x: b.x,
+        router_w: b.aux1,
+        logits_scratch: b.out,
+        num_experts: 128,
+        hidden: 2048,
+        ..b.sh_args()
+    };
     MoeKernels::new(cat)
-        .moe_router_stage1_with_shared_gu(sink, b.x, b.aux1, None, b.out, 128, 2048, sh, 1)
+        .moe_router_stage1_with_shared_gu(sink, &base, 1)
         .unwrap();
     MoeKernels::new(cat)
-        .moe_router_stage1_with_shared_gu(sink, b.x, b.aux1, Some(b.aux2), b.out, 128, 2048, sh, 4)
+        .moe_router_stage1_with_shared_gu(
+            sink,
+            &MoeRouterStage1SharedGuParams {
+                router_bias: b.aux2,
+                ..base
+            },
+            4,
+        )
         .unwrap();
 
     b.router_hot_full(cat, sink, (128, 2048, 8, 1)).unwrap();
