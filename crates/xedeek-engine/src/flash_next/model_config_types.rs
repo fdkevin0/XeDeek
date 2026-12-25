@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
 use xedeek_core::model_registry::WeightPrecision;
 pub use xedeek_hf::PleRamQuant;
 use xedeek_l0::{ComputeSink, KernelCatalog, L0Result};
@@ -19,6 +20,20 @@ pub enum ColdExpertBackingOverride {
     ForceHeap,
     /// Force unlinked `O_TMPFILE` mmap when sufficient disk headroom is available.
     ForceTmpFileMmap,
+}
+
+/// Prefill execution parity mode for `FlashNextMoe` prompts and prefix checkpoints.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrefillParityMode {
+    /// Wide chunked prefill (`PrefillPlan::Chunked`) with no `0..63` decode-tile tail fallback
+    /// or extra unaligned-prompt NVMe boundary snapshot.
+    #[default]
+    Fast,
+    /// Bitwise prefill-vs-decode parity (`PrefillPlan::PageTail`) on Qwen4 indirect-expert
+    /// `B == 1`, `prefill_chunk_m == 512` loads: uses `M <= 4` decode tiles on the open 64-token
+    /// KV page and writes an aligned chunk boundary snapshot for NVMe prefix reuse.
+    StrictBitwise,
 }
 
 impl ColdExpertBackingOverride {
@@ -89,6 +104,9 @@ pub struct FlashNextLoadOptions {
     pub cpu_threads: usize,
     /// Maximum prompt tokens processed per prefill chunk (`<= 512`).
     pub prefill_chunk_m: usize,
+    /// Prefill execution parity mode (`Fast` wide chunked prefill by default, or `StrictBitwise`
+    /// for bitwise prefill-vs-decode parity on supported Qwen4 `B == 1`, `prefill_chunk_m == 512` runs).
+    pub prefill_parity: PrefillParityMode,
     /// Reserved PCIe staging capacity in experts (default `MAX_PCIE_MISSES`).
     pub pcie_miss_cap: usize,
     /// Extra VRAM headroom subtracted from the effective budget cap (e.g. for embedded MTP drafter).
@@ -130,6 +148,7 @@ impl Default for FlashNextLoadOptions {
             enable_eplb: true,
             cpu_threads: 0,
             prefill_chunk_m: PREFILL_CHUNK_M,
+            prefill_parity: PrefillParityMode::Fast,
             pcie_miss_cap: MAX_PCIE_MISSES,
             vram_extra_reserve_bytes: 0,
             kv_cache_dir: None,
@@ -231,5 +250,36 @@ impl DynamicHcDeviceWeights {
             None,
             &[],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefill_parity_mode_defaults_to_fast_and_roundtrips_kebab_case() {
+        assert_eq!(PrefillParityMode::default(), PrefillParityMode::Fast);
+        assert_eq!(
+            FlashNextLoadOptions::default().prefill_parity,
+            PrefillParityMode::Fast
+        );
+        assert_eq!(
+            serde_json::to_string(&PrefillParityMode::Fast).unwrap(),
+            "\"fast\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PrefillParityMode::StrictBitwise).unwrap(),
+            "\"strict-bitwise\""
+        );
+        assert_eq!(
+            serde_json::from_str::<PrefillParityMode>("\"fast\"").unwrap(),
+            PrefillParityMode::Fast
+        );
+        assert_eq!(
+            serde_json::from_str::<PrefillParityMode>("\"strict-bitwise\"").unwrap(),
+            PrefillParityMode::StrictBitwise
+        );
+        assert!(serde_json::from_str::<PrefillParityMode>("\"StrictBitwise\"").is_err());
     }
 }

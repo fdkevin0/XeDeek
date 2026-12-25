@@ -29,6 +29,7 @@ use crate::flash_next::loader::alloc::{alloc_kv_and_slots, alloc_workspace, Work
 use crate::flash_next::loader::experts::{try_load_persisted_hot_order, PersistedHotOrder};
 use crate::flash_next::loader::layers::{load_all_layers_pass, LayerUploadCtx};
 use crate::flash_next::loader::ple::{load_dhc_pass, load_ple_table_pass};
+use crate::flash_next::model_config_types::PrefillParityMode;
 use crate::flash_next::model_types::{
     BatchDecodeScratch, DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions, LoadedModel,
     RuntimeStaging, WeightQuant, MAX_FLASH_NEXT_BATCH_SIZE,
@@ -549,6 +550,28 @@ fn compute_step_and_vram_metrics(
     (state_kv_vram_bytes, workspace_vram_bytes, step_bytes)
 }
 
+fn resolve_prefill_plan(
+    mode: PrefillParityMode,
+    indirect: bool,
+    max_batch_size: usize,
+    prefill_chunk_m: usize,
+) -> Result<PrefillPlan, EngineError> {
+    match mode {
+        PrefillParityMode::Fast => Ok(PrefillPlan::Chunked(prefill_chunk_m)),
+        PrefillParityMode::StrictBitwise => {
+            if indirect && max_batch_size == 1 && prefill_chunk_m == PREFILL_CHUNK_M {
+                Ok(PrefillPlan::PageTail)
+            } else {
+                Err(EngineError::InvalidInput(format!(
+                    "PrefillParityMode::StrictBitwise requires indirect mixed Qwen4 experts, \
+                     max_batch_size == 1, and prefill_chunk_m == {PREFILL_CHUNK_M} \
+                     (got indirect={indirect}, max_batch_size={max_batch_size}, prefill_chunk_m={prefill_chunk_m})"
+                )))
+            }
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single linear model-load entry point constructing LoadedModel without shuttle mirror structs"
@@ -617,6 +640,12 @@ pub fn load_flash_next_model(
         && cold_spill.is_none()
         && !plan.layer_hot_caps.contains(&0)
         && plan.layer_hot_caps.iter().any(|&c| c < cfg.num_experts);
+    let prefill_plan = resolve_prefill_plan(
+        opts.prefill_parity,
+        indirect,
+        max_batch_size,
+        prefill_chunk_m,
+    )?;
     if indirect {
         catalog.require_indirect_moe()?;
     }
@@ -665,12 +694,9 @@ pub fn load_flash_next_model(
             opts,
             (state_3, qsa_k_idx),
         )?;
-    let prefill_plan = if indirect && max_batch_size == 1 && prefill_chunk_m == PREFILL_CHUNK_M {
+    if prefill_plan == PrefillPlan::PageTail {
         batch_scratch = Some(BatchDecodeScratch::alloc(&ctx, GPU_VERIFY_TOPK * 4)?);
-        PrefillPlan::PageTail
-    } else {
-        PrefillPlan::Chunked(prefill_chunk_m)
-    };
+    }
     let pcie_miss_cap = if indirect || plan.layer_hot_caps.iter().all(|&c| (c as usize) >= num_e) {
         0
     } else {
@@ -862,5 +888,41 @@ mod tests {
             resolve_native_ple_proj_dtype(&ld, "model.layers.", 1, TensorDType::F16),
             TensorDType::W4A16G128
         );
+    }
+
+    #[test]
+    fn resolve_prefill_plan_selects_chunked_for_fast_and_validates_strict_bitwise() {
+        assert!(matches!(
+            resolve_prefill_plan(PrefillParityMode::Fast, true, 1, PREFILL_CHUNK_M),
+            Ok(PrefillPlan::Chunked(PREFILL_CHUNK_M))
+        ));
+        assert!(matches!(
+            resolve_prefill_plan(PrefillParityMode::Fast, false, 4, 256),
+            Ok(PrefillPlan::Chunked(256))
+        ));
+        assert!(matches!(
+            resolve_prefill_plan(PrefillParityMode::StrictBitwise, true, 1, PREFILL_CHUNK_M),
+            Ok(PrefillPlan::PageTail)
+        ));
+
+        let err_non_indirect =
+            resolve_prefill_plan(PrefillParityMode::StrictBitwise, false, 1, PREFILL_CHUNK_M)
+                .err()
+                .expect("StrictBitwise must reject non-indirect configs");
+        assert!(matches!(err_non_indirect, EngineError::InvalidInput(_)));
+        assert!(err_non_indirect.to_string().contains("indirect=false"));
+
+        let err_batch =
+            resolve_prefill_plan(PrefillParityMode::StrictBitwise, true, 2, PREFILL_CHUNK_M)
+                .err()
+                .expect("StrictBitwise must reject max_batch_size > 1");
+        assert!(matches!(err_batch, EngineError::InvalidInput(_)));
+        assert!(err_batch.to_string().contains("max_batch_size=2"));
+
+        let err_chunk = resolve_prefill_plan(PrefillParityMode::StrictBitwise, true, 1, 256)
+            .err()
+            .expect("StrictBitwise must reject non-512 prefill_chunk_m");
+        assert!(matches!(err_chunk, EngineError::InvalidInput(_)));
+        assert!(err_chunk.to_string().contains("prefill_chunk_m=256"));
     }
 }

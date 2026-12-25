@@ -453,18 +453,27 @@ mod tests {
         assert_eq!(plan.checkpoints(6863, 0, 0, &hints, false), none);
         assert_eq!(plan.checkpoints(6656, 0, 0, &hints, true), none);
         assert_eq!(plan.checkpoints(6863, 6656, 0, &hints, true), none);
+        // Fast mode (`Chunked`) never injects an extra unaligned-prompt boundary snapshot.
+        assert_eq!(
+            PrefillPlan::Chunked(512).checkpoints(6863, 0, 0, &hints, true),
+            none
+        );
     }
 
     #[test]
     fn decoded_suffix_must_not_cross_a_wide_prefill_boundary() {
-        let plan = PrefillPlan::PageTail;
-        assert!(plan.accepts_resident(23, 24, 50));
-        assert!(!plan.accepts_resident(63, 64, 64));
-        assert!(!plan.accepts_resident(448, 512, 674));
-        assert!(plan.accepts_resident(512, 512, 674));
-        assert!(plan.accepts_resident(640, 652, 674));
-        assert!(!plan.accepts_resident(600, 600, 674));
-        assert!(PrefillPlan::Chunked(512).accepts_resident(448, 512, 674));
+        let strict = PrefillPlan::PageTail;
+        assert!(strict.accepts_resident(23, 24, 50));
+        assert!(!strict.accepts_resident(63, 64, 64));
+        assert!(!strict.accepts_resident(448, 512, 674));
+        assert!(strict.accepts_resident(512, 512, 674));
+        assert!(strict.accepts_resident(640, 652, 674));
+        assert!(!strict.accepts_resident(600, 600, 674));
+
+        let fast = PrefillPlan::Chunked(512);
+        assert!(fast.accepts_resident(63, 64, 64));
+        assert!(fast.accepts_resident(448, 512, 674));
+        assert!(fast.accepts_resident(600, 600, 674));
     }
 
     #[test]
@@ -491,5 +500,39 @@ mod tests {
         let hit = cache.take_l1_match(&extended, false, true);
         assert_eq!(hit.cached_tokens, committed.len());
         assert_eq!(hit.exact_next_token, None);
+    }
+
+    #[test]
+    fn exact_greedy_l1_hit_is_accepted_under_both_fast_and_strict_bitwise() {
+        let prompt_len = PROMPT.len();
+        assert!(PrefillPlan::Chunked(512).accepts_resident(prompt_len, prompt_len, prompt_len));
+        assert!(PrefillPlan::PageTail.accepts_resident(prompt_len, prompt_len, prompt_len));
+
+        let mut cache = memory_only_cache();
+        cache.record_l1_resident(&PROMPT, &[42], Some(42));
+        let fast_compat =
+            PrefillPlan::Chunked(512).accepts_resident(cache.l1_prompt_len, prompt_len, prompt_len);
+        let fast_hit = cache.take_l1_match(&PROMPT, false, fast_compat);
+        assert_eq!(
+            (
+                fast_hit.cache_tier,
+                fast_hit.cached_tokens,
+                fast_hit.exact_next_token
+            ),
+            (1, prompt_len, Some(42))
+        );
+
+        cache.record_l1_resident(&PROMPT, &[42], Some(42));
+        let strict_compat =
+            PrefillPlan::PageTail.accepts_resident(cache.l1_prompt_len, prompt_len, prompt_len);
+        let strict_hit = cache.take_l1_match(&PROMPT, false, strict_compat);
+        assert_eq!(
+            (
+                strict_hit.cache_tier,
+                strict_hit.cached_tokens,
+                strict_hit.exact_next_token
+            ),
+            (1, prompt_len, Some(42))
+        );
     }
 }

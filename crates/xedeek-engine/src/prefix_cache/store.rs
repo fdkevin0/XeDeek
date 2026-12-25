@@ -342,6 +342,18 @@ pub(crate) fn format_moe_pruning_fingerprint(moe_top_p: f32, moe_min_k: i32) -> 
     }
 }
 
+/// Arithmetic fingerprint tag isolating L2 NVMe checkpoints across prefill parity plans
+/// and indirect-expert execution paths.
+#[inline]
+#[must_use]
+pub(crate) const fn prefill_arith_tag(plan: PrefillPlan, has_indirect_experts: bool) -> u8 {
+    match plan {
+        PrefillPlan::PageTail => 5,
+        PrefillPlan::Chunked(_) if has_indirect_experts => 4,
+        PrefillPlan::Chunked(_) => 3,
+    }
+}
+
 /// Computes a deterministic model fingerprint invalidating stale L2 NVMe `.blk` pools across
 /// model, quantization, and context edits.
 #[must_use]
@@ -371,11 +383,7 @@ pub fn compute_model_fingerprint(hf_dir: &Path, model: &LoadedModel) -> String {
         }),
     );
     let moe_pruning = format_moe_pruning_fingerprint(model.moe_top_p, model.moe_min_k);
-    let arith = match model.prefill_plan {
-        PrefillPlan::PageTail => 5,
-        PrefillPlan::Chunked(_) if model.has_indirect_experts() => 4,
-        PrefillPlan::Chunked(_) => 3,
-    };
+    let arith = prefill_arith_tag(model.prefill_plan, model.has_indirect_experts());
     // CPU and GPU reductions affect both recurrent state and the next token.
     // Bump this tag only for incompatible arithmetic changes.
     format!(
@@ -471,5 +479,52 @@ mod tests {
         assert_ne!(p90_k2, p90_k4);
         assert_ne!(p90_k2, p85_k2);
         assert_ne!(p90_k4, p85_k2);
+    }
+
+    #[test]
+    fn prefill_arith_tag_isolates_fast_and_strict_bitwise_nvme_fingerprints() {
+        assert_eq!(prefill_arith_tag(PrefillPlan::Chunked(512), false), 3);
+        assert_eq!(prefill_arith_tag(PrefillPlan::Chunked(512), true), 4);
+        assert_eq!(prefill_arith_tag(PrefillPlan::PageTail, true), 5);
+    }
+
+    #[test]
+    fn match_nvme_meta_uses_longest_prefix_in_fast_and_chunk_aligned_in_strict_bitwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, "fp".into()).unwrap();
+        let full: Vec<i32> = (100..774).collect();
+        cache.store_bytes(&full[..512], vec![1u8; 64], None);
+        cache.store_bytes(&full[..600], vec![2u8; 64], Some(999));
+        cache.flush();
+
+        let fast_partial =
+            match_nvme_meta(&cache, PrefillPlan::Chunked(512), &full, true, 0).unwrap();
+        assert_eq!(fast_partial.token_count, 600);
+
+        let strict_partial =
+            match_nvme_meta(&cache, PrefillPlan::PageTail, &full, true, 0).unwrap();
+        assert_eq!(strict_partial.token_count, 512);
+
+        let fast_exact =
+            match_nvme_meta(&cache, PrefillPlan::Chunked(512), &full[..600], false, 0).unwrap();
+        assert_eq!(
+            (
+                fast_exact.token_count,
+                fast_exact.has_next_token,
+                fast_exact.next_token
+            ),
+            (600, true, 999)
+        );
+
+        let strict_exact =
+            match_nvme_meta(&cache, PrefillPlan::PageTail, &full[..600], false, 0).unwrap();
+        assert_eq!(
+            (
+                strict_exact.token_count,
+                strict_exact.has_next_token,
+                strict_exact.next_token
+            ),
+            (600, true, 999)
+        );
     }
 }
