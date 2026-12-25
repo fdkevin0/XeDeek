@@ -55,6 +55,7 @@ pub use flash_next::decode::{
     forward_single_token, LogitReadout, SingleTokenDecodeOpts, SingleTokenPhase,
 };
 pub use flash_next::loader::load_flash_next_model;
+pub use flash_next::model_config_types::PrefillParityMode;
 pub use flash_next::model_types::{ColdExpertBackingOverride, FlashNextLoadOptions, PleRamQuant};
 pub use flash_next::op_profiler::{OpClass, OpProfileEntry, OpProfileReport};
 pub use flash_next::prefill::prefill_tokens;

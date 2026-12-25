@@ -135,7 +135,7 @@ macro_rules! log_mtp_row {
 #[ignore = "requires Arc A770 and Qwen4 with embedded MTP"]
 fn qwen4_cached_greedy_matches_cold_prefill_and_resumes_drafting() {
     use common::{assert_logits_bit_exact, run_generate_greedy};
-    use xedeek_engine::FlashNextRunner;
+    use xedeek_engine::{FlashNextRunner, PrefillParityMode};
     use xedeek_runtime::api::PromptCachePlan;
 
     let dir = test_model_path("qwen4-35b-a3b");
@@ -144,6 +144,7 @@ fn qwen4_cached_greedy_matches_cold_prefill_and_resumes_drafting() {
     let opts = FlashNextLoadOptions {
         kv_cache_dir: Some(cache.path().to_owned()),
         kv_cache_disk_gb: 1.0,
+        prefill_parity: PrefillParityMode::StrictBitwise,
         ..parity_options()
     };
     let load = || {
