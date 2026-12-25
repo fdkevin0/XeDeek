@@ -18,7 +18,7 @@ use crate::flash_next::prep::qsa_cold_pool::QsaColdBlockPool;
 use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
 use crate::flash_next::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::gdn::GdnLayerWeights;
-use crate::kv::paged::MultiSlotPagePool;
+use crate::kv::paged::{MultiSlotPagePool, QsaLayerKvBuffers};
 pub(crate) use crate::moe::HostColdLayerSource;
 pub use crate::moe::HostLayerColdExperts;
 use crate::moe::{
@@ -285,26 +285,6 @@ impl RoutedExperts {
         match self {
             Self::Hybrid(host) => Some(host),
             Self::Direct { .. } => None,
-        }
-    }
-}
-
-/// Per-QSA-layer VRAM paged KV cache buffers.
-pub struct QsaLayerKvBuffers {
-    pub(crate) k_pages: DeviceBuffer,
-    pub(crate) v_pages: DeviceBuffer,
-    pub(crate) k_scales: DeviceBuffer,
-    pub(crate) v_scales: DeviceBuffer,
-}
-
-impl QsaLayerKvBuffers {
-    pub(crate) fn paged_bufs(&self, page_table: u64) -> xedeek_l0::PagedKvBufs {
-        xedeek_l0::PagedKvBufs {
-            k_pages: self.k_pages.device_addr(),
-            k_scales: self.k_scales.device_addr(),
-            v_pages: self.v_pages.device_addr(),
-            v_scales: self.v_scales.device_addr(),
-            page_table,
         }
     }
 }
@@ -776,7 +756,7 @@ pub struct LoadedModel {
     pub(crate) ple: Option<Box<PleTableState>>,
     pub(crate) ws: WorkspaceSlices,
     pub(crate) staging: RuntimeStaging,
-    pub(crate) prefill_plan: super::prep::budget::PrefillPlan,
+    pub(crate) prefill_plan: crate::kv::PrefillPlan,
     pub(crate) pcie_miss_cap: usize,
     pub(crate) enable_eplb: bool,
     pub(crate) moe_top_p: f32,

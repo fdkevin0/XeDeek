@@ -386,6 +386,26 @@ impl KvSlotAllocator {
 /// `[k_pages, k_scales, v_pages, v_scales]` device slices for one attention layer.
 pub struct PagedKvLayer([DevSlice; 4]);
 
+/// Per-layer owned VRAM paged KV cache buffers (`k_pages`, `v_pages`, `k_scales`, `v_scales`).
+pub struct QsaLayerKvBuffers {
+    pub(crate) k_pages: DeviceBuffer,
+    pub(crate) v_pages: DeviceBuffer,
+    pub(crate) k_scales: DeviceBuffer,
+    pub(crate) v_scales: DeviceBuffer,
+}
+
+impl QsaLayerKvBuffers {
+    pub(crate) fn paged_bufs(&self, page_table: u64) -> xedeek_l0::PagedKvBufs {
+        xedeek_l0::PagedKvBufs {
+            k_pages: self.k_pages.device_addr(),
+            k_scales: self.k_scales.device_addr(),
+            v_pages: self.v_pages.device_addr(),
+            v_scales: self.v_scales.device_addr(),
+            page_table,
+        }
+    }
+}
+
 impl PagedKvLayer {
     pub const fn from_slices(slices: [DevSlice; 4]) -> Self {
         Self(slices)

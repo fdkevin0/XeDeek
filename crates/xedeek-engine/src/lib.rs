@@ -76,13 +76,13 @@ pub use flash_next::prep::{
 pub use flash_next::runtime_ops::reset_states;
 pub use flash_next::spec_decode;
 pub use flash_next_actor::FlashNextRunner;
+pub use kv::build_checkpoints;
 pub use linear_dispatch::{LinearWeight, WeightQuant};
 pub use moe::PREFILL_CHUNK_M;
 pub use policy::{
     compute_auto_vram_cap_bytes, CALIBRATED_MIN_VRAM_RESERVE_BYTES, DEFAULT_VRAM_HEADROOM_BYTES,
     MIN_VRAM_DRIVER_RESERVE_BYTES,
 };
-pub use prefix_cache::build_checkpoints;
 
 use crate::kv::KvError;
 use crate::policy::PolicyError;

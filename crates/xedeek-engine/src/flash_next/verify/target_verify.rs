@@ -11,10 +11,10 @@ use crate::flash_next::decode::{
     LiveModeHook,
 };
 use crate::flash_next::model_types::{LoadedModel, QsaLayerDeviceWeights};
-use crate::flash_next::prep::budget::MAX_FUSED_VERIFY_M;
 use crate::flash_next::runtime_ops::{run_final_hc_norm, stage_token_embeddings};
 use crate::flash_next::runtime_ple_lm::{BatchLmOut, PleTarget};
 use crate::gdn::{GdnLayerWeights, GdnRecurrentMode, GdnStepArgs};
+use crate::kv::MAX_FUSED_VERIFY_M;
 use crate::EngineError;
 
 /// Prefills `prompt_ids` while feeding shifted `(tok[i+1], target_hc_hidden[i])` pairs into

@@ -7,10 +7,11 @@ use std::time::Instant;
 use xedeek_runtime::api::{PromptCachePlan, StopTokens};
 use xedeek_runtime::sampler::SamplingParams;
 
-use super::{CacheLookupOutcome, PrefixCacheManager};
 use crate::flash_next::model_types::LoadedModel;
 use crate::flash_next::prefill::prefill_tokens;
+use crate::flash_next::prefix_cache_host::FlashPrefixHost as Host;
 use crate::flash_next::spec_decode::{SpeculativeDecoder, SpeculativeStats};
+use crate::prefix_cache::{CacheLookupOutcome, PrefixCacheManager};
 use crate::spec_driver::{
     initial_recent, ms_since, new_sampler_from_params, sample_or_argmax, SpecContinuation,
 };
@@ -44,7 +45,7 @@ fn prefill_checkpoints(
             allow_nvme,
         ) {
             prefill_tokens(model, &prompt_ids[off..cp], off, false, false)?;
-            cache.save_checkpoint(model, &prompt_ids[..cp], None, allow_nvme)?;
+            cache.save_checkpoint(Host(model), &prompt_ids[..cp], None, allow_nvme)?;
             off = cp;
         }
     }
@@ -101,7 +102,7 @@ fn prepare_prefix_for_spec(
         CacheLookupOutcome::default()
     } else {
         // An exact greedy hit has no pending HC. The first target-only step supplies it.
-        let o = cache.lookup_and_restore(model, req.prompt_ids, !pure_greedy)?;
+        let o = cache.lookup_and_restore(Host(model), req.prompt_ids, !pure_greedy)?;
         spec.reset_draft_context(o.cached_tokens);
         o
     };
@@ -146,7 +147,12 @@ where
         stats.prefill_ms = ms_since(tp0);
         let tok = sample_or_argmax(sampler.as_mut(), argmax_tok, logits_opt, &recent_tokens);
         if !prep.is_multimodal {
-            let _ = cache.save_checkpoint(model, req.prompt_ids, Some(argmax_tok), prep.allow_nvme);
+            let _ = cache.save_checkpoint(
+                Host(model),
+                req.prompt_ids,
+                Some(argmax_tok),
+                prep.allow_nvme,
+            );
         }
         (tok, argmax_tok)
     };
@@ -246,7 +252,12 @@ fn finish_early_stop_spec(
     let next_argmax = tail_argmax.unwrap_or(cur_tok);
     if !prep.is_multimodal {
         if let Some(argmax_tok) = tail_argmax {
-            let _ = cache.save_checkpoint(model, req.prompt_ids, Some(argmax_tok), prep.allow_nvme);
+            let _ = cache.save_checkpoint(
+                Host(model),
+                req.prompt_ids,
+                Some(argmax_tok),
+                prep.allow_nvme,
+            );
         }
     }
     stats.cancelled = !batch_ok;
@@ -372,7 +383,12 @@ where
         .flatten()
         .and_then(|argmax_tok| {
             cache
-                .stage_prompt_checkpoint(model, req.prompt_ids, Some(argmax_tok), prep.allow_nvme)
+                .stage_prompt_checkpoint(
+                    Host(model),
+                    req.prompt_ids,
+                    Some(argmax_tok),
+                    prep.allow_nvme,
+                )
                 .ok()
                 .flatten()
         });
@@ -424,7 +440,13 @@ mod tests {
         };
         let mut model = load_flash_next_model(&dir, &opts)?;
         let mut spec = SpeculativeDecoder::new(&mut model, &dir, SpecDecodeConfig::default())?;
-        let mut cache = PrefixCacheManager::new(&dir, &mut model, &opts)?;
+        let mut cache = PrefixCacheManager::new(
+            &dir,
+            Host(&mut model),
+            opts.kv_cache_dir.as_deref(),
+            opts.kv_cache_disk_gb,
+            opts.kv_cache_ttl_hours,
+        )?;
         let prompt = [
             100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115,
         ];
@@ -463,7 +485,7 @@ mod tests {
         assert_eq!(out.generated, first);
         assert!(!out.stats.cancelled);
         assert_eq!(out.stats.verify_rounds, 0);
-        let hit = cache.lookup_and_restore(&mut model, &prompt, false)?;
+        let hit = cache.lookup_and_restore(Host(&mut model), &prompt, false)?;
         assert_eq!(hit.cached_tokens, prompt.len());
         assert_eq!(hit.exact_next_token, Some(argmax));
         Ok(())
