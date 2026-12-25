@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use xedeek_core::model_registry::WeightPrecision;
 pub use xedeek_hf::PleRamQuant;
-use xedeek_l0::{ComputeSink, DeviceArena, KernelCatalog, L0Result};
+use xedeek_l0::{ComputeSink, KernelCatalog, L0Result};
 
 pub use crate::causal_target::DevSlice;
 pub use crate::linear_dispatch::{LinearWeight, WeightQuant};
@@ -231,35 +231,5 @@ impl DynamicHcDeviceWeights {
             None,
             &[],
         )
-    }
-
-    /// Launches the DHC down-projection `out[m, lowrank] = x[m, 4*hidden] * W_down^T`.
-    #[inline]
-    pub(crate) fn down_linear_f16<S: ComputeSink + ?Sized>(
-        &self,
-        catalog: &KernelCatalog,
-        sink: &mut S,
-        weight_arena: &DeviceArena,
-        ws_arena: &mut DeviceArena,
-        io: (DevSlice, DevSlice),
-        m: i32,
-    ) -> L0Result<()> {
-        self.down
-            .linear_f16(catalog, sink, weight_arena, ws_arena, io, m)
-    }
-
-    /// Launches the DHC up-projection `out[m, 4*hidden] = x[m, up_k_pad] * W_up^T`.
-    #[inline]
-    pub(crate) fn up_linear_f16<S: ComputeSink + ?Sized>(
-        &self,
-        catalog: &KernelCatalog,
-        sink: &mut S,
-        weight_arena: &DeviceArena,
-        ws_arena: &mut DeviceArena,
-        io: (DevSlice, DevSlice),
-        m: i32,
-    ) -> L0Result<()> {
-        self.up
-            .linear_f16(catalog, sink, weight_arena, ws_arena, io, m)
     }
 }

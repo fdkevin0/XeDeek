@@ -113,7 +113,7 @@ impl RunnerState {
     fn ple_stats(&self) -> PleCacheStats {
         self.model
             .ple
-            .real_state()
+            .as_deref()
             .map_or(PleCacheStats::default(), |rp| rp.cache.stats())
     }
 

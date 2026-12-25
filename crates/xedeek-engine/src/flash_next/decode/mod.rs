@@ -14,20 +14,17 @@ use xedeek_core::AttnGateType;
 
 use crate::flash_next::kernels::{dispatch_qsa_qkv_gate_idx, dispatch_qsa_qkv_gate_idx_arena};
 use crate::flash_next::model_config_types::{
-    DevSlice, DynamicHcDeviceWeights, LinearWeight, OP_TAG_GDN_AB_CONV, OP_TAG_GDN_OUT,
-    OP_TAG_GDN_QKV_Z, OP_TAG_GDN_RECURRENT, OP_TAG_HC_INJECT, OP_TAG_QSA_ALL,
+    DevSlice, LinearWeight, OP_TAG_GDN_AB_CONV, OP_TAG_GDN_OUT, OP_TAG_GDN_QKV_Z,
+    OP_TAG_GDN_RECURRENT, OP_TAG_HC_INJECT, OP_TAG_QSA_ALL,
 };
 use crate::flash_next::model_types::{
     GdnLayerDeviceWeights, LayerDeviceWeights, LoadedModel, QsaLayerDeviceWeights,
     TokenMixerDeviceWeights,
 };
 use crate::flash_next::runtime_ops::{
-    ensure_kv_backing_for_range_slot, run_dynamic_hc_input, stage_token_embeddings,
+    ensure_kv_backing_for_range_slot, run_hc_input_norm, stage_token_embeddings,
 };
-use crate::flash_next::runtime_ple_lm::{
-    begin_ple_prefetch_slot, launch_ple_gpu_slot, run_last_token_lm_head, run_ple_step_slot,
-    stage_ple_host_slot,
-};
+use crate::flash_next::runtime_ple_lm::{run_last_token_lm_head, run_ple, PleStage, PleTarget};
 use crate::flash_next::sparse_qsa::{
     mirror_vram_kv_pages_to_host, run_host_sparse_qsa_rows, run_in_vram_sparse_qsa,
     run_sparse_qsa_row_slot, sparse_budget_for,
@@ -168,11 +165,11 @@ pub fn forward_single_token_slot(
     run_layers_m1_slot(model, slot, clamped_tok, pos, opts.allow_eplb, is_prefill)?;
 
     let prev1 = if pos >= 1 {
-        model.tok_hist_slot(slot)[1]
+        model.slots[slot].tok_hist[1]
     } else {
         0
     };
-    model.set_tok_hist_slot(slot, [prev1, clamped_tok]);
+    model.slots[slot].tok_hist = [prev1, clamped_tok];
     let want_logits = match opts.readout {
         LogitReadout::Skip => {
             model.runtime.compute()?.synchronize()?;
@@ -213,13 +210,16 @@ pub(crate) fn run_ple_at_layer_slot(
     pos: usize,
     pre_staged: bool,
 ) -> Result<(), EngineError> {
-    if model.ple.is_real() && dl.attn_hc.is_dhc_active() && layer == model.config.ple_layer as usize
-    {
-        if pre_staged {
-            launch_ple_gpu_slot(model, slot, toks.len(), pos)?;
-        } else {
-            run_ple_step_slot(model, slot, toks, pos)?;
-        }
+    if model.ple.is_some() && dl.attn_hc.dhc.active && layer == model.config.ple_layer as usize {
+        run_ple(
+            model,
+            PleTarget::Slot(slot, toks, pos),
+            if pre_staged {
+                PleStage::Gpu
+            } else {
+                PleStage::Full
+            },
+        )?;
     }
     Ok(())
 }
@@ -250,7 +250,7 @@ pub(crate) fn run_gdn_qkv_z_proj(
     m: i32,
 ) -> Result<bool, EngineError> {
     let cfg = &model.config;
-    let has_z = gdn.has_z_proj() && cfg.effective_gdn_gate_type() != AttnGateType::None;
+    let has_z = gdn.z.is_some() && cfg.effective_gdn_gate_type() != AttnGateType::None;
     let (m_u, h_u) = (m as usize, cfg.hidden_size as usize);
     let qkv_u = gdn.qkv.out_features as usize;
     let ws = model.ws;
@@ -372,8 +372,8 @@ pub(crate) fn run_qsa_qkv_proj(
     use_arena_planar: bool,
 ) -> Result<(bool, bool), EngineError> {
     let cfg = &model.config;
-    let has_gate = qsa.has_gate_proj() && cfg.attn_gate_type != AttnGateType::None;
-    let has_idx = qsa.has_indexer();
+    let has_gate = qsa.gate_w.addr != 0 && cfg.attn_gate_type != AttnGateType::None;
+    let has_idx = qsa.idx_qk_w.addr != 0;
     let q_dim = cfg.q_dim() as i32;
     let kv_dim = (cfg.qkv_dim() as i32 - q_dim) / 2;
     let idx_qk_dim = ((cfg.qsa_indexer_heads + 1) * cfg.qsa_indexer_head_dim) as i32;
@@ -640,12 +640,14 @@ pub(crate) fn run_layer_attn_norm(
     dl: &LayerDeviceWeights,
     m: usize,
 ) -> Result<(), EngineError> {
+    let x_hc = model.ws.x_hc;
     run_hc_input_norm(
         model,
         &dl.attn_hc.dhc,
         dl.attn_hc.hc_pre,
         Some(dl.attn_hc.hc_res),
         dl.attn_hc.norm,
+        x_hc,
         m,
         true,
         true,
@@ -662,83 +664,24 @@ pub(crate) fn run_layer_post_attn(
     if !fused_attn_hc {
         inject_hc_block(
             model,
-            dl.attn_hc.is_dhc_active(),
+            dl.attn_hc.dhc.active,
             model.ws.attn_proj,
             dl.attn_hc.hc_post,
             m,
         )?;
     }
+    let x_hc = model.ws.x_hc;
     run_hc_input_norm(
         model,
         &dl.mlp_hc.dhc,
         dl.mlp_hc.hc_pre,
         Some(dl.mlp_hc.hc_res),
         dl.mlp_hc.norm,
+        x_hc,
         m,
         true,
         true,
     )
-}
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared HC/DHC input mix + RMSNorm dispatch across M=1, M=B, and verify"
-)]
-pub(crate) fn run_hc_input_norm(
-    model: &mut LoadedModel,
-    dhc: &DynamicHcDeviceWeights,
-    hc_pre: DevSlice,
-    hc_res: Option<DevSlice>,
-    norm_w: DevSlice,
-    m: usize,
-    write_post: bool,
-    run_rmsnorm: bool,
-) -> Result<(), EngineError> {
-    let (hidden, eps) = (model.config.hidden_size as i32, model.config.rms_norm_eps);
-    if dhc.active {
-        return run_dynamic_hc_input(
-            model,
-            dhc,
-            None,
-            model.ws.x_hc,
-            model.ws.norm,
-            write_post.then_some(model.ws.hc_post.addr),
-            m as i32,
-        );
-    }
-    let list = model.runtime.compute()?;
-    for ti in 0..m {
-        let xhc_t = model
-            .ws
-            .x_hc
-            .offset_bytes(ti * 4 * (hidden as usize) * 2)
-            .addr;
-        let xin_t = model.ws.x_in.offset_bytes(ti * (hidden as usize) * 2).addr;
-        xedeek_l0::MiscKernels::new(&model.catalog).hc_input_mix(
-            list,
-            xhc_t,
-            hc_pre.addr,
-            xin_t,
-            hidden,
-            1,
-            hc_res.map(|r| r.addr),
-            hc_res.map(|_| xhc_t),
-        )?;
-    }
-    if run_rmsnorm {
-        crate::causal_target::rmsnorm_f16_typed(
-            &model.catalog,
-            list,
-            &mut model.workspace_arena,
-            &model.weight_arena,
-            model.ws.x_in,
-            norm_w,
-            model.ws.norm,
-            m as i32,
-            hidden,
-            eps,
-        )?;
-    }
-    Ok(())
 }
 
 /// Injects one `[m, hidden]` block output back into `ws.x_hc` using DHC or static `h_post`.
@@ -935,7 +878,10 @@ pub(crate) fn run_target_qsa(
         xedeek_l0::DevBufMut::device_addr,
     );
     let (has_gate, has_idx) = run_qsa_qkv_proj(model, qsa, replay_idx_qk, m_i32, false)?;
-    let host_migrated = model.host_sparse_kv.as_ref().is_some_and(|h| h.migrated);
+    let host_migrated = model.slots[0]
+        .host_sparse_kv
+        .as_ref()
+        .is_some_and(|h| h.migrated);
     let vram_m = if host_migrated {
         vram_prefix_m.min(m)
     } else {
@@ -944,21 +890,22 @@ pub(crate) fn run_target_qsa(
     if host_migrated && vram_m > 0 {
         model.kv_alloc.ensure_tokens(pos_start + vram_m)?;
     }
+    let k_idx_cache = model.slots[0].qsa_k_idx[qi];
     // KV location and the attention budget are independent row boundaries.
-    let dense_m = if has_idx && qsa.has_k_idx_cache() {
+    let dense_m = if has_idx && k_idx_cache.addr != 0 {
         sparse_budget.saturating_sub(pos_start).min(vram_m)
     } else {
         vram_m
     };
     if dense_m > 0 {
-        let pt = model.d_kv_page_table.device_addr();
+        let pt = model.slots[0].d_kv_page_table.device_addr();
         run_dense_qsa_kvwrite(
             model,
             qsa,
             model.ws.qkv.addr,
             model.ws.q_rot.addr,
             idx_qk_dst,
-            qsa.k_idx_cache,
+            k_idx_cache,
             pt,
             dense_m as i32,
             pos_start as i32,
@@ -1004,7 +951,6 @@ pub(crate) fn run_target_qsa(
 )]
 pub(super) fn run_qsa_row_slot(
     model: &mut LoadedModel,
-    layer: usize,
     slot: usize,
     qsa: &QsaLayerDeviceWeights,
     qkv_addr: u64,
@@ -1017,8 +963,11 @@ pub(super) fn run_qsa_row_slot(
     sparse_budget: usize,
     gate_type: AttnGateType,
 ) -> Result<(), EngineError> {
-    let k_idx_cache = model.qsa_k_idx_slot(layer, qsa, slot);
-    let host_migrated = model.host_sparse_kv_slot(slot).is_some_and(|h| h.migrated);
+    let k_idx_cache = model.slots[slot].qsa_k_idx[qsa.qsa_idx];
+    let host_migrated = model.slots[slot]
+        .host_sparse_kv
+        .as_ref()
+        .is_some_and(|h| h.migrated);
     if host_migrated || (has_idx && k_idx_cache.addr != 0 && pos >= sparse_budget) {
         run_sparse_qsa_row_slot(
             model,
@@ -1035,7 +984,7 @@ pub(super) fn run_qsa_row_slot(
             host_migrated,
         )
     } else {
-        let page_tbl = model.kv_page_table_addr(slot);
+        let page_tbl = model.slots[slot].d_kv_page_table.device_addr();
         run_dense_qsa_kvwrite(
             model,
             qsa,
@@ -1078,7 +1027,11 @@ pub(super) fn run_layers_m1_slot(
     let sparse_budget = sparse_budget_for(model);
     let mut promo_ev_pending = false;
     if ple_overlap {
-        begin_ple_prefetch_slot(model, slot, &[clamped_tok], pos)?;
+        run_ple(
+            model,
+            PleTarget::Slot(slot, &[clamped_tok], pos),
+            PleStage::Prefetch,
+        )?;
     }
 
     for (l, dl) in layers.iter().enumerate() {
@@ -1109,7 +1062,6 @@ pub(super) fn run_layers_m1_slot(
                 let (has_gate, has_idx) = run_qsa_qkv_proj(model, qsa, None, 1, false)?;
                 run_qsa_row_slot(
                     model,
-                    l,
                     slot,
                     qsa,
                     model.ws.qkv.addr,
@@ -1145,7 +1097,11 @@ pub(super) fn run_layers_m1_slot(
         };
         run_single_moe_step(model, l, routes)?;
         if l == 0 && ple_overlap {
-            stage_ple_host_slot(model, slot, &[clamped_tok], pos)?;
+            run_ple(
+                model,
+                PleTarget::Slot(slot, &[clamped_tok], pos),
+                PleStage::Host,
+            )?;
         }
     }
     Ok(())

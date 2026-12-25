@@ -3,10 +3,10 @@
 use std::path::Path;
 
 use xedeek_hf::PackedExpertBank;
-use xedeek_l0::{DeviceArena, Event, EventPool, ImmediateList, L0Context, PinnedHostBuffer};
+use xedeek_l0::{Event, L0Context, PinnedHostBuffer};
 
 use crate::causal_target::{split_expert_bank, ExpertByteLens};
-use crate::flash_next::model_types::{DevSlice, HostLayerColdExperts, LoadedModel, RoutedExperts};
+use crate::flash_next::model_types::{HostLayerColdExperts, LoadedModel, RoutedExperts};
 use crate::moe::{
     submit_expert_swap, ExpertSwapBuffers, ExpertSwapCommit, ExpertSwapPayload,
     HostColdLayerSource, HotExpertSlices, INDIRECT_SLOT,
@@ -76,80 +76,11 @@ pub(super) fn map_cold_slots(
     Ok((host, planes))
 }
 
-/// Per-layer hot expert upload parameters for [`HotUploadBufs::upload_layer`].
-pub(super) struct HotLayerUpload<'a> {
-    pub(super) layer: usize,
-    pub(super) owners: &'a [u32],
-    pub(super) cold: &'a HostLayerColdExperts,
-    pub(super) lens: ExpertByteLens,
-    pub(super) hot: [DevSlice; 4],
-}
-
-/// Double-buffered pinned staging + sync events for async per-layer hot expert H2D upload.
-pub(super) struct HotUploadBufs([PinnedHostBuffer; 2], [Event; 2], [bool; 2]);
-
-impl HotUploadBufs {
-    pub(super) fn new(ctx: &L0Context, max_hot_b: usize) -> Result<Option<Self>, EngineError> {
-        if max_hot_b == 0 {
-            return Ok(None);
-        }
-        let p = || PinnedHostBuffer::alloc_aligned(ctx, max_hot_b);
-        let pool = EventPool::new(ctx, 2)?;
-        let ev = [pool.create_event()?, pool.create_event()?];
-        Ok(Some(Self([p()?, p()?], ev, [false, false])))
-    }
-
-    pub(super) fn upload_layer(
-        &mut self,
-        upload: &HotLayerUpload<'_>,
-        arena: &mut DeviceArena,
-        list: &mut ImmediateList,
-    ) -> Result<(), EngineError> {
-        let &HotLayerUpload {
-            layer,
-            owners,
-            cold,
-            lens,
-            hot,
-        } = upload;
-        let (b, lcap) = (layer & 1, owners.len());
-        if self.2[b] {
-            self.1[b].wait()?;
-            self.1[b].reset()?;
-            self.2[b] = false;
-        }
-        let pl = lens.as_bytes_array();
-        let po = [
-            0,
-            lcap * pl[0],
-            lcap * (pl[0] + pl[1]),
-            lcap * (pl[0] + pl[1] + pl[2]),
-        ];
-        let dst = self.0[b].as_bytes_mut();
-        for (s, &owner) in owners.iter().enumerate() {
-            let raws = cold.view_raw_bytes(owner as usize, lens)?;
-            for i in 0..4 {
-                let off = po[i] + s * pl[i];
-                dst[off..off + pl[i]].copy_from_slice(raws[i]);
-            }
-        }
-        for i in 0..4 {
-            let (sig, off, len) = ((i == 3).then_some(&self.1[b]), po[i], lcap * pl[i]);
-            hot[i].copy_h2d(arena, list, &self.0[b], off, len, sig, NO_WAIT)?;
-        }
-        self.2[b] = true;
-        Ok(())
-    }
-}
-
 /// Queue & residency-accounting mode for [`execute_expert_swap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExpertSwapMode {
-    /// Prompt hot-fill on the compute queue (`commit_swap(..., true)`).
     PromptFill,
-    /// Online decode promotion on the compute queue (`begin_swap` + `finish_swap`).
     DecodeCompute,
-    /// Speculative verify promotion on the async copy queue (`begin_swap` + `finish_swap`).
     VerifyCopy,
 }
 
@@ -161,13 +92,13 @@ pub(crate) fn execute_expert_swap(
     promo_ev_pending: &mut bool,
 ) -> Result<(), EngineError> {
     if *promo_ev_pending {
-        model.ev_promo.wait()?;
+        model.staging.ev_promo.wait()?;
         *promo_ev_pending = false;
     }
     let (l, eid) = (dec.layer_idx as usize, dec.promote_expert as usize);
     let (hot, payload) = match &mut model.expert_banks[l] {
         RoutedExperts::Hybrid(cpu) => {
-            let hot = model.layers[l].hot_slices();
+            let hot = model.layers[l].hot_experts;
             let (gg, dg) = (&model.layer_experts_gu_gs[l], &model.layer_experts_dn_gs[l]);
             let src = HostColdLayerSource::new(cpu, model.expert_lens, gg, dg);
             (
@@ -202,9 +133,9 @@ pub(crate) fn execute_expert_swap(
         &mut ExpertSwapBuffers {
             weight_arena: &mut model.weight_arena,
             list,
-            h_promo_stage: &mut model.h_promo_stage,
+            h_promo_stage: &mut model.staging.h_promo_stage,
             slot_table: Some((&mut model.h_slot_table, &mut model.d_slot_table)),
-            ev_promo: &model.ev_promo,
+            ev_promo: &model.staging.ev_promo,
         },
         NO_WAIT,
         commit,
@@ -241,7 +172,7 @@ pub(crate) fn apply_prompt_hot_fill(
         }
     }
     if pend {
-        model.ev_promo.wait()?;
+        model.staging.ev_promo.wait()?;
     }
     Ok(())
 }
@@ -327,7 +258,7 @@ mod tests {
         };
         let baseline = replay(&mut model)?;
         let pack: &RoutedPack = bytemuck::from_bytes(
-            &model.h_routed_pack.as_bytes()[..std::mem::size_of::<RoutedPack>()],
+            &model.staging.h_routed_pack.as_bytes()[..std::mem::size_of::<RoutedPack>()],
         );
         let hot = pack.ids[..pack.k_eff as usize]
             .iter()
@@ -349,7 +280,7 @@ mod tests {
         };
         let mut pending = false;
         execute_expert_swap(&mut model, &swap, ExpertSwapMode::VerifyCopy, &mut pending)?;
-        model.ev_promo.wait()?;
+        model.staging.ev_promo.wait()?;
         assert_eq!(model.residency.slot_of(layer, hot)?, -1);
         assert_eq!(model.residency.slot_of(layer, cold)?, slot);
         assert_eq!(
@@ -370,7 +301,7 @@ mod tests {
             ExpertSwapMode::DecodeCompute,
             &mut pending,
         )?;
-        model.ev_promo.wait()?;
+        model.staging.ev_promo.wait()?;
         assert_eq!(model.residency.slot_of(layer, hot)?, slot);
         assert_eq!(
             replay(&mut model)?

@@ -15,9 +15,8 @@ use super::sparse_qsa_nvme::{
     copy_kv_d2h_host, copy_kv_h2d_pages, dispatch_nvme_sliding_window,
     dispatch_nvme_streamed_sparse_decode, dispatch_usm_sparse_decode, ensure_qsa_upload_buf,
     gather_host_kv_for_layer, hsk_mut, hsk_ref, hsk_stage_bufs, kv_page_byte_strides, rt_err,
-    slot_hsk, split_upload_i32_mut, sync_qsa_indexer_d2h, upload_and_dispatch_usm,
-    upload_vram_prefix_layer, DecodeCtx, KvPlaneAddrs, QsaCall, SparseDecodeTarget,
-    ROW_COUNTS_ALIGNED_BYTES,
+    split_upload_i32_mut, sync_qsa_indexer_d2h, upload_and_dispatch_usm, upload_vram_prefix_layer,
+    DecodeCtx, KvPlaneAddrs, QsaCall, SparseDecodeTarget, ROW_COUNTS_ALIGNED_BYTES,
 };
 
 #[inline]
@@ -136,7 +135,7 @@ pub(crate) fn mirror_vram_kv_pages_to_host(
         pos_start / KV_PAGE_TOKENS,
         (pos_start + vram_m - 1) / KV_PAGE_TOKENS,
     );
-    let need_sync = model
+    let need_sync = model.slots[0]
         .host_sparse_kv
         .as_ref()
         .and_then(|h| h.cold_pool.as_ref())
@@ -144,7 +143,7 @@ pub(crate) fn mirror_vram_kv_pages_to_host(
     if need_sync {
         model.runtime.synchronize_active()?;
     }
-    if let Some(h) = model
+    if let Some(h) = model.slots[0]
         .host_sparse_kv
         .as_mut()
         .filter(|h| h.is_nvme_streaming())
@@ -153,7 +152,7 @@ pub(crate) fn mirror_vram_kv_pages_to_host(
     }
     let list = model.runtime.compute()?;
     let kv = &model.kv_layers[qi];
-    let hsk = model
+    let hsk = model.slots[0]
         .host_sparse_kv
         .as_mut()
         .ok_or_else(|| rt_err("missing host_sparse_kv"))?;
@@ -177,7 +176,7 @@ pub(crate) fn restore_vram_kv_prefix_from_host(
     model: &mut LoadedModel,
     valid_end: usize,
 ) -> Result<(), EngineError> {
-    let Some(hsk) = model.host_sparse_kv.as_ref() else {
+    let Some(hsk) = model.slots[0].host_sparse_kv.as_ref() else {
         return Ok(());
     };
     let max_restore = if hsk
@@ -196,7 +195,7 @@ pub(crate) fn restore_vram_kv_prefix_from_host(
             upload_vram_prefix_layer(model, qi, n_pages, is_nvme)?;
         }
     }
-    if let Some(hsk) = model.host_sparse_kv.as_mut() {
+    if let Some(hsk) = model.slots[0].host_sparse_kv.as_mut() {
         for sc in &mut hsk.slot_caches {
             sc.reset();
         }
@@ -215,14 +214,16 @@ fn projected_rows(
     pos_start: usize,
     rows: std::ops::Range<usize>,
 ) -> QsaCall {
-    let has_idx = model.config.qsa_indexer_heads > 0 && qsa.has_indexer() && qsa.has_k_idx_cache();
+    let k_idx_cache = model.slots[0].qsa_k_idx[qsa.qsa_idx];
+    let has_idx =
+        model.config.qsa_indexer_heads > 0 && qsa.idx_qk_w.addr != 0 && k_idx_cache.addr != 0;
     let idx_dim = if has_idx {
         ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim) as usize
     } else {
         0
     };
     let gate_type = model.config.attn_gate_type;
-    let has_gate = qsa.has_gate_proj() && gate_type != AttnGateType::None;
+    let has_gate = qsa.gate_w.addr != 0 && gate_type != AttnGateType::None;
     let row_off = rows.start * (model.config.q_dim() as usize) * 2;
     let q_rot = model.ws.q_rot.offset_bytes(row_off).addr;
     let gate = has_gate.then_some(model.ws.attn_gate.offset_bytes(row_off).addr);
@@ -237,7 +238,7 @@ fn projected_rows(
             .addr,
         target,
         idx_qk: idx_qk_src + (rows.start * idx_dim * 2) as u64,
-        k_idx_cache: qsa.k_idx_cache,
+        k_idx_cache,
         pos_start: pos_start + rows.start,
         m: rows.len(),
     }
@@ -362,7 +363,7 @@ fn run_host_sparse_qsa_impl(
 ) -> Result<(), EngineError> {
     let (qi, budget, t) = (qsa.qsa_idx, sparse_budget_for(model), call.target);
     let has_idx =
-        model.config.qsa_indexer_heads > 0 && qsa.has_indexer() && call.k_idx_cache.addr != 0;
+        model.config.qsa_indexer_heads > 0 && qsa.idx_qk_w.addr != 0 && call.k_idx_cache.addr != 0;
     let (host, is_nvme) = {
         let h = hsk_ref(model, call.slot)?;
         (KvPlaneAddrs::host(h, qi), h.is_nvme_streaming())
@@ -448,13 +449,13 @@ fn ensure_vram_prefix_resident(
     is_nvme: bool,
 ) -> Result<usize, EngineError> {
     let prefix = model.qsa_vram_cap_tokens.min(pos_start);
-    let need = model.host_sparse_kv.as_ref().is_some_and(|h| {
+    let need = model.slots[0].host_sparse_kv.as_ref().is_some_and(|h| {
         let sc = &h.slot_caches[qi];
         prefix > h.slot_cache_begin && sc.slot_cap() > 0 && sc.max_cached_pos() < 0
     });
     if need {
         upload_vram_prefix_layer(model, qi, prefix.div_ceil(KV_PAGE_TOKENS), is_nvme)?;
-        if let Some(h) = model.host_sparse_kv.as_mut() {
+        if let Some(h) = model.slots[0].host_sparse_kv.as_mut() {
             h.slot_caches[qi].seed_identity_prefix(prefix);
         }
     }
@@ -528,11 +529,12 @@ pub(crate) fn stage_host_sparse_kv_layer_slot(
         model.kv_page_table_host_slot(slot).to_vec()
     };
     let list = model.runtime.compute()?;
-    let stage = hsk_stage_bufs(slot_hsk(
-        model.host_sparse_kv.as_ref(),
-        &model.extra_host_sparse_kv,
-        slot,
-    )?);
+    let stage = hsk_stage_bufs(
+        model.slots[slot]
+            .host_sparse_kv
+            .as_ref()
+            .ok_or_else(|| rt_err("missing host_sparse_kv"))?,
+    );
     let kv = &mut model.kv_layers[qi];
     if contiguous {
         copy_kv_h2d_pages(list, kv, stage, (0, 0, n_pages), strides)?;

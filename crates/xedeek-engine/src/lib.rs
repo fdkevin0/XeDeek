@@ -61,12 +61,11 @@ pub use flash_next::prefill::prefill_tokens;
 pub use flash_next::prep::{
     compute_auto_vram_cap_bytes, compute_ple_global_rows, dhc_block_weight_bytes,
     estimate_vram_budget, gather_host_kv_tokens, host_sparse_kv_vram_cap_for_layers,
-    plan_nonuniform_hot_caps, summarize_manifest_dhc, GdnStateLayout, HostSparseKvPlan,
-    HostSparseKvSlotCache, KvPageLayout, KvSlotAllocator, ManifestDhcSummary, PleCache,
-    PleCacheStats, PleCompressedFormat, PleMetaBlob, PleMmapSpan, PleNgramWindow, PleTableBacking,
-    SparseSlotCacheStats, StateArenaPlan, VramBudgetEstimate, VramBudgetParams,
-    CALIBRATED_MIN_VRAM_RESERVE_BYTES, DEFAULT_HC_PARAMS, DEFAULT_VRAM_HEADROOM_BYTES,
-    GDN_CONV_HISTORY_TAPS, HOST_SPARSE_KV_VRAM_CAP_TOKENS, KV_PAGE_TOKENS, MAX_PCIE_MISSES,
+    plan_nonuniform_hot_caps, summarize_manifest_dhc, HostSparseKvPlan, HostSparseKvSlotCache,
+    KvPageLayout, KvSlotAllocator, ManifestDhcSummary, PleCache, PleCacheStats,
+    PleCompressedFormat, PleMetaBlob, PleMmapSpan, PleNgramWindow, PleTableBacking,
+    SparseSlotCacheStats, VramBudgetEstimate, VramBudgetParams, CALIBRATED_MIN_VRAM_RESERVE_BYTES,
+    DEFAULT_VRAM_HEADROOM_BYTES, HOST_SPARSE_KV_VRAM_CAP_TOKENS, KV_PAGE_TOKENS, MAX_PCIE_MISSES,
     MAX_VERIFY_M, MIN_VRAM_DRIVER_RESERVE_BYTES, PLE_CACHE_SETS, PLE_CACHE_WAYS, PREFILL_CHUNK_M,
     QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS, VRAM_ARENA_ALIGN,
 };

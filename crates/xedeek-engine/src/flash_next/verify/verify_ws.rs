@@ -11,7 +11,7 @@ use crate::flash_next::decode::run_target_moe;
 use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
 use crate::flash_next::model_types::{BatchDecodeScratch, LayerDeviceWeights, LoadedModel};
 use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M};
-use crate::flash_next::runtime_ops::ensure_kv_backing_for_range;
+use crate::flash_next::runtime_ops::ensure_kv_backing_for_range_slot;
 use crate::flash_next::runtime_ple_lm::{run_target_lm_head, TargetReadout};
 use crate::moe::VerifyRouteBuffer;
 pub use crate::moe::GPU_VERIFY_TOPK;
@@ -198,7 +198,7 @@ impl VerifyWorkspace {
 
         let d_ple_conv_hist_snap = model
             .ple
-            .is_real()
+            .is_some()
             .then(|| alloc(10 * 4 * hidden * 4))
             .transpose()?;
         let snap_pool = EventPool::new(&ctx, 4)?;
@@ -245,7 +245,7 @@ impl VerifyWorkspace {
             &GdnRestoreReplay36lParams {
                 conv_snap: gdn.conv_snap.device_addr(),
                 rec_snap: rec_src,
-                conv_base: model.gdn_conv_all.addr,
+                conv_base: model.slots[0].gdn_conv_all.addr,
                 rec_base: rec_dst,
                 replay_qkv: gdn.replay_qkv.device_addr(),
                 replay_a: gdn.replay_a.device_addr(),
@@ -309,7 +309,7 @@ impl VerifyWorkspace {
                             model.num_gdn_layers * 4 * (model.config.gdn_qkv_dim() as usize) * 2;
                         if let Some(gdn) = self.gpu()?.gdn_replay.as_ref() {
                             let list = model.runtime.compute()?;
-                            model.gdn_conv_all.copy_d2d_from_buf(
+                            model.slots[0].gdn_conv_all.copy_d2d_from_buf(
                                 &mut model.state_arena,
                                 list,
                                 &gdn.conv_snap,
@@ -343,10 +343,13 @@ impl VerifyWorkspace {
         m: usize,
         record_replay: bool,
     ) -> Result<usize, EngineError> {
-        let straddles_sparse_cap = model.host_sparse_kv.as_ref().is_some_and(|h| !h.migrated)
+        let straddles_sparse_cap = model.slots[0]
+            .host_sparse_kv
+            .as_ref()
+            .is_some_and(|h| !h.migrated)
             && pos_start < model.qsa_vram_cap_tokens
             && (pos_start + m) > model.qsa_vram_cap_tokens;
-        ensure_kv_backing_for_range(model, pos_start, m)?;
+        ensure_kv_backing_for_range_slot(model, 0, pos_start, m)?;
         if straddles_sparse_cap && record_replay {
             self.qsa_snap.straddled_migration = true;
         }
@@ -501,7 +504,10 @@ impl VerifyWorkspace {
         if m == 1 {
             // Order slot reads after the previous round's copy-queue promotion.
             if self.promo_ev_pending {
-                model.runtime.compute()?.barrier(None, &[&model.ev_promo])?;
+                model
+                    .runtime
+                    .compute()?
+                    .barrier(None, &[&model.staging.ev_promo])?;
                 self.promo_ev_pending = false;
             }
             let routes = if let Some(row) = replay_row {
@@ -527,7 +533,7 @@ impl VerifyWorkspace {
         model: &mut LoadedModel,
     ) -> Result<(), EngineError> {
         if self.promo_ev_pending {
-            model.ev_promo.wait()?;
+            model.staging.ev_promo.wait()?;
             self.promo_ev_pending = false;
         }
         Ok(())
@@ -626,12 +632,12 @@ impl VerifyWorkspace {
             .barrier(Some(&g.ev_gdn_src_ready), &[])?;
         let LoadedModel {
             state_arena,
-            gdn_conv_all,
-            gdn_rec_all,
+            slots,
             gdn_rec_alt,
             runtime,
             ..
         } = model;
+        let (gdn_conv_all, gdn_rec_all) = (slots[0].gdn_conv_all, slots[0].gdn_rec_all);
         let (conv_slab, conv_off) = (
             state_arena.slab(gdn_conv_all.alloc.slab_idx)?,
             gdn_conv_all.alloc.offset + gdn_conv_all.inner_off,
@@ -696,13 +702,12 @@ impl VerifyWorkspace {
         let hd = model.config.qsa_indexer_head_dim as usize;
         let (ss, cb) = (MAX_VERIFY_M * hd * 4, nb * hd * 4);
         let list = model.runtime.compute()?;
-        for qsa in model
-            .layers
-            .iter()
-            .filter_map(LayerDeviceWeights::qsa)
-            .filter(|q| q.has_k_idx_cache())
-        {
-            let src = qsa.k_idx_cache.offset_bytes(fb * hd * 4);
+        for qsa in model.layers.iter().filter_map(LayerDeviceWeights::qsa) {
+            let k_idx = model.slots[0].qsa_k_idx[qsa.qsa_idx];
+            if k_idx.addr == 0 {
+                continue;
+            }
+            let src = k_idx.offset_bytes(fb * hd * 4);
             src.copy_d2d_to_buf(
                 &model.state_arena,
                 list,
@@ -739,17 +744,24 @@ impl VerifyWorkspace {
         self.last_verify_gdn_mode = gdn_mode;
         self.snapshot_gdn_state(model, gdn_mode)?;
 
-        self.tok_hist_snap = model.tok_hist;
+        self.tok_hist_snap = model.slots[0].tok_hist;
         let list = model.runtime.compute()?;
-        if let (Some(rp), Some(ps)) = (
-            model.ple.real_state(),
+        if let (true, Some(ps)) = (
+            model.ple.is_some(),
             self.gpu
                 .as_mut()
                 .and_then(|x| x.d_ple_conv_hist_snap.as_mut()),
         ) {
             let bytes = 10 * 4 * (model.config.hidden_size as usize) * 4;
-            rp.conv_hist
-                .copy_d2d_to_buf(&model.state_arena, list, ps, 0, bytes, None, &[])?;
+            model.slots[0].ple_conv_hist.copy_d2d_to_buf(
+                &model.state_arena,
+                list,
+                ps,
+                0,
+                bytes,
+                None,
+                &[],
+            )?;
         }
         let vmax = model.config.vocab_size.saturating_sub(1) as i32;
         for (t, &tok) in toks.iter().enumerate() {
@@ -794,7 +806,7 @@ impl VerifyWorkspace {
         if !skip_gdn && model.num_gdn_layers > 0 {
             self.wait_gdn_snapshot_for_layer(model, model.num_gdn_layers.saturating_sub(1))?;
             if let Some(rec_snap) = model.gdn_rec_alt.as_ref().map(DeviceBuffer::device_addr) {
-                let rec_dst = model.gdn_rec_all.addr;
+                let rec_dst = model.slots[0].gdn_rec_all.addr;
                 self.replay_gdn_layers(model, rec_snap, rec_dst, n_valid)?;
             }
         }
@@ -807,16 +819,13 @@ impl VerifyWorkspace {
                 let (ss, cb) = (MAX_VERIFY_M * hd * 4, self.qsa_snap.num_blks * hd * 4);
                 let qkd = ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim)
                     as usize;
-                for qsa in model
-                    .layers
-                    .iter()
-                    .filter_map(LayerDeviceWeights::qsa)
-                    .filter(|q| q.has_k_idx_cache())
-                {
+                for qsa in model.layers.iter().filter_map(LayerDeviceWeights::qsa) {
                     let qi = qsa.qsa_idx;
-                    let dst = qsa
-                        .k_idx_cache
-                        .offset_bytes(self.qsa_snap.first_blk * hd * 4);
+                    let k_idx = model.slots[0].qsa_k_idx[qi];
+                    if k_idx.addr == 0 {
+                        continue;
+                    }
+                    let dst = k_idx.offset_bytes(self.qsa_snap.first_blk * hd * 4);
                     dst.copy_d2d_from_buf(
                         &mut model.state_arena,
                         list,
@@ -834,7 +843,7 @@ impl VerifyWorkspace {
                                 qsa.idx_q_norm.opt_addr(),
                                 qsa.idx_k_norm.opt_addr(),
                                 None,
-                                qsa.k_idx_cache.opt_addr(),
+                                k_idx.opt_addr(),
                                 n_valid as i32,
                                 pos_start as i32,
                                 None,
@@ -846,30 +855,35 @@ impl VerifyWorkspace {
                 }
             }
         }
-        model.tok_hist = self.tok_hist_snap;
-        for &tok in self.last_verify_tokens.iter().take(n_valid) {
-            model.tok_hist = [model.tok_hist[1], tok];
-        }
-        if let (Some(rp), Some(ps)) = (model.ple.real_state(), g.d_ple_conv_hist_snap.as_ref()) {
+        model.slots[0].tok_hist = self.tok_hist_snap;
+        model.slots[0].advance_tok_hist(&self.last_verify_tokens[..n_valid]);
+        if let (true, Some(ps)) = (model.ple.is_some(), g.d_ple_conv_hist_snap.as_ref()) {
             let sb = 4 * (model.config.hidden_size as usize) * 4;
             for t in n_valid..self.last_verify_m {
                 let slot = (pos_start + t) % 10;
-                rp.conv_hist.offset_bytes(slot * sb).copy_d2d_from_buf(
-                    &mut model.state_arena,
-                    list,
-                    ps,
-                    slot * sb,
-                    sb,
-                    None,
-                    &[],
-                )?;
+                model.slots[0]
+                    .ple_conv_hist
+                    .offset_bytes(slot * sb)
+                    .copy_d2d_from_buf(
+                        &mut model.state_arena,
+                        list,
+                        ps,
+                        slot * sb,
+                        sb,
+                        None,
+                        &[],
+                    )?;
             }
         }
         let valid_end = pos_start + n_valid;
         let straddled = std::mem::take(&mut self.qsa_snap.straddled_migration);
         if straddled && valid_end <= model.qsa_vram_cap_tokens {
             crate::flash_next::sparse_qsa::restore_vram_kv_prefix_from_host(model, valid_end)?;
-        } else if let Some(hsk) = model.host_sparse_kv.as_mut().filter(|h| h.migrated) {
+        } else if let Some(hsk) = model.slots[0]
+            .host_sparse_kv
+            .as_mut()
+            .filter(|h| h.migrated)
+        {
             hsk.invalidate_from(valid_end);
         }
         model.kv_alloc.truncate_to_tokens(valid_end);
@@ -932,7 +946,7 @@ mod tests {
         norm.copy_d2h(
             &model.workspace_arena,
             list,
-            &mut model.h_x_norm,
+            &mut model.staging.h_x_norm,
             0,
             bytes,
             None,
@@ -941,7 +955,7 @@ mod tests {
         norm.offset_bytes(bytes).copy_h2d(
             &mut model.workspace_arena,
             list,
-            &model.h_x_norm,
+            &model.staging.h_x_norm,
             0,
             bytes,
             None,

@@ -4,15 +4,13 @@
 use xedeek_l0::PinnedHostBuffer;
 
 use super::waves::{align256, run_cold_waves, ColdWaveMode};
-use super::{
-    advance_tok_hist, d2h_slice, h2d_slice, run_layer_pre_moe, stage_cpu_moe_residual, NO_WAIT,
-};
+use super::{d2h_slice, h2d_slice, run_layer_pre_moe, stage_cpu_moe_residual, NO_WAIT};
 use crate::flash_next::decode::moe::{
     grouped_moe_dispatch, inject_moe_residual, launch_moe_router, launch_shared_expert,
     slot_row_addr,
 };
 use crate::flash_next::model_types::{DevSlice, LblHostWorkspace, LoadedModel};
-use crate::flash_next::runtime_ops::ensure_kv_backing_for_range;
+use crate::flash_next::runtime_ops::ensure_kv_backing_for_range_slot;
 use crate::flash_next::runtime_ple_lm::run_last_token_lm_head;
 use crate::moe::{
     dispatch_grouped_moe_pair, pack_prefill_hot_and_cold_groups, route_prefill_tokens,
@@ -38,7 +36,7 @@ fn routed_pack_slices(bytes: &[u8]) -> (&[i32], &[f32], &[i32]) {
 #[inline]
 fn routed_pack_addrs(model: &LoadedModel) -> (u64, u64, u64) {
     let stride = (PREFILL_CHUNK_M * MAX_ROUTED_EXPERTS_CAP * 4) as u64;
-    let base = model.d_prefill_routed_pack.device_addr();
+    let base = model.staging.d_prefill_routed_pack.device_addr();
     (base, base + stride, base + 2 * stride)
 }
 
@@ -60,7 +58,7 @@ fn launch_hot_moe_meta_ng(
     ng: usize,
 ) -> Result<(), EngineError> {
     let meta = GroupedHotMeta::from_prefill_base(
-        model.d_prefill_moe_meta.device_addr(),
+        model.staging.d_prefill_moe_meta.device_addr(),
         PREFILL_META_MAX_GROUPS,
         PREFILL_CHUNK_M,
         ng,
@@ -89,7 +87,7 @@ pub(super) fn run_moe_prefill(
         let ((bi, bw, bk), sr, base) = (
             routed_pack_addrs(model),
             slot_row_addr(model, layer),
-            model.d_prefill_moe_meta.device_addr(),
+            model.staging.d_prefill_moe_meta.device_addr(),
         );
         if let Some(meta) = try_build_resident_prefill_meta_dev(
             &model.catalog,
@@ -107,27 +105,28 @@ pub(super) fn run_moe_prefill(
 
     {
         let (a, l, ws) = (&model.workspace_arena, model.runtime.compute()?, model.ws);
-        model.ev_route.reset()?;
+        model.staging.ev_route.reset()?;
         if !resident && model.expert_banks[layer].host().is_some() {
-            d2h_slice(a, l, ws.norm, &mut model.h_x_norm, 0, m * h * 2)?;
+            d2h_slice(a, l, ws.norm, &mut model.staging.h_x_norm, 0, m * h * 2)?;
         }
         l.copy_d2h(
-            &mut model.h_prefill_routed_pack,
-            &model.d_prefill_routed_pack,
+            &mut model.staging.h_prefill_routed_pack,
+            &model.staging.d_prefill_routed_pack,
             SIZEOF_PREFILL_ROUTED_PACK,
-            Some(&model.ev_route),
+            Some(&model.staging.ev_route),
             NO_WAIT,
         )?;
     }
     launch_shared_expert(model, layer, m as i32, false, false)?;
-    model.ev_route.wait()?;
+    model.staging.ev_route.wait()?;
 
-    let (ids, wts, keff) =
-        routed_pack_slices(&model.h_prefill_routed_pack.as_bytes()[..SIZEOF_PREFILL_ROUTED_PACK]);
+    let (ids, wts, keff) = routed_pack_slices(
+        &model.staging.h_prefill_routed_pack.as_bytes()[..SIZEOF_PREFILL_ROUTED_PACK],
+    );
     let num_groups = pack_prefill_hot_and_cold_groups(
         &mut model.residency,
         &mut model.moe_scratch,
-        model.h_prefill_moe_meta.as_bytes_mut(),
+        model.staging.h_prefill_moe_meta.as_bytes_mut(),
         &model.h_slot_table[layer * num_e..(layer + 1) * num_e],
         (layer, m, num_e, top_k),
         (lcap > 0, true),
@@ -137,7 +136,10 @@ pub(super) fn run_moe_prefill(
     let mut gpu_wrote = false;
     if num_groups > 0 {
         let l = model.runtime.compute()?;
-        let (dm, hm) = (&mut model.d_prefill_moe_meta, &model.h_prefill_moe_meta);
+        let (dm, hm) = (
+            &mut model.staging.d_prefill_moe_meta,
+            &model.staging.h_prefill_moe_meta,
+        );
         l.copy_h2d(dm, hm, SIZEOF_PREFILL_MOE_META, None, NO_WAIT)?;
         launch_hot_moe_meta_ng(model, layer, m, num_groups)?;
         gpu_wrote = true;
@@ -211,8 +213,8 @@ fn stage_lbl_window_embeddings(
     if let Some(ref mm) = model.active_multimodal {
         mm.overlay_embeddings(pos_start, toks.len(), h, dst);
     }
-    let win_hist = model.tok_hist;
-    if let Some(rp) = model.ple.real_state_mut() {
+    let win_hist = model.slots[0].tok_hist;
+    if let Some(rp) = model.ple.as_deref_mut() {
         let ct = &lbl_ws.clamped_toks[..toks.len().min(64)];
         rp.cache
             .begin_direct_prefetch_tokens(&rp.backing, &rp.meta, win_hist, ct, pos_start)?;
@@ -243,7 +245,7 @@ fn finish_lbl_layer_chunks(
     );
     for c in 0..win.chunks {
         let (dl, (co, cm), ws) = (&model.layers[fin.layer], win.slice(c), model.ws);
-        let (has_sh, mlp_dhc) = (dl.shared_expert().is_some(), dl.mlp_hc.is_dhc_active());
+        let (has_sh, mlp_dhc) = (dl.shared_expert().is_some(), dl.mlp_hc.dhc.active);
         let gw = fin.gpu_wrote || lbl_ws.chunk_has_hot[c];
         {
             let (a, li) = (&mut model.workspace_arena, model.runtime.compute()?);
@@ -269,7 +271,7 @@ fn finish_lbl_layer_chunks(
             on_hc(model, win.pos + co, &toks[co..co + cm])?;
         } else {
             if c == 0 && fin.layer + 1 == ple_l {
-                model.tok_hist = fin.win_hist;
+                model.slots[0].tok_hist = fin.win_hist;
             }
             lbl_phase_a(model, lbl_ws, win, fin.layer + 1, c, false)?;
         }
@@ -286,7 +288,7 @@ pub(super) fn run_lbl_window(
     want_logits: bool,
     on_hc: &mut impl FnMut(&mut LoadedModel, usize, &[i32]) -> Result<(), EngineError>,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-    ensure_kv_backing_for_range(model, pos_start, toks.len())?;
+    ensure_kv_backing_for_range_slot(model, 0, pos_start, toks.len())?;
     let cap = model.prefill_plan.chunk_size();
     let want = toks
         .len()
@@ -317,23 +319,23 @@ pub(super) fn run_lbl_window(
             model.layers.len(),
             model.config.ple_layer as usize,
         );
-        let win_hist = model.tok_hist;
+        let win_hist = model.slots[0].tok_hist;
         stage_lbl_window_embeddings(model, &mut lbl_ws, toks, pos_start)?;
         if nl > 0 {
             if ple_l == 0 {
-                model.tok_hist = win_hist;
+                model.slots[0].tok_hist = win_hist;
             }
-            model.ev_route.reset()?;
+            model.staging.ev_route.reset()?;
             for c in 0..win.chunks {
                 lbl_phase_a(model, &mut lbl_ws, win, 0, c, true)?;
             }
         }
         for l in 0..nl {
-            model.ev_route.wait()?;
+            model.staging.ev_route.wait()?;
             let (gpu_wrote, has_cpu) = lbl_phase_b(model, &mut lbl_ws, win, l)?;
             let is_last = l + 1 == nl;
             if !is_last {
-                model.ev_route.reset()?;
+                model.staging.ev_route.reset()?;
             }
             finish_lbl_layer_chunks(
                 model,
@@ -350,8 +352,8 @@ pub(super) fn run_lbl_window(
                 on_hc,
             )?;
         }
-        model.tok_hist = win_hist;
-        advance_tok_hist(model, 0, &lbl_ws.clamped_toks[..win.m]);
+        model.slots[0].tok_hist = win_hist;
+        model.slots[0].advance_tok_hist(&lbl_ws.clamped_toks[..win.m]);
         if !compute_logits {
             model.runtime.compute()?.synchronize()?;
             return Ok((0, None));
@@ -375,7 +377,7 @@ fn lbl_phase_a(
     upload_xhc: bool,
 ) -> Result<(), EngineError> {
     let dl = &model.layers[layer];
-    let (has_sh, mlp_dhc) = (dl.shared_expert().is_some(), dl.mlp_hc.is_dhc_active());
+    let (has_sh, mlp_dhc) = (dl.shared_expert().is_some(), dl.mlp_hc.dhc.active);
     let (h, tk, (co, cm), ws) = (
         model.config.hidden_size as usize,
         model.config.num_experts_per_tok as usize,
@@ -413,8 +415,8 @@ fn lbl_phase_a(
     }
     let woff = PREFILL_CHUNK_M * MAX_ROUTED_EXPERTS_CAP * 4;
     let (pk, sig) = (
-        &model.d_prefill_routed_pack,
-        (c + 1 == win.chunks).then_some(&model.ev_route),
+        &model.staging.d_prefill_routed_pack,
+        (c + 1 == win.chunks).then_some(&model.staging.ev_route),
     );
     for (dst, doff, soff, len, ev) in [
         (&mut lbl_ws.routed_ids, co * tk * 4, 0, cm * tk * 4, None),
@@ -489,7 +491,7 @@ fn dispatch_lbl_hot_chunk(
         lbl_ws.hot_meta_ev[hbank].reset()?;
         let ev = Some(&lbl_ws.hot_meta_ev[hbank]);
         l.copy_h2d(
-            &mut model.d_prefill_moe_meta,
+            &mut model.staging.d_prefill_moe_meta,
             &lbl_ws.h_hot_meta[hbank],
             SIZEOF_PREFILL_MOE_META,
             ev,

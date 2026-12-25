@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 use xedeek_l0::PinnedHostBuffer;
 
-use crate::flash_next::model_types::{
-    align64, LayerDeviceWeights, LoadedModel, PleBackend, QsaLayerDeviceWeights, WeightQuant,
-};
+use crate::flash_next::model_types::{align64, LoadedModel, WeightQuant};
 use crate::flash_next::prep::budget::PrefillPlan;
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
 use crate::kv::paged::kv_page_byte_strides;
@@ -119,9 +117,10 @@ pub(crate) fn compute_state_layout(model: &LoadedModel, n_tok: usize) -> StateLa
     } else {
         0
     };
-    let ple_hist_bytes = match &model.ple {
-        PleBackend::Real { .. } => 10 * 4 * (cfg.hidden_size as usize) * 4,
-        PleBackend::None => 0,
+    let ple_hist_bytes = if model.ple.is_some() {
+        10 * 4 * (cfg.hidden_size as usize) * 4
+    } else {
+        0
     };
 
     let mut layout = StateLayout {
@@ -134,11 +133,7 @@ pub(crate) fn compute_state_layout(model: &LoadedModel, n_tok: usize) -> StateLa
         ple_hist_bytes,
         total_bytes: 0,
     };
-    let has_idx = model
-        .layers
-        .iter()
-        .filter_map(LayerDeviceWeights::qsa)
-        .map(QsaLayerDeviceWeights::has_k_idx_cache);
+    let has_idx = model.slots[0].qsa_k_idx.iter().map(|s| s.addr != 0);
     layout.total_bytes = layout.offsets(has_idx).total;
     layout
 }
@@ -357,12 +352,12 @@ pub fn compute_model_fingerprint(hf_dir: &Path, model: &LoadedModel) -> String {
     } else {
         model.hf_fingerprint.clone()
     };
-    let (ple_tag, ple_quants) = match &model.ple {
-        PleBackend::Real { state, .. } => (
+    let (ple_tag, ple_quants) = match model.ple.as_deref() {
+        Some(state) => (
             state.backing.mode_name(),
             Some((state.key_proj.quant, state.val_proj.quant)),
         ),
-        PleBackend::None => ("none", None),
+        None => ("none", None),
     };
     let prec_hash = compute_precision_digest(
         model.lm_head.quant,

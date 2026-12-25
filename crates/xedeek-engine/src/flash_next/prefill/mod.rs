@@ -21,9 +21,7 @@ use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M, PREFILL_
 use crate::flash_next::runtime_ops::{
     ensure_kv_backing_for_range_slot, kv_backing_addrs, stage_token_embeddings,
 };
-use crate::flash_next::runtime_ple_lm::{
-    begin_ple_prefetch_slot, run_last_token_lm_head, stage_ple_host_slot,
-};
+use crate::flash_next::runtime_ple_lm::{run_last_token_lm_head, run_ple, PleStage, PleTarget};
 use crate::flash_next::sparse_qsa::{
     run_host_sparse_qsa_rows, run_sparse_qsa_row_slot, sparse_budget_for,
     stage_host_sparse_kv_layer_slot,
@@ -83,7 +81,7 @@ pub(super) fn stage_cpu_moe_residual(
     );
     if has_cpu {
         let dst = if gpu_wrote { ws.y_cpu } else { ws.moe_out };
-        let src = ext_ycpu.unwrap_or(&model.h_y_cpu);
+        let src = ext_ycpu.unwrap_or(&model.staging.h_y_cpu);
         h2d_slice(a, l, dst, src, off, len)?;
         return Ok((true, gpu_wrote));
     }
@@ -96,13 +94,14 @@ pub(super) fn stage_cpu_moe_residual(
     Ok((gpu_wrote, false))
 }
 
-pub(super) fn advance_tok_hist(model: &mut LoadedModel, slot: usize, toks: &[i32]) {
-    model.advance_tok_hist_slot(slot, toks);
-}
-
 fn vram_cap_split(model: &LoadedModel, slot: usize, pos: usize, len: usize) -> Option<usize> {
     let cap = model.qsa_vram_cap_tokens;
-    (model.host_sparse_kv_slot(slot).is_some_and(|h| !h.migrated) && pos < cap && pos + len > cap)
+    (model.slots[slot]
+        .host_sparse_kv
+        .as_ref()
+        .is_some_and(|h| !h.migrated)
+        && pos < cap
+        && pos + len > cap)
         .then(|| cap - pos)
 }
 
@@ -202,8 +201,12 @@ fn run_prefill_chunk_slot(
         model.config.ple_layer as usize,
         model.ple_overlap_active(),
     );
-    if model.ple.is_real() {
-        begin_ple_prefetch_slot(model, slot, &clamped, pos_start)?;
+    if model.ple.is_some() {
+        run_ple(
+            model,
+            PleTarget::Slot(slot, &clamped, pos_start),
+            PleStage::Prefetch,
+        )?;
     }
     for l in 0..nl {
         let pre = ple_ov && l == ple_l;
@@ -216,10 +219,14 @@ fn run_prefill_chunk_slot(
             run_moe_prefill(model, l, m)?;
         }
         if l == 0 && ple_ov {
-            stage_ple_host_slot(model, slot, &clamped, pos_start)?;
+            run_ple(
+                model,
+                PleTarget::Slot(slot, &clamped, pos_start),
+                PleStage::Host,
+            )?;
         }
     }
-    advance_tok_hist(model, slot, &clamped);
+    model.slots[slot].advance_tok_hist(&clamped);
     if !compute_logits {
         model.runtime.compute()?.synchronize()?;
         return Ok((0, None));
@@ -320,12 +327,8 @@ fn run_prefill_qsa_host_sparse_large_chunk(
 ) -> Result<(), EngineError> {
     let (ws, q_idx, m_i, pos_i) = (model.ws, qsa.qsa_idx, m as i32, pos_start as i32);
     let eps = model.config.rms_norm_eps;
-    let pt_b = if slot == 0 {
-        &model.d_kv_page_table
-    } else {
-        &model.extra_kv_page_tables[slot - 1]
-    };
-    let hs = model.host_sparse_kv_slot(slot);
+    let pt_b = &model.slots[slot].d_kv_page_table;
+    let hs = model.slots[slot].host_sparse_kv.as_ref();
     let (kp, ks, vp, vs, pt) = kv_backing_addrs(hs, &model.kv_layers, pt_b, q_idx);
     let (rc, rs) = model.rope_addrs();
     let (nh, nkv) = (
@@ -397,7 +400,6 @@ fn run_prefill_qsa_host_sparse_large_chunk(
 fn run_prefill_qsa_mixer(
     model: &mut LoadedModel,
     slot: usize,
-    l: usize,
     qsa: &crate::flash_next::model_types::QsaLayerDeviceWeights,
     (pos_start, m): (usize, usize),
 ) -> Result<(), EngineError> {
@@ -411,8 +413,8 @@ fn run_prefill_qsa_mixer(
     let gt = cfg.attn_gate_type;
     let idx_d = ((cfg.qsa_indexer_heads + 1) * cfg.qsa_indexer_head_dim) as i32;
     let (k_idx, pt_vram) = (
-        model.qsa_k_idx_slot(l, qsa, slot),
-        model.kv_page_table_addr(slot),
+        model.slots[slot].qsa_k_idx[qsa.qsa_idx],
+        model.slots[slot].d_kv_page_table.device_addr(),
     );
     let kv_l = &model.kv_layers[qsa.qsa_idx];
     let vram_kv = (
@@ -422,8 +424,9 @@ fn run_prefill_qsa_mixer(
         kv_l.v_scales.device_addr(),
         pt_vram,
     );
-    if model
-        .host_sparse_kv_slot(slot)
+    if model.slots[slot]
+        .host_sparse_kv
+        .as_ref()
         .is_some_and(|hs| hs.migrated)
     {
         if m > MAX_VERIFY_M {
@@ -501,7 +504,7 @@ fn run_layer_pre_moe_slot(
     run_ple_at_layer_slot(model, slot, dl, l, clamped, pos_start, ple_pre_staged)?;
     run_layer_attn_norm(model, dl, m)?;
     if advance_ple_hist && is_ple {
-        advance_tok_hist(model, slot, clamped);
+        model.slots[slot].advance_tok_hist(clamped);
     }
 
     let ws = model.ws;
@@ -537,7 +540,7 @@ fn run_layer_pre_moe_slot(
             run_target_qsa(model, qsa, None, m, pos_start, 0, fuse_hc)?;
         }
         TokenMixerDeviceWeights::Qsa(qsa) => {
-            run_prefill_qsa_mixer(model, slot, l, qsa, (pos_start, m))?;
+            run_prefill_qsa_mixer(model, slot, qsa, (pos_start, m))?;
         }
     }
 

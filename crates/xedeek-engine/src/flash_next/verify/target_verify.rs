@@ -6,13 +6,13 @@ use super::verify_ws::{
     supports_fused_verify_m1_4, GdnVerifyMode, VerifyWorkspace, GPU_VERIFY_TOPK,
 };
 use crate::flash_next::decode::{
-    attn_hc_fuse_params, run_gdn_layer_contiguous, run_hc_input_norm, run_layer_attn_norm,
-    run_layer_post_attn, run_ple_at_layer_slot, run_target_qsa, GdnRecurrentMode,
+    attn_hc_fuse_params, run_gdn_layer_contiguous, run_layer_attn_norm, run_layer_post_attn,
+    run_ple_at_layer_slot, run_target_qsa, GdnRecurrentMode,
 };
 use crate::flash_next::model_types::{LayerDeviceWeights, LoadedModel, TokenMixerDeviceWeights};
 use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M};
-use crate::flash_next::runtime_ops::stage_token_embeddings;
-use crate::flash_next::runtime_ple_lm::{begin_ple_prefetch_slot, stage_ple_host_slot};
+use crate::flash_next::runtime_ops::{run_hc_input_norm, stage_token_embeddings};
+use crate::flash_next::runtime_ple_lm::{run_ple, PleStage, PleTarget};
 use crate::EngineError;
 
 /// Prefills `prompt_ids` while feeding shifted `(tok[i+1], target_hc_hidden[i])` pairs into
@@ -146,7 +146,7 @@ fn run_batch_verify_core(
             .record_gpu_pass(&model.step_bytes, pos + rows.len() - 1);
         stage_token_embeddings(model, rows, pos)?;
         run_verify_layers(model, vws, rows, pos, row, vram_prefix.saturating_sub(row))?;
-        model.advance_tok_hist_slot(0, rows);
+        model.slots[0].advance_tok_hist(rows);
         finish_verify_rows(model, vws, rows.len(), row, &mut output)?;
     }
     Ok(())
@@ -161,12 +161,14 @@ fn finish_verify_rows(
 ) -> Result<(), EngineError> {
     let t_lm = std::time::Instant::now();
     let final_dhc = model.final_dhc;
+    let x_hc = model.ws.x_hc;
     run_hc_input_norm(
         model,
         &final_dhc,
         model.mean_hc_weights,
         None,
         model.final_norm,
+        x_hc,
         m,
         false,
         true,
@@ -199,8 +201,12 @@ fn run_verify_layers(
     vram_prefix_m: usize,
 ) -> Result<(), EngineError> {
     let m = clamped.len();
-    if model.ple.is_real() {
-        begin_ple_prefetch_slot(model, 0, clamped, pos_start)?;
+    if model.ple.is_some() {
+        run_ple(
+            model,
+            PleTarget::Slot(0, clamped, pos_start),
+            PleStage::Prefetch,
+        )?;
     }
 
     let layers = std::sync::Arc::clone(&model.layers);
@@ -222,7 +228,11 @@ fn run_verify_layers(
         run_layer_post_attn(model, dl, m, fuse_hc.0)?;
         vws.run_moe_verify_batch(model, l, m, Some(replay_row))?;
         if l == 0 && ple_overlap {
-            stage_ple_host_slot(model, 0, clamped, pos_start)?;
+            run_ple(
+                model,
+                PleTarget::Slot(0, clamped, pos_start),
+                PleStage::Host,
+            )?;
         }
     }
     Ok(())
@@ -262,6 +272,7 @@ fn run_pre_moe_attn_or_gdn(
                 }
                 GdnVerifyMode::Standard => GdnRecurrentMode::Standard,
             };
+            let conv_state_addr = model.gdn_conv_slot(gdn, 0).addr;
             let rec_state_addr = model.gdn_rec_addr(gdn, 0);
             let (replay_qkv, a_dst, b_dst) = vws.gdn_replay_targets(model, gl, replay, m)?;
             run_gdn_layer_contiguous(
@@ -270,7 +281,7 @@ fn run_pre_moe_attn_or_gdn(
                 replay_qkv,
                 a_dst,
                 b_dst,
-                gdn.conv_state.addr,
+                conv_state_addr,
                 rec_state_addr,
                 m_i32,
                 pos_start as i32,
@@ -283,7 +294,7 @@ fn run_pre_moe_attn_or_gdn(
             let replay_idx_qk = vws.qsa_idx_qk_replay_dst(
                 model,
                 qsa.qsa_idx,
-                qsa.has_indexer(),
+                qsa.idx_qk_w.addr != 0,
                 Some(replay_row),
                 m,
             )?;
@@ -371,7 +382,7 @@ mod tests {
         );
         commit_verify(&mut model, &mut ws, 2)?;
         assert_eq!(model.kv_alloc.allocated_tokens(), pos + 2);
-        assert_eq!(model.tok_hist, [tok, next]);
+        assert_eq!(model.slots[0].tok_hist, [tok, next]);
         let (_, replay) = forward_single_token(
             &mut model,
             last,
@@ -411,9 +422,9 @@ mod tests {
             &mut vals,
             &mut ids,
         )?;
-        assert!(model.host_sparse_kv.as_ref().unwrap().migrated);
+        assert!(model.slots[0].host_sparse_kv.as_ref().unwrap().migrated);
         commit_verify(&mut model, &mut ws, 0)?;
-        assert!(!model.host_sparse_kv.as_ref().unwrap().migrated);
+        assert!(!model.slots[0].host_sparse_kv.as_ref().unwrap().migrated);
         assert_eq!(model.kv_alloc.allocated_tokens(), pos);
         let (next, first) = forward_single_token(
             &mut model,
@@ -446,7 +457,7 @@ mod tests {
         let prompt = [100, 101, 102, 103, 104, 105, 106, 107];
         let (tok, _) = prefill_tokens(&mut model, &prompt, 0, true, false)?;
         let pos = prompt.len();
-        let history = model.tok_hist;
+        let history = model.slots[0].tok_hist;
         let routed = model.residency.stats(0)?.total_routed;
         let top_k = u64::from(model.config.num_experts_per_tok);
         let mut vals = [0.0; GPU_VERIFY_TOPK];
@@ -456,7 +467,7 @@ mod tests {
         assert_eq!(model.residency.stats(0)?.total_routed, routed);
         commit_verify(&mut model, &mut ws, 0)?;
         assert_eq!(model.residency.stats(0)?.total_routed, routed);
-        assert_eq!(model.tok_hist, history);
+        assert_eq!(model.slots[0].tok_hist, history);
         assert_eq!(model.kv_alloc.allocated_tokens(), pos);
 
         let (next, logits) = forward_single_token(
@@ -498,7 +509,7 @@ mod tests {
             xedeek_l0::PinnedHostBuffer::alloc_aligned(model.runtime.context(), 2 * n)?;
         let mut read = |model: &mut LoadedModel, offset| -> Result<(), EngineError> {
             let list = model.runtime.compute()?;
-            model.gdn_rec_all.copy_d2h(
+            model.slots[0].gdn_rec_all.copy_d2h(
                 &model.state_arena,
                 list,
                 &mut states,
@@ -535,7 +546,7 @@ mod tests {
         verify_batch_topk64(&mut model, &mut ws, &toks, pos, &mut vals, &mut ids)?;
         commit_verify(&mut model, &mut ws, 5)?;
         assert_eq!(model.kv_alloc.allocated_tokens(), pos + 5);
-        assert_eq!(model.tok_hist, [102, 511]);
+        assert_eq!(model.slots[0].tok_hist, [102, 511]);
         assert_eq!(
             model.residency.stats(0)?.total_routed - routed,
             5 * u64::from(model.config.num_experts_per_tok)

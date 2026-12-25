@@ -852,27 +852,33 @@ impl Qwen4MtpRunner {
         let tk = self.cfg.num_experts_per_tok as usize;
         let num_e = self.cfg.num_experts as i32;
         let act_b = m * h * 2;
-        model.ev_route.reset()?;
+        model.staging.ev_route.reset()?;
         self.launch_mtp_router(model, m, mlp_post, has_sh, None)?;
         {
             let list = model.runtime.compute()?;
             let arena = &model.workspace_arena;
-            model
-                .ws
-                .norm
-                .copy_d2h(arena, list, &mut model.h_x_norm, 0, act_b, None, &[])?;
+            model.ws.norm.copy_d2h(
+                arena,
+                list,
+                &mut model.staging.h_x_norm,
+                0,
+                act_b,
+                None,
+                &[],
+            )?;
             let (dst, src) = (&mut self.s.h_batch_routed_pack, &self.s.d_batch_routed_pack);
             list.copy_d2h(
                 dst,
                 src,
                 SIZEOF_BATCH_ROUTED_PACK,
-                Some(&model.ev_route),
+                Some(&model.staging.ev_route),
                 &[],
             )?;
         }
         // Overlap GPU shared_expert with host route wait + CPU routed expert evaluation.
         self.launch_mtp_shared_expert(model, m as i32, h as i32)?;
         model
+            .staging
             .ev_route
             .wait_bounded_spin_us(xedeek_l0::event::ROUTE_SPIN_BUDGET_US)?;
 
@@ -890,8 +896,8 @@ impl Qwen4MtpRunner {
         };
         let list = model.runtime.compute()?;
         let mut bufs = ColdUploadBufs {
-            h_x_norm: &model.h_x_norm,
-            h_y_cpu: &mut model.h_y_cpu,
+            h_x_norm: &model.staging.h_x_norm,
+            h_y_cpu: &mut model.staging.h_y_cpu,
             ws_arena: &mut model.workspace_arena,
             list,
             d_dst: model.ws.moe_out,

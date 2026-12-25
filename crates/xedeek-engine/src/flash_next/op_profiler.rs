@@ -267,12 +267,12 @@ pub fn compute_op_bytes_per_tok(model: &LoadedModel, pos: usize) -> [u64; NUM_OP
         }
     }
 
-    b[GdnAbConv as usize] += 2 * sbytes(&[model.gdn_conv_all]);
-    b[GdnRecurrent as usize] += 2 * sbytes(&[model.gdn_rec_all]);
+    b[GdnAbConv as usize] += 2 * sbytes(&[model.slots[0].gdn_conv_all]);
+    b[GdnRecurrent as usize] += 2 * sbytes(&[model.slots[0].gdn_rec_all]);
     add_dhc(&model.final_dhc, &mut b);
     let kv_t = (pos + 1).min(model.step_bytes.qsa_budget) as u64;
     b[QsaAll as usize] += kv_t * model.step_bytes.kv_bytes_per_tok;
-    if let Some(rp) = model.ple.real_state() {
+    if let Some(rp) = model.ple.as_deref() {
         let ns = sbytes(&[rp.norm_key_w, rp.norm_query_w, rp.norm_conv_w, rp.conv_w]);
         b[PleEmbed as usize] += lw_bytes(&rp.key_proj) + lw_bytes(&rp.val_proj) + ns;
     }

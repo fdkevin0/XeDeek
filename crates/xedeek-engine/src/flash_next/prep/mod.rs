@@ -1,8 +1,7 @@
 //! Wave 3A host preparation modules for `Qwen3.8-Flash-Next`
-//! (VRAM budgeting, DHC parsing, real PLE tables, paged KV, and sparse slot cache).
+//! (VRAM budgeting, real PLE tables, paged KV, and sparse slot cache).
 
 pub(crate) mod budget;
-pub(crate) mod dhc;
 pub(crate) mod kv_paged;
 pub(crate) mod ple_table;
 pub(crate) mod qsa_cold_pool;
@@ -16,11 +15,7 @@ pub use budget::{
     MIN_VRAM_DRIVER_RESERVE_BYTES, PREFILL_CHUNK_M, QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS,
     VRAM_ARENA_ALIGN,
 };
-pub use dhc::DEFAULT_HC_PARAMS;
-pub use kv_paged::{
-    GdnStateLayout, HostSparseKvPlan, KvPageLayout, KvSlotAllocator, StateArenaPlan,
-    GDN_CONV_HISTORY_TAPS, KV_PAGE_TOKENS,
-};
+pub use kv_paged::{HostSparseKvPlan, KvPageLayout, KvSlotAllocator, KV_PAGE_TOKENS};
 pub use ple_table::{
     compute_ple_global_rows, PleCache, PleCacheStats, PleCompressedFormat, PleMetaBlob,
     PleMmapSpan, PleNgramWindow, PleTableBacking, PLE_CACHE_SETS, PLE_CACHE_WAYS,

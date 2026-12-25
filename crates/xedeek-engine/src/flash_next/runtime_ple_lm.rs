@@ -1,12 +1,13 @@
-//! Layer-1 PLE N-gram execution and Final LM Head / argmax helpers split from `runtime_ops.rs`.
+//! Layer-1 PLE N-gram execution and Final LM Head / argmax helpers.
 
 use xedeek_core::WeightQuant;
-use xedeek_l0::{DeviceArena, Event, ImmediateList, MiscKernels, PinnedHostBuffer};
+use xedeek_l0::{Event, MiscKernels};
 
+pub(crate) use crate::causal_target::argmax_tie_smallest;
 use crate::flash_next::model_config_types::{OP_TAG_LM_HEAD_ARGMAX, OP_TAG_PLE_EMBED};
 use crate::flash_next::model_types::{DevSlice, LoadedModel, MAX_FLASH_NEXT_BATCH_SIZE};
 use crate::flash_next::prep::ple_table::PleNgramWindow;
-use crate::flash_next::runtime_ops::run_dynamic_hc_input;
+use crate::flash_next::runtime_ops::run_hc_input_norm;
 use crate::EngineError;
 
 const NO_WAIT: &[&Event] = &[];
@@ -14,12 +15,23 @@ const NO_WAIT: &[&Event] = &[];
 /// Per-slot token descriptor for batched Layer-1 PLE staging (`M = B` decode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PleSlotInput {
-    /// Physical state slot index (`0..model.max_batch_size`).
     pub slot_id: usize,
-    /// Clamped current token ID for this slot.
     pub tok_id: i32,
-    /// Logical sequence position of `tok_id` in this slot.
     pub pos: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PleTarget<'a> {
+    Slot(usize, &'a [i32], usize),
+    Batch(&'a [PleSlotInput]),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PleStage {
+    Prefetch,
+    Host,
+    Gpu,
+    Full,
 }
 
 #[inline]
@@ -33,48 +45,18 @@ fn ple_ngram_window_for_slot(tok_cur: i32, hist: [i32; 2], pos: usize) -> PleNgr
     }
 }
 
-fn with_small_buf<T: Copy>(
-    model: &mut LoadedModel,
-    n: usize,
-    init: T,
-    mut fill: impl FnMut(&LoadedModel, usize) -> T,
-    run: impl FnOnce(&mut LoadedModel, &[T]) -> Result<(), EngineError>,
-) -> Result<(), EngineError> {
-    if n == 0 {
-        return Ok(());
-    }
-    let (mut stk, mut heap) = ([init; MAX_FLASH_NEXT_BATCH_SIZE], Vec::new());
-    let buf = if n <= stk.len() {
-        &mut stk[..n]
-    } else {
-        heap.resize(n, init);
-        &mut heap
-    };
-    for (i, d) in buf.iter_mut().enumerate() {
-        *d = fill(model, i);
-    }
-    run(model, buf)
-}
-
-fn with_slot_windows(
-    model: &mut LoadedModel,
+fn batch_windows(
+    model: &LoadedModel,
     slots: &[PleSlotInput],
-    f: impl FnOnce(&mut LoadedModel, &[PleNgramWindow]) -> Result<(), EngineError>,
-) -> Result<(), EngineError> {
-    let mk = |m: &LoadedModel, i: usize| {
-        let s = slots[i];
-        ple_ngram_window_for_slot(s.tok_id, m.tok_hist_slot(s.slot_id), s.pos)
-    };
-    let z = PleNgramWindow {
-        tok_prev2: 0,
-        tok_prev1: 0,
-        tok_cur: 0,
-        pos: 0,
-    };
-    with_small_buf(model, slots.len(), z, mk, f)
+) -> [PleNgramWindow; MAX_FLASH_NEXT_BATCH_SIZE] {
+    let mut wins = [PleNgramWindow::default(); MAX_FLASH_NEXT_BATCH_SIZE];
+    for (dst, &s) in wins.iter_mut().zip(slots) {
+        *dst = ple_ngram_window_for_slot(s.tok_id, model.slots[s.slot_id].tok_hist, s.pos);
+    }
+    wins
 }
 
-fn launch_ple_gpu_common(
+fn launch_ple_gpu(
     model: &mut LoadedModel,
     count: usize,
     hist_at: impl Fn(usize) -> u64,
@@ -91,7 +73,7 @@ fn launch_ple_gpu_common(
     );
     let rp = model
         .ple
-        .real_state()
+        .as_deref()
         .ok_or(EngineError::InvalidPle("missing real_ple state"))?;
     let (kp, vp, nk, nq, nc, cw) = (
         rp.key_proj,
@@ -107,9 +89,16 @@ fn launch_ple_gpu_common(
         &mut model.workspace_arena,
         model.runtime.compute()?,
     );
-    let (pe, nb) = (&model.h_ple_emb, count * h * 2);
     l.set_profile_tag(OP_TAG_PLE_EMBED);
-    ws.ple_emb.copy_h2d(arena, l, pe, 0, nb, None, NO_WAIT)?;
+    ws.ple_emb.copy_h2d(
+        arena,
+        l,
+        &model.staging.h_ple_emb,
+        0,
+        count * h * 2,
+        None,
+        NO_WAIT,
+    )?;
     kp.linear_f16(
         cat,
         l,
@@ -127,158 +116,101 @@ fn launch_ple_gpu_common(
         count as i32,
     )?;
     for i in 0..count {
-        let (ka, va, xa, ha, pa) = (
-            ws.ple_key.offset_bytes(i * 8 * h).addr,
-            ws.ple_val.offset_bytes(i * 2 * h).addr,
-            ws.x_hc.offset_bytes(i * 8 * h).addr,
-            hist_at(i),
-            pos_at(i),
-        );
         MiscKernels::new(cat).real_ple_gate_conv_add(
             l,
             &xedeek_l0::RealPleGateConvAddParams {
-                ple_key: ka,
-                ple_val: va,
-                x_hc_inout: xa,
+                ple_key: ws.ple_key.offset_bytes(i * 8 * h).addr,
+                ple_val: ws.ple_val.offset_bytes(i * 2 * h).addr,
+                x_hc_inout: ws.x_hc.offset_bytes(i * 8 * h).addr,
                 norm_key_w: nk,
                 norm_query_w: nq,
                 norm_conv_w: nc,
                 conv_w: cw,
-                conv_hist: ha,
+                conv_hist: hist_at(i),
                 hidden: h_i,
                 eps,
                 ..Default::default()
             },
-            pa,
+            pos_at(i),
         )?;
     }
     Ok(())
 }
 
-/// Non-blocking Layer-0 async prefetch for Real Layer-1 PLE for `slot`.
-pub fn begin_ple_prefetch_slot(
+/// Runs Layer-1 Real PLE prefetch, host staging, GPU projection+conv+add, or full host+GPU step.
+pub(crate) fn run_ple(
     model: &mut LoadedModel,
-    slot: usize,
-    toks: &[i32],
-    pos: usize,
+    target: PleTarget<'_>,
+    stage: PleStage,
 ) -> Result<(), EngineError> {
-    if toks.is_empty() {
-        return Ok(());
-    }
-    let hist = model.tok_hist_slot(slot);
-    let Some(rp) = model.ple.real_state_mut() else {
-        return Ok(());
+    let count = match target {
+        PleTarget::Slot(_, toks, _) => toks.len(),
+        PleTarget::Batch(slots) => slots.len(),
     };
-    rp.cache
-        .begin_direct_prefetch_tokens(&rp.backing, &rp.meta, hist, toks, pos)
-}
-
-/// Non-blocking Layer-0 async prefetch for batched (`M = B`) Real Layer-1 PLE across active slots.
-pub fn begin_ple_prefetch_batch(
-    model: &mut LoadedModel,
-    slots: &[PleSlotInput],
-) -> Result<(), EngineError> {
-    with_slot_windows(model, slots, |m, wins| {
-        let Some(rp) = m.ple.real_state_mut() else {
-            return Ok(());
-        };
-        rp.cache
-            .begin_direct_prefetch_windows(&rp.backing, &rp.meta, wins)
-    })
-}
-
-/// Pure-CPU Phase 1 of Real Layer-1 PLE: stages `toks` N-gram FP16 embeddings into `model.h_ple_emb`.
-pub fn stage_ple_host_slot(
-    model: &mut LoadedModel,
-    slot: usize,
-    toks: &[i32],
-    pos: usize,
-) -> Result<(), EngineError> {
-    let m = toks.len();
-    if m == 0 {
+    if count == 0 {
         return Ok(());
     }
-    let (h, hist) = (model.config.hidden_size as usize, model.tok_hist_slot(slot));
-    let rp = model
-        .ple
-        .real_state_mut()
-        .ok_or(EngineError::InvalidPle("missing real_ple state"))?;
-    let out: &mut [u16] = bytemuck::cast_slice_mut(model.h_ple_emb.as_bytes_mut());
-    rp.cache
-        .stage_batch_f16(&rp.backing, &rp.meta, hist, toks, pos, h, &mut out[..m * h])
-}
-
-/// Pure-GPU Phase 2 of Real Layer-1 PLE for `slot`.
-pub fn launch_ple_gpu_slot(
-    model: &mut LoadedModel,
-    slot: usize,
-    m: usize,
-    pos: usize,
-) -> Result<(), EngineError> {
-    let hist = model.ple.real_conv_hist_slot(slot).addr;
-    launch_ple_gpu_common(model, m, |_| hist, |i| (pos + i) as i32)
-}
-
-/// Runs Real Layer-1 PLE N-gram fetch + projection + conv1d + residual add into `ws.x_hc` for `slot`.
-pub fn run_ple_step_slot(
-    model: &mut LoadedModel,
-    slot: usize,
-    toks: &[i32],
-    pos_start: usize,
-) -> Result<(), EngineError> {
-    stage_ple_host_slot(model, slot, toks, pos_start)?;
-    launch_ple_gpu_slot(model, slot, toks.len(), pos_start)
-}
-
-/// Pure-CPU Phase 1 of batched (`M = B`) Real Layer-1 PLE across heterogeneous active slots.
-pub fn stage_ple_host_batch(
-    model: &mut LoadedModel,
-    slots: &[PleSlotInput],
-) -> Result<(), EngineError> {
-    with_slot_windows(model, slots, |m, wins| {
-        let h = m.config.hidden_size as usize;
-        let rp = m
-            .ple
-            .real_state_mut()
-            .ok_or(EngineError::InvalidPle("missing real_ple state"))?;
-        let out: &mut [u16] = bytemuck::cast_slice_mut(m.h_ple_emb.as_bytes_mut());
-        rp.cache
-            .stage_windows_f16(&rp.backing, &rp.meta, wins, h, &mut out[..wins.len() * h])
-    })
-}
-
-/// Pure-GPU Phase 2 of batched (`M = B`) Real Layer-1 PLE across heterogeneous active slots.
-pub fn launch_ple_gpu_batch(
-    model: &mut LoadedModel,
-    slots: &[PleSlotInput],
-) -> Result<(), EngineError> {
-    let get = |m: &LoadedModel, i: usize| m.ple.real_conv_hist_slot(slots[i].slot_id).addr;
-    with_small_buf(model, slots.len(), 0u64, get, |m, a| {
-        launch_ple_gpu_common(m, slots.len(), |i| a[i], |i| slots[i].pos as i32)
-    })
-}
-
-/// Runs batched (`M = B`) Real Layer-1 PLE N-gram staging across heterogeneous active slots.
-pub fn run_ple_batch_slots(
-    model: &mut LoadedModel,
-    slots: &[PleSlotInput],
-) -> Result<(), EngineError> {
-    stage_ple_host_batch(model, slots)?;
-    launch_ple_gpu_batch(model, slots)
-}
-
-fn read_dev_i32(
-    arena: &DeviceArena,
-    list: &mut ImmediateList,
-    src: DevSlice,
-    stage: &mut PinnedHostBuffer,
-) -> Result<i32, EngineError> {
-    src.copy_d2h(arena, list, stage, 0, 4, None, NO_WAIT)?;
-    list.synchronize()?;
-    let b: [u8; 4] = stage.as_bytes()[..4]
-        .try_into()
-        .map_err(|_| EngineError::Runtime("invalid out_token bytes".into()))?;
-    Ok(i32::from_le_bytes(b))
+    match stage {
+        PleStage::Prefetch => match target {
+            PleTarget::Slot(slot, toks, pos) => {
+                let hist = model.slots[slot].tok_hist;
+                let Some(rp) = model.ple.as_deref_mut() else {
+                    return Ok(());
+                };
+                rp.cache
+                    .begin_direct_prefetch_tokens(&rp.backing, &rp.meta, hist, toks, pos)
+            }
+            PleTarget::Batch(slots) => {
+                let wins = batch_windows(model, slots);
+                let Some(rp) = model.ple.as_deref_mut() else {
+                    return Ok(());
+                };
+                rp.cache
+                    .begin_direct_prefetch_windows(&rp.backing, &rp.meta, &wins[..count])
+            }
+        },
+        PleStage::Host => {
+            let h = model.config.hidden_size as usize;
+            let hist_or_wins = match target {
+                PleTarget::Slot(slot, _, _) => Ok(model.slots[slot].tok_hist),
+                PleTarget::Batch(slots) => Err(batch_windows(model, slots)),
+            };
+            let rp = model
+                .ple
+                .as_deref_mut()
+                .ok_or(EngineError::InvalidPle("missing real_ple state"))?;
+            let out: &mut [u16] =
+                &mut bytemuck::cast_slice_mut(model.staging.h_ple_emb.as_bytes_mut())[..count * h];
+            match (target, hist_or_wins) {
+                (PleTarget::Slot(_, toks, pos), Ok(hist)) => {
+                    rp.cache
+                        .stage_batch_f16(&rp.backing, &rp.meta, hist, toks, pos, h, out)
+                }
+                (_, Err(wins)) => {
+                    rp.cache
+                        .stage_windows_f16(&rp.backing, &rp.meta, &wins[..count], h, out)
+                }
+                _ => Ok(()),
+            }
+        }
+        PleStage::Gpu => match target {
+            PleTarget::Slot(slot, _, pos) => {
+                let hist = model.slots[slot].ple_conv_hist.addr;
+                launch_ple_gpu(model, count, |_| hist, |i| (pos + i) as i32)
+            }
+            PleTarget::Batch(slots) => {
+                let mut addrs = [0u64; MAX_FLASH_NEXT_BATCH_SIZE];
+                for (dst, &s) in addrs.iter_mut().zip(slots) {
+                    *dst = model.slots[s.slot_id].ple_conv_hist.addr;
+                }
+                launch_ple_gpu(model, count, |i| addrs[i], |i| slots[i].pos as i32)
+            }
+        },
+        PleStage::Full => {
+            run_ple(model, target, PleStage::Host)?;
+            run_ple(model, target, PleStage::Gpu)
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -377,68 +309,53 @@ pub(crate) fn run_target_lm_head(
 }
 
 /// Runs Final 4-stream collapse (`final_dhc` or mean `[0.25; 4]`) -> FinalNorm -> LM Head -> Argmax/Logits.
-///
-/// FP16 and Q8 LM heads emit FP32 logits directly into `ws.logits_f32` (avoiding FP16 rounding ties),
-/// matching [`crate::lm_head::LmHeadDevice::forward_last_token`].
 pub fn run_last_token_lm_head(
     model: &mut LoadedModel,
     last_x_hc: DevSlice,
     want_logits: bool,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-    let (ws, h, v, eps) = (
+    let (ws, v, final_dhc) = (
         model.ws,
-        model.config.hidden_size as i32,
-        model.config.active_lm_head_vocab as i32,
-        model.config.rms_norm_eps,
+        model.config.active_lm_head_vocab as usize,
+        model.final_dhc,
     );
-    if model.final_dhc.active {
-        let dhc = model.final_dhc;
-        run_dynamic_hc_input(model, &dhc, None, last_x_hc, ws.norm, None, 1)?;
-    } else {
-        let (cat, l) = (&model.catalog, model.runtime.compute()?);
-        MiscKernels::new(cat).hc_input_mix(
-            l,
-            last_x_hc.addr,
-            model.mean_hc_weights.addr,
-            ws.x_in.addr,
-            h,
-            1,
-            None,
-            None,
-        )?;
-        crate::causal_target::rmsnorm_f16_typed(
-            cat,
-            l,
-            &mut model.workspace_arena,
-            &model.weight_arena,
-            ws.x_in,
-            model.final_norm,
-            ws.norm,
-            1,
-            h,
-            eps,
-        )?;
-    }
-
-    let readout = if want_logits {
-        TargetReadout::Logits
-    } else {
-        TargetReadout::Argmax
-    };
-    run_target_lm_head(model, 1, readout)?;
+    run_hc_input_norm(
+        model,
+        &final_dhc,
+        model.mean_hc_weights,
+        None,
+        model.final_norm,
+        last_x_hc,
+        1,
+        false,
+        true,
+    )?;
+    run_target_lm_head(
+        model,
+        1,
+        if want_logits {
+            TargetReadout::Logits
+        } else {
+            TargetReadout::Argmax
+        },
+    )?;
     let (arena, l) = (&model.workspace_arena, model.runtime.compute()?);
     if !want_logits {
-        return read_dev_i32(arena, l, ws.out_token, &mut model.h_out_tok).map(|t| (t, None));
+        ws.out_token
+            .copy_d2h(arena, l, &mut model.staging.h_out_tok, 0, 4, None, NO_WAIT)?;
+        l.synchronize()?;
+        let b: [u8; 4] = model.staging.h_out_tok.as_bytes()[..4]
+            .try_into()
+            .map_err(|_| EngineError::Runtime("invalid out_token bytes".into()))?;
+        return Ok((i32::from_le_bytes(b), None));
     }
-    let (nb, h_log) = ((v as usize) * 4, &mut model.h_logits);
+    let nb = v * 4;
     ws.logits_f32
-        .copy_d2h(arena, l, h_log, 0, nb, None, NO_WAIT)?;
+        .copy_d2h(arena, l, &mut model.staging.h_logits, 0, nb, None, NO_WAIT)?;
     l.synchronize()?;
-    let logits: Vec<f32> = bytemuck::cast_slice(&h_log.as_bytes()[..nb]).to_vec();
+    let logits: Vec<f32> = bytemuck::cast_slice(&model.staging.h_logits.as_bytes()[..nb]).to_vec();
     Ok((argmax_tie_smallest(&logits), Some(logits)))
 }
-
-pub(crate) use crate::causal_target::argmax_tie_smallest;
 
 #[cfg(test)]
 mod tests {

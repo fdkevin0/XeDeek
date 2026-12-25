@@ -6,10 +6,11 @@ use crate::flash_next::model_types::{
     BatchDecodeScratch, GdnLayerDeviceWeights, LoadedModel, QsaLayerDeviceWeights,
     TokenMixerDeviceWeights,
 };
-use crate::flash_next::runtime_ops::{ensure_kv_backing_for_range_slot, stage_token_embeddings};
+use crate::flash_next::runtime_ops::{
+    ensure_kv_backing_for_range_slot, run_hc_input_norm, stage_token_embeddings,
+};
 use crate::flash_next::runtime_ple_lm::{
-    begin_ple_prefetch_batch, launch_ple_gpu_batch, run_ple_batch_slots, run_target_lm_head,
-    stage_ple_host_batch, PleSlotInput, TargetReadout,
+    run_ple, run_target_lm_head, PleSlotInput, PleStage, PleTarget, TargetReadout,
 };
 use crate::flash_next::sparse_qsa::sparse_budget_for;
 use crate::moe::{VerifyRouteEntry, GPU_VERIFY_TOPK};
@@ -17,8 +18,8 @@ use crate::EngineError;
 
 use super::moe::{run_batched_moe_step, BatchMoeRoutes, BatchMoeStep};
 use super::{
-    run_gdn_qkv_z_proj, run_hc_input_norm, run_layer_attn_norm, run_layer_post_attn,
-    run_layers_m1_slot, run_qsa_qkv_proj, run_qsa_row_slot, DecodeSlotInput,
+    run_gdn_qkv_z_proj, run_layer_attn_norm, run_layer_post_attn, run_layers_m1_slot,
+    run_qsa_qkv_proj, run_qsa_row_slot, DecodeSlotInput,
 };
 
 fn run_batch_gdn_mixer(
@@ -119,7 +120,6 @@ fn run_batch_gdn_mixer(
 
 fn run_batch_qsa_mixer(
     model: &mut LoadedModel,
-    layer: usize,
     qsa: &QsaLayerDeviceWeights,
     slots: &[DecodeSlotInput],
     sparse_budget: usize,
@@ -134,7 +134,6 @@ fn run_batch_qsa_mixer(
     for (bi, inp) in slots.iter().enumerate() {
         run_qsa_row_slot(
             model,
-            layer,
             inp.slot_id,
             qsa,
             model.ws.qkv.offset_bytes(bi * qkv_dim * 2).addr,
@@ -176,27 +175,31 @@ fn run_batch_layers(
     let sparse_budget = sparse_budget_for(model);
     let mut promo_ev_pending = false;
     if ple_overlap {
-        begin_ple_prefetch_batch(model, ple_inputs)?;
+        run_ple(model, PleTarget::Batch(ple_inputs), PleStage::Prefetch)?;
     }
     for (l, dl) in layers.iter().enumerate() {
-        if model.ple.is_real() && dl.attn_hc.is_dhc_active() && l == ple_layer {
-            if ple_overlap {
-                launch_ple_gpu_batch(model, ple_inputs)?;
-            } else {
-                run_ple_batch_slots(model, ple_inputs)?;
-            }
+        if model.ple.is_some() && dl.attn_hc.dhc.active && l == ple_layer {
+            run_ple(
+                model,
+                PleTarget::Batch(ple_inputs),
+                if ple_overlap {
+                    PleStage::Gpu
+                } else {
+                    PleStage::Full
+                },
+            )?;
         }
         run_layer_attn_norm(model, dl, b)?;
         match &dl.mixer {
             TokenMixerDeviceWeights::Gdn(gdn) => run_batch_gdn_mixer(model, gdn, slots)?,
             TokenMixerDeviceWeights::Qsa(qsa) => {
-                run_batch_qsa_mixer(model, l, qsa, slots, sparse_budget)?;
+                run_batch_qsa_mixer(model, qsa, slots, sparse_budget)?;
             }
         }
         run_layer_post_attn(model, dl, b, false)?;
         run_moe_batch_slots(model, l, b, &mut promo_ev_pending)?;
         if l == 0 && ple_overlap {
-            stage_ple_host_batch(model, ple_inputs)?;
+            run_ple(model, PleTarget::Batch(ple_inputs), PleStage::Host)?;
         }
     }
     Ok(())
@@ -210,12 +213,14 @@ fn readout_batch_topk64(
 ) -> Result<(), EngineError> {
     let t_lm = std::time::Instant::now();
     let final_dhc = model.final_dhc;
+    let x_hc = model.ws.x_hc;
     run_hc_input_norm(
         model,
         &final_dhc,
         model.mean_hc_weights,
         None,
         model.final_norm,
+        x_hc,
         b,
         false,
         true,
@@ -327,11 +332,11 @@ pub fn forward_batch_decode_slots(
 
     for (bi, inp) in slots.iter().enumerate() {
         let prev1 = if inp.pos >= 1 {
-            model.tok_hist_slot(inp.slot_id)[1]
+            model.slots[inp.slot_id].tok_hist[1]
         } else {
             0
         };
-        model.set_tok_hist_slot(inp.slot_id, [prev1, clamped_toks[bi]]);
+        model.slots[inp.slot_id].tok_hist = [prev1, clamped_toks[bi]];
     }
     readout_batch_topk64(model, b, out_topk_vals, out_topk_ids)
 }

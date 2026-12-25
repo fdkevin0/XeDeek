@@ -56,7 +56,7 @@ fn partition_and_list_cold(
     let can_stream = model.ws.pcie_gu_qw.addr != 0
         && model.pcie_miss_cap >= 2
         && exp_b > 0
-        && model.h_pcie_stage.len() >= model.pcie_miss_cap * stride;
+        && model.staging.h_pcie_stage.len() >= model.pcie_miss_cap * stride;
     let ov = std::env::var("XEDEEK_PREFILL_GPU_MIN_TOKS")
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
@@ -560,11 +560,11 @@ pub(super) fn run_cold_waves(
             let geom = prepare_chunk_wave_geom(model, m, prior, ready_us)?;
             (
                 geom,
-                MetaDst::Buf(&mut model.d_prefill_moe_meta),
-                &model.h_x_norm,
-                &mut model.h_y_cpu,
+                MetaDst::Buf(&mut model.staging.d_prefill_moe_meta),
+                &model.staging.h_x_norm,
+                &mut model.staging.h_y_cpu,
                 None,
-                &mut model.h_wave_meta,
+                &mut model.staging.h_wave_meta,
             )
         }
         ColdWaveMode::Lbl(lbl_ws, win_m, cap, chunks, any_hot) => {
@@ -616,10 +616,10 @@ pub(super) fn run_cold_waves(
         lens,
         lgs,
         sc,
-        stg: &mut model.h_pcie_stage,
-        ev_dma: &model.ev_dma,
-        ev_wc: &model.ev_wave_compute,
-        ev_wm: &model.ev_wave_meta,
+        stg: &mut model.staging.h_pcie_stage,
+        ev_dma: &model.staging.ev_dma,
+        ev_wc: &model.staging.ev_wave_compute,
+        ev_wm: &model.staging.ev_wave_meta,
         cat: &model.catalog,
         cfg: &model.config,
         quants: (model.gu_quant, model.dn_quant),

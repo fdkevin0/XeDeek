@@ -278,12 +278,7 @@ fn calc_stage_d2h_bytes(
     vram_s_b: usize,
 ) -> usize {
     let mut d2h_bytes = align64(layout.gdn_conv_bytes) + align64(layout.gdn_rec_bytes);
-    for (l, qsa) in model
-        .layers
-        .iter()
-        .enumerate()
-        .filter_map(|(l, dl)| dl.qsa().map(|qsa| (l, qsa)))
-    {
+    for &k_idx in &model.slots[slot].qsa_k_idx {
         d2h_bytes += if vram_k_b > 0 {
             2 * align64(vram_k_b)
         } else {
@@ -294,11 +289,11 @@ fn calc_stage_d2h_bytes(
         } else {
             0
         };
-        if model.qsa_k_idx_slot(l, qsa, slot).addr != 0 && layout.qsa_idx_bytes_per_layer > 0 {
+        if k_idx.addr != 0 && layout.qsa_idx_bytes_per_layer > 0 {
             d2h_bytes += align64(layout.qsa_idx_bytes_per_layer);
         }
     }
-    if layout.ple_hist_bytes > 0 && model.ple.is_real() {
+    if layout.ple_hist_bytes > 0 && model.ple.is_some() {
         d2h_bytes += align64(layout.ple_hist_bytes);
     }
     d2h_bytes
@@ -414,7 +409,10 @@ pub(crate) fn stage_snapshot_d2h_slot(
     next_token: Option<i32>,
 ) -> Result<StagedSnapshot, EngineError> {
     let layout = compute_state_layout(model, tokens.len());
-    let migrated = model.host_sparse_kv_slot(slot).is_some_and(|h| h.migrated);
+    let migrated = model.slots[slot]
+        .host_sparse_kv
+        .as_ref()
+        .is_some_and(|h| h.migrated);
     let dims = kv_page_dims(model, layout, migrated);
     let (vram_pages, page_k_b, page_s_b, vram_k_b, vram_s_b) = dims;
     let use_paged_vram = model.kv_pool.is_some();
@@ -433,20 +431,11 @@ pub(crate) fn stage_snapshot_d2h_slot(
         model.runtime.compute()?.synchronize()?;
     }
 
-    let gdn_conv = model.gdn_conv_all_slot(slot);
-    let gdn_rec = model.gdn_rec_all_slot(slot);
-    let ple_hist = model.ple.real_conv_hist_slot(slot);
-    let slot_tok_hist = model.tok_hist_slot(slot);
-    let ple_is_real = model.ple.is_real();
-    let qsa_layers: Vec<(usize, DevSlice)> = model
-        .layers
-        .iter()
-        .enumerate()
-        .filter_map(|(l, dl)| {
-            dl.qsa()
-                .map(|qsa| (qsa.qsa_idx, model.qsa_k_idx_slot(l, qsa, slot)))
-        })
-        .collect();
+    let s = &model.slots[slot];
+    let (gdn_conv, gdn_rec, ple_hist, slot_tok_hist) =
+        (s.gdn_conv_all, s.gdn_rec_all, s.ple_conv_hist, s.tok_hist);
+    let ple_is_real = model.ple.is_some();
+    let qsa_layers: Vec<(usize, DevSlice)> = s.qsa_k_idx.iter().copied().enumerate().collect();
     let (k_plan, s_plan) = make_kv_plans(&page_table, use_paged_vram, dims);
     let offs = layout.offsets(qsa_layers.iter().map(|(_, k_idx)| k_idx.addr != 0));
     let mut batch = D2hBatch::new(&mut model.runtime, stage_buf, layout.total_bytes);
@@ -454,14 +443,7 @@ pub(crate) fn stage_snapshot_d2h_slot(
     batch.queue_slice(arena, gdn_conv, offs.gdn_conv, layout.gdn_conv_bytes)?;
     batch.queue_slice(arena, gdn_rec, offs.gdn_rec, layout.gdn_rec_bytes)?;
 
-    let mut hsk_opt = if slot == 0 {
-        model.host_sparse_kv.as_mut()
-    } else {
-        model
-            .extra_host_sparse_kv
-            .get_mut(slot - 1)
-            .and_then(Option::as_mut)
-    };
+    let mut hsk_opt = model.slots[slot].host_sparse_kv.as_mut();
     let host_start_page = if migrated { 0 } else { vram_pages };
     let qsa_ctx = StageQsaCtx {
         layout,
@@ -509,17 +491,15 @@ fn prepare_restore_kv_backing(
     snap_tokens: usize,
     restore_to_host: bool,
 ) -> Result<(bool, Vec<i32>), EngineError> {
-    let (ctx, max_ctx) = (model.runtime.context().clone(), model.max_ctx);
-    if model.host_sparse_kv_slot(slot).is_some() {
+    let max_ctx = model.max_ctx;
+    if model.slots[slot].host_sparse_kv.is_some() {
         if restore_to_host {
             model.runtime.synchronize_active()?;
+            model.ensure_slot_host_kv_capacity(slot, snap_tokens)?;
         }
-        if let Some(hsk) = model.host_sparse_kv_slot_mut(slot) {
+        if let Some(hsk) = model.slots[slot].host_sparse_kv.as_mut() {
             if let Some(ref mut pool) = hsk.cold_pool {
                 pool.reset();
-            }
-            if restore_to_host {
-                hsk.ensure_host_backing_capacity(&ctx, None, snap_tokens)?;
             }
             hsk.migrated = restore_to_host;
             let cap = hsk
@@ -590,8 +570,9 @@ fn restore_one_qsa_layer(
         (k_cur, v_off),
     )?;
     if k_len > ctx.vram_k_b {
-        let hsk = model
-            .host_sparse_kv_slot_mut(slot)
+        let hsk = model.slots[slot]
+            .host_sparse_kv
+            .as_mut()
             .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
         if !hsk.is_nvme_streaming() {
             hsk.host_k_pages[qi].as_bytes_mut()[ctx.vram_k_b..k_len]
@@ -611,8 +592,9 @@ fn restore_one_qsa_layer(
         (cur, vs_off),
     )?;
     if s_len > ctx.vram_s_b {
-        let hsk = model
-            .host_sparse_kv_slot_mut(slot)
+        let hsk = model.slots[slot]
+            .host_sparse_kv
+            .as_mut()
             .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
         if let Some(ref mut pool) = hsk.cold_pool {
             pool.spill_layer_contiguous_pages(
@@ -664,7 +646,7 @@ fn finish_restore_metadata(
     snap: &PrefixSnapshot,
     use_paged_vram: bool,
 ) -> Result<(), EngineError> {
-    model.set_tok_hist_slot(slot, snap.tok_hist);
+    model.slots[slot].tok_hist = snap.tok_hist;
     if !use_paged_vram {
         model.kv_alloc.reset();
         model
@@ -709,18 +691,9 @@ pub(crate) fn restore_snapshot_slot(
     if slot == 0 {
         model.gdn_rec_swapped = false;
     }
-    let gdn_conv = model.gdn_conv_all_slot(slot);
-    let gdn_rec = model.gdn_rec_all_slot(slot);
-    let ple_hist = model.ple.real_conv_hist_slot(slot);
-    let qsa_layers: Vec<(usize, DevSlice)> = model
-        .layers
-        .iter()
-        .enumerate()
-        .filter_map(|(l, dl)| {
-            dl.qsa()
-                .map(|qsa| (qsa.qsa_idx, model.qsa_k_idx_slot(l, qsa, slot)))
-        })
-        .collect();
+    let s = &model.slots[slot];
+    let (gdn_conv, gdn_rec, ple_hist) = (s.gdn_conv_all, s.gdn_rec_all, s.ple_conv_hist);
+    let qsa_layers: Vec<(usize, DevSlice)> = s.qsa_k_idx.iter().copied().enumerate().collect();
     let offs = layout.offsets(qsa_layers.iter().map(|(_, k_idx)| k_idx.addr != 0));
 
     if layout.gdn_conv_bytes > 0 {
@@ -743,7 +716,7 @@ pub(crate) fn restore_snapshot_slot(
     }
 
     let restore_to_host =
-        model.host_sparse_kv_slot(slot).is_some() && snap.tokens.len() > model.qsa_vram_cap_tokens;
+        model.slots[slot].host_sparse_kv.is_some() && snap.tokens.len() > model.qsa_vram_cap_tokens;
     let dims = kv_page_dims(model, layout, restore_to_host);
     let (_, page_k_b, _, vram_k_b, vram_s_b) = dims;
     let (use_paged_vram, page_table) =
@@ -761,7 +734,7 @@ pub(crate) fn restore_snapshot_slot(
         restore_one_qsa_layer(model, slot, stage_buf, buf, &qsa_ctx, (qi, k_idx, lo))?;
     }
 
-    if layout.ple_hist_bytes > 0 && model.ple.is_real() {
+    if layout.ple_hist_bytes > 0 && model.ple.is_some() {
         copy_dev_slice_h2d_chunked(
             &mut model.state_arena,
             model.runtime.compute()?,

@@ -10,8 +10,7 @@ use crate::flash_next::model_config_types::{
     OP_TAG_SHARED_EXPERT,
 };
 use crate::flash_next::model_types::{
-    BatchDecodeScratch, LayerDeviceWeights, LoadedModel, MoeLayerMode, SharedExpertWeights,
-    WorkspaceSlices,
+    BatchDecodeScratch, LayerDeviceWeights, LoadedModel, MoeLayerMode, WorkspaceSlices,
 };
 use crate::linear_dispatch::{dispatch_shared_gu_silu, WeightQuant};
 use crate::moe::{
@@ -105,7 +104,7 @@ pub(crate) fn launch_moe_router(
         top_p: model.moe_top_p,
         min_k: model.moe_min_k,
         shared_gate_w: shared.and_then(|sh| sh.gate_w.opt_addr()),
-        hc_post: Some((dl.mlp_hc.post_addr(ws.hc_post), dl.mlp_hc.is_dhc_active())),
+        hc_post: Some((dl.mlp_hc.post_addr(ws.hc_post), dl.mlp_hc.dhc.active)),
         shared_hc_post: shared.is_some().then_some(ws.shared_hc_post.addr),
         shared_gu,
         mode,
@@ -171,7 +170,7 @@ type SharedDnTuple = Option<(u64, u64, u64)>;
 #[inline]
 fn mlp_post_addrs(dl: &LayerDeviceWeights, ws: &WorkspaceSlices) -> (u64, Option<u64>, bool, bool) {
     let sh = dl.shared_expert();
-    let has_sh_gate = sh.is_some_and(SharedExpertWeights::has_gate);
+    let has_sh_gate = sh.is_some_and(|s| s.gate_w.addr != 0);
     let mlp_post = dl.mlp_hc.post_addr(ws.hc_post);
     let sh_post = sh.is_some().then_some(if has_sh_gate {
         ws.shared_hc_post.addr
@@ -314,7 +313,7 @@ fn launch_moe_grouped_hot(
     let (mlp_post, sh_post, has_sh_gate, sh_out, sh_dn) = hc_shared_dn_args(dl, &ws, fuse_sh_dn);
     let (p_st, sh_st) = (
         dl.mlp_hc.post_stride(),
-        if dl.mlp_hc.is_dhc_active() || has_sh_gate {
+        if dl.mlp_hc.dhc.active || has_sh_gate {
             4
         } else {
             0
@@ -424,13 +423,13 @@ fn enqueue_flash_route_d2h(
     exec: &mut FlashMoeExec<'_>,
 ) -> Result<(), EngineError> {
     let list = model.runtime.compute()?;
-    model.ev_route.reset()?;
+    model.staging.ev_route.reset()?;
     if model.expert_banks[layer].host().is_some() {
         let nb = m * (model.config.hidden_size as usize) * 2;
         model.ws.norm.copy_d2h(
             &model.workspace_arena,
             list,
-            &mut model.h_x_norm,
+            &mut model.staging.h_x_norm,
             0,
             nb,
             None,
@@ -441,17 +440,17 @@ fn enqueue_flash_route_d2h(
         FlashMoeExec::Single(_) => model.ws.routed_pack.copy_d2h(
             &model.workspace_arena,
             list,
-            &mut model.h_routed_pack,
+            &mut model.staging.h_routed_pack,
             0,
             std::mem::size_of::<RoutedPack>(),
-            Some(&model.ev_route),
+            Some(&model.staging.ev_route),
             &[],
         )?,
         FlashMoeExec::Batch(b) => list.copy_d2h(
             &mut b.scratch.h_batch_routed_pack,
             &b.scratch.d_batch_routed_pack,
             SIZEOF_BATCH_ROUTED_PACK,
-            Some(&model.ev_route),
+            Some(&model.staging.ev_route),
             &[],
         )?,
     }
@@ -494,7 +493,10 @@ fn launch_flash_moe_gpu(
         FlashMoeExec::Batch(b) => {
             // Consume the previous promotion before ev_route lets the host reuse ev_promo.
             if !is_resident && lcap > 0 && *b.promo_ev_pending {
-                model.runtime.compute()?.barrier(None, &[&model.ev_promo])?;
+                model
+                    .runtime
+                    .compute()?
+                    .barrier(None, &[&model.staging.ev_promo])?;
                 *b.promo_ev_pending = false;
             }
             let (pa, dm) = b.scratch.moe_addrs();
@@ -519,7 +521,7 @@ fn launch_flash_moe_gpu(
     launch_shared_expert(model, layer, m as i32, fused_sh_gu, fuse_sh_dn)?;
     if lcap > 0 {
         if !is_resident {
-            model.ev_hot_moe.reset()?;
+            model.staging.ev_hot_moe.reset()?;
         }
         match exec {
             FlashMoeExec::Single(_) => launch_moe_m1_hot(model, layer, fuse_hc, fuse_sh_dn)?,
@@ -538,7 +540,7 @@ fn launch_flash_moe_gpu(
             model
                 .runtime
                 .compute()?
-                .barrier(Some(&model.ev_hot_moe), &[])?;
+                .barrier(Some(&model.staging.ev_hot_moe), &[])?;
         }
     }
     Ok(())
@@ -591,6 +593,7 @@ fn run_flash_moe_step(
     }
     let t0 = std::time::Instant::now();
     model
+        .staging
         .ev_route
         .wait_bounded_spin_us(xedeek_l0::event::ROUTE_SPIN_BUDGET_US)?;
     if record_metrics {
@@ -613,8 +616,9 @@ fn finish_single_hybrid(
         model.config.num_experts as usize,
         model.config.num_experts_per_tok as usize,
     );
-    let rp: RoutedPack =
-        *bytemuck::from_bytes(&model.h_routed_pack.as_bytes()[..std::mem::size_of::<RoutedPack>()]);
+    let rp: RoutedPack = *bytemuck::from_bytes(
+        &model.staging.h_routed_pack.as_bytes()[..std::mem::size_of::<RoutedPack>()],
+    );
     let k_eff = (rp.k_eff.max(0) as usize)
         .min(top_k)
         .min(MAX_ROUTED_EXPERTS_CAP);
@@ -758,7 +762,7 @@ fn finish_hybrid_cold_and_residual(
             &model.layer_experts_dn_gs[layer],
         );
         let src = HostColdLayerSource::new(host, lens, gg, dg);
-        let check_hot = (record_metrics && has_hot).then_some(&model.ev_hot_moe);
+        let check_hot = (record_metrics && has_hot).then_some(&model.staging.ev_hot_moe);
         let d_dst = if has_hot {
             model.ws.y_cpu
         } else {
@@ -766,8 +770,8 @@ fn finish_hybrid_cold_and_residual(
         };
         let list = model.runtime.compute()?;
         let mut bufs = ColdUploadBufs {
-            h_x_norm: &model.h_x_norm,
-            h_y_cpu: &mut model.h_y_cpu,
+            h_x_norm: &model.staging.h_x_norm,
+            h_y_cpu: &mut model.staging.h_y_cpu,
             ws_arena: &mut model.workspace_arena,
             list,
             d_dst,
@@ -800,7 +804,7 @@ fn finish_hybrid_cold_and_residual(
     if fuse_hc {
         if has_cold {
             let hc = model.layers[layer].mlp_hc;
-            inject_hc_block(model, hc.is_dhc_active(), model.ws.y_cpu, hc.hc_post, m)?;
+            inject_hc_block(model, hc.dhc.active, model.ws.y_cpu, hc.hc_post, m)?;
         }
         return Ok(());
     }
@@ -815,7 +819,7 @@ pub(crate) fn inject_moe_residual(
     gpu_wrote_moe_out: bool,
     has_cold: bool,
 ) -> Result<(), EngineError> {
-    let dhc = model.layers[layer].mlp_hc.is_dhc_active();
+    let dhc = model.layers[layer].mlp_hc.dhc.active;
     let h = model.config.hidden_size as usize;
     let (mlp_post, sh_post, has_sh, has_sh_gate) = mlp_post_addrs(&model.layers[layer], &model.ws);
     let (ws, cat) = (model.ws, &model.catalog);

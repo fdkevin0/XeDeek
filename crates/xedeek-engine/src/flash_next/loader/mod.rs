@@ -25,13 +25,13 @@ use xedeek_l0::{
 
 use crate::arena_upload::{opt_slice, reserve_if, run_two_pass};
 use crate::causal_target::{DenseNvfp4SeqBuf, ExpertByteLens, ExpertQuant};
-use crate::flash_next::loader::alloc::{alloc_kv_buffers, alloc_workspace, AllocatedKvBuffers};
+use crate::flash_next::loader::alloc::{alloc_kv_and_slots, alloc_workspace, WorkspaceAllocConfig};
 use crate::flash_next::loader::experts::{try_load_persisted_hot_order, PersistedHotOrder};
-use crate::flash_next::loader::layers::{load_all_layers_pass, LayerUploadCtx, UploadedLayers};
+use crate::flash_next::loader::layers::{load_all_layers_pass, LayerUploadCtx};
 use crate::flash_next::loader::ple::{load_dhc_pass, load_ple_table_pass};
 use crate::flash_next::model_types::{
-    BatchDecodeScratch, DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions, LinearWeight,
-    LoadedModel, PleBackend, WeightQuant, WorkspaceSlices, MAX_FLASH_NEXT_BATCH_SIZE,
+    BatchDecodeScratch, DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions, LoadedModel,
+    RuntimeStaging, WeightQuant, MAX_FLASH_NEXT_BATCH_SIZE,
 };
 use crate::flash_next::prep::budget::{
     compute_auto_vram_cap_bytes, estimate_vram_budget_slots, host_sparse_kv_vram_cap_for_layers,
@@ -68,13 +68,8 @@ fn alloc_state_arena(
         let gc = reserve_if(&mut a, num_gdn > 0, num_gdn * gdn_b.0)?;
         let gr = reserve_if(&mut a, num_gdn > 0, num_gdn * gdn_b.1)?;
         let kidx = (0..nl)
-            .map(|l| {
-                reserve_if(
-                    &mut a,
-                    !cfg.is_gdn_layer(l as u32) && cfg.qsa_indexer_heads > 0,
-                    kidx_b,
-                )
-            })
+            .filter(|&l| !cfg.is_gdn_layer(l as u32))
+            .map(|_| reserve_if(&mut a, cfg.qsa_indexer_heads > 0, kidx_b))
             .collect::<Result<Vec<_>, _>>()?;
         raw.push((gc, gr, kidx, reserve_if(&mut a, ple_mode, 10 * 4 * h * 4)?));
     }
@@ -105,7 +100,6 @@ fn normalize_native_manifest(
     }
     let (nl, num_e) = (cfg.num_hidden_layers as usize, cfg.num_experts as usize);
     require_packed_experts(loader, &manifest.layer_prefix, nl, num_e)?;
-    // Replace legacy Q8 manifest fallbacks with native FP16 while preserving packed dtypes.
     if manifest.lm_head_dtype == TensorDType::Q8_0 {
         manifest.lm_head_dtype = head;
     }
@@ -157,13 +151,13 @@ fn plan_residency_and_budget(
     };
     let to_usize = |b| usize::try_from(b).unwrap_or(usize::MAX);
     let tot_vram = to_usize(ctx.device_info().total_vram_bytes);
-    let (exp_cap, extra_res) = (
+    let vram_cap_bytes = compute_auto_vram_cap_bytes(
+        tot_vram,
+        tot_vram,
+        DEFAULT_VRAM_HEADROOM_BYTES,
         opts.vram_cap_bytes.map_or(0, to_usize),
         to_usize(opts.vram_extra_reserve_bytes),
-    );
-    let hr = DEFAULT_VRAM_HEADROOM_BYTES;
-    let vram_cap_bytes =
-        compute_auto_vram_cap_bytes(tot_vram, tot_vram, hr, exp_cap, extra_res) as u64;
+    ) as u64;
     let num_gdn = (0..nl).filter(|&l| cfg.is_gdn_layer(l as u32)).count();
     let num_qsa = nl.saturating_sub(num_gdn);
     let hot_cap = if let Some(c) = opts.hot_experts_per_layer {
@@ -184,8 +178,13 @@ fn plan_residency_and_budget(
             effective_vram_cap_bytes: vram_cap_bytes as usize,
             dhc_weights_bytes_override: Some(dhc_summary.total_weight_bytes),
         };
-        let proj_q = WeightQuant::from_tensor_dtype(fallback)?;
-        estimate_vram_budget_slots(cfg, &bp, max_batch_size, proj_q)?.recommended_hot_cap
+        estimate_vram_budget_slots(
+            cfg,
+            &bp,
+            max_batch_size,
+            WeightQuant::from_tensor_dtype(fallback)?,
+        )?
+        .recommended_hot_cap
     };
     let (hot_order_path, persisted_hot_order) =
         opts.kv_cache_dir.as_deref().map_or((None, None), |d| {
@@ -260,21 +259,15 @@ fn plan_host_memory_and_log(
         cold_backing_override: opts.cold_expert_backing,
     });
     let gib = |b: u64| b as f64 / 1_073_741_824.0;
-    let (tc_g, ram_g, disk_g) = (
-        gib(tot_cold),
-        gib(avail_ram.unwrap_or(0)),
-        gib(avail_disk.unwrap_or(0)),
-    );
-    let low_disk = matches!(
+    if matches!(
         host_plan.cold_backing_reason,
         "insufficient_disk_fallback" | "env_override_insufficient_disk"
-    );
-    if low_disk {
+    ) {
         tracing::warn!(
             backing = host_plan.cold_backing.as_str(),
             reason = host_plan.cold_backing_reason,
-            cold_gib = format_args!("{tc_g:.2}"),
-            disk_gib = format_args!("{disk_g:.2}"),
+            cold_gib = format_args!("{:.2}", gib(tot_cold)),
+            disk_gib = format_args!("{:.2}", gib(avail_disk.unwrap_or(0))),
             spill_dir = %spill_dir.display(),
             "FlashNextMoe cold-expert spill skipped due to low disk headroom; falling back to heap"
         );
@@ -284,168 +277,12 @@ fn plan_host_memory_and_log(
             reason = host_plan.cold_backing_reason,
             ple = ?host_plan.ple_strategy,
             sets = host_plan.ple_cache_sets,
-            cold_gib = format_args!("{tc_g:.2}"),
-            ram_gib = format_args!("{ram_g:.2}"),
+            cold_gib = format_args!("{:.2}", gib(tot_cold)),
+            ram_gib = format_args!("{:.2}", gib(avail_ram.unwrap_or(0))),
             "FlashNextMoe host memory plan selected"
         );
     }
     (host_plan, spill_dir)
-}
-
-struct UploadedWeights {
-    weight_arena: DeviceArena,
-    weight_vram_bytes: u64,
-    final_norm: DevSlice,
-    lm_head: LinearWeight,
-    mean_hc_weights: DevSlice,
-    final_dhc: DynamicHcDeviceWeights,
-    uploaded: UploadedLayers,
-    embed_tokens_f16: Vec<u8>,
-    ple: PleBackend,
-    nvfp4_seq: Option<DenseNvfp4SeqBuf>,
-    need_qkv_planar: bool,
-}
-
-fn resolve_backbone_keys(
-    manifest: &HfDirManifest,
-    loader: &SafetensorsLoader,
-) -> (String, String, String) {
-    let root = manifest
-        .layer_prefix
-        .strip_suffix("layers.")
-        .unwrap_or("model.");
-    let final_norm_key = if manifest.final_dhc.is_some() {
-        format!("{root}hyper_connection_mixer.hc_norm.weight")
-    } else {
-        format!("{root}norm.weight")
-    };
-    let has_lm = ["lm_head.weight", "lm_head.qweight", "lm_head.weight_packed"]
-        .into_iter()
-        .any(|k| loader.has(k));
-    let lm_prefix = if has_lm {
-        "lm_head".to_owned()
-    } else {
-        format!("{root}embed_tokens")
-    };
-    (root.to_owned(), final_norm_key, lm_prefix)
-}
-
-fn upload_weight_arena(
-    ctx: &L0Context,
-    list: &mut ImmediateList,
-    catalog: &KernelCatalog,
-    source: &CheckpointSource,
-    u_ctx: &LayerUploadCtx<'_>,
-    (cfg, lm_q, opts, host_plan, ple_hist): (
-        &ModelConfig,
-        WeightQuant,
-        &FlashNextLoadOptions,
-        HostMemoryPlan,
-        (DevSlice, Vec<DevSlice>),
-    ),
-    residency: &mut ExpertResidencyTracker,
-) -> Result<UploadedWeights, EngineError> {
-    let manifest = u_ctx.manifest;
-    let loader = source
-        .as_safetensors()
-        .ok_or_else(|| EngineError::Runtime("safetensors loader required".into()))?;
-    let h = cfg.hidden_size as usize;
-    let (root, final_norm_key, lm_prefix) = resolve_backbone_keys(manifest, loader);
-    let avoc = cfg.active_lm_head_vocab as usize;
-    let fn_elems = if manifest.final_dhc.is_some() {
-        4 * h
-    } else {
-        h
-    };
-    let (ple_hist0, extra_ple_hist) = ple_hist;
-
-    let tp = run_two_pass(
-        ctx,
-        list,
-        DeviceArena::for_device(ctx),
-        Some(source),
-        manifest.fp8_block_size,
-        |p| {
-            let fn_s = p.norm(&final_norm_key, true, fn_elems)?;
-            let mh_s = p.slice(&[0.25f32; 4])?;
-            let lm_w = p.linear_fixed(&lm_prefix, lm_q, manifest.lm_head_dtype, avoc, h)?;
-            let fdhc = match manifest.final_dhc {
-                Some(dm) => {
-                    load_dhc_pass(p, &format!("{root}hyper_connection_mixer"), dm, fn_s, h)?
-                }
-                None => DynamicHcDeviceWeights::default(),
-            };
-            let ple_st = match manifest.ple_meta.as_ref() {
-                Some(hf_ple) => load_ple_table_pass(
-                    p,
-                    cfg,
-                    &manifest.layer_prefix,
-                    hf_ple,
-                    (opts.ple_quant, host_plan),
-                    ple_hist0,
-                )?,
-                None => None,
-            };
-            let up_l = load_all_layers_pass(p, u_ctx, residency)?;
-            Ok((fn_s, lm_w, mh_s, fdhc, up_l, ple_st))
-        },
-    )?;
-    if tp.need_f16_dense || lm_q == WeightQuant::F16 {
-        catalog.hot_kernel(xedeek_l0::HotKernel::DenseF16)?;
-    }
-    let weight_vram_bytes = tp.arena.total_allocated_bytes() as u64;
-    let (final_norm, lm_head, mean_hc_weights, final_dhc, uploaded, ple_st) = tp.value;
-    let embed_tokens_f16 = load_tensor_f16_bytes(loader, &format!("{root}embed_tokens.weight"))?.1;
-    let ple = match ple_st {
-        Some(st) => PleBackend::Real {
-            state: Box::new(st),
-            extra_conv_hist: extra_ple_hist,
-        },
-        None => PleBackend::None,
-    };
-    let nvfp4_seq = tp
-        .need_nvfp4_seq
-        .then(|| DenseNvfp4SeqBuf::allocate(ctx, list, PREFILL_CHUNK_M.max(MAX_VERIFY_M)))
-        .transpose()?;
-    Ok(UploadedWeights {
-        weight_arena: tp.arena,
-        weight_vram_bytes,
-        final_norm,
-        lm_head,
-        mean_hc_weights,
-        final_dhc,
-        uploaded,
-        embed_tokens_f16,
-        ple,
-        nvfp4_seq,
-        need_qkv_planar: tp.need_qkv_planar,
-    })
-}
-
-struct RuntimeStaging {
-    cpu_engine: CpuMoeEngine,
-    d_slot_table: DeviceBuffer,
-    d_prefill_routed_pack: DeviceBuffer,
-    d_prefill_moe_meta: DeviceBuffer,
-    ev_route: Event,
-    ev_hot_moe: Event,
-    ev_qsa_sync: Event,
-    ev_promo: Event,
-    ev_dma: [Event; 2],
-    ev_wave_compute: [Event; 2],
-    ev_wave_meta: [Event; 2],
-    h_embed_stage: PinnedHostBuffer,
-    h_x_norm: PinnedHostBuffer,
-    h_y_cpu: PinnedHostBuffer,
-    h_ple_emb: PinnedHostBuffer,
-    h_routed_pack: PinnedHostBuffer,
-    h_prefill_routed_pack: PinnedHostBuffer,
-    h_prefill_moe_meta: PinnedHostBuffer,
-    h_out_tok: PinnedHostBuffer,
-    h_logits: PinnedHostBuffer,
-    h_promo_stage: PinnedHostBuffer,
-    h_pcie_stage: PinnedHostBuffer,
-    h_wave_meta: [PinnedHostBuffer; 2],
 }
 
 fn alloc_runtime_staging(
@@ -455,7 +292,7 @@ fn alloc_runtime_staging(
     cfg: &ModelConfig,
     h_slot_table: &[i16],
     (prefill_chunk_m, pcie_miss_cap, exp_b, cpu_threads): (usize, usize, usize, usize),
-) -> Result<RuntimeStaging, EngineError> {
+) -> Result<(CpuMoeEngine, DeviceBuffer, RuntimeStaging), EngineError> {
     let (nl, h, num_e) = (
         cfg.num_hidden_layers as usize,
         cfg.hidden_size as usize,
@@ -476,323 +313,33 @@ fn alloc_runtime_staging(
     let ev = || pool.create_event();
     let pin = |n| PinnedHostBuffer::alloc_aligned(ctx, n);
     let (msz, psz) = (SIZEOF_PREFILL_MOE_META, SIZEOF_PREFILL_ROUTED_PACK);
-    Ok(RuntimeStaging {
+    Ok((
         cpu_engine,
         d_slot_table,
-        d_prefill_routed_pack: DeviceBuffer::alloc_aligned(ctx, psz)?,
-        d_prefill_moe_meta: DeviceBuffer::alloc_aligned(ctx, msz)?,
-        ev_route: ev()?,
-        ev_hot_moe: ev()?,
-        ev_qsa_sync: ev()?,
-        ev_promo: ev()?,
-        ev_dma: [ev()?, ev()?],
-        ev_wave_compute: [ev()?, ev()?],
-        ev_wave_meta: [ev()?, ev()?],
-        h_embed_stage: pin(prefill_chunk_m * 4 * h * 2)?,
-        h_x_norm: pin(prefill_chunk_m * h * 2)?,
-        h_y_cpu: pin(prefill_chunk_m * h * 2)?,
-        h_ple_emb: pin(prefill_chunk_m * h * 2)?,
-        h_routed_pack: pin(std::mem::size_of::<RoutedPack>())?,
-        h_prefill_routed_pack: pin(psz)?,
-        h_prefill_moe_meta: pin(msz)?,
-        h_out_tok: pin(4)?,
-        h_logits: pin((cfg.active_lm_head_vocab as usize) * 4)?,
-        h_promo_stage: pin((2 * (exp_b + 12)).max(msz))?,
-        h_pcie_stage: pin((pcie_miss_cap * (exp_b + 12)).max(64))?,
-        h_wave_meta: [pin(msz)?, pin(msz)?],
-    })
-}
-
-struct StateArenaSlices {
-    gdn_conv: Vec<DevSlice>,
-    gdn_rec: Vec<DevSlice>,
-    qsa_k_idx: Vec<Vec<DevSlice>>,
-    gdn_conv_b: usize,
-    gdn_rec_b: usize,
-}
-
-impl StateArenaSlices {
-    fn split_extra(&mut self) -> (Vec<DevSlice>, Vec<DevSlice>, Vec<Vec<DevSlice>>) {
-        (
-            self.gdn_conv.split_off(1),
-            self.gdn_rec.split_off(1),
-            self.qsa_k_idx.split_off(1),
-        )
-    }
-}
-
-struct LoadedModelInputs<'a> {
-    hf_dir: &'a Path,
-    manifest: &'a HfDirManifest,
-    opts: &'a FlashNextLoadOptions,
-    cfg: ModelConfig,
-    runtime: L0Runtime,
-    catalog: KernelCatalog,
-    quants: (ExpertQuant, ExpertQuant, ExpertByteLens),
-    ctx_params: (usize, usize, PrefillPlan, usize),
-    plan: ResidencyLoadPlan,
-    weights: UploadedWeights,
-    state_arena: DeviceArena,
-    state_slices: StateArenaSlices,
-    workspace: (DeviceArena, WorkspaceSlices),
-    kv: AllocatedKvBuffers,
-    staging: RuntimeStaging,
-    t0: Instant,
-}
-
-struct LoadedModelMetrics {
-    state_kv_vram_bytes: u64,
-    workspace_vram_bytes: u64,
-    step_bytes: PrecomputedStepBytes,
-    last_hot_order_save_routed: u64,
-    model_name: String,
-    hf_fingerprint: String,
-    moe_top_p: f32,
-    moe_min_k: i32,
-    extra_tok_hist: Vec<[i32; 2]>,
-    load_ms: f64,
-}
-
-fn compute_loaded_model_metrics(i: &LoadedModelInputs<'_>) -> LoadedModelMetrics {
-    let kv_b: usize =
-        i.kv.kv_layers
-            .iter()
-            .map(|l| l.k_pages.len() + l.v_pages.len() + l.k_scales.len() + l.v_scales.len())
-            .sum();
-    let ept_b: usize =
-        i.kv.extra_kv_page_tables
-            .iter()
-            .map(DeviceBuffer::len)
-            .sum();
-    let bs_b = i.kv.batch_scratch.as_ref().map_or(0, |b| {
-        b.d_batch_routed_pack.len() + b.d_dev_hot_batch_meta.len()
-    });
-    let state_kv_vram_bytes =
-        (i.state_arena.total_allocated_bytes() + kv_b + i.kv.d_kv_page_table.len() + ept_b + bs_b)
-            as u64;
-    let workspace_vram_bytes = i.workspace.0.total_allocated_bytes() as u64;
-    let ple_row_b = i
-        .manifest
-        .ple_meta
-        .as_ref()
-        .and_then(|pm| {
-            pm.shards
-                .first()
-                .map(|s| s.dtype.row_bytes(pm.ple_dim) as u64)
-        })
-        .unwrap_or(0);
-    let gdn_rw_b =
-        (i.state_slices.gdn_conv[0].alloc.size + i.state_slices.gdn_rec[0].alloc.size) as u64;
-    let step_bytes = PrecomputedStepBytes::compute(
-        &i.cfg,
-        KvQuantMode::Q8_0,
-        i.weights.weight_vram_bytes,
-        gdn_rw_b,
-        i.kv.vram_cap_tokens,
-        &i.plan.layer_hot_caps,
-        i.quants.2.total_bytes() as u64,
-        ple_row_b,
-    );
-    let model_name = i
-        .hf_dir
-        .file_name()
-        .map_or_else(|| "xedeek".into(), |s| s.to_string_lossy().into_owned());
-    let (moe_top_p, moe_min_k) = resolve_moe_pruning(&i.cfg, i.opts);
-    LoadedModelMetrics {
-        state_kv_vram_bytes,
-        workspace_vram_bytes,
-        step_bytes,
-        last_hot_order_save_routed: i.plan.residency.lifetime_total_routed(),
-        model_name,
-        hf_fingerprint: format!(
-            "{}|weights={}",
-            i.manifest.fingerprint, i.opts.weight_precision
-        ),
-        moe_top_p,
-        moe_min_k,
-        extra_tok_hist: vec![[0, 0]; i.ctx_params.1.saturating_sub(1)],
-        load_ms: i.t0.elapsed().as_secs_f64() * 1000.0,
-    }
-}
-
-fn assemble_loaded_model(mut i: LoadedModelInputs<'_>) -> LoadedModel {
-    let m = compute_loaded_model_metrics(&i);
-    let (extra_gdn_conv_all, extra_gdn_rec_all, extra_qsa_k_idx) = i.state_slices.split_extra();
-    let (max_ctx, max_batch_size, prefill_plan, pcie_miss_cap) = i.ctx_params;
-    LoadedModel {
-        model_name: m.model_name,
-        config: i.cfg,
-        runtime: i.runtime,
-        catalog: i.catalog,
-        cpu_engine: i.staging.cpu_engine,
-        embed_tokens_f16: i.weights.embed_tokens_f16,
-        model_dir: i.hf_dir.to_path_buf(),
-        hf_fingerprint: m.hf_fingerprint,
-        weight_precision: i.opts.weight_precision,
-        gu_quant: i.quants.0,
-        dn_quant: i.quants.1,
-        expert_lens: i.quants.2,
-        layer_experts_gu_gs: i.weights.uploaded.gu_gs,
-        layer_experts_dn_gs: i.weights.uploaded.dn_gs,
-        nvfp4_seq: i.weights.nvfp4_seq,
-        max_ctx,
-        qsa_vram_cap_tokens: i.kv.vram_cap_tokens,
-        hot_cap: i.plan.hot_cap,
-        layer_hot_caps: i.plan.layer_hot_caps,
-        weight_arena: i.weights.weight_arena,
-        state_arena: i.state_arena,
-        workspace_arena: i.workspace.0,
-        weight_vram_bytes: i.weights.weight_vram_bytes,
-        state_kv_vram_bytes: m.state_kv_vram_bytes,
-        workspace_vram_bytes: m.workspace_vram_bytes,
-        vram_cap_bytes: i.plan.vram_cap_bytes,
-        final_norm: i.weights.final_norm,
-        lm_head: i.weights.lm_head,
-        mean_hc_weights: i.weights.mean_hc_weights,
-        final_dhc: i.weights.final_dhc,
-        layers: i.weights.uploaded.layers.into(),
-        expert_banks: i.weights.uploaded.expert_banks,
-        residency: i.plan.residency,
-        d_slot_table: i.staging.d_slot_table,
-        h_slot_table: i.weights.uploaded.slots,
-        kv_layers: i.kv.kv_layers,
-        d_kv_page_table: i.kv.d_kv_page_table,
-        kv_quant: KvQuantMode::Q8_0,
-        kv_alloc: i.kv.kv_alloc,
-        host_sparse_kv: i.kv.host_sparse_kv,
-        gdn_conv_all: i.state_slices.gdn_conv[0],
-        gdn_rec_all: i.state_slices.gdn_rec[0],
-        gdn_rec_alt: None,
-        gdn_rec_swapped: false,
-        num_gdn_layers: i.plan.num_gdn,
-        ple: i.weights.ple,
-        ws: i.workspace.1,
-        d_prefill_routed_pack: i.staging.d_prefill_routed_pack,
-        d_prefill_moe_meta: i.staging.d_prefill_moe_meta,
-        ev_route: i.staging.ev_route,
-        ev_hot_moe: i.staging.ev_hot_moe,
-        ev_qsa_sync: i.staging.ev_qsa_sync,
-        ev_promo: i.staging.ev_promo,
-        ev_dma: i.staging.ev_dma,
-        ev_wave_compute: i.staging.ev_wave_compute,
-        ev_wave_meta: i.staging.ev_wave_meta,
-        h_embed_stage: i.staging.h_embed_stage,
-        h_x_norm: i.staging.h_x_norm,
-        h_y_cpu: i.staging.h_y_cpu,
-        h_ple_emb: i.staging.h_ple_emb,
-        h_routed_pack: i.staging.h_routed_pack,
-        h_prefill_routed_pack: i.staging.h_prefill_routed_pack,
-        h_prefill_moe_meta: i.staging.h_prefill_moe_meta,
-        h_out_tok: i.staging.h_out_tok,
-        h_logits: i.staging.h_logits,
-        h_promo_stage: i.staging.h_promo_stage,
-        h_pcie_stage: i.staging.h_pcie_stage,
-        h_wave_meta: i.staging.h_wave_meta,
-        tok_hist: [0, 0],
-        prefill_plan,
-        pcie_miss_cap,
-        enable_eplb: i.opts.enable_eplb,
-        moe_top_p: m.moe_top_p,
-        moe_min_k: m.moe_min_k,
-        moe_scratch: PrefillMoeScratch::new(i.cfg.num_experts as usize),
-        lbl_ws: None,
-        step_bytes: m.step_bytes,
-        step_tracker: EngineStepTracker::default(),
-        hot_order_path: i.plan.hot_order_path,
-        last_hot_order_save_routed: m.last_hot_order_save_routed,
-        max_batch_size,
-        kv_pool: i.kv.kv_pool,
-        extra_kv_page_tables: i.kv.extra_kv_page_tables,
-        extra_host_sparse_kv: i.kv.extra_host_sparse_kv,
-        extra_gdn_conv_all,
-        extra_gdn_rec_all,
-        gdn_conv_layer_bytes: i.state_slices.gdn_conv_b,
-        gdn_rec_layer_bytes: i.state_slices.gdn_rec_b,
-        extra_qsa_k_idx,
-        extra_tok_hist: m.extra_tok_hist,
-        batch_scratch: i.kv.batch_scratch,
-        active_multimodal: None,
-        load_ms: m.load_ms,
-    }
-}
-
-fn resolve_moe_pruning(cfg: &ModelConfig, opts: &FlashNextLoadOptions) -> (f32, i32) {
-    let tk = cfg.num_experts_per_tok.max(1) as usize;
-    if !opts.moe_top_p.is_finite() || opts.moe_top_p >= 1.0 {
-        (1.0, tk as i32)
-    } else {
-        let floor = if opts.moe_min_k == 0 {
-            2
-        } else {
-            opts.moe_min_k
-        };
-        (opts.moe_top_p.clamp(0.01, 1.0), floor.clamp(1, tk) as i32)
-    }
-}
-
-struct OpenedFlashNext {
-    manifest: HfDirManifest,
-    source: CheckpointSource,
-    cfg: ModelConfig,
-    fallback: TensorDType,
-    lm_q: WeightQuant,
-    gu_q: ExpertQuant,
-    dn_q: ExpertQuant,
-    lens: ExpertByteLens,
-    max_ctx: usize,
-    prefill_chunk_m: usize,
-    max_batch_size: usize,
-}
-
-fn open_and_validate_flash_next(
-    hf_dir: &Path,
-    opts: &FlashNextLoadOptions,
-) -> Result<OpenedFlashNext, EngineError> {
-    let mut manifest = inspect_model_path(hf_dir)?;
-    let source = CheckpointSource::open(hf_dir)?;
-    let loader = source.as_safetensors().ok_or_else(|| {
-        EngineError::Runtime(
-            "FlashNextRunner GGUF loading is deferred to Milestone 2 (Safetensors directory required)"
-                .into(),
-        )
-    })?;
-    if manifest.family != xedeek_core::ModelFamily::FlashNextMoe {
-        return Err(EngineError::InvalidInput(format!(
-            "FlashNext loader cannot load {}",
-            manifest.family.as_str()
-        )));
-    }
-    validate_precision(manifest.family, opts.weight_precision)?;
-    let (fallback, head) = dense_targets(opts.weight_precision);
-    let mut cfg = manifest.config;
-    cfg.validate()?;
-    cfg.normalize_active_vocab();
-    normalize_native_manifest(&mut manifest, loader, &cfg, opts, (fallback, head))?;
-
-    let (h, inter) = (cfg.hidden_size as usize, cfg.moe_intermediate_size as usize);
-    let lm_q = WeightQuant::from_tensor_dtype(manifest.lm_head_dtype)?;
-    let (gu_q, dn_q) = (
-        ExpertQuant::from_tensor_dtype(manifest.gu_dtype)?,
-        ExpertQuant::from_tensor_dtype(manifest.dn_dtype)?,
-    );
-    let lens = ExpertByteLens::compute(gu_q, dn_q, h, inter);
-    let max_ctx = opts
-        .max_ctx
-        .min(cfg.max_position_embeddings as usize)
-        .max(1);
-    Ok(OpenedFlashNext {
-        manifest,
-        source,
-        cfg,
-        fallback,
-        lm_q,
-        gu_q,
-        dn_q,
-        lens,
-        max_ctx,
-        prefill_chunk_m: opts.prefill_chunk_m.clamp(1, PREFILL_CHUNK_M),
-        max_batch_size: opts.max_batch_size.clamp(1, MAX_FLASH_NEXT_BATCH_SIZE),
-    })
+        RuntimeStaging {
+            d_prefill_routed_pack: DeviceBuffer::alloc_aligned(ctx, psz)?,
+            d_prefill_moe_meta: DeviceBuffer::alloc_aligned(ctx, msz)?,
+            ev_route: ev()?,
+            ev_hot_moe: ev()?,
+            ev_qsa_sync: ev()?,
+            ev_promo: ev()?,
+            ev_dma: [ev()?, ev()?],
+            ev_wave_compute: [ev()?, ev()?],
+            ev_wave_meta: [ev()?, ev()?],
+            h_embed_stage: pin(prefill_chunk_m * 4 * h * 2)?,
+            h_x_norm: pin(prefill_chunk_m * h * 2)?,
+            h_y_cpu: pin(prefill_chunk_m * h * 2)?,
+            h_ple_emb: pin(prefill_chunk_m * h * 2)?,
+            h_routed_pack: pin(std::mem::size_of::<RoutedPack>())?,
+            h_prefill_routed_pack: pin(psz)?,
+            h_prefill_moe_meta: pin(msz)?,
+            h_out_tok: pin(4)?,
+            h_logits: pin((cfg.active_lm_head_vocab as usize) * 4)?,
+            h_promo_stage: pin((2 * (exp_b + 12)).max(msz))?,
+            h_pcie_stage: pin((pcie_miss_cap * (exp_b + 12)).max(64))?,
+            h_wave_meta: [pin(msz)?, pin(msz)?],
+        },
+    ))
 }
 
 fn load_flash_next_catalog(
@@ -818,250 +365,425 @@ fn load_flash_next_catalog(
     )?)
 }
 
-struct InitializedStateArena {
-    arena: DeviceArena,
-    slices: StateArenaSlices,
-    ple_hist: (DevSlice, Vec<DevSlice>),
+fn open_manifest_and_config(
+    hf_dir: &Path,
+    opts: &FlashNextLoadOptions,
+) -> Result<(HfDirManifest, CheckpointSource, ModelConfig, TensorDType), EngineError> {
+    let mut manifest = inspect_model_path(hf_dir)?;
+    let source = CheckpointSource::open(hf_dir)?;
+    let loader = source.as_safetensors().ok_or_else(|| {
+        EngineError::Runtime(
+            "FlashNextRunner GGUF loading is deferred to Milestone 2 (Safetensors directory required)"
+                .into(),
+        )
+    })?;
+    if manifest.family != xedeek_core::ModelFamily::FlashNextMoe {
+        return Err(EngineError::InvalidInput(format!(
+            "FlashNext loader cannot load {}",
+            manifest.family.as_str()
+        )));
+    }
+    validate_precision(manifest.family, opts.weight_precision)?;
+    let (fallback, head) = dense_targets(opts.weight_precision);
+    let mut cfg = manifest.config;
+    cfg.validate()?;
+    cfg.normalize_active_vocab();
+    normalize_native_manifest(&mut manifest, loader, &cfg, opts, (fallback, head))?;
+    Ok((manifest, source, cfg, fallback))
 }
 
-fn init_state_arena_for_model(
-    ctx: &L0Context,
-    o: &OpenedFlashNext,
-    plan: &ResidencyLoadPlan,
-) -> Result<InitializedStateArena, EngineError> {
-    let gdn_conv_b = 4 * (o.cfg.gdn_qkv_dim() as usize) * 2;
-    let gdn_rec_b = (o.cfg.gdn_num_v_heads as usize) * (o.cfg.gdn_head_dim as usize).pow(2) * 4;
-    let max_blk = if o.cfg.qsa_compress > 0 {
-        o.max_ctx.div_ceil(o.cfg.qsa_compress as usize).max(1)
-    } else {
-        1
-    };
-    let (arena, [gdn_conv, gdn_rec, mut s_ph], qsa_k_idx) = alloc_state_arena(
-        ctx,
-        &o.cfg,
-        o.max_batch_size,
-        plan.num_gdn,
-        (gdn_conv_b, gdn_rec_b),
-        max_blk,
-        plan.ple_mode,
-    )?;
-    let ple_hist = (s_ph[0], s_ph.split_off(1));
-    let slices = StateArenaSlices {
-        gdn_conv,
-        gdn_rec,
-        qsa_k_idx,
-        gdn_conv_b,
-        gdn_rec_b,
-    };
-    Ok(InitializedStateArena {
-        arena,
-        slices,
-        ple_hist,
-    })
-}
+type UploadedBackbone = (
+    DeviceArena,
+    DevSlice,
+    crate::flash_next::model_types::LinearWeight,
+    DevSlice,
+    DynamicHcDeviceWeights,
+    layers::UploadedLayers,
+    Vec<u8>,
+    Option<Box<crate::flash_next::model_types::PleTableState>>,
+    Option<DenseNvfp4SeqBuf>,
+    bool,
+);
 
-fn supports_indirect_moe(
-    o: &OpenedFlashNext,
-    plan: &ResidencyLoadPlan,
-    cold_spill: Option<&Path>,
-) -> bool {
-    // Embedded MTP and ordinary decode can visit different expert layouts for the same prefix.
-    o.manifest.has_embedded_mtp
-        && o.gu_q == ExpertQuant::W3A16G64
-        && o.dn_q == ExpertQuant::W4A16G128
-        && cold_spill.is_none()
-        && !plan.layer_hot_caps.contains(&0)
-        && plan.layer_hot_caps.iter().any(|&c| c < o.cfg.num_experts)
-}
-
-struct AllocatedRuntimeParts {
-    kv: AllocatedKvBuffers,
-    prefill_plan: PrefillPlan,
-    pcie_miss_cap: usize,
-    workspace: (DeviceArena, WorkspaceSlices),
-    staging: RuntimeStaging,
-}
-
-#[derive(Clone, Copy)]
-struct RuntimeAllocSpec<'a> {
-    spill_dir: &'a Path,
-    opts: &'a FlashNextLoadOptions,
-    indirect: bool,
-    nvfp4_gu: bool,
-    nvfp4_dn: bool,
-}
-
-fn alloc_kv_workspace_and_staging(
+fn upload_backbone_and_layers(
     ctx: &L0Context,
     list: &mut ImmediateList,
-    state_arena: &mut DeviceArena,
-    o: &OpenedFlashNext,
-    plan: &ResidencyLoadPlan,
-    weights: &UploadedWeights,
-    spec: RuntimeAllocSpec<'_>,
-) -> Result<AllocatedRuntimeParts, EngineError> {
-    let num_e = o.cfg.num_experts as usize;
-    let mut kv = alloc_kv_buffers(
-        &o.cfg,
-        plan.num_qsa,
+    catalog: &KernelCatalog,
+    source: &CheckpointSource,
+    u_ctx: &LayerUploadCtx<'_>,
+    (lm_q, opts, host_plan): (WeightQuant, &FlashNextLoadOptions, HostMemoryPlan),
+    residency: &mut ExpertResidencyTracker,
+) -> Result<UploadedBackbone, EngineError> {
+    let manifest = u_ctx.manifest;
+    let cfg = &manifest.config;
+    let h = cfg.hidden_size as usize;
+    let loader = source
+        .as_safetensors()
+        .ok_or_else(|| EngineError::Runtime("safetensors loader required".into()))?;
+    let root = manifest
+        .layer_prefix
+        .strip_suffix("layers.")
+        .unwrap_or("model.");
+    let final_norm_key = if manifest.final_dhc.is_some() {
+        format!("{root}hyper_connection_mixer.hc_norm.weight")
+    } else {
+        format!("{root}norm.weight")
+    };
+    let lm_prefix = if ["lm_head.weight", "lm_head.qweight", "lm_head.weight_packed"]
+        .into_iter()
+        .any(|k| loader.has(k))
+    {
+        "lm_head".to_owned()
+    } else {
+        format!("{root}embed_tokens")
+    };
+    let tp = run_two_pass(
         ctx,
         list,
-        o.max_ctx,
-        spec.spill_dir,
-        spec.opts,
-    )?;
-    let prefill_plan =
-        if spec.indirect && o.max_batch_size == 1 && o.prefill_chunk_m == PREFILL_CHUNK_M {
-            kv.batch_scratch = Some(BatchDecodeScratch::alloc(ctx, GPU_VERIFY_TOPK * 4)?);
-            PrefillPlan::PageTail
-        } else {
-            PrefillPlan::Chunked(o.prefill_chunk_m)
-        };
-    let pcie_miss_cap =
-        if spec.indirect || plan.layer_hot_caps.iter().all(|&c| (c as usize) >= num_e) {
-            0
-        } else {
-            spec.opts.pcie_miss_cap
-        };
-    let workspace = alloc_workspace(
-        &o.cfg,
-        ctx,
-        list,
-        alloc::WorkspaceAllocConfig {
-            max_ctx: o.max_ctx,
-            dhc_lowrank: plan.dhc_lr,
-            dhc_up_k: plan.dhc_upk,
-            pcie_miss_cap,
-            expert_bytes: o.lens.as_bytes_array(),
-            need_qkv_planar: weights.need_qkv_planar,
-            nvfp4_gu: spec.nvfp4_gu,
-            nvfp4_dn: spec.nvfp4_dn,
+        DeviceArena::for_device(ctx),
+        Some(source),
+        manifest.fp8_block_size,
+        |p| {
+            let fn_s = p.norm(
+                &final_norm_key,
+                true,
+                if manifest.final_dhc.is_some() {
+                    4 * h
+                } else {
+                    h
+                },
+            )?;
+            let mh_s = p.slice(&[0.25f32; 4])?;
+            let lm_w = p.linear_fixed(
+                &lm_prefix,
+                lm_q,
+                manifest.lm_head_dtype,
+                cfg.active_lm_head_vocab as usize,
+                h,
+            )?;
+            let fdhc = match manifest.final_dhc {
+                Some(dm) => {
+                    load_dhc_pass(p, &format!("{root}hyper_connection_mixer"), dm, fn_s, h)?
+                }
+                None => DynamicHcDeviceWeights::default(),
+            };
+            let ple_st = match manifest.ple_meta.as_ref() {
+                Some(hf_ple) => load_ple_table_pass(
+                    p,
+                    cfg,
+                    &manifest.layer_prefix,
+                    hf_ple,
+                    (opts.ple_quant, host_plan),
+                )?,
+                None => None,
+            };
+            let up_l = load_all_layers_pass(p, u_ctx, residency)?;
+            Ok((fn_s, lm_w, mh_s, fdhc, up_l, ple_st))
         },
     )?;
-    let staging = alloc_runtime_staging(
-        ctx,
-        list,
-        state_arena,
-        &o.cfg,
-        &weights.uploaded.slots,
-        (
-            o.prefill_chunk_m,
-            pcie_miss_cap,
-            o.lens.total_bytes(),
-            spec.opts.cpu_threads,
-        ),
-    )?;
-    Ok(AllocatedRuntimeParts {
-        kv,
-        prefill_plan,
-        pcie_miss_cap,
-        workspace,
-        staging,
-    })
+    if tp.need_f16_dense || lm_q == WeightQuant::F16 {
+        catalog.hot_kernel(xedeek_l0::HotKernel::DenseF16)?;
+    }
+    let (final_norm, lm_head, mean_hc_weights, final_dhc, uploaded, ple_st) = tp.value;
+    let embed_tokens_f16 = load_tensor_f16_bytes(loader, &format!("{root}embed_tokens.weight"))?.1;
+    let nvfp4_seq = tp
+        .need_nvfp4_seq
+        .then(|| DenseNvfp4SeqBuf::allocate(ctx, list, PREFILL_CHUNK_M.max(MAX_VERIFY_M)))
+        .transpose()?;
+    Ok((
+        tp.arena,
+        final_norm,
+        lm_head,
+        mean_hc_weights,
+        final_dhc,
+        uploaded,
+        embed_tokens_f16,
+        ple_st.map(Box::new),
+        nvfp4_seq,
+        tp.need_qkv_planar,
+    ))
 }
 
+fn compute_step_and_vram_metrics(
+    cfg: &ModelConfig,
+    manifest: &HfDirManifest,
+    plan: &ResidencyLoadPlan,
+    weight_vram_bytes: u64,
+    (state_arena, workspace_arena): (&DeviceArena, &DeviceArena),
+    (kv_layers, slots, batch_scratch): (
+        &[crate::flash_next::model_types::QsaLayerKvBuffers],
+        &[crate::flash_next::model_types::SlotState],
+        Option<&BatchDecodeScratch>,
+    ),
+    (qsa_vram_cap_tokens, exp_bytes): (usize, u64),
+) -> (u64, u64, PrecomputedStepBytes) {
+    let kv_b: usize = kv_layers
+        .iter()
+        .map(|l| l.k_pages.len() + l.v_pages.len() + l.k_scales.len() + l.v_scales.len())
+        .sum();
+    let pt_b: usize = slots.iter().map(|s| s.d_kv_page_table.len()).sum();
+    let bs_b = batch_scratch.map_or(0, |b| {
+        b.d_batch_routed_pack.len() + b.d_dev_hot_batch_meta.len()
+    });
+    let state_kv_vram_bytes = (state_arena.total_allocated_bytes() + kv_b + pt_b + bs_b) as u64;
+    let workspace_vram_bytes = workspace_arena.total_allocated_bytes() as u64;
+    let ple_row_b = manifest
+        .ple_meta
+        .as_ref()
+        .and_then(|pm| {
+            pm.shards
+                .first()
+                .map(|s| s.dtype.row_bytes(pm.ple_dim) as u64)
+        })
+        .unwrap_or(0);
+    let step_bytes = PrecomputedStepBytes::compute(
+        cfg,
+        KvQuantMode::Q8_0,
+        weight_vram_bytes,
+        (slots[0].gdn_conv_all.alloc.size + slots[0].gdn_rec_all.alloc.size) as u64,
+        qsa_vram_cap_tokens,
+        &plan.layer_hot_caps,
+        exp_bytes,
+        ple_row_b,
+    );
+    (state_kv_vram_bytes, workspace_vram_bytes, step_bytes)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single linear model-load entry point constructing LoadedModel without shuttle mirror structs"
+)]
 /// Loads a `Qwen3.8-Flash-Next` / `Qwen4-35B-A3B` HuggingFace Safetensors directory onto GPU + CPU.
 pub fn load_flash_next_model(
     hf_dir: impl AsRef<Path>,
     opts: &FlashNextLoadOptions,
 ) -> Result<LoadedModel, EngineError> {
     let (t0, hf_dir) = (Instant::now(), hf_dir.as_ref());
-    let o = open_and_validate_flash_next(hf_dir, opts)?;
-    let (nl, num_e) = (o.cfg.num_hidden_layers as usize, o.cfg.num_experts as usize);
-    let nvfp4 = (
-        o.gu_q == ExpertQuant::Nvfp4G16,
-        o.dn_q == ExpertQuant::Nvfp4G16,
+    let (manifest, source, cfg, fallback) = open_manifest_and_config(hf_dir, opts)?;
+    let (nl, h, inter, num_e) = (
+        cfg.num_hidden_layers as usize,
+        cfg.hidden_size as usize,
+        cfg.moe_intermediate_size as usize,
+        cfg.num_experts as usize,
     );
+    let lm_q = WeightQuant::from_tensor_dtype(manifest.lm_head_dtype)?;
+    let (gu_q, dn_q) = (
+        ExpertQuant::from_tensor_dtype(manifest.gu_dtype)?,
+        ExpertQuant::from_tensor_dtype(manifest.dn_dtype)?,
+    );
+    let lens = ExpertByteLens::compute(gu_q, dn_q, h, inter);
+    let max_ctx = opts
+        .max_ctx
+        .min(cfg.max_position_embeddings as usize)
+        .max(1);
+    let prefill_chunk_m = opts.prefill_chunk_m.clamp(1, PREFILL_CHUNK_M);
+    let max_batch_size = opts.max_batch_size.clamp(1, MAX_FLASH_NEXT_BATCH_SIZE);
+    let nvfp4 = (gu_q == ExpertQuant::Nvfp4G16, dn_q == ExpertQuant::Nvfp4G16);
 
     let ctx = L0Context::new()?;
     let mut plan = plan_residency_and_budget(
-        &o.cfg,
-        &o.manifest,
+        &cfg,
+        &manifest,
         &ctx,
         opts,
-        (o.max_ctx, o.max_batch_size),
-        (o.fallback, o.lm_q),
+        (max_ctx, max_batch_size),
+        (fallback, lm_q),
     )?;
     let mut runtime = L0Runtime::new(ctx.clone());
     let catalog = load_flash_next_catalog(&ctx, &opts.kernels_dir)?;
-    let mut state = init_state_arena_for_model(&ctx, &o, &plan)?;
-
+    let gdn_conv_b = 4 * (cfg.gdn_qkv_dim() as usize) * 2;
+    let gdn_rec_b = (cfg.gdn_num_v_heads as usize) * (cfg.gdn_head_dim as usize).pow(2) * 4;
+    let max_blk = if cfg.qsa_compress > 0 {
+        max_ctx.div_ceil(cfg.qsa_compress as usize).max(1)
+    } else {
+        1
+    };
+    let (mut state_arena, state_3, qsa_k_idx) = alloc_state_arena(
+        &ctx,
+        &cfg,
+        max_batch_size,
+        plan.num_gdn,
+        (gdn_conv_b, gdn_rec_b),
+        max_blk,
+        plan.ple_mode,
+    )?;
     let (host_plan, spill_dir) =
-        plan_host_memory_and_log(&o.manifest, opts, (nl, num_e, o.lens.total_bytes()));
+        plan_host_memory_and_log(&manifest, opts, (nl, num_e, lens.total_bytes()));
     let cold_spill =
         (host_plan.cold_backing == ColdExpertBacking::TmpFileMmap).then_some(spill_dir.as_path());
-    let indirect = supports_indirect_moe(&o, &plan, cold_spill);
+    let indirect = manifest.has_embedded_mtp
+        && gu_q == ExpertQuant::W3A16G64
+        && dn_q == ExpertQuant::W4A16G128
+        && cold_spill.is_none()
+        && !plan.layer_hot_caps.contains(&0)
+        && plan.layer_hot_caps.iter().any(|&c| c < cfg.num_experts);
     if indirect {
         catalog.require_indirect_moe()?;
     }
 
     let list = runtime.compute()?;
     let u_ctx = LayerUploadCtx {
-        fallback: o.fallback,
-        manifest: &o.manifest,
+        fallback,
+        manifest: &manifest,
         ctx: &ctx,
-        kidx: &state.slices.qsa_k_idx[0],
         caps: &plan.layer_hot_caps,
-        lens: o.lens,
+        lens,
         nvfp4,
-        gdn: (
-            state.slices.gdn_conv[0],
-            state.slices.gdn_conv_b,
-            state.slices.gdn_rec[0],
-            state.slices.gdn_rec_b,
-        ),
         persisted_hot_order: plan.persisted_hot_order.as_ref(),
         cold_spill,
         indirect,
     };
-    let weights = upload_weight_arena(
+    let (
+        weight_arena,
+        final_norm,
+        lm_head,
+        mean_hc_weights,
+        final_dhc,
+        uploaded,
+        embed_tokens_f16,
+        ple,
+        nvfp4_seq,
+        need_qkv_planar,
+    ) = upload_backbone_and_layers(
         &ctx,
         list,
         &catalog,
-        &o.source,
+        &source,
         &u_ctx,
-        (&o.cfg, o.lm_q, opts, host_plan, state.ple_hist),
+        (lm_q, opts, host_plan),
         &mut plan.residency,
     )?;
-    let rt = alloc_kv_workspace_and_staging(
+
+    let (kv_layers, qsa_vram_cap_tokens, kv_alloc, kv_pool, mut batch_scratch, slots) =
+        alloc_kv_and_slots(
+            &cfg,
+            plan.num_qsa,
+            &ctx,
+            list,
+            max_ctx,
+            &spill_dir,
+            opts,
+            (state_3, qsa_k_idx),
+        )?;
+    let prefill_plan = if indirect && max_batch_size == 1 && prefill_chunk_m == PREFILL_CHUNK_M {
+        batch_scratch = Some(BatchDecodeScratch::alloc(&ctx, GPU_VERIFY_TOPK * 4)?);
+        PrefillPlan::PageTail
+    } else {
+        PrefillPlan::Chunked(prefill_chunk_m)
+    };
+    let pcie_miss_cap = if indirect || plan.layer_hot_caps.iter().all(|&c| (c as usize) >= num_e) {
+        0
+    } else {
+        opts.pcie_miss_cap
+    };
+    let (workspace_arena, ws) = alloc_workspace(
+        &cfg,
         &ctx,
         list,
-        &mut state.arena,
-        &o,
-        &plan,
-        &weights,
-        RuntimeAllocSpec {
-            spill_dir: &spill_dir,
-            opts,
-            indirect,
+        WorkspaceAllocConfig {
+            max_ctx,
+            dhc_lowrank: plan.dhc_lr,
+            dhc_up_k: plan.dhc_upk,
+            pcie_miss_cap,
+            expert_bytes: lens.as_bytes_array(),
+            need_qkv_planar,
             nvfp4_gu: nvfp4.0,
             nvfp4_dn: nvfp4.1,
         },
     )?;
-
-    Ok(assemble_loaded_model(LoadedModelInputs {
-        hf_dir,
-        manifest: &o.manifest,
-        opts,
-        cfg: o.cfg,
+    let (cpu_engine, d_slot_table, staging) = alloc_runtime_staging(
+        &ctx,
+        list,
+        &mut state_arena,
+        &cfg,
+        &uploaded.slots,
+        (
+            prefill_chunk_m,
+            pcie_miss_cap,
+            lens.total_bytes(),
+            opts.cpu_threads,
+        ),
+    )?;
+    let weight_vram_bytes = weight_arena.total_allocated_bytes() as u64;
+    let (state_kv_vram_bytes, workspace_vram_bytes, step_bytes) = compute_step_and_vram_metrics(
+        &cfg,
+        &manifest,
+        &plan,
+        weight_vram_bytes,
+        (&state_arena, &workspace_arena),
+        (&kv_layers, &slots, batch_scratch.as_ref()),
+        (qsa_vram_cap_tokens, lens.total_bytes() as u64),
+    );
+    let last_hot_order_save_routed = plan.residency.lifetime_total_routed();
+    let mut model = LoadedModel {
+        model_name: hf_dir
+            .file_name()
+            .map_or_else(|| "xedeek".into(), |s| s.to_string_lossy().into_owned()),
+        config: cfg,
         runtime,
         catalog,
-        quants: (o.gu_q, o.dn_q, o.lens),
-        ctx_params: (
-            o.max_ctx,
-            o.max_batch_size,
-            rt.prefill_plan,
-            rt.pcie_miss_cap,
-        ),
-        plan,
-        weights,
-        state_arena: state.arena,
-        state_slices: state.slices,
-        workspace: rt.workspace,
-        kv: rt.kv,
-        staging: rt.staging,
-        t0,
-    }))
+        cpu_engine,
+        embed_tokens_f16,
+        model_dir: hf_dir.to_path_buf(),
+        hf_fingerprint: format!("{}|weights={}", manifest.fingerprint, opts.weight_precision),
+        weight_precision: opts.weight_precision,
+        gu_quant: gu_q,
+        dn_quant: dn_q,
+        expert_lens: lens,
+        layer_experts_gu_gs: uploaded.gu_gs,
+        layer_experts_dn_gs: uploaded.dn_gs,
+        nvfp4_seq,
+        max_ctx,
+        qsa_vram_cap_tokens,
+        hot_cap: plan.hot_cap,
+        layer_hot_caps: plan.layer_hot_caps,
+        weight_arena,
+        state_arena,
+        workspace_arena,
+        weight_vram_bytes,
+        state_kv_vram_bytes,
+        workspace_vram_bytes,
+        vram_cap_bytes: plan.vram_cap_bytes,
+        final_norm,
+        lm_head,
+        mean_hc_weights,
+        final_dhc,
+        layers: uploaded.layers.into(),
+        expert_banks: uploaded.expert_banks,
+        residency: plan.residency,
+        d_slot_table,
+        h_slot_table: uploaded.slots,
+        kv_layers,
+        kv_quant: KvQuantMode::Q8_0,
+        kv_alloc,
+        kv_pool,
+        slots,
+        gdn_rec_alt: None,
+        gdn_rec_swapped: false,
+        num_gdn_layers: plan.num_gdn,
+        gdn_conv_layer_bytes: gdn_conv_b,
+        gdn_rec_layer_bytes: gdn_rec_b,
+        ple,
+        ws,
+        staging,
+        prefill_plan,
+        pcie_miss_cap,
+        enable_eplb: opts.enable_eplb,
+        moe_top_p: 1.0,
+        moe_min_k: 1,
+        moe_scratch: PrefillMoeScratch::new(num_e),
+        lbl_ws: None,
+        step_bytes,
+        step_tracker: EngineStepTracker::default(),
+        hot_order_path: plan.hot_order_path,
+        last_hot_order_save_routed,
+        max_batch_size,
+        batch_scratch,
+        active_multimodal: None,
+        load_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    };
+    model.set_moe_top_p(opts.moe_top_p, opts.moe_min_k);
+    Ok(model)
 }
 
 fn resolve_native_ple_proj_dtype(
@@ -1096,7 +818,6 @@ mod tests {
     fn native_ple_dtype_preserves_packed_and_uses_f16_for_floating_autoround() {
         let dir = tempfile::tempdir().unwrap();
         let st = dir.path().join("model.safetensors");
-        // Both BF16 (as on AutoRound checkpoints with unquantized PLE) -> F16.
         write_st(
             &st,
             &serde_json::json!({
@@ -1111,7 +832,6 @@ mod tests {
             TensorDType::F16
         );
 
-        // Mixed packed key_proj + floating value_proj -> F16 fallback (budget upper bound; key stays packed).
         write_st(
             &st,
             &serde_json::json!({
@@ -1127,7 +847,6 @@ mod tests {
             TensorDType::F16
         );
 
-        // Both prequantized W4 -> W4A16G128 (avoids 4x FP16 VRAM over-budgeting).
         write_st(
             &st,
             &serde_json::json!({

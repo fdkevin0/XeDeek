@@ -12,10 +12,10 @@ use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_engine::policy::dequantize_ple_w4a16_row;
 use xedeek_engine::{
     compute_auto_vram_cap_bytes, compute_ple_global_rows, estimate_vram_budget,
-    gather_host_kv_tokens, plan_nonuniform_hot_caps, GdnStateLayout, HostSparseKvPlan,
-    HostSparseKvSlotCache, KvPageLayout, KvSlotAllocator, PleCache, PleCompressedFormat,
-    PleMetaBlob, PleNgramWindow, PleTableBacking, StateArenaPlan, VramBudgetEstimate,
-    VramBudgetParams, WeightQuant, KV_PAGE_TOKENS, PLE_CACHE_SETS,
+    gather_host_kv_tokens, plan_nonuniform_hot_caps, HostSparseKvPlan, HostSparseKvSlotCache,
+    KvPageLayout, KvSlotAllocator, PleCache, PleCompressedFormat, PleMetaBlob, PleNgramWindow,
+    PleTableBacking, VramBudgetEstimate, VramBudgetParams, WeightQuant, KV_PAGE_TOKENS,
+    PLE_CACHE_SETS,
 };
 use xedeek_hf::{
     write_safetensors, HfPleDtype, HfPleMeta, HfPleShardSpan, SafetensorsLoader,
@@ -338,22 +338,6 @@ fn kv_paged_and_gdn_state_plans_match() {
         (16_384, 2048, 14_336)
     );
     assert!((190 * MIB..210 * MIB).contains(&sp.vram_layout.total_vram_bytes));
-
-    let gdn = GdnStateLayout::from_config(&cfg).unwrap();
-    assert_eq!(gdn.num_gdn_layers, 36);
-    assert_eq!(
-        gdn.conv_layer_byte_offset(35).unwrap(),
-        35 * gdn.conv_layer_elems * 2
-    );
-    assert!(gdn.rec_layer_byte_offset(36).is_err());
-
-    let st = StateArenaPlan::plan(&cfg, 4096, true).unwrap();
-    assert!(st.gdn_conv_offset.is_some() && st.gdn_rec_offset.is_some());
-    assert!(st.ple_conv_hist_offset.is_some());
-    assert_eq!(
-        st.qsa_k_idx_offsets.iter().filter(|o| o.is_some()).count(),
-        12
-    );
 
     let lay = KvPageLayout::plan(&cfg, 256, KvQuantMode::Q8_0).unwrap();
     assert_eq!(KvPageLayout::token_page_slot(65), (1, 1));

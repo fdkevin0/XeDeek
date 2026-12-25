@@ -1,23 +1,18 @@
 //! Data structures, arena sub-slices, and loaded runtime state for
 //! the heterogeneous `Qwen3.8-Flash-Next` engine.
 
+use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::policy::ExpertResidencyTracker;
-use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_core::ModelConfig;
-use xedeek_cpu_moe::CpuMoeEngine;
-use xedeek_l0::{
-    DeviceArena, DeviceBuffer, Event, KernelCatalog, L0Context, L0Runtime, PinnedHostBuffer,
-};
-
+use crate::arena_upload::define_arena_workspace;
+pub use crate::causal_target::align64;
 use crate::causal_target::{DenseNvfp4SeqBuf, ExpertByteLens, ExpertQuant};
 pub use crate::flash_next::model_config_types::{
     ColdExpertBackingOverride, DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions,
     LinearWeight, PleRamQuant, WeightQuant, MAX_FLASH_NEXT_BATCH_SIZE,
 };
-use crate::flash_next::prep::kv_paged::{KvPageLayout, KvSlotAllocator};
+use crate::flash_next::prep::kv_paged::{KvPageLayout, KvSlotAllocator, KV_PAGE_TOKENS};
 use crate::flash_next::prep::ple_table::{PleCache, PleMetaBlob, PleTableBacking};
 use crate::flash_next::prep::qsa_cold_pool::QsaColdBlockPool;
 use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
@@ -30,7 +25,14 @@ use crate::moe::{
     SIZEOF_PREFILL_MOE_META,
 };
 use crate::policy::hot_order::save_persisted_hot_order;
+use crate::policy::ExpertResidencyTracker;
 use crate::EngineError;
+use xedeek_core::quant::kv_q4::KvQuantMode;
+use xedeek_core::ModelConfig;
+use xedeek_cpu_moe::CpuMoeEngine;
+use xedeek_l0::{
+    DeviceArena, DeviceBuffer, Event, KernelCatalog, L0Context, L0Runtime, PinnedHostBuffer,
+};
 
 /// Lazily allocated pinned host buffers for `win_m <= 4096` Layer-by-Layer prefill.
 pub(crate) struct LblHostWorkspace {
@@ -83,16 +85,6 @@ impl LblHostWorkspace {
     }
 }
 
-/// Per-tensor FP32 global scale defaulting to `1.0`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct GlobalScale(pub(crate) f32);
-
-impl Default for GlobalScale {
-    fn default() -> Self {
-        Self(1.0)
-    }
-}
-
 /// Pre-sublayer norm, static Hyper-Connections vectors, and optional Dynamic HC-4 weights.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HcLayerWeights {
@@ -104,13 +96,6 @@ pub struct HcLayerWeights {
 }
 
 impl HcLayerWeights {
-    /// Returns `true` when Dynamic Hyper-Connections (`DHC`) is active for this sublayer.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_dhc_active(&self) -> bool {
-        self.dhc.active
-    }
-
     /// Returns the active post-injection scale address (`ws_hc_post` for DHC, static `hc_post` otherwise).
     #[inline]
     #[must_use]
@@ -134,7 +119,7 @@ impl HcLayerWeights {
     }
 }
 
-/// Device weight and recurrent state slices for a Gated DeltaNet (`GDN`) token-mixer layer.
+/// Device weight slices for a Gated DeltaNet (`GDN`) token-mixer layer.
 #[derive(Debug, Clone, Default)]
 pub struct GdnLayerDeviceWeights {
     pub(crate) gdn_idx: usize,
@@ -147,74 +132,63 @@ pub struct GdnLayerDeviceWeights {
     pub(crate) dt_bias: DevSlice,
     pub(crate) norm_w: DevSlice,
     pub(crate) out: LinearWeight,
-    pub(crate) conv_state: DevSlice,
-    pub(crate) rec_state: DevSlice,
 }
 
-impl GdnLayerDeviceWeights {
-    /// Returns `true` when this GDN layer has a device-resident `in_proj_z` gate projection.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn has_z_proj(&self) -> bool {
-        self.z.is_some()
-    }
-}
-
-/// Device weight and indexer state slices for a Quadratic Sparse Attention (`QSA`) token-mixer layer.
-#[derive(Debug, Clone, Default)]
+/// Device weight slices for a Quadratic Sparse Attention (`QSA`) token-mixer layer.
+#[derive(Debug, Clone)]
 pub struct QsaLayerDeviceWeights {
     pub(crate) qsa_idx: usize,
     pub(crate) qkv_quant: WeightQuant,
     pub(crate) qkv_w: DevSlice,
     pub(crate) qkv_s: DevSlice,
-    pub(crate) qkv_gs: [GlobalScale; 3],
+    pub(crate) qkv_gs: [f32; 3],
     pub(crate) gate_concat: bool,
     pub(crate) idx_concat: bool,
     pub(crate) gate_quant: WeightQuant,
     pub(crate) gate_w: DevSlice,
     pub(crate) gate_s: DevSlice,
-    pub(crate) gate_gs: GlobalScale,
+    pub(crate) gate_gs: f32,
     pub(crate) q_norm: DevSlice,
     pub(crate) k_norm: DevSlice,
     pub(crate) o_proj: LinearWeight,
     pub(crate) idx_qk_quant: WeightQuant,
     pub(crate) idx_qk_w: DevSlice,
     pub(crate) idx_qk_s: DevSlice,
-    pub(crate) idx_qk_gs: GlobalScale,
+    pub(crate) idx_qk_gs: f32,
     pub(crate) idx_q_norm: DevSlice,
     pub(crate) idx_k_norm: DevSlice,
     pub(crate) idx_wt: DevSlice,
-    pub(crate) k_idx_cache: DevSlice,
 }
 
-impl QsaLayerDeviceWeights {
-    /// Returns `true` when this QSA layer has an attention output gate weight slice.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn has_gate_proj(&self) -> bool {
-        self.gate_w.addr != 0
-    }
-
-    /// Returns `true` when this QSA layer has a sparse indexer QK projection slice.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn has_indexer(&self) -> bool {
-        self.idx_qk_w.addr != 0
-    }
-
-    /// Returns `true` when this QSA layer has a compressed indexer key cache slice in VRAM.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn has_k_idx_cache(&self) -> bool {
-        self.k_idx_cache.addr != 0
+impl Default for QsaLayerDeviceWeights {
+    fn default() -> Self {
+        Self {
+            qsa_idx: 0,
+            qkv_quant: WeightQuant::default(),
+            qkv_w: DevSlice::null(),
+            qkv_s: DevSlice::null(),
+            qkv_gs: [1.0; 3],
+            gate_concat: false,
+            idx_concat: false,
+            gate_quant: WeightQuant::default(),
+            gate_w: DevSlice::null(),
+            gate_s: DevSlice::null(),
+            gate_gs: 1.0,
+            q_norm: DevSlice::null(),
+            k_norm: DevSlice::null(),
+            o_proj: LinearWeight::default(),
+            idx_qk_quant: WeightQuant::default(),
+            idx_qk_w: DevSlice::null(),
+            idx_qk_s: DevSlice::null(),
+            idx_qk_gs: 1.0,
+            idx_q_norm: DevSlice::null(),
+            idx_k_norm: DevSlice::null(),
+            idx_wt: DevSlice::null(),
+        }
     }
 }
 
 /// Orthogonal token-mixer device weights for one transformer layer (`GDN` or `QSA`).
-///
-/// Enforces at compile time that a layer owns either GDN recurrent weights/state or QSA
-/// attention/indexer weights/state — eliminating `is_gdn` flag gating, `-1` index
-/// sentinels, and dead null `DevSlice` fields on the inactive branch.
 #[derive(Debug, Clone)]
 pub enum TokenMixerDeviceWeights {
     /// Gated DeltaNet linear-attention / recurrent layer.
@@ -224,26 +198,6 @@ pub enum TokenMixerDeviceWeights {
 }
 
 impl TokenMixerDeviceWeights {
-    /// Borrows the GDN weights if this layer is a GDN layer.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn as_gdn(&self) -> Option<&GdnLayerDeviceWeights> {
-        match self {
-            Self::Gdn(gdn) => Some(gdn),
-            Self::Qsa(_) => None,
-        }
-    }
-
-    /// Borrows the QSA weights if this layer is a QSA layer.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn as_qsa(&self) -> Option<&QsaLayerDeviceWeights> {
-        match self {
-            Self::Qsa(qsa) => Some(qsa),
-            Self::Gdn(_) => None,
-        }
-    }
-
     /// Returns the mixer output projection [`LinearWeight`] (`gdn.out` or `qsa.o_proj`).
     #[inline]
     #[must_use]
@@ -266,23 +220,7 @@ pub struct SharedExpertWeights {
     pub(crate) gate_w: DevSlice,
 }
 
-impl SharedExpertWeights {
-    /// Returns `true` when the shared expert gate+up weight slice is populated (`gu_w.addr != 0`).
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_present(&self) -> bool {
-        self.gu_w.addr != 0
-    }
-
-    /// Returns `true` when a scalar sigmoid shared-expert gate weight slice is populated.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn has_gate(&self) -> bool {
-        self.gate_w.addr != 0
-    }
-}
-
-/// Device weight and recurrent state slices for one transformer layer.
+/// Device weight slices for one transformer layer.
 #[derive(Debug, Clone)]
 pub struct LayerDeviceWeights {
     pub(crate) attn_hc: HcLayerWeights,
@@ -295,7 +233,6 @@ pub struct LayerDeviceWeights {
 }
 
 impl LayerDeviceWeights {
-    /// Constructs a GDN layer with default HC/MoE slices and the supplied GDN mixer weights.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn new_gdn(gdn: GdnLayerDeviceWeights) -> Self {
@@ -310,7 +247,6 @@ impl LayerDeviceWeights {
         }
     }
 
-    /// Constructs a QSA layer with default HC/MoE slices and the supplied QSA mixer weights.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn new_qsa(qsa: QsaLayerDeviceWeights) -> Self {
@@ -325,32 +261,28 @@ impl LayerDeviceWeights {
         }
     }
 
-    /// Borrows the GDN mixer weights if this is a GDN layer.
     #[inline]
     #[must_use]
     pub(crate) const fn gdn(&self) -> Option<&GdnLayerDeviceWeights> {
-        self.mixer.as_gdn()
+        match &self.mixer {
+            TokenMixerDeviceWeights::Gdn(g) => Some(g),
+            TokenMixerDeviceWeights::Qsa(_) => None,
+        }
     }
 
-    /// Borrows the QSA mixer weights if this is a QSA layer.
     #[inline]
     #[must_use]
     pub(crate) const fn qsa(&self) -> Option<&QsaLayerDeviceWeights> {
-        self.mixer.as_qsa()
+        match &self.mixer {
+            TokenMixerDeviceWeights::Qsa(q) => Some(q),
+            TokenMixerDeviceWeights::Gdn(_) => None,
+        }
     }
 
-    /// Borrows the active shared expert weights if configured and non-null.
     #[inline]
     #[must_use]
     pub(crate) fn shared_expert(&self) -> Option<&SharedExpertWeights> {
-        self.shared_expert.as_ref().filter(|sh| sh.is_present())
-    }
-
-    /// Returns the 6 device-resident hot-expert slices for this layer.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn hot_slices(&self) -> HotExpertSlices {
-        self.hot_experts
+        self.shared_expert.as_ref().filter(|sh| sh.gu_w.addr != 0)
     }
 }
 
@@ -400,9 +332,7 @@ pub struct QsaHostSparseKv {
     pub(crate) host_k_scales: Vec<PinnedHostBuffer>,
     pub(crate) host_v_scales: Vec<PinnedHostBuffer>,
     pub(crate) d_host_page_table: DeviceBuffer,
-    /// Optional read page-table (`vram_cap_pages + window_pages`) when NVMe cold streaming is active.
     pub(crate) d_read_page_table: Option<DeviceBuffer>,
-    /// Optional NVMe cold KV block pool (`Some` when `max_ctx > qsa_nvme_threshold_tokens`).
     pub(crate) cold_pool: Option<QsaColdBlockPool>,
     pub(crate) stage_k_pages: PinnedHostBuffer,
     pub(crate) stage_v_pages: PinnedHostBuffer,
@@ -418,19 +348,18 @@ pub struct QsaHostSparseKv {
 }
 
 impl QsaHostSparseKv {
-    /// Minimum demand-sized host KV allocation floor (`65,536` tokens, `~774 MiB` vs `3.02 GiB` at `256K`).
+    /// Minimum demand-sized host KV allocation floor (`65,536` tokens).
     pub(crate) const MIN_HOST_BACKING_TOKENS: usize = 65_536;
 
-    /// Computes demand-sized power-of-two host KV token capacity in
-    /// `[min(MIN_HOST_BACKING_TOKENS, max_tokens), max_tokens]`.
     pub(crate) fn target_host_backing_tokens(needed_tokens: usize, max_tokens: usize) -> usize {
-        let floor = Self::MIN_HOST_BACKING_TOKENS.min(max_tokens);
-        let desired = needed_tokens.max(floor);
-        let pow2 = desired.checked_next_power_of_two().unwrap_or(max_tokens);
-        pow2.min(max_tokens).max(1)
+        let desired = needed_tokens.max(Self::MIN_HOST_BACKING_TOKENS.min(max_tokens));
+        desired
+            .checked_next_power_of_two()
+            .unwrap_or(max_tokens)
+            .min(max_tokens)
+            .max(1)
     }
 
-    /// Returns `true` when cold QSA KV pages spill/stream via [`QsaColdBlockPool`] over NVMe.
     #[inline]
     #[must_use]
     pub(crate) fn is_nvme_streaming(&self) -> bool {
@@ -438,20 +367,15 @@ impl QsaHostSparseKv {
     }
 
     /// Lazily allocates or grows pinned Host-USM KV backing buffers to cover `needed_tokens`.
-    ///
-    /// When [`QsaColdBlockPool`] NVMe streaming is active, Host-USM is strictly bounded at
-    /// `pool.window_pages()` 64-token pages regardless of `needed_tokens` (up to `1M` ctx).
     pub(crate) fn ensure_host_backing_capacity(
         &mut self,
         ctx: &L0Context,
-        runtime: Option<&mut L0Runtime>,
         needed_tokens: usize,
     ) -> Result<(), EngineError> {
         let n_kv = self.host_layout.num_kv_layers;
         if n_kv == 0 {
             return Ok(());
         }
-        let page_tokens = crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
         let (target_pages, new_cap_tokens) = if let Some(ref pool) = self.cold_pool {
             if self.host_k_pages.len() == n_kv {
                 return Ok(());
@@ -464,12 +388,12 @@ impl QsaHostSparseKv {
             let target_tokens =
                 Self::target_host_backing_tokens(needed_tokens, self.host_layout.max_tokens);
             let pages = target_tokens
-                .div_ceil(page_tokens)
+                .div_ceil(KV_PAGE_TOKENS)
                 .min(self.host_layout.max_pages)
                 .max(1);
-            (pages, pages * page_tokens)
+            (pages, pages * KV_PAGE_TOKENS)
         };
-        let page_stride = target_pages * self.host_layout.num_kv_heads * page_tokens;
+        let page_stride = target_pages * self.host_layout.num_kv_heads * KV_PAGE_TOKENS;
         let data_bytes = page_stride * self.host_layout.data_bytes_per_ht;
         let scale_bytes = page_stride * self.host_layout.scale_halves_per_ht * 2;
 
@@ -487,10 +411,6 @@ impl QsaHostSparseKv {
             return Ok(());
         }
 
-        // Wait for any in-flight GPU kernels/DMAs referencing old host buffers before reallocating.
-        if let Some(rt) = runtime {
-            rt.synchronize_active()?;
-        }
         let grow_buf = |slot: &mut PinnedHostBuffer, new_bytes: usize| -> Result<(), EngineError> {
             let mut next = PinnedHostBuffer::alloc_aligned(ctx, new_bytes)?;
             let copy_len = slot.len().min(new_bytes);
@@ -508,7 +428,6 @@ impl QsaHostSparseKv {
         Ok(())
     }
 
-    /// Prepares the bounded NVMe cold write-ring for writing `[pos_start..pos_start + m)`.
     pub(crate) fn prepare_cold_write_range(
         &mut self,
         pos_start: usize,
@@ -529,8 +448,6 @@ impl QsaHostSparseKv {
         pool.prepare_write_range(pos_start, m, &mut hk, &mut hv, &mut hks, &mut hvs)
     }
 
-    /// Reads contiguous logical pages `[start_page .. start_page + num_pages)` for layer `qi`
-    /// into destination buffers (works identically for contiguous Host-USM and NVMe cold pool).
     #[expect(
         clippy::too_many_arguments,
         reason = "copies K/V pages and scales from either contiguous Host-USM or NVMe cold pool"
@@ -563,17 +480,18 @@ impl QsaHostSparseKv {
                 dst_vs,
             );
         }
-        let page_k_b = self.host_layout.num_kv_heads
-            * crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS
-            * self.host_layout.data_bytes_per_ht;
+        let page_k_b =
+            self.host_layout.num_kv_heads * KV_PAGE_TOKENS * self.host_layout.data_bytes_per_ht;
         let page_s_b = self.host_layout.num_kv_heads
-            * crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS
+            * KV_PAGE_TOKENS
             * self.host_layout.scale_halves_per_ht
             * 2;
-        let k0 = start_page * page_k_b;
-        let k_len = num_pages * page_k_b;
-        let s0 = start_page * page_s_b;
-        let s_len = num_pages * page_s_b;
+        let (k0, k_len, s0, s_len) = (
+            start_page * page_k_b,
+            num_pages * page_k_b,
+            start_page * page_s_b,
+            num_pages * page_s_b,
+        );
         dst_k[..k_len].copy_from_slice(&self.host_k_pages[qi].as_bytes()[k0..k0 + k_len]);
         dst_v[..k_len].copy_from_slice(&self.host_v_pages[qi].as_bytes()[k0..k0 + k_len]);
         dst_ks[..s_len].copy_from_slice(&self.host_k_scales[qi].as_bytes()[s0..s0 + s_len]);
@@ -581,7 +499,6 @@ impl QsaHostSparseKv {
         Ok(())
     }
 
-    /// Invalidates cached sparse slots and cold NVMe pages at or beyond `valid_end`.
     pub(crate) fn invalidate_from(&mut self, valid_end: usize) {
         for sc in &mut self.slot_caches {
             sc.invalidate_from(valid_end as i32);
@@ -592,7 +509,7 @@ impl QsaHostSparseKv {
     }
 }
 
-/// Real Layer-1 GPU + direct HF PLE table state.
+/// Real Layer-1 GPU + direct HF PLE table weights and host backing.
 pub struct PleTableState {
     pub(crate) backing: PleTableBacking,
     pub(crate) cache: PleCache,
@@ -603,18 +520,54 @@ pub struct PleTableState {
     pub(crate) norm_query_w: DevSlice,
     pub(crate) norm_conv_w: DevSlice,
     pub(crate) conv_w: DevSlice,
-    pub(crate) conv_hist: DevSlice,
+}
+
+define_arena_workspace! {
+    /// Named GPU workspace slices for `flash_next` (exact Pass-1 reservation order).
+    pub(crate) struct BaseWsSlices {
+        spec: FlashNextWsSpec,
+        plan: FlashNextWsPlan,
+        fields: {
+            rope_cos,
+            rope_sin,
+            x_hc,
+            x_in,
+            norm,
+            hc_post,
+            moe_pair_out,
+            gqa_split_scratch,
+            qsa_q_idx,
+            qsa_k_idx_causal,
+            qsa_scores,
+            qsa_indices,
+            qsa_count,
+            shared_mid,
+            shared_out,
+            shared_hc_post,
+            moe_mid,
+            moe_out,
+            y_cpu,
+            router_logits,
+            routed_pack,
+            hot_pack,
+            out_token,
+            argmax_vals,
+            argmax_idxs,
+            pcie_gu_qw,
+            pcie_gu_sc,
+            pcie_gu_gs,
+            pcie_dn_qw,
+            pcie_dn_sc,
+            pcie_dn_gs,
+            qkv_planar,
+        }
+    }
 }
 
 /// All workspace slices aliased or allocated inside `workspace_arena`.
 #[derive(Debug, Clone, Copy)]
-pub struct WorkspaceSlices {
-    pub(crate) rope_cos: DevSlice,
-    pub(crate) rope_sin: DevSlice,
-    pub(crate) x_hc: DevSlice,
-    pub(crate) x_in: DevSlice,
-    pub(crate) norm: DevSlice,
-    pub(crate) hc_post: DevSlice,
+pub(crate) struct WorkspaceSlices {
+    pub(crate) base: BaseWsSlices,
     pub(crate) ple_emb: DevSlice,
     pub(crate) ple_key: DevSlice,
     pub(crate) ple_val: DevSlice,
@@ -634,45 +587,25 @@ pub struct WorkspaceSlices {
     pub(crate) attn_gate: DevSlice,
     pub(crate) attn_out: DevSlice,
     pub(crate) qsa_idx_qk_f16: DevSlice,
-    pub(crate) gqa_split_scratch: DevSlice,
-    pub(crate) moe_pair_out: DevSlice,
-    pub(crate) qsa_q_idx: DevSlice,
-    pub(crate) qsa_k_idx_causal: DevSlice,
-    pub(crate) qsa_scores: DevSlice,
-    pub(crate) qsa_indices: DevSlice,
-    pub(crate) qsa_count: DevSlice,
-    pub(crate) shared_mid: DevSlice,
-    pub(crate) shared_out: DevSlice,
-    pub(crate) shared_hc_post: DevSlice,
-    pub(crate) moe_mid: DevSlice,
-    pub(crate) moe_out: DevSlice,
-    pub(crate) y_cpu: DevSlice,
-    pub(crate) router_logits: DevSlice,
-    pub(crate) routed_pack: DevSlice,
-    pub(crate) hot_pack: DevSlice,
     pub(crate) logits_f32: DevSlice,
     pub(crate) logits_f16: DevSlice,
-    pub(crate) out_token: DevSlice,
-    pub(crate) argmax_vals: DevSlice,
-    pub(crate) argmax_idxs: DevSlice,
-    pub(crate) pcie_gu_qw: DevSlice,
-    pub(crate) pcie_gu_sc: DevSlice,
-    pub(crate) pcie_gu_gs: DevSlice,
-    pub(crate) pcie_dn_qw: DevSlice,
-    pub(crate) pcie_dn_sc: DevSlice,
-    pub(crate) pcie_dn_gs: DevSlice,
-    pub(crate) qkv_planar: DevSlice,
 }
 
-/// Shared multi-slot VRAM KV page allocator + per-slot pinned staging mirror (allocated only when `max_batch_size > 1`).
+impl Deref for WorkspaceSlices {
+    type Target = BaseWsSlices;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
+/// Shared multi-slot VRAM KV page allocator + per-slot pinned staging mirror (`max_batch_size > 1`).
 pub struct FlashNextKvPool {
     pub(crate) pool: MultiSlotPagePool,
-    /// Per-slot pinned mirror of each slot's device KV page table (`h_pt_stage[slot][page * 4..]`).
     pub(crate) h_pt_stage: Vec<PinnedHostBuffer>,
 }
 
 impl FlashNextKvPool {
-    /// Creates a new multi-slot KV pool backed by `total_pages` shared physical pages.
     pub(crate) fn new(
         ctx: &L0Context,
         total_pages: usize,
@@ -735,81 +668,58 @@ impl BatchDecodeScratch {
     }
 }
 
-/// Layer-1 PLE N-gram backend state owned by [`LoadedModel`].
-///
-/// Unifies real (GPU-resident weights + host mmap table) and synthetic (CPU-evaluated)
-/// PLE paths together with their per-slot conv1d histories so dual-active states are
-/// unrepresentable by construction.
-pub(crate) enum PleBackend {
-    /// Model has no PLE backend configured.
-    None,
-    /// Real Layer-1 PLE with GPU weights and per-slot VRAM causal conv1d histories.
-    Real {
-        state: Box<PleTableState>,
-        extra_conv_hist: Vec<DevSlice>,
-    },
+/// Per-sequence-slot device/host state (`slots[0]` is slot 0; `slots.len() == max_batch_size`).
+pub(crate) struct SlotState {
+    pub(crate) d_kv_page_table: DeviceBuffer,
+    pub(crate) host_sparse_kv: Option<QsaHostSparseKv>,
+    pub(crate) gdn_conv_all: DevSlice,
+    pub(crate) gdn_rec_all: DevSlice,
+    pub(crate) qsa_k_idx: Vec<DevSlice>,
+    pub(crate) ple_conv_hist: DevSlice,
+    pub(crate) tok_hist: [i32; 2],
 }
 
-impl PleBackend {
-    /// Returns `true` when the Real GPU PLE backend is active.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_real(&self) -> bool {
-        matches!(self, Self::Real { .. })
-    }
-
-    /// Borrows the Real PLE state if active.
-    #[inline]
-    #[must_use]
-    pub(crate) fn real_state(&self) -> Option<&PleTableState> {
-        match self {
-            Self::Real { state, .. } => Some(state),
-            Self::None => None,
+impl SlotState {
+    pub(crate) fn advance_tok_hist(&mut self, toks: &[i32]) {
+        for &t in toks {
+            self.tok_hist = [self.tok_hist[1], t];
         }
     }
+}
 
-    /// Mutably borrows the Real PLE state if active.
-    #[inline]
-    pub(crate) fn real_state_mut(&mut self) -> Option<&mut PleTableState> {
-        match self {
-            Self::Real { state, .. } => Some(state),
-            Self::None => None,
-        }
-    }
-
-    /// Real Layer-1 PLE causal conv1d history slice for `slot`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn real_conv_hist_slot(&self, slot: usize) -> DevSlice {
-        match self {
-            Self::Real {
-                state,
-                extra_conv_hist,
-            } => {
-                if slot == 0 {
-                    state.conv_hist
-                } else {
-                    extra_conv_hist.get(slot - 1).copied().unwrap_or_default()
-                }
-            }
-            Self::None => DevSlice::null(),
-        }
-    }
+/// Pinned host/device staging buffers and synchronization events owned by [`LoadedModel`].
+pub(crate) struct RuntimeStaging {
+    pub(crate) d_prefill_routed_pack: DeviceBuffer,
+    pub(crate) d_prefill_moe_meta: DeviceBuffer,
+    pub(crate) ev_route: Event,
+    pub(crate) ev_hot_moe: Event,
+    pub(crate) ev_qsa_sync: Event,
+    pub(crate) ev_promo: Event,
+    pub(crate) ev_dma: [Event; 2],
+    pub(crate) ev_wave_compute: [Event; 2],
+    pub(crate) ev_wave_meta: [Event; 2],
+    pub(crate) h_embed_stage: PinnedHostBuffer,
+    pub(crate) h_x_norm: PinnedHostBuffer,
+    pub(crate) h_y_cpu: PinnedHostBuffer,
+    pub(crate) h_ple_emb: PinnedHostBuffer,
+    pub(crate) h_routed_pack: PinnedHostBuffer,
+    pub(crate) h_prefill_routed_pack: PinnedHostBuffer,
+    pub(crate) h_prefill_moe_meta: PinnedHostBuffer,
+    pub(crate) h_out_tok: PinnedHostBuffer,
+    pub(crate) h_logits: PinnedHostBuffer,
+    pub(crate) h_promo_stage: PinnedHostBuffer,
+    pub(crate) h_pcie_stage: PinnedHostBuffer,
+    pub(crate) h_wave_meta: [PinnedHostBuffer; 2],
 }
 
 /// Execution strategy for a single MoE layer based on VRAM expert residency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MoeLayerMode {
-    /// All experts in this layer reside in VRAM (`lcap >= num_experts > 0`);
-    /// straight-line GPU-only execution with zero host sync, cold CPU eval, or EPLB.
     ResidentGpu,
-    /// Partial or zero VRAM residency; hybrid GPU hot + host route sync + CPU/PCIe cold + EPLB.
     HybridOffload,
 }
 
 impl MoeLayerMode {
-    /// Selects the MoE execution strategy for a layer given its hot capacity `lcap`
-    /// and total expert count `num_experts`.
     #[inline]
     #[must_use]
     pub(crate) const fn for_layer(lcap: usize, num_experts: usize) -> Self {
@@ -866,42 +776,20 @@ pub struct LoadedModel {
     pub(crate) d_slot_table: DeviceBuffer,
     pub(crate) h_slot_table: Vec<i16>,
     pub(crate) kv_layers: Vec<QsaLayerKvBuffers>,
-    pub(crate) d_kv_page_table: DeviceBuffer,
     pub(crate) kv_quant: KvQuantMode,
     pub(crate) kv_alloc: KvSlotAllocator,
-    pub(crate) host_sparse_kv: Option<QsaHostSparseKv>,
-    pub(crate) gdn_conv_all: DevSlice,
-    pub(crate) gdn_rec_all: DevSlice,
+    pub(crate) kv_pool: Option<FlashNextKvPool>,
+    pub(crate) slots: Vec<SlotState>,
     /// Lazily allocated alternate GDN recurrent state buffer for Slot 0 (`0 B` VRAM when unused).
-    /// Serves as the ping-pong target during `M=2` verify and as the BCS snapshot buffer for `M != 2`.
     pub(crate) gdn_rec_alt: Option<DeviceBuffer>,
-    /// When `true`, Slot 0's authoritative GDN recurrent state resides in `gdn_rec_alt` rather than `gdn_rec_all`.
+    /// When `true`, Slot 0's authoritative GDN recurrent state resides in `gdn_rec_alt`.
     pub(crate) gdn_rec_swapped: bool,
     pub(crate) num_gdn_layers: usize,
-    pub(crate) ple: PleBackend,
+    pub(crate) gdn_conv_layer_bytes: usize,
+    pub(crate) gdn_rec_layer_bytes: usize,
+    pub(crate) ple: Option<Box<PleTableState>>,
     pub(crate) ws: WorkspaceSlices,
-    pub(crate) d_prefill_routed_pack: DeviceBuffer,
-    pub(crate) d_prefill_moe_meta: DeviceBuffer,
-    pub(crate) ev_route: Event,
-    pub(crate) ev_hot_moe: Event,
-    pub(crate) ev_qsa_sync: Event,
-    pub(crate) ev_promo: Event,
-    pub(crate) ev_dma: [Event; 2],
-    pub(crate) ev_wave_compute: [Event; 2],
-    pub(crate) ev_wave_meta: [Event; 2],
-    pub(crate) h_embed_stage: PinnedHostBuffer,
-    pub(crate) h_x_norm: PinnedHostBuffer,
-    pub(crate) h_y_cpu: PinnedHostBuffer,
-    pub(crate) h_ple_emb: PinnedHostBuffer,
-    pub(crate) h_routed_pack: PinnedHostBuffer,
-    pub(crate) h_prefill_routed_pack: PinnedHostBuffer,
-    pub(crate) h_prefill_moe_meta: PinnedHostBuffer,
-    pub(crate) h_out_tok: PinnedHostBuffer,
-    pub(crate) h_logits: PinnedHostBuffer,
-    pub(crate) h_promo_stage: PinnedHostBuffer,
-    pub(crate) h_pcie_stage: PinnedHostBuffer,
-    pub(crate) h_wave_meta: [PinnedHostBuffer; 2],
-    pub(crate) tok_hist: [i32; 2],
+    pub(crate) staging: RuntimeStaging,
     pub(crate) prefill_plan: super::prep::budget::PrefillPlan,
     pub(crate) pcie_miss_cap: usize,
     pub(crate) enable_eplb: bool,
@@ -913,17 +801,8 @@ pub struct LoadedModel {
     pub(crate) step_tracker: EngineStepTracker,
     pub(crate) hot_order_path: Option<PathBuf>,
     pub(crate) last_hot_order_save_routed: u64,
-    /// Maximum concurrent continuous-batching slots (`1..=4`).
+    /// Maximum concurrent continuous-batching slots (`1..=8`).
     pub max_batch_size: usize,
-    pub(crate) kv_pool: Option<FlashNextKvPool>,
-    pub(crate) extra_kv_page_tables: Vec<DeviceBuffer>,
-    pub(crate) extra_host_sparse_kv: Vec<Option<QsaHostSparseKv>>,
-    pub(crate) extra_gdn_conv_all: Vec<DevSlice>,
-    pub(crate) extra_gdn_rec_all: Vec<DevSlice>,
-    pub(crate) gdn_conv_layer_bytes: usize,
-    pub(crate) gdn_rec_layer_bytes: usize,
-    pub(crate) extra_qsa_k_idx: Vec<Vec<DevSlice>>,
-    pub(crate) extra_tok_hist: Vec<[i32; 2]>,
     pub(crate) batch_scratch: Option<BatchDecodeScratch>,
     pub(crate) active_multimodal: Option<crate::flash_next::multimodal::ActiveMultimodalState>,
     /// Model cold-load duration in milliseconds.
@@ -1006,21 +885,15 @@ impl LoadedModel {
         }
     }
 
-    /// Returns `(rope_cos_addr, rope_sin_addr)` for QSA attention: standard 1D RoPE for
-    /// text-only requests (`0%` overhead), or exact interleaved M-RoPE when multimodal inputs
-    /// are active.
     #[inline]
     #[must_use]
     pub(crate) fn rope_addrs(&self) -> (u64, u64) {
-        if let Some(ref mm) = self.active_multimodal {
-            mm.rope_addrs()
-        } else {
-            (self.ws.rope_cos.addr, self.ws.rope_sin.addr)
-        }
+        self.active_multimodal.as_ref().map_or(
+            (self.ws.rope_cos.addr, self.ws.rope_sin.addr),
+            crate::flash_next::multimodal::ActiveMultimodalState::rope_addrs,
+        )
     }
 
-    /// Configures per-request multimodal visual embeddings and uploads exact interleaved M-RoPE
-    /// tables covering `0..cap_tokens`.
     pub(crate) fn set_multimodal_inputs(
         &mut self,
         prompt_len: usize,
@@ -1065,13 +938,9 @@ impl LoadedModel {
 
     pub(crate) fn ple_overlap_active(&self) -> bool {
         let l = self.config.ple_layer as usize;
-        l >= 1
-            && l < self.layers.len()
-            && self.ple.is_real()
-            && self.layers[l].attn_hc.is_dhc_active()
+        l >= 1 && l < self.layers.len() && self.ple.is_some() && self.layers[l].attn_hc.dhc.active
     }
 
-    /// Ensures the active M-RoPE device table covers positions up to `end_pos` (no-op for text-only).
     pub(crate) fn ensure_mrope_pos(&mut self, end_pos: usize) -> Result<(), EngineError> {
         if self
             .active_multimodal
@@ -1087,51 +956,36 @@ impl LoadedModel {
         Ok(())
     }
 
-    pub(crate) fn gdn_conv_all_slot(&self, slot: usize) -> DevSlice {
-        if slot == 0 {
-            self.gdn_conv_all
-        } else {
-            self.extra_gdn_conv_all[slot - 1]
-        }
-    }
-
-    pub(crate) fn gdn_rec_all_slot(&self, slot: usize) -> DevSlice {
-        if slot == 0 {
-            self.gdn_rec_all
-        } else {
-            self.extra_gdn_rec_all[slot - 1]
-        }
-    }
-
     pub(crate) fn gdn_conv_slot(&self, gdn: &GdnLayerDeviceWeights, slot: usize) -> DevSlice {
-        if slot == 0 {
-            gdn.conv_state
-        } else {
-            self.extra_gdn_conv_all[slot - 1].offset_bytes(gdn.gdn_idx * self.gdn_conv_layer_bytes)
-        }
+        self.slots[slot]
+            .gdn_conv_all
+            .offset_bytes(gdn.gdn_idx * self.gdn_conv_layer_bytes)
     }
 
     /// Lazily allocates the Slot 0 alternate GDN recurrent state buffer (`0 B` VRAM until needed).
-    pub(crate) fn ensure_gdn_rec_alt(&mut self) -> Result<(), crate::EngineError> {
+    pub(crate) fn ensure_gdn_rec_alt(&mut self) -> Result<(), EngineError> {
         if self.num_gdn_layers == 0 || self.gdn_rec_alt.is_some() {
             return Ok(());
         }
-        let rec_bytes = self.num_gdn_layers * self.gdn_rec_layer_bytes;
         let ctx = self.runtime.context().clone();
-        self.gdn_rec_alt = Some(DeviceBuffer::alloc_aligned(&ctx, rec_bytes)?);
+        self.gdn_rec_alt = Some(DeviceBuffer::alloc_aligned(
+            &ctx,
+            self.num_gdn_layers * self.gdn_rec_layer_bytes,
+        )?);
         Ok(())
     }
 
     /// Returns `(s_cur, s_spec)` device addresses for zero-copy `M=2` GDN ping-pong on Slot 0.
-    pub(crate) fn gdn_rec_pingpong_addrs(
-        &self,
-        gdn_idx: usize,
-    ) -> Result<(u64, u64), crate::EngineError> {
-        let alt = self.gdn_rec_alt.as_ref().ok_or_else(|| {
-            crate::EngineError::Runtime("GDN ping-pong buffer unallocated".into())
-        })?;
+    pub(crate) fn gdn_rec_pingpong_addrs(&self, gdn_idx: usize) -> Result<(u64, u64), EngineError> {
+        let alt = self
+            .gdn_rec_alt
+            .as_ref()
+            .ok_or_else(|| EngineError::Runtime("GDN ping-pong buffer unallocated".into()))?;
         let off = (gdn_idx * self.gdn_rec_layer_bytes) as u64;
-        let (primary_addr, alt_addr) = (self.gdn_rec_all.addr + off, alt.device_addr() + off);
+        let (primary_addr, alt_addr) = (
+            self.slots[0].gdn_rec_all.addr + off,
+            alt.device_addr() + off,
+        );
         Ok(if self.gdn_rec_swapped {
             (alt_addr, primary_addr)
         } else {
@@ -1139,17 +993,18 @@ impl LoadedModel {
         })
     }
 
-    /// Materializes Slot 0's active GDN recurrent state back into `gdn_rec_all` if currently swapped.
-    pub(crate) fn sync_gdn_rec_to_primary(&mut self) -> Result<(), crate::EngineError> {
+    /// Materializes Slot 0's active GDN recurrent state back into `slots[0].gdn_rec_all` if swapped.
+    pub(crate) fn sync_gdn_rec_to_primary(&mut self) -> Result<(), EngineError> {
         if !self.gdn_rec_swapped || self.num_gdn_layers == 0 {
             return Ok(());
         }
-        let alt = self.gdn_rec_alt.as_ref().ok_or_else(|| {
-            crate::EngineError::Runtime("GDN ping-pong buffer unallocated".into())
-        })?;
+        let alt = self
+            .gdn_rec_alt
+            .as_ref()
+            .ok_or_else(|| EngineError::Runtime("GDN ping-pong buffer unallocated".into()))?;
         let rec_bytes = self.num_gdn_layers * self.gdn_rec_layer_bytes;
         let list = self.runtime.compute()?;
-        self.gdn_rec_all.copy_d2d_from_buf(
+        self.slots[0].gdn_rec_all.copy_d2d_from_buf(
             &mut self.state_arena,
             list,
             alt,
@@ -1164,83 +1019,25 @@ impl LoadedModel {
 
     /// Per-layer authoritative GDN recurrent state device address for `slot`.
     pub(crate) fn gdn_rec_addr(&self, gdn: &GdnLayerDeviceWeights, slot: usize) -> u64 {
-        if slot == 0 {
-            if self.gdn_rec_swapped {
-                if let Some(alt) = self.gdn_rec_alt.as_ref() {
-                    return alt.device_addr() + (gdn.gdn_idx * self.gdn_rec_layer_bytes) as u64;
-                }
+        let off = (gdn.gdn_idx * self.gdn_rec_layer_bytes) as u64;
+        if slot == 0 && self.gdn_rec_swapped {
+            if let Some(alt) = self.gdn_rec_alt.as_ref() {
+                return alt.device_addr() + off;
             }
-            gdn.rec_state.addr
-        } else {
-            self.extra_gdn_rec_all[slot - 1]
-                .offset_bytes(gdn.gdn_idx * self.gdn_rec_layer_bytes)
-                .addr
         }
+        self.slots[slot].gdn_rec_all.addr + off
     }
 
-    pub(crate) fn qsa_k_idx_slot(
-        &self,
-        layer: usize,
-        qsa: &QsaLayerDeviceWeights,
+    pub(crate) fn ensure_slot_host_kv_capacity(
+        &mut self,
         slot: usize,
-    ) -> DevSlice {
-        if slot == 0 {
-            qsa.k_idx_cache
-        } else {
-            self.extra_qsa_k_idx[slot - 1][layer]
+        needed_tokens: usize,
+    ) -> Result<(), EngineError> {
+        let ctx = self.runtime.context().clone();
+        if let Some(hsk) = self.slots[slot].host_sparse_kv.as_mut() {
+            hsk.ensure_host_backing_capacity(&ctx, needed_tokens)?;
         }
-    }
-
-    pub(crate) fn kv_page_table_addr(&self, slot: usize) -> u64 {
-        if slot == 0 {
-            self.d_kv_page_table.device_addr()
-        } else {
-            self.extra_kv_page_tables[slot - 1].device_addr()
-        }
-    }
-
-    pub(crate) fn host_sparse_kv_slot(&self, slot: usize) -> Option<&QsaHostSparseKv> {
-        if slot == 0 {
-            self.host_sparse_kv.as_ref()
-        } else {
-            self.extra_host_sparse_kv
-                .get(slot - 1)
-                .and_then(Option::as_ref)
-        }
-    }
-
-    pub(crate) fn host_sparse_kv_slot_mut(&mut self, slot: usize) -> Option<&mut QsaHostSparseKv> {
-        if slot == 0 {
-            self.host_sparse_kv.as_mut()
-        } else {
-            self.extra_host_sparse_kv
-                .get_mut(slot - 1)
-                .and_then(Option::as_mut)
-        }
-    }
-
-    pub(crate) fn tok_hist_slot(&self, slot: usize) -> [i32; 2] {
-        if slot == 0 {
-            self.tok_hist
-        } else {
-            self.extra_tok_hist[slot - 1]
-        }
-    }
-
-    pub(crate) fn set_tok_hist_slot(&mut self, slot: usize, hist: [i32; 2]) {
-        if slot == 0 {
-            self.tok_hist = hist;
-        } else {
-            self.extra_tok_hist[slot - 1] = hist;
-        }
-    }
-
-    pub(crate) fn advance_tok_hist_slot(&mut self, slot: usize, toks: &[i32]) {
-        let mut h = self.tok_hist_slot(slot);
-        for &t in toks {
-            h = [h[1], t];
-        }
-        self.set_tok_hist_slot(slot, h);
+        Ok(())
     }
 
     pub(crate) fn kv_allocated_tokens_slot(&self, slot: usize) -> usize {
@@ -1276,8 +1073,6 @@ impl Drop for LoadedModel {
     }
 }
 
-pub use crate::causal_target::align64;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1308,7 +1103,7 @@ mod tests {
         assert!(gdn_layer.qsa().is_none());
         let gdn = gdn_layer.gdn().expect("GDN variant");
         assert_eq!(gdn.gdn_idx, 3);
-        assert!(gdn.has_z_proj());
+        assert!(gdn.z.is_some());
         assert_eq!(gdn_layer.mixer.out_proj().quant, WeightQuant::Q8G128);
         assert_eq!(gdn_layer.mixer.out_proj().w.addr, 0x1000);
 
@@ -1321,20 +1116,17 @@ mod tests {
             qsa_idx: 2,
             gate_w: fake_slice(0x4000),
             idx_qk_w: fake_slice(0x5000),
-            k_idx_cache: fake_slice(0x6000),
             o_proj: qsa_out,
             ..QsaLayerDeviceWeights::default()
         });
         assert!(qsa_layer.gdn().is_none());
         let qsa = qsa_layer.qsa().expect("QSA variant");
         assert_eq!(qsa.qsa_idx, 2);
-        assert!(qsa.has_gate_proj());
-        assert!(qsa.has_indexer());
-        assert!(qsa.has_k_idx_cache());
+        assert_ne!(qsa.gate_w.addr, 0);
+        assert_ne!(qsa.idx_qk_w.addr, 0);
         assert_eq!(qsa_layer.mixer.out_proj().quant, WeightQuant::Nvfp4G16);
         assert_eq!(qsa_layer.mixer.out_proj().w.addr, 0x3000);
 
-        // Enum stores only the active branch (zero dead fields from the inactive mixer).
         assert!(
             std::mem::size_of::<TokenMixerDeviceWeights>()
                 < std::mem::size_of::<GdnLayerDeviceWeights>()
@@ -1349,7 +1141,7 @@ mod tests {
             ..HcLayerWeights::default()
         };
         let ws_post = fake_slice(0x9900);
-        assert!(!static_hc.is_dhc_active());
+        assert!(!static_hc.dhc.active);
         assert_eq!(static_hc.post_addr(ws_post), 0x1100);
         assert_eq!(static_hc.post_stride(), 0);
 
@@ -1361,14 +1153,13 @@ mod tests {
             },
             ..HcLayerWeights::default()
         };
-        assert!(dynamic_hc.is_dhc_active());
+        assert!(dynamic_hc.dhc.active);
         assert_eq!(dynamic_hc.post_addr(ws_post), 0x9900);
         assert_eq!(dynamic_hc.post_stride(), 4);
 
         let mut layer = LayerDeviceWeights::new_gdn(GdnLayerDeviceWeights::default());
         assert!(layer.shared_expert().is_none());
 
-        // A default/null shared expert is treated as absent by `shared_expert()`.
         layer.shared_expert = Some(SharedExpertWeights::default());
         assert!(layer.shared_expert().is_none());
 
@@ -1378,8 +1169,8 @@ mod tests {
             ..SharedExpertWeights::default()
         });
         let sh = layer.shared_expert().expect("populated shared expert");
-        assert!(sh.is_present());
-        assert!(sh.has_gate());
+        assert_ne!(sh.gu_w.addr, 0);
+        assert_ne!(sh.gate_w.addr, 0);
 
         layer.hot_experts = HotExpertSlices {
             gu_qw: fake_slice(0x10),
@@ -1389,7 +1180,7 @@ mod tests {
             dn_sc: fake_slice(0x50),
             dn_gs: fake_slice(0x60),
         };
-        let a = layer.hot_slices().addrs();
+        let a = layer.hot_experts.addrs();
         assert_eq!(
             [a.gu_qw, a.gu_sc, a.dn_qw, a.dn_sc, a.gu_gs, a.dn_gs],
             [0x10, 0x20, 0x40, 0x50, 0x30, 0x60]

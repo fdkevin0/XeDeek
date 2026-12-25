@@ -22,8 +22,9 @@ pub(super) fn rt_err(msg: &str) -> EngineError {
 
 #[inline]
 pub(super) fn hsk_ref(model: &LoadedModel, slot: usize) -> Result<&QsaHostSparseKv, EngineError> {
-    model
-        .host_sparse_kv_slot(slot)
+    model.slots[slot]
+        .host_sparse_kv
+        .as_ref()
         .ok_or_else(|| rt_err("missing host_sparse_kv"))
 }
 
@@ -32,23 +33,10 @@ pub(super) fn hsk_mut(
     model: &mut LoadedModel,
     slot: usize,
 ) -> Result<&mut QsaHostSparseKv, EngineError> {
-    model
-        .host_sparse_kv_slot_mut(slot)
+    model.slots[slot]
+        .host_sparse_kv
+        .as_mut()
         .ok_or_else(|| rt_err("missing host_sparse_kv"))
-}
-
-#[inline]
-pub(super) fn slot_hsk<'a>(
-    s0: Option<&'a QsaHostSparseKv>,
-    extra: &'a [Option<QsaHostSparseKv>],
-    slot: usize,
-) -> Result<&'a QsaHostSparseKv, EngineError> {
-    let opt = if slot == 0 {
-        s0
-    } else {
-        extra.get(slot - 1).and_then(Option::as_ref)
-    };
-    opt.ok_or_else(|| rt_err("missing host_sparse_kv"))
 }
 
 macro_rules! kv4 {
@@ -95,7 +83,7 @@ impl KvPlaneAddrs {
             [&kv.k_pages, &kv.k_scales, &kv.v_pages, &kv.v_scales].map(DeviceBuffer::device_addr);
         Self {
             p,
-            pt: model.kv_page_table_addr(slot),
+            pt: model.slots[slot].d_kv_page_table.device_addr(),
         }
     }
 
@@ -257,18 +245,13 @@ pub(super) fn sync_qsa_indexer_d2h(
 ) -> Result<(), EngineError> {
     {
         let list = model.runtime.compute()?;
-        let hsk_opt = if slot == 0 {
-            model.host_sparse_kv.as_mut()
-        } else {
-            model
-                .extra_host_sparse_kv
-                .get_mut(slot - 1)
-                .and_then(Option::as_mut)
-        };
-        let hsk = hsk_opt.ok_or_else(|| rt_err("missing host_sparse_kv"))?;
-        model.ev_qsa_sync.reset()?;
+        let hsk = model.slots[slot]
+            .host_sparse_kv
+            .as_mut()
+            .ok_or_else(|| rt_err("missing host_sparse_kv"))?;
+        model.staging.ev_qsa_sync.reset()?;
         if copy_indices {
-            let (arena, ev) = (&model.workspace_arena, Some(&model.ev_qsa_sync));
+            let (arena, ev) = (&model.workspace_arena, Some(&model.staging.ev_qsa_sync));
             model
                 .ws
                 .qsa_count
@@ -283,10 +266,11 @@ pub(super) fn sync_qsa_indexer_d2h(
                 &[],
             )?;
         } else {
-            list.barrier(Some(&model.ev_qsa_sync), &[])?;
+            list.barrier(Some(&model.staging.ev_qsa_sync), &[])?;
         }
     }
     model
+        .staging
         .ev_qsa_sync
         .wait_bounded_spin_us(ROUTE_SPIN_BUDGET_US)?;
     Ok(())
@@ -304,8 +288,9 @@ pub(super) fn ensure_qsa_upload_buf(
             "qsa upload d_scratch_cap={cap} < {upload_bytes}"
         )));
     }
-    let need = model
-        .host_sparse_kv_slot(slot)
+    let need = model.slots[slot]
+        .host_sparse_kv
+        .as_ref()
         .and_then(|h| h.h_qsa_upload_buf.as_ref())
         .is_none_or(|b| b.len() < upload_bytes);
     if need {
@@ -387,11 +372,10 @@ pub(super) fn upload_and_dispatch_usm(
     let upload_bytes = row_slots_bytes + ROW_COUNTS_ALIGNED_BYTES;
     {
         let list = model.runtime.compute()?;
-        let h = slot_hsk(
-            model.host_sparse_kv.as_ref(),
-            &model.extra_host_sparse_kv,
-            ctx.slot,
-        )?;
+        let h = model.slots[ctx.slot]
+            .host_sparse_kv
+            .as_ref()
+            .ok_or_else(|| rt_err("missing host_sparse_kv"))?;
         let h_up = h
             .h_qsa_upload_buf
             .as_ref()
@@ -552,7 +536,7 @@ pub(super) fn upload_vram_prefix_layer(
     let strides @ (pk, ps) = kv_page_byte_strides(model);
     if !is_nvme {
         let list = model.runtime.compute()?;
-        let h = model
+        let h = model.slots[0]
             .host_sparse_kv
             .as_ref()
             .ok_or_else(|| rt_err("missing host_sparse_kv"))?;
@@ -570,7 +554,7 @@ pub(super) fn upload_vram_prefix_layer(
             strides,
         );
     }
-    let stage_pages = model
+    let stage_pages = model.slots[0]
         .host_sparse_kv
         .as_ref()
         .map_or(1, |h| (h.stage_k_pages.len() / pk).max(1));
@@ -578,7 +562,7 @@ pub(super) fn upload_vram_prefix_layer(
     while p_off < n_pages {
         let chunk = (n_pages - p_off).min(stage_pages);
         {
-            let h = model
+            let h = model.slots[0]
                 .host_sparse_kv
                 .as_mut()
                 .ok_or_else(|| rt_err("missing host_sparse_kv"))?;
@@ -595,7 +579,7 @@ pub(super) fn upload_vram_prefix_layer(
             pool.read_logical_planes(qi, p_off, chunk, kv4!(h, qi, as_bytes), &mut st)?;
         }
         let list = model.runtime.compute()?;
-        let h = model
+        let h = model.slots[0]
             .host_sparse_kv
             .as_ref()
             .ok_or_else(|| rt_err("missing host_sparse_kv"))?;
