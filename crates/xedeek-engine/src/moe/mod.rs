@@ -12,9 +12,8 @@ mod packs;
 
 pub use cold::HostLayerColdExperts;
 pub(crate) use cold::{
-    partition_m1_routes, populate_slot_table, ColdBatchRoutes, ColdExpertSource, ColdMoeSpec,
-    ExpertSwapBuffers, ExpertSwapPayload, HostColdLayerSource, HotExpertSlices,
-    PreparedColdPrefill, INDIRECT_SLOT,
+    partition_m1_routes, populate_slot_table, ColdBatchRoutes, ColdMoeSpec, ExpertSwapBuffers,
+    ExpertSwapPayload, HostColdLayerSource, HotExpertSlices, PreparedColdPrefill, INDIRECT_SLOT,
 };
 pub(crate) use executor::{
     alloc_hot_experts, collect_batch_routed_pack, dispatch_resident_moe_step,
