@@ -6,7 +6,9 @@ use crate::event::Event;
 use crate::hot_kernels::{HotKernel, GQA256_SPLITS};
 use crate::launch_args;
 use crate::module::LaunchArgs;
-use crate::ops_common::{ceil_div, check_gqa_dims, check_grid_u32, resolve_gate};
+use crate::ops_common::{
+    ceil_div, check_gqa_dims, check_grid_u32, check_non_null_ptrs, resolve_gate,
+};
 use crate::pack::pod_abi::{
     FusedQknormRopeKvwriteParams, Gqa256Params, GqaFlashDecodeParams, GqaSparseDecode256Params,
     GqaUsmSparseDecode256Params, GqaXmxPrefill128Params, QknormPropeKvwriteParams,
@@ -49,6 +51,19 @@ define_kernel_facade!(
     AttnKernels
 );
 
+macro_rules! check_kvwrite_params {
+    ($op:literal, $p:expr) => {{
+        let ok = ($p.q_norm != 0) == ($p.k_norm != 0)
+            && ($p.pos_start_dev != 0 || $p.pos_start_imm >= 0);
+        ensure_l0_arg!(ok, concat!($op, ": bad qk_norm pair or pos_start"));
+        check_non_null_ptrs(
+            $op,
+            &[$p.qkv, $p.rope_cos, $p.rope_sin, $p.q_out, $p.page_table],
+        )?;
+        check_non_null_ptrs($op, &[$p.k_pages, $p.k_scales, $p.v_pages, $p.v_scales])?;
+    }};
+}
+
 impl AttnKernels<'_> {
     /// Launch head_dim=256 Q/K RMSNorm + 25% Partial RoPE + INT8 Paged KV write.
     pub fn qknorm_prope_kvwrite<S: ComputeSink + ?Sized>(
@@ -65,6 +80,7 @@ impl AttnKernels<'_> {
             p.n_heads,
             p.n_kv_heads
         );
+        check_kvwrite_params!("qknorm_prope_kvwrite", p);
         let has_qk_norm = p.q_norm != 0 && p.k_norm != 0;
         let (total_heads, q_dim, kv_dim) = (
             p.n_heads + 2 * p.n_kv_heads,
@@ -84,7 +100,7 @@ impl AttnKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::PropeKvwrite { has_qk_norm },
             2d((8, 1), (ceil_div(total_heads, 8) as u32, m as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -98,10 +114,11 @@ impl AttnKernels<'_> {
         wait: &[&Event],
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            p.m > 0 && p.n_heads > 0 && p.n_kv_heads > 0 && p.idx_compress > 0,
-            "qknorm_prope_kvwrite_with_idx invalid dims: m={}, n_heads={}, n_kv_heads={}, idx_compress={}",
+            p.m > 0 && p.n_heads > 0 && p.n_kv_heads > 0 && p.idx_compress > 0 && p.idx_qk_f16 != 0,
+            "qknorm_prope_kvwrite_with_idx invalid params: m={}, n_heads={}, n_kv_heads={}, idx_compress={}",
             p.m, p.n_heads, p.n_kv_heads, p.idx_compress
         );
+        check_kvwrite_params!("qknorm_prope_kvwrite_with_idx", p);
         let has_qk_norm = p.q_norm != 0 && p.k_norm != 0;
         let (total_heads, q_dim, kv_dim) = (
             p.n_heads + 2 * p.n_kv_heads,
@@ -126,7 +143,7 @@ impl AttnKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::PropeKvwriteWithIdx { has_qk_norm },
             1d(8, (qkv_wgs + 1) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -153,7 +170,7 @@ impl AttnKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa256Decode { gate_idx },
             1d(GQA256_SPLITS, (p.m * p.n_heads) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -238,7 +255,7 @@ impl AttnKernels<'_> {
         params_s1.q_dim = p.n_heads * 256;
         params_s1.q_wg_tiles = 0;
         params_s1.pad = 0;
-        let args_s1 = launch_args![pod: &params_s1.to_le_bytes()];
+        let args_s1 = launch_args![pod_struct: &params_s1];
         self.launch_split_s1_s2(
             sink,
             p.m,
@@ -284,7 +301,7 @@ impl AttnKernels<'_> {
         params_s1.out = split_scratch;
         params_s1.gqa_ratio = gqa_ratio;
         params_s1.q_dim = p.n_heads * 256;
-        let args_s1 = launch_args![pod: &params_s1.to_le_bytes()];
+        let args_s1 = launch_args![pod_struct: &params_s1];
         self.launch_split_s1_s2(
             sink,
             p.m,
@@ -337,7 +354,7 @@ impl AttnKernels<'_> {
         params_s1.gqa_ratio = gqa_ratio;
         params_s1.q_dim = p.n_heads * 256;
         params_s1.pad = 0;
-        let args_s1 = launch_args![pod: &params_s1.to_le_bytes()];
+        let args_s1 = launch_args![pod_struct: &params_s1];
         self.launch_split_s1_s2(
             sink,
             p.m,
@@ -383,7 +400,7 @@ impl AttnKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa256SparseDecode { gate_idx },
             1d(GQA256_SPLITS, (p.m * p.n_heads) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -415,7 +432,7 @@ impl AttnKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa256UsmSparseDecode { gate_idx },
             1d(GQA256_SPLITS, (p.m * p.n_heads) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -478,7 +495,7 @@ impl AttnKernels<'_> {
         params.inv_sqrt_d = inv_sqrt_d;
         dispatch_kernel!(
             self.0, sink, hot: key, 1d(local, groups),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -502,7 +519,7 @@ impl AttnKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GqaXmxPrefill128 { is_q4 },
             1d(16, (p.n_heads * q_wg_tiles) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -529,7 +546,7 @@ impl AttnKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa256Prefill { gate_idx },
             1d(16, p.n_heads * q_wg_tiles),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -542,6 +559,7 @@ impl AttnKernels<'_> {
         is_q4: bool,
     ) -> L0Result<()> {
         check_gqa_dims("fused_qknorm_rope_kvwrite", m, p.n_heads, p.n_kv_heads)?;
+        check_kvwrite_params!("fused_qknorm_rope_kvwrite", p);
         let has_qk_norm = p.q_norm != 0 && p.k_norm != 0;
         let (total_heads, q_dim, kv_dim) = (
             p.n_heads + 2 * p.n_kv_heads,
@@ -561,7 +579,7 @@ impl AttnKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::FusedQknormRopeKvwrite { has_qk_norm, is_q4 },
             2d((8, 1), (ceil_div(total_heads, 8) as u32, m as u32)),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -585,7 +603,7 @@ impl AttnKernels<'_> {
         params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::QsaIndexerPrepQk, 1d(5, 1),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -608,7 +626,7 @@ impl AttnKernels<'_> {
         params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::QsaIndexerPrepQkBatched, 1d(5, 1),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -634,14 +652,13 @@ impl AttnKernels<'_> {
         params.score_stride = 0;
         params.out_stride = 0;
         params.use_relu = u32::from(p.use_relu != 0);
-        let pod = params.to_le_bytes();
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::QsaIndexerScoreTopkStage1, 1d(16, ceil_div(launch_blocks, 16)),
-            [pod: &pod]
+            [pod_struct: &params]
         )?;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::QsaIndexerScoreTopkStage2, 1d(32, 1),
-            [pod: &pod]
+            [pod_struct: &params]
         )
     }
 
@@ -662,14 +679,13 @@ impl AttnKernels<'_> {
         params.kv_len_imm = 0;
         params.n_bid_imm = 0;
         params.use_relu = u32::from(p.use_relu != 0);
-        let pod = params.to_le_bytes();
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::QsaIndexerScoreTopkBatchedStage1, 1d(16, ceil_div(lb, 16)),
-            [pod: &pod]
+            [pod_struct: &params]
         )?;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::QsaIndexerScoreTopkBatchedStage2, 1d(32, p.m),
-            [pod: &pod]
+            [pod_struct: &params]
         )
     }
 }

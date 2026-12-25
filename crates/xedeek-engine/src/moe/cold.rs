@@ -170,12 +170,12 @@ impl HotExpertSlices {
     #[must_use]
     pub(crate) const fn addrs(self) -> HotExpertAddrs {
         HotExpertAddrs {
-            gu_qw: self.gu_qw.addr,
-            gu_sc: self.gu_sc.addr,
-            gu_gs: self.gu_gs.addr,
-            dn_qw: self.dn_qw.addr,
-            dn_sc: self.dn_sc.addr,
-            dn_gs: self.dn_gs.addr,
+            gu_qw: self.gu_qw.addr(),
+            gu_sc: self.gu_sc.addr(),
+            gu_gs: self.gu_gs.addr(),
+            dn_qw: self.dn_qw.addr(),
+            dn_sc: self.dn_sc.addr(),
+            dn_gs: self.dn_gs.addr(),
         }
     }
 }
@@ -417,8 +417,8 @@ pub(crate) fn stage_and_copy_expert_swap(
         ExpertSwapPayload::Packed { raws, gu_gs, dn_gs } => stage_expert_swap_payload(
             bufs.h_promo_stage.as_bytes_mut(),
             raws,
-            (hot.gu_gs.addr != 0).then_some(gu_gs).flatten(),
-            (hot.dn_gs.addr != 0).then_some(dn_gs).flatten(),
+            (hot.gu_gs.addr() != 0).then_some(gu_gs).flatten(),
+            (hot.dn_gs.addr() != 0).then_some(dn_gs).flatten(),
         )?,
         ExpertSwapPayload::Exchange {
             cold,

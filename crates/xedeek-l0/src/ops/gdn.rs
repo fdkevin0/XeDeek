@@ -123,7 +123,7 @@ impl GdnKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnAbConv1dSiluFused { m_idx: (m - 1) as usize, has_bias },
             1d(16, (p.num_v_heads + conv_wgs) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -155,7 +155,7 @@ impl GdnKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: key,
             2d((local_x, 1), (1, p.num_v_heads as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -177,7 +177,7 @@ impl GdnKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnRecurrentM2PingPong { gate_idx },
             2d((32, 1), (1, p.num_v_heads as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -208,7 +208,7 @@ impl GdnKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnRecurrentBatchedPingPong { gate_idx },
             2d((32, 1), (1, p.num_v_heads as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -311,7 +311,7 @@ impl GdnKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnRestoreAndReplay36l,
             2d((16, 1), (1, (num_layers * p.num_v_heads) as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -338,17 +338,16 @@ impl GdnKernels<'_> {
         params.total_heads = total_heads;
         params.kv_ratio = kv_ratio;
         params.pad = 0;
-        let pod = params.to_le_bytes();
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnChunkedPrefillStageA { gate_idx },
             2d((32, 1), (1, (p.num_v_heads * 2) as u32)),
-            [pod: &pod]
+            [pod_struct: &params]
         )?;
         let num_wgs = check_grid_u32("gdn_chunked_prefill", total_heads.div_ceil(16))?;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnChunkedPrefillStageB { gate_idx },
             1d(16, num_wgs),
-            [pod: &pod]
+            [pod_struct: &params]
         )
     }
 

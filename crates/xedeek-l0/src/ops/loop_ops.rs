@@ -256,7 +256,7 @@ impl LoopKernels<'_> {
         params.inv_sqrt_d = plan.inv_sqrt_d;
         dispatch_kernel!(
             self.0, sink, hot: key, 2d((plan.sk as u32, 1), (1, num_heads as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -318,7 +318,7 @@ impl LoopKernels<'_> {
         params.inv_sqrt_d = plan.inv_sqrt_d;
         dispatch_kernel!(
             self.0, sink, hot: key, 2d((plan.sk as u32, 1), (1, (m as u32) * (p.num_heads as u32))),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -345,7 +345,7 @@ impl LoopKernels<'_> {
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_depth_norm", tag]),
             2d((36, 1), (1, groups)),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -364,12 +364,11 @@ impl LoopKernels<'_> {
         params.chunks = p.hidden / 32;
         params.inv_hidden = 1.0f32 / (p.hidden as f32);
         params.inv_sqrt_hidden = 1.0f32 / (p.hidden as f32).sqrt();
-        let bytes = params.to_le_bytes();
         dispatch_kernel!(
             self.0, sink,
             esimd(KernelUnit::LoopOps, &["launch_inkling_controller_v2", "nd_itemILi2EEEE_"]),
             2d((36, 1), (1, total_groups)),
-            [pod: &bytes]
+            [pod_struct: &params]
         )?;
         let tail = if batch_m > 1 {
             "launch_controller_v2_tail_2304ILb1EE"
@@ -379,17 +378,17 @@ impl LoopKernels<'_> {
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &[tail, "nd_itemILi2EEEE_"]),
             2d((16, 1), (32, total_groups)),
-            [pod: &bytes]
+            [pod_struct: &params]
         )?;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &[tail, "nd_itemILi2EEEE0_"]),
             2d((4, 1), ((p.hidden / 32) as u32, total_groups)),
-            [pod: &bytes]
+            [pod_struct: &params]
         )?;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &[tail, "nd_itemILi2EEEE1_"]),
             2d((36, 1), (1, total_groups)),
-            [pod: &bytes]
+            [pod_struct: &params]
         )
     }
 
@@ -412,7 +411,7 @@ impl LoopKernels<'_> {
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_qrgs_kv_w4a16"]),
             1d(12, (total_tiles + 3) / 4),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -437,7 +436,7 @@ impl LoopKernels<'_> {
         params.pad = 0;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &[tag]), 2d((4, 1), (1, total_wgs)),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -455,7 +454,7 @@ impl LoopKernels<'_> {
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_o_proj_sconv_res"]),
             1d(12, (num_n_tiles + 1) / 2),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -482,17 +481,16 @@ impl LoopKernels<'_> {
         let mut params = *p;
         params.num_wgs = num_wgs;
         params.k_slice = p.hidden / 4;
-        let pod = params.to_le_bytes();
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_moe_router_topk", k1_tag]),
             1d(16, batch_m * num_wgs),
-            [pod: &pod]
+            [pod_struct: &params]
         )?;
         dispatch_kernel!(
             self.0, sink,
             esimd(KernelUnit::LoopOps, &["launch_inkling_moe_router_topk", "nd_itemILi1EEEE0_"]),
             1d(1, batch_m),
-            [pod: &pod]
+            [pod_struct: &params]
         )
     }
 
@@ -528,7 +526,7 @@ impl LoopKernels<'_> {
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &[&sym]),
             1d(8 * split_k, (total_tiles + 7) / 8),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 
@@ -550,7 +548,7 @@ impl LoopKernels<'_> {
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_moe_down_sconv_res"]),
             1d(16, (num_n_tiles + 1) / 2),
-            [pod: &params.to_le_bytes()]
+            [pod_struct: &params]
         )
     }
 

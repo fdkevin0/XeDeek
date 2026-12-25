@@ -87,7 +87,7 @@ impl Nvfp4Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Nvfp4DpasPrefill,
             2d((16, 1), (ceil_div(num_n_tiles, 16) as u32, ceil_div(m, 8) as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -127,7 +127,7 @@ impl Nvfp4Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeNvfp4GateUpSwiglu { sk_idx, softcap },
             1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -154,7 +154,7 @@ impl Nvfp4Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeNvfp4DownAccum { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -185,7 +185,7 @@ impl Nvfp4Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeNvfp4DownSconvRes { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -227,7 +227,7 @@ impl Nvfp4Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeNvfp4GateUpSwigluGrouped { softcap },
             1d(16, (p.num_groups * wgs_per_group) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -263,7 +263,7 @@ impl Nvfp4Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeNvfp4DownGroupedStage1,
             1d(16, (p.num_groups * wgs_per_group) as u32),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }

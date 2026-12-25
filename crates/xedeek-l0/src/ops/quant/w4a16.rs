@@ -325,12 +325,7 @@ impl W4a16Kernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        let (is_split, num_n_tiles, num_k_groups, sp_bytes) = (
-            split.is_some(),
-            n / 16,
-            k / 128,
-            split.map(|s| s.to_le_bytes()),
-        );
+        let (is_split, num_n_tiles, num_k_groups) = (split.is_some(), n / 16, k / 128);
         if m == 1 {
             let sk_idx = HotKernel::w4a16_sk_idx(sk).unwrap_or(0);
             let wg_tiles = wg_tiles_slm(sk);
@@ -339,7 +334,7 @@ impl W4a16Kernels<'_> {
                 1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
                 [
                     synthetic: synthetic, i32: num_k_groups, i32: num_n_tiles, ptr: x, ptr: qweight, ptr: scales,
-                    if let Some(sp) = sp_bytes => { pod: &sp } else { ptr: residual_add, ptr: y },
+                    if let Some(sp) = split => { pod_struct: &sp } else { ptr: residual_add, ptr: y },
                 ],
                 signal, wait
             );
@@ -352,7 +347,7 @@ impl W4a16Kernels<'_> {
                 1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
                 [
                     synthetic: synthetic, i32: num_k_groups, i32: num_n_tiles, ptr: qweight, ptr: x, i32: k, ptr: scales,
-                    if let Some(sp) = sp_bytes => { pod: &sp } else { i32: n, ptr: residual_add, ptr: y },
+                    if let Some(sp) = split => { pod_struct: &sp } else { i32: n, ptr: residual_add, ptr: y },
                 ],
                 signal, wait
             );
@@ -374,13 +369,12 @@ impl W4a16Kernels<'_> {
                 num_m_wgs,
                 num_n_wgs,
             };
-            let pod = params.to_le_bytes();
             return dispatch_kernel!(
                 self.0, sink, hot: HotKernel::W4a16DpasPrefillSlm { split: is_split },
                 1d(32, (num_m_wgs * num_n_wgs) as u32),
                 [
                     synthetic: synthetic,
-                    if let Some(sp) = sp_bytes => { pod: &pod, pod: &sp } else { pod: &pod },
+                    if let Some(sp) = split => { pod_struct: &params, pod_struct: &sp } else { pod_struct: &params },
                 ],
                 signal, wait
             );
@@ -390,7 +384,7 @@ impl W4a16Kernels<'_> {
             2d((16, 1), (ceil_div(num_n_tiles, 16) as u32, ceil_div(m, 8) as u32)),
             [
                 synthetic: synthetic, i32: num_n_tiles, i32: m, i32: num_k_groups, ptr: qweight, ptr: x, i32: k, ptr: scales,
-                if let Some(sp) = sp_bytes => { pod: &sp } else { i32: n, ptr: residual_add, ptr: y },
+                if let Some(sp) = split => { pod_struct: &sp } else { i32: n, ptr: residual_add, ptr: y },
             ],
             signal, wait
         )
@@ -521,7 +515,7 @@ impl W4a16Kernels<'_> {
             return dispatch_kernel!(
                 self.0, sink, hot: HotKernel::FusedGateUpSiluPrefillSlm,
                 1d(16, num_m_wgs * num_n_wgs),
-                [pod: &params.to_le_bytes()]
+                [pod_struct: &params]
             );
         }
         dispatch_kernel!(
@@ -594,7 +588,7 @@ impl W4a16Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Q8G128GateUpSiluF16 { split_k_idx },
             2d((16, 1), (ceil_div(num_n_tiles, wg_tiles) as u32, p.m as u32)),
-            [pod: &params.to_le_bytes()],
+            [pod_struct: &params],
             signal, wait
         )
     }
@@ -726,7 +720,7 @@ impl W4a16Kernels<'_> {
             return dispatch_kernel!(
                 self.0, sink, hot: HotKernel::Q8G128DpasPrefillSlm,
                 1d(32, (num_m_wgs * num_n_wgs) as u32),
-                [synthetic: synthetic, pod: &params.to_le_bytes()],
+                [synthetic: synthetic, pod_struct: &params],
                 signal, wait
             );
         }
@@ -739,14 +733,14 @@ impl W4a16Kernels<'_> {
             return dispatch_kernel!(
                 self.0, sink, hot: HotKernel::Q8G128LinearF16Verify { m_idx: (p.m - 2) as usize, split_k_idx },
                 1d(16, num_wgs),
-                [synthetic: synthetic, pod: &params.to_le_bytes()],
+                [synthetic: synthetic, pod_struct: &params],
                 signal, wait
             );
         }
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Q8G128LinearF16 { split_k_idx },
             2d((16, 1), (num_wgs, p.m as u32)),
-            [synthetic: synthetic, pod: &params.to_le_bytes()],
+            [synthetic: synthetic, pod_struct: &params],
             signal, wait
         )
     }

@@ -250,9 +250,9 @@ pub(crate) fn encode_gdn_replay_layer_ptrs(
         if let PagedTokenMixer::Gdn(g) = &lw.token {
             out.extend_from_slice(
                 &GdnReplayLayerPtrs {
-                    conv_w: g.conv_w.addr,
-                    a_log: g.a_log.addr,
-                    dt_bias: g.dt_bias.addr,
+                    conv_w: g.conv_w.addr(),
+                    a_log: g.a_log.addr(),
+                    dt_bias: g.dt_bias.addr(),
                 }
                 .to_le_bytes(),
             );
@@ -926,10 +926,7 @@ mod tests {
             quant,
             ..Default::default()
         };
-        let addr = |a| DevSlice {
-            addr: a,
-            ..DevSlice::null()
-        };
+        let addr = DevSlice::from_raw_test_addr;
         let wrap = |token| PagedLayerWeights {
             attn_norm: DevSlice::null(),
             mlp_norm: DevSlice::null(),

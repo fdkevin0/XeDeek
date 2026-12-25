@@ -59,6 +59,7 @@ fn kvwrite_and_index(
     dispatch_qknorm_prope_kvwrite(
         &model.catalog,
         list,
+        &model.weight_arena,
         &model.config,
         (qsa.q_norm, qsa.k_norm),
         rope,
@@ -196,10 +197,10 @@ fn projected_rows(
 ) -> SparseRowArgs {
     let k_idx_cache = model.slots[0].qsa_k_idx[qsa.qsa_idx];
     let has_idx =
-        model.config.qsa_indexer_heads > 0 && qsa.idx_qk_w.addr != 0 && k_idx_cache.addr != 0;
+        model.config.qsa_indexer_heads > 0 && qsa.idx_qk_w.addr() != 0 && k_idx_cache.addr() != 0;
     let idx_dim = usize::from(has_idx)
         * ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim) as usize;
-    let has_gate = qsa.gate_w.addr != 0 && model.config.attn_gate_type != AttnGateType::None;
+    let has_gate = qsa.gate_w.addr() != 0 && model.config.attn_gate_type != AttnGateType::None;
     let row_off = rows.start * (model.config.q_dim() as usize) * 2;
     SparseRowArgs {
         slot: 0,
@@ -207,10 +208,10 @@ fn projected_rows(
             .ws
             .qkv
             .offset_bytes(rows.start * (model.config.qkv_dim() as usize) * 2)
-            .addr,
-        q_rot: model.ws.q_rot.offset_bytes(row_off).addr,
-        gate: has_gate.then_some(model.ws.attn_gate.offset_bytes(row_off).addr),
-        attn_out: model.ws.attn_out.offset_bytes(row_off).addr,
+            .addr(),
+        q_rot: model.ws.q_rot.offset_bytes(row_off).addr(),
+        gate: has_gate.then_some(model.ws.attn_gate.offset_bytes(row_off).addr()),
+        attn_out: model.ws.attn_out.offset_bytes(row_off).addr(),
         idx_qk: idx_qk_src + (rows.start * idx_dim * 2) as u64,
         k_idx_cache,
         pos_start: pos_start + rows.start,
@@ -278,8 +279,8 @@ fn run_in_vram_sparse_qsa_impl(
                 v_pages: vram.v_pages,
                 v_scales: vram.v_scales,
                 page_table: vram.page_table,
-                row_slots: model.ws.qsa_indices.addr,
-                row_counts: model.ws.qsa_count.addr,
+                row_slots: model.ws.qsa_indices.addr(),
+                row_counts: model.ws.qsa_count.addr(),
                 out: a.attn_out,
                 m: a.m as i32,
                 n_heads: cfg.num_attention_heads as i32,
@@ -288,7 +289,7 @@ fn run_in_vram_sparse_qsa_impl(
                 ..Default::default()
             },
             cfg.attn_gate_type,
-            model.ws.gqa_split_scratch.addr,
+            model.ws.gqa_split_scratch.addr(),
             None,
             &[],
         )?,
@@ -325,7 +326,7 @@ fn run_host_sparse_qsa_impl(
 ) -> Result<(), EngineError> {
     let (qi, budget) = (qsa.qsa_idx, sparse_budget_for(model));
     let has_idx =
-        model.config.qsa_indexer_heads > 0 && qsa.idx_qk_w.addr != 0 && a.k_idx_cache.addr != 0;
+        model.config.qsa_indexer_heads > 0 && qsa.idx_qk_w.addr() != 0 && a.k_idx_cache.addr() != 0;
     let (host, is_nvme) = {
         let h = hsk_ref(&model.slots[a.slot])?;
         (host_kv_bufs(h, Some(qi), false)?, h.is_nvme_streaming())
@@ -369,16 +370,17 @@ fn run_host_sparse_qsa_impl(
         return dispatch_nvme_sparse_decode(model, &ctx, a.pos_start, a.m, has_idx);
     }
     if has_idx {
-        let (di, dc) = (model.ws.qsa_indices.addr, model.ws.qsa_count.addr);
+        let (di, dc) = (model.ws.qsa_indices.addr(), model.ws.qsa_count.addr());
         return dispatch_usm_sparse_decode(model, &ctx, 0, (vram, host), (di, dc, budget, a.m));
     }
     if !use_vram_prefix {
+        let sp = model.ws.gqa_split_scratch.addr();
         return Ok(dispatch_gqa_256(
             &model.catalog,
             model.runtime.compute()?,
             &model.config,
             host,
-            (a.q_rot, a.gate, a.attn_out, model.ws.gqa_split_scratch.addr),
+            (a.q_rot, a.gate, a.attn_out, sp),
             (1, a.pos_start as i32),
             false,
         )?);

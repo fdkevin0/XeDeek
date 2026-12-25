@@ -295,7 +295,7 @@ impl SyntheticFlashHarness {
         let ple_weights = PleGpuWeights {
             key_proj: ple_kp.resolve(&a),
             val_proj: ple_vp.resolve(&a),
-            norms: ple_norms.map(|al| s(al).addr),
+            norms: ple_norms.map(|al| s(al).addr()),
         };
         (a, layers, ple_weights)
     }
@@ -607,7 +607,7 @@ impl FlashLayerBackend for ResidentFlashSinkBackend<'_> {
             ws_arena: &mut self.h.ws_arena,
             ws: self.h.ws,
             nvfp4_seq: None,
-            rope_addrs: (self.h.ws.rope_cos.addr, self.h.ws.rope_sin.addr),
+            rope_addrs: (self.h.ws.rope_cos.addr(), self.h.ws.rope_sin.addr()),
             gu_quant: ExpertQuant::W3A16G64,
             dn_quant: ExpertQuant::W4A16G128,
             d_slot_table: self.h.d_slot_table,
@@ -651,8 +651,8 @@ impl FlashLayerBackend for ResidentFlashSinkBackend<'_> {
         self.with_ctx(|ctx, sink| {
             let a = GdnStepArgs {
                 replay_qkv: None,
-                a_dst: ctx.ws.gdn_a.addr,
-                b_dst: ctx.ws.gdn_b.addr,
+                a_dst: ctx.ws.gdn_a.addr(),
+                b_dst: ctx.ws.gdn_b.addr(),
                 conv_states: &cs,
                 rec_states: &rs,
                 positions: &ps,
@@ -909,7 +909,7 @@ fn strict_sink_rejects_unregistered_pointer_and_rotated_ws_arena() {
 
     // 1. Corrupting a direct kernel pointer outside registered ranges must be rejected.
     let saved_x_hc = h.ws.base.x_hc;
-    h.ws.base.x_hc.addr = 0xDEAD_BEEF_0000;
+    h.ws.base.x_hc = DevSlice::from_raw_test_addr(0xDEAD_BEEF_0000);
     let ptr_err = h
         .run(&cat, &mut sink, mode, false, (true, true))
         .expect_err("strict sink must reject unregistered device address");
@@ -918,7 +918,7 @@ fn strict_sink_rejects_unregistered_pointer_and_rotated_ws_arena() {
 
     // 2. Rotating ws_arena invalidates ArenaId on existing DevSlice handles before any typed GDN/QSA/MoE launch.
     let gdn_before = sink.launches_matching("gdn_").len();
-    h.ws_arena.reset();
+    h.ws_arena.reset().unwrap();
     let _ = h.ws_arena.reserve(4096).unwrap();
     let fresh_base = sink.alloc("ws_arena_rotated", 4096).unwrap();
     h.ws_arena.materialize_synthetic(fresh_base).unwrap();

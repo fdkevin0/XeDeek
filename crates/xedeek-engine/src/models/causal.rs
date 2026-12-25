@@ -406,6 +406,10 @@ pub(crate) fn dispatch_paged_gqa_128_block<S: ComputeSink + ?Sized>(
         eps: cfg.rms_norm_eps,
         is_q4: kv.is_q4(),
     };
+    let (qkv_b, q_b) = ((cfg.qkv_dim() as usize) * 2, (cfg.q_dim() as usize) * 2);
+    let qkv_base = ws.d_qkv.checked_addr(ws_arena, m * qkv_b)?;
+    let qrot_base = ws.d_q_rot.checked_addr(ws_arena, m * q_b)?;
+    let out_base = ws.d_attn_out.checked_addr(ws_arena, m * q_b)?;
     match slots {
         PagedAttnSlots::Single { slot, pos_start } => dispatch_paged_gqa_128_slot(
             catalog,
@@ -413,22 +417,18 @@ pub(crate) fn dispatch_paged_gqa_128_block<S: ComputeSink + ?Sized>(
             kv,
             &ctx,
             (slot, pos_start as i32, m_i32),
-            (ws.d_qkv.addr, ws.d_q_rot.addr, ws.d_attn_out.addr),
+            (qkv_base, qrot_base, out_base),
         )?,
         PagedAttnSlots::Multi { slots, positions } => {
-            let (qkv_dim, q_dim) = (cfg.qkv_dim() as usize, cfg.q_dim() as usize);
             for i in 0..m {
+                let (dqkv, dq) = ((i * qkv_b) as u64, (i * q_b) as u64);
                 dispatch_paged_gqa_128_slot(
                     catalog,
                     sink,
                     kv,
                     &ctx,
                     (slots[i], positions[i] as i32, 1),
-                    (
-                        ws.d_qkv.offset_bytes(i * qkv_dim * 2).addr,
-                        ws.d_q_rot.offset_bytes(i * q_dim * 2).addr,
-                        ws.d_attn_out.offset_bytes(i * q_dim * 2).addr,
-                    ),
+                    (qkv_base + dqkv, qrot_base + dq, out_base + dq),
                 )?;
             }
         }
@@ -714,8 +714,8 @@ mod tests {
         let x = DevSlice::from_alloc(&ws, x_alloc).unwrap();
         let out = DevSlice::from_alloc(&ws, out_alloc).unwrap();
         let w = DevSlice::from_alloc(&weights, w_alloc).unwrap();
-        assert_eq!(x.arena_id, Some(ws.arena_id()));
-        assert_eq!(w.arena_id, Some(weights.arena_id()));
+        assert_eq!(x.arena_id(), Some(ws.arena_id()));
+        assert_eq!(w.arena_id(), Some(weights.arena_id()));
 
         // Valid disjoint workspace + weight arena launch succeeds.
         rmsnorm_f16_typed(&cat, &mut sink, &mut ws, &weights, x, w, out, 2, 256, 1e-6).unwrap();
@@ -747,12 +747,46 @@ mod tests {
         .is_err());
 
         // Stale DevSlice after ws.reset() is rejected via rotated ArenaId.
-        ws.reset();
+        ws.reset().unwrap();
         let _ = ws.reserve(2 * 256 * 2).unwrap();
         ws.materialize_synthetic(0x3000_0000).unwrap();
         assert!(
             rmsnorm_f16_typed(&cat, &mut sink, &mut ws, &weights, x, w, out, 2, 256, 1e-6).is_err()
         );
         assert_eq!(sink.launch_count(), 1);
+    }
+
+    #[test]
+    fn dev_slice_checked_offset_and_addr_enforce_bounds_and_arena_id() {
+        let mut arena_a = DeviceArena::new();
+        let alloc_a = arena_a.reserve(512).unwrap();
+        arena_a.materialize_synthetic(0x1000_0000).unwrap();
+
+        let mut arena_b = DeviceArena::new();
+        let _ = arena_b.reserve(512).unwrap();
+        arena_b.materialize_synthetic(0x2000_0000).unwrap();
+
+        let sl = DevSlice::from_alloc(&arena_a, alloc_a).unwrap();
+        assert_eq!(sl.checked_addr(&arena_a, 512).unwrap(), sl.addr());
+        let sub = sl.checked_offset_bytes(256).unwrap();
+        assert_eq!(sub.inner_off(), 256);
+        assert_eq!(sub.checked_addr(&arena_a, 256).unwrap(), sl.addr() + 256);
+
+        // Null slice rejected by both checked_offset_bytes and checked_addr.
+        assert!(DevSlice::null().checked_offset_bytes(0).is_err());
+        assert!(DevSlice::null().checked_addr(&arena_a, 1).is_err());
+
+        // Out-of-bounds offset and length rejected.
+        assert!(sl.checked_offset_bytes(513).is_err());
+        assert!(sub.checked_addr(&arena_a, 257).is_err());
+
+        // Wrong ArenaId rejected.
+        assert!(sl.checked_addr(&arena_b, 64).is_err());
+
+        // Stale slice after reset() rejected via rotated ArenaId.
+        arena_a.reset().unwrap();
+        let _ = arena_a.reserve(512).unwrap();
+        arena_a.materialize_synthetic(0x3000_0000).unwrap();
+        assert!(sl.checked_addr(&arena_a, 64).is_err());
     }
 }

@@ -52,10 +52,10 @@ pub(super) fn map_cold_slots(
         if *slot >= 0 {
             let i = *slot as usize;
             let addrs = [
-                hot.gu_qw.addr,
-                hot.gu_sc.addr,
-                hot.dn_qw.addr,
-                hot.dn_sc.addr,
+                hot.gu_qw.addr(),
+                hot.gu_sc.addr(),
+                hot.dn_qw.addr(),
+                hot.dn_sc.addr(),
             ];
             for (k, bytes) in sizes.into_iter().enumerate() {
                 planes[k * n + i] = addrs[k] + (i * bytes) as u64;
@@ -103,7 +103,7 @@ pub(crate) fn execute_expert_swap(
             let src = HostColdLayerSource::new(cpu, model.expert_lens, gg, dg);
             (
                 hot,
-                src.swap_payload(eid, hot.gu_gs.addr != 0, hot.dn_gs.addr != 0)?,
+                src.swap_payload(eid, hot.gu_gs.addr() != 0, hot.dn_gs.addr() != 0)?,
             )
         }
         RoutedExperts::Direct { hot, cold } => (

@@ -466,11 +466,11 @@ pub(crate) struct RoutedStep<'a> {
 impl RoutedStep<'_> {
     const fn grouped_io(&self) -> GroupedMoeIo {
         GroupedMoeIo {
-            x: self.d_norm.addr,
-            mid: self.sc.d_moe_mid.addr,
-            pair_out: self.sc.d_moe_pair_out.addr,
-            y: self.d_res.addr,
-            residual_add: Some(self.d_res.addr),
+            x: self.d_norm.addr(),
+            mid: self.sc.d_moe_mid.addr(),
+            pair_out: self.sc.d_moe_pair_out.addr(),
+            y: self.d_res.addr(),
+            residual_add: Some(self.d_res.addr()),
         }
     }
 }
@@ -665,23 +665,23 @@ pub(crate) fn dispatch_resident_moe_step<S: ComputeSink + ?Sized>(
             activation: cfg.activation,
             weights: step.hot.addrs(),
             biases: bufs.biases,
-            x: step.d_norm.addr,
-            mid: step.sc.d_moe_mid.addr,
-            y: step.d_res.addr,
-            active_ids: step.sc.d_router_ids.addr,
-            active_wts: step.sc.d_router_wts.addr,
+            x: step.d_norm.addr(),
+            mid: step.sc.d_moe_mid.addr(),
+            y: step.d_res.addr(),
+            active_ids: step.sc.d_router_ids.addr(),
+            active_wts: step.sc.d_router_wts.addr(),
             num_active: cfg.top_k as i32,
             hidden: cfg.hidden as i32,
             inter: cfg.inter as i32,
-            residual_add: Some(step.d_res.addr),
+            residual_add: Some(step.d_res.addr()),
             w4_split_k: cfg.dn_split_k,
         };
         dispatch_m1_moe_pair(catalog, sink, &d, None)?;
         return Ok(true);
     }
     let routed = (
-        step.sc.d_router_ids.addr,
-        step.sc.d_router_wts.addr,
+        step.sc.d_router_ids.addr(),
+        step.sc.d_router_wts.addr(),
         step.sc.d_router_keff.opt_addr(),
     );
     let meta = if let (true, Some(dm)) = (step.m <= MAX_VERIFY_M, bufs.d_batch_meta) {
@@ -1072,28 +1072,28 @@ impl MoeExecutor {
     ) -> Result<(), EngineError> {
         let (num_e, tk, sc) = (self.cfg.num_experts, self.cfg.top_k, s.sc);
         let io = (
-            s.d_norm.addr,
-            sc.d_moe_mid.addr,
-            s.d_res.addr,
-            Some(s.d_res.addr),
+            s.d_norm.addr(),
+            sc.d_moe_mid.addr(),
+            s.d_res.addr(),
+            Some(s.d_res.addr()),
         );
         self.enqueue_std_d2h(gpu, s, true)?;
         if self.cfg.hot_cap > 0 {
             let (sr, list) = (self.slot_row_addr(s.moe_idx)?, gpu.runtime.compute()?);
             MoeKernels::new(gpu.catalog).moe_build_hot_pack_dev(
                 list,
-                sc.d_router_ids.addr,
-                sc.d_router_wts.addr,
-                Some(sc.d_router_keff.addr),
+                sc.d_router_ids.addr(),
+                sc.d_router_wts.addr(),
+                Some(sc.d_router_keff.addr()),
                 sr,
-                sc.d_hot_slots.addr,
-                sc.d_hot_wts.addr,
-                Some(sc.d_hot_cnt.addr),
+                sc.d_hot_slots.addr(),
+                sc.d_hot_wts.addr(),
+                Some(sc.d_hot_cnt.addr()),
                 tk as i32,
                 None,
                 &[],
             )?;
-            let act = (sc.d_hot_slots.addr, sc.d_hot_wts.addr, tk as i32);
+            let act = (sc.d_hot_slots.addr(), sc.d_hot_wts.addr(), tk as i32);
             self.launch_m1_hot(gpu.catalog, list, s.hot, io, act, None)?;
         }
         self.ev_route.wait_bounded_spin_us(ROUTE_SPIN_BUDGET_US)?;
@@ -1274,12 +1274,16 @@ impl MoeExecutor {
             )?;
         }
         let io = (
-            sc.d_x.addr,
-            sc.d_moe_mid.addr,
-            sc.d_out.addr,
-            has_cold.then_some(sc.d_y_cpu.addr),
+            sc.d_x.addr(),
+            sc.d_moe_mid.addr(),
+            sc.d_out.addr(),
+            has_cold.then_some(sc.d_y_cpu.addr()),
         );
-        let act = (sc.d_hot_ids.addr, sc.d_hot_wts.addr, hot_slots.len() as i32);
+        let act = (
+            sc.d_hot_ids.addr(),
+            sc.d_hot_wts.addr(),
+            hot_slots.len() as i32,
+        );
         self.launch_m1_hot(
             gpu.catalog,
             list,
@@ -1324,23 +1328,23 @@ impl MoeExecutor {
         self.upload_split_csr_meta(csr, &sc.d_grp, gpu.ws_arena, list)?;
         let g = &sc.d_grp;
         let meta = GroupedHotMeta {
-            slots: g[0].addr,
-            cnt: g[1].addr,
-            tids: g[2].addr,
-            pids: g[3].addr,
-            wts: g[4].addr,
-            hcnt: g[5].addr,
-            hpids: g[6].addr,
+            slots: g[0].addr(),
+            cnt: g[1].addr(),
+            tids: g[2].addr(),
+            pids: g[3].addr(),
+            wts: g[4].addr(),
+            hcnt: g[5].addr(),
+            hpids: g[6].addr(),
             num_groups: csr.slots.len() as i32,
             group_stride: m as i32,
             tok_pair_stride: tk as i32,
         };
         let io = GroupedMoeIo {
-            x: sc.d_x.addr,
-            mid: sc.d_moe_mid.addr,
-            pair_out: sc.d_moe_pair_out.addr,
-            y: sc.d_out.addr,
-            residual_add: has_cold.then_some(sc.d_y_cpu.addr),
+            x: sc.d_x.addr(),
+            mid: sc.d_moe_mid.addr(),
+            pair_out: sc.d_moe_pair_out.addr(),
+            y: sc.d_out.addr(),
+            residual_add: has_cold.then_some(sc.d_y_cpu.addr()),
         };
         let sig = sig_eplb.then_some(&self.ev_hot_moe);
         self.launch_grouped_hot(gpu.catalog, list, s.hot, (meta, io, m), sig)?;
@@ -1573,9 +1577,9 @@ impl MoeExecutor {
         let dm = dev_addr(self.d_dev_hot_batch_meta.as_ref(), "batch_meta")?;
         let (sr, list) = (self.slot_row_addr(s.moe_idx)?, gpu.runtime.compute()?);
         let routed = (
-            s.sc.d_router_ids.addr,
-            s.sc.d_router_wts.addr,
-            Some(s.sc.d_router_keff.addr),
+            s.sc.d_router_ids.addr(),
+            s.sc.d_router_wts.addr(),
+            Some(s.sc.d_router_keff.addr()),
         );
         let meta =
             build_batch_hot_meta_dev(gpu.catalog, list, routed, sr, dm, (s.m, self.cfg.top_k))?;

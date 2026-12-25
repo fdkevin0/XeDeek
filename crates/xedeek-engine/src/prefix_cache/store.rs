@@ -133,7 +133,7 @@ pub(crate) fn compute_state_layout(model: &LoadedModel, n_tok: usize) -> StateLa
         ple_hist_bytes,
         total_bytes: 0,
     };
-    let has_idx = model.slots[0].qsa_k_idx.iter().map(|s| s.addr != 0);
+    let has_idx = model.slots[0].qsa_k_idx.iter().map(|s| s.addr() != 0);
     layout.total_bytes = layout.offsets(has_idx).total;
     layout
 }

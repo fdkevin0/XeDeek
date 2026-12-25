@@ -793,3 +793,78 @@ fn live_a770_fused_qknorm_rope_kvwrite_all_4_variants_preserve_page_table() {
     check_fused_qknorm_rope_kvwrite_case(&mut g, true, true, false);
     g.finish();
 }
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn live_a770_async_lifetime_guard_rejects_unsynced_reset_and_free_checked() {
+    let ctx = L0Context::new().expect("L0Context::new");
+    let mut rt = L0Runtime::new(ctx.clone());
+
+    // 1. DeviceArena::reset rejects unsynced fill_zero_at without rotating arena_id, succeeds after sync.
+    let mut arena = DeviceArena::for_device(&ctx);
+    let alloc = arena.reserve(4096).unwrap();
+    arena.materialize(&ctx).unwrap();
+    let orig_id = arena.arena_id();
+    rt.compute()
+        .unwrap()
+        .fill_zero_at(arena.slab_mut(0).unwrap(), alloc.offset, 4096, None, &[])
+        .unwrap();
+    assert!(arena.has_unsynced_gpu_work());
+    assert!(arena.reset().is_err());
+    assert_eq!(arena.arena_id(), orig_id);
+    assert!(arena.is_materialized());
+    rt.compute().unwrap().synchronize().unwrap();
+    assert!(!arena.has_unsynced_gpu_work());
+    arena.reset().unwrap();
+    assert_ne!(arena.arena_id(), orig_id);
+
+    // 2. DeviceBuffer::free_checked + PinnedHostBuffer::free_checked reject while copy_h2d is in flight
+    //    and succeed after ev.wait() (without calling list.synchronize()).
+    let pool = rt.create_event_pool(2).unwrap();
+    let ev = pool.create_event().unwrap();
+    let mut dev_buf = rt.alloc_device_aligned(4096).unwrap();
+    let mut host_buf = rt.alloc_pinned_aligned(4096).unwrap();
+    host_buf.as_bytes_mut().fill(0x5A);
+    rt.copy()
+        .unwrap()
+        .copy_h2d(&mut dev_buf, &host_buf, 4096, Some(&ev), &[])
+        .unwrap();
+    assert!(dev_buf.has_unsynced_gpu_work());
+    assert!(host_buf.has_unsynced_gpu_work());
+    let (dev_buf, _) = dev_buf.free_checked().unwrap_err();
+    let (host_buf, _) = host_buf.free_checked().unwrap_err();
+    ev.wait().unwrap();
+    assert!(!dev_buf.has_unsynced_gpu_work());
+    assert!(!host_buf.has_unsynced_gpu_work());
+    dev_buf.free_checked().unwrap();
+    host_buf.free_checked().unwrap();
+
+    // 3. Cross-queue / post-submit epoch isolation: buffer allocated after an unsynced compute submit
+    //    can be checked-freed immediately even while compute still has in-flight work.
+    let mut work_buf = rt.alloc_device_aligned(4096).unwrap();
+    rt.compute()
+        .unwrap()
+        .fill_zero(&mut work_buf, None, &[])
+        .unwrap();
+    let fresh_buf = rt.alloc_device_aligned(4096).unwrap();
+    assert!(rt.compute().unwrap().has_in_flight_work());
+    assert!(!fresh_buf.has_unsynced_gpu_work());
+    fresh_buf.free_checked().unwrap();
+    rt.compute().unwrap().synchronize().unwrap();
+    work_buf.free_checked().unwrap();
+
+    // 4. Intentional unsynced drop increments unsynced_buffer_drops without touching GPU memory in flight.
+    let drop_buf = rt.alloc_device_aligned(4096).unwrap();
+    let mut other_buf = rt.alloc_device_aligned(4096).unwrap();
+    let before = rt.counters().unsynced_buffer_drops;
+    rt.compute()
+        .unwrap()
+        .fill_zero(&mut other_buf, None, &[])
+        .unwrap();
+    drop(drop_buf);
+    assert_eq!(ctx.unsynced_buffer_drops(), before + 1);
+    assert_eq!(rt.counters().unsynced_buffer_drops, before + 1);
+    rt.compute().unwrap().synchronize().unwrap();
+    other_buf.free_checked().unwrap();
+    rt.enter_idle().unwrap();
+}

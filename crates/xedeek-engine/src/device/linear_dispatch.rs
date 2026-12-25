@@ -402,7 +402,7 @@ impl LinearWeight {
         let out_buf = out.borrow_mut::<u16>(&mut scope, m_u * n_u)?;
         let res_mode = match residual {
             None => TypedResidual::None,
-            Some(r) if r.addr == out.addr => TypedResidual::InPlace,
+            Some(r) if r.addr() == out.addr() => TypedResidual::InPlace,
             Some(r) => TypedResidual::Separate(r.borrow_ref::<u16>(&mut scope, m_u * n_u)?),
         };
         self.borrow(weight_arena)?
@@ -439,7 +439,7 @@ impl LinearWeight {
             m,
             out_features: self.out_features,
             in_features: self.in_features,
-            bias: (bias.addr != 0)
+            bias: (bias.addr() != 0)
                 .then(|| bias.as_typed_ref::<u16>(weight_arena, n_u))
                 .transpose()?,
             residual: if in_place {
@@ -479,8 +479,8 @@ pub(crate) fn dispatch_gdn_qkv_z<S: ComputeSink + ?Sized>(
             sink,
             &xedeek_l0::W4a16LinearSplitArgs {
                 x: x.device_addr(),
-                qweight: qkv.w.addr,
-                scales: qkv.s.addr,
+                qweight: qkv.w.addr(),
+                scales: qkv.s.addr(),
                 y0: y_qkv.device_addr(),
                 n0: qkv.out_features,
                 y1: yz,
@@ -599,10 +599,20 @@ pub(crate) fn dispatch_qkv_nvfp4_arena<S: ComputeSink + ?Sized>(
     let Some(scratch) = (!qkv_scales_equal(qkv_gs) && m > 8)
         .then_some(planar_scratch)
         .flatten()
-        .filter(|s| s.addr != 0)
+        .filter(|s| s.addr() != 0)
     else {
         return dispatch_qkv_nvfp4(
-            catalog, sink, x, qkv_w, qkv_s, qkv_gs, d_qkv.addr, m, q_dim, kv_dim, hidden,
+            catalog,
+            sink,
+            x,
+            qkv_w,
+            qkv_s,
+            qkv_gs,
+            d_qkv.addr(),
+            m,
+            q_dim,
+            kv_dim,
+            hidden,
         );
     };
     let (m_u, q_u, kv_u) = (m as usize, q_dim as usize, kv_dim as usize);
@@ -639,7 +649,7 @@ pub(crate) fn dispatch_qkv_nvfp4_arena<S: ComputeSink + ?Sized>(
             qkv_w + qw_o,
             qkv_s + sc_o,
             gs,
-            plane.addr,
+            plane.addr(),
             m,
             n,
             hidden,
@@ -652,16 +662,7 @@ pub(crate) fn dispatch_qkv_nvfp4_arena<S: ComputeSink + ?Sized>(
         let dst_row = d_qkv.offset_bytes(t * qkv_row_b);
         for (plane, _, _, _, _, row_b, dst_off) in planes {
             let (dst, src) = (dst_row.offset_bytes(dst_off), plane.offset_bytes(t * row_b));
-            sink.copy_d2d_arena(
-                arena,
-                dst.alloc,
-                dst.inner_off,
-                src.alloc,
-                src.inner_off,
-                row_b,
-                None,
-                &[],
-            )?;
+            src.copy_d2d_same_arena(arena, dst, sink, row_b, None, &[])?;
         }
     }
     Ok(())
@@ -895,8 +896,8 @@ mod tests {
         let lw = LinearWeight::default();
         assert_eq!(lw.quant, WeightQuant::W4A16G128);
         assert_eq!(lw.global_scale.to_bits(), 1.0f32.to_bits());
-        assert_eq!(lw.w.addr, 0);
-        assert_eq!(lw.s.addr, 0);
+        assert_eq!(lw.w.addr(), 0);
+        assert_eq!(lw.s.addr(), 0);
         assert_eq!(lw.out_features, 0);
         assert_eq!(lw.in_features, 0);
     }

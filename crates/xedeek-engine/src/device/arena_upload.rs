@@ -981,12 +981,10 @@ pub(crate) mod test_support {
                     self.slab_limit
                 ))));
             }
-            Ok(DevSlice {
-                addr: base + (slot.offset() as u64),
-                alloc: slot.alloc(),
-                inner_off: 0,
-                arena_id: None,
-            })
+            Ok(DevSlice::from_synthetic_test(
+                base + (slot.offset() as u64),
+                slot.alloc(),
+            ))
         }
     }
 
@@ -1104,11 +1102,11 @@ mod tests {
 
         let resolver = SyntheticResolver::for_planner(&planner, DEFAULT_MAX_SLAB_BYTES);
         let slices = SampleSlices::resolve(plan, &resolver).unwrap();
-        assert_eq!(slices.d_first.addr, 0x1_0000_0000);
-        assert_eq!(slices.d_optional.addr, 0);
-        assert_eq!(slices.d_optional.alloc, ZERO_ALLOC);
-        assert_eq!(slices.d_aligned.addr, 0x1_0000_0000 + 4096);
-        assert_eq!(slices.d_tail.addr, 0x1_0000_0000 + 4096 + 512);
+        assert_eq!(slices.d_first.addr(), 0x1_0000_0000);
+        assert_eq!(slices.d_optional.addr(), 0);
+        assert_eq!(slices.d_optional.alloc(), ZERO_ALLOC);
+        assert_eq!(slices.d_aligned.addr(), 0x1_0000_0000 + 4096);
+        assert_eq!(slices.d_tail.addr(), 0x1_0000_0000 + 4096 + 512);
     }
 
     #[test]
@@ -1159,12 +1157,12 @@ mod tests {
 
         let resolver = SyntheticResolver::for_planner(&planner, DEFAULT_MAX_SLAB_BYTES);
         let resolved = LegacyParitySlices::resolve(plan, &resolver).unwrap();
-        assert_ne!(resolved.a.addr, 0);
-        assert_eq!(resolved.b.addr, 0);
-        assert_eq!(resolved.b.alloc, ZERO_ALLOC);
-        assert!(resolved.c.addr > resolved.a.addr);
-        assert!(resolved.d.addr > resolved.c.addr);
-        assert!(resolved.e.addr > resolved.d.addr);
+        assert_ne!(resolved.a.addr(), 0);
+        assert_eq!(resolved.b.addr(), 0);
+        assert_eq!(resolved.b.alloc(), ZERO_ALLOC);
+        assert!(resolved.c.addr() > resolved.a.addr());
+        assert!(resolved.d.addr() > resolved.c.addr());
+        assert!(resolved.e.addr() > resolved.d.addr());
     }
 
     #[test]
@@ -1206,13 +1204,13 @@ mod tests {
 
         let resolver = SyntheticResolver::for_planner(&planner, 4096);
         let fixed = SampleSlices::resolve(fixed_plan, &resolver).unwrap();
-        assert_ne!(fixed.d_first.addr, fixed.d_aligned.addr);
-        assert_eq!(fixed.d_optional.addr, 0);
+        assert_ne!(fixed.d_first.addr(), fixed.d_aligned.addr());
+        assert_eq!(fixed.d_optional.addr(), 0);
         for lp in layer_plans {
             let pair = LayerPairSlices::resolve(lp, &resolver).unwrap();
-            assert_ne!(pair.k_buf.addr, 0);
-            assert_ne!(pair.v_buf.addr, 0);
-            assert_ne!(pair.k_buf.addr, pair.v_buf.addr);
+            assert_ne!(pair.k_buf.addr(), 0);
+            assert_ne!(pair.v_buf.addr(), 0);
+            assert_ne!(pair.k_buf.addr(), pair.v_buf.addr());
         }
     }
 
@@ -1237,7 +1235,7 @@ mod tests {
                 .arena()
                 .resolve_slot(SliceSlot::null())
                 .unwrap()
-                .addr,
+                .addr(),
             0
         );
     }

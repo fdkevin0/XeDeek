@@ -330,8 +330,8 @@ impl InklingRunner {
         LoopKernels::new(&self.catalog).inkling_depth_norm(
             list,
             &InklingDepthNormParams {
-                x: self.ws.d_residual.addr,
-                out0: self.ws.d_prior_last.addr,
+                x: self.ws.d_residual.addr(),
+                out0: self.ws.d_prior_last.addr(),
                 n_out: 1,
                 hidden: hidden as i32,
                 eps: self.cfg.rms_norm_eps,
@@ -367,7 +367,7 @@ impl InklingRunner {
             self.ws
                 .d_block_states
                 .offset_bytes(block_count * m_hidden_bytes)
-                .addr
+                .addr()
         });
         let stream = pre_attn_stream_cfg(
             lw,
@@ -382,10 +382,10 @@ impl InklingRunner {
         LoopKernels::new(&self.catalog).inkling_depth_norm(
             list,
             &InklingDepthNormParams {
-                x: self.ws.d_residual.addr,
-                blocks: self.ws.d_block_states.addr,
+                x: self.ws.d_residual.addr(),
+                blocks: self.ws.d_block_states.addr(),
                 n_blocks: block_count as i32,
-                queries: if phys_l > 0 { lw.attnres_q.addr } else { 0 },
+                queries: if phys_l > 0 { lw.attnres_q.addr() } else { 0 },
                 norm0: stream.norm0.unwrap_or(0),
                 norm1: stream.norm1.unwrap_or(0),
                 norm2: stream.norm2.unwrap_or(0),
@@ -411,15 +411,15 @@ impl InklingRunner {
         let loc = phys_l - (self.cfg.loop_start_layer as usize);
         let (x0, x1, x2) = if is_global {
             (
-                self.ws.d_attn_in_0.addr,
-                self.ws.d_attn_in_1.addr,
-                self.ws.d_attn_in_2.addr,
+                self.ws.d_attn_in_0.addr(),
+                self.ws.d_attn_in_1.addr(),
+                self.ws.d_attn_in_2.addr(),
             )
         } else {
             (
-                self.ws.d_conv_out.addr,
-                self.ws.d_conv_out.addr,
-                self.ws.d_conv_out.addr,
+                self.ws.d_conv_out.addr(),
+                self.ws.d_conv_out.addr(),
+                self.ws.d_conv_out.addr(),
             )
         };
         let list = self.runtime.compute()?;
@@ -429,37 +429,40 @@ impl InklingRunner {
                 x0,
                 x1,
                 x2,
-                saved: self.ws.d_saved.addr,
-                prior_last: self.ws.d_prior_last.addr,
-                cp_q0: self.d_cross_pass_q.offset_bytes(2 * loc * hidden * 4).addr,
+                saved: self.ws.d_saved.addr(),
+                prior_last: self.ws.d_prior_last.addr(),
+                cp_q0: self
+                    .d_cross_pass_q
+                    .offset_bytes(2 * loc * hidden * 4)
+                    .addr(),
                 cp_q1: self
                     .d_cross_pass_kv_q
                     .offset_bytes(2 * loc * hidden * 4)
-                    .addr,
+                    .addr(),
                 cp_q2: self
                     .d_cross_pass_kv_q
                     .offset_bytes((2 * loc + 1) * hidden * 4)
-                    .addr,
-                w_down: lw.ctrl_w_down.addr,
-                w_up_forget: lw.ctrl_w_up_forget.addr,
-                w_up_gain: lw.ctrl_w_up_gain.addr,
-                norm0: lw.attn_norm.addr,
+                    .addr(),
+                w_down: lw.ctrl_w_down.addr(),
+                w_up_forget: lw.ctrl_w_up_forget.addr(),
+                w_up_gain: lw.ctrl_w_up_gain.addr(),
+                norm0: lw.attn_norm.addr(),
                 norm1: if is_global {
-                    lw.k_in_norm.addr
+                    lw.k_in_norm.addr()
                 } else {
-                    lw.attn_norm.addr
+                    lw.attn_norm.addr()
                 },
                 norm2: if is_global {
-                    lw.v_in_norm.addr
+                    lw.v_in_norm.addr()
                 } else {
-                    lw.attn_norm.addr
+                    lw.attn_norm.addr()
                 },
-                out0: self.ws.d_attn_in_0.addr,
-                out1: self.ws.d_attn_in_1.addr,
-                out2: self.ws.d_attn_in_2.addr,
-                msg_scratch: self.ws.d_ctrl_msg.addr,
-                cat_scratch: self.ws.d_ctrl_cat.addr,
-                d_scratch: self.ws.d_ctrl_d.addr,
+                out0: self.ws.d_attn_in_0.addr(),
+                out1: self.ws.d_attn_in_1.addr(),
+                out2: self.ws.d_attn_in_2.addr(),
+                msg_scratch: self.ws.d_ctrl_msg.addr(),
+                cat_scratch: self.ws.d_ctrl_cat.addr(),
+                d_scratch: self.ws.d_ctrl_d.addr(),
                 n_streams: 3,
                 hidden: hidden as i32,
                 eps: self.cfg.rms_norm_eps,
@@ -500,18 +503,18 @@ impl InklingRunner {
             LoopKernels::new(&self.catalog).inkling_qrgs_kv_w4a16(
                 list,
                 &InklingQrgsKvW4a16Params {
-                    in_q: in_q.addr,
-                    in_k: in_k.addr,
-                    in_v: in_v.addr,
-                    qrgs_w: lw.qkv.w.addr,
-                    qrgs_s: lw.qkv.s.addr,
-                    wk_w: lw.wk.w.addr,
-                    wk_s: lw.wk.s.addr,
-                    wv_w: lw.wv.w.addr,
-                    wv_s: lw.wv.s.addr,
-                    qrgs_out: self.ws.d_qrgs.addr,
-                    k_out: self.ws.d_k_proj.addr,
-                    v_out: self.ws.d_v_proj.addr,
+                    in_q: in_q.addr(),
+                    in_k: in_k.addr(),
+                    in_v: in_v.addr(),
+                    qrgs_w: lw.qkv.w.addr(),
+                    qrgs_s: lw.qkv.s.addr(),
+                    wk_w: lw.wk.w.addr(),
+                    wk_s: lw.wk.s.addr(),
+                    wv_w: lw.wv.w.addr(),
+                    wv_s: lw.wv.s.addr(),
+                    qrgs_out: self.ws.d_qrgs.addr(),
+                    k_out: self.ws.d_k_proj.addr(),
+                    v_out: self.ws.d_v_proj.addr(),
                     ..Default::default()
                 },
                 qrgs_rows,
@@ -561,14 +564,14 @@ impl InklingRunner {
         let lw = &self.layers[v.phys_layer];
         let qrgs_rows = lw.qkv.out_features as usize;
         let d_rel = if lw.d_rel_proj > 0 { lw.d_rel_proj } else { 16 };
-        let in_q = self.ws.d_attn_in_0.addr;
+        let in_q = self.ws.d_attn_in_0.addr();
         let in_k = if distinct_inputs {
-            self.ws.d_attn_in_1.addr
+            self.ws.d_attn_in_1.addr()
         } else {
             in_q
         };
         let in_v = if distinct_inputs {
-            self.ws.d_attn_in_2.addr
+            self.ws.d_attn_in_2.addr()
         } else {
             in_q
         };
@@ -579,9 +582,9 @@ impl InklingRunner {
             loop_k.inkling_attn_prep_store_q8(
                 list,
                 &InklingAttnPrepStoreQ8Params {
-                    qrgs: self.ws.d_qrgs.offset_bytes(i * qrgs_rows * 2).addr,
-                    k_proj: self.ws.d_k_proj.offset_bytes(i * kv_dim * 2).addr,
-                    v_proj: self.ws.d_v_proj.offset_bytes(i * kv_dim * 2).addr,
+                    qrgs: self.ws.d_qrgs.offset_bytes(i * qrgs_rows * 2).addr(),
+                    k_proj: self.ws.d_k_proj.offset_bytes(i * kv_dim * 2).addr(),
+                    v_proj: self.ws.d_v_proj.offset_bytes(i * kv_dim * 2).addr(),
                     in_k: if is_global {
                         in_k + (i * hidden * 2) as u64
                     } else {
@@ -592,18 +595,18 @@ impl InklingRunner {
                     } else {
                         0
                     },
-                    k_sconv_w: lw.k_sconv_w.addr,
-                    v_sconv_w: lw.v_sconv_w.addr,
-                    k_sconv_proj: if is_global { lw.k_sconv_proj.addr } else { 0 },
-                    v_sconv_proj: if is_global { lw.v_sconv_proj.addr } else { 0 },
-                    k_ring: k_sconv_ring.addr,
-                    v_ring: v_sconv_ring.addr,
-                    q_clip_scale: lw.q_clip_scale.addr,
-                    rel_clip_scale: lw.rel_clip_scale.addr,
-                    k_cache: k_cache.addr,
-                    k_scales: k_scales.addr,
-                    v_cache: v_cache.addr,
-                    v_scales: v_scales.addr,
+                    k_sconv_w: lw.k_sconv_w.addr(),
+                    v_sconv_w: lw.v_sconv_w.addr(),
+                    k_sconv_proj: if is_global { lw.k_sconv_proj.addr() } else { 0 },
+                    v_sconv_proj: if is_global { lw.v_sconv_proj.addr() } else { 0 },
+                    k_ring: k_sconv_ring.addr(),
+                    v_ring: v_sconv_ring.addr(),
+                    q_clip_scale: lw.q_clip_scale.addr(),
+                    rel_clip_scale: lw.rel_clip_scale.addr(),
+                    k_cache: k_cache.addr(),
+                    k_scales: k_scales.addr(),
+                    v_cache: v_cache.addr(),
+                    v_scales: v_scales.addr(),
                     num_heads: self.cfg.num_attention_heads as i32,
                     num_kv_heads: self.cfg.num_key_value_heads as i32,
                     head_dim: self.cfg.head_dim as i32,
@@ -634,7 +637,7 @@ impl InklingRunner {
         let qrgs_rows = lw.qkv.out_features;
         let d_rel = if lw.d_rel_proj > 0 { lw.d_rel_proj } else { 16 };
         let r_dim = n_heads * d_rel;
-        let qrgs_a = self.ws.d_qrgs.addr;
+        let qrgs_a = self.ws.d_qrgs.addr();
         let (r_in, gate_in, sinks) = (
             qrgs_a + (q_dim * 2) as u64,
             qrgs_a + ((q_dim + r_dim) * 2) as u64,
@@ -651,13 +654,13 @@ impl InklingRunner {
                     q_in: qrgs_a,
                     r_in,
                     gate_in,
-                    k_cache: v.k_cache.addr,
-                    v_cache: v.v_cache.addr,
-                    k_scales: v.k_scales.addr,
-                    v_scales: v.v_scales.addr,
+                    k_cache: v.k_cache.addr(),
+                    v_cache: v.v_cache.addr(),
+                    k_scales: v.k_scales.addr(),
+                    v_scales: v.v_scales.addr(),
                     rel_logits_proj: rel_proj,
                     sinks,
-                    out: self.ws.d_attn_out.addr,
+                    out: self.ws.d_attn_out.addr(),
                     pos_imm: step.pos_start as i32,
                     swa_window: eff_swa,
                     d_rel,
@@ -678,13 +681,13 @@ impl InklingRunner {
                     q_in: qrgs_a,
                     r_in,
                     gate_in,
-                    k_cache: v.k_cache.addr,
-                    v_cache: v.v_cache.addr,
-                    k_scales: v.k_scales.addr,
-                    v_scales: v.v_scales.addr,
+                    k_cache: v.k_cache.addr(),
+                    v_cache: v.v_cache.addr(),
+                    k_scales: v.k_scales.addr(),
+                    v_scales: v.v_scales.addr(),
                     rel_logits_proj: rel_proj,
                     sinks,
-                    out: self.ws.d_attn_out.addr,
+                    out: self.ws.d_attn_out.addr(),
                     num_heads: n_heads,
                     pos_start: step.pos_start as i32,
                     swa_window: eff_swa,
@@ -718,20 +721,20 @@ impl InklingRunner {
         let v = &self.visits[step.visit_idx];
         let sconv_ring = v.sconv_ring;
         let lw = &self.layers[v.phys_layer];
-        let res_addr = (!is_boundary).then_some(self.ws.d_residual.addr);
+        let res_addr = (!is_boundary).then_some(self.ws.d_residual.addr());
         let list = self.runtime.compute()?;
 
         if step.m == 1 && lw.o_proj.quant == WeightQuant::W4A16G128 {
             LoopKernels::new(&self.catalog).inkling_o_proj_sconv_res(
                 list,
                 &InklingOProjSconvResParams {
-                    x: self.ws.d_attn_out.addr,
-                    o_w: lw.o_proj.w.addr,
-                    o_s: lw.o_proj.s.addr,
-                    w_static: lw.sconv_w_static.addr,
-                    ring: sconv_ring.addr,
+                    x: self.ws.d_attn_out.addr(),
+                    o_w: lw.o_proj.w.addr(),
+                    o_s: lw.o_proj.s.addr(),
+                    w_static: lw.sconv_w_static.addr(),
+                    ring: sconv_ring.addr(),
                     res_in: res_addr.unwrap_or(0),
-                    out: self.ws.d_res_post_attn.addr,
+                    out: self.ws.d_res_post_attn.addr(),
                     hidden: h_i32,
                     q_dim,
                     pos_imm: step.pos_start as i32,
@@ -750,11 +753,11 @@ impl InklingRunner {
             LoopKernels::new(&self.catalog).inkling_sconv_res_batched(
                 list,
                 &InklingSconvResBatchedArgs {
-                    cur_in: self.ws.d_conv_out.addr,
-                    w_static: lw.sconv_w_static.addr,
-                    ring: sconv_ring.addr,
+                    cur_in: self.ws.d_conv_out.addr(),
+                    w_static: lw.sconv_w_static.addr(),
+                    ring: sconv_ring.addr(),
                     res_in: res_addr,
-                    out: self.ws.d_res_post_attn.addr,
+                    out: self.ws.d_res_post_attn.addr(),
                     hidden: h_i32,
                     batch_m: m_i32,
                     pos_imm: step.pos_start as i32,
@@ -786,14 +789,14 @@ impl InklingRunner {
             LoopKernels::new(&self.catalog).inkling_moe_router_topk(
                 list,
                 &InklingMoeRouterTopkParams {
-                    x: self.ws.d_norm.addr,
-                    router_weight: lw.router_w.addr,
+                    x: self.ws.d_norm.addr(),
+                    router_weight: lw.router_w.addr(),
                     router_bias: lw.router_bias.opt_addr().unwrap_or(0),
-                    logits_scratch: self.ws.d_router_logits.addr,
-                    out_expert_ids: self.ws.d_expert_ids.addr,
-                    out_expert_weights: self.ws.d_expert_weights.addr,
+                    logits_scratch: self.ws.d_router_logits.addr(),
+                    out_expert_ids: self.ws.d_expert_ids.addr(),
+                    out_expert_weights: self.ws.d_expert_weights.addr(),
                     k_eff_accum: if track_keff {
-                        self.ws.d_moe_k_eff_accum.addr
+                        self.ws.d_moe_k_eff_accum.addr()
                     } else {
                         0
                     },
@@ -837,15 +840,15 @@ impl InklingRunner {
         loop_k.inkling_depth_norm(
             list,
             &InklingDepthNormParams {
-                x: self.ws.d_res_post_attn.addr,
-                blocks: self.ws.d_block_states.addr,
+                x: self.ws.d_res_post_attn.addr(),
+                blocks: self.ws.d_block_states.addr(),
                 n_blocks: block_count as i32,
                 queries: lw.mlp_query.opt_addr().unwrap_or(0),
-                norm0: if use_prior { 0 } else { lw.mlp_norm.addr },
+                norm0: if use_prior { 0 } else { lw.mlp_norm.addr() },
                 out0: if use_prior {
-                    self.ws.d_conv_out.addr
+                    self.ws.d_conv_out.addr()
                 } else {
-                    self.ws.d_norm.addr
+                    self.ws.d_norm.addr()
                 },
                 n_out: 1,
                 hidden: h_i32,
@@ -859,24 +862,27 @@ impl InklingRunner {
             loop_k.inkling_controller_v2(
                 list,
                 &InklingControllerV2Params {
-                    x0: self.ws.d_conv_out.addr,
-                    saved: self.ws.d_saved.addr,
-                    prior_last: self.ws.d_prior_last.addr,
+                    x0: self.ws.d_conv_out.addr(),
+                    saved: self.ws.d_saved.addr(),
+                    prior_last: self.ws.d_prior_last.addr(),
                     cp_q0: self
                         .d_cross_pass_q
                         .offset_bytes((2 * loc + 1) * hidden * 4)
-                        .addr,
+                        .addr(),
                     w_down: lw
                         .ctrl_w_down
                         .offset_bytes(3 * rank * (2 * hidden) * 2)
-                        .addr,
-                    w_up_forget: lw.ctrl_w_up_forget.offset_bytes(3 * rank * hidden * 2).addr,
-                    w_up_gain: lw.ctrl_w_up_gain.offset_bytes(3 * rank * hidden * 2).addr,
-                    norm0: lw.mlp_norm.addr,
-                    out0: self.ws.d_norm.addr,
-                    msg_scratch: self.ws.d_ctrl_msg.addr,
-                    cat_scratch: self.ws.d_ctrl_cat.addr,
-                    d_scratch: self.ws.d_ctrl_d.addr,
+                        .addr(),
+                    w_up_forget: lw
+                        .ctrl_w_up_forget
+                        .offset_bytes(3 * rank * hidden * 2)
+                        .addr(),
+                    w_up_gain: lw.ctrl_w_up_gain.offset_bytes(3 * rank * hidden * 2).addr(),
+                    norm0: lw.mlp_norm.addr(),
+                    out0: self.ws.d_norm.addr(),
+                    msg_scratch: self.ws.d_ctrl_msg.addr(),
+                    cat_scratch: self.ws.d_ctrl_cat.addr(),
+                    d_scratch: self.ws.d_ctrl_d.addr(),
                     n_streams: 1,
                     hidden: h_i32,
                     eps,
@@ -895,12 +901,12 @@ impl InklingRunner {
         let lw = &self.layers[self.visits[step.visit_idx].phys_layer];
         let list = self.runtime.compute()?;
         let params = MoeM1GateUpParams {
-            x: self.ws.d_norm.addr,
-            experts_qw: lw.experts_gate_up_w.addr,
-            experts_sc: lw.experts_gate_up_s.addr,
-            experts_global_scales: lw.experts_gu_gs.addr,
-            active_expert_ids: self.ws.d_expert_ids.addr,
-            out_mid: self.ws.d_moe_mid.addr,
+            x: self.ws.d_norm.addr(),
+            experts_qw: lw.experts_gate_up_w.addr(),
+            experts_sc: lw.experts_gate_up_s.addr(),
+            experts_global_scales: lw.experts_gu_gs.addr(),
+            active_expert_ids: self.ws.d_expert_ids.addr(),
+            out_mid: self.ws.d_moe_mid.addr(),
             inter: moe_inter,
             act_p0: self.cfg.swiglu_gate_cap,
             act_p1: self.cfg.swiglu_up_cap,
@@ -931,16 +937,16 @@ impl InklingRunner {
         let lw = &self.layers[v.phys_layer];
         let list = self.runtime.compute()?;
         let params = MoeDownSconvResParams {
-            x_mid: self.ws.d_moe_mid.addr,
-            experts_qw: lw.experts_down_w.addr,
-            experts_sc: lw.experts_down_s.addr,
-            experts_global_scales: lw.experts_dn_gs.addr,
-            active_expert_ids: self.ws.d_expert_ids.addr,
-            active_expert_weights: self.ws.d_expert_weights.addr,
-            w_static: lw.mlp_sconv_w.addr,
-            ring: mlp_sconv_ring.addr,
-            res_in: self.ws.d_res_post_attn.addr,
-            out: self.ws.d_residual.addr,
+            x_mid: self.ws.d_moe_mid.addr(),
+            experts_qw: lw.experts_down_w.addr(),
+            experts_sc: lw.experts_down_s.addr(),
+            experts_global_scales: lw.experts_dn_gs.addr(),
+            active_expert_ids: self.ws.d_expert_ids.addr(),
+            active_expert_weights: self.ws.d_expert_weights.addr(),
+            w_static: lw.mlp_sconv_w.addr(),
+            ring: mlp_sconv_ring.addr(),
+            res_in: self.ws.d_res_post_attn.addr(),
+            out: self.ws.d_residual.addr(),
             num_active: top_k,
             hidden: h_i32,
             inter: moe_inter,
@@ -971,12 +977,12 @@ impl InklingRunner {
                 &self.catalog,
                 list,
                 (
-                    self.ws.d_expert_ids.addr,
-                    self.ws.d_expert_weights.addr,
+                    self.ws.d_expert_ids.addr(),
+                    self.ws.d_expert_weights.addr(),
                     None,
                 ),
-                self.ws.d_slot_table_id.addr,
-                self.ws.d_dev_hot_batch_meta.addr,
+                self.ws.d_slot_table_id.addr(),
+                self.ws.d_dev_hot_batch_meta.addr(),
                 (m, top_k),
             );
         }
@@ -987,13 +993,13 @@ impl InklingRunner {
             &self.catalog,
             list,
             (
-                self.ws.d_expert_ids.addr,
-                self.ws.d_expert_weights.addr,
+                self.ws.d_expert_ids.addr(),
+                self.ws.d_expert_weights.addr(),
                 None,
             ),
-            self.ws.d_slot_table_id.addr,
+            self.ws.d_slot_table_id.addr(),
             MoeMetaTarget::Flat {
-                base: self.ws.d_prefill_moe_meta.addr,
+                base: self.ws.d_prefill_moe_meta.addr(),
                 max_groups: INKLING_MAX_MOE_GROUPS,
                 max_m: INKLING_BATCH_M,
             },
@@ -1023,19 +1029,19 @@ impl InklingRunner {
                     up_cap: self.cfg.swiglu_up_cap,
                 },
                 weights: HotExpertAddrs {
-                    gu_qw: lw.experts_gate_up_w.addr,
-                    gu_sc: lw.experts_gate_up_s.addr,
-                    gu_gs: lw.experts_gu_gs.addr,
-                    dn_qw: lw.experts_down_w.addr,
-                    dn_sc: lw.experts_down_s.addr,
-                    dn_gs: lw.experts_dn_gs.addr,
+                    gu_qw: lw.experts_gate_up_w.addr(),
+                    gu_sc: lw.experts_gate_up_s.addr(),
+                    gu_gs: lw.experts_gu_gs.addr(),
+                    dn_qw: lw.experts_down_w.addr(),
+                    dn_sc: lw.experts_down_s.addr(),
+                    dn_gs: lw.experts_dn_gs.addr(),
                 },
                 meta,
                 io: GroupedMoeIo {
-                    x: self.ws.d_norm.addr,
-                    mid: self.ws.d_moe_mid.addr,
-                    pair_out: self.ws.d_moe_pair_out.addr,
-                    y: self.ws.d_conv_out.addr,
+                    x: self.ws.d_norm.addr(),
+                    mid: self.ws.d_moe_mid.addr(),
+                    pair_out: self.ws.d_moe_pair_out.addr(),
+                    y: self.ws.d_conv_out.addr(),
                     ..Default::default()
                 },
                 m: m_i32,
@@ -1048,11 +1054,11 @@ impl InklingRunner {
         LoopKernels::new(&self.catalog).inkling_sconv_res_batched(
             list,
             &InklingSconvResBatchedArgs {
-                cur_in: self.ws.d_conv_out.addr,
-                w_static: lw.mlp_sconv_w.addr,
-                ring: mlp_sconv_ring.addr,
-                res_in: Some(self.ws.d_res_post_attn.addr),
-                out: self.ws.d_residual.addr,
+                cur_in: self.ws.d_conv_out.addr(),
+                w_static: lw.mlp_sconv_w.addr(),
+                ring: mlp_sconv_ring.addr(),
+                res_in: Some(self.ws.d_res_post_attn.addr()),
+                out: self.ws.d_residual.addr(),
                 hidden: h_i32,
                 batch_m: m_i32,
                 pos_imm: step.pos_start as i32,
@@ -1076,12 +1082,12 @@ impl InklingRunner {
         LoopKernels::new(&self.catalog).inkling_depth_norm(
             list,
             &InklingDepthNormParams {
-                x: self.ws.d_residual.addr,
-                blocks: self.ws.d_block_states.addr,
+                x: self.ws.d_residual.addr(),
+                blocks: self.ws.d_block_states.addr(),
                 n_blocks: block_count as i32,
-                queries: self.d_output_query.addr,
-                norm0: self.d_final_norm.addr,
-                out0: self.ws.d_norm.addr,
+                queries: self.d_output_query.addr(),
+                norm0: self.d_final_norm.addr(),
+                out0: self.ws.d_norm.addr(),
                 n_out: 1,
                 hidden: h_i32,
                 eps: self.cfg.rms_norm_eps,
@@ -1101,12 +1107,12 @@ impl InklingRunner {
         LoopKernels::new(&self.catalog).inkling_f16_softcap_argmax(
             list,
             &InklingF16SoftcapArgmaxArgs {
-                logits_f16: self.ws.d_logits_f16.addr,
-                logits_f32_out: write_logits_f32.then_some(self.ws.d_logits.addr),
-                out_token: self.ws.d_out_tokens.addr,
+                logits_f16: self.ws.d_logits_f16.addr(),
+                logits_f32_out: write_logits_f32.then_some(self.ws.d_logits.addr()),
+                out_token: self.ws.d_out_tokens.addr(),
                 draft_vocab_map: None,
-                argmax_vals: self.ws.d_argmax_vals.addr,
-                argmax_idxs: self.ws.d_argmax_idxs.addr,
+                argmax_vals: self.ws.d_argmax_vals.addr(),
+                argmax_idxs: self.ws.d_argmax_idxs.addr(),
                 active_vocab,
                 argmax_vocab,
                 softcap: self.cfg.final_logit_softcap,
@@ -1166,17 +1172,8 @@ fn copy_ws_d2d(
     src: DevSlice,
     bytes: usize,
 ) -> Result<(), EngineError> {
-    list.copy_d2d_arena(
-        arena,
-        dst.alloc,
-        dst.inner_off,
-        src.alloc,
-        src.inner_off,
-        bytes,
-        None,
-        &[],
-    )
-    .map_err(EngineError::from)
+    src.copy_d2d_same_arena(arena, dst, list, bytes, None, &[])
+        .map_err(EngineError::from)
 }
 
 #[derive(Clone, Copy)]
@@ -1201,7 +1198,7 @@ fn pre_attn_stream_cfg(
 ) -> PreAttnStreamCfg {
     let apply_norm = !use_prior;
     PreAttnStreamCfg {
-        norm0: apply_norm.then_some(lw.attn_norm.addr),
+        norm0: apply_norm.then_some(lw.attn_norm.addr()),
         norm1: (apply_norm && is_global)
             .then(|| lw.k_in_norm.opt_addr())
             .flatten(),
@@ -1209,12 +1206,12 @@ fn pre_attn_stream_cfg(
             .then(|| lw.v_in_norm.opt_addr())
             .flatten(),
         out0: Some(if !is_global && use_prior {
-            conv_out.addr
+            conv_out.addr()
         } else {
-            in0.addr
+            in0.addr()
         }),
-        out1: is_global.then_some(in1.addr),
-        out2: is_global.then_some(in2.addr),
+        out1: is_global.then_some(in1.addr()),
+        out2: is_global.then_some(in2.addr()),
         n_out: if is_global { 3 } else { 1 },
     }
 }

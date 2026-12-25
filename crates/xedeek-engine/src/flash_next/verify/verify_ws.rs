@@ -153,7 +153,7 @@ impl VerifyWorkspace {
                     .layers
                     .iter()
                     .filter_map(LayerDeviceWeights::gdn)
-                    .flat_map(|g| [g.conv_w.addr, g.a_log.addr, g.dt_bias.addr])
+                    .flat_map(|g| [g.conv_w.addr(), g.a_log.addr(), g.dt_bias.addr()])
                     .flat_map(u64::to_le_bytes)
                     .collect();
                 Ok(GdnReplayBuffers {
@@ -222,7 +222,7 @@ impl VerifyWorkspace {
             &GdnRestoreReplay36lParams {
                 conv_snap: gdn.conv_snap.device_addr(),
                 rec_snap: rec_src,
-                conv_base: model.slots[0].gdn_conv_all.addr,
+                conv_base: model.slots[0].gdn_conv_all.addr(),
                 rec_base: rec_dst,
                 replay_qkv: gdn.replay_qkv.device_addr(),
                 replay_a: gdn.replay_a.device_addr(),
@@ -320,7 +320,7 @@ impl VerifyWorkspace {
         m: usize,
     ) -> Result<(Option<xedeek_l0::DevBufMut<'_, u16>>, u64, u64), EngineError> {
         let Some(row) = replay_row else {
-            return Ok((None, model.ws.gdn_a.addr, model.ws.gdn_b.addr));
+            return Ok((None, model.ws.gdn_a.addr(), model.ws.gdn_b.addr()));
         };
         let (gdn_qkv, gdn_vh) = (
             model.config.gdn_qkv_dim() as usize,
@@ -488,20 +488,16 @@ impl VerifyWorkspace {
             .ok_or_else(|| EngineError::Runtime("GDN replay buffers unallocated".into()))?;
         let copy = model.runtime.copy()?;
         g.ev_gdn_snap_stages[0].reset()?;
-        copy.copy_d2d_at(
+        gc.copy_d2d_to_buf(
+            &model.state_arena,
+            copy,
             &mut gdn.conv_snap,
             0,
-            model.state_arena.slab(gc.alloc.slab_idx)?,
-            gc.alloc.offset + gc.inner_off,
             num_gdn * conv_lb,
             (!full_rec).then_some(&g.ev_gdn_snap_stages[0]),
             &[&g.ev_gdn_src_ready],
         )?;
         if full_rec {
-            let (rec_slab, rec_off) = (
-                model.state_arena.slab(gr.alloc.slab_idx)?,
-                gr.alloc.offset + gr.inner_off,
-            );
             let rec_snap = model
                 .gdn_rec_alt
                 .as_mut()
@@ -511,11 +507,11 @@ impl VerifyWorkspace {
                     if s > 0 {
                         g.ev_gdn_snap_stages[s].reset()?;
                     }
-                    copy.copy_d2d_at(
+                    gr.offset_bytes(start_l * rec_lb).copy_d2d_to_buf(
+                        &model.state_arena,
+                        copy,
                         rec_snap,
                         start_l * rec_lb,
-                        rec_slab,
-                        rec_off + start_l * rec_lb,
                         (end_l - start_l) * rec_lb,
                         Some(&g.ev_gdn_snap_stages[s]),
                         &[],
@@ -556,7 +552,7 @@ impl VerifyWorkspace {
         );
         for qsa in model.layers.iter().filter_map(LayerDeviceWeights::qsa) {
             let k_idx = model.slots[0].qsa_k_idx[qsa.qsa_idx];
-            if k_idx.addr == 0 {
+            if k_idx.addr() == 0 {
                 continue;
             }
             let slice = k_idx.offset_bytes(fb * hd * 4);
@@ -682,7 +678,12 @@ impl VerifyWorkspace {
         if !skip_gdn && model.num_gdn_layers > 0 {
             self.wait_gdn_snapshot_for_layer(model, model.num_gdn_layers - 1)?;
             if let Some(rec_snap) = model.gdn_rec_alt.as_ref().map(DeviceBuffer::device_addr) {
-                self.replay_gdn_layers(model, rec_snap, model.slots[0].gdn_rec_all.addr, n_valid)?;
+                self.replay_gdn_layers(
+                    model,
+                    rec_snap,
+                    model.slots[0].gdn_rec_all.addr(),
+                    n_valid,
+                )?;
             }
         }
         self.copy_qsa_k_idx_snap(model, false, n_valid)?;

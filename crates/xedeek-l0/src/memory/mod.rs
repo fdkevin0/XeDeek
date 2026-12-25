@@ -25,6 +25,46 @@ pub const DEFAULT_ARENA_ALIGNMENT: usize = 256;
 /// Maximum slab size (`2 GiB`) for [`DeviceArena`] 2-pass VRAM packing.
 pub const DEFAULT_MAX_SLAB_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
+macro_rules! impl_usm_sync_guard {
+    ($ty:ident) => {
+        impl $ty {
+            /// Size of this allocation in bytes.
+            #[inline]
+            pub fn len(&self) -> usize {
+                self.len
+            }
+            /// Returns `true` if `len() == 0`.
+            #[inline]
+            pub fn is_empty(&self) -> bool {
+                self.len == 0
+            }
+            /// Returns `true` if GPU work submitted after allocation is still unsynchronized.
+            pub fn has_unsynced_gpu_work(&self) -> bool {
+                self.ctx.has_in_flight_work_since(self.alloc_epoch)
+            }
+            /// Free only if no GPU work submitted since allocation is still in flight.
+            pub fn free_checked(self) -> Result<(), (Self, L0Error)> {
+                if self.has_unsynced_gpu_work() {
+                    let msg = concat!(stringify!($ty), "::free_checked refused: unsynced GPU work");
+                    return Err((self, L0Error::InvalidArgument(msg.into())));
+                }
+                Ok(())
+            }
+            fn note_drop(&self) {
+                if self.has_unsynced_gpu_work() {
+                    self.ctx
+                        .inner
+                        .sync
+                        .unsynced_buffer_drops
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+    };
+}
+impl_usm_sync_guard!(DeviceBuffer);
+impl_usm_sync_guard!(PinnedHostBuffer);
+
 /// RAII handle for a Level Zero device USM allocation (`zeMemAllocDevice`).
 ///
 /// Freed automatically via `zeMemFree` (after evicting if resident) on `Drop`.
@@ -33,6 +73,7 @@ pub struct DeviceBuffer {
     ptr: *mut c_void,
     len: usize,
     arena_id: ArenaId,
+    alloc_epoch: u64,
     resident: Mutex<bool>,
 }
 
@@ -80,6 +121,7 @@ impl DeviceBuffer {
             ptr: raw,
             len,
             arena_id: ArenaId::next(),
+            alloc_epoch: ctx.submit_epoch(),
             resident: Mutex::new(false),
         })
     }
@@ -139,18 +181,6 @@ impl DeviceBuffer {
             .resident
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Size of this device allocation in bytes.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Returns `true` if `len() == 0`.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     /// Unique ownership identifier assigned to this device allocation.
@@ -213,6 +243,7 @@ impl DeviceBuffer {
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            self.note_drop();
             let was_resident = *self
                 .resident
                 .get_mut()
@@ -244,6 +275,7 @@ pub struct PinnedHostBuffer {
     ptr: *mut u8,
     len: usize,
     arena_id: ArenaId,
+    alloc_epoch: u64,
 }
 
 // SAFETY: Pinned host USM buffer is exclusively owned and safe to move across threads.
@@ -286,24 +318,13 @@ impl PinnedHostBuffer {
             ptr: raw.cast::<u8>(),
             len,
             arena_id: ArenaId::next(),
+            alloc_epoch: ctx.submit_epoch(),
         })
     }
 
     /// Allocate `len` bytes of pinned host USM memory with 64-byte alignment.
     pub fn alloc_aligned(ctx: &L0Context, len: usize) -> L0Result<Self> {
         Self::alloc(ctx, len, DEFAULT_USM_ALIGNMENT)
-    }
-
-    /// Size of this pinned host buffer in bytes.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Returns `true` if `len() == 0`.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     /// Borrow the pinned host buffer as an immutable byte slice.
@@ -355,6 +376,7 @@ impl PinnedHostBuffer {
 impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            self.note_drop();
             // SAFETY: `self.ptr` was allocated with `zeMemAllocHost` in `self.ctx`.
             unsafe {
                 let _ = (self.ctx.inner.lib.ze_mem_free)(
@@ -784,13 +806,25 @@ impl DeviceArena {
         Ok(())
     }
 
-    /// Evict and free all materialized slabs, clear all Pass 1 reservations, and rotate
-    /// [`Self::arena_id`] so any previously captured [`TypedArenaSlice`] handles become stale.
-    pub fn reset(&mut self) {
+    /// Returns `true` if materialized slabs may still be referenced by unsynchronized GPU work.
+    pub fn has_unsynced_gpu_work(&self) -> bool {
+        self.slabs
+            .first()
+            .is_some_and(DeviceBuffer::has_unsynced_gpu_work)
+    }
+
+    /// Evict and free materialized slabs and rotate [`Self::arena_id`], failing if GPU work is unsynced.
+    pub fn reset(&mut self) -> L0Result<()> {
+        if self.has_unsynced_gpu_work() {
+            return Err(L0Error::InvalidArgument(
+                "DeviceArena::reset: unsynced GPU work".into(),
+            ));
+        }
         self.slabs.clear();
         self.synthetic_slab_bases.clear();
         self.slab_sizes.clear();
         self.arena_id = ArenaId::next();
+        Ok(())
     }
 }
 

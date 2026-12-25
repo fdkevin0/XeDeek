@@ -88,10 +88,10 @@ pub(crate) fn make_grouped_moe_dispatch(
 #[inline]
 pub(crate) fn default_grouped_io(ws: &WorkspaceSlices) -> GroupedMoeIo {
     GroupedMoeIo {
-        x: ws.norm.addr,
-        mid: ws.moe_mid.addr,
-        pair_out: ws.moe_pair_out.addr,
-        y: ws.moe_out.addr,
+        x: ws.norm.addr(),
+        mid: ws.moe_mid.addr(),
+        pair_out: ws.moe_pair_out.addr(),
+        y: ws.moe_out.addr(),
         ..Default::default()
     }
 }
@@ -122,16 +122,16 @@ pub(crate) fn dispatch_flash_router<S: ComputeSink + ?Sized>(
             let mode = if has_hot {
                 Router512Mode::M1HotPack {
                     d_slot_row: sr,
-                    hot_slots: hp.addr,
-                    hot_wts: hp.offset_bytes(s).addr,
+                    hot_slots: hp.addr(),
+                    hot_wts: hp.offset_bytes(s).addr(),
                 }
             } else {
                 Router512Mode::Chunked
             };
             (
-                rp.addr,
-                rp.offset_bytes(s).addr,
-                rp.offset_bytes(2 * s).addr,
+                rp.addr(),
+                rp.offset_bytes(s).addr(),
+                rp.offset_bytes(2 * s).addr(),
                 mode,
                 allow_fused,
                 false,
@@ -179,17 +179,17 @@ pub(crate) fn dispatch_flash_router<S: ComputeSink + ?Sized>(
                 )
         })
         .map(|sh| MoeRouterStage1SharedGuParams {
-            shared_gu_qw: sh.gu_w.addr,
-            shared_gu_sc: sh.gu_s.addr,
-            shared_mid: ws.shared_mid.addr,
+            shared_gu_qw: sh.gu_w.addr(),
+            shared_gu_sc: sh.gu_s.addr(),
+            shared_mid: ws.shared_mid.addr(),
             sh_inter,
             ..Default::default()
         });
     let d = Router512Dispatch {
-        x: ws.norm.addr,
-        router_w: dl.router_w.addr,
+        x: ws.norm.addr(),
+        router_w: dl.router_w.addr(),
         router_bias: dl.router_bias.opt_addr(),
-        router_logits: ws.router_logits.addr,
+        router_logits: ws.router_logits.addr(),
         out_ids,
         out_wts,
         out_keff: Some(out_keff),
@@ -198,7 +198,7 @@ pub(crate) fn dispatch_flash_router<S: ComputeSink + ?Sized>(
         min_k: ctx.moe_min_k,
         shared_gate_w: shared.and_then(|sh| sh.gate_w.opt_addr()),
         hc_post: Some((dl.mlp_hc.post_addr(ws.hc_post), dl.mlp_hc.dhc.active)),
-        shared_hc_post: shared.is_some().then_some(ws.shared_hc_post.addr),
+        shared_hc_post: shared.is_some().then_some(ws.shared_hc_post.addr()),
         shared_gu,
         mode,
         ..Router512Dispatch::from_config(cfg)
@@ -233,12 +233,12 @@ pub(crate) fn dispatch_shared_expert<S: ComputeSink + ?Sized>(
             ctx.catalog,
             sink,
             sh.gu_quant,
-            ws.norm.addr,
-            sh.gu_w.addr,
-            sh.gu_s.addr,
-            sh.gu_gs.addr,
+            ws.norm.addr(),
+            sh.gu_w.addr(),
+            sh.gu_s.addr(),
+            sh.gu_gs.addr(),
             ctx.nvfp4_seq,
-            ws.shared_mid.addr,
+            ws.shared_mid.addr(),
             m,
             si,
             h,
@@ -260,10 +260,10 @@ pub(crate) fn dispatch_shared_expert<S: ComputeSink + ?Sized>(
 #[inline]
 fn mlp_post_addrs(dl: &LayerDeviceWeights, ws: &WorkspaceSlices) -> (u64, Option<u64>, bool, bool) {
     let sh = dl.shared_expert();
-    let has_sh_gate = sh.is_some_and(|s| s.gate_w.addr != 0);
+    let has_sh_gate = sh.is_some_and(|s| s.gate_w.addr() != 0);
     let mlp_post = dl.mlp_hc.post_addr(ws.hc_post);
     let sh_post = sh.is_some().then_some(if has_sh_gate {
-        ws.shared_hc_post.addr
+        ws.shared_hc_post.addr()
     } else {
         mlp_post
     });
@@ -291,13 +291,13 @@ fn dispatch_shared_and_hot_moe<S: ComputeSink + ?Sized>(
     let (cfg, ws, moe_k) = (ctx.cfg, &ctx.ws, MoeKernels::new(ctx.catalog));
     let (mlp_post, sh_post, has_sh, has_sh_gate) = mlp_post_addrs(dl, ws);
     let shared_out = if has_sh && !fuse_sh_dn {
-        ws.shared_out.addr
+        ws.shared_out.addr()
     } else {
         0
     };
     let (shared_mid, shared_dn_qw, shared_dn_sc) =
         sh.filter(|_| fuse_sh_dn).map_or((0, 0, 0), |s| {
-            (ws.shared_mid.addr, s.dn.w.addr, s.dn.s.addr)
+            (ws.shared_mid.addr(), s.dn.w.addr(), s.dn.s.addr())
         });
     let sh_args = [
         mlp_post,
@@ -315,11 +315,11 @@ fn dispatch_shared_and_hot_moe<S: ComputeSink + ?Sized>(
                 up_cap: cfg.swiglu_up_cap,
             },
             weights: dl.hot_experts.addrs(),
-            x: ws.norm.addr,
-            mid: ws.moe_mid.addr,
-            y: ws.moe_out.addr,
-            active_ids: ws.hot_pack.addr,
-            active_wts: ws.hot_pack.offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4).addr,
+            x: ws.norm.addr(),
+            mid: ws.moe_mid.addr(),
+            y: ws.moe_out.addr(),
+            active_ids: ws.hot_pack.addr(),
+            active_wts: ws.hot_pack.offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4).addr(),
             num_active: cfg.num_experts_per_tok as i32,
             hidden: cfg.hidden_size as i32,
             inter: cfg.moe_intermediate_size as i32,
@@ -333,12 +333,12 @@ fn dispatch_shared_and_hot_moe<S: ComputeSink + ?Sized>(
         }
         let [mlp_post, sh_post, shared_out, shared_mid, shared_dn_qw, shared_dn_sc] = sh_args;
         let a = xedeek_l0::MoeW4a16DownAccumHcInjectParams {
-            x_mid: ws.moe_mid.addr,
+            x_mid: ws.moe_mid.addr(),
             experts_qw: d.weights.dn_qw,
             experts_sc: d.weights.dn_sc,
             active_expert_ids: d.active_ids,
             active_expert_weights: d.active_wts,
-            x_hc: ws.x_hc.addr,
+            x_hc: ws.x_hc.addr(),
             mlp_post,
             shared_out,
             sh_post,
@@ -398,24 +398,24 @@ fn dispatch_grouped_hot_moe<S: ComputeSink + ?Sized>(
         return Ok(dispatch_moe_dn_grouped(ctx.catalog, sink, &d, None)?);
     }
     let s1 = xedeek_l0::MoeGroupedDownStage1Params {
-        x_mid: ws.moe_mid.addr,
+        x_mid: ws.moe_mid.addr(),
         experts_qw: d.weights.dn_qw,
         experts_sc: d.weights.dn_sc,
         group_slots: meta.slots,
         group_tok_cnt: meta.cnt,
         group_pair_ids: meta.pids,
         group_tok_wts: meta.wts,
-        pair_out_half: ws.moe_pair_out.addr,
+        pair_out_half: ws.moe_pair_out.addr(),
         num_groups: meta.num_groups,
         hidden: d.hidden,
         inter: d.inter,
         ..Default::default()
     };
     let s2 = xedeek_l0::MoeDownReduceHcInjectParams {
-        pair_out_half: ws.moe_pair_out.addr,
+        pair_out_half: ws.moe_pair_out.addr(),
         tok_hot_cnt: meta.hcnt,
         tok_hot_pair_ids: meta.hpids,
-        x_hc: ws.x_hc.addr,
+        x_hc: ws.x_hc.addr(),
         mlp_post,
         shared_out,
         sh_post,
@@ -450,22 +450,22 @@ pub(crate) fn dispatch_inject_moe_residual<S: ComputeSink + ?Sized>(
     let (mlp_post, sh_post, has_sh, has_sh_gate) = mlp_post_addrs(dl, ws);
     sink.set_profile_tag(OP_TAG_HC_INJECT);
     let (y_add, moe_active, misc) = (
-        (gpu_wrote_moe_out && has_cold).then_some(ws.y_cpu.addr),
+        (gpu_wrote_moe_out && has_cold).then_some(ws.y_cpu.addr()),
         gpu_wrote_moe_out || has_cold,
         MiscKernels::new(ctx.catalog),
     );
     for ti in 0..if dhc { 1 } else { m } {
         let (bn, xhc, moe) = (
             if dhc { m as i32 } else { 1 },
-            ws.x_hc.offset_bytes(ti * 8 * h).addr,
-            ws.moe_out.offset_bytes(ti * 2 * h).addr,
+            ws.x_hc.offset_bytes(ti * 8 * h).addr(),
+            ws.moe_out.offset_bytes(ti * 2 * h).addr(),
         );
-        let sh = has_sh.then_some(ws.shared_out.offset_bytes(ti * 2 * h).addr);
+        let sh = has_sh.then_some(ws.shared_out.offset_bytes(ti * 2 * h).addr());
         let shp = if dhc {
             sh_post
         } else {
             has_sh.then_some(if has_sh_gate {
-                ws.shared_hc_post.offset_bytes(ti * 16).addr
+                ws.shared_hc_post.offset_bytes(ti * 16).addr()
             } else {
                 mlp_post
             })
@@ -867,14 +867,10 @@ fn finish_cold_and_rebalance(
         true
     } else {
         if !has_hot && !has_sh {
-            let d = model.ws.moe_out;
-            let slab = model.workspace_arena.slab_mut(d.alloc.slab_idx)?;
-            model.runtime.compute()?.fill_zero_at(
-                slab,
-                d.alloc.offset + d.inner_off,
+            model.ws.moe_out.fill_zero(
+                &mut model.workspace_arena,
+                model.runtime.compute()?,
                 m * (model.config.hidden_size as usize) * 2,
-                None,
-                &[],
             )?;
         }
         false

@@ -201,7 +201,7 @@ impl DFlash2Runner {
             )));
         }
         let h = self.st.cfg.hidden_size as usize;
-        let has_hn = self.st.d_hidden_norm.addr != 0;
+        let has_hn = self.st.d_hidden_norm.addr() != 0;
         let lin_out_slice = if has_hn {
             self.st.ws.ctx_fc_tmp
         } else {
@@ -309,12 +309,12 @@ impl DFlash2Runner {
             Dflash2Kernels::new(cat).dflash2_kv_append(
                 list,
                 &Dflash2KvAppendParams {
-                    kv_in: st.ws.ctx_kv_tmp.addr,
+                    kv_in: st.ws.ctx_kv_tmp.addr(),
                     k_norm: lw.k_norm.opt_addr().unwrap_or(0),
-                    rope_lo: st.ws.rope_lo.addr,
-                    rope_hi: st.ws.rope_hi.addr,
-                    k_ctx: st.d_k_ctx[l].addr,
-                    v_ctx: st.d_v_ctx[l].addr,
+                    rope_lo: st.ws.rope_lo.addr(),
+                    rope_hi: st.ws.rope_hi.addr(),
+                    k_ctx: st.d_k_ctx[l].addr(),
+                    v_ctx: st.d_v_ctx[l].addr(),
                     m: cm as i32,
                     pos_start: pos_start as i32,
                     n_kv_heads: st.cfg.num_key_value_heads as i32,
@@ -453,7 +453,7 @@ impl DFlash2Runner {
                     .dispatch(cat, list, x, out, TypedResidual::None, steps as i32)?;
                 Ok(DraftLogitsOut {
                     is_f16: true,
-                    addr: ws.logits_f16.addr,
+                    addr: ws.logits_f16.addr(),
                     vocab_map: lm.vocab_map,
                     vocab: lm.vocab,
                 })
@@ -461,7 +461,7 @@ impl DFlash2Runner {
             WeightQuant::Q8G128 => {
                 let out = lm
                     .f32_scratch
-                    .or_else(|| (steps * 2 <= b).then_some(ws.logits_f16.addr))
+                    .or_else(|| (steps * 2 <= b).then_some(ws.logits_f16.addr()))
                     .ok_or_else(|| {
                         EngineError::Runtime(
                             "DFlash2 shared Q8_0 LM head requires logits_f32_scratch".into(),
@@ -469,7 +469,7 @@ impl DFlash2Runner {
                     })?;
                 W4a16Kernels::new(cat).q8_lm_head(
                     list,
-                    ws.norm.addr,
+                    ws.norm.addr(),
                     lm.weights.weight_addr(),
                     lm.weights.scale_addr(),
                     out,
@@ -523,9 +523,9 @@ impl DFlash2Runner {
             Dflash2Kernels::new(cat).dflash2_selector_gates(
                 list,
                 &Dflash2SelectorGatesArgs {
-                    final_hidden: ws.norm.addr,
-                    h_proj: st.d_selector_h_proj.addr,
-                    out_gates: ws.sel_gates.addr,
+                    final_hidden: ws.norm.addr(),
+                    h_proj: st.d_selector_h_proj.addr(),
+                    out_gates: ws.sel_gates.addr(),
                     steps: steps as i32,
                     rank: rank as i32,
                     hidden: h as i32,
@@ -576,8 +576,8 @@ impl DFlash2Runner {
         )?;
         MiscKernels::new(cat).f16_to_f32(
             list,
-            ws.norm.addr,
-            ws.residual.addr,
+            ws.norm.addr(),
+            ws.residual.addr(),
             (b * h) as u64,
             None,
             &[],
@@ -590,11 +590,11 @@ impl DFlash2Runner {
             &Dflash2TopkCandidatesArgs {
                 is_f16: logits.is_f16,
                 logits: logits.addr,
-                out_vals: ws.topk_vals.addr,
-                out_ids: ws.topk_ids.addr,
+                out_vals: ws.topk_vals.addr(),
+                out_ids: ws.topk_ids.addr(),
                 draft_vocab_map: logits.vocab_map,
-                scratch_vals: ws.topk_svals.addr,
-                scratch_ids: ws.topk_sids.addr,
+                scratch_vals: ws.topk_svals.addr(),
+                scratch_ids: ws.topk_sids.addr(),
                 block_size: steps as i32,
                 vocab: logits.vocab,
             },
@@ -674,12 +674,12 @@ impl DFlash2Runner {
             Dflash2Kernels::new(cat).dflash2_fused_conv_proj_prep(
                 list,
                 &Dflash2FusedConvProjPrepArgs {
-                    norm_x: ws.norm.addr,
-                    conv_base: c.base.addr,
-                    conv_proj_w: c.proj.w.addr,
-                    conv_proj_s: c.proj.s.addr,
-                    out_delta_kernels: ws.conv_delta.addr,
-                    out_conv_f16: ws.conv_tmp.addr,
+                    norm_x: ws.norm.addr(),
+                    conv_base: c.base.addr(),
+                    conv_proj_w: c.proj.w.addr(),
+                    conv_proj_s: c.proj.s.addr(),
+                    out_delta_kernels: ws.conv_delta.addr(),
+                    out_conv_f16: ws.conv_tmp.addr(),
                     block_size: self.st.ext.block_size as i32,
                     hidden: self.st.cfg.hidden_size as i32,
                 },
@@ -701,12 +701,13 @@ impl DFlash2Runner {
         Dflash2Kernels::new(cat).dflash2_fused_conv_finish_rmsnorm(
             list,
             &Dflash2FusedConvFinishRmsnormParams {
-                x_in: ws.conv_tmp.addr,
-                base_kernel_finish: conv.map_or(0, |c| c.base.offset_bytes((h as usize) * 4).addr),
-                delta_kernels: conv.map_or(0, |_| ws.conv_delta.addr),
-                residual_f32: ws.residual.addr,
+                x_in: ws.conv_tmp.addr(),
+                base_kernel_finish: conv
+                    .map_or(0, |c| c.base.offset_bytes((h as usize) * 4).addr()),
+                delta_kernels: conv.map_or(0, |_| ws.conv_delta.addr()),
+                residual_f32: ws.residual.addr(),
                 norm_w: next_norm,
-                out_norm_f16: ws.norm.addr,
+                out_norm_f16: ws.norm.addr(),
                 block_size: st.ext.block_size as i32,
                 hidden: h,
                 norm_row_offset: rows.0,
@@ -734,14 +735,14 @@ impl DFlash2Runner {
             b as i32,
         );
         if n_layers == 0 {
-            let res_off = ws.residual.offset_bytes((h as usize) * 4).addr;
+            let res_off = ws.residual.offset_bytes((h as usize) * 4).addr();
             return Dflash2Kernels::new(cat)
                 .dflash2_rmsnorm_f32_to_f16(
                     list,
                     &Dflash2RmsnormF32ToF16Params {
                         x_f32: res_off,
-                        weight: self.st.d_final_norm.addr,
-                        out_f16: ws.norm.addr,
+                        weight: self.st.d_final_norm.addr(),
+                        out_f16: ws.norm.addr(),
                         hidden: h,
                         eps,
                         ..Default::default()
@@ -754,7 +755,7 @@ impl DFlash2Runner {
         let gated_conv = self.st.ext.gated_conv_enabled();
         let lw0 = self.st.layers[0];
         let ac0 = (gated_conv && lw0.attn_conv.is_active()).then_some(lw0.attn_conv);
-        self.prepare_drafter_layer0(cat, list, lw0.attn_norm.addr, ac0, b_i32)?;
+        self.prepare_drafter_layer0(cat, list, lw0.attn_norm.addr(), ac0, b_i32)?;
 
         for l in 0..n_layers {
             self.run_drafter_layer(cat, list, l, b_i32, steps as i32, eff_swa as i32)?;
@@ -800,15 +801,15 @@ impl DFlash2Runner {
         Dflash2Kernels::new(cat).dflash2_fused_qkv_bidir_attn_dev(
             list,
             &Dflash2FusedQkvBidirAttnParams {
-                qkv: ws.qkv.addr,
+                qkv: ws.qkv.addr(),
                 q_norm: lw.q_norm.opt_addr().unwrap_or(0),
                 k_norm: lw.k_norm.opt_addr().unwrap_or(0),
-                rope_lo: ws.rope_lo.addr,
-                rope_hi: ws.rope_hi.addr,
-                k_ctx: self.st.d_k_ctx[l].addr,
-                v_ctx: self.st.d_v_ctx[l].addr,
-                attn_out: ws.attn_out.addr,
-                pos_ctx_dev: ws.ctrl.addr,
+                rope_lo: ws.rope_lo.addr(),
+                rope_hi: ws.rope_hi.addr(),
+                k_ctx: self.st.d_k_ctx[l].addr(),
+                v_ctx: self.st.d_v_ctx[l].addr(),
+                attn_out: ws.attn_out.addr(),
+                pos_ctx_dev: ws.ctrl.addr(),
                 block_size: b_i32,
                 n_heads,
                 n_kv_heads: n_kv,
@@ -827,16 +828,16 @@ impl DFlash2Runner {
             (ws.attn_out, ws.conv_tmp),
             b_i32,
         )?;
-        self.finish_conv(cat, list, ac, lw.mlp_norm.addr, (0, b_i32))?;
+        self.finish_conv(cat, list, ac, lw.mlp_norm.addr(), (0, b_i32))?;
 
         let mc = (gated_conv && lw.mlp_conv.is_active()).then_some(lw.mlp_conv);
         let mlp_in = self.conv_prep(cat, list, mc, true)?;
         W4a16Kernels::new(cat).fused_w4a16_gate_up_silu(
             list,
-            mlp_in.addr,
-            lw.gate_up.w.addr,
-            lw.gate_up.s.addr,
-            ws.mlp_mid.addr,
+            mlp_in.addr(),
+            lw.gate_up.w.addr(),
+            lw.gate_up.s.addr(),
+            ws.mlp_mid.addr(),
             b_i32,
             inter,
             h,
@@ -850,9 +851,9 @@ impl DFlash2Runner {
             b_i32,
         )?;
         let (next_norm, rows) = if l + 1 < n_layers {
-            (self.st.layers[l + 1].attn_norm.addr, (0, b_i32))
+            (self.st.layers[l + 1].attn_norm.addr(), (0, b_i32))
         } else {
-            (self.st.d_final_norm.addr, (1, steps_i32))
+            (self.st.d_final_norm.addr(), (1, steps_i32))
         };
         self.finish_conv(cat, list, mc, next_norm, rows)
     }
@@ -869,18 +870,18 @@ impl DFlash2Runner {
         Dflash2Kernels::new(cat).dflash2_fused_rmsnorm_conv_prep(
             list,
             &Dflash2FusedRmsnormConvPrepParams {
-                residual_f32: ws.residual.addr,
+                residual_f32: ws.residual.addr(),
                 norm_w: attn_norm,
-                conv_base: ac0.map_or(0, |c| c.base.addr),
-                conv_proj_w: ac0.map_or(0, |c| c.proj.w.addr),
-                conv_proj_s: ac0.map_or(0, |c| c.proj.s.addr),
-                out_delta_kernels: ws.conv_delta.addr,
+                conv_base: ac0.map_or(0, |c| c.base.addr()),
+                conv_proj_w: ac0.map_or(0, |c| c.proj.w.addr()),
+                conv_proj_s: ac0.map_or(0, |c| c.proj.s.addr()),
+                out_delta_kernels: ws.conv_delta.addr(),
                 out_conv_f16: if ac0.is_some() {
-                    ws.conv_tmp.addr
+                    ws.conv_tmp.addr()
                 } else {
-                    ws.norm.addr
+                    ws.norm.addr()
                 },
-                out_norm_f16: if ac0.is_some() { ws.norm.addr } else { 0 },
+                out_norm_f16: if ac0.is_some() { ws.norm.addr() } else { 0 },
                 hidden: self.st.cfg.hidden_size as i32,
                 eps: self.st.cfg.rms_norm_eps,
                 ..Default::default()

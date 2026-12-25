@@ -1820,13 +1820,13 @@ mod tests {
             // Exercise synthetic Pass-2 resolution for both fixed and snapshot layouts.
             let resolver = SyntheticResolver::for_planner(&planner, DEFAULT_MAX_SLAB_BYTES);
             let resolved = NemoChonkWsSlices::resolve(plan.fixed, &resolver).unwrap();
-            assert_ne!(resolved.d_embed.addr, 0);
-            assert_ne!(resolved.d_last_h.addr, 0);
-            assert_ne!(resolved.d_embed.addr, resolved.d_streams.addr);
+            assert_ne!(resolved.d_embed.addr(), 0);
+            assert_ne!(resolved.d_last_h.addr(), 0);
+            assert_ne!(resolved.d_embed.addr(), resolved.d_streams.addr());
             for sp in plan.gdp_snaps {
                 let snap = GdpSnapSlices::resolve(sp, &resolver).unwrap();
-                assert_ne!(snap.conv.addr, 0);
-                assert_ne!(snap.rec.addr, 0);
+                assert_ne!(snap.conv.addr(), 0);
+                assert_ne!(snap.rec.addr(), 0);
             }
         }
     }
@@ -1879,16 +1879,16 @@ mod tests {
             let resolver = SyntheticResolver::for_planner(&planner, DEFAULT_MAX_SLAB_BYTES);
             for g in plan.gdp {
                 let gs = GdpStateSlices::resolve(g, &resolver).unwrap();
-                assert_ne!(gs.conv_state.addr, gs.rec_state.addr);
+                assert_ne!(gs.conv_state.addr(), gs.rec_state.addr());
             }
             for d in plan.dsa {
                 let ds = DsaStateSlices::resolve(d, &resolver).unwrap();
-                assert_ne!(ds.k_cache.addr, ds.v_cache.addr);
-                assert_ne!(ds.v_cache.addr, ds.ik_cache.addr);
+                assert_ne!(ds.k_cache.addr(), ds.v_cache.addr());
+                assert_ne!(ds.v_cache.addr(), ds.ik_cache.addr());
             }
             if let Some(mtp) = plan.mtp_dsa {
                 let ms = DsaStateSlices::resolve(mtp, &resolver).unwrap();
-                assert_ne!(ms.k_cache.addr, 0);
+                assert_ne!(ms.k_cache.addr(), 0);
             }
         }
     }

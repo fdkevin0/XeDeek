@@ -1110,3 +1110,565 @@ fn offline_real_zebin_pack_validates_extended_ops_against_ze_info() {
     run_extended_dflash2_and_loop_ops(&catalog, true);
     super::extended_moe_ops::run_extended_moe_mla_quant_ops(&catalog, true);
 }
+
+#[test]
+fn pod_ptr_bounds_and_high_risk_op_guards_reject_corrupt_and_null_ptrs() {
+    use xedeek_l0::{
+        FusedQknormRopeKvwriteParams, MlaKernels, MlaRopeKvWriteParams, MoeKernels,
+        MoeRouter512PrefillParams, MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params,
+        MoeRouterStage1SharedGuParams, QknormPropeKvwriteParams, W4a16Kernels,
+        W4a16LinearSplitArgs,
+    };
+
+    const BAD_ADDR: u64 = 0xDEAD_BEEF_0000;
+    let cat = KernelCatalog::mock_all();
+    let mut sink = RecordingComputeSink::strict();
+    let attn = AttnKernels::new(&cat);
+    let moe = MoeKernels::new(&cat);
+    let mla = MlaKernels::new(&cat);
+    let w4 = W4a16Kernels::new(&cat);
+
+    let kv = alloc_paged_kv(&mut sink, "guard_kv");
+    let qkv = sink.alloc("qkv", 65_536).unwrap();
+    let cos = sink.alloc("cos", 16_384).unwrap();
+    let sin = sink.alloc("sin", 16_384).unwrap();
+    let q_out = sink.alloc("q_out", 32_768).unwrap();
+    let q_norm = sink.alloc("q_norm", 1_024).unwrap();
+    let k_norm = sink.alloc("k_norm", 1_024).unwrap();
+    let idx_qk = sink.alloc("idx_qk", 16_384).unwrap();
+    let x = sink.alloc("x", 65_536).unwrap();
+    let rw = sink.alloc("rw", 65_536).unwrap();
+    let logits = sink.alloc("logits", 65_536).unwrap();
+    let ids = sink.alloc("ids", 4_096).unwrap();
+    let wts = sink.alloc("wts", 4_096).unwrap();
+    let slot_tbl = sink.alloc("slot_tbl", 4_096).unwrap();
+    let hot_slots = sink.alloc("hot_slots", 4_096).unwrap();
+    let hot_wts = sink.alloc("hot_wts", 4_096).unwrap();
+    let batch_meta = sink.alloc("batch_meta", 16_384).unwrap();
+    let sh_qw = sink.alloc("sh_qw", 65_536).unwrap();
+    let sh_sc = sink.alloc("sh_sc", 8_192).unwrap();
+    let sh_mid = sink.alloc("sh_mid", 16_384).unwrap();
+    let qw = sink.alloc("qw", 262_144).unwrap();
+    let sc = sink.alloc("sc", 16_384).unwrap();
+    let y0 = sink.alloc("y0", 65_536).unwrap();
+    let y1 = sink.alloc("y1", 65_536).unwrap();
+    let kv_a = sink.alloc("kv_a", 16_384).unwrap();
+    let kv_nw = sink.alloc("kv_nw", 4_096).unwrap();
+    let q_b = sink.alloc("q_b", 32_768).unwrap();
+    let ckv_i8 = sink.alloc("ckv_i8", 32_768).unwrap();
+    let ckv_sc = sink.alloc("ckv_sc", 4_096).unwrap();
+    let kpe = sink.alloc("kpe", 8_192).unwrap();
+
+    // 1. POD pointer bounds checks reject unregistered addresses inside POD structs.
+    let mut fused = FusedQknormRopeKvwriteParams {
+        qkv,
+        q_norm,
+        k_norm,
+        rope_cos: cos,
+        rope_sin: sin,
+        q_out,
+        page_table: kv.page_table,
+        k_pages: kv.k_pages,
+        k_scales: kv.k_scales,
+        v_pages: kv.v_pages,
+        v_scales: kv.v_scales,
+        pos_start_imm: 4,
+        n_heads: 8,
+        n_kv_heads: 2,
+        eps: 1e-6,
+        ..Default::default()
+    };
+    attn.fused_qknorm_rope_kvwrite(&mut sink, &fused, 1, false)
+        .unwrap();
+    fused.k_pages = BAD_ADDR;
+    assert!(attn
+        .fused_qknorm_rope_kvwrite(&mut sink, &fused, 1, false)
+        .unwrap_err()
+        .to_string()
+        .contains("outside all"));
+    fused.k_pages = kv.k_pages;
+
+    let mut prope = QknormPropeKvwriteParams {
+        qkv,
+        q_norm,
+        k_norm,
+        rope_cos: cos,
+        rope_sin: sin,
+        q_out,
+        k_pages: kv.k_pages,
+        k_scales: kv.k_scales,
+        v_pages: kv.v_pages,
+        v_scales: kv.v_scales,
+        page_table: kv.page_table,
+        pos_start_imm: 4,
+        n_heads: 8,
+        n_kv_heads: 2,
+        eps: 1e-6,
+        ..Default::default()
+    };
+    attn.qknorm_prope_kvwrite(&mut sink, &prope, 1, None, &[])
+        .unwrap();
+    prope.q_out = BAD_ADDR;
+    assert!(attn
+        .qknorm_prope_kvwrite(&mut sink, &prope, 1, None, &[])
+        .unwrap_err()
+        .to_string()
+        .contains("outside all"));
+    prope.q_out = q_out;
+
+    let mut r_s2 = MoeRouter512Stage2Params {
+        x,
+        logits_scratch: logits,
+        out_ids: ids,
+        out_wts: wts,
+        num_experts: 128,
+        hidden: 256,
+        top_k: 4,
+        moe_min_k: 4,
+        route_scale: 1.0,
+        ..Default::default()
+    };
+    moe.moe_router_512_topk_with_hot_pack(&mut sink, rw, None, &r_s2, 1, None)
+        .unwrap();
+    r_s2.out_ids = BAD_ADDR;
+    assert!(moe
+        .moe_router_512_topk_with_hot_pack(&mut sink, rw, None, &r_s2, 1, None)
+        .unwrap_err()
+        .to_string()
+        .contains("outside all"));
+    r_s2.out_ids = ids;
+
+    // Dual-POD launch (W4a16DpasPrefillSlmParams + PlanarSplit3 at m = 32): corrupt PlanarSplit3.y0_addr.
+    let mut split = W4a16LinearSplitArgs {
+        x,
+        qweight: qw,
+        scales: sc,
+        y0,
+        n0: 128,
+        y1,
+        n1: 128,
+        y2: 0,
+        n2: 0,
+        m: 32,
+        k: 256,
+    };
+    w4.w4a16_linear_split(&mut sink, &split, None, &[]).unwrap();
+    split.y0 = BAD_ADDR;
+    assert!(w4
+        .w4a16_linear_split(&mut sink, &split, None, &[])
+        .unwrap_err()
+        .to_string()
+        .contains("outside all"));
+
+    // 2. High-risk required-non-null & paired-pointer guards.
+    fused.k_pages = 0;
+    assert!(attn
+        .fused_qknorm_rope_kvwrite(&mut sink, &fused, 1, false)
+        .is_err());
+    fused.k_pages = kv.k_pages;
+    fused.k_norm = 0;
+    assert!(attn
+        .fused_qknorm_rope_kvwrite(&mut sink, &fused, 1, false)
+        .is_err());
+    fused.k_norm = k_norm;
+    fused.pos_start_imm = -1;
+    assert!(attn
+        .fused_qknorm_rope_kvwrite(&mut sink, &fused, 1, false)
+        .is_err());
+
+    prope.k_norm = 0;
+    assert!(attn
+        .qknorm_prope_kvwrite(&mut sink, &prope, 1, None, &[])
+        .is_err());
+    let mut prope_idx = QknormPropeKvwriteWithIdxParams {
+        qkv,
+        q_norm,
+        k_norm,
+        rope_cos: cos,
+        rope_sin: sin,
+        q_out,
+        k_pages: kv.k_pages,
+        k_scales: kv.k_scales,
+        v_pages: kv.v_pages,
+        v_scales: kv.v_scales,
+        page_table: kv.page_table,
+        idx_qk_f16: idx_qk,
+        pos_start_imm: 0,
+        n_heads: 8,
+        n_kv_heads: 2,
+        m: 1,
+        idx_compress: 4,
+        eps: 1e-6,
+        ..Default::default()
+    };
+    attn.qknorm_prope_kvwrite_with_idx(&mut sink, &prope_idx, None, &[])
+        .unwrap();
+    prope_idx.idx_qk_f16 = 0;
+    assert!(attn
+        .qknorm_prope_kvwrite_with_idx(&mut sink, &prope_idx, None, &[])
+        .is_err());
+
+    r_s2.slot_table_layer = slot_tbl;
+    assert!(moe
+        .moe_router_512_topk_with_hot_pack(&mut sink, rw, None, &r_s2, 1, None)
+        .is_err());
+    r_s2.out_hot_slots = hot_slots;
+    r_s2.out_hot_wts = hot_wts;
+    let bad_sh = MoeRouterStage1SharedGuParams {
+        shared_gu_qw: sh_qw,
+        shared_gu_sc: sh_sc,
+        shared_mid: 0,
+        sh_inter: 128,
+        ..Default::default()
+    };
+    assert!(moe
+        .moe_router_512_topk_with_hot_pack(&mut sink, rw, None, &r_s2, 1, Some(&bad_sh))
+        .is_err());
+    let good_sh = MoeRouterStage1SharedGuParams {
+        shared_mid: sh_mid,
+        ..bad_sh
+    };
+    moe.moe_router_512_topk_with_hot_pack(&mut sink, rw, None, &r_s2, 1, Some(&good_sh))
+        .unwrap();
+
+    let mut r_meta = MoeRouter512Stage2MetaParams {
+        x,
+        logits_scratch: logits,
+        out_ids: ids,
+        out_wts: wts,
+        slot_table_layer: slot_tbl,
+        out_batch_meta: 0,
+        num_experts: 128,
+        hidden: 256,
+        top_k: 4,
+        moe_min_k: 4,
+        route_scale: 1.0,
+        ..Default::default()
+    };
+    assert!(moe
+        .moe_router_512_topk_mb_with_batch_meta(&mut sink, rw, None, &r_meta, 2, None)
+        .is_err());
+    r_meta.out_batch_meta = batch_meta;
+    moe.moe_router_512_topk_mb_with_batch_meta(&mut sink, rw, None, &r_meta, 2, None)
+        .unwrap();
+
+    let r_pf = MoeRouter512PrefillParams {
+        x,
+        logits_scratch: logits,
+        out_ids: ids,
+        out_wts: 0,
+        m: 16,
+        num_experts: 128,
+        hidden: 256,
+        top_k: 4,
+        moe_min_k: 4,
+        route_scale: 1.0,
+        ..Default::default()
+    };
+    assert!(moe
+        .moe_router_512_topk_prefill(&mut sink, rw, None, &r_pf)
+        .is_err());
+
+    let mut mla_p = MlaRopeKvWriteParams {
+        kv_a,
+        kv_a_norm_w: kv_nw,
+        q_b,
+        rope_cos: cos,
+        rope_sin: sin,
+        c_kv_i8: ckv_i8,
+        c_kv_sc: ckv_sc,
+        k_pe_f16: kpe,
+        pos_start: 0,
+        n_heads: 8,
+        d_nope: 128,
+        eps: 1e-6,
+        ..Default::default()
+    };
+    mla.rope_kv_write(&mut sink, &mla_p, 1, None, &[]).unwrap();
+    mla_p.k_pe_f16 = 0;
+    assert!(mla.rope_kv_write(&mut sink, &mla_p, 1, None, &[]).is_err());
+}
+
+#[test]
+fn pod_struct_pointer_bounds_reject_corrupt_embedded_addresses() {
+    let cat = KernelCatalog::mock_all();
+    let mut sink = RecordingComputeSink::strict();
+    let kv = alloc_paged_kv(&mut sink, "pod_kv");
+    let qkv = sink.alloc("qkv", 65_536).unwrap();
+    let cos = sink.alloc("cos", 16_384).unwrap();
+    let sin = sink.alloc("sin", 16_384).unwrap();
+    let q_out = sink.alloc("q_out", 32_768).unwrap();
+    let x = sink.alloc("x", 16_384).unwrap();
+    let rw = sink.alloc("rw", 65_536).unwrap();
+    let logits = sink.alloc("logits", 16_384).unwrap();
+    let ids = sink.alloc("ids", 4_096).unwrap();
+    let wts = sink.alloc("wts", 4_096).unwrap();
+    let qw = sink.alloc("qw", 65_536).unwrap();
+    let sc = sink.alloc("sc", 16_384).unwrap();
+    let y0 = sink.alloc("y0", 16_384).unwrap();
+    let y1 = sink.alloc("y1", 16_384).unwrap();
+
+    let attn = AttnKernels::new(&cat);
+    let mut fused = xedeek_l0::FusedQknormRopeKvwriteParams {
+        qkv,
+        rope_cos: cos,
+        rope_sin: sin,
+        q_out,
+        page_table: kv.page_table,
+        k_pages: kv.k_pages,
+        k_scales: kv.k_scales,
+        v_pages: kv.v_pages,
+        v_scales: kv.v_scales,
+        n_heads: 8,
+        n_kv_heads: 2,
+        ..Default::default()
+    };
+    attn.fused_qknorm_rope_kvwrite(&mut sink, &fused, 1, false)
+        .unwrap();
+    fused.k_pages = 0xDEAD_BEEF_1000;
+    let err = attn
+        .fused_qknorm_rope_kvwrite(&mut sink, &fused, 1, false)
+        .expect_err("corrupt POD k_pages must fail strict bounds");
+    assert!(err.to_string().contains("k_pages"));
+
+    let mut prope = xedeek_l0::QknormPropeKvwriteParams {
+        qkv,
+        rope_cos: cos,
+        rope_sin: sin,
+        q_out,
+        page_table: kv.page_table,
+        k_pages: kv.k_pages,
+        k_scales: kv.k_scales,
+        v_pages: kv.v_pages,
+        v_scales: kv.v_scales,
+        n_heads: 8,
+        n_kv_heads: 2,
+        ..Default::default()
+    };
+    attn.qknorm_prope_kvwrite(&mut sink, &prope, 1, None, &[])
+        .unwrap();
+    prope.k_pages = 0xDEAD_BEEF_2000;
+    let err = attn
+        .qknorm_prope_kvwrite(&mut sink, &prope, 1, None, &[])
+        .expect_err("corrupt POD QknormPropeKvwriteParams::k_pages must fail strict bounds");
+    assert!(err.to_string().contains("k_pages"));
+
+    let moe = xedeek_l0::MoeKernels::new(&cat);
+    let mut router = xedeek_l0::MoeRouter512Stage2Params {
+        x,
+        logits_scratch: logits,
+        out_ids: ids,
+        out_wts: wts,
+        num_experts: 64,
+        hidden: 256,
+        top_k: 4,
+        moe_min_k: 4,
+        route_scale: 1.0,
+        ..Default::default()
+    };
+    moe.moe_router_512_topk_with_hot_pack(&mut sink, rw, None, &router, 1, None)
+        .unwrap();
+    router.out_ids = 0xDEAD_BEEF_3000;
+    let err = moe
+        .moe_router_512_topk_with_hot_pack(&mut sink, rw, None, &router, 1, None)
+        .expect_err("corrupt POD MoeRouter512Stage2Params::out_ids must fail strict bounds");
+    assert!(err.to_string().contains("out_ids"));
+
+    let w4 = xedeek_l0::W4a16Kernels::new(&cat);
+    let mut split = xedeek_l0::W4a16LinearSplitArgs {
+        x,
+        qweight: qw,
+        scales: sc,
+        y0,
+        n0: 128,
+        y1,
+        n1: 128,
+        y2: 0,
+        n2: 0,
+        m: 32,
+        k: 256,
+    };
+    w4.w4a16_linear_split(&mut sink, &split, None, &[]).unwrap();
+    split.y0 = 0xDEAD_BEEF_4000;
+    let err = w4
+        .w4a16_linear_split(&mut sink, &split, None, &[])
+        .expect_err("corrupt POD PlanarSplit3::y0_addr must fail strict bounds");
+    assert!(err.to_string().contains("y0_addr"));
+}
+
+#[test]
+fn high_risk_ops_reject_null_required_and_unpaired_pointers() {
+    let cat = KernelCatalog::mock_all();
+    let mut sink = RecordingComputeSink::strict();
+    let kv = alloc_paged_kv(&mut sink, "req_kv");
+    let a = sink.alloc("buf_a", 65_536).unwrap();
+    let b = sink.alloc("buf_b", 65_536).unwrap();
+
+    let attn = AttnKernels::new(&cat);
+    let base_fused = xedeek_l0::FusedQknormRopeKvwriteParams {
+        qkv: a,
+        rope_cos: a,
+        rope_sin: a,
+        q_out: b,
+        page_table: kv.page_table,
+        k_pages: kv.k_pages,
+        k_scales: kv.k_scales,
+        v_pages: kv.v_pages,
+        v_scales: kv.v_scales,
+        n_heads: 8,
+        n_kv_heads: 2,
+        ..Default::default()
+    };
+    let null_k = xedeek_l0::FusedQknormRopeKvwriteParams {
+        k_pages: 0,
+        ..base_fused
+    };
+    assert!(attn
+        .fused_qknorm_rope_kvwrite(&mut sink, &null_k, 1, false)
+        .is_err());
+    let unpaired_norm = xedeek_l0::FusedQknormRopeKvwriteParams {
+        q_norm: a,
+        k_norm: 0,
+        ..base_fused
+    };
+    assert!(attn
+        .fused_qknorm_rope_kvwrite(&mut sink, &unpaired_norm, 1, false)
+        .is_err());
+    let neg_pos = xedeek_l0::FusedQknormRopeKvwriteParams {
+        pos_start_imm: -1,
+        ..base_fused
+    };
+    assert!(attn
+        .fused_qknorm_rope_kvwrite(&mut sink, &neg_pos, 1, false)
+        .is_err());
+
+    let bad_prope = xedeek_l0::QknormPropeKvwriteParams {
+        qkv: a,
+        q_norm: a,
+        k_norm: 0,
+        rope_cos: a,
+        rope_sin: a,
+        q_out: b,
+        page_table: kv.page_table,
+        k_pages: kv.k_pages,
+        k_scales: kv.k_scales,
+        v_pages: kv.v_pages,
+        v_scales: kv.v_scales,
+        n_heads: 8,
+        n_kv_heads: 2,
+        ..Default::default()
+    };
+    assert!(attn
+        .qknorm_prope_kvwrite(&mut sink, &bad_prope, 1, None, &[])
+        .is_err());
+
+    let bad_prope_idx = QknormPropeKvwriteWithIdxParams {
+        qkv: a,
+        rope_cos: a,
+        rope_sin: a,
+        q_out: b,
+        page_table: kv.page_table,
+        k_pages: kv.k_pages,
+        k_scales: kv.k_scales,
+        v_pages: kv.v_pages,
+        v_scales: kv.v_scales,
+        idx_qk_f16: 0,
+        n_heads: 8,
+        n_kv_heads: 2,
+        m: 1,
+        idx_compress: 4,
+        ..Default::default()
+    };
+    assert!(attn
+        .qknorm_prope_kvwrite_with_idx(&mut sink, &bad_prope_idx, None, &[])
+        .is_err());
+
+    let moe = xedeek_l0::MoeKernels::new(&cat);
+    let base_router = xedeek_l0::MoeRouter512Stage2Params {
+        x: a,
+        logits_scratch: a,
+        out_ids: b,
+        out_wts: b,
+        num_experts: 64,
+        hidden: 256,
+        top_k: 4,
+        moe_min_k: 4,
+        route_scale: 1.0,
+        ..Default::default()
+    };
+    assert!(moe
+        .moe_router_512_topk_with_hot_pack(&mut sink, 0, None, &base_router, 1, None)
+        .is_err());
+    let bad_hot_pack = xedeek_l0::MoeRouter512Stage2Params {
+        slot_table_layer: a,
+        out_hot_slots: 0,
+        out_hot_wts: b,
+        ..base_router
+    };
+    assert!(moe
+        .moe_router_512_topk_with_hot_pack(&mut sink, a, None, &bad_hot_pack, 1, None)
+        .is_err());
+    let bad_sh = xedeek_l0::MoeRouterStage1SharedGuParams {
+        shared_gu_qw: a,
+        shared_gu_sc: a,
+        shared_mid: 0,
+        sh_inter: 128,
+        ..Default::default()
+    };
+    assert!(moe
+        .moe_router_512_topk_with_hot_pack(&mut sink, a, None, &base_router, 1, Some(&bad_sh))
+        .is_err());
+
+    let bad_meta = xedeek_l0::MoeRouter512Stage2MetaParams {
+        x: a,
+        logits_scratch: a,
+        out_ids: b,
+        out_wts: b,
+        slot_table_layer: a,
+        out_batch_meta: 0,
+        num_experts: 64,
+        hidden: 256,
+        top_k: 4,
+        moe_min_k: 4,
+        ..Default::default()
+    };
+    assert!(moe
+        .moe_router_512_topk_mb_with_batch_meta(&mut sink, a, None, &bad_meta, 2, None)
+        .is_err());
+
+    let bad_prefill = xedeek_l0::MoeRouter512PrefillParams {
+        x: a,
+        logits_scratch: a,
+        out_ids: b,
+        out_wts: 0,
+        m: 16,
+        num_experts: 64,
+        hidden: 256,
+        top_k: 4,
+        moe_min_k: 4,
+        ..Default::default()
+    };
+    assert!(moe
+        .moe_router_512_topk_prefill(&mut sink, a, None, &bad_prefill)
+        .is_err());
+
+    let mla = xedeek_l0::MlaKernels::new(&cat);
+    let bad_mla = xedeek_l0::MlaRopeKvWriteParams {
+        kv_a: a,
+        kv_a_norm_w: a,
+        q_b: b,
+        rope_cos: a,
+        rope_sin: a,
+        c_kv_i8: 0,
+        c_kv_sc: b,
+        k_pe_f16: b,
+        pos_start: 0,
+        n_heads: 8,
+        d_nope: 128,
+        ..Default::default()
+    };
+    assert!(mla
+        .rope_kv_write(&mut sink, &bad_mla, 1, None, &[])
+        .is_err());
+    assert!(sink.is_empty());
+}

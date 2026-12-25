@@ -165,7 +165,8 @@ pub(super) fn ensure_qsa_upload_buf(
     upload_bytes: usize,
     sync_on_realloc: bool,
 ) -> Result<(), EngineError> {
-    let cap = model.ws.q_rot.addr.saturating_sub(model.ws.attn_proj.addr) as usize;
+    let ws = &model.ws;
+    let cap = ws.q_rot.addr().saturating_sub(ws.attn_proj.addr()) as usize;
     if cap < upload_bytes {
         return Err(EngineError::Runtime(format!(
             "qsa upload d_scratch_cap={cap} < {upload_bytes}"
@@ -249,7 +250,7 @@ pub(super) fn dispatch_usm_sparse_decode(
                 ..Default::default()
             },
             cfg.attn_gate_type,
-            model.ws.gqa_split_scratch.addr,
+            model.ws.gqa_split_scratch.addr(),
             None,
             &[],
         )?,
@@ -287,8 +288,8 @@ pub(super) fn upload_and_dispatch_usm(
         row_off,
         kv,
         (
-            d_scratch.addr,
-            d_scratch.addr + row_slots_bytes as u64,
+            d_scratch.addr(),
+            d_scratch.addr() + row_slots_bytes as u64,
             stride,
             chunk_m,
         ),

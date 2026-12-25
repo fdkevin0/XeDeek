@@ -3,10 +3,18 @@
 //! `@generated` by `scripts/gen_kernel_pod_abi.py` from `src/kernels/pod_abi.toml`.
 //! Do not edit by hand; run `python3 scripts/gen_kernel_pod_abi.py`.
 
+/// Crate-internal reflection metadata for generated POD kernel parameter structs.
+pub(crate) trait PodAbi {
+    /// `(field_name, byte_offset)` pairs for every device-pointer field in this struct.
+    const PTR_FIELDS: &'static [(&'static str, usize)];
+    /// Appends little-endian ABI bytes for `LaunchArgs::pod_struct`.
+    fn write_le_bytes(&self, out: &mut Vec<u8>);
+}
+
 macro_rules! pod_abi_struct {
     (
         $(#[$meta:meta])*
-        pub struct $name:ident (size = $size:literal, align = $align:literal) {
+        pub struct $name:ident (size = $size:literal, align = $align:literal, ptrs = [$(($pname:literal, $poff:literal)),* $(,)?]) {
             $($off:literal..$end:literal => $(#[$fmeta:meta])* $field:ident: $ty:ty),* $(,)?
         }
     ) => {
@@ -33,6 +41,15 @@ macro_rules! pod_abi_struct {
             }
         }
 
+        impl PodAbi for $name {
+            const PTR_FIELDS: &'static [(&'static str, usize)] = &[$(($pname, $poff)),*];
+
+            #[inline]
+            fn write_le_bytes(&self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_le_bytes());
+            }
+        }
+
         const _: () = {
             assert!(core::mem::size_of::<$name>() == $size);
             assert!(core::mem::align_of::<$name>() == $align);
@@ -43,7 +60,7 @@ macro_rules! pod_abi_struct {
 
 pod_abi_struct! {
     /// 40-byte by-value 3-way planar split output descriptor for W4A16_G128 linear kernels.
-    pub struct PlanarSplit3 (size = 40, align = 8) {
+    pub struct PlanarSplit3 (size = 40, align = 8, ptrs = [("y0_addr", 0), ("y1_addr", 8), ("y2_addr", 16)]) {
         0..8 => #[doc = "Base USM device address for split output 0."] y0_addr: u64,
         8..16 => #[doc = "Base USM device address for split output 1 (0 if unused)."] y1_addr: u64,
         16..24 => #[doc = "Base USM device address for split output 2 (0 if unused)."] y2_addr: u64,
@@ -59,7 +76,7 @@ pub const DEVICE_HOT_BATCH_META_BYTES: usize = 13860;
 
 pod_abi_struct! {
     /// 24-byte per-layer device pointer table entry for fused multi-layer GDN replay.
-    pub struct GdnReplayLayerPtrs (size = 24, align = 8) {
+    pub struct GdnReplayLayerPtrs (size = 24, align = 8, ptrs = [("conv_w", 0), ("a_log", 8), ("dt_bias", 16)]) {
         0..8 => #[doc = "Device pointer to `[4, channels]` FP32 conv weights."] conv_w: u64,
         8..16 => #[doc = "Device pointer to `[num_v_heads]` FP32 log-decay."] a_log: u64,
         16..24 => #[doc = "Device pointer to `[num_v_heads]` FP32 dt bias."] dt_bias: u64,
@@ -68,7 +85,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 16-byte device step buffer for QSA graph-captured indexer & sparse gather attention.
-    pub struct QsaStepBuffer (size = 16, align = 4) {
+    pub struct QsaStepBuffer (size = 16, align = 4, ptrs = []) {
         0..4 => #[doc = "Current token position (0-based)."] pos: i32,
         4..8 => #[doc = "Total KV tokens available (`pos + 1`)."] n_kv: i32,
         8..12 => #[doc = "Compressed indexer blocks (`ceil(n_kv / compress)`)."] n_bid: i32,
@@ -78,7 +95,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 128-byte by-value parameter block for `launch_fused_qknorm_rope_kvwrite_impl` (all 4 QK-norm/Q4 variants).
-    pub struct FusedQknormRopeKvwriteParams (size = 128, align = 8) {
+    pub struct FusedQknormRopeKvwriteParams (size = 128, align = 8, ptrs = [("qkv", 0), ("q_norm", 8), ("k_norm", 16), ("rope_cos", 24), ("rope_sin", 32), ("q_out", 40), ("page_table", 48), ("k_pages", 56), ("k_scales", 64), ("v_pages", 72), ("v_scales", 80), ("pos_start_dev", 88)]) {
         0..8 => #[doc = "Input FP16 packed QKV buffer `[m, qkv_dim]`."] qkv: u64,
         8..16 => #[doc = "Optional FP32 Q RMSNorm weights `[head_dim]` (0 if disabled)."] q_norm: u64,
         16..24 => #[doc = "Optional FP32 K RMSNorm weights `[head_dim]` (0 if disabled)."] k_norm: u64,
@@ -104,7 +121,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 72-byte by-value parameter block for `launch_eagle3_dual_rmsnorm_concat` (fast & generic variants).
-    pub struct Eagle3DualRmsnormConcatParams (size = 72, align = 8) {
+    pub struct Eagle3DualRmsnormConcatParams (size = 72, align = 8, ptrs = [("h_state", 0), ("embed", 8), ("hidden_ln_w", 16), ("input_ln_w", 24), ("qkv_in_2h", 32), ("residual_out", 40)]) {
         0..8 => #[doc = "Input FP16 target hidden state `[m, hidden]`."] h_state: u64,
         8..16 => #[doc = "Input FP16 token embedding `[m, hidden]`."] embed: u64,
         16..24 => #[doc = "FP32 hidden-state RMSNorm weights `[hidden]`."] hidden_ln_w: u64,
@@ -122,7 +139,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 104-byte by-value parameter block for Layer-1 `launch_real_ple_gate_conv_add`.
-    pub struct RealPleGateConvAddParams (size = 104, align = 8) {
+    pub struct RealPleGateConvAddParams (size = 104, align = 8, ptrs = [("ple_key", 0), ("ple_val", 8), ("x_hc_inout", 16), ("norm_key_w", 24), ("norm_query_w", 32), ("norm_conv_w", 40), ("conv_w", 48), ("conv_hist", 56)]) {
         0..8 => #[doc = "Input FP16 PLE key tensor `[4, hidden]`."] ple_key: u64,
         8..16 => #[doc = "Input FP16 PLE value tensor `[4, hidden]`."] ple_val: u64,
         16..24 => #[doc = "In-place FP16 4-stream HC tensor `[4, hidden]`."] x_hc_inout: u64,
@@ -145,7 +162,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 184-byte by-value parameter block for `launch_inkling_attn_decode{_q8}_impl` (FP16/Q8, proj/direct, SK=1/4/8/16).
-    pub struct SwaAttnDecodeParams (size = 184, align = 8) {
+    pub struct SwaAttnDecodeParams (size = 184, align = 8, ptrs = [("q_in", 0), ("r_in", 8), ("gate_in", 16), ("k_cache", 24), ("v_cache", 32), ("k_scales", 40), ("v_scales", 48), ("q_clip_scale", 56), ("rel_logits_proj", 64), ("rel_clip_scale", 72), ("sinks", 80), ("out", 88), ("pos_dev", 96)]) {
         0..8 => #[doc = "Query FP16 input `[num_heads, 128]`."] q_in: u64,
         8..16 => #[doc = "Optional relative-position query FP16 input."] r_in: u64,
         16..24 => #[doc = "Optional FP16 attention output gate."] gate_in: u64,
@@ -182,7 +199,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 192-byte by-value parameter block for `launch_inkling_attn_verify{_q8}_impl` (FP16/Q8, proj/direct, SK=1/4/8/16).
-    pub struct SwaAttnVerifyParams (size = 192, align = 8) {
+    pub struct SwaAttnVerifyParams (size = 192, align = 8, ptrs = [("q_in", 0), ("r_in", 8), ("gate_in", 16), ("k_cache", 24), ("v_cache", 32), ("k_scales", 40), ("v_scales", 48), ("q_clip_scale", 56), ("rel_logits_proj", 64), ("rel_clip_scale", 72), ("sinks", 80), ("out", 88)]) {
         0..8 => #[doc = "Batched FP16 queries `[m, q_stride]`."] q_in: u64,
         8..16 => #[doc = "Optional batched FP16 relative queries."] r_in: u64,
         16..24 => #[doc = "Optional batched FP16 attention output gate."] gate_in: u64,
@@ -221,7 +238,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 128-byte by-value parameter block for head_dim=256 `launch_qwen38_qknorm_prope_kvwrite_impl`.
-    pub struct QknormPropeKvwriteParams (size = 128, align = 8) {
+    pub struct QknormPropeKvwriteParams (size = 128, align = 8, ptrs = [("qkv", 0), ("q_norm", 8), ("k_norm", 16), ("rope_cos", 24), ("rope_sin", 32), ("q_out", 40), ("k_pages", 48), ("k_scales", 56), ("v_pages", 64), ("v_scales", 72), ("page_table", 80), ("pos_start_dev", 88)]) {
         0..8 => #[doc = "Input FP16 packed QKV buffer `[m, qkv_dim]`."] qkv: u64,
         8..16 => #[doc = "Optional FP32 Q RMSNorm weights `[256]`."] q_norm: u64,
         16..24 => #[doc = "Optional FP32 K RMSNorm weights `[256]`."] k_norm: u64,
@@ -247,7 +264,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 192-byte by-value parameter block for fused `launch_qwen38_qknorm_prope_kvwrite_with_idx_impl`.
-    pub struct QknormPropeKvwriteWithIdxParams (size = 192, align = 8) {
+    pub struct QknormPropeKvwriteWithIdxParams (size = 192, align = 8, ptrs = [("qkv", 0), ("q_norm", 8), ("k_norm", 16), ("rope_cos", 24), ("rope_sin", 32), ("q_out", 40), ("k_pages", 48), ("k_scales", 56), ("v_pages", 64), ("v_scales", 72), ("page_table", 80), ("pos_start_dev", 88), ("idx_qk_f16", 96), ("idx_q_norm", 104), ("idx_k_norm", 112), ("q_idx_out", 120), ("k_idx_cache", 128)]) {
         0..8 => #[doc = "Input FP16 packed QKV buffer `[m, qkv_dim]`."] qkv: u64,
         8..16 => #[doc = "Optional FP32 Q RMSNorm weights `[256]`."] q_norm: u64,
         16..24 => #[doc = "Optional FP32 K RMSNorm weights `[256]`."] k_norm: u64,
@@ -284,7 +301,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 152-byte by-value parameter block for dual-source USM sparse head_dim=256 GQA decode and split-KV Stage 1.
-    pub struct GqaUsmSparseDecode256Params (size = 152, align = 8) {
+    pub struct GqaUsmSparseDecode256Params (size = 152, align = 8, ptrs = [("q_rot", 0), ("attn_gate", 8), ("k_pages_v", 16), ("k_scales_v", 24), ("v_pages_v", 32), ("v_scales_v", 40), ("page_table_v", 48), ("k_pages_h", 56), ("k_scales_h", 64), ("v_pages_h", 72), ("v_scales_h", 80), ("page_table_h", 88), ("row_slots", 96), ("row_counts", 104), ("out", 112)]) {
         0..8 => #[doc = "Rotated FP16 queries `[m, q_dim]`."] q_rot: u64,
         8..16 => #[doc = "Optional FP16 attention output gate (unused in split-S1)."] attn_gate: u64,
         16..24 => #[doc = "VRAM tier INT8 K pages."] k_pages_v: u64,
@@ -313,7 +330,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 128-byte by-value parameter block for MoE router Stage-2 Top-K + hot-pack (`M=1` fast 256/512 & batched `M=1..8`).
-    pub struct MoeRouter512Stage2Params (size = 128, align = 8) {
+    pub struct MoeRouter512Stage2Params (size = 128, align = 8, ptrs = [("x", 0), ("logits_scratch", 8), ("out_ids", 16), ("out_wts", 24), ("out_k_eff", 32), ("shared_gate_w", 40), ("mlp_hc_post", 48), ("out_shared_hc_post", 56), ("slot_table_layer", 64), ("out_hot_slots", 72), ("out_hot_wts", 80)]) {
         0..8 => #[doc = "Input FP16 activations `[m, hidden]`."] x: u64,
         8..16 => #[doc = "Stage-1 router FP32 logits `[m, num_experts]`."] logits_scratch: u64,
         16..24 => #[doc = "Output selected expert IDs `[m, top_k]`."] out_ids: u64,
@@ -340,7 +357,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 120-byte by-value parameter block for `M=2..4` MoE router Stage-2 Top-K + `DeviceHotBatchMeta` builder.
-    pub struct MoeRouter512Stage2MetaParams (size = 120, align = 8) {
+    pub struct MoeRouter512Stage2MetaParams (size = 120, align = 8, ptrs = [("x", 0), ("logits_scratch", 8), ("out_ids", 16), ("out_wts", 24), ("out_k_eff", 32), ("shared_gate_w", 40), ("mlp_hc_post", 48), ("out_shared_hc_post", 56), ("slot_table_layer", 64), ("out_batch_meta", 72)]) {
         0..8 => #[doc = "Input FP16 activations `[m, hidden]`."] x: u64,
         8..16 => #[doc = "Stage-1 router FP32 logits `[m, num_experts]`."] logits_scratch: u64,
         16..24 => #[doc = "Output selected expert IDs `[m, top_k]`."] out_ids: u64,
@@ -366,7 +383,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 168-byte by-value parameter block for 1-stage `M=2..4` `launch_moe_w4a16_down_mb_hc_inject_ordered`.
-    pub struct MoeW4a16DownMbHcInjectParams (size = 168, align = 8) {
+    pub struct MoeW4a16DownMbHcInjectParams (size = 168, align = 8, ptrs = [("x_mid", 0), ("experts_qw", 8), ("experts_sc", 16), ("group_slots", 24), ("group_tok_cnt", 32), ("tok_hot_cnt", 40), ("group_pair_ids", 48), ("group_tok_wts", 56), ("x_hc", 64), ("mlp_post", 72), ("shared_out", 80), ("sh_post", 88), ("shared_mid", 96), ("shared_dn_qw", 104), ("shared_dn_sc", 112)]) {
         0..8 => #[doc = "Input FP16 routed expert intermediate activations."] x_mid: u64,
         8..16 => #[doc = "Hot-bank packed `W4A16_G128` down weights."] experts_qw: u64,
         16..24 => #[doc = "Hot-bank FP16 down quantization scales."] experts_sc: u64,
@@ -397,7 +414,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 136-byte by-value parameter block for `launch_dhc4_{q8_}fused_norm_down_silu_rows`.
-    pub struct Dhc4NormDownSiluParams (size = 136, align = 8) {
+    pub struct Dhc4NormDownSiluParams (size = 136, align = 8, ptrs = [("x_hc", 0), ("hc_norm_w", 8), ("inject_w_f16", 16), ("down_w", 24), ("down_s", 32), ("out_normed", 40), ("out_mid_pad", 48), ("out_post", 56), ("prev_block_out", 64), ("prev_h_post", 72), ("x_hc_injected_out", 80)]) {
         0..8 => #[doc = "Input 4-stream FP16 HC tensor `[m, 4, hidden]`."] x_hc: u64,
         8..16 => #[doc = "FP32 RMSNorm weights `[4, hidden]`."] hc_norm_w: u64,
         16..24 => #[doc = "Optional FP16 post-injection projection weights."] inject_w_f16: u64,
@@ -426,7 +443,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 128-byte by-value parameter block for `launch_gdn_recurrent_{m1,m2_pingpong,batched,batched_pingpong}`.
-    pub struct GdnRecurrentBatchedParams (size = 128, align = 8) {
+    pub struct GdnRecurrentBatchedParams (size = 128, align = 8, ptrs = [("qkv_conv", 0), ("z", 8), ("a", 16), ("b", 24), ("a_log", 32), ("dt_bias", 40), ("norm_w", 48), ("rec_src", 56), ("rec_dst", 64), ("out", 72)]) {
         0..8 => #[doc = "Input FP16 Conv1D+SiLU QKV activations `[m, qkv_stride]`."] qkv_conv: u64,
         8..16 => #[doc = "Optional FP16 output gate tensor `[m, v_dim]`."] z: u64,
         16..24 => #[doc = "Input FP16 decay-gate `a` projections `[m, num_v_heads]`."] a: u64,
@@ -451,7 +468,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 200-byte by-value parameter block for `launch_inkling_attn_prep_store_q8_impl` (local & global variants).
-    pub struct InklingAttnPrepStoreQ8Params (size = 200, align = 8) {
+    pub struct InklingAttnPrepStoreQ8Params (size = 200, align = 8, ptrs = [("qrgs", 0), ("k_proj", 8), ("v_proj", 16), ("in_k", 24), ("in_v", 32), ("k_sconv_w", 40), ("v_sconv_w", 48), ("k_sconv_proj", 56), ("v_sconv_proj", 64), ("k_ring", 72), ("v_ring", 80), ("q_clip_scale", 88), ("rel_clip_scale", 96), ("k_cache", 104), ("k_scales", 112), ("v_cache", 120), ("v_scales", 128), ("pos_dev", 136)]) {
         0..8 => #[doc = "Combined Q/R/G/S FP16 projection buffer (updated in-place)."] qrgs: u64,
         8..16 => #[doc = "Projected FP16 K tensor."] k_proj: u64,
         16..24 => #[doc = "Projected FP16 V tensor."] v_proj: u64,
@@ -489,7 +506,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 152-byte unified by-value parameter block for grouped MoE Gate+Up+SwiGLU & Up+ReLU2 kernels across W3A16, W4A16, W4A16_G32_ASYM, NVFP4, and MXFP4.
-    pub struct MoeGroupedGateUpParams (size = 152, align = 8) {
+    pub struct MoeGroupedGateUpParams (size = 152, align = 8, ptrs = [("x", 0), ("experts_qw", 8), ("experts_sc", 16), ("experts_global_scales", 24), ("experts_bias", 32), ("group_slots", 40), ("group_tok_cnt", 48), ("group_tok_ids", 56), ("group_pair_ids", 64), ("out_mid", 72)]) {
         0..8 => #[doc = "Input FP16 activations `[m, hidden]`."] x: u64,
         8..16 => #[doc = "Packed quantized expert gate+up (or up) weights."] experts_qw: u64,
         16..24 => #[doc = "Expert quantization scales (FP16 for W3/W4/W4G32, uint8 for NVFP4/MXFP4)."] experts_sc: u64,
@@ -520,7 +537,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 136-byte unified by-value parameter block for grouped MoE Down Stage-1 kernels across W3A16, W4A16, W4A16_G32_ASYM, NVFP4, and MXFP4.
-    pub struct MoeGroupedDownStage1Params (size = 136, align = 8) {
+    pub struct MoeGroupedDownStage1Params (size = 136, align = 8, ptrs = [("x_mid", 0), ("experts_qw", 8), ("experts_sc", 16), ("experts_global_scales", 24), ("experts_bias", 32), ("group_slots", 40), ("group_tok_cnt", 48), ("group_pair_ids", 56), ("group_tok_wts", 64), ("pair_out_half", 72)]) {
         0..8 => #[doc = "Input FP16 intermediate activations."] x_mid: u64,
         8..16 => #[doc = "Packed quantized expert down weights."] experts_qw: u64,
         16..24 => #[doc = "Expert quantization scales (FP16 for W3/W4/W4G32, uint8 for NVFP4/MXFP4)."] experts_sc: u64,
@@ -548,7 +565,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 128-byte by-value parameter block for `launch_dflash2_fused_qkv_bidir_attn_dev`.
-    pub struct Dflash2FusedQkvBidirAttnParams (size = 128, align = 8) {
+    pub struct Dflash2FusedQkvBidirAttnParams (size = 128, align = 8, ptrs = [("qkv", 0), ("q_norm", 8), ("k_norm", 16), ("rope_lo", 24), ("rope_hi", 32), ("k_ctx", 40), ("v_ctx", 48), ("attn_out", 56), ("pos_ctx_dev", 64)]) {
         0..8 => #[doc = "Interleaved FP16 block QKV buffer `[block_size, qkv_dim]`."] qkv: u64,
         8..16 => #[doc = "Optional FP32 per-head Q RMSNorm weights `[128]`."] q_norm: u64,
         16..24 => #[doc = "Optional FP32 per-head K RMSNorm weights `[128]`."] k_norm: u64,
@@ -577,7 +594,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 136-byte by-value parameter block for `M=1` `launch_moe_down_accum_hc_inject_impl`.
-    pub struct MoeW4a16DownAccumHcInjectParams (size = 136, align = 8) {
+    pub struct MoeW4a16DownAccumHcInjectParams (size = 136, align = 8, ptrs = [("x_mid", 0), ("experts_qw", 8), ("experts_sc", 16), ("active_expert_ids", 24), ("active_expert_weights", 32), ("x_hc", 40), ("mlp_post", 48), ("shared_out", 56), ("sh_post", 64), ("shared_mid", 72), ("shared_dn_qw", 80), ("shared_dn_sc", 88)]) {
         0..8 => #[doc = "Input FP16 routed expert intermediate activations `[num_active, inter]`."] x_mid: u64,
         8..16 => #[doc = "Hot-bank packed `W4A16_G128` down weights."] experts_qw: u64,
         16..24 => #[doc = "Hot-bank FP16 down quantization scales."] experts_sc: u64,
@@ -603,7 +620,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 112-byte by-value parameter block shared by `launch_moe_w4a16_down_reduce_stage2_hc_inject_impl` and `_shared_dn_impl`.
-    pub struct MoeDownReduceHcInjectParams (size = 112, align = 8) {
+    pub struct MoeDownReduceHcInjectParams (size = 112, align = 8, ptrs = [("pair_out_half", 0), ("tok_hot_cnt", 8), ("tok_hot_pair_ids", 16), ("x_hc", 24), ("mlp_post", 32), ("shared_out", 40), ("sh_post", 48), ("shared_mid", 56), ("shared_dn_qw", 64), ("shared_dn_sc", 72)]) {
         0..8 => #[doc = "Stage-1 per-pair FP16 partial outputs."] pair_out_half: u64,
         8..16 => #[doc = "Active hot pair count per token `[m]`."] tok_hot_cnt: u64,
         16..24 => #[doc = "Hot pair IDs per token `[m, top_k]`."] tok_hot_pair_ids: u64,
@@ -627,7 +644,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 128-byte by-value parameter block shared by `launch_moe_nvfp4_down_sconv_res_impl` and `launch_inkling_moe_down_sconv_res`.
-    pub struct MoeDownSconvResParams (size = 128, align = 8) {
+    pub struct MoeDownSconvResParams (size = 128, align = 8, ptrs = [("x_mid", 0), ("experts_qw", 8), ("experts_sc", 16), ("experts_global_scales", 24), ("active_expert_ids", 32), ("active_expert_weights", 40), ("w_static", 48), ("ring", 56), ("res_in", 64), ("out", 72), ("pos_dev", 80)]) {
         0..8 => #[doc = "Input FP16 intermediate activations `[num_active, inter]`."] x_mid: u64,
         8..16 => #[doc = "Packed expert down weights."] experts_qw: u64,
         16..24 => #[doc = "Expert quantization scales (uint8 for NVFP4, FP16 for Inkling W4A16)."] experts_sc: u64,
@@ -652,7 +669,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 120-byte by-value parameter block for `launch_inkling_depth_norm` (fast single/batched & generic variants).
-    pub struct InklingDepthNormParams (size = 120, align = 8) {
+    pub struct InklingDepthNormParams (size = 120, align = 8, ptrs = [("x", 0), ("blocks", 8), ("queries", 16), ("norm0", 24), ("norm1", 32), ("norm2", 40), ("out0", 48), ("out1", 56), ("out2", 64), ("partial_out", 72)]) {
         0..8 => #[doc = "Input FP16 hidden states `[batch_m, hidden]`."] x: u64,
         8..16 => #[doc = "Optional FP16 AttnRes block history `[n_blocks, batch_m, hidden]`."] blocks: u64,
         16..24 => #[doc = "Optional FP32 depth-attention query weights `[n_out, hidden]`."] queries: u64,
@@ -677,7 +694,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 192-byte by-value parameter block shared by all 4 stages of `launch_inkling_controller_v2`.
-    pub struct InklingControllerV2Params (size = 192, align = 8) {
+    pub struct InklingControllerV2Params (size = 192, align = 8, ptrs = [("x0", 0), ("x1", 8), ("x2", 16), ("saved", 24), ("prior_last", 32), ("cp_q0", 40), ("cp_q1", 48), ("cp_q2", 56), ("w_down", 64), ("w_up_forget", 72), ("w_up_gain", 80), ("norm0", 88), ("norm1", 96), ("norm2", 104), ("out0", 112), ("out1", 120), ("out2", 128), ("msg_scratch", 136), ("cat_scratch", 144), ("d_scratch", 152)]) {
         0..8 => #[doc = "Stream-0 FP16 current hidden state."] x0: u64,
         8..16 => #[doc = "Optional stream-1 FP16 current hidden state."] x1: u64,
         16..24 => #[doc = "Optional stream-2 FP16 current hidden state."] x2: u64,
@@ -711,7 +728,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 112-byte by-value parameter block for `launch_inkling_qrgs_kv_w4a16`.
-    pub struct InklingQrgsKvW4a16Params (size = 112, align = 8) {
+    pub struct InklingQrgsKvW4a16Params (size = 112, align = 8, ptrs = [("in_q", 0), ("in_k", 8), ("in_v", 16), ("qrgs_w", 24), ("qrgs_s", 32), ("wk_w", 40), ("wk_s", 48), ("wv_w", 56), ("wv_s", 64), ("qrgs_out", 72), ("k_out", 80), ("v_out", 88)]) {
         0..8 => #[doc = "Query stream FP16 input `[hidden]`."] in_q: u64,
         8..16 => #[doc = "Key stream FP16 input `[hidden]`."] in_k: u64,
         16..24 => #[doc = "Value stream FP16 input `[hidden]`."] in_v: u64,
@@ -733,7 +750,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 112-byte unified by-value parameter block for `M=1` active-expert MoE Gate+Up+SwiGLU & Up+ReLU2 kernels across W3A16, W4A16, W4A16_G32_ASYM, NVFP4, and MXFP4.
-    pub struct MoeM1GateUpParams (size = 112, align = 8) {
+    pub struct MoeM1GateUpParams (size = 112, align = 8, ptrs = [("x", 0), ("experts_qw", 8), ("experts_sc", 16), ("experts_global_scales", 24), ("experts_bias", 32), ("active_expert_ids", 40), ("out_mid", 48)]) {
         0..8 => #[doc = "Input FP16 activation vector `[hidden]`."] x: u64,
         8..16 => #[doc = "Packed quantized expert gate+up (or up) weights."] experts_qw: u64,
         16..24 => #[doc = "Expert quantization scales (FP16 for W3/W4/W4G32, uint8 for NVFP4/MXFP4)."] experts_sc: u64,
@@ -757,7 +774,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 112-byte unified by-value parameter block for `M=1` active-expert MoE Down+Accum kernels across W3A16, W4A16, W4A16_G32_ASYM, NVFP4, and MXFP4.
-    pub struct MoeM1DownAccumParams (size = 112, align = 8) {
+    pub struct MoeM1DownAccumParams (size = 112, align = 8, ptrs = [("x_mid", 0), ("experts_qw", 8), ("experts_sc", 16), ("experts_global_scales", 24), ("experts_bias", 32), ("active_expert_ids", 40), ("active_expert_weights", 48), ("residual_add", 56), ("y", 64)]) {
         0..8 => #[doc = "Input FP16 intermediate activations `[num_active, inter]`."] x_mid: u64,
         8..16 => #[doc = "Packed quantized expert down weights."] experts_qw: u64,
         16..24 => #[doc = "Expert quantization scales (FP16 for W3/W4/W4G32, uint8 for NVFP4/MXFP4)."] experts_sc: u64,
@@ -780,7 +797,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 88-byte by-value parameter block for `launch_mla_rope_kv_write`.
-    pub struct MlaRopeKvWriteParams (size = 88, align = 8) {
+    pub struct MlaRopeKvWriteParams (size = 88, align = 8, ptrs = [("kv_a", 0), ("kv_a_norm_w", 8), ("q_b", 16), ("rope_cos", 24), ("rope_sin", 32), ("c_kv_i8", 40), ("c_kv_sc", 48), ("k_pe_f16", 56)]) {
         0..8 => #[doc = "Input FP16 packed `[c_kv(512), k_pe(64)]` projection `[m, 576]`."] kv_a: u64,
         8..16 => #[doc = "FP16 RMSNorm weights `[512]` for `c_kv`."] kv_a_norm_w: u64,
         16..24 => #[doc = "In-place FP16 query buffer `[m, n_heads, d_nope + 64]`."] q_b: u64,
@@ -800,7 +817,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 104-byte by-value parameter block for `launch_mla_absorbed_decode_impl` (single-split and multi-split).
-    pub struct MlaAbsorbedDecodeParams (size = 104, align = 8) {
+    pub struct MlaAbsorbedDecodeParams (size = 104, align = 8, ptrs = [("q_abs", 0), ("q_b", 8), ("c_kv_i8", 16), ("c_kv_sc", 24), ("k_pe_f16", 32), ("o_latent", 40), ("part_o", 48), ("part_m", 56), ("part_l", 64)]) {
         0..8 => #[doc = "Absorbed FP16 query `[m, n_heads, 512]`."] q_abs: u64,
         8..16 => #[doc = "Query buffer providing rotated `q_pe` tail `[m, n_heads, d_qk]`."] q_b: u64,
         16..24 => #[doc = "Compressed INT8 latent KV cache `[max_ctx, 512]`."] c_kv_i8: u64,
@@ -823,7 +840,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 120-byte by-value parameter block shared by `launch_mla_flash_prefill` and `launch_mla_unabsorbed_flash_prefill_slab_impl`.
-    pub struct MlaFlashPrefillParams (size = 120, align = 8) {
+    pub struct MlaFlashPrefillParams (size = 120, align = 8, ptrs = [("q_abs", 0), ("q_b", 8), ("kv_b", 16), ("c_kv_i8", 24), ("c_kv_sc", 32), ("k_pe_f16", 40), ("state_o", 48), ("state_m", 56), ("state_l", 64), ("out", 72)]) {
         0..8 => #[doc = "Absorbed FP16 query (`0` for unabsorbed slab)."] q_abs: u64,
         8..16 => #[doc = "Full or PE FP16 query buffer `[m, n_heads, d_qk]`."] q_b: u64,
         16..24 => #[doc = "Expanded FP16 KV slab (`0` for absorbed)."] kv_b: u64,
@@ -849,7 +866,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 104-byte by-value parameter block for `launch_moe_router_512_topk_prefill` Stage 2.
-    pub struct MoeRouter512PrefillParams (size = 104, align = 8) {
+    pub struct MoeRouter512PrefillParams (size = 104, align = 8, ptrs = [("x", 0), ("logits_scratch", 8), ("out_ids", 16), ("out_wts", 24), ("out_k_eff", 32), ("shared_gate_w", 40), ("mlp_hc_post", 48), ("out_shared_hc_post", 56)]) {
         0..8 => #[doc = "Input FP16 activations `[m, hidden]`."] x: u64,
         8..16 => #[doc = "Stage-1 FP32 router logits `[m, num_experts]`."] logits_scratch: u64,
         16..24 => #[doc = "Output selected expert IDs `[m, top_k]`."] out_ids: u64,
@@ -873,7 +890,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 104-byte by-value parameter block for `launch_moe_build_prefill_hot_meta_dev`.
-    pub struct MoeBuildPrefillHotMetaParams (size = 104, align = 8) {
+    pub struct MoeBuildPrefillHotMetaParams (size = 104, align = 8, ptrs = [("d_routed_ids", 0), ("d_routed_wts", 8), ("d_k_eff", 16), ("d_slot_table_layer", 24), ("group_slots", 32), ("group_tok_cnt", 40), ("group_tok_ids", 48), ("group_pair_ids", 56), ("group_tok_wts", 64), ("tok_hot_cnt", 72), ("tok_hot_pair_ids", 80)]) {
         0..8 => #[doc = "Routed expert IDs `[m, top_k]`."] d_routed_ids: u64,
         8..16 => #[doc = "Routed FP32 weights `[m, top_k]`."] d_routed_wts: u64,
         16..24 => #[doc = "Optional effective-K counts `[m]`."] d_k_eff: u64,
@@ -894,7 +911,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 88-byte by-value parameter block shared by both stages of `launch_inkling_moe_router_topk`.
-    pub struct InklingMoeRouterTopkParams (size = 88, align = 8) {
+    pub struct InklingMoeRouterTopkParams (size = 88, align = 8, ptrs = [("x", 0), ("router_weight", 8), ("router_bias", 16), ("logits_scratch", 24), ("out_expert_ids", 32), ("out_expert_weights", 40), ("k_eff_accum", 48)]) {
         0..8 => #[doc = "Input FP16 activations `[batch_m, hidden]`."] x: u64,
         8..16 => #[doc = "FP16 router weights `[num_experts, hidden]`."] router_weight: u64,
         16..24 => #[doc = "Optional FP32 router bias `[num_experts]`."] router_bias: u64,
@@ -915,7 +932,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 128-byte by-value parameter block for `launch_gdn_restore_and_replay_36l_impl`.
-    pub struct GdnRestoreReplay36lParams (size = 128, align = 8) {
+    pub struct GdnRestoreReplay36lParams (size = 128, align = 8, ptrs = [("d_layer_weights", 0), ("conv_snap", 8), ("conv_base", 16), ("rec_snap", 24), ("rec_base", 32), ("replay_qkv", 40), ("replay_a", 48), ("replay_b", 56)]) {
         0..8 => #[doc = "Device pointer table of `GdnReplayLayerPtrs[num_layers]`."] d_layer_weights: u64,
         8..16 => #[doc = "Snapshot FP16 4-slot conv1d ring across layers."] conv_snap: u64,
         16..24 => #[doc = "Active FP16 4-slot conv1d ring across layers."] conv_base: u64,
@@ -943,7 +960,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 112-byte by-value parameter block for `launch_gdn_ab_conv1d_silu_fused_impl`.
-    pub struct GdnAbConv1dSiluParams (size = 112, align = 8) {
+    pub struct GdnAbConv1dSiluParams (size = 112, align = 8, ptrs = [("x", 0), ("wa", 8), ("wb", 16), ("out_a", 24), ("out_b", 32), ("qkv_in", 40), ("conv_w", 48), ("conv_bias", 56), ("conv_state", 64), ("qkv_out", 72), ("ring_pos_dev", 80)]) {
         0..8 => #[doc = "Input FP16 hidden states `[m, hidden]`."] x: u64,
         8..16 => #[doc = "FP16 `a` projection weights `[num_v_heads, hidden]`."] wa: u64,
         16..24 => #[doc = "FP16 `b` projection weights `[num_v_heads, hidden]`."] wb: u64,
@@ -966,7 +983,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 128-byte by-value parameter block shared by Stage A and Stage B of `launch_gdn_chunked_prefill_impl`.
-    pub struct GdnChunkedPrefillParams (size = 128, align = 8) {
+    pub struct GdnChunkedPrefillParams (size = 128, align = 8, ptrs = [("qkv_conv", 0), ("z", 8), ("a", 16), ("b", 24), ("a_log", 32), ("dt_bias", 40), ("norm_w", 48), ("rec_state", 56), ("out", 64)]) {
         0..8 => #[doc = "Input FP16 Conv1D+SiLU QKV activations `[m, qkv_stride]`."] qkv_conv: u64,
         8..16 => #[doc = "Optional FP16 output gate tensor `[m, v_dim]`."] z: u64,
         16..24 => #[doc = "Input FP16 decay-gate `a` projections `[m, num_v_heads]`."] a: u64,
@@ -991,7 +1008,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 104-byte by-value parameter block shared by `launch_gqa_flash_decoding_slm` and `launch_gqa_group_flash_decoding` (`Q8_0` & `Q4_0`).
-    pub struct GqaFlashDecodeParams (size = 104, align = 8) {
+    pub struct GqaFlashDecodeParams (size = 104, align = 8, ptrs = [("q_rot", 0), ("k_pages", 8), ("k_scales", 16), ("v_pages", 24), ("v_scales", 32), ("page_table", 40), ("attn_out", 48), ("pos_start_dev", 56)]) {
         0..8 => #[doc = "Rotated FP16 queries `[m, q_dim]`."] q_rot: u64,
         8..16 => #[doc = "Quantized paged K cache storage."] k_pages: u64,
         16..24 => #[doc = "FP16 paged K per-head scales."] k_scales: u64,
@@ -1014,7 +1031,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 104-byte by-value parameter block for single-tier sparse head_dim=256 GQA decode and split-KV Stage 1.
-    pub struct GqaSparseDecode256Params (size = 104, align = 8) {
+    pub struct GqaSparseDecode256Params (size = 104, align = 8, ptrs = [("q_rot", 0), ("attn_gate", 8), ("k_pages", 16), ("k_scales", 24), ("v_pages", 32), ("v_scales", 40), ("page_table", 48), ("row_slots", 56), ("row_counts", 64), ("out", 72)]) {
         0..8 => #[doc = "Rotated FP16 queries `[m, q_dim]`."] q_rot: u64,
         8..16 => #[doc = "Optional FP16 attention output gate (`0` if unused or split-S1)."] attn_gate: u64,
         16..24 => #[doc = "INT8 paged K cache storage."] k_pages: u64,
@@ -1036,7 +1053,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 112-byte by-value parameter block shared by single-row and batched QSA indexer score + radix Top-K stages.
-    pub struct QsaIndexerScoreTopkParams (size = 112, align = 8) {
+    pub struct QsaIndexerScoreTopkParams (size = 112, align = 8, ptrs = [("q_idx", 0), ("k_idx", 8), ("k_idx_causal", 16), ("head_weights", 24), ("scores_scratch", 32), ("out_indices", 40), ("out_count", 48), ("step_buf", 56), ("pos_start_dev", 64)]) {
         0..8 => #[doc = "FP32 indexer queries `[m, 4, 128]`."] q_idx: u64,
         8..16 => #[doc = "FP32 compressed indexer keys `[n_bid, 128]`."] k_idx: u64,
         16..24 => #[doc = "Optional batched FP32 causal partial-block keys `[m, 128]`."] k_idx_causal: u64,
@@ -1061,7 +1078,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 112-byte by-value parameter block for `launch_qkv_bias_rope_kvwrite_64`.
-    pub struct QkvBiasRopeKvwrite64Params (size = 112, align = 8) {
+    pub struct QkvBiasRopeKvwrite64Params (size = 112, align = 8, ptrs = [("qkv", 0), ("qkv_bias", 8), ("rope_cos", 16), ("rope_sin", 24), ("q_out", 32), ("k_pages", 40), ("k_scales", 48), ("v_pages", 56), ("v_scales", 64), ("page_table", 72)]) {
         0..8 => #[doc = "Packed FP16 QKV input `[m, qkv_dim]`."] qkv: u64,
         8..16 => #[doc = "Optional FP16 QKV bias `[qkv_dim]`."] qkv_bias: u64,
         16..24 => #[doc = "FP16 RoPE cosine table."] rope_cos: u64,
@@ -1085,7 +1102,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 112-byte by-value parameter block shared by `launch_gqa64_sink_decode_impl` and `launch_gqa64_sink_prefill`.
-    pub struct Gqa64SinkParams (size = 112, align = 8) {
+    pub struct Gqa64SinkParams (size = 112, align = 8, ptrs = [("q_rot", 0), ("k_pages", 8), ("k_scales", 16), ("v_pages", 24), ("v_scales", 32), ("page_table", 40), ("sinks", 48), ("out", 56)]) {
         0..8 => #[doc = "Rotated FP16 queries `[m, q_dim]`."] q_rot: u64,
         8..16 => #[doc = "INT8 paged/ring K cache storage."] k_pages: u64,
         16..24 => #[doc = "FP16 paged/ring K scales."] k_scales: u64,
@@ -1111,7 +1128,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 40-byte by-value parameter block for `launch_dflash2_rmsnorm_f32_to_f16_fast`.
-    pub struct Dflash2RmsnormF32ToF16Params (size = 40, align = 8) {
+    pub struct Dflash2RmsnormF32ToF16Params (size = 40, align = 8, ptrs = [("x_f32", 0), ("weight", 8), ("out_f16", 16)]) {
         0..8 => #[doc = "Input FP32 residual tensor `[m, hidden]`."] x_f32: u64,
         8..16 => #[doc = "FP32 RMSNorm weights `[hidden]`."] weight: u64,
         16..24 => #[doc = "Output FP16 normalized tensor `[m, hidden]`."] out_f16: u64,
@@ -1124,7 +1141,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 96-byte by-value parameter block for `launch_dflash2_fused_rmsnorm_conv_prep_impl`.
-    pub struct Dflash2FusedRmsnormConvPrepParams (size = 96, align = 8) {
+    pub struct Dflash2FusedRmsnormConvPrepParams (size = 96, align = 8, ptrs = [("residual_f32", 0), ("norm_w", 8), ("conv_base", 16), ("conv_proj_w", 24), ("conv_proj_s", 32), ("out_delta_kernels", 40), ("out_conv_f16", 48), ("out_norm_f16", 56)]) {
         0..8 => #[doc = "Input FP32 residual tensor `[block_size, hidden]`."] residual_f32: u64,
         8..16 => #[doc = "FP32 RMSNorm weights `[hidden]`."] norm_w: u64,
         16..24 => #[doc = "FP16 base 2-tap conv weights."] conv_base: u64,
@@ -1146,7 +1163,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 104-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill.
-    pub struct Gqa256Params (size = 104, align = 8) {
+    pub struct Gqa256Params (size = 104, align = 8, ptrs = [("q_rot", 0), ("attn_gate", 8), ("k_pages", 16), ("k_scales", 24), ("v_pages", 32), ("v_scales", 40), ("page_table", 48), ("pos_start_dev", 56), ("out", 64)]) {
         0..8 => #[doc = "Rotated FP16 queries `[m, n_heads * 256]`."] q_rot: u64,
         8..16 => #[doc = "Optional FP16 attention output gate (`0` if unused or split-S1)."] attn_gate: u64,
         16..24 => #[doc = "INT8 paged K cache storage."] k_pages: u64,
@@ -1169,7 +1186,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 88-byte by-value parameter block for head_dim=128 XMX causal GQA prefill (`Q8_0` or `Q4_0`).
-    pub struct GqaXmxPrefill128Params (size = 88, align = 8) {
+    pub struct GqaXmxPrefill128Params (size = 88, align = 8, ptrs = [("q_rot", 0), ("k_pages", 8), ("k_scales", 16), ("v_pages", 24), ("v_scales", 32), ("page_table", 40), ("attn_out", 48)]) {
         0..8 => #[doc = "Rotated FP16 queries `[m, n_heads * 128]`."] q_rot: u64,
         8..16 => #[doc = "Quantized paged K cache storage."] k_pages: u64,
         16..24 => #[doc = "FP16 paged K quantization scales."] k_scales: u64,
@@ -1190,7 +1207,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 88-byte by-value parameter block shared by single-row and batched QSA indexer Q/K prep kernels.
-    pub struct QsaIndexerPrepQkParams (size = 88, align = 8) {
+    pub struct QsaIndexerPrepQkParams (size = 88, align = 8, ptrs = [("qk_f16", 0), ("q_norm", 8), ("k_norm", 16), ("q_idx_out", 24), ("k_idx_cache", 32), ("k_idx_causal_out", 40), ("pos_start_dev", 48)]) {
         0..8 => #[doc = "Input FP16 packed indexer Q/K tensor `[m, 5 * 128]`."] qk_f16: u64,
         8..16 => #[doc = "Optional FP32 Q RMSNorm weights `[128]`."] q_norm: u64,
         16..24 => #[doc = "Optional FP32 K RMSNorm weights `[128]`."] k_norm: u64,
@@ -1211,7 +1228,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 80-byte by-value parameter block for `launch_dflash2_kv_append`.
-    pub struct Dflash2KvAppendParams (size = 80, align = 8) {
+    pub struct Dflash2KvAppendParams (size = 80, align = 8, ptrs = [("kv_in", 0), ("k_norm", 8), ("rope_lo", 16), ("rope_hi", 24), ("k_ctx", 32), ("v_ctx", 40)]) {
         0..8 => #[doc = "Projected FP16 context K/V input buffer `[m, 2 * n_kv_heads * 128]`."] kv_in: u64,
         8..16 => #[doc = "Optional FP32 per-head K RMSNorm weight `[128]`."] k_norm: u64,
         16..24 => #[doc = "Optional FP32 2D factored RoPE low-frequency table."] rope_lo: u64,
@@ -1231,7 +1248,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 80-byte by-value parameter block for `launch_dflash2_fused_conv_finish_rmsnorm_fast`.
-    pub struct Dflash2FusedConvFinishRmsnormParams (size = 80, align = 8) {
+    pub struct Dflash2FusedConvFinishRmsnormParams (size = 80, align = 8, ptrs = [("x_in", 0), ("base_kernel_finish", 8), ("delta_kernels", 16), ("residual_f32", 24), ("norm_w", 32), ("out_norm_f16", 40)]) {
         0..8 => #[doc = "Sublayer FP16 output buffer `[block_size, hidden]`."] x_in: u64,
         8..16 => #[doc = "Optional finish-side base conv kernel weights (`0` if no conv)."] base_kernel_finish: u64,
         16..24 => #[doc = "Optional delta conv kernels from prep stage (`0` if no conv)."] delta_kernels: u64,
@@ -1251,7 +1268,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 88-byte by-value parameter block shared by `launch_mla_router_noaux_tc` and `launch_mla_router_select_m1`.
-    pub struct MlaRouterNoAuxTcParams (size = 88, align = 8) {
+    pub struct MlaRouterNoAuxTcParams (size = 88, align = 8, ptrs = [("x", 0), ("gate_w", 8), ("logits", 16), ("e_bias", 24), ("out_ids", 32), ("out_wts", 40), ("out_keff", 48)]) {
         0..8 => #[doc = "Input FP16 normalized hidden states `[m, hidden]` (`0` for `select_m1`)."] x: u64,
         8..16 => #[doc = "FP16 router weights `[num_experts, hidden]` (`0` for `select_m1`)."] gate_w: u64,
         16..24 => #[doc = "Stage-1 FP32 logits (`0` for 1-stage `router_noaux_tc`)."] logits: u64,
@@ -1272,7 +1289,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 88-byte by-value parameter block shared by `launch_moe_router_stage1_with_shared_gu_impl` and `launch_moe_router_stage1_shared_gu_gate_m1`.
-    pub struct MoeRouterStage1SharedGuParams (size = 88, align = 8) {
+    pub struct MoeRouterStage1SharedGuParams (size = 88, align = 8, ptrs = [("x", 0), ("router_w", 8), ("router_bias", 16), ("logits_scratch", 24), ("shared_gu_qw", 32), ("shared_gu_sc", 40), ("shared_mid", 48)]) {
         0..8 => #[doc = "Input FP16 activations `[m, hidden]`."] x: u64,
         8..16 => #[doc = "FP16 router weights `[num_experts, hidden]`."] router_w: u64,
         16..24 => #[doc = "Optional FP32 router bias `[num_experts]`."] router_bias: u64,
@@ -1293,7 +1310,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 72-byte by-value parameter block for `launch_nemochonk_router_topk`.
-    pub struct NemoChonkRouterParams (size = 72, align = 8) {
+    pub struct NemoChonkRouterParams (size = 72, align = 8, ptrs = [("x", 0), ("router_w", 8), ("router_bias", 16), ("out_ids", 24), ("out_wts", 32)]) {
         0..8 => #[doc = "Normalized shortcut FP16 hidden states `[m, hidden]`."] x: u64,
         8..16 => #[doc = "FP16 router weights `[num_experts, hidden]`."] router_w: u64,
         16..24 => #[doc = "Optional FP32 load-balancing router biases `[num_experts]`."] router_bias: u64,
@@ -1312,7 +1329,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 88-byte by-value parameter block for `launch_gdp_step`.
-    pub struct NemoChonkGdpStepParams (size = 88, align = 8) {
+    pub struct NemoChonkGdpStepParams (size = 88, align = 8, ptrs = [("qkv_in", 0), ("dbg_in", 8), ("a_log", 16), ("dt_bias", 24), ("o_norm_w", 32), ("state", 40), ("out", 48), ("state_snaps", 56)]) {
         0..8 => #[doc = "Fused post-conv1d+SiLU FP16 `[m, n_heads * 704]`."] qkv_in: u64,
         8..16 => #[doc = "Fused FP16 `[m, n_heads * 68]` (`decay, beta, gate`)."] dbg_in: u64,
         16..24 => #[doc = "Per-head FP32 log-decay scale `[n_heads]`."] a_log: u64,
@@ -1332,7 +1349,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 88-byte by-value parameter block for `launch_dsa_mqa256_fwd`.
-    pub struct DsaMqa256FwdParams (size = 88, align = 8) {
+    pub struct DsaMqa256FwdParams (size = 88, align = 8, ptrs = [("q_in", 0), ("k_cache", 8), ("v_cache", 16), ("topk_ids", 24), ("out", 32), ("partial_o", 40), ("partial_ml", 48)]) {
         0..8 => #[doc = "Query FP16 activations `[q_len, q_stride]`."] q_in: u64,
         8..16 => #[doc = "Planar MQA-1 FP16 K cache `[max_kv, 256]`."] k_cache: u64,
         16..24 => #[doc = "Planar MQA-1 FP16 V cache `[max_kv, 256]`."] v_cache: u64,
@@ -1353,7 +1370,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 64-byte by-value parameter block for `launch_nvfp4_dpas_prefill`.
-    pub struct Nvfp4DpasPrefillParams (size = 64, align = 8) {
+    pub struct Nvfp4DpasPrefillParams (size = 64, align = 8, ptrs = [("x", 0), ("qweight", 8), ("scales", 16), ("residual_add", 24), ("y", 32)]) {
         0..8 => #[doc = "Input FP16 activations `[m, k]`."] x: u64,
         8..16 => #[doc = "Packed `NVFP4_G16` weights."] qweight: u64,
         16..24 => #[doc = "FP8 E4M3 (`uint8_t`) group scales."] scales: u64,
@@ -1370,7 +1387,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 64-byte by-value parameter block shared by `launch_fused_gate_up_silu_prefill_slm` and `launch_w4a16_g32_asym_gate_up_silu_prefill_slm`.
-    pub struct FusedGateUpSiluPrefillSlmParams (size = 64, align = 8) {
+    pub struct FusedGateUpSiluPrefillSlmParams (size = 64, align = 8, ptrs = [("x", 0), ("qw_interleaved", 8), ("sc_interleaved", 16), ("out_mid", 24)]) {
         0..8 => #[doc = "Input FP16 activations `[m, hidden]`."] x: u64,
         8..16 => #[doc = "Tile-interleaved packed quantized gate+up weights."] qw_interleaved: u64,
         16..24 => #[doc = "Tile-interleaved FP16 group scales (`scale_min` for G32 asym)."] sc_interleaved: u64,
@@ -1388,7 +1405,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 72-byte by-value parameter block for `launch_q8_g128_gate_up_silu_f16_slm`.
-    pub struct Q8GateUpSiluParams (size = 72, align = 8) {
+    pub struct Q8GateUpSiluParams (size = 72, align = 8, ptrs = [("x", 0), ("gate_qw", 8), ("gate_sc", 16), ("up_qw", 24), ("up_sc", 32), ("out", 40)]) {
         0..8 => #[doc = "Input FP16 activations `[m, in_features]`."] x: u64,
         8..16 => #[doc = "Gate packed `Q8_0_G128` weights."] gate_qw: u64,
         16..24 => #[doc = "Gate FP16 group scales."] gate_sc: u64,
@@ -1406,7 +1423,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 80-byte by-value parameter block shared by `launch_q8_g128_{linear_f16,linear_f16_verify,dpas_prefill}_slm`.
-    pub struct Q8G128LinearParams (size = 80, align = 8) {
+    pub struct Q8G128LinearParams (size = 80, align = 8, ptrs = [("x", 0), ("qweight", 8), ("scales", 16), ("bias", 24), ("residual_add", 32), ("out", 40)]) {
         0..8 => #[doc = "Input FP16 activations `[m, in_features]`."] x: u64,
         8..16 => #[doc = "Packed `Q8_0_G128` weights."] qweight: u64,
         16..24 => #[doc = "FP16 group scales."] scales: u64,
@@ -1426,7 +1443,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 72-byte by-value parameter block shared by `launch_w4a16_g32_asym_dpas_prefill_{slm,small}`.
-    pub struct W4a16G32AsymLinearParams (size = 72, align = 8) {
+    pub struct W4a16G32AsymLinearParams (size = 72, align = 8, ptrs = [("x", 0), ("qweight", 8), ("scale_min", 16), ("residual_add", 24), ("y", 32)]) {
         0..8 => #[doc = "Input FP16 activations `[m, k]`."] x: u64,
         8..16 => #[doc = "Packed `W4A16_G32_ASYM` weights."] qweight: u64,
         16..24 => #[doc = "Interleaved FP16 `(scale, min)` group descriptors."] scale_min: u64,
@@ -1445,7 +1462,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 72-byte by-value parameter block for `launch_w4a16_dpas_prefill_slm` (paired with `PlanarSplit3` when `SPLIT_OUT=true`).
-    pub struct W4a16DpasPrefillSlmParams (size = 72, align = 8) {
+    pub struct W4a16DpasPrefillSlmParams (size = 72, align = 8, ptrs = [("x", 0), ("qweight", 8), ("scales", 16), ("residual_add", 24), ("y", 32)]) {
         0..8 => #[doc = "Input FP16 activations `[m, k]`."] x: u64,
         8..16 => #[doc = "Packed `W4A16_G128` weights."] qweight: u64,
         16..24 => #[doc = "FP16 group scales."] scales: u64,
@@ -1464,7 +1481,7 @@ pod_abi_struct! {
 
 pod_abi_struct! {
     /// 88-byte by-value parameter block for `launch_inkling_o_proj_sconv_res`.
-    pub struct InklingOProjSconvResParams (size = 88, align = 8) {
+    pub struct InklingOProjSconvResParams (size = 88, align = 8, ptrs = [("x", 0), ("o_w", 8), ("o_s", 16), ("w_static", 24), ("ring", 32), ("res_in", 40), ("out", 48), ("pos_dev", 56)]) {
         0..8 => #[doc = "Input FP16 attention output `[q_dim]`."] x: u64,
         8..16 => #[doc = "Packed `W4A16_G128` O-projection weights."] o_w: u64,
         16..24 => #[doc = "FP16 O-projection group scales."] o_s: u64,

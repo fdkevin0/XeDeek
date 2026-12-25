@@ -407,8 +407,8 @@ impl SyntheticMlaHarness {
                 };
                 let qa_wb = w4.qweight_bytes(q_lora, h) as u64;
                 let qa_sb = w4.scale_bytes(q_lora, h) as u64;
-                let qkv_a_fused = q_a_proj.w.addr + qa_wb == kv_a_proj.w.addr
-                    && q_a_proj.s.addr + qa_sb == kv_a_proj.s.addr;
+                let qkv_a_fused = q_a_proj.w.addr() + qa_wb == kv_a_proj.w.addr()
+                    && q_a_proj.s.addr() + qa_sb == kv_a_proj.s.addr();
                 assert!(qkv_a_fused, "synthetic q_a + kv_a must be contiguous");
                 let ffn = match p.ffn {
                     SyntheticFfn::Dense(mlp) => MlaChannelMixer::Dense(mlp.resolve(&weight_arena)),
@@ -570,7 +570,7 @@ fn mla_moe_strict_sink_rejects_unregistered_pointer_and_rotated_ws_arena() {
 
     // 1. Corrupting a direct pointer (d_q_abs) outside registered ranges must be rejected.
     let saved_q_abs = h.ws.d_q_abs;
-    h.ws.d_q_abs.addr = 0xDEAD_BEEF_0000;
+    h.ws.d_q_abs = DevSlice::from_raw_test_addr(0xDEAD_BEEF_0000);
     let err = h
         .run(&cat, &mut sink, 1, 0, MoePass::Decode)
         .expect_err("strict sink must reject unregistered pointer");
@@ -579,7 +579,7 @@ fn mla_moe_strict_sink_rejects_unregistered_pointer_and_rotated_ws_arena() {
 
     // 2. Rotating ws_arena invalidates ArenaId on stale DevSlice handles before any launch.
     let before_stale = sink.launch_count();
-    h.ws_arena.reset();
+    h.ws_arena.reset().unwrap();
     let _ = h.ws_arena.reserve(4096).unwrap();
     let fresh_base = sink.alloc("mla_ws_rotated", 4096).unwrap();
     h.ws_arena.materialize_synthetic(fresh_base).unwrap();

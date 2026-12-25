@@ -211,7 +211,7 @@ impl LiveModeHook for VerifyHook<'_> {
         };
         let (replay_qkv, a_dst, b_dst) = self.vws.gdn_replay_targets(model, gl, replay, m)?;
         let (cs, rs, ps) = (
-            [model.gdn_conv_slot(gdn, 0).addr],
+            [model.gdn_conv_slot(gdn, 0).addr()],
             [model.gdn_rec_addr(gdn, 0)],
             [self.pos_start as i32],
         );
@@ -243,7 +243,7 @@ impl LiveModeHook for VerifyHook<'_> {
         let replay_idx_qk = self.vws.qsa_idx_qk_replay_dst(
             model,
             qsa.qsa_idx,
-            qsa.idx_qk_w.addr != 0,
+            qsa.idx_qk_w.addr() != 0,
             self.replay_row,
             m,
         )?;

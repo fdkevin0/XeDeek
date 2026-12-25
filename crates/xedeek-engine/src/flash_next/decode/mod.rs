@@ -370,7 +370,7 @@ impl<H: LiveModeHook> FlashLayerBackend for LiveFlashBackend<'_, H> {
     }
     fn gdn_state_addrs(&self, gdn: &GdnLayerDeviceWeights, slot: usize) -> (u64, u64) {
         (
-            self.model.gdn_conv_slot(gdn, slot).addr,
+            self.model.gdn_conv_slot(gdn, slot).addr(),
             self.model.gdn_rec_addr(gdn, slot),
         )
     }
@@ -441,7 +441,7 @@ impl<H: LiveModeHook> FlashLayerBackend for LiveFlashBackend<'_, H> {
             .host_sparse_kv
             .as_ref()
             .is_some_and(|h| h.migrated);
-        if !(host_mig || has_idx && k_idx.addr != 0 && pos >= sparse_budget_for(self.model)) {
+        if !(host_mig || has_idx && k_idx.addr() != 0 && pos >= sparse_budget_for(self.model)) {
             return Ok(false);
         }
         run_sparse_qsa_row_slot(self.model, slot, qsa, addrs, k_idx, pos, host_mig)?;
@@ -497,13 +497,13 @@ pub(crate) fn dispatch_inject_hc_block<S: ComputeSink + ?Sized>(
     sink.set_profile_tag(OP_TAG_HC_INJECT);
     for ti in 0..if dhc_active { 1 } else { m } {
         let (xhc, bo) = (
-            ctx.ws.x_hc.offset_bytes(ti * 8 * h).addr,
-            block_out.offset_bytes(ti * 2 * h).addr,
+            ctx.ws.x_hc.offset_bytes(ti * 8 * h).addr(),
+            block_out.offset_bytes(ti * 2 * h).addr(),
         );
         let (post, bn) = if dhc_active {
-            (ctx.ws.hc_post.addr, m as i32)
+            (ctx.ws.hc_post.addr(), m as i32)
         } else {
-            (hc_post_static.addr, 1)
+            (hc_post_static.addr(), 1)
         };
         misc.hc_block_inject(sink, xhc, bo, post, xhc, h as i32, bn, None)?;
     }
@@ -521,10 +521,10 @@ pub(crate) fn dispatch_linear_or_hc_inject<S: ComputeSink + ?Sized>(
 ) -> Result<(), EngineError> {
     if fuse_hc {
         let args = xedeek_l0::W4a16HcInjectArgs {
-            x: x.addr,
-            qweight: weight.w.addr,
-            scales: weight.s.addr,
-            x_hc: ctx.ws.x_hc.addr,
+            x: x.addr(),
+            qweight: weight.w.addr(),
+            scales: weight.s.addr(),
+            x_hc: ctx.ws.x_hc.addr(),
             hc_post,
             hc_post_stride,
             m,
@@ -571,7 +571,7 @@ pub(crate) fn dispatch_gdn_mixer<S: ComputeSink + ?Sized>(
     let qkv_dst = a
         .replay_qkv
         .as_ref()
-        .map_or(ws.gdn_qkv.addr, DevBufMut::device_addr);
+        .map_or(ws.gdn_qkv.addr(), DevBufMut::device_addr);
 
     sink.set_profile_tag(OP_TAG_GDN_QKV_Z);
     {
@@ -611,15 +611,15 @@ pub(crate) fn dispatch_gdn_mixer<S: ComputeSink + ?Sized>(
     sink.set_profile_tag(OP_TAG_GDN_AB_CONV);
     if a.use_fused_ab_conv {
         let p = xedeek_l0::GdnAbConv1dSiluParams {
-            x: ws.norm.addr,
-            wa: gdn.a_w.addr,
-            wb: gdn.b_w.addr,
+            x: ws.norm.addr(),
+            wa: gdn.a_w.addr(),
+            wb: gdn.b_w.addr(),
             out_a: a.a_dst,
             out_b: a.b_dst,
             qkv_in: qkv_dst,
-            conv_w: gdn.conv_w.addr,
+            conv_w: gdn.conv_w.addr(),
             conv_state: a.conv_states[0],
-            qkv_out: ws.gdn_qkv_conv.addr,
+            qkv_out: ws.gdn_qkv_conv.addr(),
             num_v_heads: gdn_vh,
             hidden,
             channels: gdn_qkv,
@@ -630,9 +630,9 @@ pub(crate) fn dispatch_gdn_mixer<S: ComputeSink + ?Sized>(
     } else {
         gdn_k.gdn_ab_proj_f16(
             sink,
-            ws.norm.addr,
-            gdn.a_w.addr,
-            gdn.b_w.addr,
+            ws.norm.addr(),
+            gdn.a_w.addr(),
+            gdn.b_w.addr(),
             a.a_dst,
             a.b_dst,
             gdn_vh,
@@ -661,11 +661,11 @@ fn dispatch_gdn_conv_and_recurrent<S: ComputeSink + ?Sized>(
     );
     let (gqkv_b, gvh_b, gv_b) = (gdn_qkv as usize * 2, gdn_vh as usize * 2, gdn_v * 2);
     for (bi, &pos) in a.positions.iter().enumerate() {
-        let qkv_conv = ws.gdn_qkv_conv.offset_bytes(bi * gqkv_b).addr;
+        let qkv_conv = ws.gdn_qkv_conv.offset_bytes(bi * gqkv_b).addr();
         if !a.use_fused_ab_conv {
             let c = xedeek_l0::GdnConv1dArgs {
                 qkv_in: qkv_dst + (bi * gqkv_b) as u64,
-                conv_w: gdn.conv_w.addr,
+                conv_w: gdn.conv_w.addr(),
                 conv_bias: None,
                 conv_state: a.conv_states[bi],
                 qkv_out: qkv_conv,
@@ -677,7 +677,7 @@ fn dispatch_gdn_conv_and_recurrent<S: ComputeSink + ?Sized>(
             gdn_k.gdn_conv1d_silu(sink, &c, None, &[])?;
         }
         let z = if has_z {
-            ws.gdn_z.offset_bytes(bi * gv_b).addr
+            ws.gdn_z.offset_bytes(bi * gv_b).addr()
         } else {
             0
         };
@@ -690,12 +690,12 @@ fn dispatch_gdn_conv_and_recurrent<S: ComputeSink + ?Sized>(
             z,
             a: a.a_dst + (bi * gvh_b) as u64,
             b: a.b_dst + (bi * gvh_b) as u64,
-            a_log: gdn.a_log.addr,
-            dt_bias: gdn.dt_bias.addr,
-            norm_w: gdn.norm_w.addr,
+            a_log: gdn.a_log.addr(),
+            dt_bias: gdn.dt_bias.addr(),
+            norm_w: gdn.norm_w.addr(),
             rec_src,
             rec_dst,
-            out: ws.gdn_out.offset_bytes(bi * gv_b).addr,
+            out: ws.gdn_out.offset_bytes(bi * gv_b).addr(),
             m: a.step_m,
             num_v_heads: gdn_vh,
             eps,
@@ -760,13 +760,14 @@ pub(crate) fn dispatch_dense_qsa_attn<S: ComputeSink + ?Sized>(
     use_split_gqa: bool,
 ) -> Result<(), EngineError> {
     let idx = (has_idx
-        && k_idx_cache.addr != 0
+        && k_idx_cache.addr() != 0
         && ctx.max_ctx > ctx.sparse_budget
         && ctx.cfg.qsa_compress > 0)
         .then_some((idx_qk_addr, qsa.idx_q_norm, qsa.idx_k_norm, k_idx_cache));
     dispatch_qknorm_prope_kvwrite(
         ctx.catalog,
         sink,
+        ctx.weight_arena,
         ctx.cfg,
         (qsa.q_norm, qsa.k_norm),
         ctx.rope_addrs,
@@ -784,7 +785,7 @@ pub(crate) fn dispatch_dense_qsa_attn<S: ComputeSink + ?Sized>(
             q_rot_addr,
             gate_addr,
             attn_out_addr,
-            ctx.ws.gqa_split_scratch.addr,
+            ctx.ws.gqa_split_scratch.addr(),
         ),
         (m, pos_start),
         use_split_gqa,
@@ -835,8 +836,8 @@ fn dispatch_gdn_layer_default<B: FlashLayerBackend + ?Sized>(
     backend.with_ctx(|ctx, sink| {
         let a = GdnStepArgs {
             replay_qkv: None,
-            a_dst: ctx.ws.gdn_a.addr,
-            b_dst: ctx.ws.gdn_b.addr,
+            a_dst: ctx.ws.gdn_a.addr(),
+            b_dst: ctx.ws.gdn_b.addr(),
             conv_states: &conv[..n],
             rec_states: &rec[..n],
             positions: &pos[..n],
@@ -889,11 +890,11 @@ fn dispatch_qsa_layer_default<B: FlashLayerBackend + ?Sized>(
     })?;
     let mut run_row = |slot, pos, rows, split, bi| -> Result<(), EngineError> {
         let addrs = (
-            ws.qkv.offset_bytes(bi * qkv_b).addr,
-            ws.q_rot.offset_bytes(bi * q_b).addr,
-            has_gate.then_some(ws.attn_gate.offset_bytes(bi * q_b).addr),
-            ws.attn_out.offset_bytes(bi * q_b).addr,
-            ws.qsa_idx_qk_f16.offset_bytes(bi * idx_b).addr,
+            ws.qkv.offset_bytes(bi * qkv_b).addr(),
+            ws.q_rot.offset_bytes(bi * q_b).addr(),
+            has_gate.then_some(ws.attn_gate.offset_bytes(bi * q_b).addr()),
+            ws.attn_out.offset_bytes(bi * q_b).addr(),
+            ws.qsa_idx_qk_f16.offset_bytes(bi * idx_b).addr(),
         );
         if rows == 1 && backend.try_sparse_qsa_row(qsa, slot, pos, has_idx, addrs)? {
             return Ok(());
@@ -1002,7 +1003,7 @@ pub(crate) fn run_target_qsa(
     let (m_i32, sparse_budget, qi) = (m as i32, sparse_budget_for(model), qsa.qsa_idx);
     let idx_qk_dst = replay_idx_qk
         .as_ref()
-        .map_or(model.ws.qsa_idx_qk_f16.addr, DevBufMut::device_addr);
+        .map_or(model.ws.qsa_idx_qk_f16.addr(), DevBufMut::device_addr);
     let (has_gate, has_idx) = with_model_ctx(model, |ctx, list| {
         Ok(dispatch_qsa_qkv_gate_idx(
             ctx.catalog,
@@ -1026,7 +1027,7 @@ pub(crate) fn run_target_qsa(
         model.kv_alloc.ensure_tokens(pos_start + vram_m)?;
     }
     let k_idx_cache = model.slots[0].qsa_k_idx[qi];
-    let dense_m = if has_idx && k_idx_cache.addr != 0 {
+    let dense_m = if has_idx && k_idx_cache.addr() != 0 {
         sparse_budget.saturating_sub(pos_start).min(vram_m)
     } else {
         vram_m
@@ -1037,10 +1038,10 @@ pub(crate) fn run_target_qsa(
             model.ws,
         );
         let addrs = (
-            ws.qkv.addr,
-            ws.q_rot.addr,
-            has_gate.then_some(ws.attn_gate.addr),
-            ws.attn_out.addr,
+            ws.qkv.addr(),
+            ws.q_rot.addr(),
+            has_gate.then_some(ws.attn_gate.addr()),
+            ws.attn_out.addr(),
             idx_qk_dst,
         );
         with_model_ctx(model, |ctx, list| {

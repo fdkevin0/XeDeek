@@ -86,9 +86,7 @@ pub(super) fn stage_cpu_moe_residual(
         return Ok((true, gpu_wrote));
     }
     if !gpu_wrote && zero_if_empty {
-        let d = ws.moe_out;
-        let sl = a.slab_mut(d.alloc.slab_idx)?;
-        l.fill_zero_at(sl, d.alloc.offset + d.inner_off, len, None, NO_WAIT)?;
+        ws.moe_out.fill_zero(a, l, len)?;
         return Ok((true, false));
     }
     Ok((gpu_wrote, false))
@@ -401,10 +399,11 @@ fn run_prefill_qsa_host_sparse(
         dispatch_qknorm_prope_kvwrite(
             &model.catalog,
             list,
+            &model.weight_arena,
             &model.config,
             (qsa.q_norm, qsa.k_norm),
             rope,
-            (ws.qkv.addr, ws.q_rot.addr),
+            (ws.qkv.addr(), ws.q_rot.addr()),
             host_kv,
             None,
             (m_i, pos_i),
@@ -416,7 +415,7 @@ fn run_prefill_qsa_host_sparse(
                 &model.config,
                 &ws,
                 qsa,
-                (ws.qsa_idx_qk_f16.addr, k_idx),
+                (ws.qsa_idx_qk_f16.addr(), k_idx),
                 (m_i, pos_i, budget, 0),
                 false,
             )?;
@@ -431,16 +430,16 @@ fn run_prefill_qsa_host_sparse(
             &model.config,
             vram_kv,
             (
-                ws.q_rot.addr,
-                has_g.then_some(ws.attn_gate.addr),
-                ws.attn_out.addr,
-                ws.gqa_split_scratch.addr,
+                ws.q_rot.addr(),
+                has_g.then_some(ws.attn_gate.addr()),
+                ws.attn_out.addr(),
+                ws.gqa_split_scratch.addr(),
             ),
             (m_i, n_base),
             false,
         )?;
     } else if slot == 0 && model.kv_pool.is_none() {
-        run_host_sparse_qsa_rows(model, qsa, ws.qsa_idx_qk_f16.addr, pos_start, m, 0)?;
+        run_host_sparse_qsa_rows(model, qsa, ws.qsa_idx_qk_f16.addr(), pos_start, m, 0)?;
     } else {
         let cfg = &model.config;
         let (qkv_u, q_u, ix_u) = (
@@ -450,11 +449,11 @@ fn run_prefill_qsa_host_sparse(
         );
         for ti in 0..m {
             let addrs = (
-                ws.qkv.offset_bytes(ti * qkv_u).addr,
-                ws.q_rot.offset_bytes(ti * q_u).addr,
-                has_g.then_some(ws.attn_gate.offset_bytes(ti * q_u).addr),
-                ws.attn_out.offset_bytes(ti * q_u).addr,
-                ws.qsa_idx_qk_f16.offset_bytes(ti * ix_u).addr,
+                ws.qkv.offset_bytes(ti * qkv_u).addr(),
+                ws.q_rot.offset_bytes(ti * q_u).addr(),
+                has_g.then_some(ws.attn_gate.offset_bytes(ti * q_u).addr()),
+                ws.attn_out.offset_bytes(ti * q_u).addr(),
+                ws.qsa_idx_qk_f16.offset_bytes(ti * ix_u).addr(),
             );
             run_sparse_qsa_row_slot(model, slot, qsa, addrs, k_idx, pos_start + ti, true)?;
         }

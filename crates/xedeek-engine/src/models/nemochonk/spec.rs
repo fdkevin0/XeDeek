@@ -223,9 +223,9 @@ impl NemoChonkTarget {
         nc_k.dsa_kv_scatter(
             list,
             &DsaKvScatterArgs {
-                qkv_in: self.ws.d_qkv.addr,
-                k_cache: h.dsa.k_cache.addr,
-                v_cache: h.dsa.v_cache.addr,
+                qkv_in: self.ws.d_qkv.addr(),
+                k_cache: h.dsa.k_cache.addr(),
+                v_cache: h.dsa.v_cache.addr(),
                 m: m_i32,
                 q_dim,
                 head_dim,
@@ -247,13 +247,13 @@ impl NemoChonkTarget {
             .dsa
             .ik_cache
             .offset_bytes(pos_start * (idx_dim as usize) * 2)
-            .addr;
+            .addr();
         nc_k.layernorm_f16(
             list,
             &LayerNormF16Args {
-                x: self.ws.d_idx_k_raw.addr,
-                w: h.dsa.idx_k_norm_w.addr,
-                b: h.dsa.idx_k_norm_b.addr,
+                x: self.ws.d_idx_k_raw.addr(),
+                w: h.dsa.idx_k_norm_w.addr(),
+                b: h.dsa.idx_k_norm_b.addr(),
                 out: ik_dst,
                 m: m_i32,
                 dim: idx_dim,
@@ -601,23 +601,19 @@ impl NemoChonkTarget {
                 // Assemble `[prev_chunk_last_h, d_last_h[0..m-1]]` on-device into `d_mtp_h_a`
                 // so all `m` tokens populate MTP KV in one batched GPU-only call.
                 let list = self.runtime.compute()?;
-                list.copy_d2d_arena(
+                self.ws.d_mtp_h_b.copy_d2d_same_arena(
                     &mut self.ws_arena,
-                    self.ws.d_mtp_h_a.alloc,
-                    0,
-                    self.ws.d_mtp_h_b.alloc,
-                    0,
+                    self.ws.d_mtp_h_a,
+                    list,
                     dim_bytes,
                     None,
                     &[],
                 )?;
                 if m > 1 {
-                    list.copy_d2d_arena(
+                    self.ws.d_last_h.copy_d2d_same_arena(
                         &mut self.ws_arena,
-                        self.ws.d_mtp_h_a.alloc,
-                        dim_bytes,
-                        self.ws.d_last_h.alloc,
-                        0,
+                        self.ws.d_mtp_h_a.offset_bytes(dim_bytes),
+                        list,
                         (m - 1) * dim_bytes,
                         None,
                         &[],
@@ -647,16 +643,17 @@ impl NemoChonkTarget {
             } else {
                 // Keep chunk carry hidden state GPU-resident across chunks (`0` D2H/H2D syncs).
                 let list = self.runtime.compute()?;
-                list.copy_d2d_arena(
-                    &mut self.ws_arena,
-                    self.ws.d_mtp_h_b.alloc,
-                    0,
-                    self.ws.d_last_h.alloc,
-                    (m - 1) * dim_bytes,
-                    dim_bytes,
-                    None,
-                    &[],
-                )?;
+                self.ws
+                    .d_last_h
+                    .offset_bytes((m - 1) * dim_bytes)
+                    .copy_d2d_same_arena(
+                        &mut self.ws_arena,
+                        self.ws.d_mtp_h_b,
+                        list,
+                        dim_bytes,
+                        None,
+                        &[],
+                    )?;
                 has_carry = true;
             }
             off = end;
