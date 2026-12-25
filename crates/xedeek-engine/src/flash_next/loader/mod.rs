@@ -36,10 +36,10 @@ use crate::flash_next::model_types::{
 };
 use crate::flash_next::prep::budget::{
     estimate_vram_budget_slots, host_sparse_kv_vram_cap_for_layers, plan_nonuniform_hot_caps,
-    summarize_manifest_dhc, ColdExpertBacking, HostMemoryInput, HostMemoryPlan, PrefillPlan,
-    VramBudgetParams,
+    summarize_manifest_dhc, ColdExpertBacking, HostMemoryInput, HostMemoryPlan, VramBudgetParams,
 };
 use crate::flash_next::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
+use crate::kv::PrefillPlan;
 use crate::moe::{
     PrefillMoeScratch, RoutedPack, GPU_VERIFY_TOPK, PREFILL_CHUNK_M, SIZEOF_PREFILL_MOE_META,
     SIZEOF_PREFILL_ROUTED_PACK,
@@ -514,7 +514,7 @@ fn compute_step_and_vram_metrics(
     weight_vram_bytes: u64,
     (state_arena, workspace_arena): (&DeviceArena, &DeviceArena),
     (kv_layers, slots, batch_scratch): (
-        &[crate::flash_next::model_types::QsaLayerKvBuffers],
+        &[crate::kv::paged::QsaLayerKvBuffers],
         &[crate::flash_next::model_types::SlotState],
         Option<&BatchDecodeScratch>,
     ),

@@ -1,8 +1,7 @@
 //! Cross-request 2-tier (L1 VRAM in-place + L2 NVMe `DirectBlockIo`) prefix cache manager
-//! (`PrefixCacheManager`) for `FlashNextRunner`, backed by [`crate::kv::NvmePrefixStore`].
+//! (`PrefixCacheManager`), backed by [`crate::kv::NvmePrefixStore`] and [`store::PrefixCacheHost`].
 
-pub(crate) mod spec_runner;
-mod store;
+pub(crate) mod store;
 mod transfer;
 
 use std::collections::VecDeque;
@@ -12,67 +11,17 @@ use std::time::Instant;
 use xedeek_l0::PinnedHostBuffer;
 use xedeek_runtime::api::PromptCachePlan;
 
-use crate::flash_next::model_types::{FlashNextLoadOptions, LoadedModel};
-use crate::flash_next::prep::budget::PrefillPlan;
-use crate::flash_next::runtime_ops::{reset_slot_state, reset_states};
 use crate::kv::nvme_cache::NvmeStateCache;
 use crate::EngineError;
 use store::{
     compute_state_layout, finalize_staged_checkpoint, load_nvme_snapshot, match_nvme_meta,
-    PrefixSnapshot, StagedSnapshot,
+    PrefixCacheHost, PrefixSnapshot, StagedSnapshot, MIN_EXACT_PREFIX_LEN,
 };
 use transfer::{ensure_stage_buf, restore_snapshot_slot, stage_snapshot_d2h_slot};
 
 pub use crate::causal_target::PrefixRestore as CacheLookupOutcome;
-pub use store::{build_checkpoints, compute_model_fingerprint, MIN_EXACT_PREFIX_LEN};
 
 const MAX_RECENT_PROMPTS: usize = 8;
-
-impl PrefillPlan {
-    fn last_chunk_boundary(self, len: usize) -> usize {
-        len - len % self.chunk_size()
-    }
-
-    // Earlier pages are rounded by wide kernels. Only a whole chunk can be
-    // restored before the final page without changing its reduction widths.
-    fn checkpoint(self, len: usize, total: usize) -> usize {
-        match self.wide_end(total) {
-            Some(end) if len < end => self.last_chunk_boundary(len),
-            _ => len,
-        }
-    }
-
-    fn accepts_resident(self, prompt: usize, stored: usize, total: usize) -> bool {
-        self.wide_end(prompt) == self.wide_end(total)
-            || (stored == prompt && self.checkpoint(stored, total) == stored)
-    }
-
-    pub(crate) fn checkpoints(
-        self,
-        total: usize,
-        restored: usize,
-        prior_lcp: usize,
-        plan: &PromptCachePlan,
-        allow_nvme: bool,
-    ) -> Vec<usize> {
-        let mut cuts = build_checkpoints(total, restored, prior_lcp, plan);
-        if self == Self::PageTail {
-            for len in &mut cuts {
-                *len = self.checkpoint(*len, total);
-            }
-            // A first turn has no LCP hint. Its exact snapshot stops being
-            // reusable once the next turn crosses the open page.
-            let boundary = self.last_chunk_boundary(total);
-            if allow_nvme && boundary > restored && boundary < total {
-                let at = cuts.partition_point(|&len| len < boundary);
-                cuts.insert(at, boundary);
-            }
-            cuts.retain(|&len| len > restored);
-            cuts.dedup();
-        }
-        cuts
-    }
-}
 
 /// Runtime telemetry counters for [`PrefixCacheManager`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -109,28 +58,30 @@ pub struct PrefixCacheManager {
 }
 
 impl PrefixCacheManager {
-    /// Initializes 2-tier (L1 VRAM + L2 NVMe) prefix cache state for `model` using `opts`.
-    pub fn new(
+    /// Initializes 2-tier (L1 VRAM + L2 NVMe) prefix cache state for `host`.
+    pub(crate) fn new(
         q3a_path: impl AsRef<Path>,
-        model: &mut LoadedModel,
-        opts: &FlashNextLoadOptions,
+        mut host: impl PrefixCacheHost,
+        nvme_dir: Option<&Path>,
+        nvme_disk_gb: f64,
+        nvme_ttl_hours: f64,
     ) -> Result<Self, EngineError> {
         let nvme = NvmeStateCache::open(
-            opts.kv_cache_dir.as_deref(),
-            opts.kv_cache_disk_gb,
-            opts.kv_cache_ttl_hours,
-            compute_model_fingerprint(q3a_path.as_ref(), model),
+            nvme_dir,
+            nvme_disk_gb,
+            nvme_ttl_hours,
+            host.model_fingerprint(q3a_path.as_ref()),
         )?;
         let mut stage = None;
         if nvme.enabled() {
-            let layout = compute_state_layout(model, model.max_ctx);
+            let layout = compute_state_layout(&host, host.cache_meta().max_ctx);
             let want = layout
                 .gdn_rec_bytes
                 .max(layout.gdn_conv_bytes)
                 .max(layout.qsa_k_bytes_per_layer)
                 .max(layout.ple_hist_bytes);
             if want > 0 {
-                ensure_stage_buf(&mut stage, model, want)?;
+                ensure_stage_buf(&mut stage, host.state_transfer_mut().0, want)?;
             }
         }
         Ok(Self {
@@ -238,22 +189,22 @@ impl PrefixCacheManager {
     /// Finds the longest L1/L2 prefix match for `prompt_ids` and restores GPU/host state.
     pub(crate) fn lookup_and_restore(
         &mut self,
-        model: &mut LoadedModel,
+        host: impl PrefixCacheHost,
         prompt_ids: &[i32],
         need_logits: bool,
     ) -> Result<CacheLookupOutcome, EngineError> {
-        self.lookup_and_restore_slot(model, 0, prompt_ids, need_logits, true)
+        self.lookup_and_restore_slot(host, 0, prompt_ids, need_logits, true)
     }
 
-    fn restore_snap_into_outcome(
+    fn restore_snap_into_outcome<H: PrefixCacheHost>(
         &mut self,
-        model: &mut LoadedModel,
+        host: &mut H,
         slot: usize,
         prompt_ids: &[i32],
         snap: &PrefixSnapshot,
         t0: Instant,
     ) -> Result<CacheLookupOutcome, EngineError> {
-        restore_snapshot_slot(model, slot, &mut self.stage, snap)?;
+        restore_snapshot_slot(host, slot, &mut self.stage, snap)?;
         let cached_tokens = snap.tokens.len();
         Ok(CacheLookupOutcome {
             cache_tier: 2,
@@ -268,13 +219,14 @@ impl PrefixCacheManager {
     /// Finds the longest L1 VRAM or L2 NVMe prefix match for `prompt_ids` and restores into `slot`.
     pub(crate) fn lookup_and_restore_slot(
         &mut self,
-        model: &mut LoadedModel,
+        mut host: impl PrefixCacheHost,
         slot: usize,
         prompt_ids: &[i32],
         need_logits: bool,
         allow_l1: bool,
     ) -> Result<CacheLookupOutcome, EngineError> {
-        let compatible = model.prefill_plan.accepts_resident(
+        let plan = host.cache_meta().prefill_plan;
+        let compatible = plan.accepts_resident(
             self.l1_prompt_len,
             self.l1_resident_tokens.len(),
             prompt_ids.len(),
@@ -283,21 +235,16 @@ impl PrefixCacheManager {
         let l1_len = l1.cached_tokens;
 
         if prompt_ids.len() > l1_len && prompt_ids.len() >= MIN_EXACT_PREFIX_LEN {
-            let nvme_meta = match_nvme_meta(
-                &self.nvme,
-                model.prefill_plan,
-                prompt_ids,
-                need_logits,
-                l1_len,
-            );
+            let nvme_meta = match_nvme_meta(&self.nvme, plan, prompt_ids, need_logits, l1_len);
             if let Some(meta) = nvme_meta {
                 let t0 = Instant::now();
                 if let Some(snap) = self
                     .nvme
                     .store()
-                    .and_then(|n| load_nvme_snapshot(n, model, &meta))
+                    .and_then(|n| load_nvme_snapshot(n, &host, &meta))
                 {
-                    let out = self.restore_snap_into_outcome(model, slot, prompt_ids, &snap, t0)?;
+                    let out =
+                        self.restore_snap_into_outcome(&mut host, slot, prompt_ids, &snap, t0)?;
                     self.l2_hits += 1;
                     return Ok(out);
                 }
@@ -306,21 +253,17 @@ impl PrefixCacheManager {
 
         if l1_len > 0 {
             self.l1_hits += 1;
-            model.residency.reset_prefill_window(l1_len as u32);
+            host.on_l1_hit(l1_len);
             return Ok(l1);
         }
 
-        if allow_l1 && slot == 0 && model.max_batch_size <= 1 {
-            reset_states(model)?;
-        } else {
-            reset_slot_state(model, slot)?;
-        }
+        host.reset_for_miss(slot, allow_l1)?;
         Ok(CacheLookupOutcome::default())
     }
 
     fn stage_checkpoint_slot(
         &mut self,
-        model: &mut LoadedModel,
+        mut host: impl PrefixCacheHost,
         slot: usize,
         tokens: &[i32],
         next_token: Option<i32>,
@@ -329,37 +272,37 @@ impl PrefixCacheManager {
         let Some(nvme) = self.nvme.store().filter(|_| allow_nvme) else {
             return Ok(None);
         };
-        if tokens.len() < MIN_EXACT_PREFIX_LEN || tokens.len() > model.max_ctx {
+        if tokens.len() < MIN_EXACT_PREFIX_LEN || tokens.len() > host.cache_meta().max_ctx {
             return Ok(None);
         }
         if nvme.has_exact(self.nvme.fingerprint(), tokens, next_token.is_some(), false) {
             return Ok(None);
         }
-        stage_snapshot_d2h_slot(model, slot, &mut self.stage, tokens, next_token).map(Some)
+        stage_snapshot_d2h_slot(&mut host, slot, &mut self.stage, tokens, next_token).map(Some)
     }
 
     /// Captures and stores a checkpoint of slot `0` at `tokens` into L2 NVMe when permitted.
     pub(crate) fn save_checkpoint(
         &mut self,
-        model: &mut LoadedModel,
+        host: impl PrefixCacheHost,
         tokens: &[i32],
         next_token: Option<i32>,
         allow_nvme: bool,
     ) -> Result<(), EngineError> {
-        self.save_checkpoint_slot(model, 0, tokens, next_token, allow_nvme)
+        self.save_checkpoint_slot(host, 0, tokens, next_token, allow_nvme)
     }
 
     /// Captures and stores a checkpoint of `slot` at `tokens` into L2 NVMe when permitted.
     pub(crate) fn save_checkpoint_slot(
         &mut self,
-        model: &mut LoadedModel,
+        host: impl PrefixCacheHost,
         slot: usize,
         tokens: &[i32],
         next_token: Option<i32>,
         allow_nvme: bool,
     ) -> Result<(), EngineError> {
         if let Some(staged) =
-            self.stage_checkpoint_slot(model, slot, tokens, next_token, allow_nvme)?
+            self.stage_checkpoint_slot(host, slot, tokens, next_token, allow_nvme)?
         {
             self.finalize_staged_checkpoint(staged);
         }
@@ -368,12 +311,12 @@ impl PrefixCacheManager {
 
     pub(crate) fn stage_prompt_checkpoint(
         &mut self,
-        model: &mut LoadedModel,
+        host: impl PrefixCacheHost,
         tokens: &[i32],
         next_token: Option<i32>,
         allow_nvme: bool,
     ) -> Result<Option<StagedSnapshot>, EngineError> {
-        self.stage_checkpoint_slot(model, 0, tokens, next_token, allow_nvme)
+        self.stage_checkpoint_slot(host, 0, tokens, next_token, allow_nvme)
     }
 
     /// Taking slot zero for a request consumes the previous mapping before any
@@ -407,6 +350,7 @@ impl PrefixCacheManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kv::PrefillPlan;
 
     const PROMPT: [i32; MIN_EXACT_PREFIX_LEN] = [11; MIN_EXACT_PREFIX_LEN];
 
@@ -421,59 +365,6 @@ mod tests {
             l1_hits: 0,
             l2_hits: 0,
         }
-    }
-
-    #[test]
-    fn prefill_hints_keep_complete_chunks_and_cuts_in_the_open_page() {
-        let hints = PromptCachePlan {
-            sys_prefix_len: 96,
-            turn_prefix_len: 512,
-            explicit_breakpoints: vec![600, 640, 672],
-            ..Default::default()
-        };
-        let plan = PrefillPlan::PageTail;
-        assert_eq!(plan.checkpoints(674, 0, 592, &hints, true), [512, 640, 672]);
-        assert_eq!(plan.checkpoints(674, 512, 592, &hints, true), [640, 672]);
-        assert_eq!(plan.checkpoints(27, 0, 26, &hints, true), [26]);
-        assert_eq!(
-            PrefillPlan::Chunked(512).checkpoints(674, 0, 592, &hints, true),
-            [96, 512, 592, 600, 640, 672]
-        );
-    }
-
-    #[test]
-    fn first_turn_without_hints_keeps_a_reusable_chunk() {
-        let hints = PromptCachePlan {
-            allow_nvme_spill: true,
-            ..Default::default()
-        };
-        let plan = PrefillPlan::PageTail;
-        let none: [usize; 0] = [];
-        assert_eq!(plan.checkpoints(6863, 0, 0, &hints, true), [6656]);
-        assert_eq!(plan.checkpoints(6863, 0, 0, &hints, false), none);
-        assert_eq!(plan.checkpoints(6656, 0, 0, &hints, true), none);
-        assert_eq!(plan.checkpoints(6863, 6656, 0, &hints, true), none);
-        // Fast mode (`Chunked`) never injects an extra unaligned-prompt boundary snapshot.
-        assert_eq!(
-            PrefillPlan::Chunked(512).checkpoints(6863, 0, 0, &hints, true),
-            none
-        );
-    }
-
-    #[test]
-    fn decoded_suffix_must_not_cross_a_wide_prefill_boundary() {
-        let strict = PrefillPlan::PageTail;
-        assert!(strict.accepts_resident(23, 24, 50));
-        assert!(!strict.accepts_resident(63, 64, 64));
-        assert!(!strict.accepts_resident(448, 512, 674));
-        assert!(strict.accepts_resident(512, 512, 674));
-        assert!(strict.accepts_resident(640, 652, 674));
-        assert!(!strict.accepts_resident(600, 600, 674));
-
-        let fast = PrefillPlan::Chunked(512);
-        assert!(fast.accepts_resident(63, 64, 64));
-        assert!(fast.accepts_resident(448, 512, 674));
-        assert!(fast.accepts_resident(600, 600, 674));
     }
 
     #[test]

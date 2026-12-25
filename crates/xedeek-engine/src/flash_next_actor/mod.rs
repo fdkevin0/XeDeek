@@ -2,6 +2,8 @@
 //! [`ServingActor`] / [`SlotPool`] serving loop with cross-request 2-tier (L1 VRAM + L2 NVMe) prefix
 //! caching, per-slot `EngineStepTracker` accounting, and synchronous parity/op-profiling helpers.
 
+mod spec_runner;
+
 use std::path::Path;
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -37,6 +39,7 @@ use crate::flash_next::op_profiler::{
     profile_decode_ops as run_profile_decode_ops, OpProfileReport,
 };
 use crate::flash_next::prefill::{prefill_chunk_slot, prefill_tokens};
+use crate::flash_next::prefix_cache_host::FlashPrefixHost as Host;
 use crate::flash_next::prep::ple_table::PleCacheStats;
 use crate::flash_next::runtime_ops::{reset_slot_state, reset_states};
 use crate::flash_next::spec_decode::{SpecDecodeConfig, SpeculativeDecoder};
@@ -44,13 +47,13 @@ use crate::flash_next::step_metrics::{
     EngineStepTracker, StepDelta, StepResourceSnapshot, SLOT_PROC_CACHE_TTL,
 };
 use crate::moe::PREFILL_CHUNK_M;
-use crate::prefix_cache::spec_runner::{
-    run_speculative_with_cache, run_speculative_with_cache_interruptible, SpecCacheRunReq,
-    SpecRunOutcome, SpecRunOutput,
-};
 use crate::prefix_cache::{PrefixCacheManager, PrefixCacheStats};
 use crate::spec_driver::SpecContinuation;
 use crate::EngineError;
+use spec_runner::{
+    run_speculative_with_cache, run_speculative_with_cache_interruptible, SpecCacheRunReq,
+    SpecRunOutcome, SpecRunOutput,
+};
 
 /// Prefix-cached greedy parity output returned by [`FlashNextRunner::forward_greedy_parity_cached`].
 #[derive(Debug, Clone)]
@@ -267,8 +270,13 @@ impl BatchSlotBackend for RunnerState {
         allow_l1: bool,
     ) -> Result<PrefixRestore, EngineError> {
         self.run_with_step_delta(&[slot], true, 0, |st| {
-            st.cache
-                .lookup_and_restore_slot(&mut st.model, slot, prompt_ids, need_logits, allow_l1)
+            st.cache.lookup_and_restore_slot(
+                Host(&mut st.model),
+                slot,
+                prompt_ids,
+                need_logits,
+                allow_l1,
+            )
         })
     }
     fn save_prefix_checkpoint_slot(
@@ -279,8 +287,13 @@ impl BatchSlotBackend for RunnerState {
         cache_plan: &PromptCachePlan,
     ) -> Result<(), EngineError> {
         let allow_nvme = self.cache.effective_allow_nvme(cache_plan);
-        self.cache
-            .save_checkpoint_slot(&mut self.model, slot, prompt_ids, next_tok, allow_nvme)
+        self.cache.save_checkpoint_slot(
+            Host(&mut self.model),
+            slot,
+            prompt_ids,
+            next_tok,
+            allow_nvme,
+        )
     }
     fn prefill_chunk_slot(
         &mut self,
@@ -764,7 +777,7 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
             Ok(PrefixRestore::default())
         } else {
             self.cache
-                .lookup_and_restore(self.model, prompt_ids, need_logits)
+                .lookup_and_restore(Host(self.model), prompt_ids, need_logits)
         }
     }
     fn checkpoints(
@@ -798,7 +811,7 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
         if !self.is_multimodal {
             let _ = self
                 .cache
-                .save_checkpoint(self.model, prefix, next_tok, self.allow_nvme);
+                .save_checkpoint(Host(self.model), prefix, next_tok, self.allow_nvme);
         }
     }
     fn decode_one(
@@ -852,7 +865,7 @@ fn execute_forward_greedy_parity_cached(
         cache.best_recent_lcp(prompt_ids),
     );
     let t_pre = Instant::now();
-    let outcome = cache.lookup_and_restore(model, prompt_ids, true)?;
+    let outcome = cache.lookup_and_restore(Host(model), prompt_ids, true)?;
     let mut off = outcome.cached_tokens;
     for cp in
         model
@@ -860,12 +873,12 @@ fn execute_forward_greedy_parity_cached(
             .checkpoints(prompt_ids.len(), off, prior_lcp, cache_plan, allow_nvme)
     {
         prefill_tokens(model, &prompt_ids[off..cp], off, false, false)?;
-        cache.save_checkpoint(model, &prompt_ids[..cp], None, allow_nvme)?;
+        cache.save_checkpoint(Host(model), &prompt_ids[..cp], None, allow_nvme)?;
         off = cp;
     }
     let (first_tok, logits_opt) = prefill_tokens(model, &prompt_ids[off..], off, true, true)?;
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-    cache.save_checkpoint(model, prompt_ids, Some(first_tok), allow_nvme)?;
+    cache.save_checkpoint(Host(model), prompt_ids, Some(first_tok), allow_nvme)?;
 
     let (generated_ids, decode_ms) =
         run_greedy_decode_steps(prompt_ids.len(), first_tok, gen_steps, |tok, pos| {
@@ -916,7 +929,13 @@ impl FlashNextRunner {
                 .as_deref()
                 .map(|dp| SpeculativeDecoder::new(&mut m, dp, spec_cfg))
                 .transpose()?;
-            let cache = PrefixCacheManager::new(&hf_buf, &mut m, &opts_owned)?;
+            let cache = PrefixCacheManager::new(
+                &hf_buf,
+                Host(&mut m),
+                opts_owned.kv_cache_dir.as_deref(),
+                opts_owned.kv_cache_disk_gb,
+                opts_owned.kv_cache_ttl_hours,
+            )?;
             let moe_quant = if m.gu_quant == m.dn_quant {
                 m.gu_quant.label().to_string()
             } else {

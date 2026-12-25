@@ -29,8 +29,84 @@ pub use nvme::{
 /// Tokens per paged KV cache page (`64` tokens, aligned with ESIMD attention tiles).
 pub const KV_PAGE_TOKENS: usize = 64;
 
+/// Maximum tokens per fused speculative verification / `PageTail` decode tile (`4`).
+pub(crate) const MAX_FUSED_VERIFY_M: usize = 4;
+
 /// Minimum prefix length eligible for checkpointing (`16` tokens for exact/short prefixes).
 pub const MIN_EXACT_PREFIX_LEN: usize = 16;
+
+/// Prefill chunking and tail-parity plan shared by prefix caching and GPU prefill runners.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefillPlan {
+    Chunked(usize),
+    /// Use decode reductions in the unfinished KV page, including after a cache hit.
+    PageTail,
+}
+
+impl PrefillPlan {
+    /// Chunk size in tokens (`512 = 8 * KV_PAGE_TOKENS`, matching `PREFILL_CHUNK_M`, for `PageTail`).
+    pub(crate) const fn chunk_size(self) -> usize {
+        match self {
+            Self::Chunked(n) => n,
+            Self::PageTail => 8 * KV_PAGE_TOKENS,
+        }
+    }
+
+    pub(crate) fn is_target_tile(self, m: usize) -> bool {
+        self == Self::PageTail && m <= MAX_FUSED_VERIFY_M
+    }
+
+    pub(crate) const fn wide_end(self, len: usize) -> Option<usize> {
+        match self {
+            Self::PageTail => Some(len / KV_PAGE_TOKENS * KV_PAGE_TOKENS),
+            Self::Chunked(_) => None,
+        }
+    }
+
+    const fn last_chunk_boundary(self, len: usize) -> usize {
+        len - len % self.chunk_size()
+    }
+
+    // Earlier pages are rounded by wide kernels. Only a whole chunk can be
+    // restored before the final page without changing its reduction widths.
+    pub(crate) const fn checkpoint(self, len: usize, total: usize) -> usize {
+        match self.wide_end(total) {
+            Some(end) if len < end => self.last_chunk_boundary(len),
+            _ => len,
+        }
+    }
+
+    pub(crate) fn accepts_resident(self, prompt: usize, stored: usize, total: usize) -> bool {
+        self.wide_end(prompt) == self.wide_end(total)
+            || (stored == prompt && self.checkpoint(stored, total) == stored)
+    }
+
+    pub(crate) fn checkpoints(
+        self,
+        total: usize,
+        restored: usize,
+        prior_lcp: usize,
+        plan: &xedeek_runtime::api::PromptCachePlan,
+        allow_nvme: bool,
+    ) -> Vec<usize> {
+        let mut cuts = build_checkpoints(total, restored, prior_lcp, plan);
+        if self == Self::PageTail {
+            for len in &mut cuts {
+                *len = self.checkpoint(*len, total);
+            }
+            // A first turn has no LCP hint. Its exact snapshot stops being
+            // reusable once the next turn crosses the open page.
+            let boundary = self.last_chunk_boundary(total);
+            if allow_nvme && boundary > restored && boundary < total {
+                let at = cuts.partition_point(|&len| len < boundary);
+                cuts.insert(at, boundary);
+            }
+            cuts.retain(|&len| len > restored);
+            cuts.dedup();
+        }
+        cuts
+    }
+}
 
 /// Computes checkpoint boundaries inside `(restored_len..prompt_len)` to split prefill cleanly.
 #[must_use]
@@ -48,4 +124,63 @@ pub fn build_checkpoints(
     cps.sort_unstable();
     cps.dedup();
     cps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xedeek_runtime::api::PromptCachePlan;
+
+    #[test]
+    fn prefill_hints_keep_complete_chunks_and_cuts_in_the_open_page() {
+        let hints = PromptCachePlan {
+            sys_prefix_len: 96,
+            turn_prefix_len: 512,
+            explicit_breakpoints: vec![600, 640, 672],
+            ..Default::default()
+        };
+        let plan = PrefillPlan::PageTail;
+        assert_eq!(plan.checkpoints(674, 0, 592, &hints, true), [512, 640, 672]);
+        assert_eq!(plan.checkpoints(674, 512, 592, &hints, true), [640, 672]);
+        assert_eq!(plan.checkpoints(27, 0, 26, &hints, true), [26]);
+        assert_eq!(
+            PrefillPlan::Chunked(512).checkpoints(674, 0, 592, &hints, true),
+            [96, 512, 592, 600, 640, 672]
+        );
+    }
+
+    #[test]
+    fn first_turn_without_hints_keeps_a_reusable_chunk() {
+        let hints = PromptCachePlan {
+            allow_nvme_spill: true,
+            ..Default::default()
+        };
+        let plan = PrefillPlan::PageTail;
+        let none: [usize; 0] = [];
+        assert_eq!(plan.checkpoints(6863, 0, 0, &hints, true), [6656]);
+        assert_eq!(plan.checkpoints(6863, 0, 0, &hints, false), none);
+        assert_eq!(plan.checkpoints(6656, 0, 0, &hints, true), none);
+        assert_eq!(plan.checkpoints(6863, 6656, 0, &hints, true), none);
+        // Fast mode (`Chunked`) never injects an extra unaligned-prompt boundary snapshot.
+        assert_eq!(
+            PrefillPlan::Chunked(512).checkpoints(6863, 0, 0, &hints, true),
+            none
+        );
+    }
+
+    #[test]
+    fn decoded_suffix_must_not_cross_a_wide_prefill_boundary() {
+        let strict = PrefillPlan::PageTail;
+        assert!(strict.accepts_resident(23, 24, 50));
+        assert!(!strict.accepts_resident(63, 64, 64));
+        assert!(!strict.accepts_resident(448, 512, 674));
+        assert!(strict.accepts_resident(512, 512, 674));
+        assert!(strict.accepts_resident(640, 652, 674));
+        assert!(!strict.accepts_resident(600, 600, 674));
+
+        let fast = PrefillPlan::Chunked(512);
+        assert!(fast.accepts_resident(63, 64, 64));
+        assert!(fast.accepts_resident(448, 512, 674));
+        assert!(fast.accepts_resident(600, 600, 674));
+    }
 }

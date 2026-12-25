@@ -1,17 +1,90 @@
-//! Prefix snapshot data model and L2 NVMe `DirectBlockIo` persistence helpers.
+//! Prefix snapshot data model, [`PrefixCacheHost`] trait, and L2 NVMe persistence helpers.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use xedeek_l0::PinnedHostBuffer;
+use xedeek_core::quant::kv_q4::KvQuantMode;
+use xedeek_core::{ModelConfig, WeightQuant};
+use xedeek_l0::{DeviceArena, L0Runtime, PinnedHostBuffer};
 
-use crate::flash_next::model_types::{align64, LoadedModel, WeightQuant};
-use crate::flash_next::prep::budget::PrefillPlan;
-use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
+use crate::causal_target::{align64, DevSlice};
 use crate::kv::nvme_cache::NvmeStateCache;
-use crate::kv::paged::kv_page_byte_strides;
-pub use crate::kv::{build_checkpoints, MIN_EXACT_PREFIX_LEN};
-use crate::kv::{DiskCheckpointMeta, NvmePrefixStore};
+use crate::kv::paged::{kv_page_byte_strides, QsaLayerKvBuffers};
+pub use crate::kv::MIN_EXACT_PREFIX_LEN;
+use crate::kv::{DiskCheckpointMeta, NvmePrefixStore, PrefillPlan, KV_PAGE_TOKENS};
+use crate::EngineError;
+
+/// Static model/KV metadata required to size checkpoints and plan prefix reuse.
+#[derive(Clone, Copy)]
+pub(crate) struct HostCacheMeta<'a> {
+    pub config: &'a ModelConfig,
+    pub kv_quant: KvQuantMode,
+    pub num_gdn_layers: usize,
+    pub has_ple: bool,
+    pub max_ctx: usize,
+    pub qsa_vram_cap_tokens: usize,
+    pub prefill_plan: PrefillPlan,
+    pub slot0_qsa_k_idx: &'a [DevSlice],
+}
+
+/// Borrowed per-slot state slices and KV paging metadata for snapshot D2H/H2D transfer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SlotTransferMeta<'a> {
+    pub gdn_conv_all: DevSlice,
+    pub gdn_rec_all: DevSlice,
+    pub ple_conv_hist: DevSlice,
+    pub tok_hist: [i32; 2],
+    pub qsa_k_idx: &'a [DevSlice],
+    pub has_host_sparse_kv: bool,
+    pub migrated: bool,
+    pub use_paged_vram: bool,
+    pub page_table: &'a [i32],
+}
+
+/// Concrete host operations required by [`super::PrefixCacheManager`] and its transfer layer.
+pub(crate) trait PrefixCacheHost {
+    fn cache_meta(&self) -> HostCacheMeta<'_>;
+    fn model_fingerprint(&self, hf_dir: &Path) -> String;
+    fn slot_meta(&self, slot: usize) -> SlotTransferMeta<'_>;
+    fn state_transfer_mut(
+        &mut self,
+    ) -> (&mut L0Runtime, &mut DeviceArena, &mut [QsaLayerKvBuffers]);
+    fn on_l1_hit(&mut self, cached_tokens: usize);
+    fn reset_for_miss(&mut self, slot: usize, allow_l1: bool) -> Result<(), EngineError>;
+    fn sync_gdn_rec_to_primary(&mut self) -> Result<(), EngineError>;
+    fn read_host_kv_overflow(
+        &mut self,
+        slot: usize,
+        qsa_layer: usize,
+        pages: (usize, usize),
+        page_bytes: (usize, usize),
+        vram_and_len: (usize, usize, usize, usize),
+        on_slices: impl FnOnce(&[u8], &[u8], &[u8], &[u8]),
+    ) -> Result<(), EngineError>;
+    fn extract_hot_sketch(&self, top_k: usize) -> Vec<u16>;
+    fn prepare_restore_kv_backing(
+        &mut self,
+        slot: usize,
+        snap_tokens: usize,
+        restore_to_host: bool,
+    ) -> Result<(bool, Vec<i32>), EngineError>;
+    fn write_host_kv_overflow(
+        &mut self,
+        slot: usize,
+        qsa_layer: usize,
+        pages: (usize, usize),
+        vram_bytes: (usize, usize),
+        tails: [&[u8]; 4],
+    ) -> Result<(), EngineError>;
+    fn finish_restore_metadata(
+        &mut self,
+        slot: usize,
+        tok_hist: [i32; 2],
+        snap_lens: (usize, usize),
+        hot_sketch: &[u16],
+        use_paged_vram: bool,
+    ) -> Result<(), EngineError>;
+}
 
 /// Number of top routed experts captured per layer in a snapshot's TinyLFU sketch.
 pub(crate) const SKETCH_TOP_K: usize = 16;
@@ -89,14 +162,15 @@ impl StagedSnapshot {
     }
 }
 
-/// Computes exact aligned snapshot layout for `n_tok` tokens on `model`.
+/// Computes exact aligned snapshot layout for `n_tok` tokens on `host`.
 #[must_use]
-pub(crate) fn compute_state_layout(model: &LoadedModel, n_tok: usize) -> StateLayout {
-    let cfg = &model.config;
-    let (gdn_conv_bytes, gdn_rec_bytes) = if model.num_gdn_layers > 0 {
+pub(crate) fn compute_state_layout<H: PrefixCacheHost>(host: &H, n_tok: usize) -> StateLayout {
+    let m = host.cache_meta();
+    let cfg = m.config;
+    let (gdn_conv_bytes, gdn_rec_bytes) = if m.num_gdn_layers > 0 {
         (
-            model.num_gdn_layers * 4 * (cfg.gdn_qkv_dim() as usize) * 2,
-            model.num_gdn_layers
+            m.num_gdn_layers * 4 * (cfg.gdn_qkv_dim() as usize) * 2,
+            m.num_gdn_layers
                 * (cfg.gdn_num_v_heads as usize)
                 * (cfg.gdn_head_dim as usize).pow(2)
                 * 4,
@@ -106,7 +180,7 @@ pub(crate) fn compute_state_layout(model: &LoadedModel, n_tok: usize) -> StateLa
     };
     let qsa_num_pages = n_tok.div_ceil(KV_PAGE_TOKENS);
     let (page_k, page_s) = kv_page_byte_strides(
-        model.kv_quant,
+        m.kv_quant,
         cfg.num_key_value_heads as usize,
         cfg.head_dim as usize,
     );
@@ -117,7 +191,7 @@ pub(crate) fn compute_state_layout(model: &LoadedModel, n_tok: usize) -> StateLa
     } else {
         0
     };
-    let ple_hist_bytes = if model.ple.is_some() {
+    let ple_hist_bytes = if m.has_ple {
         10 * 4 * (cfg.hidden_size as usize) * 4
     } else {
         0
@@ -133,7 +207,7 @@ pub(crate) fn compute_state_layout(model: &LoadedModel, n_tok: usize) -> StateLa
         ple_hist_bytes,
         total_bytes: 0,
     };
-    let has_idx = model.slots[0].qsa_k_idx.iter().map(|s| s.addr() != 0);
+    let has_idx = m.slot0_qsa_k_idx.iter().map(|s| s.addr() != 0);
     layout.total_bytes = layout.offsets(has_idx).total;
     layout
 }
@@ -193,17 +267,17 @@ impl StateLayout {
     }
 }
 
-/// Validates that a loaded L2 NVMe [`DiskCheckpointMeta`] matches `model`'s exact layout.
+/// Validates that a loaded L2 NVMe [`DiskCheckpointMeta`] matches `host`'s exact layout.
 #[must_use]
-pub(crate) fn layout_from_disk_meta(
-    model: &LoadedModel,
+pub(crate) fn layout_from_disk_meta<H: PrefixCacheHost>(
+    host: &H,
     meta: &DiskCheckpointMeta,
 ) -> Option<StateLayout> {
     let n_tok = meta.token_count as usize;
-    if n_tok == 0 || n_tok > model.max_ctx || meta.tokens.len() != n_tok {
+    if n_tok == 0 || n_tok > host.cache_meta().max_ctx || meta.tokens.len() != n_tok {
         return None;
     }
-    let exp = compute_state_layout(model, n_tok);
+    let exp = compute_state_layout(host, n_tok);
     let ok = meta.gdn_conv_bytes as usize == exp.gdn_conv_bytes
         && meta.gdn_rec_bytes as usize == exp.gdn_rec_bytes
         && meta.qsa_num_pages as usize == exp.qsa_num_pages
@@ -235,12 +309,12 @@ pub(crate) fn match_nvme_meta(
     None
 }
 
-pub(crate) fn load_nvme_snapshot(
+pub(crate) fn load_nvme_snapshot<H: PrefixCacheHost>(
     nvme: &NvmePrefixStore,
-    model: &LoadedModel,
+    host: &H,
     meta: &DiskCheckpointMeta,
 ) -> Option<PrefixSnapshot> {
-    let layout = layout_from_disk_meta(model, meta)?;
+    let layout = layout_from_disk_meta(host, meta)?;
     let mut state = vec![0u8; layout.total_bytes];
     nvme.load_blob(meta, &mut state, layout.total_bytes, None)
         .ok()?;
@@ -352,51 +426,6 @@ pub(crate) const fn prefill_arith_tag(plan: PrefillPlan, has_indirect_experts: b
         PrefillPlan::Chunked(_) if has_indirect_experts => 4,
         PrefillPlan::Chunked(_) => 3,
     }
-}
-
-/// Computes a deterministic model fingerprint invalidating stale L2 NVMe `.blk` pools across
-/// model, quantization, and context edits.
-#[must_use]
-pub fn compute_model_fingerprint(hf_dir: &Path, model: &LoadedModel) -> String {
-    let dir_fp = if model.hf_fingerprint.is_empty() {
-        xedeek_hf::compute_hf_dir_fingerprint(hf_dir)
-            .unwrap_or_else(|_| hf_dir.to_string_lossy().into_owned())
-    } else {
-        model.hf_fingerprint.clone()
-    };
-    let (ple_tag, ple_quants) = match model.ple.as_deref() {
-        Some(state) => (
-            state.backing.mode_name(),
-            Some((state.key_proj.quant, state.val_proj.quant)),
-        ),
-        None => ("none", None),
-    };
-    let prec_hash = compute_precision_digest(
-        model.lm_head.quant,
-        (model.final_dhc.active, model.final_dhc.quant),
-        ple_quants,
-        model.layers.iter().map(|dl| {
-            (
-                (dl.attn_hc.dhc.active, dl.attn_hc.dhc.quant),
-                (dl.mlp_hc.dhc.active, dl.mlp_hc.dhc.quant),
-            )
-        }),
-    );
-    let moe_pruning = format_moe_pruning_fingerprint(model.moe_top_p, model.moe_min_k);
-    let arith = prefill_arith_tag(model.prefill_plan, model.has_indirect_experts());
-    // CPU and GPU reductions affect both recurrent state and the next token.
-    // Bump this tag only for incompatible arithmetic changes.
-    format!(
-        "xedeek-hf-fp32|dir={dir_fp}|gu={:?}|dn={:?}|kv={:?}|ple={ple_tag}|prec={prec_hash:016x}{moe_pruning}|ctx={}|vcap={}|l={}|h={}|layers=0..{}|arith={arith}",
-        model.gu_quant,
-        model.dn_quant,
-        model.kv_quant,
-        model.max_ctx,
-        model.qsa_vram_cap_tokens,
-        model.config.num_hidden_layers,
-        model.config.hidden_size,
-        model.config.num_hidden_layers,
-    )
 }
 
 #[cfg(test)]

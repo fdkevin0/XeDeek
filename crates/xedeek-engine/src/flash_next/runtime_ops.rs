@@ -7,12 +7,12 @@ use xedeek_l0::{
 
 use crate::flash_next::model_config_types::{DhcFusedLaunchArgs, OP_TAG_DHC};
 use crate::flash_next::model_types::{
-    DevSlice, DynamicHcDeviceWeights, LoadedModel, QsaHostSparseKv, QsaLayerKvBuffers,
-    WorkspaceSlices,
+    DevSlice, DynamicHcDeviceWeights, LoadedModel, QsaHostSparseKv, WorkspaceSlices,
 };
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
 use crate::flash_next::prep::qsa_cold_pool::QsaColdBlockPool;
 use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
+use crate::kv::paged::QsaLayerKvBuffers;
 use crate::EngineError;
 
 /// Decision produced by [`plan_kv_backing_action`] for a target token range `[pos_start..pos_start + m)`.
@@ -297,21 +297,25 @@ pub(crate) fn pinned_addr(buf: &PinnedHostBuffer) -> u64 {
     (buf.as_bytes().as_ptr() as usize) as u64
 }
 
+pub(crate) fn reset_host_sparse_kv(hsk: &mut QsaHostSparseKv, max_ctx: usize, migrated: bool) {
+    hsk.migrated = migrated;
+    if let Some(ref mut pool) = hsk.cold_pool {
+        pool.reset();
+    }
+    let cap = hsk
+        .slot_caches
+        .first()
+        .map_or(0, HostSparseKvSlotCache::slot_cap);
+    for sc in &mut hsk.slot_caches {
+        sc.ensure_initialized(max_ctx, hsk.slot_cache_begin, cap);
+        sc.reset();
+    }
+}
+
 fn reset_slot_host_state(slot: &mut crate::flash_next::model_types::SlotState, max_ctx: usize) {
     slot.tok_hist = [0, 0];
     if let Some(hsk) = slot.host_sparse_kv.as_mut() {
-        hsk.migrated = false;
-        if let Some(ref mut pool) = hsk.cold_pool {
-            pool.reset();
-        }
-        let cap = hsk
-            .slot_caches
-            .first()
-            .map_or(0, HostSparseKvSlotCache::slot_cap);
-        for sc in &mut hsk.slot_caches {
-            sc.ensure_initialized(max_ctx, hsk.slot_cache_begin, cap);
-            sc.reset();
-        }
+        reset_host_sparse_kv(hsk, max_ctx, false);
     }
 }
 

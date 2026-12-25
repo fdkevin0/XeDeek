@@ -10,7 +10,7 @@ use crate::causal_target::{upload_buf, upload_bytes_arena, with_upload_ring, MAX
 use crate::flash_next::model_config_types::{FlashNextLoadOptions, MAX_FLASH_NEXT_BATCH_SIZE};
 use crate::flash_next::model_types::{
     align64, BaseWsSlices, BatchDecodeScratch, DevSlice, FlashNextKvPool, FlashNextWsSpec,
-    QsaHostSparseKv, QsaLayerKvBuffers, SlotState, WorkspaceSlices,
+    QsaHostSparseKv, SlotState, WorkspaceSlices,
 };
 use crate::flash_next::prep::budget::host_sparse_kv_vram_cap_for_layers;
 use crate::flash_next::prep::kv_paged::{HostSparseKvPlan, KvSlotAllocator, KV_PAGE_TOKENS};
@@ -19,6 +19,7 @@ use crate::flash_next::prep::qsa_cold_pool::{
     DEFAULT_QSA_COLD_WRITE_RING_PAGES, DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
 };
 use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
+use crate::kv::paged::QsaLayerKvBuffers;
 use crate::moe::{DispatchPack, RoutedPack, GPU_VERIFY_TOPK, PREFILL_CHUNK_M};
 use crate::EngineError;
 

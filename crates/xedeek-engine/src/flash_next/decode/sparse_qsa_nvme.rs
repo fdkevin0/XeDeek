@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, HashMap};
 use xedeek_l0::event::ROUTE_SPIN_BUDGET_US;
 use xedeek_l0::{ImmediateList, PagedKvBufs, PinnedHostBuffer};
 
-use crate::flash_next::model_types::{LoadedModel, QsaHostSparseKv, QsaLayerKvBuffers};
+use crate::flash_next::model_types::{LoadedModel, QsaHostSparseKv};
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
 use crate::flash_next::prep::qsa_cold_pool::QsaColdBlockPool;
 use crate::flash_next::prep::sparse_slot_cache::gather_kv_byte_pairs;
 use crate::flash_next::runtime_ops::pinned_addr;
+use crate::kv::paged::QsaLayerKvBuffers;
 use crate::EngineError;
 use EngineError::SparseSlotCache as CacheErr;
 
