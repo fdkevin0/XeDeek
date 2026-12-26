@@ -8,8 +8,8 @@ Direct HF Safetensors & GGUF v2/v3 loading (`0 B` cache): AutoRound (`W3_GU_W4_D
 
 Linux (`xe`/`i915`), Level Zero (`libze_loader.so.1`, `intel-level-zero-gpu`), `sudo usermod -aG render,video $USER`.
 
-- **Prebuilt**: Download tarball + `xedeek_{acm_g10,bmg_g21}.zebin_pack` from [Releases](https://github.com/fdkevin0/XeDeek/releases), verify `sha256sum -c SHA256SUMS.txt --ignore-missing`, run `./xedeek daemon install --install-bin`.
-- **Source**: `RUSTFLAGS="-Ctarget-cpu=x86-64-v3" cargo build --release --locked --bin xedeek`; place `.zebin_pack` in `~/.local/share/xedeek/kernels/` (or `./scripts/build_zebin_pack.sh`), then `./target/release/xedeek daemon install --install-bin`.
+- **Prebuilt**: Download `xedeek-<tag>-linux-x86_64.tar.gz` and `SHA256SUMS.txt` from [Releases](https://github.com/fdkevin0/XeDeek/releases), verify `sha256sum -c SHA256SUMS.txt`, extract, and run `./xedeek daemon install --install-bin` (single self-contained fat binary with embedded `acm-g10`/`bmg-g21` AOT kernels and `spir64` SPIR-V JIT fallback; zero `libsycl`/`libzstd` runtime deps).
+- **Source**: `RUSTFLAGS="-Ctarget-cpu=x86-64-v3" cargo build --release --locked --bin xedeek`; build local packs into `./kernels/` via `./scripts/build_zebin_pack.sh` (or embed via `xedeek-pack-zebin embed`), then `./target/release/xedeek daemon install --install-bin`.
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"

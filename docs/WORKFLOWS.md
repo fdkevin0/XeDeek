@@ -65,24 +65,31 @@ xedeek bench serve --model qwen4-35b-a3b --base-url http://127.0.0.1:8080 --conc
 xedeek qualify --base-url http://127.0.0.1:8080 --model qwen4-35b-a3b --needle-ctx 16384
 ```
 
-### Verify an A770 release pair
+### Build & verify a self-contained fat binary
 
-Build the executable and kernel pack from the same clean revision. Keep both files and the checksum manifest together for upgrades and rollbacks. The verification kernels use new W4 specializations that can be resolved lazily after a successful model load.
+Release builds embed zstd-compressed `XZBP` v2 packs (`acm-g10`, `bmg-g21` AOT + `spir64` SPIR-V JIT fallback) as a post-link `XZFB` ELF trailer stamped with compile-time `EXPECTED_KERNEL_ABI_SHA256`. At runtime, discovery checks `XEDEEK_KERNELS_DIR`, then the embedded `XZFB` trailer in `/proc/self/exe`, then `./kernels/`; GPUs without a matching AOT slice JIT the `spir64` slice via Level Zero and persist derived native packs under `$XDG_CACHE_HOME/xedeek/kernels/`.
 
 ```bash
 stage=$(mktemp -d)
 git rev-parse HEAD > "$stage/revision"
-just build
-cp "${CARGO_TARGET_DIR:-target}/release/xedeek" "$stage/"
-export XEDEEK_KERNELS_DIR="$stage/xedeek_acm_g10.zebin_pack"
-./scripts/build_zebin_pack.sh --arch acm-g10 --out "$XEDEEK_KERNELS_DIR"
-(cd "$stage" && sha256sum xedeek xedeek_acm_g10.zebin_pack revision > SHA256SUMS)
-cargo test --locked --release -p xedeek-l0 --test zebin_pack_tests --test a770_live_zebin -- --include-ignored --test-threads=1
-cargo test --locked --release -p xedeek-engine --test kernels_ext_smoke -- --include-ignored --test-threads=1
+RUSTFLAGS="-Ctarget-cpu=x86-64-v3" cargo build --release --locked -p xedeek-cli --bin xedeek
+cargo build --release --locked -p xedeek-l0 --features pack-zstd --bin xedeek-pack-zebin
+cp "${CARGO_TARGET_DIR:-target}/release/xedeek" "$stage/xedeek"
+strip "$stage/xedeek"
+./scripts/build_zebin_pack.sh --arch acm-g10 --out "$stage/xedeek_acm_g10.zebin_pack"
+./scripts/build_zebin_pack.sh --arch spir64 --out "$stage/xedeek_spir64.zebin_pack"
+"${CARGO_TARGET_DIR:-target}/release/xedeek-pack-zebin" embed \
+  --binary "$stage/xedeek" \
+  --pack "$stage/xedeek_acm_g10.zebin_pack" \
+  --pack "$stage/xedeek_spir64.zebin_pack"
+"${CARGO_TARGET_DIR:-target}/release/xedeek-pack-zebin" verify "$stage/xedeek"
+(cd "$stage" && sha256sum xedeek revision > SHA256SUMS)
+XEDEEK_KERNELS_DIR="$stage/xedeek" cargo test --locked --release -p xedeek-l0 --test zebin_pack_tests --test a770_live_zebin -- --include-ignored --test-threads=1
+XEDEEK_KERNELS_DIR="$stage/xedeek" cargo test --locked --release -p xedeek-engine --test kernels_ext_smoke -- --include-ignored --test-threads=1
 (cd "$stage" && sha256sum --check SHA256SUMS)
 ```
 
-Run `--install-bin` from the verified staging directory if installing. It searches beside the invoking executable first and ignores `XEDEEK_KERNELS_DIR` when copying. Verify both installed checksums and the runtime pack path before serving traffic.
+Run `"$stage/xedeek" daemon install --install-bin` to install the single self-contained binary to `~/.local/bin/xedeek` (embedded `XZFB` trailers require no sidecar `.zebin_pack` copy), then confirm embedded slices and `abi_sha256` via `xedeek doctor`.
 
 ### Qwen4 MTP checks
 

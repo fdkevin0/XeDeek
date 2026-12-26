@@ -2,9 +2,12 @@
 
 use std::path::Path;
 
-use xedeek_l0::{resolve_pack_path, ZebinPack, DEFAULT_DEVICE_ARCH};
+use xedeek_l0::{read_embedded_pack, resolve_pack_path, ZebinPack, DEFAULT_DEVICE_ARCH};
 
 pub(crate) fn read_pack(source: &Path) -> ZebinPack {
+    if let Some(pack) = read_embedded_pack(source, None).expect("read embedded XZFB kernel pack") {
+        return pack;
+    }
     resolve_pack_path(source)
         .map_or_else(
             || ZebinPack::from_kernels_dir(source, DEFAULT_DEVICE_ARCH),

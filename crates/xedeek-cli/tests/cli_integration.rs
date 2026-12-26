@@ -306,6 +306,42 @@ fn systemd_install_generates_unit_and_preserves_existing_configs() {
     assert!(!rep.unit_path.exists() && !xdg.config_dir.exists());
 }
 
+#[test]
+fn systemd_install_recognizes_embedded_xzfb_trailer_without_sidecar_copy() {
+    let tmp = tempdir().unwrap();
+    let xdg = isolated_xdg(tmp.path());
+    let home = tmp.path().join("home");
+    let fat_exe = tmp.path().join("bin/xedeek");
+    fs::create_dir_all(fat_exe.parent().unwrap()).unwrap();
+
+    let mut fat_bytes = vec![0u8; 16 + xedeek_l0::FAT_BINARY_FOOTER_LEN];
+    fat_bytes[0..4].copy_from_slice(b"\x7fELF");
+    fat_bytes[16..20].copy_from_slice(&xedeek_l0::FAT_BINARY_MAGIC);
+    fs::write(&fat_exe, &fat_bytes).unwrap();
+    fs::write(
+        fat_exe.parent().unwrap().join("xedeek_acm_g10.zebin_pack"),
+        b"XZBP-unused-sidecar",
+    )
+    .unwrap();
+
+    let runner = RecordingRunner::default();
+    let args = DaemonInstallArgs {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        enable_linger: false,
+        install_bin: true,
+    };
+
+    let rep = install_daemon_with(&args, &xdg, &fat_exe, Some(&home), &runner).unwrap();
+    assert!(rep.has_kernel_pack);
+    assert_eq!(rep.installed_kernel_packs, Vec::<PathBuf>::new());
+    assert!(!xdg
+        .data_dir
+        .join("kernels/xedeek_acm_g10.zebin_pack")
+        .exists());
+    assert!(xedeek_l0::has_embedded_trailer(&rep.exe_path));
+}
+
 #[tokio::test]
 async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_recovery() {
     let tmp = tempdir().unwrap();

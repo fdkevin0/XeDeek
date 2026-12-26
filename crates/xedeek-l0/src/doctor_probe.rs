@@ -15,7 +15,7 @@ use crate::attn_ops::{AttnGateType, AttnKernels};
 use crate::catalog::{ComputeSink, KernelCatalog};
 use crate::cmdlist::{measure_d2d_copy_bandwidth_gb_s, ImmediateList, L0Runtime};
 use crate::context::L0Context;
-use crate::discovery::resolve_kernels_path_for_arch;
+use crate::discovery::resolve_kernel_source_for_arch;
 use crate::error::L0Result;
 use crate::event::{ticks_delta, ticks_to_ns, Event, TimestampEventPool};
 use crate::gdn_ops::GdnKernels;
@@ -28,6 +28,7 @@ use crate::pack::pod_abi::{
     Dhc4NormDownSiluParams, GdnRecurrentBatchedParams, Gqa256Params, MoeM1DownAccumParams,
     MoeM1GateUpParams,
 };
+use crate::unit::KernelUnit;
 use crate::w4a16_ops::{TypedResidual, TypedW4a16LinearArgs, W4a16Kernels, W4a16LinearSplitArgs};
 
 /// Cold-L2 rotation pool target (`48 MiB`, `>= 3x` Arc A770's 16 MiB L2 cache).
@@ -118,12 +119,8 @@ pub struct GpuDoctorReport {
 
 /// Runs the full GPU doctor probe, loading the kernel catalog matching the detected GPU arch.
 pub fn run_gpu_doctor_probe(ctx: &L0Context, rt: &mut L0Runtime) -> L0Result<GpuDoctorReport> {
-    let kernels_path = resolve_kernels_path_for_arch(ctx.device_info().expected_device_arch());
-    let cat = if kernels_path.is_file() {
-        KernelCatalog::load_from_pack(ctx, &kernels_path)?
-    } else {
-        KernelCatalog::load_from_dir(ctx, &kernels_path)?
-    };
+    let source = resolve_kernel_source_for_arch(ctx.device_info().expected_device_arch());
+    let cat = KernelCatalog::load_from_source(ctx, &source, &KernelUnit::ALL)?;
     run_gpu_doctor_probe_with_catalog(ctx, rt, &cat)
 }
 

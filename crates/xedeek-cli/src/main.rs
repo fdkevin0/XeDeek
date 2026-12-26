@@ -85,12 +85,11 @@ async fn run() -> Result<()> {
                 }
                 if !report.has_kernel_pack {
                     eprintln!(
-                        "Warning: no xedeek_*.zebin_pack found next to the binary or in {}/kernels/.",
-                        xdg.data_dir.display()
+                        "Warning: no embedded XZFB kernel trailer in {} and no local xedeek_*.zebin_pack found.",
+                        report.exe_path.display()
                     );
                     eprintln!(
-                        "  Download xedeek_acm_g10.zebin_pack (Arc A770) or xedeek_bmg_g21.zebin_pack (Arc B580) from https://github.com/fdkevin0/XeDeek/releases into {}/kernels/, or build via `./scripts/build_zebin_pack.sh`.",
-                        xdg.data_dir.display()
+                        "  Download the self-contained `xedeek` release binary from https://github.com/fdkevin0/XeDeek/releases, build local packs via `./scripts/build_zebin_pack.sh`, or set `XEDEEK_KERNELS_DIR`."
                     );
                 }
                 if report.created_daemon_config {

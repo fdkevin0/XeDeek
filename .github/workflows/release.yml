@@ -11,11 +11,6 @@ on:
         required: false
         default: ""
         type: string
-      include_kernels:
-        description: "Build AOT Intel Arc (acm-g10, bmg-g21) .zebin_pack files via Intel oneAPI icpx + ocloc."
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   contents: read
@@ -25,11 +20,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-linux-x86_64:
-    name: Build & Verify xedeek (linux-x86_64)
+  resolve-tag:
+    name: Resolve & Validate Release Tag
     runs-on: ubuntu-24.04
     outputs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -56,7 +52,21 @@ jobs:
           else
             TAG="v${WORKSPACE_VER}-dryrun"
           fi
+          PRERELEASE="false"
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE="true"
+          fi
           echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+  build-linux-x86_64:
+    name: Build & Verify xedeek (linux-x86_64)
+    runs-on: ubuntu-24.04
+    needs: [resolve-tag]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -66,49 +76,33 @@ jobs:
       - name: Run offline Rust verification gates
         run: ./scripts/check.sh --strict rust-fmt rust-lint rust-doc rust-test
 
-      - name: Build portable release binary (x86-64-v3)
+      - name: Build portable release binary & embedder (x86-64-v3)
         env:
           RUSTFLAGS: "-Ctarget-cpu=x86-64-v3"
         run: |
           set -euo pipefail
           cargo build --release --locked -p xedeek-cli --bin xedeek
+          cargo build --release --locked -p xedeek-l0 --features pack-zstd --bin xedeek-pack-zebin
           strip target/release/xedeek
           ldd target/release/xedeek
-          if ldd target/release/xedeek | grep -E 'libsycl|libur_loader'; then
-            echo "error: xedeek release binary must not link libsycl or libur_loader" >&2
+          if ldd target/release/xedeek | grep -E 'libsycl|libur_loader|libzstd'; then
+            echo "error: xedeek release binary must not link libsycl, libur_loader, or libzstd" >&2
             exit 1
           fi
 
-      - name: Package linux-x86_64 release tarball & checksum
-        env:
-          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
-        run: |
-          set -euo pipefail
-          PKG_NAME="xedeek-${RELEASE_TAG}-linux-x86_64"
-          STAGE_DIR="dist/${PKG_NAME}"
-          mkdir -p "$STAGE_DIR"
-          cp target/release/xedeek "$STAGE_DIR/xedeek"
-          cp LICENSE-MIT LICENSE-APACHE README.md "$STAGE_DIR/"
-          cp -r examples "$STAGE_DIR/examples"
-          tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "$PKG_NAME"
-          rm -rf "$STAGE_DIR"
-          (cd dist && sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
-          cat "dist/${PKG_NAME}.tar.gz.sha256"
-
-      - name: Upload linux-x86_64 artifacts
+      - name: Upload linux-x86_64 binary artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: release-linux-x86_64
+          name: release-bin-linux-x86_64
           path: |
-            dist/xedeek-*.tar.gz
-            dist/xedeek-*.tar.gz.sha256
+            target/release/xedeek
+            target/release/xedeek-pack-zebin
           if-no-files-found: error
 
-  build-kernels:
+  build-kernels-aot:
     name: Build AOT Kernel Pack (${{ matrix.arch }})
     runs-on: ubuntu-24.04
-    needs: [build-linux-x86_64]
-    if: github.event_name == 'push' || inputs.include_kernels
+    needs: [resolve-tag]
     strategy:
       fail-fast: false
       matrix:
@@ -140,11 +134,9 @@ jobs:
             libigc2 \
             libigdfcl2
 
-      - name: Build AOT .zebin_pack, checksum, and provenance
+      - name: Build AOT .zebin_pack
         env:
           KERNEL_ARCH: ${{ matrix.arch }}
-          RELEASE_TAG: ${{ needs.build-linux-x86_64.outputs.release_tag }}
-          GIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           set +u
@@ -152,113 +144,172 @@ jobs:
           set -u
           ARCH_SNAKE="${KERNEL_ARCH//-/_}"
           PACK_NAME="xedeek_${ARCH_SNAKE}.zebin_pack"
-          PROV_NAME="xedeek_${ARCH_SNAKE}.provenance.json"
           mkdir -p dist
           ./scripts/build_zebin_pack.sh --arch "$KERNEL_ARCH" --jobs 2 --out "dist/${PACK_NAME}"
-          (cd dist && sha256sum "$PACK_NAME" > "${PACK_NAME}.sha256")
-          ICPX_VER="$(icpx --version | head -n 1)"
-          OCLOC_VER="$(dpkg-query -W -f='${Version}' intel-ocloc 2>/dev/null || echo 'unknown')"
-          PACK_SHA256="$(awk '{print $1}' "dist/${PACK_NAME}.sha256")"
-          PACK_BYTES="$(stat -c '%s' "dist/${PACK_NAME}")"
-          python3 - \
-            "$PACK_NAME" "$KERNEL_ARCH" "$RELEASE_TAG" "$GIT_SHA" "$ICPX_VER" "$OCLOC_VER" "$PACK_SHA256" "$PACK_BYTES" \
-            > "dist/${PROV_NAME}" <<'PY'
-          import datetime, json, sys
-          artifact, arch, tag, sha, icpx_ver, ocloc_ver, digest, size_bytes = sys.argv[1:9]
-          doc = {
-              "schema_version": 1,
-              "artifact": artifact,
-              "arch": arch,
-              "release_tag": tag,
-              "git_sha": sha,
-              "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "icpx_version": icpx_ver,
-              "intel_ocloc_version": ocloc_ver,
-              "size_bytes": int(size_bytes),
-              "sha256": digest,
-          }
-          print(json.dumps(doc, indent=2))
-          PY
-          cat "dist/${PROV_NAME}"
 
-      - name: Upload kernel pack artifacts
+      - name: Upload AOT kernel pack artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-kernels-${{ matrix.arch }}
+          path: dist/xedeek_*.zebin_pack
+          if-no-files-found: error
+
+  build-kernels-spirv:
+    name: Build SPIR-V Kernel Pack (spir64)
+    runs-on: ubuntu-24.04
+    needs: [resolve-tag]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain (for xedeek-pack-zebin)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Setup Intel oneAPI APT repository
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+            | gpg --dearmor \
+            | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
+            | sudo tee /etc/apt/sources.list.d/oneAPI.list >/dev/null
+
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends intel-oneapi-compiler-dpcpp-cpp
+
+      - name: Build spir64 .zebin_pack
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/intel/oneapi/setvars.sh --force >/dev/null
+          set -u
+          mkdir -p dist
+          ./scripts/build_zebin_pack.sh --arch spir64 --jobs 2 --out "dist/xedeek_spir64.zebin_pack"
+
+      - name: Upload spir64 kernel pack artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-kernels-spir64
+          path: dist/xedeek_spir64.zebin_pack
+          if-no-files-found: error
+
+  embed:
+    name: Embed Kernels & Package Fat Binary
+    runs-on: ubuntu-24.04
+    needs: [resolve-tag, build-linux-x86_64, build-kernels-aot, build-kernels-spirv]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download binary and kernel pack artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: staging
+          merge-multiple: true
+
+      - name: Embed kernel packs and verify fat binary integrity
+        run: |
+          set -euo pipefail
+          chmod +x staging/xedeek staging/xedeek-pack-zebin
+          ./staging/xedeek-pack-zebin embed \
+            --binary staging/xedeek \
+            --pack staging/xedeek_acm_g10.zebin_pack \
+            --pack staging/xedeek_bmg_g21.zebin_pack \
+            --pack staging/xedeek_spir64.zebin_pack
+          ./staging/xedeek-pack-zebin inspect staging/xedeek
+          ./staging/xedeek-pack-zebin verify staging/xedeek
+          ldd staging/xedeek
+          if ldd staging/xedeek | grep -E 'libsycl|libur_loader|libzstd'; then
+            echo "error: embedded xedeek fat binary must not link libsycl, libur_loader, or libzstd" >&2
+            exit 1
+          fi
+          ./staging/xedeek --version
+
+      - name: Package single-file linux-x86_64 archive and SHA256SUMS.txt
+        env:
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="xedeek-${RELEASE_TAG}-linux-x86_64"
+          STAGE_DIR="dist/${PKG_NAME}"
+          mkdir -p "$STAGE_DIR"
+          cp staging/xedeek "$STAGE_DIR/xedeek"
+          chmod 755 "$STAGE_DIR/xedeek"
+          cp LICENSE-MIT LICENSE-APACHE README.md "$STAGE_DIR/"
+          cp -r examples "$STAGE_DIR/examples"
+          tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "$PKG_NAME"
+          rm -rf "$STAGE_DIR"
+          (cd dist && sha256sum "${PKG_NAME}.tar.gz" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload packaged release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-bundle
           path: |
-            dist/xedeek_*.zebin_pack
-            dist/xedeek_*.zebin_pack.sha256
-            dist/xedeek_*.provenance.json
+            dist/xedeek-*.tar.gz
+            dist/SHA256SUMS.txt
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [build-linux-x86_64, build-kernels]
-    if: >-
-      always()
-      && needs.build-linux-x86_64.result == 'success'
-      && (needs.build-kernels.result == 'success' || needs.build-kernels.result == 'skipped')
-      && (github.event_name == 'push' || inputs.tag != '')
+    needs: [resolve-tag, embed]
+    if: github.event_name == 'push' || inputs.tag != ''
     permissions:
       contents: write
     steps:
-      - name: Download all release artifacts
+      - name: Download packaged release bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          name: release-bundle
           path: release-assets
-          merge-multiple: true
 
-      - name: Compute combined SHA256SUMS.txt and release notes
-        id: prep
+      - name: Verify checksums and render release notes
         env:
-          RELEASE_TAG: ${{ needs.build-linux-x86_64.outputs.release_tag }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
           BODY_FILE: ${{ runner.temp }}/RELEASE_BODY.md
         run: |
           set -euo pipefail
-          cd release-assets
-          find . -maxdepth 1 -type f ! -name '*.sha256' ! -name 'SHA256SUMS.txt' -printf '%f\n' \
-            | sort \
-            | xargs sha256sum > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-          PRERELEASE="false"
-          if [[ "$RELEASE_TAG" == *-* ]]; then
-            PRERELEASE="true"
-          fi
-          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
 
           cat > "$BODY_FILE" <<EOF
           ## Install & Verify (\`${RELEASE_TAG}\`)
 
-          1. Download \`xedeek-${RELEASE_TAG}-linux-x86_64.tar.gz\`, your GPU's kernel pack (\`xedeek_acm_g10.zebin_pack\` for Arc A770 / Alchemist or \`xedeek_bmg_g21.zebin_pack\` for Arc B580 / Battlemage), and \`SHA256SUMS.txt\`.
+          \`xedeek\` ships as a single self-contained fat binary with embedded Intel Arc AOT kernels (\`acm-g10\`, \`bmg-g21\`) and a portable \`spir64\` SPIR-V JIT fallback for future Intel Xe GPUs (zero \`libsycl\`, \`libur_loader\`, or \`libzstd\` runtime dependencies).
+
+          1. Download \`xedeek-${RELEASE_TAG}-linux-x86_64.tar.gz\` and \`SHA256SUMS.txt\`.
           2. Verify integrity before extracting:
              \`\`\`bash
-             sha256sum -c SHA256SUMS.txt --ignore-missing
+             sha256sum -c SHA256SUMS.txt
              \`\`\`
-          3. Extract \`xedeek\` to your \`PATH\` (e.g. \`~/.local/bin/\`) and place the \`.zebin_pack\` in \`~/.local/share/xedeek/kernels/\` (or \`./kernels/\`).
+          3. Extract and install:
+             \`\`\`bash
+             tar -xzf xedeek-${RELEASE_TAG}-linux-x86_64.tar.gz
+             ./xedeek-${RELEASE_TAG}-linux-x86_64/xedeek daemon install --install-bin
+             \`\`\`
           EOF
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.build-linux-x86_64.outputs.release_tag }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
           EVENT_NAME: ${{ github.event_name }}
           TARGET_SHA: ${{ github.sha }}
-          PRERELEASE: ${{ steps.prep.outputs.prerelease }}
+          PRERELEASE: ${{ needs.resolve-tag.outputs.prerelease }}
           BODY_FILE: ${{ runner.temp }}/RELEASE_BODY.md
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          ASSETS=(release-assets/*)
-          if [ "${#ASSETS[@]}" -eq 0 ]; then
-            echo "error: no release assets found under release-assets/" >&2
-            exit 1
-          fi
+          ARCHIVE="release-assets/xedeek-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          CHECKSUMS="release-assets/SHA256SUMS.txt"
+          test -f "$ARCHIVE" && test -f "$CHECKSUMS"
           ARGS=(
             "$RELEASE_TAG"
-            "${ASSETS[@]}"
+            "$ARCHIVE"
+            "$CHECKSUMS"
             --repo "$GH_REPO"
             --title "XeDeek ${RELEASE_TAG}"
             --notes-file "$BODY_FILE"

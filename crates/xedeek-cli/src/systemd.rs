@@ -81,8 +81,8 @@ pub struct InstallReport {
     pub exe_path: PathBuf,
     /// Kernel packs (`xedeek_*.zebin_pack`) copied into `$XDG_DATA_HOME/xedeek/kernels/`.
     pub installed_kernel_packs: Vec<PathBuf>,
-    /// Whether at least one `xedeek_*.zebin_pack` is available in `$XDG_DATA_HOME/xedeek/kernels/`
-    /// after installation.
+    /// Whether kernel packs are available via an embedded `XZFB` trailer in `exe_path` or
+    /// local/XDG `xedeek_*.zebin_pack` files after installation.
     pub has_kernel_pack: bool,
     /// Whether `daemon.json` was newly created (`false` if preserved).
     pub created_daemon_config: bool,
@@ -193,12 +193,14 @@ pub fn install_daemon_with(
         if current_exe != dest {
             stage_atomic_copy(current_exe, &dest, 0o755)?;
         }
-        for pack_src in discover_local_kernel_packs(current_exe) {
-            if let Some(name) = pack_src.file_name() {
-                let pack_dest = kernels_dest_dir.join(name);
-                if pack_src != pack_dest {
-                    stage_atomic_copy(&pack_src, &pack_dest, 0o644)?;
-                    installed_kernel_packs.push(pack_dest);
+        if !xedeek_l0::has_embedded_trailer(&dest) {
+            for pack_src in discover_local_kernel_packs(current_exe) {
+                if let Some(name) = pack_src.file_name() {
+                    let pack_dest = kernels_dest_dir.join(name);
+                    if pack_src != pack_dest {
+                        stage_atomic_copy(&pack_src, &pack_dest, 0o644)?;
+                        installed_kernel_packs.push(pack_dest);
+                    }
                 }
             }
         }
@@ -206,7 +208,8 @@ pub fn install_daemon_with(
     } else {
         fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf())
     };
-    let has_kernel_pack = !collect_kernel_packs_in_dir(&kernels_dest_dir).is_empty()
+    let has_kernel_pack = xedeek_l0::has_embedded_trailer(&target_exe)
+        || !collect_kernel_packs_in_dir(&kernels_dest_dir).is_empty()
         || !discover_local_kernel_packs(&target_exe).is_empty();
 
     let daemon_cfg_path = xdg.daemon_config_path();

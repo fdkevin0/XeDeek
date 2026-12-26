@@ -5,7 +5,7 @@
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -18,7 +18,11 @@ use xedeek_core::{
 };
 use xedeek_cpu_moe::{run_cpu_doctor_probe, CpuDoctorReport};
 use xedeek_l0::{
-    resolve_kernels_path, run_gpu_doctor_probe, GpuDoctorReport, L0Context, L0Runtime,
+    inspect_trailer, resolve_kernel_source, resolve_kernel_source_for_arch,
+    resolve_pack_path_for_arch, run_gpu_doctor_probe_with_catalog, FatBinaryTrailer,
+    GpuDoctorReport, KernelCatalog, KernelLoadOrigin, KernelSource, KernelUnit, L0Context,
+    L0Runtime, PackPayloadKind, ZebinPack, EXPECTED_KERNEL_ABI_SHA256,
+    EXPECTED_KERNEL_ABI_SHA256_HEX,
 };
 use xedeek_runtime::telemetry::{timestamp_iso8601_utc, DaemonStateKind};
 use xedeek_server::DaemonStatusResponse;
@@ -34,7 +38,7 @@ pub const MIN_HEALTHY_HOST_RAM_GB_S: f64 = 15.0;
 #[cfg(test)]
 use xedeek_runtime::telemetry::format_utc_rfc3339;
 
-const ZEBIN_FIX: &str = "download `xedeek_acm_g10.zebin_pack` (or `xedeek_bmg_g21.zebin_pack`) from https://github.com/fdkevin0/XeDeek/releases into `~/.local/share/xedeek/kernels/`, run `./scripts/build_zebin_pack.sh`, or set `XEDEEK_KERNELS_DIR`";
+const ZEBIN_FIX: &str = "download the self-contained `xedeek` release binary from https://github.com/fdkevin0/XeDeek/releases, build local packs via `./scripts/build_zebin_pack.sh`, or set `XEDEEK_KERNELS_DIR`";
 const DRM_FIX: &str =
     "verify Intel Arc kernel driver (`xe`/`i915`) and container `/dev/dri` passthrough";
 const L0_FIX: &str = "install Intel Level Zero loader + GPU runtime (`libze_loader.so.1` / `intel-level-zero-gpu`) or set `XEDEEK_ZE_LOADER_PATH`";
@@ -79,6 +83,21 @@ impl DoctorSummary {
     }
 }
 
+/// Structured kernel pack provenance emitted in [`DoctorReport`] JSON output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KernelPackDiagnostic {
+    /// Load origin (`embedded-aot`, `embedded-spirv-cache`, `embedded-spirv-jit`, `env-override`, `dev-fallback`).
+    pub origin: String,
+    /// Short 16-hex-char SHA-256 ABI digest read from the active trailer or pack, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abi_sha256: Option<String>,
+    /// Compile-time expected 16-hex-char SHA-256 ABI digest (`EXPECTED_KERNEL_ABI_SHA256`).
+    pub expected_abi_sha256: String,
+    /// Embedded `XZFB` slices (e.g. `acm-g10 (aot)`, `spir64 (spirv-il)`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub embedded_slices: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DoctorReport {
     pub mode: String,
@@ -88,6 +107,8 @@ pub struct DoctorReport {
     pub daemon_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daemon_active_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernels: Option<KernelPackDiagnostic>,
     pub env_checks: Vec<EnvDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<HardwareProfile>,
@@ -135,32 +156,247 @@ fn eval_op_with_correctness(
     d
 }
 
-fn check_zebin_pack() -> (EnvDiagnostic, bool) {
-    use EnvCheckStatus::{Fail, Ok as OkS};
-    let path = resolve_kernels_path();
-    let disp = path.display();
-    let (st, detail, fix, ok) = if path.is_file() {
-        match (fs::metadata(&path), File::open(&path)) {
-            (Ok(m), Ok(_)) if m.len() > 0 => (
-                OkS,
-                format!("{disp} ({:.1} MiB)", m.len() as f64 / (1024.0 * 1024.0)),
-                None,
-                true,
-            ),
-            (Ok(_), Ok(_)) => (Fail, format!("{disp} is empty"), Some(ZEBIN_FIX), false),
-            (Err(e), _) | (_, Err(e)) => (
-                Fail,
-                format!("{disp} unreadable: {e}"),
-                Some("verify file permissions or set `XEDEEK_KERNELS_DIR`"),
-                false,
-            ),
-        }
-    } else if path.is_dir() {
-        (OkS, format!("kernel directory {disp}"), None, true)
-    } else {
-        (Fail, format!("missing at {disp}"), Some(ZEBIN_FIX), false)
+const fn slice_kind_label(kind: PackPayloadKind) -> &'static str {
+    match kind {
+        PackPayloadKind::AotZebin => "aot",
+        PackPayloadKind::SpirvIl => "spirv-il",
+    }
+}
+
+fn format_trailer_slices(trailer: &FatBinaryTrailer) -> Vec<String> {
+    trailer
+        .entries
+        .iter()
+        .map(|e| format!("{} ({})", e.device_arch, slice_kind_label(e.slice_kind)))
+        .collect()
+}
+
+fn infer_embedded_origin(
+    trailer: &FatBinaryTrailer,
+    detected_arch: Option<&str>,
+    live_origin: Option<KernelLoadOrigin>,
+) -> KernelLoadOrigin {
+    if let Some(origin) = live_origin {
+        return origin;
+    }
+    let has_matching_aot = match detected_arch {
+        Some(arch) => trailer
+            .entries
+            .iter()
+            .any(|e| e.slice_kind == PackPayloadKind::AotZebin && e.device_arch == arch),
+        None => trailer
+            .entries
+            .iter()
+            .any(|e| e.slice_kind == PackPayloadKind::AotZebin),
     };
-    (diag("zebin_pack", st, detail, fix), ok)
+    if has_matching_aot {
+        KernelLoadOrigin::EmbeddedAot
+    } else {
+        KernelLoadOrigin::EmbeddedSpirvJit
+    }
+}
+
+fn check_trailer_diag(
+    trailer: &FatBinaryTrailer,
+    origin: KernelLoadOrigin,
+) -> (EnvDiagnostic, bool, KernelPackDiagnostic) {
+    use EnvCheckStatus::{Fail, Ok as OkS};
+    let slices = format_trailer_slices(trailer);
+    let trailer_abi = xedeek_core::hex_encode(&trailer.abi_sha256[..8]);
+    let expected_abi = &EXPECTED_KERNEL_ABI_SHA256_HEX[..16];
+    let info = KernelPackDiagnostic {
+        origin: origin.as_str().to_owned(),
+        abi_sha256: Some(trailer_abi.clone()),
+        expected_abi_sha256: expected_abi.to_owned(),
+        embedded_slices: slices.clone(),
+    };
+    if trailer.abi_sha256 != EXPECTED_KERNEL_ABI_SHA256 {
+        let detail = format!(
+            "origin={}, embedded XZFB ABI mismatch (binary={trailer_abi}, expected={expected_abi}; slices=[{}])",
+            origin.as_str(),
+            slices.join(", ")
+        );
+        return (
+            diag("zebin_pack", Fail, detail, Some(ZEBIN_FIX)),
+            false,
+            info,
+        );
+    }
+    let payload_bytes: u64 = trailer.entries.iter().map(|e| e.slice_len).sum();
+    let payload_mib = payload_bytes as f64 / (1024.0 * 1024.0);
+    let detail = format!(
+        "origin={}, embedded XZFB [{}], abi_sha256={trailer_abi} ({payload_mib:.2} MiB)",
+        origin.as_str(),
+        slices.join(", ")
+    );
+    (diag("zebin_pack", OkS, detail, None), true, info)
+}
+
+fn empty_kernel_diag(origin: KernelLoadOrigin) -> KernelPackDiagnostic {
+    KernelPackDiagnostic {
+        origin: origin.as_str().to_owned(),
+        abi_sha256: None,
+        expected_abi_sha256: EXPECTED_KERNEL_ABI_SHA256_HEX[..16].to_owned(),
+        embedded_slices: Vec::new(),
+    }
+}
+
+fn check_pack_file_diag(
+    path: &Path,
+    origin: KernelLoadOrigin,
+) -> (EnvDiagnostic, bool, KernelPackDiagnostic) {
+    use EnvCheckStatus::{Fail, Ok as OkS};
+    let expected_abi = &EXPECTED_KERNEL_ABI_SHA256_HEX[..16];
+    let empty_info = empty_kernel_diag(origin);
+    match inspect_trailer(path) {
+        Ok(Some(trailer)) => return check_trailer_diag(&trailer, origin),
+        Ok(None) => {}
+        Err(e) => {
+            let detail = format!(
+                "origin={}, corrupt XZFB trailer in {}: {e}",
+                origin.as_str(),
+                path.display()
+            );
+            return (
+                diag("zebin_pack", Fail, detail, Some(ZEBIN_FIX)),
+                false,
+                empty_info,
+            );
+        }
+    }
+    match ZebinPack::inspect_file(path) {
+        Ok(hdr) => {
+            let pack_abi = xedeek_core::hex_encode(&hdr.abi_sha256[..8]);
+            let slice_desc = format!(
+                "{} ({})",
+                hdr.device_arch,
+                slice_kind_label(hdr.payload_kind)
+            );
+            let mib = fs::metadata(path).map_or(0.0, |m| m.len() as f64 / (1024.0 * 1024.0));
+            let info = KernelPackDiagnostic {
+                abi_sha256: Some(pack_abi.clone()),
+                ..empty_info
+            };
+            if hdr.abi_sha256 != EXPECTED_KERNEL_ABI_SHA256 {
+                let detail = format!(
+                    "origin={}, {} ({slice_desc}) ABI mismatch (pack={pack_abi}, expected={expected_abi})",
+                    origin.as_str(),
+                    path.display()
+                );
+                return (
+                    diag("zebin_pack", Fail, detail, Some(ZEBIN_FIX)),
+                    false,
+                    info,
+                );
+            }
+            let detail = format!(
+                "origin={}, {} ({slice_desc}, abi_sha256={pack_abi}, {mib:.2} MiB)",
+                origin.as_str(),
+                path.display()
+            );
+            (diag("zebin_pack", OkS, detail, None), true, info)
+        }
+        Err(e) => {
+            let detail = format!(
+                "origin={}, invalid pack at {}: {e}",
+                origin.as_str(),
+                path.display()
+            );
+            (
+                diag("zebin_pack", Fail, detail, Some(ZEBIN_FIX)),
+                false,
+                empty_info,
+            )
+        }
+    }
+}
+
+fn check_path_source_diag(
+    path: &Path,
+    origin: KernelLoadOrigin,
+    detected_arch: Option<&str>,
+) -> (EnvDiagnostic, bool, KernelPackDiagnostic) {
+    use EnvCheckStatus::{Fail, Ok as OkS};
+    let expected_abi = &EXPECTED_KERNEL_ABI_SHA256_HEX[..16];
+    if path.is_file() {
+        return check_pack_file_diag(path, origin);
+    }
+    if path.is_dir() {
+        if let Some(pack_file) = resolve_pack_path_for_arch(path, detected_arch) {
+            return check_pack_file_diag(&pack_file, origin);
+        }
+        let detail = format!(
+            "origin={}, kernel directory {} (expected abi_sha256={expected_abi})",
+            origin.as_str(),
+            path.display()
+        );
+        return (
+            diag("zebin_pack", OkS, detail, None),
+            true,
+            empty_kernel_diag(origin),
+        );
+    }
+    let detail = format!(
+        "origin={}, missing at {} (expected abi_sha256={expected_abi})",
+        origin.as_str(),
+        path.display()
+    );
+    (
+        diag("zebin_pack", Fail, detail, Some(ZEBIN_FIX)),
+        false,
+        empty_kernel_diag(origin),
+    )
+}
+
+fn check_zebin_pack_with(
+    source: &KernelSource,
+    detected_arch: Option<&str>,
+    live_origin: Option<KernelLoadOrigin>,
+) -> (EnvDiagnostic, bool, KernelPackDiagnostic) {
+    use EnvCheckStatus::Fail;
+    match source {
+        KernelSource::EmbeddedSelf(exe) => match inspect_trailer(exe) {
+            Ok(Some(trailer)) => {
+                let origin = infer_embedded_origin(&trailer, detected_arch, live_origin);
+                check_trailer_diag(&trailer, origin)
+            }
+            Ok(None) => (
+                diag(
+                    "zebin_pack",
+                    Fail,
+                    format!("embedded XZFB trailer missing in {}", exe.display()),
+                    Some(ZEBIN_FIX),
+                ),
+                false,
+                empty_kernel_diag(live_origin.unwrap_or(KernelLoadOrigin::EmbeddedAot)),
+            ),
+            Err(e) => (
+                diag(
+                    "zebin_pack",
+                    Fail,
+                    format!("corrupt embedded XZFB trailer in {}: {e}", exe.display()),
+                    Some(ZEBIN_FIX),
+                ),
+                false,
+                empty_kernel_diag(live_origin.unwrap_or(KernelLoadOrigin::EmbeddedAot)),
+            ),
+        },
+        KernelSource::EnvOverride(path) => check_path_source_diag(
+            path,
+            live_origin.unwrap_or(KernelLoadOrigin::EnvOverride),
+            detected_arch,
+        ),
+        KernelSource::DevFallback(path) => check_path_source_diag(
+            path,
+            live_origin.unwrap_or(KernelLoadOrigin::DevFallback),
+            detected_arch,
+        ),
+    }
+}
+
+fn check_zebin_pack() -> (EnvDiagnostic, bool, KernelPackDiagnostic) {
+    let source = resolve_kernel_source();
+    check_zebin_pack_with(&source, None, None)
 }
 
 fn check_drm_render_nodes_in(dri_dir: &Path) -> EnvDiagnostic {
@@ -671,21 +907,30 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
     out
 }
 
-fn run_hardware_tune_probes(
-    cal_path: &Path,
-) -> Result<(
-    CpuDoctorReport,
-    GpuDoctorReport,
-    String,
-    VramCalibrationRecord,
-)> {
+struct HardwareTuneOutput {
+    cpu: CpuDoctorReport,
+    gpu: GpuDoctorReport,
+    driver: String,
+    calibration: VramCalibrationRecord,
+    kernel_source: KernelSource,
+    detected_arch: Option<&'static str>,
+    load_origin: Option<KernelLoadOrigin>,
+}
+
+fn run_hardware_tune_probes(cal_path: &Path) -> Result<HardwareTuneOutput> {
     let cpu = run_cpu_doctor_probe(None);
-    let (gpu, driver) = {
+    let (gpu, driver, kernel_source, detected_arch, load_origin) = {
         let ctx = L0Context::new()
             .context("failed to initialize Level Zero context for GPU doctor probe")?;
+        let detected_arch = ctx.device_info().expected_device_arch();
         let max_alloc = ctx.device_info().max_mem_alloc_size;
         let mut rt = L0Runtime::new(ctx.clone());
-        let gpu = run_gpu_doctor_probe(&ctx, &mut rt).context("GPU doctor probe failed")?;
+        let kernel_source = resolve_kernel_source_for_arch(detected_arch);
+        let cat = KernelCatalog::load_from_source(&ctx, &kernel_source, &KernelUnit::ALL)
+            .context("failed to load GPU kernel catalog for doctor probe")?;
+        let load_origin = cat.load_origin();
+        let gpu = run_gpu_doctor_probe_with_catalog(&ctx, &mut rt, &cat)
+            .context("GPU doctor probe failed")?;
         let (_, driver) = probe_sysfs_vram_and_driver(
             Path::new("/sys/class/drm"),
             Path::new("/proc/sys/kernel/osrelease"),
@@ -693,7 +938,7 @@ fn run_hardware_tune_probes(
             gpu.device_id,
             max_alloc,
         );
-        (gpu, driver)
+        (gpu, driver, kernel_source, detected_arch, load_origin)
     };
     let cal = calibrate_vram_limit().context("VRAM calibration probe failed")?;
     if cal.safe_cap_mb == 0 {
@@ -719,47 +964,50 @@ fn run_hardware_tune_probes(
             cal_path.display()
         )
     })?;
-    Ok((cpu, gpu, driver, rec))
+    Ok(HardwareTuneOutput {
+        cpu,
+        gpu,
+        driver,
+        calibration: rec,
+        kernel_source,
+        detected_arch,
+        load_origin,
+    })
 }
 
 async fn tune_and_persist_profile(
     xdg: &XdgPaths,
-    zebin_ok: bool,
     mut env_checks: Vec<EnvDiagnostic>,
-) -> Result<(HardwareProfile, VramCalibrationRecord)> {
+) -> Result<(HardwareProfile, VramCalibrationRecord, KernelPackDiagnostic)> {
     let (profile_path, cal_path) = (xdg.hardware_profile_path(), xdg.calibration_path());
     let cal_path_bg = cal_path.clone();
-    let (cpu_report, gpu_report, gpu_driver, cal_record) =
-        tokio::task::spawn_blocking(move || run_hardware_tune_probes(&cal_path_bg))
-            .await
-            .context("hardware doctor probe task panicked")??;
+    let tune = tokio::task::spawn_blocking(move || run_hardware_tune_probes(&cal_path_bg))
+        .await
+        .context("hardware doctor probe task panicked")??;
     let ts = timestamp_iso8601_utc();
+    let (zebin_check, zebin_ok, kernels_diag) =
+        check_zebin_pack_with(&tune.kernel_source, tune.detected_arch, tune.load_origin);
+    env_checks[0] = zebin_check;
     env_checks[1] = env_ok(
         "level_zero",
-        format!("libze_loader.so.1 ready ({})", gpu_report.device_name),
+        format!("libze_loader.so.1 ready ({})", tune.gpu.device_name),
     );
     env_checks[5] = env_ok(
         "calibration",
         format!(
             "{} (safe_cap={} MiB, peak_no_evict={} MiB, device={})",
             cal_path.display(),
-            cal_record.safe_cap_mb,
-            cal_record.peak_no_evict_mb,
-            cal_record.device
+            tune.calibration.safe_cap_mb,
+            tune.calibration.peak_no_evict_mb,
+            tune.calibration.device
         ),
     );
     env_checks[6] = env_ok(
         "hardware_profile",
         format!("saved to {} ({ts})", profile_path.display()),
     );
-    let profile = build_hardware_profile(
-        &cpu_report,
-        &gpu_report,
-        gpu_driver,
-        zebin_ok,
-        env_checks,
-        ts,
-    );
+    let profile =
+        build_hardware_profile(&tune.cpu, &tune.gpu, tune.driver, zebin_ok, env_checks, ts);
     let mut store = HardwareProfileStore::load_or_empty(&profile_path).with_context(|| {
         format!(
             "failed to load hardware profile at {}",
@@ -775,7 +1023,7 @@ async fn tune_and_persist_profile(
             profile_path.display()
         )
     })?;
-    Ok((profile, cal_record))
+    Ok((profile, tune.calibration, kernels_diag))
 }
 
 pub async fn run_doctor(args: &DoctorArgs, xdg: &XdgPaths) -> Result<DoctorReport> {
@@ -807,7 +1055,7 @@ pub async fn run_doctor(args: &DoctorArgs, xdg: &XdgPaths) -> Result<DoctorRepor
         }
     }
 
-    let (zebin_check, zebin_ok) = check_zebin_pack();
+    let (zebin_check, _zebin_ok, kernels_diag) = check_zebin_pack();
     let std_dirs: Vec<&Path> = STANDARD_ZE_LOADER_DIRS.iter().map(Path::new).collect();
     let l0_check = check_level_zero_loader_with(
         std::env::var_os("XEDEEK_ZE_LOADER_PATH").as_deref(),
@@ -821,12 +1069,18 @@ pub async fn run_doctor(args: &DoctorArgs, xdg: &XdgPaths) -> Result<DoctorRepor
     ];
     let (cached_cal, cached_profile) = check_config_files(xdg, &mut base_checks);
     base_checks.push(check_daemon_status(&socket_path, daemon_status.as_ref()));
-    let (mode, env_checks, profile, calibration) = if args.tune {
-        let (profile, cal) = tune_and_persist_profile(xdg, zebin_ok, base_checks).await?;
+    let (mode, env_checks, profile, calibration, kernels) = if args.tune {
+        let (profile, cal, live_kernels) = tune_and_persist_profile(xdg, base_checks).await?;
         let env_checks = profile.env_checks.clone();
-        ("tune", env_checks, Some(profile), Some(cal))
+        ("tune", env_checks, Some(profile), Some(cal), live_kernels)
     } else {
-        ("check", base_checks, cached_profile, cached_cal)
+        (
+            "check",
+            base_checks,
+            cached_profile,
+            cached_cal,
+            kernels_diag,
+        )
     };
     let summary = DoctorSummary::from_diagnostics(
         &env_checks,
@@ -838,6 +1092,7 @@ pub async fn run_doctor(args: &DoctorArgs, xdg: &XdgPaths) -> Result<DoctorRepor
         daemon_running,
         daemon_state,
         daemon_active_model,
+        kernels: Some(kernels),
         env_checks,
         profile,
         calibration,
@@ -1048,5 +1303,129 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("intel-level-zero-gpu"));
+    }
+
+    fn write_test_fat_binary(dir: &Path) -> (PathBuf, PathBuf) {
+        use xedeek_l0::{
+            embed_packs, PackCompression, SpirvBlob, SpirvBundle, SpirvPack, SpirvPackEntry,
+            ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZebinBlob, ZebinBundle, ZebinPackEntry,
+            SPIRV_MAGIC,
+        };
+
+        let aot_path = dir.join("xedeek_acm_g10.zebin_pack");
+        let spv_path = dir.join("xedeek_spir64.zebin_pack");
+        let elf_path = dir.join("xedeek");
+
+        let aot = ZebinPack::new(
+            "acm-g10",
+            vec![ZebinPackEntry {
+                unit: KernelUnit::NormsRope,
+                bundle: ZebinBundle {
+                    blobs: vec![ZebinBlob {
+                        bytes: b"\x7fELF\x02\x01\x01\x00aot".to_vec(),
+                        ze_info: ZeInfo {
+                            version: "1.74".into(),
+                            kernels: vec![ZeKernelInfo {
+                                name: "test_norm".into(),
+                                execution_env: ZeExecutionEnv {
+                                    barrier_count: 0,
+                                    grf_count: 128,
+                                    simd_size: 1,
+                                    slm_size: 0,
+                                },
+                                payload_arguments: Vec::new(),
+                            }],
+                        },
+                    }],
+                },
+            }],
+        )
+        .expect("build aot pack");
+        aot.write_to_file_with_compression(&aot_path, PackCompression::None)
+            .expect("write aot");
+
+        let spv_bytes: Vec<u8> = [SPIRV_MAGIC, 0x0001_0500, 0, 1, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let spv = SpirvPack::new(vec![SpirvPackEntry {
+            unit: KernelUnit::NormsRope,
+            bundle: SpirvBundle {
+                blobs: vec![SpirvBlob {
+                    bytes: spv_bytes,
+                    is_esimd: false,
+                }],
+            },
+        }])
+        .expect("build spirv pack");
+        spv.write_to_file_with_compression(&spv_path, PackCompression::None)
+            .expect("write spirv");
+
+        fs::write(&elf_path, b"\x7fELF\x02\x01\x01\x00stub-binary").expect("write stub elf");
+        embed_packs(&elf_path, &elf_path, &[aot_path.clone(), spv_path], false)
+            .expect("embed packs");
+        (elf_path, aot_path)
+    }
+
+    #[test]
+    fn check_zebin_pack_reports_embedded_xzfb_slices_origin_abi_and_remediation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (elf_path, aot_path) = write_test_fat_binary(tmp.path());
+        let short_abi = &EXPECTED_KERNEL_ABI_SHA256_HEX[..16];
+        let src = KernelSource::EmbeddedSelf(elf_path.clone());
+
+        let (diag_aot, ok_aot, info_aot) = check_zebin_pack_with(&src, Some("acm-g10"), None);
+        assert!(ok_aot && diag_aot.status == EnvCheckStatus::Ok);
+        assert_eq!(info_aot.origin, "embedded-aot");
+        assert_eq!(info_aot.abi_sha256.as_deref(), Some(short_abi));
+        assert_eq!(
+            info_aot.embedded_slices,
+            vec!["acm-g10 (aot)".to_owned(), "spir64 (spirv-il)".to_owned()]
+        );
+        assert!(diag_aot.detail.contains("embedded-aot"));
+        assert!(diag_aot.detail.contains("acm-g10 (aot), spir64 (spirv-il)"));
+        assert!(diag_aot.detail.contains(short_abi));
+
+        let (_, ok_jit, info_jit) = check_zebin_pack_with(&src, Some("xe3-future"), None);
+        assert!(ok_jit && info_jit.origin == "embedded-spirv-jit");
+
+        let (_, ok_cache, info_cache) = check_zebin_pack_with(
+            &src,
+            Some("xe3-future"),
+            Some(KernelLoadOrigin::EmbeddedSpirvCache),
+        );
+        assert!(ok_cache && info_cache.origin == "embedded-spirv-cache");
+
+        let (diag_env, ok_env, info_env) =
+            check_zebin_pack_with(&KernelSource::EnvOverride(aot_path), None, None);
+        assert!(ok_env && diag_env.status == EnvCheckStatus::Ok);
+        assert_eq!(info_env.origin, "env-override");
+        assert_eq!(info_env.abi_sha256.as_deref(), Some(short_abi));
+
+        let mut drifted = fs::read(&elf_path).expect("read fat binary");
+        let abi_byte_idx = drifted.len() - xedeek_l0::FAT_BINARY_FOOTER_LEN + 24;
+        drifted[abi_byte_idx] ^= 0xff;
+        let drifted_path = tmp.path().join("xedeek-drifted");
+        fs::write(&drifted_path, drifted).expect("write drifted");
+        let (diag_bad, ok_bad, _) =
+            check_zebin_pack_with(&KernelSource::EmbeddedSelf(drifted_path), None, None);
+        assert!(!ok_bad && diag_bad.status == EnvCheckStatus::Fail);
+        assert!(diag_bad.detail.contains("ABI mismatch"));
+        let fix = diag_bad.remediation.as_deref().unwrap_or("");
+        assert!(fix.contains("releases") && !fix.contains(".local/share/xedeek/kernels"));
+
+        let (diag_miss, ok_miss, info_miss) = check_zebin_pack_with(
+            &KernelSource::DevFallback(tmp.path().join("missing.zebin_pack")),
+            None,
+            None,
+        );
+        assert!(!ok_miss && diag_miss.status == EnvCheckStatus::Fail);
+        assert_eq!(info_miss.origin, "dev-fallback");
+        assert!(info_miss.abi_sha256.is_none());
+        assert!(!diag_miss
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains(".local/share/xedeek/kernels"));
     }
 }
