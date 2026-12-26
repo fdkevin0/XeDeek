@@ -14,8 +14,9 @@ use xedeek_core::arch::EngineRoute;
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{
-    CalibrationStore, DaemonConfig, DispatchPolicy, HardwareProfileStore, ModelConfig, ModelFamily,
-    ModelSpec, VramCalibrationLookupStatus, XdgPaths,
+    CalibrationStore, DaemonConfig, DispatchPolicy, DraftSupport, HardwareProfileStore,
+    ModelConfig, ModelFamily, ModelFamilyCapabilities, ModelSpec, VramCalibrationLookupStatus,
+    XdgPaths,
 };
 use xedeek_engine::gpt_oss::GptOssLoadOptions;
 use xedeek_engine::inkling::{InklingLoadOptions, InklingRunner};
@@ -44,22 +45,30 @@ use crate::calibrate::probe_sysfs_vram_and_driver;
 pub use crate::mock::{MockEngine, MockEngineConfig};
 pub use crate::traits::ManagedEngine;
 
+macro_rules! managed_engine_core {
+    () => {
+        fn as_inference_engine(self: Arc<Self>) -> Arc<dyn InferenceEngine> {
+            self
+        }
+        fn load_ms(&self) -> f64 {
+            Self::load_ms(self)
+        }
+        fn enter_idle(&self) -> std::result::Result<(), InferenceError> {
+            Self::enter_idle(self).map_err(|e| InferenceError::Execution(e.to_string()))
+        }
+        fn set_vocab_pieces(
+            &self,
+            vocab: Arc<Vec<Vec<u8>>>,
+        ) -> std::result::Result<(), InferenceError> {
+            Self::set_vocab_pieces(self, vocab)
+                .map_err(|e| InferenceError::Execution(e.to_string()))
+        }
+    };
+}
+
 impl ManagedEngine for FlashNextRunner {
-    fn as_inference_engine(self: Arc<Self>) -> Arc<dyn InferenceEngine> {
-        self
-    }
-    fn load_ms(&self) -> f64 {
-        Self::load_ms(self)
-    }
-    fn enter_idle(&self) -> std::result::Result<(), InferenceError> {
-        Self::enter_idle(self).map_err(|e| InferenceError::Execution(e.to_string()))
-    }
-    fn set_vocab_pieces(
-        &self,
-        vocab: Arc<Vec<Vec<u8>>>,
-    ) -> std::result::Result<(), InferenceError> {
-        Self::set_vocab_pieces(self, vocab).map_err(|e| InferenceError::Execution(e.to_string()))
-    }
+    managed_engine_core!();
+
     fn profile_decode_ops(
         &self,
         prompt_ids: &[i32],
@@ -80,21 +89,7 @@ impl ManagedEngine for FlashNextRunner {
 }
 
 impl<T: CausalTarget + 'static> ManagedEngine for ManagedCausalEngine<T> {
-    fn as_inference_engine(self: Arc<Self>) -> Arc<dyn InferenceEngine> {
-        self
-    }
-    fn load_ms(&self) -> f64 {
-        Self::load_ms(self)
-    }
-    fn enter_idle(&self) -> std::result::Result<(), InferenceError> {
-        Self::enter_idle(self).map_err(|e| InferenceError::Execution(e.to_string()))
-    }
-    fn set_vocab_pieces(
-        &self,
-        vocab: Arc<Vec<Vec<u8>>>,
-    ) -> std::result::Result<(), InferenceError> {
-        Self::set_vocab_pieces(self, vocab).map_err(|e| InferenceError::Execution(e.to_string()))
-    }
+    managed_engine_core!();
 }
 
 /// Derives a [`SessionConfig`] from a resolved [`ModelSpec`] and [`DaemonConfig`].
@@ -164,14 +159,12 @@ fn resolve_vram_cap_bytes(spec: &ModelSpec, xdg: &XdgPaths) -> Option<u64> {
     if spec.vram_cap_gb.is_some_and(|v| v > 0.0) {
         return resolve_vram_cap_bytes_for(spec, &CalibrationStore::new(), None);
     }
-    let store = match CalibrationStore::load_or_empty(xdg.calibration_path()) {
-        Ok(s) if !s.is_empty() => s,
-        Ok(_) => return None,
-        Err(err) => {
+    let store = CalibrationStore::load_or_empty(xdg.calibration_path())
+        .map_err(|err| {
             tracing::warn!(path = %xdg.calibration_path().display(), error = %err, "failed to read calibration.json; falling back to auto VRAM probe");
-            return None;
-        }
-    };
+        })
+        .ok()
+        .filter(|s| !s.is_empty())?;
     let gpu = probe_active_gpu_fingerprint();
     resolve_vram_cap_bytes_for(
         spec,
@@ -184,31 +177,28 @@ fn warn_ignored_spec_options(model_id: &str, family: ModelFamily, spec: &ModelSp
     if spec.l2_cache_mb.is_some() {
         tracing::warn!(model = %model_id, "l2_cache_mb is deprecated and ignored in 2-tier (L1 VRAM + L2 NVMe) mode; configure kv_cache_disk_gb in daemon.json");
     }
-    let caps = family.capabilities();
-    let ignored: Vec<&'static str> = [
+    let c = family.capabilities();
+    let ignored: Vec<_> = [
         (
             "ple_quant",
-            !caps.supports_ple_quant && spec.ple_quant.is_some(),
+            !c.supports_ple_quant && spec.ple_quant.is_some(),
         ),
-        (
-            "kv_quant",
-            !caps.supports_kv_quant && spec.kv_quant.is_some(),
-        ),
+        ("kv_quant", !c.supports_kv_quant && spec.kv_quant.is_some()),
         (
             "vram_headroom_mb",
-            !caps.supports_vram_headroom && spec.vram_headroom_mb.is_some(),
+            !c.supports_vram_headroom && spec.vram_headroom_mb.is_some(),
         ),
         (
             "moe_top_p",
-            !caps.supports_moe_pruning && spec.moe_top_p.is_some(),
+            !c.supports_moe_pruning && spec.moe_top_p.is_some(),
         ),
         (
             "moe_min_k",
-            !caps.supports_moe_pruning && spec.moe_min_k.is_some(),
+            !c.supports_moe_pruning && spec.moe_min_k.is_some(),
         ),
         (
             "max_batch_size",
-            spec.max_batch_size.is_some_and(|b| b > caps.max_batch_size),
+            spec.max_batch_size.is_some_and(|b| b > c.max_batch_size),
         ),
     ]
     .into_iter()
@@ -251,12 +241,13 @@ fn validate_draft_for_family(
     let Some(dp) = effective_draft else {
         return Ok(());
     };
-    match family {
-        ModelFamily::InklingLoopedMoe => bail!(
-            "speculative decoding (--draft-model) is not supported for Inkling-2-Mini ('{model_id}')"
+    let name = family.display_name();
+    match family.capabilities().draft_support {
+        DraftSupport::Unsupported => bail!(
+            "speculative decoding (--draft-model) is not supported for {name} ('{model_id}')"
         ),
-        ModelFamily::FlashNextMoe if dp != model_path && !dir_has_embedded_mtp(dp) => bail!(
-            "FlashNext ('{model_id}') only supports embedded Qwen4 MTP weights; external DFlash2 drafters are not supported ({})",
+        DraftSupport::EmbeddedMtpOnly if dp != model_path && !dir_has_embedded_mtp(dp) => bail!(
+            "{name} ('{model_id}') only supports embedded Qwen4 MTP weights; external DFlash2 drafters are not supported ({})",
             dp.display()
         ),
         _ => Ok(()),
@@ -294,25 +285,14 @@ fn gate_draft_by_roofline<'a>(
             reason,
             ..
         } => {
-            if spec.spec_enabled == Some(true) {
-                tracing::warn!(
-                    model = %model_id,
-                    strategy = strategy.as_str(),
-                    predicted_speedup = format_args!("{predicted_speedup:.2}x"),
-                    reason,
-                    "speculative decoding explicitly forced despite negative roofline prediction"
-                );
-                Some(draft_path)
+            let forced = spec.spec_enabled == Some(true);
+            let speedup = format!("{predicted_speedup:.2}x");
+            if forced {
+                tracing::warn!(model = %model_id, strategy = strategy.as_str(), predicted_speedup = %speedup, reason, "speculative decoding explicitly forced despite negative roofline prediction");
             } else {
-                tracing::info!(
-                    model = %model_id,
-                    strategy = strategy.as_str(),
-                    predicted_speedup = format_args!("{predicted_speedup:.2}x"),
-                    reason,
-                    "gating negative-speedup speculative path in auto mode (pass --spec to force)"
-                );
-                None
+                tracing::info!(model = %model_id, strategy = strategy.as_str(), predicted_speedup = %speedup, reason, "gating negative-speedup speculative path in auto mode (pass --spec to force)");
             }
+            forced.then_some(draft_path)
         }
     }
 }
@@ -379,9 +359,9 @@ const fn effective_moe_cpu_threads(configured: usize, policy: Option<DispatchPol
     }
 }
 
-/// MXFP4_G32 + `clamped_relu2` prefill benefits from all physical cores on single-CCD hosts where
-/// `hardware_profile.json` picks a smaller DDR5 bandwidth-knee count.
-fn effective_nemochonk_cpu_threads(
+/// Expands CPU MoE threads to all physical cores on single-CCD hosts for architectures whose
+/// prefill benefits beyond the DDR5 bandwidth-knee count in `hardware_profile.json`.
+fn effective_single_ccd_cpu_threads(
     configured: usize,
     base_threads: usize,
     topo: &xedeek_cpu_moe::CpuTopology,
@@ -397,28 +377,18 @@ fn effective_nemochonk_cpu_threads(
 }
 
 fn spec_decode_config(spec: &ModelSpec, has_draft: bool) -> SpecDecodeConfig {
+    let default_k = if has_draft { 5 } else { 4 };
+    let default_mode = if has_draft { "calibrated" } else { "streak" };
     SpecDecodeConfig {
-        draft_k: spec
-            .draft_k
-            .unwrap_or(if has_draft { 5 } else { 4 })
-            .clamp(1, 7),
-        adaptive_k: parse_adaptive_k_mode(spec.adaptive_k.as_deref().unwrap_or(if has_draft {
-            "calibrated"
-        } else {
-            "streak"
-        })),
+        draft_k: spec.draft_k.unwrap_or(default_k).clamp(1, 7),
+        adaptive_k: parse_adaptive_k_mode(spec.adaptive_k.as_deref().unwrap_or(default_mode)),
         draft_conf: spec.draft_conf.unwrap_or(0.05),
-        lookup_chain: if spec.lookup_chain.unwrap_or(true) {
-            3
-        } else {
-            0
-        },
+        lookup_chain: usize::from(spec.lookup_chain.unwrap_or(true)) * 3,
         use_prompt_lookup: !spec.no_prompt_lookup.unwrap_or(false),
     }
 }
 
 struct EngineBuildContext<'a> {
-    model_id: &'a str,
     model_path: &'a Path,
     spec: &'a ModelSpec,
     daemon_cfg: &'a DaemonConfig,
@@ -438,53 +408,13 @@ struct EngineBuildContext<'a> {
 }
 
 impl EngineBuildContext<'_> {
-    fn load_flash_next(self, family: ModelFamily) -> Result<Arc<dyn ManagedEngine>> {
-        let opts = FlashNextLoadOptions {
-            weight_precision: self.weight_precision,
-            kernels_dir: self.kernels_dir,
-            ple_quant: self.ple_quant,
-            max_ctx: self.max_ctx,
-            vram_cap_bytes: self.vram_cap_bytes,
-            cpu_threads: self.cpu_threads,
-            vram_extra_reserve_bytes: self.draft_reserve,
-            kv_cache_dir: self.kv_cache_dir,
-            kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
-            kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
-            max_batch_size: self.max_batch_size,
-            cold_expert_spill_dir: Some(self.xdg.cache_dir.clone()),
-            cold_expert_backing: ColdExpertBackingOverride::parse_env(
-                std::env::var("XEDEEK_COLD_EXPERT_MMAP").ok().as_deref(),
-            ),
-            moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
-            moe_min_k: self.spec.moe_min_k.unwrap_or(0),
-            qsa_nvme_threshold_tokens: env_usize("XEDEEK_QSA_NVME_THRESHOLD_TOKENS"),
-            qsa_cold_window_pages: env_usize("XEDEEK_QSA_COLD_WINDOW_PAGES"),
-            ..FlashNextLoadOptions::default()
-        };
-        Ok(Arc::new(
-            FlashNextRunner::load_with_spec(
-                self.model_path,
-                &opts,
-                self.effective_draft,
-                self.spec_cfg,
-            )
-            .with_context(|| {
-                format!(
-                    "failed to load {} model from {}",
-                    family.as_str(),
-                    self.model_path.display()
-                )
-            })?,
-        ))
+    fn vram_headroom_bytes(&self) -> usize {
+        self.spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024
     }
 
-    fn load_paged_causal(self, family: ModelFamily) -> Result<Arc<dyn ManagedEngine>> {
-        let prefill_chunk_m = if matches!(family, ModelFamily::Qwen3Dense) {
-            512
-        } else {
-            256
-        };
-        let opts = PagedCausalOptions {
+    fn paged_causal_options(self, prefill_chunk_m: usize) -> PagedCausalOptions {
+        let vram_headroom_bytes = self.vram_headroom_bytes();
+        PagedCausalOptions {
             kernels_dir: self.kernels_dir,
             max_ctx: self.max_ctx,
             prefill_chunk_m,
@@ -494,123 +424,140 @@ impl EngineBuildContext<'_> {
             kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
             kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
             max_batch_size: self.max_batch_size,
-            hot_experts_per_layer: None,
             cpu_threads: self.cpu_threads,
             vram_cap_bytes: self.vram_cap_bytes,
-            vram_headroom_bytes: self.spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024,
+            vram_headroom_bytes,
             vram_extra_reserve_bytes: self.draft_reserve,
-            enable_eplb: true,
             moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
             moe_min_k: self.spec.moe_min_k.unwrap_or(2),
-        };
-        Ok(match self.effective_draft {
-            Some(dp) if matches!(family, ModelFamily::Qwen3Dense) => {
+            ..PagedCausalOptions::default()
+        }
+    }
+
+    fn load_tier1_causal(self, caps: ModelFamilyCapabilities) -> Result<Arc<dyn ManagedEngine>> {
+        let (model_path, effective_draft, spec_cfg) =
+            (self.model_path, self.effective_draft, self.spec_cfg);
+        let opts = self.paged_causal_options(caps.default_prefill_chunk_m);
+        Ok(match effective_draft {
+            Some(dp) if caps.draft_support == DraftSupport::Eagle3OrDFlash2 => {
                 match detect_draft_family(dp).with_context(|| {
-                    format!(
-                        "failed to inspect HuggingFace draft directory at {}",
-                        dp.display()
-                    )
+                    format!("failed to inspect HuggingFace draft directory at {}", dp.display())
                 })? {
-                    HfDraftFamily::Eagle3 => Arc::new(PagedCausalRunner::load_with_eagle3(
-                        self.model_path,
-                        dp,
-                        &opts,
-                        self.spec_cfg,
-                    )?),
-                    HfDraftFamily::DFlash2 => Arc::new(PagedCausalRunner::load_with_dflash2(
-                        self.model_path,
-                        dp,
-                        &opts,
-                        self.spec_cfg,
-                    )?),
-                    other => bail!(
-                        "unsupported dense draft family {other:?} at {} (expected EAGLE-3 or DFlash2)",
-                        dp.display()
-                    ),
+                    HfDraftFamily::Eagle3 => Arc::new(PagedCausalRunner::load_with_eagle3(model_path, dp, &opts, spec_cfg)?),
+                    HfDraftFamily::DFlash2 => Arc::new(PagedCausalRunner::load_with_dflash2(model_path, dp, &opts, spec_cfg)?),
+                    other => bail!("unsupported dense draft family {other:?} at {} (expected EAGLE-3 or DFlash2)", dp.display()),
                 }
             }
-            Some(dp) => Arc::new(PagedCausalRunner::load_with_dflash2(
-                self.model_path,
-                dp,
-                &opts,
-                self.spec_cfg,
-            )?),
-            None => Arc::new(PagedCausalRunner::load(self.model_path, &opts)?),
+            Some(dp) => Arc::new(PagedCausalRunner::load_with_dflash2(model_path, dp, &opts, spec_cfg)?),
+            None => Arc::new(PagedCausalRunner::load(model_path, &opts)?),
         })
     }
 
-    fn load_nemochonk(self) -> Result<Arc<dyn ManagedEngine>> {
-        let topo = xedeek_cpu_moe::detect_cpu_topology();
-        let nemochonk_threads = effective_nemochonk_cpu_threads(
-            self.daemon_cfg.moe_cpu_threads,
-            self.cpu_threads,
-            &topo,
-        );
-        let opts = NemoChonkLoadOptions {
-            kernels_dir: self.kernels_dir,
-            max_ctx: self.max_ctx,
-            prefill_chunk_m: 128,
-            hot_experts_per_layer: None,
-            cpu_threads: nemochonk_threads,
-            vram_cap_bytes: self.vram_cap_bytes,
-            vram_headroom_bytes: self.spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024,
-            enable_eplb: true,
-            load_mtp: self.effective_draft.is_some(),
-            mtp_draft_k: self.spec.draft_k.map_or(3, |k| k.clamp(1, 3)),
-            mtp_adaptive_k: self.spec_cfg.adaptive_k,
-            kv_cache_dir: self.kv_cache_dir,
-        };
-        Ok(Arc::new(NemoChonkRunner::load(self.model_path, &opts)?))
-    }
-
-    fn load_family(self, family: ModelFamily) -> Result<Arc<dyn ManagedEngine>> {
-        match family {
-            ModelFamily::FlashNextMoe => self.load_flash_next(family),
-            ModelFamily::Qwen3Dense | ModelFamily::Qwen38Dense | ModelFamily::HybridMoe => {
-                self.load_paged_causal(family)
-            }
-            ModelFamily::InklingLoopedMoe => {
-                let opts = InklingLoadOptions {
+    fn load_route(
+        self,
+        route: EngineRoute,
+        family_label: &str,
+        caps: ModelFamilyCapabilities,
+    ) -> Result<Arc<dyn ManagedEngine>> {
+        let vram_headroom_bytes = self.vram_headroom_bytes();
+        let prefill_chunk_m = caps.default_prefill_chunk_m;
+        match route {
+            EngineRoute::FlashNextSoL => Ok(Arc::new(
+                FlashNextRunner::load_with_spec(
+                    self.model_path,
+                    &FlashNextLoadOptions {
+                        weight_precision: self.weight_precision,
+                        kernels_dir: self.kernels_dir,
+                        ple_quant: self.ple_quant,
+                        max_ctx: self.max_ctx,
+                        vram_cap_bytes: self.vram_cap_bytes,
+                        cpu_threads: self.cpu_threads,
+                        vram_extra_reserve_bytes: self.draft_reserve,
+                        kv_cache_dir: self.kv_cache_dir,
+                        kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
+                        kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
+                        max_batch_size: self.max_batch_size,
+                        cold_expert_spill_dir: Some(self.xdg.cache_dir.clone()),
+                        cold_expert_backing: ColdExpertBackingOverride::parse_env(
+                            std::env::var("XEDEEK_COLD_EXPERT_MMAP").ok().as_deref(),
+                        ),
+                        moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
+                        moe_min_k: self.spec.moe_min_k.unwrap_or(0),
+                        qsa_nvme_threshold_tokens: env_usize("XEDEEK_QSA_NVME_THRESHOLD_TOKENS"),
+                        qsa_cold_window_pages: env_usize("XEDEEK_QSA_COLD_WINDOW_PAGES"),
+                        ..FlashNextLoadOptions::default()
+                    },
+                    self.effective_draft,
+                    self.spec_cfg,
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to load {family_label} model from {}",
+                        self.model_path.display()
+                    )
+                })?,
+            )),
+            EngineRoute::ComposableTier1 => self.load_tier1_causal(caps),
+            EngineRoute::InklingSoL => Ok(Arc::new(ManagedCausalEngine::new(InklingRunner::load(
+                self.model_path,
+                &InklingLoadOptions {
                     kernels_dir: self.kernels_dir,
                     max_ctx: self.max_ctx,
                     moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
                     moe_min_k: self.spec.moe_min_k.unwrap_or(2),
-                };
-                Ok(Arc::new(ManagedCausalEngine::new(InklingRunner::load(
-                    self.model_path,
-                    &opts,
-                )?)))
-            }
-            ModelFamily::GptOssMoe => Ok(Arc::new(GptOssRunner::load(
+                },
+            )?))),
+            EngineRoute::GptOssSpecialized => Ok(Arc::new(GptOssRunner::load(
                 self.model_path,
                 &GptOssLoadOptions {
                     kernels_dir: self.kernels_dir,
                     max_ctx: self.max_ctx,
-                    prefill_chunk_m: 256,
+                    prefill_chunk_m,
                 },
             )?)),
-            ModelFamily::MlaMoe => {
-                let opts = MlaLoadOptions {
+            EngineRoute::MlaSpecialized => Ok(Arc::new(MlaMoeRunner::load(
+                self.model_path,
+                &MlaLoadOptions {
                     kernels_dir: self.kernels_dir,
                     max_ctx: self.max_ctx,
-                    prefill_chunk_m: 256,
-                    hot_experts_per_layer: None,
+                    prefill_chunk_m,
                     cpu_threads: self.cpu_threads,
                     vram_cap_bytes: self.vram_cap_bytes,
-                    vram_headroom_bytes: self.spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024,
-                    enable_eplb: true,
+                    vram_headroom_bytes,
                     kv_cache_dir: self.kv_cache_dir,
                     kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
                     kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
+                    ..MlaLoadOptions::default()
+                },
+            )?)),
+            EngineRoute::NemoChonkSpecialized => {
+                let cpu_threads = if caps.prefer_all_physical_cores_single_ccd {
+                    let topo = xedeek_cpu_moe::detect_cpu_topology();
+                    effective_single_ccd_cpu_threads(
+                        self.daemon_cfg.moe_cpu_threads,
+                        self.cpu_threads,
+                        &topo,
+                    )
+                } else {
+                    self.cpu_threads
                 };
-                Ok(Arc::new(MlaMoeRunner::load(self.model_path, &opts)?))
+                Ok(Arc::new(NemoChonkRunner::load(
+                    self.model_path,
+                    &NemoChonkLoadOptions {
+                        kernels_dir: self.kernels_dir,
+                        max_ctx: self.max_ctx,
+                        prefill_chunk_m,
+                        cpu_threads,
+                        vram_cap_bytes: self.vram_cap_bytes,
+                        vram_headroom_bytes,
+                        load_mtp: self.effective_draft.is_some(),
+                        mtp_draft_k: self.spec.draft_k.map_or(3, |k| k.clamp(1, 3)),
+                        mtp_adaptive_k: self.spec_cfg.adaptive_k,
+                        kv_cache_dir: self.kv_cache_dir,
+                        ..NemoChonkLoadOptions::default()
+                    },
+                )?))
             }
-            ModelFamily::NemoChonk => self.load_nemochonk(),
-            ModelFamily::Eagle3Draft => bail!(
-                "model '{}' at {} is an EAGLE-3 draft model and cannot be loaded as a target model",
-                self.model_id,
-                self.model_path.display()
-            ),
         }
     }
 }
@@ -642,25 +589,23 @@ fn resolve_gated_draft<'a>(
     effective_draft: Option<&'a Path>,
     vram_cap_bytes: Option<u64>,
 ) -> (Option<&'a Path>, u64, SpecDecodeConfig) {
-    let raw_draft_reserve = if effective_draft.is_none() {
-        0
-    } else {
+    let raw_reserve = effective_draft.map_or(0, |_| {
         estimate_draft_vram_reserve_bytes(
             &spec.model,
             normalize_optional_path(spec.draft_model.as_deref()),
         )
-    };
+    });
     let effective_draft = gate_draft_by_roofline(
         model_id,
         cfg,
         effective_roofline_weight_dtype(spec, manifest_gu_dtype),
         spec,
         effective_draft,
-        raw_draft_reserve,
+        raw_reserve,
         vram_cap_bytes.unwrap_or(15 * 1024 * 1024 * 1024),
     );
     let draft_reserve = if effective_draft.is_some() {
-        raw_draft_reserve
+        raw_reserve
     } else {
         0
     };
@@ -747,11 +692,25 @@ impl DefaultEngineBuilder {
         if model_path.as_os_str().is_empty() {
             bail!("model '{model_id}' has an empty `model` path in models.json");
         }
-        let kernels_dir = xedeek_l0::resolve_kernels_path();
-        let max_ctx = spec.max_ctx.unwrap_or(4096);
-        let weight_precision = spec.weight_precision.unwrap_or_default();
-        let kv_cache_dir = (daemon_cfg.kv_cache_disk_gb > 0.0)
-            .then(|| daemon_cfg.effective_kv_cache_dir(xdg, model_id));
+        let mut ctx = EngineBuildContext {
+            model_path,
+            spec,
+            daemon_cfg,
+            xdg,
+            kernels_dir: xedeek_l0::resolve_kernels_path(),
+            max_ctx: spec.max_ctx.unwrap_or(4096),
+            weight_precision: spec.weight_precision.unwrap_or_default(),
+            ple_quant,
+            kv_quant,
+            kv_cache_dir: (daemon_cfg.kv_cache_disk_gb > 0.0)
+                .then(|| daemon_cfg.effective_kv_cache_dir(xdg, model_id)),
+            max_batch_size: 1,
+            cpu_threads: effective_moe_cpu_threads(daemon_cfg.moe_cpu_threads, dispatch_policy),
+            vram_cap_bytes: None,
+            effective_draft: None,
+            draft_reserve: 0,
+            spec_cfg: SpecDecodeConfig::default(),
+        };
 
         let manifest = match inspect_model_path(model_path) {
             Ok(m) => m,
@@ -762,22 +721,7 @@ impl DefaultEngineBuilder {
                 )));
             }
             Err(legacy_err) => {
-                let engine = load_sniffed_fallback(
-                    model_id,
-                    model_path,
-                    spec,
-                    daemon_cfg,
-                    xdg,
-                    dispatch_policy,
-                    (
-                        kernels_dir,
-                        max_ctx,
-                        weight_precision,
-                        kv_quant,
-                        kv_cache_dir,
-                    ),
-                    &legacy_err,
-                )?;
+                let engine = load_sniffed_fallback(model_id, ctx, &legacy_err)?;
                 return Ok(finalize_loaded_engine(model_id, model_path, spec, engine));
             }
         };
@@ -789,69 +733,43 @@ impl DefaultEngineBuilder {
         })?;
 
         let family = manifest.family;
+        let caps = family.capabilities();
+        let Some(route) = EngineRoute::from_family(family) else {
+            bail!(
+                "model '{model_id}' at {} is an {} draft model and cannot be loaded as a target model",
+                model_path.display(),
+                family.display_name()
+            );
+        };
         validate_draft_for_family(model_id, family, model_path, effective_draft)?;
-        let vram_cap_bytes = resolve_vram_cap_bytes(spec, xdg);
-        let (effective_draft, draft_reserve, spec_cfg) = resolve_gated_draft(
+        ctx.vram_cap_bytes = resolve_vram_cap_bytes(spec, xdg);
+        (ctx.effective_draft, ctx.draft_reserve, ctx.spec_cfg) = resolve_gated_draft(
             model_id,
             &manifest.config,
             Some(manifest.gu_dtype),
             spec,
             effective_draft,
-            vram_cap_bytes,
+            ctx.vram_cap_bytes,
         );
-        let max_batch_size = spec
+        ctx.max_batch_size = spec
             .max_batch_size
             .unwrap_or(daemon_cfg.max_batch_size)
-            .clamp(1, family.capabilities().max_batch_size);
-        let cpu_threads = effective_moe_cpu_threads(daemon_cfg.moe_cpu_threads, dispatch_policy);
+            .clamp(1, caps.max_batch_size);
 
         warn_ignored_spec_options(model_id, family, spec);
-        xedeek_hf::precision::validate_precision(family, weight_precision)?;
+        xedeek_hf::precision::validate_precision(family, ctx.weight_precision)?;
 
-        let build_ctx = EngineBuildContext {
-            model_id,
-            model_path,
-            spec,
-            daemon_cfg,
-            xdg,
-            kernels_dir,
-            max_ctx,
-            weight_precision,
-            ple_quant,
-            kv_quant,
-            kv_cache_dir,
-            max_batch_size,
-            cpu_threads,
-            vram_cap_bytes,
-            effective_draft,
-            draft_reserve,
-            spec_cfg,
-        };
-        let engine = build_ctx.load_family(family)?;
+        let engine = ctx.load_route(route, family.as_str(), caps)?;
         Ok(finalize_loaded_engine(model_id, model_path, spec, engine))
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "constructs sniffed fallback PagedCausalOptions from resolved daemon/spec/host settings"
-)]
 fn load_sniffed_fallback(
     model_id: &str,
-    model_path: &Path,
-    spec: &ModelSpec,
-    daemon_cfg: &DaemonConfig,
-    xdg: &XdgPaths,
-    dispatch_policy: Option<DispatchPolicy>,
-    (kernels_dir, max_ctx, weight_precision, kv_quant, kv_cache_dir): (
-        PathBuf,
-        usize,
-        WeightPrecision,
-        KvQuantMode,
-        Option<PathBuf>,
-    ),
+    mut ctx: EngineBuildContext<'_>,
     legacy_err: &xedeek_hf::HfError,
 ) -> Result<Arc<dyn ManagedEngine>> {
+    let model_path = ctx.model_path;
     let sniffed = ModelSniffer::sniff_dir(model_path).with_context(|| {
         format!(
             "failed to inspect HuggingFace model directory at {} (legacy error: {legacy_err})",
@@ -860,29 +778,14 @@ fn load_sniffed_fallback(
     })?;
     match sniffed.plan.route() {
         EngineRoute::ComposableTier1 => {
-            let opts = PagedCausalOptions {
-                kernels_dir,
-                max_ctx,
-                prefill_chunk_m: 512,
-                weight_precision,
-                kv_quant,
-                kv_cache_dir,
-                kv_cache_disk_gb: daemon_cfg.kv_cache_disk_gb,
-                kv_cache_ttl_hours: daemon_cfg.kv_cache_ttl_hours,
-                max_batch_size: spec
-                    .max_batch_size
-                    .unwrap_or(daemon_cfg.max_batch_size)
-                    .clamp(1, sniffed.plan.capabilities().max_batch_size),
-                cpu_threads: effective_moe_cpu_threads(
-                    daemon_cfg.moe_cpu_threads,
-                    dispatch_policy,
-                ),
-                vram_cap_bytes: resolve_vram_cap_bytes(spec, xdg),
-                vram_headroom_bytes: spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024,
-                moe_top_p: spec.moe_top_p.unwrap_or(1.0),
-                moe_min_k: spec.moe_min_k.unwrap_or(2),
-                ..PagedCausalOptions::default()
-            };
+            let caps = sniffed.plan.capabilities();
+            ctx.max_batch_size = ctx
+                .spec
+                .max_batch_size
+                .unwrap_or(ctx.daemon_cfg.max_batch_size)
+                .clamp(1, caps.max_batch_size);
+            ctx.vram_cap_bytes = resolve_vram_cap_bytes(ctx.spec, ctx.xdg);
+            let opts = ctx.paged_causal_options(caps.default_prefill_chunk_m);
             tracing::info!(
                 model = %model_id,
                 layers = sniffed.plan.layers.len(),
@@ -902,39 +805,39 @@ fn load_sniffed_fallback(
     }
 }
 
+fn load_embedded_gguf_tokenizer(path: &Path, spec: &ModelSpec) -> Result<ModelTokenizer> {
+    let gguf = GgufLoader::open(path)
+        .with_context(|| format!("failed to open GGUF checkpoint at {}", path.display()))?;
+    ModelTokenizer::from_gguf(&gguf, spec.chat_protocol).with_context(|| {
+        format!(
+            "failed to load embedded GGUF tokenizer from {}",
+            path.display()
+        )
+    })
+}
+
 fn extract_vocab_pieces_for_spec(model_id: &str, spec: &ModelSpec) -> Option<Vec<Vec<u8>>> {
-    let explicit_tok = normalize_optional_path(spec.tokenizer.as_deref());
-    if explicit_tok.is_none() && is_gguf_model_path(&spec.model) {
-        match GgufLoader::open(&spec.model)
-            .map_err(anyhow::Error::new)
-            .and_then(|g| {
-                ModelTokenizer::from_gguf(&g, spec.chat_protocol).map_err(anyhow::Error::new)
-            }) {
-            Ok(tok) => return Some(tok.vocab_pieces()),
-            Err(err) => {
-                tracing::warn!(
-                    model = %model_id,
-                    path = %spec.model.display(),
-                    error = %err,
-                    "failed to extract vocab pieces from embedded GGUF tokenizer"
-                );
-                return None;
-            }
-        }
-    }
-    let tok_path = resolve_tokenizer_path(&spec.model, explicit_tok)?;
-    match xedeek_hf::tokenizer::BpeTokenizer::from_file(&tok_path).map(|tok| tok.vocab_pieces()) {
-        Ok(pieces) => Some(pieces),
-        Err(err) => {
-            tracing::warn!(
-                model = %model_id,
-                path = %tok_path.display(),
-                error = %err,
-                "failed to extract vocab pieces from tokenizer.json"
-            );
-            None
-        }
-    }
+    let explicit = normalize_optional_path(spec.tokenizer.as_deref());
+    let (res, path, label) = if explicit.is_none() && is_gguf_model_path(&spec.model) {
+        (
+            load_embedded_gguf_tokenizer(&spec.model, spec).map(|t| t.vocab_pieces()),
+            spec.model.clone(),
+            "embedded GGUF tokenizer",
+        )
+    } else {
+        let p = resolve_tokenizer_path(&spec.model, explicit)?;
+        (
+            xedeek_hf::tokenizer::BpeTokenizer::from_file(&p)
+                .map(|t| t.vocab_pieces())
+                .map_err(anyhow::Error::new),
+            p,
+            "tokenizer.json",
+        )
+    };
+    res.map_err(|err| {
+        tracing::warn!(model = %model_id, path = %path.display(), error = %err, "failed to extract vocab pieces from {label}");
+    })
+    .ok()
 }
 
 fn finalize_loaded_engine(
@@ -984,21 +887,11 @@ pub fn build_mock_tokenizer() -> Result<Arc<ModelTokenizer>> {
 /// is omitted on a `.gguf` target, or auto-probing `<model>/tokenizer.json`), or synthesizes a
 /// mock tokenizer when `mock_engine` is `true` and no tokenizer is present.
 pub fn load_tokenizer_for_spec(spec: &ModelSpec, mock_engine: bool) -> Result<Arc<ModelTokenizer>> {
-    let explicit_tok = normalize_optional_path(spec.tokenizer.as_deref());
-    if explicit_tok.is_none() && is_gguf_model_path(&spec.model) {
-        let gguf = GgufLoader::open(&spec.model).with_context(|| {
-            format!("failed to open GGUF checkpoint at {}", spec.model.display())
-        })?;
-        return Ok(Arc::new(
-            ModelTokenizer::from_gguf(&gguf, spec.chat_protocol).with_context(|| {
-                format!(
-                    "failed to load embedded GGUF tokenizer from {}",
-                    spec.model.display()
-                )
-            })?,
-        ));
+    let explicit = normalize_optional_path(spec.tokenizer.as_deref());
+    if explicit.is_none() && is_gguf_model_path(&spec.model) {
+        return Ok(Arc::new(load_embedded_gguf_tokenizer(&spec.model, spec)?));
     }
-    if let Some(path) = resolve_tokenizer_path(&spec.model, explicit_tok) {
+    if let Some(path) = resolve_tokenizer_path(&spec.model, explicit) {
         let meta_dir = if spec.model.is_dir() {
             spec.model.as_path()
         } else {
@@ -1012,7 +905,10 @@ pub fn load_tokenizer_for_spec(spec: &ModelSpec, mock_engine: bool) -> Result<Ar
     if mock_engine {
         return build_mock_tokenizer();
     }
-    bail!("model spec requires a `tokenizer` path or `tokenizer.json` inside {} unless `--mock-engine` is active", spec.model.display())
+    bail!(
+        "model spec requires a `tokenizer` path or `tokenizer.json` inside {} unless `--mock-engine` is active",
+        spec.model.display()
+    )
 }
 
 #[cfg(test)]
@@ -1134,12 +1030,12 @@ mod tests {
             l3_domain_sizes: Vec::new(),
             cpu_order: (0..8).collect(),
         };
-        assert_eq!(effective_nemochonk_cpu_threads(0, 4, &single_ccd), 6);
-        assert_eq!(effective_nemochonk_cpu_threads(0, 0, &single_ccd), 6);
-        assert_eq!(effective_nemochonk_cpu_threads(3, 4, &single_ccd), 3);
-        assert_eq!(effective_nemochonk_cpu_threads(0, 12, &multi_ccd), 12);
-        assert_eq!(effective_nemochonk_cpu_threads(16, 12, &multi_ccd), 16);
-        assert_eq!(effective_nemochonk_cpu_threads(0, 4, &unknown_l3), 8);
+        assert_eq!(effective_single_ccd_cpu_threads(0, 4, &single_ccd), 6);
+        assert_eq!(effective_single_ccd_cpu_threads(0, 0, &single_ccd), 6);
+        assert_eq!(effective_single_ccd_cpu_threads(3, 4, &single_ccd), 3);
+        assert_eq!(effective_single_ccd_cpu_threads(0, 12, &multi_ccd), 12);
+        assert_eq!(effective_single_ccd_cpu_threads(16, 12, &multi_ccd), 16);
+        assert_eq!(effective_single_ccd_cpu_threads(0, 4, &unknown_l3), 8);
     }
 
     #[test]

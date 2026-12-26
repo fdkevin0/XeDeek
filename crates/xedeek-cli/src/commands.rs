@@ -110,6 +110,32 @@ fn print_json<T: Serialize>(value: &T) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "CLI command writes report output to stdout"
+)]
+fn emit_json_or_text<T: Serialize>(report: &T, json: bool, fmt: fn(&T) -> String) -> Result<()> {
+    if json {
+        print_json(report)?;
+    } else {
+        print!("{}", fmt(report));
+    }
+    Ok(())
+}
+
+fn emit_bench_report<T: Serialize>(
+    report: &T,
+    format: BenchOutputFormat,
+    format_md: fn(&T) -> String,
+    format_tbl: fn(&T) -> String,
+) -> Result<()> {
+    match format {
+        BenchOutputFormat::Json => print_json(report),
+        BenchOutputFormat::Markdown => emit_json_or_text(report, false, format_md),
+        BenchOutputFormat::Table => emit_json_or_text(report, false, format_tbl),
+    }
+}
+
 fn format_vram(used_bytes: u64, cap_bytes: u64) -> String {
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     match (used_bytes, cap_bytes) {
@@ -189,17 +215,8 @@ pub async fn cmd_status(json: bool, xdg: &XdgPaths) -> Result<()> {
             .keep_alive_remaining_s
             .map_or_else(|| "forever".to_owned(), |s| format!("{s}s"));
         println!(
-            "Daemon   : running (http://{}:{})",
-            status.host, status.port
-        );
-        println!(
-            "Model    : {model} (state={}, pid={pid})",
-            lc.state.as_str()
-        );
-        println!("GPU      : {gpu} | VRAM={vram} | SPEC={spec}");
-        println!(
-            "Runtime  : slots={}/{} | max_ctx={max_ctx} | ttl={ttl}",
-            status.available_slots, status.max_batch_size
+            "Daemon   : running (http://{}:{})\nModel    : {model} (state={}, pid={pid})\nGPU      : {gpu} | VRAM={vram} | SPEC={spec}\nRuntime  : slots={}/{} | max_ctx={max_ctx} | ttl={ttl}",
+            status.host, status.port, lc.state.as_str(), status.available_slots, status.max_batch_size
         );
         if let Some(ref err) = lc.last_error {
             println!("Error    : {err}");
@@ -220,14 +237,11 @@ pub async fn cmd_status(json: bool, xdg: &XdgPaths) -> Result<()> {
             });
         }
         let svc = systemd_state.as_deref().unwrap_or("unavailable");
-        println!("Daemon   : stopped (systemd={svc})");
-        println!("Socket   : {} (not listening)", socket_path.display());
-        println!("Endpoint : {configured_endpoint} (configured)");
         println!(
-            "Models   : {models_count} registered in {}",
+            "Daemon   : stopped (systemd={svc})\nSocket   : {} (not listening)\nEndpoint : {configured_endpoint} (configured)\nModels   : {models_count} registered in {}\nHint     : start with `xedeek daemon start`",
+            socket_path.display(),
             xdg.models_registry_path().display()
         );
-        println!("Hint     : start with `xedeek daemon start`");
         Ok(())
     }
 }
@@ -270,7 +284,6 @@ pub async fn cmd_ls(json: bool, xdg: &XdgPaths) -> Result<()> {
         "NAME", "ACTIVE", "ARCH", "SIZE", "MAX_CTX"
     );
     for row in rows {
-        let active = if row.active { "*" } else { "-" };
         let size = row
             .size_gib
             .map_or_else(|| "-".to_owned(), |g| format!("{g:.1} GiB"));
@@ -279,7 +292,11 @@ pub async fn cmd_ls(json: bool, xdg: &XdgPaths) -> Result<()> {
             .map_or_else(|| "default".to_owned(), |c| c.to_string());
         println!(
             "{:<24} {:<8} {:<20} {:<10} {:<10}",
-            row.id, active, row.arch, size, ctx_s
+            row.id,
+            if row.active { "*" } else { "-" },
+            row.arch,
+            size,
+            ctx_s
         );
     }
     Ok(())
@@ -306,16 +323,10 @@ fn persist_use_overrides(
             bail!("speculative decoding requested for '{model_id}', but no `draft_model` or embedded MTP weights are present");
         }
     }
-    if let Some(v) = args.spec_enabled_override() {
-        spec.spec_enabled = Some(v);
-    }
+    spec.spec_enabled = args.spec_enabled_override().or(spec.spec_enabled);
     spec.weight_precision = args.weight_precision.or(spec.weight_precision);
-    if let Some(v) = args.max_ctx {
-        spec.max_ctx = Some(v);
-    }
-    if let Some(v) = args.max_batch_size {
-        spec.max_batch_size = Some(usize::from(v));
-    }
+    spec.max_ctx = args.max_ctx.or(spec.max_ctx);
+    spec.max_batch_size = args.max_batch_size.map(usize::from).or(spec.max_batch_size);
 
     reg.insert(model_id, spec)
         .with_context(|| format!("invalid model spec update for '{model_id}'"))?;
@@ -377,10 +388,9 @@ pub async fn cmd_use(args: &UseArgs, xdg: &XdgPaths) -> Result<()> {
     client
         .load_stream(&req, |ev| {
             let msg = ev.message.as_deref().unwrap_or("");
-            if let Some(ms) = ev.load_ms {
-                println!("[{}] {} ({:.0} ms)", ev.stage, msg, ms);
-            } else {
-                println!("[{}] {}", ev.stage, msg);
+            match ev.load_ms {
+                Some(ms) => println!("[{}] {msg} ({ms:.0} ms)", ev.stage),
+                None => println!("[{}] {msg}", ev.stage),
             }
         })
         .await?;
@@ -457,10 +467,6 @@ pub async fn cmd_chat(args: &ChatArgs, xdg: &XdgPaths) -> Result<()> {
 }
 
 /// Executes `xedeek bench <model> ...` or dispatches `xedeek bench serve ...`.
-#[expect(
-    clippy::print_stdout,
-    reason = "CLI command writes benchmark table, markdown, or JSON to stdout"
-)]
 pub async fn cmd_bench(args: &BenchArgs, json: bool, xdg: &XdgPaths) -> Result<()> {
     if let Some(BenchSubcommand::Serve(ref serve_args)) = args.subcommand {
         return cmd_bench_serve(serve_args, json).await;
@@ -550,19 +556,15 @@ pub async fn cmd_bench(args: &BenchArgs, json: bool, xdg: &XdgPaths) -> Result<(
             format_op_profile_summary(report.d2d_bandwidth.as_ref(), prof)
         );
     }
-    match args.effective_format(json) {
-        BenchOutputFormat::Json => print_json(&report)?,
-        BenchOutputFormat::Markdown => print!("{}", format_bench_markdown(&report)),
-        BenchOutputFormat::Table => print!("{}", format_bench_table(&report)),
-    }
-    Ok(())
+    emit_bench_report(
+        &report,
+        args.effective_format(json),
+        format_bench_markdown,
+        format_bench_table,
+    )
 }
 
 /// Executes `xedeek bench serve --model <MODEL> ...`.
-#[expect(
-    clippy::print_stdout,
-    reason = "CLI command writes serving benchmark table, markdown, or JSON to stdout"
-)]
 pub async fn cmd_bench_serve(args: &BenchServeArgs, json: bool) -> Result<()> {
     let cfg = BenchServeConfig::from_args(args)?;
     let client = HttpDaemonClient::new(&cfg.base_url, cfg.timeout, cfg.api_key.clone())?;
@@ -570,11 +572,12 @@ pub async fn cmd_bench_serve(args: &BenchServeArgs, json: bool) -> Result<()> {
     if let Some(ref path) = args.target.json_out {
         report.write_json(path)?;
     }
-    match crate::cli::resolve_bench_format(args.format, json) {
-        BenchOutputFormat::Json => print_json(&report)?,
-        BenchOutputFormat::Markdown => print!("{}", format_bench_serve_markdown(&report)),
-        BenchOutputFormat::Table => print!("{}", format_bench_serve_table(&report)),
-    }
+    emit_bench_report(
+        &report,
+        crate::cli::resolve_bench_format(args.format, json),
+        format_bench_serve_markdown,
+        format_bench_serve_table,
+    )?;
     if report.completed_requests == 0 && report.failed_requests > 0 {
         bail!(
             "all {} serving benchmark requests failed (first error: {})",
@@ -589,25 +592,12 @@ pub async fn cmd_bench_serve(args: &BenchServeArgs, json: bool) -> Result<()> {
 }
 
 /// Executes `xedeek doctor [--tune] [--force]`.
-#[expect(
-    clippy::print_stdout,
-    reason = "CLI command writes doctor report to stdout"
-)]
 pub async fn cmd_doctor(args: &DoctorArgs, json: bool, xdg: &XdgPaths) -> Result<()> {
     let report = run_doctor(args, xdg).await?;
-    if json {
-        print_json(&report)?;
-    } else {
-        print!("{}", format_doctor_report(&report));
-    }
-    Ok(())
+    emit_json_or_text(&report, json, format_doctor_report)
 }
 
 /// Executes `xedeek qualify --model <MODEL> [--base-url <URL>] ...`.
-#[expect(
-    clippy::print_stdout,
-    reason = "CLI command writes qualification report or summary to stdout"
-)]
 pub async fn cmd_qualify(args: &QualifyArgs, json: bool) -> Result<()> {
     let t = &args.target;
     if args.needle_ctx == 0 {
@@ -628,13 +618,12 @@ pub async fn cmd_qualify(args: &QualifyArgs, json: bool) -> Result<()> {
         Duration::from_secs_f64(t.timeout),
         t.api_key.clone(),
     )?;
-    let memory_policy = if args.skip_vram_gate {
-        MemoryGatePolicy::Skip
-    } else if let Some(pid) = t.server_pid {
-        QualifyConfig::monitor_pid(pid, args.memory_cap_gib)
-    } else {
-        MemoryGatePolicy::Skip
-    };
+    let memory_policy = (!args.skip_vram_gate)
+        .then_some(t.server_pid)
+        .flatten()
+        .map_or(MemoryGatePolicy::Skip, |pid| {
+            QualifyConfig::monitor_pid(pid, args.memory_cap_gib)
+        });
     let cfg = QualifyConfig {
         model: t.model.clone(),
         mode: if args.stream {
@@ -650,11 +639,7 @@ pub async fn cmd_qualify(args: &QualifyArgs, json: bool) -> Result<()> {
     if let Some(ref path) = t.json_out {
         report.write_json(path)?;
     }
-    if json {
-        print_json(&report)?;
-    } else {
-        print!("{}", format_qualify_summary(&report));
-    }
+    emit_json_or_text(&report, json, format_qualify_summary)?;
     if !report.ok {
         bail!("qualification failed: {}", report.flags.join(", "));
     }
