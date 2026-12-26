@@ -5,66 +5,34 @@ use half::f16;
 use xedeek_core::quant::mxfp4::{dequantize_unpack_mxfp4_g32, pack_mxfp4_from_hf_blocks};
 use xedeek_l0::{
     DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdParams, KernelUnit, LayerNormF16Args,
-    MoeGroupedGateUpParams, MoeM1GateUpParams, Mxfp4Kernels, NemoChonkGdpStepParams,
-    NemoChonkKernels, NemoChonkRouterParams, WideResReadRmsNormArgs, WideResWriteArgs,
+    Mxfp4Kernels, NemoChonkGdpStepParams, NemoChonkKernels, NemoChonkRouterParams,
+    WideResReadRmsNormArgs, WideResWriteArgs,
 };
 
-use crate::harness::{assert_parity, f16_vec, f32_vec, GpuTestCtx};
+use crate::harness::{
+    assert_parity, cpu_softcap, f16_vec, f32_vec, pod, sigmoid, silu, GpuTestCtx, MoeBank,
+};
+use crate::refs::{rmsnorm_f16_to_f32, softmax_attn_f16, GroupedMoeMeta};
 
 fn ref_clamped_relu2(x: f32, scale: f32) -> f32 {
-    let y = if scale > 0.0 {
-        (scale * (x / scale).tanh()).max(0.0)
-    } else {
-        x.max(0.0)
-    };
-    y * y
+    cpu_softcap(x, scale).max(0.0).powi(2)
 }
 
-fn ref_wide_res_read_rmsnorm(
-    streams: &[f32],
-    read_w: &[f32; 3],
-    norm_w: &[f32],
-    m: usize,
-    dim: usize,
-    eps: f32,
+fn ref_mxfp4_relu2_rows(
+    x: &[f16],
+    deq_w: &[Vec<f32>],
+    pairs: &[(usize, usize, usize)],
+    inter: usize,
+    latent: usize,
+    scale: f32,
 ) -> Vec<f32> {
-    let mut out = vec![0.0f32; m * dim];
-    for t in 0..m {
-        let base = t * 3 * dim;
-        let mut mixed = vec![0.0f32; dim];
-        let mut sum_sq = 0.0f64;
-        for d in 0..dim {
-            let v = read_w[0] * streams[base + d]
-                + read_w[1] * streams[base + dim + d]
-                + read_w[2] * streams[base + 2 * dim + d];
-            mixed[d] = v;
-            sum_sq += f64::from(v) * f64::from(v);
-        }
-        let inv = (sum_sq / (dim as f64) + f64::from(eps)).sqrt().recip() as f32;
-        for d in 0..dim {
-            out[t * dim + d] = mixed[d] * inv * norm_w[d];
-        }
-    }
-    out
-}
-
-fn ref_layernorm(x: &[f16], w: &[f32], b: &[f32], m: usize, dim: usize, eps: f32) -> Vec<f32> {
-    let mut out = vec![0.0f32; m * dim];
-    for t in 0..m {
-        let row = &x[t * dim..(t + 1) * dim];
-        let mean = row.iter().map(|v| f64::from(v.to_f32())).sum::<f64>() / (dim as f64);
-        let var = row
-            .iter()
-            .map(|v| {
-                let d = f64::from(v.to_f32()) - mean;
-                d * d
-            })
-            .sum::<f64>()
-            / (dim as f64);
-        let inv = (var + f64::from(eps)).sqrt().recip();
-        for d in 0..dim {
-            let y = (f64::from(row[d].to_f32()) - mean) * inv * f64::from(w[d]) + f64::from(b[d]);
-            out[t * dim + d] = y as f32;
+    let mut out = vec![0.0f32; pairs.len() * inter];
+    for &(pid, tok, eid) in pairs {
+        for r in 0..inter {
+            let dot: f32 = (0..latent)
+                .map(|c| x[tok * latent + c].to_f32() * deq_w[eid][r * latent + c])
+                .sum();
+            out[pid * inter + r] = ref_clamped_relu2(dot, scale);
         }
     }
     out
@@ -72,7 +40,7 @@ fn ref_layernorm(x: &[f16], w: &[f32], b: &[f32], m: usize, dim: usize, eps: f32
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "direct reference implementation of GDP Householder=3 recurrence"
+    reason = "direct reference for GDP Householder=3 recurrence"
 )]
 fn ref_gdp_step(
     qkv: &[f16],
@@ -85,118 +53,67 @@ fn ref_gdp_step(
     n_heads: usize,
     norm_eps: f32,
 ) -> Vec<f32> {
-    let qkv_stride = n_heads * 704;
-    let dbg_stride = n_heads * 68;
     let mut out = vec![0.0f32; m * n_heads * 64];
     for t in 0..m {
-        let qt = &qkv[t * qkv_stride..(t + 1) * qkv_stride];
-        let dt = &dbg[t * dbg_stride..(t + 1) * dbg_stride];
+        let (qt, dt) = (
+            &qkv[t * n_heads * 704..(t + 1) * n_heads * 704],
+            &dbg[t * n_heads * 68..(t + 1) * n_heads * 68],
+        );
         for h in 0..n_heads {
             let st = &mut state[h * 64 * 128..(h + 1) * 64 * 128];
             let l2 = |s: &[f16], scale: f32| -> [f32; 128] {
-                let mut v = [0.0f32; 128];
-                let mut sq = 1e-6f64;
-                for i in 0..128 {
-                    let f = s[i].to_f32();
-                    v[i] = f;
-                    sq += f64::from(f) * f64::from(f);
-                }
-                let inv = (sq.sqrt().recip() as f32) * scale;
-                for x in &mut v {
-                    *x *= inv;
-                }
-                v
+                let inv = ((1e-6 + s.iter().map(|v| f64::from(v.to_f32()).powi(2)).sum::<f64>())
+                    .sqrt()
+                    .recip() as f32)
+                    * scale;
+                std::array::from_fn(|i| s[i].to_f32() * inv)
             };
             let qv = l2(&qt[h * 128..(h + 1) * 128], 128.0f32.sqrt().recip());
-            let k_base = n_heads * 128 + h * 384;
-            let v_base = n_heads * 512 + h * 192;
-            let raw_d = dt[h].to_f32() + dt_bias[h];
-            let sp = if raw_d > 20.0 {
-                raw_d
-            } else {
-                raw_d.exp().ln_1p()
-            };
-            let g = (-a_log[h].exp() * sp).exp();
+            let (k_base, v_base, raw_d) = (
+                n_heads * 128 + h * 384,
+                n_heads * 512 + h * 192,
+                dt[h].to_f32() + dt_bias[h],
+            );
+            let g = (-a_log[h].exp()
+                * if raw_d > 20.0 {
+                    raw_d
+                } else {
+                    raw_d.exp().ln_1p()
+                })
+            .exp();
             for s in st.iter_mut() {
                 *s *= g;
             }
             for r in 0..3 {
-                let kr = l2(&qt[k_base + r * 128..k_base + (r + 1) * 128], 1.0);
-                let br = 1.0 / (1.0 + (-dt[n_heads + h * 3 + r].to_f32()).exp());
+                let (kr, br) = (
+                    l2(&qt[k_base + r * 128..k_base + (r + 1) * 128], 1.0),
+                    sigmoid(dt[n_heads + h * 3 + r].to_f32()),
+                );
                 for vi in 0..64 {
                     let row = &mut st[vi * 128..(vi + 1) * 128];
-                    let pred: f32 = row.iter().zip(kr.iter()).map(|(a, b)| a * b).sum();
-                    let delta = (qt[v_base + r * 64 + vi].to_f32() - pred) * br;
-                    for ki in 0..128 {
-                        row[ki] += delta * kr[ki];
+                    let delta = (qt[v_base + r * 64 + vi].to_f32()
+                        - row.iter().zip(&kr).map(|(a, b)| a * b).sum::<f32>())
+                        * br;
+                    for (dst, &k) in row.iter_mut().zip(&kr) {
+                        *dst += delta * k;
                     }
                 }
             }
-            let mut gated = [0.0f32; 64];
-            let mut sq = 0.0f64;
-            for vi in 0..64 {
-                let row = &st[vi * 128..(vi + 1) * 128];
-                let o: f32 = row.iter().zip(qv.iter()).map(|(a, b)| a * b).sum();
-                let gv = dt[n_heads * 4 + h * 64 + vi].to_f32();
-                let z = o * (gv / (1.0 + (-gv).exp()));
-                gated[vi] = z;
-                sq += f64::from(z) * f64::from(z);
-            }
-            let inv = (sq / 64.0 + f64::from(norm_eps)).sqrt().recip() as f32;
-            for vi in 0..64 {
-                out[(t * n_heads + h) * 64 + vi] = gated[vi] * inv * o_norm_w[h * 64 + vi];
-            }
-        }
-    }
-    out
-}
-
-fn ref_dsa_mqa256(
-    q: &[f16],
-    k_cache: &[f16],
-    v_cache: &[f16],
-    topk_ids: Option<&[i32]>,
-    q_len: usize,
-    start_pos: usize,
-    topk: usize,
-    q_stride: usize,
-    n_heads: usize,
-    scale: f32,
-) -> Vec<f32> {
-    let mut out = vec![0.0f32; q_len * n_heads * 256];
-    for qi in 0..q_len {
-        let causal_len = start_pos + qi + 1;
-        let ids: Vec<usize> = match topk_ids {
-            Some(tbl) if causal_len > topk => tbl[qi * topk..(qi + 1) * topk]
-                .iter()
-                .filter_map(|&v| (v >= 0 && (v as usize) < causal_len).then_some(v as usize))
-                .collect(),
-            _ => (0..causal_len).collect(),
-        };
-        for h in 0..n_heads {
-            let qh = &q[qi * q_stride + h * 256..qi * q_stride + (h + 1) * 256];
-            let mut scores = Vec::with_capacity(ids.len());
-            let mut mx = f32::NEG_INFINITY;
-            for &ki in &ids {
-                let kv = &k_cache[ki * 256..(ki + 1) * 256];
-                let dot: f32 = qh
-                    .iter()
-                    .zip(kv.iter())
-                    .map(|(a, b)| a.to_f32() * b.to_f32())
-                    .sum();
-                let s = dot * scale;
-                mx = mx.max(s);
-                scores.push(s);
-            }
-            let exps: Vec<f32> = scores.iter().map(|&s| (s - mx).exp()).collect();
-            let denom: f32 = exps.iter().sum();
-            for (&ki, &p) in ids.iter().zip(exps.iter()) {
-                let w = p / denom;
-                let vv = &v_cache[ki * 256..(ki + 1) * 256];
-                for d in 0..256 {
-                    out[(qi * n_heads + h) * 256 + d] += w * vv[d].to_f32();
-                }
-            }
+            let gated: Vec<f16> = (0..64)
+                .map(|vi| {
+                    f16::from_f32(
+                        st[vi * 128..(vi + 1) * 128]
+                            .iter()
+                            .zip(&qv)
+                            .map(|(a, b)| a * b)
+                            .sum::<f32>()
+                            * silu(dt[n_heads * 4 + h * 64 + vi].to_f32()),
+                    )
+                })
+                .collect();
+            out[(t * n_heads + h) * 64..(t * n_heads + h + 1) * 64].copy_from_slice(
+                &rmsnorm_f16_to_f32(&gated, &o_norm_w[h * 64..(h + 1) * 64], norm_eps),
+            );
         }
     }
     out
@@ -212,159 +129,125 @@ fn nemochonk_wide_res_layernorm_relu2_router_live() {
 
     // 1. Clamped squared-ReLU in-place
     let x_relu = f16_vec(256, 11, 20.0);
-    let ref_relu: Vec<f32> = x_relu
-        .iter()
-        .map(|v| ref_clamped_relu2(v.to_f32(), 16.0))
-        .collect();
     let d_relu = g.upload(&x_relu);
     nc.clamped_relu2_inplace(g.rt.compute().unwrap(), d_relu.addr, 256, 16.0, None, &[])
-        .expect("clamped_relu2_inplace");
-    g.sync_assert_f16("clamped_relu2_inplace", d_relu, &ref_relu, 0.25, 0.9999);
+        .unwrap();
+    g.sync_assert_f16(
+        "clamped_relu2_inplace",
+        d_relu,
+        &x_relu
+            .iter()
+            .map(|v| ref_clamped_relu2(v.to_f32(), 16.0))
+            .collect::<Vec<_>>(),
+        0.25,
+        0.9999,
+    );
 
-    // 2. Wide Residual init + write (with large norm > FP16_MAX) + read_rmsnorm
+    // 2. Wide Residual init + write + read_rmsnorm
     let (m, dim) = (3usize, 3072usize);
-    let emb = f16_vec(m * dim, 23, 2.0);
-    let u = f16_vec(m * dim, 29, 3.0);
-    let extra = f16_vec(m * dim, 31, 1.5);
-    let read_w = [0.62f32, 0.41, 0.77];
-    let ret_w = [0.95f32, 0.99, 0.92];
-    let write_w = [1.2f32, 1.8, 0.85];
-    let norm_w = f32_vec(dim, 37, 0.3, 1.0);
-
-    let d_emb = g.upload(&emb);
-    let d_u = g.upload(&u);
-    let d_extra = g.upload(&extra);
-    let d_read_w = g.upload(&read_w);
-    let d_ret_w = g.upload(&ret_w);
-    let d_write_w = g.upload(&write_w);
-    let d_norm_w = g.upload(&norm_w);
-    let d_streams = g.alloc(m * 3 * dim * 4);
-    let d_out = g.alloc(m * dim * 2);
-
-    let list = g.rt.compute().unwrap();
-    nc.wide_res_init(
-        list,
-        d_emb.addr,
-        d_streams.addr,
-        m as i32,
-        dim as i32,
-        3,
-        None,
-        &[],
-    )
-    .expect("wide_res_init");
-    nc.wide_res_write(
-        list,
-        &WideResWriteArgs {
-            streams: d_streams.addr,
-            u: d_u.addr,
-            extra: Some(d_extra.addr),
-            ret_w: d_ret_w.addr,
-            write_w: d_write_w.addr,
-            m: m as i32,
-            dim: dim as i32,
-        },
-        None,
-        &[],
-    )
-    .expect("wide_res_write");
-    nc.wide_res_read_rmsnorm(
-        list,
-        &WideResReadRmsNormArgs {
-            streams: d_streams.addr,
-            read_w: d_read_w.addr,
-            norm_w: d_norm_w.addr,
-            out: d_out.addr,
-            m: m as i32,
-            dim: dim as i32,
-            eps: 1e-5,
-        },
-        None,
-        &[],
-    )
-    .expect("wide_res_read_rmsnorm");
-
-    let mut ref_streams = vec![0.0f32; m * 3 * dim];
-    for t in 0..m {
-        for s in 0..3 {
-            for d in 0..dim {
-                let delta = u[t * dim + d].to_f32() + extra[t * dim + d].to_f32();
-                ref_streams[(t * 3 + s) * dim + d] =
-                    ret_w[s] * emb[t * dim + d].to_f32() + write_w[s] * delta;
-            }
-        }
+    let (emb, u, extra) = (
+        f16_vec(m * dim, 23, 2.0),
+        f16_vec(m * dim, 29, 3.0),
+        f16_vec(m * dim, 31, 1.5),
+    );
+    let (read_w, ret_w, write_w, norm_w) = (
+        [0.62f32, 0.41, 0.77],
+        [0.95f32, 0.99, 0.92],
+        [1.2f32, 1.8, 0.85],
+        f32_vec(dim, 37, 0.3, 1.0),
+    );
+    let (d_streams, d_out) = (g.alloc(m * 3 * dim * 4).addr, g.alloc(m * dim * 2));
+    let (d_emb, wr_w, wr_r) = (
+        g.up(&emb),
+        pod!(exact WideResWriteArgs; streams = d_streams, u = g.up(&u), extra = Some(g.up(&extra)), ret_w = g.up(&ret_w), write_w = g.up(&write_w), m = m as i32, dim = dim as i32),
+        pod!(exact WideResReadRmsNormArgs; streams = d_streams, read_w = g.up(&read_w), norm_w = g.up(&norm_w), out = d_out.addr, m = m as i32, dim = dim as i32, eps = 1e-5),
+    );
+    {
+        let list = g.rt.compute().unwrap();
+        nc.wide_res_init(list, d_emb, d_streams, m as i32, dim as i32, 3, None, &[])
+            .unwrap();
+        nc.wide_res_write(list, &wr_w, None, &[]).unwrap();
+        nc.wide_res_read_rmsnorm(list, &wr_r, None, &[]).unwrap();
     }
-    let ref_out = ref_wide_res_read_rmsnorm(&ref_streams, &read_w, &norm_w, m, dim, 1e-5);
+    let ref_out: Vec<f32> = (0..m)
+        .flat_map(|t| {
+            let mixed: Vec<f32> = (0..dim)
+                .map(|d| {
+                    let (e, dl) = (
+                        emb[t * dim + d].to_f32(),
+                        u[t * dim + d].to_f32() + extra[t * dim + d].to_f32(),
+                    );
+                    (0..3)
+                        .map(|s| read_w[s] * (ret_w[s] * e + write_w[s] * dl))
+                        .sum()
+                })
+                .collect();
+            let inv = (mixed.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / (dim as f64)
+                + 1e-5)
+                .sqrt()
+                .recip() as f32;
+            mixed
+                .into_iter()
+                .zip(&norm_w)
+                .map(move |(v, &w)| v * inv * w)
+        })
+        .collect();
     g.sync_assert_f16("wide_res_pipeline", d_out, &ref_out, 5e-3, 0.99999);
 
-    // 3. LayerNorm FP16 (dim=128 and dim=3072)
-    let ln_x = f16_vec(2 * 128, 41, 2.0);
-    let ln_w = f32_vec(128, 43, 0.3, 1.0);
-    let ln_b = f32_vec(128, 47, 0.5, 0.0);
-    let d_ln_x = g.upload(&ln_x);
-    let d_ln_w = g.upload(&ln_w);
-    let d_ln_b = g.upload(&ln_b);
+    // 3. LayerNorm FP16
+    let (ln_x, ln_w, ln_b) = (
+        f16_vec(2 * 128, 41, 2.0),
+        f32_vec(128, 43, 0.3, 1.0),
+        f32_vec(128, 47, 0.5, 0.0),
+    );
     let d_ln_out = g.alloc(2 * 128 * 2);
-    nc.layernorm_f16(
-        g.rt.compute().unwrap(),
-        &LayerNormF16Args {
-            x: d_ln_x.addr,
-            w: d_ln_w.addr,
-            b: d_ln_b.addr,
-            out: d_ln_out.addr,
-            m: 2,
-            dim: 128,
-            eps: 1e-6,
-        },
-        None,
-        &[],
-    )
-    .expect("layernorm_f16");
-    let ref_ln = ref_layernorm(&ln_x, &ln_w, &ln_b, 2, 128, 1e-6);
+    let ln_args = pod!(exact LayerNormF16Args; x = g.up(&ln_x), w = g.up(&ln_w), b = g.up(&ln_b), out = d_ln_out.addr, m = 2, dim = 128, eps = 1e-6);
+    nc.layernorm_f16(g.rt.compute().unwrap(), &ln_args, None, &[])
+        .unwrap();
+    let (lw, lb) = (ln_w.as_slice(), ln_b.as_slice());
+    let ref_ln: Vec<f32> = (0..2)
+        .flat_map(|t| {
+            let row = &ln_x[t * 128..(t + 1) * 128];
+            let mean = row.iter().map(|v| f64::from(v.to_f32())).sum::<f64>() / 128.0;
+            let inv = (row
+                .iter()
+                .map(|v| (f64::from(v.to_f32()) - mean).powi(2))
+                .sum::<f64>()
+                / 128.0
+                + 1e-6)
+                .sqrt()
+                .recip();
+            (0..128).map(move |d| {
+                ((f64::from(row[d].to_f32()) - mean) * inv * f64::from(lw[d]) + f64::from(lb[d]))
+                    as f32
+            })
+        })
+        .collect();
     g.sync_assert_f16("layernorm_f16_128", d_ln_out, &ref_ln, 5e-3, 0.99999);
 
     // 4. 512-expert sigmoid + score-space bias router top-10
     let (r_m, r_e, r_h, r_k) = (2usize, 512usize, 128usize, 10usize);
-    let rx = f16_vec(r_m * r_h, 53, 0.5);
-    let rw = f16_vec(r_e * r_h, 59, 0.2);
-    let rb = f32_vec(r_e, 61, 0.1, 0.0);
-    let d_rx = g.upload(&rx);
-    let d_rw = g.upload(&rw);
-    let d_rb = g.upload(&rb);
-    let d_ids = g.alloc(r_m * r_k * 4);
-    let d_wts = g.alloc(r_m * r_k * 4);
-    nc.router_topk(
-        g.rt.compute().unwrap(),
-        &NemoChonkRouterParams {
-            x: d_rx.addr,
-            router_w: d_rw.addr,
-            router_bias: d_rb.addr,
-            out_ids: d_ids.addr,
-            out_wts: d_wts.addr,
-            num_experts: r_e as i32,
-            hidden: r_h as i32,
-            top_k: r_k as i32,
-            routed_scale: 3.16,
-            bias_in_score_space: 1,
-            m: r_m as i32,
-            ..Default::default()
-        },
-        None,
-        &[],
-    )
-    .expect("router_topk");
+    let (rx, rw, rb) = (
+        f16_vec(r_m * r_h, 53, 0.5),
+        f16_vec(r_e * r_h, 59, 0.2),
+        f32_vec(r_e, 61, 0.1, 0.0),
+    );
+    let (d_ids, d_wts) = g.alloc_pair(r_m * r_k * 4);
+    let rp = pod!(NemoChonkRouterParams;
+        x = g.up(&rx), router_w = g.up(&rw), router_bias = g.up(&rb), out_ids = d_ids.addr, out_wts = d_wts.addr,
+        num_experts = r_e as i32, hidden = r_h as i32, top_k = r_k as i32, routed_scale = 3.16, bias_in_score_space = 1, m = r_m as i32);
+    nc.router_topk(g.rt.compute().unwrap(), &rp, None, &[])
+        .unwrap();
     g.sync();
-    let got_ids: Vec<i32> = g.download(d_ids, r_m * r_k);
-    let got_wts: Vec<f32> = g.download(d_wts, r_m * r_k);
-    let mut ref_ids = Vec::with_capacity(r_m * r_k);
-    let mut ref_wts = Vec::with_capacity(r_m * r_k);
+    let (mut ref_ids, mut ref_wts) = (Vec::with_capacity(r_m * r_k), Vec::with_capacity(r_m * r_k));
     for t in 0..r_m {
         let mut items: Vec<(usize, f32, f32)> = (0..r_e)
             .map(|e| {
-                let dot: f32 = (0..r_h)
-                    .map(|c| rx[t * r_h + c].to_f32() * rw[e * r_h + c].to_f32())
-                    .sum();
-                let sc = 1.0 / (1.0 + (-dot).exp());
+                let sc = sigmoid(
+                    (0..r_h)
+                        .map(|c| rx[t * r_h + c].to_f32() * rw[e * r_h + c].to_f32())
+                        .sum(),
+                );
                 (e, sc, sc + rb[e])
             })
             .collect();
@@ -375,9 +258,18 @@ fn nemochonk_wide_res_layernorm_relu2_router_live() {
             ref_wts.push(sc / sum_sc * 3.16);
         }
     }
-    assert_eq!(got_ids, ref_ids, "router top-10 ids mismatch");
-    assert_parity("router_topk_wts", &got_wts, &ref_wts, 1e-4, 0.999999);
-
+    assert_eq!(
+        g.download::<i32>(d_ids, r_m * r_k),
+        ref_ids,
+        "router top-10 ids mismatch"
+    );
+    assert_parity(
+        "router_topk_wts",
+        &g.download::<f32>(d_wts, r_m * r_k),
+        &ref_wts,
+        1e-4,
+        0.999999,
+    );
     g.finish();
 }
 
@@ -386,72 +278,33 @@ fn nemochonk_wide_res_layernorm_relu2_router_live() {
 fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
     let mut g = GpuTestCtx::new();
     let cat = g.catalog.clone();
-    let nc = NemoChonkKernels::new(&cat);
-    let mxfp4 = Mxfp4Kernels::new(&cat);
+    let (nc, mxfp4) = (NemoChonkKernels::new(&cat), Mxfp4Kernels::new(&cat));
 
     // 1. GDP Householder=3 recurrence (M=4 prefill + M=1 decode continuity)
     let (h, m_pre) = (4usize, 4usize);
-    let qkv_pre = f16_vec(m_pre * h * 704, 71, 0.6);
-    let dbg_pre = f16_vec(m_pre * h * 68, 73, 0.6);
-    let qkv_dec = f16_vec(h * 704, 79, 0.6);
-    let dbg_dec = f16_vec(h * 68, 83, 0.6);
-    let a_log = f32_vec(h, 89, 0.5, 0.0);
-    let dt_bias = f32_vec(h, 97, 0.3, 0.0);
-    let o_norm_w = f32_vec(h * 64, 101, 0.3, 1.0);
-
-    let d_qkv_pre = g.upload(&qkv_pre);
-    let d_dbg_pre = g.upload(&dbg_pre);
-    let d_qkv_dec = g.upload(&qkv_dec);
-    let d_dbg_dec = g.upload(&dbg_dec);
-    let d_a_log = g.upload(&a_log);
-    let d_dt_bias = g.upload(&dt_bias);
-    let d_o_norm_w = g.upload(&o_norm_w);
-    let d_state = g.alloc_zeroed(h * 64 * 128 * 4);
-    let d_gdp_pre = g.alloc(m_pre * h * 64 * 2);
-    let d_gdp_dec = g.alloc(h * 64 * 2);
-
-    let list = g.rt.compute().unwrap();
-    nc.gdp_step(
-        list,
-        &NemoChonkGdpStepParams {
-            qkv_in: d_qkv_pre.addr,
-            dbg_in: d_dbg_pre.addr,
-            a_log: d_a_log.addr,
-            dt_bias: d_dt_bias.addr,
-            o_norm_w: d_o_norm_w.addr,
-            state: d_state.addr,
-            out: d_gdp_pre.addr,
-            m: m_pre as i32,
-            n_heads: h as i32,
-            norm_eps: 1e-5,
-            decay_lb: -1e30,
-            ..Default::default()
-        },
-        None,
-        &[],
-    )
-    .expect("gdp_step prefill");
-    nc.gdp_step(
-        list,
-        &NemoChonkGdpStepParams {
-            qkv_in: d_qkv_dec.addr,
-            dbg_in: d_dbg_dec.addr,
-            a_log: d_a_log.addr,
-            dt_bias: d_dt_bias.addr,
-            o_norm_w: d_o_norm_w.addr,
-            state: d_state.addr,
-            out: d_gdp_dec.addr,
-            m: 1,
-            n_heads: h as i32,
-            norm_eps: 1e-5,
-            decay_lb: -1e30,
-            ..Default::default()
-        },
-        None,
-        &[],
-    )
-    .expect("gdp_step decode");
-
+    let ((qkv_pre, dbg_pre), (qkv_dec, dbg_dec)) = (
+        (
+            f16_vec(m_pre * h * 704, 71, 0.6),
+            f16_vec(m_pre * h * 68, 73, 0.6),
+        ),
+        (f16_vec(h * 704, 79, 0.6), f16_vec(h * 68, 83, 0.6)),
+    );
+    let (a_log, dt_bias, o_norm_w) = (
+        f32_vec(h, 89, 0.5, 0.0),
+        f32_vec(h, 97, 0.3, 0.0),
+        f32_vec(h * 64, 101, 0.3, 1.0),
+    );
+    let (d_gdp_pre, d_gdp_dec) = (g.alloc(m_pre * h * 64 * 2), g.alloc(h * 64 * 2));
+    let gdp_base = pod!(NemoChonkGdpStepParams;
+        qkv_in = g.up(&qkv_pre), dbg_in = g.up(&dbg_pre), a_log = g.up(&a_log), dt_bias = g.up(&dt_bias),
+        o_norm_w = g.up(&o_norm_w), state = g.alloc_zeroed(h * 64 * 128 * 4).addr, out = d_gdp_pre.addr,
+        m = m_pre as i32, n_heads = h as i32, norm_eps = 1e-5, decay_lb = -1e30);
+    let gdp_dec = pod!(NemoChonkGdpStepParams; ..gdp_base; qkv_in = g.up(&qkv_dec), dbg_in = g.up(&dbg_dec), out = d_gdp_dec.addr, m = 1);
+    {
+        let list = g.rt.compute().unwrap();
+        nc.gdp_step(list, &gdp_base, None, &[]).unwrap();
+        nc.gdp_step(list, &gdp_dec, None, &[]).unwrap();
+    }
     let mut ref_state = vec![0.0f32; h * 64 * 128];
     let ref_pre = ref_gdp_step(
         &qkv_pre,
@@ -478,258 +331,172 @@ fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
     g.sync_assert_f16("gdp_prefill", d_gdp_pre, &ref_pre, 5e-3, 0.99999);
     g.sync_assert_f16("gdp_decode", d_gdp_dec, &ref_dec, 5e-3, 0.99999);
 
-    // 2. DSA KV scatter + Indexer scores + Radix Top-K + MQA-1 (dense + sparse + split-KV)
-    let (n_heads, kv_len, topk) = (16usize, 40usize, 12usize);
-    let qkv_stride = n_heads * 256 + 512;
+    // 2. DSA KV scatter + Indexer scores + Radix Top-K + MQA-1 (sparse single + split-KV)
+    let (nh, kv_len, topk) = (16usize, 40usize, 12usize);
+    let qkv_stride = nh * 256 + 512;
     let qkv_all = f16_vec(kv_len * qkv_stride, 107, 0.4);
-    let d_qkv_all = g.upload(&qkv_all);
-    let d_k_cache = g.alloc(kv_len * 256 * 2);
-    let d_v_cache = g.alloc(kv_len * 256 * 2);
-    nc.dsa_kv_scatter(
-        g.rt.compute().unwrap(),
-        &DsaKvScatterArgs {
-            qkv_in: d_qkv_all.addr,
-            k_cache: d_k_cache.addr,
-            v_cache: d_v_cache.addr,
-            m: kv_len as i32,
-            q_dim: (n_heads * 256) as i32,
-            head_dim: 256,
-            qkv_stride: qkv_stride as i32,
-            start_pos: 0,
-        },
-        None,
-        &[],
-    )
-    .expect("dsa_kv_scatter");
-
-    let iq = f16_vec(2 * 4 * 128, 109, 0.5);
-    let ik = f16_vec(kv_len * 128, 113, 0.5);
-    let iw = f16_vec(2 * 16, 127, 0.5);
-    let d_iq = g.upload(&iq);
-    let d_ik = g.upload(&ik);
-    let d_iw = g.upload(&iw);
-    let d_scores = g.alloc(2 * kv_len * 4);
-    let d_topk = g.alloc(2 * topk * 4);
-    let inv_sqrt_512 = 512.0f32.sqrt().recip();
-    let list = g.rt.compute().unwrap();
-    nc.dsa_indexer_scores(
-        list,
-        &DsaIndexerScoresArgs {
-            iq: d_iq.addr,
-            ik_cache: d_ik.addr,
-            iw: d_iw.addr,
-            scores_out: d_scores.addr,
-            q_len: 2,
-            kv_len: kv_len as i32,
-            start_pos: (kv_len - 2) as i32,
-            score_stride: kv_len as i32,
-            iw_stride: 16,
-            inv_sqrt_hd: inv_sqrt_512,
-        },
-        None,
-        &[],
-    )
-    .expect("dsa_indexer_scores");
-    nc.dsa_radix_topk(
-        list,
-        d_scores.addr,
-        d_topk.addr,
-        2,
-        (kv_len - 2) as i32,
-        kv_len as i32,
-        topk as i32,
-        None,
-        &[],
-    )
-    .expect("dsa_radix_topk");
-    g.sync();
-    let got_topk: Vec<i32> = g.download(d_topk, 2 * topk);
-    let got_k_cache = g.download::<f16>(d_k_cache, kv_len * 256);
-    let got_v_cache = g.download::<f16>(d_v_cache, kv_len * 256);
-
-    // Run sparse MQA-1 with num_splits=1 and num_splits=4 on last 2 queries!
-    let d_q_tail = g.upload(&qkv_all[(kv_len - 2) * qkv_stride..]);
-    let d_mqa_out1 = g.alloc(2 * n_heads * 256 * 2);
-    let d_mqa_out4 = g.alloc(2 * n_heads * 256 * 2);
-    let d_part_o = g.alloc(2 * 4 * n_heads * 256 * 4);
-    let d_part_ml = g.alloc(2 * 4 * n_heads * 2 * 4);
-    let list = g.rt.compute().unwrap();
-    nc.dsa_mqa256_fwd(
-        list,
-        &DsaMqa256FwdParams {
-            q_in: d_q_tail.addr,
-            k_cache: d_k_cache.addr,
-            v_cache: d_v_cache.addr,
-            topk_ids: d_topk.addr,
-            out: d_mqa_out1.addr,
-            q_len: 2,
-            start_pos: (kv_len - 2) as i32,
-            topk: topk as i32,
-            q_stride: qkv_stride as i32,
-            n_heads: n_heads as i32,
-            num_splits: 1,
-            scale: 1.0 / 16.0,
-            ..Default::default()
-        },
-        None,
-        &[],
-    )
-    .expect("dsa_mqa256_fwd single");
-    nc.dsa_mqa256_fwd(
-        list,
-        &DsaMqa256FwdParams {
-            q_in: d_q_tail.addr,
-            k_cache: d_k_cache.addr,
-            v_cache: d_v_cache.addr,
-            topk_ids: d_topk.addr,
-            partial_o: d_part_o.addr,
-            partial_ml: d_part_ml.addr,
-            q_len: 2,
-            start_pos: (kv_len - 2) as i32,
-            topk: topk as i32,
-            q_stride: qkv_stride as i32,
-            n_heads: n_heads as i32,
-            num_splits: 4,
-            scale: 1.0 / 16.0,
-            ..Default::default()
-        },
-        None,
-        &[],
-    )
-    .expect("dsa_mqa256_fwd split4");
-    nc.dsa_mqa256_split_reduce(
-        list,
-        d_part_o.addr,
-        d_part_ml.addr,
-        d_mqa_out4.addr,
-        2,
-        n_heads as i32,
-        4,
-        None,
-        &[],
-    )
-    .expect("dsa_mqa256_split_reduce");
-
-    let ref_mqa = ref_dsa_mqa256(
-        &qkv_all[(kv_len - 2) * qkv_stride..],
-        &got_k_cache,
-        &got_v_cache,
-        Some(&got_topk),
-        2,
-        kv_len - 2,
-        topk,
-        qkv_stride,
-        n_heads,
-        1.0 / 16.0,
+    let ((d_k, d_v), d_scores, d_topk) = (
+        g.alloc_pair(kv_len * 256 * 2),
+        g.alloc(2 * kv_len * 4).addr,
+        g.alloc(2 * topk * 4),
     );
-    g.sync_assert_f16("dsa_mqa256_sparse_s1", d_mqa_out1, &ref_mqa, 5e-3, 0.99999);
-    g.sync_assert_f16("dsa_mqa256_sparse_s4", d_mqa_out4, &ref_mqa, 5e-3, 0.99999);
+    let scatter = pod!(exact DsaKvScatterArgs; qkv_in = g.up(&qkv_all), k_cache = d_k.addr, v_cache = d_v.addr, m = kv_len as i32, q_dim = (nh * 256) as i32, head_dim = 256, qkv_stride = qkv_stride as i32, start_pos = 0);
+    let idx_args = pod!(exact DsaIndexerScoresArgs;
+        iq = g.up(&f16_vec(2 * 4 * 128, 109, 0.5)), ik_cache = g.up(&f16_vec(kv_len * 128, 113, 0.5)),
+        iw = g.up(&f16_vec(32, 127, 0.5)), scores_out = d_scores, q_len = 2, kv_len = kv_len as i32,
+        start_pos = (kv_len - 2) as i32, score_stride = kv_len as i32, iw_stride = 16, inv_sqrt_hd = 512.0f32.sqrt().recip());
+    {
+        let list = g.rt.compute().unwrap();
+        nc.dsa_kv_scatter(list, &scatter, None, &[]).unwrap();
+        nc.dsa_indexer_scores(list, &idx_args, None, &[]).unwrap();
+        nc.dsa_radix_topk(
+            list,
+            d_scores,
+            d_topk.addr,
+            2,
+            (kv_len - 2) as i32,
+            kv_len as i32,
+            topk as i32,
+            None,
+            &[],
+        )
+        .unwrap();
+    }
+    g.sync();
+    let (got_topk, got_k, got_v): (Vec<i32>, Vec<f16>, Vec<f16>) = (
+        g.download(d_topk, 2 * topk),
+        g.download(d_k, kv_len * 256),
+        g.download(d_v, kv_len * 256),
+    );
+    let ((d_mqa1, d_mqa4), d_part_o, d_part_ml) = (
+        g.alloc_pair(2 * nh * 256 * 2),
+        g.alloc(8 * nh * 256 * 4).addr,
+        g.alloc(8 * nh * 8).addr,
+    );
+    let mqa_base = pod!(DsaMqa256FwdParams;
+        q_in = g.up(&qkv_all[(kv_len - 2) * qkv_stride..]), k_cache = d_k.addr, v_cache = d_v.addr,
+        topk_ids = d_topk.addr, out = d_mqa1.addr, q_len = 2, start_pos = (kv_len - 2) as i32,
+        topk = topk as i32, q_stride = qkv_stride as i32, n_heads = nh as i32, num_splits = 1, scale = 1.0 / 16.0);
+    {
+        let list = g.rt.compute().unwrap();
+        nc.dsa_mqa256_fwd(list, &mqa_base, None, &[]).unwrap();
+        nc.dsa_mqa256_fwd(list, &pod!(DsaMqa256FwdParams; ..mqa_base; out = 0, partial_o = d_part_o, partial_ml = d_part_ml, num_splits = 4), None, &[]).unwrap();
+        nc.dsa_mqa256_split_reduce(
+            list,
+            d_part_o,
+            d_part_ml,
+            d_mqa4.addr,
+            2,
+            nh as i32,
+            4,
+            None,
+            &[],
+        )
+        .unwrap();
+    }
+    let mut ref_mqa = vec![0.0f32; 2 * nh * 256];
+    let q_tail = &qkv_all[(kv_len - 2) * qkv_stride..];
+    for qi in 0..2 {
+        let ids: Vec<usize> = got_topk[qi * topk..(qi + 1) * topk]
+            .iter()
+            .filter_map(|&v| (v >= 0 && (v as usize) < kv_len - 1 + qi).then_some(v as usize))
+            .collect();
+        for hi in 0..nh {
+            let qh = &q_tail[qi * qkv_stride + hi * 256..qi * qkv_stride + (hi + 1) * 256];
+            let scores: Vec<f32> = ids
+                .iter()
+                .map(|&ki| {
+                    qh.iter()
+                        .zip(&got_k[ki * 256..(ki + 1) * 256])
+                        .map(|(a, b)| a.to_f32() * b.to_f32())
+                        .sum::<f32>()
+                        / 16.0
+                })
+                .collect();
+            let o_h = softmax_attn_f16(&scores, None, 256, |i, p, acc| {
+                for (a, v) in acc.iter_mut().zip(&got_v[ids[i] * 256..(ids[i] + 1) * 256]) {
+                    *a += p * v.to_f32();
+                }
+            });
+            ref_mqa[(qi * nh + hi) * 256..(qi * nh + hi + 1) * 256].copy_from_slice(&o_h);
+        }
+    }
+    g.sync_assert_f16("dsa_mqa256_sparse_s1", d_mqa1, &ref_mqa, 5e-3, 0.99999);
+    g.sync_assert_f16("dsa_mqa256_sparse_s4", d_mqa4, &ref_mqa, 5e-3, 0.99999);
 
     // 3. Non-gated MXFP4_G32 up_relu2 (M=1 and grouped M=3 XMX)
     let (e_cnt, inter, latent) = (2usize, 128usize, 256usize);
-    let mut raw_bytes = vec![0u8; e_cnt * inter * (latent / 2)];
-    let mut raw_sc = vec![0u8; e_cnt * inter * (latent / 32)];
-    for (i, b) in raw_bytes.iter_mut().enumerate() {
-        *b = ((i * 37 + 13) & 0xFF) as u8;
-    }
-    for (i, s) in raw_sc.iter_mut().enumerate() {
-        *s = 124 + ((i * 7) % 5) as u8;
-    }
-    let mut all_qw = Vec::new();
-    let mut all_sc = Vec::new();
-    let mut deq_w = Vec::new();
+    let raw_b: Vec<u8> = (0..e_cnt * inter * (latent / 2))
+        .map(|i| ((i * 37 + 13) & 0xFF) as u8)
+        .collect();
+    let raw_s: Vec<u8> = (0..e_cnt * inter * (latent / 32))
+        .map(|i| 124 + ((i * 7) % 5) as u8)
+        .collect();
+    let (mut all_qw, mut all_sc, mut deq_w) = (Vec::new(), Vec::new(), Vec::new());
     for e in 0..e_cnt {
-        let rb = &raw_bytes[e * inter * (latent / 2)..(e + 1) * inter * (latent / 2)];
-        let rs = &raw_sc[e * inter * (latent / 32)..(e + 1) * inter * (latent / 32)];
-        let (qw, sc) = pack_mxfp4_from_hf_blocks(rb, rs, inter, latent).unwrap();
+        let (qw, sc) = pack_mxfp4_from_hf_blocks(
+            &raw_b[e * inter * (latent / 2)..(e + 1) * inter * (latent / 2)],
+            &raw_s[e * inter * (latent / 32)..(e + 1) * inter * (latent / 32)],
+            inter,
+            latent,
+        )
+        .unwrap();
         deq_w.push(dequantize_unpack_mxfp4_g32(&qw, &sc, inter, latent).unwrap());
         all_qw.extend_from_slice(&qw);
         all_sc.extend_from_slice(&sc);
     }
-
-    let x_m3 = f16_vec(3 * latent, 131, 0.5);
-    let d_qw = g.upload(&all_qw);
-    let d_sc = g.upload(&all_sc);
-    let d_x = g.upload(&x_m3);
-    let d_act_ids = g.upload(&[1i32, 0i32]);
-    let d_out_m1 = g.alloc(2 * inter * 2);
+    let (x_m3, w) = (
+        f16_vec(3 * latent, 131, 0.5),
+        MoeBank(g.up(&all_qw), g.up(&all_sc), 0),
+    );
+    let (d_x, d_out_m1, d_out_grp, act_ids) = (
+        g.up(&x_m3),
+        g.alloc(2 * inter * 2),
+        g.alloc(3 * inter * 2),
+        g.up(&[1i32, 0]),
+    );
     mxfp4
         .moe_mxfp4_up_relu2(
             g.rt.compute().unwrap(),
-            &MoeM1GateUpParams {
-                x: d_x.addr,
-                experts_qw: d_qw.addr,
-                experts_sc: d_sc.addr,
-                active_expert_ids: d_act_ids.addr,
-                out_mid: d_out_m1.addr,
-                inter: inter as i32,
-                act_p0: 16.0,
-                ..Default::default()
-            },
+            &w.m1_gu(d_x, act_ids, d_out_m1.addr, inter, (16.0, 0.0)),
             2,
             latent as i32,
             None,
             &[],
         )
-        .expect("moe_mxfp4_up_relu2");
-
-    let mut ref_m1 = vec![0.0f32; 2 * inter];
-    for (a, &eid) in [1usize, 0usize].iter().enumerate() {
-        for r in 0..inter {
-            let dot: f32 = (0..latent)
-                .map(|c| x_m3[c].to_f32() * deq_w[eid][r * latent + c])
-                .sum();
-            ref_m1[a * inter + r] = ref_clamped_relu2(dot, 16.0);
-        }
-    }
-    g.sync_assert_f16("moe_mxfp4_up_relu2_m1", d_out_m1, &ref_m1, 0.25, 0.99999);
-
-    // Grouped XMX: 2 groups (expert 0 gets toks [0, 2] -> pairs [0, 1]; expert 1 gets tok [1] -> pair [2])
-    let d_g_slots = g.upload(&[0i32, 1i32]);
-    let d_g_cnt = g.upload(&[2i32, 1i32]);
-    let d_g_tids = g.upload(&[0i32, 2i32, 1i32, 0i32]);
-    let d_g_pids = g.upload(&[0i32, 1i32, 2i32, 0i32]);
-    let d_out_grp = g.alloc(3 * inter * 2);
-    mxfp4
-        .moe_mxfp4_up_relu2_grouped(
-            g.rt.compute().unwrap(),
-            &MoeGroupedGateUpParams {
-                x: d_x.addr,
-                experts_qw: d_qw.addr,
-                experts_sc: d_sc.addr,
-                group_slots: d_g_slots.addr,
-                group_tok_cnt: d_g_cnt.addr,
-                group_tok_ids: d_g_tids.addr,
-                group_pair_ids: d_g_pids.addr,
-                out_mid: d_out_grp.addr,
-                num_groups: 2,
-                group_stride: 2,
-                inter: inter as i32,
-                hidden: latent as i32,
-                act_p0: 16.0,
-                ..Default::default()
-            },
-            None,
-            &[],
-        )
-        .expect("moe_mxfp4_up_relu2_grouped");
-
-    let mut ref_grp = vec![0.0f32; 3 * inter];
-    for &(pid, tok, eid) in &[(0usize, 0usize, 0usize), (1, 2, 0), (2, 1, 1)] {
-        for r in 0..inter {
-            let dot: f32 = (0..latent)
-                .map(|c| x_m3[tok * latent + c].to_f32() * deq_w[eid][r * latent + c])
-                .sum();
-            ref_grp[pid * inter + r] = ref_clamped_relu2(dot, 16.0);
-        }
-    }
+        .unwrap();
     g.sync_assert_f16(
-        "moe_mxfp4_up_relu2_grouped",
-        d_out_grp,
-        &ref_grp,
+        "moe_mxfp4_up_relu2_m1",
+        d_out_m1,
+        &ref_mxfp4_relu2_rows(&x_m3, &deq_w, &[(0, 0, 1), (1, 0, 0)], inter, latent, 16.0),
         0.25,
         0.99999,
     );
 
+    let grp =
+        GroupedMoeMeta::from_groups(&[(0, &[(0, 0, 1.0), (2, 1, 1.0)]), (1, &[(1, 2, 1.0)])], 2)
+            .upload_bufs(&mut g);
+    mxfp4
+        .moe_mxfp4_up_relu2_grouped(
+            g.rt.compute().unwrap(),
+            &w.grp_gu(d_x, grp, d_out_grp.addr, (inter, latent), (16.0, 0.0)),
+            None,
+            &[],
+        )
+        .unwrap();
+    g.sync_assert_f16(
+        "moe_mxfp4_up_relu2_grouped",
+        d_out_grp,
+        &ref_mxfp4_relu2_rows(
+            &x_m3,
+            &deq_w,
+            &[(0, 0, 0), (1, 2, 0), (2, 1, 1)],
+            inter,
+            latent,
+            16.0,
+        ),
+        0.25,
+        0.99999,
+    );
     g.finish();
 }

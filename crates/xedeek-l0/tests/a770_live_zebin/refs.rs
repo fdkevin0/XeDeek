@@ -1,14 +1,16 @@
-//! Shared CPU reference models, expert banks, grouped MoE metadata, and DHC4 fixtures.
+//! Shared CPU reference models, expert banks, grouped MoE metadata, DHC4 and GDN fixtures.
 
 use half::f16;
 use xedeek_core::quant::nvfp4::{dequantize_unpack_nvfp4_g16, interleave_nvfp4_gate_up};
-use xedeek_core::quant::w4a16::ref_gemm_w4a16_g128;
-use xedeek_l0::{DhcFused2kArgs, DhcWeightFormat, HotKernel, Kernel, KernelCatalog, MiscKernels};
+use xedeek_l0::{
+    AttnGateType, DhcFused2kArgs, DhcWeightFormat, GdnConv1dArgs, GdnKernels,
+    GdnRecurrentBatchedParams, HotKernel, Kernel, KernelCatalog, MiscKernels,
+};
 
 use crate::harness::{
-    assert_parity, cpu_softcap, f16_bits, f16_vec, f32_vec, make_nvfp4_matrix, max_abs_err_f32,
-    quantize_pack_q8_g128, quantize_pack_w4a16_g128, ref_w3a16_gemv_f16, ref_w4a16_linear, sigmoid,
-    silu, DevHandle, GpuTestCtx,
+    assert_parity, cpu_softcap, f16_vec, f32_vec, make_nvfp4_matrix, max_abs_err_f32, pod,
+    quantize_pack_q8_g128, quantize_pack_w4a16_g128, ref_w4a16_linear, sigmoid, silu, DevHandle,
+    GpuTestCtx, MoeGrp,
 };
 
 pub(crate) type GroupEntry = (i32, i32, f32);
@@ -40,39 +42,33 @@ pub(crate) struct GroupedMoeMeta {
     pub(crate) tok_wts: Vec<f32>,
     pub(crate) tok_hot_cnt: Vec<i32>,
     pub(crate) tok_hot_pair_ids: Vec<i32>,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct UploadedGroupBufs {
-    pub(crate) slots: u64,
-    pub(crate) tok_cnt: u64,
-    pub(crate) tok_ids: u64,
-    pub(crate) pair_ids: u64,
-    pub(crate) tok_wts: u64,
+    pub(crate) stride: usize,
 }
 
 impl GroupedMoeMeta {
     pub(crate) fn from_groups(groups: &[ExpertGroup<'_>], stride: usize) -> Self {
-        let mut meta = Self {
-            slots: Vec::with_capacity(groups.len()),
-            cnt: Vec::with_capacity(groups.len()),
-            tok_ids: Vec::with_capacity(groups.len() * stride),
-            pair_ids: Vec::with_capacity(groups.len() * stride),
-            tok_wts: Vec::with_capacity(groups.len() * stride),
-            tok_hot_cnt: Vec::new(),
-            tok_hot_pair_ids: Vec::new(),
-        };
+        let (mut slots, mut cnt, mut tok_ids, mut pair_ids, mut tok_wts) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for &(slot, entries) in groups {
-            meta.slots.push(slot);
-            meta.cnt.push(entries.len() as i32);
+            slots.push(slot);
+            cnt.push(entries.len() as i32);
             for p in 0..stride {
                 let (t, pid, w) = entries.get(p).copied().unwrap_or((0, 0, 0.0));
-                meta.tok_ids.push(t);
-                meta.pair_ids.push(pid);
-                meta.tok_wts.push(w);
+                tok_ids.push(t);
+                pair_ids.push(pid);
+                tok_wts.push(w);
             }
         }
-        meta
+        Self {
+            slots,
+            cnt,
+            tok_ids,
+            pair_ids,
+            tok_wts,
+            tok_hot_cnt: Vec::new(),
+            tok_hot_pair_ids: Vec::new(),
+            stride,
+        }
     }
 
     pub(crate) fn from_routes(
@@ -84,9 +80,9 @@ impl GroupedMoeMeta {
     ) -> Self {
         let mut lists: Vec<Vec<GroupEntry>> = vec![Vec::new(); num_experts];
         let (mut tok_hot_cnt, mut tok_hot_pair_ids) = (vec![0i32; m], vec![0i32; m * top_k]);
-        for (pair_id, (tok, k_i, expert, wt)) in routes.into_iter().enumerate() {
-            lists[expert].push((tok as i32, pair_id as i32, wt));
-            tok_hot_pair_ids[tok * top_k + k_i] = pair_id as i32;
+        for (pid, (tok, ki, e, wt)) in routes.into_iter().enumerate() {
+            lists[e].push((tok as i32, pid as i32, wt));
+            tok_hot_pair_ids[tok * top_k + ki] = pid as i32;
             tok_hot_cnt[tok] += 1;
         }
         let non_empty: Vec<ExpertGroup<'_>> = lists
@@ -96,46 +92,52 @@ impl GroupedMoeMeta {
             .map(|(e, l)| (e as i32, l.as_slice()))
             .collect();
         let mut meta = Self::from_groups(&non_empty, stride);
-        meta.tok_hot_cnt = tok_hot_cnt;
-        meta.tok_hot_pair_ids = tok_hot_pair_ids;
+        (meta.tok_hot_cnt, meta.tok_hot_pair_ids) = (tok_hot_cnt, tok_hot_pair_ids);
         meta
     }
 
-    pub(crate) fn upload_bufs(&self, g: &mut GpuTestCtx) -> UploadedGroupBufs {
-        UploadedGroupBufs {
-            slots: g.upload(&self.slots).addr,
-            tok_cnt: g.upload(&self.cnt).addr,
-            tok_ids: g.upload(&self.tok_ids).addr,
-            pair_ids: g.upload(&self.pair_ids).addr,
-            tok_wts: g.upload(&self.tok_wts).addr,
-        }
+    pub(crate) fn upload_bufs(&self, g: &mut GpuTestCtx) -> MoeGrp {
+        let a = [
+            g.up(&self.slots),
+            g.up(&self.cnt),
+            g.up(&self.tok_ids),
+            g.up(&self.pair_ids),
+            g.up(&self.tok_wts),
+        ];
+        MoeGrp(a, self.slots.len() as i32, self.stride as i32)
     }
 }
 
-pub(crate) fn ref_moe_w3gu_w4dn_m1(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared M=1 MoE SwiGLU reference across quantizers"
+)]
+pub(crate) fn ref_moe_m1_swiglu(
     x: &[f16],
     slots: &[i32],
     wts: &[f32],
-    gu: &[(Vec<u32>, Vec<u16>)],
-    dn: &[(Vec<u32>, Vec<u16>)],
     res: &[f16],
     hidden: usize,
     inter: usize,
+    caps: (f32, f32),
+    mut gemv_gu: impl FnMut(usize, &[f16]) -> Vec<f32>,
+    mut gemv_dn: impl FnMut(usize, &[f16]) -> Vec<f32>,
 ) -> Vec<f32> {
     let mut acc = vec![0.0f32; hidden];
     for (&slot, &rw) in slots.iter().zip(wts).filter(|(&s, _)| s >= 0) {
-        let s = slot as usize;
-        let gu_y = ref_w3a16_gemv_f16(x, &gu[s].0, &gu[s].1, 2 * inter, hidden);
+        let gu_y = gemv_gu(slot as usize, x);
         let mut mid = vec![f16::ZERO; inter];
         for t in 0..(inter / 16) {
             for i in 0..16 {
-                mid[t * 16 + i] =
-                    f16::from_f32(silu(gu_y[2 * t * 16 + i]) * gu_y[(2 * t + 1) * 16 + i]);
+                let (gv, uv) = (gu_y[2 * t * 16 + i], gu_y[(2 * t + 1) * 16 + i]);
+                mid[t * 16 + i] = f16::from_f32(
+                    cpu_softcap(gv, caps.0)
+                        * sigmoid(gv.clamp(-60.0, 60.0))
+                        * cpu_softcap(uv, caps.1),
+                );
             }
         }
-        let dn_y =
-            ref_gemm_w4a16_g128(&f16_bits(&mid), &dn[s].0, &dn[s].1, 1, hidden, inter).unwrap();
-        for (dst, &v) in acc.iter_mut().zip(&dn_y) {
+        for (dst, &v) in acc.iter_mut().zip(&gemv_dn(slot as usize, &mid)) {
             *dst += v * rw;
         }
     }
@@ -154,18 +156,18 @@ pub(crate) fn ref_hc4_post_inject(
     m: usize,
     hidden: usize,
 ) -> Vec<f32> {
-    let mut exp = vec![0.0f32; m * 4 * hidden];
-    for tok in 0..m {
-        for st in 0..4 {
-            let (mp, sp) = (mlp_post[tok * 4 + st], sh_post[tok * 4 + st]);
-            for h in 0..hidden {
-                let idx = (tok * 4 + st) * hidden + h;
-                exp[idx] =
-                    xhc_init[idx].to_f32() + mp * moe_ref[tok * hidden + h] + sp * sh_y[tok][h];
-            }
-        }
-    }
-    exp
+    (0..m)
+        .flat_map(|tok| {
+            (0..4).flat_map(move |st| {
+                let (mp, sp) = (mlp_post[tok * 4 + st], sh_post[tok * 4 + st]);
+                (0..hidden).map(move |h| {
+                    xhc_init[(tok * 4 + st) * hidden + h].to_f32()
+                        + mp * moe_ref[tok * hidden + h]
+                        + sp * sh_y[tok][h]
+                })
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn softmax_attn_f16(
@@ -201,11 +203,11 @@ pub(crate) fn rmsnorm_f16_to_f32(src: &[f16], norm: &[f32], eps: f32) -> Vec<f32
 
 pub(crate) fn quant_i8_row(src: &[f32], round_f16: bool) -> (Vec<i8>, f32) {
     let max_a = src.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-    let raw_sc = if max_a > 0.0 { max_a / 127.0 } else { 0.0 };
+    let raw = if max_a > 0.0 { max_a / 127.0 } else { 0.0 };
     let sc = if round_f16 {
-        f16::from_f32(raw_sc).to_f32()
+        f16::from_f32(raw).to_f32()
     } else {
-        raw_sc
+        raw
     };
     let inv = if sc > 0.0 { 1.0 / sc } else { 0.0 };
     (
@@ -221,30 +223,26 @@ pub(crate) fn find_router_s2_base(cat: &KernelCatalog) -> &Kernel {
         .expect("base router stage2")
 }
 
+struct DhcHost {
+    x_hc: Vec<f16>,
+    norm_w: Vec<f32>,
+    inj_w: Vec<f16>,
+    dq: Vec<u32>,
+    ds: Vec<u16>,
+    uq: Vec<u32>,
+    us: Vec<u16>,
+}
+
 pub(crate) struct Dhc4Fixture {
     pub(crate) format: DhcWeightFormat,
-    pub(crate) hidden: usize,
-    pub(crate) lowrank: usize,
-    pub(crate) up_k_pad: usize,
+    pub(crate) dims: (usize, usize, usize),
     pub(crate) eps: f32,
-    x_hc: Vec<f16>,
-    hc_norm_w: Vec<f32>,
-    inject_w: Vec<f16>,
-    down_qw: Vec<u32>,
-    down_sc: Vec<u16>,
-    up_qw: Vec<u32>,
-    up_sc: Vec<u16>,
+    host: DhcHost,
     pub(crate) d_x_hc: DevHandle,
     pub(crate) d_norm_w: DevHandle,
     pub(crate) d_inj_w: DevHandle,
-    pub(crate) d_dn_qw: DevHandle,
-    pub(crate) d_dn_sc: DevHandle,
-    pub(crate) d_up_qw: DevHandle,
-    pub(crate) d_up_sc: DevHandle,
-    pub(crate) d_normed: DevHandle,
-    pub(crate) d_mid_pad: DevHandle,
-    pub(crate) d_out_mixed: DevHandle,
-    pub(crate) d_out_post: DevHandle,
+    pub(crate) d_w: [DevHandle; 4],   // [dn_qw, dn_sc, up_qw, up_sc]
+    pub(crate) d_out: [DevHandle; 4], // [normed, mid_pad, out_mixed, out_post]
 }
 
 impl Dhc4Fixture {
@@ -257,120 +255,66 @@ impl Dhc4Fixture {
         up_k_pad: usize,
         eps: f32,
     ) -> Self {
-        let x_hc = f16_vec(max_m * 4 * hidden, 5, 1.2);
-        let hc_norm_w = f32_vec(4 * hidden, 13, 0.3, 0.8);
-        let inject_w = f16_vec(4 * 4 * hidden, 29, 0.05);
-        let (dn_f, up_f) = (
-            f32_vec(lowrank * 4 * hidden, 41, 0.04, 0.0),
-            f32_vec(4 * hidden * up_k_pad, 71, 0.08, 0.0),
+        let (x_hc, norm_w, inj_w) = (
+            f16_vec(max_m * 4 * hidden, 5, 1.2),
+            f32_vec(4 * hidden, 13, 0.3, 0.8),
+            f16_vec(16 * hidden, 29, 0.05),
         );
-        let ((down_qw, down_sc), (up_qw, up_sc)) = match format {
-            DhcWeightFormat::W4A16 => (
-                quantize_pack_w4a16_g128(&dn_f, lowrank, 4 * hidden),
-                quantize_pack_w4a16_g128(&up_f, 4 * hidden, up_k_pad),
-            ),
-            DhcWeightFormat::Q8_0 => (
-                quantize_pack_q8_g128(&dn_f, lowrank, 4 * hidden),
-                quantize_pack_q8_g128(&up_f, 4 * hidden, up_k_pad),
-            ),
+        let q = match format {
+            DhcWeightFormat::W4A16 => quantize_pack_w4a16_g128,
+            DhcWeightFormat::Q8_0 => quantize_pack_q8_g128,
         };
-        let d_x_hc = g.upload(&x_hc);
-        let d_norm_w = g.upload(&hc_norm_w);
-        let d_inj_w = g.upload(&inject_w);
-        let d_dn_qw = g.upload(&down_qw);
-        let d_dn_sc = g.upload(&down_sc);
-        let d_up_qw = g.upload(&up_qw);
-        let d_up_sc = g.upload(&up_sc);
-        let d_normed = g.alloc(max_m * 4 * hidden * 2);
-        let d_mid_pad = g.alloc(max_m * up_k_pad * 2);
-        let d_out_mixed = g.alloc(max_m * hidden * 2);
-        let d_out_post = g.alloc(max_m * 4 * 4);
+        let ((dq, ds), (uq, us)) = (
+            q(
+                &f32_vec(lowrank * 4 * hidden, 41, 0.04, 0.0),
+                lowrank,
+                4 * hidden,
+            ),
+            q(
+                &f32_vec(4 * hidden * up_k_pad, 71, 0.08, 0.0),
+                4 * hidden,
+                up_k_pad,
+            ),
+        );
+        let (d_x_hc, d_norm_w, d_inj_w) = (g.upload(&x_hc), g.upload(&norm_w), g.upload(&inj_w));
+        let d_w = [g.upload(&dq), g.upload(&ds), g.upload(&uq), g.upload(&us)];
+        let d_out = [
+            max_m * 4 * hidden * 2,
+            max_m * up_k_pad * 2,
+            max_m * hidden * 2,
+            max_m * 16,
+        ]
+        .map(|b| g.alloc(b));
         Self {
             format,
-            hidden,
-            lowrank,
-            up_k_pad,
+            dims: (hidden, lowrank, up_k_pad),
             eps,
-            x_hc,
-            hc_norm_w,
-            inject_w,
-            down_qw,
-            down_sc,
-            up_qw,
-            up_sc,
+            host: DhcHost {
+                x_hc,
+                norm_w,
+                inj_w,
+                dq,
+                ds,
+                uq,
+                us,
+            },
             d_x_hc,
             d_norm_w,
             d_inj_w,
-            d_dn_qw,
-            d_dn_sc,
-            d_up_qw,
-            d_up_sc,
-            d_normed,
-            d_mid_pad,
-            d_out_mixed,
-            d_out_post,
+            d_w,
+            d_out,
         }
     }
 
     pub(crate) fn args(&self, m: usize) -> DhcFused2kArgs {
-        DhcFused2kArgs {
-            format: self.format,
-            x_hc: self.d_x_hc.addr,
-            hc_norm_w: self.d_norm_w.addr,
-            inject_w_f16: Some(self.d_inj_w.addr),
-            down_w: self.d_dn_qw.addr,
-            down_s: self.d_dn_sc.addr,
-            up_w: self.d_up_qw.addr,
-            up_s: self.d_up_sc.addr,
-            hc_normed_scratch: self.d_normed.addr,
-            hc_mid_pad_scratch: self.d_mid_pad.addr,
-            out_mixed: self.d_out_mixed.addr,
-            out_post: Some(self.d_out_post.addr),
-            hidden: self.hidden as i32,
-            lowrank: self.lowrank as i32,
-            up_k_pad: self.up_k_pad as i32,
-            eps: self.eps,
-            m: m as i32,
-            prev_block_out: None,
-            prev_h_post: None,
-            x_hc_injected_out: None,
-        }
-    }
-
-    pub(crate) fn ref_w4(&self, m: usize) -> (Vec<f32>, Vec<f32>) {
-        let (h, lr, ukp) = (self.hidden, self.lowrank, self.up_k_pad);
-        let (mut out_mixed, mut out_post) = (vec![0.0f32; m * h], vec![0.0f32; m * 4]);
-        for tok in 0..m {
-            let mut normed = vec![f16::ZERO; 4 * h];
-            for s in 0..4 {
-                let row = &self.x_hc[(tok * 4 + s) * h..(tok * 4 + s + 1) * h];
-                let nr = rmsnorm_f16_to_f32(row, &self.hc_norm_w[s * h..(s + 1) * h], self.eps);
-                for (dst, v) in normed[s * h..(s + 1) * h].iter_mut().zip(nr) {
-                    *dst = f16::from_f32(v);
-                }
-            }
-            for s in 0..4 {
-                let dot: f32 = normed
-                    .iter()
-                    .zip(&self.inject_w[s * 4 * h..(s + 1) * 4 * h])
-                    .map(|(a, b)| a.to_f32() * b.to_f32())
-                    .sum();
-                out_post[tok * 4 + s] = 2.0 * sigmoid((dot * 0.25).clamp(-60.0, 60.0));
-            }
-            let down = ref_w4a16_linear(&normed, &self.down_qw, &self.down_sc, 1, lr, 4 * h, None);
-            let mut mid_pad = vec![f16::ZERO; ukp];
-            for i in 0..lr {
-                mid_pad[i] = f16::from_f32(silu(down[i] * 0.25));
-            }
-            let up = ref_w4a16_linear(&mid_pad, &self.up_qw, &self.up_sc, 1, 4 * h, ukp, None);
-            for c in 0..h {
-                let sum: f32 = (0..4)
-                    .map(|s| sigmoid(up[s * h + c]) * normed[s * h + c].to_f32())
-                    .sum();
-                out_mixed[tok * h + c] = f16::from_f32(sum * 0.25).to_f32();
-            }
-        }
-        (out_mixed, out_post)
+        let (h, lr, ukp) = self.dims;
+        pod!(exact DhcFused2kArgs;
+            format = self.format, x_hc = self.d_x_hc.addr, hc_norm_w = self.d_norm_w.addr,
+            inject_w_f16 = Some(self.d_inj_w.addr), down_w = self.d_w[0].addr, down_s = self.d_w[1].addr,
+            up_w = self.d_w[2].addr, up_s = self.d_w[3].addr, hc_normed_scratch = self.d_out[0].addr,
+            hc_mid_pad_scratch = self.d_out[1].addr, out_mixed = self.d_out[2].addr, out_post = Some(self.d_out[3].addr),
+            hidden = h as i32, lowrank = lr as i32, up_k_pad = ukp as i32, eps = self.eps, m = m as i32,
+            prev_block_out = None, prev_h_post = None, x_hc_injected_out = None)
     }
 
     pub(crate) fn verify_w4(
@@ -386,98 +330,243 @@ impl Dhc4Fixture {
             .dhc4_fused_2k(g.rt.compute().unwrap(), &self.args(m), None, &[])
             .unwrap();
         g.sync();
-        let (got_mixed, got_post): (Vec<f32>, Vec<f32>) = (
-            g.download_f16(self.d_out_mixed, m * self.hidden),
-            g.download(self.d_out_post, m * 4),
-        );
-        let (exp_mixed, exp_post) = self.ref_w4(m);
-        assert_parity(label, &got_mixed, &exp_mixed, tol, cos);
-        assert!(max_abs_err_f32(&got_post, &exp_post) <= post_tol);
-    }
-}
-
-pub(crate) fn ref_gdn_conv1d_and_recurrent(
-    qkv_in: &[f16],
-    conv_w: &[f32],
-    conv_bias: &[f32],
-    conv_state: &mut [f16],
-    z: &[f16],
-    a: &[f16],
-    b: &[f16],
-    a_log: &[f32],
-    dt_bias: &[f32],
-    norm_w: &[f32],
-    rec_state: &mut [f32],
-    m: usize,
-    nk: usize,
-    nv: usize,
-    ring_pos0: i32,
-    eps: f32,
-    q_scale: f32,
-) -> (Vec<f32>, Vec<f32>) {
-    const HD: usize = 128;
-    let (q_dim, v_dim, channels) = (nk * HD, nv * HD, (2 * nk + nv) * HD);
-    let mut qkv_conv = vec![f16::ZERO; m * channels];
-    for c in 0..channels {
-        let [mut s0, mut s1, mut s2] = [-3, -2, -1]
-            .map(|d| conv_state[(ring_pos0 + d).rem_euclid(4) as usize * channels + c].to_f32());
+        let (h, lr, ukp) = self.dims;
+        let DhcHost {
+            x_hc,
+            norm_w,
+            inj_w,
+            dq,
+            ds,
+            uq,
+            us,
+        } = &self.host;
+        let (mut exp_mixed, mut exp_post) = (vec![0.0f32; m * h], vec![0.0f32; m * 4]);
         for tok in 0..m {
-            let x = qkv_in[tok * channels + c].to_f32();
-            conv_state[(ring_pos0 + tok as i32).rem_euclid(4) as usize * channels + c] =
-                qkv_in[tok * channels + c];
-            let acc = conv_w[c] * s0
-                + conv_w[channels + c] * s1
-                + conv_w[2 * channels + c] * s2
-                + conv_w[3 * channels + c] * x
-                + conv_bias[c];
-            qkv_conv[tok * channels + c] = f16::from_f32(silu(acc));
-            (s0, s1, s2) = (s1, s2, x);
-        }
-    }
-    let mut out = vec![0.0f32; m * v_dim];
-    for tok in 0..m {
-        let row = &qkv_conv[tok * channels..];
-        for vh in 0..nv {
-            let kh = vh / (nv / nk);
-            let (q_sl, k_sl, v_sl) = (
-                &row[kh * HD..(kh + 1) * HD],
-                &row[q_dim + kh * HD..q_dim + (kh + 1) * HD],
-                &row[2 * q_dim + vh * HD..2 * q_dim + (vh + 1) * HD],
-            );
-            let q_inv =
-                q_scale / (q_sl.iter().map(|v| v.to_f32().powi(2)).sum::<f32>() + eps).sqrt();
-            let k_inv = 1.0 / (k_sl.iter().map(|v| v.to_f32().powi(2)).sum::<f32>() + eps).sqrt();
-            let qv: Vec<f32> = q_sl.iter().map(|v| v.to_f32() * q_inv).collect();
-            let kv: Vec<f32> = k_sl.iter().map(|v| v.to_f32() * k_inv).collect();
-            let av = a[tok * nv + vh].to_f32() + dt_bias[vh];
-            let g = (-a_log[vh].exp() * if av > 20.0 { av } else { (1.0 + av.exp()).ln() }).exp();
-            let beta = sigmoid(b[tok * nv + vh].to_f32());
-            let mut o_vec = [0.0f32; HD];
-            for (r, o_r) in o_vec.iter_mut().enumerate() {
-                let s_row = &mut rec_state[vh * HD * HD + r * HD..vh * HD * HD + (r + 1) * HD];
-                let mut kv_mem = 0.0f32;
-                for (sr, &kc) in s_row.iter_mut().zip(&kv) {
-                    *sr *= g;
-                    kv_mem += *sr * kc;
-                }
-                let delta = (v_sl[r].to_f32() - kv_mem) * beta;
-                for ((sr, &kc), &qc) in s_row.iter_mut().zip(&kv).zip(&qv) {
-                    *sr += delta * kc;
-                    *o_r += *sr * qc;
-                }
+            let normed: Vec<f16> = (0..4)
+                .flat_map(|s| {
+                    rmsnorm_f16_to_f32(
+                        &x_hc[(tok * 4 + s) * h..(tok * 4 + s + 1) * h],
+                        &norm_w[s * h..(s + 1) * h],
+                        self.eps,
+                    )
+                })
+                .map(f16::from_f32)
+                .collect();
+            for s in 0..4 {
+                let dot: f32 = normed
+                    .iter()
+                    .zip(&inj_w[s * 4 * h..(s + 1) * 4 * h])
+                    .map(|(a, b)| a.to_f32() * b.to_f32())
+                    .sum();
+                exp_post[tok * 4 + s] = 2.0 * sigmoid((dot * 0.25).clamp(-60.0, 60.0));
             }
-            let inv_rms =
-                1.0 / (o_vec.iter().map(|v| v * v).sum::<f32>() / (HD as f32) + eps).sqrt();
-            for r in 0..HD {
-                let idx = tok * v_dim + vh * HD + r;
-                out[idx] = f16::from_f32(o_vec[r] * inv_rms * norm_w[r] * sigmoid(z[idx].to_f32()))
-                    .to_f32();
+            let down = ref_w4a16_linear(&normed, dq, ds, 1, lr, 4 * h, None);
+            let mut mid_pad = vec![f16::ZERO; ukp];
+            for i in 0..lr {
+                mid_pad[i] = f16::from_f32(silu(down[i] * 0.25));
+            }
+            let up = ref_w4a16_linear(&mid_pad, uq, us, 1, 4 * h, ukp, None);
+            for c in 0..h {
+                exp_mixed[tok * h + c] = f16::from_f32(
+                    (0..4)
+                        .map(|s| sigmoid(up[s * h + c]) * normed[s * h + c].to_f32())
+                        .sum::<f32>()
+                        * 0.25,
+                )
+                .to_f32();
             }
         }
+        assert_parity(
+            label,
+            &g.download_f16(self.d_out[2], m * h),
+            &exp_mixed,
+            tol,
+            cos,
+        );
+        assert!(max_abs_err_f32(&g.download::<f32>(self.d_out[3], m * 4), &exp_post) <= post_tol);
     }
-    (qkv_conv.into_iter().map(f16::to_f32).collect(), out)
 }
 
+pub(crate) struct GdnFixture {
+    pub(crate) nk: usize,
+    pub(crate) nv: usize,
+    pub(crate) v_dim: usize,
+    pub(crate) channels: usize,
+    pub(crate) state_elems: usize,
+    pub(crate) conv_state: Vec<f16>,
+    pub(crate) rec_state: Vec<f32>,
+    host_w: [Vec<f32>; 5],
+    pub(crate) io: [DevHandle; 6], // [qkv_in, qkv_conv, z, out, a, b]
+    pub(crate) st: [DevHandle; 7], // [conv_w, conv_b, conv_st, a_log, dt_bias, norm_w, rec_st]
+}
+
+impl GdnFixture {
+    pub(crate) const EPS: f32 = 1e-6;
+    pub(crate) const Q_SCALE: f32 = 0.088_388_35;
+
+    pub(crate) fn new(g: &mut GpuTestCtx, nk: usize, nv: usize, max_m: usize) -> Self {
+        let (v_dim, channels, state_elems) = (nv * 128, (2 * nk + nv) * 128, nv * 128 * 128);
+        let (cw, cb, al, dt, nw) = (
+            f32_vec(4 * channels, 3, 0.4, 0.0),
+            f32_vec(channels, 17, 0.2, 0.0),
+            f32_vec(nv, 0, 0.3, -0.5),
+            f32_vec(nv, 7, 0.5, 0.0),
+            f32_vec(128, 19, 0.2, 0.9),
+        );
+        let (conv_state, rec_state) = (
+            f16_vec(4 * channels, 31, 0.5),
+            f32_vec(state_elems, 43, 0.05, 0.0),
+        );
+        let io = [
+            max_m * channels * 2,
+            max_m * channels * 2,
+            max_m * v_dim * 2,
+            max_m * v_dim * 2,
+            max_m * nv * 2,
+            max_m * nv * 2,
+        ]
+        .map(|b| g.alloc(b));
+        let st = [
+            g.upload(&cw),
+            g.upload(&cb),
+            g.upload(&conv_state),
+            g.upload(&al),
+            g.upload(&dt),
+            g.upload(&nw),
+            g.upload(&rec_state),
+        ];
+        Self {
+            nk,
+            nv,
+            v_dim,
+            channels,
+            state_elems,
+            conv_state,
+            rec_state,
+            host_w: [cw, cb, al, dt, nw],
+            io,
+            st,
+        }
+    }
+
+    pub(crate) fn conv_args(&self, m: usize, ring_pos: i32, with_bias: bool) -> GdnConv1dArgs {
+        pod!(exact GdnConv1dArgs;
+            qkv_in = self.io[0].addr, conv_w = self.st[0].addr, conv_bias = with_bias.then_some(self.st[1].addr),
+            conv_state = self.st[2].addr, qkv_out = self.io[1].addr, m = m as i32, channels = self.channels as i32,
+            ring_pos_imm = ring_pos, ring_pos_dev = None)
+    }
+
+    pub(crate) fn rec_params(
+        &self,
+        row: usize,
+        m: i32,
+        rec_dst: u64,
+        gated: bool,
+    ) -> GdnRecurrentBatchedParams {
+        pod!(GdnRecurrentBatchedParams;
+            qkv_conv = self.io[1].addr + (row * self.channels * 2) as u64,
+            z = if gated { self.io[2].addr + (row * self.v_dim * 2) as u64 } else { 0 },
+            a = self.io[4].addr + (row * self.nv * 2) as u64, b = self.io[5].addr + (row * self.nv * 2) as u64,
+            a_log = self.st[3].addr, dt_bias = self.st[4].addr, norm_w = self.st[5].addr,
+            rec_src = self.st[6].addr, rec_dst = rec_dst, out = self.io[3].addr + (row * self.v_dim * 2) as u64,
+            m = m, num_v_heads = self.nv as i32, eps = Self::EPS, q_scale = Self::Q_SCALE)
+    }
+
+    pub(crate) fn run_step(
+        &self,
+        g: &mut GpuTestCtx,
+        row: usize,
+        m: i32,
+        dst: u64,
+        gate: AttnGateType,
+    ) {
+        let p = self.rec_params(row, m, dst, gate != AttnGateType::None);
+        GdnKernels::new(&g.catalog)
+            .gdn_recurrent_step(g.rt.compute().unwrap(), &p, self.nk as i32, gate, None, &[])
+            .unwrap();
+    }
+
+    pub(crate) fn ref_step(
+        &mut self,
+        qkv_in: &[f16],
+        z: &[f16],
+        a: &[f16],
+        b: &[f16],
+        m: usize,
+        ring_pos0: i32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        const HD: usize = 128;
+        let (q_dim, v_dim, channels) = (self.nk * HD, self.v_dim, self.channels);
+        let [cw, cb, al, dt, nw] = &self.host_w;
+        let mut qkv_conv = vec![f16::ZERO; m * channels];
+        for c in 0..channels {
+            let [mut s0, mut s1, mut s2] = [-3, -2, -1].map(|d| {
+                self.conv_state[(ring_pos0 + d).rem_euclid(4) as usize * channels + c].to_f32()
+            });
+            for tok in 0..m {
+                let x = qkv_in[tok * channels + c].to_f32();
+                self.conv_state[(ring_pos0 + tok as i32).rem_euclid(4) as usize * channels + c] =
+                    qkv_in[tok * channels + c];
+                qkv_conv[tok * channels + c] = f16::from_f32(silu(
+                    cw[c] * s0
+                        + cw[channels + c] * s1
+                        + cw[2 * channels + c] * s2
+                        + cw[3 * channels + c] * x
+                        + cb[c],
+                ));
+                (s0, s1, s2) = (s1, s2, x);
+            }
+        }
+        let mut out = vec![0.0f32; m * v_dim];
+        for tok in 0..m {
+            let row = &qkv_conv[tok * channels..];
+            for vh in 0..self.nv {
+                let kh = vh / (self.nv / self.nk);
+                let l2 = |sl: &[f16], sc: f32| -> Vec<f32> {
+                    let inv = sc
+                        / (sl.iter().map(|v| v.to_f32().powi(2)).sum::<f32>() + Self::EPS).sqrt();
+                    sl.iter().map(|v| v.to_f32() * inv).collect()
+                };
+                let (qv, kv, v_sl) = (
+                    l2(&row[kh * HD..(kh + 1) * HD], Self::Q_SCALE),
+                    l2(&row[q_dim + kh * HD..q_dim + (kh + 1) * HD], 1.0),
+                    &row[2 * q_dim + vh * HD..2 * q_dim + (vh + 1) * HD],
+                );
+                let av = a[tok * self.nv + vh].to_f32() + dt[vh];
+                let g = (-al[vh].exp() * if av > 20.0 { av } else { av.exp().ln_1p() }).exp();
+                let beta = sigmoid(b[tok * self.nv + vh].to_f32());
+                let mut o_vec = [0.0f32; HD];
+                for (r, o_r) in o_vec.iter_mut().enumerate() {
+                    let s_row =
+                        &mut self.rec_state[vh * HD * HD + r * HD..vh * HD * HD + (r + 1) * HD];
+                    let mut kv_mem = 0.0f32;
+                    for (sr, &kc) in s_row.iter_mut().zip(&kv) {
+                        *sr *= g;
+                        kv_mem += *sr * kc;
+                    }
+                    let delta = (v_sl[r].to_f32() - kv_mem) * beta;
+                    for ((sr, &kc), &qc) in s_row.iter_mut().zip(&kv).zip(&qv) {
+                        *sr += delta * kc;
+                        *o_r += *sr * qc;
+                    }
+                }
+                let inv_rms = 1.0
+                    / (o_vec.iter().map(|v| v * v).sum::<f32>() / (HD as f32) + Self::EPS).sqrt();
+                for r in 0..HD {
+                    let idx = tok * v_dim + vh * HD + r;
+                    out[idx] = f16::from_f32(o_vec[r] * inv_rms * nw[r] * sigmoid(z[idx].to_f32()))
+                        .to_f32();
+                }
+            }
+        }
+        (qkv_conv.into_iter().map(f16::to_f32).collect(), out)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CPU reference for Qwen3.8 QK-norm + pRoPE + GQA256"
+)]
 pub(crate) fn ref_qwen38_qknorm_prope_and_gqa_decode(
     qkv_seq: &[f16],
     attn_gate: &[f16],
@@ -496,10 +585,12 @@ pub(crate) fn ref_qwen38_qknorm_prope_and_gqa_decode(
         vec![vec![0i8; HD]; seq_len * n_kv],
         vec![vec![0i8; HD]; seq_len * n_kv],
     );
-    let (mut k_sc, mut v_sc) = (vec![0.0f32; seq_len * n_kv], vec![0.0f32; seq_len * n_kv]);
-    let mut q_last = vec![f16::ZERO; q_dim];
-
-    let rms_prope = |src: &[f16], norm: &[f32], cos: &[f32], sin: &[f32]| -> Vec<f32> {
+    let (mut k_sc, mut v_sc, mut q_last) = (
+        vec![0.0f32; seq_len * n_kv],
+        vec![0.0f32; seq_len * n_kv],
+        vec![f16::ZERO; q_dim],
+    );
+    let rms_prope = |src: &[f16], norm: &[f32], cos: &[f32], sin: &[f32]| {
         let mut v = rmsnorm_f16_to_f32(src, norm, eps);
         for d in 0..32 {
             (v[d], v[d + 32]) = (
@@ -528,8 +619,8 @@ pub(crate) fn ref_qwen38_qknorm_prope_and_gqa_decode(
             }
         }
         for kvh in 0..n_kv {
-            let slot = pos * n_kv + kvh;
-            (k_i8[slot], k_sc[slot]) = quant_i8_row(
+            let s = pos * n_kv + kvh;
+            (k_i8[s], k_sc[s]) = quant_i8_row(
                 &rms_prope(
                     &row[q_dim + kvh * HD..q_dim + (kvh + 1) * HD],
                     k_norm,
@@ -542,10 +633,9 @@ pub(crate) fn ref_qwen38_qknorm_prope_and_gqa_decode(
                 .iter()
                 .map(|x| x.to_f32())
                 .collect();
-            (v_i8[slot], v_sc[slot]) = quant_i8_row(&v, true);
+            (v_i8[s], v_sc[s]) = quant_i8_row(&v, true);
         }
     }
-
     let mut out = vec![0.0f32; q_dim];
     for h in 0..n_heads {
         let (kvh, qh) = (h / (n_heads / n_kv), &q_last[h * HD..(h + 1) * HD]);
@@ -562,9 +652,8 @@ pub(crate) fn ref_qwen38_qknorm_prope_and_gqa_decode(
             .collect();
         let attn_h = softmax_attn_f16(&scores, None, HD, |pos, p, acc| {
             let s = pos * n_kv + kvh;
-            let vs = p * v_sc[s];
             for (d, a) in acc.iter_mut().enumerate() {
-                *a += vs * f32::from(v_i8[s][d]);
+                *a += p * v_sc[s] * f32::from(v_i8[s][d]);
             }
         });
         for d in 0..HD {
@@ -599,24 +688,21 @@ impl Nvfp4MoeBank {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut cpu_g, mut cpu_u, mut cpu_d) = (Vec::new(), Vec::new(), Vec::new());
         for e in 0..num_experts {
-            let ((g_qw, g_sc), (u_qw, u_sc)) = (
+            let ((gq, gs), (uq, us), (dq, ds)) = (
                 make_nvfp4_matrix(inter, hidden, 100 + e * 7),
                 make_nvfp4_matrix(inter, hidden, 200 + e * 11),
+                make_nvfp4_matrix(hidden, inter, 300 + e * 13),
             );
-            let (igw, igs) =
-                interleave_nvfp4_gate_up(&g_qw, &g_sc, &u_qw, &u_sc, inter, hidden).unwrap();
-            let (d_qw, d_sc) = make_nvfp4_matrix(hidden, inter, 300 + e * 13);
-            cpu_g.push(
-                dequantize_unpack_nvfp4_g16(&g_qw, &g_sc, gu_gs[e * 2], inter, hidden).unwrap(),
-            );
+            let (igw, igs) = interleave_nvfp4_gate_up(&gq, &gs, &uq, &us, inter, hidden).unwrap();
+            cpu_g.push(dequantize_unpack_nvfp4_g16(&gq, &gs, gu_gs[e * 2], inter, hidden).unwrap());
             cpu_u.push(
-                dequantize_unpack_nvfp4_g16(&u_qw, &u_sc, gu_gs[e * 2 + 1], inter, hidden).unwrap(),
+                dequantize_unpack_nvfp4_g16(&uq, &us, gu_gs[e * 2 + 1], inter, hidden).unwrap(),
             );
-            cpu_d.push(dequantize_unpack_nvfp4_g16(&d_qw, &d_sc, dn_gs[e], hidden, inter).unwrap());
+            cpu_d.push(dequantize_unpack_nvfp4_g16(&dq, &ds, dn_gs[e], hidden, inter).unwrap());
             gu_qw.extend_from_slice(&igw);
             gu_sc.extend_from_slice(&igs);
-            dn_qw.extend_from_slice(&d_qw);
-            dn_sc.extend_from_slice(&d_sc);
+            dn_qw.extend_from_slice(&dq);
+            dn_sc.extend_from_slice(&ds);
         }
         Self {
             gu_qw,
@@ -637,8 +723,7 @@ impl Nvfp4MoeBank {
         x_row: &[f16],
         inter: usize,
         hidden: usize,
-        gate_cap: f32,
-        up_cap: f32,
+        caps: (f32, f32),
     ) -> (Vec<f32>, Vec<f32>) {
         let (g_w, u_w, d_w) = (&self.cpu_g[e], &self.cpu_u[e], &self.cpu_d[e]);
         let (mut mid_raw, mut mid_f16) = (vec![0.0f32; inter], vec![0.0f32; inter]);
@@ -650,14 +735,12 @@ impl Nvfp4MoeBank {
                     ua + xv * f64::from(u_w[r * hidden + c]),
                 )
             });
-            let g_raw = gv as f32;
-            let val = cpu_softcap(g_raw, gate_cap)
-                * sigmoid(g_raw.clamp(-60.0, 60.0))
-                * cpu_softcap(uv as f32, up_cap);
-            mid_raw[r] = val;
-            mid_f16[r] = f16::from_f32(val).to_f32();
+            let val = cpu_softcap(gv as f32, caps.0)
+                * sigmoid((gv as f32).clamp(-60.0, 60.0))
+                * cpu_softcap(uv as f32, caps.1);
+            (mid_raw[r], mid_f16[r]) = (val, f16::from_f32(val).to_f32());
         }
-        let down: Vec<f32> = (0..hidden)
+        let down = (0..hidden)
             .map(|r| {
                 (0..inter)
                     .map(|c| f64::from(mid_f16[c]) * f64::from(d_w[r * inter + c]))
