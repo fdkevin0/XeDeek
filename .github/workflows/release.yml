@@ -58,9 +58,11 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          RELEASE_COMMIT_RE='^(feat|fix|perf)(\([^)]+\))?!?:'
+          CALVER_TAG_RE='^v0\.[0-9]{8}\.[0-9]+$'
           if [ "$EVENT_NAME" = "push" ]; then
             SUBJECT="${HEAD_COMMIT_MESSAGE%%$'\n'*}"
-            if [[ "$SUBJECT" =~ ^(feat|fix|perf)(\([^)]+\))?!?: ]]; then
+            if [[ "$SUBJECT" =~ $RELEASE_COMMIT_RE ]]; then
               SHOULD_RUN="true"
               SHOULD_PUBLISH="true"
             else
@@ -82,7 +84,7 @@ jobs:
           fi
 
           if [ -n "$INPUT_TAG" ]; then
-            if ! [[ "$INPUT_TAG" =~ ^v0\.[0-9]{8}\.[0-9]+$ ]]; then
+            if ! [[ "$INPUT_TAG" =~ $CALVER_TAG_RE ]]; then
               echo "error: tag '$INPUT_TAG' must match v0.YYYYMMDD.N" >&2
               exit 1
             fi
@@ -231,6 +233,7 @@ jobs:
         run: |
           set -euo pipefail
           set +u
+          # shellcheck source=/dev/null
           source /opt/intel/oneapi/setvars.sh --force >/dev/null
           set -u
           ARCH_SNAKE="${KERNEL_ARCH//-/_}"
@@ -281,6 +284,7 @@ jobs:
         run: |
           set -euo pipefail
           set +u
+          # shellcheck source=/dev/null
           source /opt/intel/oneapi/setvars.sh --force >/dev/null
           set -u
           mkdir -p dist
@@ -375,7 +379,7 @@ jobs:
           cp staging/xedeek "$STAGE_DIR/xedeek"
           chmod 755 "$STAGE_DIR/xedeek"
           cp LICENSE-MIT LICENSE-APACHE README.md "$STAGE_DIR/"
-          cp -r examples "$STAGE_DIR/examples"
+          cp -R examples "$STAGE_DIR/examples"
           tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "$PKG_NAME"
           rm -rf "$STAGE_DIR"
           (cd dist && sha256sum "${PKG_NAME}.tar.gz" > SHA256SUMS.txt)
