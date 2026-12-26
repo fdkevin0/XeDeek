@@ -5,12 +5,12 @@ use crate::flash_next::runtime_ops::{
     ensure_kv_backing_for_range_slot, readout_batch_lm, run_final_hc_norm, stage_token_embeddings,
 };
 use crate::lm_head::BatchLmOut;
-use crate::moe::GPU_VERIFY_TOPK;
+use crate::moe::{MoePass, GPU_VERIFY_TOPK};
 use crate::ple::runtime::PleTarget;
 use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
 
-use super::moe::{run_flash_moe_step, FlashMoeRoutes};
+use super::moe::run_flash_moe_step;
 use super::{run_layers_m1_slot, run_live_flash_layers, DecodeSlotInput, FlashExecMode};
 
 /// Executes a batched (`M = B, k = 0`) decode step across `1..=max_batch_size` heterogeneous slots,
@@ -67,30 +67,13 @@ pub fn forward_batch_decode_slots(
             false,
         )?;
     } else {
-        let mut promo = false;
         run_live_flash_layers(
             model,
             PleTarget::Batch(slots),
             false,
             FlashExecMode::BatchSlots { slots },
-            move |model: &mut LoadedModel, layer, n| {
-                let eplb = model.enable_eplb;
-                model.with_batch_scratch(|model, scratch| {
-                    let mut eplb_flag = false;
-                    let routes = FlashMoeRoutes::Decode {
-                        promo_pending: eplb.then_some(&mut eplb_flag),
-                    };
-                    let out = run_flash_moe_step(
-                        model,
-                        layer,
-                        n,
-                        Some(scratch),
-                        Some(&mut promo),
-                        routes,
-                    );
-                    promo |= eplb_flag;
-                    out
-                })
+            |model: &mut LoadedModel, layer, n| {
+                run_flash_moe_step(model, layer, n, true, MoePass::Decode)
             },
         )?;
     }
@@ -114,21 +97,4 @@ pub fn forward_batch_decode_slots(
             BatchLmOut::TopK64(out_topk_vals, out_topk_ids),
         )
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::flash_next::model_types::MoeLayerMode;
-
-    #[test]
-    fn moe_layer_mode_requires_positive_experts_and_full_capacity() {
-        assert_eq!(MoeLayerMode::for_layer(0, 0), MoeLayerMode::HybridOffload);
-        assert_eq!(MoeLayerMode::for_layer(0, 256), MoeLayerMode::HybridOffload);
-        assert_eq!(
-            MoeLayerMode::for_layer(255, 256),
-            MoeLayerMode::HybridOffload
-        );
-        assert_eq!(MoeLayerMode::for_layer(256, 256), MoeLayerMode::ResidentGpu);
-        assert_eq!(MoeLayerMode::for_layer(300, 256), MoeLayerMode::ResidentGpu);
-    }
 }

@@ -4,7 +4,6 @@ use std::path::Path;
 
 use xedeek_l0::{DeviceArena, L0Runtime};
 
-use crate::flash_next::loader::experts::apply_prompt_hot_fill;
 use crate::flash_next::model_types::LoadedModel;
 use crate::flash_next::runtime_ops::{reset_slot_state, reset_states, sync_kv_page_table_slot};
 use crate::kv::paged::QsaLayerKvBuffers;
@@ -60,13 +59,12 @@ impl PrefixCacheHost for FlashPrefixHost<'_> {
             }),
         );
         let moe_pruning = format_moe_pruning_fingerprint(m.moe_top_p, m.moe_min_k);
-        let arith = prefill_arith_tag(m.prefill_plan, m.has_indirect_experts());
+        let arith = prefill_arith_tag(m.prefill_plan, m.moe.has_indirect_experts());
+        let (gu_quant, dn_quant) = m.moe.quants();
         // CPU and GPU reductions affect both recurrent state and the next token.
         // Bump this tag only for incompatible arithmetic changes.
         format!(
-            "xedeek-hf-fp32|dir={dir_fp}|gu={:?}|dn={:?}|kv={:?}|ple={ple_tag}|prec={prec_hash:016x}{moe_pruning}|ctx={}|vcap={}|l={}|h={}|layers=0..{}|arith={arith}",
-            m.gu_quant,
-            m.dn_quant,
+            "xedeek-hf-fp32|dir={dir_fp}|gu={gu_quant:?}|dn={dn_quant:?}|kv={:?}|ple={ple_tag}|prec={prec_hash:016x}{moe_pruning}|ctx={}|vcap={}|l={}|h={}|layers=0..{}|arith={arith}",
             m.kv_quant,
             m.max_ctx,
             m.qsa_vram_cap_tokens,
@@ -99,7 +97,7 @@ impl PrefixCacheHost for FlashPrefixHost<'_> {
     }
 
     fn on_l1_hit(&mut self, cached_tokens: usize) {
-        self.0.residency.reset_prefill_window(cached_tokens as u32);
+        self.0.moe.reset_prefill_window(cached_tokens as u32);
     }
 
     fn reset_for_miss(&mut self, slot: usize, allow_l1: bool) -> Result<(), EngineError> {
@@ -155,9 +153,7 @@ impl PrefixCacheHost for FlashPrefixHost<'_> {
     }
 
     fn extract_hot_sketch(&self, top_k: usize) -> Vec<u16> {
-        let mut sketch = Vec::new();
-        self.0.residency.extract_hot_sketch(&mut sketch, top_k);
-        sketch
+        self.0.moe.extract_hot_sketch(top_k)
     }
 
     fn prepare_restore_kv_backing(
@@ -251,12 +247,12 @@ impl PrefixCacheHost for FlashPrefixHost<'_> {
             m.kv_alloc
                 .ensure_tokens(num_tokens.min(m.qsa_vram_cap_tokens))?;
         }
-        m.residency.reset_prefill_window(num_tokens as u32);
-        if m.enable_eplb
+        m.moe.reset_prefill_window(num_tokens as u32);
+        if m.moe.enable_eplb()
             && !hot_sketch.is_empty()
-            && m.residency.seed_hot_sketch(hot_sketch, SKETCH_TOP_K) > 0
+            && m.moe.seed_hot_sketch(hot_sketch, SKETCH_TOP_K) > 0
         {
-            apply_prompt_hot_fill(m, true, num_tokens)?;
+            m.apply_prompt_hot_fill(true, num_tokens)?;
         }
         m.step_tracker
             .record(StepEvent::KvRestore(state_bytes_len as u64));

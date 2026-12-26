@@ -1,6 +1,16 @@
 //! Hybrid VRAM <-> DDR5 MoE expert residency tracking and layer water-filling.
 
+use xedeek_core::ModelConfig;
+
 use crate::policy::PolicyError;
+
+/// Cold-start calibrated 48-layer marginal-gain slot weights for Qwen3.8-Flash-Next 180B.
+pub const QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS: [f32; 48] = [
+    1.4513, 1.2655, 1.2212, 0.7611, 0.7699, 1.0088, 1.2301, 1.1593, 0.9735, 0.7965, 1.1681, 0.9558,
+    1.0708, 1.1681, 1.0177, 0.6460, 0.8230, 1.0000, 1.2301, 0.9912, 0.9292, 1.0973, 1.2389, 0.7788,
+    1.0177, 0.9027, 1.2124, 1.0354, 1.1504, 1.0088, 1.1150, 0.6903, 0.7876, 1.0265, 1.2566, 0.9204,
+    0.9735, 1.0354, 1.1150, 0.7522, 0.8230, 0.9027, 0.9646, 0.8142, 0.8938, 0.9204, 0.9823, 0.9469,
+];
 
 /// Maximum supported routed experts per MoE layer.
 pub const MAX_EXPERTS: usize = 512;
@@ -1318,6 +1328,46 @@ pub fn compute_nonuniform_layer_caps(
         reconcile_waterfill_remainder(target, min_cap, max_cap, &frac, &mut caps, cur_sum);
     }
     Ok(caps)
+}
+
+/// Plans per-layer hot expert capacities using empirical counts or the 48-layer R60 prior.
+pub fn plan_nonuniform_hot_caps(
+    cfg: &ModelConfig,
+    hot_cap: usize,
+    nonuniform_slots: bool,
+    persisted_hot_counts: Option<&[u64]>,
+) -> Result<Vec<u32>, PolicyError> {
+    let (nl, total_e) = (cfg.num_hidden_layers as usize, cfg.num_experts as usize);
+    let clamped = hot_cap.min(total_e);
+    let uniform = vec![clamped as u32; nl];
+    if !nonuniform_slots || clamped == 0 || clamped >= total_e || nl == 0 {
+        return Ok(uniform);
+    }
+    let min_cap = if clamped >= 64 {
+        64
+    } else {
+        (clamped / 2).max(1) as u32
+    };
+    let raw_max = if clamped >= 64 {
+        ((clamped * 3 / 2) as u32).max(192)
+    } else {
+        (clamped * 2) as u32
+    };
+    let max_cap = raw_max.min(cfg.num_experts);
+    let total_slots = (nl as u64) * (clamped as u64);
+
+    if let Some(c) = persisted_hot_counts.filter(|c| c.len() == nl * total_e && min_cap <= max_cap)
+    {
+        let emp = compute_greedy_waterfill_caps(c, nl, total_e, total_slots, min_cap, max_cap, 64);
+        if !emp.is_empty() {
+            return Ok(emp);
+        }
+    }
+    if nl == 48 && total_e >= 192 && (64..=total_e).contains(&clamped) {
+        let w = &QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS;
+        return compute_nonuniform_layer_caps(w, total_slots, min_cap, max_cap);
+    }
+    Ok(uniform)
 }
 
 #[cfg(test)]

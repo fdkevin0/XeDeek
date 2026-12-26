@@ -5,8 +5,6 @@ mod batch;
 pub(crate) mod moe;
 
 pub use batch::forward_batch_decode_slots;
-#[cfg(test)]
-pub(crate) use moe::supports_fused_verify_mb;
 
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
@@ -14,10 +12,7 @@ use xedeek_l0::{
 };
 
 use crate::causal_target::{DenseNvfp4SeqBuf, ExpertQuant};
-use crate::flash_next::kernels::{
-    dispatch_gqa_256, dispatch_qknorm_prope_kvwrite, dispatch_qsa_indexer,
-    dispatch_qsa_qkv_gate_idx,
-};
+use crate::flash_next::kernels::{dispatch_qsa_indexer, dispatch_qsa_qkv_gate_idx};
 use crate::flash_next::model_config_types::{DevSlice, LinearWeight, MAX_FLASH_NEXT_BATCH_SIZE};
 use crate::flash_next::model_types::{
     LayerDeviceWeights, LoadedModel, QsaLayerDeviceWeights, TokenMixerDeviceWeights,
@@ -30,6 +25,7 @@ use crate::flash_next::runtime_ops::{
 use crate::gdn::{
     dispatch_gdn_core, GdnDispatchEnv, GdnLayerWeights, GdnRecurrentMode, GdnStepArgs,
 };
+use crate::kv::paged::{dispatch_gqa_256, dispatch_qknorm_prope_kvwrite};
 use crate::kv::tiered::host_sparse::sparse_budget;
 use crate::kv::tiered::sparse_qsa::{
     mirror_vram_kv_pages_to_host as tiered_mirror_vram_kv,
@@ -38,6 +34,7 @@ use crate::kv::tiered::sparse_qsa::{
 };
 use crate::kv::tiered::sparse_qsa_nvme::{SparseAttnRow, TieredKvEnv};
 use crate::linear_dispatch::WeightQuant;
+use crate::moe::MoePass;
 pub use crate::ple::runtime::DecodeSlotInput;
 use crate::ple::runtime::{PleStage, PleTarget};
 use crate::telemetry::op_profiler::{
@@ -46,7 +43,7 @@ use crate::telemetry::op_profiler::{
 use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
 
-use self::moe::{run_flash_moe_step, FlashMoeRoutes};
+use self::moe::run_flash_moe_step;
 
 macro_rules! tiered_kv_env {
     ($m:expr, $d_pt:expr, $hsk:expr) => {{
@@ -86,7 +83,7 @@ pub(crate) fn sparse_budget_for(model: &LoadedModel) -> usize {
 }
 
 #[inline]
-pub(crate) fn qsa_row_strides(c: &ModelConfig) -> [usize; 3] {
+fn qsa_row_strides(c: &ModelConfig) -> [usize; 3] {
     [
         c.q_dim() as usize * 2,
         c.qkv_dim() as usize * 2,
@@ -96,7 +93,7 @@ pub(crate) fn qsa_row_strides(c: &ModelConfig) -> [usize; 3] {
 
 /// Computes `(qkv, q_rot, gate, attn_out, idx_qk)` device addresses for row `row_idx`.
 #[inline]
-pub(crate) fn qsa_row_addrs(
+fn qsa_row_addrs(
     [q_b, qkv_b, idx_b]: [usize; 3],
     ws: &WorkspaceSlices,
     has_gate: bool,
@@ -180,8 +177,9 @@ fn run_sparse_qsa(
         Ok(())
     };
     if let Some((has_idx, use_vram_prefix)) = host_mode {
+        let mut env = tiered_kv_env!(m, slot);
         run_host_sparse_qsa(
-            &mut tiered_kv_env!(m, slot),
+            &mut env,
             qsa.qsa_idx,
             row,
             has_idx,
@@ -189,7 +187,8 @@ fn run_sparse_qsa(
             kv_write,
         )
     } else {
-        let vram = m.kv_layers[qsa.qsa_idx].paged_bufs(m.slots[slot].d_kv_page_table.device_addr());
+        let pt = m.slots[slot].d_kv_page_table.device_addr();
+        let vram = m.kv_layers[qsa.qsa_idx].paged_bufs(pt);
         let sc = (
             ws.qsa_indices.addr(),
             ws.qsa_count.addr(),
@@ -207,7 +206,7 @@ fn run_sparse_qsa(
     }
 }
 
-pub(crate) fn run_sparse_qsa_row_slot(
+fn run_sparse_qsa_row_slot(
     m: &mut LoadedModel,
     slot: usize,
     qsa: &QsaLayerDeviceWeights,
@@ -233,7 +232,7 @@ pub(crate) fn run_sparse_qsa_row_slot(
     )
 }
 
-pub(crate) fn run_host_sparse_qsa_rows(
+fn run_host_sparse_qsa_rows(
     m: &mut LoadedModel,
     qsa: &QsaLayerDeviceWeights,
     idx_qk_src: u64,
@@ -241,12 +240,12 @@ pub(crate) fn run_host_sparse_qsa_rows(
     rows_m: usize,
     vram_m: usize,
 ) -> Result<(), EngineError> {
-    if rows_m <= vram_m {
-        return Ok(());
+    if rows_m > vram_m {
+        let (row, qkv_idx, has_idx) =
+            projected_sparse_row(m, qsa, idx_qk_src, pos_start, vram_m..rows_m);
+        run_sparse_qsa(m, 0, qsa, (row, qkv_idx), Some((has_idx, true)))?;
     }
-    let (row, qkv_idx, has_idx) =
-        projected_sparse_row(m, qsa, idx_qk_src, pos_start, vram_m..rows_m);
-    run_sparse_qsa(m, 0, qsa, (row, qkv_idx), Some((has_idx, true)))
+    Ok(())
 }
 
 pub(crate) fn restore_vram_kv_prefix_from_host(
@@ -260,7 +259,7 @@ pub(crate) fn restore_vram_kv_prefix_from_host(
     tiered_restore_vram_kv(&mut tiered_kv_env!(m, 0), max_pages, valid_end)
 }
 
-pub(crate) fn stage_host_sparse_kv_layer_slot(
+fn stage_host_sparse_kv_layer_slot(
     m: &mut LoadedModel,
     slot: usize,
     qi: usize,
@@ -292,14 +291,8 @@ pub(crate) fn stage_host_sparse_kv_layer_slot(
     } else {
         SlotPageTable::HostSlice(m.kv_alloc.page_table())
     };
-    stage_host_sparse_kv_layer(
-        &mut tiered_kv_env!(m, d_pt, hsk),
-        qi,
-        pos_start,
-        rows_m,
-        use_idx,
-        pt,
-    )
+    let mut env = tiered_kv_env!(m, d_pt, hsk);
+    stage_host_sparse_kv_layer(&mut env, qi, pos_start, rows_m, use_idx, pt)
 }
 
 /// Output readout mode for [`forward_single_token`] (`M=1` decode).
@@ -406,15 +399,30 @@ impl FlashDispatchCtx<'_> {
         m: usize,
     ) -> Result<(), EngineError> {
         let base = (self.catalog, self.cfg, self.weight_arena, &self.ws);
-        dispatch_hc_input_norm(
-            base,
+        let slices = (hc.hc_pre, Some(hc.hc_res), hc.norm, self.ws.x_hc);
+        dispatch_hc_input_norm(base, sink, self.ws_arena, &hc.dhc, slices, m, true)
+    }
+
+    fn qsa_qkv<S: ComputeSink + ?Sized>(
+        &mut self,
+        sink: &mut S,
+        qsa: &QsaLayerDeviceWeights,
+        replay_idx: Option<DevBufMut<'_, u16>>,
+        m: i32,
+        use_planar: bool,
+    ) -> Result<(bool, bool), EngineError> {
+        Ok(dispatch_qsa_qkv_gate_idx(
+            self.catalog,
             sink,
+            self.cfg,
+            self.weight_arena,
             self.ws_arena,
-            &hc.dhc,
-            (hc.hc_pre, Some(hc.hc_res), hc.norm, self.ws.x_hc),
+            &self.ws,
+            qsa,
+            replay_idx,
             m,
-            true,
-        )
+            use_planar,
+        )?)
     }
 }
 
@@ -424,10 +432,11 @@ pub(crate) fn with_model_ctx<R>(
     model: &mut LoadedModel,
     f: impl FnOnce(&mut FlashDispatchCtx<'_>, &mut ImmediateList) -> Result<R, EngineError>,
 ) -> Result<R, EngineError> {
-    let (rope_addrs, sparse_budget, d_slot_table) = (
+    let (rope_addrs, sparse_budget, d_slot_table, (gu_quant, dn_quant)) = (
         model.rope_addrs(),
         sparse_budget_for(model),
-        model.d_slot_table.device_addr(),
+        model.moe.d_slot_table_addr(),
+        model.moe.quants(),
     );
     let mut ctx = FlashDispatchCtx {
         catalog: &model.catalog,
@@ -437,8 +446,8 @@ pub(crate) fn with_model_ctx<R>(
         ws: model.ws,
         nvfp4_seq: model.nvfp4_seq.as_ref(),
         rope_addrs,
-        gu_quant: model.gu_quant,
-        dn_quant: model.dn_quant,
+        gu_quant,
+        dn_quant,
         d_slot_table,
         max_ctx: model.max_ctx,
         sparse_budget,
@@ -750,7 +759,7 @@ pub(crate) fn dispatch_inject_hc_block<S: ComputeSink + ?Sized>(
 }
 
 /// Launches fused `w4a16_linear_hc_inject` directly into `ws.x_hc` or standard `linear_f16` into `ws.attn_proj`.
-pub(crate) fn dispatch_linear_or_hc_inject<S: ComputeSink + ?Sized>(
+fn dispatch_linear_or_hc_inject<S: ComputeSink + ?Sized>(
     ctx: &mut FlashDispatchCtx<'_>,
     sink: &mut S,
     x: DevSlice,
@@ -865,6 +874,7 @@ pub(crate) fn dispatch_dense_qsa_attn<S: ComputeSink + ?Sized>(
             ctx.ws.gqa_split_scratch.addr(),
         ),
         (m, pos_start),
+        ctx.cfg.attn_gate_type,
         use_split_gqa,
     )?)
 }
@@ -932,29 +942,16 @@ fn dispatch_qsa_layer_default<B: FlashLayerBackend + ?Sized>(
     mode: FlashExecMode<'_>,
     fuse_hc: (bool, u64, i32),
 ) -> Result<(), EngineError> {
-    let (m, use_planar) = (
-        mode.m() as i32,
-        matches!(
-            mode,
-            FlashExecMode::Contiguous {
-                use_planar_qkv: true,
-                ..
-            }
-        ),
+    let m = mode.m() as i32;
+    let planar = matches!(
+        mode,
+        FlashExecMode::Contiguous {
+            use_planar_qkv: true,
+            ..
+        }
     );
     let (has_gate, has_idx, ws, st) = backend.with_ctx(|ctx, sink| {
-        let (hg, hi) = dispatch_qsa_qkv_gate_idx(
-            ctx.catalog,
-            sink,
-            ctx.cfg,
-            ctx.weight_arena,
-            ctx.ws_arena,
-            &ctx.ws,
-            qsa,
-            None,
-            m,
-            use_planar,
-        )?;
+        let (hg, hi) = ctx.qsa_qkv(sink, qsa, None, m, planar)?;
         Ok((hg, hi, ctx.ws, qsa_row_strides(ctx.cfg)))
     })?;
     let mut run_row = |slot, pos, rows, split, bi| -> Result<(), EngineError> {
@@ -1024,14 +1021,8 @@ pub(crate) fn dispatch_flash_layer_pre_moe<B: FlashLayerBackend>(
     }
     backend.with_ctx(|ctx, sink| {
         if !fuse_hc.0 {
-            dispatch_inject_hc_block(
-                ctx,
-                sink,
-                dl.attn_hc.dhc.active,
-                ctx.ws.attn_proj,
-                dl.attn_hc.hc_post,
-                m,
-            )?;
+            let (dhc, ap, hp) = (dl.attn_hc.dhc.active, ctx.ws.attn_proj, dl.attn_hc.hc_post);
+            dispatch_inject_hc_block(ctx, sink, dhc, ap, hp, m)?;
         }
         ctx.hc_input_norm(sink, &dl.mlp_hc, m)
     })
@@ -1068,18 +1059,7 @@ pub(crate) fn run_target_qsa(
         .as_ref()
         .map_or(model.ws.qsa_idx_qk_f16.addr(), DevBufMut::device_addr);
     let (has_gate, has_idx) = with_model_ctx(model, |ctx, list| {
-        Ok(dispatch_qsa_qkv_gate_idx(
-            ctx.catalog,
-            list,
-            ctx.cfg,
-            ctx.weight_arena,
-            ctx.ws_arena,
-            &ctx.ws,
-            qsa,
-            replay_idx_qk,
-            m_i32,
-            false,
-        )?)
+        ctx.qsa_qkv(list, qsa, replay_idx_qk, m_i32, false)
     })?;
     let host_mig = model.slots[0]
         .host_sparse_kv
@@ -1096,10 +1076,8 @@ pub(crate) fn run_target_qsa(
         vram_m
     };
     if dense_m > 0 {
-        let (kv, ws) = (
-            model.kv_layers[qi].paged_bufs(model.slots[0].d_kv_page_table.device_addr()),
-            model.ws,
-        );
+        let kv = model.kv_layers[qi].paged_bufs(model.slots[0].d_kv_page_table.device_addr());
+        let ws = model.ws;
         let addrs = (
             ws.qkv.addr(),
             ws.q_rot.addr(),
@@ -1108,17 +1086,8 @@ pub(crate) fn run_target_qsa(
             idx_qk_dst,
         );
         with_model_ctx(model, |ctx, list| {
-            dispatch_dense_qsa_attn(
-                ctx,
-                list,
-                qsa,
-                addrs,
-                k_idx_cache,
-                kv,
-                (dense_m as i32, pos_start as i32),
-                has_idx,
-                true,
-            )
+            let mp = (dense_m as i32, pos_start as i32);
+            dispatch_dense_qsa_attn(ctx, list, qsa, addrs, k_idx_cache, kv, mp, has_idx, true)
         })?;
     }
     if dense_m < vram_m {
@@ -1135,6 +1104,83 @@ pub(crate) fn run_target_qsa(
     let attn_out = model.ws.attn_out;
     with_model_ctx(model, |ctx, list| {
         dispatch_linear_or_hc_inject(ctx, list, attn_out, &qsa.o_proj, m_i32, fuse_hc)
+    })
+}
+
+/// Runs host-sparse QSA prefill for `slot` across `[pos_start..pos_start + m)`.
+pub(crate) fn run_prefill_qsa_host_sparse(
+    model: &mut LoadedModel,
+    slot: usize,
+    qsa: &QsaLayerDeviceWeights,
+    (pos_start, m): (usize, usize),
+) -> Result<(), EngineError> {
+    let (ws, m_i, pos_i, qi) = (model.ws, m as i32, pos_start as i32, qsa.qsa_idx);
+    let k_idx = model.slots[slot].qsa_k_idx[qi];
+    let (has_g, has_ix) =
+        with_model_ctx(model, |ctx, list| ctx.qsa_qkv(list, qsa, None, m_i, true))?;
+    if m > crate::causal_target::MAX_VERIFY_M {
+        let (rope, bud) = (model.rope_addrs(), sparse_budget_for(model) as i32);
+        let host_kv = model.slots[slot]
+            .host_sparse_kv
+            .as_ref()
+            .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?
+            .kv_bufs(Some(qi), false)?;
+        let list = model.runtime.compute()?;
+        dispatch_qknorm_prope_kvwrite(
+            &model.catalog,
+            list,
+            &model.weight_arena,
+            &model.config,
+            (qsa.q_norm, qsa.k_norm),
+            rope,
+            (ws.qkv.addr(), ws.q_rot.addr()),
+            host_kv,
+            None,
+            (m_i, pos_i),
+        )?;
+        if has_ix {
+            dispatch_qsa_indexer(
+                &model.catalog,
+                list,
+                &model.config,
+                &ws,
+                qsa,
+                (ws.qsa_idx_qk_f16.addr(), k_idx),
+                (m_i, pos_i, bud, 0),
+                false,
+            )?;
+        }
+        let n_base = stage_host_sparse_kv_layer_slot(model, slot, qi, pos_start, m, has_ix)? as i32;
+        let vram_kv =
+            model.kv_layers[qi].paged_bufs(model.slots[slot].d_kv_page_table.device_addr());
+        let io = (
+            ws.q_rot.addr(),
+            has_g.then_some(ws.attn_gate.addr()),
+            ws.attn_out.addr(),
+            ws.gqa_split_scratch.addr(),
+        );
+        let list = model.runtime.compute()?;
+        dispatch_gqa_256(
+            &model.catalog,
+            list,
+            &model.config,
+            vram_kv,
+            io,
+            (m_i, n_base),
+            model.config.attn_gate_type,
+            false,
+        )?;
+    } else if slot == 0 && model.kv_pool.is_none() {
+        run_host_sparse_qsa_rows(model, qsa, ws.qsa_idx_qk_f16.addr(), pos_start, m, 0)?;
+    } else {
+        let st = qsa_row_strides(&model.config);
+        for ti in 0..m {
+            let addrs = qsa_row_addrs(st, &ws, has_g, None, ti);
+            run_sparse_qsa_row_slot(model, slot, qsa, addrs, k_idx, pos_start + ti, true)?;
+        }
+    }
+    with_model_ctx(model, |ctx, list| {
+        dispatch_linear_or_hc_inject(ctx, list, ws.attn_out, &qsa.o_proj, m_i, (false, 0, 0))
     })
 }
 
@@ -1202,7 +1248,7 @@ pub(super) fn run_layers_m1_slot(
     allow_eplb: bool,
     is_prefill: bool,
 ) -> Result<(), EngineError> {
-    let (tok, mut promo_ev_pending) = ([clamped_tok], false);
+    let tok = [clamped_tok];
     run_live_flash_layers(
         model,
         PleTarget::Slot(slot, &tok, pos),
@@ -1218,15 +1264,14 @@ pub(super) fn run_layers_m1_slot(
             use_split_gqa: true,
         },
         move |model: &mut LoadedModel, layer, _| {
-            let eplb = allow_eplb && model.enable_eplb;
-            let routes = if is_prefill {
-                FlashMoeRoutes::Prefill
+            let pass = if is_prefill {
+                MoePass::Prefill
+            } else if allow_eplb {
+                MoePass::Decode
             } else {
-                FlashMoeRoutes::Decode {
-                    promo_pending: eplb.then_some(&mut promo_ev_pending),
-                }
+                MoePass::DecodeNoEplb
             };
-            run_flash_moe_step(model, layer, 1, None, None, routes)
+            run_flash_moe_step(model, layer, 1, false, pass)
         },
     )
 }

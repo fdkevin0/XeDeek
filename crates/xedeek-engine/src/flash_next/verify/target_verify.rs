@@ -384,15 +384,15 @@ mod tests {
         let (tok, _) = prefill_tokens(&mut model, &prompt, 0, true, false)?;
         let pos = prompt.len();
         let history = model.slots[0].tok_hist;
-        let routed = model.residency.stats(0)?.total_routed;
+        let routed = model.moe.residency().stats(0)?.total_routed;
         let top_k = u64::from(model.config.num_experts_per_tok);
         let mut vals = [0.0; GPU_VERIFY_TOPK];
         let mut ids = [0; GPU_VERIFY_TOPK];
 
         verify_batch_topk64(&mut model, &mut ws, &[tok], pos, &mut vals, &mut ids)?;
-        assert_eq!(model.residency.stats(0)?.total_routed, routed);
+        assert_eq!(model.moe.residency().stats(0)?.total_routed, routed);
         commit_verify(&mut model, &mut ws, 0)?;
-        assert_eq!(model.residency.stats(0)?.total_routed, routed);
+        assert_eq!(model.moe.residency().stats(0)?.total_routed, routed);
         assert_eq!(model.slots[0].tok_hist, history);
         assert_eq!(model.kv_alloc.allocated_tokens(), pos);
 
@@ -406,9 +406,9 @@ mod tests {
         assert_eq!(vals[0].to_bits(), logits.unwrap()[next as usize].to_bits());
 
         verify_batch_argmax(&mut model, &mut ws, &[next], pos + 1, &mut ids)?;
-        assert_eq!(model.residency.stats(0)?.decode_routed, top_k);
+        assert_eq!(model.moe.residency().stats(0)?.decode_routed, top_k);
         commit_verify(&mut model, &mut ws, 1)?;
-        assert_eq!(model.residency.stats(0)?.decode_routed, 2 * top_k);
+        assert_eq!(model.moe.residency().stats(0)?.decode_routed, 2 * top_k);
 
         verify_batch_argmax(&mut model, &mut ws, &[ids[0], 42], pos + 2, &mut [0; 2])?;
         let swapped = model.gdn_rec_swapped;
@@ -416,7 +416,7 @@ mod tests {
         assert_eq!(model.gdn_rec_swapped, swapped);
         commit_verify(&mut model, &mut ws, 2)?;
         assert_ne!(model.gdn_rec_swapped, swapped);
-        assert_eq!(model.residency.stats(0)?.decode_routed, 4 * top_k);
+        assert_eq!(model.moe.residency().stats(0)?.decode_routed, 4 * top_k);
         Ok(())
     }
 
@@ -468,13 +468,13 @@ mod tests {
         let (mut vals, mut ids) = ([0.0; 8 * GPU_VERIFY_TOPK], [0; 8 * GPU_VERIFY_TOPK]);
 
         prefill_tokens(&mut model, &prompt, 0, false, false)?;
-        let routed = model.residency.stats(0)?.total_routed;
+        let routed = model.moe.residency().stats(0)?.total_routed;
         verify_batch_topk64(&mut model, &mut ws, &toks, pos, &mut vals, &mut ids)?;
         commit_verify(&mut model, &mut ws, 5)?;
         assert_eq!(model.kv_alloc.allocated_tokens(), pos + 5);
         assert_eq!(model.slots[0].tok_hist, [102, 511]);
         assert_eq!(
-            model.residency.stats(0)?.total_routed - routed,
+            model.moe.residency().stats(0)?.total_routed - routed,
             5 * u64::from(model.config.num_experts_per_tok)
         );
         let (_, wide) = forward_single_token(

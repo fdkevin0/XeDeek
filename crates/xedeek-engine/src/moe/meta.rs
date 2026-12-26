@@ -3,15 +3,17 @@
 
 use xedeek_l0::{ComputeSink, KernelCatalog, MoeBuildPrefillHotMetaParams, MoeKernels};
 
-use crate::policy::ExpertResidencyTracker;
+use crate::causal_target::MAX_VERIFY_M;
+use crate::policy::eplb::EplbRounds;
+use crate::policy::{ExpertResidencyTracker, PolicyError, SwapDecision};
 use crate::EngineError;
 
 use super::packs::{
-    moe_meta_addrs, MoeMetaAddrs, MoeMetaMut, PrefillMoeScratch, DEV_HOT_META_GROUP_CNT_OFF,
-    DEV_HOT_META_GROUP_PAIRS_OFF, DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF,
-    DEV_HOT_META_GROUP_WTS_OFF, DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF,
-    MAX_ROUTED_EXPERTS_CAP, PREFILL_CHUNK_M, PREFILL_META_GROUP_STRIDE, PREFILL_META_MAX_GROUPS,
-    SIZEOF_PREFILL_MOE_META,
+    moe_meta_addrs, MoeMetaAddrs, MoeMetaMut, PrefillMoeScratch, VerifyRouteEntry,
+    DEV_HOT_META_GROUP_CNT_OFF, DEV_HOT_META_GROUP_PAIRS_OFF, DEV_HOT_META_GROUP_SLOTS_OFF,
+    DEV_HOT_META_GROUP_TOKS_OFF, DEV_HOT_META_GROUP_WTS_OFF, DEV_HOT_META_TOK_CNT_OFF,
+    DEV_HOT_META_TOK_PAIRS_OFF, MAX_ROUTED_EXPERTS_CAP, PREFILL_CHUNK_M, PREFILL_META_GROUP_STRIDE,
+    PREFILL_META_MAX_GROUPS, SIZEOF_PREFILL_MOE_META,
 };
 
 /// Target buffer layout for [`build_prefill_hot_meta_dev`].
@@ -38,13 +40,12 @@ impl MoeMetaTarget {
     }
 
     const fn resolve(self) -> MoeMetaAddrs {
-        match self {
-            Self::Flat {
-                base,
-                max_groups,
-                max_m,
-            } => moe_meta_addrs(base, max_groups, max_m),
-        }
+        let Self::Flat {
+            base,
+            max_groups,
+            max_m,
+        } = self;
+        moe_meta_addrs(base, max_groups, max_m)
     }
 }
 
@@ -212,48 +213,6 @@ pub(crate) fn try_build_resident_prefill_meta_dev<S: ComputeSink + ?Sized>(
     )?))
 }
 
-/// Routes `cm` prefill tokens starting at `tok_base`, recording cold CSR pairs into `sc` and
-/// forwarding hot-slot hits to `on_hot`.
-pub(crate) fn route_prefill_tokens<F>(
-    residency: &mut ExpertResidencyTracker,
-    sc: &mut PrefillMoeScratch,
-    slot_row: &[i16],
-    (layer, num_e, top_k, tok_base, cm): (usize, usize, usize, usize, usize),
-    (can_hot, record_residency): (bool, bool),
-    (ids, wts, keff): (&[i32], &[f32], Option<&[i32]>),
-    mut on_hot: F,
-) -> Result<(), EngineError>
-where
-    F: FnMut(&mut PrefillMoeScratch, usize, usize, i16, f32),
-{
-    for tl in 0..cm {
-        let t = tok_base + tl;
-        let k_eff = keff
-            .map_or(top_k, |ks| ks[t].max(0) as usize)
-            .min(top_k)
-            .min(MAX_ROUTED_EXPERTS_CAP);
-        let row = t * top_k;
-        if record_residency {
-            residency.record_prefill_token(layer as u32, &ids[row..row + k_eff], top_k as u32)?;
-        }
-        for j in 0..k_eff {
-            let eid = ids[row + j];
-            if eid < 0 || (eid as usize) >= num_e {
-                continue;
-            }
-            let (eu, wt) = (eid as usize, wts[row + j]);
-            let slot = if can_hot { slot_row[eu] } else { -1 };
-            if slot >= 0 {
-                on_hot(sc, tl, eu, slot, wt);
-            } else {
-                sc.cold_cnt[eu] += 1;
-                sc.cold_pairs.push((t, eid, wt));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Packs routed prefill tokens for one chunk (`tok_base..tok_base + cm`) into optional
 /// `MoeMetaMut` hot groups (8 tokens/group) while appending cold hits into `sc.cold_{cnt,pairs}`.
 pub(crate) fn pack_prefill_chunk_hot_and_cold(
@@ -263,7 +222,7 @@ pub(crate) fn pack_prefill_chunk_hot_and_cold(
     slot_row: &[i16],
     (layer, tok_base, cm, num_e, top_k): (usize, usize, usize, usize, usize),
     (can_hot, record_residency): (bool, bool),
-    pack: (&[i32], &[f32], Option<&[i32]>),
+    (ids, wts, keff): (&[i32], &[f32], Option<&[i32]>),
 ) -> Result<usize, EngineError> {
     let mut meta = meta_bytes.map(|b| {
         MoeMetaMut::from_bytes_mut(
@@ -273,32 +232,45 @@ pub(crate) fn pack_prefill_chunk_hot_and_cold(
             cm,
         )
     });
-    if can_hot && meta.is_some() {
+    let hot_on = can_hot && meta.is_some();
+    if hot_on {
         sc.hot_eid_to_grp[..num_e].fill(-1);
     }
     let (mut ng, mut pair_cur) = (0usize, 0i32);
-    route_prefill_tokens(
-        residency,
-        sc,
-        slot_row,
-        (layer, num_e, top_k, tok_base, cm),
-        (can_hot && meta.is_some(), record_residency),
-        pack,
-        |sc, ti, eu, slot, wt| {
-            let Some(ref mut meta) = meta else { return };
-            let mut g = sc.hot_eid_to_grp[eu];
-            if g < 0 || meta.group_is_full(g as usize) {
-                if ng >= PREFILL_META_MAX_GROUPS {
-                    return;
+    for tl in 0..cm {
+        let (t, row) = (tok_base + tl, (tok_base + tl) * top_k);
+        let k_eff = keff
+            .map_or(top_k, |ks| ks[t].max(0) as usize)
+            .min(top_k)
+            .min(MAX_ROUTED_EXPERTS_CAP);
+        if record_residency {
+            residency.record_prefill_token(layer as u32, &ids[row..row + k_eff], top_k as u32)?;
+        }
+        for (&eid, &wt) in ids[row..row + k_eff]
+            .iter()
+            .zip(&wts[row..row + k_eff])
+            .filter(|(&e, _)| e >= 0 && (e as usize) < num_e)
+        {
+            let eu = eid as usize;
+            let slot = if hot_on { slot_row[eu] } else { -1 };
+            if slot < 0 {
+                sc.cold_cnt[eu] += 1;
+                sc.cold_pairs.push((t, eid, wt));
+            } else if let Some(ref mut meta) = meta {
+                let mut g = sc.hot_eid_to_grp[eu];
+                if g < 0 || meta.group_is_full(g as usize) {
+                    if ng >= PREFILL_META_MAX_GROUPS {
+                        continue;
+                    }
+                    (g, ng) = (ng as i16, ng + 1);
+                    sc.hot_eid_to_grp[eu] = g;
+                    meta.init_group(g as usize, i32::from(slot), 0);
                 }
-                (g, ng) = (ng as i16, ng + 1);
-                sc.hot_eid_to_grp[eu] = g;
-                meta.init_group(g as usize, i32::from(slot), 0);
+                meta.push_group_pair(g as usize, tl, pair_cur, wt);
+                pair_cur += 1;
             }
-            meta.push_group_pair(g as usize, ti, pair_cur, wt);
-            pair_cur += 1;
-        },
-    )?;
+        }
+    }
     Ok(ng)
 }
 
@@ -328,11 +300,132 @@ pub(crate) fn pack_prefill_hot_and_cold_groups(
     Ok(ng)
 }
 
+/// Distinguishes prefill, online decode, and speculative verify passes sharing MoE kernels.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoePass {
+    Prefill,
+    Decode,
+    DecodeNoEplb,
+    Verify,
+    VerifyAt(usize),
+}
+
+impl MoePass {
+    #[inline]
+    pub(crate) const fn is_verify(self) -> bool {
+        matches!(self, Self::Verify | Self::VerifyAt(_))
+    }
+    #[inline]
+    pub(crate) const fn is_decode(self) -> bool {
+        matches!(self, Self::Decode | Self::DecodeNoEplb)
+    }
+}
+
+/// Records one decode round across `rows`, counting each distinct expert once per round.
+pub(crate) fn record_decode_rows<'a>(
+    residency: &mut ExpertResidencyTracker,
+    layer: usize,
+    top_k: usize,
+    rows: impl ExactSizeIterator<Item = &'a [i32]>,
+) -> Result<(), PolicyError> {
+    let (m, mut ids, mut n) = (rows.len(), [0; MAX_VERIFY_M * MAX_ROUTED_EXPERTS_CAP], 0);
+    for row in rows {
+        ids[n..n + row.len()].copy_from_slice(row);
+        n += row.len();
+    }
+    residency.record_decode_round(layer as u32, &ids[..n], m, top_k)
+}
+
+/// Shared deferred speculative-verify route buffer and multi-round EPLB swap planner.
+pub(crate) struct VerifyRouteBuffer {
+    routes: Vec<VerifyRouteEntry>,
+    pending: bool,
+    eplb_rounds: EplbRounds,
+    planned_swaps: Vec<SwapDecision>,
+}
+
+impl VerifyRouteBuffer {
+    #[must_use]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            routes: Vec::new(),
+            pending: false,
+            eplb_rounds: EplbRounds::new(),
+            planned_swaps: Vec::new(),
+        }
+    }
+
+    pub(crate) fn ensure_layers(&mut self, n: usize) {
+        self.routes
+            .resize(n * MAX_VERIFY_M, VerifyRouteEntry::default());
+    }
+    pub(crate) const fn mark_pending(&mut self) {
+        self.pending = true;
+    }
+    pub(crate) const fn clear_pending(&mut self) {
+        self.pending = false;
+    }
+
+    pub(crate) fn record_pass<'a>(
+        &mut self,
+        pass: MoePass,
+        residency: &mut ExpertResidencyTracker,
+        layer: usize,
+        top_k: usize,
+        rows: impl ExactSizeIterator<Item = &'a [i32]>,
+    ) -> Result<(), PolicyError> {
+        match pass {
+            MoePass::Prefill => {
+                for ids in rows {
+                    residency.record_prefill_token(layer as u32, ids, top_k as u32)?;
+                }
+            }
+            MoePass::Decode | MoePass::DecodeNoEplb => {
+                record_decode_rows(residency, layer, top_k, rows)?;
+            }
+            MoePass::Verify | MoePass::VerifyAt(_) => {
+                let row_off = match pass {
+                    MoePass::VerifyAt(r) => r,
+                    _ => 0,
+                };
+                for (t, ids) in rows.enumerate() {
+                    self.routes[layer * MAX_VERIFY_M + row_off + t].capture(ids);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Commits `n_valid` verified rows across `num_layers` to TinyLFU residency and plans EPLB swaps.
+    pub(crate) fn commit_and_plan(
+        &mut self,
+        residency: &mut ExpertResidencyTracker,
+        num_layers: usize,
+        top_k: usize,
+        n_valid: usize,
+        enable_eplb: bool,
+    ) -> Result<&[SwapDecision], EngineError> {
+        self.planned_swaps.clear();
+        if !std::mem::take(&mut self.pending) || n_valid == 0 {
+            return Ok(&[]);
+        }
+        let (layers, _) = self.routes.as_chunks::<MAX_VERIFY_M>();
+        for (layer, routes) in layers.iter().take(num_layers).enumerate() {
+            let it = routes[..n_valid].iter().map(|e| &e.ids[..e.k_eff as usize]);
+            record_decode_rows(residency, layer, top_k, it)?;
+        }
+        if enable_eplb {
+            self.eplb_rounds.plan(residency, &mut self.planned_swaps)?;
+        }
+        Ok(&self.planned_swaps)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         build_batch_hot_meta_dev, build_prefill_hot_meta_dev, resident_prefill_max_groups,
-        GroupedHotMeta, MoeMetaTarget,
+        GroupedHotMeta, MoeMetaTarget, MoePass, VerifyRouteBuffer,
     };
     use crate::moe::packs::{
         moe_meta_addrs, DEV_HOT_META_GROUP_CNT_OFF, DEV_HOT_META_GROUP_PAIRS_OFF,
@@ -340,7 +433,68 @@ mod tests {
         DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF, MAX_ROUTED_EXPERTS_CAP,
         PREFILL_CHUNK_M, PREFILL_META_GROUP_STRIDE, PREFILL_META_MAX_GROUPS,
     };
+    use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker, PolicyError};
+    use crate::EngineError;
     use xedeek_l0::{KernelCatalog, RecordingComputeSink};
+
+    fn tracker() -> Result<ExpertResidencyTracker, PolicyError> {
+        ExpertResidencyTracker::new(ExpertResidencyConfig {
+            num_layers: 1,
+            num_experts: 4,
+            hot_capacity: 2,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn one_token_prefill_leaves_decode_frequency_unchanged() -> Result<(), PolicyError> {
+        let (mut tr, mut buf) = (tracker()?, VerifyRouteBuffer::empty());
+        buf.record_pass(MoePass::Prefill, &mut tr, 0, 2, std::iter::once(&[2][..]))?;
+        let st = tr.stats(0)?;
+        assert_eq!(
+            (st.prefill_routed, st.decode_routed, tr.freq(0, 2)?),
+            (1, 0, 0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn batch_decode_deduplicates_frequency_across_slots() -> Result<(), PolicyError> {
+        let (mut tr, mut buf) = (tracker()?, VerifyRouteBuffer::empty());
+        let rows = [&[2, 3][..], &[2][..]].into_iter();
+        buf.record_pass(MoePass::Decode, &mut tr, 0, 2, rows)?;
+        let st = tr.stats(0)?;
+        assert_eq!(
+            (
+                st.prefill_routed,
+                st.decode_routed,
+                tr.freq(0, 2)?,
+                tr.freq(0, 3)?
+            ),
+            (0, 3, 1, 1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_route_buffer_defers_and_commits_n_valid_rows() -> Result<(), EngineError> {
+        let (mut tr, mut buf) = (tracker()?, VerifyRouteBuffer::empty());
+        buf.ensure_layers(1);
+        buf.mark_pending();
+        let rows = [&[2, 3][..], &[1][..]].into_iter();
+        buf.record_pass(MoePass::Verify, &mut tr, 0, 2, rows)?;
+        assert_eq!(tr.stats(0)?.total_routed, 0);
+        assert_eq!(&buf.routes[0].ids[..buf.routes[0].k_eff as usize], &[2, 3]);
+        assert_eq!(&buf.routes[1].ids[..buf.routes[1].k_eff as usize], &[1]);
+        assert_eq!(buf.commit_and_plan(&mut tr, 1, 2, 1, false)?.len(), 0);
+        assert_eq!(
+            (tr.stats(0)?.decode_routed, tr.freq(0, 2)?, tr.freq(0, 1)?),
+            (2, 1, 0)
+        );
+        assert_eq!(buf.commit_and_plan(&mut tr, 1, 2, 2, false)?.len(), 0);
+        assert_eq!(tr.stats(0)?.decode_routed, 2);
+        Ok(())
+    }
 
     #[test]
     fn resident_prefill_max_groups_matches_exact_pigeonhole_bounds() {

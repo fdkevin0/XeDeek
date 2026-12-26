@@ -5,7 +5,7 @@ use xedeek_core::{AttnGateType, ModelConfig, TensorDType};
 use xedeek_hf::{load_conv1d_tap_major_f32, load_linear, probe_linear_dtype};
 use xedeek_l0::{
     ComputeSink, DevBufMut, DeviceArena, GdnAbConv1dSiluParams, GdnChunkedPrefillParams,
-    GdnConv1dArgs, GdnKernels, GdnRecurrentBatchedParams, KernelCatalog,
+    GdnConv1dArgs, GdnKernels, GdnRecurrentBatchedParams, GdnRestoreReplay36lParams, KernelCatalog,
 };
 
 use crate::arena_upload::WeightPass;
@@ -263,6 +263,42 @@ pub(crate) fn dispatch_gdn_core<S: ComputeSink + ?Sized>(
         (qkv_dst, has_z, gdn_qkv, gdn_vh),
     )?;
     Ok(m)
+}
+
+/// Restores snapped GDN states and replays `n_valid` speculative rows across all GDN layers.
+pub(crate) fn dispatch_gdn_restore_and_replay<S: ComputeSink + ?Sized>(
+    catalog: &KernelCatalog,
+    sink: &mut S,
+    cfg: &ModelConfig,
+    num_gdn_layers: usize,
+    (conv_snap, rec_snap, conv_base, rec_base): (u64, u64, u64, u64),
+    (replay_qkv, replay_a, replay_b, d_layer_weights): (u64, u64, u64, u64),
+    (n_valid, pos_start): (usize, usize),
+) -> Result<(), EngineError> {
+    let p = GdnRestoreReplay36lParams {
+        conv_snap,
+        rec_snap,
+        conv_base,
+        rec_base,
+        replay_qkv,
+        replay_a,
+        replay_b,
+        d_layer_weights,
+        n_valid: n_valid as i32,
+        replay_max_m: crate::causal_target::MAX_VERIFY_M as i32,
+        pos_start: pos_start as i32,
+        num_v_heads: cfg.gdn_num_v_heads as i32,
+        eps: cfg.rms_norm_eps,
+        ..Default::default()
+    };
+    Ok(GdnKernels::new(catalog).gdn_restore_and_replay_36l(
+        sink,
+        &p,
+        num_gdn_layers as i32,
+        cfg.gdn_num_k_heads as i32,
+        None,
+        &[],
+    )?)
 }
 
 fn dispatch_gdn_steps<S: ComputeSink + ?Sized>(

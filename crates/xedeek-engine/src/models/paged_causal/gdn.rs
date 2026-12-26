@@ -6,18 +6,16 @@ use xedeek_hf::{
     concat_packed_linears, load_deinterleaved_q_gate, load_linear, probe_linear_dtype,
     probe_qkv_dtype, SafetensorsLoader,
 };
-use xedeek_l0::{
-    AttnKernels, ComputeSink, GdnKernels, GdnRestoreReplay36lParams, KernelCatalog,
-    QknormPropeKvwriteParams,
-};
+use xedeek_l0::{ComputeSink, GdnKernels, KernelCatalog};
 
-use crate::arena_upload::{opt_slice, WeightPass};
+use crate::arena_upload::WeightPass;
 use crate::causal_target::{qkv_scales_equal, DevSlice, MAX_VERIFY_M};
 use crate::gdn::{
-    dispatch_gdn_core, gdn_layer_state_bytes, GdnDispatchEnv, GdnLayerWeights, GdnRecurrentMode,
-    GdnStepArgs,
+    dispatch_gdn_core, dispatch_gdn_restore_and_replay, gdn_layer_state_bytes, GdnDispatchEnv,
+    GdnLayerWeights, GdnRecurrentMode, GdnStepArgs,
 };
-use crate::linear_dispatch::{upload_packed_linear_arena, LinearWeight, WeightQuant};
+use crate::kv::paged::{dispatch_gqa_256, dispatch_qknorm_prope_kvwrite};
+use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::model_loader::QkvWeight;
 use crate::EngineError;
 
@@ -54,24 +52,15 @@ pub(crate) fn load_gqa256_mixer_pass(
             format!("{lp}.self_attn.k_proj"),
             format!("{lp}.self_attn.v_proj"),
         );
-        let (aw, as_, agw, a_gs) = if p.is_upload() {
-            (
-                p.step_alloc(0)?,
-                p.step_alloc(0)?,
-                p.step_alloc(0)?,
-                p.step_alloc(0)?,
-            )
-        } else {
-            let qkv_q =
-                WeightQuant::from_tensor_dtype(probe_qkv_dtype(loader, &qp, &kp, &vp, fallback))?;
-            let gate_q = WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, &qp, fallback))?;
-            (
-                p.step_alloc(qkv_q.qweight_bytes(qkv_dim, hidden))?,
-                p.step_alloc(qkv_q.scale_bytes(qkv_dim, hidden))?,
-                p.step_alloc(gate_q.qweight_bytes(q_dim, hidden))?,
-                p.step_alloc(gate_q.scale_bytes(q_dim, hidden))?,
-            )
-        };
+        let qkv_q =
+            WeightQuant::from_tensor_dtype(probe_qkv_dtype(loader, &qp, &kp, &vp, fallback))?;
+        let gate_q = WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, &qp, fallback))?;
+        let (w, s, gw, gs) = (
+            p.alloc_slice(qkv_q.qweight_bytes(qkv_dim, hidden))?,
+            p.alloc_slice(qkv_q.scale_bytes(qkv_dim, hidden))?,
+            p.alloc_slice(gate_q.qweight_bytes(q_dim, hidden))?,
+            p.alloc_slice(gate_q.scale_bytes(q_dim, hidden))?,
+        );
         let (mut qkv, mut attn_gate) = (QkvWeight::default(), LinearWeight::default());
         if p.is_upload() {
             let (q_p, gate_p) =
@@ -81,28 +70,25 @@ pub(crate) fn load_gqa256_mixer_pass(
                 load_linear(loader, &kp, fallback, fp8_block)?,
                 load_linear(loader, &vp, fallback, fp8_block)?,
             ])?;
+            let (quant, _) = p.packed_at(w, s, &qkv_p)?;
             let qkv_gs = qkv_p.qkv_global_scales();
-            let qkv_quant = WeightQuant::from_tensor_dtype(qkv_p.dtype())?;
-            p.need_qkv_planar |= qkv_quant == WeightQuant::Nvfp4G16 && !qkv_scales_equal(qkv_gs);
-            p.need_f16_dense |= qkv_quant == WeightQuant::F16 || gate_p.dtype() == TensorDType::F16;
+            p.need_qkv_planar |= quant == WeightQuant::Nvfp4G16 && !qkv_scales_equal(qkv_gs);
             qkv = QkvWeight {
-                quant: qkv_quant,
-                w: p.upload_alloc(aw, qkv_p.qweight_bytes())?,
-                s: p.upload_alloc(as_, qkv_p.scale_bytes())?,
+                quant,
+                w,
+                s,
                 bias: DevSlice::null(),
                 gs: qkv_gs,
             };
-            p.upload_with(|arena, list, ring| {
-                attn_gate = upload_packed_linear_arena(
-                    arena,
-                    list,
-                    ring,
-                    &gate_p,
-                    DevSlice::from_alloc(arena, agw)?,
-                    opt_slice(arena, a_gs)?,
-                )?;
-                Ok(())
-            })?;
+            let (gq, ggs) = p.packed_at(gw, gs, &gate_p)?;
+            attn_gate = LinearWeight {
+                quant: gq,
+                w: gw,
+                s: gs,
+                global_scale: ggs,
+                out_features: q_dim as i32,
+                in_features: hidden as i32,
+            };
         }
         (qkv, Some(attn_gate))
     } else {
@@ -261,18 +247,6 @@ pub(crate) fn dispatch_snapshot_gdn_slot0<S: ComputeSink + ?Sized>(
         .map_err(EngineError::from)
 }
 
-pub(crate) fn dispatch_replay_gdn_slot0<S: ComputeSink + ?Sized>(
-    catalog: &KernelCatalog,
-    sink: &mut S,
-    args: &GdnRestoreReplay36lParams,
-    num_layers: i32,
-    num_k_heads: i32,
-) -> Result<(), EngineError> {
-    GdnKernels::new(catalog)
-        .gdn_restore_and_replay_36l(sink, args, num_layers, num_k_heads, None, &[])
-        .map_err(EngineError::from)
-}
-
 pub(crate) fn dispatch_gqa256_mixer<S: ComputeSink + ?Sized>(
     ctx: &mut PagedDispatchCtx<'_>,
     sink: &mut S,
@@ -336,7 +310,7 @@ pub(crate) fn dispatch_gqa256_mixer<S: ComputeSink + ?Sized>(
             ctx,
             sink,
             kv_layer_idx,
-            (q_norm.opt_addr(), k_norm.opt_addr()),
+            (q_norm, k_norm),
             eff_gate,
             (slot, pos_start as i32, m_i32),
             (
@@ -352,7 +326,7 @@ pub(crate) fn dispatch_gqa256_mixer<S: ComputeSink + ?Sized>(
                     ctx,
                     sink,
                     kv_layer_idx,
-                    (q_norm.opt_addr(), k_norm.opt_addr()),
+                    (q_norm, k_norm),
                     eff_gate,
                     (slots[i], positions[i] as i32, 1),
                     (
@@ -385,16 +359,11 @@ fn run_gqa256_step<S: ComputeSink + ?Sized>(
     ctx: &PagedDispatchCtx<'_>,
     sink: &mut S,
     kv_layer_idx: usize,
-    (q_norm, k_norm): (Option<u64>, Option<u64>),
+    norms: (DevSlice, DevSlice),
     gate_type: AttnGateType,
     (slot, pos, cnt): (usize, i32, i32),
     (qkv_addr, q_rot, gate, out): (u64, u64, Option<u64>, u64),
 ) -> Result<(), EngineError> {
-    let (n_heads, n_kv, eps) = (
-        ctx.cfg.num_attention_heads as i32,
-        ctx.cfg.num_key_value_heads as i32,
-        ctx.cfg.rms_norm_eps,
-    );
     let kv_l = ctx.kv.layer(kv_layer_idx)?;
     let kv = xedeek_l0::PagedKvBufs {
         k_pages: kv_l.k_pages_addr(),
@@ -403,51 +372,28 @@ fn run_gqa256_step<S: ComputeSink + ?Sized>(
         v_scales: kv_l.v_scales_addr(),
         page_table: ctx.kv.page_table_addr_slot(slot)?,
     };
-    let attn = AttnKernels::new(ctx.catalog);
-    attn.qknorm_prope_kvwrite(
+    dispatch_qknorm_prope_kvwrite(
+        ctx.catalog,
         sink,
-        &QknormPropeKvwriteParams {
-            qkv: qkv_addr,
-            q_norm: q_norm.unwrap_or(0),
-            k_norm: k_norm.unwrap_or(0),
-            rope_cos: ctx.rope_addrs.0,
-            rope_sin: ctx.rope_addrs.1,
-            q_out: q_rot,
-            k_pages: kv.k_pages,
-            k_scales: kv.k_scales,
-            v_pages: kv.v_pages,
-            v_scales: kv.v_scales,
-            page_table: kv.page_table,
-            pos_start_imm: pos,
-            n_heads,
-            n_kv_heads: n_kv,
-            eps,
-            ..Default::default()
-        },
-        cnt,
+        ctx.weight_arena,
+        ctx.cfg,
+        norms,
+        ctx.rope_addrs,
+        (qkv_addr, q_rot),
+        kv,
         None,
-        &[],
+        (cnt, pos),
     )?;
-    let params = xedeek_l0::Gqa256Params {
-        q_rot,
-        attn_gate: gate.unwrap_or(0),
-        k_pages: kv.k_pages,
-        k_scales: kv.k_scales,
-        v_pages: kv.v_pages,
-        v_scales: kv.v_scales,
-        page_table: kv.page_table,
-        out,
-        m: cnt,
-        pos_start_imm: pos,
-        n_heads,
-        n_kv_heads: n_kv,
-        ..Default::default()
-    };
-    if cnt > 8 {
-        attn.gqa_prefill_256(sink, &params, gate_type)?;
-    } else {
-        attn.gqa_decode_256(sink, &params, gate_type, None, &[])?;
-    }
+    dispatch_gqa_256(
+        ctx.catalog,
+        sink,
+        ctx.cfg,
+        kv,
+        (q_rot, gate, out, 0),
+        (cnt, pos),
+        gate_type,
+        false,
+    )?;
     Ok(())
 }
 
@@ -475,28 +421,26 @@ impl PagedCausalTarget {
             .spec_rollback
             .as_ref()
             .ok_or_else(|| EngineError::Runtime("missing GdnSpecRollback".into()))?;
-        let list = self.runtime.compute()?;
-        dispatch_replay_gdn_slot0(
+        let states = (
+            rb.d_conv_snap.device_addr(),
+            rb.d_rec_snap.device_addr(),
+            self.d_gdn_conv_states[0].device_addr(),
+            self.d_gdn_rec_states[0].device_addr(),
+        );
+        let replay = (
+            rb.d_replay_qkv.device_addr(),
+            rb.d_replay_a.device_addr(),
+            rb.d_replay_b.device_addr(),
+            rb.d_layer_ptrs.device_addr(),
+        );
+        dispatch_gdn_restore_and_replay(
             &self.catalog,
-            list,
-            &GdnRestoreReplay36lParams {
-                conv_snap: rb.d_conv_snap.device_addr(),
-                rec_snap: rb.d_rec_snap.device_addr(),
-                conv_base: self.d_gdn_conv_states[0].device_addr(),
-                rec_base: self.d_gdn_rec_states[0].device_addr(),
-                replay_qkv: rb.d_replay_qkv.device_addr(),
-                replay_a: rb.d_replay_a.device_addr(),
-                replay_b: rb.d_replay_b.device_addr(),
-                d_layer_weights: rb.d_layer_ptrs.device_addr(),
-                n_valid: n_valid as i32,
-                replay_max_m: MAX_VERIFY_M as i32,
-                pos_start: self.last_verify_pos_start as i32,
-                num_v_heads: self.cfg.gdn_num_v_heads as i32,
-                eps: self.cfg.rms_norm_eps,
-                ..Default::default()
-            },
-            self.num_gdn_layers as i32,
-            self.cfg.gdn_num_k_heads as i32,
+            self.runtime.compute()?,
+            &self.cfg,
+            self.num_gdn_layers,
+            states,
+            replay,
+            (n_valid, self.last_verify_pos_start),
         )
     }
 }

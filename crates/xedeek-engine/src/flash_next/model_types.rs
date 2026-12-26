@@ -5,85 +5,26 @@ use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::arena_upload::define_arena_workspace;
-pub use crate::causal_target::align64;
-use crate::causal_target::{DenseNvfp4SeqBuf, ExpertByteLens, ExpertQuant};
+use crate::causal_target::DenseNvfp4SeqBuf;
 pub use crate::flash_next::model_config_types::{
     DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions, LinearWeight, PleRamQuant, WeightQuant,
     MAX_FLASH_NEXT_BATCH_SIZE,
 };
 use crate::gdn::GdnLayerWeights;
-use crate::kv::paged::{KvSlotAllocator, MultiSlotPagePool, QsaLayerKvBuffers};
-use crate::kv::tiered::host_sparse::QsaHostSparseKv;
-pub(crate) use crate::moe::HostColdLayerSource;
-pub use crate::moe::HostLayerColdExperts;
-use crate::moe::{
-    ColdMoeSpec, HotExpertSlices, MoeActivation, PrefillMoeScratch, SIZEOF_LBL_MOE_WAVE_META,
-    SIZEOF_PREFILL_MOE_META,
-};
+use crate::kv::paged::{KvSlotAllocator, QsaLayerKvBuffers};
+use crate::kv::tiered::host_sparse::{FlashNextKvPool, QsaHostSparseKv};
+use crate::model_loader::flash_budget::BaseWsSlices;
+pub(crate) use crate::moe::SharedExpertWeights;
+use crate::moe::{HotExpertSlices, LblHostWorkspace, MoeExecutor};
 use crate::multimodal::{ActiveMultimodalState, MropeShape};
 use crate::ple::table::PleTableState;
-use crate::policy::hot_order::save_persisted_hot_order;
-use crate::policy::ExpertResidencyTracker;
 use crate::telemetry::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::EngineError;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::ModelConfig;
-use xedeek_cpu_moe::CpuMoeEngine;
 use xedeek_l0::{
     DeviceArena, DeviceBuffer, Event, KernelCatalog, L0Context, L0Runtime, PinnedHostBuffer,
 };
-
-/// Lazily allocated pinned host buffers for `win_m <= 4096` Layer-by-Layer prefill.
-pub(crate) struct LblHostWorkspace {
-    pub(crate) cap_w: usize,
-    pub(crate) x_hc: PinnedHostBuffer,
-    pub(crate) x_norm: PinnedHostBuffer,
-    pub(crate) shared_out: PinnedHostBuffer,
-    pub(crate) hot_out: PinnedHostBuffer,
-    pub(crate) y_cpu: PinnedHostBuffer,
-    pub(crate) mlp_post: PinnedHostBuffer,
-    pub(crate) shared_hc_post: PinnedHostBuffer,
-    pub(crate) routed_ids: PinnedHostBuffer,
-    pub(crate) routed_wts: PinnedHostBuffer,
-    pub(crate) routed_keff: PinnedHostBuffer,
-    pub(crate) h_hot_meta: [PinnedHostBuffer; 2],
-    pub(crate) h_wave_meta: [PinnedHostBuffer; 2],
-    pub(crate) hot_meta_ev: [Event; 2],
-    pub(crate) clamped_toks: Vec<i32>,
-    pub(crate) chunk_has_hot: Vec<bool>,
-}
-
-impl LblHostWorkspace {
-    pub(crate) fn alloc(
-        rt: &L0Runtime,
-        want_w: usize,
-        chunk_cap: usize,
-        hidden: usize,
-        top_k: usize,
-    ) -> Result<Self, EngineError> {
-        let ev_pool = rt.create_event_pool(2)?;
-        let (h_bytes, a) = (want_w * hidden * 2, |n| rt.alloc_pinned_aligned(n));
-        Ok(Self {
-            cap_w: want_w,
-            x_hc: a(h_bytes * 4)?,
-            x_norm: a(h_bytes)?,
-            shared_out: a(h_bytes)?,
-            hot_out: a(h_bytes)?,
-            y_cpu: a(h_bytes)?,
-            mlp_post: a(want_w * 16)?,
-            shared_hc_post: a(want_w * 16)?,
-            routed_ids: a(want_w * top_k * 4)?,
-            routed_wts: a(want_w * top_k * 4)?,
-            routed_keff: a(want_w * 4)?,
-            h_hot_meta: [a(SIZEOF_PREFILL_MOE_META)?, a(SIZEOF_PREFILL_MOE_META)?],
-            h_wave_meta: [a(SIZEOF_LBL_MOE_WAVE_META)?, a(SIZEOF_LBL_MOE_WAVE_META)?],
-            hot_meta_ev: [ev_pool.create_event()?, ev_pool.create_event()?],
-            clamped_toks: vec![0; want_w],
-            chunk_has_hot: vec![false; want_w.div_ceil(chunk_cap)],
-        })
-    }
-}
 
 /// Pre-sublayer norm, static Hyper-Connections vectors, and optional Dynamic HC-4 weights.
 #[derive(Debug, Clone, Copy, Default)]
@@ -194,17 +135,6 @@ impl TokenMixerDeviceWeights {
     }
 }
 
-/// Device weight slices for an optional MoE shared expert.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SharedExpertWeights {
-    pub(crate) gu_quant: WeightQuant,
-    pub(crate) gu_w: DevSlice,
-    pub(crate) gu_s: DevSlice,
-    pub(crate) gu_gs: DevSlice,
-    pub(crate) dn: LinearWeight,
-    pub(crate) gate_w: DevSlice,
-}
-
 /// Device weight slices for one transformer layer.
 #[derive(Debug, Clone)]
 pub struct LayerDeviceWeights {
@@ -271,65 +201,6 @@ impl LayerDeviceWeights {
     }
 }
 
-pub(crate) enum RoutedExperts {
-    Hybrid(HostLayerColdExperts),
-    Direct {
-        hot: HotExpertSlices,
-        cold: PinnedHostBuffer,
-    },
-}
-
-impl RoutedExperts {
-    pub(crate) const fn host(&self) -> Option<&HostLayerColdExperts> {
-        match self {
-            Self::Hybrid(host) => Some(host),
-            Self::Direct { .. } => None,
-        }
-    }
-}
-
-define_arena_workspace! {
-    /// Named GPU workspace slices for `flash_next` (exact Pass-1 reservation order).
-    pub(crate) struct BaseWsSlices {
-        spec: FlashNextWsSpec,
-        plan: FlashNextWsPlan,
-        fields: {
-            rope_cos,
-            rope_sin,
-            x_hc,
-            x_in,
-            norm,
-            hc_post,
-            moe_pair_out,
-            gqa_split_scratch,
-            qsa_q_idx,
-            qsa_k_idx_causal,
-            qsa_scores,
-            qsa_indices,
-            qsa_count,
-            shared_mid,
-            shared_out,
-            shared_hc_post,
-            moe_mid,
-            moe_out,
-            y_cpu,
-            router_logits,
-            routed_pack,
-            hot_pack,
-            out_token,
-            argmax_vals,
-            argmax_idxs,
-            pcie_gu_qw,
-            pcie_gu_sc,
-            pcie_gu_gs,
-            pcie_dn_qw,
-            pcie_dn_sc,
-            pcie_dn_gs,
-            qkv_planar,
-        }
-    }
-}
-
 /// All workspace slices aliased or allocated inside `workspace_arena`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WorkspaceSlices {
@@ -365,56 +236,18 @@ impl Deref for WorkspaceSlices {
     }
 }
 
-/// Shared multi-slot VRAM KV page allocator + per-slot pinned staging mirror (`max_batch_size > 1`).
-pub struct FlashNextKvPool {
-    pub(crate) pool: MultiSlotPagePool,
-    pub(crate) h_pt_stage: Vec<PinnedHostBuffer>,
-}
-
-impl FlashNextKvPool {
-    pub(crate) fn new(
-        ctx: &L0Context,
-        total_pages: usize,
-        per_slot_max_pages: usize,
-        max_slots: usize,
-    ) -> Result<Self, EngineError> {
-        let stage_bytes = (per_slot_max_pages * 4).max(64);
-        let h_pt_stage = (0..max_slots)
-            .map(|_| PinnedHostBuffer::alloc_aligned(ctx, stage_bytes))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self {
-            pool: MultiSlotPagePool::new(total_pages, per_slot_max_pages, max_slots)?,
-            h_pt_stage,
-        })
-    }
-}
-
-/// Device/host staging scratch shared by batched `M = B` decode and `M = 2..8` verify.
+/// Host Top-K staging scratch shared by batched `M = B` decode and `M = 2..8` verify.
 pub struct BatchDecodeScratch {
-    pub(crate) d_batch_routed_pack: DeviceBuffer,
-    pub(crate) h_batch_routed_pack: PinnedHostBuffer,
-    pub(crate) d_dev_hot_batch_meta: DeviceBuffer,
     pub(crate) h_topk_vals: PinnedHostBuffer,
     pub(crate) h_topk_ids: PinnedHostBuffer,
 }
 
 impl BatchDecodeScratch {
     pub(crate) fn alloc(ctx: &L0Context, topk_bytes: usize) -> Result<Self, EngineError> {
-        use crate::moe::{DEV_HOT_META_SIZE_BYTES, SIZEOF_BATCH_ROUTED_PACK};
         Ok(Self {
-            d_batch_routed_pack: DeviceBuffer::alloc_aligned(ctx, SIZEOF_BATCH_ROUTED_PACK)?,
-            h_batch_routed_pack: PinnedHostBuffer::alloc_aligned(ctx, SIZEOF_BATCH_ROUTED_PACK)?,
-            d_dev_hot_batch_meta: DeviceBuffer::alloc_aligned(ctx, DEV_HOT_META_SIZE_BYTES)?,
             h_topk_vals: PinnedHostBuffer::alloc_aligned(ctx, topk_bytes)?,
             h_topk_ids: PinnedHostBuffer::alloc_aligned(ctx, topk_bytes)?,
         })
-    }
-
-    pub(crate) fn moe_addrs(&self) -> (u64, u64) {
-        (
-            self.d_batch_routed_pack.device_addr(),
-            self.d_dev_hot_batch_meta.device_addr(),
-        )
     }
 }
 
@@ -437,48 +270,14 @@ impl SlotState {
     }
 }
 
-/// Pinned host/device staging buffers and synchronization events owned by [`LoadedModel`].
+/// Pinned host staging buffers and QSA sync event owned by [`LoadedModel`].
 pub(crate) struct RuntimeStaging {
-    pub(crate) d_prefill_routed_pack: DeviceBuffer,
-    pub(crate) d_prefill_moe_meta: DeviceBuffer,
-    pub(crate) ev_route: Event,
-    pub(crate) ev_hot_moe: Event,
     pub(crate) ev_qsa_sync: Event,
-    pub(crate) ev_promo: Event,
-    pub(crate) ev_dma: [Event; 2],
-    pub(crate) ev_wave_compute: [Event; 2],
-    pub(crate) ev_wave_meta: [Event; 2],
     pub(crate) h_embed_stage: PinnedHostBuffer,
-    pub(crate) h_x_norm: PinnedHostBuffer,
-    pub(crate) h_y_cpu: PinnedHostBuffer,
     pub(crate) h_ple_emb: PinnedHostBuffer,
-    pub(crate) h_routed_pack: PinnedHostBuffer,
-    pub(crate) h_prefill_routed_pack: PinnedHostBuffer,
-    pub(crate) h_prefill_moe_meta: PinnedHostBuffer,
     pub(crate) h_out_tok: PinnedHostBuffer,
     pub(crate) h_logits: PinnedHostBuffer,
-    pub(crate) h_promo_stage: PinnedHostBuffer,
-    pub(crate) h_pcie_stage: PinnedHostBuffer,
-    pub(crate) h_wave_meta: [PinnedHostBuffer; 2],
-}
-
-/// Execution strategy for a single MoE layer based on VRAM expert residency.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MoeLayerMode {
-    ResidentGpu,
-    HybridOffload,
-}
-
-impl MoeLayerMode {
-    #[inline]
-    #[must_use]
-    pub(crate) const fn for_layer(lcap: usize, num_experts: usize) -> Self {
-        if num_experts > 0 && lcap >= num_experts {
-            Self::ResidentGpu
-        } else {
-            Self::HybridOffload
-        }
-    }
+    pub(crate) lbl_ws: Option<LblHostWorkspace>,
 }
 
 /// Complete loaded GPU + host runtime state for `FlashNextRunner`.
@@ -489,23 +288,16 @@ pub struct LoadedModel {
     pub model_name: String,
     pub(crate) runtime: L0Runtime,
     pub(crate) catalog: KernelCatalog,
-    pub(crate) cpu_engine: CpuMoeEngine,
     pub(crate) embed_tokens_f16: Vec<u8>,
     pub(crate) model_dir: PathBuf,
     pub(crate) hf_fingerprint: String,
     pub(crate) weight_precision: xedeek_core::model_registry::WeightPrecision,
-    pub(crate) gu_quant: ExpertQuant,
-    pub(crate) dn_quant: ExpertQuant,
-    pub(crate) expert_lens: ExpertByteLens,
-    pub(crate) layer_experts_gu_gs: Vec<Vec<f32>>,
-    pub(crate) layer_experts_dn_gs: Vec<Vec<f32>>,
     pub(crate) nvfp4_seq: Option<DenseNvfp4SeqBuf>,
     /// Maximum context length configured for this model instance.
     pub max_ctx: usize,
     pub(crate) qsa_vram_cap_tokens: usize,
     /// Average hot expert capacity per layer.
     pub hot_cap: usize,
-    pub(crate) layer_hot_caps: Vec<u32>,
     pub(crate) weight_arena: DeviceArena,
     pub(crate) state_arena: DeviceArena,
     pub(crate) workspace_arena: DeviceArena,
@@ -521,10 +313,7 @@ pub struct LoadedModel {
     pub(crate) mean_hc_weights: DevSlice,
     pub(crate) final_dhc: DynamicHcDeviceWeights,
     pub(crate) layers: Arc<[LayerDeviceWeights]>,
-    pub(crate) expert_banks: Vec<RoutedExperts>,
-    pub(crate) residency: ExpertResidencyTracker,
-    pub(crate) d_slot_table: DeviceBuffer,
-    pub(crate) h_slot_table: Vec<i16>,
+    pub(crate) moe: MoeExecutor,
     pub(crate) kv_layers: Vec<QsaLayerKvBuffers>,
     pub(crate) kv_quant: KvQuantMode,
     pub(crate) kv_alloc: KvSlotAllocator,
@@ -541,16 +330,10 @@ pub struct LoadedModel {
     pub(crate) ws: WorkspaceSlices,
     pub(crate) staging: RuntimeStaging,
     pub(crate) prefill_plan: crate::kv::PrefillPlan,
-    pub(crate) pcie_miss_cap: usize,
-    pub(crate) enable_eplb: bool,
     pub(crate) moe_top_p: f32,
     pub(crate) moe_min_k: i32,
-    pub(crate) moe_scratch: PrefillMoeScratch,
-    pub(crate) lbl_ws: Option<LblHostWorkspace>,
     pub(crate) step_bytes: PrecomputedStepBytes,
     pub(crate) step_tracker: EngineStepTracker,
-    pub(crate) hot_order_path: Option<PathBuf>,
-    pub(crate) last_hot_order_save_routed: u64,
     /// Maximum concurrent continuous-batching slots (`1..=8`).
     pub max_batch_size: usize,
     pub(crate) batch_scratch: Option<BatchDecodeScratch>,
@@ -558,8 +341,6 @@ pub struct LoadedModel {
     /// Model cold-load duration in milliseconds.
     pub load_ms: f64,
 }
-
-const HOT_ORDER_CHECKPOINT_ROUTES: u64 = 4096;
 
 impl LoadedModel {
     pub(crate) fn with_batch_scratch(
@@ -575,25 +356,19 @@ impl LoadedModel {
         result
     }
 
-    pub(crate) fn has_indirect_experts(&self) -> bool {
-        self.expert_banks
-            .iter()
-            .any(|bank| matches!(bank, RoutedExperts::Direct { .. }))
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn cold_moe_spec(&self) -> ColdMoeSpec {
-        ColdMoeSpec {
-            gu_quant: self.gu_quant,
-            dn_quant: self.dn_quant,
-            hidden: self.config.hidden_size as usize,
-            inter: self.config.moe_intermediate_size as usize,
-            activation: MoeActivation::SwiGlu {
-                gate_cap: self.config.swiglu_gate_cap,
-                up_cap: self.config.swiglu_up_cap,
-            },
-        }
+    pub(crate) fn apply_prompt_hot_fill(
+        &mut self,
+        from_sketch: bool,
+        prompt_tokens: usize,
+    ) -> Result<(), EngineError> {
+        let layers = Arc::clone(&self.layers);
+        self.moe.apply_prompt_hot_fill(
+            from_sketch,
+            prompt_tokens,
+            &mut self.weight_arena,
+            &mut self.runtime,
+            |l| layers[l].hot_experts,
+        )
     }
 
     /// Configures dynamic MoE top-p expert pruning (`top_p >= 1.0` disables pruning).
@@ -611,28 +386,12 @@ impl LoadedModel {
 
     /// Persists updated `XDHOT02` rankings and lifetime counts if configured.
     pub fn save_hot_order(&mut self) {
-        if !self.enable_eplb {
-            return;
-        }
-        let Some(ref path) = self.hot_order_path else {
-            return;
-        };
-        if save_persisted_hot_order(path, &self.residency).is_ok() {
-            self.last_hot_order_save_routed = self.residency.lifetime_total_routed();
-        }
+        self.moe.save_hot_order();
     }
 
     /// Periodically persists updated `XDHOT02` counts once at least `4096` new routes occur.
     pub fn maybe_checkpoint_hot_order(&mut self) {
-        if self.hot_order_path.is_some()
-            && self
-                .residency
-                .lifetime_total_routed()
-                .saturating_sub(self.last_hot_order_save_routed)
-                >= HOT_ORDER_CHECKPOINT_ROUTES
-        {
-            self.save_hot_order();
-        }
+        self.moe.maybe_checkpoint_hot_order();
     }
 
     #[inline]
@@ -790,13 +549,6 @@ impl LoadedModel {
         Ok(())
     }
 
-    pub(crate) fn kv_allocated_tokens_slot(&self, slot: usize) -> usize {
-        self.kv_pool.as_ref().map_or_else(
-            || self.kv_alloc.allocated_tokens(),
-            |p| p.pool.allocated_tokens(slot),
-        )
-    }
-
     pub(crate) fn kv_page_table_host_slot(&self, slot: usize) -> &[i32] {
         self.kv_pool
             .as_ref()
@@ -810,16 +562,6 @@ impl LoadedModel {
             .map_or(vram_need <= self.qsa_vram_cap_tokens, |p| {
                 p.pool.can_fit_tokens(slot, vram_need)
             })
-    }
-}
-
-impl Drop for LoadedModel {
-    fn drop(&mut self) {
-        if self.hot_order_path.is_some()
-            && self.residency.lifetime_total_routed() > self.last_hot_order_save_routed
-        {
-            self.save_hot_order();
-        }
     }
 }
 

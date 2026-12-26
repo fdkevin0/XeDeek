@@ -12,16 +12,15 @@ use xedeek_l0::{
 
 use crate::arena_upload::{ArenaLayout, ArenaPlanner};
 use crate::causal_target::{ExpertByteLens, ExpertQuant};
-use crate::flash_next::loader::alloc::{
-    alias_workspace_phases, flash_next_ws_spec, WorkspaceAllocConfig,
-};
+use crate::flash_next::loader::alloc::alias_workspace_phases;
 use crate::flash_next::model_types::{
-    BaseWsSlices, DevSlice, DynamicHcDeviceWeights, HcLayerWeights, LayerDeviceWeights,
-    QsaLayerDeviceWeights, SharedExpertWeights, TokenMixerDeviceWeights, WorkspaceSlices,
+    DevSlice, DynamicHcDeviceWeights, HcLayerWeights, LayerDeviceWeights, QsaLayerDeviceWeights,
+    SharedExpertWeights, TokenMixerDeviceWeights, WorkspaceSlices,
 };
 use crate::gdn::{GdnLayerWeights, GdnRecurrentMode, GdnStepArgs};
 use crate::kv::paged::KvPageLayout;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
+use crate::model_loader::flash_budget::{BaseWsSlices, WorkspaceAllocConfig};
 use crate::models::causal::open_offline_catalog_and_sink;
 use crate::moe::{
     HotExpertSlices, DEV_HOT_META_SIZE_BYTES, SIZEOF_BATCH_ROUTED_PACK, SIZEOF_PREFILL_MOE_META,
@@ -207,7 +206,7 @@ impl SyntheticFlashHarness {
             nvfp4_gu: false,
             nvfp4_dn: false,
         };
-        let (ws_spec, dims) = flash_next_ws_spec(&cfg, ws_cfg, MAX_M);
+        let (ws_spec, dims) = ws_cfg.ws_spec(&cfg, MAX_M);
         let mut ws_planner = ArenaPlanner::default_arena();
         let ws_plan = BaseWsSlices::plan(&mut ws_planner, ws_spec).unwrap();
         let ws_base = sink

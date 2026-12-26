@@ -6,11 +6,9 @@ use bytemuck::cast_slice;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_hf::{
-    concat_packed_linears, dir_has_embedded_mtp, extract_pruned_lm_head_from_hf,
-    load_deinterleaved_q_gate, load_dynamic_hc, load_fused_gate_up, load_linear,
-    load_moe_experts_layer, load_qwen4_mtp_manifest_and_vocab, probe_expert_dtypes,
-    probe_gate_up_dtype, probe_linear_dtype, probe_qkv_dtype, should_offload_qwen4_mtp_experts,
-    CheckpointSource, MoeQuantMode, SafetensorsLoader,
+    dir_has_embedded_mtp, extract_pruned_lm_head_from_hf, load_moe_experts_layer,
+    load_qwen4_mtp_manifest_and_vocab, probe_expert_dtypes, should_offload_qwen4_mtp_experts,
+    CheckpointSource, HfDynamicHcMeta, MoeQuantMode, SafetensorsLoader,
 };
 use xedeek_l0::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
 
@@ -20,16 +18,16 @@ use crate::causal_target::{
     cpu_moe_fmt_to_expert_quant, tensor_dtype_cpu_moe_fmt, upload_bytes_arena, with_upload_ring,
     ExpertByteLens, ExpertQuant, MAX_VERIFY_M,
 };
-use crate::flash_next::loader::layers::upload_dhc_packed_pass;
+use crate::flash_next::loader::layers::{load_dhc_pass, load_qsa_layer_pass};
 use crate::flash_next::model_types::{
-    DevSlice, DynamicHcDeviceWeights, HcLayerWeights, LayerDeviceWeights, QsaLayerDeviceWeights,
-    SharedExpertWeights, TokenMixerDeviceWeights,
+    DevSlice, DynamicHcDeviceWeights, HcLayerWeights, LayerDeviceWeights, TokenMixerDeviceWeights,
 };
 use crate::kv::paged::KvPageLayout;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
+use crate::model_loader::load_shared_expert_pass;
 use crate::moe::{
-    alloc_hot_experts, upload_initial_hot_experts, HotExpertSlices, OwnedLayerExperts,
-    DEV_HOT_META_SIZE_BYTES, GPU_VERIFY_TOPK, SIZEOF_BATCH_ROUTED_PACK,
+    load_routed_experts_pass, ExpertSeedPolicy, HotExpertSlices, LayerColdBank, OwnedLayerExperts,
+    RoutedExpertPassSpec, DEV_HOT_META_SIZE_BYTES, GPU_VERIFY_TOPK, SIZEOF_BATCH_ROUTED_PACK,
 };
 use crate::EngineError;
 
@@ -160,14 +158,6 @@ fn load_mtp_dhc_pass(
 ) -> Result<DynamicHcDeviceWeights, EngineError> {
     let (ld, hc_h, pfx) = (p.loader()?, 4 * h, p.key(rel).into_owned());
     let hc_norm = p.norm(&format!("{rel}.hc_norm.weight"), true, hc_h)?;
-    if p.is_upload() {
-        return upload_dhc_packed_pass(
-            p,
-            &load_dynamic_hc(ld, &pfx, false, has_inject)?,
-            hc_norm,
-            h,
-        );
-    }
     let lr = [("weight", 0), ("qweight", 1), ("weight_packed", 0)]
         .into_iter()
         .find_map(|(s, ax)| {
@@ -178,73 +168,13 @@ fn load_mtp_dhc_pass(
                 .and_then(|(_, _, i)| (i.shape.len() == 2).then(|| i.shape[ax]))
         })
         .ok_or_else(|| EngineError::Runtime(format!("missing 2D DHC down weight for {pfx}")))?;
-    let q = WeightQuant::W4A16G128;
-    for (r, c) in [(lr, hc_h), (hc_h, lr.next_multiple_of(128))] {
-        p.step_alloc(q.qweight_bytes(r, c))?;
-        p.step_alloc(q.scale_bytes(r, c))?;
-    }
-    p.step_alloc(if has_inject { 8 * hc_h } else { 0 })?;
-    Ok(DynamicHcDeviceWeights::default())
-}
-
-fn load_mtp_qsa_pass(
-    p: &mut WeightPass<'_>,
-    cfg: &ModelConfig,
-) -> Result<QsaLayerDeviceWeights, EngineError> {
-    let (ld, h, nh, hd) = (
-        p.loader()?,
-        cfg.hidden_size as usize,
-        cfg.num_attention_heads as usize,
-        cfg.head_dim as usize,
-    );
-    let (qd, qkvd) = (cfg.q_dim() as usize, cfg.qkv_dim() as usize);
-    let [qp, kp, vp] =
-        ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"].map(|k| p.key(k).into_owned());
-    let (qkv_dt, gate_dt) = (
-        probe_qkv_dtype(ld, &qp, &kp, &vp, W4_DT),
-        probe_linear_dtype(ld, &qp, W4_DT),
-    );
-    let (qkv_q, gate_q) = (
-        WeightQuant::from_tensor_dtype(qkv_dt)?,
-        WeightQuant::from_tensor_dtype(gate_dt)?,
-    );
-    let concat = qkv_dt == W4_DT && gate_dt == W4_DT;
-    let (qw, qs) = (qkv_q.qweight_bytes(qkvd, h), qkv_q.scale_bytes(qkvd, h));
-    let (gw_b, gs_b) = (gate_q.qweight_bytes(qd, h), gate_q.scale_bytes(qd, h));
-    let qkv_w = p.alloc_slice(qw + if concat { gw_b } else { 0 })?;
-    let qkv_s = p.alloc_slice(qs + if concat { gs_b } else { 0 })?;
-    let (gate_w, gate_s) = if concat {
-        (qkv_w.offset_bytes(qw), qkv_s.offset_bytes(qs))
-    } else {
-        (p.alloc_slice(gw_b)?, p.alloc_slice(gs_b)?)
+    let meta = HfDynamicHcMeta {
+        dtype: W4_DT,
+        lowrank: lr,
+        up_k_pad: lr.next_multiple_of(128),
+        has_inject,
     };
-    let mut qsa = QsaLayerDeviceWeights {
-        qkv_quant: qkv_q,
-        qkv_w,
-        qkv_s,
-        gate_concat: concat,
-        gate_quant: gate_q,
-        gate_w,
-        gate_s,
-        ..QsaLayerDeviceWeights::default()
-    };
-    if p.is_upload() {
-        let fp8 = p.fp8_block();
-        let (qo, gp) = load_deinterleaved_q_gate(ld, &qp, nh, hd, W4_DT, fp8)?;
-        let qkv_p = concat_packed_linears(&[
-            qo,
-            load_linear(ld, &kp, W4_DT, fp8)?,
-            load_linear(ld, &vp, W4_DT, fp8)?,
-        ])?;
-        (qsa.qkv_quant, _) = p.packed_at(qkv_w, qkv_s, &qkv_p)?;
-        qsa.qkv_gs = qkv_p.qkv_global_scales();
-        (qsa.gate_quant, qsa.gate_gs) = p.packed_at(gate_w, gate_s, &gp)?;
-    }
-    let (qn, kn) = ("self_attn.q_norm.weight", "self_attn.k_norm.weight");
-    qsa.q_norm = p.norm_if(ld.has(&p.key(qn)), qn, true, hd)?;
-    qsa.k_norm = p.norm_if(ld.has(&p.key(kn)), kn, true, hd)?;
-    qsa.o_proj = p.linear_probed("self_attn.o_proj", W4_DT, h, qd)?;
-    Ok(qsa)
+    load_dhc_pass(p, rel, meta, hc_norm, h)
 }
 
 fn load_mtp_experts_pass(
@@ -259,32 +189,31 @@ fn load_mtp_experts_pass(
         cfg.moe_intermediate_size as usize,
     );
     let lens = ExpertByteLens::compute(gq, dq, h, mi);
-    let hot = alloc_hot_experts(p, if gpu_experts { ne } else { 0 }, lens, (gq, dq))?;
+    let spec = RoutedExpertPassSpec::new(ne, h, usize::from(gpu_experts) * ne, (gq, dq), lens);
+    let (loader, fp8) = (p.loader()?, p.fp8_block());
+    let (hot, bank) = load_routed_experts_pass(p, &spec, ExpertSeedPolicy::Identity, None, || {
+        Ok(load_moe_experts_layer(
+            loader,
+            "mtp.layers.",
+            0,
+            ne,
+            mi,
+            h,
+            MoeQuantMode::W3GuW4Dn,
+            fp8,
+        )?)
+    })?;
     let slots: Vec<u8> = (0..ne as i16).flat_map(i16::to_le_bytes).collect();
     let d_slots = if gpu_experts {
         p.bytes(&slots)?
     } else {
         DevSlice::null()
     };
-    if !p.is_upload() {
-        return Ok((hot, d_slots, None));
-    }
-    let (gu, dn) = load_moe_experts_layer(
-        p.loader()?,
-        "mtp.layers.",
-        0,
-        ne,
-        mi,
-        h,
-        MoeQuantMode::W3GuW4Dn,
-        p.fp8_block(),
-    )?;
-    if !gpu_experts {
-        return Ok((hot, d_slots, Some(OwnedLayerExperts::from_banks(gu, dn))));
-    }
-    let eids: Vec<u32> = (0..ne as u32).collect();
-    p.upload_with(|a, l, r| upload_initial_hot_experts(a, l, r, &hot, &eids, &gu, &dn, lens))?;
-    Ok((hot, d_slots, None))
+    let owned = bank.and_then(|b| match b {
+        LayerColdBank::Hybrid(o) => Some(o),
+        LayerColdBank::Direct { .. } => None,
+    });
+    Ok((hot, d_slots, owned))
 }
 
 fn load_mtp_layer_pass(
@@ -293,40 +222,12 @@ fn load_mtp_layer_pass(
     moe_quants: [ExpertQuant; 2],
     gpu_experts: bool,
 ) -> Result<(LayerDeviceWeights, DevSlice, Option<OwnedLayerExperts>), EngineError> {
-    let (h, num_e, fp8, ld) = (
+    let (h, num_e, ld) = (
         cfg.hidden_size as usize,
         cfg.num_experts as usize,
-        p.fp8_block(),
         p.loader()?,
     );
-    let [g, u] =
-        ["mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"].map(|k| p.key(k).into_owned());
-    let (has_sh, si) = (
-        ld.has(&format!("{g}.weight")),
-        cfg.shared_inter.max(128) as usize,
-    );
-    let (shg, rb) = (
-        "mlp.shared_expert_gate.weight",
-        "mlp.gate.e_score_correction_bias",
-    );
-    let shared_expert = has_sh
-        .then(|| -> Result<SharedExpertWeights, EngineError> {
-            let q = WeightQuant::from_tensor_dtype(probe_gate_up_dtype(ld, &g, &u, W4_DT))?;
-            let gu = p.custom_packed(q, 2 * si, h, || {
-                Ok(load_fused_gate_up(ld, &g, &u, W4_DT, fp8)?)
-            })?;
-            let dn = p.linear_probed("mlp.shared_expert.down_proj", W4_DT, h, si)?;
-            let gate_w = p.f16_if(ld.has(&p.key(shg)), shg, h)?;
-            Ok(SharedExpertWeights {
-                gu_quant: gu.quant,
-                gu_w: gu.w,
-                gu_s: gu.s,
-                gu_gs: DevSlice::null(),
-                dn,
-                gate_w,
-            })
-        })
-        .transpose()?;
+    let shared_expert = load_shared_expert_pass(p, cfg, W4_DT)?;
     let attn_hc = HcLayerWeights {
         dhc: load_mtp_dhc_pass(p, "attn_hyper_connection", true, h)?,
         ..Default::default()
@@ -335,7 +236,8 @@ fn load_mtp_layer_pass(
         dhc: load_mtp_dhc_pass(p, "mlp_hyper_connection", true, h)?,
         ..Default::default()
     };
-    let qsa = load_mtp_qsa_pass(p, cfg)?;
+    let qsa = load_qsa_layer_pass(p, cfg, (W4_DT, p.fp8_block()), 0, false)?;
+    let rb = "mlp.gate.e_score_correction_bias";
     let router_w = p.f16("mlp.gate.weight", num_e * h)?;
     let router_bias = p.f32_if(ld.has(&p.key(rb)), rb, num_e)?;
     let (hot_experts, d_slot_table, host_experts) =

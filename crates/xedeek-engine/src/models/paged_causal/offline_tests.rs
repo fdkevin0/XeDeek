@@ -8,7 +8,7 @@ use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{AttnGateType, ModelConfig, ModelFamily};
 use xedeek_l0::{
     resolve_kernels_path, resolve_pack_path, ArenaAlloc, ComputeSink, DeviceArena,
-    GdnReplayLayerPtrs, GdnRestoreReplay36lParams, KernelCatalog, RecordingComputeSink,
+    GdnReplayLayerPtrs, KernelCatalog, RecordingComputeSink,
 };
 
 use crate::arena_upload::{ArenaLayout, ArenaPlanner};
@@ -26,7 +26,7 @@ use crate::moe::{
 use crate::EngineError;
 
 use super::forward::dispatch_paged_layers;
-use super::gdn::{dispatch_replay_gdn_slot0, dispatch_snapshot_gdn_slot0};
+use super::gdn::dispatch_snapshot_gdn_slot0;
 use super::types::{
     paged_causal_ws_spec, paged_moe_scratch, plan_to_paged_config, PagedCausalWsSlices,
     PagedChannelMixer, PagedDispatchCtx, PagedExecMode, PagedLayerBackend, PagedLayerWeights,
@@ -1034,27 +1034,14 @@ fn qwen38_dense_gdn_snapshot_and_replay_strict() {
         (conv_snap, rec_snap),
     )
     .unwrap();
-    dispatch_replay_gdn_slot0(
+    crate::gdn::dispatch_gdn_restore_and_replay(
         &cat,
         &mut sink,
-        &GdnRestoreReplay36lParams {
-            conv_snap,
-            rec_snap,
-            conv_base: h.gdn_conv_addrs[0],
-            rec_base: h.gdn_rec_addrs[0],
-            replay_qkv,
-            replay_a,
-            replay_b,
-            d_layer_weights: layer_ptrs,
-            n_valid: 3,
-            replay_max_m: MAX_VERIFY_M as i32,
-            pos_start: 10,
-            num_v_heads: h.cfg.gdn_num_v_heads as i32,
-            eps: h.cfg.rms_norm_eps,
-            ..Default::default()
-        },
-        h.meta.num_gdn_layers as i32,
-        h.cfg.gdn_num_k_heads as i32,
+        &h.cfg,
+        h.meta.num_gdn_layers,
+        (conv_snap, rec_snap, h.gdn_conv_addrs[0], h.gdn_rec_addrs[0]),
+        (replay_qkv, replay_a, replay_b, layer_ptrs),
+        (3, 10),
     )
     .unwrap();
 

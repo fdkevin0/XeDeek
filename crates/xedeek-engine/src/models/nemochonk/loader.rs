@@ -19,16 +19,14 @@ use xedeek_l0::{
 };
 
 use crate::arena_upload::{run_two_pass, WeightPass};
-use crate::causal_target::{upload_bytes_arena, DevSlice, ExpertQuant};
+use crate::causal_target::{DevSlice, ExpertQuant};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
-use crate::model_loader::{load_embed_and_lm_head, open_routed_safetensors, plan_moe_vram_budget};
+use crate::model_loader::{load_embed_and_lm_head, open_routed_checkpoint, plan_moe_vram_budget};
 use crate::moe::{
-    alloc_hot_experts, HotExpertSlices, MoeActivation, MoeExecConfig, MoeExecMode, MoeExecutor,
-    OwnedLayerExperts,
+    alloc_hot_experts, upload_expert_planes, HotExpertSlices, MoeActivation, MoeExecConfig,
+    MoeExecMode, MoeExecutor, OwnedLayerExperts,
 };
-use crate::policy::hot_order::{
-    hot_order_cache_path, seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
-};
+use crate::policy::hot_order::{init_eplb_residency, seed_layer_hot_order, PersistedHotOrder};
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::spec_driver::MtpAdaptiveKController;
 use crate::EngineError;
@@ -274,33 +272,14 @@ fn upload_mxfp4_experts(
             )?;
         }
         let owners = res.slot_owner(moe_idx as u32)?;
-        let streams = [
-            (hot.gu_qw, cast_slice::<u32, u8>(&ex.w1_qw), lens.gu_qw),
-            (hot.gu_sc, ex.w1_sc.as_slice(), lens.gu_sc),
-            (hot.dn_qw, cast_slice::<u32, u8>(&ex.w2_qw), lens.dn_qw),
-            (hot.dn_sc, ex.w2_sc.as_slice(), lens.dn_sc),
+        let planes = [
+            cast_slice::<u32, u8>(&ex.w1_qw),
+            ex.w1_sc.as_slice(),
+            cast_slice::<u32, u8>(&ex.w2_qw),
+            ex.w2_sc.as_slice(),
         ];
-        p.upload_with(|arena, list, ring| {
-            if owners.len() == d.num_experts
-                && owners.iter().enumerate().all(|(s, &e)| e as usize == s)
-            {
-                for (dst, all, _) in streams {
-                    upload_bytes_arena(arena, list, ring, dst, all)?;
-                }
-            } else {
-                for (slot, &eid_u32) in owners.iter().enumerate() {
-                    let eid = eid_u32 as usize;
-                    for (dst, all, stride) in streams {
-                        upload_bytes_arena(
-                            arena,
-                            list,
-                            ring,
-                            dst.offset_bytes(slot * stride),
-                            &all[eid * stride..(eid + 1) * stride],
-                        )?;
-                    }
-                }
-            }
+        p.upload_with(|a, l, r| {
+            upload_expert_planes(a, l, r, &hot, planes, lens, Some(owners), d.num_experts)?;
             Ok(())
         })?;
     }
@@ -674,25 +653,22 @@ fn plan_budget_and_residency(
         opts.hot_experts_per_layer,
         opts.vram_cap_bytes,
         opts.vram_headroom_bytes,
+        0,
     );
-    let hot_order_path = opts
-        .kv_cache_dir
-        .as_deref()
-        .filter(|_| dims.num_moe > 0 && hot_cap > 0 && hot_cap < dims.num_experts)
-        .map(|d| hot_order_cache_path(d, fingerprint));
-    let persisted = hot_order_path
-        .as_deref()
-        .and_then(|p| try_load_persisted_hot_order(p, dims.num_moe, dims.num_experts));
-    let mut residency = ExpertResidencyTracker::new(ExpertResidencyConfig {
-        num_layers: dims.num_moe.max(1) as u32,
-        num_experts: dims.num_experts as u32,
-        hot_capacity: hot_cap as u32,
-        ..ExpertResidencyConfig::default()
-    })
-    .map_err(|e| EngineError::Runtime(format!("ExpertResidencyTracker::new: {e}")))?;
-    if let Some(counts) = persisted.as_ref().and_then(|p| p.counts_by_eid.as_deref()) {
-        residency.seed_lifetime_counts(counts, 10_000_000);
-    }
+    let (hot_order_path, persisted, residency) = init_eplb_residency(
+        opts.kv_cache_dir
+            .as_deref()
+            .filter(|_| dims.num_moe > 0 && hot_cap > 0 && hot_cap < dims.num_experts),
+        fingerprint,
+        dims.num_moe,
+        dims.num_experts,
+        ExpertResidencyConfig {
+            num_layers: dims.num_moe.max(1) as u32,
+            num_experts: dims.num_experts as u32,
+            hot_capacity: hot_cap as u32,
+            ..Default::default()
+        },
+    )?;
     Ok((
         vram_cap_bytes,
         hot_cap,
@@ -841,96 +817,91 @@ impl NemoChonkTarget {
     /// Loads a Mistral 5 (`NemoChonk`) HuggingFace Safetensors directory into hybrid VRAM + host RAM.
     pub fn load(hf_dir: &Path, opts: &NemoChonkLoadOptions) -> Result<Self, EngineError> {
         let t0 = Instant::now();
-        open_routed_safetensors(
-            hf_dir,
-            EngineRoute::NemoChonkSpecialized,
-            "nemochonk-nano",
-            |manifest, source, loader, plan, model_name| {
-                let cfg = manifest.config;
-                let has_mtp = opts.load_mtp
-                    && manifest.has_embedded_mtp
-                    && loader.has("mtp_layers.0.gate.weight");
-                let dims =
-                    NemoChonkDims::from_config(&cfg, opts.max_ctx, opts.prefill_chunk_m, has_mtp);
-                let (ctx, mut runtime, catalog, embed_tokens_f16, lm_head) =
-                    init_runtime_and_head(source, &cfg, &dims, opts)?;
-                let (state_arena, state_slices, ws_arena, ws) =
-                    alloc_state_and_workspace(&ctx, &mut runtime, &dims)?;
-                let fixed_other = lm_head.vram_bytes()
-                    + (state_arena.total_reserved_bytes() + ws_arena.total_reserved_bytes()) as u64;
-                let (vram_cap_bytes, hot_cap, hot_order_path, persisted, residency) =
-                    plan_budget_and_residency(
-                        &ctx,
-                        (&cfg, &dims, fixed_other),
-                        &manifest.fingerprint,
-                        opts,
-                    )?;
-                tracing::info!(
-                    model = %model_name, num_blocks = dims.num_blocks, num_gdp = dims.num_gdp,
-                    num_dsa = dims.num_dsa, num_moe = dims.num_moe, has_mtp = dims.has_mtp,
-                    hot_cap, num_experts = dims.num_experts,
-                    persisted_hot_order = persisted.is_some(),
-                    vram_cap_gib = format_args!("{:.2}", vram_cap_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
-                    "loading NemoChonk-Nano hybrid MXFP4_G32 weights"
-                );
-                let (weight_arena, readout_w, final_norm, blocks, mtp, moe_exec) =
-                    load_weights_and_exec(
-                        &ctx,
-                        &mut runtime,
-                        (source, loader),
-                        (&cfg, &plan, &dims),
-                        &state_slices,
-                        (hot_cap, residency, persisted.as_ref()),
-                        opts,
-                    )?;
-                let vram_used_bytes = lm_head.vram_bytes()
-                    + (weight_arena.total_reserved_bytes()
-                        + state_arena.total_reserved_bytes()
-                        + ws_arena.total_reserved_bytes()) as u64;
-                let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                tracing::info!(
-                    model = %model_name,
-                    vram_used_gib = format_args!("{:.2}", vram_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
-                    hot_cap, load_ms = format_args!("{load_ms:.1}"),
-                    "NemoChonkTarget ready"
-                );
-                let mtp_draft_k = opts.mtp_draft_k.clamp(1, NEMOCHONK_MTP_MAX_K);
-                let mtp_ctrl = MtpAdaptiveKController::new(opts.mtp_adaptive_k, mtp_draft_k)
-                    .with_initial_timings(39.0, 55.0, 14.0, 4.9, 4.5);
-                Ok(Self {
-                    model_name,
-                    cfg,
-                    runtime,
-                    catalog,
-                    embed_tokens_f16,
-                    max_ctx: dims.max_ctx,
-                    prefill_chunk_m: dims.prefill_chunk_m,
-                    weight_arena,
-                    state_arena,
-                    ws_arena,
-                    readout_w,
-                    final_norm,
-                    lm_head,
-                    blocks,
-                    moe_exec,
-                    hot_order_path,
-                    mtp,
-                    mtp_seq_pos: 0,
-                    mtp_ctrl,
-                    mtp_draft_k,
-                    ws,
-                    vram_used_bytes,
-                    vram_cap_bytes,
-                    load_ms,
-                    seq_pos: 0,
-                    cached_tokens: Vec::new(),
-                    gdp_checkpoint_len: 0,
-                    gdp_checkpoint_bytes: Vec::new(),
-                    mtp_checkpoint_len: 0,
-                    mtp_checkpoint_h_last: Vec::new(),
-                })
-            },
-        )
+        let (manifest, source, plan, model_name) =
+            open_routed_checkpoint(hf_dir, EngineRoute::NemoChonkSpecialized, "nemochonk-nano")?;
+        let loader = source
+            .as_safetensors()
+            .ok_or_else(|| EngineError::Runtime("nemochonk-nano requires Safetensors".into()))?;
+        let cfg = manifest.config;
+        let has_mtp =
+            opts.load_mtp && manifest.has_embedded_mtp && loader.has("mtp_layers.0.gate.weight");
+        let dims = NemoChonkDims::from_config(&cfg, opts.max_ctx, opts.prefill_chunk_m, has_mtp);
+        let (ctx, mut runtime, catalog, embed_tokens_f16, lm_head) =
+            init_runtime_and_head(&source, &cfg, &dims, opts)?;
+        let (state_arena, state_slices, ws_arena, ws) =
+            alloc_state_and_workspace(&ctx, &mut runtime, &dims)?;
+        let fixed_other = lm_head.vram_bytes()
+            + (state_arena.total_reserved_bytes() + ws_arena.total_reserved_bytes()) as u64;
+        let (vram_cap_bytes, hot_cap, hot_order_path, persisted, residency) =
+            plan_budget_and_residency(
+                &ctx,
+                (&cfg, &dims, fixed_other),
+                &manifest.fingerprint,
+                opts,
+            )?;
+        tracing::info!(
+            model = %model_name, num_blocks = dims.num_blocks, num_gdp = dims.num_gdp,
+            num_dsa = dims.num_dsa, num_moe = dims.num_moe, has_mtp = dims.has_mtp,
+            hot_cap, num_experts = dims.num_experts,
+            persisted_hot_order = persisted.is_some(),
+            vram_cap_gib = format_args!("{:.2}", vram_cap_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+            "loading NemoChonk-Nano hybrid MXFP4_G32 weights"
+        );
+        let (weight_arena, readout_w, final_norm, blocks, mtp, moe_exec) = load_weights_and_exec(
+            &ctx,
+            &mut runtime,
+            (&source, loader),
+            (&cfg, &plan, &dims),
+            &state_slices,
+            (hot_cap, residency, persisted.as_ref()),
+            opts,
+        )?;
+        let vram_used_bytes = lm_head.vram_bytes()
+            + (weight_arena.total_reserved_bytes()
+                + state_arena.total_reserved_bytes()
+                + ws_arena.total_reserved_bytes()) as u64;
+        let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        tracing::info!(
+            model = %model_name,
+            vram_used_gib = format_args!("{:.2}", vram_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+            hot_cap, load_ms = format_args!("{load_ms:.1}"),
+            "NemoChonkTarget ready"
+        );
+        let mtp_draft_k = opts.mtp_draft_k.clamp(1, NEMOCHONK_MTP_MAX_K);
+        let mtp_ctrl = MtpAdaptiveKController::new(opts.mtp_adaptive_k, mtp_draft_k)
+            .with_initial_timings(39.0, 55.0, 14.0, 4.9, 4.5);
+        Ok(Self {
+            model_name,
+            cfg,
+            runtime,
+            catalog,
+            embed_tokens_f16,
+            max_ctx: dims.max_ctx,
+            prefill_chunk_m: dims.prefill_chunk_m,
+            weight_arena,
+            state_arena,
+            ws_arena,
+            readout_w,
+            final_norm,
+            lm_head,
+            blocks,
+            moe_exec,
+            hot_order_path,
+            mtp,
+            mtp_seq_pos: 0,
+            mtp_ctrl,
+            mtp_draft_k,
+            ws,
+            vram_used_bytes,
+            vram_cap_bytes,
+            load_ms,
+            seq_pos: 0,
+            cached_tokens: Vec::new(),
+            gdp_checkpoint_len: 0,
+            gdp_checkpoint_bytes: Vec::new(),
+            mtp_checkpoint_len: 0,
+            mtp_checkpoint_h_last: Vec::new(),
+        })
     }
 }
 

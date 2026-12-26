@@ -1,14 +1,22 @@
 //! Host-pinned sparse KV planning, backing action decisions, USM mirrors, and D2H transfer helpers.
 
+use std::path::Path;
+
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::ModelConfig;
 use xedeek_l0::{DeviceBuffer, ImmediateList, L0Context, L0Runtime, PagedKvBufs, PinnedHostBuffer};
 
-use crate::kv::paged::{kv_page_byte_strides, KvPageLayout, MultiSlotPagePool, QsaLayerKvBuffers};
+use crate::causal_target::{upload_buf, MAX_VERIFY_M};
+use crate::kv::paged::{
+    kv_page_byte_strides, KvPageLayout, KvSlotAllocator, MultiSlotPagePool, QsaLayerKvBuffers,
+};
 use crate::kv::KV_PAGE_TOKENS;
 use crate::EngineError;
 
-use super::qsa_cold_pool::QsaColdBlockPool;
+use super::qsa_cold_pool::{
+    QsaColdBlockPool, QsaColdPoolConfig, DEFAULT_QSA_COLD_WINDOW_PAGES,
+    DEFAULT_QSA_COLD_WRITE_RING_PAGES, DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
+};
 use super::sparse_slot_cache::HostSparseKvSlotCache;
 
 /// Maximum KV tokens retained in VRAM when `host_sparse_kv` is enabled (`16,384`).
@@ -194,6 +202,45 @@ pub(crate) fn sync_pool_page_table(
     })
 }
 
+/// Shared multi-slot VRAM KV page allocator + per-slot pinned staging mirror (`max_batch_size > 1`).
+pub(crate) struct FlashNextKvPool {
+    pub(crate) pool: MultiSlotPagePool,
+    pub(crate) h_pt_stage: Vec<PinnedHostBuffer>,
+}
+
+impl FlashNextKvPool {
+    pub(crate) fn new(
+        ctx: &L0Context,
+        total_pages: usize,
+        per_slot_max_pages: usize,
+        max_slots: usize,
+    ) -> Result<Self, EngineError> {
+        let stage_bytes = (per_slot_max_pages * 4).max(64);
+        let h_pt_stage = (0..max_slots)
+            .map(|_| PinnedHostBuffer::alloc_aligned(ctx, stage_bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            pool: MultiSlotPagePool::new(total_pages, per_slot_max_pages, max_slots)?,
+            h_pt_stage,
+        })
+    }
+
+    pub(crate) fn sync_page_table_slot(
+        &mut self,
+        slot: usize,
+        d_pt: &mut DeviceBuffer,
+        list: &mut ImmediateList,
+    ) -> Result<(), EngineError> {
+        let stage = self
+            .h_pt_stage
+            .get_mut(slot)
+            .ok_or(EngineError::InvalidKvPlan(
+                "KV page table slot out of range",
+            ))?;
+        sync_pool_page_table(&mut self.pool, slot, stage, d_pt, list)
+    }
+}
+
 /// Optional host-pinned sparse KV mirror used when `max_ctx > qsa_vram_cap_tokens`.
 pub struct QsaHostSparseKv {
     pub(crate) host_layout: KvPageLayout,
@@ -377,8 +424,8 @@ impl QsaHostSparseKv {
             self.host_layout.head_dim,
         );
         for (i, st) in [pk, pk, ps, ps].into_iter().enumerate() {
-            let (off, len) = (start_page * st, num_pages * st);
-            dst[i][..len].copy_from_slice(&host[i][off..off + len]);
+            dst[i][..num_pages * st]
+                .copy_from_slice(&host[i][start_page * st..(start_page + num_pages) * st]);
         }
         Ok(())
     }
@@ -408,8 +455,101 @@ impl QsaHostSparseKv {
     }
 }
 
+/// Allocates one slot's host-pinned sparse KV mirror and optional NVMe cold block pool.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "constructs host-pinned sparse KV mirror and optional NVMe block pool from plan"
+)]
+pub(crate) fn alloc_host_sparse_kv_slot(
+    cfg: &ModelConfig,
+    ctx: &L0Context,
+    list: &mut ImmediateList,
+    plan: &HostSparseKvPlan,
+    max_ctx: usize,
+    spill_root: &Path,
+    nvme_threshold_tokens: Option<usize>,
+    cold_window_pages: Option<usize>,
+) -> Result<QsaHostSparseKv, EngineError> {
+    let (Some(hl), Some(sl)) = (plan.host_layout, plan.stage_layout) else {
+        return Err(EngineError::Runtime(
+            "missing host/stage KV layout for sparse mode".into(),
+        ));
+    };
+    let nvme_th = nvme_threshold_tokens.unwrap_or(DEFAULT_QSA_NVME_THRESHOLD_TOKENS);
+    let qsa_b = sparse_budget(cfg, plan.vram_cap_tokens);
+    let pin = |n| PinnedHostBuffer::alloc_aligned(ctx, n);
+    let up_i32 = |l: &mut ImmediateList, v: &[i32]| upload_buf(ctx, l, bytemuck::cast_slice(v));
+    let (cold_pool, d_host_page_table, d_read_page_table) = if max_ctx > nvme_th
+        && hl.num_kv_layers > 0
+    {
+        let (pkb, psb) = (
+            hl.num_kv_heads * KV_PAGE_TOKENS * hl.data_bytes_per_ht,
+            hl.num_kv_heads * KV_PAGE_TOKENS * hl.scale_halves_per_ht * 2,
+        );
+        let window_pages = cold_window_pages
+            .unwrap_or(DEFAULT_QSA_COLD_WINDOW_PAGES)
+            .max(sl.max_pages);
+        let pool = QsaColdBlockPool::new(&QsaColdPoolConfig {
+            spill_root: spill_root.to_path_buf(),
+            num_kv_layers: hl.num_kv_layers,
+            max_pages: hl.max_pages,
+            page_k_b: pkb,
+            page_s_b: psb,
+            vram_cap_pages: plan.vram_cap_tokens.div_ceil(KV_PAGE_TOKENS),
+            write_ring_pages: DEFAULT_QSA_COLD_WRITE_RING_PAGES,
+            window_pages,
+        })?;
+        let (d_w, d_r) = (
+            up_i32(list, &pool.build_write_page_table())?,
+            up_i32(list, &pool.build_read_page_table())?,
+        );
+        let mib = (pool.window_pages() * hl.num_kv_layers * 2 * (pkb + psb)) as f64 / 1_048_576.0;
+        tracing::info!(
+            max_ctx,
+            nvme_threshold = nvme_th,
+            window_pages = pool.window_pages(),
+            write_ring_pages = pool.write_ring_pages(),
+            host_usm_mib = format_args!("{mib:.1}"),
+            "QSA NVMe cold sparse KV block streaming enabled"
+        );
+        (Some(pool), d_w, Some(d_r))
+    } else {
+        let pt: Vec<i32> = (0..hl.max_pages as i32).collect();
+        (None, up_i32(list, &pt)?, None)
+    };
+    let slot_caches = (0..hl.num_kv_layers)
+        .map(|_| {
+            let mut sc = HostSparseKvSlotCache::default();
+            sc.ensure_initialized(max_ctx, plan.slot_cache_begin, plan.slot_cache_cap);
+            sc
+        })
+        .collect();
+    Ok(QsaHostSparseKv {
+        host_layout: hl,
+        host_cap_tokens: 0,
+        host_k_pages: Vec::new(),
+        host_v_pages: Vec::new(),
+        host_k_scales: Vec::new(),
+        host_v_scales: Vec::new(),
+        d_host_page_table,
+        d_read_page_table,
+        cold_pool,
+        stage_k_pages: pin(sl.data_bytes_per_layer)?,
+        stage_v_pages: pin(sl.data_bytes_per_layer)?,
+        stage_k_scales: pin(sl.scale_elems_per_layer * 2)?,
+        stage_v_scales: pin(sl.scale_elems_per_layer * 2)?,
+        h_qsa_indices: pin(MAX_VERIFY_M * qsa_b * 4)?,
+        h_qsa_count: pin(MAX_VERIFY_M * 4)?,
+        h_qsa_upload_buf: None,
+        qsa_sel_scratch: Vec::with_capacity(qsa_b),
+        slot_caches,
+        slot_cache_begin: plan.slot_cache_begin,
+        migrated: false,
+    })
+}
+
 /// Copies `[0..n_tok)` VRAM KV pages into `hsk` (spilling to NVMe when active) and marks migrated.
-pub(crate) fn migrate_vram_kv_to_host(
+fn migrate_vram_kv_to_host(
     hsk: &mut QsaHostSparseKv,
     kv_layers: &[QsaLayerKvBuffers],
     (pt, no_pool): (&[i32], bool),
@@ -426,7 +566,6 @@ pub(crate) fn migrate_vram_kv_to_host(
                 .iter()
                 .enumerate()
                 .all(|(l, &p)| p == l as i32);
-        let is_nvme = hsk.is_nvme_streaming();
         let win = hsk
             .cold_pool
             .as_ref()
@@ -472,7 +611,7 @@ pub(crate) fn migrate_vram_kv_to_host(
                 }
             }
         }
-        if !is_nvme {
+        if !hsk.is_nvme_streaming() {
             list.synchronize()?;
         }
     }
@@ -488,6 +627,123 @@ pub(crate) fn migrate_vram_kv_to_host(
     }
     hsk.migrated = true;
     Ok(())
+}
+
+/// Ensures VRAM KV pages cover `end_pos` for `slot`, syncing multi-slot page tables when pooled.
+fn ensure_vram_kv_tokens_slot(
+    kv_pool: Option<&mut FlashNextKvPool>,
+    kv_alloc: &mut KvSlotAllocator,
+    d_pt: &mut DeviceBuffer,
+    runtime: &mut L0Runtime,
+    slot: usize,
+    end_pos: usize,
+) -> Result<(), EngineError> {
+    if let Some(pool) = kv_pool {
+        pool.pool.ensure_tokens(slot, end_pos)?;
+        if slot == 0 {
+            let _ = kv_alloc.ensure_tokens(end_pos);
+        }
+        return pool.sync_page_table_slot(slot, d_pt, runtime.compute()?);
+    }
+    kv_alloc.ensure_tokens(end_pos)?;
+    Ok(())
+}
+
+/// Ensures VRAM or host-sparse KV backing covers `[pos_start..pos_start + m)` for `slot`,
+/// migrating from VRAM to host (and spilling to NVMe) when crossing `vram_cap_tokens`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coordinates VRAM allocation, host backing growth, and VRAM->Host KV migration for one slot"
+)]
+pub(crate) fn ensure_slot_kv_backing(
+    cfg: &ModelConfig,
+    kv_quant: KvQuantMode,
+    (max_ctx, vram_cap_tokens): (usize, usize),
+    kv_layers: &[QsaLayerKvBuffers],
+    mut kv_pool: Option<&mut FlashNextKvPool>,
+    kv_alloc: &mut KvSlotAllocator,
+    d_pt: &mut DeviceBuffer,
+    mut host_sparse_kv: Option<&mut QsaHostSparseKv>,
+    runtime: &mut L0Runtime,
+    slot: usize,
+    (pos_start, m): (usize, usize),
+) -> Result<(), EngineError> {
+    let alloc_toks = kv_pool.as_deref().map_or_else(
+        || kv_alloc.allocated_tokens(),
+        |p| p.pool.allocated_tokens(slot),
+    );
+    let act = plan_kv_backing_action(
+        max_ctx,
+        vram_cap_tokens,
+        host_sparse_kv.is_some(),
+        host_sparse_kv.as_deref().is_some_and(|h| h.migrated),
+        alloc_toks,
+        pos_start,
+        m,
+    )?;
+    let needed = pos_start + m;
+    match act {
+        KvBackingAction::EnsureVram { end_pos } => {
+            ensure_vram_kv_tokens_slot(kv_pool, kv_alloc, d_pt, runtime, slot, end_pos)
+        }
+        KvBackingAction::MigrateVramToHost { copy_tokens } => {
+            let n_tok = copy_tokens.min(vram_cap_tokens);
+            runtime.synchronize_active()?;
+            let ctx = runtime.context().clone();
+            let hsk = host_sparse_kv
+                .as_deref_mut()
+                .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
+            hsk.ensure_host_backing_capacity(&ctx, needed.max(n_tok))?;
+            if n_tok > 0 {
+                ensure_vram_kv_tokens_slot(
+                    kv_pool.as_deref_mut(),
+                    kv_alloc,
+                    d_pt,
+                    runtime,
+                    slot,
+                    n_tok,
+                )?;
+            }
+            let strides = kv_page_byte_strides(
+                kv_quant,
+                cfg.num_key_value_heads as usize,
+                cfg.head_dim as usize,
+            );
+            let pt = kv_pool
+                .as_deref()
+                .map_or_else(|| kv_alloc.page_table(), |p| p.pool.page_table(slot));
+            migrate_vram_kv_to_host(
+                hsk,
+                kv_layers,
+                (pt, kv_pool.is_none()),
+                strides,
+                runtime,
+                (n_tok, needed),
+            )
+        }
+        KvBackingAction::UseHost => {
+            let Some(hsk) = host_sparse_kv else {
+                return Ok(());
+            };
+            let need_alloc = hsk.host_k_pages.is_empty()
+                || (!hsk.is_nvme_streaming() && needed > hsk.host_cap_tokens);
+            let need_sync = hsk
+                .cold_pool
+                .as_ref()
+                .is_some_and(|p| p.needs_sync_before_write(pos_start, m));
+            if need_alloc || need_sync {
+                runtime.synchronize_active()?;
+                if need_alloc {
+                    let ctx = runtime.context().clone();
+                    hsk.ensure_host_backing_capacity(&ctx, needed)?;
+                }
+            }
+            if hsk.is_nvme_streaming() {
+                hsk.prepare_cold_write_range(pos_start, m)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

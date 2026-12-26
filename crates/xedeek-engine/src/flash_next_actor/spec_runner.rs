@@ -62,14 +62,6 @@ pub(crate) struct SpecCacheRunReq<'a> {
     pub(crate) sampling: &'a SamplingParams,
 }
 
-struct SpecPrepCtx {
-    is_multimodal: bool,
-    pure_greedy: bool,
-    allow_nvme: bool,
-    prior_lcp: usize,
-    outcome: CacheLookupOutcome,
-}
-
 fn finish_outcome(
     cache: &mut PrefixCacheManager,
     is_multimodal: bool,
@@ -82,147 +74,6 @@ fn finish_outcome(
         cache.record_recent_prompt(prompt_ids);
     }
     SpecRunOutcome::Finished(out)
-}
-
-fn prepare_prefix_for_spec(
-    model: &mut LoadedModel,
-    spec: &mut SpeculativeDecoder,
-    cache: &mut PrefixCacheManager,
-    req: &SpecCacheRunReq<'_>,
-) -> Result<SpecPrepCtx, EngineError> {
-    let is_multimodal = model.active_multimodal.is_some();
-    let pure_greedy = req.sampling.is_pure_greedy();
-    let allow_nvme = !is_multimodal && cache.effective_allow_nvme(req.cache_plan);
-    let prior_lcp = if is_multimodal {
-        0
-    } else {
-        cache.best_recent_lcp(req.prompt_ids)
-    };
-    let outcome = if is_multimodal {
-        spec.reset_draft_context(0);
-        CacheLookupOutcome::default()
-    } else {
-        // An exact greedy hit has no pending HC. The first target-only step supplies it.
-        let o = cache.lookup_and_restore(Host(model), req.prompt_ids, !pure_greedy)?;
-        spec.reset_draft_context(o.cached_tokens);
-        o
-    };
-    Ok(SpecPrepCtx {
-        is_multimodal,
-        pure_greedy,
-        allow_nvme,
-        prior_lcp,
-        outcome,
-    })
-}
-
-fn run_single_token_spec<F>(
-    model: &mut LoadedModel,
-    cache: &mut PrefixCacheManager,
-    req: &SpecCacheRunReq<'_>,
-    prep: &SpecPrepCtx,
-    mut on_batch: F,
-) -> Result<SpecRunOutcome, EngineError>
-where
-    F: FnMut(&[i32]) -> bool,
-{
-    let mut stats = SpeculativeStats::default();
-    let mut sampler = new_sampler_from_params(req.sampling);
-    let recent_tokens = initial_recent(req.prompt_ids, req.sampling, req.max_new_tokens);
-    let tp0 = Instant::now();
-    let (tok, next_argmax) = if let Some(tok) = prep.outcome.exact_next_token {
-        stats.prefill_ms = prep.outcome.restore_ms;
-        (tok, tok)
-    } else {
-        let off = prefill_checkpoints(
-            model,
-            cache,
-            req.prompt_ids,
-            prep.outcome.cached_tokens,
-            prep.prior_lcp,
-            req.cache_plan,
-            prep.allow_nvme,
-        )?;
-        let (argmax_tok, logits_opt) =
-            prefill_tokens(model, &req.prompt_ids[off..], off, true, !prep.pure_greedy)?;
-        stats.prefill_ms = ms_since(tp0);
-        let tok = sample_or_argmax(sampler.as_mut(), argmax_tok, logits_opt, &recent_tokens);
-        if !prep.is_multimodal {
-            let _ = cache.save_checkpoint(
-                Host(model),
-                req.prompt_ids,
-                Some(argmax_tok),
-                prep.allow_nvme,
-            );
-        }
-        (tok, argmax_tok)
-    };
-    if !on_batch(&[tok]) {
-        stats.cancelled = true;
-    }
-    stats.total_emitted = 1;
-    let out = SpecRunOutput {
-        generated: vec![tok],
-        stats,
-        cache_tier: prep.outcome.cache_tier,
-        cached_tokens: prep.outcome.cached_tokens,
-        restore_ms: prep.outcome.restore_ms,
-    };
-    Ok(finish_outcome(
-        cache,
-        prep.is_multimodal,
-        req.prompt_ids,
-        out,
-        Some(next_argmax),
-    ))
-}
-
-struct MultiTokenPrefill {
-    cur_tok: i32,
-    tail_argmax: Option<i32>,
-    prefill_ms: f64,
-}
-
-fn prefill_for_multi_token_spec(
-    model: &mut LoadedModel,
-    spec: &mut SpeculativeDecoder,
-    cache: &mut PrefixCacheManager,
-    req: &SpecCacheRunReq<'_>,
-    prep: &SpecPrepCtx,
-    (sampler, recent_tokens): (
-        Option<&mut xedeek_runtime::sampler::TokenSampler>,
-        &mut Vec<i32>,
-    ),
-) -> Result<MultiTokenPrefill, EngineError> {
-    let restored_len = prep.outcome.cached_tokens;
-    if restored_len == req.prompt_ids.len() {
-        let tok = prep
-            .outcome
-            .exact_next_token
-            .ok_or_else(|| EngineError::Runtime("exact prefix hit missing next_token".into()))?;
-        return Ok(MultiTokenPrefill {
-            cur_tok: tok,
-            tail_argmax: None,
-            prefill_ms: prep.outcome.restore_ms,
-        });
-    }
-    let tp0 = Instant::now();
-    let off = prefill_checkpoints(
-        model,
-        cache,
-        req.prompt_ids,
-        restored_len,
-        prep.prior_lcp,
-        req.cache_plan,
-        prep.allow_nvme,
-    )?;
-    let (tok, argmax_tok) =
-        spec.prefill_prompt(model, &req.prompt_ids[off..], off, sampler, recent_tokens)?;
-    Ok(MultiTokenPrefill {
-        cur_tok: tok,
-        tail_argmax: Some(argmax_tok),
-        prefill_ms: ms_since(tp0),
-    })
 }
 
 /// Executes prefix-cached MTP speculative generation for `req.prompt_ids`.
@@ -242,83 +93,12 @@ where
     }
 }
 
-fn finish_early_stop_spec(
-    model: &mut LoadedModel,
-    cache: &mut PrefixCacheManager,
-    req: &SpecCacheRunReq<'_>,
-    prep: &SpecPrepCtx,
-    (cur_tok, tail_argmax, batch_ok): (i32, Option<i32>, bool),
-    (generated, mut stats): (Vec<i32>, SpeculativeStats),
-) -> SpecRunOutcome {
-    let next_argmax = tail_argmax.unwrap_or(cur_tok);
-    if !prep.is_multimodal {
-        if let Some(argmax_tok) = tail_argmax {
-            let _ = cache.save_checkpoint(
-                Host(model),
-                req.prompt_ids,
-                Some(argmax_tok),
-                prep.allow_nvme,
-            );
-        }
-    }
-    stats.cancelled = !batch_ok;
-    stats.total_emitted = 1;
-    let out = SpecRunOutput {
-        generated,
-        stats,
-        cache_tier: prep.outcome.cache_tier,
-        cached_tokens: prep.outcome.cached_tokens,
-        restore_ms: prep.outcome.restore_ms,
-    };
-    finish_outcome(
-        cache,
-        prep.is_multimodal,
-        req.prompt_ids,
-        out,
-        Some(next_argmax),
-    )
-}
-
-fn finalize_multi_token_spec(
-    cache: &mut PrefixCacheManager,
-    req: &SpecCacheRunReq<'_>,
-    prep: &SpecPrepCtx,
-    yielded: Option<(i32, usize)>,
-    (generated, recent, sampler, stats): (
-        Vec<i32>,
-        Vec<i32>,
-        Option<xedeek_runtime::sampler::TokenSampler>,
-        SpeculativeStats,
-    ),
-) -> SpecRunOutcome {
-    let restored_len = prep.outcome.cached_tokens;
-    if let Some((y_tok, y_pos)) = yielded {
-        return SpecRunOutcome::Yielded(Box::new(SpecContinuation {
-            cur_tok: y_tok,
-            cur_pos: y_pos,
-            generated,
-            recent,
-            sampler,
-            t_dec: Instant::now(),
-            stats,
-            cache_tier: prep.outcome.cache_tier,
-            cached_tokens: restored_len,
-            restore_ms: prep.outcome.restore_ms,
-        }));
-    }
-    let next_argmax = generated.last().copied().filter(|_| prep.pure_greedy);
-    let out = SpecRunOutput {
-        generated,
-        stats,
-        cache_tier: prep.outcome.cache_tier,
-        cached_tokens: restored_len,
-        restore_ms: prep.outcome.restore_ms,
-    };
-    finish_outcome(cache, prep.is_multimodal, req.prompt_ids, out, next_argmax)
-}
-
 /// Executes prefix-cached speculative generation on Slot `0`, yielding cleanly after
 /// the current committed verify round whenever `should_yield()` returns `true`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single linear prefix-cached speculative decode pipeline without single-use shuttle structs"
+)]
 pub(crate) fn run_speculative_with_cache_interruptible<F, Y>(
     model: &mut LoadedModel,
     spec: &mut SpeculativeDecoder,
@@ -334,29 +114,103 @@ where
     if req.prompt_ids.is_empty() || req.max_new_tokens == 0 {
         return Ok(SpecRunOutcome::Finished(SpecRunOutput::default()));
     }
-    let prep = prepare_prefix_for_spec(model, spec, cache, req)?;
+    let is_multimodal = model.active_multimodal.is_some();
+    let pure_greedy = req.sampling.is_pure_greedy();
+    let allow_nvme = !is_multimodal && cache.effective_allow_nvme(req.cache_plan);
+    let prior_lcp = if is_multimodal {
+        0
+    } else {
+        cache.best_recent_lcp(req.prompt_ids)
+    };
+    let outcome = if is_multimodal {
+        spec.reset_draft_context(0);
+        CacheLookupOutcome::default()
+    } else {
+        // An exact greedy hit has no pending HC. The first target-only step supplies it.
+        let o = cache.lookup_and_restore(Host(model), req.prompt_ids, !pure_greedy)?;
+        spec.reset_draft_context(o.cached_tokens);
+        o
+    };
     spec.reset_round_state();
-    if req.max_new_tokens == 1 {
-        return run_single_token_spec(model, cache, req, &prep, on_batch);
-    }
 
     let mut stats = SpeculativeStats::default();
     let mut sampler = new_sampler_from_params(req.sampling);
     let mut recent_tokens = initial_recent(req.prompt_ids, req.sampling, req.max_new_tokens);
-    let MultiTokenPrefill {
-        cur_tok,
-        tail_argmax,
-        prefill_ms,
-    } = prefill_for_multi_token_spec(
-        model,
-        spec,
-        cache,
-        req,
-        &prep,
-        (sampler.as_mut(), &mut recent_tokens),
-    )?;
+    let restored_len = outcome.cached_tokens;
+
+    if req.max_new_tokens == 1 {
+        let tp0 = Instant::now();
+        let (tok, next_argmax) = if let Some(tok) = outcome.exact_next_token {
+            stats.prefill_ms = outcome.restore_ms;
+            (tok, tok)
+        } else {
+            let off = prefill_checkpoints(
+                model,
+                cache,
+                req.prompt_ids,
+                restored_len,
+                prior_lcp,
+                req.cache_plan,
+                allow_nvme,
+            )?;
+            let (argmax_tok, logits_opt) =
+                prefill_tokens(model, &req.prompt_ids[off..], off, true, !pure_greedy)?;
+            stats.prefill_ms = ms_since(tp0);
+            let tok = sample_or_argmax(sampler.as_mut(), argmax_tok, logits_opt, &recent_tokens);
+            if !is_multimodal {
+                let _ = cache.save_checkpoint(
+                    Host(model),
+                    req.prompt_ids,
+                    Some(argmax_tok),
+                    allow_nvme,
+                );
+            }
+            (tok, argmax_tok)
+        };
+        stats.cancelled = !on_batch(&[tok]);
+        stats.total_emitted = 1;
+        let out = SpecRunOutput {
+            generated: vec![tok],
+            stats,
+            cache_tier: outcome.cache_tier,
+            cached_tokens: restored_len,
+            restore_ms: outcome.restore_ms,
+        };
+        return Ok(finish_outcome(
+            cache,
+            is_multimodal,
+            req.prompt_ids,
+            out,
+            Some(next_argmax),
+        ));
+    }
+
+    let (cur_tok, tail_argmax, prefill_ms) = if restored_len == req.prompt_ids.len() {
+        let tok = outcome
+            .exact_next_token
+            .ok_or_else(|| EngineError::Runtime("exact prefix hit missing next_token".into()))?;
+        (tok, None, outcome.restore_ms)
+    } else {
+        let tp0 = Instant::now();
+        let off = prefill_checkpoints(
+            model,
+            cache,
+            req.prompt_ids,
+            restored_len,
+            prior_lcp,
+            req.cache_plan,
+            allow_nvme,
+        )?;
+        let (tok, argmax_tok) = spec.prefill_prompt(
+            model,
+            &req.prompt_ids[off..],
+            off,
+            sampler.as_mut(),
+            &mut recent_tokens,
+        )?;
+        (tok, Some(argmax_tok), ms_since(tp0))
+    };
     stats.prefill_ms = prefill_ms;
-    let restored_len = prep.outcome.cached_tokens;
     model.step_tracker.record(StepEvent::PrefillUntracked(
         &model.step_bytes,
         restored_len,
@@ -368,28 +222,41 @@ where
     let batch_ok = on_batch(&[cur_tok]);
     model.step_tracker.record(StepEvent::FirstToken);
     if !batch_ok || req.stops.contains(cur_tok) {
-        return Ok(finish_early_stop_spec(
-            model,
+        if !is_multimodal {
+            if let Some(argmax_tok) = tail_argmax {
+                let _ = cache.save_checkpoint(
+                    Host(model),
+                    req.prompt_ids,
+                    Some(argmax_tok),
+                    allow_nvme,
+                );
+            }
+        }
+        stats.cancelled = !batch_ok;
+        stats.total_emitted = 1;
+        let out = SpecRunOutput {
+            generated,
+            stats,
+            cache_tier: outcome.cache_tier,
+            cached_tokens: restored_len,
+            restore_ms: outcome.restore_ms,
+        };
+        return Ok(finish_outcome(
             cache,
-            req,
-            &prep,
-            (cur_tok, tail_argmax, batch_ok),
-            (generated, stats),
+            is_multimodal,
+            req.prompt_ids,
+            out,
+            Some(tail_argmax.unwrap_or(cur_tok)),
         ));
     }
 
     // Stage only the BCS D2H transfer before decode mutates GPU state; assemble Vec<u8> + L2 NVMe write after decode finishes.
-    let staged_tail = (!prep.is_multimodal)
+    let staged_tail = (!is_multimodal)
         .then_some(tail_argmax)
         .flatten()
         .and_then(|argmax_tok| {
             cache
-                .stage_prompt_checkpoint(
-                    Host(model),
-                    req.prompt_ids,
-                    Some(argmax_tok),
-                    prep.allow_nvme,
-                )
+                .stage_prompt_checkpoint(Host(model), req.prompt_ids, Some(argmax_tok), allow_nvme)
                 .ok()
                 .flatten()
         });
@@ -412,12 +279,34 @@ where
     if let Some(staged) = staged_tail {
         cache.finalize_staged_checkpoint(staged);
     }
-    Ok(finalize_multi_token_spec(
+    if let Some((cur_tok, cur_pos)) = yielded {
+        return Ok(SpecRunOutcome::Yielded(Box::new(SpecContinuation {
+            cur_tok,
+            cur_pos,
+            generated,
+            recent: recent_tokens,
+            sampler,
+            t_dec: Instant::now(),
+            stats,
+            cache_tier: outcome.cache_tier,
+            cached_tokens: restored_len,
+            restore_ms: outcome.restore_ms,
+        })));
+    }
+    let next_argmax = generated.last().copied().filter(|_| pure_greedy);
+    let out = SpecRunOutput {
+        generated,
+        stats,
+        cache_tier: outcome.cache_tier,
+        cached_tokens: restored_len,
+        restore_ms: outcome.restore_ms,
+    };
+    Ok(finish_outcome(
         cache,
-        req,
-        &prep,
-        yielded,
-        (generated, recent_tokens, sampler, stats),
+        is_multimodal,
+        req.prompt_ids,
+        out,
+        next_argmax,
     ))
 }
 

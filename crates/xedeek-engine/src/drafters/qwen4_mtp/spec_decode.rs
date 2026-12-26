@@ -281,7 +281,7 @@ impl SpeculativeDecoder {
         )?;
         let yielded =
             (out == SpecLoopOutcome::Yielded).then_some((loop_state.cur_tok, loop_state.cur_pos));
-        self.vws.wait_pending_promo(model)?;
+        model.moe.wait_pending_promo()?;
         stats.decode_ms += ms_since(t_dec0);
         Ok(yielded)
     }
@@ -485,7 +485,7 @@ impl SpecSession for FlashNextSpecSession<'_> {
         recent: &[i32],
     ) -> Result<i32, EngineError> {
         // Drain any in-flight VerifyCopy EPLB promotion before M=1 decode touches slot tables or staging.
-        self.vws.wait_pending_promo(self.model)?;
+        self.model.moe.wait_pending_promo()?;
         let next = decode_target_only(sampler, recent, |want_logits| {
             forward_single_token(
                 self.model,

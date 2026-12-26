@@ -20,8 +20,10 @@ use xedeek_l0::{
 use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
-use crate::model_loader::open_routed_safetensors;
-use crate::moe::{alloc_hot_experts, upload_initial_hot_experts, HotExpertSlices};
+use crate::model_loader::open_routed_checkpoint;
+use crate::moe::{
+    load_routed_experts_pass, ExpertSeedPolicy, HotExpertSlices, RoutedExpertPassSpec,
+};
 use crate::EngineError;
 
 use super::{
@@ -44,91 +46,83 @@ impl InklingRunner {
     /// Loads a real `Inkling-2-Mini` HuggingFace Safetensors directory 100% into VRAM.
     pub fn load(hf_dir: impl AsRef<Path>, opts: &InklingLoadOptions) -> Result<Self, EngineError> {
         let t0 = Instant::now();
-        open_routed_safetensors(
-            hf_dir.as_ref(),
-            EngineRoute::InklingSoL,
-            "inkling-2-mini",
-            |manifest, source, loader, plan, model_name| {
-                let llm_prefix = manifest
-                    .layer_prefix
-                    .strip_suffix(".layers.")
-                    .unwrap_or("model")
-                    .to_owned();
-                if !loader.has(&format!("{llm_prefix}.embed_norm.weight")) {
-                    return Err(EngineError::Runtime(
-                        "InklingRunner requires a real Inkling-2-Mini looped MoE HF directory"
-                            .into(),
-                    ));
-                }
+        let (manifest, source, plan, model_name) =
+            open_routed_checkpoint(hf_dir.as_ref(), EngineRoute::InklingSoL, "inkling-2-mini")?;
+        let loader = source
+            .as_safetensors()
+            .ok_or_else(|| EngineError::Runtime("inkling-2-mini requires Safetensors".into()))?;
+        let llm_prefix = manifest
+            .layer_prefix
+            .strip_suffix(".layers.")
+            .unwrap_or("model")
+            .to_owned();
+        if !loader.has(&format!("{llm_prefix}.embed_norm.weight")) {
+            return Err(EngineError::Runtime(
+                "InklingRunner requires a real Inkling-2-Mini looped MoE HF directory".into(),
+            ));
+        }
 
-                let cfg = manifest.config;
-                let ctx = L0Context::new()?;
-                let mut runtime = L0Runtime::new(ctx.clone());
-                let catalog = KernelCatalog::load_units_from_dir(
-                    &ctx,
-                    &opts.kernels_dir,
-                    INKLING_KERNEL_UNITS,
-                )?;
-                let max_ctx = opts.max_ctx.clamp(1, cfg.max_position_embeddings as usize);
-                let attnres_block_size = match plan.residual {
-                    ResidualSpec::AttnRes { block_size } => block_size as usize,
-                    _ => 6,
-                };
+        let cfg = manifest.config;
+        let ctx = L0Context::new()?;
+        let mut runtime = L0Runtime::new(ctx.clone());
+        let catalog =
+            KernelCatalog::load_units_from_dir(&ctx, &opts.kernels_dir, INKLING_KERNEL_UNITS)?;
+        let max_ctx = opts.max_ctx.clamp(1, cfg.max_position_embeddings as usize);
+        let attnres_block_size = match plan.residual {
+            ResidualSpec::AttnRes { block_size } => block_size as usize,
+            _ => 6,
+        };
 
-                let (embed_key, h_embed_tokens) =
-                    load_inkling_embed_host(&ctx, loader, &llm_prefix)?;
-                let (weight_arena, globals, layers, max_qrgs_rows) = load_weights_arena(
-                    &ctx,
-                    runtime.compute()?,
-                    source,
-                    loader,
-                    &cfg,
-                    (&llm_prefix, &manifest.layer_prefix, embed_key),
-                    attnres_block_size,
-                )?;
-                let (kv_arena, mut workspace_arena, ws, visits) =
-                    alloc_runtime_arenas(&ctx, &plan, &cfg, max_ctx, max_qrgs_rows)?;
-                init_identity_slot_table(
-                    &ctx,
-                    runtime.compute()?,
-                    &mut workspace_arena,
-                    ws.d_slot_table_id,
-                    cfg.num_experts as usize,
-                )?;
-                let vram_bytes = (weight_arena.total_allocated_bytes()
-                    + kv_arena.total_allocated_bytes()
-                    + workspace_arena.total_allocated_bytes())
-                    as u64;
+        let (embed_key, h_embed_tokens) = load_inkling_embed_host(&ctx, loader, &llm_prefix)?;
+        let (weight_arena, globals, layers, max_qrgs_rows) = load_weights_arena(
+            &ctx,
+            runtime.compute()?,
+            &source,
+            loader,
+            &cfg,
+            (&llm_prefix, &manifest.layer_prefix, embed_key),
+            attnres_block_size,
+        )?;
+        let (kv_arena, mut workspace_arena, ws, visits) =
+            alloc_runtime_arenas(&ctx, &plan, &cfg, max_ctx, max_qrgs_rows)?;
+        init_identity_slot_table(
+            &ctx,
+            runtime.compute()?,
+            &mut workspace_arena,
+            ws.d_slot_table_id,
+            cfg.num_experts as usize,
+        )?;
+        let vram_bytes = (weight_arena.total_allocated_bytes()
+            + kv_arena.total_allocated_bytes()
+            + workspace_arena.total_allocated_bytes()) as u64;
 
-                let active_vocab = cfg.active_lm_head_vocab as usize;
-                let mut runner = Self {
-                    model_name,
-                    h_io_buf: PinnedHostBuffer::alloc_aligned(&ctx, (INKLING_BATCH_M + 2) * 4)?,
-                    h_logits_f32: PinnedHostBuffer::alloc_aligned(&ctx, active_vocab * 4)?,
-                    runtime,
-                    catalog,
-                    cfg,
-                    max_ctx,
-                    attnres_block_size,
-                    load_ms: 0.0,
-                    vram_bytes,
-                    weight_arena,
-                    kv_arena,
-                    workspace_arena,
-                    h_embed_tokens,
-                    globals,
-                    layers,
-                    visits,
-                    ws,
-                    moe_top_p: opts.moe_top_p.clamp(0.01, 1.0),
-                    moe_min_k: opts.moe_min_k.clamp(1, cfg.num_experts_per_tok as usize),
-                    moe_k_eff_calls: 0,
-                };
-                runner.reset_state()?;
-                runner.load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                Ok(runner)
-            },
-        )
+        let active_vocab = cfg.active_lm_head_vocab as usize;
+        let mut runner = Self {
+            model_name,
+            h_io_buf: PinnedHostBuffer::alloc_aligned(&ctx, (INKLING_BATCH_M + 2) * 4)?,
+            h_logits_f32: PinnedHostBuffer::alloc_aligned(&ctx, active_vocab * 4)?,
+            runtime,
+            catalog,
+            cfg,
+            max_ctx,
+            attnres_block_size,
+            load_ms: 0.0,
+            vram_bytes,
+            weight_arena,
+            kv_arena,
+            workspace_arena,
+            h_embed_tokens,
+            globals,
+            layers,
+            visits,
+            ws,
+            moe_top_p: opts.moe_top_p.clamp(0.01, 1.0),
+            moe_min_k: opts.moe_min_k.clamp(1, cfg.num_experts_per_tok as usize),
+            moe_k_eff_calls: 0,
+        };
+        runner.reset_state()?;
+        runner.load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(runner)
     }
 }
 
@@ -320,14 +314,24 @@ fn load_layer_experts(
     } else {
         ExpertQuant::W4A16G128
     };
-    let lens = ExpertByteLens::compute(quant, quant, hidden, moe_inter);
-    let experts = alloc_hot_experts(p, num_experts, lens, (quant, quant))?;
-    p.upload_with(|arena, list, ring| {
-        let (gu_bank, dn_bank) =
-            load_inkling_experts_layer(loader, layer_prefix, l, num_experts, moe_inter, hidden)?;
-        let eids: Vec<u32> = (0..num_experts as u32).collect();
-        upload_initial_hot_experts(arena, list, ring, &experts, &eids, &gu_bank, &dn_bank, lens)
-    })?;
+    let spec = RoutedExpertPassSpec::new(
+        num_experts,
+        hidden,
+        num_experts,
+        (quant, quant),
+        ExpertByteLens::compute(quant, quant, hidden, moe_inter),
+    );
+    let (experts, _) =
+        load_routed_experts_pass(p, &spec, ExpertSeedPolicy::Identity, None, || {
+            Ok(load_inkling_experts_layer(
+                loader,
+                layer_prefix,
+                l,
+                num_experts,
+                moe_inter,
+                hidden,
+            )?)
+        })?;
     Ok((quant, experts))
 }
 

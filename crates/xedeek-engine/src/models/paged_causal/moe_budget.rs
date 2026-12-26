@@ -3,7 +3,7 @@
 use xedeek_core::{ModelConfig, TensorDType, WeightQuant};
 
 use crate::kv::paged::PagedKvConfig;
-use crate::policy::compute_auto_vram_cap_bytes;
+use crate::policy::device_vram_cap;
 use crate::EngineError;
 
 use super::types::{PagedCausalOptions, MAX_PAGED_CAUSAL_BATCH_SIZE};
@@ -41,17 +41,12 @@ pub(crate) fn resolve_vram_budget(
     max_ctx: usize,
     device_total_vram_bytes: u64,
 ) -> Result<MoeBudgetPlan, EngineError> {
-    let total_vram = usize::try_from(device_total_vram_bytes).unwrap_or(usize::MAX);
-    let explicit_cap = opts
-        .vram_cap_bytes
-        .map_or(0, |b| usize::try_from(b).unwrap_or(usize::MAX));
-    let eff_cap = compute_auto_vram_cap_bytes(
-        total_vram,
-        total_vram,
+    let eff_cap = device_vram_cap(
+        device_total_vram_bytes,
         opts.vram_headroom_bytes,
-        explicit_cap,
-        usize::try_from(opts.vram_extra_reserve_bytes).unwrap_or(usize::MAX),
-    ) as u64;
+        opts.vram_cap_bytes,
+        opts.vram_extra_reserve_bytes,
+    );
     let eff_cap_usize = eff_cap as usize;
     let (total_e, n_layers, hidden) = (
         cfg.num_experts as usize,
@@ -70,16 +65,17 @@ pub(crate) fn resolve_vram_budget(
         .saturating_add(max_slots * per_slot_pages * 4)
         .saturating_add(WORKSPACE_BUDGET_MARGIN_BYTES);
     let slot_all = n_layers * expert_bytes;
-    let hot_cap = if let Some(explicit) = opts.hot_experts_per_layer {
-        explicit.min(total_e)
-    } else {
-        let base_fixed = non_kv_fixed.saturating_add(min_shared_pages.saturating_mul(page_bytes));
-        if eff_cap_usize > base_fixed && slot_all > 0 {
-            ((eff_cap_usize - base_fixed) / slot_all).min(total_e)
-        } else {
-            0
-        }
-    };
+    let base_fixed = non_kv_fixed.saturating_add(min_shared_pages.saturating_mul(page_bytes));
+    let hot_cap = opts.hot_experts_per_layer.map_or_else(
+        || {
+            eff_cap_usize
+                .saturating_sub(base_fixed)
+                .checked_div(slot_all)
+                .unwrap_or(0)
+                .min(total_e)
+        },
+        |explicit| explicit.min(total_e),
+    );
     let avail_for_kv =
         eff_cap_usize.saturating_sub(non_kv_fixed.saturating_add(hot_cap.saturating_mul(slot_all)));
     let shared_kv_pages = avail_for_kv

@@ -52,8 +52,9 @@ pub use makespan::{
     HeterogeneousMakespanPlanner, Placement, StageCalibration, TopologyMemory,
 };
 pub use residency::{
-    compute_greedy_waterfill_caps, compute_nonuniform_layer_caps, ExpertResidencyConfig,
-    ExpertResidencyTracker, LayerResidencyStats, SwapDecision,
+    compute_greedy_waterfill_caps, compute_nonuniform_layer_caps, plan_nonuniform_hot_caps,
+    ExpertResidencyConfig, ExpertResidencyTracker, LayerResidencyStats, SwapDecision,
+    QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS,
 };
 pub use spec_roofline::{
     estimate_active_and_total_bytes, estimate_active_and_total_bytes_for_dtype,
@@ -90,6 +91,25 @@ pub fn compute_auto_vram_cap_bytes(
         cap = cap.min(global_mem_bytes);
     }
     cap.saturating_sub(extra_reserve_bytes)
+}
+
+/// Computes the effective VRAM cap for a device given headroom, optional override, and extra reserve.
+#[must_use]
+pub(crate) fn device_vram_cap(
+    total_vram_bytes: u64,
+    headroom_bytes: usize,
+    cap_override: Option<u64>,
+    extra_reserve_bytes: u64,
+) -> u64 {
+    let to_usize = |b| usize::try_from(b).unwrap_or(usize::MAX);
+    let global_mem = to_usize(total_vram_bytes);
+    compute_auto_vram_cap_bytes(
+        global_mem,
+        global_mem,
+        headroom_bytes,
+        cap_override.map_or(0, to_usize),
+        to_usize(extra_reserve_bytes),
+    ) as u64
 }
 
 /// Errors returned by policy validation, DFlash2 selection, makespan planning,

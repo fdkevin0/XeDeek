@@ -7,6 +7,8 @@ use core::mem::{align_of, offset_of, size_of};
 
 /// Maximum prefill chunk token count (`512`).
 pub const PREFILL_CHUNK_M: usize = 512;
+/// Maximum PCIe cold-miss staging slots per prefill wave (`16`).
+pub const MAX_PCIE_MISSES: usize = 16;
 /// Maximum experts routed per token across C++ kernel ABI structs.
 pub const MAX_ROUTED_EXPERTS_CAP: usize = 16;
 /// GPU Top-K candidates extracted per verified token (`<= 4 KB` D2H).
@@ -75,7 +77,6 @@ pub(super) const DEV_HOT_META_TOK_PAIRS_OFF: usize =
 pub(crate) const DEV_HOT_META_SIZE_BYTES: usize = size_of::<DeviceHotBatchMeta>();
 pub(crate) const SIZEOF_MOE_BATCH_META: usize = offset_of!(DeviceHotBatchMeta, num_groups);
 pub(crate) const SIZEOF_ROUTED_PACK: usize = size_of::<RoutedPack>();
-pub(crate) const SIZEOF_DISPATCH_PACK: usize = size_of::<DispatchPack>();
 
 /// Per-token routed expert list captured during speculative verification.
 #[derive(Debug, Clone, Copy, Default)]
@@ -242,6 +243,17 @@ pub(crate) struct GpuColdEntry {
     pub(crate) eid: usize,
     pub(crate) off: usize,
     pub(crate) cnt: usize,
+}
+
+/// Decodes `(ids, wts, keff)` slices from a raw `SIZEOF_BATCH_ROUTED_PACK` buffer.
+#[inline]
+pub(crate) fn batch_routed_slices(b: &[u8]) -> (&[i32], &[f32], &[i32]) {
+    let b = &b[..SIZEOF_BATCH_ROUTED_PACK];
+    (
+        bytemuck::cast_slice(&b[..BATCH_ROUTED_WTS_OFF]),
+        bytemuck::cast_slice(&b[BATCH_ROUTED_WTS_OFF..BATCH_ROUTED_KEFF_OFF]),
+        bytemuck::cast_slice(&b[BATCH_ROUTED_KEFF_OFF..SIZEOF_BATCH_ROUTED_PACK]),
+    )
 }
 
 /// Reusable zero-alloc flat CSR routing and makespan scratch buffers for prefill MoE execution.

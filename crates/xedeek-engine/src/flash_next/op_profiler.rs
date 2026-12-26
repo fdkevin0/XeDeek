@@ -47,10 +47,8 @@ pub fn compute_op_bytes_per_tok(model: &LoadedModel, pos: usize) -> [u64; NUM_OP
         u64::from(model.config.hidden_size),
         u64::from(model.config.num_experts_per_tok),
     );
-    let (gu_b, dn_b) = (
-        model.expert_lens.gu_bytes() as u64,
-        model.expert_lens.dn_bytes() as u64,
-    );
+    let lens = model.moe.expert_lens();
+    let (gu_b, dn_b) = (lens.gu_bytes() as u64, lens.dn_bytes() as u64);
 
     for dl in model.layers.iter() {
         add_dhc(&dl.attn_hc.dhc, &mut b);

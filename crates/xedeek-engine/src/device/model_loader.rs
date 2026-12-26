@@ -1,6 +1,9 @@
 //! Shared [`CheckpointSource`] (HuggingFace Safetensors & GGUF) -> Level Zero arena loading,
 //! RoPE table synthesis, embedding staging, and QKV/MLP projection dispatch helpers across runners.
 
+#[path = "flash_budget.rs"]
+pub(crate) mod flash_budget;
+
 use std::path::Path;
 
 use xedeek_core::arch::{EngineRoute, ModelPlan, TensorNamingSpec};
@@ -22,8 +25,16 @@ use crate::linear_dispatch::{
     dispatch_qkv_nvfp4_arena, dispatch_shared_gu_silu, LinearWeight, LinearWeightRef, WeightQuant,
 };
 use crate::lm_head::LmHeadDevice;
-use crate::policy::compute_auto_vram_cap_bytes;
+use crate::moe::SharedExpertWeights;
+use crate::policy::device_vram_cap;
 use crate::EngineError;
+
+#[inline]
+fn has_proj(loader: &SafetensorsLoader, prefix: &str) -> bool {
+    loader.has(&format!("{prefix}.weight"))
+        || loader.has(&format!("{prefix}.qweight"))
+        || loader.has(&format!("{prefix}.weight_packed"))
+}
 
 /// Inspects a checkpoint directory, lowers its config into a validated [`ModelPlan`], verifies
 /// `plan.route() == expected`, and opens [`CheckpointSource`] alongside the display `model_name`.
@@ -50,31 +61,11 @@ pub(crate) fn open_routed_checkpoint(
     Ok((manifest, source, plan, name))
 }
 
-/// Inspects and routes a Safetensors checkpoint directory, passing the opened manifest, source,
-/// Safetensors loader, validated [`ModelPlan`], and display name into `f`.
-pub(crate) fn open_routed_safetensors<T>(
-    model_path: &Path,
-    expected: EngineRoute,
-    default_name: &str,
-    f: impl FnOnce(
-        HfDirManifest,
-        &CheckpointSource,
-        &SafetensorsLoader,
-        ModelPlan,
-        String,
-    ) -> Result<T, EngineError>,
-) -> Result<T, EngineError> {
-    let (manifest, source, plan, name) =
-        open_routed_checkpoint(model_path, expected, default_name)?;
-    let loader = source.as_safetensors().ok_or_else(|| {
-        EngineError::Runtime(format!(
-            "{default_name} requires a Safetensors checkpoint directory"
-        ))
-    })?;
-    f(manifest, &source, loader, plan, name)
-}
-
 /// Computes `(vram_cap_bytes, hot_experts_per_layer)` for a hybrid hot/cold MoE runner.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes effective VRAM cap and auto hot-expert capacity from device budget parameters"
+)]
 pub(crate) fn plan_moe_vram_budget(
     ctx: &L0Context,
     fixed_vram: u64,
@@ -83,15 +74,14 @@ pub(crate) fn plan_moe_vram_budget(
     req_hot: Option<usize>,
     cap_override: Option<u64>,
     headroom_bytes: usize,
+    extra_reserve_bytes: u64,
 ) -> (u64, usize) {
-    let global_mem = usize::try_from(ctx.device_info().total_vram_bytes).unwrap_or(usize::MAX);
-    let vram_cap = compute_auto_vram_cap_bytes(
-        global_mem,
-        global_mem,
+    let vram_cap = device_vram_cap(
+        ctx.device_info().total_vram_bytes,
         headroom_bytes,
-        cap_override.map_or(0, |b| usize::try_from(b).unwrap_or(usize::MAX)),
-        0,
-    ) as u64;
+        cap_override,
+        extra_reserve_bytes,
+    );
     let auto_hot = vram_cap
         .saturating_sub(fixed_vram)
         .checked_div(per_slot_vram)
@@ -124,7 +114,7 @@ pub(crate) fn upload_rope_tables_buf(
 }
 
 /// Stages FP16 embedding rows for `toks` from host `embed_mmap` into `stage`, returning byte count.
-pub(crate) fn stage_embed_rows(
+fn stage_embed_rows(
     embed_mmap: &[u8],
     vocab_size: u32,
     hidden: usize,
@@ -189,38 +179,36 @@ pub(crate) fn embed_and_lm_keys(
     ))
 }
 
-/// Loads FP16 host embeddings (`0 B` VRAM) and GPU `LmHeadDevice` honoring optional custom
-/// [`TensorNamingSpec`] keys, target `head_dtype`, `fp8_block`, and packed shape validation.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared embedding + LM head loader across Safetensors, GGUF, and ModelPlan targets"
-)]
-pub(crate) fn load_embed_and_lm_head(
+fn load_embed_bytes(
     source: &CheckpointSource,
-    ctx: &L0Context,
-    list: &mut ImmediateList,
     naming: Option<&TensorNamingSpec>,
-    head_dtype: TensorDType,
-    fp8_block: (usize, usize),
-    cfg: &ModelConfig,
-    max_lm_batch: usize,
-) -> Result<(Vec<u8>, LmHeadDevice), EngineError> {
-    let hidden = cfg.hidden_size as usize;
-    let (embed_key, embed_tokens_f16) = match naming {
+    vocab_size: usize,
+    hidden: usize,
+) -> Result<Vec<u8>, EngineError> {
+    let (embed_key, bytes) = match naming {
         Some(n) if !source.is_gguf() => (
             n.embed_key.as_str(),
             source.load_tensor_f16_bytes(&n.embed_key)?.1,
         ),
         _ => ("embed_tokens", source.load_embed_tokens_f16()?.1),
     };
-    if embed_tokens_f16.len() != cfg.vocab_size as usize * hidden * 2 {
+    if bytes.len() != vocab_size * hidden * 2 {
         return Err(EngineError::InvalidInput(format!(
-            "{embed_key} byte len {} does not match [{}, {hidden}] FP16",
-            embed_tokens_f16.len(),
-            cfg.vocab_size
+            "{embed_key} byte len {} does not match [{vocab_size}, {hidden}] FP16",
+            bytes.len()
         )));
     }
-    let (lm_name, lm_packed, expected_rows) = match naming {
+    Ok(bytes)
+}
+
+fn load_lm_head_packed(
+    source: &CheckpointSource,
+    naming: Option<&TensorNamingSpec>,
+    head_dtype: TensorDType,
+    fp8_block: (usize, usize),
+    cfg: &ModelConfig,
+) -> Result<xedeek_hf::PackedLinear, EngineError> {
+    let (name, packed, rows) = match naming {
         Some(n) if !source.is_gguf() => {
             let prefix = n
                 .lm_head_key
@@ -243,7 +231,33 @@ pub(crate) fn load_embed_and_lm_head(
             },
         ),
     };
-    check_packed_shape(lm_name, &lm_packed, expected_rows, hidden)?;
+    check_packed_shape(name, &packed, rows, cfg.hidden_size as usize)?;
+    Ok(packed)
+}
+
+/// Loads FP16 host embeddings (`0 B` VRAM) and GPU `LmHeadDevice` honoring optional custom
+/// [`TensorNamingSpec`] keys, target `head_dtype`, `fp8_block`, and packed shape validation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared embedding + LM head loader across Safetensors, GGUF, and ModelPlan targets"
+)]
+pub(crate) fn load_embed_and_lm_head(
+    source: &CheckpointSource,
+    ctx: &L0Context,
+    list: &mut ImmediateList,
+    naming: Option<&TensorNamingSpec>,
+    head_dtype: TensorDType,
+    fp8_block: (usize, usize),
+    cfg: &ModelConfig,
+    max_lm_batch: usize,
+) -> Result<(Vec<u8>, LmHeadDevice), EngineError> {
+    let embed_tokens_f16 = load_embed_bytes(
+        source,
+        naming,
+        cfg.vocab_size as usize,
+        cfg.hidden_size as usize,
+    )?;
+    let lm_packed = load_lm_head_packed(source, naming, head_dtype, fp8_block, cfg)?;
     let active_vocab = (cfg.active_lm_head_vocab as usize).min(lm_packed.rows());
     let lm_head = LmHeadDevice::load_from_packed_with_active_vocab(
         ctx,
@@ -253,28 +267,6 @@ pub(crate) fn load_embed_and_lm_head(
         max_lm_batch,
     )?;
     Ok((embed_tokens_f16, lm_head))
-}
-
-/// Compact telemetry/fingerprint label summarizing dense head and projection weight formats.
-pub(crate) fn dense_weight_label(
-    head: WeightQuant,
-    mut projections: impl Iterator<Item = WeightQuant>,
-) -> &'static str {
-    let body = projections
-        .next()
-        .filter(|first| projections.all(|q| q == *first));
-    use WeightQuant::{Nvfp4G16 as Nv, W4A16G32Asym as W4G32, F16, Q8G128 as Q8, W4A16G128 as W4};
-    match (head, body) {
-        (F16, Some(F16)) => "dense_f16",
-        (Q8, Some(Q8)) => "dense_q8",
-        (W4, Some(W4)) => "dense_w4a16",
-        (W4G32, Some(W4G32)) => "dense_w4a16_g32_asym",
-        (Q8, Some(W4G32)) => "dense_w4a16_g32_asym_head_q8",
-        (Nv, Some(Nv)) => "dense_nvfp4",
-        (Q8, Some(W4)) => "dense_w4a16_head_q8",
-        (F16, Some(W4)) => "dense_w4a16_head_f16",
-        _ => "dense_mixed",
-    }
 }
 
 /// Device-resident fused QKV weight with optional FP16 bias and up to three global scales.
@@ -439,18 +431,18 @@ pub(crate) struct DenseMlpWeights {
 }
 
 impl DenseMlpWeights {
-    /// Declarative two-pass reserve/upload for fused `gate_up` + `down` MLP weights.
+    /// Declarative two-pass reserve/upload for fused `gate_up` + `down` MLP weights at `prefix`.
     pub(crate) fn load_pass(
         p: &mut WeightPass<'_>,
-        lp: &str,
+        prefix: &str,
         inter: usize,
         hidden: usize,
         fallback: TensorDType,
     ) -> Result<Self, EngineError> {
         let (gp, up_p, dp) = (
-            format!("{lp}.mlp.gate_proj"),
-            format!("{lp}.mlp.up_proj"),
-            format!("{lp}.mlp.down_proj"),
+            format!("{prefix}.gate_proj"),
+            format!("{prefix}.up_proj"),
+            format!("{prefix}.down_proj"),
         );
         let src = p.source()?;
         let (aw, as_, alloc_gs) = if p.is_upload() {
@@ -466,7 +458,7 @@ impl DenseMlpWeights {
         };
         let (gate_up_quant, gate_up_w, gate_up_s, gate_up_gs) = if p.is_upload() {
             let gu = src.load_fused_gate_up(&gp, &up_p, fallback, p.fp8_block())?;
-            check_packed_shape(&format!("{lp}.mlp.gate_up"), &gu, 2 * inter, hidden)?;
+            check_packed_shape(&format!("{prefix}.gate_up"), &gu, 2 * inter, hidden)?;
             let w = p.upload_alloc(aw, gu.qweight_bytes())?;
             let s = p.upload_alloc(as_, gu.scale_bytes())?;
             let q = WeightQuant::from_tensor_dtype(gu.dtype())?;
@@ -493,6 +485,31 @@ impl DenseMlpWeights {
         })
     }
 
+    fn dispatch_q8_half<S: ComputeSink + ?Sized>(
+        &self,
+        (cat, weight_arena, ws_arena): (&KernelCatalog, &DeviceArena, &mut DeviceArena),
+        sink: &mut S,
+        (d_norm, d_out): (DevSlice, DevSlice),
+        (w_off, s_off): (usize, usize),
+        (m, inter, hidden): (i32, i32, i32),
+    ) -> Result<(), EngineError> {
+        let (m_u, i_u, h_u) = (m as usize, inter as usize, hidden as usize);
+        let mut scope = ws_arena.disjoint_scope();
+        let x = d_norm.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
+        let out = d_out.borrow_mut::<u16>(&mut scope, m_u * i_u)?;
+        LinearWeightRef::from_slices(
+            WeightQuant::Q8G128,
+            weight_arena,
+            self.gate_up_w.offset_bytes(w_off),
+            self.gate_up_s.offset_bytes(s_off),
+            1.0,
+            inter,
+            hidden,
+        )?
+        .dispatch(cat, sink, x, out, TypedResidual::None, m)?;
+        Ok(())
+    }
+
     /// Runs `gate_up+SwiGLU -> down(d_mlp_mid) + d_res_add -> d_out` from pre-normalized `d_norm`.
     #[expect(
         clippy::too_many_arguments,
@@ -514,81 +531,38 @@ impl DenseMlpWeights {
         hidden: i32,
         inter: i32,
     ) -> Result<(), EngineError> {
-        if self.gate_up_quant == WeightQuant::Q8G128 && m > 8 {
-            if let Some(up_slice) = d_mlp_up.filter(|s| s.addr() != 0) {
-                let (m_u, inter_u, h_u) = (m as usize, inter as usize, hidden as usize);
-                let half_qw = WeightQuant::Q8G128.qweight_bytes(inter_u, h_u);
-                let half_sc = WeightQuant::Q8G128.scale_bytes(inter_u, h_u);
-                {
-                    let mut scope = ws_arena.disjoint_scope();
-                    let x = d_norm.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
-                    let gate_out = d_mlp_mid.borrow_mut::<u16>(&mut scope, m_u * inter_u)?;
-                    LinearWeightRef::from_slices(
-                        WeightQuant::Q8G128,
-                        weight_arena,
-                        self.gate_up_w,
-                        self.gate_up_s,
-                        1.0,
-                        inter,
-                        hidden,
-                    )?
-                    .dispatch(
-                        catalog,
-                        sink,
-                        x,
-                        gate_out,
-                        TypedResidual::None,
-                        m,
-                    )?;
-                }
-                {
-                    let mut scope = ws_arena.disjoint_scope();
-                    let x = d_norm.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
-                    let up_out = up_slice.borrow_mut::<u16>(&mut scope, m_u * inter_u)?;
-                    LinearWeightRef::from_slices(
-                        WeightQuant::Q8G128,
-                        weight_arena,
-                        self.gate_up_w.offset_bytes(half_qw),
-                        self.gate_up_s.offset_bytes(half_sc),
-                        1.0,
-                        inter,
-                        hidden,
-                    )?
-                    .dispatch(
-                        catalog,
-                        sink,
-                        x,
-                        up_out,
-                        TypedResidual::None,
-                        m,
-                    )?;
-                }
-                MlaKernels::new(catalog).silu_mul_f16(
-                    sink,
-                    d_mlp_mid.addr(),
-                    up_slice.addr(),
-                    d_mlp_mid.addr(),
-                    m,
-                    inter,
-                    None,
-                    &[],
-                )?;
-            } else {
-                dispatch_shared_gu_silu(
-                    catalog,
-                    sink,
-                    self.gate_up_quant,
-                    d_norm.addr(),
-                    self.gate_up_w.addr(),
-                    self.gate_up_s.addr(),
-                    self.gate_up_gs.addr(),
-                    nvfp4_seq,
-                    d_mlp_mid.addr(),
-                    m,
-                    inter,
-                    hidden,
-                )?;
-            }
+        if let Some(up_slice) =
+            d_mlp_up.filter(|s| self.gate_up_quant == WeightQuant::Q8G128 && m > 8 && s.addr() != 0)
+        {
+            let (iu, hu) = (inter as usize, hidden as usize);
+            let (qw, sc) = (
+                WeightQuant::Q8G128.qweight_bytes(iu, hu),
+                WeightQuant::Q8G128.scale_bytes(iu, hu),
+            );
+            self.dispatch_q8_half(
+                (catalog, weight_arena, ws_arena),
+                sink,
+                (d_norm, d_mlp_mid),
+                (0, 0),
+                (m, inter, hidden),
+            )?;
+            self.dispatch_q8_half(
+                (catalog, weight_arena, ws_arena),
+                sink,
+                (d_norm, up_slice),
+                (qw, sc),
+                (m, inter, hidden),
+            )?;
+            MlaKernels::new(catalog).silu_mul_f16(
+                sink,
+                d_mlp_mid.addr(),
+                up_slice.addr(),
+                d_mlp_mid.addr(),
+                m,
+                inter,
+                None,
+                &[],
+            )?;
         } else {
             dispatch_shared_gu_silu(
                 catalog,
@@ -615,8 +589,36 @@ impl DenseMlpWeights {
         )?;
         Ok(())
     }
+}
 
-    pub(crate) fn formats(&self) -> [WeightQuant; 2] {
-        [self.gate_up_quant, self.down.quant]
+/// Declarative two-pass reserve/upload for an optional MoE shared expert (`mlp.shared_expert` +
+/// optional `mlp.shared_expert_gate.weight`).
+pub(crate) fn load_shared_expert_pass(
+    p: &mut WeightPass<'_>,
+    cfg: &ModelConfig,
+    fallback: TensorDType,
+) -> Result<Option<SharedExpertWeights>, EngineError> {
+    let loader = p.loader()?;
+    let (sh_g, sh_u) = (
+        p.key("mlp.shared_expert.gate_proj").into_owned(),
+        p.key("mlp.shared_expert.up_proj").into_owned(),
+    );
+    if !has_proj(loader, &sh_g) || !has_proj(loader, &sh_u) {
+        return Ok(None);
     }
+    let (h, si) = (cfg.hidden_size as usize, cfg.shared_inter.max(128) as usize);
+    let prefix = p.key("mlp.shared_expert").into_owned();
+    let mlp = p.with_prefix("", |p| {
+        DenseMlpWeights::load_pass(p, &prefix, si, h, fallback)
+    })?;
+    let has_sgw = p.loader()?.has(&p.key("mlp.shared_expert_gate.weight"));
+    let gate_w = p.f16_if(has_sgw, "mlp.shared_expert_gate.weight", h)?;
+    Ok(Some(SharedExpertWeights {
+        gu_quant: mlp.gate_up_quant,
+        gu_w: mlp.gate_up_w,
+        gu_s: mlp.gate_up_s,
+        gu_gs: mlp.gate_up_gs,
+        dn: mlp.down,
+        gate_w,
+    }))
 }
