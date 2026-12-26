@@ -907,7 +907,7 @@ fn upload_eagle3_weights(
                 q_dim,
             )?;
             let mlp_norm = p.norm(&format!("{lp}.post_attention_layernorm.weight"), false, h)?;
-            let mlp = DenseMlpWeights::load_pass(p, lp, inter, h, w4)?;
+            let mlp = DenseMlpWeights::load_pass(p, &format!("{lp}.mlp"), inter, h, w4)?;
             Ok(Eagle3Weights {
                 fc,
                 final_norm,

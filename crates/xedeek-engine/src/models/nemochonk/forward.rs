@@ -750,7 +750,7 @@ pub(crate) fn dispatch_nemochonk_trunk<B: NemoChonkLayerBackend>(
 impl NemoChonkTarget {
     /// Resets all GDP conv/recurrent states and DSA/MTP KV caches to zero.
     pub(crate) fn reset_recurrent_and_kv_state(&mut self) -> Result<(), EngineError> {
-        self.moe_exec.drain_pending_promo()?;
+        self.moe_exec.wait_pending_promo()?;
         {
             let list = self.runtime.compute()?;
             self.state_arena
@@ -1106,7 +1106,7 @@ impl NemoChonkTarget {
         out_vals: &mut [f32],
         out_ids: &mut [i32],
     ) -> Result<(), EngineError> {
-        self.moe_exec.drain_pending_promo()?;
+        self.moe_exec.wait_pending_promo()?;
         let m = tokens.len();
         if m > 1 {
             self.snapshot_gdp_conv_pre()?;

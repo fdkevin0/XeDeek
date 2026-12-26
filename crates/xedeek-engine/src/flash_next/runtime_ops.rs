@@ -8,9 +8,7 @@ use crate::flash_next::model_types::{
     BatchDecodeScratch, DevSlice, DynamicHcDeviceWeights, LoadedModel, RuntimeStaging,
     WorkspaceSlices,
 };
-use crate::kv::tiered::host_sparse::{
-    migrate_vram_kv_to_host, plan_kv_backing_action, sync_pool_page_table, KvBackingAction,
-};
+use crate::kv::tiered::host_sparse::ensure_slot_kv_backing;
 use crate::lm_head::{BatchLmOut, LmHeadWsSlices, TargetLmCtx};
 use crate::multimodal::ActiveMultimodalState;
 use crate::ple::runtime::{PleExecEnv, PleStage, PleTarget, PleWsSlices, MAX_PLE_BATCH_SLOTS};
@@ -26,32 +24,11 @@ pub(crate) fn sync_kv_page_table_slot(
     let Some(pool) = model.kv_pool.as_mut() else {
         return Ok(());
     };
-    let stage = pool
-        .h_pt_stage
-        .get_mut(slot)
-        .ok_or(EngineError::InvalidKvPlan(
-            "KV page table slot out of range",
-        ))?;
-    let list = model.runtime.compute()?;
-    let dst = &mut model.slots[slot].d_kv_page_table;
-    sync_pool_page_table(&mut pool.pool, slot, stage, dst, list)
-}
-
-fn ensure_vram_kv_tokens(
-    model: &mut LoadedModel,
-    slot: usize,
-    end_pos: usize,
-) -> Result<(), EngineError> {
-    if let Some(pool) = model.kv_pool.as_mut() {
-        pool.pool.ensure_tokens(slot, end_pos)?;
-        if slot == 0 {
-            let _ = model.kv_alloc.ensure_tokens(end_pos);
-        }
-        sync_kv_page_table_slot(model, slot)?;
-    } else {
-        model.kv_alloc.ensure_tokens(end_pos)?;
-    }
-    Ok(())
+    pool.sync_page_table_slot(
+        slot,
+        &mut model.slots[slot].d_kv_page_table,
+        model.runtime.compute()?,
+    )
 }
 
 /// Ensures KV backing storage covers `[pos_start..pos_start + m)` for `slot`.
@@ -61,72 +38,20 @@ pub(crate) fn ensure_kv_backing_for_range_slot(
     pos_start: usize,
     m: usize,
 ) -> Result<(), EngineError> {
-    let hsk = model.slots[slot].host_sparse_kv.as_ref();
-    let act = plan_kv_backing_action(
-        model.max_ctx,
-        model.qsa_vram_cap_tokens,
-        hsk.is_some(),
-        hsk.is_some_and(|h| h.migrated),
-        model.kv_allocated_tokens_slot(slot),
-        pos_start,
-        m,
-    )?;
-    match act {
-        KvBackingAction::EnsureVram { end_pos } => ensure_vram_kv_tokens(model, slot, end_pos),
-        KvBackingAction::MigrateVramToHost { copy_tokens } => {
-            let (n_tok, needed) = (copy_tokens.min(model.qsa_vram_cap_tokens), pos_start + m);
-            model.runtime.synchronize_active()?;
-            model.ensure_slot_host_kv_capacity(slot, needed.max(n_tok))?;
-            if n_tok > 0 {
-                ensure_vram_kv_tokens(model, slot, n_tok)?;
-            }
-            let strides = crate::kv::paged::kv_page_byte_strides(
-                model.kv_quant,
-                model.config.num_key_value_heads as usize,
-                model.config.head_dim as usize,
-            );
-            let pt = model
-                .kv_pool
-                .as_ref()
-                .map_or_else(|| model.kv_alloc.page_table(), |p| p.pool.page_table(slot));
-            let hsk = model.slots[slot]
-                .host_sparse_kv
-                .as_mut()
-                .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
-            migrate_vram_kv_to_host(
-                hsk,
-                &model.kv_layers,
-                (pt, model.kv_pool.is_none()),
-                strides,
-                &mut model.runtime,
-                (n_tok, needed),
-            )
-        }
-        KvBackingAction::UseHost => {
-            let needed = pos_start + m;
-            let h = model.slots[slot].host_sparse_kv.as_ref();
-            let need_alloc = h.is_some_and(|h| {
-                h.host_k_pages.is_empty() || (!h.is_nvme_streaming() && needed > h.host_cap_tokens)
-            });
-            let need_sync = h
-                .and_then(|h| h.cold_pool.as_ref())
-                .is_some_and(|p| p.needs_sync_before_write(pos_start, m));
-            if need_alloc || need_sync {
-                model.runtime.synchronize_active()?;
-                if need_alloc {
-                    model.ensure_slot_host_kv_capacity(slot, needed)?;
-                }
-            }
-            if let Some(hsk) = model.slots[slot]
-                .host_sparse_kv
-                .as_mut()
-                .filter(|h| h.is_nvme_streaming())
-            {
-                hsk.prepare_cold_write_range(pos_start, m)?;
-            }
-            Ok(())
-        }
-    }
+    let s = &mut model.slots[slot];
+    ensure_slot_kv_backing(
+        &model.config,
+        model.kv_quant,
+        (model.max_ctx, model.qsa_vram_cap_tokens),
+        &model.kv_layers,
+        model.kv_pool.as_mut(),
+        &mut model.kv_alloc,
+        &mut s.d_kv_page_table,
+        s.host_sparse_kv.as_mut(),
+        &mut model.runtime,
+        slot,
+        (pos_start, m),
+    )
 }
 
 fn reset_slot_host_state(slot: &mut crate::flash_next::model_types::SlotState, max_ctx: usize) {
@@ -180,7 +105,7 @@ pub fn reset_states(model: &mut LoadedModel) -> Result<(), EngineError> {
             pool.pool.reset_slot(s);
         }
     }
-    model.residency.reset_prefill_window(0);
+    model.moe.reset_prefill_window(0);
     let max_ctx = model.max_ctx;
     for slot in &mut model.slots {
         reset_slot_host_state(slot, max_ctx);

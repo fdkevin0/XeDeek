@@ -87,7 +87,7 @@ impl PrecomputedStepBytes {
     }
 }
 
-fn capture_residency(tracker: &ExpertResidencyTracker, n_layers: usize) -> [u64; 10] {
+pub(crate) fn capture_residency(tracker: &ExpertResidencyTracker, n_layers: usize) -> [u64; 10] {
     let mut a = [0u64; 10];
     for l in 0..n_layers {
         if let Ok(s) = tracker.stats(l as u32) {
@@ -166,18 +166,17 @@ pub(crate) struct StepResourceSnapshot {
 }
 
 impl StepResourceSnapshot {
-    fn capture(r: &ExpertResidencyTracker, n: usize, l0: L0Counters, ple: PleCacheStats) -> Self {
-        Self::capture_with_proc(r, n, l0, ple, global_host_prober().snapshot_request())
+    fn capture(residency: [u64; 10], l0: L0Counters, ple: PleCacheStats) -> Self {
+        Self::capture_with_proc(residency, l0, ple, global_host_prober().snapshot_request())
     }
     pub(crate) fn capture_with_proc(
-        r: &ExpertResidencyTracker,
-        n: usize,
+        residency: [u64; 10],
         l0: L0Counters,
         ple: PleCacheStats,
         proc: RequestResourceSnapshot,
     ) -> Self {
         Self {
-            residency: capture_residency(r, n),
+            residency,
             l0,
             ple,
             proc,
@@ -275,21 +274,22 @@ impl EngineStepTracker {
     /// Starts a fresh request (`resume_proc = None`) or resumes a live window with `Some(proc)`.
     pub(crate) fn start_live_window(
         &mut self,
-        r: &ExpertResidencyTracker,
-        n: usize,
+        residency: [u64; 10],
         l0: L0Counters,
         ple: PleCacheStats,
         resume_proc: Option<RequestResourceSnapshot>,
     ) {
         if let Some(proc) = resume_proc {
             (self.live_ns, self.live_cnt) = ([0; 4], [0; 14]);
-            self.live_start = Some(StepResourceSnapshot::capture_with_proc(r, n, l0, ple, proc));
+            self.live_start = Some(StepResourceSnapshot::capture_with_proc(
+                residency, l0, ple, proc,
+            ));
             return;
         }
         let mut lat = std::mem::take(&mut self.step_latencies_ms);
         lat.clear();
         *self = Self {
-            live_start: Some(StepResourceSnapshot::capture(r, n, l0, ple)),
+            live_start: Some(StepResourceSnapshot::capture(residency, l0, ple)),
             step_latencies_ms: lat,
             ..Self::default()
         };
@@ -317,14 +317,14 @@ impl EngineStepTracker {
     pub(crate) fn flush_live_window(
         &mut self,
         bytes: &PrecomputedStepBytes,
-        r: &ExpertResidencyTracker,
+        residency: [u64; 10],
         l0: L0Counters,
         ple: PleCacheStats,
         draft_vram_bytes: u64,
         prompt_new_tokens: usize,
     ) -> Option<RequestResourceSnapshot> {
         let start = self.live_start.take()?;
-        let end = StepResourceSnapshot::capture(r, bytes.n_layers, l0, ple);
+        let end = StepResourceSnapshot::capture(residency, l0, ple);
         let delta = StepDelta::between(&start, &end, None, self.take_step_counters());
         self.record_delta_inner(
             &delta,
@@ -521,14 +521,21 @@ impl EngineStepTracker {
         &mut self,
         m: &mut GenMetrics,
         bytes: &PrecomputedStepBytes,
-        r: &ExpertResidencyTracker,
+        residency: [u64; 10],
         l0_end: L0Counters,
         ple: PleCacheStats,
         draft_vram_bytes: u64,
         prompt_new_tokens: usize,
         rls_slope_ms: f64,
     ) {
-        let _ = self.flush_live_window(bytes, r, l0_end, ple, draft_vram_bytes, prompt_new_tokens);
+        let _ = self.flush_live_window(
+            bytes,
+            residency,
+            l0_end,
+            ple,
+            draft_vram_bytes,
+            prompt_new_tokens,
+        );
         let (res, c) = (self.acc_res, self.acc.cnt);
         let [route_ms, cold_ms, lm_ms, commit_ms] = self.acc.ns.map(|ns| (ns as f64) * 1e-6);
         (

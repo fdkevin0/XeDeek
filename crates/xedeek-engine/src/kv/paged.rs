@@ -699,6 +699,119 @@ impl PagedKvDevice {
     }
 }
 
+/// Dispatches `qknorm_prope_kvwrite` (or fused `qknorm_prope_kvwrite_with_idx` when `idx` is `Some`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared QKNorm + RoPE + paged KV-write helper across FlashNext and PagedCausal"
+)]
+pub(crate) fn dispatch_qknorm_prope_kvwrite<S: xedeek_l0::ComputeSink + ?Sized>(
+    cat: &xedeek_l0::KernelCatalog,
+    sink: &mut S,
+    w: &DeviceArena,
+    cfg: &xedeek_core::ModelConfig,
+    (q_norm, k_norm): (DevSlice, DevSlice),
+    (rope_cos, rope_sin): (u64, u64),
+    (qkv, q_out): (u64, u64),
+    kv: xedeek_l0::PagedKvBufs,
+    idx: Option<(u64, DevSlice, DevSlice, DevSlice)>,
+    (m, pos_start): (i32, i32),
+) -> xedeek_l0::L0Result<()> {
+    let (n_heads, n_kv_heads, eps) = (
+        cfg.num_attention_heads as i32,
+        cfg.num_key_value_heads as i32,
+        cfg.rms_norm_eps,
+    );
+    let chk = |s: DevSlice, n| {
+        s.is_null()
+            .then_some(0)
+            .map_or_else(|| s.checked_addr(w, n), Ok)
+    };
+    let (qn, kn, attn) = (
+        chk(q_norm, 1024)?,
+        chk(k_norm, 1024)?,
+        xedeek_l0::AttnKernels::new(cat),
+    );
+    macro_rules! kv_p {
+        ($ty:ident { $($tt:tt)* }) => {
+            xedeek_l0::$ty {
+                qkv,
+                q_norm: qn,
+                k_norm: kn,
+                rope_cos,
+                rope_sin,
+                q_out,
+                k_pages: kv.k_pages,
+                k_scales: kv.k_scales,
+                v_pages: kv.v_pages,
+                v_scales: kv.v_scales,
+                page_table: kv.page_table,
+                pos_start_imm: pos_start,
+                n_heads,
+                n_kv_heads,
+                eps,
+                $($tt)*
+            }
+        };
+    }
+    if let Some((idx_qk_f16, iqn, ikn, k_idx)) = idx {
+        let p = kv_p!(QknormPropeKvwriteWithIdxParams {
+            idx_qk_f16,
+            idx_q_norm: chk(iqn, 128 * 4)?,
+            idx_k_norm: chk(ikn, 128 * 4)?,
+            k_idx_cache: k_idx.addr(),
+            m,
+            idx_compress: cfg.qsa_compress as i32,
+            ..Default::default()
+        });
+        attn.qknorm_prope_kvwrite_with_idx(sink, &p, None, &[])
+    } else {
+        let p = kv_p!(QknormPropeKvwriteParams {
+            ..Default::default()
+        });
+        attn.qknorm_prope_kvwrite(sink, &p, m, None, &[])
+    }
+}
+
+/// Dispatches `gqa_prefill_256` (`m > 8`) or `gqa_decode_256[_split]` (`m <= 8`) against `kv`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared GQA-256 prefill/decode dispatch helper across FlashNext and PagedCausal"
+)]
+pub(crate) fn dispatch_gqa_256<S: xedeek_l0::ComputeSink + ?Sized>(
+    cat: &xedeek_l0::KernelCatalog,
+    sink: &mut S,
+    cfg: &xedeek_core::ModelConfig,
+    kv: xedeek_l0::PagedKvBufs,
+    (q_rot, attn_gate, attn_out, split_scratch): (u64, Option<u64>, u64, u64),
+    (m, pos_start): (i32, i32),
+    gate_type: xedeek_core::AttnGateType,
+    use_split: bool,
+) -> xedeek_l0::L0Result<()> {
+    let attn = xedeek_l0::AttnKernels::new(cat);
+    let params = xedeek_l0::Gqa256Params {
+        q_rot,
+        attn_gate: attn_gate.unwrap_or(0),
+        k_pages: kv.k_pages,
+        k_scales: kv.k_scales,
+        v_pages: kv.v_pages,
+        v_scales: kv.v_scales,
+        page_table: kv.page_table,
+        out: attn_out,
+        m,
+        pos_start_imm: pos_start,
+        n_heads: cfg.num_attention_heads as i32,
+        n_kv_heads: cfg.num_key_value_heads as i32,
+        ..Default::default()
+    };
+    if m > 8 {
+        attn.gqa_prefill_256(sink, &params, gate_type)
+    } else if use_split {
+        attn.gqa_decode_256_split(sink, &params, gate_type, split_scratch, None, None, &[])
+    } else {
+        attn.gqa_decode_256(sink, &params, gate_type, None, &[])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

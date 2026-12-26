@@ -66,14 +66,9 @@ pub use flash_next::decode::{
     forward_single_token, LogitReadout, SingleTokenDecodeOpts, SingleTokenPhase,
 };
 pub use flash_next::loader::load_flash_next_model;
-pub use flash_next::model_config_types::{PrefillParityMode, MAX_PCIE_MISSES};
+pub use flash_next::model_config_types::PrefillParityMode;
 pub use flash_next::model_types::{FlashNextLoadOptions, PleRamQuant};
 pub use flash_next::prefill::prefill_tokens;
-pub use flash_next::prep::{
-    dhc_block_weight_bytes, estimate_vram_budget, plan_nonuniform_hot_caps, summarize_manifest_dhc,
-    ManifestDhcSummary, VramBudgetEstimate, VramBudgetParams, QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS,
-    VRAM_ARENA_ALIGN,
-};
 pub use flash_next::runtime_ops::reset_states;
 pub use flash_next_actor::FlashNextRunner;
 pub use kv::paged::{KvPageLayout, KvSlotAllocator};
@@ -83,15 +78,19 @@ pub use kv::tiered::{
 };
 pub use kv::{build_checkpoints, KV_PAGE_TOKENS};
 pub use linear_dispatch::{LinearWeight, WeightQuant};
-pub use moe::PREFILL_CHUNK_M;
+pub use model_loader::flash_budget::{
+    dhc_block_weight_bytes, estimate_vram_budget, summarize_manifest_dhc, ManifestDhcSummary,
+    VramBudgetEstimate, VramBudgetParams, VRAM_ARENA_ALIGN,
+};
+pub use moe::{MAX_PCIE_MISSES, PREFILL_CHUNK_M};
 pub use ple::table::{
     compute_ple_global_rows, PleCache, PleCompressedFormat, PleMetaBlob, PleMmapSpan,
     PleNgramWindow, PleTableBacking,
 };
 pub use policy::host_memory::{ColdExpertBackingOverride, PLE_CACHE_SETS, PLE_CACHE_WAYS};
 pub use policy::{
-    compute_auto_vram_cap_bytes, CALIBRATED_MIN_VRAM_RESERVE_BYTES, DEFAULT_VRAM_HEADROOM_BYTES,
-    MIN_VRAM_DRIVER_RESERVE_BYTES,
+    compute_auto_vram_cap_bytes, plan_nonuniform_hot_caps, CALIBRATED_MIN_VRAM_RESERVE_BYTES,
+    DEFAULT_VRAM_HEADROOM_BYTES, MIN_VRAM_DRIVER_RESERVE_BYTES, QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS,
 };
 pub use telemetry::{OpClass, OpProfileEntry, OpProfileReport, PleCacheStats};
 

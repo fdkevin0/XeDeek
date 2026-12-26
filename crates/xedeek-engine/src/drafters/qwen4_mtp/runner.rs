@@ -10,10 +10,8 @@ use xedeek_l0::{
 };
 
 use super::super::dflash2::loader::DFLASH2_TOPK;
-use crate::causal_target::ExpertByteLens;
 use crate::flash_next::decode::moe::{
-    dispatch_flash_router, dispatch_inject_moe_residual, dispatch_resident_flash_moe,
-    dispatch_shared_expert, FlashRouterTarget,
+    dispatch_inject_moe_residual, dispatch_resident_flash_moe, make_packed_step,
 };
 use crate::flash_next::decode::{
     dispatch_dense_qsa_attn, dispatch_inject_hc_block, FlashDispatchCtx,
@@ -21,11 +19,7 @@ use crate::flash_next::decode::{
 use crate::flash_next::kernels::dispatch_qsa_qkv_gate_idx;
 use crate::flash_next::model_types::{DevSlice, LoadedModel};
 use crate::flash_next::runtime_ops::dispatch_dynamic_hc_input;
-use crate::moe::{
-    eval_and_upload_cold_dev, ColdBatchRoutes, ColdEvalWork, ColdMoeSpec, ColdUploadBufs,
-    BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF, GPU_VERIFY_TOPK, MAX_ROUTED_EXPERTS_CAP,
-    SIZEOF_BATCH_ROUTED_PACK,
-};
+use crate::moe::{MoeGpuCtx, GPU_VERIFY_TOPK};
 use crate::EngineError;
 
 use super::loader::{load_mtp_hf_dir, MtpDeviceWeights, MtpScratch, MTP_MAX_M};
@@ -644,13 +638,13 @@ impl Qwen4MtpRunner {
     }
 
     fn run_mtp_moe(&mut self, model: &mut LoadedModel, m: usize) -> Result<(), EngineError> {
-        let (pa, dm) = (
-            self.s.d.batch_routed_pack.addr(),
-            self.s.d.batch_meta.addr(),
-        );
-        if self.w.host_experts.is_none() {
+        let Some(host) = self.w.host_experts.as_ref() else {
+            let (pa, dm) = (
+                self.s.d.batch_routed_pack.addr(),
+                self.s.d.batch_meta.addr(),
+            );
             // MTP writes directly into `ws.moe_out` (`residual_add: None`, `fuse_hc: false`) before HC inject.
-            self.with_mtp_ctx(model, |ctx, list| {
+            return self.with_mtp_ctx(model, |ctx, list| {
                 dispatch_resident_flash_moe(
                     ctx,
                     list,
@@ -660,70 +654,44 @@ impl Qwen4MtpRunner {
                     (0, 0),
                     (false, false),
                 )
-            })?;
-            return Ok(());
-        }
-        self.run_mtp_host_cpu_moe(model, m, pa, dm)
-    }
-
-    fn run_mtp_host_cpu_moe(
-        &mut self,
-        model: &mut LoadedModel,
-        m: usize,
-        pa: u64,
-        dm: u64,
-    ) -> Result<(), EngineError> {
-        let act_b = m * (self.cfg.hidden_size as usize) * 2;
-        model.staging.ev_route.reset()?;
-        self.with_mtp_ctx(model, |ctx, list| {
-            dispatch_flash_router(
-                ctx,
-                list,
-                &self.w.layer,
-                0,
-                m,
-                FlashRouterTarget::Batch(pa, dm, false, false),
-            )
-        })?;
-        {
-            let list = model.runtime.compute()?;
-            model.ws.norm.copy_d2h(
-                &model.workspace_arena,
-                list,
-                &mut model.staging.h_x_norm,
-                0,
-                act_b,
-                None,
-                &[],
-            )?;
-            self.s.d.batch_routed_pack.copy_d2h(
-                &self.s.arena,
-                list,
-                &mut self.s.h_batch_routed_pack,
-                0,
-                SIZEOF_BATCH_ROUTED_PACK,
-                Some(&model.staging.ev_route),
-                &[],
-            )?;
-        }
-        // Overlap GPU shared_expert with host route wait + CPU routed expert evaluation.
-        self.with_mtp_ctx(model, |ctx, list| {
-            dispatch_shared_expert(ctx, list, &self.w.layer, m as i32, false, false)
-        })?;
-        model
-            .staging
-            .ev_route
-            .wait_bounded_spin_us(xedeek_l0::event::ROUTE_SPIN_BUDGET_US)?;
-        eval_mtp_cold_moe(
-            model,
+                .map(|_| ())
+            });
+        };
+        let step = make_packed_step(
             &self.cfg,
-            &self.w,
-            self.s.h_batch_routed_pack.as_bytes(),
-            m,
+            &model.ws,
+            (self.w.moe_quants[0], self.w.moe_quants[1]),
+            None,
+            (1.0, self.cfg.num_experts_per_tok as i32),
+            &self.w.layer,
+            (0, m, false),
+        );
+        let mut gpu = MoeGpuCtx {
+            weight_arena: &mut self.w.weight_arena,
+            ws_arena: &mut model.workspace_arena,
+            runtime: &mut model.runtime,
+            catalog: &model.catalog,
+        };
+        let pack = (
+            &self.s.arena,
+            self.s.d.batch_routed_pack,
+            self.s.d.batch_meta,
+            &mut self.s.h_batch_routed_pack,
+        );
+        model.moe.exec_external_cold_packed(
+            &step,
+            &mut gpu,
+            self.w.d_slot_table.addr(),
+            pack,
+            host,
         )?;
-        self.with_mtp_ctx(model, |ctx, list| {
-            dispatch_inject_moe_residual(ctx, list, &self.w.layer, m, true, false)
-        })
+        let env = (&model.catalog, self.cfg.hidden_size as usize, &model.ws);
+        dispatch_inject_moe_residual(
+            env,
+            model.runtime.compute()?,
+            &self.w.layer,
+            (m, true, false, false),
+        )
     }
 }
 
@@ -744,93 +712,6 @@ fn sync_topk_host<'a>(
         cast_slice(&s.h_topk_vals.as_bytes()[..vals_nb]),
         cast_slice(&s.h_topk_ids.as_bytes()[..ids_nb]),
     ))
-}
-
-fn eval_mtp_cold_moe(
-    model: &mut LoadedModel,
-    cfg: &ModelConfig,
-    w: &MtpDeviceWeights,
-    rp: &[u8],
-    m: usize,
-) -> Result<(), EngineError> {
-    let (h, inter, tk, num_e) = (
-        cfg.hidden_size as usize,
-        cfg.moe_intermediate_size as usize,
-        cfg.num_experts_per_tok as usize,
-        cfg.num_experts as i32,
-    );
-    let (ids, wts, keff): (&[i32], &[f32], &[i32]) = (
-        cast_slice(&rp[..BATCH_ROUTED_WTS_OFF]),
-        cast_slice(&rp[BATCH_ROUTED_WTS_OFF..BATCH_ROUTED_KEFF_OFF]),
-        cast_slice(&rp[BATCH_ROUTED_KEFF_OFF..SIZEOF_BATCH_ROUTED_PACK]),
-    );
-    let (cap, mut eids, mut m1_w, mut n, mut cold) = (
-        tk.min(MAX_ROUTED_EXPERTS_CAP),
-        [0; MAX_ROUTED_EXPERTS_CAP],
-        [0.0; MAX_ROUTED_EXPERTS_CAP],
-        0,
-        ColdBatchRoutes::new(),
-    );
-    for (tok, &kr) in keff.iter().enumerate().take(m) {
-        let (ke, base) = ((kr.max(0) as usize).min(cap), tok * tk);
-        for (&e, &wt) in ids[base..base + ke]
-            .iter()
-            .zip(&wts[base..base + ke])
-            .filter(|(&e, _)| (0..num_e).contains(&e))
-        {
-            if m == 1 {
-                (eids[n], m1_w[n], n) = (e as usize, wt, n + 1);
-            } else {
-                cold.push(tok, e as usize, wt);
-            }
-        }
-    }
-    let work = if m == 1 {
-        (n > 0).then_some(ColdEvalWork::M1 {
-            eids: &eids[..n],
-            wts: &m1_w[..n],
-        })
-    } else {
-        (cold.stats().2 > 0).then_some(ColdEvalWork::Batch { m, cold: &cold })
-    };
-    if let Some(work) = work {
-        let Some(ref host) = w.host_experts else {
-            return Err(EngineError::Runtime(
-                "cpu_offload on GPU MTP experts".into(),
-            ));
-        };
-        let [gq, dq] = w.moe_quants;
-        let spec = ColdMoeSpec {
-            gu_quant: gq,
-            dn_quant: dq,
-            hidden: h,
-            inter,
-            ..Default::default()
-        };
-        let src = host.source(ExpertByteLens::compute(gq, dq, h, inter));
-        let mut bufs = ColdUploadBufs {
-            h_x_norm: &model.staging.h_x_norm,
-            h_y_cpu: &mut model.staging.h_y_cpu,
-            ws_arena: &mut model.workspace_arena,
-            list: model.runtime.compute()?,
-            d_dst: model.ws.moe_out,
-        };
-        eval_and_upload_cold_dev(&model.cpu_engine, &src, spec, work, None, &mut bufs)?;
-    } else {
-        let act_b = m * h * 2;
-        model.staging.h_y_cpu.as_bytes_mut()[..act_b].fill(0);
-        let list = model.runtime.compute()?;
-        model.ws.moe_out.copy_h2d(
-            &mut model.workspace_arena,
-            list,
-            &model.staging.h_y_cpu,
-            0,
-            act_b,
-            None,
-            &[],
-        )?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

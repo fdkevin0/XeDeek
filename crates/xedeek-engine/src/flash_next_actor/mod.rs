@@ -124,14 +124,14 @@ impl RunnerState {
     }
 
     fn begin_request_metrics(&mut self) {
-        let ple = self.ple_stats();
-        self.model.step_tracker.start_live_window(
-            &self.model.residency,
-            self.model.layers.len(),
+        let (res, l0, ple) = (
+            self.model.moe.residency_counters(),
             self.model.runtime.counters(),
-            ple,
-            None,
+            self.ple_stats(),
         );
+        self.model
+            .step_tracker
+            .start_live_window(res, l0, ple, None);
     }
 
     fn finish_tracker_into_metrics(
@@ -143,7 +143,7 @@ impl RunnerState {
         tracker.finish_into_metrics(
             metrics,
             &self.model.step_bytes,
-            &self.model.residency,
+            self.model.moe.residency_counters(),
             self.model.runtime.counters(),
             self.ple_stats(),
             self.draft_vram(),
@@ -162,8 +162,7 @@ impl RunnerState {
 
     fn capture_in_process_step_snapshot(&self) -> StepResourceSnapshot {
         StepResourceSnapshot::capture_with_proc(
-            &self.model.residency,
-            self.model.layers.len(),
+            self.model.moe.residency_counters(),
             self.model.runtime.counters(),
             self.ple_stats(),
             RequestResourceSnapshot::default(),
@@ -374,11 +373,16 @@ impl BatchSlotBackend for RunnerState {
         }
     }
     fn adopt_slot_metrics(&mut self, slot: usize, prompt_new_tokens: usize) {
-        let (ple_now, draft_vram) = (self.ple_stats(), self.draft_vram());
+        let (res, ple_now, draft_vram, l0) = (
+            self.model.moe.residency_counters(),
+            self.ple_stats(),
+            self.draft_vram(),
+            self.model.runtime.counters(),
+        );
         let end_proc = self.model.step_tracker.flush_live_window(
             &self.model.step_bytes,
-            &self.model.residency,
-            self.model.runtime.counters(),
+            res,
+            l0,
             ple_now,
             draft_vram,
             prompt_new_tokens,
@@ -396,13 +400,12 @@ impl BatchSlotBackend for RunnerState {
         if self.slot_trackers[0].is_some() {
             let proc_now = self.flush_batch_proc_across_active();
             if let Some(mut tracker) = self.slot_trackers[0].take() {
-                tracker.start_live_window(
-                    &self.model.residency,
-                    self.model.layers.len(),
+                let (res, l0, ple) = (
+                    self.model.moe.residency_counters(),
                     self.model.runtime.counters(),
                     self.ple_stats(),
-                    Some(proc_now),
                 );
+                tracker.start_live_window(res, l0, ple, Some(proc_now));
                 self.model.step_tracker = tracker;
             }
             self.clear_proc_cursor_if_idle();
@@ -930,7 +933,7 @@ impl FlashNextRunner {
         let draft_buf = draft_dir.map(Path::to_path_buf);
         let actor = ServingActor::spawn_with_init(move || {
             let mut m = load_flash_next_model(&hf_buf, &opts_owned)?;
-            m.cpu_engine.pin_caller_thread();
+            m.moe.pin_caller_thread();
             let spec = draft_buf
                 .as_deref()
                 .map(|dp| SpeculativeDecoder::new(&mut m, dp, spec_cfg))
@@ -942,11 +945,7 @@ impl FlashNextRunner {
                 opts_owned.kv_cache_disk_gb,
                 opts_owned.kv_cache_ttl_hours,
             )?;
-            let moe_quant = if m.gu_quant == m.dn_quant {
-                m.gu_quant.label().to_string()
-            } else {
-                format!("{}+{}", m.gu_quant.label(), m.dn_quant.label())
-            };
+            let (_, _, moe_quant) = m.moe.runtime_meta();
             let draft_vram = spec.as_ref().map_or(0, SpeculativeDecoder::vram_bytes);
             let info = ModelRuntimeInfo {
                 model_name: m.model_name.clone(),
@@ -1207,17 +1206,16 @@ mod tests {
         }
 
         fn snap(&self) -> StepResourceSnapshot {
+            let res = crate::telemetry::step_metrics::capture_residency(&self.residency, 1);
             match self.mode {
                 StepTestMode::B2WithProc => StepResourceSnapshot::capture_with_proc(
-                    &self.residency,
-                    1,
+                    res,
                     self.l0,
                     PleCacheStats::default(),
                     self.proc_now,
                 ),
                 StepTestMode::B8InProcess => StepResourceSnapshot::capture_with_proc(
-                    &self.residency,
-                    1,
+                    res,
                     self.l0,
                     PleCacheStats::default(),
                     RequestResourceSnapshot::default(),
@@ -1440,7 +1438,7 @@ mod tests {
                 tr.finish_into_metrics(
                     metrics,
                     &self.bytes,
-                    &self.residency,
+                    crate::telemetry::step_metrics::capture_residency(&self.residency, 1),
                     self.l0,
                     PleCacheStats::default(),
                     0,
@@ -1571,8 +1569,7 @@ mod tests {
         assert_eq!(b.trunk_pass_bytes, 10_000_000_000 - 48 * 96 * 2_000_000);
         let mut st = EngineStepTracker::default();
         st.start_live_window(
-            &tracker,
-            1,
+            crate::telemetry::step_metrics::capture_residency(&tracker, 1),
             L0Counters::default(),
             PleCacheStats::default(),
             None,
@@ -1610,7 +1607,16 @@ mod tests {
             lookups: 10,
             hits: 7,
         };
-        st.finish_into_metrics(&mut m1, &b, &tracker, c1, ple1, 0, 4, 0.25);
+        st.finish_into_metrics(
+            &mut m1,
+            &b,
+            crate::telemetry::step_metrics::capture_residency(&tracker, 1),
+            c1,
+            ple1,
+            0,
+            4,
+            0.25,
+        );
         assert_eq!(
             (
                 m1.decode_promotions,
@@ -1631,14 +1637,28 @@ mod tests {
             d2h_bytes: 512,
             ..Default::default()
         };
-        st.start_live_window(&tracker, 1, c2, ple1, None);
+        st.start_live_window(
+            crate::telemetry::step_metrics::capture_residency(&tracker, 1),
+            c2,
+            ple1,
+            None,
+        );
         tracker.record_decode_round(0, &[0], 1, 1).unwrap();
         let mut m2 = GenMetrics {
             decode_ms: 5.0,
             generated: vec![1, 2],
             ..Default::default()
         };
-        st.finish_into_metrics(&mut m2, &b, &tracker, c2, ple1, 0, 0, 0.0);
+        st.finish_into_metrics(
+            &mut m2,
+            &b,
+            crate::telemetry::step_metrics::capture_residency(&tracker, 1),
+            c2,
+            ple1,
+            0,
+            0,
+            0.0,
+        );
         assert_eq!((m2.decode_promotions, m2.hw.pcie_h2d_bytes), (0, 0));
     }
 }

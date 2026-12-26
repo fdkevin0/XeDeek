@@ -200,6 +200,33 @@ pub(crate) fn seed_layer_hot_order(
     Ok(())
 }
 
+/// Loads any persisted hot-order cache under `kv_cache_dir`, initializes [`ExpertResidencyTracker`],
+/// and seeds lifetime counts when persisted counts exist.
+pub(crate) fn init_eplb_residency(
+    kv_cache_dir: Option<&Path>,
+    fingerprint: &str,
+    num_layers: usize,
+    num_experts: usize,
+    cfg: super::residency::ExpertResidencyConfig,
+) -> Result<
+    (
+        Option<PathBuf>,
+        Option<PersistedHotOrder>,
+        ExpertResidencyTracker,
+    ),
+    EngineError,
+> {
+    let path = kv_cache_dir.map(|d| hot_order_cache_path(d, fingerprint));
+    let persisted = path
+        .as_deref()
+        .and_then(|p| try_load_persisted_hot_order(p, num_layers, num_experts));
+    let mut residency = ExpertResidencyTracker::new(cfg)?;
+    if let Some(counts) = persisted.as_ref().and_then(|p| p.counts_by_eid.as_deref()) {
+        residency.seed_lifetime_counts(counts, 10_000_000);
+    }
+    Ok((path, persisted, residency))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

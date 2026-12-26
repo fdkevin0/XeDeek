@@ -1,0 +1,784 @@
+//! Unified MoE routed-expert two-pass loader, initial hot-slot uploader, indirect slot table
+//! mapper, and per-layer cold bank ownership (`Hybrid` host vs `Direct` indirect pinned host).
+
+use std::path::Path;
+
+use bytemuck::cast_slice;
+use xedeek_core::ModelConfig;
+use xedeek_hf::PackedExpertBank;
+use xedeek_l0::{
+    ComputeSink, DeviceArena, DeviceBuffer, Event, EventPool, ImmediateList, KernelCatalog,
+    L0Context, L0Runtime, PinnedHostBuffer,
+};
+
+use crate::arena_upload::WeightPass;
+use crate::causal_target::{
+    split_expert_bank, upload_bytes_arena, upload_f32_arena, DevSlice, ExpertByteLens, ExpertQuant,
+    UploadStagingRing, MAX_VERIFY_M,
+};
+use crate::policy::hot_order::{seed_layer_hot_order, PersistedHotOrder};
+use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
+use crate::EngineError;
+
+use super::cold::{
+    populate_slot_table, ExpertSwapPayload, HostColdLayerSource, HostLayerColdExperts,
+    HotExpertSlices, INDIRECT_SLOT,
+};
+use super::kernels::{
+    dispatch_grouped_moe_pair, dispatch_m1_moe_pair, GroupedMoeDispatch, GroupedMoeIo,
+    HotExpertBiases, M1MoeDispatch, MoeActivation,
+};
+use super::meta::{
+    build_batch_hot_meta_dev, try_build_resident_prefill_meta_dev, GroupedHotMeta, MoeMetaTarget,
+    MoePass,
+};
+use super::packs::{
+    DEV_HOT_META_SIZE_BYTES, SIZEOF_BATCH_ROUTED_PACK, SIZEOF_PREFILL_MOE_META,
+    SIZEOF_PREFILL_ROUTED_PACK,
+};
+
+/// Borrowed GPU arenas, runtime queues, and kernel catalog for [`super::MoeExecutor`] dispatch.
+pub(crate) struct MoeGpuCtx<'a> {
+    pub(crate) weight_arena: &'a mut DeviceArena,
+    pub(crate) ws_arena: &'a mut DeviceArena,
+    pub(crate) runtime: &'a mut L0Runtime,
+    pub(crate) catalog: &'a KernelCatalog,
+}
+
+impl MoeGpuCtx<'_> {
+    pub(super) fn d2h(
+        &mut self,
+        src: DevSlice,
+        dst: &mut PinnedHostBuffer,
+        off: usize,
+        len: usize,
+        sig: Option<&Event>,
+    ) -> Result<(), EngineError> {
+        let l = self.runtime.compute()?;
+        Ok(src.copy_d2h(self.ws_arena, l, dst, off, len, sig, &[])?)
+    }
+    pub(super) fn h2d(
+        &mut self,
+        dst: DevSlice,
+        src: &PinnedHostBuffer,
+        off: usize,
+        len: usize,
+    ) -> Result<(), EngineError> {
+        let l = self.runtime.compute()?;
+        Ok(dst.copy_h2d(self.ws_arena, l, src, off, len, None, &[])?)
+    }
+    pub(super) fn zero(&mut self, dst: DevSlice, len: usize) -> Result<(), EngineError> {
+        let l = self.runtime.compute()?;
+        Ok(dst.fill_zero(self.ws_arena, l, len)?)
+    }
+}
+
+/// Owned per-layer host cold-expert buffers (`W3A16`, `W4A16`, `NVFP4`, `MXFP4`).
+#[derive(Default)]
+pub(crate) struct OwnedLayerExperts {
+    cold: HostLayerColdExperts,
+    gu_nv_gs: Vec<f32>,
+    dn_nv_gs: Vec<f32>,
+}
+
+impl OwnedLayerExperts {
+    pub(crate) fn from_banks(
+        gu: PackedExpertBank,
+        dn: PackedExpertBank,
+        spill_dir: Option<&Path>,
+    ) -> Result<Self, EngineError> {
+        let ((gq, gs, gn, gu_nv_gs), (dq, ds, dn, dn_nv_gs)) =
+            (split_expert_bank(gu), split_expert_bank(dn));
+        let cold = match spill_dir {
+            Some(d) => HostLayerColdExperts::from_tmpfile_mmap(d, &gq, &gs, &gn, &dq, &ds, &dn)?,
+            None => HostLayerColdExperts::from_heap(gq, gs, gn, dq, ds, dn),
+        };
+        Ok(Self {
+            cold,
+            gu_nv_gs,
+            dn_nv_gs,
+        })
+    }
+
+    pub(crate) fn from_mxfp4(
+        w1_qw: Vec<u32>,
+        w1_sc: Vec<u8>,
+        w2_qw: Vec<u32>,
+        w2_sc: Vec<u8>,
+    ) -> Self {
+        Self {
+            cold: HostLayerColdExperts::from_mxfp4(w1_qw, w1_sc, w2_qw, w2_sc),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn source(&self, lens: ExpertByteLens) -> HostColdLayerSource<'_> {
+        HostColdLayerSource::new(&self.cold, lens, &self.gu_nv_gs, &self.dn_nv_gs)
+    }
+    pub(crate) const fn host(&self) -> &HostLayerColdExperts {
+        &self.cold
+    }
+    pub(crate) fn nvfp4_scales(&self) -> (&[f32], &[f32]) {
+        (&self.gu_nv_gs, &self.dn_nv_gs)
+    }
+}
+
+/// Per-layer cold-expert backing: CPU-evaluated `Hybrid` bank or GPU-readable indirect `Direct` bank.
+pub(crate) enum LayerColdBank {
+    Hybrid(OwnedLayerExperts),
+    Direct {
+        hot: HotExpertSlices,
+        cold: PinnedHostBuffer,
+    },
+}
+
+impl Default for LayerColdBank {
+    fn default() -> Self {
+        Self::Hybrid(OwnedLayerExperts::default())
+    }
+}
+
+impl LayerColdBank {
+    pub(crate) const fn owned(&self) -> Option<&OwnedLayerExperts> {
+        match self {
+            Self::Hybrid(o) => Some(o),
+            Self::Direct { .. } => None,
+        }
+    }
+    pub(crate) const fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct { .. })
+    }
+    pub(crate) fn swap_target(
+        &mut self,
+        layer_hot: &HotExpertSlices,
+        eid: usize,
+        hot_slots: usize,
+        lens: ExpertByteLens,
+        nvfp4: (bool, bool),
+    ) -> Result<(HotExpertSlices, ExpertSwapPayload<'_>), EngineError> {
+        match self {
+            Self::Hybrid(o) => Ok((
+                *layer_hot,
+                o.source(lens).swap_payload(eid, nvfp4.0, nvfp4.1)?,
+            )),
+            Self::Direct { hot, cold } => Ok((
+                *hot,
+                ExpertSwapPayload::Exchange {
+                    cold,
+                    hot_slots,
+                    lens,
+                },
+            )),
+        }
+    }
+}
+
+/// Allocates [`HotExpertSlices`] in `p` for `hot_cap` hot experts (0-byte null slices when `hot_cap == 0`).
+pub(crate) fn alloc_hot_experts(
+    p: &mut WeightPass<'_>,
+    hot_cap: usize,
+    lens: ExpertByteLens,
+    (gu_q, dn_q): (ExpertQuant, ExpertQuant),
+) -> Result<HotExpertSlices, EngineError> {
+    let b = |c, per| if c { hot_cap * per } else { 0 };
+    let h = hot_cap > 0;
+    Ok(HotExpertSlices {
+        gu_qw: p.alloc_slice(b(h, lens.gu_qw))?,
+        gu_sc: p.alloc_slice(b(h, lens.gu_sc))?,
+        dn_qw: p.alloc_slice(b(h, lens.dn_qw))?,
+        dn_sc: p.alloc_slice(b(h, lens.dn_sc))?,
+        gu_gs: p.alloc_slice(b(h && gu_q == ExpertQuant::Nvfp4G16, 8))?,
+        dn_gs: p.alloc_slice(b(h && dn_q == ExpertQuant::Nvfp4G16, 4))?,
+    })
+}
+
+/// Uploads 4 packed expert planes `[gu_qw, gu_sc, dn_qw, dn_sc]` into `hot`, either contiguously
+/// (when `owners` is `None` or identity `0..bank_e`) or per-slot according to `owners`.
+#[expect(clippy::too_many_arguments, reason = "shared 4-plane expert uploader")]
+pub(crate) fn upload_expert_planes(
+    arena: &mut DeviceArena,
+    list: &mut ImmediateList,
+    ring: &mut UploadStagingRing,
+    hot: &HotExpertSlices,
+    planes: [&[u8]; 4],
+    lens: ExpertByteLens,
+    owners: Option<&[u32]>,
+    bank_e: usize,
+) -> Result<bool, EngineError> {
+    let streams = [
+        (hot.gu_qw, planes[0], lens.gu_qw),
+        (hot.gu_sc, planes[1], lens.gu_sc),
+        (hot.dn_qw, planes[2], lens.dn_qw),
+        (hot.dn_sc, planes[3], lens.dn_sc),
+    ];
+    let is_id = owners
+        .is_none_or(|o| o.len() == bank_e && o.iter().enumerate().all(|(s, &e)| e as usize == s));
+    if is_id {
+        for (dst, bytes, _) in streams {
+            upload_bytes_arena(arena, list, ring, dst, bytes)?;
+        }
+    } else if let Some(o) = owners {
+        for (slot, &e) in o.iter().enumerate() {
+            for (dst, all, st) in streams {
+                let s = e as usize * st;
+                upload_bytes_arena(
+                    arena,
+                    list,
+                    ring,
+                    dst.offset_bytes(slot * st),
+                    &all[s..s + st],
+                )?;
+            }
+        }
+    }
+    Ok(is_id)
+}
+
+fn upload_initial_hot_experts(
+    (arena, list, ring): (&mut DeviceArena, &mut ImmediateList, &mut UploadStagingRing),
+    hot: &HotExpertSlices,
+    hot_eids: &[u32],
+    (gu_bank, dn_bank): (&PackedExpertBank, &PackedExpertBank),
+    lens: ExpertByteLens,
+) -> Result<(), EngineError> {
+    let bank_e = match gu_bank {
+        PackedExpertBank::W4a16 { num_experts, .. }
+        | PackedExpertBank::W4a16G32Asym { num_experts, .. }
+        | PackedExpertBank::W3a16 { num_experts, .. }
+        | PackedExpertBank::Nvfp4 { num_experts, .. } => *num_experts,
+    };
+    let planes = [
+        gu_bank.qweight_bytes(),
+        gu_bank.scale_bytes(),
+        dn_bank.qweight_bytes(),
+        dn_bank.scale_bytes(),
+    ];
+    let is_id = upload_expert_planes(arena, list, ring, hot, planes, lens, Some(hot_eids), bank_e)?;
+    for (dst, bank, stride) in [(hot.gu_gs, gu_bank, 2usize), (hot.dn_gs, dn_bank, 1usize)] {
+        let PackedExpertBank::Nvfp4 {
+            global_scales: all, ..
+        } = bank
+        else {
+            continue;
+        };
+        if all.is_empty() {
+            continue;
+        }
+        if is_id {
+            upload_f32_arena(arena, list, ring, dst, all)?;
+        } else {
+            let g: Vec<f32> = hot_eids
+                .iter()
+                .flat_map(|&e| &all[e as usize * stride..(e as usize + 1) * stride])
+                .copied()
+                .collect();
+            upload_f32_arena(arena, list, ring, dst, &g)?;
+        }
+    }
+    Ok(())
+}
+
+/// Builds an immutable GPU/Host-USM address table for indirect cold-expert access.
+fn map_cold_slots(
+    ctx: &L0Context,
+    src: &HostLayerColdExperts,
+    row: &mut [i16],
+    hot: &HotExpertSlices,
+    lens: ExpertByteLens,
+    hot_slots: usize,
+) -> Result<(PinnedHostBuffer, Vec<u64>), EngineError> {
+    let n = row.len();
+    let mut host = PinnedHostBuffer::alloc_aligned(ctx, (n - hot_slots) * lens.total_bytes())?;
+    let (host_base, sizes) = (
+        (host.as_bytes().as_ptr() as usize) as u64,
+        lens.as_bytes_array(),
+    );
+    let (mut planes, mut next) = (vec![0u64; 4 * n], hot_slots);
+    let addrs = [
+        hot.gu_qw.addr(),
+        hot.gu_sc.addr(),
+        hot.dn_qw.addr(),
+        hot.dn_sc.addr(),
+    ];
+    for (eid, slot) in row.iter_mut().enumerate() {
+        if *slot >= 0 {
+            let i = *slot as usize;
+            for (k, bytes) in sizes.into_iter().enumerate() {
+                planes[k * n + i] = addrs[k] + (i * bytes) as u64;
+            }
+        } else {
+            let mut off = (next - hot_slots) * lens.total_bytes();
+            for (k, bytes) in src.view_raw_bytes(eid, lens)?.into_iter().enumerate() {
+                planes[k * n + next] = host_base + off as u64;
+                host.as_bytes_mut()[off..off + bytes.len()].copy_from_slice(bytes);
+                off += bytes.len();
+            }
+            (*slot, next) = (next as i16, next + 1);
+        }
+        *slot += INDIRECT_SLOT;
+    }
+    Ok((host, planes))
+}
+
+/// Initial hot-order seeding policy for [`load_routed_experts_pass`].
+pub(crate) enum ExpertSeedPolicy<'a> {
+    Identity,
+    Residency {
+        residency: &'a mut ExpertResidencyTracker,
+        moe_layer_idx: usize,
+        router_w_f16: &'a [u8],
+        router_bias: Option<&'a [f32]>,
+        persisted: Option<&'a PersistedHotOrder>,
+        identity_if_full: bool,
+    },
+}
+
+/// Geometry and backing specification for [`load_routed_experts_pass`].
+pub(crate) struct RoutedExpertPassSpec<'a> {
+    pub(crate) num_experts: usize,
+    pub(crate) hidden: usize,
+    pub(crate) hot_cap: usize,
+    pub(crate) quants: (ExpertQuant, ExpertQuant),
+    pub(crate) lens: ExpertByteLens,
+    pub(crate) spill_dir: Option<&'a Path>,
+    pub(crate) indirect_ctx: Option<&'a L0Context>,
+    pub(crate) retain_cold_when_full: bool,
+}
+
+impl RoutedExpertPassSpec<'_> {
+    pub(crate) const fn new(
+        num_experts: usize,
+        hidden: usize,
+        hot_cap: usize,
+        quants: (ExpertQuant, ExpertQuant),
+        lens: ExpertByteLens,
+    ) -> Self {
+        Self {
+            num_experts,
+            hidden,
+            hot_cap,
+            quants,
+            lens,
+            spill_dir: None,
+            indirect_ctx: None,
+            retain_cold_when_full: false,
+        }
+    }
+}
+
+/// Unified two-pass routed-expert reserve + initial hot upload + optional cold bank builder
+/// shared across `flash_next`, `paged_causal`, `mla_moe`, and `inkling`.
+pub(crate) fn load_routed_experts_pass(
+    p: &mut WeightPass<'_>,
+    spec: &RoutedExpertPassSpec<'_>,
+    seed: ExpertSeedPolicy<'_>,
+    out_slots: Option<&mut Vec<i16>>,
+    load_banks: impl FnOnce() -> Result<(PackedExpertBank, PackedExpertBank), EngineError>,
+) -> Result<(HotExpertSlices, Option<LayerColdBank>), EngineError> {
+    let indirect = spec
+        .indirect_ctx
+        .filter(|_| spec.hot_cap < spec.num_experts);
+    let mut hot = alloc_hot_experts(p, spec.hot_cap, spec.lens, spec.quants)?;
+    let tbl_alloc = p.step_alloc(usize::from(indirect.is_some()) * 4 * spec.num_experts * 8)?;
+    if !p.is_upload() {
+        return Ok((hot, None));
+    }
+    let (owners, mut row): (Vec<u32>, Vec<i16>) = match seed {
+        ExpertSeedPolicy::Identity => ((0..spec.hot_cap as u32).collect(), Vec::new()),
+        ExpertSeedPolicy::Residency {
+            residency,
+            moe_layer_idx: ml,
+            router_w_f16,
+            router_bias,
+            persisted,
+            identity_if_full,
+        } => {
+            if identity_if_full && spec.hot_cap == spec.num_experts {
+                let id: Vec<u32> = (0..spec.num_experts as u32).collect();
+                residency.init_hot_order(ml as u32, &id)?;
+            } else {
+                seed_layer_hot_order(
+                    residency,
+                    ml,
+                    spec.num_experts,
+                    spec.hidden,
+                    router_w_f16,
+                    router_bias,
+                    persisted,
+                )?;
+            }
+            let own = residency.slot_owner(ml as u32)?[..spec.hot_cap].to_vec();
+            let row = if out_slots.is_some() || indirect.is_some() {
+                (0..spec.num_experts)
+                    .map(|e| Ok(residency.slot_of(ml as u32, e as u32)?))
+                    .collect::<Result<_, EngineError>>()?
+            } else {
+                Vec::new()
+            };
+            (own, row)
+        }
+    };
+    let (gu_b, dn_b) = load_banks()?;
+    if spec.hot_cap > 0 {
+        p.upload_with(|a, l, r| {
+            upload_initial_hot_experts((a, l, r), &hot, &owners, (&gu_b, &dn_b), spec.lens)
+        })?;
+    }
+    let bank = if let Some(ctx) = indirect {
+        let owned = OwnedLayerExperts::from_banks(gu_b, dn_b, spec.spill_dir)?;
+        let phys_hot = hot;
+        let (cold, planes) = map_cold_slots(
+            ctx,
+            owned.host(),
+            &mut row,
+            &phys_hot,
+            spec.lens,
+            spec.hot_cap,
+        )?;
+        let tbl = p.upload_alloc(tbl_alloc, cast_slice(&planes))?;
+        [hot.gu_qw, hot.gu_sc, hot.dn_qw, hot.dn_sc] =
+            std::array::from_fn(|k| tbl.offset_bytes(k * spec.num_experts * 8));
+        Some(LayerColdBank::Direct {
+            hot: phys_hot,
+            cold,
+        })
+    } else if spec.retain_cold_when_full || spec.hot_cap < spec.num_experts {
+        Some(LayerColdBank::Hybrid(OwnedLayerExperts::from_banks(
+            gu_b,
+            dn_b,
+            spec.spill_dir,
+        )?))
+    } else {
+        None
+    };
+    if let Some(slots) = out_slots {
+        slots.extend_from_slice(&row);
+    }
+    Ok((hot, bank))
+}
+
+/// Initializes an identity-ordered residency tracker (`0..num_experts`) and flat slot table.
+pub(crate) fn init_default_residency(
+    num_moe_layers: usize,
+    num_experts: usize,
+    hot_cap: usize,
+) -> Result<(ExpertResidencyTracker, Vec<u32>, Vec<i16>), EngineError> {
+    let mut residency = ExpertResidencyTracker::new(ExpertResidencyConfig {
+        num_layers: num_moe_layers.max(1) as u32,
+        num_experts: num_experts as u32,
+        hot_capacity: hot_cap as u32,
+        ..ExpertResidencyConfig::default()
+    })?;
+    let init_order: Vec<u32> = (0..num_experts as u32).collect();
+    for ml in 0..num_moe_layers {
+        residency.init_hot_order(ml as u32, &init_order)?;
+    }
+    let h_slot_table = populate_slot_table(&residency, num_moe_layers, num_experts)?;
+    Ok((residency, init_order, h_slot_table))
+}
+
+pub(super) struct PackedWaveStaging {
+    pub(super) d_pref_pack: DeviceBuffer,
+    pub(super) d_batch_pack: Option<DeviceBuffer>,
+    pub(super) h_batch_pack: Option<PinnedHostBuffer>,
+    pub(super) h_pcie_stage: PinnedHostBuffer,
+    pub(super) h_wave_meta: [PinnedHostBuffer; 2],
+    pub(super) ev_dma: [Event; 2],
+    pub(super) ev_wc: [Event; 2],
+    pub(super) ev_wm: [Event; 2],
+    pub(super) pcie_miss_cap: usize,
+}
+
+impl PackedWaveStaging {
+    pub(super) fn alloc(
+        ctx: &L0Context,
+        ev_pool: &EventPool,
+        exp_b: usize,
+        pcie_miss_cap: usize,
+        alloc_batch: bool,
+    ) -> Result<(Self, Option<DeviceBuffer>, u64), EngineError> {
+        let pin = |b: usize| PinnedHostBuffer::alloc_aligned(ctx, b.max(64));
+        let ev = || ev_pool.create_event();
+        let d_pref_pack = DeviceBuffer::alloc_aligned(ctx, SIZEOF_PREFILL_ROUTED_PACK)?;
+        let (d_batch_pack, h_batch_pack, d_batch_meta) = if alloc_batch {
+            (
+                Some(DeviceBuffer::alloc_aligned(ctx, SIZEOF_BATCH_ROUTED_PACK)?),
+                Some(pin(SIZEOF_BATCH_ROUTED_PACK)?),
+                Some(DeviceBuffer::alloc_aligned(ctx, DEV_HOT_META_SIZE_BYTES)?),
+            )
+        } else {
+            (None, None, None)
+        };
+        let extra = d_pref_pack.len() as u64 + d_batch_pack.as_ref().map_or(0, |b| b.len() as u64);
+        let msz = SIZEOF_PREFILL_MOE_META;
+        let pk = Self {
+            d_pref_pack,
+            d_batch_pack,
+            h_batch_pack,
+            h_pcie_stage: pin(pcie_miss_cap * (exp_b + 12))?,
+            h_wave_meta: [pin(msz)?, pin(msz)?],
+            ev_dma: [ev()?, ev()?],
+            ev_wc: [ev()?, ev()?],
+            ev_wm: [ev()?, ev()?],
+            pcie_miss_cap,
+        };
+        Ok((pk, d_batch_meta, extra))
+    }
+}
+
+/// Device scratch slices owned by standard callers (`paged_causal`, `mla_moe`, `gpt_oss`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct MoeDeviceScratch {
+    pub(crate) d_moe_mid: DevSlice,
+    pub(crate) d_moe_pair_out: DevSlice,
+    pub(crate) d_y_cpu: DevSlice,
+    pub(crate) d_router_ids: DevSlice,
+    pub(crate) d_router_wts: DevSlice,
+    pub(crate) d_router_keff: DevSlice,
+    pub(crate) d_hot_slots: DevSlice,
+    pub(crate) d_hot_wts: DevSlice,
+    pub(crate) d_hot_cnt: DevSlice,
+}
+
+/// Device scratch slices for split-phase host-CSR MoE (`nemochonk`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SplitMoeScratch {
+    pub(crate) d_x: DevSlice,
+    pub(crate) d_out: DevSlice,
+    pub(crate) d_y_cpu: DevSlice,
+    pub(crate) d_router_ids: DevSlice,
+    pub(crate) d_router_wts: DevSlice,
+    pub(crate) d_hot_ids: DevSlice,
+    pub(crate) d_hot_wts: DevSlice,
+    pub(crate) d_moe_mid: DevSlice,
+    pub(crate) d_moe_pair_out: DevSlice,
+    pub(crate) d_grp: [DevSlice; 7],
+}
+
+/// Per-layer operands for `MoeExecutor::exec_routed`.
+#[derive(Clone, Copy)]
+pub(crate) struct RoutedStep<'a> {
+    pub(crate) moe_idx: usize,
+    pub(crate) m: usize,
+    pub(crate) hot: &'a HotExpertSlices,
+    pub(crate) sc: &'a MoeDeviceScratch,
+    pub(crate) d_norm: DevSlice,
+    pub(crate) d_res: DevSlice,
+    pub(crate) pass: MoePass,
+}
+
+impl RoutedStep<'_> {
+    pub(super) const fn grouped_io(&self) -> GroupedMoeIo {
+        GroupedMoeIo {
+            x: self.d_norm.addr(),
+            mid: self.sc.d_moe_mid.addr(),
+            pair_out: self.sc.d_moe_pair_out.addr(),
+            y: self.d_res.addr(),
+            residual_add: Some(self.d_res.addr()),
+        }
+    }
+}
+
+/// Per-layer operands for `MoeExecutor::finish_split_routed`.
+#[derive(Clone, Copy)]
+pub(crate) struct SplitRoutedStep<'a> {
+    pub(crate) moe_layer_idx: Option<usize>,
+    pub(crate) hot: &'a HotExpertSlices,
+    pub(crate) cold_override: Option<&'a OwnedLayerExperts>,
+    pub(crate) sc: &'a SplitMoeScratch,
+    pub(crate) m: usize,
+    pub(crate) want_probe: bool,
+}
+
+/// Execution and metadata layout mode for `MoeExecutor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoeExecMode {
+    Standard {
+        use_dynamic_keff: bool,
+        enable_verify_batch: bool,
+    },
+    SplitPhase {
+        max_groups: usize,
+        eplb_max_m: usize,
+    },
+}
+
+/// Static configuration for `MoeExecutor`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MoeExecConfig {
+    pub(crate) num_moe_layers: usize,
+    pub(crate) num_experts: usize,
+    pub(crate) hot_cap: usize,
+    pub(crate) top_k: usize,
+    pub(crate) hidden: usize,
+    pub(crate) inter: usize,
+    pub(crate) max_chunk_m: usize,
+    pub(crate) gu_quant: ExpertQuant,
+    pub(crate) dn_quant: ExpertQuant,
+    pub(crate) activation: MoeActivation,
+    pub(crate) enable_eplb: bool,
+    pub(crate) dn_split_k: i32,
+    pub(crate) mode: MoeExecMode,
+}
+
+impl MoeExecConfig {
+    #[must_use]
+    pub(crate) fn from_model_cfg(
+        cfg: &ModelConfig,
+        hot_cap: usize,
+        (gu_quant, dn_quant): (ExpertQuant, ExpertQuant),
+        max_chunk_m: usize,
+        enable_eplb: bool,
+    ) -> Self {
+        Self {
+            num_moe_layers: cfg.num_hidden_layers as usize,
+            num_experts: cfg.num_experts as usize,
+            hot_cap,
+            top_k: cfg.num_experts_per_tok as usize,
+            hidden: cfg.hidden_size as usize,
+            inter: cfg.moe_intermediate_size as usize,
+            max_chunk_m,
+            gu_quant,
+            dn_quant,
+            activation: MoeActivation::SwiGlu {
+                gate_cap: cfg.swiglu_gate_cap,
+                up_cap: cfg.swiglu_up_cap,
+            },
+            enable_eplb,
+            dn_split_k: 0,
+            mode: MoeExecMode::Standard {
+                use_dynamic_keff: false,
+                enable_verify_batch: false,
+            },
+        }
+    }
+
+    pub(super) const fn cold_moe_spec(&self) -> super::cold::ColdMoeSpec {
+        super::cold::ColdMoeSpec {
+            gu_quant: self.gu_quant,
+            dn_quant: self.dn_quant,
+            hidden: self.hidden,
+            inter: self.inter,
+            activation: self.activation,
+        }
+    }
+
+    pub(super) const fn m1_dispatch(
+        &self,
+        hot: &HotExpertSlices,
+        biases: HotExpertBiases,
+        (x, mid, y, residual_add): (u64, u64, u64, Option<u64>),
+        (active_ids, active_wts, num_active): (u64, u64, i32),
+    ) -> M1MoeDispatch {
+        M1MoeDispatch {
+            quants: (self.gu_quant, self.dn_quant),
+            activation: self.activation,
+            weights: hot.addrs(),
+            biases,
+            x,
+            mid,
+            y,
+            active_ids,
+            active_wts,
+            num_active,
+            hidden: self.hidden as i32,
+            inter: self.inter as i32,
+            residual_add,
+            w4_split_k: self.dn_split_k,
+        }
+    }
+
+    pub(super) const fn grouped_dispatch(
+        &self,
+        hot: &HotExpertSlices,
+        biases: HotExpertBiases,
+        (meta, io, m): (GroupedHotMeta, GroupedMoeIo, usize),
+    ) -> GroupedMoeDispatch {
+        GroupedMoeDispatch {
+            quants: (self.gu_quant, self.dn_quant),
+            activation: self.activation,
+            weights: hot.addrs(),
+            biases,
+            meta,
+            io,
+            m: m as i32,
+            hidden: self.hidden as i32,
+            inter: self.inter as i32,
+        }
+    }
+
+    pub(super) fn expert_lens(&self) -> ExpertByteLens {
+        match self.activation {
+            MoeActivation::ClampedRelu2 { .. } => ExpertByteLens::compute_non_gated(
+                self.gu_quant,
+                self.dn_quant,
+                self.hidden,
+                self.inter,
+            ),
+            MoeActivation::SwiGlu { .. } | MoeActivation::GptOssSwiGlu { .. } => {
+                ExpertByteLens::compute(self.gu_quant, self.dn_quant, self.hidden, self.inter)
+            }
+        }
+    }
+}
+
+/// Device metadata addresses for fully GPU-resident MoE dispatch (`hot_cap == num_experts`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResidentMoeBufs {
+    pub(crate) d_slot_row: u64,
+    pub(crate) d_batch_meta: Option<u64>,
+    pub(crate) prefill_target: MoeMetaTarget,
+    pub(crate) biases: HotExpertBiases,
+}
+
+/// Dispatches a GPU-resident routed MoE step (`m == 1`, `2..=8` batch, or `m > 8` prefill).
+pub(crate) fn dispatch_resident_moe_step<S: ComputeSink + ?Sized>(
+    cat: &KernelCatalog,
+    sink: &mut S,
+    cfg: &MoeExecConfig,
+    s: &RoutedStep<'_>,
+    bufs: ResidentMoeBufs,
+) -> Result<bool, EngineError> {
+    if s.m == 1 {
+        let io = (
+            s.d_norm.addr(),
+            s.sc.d_moe_mid.addr(),
+            s.d_res.addr(),
+            Some(s.d_res.addr()),
+        );
+        let act = (
+            s.sc.d_router_ids.addr(),
+            s.sc.d_router_wts.addr(),
+            cfg.top_k as i32,
+        );
+        dispatch_m1_moe_pair(
+            cat,
+            sink,
+            &cfg.m1_dispatch(s.hot, bufs.biases, io, act),
+            None,
+        )?;
+        return Ok(true);
+    }
+    let r = (
+        s.sc.d_router_ids.addr(),
+        s.sc.d_router_wts.addr(),
+        s.sc.d_router_keff.opt_addr(),
+    );
+    let meta = if let (true, Some(dm)) = (s.m <= MAX_VERIFY_M, bufs.d_batch_meta) {
+        build_batch_hot_meta_dev(cat, sink, r, bufs.d_slot_row, dm, (s.m, cfg.top_k))?
+    } else if let Some(m) = try_build_resident_prefill_meta_dev(
+        cat,
+        sink,
+        r,
+        bufs.d_slot_row,
+        bufs.prefill_target,
+        (s.m, cfg.num_experts, cfg.top_k),
+    )? {
+        m
+    } else {
+        return Ok(false);
+    };
+    let d = cfg.grouped_dispatch(s.hot, bufs.biases, (meta, s.grouped_io(), s.m));
+    dispatch_grouped_moe_pair(cat, sink, &d, None)?;
+    Ok(true)
+}

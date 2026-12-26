@@ -2,9 +2,8 @@
 
 use xedeek_core::{AttnGateType, ModelConfig};
 use xedeek_l0::{
-    AttnKernels, ComputeSink, DevBufMut, DeviceArena, Gqa256Params, KernelCatalog, L0Result,
-    PagedKvBufs, QknormPropeKvwriteParams, QknormPropeKvwriteWithIdxParams, QsaIndexerPrepQkParams,
-    QsaIndexerScoreTopkParams, TypedResidual, W4a16Kernels,
+    AttnKernels, ComputeSink, DevBufMut, DeviceArena, KernelCatalog, L0Result,
+    QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams, TypedResidual, W4a16Kernels,
 };
 
 use crate::causal_target::DevSlice;
@@ -31,9 +30,10 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
     m: i32,
     use_planar_qkv: bool,
 ) -> L0Result<(bool, bool)> {
-    let (has_gate, has_idx) = (
+    let (has_gate, has_idx, m_u) = (
         qsa.gate_w.addr() != 0 && cfg.attn_gate_type != AttnGateType::None,
         qsa.idx_qk_w.addr() != 0,
+        m as usize,
     );
     let (q_dim, qkv_dim, idx_dim, h) = (
         cfg.q_dim() as i32,
@@ -41,11 +41,8 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
         ((cfg.qsa_indexer_heads + 1) * cfg.qsa_indexer_head_dim) as i32,
         cfg.hidden_size as i32,
     );
-    let (planar, nvfp4, m_u) = (
-        (use_planar_qkv && ws.qkv_planar.addr() != 0).then_some(ws.qkv_planar),
-        qsa.qkv_quant == WeightQuant::Nvfp4G16,
-        m as usize,
-    );
+    let planar = (use_planar_qkv && ws.qkv_planar.addr() != 0).then_some(ws.qkv_planar);
+    let nvfp4 = qsa.qkv_quant == WeightQuant::Nvfp4G16;
     sink.set_profile_tag(OP_TAG_QSA_ALL);
     if nvfp4 {
         dispatch_qkv_nvfp4_arena(
@@ -81,6 +78,16 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
             })
             .transpose()?,
     };
+    let dense = |sink: &mut S, y: DevBufMut<'_, u16>, (q, w, s, gs, n)| {
+        LinearWeightRef::from_slices(q, w_arena, w, s, gs, n, h)?.dispatch(
+            cat,
+            sink,
+            x,
+            y,
+            TypedResidual::None,
+            m,
+        )
+    };
     if !nvfp4 {
         let y_qkv = ws
             .qkv
@@ -109,129 +116,34 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
             };
             W4a16Kernels::new(cat).w4a16_linear_split(sink, &args, None, &[])?;
         } else {
-            LinearWeightRef::from_slices(
-                qsa.qkv_quant,
-                w_arena,
-                qsa.qkv_w,
-                qsa.qkv_s,
-                qsa.qkv_gs[0],
-                qkv_dim,
-                h,
-            )?
-            .dispatch(cat, sink, x, y_qkv, TypedResidual::None, m)?;
-        }
-    }
-    let mut run_aux = |concat: bool, y: Option<DevBufMut<'_, u16>>, (q, w, s, gs, n)| {
-        if let (false, Some(out)) = (concat, y) {
-            LinearWeightRef::from_slices(q, w_arena, w, s, gs, n, h)?.dispatch(
-                cat,
+            dense(
                 sink,
-                x,
-                out,
-                TypedResidual::None,
-                m,
+                y_qkv,
+                (qsa.qkv_quant, qsa.qkv_w, qsa.qkv_s, qsa.qkv_gs[0], qkv_dim),
             )?;
         }
-        L0Result::Ok(())
-    };
-    run_aux(
-        qsa.gate_concat,
-        y_gate,
-        (qsa.gate_quant, qsa.gate_w, qsa.gate_s, qsa.gate_gs, q_dim),
-    )?;
-    run_aux(
-        qsa.idx_concat,
-        y_idx,
-        (
-            qsa.idx_qk_quant,
-            qsa.idx_qk_w,
-            qsa.idx_qk_s,
-            qsa.idx_qk_gs,
-            idx_dim,
-        ),
-    )?;
-    Ok((has_gate, has_idx))
-}
-
-/// Dispatches `qknorm_prope_kvwrite` (or fused `qknorm_prope_kvwrite_with_idx` when `idx` is `Some`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared QKNorm + RoPE + paged KV-write helper"
-)]
-pub(crate) fn dispatch_qknorm_prope_kvwrite<S: ComputeSink + ?Sized>(
-    cat: &KernelCatalog,
-    sink: &mut S,
-    w: &DeviceArena,
-    cfg: &ModelConfig,
-    (q_norm, k_norm): (DevSlice, DevSlice),
-    (rope_cos, rope_sin): (u64, u64),
-    (qkv, q_out): (u64, u64),
-    kv: PagedKvBufs,
-    idx: Option<(u64, DevSlice, DevSlice, DevSlice)>,
-    (m, pos_start): (i32, i32),
-) -> L0Result<()> {
-    let (n_heads, n_kv_heads, eps) = (
-        cfg.num_attention_heads as i32,
-        cfg.num_key_value_heads as i32,
-        cfg.rms_norm_eps,
-    );
-    let chk = |s: DevSlice, n| {
-        s.is_null()
-            .then_some(0)
-            .map_or_else(|| s.checked_addr(w, n), Ok)
-    };
-    let (qn, kn, attn) = (
-        chk(q_norm, 1024)?,
-        chk(k_norm, 1024)?,
-        AttnKernels::new(cat),
-    );
-    if let Some((idx_qk_f16, iqn, ikn, k_idx)) = idx {
-        let p = QknormPropeKvwriteWithIdxParams {
-            qkv,
-            q_norm: qn,
-            k_norm: kn,
-            rope_cos,
-            rope_sin,
-            q_out,
-            k_pages: kv.k_pages,
-            k_scales: kv.k_scales,
-            v_pages: kv.v_pages,
-            v_scales: kv.v_scales,
-            page_table: kv.page_table,
-            idx_qk_f16,
-            idx_q_norm: chk(iqn, 128 * 4)?,
-            idx_k_norm: chk(ikn, 128 * 4)?,
-            k_idx_cache: k_idx.addr(),
-            pos_start_imm: pos_start,
-            n_heads,
-            n_kv_heads,
-            m,
-            idx_compress: cfg.qsa_compress as i32,
-            eps,
-            ..Default::default()
-        };
-        attn.qknorm_prope_kvwrite_with_idx(sink, &p, None, &[])
-    } else {
-        let p = QknormPropeKvwriteParams {
-            qkv,
-            q_norm: qn,
-            k_norm: kn,
-            rope_cos,
-            rope_sin,
-            q_out,
-            k_pages: kv.k_pages,
-            k_scales: kv.k_scales,
-            v_pages: kv.v_pages,
-            v_scales: kv.v_scales,
-            page_table: kv.page_table,
-            pos_start_imm: pos_start,
-            n_heads,
-            n_kv_heads,
-            eps,
-            ..Default::default()
-        };
-        attn.qknorm_prope_kvwrite(sink, &p, m, None, &[])
     }
+    if let (false, Some(out)) = (qsa.gate_concat, y_gate) {
+        dense(
+            sink,
+            out,
+            (qsa.gate_quant, qsa.gate_w, qsa.gate_s, qsa.gate_gs, q_dim),
+        )?;
+    }
+    if let (false, Some(out)) = (qsa.idx_concat, y_idx) {
+        dense(
+            sink,
+            out,
+            (
+                qsa.idx_qk_quant,
+                qsa.idx_qk_w,
+                qsa.idx_qk_s,
+                qsa.idx_qk_gs,
+                idx_dim,
+            ),
+        )?;
+    }
+    Ok((has_gate, has_idx))
 }
 
 /// Dispatches QSA indexer `prep_qk` + `score_topk` (single-row prefill or batched decode/verify).
@@ -299,41 +211,6 @@ pub(crate) fn dispatch_qsa_indexer<S: ComputeSink + ?Sized>(
         attn.qsa_indexer_prep_qk(sink, &prep)?;
         sp.kv_len_imm = pos + m;
         attn.qsa_indexer_score_topk(sink, &sp, 0)
-    }
-}
-
-/// Dispatches `gqa_prefill_256` (`m > 8`) or `gqa_decode_256[_split]` (`m <= 8`) against `kv`.
-pub(crate) fn dispatch_gqa_256<S: ComputeSink + ?Sized>(
-    cat: &KernelCatalog,
-    sink: &mut S,
-    cfg: &ModelConfig,
-    kv: PagedKvBufs,
-    (q_rot, attn_gate, attn_out, split_scratch): (u64, Option<u64>, u64, u64),
-    (m, pos_start): (i32, i32),
-    use_split: bool,
-) -> L0Result<()> {
-    let (gt, attn) = (cfg.attn_gate_type, AttnKernels::new(cat));
-    let params = Gqa256Params {
-        q_rot,
-        attn_gate: attn_gate.unwrap_or(0),
-        k_pages: kv.k_pages,
-        k_scales: kv.k_scales,
-        v_pages: kv.v_pages,
-        v_scales: kv.v_scales,
-        page_table: kv.page_table,
-        out: attn_out,
-        m,
-        pos_start_imm: pos_start,
-        n_heads: cfg.num_attention_heads as i32,
-        n_kv_heads: cfg.num_key_value_heads as i32,
-        ..Default::default()
-    };
-    if m > 8 {
-        attn.gqa_prefill_256(sink, &params, gt)
-    } else if use_split {
-        attn.gqa_decode_256_split(sink, &params, gt, split_scratch, None, None, &[])
-    } else {
-        attn.gqa_decode_256(sink, &params, gt, None, &[])
     }
 }
 

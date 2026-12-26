@@ -8,6 +8,5 @@ pub mod model_types;
 pub mod op_profiler;
 pub mod prefill;
 pub(crate) mod prefix_cache_host;
-pub(crate) mod prep;
 pub mod runtime_ops;
 pub mod verify;

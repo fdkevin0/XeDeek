@@ -4,16 +4,170 @@
 
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
-    ComputeSink, Event, KernelCatalog, L0Error, L0Result, MoeDownReduceArgs,
-    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels, MoeM1DownAccumParams,
-    MoeM1GateUpParams, MoeRouter512PrefillParams, MoeRouter512Stage2MetaParams,
-    MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams, Mxfp4Kernels, Nvfp4Kernels,
+    ComputeSink, DeviceArena, Event, KernelCatalog, L0Error, L0Result, MoeDownReduceArgs,
+    MoeDownReduceHcInjectParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels,
+    MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512PrefillParams,
+    MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams,
+    MoeW4a16DownAccumHcInjectParams, Mxfp4Kernels, Nvfp4Kernels,
 };
 
-use crate::causal_target::ExpertQuant;
+use crate::causal_target::{DenseNvfp4SeqBuf, DevSlice, ExpertQuant, MAX_VERIFY_M};
+use crate::linear_dispatch::{dispatch_shared_gu_silu, LinearWeight, WeightQuant};
+use crate::telemetry::op_profiler::{
+    OP_TAG_MOE_ROUTER_PACK, OP_TAG_MOE_W3_GU, OP_TAG_MOE_W4_DN, OP_TAG_SHARED_EXPERT,
+};
+use crate::EngineError;
 
-use super::meta::GroupedHotMeta;
-use super::packs::PREFILL_CHUNK_M;
+use super::meta::{
+    build_batch_hot_meta_dev, try_build_resident_prefill_meta_dev, GroupedHotMeta, MoeMetaTarget,
+};
+use super::packs::{
+    BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF, MAX_ROUTED_EXPERTS_CAP, PREFILL_CHUNK_M,
+};
+
+const MAX_FUSED_ROUTER_SHARED_INTER: i32 = 1024;
+
+/// Returns whether a layer's shared expert can fuse its Gate+Up projection into Router512 Stage 1.
+#[must_use]
+pub(crate) const fn supports_fused_router_shared_gu(
+    has_shared: bool,
+    q: WeightQuant,
+    h: i32,
+    si: i32,
+    ne: i32,
+) -> bool {
+    has_shared
+        && matches!(q, WeightQuant::W4A16G128)
+        && h >= 2048
+        && (h % 128) == 0
+        && si > 0
+        && si <= MAX_FUSED_ROUTER_SHARED_INTER
+        && (si % 16) == 0
+        && ne > 0
+        && ne <= 512
+}
+
+/// Device weight slices for an optional MoE shared expert (`gate_up`, `down`, optional sigmoid gate).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SharedExpertWeights {
+    pub(crate) gu_quant: WeightQuant,
+    pub(crate) gu_w: DevSlice,
+    pub(crate) gu_s: DevSlice,
+    pub(crate) gu_gs: DevSlice,
+    pub(crate) dn: LinearWeight,
+    pub(crate) gate_w: DevSlice,
+}
+
+impl SharedExpertWeights {
+    /// Dispatches optional shared-expert Gate+Up+SiLU and Down projections on `sink`.
+    pub(crate) fn dispatch<S: ComputeSink + ?Sized>(
+        &self,
+        (cat, w_arena, ws_arena): (&KernelCatalog, &DeviceArena, &mut DeviceArena),
+        sink: &mut S,
+        s: &PackedLayerStep<'_>,
+        (skip_gu, skip_dn): (bool, bool),
+    ) -> Result<(), EngineError> {
+        if skip_gu && skip_dn {
+            return Ok(());
+        }
+        sink.set_profile_tag(OP_TAG_SHARED_EXPERT);
+        let (m, h, si) = (
+            s.m as i32,
+            s.cfg.hidden_size as i32,
+            s.cfg.shared_inter.max(128) as i32,
+        );
+        if !skip_gu {
+            dispatch_shared_gu_silu(
+                cat,
+                sink,
+                self.gu_quant,
+                s.io.norm.addr(),
+                self.gu_w.addr(),
+                self.gu_s.addr(),
+                self.gu_gs.addr(),
+                s.nvfp4_seq,
+                s.io.shared_mid.addr(),
+                m,
+                si,
+                h,
+            )?;
+        }
+        if !skip_dn {
+            let io = (s.io.shared_mid, s.io.shared_out);
+            self.dn.linear_f16(cat, sink, w_arena, ws_arena, io, m)?;
+        }
+        Ok(())
+    }
+}
+
+/// Per-layer operands for packed-route MoE dispatch (`Router512` + shared expert + hot MoE).
+pub(crate) struct PackedLayerStep<'a> {
+    pub(crate) cfg: &'a ModelConfig,
+    pub(crate) layer: usize,
+    pub(crate) m: usize,
+    pub(crate) quants: (ExpertQuant, ExpertQuant),
+    pub(crate) hot_addrs: HotExpertAddrs,
+    pub(crate) shared: Option<&'a SharedExpertWeights>,
+    pub(crate) router_w: u64,
+    pub(crate) router_bias: Option<u64>,
+    pub(crate) router_logits: u64,
+    pub(crate) nvfp4_seq: Option<&'a DenseNvfp4SeqBuf>,
+    pub(crate) io: PackedMoeIo,
+    pub(crate) hc_post: Option<(u64, bool)>,
+    pub(crate) hc_plan: Option<HcDownInjectPlan>,
+    pub(crate) moe_top_p: f32,
+    pub(crate) moe_min_k: i32,
+}
+
+/// Target pack layout and fusion flags for [`Router512Dispatch::dispatch_routed`].
+#[derive(Clone, Copy)]
+pub(crate) enum RouterTarget {
+    M1(DevSlice, DevSlice, bool, bool),
+    Batch(u64, u64, bool, bool),
+    Prefill(u64),
+}
+
+/// Optional HC-4 post-injection geometry for fused `W4A16G128` down-projection epilogues.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HcDownInjectPlan {
+    pub(crate) x_hc: u64,
+    pub(crate) mlp_post: u64,
+    pub(crate) sh_post: u64,
+    pub(crate) mlp_post_stride: i32,
+    pub(crate) sh_post_stride: i32,
+}
+
+/// Borrowed workspace slices for packed-route (`RoutedPack` / `BatchRoutedPack`) and PCIe wave MoE.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PackedMoeIo {
+    pub(crate) norm: DevSlice,
+    pub(crate) moe_mid: DevSlice,
+    pub(crate) moe_pair_out: DevSlice,
+    pub(crate) moe_out: DevSlice,
+    pub(crate) y_cpu: DevSlice,
+    pub(crate) routed_pack: DevSlice,
+    pub(crate) hot_pack: DevSlice,
+    pub(crate) shared_mid: DevSlice,
+    pub(crate) shared_out: DevSlice,
+    pub(crate) shared_hc_post: DevSlice,
+    /// `[pcie_gu_qw, pcie_gu_sc, pcie_gu_gs, pcie_dn_qw, pcie_dn_gs, pcie_dn_sc]`.
+    pub(crate) pcie_dsts: [DevSlice; 6],
+    pub(crate) x_hc: DevSlice,
+}
+
+impl PackedMoeIo {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn grouped_io(self) -> GroupedMoeIo {
+        GroupedMoeIo {
+            x: self.norm.addr(),
+            mid: self.moe_mid.addr(),
+            pair_out: self.moe_pair_out.addr(),
+            y: self.moe_out.addr(),
+            residual_add: None,
+        }
+    }
+}
 
 /// Dispatch variant for [`Router512Dispatch::dispatch`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -74,121 +228,73 @@ impl Router512Dispatch {
             ..Self::default()
         }
     }
-}
 
-/// Dispatches 512-expert top-K routing across prefill (`8 < m <= 512`), `M=2..=4` fused batch-meta,
-impl Router512Dispatch {
-    fn prefill_params(&self, sm: i32) -> MoeRouter512PrefillParams {
-        MoeRouter512PrefillParams {
-            x: self.x,
-            logits_scratch: self.router_logits,
-            out_ids: self.out_ids,
-            out_wts: self.out_wts,
-            out_k_eff: self.out_keff.unwrap_or(0),
-            shared_gate_w: self.shared_gate_w.unwrap_or(0),
-            mlp_hc_post: self.hc_post.map_or(0, |(b, _)| b),
-            out_shared_hc_post: self.shared_hc_post.unwrap_or(0),
-            m: sm,
-            num_experts: self.num_experts,
-            hidden: self.hidden,
-            top_k: self.top_k,
-            moe_min_k: self.min_k,
-            use_sigmoid: u32::from(self.use_sigmoid),
-            norm_topk_prob: u32::from(self.norm_topk_prob),
-            broadcast_mlp_post: u32::from(self.hc_post.is_some_and(|(_, dhc)| !dhc)),
-            route_scale: self.route_scale,
-            moe_top_p: self.top_p,
-        }
-    }
-
-    fn meta_params(&self, d_slot_row: u64, dm: u64) -> MoeRouter512Stage2MetaParams {
-        let b = self.prefill_params(self.m as i32);
-        MoeRouter512Stage2MetaParams {
-            x: b.x,
-            logits_scratch: b.logits_scratch,
-            out_ids: b.out_ids,
-            out_wts: b.out_wts,
-            out_k_eff: b.out_k_eff,
-            shared_gate_w: b.shared_gate_w,
-            mlp_hc_post: b.mlp_hc_post,
-            out_shared_hc_post: b.out_shared_hc_post,
-            slot_table_layer: d_slot_row,
-            out_batch_meta: dm,
-            num_experts: b.num_experts,
-            hidden: b.hidden,
-            top_k: b.top_k,
-            moe_min_k: b.moe_min_k,
-            use_sigmoid: b.use_sigmoid,
-            norm_topk_prob: b.norm_topk_prob,
-            broadcast_mlp_post: b.broadcast_mlp_post,
-            route_scale: b.route_scale,
-            moe_top_p: b.moe_top_p,
-            pad: 0,
-        }
-    }
-
-    fn stage2_params(
-        &self,
-        off: usize,
-        slot_row: u64,
-        hot_slots: u64,
-        hot_wts: u64,
-    ) -> MoeRouter512Stage2Params {
-        let b = self.prefill_params(0);
-        MoeRouter512Stage2Params {
-            x: self.x + (off * (self.hidden as usize) * 2) as u64,
-            logits_scratch: b.logits_scratch,
-            out_ids: self.out_ids + (off * (self.top_k as usize) * 4) as u64,
-            out_wts: self.out_wts + (off * (self.top_k as usize) * 4) as u64,
-            out_k_eff: self.out_keff.map_or(0, |a| a + (off * 4) as u64),
-            shared_gate_w: b.shared_gate_w,
-            mlp_hc_post: self
-                .hc_post
-                .map_or(0, |(a, dhc)| if dhc { a + (off * 16) as u64 } else { a }),
-            out_shared_hc_post: self.shared_hc_post.map_or(0, |a| a + (off * 16) as u64),
-            slot_table_layer: slot_row,
-            out_hot_slots: hot_slots,
-            out_hot_wts: hot_wts,
-            num_experts: b.num_experts,
-            hidden: b.hidden,
-            top_k: b.top_k,
-            moe_min_k: b.moe_min_k,
-            use_sigmoid: b.use_sigmoid,
-            norm_topk_prob: b.norm_topk_prob,
-            broadcast_mlp_post: b.broadcast_mlp_post,
-            route_scale: b.route_scale,
-            moe_top_p: b.moe_top_p,
-            ..Default::default()
-        }
-    }
     /// Dispatch router stage-1/stage-2 across batch-meta, prefill, `M=1` hot-pack, and 8-token chunked paths.
     pub(crate) fn dispatch<S: ComputeSink + ?Sized>(
         &self,
         cat: &KernelCatalog,
         sink: &mut S,
     ) -> L0Result<()> {
+        macro_rules! router_p {
+            ($ty:ident { $($tt:tt)* }) => {
+                $ty {
+                    logits_scratch: self.router_logits,
+                    shared_gate_w: self.shared_gate_w.unwrap_or(0),
+                    num_experts: self.num_experts,
+                    hidden: self.hidden,
+                    top_k: self.top_k,
+                    moe_min_k: self.min_k,
+                    use_sigmoid: u32::from(self.use_sigmoid),
+                    norm_topk_prob: u32::from(self.norm_topk_prob),
+                    broadcast_mlp_post: u32::from(self.hc_post.is_some_and(|(_, dhc)| !dhc)),
+                    route_scale: self.route_scale,
+                    moe_top_p: self.top_p,
+                    $($tt)*
+                }
+            };
+        }
         let moe = MoeKernels::new(cat);
+        let (out_k_eff, mlp_hc_post, out_shared_hc_post) = (
+            self.out_keff.unwrap_or(0),
+            self.hc_post.map_or(0, |(b, _)| b),
+            self.shared_hc_post.unwrap_or(0),
+        );
         if let Router512Mode::BatchMeta { d_slot_row, dm } = self.mode {
             if (2..=4).contains(&self.m) {
+                let p = router_p!(MoeRouter512Stage2MetaParams {
+                    x: self.x,
+                    out_ids: self.out_ids,
+                    out_wts: self.out_wts,
+                    out_k_eff,
+                    mlp_hc_post,
+                    out_shared_hc_post,
+                    slot_table_layer: d_slot_row,
+                    out_batch_meta: dm,
+                    pad: 0,
+                });
                 return moe.moe_router_512_topk_mb_with_batch_meta(
                     sink,
                     self.router_w,
                     self.router_bias,
-                    &self.meta_params(d_slot_row, dm),
+                    &p,
                     self.m as i32,
                     self.shared_gu.as_ref(),
                 );
             }
         }
         if matches!(self.mode, Router512Mode::Chunked) && self.m > 8 && self.m <= PREFILL_CHUNK_M {
-            return moe.moe_router_512_topk_prefill(
-                sink,
-                self.router_w,
-                self.router_bias,
-                &self.prefill_params(self.m as i32),
-            );
+            let p = router_p!(MoeRouter512PrefillParams {
+                x: self.x,
+                out_ids: self.out_ids,
+                out_wts: self.out_wts,
+                out_k_eff,
+                mlp_hc_post,
+                out_shared_hc_post,
+                m: self.m as i32,
+            });
+            return moe.moe_router_512_topk_prefill(sink, self.router_w, self.router_bias, &p);
         }
-        let (slot_row, hot_slots, hot_wts) = match self.mode {
+        let (slot_table_layer, out_hot_slots, out_hot_wts) = match self.mode {
             Router512Mode::M1HotPack {
                 d_slot_row,
                 hot_slots,
@@ -196,18 +302,135 @@ impl Router512Dispatch {
             } => (d_slot_row, hot_slots, hot_wts),
             Router512Mode::Chunked | Router512Mode::BatchMeta { .. } => (0, 0, 0),
         };
+        let mut p = router_p!(MoeRouter512Stage2Params {
+            slot_table_layer,
+            out_hot_slots,
+            out_hot_wts,
+            ..Default::default()
+        });
         for off in (0..self.m).step_by(8) {
-            let sm = (self.m - off).min(8) as i32;
+            (p.x, p.out_ids, p.out_wts) = (
+                self.x + (off * (self.hidden as usize) * 2) as u64,
+                self.out_ids + (off * (self.top_k as usize) * 4) as u64,
+                self.out_wts + (off * (self.top_k as usize) * 4) as u64,
+            );
+            p.out_k_eff = self.out_keff.map_or(0, |a| a + (off * 4) as u64);
+            p.mlp_hc_post = self
+                .hc_post
+                .map_or(0, |(a, dhc)| a + u64::from(dhc) * (off * 16) as u64);
+            p.out_shared_hc_post = self.shared_hc_post.map_or(0, |a| a + (off * 16) as u64);
             moe.moe_router_512_topk_with_hot_pack(
                 sink,
                 self.router_w,
                 self.router_bias,
-                &self.stage2_params(off, slot_row, hot_slots, hot_wts),
-                sm,
+                &p,
+                (self.m - off).min(8) as i32,
                 self.shared_gu.as_ref(),
             )?;
         }
         Ok(())
+    }
+
+    /// Unified 512-expert routed dispatch across `M=1`, `M=2..=8` batch/verify, and prefill,
+    /// returning `(fused_shared_gu, batch_meta_ready)`.
+    pub(crate) fn dispatch_routed<S: ComputeSink + ?Sized>(
+        cat: &KernelCatalog,
+        sink: &mut S,
+        s: &PackedLayerStep<'_>,
+        d_slot_row: u64,
+        target: RouterTarget,
+    ) -> Result<(bool, bool), EngineError> {
+        let (out_ids, out_wts, out_keff, mode, allow_sh, fm) = match target {
+            RouterTarget::M1(rp, hp, has_hot, allow_fused) => {
+                let st = MAX_ROUTED_EXPERTS_CAP * 4;
+                let m = if has_hot {
+                    Router512Mode::M1HotPack {
+                        d_slot_row,
+                        hot_slots: hp.addr(),
+                        hot_wts: hp.offset_bytes(st).addr(),
+                    }
+                } else {
+                    Router512Mode::Chunked
+                };
+                (
+                    rp.addr(),
+                    rp.offset_bytes(st).addr(),
+                    rp.offset_bytes(2 * st).addr(),
+                    m,
+                    allow_fused,
+                    false,
+                )
+            }
+            RouterTarget::Batch(pa, dm, has_hot, allow_fused) => {
+                let fm = allow_fused && (2..=4).contains(&s.m) && has_hot;
+                let m = if fm {
+                    Router512Mode::BatchMeta { d_slot_row, dm }
+                } else {
+                    Router512Mode::Chunked
+                };
+                (
+                    pa,
+                    pa + BATCH_ROUTED_WTS_OFF as u64,
+                    pa + BATCH_ROUTED_KEFF_OFF as u64,
+                    m,
+                    allow_fused,
+                    fm,
+                )
+            }
+            RouterTarget::Prefill(base) => {
+                let st = (PREFILL_CHUNK_M * MAX_ROUTED_EXPERTS_CAP * 4) as u64;
+                (
+                    base,
+                    base + st,
+                    base + 2 * st,
+                    Router512Mode::Chunked,
+                    false,
+                    false,
+                )
+            }
+        };
+        let sh_inter = s.cfg.shared_inter.max(128) as i32;
+        let shared_gu = s
+            .shared
+            .filter(|sh| {
+                allow_sh
+                    && (1..=4).contains(&s.m)
+                    && supports_fused_router_shared_gu(
+                        true,
+                        sh.gu_quant,
+                        s.cfg.hidden_size as i32,
+                        sh_inter,
+                        s.cfg.num_experts as i32,
+                    )
+            })
+            .map(|sh| MoeRouterStage1SharedGuParams {
+                shared_gu_qw: sh.gu_w.addr(),
+                shared_gu_sc: sh.gu_s.addr(),
+                shared_mid: s.io.shared_mid.addr(),
+                sh_inter,
+                ..Default::default()
+            });
+        sink.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
+        Self {
+            x: s.io.norm.addr(),
+            router_w: s.router_w,
+            router_bias: s.router_bias,
+            router_logits: s.router_logits,
+            out_ids,
+            out_wts,
+            out_keff: Some(out_keff),
+            m: s.m,
+            top_p: s.moe_top_p,
+            min_k: s.moe_min_k,
+            shared_gate_w: s.shared.and_then(|sh| sh.gate_w.opt_addr()),
+            hc_post: s.hc_post,
+            shared_hc_post: s.shared.map(|_| s.io.shared_hc_post.addr()),
+            shared_gu,
+            mode,
+            ..Self::from_config(s.cfg)
+        }
+        .dispatch(cat, sink)?;
+        Ok((shared_gu.is_some(), fm))
     }
 }
 
@@ -227,6 +450,17 @@ impl Default for MoeActivation {
         Self::SwiGlu {
             gate_cap: 0.0,
             up_cap: 0.0,
+        }
+    }
+}
+
+impl MoeActivation {
+    #[inline]
+    const fn params(self) -> (f32, f32) {
+        match self {
+            Self::SwiGlu { gate_cap, up_cap } => (gate_cap, up_cap),
+            Self::GptOssSwiGlu { alpha, limit } => (alpha, limit),
+            Self::ClampedRelu2 { clamp_scale } => (clamp_scale, 0.0),
         }
     }
 }
@@ -386,65 +620,29 @@ pub(crate) fn dispatch_moe_gu_m1<S: ComputeSink + ?Sized>(
     sink: &mut S,
     d: &M1MoeDispatch,
 ) -> L0Result<()> {
+    let (p0, p1) = d.activation.params();
+    let (p, na, h) = (d.gu_params(p0, p1), d.num_active, d.hidden);
+    let (mk, nk, xk) = (
+        MoeKernels::new(cat),
+        Nvfp4Kernels::new(cat),
+        Mxfp4Kernels::new(cat),
+    );
+    use {ExpertQuant as Q, MoeActivation as A};
     match (d.quants.0, d.activation) {
-        (ExpertQuant::W3A16G64, MoeActivation::SwiGlu { gate_cap, up_cap }) => MoeKernels::new(cat)
-            .moe_w3a16_gate_up_swiglu(
-                sink,
-                &d.gu_params(gate_cap, up_cap),
-                (d.num_active, d.hidden),
-                0,
-                None,
-                &[],
-            ),
-        (ExpertQuant::W4A16G128, MoeActivation::SwiGlu { gate_cap, up_cap }) => {
-            MoeKernels::new(cat).moe_w4a16_gate_up_swiglu(
-                sink,
-                &d.gu_params(gate_cap, up_cap),
-                d.num_active,
-                d.hidden,
-                0,
-            )
+        (Q::W3A16G64, A::SwiGlu { .. }) => {
+            mk.moe_w3a16_gate_up_swiglu(sink, &p, (na, h), 0, None, &[])
         }
-        (ExpertQuant::W4A16G32Asym, MoeActivation::SwiGlu { gate_cap, up_cap }) => {
-            MoeKernels::new(cat).moe_w4a16_g32_asym_gate_up_swiglu(
-                sink,
-                &d.gu_params(gate_cap, up_cap),
-                (d.num_active, d.hidden),
-                0,
-                None,
-                &[],
-            )
+        (Q::W4A16G128, A::SwiGlu { .. }) => mk.moe_w4a16_gate_up_swiglu(sink, &p, na, h, 0),
+        (Q::W4A16G32Asym, A::SwiGlu { .. }) => {
+            mk.moe_w4a16_g32_asym_gate_up_swiglu(sink, &p, (na, h), 0, None, &[])
         }
-        (ExpertQuant::Nvfp4G16, MoeActivation::SwiGlu { gate_cap, up_cap }) => {
-            Nvfp4Kernels::new(cat).moe_nvfp4_gate_up_swiglu(
-                sink,
-                &d.gu_params(gate_cap, up_cap),
-                (d.num_active, d.hidden),
-                0,
-                None,
-                &[],
-            )
+        (Q::Nvfp4G16, A::SwiGlu { .. }) => {
+            nk.moe_nvfp4_gate_up_swiglu(sink, &p, (na, h), 0, None, &[])
         }
-        (ExpertQuant::Mxfp4G32, MoeActivation::GptOssSwiGlu { alpha, limit }) => {
-            Mxfp4Kernels::new(cat).moe_mxfp4_gate_up_swiglu(
-                sink,
-                &d.gu_params(alpha, limit),
-                d.num_active,
-                d.hidden,
-                None,
-                &[],
-            )
+        (Q::Mxfp4G32, A::GptOssSwiGlu { .. }) => {
+            xk.moe_mxfp4_gate_up_swiglu(sink, &p, na, h, None, &[])
         }
-        (ExpertQuant::Mxfp4G32, MoeActivation::ClampedRelu2 { clamp_scale }) => {
-            Mxfp4Kernels::new(cat).moe_mxfp4_up_relu2(
-                sink,
-                &d.gu_params(clamp_scale, 0.0),
-                d.num_active,
-                d.hidden,
-                None,
-                &[],
-            )
-        }
+        (Q::Mxfp4G32, A::ClampedRelu2 { .. }) => xk.moe_mxfp4_up_relu2(sink, &p, na, h, None, &[]),
         (q, act) => Err(unsupported(q, act)),
     }
 }
@@ -457,25 +655,20 @@ pub(crate) fn dispatch_moe_dn_m1<S: ComputeSink + ?Sized>(
     signal: Option<&Event>,
 ) -> L0Result<()> {
     let p = d.dn_params();
+    use ExpertQuant as Q;
     match d.quants.1 {
-        ExpertQuant::W3A16G64 => {
-            if signal.is_some() {
-                return Err(L0Error::InvalidArgument(
-                    "moe_w3a16_down_accum does not support signal events".into(),
-                ));
-            }
-            MoeKernels::new(cat).moe_w3a16_down_accum(sink, &p, 0)
-        }
-        ExpertQuant::W4A16G128 => {
+        Q::W3A16G64 if signal.is_some() => Err(L0Error::InvalidArgument(
+            "moe_w3a16_down_accum does not support signal events".into(),
+        )),
+        Q::W3A16G64 => MoeKernels::new(cat).moe_w3a16_down_accum(sink, &p, 0),
+        Q::W4A16G128 => {
             MoeKernels::new(cat).moe_w4a16_down_accum(sink, &p, d.w4_split_k, signal, &[])
         }
-        ExpertQuant::W4A16G32Asym => {
+        Q::W4A16G32Asym => {
             MoeKernels::new(cat).moe_w4a16_g32_asym_down_accum(sink, &p, d.w4_split_k, signal, &[])
         }
-        ExpertQuant::Nvfp4G16 => {
-            Nvfp4Kernels::new(cat).moe_nvfp4_down_accum(sink, &p, 0, signal, &[])
-        }
-        ExpertQuant::Mxfp4G32 => Mxfp4Kernels::new(cat).moe_mxfp4_down_accum(sink, &p, signal, &[]),
+        Q::Nvfp4G16 => Nvfp4Kernels::new(cat).moe_nvfp4_down_accum(sink, &p, 0, signal, &[]),
+        Q::Mxfp4G32 => Mxfp4Kernels::new(cat).moe_mxfp4_down_accum(sink, &p, signal, &[]),
     }
 }
 
@@ -485,31 +678,26 @@ pub(crate) fn dispatch_moe_gu_grouped<S: ComputeSink + ?Sized>(
     sink: &mut S,
     d: &GroupedMoeDispatch,
 ) -> L0Result<()> {
+    let (p0, p1) = d.activation.params();
+    let p = d.gu_params(p0, p1);
+    let (mk, nk, xk) = (
+        MoeKernels::new(cat),
+        Nvfp4Kernels::new(cat),
+        Mxfp4Kernels::new(cat),
+    );
+    use {ExpertQuant as Q, MoeActivation as A};
     match (d.quants.0, d.activation) {
-        (ExpertQuant::Nvfp4G16, MoeActivation::SwiGlu { gate_cap, up_cap }) => Nvfp4Kernels::new(
-            cat,
-        )
-        .moe_nvfp4_gate_up_swiglu_grouped(sink, &d.gu_params(gate_cap, up_cap), None, &[]),
-        (ExpertQuant::W4A16G32Asym, MoeActivation::SwiGlu { gate_cap, up_cap }) => MoeKernels::new(
-            cat,
-        )
-        .moe_w4a16_g32_asym_gate_up_swiglu_grouped(sink, &d.gu_params(gate_cap, up_cap), None, &[]),
-        (
-            ExpertQuant::W3A16G64 | ExpertQuant::W4A16G128,
-            MoeActivation::SwiGlu { gate_cap, up_cap },
-        ) => MoeKernels::new(cat).moe_gate_up_swiglu_grouped(
-            sink,
-            d.quants.0 == ExpertQuant::W3A16G64,
-            &d.gu_params(gate_cap, up_cap),
-        ),
-        (ExpertQuant::Mxfp4G32, MoeActivation::GptOssSwiGlu { alpha, limit }) => Mxfp4Kernels::new(
-            cat,
-        )
-        .moe_mxfp4_gate_up_swiglu_grouped(sink, &d.gu_params(alpha, limit), None, &[]),
-        (ExpertQuant::Mxfp4G32, MoeActivation::ClampedRelu2 { clamp_scale }) => Mxfp4Kernels::new(
-            cat,
-        )
-        .moe_mxfp4_up_relu2_grouped(sink, &d.gu_params(clamp_scale, 0.0), None, &[]),
+        (Q::Nvfp4G16, A::SwiGlu { .. }) => nk.moe_nvfp4_gate_up_swiglu_grouped(sink, &p, None, &[]),
+        (Q::W4A16G32Asym, A::SwiGlu { .. }) => {
+            mk.moe_w4a16_g32_asym_gate_up_swiglu_grouped(sink, &p, None, &[])
+        }
+        (Q::W3A16G64 | Q::W4A16G128, A::SwiGlu { .. }) => {
+            mk.moe_gate_up_swiglu_grouped(sink, d.quants.0 == Q::W3A16G64, &p)
+        }
+        (Q::Mxfp4G32, A::GptOssSwiGlu { .. }) => {
+            xk.moe_mxfp4_gate_up_swiglu_grouped(sink, &p, None, &[])
+        }
+        (Q::Mxfp4G32, A::ClampedRelu2 { .. }) => xk.moe_mxfp4_up_relu2_grouped(sink, &p, None, &[]),
         (q, act) => Err(unsupported(q, act)),
     }
 }
@@ -532,30 +720,221 @@ pub(crate) fn dispatch_moe_dn_grouped<S: ComputeSink + ?Sized>(
         hidden: d.hidden,
         residual_add: d.io.residual_add,
     };
+    use ExpertQuant as Q;
     match d.quants.1 {
-        ExpertQuant::Nvfp4G16 => {
+        Q::Nvfp4G16 => {
             Nvfp4Kernels::new(cat).moe_nvfp4_down_grouped_accum(sink, &s1, &r, signal, &[])
         }
-        ExpertQuant::W4A16G32Asym => {
+        Q::W4A16G32Asym => {
             MoeKernels::new(cat).moe_w4a16_g32_asym_down_grouped_accum(sink, &s1, &r, signal, &[])
         }
-        ExpertQuant::W3A16G64 | ExpertQuant::W4A16G128 => {
-            if signal.is_some() {
-                return Err(L0Error::InvalidArgument(
-                    "moe_down_grouped_accum does not support signal events".into(),
-                ));
-            }
-            MoeKernels::new(cat).moe_down_grouped_accum(
-                sink,
-                d.quants.1 == ExpertQuant::W3A16G64,
-                &s1,
-                &r,
-            )
+        Q::W3A16G64 | Q::W4A16G128 if signal.is_some() => Err(L0Error::InvalidArgument(
+            "moe_down_grouped_accum does not support signal events".into(),
+        )),
+        Q::W3A16G64 | Q::W4A16G128 => {
+            MoeKernels::new(cat).moe_down_grouped_accum(sink, d.quants.1 == Q::W3A16G64, &s1, &r)
         }
-        ExpertQuant::Mxfp4G32 => {
+        Q::Mxfp4G32 => {
             Mxfp4Kernels::new(cat).moe_mxfp4_down_grouped_accum(sink, &s1, &r, signal, &[])
         }
     }
+}
+
+/// Builds a standard SwiGLU [`GroupedMoeDispatch`] from model config, quants, weights, meta, and IO.
+#[inline]
+pub(crate) fn make_grouped_moe_dispatch(
+    cfg: &ModelConfig,
+    quants: (ExpertQuant, ExpertQuant),
+    weights: HotExpertAddrs,
+    meta: GroupedHotMeta,
+    io: GroupedMoeIo,
+    m: usize,
+) -> GroupedMoeDispatch {
+    GroupedMoeDispatch {
+        quants,
+        activation: MoeActivation::SwiGlu {
+            gate_cap: cfg.swiglu_gate_cap,
+            up_cap: cfg.swiglu_up_cap,
+        },
+        weights,
+        meta,
+        io,
+        m: m as i32,
+        hidden: cfg.hidden_size as i32,
+        inter: cfg.moe_intermediate_size as i32,
+        ..Default::default()
+    }
+}
+
+/// Dispatches shared expert + hot MoE (`M=1` or `M=2..=8`) with optional fused HC-4 down epilogue.
+#[expect(
+    clippy::too_many_lines,
+    reason = "monomorphic M=1 and grouped M=2..=8 packed MoE dispatch with optional fused HC-4 inject"
+)]
+pub(crate) fn dispatch_shared_and_hot_packed<S: ComputeSink + ?Sized>(
+    (cat, w_arena, ws_arena): (&KernelCatalog, &DeviceArena, &mut DeviceArena),
+    sink: &mut S,
+    s: &PackedLayerStep<'_>,
+    d_slot_row: u64,
+    (has_hot, fused_sh_gu): (bool, bool),
+    batch_meta: Option<(u64, u64, bool)>,
+) -> Result<(), EngineError> {
+    let sh_i = s.cfg.shared_inter.max(128);
+    let fuse_dn = s.hc_plan.is_some()
+        && (1..=4).contains(&s.m)
+        && sh_i == s.cfg.moe_intermediate_size
+        && s.shared
+            .is_some_and(|sh| sh.dn.quant == WeightQuant::W4A16G128);
+    if let Some(sh) = s.shared {
+        sh.dispatch((cat, w_arena, ws_arena), sink, s, (fused_sh_gu, fuse_dn))?;
+    }
+    if !has_hot {
+        return Ok(());
+    }
+    let shared_out = s
+        .shared
+        .filter(|_| !fuse_dn)
+        .map_or(0, |_| s.io.shared_out.addr());
+    let (shared_mid, shared_dn_qw, shared_dn_sc) =
+        s.shared.filter(|_| fuse_dn).map_or((0, 0, 0), |sh| {
+            (s.io.shared_mid.addr(), sh.dn.w.addr(), sh.dn.s.addr())
+        });
+    macro_rules! hc_p {
+        ($ty:ident, $p:expr, $h:expr, $i:expr, { $($tt:tt)* }) => {
+            $ty {
+                x_hc: $p.x_hc,
+                mlp_post: $p.mlp_post,
+                shared_out,
+                sh_post: $p.sh_post,
+                shared_mid,
+                shared_dn_qw,
+                shared_dn_sc,
+                hidden: $h,
+                inter: $i,
+                $($tt)*
+            }
+        };
+    }
+    let Some((pa, dm, meta_ready)) = batch_meta else {
+        let d = M1MoeDispatch {
+            quants: s.quants,
+            activation: MoeActivation::SwiGlu {
+                gate_cap: s.cfg.swiglu_gate_cap,
+                up_cap: s.cfg.swiglu_up_cap,
+            },
+            weights: s.hot_addrs,
+            x: s.io.norm.addr(),
+            mid: s.io.moe_mid.addr(),
+            y: s.io.moe_out.addr(),
+            active_ids: s.io.hot_pack.addr(),
+            active_wts: s
+                .io
+                .hot_pack
+                .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4)
+                .addr(),
+            num_active: s.cfg.num_experts_per_tok as i32,
+            hidden: s.cfg.hidden_size as i32,
+            inter: s.cfg.moe_intermediate_size as i32,
+            ..Default::default()
+        };
+        sink.set_profile_tag(OP_TAG_MOE_W3_GU);
+        dispatch_moe_gu_m1(cat, sink, &d)?;
+        sink.set_profile_tag(OP_TAG_MOE_W4_DN);
+        let Some(p) = s.hc_plan else {
+            return Ok(dispatch_moe_dn_m1(cat, sink, &d, None)?);
+        };
+        let a = hc_p!(MoeW4a16DownAccumHcInjectParams, p, d.hidden, d.inter, {
+            x_mid: d.mid,
+            experts_qw: d.weights.dn_qw,
+            experts_sc: d.weights.dn_sc,
+            active_expert_ids: d.active_ids,
+            active_expert_weights: d.active_wts,
+            num_active: d.num_active,
+            ..Default::default()
+        });
+        return Ok(MoeKernels::new(cat).moe_w4a16_down_accum_hc_inject(sink, &a, 0, None, &[])?);
+    };
+    let tk = s.cfg.num_experts_per_tok as usize;
+    let meta = if meta_ready {
+        GroupedHotMeta::from_batch_meta_addr(dm, s.m, tk)
+    } else {
+        sink.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
+        let r = (
+            pa,
+            pa + BATCH_ROUTED_WTS_OFF as u64,
+            Some(pa + BATCH_ROUTED_KEFF_OFF as u64),
+        );
+        build_batch_hot_meta_dev(cat, sink, r, d_slot_row, dm, (s.m, tk))?
+    };
+    let d = make_grouped_moe_dispatch(s.cfg, s.quants, s.hot_addrs, meta, s.io.grouped_io(), s.m);
+    sink.set_profile_tag(OP_TAG_MOE_W3_GU);
+    dispatch_moe_gu_grouped(cat, sink, &d)?;
+    sink.set_profile_tag(OP_TAG_MOE_W4_DN);
+    let Some(p) = s.hc_plan else {
+        return Ok(dispatch_moe_dn_grouped(cat, sink, &d, None)?);
+    };
+    let s2 = hc_p!(MoeDownReduceHcInjectParams, p, d.hidden, d.inter, {
+        pair_out_half: d.io.pair_out,
+        tok_hot_cnt: d.meta.hcnt,
+        tok_hot_pair_ids: d.meta.hpids,
+        m: d.m,
+        top_k: d.meta.tok_pair_stride,
+        mlp_post_stride: p.mlp_post_stride,
+        sh_post_stride: p.sh_post_stride,
+        ..Default::default()
+    });
+    Ok(MoeKernels::new(cat).moe_w4a16_down_grouped_accum_hc_inject(sink, &d.dn_params(), &s2)?)
+}
+
+/// Dispatches a complete full-resident packed-route MoE layer (`M=1`, `M=2..=8`, or `M>8` prefill),
+/// returning `Ok(false)` only when `M > 8` exceeds device prefill metadata bounds.
+pub(crate) fn dispatch_resident_packed_moe<S: ComputeSink + ?Sized>(
+    ctx: (&KernelCatalog, &DeviceArena, &mut DeviceArena),
+    sink: &mut S,
+    s: &PackedLayerStep<'_>,
+    d_slot_row: u64,
+    batch_addrs: Option<(u64, u64)>,
+    prefill_addrs: (u64, u64),
+    allow_fused: bool,
+) -> Result<bool, EngineError> {
+    let is_small = s.m <= MAX_VERIFY_M && (s.m == 1 || batch_addrs.is_some());
+    let ba = (is_small && s.m > 1).then_some(batch_addrs).flatten();
+    let target = if !is_small {
+        RouterTarget::Prefill(prefill_addrs.0)
+    } else if let Some((pa, dm)) = ba {
+        RouterTarget::Batch(pa, dm, true, allow_fused)
+    } else {
+        RouterTarget::M1(s.io.routed_pack, s.io.hot_pack, true, allow_fused)
+    };
+    let (fused_gu, fm) = Router512Dispatch::dispatch_routed(ctx.0, sink, s, d_slot_row, target)?;
+    if is_small {
+        let bm = ba.map(|(p, d)| (p, d, fm));
+        dispatch_shared_and_hot_packed(ctx, sink, s, d_slot_row, (true, fused_gu), bm)?;
+        return Ok(true);
+    }
+    let st = (PREFILL_CHUNK_M * MAX_ROUTED_EXPERTS_CAP * 4) as u64;
+    let r = (
+        prefill_addrs.0,
+        prefill_addrs.0 + st,
+        Some(prefill_addrs.0 + 2 * st),
+    );
+    let tgt = MoeMetaTarget::flat_prefill(prefill_addrs.1);
+    let dims = (
+        s.m,
+        s.cfg.num_experts as usize,
+        s.cfg.num_experts_per_tok as usize,
+    );
+    let meta = try_build_resident_prefill_meta_dev(ctx.0, sink, r, d_slot_row, tgt, dims)?;
+    let cat = ctx.0;
+    if let Some(sh) = s.shared {
+        sh.dispatch(ctx, sink, s, (false, false))?;
+    }
+    let Some(meta) = meta else {
+        return Ok(false);
+    };
+    let d = make_grouped_moe_dispatch(s.cfg, s.quants, s.hot_addrs, meta, s.io.grouped_io(), s.m);
+    dispatch_grouped_moe_pair(cat, sink, &d, None)?;
+    Ok(true)
 }
 
 /// Dispatches both `M=1` Gate/Up and `M=1` Down+Accum in one call.
@@ -583,13 +962,30 @@ pub(crate) fn dispatch_grouped_moe_pair<S: ComputeSink + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::{
-        dispatch_grouped_moe_pair, dispatch_m1_moe_pair, dispatch_moe_gu_m1, GroupedMoeDispatch,
-        GroupedMoeIo, HotExpertAddrs, HotExpertBiases, M1MoeDispatch, MoeActivation,
-        Router512Dispatch,
+        dispatch_grouped_moe_pair, dispatch_m1_moe_pair, dispatch_moe_gu_m1,
+        supports_fused_router_shared_gu, GroupedMoeDispatch, GroupedMoeIo, HotExpertAddrs,
+        HotExpertBiases, M1MoeDispatch, MoeActivation, Router512Dispatch,
     };
     use crate::causal_target::ExpertQuant;
+    use crate::linear_dispatch::WeightQuant;
     use crate::moe::meta::GroupedHotMeta;
     use xedeek_l0::{KernelCatalog, RecordingComputeSink};
+
+    #[test]
+    fn supports_fused_router_shared_gu_accepts_qwen4_512_and_qwen38_640() {
+        for (ok, has, q, h, si, ne) in [
+            (true, true, WeightQuant::W4A16G128, 2048, 512, 256),
+            (true, true, WeightQuant::W4A16G128, 2560, 640, 512),
+            (true, true, WeightQuant::W4A16G128, 2560, 1024, 512),
+            (false, true, WeightQuant::W4A16G128, 2560, 1040, 512),
+            (false, true, WeightQuant::W4A16G128, 2560, 648, 512),
+            (false, true, WeightQuant::Q8G128, 2560, 640, 512),
+            (false, true, WeightQuant::W4A16G128, 2560, 640, 513),
+            (false, false, WeightQuant::W4A16G128, 2560, 640, 512),
+        ] {
+            assert_eq!(supports_fused_router_shared_gu(has, q, h, si, ne), ok);
+        }
+    }
 
     #[test]
     fn mxfp4_dispatch_handles_gpt_oss_swiglu_and_nemochonk_relu2() {

@@ -10,7 +10,7 @@ use xedeek_core::{model_registry::WeightPrecision, ModelConfig, ModelFamily, Ten
 use xedeek_hf::{inspect_model_path, CheckpointSource, MoeQuantMode};
 use xedeek_l0::{
     DeviceArena, DeviceBuffer, HotKernel, ImmediateList, KernelCatalog, KernelUnit, L0Context,
-    L0Runtime, PinnedHostBuffer,
+    L0Runtime,
 };
 
 use crate::arena_upload::{run_two_pass, WeightPass};
@@ -24,16 +24,12 @@ use crate::kv::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
 use crate::kv::paged::{PagedKvConfig, PagedKvDevice};
 use crate::kv::KV_PAGE_TOKENS;
 use crate::linear_dispatch::WeightQuant;
-use crate::model_loader::{
-    dense_weight_label, embed_and_lm_keys, load_embed_and_lm_head, DenseMlpWeights, QkvWeight,
-};
+use crate::model_loader::{embed_and_lm_keys, load_embed_and_lm_head, DenseMlpWeights, QkvWeight};
 use crate::moe::{
-    alloc_hot_experts, populate_slot_table, upload_initial_hot_experts, MoeExecConfig, MoeExecMode,
-    MoeExecutor, OwnedLayerExperts, PREFILL_CHUNK_M,
+    load_routed_experts_pass, populate_slot_table, ExpertSeedPolicy, LayerColdBank, MoeExecConfig,
+    MoeExecMode, MoeExecutor, RoutedExpertPassSpec, PREFILL_CHUNK_M,
 };
-use crate::policy::hot_order::{
-    hot_order_cache_path, seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
-};
+use crate::policy::hot_order::{init_eplb_residency, PersistedHotOrder};
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::EngineError;
 
@@ -72,7 +68,6 @@ struct UploadPlanCtx<'a> {
     moe_quant: MoeQuantMode,
     moe_layout: Option<&'a ProbedMoeLayout>,
     hot_cap: usize,
-    identity_order: &'a [u32],
     persisted: Option<&'a PersistedHotOrder>,
 }
 
@@ -80,7 +75,7 @@ struct UploadedWeights {
     arena: DeviceArena,
     final_norm: DevSlice,
     layers: Vec<PagedLayerWeights>,
-    host_layers: Vec<OwnedLayerExperts>,
+    host_layers: Vec<LayerColdBank>,
     ws_flags: PagedWsFlags,
     need_f16_dense: bool,
 }
@@ -108,7 +103,6 @@ impl PagedCausalTarget {
         plan.tensor_map
             .layer_prefix
             .clone_from(&manifest.layer_prefix);
-        plan.tensor_map.final_norm_key = resolve_final_norm_key(&source, &manifest.layer_prefix)?;
         let (embed_key, lm_head_key) = if let Some(loader) = source.as_safetensors() {
             let (e, l) = embed_and_lm_keys(loader, &cfg)?;
             (e.to_owned(), l.map(str::to_owned))
@@ -118,6 +112,17 @@ impl PagedCausalTarget {
                 (!cfg.tie_word_embeddings).then(|| "output.weight".to_owned()),
             )
         };
+        let norm_cands = if manifest.layer_prefix.starts_with("model.language_model.") {
+            ["model.language_model.norm.weight", "model.norm.weight"]
+        } else {
+            ["model.norm.weight", "model.language_model.norm.weight"]
+        };
+        plan.tensor_map.final_norm_key = source
+            .find_first(&norm_cands)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                EngineError::Runtime("missing final norm.weight in checkpoint".into())
+            })?;
         plan.tensor_map.embed_key = embed_key;
         plan.tensor_map.lm_head_key = lm_head_key;
         plan.quant.lm_head = manifest.lm_head_dtype;
@@ -167,6 +172,10 @@ impl PagedCausalTarget {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single linear PagedCausalTarget load pipeline without multi-function shuttle structs"
+    )]
     fn load_internal(
         model_path: &Path,
         source: &CheckpointSource,
@@ -202,27 +211,48 @@ impl PagedCausalTarget {
         );
         let mut moe_init = moe_layout
             .as_ref()
-            .map(|ml| {
-                init_moe_residency(
+            .map(|ml| -> Result<MoeResidencyInit, EngineError> {
+                let b = resolve_vram_budget(
                     &cfg,
                     opts,
-                    &base_fp,
-                    ml,
+                    ml.projections,
+                    ml.expert_total_bytes,
                     max_ctx,
                     ctx.device_info().total_vram_bytes,
-                )
+                )?;
+                let (nl, ne) = (cfg.num_hidden_layers as usize, cfg.num_experts as usize);
+                let (hot_order_path, persisted, residency) = init_eplb_residency(
+                    opts.kv_cache_dir.as_deref().filter(|_| b.hot_cap < ne),
+                    &base_fp,
+                    nl,
+                    ne,
+                    ExpertResidencyConfig {
+                        num_layers: cfg.num_hidden_layers,
+                        num_experts: cfg.num_experts,
+                        hot_capacity: b.hot_cap as u32,
+                        max_swaps_per_rebalance: 1,
+                        ..Default::default()
+                    },
+                )?;
+                Ok(MoeResidencyInit {
+                    vram_cap_bytes: b.vram_cap_bytes,
+                    hot_cap: b.hot_cap,
+                    shared_kv_pages: b.shared_kv_pages,
+                    hot_order_path,
+                    persisted,
+                    residency,
+                })
             })
             .transpose()?;
         let mut runtime = L0Runtime::new(ctx.clone());
         let catalog = KernelCatalog::load_units_from_dir(&ctx, &opts.kernels_dir, &units)?;
         let list = runtime.compute()?;
 
-        let identity_order: Vec<u32> = (0..cfg.num_experts).collect();
         let (hot_cap, persisted, residency) = match moe_init.as_mut() {
             Some(mi) => (mi.hot_cap, mi.persisted.take(), Some(&mut mi.residency)),
             None => (0, None, None),
         };
-        let up = upload_paged_weights(
+        let mut up = upload_paged_weights(
             &ctx,
             list,
             &UploadPlanCtx {
@@ -235,7 +265,6 @@ impl PagedCausalTarget {
                 moe_quant,
                 moe_layout: moe_layout.as_ref(),
                 hot_cap,
-                identity_order: &identity_order,
                 persisted: persisted.as_ref(),
             },
             residency,
@@ -254,83 +283,101 @@ impl PagedCausalTarget {
         if up.need_f16_dense || head_quant == WeightQuant::F16 {
             catalog.hot_kernel(HotKernel::DenseF16)?;
         }
-        Self::finish_load(
-            model_path,
-            &cfg,
-            &meta,
-            runtime,
-            catalog,
-            embed_tokens_f16,
-            lm_head,
-            head_quant,
-            up,
-            moe_init,
-            moe_layout.as_ref(),
-            (max_ctx, prefill_chunk_m),
-            &base_fp,
-            opts,
-            t0,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "allocates KV pool, GDN states, workspace, MoeExecutor, and NVMe cache for loaded weights"
-    )]
-    fn finish_load(
-        model_path: &Path,
-        cfg: &ModelConfig,
-        meta: &PagedPlanMeta,
-        mut runtime: L0Runtime,
-        catalog: KernelCatalog,
-        embed_tokens_f16: Vec<u8>,
-        lm_head: crate::lm_head::LmHeadDevice,
-        head_quant: WeightQuant,
-        mut up: UploadedWeights,
-        mut moe_init: Option<MoeResidencyInit>,
-        moe_layout: Option<&ProbedMoeLayout>,
-        (max_ctx, prefill_chunk_m): (usize, usize),
-        base_fp: &str,
-        opts: &PagedCausalOptions,
-        t0: Instant,
-    ) -> Result<Self, EngineError> {
-        let ctx = runtime.context().clone();
-        let list = runtime.compute()?;
-        let (eff_kv_quant, max_slots, kv) =
-            alloc_kv_pool(&ctx, cfg, meta, moe_init.as_ref(), max_ctx, opts)?;
+        let eff_kv_quant = if meta.num_gdn_layers > 0 {
+            KvQuantMode::Q8_0
+        } else {
+            opts.kv_quant
+        };
+        let max_slots = opts.max_batch_size.clamp(
+            1,
+            if meta.num_gdn_layers > 0 {
+                MAX_GDN_BATCH_SIZE
+            } else {
+                MAX_PAGED_CAUSAL_BATCH_SIZE
+            },
+        );
+        let total_kv_pages = moe_init.as_ref().map_or_else(
+            || max_ctx.div_ceil(KV_PAGE_TOKENS) * max_slots,
+            |m| m.shared_kv_pages,
+        );
+        let kv = PagedKvDevice::new_with_shared_pool(
+            &ctx,
+            PagedKvConfig {
+                num_kv_layers: meta.num_kv_layers.max(1),
+                num_kv_heads: cfg.num_key_value_heads as usize,
+                head_dim: cfg.head_dim as usize,
+                max_ctx,
+                kv_quant: eff_kv_quant,
+            },
+            max_slots,
+            total_kv_pages,
+        )?;
         let (d_gdn_conv_states, d_gdn_rec_states, gdn_stage_b) =
-            alloc_gdn_slot_states(&ctx, list, cfg, meta.num_gdn_layers, max_slots)?;
+            alloc_gdn_slot_states(&ctx, list, &cfg, meta.num_gdn_layers, max_slots)?;
         let (ws_arena, ws) = PagedCausalWorkspace::allocate(
             &ctx,
             list,
-            cfg,
-            meta,
+            &cfg,
+            &meta,
             (max_ctx, prefill_chunk_m),
             up.ws_flags,
         )?;
-        let moe_exec = build_moe_executor(
-            &ctx,
-            list,
-            cfg,
-            meta.num_moe_layers,
-            moe_init.as_mut(),
-            moe_layout,
-            std::mem::take(&mut up.host_layers),
-            prefill_chunk_m,
-            opts,
-        )?;
+        let moe_exec = match (moe_init.as_mut(), moe_layout.as_ref()) {
+            (Some(mi), Some(ml)) => {
+                let h_st = populate_slot_table(
+                    &mi.residency,
+                    meta.num_moe_layers,
+                    cfg.num_experts as usize,
+                )?;
+                let res = std::mem::replace(
+                    &mut mi.residency,
+                    ExpertResidencyTracker::new(ExpertResidencyConfig::default())?,
+                );
+                let mc = MoeExecConfig {
+                    dn_split_k: 1,
+                    mode: MoeExecMode::Standard {
+                        use_dynamic_keff: true,
+                        enable_verify_batch: true,
+                    },
+                    ..MoeExecConfig::from_model_cfg(
+                        &cfg,
+                        mi.hot_cap,
+                        (ml.gu_quant, ml.dn_quant),
+                        prefill_chunk_m,
+                        opts.enable_eplb,
+                    )
+                };
+                Some(MoeExecutor::new(
+                    &ctx,
+                    list,
+                    mc,
+                    res,
+                    std::mem::take(&mut up.host_layers),
+                    opts.cpu_threads,
+                    h_st,
+                )?)
+            }
+            _ => None,
+        };
         let weight_label = compute_weight_label(head_quant, &up.layers);
         let hf_fingerprint = format!(
             "{base_fp}|actual={weight_label}|head={}",
             head_quant.label()
         );
-        let (nvme_cache, nvme_stage) = open_paged_nvme(
+        let nvme_fp = format!(
+            "{}|fp={hf_fingerprint}|paged-kv-v2={eff_kv_quant:?}|ctx={max_ctx}|l={}|h={}",
+            cfg.family.as_str(),
+            cfg.num_hidden_layers,
+            cfg.hidden_size
+        );
+        let (nvme_cache, nvme_stage) = NvmeStateCache::open_staged(
+            (
+                opts.kv_cache_dir.as_deref(),
+                opts.kv_cache_disk_gb,
+                opts.kv_cache_ttl_hours,
+            ),
+            nvme_fp,
             &ctx,
-            cfg,
-            opts,
-            &hf_fingerprint,
-            eff_kv_quant,
-            max_ctx,
             kv.bytes_per_page().max(gdn_stage_b),
         )?;
         let gdn_vram: usize = d_gdn_conv_states
@@ -359,7 +406,7 @@ impl PagedCausalTarget {
             model_name,
             weight_label,
             hf_fingerprint,
-            cfg: *cfg,
+            cfg,
             runtime,
             catalog,
             embed_tokens_f16,
@@ -460,21 +507,6 @@ fn validate_options(opts: &PagedCausalOptions) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn resolve_final_norm_key(
-    source: &CheckpointSource,
-    layer_prefix: &str,
-) -> Result<String, EngineError> {
-    let candidates = if layer_prefix.starts_with("model.language_model.") {
-        ["model.language_model.norm.weight", "model.norm.weight"]
-    } else {
-        ["model.norm.weight", "model.language_model.norm.weight"]
-    };
-    source
-        .find_first(&candidates)
-        .map(str::to_owned)
-        .ok_or_else(|| EngineError::Runtime("missing final norm.weight in checkpoint".into()))
-}
-
 fn moe_quant_from_plan(plan: &ModelPlan) -> MoeQuantMode {
     for l in &plan.layers {
         if let ChannelMixerSpec::SparseMoe {
@@ -494,101 +526,6 @@ fn moe_quant_from_plan(plan: &ModelPlan) -> MoeQuantMode {
     MoeQuantMode::W4a16G128
 }
 
-fn alloc_kv_pool(
-    ctx: &L0Context,
-    cfg: &ModelConfig,
-    meta: &PagedPlanMeta,
-    moe_init: Option<&MoeResidencyInit>,
-    max_ctx: usize,
-    opts: &PagedCausalOptions,
-) -> Result<(KvQuantMode, usize, PagedKvDevice), EngineError> {
-    let eff_kv_quant = if meta.num_gdn_layers > 0 {
-        KvQuantMode::Q8_0
-    } else {
-        opts.kv_quant
-    };
-    let max_slots = opts.max_batch_size.clamp(
-        1,
-        if meta.num_gdn_layers > 0 {
-            MAX_GDN_BATCH_SIZE
-        } else {
-            MAX_PAGED_CAUSAL_BATCH_SIZE
-        },
-    );
-    let total_kv_pages = moe_init.map_or_else(
-        || max_ctx.div_ceil(KV_PAGE_TOKENS) * max_slots,
-        |m| m.shared_kv_pages,
-    );
-    let kv = PagedKvDevice::new_with_shared_pool(
-        ctx,
-        PagedKvConfig {
-            num_kv_layers: meta.num_kv_layers.max(1),
-            num_kv_heads: cfg.num_key_value_heads as usize,
-            head_dim: cfg.head_dim as usize,
-            max_ctx,
-            kv_quant: eff_kv_quant,
-        },
-        max_slots,
-        total_kv_pages,
-    )?;
-    Ok((eff_kv_quant, max_slots, kv))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "constructs optional MoeExecutor from probed layout, residency tracker, and host banks"
-)]
-fn build_moe_executor(
-    ctx: &L0Context,
-    list: &mut ImmediateList,
-    cfg: &ModelConfig,
-    num_moe_layers: usize,
-    moe_init: Option<&mut MoeResidencyInit>,
-    moe_layout: Option<&ProbedMoeLayout>,
-    host_layers: Vec<OwnedLayerExperts>,
-    prefill_chunk_m: usize,
-    opts: &PagedCausalOptions,
-) -> Result<Option<MoeExecutor>, EngineError> {
-    let (Some(mi), Some(ml)) = (moe_init, moe_layout) else {
-        return Ok(None);
-    };
-    let h_slot_table =
-        populate_slot_table(&mi.residency, num_moe_layers, cfg.num_experts as usize)?;
-    let residency = std::mem::replace(
-        &mut mi.residency,
-        ExpertResidencyTracker::new(ExpertResidencyConfig::default())?,
-    );
-    Ok(Some(MoeExecutor::new(
-        ctx,
-        list,
-        MoeExecConfig {
-            dn_split_k: 1,
-            mode: MoeExecMode::Standard {
-                use_dynamic_keff: true,
-                enable_verify_batch: true,
-            },
-            ..MoeExecConfig::from_model_cfg(
-                cfg,
-                mi.hot_cap,
-                (ml.gu_quant, ml.dn_quant),
-                prefill_chunk_m,
-                opts.enable_eplb,
-            )
-        },
-        residency,
-        host_layers,
-        opts.cpu_threads,
-        h_slot_table,
-    )?))
-}
-
-type ProbedTuple = (
-    TensorDType,
-    TensorDType,
-    Vec<KernelUnit>,
-    Option<ProbedMoeLayout>,
-);
-
 fn probe_layout(
     source: &CheckpointSource,
     plan: &ModelPlan,
@@ -596,7 +533,15 @@ fn probe_layout(
     meta: &PagedPlanMeta,
     moe_quant: MoeQuantMode,
     opts: &PagedCausalOptions,
-) -> Result<ProbedTuple, EngineError> {
+) -> Result<
+    (
+        TensorDType,
+        TensorDType,
+        Vec<KernelUnit>,
+        Option<ProbedMoeLayout>,
+    ),
+    EngineError,
+> {
     let (proj_fb, head_fb) = if meta.num_gdn_layers > 0 {
         let fb = if opts.weight_precision == WeightPrecision::W4 {
             TensorDType::W4A16G128
@@ -765,56 +710,6 @@ fn select_kernel_units(
         units.push(KernelUnit::Dflash2);
     }
     units
-}
-
-fn init_moe_residency(
-    cfg: &ModelConfig,
-    opts: &PagedCausalOptions,
-    fingerprint: &str,
-    ml: &ProbedMoeLayout,
-    max_ctx: usize,
-    device_vram_bytes: u64,
-) -> Result<MoeResidencyInit, EngineError> {
-    let budget = resolve_vram_budget(
-        cfg,
-        opts,
-        ml.projections,
-        ml.expert_total_bytes,
-        max_ctx,
-        device_vram_bytes,
-    )?;
-    let (n_layers, num_experts) = (cfg.num_hidden_layers as usize, cfg.num_experts as usize);
-    let hot_order_path = opts
-        .kv_cache_dir
-        .as_deref()
-        .filter(|_| budget.hot_cap < num_experts)
-        .map(|d| hot_order_cache_path(d, fingerprint));
-    let persisted = hot_order_path
-        .as_deref()
-        .and_then(|p| try_load_persisted_hot_order(p, n_layers, num_experts));
-    let mut residency = ExpertResidencyTracker::new(ExpertResidencyConfig {
-        num_layers: cfg.num_hidden_layers,
-        num_experts: cfg.num_experts,
-        hot_capacity: budget.hot_cap as u32,
-        halve_interval: 384,
-        rebalance_interval: 6,
-        cooldown_steps: 16,
-        max_swaps_per_rebalance: 1,
-        hysteresis_ratio: 1.5,
-        min_freq_margin: 5,
-        ..Default::default()
-    })?;
-    if let Some(counts) = persisted.as_ref().and_then(|p| p.counts_by_eid.as_deref()) {
-        residency.seed_lifetime_counts(counts, 10_000_000);
-    }
-    Ok(MoeResidencyInit {
-        vram_cap_bytes: budget.vram_cap_bytes,
-        hot_cap: budget.hot_cap,
-        shared_kv_pages: budget.shared_kv_pages,
-        hot_order_path,
-        persisted,
-        residency,
-    })
 }
 
 fn upload_paged_weights(
@@ -987,7 +882,7 @@ fn load_channel_mixer_pass(
     spec: &ChannelMixerSpec,
     moe_seq: &mut usize,
     residency: Option<&mut ExpertResidencyTracker>,
-    host_layers: &mut Vec<OwnedLayerExperts>,
+    host_layers: &mut Vec<LayerColdBank>,
 ) -> Result<PagedChannelMixer, EngineError> {
     let hidden = uc.cfg.hidden_size as usize;
     match *spec {
@@ -997,7 +892,13 @@ fn load_channel_mixer_pass(
         ChannelMixerSpec::DenseMlp {
             intermediate_size, ..
         } => Ok(PagedChannelMixer::Dense {
-            mlp: DenseMlpWeights::load_pass(p, lp, intermediate_size as usize, hidden, uc.proj_fb)?,
+            mlp: DenseMlpWeights::load_pass(
+                p,
+                &format!("{lp}.mlp"),
+                intermediate_size as usize,
+                hidden,
+                uc.proj_fb,
+            )?,
             inter: intermediate_size as i32,
         }),
         ChannelMixerSpec::SparseMoe { .. } => {
@@ -1014,25 +915,29 @@ fn load_channel_mixer_pass(
                 &format!("{lp}.mlp.gate.bias"),
                 num_experts,
             )?;
-            let hot_experts =
-                alloc_hot_experts(p, uc.hot_cap, ml.lens, (ml.gu_quant, ml.dn_quant))?;
-            if p.is_upload() {
-                let residency = residency
-                    .ok_or_else(|| EngineError::Runtime("missing MoE residency tracker".into()))?;
-                if uc.hot_cap == num_experts {
-                    residency.init_hot_order(moe_layer_idx as u32, uc.identity_order)?;
-                } else {
-                    seed_layer_hot_order(
-                        residency,
-                        moe_layer_idx,
-                        num_experts,
-                        hidden,
-                        &rw_f16,
-                        rb_vals.as_deref(),
-                        uc.persisted,
-                    )?;
+            let spec = RoutedExpertPassSpec::new(
+                num_experts,
+                hidden,
+                uc.hot_cap,
+                (ml.gu_quant, ml.dn_quant),
+                ml.lens,
+            );
+            let seed = if p.is_upload() {
+                ExpertSeedPolicy::Residency {
+                    residency: residency.ok_or_else(|| {
+                        EngineError::Runtime("missing MoE residency tracker".into())
+                    })?,
+                    moe_layer_idx,
+                    router_w_f16: &rw_f16,
+                    router_bias: rb_vals.as_deref(),
+                    persisted: uc.persisted,
+                    identity_if_full: true,
                 }
-                let (gu_bank, dn_bank) = uc.source.load_moe_experts_layer(
+            } else {
+                ExpertSeedPolicy::Identity
+            };
+            let (hot_experts, bank) = load_routed_experts_pass(p, &spec, seed, None, || {
+                Ok(uc.source.load_moe_experts_layer(
                     &uc.plan.tensor_map.layer_prefix,
                     layer_idx,
                     num_experts,
@@ -1040,27 +945,10 @@ fn load_channel_mixer_pass(
                     hidden,
                     uc.moe_quant,
                     uc.fp8_block,
-                )?;
-                if uc.hot_cap > 0 {
-                    let owners = residency.slot_owner(moe_layer_idx as u32)?;
-                    p.upload_with(|arena, list, ring| {
-                        upload_initial_hot_experts(
-                            arena,
-                            list,
-                            ring,
-                            &hot_experts,
-                            &owners[..uc.hot_cap],
-                            &gu_bank,
-                            &dn_bank,
-                            ml.lens,
-                        )
-                    })?;
-                }
-                host_layers.push(if uc.hot_cap < num_experts {
-                    OwnedLayerExperts::from_banks(gu_bank, dn_bank)
-                } else {
-                    OwnedLayerExperts::default()
-                });
+                )?)
+            })?;
+            if p.is_upload() {
+                host_layers.push(bank.unwrap_or_default());
             }
             Ok(PagedChannelMixer::HybridMoe {
                 moe_layer_idx,
@@ -1108,35 +996,21 @@ fn compute_weight_label(head: WeightQuant, layers: &[PagedLayerWeights]) -> &'st
     for lw in layers {
         lw.token.push_projection_quants(&mut projs);
         if let PagedChannelMixer::Dense { mlp, .. } = &lw.channel {
-            projs.extend_from_slice(&mlp.formats());
+            projs.extend_from_slice(&[mlp.gate_up_quant, mlp.down.quant]);
         }
     }
-    dense_weight_label(head, projs.into_iter())
-}
-
-fn open_paged_nvme(
-    ctx: &L0Context,
-    cfg: &ModelConfig,
-    opts: &PagedCausalOptions,
-    hf_fingerprint: &str,
-    eff_kv_quant: KvQuantMode,
-    max_ctx: usize,
-    stage_bytes: usize,
-) -> Result<(NvmeStateCache, Option<PinnedHostBuffer>), EngineError> {
-    let fp = format!(
-        "{}|fp={hf_fingerprint}|paged-kv-v2={eff_kv_quant:?}|ctx={max_ctx}|l={}|h={}",
-        cfg.family.as_str(),
-        cfg.num_hidden_layers,
-        cfg.hidden_size
-    );
-    NvmeStateCache::open_staged(
-        (
-            opts.kv_cache_dir.as_deref(),
-            opts.kv_cache_disk_gb,
-            opts.kv_cache_ttl_hours,
-        ),
-        fp,
-        ctx,
-        stage_bytes,
-    )
+    let mut iter = projs.into_iter();
+    let body = iter.next().filter(|first| iter.all(|q| q == *first));
+    use WeightQuant::{Nvfp4G16 as Nv, W4A16G32Asym as W4G32, F16, Q8G128 as Q8, W4A16G128 as W4};
+    match (head, body) {
+        (F16, Some(F16)) => "dense_f16",
+        (Q8, Some(Q8)) => "dense_q8",
+        (W4, Some(W4)) => "dense_w4a16",
+        (W4G32, Some(W4G32)) => "dense_w4a16_g32_asym",
+        (Q8, Some(W4G32)) => "dense_w4a16_g32_asym_head_q8",
+        (Nv, Some(Nv)) => "dense_nvfp4",
+        (Q8, Some(W4)) => "dense_w4a16_head_q8",
+        (F16, Some(W4)) => "dense_w4a16_head_f16",
+        _ => "dense_mixed",
+    }
 }
