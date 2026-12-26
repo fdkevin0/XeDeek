@@ -45,6 +45,8 @@ jobs:
               - 'examples/**'
               - 'bench/prompts.json'
               - 'scripts/check.sh'
+              - 'scripts/check_duplication.py'
+              - 'scripts/check_dsm_scc.py'
               - '.github/workflows/ci.yml'
             python:
               - 'pyproject.toml'
@@ -57,6 +59,8 @@ jobs:
               - 'docs/BENCHMARKS.md'
               - 'scripts/lint_esimd_kernels.py'
               - 'scripts/check_kernel_abi.py'
+              - 'scripts/check_duplication.py'
+              - 'scripts/check_dsm_scc.py'
               - 'scripts/check.sh'
               - '.github/workflows/ci.yml'
             kernels:
@@ -192,13 +196,21 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: cargo binstall -y --disable-telemetry deslop-please@0.1.6
 
+      - name: Install PMD CPD (pinned SHA-256)
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/pmd/pmd/releases/download/pmd_releases%2F7.30.0/pmd-dist-7.30.0-bin.zip" -o "$RUNNER_TEMP/pmd.zip"
+          echo "14fbf34dbcb51e895e27c33898cd6d7e9d028b1cc22ae23a5e8b100f7538446e  $RUNNER_TEMP/pmd.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/pmd.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/pmd-bin-7.30.0/bin" >> "$GITHUB_PATH"
+
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: rust-check
 
-      - name: Run Rust format, clippy, architecture, and rustdoc checks
-        run: ./scripts/check.sh --strict rust-fmt rust-lint rust-arch rust-doc
+      - name: Run Rust format, clippy, architecture, duplication, and rustdoc checks
+        run: ./scripts/check.sh --strict rust-fmt rust-lint rust-arch rust-cpd rust-doc
 
   rust-test:
     name: Rust Offline Tests (nextest + doctests)

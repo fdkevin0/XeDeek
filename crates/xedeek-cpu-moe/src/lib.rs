@@ -28,9 +28,7 @@ pub mod spin_pool;
 pub mod types;
 
 pub use kernels::simd_util;
-pub(crate) use kernels::{
-    kernel_skeleton, mxfp4_relu2, w3a16_avx512, w4a16_avx512, w4a16_g32_asym,
-};
+pub(crate) use kernels::{kernel_skeleton, mxfp4_relu2, w3a16_avx512, w4a16_avx512};
 
 pub use doctor_probe::{
     read_cpu_model, run_cpu_doctor_probe, CpuDoctorReport, CpuHostInfo, CpuIsaFlags,

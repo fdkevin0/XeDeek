@@ -14,7 +14,8 @@ Options:
   --strict   Fail if any optional tool is missing (CI mode).
 Subcommands (default: all):
   hygiene shell toml docs typos workflows rust-fmt rust-lint rust-arch
-  rust-doc rust-test python-fmt python-lint python-test kernels schema deps all
+  rust-cpd rust-dsm rust-doc rust-test python-fmt python-lint python-test
+  kernels schema deps all
 EOF
 }
 
@@ -91,6 +92,25 @@ run_workflows() {
 run_rust_fmt() { step "rust-fmt"; cargo fmt --all -- --check; }
 run_rust_lint() { step "rust-lint"; cargo clippy --workspace --all-targets --locked -- -D warnings; }
 run_rust_arch() { step "rust-arch"; run_tool deslop-please "deslop-please not installed" --allow .deslop-allow; }
+
+run_rust_cpd() {
+  step "rust-cpd"
+  if have_tool pmd || have_tool jscpd; then
+    python3 scripts/check_duplication.py
+  else
+    warn_or_fail "neither pmd nor jscpd is installed (brew install pmd or npm install -g jscpd)"
+  fi
+}
+
+run_rust_dsm() {
+  step "rust-dsm"
+  if have_cargo_subcmd modules; then
+    python3 scripts/check_dsm_scc.py
+  else
+    warn_or_fail "cargo-modules not installed (cargo binstall cargo-modules)"
+  fi
+}
+
 run_rust_doc() { step "rust-doc"; RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked; }
 
 collect_offline_integration_tests() {
@@ -153,7 +173,7 @@ run_deps() {
 
 ALL_CHECKS=(
   hygiene shell toml docs typos workflows
-  rust-fmt rust-lint rust-arch rust-doc rust-test
+  rust-fmt rust-lint rust-arch rust-cpd rust-dsm rust-doc rust-test
   python-fmt python-lint python-test kernels schema deps
 )
 
