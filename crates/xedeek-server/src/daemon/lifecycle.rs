@@ -14,6 +14,7 @@ use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 use xedeek_core::{CoreError, DaemonConfig, ModelRegistry, ModelSpec, XdgPaths};
 use xedeek_hf::tokenizer::ModelTokenizer;
+use xedeek_hf::vision::VisionEmbeddingCache;
 use xedeek_runtime::telemetry::{
     DaemonLifecycleSnapshot, DaemonStateKind, ModelRuntimeInfo, RuntimeStatus, ServerMetrics,
     SessionLogger, TelemetryProbePaths,
@@ -421,6 +422,7 @@ pub(crate) struct LifecycleActorShared {
     pub(crate) active_session: Arc<RwLock<Option<Arc<ModelSession>>>>,
     pub(crate) activity: Arc<ActivityTracker>,
     pub(crate) shutdown: CancellationToken,
+    pub(crate) vision_cache: Arc<VisionEmbeddingCache>,
 }
 
 /// Single-writer actor owning all model lifecycle transitions, unexpected runner crash
@@ -926,7 +928,8 @@ impl LifecycleActor {
                 self.shared.shutdown.child_token(),
                 spawned.runtime_info.clone(),
             )
-            .with_vision_model_path(vision_model_path),
+            .with_vision_model_path(vision_model_path)
+            .with_vision_cache(Arc::clone(&self.shared.vision_cache)),
         );
         let prewarm_engine = Arc::clone(&spawned.engine);
         let prewarm_probe: Arc<dyn Fn() -> bool + Send + Sync> =
@@ -1136,6 +1139,7 @@ pub struct DaemonState {
     lifecycle: Arc<LifecycleHandle>,
     shutdown: CancellationToken,
     activity: Arc<ActivityTracker>,
+    vision_cache: Arc<VisionEmbeddingCache>,
 }
 
 impl std::fmt::Debug for DaemonState {
@@ -1190,6 +1194,7 @@ impl DaemonState {
         let active_session = Arc::new(RwLock::new(None));
         let shutdown = CancellationToken::new();
         let activity = Arc::new(ActivityTracker::new());
+        let vision_cache = Arc::new(VisionEmbeddingCache::default());
 
         let (actor, handle) = LifecycleActor::create(
             LifecycleActorShared {
@@ -1200,6 +1205,7 @@ impl DaemonState {
                 active_session: Arc::clone(&active_session),
                 activity: Arc::clone(&activity),
                 shutdown: shutdown.clone(),
+                vision_cache: Arc::clone(&vision_cache),
             },
             backend,
             config_loader,
@@ -1214,6 +1220,7 @@ impl DaemonState {
             lifecycle: Arc::new(handle),
             shutdown,
             activity,
+            vision_cache,
         });
         (state, actor_task)
     }
@@ -1234,6 +1241,12 @@ impl DaemonState {
     #[must_use]
     pub fn session_logger(&self) -> &Arc<SessionLogger> {
         &self.session_logger
+    }
+
+    /// Returns the process-local bounded LRU [`VisionEmbeddingCache`] retained across model switches.
+    #[must_use]
+    pub fn vision_cache(&self) -> &Arc<VisionEmbeddingCache> {
+        &self.vision_cache
     }
 
     pub(crate) fn services(&self) -> DaemonServices {

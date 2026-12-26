@@ -190,6 +190,8 @@ fn encode_tokens_and_spec(s: &MetricsState, p: &mut Prom<'_, '_>) -> Result<(), 
         mc("spec_proposed_tokens", "Total speculative draft tokens proposed.", c.spec_proposed_tokens_total.get());
         mc("spec_accepted_tokens", "Total speculative draft tokens accepted.", c.spec_accepted_tokens_total.get());
         mc("spec_verify_rounds", "Total speculative verification rounds.", c.spec_verify_rounds_total.get());
+        mc("vision_cache_hits", "Total process-local vision embedding cache hits.", c.vision_cache_hits.get());
+        mc("vision_cache_misses", "Total process-local vision embedding cache misses.", c.vision_cache_misses.get());
     }
 
     p.labeled(

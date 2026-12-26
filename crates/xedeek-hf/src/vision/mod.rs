@@ -4,11 +4,16 @@
 //! multi-threaded tiled SGEMM (`rayon`) with **0 B GPU VRAM**, plus
 //! pure helpers for Qwen-VL `smart_resize` and interleaved M-RoPE position IDs.
 
+mod cache;
 mod config;
 mod encoder;
 mod error;
 mod mrope;
 
+pub use cache::{
+    VisionCacheKey, VisionCacheStats, VisionEmbeddingCache, DEFAULT_VISION_CACHE_MAX_BYTES,
+    DEFAULT_VISION_CACHE_MAX_ENTRIES,
+};
 pub use config::{smart_resize, VisionConfig};
 pub use encoder::{
     inspect_image_header, vision_content_hash, CpuVisionEncoder, ImageHeaderMeta, VisionEmbedding,

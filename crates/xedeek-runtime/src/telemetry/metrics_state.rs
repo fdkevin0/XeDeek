@@ -128,6 +128,7 @@ atomic_u64_group! { SessionCounters {
     verify_route_wait_us_total, verify_cpu_cold_us_total, draft_us_total,
     lm_head_us_total, commit_us_total, submit_gap_us_total,
     prefix_tier_l1, prefix_tier_l2, prefix_tier_miss,
+    vision_cache_hits, vision_cache_misses,
     eplb_promotions_total, prefill_promotions_total, decode_promotions_total,
     l2_hits, l2_entries, l2_disk_bytes,
     nvme_read_bytes_total, nvme_write_bytes_total, majflt_total, ddr5_read_bytes_total,
@@ -576,6 +577,16 @@ impl ServerMetrics {
             _ => return,
         };
         slot.add(1);
+    }
+
+    /// Records a process-local vision embedding cache hit (CPU ViT skipped).
+    pub fn record_vision_cache_hit(&self) {
+        self.state.counters.vision_cache_hits.add(1);
+    }
+
+    /// Records a process-local vision embedding cache miss (CPU ViT invoked).
+    pub fn record_vision_cache_miss(&self) {
+        self.state.counters.vision_cache_misses.add(1);
     }
 
     /// Updates L2 NVMe persistent prefix-cache statistics.

@@ -1,0 +1,760 @@
+use std::future::Future;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use serde_json::json;
+use xedeek_hf::build_byte_level_vocab;
+use xedeek_hf::vision::{VisionConfig, VisionEmbedding};
+use xedeek_runtime::telemetry::TelemetryProbePaths;
+
+use super::*;
+use crate::control_routes::bind_control_uds;
+use crate::engine_trait::MultimodalSpanKey;
+use crate::runner_proto::{serve_internal_runner_listener, InternalRunnerState, UdsRunnerClient};
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn png_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut crc_in = Vec::with_capacity(4 + data.len());
+    crc_in.extend_from_slice(&kind);
+    crc_in.extend_from_slice(data);
+    let mut out = Vec::with_capacity(12 + data.len());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&crc_in);
+    out.extend_from_slice(&crc32_ieee(&crc_in).to_be_bytes());
+    out
+}
+
+fn synthetic_png_data_url(width: u32, height: u32, tag: &[u8]) -> String {
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut text = Vec::with_capacity(4 + tag.len());
+    text.extend_from_slice(b"tag\0");
+    text.extend_from_slice(tag);
+    let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    bytes.extend_from_slice(&png_chunk(*b"IHDR", &ihdr));
+    bytes.extend_from_slice(&png_chunk(*b"tEXt", &text));
+    bytes.extend_from_slice(&png_chunk(
+        *b"IDAT",
+        &[
+            0x78, 0x01, 0x01, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01,
+        ],
+    ));
+    bytes.extend_from_slice(&png_chunk(*b"IEND", &[]));
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    format!("data:image/png;base64,{b64}")
+}
+
+fn session_vision_tokenizer() -> Arc<ModelTokenizer> {
+    let specs = [
+        ("<|im_start|>", 301u32),
+        ("<|im_end|>", 302),
+        ("<think>", 303),
+        ("</think>", 304),
+        ("<tool_call>", 305),
+        ("</tool_call>", 306),
+        ("<|vision_start|>", 307),
+        ("<|image_pad|>", 308),
+        ("<|vision_end|>", 309),
+    ];
+    let added: Vec<Value> = specs
+        .iter()
+        .map(|&(c, id)| json!({"id": id, "content": c, "special": true}))
+        .collect();
+    Arc::new(
+        ModelTokenizer::with_metadata(
+            json!({
+                "version": "2.0",
+                "model": { "type": "BPE", "byte_level": true, "vocab": build_byte_level_vocab(), "merges": [] },
+                "added_tokens": added
+            }),
+            &json!({"tokenizer_class": "Qwen4Tokenizer", "eos_token": "<|im_end|>"}),
+            None,
+        )
+        .expect("vision tokenizer"),
+    )
+}
+
+fn test_services() -> DaemonServices {
+    DaemonServices {
+        metrics: Arc::new(ServerMetrics::new(
+            ModelRuntimeInfo::default(),
+            TelemetryProbePaths::default(),
+        )),
+        session_logger: Arc::new(SessionLogger::disabled()),
+        activity: Arc::new(ActivityTracker::new()),
+    }
+}
+
+fn vision_cache_counters(services: &DaemonServices) -> (u64, u64) {
+    let js = services.metrics.render_json();
+    let hits = js["counters"]["vision_cache_hits"].as_u64().unwrap();
+    let misses = js["counters"]["vision_cache_misses"].as_u64().unwrap();
+    (hits, misses)
+}
+
+fn encoded_payload_arc(payload: &MultimodalPayload) -> Arc<[u16]> {
+    match payload {
+        MultimodalPayload::Encoded(arc) => Arc::clone(arc),
+        MultimodalPayload::CachedPrefixSkip => panic!("expected Encoded payload"),
+    }
+}
+
+struct CountingVisionBackend {
+    cfg: VisionConfig,
+    encode_calls: AtomicUsize,
+    images_encoded: AtomicUsize,
+}
+
+impl CountingVisionBackend {
+    fn new() -> Self {
+        let mut cfg = VisionConfig::qwen4_35b_a3b();
+        cfg.min_pixels = 32 * 32;
+        Self::with_config(cfg)
+    }
+
+    fn with_config(cfg: VisionConfig) -> Self {
+        Self {
+            cfg,
+            encode_calls: AtomicUsize::new(0),
+            images_encoded: AtomicUsize::new(0),
+        }
+    }
+
+    fn encoded_images(&self) -> usize {
+        self.images_encoded.load(Ordering::Acquire)
+    }
+}
+
+#[async_trait]
+impl VisionBackend for CountingVisionBackend {
+    async fn vision_config(&self) -> Result<VisionConfig, VisionBackendError> {
+        Ok(self.cfg.clone())
+    }
+
+    async fn encode_images(
+        &self,
+        images: Vec<Vec<u8>>,
+    ) -> Result<Vec<VisionEmbedding>, VisionBackendError> {
+        self.encode_calls.fetch_add(1, Ordering::AcqRel);
+        self.images_encoded
+            .fetch_add(images.len(), Ordering::AcqRel);
+        images
+            .iter()
+            .map(|raw| {
+                let meta = inspect_image_header(raw, &self.cfg)?;
+                Ok(VisionEmbedding {
+                    embeddings_f16: Arc::from(vec![0x3C00; meta.num_tokens * 4]),
+                    num_tokens: meta.num_tokens,
+                    grid_thw: meta.grid_thw,
+                    encode_ms: 0.1,
+                })
+            })
+            .collect()
+    }
+}
+
+struct PrefixTrackingEngine {
+    cached: Mutex<Option<(Vec<i32>, Vec<MultimodalSpanKey>)>>,
+    evict_once: AtomicBool,
+    generate_calls: AtomicUsize,
+}
+
+impl PrefixTrackingEngine {
+    fn new(evict_once: bool) -> Self {
+        Self {
+            cached: Mutex::new(None),
+            evict_once: AtomicBool::new(evict_once),
+            generate_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn cache_prefix(&self, tokens: Vec<i32>, spans: Vec<MultimodalSpanKey>) {
+        *lock_unpoison(&self.cached) = Some((tokens, spans));
+    }
+
+    fn generate_calls(&self) -> usize {
+        self.generate_calls.load(Ordering::Acquire)
+    }
+}
+
+fn spans_prefix_eq(
+    query: &[MultimodalSpanKey],
+    prefix_len: usize,
+    cached: &[MultimodalSpanKey],
+) -> bool {
+    let q: Vec<_> = query
+        .iter()
+        .copied()
+        .filter(|s| s.token_offset < prefix_len)
+        .collect();
+    q == cached
+}
+
+#[async_trait]
+impl InferenceEngine for PrefixTrackingEngine {
+    fn runtime_info(&self) -> ModelRuntimeInfo {
+        ModelRuntimeInfo::default()
+    }
+
+    async fn prefix_cache_match_len(
+        &self,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+        _need_logits: bool,
+    ) -> usize {
+        let guard = lock_unpoison(&self.cached);
+        let Some((ref toks, ref spans)) = *guard else {
+            return 0;
+        };
+        if prompt_ids.starts_with(toks) && spans_prefix_eq(multimodal_spans, toks.len(), spans) {
+            toks.len()
+        } else {
+            0
+        }
+    }
+
+    async fn generate(
+        &self,
+        req: GenerateRequest,
+        tx: mpsc::Sender<TokenBatch>,
+        _cancel: CancellationToken,
+    ) -> Result<GenMetrics, InferenceError> {
+        self.generate_calls.fetch_add(1, Ordering::AcqRel);
+        let has_skip = req
+            .multimodal_inputs
+            .iter()
+            .any(|m| matches!(m.payload, MultimodalPayload::CachedPrefixSkip));
+        if has_skip && self.evict_once.swap(false, Ordering::AcqRel) {
+            return Err(InferenceError::MultimodalPrefixEvicted {
+                required: req.prompt_ids.len(),
+                actual: 0,
+            });
+        }
+        let spans: Vec<_> = req
+            .multimodal_inputs
+            .iter()
+            .map(MultimodalEmbedding::span_key)
+            .collect();
+        self.cache_prefix(req.prompt_ids, spans);
+        let _ = tx.send(TokenBatch::from_tokens(vec![42])).await;
+        Ok(GenMetrics {
+            generated: vec![42],
+            ..Default::default()
+        })
+    }
+}
+
+fn build_session(
+    engine: Arc<dyn InferenceEngine>,
+    vision: Arc<CountingVisionBackend>,
+) -> Arc<ModelSession> {
+    build_session_with_cache(
+        "qwen4-vl-test",
+        engine,
+        vision,
+        Arc::new(VisionEmbeddingCache::default()),
+    )
+}
+
+fn build_session_with_cache(
+    model_id: &str,
+    engine: Arc<dyn InferenceEngine>,
+    vision: Arc<CountingVisionBackend>,
+    vision_cache: Arc<VisionEmbeddingCache>,
+) -> Arc<ModelSession> {
+    Arc::new(
+        ModelSession::new(
+            1,
+            model_id,
+            SessionConfig {
+                max_ctx: 4096,
+                ..SessionConfig::default()
+            },
+            engine,
+            session_vision_tokenizer(),
+            CancellationToken::new(),
+            ModelRuntimeInfo::default(),
+        )
+        .with_vision_backend(vision)
+        .with_vision_cache(vision_cache),
+    )
+}
+
+async fn prepare_chat_ok(
+    session: &Arc<ModelSession>,
+    services: &DaemonServices,
+    body: Value,
+) -> PreparedGeneration {
+    let raw = serde_json::to_vec(&body).expect("serialize chat body");
+    let parsed = ValidatedChatRequest::parse(&raw).expect("valid chat request");
+    match session
+        .prepare_request(
+            services,
+            PrepareInput::Chat(parsed),
+            "cmpl-test".into(),
+            "127.0.0.1".into(),
+            Instant::now(),
+        )
+        .await
+    {
+        Ok(p) => p,
+        Err(resp) => {
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 16_384)
+                .await
+                .unwrap_or_default();
+            panic!(
+                "prepare_request must succeed: status={status} body={}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+    }
+}
+
+async fn prepare_chat_err_status(
+    session: &Arc<ModelSession>,
+    services: &DaemonServices,
+    body: Value,
+) -> StatusCode {
+    let raw = serde_json::to_vec(&body).expect("serialize chat body");
+    let parsed = ValidatedChatRequest::parse(&raw).expect("valid chat request");
+    session
+        .prepare_request(
+            services,
+            PrepareInput::Chat(parsed),
+            "cmpl-err".into(),
+            "127.0.0.1".into(),
+            Instant::now(),
+        )
+        .await
+        .err()
+        .expect("expected error response")
+        .status()
+}
+
+fn chat_with_system_and_image(system: &str, img_url: &str, text: &str) -> Value {
+    json!({"messages": [
+        {"role": "system", "content": system},
+        {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": img_url}},
+            {"type": "text", "text": text}
+        ]}
+    ]})
+}
+
+#[test]
+fn cancelled_waiter_releases_queue_capacity_while_gpu_is_busy() {
+    let metrics = Arc::new(ServerMetrics::new(
+        ModelRuntimeInfo::default(),
+        TelemetryProbePaths::default(),
+    ));
+    let sem = Arc::new(Semaphore::new(1));
+    let _busy = sem.try_acquire().unwrap();
+    metrics.inc_queued_requests();
+    let ticket = AdmittedSlot::Queued(Arc::clone(&sem), QueueSlot(Arc::clone(&metrics)));
+    let cancel = CancellationToken::new();
+    let mut wait = pin!(ticket.acquire(&cancel));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(metrics.queued_requests(), 1);
+    cancel.cancel();
+    assert!(matches!(wait.as_mut().poll(&mut cx), Poll::Ready(None)));
+    assert_eq!(metrics.queued_requests(), 0);
+}
+
+#[tokio::test]
+async fn multimodal_same_image_skips_vit_while_different_same_res_encodes() {
+    let services = test_services();
+    let engine = Arc::new(PrefixTrackingEngine::new(false));
+    let vision = Arc::new(CountingVisionBackend::new());
+    let session = build_session(
+        Arc::clone(&engine) as Arc<dyn InferenceEngine>,
+        Arc::clone(&vision),
+    );
+
+    let img_a = synthetic_png_data_url(64, 64, b"image-A");
+    let img_b_same_res = synthetic_png_data_url(64, 64, b"image-B");
+
+    // Turn 1: cold miss -> encodes image A once and caches prefix.
+    let t1_body = chat_with_system_and_image(
+        "You are a helpful vision assistant.",
+        &img_a,
+        "Describe this image in detail.",
+    );
+    let p1 = prepare_chat_ok(&session, &services, t1_body).await;
+    assert_eq!(vision.encoded_images(), 1);
+    assert_eq!(p1.skipped_images.len(), 0);
+    assert!(matches!(
+        p1.gen_req.multimodal_inputs[0].payload,
+        MultimodalPayload::Encoded(_)
+    ));
+    let spans1: Vec<_> = p1
+        .gen_req
+        .multimodal_inputs
+        .iter()
+        .map(MultimodalEmbedding::span_key)
+        .collect();
+    let img_a_end = spans1[0].token_offset + spans1[0].num_tokens;
+    engine.cache_prefix(p1.gen_req.prompt_ids.clone(), spans1);
+
+    // Turn 2 (same image A, follow-up turn): pre-query hits -> 0 new ViT encodes!
+    let t2_body = json!({"messages": [
+        {"role": "system", "content": "You are a helpful vision assistant."},
+        {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": img_a}},
+            {"type": "text", "text": "Describe this image in detail."}
+        ]},
+        {"role": "assistant", "content": "It is a test square."},
+        {"role": "user", "content": "What color is it?"}
+    ]});
+    let p2 = prepare_chat_ok(&session, &services, t2_body).await;
+    assert_eq!(vision.encoded_images(), 1);
+    assert_eq!(p2.skipped_images.len(), 1);
+    assert!(matches!(
+        p2.gen_req.multimodal_inputs[0].payload,
+        MultimodalPayload::CachedPrefixSkip
+    ));
+    assert!(p2.gen_req.cache_plan.sys_prefix_len > 0);
+    assert!(p2.gen_req.cache_plan.turn_prefix_len > img_a_end);
+
+    // Same-resolution DIFFERENT image B: MUST miss prefix cache and encode (count -> 2).
+    let diff_body = chat_with_system_and_image(
+        "You are a helpful vision assistant.",
+        &img_b_same_res,
+        "Describe this image in detail.",
+    );
+    let p3 = prepare_chat_ok(&session, &services, diff_body).await;
+    assert_eq!(vision.encoded_images(), 2);
+    assert_eq!(p3.skipped_images.len(), 0);
+    assert!(matches!(
+        p3.gen_req.multimodal_inputs[0].payload,
+        MultimodalPayload::Encoded(_)
+    ));
+}
+
+#[tokio::test]
+async fn multimodal_selective_multi_image_and_bad_oversized_400_rejection() {
+    let services = test_services();
+    let engine = Arc::new(PrefixTrackingEngine::new(false));
+    let vision = Arc::new(CountingVisionBackend::new());
+    let session = build_session(
+        Arc::clone(&engine) as Arc<dyn InferenceEngine>,
+        Arc::clone(&vision),
+    );
+
+    let img_a = synthetic_png_data_url(64, 64, b"multi-A");
+    let img_b = synthetic_png_data_url(64, 64, b"multi-B");
+
+    // Bad / corrupt and oversized 9000x9000 images fail with HTTP 400 and 0 ViT calls.
+    let corrupt = json!({"messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQIDBA=="}},
+        {"type": "text", "text": "corrupt"}
+    ]}]});
+    let oversized = json!({"messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": synthetic_png_data_url(9000, 9000, b"big")}},
+        {"type": "text", "text": "oversized"}
+    ]}]});
+    assert_eq!(
+        prepare_chat_err_status(&session, &services, corrupt).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        prepare_chat_err_status(&session, &services, oversized).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(vision.encoded_images(), 0);
+
+    // Cache Turn 1 with [A], then send Turn 2 with [A, B]: skips A, encodes ONLY B.
+    let t1 = prepare_chat_ok(
+        &session,
+        &services,
+        json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": img_a}},
+            {"type": "text", "text": "First image"}
+        ]}]}),
+    )
+    .await;
+    assert_eq!(vision.encoded_images(), 1);
+    let spans1: Vec<_> = t1
+        .gen_req
+        .multimodal_inputs
+        .iter()
+        .map(MultimodalEmbedding::span_key)
+        .collect();
+    engine.cache_prefix(t1.gen_req.prompt_ids, spans1);
+
+    let t2 = prepare_chat_ok(
+        &session,
+        &services,
+        json!({"messages": [
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": img_a}},
+                {"type": "text", "text": "First image"}
+            ]},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": img_b}},
+                {"type": "text", "text": "Compare with second"}
+            ]}
+        ]}),
+    )
+    .await;
+    assert_eq!(vision.encoded_images(), 2);
+    assert_eq!(t2.skipped_images.len(), 1);
+    assert_eq!(t2.gen_req.multimodal_inputs.len(), 2);
+    assert!(matches!(
+        t2.gen_req.multimodal_inputs[0].payload,
+        MultimodalPayload::CachedPrefixSkip
+    ));
+    assert!(matches!(
+        t2.gen_req.multimodal_inputs[1].payload,
+        MultimodalPayload::Encoded(_)
+    ));
+}
+
+#[tokio::test]
+async fn multimodal_prefix_evicted_over_uds_retries_once_transparently() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("mm-evict-retry.sock");
+    let backing = Arc::new(PrefixTrackingEngine::new(true));
+    let runner_state = Arc::new(InternalRunnerState::new(
+        "qwen4-vl-uds",
+        Arc::clone(&backing) as Arc<dyn InferenceEngine>,
+        SessionConfig::default(),
+    ));
+    let srv_sock = sock_path.clone();
+    let srv_state = Arc::clone(&runner_state);
+    let listener = bind_control_uds(&sock_path).expect("bind runner UDS");
+    let server_task = tokio::spawn(async move {
+        serve_internal_runner_listener(listener, &srv_sock, srv_state).await
+    });
+    let client = Arc::new(UdsRunnerClient::new(&sock_path));
+    assert_eq!(
+        client.ready().await.expect("runner ready").model_id,
+        "qwen4-vl-uds"
+    );
+
+    let services = test_services();
+    let vision = Arc::new(CountingVisionBackend::new());
+    let session = build_session(
+        Arc::clone(&client) as Arc<dyn InferenceEngine>,
+        Arc::clone(&vision),
+    );
+    let img_a = synthetic_png_data_url(64, 64, b"evict-A");
+    let req_body = json!({"messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": img_a}},
+        {"type": "text", "text": "Will evict before exec"}
+    ]}]});
+
+    // Pre-seed prefix cache; seed also warms VisionEmbeddingCache (misses=1, hits=0).
+    let seed = prepare_chat_ok(&session, &services, req_body.clone()).await;
+    assert_eq!(vision.encoded_images(), 1);
+    assert_eq!(vision_cache_counters(&services), (0, 1));
+    let seed_spans: Vec<_> = seed
+        .gen_req
+        .multimodal_inputs
+        .iter()
+        .map(MultimodalEmbedding::span_key)
+        .collect();
+    backing.cache_prefix(seed.gen_req.prompt_ids, seed_spans);
+
+    // Retry with warm VisionEmbeddingCache: hits LRU cache -> 0 redundant ViT encodes!
+    let prepared = prepare_chat_ok(&session, &services, req_body.clone()).await;
+    assert_eq!(vision.encoded_images(), 1);
+    assert_eq!(prepared.skipped_images.len(), 1);
+    let admitted = session.admit_request(&services).expect("admit slot");
+    let (mut token_rx, engine_task, _cancel) = session.spawn_generation(
+        &services,
+        prepared.req.cmpl_id,
+        prepared.req.prompt_len,
+        prepared.gen_req,
+        prepared.skipped_images,
+        admitted,
+    );
+    let (_wait_ms, gen_res, guard) = await_engine_task(engine_task, Instant::now()).await;
+    drop(guard);
+    let metrics = gen_res.expect("eviction retry via vision cache must succeed");
+    assert_eq!(metrics.generated, vec![42]);
+    assert_eq!(token_rx.recv().await.unwrap().tokens, vec![42]);
+    assert_eq!(vision.encoded_images(), 1);
+    assert_eq!(vision_cache_counters(&services), (1, 1));
+    assert_eq!(backing.generate_calls(), 2);
+
+    // Clear VisionEmbeddingCache & arm eviction again: retry misses LRU and runs CPU ViT (count -> 2).
+    session.vision_cache().clear();
+    backing.evict_once.store(true, Ordering::Release);
+    let prepared2 = prepare_chat_ok(&session, &services, req_body).await;
+    assert_eq!(prepared2.skipped_images.len(), 1);
+    let admitted2 = session.admit_request(&services).expect("admit slot 2");
+    let (mut token_rx2, engine_task2, _cancel2) = session.spawn_generation(
+        &services,
+        prepared2.req.cmpl_id,
+        prepared2.req.prompt_len,
+        prepared2.gen_req,
+        prepared2.skipped_images,
+        admitted2,
+    );
+    let (_wait_ms2, gen_res2, _guard2) = await_engine_task(engine_task2, Instant::now()).await;
+    assert_eq!(
+        gen_res2
+            .expect("cold eviction retry must succeed")
+            .generated,
+        vec![42]
+    );
+    assert_eq!(token_rx2.recv().await.unwrap().tokens, vec![42]);
+    assert_eq!(vision.encoded_images(), 2);
+    assert_eq!(vision_cache_counters(&services), (1, 2));
+    assert_eq!(backing.generate_calls(), 4);
+
+    client.shutdown(true).await.expect("shutdown");
+    server_task.await.expect("join").expect("serve");
+}
+
+#[tokio::test]
+async fn vision_cache_reuses_embeddings_across_prompts_sessions_and_duplicate_images() {
+    let services = test_services();
+    let shared_cache = Arc::new(VisionEmbeddingCache::default());
+    let engine = Arc::new(PrefixTrackingEngine::new(false));
+    let vision = Arc::new(CountingVisionBackend::new());
+    let session_a = build_session_with_cache(
+        "qwen4-vl-shared",
+        Arc::clone(&engine) as Arc<dyn InferenceEngine>,
+        Arc::clone(&vision),
+        Arc::clone(&shared_cache),
+    );
+    let img_a = synthetic_png_data_url(64, 64, b"shared-A");
+
+    // Request 1: cold KV prefix miss + cold VisionEmbeddingCache miss -> 1 ViT encode.
+    let p1 = prepare_chat_ok(
+        &session_a,
+        &services,
+        chat_with_system_and_image("System prompt ALPHA.", &img_a, "Question one."),
+    )
+    .await;
+    assert_eq!(vision.encoded_images(), 1);
+    assert_eq!(vision_cache_counters(&services), (0, 1));
+    let arc1 = encoded_payload_arc(&p1.gen_req.multimodal_inputs[0].payload);
+
+    // Request 2: DIFFERENT system prompt (KV prefix miss!) with SAME image -> VisionEmbeddingCache HIT!
+    let p2 = prepare_chat_ok(
+        &session_a,
+        &services,
+        chat_with_system_and_image("System prompt BETA (different).", &img_a, "Question two."),
+    )
+    .await;
+    assert_eq!(vision.encoded_images(), 1);
+    assert_eq!(vision_cache_counters(&services), (1, 1));
+    assert_eq!(p2.skipped_images.len(), 0);
+    let arc2 = encoded_payload_arc(&p2.gen_req.multimodal_inputs[0].payload);
+    assert!(Arc::ptr_eq(&arc1, &arc2));
+
+    // Request 3: new ModelSession sharing the daemon VisionEmbeddingCache -> HIT with 0 ViT calls.
+    let session_b = build_session_with_cache(
+        "qwen4-vl-shared",
+        Arc::new(PrefixTrackingEngine::new(false)),
+        Arc::clone(&vision),
+        Arc::clone(&shared_cache),
+    );
+    let p3 = prepare_chat_ok(
+        &session_b,
+        &services,
+        chat_with_system_and_image("System prompt GAMMA.", &img_a, "Cross-session reuse."),
+    )
+    .await;
+    assert_eq!(vision.encoded_images(), 1);
+    assert_eq!(vision_cache_counters(&services), (2, 1));
+    assert!(Arc::ptr_eq(
+        &arc1,
+        &encoded_payload_arc(&p3.gen_req.multimodal_inputs[0].payload)
+    ));
+
+    // Duplicate same image within a single cold request deduplicates to 1 ViT call (1 miss + 1 hit).
+    let img_dup = synthetic_png_data_url(64, 64, b"dup-within-req");
+    let p_dup = prepare_chat_ok(
+        &session_b,
+        &services,
+        json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": img_dup}},
+            {"type": "image_url", "image_url": {"url": img_dup}},
+            {"type": "text", "text": "Compare identical images"}
+        ]}]}),
+    )
+    .await;
+    assert_eq!(vision.encoded_images(), 2);
+    assert_eq!(vision_cache_counters(&services), (3, 2));
+    assert!(Arc::ptr_eq(
+        &encoded_payload_arc(&p_dup.gen_req.multimodal_inputs[0].payload),
+        &encoded_payload_arc(&p_dup.gen_req.multimodal_inputs[1].payload)
+    ));
+}
+
+#[tokio::test]
+async fn vision_cache_isolates_config_fingerprint_and_model_id() {
+    let services = test_services();
+    let shared_cache = Arc::new(VisionEmbeddingCache::default());
+    let img = synthetic_png_data_url(64, 64, b"iso-img");
+
+    let mut cfg_a = VisionConfig::qwen4_35b_a3b();
+    cfg_a.min_pixels = 32 * 32;
+    cfg_a.max_pixels = 512 * 512;
+    let mut cfg_b = cfg_a.clone();
+    cfg_b.max_pixels = 256 * 256;
+    assert_ne!(cfg_a.fingerprint(), cfg_b.fingerprint());
+
+    let vision_a = Arc::new(CountingVisionBackend::with_config(cfg_a.clone()));
+    let vision_b = Arc::new(CountingVisionBackend::with_config(cfg_b));
+    let vision_c = Arc::new(CountingVisionBackend::with_config(cfg_a));
+
+    let session_a = build_session_with_cache(
+        "model-a",
+        Arc::new(PrefixTrackingEngine::new(false)),
+        Arc::clone(&vision_a),
+        Arc::clone(&shared_cache),
+    );
+    let session_diff_cfg = build_session_with_cache(
+        "model-a",
+        Arc::new(PrefixTrackingEngine::new(false)),
+        Arc::clone(&vision_b),
+        Arc::clone(&shared_cache),
+    );
+    let session_diff_model = build_session_with_cache(
+        "model-b",
+        Arc::new(PrefixTrackingEngine::new(false)),
+        Arc::clone(&vision_c),
+        Arc::clone(&shared_cache),
+    );
+
+    let body = chat_with_system_and_image("System.", &img, "Inspect.");
+    let p_a = prepare_chat_ok(&session_a, &services, body.clone()).await;
+    let p_cfg = prepare_chat_ok(&session_diff_cfg, &services, body.clone()).await;
+    let p_model = prepare_chat_ok(&session_diff_model, &services, body).await;
+
+    assert_eq!(vision_a.encoded_images(), 1);
+    assert_eq!(vision_b.encoded_images(), 1);
+    assert_eq!(vision_c.encoded_images(), 1);
+    assert_eq!(vision_cache_counters(&services), (0, 3));
+    assert!(!Arc::ptr_eq(
+        &encoded_payload_arc(&p_a.gen_req.multimodal_inputs[0].payload),
+        &encoded_payload_arc(&p_cfg.gen_req.multimodal_inputs[0].payload)
+    ));
+    assert!(!Arc::ptr_eq(
+        &encoded_payload_arc(&p_a.gen_req.multimodal_inputs[0].payload),
+        &encoded_payload_arc(&p_model.gen_req.multimodal_inputs[0].payload)
+    ));
+}

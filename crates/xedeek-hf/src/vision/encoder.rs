@@ -2,6 +2,7 @@
 
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::{f32_slice_to_f16_bits, SafetensorsLoader};
@@ -234,13 +235,23 @@ use crate::vision::error::VisionError;
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisionEmbedding {
     /// Merged visual token embeddings in IEEE-754 FP16 (`[num_tokens, out_hidden_size]`).
-    pub embeddings_f16: Vec<u16>,
+    pub embeddings_f16: Arc<[u16]>,
     /// Number of visual tokens emitted to the LLM (`grid_t * (grid_h / 2) * (grid_w / 2)`).
     pub num_tokens: usize,
     /// Raw pre-merge ViT patch grid `[grid_t, grid_h, grid_w]`.
     pub grid_thw: [u32; 3],
     /// End-to-end CPU encode latency in milliseconds.
     pub encode_ms: f64,
+}
+
+impl VisionEmbedding {
+    /// Approximate heap byte size of the FP16 embedding payload (`embeddings_f16.len() * 2`).
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        self.embeddings_f16
+            .len()
+            .saturating_mul(std::mem::size_of::<u16>())
+    }
 }
 
 #[derive(Debug)]
@@ -648,7 +659,7 @@ impl CpuVisionEncoder {
             .fc2
             .forward(&merger_mid, num_tokens, &mut out_f32, MatmulAccum::Replace);
 
-        let embeddings_f16 = f32_slice_to_f16_bits(&out_f32);
+        let embeddings_f16: Arc<[u16]> = Arc::from(f32_slice_to_f16_bits(&out_f32));
 
         Ok(VisionEmbedding {
             embeddings_f16,

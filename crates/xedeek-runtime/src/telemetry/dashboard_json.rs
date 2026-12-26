@@ -338,6 +338,8 @@ fn render_counters_json(state: &MetricsState, wf_us: &[u64; 6], session_log_drop
         "l2_hits": c.l2_hits.get(),
         "l2_entries": c.l2_entries.get(),
         "l2_disk_bytes": c.l2_disk_bytes.get(),
+        "vision_cache_hits": c.vision_cache_hits.get(),
+        "vision_cache_misses": c.vision_cache_misses.get(),
     })
 }
 

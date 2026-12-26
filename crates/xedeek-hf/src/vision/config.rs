@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::vision::error::VisionError;
 
@@ -226,6 +227,49 @@ impl VisionConfig {
     pub const fn merged_hidden_size(&self) -> usize {
         self.hidden_size * self.spatial_merge_size * self.spatial_merge_size
     }
+
+    /// Deterministic 64-bit fingerprint over all [`VisionConfig`] fields.
+    ///
+    /// Canonicalizes `-0.0_f32` to `0.0_f32` prior to hashing so equivalent IEEE-754 zeros
+    /// produce identical cache keys across platforms.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = Sha256::new();
+        h.update(b"xedeek-vision-config-v1");
+        for dim in [
+            self.depth,
+            self.hidden_size,
+            self.num_heads,
+            self.intermediate_size,
+            self.out_hidden_size,
+            self.in_channels,
+            self.patch_size,
+            self.spatial_merge_size,
+            self.temporal_patch_size,
+            self.num_position_embeddings,
+            self.min_pixels,
+            self.max_pixels,
+        ] {
+            h.update((dim as u64).to_le_bytes());
+        }
+        for val in [
+            self.rope_theta,
+            self.layer_norm_eps,
+            self.image_mean[0],
+            self.image_mean[1],
+            self.image_mean[2],
+            self.image_std[0],
+            self.image_std[1],
+            self.image_std[2],
+        ] {
+            let canonical = if val == 0.0 { 0.0_f32 } else { val };
+            h.update(canonical.to_bits().to_le_bytes());
+        }
+        let digest = h.finalize();
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&digest[..8]);
+        u64::from_le_bytes(out)
+    }
 }
 
 impl Default for VisionConfig {
@@ -344,5 +388,32 @@ mod tests {
         let mut bad_max = VisionConfig::qwen4_35b_a3b();
         bad_max.max_pixels = MAX_CPU_VISION_PIXELS + 1;
         assert!(bad_max.validate().is_err());
+    }
+
+    #[test]
+    fn vision_config_fingerprint_canonicalizes_neg_zero_and_detects_field_changes() {
+        let base = VisionConfig::qwen4_35b_a3b();
+        let fp_base = base.fingerprint();
+        assert_eq!(fp_base, VisionConfig::qwen4_35b_a3b().fingerprint());
+
+        let mut pos_zero = base.clone();
+        pos_zero.layer_norm_eps = 0.0_f32;
+        pos_zero.image_mean[0] = 0.0_f32;
+        let mut neg_zero = base.clone();
+        neg_zero.layer_norm_eps = -0.0_f32;
+        neg_zero.image_mean[0] = -0.0_f32;
+        assert_eq!(pos_zero.fingerprint(), neg_zero.fingerprint());
+
+        let mut diff_pixels = base.clone();
+        diff_pixels.max_pixels = 512 * 512;
+        assert_ne!(fp_base, diff_pixels.fingerprint());
+
+        let mut diff_depth = base.clone();
+        diff_depth.depth = 24;
+        assert_ne!(fp_base, diff_depth.fingerprint());
+
+        let mut diff_mean = base;
+        diff_mean.image_mean = [0.48, 0.5, 0.5];
+        assert_ne!(fp_base, diff_mean.fingerprint());
     }
 }

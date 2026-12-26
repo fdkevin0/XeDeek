@@ -890,3 +890,42 @@ fn refined_buckets_token_histograms_accept_len_and_kv_cache_usage_ratio() {
     );
     assert_accept_lens(&prom, "qwen4-35b", &[(0, 2), (4, 6), (8, 10)]);
 }
+
+#[test]
+fn vision_cache_counters_expose_in_prometheus_json_and_reset_on_session_start() {
+    let m = host_metrics("qwen4-vl-a", 8192);
+    m.record_vision_cache_miss();
+    m.record_vision_cache_hit();
+    m.record_vision_cache_hit();
+
+    assert_model_metrics(
+        &m.render_prometheus(),
+        "qwen4-vl-a",
+        "vision_cache_hits_total=2 vision_cache_misses_total=1",
+    );
+    assert_json_subset(
+        &m.render_json(),
+        &json!({
+            "counters": {
+                "vision_cache_hits": 2,
+                "vision_cache_misses": 1,
+            }
+        }),
+    );
+
+    m.on_session_started(model_info("qwen4-vl-b", 16384), None, None);
+    assert_model_metrics(
+        &m.render_prometheus(),
+        "qwen4-vl-b",
+        "vision_cache_hits_total=0 vision_cache_misses_total=0",
+    );
+    assert_json_subset(
+        &m.render_json(),
+        &json!({
+            "counters": {
+                "vision_cache_hits": 0,
+                "vision_cache_misses": 0,
+            }
+        }),
+    );
+}
