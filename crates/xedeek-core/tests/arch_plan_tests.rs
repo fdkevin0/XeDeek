@@ -213,7 +213,9 @@ fn capabilities_and_routes_match_all_model_families() {
         plan.validate().expect("valid family plan");
         assert_eq!(plan.capabilities(), fam.capabilities());
         assert_eq!(plan.route(), expected_route);
+        assert_eq!(EngineRoute::from_family(fam), Some(expected_route));
     }
+    assert_eq!(EngineRoute::from_family(ModelFamily::Eagle3Draft), None);
 }
 
 #[test]

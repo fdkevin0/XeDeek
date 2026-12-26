@@ -136,11 +136,11 @@ impl AppState {
 
         let inner_h = area.height.saturating_sub(2) as usize;
         self.sync_scroll_bounds(lines.len(), inner_h);
-        let widget = Paragraph::new(lines)
-            .block(Block::default().borders(Borders::ALL).title(" Chat "))
-            .wrap(Wrap { trim: false })
-            .scroll((self.scroll_offset.min(u16::MAX as usize) as u16, 0));
-        frame.render_widget(widget, area);
+        frame.render_widget(
+            bordered_paragraph(lines, " Chat ")
+                .scroll((self.scroll_offset.min(u16::MAX as usize) as u16, 0)),
+            area,
+        );
     }
 
     fn draw_input(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -149,10 +149,7 @@ impl AppState {
         } else {
             " Input (Enter send · Shift+Enter newline · /clear /think /model) "
         };
-        let widget = Paragraph::new(self.input.text())
-            .block(Block::default().borders(Borders::ALL).title(title))
-            .wrap(Wrap { trim: false });
-        frame.render_widget(widget, area);
+        frame.render_widget(bordered_paragraph(self.input.text(), title), area);
 
         if !self.show_logs {
             let (row, prefix) = self.input.cursor_row_and_prefix();
@@ -191,16 +188,19 @@ impl AppState {
         let lines: Vec<Line<'_>> = self.logs.iter().map(|s| Line::raw(s.as_str())).collect();
         frame.render_widget(Clear, popup);
         frame.render_widget(
-            Paragraph::new(lines)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" Logs (Esc / Ctrl+L to close) "),
-                )
-                .wrap(Wrap { trim: false }),
+            bordered_paragraph(lines, " Logs (Esc / Ctrl+L to close) "),
             popup,
         );
     }
+}
+
+fn bordered_paragraph<'a>(
+    text: impl Into<ratatui::text::Text<'a>>,
+    title: &'a str,
+) -> Paragraph<'a> {
+    Paragraph::new(text)
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .wrap(Wrap { trim: false })
 }
 
 fn fmt_vram(used: u64, cap: u64) -> String {

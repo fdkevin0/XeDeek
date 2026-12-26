@@ -41,6 +41,22 @@ pub struct PullReport {
     pub total_bytes: u64,
 }
 
+fn ascii_slug(raw: &str, keep_dot_underscore: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || (keep_dot_underscore && (ch == '_' || ch == '.')) {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches(|c| c == '-' || (keep_dot_underscore && c == '.'))
+        .to_owned()
+}
+
 /// Sanitizes a user-supplied model name, HuggingFace repo ID (`Org/Model`), or local directory
 /// basename into a safe single-component lowercase directory name under `models_dir`.
 ///
@@ -55,24 +71,8 @@ pub fn sanitize_model_dir_name(raw: &str) -> Option<String> {
     if segment == "." || segment == ".." {
         return None;
     }
-
-    let mut out = String::with_capacity(segment.len());
-    let mut prev_dash = false;
-    for ch in segment.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let trimmed = out.trim_matches(|c| c == '-' || c == '.');
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
+    let trimmed = ascii_slug(segment, true);
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 /// Single available GGUF quantization group reported when a multi-quant repo is pulled without a selector.
@@ -151,21 +151,6 @@ pub fn split_pull_repo_and_selector<'a>(
     }
 }
 
-fn hyphen_slug(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_dash = false;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    out.trim_matches('-').to_owned()
-}
-
 /// Normalizes a GGUF selector (`:Q4_K_M`, `:UD-Q4_K_XL`, `*Q4_K_M*.gguf`, or shard filename)
 /// into a hyphen-separated lowercase suffix (`"q4-k-m"`, `"ud-q4-k-xl"`).
 #[must_use]
@@ -180,14 +165,14 @@ pub fn normalize_gguf_quant_suffix(raw_selector: &str, repo_alias_base: &str) ->
         .rsplit('/')
         .find(|p| !p.trim().is_empty())
         .unwrap_or(without_shard);
-    let slug = hyphen_slug(leaf);
+    let slug = ascii_slug(leaf, false);
     if slug.is_empty() {
         return None;
     }
     let repo_stem = repo_alias_base
         .strip_suffix("-gguf")
         .unwrap_or(repo_alias_base);
-    let repo_slug = hyphen_slug(repo_stem);
+    let repo_slug = ascii_slug(repo_stem, false);
     if !repo_slug.is_empty() {
         if let Some(stripped) = slug
             .strip_prefix(&format!("{repo_slug}-"))
@@ -240,33 +225,31 @@ fn collect_gguf_quant_listings(repo_files: &[RepoFileEntry]) -> Vec<GgufQuantLis
         if !has_gguf_extension(Path::new(rfile)) || is_mmproj_filename(rfile) {
             continue;
         }
-        if let Some(Ok(SplitGgufName {
-            base,
-            index,
-            count,
-            ext,
-        })) = parse_split_gguf_name(rfile)
-        {
-            let label = format!("{base}-00001-of-{count:05}{ext} ({count} shards)");
-            grouped
-                .entry(base.to_owned())
-                .or_insert_with(|| QuantGroupAcc {
-                    label,
-                    items: Vec::new(),
-                })
-                .items
-                .push((index, entry));
-        } else {
-            let stem = &rfile[..rfile.len().saturating_sub(5)];
-            grouped
-                .entry(stem.to_owned())
-                .or_insert_with(|| QuantGroupAcc {
-                    label: rfile.to_owned(),
-                    items: Vec::new(),
-                })
-                .items
-                .push((1, entry));
-        }
+        let (key, label, idx) = match parse_split_gguf_name(rfile) {
+            Some(Ok(SplitGgufName {
+                base,
+                index,
+                count,
+                ext,
+            })) => (
+                base.to_owned(),
+                format!("{base}-00001-of-{count:05}{ext} ({count} shards)"),
+                index,
+            ),
+            _ => (
+                rfile[..rfile.len().saturating_sub(5)].to_owned(),
+                rfile.to_owned(),
+                1,
+            ),
+        };
+        grouped
+            .entry(key)
+            .or_insert_with(|| QuantGroupAcc {
+                label,
+                items: Vec::new(),
+            })
+            .items
+            .push((idx, entry));
     }
     grouped
         .into_values()

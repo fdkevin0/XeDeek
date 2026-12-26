@@ -366,6 +366,23 @@ impl DFlash2Config {
     }
 }
 
+/// Speculative decoding drafter modes supported by a [`ModelFamily`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DraftSupport {
+    /// Speculative decoding is not supported for this family (`InklingLoopedMoe`).
+    Unsupported,
+    /// Only embedded Qwen4 MTP weights are supported; external drafters are rejected (`FlashNextMoe`).
+    EmbeddedMtpOnly,
+    /// Embedded MTP speculation is supported (`NemoChonk`).
+    EmbeddedMtp,
+    /// External EAGLE-3 or DFlash2 drafters are supported (`Qwen3Dense`).
+    Eagle3OrDFlash2,
+    /// External DFlash2 drafters are supported (`Qwen38Dense`, `HybridMoe`).
+    DFlash2,
+    /// No speculative drafter path is wired for this family (`Eagle3Draft`, `GptOssMoe`, `MlaMoe`).
+    None,
+}
+
 /// Declarative runtime capability profile for a [`ModelFamily`].
 #[expect(
     clippy::struct_excessive_bools,
@@ -383,6 +400,12 @@ pub struct ModelFamilyCapabilities {
     pub supports_moe_pruning: bool,
     /// Maximum continuous-batching concurrency supported by this family.
     pub max_batch_size: usize,
+    /// Speculative decoding drafter support for this family.
+    pub draft_support: DraftSupport,
+    /// Default prefill chunk token width (`M`) for this family.
+    pub default_prefill_chunk_m: usize,
+    /// Whether CPU MoE prefill should expand to all physical cores on single-CCD hosts.
+    pub prefer_all_physical_cores_single_ccd: bool,
 }
 
 /// Typed model architecture family carried directly on [`ModelConfig`].
@@ -426,12 +449,33 @@ impl ModelFamily {
         }
     }
 
+    /// Human-readable display name for CLI diagnostics and error messages.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Qwen3Dense => "Qwen3-Dense",
+            Self::Eagle3Draft => "EAGLE-3",
+            Self::HybridMoe => "Hybrid-MoE",
+            Self::InklingLoopedMoe => "Inkling-2-Mini",
+            Self::Qwen38Dense => "Qwen3.8-Dense",
+            Self::FlashNextMoe => "FlashNext",
+            Self::GptOssMoe => "gpt-oss",
+            Self::MlaMoe => "MLA-MoE",
+            Self::NemoChonk => "NemoChonk",
+        }
+    }
+
     /// Declarative runtime capability profile for this model family.
     #[must_use]
     pub const fn capabilities(self) -> ModelFamilyCapabilities {
+        use DraftSupport::{
+            DFlash2, Eagle3OrDFlash2, EmbeddedMtp, EmbeddedMtpOnly, None as NoDraft, Unsupported,
+        };
         const fn caps(
-            [ple, kv, headroom, prune]: [bool; 4],
+            [ple, kv, headroom, prune, all_cores]: [bool; 5],
             max_batch_size: usize,
+            draft_support: DraftSupport,
+            default_prefill_chunk_m: usize,
         ) -> ModelFamilyCapabilities {
             ModelFamilyCapabilities {
                 supports_ple_quant: ple,
@@ -439,17 +483,21 @@ impl ModelFamily {
                 supports_vram_headroom: headroom,
                 supports_moe_pruning: prune,
                 max_batch_size,
+                draft_support,
+                default_prefill_chunk_m,
+                prefer_all_physical_cores_single_ccd: all_cores,
             }
         }
-        // Columns: [ple_quant, kv_quant, vram_headroom, moe_pruning]
+        // Flags: [ple_quant, kv_quant, vram_headroom, moe_pruning, all_cores_single_ccd]
         match self {
-            Self::FlashNextMoe => caps([true, false, false, true], 8),
-            Self::Qwen38Dense => caps([false, false, false, false], 4),
-            Self::InklingLoopedMoe => caps([false, false, false, true], 1),
-            Self::Qwen3Dense => caps([false, true, false, false], 8),
-            Self::HybridMoe => caps([false, true, true, true], 8),
-            Self::MlaMoe | Self::NemoChonk => caps([false, false, true, false], 1),
-            Self::Eagle3Draft | Self::GptOssMoe => caps([false; 4], 1),
+            Self::FlashNextMoe => caps([true, false, false, true, false], 8, EmbeddedMtpOnly, 256),
+            Self::Qwen38Dense => caps([false, false, false, false, false], 4, DFlash2, 256),
+            Self::InklingLoopedMoe => caps([false, false, false, true, false], 1, Unsupported, 256),
+            Self::Qwen3Dense => caps([false, true, false, false, false], 8, Eagle3OrDFlash2, 512),
+            Self::HybridMoe => caps([false, true, true, true, false], 8, DFlash2, 256),
+            Self::MlaMoe => caps([false, false, true, false, false], 1, NoDraft, 256),
+            Self::NemoChonk => caps([false, false, true, false, true], 1, EmbeddedMtp, 128),
+            Self::Eagle3Draft | Self::GptOssMoe => caps([false; 5], 1, NoDraft, 256),
         }
     }
 

@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use crate::config::{
-    ModelConfig, ModelFamily, ModelFamilyCapabilities, NemoChonkFfnKind, NemoChonkMixerKind,
+    DraftSupport, ModelConfig, ModelFamily, ModelFamilyCapabilities, NemoChonkFfnKind,
+    NemoChonkMixerKind,
 };
 use crate::error::CoreError;
 use crate::roles::{AttnGateType, TensorDType, WeightQuant};
@@ -24,6 +25,24 @@ pub enum EngineRoute {
     NemoChonkSpecialized,
     /// Tier-1 composable paged-KV execution (`PagedCausalRunner::load_from_plan`).
     ComposableTier1,
+}
+
+impl EngineRoute {
+    /// Maps a [`ModelFamily`] to its canonical target runner route (`None` for draft-only models).
+    #[must_use]
+    pub const fn from_family(family: ModelFamily) -> Option<Self> {
+        match family {
+            ModelFamily::FlashNextMoe => Some(Self::FlashNextSoL),
+            ModelFamily::InklingLoopedMoe => Some(Self::InklingSoL),
+            ModelFamily::MlaMoe => Some(Self::MlaSpecialized),
+            ModelFamily::GptOssMoe => Some(Self::GptOssSpecialized),
+            ModelFamily::NemoChonk => Some(Self::NemoChonkSpecialized),
+            ModelFamily::Qwen3Dense | ModelFamily::Qwen38Dense | ModelFamily::HybridMoe => {
+                Some(Self::ComposableTier1)
+            }
+            ModelFamily::Eagle3Draft => None,
+        }
+    }
 }
 
 /// Complete declarative intermediate representation of a transformer model.
@@ -525,6 +544,19 @@ impl ModelPlan {
             .iter()
             .any(|l| matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. }));
         let has_mxfp4 = self.has_mxfp4_moe();
+        let route = self.route();
+        let (draft_support, default_prefill_chunk_m) = match route {
+            EngineRoute::FlashNextSoL => (DraftSupport::EmbeddedMtpOnly, 256),
+            EngineRoute::InklingSoL => (DraftSupport::Unsupported, 256),
+            EngineRoute::NemoChonkSpecialized => (DraftSupport::EmbeddedMtp, 128),
+            EngineRoute::MlaSpecialized | EngineRoute::GptOssSpecialized => {
+                (DraftSupport::None, 256)
+            }
+            EngineRoute::ComposableTier1 if !has_gdn && !has_moe => {
+                (DraftSupport::Eagle3OrDFlash2, 512)
+            }
+            EngineRoute::ComposableTier1 => (DraftSupport::DFlash2, 256),
+        };
         ModelFamilyCapabilities {
             supports_ple_quant: !self.ple_layers.is_empty(),
             supports_kv_quant: !has_gdn
@@ -542,6 +574,12 @@ impl ModelPlan {
             } else {
                 8
             },
+            draft_support,
+            default_prefill_chunk_m,
+            prefer_all_physical_cores_single_ccd: matches!(
+                route,
+                EngineRoute::NemoChonkSpecialized
+            ),
         }
     }
 

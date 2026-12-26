@@ -62,18 +62,18 @@ impl DoctorSummary {
     pub fn from_diagnostics(env_checks: &[EnvDiagnostic], op_health: &[OpDiagnostic]) -> Self {
         let mut s = Self::default();
         for c in env_checks {
-            match c.status {
-                EnvCheckStatus::Ok => s.env_ok += 1,
-                EnvCheckStatus::Warn => s.env_warn += 1,
-                EnvCheckStatus::Fail => s.env_fail += 1,
-            }
+            *match c.status {
+                EnvCheckStatus::Ok => &mut s.env_ok,
+                EnvCheckStatus::Warn => &mut s.env_warn,
+                EnvCheckStatus::Fail => &mut s.env_fail,
+            } += 1;
         }
         for op in op_health {
-            match op.status {
-                OpHealthStatus::Ok => s.op_ok += 1,
-                OpHealthStatus::Optimize => s.op_optimize += 1,
-                OpHealthStatus::Fault => s.op_fault += 1,
-            }
+            *match op.status {
+                OpHealthStatus::Ok => &mut s.op_ok,
+                OpHealthStatus::Optimize => &mut s.op_optimize,
+                OpHealthStatus::Fault => &mut s.op_fault,
+            } += 1;
         }
         s
     }
@@ -109,14 +109,9 @@ fn diag(
         remediation: fix.map(str::to_owned),
     }
 }
-fn ok_d(n: &str, d: impl Into<String>) -> EnvDiagnostic {
-    diag(n, EnvCheckStatus::Ok, d, None)
-}
-fn warn_d(n: &str, d: impl Into<String>, f: &str) -> EnvDiagnostic {
-    diag(n, EnvCheckStatus::Warn, d, Some(f))
-}
-fn fail_d(n: &str, d: impl Into<String>, f: &str) -> EnvDiagnostic {
-    diag(n, EnvCheckStatus::Fail, d, Some(f))
+
+fn env_ok(name: &str, detail: impl Into<String>) -> EnvDiagnostic {
+    diag(name, EnvCheckStatus::Ok, detail, None)
 }
 
 fn eval_op_with_correctness(
@@ -141,46 +136,41 @@ fn eval_op_with_correctness(
 }
 
 fn check_zebin_pack() -> (EnvDiagnostic, bool) {
+    use EnvCheckStatus::{Fail, Ok as OkS};
     let path = resolve_kernels_path();
     let disp = path.display();
-    if path.is_file() {
+    let (st, detail, fix, ok) = if path.is_file() {
         match (fs::metadata(&path), File::open(&path)) {
             (Ok(m), Ok(_)) if m.len() > 0 => (
-                ok_d(
-                    "zebin_pack",
-                    format!("{disp} ({:.1} MiB)", m.len() as f64 / (1024.0 * 1024.0)),
-                ),
+                OkS,
+                format!("{disp} ({:.1} MiB)", m.len() as f64 / (1024.0 * 1024.0)),
+                None,
                 true,
             ),
-            (Ok(_), Ok(_)) => (
-                fail_d("zebin_pack", format!("{disp} is empty"), ZEBIN_FIX),
-                false,
-            ),
+            (Ok(_), Ok(_)) => (Fail, format!("{disp} is empty"), Some(ZEBIN_FIX), false),
             (Err(e), _) | (_, Err(e)) => (
-                fail_d(
-                    "zebin_pack",
-                    format!("{disp} unreadable: {e}"),
-                    "verify file permissions or set `XEDEEK_KERNELS_DIR`",
-                ),
+                Fail,
+                format!("{disp} unreadable: {e}"),
+                Some("verify file permissions or set `XEDEEK_KERNELS_DIR`"),
                 false,
             ),
         }
     } else if path.is_dir() {
-        (ok_d("zebin_pack", format!("kernel directory {disp}")), true)
+        (OkS, format!("kernel directory {disp}"), None, true)
     } else {
-        (
-            fail_d("zebin_pack", format!("missing at {disp}"), ZEBIN_FIX),
-            false,
-        )
-    }
+        (Fail, format!("missing at {disp}"), Some(ZEBIN_FIX), false)
+    };
+    (diag("zebin_pack", st, detail, fix), ok)
 }
 
 fn check_drm_render_nodes_in(dri_dir: &Path) -> EnvDiagnostic {
+    use EnvCheckStatus::Fail;
     let Ok(entries) = fs::read_dir(dri_dir) else {
-        return fail_d(
+        return diag(
             "drm_render",
+            Fail,
             format!("{} not accessible", dri_dir.display()),
-            DRM_FIX,
+            Some(DRM_FIX),
         );
     };
     let mut nodes: Vec<_> = entries
@@ -194,10 +184,11 @@ fn check_drm_render_nodes_in(dri_dir: &Path) -> EnvDiagnostic {
         .collect();
     nodes.sort();
     if nodes.is_empty() {
-        return fail_d(
+        return diag(
             "drm_render",
+            Fail,
             format!("no renderD* devices found in {}", dri_dir.display()),
-            DRM_FIX,
+            Some(DRM_FIX),
         );
     }
     let (mut ok, mut denied) = (Vec::new(), Vec::new());
@@ -208,9 +199,14 @@ fn check_drm_render_nodes_in(dri_dir: &Path) -> EnvDiagnostic {
         }
     }
     if ok.is_empty() {
-        fail_d("drm_render", format!("unreadable render node(s): {}", denied.join(", ")), "add your user to the `render` and `video` groups (`sudo usermod -aG render,video $USER`) and re-login")
+        diag(
+            "drm_render",
+            Fail,
+            format!("unreadable render node(s): {}", denied.join(", ")),
+            Some("add your user to the `render` and `video` groups (`sudo usermod -aG render,video $USER`) and re-login"),
+        )
     } else {
-        ok_d("drm_render", format!("accessible: {}", ok.join(", ")))
+        env_ok("drm_render", format!("accessible: {}", ok.join(", ")))
     }
 }
 
@@ -222,180 +218,173 @@ fn check_level_zero_loader_with(
     if let Some(raw) = explicit_override.filter(|s| !s.is_empty()) {
         let p = PathBuf::from(raw);
         return if p.is_file() {
-            ok_d(
+            env_ok(
                 "level_zero",
                 format!("{} (via XEDEEK_ZE_LOADER_PATH)", p.display()),
             )
         } else {
-            fail_d(
+            diag(
                 "level_zero",
+                EnvCheckStatus::Fail,
                 format!("XEDEEK_ZE_LOADER_PATH missing at {}", p.display()),
-                L0_FIX,
+                Some(L0_FIX),
             )
         };
     }
-    if let Some(p) = ld_library_path
+    let found = ld_library_path
         .into_iter()
         .flat_map(std::env::split_paths)
-        .map(|d| d.join(DEFAULT_ZE_LOADER_SONAME))
-        .find(|p| p.is_file())
-    {
-        return ok_d(
+        .map(|d| (d.join(DEFAULT_ZE_LOADER_SONAME), " (via LD_LIBRARY_PATH)"))
+        .chain(
+            standard_dirs
+                .iter()
+                .map(|d| (d.join(DEFAULT_ZE_LOADER_SONAME), "")),
+        )
+        .find(|(p, _)| p.is_file());
+    match found {
+        Some((p, suffix)) => env_ok("level_zero", format!("{}{suffix}", p.display())),
+        None => diag(
             "level_zero",
-            format!("{} (via LD_LIBRARY_PATH)", p.display()),
-        );
+            EnvCheckStatus::Fail,
+            format!("{DEFAULT_ZE_LOADER_SONAME} not found in standard library paths"),
+            Some(L0_FIX),
+        ),
     }
-    if let Some(p) = standard_dirs
-        .iter()
-        .map(|d| d.join(DEFAULT_ZE_LOADER_SONAME))
-        .find(|p| p.is_file())
-    {
-        return ok_d("level_zero", p.display().to_string());
-    }
-    fail_d(
-        "level_zero",
-        format!("{DEFAULT_ZE_LOADER_SONAME} not found in standard library paths"),
-        L0_FIX,
-    )
 }
 
-fn check_optional_file<T, E: std::fmt::Display>(
+fn check_store_file<T>(
+    env_checks: &mut Vec<EnvDiagnostic>,
     name: &str,
     path: &Path,
-    load: impl FnOnce() -> std::result::Result<T, E>,
-    ok_detail: impl FnOnce(&T) -> String,
     missing_detail: String,
-    missing_fix: &str,
-    invalid_fix: &str,
-) -> (EnvDiagnostic, Option<T>) {
-    if !path.exists() {
-        return (warn_d(name, missing_detail, missing_fix), None);
-    }
-    match load() {
-        Ok(val) => (ok_d(name, ok_detail(&val)), Some(val)),
-        Err(e) => (
-            fail_d(
+    (missing_fix, invalid_fix): (&str, &str),
+    load: impl FnOnce() -> Result<Option<(T, String)>, xedeek_core::CoreError>,
+) -> Option<T> {
+    let (d, val) = match load() {
+        Ok(Some((v, detail))) => (
+            env_ok(name, format!("{} ({detail})", path.display())),
+            Some(v),
+        ),
+        Ok(None) => (
+            diag(
                 name,
-                format!("invalid {}: {e}", path.display()),
-                invalid_fix,
+                EnvCheckStatus::Warn,
+                missing_detail,
+                Some(missing_fix),
             ),
             None,
         ),
-    }
+        Err(e) => (
+            diag(
+                name,
+                EnvCheckStatus::Fail,
+                format!("invalid {}: {e}", path.display()),
+                Some(invalid_fix),
+            ),
+            None,
+        ),
+    };
+    env_checks.push(d);
+    val
 }
 
 fn check_config_files(
     xdg: &XdgPaths,
-) -> (
-    EnvDiagnostic,
-    EnvDiagnostic,
-    EnvDiagnostic,
-    Option<VramCalibrationRecord>,
-    EnvDiagnostic,
-    Option<HardwareProfile>,
-) {
-    let cfg_p = xdg.daemon_config_path();
-    let (cfg_d, _) = check_optional_file(
+    env_checks: &mut Vec<EnvDiagnostic>,
+) -> (Option<VramCalibrationRecord>, Option<HardwareProfile>) {
+    let (cfg_p, reg_p, cal_p, prof_p) = (
+        xdg.daemon_config_path(),
+        xdg.models_registry_path(),
+        xdg.calibration_path(),
+        xdg.hardware_profile_path(),
+    );
+    check_store_file(
+        env_checks,
         "daemon_config",
         &cfg_p,
-        || DaemonConfig::load(&cfg_p),
-        |c| {
-            format!(
-                "{} (bind {}, batch={}, moe_threads={})",
-                cfg_p.display(),
-                c.bind_addr(),
-                c.max_batch_size,
-                c.moe_cpu_threads
-            )
-        },
         format!("not found at {} (using defaults)", cfg_p.display()),
-        "run `xedeek daemon install` to initialize defaults",
-        "fix JSON syntax/schema in daemon.json",
+        (
+            "run `xedeek daemon install` to initialize defaults",
+            "fix JSON syntax/schema in daemon.json",
+        ),
+        || {
+            cfg_p
+                .exists()
+                .then(|| {
+                    let c = DaemonConfig::load(&cfg_p)?;
+                    Ok((
+                        (),
+                        format!(
+                            "bind {}, batch={}, moe_threads={}",
+                            c.bind_addr(),
+                            c.max_batch_size,
+                            c.moe_cpu_threads
+                        ),
+                    ))
+                })
+                .transpose()
+        },
     );
-
-    let reg_p = xdg.models_registry_path();
-    let (reg_d, _) = check_optional_file(
+    check_store_file(
+        env_checks,
         "models_registry",
         &reg_p,
-        || ModelRegistry::load(&reg_p),
-        |r| format!("{} ({} model(s))", reg_p.display(), r.len()),
         format!("not found at {}", reg_p.display()),
-        "run `xedeek daemon install` to initialize models.json",
-        "fix JSON syntax/schema in models.json",
+        (
+            "run `xedeek daemon install` to initialize models.json",
+            "fix JSON syntax/schema in models.json",
+        ),
+        || {
+            reg_p
+                .exists()
+                .then(|| {
+                    let r = ModelRegistry::load(&reg_p)?;
+                    Ok(((), format!("{} model(s)", r.len())))
+                })
+                .transpose()
+        },
     );
-
-    let cal_p = xdg.calibration_path();
-    let (cal_d, cal_v) = match CalibrationStore::load_or_empty(&cal_p) {
-        Ok(s) => match s.iter().find(|r| r.is_valid()).cloned() {
-            Some(r) => (
-                ok_d(
-                    "calibration",
-                    format!(
-                        "{} (safe_cap={} MiB, device={})",
-                        cal_p.display(),
-                        r.safe_cap_mb,
-                        r.device
-                    ),
-                ),
-                Some(r),
-            ),
-            None => (
-                warn_d(
-                    "calibration",
-                    format!("not calibrated ({})", cal_p.display()),
-                    "run `xedeek doctor --tune` while GPU is idle",
-                ),
-                None,
-            ),
-        },
-        Err(e) => (
-            fail_d(
-                "calibration",
-                format!("invalid {}: {e}", cal_p.display()),
-                "re-run `xedeek doctor --tune` to regenerate calibration.json",
-            ),
-            None,
+    let cal = check_store_file(
+        env_checks,
+        "calibration",
+        &cal_p,
+        format!("not calibrated ({})", cal_p.display()),
+        (
+            "run `xedeek doctor --tune` while GPU is idle",
+            "re-run `xedeek doctor --tune` to regenerate calibration.json",
         ),
-    };
-
-    let prof_p = xdg.hardware_profile_path();
-    let (prof_d, prof_v) = match HardwareProfileStore::load_or_empty(&prof_p) {
-        Ok(s) => match s
-            .iter()
-            .max_by(|a, b| a.updated_at_utc.cmp(&b.updated_at_utc))
-            .cloned()
-        {
-            Some(p) => (
-                ok_d(
-                    "hardware_profile",
-                    format!(
-                        "{} ({} profile(s), updated {})",
-                        prof_p.display(),
-                        s.len(),
-                        p.updated_at_utc
-                    ),
-                ),
-                Some(p),
-            ),
-            None => (
-                warn_d(
-                    "hardware_profile",
-                    format!("no cached profile at {}", prof_p.display()),
-                    "run `xedeek doctor --tune` while GPU is idle to auto-tune",
-                ),
-                None,
-            ),
+        || {
+            Ok(CalibrationStore::load_or_empty(&cal_p)?
+                .iter()
+                .find(|r| r.is_valid())
+                .cloned()
+                .map(|r| {
+                    let d = format!("safe_cap={} MiB, device={}", r.safe_cap_mb, r.device);
+                    (r, d)
+                }))
         },
-        Err(e) => (
-            fail_d(
-                "hardware_profile",
-                format!("invalid {}: {e}", prof_p.display()),
-                "re-run `xedeek doctor --tune` to regenerate profile",
-            ),
-            None,
+    );
+    let prof = check_store_file(
+        env_checks,
+        "hardware_profile",
+        &prof_p,
+        format!("no cached profile at {}", prof_p.display()),
+        (
+            "run `xedeek doctor --tune` while GPU is idle to auto-tune",
+            "re-run `xedeek doctor --tune` to regenerate profile",
         ),
-    };
-    (cfg_d, reg_d, cal_d, cal_v, prof_d, prof_v)
+        || {
+            let s = HardwareProfileStore::load_or_empty(&prof_p)?;
+            Ok(s.iter()
+                .max_by(|a, b| a.updated_at_utc.cmp(&b.updated_at_utc))
+                .cloned()
+                .map(|p| {
+                    let d = format!("{} profile(s), updated {}", s.len(), p.updated_at_utc);
+                    (p, d)
+                }))
+        },
+    );
+    (cal, prof)
 }
 
 fn check_daemon_status(socket_path: &Path, status: Option<&DaemonStatusResponse>) -> EnvDiagnostic {
@@ -407,7 +396,7 @@ fn check_daemon_status(socket_path: &Path, status: Option<&DaemonStatusResponse>
                 .as_deref()
                 .or(st.lifecycle.target_model.as_deref())
                 .unwrap_or("none");
-            ok_d(
+            env_ok(
                 "daemon_status",
                 format!(
                     "running (state={}, model={}, http://{}:{})",
@@ -415,10 +404,11 @@ fn check_daemon_status(socket_path: &Path, status: Option<&DaemonStatusResponse>
                 ),
             )
         }
-        None => warn_d(
+        None => diag(
             "daemon_status",
+            EnvCheckStatus::Warn,
             format!("daemon not reachable at {}", socket_path.display()),
-            "start with `xedeek daemon start` if background serving is desired",
+            Some("start with `xedeek daemon start` if background serving is desired"),
         ),
     }
 }
@@ -429,44 +419,32 @@ fn append_bandwidth_checks(
     zebin_pack_ok: bool,
     env_checks: &mut Vec<EnvDiagnostic>,
 ) -> (BaselineHealth, BaselineHealth) {
-    let ok_st = |ok| {
-        if ok {
-            EnvCheckStatus::Ok
-        } else {
-            EnvCheckStatus::Fail
-        }
-    };
     let d2d_ok = gpu.d2d_copy_gb_s >= MIN_HEALTHY_GPU_D2D_GB_S;
     let pcie_ok =
         gpu.pcie_h2d_gb_s >= MIN_HEALTHY_PCIE_GB_S && gpu.pcie_d2h_gb_s >= MIN_HEALTHY_PCIE_GB_S;
     let ram_ok = cpu.host_ram_peak_gb_s >= MIN_HEALTHY_HOST_RAM_GB_S;
-
-    env_checks.extend([
-        diag(
+    for (name, ok, detail, fix) in [
+        (
             "gpu_d2d_bw",
-            ok_st(d2d_ok),
+            d2d_ok,
             format!(
                 "{:.1} GB/s (min healthy {:.0} GB/s)",
                 gpu.d2d_copy_gb_s, MIN_HEALTHY_GPU_D2D_GB_S
             ),
-            (!d2d_ok).then_some(
-                "check GPU power/thermal state, Resizable BAR, and competing VRAM workloads",
-            ),
+            "check GPU power/thermal state, Resizable BAR, and competing VRAM workloads",
         ),
-        diag(
+        (
             "gpu_pcie_bw",
-            ok_st(pcie_ok),
+            pcie_ok,
             format!(
                 "H2D {:.1} GB/s, D2H {:.1} GB/s (min healthy {:.0} GB/s)",
                 gpu.pcie_h2d_gb_s, gpu.pcie_d2h_gb_s, MIN_HEALTHY_PCIE_GB_S
             ),
-            (!pcie_ok).then_some(
-                "check PCIe link speed/width (`lspci -vv`) and IOMMU/passthrough settings",
-            ),
+            "check PCIe link speed/width (`lspci -vv`) and IOMMU/passthrough settings",
         ),
-        diag(
+        (
             "cpu_host_ram_bw",
-            ok_st(ram_ok),
+            ram_ok,
             format!(
                 "peak {:.1} GB/s, optimal {:.1} GB/s @ {}T (min healthy {:.0} GB/s)",
                 cpu.host_ram_peak_gb_s,
@@ -474,22 +452,24 @@ fn append_bandwidth_checks(
                 cpu.optimal_moe_cpu_threads,
                 MIN_HEALTHY_HOST_RAM_GB_S
             ),
-            (!ram_ok)
-                .then_some("check dual-channel RAM population, XMP/EXPO profile, and LXC cpuset"),
+            "check dual-channel RAM population, XMP/EXPO profile, and LXC cpuset",
         ),
-    ]);
-
-    let gpu_base = if d2d_ok && pcie_ok && zebin_pack_ok {
-        BaselineHealth::Healthy
-    } else {
-        BaselineHealth::Degraded
+    ] {
+        let st = if ok {
+            EnvCheckStatus::Ok
+        } else {
+            EnvCheckStatus::Fail
+        };
+        env_checks.push(diag(name, st, detail, (!ok).then_some(fix)));
+    }
+    let bh = |ok| {
+        if ok {
+            BaselineHealth::Healthy
+        } else {
+            BaselineHealth::Degraded
+        }
     };
-    let cpu_base = if ram_ok {
-        BaselineHealth::Healthy
-    } else {
-        BaselineHealth::Degraded
-    };
-    (gpu_base, cpu_base)
+    (bh(d2d_ok && pcie_ok && zebin_pack_ok), bh(ram_ok))
 }
 
 fn evaluate_hardware_op_health(
@@ -498,49 +478,51 @@ fn evaluate_hardware_op_health(
     gpu_base: BaselineHealth,
     cpu_base: BaselineHealth,
 ) -> Vec<OpDiagnostic> {
-    let mut op_health = Vec::with_capacity(gpu.ops.len() + cpu.op_results.len());
-    for op in &gpu.ops {
-        op_health.push(eval_op_with_correctness(
-            &OpHealthInput {
-                name: &op.name,
-                device: "gpu",
-                regime: op.regime,
-                bytes: op.bytes_per_launch,
-                flops: 0,
-                measured_us: op.median_us,
-                empty_launch_us: gpu.empty_launch_us,
-                measured_bw_gb_s: gpu.d2d_copy_gb_s,
-                peak_tflops: 0.0,
-                baseline_health: gpu_base,
-            },
-            op.correctness.as_ref(),
-        ));
-    }
-
     let cpu_bw = if cpu.host_ram_optimal_gb_s > 0.0 {
         cpu.host_ram_optimal_gb_s
     } else {
         cpu.host_ram_peak_gb_s
     };
-    for s in &cpu.op_results {
+    let gpu_base_in = OpHealthInput {
+        name: "",
+        device: "gpu",
+        regime: OpRegime::MemoryBandwidth,
+        bytes: 0,
+        flops: 0,
+        measured_us: 0.0,
+        empty_launch_us: gpu.empty_launch_us,
+        measured_bw_gb_s: gpu.d2d_copy_gb_s,
+        peak_tflops: 0.0,
+        baseline_health: gpu_base,
+    };
+    let cpu_base_in = OpHealthInput {
+        device: "cpu",
+        empty_launch_us: cpu.empty_launch_us,
+        measured_bw_gb_s: cpu_bw,
+        baseline_health: cpu_base,
+        ..gpu_base_in
+    };
+    let gpu_iter = gpu.ops.iter().map(|o| {
+        let inp = OpHealthInput {
+            name: &o.name,
+            regime: o.regime,
+            bytes: o.bytes_per_launch,
+            measured_us: o.median_us,
+            ..gpu_base_in
+        };
+        eval_op_with_correctness(&inp, o.correctness.as_ref())
+    });
+    let cpu_iter = cpu.op_results.iter().map(|s| {
         let name = format!("{} [{}]", s.op, s.isa.name());
-        op_health.push(eval_op_with_correctness(
-            &OpHealthInput {
-                name: &name,
-                device: "cpu",
-                regime: OpRegime::MemoryBandwidth,
-                bytes: s.bytes_per_op,
-                flops: 0,
-                measured_us: s.median_us,
-                empty_launch_us: cpu.empty_launch_us,
-                measured_bw_gb_s: cpu_bw,
-                peak_tflops: 0.0,
-                baseline_health: cpu_base,
-            },
-            s.correctness.as_ref(),
-        ));
-    }
-    op_health
+        let inp = OpHealthInput {
+            name: &name,
+            bytes: s.bytes_per_op,
+            measured_us: s.median_us,
+            ..cpu_base_in
+        };
+        eval_op_with_correctness(&inp, s.correctness.as_ref())
+    });
+    gpu_iter.chain(cpu_iter).collect()
 }
 
 #[must_use]
@@ -647,15 +629,14 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
                 };
                 let _ = writeln!(
                     out,
-                    "  {:<5} {:<44} {:<10} {:>8.2} {:>8.2} {:>8.1} {:>5.1}%  {}",
+                    "  {:<5} {:<44} {:<10} {:>8.2} {:>8.2} {:>8.1} {:>5.1}%  {st}",
                     op.device,
                     op.name,
                     reg,
                     op.measured_us,
                     op.sol_us,
                     op.achieved_gb_s,
-                    op.efficiency_pct,
-                    st
+                    op.efficiency_pct
                 );
                 if op.status == OpHealthStatus::Fault {
                     if let Some(ref note) = op.note {
@@ -688,21 +669,6 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
         s.env_ok, s.env_warn, s.env_fail, s.op_ok, s.op_optimize, s.op_fault
     );
     out
-}
-
-struct DaemonProbeSnapshot {
-    running: bool,
-    state: Option<String>,
-    active_model: Option<String>,
-}
-
-struct TuneBaseChecks {
-    zebin_check: EnvDiagnostic,
-    zebin_ok: bool,
-    drm_check: EnvDiagnostic,
-    cfg_check: EnvDiagnostic,
-    models_check: EnvDiagnostic,
-    daemon_check: EnvDiagnostic,
 }
 
 fn run_hardware_tune_probes(
@@ -756,51 +722,42 @@ fn run_hardware_tune_probes(
     Ok((cpu, gpu, driver, rec))
 }
 
-async fn run_doctor_tune(
+async fn tune_and_persist_profile(
     xdg: &XdgPaths,
-    base: TuneBaseChecks,
-    daemon: DaemonProbeSnapshot,
-) -> Result<DoctorReport> {
+    zebin_ok: bool,
+    mut env_checks: Vec<EnvDiagnostic>,
+) -> Result<(HardwareProfile, VramCalibrationRecord)> {
     let (profile_path, cal_path) = (xdg.hardware_profile_path(), xdg.calibration_path());
     let cal_path_bg = cal_path.clone();
     let (cpu_report, gpu_report, gpu_driver, cal_record) =
         tokio::task::spawn_blocking(move || run_hardware_tune_probes(&cal_path_bg))
             .await
             .context("hardware doctor probe task panicked")??;
-
     let ts = timestamp_iso8601_utc();
-    let base_checks = vec![
-        base.zebin_check,
-        ok_d(
-            "level_zero",
-            format!("libze_loader.so.1 ready ({})", gpu_report.device_name),
+    env_checks[1] = env_ok(
+        "level_zero",
+        format!("libze_loader.so.1 ready ({})", gpu_report.device_name),
+    );
+    env_checks[5] = env_ok(
+        "calibration",
+        format!(
+            "{} (safe_cap={} MiB, peak_no_evict={} MiB, device={})",
+            cal_path.display(),
+            cal_record.safe_cap_mb,
+            cal_record.peak_no_evict_mb,
+            cal_record.device
         ),
-        base.drm_check,
-        base.cfg_check,
-        base.models_check,
-        ok_d(
-            "calibration",
-            format!(
-                "{} (safe_cap={} MiB, peak_no_evict={} MiB, device={})",
-                cal_path.display(),
-                cal_record.safe_cap_mb,
-                cal_record.peak_no_evict_mb,
-                cal_record.device
-            ),
-        ),
-        ok_d(
-            "hardware_profile",
-            format!("saved to {} ({ts})", profile_path.display()),
-        ),
-        base.daemon_check,
-    ];
-
+    );
+    env_checks[6] = env_ok(
+        "hardware_profile",
+        format!("saved to {} ({ts})", profile_path.display()),
+    );
     let profile = build_hardware_profile(
         &cpu_report,
         &gpu_report,
         gpu_driver,
-        base.zebin_ok,
-        base_checks,
+        zebin_ok,
+        env_checks,
         ts,
     );
     let mut store = HardwareProfileStore::load_or_empty(&profile_path).with_context(|| {
@@ -818,19 +775,7 @@ async fn run_doctor_tune(
             profile_path.display()
         )
     })?;
-
-    let summary = DoctorSummary::from_diagnostics(&profile.env_checks, &profile.op_health);
-    Ok(DoctorReport {
-        mode: "tune".into(),
-        hardware_profile_path: profile_path.display().to_string(),
-        daemon_running: daemon.running,
-        daemon_state: daemon.state,
-        daemon_active_model: daemon.active_model,
-        env_checks: profile.env_checks.clone(),
-        profile: Some(profile),
-        calibration: Some(cal_record),
-        summary,
-    })
+    Ok((profile, cal_record))
 }
 
 pub async fn run_doctor(args: &DoctorArgs, xdg: &XdgPaths) -> Result<DoctorReport> {
@@ -842,23 +787,21 @@ pub async fn run_doctor(args: &DoctorArgs, xdg: &XdgPaths) -> Result<DoctorRepor
         .status()
         .await
         .ok();
-    let daemon = DaemonProbeSnapshot {
-        running: daemon_status.is_some(),
-        state: daemon_status
-            .as_ref()
-            .map(|s| s.lifecycle.state.as_str().to_owned()),
-        active_model: daemon_status.as_ref().and_then(|s| {
-            s.lifecycle
-                .active_model
-                .clone()
-                .or_else(|| s.lifecycle.target_model.clone())
-        }),
-    };
+    let daemon_running = daemon_status.is_some();
+    let daemon_state = daemon_status
+        .as_ref()
+        .map(|s| s.lifecycle.state.as_str().to_owned());
+    let daemon_active_model = daemon_status.as_ref().and_then(|s| {
+        s.lifecycle
+            .active_model
+            .clone()
+            .or_else(|| s.lifecycle.target_model.clone())
+    });
 
     if args.tune && !args.force {
         if let Some(ref st) = daemon_status {
             if st.lifecycle.state != DaemonStateKind::Unloaded {
-                let active = daemon.active_model.as_deref().unwrap_or("<unknown>");
+                let active = daemon_active_model.as_deref().unwrap_or("<unknown>");
                 bail!("cannot run `xedeek doctor --tune` while daemon has model '{active}' in state `{}` on GPU; run `xedeek unload` first, or pass --force", st.lifecycle.state);
             }
         }
@@ -871,54 +814,35 @@ pub async fn run_doctor(args: &DoctorArgs, xdg: &XdgPaths) -> Result<DoctorRepor
         std::env::var_os("LD_LIBRARY_PATH").as_deref(),
         &std_dirs,
     );
-    let drm_check = check_drm_render_nodes_in(Path::new("/dev/dri"));
-    let (cfg_check, models_check, cal_check, cached_cal, prof_check, cached_profile) =
-        check_config_files(xdg);
-    let daemon_check = check_daemon_status(&socket_path, daemon_status.as_ref());
-
-    if !args.tune {
-        let env_checks = vec![
-            zebin_check,
-            l0_check,
-            drm_check,
-            cfg_check,
-            models_check,
-            cal_check,
-            prof_check,
-            daemon_check,
-        ];
-        let summary = DoctorSummary::from_diagnostics(
-            &env_checks,
-            cached_profile
-                .as_ref()
-                .map_or(&[][..], |p| p.op_health.as_slice()),
-        );
-        return Ok(DoctorReport {
-            mode: "check".into(),
-            hardware_profile_path: xdg.hardware_profile_path().display().to_string(),
-            daemon_running: daemon.running,
-            daemon_state: daemon.state,
-            daemon_active_model: daemon.active_model,
-            env_checks,
-            profile: cached_profile,
-            calibration: cached_cal,
-            summary,
-        });
-    }
-
-    run_doctor_tune(
-        xdg,
-        TuneBaseChecks {
-            zebin_check,
-            zebin_ok,
-            drm_check,
-            cfg_check,
-            models_check,
-            daemon_check,
-        },
-        daemon,
-    )
-    .await
+    let mut base_checks = vec![
+        zebin_check,
+        l0_check,
+        check_drm_render_nodes_in(Path::new("/dev/dri")),
+    ];
+    let (cached_cal, cached_profile) = check_config_files(xdg, &mut base_checks);
+    base_checks.push(check_daemon_status(&socket_path, daemon_status.as_ref()));
+    let (mode, env_checks, profile, calibration) = if args.tune {
+        let (profile, cal) = tune_and_persist_profile(xdg, zebin_ok, base_checks).await?;
+        let env_checks = profile.env_checks.clone();
+        ("tune", env_checks, Some(profile), Some(cal))
+    } else {
+        ("check", base_checks, cached_profile, cached_cal)
+    };
+    let summary = DoctorSummary::from_diagnostics(
+        &env_checks,
+        profile.as_ref().map_or(&[][..], |p| p.op_health.as_slice()),
+    );
+    Ok(DoctorReport {
+        mode: mode.into(),
+        hardware_profile_path: xdg.hardware_profile_path().display().to_string(),
+        daemon_running,
+        daemon_state,
+        daemon_active_model,
+        env_checks,
+        profile,
+        calibration,
+        summary,
+    })
 }
 
 #[cfg(test)]
@@ -935,9 +859,9 @@ mod tests {
     #[test]
     fn doctor_summary_tallies_env_and_op_statuses() {
         let envs = [
-            ok_d("a", "ok"),
-            warn_d("b", "warn", ""),
-            fail_d("c", "fail", ""),
+            diag("a", EnvCheckStatus::Ok, "ok", None),
+            diag("b", EnvCheckStatus::Warn, "warn", Some("")),
+            diag("c", EnvCheckStatus::Fail, "fail", Some("")),
         ];
         let mk = |name, us, bw, base| {
             evaluate_op_health(&OpHealthInput {
