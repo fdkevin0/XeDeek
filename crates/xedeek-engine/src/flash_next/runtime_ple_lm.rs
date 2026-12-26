@@ -4,15 +4,15 @@ use xedeek_core::{ModelConfig, WeightQuant};
 use xedeek_l0::{ComputeSink, DeviceArena, Event, KernelCatalog, MiscKernels};
 
 pub(crate) use crate::causal_target::argmax_tie_smallest;
-use crate::flash_next::model_config_types::{
-    LinearWeight, OP_TAG_LM_HEAD_ARGMAX, OP_TAG_PLE_EMBED,
-};
+use crate::flash_next::model_config_types::LinearWeight;
 use crate::flash_next::model_types::{
     BatchDecodeScratch, DevSlice, LoadedModel, WorkspaceSlices, MAX_FLASH_NEXT_BATCH_SIZE,
 };
 use crate::flash_next::prep::ple_table::PleNgramWindow;
 use crate::flash_next::runtime_ops::run_final_hc_norm;
 use crate::moe::GPU_VERIFY_TOPK;
+use crate::telemetry::op_profiler::{OP_TAG_LM_HEAD_ARGMAX, OP_TAG_PLE_EMBED};
+use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
 
 const NO_WAIT: &[&Event] = &[];
@@ -418,7 +418,7 @@ pub(crate) fn readout_batch_lm(
         }
     }
     if record_metrics {
-        model.step_tracker.record_lm_head(t_lm.elapsed());
+        model.step_tracker.record(StepEvent::LmHead(t_lm.elapsed()));
     }
     Ok(())
 }

@@ -15,6 +15,7 @@ use crate::prefix_cache::{CacheLookupOutcome, PrefixCacheManager};
 use crate::spec_driver::{
     initial_recent, ms_since, new_sampler_from_params, sample_or_argmax, SpecContinuation,
 };
+use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
 
 /// Output telemetry returned by [`run_speculative_with_cache`].
@@ -356,16 +357,16 @@ where
     )?;
     stats.prefill_ms = prefill_ms;
     let restored_len = prep.outcome.cached_tokens;
-    model.step_tracker.account_prefill_untracked(
+    model.step_tracker.record(StepEvent::PrefillUntracked(
         &model.step_bytes,
         restored_len,
         req.prompt_ids.len().saturating_sub(restored_len),
-    );
+    ));
 
     let mut generated = Vec::with_capacity(req.max_new_tokens);
     generated.push(cur_tok);
     let batch_ok = on_batch(&[cur_tok]);
-    model.step_tracker.mark_first_token();
+    model.step_tracker.record(StepEvent::FirstToken);
     if !batch_ok || req.stops.contains(cur_tok) {
         return Ok(finish_early_stop_spec(
             model,

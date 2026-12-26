@@ -1,60 +1,19 @@
 //! Shared device execution primitives used by `M=1` decode, batched decode, and chunked prefill.
 
 use xedeek_core::ModelConfig;
-use xedeek_l0::{
-    ComputeSink, DeviceArena, ImmediateList, KernelCatalog, MiscKernels, PinnedHostBuffer,
-};
+use xedeek_l0::{ComputeSink, DeviceArena, KernelCatalog, MiscKernels};
 
-use crate::flash_next::model_config_types::{DhcFusedLaunchArgs, OP_TAG_DHC};
+use crate::flash_next::model_config_types::DhcFusedLaunchArgs;
 use crate::flash_next::model_types::{
-    DevSlice, DynamicHcDeviceWeights, LoadedModel, QsaHostSparseKv, WorkspaceSlices,
+    DevSlice, DynamicHcDeviceWeights, LoadedModel, WorkspaceSlices,
 };
-use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
-use crate::flash_next::prep::qsa_cold_pool::QsaColdBlockPool;
-use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
-use crate::kv::paged::QsaLayerKvBuffers;
+use crate::kv::tiered::host_sparse::{
+    migrate_vram_kv_to_host, plan_kv_backing_action, sync_pool_page_table, KvBackingAction,
+};
+use crate::multimodal::ActiveMultimodalState;
+use crate::telemetry::op_profiler::OP_TAG_DHC;
+use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
-
-/// Decision produced by [`plan_kv_backing_action`] for a target token range `[pos_start..pos_start + m)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KvBackingAction {
-    /// Ensure VRAM KV pages exist through `end_pos`.
-    EnsureVram {
-        /// End logical token position (`pos_start + m`).
-        end_pos: usize,
-    },
-    /// Migrate `[0..copy_tokens)` from VRAM KV to pinned host KV, then serve from host.
-    MigrateVramToHost {
-        /// Number of existing tokens to copy from VRAM to pinned host KV.
-        copy_tokens: usize,
-    },
-    /// Host pinned KV is already active (`migrated == true`).
-    UseHost,
-}
-
-/// Computes whether `[pos_start..pos_start + m)` fits in VRAM, requires VRAM->Host migration, or uses Host KV.
-pub fn plan_kv_backing_action(
-    max_ctx: usize,
-    vram_cap_tokens: usize,
-    has_host_sparse: bool,
-    migrated: bool,
-    allocated_vram_tokens: usize,
-    pos_start: usize,
-    m: usize,
-) -> Result<KvBackingAction, EngineError> {
-    let end_pos = pos_start
-        .checked_add(m)
-        .filter(|&e| e <= max_ctx)
-        .ok_or(EngineError::InvalidKvPlan("KV page capacity exhausted"))?;
-    if !has_host_sparse || (!migrated && end_pos <= vram_cap_tokens) {
-        Ok(KvBackingAction::EnsureVram { end_pos })
-    } else if migrated {
-        Ok(KvBackingAction::UseHost)
-    } else {
-        let copy_tokens = pos_start.max(allocated_vram_tokens).min(vram_cap_tokens);
-        Ok(KvBackingAction::MigrateVramToHost { copy_tokens })
-    }
-}
 
 /// Uploads any newly allocated physical page IDs for `slot` into its device page table.
 pub(crate) fn sync_kv_page_table_slot(
@@ -72,16 +31,7 @@ pub(crate) fn sync_kv_page_table_slot(
         ))?;
     let list = model.runtime.compute()?;
     let dst = &mut model.slots[slot].d_kv_page_table;
-    pool.pool.sync_unsynced(slot, |synced, entries| {
-        let (off, bytes): (usize, &[u8]) = (synced * 4, bytemuck::cast_slice(entries));
-        let end = off
-            .checked_add(bytes.len())
-            .filter(|&e| e <= stage.len())
-            .ok_or(EngineError::InvalidKvPlan("KV page table staging overflow"))?;
-        stage.as_bytes_mut()[off..end].copy_from_slice(bytes);
-        list.copy_h2d_at(dst, off, stage, off, bytes.len(), None, &[])?;
-        Ok(())
-    })
+    sync_pool_page_table(&mut pool.pool, slot, stage, dst, list)
 }
 
 fn ensure_vram_kv_tokens(
@@ -121,7 +71,33 @@ pub(crate) fn ensure_kv_backing_for_range_slot(
     match act {
         KvBackingAction::EnsureVram { end_pos } => ensure_vram_kv_tokens(model, slot, end_pos),
         KvBackingAction::MigrateVramToHost { copy_tokens } => {
-            migrate_vram_kv_to_host_slot(model, slot, copy_tokens, pos_start + m)
+            let (n_tok, needed) = (copy_tokens.min(model.qsa_vram_cap_tokens), pos_start + m);
+            model.runtime.synchronize_active()?;
+            model.ensure_slot_host_kv_capacity(slot, needed.max(n_tok))?;
+            if n_tok > 0 {
+                ensure_vram_kv_tokens(model, slot, n_tok)?;
+            }
+            let strides = crate::kv::paged::kv_page_byte_strides(
+                model.kv_quant,
+                model.config.num_key_value_heads as usize,
+                model.config.head_dim as usize,
+            );
+            let pt = model
+                .kv_pool
+                .as_ref()
+                .map_or_else(|| model.kv_alloc.page_table(), |p| p.pool.page_table(slot));
+            let hsk = model.slots[slot]
+                .host_sparse_kv
+                .as_mut()
+                .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
+            migrate_vram_kv_to_host(
+                hsk,
+                &model.kv_layers,
+                (pt, model.kv_pool.is_none()),
+                strides,
+                &mut model.runtime,
+                (n_tok, needed),
+            )
         }
         KvBackingAction::UseHost => {
             let needed = pos_start + m;
@@ -150,172 +126,10 @@ pub(crate) fn ensure_kv_backing_for_range_slot(
     }
 }
 
-/// Copies 4 KV planes (`k_pages`, `v_pages`, `k_scales`, `v_scales`) D2H into `hsk` for QSA layer `qi`.
-pub(crate) fn copy_kv_quad_d2h(
-    list: &mut ImmediateList,
-    hsk: &mut QsaHostSparseKv,
-    kv: &QsaLayerKvBuffers,
-    qi: usize,
-    [dk, sk, kb]: [usize; 3],
-    [ds, ss, sb]: [usize; 3],
-) -> Result<(), EngineError> {
-    let pairs = [
-        (&mut hsk.host_k_pages[qi], &kv.k_pages, dk, sk, kb),
-        (&mut hsk.host_v_pages[qi], &kv.v_pages, dk, sk, kb),
-        (&mut hsk.host_k_scales[qi], &kv.k_scales, ds, ss, sb),
-        (&mut hsk.host_v_scales[qi], &kv.v_scales, ds, ss, sb),
-    ];
-    for (dst, src, doff, soff, n) in pairs {
-        list.copy_d2h_at(dst, doff, src, soff, n, None, &[])?;
-    }
-    Ok(())
-}
-
-fn copy_vram_kv_layers_to_host(
-    model: &mut LoadedModel,
-    slot: usize,
-    n_tok: usize,
-) -> Result<bool, EngineError> {
-    ensure_vram_kv_tokens(model, slot, n_tok)?;
-    let n_pages = n_tok.div_ceil(KV_PAGE_TOKENS);
-    let (pk_b, ps_b) = crate::kv::paged::kv_page_byte_strides(
-        model.kv_quant,
-        model.config.num_key_value_heads as usize,
-        model.config.head_dim as usize,
-    );
-    let pt = model.kv_page_table_host_slot(slot).to_vec();
-    let is_id = model.kv_pool.is_none()
-        && pt.len() >= n_pages
-        && pt[..n_pages]
-            .iter()
-            .enumerate()
-            .all(|(l, &p)| p == l as i32);
-
-    let kv_layers = &model.kv_layers;
-    let hsk = model.slots[slot]
-        .host_sparse_kv
-        .as_mut()
-        .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
-    let is_nvme = hsk.is_nvme_streaming();
-    let win = if is_nvme {
-        hsk.cold_pool
-            .as_ref()
-            .map_or(n_pages, QsaColdBlockPool::window_pages)
-    } else {
-        n_pages
-    };
-    let list = model.runtime.compute()?;
-
-    for (qi, kv) in kv_layers.iter().enumerate() {
-        for p_off in (0..n_pages).step_by(win) {
-            let chunk = (n_pages - p_off).min(win);
-            if is_id {
-                copy_kv_quad_d2h(
-                    list,
-                    hsk,
-                    kv,
-                    qi,
-                    [0, p_off * pk_b, chunk * pk_b],
-                    [0, p_off * ps_b, chunk * ps_b],
-                )?;
-            } else {
-                for (c, &phys) in pt[p_off..p_off + chunk].iter().enumerate() {
-                    let p = usize::try_from(phys)
-                        .map_err(|_| EngineError::InvalidKvPlan("negative physical KV page id"))?;
-                    copy_kv_quad_d2h(
-                        list,
-                        hsk,
-                        kv,
-                        qi,
-                        [c * pk_b, p * pk_b, pk_b],
-                        [c * ps_b, p * ps_b, ps_b],
-                    )?;
-                }
-            }
-            if is_nvme {
-                list.synchronize()?;
-                if let Some(ref mut pool) = hsk.cold_pool {
-                    let (kb, sb) = (chunk * pk_b, chunk * ps_b);
-                    pool.spill_layer_contiguous_pages(
-                        qi,
-                        p_off,
-                        chunk,
-                        &hsk.host_k_pages[qi].as_bytes()[..kb],
-                        &hsk.host_v_pages[qi].as_bytes()[..kb],
-                        &hsk.host_k_scales[qi].as_bytes()[..sb],
-                        &hsk.host_v_scales[qi].as_bytes()[..sb],
-                    )?;
-                }
-            }
-        }
-    }
-    if !is_nvme {
-        list.synchronize()?;
-    }
-    Ok(is_id)
-}
-
-/// Copies populated VRAM KV pages `[0..existing_tokens)` of `slot` to pinned host KV and marks migrated.
-pub(crate) fn migrate_vram_kv_to_host_slot(
-    model: &mut LoadedModel,
-    slot: usize,
-    existing_tokens: usize,
-    needed_tokens: usize,
-) -> Result<(), EngineError> {
-    if model.slots[slot]
-        .host_sparse_kv
-        .as_ref()
-        .is_none_or(|h| h.migrated)
-    {
-        return Ok(());
-    }
-    let n_tok = existing_tokens.min(model.qsa_vram_cap_tokens);
-    model.runtime.synchronize_active()?;
-    model.ensure_slot_host_kv_capacity(slot, needed_tokens.max(n_tok))?;
-
-    let is_id = n_tok > 0 && copy_vram_kv_layers_to_host(model, slot, n_tok)?;
-
-    if let Some(hsk) = model.slots[slot].host_sparse_kv.as_mut() {
-        if hsk.is_nvme_streaming() && needed_tokens > n_tok {
-            hsk.prepare_cold_write_range(n_tok, needed_tokens - n_tok)?;
-        }
-        for sc in &mut hsk.slot_caches {
-            if is_id {
-                sc.seed_identity_prefix(n_tok);
-            } else {
-                sc.reset();
-            }
-        }
-        hsk.migrated = true;
-    }
-    Ok(())
-}
-
-/// Returns the GPU-visible virtual address of a USM pinned host buffer.
-#[inline]
-pub(crate) fn pinned_addr(buf: &PinnedHostBuffer) -> u64 {
-    (buf.as_bytes().as_ptr() as usize) as u64
-}
-
-pub(crate) fn reset_host_sparse_kv(hsk: &mut QsaHostSparseKv, max_ctx: usize, migrated: bool) {
-    hsk.migrated = migrated;
-    if let Some(ref mut pool) = hsk.cold_pool {
-        pool.reset();
-    }
-    let cap = hsk
-        .slot_caches
-        .first()
-        .map_or(0, HostSparseKvSlotCache::slot_cap);
-    for sc in &mut hsk.slot_caches {
-        sc.ensure_initialized(max_ctx, hsk.slot_cache_begin, cap);
-        sc.reset();
-    }
-}
-
 fn reset_slot_host_state(slot: &mut crate::flash_next::model_types::SlotState, max_ctx: usize) {
     slot.tok_hist = [0, 0];
     if let Some(hsk) = slot.host_sparse_kv.as_mut() {
-        reset_host_sparse_kv(hsk, max_ctx, false);
+        hsk.reset(max_ctx, false);
     }
 }
 
@@ -375,7 +189,7 @@ pub fn reset_states(model: &mut LoadedModel) -> Result<(), EngineError> {
 pub(crate) fn fill_replicated_embeddings(
     raw: &[u8],
     cfg: &ModelConfig,
-    mm: Option<&crate::flash_next::multimodal::ActiveMultimodalState>,
+    mm: Option<&ActiveMultimodalState>,
     toks: &[i32],
     pos_start: usize,
     dst: &mut [u8],
@@ -416,7 +230,9 @@ pub fn stage_token_embeddings(
         )));
     }
     let emb_b = (model.config.hidden_size as usize) * 2;
-    model.step_tracker.record_embed_read((m * emb_b) as u64);
+    model
+        .step_tracker
+        .record(StepEvent::EmbedRead((m * emb_b) as u64));
     fill_replicated_embeddings(
         &model.embed_tokens_f16,
         &model.config,
@@ -555,50 +371,4 @@ pub(crate) fn run_final_hc_norm(
         m,
         false,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::KvBackingAction::{EnsureVram, MigrateVramToHost, UseHost};
-    use super::*;
-
-    #[test]
-    fn kv_backing_action_covers_vram_straddle_migration_and_max_ctx_bounds() {
-        let (vc, mc) = (16_384, 262_144);
-        let p = plan_kv_backing_action;
-        let tgt = QsaHostSparseKv::target_host_backing_tokens;
-        let ev = |end_pos| EnsureVram { end_pos };
-        let mv = |copy_tokens| MigrateVramToHost { copy_tokens };
-        let oom = "KV page capacity exhausted";
-        assert_eq!(p(4096, 4096, false, false, 0, 4090, 6).unwrap(), ev(4096));
-        assert!(p(4096, 4096, false, false, 4090, 4090, 7)
-            .unwrap_err()
-            .to_string()
-            .contains(oom));
-        assert_eq!(
-            p(mc, vc, true, false, 16_380, 16_380, 4).unwrap(),
-            ev(16_384)
-        );
-        assert_eq!(
-            p(mc, vc, true, false, 16_380, 16_380, 8).unwrap(),
-            mv(16_380)
-        );
-        assert_eq!(
-            p(mc, vc, true, false, 16_384, 16_384, 1).unwrap(),
-            mv(16_384)
-        );
-        assert_eq!(p(mc, vc, true, false, 0, 16_384, 512).unwrap(), mv(16_384));
-        assert_eq!(p(mc, vc, true, true, 16_384, 16_382, 6).unwrap(), UseHost);
-        assert_eq!(p(mc, vc, true, true, 16_384, 20_000, 1).unwrap(), UseHost);
-        assert!(p(mc, vc, true, true, 16_384, 262_140, 5)
-            .unwrap_err()
-            .to_string()
-            .contains(oom));
-        assert!(p(mc, vc, true, false, 16_384, usize::MAX, 1).is_err());
-        assert_eq!(tgt(20_480, mc), 65_536);
-        assert_eq!(tgt(65_536, mc), 65_536);
-        assert_eq!(tgt(65_537, mc), 131_072);
-        assert_eq!(tgt(200_000, mc), mc);
-        assert_eq!(tgt(20_000, 32_768), 32_768);
-    }
 }

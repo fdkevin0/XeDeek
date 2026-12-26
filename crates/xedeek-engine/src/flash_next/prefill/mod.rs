@@ -8,10 +8,11 @@ use xedeek_l0::{DeviceArena, Event, ImmediateList, PinnedHostBuffer};
 
 use crate::causal_target::MAX_VERIFY_M;
 use crate::flash_next::decode::moe::{run_flash_moe_step, FlashMoeRoutes};
-use crate::flash_next::decode::sparse_qsa_nvme::{host_kv_bufs, hsk_ref};
 use crate::flash_next::decode::{
-    dispatch_flash_layer_pre_moe, forward_single_token_slot, run_live_flash_layers, run_target_qsa,
-    FlashExecMode, LiveFlashBackend, LiveModeHook, SingleTokenDecodeOpts,
+    dispatch_flash_layer_pre_moe, forward_single_token_slot, qsa_row_addrs, qsa_row_strides,
+    run_host_sparse_qsa_rows, run_live_flash_layers, run_sparse_qsa_row_slot, run_target_qsa,
+    sparse_budget_for, stage_host_sparse_kv_layer_slot, FlashExecMode, LiveFlashBackend,
+    LiveModeHook, SingleTokenDecodeOpts,
 };
 use crate::flash_next::kernels::{
     dispatch_gqa_256, dispatch_qknorm_prope_kvwrite, dispatch_qsa_indexer,
@@ -22,10 +23,6 @@ use crate::flash_next::model_types::{DevSlice, LoadedModel, QsaLayerDeviceWeight
 use crate::flash_next::prefill::moe::run_moe_prefill;
 use crate::flash_next::runtime_ops::{ensure_kv_backing_for_range_slot, stage_token_embeddings};
 use crate::flash_next::runtime_ple_lm::{run_last_token_lm_head, PleTarget};
-use crate::flash_next::sparse_qsa::{
-    run_host_sparse_qsa_rows, run_sparse_qsa_row_slot, sparse_budget_for,
-    stage_host_sparse_kv_layer_slot,
-};
 use crate::kv::MAX_FUSED_VERIFY_M;
 use crate::moe::PREFILL_CHUNK_M;
 use crate::EngineError;
@@ -396,7 +393,11 @@ fn run_prefill_qsa_host_sparse(
     )?;
     if m > MAX_VERIFY_M {
         let (rope, budget) = (model.rope_addrs(), sparse_budget_for(model) as i32);
-        let host_kv = host_kv_bufs(hsk_ref(&model.slots[slot])?, Some(qsa.qsa_idx), false)?;
+        let host_kv = model.slots[slot]
+            .host_sparse_kv
+            .as_ref()
+            .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?
+            .kv_bufs(Some(qsa.qsa_idx), false)?;
         let list = model.runtime.compute()?;
         dispatch_qknorm_prope_kvwrite(
             &model.catalog,
@@ -443,20 +444,9 @@ fn run_prefill_qsa_host_sparse(
     } else if slot == 0 && model.kv_pool.is_none() {
         run_host_sparse_qsa_rows(model, qsa, ws.qsa_idx_qk_f16.addr(), pos_start, m, 0)?;
     } else {
-        let cfg = &model.config;
-        let (qkv_u, q_u, ix_u) = (
-            cfg.qkv_dim() as usize * 2,
-            cfg.q_dim() as usize * 2,
-            ((cfg.qsa_indexer_heads + 1) * cfg.qsa_indexer_head_dim) as usize * 2,
-        );
+        let st = qsa_row_strides(&model.config);
         for ti in 0..m {
-            let addrs = (
-                ws.qkv.offset_bytes(ti * qkv_u).addr(),
-                ws.q_rot.offset_bytes(ti * q_u).addr(),
-                has_g.then_some(ws.attn_gate.offset_bytes(ti * q_u).addr()),
-                ws.attn_out.offset_bytes(ti * q_u).addr(),
-                ws.qsa_idx_qk_f16.offset_bytes(ti * ix_u).addr(),
-            );
+            let addrs = qsa_row_addrs(st, &ws, has_g, None, ti);
             run_sparse_qsa_row_slot(model, slot, qsa, addrs, k_idx, pos_start + ti, true)?;
         }
     }

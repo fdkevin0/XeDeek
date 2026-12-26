@@ -10,16 +10,18 @@ use crate::causal_target::{upload_buf, upload_bytes_arena, with_upload_ring, MAX
 use crate::flash_next::model_config_types::{FlashNextLoadOptions, MAX_FLASH_NEXT_BATCH_SIZE};
 use crate::flash_next::model_types::{
     align64, BaseWsSlices, BatchDecodeScratch, DevSlice, FlashNextKvPool, FlashNextWsSpec,
-    QsaHostSparseKv, SlotState, WorkspaceSlices,
+    SlotState, WorkspaceSlices,
 };
-use crate::flash_next::prep::budget::host_sparse_kv_vram_cap_for_layers;
-use crate::flash_next::prep::kv_paged::{HostSparseKvPlan, KvSlotAllocator, KV_PAGE_TOKENS};
-use crate::flash_next::prep::qsa_cold_pool::{
+use crate::kv::paged::{KvSlotAllocator, QsaLayerKvBuffers};
+use crate::kv::tiered::host_sparse::{
+    host_sparse_kv_vram_cap_for_layers, sparse_budget, HostSparseKvPlan, QsaHostSparseKv,
+};
+use crate::kv::tiered::qsa_cold_pool::{
     QsaColdBlockPool, QsaColdPoolConfig, DEFAULT_QSA_COLD_WINDOW_PAGES,
     DEFAULT_QSA_COLD_WRITE_RING_PAGES, DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
 };
-use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
-use crate::kv::paged::QsaLayerKvBuffers;
+use crate::kv::tiered::sparse_slot_cache::HostSparseKvSlotCache;
+use crate::kv::KV_PAGE_TOKENS;
 use crate::moe::{DispatchPack, RoutedPack, GPU_VERIFY_TOPK, PREFILL_CHUNK_M};
 use crate::EngineError;
 
@@ -38,13 +40,7 @@ fn alloc_host_sparse_kv_slot(
     let nvme_th = opts
         .qsa_nvme_threshold_tokens
         .unwrap_or(DEFAULT_QSA_NVME_THRESHOLD_TOKENS);
-    let qsa_b = (if cfg.qsa_budget > 0 {
-        cfg.qsa_budget as usize
-    } else {
-        2048
-    })
-    .min(plan.vram_cap_tokens)
-    .max(1);
+    let qsa_b = sparse_budget(cfg, plan.vram_cap_tokens);
     let pin = |n| PinnedHostBuffer::alloc_aligned(ctx, n);
     let up_i32 = |l: &mut ImmediateList, v: &[i32]| upload_buf(ctx, l, bytemuck::cast_slice(v));
 

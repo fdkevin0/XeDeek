@@ -15,6 +15,7 @@ use crate::flash_next::runtime_ops::{run_final_hc_norm, stage_token_embeddings};
 use crate::flash_next::runtime_ple_lm::{BatchLmOut, PleTarget};
 use crate::gdn::{GdnLayerWeights, GdnRecurrentMode, GdnStepArgs};
 use crate::kv::MAX_FUSED_VERIFY_M;
+use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
 
 /// Prefills `prompt_ids` while feeding shifted `(tok[i+1], target_hc_hidden[i])` pairs into
@@ -139,7 +140,7 @@ fn run_batch_verify_core(
         );
         model
             .step_tracker
-            .record_gpu_pass(&model.step_bytes, pos + m - 1);
+            .record(StepEvent::GpuPass(&model.step_bytes, pos + m - 1));
         stage_token_embeddings(model, rows, pos)?;
         run_live_flash_layers(
             model,
@@ -273,7 +274,7 @@ impl LiveModeHook for VerifyHook<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flash_next::sparse_qsa::sparse_budget_for;
+    use crate::flash_next::decode::sparse_budget_for;
     use crate::{
         forward_single_token, load_flash_next_model, prefill_tokens, FlashNextLoadOptions,
         SingleTokenDecodeOpts,

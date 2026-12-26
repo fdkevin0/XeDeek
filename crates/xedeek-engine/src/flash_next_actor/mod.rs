@@ -35,20 +35,19 @@ use crate::flash_next::decode::{
 use crate::flash_next::loader::load_flash_next_model;
 use crate::flash_next::model_config_types::MAX_FLASH_NEXT_BATCH_SIZE;
 use crate::flash_next::model_types::{FlashNextLoadOptions, LoadedModel};
-use crate::flash_next::op_profiler::{
-    profile_decode_ops as run_profile_decode_ops, OpProfileReport,
-};
+use crate::flash_next::op_profiler::profile_decode_ops as run_profile_decode_ops;
 use crate::flash_next::prefill::{prefill_chunk_slot, prefill_tokens};
 use crate::flash_next::prefix_cache_host::FlashPrefixHost as Host;
-use crate::flash_next::prep::ple_table::PleCacheStats;
 use crate::flash_next::runtime_ops::{reset_slot_state, reset_states};
 use crate::flash_next::spec_decode::{SpecDecodeConfig, SpeculativeDecoder};
-use crate::flash_next::step_metrics::{
-    EngineStepTracker, StepDelta, StepResourceSnapshot, SLOT_PROC_CACHE_TTL,
-};
 use crate::moe::PREFILL_CHUNK_M;
 use crate::prefix_cache::{PrefixCacheManager, PrefixCacheStats};
 use crate::spec_driver::SpecContinuation;
+use crate::telemetry::op_profiler::OpProfileReport;
+use crate::telemetry::step_metrics::{
+    EngineStepTracker, PleCacheStats, StepDelta, StepEvent, StepResourceSnapshot,
+    SLOT_PROC_CACHE_TTL,
+};
 use crate::EngineError;
 use spec_runner::{
     run_speculative_with_cache, run_speculative_with_cache_interruptible, SpecCacheRunReq,
@@ -126,11 +125,12 @@ impl RunnerState {
 
     fn begin_request_metrics(&mut self) {
         let ple = self.ple_stats();
-        self.model.step_tracker.begin_request(
+        self.model.step_tracker.start_live_window(
             &self.model.residency,
             self.model.layers.len(),
             self.model.runtime.counters(),
             ple,
+            None,
         );
     }
 
@@ -161,11 +161,12 @@ impl RunnerState {
     }
 
     fn capture_in_process_step_snapshot(&self) -> StepResourceSnapshot {
-        StepResourceSnapshot::capture_in_process(
+        StepResourceSnapshot::capture_with_proc(
             &self.model.residency,
             self.model.layers.len(),
             self.model.runtime.counters(),
             self.ple_stats(),
+            RequestResourceSnapshot::default(),
         )
     }
 
@@ -197,7 +198,7 @@ impl RunnerState {
             let n = active.len();
             for (bi, s) in active.into_iter().enumerate() {
                 if let Some(tr) = self.slot_trackers[s].as_mut() {
-                    tr.record_proc_delta(&prev, &now, bi, n);
+                    tr.record(StepEvent::ProcDelta(&prev, &now, bi, n));
                 }
             }
         }
@@ -218,13 +219,14 @@ impl RunnerState {
         op: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let before = self.capture_in_process_step_snapshot();
-        self.model.step_tracker.clear_step_counters();
+        let _ = self.model.step_tracker.take_step_counters();
         let res = op(self);
         let counters = self.model.step_tracker.take_step_counters();
         let (p0, p1) = self.step_proc_pair();
         let delta = StepDelta::between(
-            &before.with_proc(p0),
-            &self.capture_in_process_step_snapshot().with_proc(p1),
+            &before,
+            &self.capture_in_process_step_snapshot(),
+            Some((&p0, &p1)),
             counters,
         );
         let draft_vram = self.draft_vram();
@@ -368,7 +370,7 @@ impl BatchSlotBackend for RunnerState {
             self.batch_proc_cursor = Some((Instant::now(), now));
         }
         if let Some(entry) = self.slot_trackers.get_mut(slot) {
-            *entry = Some(EngineStepTracker::begin_slot());
+            *entry = Some(EngineStepTracker::default());
         }
     }
     fn adopt_slot_metrics(&mut self, slot: usize, prompt_new_tokens: usize) {
@@ -394,12 +396,12 @@ impl BatchSlotBackend for RunnerState {
         if self.slot_trackers[0].is_some() {
             let proc_now = self.flush_batch_proc_across_active();
             if let Some(mut tracker) = self.slot_trackers[0].take() {
-                tracker.resume_live_window_with_proc(
+                tracker.start_live_window(
                     &self.model.residency,
                     self.model.layers.len(),
                     self.model.runtime.counters(),
                     self.ple_stats(),
-                    proc_now,
+                    Some(proc_now),
                 );
                 self.model.step_tracker = tracker;
             }
@@ -408,13 +410,17 @@ impl BatchSlotBackend for RunnerState {
     }
     fn mark_slot_first_token(&mut self, slot: usize, cached_tokens: usize, new_tokens: usize) {
         if let Some(tr) = self.slot_trackers.get_mut(slot).and_then(Option::as_mut) {
-            tr.account_prefill_untracked(&self.model.step_bytes, cached_tokens, new_tokens);
-            tr.mark_first_token();
+            tr.record(StepEvent::PrefillUntracked(
+                &self.model.step_bytes,
+                cached_tokens,
+                new_tokens,
+            ));
+            tr.record(StepEvent::FirstToken);
         }
     }
     fn mark_slot_step_emitted(&mut self, slot: usize) {
         if let Some(tr) = self.slot_trackers.get_mut(slot).and_then(Option::as_mut) {
-            tr.mark_step_emitted();
+            tr.record(StepEvent::StepEmitted);
         }
     }
     fn finish_slot_metrics(
@@ -828,17 +834,17 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
         )
     }
     fn on_prefill_done(&mut self, cached_tokens: usize, new_tokens: usize) {
-        self.model.step_tracker.account_prefill_untracked(
+        self.model.step_tracker.record(StepEvent::PrefillUntracked(
             &self.model.step_bytes,
             cached_tokens,
             new_tokens,
-        );
+        ));
     }
     fn on_first_token(&mut self) {
-        self.model.step_tracker.mark_first_token();
+        self.model.step_tracker.record(StepEvent::FirstToken);
     }
     fn on_step_emitted(&mut self) {
-        self.model.step_tracker.mark_step_emitted();
+        self.model.step_tracker.record(StepEvent::StepEmitted);
     }
     fn on_finish(&mut self, prompt_ids: &[i32], generated: &[i32], next_argmax: Option<i32>) {
         if !self.is_multimodal {
@@ -1099,8 +1105,8 @@ mod tests {
     use super::*;
     use crate::causal_actor::slot_pool::test_support::{make_pending_req, FakeBatchBackend};
     use crate::causal_actor::slot_pool::SlotPool;
-    use crate::flash_next::step_metrics::PrecomputedStepBytes;
     use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker, SwapDecision};
+    use crate::telemetry::step_metrics::PrecomputedStepBytes;
     use xedeek_core::{quant::kv_q4::KvQuantMode, ModelConfig};
     use xedeek_l0::L0Counters;
 
@@ -1209,11 +1215,12 @@ mod tests {
                     PleCacheStats::default(),
                     self.proc_now,
                 ),
-                StepTestMode::B8InProcess => StepResourceSnapshot::capture_in_process(
+                StepTestMode::B8InProcess => StepResourceSnapshot::capture_with_proc(
                     &self.residency,
                     1,
                     self.l0,
                     PleCacheStats::default(),
+                    RequestResourceSnapshot::default(),
                 ),
             }
         }
@@ -1231,7 +1238,7 @@ mod tests {
                 let n = active.len();
                 for (bi, s) in active.into_iter().enumerate() {
                     if let Some(tr) = self.slot_trackers[s].as_mut() {
-                        tr.record_proc_delta(&prev, &now, bi, n);
+                        tr.record(StepEvent::ProcDelta(&prev, &now, bi, n));
                     }
                 }
             }
@@ -1277,44 +1284,41 @@ mod tests {
             want_logits: bool,
         ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
             let before = self.snap();
-            self.step_tracker.clear_step_counters();
+            let _ = self.step_tracker.take_step_counters();
             let res =
                 self.inner
                     .prefill_chunk_slot(slot, toks, pos_start, compute_logits, want_logits);
             if matches!(self.mode, StepTestMode::B2WithProc) {
                 if slot == 0 {
                     self.residency.record_prefill_token(0, &[0, 1], 2)?;
-                    self.step_tracker.record_moe_step(
+                    self.step_tracker.record(StepEvent::Moe(
                         false,
                         false,
-                        2,
-                        0,
-                        0,
+                        [2, 0, 0],
                         self.bytes.expert_bytes,
-                    );
+                    ));
                 } else {
                     self.residency.record_prefill_token(0, &[2, 3], 2)?;
                     self.residency
                         .commit_swap(&swap_dec(2, 1, 1, 10, 1), true)?;
-                    self.step_tracker.record_moe_step(
+                    self.step_tracker.record(StepEvent::Moe(
                         false,
                         false,
-                        0,
-                        2,
-                        2,
+                        [0, 2, 2],
                         self.bytes.expert_bytes,
-                    );
+                    ));
                     self.total_ddr5_bytes += 2 * self.bytes.expert_bytes;
                 }
                 let embed_b = (toks.len() as u64) * self.bytes.embed_bytes_per_tok;
-                self.step_tracker.record_embed_read(embed_b);
+                self.step_tracker.record(StepEvent::EmbedRead(embed_b));
                 self.total_ddr5_bytes += embed_b;
             }
             self.step_tracker
-                .record_gpu_pass(&self.bytes, pos_start + toks.len() - 1);
+                .record(StepEvent::GpuPass(&self.bytes, pos_start + toks.len() - 1));
             let delta = StepDelta::between(
                 &before,
                 &self.snap(),
+                None,
                 self.step_tracker.take_step_counters(),
             );
             if let Some(tr) = self.slot_trackers[slot].as_mut() {
@@ -1329,7 +1333,7 @@ mod tests {
             out_topk_ids: &mut [i32],
         ) -> Result<(), EngineError> {
             let before = self.snap();
-            self.step_tracker.clear_step_counters();
+            let _ = self.step_tracker.take_step_counters();
             self.inner
                 .decode_batch_slots(inputs, out_topk_vals, out_topk_ids)?;
             let b = inputs.len();
@@ -1346,37 +1350,34 @@ mod tests {
                     self.total_pcie_h2d += 1001;
                     self.proc_now.majflt += 3;
                     self.total_majflt += 3;
-                    self.step_tracker.record_gpu_pass(&self.bytes, 16);
-                    self.step_tracker
-                        .record_route_wait(Duration::from_millis(2));
-                    self.step_tracker.record_cpu_cold(Duration::from_millis(4));
-                    self.step_tracker.record_lm_head(Duration::from_millis(1));
-                    self.step_tracker.record_moe_step(
-                        true,
-                        true,
-                        1,
-                        1,
-                        b as u64,
-                        self.bytes.expert_bytes,
-                    );
+                    for ev in [
+                        StepEvent::GpuPass(&self.bytes, 16),
+                        StepEvent::RouteWait(Duration::from_millis(2)),
+                        StepEvent::CpuCold(Duration::from_millis(4)),
+                        StepEvent::LmHead(Duration::from_millis(1)),
+                        StepEvent::Moe(true, true, [1, 1, b as u64], self.bytes.expert_bytes),
+                    ] {
+                        self.step_tracker.record(ev);
+                    }
                     self.total_ddr5_bytes += self.bytes.expert_bytes;
                 }
                 StepTestMode::B8InProcess => {
                     let ids: Vec<i32> = std::iter::repeat_n([0, 0, 0, 4], b).flatten().collect();
                     self.residency.record_decode_round(0, &ids, b, 4)?;
-                    self.step_tracker.record_gpu_pass(&self.bytes, 32);
-                    self.step_tracker
-                        .record_route_wait(Duration::from_millis(3));
-                    self.step_tracker.record_cpu_cold(Duration::from_millis(5));
-                    self.step_tracker.record_lm_head(Duration::from_millis(1));
-                    self.step_tracker.record_moe_step(
-                        true,
-                        true,
-                        1,
-                        2,
-                        (b / 4).max(1) as u64,
-                        self.bytes.expert_bytes,
-                    );
+                    for ev in [
+                        StepEvent::GpuPass(&self.bytes, 32),
+                        StepEvent::RouteWait(Duration::from_millis(3)),
+                        StepEvent::CpuCold(Duration::from_millis(5)),
+                        StepEvent::LmHead(Duration::from_millis(1)),
+                        StepEvent::Moe(
+                            true,
+                            true,
+                            [1, 2, (b / 4).max(1) as u64],
+                            self.bytes.expert_bytes,
+                        ),
+                    ] {
+                        self.step_tracker.record(ev);
+                    }
                     self.proc_now.io_read_bytes += 1003;
                     self.proc_now.ccs_cycles = Some(self.proc_now.ccs_cycles.unwrap_or(0) + 750);
                     self.proc_now.ccs_total_cycles =
@@ -1388,6 +1389,7 @@ mod tests {
             let delta = StepDelta::between(
                 &before,
                 &self.snap(),
+                None,
                 self.step_tracker.take_step_counters(),
             );
             for (bi, inp) in inputs.iter().enumerate() {
@@ -1402,17 +1404,21 @@ mod tests {
                 self.proc_snapshot_calls += 1;
                 self.batch_proc_cursor = Some(self.proc_now);
             }
-            self.slot_trackers[slot] = Some(EngineStepTracker::begin_slot());
+            self.slot_trackers[slot] = Some(EngineStepTracker::default());
         }
         fn mark_slot_first_token(&mut self, slot: usize, cached_tokens: usize, new_tokens: usize) {
             if let Some(tr) = self.slot_trackers[slot].as_mut() {
-                tr.account_prefill_untracked(&self.bytes, cached_tokens, new_tokens);
-                tr.mark_first_token();
+                tr.record(StepEvent::PrefillUntracked(
+                    &self.bytes,
+                    cached_tokens,
+                    new_tokens,
+                ));
+                tr.record(StepEvent::FirstToken);
             }
         }
         fn mark_slot_step_emitted(&mut self, slot: usize) {
             if let Some(tr) = self.slot_trackers[slot].as_mut() {
-                tr.mark_step_emitted();
+                tr.record(StepEvent::StepEmitted);
             }
         }
         fn finish_slot_metrics(
@@ -1564,7 +1570,13 @@ mod tests {
         let (b, mut tracker) = test_step_fixture(96);
         assert_eq!(b.trunk_pass_bytes, 10_000_000_000 - 48 * 96 * 2_000_000);
         let mut st = EngineStepTracker::default();
-        st.begin_request(&tracker, 1, L0Counters::default(), PleCacheStats::default());
+        st.start_live_window(
+            &tracker,
+            1,
+            L0Counters::default(),
+            PleCacheStats::default(),
+            None,
+        );
         tracker
             .commit_swap(&swap_dec(2, 1, 1, 10, 1), false)
             .unwrap();
@@ -1575,14 +1587,18 @@ mod tests {
             generated: vec![1, 2],
             ..Default::default()
         };
-        st.record_gpu_pass(&b, 16);
-        st.record_route_wait(Duration::from_millis(1));
-        st.record_cpu_cold(Duration::from_millis(2));
-        st.record_lm_head(Duration::from_millis(1));
-        st.record_moe_step(true, true, 1, 2, 4, b.expert_bytes);
-        st.record_cpu_dominance(true);
-        st.record_cpu_dominance(false);
-        st.record_accept_len(3);
+        for ev in [
+            StepEvent::GpuPass(&b, 16),
+            StepEvent::RouteWait(Duration::from_millis(1)),
+            StepEvent::CpuCold(Duration::from_millis(2)),
+            StepEvent::LmHead(Duration::from_millis(1)),
+            StepEvent::Moe(true, true, [1, 2, 4], b.expert_bytes),
+            StepEvent::CpuDominance(true),
+            StepEvent::CpuDominance(false),
+            StepEvent::AcceptLen(3),
+        ] {
+            st.record(ev);
+        }
         let c1 = L0Counters {
             h2d_bytes: 1024,
             d2h_bytes: 512,
@@ -1615,7 +1631,7 @@ mod tests {
             d2h_bytes: 512,
             ..Default::default()
         };
-        st.begin_request(&tracker, 1, c2, ple1);
+        st.start_live_window(&tracker, 1, c2, ple1, None);
         tracker.record_decode_round(0, &[0], 1, 1).unwrap();
         let mut m2 = GenMetrics {
             decode_ms: 5.0,
