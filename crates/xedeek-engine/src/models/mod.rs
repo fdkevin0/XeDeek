@@ -2,6 +2,8 @@
 
 pub(crate) mod causal;
 pub mod cpu_ref;
+#[cfg(test)]
+pub(crate) mod offline_harness;
 
 pub mod gpt_oss;
 pub mod inkling;
