@@ -1,7 +1,6 @@
-//! `M=1..8` speculative target verification (`verify_batch_topk64`, `verify_batch_argmax`),
-//! 1-launch GDN + QSA/PLE/KV rollback (`commit_verify`), and shifted MTP prompt prefill.
+//! `M=1..8` speculative target verification (`verify_batch_topk64`, `verify_batch_argmax`)
+//! and 1-launch GDN + QSA/PLE/KV rollback (`commit_verify`).
 
-use super::mtp_runner::Qwen4MtpRunner;
 use super::verify_ws::{
     supports_fused_verify_m1_4, GdnVerifyMode, VerifyWorkspace, GPU_VERIFY_TOPK,
 };
@@ -12,45 +11,12 @@ use crate::flash_next::decode::{
 };
 use crate::flash_next::model_types::{LoadedModel, QsaLayerDeviceWeights};
 use crate::flash_next::runtime_ops::{run_final_hc_norm, stage_token_embeddings};
-use crate::flash_next::runtime_ple_lm::{BatchLmOut, PleTarget};
 use crate::gdn::{GdnLayerWeights, GdnRecurrentMode, GdnStepArgs};
 use crate::kv::MAX_FUSED_VERIFY_M;
+use crate::lm_head::BatchLmOut;
+use crate::ple::runtime::PleTarget;
 use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
-
-/// Prefills `prompt_ids` while feeding shifted `(tok[i+1], target_hc_hidden[i])` pairs into
-/// [`Qwen4MtpRunner`]'s 1-layer QSA KV cache and saving `target_hc_hidden[last]` for the first draft.
-pub(crate) fn prefill_prompt_with_mtp(
-    model: &mut LoadedModel,
-    mtp: &mut Qwen4MtpRunner,
-    prompt_ids: &[i32],
-    pos_start: usize,
-    want_logits: bool,
-) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-    let end = pos_start + prompt_ids.len();
-    let start = end - crate::spec_driver::prefill_tail_len(prompt_ids.len());
-    mtp.reset_context(start);
-    // The draft context is bounded, but the target must keep its ordinary chunking and arithmetic.
-    crate::flash_next::prefill::prefill_with_hc(
-        model,
-        prompt_ids,
-        pos_start,
-        true,
-        want_logits,
-        |model, pos, tokens| {
-            let skip = start.saturating_sub(pos);
-            if skip >= tokens.len() {
-                return Ok(());
-            }
-            mtp.feed_pending_hc(model, tokens[skip])?;
-            let row_bytes = 8 * model.config.hidden_size as usize;
-            let hc = model.ws.x_hc.offset_bytes(skip * row_bytes);
-            mtp.prefill_context(model, &tokens[skip + 1..], hc)?;
-            mtp.save_last_target_hc(model, tokens.len() - 1)?;
-            Ok(())
-        },
-    )
-}
 
 /// Runs batched `M=1..8` Target verification with state snapshot and GPU Top-64 logits.
 pub fn verify_batch_topk64(

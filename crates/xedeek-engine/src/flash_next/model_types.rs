@@ -9,10 +9,9 @@ use crate::arena_upload::define_arena_workspace;
 pub use crate::causal_target::align64;
 use crate::causal_target::{DenseNvfp4SeqBuf, ExpertByteLens, ExpertQuant};
 pub use crate::flash_next::model_config_types::{
-    ColdExpertBackingOverride, DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions,
-    LinearWeight, PleRamQuant, WeightQuant, MAX_FLASH_NEXT_BATCH_SIZE,
+    DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions, LinearWeight, PleRamQuant, WeightQuant,
+    MAX_FLASH_NEXT_BATCH_SIZE,
 };
-use crate::flash_next::prep::ple_table::{PleCache, PleMetaBlob, PleTableBacking};
 use crate::gdn::GdnLayerWeights;
 use crate::kv::paged::{KvSlotAllocator, MultiSlotPagePool, QsaLayerKvBuffers};
 use crate::kv::tiered::host_sparse::QsaHostSparseKv;
@@ -23,6 +22,7 @@ use crate::moe::{
     SIZEOF_PREFILL_MOE_META,
 };
 use crate::multimodal::{ActiveMultimodalState, MropeShape};
+use crate::ple::table::PleTableState;
 use crate::policy::hot_order::save_persisted_hot_order;
 use crate::policy::ExpertResidencyTracker;
 use crate::telemetry::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
@@ -288,19 +288,6 @@ impl RoutedExperts {
     }
 }
 
-/// Real Layer-1 GPU + direct HF PLE table weights and host backing.
-pub struct PleTableState {
-    pub(crate) backing: PleTableBacking,
-    pub(crate) cache: PleCache,
-    pub(crate) meta: PleMetaBlob,
-    pub(crate) key_proj: LinearWeight,
-    pub(crate) val_proj: LinearWeight,
-    pub(crate) norm_key_w: DevSlice,
-    pub(crate) norm_query_w: DevSlice,
-    pub(crate) norm_conv_w: DevSlice,
-    pub(crate) conv_w: DevSlice,
-}
-
 define_arena_workspace! {
     /// Named GPU workspace slices for `flash_next` (exact Pass-1 reservation order).
     pub(crate) struct BaseWsSlices {
@@ -428,22 +415,6 @@ impl BatchDecodeScratch {
             self.d_batch_routed_pack.device_addr(),
             self.d_dev_hot_batch_meta.device_addr(),
         )
-    }
-
-    pub(crate) fn copy_topk64_slices(
-        &self,
-        m: usize,
-        out_vals: Option<&mut [f32]>,
-        out_ids: Option<&mut [i32]>,
-    ) {
-        let n = m * crate::moe::GPU_VERIFY_TOPK;
-        let bytes = n * 4;
-        if let Some(dv) = out_vals {
-            dv[..n].copy_from_slice(bytemuck::cast_slice(&self.h_topk_vals.as_bytes()[..bytes]));
-        }
-        if let Some(di) = out_ids {
-            di[..n].copy_from_slice(bytemuck::cast_slice(&self.h_topk_ids.as_bytes()[..bytes]));
-        }
     }
 }
 

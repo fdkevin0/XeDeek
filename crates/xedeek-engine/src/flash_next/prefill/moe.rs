@@ -11,8 +11,7 @@ use crate::flash_next::decode::moe::{
 };
 use crate::flash_next::decode::with_model_ctx;
 use crate::flash_next::model_types::{DevSlice, LblHostWorkspace, LoadedModel};
-use crate::flash_next::runtime_ops::ensure_kv_backing_for_range_slot;
-use crate::flash_next::runtime_ple_lm::run_last_token_lm_head;
+use crate::flash_next::runtime_ops::{ensure_kv_backing_for_range_slot, run_last_token_lm_head};
 use crate::moe::{
     dispatch_grouped_moe_pair, pack_prefill_chunk_hot_and_cold, pack_prefill_hot_and_cold_groups,
     GroupedHotMeta, LBL_WINDOW_TOKENS, MAX_ROUTED_EXPERTS_CAP, PREFILL_CHUNK_M,

@@ -34,6 +34,7 @@ pub(crate) mod causal_target;
 pub(crate) mod drafters;
 pub(crate) mod flash_next;
 pub(crate) mod flash_next_actor;
+#[path = "device/gdn.rs"]
 pub(crate) mod gdn;
 pub mod kv;
 #[path = "device/linear_dispatch.rs"]
@@ -46,6 +47,7 @@ pub(crate) mod models;
 pub(crate) mod moe;
 #[path = "device/multimodal.rs"]
 pub(crate) mod multimodal;
+pub(crate) mod ple;
 pub mod policy;
 pub(crate) mod prefix_cache;
 pub(crate) mod spec_driver;
@@ -59,22 +61,20 @@ pub use causal_actor::{
 pub use causal_target::{
     CausalTarget, CustomSpecOutput, ParityOutput, PrefixRestore, SpeculativeStats, MAX_VERIFY_M,
 };
+pub use drafters::qwen4_mtp::spec_decode;
 pub use flash_next::decode::{
     forward_single_token, LogitReadout, SingleTokenDecodeOpts, SingleTokenPhase,
 };
 pub use flash_next::loader::load_flash_next_model;
 pub use flash_next::model_config_types::{PrefillParityMode, MAX_PCIE_MISSES};
-pub use flash_next::model_types::{ColdExpertBackingOverride, FlashNextLoadOptions, PleRamQuant};
+pub use flash_next::model_types::{FlashNextLoadOptions, PleRamQuant};
 pub use flash_next::prefill::prefill_tokens;
 pub use flash_next::prep::{
-    compute_ple_global_rows, dhc_block_weight_bytes, estimate_vram_budget,
-    plan_nonuniform_hot_caps, summarize_manifest_dhc, ManifestDhcSummary, PleCache,
-    PleCompressedFormat, PleMetaBlob, PleMmapSpan, PleNgramWindow, PleTableBacking,
-    VramBudgetEstimate, VramBudgetParams, PLE_CACHE_SETS, PLE_CACHE_WAYS,
-    QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS, VRAM_ARENA_ALIGN,
+    dhc_block_weight_bytes, estimate_vram_budget, plan_nonuniform_hot_caps, summarize_manifest_dhc,
+    ManifestDhcSummary, VramBudgetEstimate, VramBudgetParams, QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS,
+    VRAM_ARENA_ALIGN,
 };
 pub use flash_next::runtime_ops::reset_states;
-pub use flash_next::spec_decode;
 pub use flash_next_actor::FlashNextRunner;
 pub use kv::paged::{KvPageLayout, KvSlotAllocator};
 pub use kv::tiered::{
@@ -84,6 +84,11 @@ pub use kv::tiered::{
 pub use kv::{build_checkpoints, KV_PAGE_TOKENS};
 pub use linear_dispatch::{LinearWeight, WeightQuant};
 pub use moe::PREFILL_CHUNK_M;
+pub use ple::table::{
+    compute_ple_global_rows, PleCache, PleCompressedFormat, PleMetaBlob, PleMmapSpan,
+    PleNgramWindow, PleTableBacking,
+};
+pub use policy::host_memory::{ColdExpertBackingOverride, PLE_CACHE_SETS, PLE_CACHE_WAYS};
 pub use policy::{
     compute_auto_vram_cap_bytes, CALIBRATED_MIN_VRAM_RESERVE_BYTES, DEFAULT_VRAM_HEADROOM_BYTES,
     MIN_VRAM_DRIVER_RESERVE_BYTES,
@@ -194,7 +199,7 @@ mod decode_tok_s_tests {
 
     use crate::causal_target::{fill_custom_spec, CustomSpecOutput};
     use crate::compute_decode_tok_s;
-    use crate::flash_next::spec_decode::SpeculativeStats;
+    use crate::drafters::qwen4_mtp::spec_decode::SpeculativeStats;
 
     #[test]
     fn compute_decode_tok_s_uses_gen_minus_one_denominator() {

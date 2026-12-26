@@ -2,10 +2,11 @@
 
 use crate::flash_next::model_types::LoadedModel;
 use crate::flash_next::runtime_ops::{
-    ensure_kv_backing_for_range_slot, run_final_hc_norm, stage_token_embeddings,
+    ensure_kv_backing_for_range_slot, readout_batch_lm, run_final_hc_norm, stage_token_embeddings,
 };
-use crate::flash_next::runtime_ple_lm::{readout_batch_lm, BatchLmOut, PleTarget};
+use crate::lm_head::BatchLmOut;
 use crate::moe::GPU_VERIFY_TOPK;
+use crate::ple::runtime::PleTarget;
 use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
 

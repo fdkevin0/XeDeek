@@ -5,12 +5,15 @@ use xedeek_l0::{ComputeSink, DeviceArena, KernelCatalog, MiscKernels};
 
 use crate::flash_next::model_config_types::DhcFusedLaunchArgs;
 use crate::flash_next::model_types::{
-    DevSlice, DynamicHcDeviceWeights, LoadedModel, WorkspaceSlices,
+    BatchDecodeScratch, DevSlice, DynamicHcDeviceWeights, LoadedModel, RuntimeStaging,
+    WorkspaceSlices,
 };
 use crate::kv::tiered::host_sparse::{
     migrate_vram_kv_to_host, plan_kv_backing_action, sync_pool_page_table, KvBackingAction,
 };
+use crate::lm_head::{BatchLmOut, LmHeadWsSlices, TargetLmCtx};
 use crate::multimodal::ActiveMultimodalState;
+use crate::ple::runtime::{PleExecEnv, PleStage, PleTarget, PleWsSlices, MAX_PLE_BATCH_SLOTS};
 use crate::telemetry::op_profiler::OP_TAG_DHC;
 use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
@@ -371,4 +374,93 @@ pub(crate) fn run_final_hc_norm(
         m,
         false,
     )
+}
+
+fn split_target_lm(
+    model: &mut LoadedModel,
+) -> Result<(TargetLmCtx<'_>, &mut RuntimeStaging), EngineError> {
+    let ws = model.ws;
+    Ok((
+        TargetLmCtx {
+            cat: &model.catalog,
+            list: model.runtime.compute()?,
+            weight_arena: &model.weight_arena,
+            ws_arena: &mut model.workspace_arena,
+            lm: model.lm_head,
+            ws: LmHeadWsSlices {
+                norm: ws.base.norm,
+                logits_f16: ws.logits_f16,
+                logits_f32: ws.logits_f32,
+                out_token: ws.base.out_token,
+                argmax_vals: ws.base.argmax_vals,
+                argmax_idxs: ws.base.argmax_idxs,
+            },
+        },
+        &mut model.staging,
+    ))
+}
+
+/// Runs Layer-1 Real PLE prefetch, host staging, GPU projection+conv+add, or full step on `model`.
+pub(crate) fn run_ple(
+    model: &mut LoadedModel,
+    target: PleTarget<'_>,
+    stage: PleStage,
+) -> Result<(), EngineError> {
+    let (mut hists, mut addrs) = (
+        [[0i32; 2]; MAX_PLE_BATCH_SLOTS],
+        [0u64; MAX_PLE_BATCH_SLOTS],
+    );
+    for (i, s) in model.slots.iter().enumerate() {
+        (hists[i], addrs[i]) = (s.tok_hist, s.ple_conv_hist.addr());
+    }
+    PleExecEnv {
+        cfg: &model.config,
+        catalog: &model.catalog,
+        weight_arena: &model.weight_arena,
+        workspace_arena: &mut model.workspace_arena,
+        ws: PleWsSlices {
+            ple_emb: model.ws.ple_emb,
+            ple_key: model.ws.ple_key,
+            ple_val: model.ws.ple_val,
+            x_hc: model.ws.base.x_hc,
+        },
+        runtime: &mut model.runtime,
+        h_ple_emb: &mut model.staging.h_ple_emb,
+        ple: model.ple.as_deref_mut(),
+        slot_tok_hists: hists,
+        slot_conv_addrs: addrs,
+    }
+    .run(target, stage)
+}
+
+/// Runs target LM head + D2H copy + sync into `out` using `scratch` (shared by batch decode & verify).
+pub(crate) fn readout_batch_lm(
+    model: &mut LoadedModel,
+    scratch: &mut BatchDecodeScratch,
+    m: usize,
+    record_metrics: bool,
+    t_lm: std::time::Instant,
+    out: BatchLmOut<'_>,
+) -> Result<(), EngineError> {
+    split_target_lm(model)?.0.readout_batch(
+        (&mut scratch.h_topk_vals, &mut scratch.h_topk_ids),
+        m,
+        out,
+    )?;
+    if record_metrics {
+        model.step_tracker.record(StepEvent::LmHead(t_lm.elapsed()));
+    }
+    Ok(())
+}
+
+/// Runs Final 4-stream collapse (`final_dhc` or mean `[0.25; 4]`) -> FinalNorm -> LM Head -> Argmax/Logits.
+pub fn run_last_token_lm_head(
+    model: &mut LoadedModel,
+    last_x_hc: DevSlice,
+    want_logits: bool,
+) -> Result<(i32, Option<Vec<f32>>), EngineError> {
+    run_final_hc_norm(model, last_x_hc, 1)?;
+    let vocab = model.config.active_lm_head_vocab as usize;
+    let (mut ctx, st) = split_target_lm(model)?;
+    ctx.readout_last_token((&mut st.h_out_tok, &mut st.h_logits), vocab, want_logits)
 }

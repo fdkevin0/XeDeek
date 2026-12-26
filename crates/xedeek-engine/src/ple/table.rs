@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use crate::causal_target::DevSlice;
+use crate::linear_dispatch::LinearWeight;
 use crate::policy::dequantize_ple_w4a16_row;
+use crate::policy::host_memory::{PLE_CACHE_SETS, PLE_CACHE_WAYS};
 use crate::telemetry::PleCacheStats;
 use crate::EngineError;
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
@@ -15,12 +18,21 @@ pub use xedeek_hf::PleMetaPacked as PleMetaBlob;
 use xedeek_hf::{fp8_e4m3fn_lut, pack_ple_ram_table, HfPleDtype, HfPleMeta, PleRamQuant};
 use EngineError::InvalidPle as PleErr;
 
-/// Default number of cache sets in [`PleCache`] (`16384`, ~45 MiB for `ple_dim = 160`).
-pub const PLE_CACHE_SETS: usize = 16384;
-/// Associativity (ways per set) in [`PleCache`] (`8`).
-pub const PLE_CACHE_WAYS: usize = 8;
 /// Default lookahead distance in tokens for `MADV_WILLNEED` shard prefetching.
 pub const PLE_LOOKAHEAD_TOKENS: usize = 16;
+
+/// Real Layer-1 GPU + direct HF PLE table weights and host backing.
+pub struct PleTableState {
+    pub(crate) backing: PleTableBacking,
+    pub(crate) cache: PleCache,
+    pub(crate) meta: PleMetaBlob,
+    pub(crate) key_proj: LinearWeight,
+    pub(crate) val_proj: LinearWeight,
+    pub(crate) norm_key_w: DevSlice,
+    pub(crate) norm_query_w: DevSlice,
+    pub(crate) norm_conv_w: DevSlice,
+    pub(crate) conv_w: DevSlice,
+}
 
 enum SmallBuf<T: Copy, const N: usize> {
     Stack([T; N], usize),

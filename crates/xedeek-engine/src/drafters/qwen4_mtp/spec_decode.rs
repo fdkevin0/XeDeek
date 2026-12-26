@@ -9,7 +9,7 @@ use xedeek_hf::dir_has_embedded_mtp;
 use xedeek_runtime::api::StopTokens;
 use xedeek_runtime::sampler::{DraftDist, SamplingParams, TokenSampler};
 
-use super::mtp_runner::{
+use super::runner::{
     MtpDraftOutput, MtpReadoutMode, MtpTargetHcSrc, Qwen4MtpRunner, MTP_MAX_DRAFT_K,
 };
 pub use crate::causal_target::{
@@ -17,10 +17,10 @@ pub use crate::causal_target::{
 };
 use crate::flash_next::decode::{forward_single_token, SingleTokenDecodeOpts};
 use crate::flash_next::model_types::LoadedModel;
-use crate::flash_next::prefill::prefill_tokens;
+use crate::flash_next::prefill::{prefill_tokens, prefill_with_hc};
 use crate::flash_next::runtime_ops::reset_states;
 use crate::flash_next::verify::target_verify::{
-    commit_verify, prefill_prompt_with_mtp, verify_batch_argmax, verify_batch_topk64,
+    commit_verify, verify_batch_argmax, verify_batch_topk64,
 };
 use crate::flash_next::verify::verify_ws::{VerifyWorkspace, GPU_VERIFY_TOPK};
 use crate::spec_driver::{
@@ -31,6 +31,40 @@ use crate::spec_driver::{
 };
 use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
+
+/// Prefills `prompt_ids` while feeding shifted `(tok[i+1], target_hc_hidden[i])` pairs into
+/// [`Qwen4MtpRunner`]'s 1-layer QSA KV cache and saving `target_hc_hidden[last]` for the first draft.
+fn prefill_prompt_with_mtp(
+    model: &mut LoadedModel,
+    mtp: &mut Qwen4MtpRunner,
+    prompt_ids: &[i32],
+    pos_start: usize,
+    want_logits: bool,
+) -> Result<(i32, Option<Vec<f32>>), EngineError> {
+    let end = pos_start + prompt_ids.len();
+    let start = end - crate::spec_driver::prefill_tail_len(prompt_ids.len());
+    mtp.reset_context(start);
+    // The draft context is bounded, but the target must keep its ordinary chunking and arithmetic.
+    prefill_with_hc(
+        model,
+        prompt_ids,
+        pos_start,
+        true,
+        want_logits,
+        |model, pos, tokens| {
+            let skip = start.saturating_sub(pos);
+            if skip >= tokens.len() {
+                return Ok(());
+            }
+            mtp.feed_pending_hc(model, tokens[skip])?;
+            let row_bytes = 8 * model.config.hidden_size as usize;
+            let hc = model.ws.x_hc.offset_bytes(skip * row_bytes);
+            mtp.prefill_context(model, &tokens[skip + 1..], hc)?;
+            mtp.save_last_target_hc(model, tokens.len() - 1)?;
+            Ok(())
+        },
+    )
+}
 
 /// Lossless speculative decoder pairing Target `LoadedModel` with native `Qwen4MtpRunner`.
 pub struct SpeculativeDecoder {

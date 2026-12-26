@@ -7,10 +7,10 @@ use std::time::Instant;
 use xedeek_runtime::api::{PromptCachePlan, StopTokens};
 use xedeek_runtime::sampler::SamplingParams;
 
+use crate::drafters::qwen4_mtp::spec_decode::{SpeculativeDecoder, SpeculativeStats};
 use crate::flash_next::model_types::LoadedModel;
 use crate::flash_next::prefill::prefill_tokens;
 use crate::flash_next::prefix_cache_host::FlashPrefixHost as Host;
-use crate::flash_next::spec_decode::{SpeculativeDecoder, SpeculativeStats};
 use crate::prefix_cache::{CacheLookupOutcome, PrefixCacheManager};
 use crate::spec_driver::{
     initial_recent, ms_since, new_sampler_from_params, sample_or_argmax, SpecContinuation,

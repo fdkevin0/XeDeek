@@ -24,10 +24,9 @@ use crate::flash_next::model_types::{
     WorkspaceSlices,
 };
 use crate::flash_next::runtime_ops::{
-    dispatch_hc_input_norm, ensure_kv_backing_for_range_slot, stage_token_embeddings,
+    dispatch_hc_input_norm, ensure_kv_backing_for_range_slot, run_last_token_lm_head, run_ple,
+    stage_token_embeddings,
 };
-pub use crate::flash_next::runtime_ple_lm::DecodeSlotInput;
-use crate::flash_next::runtime_ple_lm::{run_last_token_lm_head, run_ple, PleStage, PleTarget};
 use crate::gdn::{
     dispatch_gdn_core, GdnDispatchEnv, GdnLayerWeights, GdnRecurrentMode, GdnStepArgs,
 };
@@ -39,6 +38,8 @@ use crate::kv::tiered::sparse_qsa::{
 };
 use crate::kv::tiered::sparse_qsa_nvme::{SparseAttnRow, TieredKvEnv};
 use crate::linear_dispatch::WeightQuant;
+pub use crate::ple::runtime::DecodeSlotInput;
+use crate::ple::runtime::{PleStage, PleTarget};
 use crate::telemetry::op_profiler::{
     OP_TAG_GDN_AB_CONV, OP_TAG_GDN_OUT, OP_TAG_GDN_QKV_Z, OP_TAG_GDN_RECURRENT, OP_TAG_HC_INJECT,
 };

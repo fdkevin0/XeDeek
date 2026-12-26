@@ -10,6 +10,7 @@ use xedeek_l0::{
 
 use crate::causal_target::{argmax_tie_smallest, upload_buf, with_upload_ring, DevSlice};
 use crate::linear_dispatch::{LinearWeight, LinearWeightRef, WeightQuant};
+use crate::telemetry::op_profiler::OP_TAG_LM_HEAD_ARGMAX;
 use crate::EngineError;
 
 /// Top-K candidates returned per verified token by [`LmHeadDevice::forward_verify_topk64`].
@@ -440,82 +441,6 @@ pub(crate) fn dispatch_f16_argmax(
     }
 }
 
-/// Dispatches FP16 LM head projection followed by Top-64 logit/ID extraction.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors LM head linear projection + Top-64 kernel operands"
-)]
-pub(crate) fn dispatch_lm_head_topk64_f16(
-    catalog: &KernelCatalog,
-    list: &mut ImmediateList,
-    lm: LinearWeightRef<'_>,
-    norm_hidden: DevBufRef<'_, u16>,
-    logits_f16: DevBufMut<'_, u16>,
-    topk_vals: u64,
-    topk_ids: u64,
-    m: i32,
-    vocab: i32,
-) -> L0Result<()> {
-    let logits_addr = logits_f16.device_addr();
-    lm.dispatch(
-        catalog,
-        list,
-        norm_hidden,
-        logits_f16,
-        TypedResidual::None,
-        m,
-    )?;
-    MiscKernels::new(catalog).gpu_topk64_logits_f16(
-        list,
-        logits_addr,
-        topk_vals,
-        topk_ids,
-        m,
-        vocab,
-        None,
-        &[],
-    )
-}
-
-/// Convenience wrapper for [`dispatch_lm_head_topk64_f16`] when both `norm_hidden` and `logits_f16`
-/// live in `ws_arena` and `lm` lives in `weight_arena`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors arena-backed LM head projection + Top-64 operands"
-)]
-pub(crate) fn dispatch_lm_head_topk64_f16_arena(
-    catalog: &KernelCatalog,
-    list: &mut ImmediateList,
-    weight_arena: &DeviceArena,
-    ws_arena: &mut DeviceArena,
-    lm: &LinearWeight,
-    norm_hidden: DevSlice,
-    logits_f16: DevSlice,
-    topk_vals: u64,
-    topk_ids: u64,
-    m: i32,
-) -> L0Result<()> {
-    let (m_u, v_u, h_u) = (
-        m as usize,
-        lm.out_features as usize,
-        lm.in_features as usize,
-    );
-    let mut scope = ws_arena.disjoint_scope();
-    let x_buf = norm_hidden.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
-    let out_buf = logits_f16.borrow_mut::<u16>(&mut scope, m_u * v_u)?;
-    dispatch_lm_head_topk64_f16(
-        catalog,
-        list,
-        lm.borrow(weight_arena)?,
-        x_buf,
-        out_buf,
-        topk_vals,
-        topk_ids,
-        m,
-        lm.out_features,
-    )
-}
-
 fn read_single_i32(
     list: &mut ImmediateList,
     src: &DeviceBuffer,
@@ -558,6 +483,204 @@ pub(crate) fn dispatch_lm_head_f32<S: ComputeSink + ?Sized>(
         w4.f16_linear(sink, &args, None, &[])
     } else {
         w4.q8_lm_head(sink, x, weight, scales, out, m, n, k)
+    }
+}
+
+/// Workspace device slices required by arena-backed target LM-head dispatch and readout.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LmHeadWsSlices {
+    pub(crate) norm: DevSlice,
+    pub(crate) logits_f16: DevSlice,
+    pub(crate) logits_f32: DevSlice,
+    pub(crate) out_token: DevSlice,
+    pub(crate) argmax_vals: DevSlice,
+    pub(crate) argmax_idxs: DevSlice,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TargetReadout {
+    Argmax,
+    TopK64,
+    Logits,
+}
+
+/// Output destination for [`TargetLmCtx::readout_batch`].
+pub(crate) enum BatchLmOut<'a> {
+    TopK64(&'a mut [f32], &'a mut [i32]),
+    Argmax(&'a mut [i32]),
+}
+
+/// Borrowed execution context for arena-backed target LM-head dispatch and D2H readout.
+pub(crate) struct TargetLmCtx<'a> {
+    pub(crate) cat: &'a KernelCatalog,
+    pub(crate) list: &'a mut ImmediateList,
+    pub(crate) weight_arena: &'a DeviceArena,
+    pub(crate) ws_arena: &'a mut DeviceArena,
+    pub(crate) lm: LinearWeight,
+    pub(crate) ws: LmHeadWsSlices,
+}
+
+impl TargetLmCtx<'_> {
+    /// Dispatches arena-backed target LM head (`F16`/`Q8G128` FP32 path or `W4`/`NVFP4` FP16 path)
+    /// followed by argmax, Top-64 extraction, or FP32 logit conversion.
+    pub(crate) fn dispatch(&mut self, m: i32, readout: TargetReadout) -> Result<(), EngineError> {
+        let Self {
+            cat,
+            list,
+            weight_arena,
+            ws_arena,
+            lm,
+            ws,
+        } = self;
+        let list: &mut ImmediateList = list;
+        let (v, f32_out, out, vals, ids) = (
+            lm.out_features,
+            ws.logits_f32.addr(),
+            ws.out_token.addr(),
+            ws.argmax_vals.addr(),
+            ws.argmax_idxs.addr(),
+        );
+        list.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
+        let misc = MiscKernels::new(cat);
+        if matches!(lm.quant, WeightQuant::F16 | WeightQuant::Q8G128) {
+            dispatch_lm_head_f32(
+                cat,
+                list,
+                lm.quant,
+                ws.norm.addr(),
+                lm.w.addr(),
+                lm.s.addr(),
+                f32_out,
+                (m, v, lm.in_features),
+            )?;
+            match readout {
+                TargetReadout::Argmax if v >= 32_768 => {
+                    misc.gpu_argmax_f32_2stage(
+                        list,
+                        f32_out,
+                        out,
+                        None,
+                        vals,
+                        ids,
+                        m,
+                        v,
+                        None,
+                        &[],
+                    )?;
+                }
+                TargetReadout::Argmax => {
+                    misc.gpu_argmax_f32_single(list, f32_out, out, None, m, v, None, &[])?;
+                }
+                TargetReadout::TopK64 => {
+                    misc.gpu_topk64_logits_f32(list, f32_out, vals, ids, m, v, None, &[])?;
+                }
+                TargetReadout::Logits => {}
+            }
+        } else {
+            lm.linear_f16(
+                cat,
+                list,
+                weight_arena,
+                ws_arena,
+                (ws.norm, ws.logits_f16),
+                m,
+            )?;
+            match readout {
+                TargetReadout::TopK64 => {
+                    misc.gpu_topk64_logits_f16(
+                        list,
+                        ws.logits_f16.addr(),
+                        vals,
+                        ids,
+                        m,
+                        v,
+                        None,
+                        &[],
+                    )?;
+                }
+                TargetReadout::Argmax => {
+                    let mut scope = ws_arena.disjoint_scope();
+                    let logits = ws
+                        .logits_f16
+                        .borrow_ref::<u16>(&mut scope, (m * v) as usize)?;
+                    let out_buf = ws.out_token.borrow_mut::<i32>(&mut scope, m as usize)?;
+                    dispatch_f16_argmax(cat, list, logits, out_buf, None, vals, ids, m, v, false)?;
+                }
+                TargetReadout::Logits => {
+                    misc.f16_to_f32(
+                        list,
+                        ws.logits_f16.addr(),
+                        f32_out,
+                        m as u64 * v as u64,
+                        None,
+                        &[],
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs target LM head + D2H copy + sync into `out` (shared by batch decode & verify).
+    pub(crate) fn readout_batch(
+        &mut self,
+        (h_vals, h_ids): (&mut PinnedHostBuffer, &mut PinnedHostBuffer),
+        m: usize,
+        out: BatchLmOut<'_>,
+    ) -> Result<(), EngineError> {
+        let readout = match out {
+            BatchLmOut::TopK64(..) => TargetReadout::TopK64,
+            BatchLmOut::Argmax(_) => TargetReadout::Argmax,
+        };
+        self.dispatch(m as i32, readout)?;
+        let (arena, list, ws) = (&*self.ws_arena, &mut *self.list, self.ws);
+        match &out {
+            BatchLmOut::TopK64(..) => {
+                let nb = m * LM_VERIFY_TOPK * 4;
+                ws.argmax_vals
+                    .copy_d2h(arena, list, h_vals, 0, nb, None, &[])?;
+                ws.argmax_idxs
+                    .copy_d2h(arena, list, h_ids, 0, nb, None, &[])?;
+            }
+            BatchLmOut::Argmax(_) => {
+                ws.out_token
+                    .copy_d2h(arena, list, h_ids, 0, m * 4, None, &[])?;
+            }
+        }
+        list.synchronize()?;
+        match out {
+            BatchLmOut::TopK64(vals, ids) => {
+                let (n, nb) = (m * LM_VERIFY_TOPK, m * LM_VERIFY_TOPK * 4);
+                vals[..n].copy_from_slice(bytemuck::cast_slice(&h_vals.as_bytes()[..nb]));
+                ids[..n].copy_from_slice(bytemuck::cast_slice(&h_ids.as_bytes()[..nb]));
+            }
+            BatchLmOut::Argmax(ids) => {
+                ids[..m].copy_from_slice(bytemuck::cast_slice(&h_ids.as_bytes()[..m * 4]));
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs single-token target LM head + D2H copy + sync for argmax or full FP32 logits.
+    pub(crate) fn readout_last_token(
+        &mut self,
+        (h_out_tok, h_logits): (&mut PinnedHostBuffer, &mut PinnedHostBuffer),
+        active_vocab: usize,
+        want_logits: bool,
+    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
+        if !want_logits {
+            let mut tok = [0i32; 1];
+            self.readout_batch((h_logits, h_out_tok), 1, BatchLmOut::Argmax(&mut tok))?;
+            return Ok((tok[0], None));
+        }
+        self.dispatch(1, TargetReadout::Logits)?;
+        let nb = active_vocab * 4;
+        self.ws
+            .logits_f32
+            .copy_d2h(self.ws_arena, self.list, h_logits, 0, nb, None, &[])?;
+        self.list.synchronize()?;
+        let logits: Vec<f32> = bytemuck::cast_slice(&h_logits.as_bytes()[..nb]).to_vec();
+        Ok((argmax_tie_smallest(&logits), Some(logits)))
     }
 }
 
