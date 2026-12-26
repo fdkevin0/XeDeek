@@ -2,7 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-use crate::flash_next::prep::ple_table::PleCacheStats;
 use crate::policy::ExpertResidencyTracker;
 use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
 use xedeek_core::ModelConfig;
@@ -11,6 +10,15 @@ use xedeek_runtime::api::GenMetrics;
 use xedeek_runtime::telemetry::{
     compute_submit_gap_ms, global_host_prober, HardwareCostMetrics, RequestResourceSnapshot,
 };
+
+/// Hit/miss counters for Layer-1 PLE N-gram cache lookups.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PleCacheStats {
+    /// Total row fetches.
+    pub lookups: u64,
+    /// Cache hits.
+    pub hits: u64,
+}
 
 /// Minimum TTL between OS `/proc` + DRM `fdinfo` + `hwmon` snapshots for `B >= 2` slot boundaries.
 pub(crate) const SLOT_PROC_CACHE_TTL: Duration = Duration::from_millis(250);
@@ -158,25 +166,8 @@ pub(crate) struct StepResourceSnapshot {
 }
 
 impl StepResourceSnapshot {
-    pub(crate) fn capture(
-        r: &ExpertResidencyTracker,
-        n: usize,
-        l0: L0Counters,
-        ple: PleCacheStats,
-    ) -> Self {
+    fn capture(r: &ExpertResidencyTracker, n: usize, l0: L0Counters, ple: PleCacheStats) -> Self {
         Self::capture_with_proc(r, n, l0, ple, global_host_prober().snapshot_request())
-    }
-    pub(crate) fn capture_in_process(
-        r: &ExpertResidencyTracker,
-        n: usize,
-        l0: L0Counters,
-        ple: PleCacheStats,
-    ) -> Self {
-        Self::capture_with_proc(r, n, l0, ple, RequestResourceSnapshot::default())
-    }
-    pub(crate) fn with_proc(mut self, proc: RequestResourceSnapshot) -> Self {
-        self.proc = proc;
-        self
     }
     pub(crate) fn capture_with_proc(
         r: &ExpertResidencyTracker,
@@ -209,10 +200,12 @@ impl StepDelta {
     pub(crate) fn between(
         before: &StepResourceSnapshot,
         after: &StepResourceSnapshot,
+        proc_pair: Option<(&RequestResourceSnapshot, &RequestResourceSnapshot)>,
         counters: StepCountersDelta,
     ) -> Self {
         let lookups = after.ple.lookups.saturating_sub(before.ple.lookups);
         let hits = after.ple.hits.saturating_sub(before.ple.hits);
+        let (p0, p1) = proc_pair.unwrap_or((&before.proc, &after.proc));
         Self {
             counters,
             residency_d: core::array::from_fn(|i| {
@@ -220,8 +213,8 @@ impl StepDelta {
             }),
             l0_d: after.l0.delta_since(&before.l0),
             ple_misses: lookups.saturating_sub(hits),
-            proc_hw: after.proc.delta_since(&before.proc),
-            cycles_d: proc_cycle_deltas(&before.proc, &after.proc),
+            proc_hw: p1.delta_since(p0),
+            cycles_d: proc_cycle_deltas(p0, p1),
         }
     }
 }
@@ -235,13 +228,31 @@ pub(crate) struct StepCountersDelta {
     cnt: [u64; 14],
 }
 
-macro_rules! counter_mutators {
-    ($(ns $ns_fn:ident [$ni:expr]),+; $(cnt $c_fn:ident [$ci:expr]),+; inc $inc_fn:ident [$ii:expr]) => {
-        $(#[inline] pub(crate) fn $ns_fn(&mut self, d: Duration) { self.live_ns[$ni] += d.as_nanos() as u64; })+
-        $(#[inline] pub(crate) fn $c_fn(&mut self, bytes: u64) { self.live_cnt[$ci] += bytes; })+
-        #[inline] pub(crate) fn $inc_fn(&mut self) { self.live_cnt[$ii] += 1; }
-    };
+/// Single per-step counter, latency, or resource observation recorded on [`EngineStepTracker`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StepEvent<'a> {
+    RouteWait(Duration),
+    CpuCold(Duration),
+    LmHead(Duration),
+    Commit(Duration),
+    EmbedRead(u64),
+    KvRestore(u64),
+    DraftPass,
+    AcceptLen(usize),
+    CpuDominance(bool),
+    FirstToken,
+    StepEmitted,
+    GpuPass(&'a PrecomputedStepBytes, usize),
+    PrefillUntracked(&'a PrecomputedStepBytes, usize, usize),
+    ProcDelta(
+        &'a RequestResourceSnapshot,
+        &'a RequestResourceSnapshot,
+        usize,
+        usize,
+    ),
+    Moe(bool, bool, [u64; 3], u64),
 }
+
 /// Per-request non-atomic step accumulator owned by `LoadedModel` (`B == 1`) and per-slot (`B >= 2`).
 #[derive(Debug, Default)]
 pub(crate) struct EngineStepTracker {
@@ -261,13 +272,20 @@ pub(crate) struct EngineStepTracker {
 }
 
 impl EngineStepTracker {
-    pub(crate) fn begin_request(
+    /// Starts a fresh request (`resume_proc = None`) or resumes a live window with `Some(proc)`.
+    pub(crate) fn start_live_window(
         &mut self,
         r: &ExpertResidencyTracker,
         n: usize,
         l0: L0Counters,
         ple: PleCacheStats,
+        resume_proc: Option<RequestResourceSnapshot>,
     ) {
+        if let Some(proc) = resume_proc {
+            (self.live_ns, self.live_cnt) = ([0; 4], [0; 14]);
+            self.live_start = Some(StepResourceSnapshot::capture_with_proc(r, n, l0, ple, proc));
+            return;
+        }
         let mut lat = std::mem::take(&mut self.step_latencies_ms);
         lat.clear();
         *self = Self {
@@ -275,10 +293,6 @@ impl EngineStepTracker {
             step_latencies_ms: lat,
             ..Self::default()
         };
-    }
-
-    pub(crate) fn begin_slot() -> Self {
-        Self::default()
     }
 
     #[inline]
@@ -300,33 +314,6 @@ impl EngineStepTracker {
         }
     }
 
-    pub(crate) fn record_proc_delta(
-        &mut self,
-        before: &RequestResourceSnapshot,
-        after: &RequestResourceSnapshot,
-        bi: usize,
-        b: usize,
-    ) {
-        self.add_proc_hw(
-            &after.delta_since(before),
-            proc_cycle_deltas(before, after),
-            bi,
-            b.max(1),
-        );
-    }
-
-    pub(crate) fn resume_live_window_with_proc(
-        &mut self,
-        r: &ExpertResidencyTracker,
-        n: usize,
-        l0: L0Counters,
-        ple: PleCacheStats,
-        proc: RequestResourceSnapshot,
-    ) {
-        self.clear_step_counters();
-        self.live_start = Some(StepResourceSnapshot::capture_with_proc(r, n, l0, ple, proc));
-    }
-
     pub(crate) fn flush_live_window(
         &mut self,
         bytes: &PrecomputedStepBytes,
@@ -338,7 +325,7 @@ impl EngineStepTracker {
     ) -> Option<RequestResourceSnapshot> {
         let start = self.live_start.take()?;
         let end = StepResourceSnapshot::capture(r, bytes.n_layers, l0, ple);
-        let delta = StepDelta::between(&start, &end, self.take_step_counters());
+        let delta = StepDelta::between(&start, &end, None, self.take_step_counters());
         self.record_delta_inner(
             &delta,
             bytes,
@@ -350,73 +337,69 @@ impl EngineStepTracker {
         Some(end.proc)
     }
 
-    counter_mutators! {
-        ns record_route_wait[0], ns record_cpu_cold[1], ns record_lm_head[2], ns record_commit[3];
-        cnt record_embed_read[12], cnt record_kv_restore[13];
-        inc record_draft_pass[10]
-    }
+    /// Records one per-step counter, latency, or resource observation into the active window.
     #[inline]
-    pub(crate) fn record_accept_len(&mut self, accepted: usize) {
-        self.accept_len_hist[accepted.min(8)] += 1;
+    pub(crate) fn record(&mut self, ev: StepEvent<'_>) {
+        match ev {
+            StepEvent::RouteWait(d) => self.live_ns[0] += d.as_nanos() as u64,
+            StepEvent::CpuCold(d) => self.live_ns[1] += d.as_nanos() as u64,
+            StepEvent::LmHead(d) => self.live_ns[2] += d.as_nanos() as u64,
+            StepEvent::Commit(d) => self.live_ns[3] += d.as_nanos() as u64,
+            StepEvent::EmbedRead(b) => self.live_cnt[12] += b,
+            StepEvent::KvRestore(b) => self.live_cnt[13] += b,
+            StepEvent::DraftPass => self.live_cnt[10] += 1,
+            StepEvent::AcceptLen(n) => self.accept_len_hist[n.min(8)] += 1,
+            StepEvent::CpuDominance(dom) => {
+                self.live_cnt[3] += 1;
+                self.live_cnt[4] += u64::from(dom);
+            }
+            StepEvent::FirstToken => self.last_emit_instant = Some(Instant::now()),
+            StepEvent::StepEmitted => {
+                let now = Instant::now();
+                if let Some(prev) = self.last_emit_instant {
+                    self.step_latencies_ms
+                        .push((now.duration_since(prev).as_secs_f64() * 1000.0) as f32);
+                }
+                self.last_emit_instant = Some(now);
+            }
+            StepEvent::GpuPass(bytes, pos) => {
+                self.live_cnt[9] += 1;
+                self.live_cnt[11] +=
+                    ((pos + 1).min(bytes.qsa_budget) as u64) * bytes.kv_bytes_per_tok;
+            }
+            StepEvent::PrefillUntracked(bytes, cached, new_tok) => {
+                self.account_prefill_untracked_inner(bytes, cached, new_tok);
+            }
+            StepEvent::ProcDelta(before, after, bi, b) => {
+                self.add_proc_hw(
+                    &after.delta_since(before),
+                    proc_cycle_deltas(before, after),
+                    bi,
+                    b.max(1),
+                );
+            }
+            StepEvent::Moe(decode, verify, [hot, cold, visits], expert_bytes) => {
+                if decode {
+                    self.live_cnt[8] += hot;
+                    self.live_cnt[0] += cold * expert_bytes;
+                } else {
+                    self.live_cnt[7] += hot;
+                    self.live_cnt[5] += cold * expert_bytes;
+                    self.live_cnt[6] += visits;
+                }
+                if verify && cold > 0 {
+                    self.live_cnt[1] += visits;
+                    self.live_cnt[2] += cold;
+                }
+            }
+        }
     }
-    #[inline]
-    pub(crate) fn mark_first_token(&mut self) {
-        self.last_emit_instant = Some(Instant::now());
-    }
-    #[inline]
-    pub(crate) fn clear_step_counters(&mut self) {
-        (self.live_ns, self.live_cnt) = ([0; 4], [0; 14]);
-    }
+
     #[inline]
     pub(crate) fn take_step_counters(&mut self) -> StepCountersDelta {
         StepCountersDelta {
             ns: std::mem::take(&mut self.live_ns),
             cnt: std::mem::take(&mut self.live_cnt),
-        }
-    }
-    #[inline]
-    pub(crate) fn record_cpu_dominance(&mut self, cpu_dom: bool) {
-        self.live_cnt[3] += 1;
-        self.live_cnt[4] += u64::from(cpu_dom);
-    }
-
-    #[inline]
-    pub(crate) fn mark_step_emitted(&mut self) {
-        let now = Instant::now();
-        if let Some(prev) = self.last_emit_instant {
-            self.step_latencies_ms
-                .push((now.duration_since(prev).as_secs_f64() * 1000.0) as f32);
-        }
-        self.last_emit_instant = Some(now);
-    }
-
-    #[inline]
-    pub(crate) fn record_gpu_pass(&mut self, bytes: &PrecomputedStepBytes, pos: usize) {
-        self.live_cnt[9] += 1;
-        self.live_cnt[11] += ((pos + 1).min(bytes.qsa_budget) as u64) * bytes.kv_bytes_per_tok;
-    }
-
-    #[inline]
-    pub(crate) fn record_moe_step(
-        &mut self,
-        is_decode: bool,
-        is_batch_verify: bool,
-        unique_hot: u64,
-        unique_cold: u64,
-        cold_visits: u64,
-        expert_bytes: u64,
-    ) {
-        if is_decode {
-            self.live_cnt[8] += unique_hot;
-            self.live_cnt[0] += unique_cold * expert_bytes;
-        } else {
-            self.live_cnt[7] += unique_hot;
-            self.live_cnt[5] += unique_cold * expert_bytes;
-            self.live_cnt[6] += cold_visits;
-        }
-        if is_batch_verify && unique_cold > 0 {
-            self.live_cnt[1] += cold_visits;
-            self.live_cnt[2] += unique_cold;
         }
     }
 
@@ -502,7 +485,7 @@ impl EngineStepTracker {
         self.acc.cnt[12] += sh(c[12]);
     }
 
-    pub(crate) fn account_prefill_untracked(
+    fn account_prefill_untracked_inner(
         &mut self,
         bytes: &PrecomputedStepBytes,
         cached_tokens: usize,

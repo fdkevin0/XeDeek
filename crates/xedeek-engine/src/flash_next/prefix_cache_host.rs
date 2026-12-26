@@ -6,14 +6,13 @@ use xedeek_l0::{DeviceArena, L0Runtime};
 
 use crate::flash_next::loader::experts::apply_prompt_hot_fill;
 use crate::flash_next::model_types::LoadedModel;
-use crate::flash_next::runtime_ops::{
-    reset_host_sparse_kv, reset_slot_state, reset_states, sync_kv_page_table_slot,
-};
+use crate::flash_next::runtime_ops::{reset_slot_state, reset_states, sync_kv_page_table_slot};
 use crate::kv::paged::QsaLayerKvBuffers;
 use crate::prefix_cache::store::{
     compute_precision_digest, format_moe_pruning_fingerprint, prefill_arith_tag, HostCacheMeta,
     PrefixCacheHost, SlotTransferMeta, SKETCH_TOP_K,
 };
+use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
 
 /// Zero-cost adapter implementing [`PrefixCacheHost`] over a mutable [`LoadedModel`] borrow.
@@ -136,10 +135,7 @@ impl PrefixCacheHost for FlashPrefixHost<'_> {
                 qi,
                 host_start_page,
                 host_pages,
-                &mut dk,
-                &mut dv,
-                &mut dks,
-                &mut dvs,
+                &mut [&mut dk, &mut dv, &mut dks, &mut dvs],
             )?;
             let (kt, st) = (
                 k_len.saturating_sub(vram_k_b),
@@ -180,7 +176,7 @@ impl PrefixCacheHost for FlashPrefixHost<'_> {
                 m.ensure_slot_host_kv_capacity(slot, snap_tokens)?;
             }
             if let Some(hsk) = m.slots[slot].host_sparse_kv.as_mut() {
-                reset_host_sparse_kv(hsk, m.max_ctx, restore_to_host);
+                hsk.reset(m.max_ctx, restore_to_host);
             }
         }
         let Some(ref mut pool) = m.kv_pool else {
@@ -219,7 +215,10 @@ impl PrefixCacheHost for FlashPrefixHost<'_> {
         if let Some(ref mut pool) = hsk.cold_pool {
             if !ks_tail.is_empty() {
                 pool.spill_layer_contiguous_pages(
-                    qi, start_page, num_pages, k_tail, v_tail, ks_tail, vs_tail,
+                    qi,
+                    start_page,
+                    num_pages,
+                    [k_tail, v_tail, ks_tail, vs_tail],
                 )?;
             }
         } else {
@@ -259,7 +258,8 @@ impl PrefixCacheHost for FlashPrefixHost<'_> {
         {
             apply_prompt_hot_fill(m, true, num_tokens)?;
         }
-        m.step_tracker.record_kv_restore(state_bytes_len as u64);
+        m.step_tracker
+            .record(StepEvent::KvRestore(state_bytes_len as u64));
         Ok(())
     }
 }

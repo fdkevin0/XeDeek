@@ -272,10 +272,7 @@ impl QsaColdBlockPool {
         &mut self,
         pos_start: usize,
         m: usize,
-        host_k: &mut [&mut [u8]],
-        host_v: &mut [&mut [u8]],
-        host_ks: &mut [&mut [u8]],
-        host_vs: &mut [&mut [u8]],
+        host: &mut [Vec<&mut [u8]>; 4],
     ) -> Result<usize, EngineError> {
         if m == 0 {
             return Ok(0);
@@ -300,7 +297,7 @@ impl QsaColdBlockPool {
         if !colliding.is_empty() {
             let mut enc = Vec::with_capacity(colliding.len() * self.num_kv_layers);
             for qi in 0..self.num_kv_layers {
-                let src = [host_k[qi] as &[u8], host_v[qi], host_ks[qi], host_vs[qi]];
+                let src = [&*host[0][qi], &*host[1][qi], &*host[2][qi], &*host[3][qi]];
                 for &(slot, old) in &colliding {
                     enc.push((
                         self.block_path(qi, old),
@@ -321,13 +318,9 @@ impl QsaColdBlockPool {
                 let paths: Vec<_> = (0..self.num_kv_layers)
                     .map(|qi| self.block_path(qi, p0))
                     .collect();
+                let [hk, hv, hks, hvs] = host;
                 for (qi, raw) in self.read_raw_batch(&paths)?.iter().enumerate() {
-                    let mut dst = [
-                        &mut *host_k[qi],
-                        &mut *host_v[qi],
-                        &mut *host_ks[qi],
-                        &mut *host_vs[qi],
-                    ];
+                    let mut dst = [&mut *hk[qi], &mut *hv[qi], &mut *hks[qi], &mut *hvs[qi]];
                     self.decode_slot_into(qi, p0, slot, raw, &mut dst)?;
                 }
             }
@@ -339,19 +332,12 @@ impl QsaColdBlockPool {
     }
 
     /// Spills contiguous logical pages `[start_page .. start_page + num_pages)` for layer `qi` to NVMe.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "cross-module NVMe spill helper accepting K/V data and scale planes"
-    )]
     pub(crate) fn spill_layer_contiguous_pages(
         &mut self,
         qi: usize,
         start_page: usize,
         num_pages: usize,
-        k_bytes: &[u8],
-        v_bytes: &[u8],
-        ks_bytes: &[u8],
-        vs_bytes: &[u8],
+        planes: [&[u8]; 4],
     ) -> Result<(), EngineError> {
         if num_pages == 0 {
             return Ok(());
@@ -359,7 +345,6 @@ impl QsaColdBlockPool {
         if qi >= self.num_kv_layers || start_page + num_pages > self.max_pages {
             return Err(KvErr("spill_layer_contiguous_pages out of bounds"));
         }
-        let planes = [k_bytes, v_bytes, ks_bytes, vs_bytes];
         let enc: Vec<_> = (0..num_pages)
             .map(|i| {
                 let lp = start_page + i;
@@ -494,30 +479,6 @@ impl QsaColdBlockPool {
             }
         }
         Ok(())
-    }
-
-    /// Reads logical pages `[start_page .. start_page + num_pages)` for layer `qi` into contiguous slices.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "copies K/V pages and scales for prefix snapshot/restore"
-    )]
-    pub(crate) fn read_logical_pages(
-        &mut self,
-        qi: usize,
-        start_page: usize,
-        num_pages: usize,
-        host_k: &[u8],
-        host_v: &[u8],
-        host_ks: &[u8],
-        host_vs: &[u8],
-        dst_k: &mut [u8],
-        dst_v: &mut [u8],
-        dst_ks: &mut [u8],
-        dst_vs: &mut [u8],
-    ) -> Result<(), EngineError> {
-        let host = [host_k, host_v, host_ks, host_vs];
-        let mut dst = [dst_k, dst_v, dst_ks, dst_vs];
-        self.read_logical_planes(qi, start_page, num_pages, host, &mut dst)
     }
 
     /// Invalidates pages strictly past `valid_end` on speculative verify rollback.
@@ -736,11 +697,11 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn prep_write(&mut self, pool: &mut QsaColdBlockPool, start: usize, cnt: usize) {
-            let [k, v, ks, vs] = &mut self.0;
-            let [mut k, mut v, mut ks, mut vs] =
-                [k, v, ks, vs].map(|p| p.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>());
-            pool.prepare_write_range(start, cnt, &mut k, &mut v, &mut ks, &mut vs)
-                .unwrap();
+            let mut pl = self
+                .0
+                .each_mut()
+                .map(|p| p.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>());
+            pool.prepare_write_range(start, cnt, &mut pl).unwrap();
         }
 
         pub(crate) fn ensure(&mut self, pool: &mut QsaColdBlockPool, qi: usize, pages: &[usize]) {
@@ -814,7 +775,7 @@ mod tests {
             vec![plane]
         });
         let [k, v, ks, vs] = host.planes_mut(0);
-        pool.spill_layer_contiguous_pages(0, 224, 32, k, v, ks, vs)
+        pool.spill_layer_contiguous_pages(0, 224, 32, [k, v, ks, vs])
             .unwrap();
         host.prep_write(&mut pool, cap, 1);
         host.ensure(&mut pool, 0, &[255]);

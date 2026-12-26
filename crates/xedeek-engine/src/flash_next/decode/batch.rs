@@ -6,6 +6,7 @@ use crate::flash_next::runtime_ops::{
 };
 use crate::flash_next::runtime_ple_lm::{readout_batch_lm, BatchLmOut, PleTarget};
 use crate::moe::GPU_VERIFY_TOPK;
+use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
 
 use super::moe::{run_flash_moe_step, FlashMoeRoutes};
@@ -52,7 +53,7 @@ pub fn forward_batch_decode_slots(
     model.ensure_mrope_pos(max_pos + 1)?;
     model
         .step_tracker
-        .record_gpu_pass(&model.step_bytes, max_pos);
+        .record(StepEvent::GpuPass(&model.step_bytes, max_pos));
     stage_token_embeddings(model, &clamped_toks, usize::MAX)?;
 
     if b == 1 {

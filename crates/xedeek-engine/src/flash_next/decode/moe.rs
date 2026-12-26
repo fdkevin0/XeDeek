@@ -6,10 +6,6 @@ use xedeek_l0::{ComputeSink, MiscKernels, MoeKernels, MoeRouterStage1SharedGuPar
 use crate::causal_target::{ExpertQuant, MAX_VERIFY_M};
 use crate::flash_next::decode::{dispatch_inject_hc_block, with_model_ctx, FlashDispatchCtx};
 use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
-use crate::flash_next::model_config_types::{
-    OP_TAG_HC_INJECT, OP_TAG_MOE_ROUTER_PACK, OP_TAG_MOE_W3_GU, OP_TAG_MOE_W4_DN,
-    OP_TAG_SHARED_EXPERT,
-};
 use crate::flash_next::model_types::{
     BatchDecodeScratch, LayerDeviceWeights, LoadedModel, MoeLayerMode, WorkspaceSlices,
 };
@@ -25,6 +21,11 @@ use crate::moe::{
     PREFILL_CHUNK_M, SIZEOF_BATCH_ROUTED_PACK,
 };
 use crate::policy::SwapDecision;
+use crate::telemetry::op_profiler::{
+    OP_TAG_HC_INJECT, OP_TAG_MOE_ROUTER_PACK, OP_TAG_MOE_W3_GU, OP_TAG_MOE_W4_DN,
+    OP_TAG_SHARED_EXPERT,
+};
+use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
 
 const MAX_FUSED_ROUTER_SHARED_INTER: i32 = 1024;
@@ -623,14 +624,13 @@ pub(crate) fn run_flash_moe_step(
             )
         })?;
         let hot_u = if is_m1 { top_k } else { (m * top_k).min(num_e) } as u64;
-        model.step_tracker.record_moe_step(
+        let eb = model.step_bytes.expert_bytes;
+        model.step_tracker.record(StepEvent::Moe(
             record_metrics,
             !is_m1 && record_metrics,
-            hot_u,
-            0,
-            0,
-            model.step_bytes.expert_bytes,
-        );
+            [hot_u, 0, 0],
+            eb,
+        ));
         return Ok(());
     }
     if let (false, true, Some(p)) = (is_m1, lcap > 0, promo_ev_pending) {
@@ -732,7 +732,9 @@ fn finish_hybrid_moe(
         .ev_route
         .wait_bounded_spin_us(xedeek_l0::event::ROUTE_SPIN_BUDGET_US)?;
     if record_metrics {
-        model.step_tracker.record_route_wait(t0.elapsed());
+        model
+            .step_tracker
+            .record(StepEvent::RouteWait(t0.elapsed()));
     }
     let (num_e, top_k, mut cold) = (
         model.config.num_experts as usize,
@@ -821,14 +823,12 @@ fn finish_cold_and_rebalance(
     work: ColdEvalWork<'_>,
     routes: FlashMoeRoutes<'_>,
 ) -> Result<(), EngineError> {
-    model.step_tracker.record_moe_step(
+    model.step_tracker.record(StepEvent::Moe(
         record_metrics,
         is_verify,
-        hot_u,
-        cold_u,
-        cold_v,
+        [hot_u, cold_u, cold_v],
         model.step_bytes.expert_bytes,
-    );
+    ));
     let (has_hot, has_sh) = (
         model.layer_hot_caps[layer] > 0,
         model.layers[layer].shared_expert().is_some(),
@@ -859,9 +859,11 @@ fn finish_cold_and_rebalance(
         let st =
             eval_and_upload_cold_dev(&model.cpu_engine, &src, spec, work, check_hot, &mut bufs)?;
         if record_metrics {
-            model.step_tracker.record_cpu_cold(st.elapsed);
+            model.step_tracker.record(StepEvent::CpuCold(st.elapsed));
             if has_hot {
-                model.step_tracker.record_cpu_dominance(st.cpu_dominated);
+                model
+                    .step_tracker
+                    .record(StepEvent::CpuDominance(st.cpu_dominated));
             }
         }
         true

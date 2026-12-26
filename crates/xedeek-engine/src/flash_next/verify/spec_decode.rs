@@ -29,6 +29,7 @@ use crate::spec_driver::{
     DraftedBurst, MtpAdaptiveKController, MtpDraftSession, RoundReport, SpecIndexes,
     SpecLoopOutcome, SpecLoopState, SpecSession, VerifyCommit,
 };
+use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
 
 /// Lossless speculative decoder pairing Target `LoadedModel` with native `Qwen4MtpRunner`.
@@ -388,7 +389,7 @@ impl SpecSession for FlashNextSpecSession<'_> {
         }
         self.mtp.truncate_kv(committed_kv);
         if self.track_metrics {
-            self.model.step_tracker.record_draft_pass();
+            self.model.step_tracker.record(StepEvent::DraftPass);
         }
         Ok(Some(DraftedBurst {
             k: ak,
@@ -428,7 +429,7 @@ impl SpecSession for FlashNextSpecSession<'_> {
             commit_verify(self.model, self.vws, emitted)?;
             let el = tc0.elapsed();
             if self.track_metrics {
-                self.model.step_tracker.record_commit(el);
+                self.model.step_tracker.record(StepEvent::Commit(el));
             }
             commit_ms = el.as_secs_f64() * 1000.0;
             self.pend_len = emitted.min(self.pend_toks.len());
@@ -481,7 +482,9 @@ impl SpecSession for FlashNextSpecSession<'_> {
         stats.total_draft_proposed += report.k;
         stats.total_draft_accepted += report.accepted;
         if self.track_metrics {
-            self.model.step_tracker.record_accept_len(report.accepted);
+            self.model
+                .step_tracker
+                .record(StepEvent::AcceptLen(report.accepted));
         }
     }
 
@@ -496,13 +499,13 @@ impl SpecSession for FlashNextSpecSession<'_> {
             .observe_bypass_round(step_ms, self.round.ctrl_bypass);
         stats.k_choice_counts[0] += 1;
         if self.track_metrics {
-            self.model.step_tracker.record_accept_len(0);
+            self.model.step_tracker.record(StepEvent::AcceptLen(0));
         }
     }
 
     fn on_batch_emitted(&mut self, _emitted: usize) {
         if self.track_metrics {
-            self.model.step_tracker.mark_step_emitted();
+            self.model.step_tracker.record(StepEvent::StepEmitted);
         }
     }
 

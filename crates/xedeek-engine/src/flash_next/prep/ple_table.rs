@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::policy::dequantize_ple_w4a16_row;
+use crate::telemetry::PleCacheStats;
 use crate::EngineError;
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 use xedeek_core::IMAGE_PAD_TOKEN_ID;
@@ -527,15 +528,6 @@ pub fn compute_ple_global_rows(
 }
 
 const PREFETCH_UNREAD_BIT: u64 = 1u64 << 63;
-
-/// Hit/miss counters for [`PleCache`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PleCacheStats {
-    /// Total row fetches.
-    pub lookups: u64,
-    /// Cache hits.
-    pub hits: u64,
-}
 
 /// 8-way set-associative FP16 cache for Layer-1 PLE N-gram tables.
 #[derive(Clone, Debug)]

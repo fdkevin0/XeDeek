@@ -5,7 +5,8 @@ use crate::flash_next::model_config_types::{
     ColdExpertBackingOverride, MAX_FLASH_NEXT_BATCH_SIZE, MAX_PCIE_MISSES,
 };
 use crate::flash_next::prep::ple_table::{PLE_CACHE_SETS, PLE_CACHE_WAYS};
-use crate::flash_next::prep::qsa_cold_pool::{
+use crate::kv::tiered::host_sparse::host_sparse_kv_vram_cap_for_layers;
+use crate::kv::tiered::qsa_cold_pool::{
     DEFAULT_QSA_COLD_WINDOW_PAGES, DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
 };
 use crate::kv::KV_PAGE_TOKENS;
@@ -23,18 +24,6 @@ use xedeek_hf::{HfDirManifest, HfDynamicHcMeta, PleRamQuant};
 
 /// Device VRAM arena sub-allocation alignment (`256 B`).
 pub const VRAM_ARENA_ALIGN: usize = 256;
-/// Maximum KV tokens retained in VRAM when `host_sparse_kv` is enabled (`16,384`).
-pub const HOST_SPARSE_KV_VRAM_CAP_TOKENS: usize = 16_384;
-
-/// Returns the VRAM KV token cap for `num_kv_layers` QSA layers (`32,768` when `<= 7`, `16,384` otherwise).
-#[must_use]
-pub const fn host_sparse_kv_vram_cap_for_layers(num_kv_layers: usize) -> usize {
-    if num_kv_layers <= 7 {
-        HOST_SPARSE_KV_VRAM_CAP_TOKENS * 2
-    } else {
-        HOST_SPARSE_KV_VRAM_CAP_TOKENS
-    }
-}
 
 /// Cold-start calibrated 48-layer marginal-gain slot weights for Qwen3.8-Flash-Next 180B.
 pub const QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS: [f32; 48] = [

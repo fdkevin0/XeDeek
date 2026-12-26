@@ -25,7 +25,7 @@ use crate::flash_next::model_types::{
     DevSlice, DynamicHcDeviceWeights, HcLayerWeights, LayerDeviceWeights, QsaLayerDeviceWeights,
     SharedExpertWeights, TokenMixerDeviceWeights,
 };
-use crate::flash_next::prep::kv_paged::KvPageLayout;
+use crate::kv::paged::KvPageLayout;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::moe::{
     alloc_hot_experts, upload_initial_hot_experts, HotExpertSlices, OwnedLayerExperts,

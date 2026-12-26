@@ -44,9 +44,12 @@ pub(crate) mod lm_head;
 pub(crate) mod model_loader;
 pub(crate) mod models;
 pub(crate) mod moe;
+#[path = "device/multimodal.rs"]
+pub(crate) mod multimodal;
 pub mod policy;
 pub(crate) mod prefix_cache;
 pub(crate) mod spec_driver;
+pub(crate) mod telemetry;
 
 pub use models::{cpu_ref, gpt_oss, inkling, mla_moe, nemochonk, paged_causal};
 
@@ -62,27 +65,30 @@ pub use flash_next::decode::{
 pub use flash_next::loader::load_flash_next_model;
 pub use flash_next::model_config_types::{PrefillParityMode, MAX_PCIE_MISSES};
 pub use flash_next::model_types::{ColdExpertBackingOverride, FlashNextLoadOptions, PleRamQuant};
-pub use flash_next::op_profiler::{OpClass, OpProfileEntry, OpProfileReport};
 pub use flash_next::prefill::prefill_tokens;
 pub use flash_next::prep::{
-    compute_ple_global_rows, dhc_block_weight_bytes, estimate_vram_budget, gather_host_kv_tokens,
-    host_sparse_kv_vram_cap_for_layers, plan_nonuniform_hot_caps, summarize_manifest_dhc,
-    HostSparseKvPlan, HostSparseKvSlotCache, KvPageLayout, KvSlotAllocator, ManifestDhcSummary,
-    PleCache, PleCacheStats, PleCompressedFormat, PleMetaBlob, PleMmapSpan, PleNgramWindow,
-    PleTableBacking, SparseSlotCacheStats, VramBudgetEstimate, VramBudgetParams,
-    HOST_SPARSE_KV_VRAM_CAP_TOKENS, KV_PAGE_TOKENS, PLE_CACHE_SETS, PLE_CACHE_WAYS,
+    compute_ple_global_rows, dhc_block_weight_bytes, estimate_vram_budget,
+    plan_nonuniform_hot_caps, summarize_manifest_dhc, ManifestDhcSummary, PleCache,
+    PleCompressedFormat, PleMetaBlob, PleMmapSpan, PleNgramWindow, PleTableBacking,
+    VramBudgetEstimate, VramBudgetParams, PLE_CACHE_SETS, PLE_CACHE_WAYS,
     QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS, VRAM_ARENA_ALIGN,
 };
 pub use flash_next::runtime_ops::reset_states;
 pub use flash_next::spec_decode;
 pub use flash_next_actor::FlashNextRunner;
-pub use kv::build_checkpoints;
+pub use kv::paged::{KvPageLayout, KvSlotAllocator};
+pub use kv::tiered::{
+    gather_host_kv_tokens, host_sparse_kv_vram_cap_for_layers, HostSparseKvPlan,
+    HostSparseKvSlotCache, SparseSlotCacheStats, HOST_SPARSE_KV_VRAM_CAP_TOKENS,
+};
+pub use kv::{build_checkpoints, KV_PAGE_TOKENS};
 pub use linear_dispatch::{LinearWeight, WeightQuant};
 pub use moe::PREFILL_CHUNK_M;
 pub use policy::{
     compute_auto_vram_cap_bytes, CALIBRATED_MIN_VRAM_RESERVE_BYTES, DEFAULT_VRAM_HEADROOM_BYTES,
     MIN_VRAM_DRIVER_RESERVE_BYTES,
 };
+pub use telemetry::{OpClass, OpProfileEntry, OpProfileReport, PleCacheStats};
 
 use crate::kv::KvError;
 use crate::policy::PolicyError;

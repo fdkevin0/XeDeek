@@ -54,33 +54,6 @@ pub use crate::moe::PREFILL_CHUNK_M;
 /// Maximum PCIe cold-miss staging slots per prefill wave (`16`).
 pub const MAX_PCIE_MISSES: usize = 16;
 
-/// Dynamic Hyper-Connections (`dhc4_fused_2k`: split into `dhc_down` vs `dhc_up` by kernel name).
-pub const OP_TAG_DHC: u8 = 1;
-/// Hyper-Connections residual block injection (`hc_block_inject`, `hc_dual_block_inject_with_residual`).
-pub const OP_TAG_HC_INJECT: u8 = 2;
-/// GDN QKV + Z input projection.
-pub const OP_TAG_GDN_QKV_Z: u8 = 3;
-/// GDN A/B projection + causal Conv1D + SiLU.
-pub const OP_TAG_GDN_AB_CONV: u8 = 4;
-/// GDN linear recurrent state update step.
-pub const OP_TAG_GDN_RECURRENT: u8 = 5;
-/// GDN output projection.
-pub const OP_TAG_GDN_OUT: u8 = 6;
-/// QSA full-attention layers (QKV/gate/idx proj + QKNorm/RoPE/KV-write + indexer + GQA decode + O-proj).
-pub const OP_TAG_QSA_ALL: u8 = 7;
-/// MoE router top-k + device hot-pack builder.
-pub const OP_TAG_MOE_ROUTER_PACK: u8 = 8;
-/// MoE routed experts gate+up+SwiGLU (W3A16 or W4A16).
-pub const OP_TAG_MOE_W3_GU: u8 = 9;
-/// MoE routed experts down projection + weighted accumulate (W4A16 or W3A16).
-pub const OP_TAG_MOE_W4_DN: u8 = 10;
-/// Shared expert gate+up+SiLU and down projection.
-pub const OP_TAG_SHARED_EXPERT: u8 = 11;
-/// Layer-1 PLE N-gram projection + gate/conv/add + embedding staging.
-pub const OP_TAG_PLE_EMBED: u8 = 12;
-/// Final LM head projection + GPU argmax.
-pub const OP_TAG_LM_HEAD_ARGMAX: u8 = 13;
-
 /// Options controlling model loading and heterogeneous execution.
 #[derive(Debug, Clone)]
 pub struct FlashNextLoadOptions {

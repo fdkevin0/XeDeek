@@ -64,7 +64,7 @@ pub(super) fn map_cold_slots(
             let mut offset = (next - hot_slots) * lens.total_bytes();
             for (k, bytes) in src.view_raw_bytes(eid, lens)?.into_iter().enumerate() {
                 planes[k * n + next] =
-                    crate::flash_next::runtime_ops::pinned_addr(&host) + offset as u64;
+                    crate::kv::tiered::host_sparse::pinned_addr(&host) + offset as u64;
                 host.as_bytes_mut()[offset..offset + bytes.len()].copy_from_slice(bytes);
                 offset += bytes.len();
             }

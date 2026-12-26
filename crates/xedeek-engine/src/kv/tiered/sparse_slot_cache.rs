@@ -1,6 +1,6 @@
 //! Pinned-Clock sparse VRAM KV slot cache and host paged KV gather routine.
 
-use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
+use crate::kv::KV_PAGE_TOKENS;
 use crate::EngineError;
 use EngineError::SparseSlotCache as CacheErr;
 
@@ -264,11 +264,15 @@ fn gather_kv_pairs_core(
     (sk, sks, sv, svs): KvSrc<'_>,
     (dk, dks, dv, dvs): &mut KvDst<'_>,
     pairs: impl Iterator<Item = (usize, usize)>,
-    (max_src, max_dst, n_kvh, hd): (usize, usize, usize, usize),
+    bounds: Option<(usize, usize)>,
+    (n_kvh, hd): (usize, usize),
 ) -> Result<(), EngineError> {
     if n_kvh == 0 || hd == 0 {
         return Err(CacheErr("n_kv_heads and head_dim must be > 0"));
     }
+    let Some((max_src, max_dst)) = bounds else {
+        return Ok(());
+    };
     let min_s = ((max_src / KV_PAGE_TOKENS) + 1) * n_kvh * KV_PAGE_TOKENS;
     let min_d = ((max_dst / KV_PAGE_TOKENS) + 1) * n_kvh * KV_PAGE_TOKENS;
     if sks.len() < min_s || svs.len() < min_s || sk.len() < min_s * hd || sv.len() < min_s * hd {
@@ -298,7 +302,7 @@ pub(crate) fn gather_kv_byte_pairs(
     src: [&[u8]; 4],
     dst: &mut [&mut [u8]; 4],
     pairs: &[(usize, usize)],
-    (n_kvh, hd): (usize, usize),
+    dims: (usize, usize),
 ) -> Result<(), EngineError> {
     let [dk, dv, dks, dvs] = dst;
     let sks = bytemuck::try_cast_slice(src[2]).map_err(|_| CacheErr("unaligned KV scale slice"))?;
@@ -307,7 +311,19 @@ pub(crate) fn gather_kv_byte_pairs(
         .map_err(|_| CacheErr("unaligned mutable KV scale slice"))?;
     let dvs = bytemuck::try_cast_slice_mut(dvs)
         .map_err(|_| CacheErr("unaligned mutable KV scale slice"))?;
-    gather_host_kv_token_pairs(src[0], sks, src[1], svs, dk, dks, dv, dvs, pairs, n_kvh, hd)
+    let bounds = (!pairs.is_empty()).then(|| {
+        pairs
+            .iter()
+            .fold((0, 0), |(ms, md), &(s, d)| (ms.max(s), md.max(d)))
+    });
+    let mut dst_t = (&mut **dk, dks, &mut **dv, dvs);
+    gather_kv_pairs_core(
+        (src[0], sks, src[1], svs),
+        &mut dst_t,
+        pairs.iter().copied(),
+        bounds,
+        dims,
+    )
 }
 
 /// Gathers `selected_positions` from paged Q8_0 host KV storage into contiguous staging pages.
@@ -330,13 +346,6 @@ pub fn gather_host_kv_tokens(
     n_kv_heads: usize,
     head_dim: usize,
 ) -> Result<(), EngineError> {
-    if selected_positions.is_empty() {
-        return if n_kv_heads == 0 || head_dim == 0 {
-            Err(CacheErr("n_kv_heads and head_dim must be > 0"))
-        } else {
-            Ok(())
-        };
-    }
     let max_src = selected_positions.iter().try_fold(0usize, |m, &p| {
         usize::try_from(p)
             .map(|u| m.max(u))
@@ -347,48 +356,12 @@ pub fn gather_host_kv_tokens(
         .iter()
         .enumerate()
         .map(|(i, &p)| (p as usize, i));
+    let bounds = (!selected_positions.is_empty()).then(|| (max_src, selected_positions.len() - 1));
     gather_kv_pairs_core(
         (src_k_pages, src_k_scales, src_v_pages, src_v_scales),
         &mut dst,
         pairs,
-        (max_src, selected_positions.len() - 1, n_kv_heads, head_dim),
-    )
-}
-
-/// Scatters `(src_phys_pos, dst_packed_idx)` token pairs from paged Q8_0 host KV storage
-/// into exact destination slots of contiguous staging pages.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "scatters K/V data and scales for chunked NVMe-streamed sparse KV gathers"
-)]
-pub fn gather_host_kv_token_pairs(
-    src_k_pages: &[u8],
-    src_k_scales: &[u16],
-    src_v_pages: &[u8],
-    src_v_scales: &[u16],
-    dst_k_pages: &mut [u8],
-    dst_k_scales: &mut [u16],
-    dst_v_pages: &mut [u8],
-    dst_v_scales: &mut [u16],
-    src_dst_pairs: &[(usize, usize)],
-    n_kv_heads: usize,
-    head_dim: usize,
-) -> Result<(), EngineError> {
-    if src_dst_pairs.is_empty() {
-        return if n_kv_heads == 0 || head_dim == 0 {
-            Err(CacheErr("n_kv_heads and head_dim must be > 0"))
-        } else {
-            Ok(())
-        };
-    }
-    let (ms, md) = src_dst_pairs
-        .iter()
-        .fold((0, 0), |(ms, md), &(s, d)| (ms.max(s), md.max(d)));
-    let mut dst = (dst_k_pages, dst_k_scales, dst_v_pages, dst_v_scales);
-    gather_kv_pairs_core(
-        (src_k_pages, src_k_scales, src_v_pages, src_v_scales),
-        &mut dst,
-        src_dst_pairs.iter().copied(),
-        (ms, md, n_kv_heads, head_dim),
+        bounds,
+        (n_kv_heads, head_dim),
     )
 }

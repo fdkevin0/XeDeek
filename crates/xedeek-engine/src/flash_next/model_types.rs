@@ -12,21 +12,20 @@ pub use crate::flash_next::model_config_types::{
     ColdExpertBackingOverride, DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions,
     LinearWeight, PleRamQuant, WeightQuant, MAX_FLASH_NEXT_BATCH_SIZE,
 };
-use crate::flash_next::prep::kv_paged::{KvPageLayout, KvSlotAllocator, KV_PAGE_TOKENS};
 use crate::flash_next::prep::ple_table::{PleCache, PleMetaBlob, PleTableBacking};
-use crate::flash_next::prep::qsa_cold_pool::QsaColdBlockPool;
-use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
-use crate::flash_next::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::gdn::GdnLayerWeights;
-use crate::kv::paged::{MultiSlotPagePool, QsaLayerKvBuffers};
+use crate::kv::paged::{KvSlotAllocator, MultiSlotPagePool, QsaLayerKvBuffers};
+use crate::kv::tiered::host_sparse::QsaHostSparseKv;
 pub(crate) use crate::moe::HostColdLayerSource;
 pub use crate::moe::HostLayerColdExperts;
 use crate::moe::{
     ColdMoeSpec, HotExpertSlices, MoeActivation, PrefillMoeScratch, SIZEOF_LBL_MOE_WAVE_META,
     SIZEOF_PREFILL_MOE_META,
 };
+use crate::multimodal::{ActiveMultimodalState, MropeShape};
 use crate::policy::hot_order::save_persisted_hot_order;
 use crate::policy::ExpertResidencyTracker;
+use crate::telemetry::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::EngineError;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::ModelConfig;
@@ -285,192 +284,6 @@ impl RoutedExperts {
         match self {
             Self::Hybrid(host) => Some(host),
             Self::Direct { .. } => None,
-        }
-    }
-}
-
-/// Optional host-pinned sparse KV mirror used when `max_ctx > qsa_vram_cap_tokens`.
-pub struct QsaHostSparseKv {
-    pub(crate) host_layout: KvPageLayout,
-    pub(crate) host_cap_tokens: usize,
-    pub(crate) host_k_pages: Vec<PinnedHostBuffer>,
-    pub(crate) host_v_pages: Vec<PinnedHostBuffer>,
-    pub(crate) host_k_scales: Vec<PinnedHostBuffer>,
-    pub(crate) host_v_scales: Vec<PinnedHostBuffer>,
-    pub(crate) d_host_page_table: DeviceBuffer,
-    pub(crate) d_read_page_table: Option<DeviceBuffer>,
-    pub(crate) cold_pool: Option<QsaColdBlockPool>,
-    pub(crate) stage_k_pages: PinnedHostBuffer,
-    pub(crate) stage_v_pages: PinnedHostBuffer,
-    pub(crate) stage_k_scales: PinnedHostBuffer,
-    pub(crate) stage_v_scales: PinnedHostBuffer,
-    pub(crate) h_qsa_indices: PinnedHostBuffer,
-    pub(crate) h_qsa_count: PinnedHostBuffer,
-    pub(crate) h_qsa_upload_buf: Option<PinnedHostBuffer>,
-    pub(crate) qsa_sel_scratch: Vec<i32>,
-    pub(crate) slot_caches: Vec<HostSparseKvSlotCache>,
-    pub(crate) slot_cache_begin: usize,
-    pub(crate) migrated: bool,
-}
-
-impl QsaHostSparseKv {
-    /// Minimum demand-sized host KV allocation floor (`65,536` tokens).
-    pub(crate) const MIN_HOST_BACKING_TOKENS: usize = 65_536;
-
-    pub(crate) fn target_host_backing_tokens(needed_tokens: usize, max_tokens: usize) -> usize {
-        let desired = needed_tokens.max(Self::MIN_HOST_BACKING_TOKENS.min(max_tokens));
-        desired
-            .checked_next_power_of_two()
-            .unwrap_or(max_tokens)
-            .min(max_tokens)
-            .max(1)
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn is_nvme_streaming(&self) -> bool {
-        self.cold_pool.is_some()
-    }
-
-    /// Lazily allocates or grows pinned Host-USM KV backing buffers to cover `needed_tokens`.
-    pub(crate) fn ensure_host_backing_capacity(
-        &mut self,
-        ctx: &L0Context,
-        needed_tokens: usize,
-    ) -> Result<(), EngineError> {
-        let n_kv = self.host_layout.num_kv_layers;
-        if n_kv == 0 {
-            return Ok(());
-        }
-        let (target_pages, new_cap_tokens) = if let Some(ref pool) = self.cold_pool {
-            if self.host_k_pages.len() == n_kv {
-                return Ok(());
-            }
-            (pool.window_pages(), self.host_layout.max_tokens)
-        } else {
-            if self.host_k_pages.len() == n_kv && needed_tokens <= self.host_cap_tokens {
-                return Ok(());
-            }
-            let target_tokens =
-                Self::target_host_backing_tokens(needed_tokens, self.host_layout.max_tokens);
-            let pages = target_tokens
-                .div_ceil(KV_PAGE_TOKENS)
-                .min(self.host_layout.max_pages)
-                .max(1);
-            (pages, pages * KV_PAGE_TOKENS)
-        };
-        let page_stride = target_pages * self.host_layout.num_kv_heads * KV_PAGE_TOKENS;
-        let data_bytes = page_stride * self.host_layout.data_bytes_per_ht;
-        let scale_bytes = page_stride * self.host_layout.scale_halves_per_ht * 2;
-
-        if self.host_k_pages.is_empty() {
-            let alloc_vec = |bytes: usize| -> Result<Vec<PinnedHostBuffer>, EngineError> {
-                (0..n_kv)
-                    .map(|_| Ok(PinnedHostBuffer::alloc_aligned(ctx, bytes)?))
-                    .collect()
-            };
-            self.host_k_pages = alloc_vec(data_bytes)?;
-            self.host_v_pages = alloc_vec(data_bytes)?;
-            self.host_k_scales = alloc_vec(scale_bytes)?;
-            self.host_v_scales = alloc_vec(scale_bytes)?;
-            self.host_cap_tokens = new_cap_tokens;
-            return Ok(());
-        }
-
-        let grow_buf = |slot: &mut PinnedHostBuffer, new_bytes: usize| -> Result<(), EngineError> {
-            let mut next = PinnedHostBuffer::alloc_aligned(ctx, new_bytes)?;
-            let copy_len = slot.len().min(new_bytes);
-            next.as_bytes_mut()[..copy_len].copy_from_slice(&slot.as_bytes()[..copy_len]);
-            *slot = next;
-            Ok(())
-        };
-        for i in 0..n_kv {
-            grow_buf(&mut self.host_k_pages[i], data_bytes)?;
-            grow_buf(&mut self.host_v_pages[i], data_bytes)?;
-            grow_buf(&mut self.host_k_scales[i], scale_bytes)?;
-            grow_buf(&mut self.host_v_scales[i], scale_bytes)?;
-        }
-        self.host_cap_tokens = new_cap_tokens;
-        Ok(())
-    }
-
-    pub(crate) fn prepare_cold_write_range(
-        &mut self,
-        pos_start: usize,
-        m: usize,
-    ) -> Result<usize, EngineError> {
-        let Some(ref mut pool) = self.cold_pool else {
-            return Ok(0);
-        };
-        fn as_slices(v: &mut [PinnedHostBuffer]) -> Vec<&mut [u8]> {
-            v.iter_mut().map(PinnedHostBuffer::as_bytes_mut).collect()
-        }
-        let (mut hk, mut hv, mut hks, mut hvs) = (
-            as_slices(&mut self.host_k_pages),
-            as_slices(&mut self.host_v_pages),
-            as_slices(&mut self.host_k_scales),
-            as_slices(&mut self.host_v_scales),
-        );
-        pool.prepare_write_range(pos_start, m, &mut hk, &mut hv, &mut hks, &mut hvs)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "copies K/V pages and scales from either contiguous Host-USM or NVMe cold pool"
-    )]
-    pub(crate) fn read_logical_kv_pages(
-        &mut self,
-        qi: usize,
-        start_page: usize,
-        num_pages: usize,
-        dst_k: &mut [u8],
-        dst_v: &mut [u8],
-        dst_ks: &mut [u8],
-        dst_vs: &mut [u8],
-    ) -> Result<(), EngineError> {
-        if num_pages == 0 {
-            return Ok(());
-        }
-        if let Some(ref mut pool) = self.cold_pool {
-            return pool.read_logical_pages(
-                qi,
-                start_page,
-                num_pages,
-                self.host_k_pages[qi].as_bytes(),
-                self.host_v_pages[qi].as_bytes(),
-                self.host_k_scales[qi].as_bytes(),
-                self.host_v_scales[qi].as_bytes(),
-                dst_k,
-                dst_v,
-                dst_ks,
-                dst_vs,
-            );
-        }
-        let page_k_b =
-            self.host_layout.num_kv_heads * KV_PAGE_TOKENS * self.host_layout.data_bytes_per_ht;
-        let page_s_b = self.host_layout.num_kv_heads
-            * KV_PAGE_TOKENS
-            * self.host_layout.scale_halves_per_ht
-            * 2;
-        let (k0, k_len, s0, s_len) = (
-            start_page * page_k_b,
-            num_pages * page_k_b,
-            start_page * page_s_b,
-            num_pages * page_s_b,
-        );
-        dst_k[..k_len].copy_from_slice(&self.host_k_pages[qi].as_bytes()[k0..k0 + k_len]);
-        dst_v[..k_len].copy_from_slice(&self.host_v_pages[qi].as_bytes()[k0..k0 + k_len]);
-        dst_ks[..s_len].copy_from_slice(&self.host_k_scales[qi].as_bytes()[s0..s0 + s_len]);
-        dst_vs[..s_len].copy_from_slice(&self.host_v_scales[qi].as_bytes()[s0..s0 + s_len]);
-        Ok(())
-    }
-
-    pub(crate) fn invalidate_from(&mut self, valid_end: usize) {
-        for sc in &mut self.slot_caches {
-            sc.invalidate_from(valid_end as i32);
-        }
-        if let Some(ref mut pool) = self.cold_pool {
-            pool.invalidate_from_pos(valid_end);
         }
     }
 }
@@ -770,7 +583,7 @@ pub struct LoadedModel {
     /// Maximum concurrent continuous-batching slots (`1..=8`).
     pub max_batch_size: usize,
     pub(crate) batch_scratch: Option<BatchDecodeScratch>,
-    pub(crate) active_multimodal: Option<crate::flash_next::multimodal::ActiveMultimodalState>,
+    pub(crate) active_multimodal: Option<ActiveMultimodalState>,
     /// Model cold-load duration in milliseconds.
     pub load_ms: f64,
 }
@@ -856,7 +669,7 @@ impl LoadedModel {
     pub(crate) fn rope_addrs(&self) -> (u64, u64) {
         self.active_multimodal.as_ref().map_or(
             (self.ws.rope_cos.addr(), self.ws.rope_sin.addr()),
-            crate::flash_next::multimodal::ActiveMultimodalState::rope_addrs,
+            ActiveMultimodalState::rope_addrs,
         )
     }
 
@@ -886,10 +699,10 @@ impl LoadedModel {
             .clamp(prompt_len, self.max_ctx);
         let ctx = self.runtime.context().clone();
         let list = self.runtime.compute()?;
-        let mm = crate::flash_next::multimodal::ActiveMultimodalState::build(
+        let mm = ActiveMultimodalState::build(
             &ctx,
             list,
-            crate::flash_next::multimodal::MropeShape {
+            MropeShape {
                 prompt_len,
                 cap_tokens,
                 half_rot,

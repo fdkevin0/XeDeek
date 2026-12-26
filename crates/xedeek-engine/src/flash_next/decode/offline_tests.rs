@@ -19,9 +19,9 @@ use crate::flash_next::model_types::{
     BaseWsSlices, DevSlice, DynamicHcDeviceWeights, HcLayerWeights, LayerDeviceWeights,
     QsaLayerDeviceWeights, SharedExpertWeights, TokenMixerDeviceWeights, WorkspaceSlices,
 };
-use crate::flash_next::prep::kv_paged::KvPageLayout;
 use crate::flash_next::runtime_ple_lm::{dispatch_ple_gpu_kernels, PleGpuWeights};
 use crate::gdn::{GdnLayerWeights, GdnRecurrentMode, GdnStepArgs};
+use crate::kv::paged::KvPageLayout;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::models::causal::open_offline_catalog_and_sink;
 use crate::moe::{

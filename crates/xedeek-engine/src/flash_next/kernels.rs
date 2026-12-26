@@ -8,9 +8,9 @@ use xedeek_l0::{
 };
 
 use crate::causal_target::DevSlice;
-use crate::flash_next::model_config_types::OP_TAG_QSA_ALL;
 use crate::flash_next::model_types::{QsaLayerDeviceWeights, WorkspaceSlices};
 use crate::linear_dispatch::{dispatch_qkv_nvfp4_arena, LinearWeightRef, WeightQuant};
+use crate::telemetry::op_profiler::OP_TAG_QSA_ALL;
 
 /// Dispatches Flash-Next QSA input projections (`qkv`, optional `attn_gate`, optional `idx_qk`),
 /// returning `(has_gate, has_idx)`.

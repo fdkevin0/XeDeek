@@ -35,10 +35,10 @@ use crate::flash_next::model_types::{
     RuntimeStaging, WeightQuant, MAX_FLASH_NEXT_BATCH_SIZE,
 };
 use crate::flash_next::prep::budget::{
-    estimate_vram_budget_slots, host_sparse_kv_vram_cap_for_layers, plan_nonuniform_hot_caps,
-    summarize_manifest_dhc, ColdExpertBacking, HostMemoryInput, HostMemoryPlan, VramBudgetParams,
+    estimate_vram_budget_slots, plan_nonuniform_hot_caps, summarize_manifest_dhc,
+    ColdExpertBacking, HostMemoryInput, HostMemoryPlan, VramBudgetParams,
 };
-use crate::flash_next::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
+use crate::kv::tiered::host_sparse::host_sparse_kv_vram_cap_for_layers;
 use crate::kv::PrefillPlan;
 use crate::moe::{
     PrefillMoeScratch, RoutedPack, GPU_VERIFY_TOPK, PREFILL_CHUNK_M, SIZEOF_PREFILL_MOE_META,
@@ -48,6 +48,7 @@ use crate::policy::{
     compute_auto_vram_cap_bytes, ExpertResidencyConfig, ExpertResidencyTracker,
     DEFAULT_VRAM_HEADROOM_BYTES,
 };
+use crate::telemetry::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::EngineError;
 
 const NO_WAIT: &[&Event] = &[];

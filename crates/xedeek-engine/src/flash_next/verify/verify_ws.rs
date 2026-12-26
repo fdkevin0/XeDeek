@@ -719,7 +719,7 @@ impl VerifyWorkspace {
         if std::mem::take(&mut self.qsa_snap.straddled_migration)
             && valid_end <= model.qsa_vram_cap_tokens
         {
-            crate::flash_next::sparse_qsa::restore_vram_kv_prefix_from_host(model, valid_end)?;
+            crate::flash_next::decode::restore_vram_kv_prefix_from_host(model, valid_end)?;
         } else if let Some(hsk) = model.slots[0]
             .host_sparse_kv
             .as_mut()

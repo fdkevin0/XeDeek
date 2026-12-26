@@ -14,7 +14,7 @@ use crate::EngineError;
 
 const SPATIAL_MERGE_SIZE: u32 = 2;
 
-/// Active per-request multimodal state attached to [`LoadedModel`](super::model_types::LoadedModel).
+/// Active per-request multimodal state for M-RoPE cos/sin tables and visual embedding overlay.
 pub(crate) struct ActiveMultimodalState {
     pub(crate) inputs: Vec<MultimodalEmbedding>,
     d_rope_cos: DeviceBuffer,
