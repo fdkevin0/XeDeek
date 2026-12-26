@@ -33,18 +33,24 @@ fn gpt_oss_cfg() -> ModelConfig {
         // the `d_norm_pad_m1` fast path at M=1 and `zero_pad_rows_f16` at M=16.
         hidden_size: 320,
         intermediate_size: 256,
-        moe_intermediate_size: 256,
         num_attention_heads: 4,
         num_key_value_heads: 2,
         head_dim: GPT_OSS_HEAD_DIM as u32,
-        num_experts: 8,
-        num_experts_per_tok: 2,
-        swa_window_size: 128,
-        global_attn_stride: 2,
-        swiglu_limit: 7.0,
         vocab_size: 1024,
         active_lm_head_vocab: 1024,
         max_position_embeddings: MAX_CTX as u32,
+        mixer: xedeek_core::TokenMixerConfig {
+            swa_window_size: 128,
+            global_attn_stride: 2,
+            ..Default::default()
+        },
+        moe: xedeek_core::MoeConfig {
+            moe_intermediate_size: 256,
+            num_experts: 8,
+            num_experts_per_tok: 2,
+            swiglu_limit: 7.0,
+            ..Default::default()
+        },
         ..ModelConfig::default()
     }
 }
@@ -89,7 +95,7 @@ impl SyntheticGptOssHarness {
         let pad_k = (cfg.hidden_size as usize).next_multiple_of(128);
         assert!(pad_k > cfg.hidden_size as usize);
         let full_pages = MAX_CTX.div_ceil(GPT_OSS_KV_PAGE_TOKENS);
-        let swa_pages = (cfg.swa_window_size as usize + 512).div_ceil(GPT_OSS_KV_PAGE_TOKENS);
+        let swa_pages = (cfg.mixer.swa_window_size as usize + 512).div_ceil(GPT_OSS_KV_PAGE_TOKENS);
         let swa_ring_cap = (swa_pages * GPT_OSS_KV_PAGE_TOKENS) as i32;
         let windows: Vec<_> = plan
             .layers
@@ -120,7 +126,7 @@ impl SyntheticGptOssHarness {
             slot_table: sink
                 .alloc(
                     "gpt_oss_slot_table",
-                    (cfg.num_experts as usize * 2).max(64) as u64,
+                    (cfg.moe.num_experts as usize * 2).max(64) as u64,
                 )
                 .unwrap(),
         };
@@ -179,11 +185,11 @@ impl SyntheticGptOssHarness {
     ) -> (DeviceArena, Vec<GptOssLayer>) {
         let (h, inter, q_dim, qkv_dim, n_heads, num_e) = (
             cfg.hidden_size as usize,
-            cfg.moe_intermediate_size as usize,
+            cfg.moe.moe_intermediate_size as usize,
             cfg.q_dim() as usize,
             cfg.qkv_dim() as usize,
             cfg.num_attention_heads as usize,
-            cfg.num_experts as usize,
+            cfg.moe.num_experts as usize,
         );
         let lens = ExpertByteLens::compute(ExpertQuant::Mxfp4G32, ExpertQuant::Mxfp4G32, h, inter);
         let q = WeightQuant::Q8G128;

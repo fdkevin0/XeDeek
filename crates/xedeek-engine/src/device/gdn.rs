@@ -54,8 +54,8 @@ pub const fn gdn_layer_state_bytes(cfg: &ModelConfig) -> (usize, usize) {
     gdn_slot_state_bytes(
         1,
         cfg.gdn_qkv_dim() as usize,
-        cfg.gdn_num_v_heads as usize,
-        cfg.gdn_head_dim as usize,
+        cfg.mixer.gdn_num_v_heads as usize,
+        cfg.mixer.gdn_head_dim as usize,
     )
 }
 
@@ -71,9 +71,9 @@ pub(crate) fn load_gdn_layer_pass(
         cfg.hidden_size as usize,
         cfg.gdn_qkv_dim() as usize,
         cfg.gdn_v_dim() as usize,
-        cfg.gdn_num_v_heads as usize,
-        cfg.gdn_head_dim as usize,
-        cfg.gdn_conv_k as usize,
+        cfg.mixer.gdn_num_v_heads as usize,
+        cfg.mixer.gdn_head_dim as usize,
+        cfg.mixer.gdn_conv_k as usize,
     );
     let (qkv_k, z_k) = (
         p.key("linear_attn.in_proj_qkv").into_owned(),
@@ -217,7 +217,7 @@ pub(crate) fn dispatch_gdn_core<S: ComputeSink + ?Sized>(
     let (hidden, gdn_qkv, gdn_vh) = (
         env.cfg.hidden_size as i32,
         env.cfg.gdn_qkv_dim() as i32,
-        env.cfg.gdn_num_v_heads as i32,
+        env.cfg.mixer.gdn_num_v_heads as i32,
     );
     let gdn_k = GdnKernels::new(env.catalog);
     if let Some(tags) = env.profile_tags {
@@ -287,7 +287,7 @@ pub(crate) fn dispatch_gdn_restore_and_replay<S: ComputeSink + ?Sized>(
         n_valid: n_valid as i32,
         replay_max_m: crate::causal_target::MAX_VERIFY_M as i32,
         pos_start: pos_start as i32,
-        num_v_heads: cfg.gdn_num_v_heads as i32,
+        num_v_heads: cfg.mixer.gdn_num_v_heads as i32,
         eps: cfg.rms_norm_eps,
         ..Default::default()
     };
@@ -295,7 +295,7 @@ pub(crate) fn dispatch_gdn_restore_and_replay<S: ComputeSink + ?Sized>(
         sink,
         &p,
         num_gdn_layers as i32,
-        cfg.gdn_num_k_heads as i32,
+        cfg.mixer.gdn_num_k_heads as i32,
         None,
         &[],
     )?)
@@ -311,8 +311,8 @@ fn dispatch_gdn_steps<S: ComputeSink + ?Sized>(
 ) -> Result<(), EngineError> {
     let [_, _, qkv_conv_ws, z_ws, out_ws] = env.ws;
     let (gdn_kh, q_scale) = (
-        env.cfg.gdn_num_k_heads as i32,
-        1.0f32 / (env.cfg.gdn_head_dim as f32).sqrt(),
+        env.cfg.mixer.gdn_num_k_heads as i32,
+        1.0f32 / (env.cfg.mixer.gdn_head_dim as f32).sqrt(),
     );
     let (gqkv_b, gvh_b, gv_b) = (
         gdn_qkv as usize * 2,

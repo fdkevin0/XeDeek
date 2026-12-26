@@ -5,8 +5,9 @@ use xedeek_core::arch::{
     ResidualSpec, RopeSpec, ScheduleSpec, TensorNamingSpec, TokenMixerSpec,
 };
 use xedeek_core::{
-    AttnGateType, ModelConfig, ModelFamily, NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind,
-    NemoChonkMixerKind, RopeFreqs, RopeLlama3Params, TensorDType,
+    AttnBias, AttnGateType, ModelConfig, ModelFamily, MoeConfig, NemoChonkBlock, NemoChonkConfig,
+    NemoChonkFfnKind, NemoChonkMixerKind, RopeFreqs, RopeLlama3Params, TensorDType,
+    TokenMixerConfig,
 };
 
 fn gqa(head_dim: u32, sinks: bool, qsa_indexer: bool) -> TokenMixerSpec {
@@ -333,9 +334,12 @@ fn from_config_populates_tier1_families_and_extended_fields() {
         num_attention_heads: 16,
         num_key_value_heads: 4,
         head_dim: 128,
-        has_qkv_bias: true,
-        rope_llama3: Some(llama3),
-        rope_freqs: Some(freqs),
+        mixer: TokenMixerConfig {
+            attn_bias: AttnBias::QkvOnly,
+            rope_llama3: Some(llama3),
+            rope_freqs: Some(freqs),
+            ..TokenMixerConfig::default()
+        },
         ..ModelConfig::default()
     };
     let dense_plan = ModelPlan::from_config(&dense_cfg).unwrap();
@@ -361,14 +365,17 @@ fn from_config_populates_tier1_families_and_extended_fields() {
         num_attention_heads: 16,
         num_key_value_heads: 4,
         head_dim: 256,
-        full_attn_stride: 4,
-        gdn_num_k_heads: 16,
-        gdn_num_v_heads: 32,
-        gdn_head_dim: 128,
-        gdn_conv_k: 4,
-        partial_rotary_dim: 64,
-        attn_gate_type: AttnGateType::Swish,
-        gdn_gate_type: AttnGateType::Swish,
+        mixer: TokenMixerConfig {
+            full_attn_stride: 4,
+            gdn_num_k_heads: 16,
+            gdn_num_v_heads: 32,
+            gdn_head_dim: 128,
+            gdn_conv_k: 4,
+            partial_rotary_dim: 64,
+            attn_gate_type: AttnGateType::Swish,
+            gdn_gate_type: AttnGateType::Swish,
+            ..TokenMixerConfig::default()
+        },
         ..ModelConfig::default()
     };
     let q38_plan = ModelPlan::from_config(&q38_cfg).unwrap();
@@ -393,16 +400,19 @@ fn from_config_populates_tier1_families_and_extended_fields() {
         num_hidden_layers: 2,
         hidden_size: 2048,
         intermediate_size: 768,
-        moe_intermediate_size: 768,
         num_attention_heads: 32,
         num_key_value_heads: 4,
         head_dim: 128,
-        num_experts: 128,
-        num_experts_per_tok: 8,
-        norm_topk_prob: false,
-        route_scale: 2.0,
-        swiglu_gate_cap: 4.0,
-        swiglu_up_cap: 25.0,
+        moe: MoeConfig {
+            moe_intermediate_size: 768,
+            num_experts: 128,
+            num_experts_per_tok: 8,
+            norm_topk_prob: false,
+            route_scale: 2.0,
+            swiglu_gate_cap: 4.0,
+            swiglu_up_cap: 25.0,
+            ..MoeConfig::default()
+        },
         ..ModelConfig::default()
     };
     let moe_plan = ModelPlan::from_config(&moe_cfg).unwrap();
@@ -426,18 +436,20 @@ fn from_config_populates_tier1_families_and_extended_fields() {
 
 #[test]
 fn from_config_lowers_nemochonk_blocks_and_routes() {
-    let mut nc = NemoChonkConfig::DEFAULT;
-    nc.num_blocks = 3;
-    nc.num_sublayers = 5;
-    nc.gdp_num_heads = 4;
-    nc.gdp_qk_head_dim = 128;
-    nc.gdp_v_head_dim = 64;
-    nc.gdp_num_householder = 3;
-    nc.gdp_conv_k = 4;
-    nc.dsa_topk = 128;
-    nc.dsa_idx_heads = 4;
-    nc.dsa_idx_head_dim = 128;
-    nc.moe_latent_dim = 256;
+    let mut nc = NemoChonkConfig {
+        num_blocks: 3,
+        num_sublayers: 5,
+        gdp_num_heads: 4,
+        gdp_qk_head_dim: 128,
+        gdp_v_head_dim: 64,
+        gdp_num_householder: 3,
+        gdp_conv_k: 4,
+        dsa_topk: 128,
+        dsa_idx_heads: 4,
+        dsa_idx_head_dim: 128,
+        moe_latent_dim: 256,
+        ..NemoChonkConfig::default()
+    };
     nc.blocks[0] = NemoChonkBlock {
         mixer: NemoChonkMixerKind::Gdp,
         ffn: NemoChonkFfnKind::Dense,
@@ -461,12 +473,15 @@ fn from_config_lowers_nemochonk_blocks_and_routes() {
         num_hidden_layers: 3,
         hidden_size: 512,
         intermediate_size: 512,
-        moe_intermediate_size: 256,
         num_attention_heads: 4,
         num_key_value_heads: 1,
         head_dim: 256,
-        num_experts: 16,
-        num_experts_per_tok: 4,
+        moe: MoeConfig {
+            moe_intermediate_size: 256,
+            num_experts: 16,
+            num_experts_per_tok: 4,
+            ..MoeConfig::default()
+        },
         nemochonk: nc,
         ..ModelConfig::default()
     };

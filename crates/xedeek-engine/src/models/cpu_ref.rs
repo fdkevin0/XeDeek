@@ -416,7 +416,7 @@ fn load_cpu_layer_weights(
     let inter = cfg.intermediate_size as usize;
     let head_dim = cfg.head_dim as usize;
     let p = format!("{layer_prefix}{l}");
-    let q_norm = if cfg.has_qk_norm {
+    let q_norm = if cfg.mixer.has_qk_norm {
         Some(load_checked(
             loader,
             &format!("{p}.self_attn.q_norm.weight"),
@@ -425,7 +425,7 @@ fn load_cpu_layer_weights(
     } else {
         None
     };
-    let k_norm = if cfg.has_qk_norm {
+    let k_norm = if cfg.mixer.has_qk_norm {
         Some(load_checked(
             loader,
             &format!("{p}.self_attn.k_norm.weight"),

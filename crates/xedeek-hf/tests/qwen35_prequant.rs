@@ -106,9 +106,9 @@ fn load_tensor_f16_bytes_dequantizes_prequant_autoround_in_proj_ab_and_skips_non
         (
             m.family,
             m.layer_prefix.as_str(),
-            m.config.qsa_indexer_heads,
-            m.config.attn_gate_type,
-            m.config.gdn_gate_type,
+            m.config.mixer.qsa_indexer_heads,
+            m.config.mixer.attn_gate_type,
+            m.config.mixer.gdn_gate_type,
             m.config.effective_gdn_gate_type()
         ),
         (

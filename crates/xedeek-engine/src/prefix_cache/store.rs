@@ -171,8 +171,8 @@ pub(crate) fn compute_state_layout<H: PrefixCacheHost>(host: &H, n_tok: usize) -
         (
             m.num_gdn_layers * 4 * (cfg.gdn_qkv_dim() as usize) * 2,
             m.num_gdn_layers
-                * (cfg.gdn_num_v_heads as usize)
-                * (cfg.gdn_head_dim as usize).pow(2)
+                * (cfg.mixer.gdn_num_v_heads as usize)
+                * (cfg.mixer.gdn_head_dim as usize).pow(2)
                 * 4,
         )
     } else {
@@ -186,8 +186,9 @@ pub(crate) fn compute_state_layout<H: PrefixCacheHost>(host: &H, n_tok: usize) -
     );
     let qsa_k_bytes_per_layer = qsa_num_pages * page_k;
     let qsa_s_bytes_per_layer = qsa_num_pages * page_s;
-    let qsa_idx_bytes_per_layer = if cfg.qsa_indexer_heads > 0 && cfg.qsa_compress > 0 {
-        n_tok.div_ceil(cfg.qsa_compress as usize) * (cfg.qsa_indexer_head_dim as usize) * 4
+    let mx = &cfg.mixer;
+    let qsa_idx_bytes_per_layer = if mx.qsa_indexer_heads > 0 && mx.qsa_compress > 0 {
+        n_tok.div_ceil(mx.qsa_compress as usize) * (mx.qsa_indexer_head_dim as usize) * 4
     } else {
         0
     };

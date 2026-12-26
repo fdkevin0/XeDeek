@@ -349,28 +349,29 @@ impl ModelPlan {
             cfg.family,
             ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe
         );
+        let (m, r) = (&cfg.mixer, &cfg.residual);
         let residual = if matches!(cfg.family, ModelFamily::NemoChonk) {
             ResidualSpec::WideResidual {
                 streams: cfg.nemochonk.num_residual_streams,
             }
-        } else if cfg.hc_count > 0 {
+        } else if r.hc_count > 0 {
             ResidualSpec::DynamicHc {
-                streams: cfg.hc_count,
-                lowrank: cfg.hc_lowrank.max(1),
+                streams: r.hc_count,
+                lowrank: r.hc_lowrank.max(1),
                 has_final_mixer: true,
             }
-        } else if cfg.attnres_block_size > 0 {
+        } else if r.attnres_block_size > 0 {
             ResidualSpec::AttnRes {
-                block_size: cfg.attnres_block_size,
+                block_size: r.attnres_block_size,
             }
         } else {
             ResidualSpec::Standard
         };
-        let schedule = if cfg.family.is_looped() && cfg.loop_count > 1 {
+        let schedule = if cfg.family.is_looped() && r.loop_count > 1 {
             ScheduleSpec::Looped {
-                start: cfg.loop_start_layer,
-                end: cfg.loop_end_layer,
-                repeats: cfg.loop_count,
+                start: r.loop_start_layer,
+                end: r.loop_end_layer,
+                repeats: r.loop_count,
             }
         } else {
             ScheduleSpec::Linear
@@ -395,22 +396,22 @@ impl ModelPlan {
             },
             rope: RopeSpec {
                 theta: cfg.rope_theta,
-                partial_rotary_dim: cfg.partial_rotary_dim,
-                interleave: cfg.rope_interleave,
-                yarn: cfg.rope_yarn,
-                llama3: cfg.rope_llama3,
-                freqs: cfg.rope_freqs,
+                partial_rotary_dim: m.partial_rotary_dim,
+                interleave: m.rope_interleave,
+                yarn: m.rope_yarn,
+                llama3: m.rope_llama3,
+                freqs: m.rope_freqs,
                 mrope: false,
             },
             residual,
             schedule,
             layers,
-            ple_layers: if cfg.ple_dim > 0 {
-                vec![cfg.ple_layer]
+            ple_layers: if r.ple_dim > 0 {
+                vec![r.ple_layer]
             } else {
                 Vec::new()
             },
-            logit_softcap: (cfg.final_logit_softcap > 0.0).then_some(cfg.final_logit_softcap),
+            logit_softcap: (r.final_logit_softcap > 0.0).then_some(r.final_logit_softcap),
             quant: ModelQuantSpec::default(),
             tensor_map: TensorNamingSpec::default(),
         };
@@ -777,16 +778,17 @@ impl ModelPlan {
 }
 
 fn sparse_moe_from_config(cfg: &ModelConfig, moe_dt: TensorDType) -> ChannelMixerSpec {
+    let moe = &cfg.moe;
     ChannelMixerSpec::SparseMoe {
-        num_experts: cfg.num_experts,
-        top_k: cfg.num_experts_per_tok,
-        moe_intermediate_size: cfg.moe_intermediate_size,
+        num_experts: moe.num_experts,
+        top_k: moe.num_experts_per_tok,
+        moe_intermediate_size: moe.moe_intermediate_size,
         gu_dtype: moe_dt,
         dn_dtype: moe_dt,
-        norm_topk_prob: cfg.norm_topk_prob,
-        route_scale: cfg.route_scale,
-        swiglu_gate_cap: cfg.swiglu_gate_cap,
-        swiglu_up_cap: cfg.swiglu_up_cap,
+        norm_topk_prob: moe.norm_topk_prob,
+        route_scale: moe.route_scale,
+        swiglu_gate_cap: moe.swiglu_gate_cap,
+        swiglu_up_cap: moe.swiglu_up_cap,
         tied_expert_layer: None,
     }
 }
@@ -835,21 +837,22 @@ fn layer_plan_from_config(cfg: &ModelConfig, l: u32, moe_dt: TensorDType) -> Lay
     if matches!(cfg.family, ModelFamily::NemoChonk) {
         return nemochonk_layer_plan(cfg, l, moe_dt);
     }
+    let m = &cfg.mixer;
     let token_mixer = if cfg.family.is_mla() {
         TokenMixerSpec::Mla {
             n_heads: cfg.num_attention_heads,
-            q_lora_rank: cfg.q_lora_rank,
-            kv_lora_rank: cfg.kv_lora_rank,
-            qk_nope_head_dim: cfg.qk_nope_head_dim,
-            qk_rope_head_dim: cfg.qk_rope_head_dim,
-            v_head_dim: cfg.v_head_dim,
+            q_lora_rank: m.q_lora_rank,
+            kv_lora_rank: m.kv_lora_rank,
+            qk_nope_head_dim: m.qk_nope_head_dim,
+            qk_rope_head_dim: m.qk_rope_head_dim,
+            v_head_dim: m.v_head_dim,
         }
     } else if cfg.is_gdn_layer(l) {
         TokenMixerSpec::Gdn {
-            n_k_heads: cfg.gdn_num_k_heads,
-            n_v_heads: cfg.gdn_num_v_heads,
-            head_dim: cfg.gdn_head_dim,
-            conv_k: cfg.gdn_conv_k,
+            n_k_heads: m.gdn_num_k_heads,
+            n_v_heads: m.gdn_num_v_heads,
+            head_dim: m.gdn_head_dim,
+            conv_k: m.gdn_conv_k,
             gate_type: cfg.effective_gdn_gate_type(),
         }
     } else {
@@ -857,19 +860,19 @@ fn layer_plan_from_config(cfg: &ModelConfig, l: u32, moe_dt: TensorDType) -> Lay
             n_heads: cfg.num_attention_heads,
             n_kv_heads: cfg.num_key_value_heads,
             head_dim: cfg.head_dim,
-            qk_norm: cfg.has_qk_norm,
-            attn_bias: cfg.has_attention_bias || cfg.has_qkv_bias,
-            has_o_bias: cfg.has_attention_bias,
-            output_gate: cfg.attn_gate_type,
+            qk_norm: m.has_qk_norm,
+            attn_bias: m.attn_bias.has_qkv(),
+            has_o_bias: m.attn_bias.has_o(),
+            output_gate: m.attn_gate_type,
             interleaved_q_gate: matches!(cfg.family, ModelFamily::Qwen38Dense)
-                || (cfg.attn_gate_type != AttnGateType::None && cfg.head_dim == 256),
+                || (m.attn_gate_type != AttnGateType::None && cfg.head_dim == 256),
             window: if cfg.is_swa_layer(l) {
-                AttnWindow::Sliding(cfg.swa_window_size)
+                AttnWindow::Sliding(m.swa_window_size)
             } else {
                 AttnWindow::Full
             },
             sinks: matches!(cfg.family, ModelFamily::GptOssMoe),
-            qsa_indexer: cfg.qsa_indexer_heads > 0,
+            qsa_indexer: m.qsa_indexer_heads > 0,
             kv_source_layer: None,
         }
     };

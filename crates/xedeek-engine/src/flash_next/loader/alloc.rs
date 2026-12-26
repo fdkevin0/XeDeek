@@ -166,8 +166,8 @@ pub(crate) fn alloc_workspace(
     list: &mut ImmediateList,
     ws_cfg: WorkspaceAllocConfig,
 ) -> Result<(DeviceArena, WorkspaceSlices), EngineError> {
-    let half_rot = if cfg.partial_rotary_dim > 0 {
-        cfg.partial_rotary_dim as usize
+    let half_rot = if cfg.mixer.partial_rotary_dim > 0 {
+        cfg.mixer.partial_rotary_dim as usize
     } else {
         cfg.head_dim as usize
     } / 2;

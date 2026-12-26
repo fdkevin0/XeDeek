@@ -45,7 +45,7 @@ pub fn compute_op_bytes_per_tok(model: &LoadedModel, pos: usize) -> [u64; NUM_OP
     let mut b = [0u64; NUM_OP_CLASSES];
     let (h, tk) = (
         u64::from(model.config.hidden_size),
-        u64::from(model.config.num_experts_per_tok),
+        u64::from(model.config.moe.num_experts_per_tok),
     );
     let lens = model.moe.expert_lens();
     let (gu_b, dn_b) = (lens.gu_bytes() as u64, lens.dn_bytes() as u64);

@@ -924,17 +924,18 @@ mod tests {
     use crate::arena_upload::{ArenaLayout, InspectPlan};
 
     fn test_dims(has_mtp: bool) -> (ModelConfig, NemoChonkDims) {
-        let mut nc = NemoChonkConfig::DEFAULT;
-        nc.num_blocks = 10;
-        nc.num_sublayers = 18;
-        nc.gdp_num_heads = 24;
-        nc.gdp_qk_head_dim = 128;
-        nc.gdp_v_head_dim = 64;
-        nc.dsa_topk = 2048;
-        nc.dsa_idx_heads = 4;
-        nc.dsa_idx_head_dim = 128;
-        nc.moe_latent_dim = 768;
-        nc.mtp_depth = if has_mtp { 3 } else { 0 };
+        let mut nc = NemoChonkConfig {
+            num_blocks: 10,
+            num_sublayers: 18,
+            gdp_num_heads: 24,
+            gdp_qk_head_dim: 128,
+            gdp_v_head_dim: 64,
+            dsa_topk: 2048,
+            dsa_idx_heads: 4,
+            dsa_idx_head_dim: 128,
+            moe_latent_dim: 768,
+            ..NemoChonkConfig::default()
+        };
         for (i, slot) in nc.blocks.iter_mut().enumerate().take(10) {
             *slot = NemoChonkBlock {
                 mixer: if i == 4 || i == 9 {
@@ -956,12 +957,13 @@ mod tests {
         cfg.num_hidden_layers = nc.num_blocks;
         cfg.hidden_size = 3072;
         cfg.intermediate_size = 9216;
-        cfg.moe_intermediate_size = 1536;
+        cfg.moe.moe_intermediate_size = 1536;
         cfg.num_attention_heads = 16;
         cfg.num_key_value_heads = 1;
         cfg.head_dim = 256;
-        cfg.num_experts = 128;
-        cfg.num_experts_per_tok = 8;
+        cfg.moe.num_experts = 128;
+        cfg.moe.num_experts_per_tok = 8;
+        cfg.mtp.depth = if has_mtp { 3 } else { 0 };
         cfg.max_position_embeddings = 32_768;
         cfg.nemochonk = nc;
         cfg.validate().unwrap();

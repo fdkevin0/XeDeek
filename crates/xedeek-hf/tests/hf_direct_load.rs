@@ -14,8 +14,8 @@ use xedeek_hf::{
     compute_hf_dir_fingerprint, dequantize_ple_q8_row, dir_has_embedded_mtp,
     dir_has_vision_weights, has_available_draft, inspect_hf_dir, inspect_hf_draft_dir,
     load_deinterleaved_q_gate, load_dynamic_hc, load_fused_gate_up, load_fused_qkv,
-    load_inkling_experts_layer, load_inkling_f32, load_linear, load_moe_experts_layer,
-    load_norm_f32, load_ple_meta, load_tensor_f16_bytes, pack_ple_ram_table,
+    load_fused_w13_experts_layer, load_linear, load_moe_experts_layer, load_norm_f32,
+    load_ple_meta, load_quantized_f32, load_tensor_f16_bytes, pack_ple_ram_table,
     resolve_tokenizer_path, HfDraftFamily, HfPleDtype, HfPleMeta, HfPleShardSpan, MoeQuantMode,
     PackedExpertBank, PleRamQuant, SafetensorsLoader, EXPECTED_MTP_TENSORS,
 };
@@ -303,10 +303,14 @@ fn inspect_hf_dir_detects_inkling_and_dflash2_draft() {
     let c = &m.config;
     assert_eq!(m.family, ModelFamily::InklingLoopedMoe);
     assert_eq!(
-        (c.num_experts, c.loop_start_layer, c.loop_end_layer),
+        (
+            c.moe.num_experts,
+            c.residual.loop_start_layer,
+            c.residual.loop_end_layer
+        ),
         (4, 6, 18)
     );
-    assert_eq!((c.loop_count, c.controller_rank), (3, 32));
+    assert_eq!((c.residual.loop_count, c.residual.controller_rank), (3, 32));
     assert_eq!(
         (m.gu_dtype, m.dn_dtype),
         (TensorDType::Nvfp4G16, TensorDType::Nvfp4G16)
@@ -315,7 +319,7 @@ fn inspect_hf_dir_detects_inkling_and_dflash2_draft() {
     let main_loader = SafetensorsLoader::open(dir.path()).unwrap();
     assert!(!main_loader.has("layers.0.input_layernorm.weight"));
     let (gu_bank, dn_bank) =
-        load_inkling_experts_layer(&main_loader, "model.llm.layers.", 0, 4, 128, 256).unwrap();
+        load_fused_w13_experts_layer(&main_loader, "model.llm.layers.", 0, 4, 128, 256).unwrap();
     assert_eq!(
         (gu_bank.dtype(), dn_bank.dtype()),
         (TensorDType::Nvfp4G16, TensorDType::Nvfp4G16)
@@ -376,7 +380,7 @@ fn inspect_hf_dir_detects_inkling_and_dflash2_draft() {
         ),
         (8, 248_077, 256, 16)
     );
-    assert_eq!(&q4_df2.config.aux_layer_ids[..5], &[19, 23, 27, 31, 35]);
+    assert_eq!(&q4_df2.config.mtp.aux_layer_ids[..5], &[19, 23, 27, 31, 35]);
     assert!((q4_df2.config.rope_theta - 10_000_000.0).abs() < 1.0);
 }
 
@@ -683,18 +687,18 @@ fn load_inkling_experts_mxfp8_applies_ue8m0_scales_and_rejects_missing_scale() {
         ],
     );
     let loader = SafetensorsLoader::open(dir.path()).unwrap();
-    let (sh13, vals13) = load_inkling_f32(&loader, &format!("{l20}.w13_weight")).unwrap();
+    let (sh13, vals13) = load_quantized_f32(&loader, &format!("{l20}.w13_weight")).unwrap();
     assert_eq!(sh13, vec![2, 256, 128]);
     assert!((vals13[0] - 0.125).abs() < 1e-6);
 
     let (gu_bank, dn_bank) =
-        load_inkling_experts_layer(&loader, "model.llm.layers.", 20, 2, 128, 128).unwrap();
+        load_fused_w13_experts_layer(&loader, "model.llm.layers.", 20, 2, 128, 128).unwrap();
     assert_eq!(gu_bank.dtype(), TensorDType::W4A16G128);
     let (_, _, _, qw, sc) = expect_w4_bank(dn_bank);
     let e0 =
         dequantize_unpack_w4a16_g128(&qw[..qw.len() / 2], &sc[..sc.len() / 2], 128, 128).unwrap();
     assert!((e0[0] - 0.0625).abs() < 0.01);
-    assert!(load_inkling_f32(&loader, &format!("{l21}.w13_weight")).is_err());
+    assert!(load_quantized_f32(&loader, &format!("{l21}.w13_weight")).is_err());
 }
 
 #[test]
@@ -743,7 +747,7 @@ fn inspect_dflash2_supports_8_aux_layers_and_rope_parameters_theta() {
     let dir = write_hf_dir(Some(cfg), &[bf16_0("fc.weight", &[256, 2048])]);
 
     let m = inspect_hf_draft_dir(dir.path()).unwrap();
-    assert_eq!(m.config.num_aux_layers, 8);
+    assert_eq!(m.config.mtp.num_aux_layers, 8);
     assert_eq!(m.config.aux_layers(), &[1, 10, 18, 27, 35, 44, 52, 61]);
     assert!((m.config.rope_theta - 10_000_000.0).abs() < 1.0);
     assert_eq!(m.dflash2.expect("dflash2").mask_token_id, 248_077);
@@ -1023,14 +1027,18 @@ fn inspect_qwen38_flash_next_180b_manifest_full_geometry() {
     let c = &m.config;
     assert_eq!(m.family, ModelFamily::FlashNextMoe);
     assert_eq!((c.num_hidden_layers, c.hidden_size), (48, 2560));
-    assert_eq!((c.num_experts, c.num_experts_per_tok), (512, 10));
+    assert_eq!((c.moe.num_experts, c.moe.num_experts_per_tok), (512, 10));
     assert_eq!(
-        (c.moe_intermediate_size, c.shared_inter, c.head_dim),
+        (c.moe.moe_intermediate_size, c.moe.shared_inter, c.head_dim),
         (640, 640, 256)
     );
     assert_eq!((c.num_attention_heads, c.num_key_value_heads), (24, 2));
     assert_eq!(
-        (c.gdn_num_k_heads, c.gdn_num_v_heads, c.ple_dim),
+        (
+            c.mixer.gdn_num_k_heads,
+            c.mixer.gdn_num_v_heads,
+            c.residual.ple_dim
+        ),
         (16, 48, 160)
     );
     assert_eq!(
@@ -1075,7 +1083,7 @@ fn inspect_llama3_and_mistral_dense_manifests_and_boundary_rejections() {
 
     let lm = inspect_hf_dir(llama_dir.path()).unwrap();
     assert_eq!(
-        (lm.family, lm.config.head_dim, lm.config.has_qk_norm),
+        (lm.family, lm.config.head_dim, lm.config.mixer.has_qk_norm),
         (ModelFamily::Qwen3Dense, 128, false)
     );
     assert_eq!(lm.layer_prefix, "model.layers.");
@@ -1143,7 +1151,7 @@ fn inspect_llama3_and_mistral_dense_manifests_and_boundary_rejections() {
         (mm.family, mm.config.head_dim, mm.config.hidden_size),
         (ModelFamily::Qwen3Dense, 128, 5120)
     );
-    assert!(!mm.config.has_qk_norm);
+    assert!(!mm.config.mixer.has_qk_norm);
 
     // 4. Explicit boundary rejections
     assert_cfg_err(
@@ -1202,18 +1210,23 @@ fn inspect_qwen35_35b_a3b_and_qwen3_coder_next_manifests_without_dhc_ple_indexer
         (qm.family, qm.layer_prefix.as_str()),
         (ModelFamily::FlashNextMoe, "model.language_model.layers.")
     );
-    assert_eq!((qc.num_hidden_layers, qc.full_attn_stride), (8, 4));
-    assert_eq!((qc.num_experts, qc.num_experts_per_tok), (256, 8));
+    assert_eq!((qc.num_hidden_layers, qc.mixer.full_attn_stride), (8, 4));
+    assert_eq!((qc.moe.num_experts, qc.moe.num_experts_per_tok), (256, 8));
     assert_eq!(
         (
-            qc.moe_intermediate_size,
-            qc.shared_inter,
-            qc.partial_rotary_dim
+            qc.moe.moe_intermediate_size,
+            qc.moe.shared_inter,
+            qc.mixer.partial_rotary_dim
         ),
         (512, 512, 64)
     );
     assert_eq!(
-        (qc.qsa_indexer_heads, qc.ple_heads, qc.ple_dim, qc.hc_count),
+        (
+            qc.mixer.qsa_indexer_heads,
+            qc.residual.ple_heads,
+            qc.residual.ple_dim,
+            qc.residual.hc_count
+        ),
         (0, 0, 0, 4)
     );
     assert!(qm.ple_meta.is_none() && qm.final_dhc.is_none() && qm.layer_dhc[0].is_none());
@@ -1240,11 +1253,19 @@ fn inspect_qwen35_35b_a3b_and_qwen3_coder_next_manifests_without_dhc_ple_indexer
         (ModelFamily::FlashNextMoe, "model.layers.")
     );
     assert_eq!(
-        (cc.num_hidden_layers, cc.num_experts, cc.num_experts_per_tok),
+        (
+            cc.num_hidden_layers,
+            cc.moe.num_experts,
+            cc.moe.num_experts_per_tok
+        ),
         (48, 512, 10)
     );
     assert_eq!(
-        (cc.shared_inter, cc.qsa_indexer_heads, cc.ple_heads),
+        (
+            cc.moe.shared_inter,
+            cc.mixer.qsa_indexer_heads,
+            cc.residual.ple_heads
+        ),
         (512, 0, 0)
     );
     assert!(cm.ple_meta.is_none() && cm.final_dhc.is_none() && cm.layer_dhc[0].is_none());

@@ -7,7 +7,10 @@ use xedeek_core::arch::{
     AttnWindow, ChannelMixerSpec, ModelPlan, ResidualSpec, ScheduleSpec, TokenMixerSpec,
 };
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_core::{model_registry::WeightPrecision, AttnGateType, ModelConfig, ModelFamily};
+use xedeek_core::{
+    model_registry::WeightPrecision, AttnBias, AttnGateType, ModelConfig, ModelFamily,
+    TokenMixerConfig,
+};
 use xedeek_l0::{
     ComputeSink, DeviceArena, DeviceBuffer, GdnReplayLayerPtrs, ImmediateList, KernelCatalog,
     L0Context, L0Runtime, PinnedHostBuffer,
@@ -254,7 +257,10 @@ impl GdnSpecRollback {
         layers: &[PagedLayerWeights],
         num_gdn: usize,
     ) -> Result<Self, EngineError> {
-        let (qkv, vh) = (cfg.gdn_qkv_dim() as usize, cfg.gdn_num_v_heads as usize);
+        let (qkv, vh) = (
+            cfg.gdn_qkv_dim() as usize,
+            cfg.mixer.gdn_num_v_heads as usize,
+        );
         let (c1, r1) = gdn_layer_state_bytes(cfg);
         Ok(Self {
             d_conv_snap: DeviceBuffer::alloc_aligned(ctx, num_gdn * c1)?,
@@ -324,7 +330,7 @@ pub(crate) fn paged_causal_ws_spec(
         (
             cfg.gdn_qkv_dim() as usize,
             cfg.gdn_v_dim() as usize,
-            cfg.gdn_num_v_heads as usize,
+            cfg.mixer.gdn_num_v_heads as usize,
         )
     } else {
         (0, 0, 0)
@@ -332,9 +338,9 @@ pub(crate) fn paged_causal_ws_spec(
     let di = usize::from(meta.has_dense_mlp) * cfg.intermediate_size as usize;
     let (mi, tk, ne) = if moe {
         (
-            cfg.moe_intermediate_size as usize,
-            cfg.num_experts_per_tok as usize,
-            cfg.num_experts as usize,
+            cfg.moe.moe_intermediate_size as usize,
+            cfg.moe.num_experts_per_tok as usize,
+            cfg.moe.num_experts as usize,
         )
     } else {
         (0, 0, 0)
@@ -442,8 +448,8 @@ impl PagedCausalWorkspace {
             DeviceArena::for_device(ctx),
             paged_causal_ws_spec(cfg, meta, m, flags),
         )?;
-        let rot_dim = if cfg.partial_rotary_dim > 0 {
-            cfg.partial_rotary_dim as usize
+        let rot_dim = if cfg.mixer.partial_rotary_dim > 0 {
+            cfg.mixer.partial_rotary_dim as usize
         } else if cfg.head_dim == 256 && gdn {
             64
         } else {
@@ -455,9 +461,9 @@ impl PagedCausalWorkspace {
             max_ctx,
             rot_dim,
             cfg.rope_theta,
-            cfg.rope_yarn,
-            cfg.rope_llama3,
-            cfg.rope_freqs.as_deref(),
+            cfg.mixer.rope_yarn,
+            cfg.mixer.rope_llama3,
+            cfg.mixer.rope_freqs.as_deref(),
         )?;
         let nvfp4_seq = flags
             .need_nvfp4_seq
@@ -572,8 +578,8 @@ fn lower_token_mixer(
                     cfg.num_key_value_heads,
                     cfg.head_dim,
                 ) = (n_heads, n_kv_heads, hd);
-                (cfg.has_qk_norm, cfg.attn_gate_type) = (qk_norm, output_gate);
-                (cfg.has_attention_bias, cfg.has_qkv_bias) = (has_o_bias, attn_bias && !has_o_bias);
+                (cfg.mixer.has_qk_norm, cfg.mixer.attn_gate_type) = (qk_norm, output_gate);
+                cfg.mixer.attn_bias = AttnBias::from_flags(attn_bias, has_o_bias);
             } else if (n_heads, n_kv_heads, hd)
                 != (
                     cfg.num_attention_heads,
@@ -596,13 +602,15 @@ fn lower_token_mixer(
         } => {
             if meta.num_gdn_layers == 0 {
                 (
-                    cfg.gdn_num_k_heads,
-                    cfg.gdn_num_v_heads,
-                    cfg.gdn_head_dim,
-                    cfg.gdn_conv_k,
-                    cfg.gdn_gate_type,
+                    cfg.mixer.gdn_num_k_heads,
+                    cfg.mixer.gdn_num_v_heads,
+                    cfg.mixer.gdn_head_dim,
+                    cfg.mixer.gdn_conv_k,
+                    cfg.mixer.gdn_gate_type,
                 ) = (n_k_heads, n_v_heads, 128, 4, gate_type);
-            } else if (n_k_heads, n_v_heads) != (cfg.gdn_num_k_heads, cfg.gdn_num_v_heads) {
+            } else if (n_k_heads, n_v_heads)
+                != (cfg.mixer.gdn_num_k_heads, cfg.mixer.gdn_num_v_heads)
+            {
                 return Err(EngineError::InvalidInput(format!(
                     "layer {idx} GDN heads mismatch"
                 )));
@@ -645,21 +653,21 @@ fn lower_channel_mixer(
         } => {
             if meta.num_moe_layers == 0 {
                 (
-                    cfg.num_experts,
-                    cfg.num_experts_per_tok,
-                    cfg.moe_intermediate_size,
+                    cfg.moe.num_experts,
+                    cfg.moe.num_experts_per_tok,
+                    cfg.moe.moe_intermediate_size,
                 ) = (num_experts, top_k, moe_intermediate_size);
                 (
-                    cfg.norm_topk_prob,
-                    cfg.route_scale,
-                    cfg.swiglu_gate_cap,
-                    cfg.swiglu_up_cap,
+                    cfg.moe.norm_topk_prob,
+                    cfg.moe.route_scale,
+                    cfg.moe.swiglu_gate_cap,
+                    cfg.moe.swiglu_up_cap,
                 ) = (norm_topk_prob, route_scale, swiglu_gate_cap, swiglu_up_cap);
             } else if (num_experts, top_k, moe_intermediate_size)
                 != (
-                    cfg.num_experts,
-                    cfg.num_experts_per_tok,
-                    cfg.moe_intermediate_size,
+                    cfg.moe.num_experts,
+                    cfg.moe.num_experts_per_tok,
+                    cfg.moe.moe_intermediate_size,
                 )
             {
                 return Err(EngineError::InvalidInput(format!(
@@ -698,11 +706,14 @@ pub(crate) fn plan_to_paged_config(
         rms_norm_eps: plan.dims.rms_norm_eps,
         tie_word_embeddings: plan.dims.tie_word_embeddings,
         rope_theta: plan.rope.theta,
-        rope_yarn: plan.rope.yarn,
-        rope_llama3: plan.rope.llama3,
-        rope_freqs: plan.rope.freqs,
-        rope_interleave: plan.rope.interleave,
-        partial_rotary_dim: plan.rope.partial_rotary_dim,
+        mixer: TokenMixerConfig {
+            rope_yarn: plan.rope.yarn,
+            rope_llama3: plan.rope.llama3,
+            rope_freqs: plan.rope.freqs,
+            rope_interleave: plan.rope.interleave,
+            partial_rotary_dim: plan.rope.partial_rotary_dim,
+            ..TokenMixerConfig::default()
+        },
         ..ModelConfig::default()
     };
     let mut meta = PagedPlanMeta {
@@ -725,10 +736,10 @@ pub(crate) fn plan_to_paged_config(
         ));
     }
     if !meta.has_dense_mlp {
-        cfg.intermediate_size = cfg.moe_intermediate_size;
+        cfg.intermediate_size = cfg.moe.moe_intermediate_size;
     }
     cfg.family = if meta.num_gdn_layers > 0 {
-        cfg.full_attn_stride = (plan.layers.len() / meta.num_kv_layers).max(1) as u32;
+        cfg.mixer.full_attn_stride = (plan.layers.len() / meta.num_kv_layers).max(1) as u32;
         ModelFamily::Qwen38Dense
     } else if meta.num_moe_layers > 0 {
         ModelFamily::HybridMoe

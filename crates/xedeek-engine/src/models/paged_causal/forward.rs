@@ -66,7 +66,7 @@ impl PagedCausalTarget {
                     hc as i32,
                     mv,
                     mq,
-                    self.cfg.num_experts as i32,
+                    self.cfg.moe.num_experts as i32,
                     self.vram_cap_bytes,
                 )
             } else {

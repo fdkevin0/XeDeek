@@ -5,7 +5,10 @@ use std::path::Path;
 use serde_json::Value;
 use xedeek_core::quant::w3a16::W3A16G64Spec;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
-use xedeek_core::{AttnGateType, DFlash2Config, ModelConfig, ModelFamily, EAGLE3_MAX_AUX_LAYERS};
+use xedeek_core::{
+    AttnGateType, DFlash2Config, ModelConfig, ModelFamily, MoeConfig, MtpConfig, ResidualConfig,
+    TokenMixerConfig, EAGLE3_MAX_AUX_LAYERS,
+};
 
 use super::manifest::{
     parse_raw_hf_config, raw_fp8_block_size, raw_partial_rotary_dim, raw_rope_theta, raw_text,
@@ -22,10 +25,16 @@ fn first_in<T>(scopes: &[&RawHfConfig], f: impl Fn(&RawHfConfig) -> Option<T>) -
     scopes.iter().find_map(|s| f(s))
 }
 
-fn parse_draft_core_dims(
-    scopes: &[&RawHfConfig],
-    label: &str,
-) -> Result<(u32, u32, u32, u32, u32, u32), HfError> {
+struct DraftCoreDims {
+    hidden: u32,
+    inter: u32,
+    n_heads: u32,
+    n_kv: u32,
+    head_dim: u32,
+    vocab: u32,
+}
+
+fn parse_draft_core_dims(scopes: &[&RawHfConfig], label: &str) -> Result<DraftCoreDims, HfError> {
     let req = |f: fn(&RawHfConfig) -> Option<u32>, k: &str| {
         first_in(scopes, f)
             .ok_or_else(|| HfError::InvalidInput(format!("{label} config.json missing {k}")))
@@ -33,10 +42,14 @@ fn parse_draft_core_dims(
     let hidden = req(|s| s.hidden_size, "hidden_size")?;
     let inter = req(|s| s.intermediate_size, "intermediate_size")?;
     let n_heads = req(|s| s.num_attention_heads, "num_attention_heads")?;
-    let n_kv = first_in(scopes, |s| s.num_key_value_heads).unwrap_or(n_heads);
-    let head_dim = first_in(scopes, |s| s.head_dim).unwrap_or(hidden / n_heads.max(1));
-    let vocab = first_in(scopes, |s| s.vocab_size).unwrap_or(151_936);
-    Ok((hidden, inter, n_heads, n_kv, head_dim, vocab))
+    Ok(DraftCoreDims {
+        hidden,
+        inter,
+        n_heads,
+        n_kv: first_in(scopes, |s| s.num_key_value_heads).unwrap_or(n_heads),
+        head_dim: first_in(scopes, |s| s.head_dim).unwrap_or(hidden / n_heads.max(1)),
+        vocab: first_in(scopes, |s| s.vocab_size).unwrap_or(151_936),
+    })
 }
 
 fn parse_dflash2_aux_layers(
@@ -90,20 +103,19 @@ fn build_dflash2_config(
         .tensor_names()
         .iter()
         .any(|k| k.contains("attention_conv.") || k.contains("mlp_conv."));
+    let gated = |en: bool, f: fn(&RawHfConfig) -> Option<u32>, d: u32| {
+        if en {
+            first_in(scopes, f).unwrap_or(d)
+        } else {
+            0
+        }
+    };
     Ok(DFlash2Config {
         block_size: first_in(scopes, |s| s.block_size).unwrap_or(16),
-        conv_group_size: if has_gated_conv {
-            first_in(scopes, |s| s.conv_group_size).unwrap_or(16)
-        } else {
-            0
-        },
+        conv_group_size: gated(has_gated_conv, |s| s.conv_group_size, 16),
         sliding_window: first_in(scopes, |s| s.sliding_window).unwrap_or(2048),
         selector_rank,
-        selector_top_k: if has_selector {
-            first_in(scopes, |s| s.selector_top_k).unwrap_or(16)
-        } else {
-            0
-        },
+        selector_top_k: gated(has_selector, |s| s.selector_top_k, 16),
         has_selector,
         mask_token_id: first_in(scopes, |s| s.mask_token_id).unwrap_or(151_669),
         has_gated_conv,
@@ -125,15 +137,7 @@ pub(crate) fn inspect_dflash2_dir(hf_dir: &Path) -> Result<HfDirManifest, HfErro
         .or(dcfg.transformer_layer_config.as_deref())
         .unwrap_or(&raw);
     let scopes = [tcfg, dcfg, &raw];
-    let (
-        hidden_size,
-        intermediate_size,
-        num_attention_heads,
-        num_key_value_heads,
-        head_dim,
-        vocab_size,
-    ) = parse_draft_core_dims(&scopes, "DFlash")?;
-
+    let d = parse_draft_core_dims(&scopes, "DFlash")?;
     let lm_head_key = loader.find_first(&["lm_head.weight", "draft_model.lm_head.weight"]);
     let active_lm_head_vocab = match lm_head_key {
         Some(k) => loader
@@ -142,13 +146,11 @@ pub(crate) fn inspect_dflash2_dir(hf_dir: &Path) -> Result<HfDirManifest, HfErro
             .shape
             .first()
             .copied()
-            .unwrap_or(vocab_size as usize) as u32,
-        None => vocab_size,
+            .unwrap_or(d.vocab as usize) as u32,
+        None => d.vocab,
     };
-
     let (num_aux_layers, aux_layer_ids) = parse_dflash2_aux_layers(dcfg, &raw)?;
     let dflash2 = build_dflash2_config(&loader, &scopes, dcfg, &raw)?;
-
     let rope_theta = first_in(&scopes, |s| s.rope_theta)
         .or_else(|| first_in(&scopes, |s| s.rope_parameters.as_ref()?.rope_theta))
         .or_else(|| first_in(&scopes, |s| s.rope_scaling.as_ref()?.rope_theta))
@@ -157,19 +159,21 @@ pub(crate) fn inspect_dflash2_dir(hf_dir: &Path) -> Result<HfDirManifest, HfErro
     let config = ModelConfig {
         family: ModelFamily::Qwen3Dense,
         num_hidden_layers: first_in(&scopes, |s| s.num_hidden_layers).unwrap_or(5),
-        hidden_size,
-        intermediate_size,
-        num_attention_heads,
-        num_key_value_heads,
-        head_dim,
-        vocab_size,
+        hidden_size: d.hidden,
+        intermediate_size: d.inter,
+        num_attention_heads: d.n_heads,
+        num_key_value_heads: d.n_kv,
+        head_dim: d.head_dim,
+        vocab_size: d.vocab,
         active_lm_head_vocab,
         max_position_embeddings: first_in(&scopes, |s| s.max_position_embeddings).unwrap_or(40_960),
         rms_norm_eps: first_in(&scopes, |s| s.rms_norm_eps).map_or(1e-6, |v| v as f32),
         rope_theta,
-        has_qk_norm: true,
-        num_aux_layers,
-        aux_layer_ids,
+        mtp: MtpConfig {
+            num_aux_layers,
+            aux_layer_ids,
+            ..Default::default()
+        },
         ..ModelConfig::default()
     };
     let layer_prefix = ["layers.", "model.layers.", "draft_model.layers."]
@@ -195,15 +199,8 @@ pub(crate) fn inspect_eagle3_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError
     let loader = SafetensorsLoader::open(hf_dir)?;
     let tcfg = raw_text(&raw);
     let scopes = [tcfg, &raw];
-    let (
-        hidden_size,
-        intermediate_size,
-        num_attention_heads,
-        num_key_value_heads,
-        head_dim,
-        vocab_size,
-    ) = parse_draft_core_dims(&scopes, "EAGLE-3")?;
-    let draft_vocab = first_in(&scopes, |s| s.draft_vocab_size).unwrap_or(vocab_size);
+    let d = parse_draft_core_dims(&scopes, "EAGLE-3")?;
+    let draft_vocab = first_in(&scopes, |s| s.draft_vocab_size).unwrap_or(d.vocab);
     let has_qk_norm = loader
         .find_first(&[
             "midlayer.self_attn.q_norm.weight",
@@ -220,8 +217,8 @@ pub(crate) fn inspect_eagle3_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError
         .shape
         .get(1)
         .copied()
-        .unwrap_or(3 * hidden_size as usize)
-        / hidden_size.max(1) as usize)
+        .unwrap_or(3 * d.hidden as usize)
+        / d.hidden.max(1) as usize)
         .clamp(1, EAGLE3_MAX_AUX_LAYERS) as u32;
 
     let mut aux_layer_ids = [0u32; EAGLE3_MAX_AUX_LAYERS];
@@ -241,24 +238,33 @@ pub(crate) fn inspect_eagle3_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError
     let config = ModelConfig {
         family: ModelFamily::Eagle3Draft,
         num_hidden_layers: 1,
-        hidden_size,
-        intermediate_size,
-        num_attention_heads,
-        num_key_value_heads,
-        head_dim,
-        vocab_size,
+        hidden_size: d.hidden,
+        intermediate_size: d.inter,
+        num_attention_heads: d.n_heads,
+        num_key_value_heads: d.n_kv,
+        head_dim: d.head_dim,
+        vocab_size: d.vocab,
         active_lm_head_vocab: draft_vocab,
         max_position_embeddings: tcfg.max_position_embeddings.unwrap_or(40_960),
         rms_norm_eps: tcfg.rms_norm_eps.map_or(1e-6, |v| v as f32),
         rope_theta: tcfg.rope_theta.map_or(1_000_000.0, |v| v as f32),
-        norm_before_residual,
-        has_qk_norm,
-        qkv_input_dim: 2 * hidden_size,
-        num_aux_layers,
-        aux_layer_ids,
+        mixer: TokenMixerConfig {
+            has_qk_norm,
+            ..Default::default()
+        },
+        residual: ResidualConfig {
+            norm_before_residual,
+            ..Default::default()
+        },
+        mtp: MtpConfig {
+            qkv_input_dim: 2 * d.hidden,
+            num_aux_layers,
+            aux_layer_ids,
+            ..Default::default()
+        },
         ..ModelConfig::default()
     };
-    let w_bytes = (u64::from(draft_vocab) * u64::from(hidden_size)) / 2 + 128 * 1024 * 1024;
+    let w_bytes = (u64::from(draft_vocab) * u64::from(d.hidden)) / 2 + 128 * 1024 * 1024;
     HfDirManifest::draft_base(
         hf_dir,
         &config,
@@ -271,9 +277,9 @@ pub(crate) fn inspect_eagle3_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError
 
 fn single_layer_mtp_expert_bytes(cfg: &ModelConfig) -> u64 {
     let (e, h, inter) = (
-        cfg.num_experts as usize,
+        cfg.moe.num_experts as usize,
         cfg.hidden_size as usize,
-        cfg.moe_intermediate_size as usize,
+        cfg.moe.moe_intermediate_size as usize,
     );
     if e == 0 || h == 0 || inter == 0 {
         return 0;
@@ -294,7 +300,7 @@ pub fn should_offload_qwen4_mtp_experts(cfg: &ModelConfig) -> bool {
 }
 
 pub(crate) fn estimate_qwen4_mtp_vram(cfg: &ModelConfig) -> u64 {
-    let (e, h) = (cfg.num_experts as usize, cfg.hidden_size as usize);
+    let (e, h) = (cfg.moe.num_experts as usize, cfg.hidden_size as usize);
     let v = (cfg.vocab_size.max(cfg.active_lm_head_vocab) as usize)
         .min(DEFAULT_QWEN4_MTP_PRUNED_VOCAB as usize)
         .max(64);
@@ -306,7 +312,7 @@ pub(crate) fn estimate_qwen4_mtp_vram(cfg: &ModelConfig) -> u64 {
     let (q_dim, qkv_dim, shared_inter) = (
         cfg.q_dim() as usize,
         cfg.qkv_dim() as usize,
-        cfg.shared_inter as usize,
+        cfg.moe.shared_inter as usize,
     );
     let lm_fc_qsa = W4A16G128Spec::total_weight_bytes(v, h)
         + 2 * W4A16G128Spec::total_weight_bytes(h, h)
@@ -405,27 +411,36 @@ fn parse_qwen4_mtp_config_raw(
         rms_norm_eps: tcfg.rms_norm_eps.map_or(1e-6, |v| v as f32),
         rope_theta: raw_rope_theta(tcfg, mtp_cfg.and_then(|m| m.rope_theta), 10_000_000.0),
         tie_word_embeddings: false,
-        has_qk_norm: true,
-        num_experts,
-        num_experts_per_tok: req_u32(tcfg.num_experts_per_tok, "num_experts_per_tok")?,
-        moe_intermediate_size,
-        norm_topk_prob: tcfg.norm_topk_prob.unwrap_or(true),
-        decoder_sparse_step: 1,
-        num_shared_experts: 1,
-        full_attn_stride: 1,
-        gdn_num_k_heads: tcfg.linear_num_key_heads.unwrap_or(16),
-        gdn_num_v_heads: tcfg.linear_num_value_heads.unwrap_or(32),
-        gdn_head_dim: tcfg.linear_value_head_dim.unwrap_or(128),
-        gdn_conv_k: tcfg.linear_conv_kernel_dim.unwrap_or(4),
-        partial_rotary_dim: raw_partial_rotary_dim(tcfg, head_dim),
-        attn_gate_type: AttnGateType::Sigmoid,
-        qsa_indexer_heads: tcfg.indexer_n_heads.unwrap_or(4),
-        qsa_indexer_head_dim: tcfg.indexer_head_dim.unwrap_or(128),
-        qsa_compress: tcfg.indexer_compress_ratio.unwrap_or(4),
-        qsa_budget: tcfg.indexer_budget.unwrap_or(2048),
-        hc_count: tcfg.hc_count.unwrap_or(4),
-        hc_lowrank: tcfg.hc_lowrank.unwrap_or(256),
-        shared_inter: tcfg.shared_expert_intermediate_size.unwrap_or(512),
+        mixer: TokenMixerConfig {
+            has_qk_norm: true,
+            full_attn_stride: 1,
+            gdn_num_k_heads: tcfg.linear_num_key_heads.unwrap_or(16),
+            gdn_num_v_heads: tcfg.linear_num_value_heads.unwrap_or(32),
+            gdn_head_dim: tcfg.linear_value_head_dim.unwrap_or(128),
+            gdn_conv_k: tcfg.linear_conv_kernel_dim.unwrap_or(4),
+            partial_rotary_dim: raw_partial_rotary_dim(tcfg, head_dim),
+            attn_gate_type: AttnGateType::Sigmoid,
+            qsa_indexer_heads: tcfg.indexer_n_heads.unwrap_or(4),
+            qsa_indexer_head_dim: tcfg.indexer_head_dim.unwrap_or(128),
+            qsa_compress: tcfg.indexer_compress_ratio.unwrap_or(4),
+            qsa_budget: tcfg.indexer_budget.unwrap_or(2048),
+            ..Default::default()
+        },
+        residual: ResidualConfig {
+            hc_count: tcfg.hc_count.unwrap_or(4),
+            hc_lowrank: tcfg.hc_lowrank.unwrap_or(256),
+            ..Default::default()
+        },
+        moe: MoeConfig {
+            num_experts,
+            num_experts_per_tok: req_u32(tcfg.num_experts_per_tok, "num_experts_per_tok")?,
+            moe_intermediate_size,
+            norm_topk_prob: tcfg.norm_topk_prob.unwrap_or(true),
+            decoder_sparse_step: 1,
+            num_shared_experts: 1,
+            shared_inter: tcfg.shared_expert_intermediate_size.unwrap_or(512),
+            ..Default::default()
+        },
         ..ModelConfig::default()
     };
     cfg.validate()?;
@@ -511,9 +526,9 @@ mod tests {
         cfg.hidden_size = 2560;
         cfg.num_attention_heads = 24;
         cfg.num_key_value_heads = 2;
-        cfg.num_experts = 512;
-        cfg.moe_intermediate_size = 640;
-        cfg.shared_inter = 640;
+        cfg.moe.num_experts = 512;
+        cfg.moe.moe_intermediate_size = 640;
+        cfg.moe.shared_inter = 640;
         assert!(should_offload_qwen4_mtp_experts(&cfg));
         let reserve = estimate_qwen4_mtp_vram(&cfg);
         assert!(

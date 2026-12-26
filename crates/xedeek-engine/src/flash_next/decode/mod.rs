@@ -87,7 +87,7 @@ fn qsa_row_strides(c: &ModelConfig) -> [usize; 3] {
     [
         c.q_dim() as usize * 2,
         c.qkv_dim() as usize * 2,
-        ((c.qsa_indexer_heads + 1) * c.qsa_indexer_head_dim) as usize * 2,
+        ((c.mixer.qsa_indexer_heads + 1) * c.mixer.qsa_indexer_head_dim) as usize * 2,
     ]
 }
 
@@ -122,8 +122,8 @@ fn projected_sparse_row(
     rows: std::ops::Range<usize>,
 ) -> (SparseAttnRow, (u64, u64, DevSlice), bool) {
     let (c, k_idx) = (&m.config, m.slots[0].qsa_k_idx[qsa.qsa_idx]);
-    let has_idx = c.qsa_indexer_heads > 0 && qsa.idx_qk_w.addr() != 0 && k_idx.addr() != 0;
-    let has_gate = qsa.gate_w.addr() != 0 && c.attn_gate_type != AttnGateType::None;
+    let has_idx = c.mixer.qsa_indexer_heads > 0 && qsa.idx_qk_w.addr() != 0 && k_idx.addr() != 0;
+    let has_gate = qsa.gate_w.addr() != 0 && c.mixer.attn_gate_type != AttnGateType::None;
     let mut st = qsa_row_strides(c);
     st[2] *= usize::from(has_idx);
     let (qkv, q_rot, gate, attn_out, idx_qk) =
@@ -162,7 +162,9 @@ fn run_sparse_qsa(
             (mi, pi),
         )?;
         if run_idx {
-            let max_blk = max_ctx.div_ceil(cfg.qsa_compress.max(1) as usize).max(1) as i32;
+            let max_blk = max_ctx
+                .div_ceil(cfg.mixer.qsa_compress.max(1) as usize)
+                .max(1) as i32;
             dispatch_qsa_indexer(
                 cat,
                 list,
@@ -222,7 +224,8 @@ fn run_sparse_qsa_row_slot(
         pos_start,
         m: 1,
     };
-    let has_idx = m.config.qsa_indexer_heads > 0 && qsa.idx_qk_w.addr() != 0 && k_idx.addr() != 0;
+    let has_idx =
+        m.config.mixer.qsa_indexer_heads > 0 && qsa.idx_qk_w.addr() != 0 && k_idx.addr() != 0;
     run_sparse_qsa(
         m,
         slot,
@@ -635,7 +638,7 @@ impl<H: LiveModeHook> FlashLayerBackend for LiveFlashBackend<'_, H> {
             LayerStage::BeforeLayer
                 if self.model.ple.is_some()
                     && dl.attn_hc.dhc.active
-                    && layer == self.model.config.ple_layer as usize =>
+                    && layer == self.model.config.residual.ple_layer as usize =>
             {
                 run_ple(
                     self.model,
@@ -848,7 +851,7 @@ pub(crate) fn dispatch_dense_qsa_attn<S: ComputeSink + ?Sized>(
     let idx = (has_idx
         && k_idx_cache.addr() != 0
         && ctx.max_ctx > ctx.sparse_budget
-        && ctx.cfg.qsa_compress > 0)
+        && ctx.cfg.mixer.qsa_compress > 0)
         .then_some((idx_qk_addr, qsa.idx_q_norm, qsa.idx_k_norm, k_idx_cache));
     dispatch_qknorm_prope_kvwrite(
         ctx.catalog,
@@ -874,7 +877,7 @@ pub(crate) fn dispatch_dense_qsa_attn<S: ComputeSink + ?Sized>(
             ctx.ws.gqa_split_scratch.addr(),
         ),
         (m, pos_start),
-        ctx.cfg.attn_gate_type,
+        ctx.cfg.mixer.attn_gate_type,
         use_split_gqa,
     )?)
 }
@@ -1007,7 +1010,7 @@ pub(crate) fn dispatch_flash_layer_pre_moe<B: FlashLayerBackend>(
     let fuse_hc = backend.with_ctx(|ctx, sink| {
         ctx.hc_input_norm(sink, &dl.attn_hc, m)?;
         let fuse = mode.allow_fuse_hc()
-            && ctx.cfg.hc_count == 4
+            && ctx.cfg.residual.hc_count == 4
             && dl.mixer.out_proj().quant == WeightQuant::W4A16G128;
         Ok((
             fuse,
@@ -1167,7 +1170,7 @@ pub(crate) fn run_prefill_qsa_host_sparse(
             vram_kv,
             io,
             (m_i, n_base),
-            model.config.attn_gate_type,
+            model.config.mixer.attn_gate_type,
             false,
         )?;
     } else if slot == 0 && model.kv_pool.is_none() {

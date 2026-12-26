@@ -202,8 +202,8 @@ impl SyntheticPagedHarness {
         let (weight_arena, layers) = Self::build_weights(&plan, &cfg, sink);
         let (kv_arena, kv_layers, page_table_addrs) =
             Self::build_kv(&cfg, &meta, max_slots, kv_quant, sink);
-        let rot_dim = if cfg.partial_rotary_dim > 0 {
-            cfg.partial_rotary_dim as usize
+        let rot_dim = if cfg.mixer.partial_rotary_dim > 0 {
+            cfg.mixer.partial_rotary_dim as usize
         } else {
             cfg.head_dim as usize
         };
@@ -350,9 +350,9 @@ impl SyntheticPagedHarness {
                 let (gq, gv, gvh, ghd, gck) = (
                     cfg.gdn_qkv_dim() as usize,
                     cfg.gdn_v_dim() as usize,
-                    cfg.gdn_num_v_heads as usize,
-                    cfg.gdn_head_dim as usize,
-                    cfg.gdn_conv_k as usize,
+                    cfg.mixer.gdn_num_v_heads as usize,
+                    cfg.mixer.gdn_head_dim as usize,
+                    cfg.mixer.gdn_conv_k as usize,
                 );
                 let qkv_wb = q.qweight_bytes(gq, h);
                 let qkv_sb = q.scale_bytes(gq, h);
@@ -484,8 +484,8 @@ impl SyntheticPagedHarness {
         let (conv_b, rec_b) = gdn_slot_state_bytes(
             meta.num_gdn_layers,
             cfg.gdn_qkv_dim() as usize,
-            cfg.gdn_num_v_heads as usize,
-            cfg.gdn_head_dim as usize,
+            cfg.mixer.gdn_num_v_heads as usize,
+            cfg.mixer.gdn_head_dim as usize,
         );
         let conv = (0..max_slots)
             .map(|s| {
@@ -510,7 +510,7 @@ impl SyntheticPagedHarness {
         (meta.num_moe_layers > 0).then(|| {
             let mut moe_cfg = MoeExecConfig::from_model_cfg(
                 cfg,
-                cfg.num_experts as usize,
+                cfg.moe.num_experts as usize,
                 (ExpertQuant::W4A16G128, ExpertQuant::W4A16G128),
                 MAX_M,
                 false,
@@ -520,7 +520,7 @@ impl SyntheticPagedHarness {
                 use_dynamic_keff: true,
                 enable_verify_batch: true,
             };
-            let st_bytes = (meta.num_moe_layers * cfg.num_experts as usize * 2).max(64) as u64;
+            let st_bytes = (meta.num_moe_layers * cfg.moe.num_experts as usize * 2).max(64) as u64;
             ResidentMoeState {
                 cfg: moe_cfg,
                 d_slot_table: sink.alloc("moe_slot_table", st_bytes).unwrap(),
@@ -692,7 +692,7 @@ impl SyntheticPagedHarness {
             spec_rollback: None,
             moe_sc: paged_moe_scratch(&self.ws),
             moe_top_p: 1.0,
-            moe_min_k: self.cfg.num_experts_per_tok as i32,
+            moe_min_k: self.cfg.moe.num_experts_per_tok as i32,
         };
         let mut backend = ResidentSinkBackend {
             sink,
@@ -711,7 +711,6 @@ fn qwen3_dense_cfg() -> ModelConfig {
         num_attention_heads: 4,
         num_key_value_heads: 2,
         head_dim: 128,
-        has_qk_norm: true,
         vocab_size: 1024,
         active_lm_head_vocab: 1024,
         max_position_embeddings: MAX_CTX as u32,
@@ -723,23 +722,26 @@ fn qwen38_dense_cfg() -> ModelConfig {
     ModelConfig {
         family: ModelFamily::Qwen38Dense,
         num_hidden_layers: 2,
-        full_attn_stride: 2,
         hidden_size: 512,
         intermediate_size: 1024,
         num_attention_heads: 4,
         num_key_value_heads: 2,
         head_dim: 256,
-        partial_rotary_dim: 64,
-        has_qk_norm: true,
-        attn_gate_type: AttnGateType::Swish,
-        gdn_num_k_heads: 4,
-        gdn_num_v_heads: 8,
-        gdn_head_dim: 128,
-        gdn_conv_k: 4,
-        gdn_gate_type: AttnGateType::Swish,
         vocab_size: 1024,
         active_lm_head_vocab: 1024,
         max_position_embeddings: MAX_CTX as u32,
+        mixer: xedeek_core::TokenMixerConfig {
+            full_attn_stride: 2,
+            partial_rotary_dim: 64,
+            has_qk_norm: true,
+            attn_gate_type: AttnGateType::Swish,
+            gdn_num_k_heads: 4,
+            gdn_num_v_heads: 8,
+            gdn_head_dim: 128,
+            gdn_conv_k: 4,
+            gdn_gate_type: AttnGateType::Swish,
+            ..Default::default()
+        },
         ..ModelConfig::default()
     }
 }
@@ -750,18 +752,20 @@ fn hybrid_moe_cfg() -> ModelConfig {
         num_hidden_layers: 2,
         hidden_size: 512,
         intermediate_size: 512,
-        moe_intermediate_size: 256,
-        num_experts: 16,
-        num_experts_per_tok: 4,
-        norm_topk_prob: true,
-        route_scale: 1.0,
         num_attention_heads: 4,
         num_key_value_heads: 2,
         head_dim: 128,
-        has_qk_norm: true,
         vocab_size: 1024,
         active_lm_head_vocab: 1024,
         max_position_embeddings: MAX_CTX as u32,
+        moe: xedeek_core::MoeConfig {
+            moe_intermediate_size: 256,
+            num_experts: 16,
+            num_experts_per_tok: 4,
+            norm_topk_prob: true,
+            route_scale: 1.0,
+            ..Default::default()
+        },
         ..ModelConfig::default()
     }
 }
@@ -998,8 +1002,8 @@ fn qwen38_dense_gdn_snapshot_and_replay_strict() {
     let (conv_b, rec_b) = gdn_slot_state_bytes(
         h.meta.num_gdn_layers,
         h.cfg.gdn_qkv_dim() as usize,
-        h.cfg.gdn_num_v_heads as usize,
-        h.cfg.gdn_head_dim as usize,
+        h.cfg.mixer.gdn_num_v_heads as usize,
+        h.cfg.mixer.gdn_head_dim as usize,
     );
     let conv_snap = sink.alloc("gdn_conv_snap", conv_b as u64).unwrap();
     let rec_snap = sink.alloc("gdn_rec_snap", rec_b as u64).unwrap();
@@ -1012,13 +1016,13 @@ fn qwen38_dense_gdn_snapshot_and_replay_strict() {
     let replay_a = sink
         .alloc(
             "gdn_replay_a",
-            (MAX_VERIFY_M * h.cfg.gdn_num_v_heads as usize * 2) as u64,
+            (MAX_VERIFY_M * h.cfg.mixer.gdn_num_v_heads as usize * 2) as u64,
         )
         .unwrap();
     let replay_b = sink
         .alloc(
             "gdn_replay_b",
-            (MAX_VERIFY_M * h.cfg.gdn_num_v_heads as usize * 2) as u64,
+            (MAX_VERIFY_M * h.cfg.mixer.gdn_num_v_heads as usize * 2) as u64,
         )
         .unwrap();
     let layer_ptrs = sink

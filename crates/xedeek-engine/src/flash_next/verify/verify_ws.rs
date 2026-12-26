@@ -137,10 +137,11 @@ impl VerifyWorkspace {
             model.kv_layers.len(),
         );
         model.moe.ensure_batch_scratch(&ctx)?;
+        let mx = &cfg.mixer;
         let alloc = |n| DeviceBuffer::alloc_aligned(&ctx, n);
         let gdn_replay = (num_gdn > 0)
             .then(|| -> Result<_, EngineError> {
-                let (qkv, vh) = (cfg.gdn_qkv_dim() as usize, cfg.gdn_num_v_heads as usize);
+                let (qkv, vh) = (cfg.gdn_qkv_dim() as usize, mx.gdn_num_v_heads as usize);
                 let ptrs: Vec<u8> = model
                     .layers
                     .iter()
@@ -162,10 +163,10 @@ impl VerifyWorkspace {
             })
             .transpose()?;
         let (d_qsa_k_idx_snap, d_qsa_replay_qk) =
-            if n_qsa > 0 && cfg.qsa_indexer_heads > 0 && cfg.qsa_indexer_head_dim > 0 {
+            if n_qsa > 0 && mx.qsa_indexer_heads > 0 && mx.qsa_indexer_head_dim > 0 {
                 let (hd, qkd) = (
-                    cfg.qsa_indexer_head_dim as usize,
-                    ((cfg.qsa_indexer_heads + 1) * cfg.qsa_indexer_head_dim) as usize,
+                    mx.qsa_indexer_head_dim as usize,
+                    ((mx.qsa_indexer_heads + 1) * mx.qsa_indexer_head_dim) as usize,
                 );
                 (
                     Some(alloc(n_qsa * MAX_VERIFY_M * hd * 4)?),
@@ -308,7 +309,7 @@ impl VerifyWorkspace {
         };
         let (gdn_qkv, gdn_vh) = (
             model.config.gdn_qkv_dim() as usize,
-            model.config.gdn_num_v_heads as usize,
+            model.config.mixer.gdn_num_v_heads as usize,
         );
         let gdn = self
             .gpu_mut()?
@@ -337,8 +338,8 @@ impl VerifyWorkspace {
         if !has_idx {
             return Ok(None);
         }
-        let idx_qk_dim =
-            ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim) as usize;
+        let idx_qk_dim = ((model.config.mixer.qsa_indexer_heads + 1)
+            * model.config.mixer.qsa_indexer_head_dim) as usize;
         let Some(rqk) = self
             .gpu
             .as_mut()
@@ -499,11 +500,12 @@ impl VerifyWorkspace {
         let Some(ks) = g.d_qsa_k_idx_snap.as_mut() else {
             return Ok(());
         };
-        let hd = model.config.qsa_indexer_head_dim as usize;
+        let mx = &model.config.mixer;
+        let hd = mx.qsa_indexer_head_dim as usize;
         let (ss, cb, qkd, list) = (
             MAX_VERIFY_M * hd * 4,
             nb * hd * 4,
-            ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim) as usize,
+            ((mx.qsa_indexer_heads + 1) * mx.qsa_indexer_head_dim) as usize,
             model.runtime.compute()?,
         );
         for qsa in model.layers.iter().filter_map(LayerDeviceWeights::qsa) {
@@ -529,7 +531,7 @@ impl VerifyWorkspace {
                     k_idx_cache: k_idx.opt_addr().unwrap_or(0),
                     m: n_valid as i32,
                     pos_start_imm: pos0,
-                    compress: model.config.qsa_compress as i32,
+                    compress: model.config.mixer.qsa_compress as i32,
                     eps: model.config.rms_norm_eps,
                     ..Default::default()
                 };
@@ -578,8 +580,8 @@ impl VerifyWorkspace {
         (self.last_verify_pos_start, self.last_verify_m) = (pos_start, m);
         self.qsa_snap = VerifyQsaSnap::default();
         model.moe.mark_verify_pending();
-        if model.config.qsa_compress > 0 {
-            let comp = model.config.qsa_compress as usize;
+        if model.config.mixer.qsa_compress > 0 {
+            let comp = model.config.mixer.qsa_compress as usize;
             let (fb, lb) = (pos_start / comp, (pos_start + m - 1) / comp);
             (self.qsa_snap.first_blk, self.qsa_snap.num_blks) = (fb, lb - fb + 1);
             self.copy_qsa_k_idx_snap(model, true, 0)?;

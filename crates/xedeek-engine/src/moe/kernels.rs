@@ -74,7 +74,7 @@ impl SharedExpertWeights {
         let (m, h, si) = (
             s.m as i32,
             s.cfg.hidden_size as i32,
-            s.cfg.shared_inter.max(128) as i32,
+            s.cfg.moe.shared_inter.max(128) as i32,
         );
         if !skip_gu {
             dispatch_shared_gu_silu(
@@ -217,14 +217,14 @@ impl Router512Dispatch {
     #[must_use]
     pub(crate) fn from_config(cfg: &ModelConfig) -> Self {
         Self {
-            num_experts: cfg.num_experts as i32,
+            num_experts: cfg.moe.num_experts as i32,
             hidden: cfg.hidden_size as i32,
-            top_k: cfg.num_experts_per_tok as i32,
-            use_sigmoid: cfg.router_use_sigmoid,
-            norm_topk_prob: cfg.norm_topk_prob,
-            route_scale: cfg.route_scale,
+            top_k: cfg.moe.num_experts_per_tok as i32,
+            use_sigmoid: cfg.moe.router_use_sigmoid,
+            norm_topk_prob: cfg.moe.norm_topk_prob,
+            route_scale: cfg.moe.route_scale,
             top_p: 1.0,
-            min_k: cfg.num_experts_per_tok as i32,
+            min_k: cfg.moe.num_experts_per_tok as i32,
             ..Self::default()
         }
     }
@@ -389,7 +389,7 @@ impl Router512Dispatch {
                 )
             }
         };
-        let sh_inter = s.cfg.shared_inter.max(128) as i32;
+        let sh_inter = s.cfg.moe.shared_inter.max(128) as i32;
         let shared_gu = s
             .shared
             .filter(|sh| {
@@ -400,7 +400,7 @@ impl Router512Dispatch {
                         sh.gu_quant,
                         s.cfg.hidden_size as i32,
                         sh_inter,
-                        s.cfg.num_experts as i32,
+                        s.cfg.moe.num_experts as i32,
                     )
             })
             .map(|sh| MoeRouterStage1SharedGuParams {
@@ -753,15 +753,15 @@ pub(crate) fn make_grouped_moe_dispatch(
     GroupedMoeDispatch {
         quants,
         activation: MoeActivation::SwiGlu {
-            gate_cap: cfg.swiglu_gate_cap,
-            up_cap: cfg.swiglu_up_cap,
+            gate_cap: cfg.moe.swiglu_gate_cap,
+            up_cap: cfg.moe.swiglu_up_cap,
         },
         weights,
         meta,
         io,
         m: m as i32,
         hidden: cfg.hidden_size as i32,
-        inter: cfg.moe_intermediate_size as i32,
+        inter: cfg.moe.moe_intermediate_size as i32,
         ..Default::default()
     }
 }
@@ -779,10 +779,10 @@ pub(crate) fn dispatch_shared_and_hot_packed<S: ComputeSink + ?Sized>(
     (has_hot, fused_sh_gu): (bool, bool),
     batch_meta: Option<(u64, u64, bool)>,
 ) -> Result<(), EngineError> {
-    let sh_i = s.cfg.shared_inter.max(128);
+    let sh_i = s.cfg.moe.shared_inter.max(128);
     let fuse_dn = s.hc_plan.is_some()
         && (1..=4).contains(&s.m)
-        && sh_i == s.cfg.moe_intermediate_size
+        && sh_i == s.cfg.moe.moe_intermediate_size
         && s.shared
             .is_some_and(|sh| sh.dn.quant == WeightQuant::W4A16G128);
     if let Some(sh) = s.shared {
@@ -819,8 +819,8 @@ pub(crate) fn dispatch_shared_and_hot_packed<S: ComputeSink + ?Sized>(
         let d = M1MoeDispatch {
             quants: s.quants,
             activation: MoeActivation::SwiGlu {
-                gate_cap: s.cfg.swiglu_gate_cap,
-                up_cap: s.cfg.swiglu_up_cap,
+                gate_cap: s.cfg.moe.swiglu_gate_cap,
+                up_cap: s.cfg.moe.swiglu_up_cap,
             },
             weights: s.hot_addrs,
             x: s.io.norm.addr(),
@@ -832,9 +832,9 @@ pub(crate) fn dispatch_shared_and_hot_packed<S: ComputeSink + ?Sized>(
                 .hot_pack
                 .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4)
                 .addr(),
-            num_active: s.cfg.num_experts_per_tok as i32,
+            num_active: s.cfg.moe.num_experts_per_tok as i32,
             hidden: s.cfg.hidden_size as i32,
-            inter: s.cfg.moe_intermediate_size as i32,
+            inter: s.cfg.moe.moe_intermediate_size as i32,
             ..Default::default()
         };
         sink.set_profile_tag(OP_TAG_MOE_W3_GU);
@@ -854,7 +854,7 @@ pub(crate) fn dispatch_shared_and_hot_packed<S: ComputeSink + ?Sized>(
         });
         return Ok(MoeKernels::new(cat).moe_w4a16_down_accum_hc_inject(sink, &a, 0, None, &[])?);
     };
-    let tk = s.cfg.num_experts_per_tok as usize;
+    let tk = s.cfg.moe.num_experts_per_tok as usize;
     let meta = if meta_ready {
         GroupedHotMeta::from_batch_meta_addr(dm, s.m, tk)
     } else {
@@ -921,8 +921,8 @@ pub(crate) fn dispatch_resident_packed_moe<S: ComputeSink + ?Sized>(
     let tgt = MoeMetaTarget::flat_prefill(prefill_addrs.1);
     let dims = (
         s.m,
-        s.cfg.num_experts as usize,
-        s.cfg.num_experts_per_tok as usize,
+        s.cfg.moe.num_experts as usize,
+        s.cfg.moe.num_experts_per_tok as usize,
     );
     let meta = try_build_resident_prefill_meta_dev(ctx.0, sink, r, d_slot_row, tgt, dims)?;
     let cat = ctx.0;

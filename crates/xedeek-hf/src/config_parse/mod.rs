@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{
-    AttnGateType, ModelConfig, ModelFamily, NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind,
-    NemoChonkMixerKind, TensorDType, NEMOCHONK_MAX_BLOCKS,
+    AttnBias, AttnGateType, ModelConfig, ModelFamily, MoeConfig, MtpConfig, NemoChonkBlock,
+    NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind, TensorDType, TokenMixerConfig,
+    NEMOCHONK_MAX_BLOCKS,
 };
 
 pub use self::manifest::{
@@ -46,10 +47,10 @@ use family::{detect_model_family_raw, is_nemochonk_params};
 
 /// Auto-detects the speculative drafter family ([`HfDraftFamily`]) from a local HF directory.
 pub fn detect_draft_family(hf_dir: &Path) -> Result<HfDraftFamily, HfError> {
-    if dir_has_nemochonk_mtp(hf_dir) {
+    if dir_matches_st(hf_dir, loader_has_nemochonk_mtp) {
         return Ok(HfDraftFamily::NemoChonkMtp);
     }
-    if dir_has_qwen4_mtp(hf_dir) {
+    if dir_matches_st(hf_dir, loader_has_qwen4_mtp) {
         return Ok(HfDraftFamily::Qwen4Mtp);
     }
     let hf_cfg = read_config_json(hf_dir)?;
@@ -129,25 +130,17 @@ fn loader_has_qwen4_mtp(loader: &SafetensorsLoader) -> bool {
             && has_proj_tensor(loader, "mtp.layers.0.mlp.experts.0.down_proj"))
 }
 
-fn loader_has_embedded_mtp(loader: &SafetensorsLoader) -> bool {
-    loader_has_nemochonk_mtp(loader) || loader_has_qwen4_mtp(loader)
-}
-
-fn dir_has_nemochonk_mtp(hf_dir: &Path) -> bool {
+fn dir_matches_st(hf_dir: &Path, pred: fn(&SafetensorsLoader) -> bool) -> bool {
     !crate::gguf::is_gguf_model_path(hf_dir)
-        && SafetensorsLoader::open(hf_dir).is_ok_and(|l| loader_has_nemochonk_mtp(&l))
-}
-
-fn dir_has_qwen4_mtp(hf_dir: &Path) -> bool {
-    !crate::gguf::is_gguf_model_path(hf_dir)
-        && SafetensorsLoader::open(hf_dir).is_ok_and(|l| loader_has_qwen4_mtp(&l))
+        && SafetensorsLoader::open(hf_dir).is_ok_and(|l| pred(&l))
 }
 
 /// Returns `true` if `hf_dir` contains embedded MTP weights (`Qwen4` `mtp.*` or `NemoChonk` `mtp_layers.*`).
 #[must_use]
 pub fn dir_has_embedded_mtp(hf_dir: &Path) -> bool {
-    !crate::gguf::is_gguf_model_path(hf_dir)
-        && SafetensorsLoader::open(hf_dir).is_ok_and(|l| loader_has_embedded_mtp(&l))
+    dir_matches_st(hf_dir, |l| {
+        loader_has_nemochonk_mtp(l) || loader_has_qwen4_mtp(l)
+    })
 }
 
 /// Returns `true` if a standalone `draft_model` is configured or `model_dir` has embedded MTP.
@@ -402,12 +395,13 @@ fn parse_core_config(tcfg: &RawHfConfig, family: ModelFamily) -> Result<ModelCon
 }
 
 fn parse_gdn_fields(tcfg: &RawHfConfig, cfg: &mut ModelConfig) -> Result<(), HfError> {
-    cfg.gdn_num_k_heads = req_u32(tcfg.linear_num_key_heads, "linear_num_key_heads")?;
-    cfg.gdn_num_v_heads = req_u32(tcfg.linear_num_value_heads, "linear_num_value_heads")?;
-    cfg.gdn_head_dim = req_u32(tcfg.linear_value_head_dim, "linear_value_head_dim")?;
-    cfg.gdn_conv_k = tcfg.linear_conv_kernel_dim.unwrap_or(4);
-    cfg.partial_rotary_dim = raw_partial_rotary_dim(tcfg, cfg.head_dim);
-    cfg.attn_gate_type = AttnGateType::Sigmoid;
+    let m = &mut cfg.mixer;
+    m.gdn_num_k_heads = req_u32(tcfg.linear_num_key_heads, "linear_num_key_heads")?;
+    m.gdn_num_v_heads = req_u32(tcfg.linear_num_value_heads, "linear_num_value_heads")?;
+    m.gdn_head_dim = req_u32(tcfg.linear_value_head_dim, "linear_value_head_dim")?;
+    m.gdn_conv_k = tcfg.linear_conv_kernel_dim.unwrap_or(4);
+    m.partial_rotary_dim = raw_partial_rotary_dim(tcfg, cfg.head_dim);
+    m.attn_gate_type = AttnGateType::Sigmoid;
     Ok(())
 }
 
@@ -523,10 +517,13 @@ fn parse_flash_next_manifest(
     let tcfg = raw_text(raw);
     let mut cfg = parse_core_config(tcfg, ModelFamily::FlashNextMoe)?;
     parse_gdn_fields(tcfg, &mut cfg)?;
-    if let Some(gdn_k) = tcfg.linear_key_head_dim.filter(|&k| k != cfg.gdn_head_dim) {
+    if let Some(gdn_k) = tcfg
+        .linear_key_head_dim
+        .filter(|&k| k != cfg.mixer.gdn_head_dim)
+    {
         return Err(HfError::InvalidInput(format!(
             "FlashNextMoe requires linear_key_head_dim ({gdn_k}) == linear_value_head_dim ({})",
-            cfg.gdn_head_dim
+            cfg.mixer.gdn_head_dim
         )));
     }
     let raw_hc_count = tcfg.hc_count.unwrap_or(4);
@@ -555,28 +552,30 @@ fn parse_flash_next_manifest(
 
     let moe_inter = req_u32(tcfg.moe_intermediate_size, "moe_intermediate_size")?;
     cfg.intermediate_size = moe_inter;
-    cfg.has_qk_norm = true;
-    cfg.num_experts = req_u32(tcfg.num_experts, "num_experts")?;
-    cfg.num_experts_per_tok = req_u32(tcfg.num_experts_per_tok, "num_experts_per_tok")?;
-    cfg.moe_intermediate_size = moe_inter;
-    cfg.norm_topk_prob = tcfg.norm_topk_prob.unwrap_or(true);
-    cfg.decoder_sparse_step = 1;
-    cfg.num_shared_experts = 1;
-    cfg.full_attn_stride = resolve_full_attn_stride(tcfg, cfg.num_hidden_layers)?;
-    cfg.gdn_gate_type = resolve_gdn_gate_type(mtype, tcfg);
-    cfg.qsa_indexer_heads = match tcfg.indexer_n_heads {
+    let full_attn_stride = resolve_full_attn_stride(tcfg, cfg.num_hidden_layers)?;
+    let (m, r, moe) = (&mut cfg.mixer, &mut cfg.residual, &mut cfg.moe);
+    m.has_qk_norm = true;
+    m.full_attn_stride = full_attn_stride;
+    m.gdn_gate_type = resolve_gdn_gate_type(mtype, tcfg);
+    m.qsa_indexer_heads = match tcfg.indexer_n_heads {
         Some(h) => h,
         None if has_indexer_tensors => 4,
         None => 0,
     };
-    cfg.qsa_indexer_head_dim = tcfg.indexer_head_dim.unwrap_or(128);
-    cfg.qsa_compress = tcfg.indexer_compress_ratio.unwrap_or(4);
-    cfg.qsa_budget = tcfg.indexer_budget.unwrap_or(2048);
+    m.qsa_indexer_head_dim = tcfg.indexer_head_dim.unwrap_or(128);
+    m.qsa_compress = tcfg.indexer_compress_ratio.unwrap_or(4);
+    m.qsa_budget = tcfg.indexer_budget.unwrap_or(2048);
+    moe.num_experts = req_u32(tcfg.num_experts, "num_experts")?;
+    moe.num_experts_per_tok = req_u32(tcfg.num_experts_per_tok, "num_experts_per_tok")?;
+    moe.moe_intermediate_size = moe_inter;
+    moe.norm_topk_prob = tcfg.norm_topk_prob.unwrap_or(true);
+    moe.decoder_sparse_step = 1;
+    moe.num_shared_experts = 1;
+    moe.shared_inter = tcfg.shared_expert_intermediate_size.unwrap_or(640);
     // FlashNext runtime embeds 1-stream checkpoints (`raw_hc_count == 1`) into 4-stream static HC.
-    cfg.hc_count = 4;
-    cfg.hc_lowrank = tcfg.hc_lowrank.unwrap_or(320);
-    cfg.shared_inter = tcfg.shared_expert_intermediate_size.unwrap_or(640);
-    (cfg.ple_layer, cfg.ple_ngram, cfg.ple_heads, cfg.ple_dim) =
+    r.hc_count = 4;
+    r.hc_lowrank = tcfg.hc_lowrank.unwrap_or(320);
+    (r.ple_layer, r.ple_ngram, r.ple_heads, r.ple_dim) =
         (ple_layer, ngram_size, ple_heads, ple_dim);
     cfg.validate()?;
 
@@ -587,7 +586,7 @@ fn parse_flash_next_manifest(
         loader,
         &layer_prefix,
         cfg.num_hidden_layers,
-        cfg.hc_lowrank as usize,
+        cfg.residual.hc_lowrank as usize,
     )?;
 
     let eos_token_id = tcfg
@@ -605,7 +604,8 @@ fn parse_flash_next_manifest(
         eos_token_id,
     )?;
     if ple_meta.is_none() && tcfg.ple_layer_ids.is_none() {
-        (cfg.ple_heads, cfg.ple_dim, cfg.ple_layer, cfg.ple_ngram) = (0, 0, 0, 0);
+        let r = &mut cfg.residual;
+        (r.ple_heads, r.ple_dim, r.ple_layer, r.ple_ngram) = (0, 0, 0, 0);
     }
 
     Ok(ParsedFamily {
@@ -767,8 +767,8 @@ fn parse_qwen38_dense_manifest(
     let mut cfg = parse_core_config(tcfg, ModelFamily::Qwen38Dense)?;
     parse_gdn_fields(tcfg, &mut cfg)?;
     cfg.intermediate_size = req_u32(tcfg.intermediate_size, "intermediate_size")?;
-    cfg.full_attn_stride = tcfg.full_attention_interval.unwrap_or(4);
-    cfg.gdn_gate_type = AttnGateType::Swish;
+    cfg.mixer.full_attn_stride = tcfg.full_attention_interval.unwrap_or(4);
+    cfg.mixer.gdn_gate_type = AttnGateType::Swish;
     cfg.validate()?;
     Ok(ParsedFamily::basic(
         &cfg,
@@ -783,11 +783,13 @@ fn parse_hybrid_moe_manifest(
 ) -> Result<ParsedFamily, HfError> {
     let mut cfg = parse_core_config(raw, ModelFamily::HybridMoe)?;
     let moe_inter = req_u32(raw.moe_intermediate_size, "moe_intermediate_size")?;
-    (cfg.intermediate_size, cfg.moe_intermediate_size) = (moe_inter, moe_inter);
-    cfg.num_experts = req_u32(raw.num_experts, "num_experts")?;
-    cfg.num_experts_per_tok = req_u32(raw.num_experts_per_tok, "num_experts_per_tok")?;
-    cfg.norm_topk_prob = raw.norm_topk_prob.unwrap_or(true);
-    cfg.decoder_sparse_step = raw.decoder_sparse_step.unwrap_or(1);
+    cfg.intermediate_size = moe_inter;
+    let moe = &mut cfg.moe;
+    moe.moe_intermediate_size = moe_inter;
+    moe.num_experts = req_u32(raw.num_experts, "num_experts")?;
+    moe.num_experts_per_tok = req_u32(raw.num_experts_per_tok, "num_experts_per_tok")?;
+    moe.norm_topk_prob = raw.norm_topk_prob.unwrap_or(true);
+    moe.decoder_sparse_step = raw.decoder_sparse_step.unwrap_or(1);
     cfg.validate()?;
 
     let mut out = ParsedFamily::basic(
@@ -828,46 +830,46 @@ fn parse_inkling_manifest(
         cfg.active_lm_head_vocab =
             align_up_u64(u64::from(unpadded), W4A16G128Spec::TILE_N as u64) as u32;
     }
-    (
-        cfg.intermediate_size,
-        cfg.moe_intermediate_size,
-        cfg.num_experts,
-    ) = (moe_inter, moe_inter, num_experts);
+    cfg.intermediate_size = moe_inter;
     let n_layers = cfg.num_hidden_layers;
     cfg.max_position_embeddings = tcfg
         .model_max_length
         .or(tcfg.max_position_embeddings)
         .unwrap_or(1_048_576);
-    cfg.num_experts_per_tok =
+    let (m, r, moe) = (&mut cfg.mixer, &mut cfg.residual, &mut cfg.moe);
+    moe.moe_intermediate_size = moe_inter;
+    moe.num_experts = num_experts;
+    moe.num_experts_per_tok =
         tcfg.num_experts_per_tok
             .unwrap_or(if num_experts > 0 { 8 } else { 0 });
-    cfg.loop_start_layer = tcfg
-        .loop_start_layer
-        .or_else(|| loop_cfg?.loop_start_layer)
-        .unwrap_or(0);
-    cfg.loop_end_layer = tcfg
-        .loop_end_layer
-        .or_else(|| loop_cfg?.loop_end_layer)
-        .unwrap_or(n_layers);
-    cfg.loop_count = tcfg
-        .loop_repeats
-        .or_else(|| loop_cfg?.loop_repeats)
-        .unwrap_or(2);
-    cfg.controller_rank = tcfg
-        .controller_rank
-        .or_else(|| loop_cfg?.controller_rank)
-        .unwrap_or(64);
-    cfg.swa_window_size = tcfg.sliding_window.unwrap_or(1024);
-    cfg.global_attn_stride = tcfg.global_attn_stride.unwrap_or(6);
-    cfg.sconv_taps = tcfg.sconv_kernel_size.unwrap_or(4);
-    cfg.attnres_block_size = tcfg.n_layers_per_attn_res_block.unwrap_or(6);
-    cfg.swiglu_gate_cap = tcfg.mlp_gate_softcap.unwrap_or(4.0);
-    cfg.swiglu_up_cap = tcfg.mlp_up_softcap.unwrap_or(25.0);
-    cfg.final_logit_softcap = tcfg.final_logit_softcapping.unwrap_or(30.0);
-    cfg.qk_clip = tcfg.qk_l2_clip_threshold.unwrap_or(22.627);
-    cfg.rel_pos_clip = tcfg.rel_l2_clip_threshold.unwrap_or(8.0);
-    cfg.route_scale = tcfg.route_scale.unwrap_or(1.0);
-    cfg.router_use_sigmoid = tcfg.use_gate_bias.unwrap_or(is_real_inkling2)
+    let lp = |a: Option<u32>, b: Option<u32>, d: u32| a.or(b).unwrap_or(d);
+    r.loop_start_layer = lp(
+        tcfg.loop_start_layer,
+        loop_cfg.and_then(|c| c.loop_start_layer),
+        0,
+    );
+    r.loop_end_layer = lp(
+        tcfg.loop_end_layer,
+        loop_cfg.and_then(|c| c.loop_end_layer),
+        n_layers,
+    );
+    r.loop_count = lp(tcfg.loop_repeats, loop_cfg.and_then(|c| c.loop_repeats), 2);
+    r.controller_rank = lp(
+        tcfg.controller_rank,
+        loop_cfg.and_then(|c| c.controller_rank),
+        64,
+    );
+    m.swa_window_size = tcfg.sliding_window.unwrap_or(1024);
+    m.global_attn_stride = tcfg.global_attn_stride.unwrap_or(6);
+    m.sconv_taps = tcfg.sconv_kernel_size.unwrap_or(4);
+    r.attnres_block_size = tcfg.n_layers_per_attn_res_block.unwrap_or(6);
+    moe.swiglu_gate_cap = tcfg.mlp_gate_softcap.unwrap_or(4.0);
+    moe.swiglu_up_cap = tcfg.mlp_up_softcap.unwrap_or(25.0);
+    r.final_logit_softcap = tcfg.final_logit_softcapping.unwrap_or(30.0);
+    m.qk_clip = tcfg.qk_l2_clip_threshold.unwrap_or(22.627);
+    m.rel_pos_clip = tcfg.rel_l2_clip_threshold.unwrap_or(8.0);
+    moe.route_scale = tcfg.route_scale.unwrap_or(1.0);
+    moe.router_use_sigmoid = tcfg.use_gate_bias.unwrap_or(is_real_inkling2)
         || tcfg.router_use_sigmoid.is_some_and(BoolOrU32::as_bool);
     cfg.validate()?;
 
@@ -878,15 +880,15 @@ fn parse_inkling_manifest(
         || (loader.has(&format!("{exp_pfx}.w13_weight_amax"))
             && loader.has(&format!("{exp_pfx}.w13_weight_outer_scale_denominator")))
         || loader_has_nvfp4(loader, &format!("{exp_pfx}.0.gate_proj"));
-    let pick = |b| {
+    let dt = |b| {
         if b {
             TensorDType::Nvfp4G16
         } else {
             TensorDType::W4A16G128
         }
     };
-    let mut out = ParsedFamily::basic(&cfg, format!("{llm_prefix}.layers."), pick(lm_is_nvfp4));
-    (out.gu_dtype, out.dn_dtype) = (pick(exp_is_nvfp4), pick(exp_is_nvfp4));
+    let mut out = ParsedFamily::basic(&cfg, format!("{llm_prefix}.layers."), dt(lm_is_nvfp4));
+    (out.gu_dtype, out.dn_dtype) = (dt(exp_is_nvfp4), dt(exp_is_nvfp4));
     Ok(out)
 }
 
@@ -920,7 +922,7 @@ fn parse_qwen3_dense_manifest(
     let layer_prefix =
         detect_lang_layer_prefix(loader, &["model.language_model.embed_tokens.weight"]);
     cfg.intermediate_size = req_u32(tcfg.intermediate_size, "intermediate_size")?;
-    cfg.has_qk_norm = loader.has(&format!("{layer_prefix}0.self_attn.q_norm.weight"))
+    cfg.mixer.has_qk_norm = loader.has(&format!("{layer_prefix}0.self_attn.q_norm.weight"))
         && loader.has(&format!("{layer_prefix}0.self_attn.k_norm.weight"));
     cfg.validate()?;
     Ok(ParsedFamily::basic(
@@ -937,13 +939,16 @@ fn parse_gpt_oss_manifest(
     let tcfg = raw_text(raw);
     let mut cfg = parse_core_config(tcfg, ModelFamily::GptOssMoe)?;
     let inter = req_u32(tcfg.intermediate_size, "intermediate_size")?;
-    (cfg.intermediate_size, cfg.moe_intermediate_size) = (inter, inter);
-    cfg.num_experts = tcfg.num_local_experts.or(tcfg.num_experts).unwrap_or(32);
-    cfg.num_experts_per_tok = tcfg.num_experts_per_tok.unwrap_or(4);
-    cfg.norm_topk_prob = true;
-    cfg.decoder_sparse_step = 1;
-    cfg.swa_window_size = tcfg.sliding_window.unwrap_or(128);
-    cfg.global_attn_stride = tcfg.layer_types.as_deref().map_or_else(
+    cfg.intermediate_size = inter;
+    let (m, moe) = (&mut cfg.mixer, &mut cfg.moe);
+    moe.moe_intermediate_size = inter;
+    moe.num_experts = tcfg.num_local_experts.or(tcfg.num_experts).unwrap_or(32);
+    moe.num_experts_per_tok = tcfg.num_experts_per_tok.unwrap_or(4);
+    moe.norm_topk_prob = true;
+    moe.decoder_sparse_step = 1;
+    moe.swiglu_limit = tcfg.swiglu_limit.unwrap_or(7.0);
+    m.swa_window_size = tcfg.sliding_window.unwrap_or(128);
+    m.global_attn_stride = tcfg.layer_types.as_deref().map_or_else(
         || tcfg.global_attn_stride.unwrap_or(2),
         |arr| {
             arr.iter()
@@ -951,9 +956,9 @@ fn parse_gpt_oss_manifest(
                 .map_or(0, |i| (i as u32) + 1)
         },
     );
-    cfg.has_attention_bias = tcfg.attention_bias.unwrap_or(true);
-    cfg.swiglu_limit = tcfg.swiglu_limit.unwrap_or(7.0);
-    cfg.rope_yarn = raw_rope_yarn(tcfg, false, 32.0, false);
+    let has_bias = tcfg.attention_bias.unwrap_or(true);
+    m.attn_bias = AttnBias::from_flags(has_bias, has_bias);
+    m.rope_yarn = raw_rope_yarn(tcfg, false, 32.0, false);
     cfg.validate()?;
 
     let mut out = ParsedFamily::basic(
@@ -981,34 +986,40 @@ fn parse_mla_moe_manifest(
     let rope_yarn = raw_rope_yarn(tcfg, true, 1.0, true);
     cfg.intermediate_size = req_u32(tcfg.intermediate_size, "intermediate_size")?;
     cfg.head_dim = qk_nope + qk_rope;
-    cfg.has_qk_norm = false;
-    cfg.num_experts = tcfg.n_routed_experts.or(tcfg.num_experts).ok_or_else(|| {
-        HfError::InvalidInput("MLA config.json missing n_routed_experts/num_experts".into())
-    })?;
-    cfg.num_experts_per_tok = req_u32(tcfg.num_experts_per_tok, "num_experts_per_tok")?;
-    cfg.moe_intermediate_size = moe_inter;
-    cfg.norm_topk_prob = tcfg.norm_topk_prob.unwrap_or(true);
-    cfg.decoder_sparse_step = 1;
-    cfg.num_shared_experts = n_shared;
-    cfg.shared_inter = tcfg
-        .shared_expert_intermediate_size
-        .unwrap_or(moe_inter.saturating_mul(n_shared.max(1)));
-    cfg.router_use_sigmoid = true;
-    cfg.q_lora_rank = req_u32(tcfg.q_lora_rank, "q_lora_rank")?;
-    cfg.kv_lora_rank = req_u32(tcfg.kv_lora_rank, "kv_lora_rank")?;
-    cfg.qk_nope_head_dim = qk_nope;
-    cfg.qk_rope_head_dim = qk_rope;
-    cfg.v_head_dim = req_u32(tcfg.v_head_dim, "v_head_dim")?;
-    cfg.first_k_dense_replace = tcfg.first_k_dense_replace.unwrap_or(1);
-    cfg.n_group = tcfg.n_group.unwrap_or(1);
-    cfg.topk_group = tcfg.topk_group.unwrap_or(1);
-    cfg.routed_scaling_factor = tcfg.routed_scaling_factor.unwrap_or(1.0);
-    cfg.rope_interleave = tcfg
+    let (m, moe) = (&mut cfg.mixer, &mut cfg.moe);
+    m.has_qk_norm = false;
+    (m.q_lora_rank, m.kv_lora_rank) = (
+        req_u32(tcfg.q_lora_rank, "q_lora_rank")?,
+        req_u32(tcfg.kv_lora_rank, "kv_lora_rank")?,
+    );
+    (m.qk_nope_head_dim, m.qk_rope_head_dim, m.v_head_dim) =
+        (qk_nope, qk_rope, req_u32(tcfg.v_head_dim, "v_head_dim")?);
+    m.rope_interleave = tcfg
         .rope_interleave
         .or_else(|| tcfg.rope_parameters.as_ref()?.rope_interleave)
         .unwrap_or(true);
-    cfg.mscale_all_dim = rope_yarn.map_or(0.0, |y| y.mscale_all_dim);
-    cfg.rope_yarn = rope_yarn;
+    m.mscale_all_dim = rope_yarn.map_or(0.0, |y| y.mscale_all_dim);
+    m.rope_yarn = rope_yarn;
+    moe.num_experts = tcfg.n_routed_experts.or(tcfg.num_experts).ok_or_else(|| {
+        HfError::InvalidInput("MLA config.json missing n_routed_experts/num_experts".into())
+    })?;
+    moe.num_experts_per_tok = req_u32(tcfg.num_experts_per_tok, "num_experts_per_tok")?;
+    (
+        moe.moe_intermediate_size,
+        moe.decoder_sparse_step,
+        moe.num_shared_experts,
+    ) = (moe_inter, 1, n_shared);
+    moe.norm_topk_prob = tcfg.norm_topk_prob.unwrap_or(true);
+    moe.shared_inter = tcfg
+        .shared_expert_intermediate_size
+        .unwrap_or(moe_inter.saturating_mul(n_shared.max(1)));
+    moe.router_use_sigmoid = true;
+    (moe.first_k_dense_replace, moe.n_group, moe.topk_group) = (
+        tcfg.first_k_dense_replace.unwrap_or(1),
+        tcfg.n_group.unwrap_or(1),
+        tcfg.topk_group.unwrap_or(1),
+    );
+    moe.routed_scaling_factor = tcfg.routed_scaling_factor.unwrap_or(1.0);
     cfg.validate()?;
 
     let moe_quant = infer_prequant_moe_mode(hf_cfg).unwrap_or(MoeQuantMode::W4a16G128);
@@ -1045,29 +1056,27 @@ pub fn parse_nemochonk_hybrid_pattern(
     pattern: &str,
     shortcut_moe_fused: bool,
 ) -> Result<(u32, u32, [NemoChonkBlock; NEMOCHONK_MAX_BLOCKS]), HfError> {
+    let err = |msg: &str| HfError::InvalidInput(msg.into());
     let bytes = pattern.as_bytes();
     if bytes.is_empty() || u8::try_from(bytes.len()).is_err() {
-        return Err(HfError::InvalidInput(
-            "Invalid NemoChonk hybrid_layer_pattern length".into(),
-        ));
+        return Err(err("Invalid NemoChonk hybrid_layer_pattern length"));
     }
-    let mut blocks = NemoChonkConfig::DEFAULT.blocks;
+    let mut blocks = NemoChonkConfig::default().blocks;
     let mut num_blocks = 0usize;
     for (sub_idx, &ch) in bytes.iter().enumerate() {
         let sub = sub_idx as u8;
         match ch {
             b'M' | b'*' => {
                 if num_blocks >= NEMOCHONK_MAX_BLOCKS {
-                    return Err(HfError::InvalidInput(
-                        "NemoChonk block count exceeds NEMOCHONK_MAX_BLOCKS".into(),
-                    ));
+                    return Err(err("NemoChonk block count exceeds NEMOCHONK_MAX_BLOCKS"));
                 }
+                let mixer = if ch == b'M' {
+                    NemoChonkMixerKind::Gdp
+                } else {
+                    NemoChonkMixerKind::Dsa
+                };
                 blocks[num_blocks] = NemoChonkBlock {
-                    mixer: if ch == b'M' {
-                        NemoChonkMixerKind::Gdp
-                    } else {
-                        NemoChonkMixerKind::Dsa
-                    },
+                    mixer,
                     ffn: NemoChonkFfnKind::None,
                     mixer_sublayer: sub,
                     ffn_sublayer: sub,
@@ -1077,9 +1086,7 @@ pub fn parse_nemochonk_hybrid_pattern(
             b'-' | b'E' => {
                 if num_blocks == 0 || !matches!(blocks[num_blocks - 1].ffn, NemoChonkFfnKind::None)
                 {
-                    return Err(HfError::InvalidInput(
-                        "NemoChonk FFN symbol must immediately follow a mixer".into(),
-                    ));
+                    return Err(err("NemoChonk FFN symbol must immediately follow a mixer"));
                 }
                 let blk = &mut blocks[num_blocks - 1];
                 blk.ffn = if ch == b'-' {
@@ -1093,51 +1100,40 @@ pub fn parse_nemochonk_hybrid_pattern(
                     sub
                 };
             }
-            _ => {
-                return Err(HfError::InvalidInput(
-                    "Unknown symbol in NemoChonk hybrid_layer_pattern".into(),
-                ));
-            }
+            _ => return Err(err("Unknown symbol in NemoChonk hybrid_layer_pattern")),
         }
     }
     Ok((num_blocks as u32, bytes.len() as u32, blocks))
 }
 
-fn parse_nemochonk_subconfig(params: &Value, moe: &Value) -> Result<NemoChonkConfig, HfError> {
-    let pattern = params
-        .get("hybrid_layer_pattern")
-        .and_then(Value::as_str)
-        .ok_or_else(|| HfError::InvalidInput("params.json missing hybrid_layer_pattern".into()))?;
-    let gdp = params
-        .get("gdp")
-        .ok_or_else(|| HfError::InvalidInput("params.json missing gdp".into()))?;
-    let dsa = params
-        .get("dsa")
-        .ok_or_else(|| HfError::InvalidInput("params.json missing dsa".into()))?;
+fn json_obj<'a>(obj: &'a Value, key: &str) -> Result<&'a Value, HfError> {
+    obj.get(key)
+        .ok_or_else(|| HfError::InvalidInput(format!("params.json missing {key}")))
+}
+
+fn parse_nemochonk_manifest(
+    params: &Value,
+    loader: &SafetensorsLoader,
+) -> Result<ParsedFamily, HfError> {
+    let (moe, gdp, dsa) = (
+        json_obj(params, "moe")?,
+        json_obj(params, "gdp")?,
+        json_obj(params, "dsa")?,
+    );
     let wr = params
         .get("residual")
         .and_then(|r| r.get("wide_residual"))
         .ok_or_else(|| {
             HfError::InvalidInput("params.json missing residual.wide_residual".into())
         })?;
-
-    let shortcut_fused = moe
-        .get("shortcut_moe_pos1")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let (num_blocks, num_sublayers, blocks) =
-        parse_nemochonk_hybrid_pattern(pattern, shortcut_fused)?;
-    let router_bias_space = moe
-        .get("router_bias_space")
-        .and_then(Value::as_str)
-        .unwrap_or("score");
-    let mtp_depth = params
-        .get("mtp")
-        .and_then(|m| m.get("depth"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
-
-    Ok(NemoChonkConfig {
+    let pattern = params["hybrid_layer_pattern"]
+        .as_str()
+        .ok_or_else(|| HfError::InvalidInput("params.json missing hybrid_layer_pattern".into()))?;
+    let (num_blocks, num_sublayers, blocks) = parse_nemochonk_hybrid_pattern(
+        pattern,
+        moe["shortcut_moe_pos1"].as_bool().unwrap_or(true),
+    )?;
+    let nc = NemoChonkConfig {
         num_blocks,
         num_sublayers,
         blocks,
@@ -1156,58 +1152,49 @@ fn parse_nemochonk_subconfig(params: &Value, moe: &Value) -> Result<NemoChonkCon
         dsa_idx_norm_eps: json_f32(dsa, "norm_eps", 1e-6),
         moe_latent_dim: json_u32(moe, "expert_latent_dim")?,
         relu2_clamp_scale: json_f32(params, "squared_relu_tanh_clamp_scale", 16.0),
-        router_bias_on_logits: router_bias_space == "logit",
-        mtp_depth,
-    })
-}
-
-fn parse_nemochonk_manifest(
-    params: &Value,
-    loader: &SafetensorsLoader,
-) -> Result<ParsedFamily, HfError> {
-    let moe = params
-        .get("moe")
-        .ok_or_else(|| HfError::InvalidInput("params.json missing moe".into()))?;
-    let nc = parse_nemochonk_subconfig(params, moe)?;
-    let num_blocks = nc.num_blocks;
-    let dim = json_u32(params, "dim")?;
-    let vocab_size = json_u32(params, "vocab_size")?;
-    let expert_inter = json_u32(moe, "expert_hidden_dim")?;
-    let n_shared = moe
-        .get("num_shared_experts")
-        .and_then(Value::as_u64)
-        .unwrap_or(1) as u32;
-
+        router_bias_on_logits: moe["router_bias_space"].as_str() == Some("logit"),
+    };
+    let (vocab_size, expert_inter) = (
+        json_u32(params, "vocab_size")?,
+        json_u32(moe, "expert_hidden_dim")?,
+    );
+    let n_shared = moe["num_shared_experts"].as_u64().unwrap_or(1) as u32;
     let cfg = ModelConfig {
         family: ModelFamily::NemoChonk,
-        num_hidden_layers: num_blocks,
-        hidden_size: dim,
+        num_hidden_layers: nc.num_blocks,
+        hidden_size: json_u32(params, "dim")?,
         intermediate_size: json_u32(params, "hidden_dim")?,
         num_attention_heads: json_u32(params, "n_heads")?,
         num_key_value_heads: json_u32(params, "n_kv_heads")?,
         head_dim: json_u32(params, "head_dim")?,
         vocab_size,
         active_lm_head_vocab: vocab_size,
-        max_position_embeddings: params
-            .get("max_position_embeddings")
-            .and_then(Value::as_u64)
+        max_position_embeddings: params["max_position_embeddings"]
+            .as_u64()
             .unwrap_or(1_048_576) as u32,
         rms_norm_eps: json_f32(params, "norm_eps", 1e-5),
         rope_theta: json_f32(params, "rope_theta", 10_000.0),
-        tie_word_embeddings: params
-            .get("tied_embeddings")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        has_qk_norm: false,
-        num_experts: json_u32(moe, "num_experts")?,
-        num_experts_per_tok: json_u32(moe, "num_experts_per_tok")?,
-        moe_intermediate_size: expert_inter,
-        norm_topk_prob: true,
-        decoder_sparse_step: 1,
-        num_shared_experts: n_shared,
-        shared_inter: expert_inter.saturating_mul(n_shared.max(1)),
-        route_scale: json_f32(moe, "routed_scale", 1.0),
-        router_use_sigmoid: true,
+        tie_word_embeddings: params["tied_embeddings"].as_bool().unwrap_or(false),
+        mixer: TokenMixerConfig {
+            has_qk_norm: false,
+            ..Default::default()
+        },
+        moe: MoeConfig {
+            num_experts: json_u32(moe, "num_experts")?,
+            num_experts_per_tok: json_u32(moe, "num_experts_per_tok")?,
+            moe_intermediate_size: expert_inter,
+            norm_topk_prob: true,
+            decoder_sparse_step: 1,
+            num_shared_experts: n_shared,
+            shared_inter: expert_inter.saturating_mul(n_shared.max(1)),
+            route_scale: json_f32(moe, "routed_scale", 1.0),
+            router_use_sigmoid: true,
+            ..Default::default()
+        },
+        mtp: MtpConfig {
+            depth: params["mtp"]["depth"].as_u64().unwrap_or(0) as u32,
+            ..Default::default()
+        },
         nemochonk: nc,
         ..ModelConfig::default()
     };

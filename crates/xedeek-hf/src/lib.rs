@@ -16,10 +16,11 @@
 
 pub mod config_parse;
 pub mod error;
+#[path = "quant/fused_w13.rs"]
+mod fused_w13;
 pub mod gguf;
 #[cfg(feature = "hub")]
 pub mod hf;
-pub mod inkling;
 pub mod load;
 #[path = "quant/mxfp4.rs"]
 pub mod mxfp4;
@@ -46,6 +47,7 @@ pub use config_parse::{
     EXPECTED_MTP_TENSORS,
 };
 pub use error::HfError;
+pub use fused_w13::{load_fused_w13_experts_layer, load_quantized_f32, load_quantized_linear};
 pub use gguf::{
     compute_gguf_fingerprint, has_gguf_extension, is_gguf_model_path, is_mmproj_filename,
     parse_split_gguf_name, resolve_gguf_shards, GgmlType, GgufArray, GgufLoader, GgufTensorInfo,
@@ -56,7 +58,6 @@ pub use hf::{
     select_gguf_repo_files, HfClient, RepoDownloadOptions, RepoDownloadProgress, RepoFileEntry,
     RepoProgressCallback,
 };
-pub use inkling::{load_inkling_experts_layer, load_inkling_f32, load_inkling_linear};
 pub use load::{
     concat_packed_linears, extract_pruned_lm_head_from_hf, f32_slice_to_f16_bits,
     load_conv1d_tap_major_f32, load_deinterleaved_q_gate, load_dynamic_hc, load_fused_gate_up,

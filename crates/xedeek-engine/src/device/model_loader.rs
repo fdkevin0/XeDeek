@@ -606,7 +606,10 @@ pub(crate) fn load_shared_expert_pass(
     if !has_proj(loader, &sh_g) || !has_proj(loader, &sh_u) {
         return Ok(None);
     }
-    let (h, si) = (cfg.hidden_size as usize, cfg.shared_inter.max(128) as usize);
+    let (h, si) = (
+        cfg.hidden_size as usize,
+        cfg.moe.shared_inter.max(128) as usize,
+    );
     let prefix = p.key("mlp.shared_expert").into_owned();
     let mlp = p.with_prefix("", |p| {
         DenseMlpWeights::load_pass(p, &prefix, si, h, fallback)

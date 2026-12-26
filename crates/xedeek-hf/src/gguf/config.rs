@@ -6,7 +6,8 @@ use rayon::prelude::*;
 use xedeek_core::quant::f32_to_f16_bits;
 use xedeek_core::quant::w4a16_g32_asym::interleave_w4a16_g32_asym_gate_up;
 use xedeek_core::{
-    ModelConfig, ModelFamily, RopeFreqs, RopeLlama3Params, RopeYarnParams, TensorDType,
+    AttnBias, ModelConfig, ModelFamily, RopeFreqs, RopeLlama3Params, RopeYarnParams, TensorDType,
+    TokenMixerConfig,
 };
 
 use super::dequant::{
@@ -56,7 +57,7 @@ impl GgufArchMeta {
             return None;
         }
         assert!(
-            !(self.needs_rope_unpermute && self.config.has_qk_norm),
+            !(self.needs_rope_unpermute && self.config.mixer.has_qk_norm),
             "interleaved RoPE un-permutation must never combine with per-head QK-norm"
         );
         Some(RopeRowUnpermute {
@@ -437,19 +438,20 @@ fn populate_gguf_family_ffn_config(
                         ))
                     })?;
             cfg.intermediate_size = moe_inter;
-            cfg.moe_intermediate_size = moe_inter;
-            cfg.num_experts = req_arch_u32(gguf, arch, "expert_count")?;
-            if cfg.num_experts == 0 || cfg.num_experts > MAX_GGUF_EXPERT_COUNT {
+            let moe = &mut cfg.moe;
+            moe.moe_intermediate_size = moe_inter;
+            moe.num_experts = req_arch_u32(gguf, arch, "expert_count")?;
+            if moe.num_experts == 0 || moe.num_experts > MAX_GGUF_EXPERT_COUNT {
                 return Err(HfError::InvalidInput(format!(
                     "GGUF `{arch}.expert_count`={} out of supported range 1..={MAX_GGUF_EXPERT_COUNT}",
-                    cfg.num_experts
+                    moe.num_experts
                 )));
             }
-            cfg.num_experts_per_tok = req_arch_u32(gguf, arch, "expert_used_count")?;
-            cfg.norm_topk_prob = gguf
+            moe.num_experts_per_tok = req_arch_u32(gguf, arch, "expert_used_count")?;
+            moe.norm_topk_prob = gguf
                 .kv_bool(&format!("{arch}.expert_weights_norm"))
                 .unwrap_or(true);
-            cfg.decoder_sparse_step = 1;
+            moe.decoder_sparse_step = 1;
             if gguf
                 .kv_u32(&format!("{arch}.expert_shared_count"))
                 .unwrap_or(0)
@@ -460,7 +462,7 @@ fn populate_gguf_family_ffn_config(
                     "GGUF {arch:?} has shared experts (`ffn_*_shexp`), unsupported by HybridMoeTarget"
                 )));
             }
-            scan_all_moe_layers_expert_dtypes(gguf, family, cfg.num_hidden_layers, cfg.num_experts)
+            scan_all_moe_layers_expert_dtypes(gguf, family, cfg.num_hidden_layers, moe.num_experts)
         }
         ModelFamily::GptOssMoe => {
             let moe_inter =
@@ -473,29 +475,31 @@ fn populate_gguf_family_ffn_config(
                         HfError::InvalidInput("GGUF `gpt-oss` missing feed_forward_length".into())
                     })?;
             cfg.intermediate_size = moe_inter;
-            cfg.moe_intermediate_size = moe_inter;
-            cfg.num_experts = gguf.kv_u32(&format!("{arch}.expert_count")).unwrap_or(32);
-            if cfg.num_experts == 0 || cfg.num_experts > MAX_GGUF_EXPERT_COUNT {
+            let (m, moe) = (&mut cfg.mixer, &mut cfg.moe);
+            moe.moe_intermediate_size = moe_inter;
+            moe.num_experts = gguf.kv_u32(&format!("{arch}.expert_count")).unwrap_or(32);
+            if moe.num_experts == 0 || moe.num_experts > MAX_GGUF_EXPERT_COUNT {
                 return Err(HfError::InvalidInput(format!(
                     "GGUF `{arch}.expert_count`={} out of supported range 1..={MAX_GGUF_EXPERT_COUNT}",
-                    cfg.num_experts
+                    moe.num_experts
                 )));
             }
-            cfg.num_experts_per_tok = gguf
+            moe.num_experts_per_tok = gguf
                 .kv_u32(&format!("{arch}.expert_used_count"))
                 .unwrap_or(4);
-            cfg.norm_topk_prob = true;
-            cfg.decoder_sparse_step = 1;
-            cfg.swa_window_size = gguf
-                .kv_u32(&format!("{arch}.attention.sliding_window"))
-                .unwrap_or(128);
-            cfg.global_attn_stride = 2;
-            cfg.has_attention_bias = has_qkv_bias || gguf.has_tensor("blk.0.attn_output.bias");
-            cfg.swiglu_limit = gguf
+            moe.norm_topk_prob = true;
+            moe.decoder_sparse_step = 1;
+            moe.swiglu_limit = gguf
                 .kv_f32(&format!("{arch}.swiglu_clamp_exp"))
                 .or_else(|| gguf.kv_f32(&format!("{arch}.swiglu_limit")))
                 .unwrap_or(7.0);
-            scan_all_moe_layers_expert_dtypes(gguf, family, cfg.num_hidden_layers, cfg.num_experts)
+            m.swa_window_size = gguf
+                .kv_u32(&format!("{arch}.attention.sliding_window"))
+                .unwrap_or(128);
+            m.global_attn_stride = 2;
+            let has_bias = has_qkv_bias || gguf.has_tensor("blk.0.attn_output.bias");
+            m.attn_bias = AttnBias::from_flags(has_bias, has_bias);
+            scan_all_moe_layers_expert_dtypes(gguf, family, cfg.num_hidden_layers, moe.num_experts)
         }
         _ => unreachable!(),
     }
@@ -656,16 +660,19 @@ pub fn parse_gguf_arch_meta(gguf: &GgufLoader) -> Result<GgufArchMeta, HfError> 
             .kv_f32(&format!("{arch}.rope.freq_base"))
             .unwrap_or(def_theta),
         tie_word_embeddings,
-        has_qk_norm,
-        has_qkv_bias,
-        partial_rotary_dim: if raw_rot_dim < dims.head_dim {
-            raw_rot_dim
-        } else {
-            0
+        mixer: TokenMixerConfig {
+            has_qk_norm,
+            attn_bias: AttnBias::from_flags(has_qkv_bias, false),
+            partial_rotary_dim: if raw_rot_dim < dims.head_dim {
+                raw_rot_dim
+            } else {
+                0
+            },
+            rope_yarn,
+            rope_llama3,
+            rope_freqs,
+            ..Default::default()
         },
-        rope_yarn,
-        rope_llama3,
-        rope_freqs,
         ..ModelConfig::default()
     };
 
@@ -1000,7 +1007,7 @@ pub fn probe_gguf_qkv_dtype(
         if has_b {
             return Ok(TensorDType::Q8_0);
         }
-    } else if meta.config.has_qkv_bias {
+    } else if meta.config.mixer.attn_bias.has_qkv() {
         return Ok(TensorDType::Q8_0);
     }
     let dq = probe_gguf_linear_dtype(gguf, meta, q_prefix)?;

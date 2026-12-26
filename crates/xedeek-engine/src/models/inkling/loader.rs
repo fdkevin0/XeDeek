@@ -10,7 +10,7 @@ use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_hf::quant_ext::quantize_pack_w4a16_g128_bf16;
 use xedeek_hf::{
-    f32_slice_to_f16_bits, load_inkling_experts_layer, load_inkling_f32, load_inkling_linear,
+    f32_slice_to_f16_bits, load_fused_w13_experts_layer, load_quantized_f32, load_quantized_linear,
     loader_has_nvfp4, pack_f32_linear, CheckpointSource, PackedLinear, SafetensorsLoader,
 };
 use xedeek_l0::{
@@ -90,7 +90,7 @@ impl InklingRunner {
             runtime.compute()?,
             &mut workspace_arena,
             ws.d_slot_table_id,
-            cfg.num_experts as usize,
+            cfg.moe.num_experts as usize,
         )?;
         let vram_bytes = (weight_arena.total_allocated_bytes()
             + kv_arena.total_allocated_bytes()
@@ -117,7 +117,9 @@ impl InklingRunner {
             visits,
             ws,
             moe_top_p: opts.moe_top_p.clamp(0.01, 1.0),
-            moe_min_k: opts.moe_min_k.clamp(1, cfg.num_experts_per_tok as usize),
+            moe_min_k: opts
+                .moe_min_k
+                .clamp(1, cfg.moe.num_experts_per_tok as usize),
             moe_k_eff_calls: 0,
         };
         runner.reset_state()?;
@@ -199,7 +201,7 @@ fn load_inkling_embed_host(
             EngineError::Runtime("InklingRunner missing embed.weight in HF directory".into())
         })?
         .to_owned();
-    let (_, emb_f32) = load_inkling_f32(loader, &embed_key)?;
+    let (_, emb_f32) = load_quantized_f32(loader, &embed_key)?;
     let emb_f16 = f32_slice_to_f16_bits(&emb_f32);
     drop(emb_f32);
     let emb_bytes: &[u8] = cast_slice(&emb_f16);
@@ -238,7 +240,7 @@ fn load_w4_linear(
     cols: usize,
 ) -> Result<LinearWeight, EngineError> {
     p.custom_packed_probed(sub, TensorDType::W4A16G128, rows, cols, || {
-        Ok(load_inkling_linear(
+        Ok(load_quantized_linear(
             loader,
             &format!("{lp}.{sub}"),
             TensorDType::W4A16G128,
@@ -301,8 +303,8 @@ fn load_layer_experts(
 ) -> Result<(ExpertQuant, HotExpertSlices), EngineError> {
     let (hidden, num_experts, moe_inter) = (
         cfg.hidden_size as usize,
-        cfg.num_experts as usize,
-        cfg.moe_intermediate_size as usize,
+        cfg.moe.num_experts as usize,
+        cfg.moe.moe_intermediate_size as usize,
     );
     let exp_base = format!("{lp}.mlp.experts");
     let exp_is_nvfp4 = loader.has(&format!("{exp_base}.w13_weight_scale_2"))
@@ -323,7 +325,7 @@ fn load_layer_experts(
     );
     let (experts, _) =
         load_routed_experts_pass(p, &spec, ExpertSeedPolicy::Identity, None, || {
-            Ok(load_inkling_experts_layer(
+            Ok(load_fused_w13_experts_layer(
                 loader,
                 layer_prefix,
                 l,
@@ -375,7 +377,7 @@ fn load_inkling_layer_pass(
         cfg.kv_dim() as usize,
         cfg.q_dim() as usize,
     );
-    let num_experts = cfg.num_experts as usize;
+    let num_experts = cfg.moe.num_experts as usize;
     let (qrgs_rows, rel_numel, rel_buckets, d_rel_proj) =
         probe_layer_qrgs_and_rel(loader, cfg, &lp)?;
     *max_qrgs_rows = (*max_qrgs_rows).max(qrgs_rows);
@@ -389,7 +391,8 @@ fn load_inkling_layer_pass(
         DevSlice::null()
     };
     let mlp_query = load_f32_auto(p, loader, &format!("{llm_prefix}.attn_res.mlp_queries.{l}"))?;
-    let ctrl = if l >= cfg.loop_start_layer as usize && l < cfg.loop_end_layer as usize {
+    let r = &cfg.residual;
+    let ctrl = if l >= r.loop_start_layer as usize && l < r.loop_end_layer as usize {
         load_controllers_pass(p, loader, &lp)?
     } else {
         [DevSlice::null(); 3]
@@ -505,7 +508,7 @@ fn load_inkling_lm_head(
     active_vocab: usize,
 ) -> Result<PackedLinear, EngineError> {
     if lm_is_nvfp4 {
-        return Ok(load_inkling_linear(
+        return Ok(load_quantized_linear(
             loader,
             lm_prefix,
             TensorDType::W4A16G128,
@@ -530,7 +533,7 @@ fn load_inkling_lm_head(
             sc,
         })
     } else {
-        let (lm_sh, mut lm_f32) = load_inkling_f32(loader, lm_key)?;
+        let (lm_sh, mut lm_f32) = load_quantized_f32(loader, lm_key)?;
         let (mut lm_rows, lm_cols) = (lm_sh[0], lm_sh[1]);
         if active_vocab < lm_rows {
             let keep = INKLING_UNPADDED_VOCAB.min(lm_rows);
@@ -583,10 +586,10 @@ fn load_fused_qrgs(
             sc,
         })
     } else {
-        let (wq_sh, wq) = load_inkling_f32(loader, &keys[0])?;
-        let (_, wr) = load_inkling_f32(loader, &keys[1])?;
-        let (_, wg) = load_inkling_f32(loader, &keys[2])?;
-        let (ws_sh, mut wsink) = load_inkling_f32(loader, &keys[3])?;
+        let (wq_sh, wq) = load_quantized_f32(loader, &keys[0])?;
+        let (_, wr) = load_quantized_f32(loader, &keys[1])?;
+        let (_, wg) = load_quantized_f32(loader, &keys[2])?;
+        let (ws_sh, mut wsink) = load_quantized_f32(loader, &keys[3])?;
         wsink.resize(align_up(ws_sh[0], W4A16G128Spec::TILE_N) * ws_sh[1], 0.0);
         let mut wqrgs = Vec::with_capacity(qrgs_rows * wq_sh[1]);
         for slice in [&wq, &wr, &wg, &wsink] {

@@ -192,14 +192,8 @@ fn hash_len_bytes(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// Computes a deterministic 64-hex-char SHA-256 fingerprint for a local HuggingFace/Mistral
-/// directory or single/split GGUF checkpoint.
-pub fn compute_hf_dir_fingerprint(hf_dir: &Path) -> Result<String, HfError> {
-    if crate::gguf::is_gguf_model_path(hf_dir) {
-        let shards = crate::gguf::resolve_gguf_shards(hf_dir)?;
-        return crate::gguf::compute_gguf_fingerprint(&shards);
-    }
-    let cfg_path = [hf_dir.join("config.json"), hf_dir.join("params.json")]
+fn find_config_path(hf_dir: &Path) -> Result<PathBuf, HfError> {
+    [hf_dir.join("config.json"), hf_dir.join("params.json")]
         .into_iter()
         .find(|p| p.is_file())
         .ok_or_else(|| {
@@ -207,7 +201,17 @@ pub fn compute_hf_dir_fingerprint(hf_dir: &Path) -> Result<String, HfError> {
                 "missing config.json or params.json in {}",
                 hf_dir.display()
             ))
-        })?;
+        })
+}
+
+/// Computes a deterministic 64-hex-char SHA-256 fingerprint for a local HuggingFace/Mistral
+/// directory or single/split GGUF checkpoint.
+pub fn compute_hf_dir_fingerprint(hf_dir: &Path) -> Result<String, HfError> {
+    if crate::gguf::is_gguf_model_path(hf_dir) {
+        let shards = crate::gguf::resolve_gguf_shards(hf_dir)?;
+        return crate::gguf::compute_gguf_fingerprint(&shards);
+    }
+    let cfg_path = find_config_path(hf_dir)?;
     let mut hasher = Sha256::new();
     hasher.update(b"xedeek-hf-dir-v1\0");
     let norm = fs::canonicalize(hf_dir).unwrap_or_else(|_| hf_dir.to_path_buf());
@@ -253,16 +257,9 @@ pub(crate) fn sum_safetensors_bytes(hf_dir: &Path) -> u64 {
 }
 
 pub(crate) fn read_config_json(hf_dir: &Path) -> Result<Value, HfError> {
-    let cfg_path = [hf_dir.join("config.json"), hf_dir.join("params.json")]
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| {
-            HfError::MissingAsset(format!(
-                "missing config.json or params.json in {}",
-                hf_dir.display()
-            ))
-        })?;
-    Ok(serde_json::from_str(&fs::read_to_string(&cfg_path)?)?)
+    Ok(serde_json::from_str(&fs::read_to_string(
+        find_config_path(hf_dir)?,
+    )?)?)
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -662,7 +662,7 @@ impl Qwen4MtpRunner {
             &model.ws,
             (self.w.moe_quants[0], self.w.moe_quants[1]),
             None,
-            (1.0, self.cfg.num_experts_per_tok as i32),
+            (1.0, self.cfg.moe.num_experts_per_tok as i32),
             &self.w.layer,
             (0, m, false),
         );

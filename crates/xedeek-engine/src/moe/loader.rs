@@ -632,17 +632,17 @@ impl MoeExecConfig {
     ) -> Self {
         Self {
             num_moe_layers: cfg.num_hidden_layers as usize,
-            num_experts: cfg.num_experts as usize,
+            num_experts: cfg.moe.num_experts as usize,
             hot_cap,
-            top_k: cfg.num_experts_per_tok as usize,
+            top_k: cfg.moe.num_experts_per_tok as usize,
             hidden: cfg.hidden_size as usize,
-            inter: cfg.moe_intermediate_size as usize,
+            inter: cfg.moe.moe_intermediate_size as usize,
             max_chunk_m,
             gu_quant,
             dn_quant,
             activation: MoeActivation::SwiGlu {
-                gate_cap: cfg.swiglu_gate_cap,
-                up_cap: cfg.swiglu_up_cap,
+                gate_cap: cfg.moe.swiglu_gate_cap,
+                up_cap: cfg.moe.swiglu_up_cap,
             },
             enable_eplb,
             dn_split_k: 0,

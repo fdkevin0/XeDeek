@@ -117,18 +117,18 @@ pub(crate) const fn mla_moe_scratch(ws: &MlaWsSlices) -> MoeDeviceScratch {
 pub(crate) fn mla_ws_spec(cfg: &ModelConfig, m: usize) -> MlaWsSpec {
     let (h, q_l, kv_l, nh) = (
         cfg.hidden_size as usize,
-        cfg.q_lora_rank as usize,
-        cfg.kv_lora_rank as usize,
+        cfg.mixer.q_lora_rank as usize,
+        cfg.mixer.kv_lora_rank as usize,
         cfg.num_attention_heads as usize,
     );
     let (d_qk, d_v, moe_i, tk) = (
-        cfg.qk_nope_head_dim as usize + MLA_ROPE_DIM,
-        cfg.v_head_dim as usize,
-        cfg.moe_intermediate_size as usize,
-        cfg.num_experts_per_tok as usize,
+        cfg.mixer.qk_nope_head_dim as usize + MLA_ROPE_DIM,
+        cfg.mixer.v_head_dim as usize,
+        cfg.moe.moe_intermediate_size as usize,
+        cfg.moe.num_experts_per_tok as usize,
     );
     let max_mlp = (cfg.intermediate_size as usize)
-        .max(cfg.shared_inter as usize)
+        .max(cfg.moe.shared_inter as usize)
         .max(moe_i);
     MlaWsSpec {
         d_residual: m * h * 2,
@@ -274,7 +274,7 @@ impl CausalTarget for MlaMoeTarget {
             model_name: self.model_name.clone(),
             max_ctx: self.max_ctx as i32,
             hot_cap: hot_cap as i32,
-            num_experts: self.cfg.num_experts as i32,
+            num_experts: self.cfg.moe.num_experts as i32,
             moe_quant,
             vram_used_bytes: self.vram_used_bytes,
             vram_cap_bytes: self.vram_cap_bytes,

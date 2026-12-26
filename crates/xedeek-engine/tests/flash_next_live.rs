@@ -23,7 +23,7 @@ fn real_r60_hf_dir_manifest_and_budget_under_50ms() {
     assert_eq!(manifest.family, ModelFamily::FlashNextMoe);
     assert_eq!(cfg.family, ModelFamily::FlashNextMoe);
     assert_eq!(
-        (cfg.num_hidden_layers, cfg.num_experts, cfg.hidden_size),
+        (cfg.num_hidden_layers, cfg.moe.num_experts, cfg.hidden_size),
         (48, 512, 2560)
     );
 

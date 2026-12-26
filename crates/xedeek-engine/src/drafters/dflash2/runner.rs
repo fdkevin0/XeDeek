@@ -250,7 +250,7 @@ impl DFlash2Runner {
                 "DFlash2 append_context_aux exceeded max_ctx".into(),
             ));
         }
-        let fc_in = (self.st.cfg.num_aux_layers * self.st.cfg.hidden_size) as usize;
+        let fc_in = (self.st.cfg.mtp.num_aux_layers * self.st.cfg.hidden_size) as usize;
         let start_off = m.saturating_sub(self.st.kv_ring_cap);
         let chunk_cap = DFLASH2_MAX_CTX_CHUNK.min(self.st.kv_ring_cap);
         let mut off = start_off;

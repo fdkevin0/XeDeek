@@ -36,8 +36,8 @@ pub const fn host_sparse_kv_vram_cap_for_layers(num_kv_layers: usize) -> usize {
 #[inline]
 #[must_use]
 pub(crate) fn sparse_budget(cfg: &ModelConfig, cap_tokens: usize) -> usize {
-    let b = if cfg.qsa_budget > 0 {
-        cfg.qsa_budget as usize
+    let b = if cfg.mixer.qsa_budget > 0 {
+        cfg.mixer.qsa_budget as usize
     } else {
         2048
     };

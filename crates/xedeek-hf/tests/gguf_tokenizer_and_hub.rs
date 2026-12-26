@@ -470,7 +470,7 @@ fn assert_real_qwen3_0_6b_gguf(p: &Path, exp_l0_qkv_dt: TensorDType) -> Checkpoi
     assert_eq!(manifest.config.vocab_size, 151_936);
     assert_eq!(manifest.config.active_lm_head_vocab, 151_936);
     assert!(manifest.config.tie_word_embeddings);
-    assert!(manifest.config.has_qk_norm);
+    assert!(manifest.config.mixer.has_qk_norm);
 
     let src = CheckpointSource::open(p).unwrap();
     assert_eq!(

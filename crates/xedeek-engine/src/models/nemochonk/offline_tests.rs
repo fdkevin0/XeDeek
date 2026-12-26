@@ -32,18 +32,20 @@ const MAX_CTX: usize = 256;
 const MAX_M: usize = 16;
 
 fn nemochonk_test_cfg() -> ModelConfig {
-    let mut nc = NemoChonkConfig::DEFAULT;
-    nc.num_blocks = 3;
-    nc.num_sublayers = 5;
-    nc.gdp_num_heads = 4;
-    nc.gdp_qk_head_dim = 128;
-    nc.gdp_v_head_dim = 64;
-    nc.gdp_num_householder = 3;
-    nc.gdp_conv_k = 4;
-    nc.dsa_topk = 128;
-    nc.dsa_idx_heads = 4;
-    nc.dsa_idx_head_dim = 128;
-    nc.moe_latent_dim = 256;
+    let mut nc = NemoChonkConfig {
+        num_blocks: 3,
+        num_sublayers: 5,
+        gdp_num_heads: 4,
+        gdp_qk_head_dim: 128,
+        gdp_v_head_dim: 64,
+        gdp_num_householder: 3,
+        gdp_conv_k: 4,
+        dsa_topk: 128,
+        dsa_idx_heads: 4,
+        dsa_idx_head_dim: 128,
+        moe_latent_dim: 256,
+        ..NemoChonkConfig::default()
+    };
     nc.blocks[0] = NemoChonkBlock {
         mixer: NemoChonkMixerKind::Gdp,
         ffn: NemoChonkFfnKind::Dense,
@@ -67,15 +69,18 @@ fn nemochonk_test_cfg() -> ModelConfig {
         num_hidden_layers: 3,
         hidden_size: 512,
         intermediate_size: 512,
-        moe_intermediate_size: 256,
         num_attention_heads: 4,
         num_key_value_heads: 1,
         head_dim: 256,
-        num_experts: 16,
-        num_experts_per_tok: 4,
         vocab_size: 1024,
         active_lm_head_vocab: 1024,
         max_position_embeddings: MAX_CTX as u32,
+        moe: xedeek_core::MoeConfig {
+            moe_intermediate_size: 256,
+            num_experts: 16,
+            num_experts_per_tok: 4,
+            ..Default::default()
+        },
         nemochonk: nc,
         ..ModelConfig::default()
     }

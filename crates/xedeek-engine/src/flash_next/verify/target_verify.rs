@@ -385,7 +385,7 @@ mod tests {
         let pos = prompt.len();
         let history = model.slots[0].tok_hist;
         let routed = model.moe.residency().stats(0)?.total_routed;
-        let top_k = u64::from(model.config.num_experts_per_tok);
+        let top_k = u64::from(model.config.moe.num_experts_per_tok);
         let mut vals = [0.0; GPU_VERIFY_TOPK];
         let mut ids = [0; GPU_VERIFY_TOPK];
 
@@ -475,7 +475,7 @@ mod tests {
         assert_eq!(model.slots[0].tok_hist, [102, 511]);
         assert_eq!(
             model.moe.residency().stats(0)?.total_routed - routed,
-            5 * u64::from(model.config.num_experts_per_tok)
+            5 * u64::from(model.config.moe.num_experts_per_tok)
         );
         let (_, wide) = forward_single_token(
             &mut model,

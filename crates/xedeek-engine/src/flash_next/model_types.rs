@@ -373,7 +373,7 @@ impl LoadedModel {
 
     /// Configures dynamic MoE top-p expert pruning (`top_p >= 1.0` disables pruning).
     pub fn set_moe_top_p(&mut self, top_p: f32, min_k: usize) {
-        let top_k = self.config.num_experts_per_tok.max(1) as usize;
+        let top_k = self.config.moe.num_experts_per_tok.max(1) as usize;
         if !top_p.is_finite() || top_p >= 1.0 {
             self.moe_top_p = 1.0;
             self.moe_min_k = top_k as i32;
@@ -419,8 +419,8 @@ impl LoadedModel {
                 self.max_ctx
             )));
         }
-        let half_rot = (if self.config.partial_rotary_dim > 0 {
-            self.config.partial_rotary_dim
+        let half_rot = (if self.config.mixer.partial_rotary_dim > 0 {
+            self.config.mixer.partial_rotary_dim
         } else {
             self.config.head_dim
         } / 2) as usize;
@@ -446,7 +446,7 @@ impl LoadedModel {
     }
 
     pub(crate) fn ple_overlap_active(&self) -> bool {
-        let l = self.config.ple_layer as usize;
+        let l = self.config.residual.ple_layer as usize;
         l >= 1 && l < self.layers.len() && self.ple.is_some() && self.layers[l].attn_hc.dhc.active
     }
 

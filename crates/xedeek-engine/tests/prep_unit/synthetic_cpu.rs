@@ -60,7 +60,7 @@ fn synthetic_safetensors_loader_roundtrips_f32_f16_and_tied() {
     assert_eq!(manifest_f32.config.hidden_size, 128);
     assert_eq!(manifest_f32.config.num_hidden_layers, 2);
     assert_eq!(manifest_f32.config.vocab_size, 256);
-    assert!(manifest_f32.config.has_qk_norm);
+    assert!(manifest_f32.config.mixer.has_qk_norm);
 
     let target_f32 =
         CpuRefCausalTarget::from_hf_dir(dir_f32.path(), 256, 2).expect("load f32 target");

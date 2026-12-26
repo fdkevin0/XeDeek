@@ -31,14 +31,14 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
     use_planar_qkv: bool,
 ) -> L0Result<(bool, bool)> {
     let (has_gate, has_idx, m_u) = (
-        qsa.gate_w.addr() != 0 && cfg.attn_gate_type != AttnGateType::None,
+        qsa.gate_w.addr() != 0 && cfg.mixer.attn_gate_type != AttnGateType::None,
         qsa.idx_qk_w.addr() != 0,
         m as usize,
     );
     let (q_dim, qkv_dim, idx_dim, h) = (
         cfg.q_dim() as i32,
         cfg.qkv_dim() as i32,
-        ((cfg.qsa_indexer_heads + 1) * cfg.qsa_indexer_head_dim) as i32,
+        ((cfg.mixer.qsa_indexer_heads + 1) * cfg.mixer.qsa_indexer_head_dim) as i32,
         cfg.hidden_size as i32,
     );
     let planar = (use_planar_qkv && ws.qkv_planar.addr() != 0).then_some(ws.qkv_planar);
@@ -162,7 +162,7 @@ pub(crate) fn dispatch_qsa_indexer<S: ComputeSink + ?Sized>(
     batched: bool,
 ) -> L0Result<()> {
     let (comp, eps, attn) = (
-        cfg.qsa_compress.max(1) as i32,
+        cfg.mixer.qsa_compress.max(1) as i32,
         cfg.rms_norm_eps,
         AttnKernels::new(cat),
     );

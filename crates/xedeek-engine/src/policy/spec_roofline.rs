@@ -167,11 +167,11 @@ impl SpecRooflineVerdict {
 fn effective_active_layer_count(cfg: &ModelConfig) -> usize {
     let phys = cfg.num_hidden_layers.max(1) as usize;
     if matches!(cfg.family, ModelFamily::InklingLoopedMoe)
-        && cfg.loop_count > 1
-        && cfg.loop_end_layer > cfg.loop_start_layer
+        && cfg.residual.loop_count > 1
+        && cfg.residual.loop_end_layer > cfg.residual.loop_start_layer
     {
-        let looped = (cfg.loop_end_layer - cfg.loop_start_layer) as usize;
-        phys.saturating_add(looped.saturating_mul((cfg.loop_count - 1) as usize))
+        let looped = (cfg.residual.loop_end_layer - cfg.residual.loop_start_layer) as usize;
+        phys.saturating_add(looped.saturating_mul((cfg.residual.loop_count - 1) as usize))
     } else {
         phys
     }
@@ -216,12 +216,13 @@ pub fn estimate_active_and_total_bytes_for_dtype(
     let attn_params_per_layer = h.saturating_mul(q_dim + 2 * kv_dim + q_dim);
 
     let (mlp_active_per_layer, mlp_total_per_layer) = if cfg.family.is_moe() {
-        let inter = u64::from(cfg.moe_intermediate_size.max(cfg.intermediate_size).max(1));
+        let moe = &cfg.moe;
+        let inter = u64::from(moe.moe_intermediate_size.max(cfg.intermediate_size).max(1));
         let expert_params = 3u64.saturating_mul(h).saturating_mul(inter);
         let active_experts =
-            u64::from(cfg.num_experts_per_tok.max(1)) + u64::from(cfg.num_shared_experts);
-        let total_experts = u64::from(cfg.num_experts.max(cfg.num_experts_per_tok).max(1))
-            + u64::from(cfg.num_shared_experts);
+            u64::from(moe.num_experts_per_tok.max(1)) + u64::from(moe.num_shared_experts);
+        let total_experts = u64::from(moe.num_experts.max(moe.num_experts_per_tok).max(1))
+            + u64::from(moe.num_shared_experts);
         (
             expert_params.saturating_mul(active_experts),
             expert_params.saturating_mul(total_experts),

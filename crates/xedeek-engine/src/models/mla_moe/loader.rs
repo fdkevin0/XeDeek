@@ -43,8 +43,8 @@ fn linear_sizes(dt: TensorDType, rows: usize, cols: usize) -> (usize, usize) {
 }
 
 fn has_shared_experts(loader: &SafetensorsLoader, lp: &str, cfg: &ModelConfig) -> bool {
-    cfg.num_shared_experts > 0
-        && cfg.shared_inter > 0
+    cfg.moe.num_shared_experts > 0
+        && cfg.moe.shared_inter > 0
         && ["weight", "qweight", "weight_packed"]
             .iter()
             .any(|s| loader.has(&format!("{lp}.mlp.shared_experts.gate_proj.{s}")))
@@ -74,13 +74,13 @@ fn probe_mla_backbone_bytes(
 ) -> usize {
     let (h, q_l, kv_l, nh, dn, dv) = (
         cfg.hidden_size as usize,
-        cfg.q_lora_rank as usize,
-        cfg.kv_lora_rank as usize,
+        cfg.mixer.q_lora_rank as usize,
+        cfg.mixer.kv_lora_rank as usize,
         cfg.num_attention_heads as usize,
-        cfg.qk_nope_head_dim as usize,
-        cfg.v_head_dim as usize,
+        cfg.mixer.qk_nope_head_dim as usize,
+        cfg.mixer.v_head_dim as usize,
     );
-    let (sh_i, ne) = (cfg.shared_inter as usize, cfg.num_experts as usize);
+    let (sh_i, ne) = (cfg.moe.shared_inter as usize, cfg.moe.num_experts as usize);
     let (lm_w, lm_s) = linear_sizes(lm_head_dtype, cfg.vocab_size as usize, h);
     let mut b = align_up(h * 4) + align_up(lm_w) + align_up(lm_s);
     let add_lin = |key: &str, r: usize, c: usize, acc: &mut usize| {
@@ -140,8 +140,8 @@ fn load_mla_qa_kva_pass(
 ) -> Result<(LinearWeight, LinearWeight, bool), EngineError> {
     let (h, q_l, kva_rows) = (
         cfg.hidden_size as usize,
-        cfg.q_lora_rank as usize,
-        cfg.kv_lora_rank as usize + MLA_ROPE_DIM,
+        cfg.mixer.q_lora_rank as usize,
+        cfg.mixer.kv_lora_rank as usize + MLA_ROPE_DIM,
     );
     let qa_k = format!("{lp}.self_attn.q_a_proj");
     let kva_k = format!("{lp}.self_attn.kv_a_proj_with_mqa");
@@ -202,9 +202,9 @@ fn load_mla_kvb_pass(
 ) -> Result<(LinearWeight, DevSlice, DevSlice), EngineError> {
     let (nh, dn, dv, kv_l) = (
         cfg.num_attention_heads as usize,
-        cfg.qk_nope_head_dim as usize,
-        cfg.v_head_dim as usize,
-        cfg.kv_lora_rank as usize,
+        cfg.mixer.qk_nope_head_dim as usize,
+        cfg.mixer.v_head_dim as usize,
+        cfg.mixer.kv_lora_rank as usize,
     );
     let key = format!("{lp}.self_attn.kv_b_proj");
     let kvb_dt = probe_linear_dtype(loader, &key, TensorDType::Q8_0);
@@ -259,12 +259,13 @@ fn load_mla_ffn_pass(
             load_mlp(
                 p,
                 &format!("{lp}.mlp.shared_experts"),
-                cfg.shared_inter as usize,
+                cfg.moe.shared_inter as usize,
                 h,
             )
         })
         .transpose()?;
-    let (ne, moe_i) = (cfg.num_experts as usize, cfg.moe_intermediate_size as usize);
+    let moe = &cfg.moe;
+    let (ne, moe_i) = (moe.num_experts as usize, moe.moe_intermediate_size as usize);
     let eb_key = format!("{lp}.mlp.gate.e_score_correction_bias");
     let router_w = p.f16(&format!("{lp}.mlp.gate.weight"), ne * h)?;
     let router_e_bias = p.norm_if(loader.has(&eb_key), &eb_key, false, ne)?;
@@ -304,10 +305,10 @@ fn load_mla_layer_pass(
 ) -> Result<MlaLayerWeights, EngineError> {
     let (h, q_l, kv_l, nh, dv) = (
         cfg.hidden_size as usize,
-        cfg.q_lora_rank as usize,
-        cfg.kv_lora_rank as usize,
+        cfg.mixer.q_lora_rank as usize,
+        cfg.mixer.kv_lora_rank as usize,
         cfg.num_attention_heads as usize,
-        cfg.v_head_dim as usize,
+        cfg.mixer.v_head_dim as usize,
     );
     let lp = format!("{}{}", manifest.layer_prefix, layer.layer_idx);
     let mut lw = p.with_prefix(&lp, |p| {
@@ -318,7 +319,7 @@ fn load_mla_layer_pass(
         let q_b_proj = p.linear_probed(
             "self_attn.q_b_proj",
             TensorDType::Q8_0,
-            nh * (cfg.qk_nope_head_dim as usize + MLA_ROPE_DIM),
+            nh * (cfg.mixer.qk_nope_head_dim as usize + MLA_ROPE_DIM),
             q_l,
         )?;
         let kv_a_norm = p.custom_bytes(kv_l * 2, || {
@@ -405,7 +406,7 @@ impl MlaMoeTarget {
             quants.0,
             quants.1,
             cfg.hidden_size as usize,
-            cfg.moe_intermediate_size as usize,
+            cfg.moe.moe_intermediate_size as usize,
         );
         let backbone_bytes = probe_mla_backbone_bytes(
             loader,
@@ -429,7 +430,7 @@ impl MlaMoeTarget {
             &ctx,
             fixed,
             per_slot,
-            cfg.num_experts as usize,
+            cfg.moe.num_experts as usize,
             opts.hot_experts_per_layer,
             opts.vram_cap_bytes,
             opts.vram_headroom_bytes,
@@ -449,7 +450,7 @@ impl MlaMoeTarget {
         let (ws_arena, ws) =
             MlaWsSlices::allocate(&ctx, DeviceArena::new(), mla_ws_spec(&cfg, prefill_chunk_m))?;
         let (cos_b, sin_b) =
-            build_rope_cos_sin_f16(max_ctx, MLA_ROPE_DIM, cfg.rope_theta, cfg.rope_yarn);
+            build_rope_cos_sin_f16(max_ctx, MLA_ROPE_DIM, cfg.rope_theta, cfg.mixer.rope_yarn);
         let rope_bufs = [
             upload_buf(&ctx, list, &cos_b)?,
             upload_buf(&ctx, list, &sin_b)?,
@@ -469,13 +470,13 @@ impl MlaMoeTarget {
         let kv_mat = kv_p.materialize(&ctx)?;
         let kv_layers = kv_mat.resolve_vec::<MlaKvLayerSlices>(kv_plans)?;
         let (residency, _, h_slot_table) =
-            init_default_residency(moe_layers, cfg.num_experts as usize, hot_cap)?;
+            init_default_residency(moe_layers, cfg.moe.num_experts as usize, hot_cap)?;
         let model_pfx = manifest
             .layer_prefix
             .strip_suffix("layers.")
             .unwrap_or("model.");
         let mut host_layers =
-            Vec::with_capacity(usize::from(hot_cap < cfg.num_experts as usize) * moe_layers);
+            Vec::with_capacity(usize::from(hot_cap < cfg.moe.num_experts as usize) * moe_layers);
         let tp = run_two_pass(
             &ctx,
             list,
@@ -510,7 +511,7 @@ impl MlaMoeTarget {
             (tp.arena, kv_mat.into_arena(), tp.value);
         let moe_cfg = MoeExecConfig {
             num_moe_layers: moe_layers.max(1),
-            dn_split_k: if ((cfg.moe_intermediate_size as usize) / 128).is_multiple_of(4) {
+            dn_split_k: if ((cfg.moe.moe_intermediate_size as usize) / 128).is_multiple_of(4) {
                 4
             } else {
                 0

@@ -100,25 +100,26 @@ impl WorkspaceAllocConfig {
     /// Computes the exact [`FlashNextWsSpec`] and aliased phase dimensions for `max_m`.
     pub(crate) fn ws_spec(self, cfg: &ModelConfig, m: usize) -> (FlashNextWsSpec, [usize; 10]) {
         let nz = |v: u32, d: usize| if v > 0 { v as usize } else { d };
+        let (mx, moe) = (&cfg.mixer, &cfg.moe);
         let (h, tk, vocab) = (
             cfg.hidden_size as usize,
-            cfg.num_experts_per_tok as usize,
+            moe.num_experts_per_tok as usize,
             cfg.active_lm_head_vocab as usize,
         );
-        let half_rot = nz(cfg.partial_rotary_dim, cfg.head_dim as usize) / 2;
-        let qsa_b = nz(cfg.qsa_budget, 2048);
-        let max_blk = if cfg.qsa_compress > 0 {
-            self.max_ctx.div_ceil(cfg.qsa_compress as usize).max(1)
+        let half_rot = nz(mx.partial_rotary_dim, cfg.head_dim as usize) / 2;
+        let qsa_b = nz(mx.qsa_budget, 2048);
+        let max_blk = if mx.qsa_compress > 0 {
+            self.max_ctx.div_ceil(mx.qsa_compress as usize).max(1)
         } else {
             1
         };
-        let idx_d = if cfg.qsa_indexer_heads > 0 {
-            ((cfg.qsa_indexer_heads + 1) * cfg.qsa_indexer_head_dim) as usize
+        let idx_d = if mx.qsa_indexer_heads > 0 {
+            ((mx.qsa_indexer_heads + 1) * mx.qsa_indexer_head_dim) as usize
         } else {
             128
         };
         let (sh_i, m_lr, m_upk) = (
-            nz(cfg.shared_inter, 128),
+            nz(moe.shared_inter, 128),
             m * self.dhc_lowrank.max(1) * 2,
             m * self.dhc_up_k.max(128) * 2,
         );
@@ -129,7 +130,7 @@ impl WorkspaceAllocConfig {
             m_upk,
             m * (cfg.gdn_qkv_dim() as usize) * 2,
             m * (cfg.gdn_v_dim() as usize) * 2,
-            m * (cfg.gdn_num_v_heads as usize) * 2,
+            m * (cfg.mixer.gdn_num_v_heads as usize) * 2,
             m * (cfg.qkv_dim() as usize) * 2,
             m * (cfg.q_dim() as usize) * 2,
             MAX_VERIFY_M * vocab * 4,
@@ -173,10 +174,10 @@ impl WorkspaceAllocConfig {
             shared_mid: m * sh_i * 2,
             shared_out: h_b,
             shared_hc_post: m * 16,
-            moe_mid: m * tk * (cfg.moe_intermediate_size as usize) * 2,
+            moe_mid: m * tk * (cfg.moe.moe_intermediate_size as usize) * 2,
             moe_out: h_b,
             y_cpu: h_b,
-            router_logits: m * (cfg.num_experts as usize) * 4,
+            router_logits: m * (cfg.moe.num_experts as usize) * 4,
             routed_pack: std::mem::size_of::<RoutedPack>(),
             hot_pack: std::mem::size_of::<DispatchPack>(),
             out_token: MAX_VERIFY_M * 4,
@@ -351,19 +352,19 @@ fn estimate_backbone_weights_bytes(
     let (nl, h, si, ne, hd) = (
         cfg.num_hidden_layers as usize,
         cfg.hidden_size as usize,
-        cfg.shared_inter as usize,
-        cfg.num_experts as usize,
+        cfg.moe.shared_inter as usize,
+        cfg.moe.num_experts as usize,
         cfg.head_dim as usize,
     );
     let (gqkv, gv, gvh, ghd) = (
         cfg.gdn_qkv_dim() as usize,
         cfg.gdn_v_dim() as usize,
-        cfg.gdn_num_v_heads as usize,
-        cfg.gdn_head_dim as usize,
+        cfg.mixer.gdn_num_v_heads as usize,
+        cfg.mixer.gdn_head_dim as usize,
     );
     let lin = |n, k| proj.total_weight_bytes(n, k);
-    let idx_qk = usize::from(cfg.qsa_indexer_heads > 0)
-        * ((cfg.qsa_indexer_heads + 1) * cfg.qsa_indexer_head_dim) as usize;
+    let idx_qk = usize::from(cfg.mixer.qsa_indexer_heads > 0)
+        * ((cfg.mixer.qsa_indexer_heads + 1) * cfg.mixer.qsa_indexer_head_dim) as usize;
     let gdn_w = lin(gqkv, h)
         + lin(gv, h)
         + lin(h, gv)
@@ -404,8 +405,8 @@ fn estimate_kv_bytes(
         + KvQ4G32Spec::scale_halves_per_head_token(KvQuantMode::Q8_0, hd) * 2;
     let bpp = n_qsa * 2 * (cfg.num_key_value_heads as usize) * KV_PAGE_TOKENS * q8_ht;
     let (kv_v1, kv_h1) = if params.host_sparse_kv {
-        let qsa_b = if cfg.qsa_budget > 0 {
-            cfg.qsa_budget as usize
+        let qsa_b = if cfg.mixer.qsa_budget > 0 {
+            cfg.mixer.qsa_budget as usize
         } else {
             2048
         };
@@ -446,8 +447,8 @@ fn estimate_workspace_arena_bytes(
     if n_gdn > 0 {
         let (qkv, vh, hd) = (
             cfg.gdn_qkv_dim() as usize,
-            cfg.gdn_num_v_heads as usize,
-            cfg.gdn_head_dim as usize,
+            cfg.mixer.gdn_num_v_heads as usize,
+            cfg.mixer.gdn_head_dim as usize,
         );
         ws += align_arena(n_gdn * 8 * qkv)
             + align_arena(n_gdn * vh * hd * hd * 4)
@@ -458,8 +459,8 @@ fn estimate_workspace_arena_bytes(
         ws += slots * align_arena(160 * (cfg.hidden_size as usize));
     }
     let (ih, ihd) = (
-        cfg.qsa_indexer_heads as usize,
-        cfg.qsa_indexer_head_dim as usize,
+        cfg.mixer.qsa_indexer_heads as usize,
+        cfg.mixer.qsa_indexer_head_dim as usize,
     );
     if n_qsa > 0 && ih > 0 && ihd > 0 {
         ws += align_arena(n_qsa * vm * ihd * 4) + align_arena(n_qsa * vm * (ih + 1) * ihd * 2);
@@ -492,7 +493,7 @@ fn resolve_budget_expert_lens(
         budget_expert_quant(params.gu_dtype)?,
         budget_expert_quant(dn_dt)?,
         cfg.hidden_size as usize,
-        cfg.moe_intermediate_size as usize,
+        cfg.moe.moe_intermediate_size as usize,
     ))
 }
 
@@ -528,13 +529,13 @@ pub(crate) fn estimate_vram_budget_slots(
     projection: WeightQuant,
 ) -> Result<VramBudgetEstimate, EngineError> {
     cfg.validate()?;
-    let (nl, num_e) = (cfg.num_hidden_layers as usize, cfg.num_experts as usize);
+    let (nl, num_e) = (cfg.num_hidden_layers as usize, cfg.moe.num_experts as usize);
     let slots = max_batch_size.clamp(1, MAX_FLASH_NEXT_BATCH_SIZE);
     let n_qsa = (0..nl).filter(|&l| !cfg.is_gdn_layer(l as u32)).count();
     let n_gdn = nl - n_qsa;
     let max_ctx = params.max_ctx.max(1);
-    let max_blk = if cfg.qsa_compress > 0 {
-        max_ctx.div_ceil(cfg.qsa_compress as usize)
+    let max_blk = if cfg.mixer.qsa_compress > 0 {
+        max_ctx.div_ceil(cfg.mixer.qsa_compress as usize)
     } else {
         1
     };
@@ -545,11 +546,11 @@ pub(crate) fn estimate_vram_budget_slots(
     let (gdn_conv_b, gdn_rec_b) = gdn_layer_state_bytes(cfg);
     let gdn_state_bytes = slots * n_gdn * (gdn_conv_b + gdn_rec_b);
     let (kv_vram_bytes, kv_host_bytes) = estimate_kv_bytes(cfg, params, (slots, n_qsa, max_ctx));
-    let idx_cache_bytes = usize::from(cfg.qsa_indexer_heads > 0)
+    let idx_cache_bytes = usize::from(cfg.mixer.qsa_indexer_heads > 0)
         * slots
         * n_qsa
         * max_blk
-        * (cfg.qsa_indexer_head_dim as usize)
+        * (cfg.mixer.qsa_indexer_head_dim as usize)
         * 4;
     let ws = estimate_workspace_arena_bytes(cfg, params, (slots, n_gdn, n_qsa, max_ctx))?;
     let fixed_no_pcie =
@@ -673,7 +674,7 @@ mod tests {
 
         let (nl, h) = (cfg.num_hidden_layers as usize, cfg.hidden_size as usize);
         let (inter, v) = (
-            cfg.moe_intermediate_size as usize,
+            cfg.moe.moe_intermediate_size as usize,
             cfg.active_lm_head_vocab as usize,
         );
         let (q8, f4) = (

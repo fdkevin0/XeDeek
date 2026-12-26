@@ -121,8 +121,8 @@ pub(crate) fn dispatch_mla_layers<B: MlaLayerBackend>(
 ) -> Result<(), EngineError> {
     let (h, dn, dv) = (
         ctx.cfg.hidden_size as i32,
-        ctx.cfg.qk_nope_head_dim as i32,
-        ctx.cfg.v_head_dim as i32,
+        ctx.cfg.mixer.qk_nope_head_dim as i32,
+        ctx.cfg.mixer.v_head_dim as i32,
     );
     let supports_unabsorbed = (dn == 192 && dv == 256) || (dn == 128 && dv == 128);
     let (m_i32, ws) = (m as i32, *ctx.ws);
@@ -192,9 +192,9 @@ fn run_mla_qkv_rope<S: ComputeSink + ?Sized>(
     let (m_i32, ws) = (m as i32, *ctx.ws);
     let (h, q_l, nh, dn) = (
         ctx.cfg.hidden_size as i32,
-        ctx.cfg.q_lora_rank as i32,
+        ctx.cfg.mixer.q_lora_rank as i32,
         ctx.cfg.num_attention_heads as i32,
-        ctx.cfg.qk_nope_head_dim as i32,
+        ctx.cfg.mixer.qk_nope_head_dim as i32,
     );
     ctx.norm(sink, (ws.d_residual, lw.in_norm, ws.d_norm), (m_i32, h))?;
     if m <= 8 && lw.qkv_a_fused {
@@ -230,7 +230,7 @@ fn run_mla_qkv_rope<S: ComputeSink + ?Sized>(
         pos_start: pos_start as i32,
         n_heads: nh,
         d_nope: dn,
-        rope_interleave: i32::from(ctx.cfg.rope_interleave),
+        rope_interleave: i32::from(ctx.cfg.mixer.rope_interleave),
         eps: ctx.cfg.rms_norm_eps,
         ..Default::default()
     };
@@ -247,8 +247,8 @@ fn run_mla_unabsorbed_prefill<S: ComputeSink + ?Sized>(
     let ws = *ctx.ws;
     let (nh, dn, dv) = (
         ctx.cfg.num_attention_heads as i32,
-        ctx.cfg.qk_nope_head_dim as i32,
-        ctx.cfg.v_head_dim as i32,
+        ctx.cfg.mixer.qk_nope_head_dim as i32,
+        ctx.cfg.mixer.v_head_dim as i32,
     );
     let (kv_total, h_u) = (pos_start + m, nh as usize);
     let max_by_qabs = (ctx.prefill_chunk_m * h_u * MLA_KV_LORA_RANK) / (h_u * (dn + dv) as usize);
@@ -317,8 +317,8 @@ fn run_mla_absorbed_attn<S: ComputeSink + ?Sized>(
     let (m_i32, ws, kv) = (m as i32, *ctx.ws, lw.kv);
     let (nh, dn, dv, scale) = (
         ctx.cfg.num_attention_heads as i32,
-        ctx.cfg.qk_nope_head_dim as i32,
-        ctx.cfg.v_head_dim as i32,
+        ctx.cfg.mixer.qk_nope_head_dim as i32,
+        ctx.cfg.mixer.v_head_dim as i32,
         ctx.cfg.mla_softmax_scale(),
     );
     let mla = MlaKernels::new(ctx.catalog);
@@ -411,12 +411,12 @@ fn run_mla_ffn<B: MlaLayerBackend>(
         out_keff: sc.d_router_keff.addr(),
         m: m_i32,
         hidden: ctx.cfg.hidden_size as i32,
-        num_experts: ctx.cfg.num_experts as i32,
-        top_k: ctx.cfg.num_experts_per_tok as i32,
-        n_group: ctx.cfg.n_group as i32,
-        topk_group: ctx.cfg.topk_group as i32,
-        norm_topk_prob: u32::from(ctx.cfg.norm_topk_prob),
-        routed_scaling_factor: ctx.cfg.routed_scaling_factor,
+        num_experts: ctx.cfg.moe.num_experts as i32,
+        top_k: ctx.cfg.moe.num_experts_per_tok as i32,
+        n_group: ctx.cfg.moe.n_group as i32,
+        topk_group: ctx.cfg.moe.topk_group as i32,
+        norm_topk_prob: u32::from(ctx.cfg.moe.norm_topk_prob),
+        routed_scaling_factor: ctx.cfg.moe.routed_scaling_factor,
         ..Default::default()
     };
     {

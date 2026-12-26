@@ -521,9 +521,9 @@ impl MoeExecutor {
     ) -> Result<(), EngineError> {
         let (h, inter, tk, num_e) = (
             s.cfg.hidden_size as usize,
-            s.cfg.moe_intermediate_size as usize,
-            s.cfg.num_experts_per_tok as usize,
-            s.cfg.num_experts as usize,
+            s.cfg.moe.moe_intermediate_size as usize,
+            s.cfg.moe.num_experts_per_tok as usize,
+            s.cfg.moe.num_experts as usize,
         );
         let l = gpu.runtime.compute()?;
         let t = RouterTarget::Batch(d_pack.addr(), d_meta.addr(), false, false);

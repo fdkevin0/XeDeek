@@ -760,7 +760,7 @@ pub(crate) fn dispatch_qknorm_prope_kvwrite<S: xedeek_l0::ComputeSink + ?Sized>(
             idx_k_norm: chk(ikn, 128 * 4)?,
             k_idx_cache: k_idx.addr(),
             m,
-            idx_compress: cfg.qsa_compress as i32,
+            idx_compress: cfg.mixer.qsa_compress as i32,
             ..Default::default()
         });
         attn.qknorm_prope_kvwrite_with_idx(sink, &p, None, &[])

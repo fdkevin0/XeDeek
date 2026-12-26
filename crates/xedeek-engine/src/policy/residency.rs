@@ -1337,7 +1337,7 @@ pub fn plan_nonuniform_hot_caps(
     nonuniform_slots: bool,
     persisted_hot_counts: Option<&[u64]>,
 ) -> Result<Vec<u32>, PolicyError> {
-    let (nl, total_e) = (cfg.num_hidden_layers as usize, cfg.num_experts as usize);
+    let (nl, total_e) = (cfg.num_hidden_layers as usize, cfg.moe.num_experts as usize);
     let clamped = hot_cap.min(total_e);
     let uniform = vec![clamped as u32; nl];
     if !nonuniform_slots || clamped == 0 || clamped >= total_e || nl == 0 {
@@ -1353,7 +1353,7 @@ pub fn plan_nonuniform_hot_caps(
     } else {
         (clamped * 2) as u32
     };
-    let max_cap = raw_max.min(cfg.num_experts);
+    let max_cap = raw_max.min(cfg.moe.num_experts);
     let total_slots = (nl as u64) * (clamped as u64);
 
     if let Some(c) = persisted_hot_counts.filter(|c| c.len() == nl * total_e && min_cap <= max_cap)

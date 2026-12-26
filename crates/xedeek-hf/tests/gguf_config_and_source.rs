@@ -144,8 +144,8 @@ fn qwen3_mixed_q4k_q6k_joins_to_q8_and_unaligned_vocab_locks_active_lm_head_voca
     let manifest = inspect_model_path(&path).unwrap();
     assert_eq!(manifest.family, ModelFamily::Qwen3Dense);
     assert!(manifest.config.tie_word_embeddings);
-    assert!(manifest.config.has_qk_norm);
-    assert!(!manifest.config.has_qkv_bias);
+    assert!(manifest.config.mixer.has_qk_norm);
+    assert!(!manifest.config.mixer.attn_bias.has_qkv());
     assert_eq!(manifest.config.vocab_size, 65);
     assert_eq!(manifest.config.active_lm_head_vocab, 65);
     assert_eq!(manifest.lm_head_dtype, TensorDType::W4A16G32Asym);
@@ -266,7 +266,7 @@ fn qwen2_qkv_bias_promotes_to_q8_and_unsupported_biases_are_rejected() {
         .write_to(&ok_path);
 
     let manifest = inspect_model_path(&ok_path).unwrap();
-    assert!(manifest.config.has_qkv_bias);
+    assert!(manifest.config.mixer.attn_bias.has_qkv());
     let src = CheckpointSource::open(&ok_path).unwrap();
     assert_eq!(
         src.probe_qkv_dtype(
@@ -362,7 +362,7 @@ fn llama_rope_unpermute_llama3_scaling_and_qk_norm_conflict_guard() {
         .write_to(&llama_path);
 
     let manifest = inspect_model_path(&llama_path).unwrap();
-    let l3 = manifest.config.rope_llama3.expect("rope_llama3");
+    let l3 = manifest.config.mixer.rope_llama3.expect("rope_llama3");
     assert_eq!(l3.factor, 8.0);
     assert_eq!(l3.high_freq_factor, 4.0);
     assert_eq!(l3.original_max_position_embeddings, 8192);
@@ -579,9 +579,9 @@ fn gpt_oss_deinterleaved_mxfp4_experts_k_padding_and_unsupported_arch_guards() {
     let manifest = inspect_model_path(&gpt_path).unwrap();
     assert_eq!(manifest.family, ModelFamily::GptOssMoe);
     assert_eq!(manifest.gu_dtype, TensorDType::Mxfp4G32);
-    assert!(manifest.config.has_attention_bias);
-    assert_eq!(manifest.config.rope_yarn.unwrap().factor, 32.0);
-    assert!(!manifest.config.rope_yarn.unwrap().truncate);
+    assert!(manifest.config.mixer.attn_bias.has_o());
+    assert_eq!(manifest.config.mixer.rope_yarn.unwrap().factor, 32.0);
+    assert!(!manifest.config.mixer.rope_yarn.unwrap().truncate);
 
     let src = CheckpointSource::open(&gpt_path).unwrap();
     let qkv_pad = src
@@ -719,7 +719,10 @@ fn gpt_oss_post_attention_norm_fallback_bias_guard_and_original_context_length()
 
     build_gpt_post_norm().write_to(&gpt_path);
     let manifest = inspect_model_path(&gpt_path).unwrap();
-    assert_eq!(manifest.config.rope_yarn.unwrap().original_max_pos, 2048);
+    assert_eq!(
+        manifest.config.mixer.rope_yarn.unwrap().original_max_pos,
+        2048
+    );
 
     let src = CheckpointSource::open(&gpt_path).unwrap();
     assert!(src.has("model.layers.0.post_attention_layernorm.weight"));
@@ -771,15 +774,15 @@ fn llama_prebaked_rope_freqs_weight_loads_without_scaling_metadata_and_validates
         .write_to(&ok_path);
 
     let manifest = inspect_model_path(&ok_path).unwrap();
-    assert!(manifest.config.rope_llama3.is_none());
-    let loaded_rf = manifest.config.rope_freqs.expect("rope_freqs loaded");
+    assert!(manifest.config.mixer.rope_llama3.is_none());
+    let loaded_rf = manifest.config.mixer.rope_freqs.expect("rope_freqs loaded");
     assert_eq!(loaded_rf.as_slice(), &freqs);
     let (inv, mscale) = xedeek_core::compute_rope_inv_freq_with_freqs(
         128,
         manifest.config.rope_theta,
-        manifest.config.rope_yarn,
-        manifest.config.rope_llama3,
-        manifest.config.rope_freqs.as_deref(),
+        manifest.config.mixer.rope_yarn,
+        manifest.config.mixer.rope_llama3,
+        manifest.config.mixer.rope_freqs.as_deref(),
     )
     .unwrap();
     assert_eq!(mscale, 1.0);
