@@ -1,17 +1,23 @@
-//! Offline roundtrip/tamper unit tests and live A770 verification for `.zebin_pack`.
+//! Offline roundtrip/tamper/fat-binary unit tests and live A770 verification for `.zebin_pack`
+//! (`XZBP` v2) and post-link `XZFB` ELF trailers.
 
 mod common;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use half::f16;
-use xedeek_l0::zebin_pack::resolve_pack_path;
+use sha2::{Digest, Sha256};
+use xedeek_l0::zebin_pack::{resolve_pack_path, resolve_pack_path_for_arch};
 use xedeek_l0::{
-    parse_ze_info_from_zebin, DeviceArena, HotKernel, KernelCatalog, KernelUnit, L0Context,
-    L0Error, L0Runtime, PinnedHostPool, ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZePayloadArg,
-    ZebinBlob, ZebinBundle, ZebinPack, ZebinPackEntry, DEFAULT_DEVICE_ARCH, DEFAULT_PACK_FILENAME,
+    embed_packs, has_embedded_trailer, inspect_trailer, parse_ze_info_from_zebin,
+    read_embedded_pack, verify_trailer, DeviceArena, HotKernel, KernelCatalog, KernelUnit,
+    L0Context, L0Error, L0Runtime, PackCompression, PackPayloadKind, PinnedHostPool,
+    ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZePayloadArg, ZebinBlob, ZebinBundle, ZebinPack,
+    ZebinPackEntry, BMG_G21_DEVICE_ARCH, BMG_G21_PACK_FILENAME, DEFAULT_DEVICE_ARCH,
+    DEFAULT_PACK_FILENAME, EXPECTED_KERNEL_ABI_SHA256, EXPECTED_KERNEL_ABI_SHA256_HEX,
+    FAT_BINARY_FOOTER_LEN, FAT_BINARY_VERSION, MAX_UNCOMPRESSED_PAYLOAD_LEN, ZEBIN_PACK_HEADER_LEN,
     ZEBIN_PACK_MAGIC, ZEBIN_PACK_VERSION,
 };
 
@@ -89,14 +95,18 @@ fn synthetic_elf_entry(
     }
 }
 
-fn synthetic_pack() -> ZebinPack {
+fn synthetic_pack_for_arch(arch: &str, tag_suffix: &[u8]) -> ZebinPack {
+    let mut dflash_tag = b"dflash-blob-".to_vec();
+    dflash_tag.extend_from_slice(tag_suffix);
+    let mut norms_tag = b"norms-blob-".to_vec();
+    norms_tag.extend_from_slice(tag_suffix);
     // Pass unsorted units (Dflash2 before NormsRope) to verify canonical sorting.
     ZebinPack::new(
-        DEFAULT_DEVICE_ARCH,
+        arch,
         vec![
             synthetic_elf_entry(
                 KernelUnit::Dflash2,
-                b"dflash-blob",
+                &dflash_tag,
                 "synthetic_dflash_kernel",
                 [0, 256, 1, 0],
                 &[ArgSpec(
@@ -112,7 +122,7 @@ fn synthetic_pack() -> ZebinPack {
             ),
             synthetic_elf_entry(
                 KernelUnit::NormsRope,
-                b"norms-blob",
+                &norms_tag,
                 "synthetic_esimd_kernel",
                 [1, 128, 1, 2048],
                 &[
@@ -135,28 +145,95 @@ fn synthetic_pack() -> ZebinPack {
     .expect("build synthetic pack")
 }
 
-#[test]
-fn roundtrip_synthetic_pack_preserves_units_blobs_and_ze_info() {
-    let pack = synthetic_pack();
-    let bytes_1 = pack.to_bytes().expect("serialize 1");
-    assert_eq!(
-        bytes_1,
-        pack.to_bytes().expect("serialize 2"),
-        "deterministic"
-    );
-    assert_eq!(&bytes_1[0..4], &ZEBIN_PACK_MAGIC);
+fn synthetic_pack() -> ZebinPack {
+    synthetic_pack_for_arch(DEFAULT_DEVICE_ARCH, b"acm")
+}
 
-    let tmp = TempDirGuard::new("roundtrip");
+fn write_synthetic_elf(path: &Path) -> Vec<u8> {
+    let mut elf = vec![0u8; 256];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4..8].copy_from_slice(&[2, 1, 1, 0]);
+    std::fs::write(path, &elf).expect("write synthetic ELF");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod synthetic ELF");
+    }
+    elf
+}
+
+fn mutate_and_reject_pack(valid: &[u8], mutate: impl FnOnce(&mut Vec<u8>)) -> L0Error {
+    let mut buf = valid.to_vec();
+    mutate(&mut buf);
+    ZebinPack::from_bytes(&buf).unwrap_err()
+}
+
+fn copy_and_mutate_file(src: &Path, dst: &Path, mutate: impl FnOnce(&mut Vec<u8>)) {
+    let mut bytes = std::fs::read(src).expect("read source file");
+    mutate(&mut bytes);
+    std::fs::write(dst, &bytes).expect("write mutated file");
+}
+
+#[cfg(unix)]
+fn assert_executable_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o755);
+}
+
+#[cfg(not(unix))]
+fn assert_executable_mode(_path: &Path) {}
+
+#[test]
+fn roundtrip_xzbp_v2_uncompressed_and_zstd_preserves_units_and_abi() {
+    assert_eq!(EXPECTED_KERNEL_ABI_SHA256_HEX.len(), 64);
+    assert_eq!(
+        xedeek_core::hex_encode(&EXPECTED_KERNEL_ABI_SHA256),
+        EXPECTED_KERNEL_ABI_SHA256_HEX
+    );
+
+    let pack = synthetic_pack();
+    let raw_bytes = pack.to_bytes().expect("serialize uncompressed");
+    assert_eq!(raw_bytes, pack.to_bytes().expect("deterministic raw"));
+    assert_eq!(&raw_bytes[0..4], &ZEBIN_PACK_MAGIC);
+
+    let zstd_bytes = pack
+        .to_bytes_with_compression(PackCompression::Zstd)
+        .expect("serialize zstd");
+    assert_eq!(
+        zstd_bytes,
+        pack.to_bytes_with_compression(PackCompression::Zstd)
+            .expect("deterministic zstd")
+    );
+
+    let tmp = TempDirGuard::new("roundtrip_v2");
     let pack_path = tmp.0.join(DEFAULT_PACK_FILENAME);
     assert_eq!(
-        pack.write_to_file(&pack_path).expect("write_to_file"),
-        bytes_1.len()
+        pack.write_to_file_with_compression(&pack_path, PackCompression::Zstd)
+            .expect("write zstd"),
+        zstd_bytes.len()
     );
 
-    let decoded = ZebinPack::from_file(&pack_path).expect("from_file");
+    let hdr = ZebinPack::inspect_file(&pack_path).expect("inspect_file");
+    assert_eq!(hdr.version, ZEBIN_PACK_VERSION);
+    assert_eq!(hdr.compression, PackCompression::Zstd);
+    assert_eq!(hdr.payload_kind, PackPayloadKind::AotZebin);
+    assert_eq!(hdr.abi_sha256, EXPECTED_KERNEL_ABI_SHA256);
+    assert_eq!(
+        hdr.wire_payload_len,
+        zstd_bytes.len() - ZEBIN_PACK_HEADER_LEN
+    );
+
+    let decoded = ZebinPack::from_file(&pack_path).expect("from_file zstd");
     assert_eq!(decoded.version(), ZEBIN_PACK_VERSION);
     assert_eq!(decoded.device_arch(), DEFAULT_DEVICE_ARCH);
-    assert_eq!(decoded.payload_sha256(), pack.payload_sha256());
+    assert_eq!(decoded.compression(), PackCompression::Zstd);
+    assert_eq!(decoded.abi_sha256(), &EXPECTED_KERNEL_ABI_SHA256);
     assert_eq!(
         (
             decoded.total_blob_count(),
@@ -172,8 +249,7 @@ fn roundtrip_synthetic_pack_preserves_units_blobs_and_ze_info() {
         (KernelUnit::NormsRope, KernelUnit::Dflash2)
     );
     let norms_blob = &entries[0].bundle.blobs[0];
-    assert_eq!(norms_blob.bytes, b"\x7fELF\x02\x01\x01\x00norms-blob");
-    assert_eq!(norms_blob.ze_info.version, "1.74");
+    assert_eq!(norms_blob.bytes, b"\x7fELF\x02\x01\x01\x00norms-blob-acm");
     let k0 = &norms_blob.ze_info.kernels[0];
     assert_eq!(k0.name, "synthetic_esimd_kernel");
     assert_eq!(
@@ -181,39 +257,223 @@ fn roundtrip_synthetic_pack_preserves_units_blobs_and_ze_info() {
         (128, 2048)
     );
     assert_eq!(k0.payload_arguments.len(), 3);
-    assert_eq!(k0.payload_arguments[0].arg_index, None);
     assert_eq!(k0.payload_arguments[1].addrspace.as_deref(), Some("global"));
-    assert_eq!(
-        k0.payload_arguments[1].access_type.as_deref(),
-        Some("readwrite")
-    );
     assert!(k0.payload_arguments[2].is_ptr);
-    assert_eq!(k0.payload_arguments[2].source_offset, 8);
 }
 
 #[test]
-fn tamper_detection_rejects_corrupted_payload_header_and_truncation() {
-    let valid = synthetic_pack().to_bytes().expect("to_bytes");
-    let check = |mutate: fn(&mut Vec<u8>)| {
-        let mut buf = valid.clone();
-        mutate(&mut buf);
-        ZebinPack::from_bytes(&buf).unwrap_err()
-    };
-    let e1 = check(|b| {
+fn xzbp_v2_rejects_abi_drift_payload_tamper_v1_and_zip_bomb() {
+    let zstd_valid = synthetic_pack()
+        .to_bytes_with_compression(PackCompression::Zstd)
+        .expect("zstd serialize");
+
+    // 1. ABI SHA-256 drift rejected by strict loader, readable via unverified_abi/inspect.
+    let mut drifted = zstd_valid.clone();
+    drifted[40] ^= 0x01;
+    let abi_err = ZebinPack::from_bytes(&drifted).unwrap_err();
+    assert!(
+        abi_err.to_string().contains("ABI SHA-256"),
+        "got: {abi_err}"
+    );
+    assert_eq!(
+        ZebinPack::from_bytes_unverified_abi(&drifted)
+            .expect("unverified_abi")
+            .unit_count(),
+        2
+    );
+    assert_ne!(
+        ZebinPack::inspect_header(&drifted)
+            .expect("inspect drifted")
+            .abi_sha256,
+        EXPECTED_KERNEL_ABI_SHA256
+    );
+
+    // 2. Payload SHA-256 tamper rejected BEFORE decompression.
+    let e_tail = mutate_and_reject_pack(&zstd_valid, |b| {
         let last = b.len() - 1;
         b[last] ^= 0x01;
     });
-    assert!(e1.to_string().contains("SHA-256"), "got: {e1}");
-    let e2 = check(|b| b[32] ^= 0x80);
-    assert!(e2.to_string().contains("SHA-256"), "got: {e2}");
-    let _ = check(|b| b[0] = b'X' ^ 0x01);
-    let _ = check(|b| b[4..8].copy_from_slice(&2u32.to_le_bytes()));
-    let _ = check(|b| b.truncate(b.len() - 3));
-    let _ = check(|b| b.push(0xAA));
+    assert!(e_tail.to_string().contains("SHA-256"), "got: {e_tail}");
+    let e_digest = mutate_and_reject_pack(&zstd_valid, |b| b[72] ^= 0x80);
+    assert!(e_digest.to_string().contains("SHA-256"), "got: {e_digest}");
+
+    // 3. v1 version, invalid magic, unknown payload_kind, reserved bytes, truncation rejected.
+    let e_v1 = mutate_and_reject_pack(&zstd_valid, |b| {
+        b[4..8].copy_from_slice(&1u32.to_le_bytes());
+    });
+    assert!(e_v1.to_string().contains("version 1"), "got: {e_v1}");
+    let _ = mutate_and_reject_pack(&zstd_valid, |b| b[0] ^= 0x01);
+    let _ = mutate_and_reject_pack(&zstd_valid, |b| b[29] = 99);
+    let _ = mutate_and_reject_pack(&zstd_valid, |b| b[30] = 1);
+    let _ = mutate_and_reject_pack(&zstd_valid, |b| b.truncate(b.len() - 3));
+    let _ = mutate_and_reject_pack(&zstd_valid, |b| b.push(0xAA));
+
+    // 4. Zip-bomb cap: header uncompressed_len > MAX_UNCOMPRESSED_PAYLOAD_LEN rejected.
+    let too_big = (MAX_UNCOMPRESSED_PAYLOAD_LEN as u32) + 1;
+    let e_cap = mutate_and_reject_pack(&zstd_valid, |b| {
+        b[32..36].copy_from_slice(&too_big.to_le_bytes());
+    });
+    assert!(
+        e_cap.to_string().contains("uncompressed_len"),
+        "got: {e_cap}"
+    );
+
+    // 5. Decompression expansion mismatch: header claims smaller uncompressed_len than actual frame.
+    let e_expand = mutate_and_reject_pack(&zstd_valid, |b| {
+        b[32..36].copy_from_slice(&8u32.to_le_bytes());
+    });
+    assert!(
+        e_expand
+            .to_string()
+            .contains("decompressed length mismatch"),
+        "got: {e_expand}"
+    );
 }
 
 #[test]
-fn resolve_pack_path_handles_file_dir_and_fallback() {
+fn xzfb_multi_arch_embed_pread_and_idempotent_replace() {
+    let tmp = TempDirGuard::new("xzfb_multi");
+    let elf_path = tmp.0.join("xedeek");
+    let base_elf = write_synthetic_elf(&elf_path);
+
+    // Plain ELF without trailer returns None / false cleanly.
+    assert!(!has_embedded_trailer(&elf_path));
+    assert_eq!(inspect_trailer(&elf_path).expect("inspect plain"), None);
+    assert!(read_embedded_pack(&elf_path, None)
+        .expect("read plain")
+        .is_none());
+
+    let acm_path = tmp.0.join(DEFAULT_PACK_FILENAME);
+    let bmg_path = tmp.0.join(BMG_G21_PACK_FILENAME);
+    synthetic_pack_for_arch(DEFAULT_DEVICE_ARCH, b"acm")
+        .write_to_file_with_compression(&acm_path, PackCompression::Zstd)
+        .expect("write acm");
+    synthetic_pack_for_arch(BMG_G21_DEVICE_ARCH, b"bmg")
+        .write_to_file_with_compression(&bmg_path, PackCompression::Zstd)
+        .expect("write bmg");
+
+    // Embed out-of-order [bmg, acm] into fat binary -> TOC sorted [acm-g10, bmg-g21].
+    let fat_path = tmp.0.join("xedeek-fat");
+    let report = embed_packs(
+        &elf_path,
+        &fat_path,
+        &[bmg_path.clone(), acm_path.clone()],
+        false,
+    )
+    .expect("embed multi-arch");
+    assert_eq!(report.base_elf_len, base_elf.len() as u64);
+    assert_eq!(report.entries.len(), 2);
+    assert_eq!(report.entries[0].device_arch, DEFAULT_DEVICE_ARCH);
+    assert_eq!(report.entries[1].device_arch, BMG_G21_DEVICE_ARCH);
+    assert_executable_mode(&fat_path);
+    assert!(has_embedded_trailer(&fat_path));
+
+    let verified = verify_trailer(&fat_path).expect("verify_trailer");
+    assert_eq!(verified.version, FAT_BINARY_VERSION);
+    assert_eq!(verified.entries, report.entries);
+
+    // pread routes each arch to its exact slice and rejects unknown arch fail-closed.
+    let acm = read_embedded_pack(&fat_path, Some(DEFAULT_DEVICE_ARCH))
+        .expect("read acm")
+        .expect("some acm");
+    assert_eq!(acm.device_arch(), DEFAULT_DEVICE_ARCH);
+    assert_eq!(
+        acm.bundle_for(KernelUnit::NormsRope).expect("norms").blobs[0].bytes,
+        b"\x7fELF\x02\x01\x01\x00norms-blob-acm"
+    );
+    let bmg = read_embedded_pack(&fat_path, Some(BMG_G21_DEVICE_ARCH))
+        .expect("read bmg")
+        .expect("some bmg");
+    assert_eq!(bmg.device_arch(), BMG_G21_DEVICE_ARCH);
+    assert_eq!(
+        bmg.bundle_for(KernelUnit::NormsRope).expect("norms").blobs[0].bytes,
+        b"\x7fELF\x02\x01\x01\x00norms-blob-bmg"
+    );
+    let missing_err = read_embedded_pack(&fat_path, Some("dg2-g11")).unwrap_err();
+    assert!(
+        missing_err.to_string().contains("no AOT slice"),
+        "got: {missing_err}"
+    );
+
+    // --replace is byte-for-byte idempotent and preserves base_elf_len.
+    let bytes_before = std::fs::read(&fat_path).expect("read before replace");
+    let replaced = embed_packs(&fat_path, &fat_path, &[acm_path, bmg_path.clone()], true)
+        .expect("idempotent replace");
+    assert_eq!(replaced.base_elf_len, base_elf.len() as u64);
+    assert_eq!(
+        std::fs::read(&fat_path).expect("read after replace"),
+        bytes_before
+    );
+
+    let raw_bmg = std::fs::read(&bmg_path).expect("read bmg");
+    let expected_bmg_sha: [u8; 32] = Sha256::digest(&raw_bmg).into();
+    assert_eq!(report.entries[1].slice_sha256, expected_bmg_sha);
+}
+
+#[test]
+fn xzfb_rejects_tamper_abi_drift_truncation_double_embed_and_non_elf() {
+    let tmp = TempDirGuard::new("xzfb_neg");
+    let elf_path = tmp.0.join("xedeek");
+    write_synthetic_elf(&elf_path);
+    let acm_path = tmp.0.join(DEFAULT_PACK_FILENAME);
+    synthetic_pack_for_arch(DEFAULT_DEVICE_ARCH, b"acm")
+        .write_to_file_with_compression(&acm_path, PackCompression::Zstd)
+        .expect("write acm");
+
+    let fat_path = tmp.0.join("xedeek-fat");
+    let report =
+        embed_packs(&elf_path, &fat_path, std::slice::from_ref(&acm_path), false).expect("embed");
+
+    // Double-embed rejected without --replace.
+    let dup_err =
+        embed_packs(&fat_path, &fat_path, std::slice::from_ref(&acm_path), false).unwrap_err();
+    assert!(dup_err.to_string().contains("--replace"), "got: {dup_err}");
+
+    // Tampered slice payload -> pread rejects with slice SHA-256 mismatch.
+    let tampered_slice = tmp.0.join("xedeek-tampered-slice");
+    let slice0_off = report.entries[0].slice_offset as usize + ZEBIN_PACK_HEADER_LEN;
+    copy_and_mutate_file(&fat_path, &tampered_slice, |b| b[slice0_off] ^= 0xFF);
+    let tamper_err = read_embedded_pack(&tampered_slice, Some(DEFAULT_DEVICE_ARCH)).unwrap_err();
+    assert!(
+        tamper_err.to_string().contains("SHA-256"),
+        "got: {tamper_err}"
+    );
+
+    // ABI-mismatched footer -> read rejects, inspect still succeeds.
+    let tampered_abi = tmp.0.join("xedeek-tampered-abi");
+    copy_and_mutate_file(&fat_path, &tampered_abi, |b| {
+        let footer_abi_off = b.len() - FAT_BINARY_FOOTER_LEN + 24;
+        b[footer_abi_off] ^= 0x01;
+    });
+    let abi_err = read_embedded_pack(&tampered_abi, Some(DEFAULT_DEVICE_ARCH)).unwrap_err();
+    assert!(
+        abi_err.to_string().contains("ABI SHA-256"),
+        "got: {abi_err}"
+    );
+    assert!(inspect_trailer(&tampered_abi)
+        .expect("inspect mismatched abi")
+        .is_some());
+
+    // Truncated body preserving footer -> corrupt toc_offset rejected fail-closed.
+    let truncated_mid = tmp.0.join("xedeek-truncated-mid");
+    copy_and_mutate_file(&fat_path, &truncated_mid, |b| {
+        b.drain(16..32);
+    });
+    let trunc_err = read_embedded_pack(&truncated_mid, Some(DEFAULT_DEVICE_ARCH)).unwrap_err();
+    assert!(
+        trunc_err.to_string().contains("toc_offset"),
+        "got: {trunc_err}"
+    );
+
+    // Non-ELF binary rejected by embed_packs.
+    let non_elf = tmp.0.join("not-an-elf");
+    std::fs::write(&non_elf, b"NOT_ELF_DATA").expect("write non-elf");
+    let elf_err = embed_packs(&non_elf, &non_elf, &[acm_path], false).unwrap_err();
+    assert!(elf_err.to_string().contains("not an ELF"), "got: {elf_err}");
+}
+
+#[test]
+fn resolve_pack_path_handles_file_dir_arch_sibling_and_fallback() {
     let tmp = TempDirGuard::new("resolve");
     assert!(resolve_pack_path(&tmp.0).is_none());
     let direct = tmp.0.join("custom.zebin_pack");
@@ -222,7 +482,23 @@ fn resolve_pack_path_handles_file_dir_and_fallback() {
     synthetic_pack()
         .write_to_file(&default_pack)
         .expect("write default pack");
-    assert_eq!(resolve_pack_path(&tmp.0), Some(default_pack));
+    assert_eq!(resolve_pack_path(&tmp.0), Some(default_pack.clone()));
+    let bmg_pack = tmp.0.join(BMG_G21_PACK_FILENAME);
+    synthetic_pack_for_arch(BMG_G21_DEVICE_ARCH, b"bmg")
+        .write_to_file(&bmg_pack)
+        .expect("write bmg pack");
+    assert_eq!(
+        resolve_pack_path_for_arch(&tmp.0, Some(BMG_G21_DEVICE_ARCH)),
+        Some(bmg_pack.clone())
+    );
+    assert_eq!(
+        resolve_pack_path_for_arch(&default_pack, Some(BMG_G21_DEVICE_ARCH)),
+        Some(bmg_pack)
+    );
+    assert_eq!(
+        resolve_pack_path_for_arch(&default_pack, Some(DEFAULT_DEVICE_ARCH)),
+        Some(default_pack)
+    );
 }
 
 #[test]

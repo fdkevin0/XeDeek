@@ -12,8 +12,10 @@ use std::sync::{Mutex, OnceLock};
 use self::mock::loop_ops_mock_kernels;
 use crate::cmdlist::{ImmediateList, L0Runtime};
 use crate::context::L0Context;
+use crate::discovery::KernelSource;
 use crate::error::{L0Error, L0Result};
 use crate::event::Event;
+use crate::fat_binary::read_embedded_pack;
 use crate::hot_kernels::{
     build_hot_kernel_table, synthesize_hot_mock_units, HotKernel, HOT_KERNEL_COUNT,
 };
@@ -307,7 +309,8 @@ impl KernelCatalog {
         self.ctx.is_none()
     }
 
-    /// Load all units directly from a standalone `.zebin_pack` (`XZBP` v1) file.
+    /// Load all units directly from a standalone `.zebin_pack` (`XZBP` v2) file or an ELF binary
+    /// carrying an embedded `XZFB` trailer.
     pub fn load_from_pack<C: AsL0Context + ?Sized>(
         runtime: &C,
         pack_path: impl AsRef<Path>,
@@ -317,8 +320,33 @@ impl KernelCatalog {
         Self::load_pack(ctx, pack_path.as_ref(), expected_arch, &KernelUnit::ALL)
     }
 
-    /// Load all units from `dir`, preferring an arch-matching `.zebin_pack` over `.o` objects.
-    /// Object directories may omit units outside [`KernelUnit::REQUIRED`].
+    /// Load `initial_units` eagerly from a resolved 3-tier [`KernelSource`].
+    pub fn load_from_source<C: AsL0Context + ?Sized>(
+        runtime: &C,
+        source: &KernelSource,
+        initial_units: &[KernelUnit],
+    ) -> L0Result<Self> {
+        let ctx = runtime.as_l0_context();
+        let expected_arch = ctx.device_info().expected_device_arch();
+        match source {
+            KernelSource::EmbeddedSelf(exe) => {
+                let pack = read_embedded_pack(exe, expected_arch)?.ok_or_else(|| {
+                    L0Error::Zebin(format!(
+                        "`{}` does not contain an XZFB trailer",
+                        exe.display()
+                    ))
+                })?;
+                Self::from_parsed_pack(ctx, pack, expected_arch, initial_units)
+            }
+            KernelSource::EnvOverride(path) | KernelSource::DevFallback(path) => {
+                Self::load_units_from_dir(runtime, path, initial_units)
+            }
+        }
+    }
+
+    /// Load all units from `dir`, preferring an embedded `XZFB` trailer or arch-matching
+    /// `.zebin_pack` over `.o` objects. Object directories may omit units outside
+    /// [`KernelUnit::REQUIRED`].
     pub fn load_from_dir<C: AsL0Context + ?Sized>(
         runtime: &C,
         dir: impl AsRef<Path>,
@@ -327,6 +355,10 @@ impl KernelCatalog {
     }
 
     /// Load `initial_units` eagerly from `dir`, leaving other units for lazy on-demand init.
+    ///
+    /// Transparently handles ELF binaries carrying an embedded `XZFB` trailer (such as
+    /// `/proc/self/exe`), standalone `.zebin_pack` files, directories containing `.zebin_pack`,
+    /// and directories of compiled `.o` units.
     pub fn load_units_from_dir<C: AsL0Context + ?Sized>(
         runtime: &C,
         dir: impl AsRef<Path>,
@@ -335,6 +367,9 @@ impl KernelCatalog {
         let dir = dir.as_ref();
         let ctx = runtime.as_l0_context();
         let expected_arch = ctx.device_info().expected_device_arch();
+        if let Some(pack) = read_embedded_pack(dir, expected_arch)? {
+            return Self::from_parsed_pack(ctx, pack, expected_arch, initial_units);
+        }
         if let Some(pack_path) = resolve_pack_path_for_arch(dir, expected_arch) {
             return Self::load_pack(ctx, &pack_path, expected_arch, initial_units);
         }
@@ -347,7 +382,19 @@ impl KernelCatalog {
         expected_arch: Option<&str>,
         initial_units: &[KernelUnit],
     ) -> L0Result<Self> {
-        let pack = ZebinPack::from_file(pack_path)?;
+        let pack = match read_embedded_pack(pack_path, expected_arch)? {
+            Some(embedded) => embedded,
+            None => ZebinPack::from_file(pack_path)?,
+        };
+        Self::from_parsed_pack(ctx, pack, expected_arch, initial_units)
+    }
+
+    fn from_parsed_pack(
+        ctx: &L0Context,
+        pack: ZebinPack,
+        expected_arch: Option<&str>,
+        initial_units: &[KernelUnit],
+    ) -> L0Result<Self> {
         if let Some(expected) = expected_arch {
             if pack.device_arch() != expected {
                 return Err(L0Error::Zebin(format!(
@@ -357,10 +404,7 @@ impl KernelCatalog {
             }
         }
         let eager_all = initial_units.len() == KernelUnit::ALL.len();
-        let catalog = Self::empty(
-            Some(ctx.clone()),
-            (!eager_all).then(|| LazyCatalogSource::Pack(pack.clone())),
-        );
+        let mut catalog = Self::empty(Some(ctx.clone()), None);
         if eager_all {
             for (unit, bundle) in pack.iter_bundles() {
                 catalog.install_unit_from_bundle(unit, bundle)?;
@@ -371,6 +415,7 @@ impl KernelCatalog {
                     catalog.install_unit_from_bundle(unit, bundle)?;
                 }
             }
+            catalog.source = Some(LazyCatalogSource::Pack(pack));
         }
         catalog.populate_hot_kernels(None);
         Ok(catalog)

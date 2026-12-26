@@ -15,6 +15,7 @@ use crate::attn_ops::{AttnGateType, AttnKernels};
 use crate::catalog::{ComputeSink, KernelCatalog};
 use crate::cmdlist::{measure_d2d_copy_bandwidth_gb_s, ImmediateList, L0Runtime};
 use crate::context::L0Context;
+use crate::discovery::resolve_kernels_path_for_arch;
 use crate::error::L0Result;
 use crate::event::{ticks_delta, ticks_to_ns, Event, TimestampEventPool};
 use crate::gdn_ops::GdnKernels;
@@ -27,7 +28,6 @@ use crate::pack::pod_abi::{
     Dhc4NormDownSiluParams, GdnRecurrentBatchedParams, Gqa256Params, MoeM1DownAccumParams,
     MoeM1GateUpParams,
 };
-use crate::unit::resolve_kernels_path_for_arch;
 use crate::w4a16_ops::{TypedResidual, TypedW4a16LinearArgs, W4a16Kernels, W4a16LinearSplitArgs};
 
 /// Cold-L2 rotation pool target (`48 MiB`, `>= 3x` Arc A770's 16 MiB L2 cache).

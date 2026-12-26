@@ -1,33 +1,138 @@
-//! Standalone deterministic `.zebin_pack` (`XZBP` v1) binary bundle format.
+//! Standalone deterministic `.zebin_pack` (`XZBP` v2) binary bundle format.
 //!
-//! Format (`XZBP` v1, little-endian):
-//! `[0..4]` magic `b"XZBP"`, `[4..8]` version `u32(1)`, `[8..24]` 16-byte NUL-padded UTF-8
-//! `device_arch`, `[24..28]` `unit_count`, `[28..32]` flags (`0`), `[32..64]` SHA-256 of `&bytes[64..]`,
-//! followed by `unit_count` entries sorted by [`KernelUnit::id`].
+//! Format (`XZBP` v2, 104-byte little-endian header):
+//! - `[0..4]` magic `b"XZBP"`
+//! - `[4..8]` version `u32(2)`
+//! - `[8..24]` 16-byte NUL-padded UTF-8 `device_arch`
+//! - `[24..28]` `unit_count: u32`
+//! - `[28]` `compression: u8` (`0` = none, `1` = zstd)
+//! - `[29]` `payload_kind: u8` (`0` = `AotZebin`, `1` = `SpirvIl` reserved)
+//! - `[30..32]` reserved zeros
+//! - `[32..36]` `uncompressed_len: u32` (capped at [`MAX_UNCOMPRESSED_PAYLOAD_LEN`])
+//! - `[36..40]` `flags: u32` (`0`)
+//! - `[40..72]` `abi_sha256: [u8; 32]` (must equal [`EXPECTED_KERNEL_ABI_SHA256`] on strict loads)
+//! - `[72..104]` `payload_sha256: [u8; 32]` (SHA-256 of on-wire `&bytes[104..]`, verified before decompression)
+
+#![forbid(unsafe_code)]
 
 use std::collections::HashSet;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use crate::error::{L0Error, L0Result};
-pub use crate::unit::{
-    pack_filename_for_arch, resolve_kernels_path, resolve_kernels_path_for_arch, KernelUnit,
-    BMG_G21_PACK_FILENAME, DEFAULT_PACK_FILENAME,
+pub use crate::pack::unit::{
+    pack_filename_for_arch, KernelUnit, BMG_G21_PACK_FILENAME, DEFAULT_PACK_FILENAME,
+    EXPECTED_KERNEL_ABI_SHA256, EXPECTED_KERNEL_ABI_SHA256_HEX,
 };
-use crate::zebin::{ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZePayloadArg, ZebinBlob, ZebinBundle};
+use crate::pack::zebin::{
+    ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZePayloadArg, ZebinBlob, ZebinBundle,
+};
 
 /// Magic bytes identifying an `xedeek-l0` `.zebin_pack` archive.
 pub const ZEBIN_PACK_MAGIC: [u8; 4] = *b"XZBP";
-/// Current `.zebin_pack` binary format version.
-pub const ZEBIN_PACK_VERSION: u32 = 1;
+/// Current `.zebin_pack` binary format version (`XZBP` v2).
+pub const ZEBIN_PACK_VERSION: u32 = 2;
+/// Fixed little-endian `XZBP` v2 header length in bytes.
+pub const ZEBIN_PACK_HEADER_LEN: usize = 104;
+/// Maximum allowed uncompressed payload length (`256 MiB`) to prevent decompression bombs.
+pub const MAX_UNCOMPRESSED_PAYLOAD_LEN: usize = 256 * 1024 * 1024;
+/// Default Zstandard compression level used by the offline packer (`pack-zstd`).
+pub const DEFAULT_ZSTD_LEVEL: i32 = 19;
 /// Default GPU architecture tag embedded in `.zebin_pack` headers (Intel Arc Alchemist).
 pub const DEFAULT_DEVICE_ARCH: &str = "acm-g10";
 /// GPU architecture tag for Intel Arc Battlemage (`bmg-g21`, e.g. B580 / B570 / Pro B60).
 pub const BMG_G21_DEVICE_ARCH: &str = "bmg-g21";
 
-const HEADER_LEN: usize = 64;
-const ARCH_FIELD_LEN: usize = 16;
+pub(crate) const ARCH_FIELD_LEN: usize = 16;
+
+/// Wire compression codec recorded in an `XZBP` v2 header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PackCompression {
+    /// Uncompressed raw payload bytes.
+    None = 0,
+    /// RFC 8878 Zstandard compressed payload bytes.
+    Zstd = 1,
+}
+
+impl PackCompression {
+    /// Decode a wire compression tag byte.
+    pub fn from_u8(raw: u8) -> L0Result<Self> {
+        match raw {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Zstd),
+            other => Err(L0Error::Zebin(format!(
+                "unsupported zebin_pack compression codec {other}"
+            ))),
+        }
+    }
+
+    /// Human-readable codec label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Zstd => "zstd",
+        }
+    }
+}
+
+/// Payload representation stored inside an `XZBP` v2 archive or `XZFB` TOC entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum PackPayloadKind {
+    /// Ahead-of-time compiled native `.zebin` ELF blobs with `.ze_info` metadata.
+    AotZebin = 0,
+    /// Architecture-independent SPIR-V IL modules (reserved for PR 2 JIT fallback).
+    SpirvIl = 1,
+}
+
+impl PackPayloadKind {
+    /// Decode a wire payload-kind tag byte.
+    pub fn from_u8(raw: u8) -> L0Result<Self> {
+        match raw {
+            0 => Ok(Self::AotZebin),
+            1 => Ok(Self::SpirvIl),
+            other => Err(L0Error::Zebin(format!(
+                "unknown zebin_pack payload_kind {other}"
+            ))),
+        }
+    }
+
+    /// Human-readable payload-kind label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AotZebin => "aot-zebin",
+            Self::SpirvIl => "spirv-il",
+        }
+    }
+}
+
+/// Parsed 104-byte `XZBP` v2 archive header (for inspection without decompression).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZebinPackHeader {
+    /// Archive format version (`2`).
+    pub version: u32,
+    /// Target GPU architecture tag (e.g. `"acm-g10"`).
+    pub device_arch: String,
+    /// Number of compilation units stored in the payload.
+    pub unit_count: u32,
+    /// Wire compression codec.
+    pub compression: PackCompression,
+    /// Payload kind (`AotZebin` or `SpirvIl`).
+    pub payload_kind: PackPayloadKind,
+    /// Expected byte length of the uncompressed payload.
+    pub uncompressed_len: u32,
+    /// Byte length of the wire payload following the 104-byte header.
+    pub wire_payload_len: usize,
+    /// Compile-time kernel ABI SHA-256 recorded in the header.
+    pub abi_sha256: [u8; 32],
+    /// SHA-256 of the wire payload bytes (`&bytes[104..]`).
+    pub payload_sha256: [u8; 32],
+}
 
 /// One compilation unit entry stored inside a [`ZebinPack`].
 #[derive(Debug, Clone)]
@@ -38,11 +143,15 @@ pub struct ZebinPackEntry {
     pub bundle: ZebinBundle,
 }
 
-/// Deterministic, SHA-256 integrity-checked `.zebin_pack` (`XZBP` v1) archive.
+/// Deterministic, SHA-256 and kernel-ABI verified `.zebin_pack` (`XZBP` v2) archive.
 #[derive(Debug, Clone)]
 pub struct ZebinPack {
     version: u32,
     device_arch: String,
+    compression: PackCompression,
+    payload_kind: PackPayloadKind,
+    uncompressed_len: u32,
+    abi_sha256: [u8; 32],
     payload_sha256: [u8; 32],
     entries: Vec<ZebinPackEntry>,
 }
@@ -76,10 +185,15 @@ impl ZebinPack {
         }
         entries.sort_by_key(|e| e.unit.id());
         let payload = encode_payload(&entries)?;
+        let uncompressed_len = checked_uncompressed_len(payload.len())?;
         let payload_sha256: [u8; 32] = Sha256::digest(&payload).into();
         Ok(Self {
             version: ZEBIN_PACK_VERSION,
             device_arch,
+            compression: PackCompression::None,
+            payload_kind: PackPayloadKind::AotZebin,
+            uncompressed_len,
+            abi_sha256: EXPECTED_KERNEL_ABI_SHA256,
             payload_sha256,
             entries,
         })
@@ -101,7 +215,7 @@ impl ZebinPack {
         Self::new(device_arch, entries)
     }
 
-    /// Format version (`1`).
+    /// Format version (`2`).
     #[inline]
     pub fn version(&self) -> u32 {
         self.version
@@ -111,7 +225,27 @@ impl ZebinPack {
     pub fn device_arch(&self) -> &str {
         &self.device_arch
     }
-    /// SHA-256 digest of the serialized payload section (`&bytes[64..]`).
+    /// Wire compression codec of this pack.
+    #[inline]
+    pub fn compression(&self) -> PackCompression {
+        self.compression
+    }
+    /// Payload representation kind (`AotZebin` in `XZBP` v2 AOT packs).
+    #[inline]
+    pub fn payload_kind(&self) -> PackPayloadKind {
+        self.payload_kind
+    }
+    /// Exact uncompressed payload length in bytes.
+    #[inline]
+    pub fn uncompressed_len(&self) -> u32 {
+        self.uncompressed_len
+    }
+    /// Kernel ABI SHA-256 digest recorded in the header.
+    #[inline]
+    pub fn abi_sha256(&self) -> &[u8; 32] {
+        &self.abi_sha256
+    }
+    /// SHA-256 digest of the on-wire payload section (`&bytes[104..]`).
     #[inline]
     pub fn payload_sha256(&self) -> &[u8; 32] {
         &self.payload_sha256
@@ -148,78 +282,149 @@ impl ZebinPack {
         self.entries.iter().map(|e| e.bundle.kernel_count()).sum()
     }
 
-    /// Serialize to deterministic `XZBP` v1 binary bytes.
+    /// Serialize to deterministic `XZBP` v2 binary bytes using this pack's compression mode.
     pub fn to_bytes(&self) -> L0Result<Vec<u8>> {
+        self.to_bytes_with_compression(self.compression)
+    }
+
+    /// Serialize to deterministic `XZBP` v2 binary bytes with an explicit [`PackCompression`].
+    ///
+    /// When `compression == PackCompression::Zstd`, uses `zstd` level 19 if the `pack-zstd`
+    /// feature is enabled, otherwise uses pure-Rust `ruzstd` (`CompressionLevel::Fastest`).
+    pub fn to_bytes_with_compression(&self, compression: PackCompression) -> L0Result<Vec<u8>> {
         validate_device_arch(&self.device_arch)?;
-        let payload = encode_payload(&self.entries)?;
-        let sha256: [u8; 32] = Sha256::digest(&payload).into();
+        let raw_payload = encode_payload(&self.entries)?;
+        let uncompressed_len = checked_uncompressed_len(raw_payload.len())?;
+        let wire_payload = match compression {
+            PackCompression::None => raw_payload,
+            PackCompression::Zstd => compress_zstd(&raw_payload)?,
+        };
+        let payload_sha256: [u8; 32] = Sha256::digest(&wire_payload).into();
         let unit_count = u32::try_from(self.entries.len())
             .map_err(|_| L0Error::Zebin("zebin_pack unit count overflow".into()))?;
-        let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
+
+        let mut out = Vec::with_capacity(ZEBIN_PACK_HEADER_LEN + wire_payload.len());
         out.extend_from_slice(&ZEBIN_PACK_MAGIC);
         out.extend_from_slice(&self.version.to_le_bytes());
-        let mut arch_buf = [0u8; ARCH_FIELD_LEN];
-        arch_buf[..self.device_arch.len()].copy_from_slice(self.device_arch.as_bytes());
-        out.extend_from_slice(&arch_buf);
+        out.extend_from_slice(&encode_device_arch(&self.device_arch)?);
         out.extend_from_slice(&unit_count.to_le_bytes());
+        out.push(compression as u8);
+        out.push(self.payload_kind as u8);
+        out.extend_from_slice(&[0u8; 2]);
+        out.extend_from_slice(&uncompressed_len.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&sha256);
-        out.extend_from_slice(&payload);
+        out.extend_from_slice(&self.abi_sha256);
+        out.extend_from_slice(&payload_sha256);
+        out.extend_from_slice(&wire_payload);
         Ok(out)
     }
 
-    /// Serialize and atomically write this pack to `path`, creating parent directories if needed.
+    /// Serialize and atomically write this pack to `path` using this pack's compression mode.
     pub fn write_to_file(&self, path: impl AsRef<Path>) -> L0Result<usize> {
-        let bytes = self.to_bytes()?;
+        self.write_to_file_with_compression(path, self.compression)
+    }
+
+    /// Serialize with `compression` and atomically write this pack to `path`.
+    pub fn write_to_file_with_compression(
+        &self,
+        path: impl AsRef<Path>,
+        compression: PackCompression,
+    ) -> L0Result<usize> {
+        let bytes = self.to_bytes_with_compression(compression)?;
         xedeek_core::write_atomic(path.as_ref(), &bytes)?;
         Ok(bytes.len())
     }
 
-    /// Parse and SHA-256 verify an `XZBP` v1 `.zebin_pack` byte slice.
+    /// Parse the 104-byte `XZBP` v2 header without checking `abi_sha256` or decompressing.
+    pub fn inspect_header(bytes: &[u8]) -> L0Result<ZebinPackHeader> {
+        parse_header(bytes)
+    }
+
+    /// Read and inspect the 104-byte `XZBP` v2 header of a file without decompressing its payload.
+    pub fn inspect_file(path: impl AsRef<Path>) -> L0Result<ZebinPackHeader> {
+        let mut file = std::fs::File::open(path.as_ref())?;
+        let file_len = usize::try_from(file.metadata()?.len())
+            .map_err(|_| L0Error::Zebin("zebin_pack file size exceeds usize".into()))?;
+        if file_len < ZEBIN_PACK_HEADER_LEN {
+            return Err(L0Error::Zebin(format!(
+                "zebin_pack truncated header: {file_len} < {ZEBIN_PACK_HEADER_LEN}"
+            )));
+        }
+        let mut hdr_bytes = [0u8; ZEBIN_PACK_HEADER_LEN];
+        file.read_exact(&mut hdr_bytes)?;
+        let mut hdr = parse_header(&hdr_bytes)?;
+        hdr.wire_payload_len = file_len - ZEBIN_PACK_HEADER_LEN;
+        Ok(hdr)
+    }
+
+    /// Parse, ABI-verify, SHA-256 verify, and decompress an `XZBP` v2 `.zebin_pack` byte slice.
     pub fn from_bytes(bytes: &[u8]) -> L0Result<Self> {
-        if bytes.len() < HEADER_LEN {
+        Self::from_bytes_inner(bytes, true)
+    }
+
+    /// Parse, SHA-256 verify, and decompress an `XZBP` v2 `.zebin_pack` without enforcing
+    /// `abi_sha256 == EXPECTED_KERNEL_ABI_SHA256` (for CLI inspection and negative ABI tests).
+    pub fn from_bytes_unverified_abi(bytes: &[u8]) -> L0Result<Self> {
+        Self::from_bytes_inner(bytes, false)
+    }
+
+    fn from_bytes_inner(bytes: &[u8], verify_abi: bool) -> L0Result<Self> {
+        let hdr = parse_header(bytes)?;
+        if verify_abi && hdr.abi_sha256 != EXPECTED_KERNEL_ABI_SHA256 {
             return Err(L0Error::Zebin(format!(
-                "zebin_pack truncated header: {} < {HEADER_LEN}",
-                bytes.len()
+                "zebin_pack kernel ABI SHA-256 mismatch: pack={} expected={} \
+                 (rebuild kernels via scripts/build_zebin_pack.sh)",
+                xedeek_core::hex_encode(&hdr.abi_sha256[..8]),
+                &EXPECTED_KERNEL_ABI_SHA256_HEX[..16],
             )));
         }
-        if bytes[0..4] != ZEBIN_PACK_MAGIC {
-            return Err(L0Error::Zebin(
-                "invalid zebin_pack magic (expected XZBP)".into(),
-            ));
-        }
-        let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4-byte version"));
-        if version != ZEBIN_PACK_VERSION {
+        if hdr.payload_kind != PackPayloadKind::AotZebin {
             return Err(L0Error::Zebin(format!(
-                "unsupported zebin_pack version {version}"
+                "unsupported zebin_pack payload_kind `{}` for AOT ZebinPack loader",
+                hdr.payload_kind.as_str()
             )));
         }
-        let device_arch = parse_device_arch(&bytes[8..24])?;
-        let unit_count = u32::from_le_bytes(bytes[24..28].try_into().expect("4-byte unit_count"));
-        let flags = u32::from_le_bytes(bytes[28..32].try_into().expect("4-byte flags"));
-        if flags != 0 || unit_count == 0 {
-            return Err(L0Error::Zebin(format!(
-                "invalid zebin_pack header (flags=0x{flags:08x}, units={unit_count})"
-            )));
-        }
-        let expected_sha256: [u8; 32] = bytes[32..64].try_into().expect("32-byte sha256");
-        let payload = &bytes[HEADER_LEN..];
-        let actual_sha256: [u8; 32] = Sha256::digest(payload).into();
-        if actual_sha256 != expected_sha256 {
+
+        let wire_payload = &bytes[ZEBIN_PACK_HEADER_LEN..];
+        let actual_sha256: [u8; 32] = Sha256::digest(wire_payload).into();
+        if actual_sha256 != hdr.payload_sha256 {
             return Err(L0Error::Zebin(
                 "zebin_pack SHA-256 digest mismatch (corrupted or tampered payload)".into(),
             ));
         }
-        let entries = decode_payload(payload, unit_count)?;
+
+        let expected_len = hdr.uncompressed_len as usize;
+        let decompressed: Vec<u8>;
+        let raw_payload: &[u8] = match hdr.compression {
+            PackCompression::None => {
+                if wire_payload.len() != expected_len {
+                    return Err(L0Error::Zebin(format!(
+                        "zebin_pack uncompressed length mismatch: header={expected_len}, actual={}",
+                        wire_payload.len()
+                    )));
+                }
+                wire_payload
+            }
+            PackCompression::Zstd => {
+                decompressed = decompress_zstd(wire_payload, expected_len)?;
+                &decompressed
+            }
+        };
+
+        let entries = decode_payload(raw_payload, hdr.unit_count)?;
         Ok(Self {
-            version,
-            device_arch,
-            payload_sha256: expected_sha256,
+            version: hdr.version,
+            device_arch: hdr.device_arch,
+            compression: hdr.compression,
+            payload_kind: hdr.payload_kind,
+            uncompressed_len: hdr.uncompressed_len,
+            abi_sha256: hdr.abi_sha256,
+            payload_sha256: hdr.payload_sha256,
             entries,
         })
     }
 
-    /// Read and SHA-256 verify an `XZBP` v1 `.zebin_pack` file from disk.
+    /// Read, ABI-verify, and SHA-256 verify an `XZBP` v2 `.zebin_pack` file from disk.
     pub fn from_file(path: impl AsRef<Path>) -> L0Result<Self> {
         Self::from_bytes(&std::fs::read(path)?)
     }
@@ -261,7 +466,121 @@ pub fn resolve_pack_path_for_arch(path: &Path, expected_arch: Option<&str>) -> O
     candidate.is_file().then_some(candidate)
 }
 
-fn validate_device_arch(arch: &str) -> L0Result<()> {
+fn parse_header(bytes: &[u8]) -> L0Result<ZebinPackHeader> {
+    if bytes.len() < ZEBIN_PACK_HEADER_LEN {
+        return Err(L0Error::Zebin(format!(
+            "zebin_pack truncated header: {} < {ZEBIN_PACK_HEADER_LEN}",
+            bytes.len()
+        )));
+    }
+    if bytes[0..4] != ZEBIN_PACK_MAGIC {
+        return Err(L0Error::Zebin(
+            "invalid zebin_pack magic (expected XZBP)".into(),
+        ));
+    }
+    let version = read_le_u32(&bytes[4..8]);
+    if version != ZEBIN_PACK_VERSION {
+        return Err(L0Error::Zebin(format!(
+            "unsupported zebin_pack version {version} (expected {ZEBIN_PACK_VERSION}; \
+             rebuild kernels via scripts/build_zebin_pack.sh)"
+        )));
+    }
+    let device_arch = parse_device_arch(&bytes[8..24])?;
+    let unit_count = read_le_u32(&bytes[24..28]);
+    let compression = PackCompression::from_u8(bytes[28])?;
+    let payload_kind = PackPayloadKind::from_u8(bytes[29])?;
+    if bytes[30..32] != [0, 0] {
+        return Err(L0Error::Zebin(format!(
+            "non-zero reserved header bytes: {:02x?}",
+            &bytes[30..32]
+        )));
+    }
+    let uncompressed_len = read_le_u32(&bytes[32..36]);
+    let flags = read_le_u32(&bytes[36..40]);
+    if flags != 0 || unit_count == 0 {
+        return Err(L0Error::Zebin(format!(
+            "invalid zebin_pack header (flags=0x{flags:08x}, units={unit_count})"
+        )));
+    }
+    if uncompressed_len == 0 || (uncompressed_len as usize) > MAX_UNCOMPRESSED_PAYLOAD_LEN {
+        return Err(L0Error::Zebin(format!(
+            "invalid zebin_pack uncompressed_len {uncompressed_len} (max {MAX_UNCOMPRESSED_PAYLOAD_LEN})"
+        )));
+    }
+    let abi_sha256: [u8; 32] = bytes[40..72].try_into().expect("32-byte abi_sha256");
+    let payload_sha256: [u8; 32] = bytes[72..104].try_into().expect("32-byte payload_sha256");
+    Ok(ZebinPackHeader {
+        version,
+        device_arch,
+        unit_count,
+        compression,
+        payload_kind,
+        uncompressed_len,
+        wire_payload_len: bytes.len() - ZEBIN_PACK_HEADER_LEN,
+        abi_sha256,
+        payload_sha256,
+    })
+}
+
+fn checked_uncompressed_len(len: usize) -> L0Result<u32> {
+    if len == 0 || len > MAX_UNCOMPRESSED_PAYLOAD_LEN {
+        return Err(L0Error::Zebin(format!(
+            "zebin_pack uncompressed payload size {len} outside 1..={MAX_UNCOMPRESSED_PAYLOAD_LEN}"
+        )));
+    }
+    u32::try_from(len).map_err(|_| L0Error::Zebin("zebin_pack uncompressed_len overflow".into()))
+}
+
+#[cfg(feature = "pack-zstd")]
+fn compress_zstd(raw: &[u8]) -> L0Result<Vec<u8>> {
+    zstd::bulk::compress(raw, DEFAULT_ZSTD_LEVEL)
+        .map_err(|e| L0Error::Zebin(format!("zstd compression failed: {e}")))
+}
+
+#[cfg(not(feature = "pack-zstd"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches fallible zstd::bulk::compress signature under pack-zstd"
+)]
+fn compress_zstd(raw: &[u8]) -> L0Result<Vec<u8>> {
+    Ok(ruzstd::encoding::compress_to_vec(
+        raw,
+        ruzstd::encoding::CompressionLevel::Fastest,
+    ))
+}
+
+fn decompress_zstd(wire: &[u8], expected_len: usize) -> L0Result<Vec<u8>> {
+    let mut decoder = ruzstd::decoding::StreamingDecoder::new(wire)
+        .map_err(|e| L0Error::Zebin(format!("zstd frame header error: {e}")))?;
+    let cap = expected_len.min(MAX_UNCOMPRESSED_PAYLOAD_LEN);
+    let mut out = Vec::with_capacity(cap);
+    let limit = (expected_len as u64)
+        .checked_add(1)
+        .ok_or_else(|| L0Error::Zebin("uncompressed length overflow".into()))?;
+    (&mut decoder)
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| L0Error::Zebin(format!("zstd decompression failed: {e}")))?;
+    if out.len() != expected_len {
+        return Err(L0Error::Zebin(format!(
+            "zstd decompressed length mismatch: expected {expected_len}, got {}",
+            out.len()
+        )));
+    }
+    if !decoder.get_ref().is_empty() {
+        return Err(L0Error::Zebin(format!(
+            "unexpected {} trailing bytes after zstd frame",
+            decoder.get_ref().len()
+        )));
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_le_u32(slice: &[u8]) -> u32 {
+    u32::from_le_bytes(slice.try_into().expect("4-byte u32 slice"))
+}
+
+pub(crate) fn validate_device_arch(arch: &str) -> L0Result<()> {
     if arch.is_empty() || arch.len() > ARCH_FIELD_LEN || arch.as_bytes().contains(&0) {
         return Err(L0Error::InvalidArgument(format!(
             "device_arch `{arch}` must be 1..={ARCH_FIELD_LEN} non-NUL bytes"
@@ -270,7 +589,14 @@ fn validate_device_arch(arch: &str) -> L0Result<()> {
     Ok(())
 }
 
-fn parse_device_arch(raw: &[u8]) -> L0Result<String> {
+pub(crate) fn encode_device_arch(arch: &str) -> L0Result<[u8; ARCH_FIELD_LEN]> {
+    validate_device_arch(arch)?;
+    let mut buf = [0u8; ARCH_FIELD_LEN];
+    buf[..arch.len()].copy_from_slice(arch.as_bytes());
+    Ok(buf)
+}
+
+pub(crate) fn parse_device_arch(raw: &[u8]) -> L0Result<String> {
     let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     if raw[nul..].iter().any(|&b| b != 0) {
         return Err(L0Error::Zebin(
@@ -490,9 +816,7 @@ impl<'a> Cursor<'a> {
         Ok(self.read_bytes(1)?[0])
     }
     fn read_u32(&mut self) -> L0Result<u32> {
-        Ok(u32::from_le_bytes(
-            self.read_bytes(4)?.try_into().expect("4-byte slice"),
-        ))
+        Ok(read_le_u32(self.read_bytes(4)?))
     }
     fn read_str(&mut self) -> L0Result<&'a str> {
         let len = self.read_u32()? as usize;
