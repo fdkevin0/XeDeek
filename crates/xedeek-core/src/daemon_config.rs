@@ -202,8 +202,7 @@ impl DaemonConfig {
         let dir = self
             .session_log_dir
             .as_deref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+            .map_or_default(|p| p.display().to_string());
         let max_bytes = (self.session_log_max_mb.max(1) as usize) * 1024 * 1024;
         (dir, max_bytes)
     }

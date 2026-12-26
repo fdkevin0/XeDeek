@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
 WORKSPACE_CRATES: tuple[tuple[str, str], ...] = (
     ("xedeek-core", "xedeek_core"),
@@ -109,9 +111,12 @@ def check_crate(pkg: str, crate_root: str) -> list[list[str]]:
 
 
 def main() -> int:
+    max_workers = min(len(WORKSPACE_CRATES), os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        results = list(pool.map(lambda item: (item[0], check_crate(*item)), WORKSPACE_CRATES))
+
     failed = False
-    for pkg, crate_root in WORKSPACE_CRATES:
-        sccs = check_crate(pkg, crate_root)
+    for pkg, sccs in results:
         if sccs:
             failed = True
             sys.stderr.write(f"FAIL [rust-dsm]: {pkg} has {len(sccs)} top-level SCC(s): {sccs}\n")

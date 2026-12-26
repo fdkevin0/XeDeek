@@ -2,7 +2,7 @@
 name = "xedeek-cli"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+publish.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Safe Rust Ollama-like daemon CLI and OpenAI server entrypoint (xedeek) for XeDeek"

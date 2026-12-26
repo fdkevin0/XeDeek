@@ -118,13 +118,12 @@ pub fn format_qualify_summary(report: &QualifyReport) -> String {
             .details
             .get("listed_models")
             .and_then(Value::as_array)
-            .map(|arr| {
+            .map_or_default(|arr| {
                 arr.iter()
                     .filter_map(Value::as_str)
                     .collect::<Vec<_>>()
                     .join(", ")
-            })
-            .unwrap_or_default();
+            });
         format!("models=[{listed}]")
     });
     write_gate_row(&mut out, "chat", &g.chat, || {

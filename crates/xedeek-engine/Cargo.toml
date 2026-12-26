@@ -2,7 +2,7 @@
 name = "xedeek-engine"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+publish.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Pure Safe Rust hybrid Level Zero GPU + AVX-512 / AVX2 CPU inference engine, KV cache, and speculative scheduling policies for XeDeek."

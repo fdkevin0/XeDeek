@@ -40,8 +40,7 @@ fn non_empty_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
 fn required_keys(val: &Value) -> Vec<&str> {
     val.get("required")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default()
+        .map_or_default(|a| a.iter().filter_map(Value::as_str).collect())
 }
 
 fn render_harmony_ts_type(spec: &Value) -> String {

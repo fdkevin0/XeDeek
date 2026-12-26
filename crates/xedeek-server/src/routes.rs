@@ -210,8 +210,7 @@ async fn handle_daemon_models(State(state): State<Arc<DaemonState>>) -> Json<Val
     let data = if state.lifecycle_snapshot().state == DaemonStateKind::Ready {
         state
             .active_session()
-            .map(|s| vec![json!({ "id": s.model_id, "object": "model" })])
-            .unwrap_or_default()
+            .map_or_default(|s| vec![json!({ "id": s.model_id, "object": "model" })])
     } else {
         Vec::new()
     };

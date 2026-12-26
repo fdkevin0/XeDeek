@@ -2,7 +2,7 @@
 name = "xedeek-cpu-moe"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+publish.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Quarantined pure-Rust AVX-512 / AVX2 CPU MoE execution engine (W3A16_G64, W4A16_G128, mixed) with CCX-aware SpinPool and ReadOnlyMmap."

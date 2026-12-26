@@ -2,7 +2,7 @@
 name = "xedeek-l0"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+publish.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Thin, safe Level Zero FFI and offline .zebin loader for Intel Arc GPUs (zero libsycl)"

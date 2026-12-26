@@ -340,12 +340,11 @@ impl HttpDaemonClient {
         Ok(parsed
             .get("data")
             .and_then(Value::as_array)
-            .map(|arr| {
+            .map_or_default(|arr| {
                 arr.iter()
                     .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
                     .collect()
-            })
-            .unwrap_or_default())
+            }))
     }
 
     /// Queries `GET /api/metrics` at the server root and returns the JSON snapshot.
