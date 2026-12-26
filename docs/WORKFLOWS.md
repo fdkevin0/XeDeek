@@ -67,7 +67,17 @@ xedeek qualify --base-url http://127.0.0.1:8080 --model qwen4-35b-a3b --needle-c
 
 ### Build & verify a self-contained fat binary
 
-Release builds embed zstd-compressed `XZBP` v2 packs (`acm-g10`, `bmg-g21` AOT + `spir64` SPIR-V JIT fallback) as a post-link `XZFB` ELF trailer stamped with compile-time `EXPECTED_KERNEL_ABI_SHA256`. At runtime, discovery checks `XEDEEK_KERNELS_DIR`, then the embedded `XZFB` trailer in `/proc/self/exe`, then `./kernels/`; GPUs without a matching AOT slice JIT the `spir64` slice via Level Zero and persist derived native packs under `$XDG_CACHE_HOME/xedeek/kernels/`.
+XeDeek cuts Zero-PR Continuous CalVer releases (`v0.YYYYMMDD.N`) automatically on `feat`/`fix`/`perf` commits landing on `main`, shipping a single `xedeek-<tag>-linux-x86_64.tar.gz` archive with `SHA256SUMS.txt` and SLSA build provenance. Release builds embed zstd-compressed `XZBP` v2 packs (`acm-g10`, `bmg-g21` AOT + `spir64` SPIR-V JIT fallback) as a post-link `XZFB` ELF trailer stamped with compile-time `EXPECTED_KERNEL_ABI_SHA256`. At runtime, discovery checks `XEDEEK_KERNELS_DIR`, then the embedded `XZFB` trailer in `/proc/self/exe`, then `./kernels/`; GPUs without a matching AOT slice JIT the `spir64` slice via Level Zero and persist derived native packs under `$XDG_CACHE_HOME/xedeek/kernels/`.
+
+Install or atomically upgrade a prebuilt release binary (safe against `ETXTBSY` while `xedeek.service` is running):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/fdkevin0/XeDeek/main/scripts/install.sh | sh
+./scripts/install.sh --tag v0.20261227.0 --dir "$HOME/.local/bin" --force
+just upgrade-service   # installs latest release and restarts xedeek.service
+```
+
+To build and verify a fat binary from source:
 
 ```bash
 stage=$(mktemp -d)

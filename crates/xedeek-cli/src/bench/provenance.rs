@@ -189,7 +189,7 @@ pub fn collect_bench_provenance(
     };
 
     BenchProvenance {
-        xedeek_version: env!("CARGO_PKG_VERSION").to_owned(),
+        xedeek_version: xedeek_core::XEDEEK_VERSION.to_owned(),
         git_sha: resolve_git_sha(),
         timestamp_utc: timestamp_iso8601_utc(),
         cpu_model: read_cpu_model(),

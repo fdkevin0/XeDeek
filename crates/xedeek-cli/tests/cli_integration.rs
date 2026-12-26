@@ -690,3 +690,13 @@ async fn send_chat_completion_streams_reasoning_and_rejects_malformed_sse_json()
         "unexpected: {err}"
     );
 }
+
+#[tokio::test]
+async fn cli_version_flag_prints_compile_time_xedeek_version() {
+    let tmp = tempdir().unwrap();
+    let stdout = run_cli_ok(tmp.path(), "--version", None).await;
+    assert_eq!(
+        stdout.trim(),
+        format!("xedeek {}", xedeek_core::XEDEEK_VERSION)
+    );
+}

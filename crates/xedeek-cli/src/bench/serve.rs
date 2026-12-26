@@ -559,7 +559,7 @@ async fn run_bench_serve_inner(
     Ok(BenchServeReport {
         schema_version: BENCH_SERVE_SCHEMA_VERSION,
         timestamp_utc: timestamp_iso8601_utc(),
-        xedeek_version: env!("CARGO_PKG_VERSION").to_owned(),
+        xedeek_version: xedeek_core::XEDEEK_VERSION.to_owned(),
         base_url: client.base_url().to_owned(),
         model: config.model.clone(),
         config: BenchServeSummaryConfig {

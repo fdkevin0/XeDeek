@@ -8,7 +8,9 @@ Direct HF Safetensors & GGUF v2/v3 loading (`0 B` cache): AutoRound (`W3_GU_W4_D
 
 Linux (`xe`/`i915`), Level Zero (`libze_loader.so.1`, `intel-level-zero-gpu`), `sudo usermod -aG render,video $USER`.
 
-- **Prebuilt**: Download `xedeek-<tag>-linux-x86_64.tar.gz` and `SHA256SUMS.txt` from [Releases](https://github.com/fdkevin0/XeDeek/releases), verify `sha256sum -c SHA256SUMS.txt`, extract, and run `./xedeek daemon install --install-bin` (single self-contained fat binary with embedded `acm-g10`/`bmg-g21` AOT kernels and `spir64` SPIR-V JIT fallback; zero `libsycl`/`libzstd` runtime deps).
+- **Prebuilt (`v0.YYYYMMDD.N` Zero-PR Continuous CalVer)**: Single self-contained fat binary with embedded `acm-g10`/`bmg-g21` AOT kernels and `spir64` SPIR-V JIT fallback (zero `libsycl`/`libzstd` runtime deps, SLSA provenance + `SHA256SUMS.txt` on [Releases](https://github.com/fdkevin0/XeDeek/releases)):
+  - Quick install / upgrade: `curl -fsSL https://raw.githubusercontent.com/fdkevin0/XeDeek/main/scripts/install.sh | sh` (supports `--tag`, `--dir`, `--force`; upgrade a running user service via `just upgrade-service`).
+  - Manual tarball: download `xedeek-<tag>-linux-x86_64.tar.gz` and `SHA256SUMS.txt`, verify `sha256sum -c SHA256SUMS.txt`, extract, and run `./xedeek-<tag>-linux-x86_64/xedeek daemon install --install-bin`.
 - **Source**: `RUSTFLAGS="-Ctarget-cpu=x86-64-v3" cargo build --release --locked --bin xedeek`; build kernel packs via `./scripts/build_zebin_pack.sh`, then for systemd embed them into the binary via `xedeek-pack-zebin embed` before running `./target/release/xedeek daemon install --install-bin` (or set `XEDEEK_KERNELS_DIR` in the service environment).
 
 ```bash

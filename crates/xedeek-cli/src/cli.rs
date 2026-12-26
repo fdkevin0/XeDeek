@@ -81,7 +81,7 @@ impl PleQuantArg {
 #[derive(Parser, Debug, Clone, PartialEq)]
 #[command(
     name = "xedeek",
-    version,
+    version = xedeek_core::XEDEEK_VERSION,
     about = "XeDeek Pure-Rust LLM Inference Daemon & CLI"
 )]
 pub struct Cli {

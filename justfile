@@ -31,3 +31,9 @@ build:
 # Rebuild standalone AOT Level Zero shader pack from src/kernels/ (requires Intel oneAPI icpx)
 build-kernels:
     ./scripts/build_zebin_pack.sh
+
+# Download and atomically install the latest xedeek release, then restart xedeek.service
+upgrade-service *args:
+    ./scripts/install.sh {{ args }}
+    systemctl --user restart xedeek.service
+    systemctl --user status --no-pager xedeek.service

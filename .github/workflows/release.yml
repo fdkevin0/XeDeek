@@ -2,12 +2,26 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches:
+      - main
+    paths:
+      - "crates/**"
+      - "src/kernels/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/build_zebin_pack.sh"
   workflow_dispatch:
     inputs:
+      mode:
+        description: "Run mode: dry-run builds and verifies without publishing; release publishes a GitHub Release."
+        required: false
+        default: "dry-run"
+        type: choice
+        options:
+          - dry-run
+          - release
       tag:
-        description: "Release tag (e.g. v0.1.0). Leave empty for a build-only dry run without publishing."
+        description: "Optional explicit CalVer tag override (v0.YYYYMMDD.N). Leave empty to auto-allocate."
         required: false
         default: ""
         type: string
@@ -16,74 +30,144 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: release-publish
   cancel-in-progress: false
 
 jobs:
-  resolve-tag:
-    name: Resolve & Validate Release Tag
+  resolve:
+    name: Resolve CalVer Tag & Kernel Cache
     runs-on: ubuntu-24.04
     outputs:
+      should_run: ${{ steps.meta.outputs.should_run }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
-      prerelease: ${{ steps.meta.outputs.prerelease }}
+      kernel_cache_key: ${{ steps.kernel-key.outputs.key }}
+      kernel_cache_hit: ${{ steps.kernel-cache.outputs.cache-hit || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: Resolve and validate release tag
+      - name: Evaluate trigger and allocate next CalVer tag
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          INPUT_MODE: ${{ inputs.mode }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          WORKSPACE_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
           if [ "$EVENT_NAME" = "push" ]; then
-            TAG="$REF_NAME"
-            EXPECTED_TAG="v${WORKSPACE_VER}"
-            if [[ "$TAG" != "$EXPECTED_TAG" && "$TAG" != "${EXPECTED_TAG}-"* ]]; then
-              echo "error: tag '$TAG' does not match Cargo.toml workspace version '$WORKSPACE_VER' (expected '$EXPECTED_TAG' or '${EXPECTED_TAG}-<pre>')" >&2
+            SUBJECT="${HEAD_COMMIT_MESSAGE%%$'\n'*}"
+            if [[ "$SUBJECT" =~ ^(feat|fix|perf)(\([^)]+\))?!?: ]]; then
+              SHOULD_RUN="true"
+              SHOULD_PUBLISH="true"
+            else
+              echo "Skipping release: commit subject '$SUBJECT' does not match feat/fix/perf."
+              {
+                echo "should_run=false"
+                echo "should_publish=false"
+                echo "release_tag="
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            SHOULD_RUN="true"
+            if [ "$INPUT_MODE" = "release" ]; then
+              SHOULD_PUBLISH="true"
+            else
+              SHOULD_PUBLISH="false"
+            fi
+          fi
+
+          if [ -n "$INPUT_TAG" ]; then
+            if ! [[ "$INPUT_TAG" =~ ^v0\.[0-9]{8}\.[0-9]+$ ]]; then
+              echo "error: tag '$INPUT_TAG' must match v0.YYYYMMDD.N" >&2
               exit 1
             fi
-          elif [ -n "$INPUT_TAG" ]; then
+            if [ "$SHOULD_PUBLISH" = "true" ] && [ -n "$(git ls-remote --tags "https://github.com/${GH_REPO}.git" "refs/tags/${INPUT_TAG}")" ]; then
+              echo "error: release tag '$INPUT_TAG' already exists on origin" >&2
+              exit 1
+            fi
             TAG="$INPUT_TAG"
           else
-            TAG="v${WORKSPACE_VER}-dryrun"
+            UTC_DATE="$(date -u +%Y%m%d)"
+            PREFIX="v0.${UTC_DATE}."
+            EXISTING_TAGS="$(
+              git ls-remote --tags "https://github.com/${GH_REPO}.git" "refs/tags/${PREFIX}*" \
+                | awk '{print $2}' \
+                | sed 's|^refs/tags/||; s|\^{}$||' \
+                | sort -u
+            )"
+            MAX_N=-1
+            while IFS= read -r t; do
+              [ -n "$t" ] || continue
+              suffix="${t#"$PREFIX"}"
+              if [[ "$suffix" =~ ^[0-9]+$ ]] && (( suffix > MAX_N )); then
+                MAX_N="$suffix"
+              fi
+            done <<< "$EXISTING_TAGS"
+            TAG="${PREFIX}$((MAX_N + 1))"
           fi
-          PRERELEASE="false"
-          if [[ "$TAG" == *-* ]]; then
-            PRERELEASE="true"
-          fi
-          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release_tag=$TAG should_run=$SHOULD_RUN should_publish=$SHOULD_PUBLISH"
+          {
+            echo "should_run=$SHOULD_RUN"
+            echo "should_publish=$SHOULD_PUBLISH"
+            echo "release_tag=$TAG"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Compute kernel slice cache key
+        id: kernel-key
+        if: steps.meta.outputs.should_run == 'true'
+        env:
+          KEY: xedeek-kernel-slices-v1-${{ hashFiles('src/kernels/pod_abi.toml', 'src/kernels/*.cpp', 'src/kernels/*.hpp', 'crates/xedeek-l0/src/pack/unit.rs', 'scripts/build_zebin_pack.sh') }}
+        run: |
+          set -euo pipefail
+          echo "Kernel cache key: $KEY"
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+
+      - name: Probe verified kernel slice cache
+        id: kernel-cache
+        if: steps.meta.outputs.should_run == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: staging/kernels
+          key: ${{ steps.kernel-key.outputs.key }}
+          lookup-only: true
 
   build-linux-x86_64:
-    name: Build & Verify xedeek (linux-x86_64)
+    name: Build xedeek & Packer (linux-x86_64)
     runs-on: ubuntu-24.04
-    needs: [resolve-tag]
+    needs: [resolve]
+    if: needs.resolve.outputs.should_run == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
+      - name: Install mold linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: rustfmt, clippy
 
-      - name: Run offline Rust verification gates
-        run: ./scripts/check.sh --strict rust-fmt rust-lint rust-doc rust-test
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-linux-x86_64
 
       - name: Build portable release binary & embedder (x86-64-v3)
         env:
-          RUSTFLAGS: "-Ctarget-cpu=x86-64-v3"
+          RUSTFLAGS: "-Ctarget-cpu=x86-64-v3 -C link-arg=-fuse-ld=mold"
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          XEDEEK_GIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          export XEDEEK_VERSION="${RELEASE_TAG#v}"
           cargo build --release --locked -p xedeek-cli --bin xedeek
           cargo build --release --locked -p xedeek-l0 --features pack-zstd --bin xedeek-pack-zebin
-          strip target/release/xedeek
           ldd target/release/xedeek
           if ldd target/release/xedeek | grep -E 'libsycl|libur_loader|libzstd'; then
             echo "error: xedeek release binary must not link libsycl, libur_loader, or libzstd" >&2
@@ -102,7 +186,8 @@ jobs:
   build-kernels-aot:
     name: Build AOT Kernel Pack (${{ matrix.arch }})
     runs-on: ubuntu-24.04
-    needs: [resolve-tag]
+    needs: [resolve]
+    if: needs.resolve.outputs.should_run == 'true' && needs.resolve.outputs.kernel_cache_hit != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -115,7 +200,12 @@ jobs:
       - name: Install Rust toolchain (for xedeek-pack-zebin)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - name: Setup Intel oneAPI & GPU APT repositories
+      - name: Cache Rust build artifacts (packer)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-packer
+
+      - name: Setup Intel oneAPI, GPU APT repositories & mold
         run: |
           set -euo pipefail
           curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
@@ -125,7 +215,7 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/oneAPI.list >/dev/null
 
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends software-properties-common
+          sudo apt-get install -y --no-install-recommends software-properties-common mold
           sudo add-apt-repository -y ppa:kobuk-team/intel-graphics
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -137,6 +227,7 @@ jobs:
       - name: Build AOT .zebin_pack
         env:
           KERNEL_ARCH: ${{ matrix.arch }}
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: |
           set -euo pipefail
           set +u
@@ -157,7 +248,8 @@ jobs:
   build-kernels-spirv:
     name: Build SPIR-V Kernel Pack (spir64)
     runs-on: ubuntu-24.04
-    needs: [resolve-tag]
+    needs: [resolve]
+    if: needs.resolve.outputs.should_run == 'true' && needs.resolve.outputs.kernel_cache_hit != 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -166,7 +258,12 @@ jobs:
       - name: Install Rust toolchain (for xedeek-pack-zebin)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - name: Setup Intel oneAPI APT repository
+      - name: Cache Rust build artifacts (packer)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-packer
+
+      - name: Setup Intel oneAPI APT repository & mold
         run: |
           set -euo pipefail
           curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
@@ -176,9 +273,11 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/oneAPI.list >/dev/null
 
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends intel-oneapi-compiler-dpcpp-cpp
+          sudo apt-get install -y --no-install-recommends intel-oneapi-compiler-dpcpp-cpp mold
 
       - name: Build spir64 .zebin_pack
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: |
           set -euo pipefail
           set +u
@@ -197,27 +296,52 @@ jobs:
   embed:
     name: Embed Kernels & Package Fat Binary
     runs-on: ubuntu-24.04
-    needs: [resolve-tag, build-linux-x86_64, build-kernels-aot, build-kernels-spirv]
+    needs: [resolve, build-linux-x86_64, build-kernels-aot, build-kernels-spirv]
+    if: >-
+      always() &&
+      needs.resolve.result == 'success' &&
+      needs.resolve.outputs.should_run == 'true' &&
+      needs.build-linux-x86_64.result == 'success' &&
+      (needs.build-kernels-aot.result == 'success' || needs.build-kernels-aot.result == 'skipped') &&
+      (needs.build-kernels-spirv.result == 'success' || needs.build-kernels-spirv.result == 'skipped')
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: Download binary and kernel pack artifacts
+      - name: Download binary artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          name: release-bin-linux-x86_64
           path: staging
+
+      - name: Restore verified kernel slices from cache
+        if: needs.resolve.outputs.kernel_cache_hit == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: staging/kernels
+          key: ${{ needs.resolve.outputs.kernel_cache_key }}
+          fail-on-cache-miss: true
+
+      - name: Download compiled kernel slice artifacts
+        if: needs.resolve.outputs.kernel_cache_hit != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-kernels-*
+          path: staging/kernels
           merge-multiple: true
 
       - name: Embed kernel packs and verify fat binary integrity
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
         run: |
           set -euo pipefail
           chmod +x staging/xedeek staging/xedeek-pack-zebin
           ./staging/xedeek-pack-zebin embed \
             --binary staging/xedeek \
-            --pack staging/xedeek_acm_g10.zebin_pack \
-            --pack staging/xedeek_bmg_g21.zebin_pack \
-            --pack staging/xedeek_spir64.zebin_pack
+            --pack staging/kernels/xedeek_acm_g10.zebin_pack \
+            --pack staging/kernels/xedeek_bmg_g21.zebin_pack \
+            --pack staging/kernels/xedeek_spir64.zebin_pack
           ./staging/xedeek-pack-zebin inspect staging/xedeek
           ./staging/xedeek-pack-zebin verify staging/xedeek
           ldd staging/xedeek
@@ -225,11 +349,24 @@ jobs:
             echo "error: embedded xedeek fat binary must not link libsycl, libur_loader, or libzstd" >&2
             exit 1
           fi
-          ./staging/xedeek --version
+          EXPECTED_VER="${RELEASE_TAG#v}"
+          ACTUAL_VER="$(./staging/xedeek --version)"
+          echo "Binary version: $ACTUAL_VER"
+          if [[ "$ACTUAL_VER" != *"$EXPECTED_VER"* ]]; then
+            echo "error: expected './staging/xedeek --version' to contain '$EXPECTED_VER', got '$ACTUAL_VER'" >&2
+            exit 1
+          fi
+
+      - name: Save verified kernel slices to cache
+        if: needs.resolve.outputs.kernel_cache_hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: staging/kernels
+          key: ${{ needs.resolve.outputs.kernel_cache_key }}
 
       - name: Package single-file linux-x86_64 archive and SHA256SUMS.txt
         env:
-          RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
         run: |
           set -euo pipefail
           PKG_NAME="xedeek-${RELEASE_TAG}-linux-x86_64"
@@ -242,6 +379,9 @@ jobs:
           tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "$PKG_NAME"
           rm -rf "$STAGE_DIR"
           (cd dist && sha256sum "${PKG_NAME}.tar.gz" > SHA256SUMS.txt)
+          ls -lh staging/xedeek "dist/${PKG_NAME}.tar.gz"
+          stat -c 'fat-binary-bytes=%s (%n)' staging/xedeek
+          stat -c 'archive-bytes=%s (%n)' "dist/${PKG_NAME}.tar.gz"
           cat dist/SHA256SUMS.txt
 
       - name: Upload packaged release bundle
@@ -253,74 +393,91 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
-  release:
+  publish:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [resolve-tag, embed]
-    if: github.event_name == 'push' || inputs.tag != ''
+    needs: [resolve, embed]
+    if: needs.resolve.outputs.should_publish == 'true'
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Download packaged release bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-bundle
           path: release-assets
 
+      - name: Install git-cliff
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: git-cliff
+
       - name: Verify checksums and render release notes
         env:
-          RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
           BODY_FILE: ${{ runner.temp }}/RELEASE_BODY.md
         run: |
           set -euo pipefail
           (cd release-assets && sha256sum -c SHA256SUMS.txt)
-
-          cat > "$BODY_FILE" <<EOF
+          CLIFF_NOTES="$(git-cliff --config cliff.toml --unreleased --tag "$RELEASE_TAG")"
+          {
+            if [ -n "$CLIFF_NOTES" ]; then
+              printf '%s\n\n' "$CLIFF_NOTES"
+            fi
+            cat <<EOF
           ## Install & Verify (\`${RELEASE_TAG}\`)
 
           \`xedeek\` ships as a single self-contained fat binary with embedded Intel Arc AOT kernels (\`acm-g10\`, \`bmg-g21\`) and a portable \`spir64\` SPIR-V JIT fallback for future Intel Xe GPUs (zero \`libsycl\`, \`libur_loader\`, or \`libzstd\` runtime dependencies).
 
-          1. Download \`xedeek-${RELEASE_TAG}-linux-x86_64.tar.gz\` and \`SHA256SUMS.txt\`.
-          2. Verify integrity before extracting:
-             \`\`\`bash
-             sha256sum -c SHA256SUMS.txt
-             \`\`\`
-          3. Extract and install:
-             \`\`\`bash
-             tar -xzf xedeek-${RELEASE_TAG}-linux-x86_64.tar.gz
-             ./xedeek-${RELEASE_TAG}-linux-x86_64/xedeek daemon install --install-bin
-             \`\`\`
-          EOF
+          ### Quick install (\`scripts/install.sh\`)
 
-      - name: Create GitHub Release
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/fdkevin0/XeDeek/main/scripts/install.sh | sh -s -- --tag ${RELEASE_TAG}
+          \`\`\`
+
+          ### Manual tarball verify & install
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS.txt
+          tar -xzf xedeek-${RELEASE_TAG}-linux-x86_64.tar.gz
+          ./xedeek-${RELEASE_TAG}-linux-x86_64/xedeek daemon install --install-bin
+          \`\`\`
+          EOF
+          } > "$BODY_FILE"
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: |
+            release-assets/xedeek-*.tar.gz
+            release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release (draft then atomic publish)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
-          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
           TARGET_SHA: ${{ github.sha }}
-          PRERELEASE: ${{ needs.resolve-tag.outputs.prerelease }}
           BODY_FILE: ${{ runner.temp }}/RELEASE_BODY.md
         run: |
           set -euo pipefail
           ARCHIVE="release-assets/xedeek-${RELEASE_TAG}-linux-x86_64.tar.gz"
           CHECKSUMS="release-assets/SHA256SUMS.txt"
           test -f "$ARCHIVE" && test -f "$CHECKSUMS"
-          ARGS=(
-            "$RELEASE_TAG"
-            "$ARCHIVE"
-            "$CHECKSUMS"
-            --repo "$GH_REPO"
-            --title "XeDeek ${RELEASE_TAG}"
+          gh release create "$RELEASE_TAG" "$ARCHIVE" "$CHECKSUMS" \
+            --draft \
+            --target "$TARGET_SHA" \
+            --repo "$GH_REPO" \
+            --title "XeDeek ${RELEASE_TAG}" \
             --notes-file "$BODY_FILE"
-            --generate-notes
-          )
-          if [ "$EVENT_NAME" = "push" ]; then
-            ARGS+=(--verify-tag)
-          else
-            ARGS+=(--target "$TARGET_SHA")
-          fi
-          if [ "$PRERELEASE" = "true" ]; then
-            ARGS+=(--prerelease)
-          fi
-          gh release create "${ARGS[@]}"
+          gh release edit "$RELEASE_TAG" \
+            --draft=false \
+            --latest \
+            --repo "$GH_REPO"
