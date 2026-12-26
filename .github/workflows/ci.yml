@@ -196,6 +196,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: cargo binstall -y --disable-telemetry deslop-please@0.1.6
 
+      - name: Install cargo-modules
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo binstall -y --disable-telemetry cargo-modules@0.28.0
+
       - name: Install PMD CPD (pinned SHA-256)
         run: |
           set -euo pipefail
@@ -209,8 +214,8 @@ jobs:
         with:
           key: rust-check
 
-      - name: Run Rust format, clippy, architecture, duplication, and rustdoc checks
-        run: ./scripts/check.sh --strict rust-fmt rust-lint rust-arch rust-cpd rust-doc
+      - name: Run Rust format, clippy, architecture, duplication, DSM, and rustdoc checks
+        run: ./scripts/check.sh --strict rust-fmt rust-lint rust-arch rust-cpd rust-dsm rust-doc
 
   rust-test:
     name: Rust Offline Tests (nextest + doctests)

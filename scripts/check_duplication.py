@@ -29,9 +29,44 @@ def is_excluded_file(rel: Path, head_lines: list[str]) -> bool:
     parts = rel.parts
     if "tests" in parts or rel.name == "tests.rs" or rel.name.endswith("_tests.rs"):
         return True
-    if rel.name.endswith("pod_abi_gen.rs"):
-        return True
     return any("@generated" in line for line in head_lines[:10])
+
+
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _try_raw_string_start(line: str, pos: int) -> tuple[int, int] | None:
+    """If `line[pos:]` starts a Rust raw string (`r#*"`, `br#*"`, `cr#*"`), return `(hashes, next_pos)`."""
+    if line[pos] != "r":
+        return None
+    if pos > 0 and _is_ident_char(line[pos - 1]):
+        is_prefix = line[pos - 1] in ("b", "c") and (pos == 1 or not _is_ident_char(line[pos - 2]))
+        if not is_prefix:
+            return None
+    k = pos + 1
+    line_len = len(line)
+    while k < line_len and line[k] == "#":
+        k += 1
+    if k < line_len and line[k] == '"':
+        return (k - (pos + 1), k + 1)
+    return None
+
+
+def _try_char_literal_end(line: str, pos: int) -> int | None:
+    """If `line[pos:]` starts a Rust char/byte literal (not a lifetime), return index after closing `'`."""
+    line_len = len(line)
+    if pos + 1 >= line_len:
+        return None
+    if line[pos + 1] == "\\":
+        # Escaped char literal: '\'', '\\', '\n', '\x7b', '\u{7b}'.
+        k = pos + 3
+        while k < line_len and line[k] != "'":
+            k += 1
+        return k + 1 if k < line_len else None
+    if pos + 2 < line_len and line[pos + 1] != "'" and line[pos + 2] == "'":
+        return pos + 3
+    return None
 
 
 def strip_cfg_test_blocks(source: str) -> str:
@@ -49,23 +84,65 @@ def strip_cfg_test_blocks(source: str) -> str:
         # then skip until the item's matching closing brace or terminating ';'.
         depth = 0
         seen_brace = False
+        in_str = False
+        escape = False
+        raw_str_hashes: int | None = None
+        block_comment_depth = 0
         while i < n:
             line = lines[i]
             out.append("\n" if line.endswith("\n") else "")
-            in_str = False
-            escape = False
-            for ch in line:
-                if escape:
-                    escape = False
+            pos = 0
+            line_len = len(line)
+            while pos < line_len:
+                if block_comment_depth > 0:
+                    if line[pos : pos + 2] == "/*":
+                        block_comment_depth += 1
+                        pos += 2
+                    elif line[pos : pos + 2] == "*/":
+                        block_comment_depth -= 1
+                        pos += 2
+                    else:
+                        pos += 1
                     continue
-                if ch == "\\" and in_str:
-                    escape = True
-                    continue
-                if ch == '"':
-                    in_str = not in_str
+                if raw_str_hashes is not None:
+                    if line[pos] == '"':
+                        end = pos + 1 + raw_str_hashes
+                        if end <= line_len and line[pos + 1 : end] == "#" * raw_str_hashes:
+                            raw_str_hashes = None
+                            pos = end
+                            continue
+                    pos += 1
                     continue
                 if in_str:
+                    if escape:
+                        escape = False
+                    elif line[pos] == "\\":
+                        escape = True
+                    elif line[pos] == '"':
+                        in_str = False
+                    pos += 1
                     continue
+
+                if line[pos : pos + 2] == "//":
+                    break
+                if line[pos : pos + 2] == "/*":
+                    block_comment_depth = 1
+                    pos += 2
+                    continue
+                raw_start = _try_raw_string_start(line, pos)
+                if raw_start is not None:
+                    raw_str_hashes, pos = raw_start
+                    continue
+                if line[pos] == '"':
+                    in_str = True
+                    pos += 1
+                    continue
+                if line[pos] == "'":
+                    char_end = _try_char_literal_end(line, pos)
+                    pos = char_end if char_end is not None else pos + 1
+                    continue
+
+                ch = line[pos]
                 if ch == "{":
                     depth += 1
                     seen_brace = True
@@ -76,6 +153,7 @@ def strip_cfg_test_blocks(source: str) -> str:
                 elif ch == ";" and not seen_brace:
                     depth = -1
                     break
+                pos += 1
             i += 1
             if (seen_brace and depth <= 0) or (not seen_brace and depth < 0):
                 break
