@@ -171,28 +171,62 @@ fn format_trailer_slices(trailer: &FatBinaryTrailer) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectedGpuArch<'a> {
+    /// Offline check before probing live GPU hardware.
+    Unprobed,
+    /// Live GPU probed and mapped to a known AOT target architecture.
+    Known(&'a str),
+    /// Live GPU probed, but PCI device ID is unlisted (`expected_device_arch() == None`).
+    Unknown,
+}
+
+impl<'a> DetectedGpuArch<'a> {
+    const fn from_probed(arch: Option<&'a str>) -> Self {
+        match arch {
+            Some(a) => Self::Known(a),
+            None => Self::Unknown,
+        }
+    }
+
+    const fn as_aot_arch(self) -> Option<&'a str> {
+        match self {
+            Self::Known(a) => Some(a),
+            Self::Unprobed | Self::Unknown => None,
+        }
+    }
+}
+
 fn infer_embedded_origin(
     trailer: &FatBinaryTrailer,
-    detected_arch: Option<&str>,
+    detected_arch: DetectedGpuArch<'_>,
     live_origin: Option<KernelLoadOrigin>,
 ) -> KernelLoadOrigin {
     if let Some(origin) = live_origin {
         return origin;
     }
     let has_matching_aot = match detected_arch {
-        Some(arch) => trailer
+        DetectedGpuArch::Known(arch) => trailer
             .entries
             .iter()
             .any(|e| e.slice_kind == PackPayloadKind::AotZebin && e.device_arch == arch),
-        None => trailer
+        DetectedGpuArch::Unprobed => trailer
             .entries
             .iter()
             .any(|e| e.slice_kind == PackPayloadKind::AotZebin),
+        // Matches `read_embedded_kernel_pack(exe, None)`: unlisted PCI IDs never route to AOT.
+        DetectedGpuArch::Unknown => false,
     };
     if has_matching_aot {
         KernelLoadOrigin::EmbeddedAot
-    } else {
+    } else if trailer
+        .entries
+        .iter()
+        .any(|e| e.slice_kind == PackPayloadKind::SpirvIl)
+    {
         KernelLoadOrigin::EmbeddedSpirvJit
+    } else {
+        KernelLoadOrigin::EmbeddedAot
     }
 }
 
@@ -350,7 +384,7 @@ fn check_path_source_diag(
 
 fn check_zebin_pack_with(
     source: &KernelSource,
-    detected_arch: Option<&str>,
+    detected_arch: DetectedGpuArch<'_>,
     live_origin: Option<KernelLoadOrigin>,
 ) -> (EnvDiagnostic, bool, KernelPackDiagnostic) {
     use EnvCheckStatus::Fail;
@@ -384,19 +418,19 @@ fn check_zebin_pack_with(
         KernelSource::EnvOverride(path) => check_path_source_diag(
             path,
             live_origin.unwrap_or(KernelLoadOrigin::EnvOverride),
-            detected_arch,
+            detected_arch.as_aot_arch(),
         ),
         KernelSource::DevFallback(path) => check_path_source_diag(
             path,
             live_origin.unwrap_or(KernelLoadOrigin::DevFallback),
-            detected_arch,
+            detected_arch.as_aot_arch(),
         ),
     }
 }
 
 fn check_zebin_pack() -> (EnvDiagnostic, bool, KernelPackDiagnostic) {
     let source = resolve_kernel_source();
-    check_zebin_pack_with(&source, None, None)
+    check_zebin_pack_with(&source, DetectedGpuArch::Unprobed, None)
 }
 
 fn check_drm_render_nodes_in(dri_dir: &Path) -> EnvDiagnostic {
@@ -985,8 +1019,11 @@ async fn tune_and_persist_profile(
         .await
         .context("hardware doctor probe task panicked")??;
     let ts = timestamp_iso8601_utc();
-    let (zebin_check, zebin_ok, kernels_diag) =
-        check_zebin_pack_with(&tune.kernel_source, tune.detected_arch, tune.load_origin);
+    let (zebin_check, zebin_ok, kernels_diag) = check_zebin_pack_with(
+        &tune.kernel_source,
+        DetectedGpuArch::from_probed(tune.detected_arch),
+        tune.load_origin,
+    );
     env_checks[0] = zebin_check;
     env_checks[1] = env_ok(
         "level_zero",
@@ -1374,7 +1411,8 @@ mod tests {
         let short_abi = &EXPECTED_KERNEL_ABI_SHA256_HEX[..16];
         let src = KernelSource::EmbeddedSelf(elf_path.clone());
 
-        let (diag_aot, ok_aot, info_aot) = check_zebin_pack_with(&src, Some("acm-g10"), None);
+        let (diag_aot, ok_aot, info_aot) =
+            check_zebin_pack_with(&src, DetectedGpuArch::Known("acm-g10"), None);
         assert!(ok_aot && diag_aot.status == EnvCheckStatus::Ok);
         assert_eq!(info_aot.origin, "embedded-aot");
         assert_eq!(info_aot.abi_sha256.as_deref(), Some(short_abi));
@@ -1386,18 +1424,22 @@ mod tests {
         assert!(diag_aot.detail.contains("acm-g10 (aot), spir64 (spirv-il)"));
         assert!(diag_aot.detail.contains(short_abi));
 
-        let (_, ok_jit, info_jit) = check_zebin_pack_with(&src, Some("xe3-future"), None);
+        let (_, ok_jit, info_jit) =
+            check_zebin_pack_with(&src, DetectedGpuArch::Known("xe3-future"), None);
         assert!(ok_jit && info_jit.origin == "embedded-spirv-jit");
 
         let (_, ok_cache, info_cache) = check_zebin_pack_with(
             &src,
-            Some("xe3-future"),
+            DetectedGpuArch::Known("xe3-future"),
             Some(KernelLoadOrigin::EmbeddedSpirvCache),
         );
         assert!(ok_cache && info_cache.origin == "embedded-spirv-cache");
 
-        let (diag_env, ok_env, info_env) =
-            check_zebin_pack_with(&KernelSource::EnvOverride(aot_path), None, None);
+        let (diag_env, ok_env, info_env) = check_zebin_pack_with(
+            &KernelSource::EnvOverride(aot_path),
+            DetectedGpuArch::Unprobed,
+            None,
+        );
         assert!(ok_env && diag_env.status == EnvCheckStatus::Ok);
         assert_eq!(info_env.origin, "env-override");
         assert_eq!(info_env.abi_sha256.as_deref(), Some(short_abi));
@@ -1407,8 +1449,11 @@ mod tests {
         drifted[abi_byte_idx] ^= 0xff;
         let drifted_path = tmp.path().join("xedeek-drifted");
         fs::write(&drifted_path, drifted).expect("write drifted");
-        let (diag_bad, ok_bad, _) =
-            check_zebin_pack_with(&KernelSource::EmbeddedSelf(drifted_path), None, None);
+        let (diag_bad, ok_bad, _) = check_zebin_pack_with(
+            &KernelSource::EmbeddedSelf(drifted_path),
+            DetectedGpuArch::Unprobed,
+            None,
+        );
         assert!(!ok_bad && diag_bad.status == EnvCheckStatus::Fail);
         assert!(diag_bad.detail.contains("ABI mismatch"));
         let fix = diag_bad.remediation.as_deref().unwrap_or("");
@@ -1416,7 +1461,7 @@ mod tests {
 
         let (diag_miss, ok_miss, info_miss) = check_zebin_pack_with(
             &KernelSource::DevFallback(tmp.path().join("missing.zebin_pack")),
-            None,
+            DetectedGpuArch::Unprobed,
             None,
         );
         assert!(!ok_miss && diag_miss.status == EnvCheckStatus::Fail);
@@ -1427,5 +1472,29 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains(".local/share/xedeek/kernels"));
+    }
+
+    #[test]
+    fn infer_embedded_origin_distinguishes_unprobed_from_probed_unknown_gpu() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (elf_path, _) = write_test_fat_binary(tmp.path());
+        let src = KernelSource::EmbeddedSelf(elf_path);
+
+        let (_, ok_unprobed, info_unprobed) =
+            check_zebin_pack_with(&src, DetectedGpuArch::Unprobed, None);
+        assert!(ok_unprobed && info_unprobed.origin == "embedded-aot");
+
+        let (diag_unknown, ok_unknown, info_unknown) =
+            check_zebin_pack_with(&src, DetectedGpuArch::from_probed(None), None);
+        assert!(ok_unknown && diag_unknown.status == EnvCheckStatus::Ok);
+        assert_eq!(info_unknown.origin, "embedded-spirv-jit");
+        assert!(diag_unknown.detail.contains("origin=embedded-spirv-jit"));
+
+        let (_, ok_cached, info_cached) = check_zebin_pack_with(
+            &src,
+            DetectedGpuArch::Unknown,
+            Some(KernelLoadOrigin::EmbeddedSpirvCache),
+        );
+        assert!(ok_cached && info_cached.origin == "embedded-spirv-cache");
     }
 }

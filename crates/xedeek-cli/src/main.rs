@@ -80,16 +80,13 @@ async fn run() -> Result<()> {
                     report.unit_path.display()
                 );
                 println!("ExecStart: {} daemon run", report.exe_path.display());
-                for pack in &report.installed_kernel_packs {
-                    println!("Installed kernel pack: {}", pack.display());
-                }
                 if !report.has_kernel_pack {
                     eprintln!(
-                        "Warning: no embedded XZFB kernel trailer in {} and no local xedeek_*.zebin_pack found.",
+                        "Warning: no embedded XZFB kernel trailer in {}.",
                         report.exe_path.display()
                     );
                     eprintln!(
-                        "  Download the self-contained `xedeek` release binary from https://github.com/fdkevin0/XeDeek/releases, build local packs via `./scripts/build_zebin_pack.sh`, or set `XEDEEK_KERNELS_DIR`."
+                        "  Download the self-contained `xedeek` release binary from https://github.com/fdkevin0/XeDeek/releases, embed local packs via `xedeek-pack-zebin embed`, or configure `XEDEEK_KERNELS_DIR` for systemd."
                     );
                 }
                 if report.created_daemon_config {

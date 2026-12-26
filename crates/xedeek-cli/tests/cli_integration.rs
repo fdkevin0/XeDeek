@@ -244,20 +244,15 @@ fn systemd_install_generates_unit_and_preserves_existing_configs() {
 
     let rep = install_daemon_with(&args, &xdg, &fake_exe, Some(&home), &runner).unwrap();
     assert!(rep.created_daemon_config && rep.created_models_registry && !rep.has_kernel_pack);
-    assert_eq!(rep.installed_kernel_packs, Vec::<PathBuf>::new());
     assert_eq!(rep.exe_path, home.join(".local/bin/xedeek"));
     assert!(rep.exe_path.is_file());
 
+    // Sidecar packs next to a bare source binary are NOT copied into obsolete $XDG_DATA_HOME/xedeek/kernels/.
     let sibling = fake_exe.parent().unwrap().join("xedeek_acm_g10.zebin_pack");
     fs::write(&sibling, b"XZBP-test-pack").unwrap();
-    let with_pack = install_daemon_with(&args, &xdg, &fake_exe, Some(&home), &runner).unwrap();
-    let installed_pack = xdg.data_dir.join("kernels/xedeek_acm_g10.zebin_pack");
-    assert!(with_pack.has_kernel_pack);
-    assert_eq!(
-        with_pack.installed_kernel_packs,
-        vec![installed_pack.clone()]
-    );
-    assert_eq!(fs::read(&installed_pack).unwrap(), b"XZBP-test-pack");
+    let with_sidecar = install_daemon_with(&args, &xdg, &fake_exe, Some(&home), &runner).unwrap();
+    assert!(!with_sidecar.has_kernel_pack);
+    assert!(!xdg.data_dir.join("kernels").exists());
 
     let unit_text = fs::read_to_string(&rep.unit_path).unwrap();
     let exec_start = format!("ExecStart=\"{}\" daemon run", rep.exe_path.display());
@@ -334,11 +329,7 @@ fn systemd_install_recognizes_embedded_xzfb_trailer_without_sidecar_copy() {
 
     let rep = install_daemon_with(&args, &xdg, &fat_exe, Some(&home), &runner).unwrap();
     assert!(rep.has_kernel_pack);
-    assert_eq!(rep.installed_kernel_packs, Vec::<PathBuf>::new());
-    assert!(!xdg
-        .data_dir
-        .join("kernels/xedeek_acm_g10.zebin_pack")
-        .exists());
+    assert!(!xdg.data_dir.join("kernels").exists());
     assert!(xedeek_l0::has_embedded_trailer(&rep.exe_path));
 }
 

@@ -79,22 +79,12 @@ pub struct InstallReport {
     pub unit_path: PathBuf,
     /// Executable path referenced in `ExecStart`.
     pub exe_path: PathBuf,
-    /// Kernel packs (`xedeek_*.zebin_pack`) copied into `$XDG_DATA_HOME/xedeek/kernels/`.
-    pub installed_kernel_packs: Vec<PathBuf>,
-    /// Whether kernel packs are available via an embedded `XZFB` trailer in `exe_path` or
-    /// local/XDG `xedeek_*.zebin_pack` files after installation.
+    /// Whether the installed executable carries an embedded `XZFB` kernel trailer.
     pub has_kernel_pack: bool,
     /// Whether `daemon.json` was newly created (`false` if preserved).
     pub created_daemon_config: bool,
     /// Whether `models.json` was newly created (`false` if preserved).
     pub created_models_registry: bool,
-}
-
-fn is_kernel_pack_filename(name: &std::ffi::OsStr) -> bool {
-    let Some(s) = name.to_str() else {
-        return false;
-    };
-    s.starts_with("xedeek_") && s.ends_with(".zebin_pack")
 }
 
 fn stage_atomic_copy(src: &Path, dest: &Path, mode: u32) -> Result<()> {
@@ -126,52 +116,6 @@ fn stage_atomic_copy(src: &Path, dest: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
-fn collect_kernel_packs_in_dir(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() && is_kernel_pack_filename(&entry.file_name()) {
-            found.push(path);
-        }
-    }
-    found.sort();
-    found
-}
-
-/// Discovers `xedeek_*.zebin_pack` files located relative to `current_exe` (release archive
-/// sibling, `<exe_dir>/kernels`, `<exe_dir>/../share/xedeek/kernels`, or `<repo>/kernels`).
-fn discover_local_kernel_packs(current_exe: &Path) -> Vec<PathBuf> {
-    let Some(exe_dir) = current_exe.parent() else {
-        return Vec::new();
-    };
-    let candidate_dirs = [
-        Some(exe_dir.to_path_buf()),
-        Some(exe_dir.join("kernels")),
-        exe_dir
-            .parent()
-            .map(|p| p.join("share").join("xedeek").join("kernels")),
-        exe_dir
-            .parent()
-            .and_then(Path::parent)
-            .map(|p| p.join("kernels")),
-    ];
-    let mut seen = std::collections::BTreeSet::new();
-    let mut packs = Vec::new();
-    for dir in candidate_dirs.into_iter().flatten() {
-        for pack in collect_kernel_packs_in_dir(&dir) {
-            if let Some(name) = pack.file_name().map(std::ffi::OsStr::to_os_string) {
-                if seen.insert(name) {
-                    packs.push(pack);
-                }
-            }
-        }
-    }
-    packs
-}
-
 /// Installs the systemd user service and initializes default XDG configs without
 /// overwriting existing user configurations.
 pub fn install_daemon_with(
@@ -181,9 +125,6 @@ pub fn install_daemon_with(
     home_dir: Option<&Path>,
     runner: &dyn SystemCommandRunner,
 ) -> Result<InstallReport> {
-    let kernels_dest_dir = xdg.data_dir.join("kernels");
-    let mut installed_kernel_packs = Vec::new();
-
     let target_exe = if args.install_bin {
         let base_home = home_dir
             .map(Path::to_path_buf)
@@ -193,24 +134,11 @@ pub fn install_daemon_with(
         if current_exe != dest {
             stage_atomic_copy(current_exe, &dest, 0o755)?;
         }
-        if !xedeek_l0::has_embedded_trailer(&dest) {
-            for pack_src in discover_local_kernel_packs(current_exe) {
-                if let Some(name) = pack_src.file_name() {
-                    let pack_dest = kernels_dest_dir.join(name);
-                    if pack_src != pack_dest {
-                        stage_atomic_copy(&pack_src, &pack_dest, 0o644)?;
-                        installed_kernel_packs.push(pack_dest);
-                    }
-                }
-            }
-        }
         dest
     } else {
         fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf())
     };
-    let has_kernel_pack = xedeek_l0::has_embedded_trailer(&target_exe)
-        || !collect_kernel_packs_in_dir(&kernels_dest_dir).is_empty()
-        || !discover_local_kernel_packs(&target_exe).is_empty();
+    let has_kernel_pack = xedeek_l0::has_embedded_trailer(&target_exe);
 
     let daemon_cfg_path = xdg.daemon_config_path();
     let created_daemon_config = if daemon_cfg_path.exists() {
@@ -262,7 +190,6 @@ pub fn install_daemon_with(
     Ok(InstallReport {
         unit_path,
         exe_path: target_exe,
-        installed_kernel_packs,
         has_kernel_pack,
         created_daemon_config,
         created_models_registry,
