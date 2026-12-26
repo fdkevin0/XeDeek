@@ -14,13 +14,13 @@ use xedeek_hf::{
 };
 use xedeek_l0::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
 
+use super::super::dflash2::loader::{DFLASH2_TOPK, DFLASH2_TOPK_BLOCKS};
 use crate::arena_upload::{define_arena_workspace, run_two_pass, ArenaLayout, WeightPass};
 use crate::causal_target::{
     cpu_moe_fmt_to_expert_quant, tensor_dtype_cpu_moe_fmt, upload_bytes_arena, with_upload_ring,
     ExpertByteLens, ExpertQuant, MAX_VERIFY_M,
 };
-use crate::drafters::dflash2::loader::{DFLASH2_TOPK, DFLASH2_TOPK_BLOCKS};
-use crate::flash_next::loader::ple::upload_dhc_packed_pass;
+use crate::flash_next::loader::layers::upload_dhc_packed_pass;
 use crate::flash_next::model_types::{
     DevSlice, DynamicHcDeviceWeights, HcLayerWeights, LayerDeviceWeights, QsaLayerDeviceWeights,
     SharedExpertWeights, TokenMixerDeviceWeights,

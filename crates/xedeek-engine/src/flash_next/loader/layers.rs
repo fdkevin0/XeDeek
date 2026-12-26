@@ -6,9 +6,9 @@ use std::path::Path;
 use bytemuck::cast_slice;
 use xedeek_core::TensorDType;
 use xedeek_hf::{
-    concat_packed_linears, load_deinterleaved_q_gate, load_fused_gate_up, load_fused_qkv,
-    load_linear, load_moe_experts_layer, probe_gate_up_dtype, probe_linear_dtype, probe_qkv_dtype,
-    HfDirManifest, HfDynamicHcMeta, SafetensorsLoader,
+    concat_packed_linears, load_deinterleaved_q_gate, load_dynamic_hc, load_fused_gate_up,
+    load_fused_qkv, load_linear, load_moe_experts_layer, probe_gate_up_dtype, probe_linear_dtype,
+    probe_qkv_dtype, DynamicHcPacked, HfDirManifest, HfDynamicHcMeta, SafetensorsLoader,
 };
 use xedeek_l0::L0Context;
 
@@ -17,7 +17,6 @@ use crate::causal_target::{qkv_scales_equal, ExpertByteLens};
 use crate::flash_next::loader::experts::{
     cold_experts_from_banks, map_cold_slots, seed_layer_hot_order, PersistedHotOrder,
 };
-use crate::flash_next::loader::ple::load_dhc_pass;
 use crate::flash_next::model_types::{
     DevSlice, DynamicHcDeviceWeights, HcLayerWeights, LayerDeviceWeights, QsaLayerDeviceWeights,
     RoutedExperts, SharedExpertWeights, TokenMixerDeviceWeights,
@@ -33,6 +32,98 @@ const DEFAULT_HC_PARAMS: [f32; 24] = [
     0.25, 0.25, 0.25, 0.25, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
+
+/// Declarative two-pass reserve & upload for one already-loaded [`DynamicHcPacked`] (used by MTP).
+pub(crate) fn upload_dhc_packed_pass(
+    p: &mut WeightPass<'_>,
+    packed: &DynamicHcPacked,
+    hc_norm: DevSlice,
+    hidden: usize,
+) -> Result<DynamicHcDeviceWeights, EngineError> {
+    let (quant, hc_h) = (WeightQuant::from_tensor_dtype(packed.dtype)?, 4 * hidden);
+    Ok(DynamicHcDeviceWeights {
+        active: true,
+        quant,
+        lowrank: packed.lowrank as i32,
+        up_k_pad: packed.up_k_pad as i32,
+        hc_norm,
+        down: p.raw_linear(
+            quant,
+            packed.lowrank,
+            hc_h,
+            &packed.down_qw,
+            &packed.down_sc,
+        )?,
+        up: p.raw_linear(quant, hc_h, packed.up_k_pad, &packed.up_qw, &packed.up_sc)?,
+        inject_w: p.opt_slice(packed.inject_f16.as_deref())?,
+    })
+}
+
+/// Declarative two-pass reserve & HF stream upload for one Dynamic HC-4 block.
+pub(super) fn load_dhc_pass(
+    p: &mut WeightPass<'_>,
+    rel: &str,
+    meta: HfDynamicHcMeta,
+    hc_norm: DevSlice,
+    hidden: usize,
+) -> Result<DynamicHcDeviceWeights, EngineError> {
+    let (quant, hc_h) = (WeightQuant::from_tensor_dtype(meta.dtype)?, 4 * hidden);
+    if quant == WeightQuant::F16 {
+        if !meta.lowrank.is_multiple_of(64) {
+            return Err(EngineError::InvalidInput(format!(
+                "native DHC requires a multiple of 64 channels (got {})",
+                meta.lowrank
+            )));
+        }
+        return Ok(DynamicHcDeviceWeights {
+            active: true,
+            quant,
+            lowrank: meta.lowrank as i32,
+            up_k_pad: meta.up_k_pad as i32,
+            hc_norm,
+            down: p.linear_probed(
+                &format!("{rel}.input_mix_weight_down"),
+                meta.dtype,
+                meta.lowrank,
+                hc_h,
+            )?,
+            up: p.linear_probed(
+                &format!("{rel}.input_mix_weight_up"),
+                meta.dtype,
+                hc_h,
+                meta.lowrank,
+            )?,
+            inject_w: p.f16_if(
+                meta.has_inject,
+                &format!("{rel}.block_inject_weight.weight"),
+                4 * hc_h,
+            )?,
+        });
+    }
+    if !p.is_upload() {
+        for bytes in [
+            quant.qweight_bytes(meta.lowrank, hc_h),
+            quant.scale_bytes(meta.lowrank, hc_h),
+            quant.qweight_bytes(hc_h, meta.up_k_pad),
+            quant.scale_bytes(hc_h, meta.up_k_pad),
+            if meta.has_inject { 4 * hc_h * 2 } else { 0 },
+        ] {
+            p.step_alloc(bytes)?;
+        }
+        return Ok(DynamicHcDeviceWeights::default());
+    }
+    let key = p.key(rel);
+    let mut packed = load_dynamic_hc(
+        p.loader()?,
+        &key,
+        quant == WeightQuant::Q8G128,
+        meta.has_inject,
+    )?;
+    if !meta.has_inject {
+        packed.inject_f16 = None;
+    }
+    upload_dhc_packed_pass(p, &packed, hc_norm, hidden)
+}
 
 fn has_proj(l: &SafetensorsLoader, p: &str) -> bool {
     l.has(&format!("{p}.weight"))

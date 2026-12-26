@@ -9,18 +9,7 @@ use xedeek_l0::{ComputeSink, KernelCatalog, L0Result};
 
 pub use crate::causal_target::DevSlice;
 pub use crate::linear_dispatch::{LinearWeight, WeightQuant};
-
-/// Optional explicit override for cold-expert host backing (e.g. parsed from `XEDEEK_COLD_EXPERT_MMAP`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ColdExpertBackingOverride {
-    /// Choose automatically from probed host RAM and spill filesystem headroom.
-    #[default]
-    Auto,
-    /// Force resident heap vectors.
-    ForceHeap,
-    /// Force unlinked `O_TMPFILE` mmap when sufficient disk headroom is available.
-    ForceTmpFileMmap,
-}
+use crate::policy::host_memory::ColdExpertBackingOverride;
 
 /// Prefill execution parity mode for `FlashNextMoe` prompts and prefix checkpoints.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,18 +23,6 @@ pub enum PrefillParityMode {
     /// `B == 1`, `prefill_chunk_m == 512` loads: uses `M <= 4` decode tiles on the open 64-token
     /// KV page and writes an aligned chunk boundary snapshot for NVMe prefix reuse.
     StrictBitwise,
-}
-
-impl ColdExpertBackingOverride {
-    /// Parses `"0"`/`"false"`/`"heap"` vs `"1"`/`"true"`/`"mmap"`/`"tmpfile"` into an override.
-    #[must_use]
-    pub fn parse_env(raw: Option<&str>) -> Self {
-        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("0" | "false" | "heap") => Self::ForceHeap,
-            Some("1" | "true" | "mmap" | "tmpfile") => Self::ForceTmpFileMmap,
-            _ => Self::Auto,
-        }
-    }
 }
 
 /// Maximum concurrent continuous-batching slots supported by `FlashNextRunner` (`1..=8`).

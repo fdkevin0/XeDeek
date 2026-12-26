@@ -1,6 +1,6 @@
 //! Offline [`RecordingComputeSink`] tests for Flash-Next exercising the exact production
 //! [`super::dispatch_flash_layers`], [`super::moe::dispatch_resident_flash_moe`], and
-//! [`crate::flash_next::runtime_ple_lm::dispatch_ple_gpu_kernels`] paths against real `.ze_info`
+//! [`crate::ple::runtime::dispatch_ple_gpu_kernels`] paths against real `.ze_info`
 //! schemas when `xedeek_acm_g10.zebin_pack` is available (or `KernelCatalog::mock_all()` in CI).
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
@@ -19,7 +19,6 @@ use crate::flash_next::model_types::{
     BaseWsSlices, DevSlice, DynamicHcDeviceWeights, HcLayerWeights, LayerDeviceWeights,
     QsaLayerDeviceWeights, SharedExpertWeights, TokenMixerDeviceWeights, WorkspaceSlices,
 };
-use crate::flash_next::runtime_ple_lm::{dispatch_ple_gpu_kernels, PleGpuWeights};
 use crate::gdn::{GdnLayerWeights, GdnRecurrentMode, GdnStepArgs};
 use crate::kv::paged::KvPageLayout;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
@@ -28,6 +27,7 @@ use crate::moe::{
     HotExpertSlices, DEV_HOT_META_SIZE_BYTES, SIZEOF_BATCH_ROUTED_PACK, SIZEOF_PREFILL_MOE_META,
     SIZEOF_PREFILL_ROUTED_PACK,
 };
+use crate::ple::runtime::{dispatch_ple_gpu_kernels, PleGpuWeights, PleWsSlices};
 use crate::EngineError;
 
 use super::moe::dispatch_resident_flash_moe;
@@ -860,8 +860,14 @@ fn static_hc_qsa_indexer_and_ple_gpu_kernels_strict() {
         use_split_gqa: true,
     };
     h.run(&cat, &mut sink, mode, false, (true, true)).unwrap();
+    let ple_ws = PleWsSlices {
+        ple_emb: h.ws.ple_emb,
+        ple_key: h.ws.ple_key,
+        ple_val: h.ws.ple_val,
+        x_hc: h.ws.base.x_hc,
+    };
     dispatch_ple_gpu_kernels(
-        (&cat, &h.cfg, &h.weight_arena, &h.ws),
+        (&cat, &h.cfg, &h.weight_arena, ple_ws),
         &mut sink,
         &mut h.ws_arena,
         h.ple_weights,

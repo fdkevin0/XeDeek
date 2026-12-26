@@ -4,8 +4,7 @@
 
 pub(crate) mod alloc;
 pub(crate) mod experts;
-mod layers;
-pub(crate) mod ple;
+pub(crate) mod layers;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -27,16 +26,14 @@ use crate::arena_upload::{opt_slice, reserve_if, run_two_pass};
 use crate::causal_target::{DenseNvfp4SeqBuf, ExpertByteLens, ExpertQuant, MAX_VERIFY_M};
 use crate::flash_next::loader::alloc::{alloc_kv_and_slots, alloc_workspace, WorkspaceAllocConfig};
 use crate::flash_next::loader::experts::{try_load_persisted_hot_order, PersistedHotOrder};
-use crate::flash_next::loader::layers::{load_all_layers_pass, LayerUploadCtx};
-use crate::flash_next::loader::ple::{load_dhc_pass, load_ple_table_pass};
+use crate::flash_next::loader::layers::{load_all_layers_pass, load_dhc_pass, LayerUploadCtx};
 use crate::flash_next::model_config_types::PrefillParityMode;
 use crate::flash_next::model_types::{
     BatchDecodeScratch, DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions, LoadedModel,
     RuntimeStaging, WeightQuant, MAX_FLASH_NEXT_BATCH_SIZE,
 };
 use crate::flash_next::prep::budget::{
-    estimate_vram_budget_slots, plan_nonuniform_hot_caps, summarize_manifest_dhc,
-    ColdExpertBacking, HostMemoryInput, HostMemoryPlan, VramBudgetParams,
+    estimate_vram_budget_slots, plan_nonuniform_hot_caps, summarize_manifest_dhc, VramBudgetParams,
 };
 use crate::kv::tiered::host_sparse::host_sparse_kv_vram_cap_for_layers;
 use crate::kv::PrefillPlan;
@@ -44,6 +41,9 @@ use crate::moe::{
     PrefillMoeScratch, RoutedPack, GPU_VERIFY_TOPK, PREFILL_CHUNK_M, SIZEOF_PREFILL_MOE_META,
     SIZEOF_PREFILL_ROUTED_PACK,
 };
+use crate::ple::loader::load_ple_table_pass;
+use crate::ple::table::PleTableState;
+use crate::policy::host_memory::{ColdExpertBacking, HostMemoryInput, HostMemoryPlan};
 use crate::policy::{
     compute_auto_vram_cap_bytes, ExpertResidencyConfig, ExpertResidencyTracker,
     DEFAULT_VRAM_HEADROOM_BYTES,
@@ -404,7 +404,7 @@ type UploadedBackbone = (
     DynamicHcDeviceWeights,
     layers::UploadedLayers,
     Vec<u8>,
-    Option<Box<crate::flash_next::model_types::PleTableState>>,
+    Option<Box<PleTableState>>,
     Option<DenseNvfp4SeqBuf>,
     bool,
 );
@@ -477,7 +477,11 @@ fn upload_backbone_and_layers(
                     cfg,
                     &manifest.layer_prefix,
                     hf_ple,
-                    (opts.ple_quant, host_plan),
+                    (
+                        opts.ple_quant,
+                        host_plan.ple_strategy,
+                        host_plan.ple_cache_sets,
+                    ),
                 )?,
                 None => None,
             };

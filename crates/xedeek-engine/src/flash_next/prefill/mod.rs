@@ -21,10 +21,12 @@ use crate::flash_next::kernels::{
 use crate::flash_next::loader::experts::apply_prompt_hot_fill;
 use crate::flash_next::model_types::{DevSlice, LoadedModel, QsaLayerDeviceWeights};
 use crate::flash_next::prefill::moe::run_moe_prefill;
-use crate::flash_next::runtime_ops::{ensure_kv_backing_for_range_slot, stage_token_embeddings};
-use crate::flash_next::runtime_ple_lm::{run_last_token_lm_head, PleTarget};
+use crate::flash_next::runtime_ops::{
+    ensure_kv_backing_for_range_slot, run_last_token_lm_head, stage_token_embeddings,
+};
 use crate::kv::MAX_FUSED_VERIFY_M;
 use crate::moe::PREFILL_CHUNK_M;
+use crate::ple::runtime::PleTarget;
 use crate::EngineError;
 
 const NO_WAIT: &[&Event] = &[];

@@ -9,8 +9,8 @@ use xedeek_l0::{
     TypedResidual,
 };
 
+use super::super::dflash2::loader::DFLASH2_TOPK;
 use crate::causal_target::ExpertByteLens;
-use crate::drafters::dflash2::loader::DFLASH2_TOPK;
 use crate::flash_next::decode::moe::{
     dispatch_flash_router, dispatch_inject_moe_residual, dispatch_resident_flash_moe,
     dispatch_shared_expert, FlashRouterTarget,
@@ -28,7 +28,7 @@ use crate::moe::{
 };
 use crate::EngineError;
 
-use super::mtp_loader::{load_mtp_hf_dir, MtpDeviceWeights, MtpScratch, MTP_MAX_M};
+use super::loader::{load_mtp_hf_dir, MtpDeviceWeights, MtpScratch, MTP_MAX_M};
 
 /// Owning source of `[m, 4 * hidden]` FP16 target HC hidden states for MTP input fusion.
 #[derive(Clone, Copy)]

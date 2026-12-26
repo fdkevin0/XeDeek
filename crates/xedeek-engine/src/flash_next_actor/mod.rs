@@ -28,6 +28,7 @@ use crate::causal_target::{
     fill_custom_spec as fill_spec_metrics, requires_full_logits, send_stream_event, PrefixRestore,
     StructuredOutputCache,
 };
+use crate::drafters::qwen4_mtp::spec_decode::{SpecDecodeConfig, SpeculativeDecoder};
 use crate::flash_next::decode::{
     forward_batch_decode_slots, forward_single_token, forward_single_token_slot, DecodeSlotInput,
     SingleTokenDecodeOpts,
@@ -39,7 +40,6 @@ use crate::flash_next::op_profiler::profile_decode_ops as run_profile_decode_ops
 use crate::flash_next::prefill::{prefill_chunk_slot, prefill_tokens};
 use crate::flash_next::prefix_cache_host::FlashPrefixHost as Host;
 use crate::flash_next::runtime_ops::{reset_slot_state, reset_states};
-use crate::flash_next::spec_decode::{SpecDecodeConfig, SpeculativeDecoder};
 use crate::moe::PREFILL_CHUNK_M;
 use crate::prefix_cache::{PrefixCacheManager, PrefixCacheStats};
 use crate::spec_driver::SpecContinuation;
