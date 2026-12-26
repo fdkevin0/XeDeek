@@ -193,13 +193,10 @@ mod tests {
         use crate::flash_next::model_types::FlashNextLoadOptions;
         use std::path::PathBuf;
 
-        const PROMPT: [i32; 73] = [
-            248045, 8678, 198, 2523, 513, 264, 22825, 34780, 2781, 261, 13, 6712, 678, 2923, 13909,
-            28253, 31626, 4613, 220, 248068, 1076, 248069, 9212, 11, 1179, 2873, 25835, 279, 1534,
-            7308, 1238, 220, 248069, 13, 248046, 198, 248045, 846, 198, 44712, 318, 18, 22, 348,
-            220, 17, 24, 8, 471, 220, 16, 16, 23, 13, 6712, 678, 944, 303, 220, 248068, 1076,
-            248069, 321, 2468, 279, 1534, 7308, 13, 248046, 198, 248045, 74455, 198,
-        ];
+        mod prompts {
+            include!("../../tests/common/prompts.rs");
+        }
+        const PROMPT: [i32; 73] = prompts::QWEN38_REASONING_PROMPT;
         let dir = std::env::var_os("XEDEEK_TEST_MODEL_DIR")
             .map_or_else(|| PathBuf::from("models"), PathBuf::from);
         let opts = FlashNextLoadOptions {
