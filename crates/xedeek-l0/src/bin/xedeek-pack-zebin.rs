@@ -8,9 +8,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use xedeek_l0::{
-    embed_packs, has_embedded_trailer, inspect_trailer, verify_trailer, PackCompression, ZebinPack,
-    DEFAULT_DEVICE_ARCH, DEFAULT_PACK_FILENAME, EXPECTED_KERNEL_ABI_SHA256,
-    EXPECTED_KERNEL_ABI_SHA256_HEX,
+    embed_packs, has_embedded_trailer, inspect_trailer, verify_trailer, KernelPack,
+    PackCompression, SpirvPack, ZebinPack, DEFAULT_DEVICE_ARCH, DEFAULT_PACK_FILENAME,
+    EXPECTED_KERNEL_ABI_SHA256, EXPECTED_KERNEL_ABI_SHA256_HEX, SPIRV_DEVICE_ARCH,
 };
 
 enum Command {
@@ -182,6 +182,54 @@ fn run_pack(
     compression: PackCompression,
 ) -> ExitCode {
     let t0 = Instant::now();
+    if arch == SPIRV_DEVICE_ARCH {
+        let pack = match SpirvPack::from_kernels_dir(kernels_dir) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!(
+                    "error: failed to extract SPIR-V bundles from `{}`: {err}",
+                    kernels_dir.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let written_bytes = match pack.write_to_file_with_compression(out_path, compression) {
+            Ok(n) => n,
+            Err(err) => {
+                eprintln!("error: failed to write `{}`: {err}", out_path.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        let verified = match SpirvPack::from_file(out_path) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!(
+                    "error: SPIR-V pack verification failed for `{}`: {err}",
+                    out_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let sha_hex = xedeek_core::hex_encode(verified.payload_sha256());
+        let abi_hex = xedeek_core::hex_encode(&verified.abi_sha256()[..8]);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "packed {} units ({} blobs: {} esimd + {} sycl, arch={}, kind=spirv-il, codec={}, raw={} B) -> {} ({} bytes / {:.2} MiB, abi={abi_hex}, sha256={sha_hex}) in {:.1} ms",
+            verified.unit_count(),
+            verified.total_blob_count(),
+            verified.esimd_blob_count(),
+            verified.sycl_blob_count(),
+            verified.device_arch(),
+            verified.compression().as_str(),
+            verified.uncompressed_len(),
+            out_path.display(),
+            written_bytes,
+            written_bytes as f64 / (1024.0 * 1024.0),
+            elapsed_ms
+        );
+        return ExitCode::SUCCESS;
+    }
+
     let pack = match ZebinPack::from_kernels_dir(kernels_dir, arch) {
         Ok(p) => p,
         Err(err) => {
@@ -362,16 +410,31 @@ fn run_verify(path: &std::path::Path) -> ExitCode {
         };
     }
 
-    match ZebinPack::from_file(path) {
-        Ok(pack) => {
+    match KernelPack::from_file(path) {
+        Ok(KernelPack::Aot(pack)) => {
             println!(
-                "OK: XZBP v{} `{}` verified (arch={}, units={}, blobs={}, kernels={}, codec={}, abi={})",
+                "OK: XZBP v{} `{}` verified (arch={}, kind=aot-zebin, units={}, blobs={}, kernels={}, codec={}, abi={})",
                 pack.version(),
                 path.display(),
                 pack.device_arch(),
                 pack.unit_count(),
                 pack.total_blob_count(),
                 pack.total_kernel_count(),
+                pack.compression().as_str(),
+                xedeek_core::hex_encode(&pack.abi_sha256()[..8])
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(KernelPack::Spirv(pack)) => {
+            println!(
+                "OK: XZBP v{} `{}` verified (arch={}, kind=spirv-il, units={}, blobs={} [{} esimd, {} sycl], codec={}, abi={})",
+                pack.version(),
+                path.display(),
+                pack.device_arch(),
+                pack.unit_count(),
+                pack.total_blob_count(),
+                pack.esimd_blob_count(),
+                pack.sycl_blob_count(),
                 pack.compression().as_str(),
                 xedeek_core::hex_encode(&pack.abi_sha256()[..8])
             );

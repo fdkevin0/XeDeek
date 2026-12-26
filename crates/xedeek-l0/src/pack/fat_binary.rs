@@ -32,8 +32,9 @@ use sha2::{Digest, Sha256};
 use crate::error::{L0Error, L0Result};
 use crate::pack::unit::{EXPECTED_KERNEL_ABI_SHA256, EXPECTED_KERNEL_ABI_SHA256_HEX};
 use crate::pack::zebin_pack::{
-    encode_device_arch, parse_device_arch, read_le_u32, PackPayloadKind, ZebinPack,
-    DEFAULT_DEVICE_ARCH, MAX_UNCOMPRESSED_PAYLOAD_LEN, ZEBIN_PACK_HEADER_LEN,
+    encode_device_arch, parse_device_arch, read_le_u32, KernelPack, PackPayloadKind, SpirvPack,
+    ZebinPack, DEFAULT_DEVICE_ARCH, MAX_UNCOMPRESSED_PAYLOAD_LEN, SPIRV_DEVICE_ARCH,
+    ZEBIN_PACK_HEADER_LEN,
 };
 
 /// Magic bytes identifying an `XZFB` post-link fat-binary trailer footer at EOF.
@@ -118,7 +119,7 @@ pub fn inspect_trailer(path: &Path) -> L0Result<Option<FatBinaryTrailer>> {
 }
 
 /// Strictly verify an `XZFB` trailer: footer, `EXPECTED_KERNEL_ABI_SHA256`, TOC, every slice's
-/// SHA-256, and every `AotZebin` slice's `XZBP` v2 payload integrity and decompression.
+/// SHA-256, and every `AotZebin` / `SpirvIl` slice's `XZBP` v2 payload integrity and decompression.
 pub fn verify_trailer(path: &Path) -> L0Result<FatBinaryTrailer> {
     let Some(trailer) = read_trailer(path, true)? else {
         return Err(L0Error::Zebin(format!(
@@ -129,30 +130,79 @@ pub fn verify_trailer(path: &Path) -> L0Result<FatBinaryTrailer> {
     let (file, _) = open_regular_file(path)?;
     for entry in &trailer.entries {
         let slice_bytes = read_verified_slice_bytes(&file, entry)?;
-        match entry.slice_kind {
-            PackPayloadKind::AotZebin => {
-                let pack = ZebinPack::from_bytes(&slice_bytes)?;
-                verify_slice_matches_entry(
-                    entry,
-                    pack.device_arch(),
-                    pack.payload_kind(),
-                    pack.abi_sha256(),
-                    &trailer.abi_sha256,
-                )?;
-            }
-            PackPayloadKind::SpirvIl => {
-                let hdr = ZebinPack::inspect_header(&slice_bytes)?;
-                verify_slice_matches_entry(
-                    entry,
-                    &hdr.device_arch,
-                    hdr.payload_kind,
-                    &hdr.abi_sha256,
-                    &trailer.abi_sha256,
-                )?;
-            }
-        }
+        let pack = KernelPack::from_bytes(&slice_bytes)?;
+        verify_slice_matches_entry(
+            entry,
+            pack.device_arch(),
+            pack.payload_kind(),
+            pack.abi_sha256(),
+            &trailer.abi_sha256,
+        )?;
     }
     Ok(trailer)
+}
+
+/// Read and strictly verify the best matching embedded [`KernelPack`] (`AotZebin` preferred for
+/// `expected_arch`, falling back to `SpirvIl` when no matching AOT slice is present) via `pread`.
+///
+/// Returns `Ok(None)` when `path` is not a regular file or has no `XZFB` footer magic.
+/// Returns `Err` fail-closed when the `XZFB` footer magic matches but the trailer is corrupt,
+/// ABI-mismatched, hash-tampered, or contains neither a matching AOT slice nor a `SpirvIl` fallback.
+pub fn read_embedded_kernel_pack(
+    path: &Path,
+    expected_arch: Option<&str>,
+) -> L0Result<Option<KernelPack>> {
+    let Some(trailer) = read_trailer(path, true)? else {
+        return Ok(None);
+    };
+    let aot_match = expected_arch.and_then(|arch| {
+        trailer
+            .entries
+            .iter()
+            .find(|e| e.slice_kind == PackPayloadKind::AotZebin && e.device_arch == arch)
+    });
+    let entry = aot_match
+        .or_else(|| {
+            trailer
+                .entries
+                .iter()
+                .find(|e| {
+                    e.slice_kind == PackPayloadKind::SpirvIl && e.device_arch == SPIRV_DEVICE_ARCH
+                })
+                .or_else(|| {
+                    trailer
+                        .entries
+                        .iter()
+                        .find(|e| e.slice_kind == PackPayloadKind::SpirvIl)
+                })
+        })
+        .ok_or_else(|| {
+            let available: Vec<String> = trailer
+                .entries
+                .iter()
+                .map(|e| format!("{}:{}", e.device_arch, e.slice_kind.as_str()))
+                .collect();
+            L0Error::Zebin(format!(
+                "embedded XZFB trailer has no matching AOT slice for arch `{}` and no SPIR-V fallback (available: [{}])",
+                expected_arch.unwrap_or("<unknown>"),
+                available.join(", ")
+            ))
+        })?;
+
+    let (file, _) = open_regular_file(path)?;
+    let slice_bytes = read_verified_slice_bytes(&file, entry)?;
+    let pack = match entry.slice_kind {
+        PackPayloadKind::AotZebin => KernelPack::Aot(ZebinPack::from_bytes(&slice_bytes)?),
+        PackPayloadKind::SpirvIl => KernelPack::Spirv(SpirvPack::from_bytes(&slice_bytes)?),
+    };
+    verify_slice_matches_entry(
+        entry,
+        pack.device_arch(),
+        pack.payload_kind(),
+        pack.abi_sha256(),
+        &trailer.abi_sha256,
+    )?;
+    Ok(Some(pack))
 }
 
 /// Read and strictly verify the embedded `AotZebin` [`ZebinPack`] matching `expected_arch` from
@@ -307,7 +357,7 @@ fn load_and_validate_slices(pack_paths: &[PathBuf]) -> L0Result<Vec<ValidatedSli
     let mut by_key: BTreeMap<(PackPayloadKind, String), (Vec<u8>, [u8; 32])> = BTreeMap::new();
     for path in pack_paths {
         let raw = fs::read(path)?;
-        let pack = ZebinPack::from_bytes(&raw)?;
+        let pack = KernelPack::from_bytes(&raw)?;
         let key = (pack.payload_kind(), pack.device_arch().to_owned());
         if by_key.contains_key(&key) {
             return Err(L0Error::InvalidArgument(format!(

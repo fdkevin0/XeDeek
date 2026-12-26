@@ -10,11 +10,12 @@ use crate::error::{ze_check, L0Error, L0Result};
 use crate::ffi::{
     ze_command_queue_group_properties_t, ze_context_desc_t, ze_context_handle_t,
     ze_device_handle_t, ze_device_memory_properties_t, ze_device_properties_t, ze_device_uuid_t,
-    ze_driver_handle_t, ze_result_t, ZeLib, ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE,
-    ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY, ZE_DEVICE_TYPE_GPU, ZE_INIT_FLAG_GPU_ONLY,
-    ZE_MAX_DEVICE_NAME, ZE_MAX_DEVICE_UUID_SIZE, ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES,
-    ZE_STRUCTURE_TYPE_CONTEXT_DESC, ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES,
-    ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2,
+    ze_driver_handle_t, ze_driver_properties_t, ze_result_t, ZeLib,
+    ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE, ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY,
+    ZE_DEVICE_TYPE_GPU, ZE_INIT_FLAG_GPU_ONLY, ZE_MAX_DEVICE_NAME, ZE_MAX_DEVICE_UUID_SIZE,
+    ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES, ZE_STRUCTURE_TYPE_CONTEXT_DESC,
+    ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES, ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2,
+    ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES,
 };
 
 /// Human-readable GPU device properties queried from Level Zero.
@@ -26,6 +27,8 @@ pub struct DeviceInfo {
     pub vendor_id: u32,
     /// PCI device ID (e.g. `0x56a0` for Arc A770).
     pub device_id: u32,
+    /// Level Zero driver version reported by `zeDriverGetProperties` (used for JIT cache keying).
+    pub driver_version: u32,
     /// Total device-local VRAM across memory banks in bytes (`zeDeviceGetMemoryProperties`).
     pub total_vram_bytes: u64,
     /// Maximum single allocation size in bytes.
@@ -219,6 +222,7 @@ impl L0Context {
         })?;
         let mut gpu_devices = Vec::new();
         for driver in drivers {
+            let driver_version = query_driver_version(&lib, driver)?;
             let devs = ze_query_vec("zeDeviceGet", ptr::null_mut(), |c, p| {
                 // SAFETY: `driver` is valid; querying count (null `p`) or filling `p` with capacity `*c`.
                 unsafe { (lib.ze_device_get)(driver, c, p) }
@@ -228,7 +232,11 @@ impl L0Context {
                 if props.device_type == ZE_DEVICE_TYPE_GPU {
                     let vram =
                         query_total_vram_bytes(&lib, dev).unwrap_or(props.max_mem_alloc_size);
-                    gpu_devices.push((driver, dev, parse_device_info(&props, vram)));
+                    gpu_devices.push((
+                        driver,
+                        dev,
+                        parse_device_info(&props, vram, driver_version),
+                    ));
                 }
             }
         }
@@ -299,6 +307,21 @@ impl L0Context {
     }
 }
 
+fn query_driver_version(lib: &ZeLib, driver: ze_driver_handle_t) -> L0Result<u32> {
+    let mut props = ze_driver_properties_t {
+        stype: ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES,
+        p_next: ptr::null_mut(),
+        uuid: ze_device_uuid_t {
+            id: [0; ZE_MAX_DEVICE_UUID_SIZE],
+        },
+        driver_version: 0,
+    };
+    // SAFETY: `driver` is a valid driver handle and `props` is initialized with `stype`.
+    let rc = unsafe { (lib.ze_driver_get_properties)(driver, &raw mut props) };
+    ze_check("zeDriverGetProperties", rc)?;
+    Ok(props.driver_version)
+}
+
 fn query_device_properties(
     lib: &ZeLib,
     device: ze_device_handle_t,
@@ -353,7 +376,11 @@ fn query_total_vram_bytes(lib: &ZeLib, device: ze_device_handle_t) -> L0Result<u
         .fold(0u64, |acc, m| acc.saturating_add(m.total_size)))
 }
 
-fn parse_device_info(props: &ze_device_properties_t, total_vram_bytes: u64) -> DeviceInfo {
+fn parse_device_info(
+    props: &ze_device_properties_t,
+    total_vram_bytes: u64,
+    driver_version: u32,
+) -> DeviceInfo {
     let raw_bytes: [u8; ZE_MAX_DEVICE_NAME] = props.name.map(|c| c as u8);
     let name = CStr::from_bytes_until_nul(&raw_bytes).map_or_else(
         |_| String::from_utf8_lossy(&raw_bytes).into_owned(),
@@ -367,6 +394,7 @@ fn parse_device_info(props: &ze_device_properties_t, total_vram_bytes: u64) -> D
         name,
         vendor_id: props.vendor_id,
         device_id: props.device_id,
+        driver_version,
         total_vram_bytes: if total_vram_bytes > 0 {
             total_vram_bytes
         } else {
@@ -467,6 +495,7 @@ mod tests {
             name: String::new(),
             vendor_id: 0x8086,
             device_id: 0x56A0,
+            driver_version: 0x0103_9f1e,
             total_vram_bytes: 16 * 1024 * 1024 * 1024,
             max_mem_alloc_size: 16 * 1024 * 1024 * 1024,
             total_eus: 512,

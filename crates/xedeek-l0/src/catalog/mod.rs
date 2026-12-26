@@ -2,28 +2,33 @@
 
 pub mod hot_kernels;
 pub mod mock;
+pub mod spirv_cache;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use self::mock::loop_ops_mock_kernels;
+use self::spirv_cache::{
+    derived_cache_arch, derived_cache_path_in_dir, load_derived_cache, persist_derived_cache,
+    resolve_derived_cache_path,
+};
 use crate::cmdlist::{ImmediateList, L0Runtime};
 use crate::context::L0Context;
 use crate::discovery::KernelSource;
 use crate::error::{L0Error, L0Result};
 use crate::event::Event;
-use crate::fat_binary::read_embedded_pack;
+use crate::fat_binary::read_embedded_kernel_pack;
 use crate::hot_kernels::{
     build_hot_kernel_table, synthesize_hot_mock_units, HotKernel, HOT_KERNEL_COUNT,
 };
 use crate::memory::{ArenaAlloc, DeviceArena};
 use crate::module::{GroupCount, GroupSize, Kernel, LaunchArgs, Module};
-use crate::unit::KernelUnit;
-use crate::zebin::ZebinBundle;
-use crate::zebin_pack::{resolve_pack_path_for_arch, ZebinPack};
+use crate::unit::{KernelUnit, SPIRV_PACK_FILENAME};
+use crate::zebin::{SpirvBundle, ZebinBundle};
+use crate::zebin_pack::{resolve_pack_path_for_arch, KernelPack, SpirvPack, ZebinPack};
 
 const HOT_UNSET: u32 = u32::MAX;
 
@@ -196,13 +201,50 @@ impl ComputeSink for ImmediateList {
     }
 }
 
+/// Provenance describing how [`KernelCatalog`] resolved and loaded its GPU kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KernelLoadOrigin {
+    /// Loaded from an explicit `XEDEEK_KERNELS_DIR` override.
+    EnvOverride,
+    /// Loaded from an embedded `XZFB` AOT `.zebin` slice matching the detected GPU.
+    EmbeddedAot,
+    /// Loaded from a SPIR-V IL slice or pack via Level Zero JIT compilation.
+    EmbeddedSpirvJit,
+    /// Loaded from the derived native `.zebin_pack` disk cache populated from SPIR-V IL.
+    EmbeddedSpirvCache,
+    /// Loaded from the local `./kernels/` development fallback path.
+    DevFallback,
+}
+
+impl KernelLoadOrigin {
+    /// Stable kebab-case label for diagnostics (`xedeek doctor`, startup logs).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EnvOverride => "env-override",
+            Self::EmbeddedAot => "embedded-aot",
+            Self::EmbeddedSpirvJit => "embedded-spirv-jit",
+            Self::EmbeddedSpirvCache => "embedded-spirv-cache",
+            Self::DevFallback => "dev-fallback",
+        }
+    }
+}
+
 pub(crate) struct UnitEntry {
     pub(crate) _modules: Vec<Module>,
     pub(crate) kernels: Vec<Kernel>,
 }
 
+struct SpirvFallbackState {
+    pack: SpirvPack,
+    cache_path: Option<PathBuf>,
+    cache_arch: String,
+    cached_units: Mutex<BTreeMap<KernelUnit, ZebinBundle>>,
+}
+
 enum LazyCatalogSource {
     Pack(ZebinPack),
+    SpirvFallback(SpirvFallbackState),
     ObjectDir(PathBuf),
 }
 
@@ -218,12 +260,16 @@ fn supports_indirect_slots<'a>(family: &str, names: impl IntoIterator<Item = &'a
 /// Native `.zebin` catalog over compiled ESIMD/SYCL kernel units.
 ///
 /// Supports eager full-catalog loading ([`Self::load_from_dir`] / [`Self::load_from_pack`]),
-/// selective per-family loading ([`Self::load_units_from_dir`]) with lazy on-demand init, and
-/// offline CPU-only construction ([`Self::mock_all`], [`Self::from_mock_units`],
+/// selective per-family loading ([`Self::load_units_from_dir`]) with lazy on-demand init,
+/// automatic `spir64` SPIR-V JIT fallback with derived native disk caching, and offline
+/// CPU-only construction ([`Self::mock_all`], [`Self::from_mock_units`],
 /// [`Self::from_zebin_pack_offline`]) for testing without `libze_loader.so.1`.
 pub struct KernelCatalog {
     ctx: Option<L0Context>,
     source: Option<LazyCatalogSource>,
+    base_origin: Option<KernelLoadOrigin>,
+    spirv_jit_units: AtomicUsize,
+    spirv_cache_hit_units: AtomicUsize,
     pub(crate) units: [OnceLock<UnitEntry>; KernelUnit::ALL.len()],
     unit_locks: [Mutex<()>; KernelUnit::ALL.len()],
     hot_kernels: Box<[AtomicU32]>,
@@ -234,6 +280,7 @@ impl fmt::Debug for KernelCatalog {
         let loaded_units = self.units.iter().filter(|u| u.get().is_some()).count();
         f.debug_struct("KernelCatalog")
             .field("offline", &self.is_offline())
+            .field("origin", &self.load_origin())
             .field("loaded_units", &loaded_units)
             .field("total_kernels", &self.total_kernel_count())
             .finish_non_exhaustive()
@@ -266,7 +313,7 @@ impl KernelCatalog {
                 None => *slot = Some(kernels),
             }
         }
-        let catalog = Self::empty(None, None);
+        let catalog = Self::empty(None, None, None);
         for (uid, kernels) in grouped.into_iter().enumerate() {
             if let Some(kernels) = kernels {
                 let _ = catalog.units[uid].set(UnitEntry {
@@ -285,7 +332,7 @@ impl KernelCatalog {
     /// Every resulting [`Kernel`] carries its parsed `.ze_info` execution environment and
     /// [`crate::ZeArgSchema`] list so [`crate::RecordingComputeSink`] enforces full ABI parity.
     pub fn from_zebin_pack_offline(pack: &ZebinPack) -> L0Result<Self> {
-        let catalog = Self::empty(None, None);
+        let catalog = Self::empty(None, None, None);
         for (unit, bundle) in pack.iter_bundles() {
             let entry = Self::build_unit_entry_offline(bundle)?;
             let _ = catalog.units[unit.id() as usize].set(entry);
@@ -296,7 +343,7 @@ impl KernelCatalog {
 
     /// Construct an offline schema-enforced catalog containing a single [`ZebinBundle`] for `unit`.
     pub fn from_zebin_bundle_offline(unit: KernelUnit, bundle: &ZebinBundle) -> L0Result<Self> {
-        let catalog = Self::empty(None, None);
+        let catalog = Self::empty(None, None, None);
         let entry = Self::build_unit_entry_offline(bundle)?;
         let _ = catalog.units[unit.id() as usize].set(entry);
         catalog.populate_hot_kernels(None);
@@ -309,15 +356,58 @@ impl KernelCatalog {
         self.ctx.is_none()
     }
 
-    /// Load all units directly from a standalone `.zebin_pack` (`XZBP` v2) file or an ELF binary
-    /// carrying an embedded `XZFB` trailer.
+    /// Provenance describing how this catalog resolved and loaded its GPU kernels.
+    ///
+    /// Returns `None` for offline mock/synthetic catalogs. When backed by a SPIR-V IL pack,
+    /// reports [`KernelLoadOrigin::EmbeddedSpirvJit`] if any unit required Level Zero JIT
+    /// compilation, or [`KernelLoadOrigin::EmbeddedSpirvCache`] when every loaded unit hit the
+    /// derived native disk cache.
+    #[inline]
+    pub fn load_origin(&self) -> Option<KernelLoadOrigin> {
+        let is_spirv = matches!(self.source, Some(LazyCatalogSource::SpirvFallback(_)))
+            || matches!(
+                self.base_origin,
+                Some(KernelLoadOrigin::EmbeddedSpirvJit | KernelLoadOrigin::EmbeddedSpirvCache)
+            );
+        if is_spirv {
+            if self.spirv_jit_units.load(Ordering::Acquire) > 0 {
+                return Some(KernelLoadOrigin::EmbeddedSpirvJit);
+            }
+            if self.spirv_cache_hit_units.load(Ordering::Acquire) > 0 {
+                return Some(KernelLoadOrigin::EmbeddedSpirvCache);
+            }
+        }
+        self.base_origin
+    }
+
+    /// Number of compilation units JIT-compiled via `ZE_MODULE_FORMAT_IL_SPIRV` in this catalog.
+    #[inline]
+    pub fn spirv_jit_unit_count(&self) -> usize {
+        self.spirv_jit_units.load(Ordering::Acquire)
+    }
+
+    /// Number of compilation units loaded from the derived native `.zebin_pack` disk cache.
+    #[inline]
+    pub fn spirv_cache_hit_unit_count(&self) -> usize {
+        self.spirv_cache_hit_units.load(Ordering::Acquire)
+    }
+
+    /// Load all units directly from a standalone `.zebin_pack` (`XZBP` v2, AOT or `spir64` SPIR-V)
+    /// file or an ELF binary carrying an embedded `XZFB` trailer.
     pub fn load_from_pack<C: AsL0Context + ?Sized>(
         runtime: &C,
         pack_path: impl AsRef<Path>,
     ) -> L0Result<Self> {
         let ctx = runtime.as_l0_context();
         let expected_arch = ctx.device_info().expected_device_arch();
-        Self::load_pack(ctx, pack_path.as_ref(), expected_arch, &KernelUnit::ALL)
+        Self::load_pack(
+            ctx,
+            pack_path.as_ref(),
+            expected_arch,
+            &KernelUnit::ALL,
+            KernelLoadOrigin::DevFallback,
+            None,
+        )
     }
 
     /// Load `initial_units` eagerly from a resolved 3-tier [`KernelSource`].
@@ -330,17 +420,35 @@ impl KernelCatalog {
         let expected_arch = ctx.device_info().expected_device_arch();
         match source {
             KernelSource::EmbeddedSelf(exe) => {
-                let pack = read_embedded_pack(exe, expected_arch)?.ok_or_else(|| {
+                let pack = read_embedded_kernel_pack(exe, expected_arch)?.ok_or_else(|| {
                     L0Error::Zebin(format!(
                         "`{}` does not contain an XZFB trailer",
                         exe.display()
                     ))
                 })?;
-                Self::from_parsed_pack(ctx, pack, expected_arch, initial_units)
+                Self::from_kernel_pack(
+                    ctx,
+                    pack,
+                    expected_arch,
+                    initial_units,
+                    KernelLoadOrigin::EmbeddedAot,
+                    None,
+                )
             }
-            KernelSource::EnvOverride(path) | KernelSource::DevFallback(path) => {
-                Self::load_units_from_dir(runtime, path, initial_units)
-            }
+            KernelSource::EnvOverride(path) => Self::load_units_from_dir_inner(
+                ctx,
+                path,
+                initial_units,
+                KernelLoadOrigin::EnvOverride,
+                None,
+            ),
+            KernelSource::DevFallback(path) => Self::load_units_from_dir_inner(
+                ctx,
+                path,
+                initial_units,
+                KernelLoadOrigin::DevFallback,
+                None,
+            ),
         }
     }
 
@@ -357,23 +465,86 @@ impl KernelCatalog {
     /// Load `initial_units` eagerly from `dir`, leaving other units for lazy on-demand init.
     ///
     /// Transparently handles ELF binaries carrying an embedded `XZFB` trailer (such as
-    /// `/proc/self/exe`), standalone `.zebin_pack` files, directories containing `.zebin_pack`,
-    /// and directories of compiled `.o` units.
+    /// `/proc/self/exe`), standalone AOT or `spir64` `.zebin_pack` files, directories containing
+    /// `.zebin_pack`, and directories of compiled `.o` units.
     pub fn load_units_from_dir<C: AsL0Context + ?Sized>(
         runtime: &C,
         dir: impl AsRef<Path>,
         initial_units: &[KernelUnit],
     ) -> L0Result<Self> {
-        let dir = dir.as_ref();
-        let ctx = runtime.as_l0_context();
+        Self::load_units_from_dir_inner(
+            runtime.as_l0_context(),
+            dir.as_ref(),
+            initial_units,
+            KernelLoadOrigin::DevFallback,
+            None,
+        )
+    }
+
+    /// Like [`Self::load_units_from_dir`], but overrides the derived SPIR-V disk cache directory
+    /// instead of reading `$XDG_CACHE_HOME` / `$HOME` (useful for isolated tests and tooling).
+    pub fn load_units_from_dir_with_cache_dir<C: AsL0Context + ?Sized>(
+        runtime: &C,
+        dir: impl AsRef<Path>,
+        initial_units: &[KernelUnit],
+        cache_dir: &Path,
+    ) -> L0Result<Self> {
+        Self::load_units_from_dir_inner(
+            runtime.as_l0_context(),
+            dir.as_ref(),
+            initial_units,
+            KernelLoadOrigin::DevFallback,
+            Some(cache_dir),
+        )
+    }
+
+    fn load_units_from_dir_inner(
+        ctx: &L0Context,
+        dir: &Path,
+        initial_units: &[KernelUnit],
+        default_origin: KernelLoadOrigin,
+        cache_dir_override: Option<&Path>,
+    ) -> L0Result<Self> {
         let expected_arch = ctx.device_info().expected_device_arch();
-        if let Some(pack) = read_embedded_pack(dir, expected_arch)? {
-            return Self::from_parsed_pack(ctx, pack, expected_arch, initial_units);
+        if let Some(pack) = read_embedded_kernel_pack(dir, expected_arch)? {
+            let aot_origin = if default_origin == KernelLoadOrigin::EnvOverride {
+                KernelLoadOrigin::EnvOverride
+            } else {
+                KernelLoadOrigin::EmbeddedAot
+            };
+            return Self::from_kernel_pack(
+                ctx,
+                pack,
+                expected_arch,
+                initial_units,
+                aot_origin,
+                cache_dir_override,
+            );
+        }
+        if expected_arch.is_none() && dir.is_dir() {
+            let spirv_candidate = dir.join(SPIRV_PACK_FILENAME);
+            if spirv_candidate.is_file() {
+                return Self::load_pack(
+                    ctx,
+                    &spirv_candidate,
+                    expected_arch,
+                    initial_units,
+                    default_origin,
+                    cache_dir_override,
+                );
+            }
         }
         if let Some(pack_path) = resolve_pack_path_for_arch(dir, expected_arch) {
-            return Self::load_pack(ctx, &pack_path, expected_arch, initial_units);
+            return Self::load_pack(
+                ctx,
+                &pack_path,
+                expected_arch,
+                initial_units,
+                default_origin,
+                cache_dir_override,
+            );
         }
-        Self::from_object_files_dir(ctx, dir, initial_units)
+        Self::from_object_files_dir(ctx, dir, initial_units, default_origin)
     }
 
     fn load_pack(
@@ -381,12 +552,46 @@ impl KernelCatalog {
         pack_path: &Path,
         expected_arch: Option<&str>,
         initial_units: &[KernelUnit],
+        default_origin: KernelLoadOrigin,
+        cache_dir_override: Option<&Path>,
     ) -> L0Result<Self> {
-        let pack = match read_embedded_pack(pack_path, expected_arch)? {
-            Some(embedded) => embedded,
-            None => ZebinPack::from_file(pack_path)?,
+        let (pack, aot_origin) = match read_embedded_kernel_pack(pack_path, expected_arch)? {
+            Some(embedded) => (
+                embedded,
+                if default_origin == KernelLoadOrigin::EnvOverride {
+                    KernelLoadOrigin::EnvOverride
+                } else {
+                    KernelLoadOrigin::EmbeddedAot
+                },
+            ),
+            None => (KernelPack::from_file(pack_path)?, default_origin),
         };
-        Self::from_parsed_pack(ctx, pack, expected_arch, initial_units)
+        Self::from_kernel_pack(
+            ctx,
+            pack,
+            expected_arch,
+            initial_units,
+            aot_origin,
+            cache_dir_override,
+        )
+    }
+
+    fn from_kernel_pack(
+        ctx: &L0Context,
+        pack: KernelPack,
+        expected_arch: Option<&str>,
+        initial_units: &[KernelUnit],
+        aot_origin: KernelLoadOrigin,
+        cache_dir_override: Option<&Path>,
+    ) -> L0Result<Self> {
+        match pack {
+            KernelPack::Aot(aot) => {
+                Self::from_parsed_pack(ctx, aot, expected_arch, initial_units, aot_origin)
+            }
+            KernelPack::Spirv(spirv) => {
+                Self::from_spirv_pack(ctx, spirv, initial_units, cache_dir_override)
+            }
+        }
     }
 
     fn from_parsed_pack(
@@ -394,6 +599,7 @@ impl KernelCatalog {
         pack: ZebinPack,
         expected_arch: Option<&str>,
         initial_units: &[KernelUnit],
+        origin: KernelLoadOrigin,
     ) -> L0Result<Self> {
         if let Some(expected) = expected_arch {
             if pack.device_arch() != expected {
@@ -404,7 +610,7 @@ impl KernelCatalog {
             }
         }
         let eager_all = initial_units.len() == KernelUnit::ALL.len();
-        let mut catalog = Self::empty(Some(ctx.clone()), None);
+        let mut catalog = Self::empty(Some(ctx.clone()), None, Some(origin));
         if eager_all {
             for (unit, bundle) in pack.iter_bundles() {
                 catalog.install_unit_from_bundle(unit, bundle)?;
@@ -421,7 +627,90 @@ impl KernelCatalog {
         Ok(catalog)
     }
 
-    fn empty(ctx: Option<L0Context>, source: Option<LazyCatalogSource>) -> Self {
+    fn from_spirv_pack(
+        ctx: &L0Context,
+        pack: SpirvPack,
+        initial_units: &[KernelUnit],
+        cache_dir_override: Option<&Path>,
+    ) -> L0Result<Self> {
+        let info = ctx.device_info();
+        let cache_arch = derived_cache_arch(info);
+        let cache_path = match cache_dir_override {
+            Some(dir) => Some(derived_cache_path_in_dir(dir, info)),
+            None => resolve_derived_cache_path(info),
+        };
+        let mut cached_units = cache_path
+            .as_deref()
+            .map_or_else(BTreeMap::new, |p| load_derived_cache(p, &cache_arch));
+
+        let eager_all = initial_units.len() == KernelUnit::ALL.len();
+        let mut catalog = Self::empty(
+            Some(ctx.clone()),
+            None,
+            Some(KernelLoadOrigin::EmbeddedSpirvCache),
+        );
+        let mut dirty = false;
+        let units_to_load: Vec<KernelUnit> = if eager_all {
+            pack.iter_bundles().map(|(u, _)| u).collect()
+        } else {
+            initial_units.to_vec()
+        };
+        for unit in units_to_load {
+            let Some(spirv_bundle) = pack.bundle_for(unit) else {
+                continue;
+            };
+            let uid = unit.id() as usize;
+            if catalog.units[uid].get().is_some() {
+                continue;
+            }
+            let (entry, was_jit) =
+                Self::load_or_jit_spirv_unit(ctx, unit, spirv_bundle, &mut cached_units)?;
+            let _ = catalog.units[uid].set(entry);
+            if was_jit {
+                catalog.spirv_jit_units.fetch_add(1, Ordering::AcqRel);
+                dirty = true;
+            } else {
+                catalog.spirv_cache_hit_units.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        if dirty {
+            if let Some(ref path) = cache_path {
+                persist_derived_cache(path, &cache_arch, &cached_units);
+            }
+        }
+        if !eager_all {
+            catalog.source = Some(LazyCatalogSource::SpirvFallback(SpirvFallbackState {
+                pack,
+                cache_path,
+                cache_arch,
+                cached_units: Mutex::new(cached_units),
+            }));
+        }
+        catalog.populate_hot_kernels(None);
+        Ok(catalog)
+    }
+
+    fn load_or_jit_spirv_unit(
+        ctx: &L0Context,
+        unit: KernelUnit,
+        spirv_bundle: &SpirvBundle,
+        cached_units: &mut BTreeMap<KernelUnit, ZebinBundle>,
+    ) -> L0Result<(UnitEntry, bool)> {
+        if let Some(cached_bundle) = cached_units.get(&unit) {
+            if let Ok(entry) = Self::build_unit_entry_from_cached_bundle(ctx, cached_bundle) {
+                return Ok((entry, false));
+            }
+        }
+        let (entry, native_bundle) = Self::build_unit_entry_from_spirv(ctx, spirv_bundle)?;
+        cached_units.insert(unit, native_bundle);
+        Ok((entry, true))
+    }
+
+    fn empty(
+        ctx: Option<L0Context>,
+        source: Option<LazyCatalogSource>,
+        base_origin: Option<KernelLoadOrigin>,
+    ) -> Self {
         let hot_kernels = (0..HOT_KERNEL_COUNT)
             .map(|_| AtomicU32::new(HOT_UNSET))
             .collect::<Vec<_>>()
@@ -429,6 +718,9 @@ impl KernelCatalog {
         Self {
             ctx,
             source,
+            base_origin,
+            spirv_jit_units: AtomicUsize::new(0),
+            spirv_cache_hit_units: AtomicUsize::new(0),
             units: std::array::from_fn(|_| OnceLock::new()),
             unit_locks: std::array::from_fn(|_| Mutex::new(())),
             hot_kernels,
@@ -439,10 +731,11 @@ impl KernelCatalog {
         ctx: &L0Context,
         dir: &Path,
         initial_units: &[KernelUnit],
+        origin: KernelLoadOrigin,
     ) -> L0Result<Self> {
         let source = (initial_units != KernelUnit::ALL)
             .then(|| LazyCatalogSource::ObjectDir(dir.to_path_buf()));
-        let catalog = Self::empty(Some(ctx.clone()), source);
+        let catalog = Self::empty(Some(ctx.clone()), source, Some(origin));
         for &unit in initial_units {
             let path = dir.join(unit.file_name());
             if KernelUnit::REQUIRED.contains(&unit) || path.try_exists()? {
@@ -454,14 +747,12 @@ impl KernelCatalog {
         Ok(catalog)
     }
 
-    fn build_unit_entry(ctx: &L0Context, bundle: &ZebinBundle) -> L0Result<UnitEntry> {
-        let mut modules = Vec::with_capacity(bundle.blobs.len());
+    fn build_unit_entry_from_modules(modules: Vec<Module>) -> L0Result<UnitEntry> {
         let mut kernels: Vec<Kernel> = Vec::new();
         let mut by_name: HashMap<String, usize> = HashMap::new();
 
-        for blob in &bundle.blobs {
-            let module = Module::from_zebin_blob(ctx, blob)?;
-            for kinfo in &blob.ze_info.kernels {
+        for module in &modules {
+            for kinfo in &module.ze_info().kernels {
                 let is_esimd = kinfo.execution_env.simd_size == 1;
                 match by_name.get(&kinfo.name).copied() {
                     None => {
@@ -476,13 +767,51 @@ impl KernelCatalog {
                     Some(_) => {}
                 }
             }
-            modules.push(module);
         }
 
         Ok(UnitEntry {
             _modules: modules,
             kernels,
         })
+    }
+
+    fn build_unit_entry(ctx: &L0Context, bundle: &ZebinBundle) -> L0Result<UnitEntry> {
+        let mut modules = Vec::with_capacity(bundle.blobs.len());
+        for blob in &bundle.blobs {
+            modules.push(Module::from_zebin_blob(ctx, blob)?);
+        }
+        Self::build_unit_entry_from_modules(modules)
+    }
+
+    fn build_unit_entry_from_cached_bundle(
+        ctx: &L0Context,
+        bundle: &ZebinBundle,
+    ) -> L0Result<UnitEntry> {
+        let mut modules = Vec::with_capacity(bundle.blobs.len());
+        for blob in &bundle.blobs {
+            modules.push(Module::from_native_zebin(ctx, &blob.bytes)?);
+        }
+        Self::build_unit_entry_from_modules(modules)
+    }
+
+    fn build_unit_entry_from_spirv(
+        ctx: &L0Context,
+        bundle: &SpirvBundle,
+    ) -> L0Result<(UnitEntry, ZebinBundle)> {
+        let mut modules = Vec::with_capacity(bundle.blobs.len());
+        let mut native_blobs = Vec::with_capacity(bundle.blobs.len());
+        for blob in &bundle.blobs {
+            let (module, native_blob) = Module::from_spirv(ctx, &blob.bytes, blob.is_esimd)?;
+            modules.push(module);
+            native_blobs.push(native_blob);
+        }
+        let entry = Self::build_unit_entry_from_modules(modules)?;
+        Ok((
+            entry,
+            ZebinBundle {
+                blobs: native_blobs,
+            },
+        ))
     }
 
     fn build_unit_entry_offline(bundle: &ZebinBundle) -> L0Result<UnitEntry> {
@@ -613,6 +942,39 @@ impl KernelCatalog {
                 let entry = Self::build_unit_entry(ctx, bundle)?;
                 let _ = self.units[uid].set(entry);
             }
+            LazyCatalogSource::SpirvFallback(state) => {
+                let spirv_bundle = state.pack.bundle_for(unit).ok_or_else(|| {
+                    L0Error::Zebin(format!("kernel unit {unit:?} missing from spir64 pack"))
+                })?;
+                let cached = state
+                    .cached_units
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&unit)
+                    .cloned();
+                let cached_entry = cached
+                    .as_ref()
+                    .and_then(|b| Self::build_unit_entry_from_cached_bundle(ctx, b).ok());
+                if let Some(entry) = cached_entry {
+                    let _ = self.units[uid].set(entry);
+                    self.spirv_cache_hit_units.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    let (entry, native_bundle) =
+                        Self::build_unit_entry_from_spirv(ctx, spirv_bundle)?;
+                    {
+                        let mut guard = state
+                            .cached_units
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.insert(unit, native_bundle);
+                        if let Some(ref path) = state.cache_path {
+                            persist_derived_cache(path, &state.cache_arch, &guard);
+                        }
+                    }
+                    let _ = self.units[uid].set(entry);
+                    self.spirv_jit_units.fetch_add(1, Ordering::AcqRel);
+                }
+            }
             LazyCatalogSource::ObjectDir(dir) => {
                 let path = dir.join(unit.file_name());
                 if !path.exists() {
@@ -637,6 +999,7 @@ impl KernelCatalog {
         }
         match self.source.as_ref() {
             Some(LazyCatalogSource::Pack(pack)) => pack.bundle_for(unit).is_some(),
+            Some(LazyCatalogSource::SpirvFallback(state)) => state.pack.bundle_for(unit).is_some(),
             Some(LazyCatalogSource::ObjectDir(dir)) => dir.join(unit.file_name()).exists(),
             None => false,
         }

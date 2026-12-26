@@ -6,19 +6,23 @@ mod common;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use half::f16;
 use sha2::{Digest, Sha256};
+use xedeek_l0::spirv_cache::derived_cache_path_in_dir;
 use xedeek_l0::zebin_pack::{resolve_pack_path, resolve_pack_path_for_arch};
 use xedeek_l0::{
     embed_packs, has_embedded_trailer, inspect_trailer, parse_ze_info_from_zebin,
-    read_embedded_pack, verify_trailer, DeviceArena, HotKernel, KernelCatalog, KernelUnit,
-    L0Context, L0Error, L0Runtime, PackCompression, PackPayloadKind, PinnedHostPool,
-    ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZePayloadArg, ZebinBlob, ZebinBundle, ZebinPack,
-    ZebinPackEntry, BMG_G21_DEVICE_ARCH, BMG_G21_PACK_FILENAME, DEFAULT_DEVICE_ARCH,
+    read_embedded_kernel_pack, read_embedded_pack, verify_trailer, DeviceArena, HotKernel,
+    KernelCatalog, KernelLoadOrigin, KernelPack, KernelUnit, L0Context, L0Error, L0Runtime,
+    PackCompression, PackPayloadKind, PinnedHostPool, SpirvBlob, SpirvBundle, SpirvPack,
+    SpirvPackEntry, ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZePayloadArg, ZebinBlob, ZebinBundle,
+    ZebinPack, ZebinPackEntry, BMG_G21_DEVICE_ARCH, BMG_G21_PACK_FILENAME, DEFAULT_DEVICE_ARCH,
     DEFAULT_PACK_FILENAME, EXPECTED_KERNEL_ABI_SHA256, EXPECTED_KERNEL_ABI_SHA256_HEX,
-    FAT_BINARY_FOOTER_LEN, FAT_BINARY_VERSION, MAX_UNCOMPRESSED_PAYLOAD_LEN, ZEBIN_PACK_HEADER_LEN,
-    ZEBIN_PACK_MAGIC, ZEBIN_PACK_VERSION,
+    FAT_BINARY_FOOTER_LEN, FAT_BINARY_VERSION, MAX_UNCOMPRESSED_PAYLOAD_LEN,
+    SPIRV_CAPABILITY_VECTOR_COMPUTE_INTEL, SPIRV_DEVICE_ARCH, SPIRV_MAGIC, SPIRV_OP_CAPABILITY,
+    SPIRV_PACK_FILENAME, ZEBIN_PACK_HEADER_LEN, ZEBIN_PACK_MAGIC, ZEBIN_PACK_VERSION,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -147,6 +151,57 @@ fn synthetic_pack_for_arch(arch: &str, tag_suffix: &[u8]) -> ZebinPack {
 
 fn synthetic_pack() -> ZebinPack {
     synthetic_pack_for_arch(DEFAULT_DEVICE_ARCH, b"acm")
+}
+
+fn synthetic_spirv_bytes(is_esimd: bool) -> Vec<u8> {
+    let cap = if is_esimd {
+        SPIRV_CAPABILITY_VECTOR_COMPUTE_INTEL
+    } else {
+        6 // Kernel
+    };
+    [
+        SPIRV_MAGIC,
+        0x0001_0500,
+        0,
+        8,
+        0,
+        (2u32 << 16) | u32::from(SPIRV_OP_CAPABILITY),
+        cap,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect()
+}
+
+fn synthetic_spirv_pack() -> SpirvPack {
+    // Pass unsorted units (EmbedSample before NormsRope) to verify canonical sorting.
+    SpirvPack::new(vec![
+        SpirvPackEntry {
+            unit: KernelUnit::EmbedSample,
+            bundle: SpirvBundle {
+                blobs: vec![
+                    SpirvBlob {
+                        bytes: synthetic_spirv_bytes(true),
+                        is_esimd: true,
+                    },
+                    SpirvBlob {
+                        bytes: synthetic_spirv_bytes(false),
+                        is_esimd: false,
+                    },
+                ],
+            },
+        },
+        SpirvPackEntry {
+            unit: KernelUnit::NormsRope,
+            bundle: SpirvBundle {
+                blobs: vec![SpirvBlob {
+                    bytes: synthetic_spirv_bytes(true),
+                    is_esimd: true,
+                }],
+            },
+        },
+    ])
+    .expect("build synthetic spirv pack")
 }
 
 fn write_synthetic_elf(path: &Path) -> Vec<u8> {
@@ -502,6 +557,245 @@ fn resolve_pack_path_handles_file_dir_arch_sibling_and_fallback() {
 }
 
 #[test]
+fn xzbp_v2_spirv_roundtrip_and_negative_validation() {
+    let pack = synthetic_spirv_pack();
+    let zstd_bytes = pack
+        .to_bytes_with_compression(PackCompression::Zstd)
+        .expect("serialize spirv zstd");
+    assert_eq!(
+        zstd_bytes,
+        pack.to_bytes_with_compression(PackCompression::Zstd)
+            .expect("deterministic spirv zstd")
+    );
+
+    let tmp = TempDirGuard::new("spirv_rt");
+    let path = tmp.0.join(SPIRV_PACK_FILENAME);
+    assert_eq!(
+        pack.write_to_file_with_compression(&path, PackCompression::Zstd)
+            .expect("write spirv pack"),
+        zstd_bytes.len()
+    );
+
+    let hdr = ZebinPack::inspect_file(&path).expect("inspect spirv header");
+    assert_eq!(hdr.device_arch, SPIRV_DEVICE_ARCH);
+    assert_eq!(hdr.payload_kind, PackPayloadKind::SpirvIl);
+    assert_eq!(hdr.compression, PackCompression::Zstd);
+    assert_eq!(hdr.abi_sha256, EXPECTED_KERNEL_ABI_SHA256);
+
+    let decoded = SpirvPack::from_file(&path).expect("decode spirv pack");
+    assert_eq!(decoded.unit_count(), 2);
+    assert_eq!(decoded.total_blob_count(), 3);
+    assert_eq!(decoded.esimd_blob_count(), 2);
+    assert_eq!(decoded.sycl_blob_count(), 1);
+    let entries = decoded.into_entries();
+    assert_eq!(
+        (entries[0].unit, entries[1].unit),
+        (KernelUnit::NormsRope, KernelUnit::EmbedSample)
+    );
+    assert!(entries[0].bundle.blobs[0].is_esimd);
+    assert!(!entries[1].bundle.blobs[1].is_esimd);
+
+    let unified = KernelPack::from_file(&path).expect("KernelPack::from_file");
+    assert_eq!(unified.payload_kind(), PackPayloadKind::SpirvIl);
+
+    // Cross-kind rejection, ABI drift, and payload tamper fail closed.
+    assert!(ZebinPack::from_bytes(&zstd_bytes).is_err());
+    let aot_bytes = synthetic_pack().to_bytes().expect("aot bytes");
+    assert!(SpirvPack::from_bytes(&aot_bytes).is_err());
+    let mut drifted = zstd_bytes.clone();
+    drifted[40] ^= 0x01;
+    assert!(SpirvPack::from_bytes(&drifted).is_err());
+    assert_eq!(
+        SpirvPack::from_bytes_unverified_abi(&drifted)
+            .expect("unverified spirv")
+            .unit_count(),
+        2
+    );
+    let mut tampered = zstd_bytes;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    assert!(SpirvPack::from_bytes(&tampered).is_err());
+}
+
+#[test]
+fn xzfb_multi_slice_aot_and_spirv_routing_and_fallback() {
+    let tmp = TempDirGuard::new("xzfb_spirv_route");
+    let elf_path = tmp.0.join("xedeek");
+    write_synthetic_elf(&elf_path);
+
+    let acm_path = tmp.0.join(DEFAULT_PACK_FILENAME);
+    let bmg_path = tmp.0.join(BMG_G21_PACK_FILENAME);
+    let spirv_path = tmp.0.join(SPIRV_PACK_FILENAME);
+    synthetic_pack_for_arch(DEFAULT_DEVICE_ARCH, b"acm")
+        .write_to_file_with_compression(&acm_path, PackCompression::Zstd)
+        .expect("write acm");
+    synthetic_pack_for_arch(BMG_G21_DEVICE_ARCH, b"bmg")
+        .write_to_file_with_compression(&bmg_path, PackCompression::Zstd)
+        .expect("write bmg");
+    synthetic_spirv_pack()
+        .write_to_file_with_compression(&spirv_path, PackCompression::Zstd)
+        .expect("write spir64");
+
+    // Embed all three slices out-of-order -> sorted (AotZebin:acm-g10, AotZebin:bmg-g21, SpirvIl:spir64).
+    let fat_path = tmp.0.join("xedeek-all");
+    let report = embed_packs(
+        &elf_path,
+        &fat_path,
+        &[spirv_path.clone(), bmg_path, acm_path],
+        false,
+    )
+    .expect("embed 3 slices");
+    assert_eq!(report.entries.len(), 3);
+    assert_eq!(
+        (
+            report.entries[0].device_arch.as_str(),
+            report.entries[0].slice_kind
+        ),
+        (DEFAULT_DEVICE_ARCH, PackPayloadKind::AotZebin)
+    );
+    assert_eq!(
+        (
+            report.entries[1].device_arch.as_str(),
+            report.entries[1].slice_kind
+        ),
+        (BMG_G21_DEVICE_ARCH, PackPayloadKind::AotZebin)
+    );
+    assert_eq!(
+        (
+            report.entries[2].device_arch.as_str(),
+            report.entries[2].slice_kind
+        ),
+        (SPIRV_DEVICE_ARCH, PackPayloadKind::SpirvIl)
+    );
+    assert_eq!(
+        verify_trailer(&fat_path)
+            .expect("verify 3 slices")
+            .entries
+            .len(),
+        3
+    );
+
+    // Matching AOT arch routes to AotZebin; unknown/future arch and None route to SpirvIl fallback.
+    let acm = read_embedded_kernel_pack(&fat_path, Some(DEFAULT_DEVICE_ARCH))
+        .expect("route acm")
+        .expect("some acm");
+    assert_eq!(
+        (acm.payload_kind(), acm.device_arch()),
+        (PackPayloadKind::AotZebin, DEFAULT_DEVICE_ARCH)
+    );
+    let bmg = read_embedded_kernel_pack(&fat_path, Some(BMG_G21_DEVICE_ARCH))
+        .expect("route bmg")
+        .expect("some bmg");
+    assert_eq!(
+        (bmg.payload_kind(), bmg.device_arch()),
+        (PackPayloadKind::AotZebin, BMG_G21_DEVICE_ARCH)
+    );
+    let future = read_embedded_kernel_pack(&fat_path, Some("xe3-future"))
+        .expect("route future")
+        .expect("some future");
+    assert_eq!(
+        (future.payload_kind(), future.device_arch()),
+        (PackPayloadKind::SpirvIl, SPIRV_DEVICE_ARCH)
+    );
+    let unknown = read_embedded_kernel_pack(&fat_path, None)
+        .expect("route unknown")
+        .expect("some unknown");
+    assert_eq!(
+        (unknown.payload_kind(), unknown.device_arch()),
+        (PackPayloadKind::SpirvIl, SPIRV_DEVICE_ARCH)
+    );
+
+    // SPIR-V-only fat binary forces fallback even when GPU arch is known (acm-g10).
+    let spirv_only = tmp.0.join("xedeek-spirv-only");
+    embed_packs(&elf_path, &spirv_only, &[spirv_path], false).expect("embed spirv only");
+    let forced = read_embedded_kernel_pack(&spirv_only, Some(DEFAULT_DEVICE_ARCH))
+        .expect("route forced spirv")
+        .expect("some forced spirv");
+    assert_eq!(
+        (forced.payload_kind(), forced.device_arch()),
+        (PackPayloadKind::SpirvIl, SPIRV_DEVICE_ARCH)
+    );
+}
+
+fn verify_live_residual_add_f16(ctx: &L0Context, rt: &mut L0Runtime, catalog: &KernelCatalog) {
+    const N: usize = 1024;
+    const BYTES: usize = N * 2;
+    let a_vals: Vec<f16> = (0..N)
+        .map(|i| f16::from_f32(((i % 17) as f32) * 0.25))
+        .collect();
+    let b_vals: Vec<f16> = (0..N)
+        .map(|i| f16::from_f32(((i % 13) as f32) * 0.5))
+        .collect();
+    let to_le = |vs: &[f16]| -> Vec<u8> { vs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+    let mut arena = DeviceArena::for_device(ctx);
+    let [a_al, b_al, c_al] = [0; 3].map(|_| arena.reserve(BYTES).unwrap());
+    arena.materialize(ctx).unwrap();
+    let mut pool = PinnedHostPool::with_default_alignment(ctx, 2, 4096).unwrap();
+    pool.slot_mut(0)
+        .unwrap()
+        .write_bytes(&to_le(&a_vals))
+        .unwrap();
+    pool.slot_mut(1)
+        .unwrap()
+        .write_bytes(&to_le(&b_vals))
+        .unwrap();
+    {
+        let (left, right) = pool.slots_mut().split_at_mut(1);
+        let (slab, copy) = (arena.slab_mut(0).unwrap(), rt.copy().unwrap());
+        copy.copy_h2d_at(slab, a_al.offset, &left[0], 0, BYTES, None, &[])
+            .unwrap();
+        copy.copy_h2d_at(slab, b_al.offset, &right[0], 0, BYTES, None, &[])
+            .unwrap();
+        copy.fill_zero_at(slab, c_al.offset, BYTES, None, &[])
+            .unwrap();
+        copy.synchronize().unwrap();
+    }
+    {
+        let mut scope = arena.disjoint_scope();
+        let a_ref = scope.ref_alloc::<u16>(a_al, 0, N).unwrap();
+        let b_ref = scope.ref_alloc::<u16>(b_al, 0, N).unwrap();
+        let c_mut = scope.mut_alloc::<u16>(c_al, 0, N).unwrap();
+        xedeek_l0::MiscKernels::new(catalog)
+            .residual_add_f16(
+                rt.compute().unwrap(),
+                a_ref,
+                b_ref,
+                c_mut,
+                1,
+                N as i32,
+                None,
+                &[],
+            )
+            .unwrap();
+    }
+    rt.compute().unwrap().synchronize().unwrap();
+    {
+        let (slab, out_host, copy) = (
+            arena.slab(0).unwrap(),
+            pool.slot_mut(0).unwrap(),
+            rt.copy().unwrap(),
+        );
+        copy.copy_d2h_at(out_host, 0, slab, c_al.offset, BYTES, None, &[])
+            .unwrap();
+        copy.synchronize().unwrap();
+    }
+    let max_err = pool.slot(0).unwrap().as_bytes()[..BYTES]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            (f16::from_le_bytes(c).to_f32()
+                - f16::from_f32(a_vals[i].to_f32() + b_vals[i].to_f32()).to_f32())
+            .abs()
+        })
+        .fold(0.0f32, f32::max);
+    eprintln!("residual_add_f16 max_err={max_err}");
+    assert_eq!(max_err, 0.0);
+}
+
+#[test]
 #[ignore = "requires live Intel Arc A770 and a complete pack or compiled object directory"]
 fn live_a770_load_from_pack_and_execute_esimd_zero_error() {
     let source = xedeek_l0::resolve_kernels_path();
@@ -577,80 +871,95 @@ fn live_a770_load_from_pack_and_execute_esimd_zero_error() {
         names.len()
     );
 
-    const N: usize = 1024;
-    const BYTES: usize = N * 2;
-    let a_vals: Vec<f16> = (0..N)
-        .map(|i| f16::from_f32(((i % 17) as f32) * 0.25))
-        .collect();
-    let b_vals: Vec<f16> = (0..N)
-        .map(|i| f16::from_f32(((i % 13) as f32) * 0.5))
-        .collect();
-    let to_le = |vs: &[f16]| -> Vec<u8> { vs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    verify_live_residual_add_f16(&ctx, &mut rt, &catalog);
+    rt.enter_idle().unwrap();
+}
 
-    let mut arena = DeviceArena::for_device(&ctx);
-    let [a_al, b_al, c_al] = [0; 3].map(|_| arena.reserve(BYTES).unwrap());
-    arena.materialize(&ctx).unwrap();
-    let mut pool = PinnedHostPool::with_default_alignment(&ctx, 2, 4096).unwrap();
-    pool.slot_mut(0)
-        .unwrap()
-        .write_bytes(&to_le(&a_vals))
-        .unwrap();
-    pool.slot_mut(1)
-        .unwrap()
-        .write_bytes(&to_le(&b_vals))
-        .unwrap();
-    {
-        let (left, right) = pool.slots_mut().split_at_mut(1);
-        let (slab, copy) = (arena.slab_mut(0).unwrap(), rt.copy().unwrap());
-        copy.copy_h2d_at(slab, a_al.offset, &left[0], 0, BYTES, None, &[])
-            .unwrap();
-        copy.copy_h2d_at(slab, b_al.offset, &right[0], 0, BYTES, None, &[])
-            .unwrap();
-        copy.fill_zero_at(slab, c_al.offset, BYTES, None, &[])
-            .unwrap();
-        copy.synchronize().unwrap();
-    }
-    {
-        let mut scope = arena.disjoint_scope();
-        let a_ref = scope.ref_alloc::<u16>(a_al, 0, N).unwrap();
-        let b_ref = scope.ref_alloc::<u16>(b_al, 0, N).unwrap();
-        let c_mut = scope.mut_alloc::<u16>(c_al, 0, N).unwrap();
-        xedeek_l0::MiscKernels::new(&catalog)
-            .residual_add_f16(
-                rt.compute().unwrap(),
-                a_ref,
-                b_ref,
-                c_mut,
-                1,
-                N as i32,
-                None,
-                &[],
-            )
-            .unwrap();
-    }
-    rt.compute().unwrap().synchronize().unwrap();
-    {
-        let (slab, out_host, copy) = (
-            arena.slab(0).unwrap(),
-            pool.slot_mut(0).unwrap(),
-            rt.copy().unwrap(),
+#[test]
+#[ignore = "requires live Intel Arc A770 and built kernels/xedeek_spir64.zebin_pack"]
+fn live_a770_spirv_fallback_jit_and_derived_cache_roundtrip() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_spirv = manifest_dir.join("../../kernels").join(SPIRV_PACK_FILENAME);
+    let env_spirv = std::env::var_os("XEDEEK_KERNELS_DIR")
+        .map(PathBuf::from)
+        .map(|p| {
+            if p.is_file() {
+                p
+            } else {
+                p.join(SPIRV_PACK_FILENAME)
+            }
+        });
+    let spirv_pack_path = if workspace_spirv.is_file() {
+        workspace_spirv
+    } else if let Some(p) = env_spirv.filter(|p| p.is_file()) {
+        p
+    } else {
+        panic!(
+            "missing `{SPIRV_PACK_FILENAME}` (run `./scripts/build_zebin_pack.sh --arch spir64`)"
         );
-        copy.copy_d2h_at(out_host, 0, slab, c_al.offset, BYTES, None, &[])
-            .unwrap();
-        copy.synchronize().unwrap();
-    }
-    let max_err = pool.slot(0).unwrap().as_bytes()[..BYTES]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .enumerate()
-        .map(|(i, &c)| {
-            (f16::from_le_bytes(c).to_f32()
-                - f16::from_f32(a_vals[i].to_f32() + b_vals[i].to_f32()).to_f32())
-            .abs()
-        })
-        .fold(0.0f32, f32::max);
-    eprintln!("residual_add_f16 max_err={max_err}");
-    assert_eq!(max_err, 0.0);
+    };
+
+    let ctx = L0Context::new().expect("L0Context::new");
+    let info = ctx.device_info();
+    assert_ne!(info.driver_version, 0, "driver_version should be populated");
+    let mut rt = L0Runtime::new(ctx.clone());
+
+    // Embed ONLY the spir64 pack into a temp ELF (no acm-g10 AOT slice) to force SPIR-V fallback.
+    let tmp = TempDirGuard::new("live_spirv_fb");
+    let elf_path = tmp.0.join("xedeek");
+    let fat_path = tmp.0.join("xedeek-spirv-fat");
+    let cache_dir = tmp.0.join("derived-cache");
+    write_synthetic_elf(&elf_path);
+    embed_packs(&elf_path, &fat_path, &[spirv_pack_path], false).expect("embed spir64 into ELF");
+
+    // Cold run: SPIR-V fallback -> ZE_MODULE_FORMAT_IL_SPIRV -> zeModuleGetNativeBinary ->
+    // strict .ze_info validation -> atomic derived cache persistence across all 19 units.
+    let t_cold = Instant::now();
+    let cold = KernelCatalog::load_units_from_dir_with_cache_dir(
+        &rt,
+        &fat_path,
+        &KernelUnit::ALL,
+        &cache_dir,
+    )
+    .expect("cold SPIR-V fallback load");
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(cold.load_origin(), Some(KernelLoadOrigin::EmbeddedSpirvJit));
+    assert_eq!(cold.spirv_jit_unit_count(), KernelUnit::ALL.len());
+    assert_eq!(cold.spirv_cache_hit_unit_count(), 0);
+    assert!(cold.total_kernel_count() > 0);
+    verify_live_residual_add_f16(&ctx, &mut rt, &cold);
+
+    let derived_file = derived_cache_path_in_dir(&cache_dir, info);
+    let derived_pack = ZebinPack::from_file(&derived_file).expect("valid derived cache pack");
+    assert_eq!(derived_pack.unit_count(), KernelUnit::ALL.len());
+    let derived_bytes = std::fs::metadata(&derived_file).expect("cache stat").len();
+
+    // Warm run: second load hits derived native disk cache (0 SPIR-V JIT invocations!).
+    let t_warm = Instant::now();
+    let warm = KernelCatalog::load_units_from_dir_with_cache_dir(
+        &rt,
+        &fat_path,
+        &KernelUnit::ALL,
+        &cache_dir,
+    )
+    .expect("warm derived cache load");
+    let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(
+        warm.load_origin(),
+        Some(KernelLoadOrigin::EmbeddedSpirvCache)
+    );
+    assert_eq!(warm.spirv_jit_unit_count(), 0);
+    assert_eq!(warm.spirv_cache_hit_unit_count(), KernelUnit::ALL.len());
+    assert_eq!(warm.total_kernel_count(), cold.total_kernel_count());
+    verify_live_residual_add_f16(&ctx, &mut rt, &warm);
+
+    eprintln!(
+        "{} (dev=0x{:04x}, drv=0x{:08x}): cold SPIR-V JIT 19/19={cold_ms:.1} ms, \
+         warm derived cache 19/19={warm_ms:.1} ms, derived_cache={derived_bytes} B, kernels={}",
+        info.name,
+        info.device_id,
+        info.driver_version,
+        warm.total_kernel_count()
+    );
     rt.enter_idle().unwrap();
 }

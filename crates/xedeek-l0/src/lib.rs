@@ -70,10 +70,11 @@ pub(crate) use module::launch_args;
 pub(crate) use ops_common::dispatch_kernel;
 
 pub use catalog::hot_kernels;
+pub use catalog::spirv_cache;
 pub use pack::{discovery, fat_binary, unit, zebin, zebin_pack};
 
 pub use attn_ops::{AttnGateType, AttnKernels, PagedKvBufs};
-pub use catalog::{mock, AsL0Context, ComputeSink, KernelCatalog};
+pub use catalog::{mock, AsL0Context, ComputeSink, KernelCatalog, KernelLoadOrigin};
 pub use cmdlist::{
     measure_d2d_copy_bandwidth_gb_s, D2dBandwidthReport, ImmediateList, KernelTimestampRecord,
     L0Counters, L0Runtime, QueueKind, StepGpuTimestamps,
@@ -101,9 +102,9 @@ pub use event::{
     DEFAULT_SPIN_BUDGET,
 };
 pub use fat_binary::{
-    embed_packs, has_embedded_trailer, inspect_trailer, read_embedded_pack, verify_trailer,
-    FatBinaryEmbedReport, FatBinaryEntry, FatBinaryTrailer, FAT_BINARY_FOOTER_LEN,
-    FAT_BINARY_MAGIC, FAT_BINARY_TOC_ENTRY_LEN, FAT_BINARY_VERSION,
+    embed_packs, has_embedded_trailer, inspect_trailer, read_embedded_kernel_pack,
+    read_embedded_pack, verify_trailer, FatBinaryEmbedReport, FatBinaryEntry, FatBinaryTrailer,
+    FAT_BINARY_FOOTER_LEN, FAT_BINARY_MAGIC, FAT_BINARY_TOC_ENTRY_LEN, FAT_BINARY_VERSION,
 };
 pub use gdn_ops::{GdnConv1dArgs, GdnKernels};
 pub use gqa64_sink_ops::Gqa64SinkKernels;
@@ -158,7 +159,7 @@ pub use typed_buf::{
 };
 pub use unit::{
     pack_filename_for_arch, KernelUnit, BMG_G21_PACK_FILENAME, DEFAULT_PACK_FILENAME,
-    EXPECTED_KERNEL_ABI_SHA256, EXPECTED_KERNEL_ABI_SHA256_HEX,
+    EXPECTED_KERNEL_ABI_SHA256, EXPECTED_KERNEL_ABI_SHA256_HEX, SPIRV_PACK_FILENAME,
 };
 pub use w4a16_g32_asym_ops::W4a16G32AsymKernels;
 pub use w4a16_ops::{
@@ -166,12 +167,15 @@ pub use w4a16_ops::{
     TypedW4a16LinearArgs, W4a16HcInjectArgs, W4a16Kernels, W4a16LinearSplitArgs,
 };
 pub use zebin::{
-    parse_ze_info, parse_ze_info_from_zebin, parse_zebin_blob, ZeArgKind, ZeArgSchema,
-    ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZePayloadArg, ZebinBlob, ZebinBundle, EM_INTELGT,
-    SYCL_GEN_OFFLOAD_SECTION, ZE_INFO_SECTION,
+    classify_spirv_esimd, parse_ze_info, parse_ze_info_from_zebin, parse_zebin_blob,
+    validate_spirv_header, SpirvBlob, SpirvBundle, ZeArgKind, ZeArgSchema, ZeExecutionEnv, ZeInfo,
+    ZeKernelInfo, ZePayloadArg, ZebinBlob, ZebinBundle, EM_INTELGT,
+    SPIRV_CAPABILITY_VECTOR_COMPUTE_INTEL, SPIRV_MAGIC, SPIRV_OP_CAPABILITY,
+    SYCL_GEN_OFFLOAD_SECTION, SYCL_SPIR64_OFFLOAD_SECTION, ZE_INFO_SECTION,
 };
 pub use zebin_pack::{
-    resolve_pack_path, resolve_pack_path_for_arch, PackCompression, PackPayloadKind, ZebinPack,
-    ZebinPackEntry, ZebinPackHeader, BMG_G21_DEVICE_ARCH, DEFAULT_DEVICE_ARCH, DEFAULT_ZSTD_LEVEL,
-    MAX_UNCOMPRESSED_PAYLOAD_LEN, ZEBIN_PACK_HEADER_LEN, ZEBIN_PACK_MAGIC, ZEBIN_PACK_VERSION,
+    resolve_pack_path, resolve_pack_path_for_arch, KernelPack, PackCompression, PackPayloadKind,
+    SpirvPack, SpirvPackEntry, ZebinPack, ZebinPackEntry, ZebinPackHeader, BMG_G21_DEVICE_ARCH,
+    DEFAULT_DEVICE_ARCH, DEFAULT_ZSTD_LEVEL, MAX_UNCOMPRESSED_PAYLOAD_LEN, SPIRV_DEVICE_ARCH,
+    ZEBIN_PACK_HEADER_LEN, ZEBIN_PACK_MAGIC, ZEBIN_PACK_VERSION,
 };

@@ -53,6 +53,7 @@ pub const ZE_DEVICE_TYPE_GPU: ze_device_type_t = 1;
 pub const ZE_MAX_DEVICE_UUID_SIZE: usize = 16;
 pub const ZE_MAX_DEVICE_NAME: usize = 256;
 
+pub const ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES: ze_structure_type_t = 0x1;
 pub const ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2: ze_structure_type_t = 0x0002_0006;
 pub const ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES: ze_structure_type_t = 0x6;
 pub const ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES: ze_structure_type_t = 0x7;
@@ -74,6 +75,7 @@ pub const ZE_COMMAND_QUEUE_FLAG_IN_ORDER: ze_command_queue_flags_t = 1 << 1;
 pub const ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS: ze_command_queue_mode_t = 2;
 pub const ZE_COMMAND_QUEUE_PRIORITY_NORMAL: ze_command_queue_priority_t = 0;
 
+pub const ZE_MODULE_FORMAT_IL_SPIRV: ze_module_format_t = 0;
 pub const ZE_MODULE_FORMAT_NATIVE: ze_module_format_t = 1;
 
 pub const ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST: ze_kernel_indirect_access_flags_t = 1 << 0;
@@ -87,6 +89,15 @@ pub const ZE_EVENT_SCOPE_FLAG_HOST: ze_event_scope_flags_t = 1 << 2;
 #[derive(Clone, Copy)]
 pub struct ze_device_uuid_t {
     pub id: [u8; ZE_MAX_DEVICE_UUID_SIZE],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ze_driver_properties_t {
+    pub stype: ze_structure_type_t,
+    pub p_next: *mut c_void,
+    pub uuid: ze_device_uuid_t,
+    pub driver_version: u32,
 }
 
 #[repr(C)]
@@ -266,6 +277,7 @@ macro_rules! define_ze_lib {
 define_ze_lib! {
     ze_init: b"zeInit\0" => fn(ze_init_flags_t) -> ze_result_t;
     ze_driver_get: b"zeDriverGet\0" => fn(*mut u32, *mut ze_driver_handle_t) -> ze_result_t;
+    ze_driver_get_properties: b"zeDriverGetProperties\0" => fn(ze_driver_handle_t, *mut ze_driver_properties_t) -> ze_result_t;
     ze_device_get: b"zeDeviceGet\0" => fn(ze_driver_handle_t, *mut u32, *mut ze_device_handle_t) -> ze_result_t;
     ze_device_get_properties: b"zeDeviceGetProperties\0" => fn(ze_device_handle_t, *mut ze_device_properties_t) -> ze_result_t;
     ze_device_get_command_queue_group_properties: b"zeDeviceGetCommandQueueGroupProperties\0" => fn(ze_device_handle_t, *mut u32, *mut ze_command_queue_group_properties_t) -> ze_result_t;
@@ -279,6 +291,7 @@ define_ze_lib! {
     ze_context_evict_memory: b"zeContextEvictMemory\0" => fn(ze_context_handle_t, ze_device_handle_t, *mut c_void, usize) -> ze_result_t;
     ze_module_create: b"zeModuleCreate\0" => fn(ze_context_handle_t, ze_device_handle_t, *const ze_module_desc_t, *mut ze_module_handle_t, *mut ze_module_build_log_handle_t) -> ze_result_t;
     ze_module_destroy: b"zeModuleDestroy\0" => fn(ze_module_handle_t) -> ze_result_t;
+    ze_module_get_native_binary: b"zeModuleGetNativeBinary\0" => fn(ze_module_handle_t, *mut usize, *mut u8) -> ze_result_t;
     ze_module_build_log_get_string: b"zeModuleBuildLogGetString\0" => fn(ze_module_build_log_handle_t, *mut usize, *mut c_char) -> ze_result_t;
     ze_module_build_log_destroy: b"zeModuleBuildLogDestroy\0" => fn(ze_module_build_log_handle_t) -> ze_result_t;
     ze_kernel_create: b"zeKernelCreate\0" => fn(ze_module_handle_t, *const ze_kernel_desc_t, *mut ze_kernel_handle_t) -> ze_result_t;

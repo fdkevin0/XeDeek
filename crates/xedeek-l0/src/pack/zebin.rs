@@ -5,9 +5,10 @@
 //! so `xedeek-l0` can load them via `zeModuleCreate(ZE_MODULE_FORMAT_NATIVE)` with zero
 //! runtime dependency on `libsycl`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use object::{Object, ObjectSection};
+use object::{Object, ObjectSection, ObjectSymbol};
 use serde::Deserialize;
 
 use crate::error::{L0Error, L0Result};
@@ -17,8 +18,18 @@ pub const EM_INTELGT: u16 = 0x00cd;
 /// Section name emitted by `icpx -fsycl-targets=spir64_gen` for AOT GPU images.
 pub const SYCL_GEN_OFFLOAD_SECTION: &str =
     "__CLANG_OFFLOAD_BUNDLE__sycl-spir64_gen_image-unknown-unknown";
+/// Section name emitted by `icpx -shared -fsycl-targets=spir64` for SPIR-V IL images.
+pub const SYCL_SPIR64_OFFLOAD_SECTION: &str = "__CLANG_OFFLOAD_BUNDLE__sycl-spir64";
 /// Section name inside a `.zebin` ELF containing kernel execution and argument metadata.
 pub const ZE_INFO_SECTION: &str = ".ze_info";
+/// Little-endian SPIR-V binary magic word (`0x07230203`).
+pub const SPIRV_MAGIC: u32 = 0x0723_0203;
+/// SPIR-V `OpCapability` instruction opcode (`17`).
+pub const SPIRV_OP_CAPABILITY: u16 = 17;
+/// SPIR-V `VectorComputeINTEL` capability operand (`5617`), identifying ESIMD modules.
+pub const SPIRV_CAPABILITY_VECTOR_COMPUTE_INTEL: u32 = 5617;
+const SPIRV_HEADER_WORDS: usize = 5;
+const SPIRV_HEADER_BYTES: usize = SPIRV_HEADER_WORDS * 4;
 
 /// Parsed `.ze_info` YAML metadata embedded inside a `.zebin` ELF.
 #[derive(Debug, Clone, Deserialize)]
@@ -366,6 +377,162 @@ fn extract_embedded_zebins(data: &[u8]) -> L0Result<Vec<ZebinBlob>> {
     Ok(blobs)
 }
 
+/// Extracted SPIR-V IL binary paired with its ESIMD (`VectorComputeINTEL`) classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpirvBlob {
+    /// Raw little-endian SPIR-V binary bytes (`0x07230203` magic, 4-byte word aligned).
+    pub bytes: Vec<u8>,
+    /// `true` iff the SPIR-V module declares `OpCapability VectorComputeINTEL (5617)`.
+    pub is_esimd: bool,
+}
+
+/// Collection of SPIR-V IL blobs extracted from one `icpx -shared -fsycl-targets=spir64` `.so` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpirvBundle {
+    /// Extracted SPIR-V blobs ordered deterministically by `.sycl_offloading.<N>.data` index.
+    pub blobs: Vec<SpirvBlob>,
+}
+
+/// Validate SPIR-V binary magic (`0x07230203`), 5-word header, and 4-byte word alignment.
+pub fn validate_spirv_header(bytes: &[u8]) -> L0Result<()> {
+    if bytes.len() < SPIRV_HEADER_BYTES || !bytes.len().is_multiple_of(4) {
+        return Err(L0Error::Zebin(format!(
+            "invalid SPIR-V byte length {} (must be >= {SPIRV_HEADER_BYTES} and 4-byte aligned)",
+            bytes.len()
+        )));
+    }
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().expect("4-byte magic"));
+    if magic != SPIRV_MAGIC {
+        return Err(L0Error::Zebin(format!(
+            "invalid SPIR-V magic 0x{magic:08x} (expected 0x{SPIRV_MAGIC:08x})"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a SPIR-V instruction stream and classify whether it declares
+/// `OpCapability VectorComputeINTEL (5617)` (ESIMD, requiring `-vc-codegen`).
+pub fn classify_spirv_esimd(bytes: &[u8]) -> L0Result<bool> {
+    validate_spirv_header(bytes)?;
+    let words = bytes.as_chunks::<4>().0;
+    let mut is_esimd = false;
+    let mut idx = SPIRV_HEADER_WORDS;
+    while idx < words.len() {
+        let inst = u32::from_le_bytes(words[idx]);
+        let word_count = (inst >> 16) as usize;
+        let opcode = (inst & 0xFFFF) as u16;
+        if word_count == 0
+            || idx
+                .checked_add(word_count)
+                .is_none_or(|end| end > words.len())
+        {
+            return Err(L0Error::Zebin(format!(
+                "corrupt SPIR-V instruction at word {idx}: word_count={word_count}, total_words={}",
+                words.len()
+            )));
+        }
+        if opcode == SPIRV_OP_CAPABILITY
+            && word_count >= 2
+            && u32::from_le_bytes(words[idx + 1]) == SPIRV_CAPABILITY_VECTOR_COMPUTE_INTEL
+        {
+            is_esimd = true;
+        }
+        idx += word_count;
+    }
+    Ok(is_esimd)
+}
+
+impl SpirvBundle {
+    /// Read a compiled `icpx -shared -fsycl-targets=spir64` `.so` file and extract all SPIR-V blobs.
+    pub fn from_shared_object_file(path: impl AsRef<Path>) -> L0Result<Self> {
+        let data = std::fs::read(path)?;
+        Self::from_shared_object_bytes(&data)
+    }
+
+    /// Extract all SPIR-V blobs from `__CLANG_OFFLOAD_BUNDLE__sycl-spir64` via `.sycl_offloading.<N>.data`
+    /// symbols in a shared object ELF byte slice.
+    pub fn from_shared_object_bytes(so_bytes: &[u8]) -> L0Result<Self> {
+        let elf = object::File::parse(so_bytes).map_err(|e| {
+            L0Error::Zebin(format!("failed to parse spir64 shared object ELF: {e}"))
+        })?;
+
+        let section = elf
+            .section_by_name(SYCL_SPIR64_OFFLOAD_SECTION)
+            .ok_or_else(|| {
+                L0Error::Zebin(format!(
+                    "missing offload section `{SYCL_SPIR64_OFFLOAD_SECTION}`"
+                ))
+            })?;
+        let sec_idx = section.index();
+        let sec_addr = section.address();
+        let sec_data = section.data().map_err(|e| {
+            L0Error::Zebin(format!(
+                "failed to read `{SYCL_SPIR64_OFFLOAD_SECTION}` section data: {e}"
+            ))
+        })?;
+
+        let mut indexed: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        for sym in elf.symbols() {
+            if sym.section_index() != Some(sec_idx) {
+                continue;
+            }
+            let Ok(name) = sym.name() else {
+                continue;
+            };
+            let Some(idx_str) = name
+                .strip_prefix(".sycl_offloading.")
+                .and_then(|s| s.strip_suffix(".data"))
+            else {
+                continue;
+            };
+            let Ok(blob_idx) = idx_str.parse::<usize>() else {
+                continue;
+            };
+            let rel_u64 = sym.address().checked_sub(sec_addr).ok_or_else(|| {
+                L0Error::Zebin(format!(
+                    "symbol `{name}` address 0x{:x} precedes section address 0x{sec_addr:x}",
+                    sym.address()
+                ))
+            })?;
+            let rel = usize::try_from(rel_u64)
+                .map_err(|_| L0Error::Zebin(format!("symbol `{name}` offset exceeds usize")))?;
+            let size = usize::try_from(sym.size())
+                .map_err(|_| L0Error::Zebin(format!("symbol `{name}` size exceeds usize")))?;
+            if indexed.insert(blob_idx, (rel, size)).is_some() {
+                return Err(L0Error::Zebin(format!(
+                    "duplicate SPIR-V offload symbol index {blob_idx}"
+                )));
+            }
+        }
+
+        if indexed.is_empty() {
+            return Err(L0Error::Zebin(format!(
+                "no `.sycl_offloading.<N>.data` symbols found in `{SYCL_SPIR64_OFFLOAD_SECTION}`"
+            )));
+        }
+
+        let mut blobs = Vec::with_capacity(indexed.len());
+        for (blob_idx, (rel, size)) in indexed {
+            let end = rel.checked_add(size).ok_or_else(|| {
+                L0Error::Zebin(format!("SPIR-V blob {blob_idx} offset/size overflow"))
+            })?;
+            let slice = sec_data.get(rel..end).ok_or_else(|| {
+                L0Error::Zebin(format!(
+                    "SPIR-V blob {blob_idx} range {rel}..{end} out of bounds (section len {})",
+                    sec_data.len()
+                ))
+            })?;
+            let is_esimd = classify_spirv_esimd(slice)?;
+            blobs.push(SpirvBlob {
+                bytes: slice.to_vec(),
+                is_esimd,
+            });
+        }
+
+        Ok(Self { blobs })
+    }
+}
+
 fn find_elf_magic(haystack: &[u8]) -> Option<usize> {
     haystack.windows(4).position(|w| w == b"\x7fELF")
 }
@@ -411,5 +578,57 @@ kernels:
         assert_eq!(explicit[0].arg_index, Some(0));
         assert_eq!(explicit[1].arg_index, Some(1));
         assert_eq!(explicit[1].arg_type, "arg_bypointer");
+    }
+
+    fn encode_spirv_words(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn classify_spirv_esimd_detects_vector_compute_intel_and_rejects_malformed() {
+        let esimd = encode_spirv_words(&[
+            SPIRV_MAGIC,
+            0x0001_0500,
+            0,
+            16,
+            0,
+            (2u32 << 16) | u32::from(SPIRV_OP_CAPABILITY),
+            6, // Kernel
+            (2u32 << 16) | u32::from(SPIRV_OP_CAPABILITY),
+            SPIRV_CAPABILITY_VECTOR_COMPUTE_INTEL,
+            (1u32 << 16) | 0x00fd, // OpReturn
+        ]);
+        assert!(classify_spirv_esimd(&esimd).expect("esimd"));
+
+        let sycl = encode_spirv_words(&[
+            SPIRV_MAGIC,
+            0x0001_0500,
+            0,
+            16,
+            0,
+            (2u32 << 16) | u32::from(SPIRV_OP_CAPABILITY),
+            6, // Kernel only
+            (2u32 << 16) | u32::from(SPIRV_OP_CAPABILITY),
+            4, // Addresses
+        ]);
+        assert!(!classify_spirv_esimd(&sycl).expect("sycl"));
+
+        // Invalid magic, unaligned length, truncated header, zero word_count, out-of-bounds count.
+        let bad_magic = encode_spirv_words(&[0xDEAD_BEEF, 0, 0, 0, 0]);
+        assert!(classify_spirv_esimd(&bad_magic).is_err());
+        assert!(classify_spirv_esimd(&esimd[..18]).is_err());
+        assert!(classify_spirv_esimd(&esimd[..16]).is_err());
+        let zero_wc = encode_spirv_words(&[SPIRV_MAGIC, 0, 0, 0, 0, 17]);
+        assert!(classify_spirv_esimd(&zero_wc).is_err());
+        let oob_wc = encode_spirv_words(&[
+            SPIRV_MAGIC,
+            0,
+            0,
+            0,
+            0,
+            (4u32 << 16) | u32::from(SPIRV_OP_CAPABILITY),
+            6,
+        ]);
+        assert!(classify_spirv_esimd(&oob_wc).is_err());
     }
 }

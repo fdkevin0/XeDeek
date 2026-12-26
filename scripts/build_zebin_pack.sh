@@ -96,12 +96,20 @@ for tu in "${TUS[@]}"; do
     (( FAILED == 0 )) || break
   done
   (( FAILED == 0 )) || break
-  (
-    icpx -c -fsycl -fno-sycl-rdc -O3 -std=c++20 -Wall -Wextra -Wpedantic -Werror \
-      -I"$ROOT_DIR/src" -fsycl-targets=spir64_gen \
-      -Xsycl-target-backend=spir64_gen "-device ${AOT_TARGET} -options '-ze-intel-greater-than-4GB-buffer-required'" \
-      "$ROOT_DIR/src/kernels/$tu" -o "$TMP_DIR/${tu}.o"
-  ) &
+  if [[ "$AOT_TARGET" == "spir64" ]]; then
+    (
+      icpx -fsycl -fno-sycl-rdc -shared -fPIC -O3 -std=c++20 -Wall -Wextra -Wpedantic -Werror \
+        -I"$ROOT_DIR/src" -fsycl-targets=spir64 \
+        "$ROOT_DIR/src/kernels/$tu" -o "$TMP_DIR/${tu}.so"
+    ) &
+  else
+    (
+      icpx -c -fsycl -fno-sycl-rdc -O3 -std=c++20 -Wall -Wextra -Wpedantic -Werror \
+        -I"$ROOT_DIR/src" -fsycl-targets=spir64_gen \
+        -Xsycl-target-backend=spir64_gen "-device ${AOT_TARGET} -options '-ze-intel-greater-than-4GB-buffer-required'" \
+        "$ROOT_DIR/src/kernels/$tu" -o "$TMP_DIR/${tu}.o"
+    ) &
+  fi
   ACTIVE_PIDS+=("$!")
 done
 

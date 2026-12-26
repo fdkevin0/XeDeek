@@ -8,6 +8,9 @@ pub use xedeek_core::KERNEL_PACK_FILENAME as DEFAULT_PACK_FILENAME;
 /// Standalone `.zebin_pack` filename for Intel Arc Battlemage (`bmg-g21`, e.g. B580 / B570).
 pub const BMG_G21_PACK_FILENAME: &str = "xedeek_bmg_g21.zebin_pack";
 
+/// Standalone `.zebin_pack` filename for architecture-independent SPIR-V IL fallback (`spir64`).
+pub const SPIRV_PACK_FILENAME: &str = "xedeek_spir64.zebin_pack";
+
 include!(concat!(env!("OUT_DIR"), "/kernel_abi_sha256.rs"));
 
 /// Formats the canonical `.zebin_pack` filename for an `ocloc` architecture tag
@@ -19,8 +22,8 @@ pub fn pack_filename_for_arch(arch: &str) -> String {
 
 macro_rules! define_kernel_units {
     ($( $(#[$doc:meta])* $variant:ident = $id:literal => $file:literal ),* $(,)?) => {
-        /// Compilation unit identifier for the compiled `.o` `.zebin` bundles.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        /// Compilation unit identifier for the compiled `.o` `.zebin` and `.so` SPIR-V bundles.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum KernelUnit {
             $( $(#[$doc])* $variant, )*
         }
@@ -29,10 +32,17 @@ macro_rules! define_kernel_units {
             /// All supported kernel units.
             pub const ALL: [KernelUnit; [ $( $id ),* ].len()] = [ $( Self::$variant, )* ];
 
-            /// Compiled object filename for unit extraction from CMake object outputs.
+            /// Compiled AOT object filename (`<tu>.cpp.o`) for `.zebin` extraction.
             #[inline]
             pub const fn file_name(self) -> &'static str {
                 match self { $( Self::$variant => $file, )* }
+            }
+
+            /// Compiled SPIR-V shared object filename (`<tu>.cpp.so`) for `spir64` extraction.
+            #[inline]
+            pub fn spirv_file_name(self) -> String {
+                let obj = self.file_name();
+                format!("{}.so", obj.strip_suffix(".o").unwrap_or(obj))
             }
 
             /// Stable numeric ID encoded in `.zebin_pack` (`XZBP`) unit headers.

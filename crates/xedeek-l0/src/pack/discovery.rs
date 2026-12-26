@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::pack::fat_binary::has_embedded_trailer;
-use crate::pack::unit::{pack_filename_for_arch, DEFAULT_PACK_FILENAME};
+use crate::pack::unit::{pack_filename_for_arch, DEFAULT_PACK_FILENAME, SPIRV_PACK_FILENAME};
 
 /// Resolved source of compiled GPU kernels under the 3-tier discovery contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +90,10 @@ pub fn resolve_kernel_source_for_arch_with(
     let primary = kernels_dir.join(primary_name);
     if primary.is_file() {
         return KernelSource::DevFallback(primary);
+    }
+    let spirv = kernels_dir.join(SPIRV_PACK_FILENAME);
+    if spirv.is_file() {
+        return KernelSource::DevFallback(spirv);
     }
     if primary_name != DEFAULT_PACK_FILENAME {
         let fallback = kernels_dir.join(DEFAULT_PACK_FILENAME);

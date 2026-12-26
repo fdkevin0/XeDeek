@@ -11,8 +11,9 @@ use crate::context::L0Context;
 use crate::error::{ze_check, L0Error, L0Result};
 use crate::ffi::{
     ze_group_count_t, ze_kernel_desc_t, ze_kernel_handle_t, ze_module_build_log_handle_t,
-    ze_module_desc_t, ze_module_handle_t, ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE,
-    ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST, ZE_MODULE_FORMAT_NATIVE, ZE_RESULT_SUCCESS,
+    ze_module_desc_t, ze_module_format_t, ze_module_handle_t,
+    ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE, ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST,
+    ZE_MODULE_FORMAT_IL_SPIRV, ZE_MODULE_FORMAT_NATIVE, ZE_RESULT_SUCCESS,
     ZE_STRUCTURE_TYPE_KERNEL_DESC, ZE_STRUCTURE_TYPE_MODULE_DESC,
 };
 use crate::memory::typed_buf::{DevBufMut, DevBufRef};
@@ -410,6 +411,33 @@ impl fmt::Debug for Module {
     }
 }
 
+const SPIRV_ESIMD_BUILD_FLAGS: &CStr = c"-vc-codegen -ze-intel-greater-than-4GB-buffer-required";
+const SPIRV_SYCL_BUILD_FLAGS: &CStr = c"-ze-intel-greater-than-4GB-buffer-required";
+
+struct RawModuleGuard<'a> {
+    ctx: &'a L0Context,
+    handle: ze_module_handle_t,
+}
+
+impl RawModuleGuard<'_> {
+    fn disarm(mut self) -> ze_module_handle_t {
+        let h = self.handle;
+        self.handle = ptr::null_mut();
+        h
+    }
+}
+
+impl Drop for RawModuleGuard<'_> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` is owned by this guard and was not transferred to `ModuleInner`.
+            unsafe {
+                let _ = (self.ctx.inner.lib.ze_module_destroy)(self.handle);
+            }
+        }
+    }
+}
+
 impl Module {
     /// Load a precompiled native `EM_INTELGT` `.zebin` ELF binary with zero JIT
     /// and parse its `.ze_info` argument schema.
@@ -423,6 +451,55 @@ impl Module {
         Self::from_native_zebin_with_info(ctx, &blob.bytes, blob.ze_info.clone())
     }
 
+    /// JIT-compile a SPIR-V IL module via `ZE_MODULE_FORMAT_IL_SPIRV`, extract its driver-compiled
+    /// native `.zebin` binary via `zeModuleGetNativeBinary`, and strictly validate `.ze_info`.
+    ///
+    /// Returns both the live [`Module`] (avoiding a redundant native reload on cache miss) and the
+    /// extracted [`ZebinBlob`] ready for derived disk caching.
+    pub fn from_spirv(
+        ctx: &L0Context,
+        spirv_bytes: &[u8],
+        is_esimd: bool,
+    ) -> L0Result<(Self, ZebinBlob)> {
+        if spirv_bytes.is_empty() {
+            return Err(L0Error::InvalidArgument(
+                "SPIR-V module bytes must not be empty".into(),
+            ));
+        }
+        // Only ESIMD modules (VectorComputeINTEL capability) take `-vc-codegen`; passing it to
+        // regular SYCL modules breaks codegen into an invalid stub.
+        let build_flags = if is_esimd {
+            SPIRV_ESIMD_BUILD_FLAGS
+        } else {
+            SPIRV_SYCL_BUILD_FLAGS
+        };
+        let guard = RawModuleGuard {
+            ctx,
+            handle: create_raw_module(
+                ctx,
+                ZE_MODULE_FORMAT_IL_SPIRV,
+                spirv_bytes,
+                Some(build_flags),
+            )?,
+        };
+        let native_bytes = get_native_binary(ctx, guard.handle)?;
+        let ze_info = parse_ze_info_from_zebin(&native_bytes)?;
+        if ze_info.kernels.is_empty() {
+            return Err(L0Error::Zebin(
+                "SPIR-V JIT produced native .zebin with zero kernels in .ze_info".into(),
+            ));
+        }
+        for kinfo in &ze_info.kernels {
+            let _ = kinfo.arg_schemas()?;
+        }
+        let module = Self::from_raw_handle(ctx, guard.disarm(), ze_info.clone());
+        let blob = ZebinBlob {
+            bytes: native_bytes,
+            ze_info,
+        };
+        Ok((module, blob))
+    }
+
     fn from_native_zebin_with_info(
         ctx: &L0Context,
         zebin_bytes: &[u8],
@@ -433,52 +510,24 @@ impl Module {
                 "zebin module bytes must not be empty".into(),
             ));
         }
-        let desc = ze_module_desc_t {
-            stype: ZE_STRUCTURE_TYPE_MODULE_DESC,
-            p_next: ptr::null(),
-            format: ZE_MODULE_FORMAT_NATIVE,
-            input_size: zebin_bytes.len(),
-            p_input_module: zebin_bytes.as_ptr(),
-            p_build_flags: ptr::null(),
-            p_constants: ptr::null(),
-        };
-        let (mut handle, mut build_log): (ze_module_handle_t, ze_module_build_log_handle_t) =
-            (ptr::null_mut(), ptr::null_mut());
-        // SAFETY: `ctx.inner.context` and `ctx.inner.device` are live handles; `desc.p_input_module` points to `zebin_bytes`.
-        let rc = unsafe {
-            (ctx.inner.lib.ze_module_create)(
-                ctx.inner.context,
-                ctx.inner.device,
-                &raw const desc,
-                &raw mut handle,
-                &raw mut build_log,
-            )
-        };
-        if rc != ZE_RESULT_SUCCESS {
-            return Err(L0Error::ModuleBuild {
-                code: rc,
-                log: read_and_destroy_build_log(ctx, build_log),
-            });
-        }
-        if !build_log.is_null() {
-            // SAFETY: `build_log` was returned by `zeModuleCreate` and is non-null.
-            unsafe {
-                let _ = (ctx.inner.lib.ze_module_build_log_destroy)(build_log);
-            }
-        }
+        let handle = create_raw_module(ctx, ZE_MODULE_FORMAT_NATIVE, zebin_bytes, None)?;
+        Ok(Self::from_raw_handle(ctx, handle, ze_info))
+    }
+
+    fn from_raw_handle(ctx: &L0Context, handle: ze_module_handle_t, ze_info: ZeInfo) -> Self {
         let kernels_by_name = ze_info
             .kernels
             .iter()
             .map(|k| (k.name.clone(), k.clone()))
             .collect();
-        Ok(Self {
+        Self {
             inner: Arc::new(ModuleInner {
                 ctx: ctx.clone(),
                 handle,
                 ze_info,
                 kernels_by_name,
             }),
-        })
+        }
     }
 
     /// Parsed `.ze_info` metadata for all kernels in this module.
@@ -540,6 +589,71 @@ impl Module {
             has_arg_schema: true,
         })
     }
+}
+
+fn create_raw_module(
+    ctx: &L0Context,
+    format: ze_module_format_t,
+    input_bytes: &[u8],
+    build_flags: Option<&CStr>,
+) -> L0Result<ze_module_handle_t> {
+    let desc = ze_module_desc_t {
+        stype: ZE_STRUCTURE_TYPE_MODULE_DESC,
+        p_next: ptr::null(),
+        format,
+        input_size: input_bytes.len(),
+        p_input_module: input_bytes.as_ptr(),
+        p_build_flags: build_flags.map_or(ptr::null(), CStr::as_ptr),
+        p_constants: ptr::null(),
+    };
+    let (mut handle, mut build_log): (ze_module_handle_t, ze_module_build_log_handle_t) =
+        (ptr::null_mut(), ptr::null_mut());
+    // SAFETY: `ctx.inner.context` and `ctx.inner.device` are live handles; `desc.p_input_module`
+    // points to `input_bytes` and `desc.p_build_flags` is either null or a valid NUL-terminated CStr.
+    let rc = unsafe {
+        (ctx.inner.lib.ze_module_create)(
+            ctx.inner.context,
+            ctx.inner.device,
+            &raw const desc,
+            &raw mut handle,
+            &raw mut build_log,
+        )
+    };
+    if rc != ZE_RESULT_SUCCESS {
+        return Err(L0Error::ModuleBuild {
+            code: rc,
+            log: read_and_destroy_build_log(ctx, build_log),
+        });
+    }
+    if !build_log.is_null() {
+        // SAFETY: `build_log` was returned by `zeModuleCreate` and is non-null.
+        unsafe {
+            let _ = (ctx.inner.lib.ze_module_build_log_destroy)(build_log);
+        }
+    }
+    Ok(handle)
+}
+
+fn get_native_binary(ctx: &L0Context, handle: ze_module_handle_t) -> L0Result<Vec<u8>> {
+    let mut size: usize = 0;
+    // SAFETY: `handle` is a live module handle; querying native binary byte length with null buffer.
+    let rc = unsafe {
+        (ctx.inner.lib.ze_module_get_native_binary)(handle, &raw mut size, ptr::null_mut())
+    };
+    ze_check("zeModuleGetNativeBinary(size)", rc)?;
+    if size == 0 {
+        return Err(L0Error::Zebin(
+            "zeModuleGetNativeBinary returned 0-byte native binary".into(),
+        ));
+    }
+    let mut buf = vec![0u8; size];
+    // SAFETY: `handle` is live and `buf` has capacity for `size` bytes.
+    let rc2 = unsafe {
+        (ctx.inner.lib.ze_module_get_native_binary)(handle, &raw mut size, buf.as_mut_ptr())
+    };
+    ze_check("zeModuleGetNativeBinary(data)", rc2)?;
+    buf.truncate(size);
+    Ok(buf)
 }
 
 fn read_and_destroy_build_log(ctx: &L0Context, build_log: ze_module_build_log_handle_t) -> String {
