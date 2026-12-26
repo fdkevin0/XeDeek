@@ -1,8 +1,9 @@
 //! Unit tests for `ModelConfig`, `ModelFamily`, `WeightQuant`, `ExpertQuant`, `TensorDType`, `AttnGateType`, and `DFlash2Config`.
 
 use xedeek_core::{
-    AttnGateType, DFlash2Config, ExpertQuant, ModelConfig, ModelFamily, ModelFamilyCapabilities,
-    RopeLlama3Params, RopeYarnParams, TensorDType, WeightQuant, XdgPaths,
+    AttnBias, AttnGateType, DFlash2Config, ExpertQuant, ModelConfig, ModelFamily,
+    ModelFamilyCapabilities, MoeConfig, MtpConfig, ResidualConfig, RopeLlama3Params,
+    RopeYarnParams, TensorDType, TokenMixerConfig, WeightQuant, XdgPaths,
 };
 
 fn assert_invalid(mut cfg: ModelConfig, mutate: impl FnOnce(&mut ModelConfig)) {
@@ -44,9 +45,13 @@ fn dense_and_eagle3_config_dimensions_and_validation() {
     dense.validate().unwrap();
     assert_qkv(&dense, 5120, 1024, 7168);
     assert_eq!(dense.kv_bytes_per_token(), 83_200);
-    assert!(!dense.family.is_eagle3() && !dense.norm_before_residual && dense.has_qk_norm);
+    assert!(
+        !dense.family.is_eagle3()
+            && !dense.residual.norm_before_residual
+            && dense.mixer.has_qk_norm
+    );
     assert_eq!(
-        (dense.qkv_input_dim, dense.effective_qkv_in_dim()),
+        (dense.mtp.qkv_input_dim, dense.effective_qkv_in_dim()),
         (0, 5120)
     );
     assert_eq!(dense.eagle_fc_in_dim(), 0);
@@ -55,22 +60,35 @@ fn dense_and_eagle3_config_dimensions_and_validation() {
         family: ModelFamily::Eagle3Draft,
         num_hidden_layers: 1,
         active_lm_head_vocab: 32_000,
-        norm_before_residual: true,
-        has_qk_norm: false,
-        qkv_input_dim: 10_240,
-        num_aux_layers: 3,
-        aux_layer_ids: [2, 20, 37, 0, 0, 0, 0, 0],
+        mixer: TokenMixerConfig {
+            has_qk_norm: false,
+            ..dense.mixer
+        },
+        residual: ResidualConfig {
+            norm_before_residual: true,
+            ..dense.residual
+        },
+        mtp: MtpConfig {
+            qkv_input_dim: 10_240,
+            num_aux_layers: 3,
+            aux_layer_ids: [2, 20, 37, 0, 0, 0, 0, 0],
+            ..MtpConfig::default()
+        },
         ..dense
     };
     eagle3.validate().unwrap();
-    assert!(eagle3.family.is_eagle3() && eagle3.norm_before_residual && !eagle3.has_qk_norm);
+    assert!(
+        eagle3.family.is_eagle3()
+            && eagle3.residual.norm_before_residual
+            && !eagle3.mixer.has_qk_norm
+    );
     assert_eq!(eagle3.effective_qkv_in_dim(), 10_240);
     assert_eq!(eagle3.eagle_fc_in_dim(), 15_360);
     assert_eq!(eagle3.kv_bytes_per_token(), 2 * 8 * 130);
 
     assert_invalid(dense, |c| c.active_lm_head_vocab = c.vocab_size + 1);
-    assert_invalid(eagle3, |c| c.num_aux_layers = 0);
-    assert_invalid(eagle3, |c| c.qkv_input_dim = c.hidden_size);
+    assert_invalid(eagle3, |c| c.mtp.num_aux_layers = 0);
+    assert_invalid(eagle3, |c| c.mtp.qkv_input_dim = c.hidden_size);
 }
 
 #[test]
@@ -80,17 +98,20 @@ fn flash_next_qwen4_looped_swa_and_role_ids() {
     assert_eq!(cfn.family, ModelFamily::FlashNextMoe);
     assert_eq!(cfn.num_full_attn_layers(), 12);
     assert!(cfn.is_gdn_layer(0) && cfn.is_gdn_layer(2) && !cfn.is_gdn_layer(3));
-    assert_eq!((cfn.num_experts, cfn.num_experts_per_tok), (512, 10));
-    assert_eq!(cfn.attn_gate_type, AttnGateType::Sigmoid);
+    assert_eq!(
+        (cfn.moe.num_experts, cfn.moe.num_experts_per_tok),
+        (512, 10)
+    );
+    assert_eq!(cfn.mixer.attn_gate_type, AttnGateType::Sigmoid);
     assert_eq!(cfn.effective_gdn_gate_type(), AttnGateType::Sigmoid);
-    assert_invalid(cfn, |c| c.num_experts_per_tok = c.num_experts + 1);
-    assert_invalid(cfn, |c| c.partial_rotary_dim = 63);
+    assert_invalid(cfn, |c| c.moe.num_experts_per_tok = c.moe.num_experts + 1);
+    assert_invalid(cfn, |c| c.mixer.partial_rotary_dim = 63);
 
     let mut fb = ModelConfig::qwen4_35b_a3b();
     fb.validate().unwrap();
-    fb.gdn_gate_type = AttnGateType::None;
+    fb.mixer.gdn_gate_type = AttnGateType::None;
     assert_eq!(fb.effective_gdn_gate_type(), AttnGateType::Sigmoid);
-    fb.gdn_gate_type = AttnGateType::Swish;
+    fb.mixer.gdn_gate_type = AttnGateType::Swish;
     assert_eq!(fb.effective_gdn_gate_type(), AttnGateType::Swish);
 
     let ink = ModelConfig {
@@ -100,18 +121,26 @@ fn flash_next_qwen4_looped_swa_and_role_ids() {
         intermediate_size: 1152,
         num_attention_heads: 24,
         num_key_value_heads: 8,
-        num_experts: 128,
-        num_experts_per_tok: 8,
-        moe_intermediate_size: 1152,
-        loop_start_layer: 6,
-        loop_end_layer: 18,
-        loop_count: 3,
+        residual: ResidualConfig {
+            loop_start_layer: 6,
+            loop_end_layer: 18,
+            loop_count: 3,
+            ..ResidualConfig::default()
+        },
+        moe: MoeConfig {
+            num_experts: 128,
+            num_experts_per_tok: 8,
+            moe_intermediate_size: 1152,
+            ..MoeConfig::default()
+        },
         ..ModelConfig::default()
     };
     ink.validate().unwrap();
     assert!(ink.family.is_moe() && ink.family.is_looped());
     assert_eq!((ink.num_hidden_layers, ink.logical_num_layers()), (24, 48));
-    assert_invalid(ink, |c| c.loop_start_layer = c.loop_end_layer);
+    assert_invalid(ink, |c| {
+        c.residual.loop_start_layer = c.residual.loop_end_layer;
+    });
 
     let goss = ModelConfig {
         family: ModelFamily::GptOssMoe,
@@ -121,11 +150,17 @@ fn flash_next_qwen4_looped_swa_and_role_ids() {
         num_attention_heads: 64,
         num_key_value_heads: 8,
         head_dim: 64,
-        num_experts: 32,
-        num_experts_per_tok: 4,
-        moe_intermediate_size: 2880,
-        swa_window_size: 128,
-        global_attn_stride: 2,
+        mixer: TokenMixerConfig {
+            swa_window_size: 128,
+            global_attn_stride: 2,
+            ..TokenMixerConfig::default()
+        },
+        moe: MoeConfig {
+            num_experts: 32,
+            num_experts_per_tok: 4,
+            moe_intermediate_size: 2880,
+            ..MoeConfig::default()
+        },
         ..ModelConfig::default()
     };
     goss.validate().unwrap();
@@ -207,7 +242,11 @@ fn model_family_strings_capabilities_quant_and_xdg_serde() {
     assert!(ExpertQuant::from_tensor_dtype(TensorDType::Q8_0).is_err());
 
     let cfg_def = ModelConfig::default();
-    assert!(!cfg_def.has_qkv_bias && cfg_def.rope_llama3.is_none());
+    assert_eq!(cfg_def.mixer.attn_bias, AttnBias::None);
+    assert!(!AttnBias::None.has_qkv() && !AttnBias::None.has_o());
+    assert!(AttnBias::QkvOnly.has_qkv() && !AttnBias::QkvOnly.has_o());
+    assert!(AttnBias::All.has_qkv() && AttnBias::All.has_o());
+    assert!(cfg_def.mixer.rope_llama3.is_none());
     let l3 = RopeLlama3Params {
         factor: 8.0,
         ..RopeLlama3Params::default()
@@ -250,15 +289,21 @@ fn mla_config_and_yarn_mscale_invariants() {
         num_attention_heads: 20,
         num_key_value_heads: 20,
         head_dim: 256,
-        num_experts: 64,
-        num_experts_per_tok: 4,
-        moe_intermediate_size: 1536,
-        q_lora_rank: 768,
-        kv_lora_rank: 512,
-        qk_nope_head_dim: 192,
-        qk_rope_head_dim: 64,
-        v_head_dim: 256,
-        first_k_dense_replace: 1,
+        mixer: TokenMixerConfig {
+            q_lora_rank: 768,
+            kv_lora_rank: 512,
+            qk_nope_head_dim: 192,
+            qk_rope_head_dim: 64,
+            v_head_dim: 256,
+            ..TokenMixerConfig::default()
+        },
+        moe: MoeConfig {
+            num_experts: 64,
+            num_experts_per_tok: 4,
+            moe_intermediate_size: 1536,
+            first_k_dense_replace: 1,
+            ..MoeConfig::default()
+        },
         ..ModelConfig::default()
     };
     glm.validate().expect("glm mla config valid");
@@ -274,15 +319,21 @@ fn mla_config_and_yarn_mscale_invariants() {
     let dsv3 = ModelConfig {
         num_hidden_layers: 61,
         head_dim: 192,
-        qk_nope_head_dim: 128,
-        v_head_dim: 128,
-        first_k_dense_replace: 3,
-        mscale_all_dim: 1.0,
-        rope_yarn: Some(RopeYarnParams {
-            factor: 40.0,
+        mixer: TokenMixerConfig {
+            qk_nope_head_dim: 128,
+            v_head_dim: 128,
             mscale_all_dim: 1.0,
-            ..RopeYarnParams::default()
-        }),
+            rope_yarn: Some(RopeYarnParams {
+                factor: 40.0,
+                mscale_all_dim: 1.0,
+                ..RopeYarnParams::default()
+            }),
+            ..glm.mixer
+        },
+        moe: MoeConfig {
+            first_k_dense_replace: 3,
+            ..glm.moe
+        },
         ..glm
     };
     dsv3.validate().expect("deepseek mla config valid");
@@ -292,7 +343,7 @@ fn mla_config_and_yarn_mscale_invariants() {
     assert_eq!(dsv3.mla_qk_head_dim(), 192);
     assert_eq!(dsv3.kv_bytes_per_token(), 61 * 672);
 
-    let yarn = dsv3.rope_yarn.expect("deepseek YaRN");
+    let yarn = dsv3.mixer.rope_yarn.expect("deepseek YaRN");
     let m = xedeek_core::yarn_get_mscale(40.0, 1.0);
     assert_near(m, 0.1 * 40.0f64.ln() + 1.0, 1e-12);
     assert_near(yarn.attention_factor(), 1.0, 1e-12);

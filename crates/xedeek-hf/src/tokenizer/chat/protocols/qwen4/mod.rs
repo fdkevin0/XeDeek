@@ -1,15 +1,8 @@
 use super::super::jinja::spaced_json;
 mod output;
+use super::{Result, Writer};
+use crate::tokenizer::TokenizerError;
 pub(super) use output::Output;
-pub(in crate::tokenizer::chat) const CONTROLS: &[&str] = &[
-    "<|im_start|>",
-    "<|im_end|>",
-    "<think>",
-    "</think>",
-    "<tool_call>",
-    "</tool_call>",
-];
-use super::{Result, TokenizerError, Writer};
 use serde_json::Value;
 use std::fmt::Write as _;
 
@@ -71,6 +64,7 @@ pub(super) fn encode(
         .iter()
         .rposition(|m| m.role == "user")
         .unwrap_or(0);
+    let preserve = opts.get("preserve_thinking").and_then(Value::as_bool) != Some(false);
     for (i, m) in w.messages.iter().enumerate() {
         let role = match m.role.as_str() {
             "developer" => "system",
@@ -80,7 +74,7 @@ pub(super) fn encode(
         w.control(&format!("<|im_start|>{role}\n"))?;
         if role == "assistant" {
             w.control("<think>")?;
-            if i >= last || opts.get("preserve_thinking").and_then(Value::as_bool) != Some(false) {
+            if i >= last || preserve {
                 w.data(m.reasoning_content.trim())?;
             }
             w.control("</think>")?;
@@ -96,10 +90,11 @@ pub(super) fn encode(
         })?;
         w.mark(i);
     }
-    w.control("<|im_start|>assistant\n<think>")?;
-    if effort == "off" {
-        w.control("</think>")?;
-    }
+    w.control(if effort == "off" {
+        "<|im_start|>assistant\n<think></think>"
+    } else {
+        "<|im_start|>assistant\n<think>"
+    })?;
     w.out.initially_in_think = effort != "off";
     Ok(())
 }

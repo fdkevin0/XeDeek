@@ -154,11 +154,11 @@ pub(crate) fn dispatch_gpt_oss_layers<S: ComputeSink + ?Sized>(
     let moe_cfg = MoeExecConfig {
         activation: MoeActivation::GptOssSwiGlu {
             alpha: GPT_OSS_SWIGLU_ALPHA,
-            limit: cfg.swiglu_limit,
+            limit: cfg.moe.swiglu_limit,
         },
         ..MoeExecConfig::from_model_cfg(
             cfg,
-            cfg.num_experts as usize,
+            cfg.moe.num_experts as usize,
             (ExpertQuant::Mxfp4G32, ExpertQuant::Mxfp4G32),
             m,
             false,
@@ -199,9 +199,9 @@ pub(crate) fn dispatch_gpt_oss_layers<S: ComputeSink + ?Sized>(
                 router_bias: lw.router_bias.opt_addr(),
                 out_ids: ws.d_router_ids.addr(),
                 out_wts: ws.d_router_wts.addr(),
-                num_experts: cfg.num_experts as i32,
+                num_experts: cfg.moe.num_experts as i32,
                 hidden,
-                top_k: cfg.num_experts_per_tok as i32,
+                top_k: cfg.moe.num_experts_per_tok as i32,
                 m: m_i32,
             },
             None,

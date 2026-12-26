@@ -198,8 +198,8 @@ impl CausalTarget for InklingRunner {
         ModelRuntimeInfo {
             model_name: self.model_name.clone(),
             max_ctx: self.max_ctx as i32,
-            hot_cap: self.cfg.num_experts as i32,
-            num_experts: self.cfg.num_experts as i32,
+            hot_cap: self.cfg.moe.num_experts as i32,
+            num_experts: self.cfg.moe.num_experts as i32,
             moe_quant: moe_quant.into(),
             vram_used_bytes: self.vram_bytes,
             vram_cap_bytes: self.vram_bytes,
@@ -287,10 +287,10 @@ pub(crate) fn inkling_ws_spec(
         cfg.hidden_size as usize,
         cfg.q_dim() as usize,
         cfg.kv_dim() as usize,
-        cfg.num_experts_per_tok as usize,
-        cfg.moe_intermediate_size as usize,
+        cfg.moe.num_experts_per_tok as usize,
+        cfg.moe.moe_intermediate_size as usize,
         cfg.active_lm_head_vocab as usize,
-        cfg.num_experts as usize,
+        cfg.moe.num_experts as usize,
     );
     let (qrgs, rank, pairs) = (
         max_qrgs.max(6560),

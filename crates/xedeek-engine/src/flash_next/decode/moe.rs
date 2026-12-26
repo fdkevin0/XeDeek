@@ -184,7 +184,7 @@ pub(crate) fn dispatch_resident_flash_moe<S: ComputeSink + ?Sized>(
     prefill_addrs: (u64, u64),
     (allow_fused, fuse_hc): (bool, bool),
 ) -> Result<bool, EngineError> {
-    let d_slot_row = ctx.d_slot_table + ((layer * (ctx.cfg.num_experts as usize) * 2) as u64);
+    let d_slot_row = ctx.d_slot_table + ((layer * (ctx.cfg.moe.num_experts as usize) * 2) as u64);
     let step = make_packed_step(
         ctx.cfg,
         &ctx.ws,
@@ -223,7 +223,7 @@ pub(crate) fn run_flash_moe_step(
     let fuse_hc = model.moe.layer_hot_cap(layer) > 0
         && allow_fused
         && model.moe.quants().1 == ExpertQuant::W4A16G128
-        && model.config.hc_count == 4;
+        && model.config.residual.hc_count == 4;
     let (h, ws, exp_b) = (
         model.config.hidden_size as usize,
         model.ws,

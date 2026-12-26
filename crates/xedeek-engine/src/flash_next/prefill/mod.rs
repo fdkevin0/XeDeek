@@ -83,7 +83,7 @@ pub(crate) fn prefill_with_hc(
     } else {
         max_lbl_window_tokens(
             model.config.hidden_size as usize,
-            model.config.num_experts_per_tok as usize,
+            model.config.moe.num_experts_per_tok as usize,
             model.ws.x_hc.alloc_bytes(),
             model.ws.moe_pair_out.alloc_bytes(),
         )

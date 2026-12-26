@@ -16,6 +16,42 @@ pub const IMAGE_PAD_TOKEN_ID: i32 = 248_056;
 /// Maximum number of fused decoder blocks supported in [`NemoChonkConfig`] (`64`).
 pub const NEMOCHONK_MAX_BLOCKS: usize = 64;
 
+/// Additive attention projection bias mode for `self_attn.{q,k,v,o}_proj`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AttnBias {
+    /// No additive attention projection biases.
+    #[default]
+    None,
+    /// Additive biases on `q_proj`, `k_proj`, and `v_proj` only (`Qwen2` / `Qwen2.5`).
+    QkvOnly,
+    /// Additive biases on `q_proj`, `k_proj`, `v_proj`, and `o_proj` (`gpt-oss`).
+    All,
+}
+
+impl AttnBias {
+    /// Constructs an [`AttnBias`] from QKV and output-projection bias flags.
+    #[must_use]
+    pub const fn from_flags(has_qkv: bool, has_o: bool) -> Self {
+        match (has_qkv, has_o) {
+            (_, true) => Self::All,
+            (true, false) => Self::QkvOnly,
+            (false, false) => Self::None,
+        }
+    }
+
+    /// Returns `true` if `q_proj`, `k_proj`, and `v_proj` carry additive biases.
+    #[must_use]
+    pub const fn has_qkv(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Returns `true` if `o_proj` carries an additive bias.
+    #[must_use]
+    pub const fn has_o(self) -> bool {
+        matches!(self, Self::All)
+    }
+}
+
 /// Token-mixing operator for a fused Mistral 5 (`NemoChonk`) decoder block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum NemoChonkMixerKind {
@@ -51,74 +87,198 @@ pub struct NemoChonkBlock {
     pub ffn_sublayer: u8,
 }
 
-/// Typed architecture parameters for Mistral 5 (`NemoChonk`) hybrid GDP/DSA + Latent MXFP4 MoE models.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NemoChonkConfig {
-    /// Number of fused decoder blocks (`40` for Nano).
-    pub num_blocks: u32,
-    /// Number of raw Megatron sublayers in `hybrid_layer_pattern` (`72` for Nano).
-    pub num_sublayers: u32,
-    /// Fixed-capacity fused block schedule (`blocks[..num_blocks as usize]`).
-    pub blocks: [NemoChonkBlock; NEMOCHONK_MAX_BLOCKS],
-    /// Number of parallel Wide Residual streams (`3`).
-    pub num_residual_streams: u32,
-    /// Wide Residual retention `max_forget` parameter (`0.1`).
-    pub wide_residual_max_forget: f32,
-    /// GDP query/key/value head count (`24`).
-    pub gdp_num_heads: u32,
-    /// GDP query/key per-head dimension (`128`).
-    pub gdp_qk_head_dim: u32,
-    /// GDP value per-head dimension (`64`).
-    pub gdp_v_head_dim: u32,
-    /// GDP Householder update steps per token (`3`).
-    pub gdp_num_householder: u32,
-    /// GDP causal depthwise conv1d kernel size (`4`).
-    pub gdp_conv_k: u32,
-    /// DSA Lightning Indexer top-k sparse budget (`2048`).
-    pub dsa_topk: u32,
-    /// DSA Lightning Indexer head count (`4`).
-    pub dsa_idx_heads: u32,
-    /// DSA Lightning Indexer head dimension (`128`).
-    pub dsa_idx_head_dim: u32,
-    /// DSA Lightning Indexer LayerNorm epsilon (`1e-6`).
-    pub dsa_idx_norm_eps: f32,
-    /// Latent MoE bottleneck projection width (`768`).
-    pub moe_latent_dim: u32,
-    /// Clamped squared-ReLU tanh clamp scale (`16.0`).
-    pub relu2_clamp_scale: f32,
-    /// Whether `router_biases` are added to raw logits (`true`) or sigmoid scores (`false`).
-    pub router_bias_on_logits: bool,
-    /// Built-in sequential MTP speculation depth (`3`; `0` when absent).
-    pub mtp_depth: u32,
+define_config_with_defaults! {
+    /// Typed architecture parameters for Mistral 5 (`NemoChonk`) hybrid GDP/DSA + Latent MXFP4 MoE models.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct NemoChonkConfig {
+        /// Number of fused decoder blocks (`40` for Nano).
+        pub num_blocks: u32 = 0,
+        /// Number of raw Megatron sublayers in `hybrid_layer_pattern` (`72` for Nano).
+        pub num_sublayers: u32 = 0,
+        /// Fixed-capacity fused block schedule (`blocks[..num_blocks as usize]`).
+        pub blocks: [NemoChonkBlock; NEMOCHONK_MAX_BLOCKS] =
+            [NemoChonkBlock::default(); NEMOCHONK_MAX_BLOCKS],
+        /// Number of parallel Wide Residual streams (`3`).
+        pub num_residual_streams: u32 = 3,
+        /// Wide Residual retention `max_forget` parameter (`0.1`).
+        pub wide_residual_max_forget: f32 = 0.1,
+        /// GDP query/key/value head count (`24`).
+        pub gdp_num_heads: u32 = 0,
+        /// GDP query/key per-head dimension (`128`).
+        pub gdp_qk_head_dim: u32 = 0,
+        /// GDP value per-head dimension (`64`).
+        pub gdp_v_head_dim: u32 = 0,
+        /// GDP Householder update steps per token (`3`).
+        pub gdp_num_householder: u32 = 3,
+        /// GDP causal depthwise conv1d kernel size (`4`).
+        pub gdp_conv_k: u32 = 4,
+        /// DSA Lightning Indexer top-k sparse budget (`2048`).
+        pub dsa_topk: u32 = 0,
+        /// DSA Lightning Indexer head count (`4`).
+        pub dsa_idx_heads: u32 = 0,
+        /// DSA Lightning Indexer head dimension (`128`).
+        pub dsa_idx_head_dim: u32 = 0,
+        /// DSA Lightning Indexer LayerNorm epsilon (`1e-6`).
+        pub dsa_idx_norm_eps: f32 = 1e-6,
+        /// Latent MoE bottleneck projection width (`768`).
+        pub moe_latent_dim: u32 = 0,
+        /// Clamped squared-ReLU tanh clamp scale (`16.0`).
+        pub relu2_clamp_scale: f32 = 16.0,
+        /// Whether `router_biases` are added to raw logits (`true`) or sigmoid scores (`false`).
+        pub router_bias_on_logits: bool = false,
+    }
 }
 
-impl NemoChonkConfig {
-    /// Zeroed/default sentinel used on non-NemoChonk [`ModelConfig`] instances.
-    pub const DEFAULT: Self = Self {
-        num_blocks: 0,
-        num_sublayers: 0,
-        blocks: [NemoChonkBlock {
-            mixer: NemoChonkMixerKind::Gdp,
-            ffn: NemoChonkFfnKind::None,
-            mixer_sublayer: 0,
-            ffn_sublayer: 0,
-        }; NEMOCHONK_MAX_BLOCKS],
-        num_residual_streams: 3,
-        wide_residual_max_forget: 0.1,
-        gdp_num_heads: 0,
-        gdp_qk_head_dim: 0,
-        gdp_v_head_dim: 0,
-        gdp_num_householder: 3,
-        gdp_conv_k: 4,
-        dsa_topk: 0,
-        dsa_idx_heads: 0,
-        dsa_idx_head_dim: 0,
-        dsa_idx_norm_eps: 1e-6,
-        moe_latent_dim: 0,
-        relu2_clamp_scale: 16.0,
-        router_bias_on_logits: false,
-        mtp_depth: 0,
-    };
+define_config_with_defaults! {
+    /// Attention, GDN, QSA, MLA, and RoPE token-mixing parameters on [`ModelConfig`].
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct TokenMixerConfig {
+        /// `true` for per-head QK-norm, `false` otherwise.
+        pub has_qk_norm: bool = true,
+        /// Additive attention projection bias mode (`None`, `QkvOnly`, or `All`).
+        pub attn_bias: AttnBias = AttnBias::None,
+        /// Sliding-window attention size (`0` = full).
+        pub swa_window_size: u32 = 0,
+        /// Global attention stride.
+        pub global_attn_stride: u32 = 0,
+        /// Stride of full-attention layers (`4` -> 3 GDN : 1 Full).
+        pub full_attn_stride: u32 = 0,
+        /// Full-attention output gate activation.
+        pub attn_gate_type: AttnGateType = AttnGateType::None,
+        /// QK clip threshold (`0.0` = disabled).
+        pub qk_clip: f32 = 0.0,
+        /// Relative position bias clip (`0.0` = disabled).
+        pub rel_pos_clip: f32 = 0.0,
+        /// Short conv tap count.
+        pub sconv_taps: u32 = 0,
+        /// GDN key head count.
+        pub gdn_num_k_heads: u32 = 0,
+        /// GDN value head count.
+        pub gdn_num_v_heads: u32 = 0,
+        /// GDN head dimension.
+        pub gdn_head_dim: u32 = 0,
+        /// GDN conv1d kernel size.
+        pub gdn_conv_k: u32 = 0,
+        /// GDN (`linear_attn`) output gate activation (`None` falls back to `attn_gate_type`).
+        pub gdn_gate_type: AttnGateType = AttnGateType::None,
+        /// QSA indexer head count.
+        pub qsa_indexer_heads: u32 = 0,
+        /// QSA indexer head dimension.
+        pub qsa_indexer_head_dim: u32 = 0,
+        /// QSA compression factor.
+        pub qsa_compress: u32 = 0,
+        /// QSA sparse budget.
+        pub qsa_budget: u32 = 0,
+        /// Query LoRA compression rank (`768` GLM-4.7-Flash, `1536` DeepSeek-V3).
+        pub q_lora_rank: u32 = 0,
+        /// KV latent compression rank (`512`).
+        pub kv_lora_rank: u32 = 0,
+        /// Non-RoPE query/key head dimension (`192` GLM-4.7-Flash, `128` DeepSeek-V3).
+        pub qk_nope_head_dim: u32 = 0,
+        /// RoPE query/key head dimension (`64`).
+        pub qk_rope_head_dim: u32 = 0,
+        /// Value head dimension (`256` GLM-4.7-Flash, `128` DeepSeek-V3).
+        pub v_head_dim: u32 = 0,
+        /// Partial RoPE dimension (`0` = full `head_dim`).
+        pub partial_rotary_dim: u32 = 0,
+        /// Whether MLA RoPE pairs even/odd interleaved channels (`true` for GLM-4.7-Flash & DeepSeek-V3).
+        pub rope_interleave: bool = false,
+        /// DeepSeek-V3 YaRN `mscale_all_dim` exponent (`1.0` DeepSeek-V3, `0.0` GLM-4.7-Flash).
+        pub mscale_all_dim: f32 = 0.0,
+        /// Optional YaRN long-context RoPE parameters (`None` = standard RoPE).
+        pub rope_yarn: Option<RopeYarnParams> = None,
+        /// Optional Llama-3.1 smooth wavelength RoPE scaling parameters (`None` = disabled).
+        pub rope_llama3: Option<RopeLlama3Params> = None,
+        /// Optional pre-baked per-dimension RoPE wavelength divisors (`rope_freqs.weight` in GGUF).
+        pub rope_freqs: Option<RopeFreqs> = None,
+    }
+}
+
+define_config_with_defaults! {
+    /// Residual topology, looped schedule, Hyper-Connections, PLE, and output softcap parameters.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct ResidualConfig {
+        /// `true` if hidden norm is applied before the residual add.
+        pub norm_before_residual: bool = false,
+        /// Hyper-Connections stream count.
+        pub hc_count: u32 = 0,
+        /// Hyper-Connections low-rank dimension.
+        pub hc_lowrank: u32 = 0,
+        /// AttnRes block boundary stride.
+        pub attnres_block_size: u32 = 0,
+        /// First physical layer in the looped core.
+        pub loop_start_layer: u32 = 0,
+        /// Exclusive end physical layer in the looped core.
+        pub loop_end_layer: u32 = 0,
+        /// Loop pass count.
+        pub loop_count: u32 = 1,
+        /// Cross-pass controller rank.
+        pub controller_rank: u32 = 0,
+        /// PLE layer index.
+        pub ple_layer: u32 = 0,
+        /// PLE n-gram length.
+        pub ple_ngram: u32 = 0,
+        /// PLE head count.
+        pub ple_heads: u32 = 0,
+        /// PLE per-head dimension.
+        pub ple_dim: u32 = 0,
+        /// Final logit softcap (`0.0` = disabled).
+        pub final_logit_softcap: f32 = 0.0,
+    }
+}
+
+define_config_with_defaults! {
+    /// Sparse Mixture-of-Experts routing, sizing, and activation-cap parameters.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct MoeConfig {
+        /// Total routed experts per MoE layer.
+        pub num_experts: u32 = 0,
+        /// Active experts per token (`top_k`).
+        pub num_experts_per_tok: u32 = 0,
+        /// Per-expert MLP intermediate size.
+        pub moe_intermediate_size: u32 = 0,
+        /// `true` to renormalize top-k routing probabilities.
+        pub norm_topk_prob: bool = true,
+        /// Sparse MoE layer stride.
+        pub decoder_sparse_step: u32 = 1,
+        /// Number of shared experts.
+        pub num_shared_experts: u32 = 0,
+        /// Shared expert intermediate width.
+        pub shared_inter: u32 = 0,
+        /// Softcap for SwiGLU gate (`0.0` = uncapped).
+        pub swiglu_gate_cap: f32 = 0.0,
+        /// Softcap for SwiGLU up (`0.0` = uncapped).
+        pub swiglu_up_cap: f32 = 0.0,
+        /// Clamped SwiGLU limit (`7.0` for `gpt-oss`; `0.0` disables clamping).
+        pub swiglu_limit: f32 = 0.0,
+        /// MoE routing scale factor (must be `> 0.0`).
+        pub route_scale: f32 = 1.0,
+        /// `true` for sigmoid router, `false` for softmax router.
+        pub router_use_sigmoid: bool = false,
+        /// Number of leading dense MLP layers before Sparse MoE begins (`1` GLM, `3` DeepSeek).
+        pub first_k_dense_replace: u32 = 0,
+        /// `noaux_tc` MoE router expert group count (`1` GLM, `8` DeepSeek).
+        pub n_group: u32 = 1,
+        /// `noaux_tc` MoE router retained group count (`1` GLM, `4` DeepSeek).
+        pub topk_group: u32 = 1,
+        /// `noaux_tc` MoE routed weight scaling factor (`1.8` GLM, `2.5` DeepSeek).
+        pub routed_scaling_factor: f32 = 1.0,
+    }
+}
+
+define_config_with_defaults! {
+    /// Multi-Token Prediction (`MTP`) and speculative feature-fusion (`EAGLE-3` / `DFlash`) metadata.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct MtpConfig {
+        /// Explicit QKV input dimension (`0` defaults to `hidden_size`).
+        pub qkv_input_dim: u32 = 0,
+        /// Number of auxiliary target layers fused by EAGLE-3 / DFlash.
+        pub num_aux_layers: u32 = 0,
+        /// Auxiliary target layer indices.
+        pub aux_layer_ids: [u32; EAGLE3_MAX_AUX_LAYERS] = [0; EAGLE3_MAX_AUX_LAYERS],
+        /// Built-in sequential MTP speculation depth (`3` for NemoChonk; `0` when absent).
+        pub depth: u32 = 0,
+    }
 }
 
 const fn nemochonk_dsa_blocks(nc: &NemoChonkConfig) -> u32 {
@@ -135,7 +295,7 @@ const fn nemochonk_dsa_blocks(nc: &NemoChonkConfig) -> u32 {
 }
 
 fn validate_nemochonk(cfg: &ModelConfig) -> Result<(), CoreError> {
-    let nc = &cfg.nemochonk;
+    let (nc, moe) = (&cfg.nemochonk, &cfg.moe);
     ensure_cfg(
         nc.num_blocks > 0
             && nc.num_blocks == cfg.num_hidden_layers
@@ -163,8 +323,8 @@ fn validate_nemochonk(cfg: &ModelConfig) -> Result<(), CoreError> {
             && cfg.hidden_size > 0
             && cfg.hidden_size <= 4096
             && cfg.hidden_size.is_multiple_of(64)
-            && (1..=512).contains(&cfg.num_experts)
-            && (1..=16).contains(&cfg.num_experts_per_tok),
+            && (1..=512).contains(&moe.num_experts)
+            && (1..=16).contains(&moe.num_experts_per_tok),
         "Invalid NemoChonk ModelConfig parameters",
     )
 }
@@ -339,7 +499,7 @@ impl core::fmt::Display for ModelFamily {
 }
 
 define_config_with_defaults! {
-    /// Unified runtime configuration for Qwen3, EAGLE-3, Sparse MoE, Inkling, Qwen3.8, GptOss, and MLA models.
+    /// Unified runtime configuration for Qwen3, EAGLE-3, Sparse MoE, Inkling, Qwen3.8, GptOss, MLA, and NemoChonk models.
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct ModelConfig {
         /// Model architecture family (makes mutually incompatible extensions unrepresentable).
@@ -368,162 +528,26 @@ define_config_with_defaults! {
         pub rope_theta: f32 = 1_000_000.0,
         /// `true` if embeddings are tied to LM head.
         pub tie_word_embeddings: bool = false,
-
-        // EAGLE-3 metadata
-        /// `true` if hidden norm is applied before the residual add.
-        pub norm_before_residual: bool = false,
-        /// `true` for QK-norm, `false` otherwise.
-        pub has_qk_norm: bool = true,
-        /// Explicit QKV input dimension (`0` defaults to `hidden_size`).
-        pub qkv_input_dim: u32 = 0,
-        /// Number of auxiliary target layers fused by EAGLE-3.
-        pub num_aux_layers: u32 = 0,
-        /// Auxiliary target layer indices.
-        pub aux_layer_ids: [u32; EAGLE3_MAX_AUX_LAYERS] = [0; EAGLE3_MAX_AUX_LAYERS],
-
-        // Sparse MoE metadata
-        /// Total routed experts per MoE layer.
-        pub num_experts: u32 = 0,
-        /// Active experts per token (`top_k`).
-        pub num_experts_per_tok: u32 = 0,
-        /// Per-expert MLP intermediate size.
-        pub moe_intermediate_size: u32 = 0,
-        /// `true` to renormalize top-k routing probabilities.
-        pub norm_topk_prob: bool = true,
-        /// Sparse MoE layer stride.
-        pub decoder_sparse_step: u32 = 1,
-        /// Number of shared experts.
-        pub num_shared_experts: u32 = 0,
-
-        // Looped / Inkling-2-Mini metadata
-        /// First physical layer in the looped core.
-        pub loop_start_layer: u32 = 0,
-        /// Exclusive end physical layer in the looped core.
-        pub loop_end_layer: u32 = 0,
-        /// Loop pass count.
-        pub loop_count: u32 = 1,
-        /// Sliding-window attention size (`0` = full).
-        pub swa_window_size: u32 = 0,
-        /// Global attention stride.
-        pub global_attn_stride: u32 = 0,
-        /// Short conv tap count.
-        pub sconv_taps: u32 = 0,
-        /// Cross-pass controller rank.
-        pub controller_rank: u32 = 0,
-        /// Softcap for SwiGLU gate (`0.0` = uncapped).
-        pub swiglu_gate_cap: f32 = 0.0,
-        /// Softcap for SwiGLU up (`0.0` = uncapped).
-        pub swiglu_up_cap: f32 = 0.0,
-        /// Final logit softcap (`0.0` = disabled).
-        pub final_logit_softcap: f32 = 0.0,
-        /// QK clip threshold (`0.0` = disabled).
-        pub qk_clip: f32 = 0.0,
-        /// Relative position bias clip (`0.0` = disabled).
-        pub rel_pos_clip: f32 = 0.0,
-        /// MoE routing scale factor (must be `> 0.0`).
-        pub route_scale: f32 = 1.0,
-        /// `true` for sigmoid router, `false` for softmax router.
-        pub router_use_sigmoid: bool = false,
-        /// AttnRes block boundary stride.
-        pub attnres_block_size: u32 = 0,
-
-        // Qwen3.8 / Qwen4 hybrid GDN metadata
-        /// Stride of full-attention layers (`4` -> 3 GDN : 1 Full).
-        pub full_attn_stride: u32 = 0,
-        /// GDN key head count.
-        pub gdn_num_k_heads: u32 = 0,
-        /// GDN value head count.
-        pub gdn_num_v_heads: u32 = 0,
-        /// GDN head dimension.
-        pub gdn_head_dim: u32 = 0,
-        /// GDN conv1d kernel size.
-        pub gdn_conv_k: u32 = 0,
-        /// Partial RoPE dimension (`0` = full `head_dim`).
-        pub partial_rotary_dim: u32 = 0,
-        /// Full-attention output gate activation.
-        pub attn_gate_type: AttnGateType = AttnGateType::None,
-        /// GDN (`linear_attn`) output gate activation (`None` falls back to `attn_gate_type`).
-        pub gdn_gate_type: AttnGateType = AttnGateType::None,
-        /// QSA indexer head count.
-        pub qsa_indexer_heads: u32 = 0,
-        /// QSA indexer head dimension.
-        pub qsa_indexer_head_dim: u32 = 0,
-        /// QSA compression factor.
-        pub qsa_compress: u32 = 0,
-        /// QSA sparse budget.
-        pub qsa_budget: u32 = 0,
-        /// Hyper-Connections stream count.
-        pub hc_count: u32 = 0,
-        /// Hyper-Connections low-rank dimension.
-        pub hc_lowrank: u32 = 0,
-        /// Shared expert intermediate width.
-        pub shared_inter: u32 = 0,
-        /// PLE layer index.
-        pub ple_layer: u32 = 0,
-        /// PLE n-gram length.
-        pub ple_ngram: u32 = 0,
-        /// PLE head count.
-        pub ple_heads: u32 = 0,
-        /// PLE per-head dimension.
-        pub ple_dim: u32 = 0,
-
-        // GptOss / Qwen2 / Llama-3.1 extensions
-        /// Whether `self_attn.{q,k,v,o}_proj` carry additive FP16 biases (`gpt-oss`).
-        pub has_attention_bias: bool = false,
-        /// Whether `self_attn.{q,k,v}_proj` carry additive FP16 biases without `o_proj` bias (`Qwen2/2.5`).
-        pub has_qkv_bias: bool = false,
-        /// Clamped SwiGLU limit (`7.0` for `gpt-oss`; `0.0` disables clamping).
-        pub swiglu_limit: f32 = 0.0,
-        /// Optional YaRN long-context RoPE parameters (`None` = standard RoPE).
-        pub rope_yarn: Option<RopeYarnParams> = None,
-        /// Optional Llama-3.1 smooth wavelength RoPE scaling parameters (`None` = disabled).
-        pub rope_llama3: Option<RopeLlama3Params> = None,
-        /// Optional pre-baked per-dimension RoPE wavelength divisors (`rope_freqs.weight` in GGUF).
-        pub rope_freqs: Option<RopeFreqs> = None,
-
-        // Unified MLA (`GLM-4.7-Flash` / `DeepSeek-V3`) extensions
-        /// Query LoRA compression rank (`768` GLM-4.7-Flash, `1536` DeepSeek-V3).
-        pub q_lora_rank: u32 = 0,
-        /// KV latent compression rank (`512`).
-        pub kv_lora_rank: u32 = 0,
-        /// Non-RoPE query/key head dimension (`192` GLM-4.7-Flash, `128` DeepSeek-V3).
-        pub qk_nope_head_dim: u32 = 0,
-        /// RoPE query/key head dimension (`64`).
-        pub qk_rope_head_dim: u32 = 0,
-        /// Value head dimension (`256` GLM-4.7-Flash, `128` DeepSeek-V3).
-        pub v_head_dim: u32 = 0,
-        /// Number of leading dense MLP layers before Sparse MoE begins (`1` GLM, `3` DeepSeek).
-        pub first_k_dense_replace: u32 = 0,
-        /// `noaux_tc` MoE router expert group count (`1` GLM, `8` DeepSeek).
-        pub n_group: u32 = 1,
-        /// `noaux_tc` MoE router retained group count (`1` GLM, `4` DeepSeek).
-        pub topk_group: u32 = 1,
-        /// `noaux_tc` MoE routed weight scaling factor (`1.8` GLM, `2.5` DeepSeek).
-        pub routed_scaling_factor: f32 = 1.0,
-        /// Whether MLA RoPE pairs even/odd interleaved channels (`true` for GLM-4.7-Flash & DeepSeek-V3).
-        pub rope_interleave: bool = false,
-        /// DeepSeek-V3 YaRN `mscale_all_dim` exponent (`1.0` DeepSeek-V3, `0.0` GLM-4.7-Flash).
-        pub mscale_all_dim: f32 = 0.0,
-
-        // Mistral 5 (NemoChonk) extensions
+        /// Attention, GDN, QSA, MLA, and RoPE token-mixing configuration.
+        pub mixer: TokenMixerConfig,
+        /// Residual stream, looped schedule, Hyper-Connections, PLE, and softcap configuration.
+        pub residual: ResidualConfig,
+        /// Sparse Mixture-of-Experts routing, sizing, and activation-cap configuration.
+        pub moe: MoeConfig,
+        /// Multi-Token Prediction and speculative feature-fusion configuration.
+        pub mtp: MtpConfig,
         /// Mistral 5 (`NemoChonk`) hybrid GDP/DSA + Wide Residual + Latent MXFP4 MoE configuration.
-        pub nemochonk: NemoChonkConfig = NemoChonkConfig::DEFAULT,
+        pub nemochonk: NemoChonkConfig,
     }
 }
 
 impl ModelConfig {
-    /// Returns this configuration's concrete [`ModelFamily`].
-    #[must_use]
-    pub const fn model_family(&self) -> ModelFamily {
-        self.family
-    }
-
     /// Returns the effective GDN (`linear_attn`) output gate activation, falling back to
-    /// `attn_gate_type` when `gdn_gate_type` is unset (`AttnGateType::None`).
+    /// `mixer.attn_gate_type` when `mixer.gdn_gate_type` is unset (`AttnGateType::None`).
     #[must_use]
     pub const fn effective_gdn_gate_type(&self) -> AttnGateType {
-        match self.gdn_gate_type {
-            AttnGateType::None => self.attn_gate_type,
+        match self.mixer.gdn_gate_type {
+            AttnGateType::None => self.mixer.attn_gate_type,
             other => other,
         }
     }
@@ -549,29 +573,29 @@ impl ModelConfig {
     /// GDN fused QKV width `(2 * gdn_num_k_heads + gdn_num_v_heads) * gdn_head_dim`.
     #[must_use]
     pub const fn gdn_qkv_dim(&self) -> u32 {
-        (2 * self.gdn_num_k_heads + self.gdn_num_v_heads) * self.gdn_head_dim
+        (2 * self.mixer.gdn_num_k_heads + self.mixer.gdn_num_v_heads) * self.mixer.gdn_head_dim
     }
 
     /// GDN value projection width `gdn_num_v_heads * gdn_head_dim`.
     #[must_use]
     pub const fn gdn_v_dim(&self) -> u32 {
-        self.gdn_num_v_heads * self.gdn_head_dim
+        self.mixer.gdn_num_v_heads * self.mixer.gdn_head_dim
     }
 
     /// Returns `true` if `layer_idx` uses Gated DeltaNet instead of full/QSA attention.
     #[must_use]
     pub const fn is_gdn_layer(&self, layer_idx: u32) -> bool {
         self.family.is_qwen38()
-            && self.full_attn_stride > 1
-            && !(layer_idx + 1).is_multiple_of(self.full_attn_stride)
+            && self.mixer.full_attn_stride > 1
+            && !(layer_idx + 1).is_multiple_of(self.mixer.full_attn_stride)
     }
 
     /// Returns `true` when `layer_idx` uses sliding-window attention (`GptOssMoe` / `Inkling`).
     #[must_use]
     pub const fn is_swa_layer(&self, layer_idx: u32) -> bool {
-        self.swa_window_size > 0
-            && self.global_attn_stride > 1
-            && !(layer_idx + 1).is_multiple_of(self.global_attn_stride)
+        self.mixer.swa_window_size > 0
+            && self.mixer.global_attn_stride > 1
+            && !(layer_idx + 1).is_multiple_of(self.mixer.global_attn_stride)
     }
 
     /// Number of layers that maintain a full-attention KV cache.
@@ -581,22 +605,22 @@ impl ModelConfig {
             return nemochonk_dsa_blocks(&self.nemochonk);
         }
         if matches!(self.family, ModelFamily::GptOssMoe)
-            && self.swa_window_size > 0
-            && self.global_attn_stride > 1
+            && self.mixer.swa_window_size > 0
+            && self.mixer.global_attn_stride > 1
         {
-            return self.num_hidden_layers / self.global_attn_stride;
+            return self.num_hidden_layers / self.mixer.global_attn_stride;
         }
-        if !self.family.is_qwen38() || self.full_attn_stride <= 1 {
+        if !self.family.is_qwen38() || self.mixer.full_attn_stride <= 1 {
             return self.logical_num_layers();
         }
-        self.num_hidden_layers / self.full_attn_stride
+        self.num_hidden_layers / self.mixer.full_attn_stride
     }
 
-    /// Effective input width of the QKV projection (`qkv_input_dim` if non-zero, else `hidden_size`).
+    /// Effective input width of the QKV projection (`mtp.qkv_input_dim` if non-zero, else `hidden_size`).
     #[must_use]
     pub const fn effective_qkv_in_dim(&self) -> u32 {
-        if self.qkv_input_dim != 0 {
-            self.qkv_input_dim
+        if self.mtp.qkv_input_dim != 0 {
+            self.mtp.qkv_input_dim
         } else {
             self.hidden_size
         }
@@ -609,56 +633,43 @@ impl ModelConfig {
         }
     }
 
-    /// Active auxiliary target layer indices (`&self.aux_layer_ids[..count]`).
+    /// Active auxiliary target layer indices (`&self.mtp.aux_layer_ids[..count]`).
     #[must_use]
     pub fn aux_layers(&self) -> &[u32] {
-        let count = (self.num_aux_layers as usize).min(self.aux_layer_ids.len());
-        &self.aux_layer_ids[..count]
+        let count = (self.mtp.num_aux_layers as usize).min(self.mtp.aux_layer_ids.len());
+        &self.mtp.aux_layer_ids[..count]
     }
 
     /// Input width of the EAGLE-3 feature-fusion FC layer (`0` for non-EAGLE-3 models).
     #[must_use]
     pub const fn eagle_fc_in_dim(&self) -> u32 {
         if self.family.is_eagle3() {
-            self.num_aux_layers * self.hidden_size
+            self.mtp.num_aux_layers * self.hidden_size
         } else {
             0
         }
     }
 
-    /// Grouped-query attention ratio `num_attention_heads / num_key_value_heads`
-    /// (`0` if `num_key_value_heads == 0`).
-    #[must_use]
-    pub const fn gqa_ratio(&self) -> u32 {
-        if self.num_key_value_heads == 0 {
-            return 0;
-        }
-        self.num_attention_heads / self.num_key_value_heads
-    }
-
     /// Total logical layers executed per token (accounting for looped cores).
     #[must_use]
     pub const fn logical_num_layers(&self) -> u32 {
-        if !self.family.is_looped()
-            || self.loop_count <= 1
-            || self.loop_end_layer <= self.loop_start_layer
-        {
+        let r = &self.residual;
+        if !self.family.is_looped() || r.loop_count <= 1 || r.loop_end_layer <= r.loop_start_layer {
             return self.num_hidden_layers;
         }
-        self.num_hidden_layers
-            + (self.loop_count - 1) * (self.loop_end_layer - self.loop_start_layer)
+        self.num_hidden_layers + (r.loop_count - 1) * (r.loop_end_layer - r.loop_start_layer)
     }
 
     /// Returns `true` when `layer_idx` uses a dense SwiGLU MLP instead of Sparse MoE (`MlaMoe`).
     #[must_use]
     pub const fn is_dense_mlp_layer(&self, layer_idx: u32) -> bool {
-        self.family.is_mla() && layer_idx < self.first_k_dense_replace
+        self.family.is_mla() && layer_idx < self.moe.first_k_dense_replace
     }
 
     /// Total MLA Q/K head dimension (`qk_nope_head_dim + qk_rope_head_dim`).
     #[must_use]
     pub const fn mla_qk_head_dim(&self) -> u32 {
-        self.qk_nope_head_dim + self.qk_rope_head_dim
+        self.mixer.qk_nope_head_dim + self.mixer.qk_rope_head_dim
     }
 
     /// Effective MLA attention softmax scale (`(d_nope + d_rope)^(-0.5) * mscale_attn^2`).
@@ -666,7 +677,10 @@ impl ModelConfig {
     pub fn mla_softmax_scale(&self) -> f32 {
         let qk = f64::from(self.mla_qk_head_dim().max(1));
         let base = 1.0 / qk.sqrt();
-        let mult = self.rope_yarn.map_or(1.0, |y| y.softmax_scale_multiplier());
+        let mult = self
+            .mixer
+            .rope_yarn
+            .map_or(1.0, |y| y.softmax_scale_multiplier());
         (base * mult) as f32
     }
 
@@ -685,6 +699,7 @@ impl ModelConfig {
 
     /// Validates all dimensional, alignment, MoE, looped, EAGLE-3, Qwen3.8, and MLA invariants.
     pub fn validate(&self) -> Result<(), CoreError> {
+        let (m, r, moe) = (&self.mixer, &self.residual, &self.moe);
         let align = if matches!(self.family, ModelFamily::GptOssMoe) {
             64
         } else {
@@ -718,12 +733,12 @@ impl ModelConfig {
 
         if self.family.is_moe() {
             ensure_cfg(
-                self.num_experts > 0
-                    && self.num_experts_per_tok > 0
-                    && self.num_experts_per_tok <= self.num_experts
-                    && self.moe_intermediate_size > 0
-                    && self.moe_intermediate_size.is_multiple_of(align)
-                    && self.decoder_sparse_step > 0,
+                moe.num_experts > 0
+                    && moe.num_experts_per_tok > 0
+                    && moe.num_experts_per_tok <= moe.num_experts
+                    && moe.moe_intermediate_size > 0
+                    && moe.moe_intermediate_size.is_multiple_of(align)
+                    && moe.decoder_sparse_step > 0,
                 "Invalid MoE ModelConfig fields",
             )?;
             ensure_cfg(
@@ -740,29 +755,27 @@ impl ModelConfig {
         let non_neg = [
             self.rms_norm_eps,
             self.rope_theta,
-            self.swiglu_gate_cap,
-            self.swiglu_up_cap,
-            self.swiglu_limit,
-            self.final_logit_softcap,
-            self.qk_clip,
-            self.rel_pos_clip,
-            self.mscale_all_dim,
+            moe.swiglu_gate_cap,
+            moe.swiglu_up_cap,
+            moe.swiglu_limit,
+            r.final_logit_softcap,
+            m.qk_clip,
+            m.rel_pos_clip,
+            m.mscale_all_dim,
         ];
         ensure_cfg(
             non_neg.into_iter().all(|v| v.is_finite() && v >= 0.0)
-                && [self.route_scale, self.routed_scaling_factor]
+                && [moe.route_scale, moe.routed_scaling_factor]
                     .into_iter()
                     .all(|v| v.is_finite() && v > 0.0),
             "Invalid softcap, norm/rope parameter, or routing scale in ModelConfig",
         )?;
 
-        if let Some(ref rf) = self.rope_freqs {
-            let eff_rot_dim = if self.family.is_mla() {
-                self.qk_rope_head_dim
-            } else if self.partial_rotary_dim > 0 {
-                self.partial_rotary_dim
-            } else {
-                self.head_dim
+        if let Some(ref rf) = m.rope_freqs {
+            let eff_rot_dim = match (self.family.is_mla(), m.partial_rotary_dim) {
+                (true, _) => m.qk_rope_head_dim,
+                (false, d) if d > 0 => d,
+                _ => self.head_dim,
             } as usize;
             ensure_cfg(
                 rf.is_valid_for_rot_dim(eff_rot_dim),
@@ -774,6 +787,7 @@ impl ModelConfig {
     }
 
     fn validate_family_extensions(&self) -> Result<(), CoreError> {
+        let (m, r, moe, mtp) = (&self.mixer, &self.residual, &self.moe, &self.mtp);
         let max_aux = EAGLE3_MAX_AUX_LAYERS as u32;
         if self.family.is_eagle3() {
             let two_hidden = self
@@ -783,73 +797,67 @@ impl ModelConfig {
                     "ModelConfig EAGLE-3 hidden_size overflow",
                 ))?;
             ensure_cfg(
-                self.num_aux_layers > 0
-                    && self.num_aux_layers <= max_aux
+                mtp.num_aux_layers > 0
+                    && mtp.num_aux_layers <= max_aux
                     && self.effective_qkv_in_dim() == two_hidden,
                 "Invalid EAGLE-3 ModelConfig fields",
             )?;
         } else {
-            ensure_cfg(
-                self.num_aux_layers <= max_aux,
-                "Invalid aux_layer_ids count",
-            )?;
+            ensure_cfg(mtp.num_aux_layers <= max_aux, "Invalid aux_layer_ids count")?;
         }
 
         match self.family {
             ModelFamily::InklingLoopedMoe => ensure_cfg(
-                self.loop_start_layer < self.loop_end_layer
-                    && self.loop_end_layer <= self.num_hidden_layers
-                    && self.loop_count > 0,
+                r.loop_start_layer < r.loop_end_layer
+                    && r.loop_end_layer <= self.num_hidden_layers
+                    && r.loop_count > 0,
                 "Invalid looped transformer ModelConfig fields",
             ),
             ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe => {
                 ensure_cfg(
-                    self.gdn_num_k_heads > 0
-                        && self.gdn_num_v_heads > 0
-                        && self.gdn_num_v_heads.is_multiple_of(self.gdn_num_k_heads)
-                        && self.gdn_head_dim > 0
-                        && self.gdn_conv_k > 0
-                        && self.partial_rotary_dim <= self.head_dim
-                        && self.partial_rotary_dim.is_multiple_of(2),
+                    m.gdn_num_k_heads > 0
+                        && m.gdn_num_v_heads > 0
+                        && m.gdn_num_v_heads.is_multiple_of(m.gdn_num_k_heads)
+                        && m.gdn_head_dim > 0
+                        && m.gdn_conv_k > 0
+                        && m.partial_rotary_dim <= self.head_dim
+                        && m.partial_rotary_dim.is_multiple_of(2),
                     "Invalid Qwen3.8 GDN/RoPE fields in ModelConfig",
                 )?;
                 ensure_cfg(
-                    self.shared_inter == 0 || self.shared_inter.is_multiple_of(128),
+                    moe.shared_inter == 0 || moe.shared_inter.is_multiple_of(128),
                     "Invalid Qwen3.8 shared_inter in ModelConfig",
                 )?;
                 ensure_cfg(
-                    self.qsa_indexer_heads == 0 || self.qsa_indexer_head_dim > 0,
+                    m.qsa_indexer_heads == 0 || m.qsa_indexer_head_dim > 0,
                     "Invalid Qwen3.8 QSA indexer dimensions in ModelConfig",
                 )?;
                 ensure_cfg(
-                    self.ple_heads == 0
-                        || (self.ple_dim > 0
-                            && self.ple_ngram > 0
-                            && self.ple_layer < self.num_hidden_layers),
+                    r.ple_heads == 0
+                        || (r.ple_dim > 0
+                            && r.ple_ngram > 0
+                            && r.ple_layer < self.num_hidden_layers),
                     "Invalid Qwen3.8 PLE parameters in ModelConfig",
                 )
             }
             ModelFamily::MlaMoe => ensure_cfg(
-                self.kv_lora_rank == 512
-                    && self.qk_rope_head_dim == 64
-                    && self.qk_nope_head_dim > 0
-                    && self.qk_nope_head_dim.is_multiple_of(64)
-                    && self.v_head_dim > 0
-                    && self.v_head_dim.is_multiple_of(16)
-                    && self.q_lora_rank > 0
-                    && self.q_lora_rank.is_multiple_of(128)
+                m.kv_lora_rank == 512
+                    && m.qk_rope_head_dim == 64
+                    && m.qk_nope_head_dim > 0
+                    && m.qk_nope_head_dim.is_multiple_of(64)
+                    && m.v_head_dim > 0
+                    && m.v_head_dim.is_multiple_of(16)
+                    && m.q_lora_rank > 0
+                    && m.q_lora_rank.is_multiple_of(128)
                     && self.num_attention_heads.is_multiple_of(4)
-                    && self.first_k_dense_replace <= self.num_hidden_layers
-                    && (1..=16).contains(&self.n_group)
-                    && self.num_experts.is_multiple_of(self.n_group)
-                    && (1..=self.n_group).contains(&self.topk_group),
+                    && moe.first_k_dense_replace <= self.num_hidden_layers
+                    && (1..=16).contains(&moe.n_group)
+                    && moe.num_experts.is_multiple_of(moe.n_group)
+                    && (1..=moe.n_group).contains(&moe.topk_group),
                 "Invalid MLA ModelConfig parameters",
             ),
             ModelFamily::NemoChonk => validate_nemochonk(self),
-            ModelFamily::Qwen3Dense
-            | ModelFamily::Eagle3Draft
-            | ModelFamily::HybridMoe
-            | ModelFamily::GptOssMoe => Ok(()),
+            _ => Ok(()),
         }
     }
 }

@@ -226,26 +226,36 @@ fn detect_and_inspect_glm4_moe_lite_and_deepseek_v3_manifests() {
     let dir = write_mla_dir(&glm_cfg, 2048);
     let m = inspect_hf_dir(dir.path()).expect("inspect glm4_moe_lite");
     assert_eq!(m.family, ModelFamily::MlaMoe);
-    assert_eq!((m.config.q_lora_rank, m.config.kv_lora_rank), (768, 512));
-    assert_eq!((m.config.qk_nope_head_dim, m.config.v_head_dim), (192, 256));
     assert_eq!(
-        (m.config.first_k_dense_replace, m.lm_head_dtype),
+        (m.config.mixer.q_lora_rank, m.config.mixer.kv_lora_rank),
+        (768, 512)
+    );
+    assert_eq!(
+        (m.config.mixer.qk_nope_head_dim, m.config.mixer.v_head_dim),
+        (192, 256)
+    );
+    assert_eq!(
+        (m.config.moe.first_k_dense_replace, m.lm_head_dtype),
         (1, TensorDType::Q8_0)
     );
-    assert!(m.config.rope_interleave && (m.config.routed_scaling_factor - 1.8).abs() < 1e-6);
+    assert!(
+        m.config.mixer.rope_interleave && (m.config.moe.routed_scaling_factor - 1.8).abs() < 1e-6
+    );
 
     let dir2 = write_mla_dir(&dsv3_cfg, 7168);
     let m2 = inspect_hf_dir(dir2.path()).expect("inspect deepseek_v3");
     assert_eq!(m2.family, ModelFamily::MlaMoe);
     assert_eq!(
         (
-            m2.config.first_k_dense_replace,
-            m2.config.n_group,
-            m2.config.topk_group
+            m2.config.moe.first_k_dense_replace,
+            m2.config.moe.n_group,
+            m2.config.moe.topk_group
         ),
         (3, 8, 4)
     );
-    assert!((m2.config.mscale_all_dim - 1.0).abs() < 1e-6 && m2.config.rope_yarn.is_some());
+    assert!(
+        (m2.config.mixer.mscale_all_dim - 1.0).abs() < 1e-6 && m2.config.mixer.rope_yarn.is_some()
+    );
 }
 
 #[test]

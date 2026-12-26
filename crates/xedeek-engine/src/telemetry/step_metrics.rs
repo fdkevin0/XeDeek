@@ -78,7 +78,7 @@ impl PrecomputedStepBytes {
             gdn_state_rw_bytes,
             kv_bytes_per_tok: 2 * n_kv_l * u64::from(cfg.num_key_value_heads) * per_ht,
             qsa_vram_cap_tokens,
-            qsa_budget: (cfg.qsa_budget as usize).max(1),
+            qsa_budget: (cfg.mixer.qsa_budget as usize).max(1),
             embed_bytes_per_tok: u64::from(cfg.hidden_size) * 2,
             ple_row_bytes,
             n_layers: cfg.num_hidden_layers as usize,

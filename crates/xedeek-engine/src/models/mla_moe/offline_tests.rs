@@ -32,29 +32,35 @@ fn mla_moe_cfg() -> ModelConfig {
     ModelConfig {
         family: ModelFamily::MlaMoe,
         num_hidden_layers: 2,
-        first_k_dense_replace: 1,
         hidden_size: 512,
         intermediate_size: 512,
-        moe_intermediate_size: 256,
-        shared_inter: 256,
-        num_shared_experts: 1,
         num_attention_heads: 4,
         num_key_value_heads: 4,
         head_dim: 192,
-        q_lora_rank: 256,
-        kv_lora_rank: MLA_KV_LORA_RANK as u32,
-        qk_nope_head_dim: 128,
-        qk_rope_head_dim: MLA_ROPE_DIM as u32,
-        v_head_dim: 128,
-        num_experts: 16,
-        num_experts_per_tok: 4,
-        n_group: 2,
-        topk_group: 1,
-        norm_topk_prob: true,
-        routed_scaling_factor: 1.0,
         vocab_size: 1024,
         active_lm_head_vocab: 1024,
         max_position_embeddings: MAX_CTX as u32,
+        mixer: xedeek_core::TokenMixerConfig {
+            q_lora_rank: 256,
+            kv_lora_rank: MLA_KV_LORA_RANK as u32,
+            qk_nope_head_dim: 128,
+            qk_rope_head_dim: MLA_ROPE_DIM as u32,
+            v_head_dim: 128,
+            ..Default::default()
+        },
+        moe: xedeek_core::MoeConfig {
+            first_k_dense_replace: 1,
+            moe_intermediate_size: 256,
+            shared_inter: 256,
+            num_shared_experts: 1,
+            num_experts: 16,
+            num_experts_per_tok: 4,
+            n_group: 2,
+            topk_group: 1,
+            norm_topk_prob: true,
+            routed_scaling_factor: 1.0,
+            ..Default::default()
+        },
         ..ModelConfig::default()
     }
 }
@@ -244,7 +250,7 @@ impl SyntheticMlaHarness {
             sink.alloc("mla_rope_cos", rope_b).unwrap(),
             sink.alloc("mla_rope_sin", rope_b).unwrap(),
         );
-        let num_e = cfg.num_experts as usize;
+        let num_e = cfg.moe.num_experts as usize;
         let moe_cfg = MoeExecConfig {
             num_moe_layers: moe_count.max(1),
             ..MoeExecConfig::from_model_cfg(
@@ -282,18 +288,18 @@ impl SyntheticMlaHarness {
     ) -> (Vec<SyntheticMlaLayer>, usize) {
         let (h, q_lora, kv_lora) = (
             cfg.hidden_size as usize,
-            cfg.q_lora_rank as usize,
-            cfg.kv_lora_rank as usize,
+            cfg.mixer.q_lora_rank as usize,
+            cfg.mixer.kv_lora_rank as usize,
         );
         let (n_heads, d_nope, d_v) = (
             cfg.num_attention_heads as usize,
-            cfg.qk_nope_head_dim as usize,
-            cfg.v_head_dim as usize,
+            cfg.mixer.qk_nope_head_dim as usize,
+            cfg.mixer.v_head_dim as usize,
         );
         let (num_e, moe_inter, shared_inter) = (
-            cfg.num_experts as usize,
-            cfg.moe_intermediate_size as usize,
-            cfg.shared_inter as usize,
+            cfg.moe.num_experts as usize,
+            cfg.moe.moe_intermediate_size as usize,
+            cfg.moe.shared_inter as usize,
         );
         let (w4, q8) = (WeightQuant::W4A16G128, WeightQuant::Q8G128);
         let lens =
@@ -375,8 +381,8 @@ impl SyntheticMlaHarness {
     ) -> (DeviceArena, Vec<MlaLayerWeights>, usize) {
         let (h, q_lora, kv_lora, w4) = (
             cfg.hidden_size as usize,
-            cfg.q_lora_rank as usize,
-            cfg.kv_lora_rank as usize,
+            cfg.mixer.q_lora_rank as usize,
+            cfg.mixer.kv_lora_rank as usize,
             WeightQuant::W4A16G128,
         );
         let mut weight_arena = DeviceArena::new();

@@ -951,7 +951,7 @@ impl FlashNextRunner {
                 model_name: m.model_name.clone(),
                 max_ctx: m.max_ctx as i32,
                 hot_cap: m.hot_cap as i32,
-                num_experts: m.config.num_experts as i32,
+                num_experts: m.config.moe.num_experts as i32,
                 moe_quant,
                 vram_used_bytes: m.weight_vram_bytes
                     + m.state_kv_vram_bytes

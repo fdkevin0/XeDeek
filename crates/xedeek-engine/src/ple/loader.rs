@@ -18,7 +18,7 @@ pub(crate) fn load_ple_table_pass(
 ) -> Result<Option<PleTableState>, EngineError> {
     let h = cfg.hidden_size as usize;
     let c4 = 16 * h;
-    let base = format!("{lp}{}.ple", cfg.ple_layer);
+    let base = format!("{lp}{}.ple", cfg.residual.ple_layer);
     let key_proj = p.linear_probed(&format!("{base}.key_proj"), hf_ple.proj_dtype, 4 * h, h)?;
     let val_proj = p.linear_probed(&format!("{base}.value_proj"), hf_ple.proj_dtype, h, h)?;
     let a = [
@@ -31,7 +31,7 @@ pub(crate) fn load_ple_table_pass(
         return Ok(None);
     }
 
-    let meta = load_ple_meta(p.loader()?, lp, cfg.ple_layer, hf_ple.eos_token_id)?;
+    let meta = load_ple_meta(p.loader()?, lp, cfg.residual.ple_layer, hf_ple.eos_token_id)?;
     let norm_key_w = p.upload_alloc(a[0], bytemuck::cast_slice(&meta.norm_key_w))?;
     let norm_query_w = p.upload_alloc(a[1], bytemuck::cast_slice(&meta.norm_query_w))?;
     let norm_conv_w = p.upload_alloc(a[2], bytemuck::cast_slice(&meta.norm_conv_w))?;

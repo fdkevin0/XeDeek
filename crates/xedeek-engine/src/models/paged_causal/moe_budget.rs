@@ -49,7 +49,7 @@ pub(crate) fn resolve_vram_budget(
     );
     let eff_cap_usize = eff_cap as usize;
     let (total_e, n_layers, hidden) = (
-        cfg.num_experts as usize,
+        cfg.moe.num_experts as usize,
         cfg.num_hidden_layers as usize,
         cfg.hidden_size as usize,
     );
@@ -92,7 +92,7 @@ pub(crate) fn resolve_vram_budget(
 
 #[cfg(test)]
 mod tests {
-    use xedeek_core::{ModelConfig, ModelFamily, TensorDType};
+    use xedeek_core::{ModelConfig, ModelFamily, MoeConfig, TensorDType};
 
     use super::*;
 
@@ -109,9 +109,12 @@ mod tests {
             vocab_size,
             active_lm_head_vocab: vocab_size,
             family: ModelFamily::HybridMoe,
-            num_experts: 128,
-            num_experts_per_tok: 8,
-            moe_intermediate_size: 768,
+            moe: MoeConfig {
+                num_experts: 128,
+                num_experts_per_tok: 8,
+                moe_intermediate_size: 768,
+                ..MoeConfig::default()
+            },
             ..Default::default()
         };
         cfg.validate().unwrap();

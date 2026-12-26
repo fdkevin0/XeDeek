@@ -64,7 +64,7 @@ fn alloc_state_arena(
     let (nl, h, kidx_b) = (
         cfg.num_hidden_layers as usize,
         cfg.hidden_size as usize,
-        max_blk * (cfg.qsa_indexer_head_dim as usize) * 4,
+        max_blk * (cfg.mixer.qsa_indexer_head_dim as usize) * 4,
     );
     let qsa_n = (0..nl).filter(|&l| !cfg.is_gdn_layer(l as u32)).count();
     let raw: Vec<_> = (0..max_batch)
@@ -76,7 +76,7 @@ fn alloc_state_arena(
                     reserve_if(&mut a, ple_mode, 160 * h)?,
                 ],
                 (0..qsa_n)
-                    .map(|_| reserve_if(&mut a, cfg.qsa_indexer_heads > 0, kidx_b))
+                    .map(|_| reserve_if(&mut a, cfg.mixer.qsa_indexer_heads > 0, kidx_b))
                     .collect::<Result<Vec<_>, _>>()?,
             ))
         })
@@ -121,7 +121,7 @@ fn plan_residency_and_budget(
     (max_ctx, max_batch_size): (usize, usize),
     (fallback, lm_q): (TensorDType, WeightQuant),
 ) -> Result<ResidencyLoadPlan, EngineError> {
-    let (nl, num_e) = (cfg.num_hidden_layers as usize, cfg.num_experts as usize);
+    let (nl, num_e) = (cfg.num_hidden_layers as usize, cfg.moe.num_experts as usize);
     let dhc_summary = summarize_manifest_dhc(manifest)?;
     let (dhc_lr, dhc_upk) = (dhc_summary.max_lowrank, dhc_summary.max_up_k_pad);
     let (ple_mode, ple_q) = match manifest.ple_meta.as_ref() {
@@ -181,7 +181,7 @@ fn plan_residency_and_budget(
     };
     let mut residency = ExpertResidencyTracker::new(ExpertResidencyConfig {
         num_layers: nl as u32,
-        num_experts: cfg.num_experts,
+        num_experts: cfg.moe.num_experts,
         hot_capacity: hot_cap as u32,
         per_layer_hot_capacity,
         max_swaps_per_rebalance: 2,
@@ -286,7 +286,7 @@ fn open_manifest_and_config(
     cfg.validate()?;
     cfg.normalize_active_vocab();
     if opts.weight_precision == WeightPrecision::Native {
-        let (nl, num_e) = (cfg.num_hidden_layers as usize, cfg.num_experts as usize);
+        let (nl, num_e) = (cfg.num_hidden_layers as usize, cfg.moe.num_experts as usize);
         require_packed_experts(loader, &manifest.layer_prefix, nl, num_e)?;
         if manifest.lm_head_dtype == TensorDType::Q8_0 {
             manifest.lm_head_dtype = head;
@@ -305,7 +305,7 @@ fn open_manifest_and_config(
             ple.proj_dtype = resolve_native_ple_proj_dtype(
                 loader,
                 &manifest.layer_prefix,
-                cfg.ple_layer,
+                cfg.residual.ple_layer,
                 fallback,
             );
         }
@@ -348,8 +348,8 @@ pub fn load_flash_next_model(
     let (nl, h, inter, num_e) = (
         cfg.num_hidden_layers as usize,
         cfg.hidden_size as usize,
-        cfg.moe_intermediate_size as usize,
-        cfg.num_experts as usize,
+        cfg.moe.moe_intermediate_size as usize,
+        cfg.moe.num_experts as usize,
     );
     let lm_q = WeightQuant::from_tensor_dtype(manifest.lm_head_dtype)?;
     let (gu_q, dn_q) = (
@@ -395,8 +395,8 @@ pub fn load_flash_next_model(
         KernelCatalog::load_units_from_dir(&ctx, &opts.kernels_dir, &U)?
     };
     let (gdn_conv_b, gdn_rec_b) = crate::gdn::gdn_layer_state_bytes(&cfg);
-    let max_blk = if cfg.qsa_compress > 0 {
-        max_ctx.div_ceil(cfg.qsa_compress as usize).max(1)
+    let max_blk = if cfg.mixer.qsa_compress > 0 {
+        max_ctx.div_ceil(cfg.mixer.qsa_compress as usize).max(1)
     } else {
         1
     };
@@ -418,7 +418,7 @@ pub fn load_flash_next_model(
         && dn_q == ExpertQuant::W4A16G128
         && cold_spill.is_none()
         && !plan.layer_hot_caps.contains(&0)
-        && plan.layer_hot_caps.iter().any(|&c| c < cfg.num_experts);
+        && plan.layer_hot_caps.iter().any(|&c| c < cfg.moe.num_experts);
     let prefill_plan = resolve_prefill_plan(
         opts.prefill_parity,
         indirect,
@@ -801,7 +801,7 @@ mod tests {
         };
         let mut model = load_flash_next_model(&dir, &opts)?;
         let reference = prefill(&mut model)?;
-        let ne = model.config.num_experts;
+        let ne = model.config.moe.num_experts;
         let mut counts = vec![1; (ne * model.config.num_hidden_layers) as usize];
         counts[..ne as usize].fill(2);
         model.moe.residency_mut().seed_lifetime_counts(&counts, 0);
@@ -862,7 +862,7 @@ mod tests {
             .map(|e| e as u32)
             .find(|&e| model.moe.residency().slot_of(layer, e).unwrap() >= 0)
             .expect("selected resident expert");
-        let cold = (0..model.config.num_experts)
+        let cold = (0..model.config.moe.num_experts)
             .find(|&e| model.moe.residency().slot_of(layer, e).unwrap() < 0)
             .expect("host expert");
         let slot = model.moe.residency().slot_of(layer, hot)?;

@@ -42,14 +42,17 @@ fn qwen4_35b_moe_cfg() -> ModelConfig {
         num_hidden_layers: 40,
         hidden_size: 2048,
         intermediate_size: 512,
-        moe_intermediate_size: 512,
         num_attention_heads: 16,
         num_key_value_heads: 2,
         head_dim: 256,
-        num_experts: 256,
-        num_experts_per_tok: 8,
-        num_shared_experts: 1,
         vocab_size: 248_320,
+        moe: xedeek_core::MoeConfig {
+            moe_intermediate_size: 512,
+            num_experts: 256,
+            num_experts_per_tok: 8,
+            num_shared_experts: 1,
+            ..Default::default()
+        },
         ..ModelConfig::default()
     }
 }
@@ -60,14 +63,17 @@ fn inkling_2_mini_cfg() -> ModelConfig {
         num_hidden_layers: 12,
         hidden_size: 2304,
         intermediate_size: 512,
-        moe_intermediate_size: 512,
         num_attention_heads: 18,
         num_key_value_heads: 2,
         head_dim: 128,
-        num_experts: 64,
-        num_experts_per_tok: 6,
-        num_shared_experts: 1,
         vocab_size: 131_072,
+        moe: xedeek_core::MoeConfig {
+            moe_intermediate_size: 512,
+            num_experts: 64,
+            num_experts_per_tok: 6,
+            num_shared_experts: 1,
+            ..Default::default()
+        },
         ..ModelConfig::default()
     }
 }
@@ -211,11 +217,11 @@ fn roofline_bytes_reflect_weight_dtype_and_inkling_loop_count() {
 
     let mut inkling_1x = inkling_2_mini_cfg();
     inkling_1x.num_hidden_layers = 24;
-    inkling_1x.loop_start_layer = 6;
-    inkling_1x.loop_end_layer = 18;
-    inkling_1x.loop_count = 1;
+    inkling_1x.residual.loop_start_layer = 6;
+    inkling_1x.residual.loop_end_layer = 18;
+    inkling_1x.residual.loop_count = 1;
     let mut inkling_3x = inkling_1x;
-    inkling_3x.loop_count = 3;
+    inkling_3x.residual.loop_count = 3;
 
     let (act_1x, tot_1x) =
         estimate_active_and_total_bytes_for_dtype(&inkling_1x, Some(TensorDType::W4A16G128));

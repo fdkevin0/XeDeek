@@ -185,8 +185,8 @@ fn load_mtp_experts_pass(
 ) -> Result<(HotExpertSlices, DevSlice, Option<OwnedLayerExperts>), EngineError> {
     let (h, ne, mi) = (
         cfg.hidden_size as usize,
-        cfg.num_experts as usize,
-        cfg.moe_intermediate_size as usize,
+        cfg.moe.num_experts as usize,
+        cfg.moe.moe_intermediate_size as usize,
     );
     let lens = ExpertByteLens::compute(gq, dq, h, mi);
     let spec = RoutedExpertPassSpec::new(ne, h, usize::from(gpu_experts) * ne, (gq, dq), lens);
@@ -224,7 +224,7 @@ fn load_mtp_layer_pass(
 ) -> Result<(LayerDeviceWeights, DevSlice, Option<OwnedLayerExperts>), EngineError> {
     let (h, num_e, ld) = (
         cfg.hidden_size as usize,
-        cfg.num_experts as usize,
+        cfg.moe.num_experts as usize,
         p.loader()?,
     );
     let shared_expert = load_shared_expert_pass(p, cfg, W4_DT)?;
@@ -352,10 +352,10 @@ pub(crate) fn load_mtp_hf_dir(
         vmap_u32.len()
     };
     cfg.validate()?;
-    if cfg.hidden_size != target_cfg.hidden_size || cfg.hc_count != 4 {
+    if cfg.hidden_size != target_cfg.hidden_size || cfg.residual.hc_count != 4 {
         return Err(EngineError::Runtime(format!(
             "Qwen4 MTP shape mismatch: hidden={} (target {}), hc_count={}",
-            cfg.hidden_size, target_cfg.hidden_size, cfg.hc_count
+            cfg.hidden_size, target_cfg.hidden_size, cfg.residual.hc_count
         )));
     }
     let ld = SafetensorsLoader::open(mtp_dir)?;

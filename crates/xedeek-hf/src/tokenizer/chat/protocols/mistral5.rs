@@ -1,8 +1,7 @@
-use super::super::{Result, TokenizerError, Writer};
-pub(in crate::tokenizer::chat::protocols) fn encode(
-    w: &mut Writer<'_, '_>,
-    effort: &str,
-) -> Result<()> {
+use super::{Result, Writer};
+use crate::tokenizer::TokenizerError;
+
+pub(super) fn encode(w: &mut Writer<'_, '_>, effort: &str) -> Result<()> {
     if !matches!(effort, "low" | "high" | "max") {
         return Err(TokenizerError::Chat(format!(
             "invalid Mistral5 reasoning_effort {effort}"

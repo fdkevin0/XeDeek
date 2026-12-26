@@ -89,7 +89,7 @@ impl InklingRunner {
     /// Configures dynamic top-p MoE truncation (`top_p = 1.0, min_k = 8` is fixed top-8).
     pub fn set_moe_top_p(&mut self, top_p: f32, min_k: usize) {
         self.moe_top_p = top_p.clamp(0.01, 1.0);
-        self.moe_min_k = min_k.clamp(1, self.cfg.num_experts_per_tok as usize);
+        self.moe_min_k = min_k.clamp(1, self.cfg.moe.num_experts_per_tok as usize);
     }
 
     /// Resets the device dynamic-k accumulator and call counter.
@@ -105,7 +105,7 @@ impl InklingRunner {
 
     /// Returns the mean effective active experts per MoE call since last reset.
     pub fn read_mean_moe_k_eff(&mut self) -> Result<f64, EngineError> {
-        let top_k = self.cfg.num_experts_per_tok as usize;
+        let top_k = self.cfg.moe.num_experts_per_tok as usize;
         if self.moe_top_p >= 1.0 || self.moe_min_k >= top_k || self.moe_k_eff_calls == 0 {
             return Ok(top_k as f64);
         }
@@ -238,7 +238,7 @@ impl InklingRunner {
             moe_min_k: self.moe_min_k,
         };
         dispatch_inkling_forward(&self.visits, &mut ctx, list, (m, pos_start), lm_mode)?;
-        if self.moe_top_p < 1.0 && self.moe_min_k < self.cfg.num_experts_per_tok as usize {
+        if self.moe_top_p < 1.0 && self.moe_min_k < self.cfg.moe.num_experts_per_tok as usize {
             self.moe_k_eff_calls += (m * self.visits.len()) as u64;
         }
         Ok(())
@@ -298,7 +298,8 @@ pub(crate) fn dispatch_inkling_forward<S: ComputeSink + ?Sized>(
     lm_mode: BatchLmMode,
 ) -> Result<(), EngineError> {
     let hidden = ctx.cfg.hidden_size as usize;
-    let track_keff = ctx.moe_top_p < 1.0 && ctx.moe_min_k < ctx.cfg.num_experts_per_tok as usize;
+    let track_keff =
+        ctx.moe_top_p < 1.0 && ctx.moe_min_k < ctx.cfg.moe.num_experts_per_tok as usize;
     rmsnorm_f16_typed(
         ctx.catalog,
         sink,
@@ -483,8 +484,8 @@ fn dispatch_visit_pre_attn<S: ComputeSink + ?Sized>(
 ) -> Result<(bool, bool), EngineError> {
     let (hidden, m_i32) = (ctx.cfg.hidden_size as usize, m as i32);
     let (loop_start, loop_end) = (
-        ctx.cfg.loop_start_layer as usize,
-        ctx.cfg.loop_end_layer as usize,
+        ctx.cfg.residual.loop_start_layer as usize,
+        ctx.cfg.residual.loop_end_layer as usize,
     );
     let (phys_l, is_global) = (visit.phys_layer, visit.is_global);
     let is_loop = phys_l >= loop_start && phys_l < loop_end;
@@ -665,8 +666,8 @@ fn dispatch_visit_qkv_prep<S: ComputeSink + ?Sized>(
                 hidden: hidden as i32,
                 max_kv_slots: visit.max_kv_slots as i32,
                 pos_imm: (pos_start + i) as i32,
-                qk_clip: ctx.cfg.qk_clip,
-                rel_clip: ctx.cfg.rel_pos_clip,
+                qk_clip: ctx.cfg.mixer.qk_clip,
+                rel_clip: ctx.cfg.mixer.rel_pos_clip,
                 eps: ctx.cfg.rms_norm_eps,
                 ..Default::default()
             },
@@ -701,7 +702,7 @@ fn dispatch_visit_swa<S: ComputeSink + ?Sized>(
     let eff_swa = if visit.is_global {
         0
     } else {
-        ctx.cfg.swa_window_size as i32
+        ctx.cfg.mixer.swa_window_size as i32
     };
     if m == 1 {
         loop_k.swa_attn_decode(
@@ -854,7 +855,7 @@ fn dispatch_visit_moe_prep<S: ComputeSink + ?Sized>(
         },
     )?;
     if use_prior {
-        let loc = visit.phys_layer - (ctx.cfg.loop_start_layer as usize);
+        let loc = visit.phys_layer - (ctx.cfg.residual.loop_start_layer as usize);
         ctx.controller_v2(
             sink,
             [
@@ -889,12 +890,12 @@ fn dispatch_visit_moe_prep<S: ComputeSink + ?Sized>(
             out_expert_ids: ws.d_expert_ids.addr(),
             out_expert_weights: ws.d_expert_weights.addr(),
             k_eff_accum: opt_addr(track_keff, ws.d_moe_k_eff_accum.addr()),
-            num_experts: ctx.cfg.num_experts as i32,
+            num_experts: ctx.cfg.moe.num_experts as i32,
             hidden: hidden as i32,
-            top_k: ctx.cfg.num_experts_per_tok as i32,
+            top_k: ctx.cfg.moe.num_experts_per_tok as i32,
             min_k: ctx.moe_min_k as i32,
             top_p: ctx.moe_top_p,
-            route_scale: ctx.cfg.route_scale,
+            route_scale: ctx.cfg.moe.route_scale,
             ..Default::default()
         },
         m_i32,
@@ -910,8 +911,8 @@ fn dispatch_visit_moe_m1<S: ComputeSink + ?Sized>(
 ) -> Result<(), EngineError> {
     let (h_i32, top_k, moe_inter) = (
         ctx.cfg.hidden_size as i32,
-        ctx.cfg.num_experts_per_tok as i32,
-        ctx.cfg.moe_intermediate_size as i32,
+        ctx.cfg.moe.num_experts_per_tok as i32,
+        ctx.cfg.moe.moe_intermediate_size as i32,
     );
     let lw = &ctx.layers[visit.phys_layer];
     let ws = ctx.ws;
@@ -923,8 +924,8 @@ fn dispatch_visit_moe_m1<S: ComputeSink + ?Sized>(
         active_expert_ids: ws.d_expert_ids.addr(),
         out_mid: ws.d_moe_mid.addr(),
         inter: moe_inter,
-        act_p0: ctx.cfg.swiglu_gate_cap,
-        act_p1: ctx.cfg.swiglu_up_cap,
+        act_p0: ctx.cfg.moe.swiglu_gate_cap,
+        act_p1: ctx.cfg.moe.swiglu_up_cap,
         ..Default::default()
     };
     let dn_p = MoeDownSconvResParams {
@@ -963,8 +964,8 @@ fn dispatch_visit_moe_batched<S: ComputeSink + ?Sized>(
     (m, pos_start): (usize, usize),
 ) -> Result<(), EngineError> {
     let (num_experts, top_k) = (
-        ctx.cfg.num_experts as usize,
-        ctx.cfg.num_experts_per_tok as usize,
+        ctx.cfg.moe.num_experts as usize,
+        ctx.cfg.moe.num_experts_per_tok as usize,
     );
     let lw = &ctx.layers[visit.phys_layer];
     let ws = ctx.ws;
@@ -999,8 +1000,8 @@ fn dispatch_visit_moe_batched<S: ComputeSink + ?Sized>(
         &GroupedMoeDispatch {
             quants: (lw.experts_quant, lw.experts_quant),
             activation: MoeActivation::SwiGlu {
-                gate_cap: ctx.cfg.swiglu_gate_cap,
-                up_cap: ctx.cfg.swiglu_up_cap,
+                gate_cap: ctx.cfg.moe.swiglu_gate_cap,
+                up_cap: ctx.cfg.moe.swiglu_up_cap,
             },
             weights: lw.experts.addrs(),
             meta,
@@ -1013,7 +1014,7 @@ fn dispatch_visit_moe_batched<S: ComputeSink + ?Sized>(
             },
             m: m as i32,
             hidden: ctx.cfg.hidden_size as i32,
-            inter: ctx.cfg.moe_intermediate_size as i32,
+            inter: ctx.cfg.moe.moe_intermediate_size as i32,
             ..Default::default()
         },
         None,
@@ -1076,7 +1077,7 @@ fn dispatch_final_lm_head<S: ComputeSink + ?Sized>(
             argmax_idxs: ctx.ws.d_argmax_idxs.addr(),
             active_vocab,
             argmax_vocab,
-            softcap: ctx.cfg.final_logit_softcap,
+            softcap: ctx.cfg.residual.final_logit_softcap,
         },
     )?;
     Ok(())

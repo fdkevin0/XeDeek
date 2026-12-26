@@ -194,7 +194,7 @@ impl PagedCausalTarget {
                     loader,
                     &plan.tensor_map.layer_prefix,
                     cfg.num_hidden_layers as usize,
-                    cfg.num_experts as usize,
+                    cfg.moe.num_experts as usize,
                 )?;
             }
         }
@@ -220,7 +220,7 @@ impl PagedCausalTarget {
                     max_ctx,
                     ctx.device_info().total_vram_bytes,
                 )?;
-                let (nl, ne) = (cfg.num_hidden_layers as usize, cfg.num_experts as usize);
+                let (nl, ne) = (cfg.num_hidden_layers as usize, cfg.moe.num_experts as usize);
                 let (hot_order_path, persisted, residency) = init_eplb_residency(
                     opts.kv_cache_dir.as_deref().filter(|_| b.hot_cap < ne),
                     &base_fp,
@@ -228,7 +228,7 @@ impl PagedCausalTarget {
                     ne,
                     ExpertResidencyConfig {
                         num_layers: cfg.num_hidden_layers,
-                        num_experts: cfg.num_experts,
+                        num_experts: cfg.moe.num_experts,
                         hot_capacity: b.hot_cap as u32,
                         max_swaps_per_rebalance: 1,
                         ..Default::default()
@@ -327,7 +327,7 @@ impl PagedCausalTarget {
                 let h_st = populate_slot_table(
                     &mi.residency,
                     meta.num_moe_layers,
-                    cfg.num_experts as usize,
+                    cfg.moe.num_experts as usize,
                 )?;
                 let res = std::mem::replace(
                     &mut mi.residency,
@@ -565,7 +565,7 @@ fn probe_layout(
     };
     let (mut need_w4_g32, mut need_q8_mlp) = (eff_lm_dt == TensorDType::W4A16G32Asym, false);
     let (mut layer_attn_dtypes, mut extra_bias_bytes) = (Vec::new(), 0usize);
-    let (qkv_dim, num_experts) = (cfg.qkv_dim() as usize, cfg.num_experts as usize);
+    let (qkv_dim, num_experts) = (cfg.qkv_dim() as usize, cfg.moe.num_experts as usize);
 
     for layer in &plan.layers {
         let lp = format!("{}{}", plan.tensor_map.layer_prefix, layer.layer_idx);
@@ -646,7 +646,7 @@ fn probe_moe_layout(
         gu_quant,
         dn_quant,
         cfg.hidden_size as usize,
-        cfg.moe_intermediate_size as usize,
+        cfg.moe.moe_intermediate_size as usize,
     );
     let expert_gs_bytes = usize::from(gu_quant == ExpertQuant::Nvfp4G16) * 8
         + usize::from(dn_quant == ExpertQuant::Nvfp4G16) * 4;
@@ -907,7 +907,7 @@ fn load_channel_mixer_pass(
                 .ok_or_else(|| EngineError::Runtime("missing probed MoE layout".into()))?;
             let moe_layer_idx = *moe_seq;
             *moe_seq += 1;
-            let num_experts = uc.cfg.num_experts as usize;
+            let num_experts = uc.cfg.moe.num_experts as usize;
             let (router_w, rw_f16) =
                 p.f16_and_keep(&format!("{lp}.mlp.gate.weight"), num_experts * hidden)?;
             let (router_bias, rb_vals) = p.f32_and_keep_if(
@@ -941,7 +941,7 @@ fn load_channel_mixer_pass(
                     &uc.plan.tensor_map.layer_prefix,
                     layer_idx,
                     num_experts,
-                    uc.cfg.moe_intermediate_size as usize,
+                    uc.cfg.moe.moe_intermediate_size as usize,
                     hidden,
                     uc.moe_quant,
                     uc.fp8_block,

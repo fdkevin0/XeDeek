@@ -501,10 +501,10 @@ pub(super) fn dispatch_shortcut_moe_route<B: NemoChonkLayerBackend>(
                 router_bias: moe.router_bias.opt_addr().unwrap_or(0),
                 out_ids: sc.d_router_ids.addr(),
                 out_wts: sc.d_router_wts.addr(),
-                num_experts: ctx.cfg.num_experts as i32,
+                num_experts: ctx.cfg.moe.num_experts as i32,
                 hidden: ctx.cfg.hidden_size as i32,
-                top_k: ctx.cfg.num_experts_per_tok as i32,
-                routed_scale: ctx.cfg.route_scale,
+                top_k: ctx.cfg.moe.num_experts_per_tok as i32,
+                routed_scale: ctx.cfg.moe.route_scale,
                 bias_in_score_space: u32::from(!ctx.cfg.nemochonk.router_bias_on_logits),
                 m: m as i32,
                 ..Default::default()
@@ -541,7 +541,7 @@ pub(super) fn dispatch_shared_expert_ffn<S: ComputeSink + ?Sized>(
     NemoChonkKernels::new(ctx.catalog).clamped_relu2_inplace(
         sink,
         ws.d_shared_mid.addr(),
-        (m * ctx.cfg.moe_intermediate_size as usize) as i32,
+        (m * ctx.cfg.moe.moe_intermediate_size as usize) as i32,
         ctx.cfg.nemochonk.relu2_clamp_scale,
         None,
         &[],

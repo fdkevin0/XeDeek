@@ -141,7 +141,7 @@ fn partition_and_list_cold(
     min_gpu: usize,
 ) -> Result<(), EngineError> {
     let (num_e, exp_b, cap) = (
-        env.cfg.num_experts as usize,
+        env.cfg.moe.num_experts as usize,
         env.lens.total_bytes(),
         env.pk.pcie_miss_cap,
     );
@@ -488,8 +488,8 @@ pub(crate) fn run_cold_waves(
 ) -> Result<(bool, bool), EngineError> {
     let (h, num_e, tk, bank_exp) = (
         env.cfg.hidden_size as usize,
-        env.cfg.num_experts as usize,
-        env.cfg.num_experts_per_tok as usize,
+        env.cfg.moe.num_experts as usize,
+        env.cfg.moe.num_experts_per_tok as usize,
         (env.pk.pcie_miss_cap / 2).max(1),
     );
     let (geom, d_meta, x_buf, y_buf, hot_buf, lbl_meta) = match mode {
@@ -629,8 +629,8 @@ pub(crate) fn lbl_phase_b(
 ) -> Result<(bool, bool), EngineError> {
     let (h, tk, num_e) = (
         env.cfg.hidden_size as usize,
-        env.cfg.num_experts_per_tok as usize,
-        env.cfg.num_experts as usize,
+        env.cfg.moe.num_experts_per_tok as usize,
+        env.cfg.moe.num_experts as usize,
     );
     let can_hot = lcap > 0 && hot.gu_qw.addr() != 0;
     let (mut any_hot, mut hm_used, mut hm_cur) = (false, [false, false], 0usize);

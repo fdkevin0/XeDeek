@@ -128,9 +128,9 @@ impl Eagle3Drafter {
             max_ctx,
             128,
             cfg.rope_theta,
-            cfg.rope_yarn,
-            cfg.rope_llama3,
-            cfg.rope_freqs.as_deref(),
+            cfg.mixer.rope_yarn,
+            cfg.mixer.rope_llama3,
+            cfg.mixer.rope_freqs.as_deref(),
         )?;
         let (h, fc_in) = (cfg.hidden_size as usize, cfg.eagle_fc_in_dim() as usize);
         let d_aux_queue = DeviceBuffer::alloc_aligned(ctx, EAGLE_AUX_QUEUE_CAP * fc_in * 2)?;
@@ -308,7 +308,7 @@ impl Eagle3Drafter {
                 residual_out: self.d_residual.addr(),
                 hidden,
                 eps: self.cfg.rms_norm_eps,
-                norm_before_residual: u32::from(self.cfg.norm_before_residual),
+                norm_before_residual: u32::from(self.cfg.residual.norm_before_residual),
                 ..Default::default()
             },
             m_i32,
@@ -746,16 +746,16 @@ fn inspect_eagle3_meta(
                 draft_dir.display()
             ))
         })?;
-    cfg.has_qk_norm = loader.has(&format!("{lp}.self_attn.q_norm.weight"))
+    cfg.mixer.has_qk_norm = loader.has(&format!("{lp}.self_attn.q_norm.weight"))
         && loader.has(&format!("{lp}.self_attn.k_norm.weight"));
 
     if cfg.aux_layers().iter().all(|&id| id == 0)
-        && cfg.num_aux_layers == 3
+        && cfg.mtp.num_aux_layers == 3
         && target_cfg.num_hidden_layers >= 4
     {
-        cfg.aux_layer_ids[0] = 2;
-        cfg.aux_layer_ids[1] = target_cfg.num_hidden_layers / 2;
-        cfg.aux_layer_ids[2] = target_cfg.num_hidden_layers.saturating_sub(3);
+        cfg.mtp.aux_layer_ids[0] = 2;
+        cfg.mtp.aux_layer_ids[1] = target_cfg.num_hidden_layers / 2;
+        cfg.mtp.aux_layer_ids[2] = target_cfg.num_hidden_layers.saturating_sub(3);
     }
 
     let fc_prefix = loader
@@ -888,13 +888,13 @@ fn upload_eagle3_weights(
             let hidden_norm = p.norm(&format!("{lp}.hidden_norm.weight"), false, h)?;
             let qkv = QkvWeight::load_pass(p, lp, qkv_dim, qkv_in, w4)?;
             let q_norm = p.norm_if(
-                cfg.has_qk_norm,
+                cfg.mixer.has_qk_norm,
                 &format!("{lp}.self_attn.q_norm.weight"),
                 false,
                 128,
             )?;
             let k_norm = p.norm_if(
-                cfg.has_qk_norm,
+                cfg.mixer.has_qk_norm,
                 &format!("{lp}.self_attn.k_norm.weight"),
                 false,
                 128,

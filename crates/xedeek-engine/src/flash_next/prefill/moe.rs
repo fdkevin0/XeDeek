@@ -86,7 +86,7 @@ pub(super) fn run_lbl_window(
             want,
             cap,
             model.config.hidden_size as usize,
-            (model.config.num_experts_per_tok as usize).max(1),
+            (model.config.moe.num_experts_per_tok as usize).max(1),
         )?
     };
     let win = (toks.len(), cap, pos_start, toks.len().div_ceil(cap));
@@ -94,7 +94,7 @@ pub(super) fn run_lbl_window(
         let (h, nl, ple_l) = (
             model.config.hidden_size as usize,
             model.layers.len(),
-            model.config.ple_layer as usize,
+            model.config.residual.ple_layer as usize,
         );
         let win_hist = model.slots[0].tok_hist;
         fill_replicated_embeddings(
@@ -229,7 +229,7 @@ fn lbl_phase_a(
         &lbl_ws.clamped_toks[co..co + cm],
         pos_start + co,
     )?;
-    if layer == model.config.ple_layer as usize {
+    if layer == model.config.residual.ple_layer as usize {
         model.slots[0].advance_tok_hist(&lbl_ws.clamped_toks[co..co + cm]);
     }
     let (has_sh, dhc) = with_model_moe(model, (layer, cm, false), |moe, step, dl, gpu, _| {

@@ -1,17 +1,19 @@
 //! Native prompt construction and streaming state shared by the protocol modules.
-mod deepseek_v3;
+mod harmony;
+mod mistral5;
+pub(super) mod qwen4;
+pub(super) mod spec;
 mod stream;
 pub(super) mod template;
-use super::tool_call_parser::{ParsedToolCall, ToolCallParser};
-pub(super) mod harmony;
-pub(super) mod inkling;
-pub(super) mod mistral5;
-pub(super) mod qwen4;
-use super::{
-    hash_chat_turn_fnv1a, trim_ws, AssistantTokenLookup, BpeTokenizer, ChatMessage, ChatProtocol,
-    EncodedPrompt, TokenizerError,
+
+use super::message::{
+    hash_chat_turn_fnv1a, trim_ws, AssistantTokenLookup, ChatMessage, ChatRequest, EncodedPrompt,
 };
+use super::tool_call_parser::{ParsedToolCall, ToolCallParser};
+use crate::tokenizer::{BpeTokenizer, TokenizerError};
 use serde_json::Value;
+use spec::{EncodingSpec, NativeEncoder, StreamKind};
+use xedeek_core::model_registry::ChatProtocol;
 
 type Result<T> = std::result::Result<T, TokenizerError>;
 
@@ -60,7 +62,7 @@ impl Writer<'_, '_> {
 pub(super) fn encode(
     protocol: ChatProtocol,
     tok: &BpeTokenizer,
-    request: &super::ChatRequest,
+    request: &ChatRequest,
     thinking: bool,
     lookup: Option<AssistantTokenLookup<'_>>,
 ) -> Result<EncodedPrompt> {
@@ -72,7 +74,7 @@ pub(super) fn encode(
         lookup,
         out: EncodedPrompt::default(),
     };
-    let effort = request
+    let explicit_effort = request
         .kwargs
         .get("reasoning_effort")
         .filter(|e| !e.is_null())
@@ -81,21 +83,14 @@ pub(super) fn encode(
                 .ok_or_else(|| TokenizerError::Chat("reasoning_effort must be a string".into()))
         })
         .transpose()?;
-    match protocol {
-        ChatProtocol::Qwen4 => qwen4::encode(
-            &mut w,
-            &request.kwargs,
-            effort.unwrap_or(if thinking { "high" } else { "off" }),
-        )?,
-        ChatProtocol::Mistral5 => mistral5::encoder::encode(
-            &mut w,
-            effort.unwrap_or(if thinking { "high" } else { "low" }),
-        )?,
-        ChatProtocol::Harmony => harmony::encoder::encode(
-            &mut w,
-            effort.unwrap_or(if thinking { "medium" } else { "low" }),
-        )?,
-        _ => unreachable!("template protocols are compiled at load"),
+    let EncodingSpec::Native(encoder, effort_off, effort_on) = spec::spec(protocol).encoding else {
+        unreachable!("template protocols are compiled at load")
+    };
+    let effort = explicit_effort.unwrap_or(if thinking { effort_on } else { effort_off });
+    match encoder {
+        NativeEncoder::Qwen4 => qwen4::encode(&mut w, &request.kwargs, effort)?,
+        NativeEncoder::Mistral5 => mistral5::encode(&mut w, effort)?,
+        NativeEncoder::Harmony => harmony::encode(&mut w, effort)?,
     }
     Ok(w.out)
 }
@@ -137,14 +132,6 @@ impl ChatStreamOutput {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamDialect {
-    ChatMl,
-    Inkling,
-    Harmony,
-    Mistral5,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StreamMode {
     Idle,
@@ -160,7 +147,7 @@ enum StreamMode {
 #[derive(Debug, Clone)]
 pub struct ChatStreamParser {
     qwen4: Option<Box<qwen4::Output>>,
-    dialect: StreamDialect,
+    stream: &'static StreamKind,
     mode: StreamMode,
     parse_tools: bool,
     buf: String,

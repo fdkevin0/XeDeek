@@ -35,8 +35,8 @@ fn load_layer_mxfp4_experts(
     lens: ExpertByteLens,
 ) -> Result<(HotExpertSlices, DevSlice, DevSlice), EngineError> {
     let (ne, inter, h) = (
-        cfg.num_experts as usize,
-        cfg.moe_intermediate_size as usize,
+        cfg.moe.num_experts as usize,
+        cfg.moe.moe_intermediate_size as usize,
         cfg.hidden_size as usize,
     );
     let lp = format!("{layer_prefix}{l}.mlp.experts");
@@ -87,7 +87,7 @@ fn load_gpt_oss_layer_pass(
         cfg.q_dim() as usize,
         cfg.qkv_dim() as usize,
         cfg.num_attention_heads as usize,
-        cfg.num_experts as usize,
+        cfg.moe.num_experts as usize,
     );
     let lp = format!("{layer_prefix}{l}");
     let (qp, kp, vp) = (
@@ -149,14 +149,14 @@ impl GptOssTarget {
         }
         let (h, inter, n_kv) = (
             cfg.hidden_size as usize,
-            cfg.moe_intermediate_size as usize,
+            cfg.moe.moe_intermediate_size as usize,
             cfg.num_key_value_heads as usize,
         );
         let pad_k = h.next_multiple_of(128);
         let max_ctx = opts.max_ctx.clamp(1, cfg.max_position_embeddings as usize);
         let prefill_chunk_m = opts.prefill_chunk_m.clamp(1, GPT_OSS_PREFILL_CHUNK_M);
         let full_pages = max_ctx.div_ceil(GPT_OSS_KV_PAGE_TOKENS).max(1);
-        let swa_pages = (cfg.swa_window_size as usize + prefill_chunk_m.max(512))
+        let swa_pages = (cfg.mixer.swa_window_size as usize + prefill_chunk_m.max(512))
             .div_ceil(GPT_OSS_KV_PAGE_TOKENS)
             .max(1);
         let swa_ring_cap = (swa_pages * GPT_OSS_KV_PAGE_TOKENS) as i32;
@@ -237,9 +237,9 @@ impl GptOssTarget {
             max_ctx,
             GPT_OSS_HEAD_DIM,
             cfg.rope_theta,
-            cfg.rope_yarn,
-            cfg.rope_llama3,
-            cfg.rope_freqs.as_deref(),
+            cfg.mixer.rope_yarn,
+            cfg.mixer.rope_llama3,
+            cfg.mixer.rope_freqs.as_deref(),
         )?;
         let (mut ws_arena, ws) = GptOssWsSlices::allocate(
             &ctx,
@@ -255,7 +255,7 @@ impl GptOssTarget {
             .copy_h2d(&mut ws_arena, list, &h_embed_stage, 0, pad_bytes, None, &[])?;
         list.synchronize()?;
         let page_table: Vec<i32> = (0..full_pages as i32).collect();
-        let slot_table: Vec<i16> = (0..cfg.num_experts as i16).collect();
+        let slot_table: Vec<i16> = (0..cfg.moe.num_experts as i16).collect();
         let static_bufs = [
             upload_buf(&ctx, list, cast_slice(&rope_cos))?,
             upload_buf(&ctx, list, cast_slice(&rope_sin))?,

@@ -135,7 +135,7 @@ fn inspect_gpt_oss_manifest_and_mxfp4_loader_roundtrip() {
             m.gu_dtype,
             m.dn_dtype,
             m.lm_head_dtype,
-            m.config.global_attn_stride
+            m.config.mixer.global_attn_stride
         ),
         (
             ModelFamily::GptOssMoe,
@@ -145,9 +145,14 @@ fn inspect_gpt_oss_manifest_and_mxfp4_loader_roundtrip() {
             2
         )
     );
-    assert!(m.config.is_swa_layer(0) && !m.config.is_swa_layer(1) && m.config.has_attention_bias);
+    assert!(
+        m.config.is_swa_layer(0) && !m.config.is_swa_layer(1) && m.config.mixer.attn_bias.has_o()
+    );
     assert_eq!(
-        (m.config.swiglu_limit, m.config.rope_yarn.unwrap().factor),
+        (
+            m.config.moe.swiglu_limit,
+            m.config.mixer.rope_yarn.unwrap().factor
+        ),
         (7.0, 32.0)
     );
 

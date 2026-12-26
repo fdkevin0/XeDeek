@@ -157,8 +157,8 @@ fn load_layer_experts(
     let (loader, cfg) = (p.loader()?, &u.manifest.config);
     let (h, ne, mi) = (
         cfg.hidden_size as usize,
-        cfg.num_experts as usize,
-        cfg.moe_intermediate_size as usize,
+        cfg.moe.num_experts as usize,
+        cfg.moe.moe_intermediate_size as usize,
     );
     let spec = RoutedExpertPassSpec {
         spill_dir: u.cold_spill,
@@ -231,7 +231,7 @@ pub(crate) fn load_all_layers_pass(
     let (nl, h, num_e) = (
         cfg.num_hidden_layers as usize,
         cfg.hidden_size as usize,
-        cfg.num_experts as usize,
+        cfg.moe.num_experts as usize,
     );
     let mut out = UploadedLayers {
         layers: Vec::with_capacity(nl),
@@ -375,7 +375,7 @@ pub(crate) fn load_qsa_layer_pass(
         qkv_q.qweight_bytes(cfg.qkv_dim() as usize, h),
         qkv_q.scale_bytes(cfg.qkv_dim() as usize, h),
     );
-    let has_gate = cfg.attn_gate_type != xedeek_core::AttnGateType::None;
+    let has_gate = cfg.mixer.attn_gate_type != xedeek_core::AttnGateType::None;
     let gate_plan = if has_gate {
         plan_qsa_aux_proj(p, &qp, (q_dim, h), (qkv_dt, fb, true), (&mut cw, &mut cs))?
     } else {
@@ -383,12 +383,12 @@ pub(crate) fn load_qsa_layer_pass(
     };
     let idx_p = p.key("self_attn.indexer.index_qk_proj").into_owned();
     let has_idx = allow_idx
-        && cfg.qsa_indexer_heads > 0
+        && cfg.mixer.qsa_indexer_heads > 0
         && ["weight", "qweight", "weight_packed"]
             .iter()
             .any(|s| loader.has(&format!("{idx_p}.{s}")));
     let idx_plan = if has_idx {
-        let rows = ((cfg.qsa_indexer_heads + 1) * cfg.qsa_indexer_head_dim) as usize;
+        let rows = ((cfg.mixer.qsa_indexer_heads + 1) * cfg.mixer.qsa_indexer_head_dim) as usize;
         let allow = !has_gate || gate_plan.is_concat();
         plan_qsa_aux_proj(
             p,
@@ -446,8 +446,8 @@ pub(crate) fn load_qsa_layer_pass(
             (out.idx_qk_quant, out.idx_qk_gs) = p.packed_at(idx_qk_w, idx_qk_s, &ip)?;
         }
         let (ihd, ih) = (
-            cfg.qsa_indexer_head_dim as usize,
-            cfg.qsa_indexer_heads as usize,
+            cfg.mixer.qsa_indexer_head_dim as usize,
+            cfg.mixer.qsa_indexer_heads as usize,
         );
         out.idx_q_norm = p.norm("self_attn.indexer.q_layernorm.weight", true, ihd)?;
         out.idx_k_norm = p.norm("self_attn.indexer.k_layernorm.weight", true, ihd)?;

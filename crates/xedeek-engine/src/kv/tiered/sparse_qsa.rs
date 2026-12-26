@@ -163,7 +163,7 @@ pub(crate) fn run_in_vram_sparse_qsa(
             row_slot_stride: budget as i32,
             ..Default::default()
         },
-        cfg.attn_gate_type,
+        cfg.mixer.attn_gate_type,
         gqa_split_scratch,
         None,
         &[],
@@ -249,7 +249,7 @@ pub(crate) fn run_host_sparse_qsa(
                 n_kv_heads: env.cfg.num_key_value_heads as i32,
                 ..Default::default()
             },
-            env.cfg.attn_gate_type,
+            env.cfg.mixer.attn_gate_type,
             None,
             &[],
         )?);

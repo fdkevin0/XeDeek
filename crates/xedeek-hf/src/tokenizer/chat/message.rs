@@ -1,7 +1,37 @@
-use super::TokenizerError;
+use crate::tokenizer::{BpeTokenizer, TokenizerError};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
+
+/// Token-exact prompt and cache offsets relative to those tokens.
+#[derive(Default, Debug)]
+pub struct EncodedPrompt {
+    /// Input to the inference engine.
+    pub token_ids: Vec<i32>,
+    /// Explicit cache boundaries.
+    pub cache_breakpoints: Vec<usize>,
+    /// End of the leading system message.
+    pub system_end: usize,
+    /// End of the penultimate turn.
+    pub turn_prefix: usize,
+    /// Generation begins inside a reasoning block.
+    pub initially_in_think: bool,
+    /// Number of verified assistant spans reused.
+    pub splice_hits: usize,
+}
+impl EncodedPrompt {
+    pub(super) fn mark(&mut self, i: usize, m: &ChatMessage, n: usize, len: usize) {
+        if m.cache_breakpoint {
+            self.cache_breakpoints.push(len);
+        }
+        if i == 0 && m.role == "system" {
+            self.system_end = len;
+        }
+        if n >= 4 && i + 2 == n {
+            self.turn_prefix = len;
+        }
+    }
+}
 
 /// A validated request. Encoders never consult the transport's message array.
 #[derive(Debug)]
@@ -126,11 +156,7 @@ pub struct AssistantTokenEntry {
 impl AssistantTokenEntry {
     /// Generated tokens may use a different BPE segmentation. Never splice those into a canonical prompt.
     #[must_use]
-    pub fn from_generated(
-        tok: &super::BpeTokenizer,
-        text: &str,
-        generated: &[i32],
-    ) -> Option<Self> {
+    pub fn from_generated(tok: &BpeTokenizer, text: &str, generated: &[i32]) -> Option<Self> {
         if text.is_empty() {
             return None;
         }
@@ -197,34 +223,32 @@ pub(super) fn parse_turns(
                 .is_some_and(|v| v.iter().any(has_ephemeral_cache_control));
         let mut calls = Option::<Vec<ToolCall>>::deserialize(&m["tool_calls"])?.unwrap_or_default();
         for call in &mut calls {
-            let function = &mut call.function;
-            if let Value::String(raw) = &mut function.arguments {
+            let f = &mut call.function;
+            if let Value::String(raw) = &mut f.arguments {
                 let parsed = serde_json::from_str(raw)?;
-                function.original = Some(std::mem::take(raw));
-                function.arguments = parsed;
+                f.original = Some(std::mem::take(raw));
+                f.arguments = parsed;
             }
-            if !function.arguments.is_object() {
+            if !f.arguments.is_object() {
                 return Err(TokenizerError::Chat(
                     "tool arguments must be a JSON object".into(),
                 ));
             }
         }
+        const KNOWN: &[&str] = &[
+            "role",
+            "content",
+            "reasoning",
+            "reasoning_content",
+            "tool_calls",
+            "name",
+            "tool_call_id",
+        ];
         let fields = m
             .as_object()
             .expect("role checked")
             .iter()
-            .filter(|(k, _)| {
-                !matches!(
-                    k.as_str(),
-                    "role"
-                        | "content"
-                        | "reasoning"
-                        | "reasoning_content"
-                        | "tool_calls"
-                        | "name"
-                        | "tool_call_id"
-                )
-            })
+            .filter(|(k, _)| !KNOWN.contains(&k.as_str()))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         out.push(ChatMessage {

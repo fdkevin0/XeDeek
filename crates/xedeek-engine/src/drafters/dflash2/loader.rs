@@ -403,11 +403,11 @@ fn discover_dflash2_keys(
 
     let hidden = cfg.hidden_size as usize;
     let (fc_r, fc_c) = expect_2d(&ld.tensor_info(&fc_key)?.2.shape, &fc_key)?;
-    let exp_fc_c = (cfg.num_aux_layers as usize) * hidden;
+    let exp_fc_c = (cfg.mtp.num_aux_layers as usize) * hidden;
     if fc_r != hidden || fc_c != exp_fc_c {
         return Err(EngineError::Runtime(format!(
             "DFlash2 {fc_key} shape [{fc_r}, {fc_c}] mismatches expected [{hidden}, {exp_fc_c}] ({} aux layers)",
-            cfg.num_aux_layers
+            cfg.mtp.num_aux_layers
         )));
     }
     let lm_dims = if let Some(ref lk) = lm_key {
@@ -740,8 +740,8 @@ pub(crate) fn load_dflash2_state(
     let mut cfg = manifest.config;
     if !(2..=16).contains(&ext.block_size)
         || (ext.gated_conv_enabled() && ext.conv_group_size != 16)
-        || cfg.num_aux_layers == 0
-        || (cfg.num_aux_layers as usize) > EAGLE3_MAX_AUX_LAYERS
+        || cfg.mtp.num_aux_layers == 0
+        || (cfg.mtp.num_aux_layers as usize) > EAGLE3_MAX_AUX_LAYERS
     {
         return Err(EngineError::Runtime(
             "DFlash2 config out of supported range".into(),

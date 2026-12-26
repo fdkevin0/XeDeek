@@ -1,5 +1,6 @@
 use super::super::token_text;
-use super::{BpeTokenizer, ChatMessage, EncodedPrompt, TokenizerError};
+use super::message::{ChatMessage, EncodedPrompt};
+use crate::tokenizer::{BpeTokenizer, TokenizerError};
 use minijinja::{syntax::SyntaxConfig, value::Kwargs, Environment, Error, ErrorKind};
 use serde::Serialize;
 use serde_json::{json, ser::Formatter, Value};

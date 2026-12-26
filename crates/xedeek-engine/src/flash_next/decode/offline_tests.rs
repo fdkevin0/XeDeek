@@ -51,30 +51,39 @@ fn synthetic_qwen4_cfg(use_indexer: bool) -> ModelConfig {
     ModelConfig {
         family: ModelFamily::FlashNextMoe,
         num_hidden_layers: 2,
-        full_attn_stride: 2, // layer 0 = GDN, layer 1 = QSA
-        hc_count: 4,
         hidden_size: 2048,
         intermediate_size: 512,
-        moe_intermediate_size: 512,
-        shared_inter: 512,
-        num_experts: 16,
-        num_experts_per_tok: 4,
         num_attention_heads: 16,
         num_key_value_heads: 4,
         head_dim: 256,
-        partial_rotary_dim: 64,
-        attn_gate_type: AttnGateType::Sigmoid,
-        gdn_num_k_heads: 16,
-        gdn_num_v_heads: 32,
-        gdn_head_dim: 128,
-        gdn_conv_k: 4,
-        qsa_indexer_heads: if use_indexer { 4 } else { 0 },
-        qsa_indexer_head_dim: if use_indexer { 128 } else { 0 },
-        qsa_compress: if use_indexer { 16 } else { 0 },
-        qsa_budget: if use_indexer { 64 } else { 256 },
         vocab_size: 1024,
         active_lm_head_vocab: 1024,
         max_position_embeddings: MAX_CTX as u32,
+        mixer: xedeek_core::TokenMixerConfig {
+            full_attn_stride: 2, // layer 0 = GDN, layer 1 = QSA
+            partial_rotary_dim: 64,
+            attn_gate_type: AttnGateType::Sigmoid,
+            gdn_num_k_heads: 16,
+            gdn_num_v_heads: 32,
+            gdn_head_dim: 128,
+            gdn_conv_k: 4,
+            qsa_indexer_heads: if use_indexer { 4 } else { 0 },
+            qsa_indexer_head_dim: if use_indexer { 128 } else { 0 },
+            qsa_compress: if use_indexer { 16 } else { 0 },
+            qsa_budget: if use_indexer { 64 } else { 256 },
+            ..Default::default()
+        },
+        residual: xedeek_core::ResidualConfig {
+            hc_count: 4,
+            ..Default::default()
+        },
+        moe: xedeek_core::MoeConfig {
+            moe_intermediate_size: 512,
+            shared_inter: 512,
+            num_experts: 16,
+            num_experts_per_tok: 4,
+            ..Default::default()
+        },
         ..ModelConfig::default()
     }
 }
@@ -191,9 +200,9 @@ impl SyntheticFlashHarness {
         let cfg = synthetic_qwen4_cfg(spec.use_indexer);
         let (h, ne, inter, si) = (
             cfg.hidden_size as usize,
-            cfg.num_experts as usize,
-            cfg.moe_intermediate_size as usize,
-            cfg.shared_inter as usize,
+            cfg.moe.num_experts as usize,
+            cfg.moe.moe_intermediate_size as usize,
+            cfg.moe.shared_inter as usize,
         );
         let lens = ExpertByteLens::compute(ExpertQuant::W3A16G64, ExpertQuant::W4A16G128, h, inter);
         let ws_cfg = WorkspaceAllocConfig {
@@ -257,7 +266,7 @@ impl SyntheticFlashHarness {
             gdn_rec_alt,
             qsa_k_idx,
             _state_arena: state_arena,
-            sparse_budget: cfg.qsa_budget as usize,
+            sparse_budget: cfg.mixer.qsa_budget as usize,
         }
     }
 
@@ -269,7 +278,7 @@ impl SyntheticFlashHarness {
         si: usize,
         sink: &mut RecordingComputeSink,
     ) -> (DeviceArena, Vec<LayerDeviceWeights>, PleGpuWeights) {
-        let (h, ne) = (cfg.hidden_size as usize, cfg.num_experts as usize);
+        let (h, ne) = (cfg.hidden_size as usize, cfg.moe.num_experts as usize);
         let mut a = DeviceArena::new();
         let allocs: Vec<_> = (0..2)
             .map(|l| Self::reserve_layer(&mut a, cfg, l == 0, use_dhc, use_indexer, lens, si))
@@ -308,14 +317,14 @@ impl SyntheticFlashHarness {
         lens: ExpertByteLens,
         si: usize,
     ) -> SyntheticLayerAllocs {
-        let (h, ne) = (cfg.hidden_size as usize, cfg.num_experts as usize);
+        let (h, ne) = (cfg.hidden_size as usize, cfg.moe.num_experts as usize);
         let gdn = is_gdn.then(|| {
             let (gq, gv, vh, hd, ck) = (
                 cfg.gdn_qkv_dim() as usize,
                 cfg.gdn_v_dim() as usize,
-                cfg.gdn_num_v_heads as usize,
-                cfg.gdn_head_dim as usize,
-                cfg.gdn_conv_k as usize,
+                cfg.mixer.gdn_num_v_heads as usize,
+                cfg.mixer.gdn_head_dim as usize,
+                cfg.mixer.gdn_conv_k as usize,
             );
             (
                 LinearAllocs::reserve(a, gq, h),
@@ -339,13 +348,13 @@ impl SyntheticFlashHarness {
             );
             let q = WeightQuant::W4A16G128;
             let idx_rows = if use_indexer {
-                ((cfg.qsa_indexer_heads + 1) * cfg.qsa_indexer_head_dim) as usize
+                ((cfg.mixer.qsa_indexer_heads + 1) * cfg.mixer.qsa_indexer_head_dim) as usize
             } else {
                 0
             };
             let cat_rows = qkvd + qd + idx_rows;
-            let ihd = cfg.qsa_indexer_head_dim.max(1) as usize;
-            let ih = cfg.qsa_indexer_heads.max(1) as usize;
+            let ihd = cfg.mixer.qsa_indexer_head_dim.max(1) as usize;
+            let ih = cfg.mixer.qsa_indexer_heads.max(1) as usize;
             (
                 LinearAllocs::reserve(a, h, qd),
                 LinearAllocs {
@@ -516,8 +525,10 @@ impl SyntheticFlashHarness {
                     .unwrap(),
             })
             .collect();
-        let conv_b = u64::from(cfg.gdn_conv_k * cfg.gdn_qkv_dim() * 2);
-        let rec_b = u64::from(cfg.gdn_num_v_heads * cfg.gdn_head_dim * cfg.gdn_head_dim * 4);
+        let conv_b = u64::from(cfg.mixer.gdn_conv_k * cfg.gdn_qkv_dim() * 2);
+        let rec_b = u64::from(
+            cfg.mixer.gdn_num_v_heads * cfg.mixer.gdn_head_dim * cfg.mixer.gdn_head_dim * 4,
+        );
         let gdn_conv = (0..max_slots)
             .map(|s| sink.alloc(format!("gdn_conv_{s}"), conv_b).unwrap())
             .collect();
@@ -529,8 +540,8 @@ impl SyntheticFlashHarness {
         let ki_allocs: Vec<_> = (0..max_slots)
             .map(|_| {
                 let n = if use_indexer {
-                    MAX_CTX.div_ceil(cfg.qsa_compress as usize)
-                        * cfg.qsa_indexer_head_dim as usize
+                    MAX_CTX.div_ceil(cfg.mixer.qsa_compress as usize)
+                        * cfg.mixer.qsa_indexer_head_dim as usize
                         * 4
                 } else {
                     64

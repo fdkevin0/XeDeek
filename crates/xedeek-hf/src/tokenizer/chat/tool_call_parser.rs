@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value};
 
-use super::trim_ws;
+use super::message::trim_ws;
 
 /// Default maximum buffered bytes for an unclosed tool-call block (`1 MiB`).
 pub(crate) const DEFAULT_MAX_TOOL_CALL_BYTES: usize = 1024 * 1024;

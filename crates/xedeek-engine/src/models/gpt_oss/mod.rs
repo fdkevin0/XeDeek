@@ -118,8 +118,8 @@ pub(crate) fn gpt_oss_moe_scratch(ws: &GptOssWsSlices) -> MoeDeviceScratch {
 pub(crate) fn gpt_oss_max_groups(cfg: &ModelConfig, prefill_chunk_m: usize) -> usize {
     resident_prefill_max_groups(
         prefill_chunk_m,
-        cfg.num_experts_per_tok as usize,
-        cfg.num_experts as usize,
+        cfg.moe.num_experts_per_tok as usize,
+        cfg.moe.num_experts as usize,
     )
     .max(1)
 }
@@ -131,11 +131,11 @@ pub(crate) fn gpt_oss_ws_spec(
 ) -> GptOssWsSpec {
     let (h, inter, q_dim, qkv_dim) = (
         cfg.hidden_size as usize,
-        cfg.moe_intermediate_size as usize,
+        cfg.moe.moe_intermediate_size as usize,
         cfg.q_dim() as usize,
         cfg.qkv_dim() as usize,
     );
-    let max_pairs = prefill_chunk_m * cfg.num_experts_per_tok as usize;
+    let max_pairs = prefill_chunk_m * cfg.moe.num_experts_per_tok as usize;
     GptOssWsSpec {
         d_residual: prefill_chunk_m * h * 2,
         d_norm: prefill_chunk_m * h * 2,
@@ -217,8 +217,8 @@ impl CausalTarget for GptOssTarget {
         ModelRuntimeInfo {
             model_name: self.model_name.clone(),
             max_ctx: self.max_ctx as i32,
-            hot_cap: self.cfg.num_experts as i32,
-            num_experts: self.cfg.num_experts as i32,
+            hot_cap: self.cfg.moe.num_experts as i32,
+            num_experts: self.cfg.moe.num_experts as i32,
             moe_quant: "mxfp4_g32".into(),
             vram_used_bytes: self.vram_used_bytes,
             vram_cap_bytes: self.vram_used_bytes,
@@ -253,7 +253,7 @@ impl CausalTarget for GptOssTarget {
         _need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
         let lcp = l1_lcp_prefix_len(&self.cached_tokens, prompt_ids, max_restore_tokens);
-        let swa = self.cfg.swa_window_size as usize;
+        let swa = self.cfg.mixer.swa_window_size as usize;
         if lcp == 0
             || (self.swa_ring_cap > 0
                 && self.kv_high_water > self.swa_ring_cap

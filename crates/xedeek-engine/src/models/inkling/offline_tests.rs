@@ -32,28 +32,37 @@ fn inkling_cfg() -> ModelConfig {
     ModelConfig {
         family: ModelFamily::InklingLoopedMoe,
         num_hidden_layers: 4,
-        loop_start_layer: 1,
-        loop_end_layer: 3,
-        loop_count: 2,
-        attnres_block_size: 2,
-        global_attn_stride: 2,
-        swa_window_size: 64,
         hidden_size: INKLING_HIDDEN as u32,
         num_attention_heads: 8,
         num_key_value_heads: 2,
         head_dim: 128,
-        num_experts: 128,
-        num_experts_per_tok: 8,
-        moe_intermediate_size: 256,
         vocab_size: 1024,
         active_lm_head_vocab: 1024,
         max_position_embeddings: MAX_CTX as u32,
-        route_scale: 1.0,
-        swiglu_gate_cap: 7.0,
-        swiglu_up_cap: 7.0,
-        final_logit_softcap: 30.0,
-        qk_clip: 1.0,
-        rel_pos_clip: 1.0,
+        mixer: xedeek_core::TokenMixerConfig {
+            global_attn_stride: 2,
+            swa_window_size: 64,
+            qk_clip: 1.0,
+            rel_pos_clip: 1.0,
+            ..Default::default()
+        },
+        residual: xedeek_core::ResidualConfig {
+            loop_start_layer: 1,
+            loop_end_layer: 3,
+            loop_count: 2,
+            attnres_block_size: 2,
+            final_logit_softcap: 30.0,
+            ..Default::default()
+        },
+        moe: xedeek_core::MoeConfig {
+            num_experts: 128,
+            num_experts_per_tok: 8,
+            moe_intermediate_size: 256,
+            route_scale: 1.0,
+            swiglu_gate_cap: 7.0,
+            swiglu_up_cap: 7.0,
+            ..Default::default()
+        },
         ..ModelConfig::default()
     }
 }
@@ -134,12 +143,13 @@ impl SyntheticInklingLayer {
     ) -> Self {
         let (h, ne, inter, rank) = (
             cfg.hidden_size as usize,
-            cfg.num_experts as usize,
-            cfg.moe_intermediate_size as usize,
+            cfg.moe.num_experts as usize,
+            cfg.moe.moe_intermediate_size as usize,
             INKLING_CROSS_PASS_RANK as usize,
         );
-        let is_global = (l + 1).is_multiple_of(cfg.global_attn_stride as usize);
-        let is_loop = l >= cfg.loop_start_layer as usize && l < cfg.loop_end_layer as usize;
+        let is_global = (l + 1).is_multiple_of(cfg.mixer.global_attn_stride as usize);
+        let is_loop =
+            l >= cfg.residual.loop_start_layer as usize && l < cfg.residual.loop_end_layer as usize;
         let experts_quant = if l.is_multiple_of(2) {
             ExpertQuant::W4A16G128
         } else {
@@ -328,7 +338,7 @@ impl SyntheticInklingHarness {
         sink: &mut RecordingComputeSink,
     ) -> (DeviceArena, InklingGlobals, Vec<InklingLayerWeights>) {
         let (h, vocab) = (cfg.hidden_size as usize, cfg.active_lm_head_vocab as usize);
-        let loop_len = (cfg.loop_end_layer - cfg.loop_start_layer) as usize;
+        let loop_len = (cfg.residual.loop_end_layer - cfg.residual.loop_start_layer) as usize;
         let mut wa = DeviceArena::new();
         let a_embed_norm = wa.reserve(h * 4).unwrap();
         let a_output_q = wa.reserve(h * 4).unwrap();
@@ -370,14 +380,14 @@ impl SyntheticInklingHarness {
         let mut ctx = InklingForwardCtx {
             catalog,
             cfg: &self.cfg,
-            attnres_block_size: self.cfg.attnres_block_size as usize,
+            attnres_block_size: self.cfg.residual.attnres_block_size as usize,
             weight_arena: &self.weight_arena,
             ws_arena: &mut self.ws_arena,
             globals: self.globals,
             layers: &self.layers,
             ws: &self.ws,
             moe_top_p: 1.0,
-            moe_min_k: self.cfg.num_experts_per_tok as usize,
+            moe_min_k: self.cfg.moe.num_experts_per_tok as usize,
         };
         dispatch_inkling_forward(&self.visits, &mut ctx, sink, (m, pos_start), lm_mode)
     }

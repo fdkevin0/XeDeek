@@ -158,7 +158,7 @@ pub(crate) fn dispatch_gdn_mixer<S: ComputeSink + ?Sized>(
     }
     let (gqkv, gvh) = (
         ctx.cfg.gdn_qkv_dim() as usize,
-        ctx.cfg.gdn_num_v_heads as usize,
+        ctx.cfg.mixer.gdn_num_v_heads as usize,
     );
     let (replay_qkv, a_dst, b_dst) =
         if let (true, Some(rb)) = (record, ctx.spec_rollback.as_deref_mut()) {
@@ -187,7 +187,7 @@ pub(crate) fn dispatch_gdn_mixer<S: ComputeSink + ?Sized>(
             ws.d_gdn_z,
             ws.d_gdn_out,
         ],
-        gate_type: match ctx.cfg.gdn_gate_type {
+        gate_type: match ctx.cfg.mixer.gdn_gate_type {
             AttnGateType::None => AttnGateType::Swish,
             other => other,
         },
@@ -239,8 +239,8 @@ pub(crate) fn dispatch_snapshot_gdn_slot0<S: ComputeSink + ?Sized>(
             Some(conv_snap),
             Some(rec_snap),
             nl * (cfg.gdn_qkv_dim() as i32),
-            nl * (cfg.gdn_num_v_heads as i32),
-            cfg.gdn_head_dim as i32,
+            nl * (cfg.mixer.gdn_num_v_heads as i32),
+            cfg.mixer.gdn_head_dim as i32,
             None,
             &[],
         )

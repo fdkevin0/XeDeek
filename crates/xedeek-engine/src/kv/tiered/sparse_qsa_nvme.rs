@@ -206,7 +206,7 @@ pub(super) fn dispatch_usm_sparse_decode(
                 vram_cap_tokens: vram_cap as i32,
                 ..Default::default()
             },
-            cfg.attn_gate_type,
+            cfg.mixer.attn_gate_type,
             env.scratch_meta.1,
             None,
             &[],

@@ -1,39 +1,35 @@
 use super::super::stream_parsers::{drain_until_tag, first_tag};
 use super::super::tool_call_parser::DEFAULT_MAX_TOOL_CALL_BYTES;
-use super::harmony::{
-    HARMONY_CHANNEL, HARMONY_END_TAGS, HARMONY_IDLE_TAGS, HARMONY_MESSAGE, HARMONY_START,
-    MAX_HARMONY_HEADER_BYTES,
-};
-use super::inkling::{INKLING_END_MSG, INKLING_OPEN_TAGS, MAX_INKLING_HEADER_NAME_BYTES};
-use super::mistral5::{MISTRAL5_THINK_CLOSE, MISTRAL5_THINK_OPEN, MISTRAL5_TOOL_CALLS};
-use super::{
-    ChatProtocol, ChatStreamOutput, ChatStreamParser, StreamDialect, StreamMode, ToolCallParser,
-};
-const THINK_OPEN: &str = "<think>";
-const THINK_CLOSE: &str = "</think>";
-const TOOL_OPEN: &str = "<tool_call>";
-const TOOL_CLOSE: &str = "</tool_call>";
+use super::spec::{self, FramedKind, StreamKind, HARMONY_TAGS, INKLING_TAGS};
+use super::{ChatProtocol, ChatStreamOutput, ChatStreamParser, StreamMode, ToolCallParser};
+
+const INKLING_END_MSG: &str = "<|end_message|>";
+const HARMONY_CHANNEL: &str = "<|channel|>";
+const HARMONY_END_TAGS: &[&str] = HARMONY_TAGS.split_at(4).1;
+const HARMONY_IDLE_TAGS: &[&str] = &[
+    "<|start|>",
+    HARMONY_CHANNEL,
+    "<|end|>",
+    "<|call|>",
+    "<|return|>",
+];
 
 impl ChatStreamParser {
     /// Creates a new [`ChatStreamParser`] for `style`.
     #[must_use]
     pub fn new(style: ChatProtocol, initially_in_think: bool, parse_tools: bool) -> Self {
-        let initial = if initially_in_think {
-            StreamMode::Thinking
-        } else {
-            StreamMode::Content
-        };
-        let (dialect, mode) = match style {
-            ChatProtocol::Inkling => (StreamDialect::Inkling, StreamMode::Idle),
+        let stream = &spec::spec(style).stream;
+        let mode = match *stream {
+            StreamKind::Framed(FramedKind::Inkling) => StreamMode::Idle,
             // The Harmony prompt ends inside the assistant header.
-            ChatProtocol::Harmony => (StreamDialect::Harmony, StreamMode::Header),
-            ChatProtocol::Mistral5 => (StreamDialect::Mistral5, initial),
-            _ => (StreamDialect::ChatMl, initial),
+            StreamKind::Framed(FramedKind::Harmony) => StreamMode::Header,
+            _ if initially_in_think => StreamMode::Thinking,
+            _ => StreamMode::Content,
         };
         Self {
-            qwen4: (style == ChatProtocol::Qwen4)
+            qwen4: matches!(*stream, StreamKind::TokenAnchoredXml)
                 .then(|| Box::new(super::qwen4::Output::default())),
-            dialect,
+            stream,
             mode,
             parse_tools,
             buf: String::new(),
@@ -84,12 +80,11 @@ impl ChatStreamParser {
             return state.finish();
         }
         let mut out = self.drain(true);
-        if self.dialect == StreamDialect::Harmony {
-            if let StreamMode::ToolCall(fn_name) =
-                std::mem::replace(&mut self.mode, StreamMode::Idle)
+        if matches!(*self.stream, StreamKind::Framed(FramedKind::Harmony)) {
+            if let StreamMode::ToolCall(name) = std::mem::replace(&mut self.mode, StreamMode::Idle)
             {
-                if !fn_name.is_empty() {
-                    out.tool_calls.push(self.calls.named_call(&fn_name, ""));
+                if !name.is_empty() {
+                    out.tool_calls.push(self.calls.named_call(&name, ""));
                 }
             }
         }
@@ -108,8 +103,8 @@ impl ChatStreamParser {
                         break;
                     }
                     if let Some(nl) = ["\r\n", "\r", "\n"]
-                        .iter()
-                        .find(|nl| self.buf.starts_with(**nl))
+                        .into_iter()
+                        .find(|n| self.buf.starts_with(n))
                     {
                         self.buf.drain(..nl.len());
                     }
@@ -117,8 +112,8 @@ impl ChatStreamParser {
                     true
                 }
                 StreamMode::BeforeContent => {
-                    let rest = self.buf.trim_start_matches(['\r', '\n']);
-                    self.buf.drain(..self.buf.len() - rest.len());
+                    let drop = self.buf.len() - self.buf.trim_start_matches(['\r', '\n']).len();
+                    self.buf.drain(..drop);
                     if !self.buf.is_empty() {
                         self.mode = StreamMode::Content;
                     }
@@ -135,43 +130,57 @@ impl ChatStreamParser {
     }
 
     fn step_text(&mut self, out: &mut ChatStreamOutput, flush: bool) -> bool {
-        use StreamDialect::{ChatMl, Harmony, Inkling, Mistral5};
         let thinking = self.mode == StreamMode::Thinking;
-        let tags: &[&str] = match (self.dialect, thinking) {
-            (Inkling, _) => &[INKLING_END_MSG],
-            (Harmony, _) => HARMONY_END_TAGS,
-            (ChatMl, true) => &[THINK_CLOSE],
-            (Mistral5, true) => &[MISTRAL5_THINK_CLOSE],
-            (ChatMl, false) if self.parse_tools => &[THINK_OPEN, TOOL_OPEN],
-            (Mistral5, false) if self.parse_tools => &[MISTRAL5_THINK_OPEN, MISTRAL5_TOOL_CALLS],
-            (ChatMl, false) => &[THINK_OPEN],
-            (Mistral5, false) => &[MISTRAL5_THINK_OPEN],
+        let tags: &[&str] = match *self.stream {
+            StreamKind::Delimited(d) if thinking => &[d.think.1],
+            StreamKind::Delimited(d) if self.parse_tools => &[d.think.0, d.tool.0],
+            StreamKind::Delimited(d) => &[d.think.0],
+            StreamKind::Framed(FramedKind::Inkling) => &[INKLING_END_MSG],
+            StreamKind::Framed(FramedKind::Harmony) => HARMONY_END_TAGS,
+            StreamKind::TokenAnchoredXml => return false,
         };
         let hit = drain_until_tag(&mut self.buf, tags, flush, |s| out.push_text(s, thinking));
-        self.mode = match hit {
-            Some(THINK_OPEN) => StreamMode::BeforeThinking,
-            Some(THINK_CLOSE) => StreamMode::BeforeContent,
-            Some(MISTRAL5_THINK_OPEN) => StreamMode::Thinking,
-            Some(MISTRAL5_THINK_CLOSE) => StreamMode::Content,
-            Some(TOOL_OPEN | MISTRAL5_TOOL_CALLS) => StreamMode::ToolCall(String::new()),
-            Some(_) => StreamMode::Idle,
-            None if flush && matches!(self.dialect, Inkling | Harmony) => StreamMode::Idle,
-            None => return false,
+        self.mode = match (*self.stream, hit) {
+            (StreamKind::Delimited(d), Some(t)) => {
+                let (open, close) = if d.trim_newlines_after_think {
+                    (StreamMode::BeforeThinking, StreamMode::BeforeContent)
+                } else {
+                    (StreamMode::Thinking, StreamMode::Content)
+                };
+                if t == d.think.0 {
+                    open
+                } else if t == d.think.1 {
+                    close
+                } else {
+                    StreamMode::ToolCall(String::new())
+                }
+            }
+            (StreamKind::Framed(_), Some(_)) => StreamMode::Idle,
+            (StreamKind::Framed(_), None) if flush => StreamMode::Idle,
+            _ => return false,
         };
         hit.is_some()
     }
 
     fn step_idle(&mut self, out: &mut ChatStreamOutput, flush: bool) -> bool {
-        let tags = match self.dialect {
-            StreamDialect::Inkling => INKLING_OPEN_TAGS,
-            StreamDialect::Harmony => HARMONY_IDLE_TAGS,
-            _ => return false,
+        let StreamKind::Framed(kind) = *self.stream else {
+            return false;
+        };
+        let tags = match kind {
+            FramedKind::Inkling => INKLING_TAGS,
+            FramedKind::Harmony => HARMONY_IDLE_TAGS,
         };
         if let Some(&tag) = tags.iter().find(|&&tag| self.buf.starts_with(tag)) {
-            self.mode = match tag {
-                HARMONY_START | HARMONY_CHANNEL => StreamMode::Header,
-                _ if self.dialect == StreamDialect::Inkling => self.inkling_channel(tag),
-                _ => StreamMode::Idle,
+            self.mode = match (kind, tag) {
+                (FramedKind::Inkling, "<|message_model|>")
+                | (FramedKind::Harmony, "<|start|>" | HARMONY_CHANNEL) => StreamMode::Header,
+                (FramedKind::Inkling, "<|content_thinking|>") => StreamMode::Thinking,
+                (FramedKind::Inkling, INKLING_END_MSG | "<|content_model_end_sampling|>")
+                | (FramedKind::Harmony, _) => StreamMode::Idle,
+                (FramedKind::Inkling, "<|content_invoke_tool_json|>") if self.parse_tools => {
+                    StreamMode::ToolCall(String::new())
+                }
+                (FramedKind::Inkling, _) => StreamMode::Content,
             };
             // The channel marker is itself part of the Harmony header.
             if tag != HARMONY_CHANNEL {
@@ -189,25 +198,21 @@ impl ChatStreamParser {
     }
 
     fn step_header(&mut self, out: &mut ChatStreamOutput, flush: bool) -> bool {
-        let limit = match self.dialect {
-            StreamDialect::Inkling => {
-                if let Some(pos) = self.buf.find('<') {
-                    self.buf.drain(..pos);
-                    self.mode = StreamMode::Idle;
-                    return true;
-                }
-                MAX_INKLING_HEADER_NAME_BYTES
-            }
-            StreamDialect::Harmony => {
-                if let Some(pos) = self.buf.find(HARMONY_MESSAGE) {
-                    self.mode = self.classify_harmony_header(&self.buf[..pos]);
-                    self.buf.drain(..pos + HARMONY_MESSAGE.len());
-                    return true;
-                }
-                MAX_HARMONY_HEADER_BYTES
-            }
+        let (delim, limit, is_harmony) = match *self.stream {
+            StreamKind::Framed(FramedKind::Inkling) => ("<", 256, false),
+            StreamKind::Framed(FramedKind::Harmony) => ("<|message|>", 512, true),
             _ => return false,
         };
+        if let Some(pos) = self.buf.find(delim) {
+            self.mode = if is_harmony {
+                self.classify_harmony_header(&self.buf[..pos])
+            } else {
+                StreamMode::Idle
+            };
+            self.buf
+                .drain(..pos + if is_harmony { delim.len() } else { 0 });
+            return true;
+        }
         if flush || self.buf.len() > limit {
             out.push_text(&self.buf, false);
             self.buf.clear();
@@ -217,12 +222,11 @@ impl ChatStreamParser {
     }
 
     fn step_tool_call(&mut self, out: &mut ChatStreamOutput, flush: bool) -> bool {
-        use StreamDialect::{ChatMl, Harmony, Inkling, Mistral5};
-        let tags: &[&str] = match self.dialect {
-            ChatMl => &[TOOL_CLOSE],
-            Inkling => &[INKLING_END_MSG],
-            Harmony => HARMONY_END_TAGS,
-            Mistral5 => &[MISTRAL5_TOOL_CALLS],
+        let tags: &[&str] = match *self.stream {
+            StreamKind::Delimited(d) => &[d.tool.1],
+            StreamKind::Framed(FramedKind::Inkling) => &[INKLING_END_MSG],
+            StreamKind::Framed(FramedKind::Harmony) => HARMONY_END_TAGS,
+            StreamKind::TokenAnchoredXml => return false,
         };
         let end = first_tag(&self.buf, tags);
         let body = match end {
@@ -234,31 +238,39 @@ impl ChatStreamParser {
             None if flush || self.buf.len() > self.max_tool_bytes => std::mem::take(&mut self.buf),
             None => return false,
         };
-        let next = match self.dialect {
+        let next = match *self.stream {
             // In Mistral the delimiter also opens the next call.
-            Mistral5 if end.is_some() => StreamMode::ToolCall(String::new()),
-            Mistral5 | ChatMl => StreamMode::Content,
-            Harmony | Inkling => StreamMode::Idle,
+            StreamKind::Delimited(d) if d.tool_reopens_next && end.is_some() => {
+                StreamMode::ToolCall(String::new())
+            }
+            StreamKind::Delimited(_) => StreamMode::Content,
+            _ => StreamMode::Idle,
         };
         let StreamMode::ToolCall(name) = std::mem::replace(&mut self.mode, next) else {
             unreachable!()
         };
-        match self.dialect {
-            Mistral5 => self.emit_mistral5_tool_call(&body, out),
-            Harmony if flush || end.is_some() => {
+        match (*self.stream, end.is_some()) {
+            (StreamKind::Delimited(d), _) if d.args_sep.is_some() => {
+                let call = body
+                    .split_once(d.args_sep.unwrap_or_default())
+                    .map(|(n, args)| (n.trim(), args))
+                    .filter(|(n, _)| !n.is_empty())
+                    .map(|(n, args)| self.calls.named_call(n, args));
+                out.inline_call(call, &[d.tool.0, &body]);
+            }
+            (StreamKind::Delimited(d), true) => {
+                out.inline_call(self.calls.chatml_call(&body), &[d.tool.0, &body, d.tool.1]);
+            }
+            (StreamKind::Delimited(d), false) => out.inline_call(None, &[d.tool.0, &body]),
+            (StreamKind::Framed(FramedKind::Harmony), closed) if flush || closed => {
                 out.tool_calls.push(self.calls.named_call(&name, &body));
             }
-            Inkling if end.is_some() => match self.calls.json_call(&body, &["args", "arguments"]) {
-                Some(call) => out.tool_calls.push(call),
-                None => out.push_text(&body, false),
-            },
-            ChatMl if end.is_some() => {
-                out.inline_call(
-                    self.calls.chatml_call(&body),
-                    &[TOOL_OPEN, &body, TOOL_CLOSE],
-                );
+            (StreamKind::Framed(FramedKind::Inkling), true) => {
+                match self.calls.json_call(&body, &["args", "arguments"]) {
+                    Some(call) => out.tool_calls.push(call),
+                    None => out.push_text(&body, false),
+                }
             }
-            ChatMl => out.inline_call(None, &[TOOL_OPEN, &body]),
             _ => out.push_text(&body, false),
         }
         end.is_some()
