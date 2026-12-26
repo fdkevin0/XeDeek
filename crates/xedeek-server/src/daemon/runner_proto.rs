@@ -16,7 +16,7 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::control_routes::bind_control_uds;
 use crate::engine_trait::{
-    GenMetrics, GenerateRequest, InferenceEngine, InferenceError, TokenBatch,
+    GenMetrics, GenerateRequest, InferenceEngine, InferenceError, MultimodalSpanKey, TokenBatch,
 };
 use crate::lifecycle::RunnerControl;
 use crate::openai::sanitize_logprob;
@@ -49,6 +49,13 @@ pub enum GenerateStreamFrame {
     Tokens(TokenBatch),
     /// Terminal generation metrics on completion.
     Done(Box<GenMetrics>),
+    /// Cached prefix covering skipped multimodal images was evicted before execution.
+    PrefixEvicted {
+        /// Required cached prefix length in tokens.
+        required: usize,
+        /// Actual restored prefix length in tokens.
+        actual: usize,
+    },
     /// Engine execution error.
     Error(String),
 }
@@ -57,9 +64,19 @@ pub enum GenerateStreamFrame {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum RunnerCommand {
     Ready,
-    Generate { req: Box<GenerateRequest> },
+    PrefixCacheMatchLen {
+        prompt_ids: Vec<i32>,
+        #[serde(default)]
+        multimodal_spans: Vec<MultimodalSpanKey>,
+        need_logits: bool,
+    },
+    Generate {
+        req: Box<GenerateRequest>,
+    },
     EnterIdle,
-    Shutdown { force: bool },
+    Shutdown {
+        force: bool,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -246,6 +263,17 @@ impl InternalRunnerState {
             RunnerCommand::Ready => {
                 let _ = write_ndjson_line(&mut writer, &RunnerReply::Ok(self.ready_info())).await;
             }
+            RunnerCommand::PrefixCacheMatchLen {
+                prompt_ids,
+                multimodal_spans,
+                need_logits,
+            } => {
+                let matched = self
+                    .engine
+                    .prefix_cache_match_len(&prompt_ids, &multimodal_spans, need_logits)
+                    .await;
+                let _ = write_ndjson_line(&mut writer, &RunnerReply::Ok(matched)).await;
+            }
             RunnerCommand::EnterIdle => {
                 let hook = Arc::clone(&self.on_enter_idle);
                 let reply = match tokio::task::spawn_blocking(move || hook()).await {
@@ -265,57 +293,62 @@ impl InternalRunnerState {
                 }
             }
             RunnerCommand::Generate { req } => {
-                let Some(_active_guard) = self.begin_generation() else {
-                    let _ = write_ndjson_line(
-                        &mut writer,
-                        &GenerateStreamFrame::Error(
-                            "503 runner is draining or shutting down".into(),
-                        ),
-                    )
+                self.handle_generate_conn(reader.into_inner(), writer, req)
                     .await;
-                    return;
-                };
-                let (token_tx, mut token_rx) = mpsc::channel::<TokenBatch>(64);
-                let child_cancel = self.shutdown.child_token();
-                let (engine, engine_cancel) = (Arc::clone(&self.engine), child_cancel.clone());
-                let engine_task =
-                    tokio::spawn(
-                        async move { engine.generate(*req, token_tx, engine_cancel).await },
-                    );
-
-                let mut read_half = reader.into_inner();
-                let mut eof_buf = [0u8; 16];
-                let disconnected = tokio::select! {
-                    biased;
-                    () = self.shutdown.cancelled() => true,
-                    () = async {
-                        while let Ok(1..) = read_half.read(&mut eof_buf).await {}
-                    } => true,
-                    result = async {
-                        while let Some(batch) = token_rx.recv().await {
-                            let frame =
-                                GenerateStreamFrame::Tokens(sanitize_batch_logprobs(batch));
-                            write_ndjson_line(&mut writer, &frame).await?;
-                        }
-                        Ok::<_, std::io::Error>(())
-                    } => result.is_err(),
-                };
-                if disconnected {
-                    child_cancel.cancel();
-                    drop(token_rx);
-                    let _ = engine_task.await;
-                    return;
-                }
-                let terminal = match engine_task.await {
-                    Ok(Ok(metrics)) => GenerateStreamFrame::Done(Box::new(metrics)),
-                    Ok(Err(err)) => GenerateStreamFrame::Error(err.to_string()),
-                    Err(e) => {
-                        GenerateStreamFrame::Error(format!("runner engine task panicked: {e}"))
-                    }
-                };
-                let _ = write_ndjson_line(&mut writer, &terminal).await;
             }
         }
+    }
+
+    async fn handle_generate_conn(
+        self: Arc<Self>,
+        mut read_half: tokio::net::unix::OwnedReadHalf,
+        mut writer: tokio::net::unix::OwnedWriteHalf,
+        req: Box<GenerateRequest>,
+    ) {
+        let Some(_active_guard) = self.begin_generation() else {
+            let _ = write_ndjson_line(
+                &mut writer,
+                &GenerateStreamFrame::Error("503 runner is draining or shutting down".into()),
+            )
+            .await;
+            return;
+        };
+        let (token_tx, mut token_rx) = mpsc::channel::<TokenBatch>(64);
+        let child_cancel = self.shutdown.child_token();
+        let (engine, engine_cancel) = (Arc::clone(&self.engine), child_cancel.clone());
+        let engine_task =
+            tokio::spawn(async move { engine.generate(*req, token_tx, engine_cancel).await });
+
+        let mut eof_buf = [0u8; 16];
+        let disconnected = tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => true,
+            () = async {
+                while let Ok(1..) = read_half.read(&mut eof_buf).await {}
+            } => true,
+            result = async {
+                while let Some(batch) = token_rx.recv().await {
+                    let frame = GenerateStreamFrame::Tokens(sanitize_batch_logprobs(batch));
+                    write_ndjson_line(&mut writer, &frame).await?;
+                }
+                Ok::<_, std::io::Error>(())
+            } => result.is_err(),
+        };
+        if disconnected {
+            child_cancel.cancel();
+            drop(token_rx);
+            let _ = engine_task.await;
+            return;
+        }
+        let terminal = match engine_task.await {
+            Ok(Ok(metrics)) => GenerateStreamFrame::Done(Box::new(metrics)),
+            Ok(Err(InferenceError::MultimodalPrefixEvicted { required, actual })) => {
+                GenerateStreamFrame::PrefixEvicted { required, actual }
+            }
+            Ok(Err(err)) => GenerateStreamFrame::Error(err.to_string()),
+            Err(e) => GenerateStreamFrame::Error(format!("runner engine task panicked: {e}")),
+        };
+        let _ = write_ndjson_line(&mut writer, &terminal).await;
     }
 }
 
@@ -329,7 +362,7 @@ pub async fn serve_internal_runner_uds(
     serve_internal_runner_listener(listener, socket_path, state).await
 }
 
-async fn serve_internal_runner_listener(
+pub(crate) async fn serve_internal_runner_listener(
     listener: tokio::net::UnixListener,
     socket_path: &Path,
     state: Arc<InternalRunnerState>,
@@ -467,6 +500,21 @@ impl InferenceEngine for UdsRunnerClient {
         self.prewarm_complete.load(Ordering::Acquire)
     }
 
+    async fn prefix_cache_match_len(
+        &self,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+        need_logits: bool,
+    ) -> usize {
+        self.call_unary::<usize>(&RunnerCommand::PrefixCacheMatchLen {
+            prompt_ids: prompt_ids.to_vec(),
+            multimodal_spans: multimodal_spans.to_vec(),
+            need_logits,
+        })
+        .await
+        .unwrap_or(0)
+    }
+
     async fn generate(
         &self,
         req: GenerateRequest,
@@ -525,6 +573,9 @@ async fn receive_generation(
                 permit.send(batch);
             }
             GenerateStreamFrame::Done(metrics) => return Ok(*metrics),
+            GenerateStreamFrame::PrefixEvicted { required, actual } => {
+                return Err(InferenceError::MultimodalPrefixEvicted { required, actual });
+            }
             GenerateStreamFrame::Error(msg) => return Err(InferenceError::Execution(msg)),
         }
     }
@@ -670,6 +721,147 @@ mod tests {
                 },
             ]
         );
+
+        client.shutdown(true).await.expect("shutdown");
+        server_task.await.expect("join").expect("serve");
+    }
+
+    struct EvictingProbeEngine {
+        matched_len: usize,
+        evict_first: AtomicBool,
+    }
+
+    #[async_trait]
+    impl InferenceEngine for EvictingProbeEngine {
+        fn runtime_info(&self) -> ModelRuntimeInfo {
+            ModelRuntimeInfo::default()
+        }
+
+        async fn prefix_cache_match_len(
+            &self,
+            prompt_ids: &[i32],
+            multimodal_spans: &[MultimodalSpanKey],
+            _need_logits: bool,
+        ) -> usize {
+            if multimodal_spans.len() == 1 && prompt_ids.len() >= self.matched_len {
+                self.matched_len
+            } else {
+                0
+            }
+        }
+
+        async fn generate(
+            &self,
+            req: GenerateRequest,
+            tx: mpsc::Sender<TokenBatch>,
+            _cancel: CancellationToken,
+        ) -> Result<GenMetrics, InferenceError> {
+            use crate::engine_trait::MultimodalPayload;
+
+            let has_skip = req
+                .multimodal_inputs
+                .iter()
+                .any(|m| matches!(m.payload, MultimodalPayload::CachedPrefixSkip));
+            if has_skip && self.evict_first.swap(false, Ordering::AcqRel) {
+                return Err(InferenceError::MultimodalPrefixEvicted {
+                    required: 8,
+                    actual: 0,
+                });
+            }
+            tx.send(TokenBatch::from_tokens(vec![42]))
+                .await
+                .expect("send tok");
+            Ok(GenMetrics {
+                generated: vec![42],
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn uds_roundtrips_prefix_cache_match_len_and_prefix_evicted_frame() {
+        use crate::engine_trait::{MultimodalEmbedding, MultimodalPayload, PromptCachePlan};
+        use xedeek_runtime::sampler::SamplingParams;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("runner-mm-probe.sock");
+        let state = Arc::new(InternalRunnerState::new(
+            "mm-probe-test",
+            Arc::new(EvictingProbeEngine {
+                matched_len: 10,
+                evict_first: AtomicBool::new(true),
+            }),
+            SessionConfig::default(),
+        ));
+        let srv_sock = sock_path.clone();
+        let srv_state = Arc::clone(&state);
+        let listener = bind_control_uds(&sock_path).expect("bind runner UDS");
+        let server_task = tokio::spawn(async move {
+            serve_internal_runner_listener(listener, &srv_sock, srv_state).await
+        });
+
+        let client = UdsRunnerClient::new(&sock_path);
+        let span = MultimodalSpanKey {
+            token_offset: 2,
+            num_tokens: 4,
+            grid_thw: [1, 4, 4],
+            content_hash: [0xCC; 16],
+        };
+        let prompt: Vec<i32> = (0..12).collect();
+        assert_eq!(
+            client.prefix_cache_match_len(&prompt, &[span], false).await,
+            10
+        );
+        assert_eq!(client.prefix_cache_match_len(&prompt, &[], false).await, 0);
+
+        let skip_req = GenerateRequest {
+            prompt_ids: prompt.clone(),
+            cache_plan: PromptCachePlan::default(),
+            max_tokens: 2,
+            eos_id: -1,
+            stop_token_ids: Vec::new(),
+            sampling: SamplingParams::greedy(),
+            multimodal_inputs: vec![MultimodalEmbedding {
+                token_offset: 2,
+                grid_thw: [1, 4, 4],
+                content_hash: [0xCC; 16],
+                payload: MultimodalPayload::CachedPrefixSkip,
+            }],
+        };
+        let (tx1, _rx1) = mpsc::channel(4);
+        let err = client
+            .generate(skip_req, tx1, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            InferenceError::MultimodalPrefixEvicted {
+                required: 8,
+                actual: 0
+            }
+        ));
+
+        let retry_req = GenerateRequest {
+            prompt_ids: prompt,
+            cache_plan: PromptCachePlan::default(),
+            max_tokens: 2,
+            eos_id: -1,
+            stop_token_ids: Vec::new(),
+            sampling: SamplingParams::greedy(),
+            multimodal_inputs: vec![MultimodalEmbedding {
+                token_offset: 2,
+                grid_thw: [1, 4, 4],
+                content_hash: [0xCC; 16],
+                payload: MultimodalPayload::Encoded(Arc::from([1u16; 8])),
+            }],
+        };
+        let (tx2, mut rx2) = mpsc::channel(4);
+        let metrics = client
+            .generate(retry_req, tx2, CancellationToken::new())
+            .await
+            .expect("retry succeeds");
+        assert_eq!(metrics.generated, vec![42]);
+        assert_eq!(rx2.recv().await.unwrap().tokens, vec![42]);
 
         client.shutdown(true).await.expect("shutdown");
         server_task.await.expect("join").expect("serve");

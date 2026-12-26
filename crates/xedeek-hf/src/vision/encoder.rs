@@ -5,8 +5,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::{f32_slice_to_f16_bits, SafetensorsLoader};
+use image::error::{LimitError, LimitErrorKind};
 use image::imageops::{self, FilterType};
-use image::{ImageReader, Limits};
+use image::{ImageError, ImageReader, Limits};
 use rayon::prelude::*;
 
 #[derive(Clone, Copy)]
@@ -145,16 +146,85 @@ fn sgemm_nn_seq(a: &[f32], b: &[f32], m: usize, k: usize, n: usize, out: &mut [f
 const MAX_DECODE_IMAGE_DIM: u32 = 8192;
 const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 
-fn decode_image_bounded(bytes: &[u8]) -> Result<image::DynamicImage, VisionError> {
+fn image_reader_bounded(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>, VisionError> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(image::ImageError::IoError)?;
+        .map_err(ImageError::IoError)?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DECODE_IMAGE_DIM);
     limits.max_image_height = Some(MAX_DECODE_IMAGE_DIM);
     limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
     reader.limits(limits);
-    Ok(reader.decode()?)
+    Ok(reader)
+}
+
+fn decode_image_bounded(bytes: &[u8]) -> Result<image::DynamicImage, VisionError> {
+    Ok(image_reader_bounded(bytes)?.decode()?)
+}
+
+/// Computes the deterministic 128-bit XXH3 content hash over raw encoded image bytes.
+#[must_use]
+pub fn vision_content_hash(bytes: &[u8]) -> [u8; 16] {
+    xxhash_rust::xxh3::xxh3_128(bytes).to_le_bytes()
+}
+
+/// Header-only image dimensions, `smart_resize` geometry, and content hash (zero pixel decode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageHeaderMeta {
+    /// Original unresized width parsed from the image header.
+    pub orig_width: u32,
+    /// Original unresized height parsed from the image header.
+    pub orig_height: u32,
+    /// Resized width after `smart_resize` (multiple of `cfg.resize_factor()`).
+    pub resized_width: usize,
+    /// Resized height after `smart_resize` (multiple of `cfg.resize_factor()`).
+    pub resized_height: usize,
+    /// Pre-merge ViT patch grid `[1, grid_h, grid_w]`.
+    pub grid_thw: [u32; 3],
+    /// Merged visual token count emitted to the LLM.
+    pub num_tokens: usize,
+    /// 128-bit XXH3 content hash of the raw encoded image bytes.
+    pub content_hash: [u8; 16],
+}
+
+/// Parses image dimensions from headers only (PNG/JPEG/WebP), validates decode limits and
+/// `smart_resize` invariants, and computes the exact visual token count and XXH3-128 content hash.
+pub fn inspect_image_header(
+    bytes: &[u8],
+    cfg: &VisionConfig,
+) -> Result<ImageHeaderMeta, VisionError> {
+    cfg.validate()?;
+    let (orig_width, orig_height) = image_reader_bounded(bytes)?.into_dimensions()?;
+    if orig_width == 0 || orig_height == 0 {
+        return Err(VisionError::InvalidImageDimensions {
+            height: orig_height as usize,
+            width: orig_width as usize,
+        });
+    }
+    if orig_width > MAX_DECODE_IMAGE_DIM || orig_height > MAX_DECODE_IMAGE_DIM {
+        return Err(VisionError::ImageDecode(ImageError::Limits(
+            LimitError::from_kind(LimitErrorKind::DimensionError),
+        )));
+    }
+    let (resized_height, resized_width) = smart_resize(
+        orig_height as usize,
+        orig_width as usize,
+        cfg.resize_factor(),
+        cfg.min_pixels,
+        cfg.max_pixels,
+    )?;
+    let grid_h = resized_height / cfg.patch_size;
+    let grid_w = resized_width / cfg.patch_size;
+    let num_tokens = (grid_h / cfg.spatial_merge_size) * (grid_w / cfg.spatial_merge_size);
+    Ok(ImageHeaderMeta {
+        orig_width,
+        orig_height,
+        resized_width,
+        resized_height,
+        grid_thw: [1, grid_h as u32, grid_w as u32],
+        num_tokens,
+        content_hash: vision_content_hash(bytes),
+    })
 }
 
 use crate::vision::config::{smart_resize, VisionConfig};
@@ -829,23 +899,117 @@ mod tests {
         assert_send_sync::<VisionError>();
     }
 
-    #[test]
-    fn decode_image_bounded_rejects_oversized_png_dimensions() {
-        // Minimal valid PNG signature + 9000x9000 RGB IHDR (exceeds MAX_DECODE_IMAGE_DIM=8192) + IEND.
+    fn make_synthetic_png_ihdr(width: u32, height: u32) -> Vec<u8> {
         let mut png = Vec::new();
         png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         png.extend_from_slice(&13u32.to_be_bytes());
         png.extend_from_slice(b"IHDR");
-        png.extend_from_slice(&9000u32.to_be_bytes());
-        png.extend_from_slice(&9000u32.to_be_bytes());
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
         png.extend_from_slice(&[8, 2, 0, 0, 0]);
         png.extend_from_slice(&0xE2B7_E5EDu32.to_be_bytes());
         png.extend_from_slice(&0u32.to_be_bytes());
         png.extend_from_slice(b"IEND");
         png.extend_from_slice(&0xAE42_6082u32.to_be_bytes());
+        png
+    }
 
+    fn encode_test_image(width: u32, height: u32, seed: u8, fmt: image::ImageFormat) -> Vec<u8> {
+        let mut img = image::RgbImage::new(width, height);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgb([
+                seed.wrapping_add((x & 0xff) as u8),
+                seed.wrapping_mul(3).wrapping_add((y & 0xff) as u8),
+                seed ^ 0x5A,
+            ]);
+        }
+        let mut out = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut out, fmt)
+            .expect("encode synthetic image");
+        out.into_inner()
+    }
+
+    fn verify_header_parity_with_decode(bytes: &[u8], cfg: &VisionConfig) {
+        let meta = inspect_image_header(bytes, cfg).expect("header inspection succeeds");
+        let rgb = decode_image_bounded(bytes)
+            .expect("full decode succeeds")
+            .to_rgb8();
+        assert_eq!(
+            (meta.orig_width, meta.orig_height),
+            (rgb.width(), rgb.height())
+        );
+        let (exp_h, exp_w) = smart_resize(
+            rgb.height() as usize,
+            rgb.width() as usize,
+            cfg.resize_factor(),
+            cfg.min_pixels,
+            cfg.max_pixels,
+        )
+        .expect("smart_resize");
+        let grid_h = exp_h / cfg.patch_size;
+        let grid_w = exp_w / cfg.patch_size;
+        let exp_tokens = (grid_h / cfg.spatial_merge_size) * (grid_w / cfg.spatial_merge_size);
+        assert_eq!((meta.resized_height, meta.resized_width), (exp_h, exp_w));
+        assert_eq!(meta.grid_thw, [1, grid_h as u32, grid_w as u32]);
+        assert_eq!(meta.num_tokens, exp_tokens);
+        assert_eq!(meta.content_hash, vision_content_hash(bytes));
+    }
+
+    #[test]
+    fn decode_image_bounded_rejects_oversized_png_dimensions() {
+        let png = make_synthetic_png_ihdr(9000, 9000);
         let err = decode_image_bounded(&png).expect_err("must reject 9000x9000 PNG bomb");
         assert!(matches!(err, VisionError::ImageDecode(_)));
+    }
+
+    #[test]
+    fn inspect_image_header_matches_full_decode_across_png_jpeg_webp() {
+        let cfg = VisionConfig::qwen4_35b_a3b();
+        let png = encode_test_image(333, 221, 7, image::ImageFormat::Png);
+        let jpg = encode_test_image(640, 480, 19, image::ImageFormat::Jpeg);
+        let webp = encode_test_image(128, 96, 41, image::ImageFormat::WebP);
+
+        verify_header_parity_with_decode(&png, &cfg);
+        verify_header_parity_with_decode(&jpg, &cfg);
+        verify_header_parity_with_decode(&webp, &cfg);
+    }
+
+    #[test]
+    fn inspect_image_header_content_hash_distinguishes_same_resolution_images() {
+        let cfg = VisionConfig::qwen4_35b_a3b();
+        let img_a = encode_test_image(256, 256, 1, image::ImageFormat::Png);
+        let img_b = encode_test_image(256, 256, 2, image::ImageFormat::Png);
+        let meta_a = inspect_image_header(&img_a, &cfg).expect("meta A");
+        let meta_b = inspect_image_header(&img_b, &cfg).expect("meta B");
+
+        assert_eq!(meta_a.grid_thw, meta_b.grid_thw);
+        assert_eq!(meta_a.num_tokens, meta_b.num_tokens);
+        assert_ne!(meta_a.content_hash, meta_b.content_hash);
+        assert_eq!(meta_a.content_hash, vision_content_hash(&img_a));
+    }
+
+    #[test]
+    fn inspect_image_header_rejects_corrupt_oversized_zero_dim_and_extreme_aspect() {
+        let cfg = VisionConfig::qwen4_35b_a3b();
+
+        assert!(matches!(
+            inspect_image_header(b"not-an-image", &cfg),
+            Err(VisionError::ImageDecode(_))
+        ));
+        assert!(matches!(
+            inspect_image_header(&make_synthetic_png_ihdr(9000, 9000), &cfg),
+            Err(VisionError::ImageDecode(_))
+        ));
+        assert!(matches!(
+            inspect_image_header(&make_synthetic_png_ihdr(0, 64), &cfg),
+            Err(VisionError::InvalidImageDimensions { .. } | VisionError::ImageDecode(_))
+        ));
+        let extreme = encode_test_image(2010, 10, 5, image::ImageFormat::Png);
+        assert!(matches!(
+            inspect_image_header(&extreme, &cfg),
+            Err(VisionError::AspectRatioTooLarge { .. })
+        ));
     }
 
     #[test]

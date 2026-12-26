@@ -105,7 +105,7 @@ pub(super) fn run_lbl_window(
             pos_start,
             lbl_ws.x_hc.as_bytes_mut(),
             Some(&mut lbl_ws.clamped_toks),
-        );
+        )?;
         if let Some(rp) = model.ple.as_deref_mut() {
             rp.cache.begin_direct_prefetch_tokens(
                 &rp.backing,

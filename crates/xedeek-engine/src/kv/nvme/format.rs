@@ -1,11 +1,12 @@
 //! Binary types, content-addressed hashes, 4 KiB-aligned `.blk` headers, and bounds-checked
-//! `index.bin` (v5) codec for the L2 NVMe KV block pool.
+//! `index.bin` (v5/v6) codec for the L2 NVMe KV block pool.
 
 use crate::kv::error::KvError;
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use xedeek_runtime::api::MultimodalSpanKey;
 
 pub use xedeek_core::fnv1a_64;
 
@@ -17,8 +18,12 @@ pub const KV_BLOCK_DATA_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_PREFETCH_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Magic header for `index.bin`.
 pub const INDEX_MAGIC: [u8; 8] = *b"XDKIDX01";
-/// Current v5 index format version (content-addressed block pool manifest).
+/// Legacy v5 index format version (read-compatible on upgrade; text-only checkpoints).
 pub const INDEX_VERSION_V5: u32 = 5;
+/// Current v6 index format version (adds content-addressed `multimodal_spans` per checkpoint).
+pub const INDEX_VERSION_V6: u32 = 6;
+/// Maximum `multimodal_spans` entries accepted per checkpoint during index decoding.
+pub const MAX_MULTIMODAL_SPANS: usize = 64;
 /// Maximum `hot_expert_sketch` element count accepted during index decoding.
 pub const MAX_SKETCH_ELEMS: usize = 65_536;
 /// Upper bound on `token_count` accepted during index decoding (~16 MiB).
@@ -45,6 +50,38 @@ macro_rules! check_err {
     };
 }
 
+/// Returns `true` iff every span in `query_spans` starting before `prefix_len` matches
+/// `cached_spans` element-for-element.
+#[must_use]
+pub(crate) fn spans_match_prefix(
+    query_spans: &[MultimodalSpanKey],
+    prefix_len: usize,
+    cached_spans: &[MultimodalSpanKey],
+) -> bool {
+    let mut qi = query_spans.iter().filter(|s| s.token_offset < prefix_len);
+    let mut ci = cached_spans.iter();
+    loop {
+        match (qi.next(), ci.next()) {
+            (Some(q), Some(c)) if q == c => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Collects the prefix subset of `spans` starting strictly before `prefix_len`.
+#[must_use]
+pub(crate) fn spans_for_prefix(
+    spans: &[MultimodalSpanKey],
+    prefix_len: usize,
+) -> Vec<MultimodalSpanKey> {
+    spans
+        .iter()
+        .copied()
+        .filter(|s| s.token_offset < prefix_len)
+        .collect()
+}
+
 /// Content-addressed 128-bit prefix of SHA-256, guaranteed to format as 32 lowercase hex chars.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrefixHash([u8; 16]);
@@ -62,9 +99,31 @@ impl PrefixHash {
 
     /// Computes the deterministic 128-bit checkpoint hash from `model_fingerprint` and `tokens`.
     pub fn compute(model_fingerprint: &str, tokens: &[i32]) -> Self {
+        Self::compute_with_multimodal(model_fingerprint, tokens, &[])
+    }
+
+    /// Computes the deterministic 128-bit checkpoint hash from `model_fingerprint`, `tokens`,
+    /// and `spans`. Returns the exact bit-identical digest as [`Self::compute`] when `spans` is empty.
+    pub fn compute_with_multimodal(
+        model_fingerprint: &str,
+        tokens: &[i32],
+        spans: &[MultimodalSpanKey],
+    ) -> Self {
         Self::from_sha256(Sha256::new(), model_fingerprint, tokens.len(), |h| {
             for &t in tokens {
                 h.update(t.to_le_bytes());
+            }
+            if !spans.is_empty() {
+                h.update(b"XDKMM01");
+                h.update((spans.len() as u64).to_le_bytes());
+                for s in spans {
+                    h.update((s.token_offset as u64).to_le_bytes());
+                    h.update((s.num_tokens as u64).to_le_bytes());
+                    for g in s.grid_thw {
+                        h.update(g.to_le_bytes());
+                    }
+                    h.update(s.content_hash);
+                }
             }
         })
     }
@@ -186,6 +245,8 @@ pub struct DiskCheckpointMeta {
     pub hot_expert_sketch: Vec<u16>,
     /// Ordered content-addressed `.blk` block hashes reconstructing `state_slab` + `aux_hidden`.
     pub block_hashes: Vec<PrefixHash>,
+    /// Content-addressed multimodal spans covering images inside `tokens` (sorted by `token_offset`).
+    pub multimodal_spans: Vec<MultimodalSpanKey>,
 }
 
 impl DiskCheckpointMeta {
@@ -466,7 +527,8 @@ impl<'a> SliceReader<'a> {
     }
 }
 
-/// Serializes index entries into the `index.bin` v5 binary format (including `block_hashes`).
+/// Serializes index entries into the `index.bin` v6 binary format (including `block_hashes`
+/// and `multimodal_spans`).
 pub fn encode_index<'a>(entries: impl ExactSizeIterator<Item = &'a DiskCheckpointMeta>) -> Vec<u8> {
     let count = entries.len();
     let mut out = vec![0u8; INDEX_HEADER_BYTES];
@@ -475,7 +537,13 @@ pub fn encode_index<'a>(entries: impl ExactSizeIterator<Item = &'a DiskCheckpoin
     for m in entries {
         let hex = m
             .hash
-            .unwrap_or_else(|| PrefixHash::compute(&m.model_fingerprint, &m.tokens))
+            .unwrap_or_else(|| {
+                PrefixHash::compute_with_multimodal(
+                    &m.model_fingerprint,
+                    &m.tokens,
+                    &m.multimodal_spans,
+                )
+            })
             .to_hex_bytes();
         write_len_le(&mut out, &hex, 64);
         write_len_le(&mut out, m.model_fingerprint.as_bytes(), usize::MAX);
@@ -490,17 +558,27 @@ pub fn encode_index<'a>(entries: impl ExactSizeIterator<Item = &'a DiskCheckpoin
         for bh in blocks {
             out.extend_from_slice(&bh.as_bytes());
         }
+        let spans = &m.multimodal_spans[..m.multimodal_spans.len().min(MAX_MULTIMODAL_SPANS)];
+        (spans.len() as u32).write_le(&mut out);
+        for s in spans {
+            (s.token_offset as u64).write_le(&mut out);
+            (s.num_tokens as u64).write_le(&mut out);
+            for g in s.grid_thw {
+                g.write_le(&mut out);
+            }
+            out.extend_from_slice(&s.content_hash);
+        }
     }
 
     let csum = fnv1a_64(&out[INDEX_HEADER_BYTES..]);
     out[0..8].copy_from_slice(&INDEX_MAGIC);
-    out[8..12].copy_from_slice(&INDEX_VERSION_V5.to_le_bytes());
+    out[8..12].copy_from_slice(&INDEX_VERSION_V6.to_le_bytes());
     out[12..16].copy_from_slice(&(count as u32).to_le_bytes());
     out[16..24].copy_from_slice(&csum.to_le_bytes());
     out
 }
 
-/// Decodes `index.bin` (v5) with checksum verification and allocation bounds checks.
+/// Decodes `index.bin` (v5 or v6) with checksum verification and allocation bounds checks.
 pub fn decode_index(raw: &[u8]) -> Result<Vec<DiskCheckpointMeta>, KvError> {
     let idx = KvError::NvmeCorruptIndex;
     check_err!(
@@ -509,8 +587,9 @@ pub fn decode_index(raw: &[u8]) -> Result<Vec<DiskCheckpointMeta>, KvError> {
     );
     let mut r = SliceReader::new(raw);
     check_err!(r.read_bytes(8)? == INDEX_MAGIC, idx("invalid index magic"));
+    let version = r.le::<u32>()?;
     check_err!(
-        r.le::<u32>()? == INDEX_VERSION_V5,
+        version == INDEX_VERSION_V5 || version == INDEX_VERSION_V6,
         idx("unsupported index version")
     );
     let count = r.le::<u32>()? as usize;
@@ -536,6 +615,23 @@ pub fn decode_index(raw: &[u8]) -> Result<Vec<DiskCheckpointMeta>, KvError> {
         m.block_hashes = r.read_vec(None, MAX_BLOCK_COUNT, 16, blk_err, |r| {
             Ok(PrefixHash::from_bytes(r.read_array::<16>()?))
         })?;
+        if version == INDEX_VERSION_V6 {
+            let mm_err = "multimodal_span_count exceeds bounds or remaining bytes";
+            m.multimodal_spans = r.read_vec(None, MAX_MULTIMODAL_SPANS, 44, mm_err, |r| {
+                let token_offset = usize::try_from(r.le::<u64>()?)
+                    .map_err(|_| idx("multimodal token_offset overflows usize"))?;
+                let num_tokens = usize::try_from(r.le::<u64>()?)
+                    .map_err(|_| idx("multimodal num_tokens overflows usize"))?;
+                let grid_thw = [r.le()?, r.le()?, r.le()?];
+                let content_hash = r.read_array::<16>()?;
+                Ok(MultimodalSpanKey {
+                    token_offset,
+                    num_tokens,
+                    grid_thw,
+                    content_hash,
+                })
+            })?;
+        }
         out.push(m);
     }
     Ok(out)

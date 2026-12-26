@@ -10,7 +10,7 @@ description = "Pure safe-Rust streaming HuggingFace Safetensors loader, lossless
 [features]
 default = []
 hub = ["dep:rustls", "dep:rustls-native-certs", "dep:ureq"]
-vision = ["dep:image"]
+vision = ["dep:image", "dep:xxhash-rust"]
 tokenizer = [
   "dep:base64",
   "dep:minijinja",
@@ -58,6 +58,7 @@ tokenizers = { version = "1.0", default-features = false, features = [
 ], optional = true }
 ureq = { workspace = true, optional = true }
 xedeek-core.workspace = true
+xxhash-rust = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -122,7 +122,7 @@ pub(crate) fn fill_replicated_embeddings(
     pos_start: usize,
     dst: &mut [u8],
     mut clamped_out: Option<&mut [i32]>,
-) {
+) -> Result<(), EngineError> {
     let (h, vmax) = (
         cfg.hidden_size as usize,
         cfg.vocab_size.saturating_sub(1) as i32,
@@ -140,8 +140,9 @@ pub(crate) fn fill_replicated_embeddings(
         }
     }
     if let Some(mm) = mm {
-        mm.overlay_embeddings(pos_start, toks.len(), h, dst);
+        mm.overlay_embeddings(pos_start, toks.len(), h, dst)?;
     }
+    Ok(())
 }
 
 /// Stages `[m, 4, hidden]` FP16 replicated embeddings into `ws.x_hc`,
@@ -169,7 +170,7 @@ pub fn stage_token_embeddings(
         pos_start,
         model.staging.h_embed_stage.as_bytes_mut(),
         None,
-    );
+    )?;
     let list = model.runtime.compute()?;
     model.ws.x_hc.copy_h2d(
         &mut model.workspace_arena,

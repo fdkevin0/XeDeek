@@ -48,8 +48,8 @@ pub use control_routes::{
 };
 pub use engine_trait::{
     GenMetrics, GenerateRequest, InferenceEngine, InferenceError, MultimodalEmbedding,
-    PromptCachePlan, ResponseFormatMode, TokenBatch, TokenLogprob, MAX_TOP_LOGPROBS,
-    MIN_PREFIX_CHECKPOINT_TOKENS,
+    MultimodalPayload, MultimodalSpanKey, PromptCachePlan, ResponseFormatMode, TokenBatch,
+    TokenLogprob, MAX_TOP_LOGPROBS, MIN_PREFIX_CHECKPOINT_TOKENS,
 };
 pub use lifecycle::{
     xdg_config_loader, ConfigLoader, DaemonState, LifecycleError, LifecycleHandle,
@@ -63,7 +63,7 @@ pub use runner_proto::{
     serve_internal_runner_uds, GenerateStreamFrame, InternalRunnerState, RunnerReadyInfo,
     UdsRunnerClient,
 };
-pub use session::{ModelSession, SessionConfig};
+pub use session::{ModelSession, SessionConfig, VisionBackend, VisionBackendError};
 
 pub(crate) fn lock_unpoison<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex

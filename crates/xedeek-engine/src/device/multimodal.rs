@@ -7,7 +7,7 @@ use xedeek_hf::vision::{
     QWEN4_MROPE_SECTION,
 };
 use xedeek_l0::{DeviceBuffer, ImmediateList, L0Context};
-use xedeek_runtime::api::MultimodalEmbedding;
+use xedeek_runtime::api::{MultimodalEmbedding, MultimodalPayload};
 
 use crate::causal_target::upload_buf;
 use crate::EngineError;
@@ -48,6 +48,18 @@ fn append_1d_rows(
     }
 }
 
+/// Returns the minimum restored prefix length (in tokens) required to cover every
+/// [`MultimodalPayload::CachedPrefixSkip`] span in `inputs`.
+#[must_use]
+pub(crate) fn required_cached_prefix_len(inputs: &[MultimodalEmbedding]) -> usize {
+    inputs
+        .iter()
+        .filter(|mm| matches!(mm.payload, MultimodalPayload::CachedPrefixSkip))
+        .map(|mm| mm.token_offset.saturating_add(mm.num_tokens()))
+        .max()
+        .unwrap_or(0)
+}
+
 /// Validates multimodal inputs, builds `(cos_bytes, sin_bytes)` for `0..cap_tokens`,
 /// and returns `(cos_bytes, sin_bytes, rope_delta)`.
 pub(crate) fn build_mrope_cos_sin_tables(
@@ -83,13 +95,15 @@ pub(crate) fn build_mrope_cos_sin_tables(
         {
             return err(format!("invalid multimodal grid_thw {:?}", mm.grid_thw));
         }
-        let n_tok = (gt * (gh / SPATIAL_MERGE_SIZE) * (gw / SPATIAL_MERGE_SIZE)) as usize;
-        let exp = n_tok * hidden_size;
-        if mm.embeddings_f16.len() != exp {
-            return err(format!(
-                "multimodal embeddings_f16 len {} != expected {exp}",
-                mm.embeddings_f16.len()
-            ));
+        let n_tok = mm.num_tokens();
+        if let MultimodalPayload::Encoded(ref embs) = mm.payload {
+            let exp = n_tok * hidden_size;
+            if embs.len() != exp {
+                return err(format!(
+                    "multimodal embeddings_f16 len {} != expected {exp}",
+                    embs.len()
+                ));
+            }
         }
         if off < cursor || off + n_tok > prompt_len {
             return err(format!(
@@ -150,21 +164,31 @@ pub(crate) fn build_mrope_cos_sin_tables(
 
 /// Overwrites the 4 replicated Hyper-Connection streams in `dst_hc_bytes` for any token
 /// in `[pos_start .. pos_start + m)` that falls inside a multimodal image span.
+///
+/// Rejects any chunk that overlaps a [`MultimodalPayload::CachedPrefixSkip`] span as
+/// defense-in-depth against unprefilled skipped images.
 pub(crate) fn overlay_multimodal_embeddings(
     inputs: &[MultimodalEmbedding],
     pos_start: usize,
     m: usize,
     hidden: usize,
     dst_hc_bytes: &mut [u8],
-) {
+) -> Result<(), EngineError> {
     let (emb_b, chunk_end) = (hidden * 2, pos_start.saturating_add(m));
     for mm in inputs {
+        let span_end = mm.token_offset.saturating_add(mm.num_tokens());
         let ov_s = pos_start.max(mm.token_offset);
-        let ov_e = chunk_end.min(mm.token_offset + mm.embeddings_f16.len() / hidden);
+        let ov_e = chunk_end.min(span_end);
         if ov_s >= ov_e {
             continue;
         }
-        let raw: &[u8] = bytemuck::cast_slice(&mm.embeddings_f16);
+        let MultimodalPayload::Encoded(ref embs) = mm.payload else {
+            return Err(EngineError::Runtime(format!(
+                "prefill chunk [{pos_start}..{chunk_end}) overlaps CachedPrefixSkip span [{}..{span_end})",
+                mm.token_offset
+            )));
+        };
+        let raw: &[u8] = bytemuck::cast_slice(embs);
         for gpos in ov_s..ov_e {
             let (ti, vi) = (gpos - pos_start, gpos - mm.token_offset);
             let src = &raw[vi * emb_b..(vi + 1) * emb_b];
@@ -174,6 +198,7 @@ pub(crate) fn overlay_multimodal_embeddings(
             }
         }
     }
+    Ok(())
 }
 
 /// Geometry required to build interleaved M-RoPE cos/sin tables for a multimodal request.
@@ -255,22 +280,38 @@ impl ActiveMultimodalState {
         m: usize,
         hidden: usize,
         dst: &mut [u8],
-    ) {
-        overlay_multimodal_embeddings(&self.inputs, pos_start, m, hidden, dst);
+    ) -> Result<(), EngineError> {
+        overlay_multimodal_embeddings(&self.inputs, pos_start, m, hidden, dst)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+
+    fn encoded_mm(offset: usize, grid_thw: [u32; 3], data: Vec<u16>) -> MultimodalEmbedding {
+        MultimodalEmbedding {
+            token_offset: offset,
+            grid_thw,
+            content_hash: [0xAB; 16],
+            payload: MultimodalPayload::Encoded(Arc::from(data)),
+        }
+    }
+
+    fn skipped_mm(offset: usize, grid_thw: [u32; 3]) -> MultimodalEmbedding {
+        MultimodalEmbedding {
+            token_offset: offset,
+            grid_thw,
+            content_hash: [0xAB; 16],
+            payload: MultimodalPayload::CachedPrefixSkip,
+        }
+    }
 
     #[test]
     fn mrope_tables_match_interleaved_axes_and_decode_delta() {
-        let mm = MultimodalEmbedding {
-            token_offset: 2,
-            grid_thw: [1, 4, 6],
-            embeddings_f16: vec![0u16; 24],
-        };
+        let mm = encoded_mm(2, [1, 4, 6], vec![0u16; 24]);
         let theta = 10_000_000.0_f32;
         let (cos_b, sin_b, delta) =
             build_mrope_cos_sin_tables(10, 13, 32, theta, 4, &[mm]).expect("build");
@@ -288,27 +329,75 @@ mod tests {
     }
 
     #[test]
+    fn cached_prefix_skip_produces_bitwise_identical_mrope_tables_and_delta() {
+        let theta = 10_000_000.0_f32;
+        let full_encoded = [
+            encoded_mm(2, [1, 4, 6], vec![1u16; 24]),
+            encoded_mm(12, [1, 2, 4], vec![2u16; 8]),
+        ];
+        let mixed_skip = [
+            skipped_mm(2, [1, 4, 6]),
+            encoded_mm(12, [1, 2, 4], vec![2u16; 8]),
+        ];
+        let all_skip = [skipped_mm(2, [1, 4, 6]), skipped_mm(12, [1, 2, 4])];
+
+        let ref_out = build_mrope_cos_sin_tables(18, 24, 32, theta, 4, &full_encoded).unwrap();
+        let mixed_out = build_mrope_cos_sin_tables(18, 24, 32, theta, 4, &mixed_skip).unwrap();
+        let skip_out = build_mrope_cos_sin_tables(18, 24, 32, theta, 4, &all_skip).unwrap();
+
+        assert_eq!(mixed_out, ref_out);
+        assert_eq!(skip_out, ref_out);
+        assert_eq!(required_cached_prefix_len(&full_encoded), 0);
+        assert_eq!(required_cached_prefix_len(&mixed_skip), 8);
+        assert_eq!(required_cached_prefix_len(&all_skip), 14);
+    }
+
+    #[test]
     fn overlay_embeddings_overwrites_exact_hc_streams_across_chunk_boundary() {
-        let mm = MultimodalEmbedding {
-            token_offset: 1,
-            grid_thw: [1, 2, 4],
-            embeddings_f16: vec![11, 12, 21, 22],
-        };
+        let mm = encoded_mm(1, [1, 2, 4], vec![11, 12, 21, 22]);
         let mut buf = vec![0u16; 16];
-        overlay_multimodal_embeddings(&[mm], 2, 2, 2, bytemuck::cast_slice_mut(&mut buf));
+        overlay_multimodal_embeddings(&[mm], 2, 2, 2, bytemuck::cast_slice_mut(&mut buf))
+            .expect("encoded overlay succeeds");
         assert_eq!(&buf[0..8], &[21, 22, 21, 22, 21, 22, 21, 22]);
         assert_eq!(&buf[8..16], &[0; 8]);
     }
 
     #[test]
-    fn overlay_embeddings_handles_usize_max_pos_without_overflow() {
-        let mm = MultimodalEmbedding {
-            token_offset: 0,
-            grid_thw: [1, 2, 2],
-            embeddings_f16: vec![7, 8],
-        };
+    fn overlay_embeddings_rejects_overlapping_cached_prefix_skip_and_allows_disjoint() {
+        let skip = skipped_mm(2, [1, 2, 4]);
+        let enc = encoded_mm(6, [1, 2, 2], vec![55, 66]);
         let mut buf = vec![0u16; 16];
-        overlay_multimodal_embeddings(&[mm], usize::MAX, 2, 2, bytemuck::cast_slice_mut(&mut buf));
+
+        // Prefill starting after the skipped span [2..4) succeeds and overlays the encoded span [6..7).
+        overlay_multimodal_embeddings(
+            &[skip.clone(), enc.clone()],
+            5,
+            2,
+            2,
+            bytemuck::cast_slice_mut(&mut buf),
+        )
+        .expect("disjoint chunk succeeds");
+        assert_eq!(&buf[0..8], &[0; 8]);
+        assert_eq!(&buf[8..16], &[55, 66, 55, 66, 55, 66, 55, 66]);
+
+        // Prefill overlapping the skipped span [2..4) MUST fail instead of writing garbage.
+        let err = overlay_multimodal_embeddings(
+            &[skip, enc],
+            3,
+            2,
+            2,
+            bytemuck::cast_slice_mut(&mut buf),
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngineError::Runtime(_)));
+    }
+
+    #[test]
+    fn overlay_embeddings_handles_usize_max_pos_without_overflow() {
+        let mm = encoded_mm(0, [1, 2, 2], vec![7, 8]);
+        let mut buf = vec![0u16; 16];
+        overlay_multimodal_embeddings(&[mm], usize::MAX, 2, 2, bytemuck::cast_slice_mut(&mut buf))
+            .expect("non-overlapping max pos");
         assert_eq!(buf, vec![0u16; 16]);
     }
 }

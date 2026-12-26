@@ -46,7 +46,7 @@ fn prefill_checkpoints(
             allow_nvme,
         ) {
             prefill_tokens(model, &prompt_ids[off..cp], off, false, false)?;
-            cache.save_checkpoint(Host(model), &prompt_ids[..cp], None, allow_nvme)?;
+            cache.save_checkpoint(Host(model), &prompt_ids[..cp], &[], None, allow_nvme)?;
             off = cp;
         }
     }
@@ -70,8 +70,8 @@ fn finish_outcome(
     next_argmax: Option<i32>,
 ) -> SpecRunOutcome {
     if !is_multimodal {
-        cache.record_l1_resident(prompt_ids, &out.generated, next_argmax);
-        cache.record_recent_prompt(prompt_ids);
+        cache.record_l1_resident(prompt_ids, &[], &out.generated, next_argmax);
+        cache.record_recent_prompt(prompt_ids, &[]);
     }
     SpecRunOutcome::Finished(out)
 }
@@ -120,14 +120,14 @@ where
     let prior_lcp = if is_multimodal {
         0
     } else {
-        cache.best_recent_lcp(req.prompt_ids)
+        cache.best_recent_lcp(req.prompt_ids, &[])
     };
     let outcome = if is_multimodal {
         spec.reset_draft_context(0);
         CacheLookupOutcome::default()
     } else {
         // An exact greedy hit has no pending HC. The first target-only step supplies it.
-        let o = cache.lookup_and_restore(Host(model), req.prompt_ids, !pure_greedy)?;
+        let o = cache.lookup_and_restore(Host(model), req.prompt_ids, &[], !pure_greedy)?;
         spec.reset_draft_context(o.cached_tokens);
         o
     };
@@ -161,6 +161,7 @@ where
                 let _ = cache.save_checkpoint(
                     Host(model),
                     req.prompt_ids,
+                    &[],
                     Some(argmax_tok),
                     allow_nvme,
                 );
@@ -227,6 +228,7 @@ where
                 let _ = cache.save_checkpoint(
                     Host(model),
                     req.prompt_ids,
+                    &[],
                     Some(argmax_tok),
                     allow_nvme,
                 );
@@ -256,7 +258,13 @@ where
         .flatten()
         .and_then(|argmax_tok| {
             cache
-                .stage_prompt_checkpoint(Host(model), req.prompt_ids, Some(argmax_tok), allow_nvme)
+                .stage_prompt_checkpoint(
+                    Host(model),
+                    req.prompt_ids,
+                    &[],
+                    Some(argmax_tok),
+                    allow_nvme,
+                )
                 .ok()
                 .flatten()
         });
@@ -375,7 +383,7 @@ mod tests {
         assert_eq!(out.generated, first);
         assert!(!out.stats.cancelled);
         assert_eq!(out.stats.verify_rounds, 0);
-        let hit = cache.lookup_and_restore(Host(&mut model), &prompt, false)?;
+        let hit = cache.lookup_and_restore(Host(&mut model), &prompt, &[], false)?;
         assert_eq!(hit.cached_tokens, prompt.len());
         assert_eq!(hit.exact_next_token, Some(argmax));
         Ok(())

@@ -12,7 +12,8 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use xedeek_runtime::api::{
-    GenMetrics, GenerateRequest, InferenceEngine, InferenceError, PromptCachePlan, TokenBatch,
+    GenMetrics, GenerateRequest, InferenceEngine, InferenceError, MultimodalEmbedding,
+    MultimodalSpanKey, PromptCachePlan, TokenBatch,
 };
 use xedeek_runtime::telemetry::{global_host_prober, ModelRuntimeInfo, RequestResourceSnapshot};
 
@@ -41,7 +42,8 @@ use crate::flash_next::prefill::{prefill_chunk_slot, prefill_tokens};
 use crate::flash_next::prefix_cache_host::FlashPrefixHost as Host;
 use crate::flash_next::runtime_ops::{reset_slot_state, reset_states};
 use crate::moe::PREFILL_CHUNK_M;
-use crate::prefix_cache::{PrefixCacheManager, PrefixCacheStats};
+use crate::multimodal::required_cached_prefix_len;
+use crate::prefix_cache::{PrefixCacheManager, PrefixCacheProbe, PrefixCacheStats};
 use crate::spec_driver::SpecContinuation;
 use crate::telemetry::op_profiler::OpProfileReport;
 use crate::telemetry::step_metrics::{
@@ -109,6 +111,7 @@ struct RunnerState {
 /// so `libze_intel_gpu` TLS and `ImmediateList` handles never cross thread lifetimes.
 pub struct FlashNextRunner {
     actor: ServingActor<FlashCustomCmd>,
+    probe: Arc<PrefixCacheProbe>,
 }
 
 impl RunnerState {
@@ -275,6 +278,7 @@ impl BatchSlotBackend for RunnerState {
                 Host(&mut st.model),
                 slot,
                 prompt_ids,
+                &[],
                 need_logits,
                 allow_l1,
             )
@@ -292,6 +296,7 @@ impl BatchSlotBackend for RunnerState {
             Host(&mut self.model),
             slot,
             prompt_ids,
+            &[],
             next_tok,
             allow_nvme,
         )
@@ -358,7 +363,7 @@ impl BatchSlotBackend for RunnerState {
         .map(|(tok, _)| tok)
     }
     fn record_recent_prompt(&mut self, prompt_ids: &[i32]) {
-        self.cache.record_recent_prompt(prompt_ids);
+        self.cache.record_recent_prompt(prompt_ids, &[]);
     }
     fn invalidate_l1(&mut self) {
         self.cache.invalidate_l1();
@@ -558,14 +563,6 @@ impl ServingActorBackend for RunnerState {
         self.begin_request_metrics();
 
         let is_multimodal = !req.multimodal_inputs.is_empty();
-        if is_multimodal {
-            self.cache.invalidate_l1();
-            reset_states(&mut self.model).map_err(EngineError::into_server_error)?;
-            self.model
-                .set_multimodal_inputs(req.prompt_ids.len(), max_gen, req.multimodal_inputs.clone())
-                .map_err(EngineError::into_server_error)?;
-        }
-
         let full_logits = requires_full_logits(&req.sampling);
         let run_res = {
             let Self {
@@ -594,16 +591,20 @@ impl ServingActorBackend for RunnerState {
                     .map_err(EngineError::into_server_error)
                 }
             } else {
-                let allow_nvme = !is_multimodal && cache.effective_allow_nvme(&req.cache_plan);
-                let prior_lcp = if is_multimodal {
-                    0
-                } else {
-                    cache.best_recent_lcp(&req.prompt_ids)
-                };
+                let mut multimodal_inputs = req.multimodal_inputs.clone();
+                multimodal_inputs.sort_by_key(|m| m.token_offset);
+                let multimodal_spans: Vec<MultimodalSpanKey> = multimodal_inputs
+                    .iter()
+                    .map(MultimodalEmbedding::span_key)
+                    .collect();
+                let allow_nvme = cache.effective_allow_nvme(&req.cache_plan);
+                let prior_lcp = cache.best_recent_lcp(&req.prompt_ids, &multimodal_spans);
                 let mut ops = FlashStandardOps {
                     model,
                     cache,
-                    is_multimodal,
+                    multimodal_inputs,
+                    multimodal_spans,
+                    max_gen,
                     allow_nvme,
                     prior_lcp,
                 };
@@ -737,7 +738,7 @@ impl ServingActorBackend for RunnerState {
                 },
             ))),
             Ok(None) => {
-                self.cache.record_recent_prompt(&r.req.prompt_ids);
+                self.cache.record_recent_prompt(&r.req.prompt_ids, &[]);
                 let mut metrics = GenMetrics::default();
                 fill_spec_metrics(
                     &mut metrics,
@@ -771,7 +772,9 @@ impl ServingActorBackend for RunnerState {
 struct FlashStandardOps<'a> {
     model: &'a mut LoadedModel,
     cache: &'a mut PrefixCacheManager,
-    is_multimodal: bool,
+    multimodal_inputs: Vec<MultimodalEmbedding>,
+    multimodal_spans: Vec<MultimodalSpanKey>,
+    max_gen: usize,
     allow_nvme: bool,
     prior_lcp: usize,
 }
@@ -782,12 +785,25 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
         prompt_ids: &[i32],
         need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        if self.is_multimodal {
-            Ok(PrefixRestore::default())
-        } else {
-            self.cache
-                .lookup_and_restore(Host(self.model), prompt_ids, need_logits)
+        let restore = self.cache.lookup_and_restore(
+            Host(self.model),
+            prompt_ids,
+            &self.multimodal_spans,
+            need_logits,
+        )?;
+        let required = required_cached_prefix_len(&self.multimodal_inputs);
+        if required > restore.cached_tokens {
+            return Err(EngineError::MultimodalPrefixEvicted {
+                required,
+                actual: restore.cached_tokens,
+            });
         }
+        if !self.multimodal_inputs.is_empty() {
+            let inputs = std::mem::take(&mut self.multimodal_inputs);
+            self.model
+                .set_multimodal_inputs(prompt_ids.len(), self.max_gen, inputs)?;
+        }
+        Ok(restore)
     }
     fn checkpoints(
         &self,
@@ -795,17 +811,13 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
         cached_tokens: usize,
         plan: &PromptCachePlan,
     ) -> Vec<usize> {
-        if self.is_multimodal {
-            Vec::new()
-        } else {
-            self.model.prefill_plan.checkpoints(
-                prompt_ids.len(),
-                cached_tokens,
-                self.prior_lcp,
-                plan,
-                self.allow_nvme,
-            )
-        }
+        self.model.prefill_plan.checkpoints(
+            prompt_ids.len(),
+            cached_tokens,
+            self.prior_lcp,
+            plan,
+            self.allow_nvme,
+        )
     }
     fn prefill(
         &mut self,
@@ -817,11 +829,13 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
         prefill_tokens(self.model, tokens, pos_start, compute_last, want_logits)
     }
     fn save_checkpoint(&mut self, prefix: &[i32], next_tok: Option<i32>) {
-        if !self.is_multimodal {
-            let _ = self
-                .cache
-                .save_checkpoint(Host(self.model), prefix, next_tok, self.allow_nvme);
-        }
+        let _ = self.cache.save_checkpoint(
+            Host(self.model),
+            prefix,
+            &self.multimodal_spans,
+            next_tok,
+            self.allow_nvme,
+        );
     }
     fn decode_one(
         &mut self,
@@ -850,11 +864,10 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
         self.model.step_tracker.record(StepEvent::StepEmitted);
     }
     fn on_finish(&mut self, prompt_ids: &[i32], generated: &[i32], next_argmax: Option<i32>) {
-        if !self.is_multimodal {
-            self.cache
-                .record_l1_resident(prompt_ids, generated, next_argmax);
-            self.cache.record_recent_prompt(prompt_ids);
-        }
+        self.cache
+            .record_l1_resident(prompt_ids, &self.multimodal_spans, generated, next_argmax);
+        self.cache
+            .record_recent_prompt(prompt_ids, &self.multimodal_spans);
     }
 }
 
@@ -871,10 +884,10 @@ fn execute_forward_greedy_parity_cached(
     } = *st;
     let (allow_nvme, prior_lcp) = (
         cache.effective_allow_nvme(cache_plan),
-        cache.best_recent_lcp(prompt_ids),
+        cache.best_recent_lcp(prompt_ids, &[]),
     );
     let t_pre = Instant::now();
-    let outcome = cache.lookup_and_restore(Host(model), prompt_ids, true)?;
+    let outcome = cache.lookup_and_restore(Host(model), prompt_ids, &[], true)?;
     let mut off = outcome.cached_tokens;
     for cp in
         model
@@ -882,19 +895,24 @@ fn execute_forward_greedy_parity_cached(
             .checkpoints(prompt_ids.len(), off, prior_lcp, cache_plan, allow_nvme)
     {
         prefill_tokens(model, &prompt_ids[off..cp], off, false, false)?;
-        cache.save_checkpoint(Host(model), &prompt_ids[..cp], None, allow_nvme)?;
+        cache.save_checkpoint(Host(model), &prompt_ids[..cp], &[], None, allow_nvme)?;
         off = cp;
     }
     let (first_tok, logits_opt) = prefill_tokens(model, &prompt_ids[off..], off, true, true)?;
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-    cache.save_checkpoint(Host(model), prompt_ids, Some(first_tok), allow_nvme)?;
+    cache.save_checkpoint(Host(model), prompt_ids, &[], Some(first_tok), allow_nvme)?;
 
     let (generated_ids, decode_ms) =
         run_greedy_decode_steps(prompt_ids.len(), first_tok, gen_steps, |tok, pos| {
             Ok(forward_single_token(model, tok, pos, SingleTokenDecodeOpts::decode_greedy())?.0)
         })?;
-    cache.record_l1_resident(prompt_ids, &generated_ids, generated_ids.last().copied());
-    cache.record_recent_prompt(prompt_ids);
+    cache.record_l1_resident(
+        prompt_ids,
+        &[],
+        &generated_ids,
+        generated_ids.last().copied(),
+    );
+    cache.record_recent_prompt(prompt_ids, &[]);
     Ok(CachedParityOutput {
         parity: ParityOutput {
             prefill_last_logits: logits_opt.unwrap_or_default(),
@@ -931,6 +949,7 @@ impl FlashNextRunner {
         let hf_buf = hf_dir.as_ref().to_path_buf();
         let opts_owned = opts.clone();
         let draft_buf = draft_dir.map(Path::to_path_buf);
+        let (probe_tx, probe_rx) = std_mpsc::sync_channel::<Arc<PrefixCacheProbe>>(1);
         let actor = ServingActor::spawn_with_init(move || {
             let mut m = load_flash_next_model(&hf_buf, &opts_owned)?;
             m.moe.pin_caller_thread();
@@ -945,6 +964,7 @@ impl FlashNextRunner {
                 opts_owned.kv_cache_disk_gb,
                 opts_owned.kv_cache_ttl_hours,
             )?;
+            let _ = probe_tx.send(cache.probe());
             let (_, _, moe_quant) = m.moe.runtime_meta();
             let draft_vram = spec.as_ref().map_or(0, SpeculativeDecoder::vram_bytes);
             let info = ModelRuntimeInfo {
@@ -974,7 +994,10 @@ impl FlashNextRunner {
                 load_ms,
             ))
         })?;
-        Ok(Self { actor })
+        let probe = probe_rx
+            .recv()
+            .map_err(|_| EngineError::Runtime("prefix cache probe channel closed".into()))?;
+        Ok(Self { actor, probe })
     }
 
     /// Returns cold-load elapsed duration in milliseconds.
@@ -1085,6 +1108,16 @@ impl InferenceEngine for FlashNextRunner {
 
     fn is_prewarm_complete(&self) -> bool {
         xedeek_cpu_moe::is_prewarm_complete()
+    }
+
+    async fn prefix_cache_match_len(
+        &self,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+        need_logits: bool,
+    ) -> usize {
+        self.probe
+            .match_len(prompt_ids, multimodal_spans, need_logits)
     }
 
     async fn generate(

@@ -157,6 +157,15 @@ pub enum EngineError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    /// Cached prefix covering skipped multimodal images was evicted before execution.
+    #[error("cached multimodal prefix evicted: required {required} tokens, restored {actual}")]
+    MultimodalPrefixEvicted {
+        /// End offset of the furthest `CachedPrefixSkip` span.
+        required: usize,
+        /// Actual prefix length restored from L1/L2 cache.
+        actual: usize,
+    },
+
     /// Model configuration or runtime execution error.
     #[error("engine runtime error: {0}")]
     Runtime(String),
@@ -175,6 +184,9 @@ impl EngineError {
                 xedeek_runtime::api::InferenceError::InvalidRequest(msg.into())
             }
             Self::InvalidInput(msg) => xedeek_runtime::api::InferenceError::InvalidRequest(msg),
+            Self::MultimodalPrefixEvicted { required, actual } => {
+                xedeek_runtime::api::InferenceError::MultimodalPrefixEvicted { required, actual }
+            }
             other => xedeek_runtime::api::InferenceError::Execution(other.to_string()),
         }
     }

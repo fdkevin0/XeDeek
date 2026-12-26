@@ -10,7 +10,9 @@ mod error;
 mod mrope;
 
 pub use config::{smart_resize, VisionConfig};
-pub use encoder::{CpuVisionEncoder, VisionEmbedding};
+pub use encoder::{
+    inspect_image_header, vision_content_hash, CpuVisionEncoder, ImageHeaderMeta, VisionEmbedding,
+};
 pub use error::VisionError;
 pub use mrope::{
     build_mrope_position_ids, interleaved_mrope_axis_map, MropeAxis, MropePositionIds,

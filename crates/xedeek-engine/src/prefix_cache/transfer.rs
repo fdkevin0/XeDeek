@@ -1,6 +1,7 @@
 //! GPU/host prefix state D2H snapshot capture and H2D restoration.
 
 use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Result, L0Runtime, PinnedHostBuffer};
+use xedeek_runtime::api::MultimodalSpanKey;
 
 use super::store::{
     compute_state_layout, HostCacheMeta, LayerOffsets, PrefixCacheHost, PrefixSnapshot,
@@ -359,6 +360,7 @@ pub(crate) fn stage_snapshot_d2h_slot<H: PrefixCacheHost>(
     slot: usize,
     stage: &mut Option<PinnedHostBuffer>,
     tokens: &[i32],
+    multimodal_spans: Vec<MultimodalSpanKey>,
     next_token: Option<i32>,
 ) -> Result<StagedSnapshot, EngineError> {
     let layout = compute_state_layout(host, tokens.len());
@@ -409,6 +411,7 @@ pub(crate) fn stage_snapshot_d2h_slot<H: PrefixCacheHost>(
     let hot_expert_sketch = host.extract_hot_sketch(SKETCH_TOP_K);
     Ok(StagedSnapshot {
         tokens: tokens.to_vec(),
+        multimodal_spans,
         next_token,
         tok_hist: slot_tok_hist,
         layout,

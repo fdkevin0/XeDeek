@@ -1,10 +1,11 @@
 //! In-memory L2 NVMe prefix index state, content-addressed block refcounting, longest-prefix
 //! matching, and GC planning.
 
-use crate::kv::nvme::format::{encode_index, DiskCheckpointMeta, PrefixHash};
+use crate::kv::nvme::format::{encode_index, spans_match_prefix, DiskCheckpointMeta, PrefixHash};
 use crate::kv::nvme::hgdsf::{is_expired, select_eviction_victim};
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use xedeek_runtime::api::MultimodalSpanKey;
 
 #[derive(Debug, Clone, Copy)]
 struct BlockRef {
@@ -163,6 +164,7 @@ impl NvmeIndex {
         &self,
         model_fingerprint: &str,
         tokens: &[i32],
+        spans: &[MultimodalSpanKey],
         need_logits: bool,
         need_aux: bool,
         min_auxless_len: usize,
@@ -176,6 +178,7 @@ impl NvmeIndex {
         let q = PrefixQuery {
             fp: model_fingerprint,
             tokens,
+            spans,
             need_logits,
             need_aux,
             min_auxless_len,
@@ -238,6 +241,7 @@ impl NvmeIndex {
 pub(crate) struct PrefixQuery<'a> {
     pub(crate) fp: &'a str,
     pub(crate) tokens: &'a [i32],
+    pub(crate) spans: &'a [MultimodalSpanKey],
     pub(crate) need_logits: bool,
     pub(crate) need_aux: bool,
     pub(crate) min_auxless_len: usize,
@@ -258,6 +262,7 @@ pub(crate) fn score_prefix_candidate(
         || is_expired(e, q.now_s, q.ttl_seconds)
         || elen == 0
         || elen > total
+        || !spans_match_prefix(q.spans, elen, &e.multimodal_spans)
     {
         return None;
     }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, L0Runtime, PinnedHostBuffer};
+use xedeek_runtime::api::MultimodalSpanKey;
 
 use crate::causal_target::{DevSlice, PrefixRestore};
 use crate::kv::paged::PagedKvDevice;
@@ -73,6 +74,11 @@ impl NvmeStateCache {
         }
     }
 
+    /// Clones the read-only NVMe store handle with the same fingerprint (for lock-fast probes).
+    pub(crate) fn clone_handle(&self) -> Self {
+        self.with_fingerprint(self.fingerprint.clone())
+    }
+
     #[must_use]
     pub(crate) const fn enabled(&self) -> bool {
         self.store.is_some()
@@ -100,10 +106,15 @@ impl NvmeStateCache {
     }
 
     #[must_use]
-    pub(crate) fn has_exact(&self, tokens: &[i32], need_next_token: bool) -> bool {
+    pub(crate) fn has_exact(
+        &self,
+        tokens: &[i32],
+        spans: &[MultimodalSpanKey],
+        need_next_token: bool,
+    ) -> bool {
         self.store
             .as_ref()
-            .is_some_and(|s| s.has_exact(&self.fingerprint, tokens, need_next_token, false))
+            .is_some_and(|s| s.has_exact(&self.fingerprint, tokens, spans, need_next_token, false))
     }
 
     /// Returns `true` when `cache` is enabled, `tokens` meets the minimum prefix length, and no
@@ -112,7 +123,7 @@ impl NvmeStateCache {
     pub(crate) fn can_store_exact(&self, tokens: &[i32], need_next_token: bool) -> bool {
         self.enabled()
             && tokens.len() >= MIN_EXACT_PREFIX_LEN
-            && !self.has_exact(tokens, need_next_token)
+            && !self.has_exact(tokens, &[], need_next_token)
     }
 
     /// Finds the longest cached prefix of `prompt_ids` (`<= max_restore_tokens`), computes its
@@ -127,7 +138,7 @@ impl NvmeStateCache {
         if !self.enabled() {
             return None;
         }
-        let meta = self.find_longest(prompt_ids, max_restore_tokens, need_logits)?;
+        let meta = self.find_longest(prompt_ids, &[], max_restore_tokens, need_logits)?;
         let lens = plan_lens(meta.token_count as usize)?;
         let total = checked_segment_total(&lens)?;
         let started_at = Instant::now();
@@ -140,10 +151,11 @@ impl NvmeStateCache {
         })
     }
 
-    /// Finds the longest cached prefix of `prompt_ids` with length `<= max_restore_tokens`.
+    /// Finds the longest cached prefix of `(prompt_ids, spans)` with length `<= max_restore_tokens`.
     pub(crate) fn find_longest(
         &self,
         prompt_ids: &[i32],
+        spans: &[MultimodalSpanKey],
         max_restore_tokens: usize,
         need_logits: bool,
     ) -> Option<DiskCheckpointMeta> {
@@ -160,7 +172,15 @@ impl NvmeStateCache {
         } else {
             (prompt_ids, need_logits)
         };
-        store.find_longest_prefix(&self.fingerprint, search, eff_need_logits, false, 0, 0)
+        store.find_longest_prefix(
+            &self.fingerprint,
+            search,
+            spans,
+            eff_need_logits,
+            false,
+            0,
+            0,
+        )
     }
 
     /// Loads and verifies `meta`'s raw state payload, ensuring its byte length equals `expected_len`.
@@ -628,10 +648,14 @@ mod tests {
 
         let target = NvmeStateCache::open(Some(dir.path()), 1.0, 0.0, "target".into()).unwrap();
         let draft = target.with_fingerprint("draft".into());
-        let t = target.find_longest(&tokens, tokens.len(), false).unwrap();
+        let t = target
+            .find_longest(&tokens, &[], tokens.len(), false)
+            .unwrap();
         assert_eq!(target.load_bytes(&t, 1).unwrap(), [11]);
         assert_eq!((target.hits(), draft.hits()), (1, 0));
-        let d = draft.find_longest(&tokens, tokens.len(), false).unwrap();
+        let d = draft
+            .find_longest(&tokens, &[], tokens.len(), false)
+            .unwrap();
         assert_eq!(draft.load_bytes(&d, 2).unwrap(), [22, 33]);
         assert_eq!((target.hits(), draft.hits()), (1, 1));
     }
@@ -655,23 +679,23 @@ mod tests {
         let mut turn2 = turn_142.clone();
         turn2.extend(500..540);
         let hit = cache
-            .find_longest(&turn2, turn2.len(), false)
+            .find_longest(&turn2, &[], turn2.len(), false)
             .expect("should hit turn_142 boundary");
         assert_eq!(hit.tokens, turn_142);
         assert_eq!(cache.load_bytes(&hit, 8192).expect("load")[0], 2);
 
         let capped = cache
-            .find_longest(&turn2, turn_142.len(), false)
+            .find_longest(&turn2, &[], turn_142.len(), false)
             .expect("exact cap strictly below prompt len must still hit");
         assert_eq!(capped.tokens, turn_142);
 
         let exact = cache
-            .find_longest(&full_150, full_150.len(), false)
+            .find_longest(&full_150, &[], full_150.len(), false)
             .expect("exact hit with next_token");
         assert_eq!((exact.tokens, exact.next_token), (full_150.clone(), 42));
 
         let logits_hit = cache
-            .find_longest(&full_150, full_150.len(), true)
+            .find_longest(&full_150, &[], full_150.len(), true)
             .expect("need_logits falls back to turn_142");
         assert_eq!(logits_hit.tokens, turn_142);
     }

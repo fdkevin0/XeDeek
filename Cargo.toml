@@ -56,6 +56,7 @@ rayon = "1"
 schemars = "1"
 serde = { version = "1", default-features = false, features = [
   "derive",
+  "rc",
   "std",
 ] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
@@ -67,6 +68,9 @@ tokio-util = { version = "0.7", default-features = false }
 toktrie = { version = "1.9", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 unicode-width = "0.2"
+xxhash-rust = { version = "0.8.21", default-features = false, features = [
+  "xxh3",
+] }
 rustls = { version = "0.23", default-features = false, features = [
   "aws-lc-rs",
   "std",

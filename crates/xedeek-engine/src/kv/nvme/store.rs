@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xedeek_cpu_moe::{
     CpuMoeError, DirectBlockIo, DirectBlockRead, DirectBlockWrite, DIRECT_BLOCK_DEFAULT_QD,
 };
+use xedeek_runtime::api::MultimodalSpanKey;
 
 const INDEX_DEBOUNCE: Duration = Duration::from_millis(1500);
 const INDEX_PERSIST_BATCH: usize = 8;
@@ -486,9 +487,13 @@ impl NvmePrefixStore {
         if meta.tokens.is_empty() {
             return;
         }
-        let hash = meta
-            .hash
-            .unwrap_or_else(|| PrefixHash::compute(&meta.model_fingerprint, &meta.tokens));
+        let hash = meta.hash.unwrap_or_else(|| {
+            PrefixHash::compute_with_multimodal(
+                &meta.model_fingerprint,
+                &meta.tokens,
+                &meta.multimodal_spans,
+            )
+        });
         let (aux_n, now) = (
             aux_hidden.as_ref().map_or(0, |a| a.len()),
             self.shared.now_s(),
@@ -566,22 +571,24 @@ impl NvmePrefixStore {
         }
     }
 
-    /// Returns `true` if an exact non-expired checkpoint for `(model_fingerprint, tokens)` is
+    /// Returns `true` if an exact non-expired checkpoint for `(model_fingerprint, tokens, spans)` is
     /// already indexed or queued for write, satisfying `need_next_token` and `need_aux`.
     pub fn has_exact(
         &self,
         model_fingerprint: &str,
         tokens: &[i32],
+        spans: &[MultimodalSpanKey],
         need_next_token: bool,
         need_aux: bool,
     ) -> bool {
         if tokens.is_empty() {
             return false;
         }
-        let hash = PrefixHash::compute(model_fingerprint, tokens);
+        let hash = PrefixHash::compute_with_multimodal(model_fingerprint, tokens, spans);
         let (now_s, ttl) = (self.shared.now_s(), self.shared.config.ttl_seconds);
         let satisfies = |m: &DiskCheckpointMeta| -> bool {
             m.model_fingerprint == model_fingerprint
+                && m.multimodal_spans == spans
                 && !is_expired(m, now_s, ttl)
                 && (!need_next_token || m.has_next_token)
                 && (!need_aux || m.has_aux)
@@ -598,10 +605,15 @@ impl NvmePrefixStore {
     }
 
     /// Finds the longest non-expired exact prefix match across pending writes and the index.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public prefix store lookup API forwarding query criteria and multimodal spans"
+    )]
     pub fn find_longest_prefix(
         &self,
         model_fingerprint: &str,
         tokens: &[i32],
+        spans: &[MultimodalSpanKey],
         need_logits: bool,
         need_aux: bool,
         min_auxless_len: usize,
@@ -611,6 +623,7 @@ impl NvmePrefixStore {
         let q = PrefixQuery {
             fp: model_fingerprint,
             tokens,
+            spans,
             need_logits,
             need_aux,
             min_auxless_len,
@@ -635,6 +648,7 @@ impl NvmePrefixStore {
         if let Some(indexed) = lock(&self.shared.index_mutex).find_longest_prefix(
             model_fingerprint,
             tokens,
+            spans,
             need_logits,
             need_aux,
             min_auxless_len,
@@ -1190,7 +1204,7 @@ mod tests {
 
     fn lookup(store: &NvmePrefixStore) -> DiskCheckpointMeta {
         store
-            .find_longest_prefix("fp", &[1, 2], false, false, 0, 0)
+            .find_longest_prefix("fp", &[1, 2], &[], false, false, 0, 0)
             .unwrap()
     }
 

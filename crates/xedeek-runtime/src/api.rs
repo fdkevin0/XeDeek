@@ -8,6 +8,7 @@ pub use crate::sampler::{ResponseFormatMode, SamplingParams, TokenLogprob, MAX_T
 use crate::telemetry::{HardwareCostMetrics, ModelRuntimeInfo};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -30,15 +31,62 @@ pub struct PromptCachePlan {
     pub allow_nvme_spill: bool,
 }
 
-/// Visual token embeddings and M-RoPE geometry injected at `token_offset` during prefill.
+/// Content-addressed identity of a multimodal visual span within a prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MultimodalSpanKey {
+    /// Start index in [`GenerateRequest::prompt_ids`] of the `<|image_pad|>` span.
+    pub token_offset: usize,
+    /// Number of merged visual tokens occupying `[token_offset..token_offset + num_tokens)`.
+    pub num_tokens: usize,
+    /// Raw pre-merge ViT patch grid `[grid_t, grid_h, grid_w]`.
+    pub grid_thw: [u32; 3],
+    /// 128-bit XXH3 content hash of the raw encoded image bytes.
+    pub content_hash: [u8; 16],
+}
+
+/// Visual token embedding payload for a [`MultimodalEmbedding`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum MultimodalPayload {
+    /// Merged visual token embeddings in IEEE-754 FP16 (`[num_tokens * hidden_size]`).
+    Encoded(Arc<[u16]>),
+    /// Image span is fully covered by a cached KV prefix; ViT encoding was skipped.
+    CachedPrefixSkip,
+}
+
+/// Visual token embeddings (or cached-prefix skip marker) and M-RoPE geometry injected at `token_offset`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultimodalEmbedding {
     /// Start index in [`GenerateRequest::prompt_ids`] of the `<|image_pad|>` span to overwrite.
     pub token_offset: usize,
     /// Raw pre-merge ViT patch grid `[grid_t, grid_h, grid_w]`.
     pub grid_thw: [u32; 3],
-    /// Merged visual token embeddings in IEEE-754 FP16 (`[num_tokens * hidden_size]`).
-    pub embeddings_f16: Vec<u16>,
+    /// 128-bit XXH3 content hash of the raw encoded image bytes.
+    #[serde(default)]
+    pub content_hash: [u8; 16],
+    /// Either encoded FP16 visual embeddings or a cached-prefix skip marker.
+    pub payload: MultimodalPayload,
+}
+
+impl MultimodalEmbedding {
+    /// Merged visual token count derived from [`Self::grid_thw`] (2x2 spatial merge).
+    #[must_use]
+    pub const fn num_tokens(&self) -> usize {
+        (self.grid_thw[0] as usize)
+            * ((self.grid_thw[1] as usize) / 2)
+            * ((self.grid_thw[2] as usize) / 2)
+    }
+
+    /// Content-addressed prefix-cache span key for this visual input.
+    #[must_use]
+    pub const fn span_key(&self) -> MultimodalSpanKey {
+        MultimodalSpanKey {
+            token_offset: self.token_offset,
+            num_tokens: self.num_tokens(),
+            grid_thw: self.grid_thw,
+            content_hash: self.content_hash,
+        }
+    }
 }
 
 /// Request handed off to [`InferenceEngine::generate`].
@@ -248,6 +296,14 @@ pub enum InferenceError {
     /// Invalid request configuration or context overflow detected by the engine.
     #[error("invalid inference request: {0}")]
     InvalidRequest(String),
+    /// Cached prefix covering skipped multimodal images was evicted before execution.
+    #[error("cached multimodal prefix evicted: required {required} tokens, restored {actual}")]
+    MultimodalPrefixEvicted {
+        /// End offset of the furthest `CachedPrefixSkip` span.
+        required: usize,
+        /// Actual prefix length restored from L1/L2 cache.
+        actual: usize,
+    },
     /// Runtime execution or device error.
     #[error("inference engine failed: {0}")]
     Execution(String),
@@ -263,6 +319,17 @@ pub trait InferenceEngine: Send + Sync + 'static {
     /// Returns `true` when background weight page-cache prewarming has completed.
     fn is_prewarm_complete(&self) -> bool {
         true
+    }
+
+    /// Read-only prefix-cache match probe returning the longest cached prefix length
+    /// (in tokens) matching `(prompt_ids, multimodal_spans)` without mutating cache state.
+    async fn prefix_cache_match_len(
+        &self,
+        _prompt_ids: &[i32],
+        _multimodal_spans: &[MultimodalSpanKey],
+        _need_logits: bool,
+    ) -> usize {
+        0
     }
 
     /// Generates completion tokens for `req`, streaming batches non-blockingly over `tx`

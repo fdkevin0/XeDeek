@@ -699,6 +699,15 @@ pub(crate) fn spawn_sse_response(
                         tracing::error!(cmpl_id = %req.cmpl_id, error = %msg, "streaming inference execution failed");
                         ("Internal inference error", "server_error")
                     }
+                    InferenceError::MultimodalPrefixEvicted { required, actual } => {
+                        tracing::error!(
+                            cmpl_id = %req.cmpl_id,
+                            required,
+                            actual,
+                            "streaming multimodal prefix eviction persisted after retry"
+                        );
+                        ("Internal inference error", "server_error")
+                    }
                 };
                 sse_tx.finish_error(err_msg, err_type, None);
                 ("error", GenMetrics::default(), 0.0)
@@ -925,6 +934,20 @@ fn abort_non_streaming_error(
         ),
         InferenceError::Execution(msg) => {
             tracing::error!(cmpl_id = %req.cmpl_id, error = %msg, "inference execution failed");
+            openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal inference error",
+                "server_error",
+                None,
+            )
+        }
+        InferenceError::MultimodalPrefixEvicted { required, actual } => {
+            tracing::error!(
+                cmpl_id = %req.cmpl_id,
+                required,
+                actual,
+                "multimodal prefix eviction persisted after retry"
+            );
             openai_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal inference error",

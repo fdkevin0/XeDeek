@@ -302,21 +302,37 @@ async fn dispatch_inference(
         ),
         result = session.prepare_request(&services, input, cmpl_id, client_ip, t_arrival) => result,
     };
-    let (req, gen_req) = match prepared {
-        Ok(pair) => pair,
+    let prepared = match prepared {
+        Ok(p) => p,
         Err(resp) => return *resp,
     };
     let (token_rx, engine_task, child_cancel) = session.spawn_generation(
         &services,
-        req.cmpl_id.clone(),
-        req.prompt_len,
-        gen_req,
+        prepared.req.cmpl_id.clone(),
+        prepared.req.prompt_len,
+        prepared.gen_req,
+        prepared.skipped_images,
         admitted,
     );
     if stream {
-        spawn_sse_response(services, session, req, token_rx, engine_task, child_cancel)
+        spawn_sse_response(
+            services,
+            session,
+            prepared.req,
+            token_rx,
+            engine_task,
+            child_cancel,
+        )
     } else {
-        finish_non_streaming(services, session, req, token_rx, engine_task, child_cancel).await
+        finish_non_streaming(
+            services,
+            session,
+            prepared.req,
+            token_rx,
+            engine_task,
+            child_cancel,
+        )
+        .await
     }
 }
 

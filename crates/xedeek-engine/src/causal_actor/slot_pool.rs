@@ -1153,7 +1153,10 @@ mod tests {
             .push(xedeek_runtime::api::MultimodalEmbedding {
                 token_offset: 1,
                 grid_thw: [1, 2, 2],
-                embeddings_f16: vec![0u16; 4],
+                content_hash: [0u8; 16],
+                payload: xedeek_runtime::api::MultimodalPayload::Encoded(std::sync::Arc::from(
+                    [0u16; 4],
+                )),
             });
         let (trailing_text, _rx2, _c2, _rep2) = make_pending_req(vec![20, 21], 4);
         pending.push_back(text_req);

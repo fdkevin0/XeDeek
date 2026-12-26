@@ -6,6 +6,7 @@ use std::sync::Arc;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, WeightQuant};
 use xedeek_l0::{DeviceArena, L0Runtime, PinnedHostBuffer};
+use xedeek_runtime::api::MultimodalSpanKey;
 
 use crate::causal_target::{align64, DevSlice};
 use crate::kv::nvme_cache::NvmeStateCache;
@@ -123,6 +124,7 @@ pub(crate) enum StagedPayload {
 
 pub(crate) struct StagedSnapshot {
     pub tokens: Vec<i32>,
+    pub multimodal_spans: Vec<MultimodalSpanKey>,
     pub next_token: Option<i32>,
     pub tok_hist: [i32; 2],
     pub layout: StateLayout,
@@ -131,7 +133,10 @@ pub(crate) struct StagedSnapshot {
 }
 
 impl StagedSnapshot {
-    pub fn into_snapshot(self, stage_buf: Option<&PinnedHostBuffer>) -> PrefixSnapshot {
+    pub fn into_snapshot(
+        self,
+        stage_buf: Option<&PinnedHostBuffer>,
+    ) -> (PrefixSnapshot, Vec<MultimodalSpanKey>) {
         let buf = match self.payload {
             StagedPayload::Assembled(b) => b,
             StagedPayload::Staged {
@@ -151,14 +156,17 @@ impl StagedSnapshot {
                 b
             }
         };
-        PrefixSnapshot {
-            tokens: self.tokens,
-            next_token: self.next_token,
-            tok_hist: self.tok_hist,
-            layout: self.layout,
-            state_bytes: Arc::new(buf),
-            hot_expert_sketch: self.hot_expert_sketch,
-        }
+        (
+            PrefixSnapshot {
+                tokens: self.tokens,
+                next_token: self.next_token,
+                tok_hist: self.tok_hist,
+                layout: self.layout,
+                state_bytes: Arc::new(buf),
+                hot_expert_sketch: self.hot_expert_sketch,
+            },
+            self.multimodal_spans,
+        )
     }
 }
 
@@ -294,13 +302,14 @@ pub(crate) fn match_nvme_meta(
     nvme: &NvmeStateCache,
     plan: PrefillPlan,
     prompt_ids: &[i32],
+    spans: &[MultimodalSpanKey],
     need_logits: bool,
     min_len: usize,
 ) -> Option<DiskCheckpointMeta> {
     let total = prompt_ids.len();
     let mut cap = total;
     while cap > min_len {
-        let meta = nvme.find_longest(prompt_ids, cap, need_logits)?;
+        let meta = nvme.find_longest(prompt_ids, spans, cap, need_logits)?;
         let n = meta.token_count as usize;
         cap = plan.checkpoint(n, total);
         if cap == n {
@@ -338,12 +347,13 @@ pub(crate) fn finalize_staged_checkpoint(
     let Some(store) = nvme else {
         return;
     };
-    let snap = staged.into_snapshot(stage_buf);
+    let (snap, multimodal_spans) = staged.into_snapshot(stage_buf);
     let mut meta = DiskCheckpointMeta::new(
         fingerprint.to_owned(),
         snap.tokens,
         snap.layout.total_bytes as u64,
     );
+    meta.multimodal_spans = multimodal_spans;
     meta.has_next_token = snap.next_token.is_some();
     meta.next_token = snap.next_token.unwrap_or(0);
     meta.gdn_conv_bytes = snap.layout.gdn_conv_bytes as u64;
@@ -528,15 +538,22 @@ mod tests {
         cache.flush();
 
         let fast_partial =
-            match_nvme_meta(&cache, PrefillPlan::Chunked(512), &full, true, 0).unwrap();
+            match_nvme_meta(&cache, PrefillPlan::Chunked(512), &full, &[], true, 0).unwrap();
         assert_eq!(fast_partial.token_count, 600);
 
         let strict_partial =
-            match_nvme_meta(&cache, PrefillPlan::PageTail, &full, true, 0).unwrap();
+            match_nvme_meta(&cache, PrefillPlan::PageTail, &full, &[], true, 0).unwrap();
         assert_eq!(strict_partial.token_count, 512);
 
-        let fast_exact =
-            match_nvme_meta(&cache, PrefillPlan::Chunked(512), &full[..600], false, 0).unwrap();
+        let fast_exact = match_nvme_meta(
+            &cache,
+            PrefillPlan::Chunked(512),
+            &full[..600],
+            &[],
+            false,
+            0,
+        )
+        .unwrap();
         assert_eq!(
             (
                 fast_exact.token_count,
@@ -547,7 +564,7 @@ mod tests {
         );
 
         let strict_exact =
-            match_nvme_meta(&cache, PrefillPlan::PageTail, &full[..600], false, 0).unwrap();
+            match_nvme_meta(&cache, PrefillPlan::PageTail, &full[..600], &[], false, 0).unwrap();
         assert_eq!(
             (
                 strict_exact.token_count,

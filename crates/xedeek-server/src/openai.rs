@@ -10,13 +10,13 @@ use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use xedeek_hf::tokenizer::{trim_ws, ChatMessage, ModelTokenizer, ParsedToolCall};
-use xedeek_hf::vision::VisionEmbedding;
+use xedeek_hf::vision::ImageHeaderMeta;
 use xedeek_runtime::sampler::{
     validate_json_schema, ResponseFormatMode, SamplingParams, TokenLogprob, MAX_TOP_LOGPROBS,
 };
 use xedeek_runtime::telemetry::LcpResult;
 
-use crate::engine_trait::{MultimodalEmbedding, PromptCachePlan, MIN_PREFIX_CHECKPOINT_TOKENS};
+use crate::engine_trait::{MultimodalSpanKey, PromptCachePlan, MIN_PREFIX_CHECKPOINT_TOKENS};
 
 /// Maximum number of `image_url` parts accepted per chat completion request.
 pub const MAX_IMAGES_PER_REQUEST: usize = 8;
@@ -709,20 +709,40 @@ pub fn extract_multimodal_images_in_place(body: &mut Value) -> Result<Vec<Vec<u8
     Ok(images)
 }
 
-/// Expands each `[start, image_pad, end]` placeholder triplet in `prompt_ids` into `num_tokens`
-/// copies of `image_pad` using explicit tokenizer-resolved [`VisionTokenIds`].
-pub fn expand_vision_placeholders_with_ids(
+/// Result of expanding `<|vision_start|><|image_pad|><|vision_end|>` placeholders from image headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpandedVisionPrompt {
+    /// Prompt token IDs with each `<|image_pad|>` expanded to `meta.num_tokens` copies.
+    pub prompt_ids: Vec<i32>,
+    /// Content-addressed multimodal span keys for prefix-cache pre-query and matching.
+    pub span_keys: Vec<MultimodalSpanKey>,
+    /// Coordinate map `raw_to_expanded[raw_idx]` -> expanded offset for `0..=raw_ids.len()`.
+    pub raw_to_expanded: Vec<usize>,
+}
+
+impl ExpandedVisionPrompt {
+    /// Remaps a raw token boundary offset (`0..=raw_len`) into the expanded prompt coordinate space.
+    #[must_use]
+    pub fn remap_offset(&self, raw_offset: usize) -> usize {
+        self.raw_to_expanded
+            .get(raw_offset)
+            .copied()
+            .unwrap_or(self.prompt_ids.len())
+    }
+}
+
+/// Expands each `[start, image_pad, end]` placeholder triplet in `prompt_ids` into `meta.num_tokens`
+/// copies of `image_pad` using header-only [`ImageHeaderMeta`] and tokenizer-resolved [`VisionTokenIds`].
+pub fn expand_vision_placeholders_from_headers(
     prompt_ids: &[i32],
-    embeddings: Vec<VisionEmbedding>,
+    headers: &[ImageHeaderMeta],
     ids: VisionTokenIds,
-) -> Result<(Vec<i32>, Vec<MultimodalEmbedding>), String> {
-    let extra_tokens: usize = embeddings
-        .iter()
-        .map(|e| e.num_tokens.saturating_sub(1))
-        .sum();
+) -> Result<ExpandedVisionPrompt, String> {
+    let extra_tokens: usize = headers.iter().map(|h| h.num_tokens.saturating_sub(1)).sum();
     let mut expanded = Vec::with_capacity(prompt_ids.len() + extra_tokens);
-    let mut mm_inputs = Vec::with_capacity(embeddings.len());
-    let mut emb_iter = embeddings.into_iter();
+    let mut span_keys = Vec::with_capacity(headers.len());
+    let mut raw_to_expanded = vec![0usize; prompt_ids.len() + 1];
+    let mut hdr_iter = headers.iter();
     let mut i = 0usize;
     while i < prompt_ids.len() {
         if i + 2 < prompt_ids.len()
@@ -730,34 +750,44 @@ pub fn expand_vision_placeholders_with_ids(
             && prompt_ids[i + 1] == ids.image_pad
             && prompt_ids[i + 2] == ids.end
         {
-            let Some(emb) = emb_iter.next() else {
+            let Some(hdr) = hdr_iter.next() else {
                 return Err(
                     "Unexpected extra `<|vision_start|><|image_pad|><|vision_end|>` placeholder in prompt"
                         .to_owned(),
                 );
             };
+            raw_to_expanded[i] = expanded.len();
             expanded.push(ids.start);
             let token_offset = expanded.len();
-            expanded.resize(token_offset + emb.num_tokens, ids.image_pad);
+            raw_to_expanded[i + 1] = token_offset;
+            expanded.resize(token_offset + hdr.num_tokens, ids.image_pad);
+            raw_to_expanded[i + 2] = expanded.len();
             expanded.push(ids.end);
-            mm_inputs.push(MultimodalEmbedding {
+            span_keys.push(MultimodalSpanKey {
                 token_offset,
-                grid_thw: emb.grid_thw,
-                embeddings_f16: emb.embeddings_f16,
+                num_tokens: hdr.num_tokens,
+                grid_thw: hdr.grid_thw,
+                content_hash: hdr.content_hash,
             });
             i += 3;
             continue;
         }
+        raw_to_expanded[i] = expanded.len();
         expanded.push(prompt_ids[i]);
         i += 1;
     }
-    if emb_iter.next().is_some() {
+    raw_to_expanded[prompt_ids.len()] = expanded.len();
+    if hdr_iter.next().is_some() {
         return Err(
             "Tokenizer did not preserve `<|vision_start|><|image_pad|><|vision_end|>` special tokens"
                 .to_owned(),
         );
     }
-    Ok((expanded, mm_inputs))
+    Ok(ExpandedVisionPrompt {
+        prompt_ids: expanded,
+        span_keys,
+        raw_to_expanded,
+    })
 }
 
 /// Request-scoped prefix-cache and tool forensics attached to logs and session records.
@@ -1209,20 +1239,21 @@ mod tests {
         let encoded = tok
             .encode_text(&format!("a{IMAGE_PLACEHOLDER_TEXT}b"))
             .expect("encode placeholder text");
-        let emb = VisionEmbedding {
-            embeddings_f16: vec![1, 2],
+        let hdr = ImageHeaderMeta {
+            orig_width: 64,
+            orig_height: 32,
+            resized_width: 64,
+            resized_height: 32,
+            grid_thw: [1, 2, 4],
             num_tokens: 2,
-            grid_thw: [1, 2, 2],
-            encode_ms: 0.5,
+            content_hash: [0x42; 16],
         };
-        let (expanded, mm) =
-            expand_vision_placeholders_with_ids(&encoded, vec![emb], resolved).unwrap();
-        assert_eq!(expanded.len(), encoded.len() + 1);
-        assert_eq!(mm.len(), 1);
-        assert_eq!(
-            &expanded[mm[0].token_offset - 1..=mm[0].token_offset + 2],
-            &[307, 308, 308, 309]
-        );
+        let exp = expand_vision_placeholders_from_headers(&encoded, &[hdr], resolved).unwrap();
+        assert_eq!(exp.prompt_ids.len(), encoded.len() + 1);
+        assert_eq!(exp.span_keys.len(), 1);
+        let off = exp.span_keys[0].token_offset;
+        assert_eq!(&exp.prompt_ids[off - 1..=off + 2], &[307, 308, 308, 309]);
+        assert_eq!(exp.remap_offset(encoded.len()), exp.prompt_ids.len());
 
         assert_missing_vision_tokens_rejected(&[
             (
@@ -1267,15 +1298,18 @@ mod tests {
 
         let v = TEST_VISION_IDS;
         let ids = [10, v.start, v.image_pad, v.end, 20];
-        let emb = VisionEmbedding {
-            embeddings_f16: vec![1, 2, 3, 4],
-            num_tokens: 4,
+        let hdr = ImageHeaderMeta {
+            orig_width: 64,
+            orig_height: 64,
+            resized_width: 64,
+            resized_height: 64,
             grid_thw: [1, 4, 4],
-            encode_ms: 1.5,
+            num_tokens: 4,
+            content_hash: [0x99; 16],
         };
-        let (expanded, mm) = expand_vision_placeholders_with_ids(&ids, vec![emb], v).unwrap();
+        let exp = expand_vision_placeholders_from_headers(&ids, &[hdr], v).unwrap();
         assert_eq!(
-            expanded,
+            exp.prompt_ids,
             vec![
                 10,
                 v.start,
@@ -1288,8 +1322,16 @@ mod tests {
             ]
         );
         assert_eq!(
-            (mm.len(), mm[0].token_offset, mm[0].grid_thw),
-            (1, 2, [1, 4, 4])
+            (
+                exp.span_keys.len(),
+                exp.span_keys[0].token_offset,
+                exp.span_keys[0].grid_thw,
+                exp.span_keys[0].content_hash,
+                exp.remap_offset(1),
+                exp.remap_offset(4),
+                exp.remap_offset(5),
+            ),
+            (1, 2, [1, 4, 4], [0x99; 16], 1, 7, 8)
         );
     }
 
@@ -1330,12 +1372,15 @@ mod tests {
             v.end,
             20,
         ];
-        let emb = VisionEmbedding {
-            embeddings_f16: vec![1, 2, 3, 4],
-            num_tokens: 4,
+        let hdr = ImageHeaderMeta {
+            orig_width: 64,
+            orig_height: 64,
+            resized_width: 64,
+            resized_height: 64,
             grid_thw: [1, 4, 4],
-            encode_ms: 1.0,
+            num_tokens: 4,
+            content_hash: [0x12; 16],
         };
-        assert!(expand_vision_placeholders_with_ids(&spoofed, vec![emb], v).is_err());
+        assert!(expand_vision_placeholders_from_headers(&spoofed, &[hdr], v).is_err());
     }
 }

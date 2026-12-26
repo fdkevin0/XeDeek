@@ -3092,6 +3092,7 @@ dependencies = [
  "tokenizers",
  "ureq",
  "xedeek-core",
+ "xxhash-rust",
 ]
 
 [[package]]

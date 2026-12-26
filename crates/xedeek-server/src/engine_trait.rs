@@ -2,6 +2,6 @@
 
 pub use xedeek_runtime::api::{
     GenMetrics, GenerateRequest, InferenceEngine, InferenceError, MultimodalEmbedding,
-    PromptCachePlan, ResponseFormatMode, TokenBatch, TokenLogprob, MAX_TOP_LOGPROBS,
-    MIN_PREFIX_CHECKPOINT_TOKENS,
+    MultimodalPayload, MultimodalSpanKey, PromptCachePlan, ResponseFormatMode, TokenBatch,
+    TokenLogprob, MAX_TOP_LOGPROBS, MIN_PREFIX_CHECKPOINT_TOKENS,
 };

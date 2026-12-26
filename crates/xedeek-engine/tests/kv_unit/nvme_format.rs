@@ -2,10 +2,11 @@
 
 use proptest::prelude::*;
 use xedeek_engine::kv::nvme::{
-    block_disk_bytes, decode_index, fnv1a_64, BlockHeader, PrefixHash, INDEX_MAGIC,
-    INDEX_VERSION_V5, KV_BLOCK_DATA_BYTES,
+    block_disk_bytes, decode_index, encode_index, fnv1a_64, BlockHeader, DiskCheckpointMeta,
+    PrefixHash, INDEX_MAGIC, INDEX_VERSION_V5, INDEX_VERSION_V6, KV_BLOCK_DATA_BYTES,
 };
 use xedeek_engine::kv::KvError;
+use xedeek_runtime::api::MultimodalSpanKey;
 
 #[test]
 fn prefix_hash_is_deterministic_and_32_lowercase_hex() {
@@ -48,6 +49,116 @@ fn decode_index_rejects_oversized_token_count_without_oom() {
         decode_index(&full),
         Err(KvError::NvmeCorruptIndex(_))
     ));
+}
+
+fn encode_legacy_v5_entry(m: &DiskCheckpointMeta) -> Vec<u8> {
+    let hex = m
+        .hash
+        .unwrap_or_else(|| PrefixHash::compute(&m.model_fingerprint, &m.tokens))
+        .to_hex_bytes();
+    let mut body = Vec::new();
+    body.extend_from_slice(&(hex.len() as u32).to_le_bytes());
+    body.extend_from_slice(&hex);
+    body.extend_from_slice(&(m.model_fingerprint.len() as u32).to_le_bytes());
+    body.extend_from_slice(m.model_fingerprint.as_bytes());
+    body.extend_from_slice(&(m.tokens.len() as u32).to_le_bytes());
+    body.extend_from_slice(&m.created_epoch_s.to_le_bytes());
+    body.extend_from_slice(&m.last_access_epoch_s.to_le_bytes());
+    body.extend_from_slice(&m.payload_bytes.to_le_bytes());
+    body.extend_from_slice(&m.state_bytes.to_le_bytes());
+    body.push(u8::from(m.has_next_token) | (u8::from(m.has_aux) << 1));
+    body.extend_from_slice(&m.next_token.to_le_bytes());
+    body.extend_from_slice(&m.aux_start_pos.to_le_bytes());
+    body.extend_from_slice(&m.aux_rows.to_le_bytes());
+    body.extend_from_slice(&m.num_aux_layers.to_le_bytes());
+    body.extend_from_slice(&m.aux_elems.to_le_bytes());
+    body.extend_from_slice(&m.gdn_conv_bytes.to_le_bytes());
+    body.extend_from_slice(&m.gdn_rec_bytes.to_le_bytes());
+    body.extend_from_slice(&m.qsa_num_pages.to_le_bytes());
+    body.extend_from_slice(&m.qsa_k_bytes_per_layer.to_le_bytes());
+    body.extend_from_slice(&m.qsa_s_bytes_per_layer.to_le_bytes());
+    body.extend_from_slice(&m.qsa_idx_bytes_per_layer.to_le_bytes());
+    body.extend_from_slice(&m.ple_hist_bytes.to_le_bytes());
+    body.extend_from_slice(&m.tok_hist[0].to_le_bytes());
+    body.extend_from_slice(&m.tok_hist[1].to_le_bytes());
+    body.extend_from_slice(&m.hit_count.to_le_bytes());
+    for &t in &m.tokens {
+        body.extend_from_slice(&t.to_le_bytes());
+    }
+    body.extend_from_slice(&(m.hot_expert_sketch.len() as u32).to_le_bytes());
+    for &s in &m.hot_expert_sketch {
+        body.extend_from_slice(&s.to_le_bytes());
+    }
+    body.extend_from_slice(&(m.block_hashes.len() as u32).to_le_bytes());
+    for bh in &m.block_hashes {
+        body.extend_from_slice(&bh.as_bytes());
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&INDEX_MAGIC);
+    out.extend_from_slice(&INDEX_VERSION_V5.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&fnv1a_64(&body).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+#[test]
+fn prefix_hash_with_multimodal_preserves_text_compat_and_separates_images() {
+    let toks = [1, 2, 3, 4, 5, 6, 7, 8];
+    let text_legacy = PrefixHash::compute("fp", &toks);
+    let text_mm = PrefixHash::compute_with_multimodal("fp", &toks, &[]);
+    assert_eq!(text_legacy, text_mm);
+
+    let span_a = MultimodalSpanKey {
+        token_offset: 2,
+        num_tokens: 4,
+        grid_thw: [1, 4, 4],
+        content_hash: [0x11; 16],
+    };
+    let span_b = MultimodalSpanKey {
+        content_hash: [0x22; 16],
+        ..span_a
+    };
+    let h_a = PrefixHash::compute_with_multimodal("fp", &toks, &[span_a]);
+    let h_b = PrefixHash::compute_with_multimodal("fp", &toks, &[span_b]);
+    assert_ne!(h_a, text_legacy);
+    assert_ne!(h_a, h_b);
+}
+
+#[test]
+fn decode_index_accepts_legacy_v5_and_roundtrips_v6_multimodal_spans() {
+    let legacy_meta = DiskCheckpointMeta {
+        hash: Some(PrefixHash::compute("fp-v5", &[10, 20, 30])),
+        model_fingerprint: "fp-v5".into(),
+        token_count: 3,
+        tokens: vec![10, 20, 30],
+        block_hashes: vec![PrefixHash::compute_block("fp-v5", b"abc")],
+        ..DiskCheckpointMeta::default()
+    };
+    let v5_raw = encode_legacy_v5_entry(&legacy_meta);
+    let v5_decoded = decode_index(&v5_raw).expect("v5 index must remain readable");
+    assert_eq!(v5_decoded.len(), 1);
+    assert_eq!(v5_decoded[0].tokens, vec![10, 20, 30]);
+    assert_eq!(v5_decoded[0].multimodal_spans.len(), 0);
+
+    let span = MultimodalSpanKey {
+        token_offset: 1,
+        num_tokens: 4,
+        grid_thw: [1, 4, 4],
+        content_hash: [0xAB; 16],
+    };
+    let mut v6_meta = DiskCheckpointMeta::new("fp-v6", vec![1, 2, 3, 4, 5, 6], 64);
+    v6_meta.multimodal_spans = vec![span];
+    v6_meta.hash = Some(PrefixHash::compute_with_multimodal(
+        "fp-v6",
+        &v6_meta.tokens,
+        &v6_meta.multimodal_spans,
+    ));
+    let v6_raw = encode_index(std::iter::once(&v6_meta));
+    assert_eq!(&v6_raw[8..12], &INDEX_VERSION_V6.to_le_bytes());
+    let v6_decoded = decode_index(&v6_raw).expect("v6 decode succeeds");
+    assert_eq!(v6_decoded.len(), 1);
+    assert_eq!(v6_decoded[0].multimodal_spans, vec![span]);
 }
 
 proptest! {

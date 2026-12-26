@@ -131,10 +131,11 @@ impl TestStore {
         self.find(fp, toks).is_some()
     }
     fn find_ex(&self, fp: &str, toks: &[i32], nl: bool, na: bool) -> Option<DiskCheckpointMeta> {
-        self.s().find_longest_prefix(fp, toks, nl, na, 0, 0)
+        self.s().find_longest_prefix(fp, toks, &[], nl, na, 0, 0)
     }
     fn find_r58(&self, fp: &str, toks: &[i32], nl: bool) -> Option<DiskCheckpointMeta> {
-        self.s().find_longest_prefix(fp, toks, nl, true, 512, 128)
+        self.s()
+            .find_longest_prefix(fp, toks, &[], nl, true, 512, 128)
     }
     fn load_state(&self, m: &DiskCheckpointMeta, len: usize) -> Vec<u8> {
         let mut dst = vec![0u8; len];
@@ -512,16 +513,16 @@ fn linearizable_read_through_and_has_exact_before_flush() {
     meta.has_next_token = true;
     meta.next_token = 999;
 
-    assert!(!t.s().has_exact("fp-lin", &toks, false, false));
+    assert!(!t.s().has_exact("fp-lin", &toks, &[], false, false));
     t.s()
         .store_async(meta, Some(Arc::clone(&buf)), buf.len(), None);
 
     // Immediately visible via pending write queue even before flush() completes.
-    assert!(t.s().has_exact("fp-lin", &toks, true, false));
-    assert!(!t.s().has_exact("fp-lin", &toks, true, true));
+    assert!(t.s().has_exact("fp-lin", &toks, &[], true, false));
+    assert!(!t.s().has_exact("fp-lin", &toks, &[], true, true));
     let hit = t
         .s()
-        .find_longest_prefix("fp-lin", &toks, false, false, 0, 0)
+        .find_longest_prefix("fp-lin", &toks, &[], false, false, 0, 0)
         .expect("pending write must be visible immediately");
     assert_eq!(hit.next_token, 999);
     let mut dst = vec![0u8; buf.len()];
@@ -531,5 +532,98 @@ fn linearizable_read_through_and_has_exact_before_flush() {
     assert_eq!(dst, *buf);
 
     t.s().flush();
-    assert!(t.s().has_exact("fp-lin", &toks, true, false));
+    assert!(t.s().has_exact("fp-lin", &toks, &[], true, false));
+}
+
+#[test]
+fn multimodal_nvme_rejects_same_res_collisions_and_supports_multi_image_prefix_hit() {
+    use xedeek_runtime::api::MultimodalSpanKey;
+
+    let mut t = TestStore::new();
+    let toks_t1: Vec<i32> = (10..30).collect();
+    let mut toks_t2 = toks_t1.clone();
+    toks_t2.extend(30..50);
+
+    let span_a = MultimodalSpanKey {
+        token_offset: 4,
+        num_tokens: 4,
+        grid_thw: [1, 4, 4],
+        content_hash: [0xAA; 16],
+    };
+    let span_b_same_res = MultimodalSpanKey {
+        content_hash: [0xBB; 16],
+        ..span_a
+    };
+    let span_c_second = MultimodalSpanKey {
+        token_offset: 24,
+        num_tokens: 4,
+        grid_thw: [1, 4, 4],
+        content_hash: [0xCC; 16],
+    };
+
+    let buf_a = slab(4096, 0xA1);
+    let mut meta_a = DiskCheckpointMeta::new("fp-mm", toks_t1.clone(), buf_a.len() as u64);
+    meta_a.has_next_token = true;
+    meta_a.next_token = 777;
+    meta_a.multimodal_spans = vec![span_a];
+    t.s()
+        .store_async(meta_a, Some(Arc::clone(&buf_a)), buf_a.len(), None);
+
+    let buf_text = slab(4096, 0x55);
+    let mut meta_text = DiskCheckpointMeta::new("fp-mm", toks_t1.clone(), buf_text.len() as u64);
+    meta_text.has_next_token = true;
+    meta_text.next_token = 555;
+    t.s()
+        .store_async(meta_text, Some(Arc::clone(&buf_text)), buf_text.len(), None);
+    t.s().flush();
+    t.reopen();
+
+    // Both entries coexist across disk reload without hash collision.
+    assert_eq!(t.s().entries(), 2);
+    assert!(t.s().has_exact("fp-mm", &toks_t1, &[span_a], true, false));
+    assert!(t.s().has_exact("fp-mm", &toks_t1, &[], true, false));
+    assert!(!t
+        .s()
+        .has_exact("fp-mm", &toks_t1, &[span_b_same_res], false, false));
+
+    // Same-resolution different image B MUST NOT collide with image A or literal text.
+    assert!(t
+        .s()
+        .find_longest_prefix("fp-mm", &toks_t1, &[span_b_same_res], false, false, 0, 0)
+        .is_none());
+    assert!(t
+        .s()
+        .find_longest_prefix("fp-mm", &toks_t2, &[span_b_same_res], true, false, 0, 0)
+        .is_none());
+
+    // Exact text vs exact image A restore their respective distinct checkpoints.
+    let hit_a = t
+        .s()
+        .find_longest_prefix("fp-mm", &toks_t1, &[span_a], false, false, 0, 0)
+        .expect("image A exact hit");
+    assert_eq!(hit_a.next_token, 777);
+    assert_eq!(t.load_state(&hit_a, buf_a.len()), *buf_a);
+
+    let hit_text = t
+        .s()
+        .find_longest_prefix("fp-mm", &toks_t1, &[], false, false, 0, 0)
+        .expect("literal text exact hit");
+    assert_eq!(hit_text.next_token, 555);
+    assert_eq!(t.load_state(&hit_text, buf_text.len()), *buf_text);
+
+    // Multi-image `[A] -> [A, C]` hits Turn 1 covering image A so A can be skipped and C encoded.
+    let hit_multi = t
+        .s()
+        .find_longest_prefix(
+            "fp-mm",
+            &toks_t2,
+            &[span_a, span_c_second],
+            true,
+            false,
+            0,
+            0,
+        )
+        .expect("[A, C] hits [A] prefix");
+    assert_eq!(hit_multi.token_count as usize, toks_t1.len());
+    assert_eq!(hit_multi.multimodal_spans, vec![span_a]);
 }
