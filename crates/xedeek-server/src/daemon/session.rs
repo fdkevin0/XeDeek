@@ -23,7 +23,10 @@ use crate::assistant_cache::AssistantTokenCache;
 use crate::daemon::vision::{
     resolve_cached_vision_image, LazyCpuVisionBackend, VisionCacheLookupCtx,
 };
-pub use crate::daemon::vision::{VisionBackend, VisionBackendError};
+pub use crate::daemon::vision::{
+    VisionBackend, VisionBackendError, VisionEncodeCoordinator, DEFAULT_VIT_MAX_CONCURRENT,
+    DEFAULT_VIT_MAX_QUEUED,
+};
 use crate::engine_trait::{
     GenMetrics, GenerateRequest, InferenceEngine, InferenceError, MultimodalEmbedding,
     MultimodalPayload, PromptCachePlan, TokenBatch, MIN_PREFIX_CHECKPOINT_TOKENS,
@@ -160,6 +163,22 @@ impl Default for SessionConfig {
     }
 }
 
+enum SessionVisionBackend {
+    None,
+    Lazy(Arc<LazyCpuVisionBackend>),
+    Custom(Arc<dyn VisionBackend>),
+}
+
+impl SessionVisionBackend {
+    fn as_dyn(&self) -> Option<Arc<dyn VisionBackend>> {
+        match self {
+            Self::None => None,
+            Self::Lazy(b) => Some(Arc::clone(b) as Arc<dyn VisionBackend>),
+            Self::Custom(b) => Some(Arc::clone(b)),
+        }
+    }
+}
+
 /// Ephemeral per-model session state created when a model loads and dropped on unload/switch.
 pub struct ModelSession {
     /// Monotonically increasing session generation counter.
@@ -177,8 +196,9 @@ pub struct ModelSession {
     prompt_tracker: RecentPromptTracker,
     gpu_semaphore: Arc<Semaphore>,
     cancel: CancellationToken,
-    vision_backend: Option<Arc<dyn VisionBackend>>,
+    vision_backend: SessionVisionBackend,
     vision_cache: Arc<VisionEmbeddingCache>,
+    vision_coordinator: Arc<VisionEncodeCoordinator>,
 }
 
 impl std::fmt::Debug for ModelSession {
@@ -380,6 +400,7 @@ struct VisionHeaderPlan {
 struct EvictionRetryVisionCtx {
     backend: Option<Arc<dyn VisionBackend>>,
     cache: Arc<VisionEmbeddingCache>,
+    coordinator: Arc<VisionEncodeCoordinator>,
     metrics: Arc<ServerMetrics>,
     model_id: Arc<str>,
 }
@@ -416,17 +437,22 @@ impl ModelSession {
             cancel,
             runtime_info,
             vision_model_path: None,
-            vision_backend: None,
+            vision_backend: SessionVisionBackend::None,
             vision_cache: Arc::new(VisionEmbeddingCache::default()),
+            vision_coordinator: Arc::new(VisionEncodeCoordinator::default()),
         }
     }
 
     /// Attaches an optional resolved HuggingFace model directory for lazy CPU vision encoding.
     #[must_use]
     pub fn with_vision_model_path(mut self, path: Option<PathBuf>) -> Self {
-        self.vision_backend = path
-            .as_ref()
-            .map(|p| Arc::new(LazyCpuVisionBackend::new(p.clone())) as Arc<dyn VisionBackend>);
+        self.vision_backend = match &path {
+            Some(p) => SessionVisionBackend::Lazy(Arc::new(LazyCpuVisionBackend::new(
+                p.clone(),
+                Arc::clone(&self.vision_coordinator),
+            ))),
+            None => SessionVisionBackend::None,
+        };
         self.vision_model_path = path;
         self
     }
@@ -434,7 +460,7 @@ impl ModelSession {
     /// Installs a custom [`VisionBackend`] (e.g. deterministic counting encoder in offline tests).
     #[must_use]
     pub fn with_vision_backend(mut self, backend: Arc<dyn VisionBackend>) -> Self {
-        self.vision_backend = Some(backend);
+        self.vision_backend = SessionVisionBackend::Custom(backend);
         self
     }
 
@@ -445,10 +471,30 @@ impl ModelSession {
         self
     }
 
+    /// Installs the shared core-isolated [`VisionEncodeCoordinator`] for this session.
+    #[must_use]
+    pub fn with_vision_coordinator(mut self, coordinator: Arc<VisionEncodeCoordinator>) -> Self {
+        self.vision_coordinator = coordinator;
+        if matches!(self.vision_backend, SessionVisionBackend::Lazy(_)) {
+            if let Some(path) = self.vision_model_path.clone() {
+                self.vision_backend = SessionVisionBackend::Lazy(Arc::new(
+                    LazyCpuVisionBackend::new(path, Arc::clone(&self.vision_coordinator)),
+                ));
+            }
+        }
+        self
+    }
+
     /// Returns the process-local [`VisionEmbeddingCache`] bound to this session.
     #[must_use]
     pub fn vision_cache(&self) -> &Arc<VisionEmbeddingCache> {
         &self.vision_cache
+    }
+
+    /// Returns the core-isolated [`VisionEncodeCoordinator`] bound to this session.
+    #[must_use]
+    pub fn vision_coordinator(&self) -> &Arc<VisionEncodeCoordinator> {
+        &self.vision_coordinator
     }
 
     /// Effective concurrent batch capacity (`>= 1`).
@@ -584,6 +630,43 @@ impl ModelSession {
         }
     }
 
+    /// Non-holding fast-fail capacity check executed before request preparation (CPU tokenization
+    /// and CPU ViT encoding) so saturated servers still reject with HTTP 503 before validating
+    /// multimodal inputs while holding zero GPU permits or queue slots during CPU ViT.
+    pub(crate) fn check_admission_capacity(
+        &self,
+        services: &DaemonServices,
+    ) -> Result<(), Box<Response>> {
+        let metrics = &services.metrics;
+        if self.is_cancelled() {
+            return Err(Box::new(reject_unavailable(
+                metrics,
+                "Server not ready",
+                "server_not_ready",
+            )));
+        }
+        services.activity.mark_activity();
+        if self.session_cfg.fail_fast_on_full {
+            if self.gpu_semaphore.available_permits() == 0 {
+                return Err(Box::new(reject_unavailable(
+                    metrics,
+                    "Server busy; all batch slots active",
+                    "server_busy",
+                )));
+            }
+            return Ok(());
+        }
+        let max_q = self.session_cfg.max_queued_requests;
+        if max_q > 0 && metrics.queued_requests() >= max_q as i64 {
+            return Err(Box::new(reject_unavailable(
+                metrics,
+                "Server busy; too many queued requests",
+                "server_busy",
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn admit_request(
         &self,
         services: &DaemonServices,
@@ -638,7 +721,7 @@ impl ModelSession {
                 Some("vision_not_supported"),
             ))
         })?;
-        let Some(backend) = self.vision_backend.as_ref().map(Arc::clone) else {
+        let Some(backend) = self.vision_backend.as_dyn() else {
             return Err(Box::new(reject_bad_request(
                 metrics,
                 "Vision input is not enabled for this model: no vision encoder weights found in model directory",
@@ -715,6 +798,16 @@ impl ModelSession {
                         lookup_ctx.metrics,
                         format!("Image encoding failed: {e}"),
                         Some("invalid_image"),
+                    )),
+                    VisionBackendError::Busy => Box::new(reject_unavailable(
+                        lookup_ctx.metrics,
+                        "Vision encoder busy; too many queued multimodal requests",
+                        "vision_busy",
+                    )),
+                    VisionBackendError::Cancelled => Box::new(reject_unavailable(
+                        lookup_ctx.metrics,
+                        "Vision encoding cancelled",
+                        "server_shutting_down",
                     )),
                 })?;
                 encoded_count += 1;
@@ -873,9 +966,13 @@ impl ModelSession {
             )));
         }
         let model_id: Arc<str> = Arc::from(self.model_id.as_str());
+        let req_cancel = self.cancel.child_token();
+        let _cancel_guard = req_cancel.clone().drop_guard();
         let lookup_ctx = VisionCacheLookupCtx {
             backend: &plan.backend,
             cache: &self.vision_cache,
+            coordinator: &self.vision_coordinator,
+            cancel: &req_cancel,
             metrics,
             model_id: &model_id,
             vision_config_fingerprint: plan.config_fingerprint,
@@ -1052,8 +1149,9 @@ impl ModelSession {
         let (token_tx, token_rx) = mpsc::channel::<TokenBatch>(64);
         let engine = Arc::clone(&self.engine);
         let retry_vision = EvictionRetryVisionCtx {
-            backend: self.vision_backend.clone(),
+            backend: self.vision_backend.as_dyn(),
             cache: Arc::clone(&self.vision_cache),
+            coordinator: Arc::clone(&self.vision_coordinator),
             metrics: Arc::clone(&services.metrics),
             model_id: Arc::from(self.model_id.as_str()),
         };
@@ -1156,6 +1254,8 @@ async fn run_generate_with_eviction_retry(
             let lookup_ctx = VisionCacheLookupCtx {
                 backend: &backend,
                 cache: &retry_vision.cache,
+                coordinator: &retry_vision.coordinator,
+                cancel: &task_cancel,
                 metrics: &retry_vision.metrics,
                 model_id: &retry_vision.model_id,
                 vision_config_fingerprint: cfg.fingerprint(),

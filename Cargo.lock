@@ -3151,6 +3151,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "xedeek-core",
+ "xedeek-cpu-moe",
  "xedeek-hf",
  "xedeek-runtime",
 ]

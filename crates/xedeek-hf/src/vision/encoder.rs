@@ -346,6 +346,17 @@ struct PatchMergerWeights {
     fc2: LinearLayer,
 }
 
+struct VitScratch {
+    norm_buf: Vec<f32>,
+    qkv_buf: Vec<f32>,
+    attn_out: Vec<f32>,
+    mlp_buf: Vec<f32>,
+    rope_cos: Vec<f32>,
+    rope_sin: Vec<f32>,
+    seq_len: usize,
+    attn_scale: f32,
+}
+
 /// CPU-only `qwen4_moe_vision` encoder (0 B GPU VRAM).
 #[derive(Debug)]
 pub struct CpuVisionEncoder {
@@ -450,8 +461,24 @@ impl CpuVisionEncoder {
 
     /// Decodes encoded image bytes (PNG, JPEG, WebP), applies `smart_resize`, and encodes to FP16 visual tokens.
     pub fn encode_image_bytes(&self, bytes: &[u8]) -> Result<VisionEmbedding, VisionError> {
+        self.encode_image_bytes_cancellable(bytes, || false)
+    }
+
+    /// Decodes and encodes image bytes while cooperatively polling `is_cancelled` before decode,
+    /// before patchify, and at the top of every ViT block.
+    pub fn encode_image_bytes_cancellable(
+        &self,
+        bytes: &[u8],
+        is_cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<VisionEmbedding, VisionError> {
+        if is_cancelled() {
+            return Err(VisionError::Cancelled);
+        }
         let t0 = Instant::now();
         let dyn_img = decode_image_bounded(bytes)?;
+        if is_cancelled() {
+            return Err(VisionError::Cancelled);
+        }
         let rgb = dyn_img.to_rgb8();
         let orig_w = rgb.width() as usize;
         let orig_h = rgb.height() as usize;
@@ -474,7 +501,12 @@ impl CpuVisionEncoder {
             )
         };
 
-        let mut emb = self.encode_rgb_pixels(resized.as_raw(), target_h, target_w)?;
+        let mut emb = self.encode_rgb_pixels_cancellable(
+            resized.as_raw(),
+            target_h,
+            target_w,
+            &is_cancelled,
+        )?;
         emb.encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(emb)
     }
@@ -555,6 +587,86 @@ impl CpuVisionEncoder {
         height: usize,
         width: usize,
     ) -> Result<VisionEmbedding, VisionError> {
+        self.encode_rgb_pixels_cancellable(rgb_u8, height, width, || false)
+    }
+
+    fn run_vit_block(
+        &self,
+        blk: &VisionBlockWeights,
+        hidden: &mut [f32],
+        scratch: &mut VitScratch,
+    ) {
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let head_dim = cfg.head_dim();
+        blk.norm1
+            .apply(hidden, cfg.layer_norm_eps, &mut scratch.norm_buf);
+        blk.qkv.forward(
+            &scratch.norm_buf,
+            scratch.seq_len,
+            &mut scratch.qkv_buf,
+            MatmulAccum::Replace,
+        );
+
+        // Multi-head bidirectional self-attention across heads in parallel.
+        // Each head computes Q_h @ K_h^T * scale -> softmax -> probs @ V_h sequentially
+        // so rayon parallelizes cleanly across heads without nested pool contention.
+        let head_outputs: Vec<Vec<f32>> = (0..cfg.num_heads)
+            .into_par_iter()
+            .map(|head| {
+                self.compute_vit_attention_head(
+                    &scratch.qkv_buf,
+                    &scratch.rope_cos,
+                    &scratch.rope_sin,
+                    head,
+                    scratch.seq_len,
+                    scratch.attn_scale,
+                )
+            })
+            .collect();
+
+        // Interleave [num_heads][seq_len, head_dim] -> [seq_len, hidden_size]
+        scratch
+            .attn_out
+            .par_chunks_exact_mut(h)
+            .enumerate()
+            .for_each(|(tok, row)| {
+                for (head, head_buf) in head_outputs.iter().enumerate() {
+                    row[head * head_dim..(head + 1) * head_dim]
+                        .copy_from_slice(&head_buf[tok * head_dim..(tok + 1) * head_dim]);
+                }
+            });
+
+        blk.proj
+            .forward(&scratch.attn_out, scratch.seq_len, hidden, MatmulAccum::Add);
+        blk.norm2
+            .apply(hidden, cfg.layer_norm_eps, &mut scratch.norm_buf);
+        blk.mlp_fc1.forward(
+            &scratch.norm_buf,
+            scratch.seq_len,
+            &mut scratch.mlp_buf,
+            MatmulAccum::Replace,
+        );
+        scratch
+            .mlp_buf
+            .par_iter_mut()
+            .for_each(|v| *v = gelu_pytorch_tanh(*v));
+        blk.mlp_fc2
+            .forward(&scratch.mlp_buf, scratch.seq_len, hidden, MatmulAccum::Add);
+    }
+
+    /// Encodes a pre-resized contiguous RGB `u8` buffer while cooperatively checking `is_cancelled`
+    /// before patchify and at the top of every ViT block.
+    pub fn encode_rgb_pixels_cancellable(
+        &self,
+        rgb_u8: &[u8],
+        height: usize,
+        width: usize,
+        is_cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<VisionEmbedding, VisionError> {
+        if is_cancelled() {
+            return Err(VisionError::Cancelled);
+        }
         let t0 = Instant::now();
         let factor = self.config.resize_factor();
         let expected_len = height
@@ -575,7 +687,6 @@ impl CpuVisionEncoder {
         let grid_w = width / cfg.patch_size;
         let seq_len = grid_h * grid_w;
         let h = cfg.hidden_size;
-        let num_heads = cfg.num_heads;
         let head_dim = cfg.head_dim();
         let merge = cfg.spatial_merge_size;
         let merge_sq = merge * merge;
@@ -594,64 +705,41 @@ impl CpuVisionEncoder {
         // 4. Precompute 2D axial vision RoPE cos/sin tables ([seq_len, head_dim])
         let (rope_cos, rope_sin) = self.build_vision_rope(grid_h, grid_w);
 
-        // Reusable scratch buffers across the 27 ViT layers
-        let mut norm_buf = vec![0.0_f32; seq_len * h];
-        let mut qkv_buf = vec![0.0_f32; seq_len * 3 * h];
-        let mut attn_out = vec![0.0_f32; seq_len * h];
-        let mut mlp_buf = vec![0.0_f32; seq_len * cfg.intermediate_size];
-        let attn_scale = 1.0_f32 / (head_dim as f32).sqrt();
+        let mut scratch = VitScratch {
+            norm_buf: vec![0.0_f32; seq_len * h],
+            qkv_buf: vec![0.0_f32; seq_len * 3 * h],
+            attn_out: vec![0.0_f32; seq_len * h],
+            mlp_buf: vec![0.0_f32; seq_len * cfg.intermediate_size],
+            rope_cos,
+            rope_sin,
+            seq_len,
+            attn_scale: 1.0_f32 / (head_dim as f32).sqrt(),
+        };
 
-        // 5. 27 ViT transformer blocks
+        // 5. ViT transformer blocks (cooperatively cancellable at every block boundary)
         for blk in &self.blocks {
-            blk.norm1.apply(&hidden, cfg.layer_norm_eps, &mut norm_buf);
-            blk.qkv
-                .forward(&norm_buf, seq_len, &mut qkv_buf, MatmulAccum::Replace);
-
-            // Multi-head bidirectional self-attention across 16 heads in parallel.
-            // Each head computes Q_h @ K_h^T * scale -> softmax -> probs @ V_h with Par::Seq
-            // so rayon parallelizes cleanly across heads without nested pool contention.
-            let head_outputs: Vec<Vec<f32>> = (0..num_heads)
-                .into_par_iter()
-                .map(|head| {
-                    self.compute_vit_attention_head(
-                        &qkv_buf, &rope_cos, &rope_sin, head, seq_len, attn_scale,
-                    )
-                })
-                .collect();
-
-            // Interleave [num_heads][seq_len, head_dim] -> [seq_len, hidden_size]
-            attn_out
-                .par_chunks_exact_mut(h)
-                .enumerate()
-                .for_each(|(tok, row)| {
-                    for (head, head_buf) in head_outputs.iter().enumerate() {
-                        row[head * head_dim..(head + 1) * head_dim]
-                            .copy_from_slice(&head_buf[tok * head_dim..(tok + 1) * head_dim]);
-                    }
-                });
-
-            blk.proj
-                .forward(&attn_out, seq_len, &mut hidden, MatmulAccum::Add);
-            blk.norm2.apply(&hidden, cfg.layer_norm_eps, &mut norm_buf);
-            blk.mlp_fc1
-                .forward(&norm_buf, seq_len, &mut mlp_buf, MatmulAccum::Replace);
-            mlp_buf
-                .par_iter_mut()
-                .for_each(|v| *v = gelu_pytorch_tanh(*v));
-            blk.mlp_fc2
-                .forward(&mlp_buf, seq_len, &mut hidden, MatmulAccum::Add);
+            if is_cancelled() {
+                return Err(VisionError::Cancelled);
+            }
+            self.run_vit_block(blk, &mut hidden, &mut scratch);
+        }
+        if is_cancelled() {
+            return Err(VisionError::Cancelled);
         }
 
         // 6. Patch Merger (use_postshuffle_norm=False: LayerNorm(1152) BEFORE 2x2 concat)
         self.merger
             .norm
-            .apply(&hidden, cfg.layer_norm_eps, &mut norm_buf);
+            .apply(&hidden, cfg.layer_norm_eps, &mut scratch.norm_buf);
         let num_tokens = seq_len / merge_sq;
         let merged_h = cfg.merged_hidden_size();
         let mut merger_mid = vec![0.0_f32; num_tokens * merged_h];
-        self.merger
-            .fc1
-            .forward(&norm_buf, num_tokens, &mut merger_mid, MatmulAccum::Replace);
+        self.merger.fc1.forward(
+            &scratch.norm_buf,
+            num_tokens,
+            &mut merger_mid,
+            MatmulAccum::Replace,
+        );
         merger_mid.par_iter_mut().for_each(|v| *v = gelu_exact(*v));
 
         let mut out_f32 = vec![0.0_f32; num_tokens * cfg.out_hidden_size];
@@ -1068,5 +1156,90 @@ mod tests {
         let mut nn_out = [0.0_f32; 4];
         sgemm_nn_seq(&p, &v, 2, 3, 2, &mut nn_out);
         assert_eq!(nn_out, [58.0, 64.0, 139.0, 154.0]);
+    }
+
+    fn tiny_linear(out_features: usize, in_features: usize) -> LinearLayer {
+        LinearLayer {
+            weight: vec![0.01_f32; out_features * in_features],
+            bias: vec![0.0_f32; out_features],
+            in_features,
+            out_features,
+        }
+    }
+
+    fn tiny_layer_norm(dim: usize) -> LayerNormWeights {
+        LayerNormWeights {
+            weight: vec![1.0_f32; dim],
+            bias: vec![0.0_f32; dim],
+        }
+    }
+
+    fn tiny_test_encoder(depth: usize) -> CpuVisionEncoder {
+        let config = VisionConfig {
+            hidden_size: 4,
+            intermediate_size: 4,
+            out_hidden_size: 4,
+            depth,
+            num_heads: 1,
+            patch_size: 2,
+            spatial_merge_size: 2,
+            temporal_patch_size: 1,
+            in_channels: 3,
+            num_position_embeddings: 4,
+            min_pixels: 16,
+            max_pixels: 64,
+            ..VisionConfig::qwen4_35b_a3b()
+        };
+        let h = config.hidden_size;
+        let merged_h = config.merged_hidden_size();
+        let blocks = (0..depth)
+            .map(|_| VisionBlockWeights {
+                norm1: tiny_layer_norm(h),
+                qkv: tiny_linear(3 * h, h),
+                proj: tiny_linear(h, h),
+                norm2: tiny_layer_norm(h),
+                mlp_fc1: tiny_linear(config.intermediate_size, h),
+                mlp_fc2: tiny_linear(h, config.intermediate_size),
+            })
+            .collect();
+        CpuVisionEncoder {
+            patch_embed: tiny_linear(h, config.patch_input_dim()),
+            pos_embed: vec![0.0_f32; config.num_position_embeddings * h],
+            blocks,
+            merger: PatchMergerWeights {
+                norm: tiny_layer_norm(h),
+                fc1: tiny_linear(merged_h, merged_h),
+                fc2: tiny_linear(config.out_hidden_size, merged_h),
+            },
+            config,
+        }
+    }
+
+    #[test]
+    fn encode_image_bytes_cancellable_aborts_immediately_and_between_vit_blocks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let enc = tiny_test_encoder(3);
+
+        // Pre-cancelled aborts immediately before image decode (even on invalid bytes).
+        assert!(matches!(
+            enc.encode_image_bytes_cancellable(b"corrupt-not-decoded", || true),
+            Err(VisionError::Cancelled)
+        ));
+
+        // Uncancelled encodes a tiny valid PNG to 1 merged visual token.
+        let png = encode_test_image(4, 4, 11, image::ImageFormat::Png);
+        let ok_emb = enc
+            .encode_image_bytes_cancellable(&png, || false)
+            .expect("uncancelled tiny encode");
+        assert_eq!(ok_emb.num_tokens, 1);
+        assert_eq!(ok_emb.grid_thw, [1, 2, 2]);
+
+        // Cancel after entering block 0 (checks: 1=pre-decode, 2=post-decode, 3=pre-patchify, 4=block 0, 5=block 1).
+        let polls = AtomicUsize::new(0);
+        let mid_err =
+            enc.encode_image_bytes_cancellable(&png, || polls.fetch_add(1, Ordering::AcqRel) >= 4);
+        assert!(matches!(mid_err, Err(VisionError::Cancelled)));
+        assert_eq!(polls.load(Ordering::Acquire), 5);
     }
 }

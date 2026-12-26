@@ -44,7 +44,11 @@ pub use mmap::{
     DIRECT_PLE_MAX_BATCH,
 };
 pub use simd_util::{convert_f32_to_f16, prepare_x_bias_from_f32, prepare_x_f32, sum_u64_stream};
-pub use spin_pool::{build_physical_first_cpu_order, detect_cpu_topology, CpuTopology, SpinPool};
+pub use spin_pool::{
+    build_physical_first_cpu_order, detect_cpu_topology, pin_current_thread,
+    plan_vit_core_isolation, spin_pool_cpus, CpuTopology, SpinPool, VitCoreIsolationTier,
+    VitCorePlan,
+};
 pub use types::{
     cpu_moe_isa_policy, cpu_supports_avx2_moe, cpu_supports_avx512_moe, resolve_cpu_moe_isa,
     resolve_cpu_moe_isa_for, resolve_isa_choice, set_cpu_moe_isa_policy, CpuExpertBatchGroup,

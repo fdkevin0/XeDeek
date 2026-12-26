@@ -63,7 +63,10 @@ pub use runner_proto::{
     serve_internal_runner_uds, GenerateStreamFrame, InternalRunnerState, RunnerReadyInfo,
     UdsRunnerClient,
 };
-pub use session::{ModelSession, SessionConfig, VisionBackend, VisionBackendError};
+pub use session::{
+    ModelSession, SessionConfig, VisionBackend, VisionBackendError, VisionEncodeCoordinator,
+    DEFAULT_VIT_MAX_CONCURRENT, DEFAULT_VIT_MAX_QUEUED,
+};
 
 pub(crate) fn lock_unpoison<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex

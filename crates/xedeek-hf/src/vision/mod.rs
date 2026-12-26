@@ -9,6 +9,7 @@ mod config;
 mod encoder;
 mod error;
 mod mrope;
+mod pool;
 
 pub use cache::{
     VisionCacheKey, VisionCacheStats, VisionEmbeddingCache, DEFAULT_VISION_CACHE_MAX_BYTES,
@@ -23,3 +24,4 @@ pub use mrope::{
     build_mrope_position_ids, interleaved_mrope_axis_map, MropeAxis, MropePositionIds,
     MropeSegment, QWEN4_MROPE_SECTION,
 };
+pub use pool::VisionThreadPool;

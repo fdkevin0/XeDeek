@@ -56,4 +56,10 @@ pub enum VisionError {
         /// Spatial merge divisor.
         spatial_merge_size: u32,
     },
+    /// Vision encoding was cooperatively cancelled before completion.
+    #[error("vision encoding cancelled")]
+    Cancelled,
+    /// Failed to construct the dedicated vision thread pool.
+    #[error("failed to build vision thread pool: {0}")]
+    ThreadPoolBuild(String),
 }

@@ -278,10 +278,9 @@ async fn dispatch_inference(
         Err(e) => return reject_bad_request(&services.metrics, e.message, Some(e.code)),
     };
     let stream = input.stream();
-    let admitted = match session.admit_request(&services) {
-        Ok(slot) => slot,
-        Err(resp) => return *resp,
-    };
+    if let Err(resp) = session.check_admission_capacity(&services) {
+        return *resp;
+    }
     let (seq, prefix) = if is_chat {
         (&COMPLETION_SEQ, "chatcmpl")
     } else {
@@ -304,6 +303,10 @@ async fn dispatch_inference(
     };
     let prepared = match prepared {
         Ok(p) => p,
+        Err(resp) => return *resp,
+    };
+    let admitted = match session.admit_request(&services) {
+        Ok(slot) => slot,
         Err(resp) => return *resp,
     };
     let (token_rx, engine_task, child_cancel) = session.spawn_generation(

@@ -4,7 +4,7 @@
 //! between consecutive MoE layers to eliminate OS futex wake jitter, then parks
 //! cleanly via `std::thread::park()` when idle between requests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hint::spin_loop;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -15,6 +15,31 @@ use std::thread::{self, JoinHandle, Thread};
 use crate::scratch::SyncMutPtr;
 
 const SPIN_LIMIT: u32 = 200_000;
+const DEFAULT_VIT_MAX_THREADS: usize = 8;
+
+/// Strategy tier selected by [`plan_vit_core_isolation`] to isolate CPU ViT threads from `SpinPool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VitCoreIsolationTier {
+    /// Dedicated physical cores in L3/CCX domains with zero overlap with `SpinPool`.
+    DisjointCcx,
+    /// Dedicated physical cores not used by `SpinPool` (sharing L3/CCX domains).
+    DisjointPhysical,
+    /// Unused SMT sibling threads capped to avoid starving MoE decode on single-CCD hosts.
+    SmtFallback,
+    /// Shared logical CPUs when `SpinPool` covers every logical CPU (avoiding `cpu_order[0]` when possible).
+    SharedFallback,
+}
+
+/// CPU affinity plan for the dedicated CPU Vision Encoder thread pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VitCorePlan {
+    /// Logical CPU IDs to pin ViT worker threads to.
+    pub cpus: Vec<usize>,
+    /// Worker thread count (`cpus.len()`, always `>= 1`).
+    pub num_threads: usize,
+    /// Isolation tier selected for this topology and `SpinPool` footprint.
+    pub tier: VitCoreIsolationTier,
+}
 
 /// Detected CPU core topology with physical cores spread round-robin across L3/CCD domains
 /// before SMT siblings.
@@ -123,6 +148,139 @@ pub fn order_cpus_from_info(entries: &[(usize, i32, i32, usize)]) -> CpuTopology
 #[must_use]
 pub fn build_physical_first_cpu_order() -> Vec<usize> {
     detect_cpu_topology().cpu_order
+}
+
+/// Returns the logical CPU IDs claimed by [`SpinPool::try_with_topology`] for `spin_threads`
+/// (`0` = all detected physical cores).
+#[must_use]
+pub fn spin_pool_cpus(topo: &CpuTopology, spin_threads: usize) -> Vec<usize> {
+    if topo.cpu_order.is_empty() {
+        return Vec::new();
+    }
+    let count = if spin_threads == 0 {
+        topo.physical_cores.max(1)
+    } else {
+        spin_threads.max(1)
+    };
+    let used = count.min(topo.cpu_order.len());
+    topo.cpu_order[..used].to_vec()
+}
+
+fn ccx_physical_domains(topo: &CpuTopology) -> Vec<Vec<usize>> {
+    let phys_len = topo.physical_cores.min(topo.cpu_order.len());
+    let phys = &topo.cpu_order[..phys_len];
+    let domain_sum: usize = topo.l3_domain_sizes.iter().copied().sum();
+    if topo.l3_domain_sizes.is_empty() || domain_sum != phys_len {
+        return if phys.is_empty() {
+            Vec::new()
+        } else {
+            vec![phys.to_vec()]
+        };
+    }
+    let mut domains: Vec<Vec<usize>> = topo
+        .l3_domain_sizes
+        .iter()
+        .map(|&sz| Vec::with_capacity(sz))
+        .collect();
+    let max_in_ccx = topo.l3_domain_sizes.iter().copied().max().unwrap_or(0);
+    let mut idx = 0usize;
+    for slot in 0..max_in_ccx {
+        for (dom_idx, &sz) in topo.l3_domain_sizes.iter().enumerate() {
+            if slot < sz && idx < phys.len() {
+                domains[dom_idx].push(phys[idx]);
+                idx += 1;
+            }
+        }
+    }
+    domains
+}
+
+/// Plans CPU core isolation for the dedicated CPU Vision Encoder thread pool against `spin_cpus`.
+///
+/// Selects the highest isolation tier available (`DisjointCcx` -> `DisjointPhysical` ->
+/// `SmtFallback` -> `SharedFallback`) with a floor of `1` thread (`max_threads == 0` defaults
+/// to `8`).
+#[must_use]
+pub fn plan_vit_core_isolation(
+    topo: &CpuTopology,
+    spin_cpus: &[usize],
+    max_threads: usize,
+) -> VitCorePlan {
+    if topo.cpu_order.is_empty() {
+        return VitCorePlan {
+            cpus: vec![0],
+            num_threads: 1,
+            tier: VitCoreIsolationTier::SharedFallback,
+        };
+    }
+    let cap = if max_threads == 0 {
+        DEFAULT_VIT_MAX_THREADS
+    } else {
+        max_threads
+    };
+    let spin_set: BTreeSet<usize> = spin_cpus.iter().copied().collect();
+    let phys_len = topo.physical_cores.min(topo.cpu_order.len());
+
+    let mut disjoint_ccx = Vec::new();
+    for dom in ccx_physical_domains(topo) {
+        if !dom.is_empty() && dom.iter().all(|c| !spin_set.contains(c)) {
+            disjoint_ccx.extend(dom);
+        }
+    }
+    disjoint_ccx.truncate(cap);
+    if !disjoint_ccx.is_empty() {
+        return VitCorePlan {
+            num_threads: disjoint_ccx.len(),
+            cpus: disjoint_ccx,
+            tier: VitCoreIsolationTier::DisjointCcx,
+        };
+    }
+
+    let disjoint_phys: Vec<usize> = topo.cpu_order[..phys_len]
+        .iter()
+        .copied()
+        .filter(|c| !spin_set.contains(c))
+        .take(cap)
+        .collect();
+    if !disjoint_phys.is_empty() {
+        return VitCorePlan {
+            num_threads: disjoint_phys.len(),
+            cpus: disjoint_phys,
+            tier: VitCoreIsolationTier::DisjointPhysical,
+        };
+    }
+
+    let smt_cap = cap.min((topo.physical_cores / 2).max(1));
+    let smt_cpus: Vec<usize> = topo.cpu_order[phys_len..]
+        .iter()
+        .copied()
+        .filter(|c| !spin_set.contains(c))
+        .take(smt_cap)
+        .collect();
+    if !smt_cpus.is_empty() {
+        return VitCorePlan {
+            num_threads: smt_cpus.len(),
+            cpus: smt_cpus,
+            tier: VitCoreIsolationTier::SmtFallback,
+        };
+    }
+
+    let shared_cap = cap.min((topo.cpu_order.len() / 2).max(1)).max(1);
+    let shared_cpus: Vec<usize> = if topo.cpu_order.len() >= 2 {
+        topo.cpu_order[1..]
+            .iter()
+            .rev()
+            .copied()
+            .take(shared_cap)
+            .collect()
+    } else {
+        vec![topo.cpu_order[0]]
+    };
+    VitCorePlan {
+        num_threads: shared_cpus.len(),
+        cpus: shared_cpus,
+        tier: VitCoreIsolationTier::SharedFallback,
+    }
 }
 
 fn allowed_cpu_ids() -> Vec<usize> {
@@ -589,5 +747,86 @@ mod tests {
         });
         let expected: Vec<usize> = (1..=buf.len()).collect();
         assert_eq!(buf, expected);
+    }
+
+    fn build_mock_topology(ccx_count: usize, cores_per_ccx: usize, smt: bool) -> CpuTopology {
+        let total_phys = ccx_count * cores_per_ccx;
+        let mut entries = Vec::with_capacity(total_phys * if smt { 2 } else { 1 });
+        for ccx in 0..ccx_count {
+            let l3_id = ccx * cores_per_ccx;
+            for offset in 0..cores_per_ccx {
+                let phys = l3_id + offset;
+                entries.push((phys, 0, phys as i32, l3_id));
+                if smt {
+                    entries.push((phys + total_phys, 0, phys as i32, l3_id));
+                }
+            }
+        }
+        order_cpus_from_info(&entries)
+    }
+
+    fn assert_disjoint_sets(a: &[usize], b: &[usize]) {
+        assert!(
+            a.iter().all(|c| !b.contains(c)),
+            "expected disjoint CPU sets, got overlap between {a:?} and {b:?}"
+        );
+    }
+
+    #[test]
+    fn vit_core_isolation_disjoint_ccx_on_multi_ccx_epyc() {
+        let topo = build_mock_topology(8, 4, true);
+        let spin_cpus = spin_pool_cpus(&topo, 4);
+        assert_eq!(spin_cpus, vec![0, 4, 8, 12]);
+
+        let plan = plan_vit_core_isolation(&topo, &spin_cpus, 0);
+        assert_eq!(plan.tier, VitCoreIsolationTier::DisjointCcx);
+        assert_eq!(plan.num_threads, 8);
+        assert_eq!(plan.cpus, vec![16, 17, 18, 19, 20, 21, 22, 23]);
+        assert_disjoint_sets(&plan.cpus, &spin_cpus);
+    }
+
+    #[test]
+    fn vit_core_isolation_disjoint_physical_on_two_ccx_round_robin() {
+        let topo = build_mock_topology(2, 8, true);
+        let spin_cpus = spin_pool_cpus(&topo, 8);
+        assert_eq!(spin_cpus.len(), 8);
+
+        let plan = plan_vit_core_isolation(&topo, &spin_cpus, 0);
+        assert_eq!(plan.tier, VitCoreIsolationTier::DisjointPhysical);
+        assert_eq!(plan.num_threads, 8);
+        assert_eq!(plan.cpus.len(), 8);
+        assert_disjoint_sets(&plan.cpus, &spin_cpus);
+        assert!(plan.cpus.iter().all(|&c| c < topo.physical_cores));
+    }
+
+    #[test]
+    fn vit_core_isolation_smt_fallback_caps_threads_on_single_ccd() {
+        let topo = build_mock_topology(1, 6, true);
+        let spin_cpus = spin_pool_cpus(&topo, 0);
+        assert_eq!(spin_cpus, vec![0, 1, 2, 3, 4, 5]);
+
+        let plan = plan_vit_core_isolation(&topo, &spin_cpus, 0);
+        assert_eq!(plan.tier, VitCoreIsolationTier::SmtFallback);
+        assert_eq!(plan.num_threads, 3);
+        assert_eq!(plan.cpus, vec![6, 7, 8]);
+        assert_disjoint_sets(&plan.cpus, &spin_cpus);
+    }
+
+    #[test]
+    fn vit_core_isolation_shared_fallback_avoids_cpu0_on_4c_and_floors_1_on_1c() {
+        let topo_4c = build_mock_topology(1, 4, false);
+        let spin_4c = spin_pool_cpus(&topo_4c, 4);
+        let plan_4c = plan_vit_core_isolation(&topo_4c, &spin_4c, 0);
+        assert_eq!(plan_4c.tier, VitCoreIsolationTier::SharedFallback);
+        assert_eq!(plan_4c.num_threads, 2);
+        assert_eq!(plan_4c.cpus, vec![3, 2]);
+        assert!(!plan_4c.cpus.contains(&topo_4c.cpu_order[0]));
+
+        let topo_1c = build_mock_topology(1, 1, false);
+        let spin_1c = spin_pool_cpus(&topo_1c, 1);
+        let plan_1c = plan_vit_core_isolation(&topo_1c, &spin_1c, 0);
+        assert_eq!(plan_1c.tier, VitCoreIsolationTier::SharedFallback);
+        assert_eq!(plan_1c.num_threads, 1);
+        assert_eq!(plan_1c.cpus, vec![0]);
     }
 }

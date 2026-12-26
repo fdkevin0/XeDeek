@@ -35,6 +35,7 @@ tokio-util.workspace = true
 tower-http = { version = "0.6", features = ["cors"] }
 tracing.workspace = true
 xedeek-core.workspace = true
+xedeek-cpu-moe.workspace = true
 xedeek-hf = { workspace = true, features = ["vision", "tokenizer"] }
 xedeek-runtime.workspace = true
 

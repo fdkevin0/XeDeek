@@ -150,6 +150,7 @@ impl VisionBackend for CountingVisionBackend {
     async fn encode_images(
         &self,
         images: Vec<Vec<u8>>,
+        _cancel: CancellationToken,
     ) -> Result<Vec<VisionEmbedding>, VisionBackendError> {
         self.encode_calls.fetch_add(1, Ordering::AcqRel);
         self.images_encoded
@@ -757,4 +758,228 @@ async fn vision_cache_isolates_config_fingerprint_and_model_id() {
         &encoded_payload_arc(&p_a.gen_req.multimodal_inputs[0].payload),
         &encoded_payload_arc(&p_model.gen_req.multimodal_inputs[0].payload)
     ));
+}
+
+struct GatedVisionBackend {
+    cfg: VisionConfig,
+    entered: mpsc::Sender<usize>,
+    release: Arc<Notify>,
+    invocations: AtomicUsize,
+}
+
+impl GatedVisionBackend {
+    fn new(entered: mpsc::Sender<usize>, release: Arc<Notify>) -> Self {
+        let mut cfg = VisionConfig::qwen4_35b_a3b();
+        cfg.min_pixels = 32 * 32;
+        Self {
+            cfg,
+            entered,
+            release,
+            invocations: AtomicUsize::new(0),
+        }
+    }
+
+    fn invocations(&self) -> usize {
+        self.invocations.load(Ordering::Acquire)
+    }
+}
+
+#[async_trait]
+impl VisionBackend for GatedVisionBackend {
+    async fn vision_config(&self) -> Result<VisionConfig, VisionBackendError> {
+        Ok(self.cfg.clone())
+    }
+
+    async fn encode_images(
+        &self,
+        images: Vec<Vec<u8>>,
+        cancel: CancellationToken,
+    ) -> Result<Vec<VisionEmbedding>, VisionBackendError> {
+        let call_idx = self.invocations.fetch_add(1, Ordering::AcqRel);
+        let _ = self.entered.send(call_idx).await;
+        let cancelled = tokio::select! {
+            biased;
+            () = cancel.cancelled() => true,
+            () = self.release.notified() => false,
+        };
+        if cancelled {
+            return Err(VisionBackendError::Cancelled);
+        }
+        images
+            .iter()
+            .map(|raw| {
+                let meta = inspect_image_header(raw, &self.cfg)?;
+                Ok(VisionEmbedding {
+                    embeddings_f16: Arc::from(vec![0x3C00; meta.num_tokens * 4]),
+                    num_tokens: meta.num_tokens,
+                    grid_thw: meta.grid_thw,
+                    encode_ms: 0.2,
+                })
+            })
+            .collect()
+    }
+}
+
+fn test_vit_coordinator(max_concurrent: usize, max_queued: usize) -> Arc<VisionEncodeCoordinator> {
+    let plan = xedeek_cpu_moe::VitCorePlan {
+        cpus: vec![0],
+        num_threads: 1,
+        tier: xedeek_cpu_moe::VitCoreIsolationTier::SharedFallback,
+    };
+    Arc::new(VisionEncodeCoordinator::with_plan_and_limits(
+        plan,
+        vec![0],
+        max_concurrent,
+        max_queued,
+    ))
+}
+
+fn build_gated_session(
+    vision: Arc<GatedVisionBackend>,
+    coordinator: Arc<VisionEncodeCoordinator>,
+) -> Arc<ModelSession> {
+    Arc::new(
+        ModelSession::new(
+            1,
+            "qwen4-vl-gated",
+            SessionConfig {
+                max_ctx: 4096,
+                ..SessionConfig::default()
+            },
+            Arc::new(PrefixTrackingEngine::new(false)),
+            session_vision_tokenizer(),
+            CancellationToken::new(),
+            ModelRuntimeInfo::default(),
+        )
+        .with_vision_coordinator(coordinator)
+        .with_vision_backend(vision),
+    )
+}
+
+async fn wait_for_admission_permits(coord: &VisionEncodeCoordinator, expected: usize) {
+    while coord.available_admission_permits() != expected {
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn prepare_chat_err_response(
+    session: &Arc<ModelSession>,
+    services: &DaemonServices,
+    body: Value,
+) -> (StatusCode, Option<String>, Value) {
+    let raw = serde_json::to_vec(&body).expect("serialize chat body");
+    let parsed = ValidatedChatRequest::parse(&raw).expect("valid chat request");
+    let resp = session
+        .prepare_request(
+            services,
+            PrepareInput::Chat(parsed),
+            "cmpl-busy".into(),
+            "127.0.0.1".into(),
+            Instant::now(),
+        )
+        .await
+        .err()
+        .expect("expected error response");
+    let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes = axum::body::to_bytes(resp.into_body(), 16_384)
+        .await
+        .expect("read error body");
+    let json: Value = serde_json::from_slice(&bytes).expect("parse error json");
+    (status, retry_after, json)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vision_queued_job_aborts_immediately_on_drop_without_invoking_backend() {
+    let services = test_services();
+    let (entered_tx, mut entered_rx) = mpsc::channel(4);
+    let release = Arc::new(Notify::new());
+    let vision = Arc::new(GatedVisionBackend::new(entered_tx, Arc::clone(&release)));
+    let coord = test_vit_coordinator(1, 1);
+    let session = build_gated_session(Arc::clone(&vision), Arc::clone(&coord));
+
+    let img1 = synthetic_png_data_url(64, 64, b"cancel-job-1");
+    let img2 = synthetic_png_data_url(64, 64, b"cancel-job-2");
+    let body1 = chat_with_system_and_image("sys", &img1, "job 1");
+    let body2 = chat_with_system_and_image("sys", &img2, "job 2");
+
+    let s1 = Arc::clone(&session);
+    let svc1 = services.clone();
+    let job1 = tokio::spawn(async move { prepare_chat_ok(&s1, &svc1, body1).await });
+    assert_eq!(entered_rx.recv().await, Some(0));
+    assert_eq!(coord.available_active_permits(), 0);
+    assert_eq!(coord.available_admission_permits(), 1);
+
+    let s2 = Arc::clone(&session);
+    let svc2 = services.clone();
+    let job2 = tokio::spawn(async move { prepare_chat_ok(&s2, &svc2, body2).await });
+    wait_for_admission_permits(&coord, 0).await;
+
+    // Simulate HTTP client disconnect by aborting/dropping the queued handler future.
+    job2.abort();
+    assert!(job2.await.err().expect("job2 aborted").is_cancelled());
+    assert_eq!(coord.available_admission_permits(), 1);
+
+    release.notify_one();
+    let _p1 = job1.await.expect("job1 completes");
+    assert_eq!(vision.invocations(), 1);
+    assert_eq!(coord.available_active_permits(), 1);
+    assert_eq!(coord.available_admission_permits(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vision_bounded_queue_rejects_overflow_503_and_completes_valid_jobs_without_starvation() {
+    let services = test_services();
+    let (entered_tx, mut entered_rx) = mpsc::channel(4);
+    let release = Arc::new(Notify::new());
+    let vision = Arc::new(GatedVisionBackend::new(entered_tx, Arc::clone(&release)));
+    let coord = test_vit_coordinator(1, 1);
+    let session = build_gated_session(Arc::clone(&vision), Arc::clone(&coord));
+
+    let img1 = synthetic_png_data_url(64, 64, b"queue-job-1");
+    let img2 = synthetic_png_data_url(64, 64, b"queue-job-2");
+    let img3 = synthetic_png_data_url(64, 64, b"queue-job-3");
+    let body1 = chat_with_system_and_image("sys", &img1, "job 1");
+    let body2 = chat_with_system_and_image("sys", &img2, "job 2");
+    let body3 = chat_with_system_and_image("sys", &img3, "job 3");
+
+    let s1 = Arc::clone(&session);
+    let svc1 = services.clone();
+    let job1 = tokio::spawn(async move { prepare_chat_ok(&s1, &svc1, body1).await });
+    assert_eq!(entered_rx.recv().await, Some(0));
+
+    let s2 = Arc::clone(&session);
+    let svc2 = services.clone();
+    let job2 = tokio::spawn(async move { prepare_chat_ok(&s2, &svc2, body2).await });
+    wait_for_admission_permits(&coord, 0).await;
+
+    // 3rd concurrent multimodal request exceeds active(1) + queued(1) -> fast-fail 503 + Retry-After: 1.
+    let (status, retry_after, err_json) =
+        prepare_chat_err_response(&session, &services, body3.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(retry_after.as_deref(), Some("1"));
+    assert_eq!(err_json["error"]["code"], "vision_busy");
+
+    // Release 1st -> 1st finishes and 2nd promotes & completes cleanly without starvation.
+    release.notify_one();
+    let _p1 = job1.await.expect("job1 completes");
+    assert_eq!(entered_rx.recv().await, Some(1));
+    release.notify_one();
+    let _p2 = job2.await.expect("job2 completes");
+    assert_eq!(vision.invocations(), 2);
+    assert_eq!(coord.available_admission_permits(), 2);
+
+    // Once drained, a subsequent request for img3 succeeds cleanly.
+    let s3 = Arc::clone(&session);
+    let svc3 = services.clone();
+    let job3 = tokio::spawn(async move { prepare_chat_ok(&s3, &svc3, body3).await });
+    assert_eq!(entered_rx.recv().await, Some(2));
+    release.notify_one();
+    let _p3 = job3.await.expect("job3 completes");
+    assert_eq!(vision.invocations(), 3);
+    assert_eq!(coord.available_admission_permits(), 2);
 }

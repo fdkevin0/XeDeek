@@ -15,7 +15,7 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 use xedeek_server::{
     serve_daemon_tcp, DaemonState, GenMetrics, GenerateRequest, InferenceEngine, InferenceError,
     LifecycleProgressEvent, ResponseFormatMode, RunnerBackend, RunnerControl, RunnerExit,
-    RunnerSpawnRequest, SessionConfig, SpawnedRunner, TokenBatch,
+    RunnerSpawnRequest, SessionConfig, SpawnedRunner, TokenBatch, VisionBackend,
 };
 
 use super::{http_tcp, load_req, start_daemon, HttpReply, ParsedSse};
@@ -413,6 +413,7 @@ pub struct ScriptedBackend {
     cfg: SessionConfig,
     plans: Option<Mutex<VecDeque<SpawnPlan>>>,
     factory: Option<PlanFn>,
+    vision: Option<Arc<dyn VisionBackend>>,
     pub spawns: Mutex<Vec<RunnerSpawnRequest>>,
 }
 
@@ -428,6 +429,7 @@ impl ScriptedBackend {
             cfg,
             plans: Some(Mutex::new(VecDeque::from(plans))),
             factory: None,
+            vision: None,
             spawns: Mutex::new(Vec::new()),
         })
     }
@@ -437,11 +439,21 @@ impl ScriptedBackend {
         cfg: SessionConfig,
         f: impl Fn(&RunnerSpawnRequest) -> SpawnPlan + Send + Sync + 'static,
     ) -> Arc<Self> {
+        Self::dynamic_with_vision(tok, cfg, None, f)
+    }
+
+    pub fn dynamic_with_vision(
+        tok: Arc<ModelTokenizer>,
+        cfg: SessionConfig,
+        vision: Option<Arc<dyn VisionBackend>>,
+        f: impl Fn(&RunnerSpawnRequest) -> SpawnPlan + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             tok,
             cfg,
             plans: None,
             factory: Some(Box::new(f)),
+            vision,
             spawns: Mutex::new(Vec::new()),
         })
     }
@@ -497,6 +509,10 @@ impl RunnerBackend for ScriptedBackend {
             SpawnPlan::Fail(msg) => Err(InferenceError::Execution(msg)),
         }
     }
+
+    fn vision_backend(&self, _model_id: &str) -> Option<Arc<dyn VisionBackend>> {
+        self.vision.clone()
+    }
 }
 
 pub struct LoadedTestServer {
@@ -513,6 +529,16 @@ impl LoadedTestServer {
         tok: Arc<ModelTokenizer>,
         cfg: SessionConfig,
     ) -> Self {
+        Self::start_with_vision(model_id, engine, tok, cfg, None).await
+    }
+
+    pub async fn start_with_vision(
+        model_id: &str,
+        engine: Arc<dyn InferenceEngine>,
+        tok: Arc<ModelTokenizer>,
+        cfg: SessionConfig,
+        vision: Option<Arc<dyn VisionBackend>>,
+    ) -> Self {
         let daemon_cfg = DaemonConfig {
             host: "127.0.0.1".into(),
             port: 0,
@@ -522,7 +548,7 @@ impl LoadedTestServer {
         };
         let mut reg = ModelRegistry::new();
         reg.insert(model_id, ModelSpec::new("mock-model")).unwrap();
-        let backend = ScriptedBackend::dynamic(tok, cfg, move |_| {
+        let backend = ScriptedBackend::dynamic_with_vision(tok, cfg, vision, move |_| {
             let (tx, rx) = oneshot::channel();
             SpawnPlan::Succeed {
                 pid: None,

@@ -21,7 +21,10 @@ use xedeek_runtime::telemetry::{
 };
 
 use crate::engine_trait::{InferenceEngine, InferenceError};
-use crate::session::{ActivityTracker, DaemonServices, ModelSession, SessionConfig};
+use crate::session::{
+    ActivityTracker, DaemonServices, ModelSession, SessionConfig, VisionBackend,
+    VisionEncodeCoordinator,
+};
 use crate::{read_unpoison, write_unpoison};
 
 const RUNNER_CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -254,6 +257,11 @@ pub trait RunnerBackend: Send + Sync + 'static {
         req: RunnerSpawnRequest,
         progress_tx: mpsc::Sender<LifecycleProgressEvent>,
     ) -> Result<SpawnedRunner, InferenceError>;
+
+    /// Optional custom [`VisionBackend`] override for a loaded model (defaults to lazy safetensors loading).
+    fn vision_backend(&self, _model_id: &str) -> Option<Arc<dyn VisionBackend>> {
+        None
+    }
 }
 
 /// Result returned by [`LifecycleHandle::reload_config`].
@@ -423,6 +431,7 @@ pub(crate) struct LifecycleActorShared {
     pub(crate) activity: Arc<ActivityTracker>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) vision_cache: Arc<VisionEmbeddingCache>,
+    pub(crate) vision_coordinator: Arc<VisionEncodeCoordinator>,
 }
 
 /// Single-writer actor owning all model lifecycle transitions, unexpected runner crash
@@ -918,19 +927,22 @@ impl LifecycleActor {
         let requested_spec_override = canonical_spec.spec_enabled;
         // Reflect the runner's actual post-roofline-gate speculation state in canonical_spec.
         canonical_spec.spec_enabled = Some(spawned.runtime_info.dflash2_enabled);
-        let session = Arc::new(
-            ModelSession::new(
-                self.generation,
-                req.model_id.clone(),
-                spawned.session_cfg,
-                Arc::clone(&spawned.engine),
-                spawned.tokenizer,
-                self.shared.shutdown.child_token(),
-                spawned.runtime_info.clone(),
-            )
-            .with_vision_model_path(vision_model_path)
-            .with_vision_cache(Arc::clone(&self.shared.vision_cache)),
-        );
+        let mut session_builder = ModelSession::new(
+            self.generation,
+            req.model_id.clone(),
+            spawned.session_cfg,
+            Arc::clone(&spawned.engine),
+            spawned.tokenizer,
+            self.shared.shutdown.child_token(),
+            spawned.runtime_info.clone(),
+        )
+        .with_vision_coordinator(Arc::clone(&self.shared.vision_coordinator))
+        .with_vision_model_path(vision_model_path)
+        .with_vision_cache(Arc::clone(&self.shared.vision_cache));
+        if let Some(custom_vision) = self.backend.vision_backend(&req.model_id) {
+            session_builder = session_builder.with_vision_backend(custom_vision);
+        }
+        let session = Arc::new(session_builder);
         let prewarm_engine = Arc::clone(&spawned.engine);
         let prewarm_probe: Arc<dyn Fn() -> bool + Send + Sync> =
             Arc::new(move || prewarm_engine.is_prewarm_complete());
@@ -1140,6 +1152,7 @@ pub struct DaemonState {
     shutdown: CancellationToken,
     activity: Arc<ActivityTracker>,
     vision_cache: Arc<VisionEmbeddingCache>,
+    vision_coordinator: Arc<VisionEncodeCoordinator>,
 }
 
 impl std::fmt::Debug for DaemonState {
@@ -1189,12 +1202,14 @@ impl DaemonState {
                 session_log_dropped: status_logger.dropped_count(),
             },
         ));
+        let moe_cpu_threads = daemon_cfg.moe_cpu_threads;
         let daemon_cfg = Arc::new(RwLock::new(daemon_cfg));
         let models_registry = Arc::new(RwLock::new(models_registry));
         let active_session = Arc::new(RwLock::new(None));
         let shutdown = CancellationToken::new();
         let activity = Arc::new(ActivityTracker::new());
         let vision_cache = Arc::new(VisionEmbeddingCache::default());
+        let vision_coordinator = Arc::new(VisionEncodeCoordinator::for_host(moe_cpu_threads));
 
         let (actor, handle) = LifecycleActor::create(
             LifecycleActorShared {
@@ -1206,6 +1221,7 @@ impl DaemonState {
                 activity: Arc::clone(&activity),
                 shutdown: shutdown.clone(),
                 vision_cache: Arc::clone(&vision_cache),
+                vision_coordinator: Arc::clone(&vision_coordinator),
             },
             backend,
             config_loader,
@@ -1221,6 +1237,7 @@ impl DaemonState {
             shutdown,
             activity,
             vision_cache,
+            vision_coordinator,
         });
         (state, actor_task)
     }
@@ -1247,6 +1264,12 @@ impl DaemonState {
     #[must_use]
     pub fn vision_cache(&self) -> &Arc<VisionEmbeddingCache> {
         &self.vision_cache
+    }
+
+    /// Returns the process-local core-isolated [`VisionEncodeCoordinator`].
+    #[must_use]
+    pub fn vision_coordinator(&self) -> &Arc<VisionEncodeCoordinator> {
+        &self.vision_coordinator
     }
 
     pub(crate) fn services(&self) -> DaemonServices {

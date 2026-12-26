@@ -5,10 +5,16 @@ mod common;
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
+use tokio_util::sync::CancellationToken;
+use xedeek_hf::vision::{inspect_image_header, VisionConfig, VisionEmbedding};
 use xedeek_runtime::telemetry::{HardwareCostMetrics, ModelRuntimeInfo};
-use xedeek_server::{CorsPolicy, GenMetrics, InferenceEngine, ResponseFormatMode, SessionConfig};
+use xedeek_server::{
+    CorsPolicy, GenMetrics, InferenceEngine, ResponseFormatMode, SessionConfig, VisionBackend,
+    VisionBackendError,
+};
 
 use common::stub::{LoadedTestServer, StubEngine};
 use common::{assert_json_subset, http_tcp, load_req, qwen_tokenizer, ParsedSse};
@@ -870,4 +876,100 @@ fn json_object_mask_guarantees_serde_json_parseable_objects() {
             .is_object()
     };
     assert!(check(1) && check(2) && check(3) && check(42) && check(99));
+}
+
+struct GateVisionBackend {
+    cfg: VisionConfig,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl VisionBackend for GateVisionBackend {
+    async fn vision_config(&self) -> Result<VisionConfig, VisionBackendError> {
+        Ok(self.cfg.clone())
+    }
+
+    async fn encode_images(
+        &self,
+        images: Vec<Vec<u8>>,
+        cancel: CancellationToken,
+    ) -> Result<Vec<VisionEmbedding>, VisionBackendError> {
+        self.entered.notify_one();
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(VisionBackendError::Cancelled),
+            () = self.release.notified() => {}
+        }
+        let mut out = Vec::with_capacity(images.len());
+        for img in &images {
+            let hdr = inspect_image_header(img, &self.cfg)?;
+            out.push(VisionEmbedding {
+                embeddings_f16: Arc::from(vec![0u16; hdr.num_tokens * 4]),
+                num_tokens: hdr.num_tokens,
+                grid_thw: hdr.grid_thw,
+                encode_ms: 0.1,
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cpu_vit_encode_holds_zero_gpu_slots_allowing_concurrent_text_and_ready() {
+    const PNG_64X64_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAC0lEQVR4AQEAAP//AAAAAYnWrl8AAAAASUVORK5CYII=";
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut cfg = VisionConfig::qwen4_35b_a3b();
+    cfg.min_pixels = 32 * 32;
+    let vision: Arc<dyn VisionBackend> = Arc::new(GateVisionBackend {
+        cfg,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+
+    let tok = common::qwen4_vision_tokenizer();
+    let engine = StubEngine::text(Arc::clone(&tok), "qwen4-vl-e2e", "ok").build();
+    let session_cfg = SessionConfig {
+        max_batch_size: 1,
+        fail_fast_on_full: true,
+        ..SessionConfig::default()
+    };
+    let srv =
+        LoadedTestServer::start_with_vision("qwen4-vl-e2e", engine, tok, session_cfg, Some(vision))
+            .await;
+
+    let addr = srv.addr;
+    let mm_body = json!({
+        "model": "qwen4-vl-e2e",
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": PNG_64X64_DATA_URL}},
+            {"type": "text", "text": "Describe"}
+        ]}],
+        "stream": false
+    })
+    .to_string();
+    let mm_task = tokio::spawn(async move {
+        http_tcp(addr, "POST", "/v1/chat/completions", Some(&mm_body)).await
+    });
+    entered.notified().await;
+
+    // While CPU ViT is paused in-flight, the single GPU slot remains free for /ready and text chat.
+    assert_json_subset(
+        &srv.get("/ready").await.ok_json(),
+        &json!({"status": "ready", "max_batch_size": 1, "available_slots": 1}),
+    );
+    let text_reply = srv
+        .post_chat(r#"{"model":"qwen4-vl-e2e","messages":[{"role":"user","content":"ping"}],"stream":false}"#)
+        .await;
+    assert_eq!(text_reply.status, 200);
+    assert_eq!(text_reply.json()["choices"][0]["message"]["content"], "ok");
+
+    release.notify_one();
+    let mm_reply = mm_task.await.unwrap();
+    assert_eq!(mm_reply.status, 200);
+    assert_eq!(mm_reply.json()["choices"][0]["message"]["content"], "ok");
+    assert_eq!(srv.get("/ready").await.ok_json()["available_slots"], 1);
+    srv.shutdown().await;
 }
