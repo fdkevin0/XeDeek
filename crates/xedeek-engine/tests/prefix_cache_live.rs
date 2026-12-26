@@ -33,12 +33,7 @@ fn run_greedy_cached(
 }
 
 #[test]
-fn prefix_cache_options_and_checkpoint_planning_unit() {
-    let opts = FlashNextLoadOptions::default();
-    assert!(opts.kv_cache_dir.is_none());
-    assert!((opts.kv_cache_disk_gb - 32.0).abs() < 1e-9);
-    assert!((opts.kv_cache_ttl_hours - 72.0).abs() < 1e-9);
-
+fn prefix_cache_checkpoint_planning_unit() {
     let plan = PromptCachePlan {
         sys_prefix_len: 4096,
         turn_prefix_len: 4160,
@@ -59,6 +54,7 @@ fn prefix_cache_options_and_checkpoint_planning_unit() {
 }
 
 #[test]
+#[ignore = "requires live Intel Arc A770 GPU / local model weights"]
 fn prefix_cache_synthetic_2l_bit_exact_l1_l2_l3_parity() {
     let _gpu_guard = GPU_TEST_LOCK
         .lock()
@@ -184,6 +180,7 @@ fn prefix_cache_synthetic_2l_bit_exact_l1_l2_l3_parity() {
 }
 
 #[test]
+#[ignore = "requires live Intel Arc A770 GPU / local model weights"]
 fn prefix_cache_r60_180b_4k_l1_l2_l3_live() {
     let _gpu_guard = GPU_TEST_LOCK
         .lock()

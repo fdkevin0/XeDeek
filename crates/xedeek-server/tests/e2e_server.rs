@@ -11,9 +11,13 @@ use xedeek_runtime::telemetry::{HardwareCostMetrics, ModelRuntimeInfo};
 use xedeek_server::{CorsPolicy, GenMetrics, InferenceEngine, ResponseFormatMode, SessionConfig};
 
 use common::stub::{LoadedTestServer, StubEngine};
-use common::{
-    assert_contains_all, assert_json_subset, http_tcp, load_req, qwen_tokenizer, ParsedSse,
-};
+use common::{assert_json_subset, http_tcp, load_req, qwen_tokenizer, ParsedSse};
+
+fn assert_contains_all(haystack: &str, needles: &[&str]) {
+    for &n in needles {
+        assert!(haystack.contains(n), "missing `{n}` in:\n{haystack}");
+    }
+}
 
 fn rich_mock_metrics() -> GenMetrics {
     GenMetrics {

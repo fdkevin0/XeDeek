@@ -1179,6 +1179,16 @@ mod tests {
         .expect("build unit test tokenizer")
     }
 
+    fn assert_missing_vision_tokens_rejected(cases: &[(&str, &[(&str, u32)])]) {
+        for &(missing, specs) in cases {
+            let err = resolve_vision_token_ids(&make_vision_test_tokenizer(specs)).unwrap_err();
+            assert!(
+                err.contains(missing),
+                "expected error mentioning `{missing}`, got: {err}"
+            );
+        }
+    }
+
     #[test]
     fn resolve_vision_token_ids_uses_tokenizer_metadata_and_rejects_missing_tokens() {
         let tok = make_vision_test_tokenizer(&[
@@ -1214,27 +1224,21 @@ mod tests {
             &[307, 308, 308, 309]
         );
 
-        for (missing, specs) in [
+        assert_missing_vision_tokens_rejected(&[
             (
                 VISION_START_TOKEN,
-                vec![(IMAGE_PAD_TOKEN, 308), (VISION_END_TOKEN, 309)],
+                &[(IMAGE_PAD_TOKEN, 308), (VISION_END_TOKEN, 309)],
             ),
             (
                 IMAGE_PAD_TOKEN,
-                vec![(VISION_START_TOKEN, 307), (VISION_END_TOKEN, 309)],
+                &[(VISION_START_TOKEN, 307), (VISION_END_TOKEN, 309)],
             ),
             (
                 VISION_END_TOKEN,
-                vec![(VISION_START_TOKEN, 307), (IMAGE_PAD_TOKEN, 308)],
+                &[(VISION_START_TOKEN, 307), (IMAGE_PAD_TOKEN, 308)],
             ),
-            (VISION_START_TOKEN, Vec::new()),
-        ] {
-            let err = resolve_vision_token_ids(&make_vision_test_tokenizer(&specs)).unwrap_err();
-            assert!(
-                err.contains(missing),
-                "expected error mentioning `{missing}`, got: {err}"
-            );
-        }
+            (VISION_START_TOKEN, &[]),
+        ]);
     }
 
     #[test]

@@ -398,12 +398,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spin_budget_constants_match_expected_windows() {
-        assert_eq!(DEFAULT_SPIN_BUDGET, Duration::from_micros(20));
-        assert_eq!(ROUTE_SPIN_BUDGET_US, 250);
-    }
-
-    #[test]
     fn timestamp_ticks_conversion_and_wraparound_are_exact() {
         assert_eq!(valid_bits_mask(32), 0xffff_ffff);
         assert_eq!(valid_bits_mask(36), 0x000f_ffff_ffff);

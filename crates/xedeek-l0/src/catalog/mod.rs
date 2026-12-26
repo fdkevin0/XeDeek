@@ -720,11 +720,11 @@ mod tests {
         use std::collections::HashSet;
         assert_eq!(KernelUnit::ALL.len(), 19);
         let mut names = HashSet::new();
-        for (idx, &unit) in KernelUnit::ALL.iter().enumerate() {
+        KernelUnit::ALL.iter().enumerate().for_each(|(idx, &unit)| {
             assert_eq!(unit.id() as usize, idx);
             assert_eq!(KernelUnit::from_id(unit.id()), Some(unit));
             assert!(names.insert(unit.file_name()));
-        }
+        });
         assert_eq!(KernelUnit::from_id(KernelUnit::ALL.len() as u32), None);
     }
 }

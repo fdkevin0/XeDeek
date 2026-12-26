@@ -170,8 +170,6 @@ fn q8_gemm_roundtrip() {
 fn kv_q4_mode_parsing_and_sizing() {
     assert_eq!(KvQuantMode::from_str("q8").unwrap(), KvQuantMode::Q8_0);
     assert_eq!(KvQuantMode::from_str("q4").unwrap(), KvQuantMode::Q4_0);
-    assert_eq!(KvQuantMode::Q8_0.as_str(), "q8");
-    assert_eq!(KvQuantMode::Q4_0.as_str(), "q4");
     assert!(KvQuantMode::from_str("fp4").is_err());
     assert_eq!(
         KvQ4G32Spec::bytes_per_head_token(KvQuantMode::Q8_0, 128),

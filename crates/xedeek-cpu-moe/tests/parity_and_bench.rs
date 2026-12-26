@@ -640,9 +640,7 @@ fn check_fused_parity_for_isa(isa: CpuMoeIsa) {
     }
 }
 
-#[test]
-fn fused_pass1_pass2_parity_m1_m6_m7_scalar_avx512_and_avx2() {
-    let _gate = BENCH_GATE.read().unwrap();
+fn check_fused_parity_all_supported_isas() {
     check_fused_parity_for_isa(CpuMoeIsa::Scalar);
     if xedeek_cpu_moe::cpu_supports_avx512_moe() {
         check_fused_parity_for_isa(CpuMoeIsa::Avx512);
@@ -650,6 +648,12 @@ fn fused_pass1_pass2_parity_m1_m6_m7_scalar_avx512_and_avx2() {
     if xedeek_cpu_moe::cpu_supports_avx2_moe() {
         check_fused_parity_for_isa(CpuMoeIsa::Avx2);
     }
+}
+
+#[test]
+fn fused_pass1_pass2_parity_m1_m6_m7_scalar_avx512_and_avx2() {
+    let _gate = BENCH_GATE.read().unwrap();
+    check_fused_parity_all_supported_isas();
 }
 
 #[test]
@@ -663,12 +667,12 @@ fn spin_pool_topology_and_epochs() {
     let mut pool = SpinPool::new(4);
     assert_eq!(pool.num_threads(), 4);
     let sum = AtomicUsize::new(0);
-    for _ in 0..64 {
+    (0..64).for_each(|_| {
         pool.run(|tid, nt| {
             assert_eq!(nt, 4);
             sum.fetch_add(tid + 1, Ordering::Relaxed);
         });
-    }
+    });
     assert_eq!(sum.load(Ordering::Relaxed), 640);
 }
 

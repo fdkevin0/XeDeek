@@ -141,19 +141,11 @@ pub fn assert_json_subset(actual: &Value, expected: &Value) {
     match (actual, expected) {
         (Value::Object(act), Value::Object(exp)) => {
             for (k, v) in exp {
-                let got = act
-                    .get(k)
-                    .unwrap_or_else(|| panic!("missing `{k}` in {actual}"));
-                assert_json_subset(got, v);
+                assert_json_subset(act.get(k).expect(k), v);
             }
         }
         (Value::Array(act), Value::Array(exp)) => {
-            assert!(
-                act.len() >= exp.len(),
-                "array len {} < {}",
-                act.len(),
-                exp.len()
-            );
+            assert!(act.len() >= exp.len());
             for (a, e) in act.iter().zip(exp) {
                 assert_json_subset(a, e);
             }

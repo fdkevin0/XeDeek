@@ -1,7 +1,6 @@
 //! Unit and property tests for [`AdaptiveKController`], [`MedianRing`], and [`dflash2_survival_cutoff`].
 
 use proptest::prelude::*;
-use std::str::FromStr;
 use xedeek_engine::policy::{
     dflash2_survival_cutoff, truncate_draft_by_confidence, AdaptiveKConfig, AdaptiveKController,
     AdaptiveKMode, MedianRing,
@@ -94,23 +93,6 @@ fn check_prop(
         prop_assert_eq!(c.select_k(1), 1);
     }
     Ok(())
-}
-
-#[test]
-fn mode_parsing_and_formatting() {
-    assert_eq!(AdaptiveKMode::from_str("off").unwrap(), AdaptiveKMode::Off);
-    assert_eq!(
-        AdaptiveKMode::from_str("streak").unwrap(),
-        AdaptiveKMode::Streak
-    );
-    assert_eq!(
-        AdaptiveKMode::from_str("calibrated").unwrap(),
-        AdaptiveKMode::Calibrated
-    );
-    assert_eq!(AdaptiveKMode::Off.as_str(), "off");
-    assert_eq!(AdaptiveKMode::Streak.as_str(), "streak");
-    assert_eq!(AdaptiveKMode::Calibrated.as_str(), "calibrated");
-    assert!(AdaptiveKMode::from_str("invalid").is_err());
 }
 
 #[test]

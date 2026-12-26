@@ -582,9 +582,10 @@ mod tests {
                 0,
                 "chunk offset must be granularity-aligned"
             );
-            for (i, slot) in chunk.iter_mut().enumerate() {
-                *slot = elem_offset + i + 1;
-            }
+            chunk
+                .iter_mut()
+                .enumerate()
+                .for_each(|(i, slot)| *slot = elem_offset + i + 1);
         });
         let expected: Vec<usize> = (1..=buf.len()).collect();
         assert_eq!(buf, expected);

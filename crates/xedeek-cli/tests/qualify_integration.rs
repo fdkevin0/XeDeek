@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use tempfile::tempdir;
 use xedeek_cli::{
     format_qualify_summary, run_qualify, run_qualify_with_memory_probe, Cli, Command,
-    MemoryGatePolicy, PromptPanel, QualifyArgs, QualifyConfig, QualifyReport, ResponseMode,
+    MemoryGatePolicy, PromptPanel, QualifyConfig, QualifyReport, ResponseMode,
 };
 
 #[derive(Clone, Copy)]
@@ -233,33 +233,46 @@ fn cli_parses_qualify_flags_and_aliases() {
     let args = "xedeek --json qualify --url http://127.0.0.1:18080 --model qwen4-test --needle-ctx 4096 --pid 4242 --memory-cap-gib 16.5 --skip-vram-gate --timeout 30 --api-key secret-key --json-out /tmp/qualify.json --concurrency 4 --stream";
     let cli = Cli::try_parse_from(args.split_whitespace()).expect("parse qualify flags");
     assert!(cli.json);
-    assert!(matches!(
-        cli.command,
-        Command::Qualify(QualifyArgs {
-            ref target,
-            needle_ctx: 4096,
-            skip_vram_gate: true,
-            stream: true,
-            ..
-        }) if target.base_url == "http://127.0.0.1:18080"
-            && target.model == "qwen4-test"
-            && target.server_pid == Some(4242)
-            && target.concurrency == 4
-    ));
+    let Command::Qualify(q) = cli.command else {
+        panic!("expected Command::Qualify");
+    };
+    assert_eq!(
+        (
+            q.target.base_url.as_str(),
+            q.target.model.as_str(),
+            q.target.server_pid,
+            q.target.concurrency,
+            q.needle_ctx,
+            q.skip_vram_gate,
+            q.stream,
+        ),
+        (
+            "http://127.0.0.1:18080",
+            "qwen4-test",
+            Some(4242),
+            4,
+            4096,
+            true,
+            true
+        )
+    );
 
     let compat_args =
         "xedeek qualify --base-url http://127.0.0.1:8080/v1 --model qwen4-test --server-pid 99";
     let compat = Cli::try_parse_from(compat_args.split_whitespace()).expect("parse aliases");
-    assert!(matches!(
-        compat.command,
-        Command::Qualify(QualifyArgs {
-            ref target,
-            needle_ctx: 16_384,
-            stream: false,
-            skip_vram_gate: false,
-            ..
-        }) if target.server_pid == Some(99) && target.concurrency == 1
-    ));
+    let Command::Qualify(q) = compat.command else {
+        panic!("expected Command::Qualify");
+    };
+    assert_eq!(
+        (
+            q.target.server_pid,
+            q.target.concurrency,
+            q.needle_ctx,
+            q.stream,
+            q.skip_vram_gate
+        ),
+        (Some(99), 1, 16_384, false, false)
+    );
 }
 
 #[tokio::test]
@@ -434,10 +447,16 @@ async fn vram_gate_probe_pass_fail_and_skip_policy() {
     assert!(!over.ok && over.flags == vec!["MEMORY_CAP_EXCEEDED"]);
     assert_eq!(over.memory.as_ref().map(|m| m.cap_exceeded), Some(true));
 
-    assert!(matches!(
-        QualifyConfig::monitor_pid(7777, Some(10.0)),
-        MemoryGatePolicy::Monitor { pid: 7777, cap_gib: Some(cap), .. } if (cap - 10.0).abs() < 1e-6
-    ));
+    let MemoryGatePolicy::Monitor {
+        pid,
+        cap_gib: Some(cap),
+        ..
+    } = QualifyConfig::monitor_pid(7777, Some(10.0))
+    else {
+        panic!("expected MemoryGatePolicy::Monitor with cap_gib");
+    };
+    assert_eq!(pid, 7777);
+    assert!((cap - 10.0).abs() < 1e-6);
 }
 
 #[tokio::test]

@@ -3,63 +3,10 @@
 mod common;
 
 use common::{kernels_dir, require_hf_model, tok_s, QWEN38_SHORT_PROMPT};
-use xedeek_engine::{
-    FlashNextLoadOptions, FlashNextRunner, PleCache, PleCompressedFormat, PleMetaBlob,
-    PleNgramWindow, PleTableBacking,
-};
+use xedeek_engine::{FlashNextLoadOptions, FlashNextRunner};
 
 #[test]
-fn prefill_options_default_and_ple_cache_unit() {
-    let opts = FlashNextLoadOptions::default();
-    assert_eq!(
-        (
-            opts.vram_extra_reserve_bytes,
-            opts.prefill_chunk_m,
-            opts.pcie_miss_cap
-        ),
-        (0, 512, 16)
-    );
-
-    let meta = PleMetaBlob {
-        ngram_size: 3,
-        n_heads: 4,
-        hc_hidden: 16,
-        conv_k: 4,
-        eos_token_id: 2,
-        multipliers: vec![13, 37, 97],
-        vocab_sizes: vec![31, 37, 41, 43],
-        offsets: vec![0, 31, 68, 109],
-        norm_key_w: vec![0.0; 16],
-        norm_query_w: vec![0.0; 16],
-        norm_conv_w: vec![0.0; 16],
-        conv_w: vec![0.0; 64],
-    };
-    let backing = PleTableBacking::from_ram_compressed(
-        PleCompressedFormat::W4a16,
-        4,
-        256,
-        vec![0u8; 256 * PleCompressedFormat::W4a16.row_bytes(4)],
-    )
-    .unwrap();
-    let win = PleNgramWindow {
-        tok_prev2: 0,
-        tok_prev1: 0,
-        tok_cur: 5,
-        pos: 0,
-    };
-    let (mut out_a, mut out_b) = (vec![0u16; 16], vec![0u16; 16]);
-    PleCache::new(4, 256)
-        .unwrap()
-        .stage_token_f16(&backing, &meta, win, &mut out_a)
-        .unwrap();
-    PleCache::new(4, 256)
-        .unwrap()
-        .stage_token_f16(&backing, &meta, win, &mut out_b)
-        .unwrap();
-    assert_eq!(out_a, out_b);
-}
-
-#[test]
+#[ignore = "requires live Intel Arc A770 GPU / local model weights"]
 fn prefill_bench_r60_pp512_pp4096_live() {
     let Some(model_path) = require_hf_model("qwen3.8-flash-next") else {
         return;

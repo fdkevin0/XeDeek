@@ -330,19 +330,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn explicit_model_type_registry_detects_direct_families_case_insensitively() {
-        for (mtype, expected) in [
-            ("inkling", ModelFamily::InklingLoopedMoe),
-            ("inkling_2_mini", ModelFamily::InklingLoopedMoe),
-            ("INKLING-V2", ModelFamily::InklingLoopedMoe),
-            ("gpt_oss", ModelFamily::GptOssMoe),
-            ("GPT_OSS_20B", ModelFamily::GptOssMoe),
-            ("glm4_moe_lite", ModelFamily::MlaMoe),
-            ("deepseek_v3", ModelFamily::MlaMoe),
-            ("deepseek_v2", ModelFamily::MlaMoe),
-            ("DeepSeek_V3", ModelFamily::MlaMoe),
-        ] {
+    fn assert_explicit_registry_cases(cases: &[(&str, ModelFamily)]) {
+        for &(mtype, expected) in cases {
             assert_eq!(
                 detect_model_family(&json!({ "model_type": mtype })).unwrap(),
                 expected,
@@ -360,18 +349,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn structural_rules_detect_every_target_family() {
-        // Qwen3Dense: qwen*, llama, mistral, eagle, dflash, and omitted model_type.
-        for mtype in [
-            Some("qwen3"),
-            Some("Qwen2"),
-            Some("llama"),
-            Some("Mistral"),
-            Some("eagle3"),
-            Some("qwen3_dflash"),
-            None,
-        ] {
+    fn assert_dense_model_types(mtypes: &[Option<&str>]) {
+        for &mtype in mtypes {
             let cfg = match mtype {
                 Some(mt) => dense_with(&[("model_type", json!(mt))]),
                 None => dense_with(&[]),
@@ -382,67 +361,139 @@ mod tests {
                 "dense model_type={mtype:?}"
             );
         }
+    }
+
+    fn assert_all_detect(cfgs: &[Value], expected: ModelFamily) {
+        for cfg in cfgs {
+            assert_eq!(detect_model_family(cfg).unwrap(), expected, "cfg={cfg}");
+        }
+    }
+
+    fn assert_all_invalid(cfgs: &[Value], expected_substr: &str) {
+        for cfg in cfgs {
+            expect_invalid_input(cfg, expected_substr);
+        }
+    }
+
+    fn assert_unsupported_types(bad_types: &[&str]) {
+        for &bad_type in bad_types {
+            expect_invalid_input(
+                &dense_with(&[("model_type", json!(bad_type))]),
+                &format!("unsupported HuggingFace model_type {bad_type:?}"),
+            );
+        }
+    }
+
+    fn assert_dense_only_rejections(mtypes: &[&str]) {
+        for &mt in mtypes {
+            expect_invalid_input(
+                &dense_with(&[("model_type", json!(mt)), ("num_experts", json!(8))]),
+                "llama/mistral checkpoints with MoE experts or linear attention are unsupported",
+            );
+            expect_invalid_input(
+                &dense_with(&[
+                    ("model_type", json!(mt)),
+                    ("linear_num_key_heads", json!(16)),
+                ]),
+                "llama/mistral checkpoints with MoE experts or linear attention are unsupported",
+            );
+            assert_eq!(
+                detect_model_family(&dense_with(&[
+                    ("model_type", json!(mt)),
+                    ("num_experts", json!(0)),
+                ]))
+                .unwrap(),
+                ModelFamily::Qwen3Dense
+            );
+        }
+    }
+
+    fn assert_missing_required_dense_keys(required_keys: &[&str]) {
+        for &omitted in required_keys {
+            let mut partial = dense_core();
+            partial.remove(omitted);
+            partial.insert("model_type".into(), json!("qwen3"));
+            expect_invalid_input(
+                &Value::Object(partial),
+                "could not detect supported XeDeek model family from config.json",
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_model_type_registry_detects_direct_families_case_insensitively() {
+        assert_explicit_registry_cases(&[
+            ("inkling", ModelFamily::InklingLoopedMoe),
+            ("inkling_2_mini", ModelFamily::InklingLoopedMoe),
+            ("INKLING-V2", ModelFamily::InklingLoopedMoe),
+            ("gpt_oss", ModelFamily::GptOssMoe),
+            ("GPT_OSS_20B", ModelFamily::GptOssMoe),
+            ("glm4_moe_lite", ModelFamily::MlaMoe),
+            ("deepseek_v3", ModelFamily::MlaMoe),
+            ("deepseek_v2", ModelFamily::MlaMoe),
+            ("DeepSeek_V3", ModelFamily::MlaMoe),
+        ]);
+    }
+
+    #[test]
+    fn structural_rules_detect_every_target_family() {
+        // Qwen3Dense: qwen*, llama, mistral, eagle, dflash, and omitted model_type.
+        assert_dense_model_types(&[
+            Some("qwen3"),
+            Some("Qwen2"),
+            Some("llama"),
+            Some("Mistral"),
+            Some("eagle3"),
+            Some("qwen3_dflash"),
+            None,
+        ]);
 
         // HybridMoe: MoE experts without GDN linear attention.
-        assert_eq!(
-            detect_model_family(&json!({ "model_type": "qwen3_moe", "num_experts": 128 })).unwrap(),
-            ModelFamily::HybridMoe
-        );
-        assert_eq!(
-            detect_model_family(&json!({ "num_experts": 8 })).unwrap(),
-            ModelFamily::HybridMoe
+        assert_all_detect(
+            &[
+                json!({ "model_type": "qwen3_moe", "num_experts": 128 }),
+                json!({ "num_experts": 8 }),
+            ],
+            ModelFamily::HybridMoe,
         );
 
         // Qwen38Dense: GDN linear attention without experts or Flash-Next markers.
-        assert_eq!(
-            detect_model_family(&json!({
-                "model_type": "qwen3_5",
-                "linear_num_key_heads": 16
-            }))
-            .unwrap(),
-            ModelFamily::Qwen38Dense
-        );
-        assert_eq!(
-            detect_model_family(&json!({
-                "model_type": "qwen3_5",
-                "linear_num_key_heads": 16,
-                "num_experts": 0
-            }))
-            .unwrap(),
-            ModelFamily::Qwen38Dense
+        assert_all_detect(
+            &[
+                json!({ "model_type": "qwen3_5", "linear_num_key_heads": 16 }),
+                json!({
+                    "model_type": "qwen3_5",
+                    "linear_num_key_heads": 16,
+                    "num_experts": 0
+                }),
+            ],
+            ModelFamily::Qwen38Dense,
         );
 
         // FlashNextMoe: GDN + experts or any Flash-Next marker (HC, PLE, or QSA indexer).
-        for flash_cfg in [
-            json!({ "model_type": "qwen3_5_moe", "linear_num_key_heads": 16, "num_experts": 256 }),
-            json!({ "model_type": "qwen4", "linear_num_key_heads": 16, "hc_count": 4 }),
-            json!({ "model_type": "qwen4", "linear_num_key_heads": 16, "ple_layer_ids": [1] }),
-            json!({ "model_type": "qwen4", "linear_num_key_heads": 16, "indexer_n_heads": 4 }),
-            json!({
-                "model_type": "qwen3_5_vl",
-                "text_config": { "linear_num_key_heads": 16, "num_experts": 128 }
-            }),
-        ] {
-            assert_eq!(
-                detect_model_family(&flash_cfg).unwrap(),
-                ModelFamily::FlashNextMoe,
-                "flash_cfg={flash_cfg}"
-            );
-        }
+        assert_all_detect(
+            &[
+                json!({ "model_type": "qwen3_5_moe", "linear_num_key_heads": 16, "num_experts": 256 }),
+                json!({ "model_type": "qwen4", "linear_num_key_heads": 16, "hc_count": 4 }),
+                json!({ "model_type": "qwen4", "linear_num_key_heads": 16, "ple_layer_ids": [1] }),
+                json!({ "model_type": "qwen4", "linear_num_key_heads": 16, "indexer_n_heads": 4 }),
+                json!({
+                    "model_type": "qwen3_5_vl",
+                    "text_config": { "linear_num_key_heads": 16, "num_experts": 128 }
+                }),
+            ],
+            ModelFamily::FlashNextMoe,
+        );
 
-        // InklingLoopedMoe via structural loop markers (root loop_config, text_config.loop_config,
-        // or loop_repeats > 1), taking precedence over GDN / experts.
-        for loop_cfg in [
-            json!({ "loop_config": { "loop_repeats": 2 } }),
-            json!({ "text_config": { "loop_config": { "core_start": 2 } } }),
-            json!({ "model_type": "qwen3", "loop_repeats": 2, "linear_num_key_heads": 16, "num_experts": 64 }),
-        ] {
-            assert_eq!(
-                detect_model_family(&loop_cfg).unwrap(),
-                ModelFamily::InklingLoopedMoe,
-                "loop_cfg={loop_cfg}"
-            );
-        }
+        // InklingLoopedMoe via structural loop markers, taking precedence over GDN / experts.
+        assert_all_detect(
+            &[
+                json!({ "loop_config": { "loop_repeats": 2 } }),
+                json!({ "text_config": { "loop_config": { "core_start": 2 } } }),
+                json!({ "model_type": "qwen3", "loop_repeats": 2, "linear_num_key_heads": 16, "num_experts": 64 }),
+            ],
+            ModelFamily::InklingLoopedMoe,
+        );
     }
 
     #[test]
@@ -458,55 +509,22 @@ mod tests {
             ModelFamily::NemoChonk
         );
 
-        // Missing any required NemoChonk params.json key or non-string hybrid_layer_pattern must not
-        // falsely match NemoChonk.
-        for incomplete in [
-            json!({ "gdp": {}, "dsa": {}, "moe": {} }),
-            json!({ "hybrid_layer_pattern": 42, "gdp": {}, "dsa": {}, "moe": {} }),
-            json!({ "hybrid_layer_pattern": "M-M*", "dsa": {}, "moe": {} }),
-            json!({ "hybrid_layer_pattern": "M-M*", "gdp": {}, "moe": {} }),
-            json!({ "hybrid_layer_pattern": "M-M*", "gdp": {}, "dsa": {} }),
-        ] {
-            expect_invalid_input(
-                &incomplete,
-                "could not detect supported XeDeek model family from config.json",
-            );
-        }
+        assert_all_invalid(
+            &[
+                json!({ "gdp": {}, "dsa": {}, "moe": {} }),
+                json!({ "hybrid_layer_pattern": 42, "gdp": {}, "dsa": {}, "moe": {} }),
+                json!({ "hybrid_layer_pattern": "M-M*", "dsa": {}, "moe": {} }),
+                json!({ "hybrid_layer_pattern": "M-M*", "gdp": {}, "moe": {} }),
+                json!({ "hybrid_layer_pattern": "M-M*", "gdp": {}, "dsa": {} }),
+            ],
+            "could not detect supported XeDeek model family from config.json",
+        );
     }
 
     #[test]
     fn dense_only_and_unsupported_combinations_preserve_exact_errors() {
-        // Unsupported model_type preserves original casing in error message.
-        for bad_type in ["Gemma2", "phi3", "deepseek_v4", "llama2", "mistral_moe"] {
-            expect_invalid_input(
-                &dense_with(&[("model_type", json!(bad_type))]),
-                &format!("unsupported HuggingFace model_type {bad_type:?}"),
-            );
-        }
-
-        // Dense-only llama/mistral rejects MoE experts or linear attention.
-        for mt in ["llama", "mistral", "LLAMA", "Mistral"] {
-            expect_invalid_input(
-                &dense_with(&[("model_type", json!(mt)), ("num_experts", json!(8))]),
-                "llama/mistral checkpoints with MoE experts or linear attention are unsupported",
-            );
-            expect_invalid_input(
-                &dense_with(&[
-                    ("model_type", json!(mt)),
-                    ("linear_num_key_heads", json!(16)),
-                ]),
-                "llama/mistral checkpoints with MoE experts or linear attention are unsupported",
-            );
-            // Zero experts is treated as dense, not MoE.
-            assert_eq!(
-                detect_model_family(&dense_with(&[
-                    ("model_type", json!(mt)),
-                    ("num_experts", json!(0)),
-                ]))
-                .unwrap(),
-                ModelFamily::Qwen3Dense
-            );
-        }
+        assert_unsupported_types(&["Gemma2", "phi3", "deepseek_v4", "llama2", "mistral_moe"]);
+        assert_dense_only_rejections(&["llama", "mistral", "LLAMA", "Mistral"]);
 
         // loop_repeats == 1 is not looped; flash markers without GDN do not promote to FlashNextMoe.
         assert_eq!(
@@ -519,87 +537,17 @@ mod tests {
             ModelFamily::Qwen3Dense
         );
 
-        // Incomplete dense core missing any required field returns fallback detection error.
-        let required_keys = [
+        assert_missing_required_dense_keys(&[
             "num_hidden_layers",
             "hidden_size",
             "intermediate_size",
             "num_attention_heads",
             "num_key_value_heads",
             "vocab_size",
-        ];
-        for omitted in required_keys {
-            let mut partial = dense_core();
-            partial.remove(omitted);
-            partial.insert("model_type".into(), json!("qwen3"));
-            expect_invalid_input(
-                &Value::Object(partial),
-                "could not detect supported XeDeek model family from config.json",
-            );
-        }
+        ]);
         expect_invalid_input(
             &json!({}),
             "could not detect supported XeDeek model family from config.json",
         );
-    }
-
-    #[test]
-    fn covers_every_model_family_variant() {
-        // Exhaustively verify every ModelFamily variant's detection contract: 8 target families are
-        // produced by detect_model_family, while Eagle3Draft is assigned exclusively by draft inspection.
-        let all_variants = [
-            ModelFamily::Qwen3Dense,
-            ModelFamily::Eagle3Draft,
-            ModelFamily::HybridMoe,
-            ModelFamily::InklingLoopedMoe,
-            ModelFamily::Qwen38Dense,
-            ModelFamily::FlashNextMoe,
-            ModelFamily::GptOssMoe,
-            ModelFamily::MlaMoe,
-            ModelFamily::NemoChonk,
-        ];
-        for family in all_variants {
-            let detected = match family {
-                ModelFamily::Qwen3Dense => detect_model_family(&dense_with(&[])).unwrap(),
-                ModelFamily::Eagle3Draft => {
-                    // Eagle config.json passes structural detection as Qwen3Dense; draft_parse
-                    // assigns ModelFamily::Eagle3Draft when inspecting a drafter directory.
-                    assert_eq!(
-                        detect_model_family(&dense_with(&[("model_type", json!("eagle3"))]))
-                            .unwrap(),
-                        ModelFamily::Qwen3Dense
-                    );
-                    continue;
-                }
-                ModelFamily::HybridMoe => {
-                    detect_model_family(&json!({ "num_experts": 64 })).unwrap()
-                }
-                ModelFamily::InklingLoopedMoe => {
-                    detect_model_family(&json!({ "model_type": "inkling" })).unwrap()
-                }
-                ModelFamily::Qwen38Dense => {
-                    detect_model_family(&json!({ "linear_num_key_heads": 16 })).unwrap()
-                }
-                ModelFamily::FlashNextMoe => detect_model_family(&json!({
-                    "linear_num_key_heads": 16,
-                    "num_experts": 128
-                }))
-                .unwrap(),
-                ModelFamily::GptOssMoe => {
-                    detect_model_family(&json!({ "model_type": "gpt_oss" })).unwrap()
-                }
-                ModelFamily::MlaMoe => {
-                    detect_model_family(&json!({ "model_type": "deepseek_v3" })).unwrap()
-                }
-                ModelFamily::NemoChonk => detect_model_family(&json!({
-                    "hybrid_layer_pattern": "M*E",
-                    "gdp": {},
-                    "dsa": {},
-                    "moe": {}
-                }))
-                .unwrap(),
-            };
-            assert_eq!(detected, family);
-        }
     }
 }

@@ -428,8 +428,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn split_bpe_pruner_captures_high_id_space_block_and_pinned_tokens() {
+    fn synth_split_bpe_tok_json() -> Value {
         let mut vocab = serde_json::Map::new();
         for i in 0..256u32 {
             vocab.insert(format!("b{i}"), json!(i));
@@ -440,10 +439,15 @@ mod tests {
         for i in 12_000..17_000u32 {
             vocab.insert(format!("Ġword{i}"), json!(i));
         }
-        let tok_json = json!({
+        json!({
             "added_tokens": [{"id": 19_000}],
             "model": { "vocab": vocab }
-        });
+        })
+    }
+
+    #[test]
+    fn split_bpe_pruner_captures_high_id_space_block_and_pinned_tokens() {
+        let tok_json = synth_split_bpe_tok_json();
         let (map, stats) =
             build_split_bpe_pruned_vocab_map(&tok_json, 2_048, 20_000).expect("prune");
         assert_eq!(map.len(), 2_048);

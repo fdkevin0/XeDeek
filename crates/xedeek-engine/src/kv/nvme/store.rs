@@ -1215,6 +1215,13 @@ mod tests {
         fs::rename(dir.join("previous.bin"), index).unwrap();
     }
 
+    fn assert_io_not_found(res: Result<(), KvError>) {
+        let Err(KvError::Io(err)) = res else {
+            panic!("expected KvError::Io(NotFound), got {res:?}");
+        };
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
     #[test]
     fn pending_lookup_never_reads_another_write_for_the_same_prefix() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1229,10 +1236,7 @@ mod tests {
         drop(writer);
         store.flush();
         assert_eq!(read(&store, &second), (20, 20));
-        assert!(matches!(
-            store.load_blob(&first, &mut [0; 2], 2, None),
-            Err(KvError::Io(err)) if err.kind() == ErrorKind::NotFound
-        ));
+        assert_io_not_found(store.load_blob(&first, &mut [0; 2], 2, None));
     }
 
     #[test]
@@ -1255,10 +1259,7 @@ mod tests {
         drop(writer);
         store.flush();
 
-        assert!(matches!(
-            store.load_blob(&pending, &mut [0; 2], 2, None),
-            Err(KvError::Io(err)) if err.kind() == ErrorKind::NotFound
-        ));
+        assert_io_not_found(store.load_blob(&pending, &mut [0; 2], 2, None));
         assert_eq!(read(&store, &lookup(&store)), (20, 20));
     }
 

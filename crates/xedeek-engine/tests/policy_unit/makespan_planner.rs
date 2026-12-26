@@ -274,7 +274,7 @@ proptest! {
         let work: Vec<ExpertWork> = routed
             .iter()
             .enumerate()
-            .map(|(i, &t)| work_item(i as u32, t, if i % 2 == 0 { ExpertStorage::GpuResident } else { ExpertStorage::MappedHost }))
+            .map(|(i, &t)| work_item(i as u32, t, [ExpertStorage::GpuResident, ExpertStorage::MappedHost][i % 2]))
             .collect();
         let (makespan, _) = plan_ok(&profile, &work, BranchReadyUs { cpu: ready_cpu, gpu: ready_gpu, copy: ready_copy });
         prop_assert!(makespan.is_finite() && makespan >= 0.0);

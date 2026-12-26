@@ -973,18 +973,15 @@ mod tests {
 
     #[test]
     fn supports_fused_router_shared_gu_accepts_qwen4_512_and_qwen38_640() {
-        for (ok, has, q, h, si, ne) in [
-            (true, true, WeightQuant::W4A16G128, 2048, 512, 256),
-            (true, true, WeightQuant::W4A16G128, 2560, 640, 512),
-            (true, true, WeightQuant::W4A16G128, 2560, 1024, 512),
-            (false, true, WeightQuant::W4A16G128, 2560, 1040, 512),
-            (false, true, WeightQuant::W4A16G128, 2560, 648, 512),
-            (false, true, WeightQuant::Q8G128, 2560, 640, 512),
-            (false, true, WeightQuant::W4A16G128, 2560, 640, 513),
-            (false, false, WeightQuant::W4A16G128, 2560, 640, 512),
-        ] {
-            assert_eq!(supports_fused_router_shared_gu(has, q, h, si, ne), ok);
-        }
+        let (f, w4) = (supports_fused_router_shared_gu, WeightQuant::W4A16G128);
+        assert!(f(true, w4, 2048, 512, 256));
+        assert!(f(true, w4, 2560, 640, 512));
+        assert!(f(true, w4, 2560, 1024, 512));
+        assert!(!f(true, w4, 2560, 1040, 512));
+        assert!(!f(true, w4, 2560, 648, 512));
+        assert!(!f(true, WeightQuant::Q8G128, 2560, 640, 512));
+        assert!(!f(true, w4, 2560, 640, 513));
+        assert!(!f(false, w4, 2560, 640, 512));
     }
 
     #[test]

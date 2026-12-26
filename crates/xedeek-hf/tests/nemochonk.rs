@@ -68,8 +68,7 @@ fn parse_nemochonk_nano_hybrid_pattern_matches_exact_40_block_schedule() {
     );
 }
 
-#[test]
-fn inspect_synthetic_nemochonk_dir_and_roundtrip_mxfp4_experts() {
+fn write_synth_nemochonk_dir() -> tempfile::TempDir {
     let dir = tempdir().expect("tempdir");
     let params = json!({
         "dim": 256,
@@ -194,7 +193,12 @@ fn inspect_synthetic_nemochonk_dir_and_roundtrip_mxfp4_experts() {
         serde_json::to_vec(&json!({ "weight_map": wmap })).unwrap(),
     )
     .unwrap();
+    dir
+}
 
+#[test]
+fn inspect_synthetic_nemochonk_dir_detects_mxfp4_mtp_and_tekken() {
+    let dir = write_synth_nemochonk_dir();
     let manifest = inspect_hf_dir(dir.path()).expect("inspect nemochonk dir");
     assert_eq!(manifest.family, ModelFamily::NemoChonk);
     assert_eq!(manifest.lm_head_dtype, TensorDType::Q8_0);
@@ -205,7 +209,11 @@ fn inspect_synthetic_nemochonk_dir_and_roundtrip_mxfp4_experts() {
         resolve_tokenizer_path(dir.path(), None),
         Some(dir.path().join("tekken.json"))
     );
+}
 
+#[test]
+fn load_nemochonk_mxfp4_experts_roundtrips_packed_weights() {
+    let dir = write_synth_nemochonk_dir();
     let loader = SafetensorsLoader::open(dir.path()).expect("open consolidated");
     let packed = load_nemochonk_mxfp4_experts_layer(&loader, "layers.2", 2, 128, 64)
         .expect("pack mxfp4 experts");

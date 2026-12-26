@@ -125,14 +125,16 @@ async fn load_ready_pid(client: &DaemonControlClient, model: &str) -> u32 {
 
 #[test]
 fn cli_parses_v2_subcommands_and_rejects_legacy_flat_flags() {
-    assert!(matches!(
-        parse_cli("xedeek daemon install").command,
-        Command::Daemon {
-            action: DaemonAction::Install(DaemonInstallArgs {
-                ref host, port: 8080, enable_linger: false, install_bin: false,
-            })
-        } if host == "127.0.0.1"
-    ));
+    let Command::Daemon {
+        action: DaemonAction::Install(a),
+    } = parse_cli("xedeek daemon install").command
+    else {
+        panic!("expected Daemon::Install");
+    };
+    assert_eq!(
+        (a.host.as_str(), a.port, a.enable_linger, a.install_bin),
+        ("127.0.0.1", 8080, false, false)
+    );
 
     let install =
         parse_cli("xedeek daemon install --host 0.0.0.0 --port 8080 --enable-linger --install-bin");
@@ -345,7 +347,10 @@ async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_re
     let chat = send_chat_completion(&ip, handle.addr.port(), "model-a", "ping", |_| {})
         .await
         .unwrap();
-    assert!(matches!(chat, ChatOutcome::Completed(ref t) if t == "ok"));
+    let ChatOutcome::Completed(t) = chat else {
+        panic!("expected ChatOutcome::Completed");
+    };
+    assert_eq!(t, "ok");
 
     let pid_b = load_ready_pid(&client, "model-b").await;
     assert_ne!(pid_a, pid_b);
@@ -644,7 +649,10 @@ async fn send_chat_completion_streams_reasoning_and_rejects_malformed_sse_json()
     .await
     .unwrap();
     assert_eq!(streamed, "<think>\nplan\n</think>\ndone");
-    assert!(matches!(outcome, ChatOutcome::Completed(ref s) if s == "done"));
+    let ChatOutcome::Completed(s) = outcome else {
+        panic!("expected ChatOutcome::Completed");
+    };
+    assert_eq!(s, "done");
 
     let bad_srv = spawn_raw_sse("data: {corrupt-json\n\n").await;
     let err = send_chat_completion("127.0.0.1", bad_srv.addr().port(), "m", "hi", |_| {})

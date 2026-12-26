@@ -928,7 +928,7 @@ mod tests {
         assert_eq!(table.len(), HOT_KERNEL_COUNT);
 
         let mut seen = HashSet::with_capacity(HOT_KERNEL_COUNT);
-        for (slot_idx, entry) in table.iter().enumerate() {
+        table.iter().enumerate().for_each(|(slot_idx, entry)| {
             let pair = entry.unwrap_or_else(|| {
                 panic!("HotKernel slot {slot_idx} failed to resolve against synthesized mock units")
             });
@@ -937,7 +937,7 @@ mod tests {
                 "HotKernel slot {slot_idx} collided on mock kernel {pair:?} (`{}`)",
                 synth[usize::from(pair.0)][usize::from(pair.1)].name()
             );
-        }
+        });
         assert_eq!(seen.len(), HOT_KERNEL_COUNT);
     }
 }

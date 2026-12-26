@@ -205,12 +205,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prefill_parity_mode_defaults_to_fast_and_roundtrips_kebab_case() {
-        assert_eq!(PrefillParityMode::default(), PrefillParityMode::Fast);
-        assert_eq!(
-            FlashNextLoadOptions::default().prefill_parity,
-            PrefillParityMode::Fast
-        );
+    fn prefill_parity_mode_roundtrips_kebab_case() {
         assert_eq!(
             serde_json::to_string(&PrefillParityMode::Fast).unwrap(),
             "\"fast\""

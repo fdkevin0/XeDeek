@@ -390,32 +390,54 @@ mod tests {
         assert_eq!(s.accepted_k, 1);
     }
 
+    fn repeat_spec_rounds(
+        c: &mut MtpAdaptiveKController,
+        n: u32,
+        (probs, accepted, d_first, d_self, self_steps, v_ms, is_probe): (
+            &[f32],
+            usize,
+            f64,
+            f64,
+            usize,
+            f64,
+            bool,
+        ),
+    ) {
+        for _ in 0..n {
+            c.observe_spec_round(probs, accepted, d_first, d_self, self_steps, v_ms, is_probe);
+        }
+    }
+
+    fn repeat_bypass_rounds(c: &mut MtpAdaptiveKController, n: u32, v_ms: f64, warm_kv: bool) {
+        for _ in 0..n {
+            c.observe_bypass_round(v_ms, warm_kv);
+        }
+    }
+
     #[test]
     fn circuit_breaker_and_cold_kv_probe_isolation() {
         let mut c = MtpAdaptiveKController::new(AdaptiveKMode::Calibrated, 3);
         c.probe_interval = 3;
-        for _ in 0..4 {
-            c.observe_spec_round(&[0.60], 0, 0.90, 0.0, 0, 9.35, false);
-        }
+        repeat_spec_rounds(&mut c, 4, (&[0.60], 0, 0.90, 0.0, 0, 9.35, false));
         assert!(!c.bypass_active);
-        for _ in 0..20 {
-            c.observe_spec_round(&[0.95, 0.80, 0.70], 1, 0.90, 2.30, 2, 12.25, false);
-        }
+        repeat_spec_rounds(
+            &mut c,
+            20,
+            (&[0.95, 0.80, 0.70], 1, 0.90, 2.30, 2, 12.25, false),
+        );
         assert!(!c.bypass_active);
-        for _ in 0..BYPASS_CONSEC_ZERO {
-            c.observe_spec_round(&[0.40], 0, 0.90, 0.0, 0, 9.35, false);
-        }
+        repeat_spec_rounds(
+            &mut c,
+            BYPASS_CONSEC_ZERO,
+            (&[0.40], 0, 0.90, 0.0, 0, 9.35, false),
+        );
         assert!(c.bypass_active);
         let cal_before = c.cal_scale;
-        for _ in 0..3 {
-            c.observe_bypass_round(7.65, true);
-        }
+        repeat_bypass_rounds(&mut c, 3, 7.65, true);
         assert_eq!(c.plan_max_k(3), (1, true));
         c.observe_spec_round(&[0.85], 0, 0.90, 0.0, 0, 9.35, true);
         assert!(c.bypass_active && (c.cal_scale - cal_before).abs() < 1e-12);
-        for _ in 0..3 {
-            c.observe_bypass_round(7.65, true);
-        }
+        repeat_bypass_rounds(&mut c, 3, 7.65, true);
         c.observe_spec_round(&[0.85], 1, 0.90, 0.0, 0, 9.35, true);
         assert!(!c.bypass_active && c.plan_max_k(3) == (3, false));
     }
@@ -437,9 +459,7 @@ mod tests {
         assert!((c.estimated_v_ms(1) - 46.75).abs() < 1e-6 && (c.cal_scale - 1.0).abs() < 1e-9);
 
         let mut off = MtpAdaptiveKController::new(AdaptiveKMode::Off, 2);
-        for _ in 0..15 {
-            off.observe_spec_round(&[0.10, 0.10], 0, 0.90, 1.15, 1, 10.8, false);
-        }
+        repeat_spec_rounds(&mut off, 15, (&[0.10, 0.10], 0, 0.90, 1.15, 1, 10.8, false));
         assert!(!off.bypass_active && off.plan_max_k(3) == (2, false));
     }
 }

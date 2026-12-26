@@ -345,63 +345,109 @@ async fn load_failure_and_unexpected_runner_crash_transition_to_failed_and_recov
     actor.await.unwrap();
 }
 
+struct SixStateDaemon {
+    daemon: Arc<DaemonState>,
+    actor: tokio::task::JoinHandle<()>,
+    addr: SocketAddr,
+    srv_task: tokio::task::JoinHandle<std::io::Result<()>>,
+    _dir: tempfile::TempDir,
+    sock: PathBuf,
+    uds_task: tokio::task::JoinHandle<std::io::Result<()>>,
+    load_entered: Arc<Notify>,
+    load_release: Arc<Notify>,
+    req_started: Arc<Notify>,
+    req_release: Arc<Notify>,
+    unload_entered: Arc<Notify>,
+    unload_release: Arc<Notify>,
+}
+
+impl SixStateDaemon {
+    async fn setup() -> Self {
+        let tok = qwen_tokenizer();
+        let load_entered = Arc::new(Notify::new());
+        let load_release = Arc::new(Notify::new());
+        let req_started = Arc::new(Notify::new());
+        let req_release = Arc::new(Notify::new());
+        let unload_release = Arc::new(Notify::new());
+        let (exit_tx_a, exit_rx_a) = oneshot::channel();
+        let ctrl_a = StubControl::with(Some(Arc::clone(&unload_release)), Some(exit_tx_a));
+        let unload_entered = Arc::clone(&ctrl_a.shutdown_entered);
+
+        let engine_a = StubEngine::text(Arc::clone(&tok), "model-a", "blocked-reply")
+            .split_gate(
+                Vec::new(),
+                Arc::clone(&req_started),
+                Some(Arc::clone(&req_release)),
+                None,
+            )
+            .build();
+        let backend = ScriptedBackend::queued(
+            tok,
+            vec![
+                SpawnPlan::Succeed {
+                    pid: Some(44001),
+                    engine: engine_a,
+                    control: ctrl_a,
+                    exit_rx: exit_rx_a,
+                    gate: Some((Arc::clone(&load_entered), Arc::clone(&load_release))),
+                },
+                SpawnPlan::Fail("corrupt weights at /var/private/secret/model.safetensors".into()),
+            ],
+        );
+        let (daemon, actor) = start_daemon(DaemonConfig::default(), make_registry(), backend);
+        let (addr, srv_task) = spawn_tcp(&daemon).await;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("daemon.sock");
+        let uds_task = spawn_uds(&sock, &daemon);
+        Self {
+            daemon,
+            actor,
+            addr,
+            srv_task,
+            _dir: dir,
+            sock,
+            uds_task,
+            load_entered,
+            load_release,
+            req_started,
+            req_release,
+            unload_entered,
+            unload_release,
+        }
+    }
+
+    async fn shutdown(self) {
+        self.daemon.trigger_shutdown();
+        self.actor.await.unwrap();
+        self.srv_task.await.unwrap().unwrap();
+        self.uds_task.await.unwrap().unwrap();
+    }
+}
+
 #[tokio::test]
-async fn http_data_plane_status_matrix_across_all_six_states() {
-    let tok = qwen_tokenizer();
-    let load_entered = Arc::new(Notify::new());
-    let load_release = Arc::new(Notify::new());
-    let req_started = Arc::new(Notify::new());
-    let req_release = Arc::new(Notify::new());
-    let unload_release = Arc::new(Notify::new());
-    let (exit_tx_a, exit_rx_a) = oneshot::channel();
-    let ctrl_a = StubControl::with(Some(Arc::clone(&unload_release)), Some(exit_tx_a));
-    let unload_entered = Arc::clone(&ctrl_a.shutdown_entered);
-
-    let engine_a = StubEngine::text(Arc::clone(&tok), "model-a", "blocked-reply")
-        .split_gate(
-            Vec::new(),
-            Arc::clone(&req_started),
-            Some(Arc::clone(&req_release)),
-            None,
-        )
-        .build();
-    let backend = ScriptedBackend::queued(
-        tok,
-        vec![
-            SpawnPlan::Succeed {
-                pid: Some(44001),
-                engine: engine_a,
-                control: ctrl_a,
-                exit_rx: exit_rx_a,
-                gate: Some((Arc::clone(&load_entered), Arc::clone(&load_release))),
-            },
-            SpawnPlan::Fail("corrupt weights at /var/private/secret/model.safetensors".into()),
-        ],
-    );
-    let (daemon, actor) = start_daemon(DaemonConfig::default(), make_registry(), backend);
-    let (addr, srv_task) = spawn_tcp(&daemon).await;
-
-    let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("daemon.sock");
-    let uds_task = spawn_uds(&sock, &daemon);
+async fn http_data_plane_status_matrix_unloaded_loading_and_ready() {
+    let f = SixStateDaemon::setup().await;
 
     // State 1: Unloaded
     assert_eq!(
-        http_tcp(addr, "GET", "/health", None).await.ok_json()["state"],
+        http_tcp(f.addr, "GET", "/health", None).await.ok_json()["state"],
         "unloaded"
     );
-    assert_eq!(http_tcp(addr, "GET", "/ready", None).await.status, 503);
+    assert_eq!(http_tcp(f.addr, "GET", "/ready", None).await.status, 503);
     assert_eq!(
-        http_tcp(addr, "GET", "/v1/models", None).await.ok_json()["data"],
+        http_tcp(f.addr, "GET", "/v1/models", None).await.ok_json()["data"],
         json!([])
     );
-    let r = http_tcp(addr, "POST", "/v1/chat/completions", Some("{}")).await;
+    let r = http_tcp(f.addr, "POST", "/v1/chat/completions", Some("{}")).await;
     assert_eq!(r.status, 503);
     assert_eq!(r.header("retry-after"), None);
     assert_eq!(r.json()["error"]["code"], "no_model_loaded");
-    assert_eq!(http_tcp(addr, "GET", "/", None).await.status, 200);
-    assert_eq!(http_tcp(addr, "GET", "/dashboard", None).await.status, 200);
-    let prom = http_tcp(addr, "GET", "/metrics", None).await;
+    assert_eq!(http_tcp(f.addr, "GET", "/", None).await.status, 200);
+    assert_eq!(
+        http_tcp(f.addr, "GET", "/dashboard", None).await.status,
+        200
+    );
+    let prom = http_tcp(f.addr, "GET", "/metrics", None).await;
     assert!(
         prom.status == 200
             && prom
@@ -409,78 +455,99 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
                 .contains(r#"xedeek_daemon_state{state="unloaded"} 1"#)
     );
     assert_eq!(
-        http_tcp(addr, "GET", "/api/metrics", None).await.status,
+        http_tcp(f.addr, "GET", "/api/metrics", None).await.status,
         200
     );
 
     // State 2: Loading
-    let lc = Arc::clone(daemon.lifecycle());
+    let lc = Arc::clone(f.daemon.lifecycle());
     let load_task = tokio::spawn(async move {
         let (tx, _rx) = mpsc::channel(16);
         lc.load(load_req("model-a"), tx).await
     });
-    load_entered.notified().await;
-    wait_for_state(&daemon, DaemonStateKind::Loading).await;
-    assert_transitioning_http(addr, "loading").await;
+    f.load_entered.notified().await;
+    wait_for_state(&f.daemon, DaemonStateKind::Loading).await;
+    assert_transitioning_http(f.addr, "loading").await;
     assert_eq!(
-        uds_status(&sock).await.lifecycle.state,
+        uds_status(&f.sock).await.lifecycle.state,
         DaemonStateKind::Loading
     );
 
     // State 3: Ready
-    load_release.notify_one();
+    f.load_release.notify_one();
     load_task.await.unwrap().unwrap();
     assert_json_subset(
-        &http_tcp(addr, "GET", "/ready", None).await.ok_json(),
+        &http_tcp(f.addr, "GET", "/ready", None).await.ok_json(),
         &json!({"status": "ready", "model": "model-a", "max_batch_size": 1, "available_slots": 1}),
     );
     assert_eq!(
-        http_tcp(addr, "GET", "/v1/models", None).await.ok_json()["data"][0]["id"],
+        http_tcp(f.addr, "GET", "/v1/models", None).await.ok_json()["data"][0]["id"],
         "model-a"
     );
 
+    f.unload_release.notify_one();
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_data_plane_status_matrix_draining_unloading_and_failed() {
+    let f = SixStateDaemon::setup().await;
+    let lc = Arc::clone(f.daemon.lifecycle());
+    let load_task = tokio::spawn(async move {
+        let (tx, _rx) = mpsc::channel(16);
+        lc.load(load_req("model-a"), tx).await
+    });
+    f.load_entered.notified().await;
+    f.load_release.notify_one();
+    load_task.await.unwrap().unwrap();
+
     // State 4: Draining
+    let addr = f.addr;
     let body = r#"{"messages":[{"role":"user","content":"hello"}]}"#;
     let inflight =
         tokio::spawn(
             async move { http_tcp(addr, "POST", "/v1/chat/completions", Some(body)).await },
         );
-    req_started.notified().await;
-    let lc2 = Arc::clone(daemon.lifecycle());
+    f.req_started.notified().await;
+    let lc2 = Arc::clone(f.daemon.lifecycle());
     let unload_task = tokio::spawn(async move { lc2.unload(false).await });
-    wait_for_state(&daemon, DaemonStateKind::Draining).await;
-    assert_transitioning_http(addr, "draining").await;
+    wait_for_state(&f.daemon, DaemonStateKind::Draining).await;
+    assert_transitioning_http(f.addr, "draining").await;
     assert_eq!(
-        uds_status(&sock).await.lifecycle.state,
+        uds_status(&f.sock).await.lifecycle.state,
         DaemonStateKind::Draining
     );
 
     // State 5: Unloading
-    req_release.notify_one();
+    f.req_release.notify_one();
     assert_eq!(inflight.await.unwrap().status, 200);
-    unload_entered.notified().await;
-    wait_for_state(&daemon, DaemonStateKind::Unloading).await;
-    assert_transitioning_http(addr, "unloading").await;
+    f.unload_entered.notified().await;
+    wait_for_state(&f.daemon, DaemonStateKind::Unloading).await;
+    assert_transitioning_http(f.addr, "unloading").await;
     assert_eq!(
-        uds_status(&sock).await.lifecycle.state,
+        uds_status(&f.sock).await.lifecycle.state,
         DaemonStateKind::Unloading
     );
-    unload_release.notify_one();
+    f.unload_release.notify_one();
     unload_task.await.unwrap().unwrap();
 
     // State 6: Failed
     let (tx_fail, _rx_fail) = mpsc::channel(16);
-    let _ = daemon.lifecycle().load(load_req("model-b"), tx_fail).await;
-    assert_eq!(daemon.lifecycle_snapshot().state, DaemonStateKind::Failed);
+    let _ = f
+        .daemon
+        .lifecycle()
+        .load(load_req("model-b"), tx_fail)
+        .await;
+    assert_eq!(f.daemon.lifecycle_snapshot().state, DaemonStateKind::Failed);
     assert_eq!(
-        http_tcp(addr, "GET", "/health", None).await.ok_json()["state"],
+        http_tcp(f.addr, "GET", "/health", None).await.ok_json()["state"],
         "failed"
     );
-    let r = http_tcp(addr, "GET", "/ready", None).await;
+    let r = http_tcp(f.addr, "GET", "/ready", None).await;
     assert_eq!(r.status, 503);
     assert_eq!(r.json()["reason"], REDACTED_DAEMON_ERROR);
     assert!(!r.body.contains("/var/private/secret"));
-    let r = http_tcp(addr, "POST", "/v1/chat/completions", Some("{}")).await;
+    let r = http_tcp(f.addr, "POST", "/v1/chat/completions", Some("{}")).await;
     assert_eq!(r.status, 503);
     assert_eq!(r.header("retry-after"), None);
     assert_json_subset(
@@ -488,26 +555,24 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
         &json!({"error": {"code": "model_load_failed", "message": REDACTED_DAEMON_ERROR}}),
     );
     assert!(!r.body.contains("/var/private/secret"));
-    let r = http_tcp(addr, "POST", "/v1/completions", Some("{}")).await;
+    let r = http_tcp(f.addr, "POST", "/v1/completions", Some("{}")).await;
     assert!(r.status == 503 && !r.body.contains("/var/private/secret"));
-    let r = http_tcp(addr, "GET", "/api/metrics", None).await;
+    let r = http_tcp(f.addr, "GET", "/api/metrics", None).await;
     assert!(r.status == 200 && !r.body.contains("/var/private/secret"));
     assert_eq!(r.json()["daemon"]["last_error"], REDACTED_DAEMON_ERROR);
-    assert!(daemon
+    assert!(f
+        .daemon
         .lifecycle_snapshot()
         .last_error
         .as_deref()
         .unwrap_or("")
         .contains("/var/private/secret"));
-    assert!(http_tcp(addr, "GET", "/metrics", None)
+    assert!(http_tcp(f.addr, "GET", "/metrics", None)
         .await
         .body
         .contains(r#"xedeek_daemon_state{state="failed"} 1"#));
 
-    daemon.trigger_shutdown();
-    actor.await.unwrap();
-    srv_task.await.unwrap().unwrap();
-    uds_task.await.unwrap().unwrap();
+    f.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -647,20 +712,10 @@ async fn control_plane_uds_routes_status_models_load_unload_and_reload() {
 async fn spec_enabled_toggle_propagates_to_runner_and_status() {
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("daemon-spec.sock");
-    let backend = ScriptedBackend::dynamic(qwen_tokenizer(), SessionConfig::default(), |req| {
+    let backend = dynamic_text_backend(|req| {
         let has_draft =
             xedeek_hf::has_available_draft(&req.spec.model, req.spec.draft_model.as_deref());
-        let dflash = req.spec.spec_enabled.unwrap_or(has_draft);
-        let (tx, rx) = oneshot::channel();
-        let eng = StubEngine::empty(&req.model_id)
-            .with(|e| e.info.dflash2_enabled = dflash)
-            .build();
-        SpawnPlan::ok(
-            7000 + req.generation as u32,
-            eng,
-            StubControl::with(None, Some(tx)),
-            rx,
-        )
+        req.spec.spec_enabled.unwrap_or(has_draft)
     });
 
     let mut reg = ModelRegistry::new();
@@ -760,28 +815,41 @@ async fn spec_enabled_toggle_propagates_to_runner_and_status() {
     uds_task.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn lifecycle_resolves_relative_model_paths_against_xdg_and_daemon_models_dir() {
-    let tmp = tempfile::tempdir().unwrap();
-    let xdg = XdgPaths {
-        config_dir: tmp.path().join("config"),
-        data_dir: tmp.path().join("data"),
-        state_dir: tmp.path().join("state"),
-        cache_dir: tmp.path().join("cache"),
-        runtime_dir: tmp.path().join("run"),
-    };
+fn xdg_in(root: &Path) -> XdgPaths {
+    XdgPaths {
+        config_dir: root.join("config"),
+        data_dir: root.join("data"),
+        state_dir: root.join("state"),
+        cache_dir: root.join("cache"),
+        runtime_dir: root.join("run"),
+    }
+}
+
+fn dynamic_text_backend(
+    dflash_fn: impl Fn(&xedeek_server::RunnerSpawnRequest) -> bool + Send + Sync + 'static,
+) -> Arc<ScriptedBackend> {
     let tok = qwen_tokenizer();
     let tok_cb = Arc::clone(&tok);
-    let backend = ScriptedBackend::dynamic(tok, SessionConfig::default(), move |req| {
+    ScriptedBackend::dynamic(tok, SessionConfig::default(), move |req| {
         let (tx, rx) = oneshot::channel();
+        let dflash = dflash_fn(req);
         SpawnPlan::Succeed {
             pid: None,
-            engine: StubEngine::text(Arc::clone(&tok_cb), &req.model_id, "ok").build(),
+            engine: StubEngine::text(Arc::clone(&tok_cb), &req.model_id, "ok")
+                .with(|e| e.info.dflash2_enabled = dflash)
+                .build(),
             control: StubControl::with(None, Some(tx)),
             exit_rx: rx,
             gate: None,
         }
-    });
+    })
+}
+
+#[tokio::test]
+async fn lifecycle_resolves_relative_model_paths_against_xdg_and_daemon_models_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let xdg = xdg_in(tmp.path());
+    let backend = dynamic_text_backend(|_| false);
 
     let mut reg = ModelRegistry::new();
     let mut rel_spec = ModelSpec::new("qwen4");
@@ -831,38 +899,20 @@ async fn lifecycle_resolves_relative_model_paths_against_xdg_and_daemon_models_d
 #[tokio::test]
 async fn lifecycle_handles_gguf_model_spec_without_vision_or_draft_errors() {
     let tmp = tempfile::tempdir().unwrap();
-    let xdg = XdgPaths {
-        config_dir: tmp.path().join("config"),
-        data_dir: tmp.path().join("data"),
-        state_dir: tmp.path().join("state"),
-        cache_dir: tmp.path().join("cache"),
-        runtime_dir: tmp.path().join("run"),
-    };
+    let xdg = xdg_in(tmp.path());
     let gguf_rel = PathBuf::from("qwen3-gguf-q4-k-m/Qwen3-0.6B-Q4_K_M.gguf");
     let gguf_abs = xdg.models_dir().join(&gguf_rel);
     std::fs::create_dir_all(gguf_abs.parent().unwrap()).unwrap();
     std::fs::write(&gguf_abs, b"GGUF\x03\x00\x00\x00").unwrap();
 
-    let tok = qwen_tokenizer();
-    let tok_cb = Arc::clone(&tok);
-    let backend = ScriptedBackend::dynamic(tok, SessionConfig::default(), move |req| {
-        let (tx, rx) = oneshot::channel();
-        SpawnPlan::Succeed {
-            pid: None,
-            engine: StubEngine::text(Arc::clone(&tok_cb), &req.model_id, "ok").build(),
-            control: StubControl::with(None, Some(tx)),
-            exit_rx: rx,
-            gate: None,
-        }
-    });
-
+    let backend = dynamic_text_backend(|_| false);
     let mut reg = ModelRegistry::new();
     reg.insert("qwen3-gguf-q4-k-m", ModelSpec::new(&gguf_rel))
         .unwrap();
     let loader = static_config_loader(DaemonConfig::default(), reg.clone());
     let dyn_be: Arc<dyn RunnerBackend> = Arc::clone(&backend) as _;
     let (daemon, actor) =
-        DaemonState::start_with_xdg(DaemonConfig::default(), reg, xdg.clone(), dyn_be, loader);
+        DaemonState::start_with_xdg(DaemonConfig::default(), reg, xdg, dyn_be, loader);
 
     let (ptx, _prx) = tokio::sync::mpsc::channel(8);
     let spec_err = daemon
@@ -894,22 +944,8 @@ async fn lifecycle_handles_gguf_model_spec_without_vision_or_draft_errors() {
 async fn auto_spec_gated_off_by_roofline_does_not_spuriously_reload() {
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("daemon-roofline.sock");
-    let tok = qwen_tokenizer();
-    let tok_cb = Arc::clone(&tok);
     // Simulate roofline gating auto-mode (`spec_enabled == None`) off while honoring explicit `Some(true)`.
-    let backend = ScriptedBackend::dynamic(tok, SessionConfig::default(), move |req| {
-        let (tx, rx) = oneshot::channel();
-        let dflash = req.spec.spec_enabled == Some(true);
-        SpawnPlan::Succeed {
-            pid: None,
-            engine: StubEngine::text(Arc::clone(&tok_cb), &req.model_id, "ok")
-                .with(|e| e.info.dflash2_enabled = dflash)
-                .build(),
-            control: StubControl::with(None, Some(tx)),
-            exit_rx: rx,
-            gate: None,
-        }
-    });
+    let backend = dynamic_text_backend(|req| req.spec.spec_enabled == Some(true));
 
     let mut reg = ModelRegistry::new();
     let mut with_draft = ModelSpec::new("/models/qwen3-8b");

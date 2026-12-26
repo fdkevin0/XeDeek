@@ -131,12 +131,7 @@ fn dev_buf_mut_reborrow_as_ref_and_disjoint_split_at_mut() {
                 (0x2000_0030, 0x2000_0040),
             ]
         );
-        // Pairwise disjoint check.
-        for i in 0..quarters.len() {
-            for j in (i + 1)..quarters.len() {
-                assert!(quarters[i].1 <= quarters[j].0);
-            }
-        }
+        assert!(quarters.windows(2).all(|w| w[0].1 <= w[1].0));
     }
 
     // Consuming variants preserve full lifetime and check bounds.
@@ -382,10 +377,9 @@ fn disjoint_scope_allows_non_overlapping_and_shared_reads_and_rejects_mutable_ov
     let s0 = arena.reserve_typed::<u16>(128).unwrap(); // [0..256)
     let s1 = arena.reserve_typed::<u16>(128).unwrap(); // [256..512)
     let s2 = arena.reserve_typed::<f32>(64).unwrap(); // [512..768)
-    let mut extra = Vec::new();
-    for _ in 0..18 {
-        extra.push(arena.reserve_typed::<u16>(128).unwrap());
-    }
+    let extra: Vec<_> = (0..18)
+        .map(|_| arena.reserve_typed::<u16>(128).unwrap())
+        .collect();
     arena.materialize_synthetic(0x9000_0000).unwrap();
 
     // Disjoint read + read + write succeeds; overlapping read + read also succeeds.
@@ -424,9 +418,10 @@ fn disjoint_scope_allows_non_overlapping_and_shared_reads_and_rejects_mutable_ov
     // Overflow past the 16-entry inline span table still tracks overlaps accurately.
     {
         let mut scope = arena.disjoint_scope();
-        for &sl in &extra {
-            let _ = scope.mut_slice(sl).unwrap();
-        }
+        let _muts: Vec<_> = extra
+            .iter()
+            .map(|&sl| scope.mut_slice(sl).unwrap())
+            .collect();
         assert!(matches!(
             scope.ref_slice(extra[0]),
             Err(L0Error::InvalidArgument(_))

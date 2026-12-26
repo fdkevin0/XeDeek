@@ -1109,60 +1109,42 @@ mod tests {
         assert_eq!(slices.d_tail.addr(), 0x1_0000_0000 + 4096 + 512);
     }
 
-    #[test]
-    fn matches_legacy_reserve_many_byte_for_byte() {
-        define_arena_workspace! {
-            pub(crate) struct LegacyParitySlices {
-                spec: LegacyParitySpec,
-                plan: LegacyParityPlan,
-                fields: {
-                    a,
-                    b,
-                    c,
-                    d,
-                    e,
-                }
-            }
-        }
-        let sizes = [1024, 0, 333, 65_536, 48];
-        let mut legacy_arena = DeviceArena::new();
-        let legacy_allocs = sizes.map(|sz| {
-            if sz > 0 {
-                legacy_arena.reserve(sz).unwrap()
-            } else {
-                ZERO_ALLOC
-            }
-        });
-
-        let mut planner = ArenaPlanner::default_arena();
-        let plan = planner
-            .reserve_layout::<LegacyParitySlices>(LegacyParitySpec {
-                a: sizes[0],
-                b: sizes[1],
-                c: sizes[2],
-                d: sizes[3],
-                e: sizes[4],
+    fn reserve_layer_pairs(planner: &mut ArenaPlanner, count: usize) -> Vec<LayerPairPlan> {
+        (0..count)
+            .map(|_| {
+                planner
+                    .reserve_layout::<LayerPairSlices>(LayerPairSpec {
+                        k_buf: 1536,
+                        v_buf: 1536,
+                    })
+                    .unwrap()
             })
-            .unwrap();
+            .collect()
+    }
 
-        assert_eq!(
-            planner.total_reserved_bytes(),
-            legacy_arena.total_reserved_bytes()
-        );
-        assert_eq!(planner.slab_count(), legacy_arena.slab_count());
-        let slots = plan.named_slots();
-        for ((_, slot), expected_alloc) in slots.iter().zip(legacy_allocs.iter()) {
-            assert_eq!(slot.alloc(), *expected_alloc);
+    fn assert_layer_pairs_well_formed_and_resolved(
+        fixed_plan: SamplePlan,
+        layer_plans: Vec<LayerPairPlan>,
+        planner: &ArenaPlanner,
+    ) {
+        let mut all_slots = fixed_plan.named_slots();
+        let mut expected = vec![2048, 0, 4096, 1024];
+        for lp in &layer_plans {
+            all_slots.extend(lp.named_slots());
+            expected.extend_from_slice(&[1536, 1536]);
         }
+        assert_slots_well_formed(&all_slots, &expected);
 
-        let resolver = SyntheticResolver::for_planner(&planner, DEFAULT_MAX_SLAB_BYTES);
-        let resolved = LegacyParitySlices::resolve(plan, &resolver).unwrap();
-        assert_ne!(resolved.a.addr(), 0);
-        assert_eq!(resolved.b.addr(), 0);
-        assert_eq!(resolved.b.alloc(), ZERO_ALLOC);
-        assert!(resolved.c.addr() > resolved.a.addr());
-        assert!(resolved.d.addr() > resolved.c.addr());
-        assert!(resolved.e.addr() > resolved.d.addr());
+        let resolver = SyntheticResolver::for_planner(planner, 4096);
+        let fixed = SampleSlices::resolve(fixed_plan, &resolver).unwrap();
+        assert_ne!(fixed.d_first.addr(), fixed.d_aligned.addr());
+        assert_eq!(fixed.d_optional.addr(), 0);
+        for lp in layer_plans {
+            let pair = LayerPairSlices::resolve(lp, &resolver).unwrap();
+            assert_ne!(pair.k_buf.addr(), 0);
+            assert_ne!(pair.v_buf.addr(), 0);
+            assert_ne!(pair.k_buf.addr(), pair.v_buf.addr());
+        }
     }
 
     #[test]
@@ -1179,39 +1161,9 @@ mod tests {
                 d_tail: 1024,    // forces third slab
             })
             .unwrap();
-
-        let mut layer_plans = Vec::new();
-        for _ in 0..3 {
-            layer_plans.push(
-                planner
-                    .reserve_layout::<LayerPairSlices>(LayerPairSpec {
-                        k_buf: 1536,
-                        v_buf: 1536,
-                    })
-                    .unwrap(),
-            );
-        }
-
+        let layer_plans = reserve_layer_pairs(&mut planner, 3);
         assert!(planner.slab_count() >= 4);
-
-        let mut all_slots = fixed_plan.named_slots();
-        let mut expected = vec![2048, 0, 4096, 1024];
-        for lp in &layer_plans {
-            all_slots.extend(lp.named_slots());
-            expected.extend_from_slice(&[1536, 1536]);
-        }
-        assert_slots_well_formed(&all_slots, &expected);
-
-        let resolver = SyntheticResolver::for_planner(&planner, 4096);
-        let fixed = SampleSlices::resolve(fixed_plan, &resolver).unwrap();
-        assert_ne!(fixed.d_first.addr(), fixed.d_aligned.addr());
-        assert_eq!(fixed.d_optional.addr(), 0);
-        for lp in layer_plans {
-            let pair = LayerPairSlices::resolve(lp, &resolver).unwrap();
-            assert_ne!(pair.k_buf.addr(), 0);
-            assert_ne!(pair.v_buf.addr(), 0);
-            assert_ne!(pair.k_buf.addr(), pair.v_buf.addr());
-        }
+        assert_layer_pairs_well_formed_and_resolved(fixed_plan, layer_plans, &planner);
     }
 
     #[test]

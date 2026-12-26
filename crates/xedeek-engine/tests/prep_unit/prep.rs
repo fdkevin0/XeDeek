@@ -298,9 +298,9 @@ fn ple_ngram_hash_and_in_ram_w4_cache_work() {
     assert_eq!(r0, r1);
 
     let mut row = vec![0u8; PleCompressedFormat::W4a16.row_bytes(160)];
-    for (i, b) in row[..80].iter_mut().enumerate() {
+    row[..80].iter_mut().enumerate().for_each(|(i, b)| {
         *b = ((i * 5 + 3) % 16) as u8 | ((((i * 7 + 1) % 16) as u8) << 4);
-    }
+    });
     row[80..82].copy_from_slice(&f32_to_f16_bits(0.125).to_le_bytes());
     let mut exp_f32 = vec![0.0f32; 160];
     dequantize_ple_w4a16_row(&row, &mut exp_f32, 160, 160).unwrap();

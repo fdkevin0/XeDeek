@@ -1511,12 +1511,12 @@ mod tests {
         let mut backend = MetricsTestBackend::new(StepTestMode::B8InProcess, 64, 8);
         let mut pool = SlotPool::new(8).with_prefill_chunk_m(8);
         let (mut pending, mut rxs, mut replies) = (VecDeque::new(), Vec::new(), Vec::new());
-        for i in 1..=8 {
+        (1..=8).for_each(|i| {
             let (req, rx, _c, rep) = make_pending_req(vec![i, i + 1], 10);
             pending.push_back(req);
             rxs.push(rx);
             replies.push(rep);
-        }
+        });
         pool.admit_from_pending(&mut backend, &mut pending);
         assert_eq!(
             (
@@ -1584,18 +1584,14 @@ mod tests {
             generated: vec![1, 2],
             ..Default::default()
         };
-        for ev in [
-            StepEvent::GpuPass(&b, 16),
-            StepEvent::RouteWait(Duration::from_millis(1)),
-            StepEvent::CpuCold(Duration::from_millis(2)),
-            StepEvent::LmHead(Duration::from_millis(1)),
-            StepEvent::Moe(true, true, [1, 2, 4], b.expert_bytes),
-            StepEvent::CpuDominance(true),
-            StepEvent::CpuDominance(false),
-            StepEvent::AcceptLen(3),
-        ] {
-            st.record(ev);
-        }
+        st.record(StepEvent::GpuPass(&b, 16));
+        st.record(StepEvent::RouteWait(Duration::from_millis(1)));
+        st.record(StepEvent::CpuCold(Duration::from_millis(2)));
+        st.record(StepEvent::LmHead(Duration::from_millis(1)));
+        st.record(StepEvent::Moe(true, true, [1, 2, 4], b.expert_bytes));
+        st.record(StepEvent::CpuDominance(true));
+        st.record(StepEvent::CpuDominance(false));
+        st.record(StepEvent::AcceptLen(3));
         let c1 = L0Counters {
             h2d_bytes: 1024,
             d2h_bytes: 512,

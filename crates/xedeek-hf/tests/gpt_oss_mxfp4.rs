@@ -18,8 +18,7 @@ fn bf16_det(rows: usize, cols: usize, scale: f32) -> Vec<u8> {
     f32_to_bf16_bytes(&det_mat(rows, cols, scale))
 }
 
-#[test]
-fn inspect_gpt_oss_manifest_and_mxfp4_loader_roundtrip() {
+fn write_synth_gpt_oss_dir() -> TempDir {
     let dir = TempDir::new().expect("tempdir");
     let cfg_json = r#"{
         "model_type": "gpt_oss", "num_hidden_layers": 2, "hidden_size": 192,
@@ -127,7 +126,12 @@ fn inspect_gpt_oss_manifest_and_mxfp4_loader_roundtrip() {
             ),
         ],
     );
+    dir
+}
 
+#[test]
+fn inspect_gpt_oss_manifest_detects_mxfp4_swa_and_yarn() {
+    let dir = write_synth_gpt_oss_dir();
     let m = inspect_hf_dir(dir.path()).expect("inspect gpt_oss");
     assert_eq!(
         (
@@ -155,7 +159,11 @@ fn inspect_gpt_oss_manifest_and_mxfp4_loader_roundtrip() {
         ),
         (7.0, 32.0)
     );
+}
 
+#[test]
+fn load_gpt_oss_mxfp4_experts_fused_qkv_and_padded_lm_head() {
+    let dir = write_synth_gpt_oss_dir();
     let loader = SafetensorsLoader::open(dir.path()).expect("open loader");
     let exp =
         load_mxfp4_experts_layer(&loader, "model.layers.", 0, 2, 128, 192).expect("load mxfp4");

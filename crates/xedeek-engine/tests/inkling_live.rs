@@ -18,6 +18,7 @@ const PROMPT_IDS: [i32; 45] = [
 ];
 
 #[test]
+#[ignore = "requires live Intel Arc A770 GPU / local model weights"]
 fn inkling_2_mini_m1_parity_and_throughput_live() {
     let Some(model_path) = require_hf_model("inkling-2-mini") else {
         return;

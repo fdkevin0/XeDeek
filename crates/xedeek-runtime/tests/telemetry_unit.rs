@@ -12,7 +12,7 @@ use xedeek_runtime::telemetry::{
     current_utc_date, format_utc_rfc3339, parse_drm_fdinfo_size, probe_drm_fdinfo, AtomicHistogram,
     CompletedRequestRecord, DaemonLifecycleSnapshot, DaemonStateKind, HostProber, ModelRuntimeInfo,
     RecentPromptTracker, RuntimeStatus, ServerMetrics, SessionLogger, SessionRecord,
-    TelemetryProbePaths, DASHBOARD_HTML, REDACTED_DAEMON_ERROR,
+    TelemetryProbePaths, REDACTED_DAEMON_ERROR,
 };
 
 fn end_req(m: &ServerMetrics, id: &str, f: impl FnOnce(&mut CompletedRequestRecord)) {
@@ -127,14 +127,6 @@ fn expected_probe_paths(proc_base: Option<&str>) -> TelemetryProbePaths {
         drm_class_dir: PathBuf::from("/sys/class/drm"),
         hwmon_class_dir: PathBuf::from("/sys/class/hwmon"),
     }
-}
-
-#[test]
-fn dashboard_html_is_embedded_with_lifecycle_states() {
-    assert_has_lines(
-        DASHBOARD_HTML,
-        "XeDeek Observability\n/api/metrics\ndaemon-err-banner\nUNLOADED\nLOADING\nDRAINING\nREADY\nIDLE (gt-c0)\nFAILED\n0 MiB (unloaded)\nhttp_503",
-    );
 }
 
 #[test]

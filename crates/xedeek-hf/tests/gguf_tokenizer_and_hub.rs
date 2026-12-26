@@ -92,27 +92,9 @@ fn build_gpt2_gguf(pre: Option<&str>, extra_arch: &str) -> GgufBuilder {
     b
 }
 
-#[test]
-fn gpt2_bpe_presets_unknown_pre_rejection_control_eog_and_jinja_bos_injection() {
-    let dir = tempfile::tempdir().unwrap();
-
-    // Every Milestone-1 `tokenizer.ggml.pre` preset compiles and round-trips `"hello world"`!
-    for preset in [
-        "qwen2",
-        "qwen35",
-        "llama3",
-        "llama-bpe",
-        "gpt-4o",
-        "o200k",
-        "deepseek-v3",
-        "deepseek-llm",
-        "deepseek-r1-qwen",
-        "chatglm-bpe",
-        "tekken",
-        "smollm",
-        "gpt-2",
-    ] {
-        let p = dir.path().join(format!("tok_{preset}.gguf"));
+fn assert_gpt2_presets_roundtrip(dir: &Path, presets: &[&str]) {
+    for &preset in presets {
+        let p = dir.join(format!("tok_{preset}.gguf"));
         build_gpt2_gguf(Some(preset), "llama").write_to(&p);
         let gguf = GgufLoader::open(&p).unwrap();
         let tok = ModelTokenizer::from_gguf(&gguf, None).unwrap();
@@ -125,13 +107,11 @@ fn gpt2_bpe_presets_unknown_pre_rejection_control_eog_and_jinja_bos_injection() 
         );
         assert_eq!(tok.bpe().decode(&ids, true).unwrap(), "hello world");
 
-        // Primary EOS (`<|end_of_text|>`) AND scanned `CONTROL` EOG (`<|eot_id|>`) are both present!
         let eos_primary = tok.bpe().token_to_id("<|end_of_text|>").unwrap();
         let eot_stop = tok.bpe().token_to_id("<|eot_id|>").unwrap();
         assert_eq!(tok.generation().primary(), eos_primary);
         assert!(tok.generation().eos_token_ids.contains(&eot_stop));
 
-        // `minijinja` receives `{{ bos_token }}` in template context!
         let mut body = json!({ "messages": [{ "role": "user", "content": "hello world" }] });
         let req = tok.prepare_chat(&mut body, &mut Vec::new(), false).unwrap();
         let prompt = tok.encode_chat(&req, false, None).unwrap();
@@ -139,7 +119,6 @@ fn gpt2_bpe_presets_unknown_pre_rejection_control_eog_and_jinja_bos_injection() 
         assert_eq!(prompt.token_ids.first().copied(), Some(bos_id));
         assert_eq!(prompt.token_ids.last().copied(), Some(eot_stop));
 
-        // `vocab_pieces()` decodes `Ġworld` to `b" world"`, keeps USER_DEFINED `<think>`, and clears CONTROL & UNUSED!
         let pieces = tok.bpe().vocab_pieces();
         let world_id = tok
             .bpe()
@@ -152,6 +131,29 @@ fn gpt2_bpe_presets_unknown_pre_rejection_control_eog_and_jinja_bos_injection() 
         assert_eq!(pieces[eot_stop as usize], Vec::<u8>::new());
         assert_eq!(pieces.last().unwrap().as_slice(), &[] as &[u8]);
     }
+}
+
+#[test]
+fn gpt2_bpe_presets_unknown_pre_rejection_control_eog_and_jinja_bos_injection() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_gpt2_presets_roundtrip(
+        dir.path(),
+        &[
+            "qwen2",
+            "qwen35",
+            "llama3",
+            "llama-bpe",
+            "gpt-4o",
+            "o200k",
+            "deepseek-v3",
+            "deepseek-llm",
+            "deepseek-r1-qwen",
+            "chatglm-bpe",
+            "tekken",
+            "smollm",
+            "gpt-2",
+        ],
+    );
 
     // Unknown `tokenizer.ggml.pre` MUST fail instead of silently falling back!
     let bad_path = dir.path().join("unknown_pre.gguf");
@@ -163,10 +165,51 @@ fn gpt2_bpe_presets_unknown_pre_rejection_control_eog_and_jinja_bos_injection() 
     assert!(err.contains("totally-unknown-pre-v99"), "{err}");
 }
 
-#[test]
-fn harmony_gguf_excludes_intra_turn_end_delimiter_from_eos_while_phi3_retains_it() {
-    let dir = tempfile::tempdir().unwrap();
+fn write_controls_gpt2_gguf(
+    path: &Path,
+    arch: &str,
+    pre: &str,
+    controls: &[&str],
+    bos_id: Option<u32>,
+    eos_id: u32,
+    chat_template: Option<&str>,
+) {
+    let tokens: Vec<String> = (0..=255u8)
+        .map(|b| byte_level_char(b).to_string())
+        .chain(controls.iter().map(|&s| s.to_owned()))
+        .collect();
+    let types: Vec<i32> = std::iter::repeat_n(1i32, 256)
+        .chain(std::iter::repeat_n(3i32, controls.len()))
+        .collect();
+    let mut b = GgufBuilder::v3()
+        .kv_str("general.architecture", arch)
+        .kv_str("tokenizer.ggml.model", "gpt2")
+        .kv_str("tokenizer.ggml.pre", pre)
+        .kv(
+            "tokenizer.ggml.tokens",
+            GgufValue::Array(GgufArray::String(tokens)),
+        )
+        .kv(
+            "tokenizer.ggml.merges",
+            GgufValue::Array(GgufArray::String(Vec::new())),
+        )
+        .kv(
+            "tokenizer.ggml.token_type",
+            GgufValue::Array(GgufArray::I32(types)),
+        )
+        .kv_u32("tokenizer.ggml.eos_token_id", eos_id);
+    if let Some(bos) = bos_id {
+        b = b.kv_u32("tokenizer.ggml.bos_token_id", bos);
+    }
+    if let Some(tpl) = chat_template {
+        b = b.kv_str("tokenizer.chat_template", tpl);
+    }
+    b.write_to(path);
+}
 
+#[test]
+fn harmony_gguf_excludes_intra_turn_end_delimiter_from_eos() {
+    let dir = tempfile::tempdir().unwrap();
     let harmony_controls = [
         "<|startoftext|>",
         "<|endoftext|>",
@@ -178,43 +221,22 @@ fn harmony_gguf_excludes_intra_turn_end_delimiter_from_eos_while_phi3_retains_it
         "<|message|>",
         "<|call|>",
     ];
-    let harmony_tokens: Vec<String> = (0..=255u8)
-        .map(|b| byte_level_char(b).to_string())
-        .chain(harmony_controls.iter().map(|&s| s.to_owned()))
-        .collect();
-    let harmony_types: Vec<i32> = std::iter::repeat_n(1i32, 256)
-        .chain(std::iter::repeat_n(3i32, harmony_controls.len()))
-        .collect();
-    let startoftext_id = 256u32;
-    let endoftext_id = 257i32;
-    let return_id = 258i32;
-    let end_id = 262i32;
-    let call_id = 264i32;
+    let (startoftext_id, endoftext_id, return_id, end_id, call_id) =
+        (256u32, 257i32, 258i32, 262i32, 264i32);
 
     // 1. Auto-inferred Harmony (`gpt-oss` + `eos_token_id == <|return|>`) excludes `<|end|>`.
     let harmony_path = dir.path().join("gpt_oss_harmony.gguf");
-    GgufBuilder::v3()
-        .kv_str("general.architecture", "gpt-oss")
-        .kv_str("tokenizer.ggml.model", "gpt2")
-        .kv_str("tokenizer.ggml.pre", "gpt-4o")
-        .kv(
-            "tokenizer.ggml.tokens",
-            GgufValue::Array(GgufArray::String(harmony_tokens.clone())),
-        )
-        .kv(
-            "tokenizer.ggml.merges",
-            GgufValue::Array(GgufArray::String(Vec::new())),
-        )
-        .kv(
-            "tokenizer.ggml.token_type",
-            GgufValue::Array(GgufArray::I32(harmony_types.clone())),
-        )
-        .kv_u32("tokenizer.ggml.bos_token_id", startoftext_id)
-        .kv_u32("tokenizer.ggml.eos_token_id", return_id as u32)
-        .write_to(&harmony_path);
-
-    let harmony_gguf = GgufLoader::open(&harmony_path).unwrap();
-    let harmony_tok = ModelTokenizer::from_gguf(&harmony_gguf, None).unwrap();
+    write_controls_gpt2_gguf(
+        &harmony_path,
+        "gpt-oss",
+        "gpt-4o",
+        &harmony_controls,
+        Some(startoftext_id),
+        return_id as u32,
+        None,
+    );
+    let harmony_tok =
+        ModelTokenizer::from_gguf(&GgufLoader::open(&harmony_path).unwrap(), None).unwrap();
     assert_eq!(harmony_tok.chat_protocol(), Some(ChatProtocol::Harmony));
     assert_eq!(harmony_tok.generation().primary(), return_id);
     assert_eq!(
@@ -228,88 +250,49 @@ fn harmony_gguf_excludes_intra_turn_end_delimiter_from_eos_while_phi3_retains_it
 
     // 2. Explicit `Some(ChatProtocol::Harmony)` override also excludes `<|end|>` while keeping explicit `eos_token_id`.
     let override_path = dir.path().join("harmony_override.gguf");
-    GgufBuilder::v3()
-        .kv_str("general.architecture", "llama")
-        .kv_str("tokenizer.ggml.model", "gpt2")
-        .kv_str("tokenizer.ggml.pre", "gpt-4o")
-        .kv(
-            "tokenizer.ggml.tokens",
-            GgufValue::Array(GgufArray::String(harmony_tokens)),
-        )
-        .kv(
-            "tokenizer.ggml.merges",
-            GgufValue::Array(GgufArray::String(Vec::new())),
-        )
-        .kv(
-            "tokenizer.ggml.token_type",
-            GgufValue::Array(GgufArray::I32(harmony_types)),
-        )
-        .kv_u32("tokenizer.ggml.bos_token_id", startoftext_id)
-        .kv_u32("tokenizer.ggml.eos_token_id", endoftext_id as u32)
-        .write_to(&override_path);
-
-    let override_gguf = GgufLoader::open(&override_path).unwrap();
-    let override_tok =
-        ModelTokenizer::from_gguf(&override_gguf, Some(ChatProtocol::Harmony)).unwrap();
+    write_controls_gpt2_gguf(
+        &override_path,
+        "llama",
+        "gpt-4o",
+        &harmony_controls,
+        Some(startoftext_id),
+        endoftext_id as u32,
+        None,
+    );
+    let override_tok = ModelTokenizer::from_gguf(
+        &GgufLoader::open(&override_path).unwrap(),
+        Some(ChatProtocol::Harmony),
+    )
+    .unwrap();
     assert_eq!(override_tok.chat_protocol(), Some(ChatProtocol::Harmony));
     assert_eq!(override_tok.generation().primary(), endoftext_id);
     assert_eq!(
         override_tok.generation().eos_token_ids,
         vec![endoftext_id, return_id, call_id]
     );
-
-    // 3. Non-Harmony GGUF (Phi-3-style) still includes `CONTROL` `<|end|>` as an EOG stop.
-    let phi_controls = ["<|endoftext|>", "<|end|>"];
-    let phi_tokens: Vec<String> = (0..=255u8)
-        .map(|b| byte_level_char(b).to_string())
-        .chain(phi_controls.iter().map(|&s| s.to_owned()))
-        .collect();
-    let phi_types: Vec<i32> = std::iter::repeat_n(1i32, 256)
-        .chain(std::iter::repeat_n(3i32, phi_controls.len()))
-        .collect();
-    let phi_endoftext_id = 256i32;
-    let phi_end_id = 257i32;
-
-    let phi_path = dir.path().join("phi3_eog.gguf");
-    GgufBuilder::v3()
-        .kv_str("general.architecture", "phi3")
-        .kv_str("tokenizer.ggml.model", "gpt2")
-        .kv_str("tokenizer.ggml.pre", "gpt-2")
-        .kv(
-            "tokenizer.ggml.tokens",
-            GgufValue::Array(GgufArray::String(phi_tokens)),
-        )
-        .kv(
-            "tokenizer.ggml.merges",
-            GgufValue::Array(GgufArray::String(Vec::new())),
-        )
-        .kv(
-            "tokenizer.ggml.token_type",
-            GgufValue::Array(GgufArray::I32(phi_types)),
-        )
-        .kv_u32("tokenizer.ggml.eos_token_id", phi_endoftext_id as u32)
-        .kv_str(
-            "tokenizer.chat_template",
-            "{% for m in messages %}<|{{ m.role }}|>\n{{ m.content }}<|end|>\n{% endfor %}<|assistant|>\n",
-        )
-        .write_to(&phi_path);
-
-    let phi_gguf = GgufLoader::open(&phi_path).unwrap();
-    let phi_tok = ModelTokenizer::from_gguf(&phi_gguf, None).unwrap();
-    assert_eq!(phi_tok.chat_protocol(), Some(ChatProtocol::Jinja));
-    assert_eq!(
-        phi_tok.generation().eos_token_ids,
-        vec![phi_endoftext_id, phi_end_id]
-    );
 }
 
 #[test]
-fn llama_sentencepiece_prefix_trie_merges_byte_fallback_and_vocab_pieces() {
+fn phi3_gguf_retains_control_end_delimiter_as_eog_stop() {
     let dir = tempfile::tempdir().unwrap();
-    let spm_path = dir.path().join("llama_spm.gguf");
+    let phi_path = dir.path().join("phi3_eog.gguf");
+    write_controls_gpt2_gguf(
+        &phi_path,
+        "phi3",
+        "gpt-2",
+        &["<|endoftext|>", "<|end|>"],
+        None,
+        256,
+        Some(
+            "{% for m in messages %}<|{{ m.role }}|>\n{{ m.content }}<|end|>\n{% endfor %}<|assistant|>\n",
+        ),
+    );
+    let phi_tok = ModelTokenizer::from_gguf(&GgufLoader::open(&phi_path).unwrap(), None).unwrap();
+    assert_eq!(phi_tok.chat_protocol(), Some(ChatProtocol::Jinja));
+    assert_eq!(phi_tok.generation().eos_token_ids, vec![256, 257]);
+}
 
-    // Build a realistic score-priority SentencePiece vocab including `<unk>`, `<s>`, `</s>`,
-    // all 256 `<0x00>..<0xFF>` byte-fallback tokens, and non-monotonic scored subwords!
+fn write_synth_llama_spm_gguf(path: &Path) {
     let mut tokens = vec!["<unk>".to_owned(), "<s>".to_owned(), "</s>".to_owned()];
     let mut scores = vec![0.0f32, 0.0, 0.0];
     let mut types = vec![2i32, 3, 3]; // UNKNOWN, CONTROL, CONTROL
@@ -336,11 +319,10 @@ fn llama_sentencepiece_prefix_trie_merges_byte_fallback_and_vocab_pieces() {
         ("st", -3.2),
         ("ust", -3.4),
         ("\u{2581}Ru", -4.0),
-        // Longer token `"▁Rust"` has HIGHER priority score (-1.5) than `"▁Ru"` (-4.0), testing non-monotonic SPM scores!
         ("\u{2581}Rust", -1.5),
         ("\u{2581}w", -3.0),
         ("or", -3.1),
-        ("ld", -3.1), // tie score with `"or"`, tie-broken by token ID asc!
+        ("ld", -3.1),
         ("\u{2581}wo", -5.0),
         ("rld", -4.5),
         ("\u{2581}wor", -2.5),
@@ -374,13 +356,18 @@ fn llama_sentencepiece_prefix_trie_merges_byte_fallback_and_vocab_pieces() {
         .kv_u32("tokenizer.ggml.bos_token_id", 1)
         .kv_u32("tokenizer.ggml.eos_token_id", 2)
         .kv_bool("tokenizer.ggml.add_space_prefix", true)
-        .write_to(&spm_path);
+        .write_to(path);
+}
+
+#[test]
+fn llama_sentencepiece_prefix_trie_merges_byte_fallback_and_vocab_pieces() {
+    let dir = tempfile::tempdir().unwrap();
+    let spm_path = dir.path().join("llama_spm.gguf");
+    write_synth_llama_spm_gguf(&spm_path);
 
     let gguf = GgufLoader::open(&spm_path).unwrap();
     let tok = ModelTokenizer::from_gguf(&gguf, None).unwrap();
 
-    // `"Rust world! 🚀"` merges `"▁Rust"` + `"▁world"` + `"!"` + `"▁"` + 4 UTF-8 `<0xF0><0x9F><0x9A><0x80>` byte tokens
-    // and round-trips losslessly with leading space stripped!
     let rust_id = tok.bpe().token_to_id("\u{2581}Rust").unwrap();
     let world_id = tok.bpe().token_to_id("\u{2581}world").unwrap();
     let ids = tok.encode_text("Rust world! 🚀").unwrap();
@@ -388,17 +375,16 @@ fn llama_sentencepiece_prefix_trie_merges_byte_fallback_and_vocab_pieces() {
     assert_eq!(ids[1], world_id);
     assert_eq!(tok.bpe().decode(&ids, true).unwrap(), "Rust world! 🚀");
 
-    // `vocab_pieces()` fixes: `▁Rust -> b" Rust"`, `<0x0A> -> [0x0A]`, `<unk>`/`<s>`/`<unused0> -> []`!
     let pieces = tok.bpe().vocab_pieces();
     let byte_nl_id = tok.bpe().token_to_id("<0x0A>").unwrap() as usize;
     let byte_f0_id = tok.bpe().token_to_id("<0xF0>").unwrap() as usize;
     assert_eq!(pieces[rust_id as usize], b" Rust");
     assert_eq!(pieces[byte_nl_id], &[0x0A]);
     assert_eq!(pieces[byte_f0_id], &[0xF0]);
-    assert_eq!(pieces[0], Vec::<u8>::new()); // `<unk>` UNKNOWN
-    assert_eq!(pieces[1], Vec::<u8>::new()); // `<s>` CONTROL
-    assert_eq!(pieces[2], Vec::<u8>::new()); // `</s>` CONTROL
-    assert_eq!(pieces.last().unwrap().as_slice(), &[] as &[u8]); // `<unused0>` UNUSED
+    assert_eq!(pieces[0], Vec::<u8>::new());
+    assert_eq!(pieces[1], Vec::<u8>::new());
+    assert_eq!(pieces[2], Vec::<u8>::new());
+    assert_eq!(pieces.last().unwrap().as_slice(), &[] as &[u8]);
 }
 
 #[test]

@@ -100,6 +100,15 @@ fn make_plan(
     }
 }
 
+fn assert_family_routes(cases: &[(ModelPlan, ModelFamily, EngineRoute)]) {
+    for (plan, fam, expected_route) in cases {
+        plan.validate().expect("valid family plan");
+        assert_eq!(plan.capabilities(), fam.capabilities());
+        assert_eq!(plan.route(), *expected_route);
+        assert_eq!(EngineRoute::from_family(*fam), Some(*expected_route));
+    }
+}
+
 #[test]
 fn capabilities_and_routes_match_all_model_families() {
     let cases = [
@@ -209,13 +218,30 @@ fn capabilities_and_routes_match_all_model_families() {
             EngineRoute::NemoChonkSpecialized,
         ),
     ];
-    for (plan, fam, expected_route) in cases {
-        plan.validate().expect("valid family plan");
-        assert_eq!(plan.capabilities(), fam.capabilities());
-        assert_eq!(plan.route(), expected_route);
-        assert_eq!(EngineRoute::from_family(fam), Some(expected_route));
-    }
+    assert_family_routes(&cases);
     assert_eq!(EngineRoute::from_family(ModelFamily::Eagle3Draft), None);
+}
+
+fn set_tied_expert(plan: &mut ModelPlan, layer: usize, src: Option<u32>) {
+    let ChannelMixerSpec::SparseMoe {
+        ref mut tied_expert_layer,
+        ..
+    } = plan.layers[layer].channel_mixer
+    else {
+        panic!("expected SparseMoe");
+    };
+    *tied_expert_layer = src;
+}
+
+fn set_kv_source(plan: &mut ModelPlan, layer: usize, src: Option<u32>) {
+    let TokenMixerSpec::Gqa {
+        ref mut kv_source_layer,
+        ..
+    } = plan.layers[layer].token_mixer
+    else {
+        panic!("expected Gqa");
+    };
+    *kv_source_layer = src;
 }
 
 #[test]
@@ -294,28 +320,10 @@ fn validate_rejects_broken_invariants() {
         .expect("valid expert-tied + KV-reuse plan");
 
     // Self-reference or forward reference must be rejected.
-    if let ChannelMixerSpec::SparseMoe {
-        ref mut tied_expert_layer,
-        ..
-    } = mimimo.layers[1].channel_mixer
-    {
-        *tied_expert_layer = Some(1);
-    }
+    set_tied_expert(&mut mimimo, 1, Some(1));
     assert!(mimimo.validate().is_err());
-    if let ChannelMixerSpec::SparseMoe {
-        ref mut tied_expert_layer,
-        ..
-    } = mimimo.layers[1].channel_mixer
-    {
-        *tied_expert_layer = Some(0);
-    }
-    if let TokenMixerSpec::Gqa {
-        ref mut kv_source_layer,
-        ..
-    } = mimimo.layers[0].token_mixer
-    {
-        *kv_source_layer = Some(1);
-    }
+    set_tied_expert(&mut mimimo, 1, Some(0));
+    set_kv_source(&mut mimimo, 0, Some(1));
     assert!(mimimo.validate().is_err());
 }
 
@@ -420,20 +428,22 @@ fn from_config_populates_tier1_families_and_extended_fields() {
     let moe_plan = ModelPlan::from_config(&moe_cfg).unwrap();
     assert_eq!(moe_plan.route(), EngineRoute::ComposableTier1);
     assert!(!moe_plan.dims.norm_add_one);
-    assert!(matches!(
-        moe_plan.layers[0].channel_mixer,
-        ChannelMixerSpec::SparseMoe {
-            num_experts: 128,
-            top_k: 8,
-            norm_topk_prob: false,
-            route_scale,
-            swiglu_gate_cap,
-            swiglu_up_cap,
-            ..
-        } if (route_scale - 2.0).abs() < 1e-6
-            && (swiglu_gate_cap - 4.0).abs() < 1e-6
-            && (swiglu_up_cap - 25.0).abs() < 1e-6
-    ));
+    let ChannelMixerSpec::SparseMoe {
+        num_experts,
+        top_k,
+        norm_topk_prob,
+        route_scale,
+        swiglu_gate_cap,
+        swiglu_up_cap,
+        ..
+    } = moe_plan.layers[0].channel_mixer
+    else {
+        panic!("expected SparseMoe");
+    };
+    assert_eq!((num_experts, top_k, norm_topk_prob), (128, 8, false));
+    assert!((route_scale - 2.0).abs() < 1e-6);
+    assert!((swiglu_gate_cap - 4.0).abs() < 1e-6);
+    assert!((swiglu_up_cap - 25.0).abs() < 1e-6);
 }
 
 #[test]

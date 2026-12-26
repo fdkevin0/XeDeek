@@ -23,6 +23,7 @@ const QWEN3_PROMPT: [i32; 68] = [
 ];
 
 #[test]
+#[ignore = "requires live Intel Arc A770 GPU / local model weights"]
 fn qwen3_8b_dflash2_64tok_parity_and_temp07_live() {
     let Some((model_path, draft_path)) = require_hf_pair("qwen3-8b", "qwen3-8b-dflash2") else {
         return;
@@ -163,6 +164,7 @@ fn verify_14b_eagle3_kv_mode(kv_quant: KvQuantMode, label: &str) {
 }
 
 #[test]
+#[ignore = "requires live Intel Arc A770 GPU / local model weights"]
 fn qwen3_14b_eagle3_q8_and_q4_l2_parity_live() {
     if require_hf_pair("qwen3-14b", "qwen3-14b-eagle3").is_none() {
         return;
@@ -172,6 +174,7 @@ fn qwen3_14b_eagle3_q8_and_q4_l2_parity_live() {
 }
 
 #[test]
+#[ignore = "requires live Intel Arc A770 GPU / local model weights"]
 fn qwen38_27b_dflash2_64tok_parity_and_pp512_live() {
     let Some((model_path, draft_path)) = require_hf_pair("qwen3.8-27b", "qwen3.8-27b-dflash2")
     else {

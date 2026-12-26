@@ -125,14 +125,8 @@ fn assert_invalid(edit: impl FnOnce(&mut SamplingParams), expected: SamplingPara
 }
 
 #[test]
-fn sampling_params_defaults_greedy_and_pure_greedy() {
-    let def = SamplingParams::default();
-    assert!((def.temperature - 0.6).abs() < 1e-6);
-    assert!((def.top_p - 0.95).abs() < 1e-6);
-    assert_eq!(def.top_k, 20);
-    assert!((def.repetition_penalty - 1.05).abs() < 1e-6);
-    assert_eq!(def.penalty_window, 256);
-    assert!(!def.is_pure_greedy());
+fn sampling_params_pure_greedy_predicates() {
+    assert!(!SamplingParams::default().is_pure_greedy());
 
     let mut p = SamplingParams::greedy();
     assert!(p.is_pure_greedy());

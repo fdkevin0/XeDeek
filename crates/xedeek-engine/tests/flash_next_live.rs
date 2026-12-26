@@ -13,6 +13,7 @@ use xedeek_engine::{
 use xedeek_hf::inspect_hf_dir;
 
 #[test]
+#[ignore = "requires live Intel Arc A770 GPU / local model weights"]
 fn real_r60_hf_dir_manifest_and_budget_under_50ms() {
     let Some(hf_dir) = require_hf_model("qwen3.8-flash-next") else {
         return;

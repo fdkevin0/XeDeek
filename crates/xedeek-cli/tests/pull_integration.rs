@@ -396,8 +396,7 @@ fn build_single_dense_gguf(dt: GgmlType) -> Vec<u8> {
     build_synthetic_gguf_shard(dt, None, &full)
 }
 
-#[tokio::test]
-async fn binary_pull_gguf_isolates_aliases_downloads_splits_and_preserves_errors() {
+async fn setup_mock_gguf_hub() -> (tempfile::TempDir, PathBuf, LoopbackHttpServer) {
     let dir = tempdir().unwrap();
     let models_root = dir.path().join("gguf-models");
     let q4_bytes = build_single_dense_gguf(GgmlType::Q4_K);
@@ -432,26 +431,22 @@ async fn binary_pull_gguf_isolates_aliases_downloads_splits_and_preserves_errors
     );
 
     let files = HashMap::from([
-        ("Qwen3-0.6B-Q4_K_M.gguf".to_owned(), q4_bytes.clone()),
-        ("Qwen3-0.6B-Q8_0.gguf".to_owned(), q8_bytes.clone()),
+        ("Qwen3-0.6B-Q4_K_M.gguf".to_owned(), q4_bytes),
+        ("Qwen3-0.6B-Q8_0.gguf".to_owned(), q8_bytes),
         ("mmproj-F16.gguf".to_owned(), vec![0u8; 64]),
-        (
-            "split/Qwen3-0.6B-IQ4_XS-00001-of-00003.gguf".to_owned(),
-            s1.clone(),
-        ),
-        (
-            "split/Qwen3-0.6B-IQ4_XS-00002-of-00003.gguf".to_owned(),
-            s2.clone(),
-        ),
-        (
-            "split/Qwen3-0.6B-IQ4_XS-00003-of-00003.gguf".to_owned(),
-            s3.clone(),
-        ),
+        ("split/Qwen3-0.6B-IQ4_XS-00001-of-00003.gguf".to_owned(), s1),
+        ("split/Qwen3-0.6B-IQ4_XS-00002-of-00003.gguf".to_owned(), s2),
+        ("split/Qwen3-0.6B-IQ4_XS-00003-of-00003.gguf".to_owned(), s3),
     ]);
     let server = start_mock_hf("TestOrg/Qwen3-0.6B-GGUF", files).await;
+    (dir, models_root, server)
+}
+
+#[tokio::test]
+async fn binary_pull_gguf_rejects_ambiguous_multi_quant_and_isolates_aliases() {
+    let (dir, models_root, server) = setup_mock_gguf_hub().await;
     let url = server.base_url();
 
-    // 1. Multi-quant repo without selector fails cleanly and emits available quants + byte sizes under `--json`.
     let root_c = dir.path().to_path_buf();
     let models_c = models_root.clone();
     let url_c = url.clone();
@@ -478,7 +473,6 @@ async fn binary_pull_gguf_isolates_aliases_downloads_splits_and_preserves_errors
         Some(3)
     );
 
-    // 2. Pulling `:Q4_K_M` and `--quant Q8_0` from the same repo isolates aliases and subdirectories.
     let rep_q4 = run_pull_json_ok(
         dir.path(),
         &models_root,
@@ -506,7 +500,39 @@ async fn binary_pull_gguf_isolates_aliases_downloads_splits_and_preserves_errors
     );
     assert_eq!(rep_q8["files_downloaded"], json!(["Qwen3-0.6B-Q8_0.gguf"]));
 
-    // 3. Multi-shard GGUF download pulls all 3 shards and registers shard 1 with `tokenizer = None`.
+    let reg = ModelRegistry::load_or_empty(dir.path().join("config/xedeek/models.json")).unwrap();
+    let e_q4 = reg.get("qwen3-0.6b-gguf-q4-k-m").unwrap();
+    let e_q8 = reg.get("qwen3-0.6b-gguf-q8-0").unwrap();
+    assert_eq!(
+        e_q4.model,
+        PathBuf::from("qwen3-0.6b-gguf-q4-k-m/Qwen3-0.6B-Q4_K_M.gguf")
+    );
+    assert_eq!(e_q4.tokenizer, None);
+    assert_eq!(
+        e_q8.model,
+        PathBuf::from("qwen3-0.6b-gguf-q8-0/Qwen3-0.6B-Q8_0.gguf")
+    );
+    assert_eq!(e_q8.tokenizer, None);
+}
+
+#[tokio::test]
+async fn binary_pull_gguf_downloads_three_shard_split_and_lists_models() {
+    let (dir, models_root, server) = setup_mock_gguf_hub().await;
+    let url = server.base_url();
+
+    run_pull_json_ok(
+        dir.path(),
+        &models_root,
+        &format!("--json pull TestOrg/Qwen3-0.6B-GGUF:Q4_K_M --hf-endpoint {url}"),
+    )
+    .await;
+    run_pull_json_ok(
+        dir.path(),
+        &models_root,
+        &format!("--json pull TestOrg/Qwen3-0.6B-GGUF --quant Q8_0 --hf-endpoint {url}"),
+    )
+    .await;
+
     let rep_split = run_pull_json_ok(
         dir.path(),
         &models_root,
@@ -522,21 +548,8 @@ async fn binary_pull_gguf_isolates_aliases_downloads_splits_and_preserves_errors
         Some(3)
     );
 
-    let reg_path = dir.path().join("config/xedeek/models.json");
-    let reg = ModelRegistry::load_or_empty(&reg_path).unwrap();
-    let e_q4 = reg.get("qwen3-0.6b-gguf-q4-k-m").unwrap();
-    let e_q8 = reg.get("qwen3-0.6b-gguf-q8-0").unwrap();
+    let reg = ModelRegistry::load_or_empty(dir.path().join("config/xedeek/models.json")).unwrap();
     let e_sp = reg.get("qwen3-0.6b-gguf-iq4-xs").unwrap();
-    assert_eq!(
-        e_q4.model,
-        PathBuf::from("qwen3-0.6b-gguf-q4-k-m/Qwen3-0.6B-Q4_K_M.gguf")
-    );
-    assert_eq!(e_q4.tokenizer, None);
-    assert_eq!(
-        e_q8.model,
-        PathBuf::from("qwen3-0.6b-gguf-q8-0/Qwen3-0.6B-Q8_0.gguf")
-    );
-    assert_eq!(e_q8.tokenizer, None);
     assert_eq!(
         e_sp.model,
         PathBuf::from("qwen3-0.6b-gguf-iq4-xs/split/Qwen3-0.6B-IQ4_XS-00001-of-00003.gguf")
@@ -549,7 +562,6 @@ async fn binary_pull_gguf_isolates_aliases_downloads_splits_and_preserves_errors
         1
     );
 
-    // 4. `xedeek --json ls` inspects all 3 GGUF models accurately (arch, layers, non-zero size).
     let ls_rows = run_pull_json_ok(dir.path(), &models_root, "--json ls").await;
     assert_eq!(ls_rows.as_array().map(Vec::len), Some(3));
     assert_json_subset(
@@ -561,8 +573,11 @@ async fn binary_pull_gguf_isolates_aliases_downloads_splits_and_preserves_errors
         ]),
     );
     assert!(ls_rows[0]["size_gib"].as_f64().is_some_and(|s| s > 0.0));
+}
 
-    // 5. `xedeek bench <unsupported.gguf>` short-circuits `ModelSniffer` and preserves GGUF diagnostic.
+#[tokio::test]
+async fn binary_bench_unsupported_gguf_short_circuits_sniffer() {
+    let dir = tempdir().unwrap();
     let bad_gguf = dir.path().join("unsupported_q2k.gguf");
     fs::write(&bad_gguf, build_single_dense_gguf(GgmlType::Q2_K)).unwrap();
     let bench_err = isolated_cmd(dir.path())

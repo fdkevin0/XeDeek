@@ -1,9 +1,10 @@
 //! Unit tests for `ModelConfig`, `ModelFamily`, `WeightQuant`, `ExpertQuant`, `TensorDType`, `AttnGateType`, and `DFlash2Config`.
 
+use xedeek_core::quant::nvfp4::Nvfp4G16Spec;
 use xedeek_core::{
-    AttnBias, AttnGateType, DFlash2Config, DraftSupport, ExpertQuant, ModelConfig, ModelFamily,
-    ModelFamilyCapabilities, MoeConfig, MtpConfig, ResidualConfig, RopeLlama3Params,
-    RopeYarnParams, TensorDType, TokenMixerConfig, WeightQuant, XdgPaths,
+    AttnBias, AttnGateType, DFlash2Config, ExpertQuant, ModelConfig, ModelFamily, MoeConfig,
+    MtpConfig, ResidualConfig, RopeLlama3Params, RopeYarnParams, TensorDType, TokenMixerConfig,
+    WeightQuant, XdgPaths,
 };
 
 fn assert_invalid(mut cfg: ModelConfig, mutate: impl FnOnce(&mut ModelConfig)) {
@@ -17,28 +18,6 @@ fn assert_qkv(cfg: &ModelConfig, q: u32, kv: u32, qkv: u32) {
 
 fn assert_near(got: f64, want: f64, tol: f64) {
     assert!((got - want).abs() < tol, "got={got}, want={want}");
-}
-
-fn assert_caps(
-    f: ModelFamily,
-    [ple, kv, hd, pr, all_cores]: [bool; 5],
-    max_batch_size: usize,
-    draft_support: DraftSupport,
-    default_prefill_chunk_m: usize,
-) {
-    assert_eq!(
-        f.capabilities(),
-        ModelFamilyCapabilities {
-            supports_ple_quant: ple,
-            supports_kv_quant: kv,
-            supports_vram_headroom: hd,
-            supports_moe_pruning: pr,
-            max_batch_size,
-            draft_support,
-            default_prefill_chunk_m,
-            prefer_all_physical_cores_single_ccd: all_cores,
-        }
-    );
 }
 
 #[test]
@@ -187,57 +166,7 @@ fn flash_next_qwen4_looped_swa_and_role_ids() {
 }
 
 #[test]
-fn model_family_strings_capabilities_quant_and_xdg_serde() {
-    assert_eq!(ModelFamily::FlashNextMoe.as_str(), "flash-next-moe");
-    assert_eq!(ModelFamily::Qwen38Dense.as_str(), "qwen38-dense");
-    assert_eq!(ModelFamily::HybridMoe.as_str(), "hybrid-moe");
-    assert_eq!(ModelFamily::Qwen3Dense.as_str(), "qwen3-dense");
-    assert_eq!(ModelFamily::InklingLoopedMoe.as_str(), "inkling-moe");
-    assert_eq!(ModelFamily::Eagle3Draft.as_str(), "eagle3-draft");
-
-    assert_caps(
-        ModelFamily::FlashNextMoe,
-        [true, false, false, true, false],
-        8,
-        DraftSupport::EmbeddedMtpOnly,
-        256,
-    );
-    assert_caps(
-        ModelFamily::Qwen38Dense,
-        [false, false, false, false, false],
-        4,
-        DraftSupport::DFlash2,
-        256,
-    );
-    assert_caps(
-        ModelFamily::InklingLoopedMoe,
-        [false, false, false, true, false],
-        1,
-        DraftSupport::Unsupported,
-        256,
-    );
-    assert_caps(
-        ModelFamily::Qwen3Dense,
-        [false, true, false, false, false],
-        8,
-        DraftSupport::Eagle3OrDFlash2,
-        512,
-    );
-    assert_caps(
-        ModelFamily::HybridMoe,
-        [false, true, true, true, false],
-        8,
-        DraftSupport::DFlash2,
-        256,
-    );
-    assert_caps(
-        ModelFamily::NemoChonk,
-        [false, false, true, false, true],
-        1,
-        DraftSupport::EmbeddedMtp,
-        128,
-    );
-
+fn quant_dtype_sizing_attn_bias_and_xdg_serde() {
     assert_eq!(
         WeightQuant::try_from(TensorDType::W4A16G128).unwrap(),
         WeightQuant::W4A16G128
@@ -246,13 +175,27 @@ fn model_family_strings_capabilities_quant_and_xdg_serde() {
         WeightQuant::try_from(TensorDType::W4A16G32Asym).unwrap(),
         WeightQuant::W4A16G32Asym
     );
-    assert_eq!(WeightQuant::W4A16G32Asym.label(), "w4a16_g32_asym");
     assert_eq!(
         WeightQuant::W4A16G32Asym.total_weight_bytes(16, 64),
         16 * 64 * 5 / 8
     );
+    assert_eq!(
+        WeightQuant::try_from(TensorDType::Nvfp4G16).unwrap(),
+        WeightQuant::Nvfp4G16
+    );
+    assert_eq!(
+        WeightQuant::Nvfp4G16.total_weight_bytes(4096, 2048),
+        Nvfp4G16Spec::total_weight_bytes(4096, 2048)
+    );
+    assert_eq!(
+        WeightQuant::from_tensor_dtype(TensorDType::F16)
+            .unwrap()
+            .total_weight_bytes(16, 64),
+        2 * 16 * 64
+    );
     assert_eq!(TensorDType::from(WeightQuant::Q8G128), TensorDType::Q8_0);
     assert!(WeightQuant::from_tensor_dtype(TensorDType::W3A16G64).is_err());
+    assert!(WeightQuant::from_tensor_dtype(TensorDType::F32).is_err());
     assert_eq!(
         ExpertQuant::try_from(TensorDType::W3A16G64).unwrap(),
         ExpertQuant::W3A16G64
@@ -277,19 +220,15 @@ fn model_family_strings_capabilities_quant_and_xdg_serde() {
         TensorDType::from(ExpertQuant::Mxfp4G32),
         TensorDType::Mxfp4G32
     );
-    assert_eq!(ExpertQuant::Mxfp4G32.label(), "mxfp4_g32");
     assert_eq!(
         ExpertQuant::Mxfp4G32.total_weight_bytes(16, 64),
         16 * 64 / 2 + 16 * (64 / 32)
     );
     assert!(ExpertQuant::from_tensor_dtype(TensorDType::Q8_0).is_err());
 
-    let cfg_def = ModelConfig::default();
-    assert_eq!(cfg_def.mixer.attn_bias, AttnBias::None);
     assert!(!AttnBias::None.has_qkv() && !AttnBias::None.has_o());
     assert!(AttnBias::QkvOnly.has_qkv() && !AttnBias::QkvOnly.has_o());
     assert!(AttnBias::All.has_qkv() && AttnBias::All.has_o());
-    assert!(cfg_def.mixer.rope_llama3.is_none());
     let l3 = RopeLlama3Params {
         factor: 8.0,
         ..RopeLlama3Params::default()

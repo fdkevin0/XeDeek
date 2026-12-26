@@ -1661,7 +1661,10 @@ mod tests {
             &CancellationToken::new()
         ));
         let srv_err = EngineError::InvalidInput("bad draft_k".into()).into_server_error();
-        assert!(matches!(srv_err, InferenceError::InvalidRequest(msg) if msg == "bad draft_k"));
+        let InferenceError::InvalidRequest(msg) = srv_err else {
+            panic!("expected InvalidRequest, got {srv_err:?}");
+        };
+        assert_eq!(msg, "bad draft_k");
     }
 
     #[test]
@@ -1769,7 +1772,7 @@ mod tests {
             serde_json::from_slice(&bytes).unwrap()
         };
         let rt = test_rt();
-        for _ in 0..2 {
+        let run_once = || {
             let (tx, _rx) = mpsc::channel(32);
             let m = rt
                 .block_on(eng.generate(make_req(), tx, CancellationToken::new()))
@@ -1778,7 +1781,9 @@ mod tests {
                 decode_json(&m.generated),
                 serde_json::json!({ "status": "ok", "code": 1 })
             );
-        }
+        };
+        run_once();
+        run_once();
     }
 
     #[test]

@@ -250,9 +250,22 @@ fn gguf_dos_caps_alignment_and_payload_bounds_reject_malformed_inputs() {
     check_invalid("trunc_payload.gguf", trunc);
 }
 
+fn assert_unsupported_lowbit_rejected(types: &[GgmlType]) {
+    for &unsupported in types {
+        let raw = vec![0u8; unsupported.block_bytes()];
+        let mut tmp = vec![0.0f32; unsupported.block_elems()];
+        assert!(
+            matches!(
+                dequantize_ggml_row_to_f32(unsupported, &raw, tmp.len(), &mut tmp, "lowbit"),
+                Err(HfError::UnsupportedGgmlType { .. })
+            ),
+            "expected UnsupportedGgmlType for {unsupported:?}"
+        );
+    }
+}
+
 #[test]
-fn all_14_ggml_dequantizers_match_reference_formulas_and_reject_1_to_3_bit_types() {
-    // 1. F32, F16, BF16
+fn float_and_legacy_ggml_dequantizers_match_reference_formulas() {
     let vals = [0.25f32, -1.5, 3.75, -0.125];
     let mut out4 = [0.0f32; 4];
     dequantize_ggml_row_to_f32(GgmlType::F32, &encode_f32_bytes(&vals), 4, &mut out4, "f32")
@@ -271,7 +284,6 @@ fn all_14_ggml_dequantizers_match_reference_formulas_and_reject_1_to_3_bit_types
     .unwrap();
     assert_eq!(out4, vals);
 
-    // 2. Q8_0 (32 elems)
     let d = f16::from_f32(0.125);
     let mut q8_blk = [0u8; 34];
     q8_blk[0..2].copy_from_slice(&d.to_le_bytes());
@@ -282,7 +294,7 @@ fn all_14_ggml_dequantizers_match_reference_formulas_and_reject_1_to_3_bit_types
     assert_eq!(out32[0], -12.5);
     assert_eq!(out32[31], 8.0);
 
-    // 3. Q4_0 & Q4_1 (verify planar low-16 / high-16 nibble order)
+    // Q4_0 & Q4_1 (verify planar low-16 / high-16 nibble order)
     let nibs32: [u8; 32] = core::array::from_fn(|i| (i % 16) as u8);
     let q4_0_blk = encode_q4_0_block(f16::from_f32(0.5), &nibs32);
     dequantize_ggml_row_to_f32(GgmlType::Q4_0, &q4_0_blk, 32, &mut out32, "q4_0").unwrap();
@@ -297,12 +309,11 @@ fn all_14_ggml_dequantizers_match_reference_formulas_and_reject_1_to_3_bit_types
     assert_eq!(out32[4], 0.0);
     assert_eq!(out32[31], 15.0 * 0.25 - 1.0);
 
-    // 4. Q5_0 & Q5_1
     let mut q5_0 = [0u8; 22];
     q5_0[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
     q5_0[2..6].copy_from_slice(&(1u32 | (1u32 << 17)).to_le_bytes());
-    q5_0[6] = 0x23; // elem 0 low=3 + 16 = 19 -> +3*0.5=1.5; elem 16 high=2 + 0 = 2 -> -14*0.5=-7.0
-    q5_0[7] = 0x51; // elem 17 high=5 + 16 = 21 -> +5*0.5=2.5
+    q5_0[6] = 0x23;
+    q5_0[7] = 0x51;
     dequantize_ggml_row_to_f32(GgmlType::Q5_0, &q5_0, 32, &mut out32, "q5_0").unwrap();
     assert_eq!(out32[0], 1.5);
     assert_eq!(out32[16], -7.0);
@@ -312,20 +323,24 @@ fn all_14_ggml_dequantizers_match_reference_formulas_and_reject_1_to_3_bit_types
     q5_1[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
     q5_1[2..4].copy_from_slice(&f16::from_f32(-2.0).to_le_bytes());
     q5_1[4..8].copy_from_slice(&(1u32 << 16).to_le_bytes());
-    q5_1[8] = 0x42; // elem 0 = 2*0.5 - 2 = -1.0; elem 16 = (4+16)*0.5 - 2 = 8.0
+    q5_1[8] = 0x42;
     dequantize_ggml_row_to_f32(GgmlType::Q5_1, &q5_1, 32, &mut out32, "q5_1").unwrap();
     assert_eq!(out32[0], -1.0);
     assert_eq!(out32[16], 8.0);
+}
 
-    // 5. Q4_K, Q5_K, Q6_K, IQ4_XS (256 elems) & IQ4_NL, MXFP4 (32 elems)
+#[test]
+fn k_quant_iq4_mxfp4_dequantizers_and_lowbit_rejections() {
+    let nibs32: [u8; 32] = core::array::from_fn(|i| (i % 16) as u8);
+    let mut out32 = [0.0f32; 32];
+    let mut out256 = [0.0f32; 256];
+
     let sc = [1u8, 2, 3, 4, 35, 40, 50, 63];
     let mn = [0u8, 1, 2, 3, 33, 10, 20, 63];
     let u256: [u8; 256] = core::array::from_fn(|i| ((i * 7 + 3) % 16) as u8);
     let q4k_blk = encode_q4_k_block(f16::from_f32(0.125), f16::from_f32(0.0625), sc, mn, &u256);
-    let mut out256 = [0.0f32; 256];
     dequantize_ggml_row_to_f32(GgmlType::Q4_K, &q4k_blk, 256, &mut out256, "q4k").unwrap();
     assert_eq!(out256[0], 0.125 * 1.0 * f32::from(u256[0]));
-    // Sub-block 7 (indices 224..256) uses 6-bit high bits sc=63, m=63.
     assert_eq!(
         out256[255],
         0.125 * 63.0 * f32::from(u256[255]) - 0.0625 * 63.0
@@ -335,8 +350,8 @@ fn all_14_ggml_dequantizers_match_reference_formulas_and_reject_1_to_3_bit_types
     q5k_blk[0..2].copy_from_slice(&f16::from_f32(0.25).to_le_bytes());
     q5k_blk[2..4].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
     q5k_blk[4..16].copy_from_slice(&pack_k4_scales([2; 8], [1; 8]));
-    q5k_blk[16] = 0b0000_0010; // high bit set for sub-block 1 (index 32)
-    q5k_blk[48] = 0x35; // index 0 = 5, index 32 = 3 + 16 = 19
+    q5k_blk[16] = 0b0000_0010;
+    q5k_blk[48] = 0x35;
     dequantize_ggml_row_to_f32(GgmlType::Q5_K, &q5k_blk, 256, &mut out256, "q5k").unwrap();
     assert_eq!(out256[0], 0.5 * 5.0 - 0.5);
     assert_eq!(out256[32], 0.5 * 19.0 - 0.5);
@@ -361,10 +376,9 @@ fn all_14_ggml_dequantizers_match_reference_formulas_and_reject_1_to_3_bit_types
 
     let mut iq4_xs = [0u8; 136];
     iq4_xs[0..2].copy_from_slice(&f16::from_f32(0.125).to_le_bytes());
-    // Sub-block 0: ls = 36 -> lo=4, hi=2 (2 << 4 = 32 -> 36 - 32 = +4).
     iq4_xs[2..4].copy_from_slice(&0b10u16.to_le_bytes());
     iq4_xs[4] = 0x04;
-    iq4_xs[8] = 0xF8; // elem 0 = lut[8] = 1, elem 16 = lut[15] = 113
+    iq4_xs[8] = 0xF8;
     dequantize_ggml_row_to_f32(GgmlType::IQ4_XS, &iq4_xs, 256, &mut out256, "iq4_xs").unwrap();
     assert_eq!(out256[0], 0.5 * f32::from(KVALUES_IQ4NL[8]));
     assert_eq!(out256[16], 0.5 * f32::from(KVALUES_IQ4NL[15]));
@@ -375,8 +389,7 @@ fn all_14_ggml_dequantizers_match_reference_formulas_and_reject_1_to_3_bit_types
     assert_eq!(out32[23], 6.0 * 2.0);
     assert_eq!(out32[30], -4.0 * 2.0);
 
-    // 6. Explicit rejection of 1–3 bit GGML types.
-    for unsupported in [
+    assert_unsupported_lowbit_rejected(&[
         GgmlType::IQ1_S,
         GgmlType::IQ1_M,
         GgmlType::IQ2_XXS,
@@ -385,30 +398,15 @@ fn all_14_ggml_dequantizers_match_reference_formulas_and_reject_1_to_3_bit_types
         GgmlType::Q3_K,
         GgmlType::TQ1_0,
         GgmlType::TQ2_0,
-    ] {
-        let raw = vec![0u8; unsupported.block_bytes()];
-        let mut tmp = vec![0.0f32; unsupported.block_elems()];
-        assert!(
-            matches!(
-                dequantize_ggml_row_to_f32(unsupported, &raw, tmp.len(), &mut tmp, "lowbit"),
-                Err(HfError::UnsupportedGgmlType { .. })
-            ),
-            "expected UnsupportedGgmlType for {unsupported:?}"
-        );
-    }
+    ]);
 }
 
-#[test]
-fn lossless_q4_to_w4a16_g32_asym_subnormals_mxfp4_e255_and_rope_unpermute() {
-    let dir = tempfile::tempdir().unwrap();
-    let gguf_path = dir.path().join("q4_repack.gguf");
-
-    // Test Q4_0, Q4_1, and Q4_K (including f16 subnormal `d = 2^-24`!) + partial RoPE un-permute.
+fn build_q4k_subnormal_rows() -> (Vec<u8>, Vec<f32>) {
     let subnormal_d = f16::from_bits(0x0001); // 2^-24
     let sc = [1u8, 7, 19, 31, 42, 53, 61, 63];
     let mn = [0u8, 3, 11, 23, 37, 44, 59, 63];
-    let mut q4k_rows = Vec::with_capacity(16 * 144);
-    let mut expected_f32 = vec![0.0f32; 16 * 256];
+    let mut rows = Vec::with_capacity(16 * 144);
+    let mut expected = vec![0.0f32; 16 * 256];
     for r in 0..16usize {
         let u_row: [u8; 256] = core::array::from_fn(|k| ((r * 13 + k * 5) % 16) as u8);
         let d = if r == 0 {
@@ -426,16 +424,18 @@ fn lossless_q4_to_w4a16_g32_asym_subnormals_mxfp4_e255_and_rope_unpermute() {
             GgmlType::Q4_K,
             &blk,
             256,
-            &mut expected_f32[r * 256..(r + 1) * 256],
+            &mut expected[r * 256..(r + 1) * 256],
             "q4k",
         )
         .unwrap();
-        q4k_rows.extend_from_slice(&blk);
+        rows.extend_from_slice(&blk);
     }
+    (rows, expected)
+}
 
-    // Q4_0 with 2 heads of `head_dim = 8`, `rot_dim = 6` (partial rotary: rows 6,7 per head stay put).
-    let mut q4_0_rows = Vec::with_capacity(16 * 18);
-    let mut q4_0_raw_f32 = vec![0.0f32; 16 * 32];
+fn build_q4_0_rows() -> (Vec<u8>, Vec<f32>) {
+    let mut rows = Vec::with_capacity(16 * 18);
+    let mut expected = vec![0.0f32; 16 * 32];
     for r in 0..16usize {
         let nibs: [u8; 32] = core::array::from_fn(|k| ((r + k) % 16) as u8);
         let blk = encode_q4_0_block(f16::from_f32(0.25 * ((r + 1) as f32)), &nibs);
@@ -443,33 +443,70 @@ fn lossless_q4_to_w4a16_g32_asym_subnormals_mxfp4_e255_and_rope_unpermute() {
             GgmlType::Q4_0,
             &blk,
             32,
-            &mut q4_0_raw_f32[r * 32..(r + 1) * 32],
+            &mut expected[r * 32..(r + 1) * 32],
             "q4_0",
         )
         .unwrap();
-        q4_0_rows.extend_from_slice(&blk);
+        rows.extend_from_slice(&blk);
     }
+    (rows, expected)
+}
+
+fn assert_slice_close(got: &[f32], expected: &[f32]) {
+    assert_eq!(got.len(), expected.len());
+    for (&g, &e) in got.iter().zip(expected.iter()) {
+        assert!((g - e).abs() <= 1e-4 + 1e-3 * e.abs());
+    }
+}
+
+fn assert_rows_match_permutation(got: &[f32], raw: &[f32], cols: usize, src_rows: &[usize]) {
+    for (dst_r, &src_r) in src_rows.iter().enumerate() {
+        assert_eq!(
+            &got[dst_r * cols..(dst_r + 1) * cols],
+            &raw[src_r * cols..(src_r + 1) * cols],
+            "mismatch at dst_r={dst_r} (src_r={src_r})"
+        );
+    }
+}
+
+fn build_mxfp4_gate_up_rows() -> (Vec<u8>, Vec<u8>) {
+    let mut gate = Vec::with_capacity(16 * 2 * 17);
+    let mut up = Vec::with_capacity(16 * 2 * 17);
+    for r in 0..16usize {
+        for g in 0..2usize {
+            let e = if r == 0 && g == 0 { 0u8 } else { 127u8 };
+            let nibs_g: [u8; 32] = core::array::from_fn(|k| ((r + g + k) % 16) as u8);
+            let nibs_u: [u8; 32] = core::array::from_fn(|k| ((r + g + k + 5) % 16) as u8);
+            gate.extend_from_slice(&encode_mxfp4_block(e, &nibs_g));
+            up.extend_from_slice(&encode_mxfp4_block(128, &nibs_u));
+        }
+    }
+    (gate, up)
+}
+
+#[test]
+fn lossless_q4k_subnormals_and_q4_0_partial_rope_unpermute() {
+    let dir = tempfile::tempdir().unwrap();
+    let gguf_path = dir.path().join("q4_repack.gguf");
+    let (q4k_rows, expected_f32) = build_q4k_subnormal_rows();
+    let (q4_0_rows, q4_0_raw_f32) = build_q4_0_rows();
 
     GgufBuilder::v3()
         .tensor("w_q4k", vec![256, 16], GgmlType::Q4_K, q4k_rows)
         .tensor("w_q40", vec![32, 16], GgmlType::Q4_0, q4_0_rows)
         .write_to(&gguf_path);
-
     let gguf = GgufLoader::open(&gguf_path).unwrap();
 
-    // 1. Q4_K -> W4A16G32Asym preserves subnormal row 0 bit-identically and <= 0.5 ULP elsewhere.
+    // Q4_K -> W4A16G32Asym preserves subnormal row 0 bit-identically and <= 0.5 ULP elsewhere.
     let packed_q4k = stream_gguf_linear_to_w4a16_g32_asym(&gguf, "w_q4k", 0, 16, 16, None).unwrap();
     let PackedLinear::W4a16G32Asym { qw, sc: sm, .. } = packed_q4k else {
         panic!("expected W4a16G32Asym");
     };
     let unpacked_q4k = dequantize_unpack_w4a16_g32_asym(&qw, &sm, 16, 256).unwrap();
-    // Subnormal row 0 (`d = 2^-24`, `sc in 1..=63`) has zero underflow and exact match.
     assert_eq!(&unpacked_q4k[..256], &expected_f32[..256]);
-    for (&got, &exp) in unpacked_q4k.iter().zip(expected_f32.iter()) {
-        assert!((got - exp).abs() <= 1e-4 + 1e-3 * exp.abs());
-    }
+    assert_slice_close(&unpacked_q4k, &expected_f32);
 
-    // 2. Q4_0 -> W4A16G32Asym with partial RoPE un-permute (`head_dim=8, rot_dim=6`) is 100% bit-exact!
+    // Q4_0 -> W4A16G32Asym with partial RoPE un-permute (`head_dim=8, rot_dim=6`) is bit-exact.
     let unperm = RopeRowUnpermute {
         head_dim: 8,
         rot_dim: 6,
@@ -483,34 +520,17 @@ fn lossless_q4_to_w4a16_g32_asym_subnormals_mxfp4_e255_and_rope_unpermute() {
         panic!("expected W4a16G32Asym");
     };
     let unpacked_q40 = dequantize_unpack_w4a16_g32_asym(&qw0, &sm0, 16, 32).unwrap();
-    // Head 0 (`0..8`): NeoX rows `[0,1,2]` come from GGUF `[0,2,4]`, `[3,4,5]` from `[1,3,5]`, `[6,7]` untouched.
     let expected_src_rows = [0usize, 2, 4, 1, 3, 5, 6, 7, 8, 10, 12, 9, 11, 13, 14, 15];
-    for (dst_r, &src_r) in expected_src_rows.iter().enumerate() {
-        assert_eq!(
-            &unpacked_q40[dst_r * 32..(dst_r + 1) * 32],
-            &q4_0_raw_f32[src_r * 32..(src_r + 1) * 32],
-            "mismatch at dst_r={dst_r} (src_r={src_r})"
-        );
-    }
+    assert_rows_match_permutation(&unpacked_q40, &q4_0_raw_f32, 32, &expected_src_rows);
+}
 
-    // 3. MXFP4 -> Mxfp4G32 lossless (including `e == 0` subnormal `2^-127`), and `e == 0xFF` rejected!
-    let mut mxfp4_gate = Vec::with_capacity(16 * 2 * 17);
-    let mut mxfp4_up = Vec::with_capacity(16 * 2 * 17);
-    for r in 0..16usize {
-        for g in 0..2usize {
-            let e = if r == 0 && g == 0 { 0u8 } else { 127u8 };
-            let nibs_g: [u8; 32] = core::array::from_fn(|k| ((r + g + k) % 16) as u8);
-            let nibs_u: [u8; 32] = core::array::from_fn(|k| ((r + g + k + 5) % 16) as u8);
-            mxfp4_gate.extend_from_slice(&encode_mxfp4_block(e, &nibs_g));
-            mxfp4_up.extend_from_slice(&encode_mxfp4_block(128, &nibs_u));
-        }
-    }
+#[test]
+fn lossless_mxfp4_subnormal_e0_repack_and_e255_rejection() {
+    let (mxfp4_gate, mxfp4_up) = build_mxfp4_gate_up_rows();
     let (gu_qw, gu_sc) =
         repack_ggml_mxfp4_gate_up_to_mxfp4_g32(&mxfp4_gate, &mxfp4_up, 16, 64, "gu").unwrap();
     let gu_unpacked = dequantize_unpack_mxfp4_g32(&gu_qw, &gu_sc, 32, 64).unwrap();
-    // Gate row 0, elem 2 (`nibs=2 -> 1.0`, `e=0 -> 2^-127`).
     assert_eq!(gu_unpacked[2], decode_ue8m0_to_f32(0));
-    // Up tile is rows `16..32`; up row 0, elem 0 has `nibs=5 -> 3.0`, `e=128 -> 2.0` -> `6.0`.
     assert_eq!(gu_unpacked[16 * 64], 6.0);
 
     let mut bad_mxfp4 = mxfp4_gate;

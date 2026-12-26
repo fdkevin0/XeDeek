@@ -74,6 +74,7 @@ fn verify_mode_and_streaming(moe_quant: &str, hot_cap: usize, chunk_m: usize) {
 }
 
 #[test]
+#[ignore = "requires live Intel Arc A770 GPU / local model weights"]
 fn gate1_synthetic_w3_gu_w4_dn_parity_and_streaming() {
     for (hot_cap, chunk_m) in [(8, 64), (20, 64), (0, 64), (8, 1)] {
         verify_mode_and_streaming("w3_gu_w4_dn", hot_cap, chunk_m);
@@ -81,6 +82,7 @@ fn gate1_synthetic_w3_gu_w4_dn_parity_and_streaming() {
 }
 
 #[test]
+#[ignore = "requires live Intel Arc A770 GPU / local model weights"]
 fn gate1_synthetic_w4a16_g128_parity_and_streaming() {
     for (hot_cap, chunk_m) in [(20, 1), (0, 64), (20, 64), (8, 64)] {
         verify_mode_and_streaming("w4a16_g128", hot_cap, chunk_m);

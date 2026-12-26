@@ -455,10 +455,14 @@ mod tests {
         assert!(app.auto_scroll && app.scroll_offset == 80);
 
         let _ = app.update(TuiEvent::Paste("你好 world".to_owned()));
-        assert!(matches!(
-            app.update(key(KeyCode::Enter)).as_slice(),
-            [TuiEffect::SendChat(p)] if p.model == "qwen4-35b-a3b" && !p.enable_thinking
-        ));
+        let effects = app.update(key(KeyCode::Enter));
+        let [TuiEffect::SendChat(p)] = effects.as_slice() else {
+            panic!("expected SendChat, got {effects:?}");
+        };
+        assert_eq!(
+            (p.model.as_str(), p.enable_thinking),
+            ("qwen4-35b-a3b", false)
+        );
         assert!(app.streaming);
         assert!(matches!(
             app.update(key(KeyCode::Esc)).as_slice(),

@@ -52,33 +52,50 @@ fn base_dense_gguf(arch: &str, vocab: u64) -> GgufBuilder {
         )
 }
 
-#[test]
-fn qwen3_mixed_q4k_q6k_joins_to_q8_and_unaligned_vocab_locks_active_lm_head_vocab() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("qwen3_mixed.gguf");
+fn add_dense_blk0_weights(b: GgufBuilder, dt: GgmlType) -> GgufBuilder {
+    b.zero_tensor("blk.0.attn_q.weight", vec![256, 256], dt)
+        .zero_tensor("blk.0.attn_k.weight", vec![256, 256], dt)
+        .zero_tensor("blk.0.attn_v.weight", vec![256, 256], dt)
+        .zero_tensor("blk.0.attn_output.weight", vec![256, 256], dt)
+        .zero_tensor("blk.0.ffn_gate.weight", vec![256, 256], dt)
+        .zero_tensor("blk.0.ffn_up.weight", vec![256, 256], dt)
+        .zero_tensor("blk.0.ffn_down.weight", vec![256, 256], dt)
+}
 
-    // `vocab = 65` (unaligned) -> `lm_head` pads N to 128 (multiple of 64) while `active_lm_head_vocab = 65`!
-    let mut emb_bytes = Vec::with_capacity(65 * 144);
-    let sc = [2u8; 8];
-    let mn = [1u8; 8];
-    let u256 = [5u8; 256];
-    for _ in 0..65 {
-        emb_bytes.extend_from_slice(&encode_q4_k_block(
-            f16::from_f32(0.5),
-            f16::from_f32(0.25),
-            sc,
-            mn,
-            &u256,
-        ));
-    }
+fn base_gpt_oss_gguf() -> GgufBuilder {
+    GgufBuilder::v3()
+        .kv_str("general.architecture", "gpt-oss")
+        .kv_u32("gpt-oss.block_count", 1)
+        .kv_u32("gpt-oss.embedding_length", 192)
+        .kv_u32("gpt-oss.expert_feed_forward_length", 64)
+        .kv_u32("gpt-oss.attention.head_count", 4)
+        .kv_u32("gpt-oss.attention.head_count_kv", 2)
+        .kv_u32("gpt-oss.attention.key_length", 64)
+        .kv_u32("gpt-oss.expert_count", 2)
+        .kv_u32("gpt-oss.expert_used_count", 2)
+        .kv_str("gpt-oss.rope.scaling.type", "yarn")
+        .kv_f32("gpt-oss.rope.scaling.factor", 32.0)
+        .zero_tensor("token_embd.weight", vec![192, 128], GgmlType::Q8_0)
+        .zero_tensor("output_norm.weight", vec![192], GgmlType::F32)
+        .zero_tensor("blk.0.attn_norm.weight", vec![192], GgmlType::F32)
+        .zero_tensor("blk.0.attn_q.weight", vec![192, 256], GgmlType::Q8_0)
+        .zero_tensor("blk.0.attn_k.weight", vec![192, 128], GgmlType::Q8_0)
+        .zero_tensor("blk.0.attn_v.weight", vec![192, 128], GgmlType::Q8_0)
+        .zero_tensor("blk.0.attn_output.weight", vec![256, 192], GgmlType::Q8_0)
+        .zero_tensor("blk.0.ffn_gate_inp.weight", vec![192, 2], GgmlType::F32)
+}
 
-    // Q and K are `Q4_K`, V is `Q6_K` -> fused QKV MUST join to `Q8_0`!
-    // Gate is `Q4_K`, Up is `Q6_K` -> fused Gate+Up MUST join to sequential `Q8_0`!
-    let mut up_q6 = Vec::with_capacity(256 * 210);
+fn write_qwen3_mixed_gguf(path: &std::path::Path) {
+    let blk_q4 = encode_q4_k_block(
+        f16::from_f32(0.5),
+        f16::from_f32(0.25),
+        [2u8; 8],
+        [1u8; 8],
+        &[5u8; 256],
+    );
+    let emb_bytes: Vec<u8> = (0..65).flat_map(|_| blk_q4).collect();
     let q6_blk = encode_q6_k_block(f16::from_f32(0.5), &[2i8; 16], &[4i8; 256]);
-    for _ in 0..256 {
-        up_q6.extend_from_slice(&q6_blk);
-    }
+    let up_q6: Vec<u8> = (0..256).flat_map(|_| q6_blk).collect();
 
     GgufBuilder::v3()
         .kv_str("general.architecture", "qwen3")
@@ -132,23 +149,14 @@ fn qwen3_mixed_q4k_q6k_joins_to_q8_and_unaligned_vocab_locks_active_lm_head_voca
         .zero_tensor("blk.0.ffn_gate.weight", vec![256, 256], GgmlType::Q4_K)
         .tensor("blk.0.ffn_up.weight", vec![256, 256], GgmlType::Q6_K, up_q6)
         .zero_tensor("blk.0.ffn_down.weight", vec![256, 256], GgmlType::Q4_K)
-        .write_to(&path);
+        .write_to(path);
+}
 
-    assert!(is_supported_model_path(&path));
-    assert!(is_supported_model_path(dir.path()));
-    assert!(!has_available_draft(&path, None));
-    assert_eq!(estimate_draft_vram_reserve_bytes(&path, None), 0);
-    assert!(!dir_has_vision_weights(&path));
-    assert!(!dir_has_embedded_mtp(&path));
-
-    let manifest = inspect_model_path(&path).unwrap();
-    assert_eq!(manifest.family, ModelFamily::Qwen3Dense);
-    assert!(manifest.config.tie_word_embeddings);
-    assert!(manifest.config.mixer.has_qk_norm);
-    assert!(!manifest.config.mixer.attn_bias.has_qkv());
-    assert_eq!(manifest.config.vocab_size, 65);
-    assert_eq!(manifest.config.active_lm_head_vocab, 65);
-    assert_eq!(manifest.lm_head_dtype, TensorDType::W4A16G32Asym);
+#[test]
+fn qwen3_mixed_q4k_q6k_joins_fused_projections_to_q8() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("qwen3_mixed.gguf");
+    write_qwen3_mixed_gguf(&path);
 
     let src = CheckpointSource::open(&path).unwrap();
     assert!(src.is_gguf());
@@ -212,8 +220,32 @@ fn qwen3_mixed_q4k_q6k_joins_to_q8_and_unaligned_vocab_locks_active_lm_head_voca
         )
         .unwrap();
     assert_eq!(o_proj.dtype(), TensorDType::W4A16G32Asym);
+}
+
+#[test]
+fn qwen3_unaligned_vocab_locks_active_lm_head_vocab_and_pads_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("qwen3_mixed.gguf");
+    write_qwen3_mixed_gguf(&path);
+
+    assert!(is_supported_model_path(&path));
+    assert!(is_supported_model_path(dir.path()));
+    assert!(!has_available_draft(&path, None));
+    assert_eq!(estimate_draft_vram_reserve_bytes(&path, None), 0);
+    assert!(!dir_has_vision_weights(&path));
+    assert!(!dir_has_embedded_mtp(&path));
+
+    let manifest = inspect_model_path(&path).unwrap();
+    assert_eq!(manifest.family, ModelFamily::Qwen3Dense);
+    assert!(manifest.config.tie_word_embeddings);
+    assert!(manifest.config.mixer.has_qk_norm);
+    assert!(!manifest.config.mixer.attn_bias.has_qkv());
+    assert_eq!(manifest.config.vocab_size, 65);
+    assert_eq!(manifest.config.active_lm_head_vocab, 65);
+    assert_eq!(manifest.lm_head_dtype, TensorDType::W4A16G32Asym);
 
     // Tied `lm_head` pads `65 -> 128` rows; rows `0..65` match `token_embd`, rows `65..128` are `0.0`.
+    let src = CheckpointSource::open(&path).unwrap();
     let lm = src
         .load_lm_head(true, manifest.lm_head_dtype, (128, 128), None)
         .unwrap();
@@ -232,15 +264,28 @@ fn qwen3_mixed_q4k_q6k_joins_to_q8_and_unaligned_vocab_locks_active_lm_head_voca
     assert!(lm_f32[65 * 256..].iter().all(|&v| v == 0.0));
 }
 
+fn assert_unsupported_biases_rejected(dir: &std::path::Path, bad_biases: &[&str]) {
+    for &bad_bias in bad_biases {
+        let bad_path = dir.join(format!("{bad_bias}.gguf"));
+        add_dense_blk0_weights(base_dense_gguf("qwen2", 128), GgmlType::Q4_K)
+            .tensor(
+                bad_bias,
+                vec![256],
+                GgmlType::F32,
+                encode_f32_bytes(&[0.1; 256]),
+            )
+            .write_to(&bad_path);
+        let err = inspect_model_path(&bad_path).unwrap_err().to_string();
+        assert!(err.contains(bad_bias), "{err}");
+    }
+}
+
 #[test]
 fn qwen2_qkv_bias_promotes_to_q8_and_unsupported_biases_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let ok_path = dir.path().join("qwen2_bias.gguf");
 
-    base_dense_gguf("qwen2", 128)
-        .zero_tensor("blk.0.attn_q.weight", vec![256, 256], GgmlType::Q4_K)
-        .zero_tensor("blk.0.attn_k.weight", vec![256, 256], GgmlType::Q4_K)
-        .zero_tensor("blk.0.attn_v.weight", vec![256, 256], GgmlType::Q4_K)
+    add_dense_blk0_weights(base_dense_gguf("qwen2", 128), GgmlType::Q4_K)
         .tensor(
             "blk.0.attn_q.bias",
             vec![256],
@@ -259,10 +304,6 @@ fn qwen2_qkv_bias_promotes_to_q8_and_unsupported_biases_are_rejected() {
             GgmlType::F32,
             encode_f32_bytes(&[1.0f32; 256]),
         )
-        .zero_tensor("blk.0.attn_output.weight", vec![256, 256], GgmlType::Q4_K)
-        .zero_tensor("blk.0.ffn_gate.weight", vec![256, 256], GgmlType::Q4_K)
-        .zero_tensor("blk.0.ffn_up.weight", vec![256, 256], GgmlType::Q4_K)
-        .zero_tensor("blk.0.ffn_down.weight", vec![256, 256], GgmlType::Q4_K)
         .write_to(&ok_path);
 
     let manifest = inspect_model_path(&ok_path).unwrap();
@@ -288,48 +329,29 @@ fn qwen2_qkv_bias_promotes_to_q8_and_unsupported_biases_are_rejected() {
         .expect("qkv bias");
     assert_eq!(bias_f16.len(), 768 * 2);
 
-    // Unsupported `attn_output.bias` and `ffn_down.bias` must be rejected explicitly.
-    for bad_bias in ["blk.0.attn_output.bias", "blk.0.ffn_down.bias"] {
-        let bad_path = dir.path().join(format!("{bad_bias}.gguf"));
-        base_dense_gguf("qwen2", 128)
-            .zero_tensor("blk.0.attn_q.weight", vec![256, 256], GgmlType::Q4_K)
-            .zero_tensor("blk.0.attn_k.weight", vec![256, 256], GgmlType::Q4_K)
-            .zero_tensor("blk.0.attn_v.weight", vec![256, 256], GgmlType::Q4_K)
-            .zero_tensor("blk.0.attn_output.weight", vec![256, 256], GgmlType::Q4_K)
-            .zero_tensor("blk.0.ffn_gate.weight", vec![256, 256], GgmlType::Q4_K)
-            .zero_tensor("blk.0.ffn_up.weight", vec![256, 256], GgmlType::Q4_K)
-            .zero_tensor("blk.0.ffn_down.weight", vec![256, 256], GgmlType::Q4_K)
-            .tensor(
-                bad_bias,
-                vec![256],
-                GgmlType::F32,
-                encode_f32_bytes(&[0.1; 256]),
-            )
-            .write_to(&bad_path);
-        let err = inspect_model_path(&bad_path).unwrap_err().to_string();
-        assert!(err.contains(bad_bias), "{err}");
+    assert_unsupported_biases_rejected(
+        dir.path(),
+        &["blk.0.attn_output.bias", "blk.0.ffn_down.bias"],
+    );
+}
+
+fn make_row_tagged_q40(rows: usize, scale_mult: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rows * 8 * 18);
+    let nibs = [9u8; 32]; // (9 - 8) = +1 -> weight == d
+    for r in 0..rows {
+        let d = f16::from_f32(((r + 1) as f32) * scale_mult);
+        let blk = encode_q4_0_block(d, &nibs);
+        for _ in 0..8 {
+            out.extend_from_slice(&blk);
+        }
     }
+    out
 }
 
 #[test]
 fn llama_rope_unpermute_llama3_scaling_and_qk_norm_conflict_guard() {
     let dir = tempfile::tempdir().unwrap();
     let llama_path = dir.path().join("llama31.gguf");
-
-    // Encode distinct per-row values in Q, K, and V (`Q4_0`) to verify Q & K un-permute while V stays intact.
-    let make_row_tagged_q40 = |rows: usize, scale_mult: f32| -> Vec<u8> {
-        let mut out = Vec::with_capacity(rows * 8 * 18);
-        let mut nibs = [0u8; 32];
-        nibs.fill(9); // (9 - 8) = +1 -> weight == d
-        for r in 0..rows {
-            let d = f16::from_f32(((r + 1) as f32) * scale_mult);
-            let blk = encode_q4_0_block(d, &nibs);
-            for _ in 0..8 {
-                out.extend_from_slice(&blk);
-            }
-        }
-        out
-    };
 
     base_dense_gguf("llama", 128)
         .kv_str("llama.rope.scaling.type", "llama3")
@@ -381,12 +403,9 @@ fn llama_rope_unpermute_llama3_scaling_and_qk_norm_conflict_guard() {
         panic!("expected W4a16G32Asym QKV");
     };
     let unpacked = dequantize_unpack_w4a16_g32_asym(&qw, &sc, 768, 256).unwrap();
-    // Q NeoX row 1 comes from GGUF row 2 (`(2+1)*0.25 = 0.75`); Q NeoX row 64 comes from GGUF row 1 (`(1+1)*0.25 = 0.5`).
     assert_eq!(unpacked[256], 0.75);
     assert_eq!(unpacked[64 * 256], 0.5);
-    // K starts at row 256: K NeoX row 1 comes from K GGUF row 2 (`(2+1)*0.5 = 1.5`).
     assert_eq!(unpacked[(256 + 1) * 256], 1.5);
-    // V starts at row 512 and is NEVER RoPE-permuted: V row 1 is `(1+1)*1.0 = 2.0`.
     assert_eq!(unpacked[(512 + 1) * 256], 2.0);
 
     // Combining `llama` interleaved RoPE with `attn_q_norm`/`attn_k_norm` must fail validation.
@@ -426,7 +445,6 @@ fn qwen3moe_scans_all_layers_for_expert_quant_and_unifies_mixed_experts_to_w4a16
             .kv_u32("qwen3moe.expert_used_count", 2)
             .zero_tensor("token_embd.weight", vec![256, 128], GgmlType::Q8_0)
             .zero_tensor("output_norm.weight", vec![256], GgmlType::F32)
-            // Layer 0: Q4_K experts
             .zero_tensor("blk.0.attn_norm.weight", vec![256], GgmlType::F32)
             .zero_tensor("blk.0.attn_q.weight", vec![256, 256], GgmlType::Q4_K)
             .zero_tensor("blk.0.attn_k.weight", vec![256, 256], GgmlType::Q4_K)
@@ -449,7 +467,6 @@ fn qwen3moe_scans_all_layers_for_expert_quant_and_unifies_mixed_experts_to_w4a16
                 vec![256, 256, 2],
                 GgmlType::Q4_K,
             )
-            // Layer 1: IQ4_XS fused gate_up + `layer1_down_type` down
             .zero_tensor("blk.1.attn_norm.weight", vec![256], GgmlType::F32)
             .zero_tensor("blk.1.attn_q.weight", vec![256, 256], GgmlType::Q4_K)
             .zero_tensor("blk.1.attn_k.weight", vec![256, 256], GgmlType::Q4_K)
@@ -469,7 +486,6 @@ fn qwen3moe_scans_all_layers_for_expert_quant_and_unifies_mixed_experts_to_w4a16
             )
     };
 
-    // Layer 1 `Q6_K` down + `IQ4_XS` gate_up unifies cleanly to `W4A16G32Asym`.
     build_moe(GgmlType::Q6_K).write_to(&moe_path);
     let manifest = inspect_model_path(&moe_path).unwrap();
     assert_eq!(manifest.family, ModelFamily::HybridMoe);
@@ -498,7 +514,6 @@ fn qwen3moe_scans_all_layers_for_expert_quant_and_unifies_mixed_experts_to_w4a16
         PackedExpertBank::W4a16G32Asym { num_experts: 2, .. }
     ));
 
-    // Layer 1 `Q2_K` down must be caught during Pass-1 multi-layer scan (even though Layer 0 is `Q4_K`!).
     let bad_moe_path = dir.path().join("qwen3moe_layer1_q2k.gguf");
     build_moe(GgmlType::Q2_K).write_to(&bad_moe_path);
     assert!(matches!(
@@ -507,54 +522,45 @@ fn qwen3moe_scans_all_layers_for_expert_quant_and_unifies_mixed_experts_to_w4a16
     ));
 }
 
-#[test]
-fn gpt_oss_deinterleaved_mxfp4_experts_k_padding_and_unsupported_arch_guards() {
-    let dir = tempfile::tempdir().unwrap();
-    let gpt_path = dir.path().join("gpt-oss.gguf");
-
-    // `hidden = 192` (`192 % 64 == 0`, `192 % 128 == 64` -> `pad_k = 256`, exact miniature of `2880 -> 2944`),
-    // `head_dim = 64`, `n_heads = 4` (`q_dim = 256`), `n_kv = 2` (`kv_dim = 128`), `inter = 64`, `num_experts = 2`.
+fn make_gpt_oss_mxfp4_exps() -> (Vec<u8>, Vec<f32>) {
     let mut gu_exps = Vec::with_capacity(2 * 128 * (192 / 32) * 17);
     for e in 0..2usize {
-        // Gate rows `0..64` have nibble 4 (`2.0`); Up rows `64..128` have nibble 12 (`-2.0`).
         for r in 0..128usize {
             let nib = if r < 64 { 4u8 } else { 12u8 };
-            let scale_e = 127 + (e as u8); // e=0 -> 1.0, e=1 -> 2.0
+            let scale_e = 127 + (e as u8);
             for _ in 0..(192 / 32) {
                 gu_exps.extend_from_slice(&encode_mxfp4_block(scale_e, &[nib; 32]));
             }
         }
     }
-    // Non-interleaved `ffn_gate_up_exps.bias`: per expert `[gate(64) = 1.5, up(64) = -0.5]`.
     let mut gu_bias = Vec::with_capacity(2 * 128);
     for _ in 0..2 {
         gu_bias.extend(std::iter::repeat_n(1.5f32, 64));
         gu_bias.extend(std::iter::repeat_n(-0.5f32, 64));
     }
+    (gu_exps, gu_bias)
+}
 
-    GgufBuilder::v3()
-        .kv_str("general.architecture", "gpt-oss")
-        .kv_u32("gpt-oss.block_count", 1)
-        .kv_u32("gpt-oss.embedding_length", 192)
-        .kv_u32("gpt-oss.expert_feed_forward_length", 64)
-        .kv_u32("gpt-oss.attention.head_count", 4)
-        .kv_u32("gpt-oss.attention.head_count_kv", 2)
-        .kv_u32("gpt-oss.attention.key_length", 64)
-        .kv_u32("gpt-oss.expert_count", 2)
-        .kv_u32("gpt-oss.expert_used_count", 2)
-        .kv_str("gpt-oss.rope.scaling.type", "yarn")
-        .kv_f32("gpt-oss.rope.scaling.factor", 32.0)
-        .zero_tensor("token_embd.weight", vec![192, 128], GgmlType::Q8_0)
-        .zero_tensor("output_norm.weight", vec![192], GgmlType::F32)
-        .zero_tensor("blk.0.attn_norm.weight", vec![192], GgmlType::F32)
-        .zero_tensor("blk.0.attn_q.weight", vec![192, 256], GgmlType::Q8_0)
-        .zero_tensor("blk.0.attn_k.weight", vec![192, 128], GgmlType::Q8_0)
-        .zero_tensor("blk.0.attn_v.weight", vec![192, 128], GgmlType::Q8_0)
-        .zero_tensor("blk.0.attn_output.weight", vec![256, 192], GgmlType::Q8_0)
+fn assert_unsupported_archs_rejected(dir: &std::path::Path, archs: &[&str]) {
+    for &bad_arch in archs {
+        let p = dir.join(format!("{bad_arch}.gguf"));
+        GgufBuilder::v3()
+            .kv_str("general.architecture", bad_arch)
+            .write_to(&p);
+        assert!(inspect_model_path(&p).is_err(), "{bad_arch} must error");
+    }
+}
+
+#[test]
+fn gpt_oss_deinterleaved_mxfp4_experts_k_padding_and_unsupported_arch_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let gpt_path = dir.path().join("gpt-oss.gguf");
+    let (gu_exps, gu_bias) = make_gpt_oss_mxfp4_exps();
+
+    base_gpt_oss_gguf()
         .zero_tensor("blk.0.attn_output.bias", vec![192], GgmlType::F32)
         .zero_tensor("blk.0.attn_sinks.weight", vec![4], GgmlType::F32)
         .zero_tensor("blk.0.ffn_norm.weight", vec![192], GgmlType::F32)
-        .zero_tensor("blk.0.ffn_gate_inp.weight", vec![192, 2], GgmlType::F32)
         .zero_tensor("blk.0.ffn_gate_inp.bias", vec![2], GgmlType::F32)
         .tensor(
             "blk.0.ffn_gate_up_exps.weight",
@@ -607,24 +613,15 @@ fn gpt_oss_deinterleaved_mxfp4_experts_k_padding_and_unsupported_arch_guards() {
     let e0_gu =
         dequantize_unpack_mxfp4_g32(&ex.gu_qw[..e0_qw_len], &ex.gu_sc[..e0_sc_len], 128, 192)
             .unwrap();
-    // Tile 0 (rows 0..16) is Gate (`+2.0`), Tile 1 (rows 16..32) is Up (`-2.0`).
     assert_eq!(e0_gu[0], 2.0);
     assert_eq!(e0_gu[16 * 192], -2.0);
-    // Tile-interleaved bias: first 16 FP16 values are `1.5` (gate), next 16 are `-0.5` (up).
     let gu_b_bytes = ex.gu_bias_f16.expect("gu_bias_f16");
     let b0 = f16::from_le_bytes([gu_b_bytes[0], gu_b_bytes[1]]).to_f32();
     let b16 = f16::from_le_bytes([gu_b_bytes[32], gu_b_bytes[33]]).to_f32();
     assert_eq!(b0, 1.5);
     assert_eq!(b16, -0.5);
 
-    // `"glm4moe"` (non-MLA) and deferred Milestone-2 architectures must fail cleanly.
-    for bad_arch in ["glm4moe", "deepseek2", "qwen35", "qwen3next"] {
-        let p = dir.path().join(format!("{bad_arch}.gguf"));
-        GgufBuilder::v3()
-            .kv_str("general.architecture", bad_arch)
-            .write_to(&p);
-        assert!(inspect_model_path(&p).is_err(), "{bad_arch} must error");
-    }
+    assert_unsupported_archs_rejected(dir.path(), &["glm4moe", "deepseek2", "qwen35", "qwen3next"]);
 }
 
 #[test]
@@ -678,33 +675,14 @@ fn gpt_oss_post_attention_norm_fallback_bias_guard_and_original_context_length()
     let gpt_path = dir.path().join("gpt-oss-post-norm.gguf");
 
     let build_gpt_post_norm = || {
-        GgufBuilder::v3()
-            .kv_str("general.architecture", "gpt-oss")
-            .kv_u32("gpt-oss.block_count", 1)
-            .kv_u32("gpt-oss.embedding_length", 192)
-            .kv_u32("gpt-oss.expert_feed_forward_length", 64)
-            .kv_u32("gpt-oss.attention.head_count", 4)
-            .kv_u32("gpt-oss.attention.head_count_kv", 2)
-            .kv_u32("gpt-oss.attention.key_length", 64)
-            .kv_u32("gpt-oss.expert_count", 2)
-            .kv_u32("gpt-oss.expert_used_count", 2)
-            .kv_str("gpt-oss.rope.scaling.type", "yarn")
-            .kv_f32("gpt-oss.rope.scaling.factor", 32.0)
+        base_gpt_oss_gguf()
             .kv_u32("gpt-oss.rope.scaling.original_context_length", 2048)
-            .zero_tensor("token_embd.weight", vec![192, 128], GgmlType::Q8_0)
-            .zero_tensor("output_norm.weight", vec![192], GgmlType::F32)
-            .zero_tensor("blk.0.attn_norm.weight", vec![192], GgmlType::F32)
-            .zero_tensor("blk.0.attn_q.weight", vec![192, 256], GgmlType::Q8_0)
-            .zero_tensor("blk.0.attn_k.weight", vec![192, 128], GgmlType::Q8_0)
-            .zero_tensor("blk.0.attn_v.weight", vec![192, 128], GgmlType::Q8_0)
-            .zero_tensor("blk.0.attn_output.weight", vec![256, 192], GgmlType::Q8_0)
             .tensor(
                 "blk.0.post_attention_norm.weight",
                 vec![192],
                 GgmlType::F32,
                 encode_f32_bytes(&[1.375f32; 192]),
             )
-            .zero_tensor("blk.0.ffn_gate_inp.weight", vec![192, 2], GgmlType::F32)
             .zero_tensor(
                 "blk.0.ffn_gate_up_exps.weight",
                 vec![192, 128, 2],
@@ -757,20 +735,13 @@ fn llama_prebaked_rope_freqs_weight_loads_without_scaling_metadata_and_validates
     freqs[..8].fill(1.0);
     freqs[56..].fill(32.0);
 
-    base_dense_gguf("llama", 128)
+    add_dense_blk0_weights(base_dense_gguf("llama", 128), GgmlType::Q4_0)
         .tensor(
             "rope_freqs.weight",
             vec![64],
             GgmlType::F32,
             encode_f32_bytes(&freqs),
         )
-        .zero_tensor("blk.0.attn_q.weight", vec![256, 256], GgmlType::Q4_0)
-        .zero_tensor("blk.0.attn_k.weight", vec![256, 256], GgmlType::Q4_0)
-        .zero_tensor("blk.0.attn_v.weight", vec![256, 256], GgmlType::Q4_0)
-        .zero_tensor("blk.0.attn_output.weight", vec![256, 256], GgmlType::Q4_0)
-        .zero_tensor("blk.0.ffn_gate.weight", vec![256, 256], GgmlType::Q4_0)
-        .zero_tensor("blk.0.ffn_up.weight", vec![256, 256], GgmlType::Q4_0)
-        .zero_tensor("blk.0.ffn_down.weight", vec![256, 256], GgmlType::Q4_0)
         .write_to(&ok_path);
 
     let manifest = inspect_model_path(&ok_path).unwrap();
@@ -793,20 +764,13 @@ fn llama_prebaked_rope_freqs_weight_loads_without_scaling_metadata_and_validates
     let bad_rf_path = dir.path().join("llama32_bad_rope_freqs.gguf");
     let mut bad_freqs = freqs;
     bad_freqs[12] = 0.0;
-    base_dense_gguf("llama", 128)
+    add_dense_blk0_weights(base_dense_gguf("llama", 128), GgmlType::Q4_0)
         .tensor(
             "rope_freqs.weight",
             vec![64],
             GgmlType::F32,
             encode_f32_bytes(&bad_freqs),
         )
-        .zero_tensor("blk.0.attn_q.weight", vec![256, 256], GgmlType::Q4_0)
-        .zero_tensor("blk.0.attn_k.weight", vec![256, 256], GgmlType::Q4_0)
-        .zero_tensor("blk.0.attn_v.weight", vec![256, 256], GgmlType::Q4_0)
-        .zero_tensor("blk.0.attn_output.weight", vec![256, 256], GgmlType::Q4_0)
-        .zero_tensor("blk.0.ffn_gate.weight", vec![256, 256], GgmlType::Q4_0)
-        .zero_tensor("blk.0.ffn_up.weight", vec![256, 256], GgmlType::Q4_0)
-        .zero_tensor("blk.0.ffn_down.weight", vec![256, 256], GgmlType::Q4_0)
         .write_to(&bad_rf_path);
     assert!(inspect_model_path(&bad_rf_path).is_err());
 }

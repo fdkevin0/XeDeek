@@ -966,14 +966,18 @@ mod tests {
         );
     }
 
+    fn record_sse_delta(seen: &mut Vec<(bool, String)>, delta: SseDelta<'_>) {
+        match delta {
+            SseDelta::Reasoning(r) => seen.push((true, r.to_owned())),
+            SseDelta::Content(c) => seen.push((false, c.to_owned())),
+        }
+    }
+
     #[test]
     fn sse_accumulator_rejects_malformed_json_and_emits_reasoning_and_content_deltas() {
         let mut acc = SseAccumulator::default();
         let mut seen: Vec<(bool, String)> = Vec::new();
-        let mut cb = |delta: SseDelta<'_>| match delta {
-            SseDelta::Reasoning(r) => seen.push((true, r.to_owned())),
-            SseDelta::Content(c) => seen.push((false, c.to_owned())),
-        };
+        let mut cb = |delta: SseDelta<'_>| record_sse_delta(&mut seen, delta);
         acc.feed_line_with_delta(
             "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think \"}}]}",
             None,

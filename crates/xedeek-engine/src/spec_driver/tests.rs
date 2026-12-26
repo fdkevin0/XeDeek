@@ -350,161 +350,145 @@ fn prompt_lookup_only_indexes_and_matches_repeated_suffix() {
     assert_eq!(&batch[..=4], &[17, 18, 19, 20, 21]);
 }
 
-#[test]
-fn unified_loop_matches_target_only_greedy_across_full_partial_and_zero_acceptance() {
-    let vocab = 128;
-    let prompt = [3, 11, 19, 27];
-    let first_tok = 42;
-    let max_gen = 24;
-
-    // Baseline: pure target-only `M=1` decoding.
-    let mut ref_target = MockTarget::new(vocab, 64, &prompt);
-    let mut expected = vec![first_tok];
-    let mut cur_tok = first_tok;
-    let mut cur_pos = prompt.len();
-    while expected.len() < max_gen {
-        let (next, _) = ref_target.decode_one(cur_tok, cur_pos, false).unwrap();
-        expected.push(next);
-        cur_tok = next;
-        cur_pos += 1;
+fn greedy_baseline_tokens(prompt: &[i32], first_tok: i32, total_len: usize) -> Vec<i32> {
+    let mut target = MockTarget::new(128, 64, prompt);
+    let mut seq = vec![first_tok];
+    let (mut cur_tok, mut cur_pos) = (first_tok, prompt.len());
+    while seq.len() < total_len {
+        let (next, _) = target.decode_one(cur_tok, cur_pos, false).unwrap();
+        seq.push(next);
+        (cur_tok, cur_pos) = (next, cur_pos + 1);
     }
+    seq
+}
 
-    // Compare against 0% acceptance, partial acceptance, and 100% acceptance drafters.
-    for mode in [
-        MockDraftMode::Constant { k: 4, tok: 120 },
-        MockDraftMode::PartialMatch {
-            k: 4,
-            match_prefix: 2,
+fn run_greedy_spec_pair(
+    prompt: &[i32],
+    first_tok: i32,
+    max_gen: usize,
+    stops: StopTokens<'_>,
+    mode: MockDraftMode,
+) -> (Vec<i32>, Vec<i32>, SpeculativeStats, MockTarget) {
+    let mut pair = SpecPair::new(
+        MockTarget::new(128, 64, prompt),
+        MockDrafter::new(128, mode),
+    );
+    let mut lookup = PromptLookupIndex::new();
+    let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, false);
+    let (mut generated, mut recent, mut stats) =
+        (Vec::new(), Vec::new(), SpeculativeStats::default());
+    idx.begin(prompt, &mut generated, first_tok);
+    let mut streamed = vec![first_tok];
+    let mut state = SpecLoopState {
+        cur_tok: first_tok,
+        cur_pos: prompt.len(),
+        max_gen,
+        stops,
+        sampler: None,
+        recent: &mut recent,
+        generated: &mut generated,
+        stats: &mut stats,
+    };
+    let outcome = run_spec_loop(
+        &mut pair,
+        &mut idx,
+        &mut state,
+        |c| {
+            streamed.extend_from_slice(c);
+            true
         },
-        MockDraftMode::PartialMatch {
-            k: 5,
-            match_prefix: 5,
-        },
-    ] {
-        let mut pair = SpecPair::new(
-            MockTarget::new(vocab, 64, &prompt),
-            MockDrafter::new(vocab, mode),
+        || false,
+    )
+    .unwrap();
+    assert_eq!(outcome, SpecLoopOutcome::Finished);
+    (generated, streamed, stats, pair.target)
+}
+
+fn assert_greedy_modes_match(
+    prompt: &[i32],
+    first_tok: i32,
+    expected: &[i32],
+    modes: &[MockDraftMode],
+) {
+    for &mode in modes {
+        let (gen, streamed, _, target) = run_greedy_spec_pair(
+            prompt,
+            first_tok,
+            expected.len(),
+            StopTokens::new(-1, &[]),
+            mode,
         );
-        let mut lookup = PromptLookupIndex::new();
-        let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, false);
-        let mut generated = Vec::new();
-        idx.begin(&prompt, &mut generated, first_tok);
-        let mut recent = Vec::new();
-        let mut stats = SpeculativeStats::default();
-        let mut streamed = vec![first_tok];
-
-        let mut state = SpecLoopState {
-            cur_tok: first_tok,
-            cur_pos: prompt.len(),
-            max_gen,
-            stops: StopTokens::new(-1, &[]),
-            sampler: None,
-            recent: &mut recent,
-            generated: &mut generated,
-            stats: &mut stats,
-        };
-        let outcome = run_spec_loop(
-            &mut pair,
-            &mut idx,
-            &mut state,
-            |chunk| {
-                streamed.extend_from_slice(chunk);
-                true
-            },
-            || false,
-        )
-        .unwrap();
-
-        assert_eq!(outcome, SpecLoopOutcome::Finished);
-        assert_eq!(generated, expected);
-        assert_eq!(streamed, expected);
-        // Committed KV must contain exact `prompt + generated[..max_gen-1]` (all processed inputs).
-        assert_eq!(pair.target.kv_tokens.len(), prompt.len() + max_gen - 1);
-        assert_eq!(&pair.target.kv_tokens[..prompt.len()], &prompt);
+        assert_eq!((gen.as_slice(), streamed.as_slice()), (expected, expected));
+        assert_eq!(target.kv_tokens.len(), prompt.len() + expected.len() - 1);
+        assert_eq!(&target.kv_tokens[..prompt.len()], prompt);
         assert_eq!(
-            &pair.target.kv_tokens[prompt.len()..],
-            &expected[..max_gen - 1]
+            &target.kv_tokens[prompt.len()..],
+            &expected[..expected.len() - 1]
+        );
+    }
+}
+
+fn assert_stop_cases(
+    prompt: &[i32],
+    first_tok: i32,
+    seq: &[i32],
+    cases: &[(StopTokens<'_>, usize, bool)],
+) {
+    let mode = MockDraftMode::PartialMatch {
+        k: 4,
+        match_prefix: 4,
+    };
+    for &(stops, expected_len, expect_rollback) in cases {
+        let (gen, streamed, _, target) = run_greedy_spec_pair(prompt, first_tok, 16, stops, mode);
+        assert_eq!(
+            (gen.as_slice(), streamed.as_slice()),
+            (&seq[..expected_len], &seq[..expected_len])
+        );
+        assert_eq!(target.kv_tokens.len(), prompt.len() + expected_len - 1);
+        assert_eq!(
+            !target.rollback_events.is_empty(),
+            expect_rollback,
+            "stop at len={expected_len}"
         );
     }
 }
 
 #[test]
-fn unified_loop_truncates_on_primary_and_secondary_stops_and_rolls_back_kv() {
-    let vocab = 128;
+fn unified_loop_matches_target_only_greedy_across_full_partial_and_zero_acceptance() {
     let prompt = [3, 11, 19, 27];
-    let first_tok = 42;
-
-    // Discover the exact greedy sequence first so we can place primary & secondary stops.
-    let mut probe_target = MockTarget::new(vocab, 64, &prompt);
-    let mut seq = vec![first_tok];
-    let mut tok = first_tok;
-    for step in 0..10 {
-        let (next, _) = probe_target
-            .decode_one(tok, prompt.len() + step, false)
-            .unwrap();
-        seq.push(next);
-        tok = next;
-    }
-    let stop_at_idx_3 = seq[3]; // mid-burst (3 emitted out of 5 verified -> 2 rolled back)
-    let stop_at_idx_4 = seq[4]; // mid-burst (4 emitted out of 5 verified -> 1 rolled back)
-    let stop_at_idx_5 = seq[5]; // bonus token (5 emitted out of 5 verified -> 0 rolled back)
-
-    for (stops, expected_len, expect_rollback) in [
-        (StopTokens::new(stop_at_idx_3, &[]), 4usize, true),
-        (StopTokens::new(-1, &[stop_at_idx_4]), 5usize, true),
-        (StopTokens::new(-1, &[stop_at_idx_5]), 6usize, false),
-    ] {
-        let mut pair = SpecPair::new(
-            MockTarget::new(vocab, 64, &prompt),
-            MockDrafter::new(
-                vocab,
-                MockDraftMode::PartialMatch {
-                    k: 4,
-                    match_prefix: 4,
-                },
-            ),
-        );
-        let mut lookup = PromptLookupIndex::new();
-        let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, false);
-        let mut generated = Vec::new();
-        idx.begin(&prompt, &mut generated, first_tok);
-        let mut recent = Vec::new();
-        let mut stats = SpeculativeStats::default();
-        let mut streamed = vec![first_tok];
-
-        let mut state = SpecLoopState {
-            cur_tok: first_tok,
-            cur_pos: prompt.len(),
-            max_gen: 16,
-            stops,
-            sampler: None,
-            recent: &mut recent,
-            generated: &mut generated,
-            stats: &mut stats,
-        };
-        let outcome = run_spec_loop(
-            &mut pair,
-            &mut idx,
-            &mut state,
-            |chunk| {
-                streamed.extend_from_slice(chunk);
-                true
+    let expected = greedy_baseline_tokens(&prompt, 42, 24);
+    assert_greedy_modes_match(
+        &prompt,
+        42,
+        &expected,
+        &[
+            MockDraftMode::Constant { k: 4, tok: 120 },
+            MockDraftMode::PartialMatch {
+                k: 4,
+                match_prefix: 2,
             },
-            || false,
-        )
-        .unwrap();
+            MockDraftMode::PartialMatch {
+                k: 5,
+                match_prefix: 5,
+            },
+        ],
+    );
+}
 
-        assert_eq!(outcome, SpecLoopOutcome::Finished);
-        assert_eq!(generated, &seq[..expected_len]);
-        assert_eq!(streamed, &seq[..expected_len]);
-        // Target KV must roll back all unemitted positions past the stop token.
-        assert_eq!(pair.target.kv_tokens.len(), prompt.len() + expected_len - 1);
-        assert_eq!(
-            !pair.target.rollback_events.is_empty(),
-            expect_rollback,
-            "expected rollback={expect_rollback} for stop at len={expected_len}"
-        );
-    }
+#[test]
+fn unified_loop_truncates_on_primary_and_secondary_stops_and_rolls_back_kv() {
+    let prompt = [3, 11, 19, 27];
+    let seq = greedy_baseline_tokens(&prompt, 42, 11);
+    assert_stop_cases(
+        &prompt,
+        42,
+        &seq,
+        &[
+            (StopTokens::new(seq[3], &[]), 4, true),
+            (StopTokens::new(-1, &[seq[4]]), 5, true),
+            (StopTokens::new(-1, &[seq[5]]), 6, false),
+        ],
+    );
 }
 
 fn init_mock_stochastic_spec(
@@ -647,50 +631,25 @@ fn unified_loop_preserves_stochastic_sampler_rng_continuity_across_yield_and_res
 
 #[test]
 fn unified_loop_rolls_back_rejected_drafts_on_zero_and_partial_acceptance() {
-    let vocab = 128;
     let prompt = [1, 2, 3];
-    let first_tok = 10;
-    let mut pair = SpecPair::new(
-        MockTarget::new(vocab, 64, &prompt),
-        MockDrafter::new(vocab, MockDraftMode::Scripted(&[121, 122, 123, 124])),
+    let (generated, _, stats, target) = run_greedy_spec_pair(
+        &prompt,
+        10,
+        6,
+        StopTokens::new(-1, &[]),
+        MockDraftMode::Scripted(&[121, 122, 123, 124]),
     );
-    let mut lookup = PromptLookupIndex::new();
-    let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, false);
-    let mut generated = Vec::new();
-    idx.begin(&prompt, &mut generated, first_tok);
-    let mut recent = Vec::new();
-    let mut stats = SpeculativeStats::default();
-    let mut state = SpecLoopState {
-        cur_tok: first_tok,
-        cur_pos: prompt.len(),
-        max_gen: 6,
-        stops: StopTokens::new(-1, &[]),
-        sampler: None,
-        recent: &mut recent,
-        generated: &mut generated,
-        stats: &mut stats,
-    };
-    let outcome = run_spec_loop(&mut pair, &mut idx, &mut state, |_| true, || false).unwrap();
-    assert_eq!(outcome, SpecLoopOutcome::Finished);
     assert_eq!(stats.total_draft_accepted, 0);
     // 5 rounds with clamped `k = [4, 4, 3, 2, 1]`, each emitting 1 correction token and
     // rolling back all `k` rejected draft positions.
-    let expected_rolled_back = [4usize, 4, 3, 2, 1];
-    assert_eq!(
-        pair.target.rollback_events.len(),
-        expected_rolled_back.len()
-    );
-    for (&(_pos_before, emitted, rolled_back), &expected_rb) in pair
-        .target
+    let emitted_and_rolled_back: Vec<_> = target
         .rollback_events
         .iter()
-        .zip(expected_rolled_back.iter())
-    {
-        assert_eq!(emitted, 1);
-        assert_eq!(rolled_back, expected_rb);
-    }
+        .map(|&(_pos_before, emitted, rolled_back)| (emitted, rolled_back))
+        .collect();
     assert_eq!(
-        pair.target.kv_tokens.len(),
-        prompt.len() + generated.len() - 1
+        emitted_and_rolled_back,
+        vec![(1, 4), (1, 4), (1, 3), (1, 2), (1, 1)]
     );
+    assert_eq!(target.kv_tokens.len(), prompt.len() + generated.len() - 1);
 }

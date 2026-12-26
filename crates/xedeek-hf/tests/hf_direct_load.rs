@@ -253,7 +253,7 @@ fn inspect_hf_dir_detects_qwen38_flash_next_ple_mtp_vision_and_fingerprint() {
 }
 
 #[test]
-fn inspect_hf_dir_detects_inkling_and_dflash2_draft() {
+fn inspect_hf_dir_detects_inkling_looped_moe_and_nvfp4_experts() {
     let cfg = r#"{
         "architectures": ["Inkling2LoopForConditionalGeneration"], "model_type": "inkling2_loop",
         "text_config": {
@@ -329,7 +329,10 @@ fn inspect_hf_dir_detects_inkling_and_dflash2_draft() {
         &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0][..]
     );
     assert_eq!(dn_bank.global_scales(), &[0.25, 0.5, 0.75, 1.0][..]);
+}
 
+#[test]
+fn inspect_hf_draft_dir_detects_dflash2_and_qwen4_is_causal() {
     let draft_cfg = r#"{
         "architectures": ["DFlashDraftModel"], "model_type": "dflash_qwen3",
         "hidden_size": 256, "num_hidden_layers": 2, "num_attention_heads": 4,
@@ -467,17 +470,13 @@ fn native_experts_check_every_projection_and_prefer_fused_sources() {
     assert!(matches!(err, xedeek_hf::HfError::UnsupportedDtype(_)));
 }
 
-#[test]
-fn load_linear_fusions_moe_dhc_and_ple_roundtrip_end_to_end() {
+fn write_fusions_and_ple_fixture() -> (TempDir, Vec<f32>) {
     let (gate_mat, up_mat, dn_mat) = (
         det_mat(128, 128, 0.4),
         det_mat(128, 128, 0.4),
         det_mat(128, 128, 0.4),
     );
     let ple_shard = det_mat(16, 16, 0.5);
-    let (nv_qw, nv_sc, nv_gs) = quantize_pack_nvfp4_g16(&det_mat(32, 128, 0.5), 32, 128).unwrap();
-    assert!(!nv_qw.is_empty() && !nv_sc.is_empty() && nv_gs > 0.0);
-
     let p = "model.layers.1.ple";
     let e = "model.layers.0.mlp.experts";
     let dir = write_hf_dir(
@@ -528,6 +527,15 @@ fn load_linear_fusions_moe_dhc_and_ple_roundtrip_end_to_end() {
             ),
         ],
     );
+    (dir, ple_shard)
+}
+
+#[test]
+fn load_linear_fusions_and_moe_expert_banks_roundtrip() {
+    let (nv_qw, nv_sc, nv_gs) = quantize_pack_nvfp4_g16(&det_mat(32, 128, 0.5), 32, 128).unwrap();
+    assert!(!nv_qw.is_empty() && !nv_sc.is_empty() && nv_gs > 0.0);
+
+    let (dir, _) = write_fusions_and_ple_fixture();
     let loader = SafetensorsLoader::open(dir.path()).unwrap();
     let w4 = TensorDType::W4A16G128;
 
@@ -580,6 +588,12 @@ fn load_linear_fusions_moe_dhc_and_ple_roundtrip_end_to_end() {
             .len(),
         128 * 128
     );
+}
+
+#[test]
+fn load_dynamic_hc_and_ple_ram_tables_roundtrip() {
+    let (dir, ple_shard) = write_fusions_and_ple_fixture();
+    let loader = SafetensorsLoader::open(dir.path()).unwrap();
 
     let dhc = load_dynamic_hc(&loader, "hc", false, true).unwrap();
     assert_eq!(
@@ -593,7 +607,7 @@ fn load_linear_fusions_moe_dhc_and_ple_roundtrip_end_to_end() {
     );
 
     let span = loader
-        .tensor_file_span(&format!("{p}.ple_embedding.ngram_embedding.shard_0.weight"))
+        .tensor_file_span("model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight")
         .unwrap();
     let hf_ple = HfPleMeta {
         proj_dtype: TensorDType::W4A16G128,
@@ -800,9 +814,18 @@ fn load_tensor_f16_bytes_applies_fp8_weight_scale_inv_and_scalar_scale() {
     assert_approx(f16_at(&a, 3), 0.25, 1e-3);
 }
 
+const DHC_AUTOROUND_CFG: &str = r#"{
+    "model_type": "qwen3_next", "num_hidden_layers": 2, "hidden_size": 128,
+    "num_attention_heads": 1, "num_key_value_heads": 1, "head_dim": 128, "vocab_size": 256,
+    "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 128,
+    "linear_num_key_heads": 1, "linear_num_value_heads": 2, "linear_value_head_dim": 128,
+    "hc_count": 4, "hc_lowrank": 128, "ple_layer_ids": [2],
+    "ngram_size": 3, "heads_per_ngram": 8, "ple_embed_dim": 128,
+    "quantization_config": {"quant_method": "auto-round", "bits": 4, "group_size": 128, "sym": true}
+}"#;
+
 #[test]
-fn dhc_and_ple_support_fp8_scales_and_prequant_autoround() {
-    // 1. Blockwise FP8 DHC + FP8 PLE key/value projections.
+fn dhc_and_ple_support_blockwise_fp8_scales() {
     let fp8_entries = fp8_batch(&[
         (
             "hc.input_mix_weight_down",
@@ -852,17 +875,10 @@ fn dhc_and_ple_support_fp8_scales_and_prequant_autoround() {
         0.05,
     );
     assert_approx(f16_at(&dhc_fp8.inject_f16.unwrap(), 0), 0.75, 1e-3);
+}
 
-    // 2. Pre-quantized AutoRound DHC + PLE projections.
-    let cfg = r#"{
-        "model_type": "qwen3_next", "num_hidden_layers": 2, "hidden_size": 128,
-        "num_attention_heads": 1, "num_key_value_heads": 1, "head_dim": 128, "vocab_size": 256,
-        "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 128,
-        "linear_num_key_heads": 1, "linear_num_value_heads": 2, "linear_value_head_dim": 128,
-        "hc_count": 4, "hc_lowrank": 128, "ple_layer_ids": [2],
-        "ngram_size": 3, "heads_per_ngram": 8, "ple_embed_dim": 128,
-        "quantization_config": {"quant_method": "auto-round", "bits": 4, "group_size": 128, "sym": true}
-    }"#;
+#[test]
+fn dhc_and_ple_support_prequant_autoround_and_mixed_layers() {
     let hc = "model.layers.0.attn_hyper_connection";
     let mut ar_entries = ar_batch(&[
         (&format!("{hc}.input_mix_weight_down"), 128, 512, 10, 0.25),
@@ -881,7 +897,7 @@ fn dhc_and_ple_support_fp8_scales_and_prequant_autoround() {
         "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
         &[4, 8],
     ));
-    let ar_dir = write_hf_dir(Some(cfg), &ar_entries);
+    let ar_dir = write_hf_dir(Some(DHC_AUTOROUND_CFG), &ar_entries);
 
     let m = inspect_hf_dir(ar_dir.path()).unwrap();
     assert_eq!(m.family, ModelFamily::FlashNextMoe);
@@ -902,8 +918,7 @@ fn dhc_and_ple_support_fp8_scales_and_prequant_autoround() {
         1e-4,
     );
 
-    // 3. AutoRound checkpoint keeping DHC blocks in BF16 preserves Q8_0 per block while PLE stays W4;
-    //    mixed attn/mlp, mixed down/up, and heterogeneous layer-0 W4 vs layer-1 Q8 are all tracked.
+    // Mixed attn/mlp, mixed down/up, and heterogeneous layer-0 W4 vs layer-1 Q8 are all tracked.
     let hc0_a = "model.layers.0.attn_hyper_connection";
     let hc0_m = "model.layers.0.mlp_hyper_connection";
     let hc1_a = "model.layers.1.attn_hyper_connection";
@@ -911,7 +926,6 @@ fn dhc_and_ple_support_fp8_scales_and_prequant_autoround() {
     let fhc = "model.hyper_connection_mixer";
     let mut mixed = ar_batch(&[
         ("model.layers.0.mlp.experts.0.down_proj", 128, 128, 10, 0.25),
-        // Layer 0: attn_dhc fully pre-quantized W4; mlp_dhc mixed (down W4 + up BF16 -> Q8_0).
         (
             &format!("{hc0_a}.input_mix_weight_down"),
             128,
@@ -927,7 +941,6 @@ fn dhc_and_ple_support_fp8_scales_and_prequant_autoround() {
             10,
             0.25,
         ),
-        // Layer 1: attn_dhc BF16 -> Q8_0; mlp_dhc fully pre-quantized W4 -> W4A16G128.
         (
             &format!("{hc1_m}.input_mix_weight_down"),
             128,
@@ -950,7 +963,7 @@ fn dhc_and_ple_support_fp8_scales_and_prequant_autoround() {
             &[4, 8],
         ),
     ]);
-    let mixed_dir = write_hf_dir(Some(cfg), &mixed);
+    let mixed_dir = write_hf_dir(Some(DHC_AUTOROUND_CFG), &mixed);
     let mm = inspect_hf_dir(mixed_dir.path()).unwrap();
     assert_eq!(mm.layer_dhc[0].unwrap().dtype, TensorDType::W4A16G128);
     assert_eq!(mm.layer_mlp_dhc[0].unwrap().dtype, TensorDType::Q8_0);
@@ -958,8 +971,10 @@ fn dhc_and_ple_support_fp8_scales_and_prequant_autoround() {
     assert_eq!(mm.layer_mlp_dhc[1].unwrap().dtype, TensorDType::W4A16G128);
     assert_eq!(mm.final_dhc.unwrap().dtype, TensorDType::Q8_0);
     assert_eq!(mm.ple_meta.unwrap().proj_dtype, TensorDType::W4A16G128);
+}
 
-    // 4. Non-128-aligned lowrank (32 -> up_k_pad=128) keeps direct down path without FP32 roundtrip.
+#[test]
+fn dhc_non_128_lowrank_pads_up_k_to_128() {
     let pad_entries = [
         bf16_fill("hc32.input_mix_weight_down.weight", &[32, 512], 0.5),
         bf16_fill("hc32.input_mix_weight_up.weight", &[512, 32], 0.25),
@@ -1059,17 +1074,26 @@ fn inspect_qwen38_flash_next_180b_manifest_full_geometry() {
     );
 }
 
+const LLAMA3_CFG: &str = r#"{
+    "architectures": ["LlamaForCausalLM"], "model_type": "llama",
+    "num_hidden_layers": 32, "hidden_size": 4096, "intermediate_size": 14336,
+    "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
+    "vocab_size": 128256, "max_position_embeddings": 131072, "rms_norm_eps": 1e-5,
+    "rope_theta": 500000.0, "attention_bias": false, "mlp_bias": false, "tie_word_embeddings": false,
+    "quantization_config": {"quant_method": "auto-round", "bits": 4, "group_size": 128, "sym": true}
+}"#;
+
+const MISTRAL_CFG: &str = r#"{
+    "architectures": ["MistralForCausalLM"], "model_type": "mistral",
+    "num_hidden_layers": 40, "hidden_size": 5120, "intermediate_size": 32768,
+    "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
+    "vocab_size": 131072, "max_position_embeddings": 32768, "rms_norm_eps": 1e-5,
+    "rope_theta": 100000000.0, "sliding_window": null,
+    "quantization_config": {"quant_method": "gptq", "bits": 4, "group_size": 128, "sym": true, "desc_act": false}
+}"#;
+
 #[test]
-fn inspect_llama3_and_mistral_dense_manifests_and_boundary_rejections() {
-    // 1. Llama-3.1-8B-Instruct
-    let llama_cfg = r#"{
-        "architectures": ["LlamaForCausalLM"], "model_type": "llama",
-        "num_hidden_layers": 32, "hidden_size": 4096, "intermediate_size": 14336,
-        "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
-        "vocab_size": 128256, "max_position_embeddings": 131072, "rms_norm_eps": 1e-5,
-        "rope_theta": 500000.0, "attention_bias": false, "mlp_bias": false, "tie_word_embeddings": false,
-        "quantization_config": {"quant_method": "auto-round", "bits": 4, "group_size": 128, "sym": true}
-    }"#;
+fn inspect_llama3_bf16_fp8_and_mistral_dense_manifests() {
     let mut llama_entries = vec![
         bf16_0("model.embed_tokens.weight", &[16, 128]),
         bf16_fill("model.layers.0.input_layernorm.weight", &[128], 1.0),
@@ -1079,7 +1103,7 @@ fn inspect_llama3_and_mistral_dense_manifests_and_boundary_rejections() {
         ("model.layers.0.self_attn.k_proj", 128, 128, 10, 0.25),
         ("model.layers.0.self_attn.v_proj", 128, 128, 10, 0.25),
     ]));
-    let llama_dir = write_hf_dir(Some(llama_cfg), &llama_entries);
+    let llama_dir = write_hf_dir(Some(LLAMA3_CFG), &llama_entries);
 
     let lm = inspect_hf_dir(llama_dir.path()).unwrap();
     assert_eq!(
@@ -1104,7 +1128,6 @@ fn inspect_llama3_and_mistral_dense_manifests_and_boundary_rejections() {
         (TensorDType::W4A16G128, 384, 128)
     );
 
-    // 2. Llama-3 FP8 checkpoint
     let llama_fp8_dir = write_hf_dir(
         Some(
             r#"{"model_type": "llama", "num_hidden_layers": 2, "hidden_size": 256, "intermediate_size": 512, "num_attention_heads": 2, "num_key_value_heads": 2, "vocab_size": 128256, "rope_parameters": {"rope_theta": 500000.0}}"#,
@@ -1133,17 +1156,8 @@ fn inspect_llama3_and_mistral_dense_manifests_and_boundary_rejections() {
     .unwrap();
     assert_eq!(q_fp8.dtype(), TensorDType::W4A16G128);
 
-    // 3. Mistral-Small-24B
-    let mistral_cfg = r#"{
-        "architectures": ["MistralForCausalLM"], "model_type": "mistral",
-        "num_hidden_layers": 40, "hidden_size": 5120, "intermediate_size": 32768,
-        "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
-        "vocab_size": 131072, "max_position_embeddings": 32768, "rms_norm_eps": 1e-5,
-        "rope_theta": 100000000.0, "sliding_window": null,
-        "quantization_config": {"quant_method": "gptq", "bits": 4, "group_size": 128, "sym": true, "desc_act": false}
-    }"#;
     let mistral_dir = write_hf_dir(
-        Some(mistral_cfg),
+        Some(MISTRAL_CFG),
         &[bf16_0("model.embed_tokens.weight", &[16, 128])],
     );
     let mm = inspect_hf_dir(mistral_dir.path()).unwrap();
@@ -1152,31 +1166,41 @@ fn inspect_llama3_and_mistral_dense_manifests_and_boundary_rejections() {
         (ModelFamily::Qwen3Dense, 128, 5120)
     );
     assert!(!mm.config.mixer.has_qk_norm);
+}
 
-    // 4. Explicit boundary rejections
+#[test]
+fn inspect_llama3_and_mistral_reject_unsupported_boundaries() {
+    let llama_dir = write_hf_dir(
+        Some(LLAMA3_CFG),
+        &[bf16_0("model.embed_tokens.weight", &[16, 128])],
+    );
+    let mistral_dir = write_hf_dir(
+        Some(MISTRAL_CFG),
+        &[bf16_0("model.embed_tokens.weight", &[16, 128])],
+    );
     assert_cfg_err(
         mistral_dir.path(),
-        &mistral_cfg.replace("\"sliding_window\": null", "\"sliding_window\": 4096"),
+        &MISTRAL_CFG.replace("\"sliding_window\": null", "\"sliding_window\": 4096"),
         "sliding_window",
     );
     assert_cfg_err(
         llama_dir.path(),
-        &llama_cfg.replace("\"head_dim\": 128", "\"head_dim\": 64"),
+        &LLAMA3_CFG.replace("\"head_dim\": 128", "\"head_dim\": 64"),
         "head_dim=128",
     );
     assert_cfg_err(
         llama_dir.path(),
-        &llama_cfg.replace("\"attention_bias\": false", "\"attention_bias\": true"),
+        &LLAMA3_CFG.replace("\"attention_bias\": false", "\"attention_bias\": true"),
         "attention_bias",
     );
     assert_cfg_err(
         llama_dir.path(),
-        &llama_cfg.replace("\"mlp_bias\": false", "\"mlp_bias\": true"),
+        &LLAMA3_CFG.replace("\"mlp_bias\": false", "\"mlp_bias\": true"),
         "mlp_bias",
     );
     assert_cfg_err(
         mistral_dir.path(),
-        &mistral_cfg.replace("\"model_type\": \"mistral\"", "\"model_type\": \"mixtral\""),
+        &MISTRAL_CFG.replace("\"model_type\": \"mistral\"", "\"model_type\": \"mixtral\""),
         "unsupported",
     );
 }

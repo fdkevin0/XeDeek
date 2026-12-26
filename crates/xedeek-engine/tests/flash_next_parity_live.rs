@@ -26,6 +26,7 @@ fn gate2_zero_sycl_dynamic_linkage_ldd() {
 }
 
 #[test]
+#[ignore = "requires live Intel Arc A770 GPU / local model weights"]
 fn gate2_r60_180b_greedy_32_token_parity_live() {
     let Some(model_path) = require_hf_model("qwen3.8-flash-next") else {
         return;
