@@ -4,11 +4,12 @@
 //! while preserving isolated `#[target_feature]` and `#[inline(never)]` boundaries so hot
 //! AVX-512 and AVX2 inner loops maintain zero ZMM/YMM register spills.
 
+use xedeek_core::quant::f16_bits_to_f32;
+
 use crate::simd_util::swiglu_f16_round_scalar;
 use crate::types::{CpuMoeIsa, MoeWeightFormat};
 use crate::w3a16_avx512::W3A16Kernel;
-use crate::w4a16_avx512::W4A16Kernel;
-use crate::w4a16_g32_asym::W4A16G32AsymKernel;
+use crate::w4a16_avx512::{W4A16G128Kernel, W4A16G32AsymKernel};
 
 /// Quantized tile-major weights and FP16 scales for one projection matrix.
 #[derive(Clone, Copy)]
@@ -56,6 +57,8 @@ pub(crate) trait QuantKernel: Sized {
     const U32_PER_GRP: usize;
     /// `u16` (`f16`) scale elements per `(n_tile, k_group)` (`16` for symmetric, `32` for `W4A16G32Asym`).
     const SC_U16_PER_GRP: usize = 16;
+    /// True when each group stores separate `(d[16], m[16])` FP16 scale/min pairs (`W4A16G32Asym`).
+    const ASYM_SCALE_MIN: bool = false;
     /// M=1 AVX-512 tile unroll width (`4` for W3A16 4-tile LUT reuse, `1` for W4A16).
     const AVX512_M1_UNROLL: usize;
     /// Batched `down_proj` AVX-512 tile unroll width (`2` for W3A16, `1` for W4A16).
@@ -71,13 +74,42 @@ pub(crate) trait QuantKernel: Sized {
         (k / Self::GRP) * Self::SC_U16_PER_GRP
     }
 
+    /// Accumulates raw integer-weight dot products for one `(n_tile, k_group)` into `acc`.
+    fn accum_kg_scalar(x_grp: &[f32], qw_grp: &[u32], acc: &mut [f32; 16]);
+
     fn gemv_tile_scalar(
         x_f32: &[f32],
         x_bias: &[f32],
         qw_tile: &[u32],
         sc_tile: &[u16],
         num_kg: usize,
-    ) -> [f32; 16];
+    ) -> [f32; 16] {
+        let mut out = [0.0f32; 16];
+        for kg in 0..num_kg {
+            let qw_grp = &qw_tile[kg * Self::U32_PER_GRP..];
+            let sc_grp = &sc_tile[kg * Self::SC_U16_PER_GRP..];
+            let x_grp = &x_f32[kg * Self::GRP..];
+            let mut acc = if Self::ASYM_SCALE_MIN {
+                [0.0f32; 16]
+            } else {
+                [x_bias[kg]; 16]
+            };
+            Self::accum_kg_scalar(x_grp, qw_grp, &mut acc);
+            if Self::ASYM_SCALE_MIN {
+                let x_sum = x_bias[kg];
+                for n_in in 0..16 {
+                    let d = f16_bits_to_f32(sc_grp[n_in]);
+                    let m = f16_bits_to_f32(sc_grp[16 + n_in]);
+                    out[n_in] += acc[n_in].mul_add(d, x_sum * m);
+                }
+            } else {
+                for n_in in 0..16 {
+                    out[n_in] += acc[n_in] * f16_bits_to_f32(sc_grp[n_in]);
+                }
+            }
+        }
+        out
+    }
 
     #[cfg(target_arch = "x86_64")]
     unsafe fn gemv_ntiles_avx512<const N: usize, const CNT: usize>(
@@ -117,8 +149,8 @@ macro_rules! by_fmt {
         match $fmt {
             Projection::Decode(MoeWeightFormat::W3A16G64) => $f::<W3A16Kernel<false>>($($arg),+),
             Projection::Prefill(MoeWeightFormat::W3A16G64) => $f::<W3A16Kernel<true>>($($arg),+),
-            Projection::Decode(MoeWeightFormat::W4A16G128) => $f::<W4A16Kernel<false>>($($arg),+),
-            Projection::Prefill(MoeWeightFormat::W4A16G128) => $f::<W4A16Kernel<true>>($($arg),+),
+            Projection::Decode(MoeWeightFormat::W4A16G128) => $f::<W4A16G128Kernel<false>>($($arg),+),
+            Projection::Prefill(MoeWeightFormat::W4A16G128) => $f::<W4A16G128Kernel<true>>($($arg),+),
             Projection::Decode(MoeWeightFormat::W4A16G32Asym) => $f::<W4A16G32AsymKernel<false>>($($arg),+),
             Projection::Prefill(MoeWeightFormat::W4A16G32Asym) => $f::<W4A16G32AsymKernel<true>>($($arg),+),
         }
@@ -537,19 +569,27 @@ pub(crate) unsafe fn accum_half_pair_kg_avx2<K: QuantKernel, const CHUNK: usize>
     sc_grp: *const u16,
     totals: &mut [[core::arch::x86_64::__m256; 2]],
 ) {
-    use core::arch::x86_64::{__m128i, _mm256_cvtph_ps, _mm256_fmadd_ps, _mm_loadu_si128};
+    use core::arch::x86_64::{
+        __m128i, _mm256_cvtph_ps, _mm256_fmadd_ps, _mm256_set1_ps, _mm_loadu_si128,
+    };
     let k_off = kg * K::GRP;
     let x_grp: [*const f32; CHUNK] = std::array::from_fn(|j| x_ptrs[j].add(k_off));
     let xb_vals: [f32; CHUNK] = std::array::from_fn(|j| *x_bias_ptrs[j].add(kg));
-    let s0 = K::accum_half_kg_avx2::<CHUNK>(&x_grp, &xb_vals, qw_grp);
-    let sc0 = _mm256_cvtph_ps(_mm_loadu_si128(sc_grp.cast::<__m128i>()));
-    for j in 0..CHUNK {
-        totals[j][0] = _mm256_fmadd_ps(s0[j], sc0, totals[j][0]);
-    }
-    let s1 = K::accum_half_kg_avx2::<CHUNK>(&x_grp, &xb_vals, qw_grp.add(8));
-    let sc1 = _mm256_cvtph_ps(_mm_loadu_si128(sc_grp.add(8).cast::<__m128i>()));
-    for j in 0..CHUNK {
-        totals[j][1] = _mm256_fmadd_ps(s1[j], sc1, totals[j][1]);
+    for half in 0..2 {
+        let s = K::accum_half_kg_avx2::<CHUNK>(&x_grp, &xb_vals, qw_grp.add(half * 8));
+        let d = _mm256_cvtph_ps(_mm_loadu_si128(sc_grp.add(half * 8).cast::<__m128i>()));
+        if K::ASYM_SCALE_MIN {
+            let m = _mm256_cvtph_ps(_mm_loadu_si128(sc_grp.add(16 + half * 8).cast::<__m128i>()));
+            for j in 0..CHUNK {
+                let x_sum = _mm256_set1_ps(xb_vals[j]);
+                totals[j][half] =
+                    _mm256_fmadd_ps(x_sum, m, _mm256_fmadd_ps(s[j], d, totals[j][half]));
+            }
+        } else {
+            for j in 0..CHUNK {
+                totals[j][half] = _mm256_fmadd_ps(s[j], d, totals[j][half]);
+            }
+        }
     }
 }
 

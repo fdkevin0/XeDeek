@@ -381,112 +381,80 @@ fn validate_and_collect_mxfp4_groups(
     Ok(total_slots)
 }
 
-fn run_mxfp4_w1_phase(
+fn run_mxfp4_phase<const IS_W2: bool>(
     pool: &mut SpinPool,
     isa: CpuMoeIsa,
     req: &Mxfp4EvalReq<'_>,
     active_groups: &[usize],
     slot_offs: &[usize],
-    x_f32: &[f32],
-    mid_ptr: SyncMutPtr<f32>,
-) {
-    let w1_kblks = req.latent / K_BLK;
-    let w1_tiles = req.inter / Mxfp4G32Spec::TILE_N;
-    let (w1_tile_qw, w1_tile_sc) = (w1_kblks * U32_PER_KBLK, w1_kblks * SC_PER_KBLK);
-    let num_w1_tasks = active_groups.len() * w1_tiles;
-    pool.run(|tid, num_threads| {
-        let start = (num_w1_tasks * tid) / num_threads;
-        let end = (num_w1_tasks * (tid + 1)) / num_threads;
-        let mut x_offs = [0usize; 4];
-        let mut tile_out = [[0.0f32; 16]; 4];
-        for task_id in start..end {
-            let (ag, tile) = (task_id / w1_tiles, task_id % w1_tiles);
-            let g = &req.groups[active_groups[ag]];
-            let slot_base = slot_offs[ag];
-            let qw = &g.expert.w1_qw[tile * w1_tile_qw..(tile + 1) * w1_tile_qw];
-            let sc_b = &g.expert.w1_sc[tile * w1_tile_sc..(tile + 1) * w1_tile_sc];
-
-            let mut i = 0;
-            let toks = g.token_indices;
-            while i < toks.len() {
-                let cnt = (toks.len() - i).min(4);
-                for j in 0..cnt {
-                    x_offs[j] = toks[i + j] * req.latent;
-                }
-                dispatch_mxfp4_tile(
-                    isa,
-                    x_f32,
-                    &x_offs[..cnt],
-                    qw,
-                    sc_b,
-                    w1_kblks,
-                    &mut tile_out[..cnt],
-                );
-                for (j, row) in tile_out.iter().enumerate().take(cnt) {
-                    let dst_off = (slot_base + i + j) * req.inter + tile * 16;
-                    for (lane, &val) in row.iter().enumerate() {
-                        // SAFETY: `(slot_base + i + j, tile)` is unique across Phase 1 tasks.
-                        unsafe {
-                            *mid_ptr.ptr().add(dst_off + lane) =
-                                clamped_relu2_scalar(val, req.clamp_scale);
-                        }
-                    }
-                }
-                i += cnt;
-            }
-        }
-    });
-}
-
-fn run_mxfp4_w2_phase(
-    pool: &mut SpinPool,
-    isa: CpuMoeIsa,
-    req: &Mxfp4EvalReq<'_>,
-    active_groups: &[usize],
-    slot_offs: &[usize],
-    mid_slice: &[f32],
-    tls_ptr: SyncMutPtr<f32>,
+    in_slice: &[f32],
+    out_ptr: SyncMutPtr<f32>,
 ) {
     let total_elems = req.num_tokens * req.latent;
-    let w2_kblks = req.inter / K_BLK;
-    let w2_tiles = req.latent / Mxfp4G32Spec::TILE_N;
-    let (w2_tile_qw, w2_tile_sc) = (w2_kblks * U32_PER_KBLK, w2_kblks * SC_PER_KBLK);
-    let num_w2_tasks = active_groups.len() * w2_tiles;
+    let (k_dim, n_dim) = if IS_W2 {
+        (req.inter, req.latent)
+    } else {
+        (req.latent, req.inter)
+    };
+    let kblks = k_dim / K_BLK;
+    let tiles = n_dim / Mxfp4G32Spec::TILE_N;
+    let (tile_qw, tile_sc) = (kblks * U32_PER_KBLK, kblks * SC_PER_KBLK);
+    let num_tasks = active_groups.len() * tiles;
     pool.run(|tid, num_threads| {
-        let start = (num_w2_tasks * tid) / num_threads;
-        let end = (num_w2_tasks * (tid + 1)) / num_threads;
-        let mut m_offs = [0usize; 4];
+        let start = (num_tasks * tid) / num_threads;
+        let end = (num_tasks * (tid + 1)) / num_threads;
+        let mut in_offs = [0usize; 4];
         let mut tile_out = [[0.0f32; 16]; 4];
         for task_id in start..end {
-            let (ag, tile) = (task_id / w2_tiles, task_id % w2_tiles);
+            let (ag, tile) = (task_id / tiles, task_id % tiles);
             let g = &req.groups[active_groups[ag]];
             let slot_base = slot_offs[ag];
-            let qw = &g.expert.w2_qw[tile * w2_tile_qw..(tile + 1) * w2_tile_qw];
-            let sc_b = &g.expert.w2_sc[tile * w2_tile_sc..(tile + 1) * w2_tile_sc];
+            let (w_qw, w_sc) = if IS_W2 {
+                (g.expert.w2_qw, g.expert.w2_sc)
+            } else {
+                (g.expert.w1_qw, g.expert.w1_sc)
+            };
+            let qw = &w_qw[tile * tile_qw..(tile + 1) * tile_qw];
+            let sc_b = &w_sc[tile * tile_sc..(tile + 1) * tile_sc];
 
             let mut i = 0;
             let (toks, wts) = (g.token_indices, g.route_weights);
             while i < toks.len() {
                 let cnt = (toks.len() - i).min(4);
-                for (j, off) in m_offs.iter_mut().enumerate().take(cnt) {
-                    *off = (slot_base + i + j) * req.inter;
+                for (j, off) in in_offs.iter_mut().enumerate().take(cnt) {
+                    *off = if IS_W2 {
+                        (slot_base + i + j) * req.inter
+                    } else {
+                        toks[i + j] * req.latent
+                    };
                 }
                 dispatch_mxfp4_tile(
                     isa,
-                    mid_slice,
-                    &m_offs[..cnt],
+                    in_slice,
+                    &in_offs[..cnt],
                     qw,
                     sc_b,
-                    w2_kblks,
+                    kblks,
                     &mut tile_out[..cnt],
                 );
                 for (j, row) in tile_out.iter().enumerate().take(cnt) {
-                    let (tok, wt) = (toks[i + j], wts[i + j]);
-                    let dst_off = tid * total_elems + tok * req.latent + tile * 16;
-                    for (lane, &val) in row.iter().enumerate() {
-                        // SAFETY: `tid` owns `tls_y_tile[tid * total_elems..(tid + 1) * total_elems]`.
-                        unsafe {
-                            *tls_ptr.ptr().add(dst_off + lane) += val * wt;
+                    if IS_W2 {
+                        let (tok, wt) = (toks[i + j], wts[i + j]);
+                        let dst_off = tid * total_elems + tok * req.latent + tile * 16;
+                        for (lane, &val) in row.iter().enumerate() {
+                            // SAFETY: `tid` owns `tls_y_tile[tid * total_elems..(tid + 1) * total_elems]`.
+                            unsafe {
+                                *out_ptr.ptr().add(dst_off + lane) += val * wt;
+                            }
+                        }
+                    } else {
+                        let dst_off = (slot_base + i + j) * req.inter + tile * 16;
+                        for (lane, &val) in row.iter().enumerate() {
+                            // SAFETY: `(slot_base + i + j, tile)` is unique across Phase 1 tasks.
+                            unsafe {
+                                *out_ptr.ptr().add(dst_off + lane) =
+                                    clamped_relu2_scalar(val, req.clamp_scale);
+                            }
                         }
                     }
                 }
@@ -554,7 +522,7 @@ pub(crate) fn eval_mxfp4_relu2_core(
 
     let mid_ptr = SyncMutPtr::new(sc.mid_f32.as_mut_ptr());
     let tls_ptr = SyncMutPtr::new(sc.tls_y_tile.as_mut_ptr());
-    run_mxfp4_w1_phase(
+    run_mxfp4_phase::<false>(
         pool,
         isa,
         &req,
@@ -563,7 +531,7 @@ pub(crate) fn eval_mxfp4_relu2_core(
         &sc.x_f32[..total_elems],
         mid_ptr,
     );
-    run_mxfp4_w2_phase(
+    run_mxfp4_phase::<true>(
         pool,
         isa,
         &req,

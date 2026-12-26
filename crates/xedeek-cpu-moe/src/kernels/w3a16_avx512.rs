@@ -1,6 +1,5 @@
 //! `W3A16_G64` (2+1 split-plane, 3.250 bpw) AVX-512, AVX2, and scalar MoE micro-kernels.
 
-use xedeek_core::quant::f16_bits_to_f32;
 use xedeek_core::quant::w3a16::W3A16G64Spec;
 
 use crate::kernel_skeleton::QuantKernel;
@@ -17,36 +16,21 @@ impl<const PREFILL: bool> QuantKernel for W3A16Kernel<PREFILL> {
     const AVX512_M1_UNROLL: usize = 4;
     const AVX512_BATCH_DN_UNROLL: usize = 2;
 
-    fn gemv_tile_scalar(
-        x_f32: &[f32],
-        x_bias: &[f32],
-        qw_tile: &[u32],
-        sc_tile: &[u16],
-        num_kg: usize,
-    ) -> [f32; 16] {
-        let mut out = [0.0f32; 16];
-        for kg in 0..num_kg {
-            let (qw_grp, x_grp) = (&qw_tile[kg * U32_PER_GRP..], &x_f32[kg * GRP..]);
-            let mut acc = [x_bias[kg]; 16];
-            for q in 0..2 {
-                for p_in_q in 0..2 {
-                    let p = q * 2 + p_in_q;
-                    let (xs, hi_shift) = (&x_grp[p * 16..], p_in_q * 16);
-                    for r in 0..16 {
-                        let lo_w = qw_grp[p * 16 + r];
-                        let hi_w = qw_grp[64 + q * 16 + r] >> hi_shift;
-                        for (j, &xv) in xs.iter().enumerate().take(16) {
-                            let u = ((lo_w >> (2 * j)) & 3) | (((hi_w >> j) & 1) << 2);
-                            acc[r] += (u as f32) * xv;
-                        }
+    fn accum_kg_scalar(x_grp: &[f32], qw_grp: &[u32], acc: &mut [f32; 16]) {
+        for q in 0..2 {
+            for p_in_q in 0..2 {
+                let p = q * 2 + p_in_q;
+                let (xs, hi_shift) = (&x_grp[p * 16..], p_in_q * 16);
+                for r in 0..16 {
+                    let lo_w = qw_grp[p * 16 + r];
+                    let hi_w = qw_grp[64 + q * 16 + r] >> hi_shift;
+                    for (j, &xv) in xs.iter().enumerate().take(16) {
+                        let u = ((lo_w >> (2 * j)) & 3) | (((hi_w >> j) & 1) << 2);
+                        acc[r] += (u as f32) * xv;
                     }
                 }
             }
-            for r in 0..16 {
-                out[r] += acc[r] * f16_bits_to_f32(sc_tile[kg * 16 + r]);
-            }
         }
-        out
     }
 
     #[cfg(target_arch = "x86_64")]
