@@ -14,8 +14,8 @@ Options:
   --strict   Fail if any optional tool is missing (CI mode).
 Subcommands (default: all):
   hygiene shell toml docs typos workflows rust-fmt rust-lint rust-arch
-  rust-cpd rust-dsm rust-doc rust-test python-fmt python-lint python-test
-  kernels schema deps all
+  rust-cpd test-cpd test-hygiene rust-dsm rust-doc rust-test python-fmt
+  python-lint python-test kernels schema deps all
 EOF
 }
 
@@ -96,11 +96,22 @@ run_rust_arch() { step "rust-arch"; run_tool deslop-please "deslop-please not in
 run_rust_cpd() {
   step "rust-cpd"
   if have_tool pmd || have_tool jscpd; then
-    python3 scripts/check_duplication.py
+    python3 scripts/check_duplication.py --scope prod
   else
     warn_or_fail "neither pmd nor jscpd is installed (brew install pmd or npm install -g jscpd)"
   fi
 }
+
+run_test_cpd() {
+  step "test-cpd"
+  if have_tool pmd || have_tool jscpd; then
+    python3 scripts/check_duplication.py --scope tests
+  else
+    warn_or_fail "neither pmd nor jscpd is installed (brew install pmd or npm install -g jscpd)"
+  fi
+}
+
+run_test_hygiene() { step "test-hygiene"; python3 scripts/check_test_hygiene.py; }
 
 run_rust_dsm() {
   step "rust-dsm"
@@ -173,7 +184,7 @@ run_deps() {
 
 ALL_CHECKS=(
   hygiene shell toml docs typos workflows
-  rust-fmt rust-lint rust-arch rust-cpd rust-dsm rust-doc rust-test
+  rust-fmt rust-lint rust-arch rust-cpd test-cpd test-hygiene rust-dsm rust-doc rust-test
   python-fmt python-lint python-test kernels schema deps
 )
 

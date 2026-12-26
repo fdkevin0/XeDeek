@@ -46,6 +46,7 @@ jobs:
               - 'bench/prompts.json'
               - 'scripts/check.sh'
               - 'scripts/check_duplication.py'
+              - 'scripts/check_test_hygiene.py'
               - 'scripts/check_dsm_scc.py'
               - '.github/workflows/ci.yml'
             python:
@@ -60,6 +61,7 @@ jobs:
               - 'scripts/lint_esimd_kernels.py'
               - 'scripts/check_kernel_abi.py'
               - 'scripts/check_duplication.py'
+              - 'scripts/check_test_hygiene.py'
               - 'scripts/check_dsm_scc.py'
               - 'scripts/check.sh'
               - '.github/workflows/ci.yml'
@@ -214,8 +216,8 @@ jobs:
         with:
           key: rust-check
 
-      - name: Run Rust format, clippy, architecture, duplication, DSM, and rustdoc checks
-        run: ./scripts/check.sh --strict rust-fmt rust-lint rust-arch rust-cpd rust-dsm rust-doc
+      - name: Run Rust format, clippy, architecture, duplication, test hygiene, DSM, and rustdoc checks
+        run: ./scripts/check.sh --strict rust-fmt rust-lint rust-arch rust-cpd test-cpd test-hygiene rust-dsm rust-doc
 
   rust-test:
     name: Rust Offline Tests (nextest + doctests)
