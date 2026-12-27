@@ -206,7 +206,7 @@ fn sniffs_specialized_routes_flashnext_inkling_mla_gptoss() {
             .unwrap()
             .plan
             .route(),
-        EngineRoute::MlaSpecialized
+        EngineRoute::Compiled
     );
 
     // GPT-OSS (Sinks + MXFP4)

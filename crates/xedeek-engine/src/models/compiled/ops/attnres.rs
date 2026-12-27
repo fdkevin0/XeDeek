@@ -236,7 +236,7 @@ pub(crate) fn dispatch_swa_rel_attn<S: ComputeSink + ?Sized>(
         cfg.num_key_value_heads as i32,
     );
     let (gqa_w, alw, in_q) = (
-        *ctx.layers[l as usize].gqa(),
+        *ctx.layers[l as usize].gqa(l)?,
         &ar.layers[l as usize],
         h_slot(ctx, H_IN0),
     );
@@ -330,7 +330,7 @@ pub(crate) fn dispatch_oproj_sconv_res<S: ComputeSink + ?Sized>(
     let (ar, post, gqa_w) = (
         ar_ctx(ctx)?,
         h_slot(ctx, H_POST_ATTN),
-        *ctx.layers[l as usize].gqa(),
+        *ctx.layers[l as usize].gqa(l)?,
     );
     let alw = &ar.layers[l as usize];
     sink.set_profile_tag(OP_TAG_ATTN_GQA);
@@ -408,7 +408,7 @@ pub(crate) fn dispatch_moe_sconv_block<S: ComputeSink + ?Sized>(
             active_expert_weights = ctx.ws.d_router_wts.addr(), w_static = alw.sconv[5].addr(), ring = ring,
             res_in = post.addr(), out = ctx.ws.d_residual.addr(), num_active = tk as i32, hidden = h as i32, inter = inter as i32, pos_imm = pos_start as i32);
         sink.set_profile_tag(OP_TAG_MOE_W3_GU);
-        if moe_w.experts_quant == ExpertQuant::Nvfp4G16 {
+        if moe_w.quants.0 == ExpertQuant::Nvfp4G16 {
             let nv = Nvfp4Kernels::new(ctx.catalog);
             nv.moe_nvfp4_gate_up_swiglu(sink, &gu, (tk as i32, h as i32), 0, None, &[])?;
             sink.set_profile_tag(OP_TAG_MOE_W4_DN);
@@ -433,7 +433,7 @@ pub(crate) fn dispatch_moe_sconv_block<S: ComputeSink + ?Sized>(
         build_prefill_hot_meta_dev(cat, sink, ids, st, tgt, (m, ne, tk, mg))?
     };
     let disp = pod!(GroupedMoeDispatch;
-        quants = (moe_w.experts_quant, moe_w.experts_quant),
+        quants = moe_w.quants,
         activation = MoeActivation::SwiGlu { gate_cap: cfg.moe.swiglu_gate_cap, up_cap: cfg.moe.swiglu_up_cap },
         weights = moe_w.experts.addrs(), meta = meta,
         io = pod!(GroupedMoeIo; x = ctx.ws.d_norm.addr(), mid = ctx.ws.d_moe_mid.addr(), pair_out = ctx.ws.d_pair_out.addr(), y = ctx.ws.d_mlp_out.addr()),

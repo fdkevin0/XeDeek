@@ -43,6 +43,16 @@ pub enum CompiledMoeAct {
     GptOssSwiGlu = 1,
 }
 
+/// Static MoE router variant carried inside [`FusedOp::MoeBlock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum CompiledRouterKind {
+    /// Linear softmax top-k router (`gpt-oss`).
+    GptOss = 0,
+    /// Sigmoid grouped `noaux_tc` router (`GLM-4.7-Flash`, `DeepSeek-V3`).
+    NoAuxTc = 1,
+}
+
 /// Depth-norm role for [`FusedOp::AttnResDepthNorm`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AttnResNormKind {
@@ -187,16 +197,41 @@ pub enum FusedOp {
         /// Residual accumulator slot.
         acc: WsSlot,
     },
+    /// Multi-Head Latent Attention (`q_a`/`kv_a` LoRA, RoPE, latent KV write, absorbed decode /
+    /// unabsorbed prefill, and `o_proj + residual` accumulated into `acc`).
+    MlaAttention {
+        /// Physical layer index.
+        layer: u16,
+        /// Logical visit index into [`crate::state::StateArena`].
+        visit: u16,
+        /// Normalized input activation slot.
+        src: WsSlot,
+        /// Residual accumulator slot.
+        acc: WsSlot,
+    },
     /// Sparse Mixture-of-Experts block (router + resident/hybrid `MoeExecutor` + `XDHOT02`).
     MoeBlock {
+        /// Physical layer index.
+        layer: u16,
+        /// MoE-layer index (`0..num_moe_layers`, skipping leading dense MLP layers).
+        moe_idx: u16,
+        /// Normalized input slot.
+        src: WsSlot,
+        /// Residual accumulator slot.
+        acc: WsSlot,
+        /// Router kernel variant.
+        router: CompiledRouterKind,
+        /// Expert SwiGLU activation variant.
+        act: CompiledMoeAct,
+    },
+    /// Always-active shared expert MLP accumulated into `acc` alongside [`Self::MoeBlock`].
+    SharedExpert {
         /// Physical layer index.
         layer: u16,
         /// Normalized input slot.
         src: WsSlot,
         /// Residual accumulator slot.
         acc: WsSlot,
-        /// Expert SwiGLU activation variant.
-        act: CompiledMoeAct,
     },
     /// Dense SwiGLU feed-forward MLP block accumulated into `acc`.
     DenseMlp {
@@ -426,7 +461,7 @@ pub fn expand_plan_visits(plan: &ModelPlan) -> Vec<usize> {
 fn lower_layer_visit(
     plan: &ModelPlan,
     cfg: &LowerConfig,
-    (vi, pl): (usize, usize),
+    (vi, pl, moe_idx): (usize, usize, u16),
     (h, pad_k, pad): (usize, usize, bool),
     ops: &mut Vec<FusedOp>,
 ) -> Result<(), EngineError> {
@@ -435,8 +470,9 @@ fn lower_layer_visit(
         u16::try_from(pl).map_err(|_| EngineError::Runtime(format!("layer {pl} exceeds u16")))?;
     let visit =
         u16::try_from(vi).map_err(|_| EngineError::Runtime(format!("visit {vi} exceeds u16")))?;
+    let is_mla = matches!(lp.token_mixer, TokenMixerSpec::Mla { .. });
     ops.push(args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: layer * 2, dst: WsSlot::Norm));
-    let qkv_src = if pad {
+    let qkv_src = if pad && !is_mla {
         ops.push(args!(FusedOp::ZeroPadRows; src: WsSlot::Norm, dst: WsSlot::NormPad, src_cols: h as u16, dst_cols: pad_k as u16));
         WsSlot::NormPad
     } else {
@@ -462,6 +498,9 @@ fn lower_layer_visit(
                 args!(FusedOp::AddResidual; acc: WsSlot::Residual, addend: WsSlot::MlpOut),
             ]);
         }
+        TokenMixerSpec::Mla { .. } => ops.push(
+            args!(FusedOp::MlaAttention; layer: layer, visit: visit, src: WsSlot::Norm, acc: WsSlot::Residual),
+        ),
         ref o => {
             return Err(EngineError::Runtime(format!(
                 "layer {pl} unsupported token mixer {o:?}"
@@ -480,10 +519,20 @@ fn lower_layer_visit(
             } else {
                 CompiledMoeAct::SwiGlu
             };
+            let router = if is_mla {
+                CompiledRouterKind::NoAuxTc
+            } else {
+                CompiledRouterKind::GptOss
+            };
             ops.extend_from_slice(&[
                 args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: layer * 2 + 1, dst: WsSlot::Norm),
-                args!(FusedOp::MoeBlock; layer: layer, src: WsSlot::Norm, acc: WsSlot::Residual, act: act),
+                args!(FusedOp::MoeBlock; layer: layer, moe_idx: moe_idx, src: WsSlot::Norm, acc: WsSlot::Residual, router: router, act: act),
             ]);
+            if is_mla {
+                ops.push(
+                    args!(FusedOp::SharedExpert; layer: layer, src: WsSlot::Norm, acc: WsSlot::Residual),
+                );
+            }
         }
     }
     Ok(())
@@ -555,12 +604,31 @@ pub fn lower_model_plan(plan: &ModelPlan, cfg: &LowerConfig) -> Result<Vec<Fused
     }
     let h = plan.dims.hidden_size as usize;
     let (pad_k, visits) = (cfg.pad_k.max(h), expand_plan_visits(plan));
+    let mut next_moe = 0u16;
+    let moe_idx: Vec<u16> = plan
+        .layers
+        .iter()
+        .map(|l| {
+            let i = next_moe;
+            next_moe += u16::from(matches!(
+                l.channel_mixer,
+                ChannelMixerSpec::SparseMoe { .. }
+            ));
+            i
+        })
+        .collect();
     let mut ops = Vec::with_capacity(visits.len() * 10 + 4);
     ops.push(FusedOp::EmbedLookup {
         dst: WsSlot::Residual,
     });
     for (vi, pl) in visits.into_iter().enumerate() {
-        lower_layer_visit(plan, cfg, (vi, pl), (h, pad_k, pad_k > h), &mut ops)?;
+        lower_layer_visit(
+            plan,
+            cfg,
+            (vi, pl, moe_idx[pl]),
+            (h, pad_k, pad_k > h),
+            &mut ops,
+        )?;
     }
     ops.push(args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: (plan.layers.len() * 2) as u16, dst: WsSlot::Norm));
     let lm_src = if pad_k > h {

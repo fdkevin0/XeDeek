@@ -82,6 +82,30 @@ pub(crate) struct TwoPassResult<T> {
     pub(crate) need_mlp_up: bool,
 }
 
+/// Runs Pass 1 (`Reserve` only) without GPU allocation, returning total reserved bytes.
+pub(crate) fn probe_pass(
+    source: Option<&CheckpointSource>,
+    fp8_block: (usize, usize),
+    mut build: impl FnMut(&mut WeightPass<'_>) -> Result<(), EngineError>,
+) -> Result<usize, EngineError> {
+    let (mut arena, mut tape) = (DeviceArena::new(), Vec::new());
+    let mut p1 = WeightPass {
+        arena: &mut arena,
+        source,
+        fp8_block,
+        prefix: String::new(),
+        tape: &mut tape,
+        cursor: 0,
+        upload: None,
+        need_qkv_planar: false,
+        need_nvfp4_seq: false,
+        need_f16_dense: false,
+        need_mlp_up: false,
+    };
+    build(&mut p1)?;
+    Ok(arena.total_reserved_bytes())
+}
+
 /// Runs a single declarative loader closure twice:
 /// 1. Pass 1 (`Reserve`): probes metadata & reserves exact `VRAM_ARENA_ALIGN` slabs (zero weight reads).
 /// 2. `arena.materialize(ctx)` allocates one contiguous VRAM arena.
@@ -459,21 +483,21 @@ impl<'a> WeightPass<'a> {
         rows: usize,
         cols: usize,
     ) -> Result<LinearWeight, EngineError> {
-        let (aw, as_) = if self.upload.is_none() {
-            let key = self.key(rel);
-            let q =
-                WeightQuant::from_tensor_dtype(self.source()?.probe_linear_dtype(&key, fallback)?)?;
-            (
+        if self.upload.is_none() {
+            let q = WeightQuant::from_tensor_dtype(
+                self.source()?
+                    .probe_linear_dtype(&self.key(rel), fallback)?,
+            )?;
+            let _ = (
                 self.step_alloc(q.qweight_bytes(rows, cols))?,
                 self.step_alloc(q.scale_bytes(rows, cols))?,
-            )
-        } else {
-            (self.step_alloc(0)?, self.step_alloc(0)?)
-        };
-        if self.upload.is_none() {
-            return Ok(LinearWeight::default());
+            );
+            return Ok(LinearWeight {
+                quant: q,
+                ..LinearWeight::default()
+            });
         }
-        let key = self.key(rel);
+        let (aw, as_, key) = (self.step_alloc(0)?, self.step_alloc(0)?, self.key(rel));
         let packed = self.source()?.load_linear(&key, fallback, self.fp8_block)?;
         check_packed_shape(&key, &packed, rows, cols)?;
         self.upload_packed_allocs(aw, as_, &packed)
@@ -525,19 +549,28 @@ impl<'a> WeightPass<'a> {
         cols: usize,
         load: impl FnOnce() -> Result<PackedLinear, EngineError>,
     ) -> Result<LinearWeight, EngineError> {
-        let (aw, as_) = if self.upload.is_none() {
+        let ((aw, as_), probed_q) = if self.upload.is_none() {
             let key = self.key(rel);
             let q =
                 WeightQuant::from_tensor_dtype(self.source()?.probe_linear_dtype(&key, fallback)?)?;
             (
-                self.step_alloc(q.qweight_bytes(rows, cols))?,
-                self.step_alloc(q.scale_bytes(rows, cols))?,
+                (
+                    self.step_alloc(q.qweight_bytes(rows, cols))?,
+                    self.step_alloc(q.scale_bytes(rows, cols))?,
+                ),
+                q,
             )
         } else {
-            (self.step_alloc(0)?, self.step_alloc(0)?)
+            (
+                (self.step_alloc(0)?, self.step_alloc(0)?),
+                WeightQuant::W4A16G128,
+            )
         };
         if self.upload.is_none() {
-            return Ok(LinearWeight::default());
+            return Ok(LinearWeight {
+                quant: probed_q,
+                ..LinearWeight::default()
+            });
         }
         let packed = load()?;
         self.upload_packed_allocs(aw, as_, &packed)

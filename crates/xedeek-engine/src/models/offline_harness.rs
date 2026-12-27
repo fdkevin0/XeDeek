@@ -248,20 +248,6 @@ impl SyntheticModelHarness {
         let s = m.resolve_layout::<L>(plan).unwrap();
         (m.into_arena(), s)
     }
-    pub(crate) fn layout_vec<L: ArenaLayout>(
-        &mut self,
-        l: &str,
-        specs: impl IntoIterator<Item = L::Spec>,
-    ) -> (DeviceArena, Vec<L>) {
-        let mut p = ArenaPlanner::default_arena();
-        let plans: Vec<_> = specs
-            .into_iter()
-            .map(|s| p.reserve_layout::<L>(s).unwrap())
-            .collect();
-        let m = self.mat(l, p);
-        let s = m.resolve_vec::<L>(plans).unwrap();
-        (m.into_arena(), s)
-    }
     pub(crate) fn assert_pack(&self) {
         let on_disk = resolve_pack_path(&resolve_kernels_path()).is_some_and(|p| p.is_file());
         assert_eq!(self.has_real_pack, on_disk);

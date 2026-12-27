@@ -236,11 +236,11 @@ fn specialized_routes_and_capabilities_intersect_structural_with_backend() {
     let mla_plan = make_plan(vec![(mla(), moe(TensorDType::W4A16G128))], std, lin, vec![]);
     assert_plan_route_and_caps(
         &mla_plan,
-        EngineRoute::MlaSpecialized,
+        EngineRoute::Compiled,
         s_caps([false, false, true, true, true], NoDraft),
         e_caps(
-            [false, false, true, false, true, true, false],
-            1,
+            [false, false, true, true, true, true, false],
+            8,
             NoDraft,
             256,
         ),
@@ -448,7 +448,7 @@ fn from_config_routes_inkling_and_mla_structurally() {
     let mla_plan = ModelPlan::from_config(&mla_cfg).unwrap();
     assert_eq!(
         EngineRoute::from_plan(&mla_plan),
-        Some(EngineRoute::MlaSpecialized)
+        Some(EngineRoute::Compiled)
     );
     assert!(!mla_plan.has_recurrent_state());
 }

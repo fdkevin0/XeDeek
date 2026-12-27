@@ -63,7 +63,7 @@ pub(crate) fn dispatch_kv_write<S: ComputeSink + ?Sized>(
     (l, v, qkv, q_rot, cap): (u16, u16, DevSlice, DevSlice, i32),
 ) -> Result<(), EngineError> {
     let (gw, qd, qkvd) = (
-        ctx.layers[l as usize].gqa(),
+        ctx.layers[l as usize].gqa(l)?,
         ctx.cfg.q_dim() as usize,
         ctx.cfg.qkv_dim() as usize,
     );
@@ -92,7 +92,7 @@ pub(crate) fn dispatch_gqa<S: ComputeSink + ?Sized>(
     sink: &mut S,
     (l, v, q_rot, out, w, cap): (u16, u16, DevSlice, DevSlice, i32, i32),
 ) -> Result<(), EngineError> {
-    let (gw, qd) = (ctx.layers[l as usize].gqa(), ctx.cfg.q_dim() as usize);
+    let (gw, qd) = (ctx.layers[l as usize].gqa(l)?, ctx.cfg.q_dim() as usize);
     let (gqa, (iters, per_m)) = (Gqa64SinkKernels::new(ctx.catalog), ctx.batch.iters_per_m());
     for i in 0..iters {
         let (slot, pos) = ctx.batch.slot_pos_at(i);
@@ -130,7 +130,7 @@ pub(crate) fn dispatch_oproj<S: ComputeSink + ?Sized>(
     (layer, src, dst, add_residual): (u16, WsSlot, WsSlot, bool),
 ) -> Result<(), EngineError> {
     sink.set_profile_tag(OP_TAG_ATTN_GQA);
-    let gw = ctx.layers[layer as usize].gqa();
+    let gw = ctx.layers[layer as usize].gqa(layer)?;
     let io = (
         ws_slot(ctx.ws, src),
         ws_slot(ctx.ws, dst),

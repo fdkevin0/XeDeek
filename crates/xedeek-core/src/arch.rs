@@ -164,19 +164,6 @@ impl BackendCapabilities {
                 default_prefill_chunk_m: 256,
                 prefer_all_physical_cores_single_ccd: false,
             },
-            EngineRoute::MlaSpecialized => Self {
-                supports_ple_quant: false,
-                supports_kv_quant: false,
-                supports_vram_headroom: true,
-                supports_moe_pruning: false,
-                supports_zero_host_kv: true,
-                supports_inplace_rewind: true,
-                max_batch_size: 1,
-                max_recurrent_batch_size: 1,
-                draft_support: DraftSupport::None,
-                default_prefill_chunk_m: 256,
-                prefer_all_physical_cores_single_ccd: false,
-            },
             EngineRoute::Compiled => Self {
                 supports_ple_quant: false,
                 supports_kv_quant: true,
@@ -241,8 +228,6 @@ pub struct EffectiveCapabilities {
 pub enum EngineRoute {
     /// Tier-2 Speed-of-Light fast path (`FlashNextRunner`: DHC-4 + GDN/QSA-256 + SparseMoE).
     FlashNextSoL,
-    /// Specialized Multi-Head Latent Attention runner (`MlaMoeRunner`).
-    MlaSpecialized,
     /// Compiled static fused-opcode engine (`CompiledRunner` / `CompiledEngine`).
     Compiled,
     /// Specialized Mistral 5 (`NemoChonk`) GDP/DSA + Wide Residual + Latent MXFP4 MoE runner.
@@ -302,18 +287,12 @@ impl EngineRoute {
         {
             return Some(Self::NemoChonkSpecialized);
         }
-        if plan
-            .layers
-            .iter()
-            .any(|l| matches!(l.token_mixer, TokenMixerSpec::Mla { .. }))
-        {
-            return Some(Self::MlaSpecialized);
-        }
-        if plan
-            .layers
-            .iter()
-            .any(|l| matches!(l.token_mixer, TokenMixerSpec::Gqa { sinks: true, .. }))
-            || plan.has_mxfp4_moe()
+        if plan.layers.iter().any(|l| {
+            matches!(
+                l.token_mixer,
+                TokenMixerSpec::Mla { .. } | TokenMixerSpec::Gqa { sinks: true, .. }
+            )
+        }) || plan.has_mxfp4_moe()
         {
             return Some(Self::Compiled);
         }

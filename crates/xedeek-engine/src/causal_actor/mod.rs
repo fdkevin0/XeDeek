@@ -18,7 +18,6 @@ use crate::causal_target::{SpecDecodeConfig, SpeculativeStats, MAX_VERIFY_M};
 use crate::drafters::dflash2::{loader::DFLASH2_TOPK, DFlash2Runner};
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::models::compiled::{CompiledEngine, CompiledLoadOptions};
-use crate::models::mla_moe::{MlaLoadOptions, MlaMoeTarget};
 use crate::models::nemochonk::{NemoChonkLoadOptions, NemoChonkTarget};
 use crate::models::paged_causal::{PagedCausalOptions, PagedCausalTarget};
 use crate::policy::{
@@ -36,8 +35,6 @@ pub use causal_engine::ManagedCausalEngine;
 
 /// High-level Safe Rust runner for compiled static fused-opcode models (`CompiledEngine`).
 pub type CompiledRunner = ManagedCausalEngine<CompiledEngine>;
-/// High-level Safe Rust runner for Unified MLA Sparse MoE models (`GLM-4.7-Flash`, `DeepSeek-V3`).
-pub type MlaMoeRunner = ManagedCausalEngine<MlaMoeTarget>;
 /// High-level Safe Rust runner for Mistral 5 (`NemoChonk`).
 pub type NemoChonkRunner = ManagedCausalEngine<NemoChonkTarget>;
 /// High-level Safe Rust runner for Tier-1 paged-KV causal models (`Qwen3Dense`, `Qwen38Dense`, `HybridMoe`).
@@ -51,13 +48,6 @@ impl CompiledRunner {
         opts: &CompiledLoadOptions,
     ) -> Result<Self, EngineError> {
         Ok(Self::new(CompiledEngine::load(model_path.as_ref(), opts)?))
-    }
-}
-
-impl MlaMoeRunner {
-    /// Loads a `ModelFamily::MlaMoe` HuggingFace Safetensors directory.
-    pub fn load(hf_dir: impl AsRef<Path>, opts: &MlaLoadOptions) -> Result<Self, EngineError> {
-        Ok(Self::new(MlaMoeTarget::load(hf_dir.as_ref(), opts)?))
     }
 }
 

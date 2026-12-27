@@ -34,6 +34,7 @@ use crate::moe::{
     moe_meta_bytes, resident_prefill_max_groups, HotExpertSlices, MoeDeviceScratch, MoeExecutor,
     DEV_HOT_META_SIZE_BYTES,
 };
+use crate::policy::DEFAULT_VRAM_HEADROOM_BYTES;
 use crate::prefix_cache::inkling_l1::{
     LoopedAttnResFingerprint, LoopedL1PrefixIndex, LoopedL1RestorePlan,
 };
@@ -42,20 +43,30 @@ use crate::state::{SnapshotMask, StateArena};
 use crate::telemetry::op_profiler::{OpClass, NUM_OP_CLASSES};
 use crate::EngineError;
 
-pub use dc_box::CompiledDcBoxState;
 #[cfg(test)]
 pub(crate) use dc_box::CompiledSparseOverride;
-pub(crate) use dc_box::SparseOverrideSource;
+pub(crate) use dc_box::{plan_zero_host_kv_window, SparseOverrideSource};
+pub use dc_box::{CompiledDcBoxState, MlaDcBoxSelection};
 pub use exec::ReplayPath;
 pub(crate) use ops::MutableDecodePatch;
 pub use program::{
     expand_plan_visits, expand_plan_visits_with_pass, lower_model_plan, peephole_fuse,
-    AttnResNormKind, CompiledMoeAct, CompiledProgram, FusedOp, FusionStats, LowerConfig, WsSlot,
+    AttnResNormKind, CompiledMoeAct, CompiledProgram, CompiledRouterKind, FusedOp, FusionStats,
+    LowerConfig, WsSlot,
 };
 
 pub(crate) const COMPILED_PREFILL_CHUNK_M: usize = 256;
 pub(crate) const COMPILED_HEAD_DIM_GQA64: usize = 64;
 pub(crate) const GPT_OSS_SWIGLU_ALPHA: f32 = 1.702;
+/// Compressed MLA KV latent rank (`512`).
+pub const MLA_KV_LORA_RANK: usize = 512;
+/// Compressed MLA RoPE head dimension (`64`).
+pub const MLA_ROPE_DIM: usize = 64;
+/// Compressed MLA `Q8_0_G32` groups per token (`512 / 32 = 16`).
+pub const MLA_KV_GROUPS: usize = MLA_KV_LORA_RANK / 32;
+/// Total compressed MLA KV bytes per token per layer (`512 + 32 + 128 = 672 B`).
+pub const MLA_KV_BYTES_PER_TOK_LAYER: usize = 672;
+pub(crate) const MLA_MAX_SPLITS: usize = 64;
 pub(crate) const INKLING_UNPADDED_VOCAB: usize = 200_058;
 pub(crate) const INKLING_MAX_MOE_GROUPS: usize = 384;
 pub(crate) const ATTNRES_IO_OUT_OFF: usize = COMPILED_PREFILL_CHUNK_M * 4;
@@ -110,6 +121,14 @@ pub struct CompiledLoadOptions {
     pub kv_cache_ttl_hours: f64,
     /// Optional directory for `XDHOT02` persistent expert hotness rankings.
     pub hot_order_cache_dir: Option<PathBuf>,
+    /// Hot experts pinned in VRAM per MoE layer (`None` = auto-fit within VRAM budget).
+    pub hot_experts_per_layer: Option<usize>,
+    /// Explicit VRAM budget cap in bytes (`None` = auto-probe / default A770 cap).
+    pub vram_cap_bytes: Option<u64>,
+    /// Safety headroom subtracted from probed VRAM when `vram_cap_bytes` is `None`.
+    pub vram_headroom_bytes: usize,
+    /// Enable async BCS TinyLFU hot/cold expert promotion during decode.
+    pub enable_eplb: bool,
     /// CPU MoE thread count (`0` = auto).
     pub cpu_threads: usize,
     /// Optional `rewind_keep` in-place L1 prefix rewind thresholds.
@@ -130,9 +149,10 @@ impl Default for CompiledLoadOptions {
     fn default() -> Self {
         args!(Self; kernels_dir: xedeek_l0::resolve_kernels_path(), max_ctx: 16_384, prefill_chunk_m: COMPILED_PREFILL_CHUNK_M,
             max_batch_size: 1, kv_quant: KvQuantMode::Q8_0, kv_cache_dir: None, kv_cache_disk_gb: DEFAULT_NVME_CACHE_DISK_GB,
-            kv_cache_ttl_hours: DEFAULT_NVME_CACHE_TTL_HOURS, hot_order_cache_dir: None, cpu_threads: 0,
-            rewind_keep: RewindKeepConfig::default(), dc_box: None, zero_host_kv: false, moe_top_p: 1.0, moe_min_k: 8,
-            graph_replay_policy: GraphReplayPolicy::Auto)
+            kv_cache_ttl_hours: DEFAULT_NVME_CACHE_TTL_HOURS, hot_order_cache_dir: None,
+            hot_experts_per_layer: None, vram_cap_bytes: None, vram_headroom_bytes: DEFAULT_VRAM_HEADROOM_BYTES,
+            enable_eplb: true, cpu_threads: 0, rewind_keep: RewindKeepConfig::default(), dc_box: None,
+            zero_host_kv: false, moe_top_p: 1.0, moe_min_k: 8, graph_replay_policy: GraphReplayPolicy::Auto)
     }
 }
 
@@ -158,7 +178,8 @@ pub(crate) fn compiled_layer_window(
         TokenMixerSpec::Gqa {
             window: AttnWindow::Full,
             ..
-        } => Ok(CompiledAttnWindow::Full),
+        }
+        | TokenMixerSpec::Mla { .. } => Ok(CompiledAttnWindow::Full),
         ref o => Err(EngineError::Runtime(format!(
             "layer {} requires GQA ({o:?})",
             layer.layer_idx
@@ -185,30 +206,39 @@ pub(crate) use {args, pod};
 pub(crate) struct CompiledQuadIds(pub(crate) [usize; 4]);
 
 impl CompiledQuadIds {
-    pub(crate) fn resolve(
+    fn resolve_n<const N: usize>(
         self,
         arena: &StateArena,
         slot: usize,
-    ) -> Result<[DevSlice; 4], EngineError> {
-        let mut out = [DevSlice::null(); 4];
-        for (dst, idx) in out.iter_mut().zip(self.0) {
-            *dst = arena.slice(idx, slot).ok_or_else(|| {
+    ) -> Result<[DevSlice; N], EngineError> {
+        let mut out = [DevSlice::null(); N];
+        for (dst, idx) in out.iter_mut().zip(&self.0[..N]) {
+            *dst = arena.slice(*idx, slot).ok_or_else(|| {
                 EngineError::Runtime(format!("missing StateArena idx={idx} slot={slot}"))
             })?;
         }
         Ok(out)
     }
+    pub(crate) fn resolve(self, a: &StateArena, s: usize) -> Result<[DevSlice; 4], EngineError> {
+        self.resolve_n(a, s)
+    }
+    pub(crate) fn resolve3(self, a: &StateArena, s: usize) -> Result<[DevSlice; 3], EngineError> {
+        self.resolve_n(a, s)
+    }
 }
 
 define_arena_workspace! {
-    /// Named GPU scratch slices for [`CompiledEngine`] (`AttnRes` tail fields are `0 B` for standard plans).
+    /// Named GPU scratch slices for [`CompiledEngine`] (unused family slices reserve `0 B`).
     pub(crate) struct CompiledWsSlices {
         spec: CompiledWsSpec,
         plan: CompiledWsPlan,
         fields: {
             d_residual, d_norm, d_norm_pad, d_norm_pad_m1,
             d_qkv, d_q_rot, d_attn_out, d_mlp_out,
-            d_router_ids, d_router_wts, d_moe_mid, d_pair_out, d_moe_meta,
+            d_router_ids, d_router_wts, d_router_keff, d_hot_slots, d_hot_wts, d_hot_cnt,
+            d_moe_mid, d_pair_out, d_y_cpu, d_moe_meta,
+            d_mla_q_a, d_mla_q_a_norm, d_mla_q_b, d_mla_kv_a, d_mla_q_abs, d_mla_o_latent,
+            d_mla_mlp_up, d_mla_part_o, d_mla_part_m, d_mla_part_l,
             d_tokens, d_h_pool, d_kv_proj, d_ctrl, d_router_logits, d_logits, d_logits_f16, d_misc
         }
     }
@@ -234,7 +264,11 @@ pub(crate) const fn ws_slot(ws: &CompiledWsSlices, s: WsSlot) -> DevSlice {
 }
 
 pub(crate) fn compiled_moe_scratch(ws: &CompiledWsSlices) -> MoeDeviceScratch {
-    pod!(MoeDeviceScratch; d_moe_mid = ws.d_moe_mid, d_moe_pair_out = ws.d_pair_out, d_router_ids = ws.d_router_ids, d_router_wts = ws.d_router_wts)
+    args!(MoeDeviceScratch;
+        d_moe_mid: ws.d_moe_mid, d_moe_pair_out: ws.d_pair_out, d_y_cpu: ws.d_y_cpu,
+        d_router_ids: ws.d_router_ids, d_router_wts: ws.d_router_wts,
+        d_router_keff: ws.d_router_keff, d_hot_slots: ws.d_hot_slots,
+        d_hot_wts: ws.d_hot_wts, d_hot_cnt: ws.d_hot_cnt)
 }
 
 pub(crate) fn compiled_max_groups(cfg: &ModelConfig, prefill_chunk_m: usize) -> usize {
@@ -253,20 +287,47 @@ pub(crate) fn compiled_ws_spec_full(
     qkv_rows: usize,
     is_ar: bool,
 ) -> CompiledWsSpec {
-    let h = cfg.hidden_size as usize;
-    let inter = cfg.moe.moe_intermediate_size.max(cfg.intermediate_size) as usize;
-    let (q_dim, kv) = (cfg.q_dim() as usize, cfg.kv_dim() as usize);
-    let (pairs, pad_b, mh2, ar) = (
-        max_m * cfg.moe.num_experts_per_tok.max(1) as usize,
-        pad_k * 2,
-        max_m * h * 2,
+    let (h, mla, ar) = (
+        cfg.hidden_size as usize,
+        usize::from(cfg.has_mla()),
         usize::from(is_ar),
     );
+    let (nh, q_l, kv_l) = (
+        cfg.num_attention_heads as usize,
+        cfg.mixer.q_lora_rank as usize,
+        cfg.mixer.kv_lora_rank as usize,
+    );
+    let (d_qk, d_v) = (
+        cfg.mixer.qk_nope_head_dim as usize + MLA_ROPE_DIM,
+        cfg.mixer.v_head_dim as usize,
+    );
+    let (tk, moe_i) = (
+        cfg.moe.num_experts_per_tok.max(1) as usize,
+        cfg.moe.moe_intermediate_size as usize,
+    );
+    let inter = moe_i
+        .max(cfg.intermediate_size as usize)
+        .max(cfg.moe.shared_inter as usize);
+    let (q_dim, kv, pairs, pad_b, mh2) = (
+        cfg.q_dim() as usize,
+        cfg.kv_dim() as usize,
+        max_m * tk,
+        pad_k * 2,
+        max_m * h * 2,
+    );
+    let attn_c = if mla > 0 { nh * d_v } else { q_dim };
     args!(CompiledWsSpec;
         d_residual: mh2, d_norm: mh2, d_norm_pad: max_m * pad_b, d_norm_pad_m1: pad_b,
         d_qkv: max_m * qkv_rows * 2, d_q_rot: usize::from(pad_k > 0) * max_m * q_dim * 2,
-        d_attn_out: max_m * q_dim * 2, d_mlp_out: mh2, d_router_ids: pairs * 4, d_router_wts: pairs * 4,
-        d_moe_mid: pairs * inter * 2, d_pair_out: pairs * h * 2, d_moe_meta: moe_meta_bytes(compiled_max_groups(cfg, max_m), max_m),
+        d_attn_out: max_m * attn_c * 2, d_mlp_out: mh2, d_router_ids: pairs * 4, d_router_wts: pairs * 4,
+        d_router_keff: mla * max_m * 4, d_hot_slots: mla * tk.max(16) * 4, d_hot_wts: mla * tk.max(16) * 4, d_hot_cnt: mla * 16,
+        d_moe_mid: (pairs * moe_i.max(1)).max(max_m * inter) * 2, d_pair_out: pairs * h * 2, d_y_cpu: mla * mh2,
+        d_moe_meta: moe_meta_bytes(compiled_max_groups(cfg, max_m), max_m),
+        d_mla_q_a: mla * max_m * q_l * 2, d_mla_q_a_norm: mla * max_m * q_l * 2,
+        d_mla_q_b: mla * max_m * nh * d_qk * 2, d_mla_kv_a: mla * max_m * (kv_l + MLA_ROPE_DIM) * 2,
+        d_mla_q_abs: mla * max_m * nh * kv_l * 2, d_mla_o_latent: mla * max_m * nh * kv_l * 2,
+        d_mla_mlp_up: mla * max_m * inter * 2, d_mla_part_o: mla * nh * MLA_MAX_SPLITS * kv_l * 4,
+        d_mla_part_m: mla * nh * MLA_MAX_SPLITS * 4, d_mla_part_l: mla * nh * MLA_MAX_SPLITS * 4,
         d_tokens: ar * max_m * 4, d_h_pool: ar * (7 + INKLING_ATTNRES_MAX_BLOCKS) * mh2,
         d_kv_proj: ar * 2 * max_m * kv * 2, d_ctrl: ar * (9 * mh2 + max_m * 3 * (INKLING_CROSS_PASS_RANK as usize) * 4),
         d_router_logits: ar * max_m * (cfg.moe.num_experts as usize) * 4,
@@ -342,7 +403,7 @@ pub(crate) struct AttnResExecCtx<'a> {
 pub(crate) struct CompiledDispatchCtx<'a> {
     pub(crate) catalog: &'a KernelCatalog,
     pub(crate) cfg: &'a ModelConfig,
-    pub(crate) weight_arena: &'a DeviceArena,
+    pub(crate) weight_arena: &'a mut DeviceArena,
     pub(crate) state_arena: &'a StateArena,
     pub(crate) ws_arena: &'a mut DeviceArena,
     pub(crate) norm_weights: &'a [DevSlice],
@@ -440,10 +501,61 @@ pub(crate) struct GqaLayerWeights {
     pub(crate) window: CompiledAttnWindow,
 }
 
+/// Separate `gate`/`up`/`down` SwiGLU MLP weights (used by MLA dense layers & shared experts).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SeparateMlpWeights {
+    pub(crate) gate: LinearWeight,
+    pub(crate) up: LinearWeight,
+    pub(crate) down: LinearWeight,
+}
+
+impl SeparateMlpWeights {
+    pub(crate) const fn linears(&self) -> [LinearWeight; 3] {
+        [self.gate, self.up, self.down]
+    }
+    pub(crate) fn vram_bytes(&self) -> u64 {
+        self.linears().iter().map(LinearWeight::vram_bytes).sum()
+    }
+}
+
+/// Dense MLP weight representation (fused `gate_up` or separate `gate`/`up`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DenseMlpWeights {
+    #[expect(
+        dead_code,
+        reason = "constructed by GQA/GDN DenseMlp loaders in M2 PR 3"
+    )]
+    Fused {
+        gate_up: LinearWeight,
+        down: LinearWeight,
+    },
+    Separate(SeparateMlpWeights),
+}
+
+/// MLA token-mixer weights for one physical layer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MlaAttnWeights {
+    pub(crate) q_a_proj: LinearWeight,
+    pub(crate) q_a_norm: DevSlice,
+    pub(crate) q_b_proj: LinearWeight,
+    pub(crate) kv_a_proj: LinearWeight,
+    pub(crate) qkv_a_fused: bool,
+    pub(crate) kv_a_norm: DevSlice,
+    pub(crate) kv_b_proj: LinearWeight,
+    pub(crate) w_uk_t_q8: DevSlice,
+    pub(crate) w_uk_t_sc: DevSlice,
+    pub(crate) o_proj: LinearWeight,
+}
+
 /// Strictly orthogonal per-layer token-mixer weights (zero flat optional bags, zero `Box<dyn>`).
 #[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Copy hot-path enum; zero Box indirection"
+)]
 pub(crate) enum TokenMixerWeights {
     Gqa(GqaLayerWeights),
+    Mla(MlaAttnWeights),
 }
 
 /// Sparse MoE channel-mixer weights for one physical layer.
@@ -451,10 +563,11 @@ pub(crate) enum TokenMixerWeights {
 pub(crate) struct MoeLayerWeights {
     pub(crate) router_w: DevSlice,
     pub(crate) router_bias: DevSlice,
-    pub(crate) experts_quant: ExpertQuant,
+    pub(crate) quants: (ExpertQuant, ExpertQuant),
     pub(crate) experts: HotExpertSlices,
     pub(crate) experts_gu_bias: DevSlice,
     pub(crate) experts_dn_bias: DevSlice,
+    pub(crate) shared_mlp: Option<SeparateMlpWeights>,
 }
 
 /// Strictly orthogonal per-layer channel-mixer weights (zero flat optional bags, zero `Box<dyn>`).
@@ -464,11 +577,7 @@ pub(crate) struct MoeLayerWeights {
     reason = "Copy hot-path enum; zero Box indirection"
 )]
 pub(crate) enum ChannelMixerWeights {
-    #[expect(dead_code, reason = "constructed by DenseMlp loaders in M2 PR 2/3")]
-    Dense {
-        gate_up: LinearWeight,
-        down: LinearWeight,
-    },
+    Dense(DenseMlpWeights),
     Moe(MoeLayerWeights),
 }
 
@@ -493,35 +602,43 @@ impl CompiledLayerWeights {
                 qkv: qkv, qkv_bias: z, o_proj: o_proj, o_bias: z, sinks: z, window: window
             )),
             channel_mixer: ChannelMixerWeights::Moe(args!(MoeLayerWeights;
-                router_w: router.0, router_bias: router.1, experts_quant: experts.0,
-                experts: experts.1, experts_gu_bias: z, experts_dn_bias: z
+                router_w: router.0, router_bias: router.1, quants: (experts.0, experts.0),
+                experts: experts.1, experts_gu_bias: z, experts_dn_bias: z, shared_mlp: None
             )),
         }
     }
 
-    pub(crate) const fn gqa(&self) -> &GqaLayerWeights {
-        let TokenMixerWeights::Gqa(ref g) = self.token_mixer;
-        g
+    pub(crate) fn gqa(&self, l: u16) -> Result<&GqaLayerWeights, EngineError> {
+        let TokenMixerWeights::Gqa(ref g) = self.token_mixer else {
+            return Err(EngineError::Runtime(format!("layer {l} missing GQA")));
+        };
+        Ok(g)
     }
-
-    pub(crate) fn moe(&self, layer: u16) -> Result<&MoeLayerWeights, EngineError> {
-        match self.channel_mixer {
-            ChannelMixerWeights::Moe(ref m) => Ok(m),
-            ChannelMixerWeights::Dense { .. } => {
-                Err(EngineError::Runtime(format!("layer {layer} missing MoE")))
+    pub(crate) fn moe(&self, l: u16) -> Result<&MoeLayerWeights, EngineError> {
+        let ChannelMixerWeights::Moe(ref m) = self.channel_mixer else {
+            return Err(EngineError::Runtime(format!("layer {l} missing MoE")));
+        };
+        Ok(m)
+    }
+    pub(crate) fn uses_w4_g32(&self) -> bool {
+        let g32 = |xs: &[LinearWeight]| {
+            xs.iter()
+                .any(|w| w.quant == crate::linear_dispatch::WeightQuant::W4A16G32Asym)
+        };
+        let tm = match self.token_mixer {
+            TokenMixerWeights::Mla(ref m) => {
+                g32(&[m.q_a_proj, m.kv_a_proj, m.q_b_proj, m.kv_b_proj, m.o_proj])
             }
-        }
-    }
-
-    pub(crate) fn dense_mlp(
-        &self,
-        layer: u16,
-    ) -> Result<(LinearWeight, LinearWeight), EngineError> {
-        match self.channel_mixer {
-            ChannelMixerWeights::Dense { gate_up, down } => Ok((gate_up, down)),
-            ChannelMixerWeights::Moe(_) => Err(EngineError::Runtime(format!(
-                "layer {layer} missing DenseMlp"
-            ))),
+            TokenMixerWeights::Gqa(ref g) => g32(&[g.qkv, g.o_proj]),
+        };
+        tm || match self.channel_mixer {
+            ChannelMixerWeights::Dense(DenseMlpWeights::Separate(ref d)) => g32(&d.linears()),
+            ChannelMixerWeights::Dense(DenseMlpWeights::Fused { gate_up, down }) => {
+                g32(&[gate_up, down])
+            }
+            ChannelMixerWeights::Moe(ref m) => {
+                m.shared_mlp.as_ref().is_some_and(|s| g32(&s.linears()))
+            }
         }
     }
 }
@@ -604,6 +721,8 @@ pub struct CompiledEngine {
     pub(crate) program: CompiledProgram,
     pub(crate) embed_tokens_f16: Vec<u8>,
     pub(crate) max_ctx: usize,
+    pub(crate) vram_kv_tokens: usize,
+    pub(crate) zero_host_kv: bool,
     pub(crate) prefill_chunk_m: usize,
     pub(crate) max_slots: usize,
     pub(crate) pad_k: usize,
@@ -628,6 +747,7 @@ pub struct CompiledEngine {
     pub(crate) slots: Vec<CompiledSlotState>,
     pub(crate) attn_res: Option<AttnResRuntime>,
     pub(crate) vram_used_bytes: u64,
+    pub(crate) vram_cap_bytes: u64,
     pub(crate) load_ms: f64,
 }
 
@@ -652,10 +772,41 @@ impl CompiledEngine {
     pub const fn max_ctx(&self) -> usize {
         self.max_ctx
     }
+    /// Borrows opt-in `DC-Box` state if enabled.
+    #[must_use]
+    pub const fn dc_box(&self) -> Option<&CompiledDcBoxState> {
+        self.dc_box.as_ref()
+    }
     /// Active opt-in `DC-Box` sparse decoding configuration (`None` = exact).
     #[must_use]
     pub fn dc_box_config(&self) -> Option<DcBoxConfig> {
         self.dc_box.as_ref().map(CompiledDcBoxState::config)
+    }
+    /// Spills one absorbed MLA page `[c_kv_i8, c_kv_sc, k_pe_f16]` directly to NVMe (`0 B` Host-USM).
+    pub fn spill_dc_box_cold_page(
+        &mut self,
+        layer: usize,
+        page: usize,
+        planes: [&[u8]; 3],
+    ) -> Result<(), EngineError> {
+        let err = EngineError::InvalidKvPlan("MLA cold spill requires DC-Box or zero_host_kv");
+        self.dc_box
+            .as_mut()
+            .ok_or(err)?
+            .spill_cold_page_direct(layer, page, planes)
+    }
+    /// Selects absorbed MLA cold pages via `DC-Box` and fetches non-VRAM pages via `DirectBlockIo`.
+    pub fn prepare_dc_box_decode_mla(
+        &mut self,
+        step: (usize, usize, usize, usize),
+        q_nope_abs: &[f32],
+        q_pe: &[f32],
+    ) -> Result<Option<MlaDcBoxSelection>, EngineError> {
+        let Some(dc) = self.dc_box.as_mut() else {
+            return Ok(None);
+        };
+        self.graph_replay.invalidate();
+        dc.prepare_mla_visit_slot(step, q_nope_abs, q_pe)
     }
     /// Cumulative L2 NVMe `DirectBlockIo` prefix cache hits.
     #[must_use]
@@ -776,7 +927,14 @@ impl CompiledEngine {
                 &self.program,
             )
         });
-        compute_compiled_op_bytes(&self.cfg, &self.norm_weights, &self.layers, lm_b, pos, ar)
+        compute_compiled_op_bytes(
+            &self.cfg,
+            &self.norm_weights,
+            &self.layers,
+            (lm_b, self.vram_kv_tokens),
+            pos,
+            ar,
+        )
     }
 
     fn l1_transfer_wrapping(
@@ -789,22 +947,15 @@ impl CompiledEngine {
             .attn_res
             .as_mut()
             .ok_or_else(|| EngineError::Runtime("missing AttnRes".into()))?;
-        let stage = if let Some(s) = self.h_nvme_stage.as_mut() {
-            s
-        } else {
-            if ar.h_l1_stage.is_none() {
-                ar.h_l1_stage = Some(self.runtime.alloc_pinned_aligned(L1_STAGE_BYTES)?);
-            }
-            ar.h_l1_stage
-                .as_mut()
-                .ok_or_else(|| EngineError::Runtime("L1 stage missing".into()))?
+        let stage = match self.h_nvme_stage.as_mut() {
+            Some(s) => s,
+            None => ar
+                .h_l1_stage
+                .get_or_insert(self.runtime.alloc_pinned_aligned(L1_STAGE_BYTES)?),
         };
-        self.state_arena.transfer_snapshot_segments(
-            self.runtime.compute()?,
-            stage,
-            (slot, n_toks, SnapshotMask::WrappingOnly),
-            src,
-        )
+        let mask = (slot, n_toks, SnapshotMask::WrappingOnly);
+        self.state_arena
+            .transfer_snapshot_segments(self.runtime.compute()?, stage, mask, src)
     }
 
     pub(crate) fn try_restore_prefix_for_slot(
@@ -823,23 +974,21 @@ impl CompiledEngine {
             let plan = ar.l1_slots[slot]
                 .0
                 .plan_restore(prompt_ids, max_t, need_logits, fp);
-            let snap_bytes = match plan {
+            let snap = match plan {
                 LoopedL1RestorePlan::SnapshotRestore { id, .. } => {
                     ar.l1_slots[slot].1.get(&id).cloned()
                 }
                 _ => None,
             };
-            let restore_ms =
-                if let (LoopedL1RestorePlan::SnapshotRestore { cached_tokens, .. }, Some(bytes)) =
-                    (plan, snap_bytes.as_deref())
-                {
+            let restore_ms = match (plan, snap.as_deref()) {
+                (LoopedL1RestorePlan::SnapshotRestore { cached_tokens, .. }, Some(bytes)) => {
                     let t0 = Instant::now();
                     let _ = self.l1_transfer_wrapping(slot, cached_tokens, Some(bytes))?;
                     Some(t0.elapsed().as_secs_f64() * 1000.0)
-                } else {
-                    None
-                };
-            if let Some((n, tok, ms)) = match plan {
+                }
+                _ => None,
+            };
+            let matched = match plan {
                 LoopedL1RestorePlan::ExactGreedy {
                     cached_tokens,
                     next_token,
@@ -859,7 +1008,8 @@ impl CompiledEngine {
                     Some((cached_tokens, None, restore_ms.unwrap_or(0.0)))
                 }
                 _ => None,
-            } {
+            };
+            if let Some((n, tok, ms)) = matched {
                 if let Some(ar) = self.attn_res.as_mut() {
                     let ev = ar.l1_slots[slot].0.commit_restore(plan);
                     evict_snaps(&mut ar.l1_slots[slot].1, ev);
@@ -876,7 +1026,10 @@ impl CompiledEngine {
                 return Ok(hit(lcp, None, 0.0));
             }
         }
-        let Some(stage) = self.h_nvme_stage.as_mut() else {
+        let Some(stage) = (!self.zero_host_kv)
+            .then_some(self.h_nvme_stage.as_mut())
+            .flatten()
+        else {
             return Ok(PrefixRestore::default());
         };
         let res = self.state_arena.restore_nvme_prefix_slot(
@@ -924,7 +1077,10 @@ impl CompiledEngine {
                 }
             }
         }
-        let Some(stage) = self.h_nvme_stage.as_mut() else {
+        let Some(stage) = (!self.zero_host_kv)
+            .then_some(self.h_nvme_stage.as_mut())
+            .flatten()
+        else {
             return Ok(());
         };
         self.state_arena.save_nvme_prefix_slot(
@@ -939,21 +1095,15 @@ impl CompiledEngine {
 }
 
 fn add_moe_op_bytes(b: &mut [u64; NUM_OP_CLASSES], mw: &MoeLayerWeights, (ne, tk): (u64, u64)) {
+    let e = &mw.experts;
     b[OpClass::MoeRouterPack as usize] += DevSlice::total_bytes(&[mw.router_w, mw.router_bias]);
-    b[OpClass::MoeW3Gu as usize] += (DevSlice::total_bytes(&[
-        mw.experts.gu_qw,
-        mw.experts.gu_sc,
-        mw.experts.gu_gs,
-        mw.experts_gu_bias,
-    ]) / ne)
-        * tk;
-    b[OpClass::MoeW4Dn as usize] += (DevSlice::total_bytes(&[
-        mw.experts.dn_qw,
-        mw.experts.dn_sc,
-        mw.experts.dn_gs,
-        mw.experts_dn_bias,
-    ]) / ne)
-        * tk;
+    b[OpClass::MoeW3Gu as usize] +=
+        (DevSlice::total_bytes(&[e.gu_qw, e.gu_sc, e.gu_gs, mw.experts_gu_bias]) / ne) * tk;
+    b[OpClass::MoeW4Dn as usize] +=
+        (DevSlice::total_bytes(&[e.dn_qw, e.dn_sc, e.dn_gs, mw.experts_dn_bias]) / ne) * tk;
+    if let Some(ref sh) = mw.shared_mlp {
+        b[OpClass::SharedExpert as usize] += sh.vram_bytes();
+    }
 }
 
 /// Computes per-token memory bandwidth bytes across [`OpClass`] buckets for `OpProfiler`.
@@ -961,7 +1111,7 @@ pub(crate) fn compute_compiled_op_bytes(
     cfg: &ModelConfig,
     norm_weights: &[DevSlice],
     layers: &[CompiledLayerWeights],
-    lm_head_vram_bytes: u64,
+    (lm_b, vram_kv_tokens): (u64, usize),
     pos: usize,
     attn_res: Option<(
         &AttnResGlobals,
@@ -971,65 +1121,77 @@ pub(crate) fn compute_compiled_op_bytes(
     )>,
 ) -> [u64; NUM_OP_CLASSES] {
     let mut b = [0u64; NUM_OP_CLASSES];
-    let (h, ne, tk, nkv) = (
+    let (h, ne, tk, nkv, av) = (
         u64::from(cfg.hidden_size),
         u64::from(cfg.moe.num_experts).max(1),
         u64::from(cfg.moe.num_experts_per_tok).max(1),
         u64::from(cfg.num_key_value_heads),
+        u64::from(cfg.active_lm_head_vocab),
     );
-    if let Some((globals, ar_ls, kv_slots, prog)) = attn_res {
+    let lv = |xs: &[LinearWeight]| xs.iter().map(LinearWeight::vram_bytes).sum::<u64>();
+    if let Some((g, ar_ls, kv_slots, prog)) = attn_res {
         let kv_pt = 2 * nkv * (u64::from(cfg.head_dim) + 4);
         prog.for_each_swa_rel_visit(|l, v| {
-            let (lw, alw) = (&layers[l], &ar_ls[l]);
-            let TokenMixerWeights::Gqa(ref gw) = lw.token_mixer;
-            b[OpClass::LoopAttnRes as usize] += DevSlice::total_bytes(&alw.in_norms)
-                + DevSlice::total_bytes(&alw.norms_q)
-                + DevSlice::total_bytes(&alw.ctrl)
-                + 8 * h;
-            b[OpClass::AttnGqa as usize] += gw.qkv.vram_bytes()
-                + alw.wk.vram_bytes()
-                + alw.wv.vram_bytes()
-                + gw.o_proj.vram_bytes()
-                + DevSlice::total_bytes(&alw.rel)
-                + ((pos + 1).min(kv_slots[v]) as u64) * kv_pt;
-            b[OpClass::Sconv as usize] += DevSlice::total_bytes(&alw.sconv);
+            let (lw, a) = (&layers[l], &ar_ls[l]);
+            if let TokenMixerWeights::Gqa(ref gw) = lw.token_mixer {
+                b[OpClass::LoopAttnRes as usize] += DevSlice::total_bytes(&a.in_norms)
+                    + DevSlice::total_bytes(&a.norms_q)
+                    + DevSlice::total_bytes(&a.ctrl)
+                    + 8 * h;
+                b[OpClass::AttnGqa as usize] += lv(&[gw.qkv, a.wk, a.wv, gw.o_proj])
+                    + DevSlice::total_bytes(&a.rel)
+                    + ((pos + 1).min(kv_slots[v]) as u64) * kv_pt;
+                b[OpClass::Sconv as usize] += DevSlice::total_bytes(&a.sconv);
+            }
             if let ChannelMixerWeights::Moe(ref mw) = lw.channel_mixer {
                 add_moe_op_bytes(&mut b, mw, (ne, tk));
             }
         });
-        b[OpClass::LoopAttnRes as usize] +=
-            DevSlice::total_bytes(&[globals.w[1], globals.w[4]]) + 4 * h;
-        b[OpClass::LmHeadArgmax as usize] +=
-            lm_head_vram_bytes + 2 * u64::from(cfg.active_lm_head_vocab);
+        b[OpClass::LoopAttnRes as usize] += DevSlice::total_bytes(&[g.w[1], g.w[4]]) + 4 * h;
+        b[OpClass::LmHeadArgmax as usize] += lm_b + 2 * av;
         return b;
     }
     let kv_pt = 2 * nkv * (u64::from(cfg.head_dim) + 2);
+    let mla_kv = (pos + 1).min(vram_kv_tokens.max(1)) as u64 * MLA_KV_BYTES_PER_TOK_LAYER as u64;
     for (l, lw) in layers.iter().enumerate() {
-        let TokenMixerWeights::Gqa(ref gw) = lw.token_mixer;
-        let span = match gw.window {
-            CompiledAttnWindow::Full => (pos + 1) as u64,
-            CompiledAttnWindow::Sliding { window, .. } => ((pos + 1).min(window as usize)) as u64,
-        };
         let lns = [
             norm_weights.get(l * 2).copied().unwrap_or_default(),
             norm_weights.get(l * 2 + 1).copied().unwrap_or_default(),
         ];
         b[OpClass::NormResidual as usize] += DevSlice::total_bytes(&lns) + 8 * h;
-        b[OpClass::AttnGqa as usize] += gw.qkv.vram_bytes()
-            + gw.o_proj.vram_bytes()
-            + DevSlice::total_bytes(&[gw.qkv_bias, gw.o_bias, gw.sinks])
-            + span * kv_pt;
+        match lw.token_mixer {
+            TokenMixerWeights::Gqa(ref gw) => {
+                let span = match gw.window {
+                    CompiledAttnWindow::Full => pos + 1,
+                    CompiledAttnWindow::Sliding { window, .. } => (pos + 1).min(window as usize),
+                } as u64;
+                b[OpClass::AttnGqa as usize] += lv(&[gw.qkv, gw.o_proj])
+                    + DevSlice::total_bytes(&[gw.qkv_bias, gw.o_bias, gw.sinks])
+                    + span * kv_pt;
+            }
+            TokenMixerWeights::Mla(ref mw) => {
+                b[OpClass::NormResidual as usize] +=
+                    DevSlice::total_bytes(&[mw.q_a_norm, mw.kv_a_norm]);
+                b[OpClass::MlaAttn as usize] +=
+                    lv(&[mw.q_a_proj, mw.q_b_proj, mw.kv_b_proj, mw.o_proj])
+                        + u64::from(!mw.qkv_a_fused) * mw.kv_a_proj.vram_bytes()
+                        + DevSlice::total_bytes(&[mw.w_uk_t_q8, mw.w_uk_t_sc])
+                        + mla_kv;
+            }
+        }
         match lw.channel_mixer {
-            ChannelMixerWeights::Dense { gate_up, down } => {
-                b[OpClass::DenseMlp as usize] += gate_up.vram_bytes() + down.vram_bytes();
+            ChannelMixerWeights::Dense(DenseMlpWeights::Fused { gate_up, down }) => {
+                b[OpClass::DenseMlp as usize] += lv(&[gate_up, down]);
+            }
+            ChannelMixerWeights::Dense(DenseMlpWeights::Separate(ref d)) => {
+                b[OpClass::DenseMlp as usize] += d.vram_bytes();
             }
             ChannelMixerWeights::Moe(ref mw) => add_moe_op_bytes(&mut b, mw, (ne, tk)),
         }
     }
     b[OpClass::NormResidual as usize] +=
         DevSlice::total_bytes(&[norm_weights.last().copied().unwrap_or_default()]) + 4 * h;
-    b[OpClass::LmHeadArgmax as usize] +=
-        lm_head_vram_bytes + 4 * u64::from(cfg.active_lm_head_vocab);
+    b[OpClass::LmHeadArgmax as usize] += lm_b + 4 * av;
     b
 }
 
@@ -1037,18 +1199,16 @@ impl CausalTarget for CompiledEngine {
     fn runtime_info(&self) -> ModelRuntimeInfo {
         let (hot_cap, moe_vram, mut moe_quant) = self.moe_exec.runtime_meta();
         if self.attn_res.is_some() {
-            let nv = self.layers.iter().any(|l| {
-                matches!(
-                    l.channel_mixer,
-                    ChannelMixerWeights::Moe(ref m) if m.experts_quant == ExpertQuant::Nvfp4G16
-                )
-            });
-            let w4 = self.layers.iter().any(|l| {
-                matches!(
-                    l.channel_mixer,
-                    ChannelMixerWeights::Moe(ref m) if m.experts_quant == ExpertQuant::W4A16G128
-                )
-            });
+            let (nv, w4) =
+                self.layers
+                    .iter()
+                    .fold((false, false), |(nv, w4), l| match l.channel_mixer {
+                        ChannelMixerWeights::Moe(ref m) => (
+                            nv || m.quants.0 == ExpertQuant::Nvfp4G16,
+                            w4 || m.quants.0 == ExpertQuant::W4A16G128,
+                        ),
+                        ChannelMixerWeights::Dense(_) => (nv, w4),
+                    });
             moe_quant = match (nv, w4) {
                 (true, true) => "mixed_nvfp4_w4a16",
                 (true, false) => "nvfp4_g16",
@@ -1062,8 +1222,13 @@ impl CausalTarget for CompiledEngine {
                 .dc_box
                 .as_ref()
                 .map_or(0, CompiledDcBoxState::vram_bytes);
+        let cap = if self.vram_cap_bytes > 0 {
+            self.vram_cap_bytes
+        } else {
+            tot
+        };
         args!(ModelRuntimeInfo; model_name: self.model_name.clone(), max_ctx: self.max_ctx as i32, hot_cap: hot_cap as i32,
-            num_experts: self.cfg.moe.num_experts as i32, moe_quant: moe_quant, vram_used_bytes: tot, vram_cap_bytes: tot, dflash2_enabled: false)
+            num_experts: self.cfg.moe.num_experts as i32, moe_quant: moe_quant, vram_used_bytes: tot, vram_cap_bytes: cap, dflash2_enabled: false)
     }
 
     crate::models::causal_target_methods! {
@@ -1151,5 +1316,7 @@ impl Drop for CompiledEngine {
     }
 }
 
+#[cfg(test)]
+mod mla_offline_tests;
 #[cfg(test)]
 mod offline_tests;

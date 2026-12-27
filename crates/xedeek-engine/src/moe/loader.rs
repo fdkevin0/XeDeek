@@ -367,7 +367,7 @@ impl RoutedExpertPassSpec<'_> {
 }
 
 /// Unified two-pass routed-expert reserve + initial hot upload + optional cold bank builder
-/// shared across `flash_next`, `paged_causal`, `mla_moe`, and `inkling`.
+/// shared across `flash_next`, `paged_causal`, and `compiled`.
 pub(crate) fn load_routed_experts_pass(
     p: &mut WeightPass<'_>,
     spec: &RoutedExpertPassSpec<'_>,
@@ -526,7 +526,7 @@ impl PackedWaveStaging {
     }
 }
 
-/// Device scratch slices owned by standard callers (`paged_causal`, `mla_moe`, `compiled`).
+/// Device scratch slices owned by standard callers (`paged_causal`, `compiled`).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct MoeDeviceScratch {
     pub(crate) d_moe_mid: DevSlice,

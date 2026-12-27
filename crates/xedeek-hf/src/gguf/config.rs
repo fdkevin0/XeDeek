@@ -527,7 +527,7 @@ fn parse_gguf_mla_dims(gguf: &GgufLoader, arch: &str) -> Result<(GgufMlaDims, u3
     if q_lora_rank == 0 {
         return Err(HfError::InvalidInput(format!(
             "GGUF {arch:?} has `{arch}.attention.q_lora_rank` = 0; legacy un-compressed query MLA \
-             (e.g. DeepSeek-V2-Lite) is unsupported by `MlaMoeTarget` (requires q_lora_rank > 0)"
+             (e.g. DeepSeek-V2-Lite) is unsupported by `CompiledEngine` (requires q_lora_rank > 0)"
         )));
     }
     if !q_lora_rank.is_multiple_of(128) {
@@ -538,7 +538,7 @@ fn parse_gguf_mla_dims(gguf: &GgufLoader, arch: &str) -> Result<(GgufMlaDims, u3
     let kv_lora_rank = req_arch_u32(gguf, arch, "attention.kv_lora_rank")?;
     if kv_lora_rank != 512 {
         return Err(HfError::InvalidInput(format!(
-            "GGUF `{arch}.attention.kv_lora_rank`={kv_lora_rank}; `MlaMoeTarget` requires kv_lora_rank=512"
+            "GGUF `{arch}.attention.kv_lora_rank`={kv_lora_rank}; `CompiledEngine` requires kv_lora_rank=512"
         )));
     }
     let qk_rope_head_dim = gguf
@@ -546,7 +546,7 @@ fn parse_gguf_mla_dims(gguf: &GgufLoader, arch: &str) -> Result<(GgufMlaDims, u3
         .unwrap_or(64);
     if qk_rope_head_dim != 64 {
         return Err(HfError::InvalidInput(format!(
-            "GGUF `{arch}.rope.dimension_count`={qk_rope_head_dim}; `MlaMoeTarget` requires qk_rope_head_dim=64"
+            "GGUF `{arch}.rope.dimension_count`={qk_rope_head_dim}; `CompiledEngine` requires qk_rope_head_dim=64"
         )));
     }
     let key_len_mla = kv_u32_or_uniform_array(gguf, &format!("{arch}.attention.key_length_mla"))?
@@ -842,7 +842,7 @@ fn populate_gguf_mla_config(
     if !is_sigmoid {
         return Err(HfError::InvalidInput(format!(
             "GGUF {arch:?} uses unsupported router gating (`{arch}.expert_gating_func`={gating_func:?}, \
-             `exp_probs_b.bias`={has_exp_bias}); `MlaMoeTarget` requires sigmoid `noaux_tc` routing"
+             `exp_probs_b.bias`={has_exp_bias}); `CompiledEngine` requires sigmoid `noaux_tc` routing"
         )));
     }
     moe.router_use_sigmoid = true;

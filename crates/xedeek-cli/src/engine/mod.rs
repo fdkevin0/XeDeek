@@ -18,7 +18,6 @@ use xedeek_core::{
     HardwareProfileStore, ModelConfig, ModelSpec, VramCalibrationLookupStatus, XdgPaths,
 };
 use xedeek_engine::compiled::CompiledLoadOptions;
-use xedeek_engine::mla_moe::MlaLoadOptions;
 use xedeek_engine::nemochonk::NemoChonkLoadOptions;
 use xedeek_engine::paged_causal::PagedCausalOptions;
 use xedeek_engine::policy::{
@@ -27,7 +26,7 @@ use xedeek_engine::policy::{
 use xedeek_engine::spec_decode::{parse_adaptive_k_mode, SpecDecodeConfig};
 use xedeek_engine::{
     CausalTarget, ColdExpertBackingOverride, CompiledRunner, FlashNextLoadOptions, FlashNextRunner,
-    ManagedCausalEngine, MlaMoeRunner, NemoChonkRunner, PagedCausalRunner,
+    ManagedCausalEngine, NemoChonkRunner, PagedCausalRunner,
 };
 pub use xedeek_hf::is_supported_model_path;
 use xedeek_hf::sniffer::ModelSniffer;
@@ -563,27 +562,13 @@ impl EngineBuildContext<'_> {
                     kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
                     kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
                     hot_order_cache_dir: Some(self.xdg.cache_dir.clone()),
+                    vram_cap_bytes: self.vram_cap_bytes,
+                    vram_headroom_bytes,
                     cpu_threads: self.cpu_threads,
                     zero_host_kv: self.zero_host_kv,
                     moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
                     moe_min_k: self.spec.moe_min_k.unwrap_or(2),
                     ..CompiledLoadOptions::default()
-                },
-            )?)),
-            EngineRoute::MlaSpecialized => Ok(Arc::new(MlaMoeRunner::load(
-                self.model_path,
-                &MlaLoadOptions {
-                    kernels_dir: self.kernels_dir,
-                    max_ctx: self.max_ctx,
-                    prefill_chunk_m,
-                    cpu_threads: self.cpu_threads,
-                    vram_cap_bytes: self.vram_cap_bytes,
-                    vram_headroom_bytes,
-                    kv_cache_dir: self.kv_cache_dir,
-                    kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
-                    kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
-                    zero_host_kv: self.zero_host_kv,
-                    ..MlaLoadOptions::default()
                 },
             )?)),
             EngineRoute::NemoChonkSpecialized => {
@@ -624,7 +609,7 @@ fn effective_weight_precision(
     is_gguf: bool,
 ) -> WeightPrecision {
     spec.weight_precision.unwrap_or(match route {
-        EngineRoute::MlaSpecialized | EngineRoute::Compiled if is_gguf => WeightPrecision::Q8,
+        EngineRoute::Compiled if is_gguf => WeightPrecision::Q8,
         _ => WeightPrecision::Native,
     })
 }
@@ -1465,19 +1450,11 @@ mod tests {
     }
 
     #[test]
-    fn effective_weight_precision_defaults_gguf_mla_and_gpt_oss_to_q8() {
+    fn effective_weight_precision_defaults_gguf_compiled_to_q8() {
         let unset = ModelSpec::new("/models/m.gguf");
-        assert_eq!(
-            effective_weight_precision(&unset, EngineRoute::MlaSpecialized, true),
-            WeightPrecision::Q8
-        );
         assert_eq!(
             effective_weight_precision(&unset, EngineRoute::Compiled, true),
             WeightPrecision::Q8
-        );
-        assert_eq!(
-            effective_weight_precision(&unset, EngineRoute::MlaSpecialized, false),
-            WeightPrecision::Native
         );
         assert_eq!(
             effective_weight_precision(&unset, EngineRoute::Compiled, false),
@@ -1491,7 +1468,7 @@ mod tests {
         let mut explicit_w4 = unset;
         explicit_w4.weight_precision = Some(WeightPrecision::W4);
         assert_eq!(
-            effective_weight_precision(&explicit_w4, EngineRoute::MlaSpecialized, true),
+            effective_weight_precision(&explicit_w4, EngineRoute::Compiled, true),
             WeightPrecision::W4
         );
     }
@@ -1500,13 +1477,11 @@ mod tests {
     fn validate_zero_host_kv_checks_plan_backend_support_and_nvme_dir() {
         let dir = Path::new("/tmp/xedeek-kv");
         let fn_caps = caps_for_route(EngineRoute::FlashNextSoL);
-        let mla_caps = caps_for_route(EngineRoute::MlaSpecialized);
         let tier1_caps = caps_for_route(EngineRoute::ComposableTier1);
         let compiled_caps = caps_for_route(EngineRoute::Compiled);
         let nc_caps = caps_for_route(EngineRoute::NemoChonkSpecialized);
 
         assert!(validate_zero_host_kv("m", "FlashNext", fn_caps, true, Some(dir)).is_ok());
-        assert!(validate_zero_host_kv("m", "MLA-MoE", mla_caps, true, Some(dir)).is_ok());
         assert!(validate_zero_host_kv("m", "Tier1", tier1_caps, true, Some(dir)).is_ok());
         assert!(validate_zero_host_kv("m", "Compiled", compiled_caps, true, Some(dir)).is_ok());
         assert!(validate_zero_host_kv("m", "NemoChonk", nc_caps, true, Some(dir)).is_err());

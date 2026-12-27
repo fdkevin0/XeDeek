@@ -102,10 +102,11 @@ impl CompiledHarness {
                     channel_mixer: ChannelMixerWeights::Moe(MoeLayerWeights {
                         router_w: w.s(),
                         router_bias: w.s(),
-                        experts_quant: ExpertQuant::Mxfp4G32,
+                        quants: (ExpertQuant::Mxfp4G32, ExpertQuant::Mxfp4G32),
                         experts: w.exp(eq, [8, 320, 256], false),
                         experts_gu_bias: w.s(),
                         experts_dn_bias: w.s(),
+                        shared_mlp: None,
                     }),
                 }
             })
@@ -154,7 +155,7 @@ impl CompiledHarness {
         let mut ctx = CompiledDispatchCtx {
             catalog: &self.env.catalog,
             cfg: &self.cfg,
-            weight_arena: &self.weight_arena,
+            weight_arena: &mut self.weight_arena,
             state_arena: &self.state_arena,
             ws_arena: &mut self.ws_arena,
             norm_weights: &self.norm_weights,
@@ -703,6 +704,8 @@ fn eval_compiled_op_step(
         | FusedOp::SwaRelAttn { .. }
         | FusedOp::OProjSconvRes(..)
         | FusedOp::MoeSconvBlock(..)
+        | FusedOp::MlaAttention { .. }
+        | FusedOp::SharedExpert { .. }
         | FusedOp::FusedAttnResFinalLmHead(..) => unreachable!(),
     }
 }
@@ -882,7 +885,8 @@ fn compiled_engine_rewind_keep_l2_nvme_dc_box_profiler_and_graph_bindings() {
     );
 
     // 4. OpProfiler per-token bytes accounting covers all active op classes.
-    let bytes = compute_compiled_op_bytes(&h.cfg, &h.norm_weights, &h.layers, 4096, 64, None);
+    let bytes =
+        compute_compiled_op_bytes(&h.cfg, &h.norm_weights, &h.layers, (4096, 256), 64, None);
     assert!(bytes[OpClass::NormResidual as usize] > 0);
     assert!(bytes[OpClass::AttnGqa as usize] > 0);
     assert!(bytes[OpClass::MoeRouterPack as usize] > 0);
@@ -1097,7 +1101,7 @@ impl AttnResHarness {
         let mut ctx = CompiledDispatchCtx {
             catalog: &self.env.catalog,
             cfg: &self.cfg,
-            weight_arena: &self.weight_arena,
+            weight_arena: &mut self.weight_arena,
             state_arena: &self.state_arena,
             ws_arena: &mut self.ws_arena,
             norm_weights: &[],
@@ -1228,7 +1232,7 @@ fn verify_attnres_graph_bindings(h: &mut AttnResHarness) {
         let mut ctx = CompiledDispatchCtx {
             catalog: &h.env.catalog,
             cfg: &h.cfg,
-            weight_arena: &h.weight_arena,
+            weight_arena: &mut h.weight_arena,
             state_arena: &h.state_arena,
             ws_arena: &mut h.ws_arena,
             norm_weights: &[],
@@ -1342,7 +1346,7 @@ fn compiled_attnres_strict_decode_prefill_batch_l1_nvme_profiler_k8v4() {
         &h.cfg,
         &[],
         &h.layers,
-        h.globals.lm_head.vram_bytes(),
+        (h.globals.lm_head.vram_bytes(), 256),
         32,
         Some((&h.globals, &h.ar_layers, &h.visit_kv_slots, &h.program)),
     );

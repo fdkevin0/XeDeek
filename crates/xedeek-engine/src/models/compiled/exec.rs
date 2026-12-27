@@ -13,7 +13,7 @@ use crate::model_loader::stage_embed_to_dev;
 use crate::models::causal::{update_l1_cached_tokens, validate_batch_decode};
 use crate::EngineError;
 
-use super::ops::{dispatch_attnres_lm_row, dispatch_fused_op};
+use super::ops::{dispatch_attnres_lm_row, dispatch_fused_op, CompiledBackend};
 use super::{
     args, CompiledDispatchCtx, CompiledEngine, CompiledLmMode, CompiledStaticAddrs, ExecBatch,
     FusedOp, SparseOverrideSource, ATTNRES_IO_OUT_OFF, INKLING_UNPADDED_VOCAB,
@@ -30,7 +30,7 @@ pub enum ReplayPath {
 
 macro_rules! dispatch_ctx {
     ($s:expr, $addrs:expr, $batch:expr, $lm:expr, $patches:expr) => {
-        args!(CompiledDispatchCtx; catalog: &$s.catalog, cfg: &$s.cfg, weight_arena: &$s.weight_arena,
+        args!(CompiledDispatchCtx; catalog: &$s.catalog, cfg: &$s.cfg, weight_arena: &mut $s.weight_arena,
             state_arena: &$s.state_arena, ws_arena: &mut $s.ws_arena, norm_weights: &$s.norm_weights,
             layers: &$s.layers, kv_planes: &$s.kv_planes, ws: &$s.ws, addrs: $addrs,
             sparse_overrides: $s.dc_box.as_ref().map_or(SparseOverrideSource::None, SparseOverrideSource::DcBox),
@@ -45,10 +45,9 @@ pub(crate) fn execute_program<S: ComputeSink + ?Sized>(
     ctx: &mut CompiledDispatchCtx<'_>,
     sink: &mut S,
 ) -> Result<(), EngineError> {
-    for &op in ops {
-        dispatch_fused_op(op, ctx, sink)?;
-    }
-    Ok(())
+    let mut b = CompiledBackend::Sink(sink);
+    ops.iter()
+        .try_for_each(|&op| dispatch_fused_op(op, ctx, &mut b))
 }
 
 pub(crate) fn record_decode_step_into_sink<S: ComputeSink + ?Sized>(
@@ -134,13 +133,13 @@ impl CompiledEngine {
         batch: ExecBatch<'_>,
         lm: CompiledLmMode,
     ) -> Result<(), EngineError> {
-        let (addrs, ops, list) = (
-            self.static_addrs(),
-            self.program.ops_for_m(batch.m()),
-            self.runtime.compute()?,
-        );
+        let (addrs, ops) = (self.static_addrs(), self.program.ops_for_m(batch.m()));
         let mut dctx = dispatch_ctx!(self, addrs, batch, lm, None);
-        execute_program(ops, &mut dctx, list)
+        let mut backend: CompiledBackend<'_> =
+            CompiledBackend::Live(&mut self.runtime, &mut self.moe_exec);
+        ops.iter()
+            .try_for_each(|&op| dispatch_fused_op(op, &mut dctx, &mut backend))?;
+        self.moe_exec.flush_and_save(None)
     }
 
     fn record_m1_graph_inner(
@@ -195,6 +194,11 @@ impl CompiledEngine {
             || self.attn_res.is_some()
             || self.dc_box.is_some()
             || self.moe_exec.runtime_meta().0 < self.cfg.moe.num_experts as usize
+            || self
+                .program
+                .ops_for_m(1)
+                .iter()
+                .any(|o| matches!(o, FusedOp::MlaAttention { .. }))
         {
             return Ok(false);
         }
@@ -326,8 +330,10 @@ impl CompiledEngine {
                 .enumerate()
                 .map(|(i, &v)| (v, i as i32))
                 .collect();
-            let k = LM_VERIFY_TOPK.min(ps.len());
-            let cmp = |a: &(f32, i32), b: &(f32, i32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+            let (k, cmp) = (
+                LM_VERIFY_TOPK.min(ps.len()),
+                |a: &(f32, i32), b: &(f32, i32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)),
+            );
             ps.select_nth_unstable_by(k.saturating_sub(1), cmp);
             ps[..k].sort_unstable_by(cmp);
             for (j, &(v, id)) in ps[..k].iter().enumerate() {

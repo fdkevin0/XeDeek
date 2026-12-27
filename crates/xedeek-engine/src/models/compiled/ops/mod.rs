@@ -1,24 +1,62 @@
 //! Deep stateless primitive dispatcher module for [`super::CompiledEngine`].
 //!
-//! Exposes [`dispatch_fused_op`], [`MutableDecodePatch`], and [`dispatch_attnres_lm_row`] while
-//! encapsulating GQA, FFN, and `AttnRes` kernel-level dispatchers in private submodules.
+//! Exposes [`CompiledBackend`], [`dispatch_fused_op`], [`MutableDecodePatch`], and
+//! [`dispatch_attnres_lm_row`] while encapsulating GQA, MLA, FFN, and `AttnRes` kernel-level
+//! dispatchers in private submodules.
 
 mod attn;
 mod attnres;
 mod ffn;
+mod mla;
 
-use xedeek_l0::{ComputeSink, Gqa64SinkKernels, MiscKernels};
+use xedeek_l0::{ComputeSink, Gqa64SinkKernels, ImmediateList, L0Runtime, MiscKernels};
 
 use crate::causal_target::DevSlice;
 use crate::linear_dispatch::LinearWeight;
 use crate::models::causal::rmsnorm_f16_typed;
+use crate::moe::{MoeExecutor, MoeGpuCtx, RoutedStep};
 use crate::telemetry::op_profiler::{OP_TAG_ATTN_GQA, OP_TAG_NORM_RESIDUAL};
 use crate::EngineError;
 
-use super::{ws_slot, CompiledDispatchCtx, CompiledLmMode, FusedOp, WsSlot};
+use super::{
+    args, ws_slot, CompiledDispatchCtx, CompiledLmMode, CompiledMoeAct, FusedOp, MoeLayerWeights,
+    WsSlot,
+};
 
 pub(crate) use attn::MutableDecodePatch;
 pub(crate) use attnres::dispatch_attnres_lm_row;
+use ffn::dispatch_resident_compiled_moe;
+
+/// Zero-cost backend separating GPU compute submission from hybrid CPU/GPU `MoeExecutor`.
+pub(crate) enum CompiledBackend<'a, S: ComputeSink + ?Sized = ImmediateList> {
+    Live(&'a mut L0Runtime, &'a mut MoeExecutor),
+    Sink(&'a mut S),
+}
+
+impl<S: ComputeSink + ?Sized> CompiledBackend<'_, S> {
+    pub(crate) fn exec_routed_moe(
+        &mut self,
+        ctx: &mut CompiledDispatchCtx<'_>,
+        step: &RoutedStep<'_>,
+        mw: &MoeLayerWeights,
+        act: CompiledMoeAct,
+    ) -> Result<(), EngineError> {
+        match self {
+            Self::Live(rt, mx) => {
+                if mx.runtime_meta().0 == ctx.cfg.moe.num_experts as usize
+                    && dispatch_resident_compiled_moe(ctx, rt.compute()?, step, mw, act)?
+                {
+                    return Ok(());
+                }
+                let mut gpu = args!(MoeGpuCtx; weight_arena: ctx.weight_arena, ws_arena: ctx.ws_arena, runtime: rt, catalog: ctx.catalog);
+                mx.exec_routed(step, &mut gpu)
+            }
+            Self::Sink(s) => dispatch_resident_compiled_moe(ctx, *s, step, mw, act)?
+                .then_some(())
+                .ok_or_else(|| EngineError::Runtime("resident MoE sink fallback".into())),
+        }
+    }
+}
 
 fn ctx_rmsnorm<S: ComputeSink + ?Sized>(
     ctx: &mut CompiledDispatchCtx<'_>,
@@ -144,16 +182,41 @@ fn dispatch_final_norm<S: ComputeSink + ?Sized>(
     Ok(())
 }
 
-/// Dispatches a single static [`FusedOp`] instruction onto `sink`.
-#[expect(clippy::too_many_lines, reason = "flat static FusedOp dispatch table")]
+/// Dispatches a single static [`FusedOp`] instruction onto `backend`.
 pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
+    op: FusedOp,
+    ctx: &mut CompiledDispatchCtx<'_>,
+    backend: &mut CompiledBackend<'_, S>,
+) -> Result<(), EngineError> {
+    if let FusedOp::MoeBlock {
+        layer,
+        moe_idx,
+        src,
+        acc,
+        router,
+        act,
+    } = op
+    {
+        return ffn::dispatch_moe(ctx, backend, (layer, moe_idx, src, acc, router, act));
+    }
+    match backend {
+        CompiledBackend::Live(rt, _) => dispatch_non_moe(op, ctx, rt.compute()?),
+        CompiledBackend::Sink(s) => dispatch_non_moe(op, ctx, *s),
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "flat static FusedOp dispatch table")]
+fn dispatch_non_moe<S: ComputeSink + ?Sized>(
     op: FusedOp,
     ctx: &mut CompiledDispatchCtx<'_>,
     sink: &mut S,
 ) -> Result<(), EngineError> {
     let (ws, m) = (ctx.ws, ctx.batch.m() as i32);
     match op {
-        FusedOp::EmbedLookup { .. } | FusedOp::LmHeadArgmax { .. } | FusedOp::Rope { .. } => Ok(()),
+        FusedOp::EmbedLookup { .. }
+        | FusedOp::LmHeadArgmax { .. }
+        | FusedOp::Rope { .. }
+        | FusedOp::MoeBlock { .. } => Ok(()),
         FusedOp::RmsNorm { src, norm, dst } => {
             sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
             let nw = ctx.norm_weights[norm as usize];
@@ -186,7 +249,7 @@ pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
         }
         FusedOp::QkvProj { layer, src, dst } => {
             sink.set_profile_tag(OP_TAG_ATTN_GQA);
-            let w = ctx.layers[layer as usize].gqa().qkv;
+            let w = ctx.layers[layer as usize].gqa(layer)?.qkv;
             ctx_linear(ctx, sink, &w, (ws_slot(ws, src), ws_slot(ws, dst)))
         }
         FusedOp::KvWrite {
@@ -214,7 +277,7 @@ pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
             let (dq, dr, w) = (
                 ws_slot(ws, qkv),
                 ws_slot(ws, q_rot),
-                ctx.layers[layer as usize].gqa().qkv,
+                ctx.layers[layer as usize].gqa(layer)?.qkv,
             );
             ctx_linear(ctx, sink, &w, (ws_slot(ws, src), dq))?;
             attn::dispatch_kv_write(ctx, sink, (layer, visit, dq, dr, swa_ring_cap))
@@ -239,18 +302,21 @@ pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
             );
             attn::dispatch_gqa(ctx, sink, a)
         }
+        FusedOp::MlaAttention {
+            layer,
+            visit,
+            src,
+            acc,
+        } => mla::dispatch_mla_attention(ctx, sink, (layer, visit, src, acc)),
         FusedOp::LinearProj { layer, src, dst } => {
             attn::dispatch_oproj(ctx, sink, (layer, src, dst, false))
         }
         FusedOp::OProjAddResidual { layer, src, acc } => {
             attn::dispatch_oproj(ctx, sink, (layer, src, acc, true))
         }
-        FusedOp::MoeBlock {
-            layer,
-            src,
-            acc,
-            act,
-        } => ffn::dispatch_moe(ctx, sink, (layer, src, acc, act)),
+        FusedOp::SharedExpert { layer, src, acc } => {
+            ffn::dispatch_shared_expert(ctx, sink, (layer, src, acc))
+        }
         FusedOp::DenseMlp { layer, src, acc } => {
             ffn::dispatch_dense_mlp(ctx, sink, (layer, src, acc))
         }

@@ -1,8 +1,10 @@
-//! Opt-in `DC-Box` sparse decoding state and per-`(visit, slot)` page-table overrides for [`super::CompiledEngine`].
+//! Opt-in `DC-Box` sparse decoding state (`Gqa` and `MlaAbsorbed`) and zero-Host-USM direct NVMe
+//! cold spilling for [`super::CompiledEngine`].
 
 use std::path::Path;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
+use xedeek_cpu_moe::dc_box::DcBoxScores;
 use xedeek_l0::{DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 
 use crate::kv::dc_box::working_set::step_freeze_depth;
@@ -10,12 +12,12 @@ use crate::kv::dc_box::{
     compact_sparse_page_table, select_pages_dual_channel, ColdBlockKey, ColdBlockRequest,
     DcBoxColdArchive, DcBoxConfig, DcBoxIndex, DcBoxPageGeometry, PreIoReadPlan,
 };
+use crate::kv::tiered::qsa_cold_pool::validate_zero_host_spill_dir;
 use crate::kv::KV_PAGE_TOKENS;
 use crate::EngineError;
 
-use super::args;
+use super::{args, CompiledLoadOptions};
 
-/// Active per-`(visit, slot)` compacted sparse page-table override prepared by `DC-Box`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompiledSparseOverride {
     pub(crate) page_table_addr: u64,
@@ -36,78 +38,137 @@ impl SparseOverrideSource<'_> {
             Self::None => None,
             Self::DcBox(dc) => dc.sparse_override(visit, slot),
             #[cfg(test)]
-            Self::Slice(s, max_slots) => s.get(visit * max_slots + slot).copied().flatten(),
+            Self::Slice(s, ms) => s.get(visit * ms + slot).copied().flatten(),
         }
     }
 }
 
-/// Opt-in `DC-Box` sparse decode state for [`super::CompiledEngine`].
+pub(crate) fn plan_zero_host_kv_window(
+    opts: &CompiledLoadOptions,
+    max_ctx: usize,
+) -> Result<(Option<DcBoxConfig>, usize), EngineError> {
+    if !opts.zero_host_kv {
+        if let Some(c) = opts.dc_box {
+            c.validate()?;
+        }
+        return Ok((opts.dc_box, max_ctx));
+    }
+    let _ = validate_zero_host_spill_dir(opts.kv_cache_dir.as_deref())?;
+    let c = opts.dc_box.unwrap_or_default();
+    c.validate()?;
+    let min_p = c.sink_pages.saturating_add(c.local_window_pages);
+    let p = c.max_selected_pages().max(min_p).max(1);
+    let t = (p * KV_PAGE_TOKENS)
+        .min(max_ctx)
+        .max(KV_PAGE_TOKENS.min(max_ctx));
+    Ok((Some(c), t))
+}
+
+/// Result of one absorbed MLA `DC-Box` cold-page selection and `DirectBlockIo` fetch step.
+#[derive(Debug, Clone)]
+pub struct MlaDcBoxSelection {
+    /// Selected logical page indices (`L0 ∪ top_k_ub ∪ top_k_mid ∪ L1_hot`).
+    pub selected_pages: Vec<usize>,
+    /// Verified cold page payloads fetched via `PreIoReadPlan` + `DirectBlockIo`.
+    pub fetched_cold_pages: Vec<Vec<u8>>,
+}
+
+/// Opt-in `DC-Box` sparse decode state for [`super::CompiledEngine`] (`Gqa` & `MlaAbsorbed`).
 pub struct CompiledDcBoxState {
     cfg: DcBoxConfig,
-    index: DcBoxIndex,
-    cold_archive: Option<DcBoxColdArchive>,
+    zero_host_kv: bool,
+    vram_hot_pages: usize,
+    pub(crate) index: DcBoxIndex,
+    pub(crate) cold_archive: Option<DcBoxColdArchive>,
     num_visits: usize,
     max_slots: usize,
     sparse_pts: Vec<(DeviceBuffer, PinnedHostBuffer)>,
     active: Vec<Option<CompiledSparseOverride>>,
     frozen_selected: Vec<Vec<usize>>,
-    vram_resident: Vec<Vec<bool>>,
+    pub(crate) vram_resident: Vec<Vec<bool>>,
     freeze_depth: u32,
 }
 
 impl CompiledDcBoxState {
-    pub(crate) fn allocate(
-        ctx: &L0Context,
+    pub(crate) fn new(
+        gqa: Option<(&L0Context, KvQuantMode, usize, usize)>,
         cfg: DcBoxConfig,
-        kv_quant: KvQuantMode,
-        (nv, n_kv, hd, max_pages, max_slots): (usize, usize, usize, usize, usize),
+        (nv, mp, ms): (usize, usize, usize),
         spill_root: Option<&Path>,
+        zero_host_kv: bool,
     ) -> Result<Self, EngineError> {
         cfg.validate()?;
-        let index = DcBoxIndex::new_gqa(nv, n_kv, hd, max_pages)?;
-        let geom = DcBoxPageGeometry::Gqa {
-            kv_quant,
-            num_kv_heads: n_kv,
-            head_dim: hd,
+        if zero_host_kv {
+            let _ = validate_zero_host_spill_dir(spill_root)?;
+        }
+        let ms = ms.max(1);
+        let (index, geom, sparse_pts) = if let Some((ctx, kv_q, n_kv, hd)) = gqa {
+            let b = mp.max(1) * 4;
+            let pts: Vec<_> = (0..nv * ms)
+                .map(|_| {
+                    Ok::<_, EngineError>((
+                        DeviceBuffer::alloc_aligned(ctx, b)?,
+                        PinnedHostBuffer::alloc_aligned(ctx, b)?,
+                    ))
+                })
+                .collect::<Result<_, _>>()?;
+            let g = args!(DcBoxPageGeometry::Gqa; kv_quant: kv_q, num_kv_heads: n_kv, head_dim: hd);
+            (DcBoxIndex::new_gqa(nv, n_kv, hd, mp)?, g, pts)
+        } else {
+            (
+                DcBoxIndex::new_mla(nv, mp)?,
+                DcBoxPageGeometry::MlaAbsorbed,
+                Vec::new(),
+            )
         };
         let cold_archive = spill_root
-            .map(|r| DcBoxColdArchive::new_temp(r, geom, max_pages))
+            .map(|r| DcBoxColdArchive::new_temp(r, geom, mp))
             .transpose()?;
-        let (pt_b, tot) = (max_pages.max(1) * 4, nv * max_slots);
-        let sparse_pts = (0..tot)
-            .map(|_| {
-                Ok::<_, EngineError>((
-                    DeviceBuffer::alloc_aligned(ctx, pt_b)?,
-                    PinnedHostBuffer::alloc_aligned(ctx, pt_b)?,
-                ))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(args!(Self;
-            cfg: cfg, index: index, cold_archive: cold_archive, num_visits: nv, max_slots: max_slots,
-            sparse_pts: sparse_pts, active: vec![None; tot], frozen_selected: vec![Vec::new(); tot],
-            vram_resident: vec![vec![true; max_pages]; nv], freeze_depth: 0
-        ))
+        let hot_p = if zero_host_kv {
+            cfg.max_selected_pages().min(mp).max(1)
+        } else {
+            mp
+        };
+        let tot = nv * ms;
+        Ok(
+            args!(Self; cfg: cfg, zero_host_kv: zero_host_kv, vram_hot_pages: hot_p, index: index,
+            cold_archive: cold_archive, num_visits: nv, max_slots: ms, sparse_pts: sparse_pts,
+            active: vec![None; tot], frozen_selected: vec![Vec::new(); tot],
+            vram_resident: vec![vec![true; mp]; nv], freeze_depth: 0),
+        )
     }
 
-    /// Returns the configured [`DcBoxConfig`].
+    /// Configured [`DcBoxConfig`].
     #[must_use]
     pub const fn config(&self) -> DcBoxConfig {
         self.cfg
     }
-
-    /// Re-entrantly freezes (`true`) or unfreezes (`false`) `DC-Box` cold-page selection refreshes.
+    /// `true` when zero-Host-USM direct-to-NVMe cold KV spilling is active.
+    #[must_use]
+    pub const fn is_zero_host_kv(&self) -> bool {
+        self.zero_host_kv
+    }
+    /// Maximum VRAM-resident KV pages allowed under this plan.
+    #[must_use]
+    pub const fn vram_hot_pages(&self) -> usize {
+        self.vram_hot_pages
+    }
+    /// Persistent Host-USM KV cache bytes (`0 B`).
+    #[must_use]
+    pub const fn host_usm_kv_bytes(&self) -> usize {
+        0
+    }
+    /// Re-entrantly freezes or unfreezes `DC-Box` cold-page refreshes.
     pub fn set_working_set_frozen(&mut self, frozen: bool) {
         if step_freeze_depth(&mut self.freeze_depth, frozen) == 0 {
             self.frozen_selected.iter_mut().for_each(Vec::clear);
         }
     }
-
-    /// Returns the current re-entrant freeze depth (`0` = unfrozen).
+    /// Current re-entrant freeze depth (`0` = unfrozen).
     #[must_use]
     pub const fn freeze_depth(&self) -> u32 {
         self.freeze_depth
     }
-
     /// Total VRAM consumed by per-`(visit, slot)` compacted sparse page tables.
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
@@ -132,69 +193,120 @@ impl CompiledDcBoxState {
         self.vram_resident.iter_mut().for_each(|r| r.fill(true));
     }
 
-    pub(crate) fn sparse_override(
-        &self,
-        visit: usize,
-        slot: usize,
-    ) -> Option<CompiledSparseOverride> {
-        (visit < self.num_visits && slot < self.max_slots)
-            .then(|| self.active[visit * self.max_slots + slot])
+    pub(crate) fn sparse_override(&self, v: usize, s: usize) -> Option<CompiledSparseOverride> {
+        (v < self.num_visits && s < self.max_slots)
+            .then(|| self.active[v * self.max_slots + s])
             .flatten()
     }
 
-    pub(crate) fn prepare_visit_slot(
+    pub(crate) fn spill_cold_page_direct(
         &mut self,
-        list: &mut ImmediateList,
-        (visit, slot, pos_start, m): (usize, usize, usize, usize),
-        q_heads: &[f32],
-        full_pt: &[i32],
-    ) -> Result<Option<Vec<Vec<u8>>>, EngineError> {
-        let (entry, tot) = (visit * self.max_slots + slot, pos_start + m);
+        l: usize,
+        p: usize,
+        planes: [&[u8]; 3],
+    ) -> Result<(), EngineError> {
+        let cell = self
+            .vram_resident
+            .get_mut(l)
+            .and_then(|r| r.get_mut(p))
+            .ok_or(EngineError::InvalidKvPlan("MLA spill OOB"))?;
+        let ar = self
+            .cold_archive
+            .as_mut()
+            .ok_or(EngineError::InvalidKvPlan("missing DcBoxColdArchive"))?;
+        ar.write_mla_page(ColdBlockKey::new(l as u16, 0, p as u32), planes)?;
+        *cell = false;
+        Ok(())
+    }
+
+    fn select_for_step(
+        &mut self,
+        (v, s, pos, m): (usize, usize, usize, usize),
+        score_fn: impl FnOnce(&DcBoxIndex, usize) -> Result<Vec<DcBoxScores>, EngineError>,
+    ) -> Result<Option<(usize, MlaDcBoxSelection)>, EngineError> {
+        let (entry, tot) = (v * self.max_slots + s, pos + m);
         if !self.cfg.is_active(tot) {
             self.active[entry] = None;
             return Ok(None);
         }
         let frozen = self.freeze_depth > 0;
-        let (sel, fetched) = if frozen && !self.frozen_selected[entry].is_empty() {
-            (self.frozen_selected[entry].clone(), Vec::new())
-        } else {
-            let tp = tot.div_ceil(KV_PAGE_TOKENS);
-            let sel = select_pages_dual_channel(
-                &self.index.score_gqa_pages(visit, q_heads, tp)?,
-                tp,
-                &self.cfg,
-            );
-            let fetched = match self.cold_archive.as_mut() {
-                Some(ar) if !frozen => {
-                    let reqs: Vec<ColdBlockRequest> = sel
-                        .iter()
-                        .map(|&p| {
-                            ar.make_request(
-                                slot,
-                                ColdBlockKey::new(visit as u16, slot as u16, p as u32),
-                            )
-                        })
-                        .collect();
-                    let res = &self.vram_resident[visit];
-                    ar.fetch_plan(&PreIoReadPlan::build(&reqs, |k| {
-                        res.get(k.page_id as usize).copied().unwrap_or(true)
-                    }))?
-                }
-                _ => Vec::new(),
-            };
-            if frozen {
-                self.frozen_selected[entry].clone_from(&sel);
+        if frozen && !self.frozen_selected[entry].is_empty() {
+            let sel = self.frozen_selected[entry].clone();
+            return Ok(Some((
+                entry,
+                args!(MlaDcBoxSelection; selected_pages: sel, fetched_cold_pages: Vec::new()),
+            )));
+        }
+        let tp = tot.div_ceil(KV_PAGE_TOKENS);
+        let selected_pages = select_pages_dual_channel(&score_fn(&self.index, tp)?, tp, &self.cfg);
+        let fetched_cold_pages = match self.cold_archive.as_mut() {
+            Some(ar) if !frozen => {
+                let reqs: Vec<ColdBlockRequest> = selected_pages
+                    .iter()
+                    .map(|&p| ar.make_request(s, ColdBlockKey::new(v as u16, s as u16, p as u32)))
+                    .collect();
+                let res = &self.vram_resident[v];
+                ar.fetch_plan(&PreIoReadPlan::build(&reqs, |k| {
+                    res.get(k.page_id as usize).copied().unwrap_or(true)
+                }))?
             }
-            (sel, fetched)
+            _ => Vec::new(),
         };
-        let comp = compact_sparse_page_table(full_pt, &sel, pos_start, m)?;
-        let (d_pt, h_pt) = &mut self.sparse_pts[entry];
+        if frozen {
+            self.frozen_selected[entry].clone_from(&selected_pages);
+        }
+        Ok(Some((
+            entry,
+            args!(MlaDcBoxSelection; selected_pages: selected_pages, fetched_cold_pages: fetched_cold_pages),
+        )))
+    }
+
+    pub(crate) fn prepare_visit_slot(
+        &mut self,
+        list: &mut ImmediateList,
+        step: (usize, usize, usize, usize),
+        q_heads: &[f32],
+        full_pt: &[i32],
+    ) -> Result<Option<Vec<Vec<u8>>>, EngineError> {
+        let Some((entry, out)) =
+            self.select_for_step(step, |i, tp| Ok(i.score_gqa_pages(step.0, q_heads, tp)?))?
+        else {
+            return Ok(None);
+        };
+        let comp = compact_sparse_page_table(full_pt, &out.selected_pages, step.2, step.3)?;
+        let (d_pt, h_pt) = self
+            .sparse_pts
+            .get_mut(entry)
+            .ok_or(EngineError::InvalidKvPlan("requires GQA DC-Box"))?;
         let b = bytemuck::cast_slice(&comp.physical_page_table);
         h_pt.as_bytes_mut()[..b.len()].copy_from_slice(b);
         list.copy_h2d(d_pt, h_pt, b.len(), None, &[])?;
-        self.active[entry] = Some(args!(CompiledSparseOverride;
-            page_table_addr: d_pt.device_addr(), sparse_pos: comp.sparse_pos_start as i32
-        ));
-        Ok(Some(fetched))
+        self.active[entry] = Some(
+            args!(CompiledSparseOverride; page_table_addr: d_pt.device_addr(), sparse_pos: comp.sparse_pos_start as i32),
+        );
+        Ok(Some(out.fetched_cold_pages))
+    }
+
+    pub(crate) fn prepare_mla_visit_slot(
+        &mut self,
+        step: (usize, usize, usize, usize),
+        q_nope: &[f32],
+        q_pe: &[f32],
+    ) -> Result<Option<MlaDcBoxSelection>, EngineError> {
+        let Some((entry, out)) = self.select_for_step(step, |i, tp| {
+            Ok(i.score_mla_pages(step.0, q_nope, q_pe, tp)?)
+        })?
+        else {
+            return Ok(None);
+        };
+        let pfx = out
+            .selected_pages
+            .iter()
+            .filter(|&&p| p < step.2 / KV_PAGE_TOKENS)
+            .count();
+        let sp = (pfx * KV_PAGE_TOKENS + (step.2 % KV_PAGE_TOKENS)) as i32;
+        self.active[entry] =
+            Some(args!(CompiledSparseOverride; page_table_addr: 0, sparse_pos: sp));
+        Ok(Some(out))
     }
 }
