@@ -336,7 +336,7 @@ fn run_lever1_pat_hugepages() {
     let pat = device.info().pat;
     assert_eq!(
         XeMemoryPolicy::for_dg2(MemoryClass::StreamingWeight, pat).pat_index,
-        DG2_PAT_INDEX_WC
+        DG2_PAT_INDEX_WB
     );
     assert_eq!(
         XeMemoryPolicy::for_dg2(MemoryClass::L3ResidentState, pat).pat_index,

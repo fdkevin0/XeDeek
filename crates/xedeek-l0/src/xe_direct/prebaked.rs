@@ -11,8 +11,8 @@ use crate::error::{L0Error, L0Result};
 
 use super::device::{align_up, XeDevice, DEFAULT_WAIT_TIMEOUT_NS};
 use super::dispatch::{
-    encode_ccs_preamble, encode_compute_walker, encode_fence_and_end, pack_kernel_payload,
-    XeFencePage, XeKernelArg,
+    encode_ccs_mode_switch, encode_ccs_preamble, encode_compute_walker_with_sync,
+    encode_fence_and_end, pack_kernel_payload, XeFencePage, XeKernelArg,
 };
 use super::heap::{InstructionHeap, LoadedKernel};
 use super::mem::XeBuffer;
@@ -121,9 +121,7 @@ pub fn encode_zero_fill_ccs(dst_gpu_va: u64, byte_len: usize, out: &mut Vec<u32>
         hdc_pipeline_flush_enable: true,
         untyped_data_port_cache_flush_enable: true,
         dc_flush_enable: true,
-        pipe_control_flush_enable: true,
         command_streamer_stall_enable: true,
-        flush_llc: true,
         ..Default::default()
     }
     .emit(out);
@@ -154,8 +152,9 @@ pub fn encode_copy_mem_dwords(
     Ok(())
 }
 
-/// Encode a `PIPE_CONTROL` barrier that stalls the command streamer and invalidates L3/state/const
-/// caches so subsequent `COMPUTE_WALKER`s observe prior `MI_COPY_MEM_MEM` writes into IOH.
+/// Encode a `PIPE_CONTROL` barrier that stalls the command streamer and invalidates
+/// state/const/texture caches so subsequent `COMPUTE_WALKER`s observe prior `MI_COPY_MEM_MEM`
+/// or BCS writes without flushing the 16 MiB L3 out to GDDR6.
 pub fn encode_post_patch_barrier(out: &mut Vec<u32>) {
     PipeControl {
         command_streamer_stall_enable: true,
@@ -163,7 +162,19 @@ pub fn encode_post_patch_barrier(out: &mut Vec<u32>) {
         constant_cache_invalidation_enable: true,
         texture_cache_invalidation_enable: true,
         dc_flush_enable: true,
+        ..Default::default()
+    }
+    .emit(out);
+}
+
+/// Encode a single end-of-batch `PIPE_CONTROL` flushing L3/LLC to memory before host readback.
+fn encode_end_of_batch_llc_flush(out: &mut Vec<u32>) {
+    PipeControl {
+        hdc_pipeline_flush_enable: true,
+        untyped_data_port_cache_flush_enable: true,
+        dc_flush_enable: true,
         pipe_control_flush_enable: true,
+        command_streamer_stall_enable: true,
         flush_llc: true,
         ..Default::default()
     }
@@ -266,9 +277,23 @@ impl XePrebakedBuilder {
             large_grf: env.grf_count > 128,
             disable_eu_fusion: env.require_disable_eufusion,
         };
-        if self.last_state != Some(state) {
-            // Preamble length is fixed: PipeControl(6) + PipelineSelect(1) + StateComputeMode(2)
-            // + StateBaseAddress(22) + CfeState(6) = 37 DW.
+        if let Some(prev) = self.last_state {
+            if prev != state {
+                let mut sw = Vec::with_capacity(9);
+                encode_ccs_mode_switch(
+                    Some((prev.has_dpas, prev.large_grf, prev.disable_eu_fusion)),
+                    state.has_dpas,
+                    state.large_grf,
+                    state.disable_eu_fusion,
+                    &mut sw,
+                );
+                if !sw.is_empty() {
+                    self.record_raw_dwords(sw);
+                }
+                self.last_state = Some(state);
+            }
+        } else {
+            // Emit full `STATE_BASE_ADDRESS` preamble ONCE at the first kernel launch.
             let mut probe = Vec::with_capacity(40);
             encode_ccs_preamble(
                 self.instruction_base_va,
@@ -290,12 +315,13 @@ impl XePrebakedBuilder {
 
         let walker_cmd_byte_offset = self.cmd_dwords_len * 4;
         let mut walker_dw = Vec::with_capacity(ComputeWalker::LENGTH_DWORDS + 6);
-        encode_compute_walker(
+        encode_compute_walker_with_sync(
             kernel,
             &payload,
             ioh_offset as u32,
             group_size,
             group_count,
+            false,
             &mut walker_dw,
         );
         self.cmd_dwords_len += walker_dw.len();
@@ -352,8 +378,8 @@ impl XePrebakedBuilder {
         let cmd_offset = align_up(self.ioh_bytes.len() as u64, BATCH_ALIGN as u64)
             .ok_or_else(|| L0Error::InvalidArgument("prebaked cmd offset overflow".into()))?
             as usize;
-        // Estimate final byte length: IOH + cmd_dwords + up to 6 trailing fence/end DWords.
-        let tail_dwords = if second_level { 1 } else { 6 };
+        // Estimate final byte length: IOH + cmd_dwords + end-of-batch LLC flush (6 DW) + fence/end (6 DW).
+        let tail_dwords = if second_level { 1 } else { 12 };
         let total_bytes = cmd_offset + (self.cmd_dwords_len + tail_dwords) * 4;
         let mut bo = XeBuffer::alloc_vram_mappable(device, total_bytes)?;
         let bo_va = bo.gpu_va();
@@ -384,6 +410,7 @@ impl XePrebakedBuilder {
             MiBatchBufferEnd::default().emit(&mut cmd_dwords);
             None
         } else {
+            encode_end_of_batch_llc_flush(&mut cmd_dwords);
             let sdi_start_dw = cmd_dwords.len();
             encode_fence_and_end(fence_page.batch_fence_gpu_va(), 0, &mut cmd_dwords);
             // `MI_STORE_DATA_IMM` immediate_data qword starts at DW 3 of the 5-DW packet.
@@ -566,6 +593,7 @@ impl XeSelfDriveBatch {
             )?;
         }
 
+        encode_end_of_batch_llc_flush(&mut dwords);
         let sdi_start_dw = dwords.len();
         encode_fence_and_end(fence_page.batch_fence_gpu_va(), 0, &mut dwords);
         let fence_imm_byte_offset = (sdi_start_dw + 3) * 4;
