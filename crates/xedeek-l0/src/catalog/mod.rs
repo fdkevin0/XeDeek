@@ -619,8 +619,25 @@ impl KernelCatalog {
         let eager_all = initial_units.len() == KernelUnit::ALL.len();
         let mut catalog = Self::empty(Some(ctx.clone()), None, Some(origin));
         if eager_all {
-            for (unit, bundle) in pack.iter_bundles() {
-                catalog.install_unit_from_bundle(unit, bundle)?;
+            if ctx.xe().is_some() {
+                // Bulk-load every `.zebin` ELF across all units into ONE resident instruction BO
+                // (parallel ELF parse + single `VM_BIND`, < 20 ms cold load).
+                let unit_bundles: Vec<(KernelUnit, &ZebinBundle)> = pack.iter_bundles().collect();
+                let all_blobs: Vec<&crate::zebin::ZebinBlob> = unit_bundles
+                    .iter()
+                    .flat_map(|(_, b)| b.blobs.iter())
+                    .collect();
+                let mut modules = Module::from_zebin_blobs(ctx, &all_blobs)?.into_iter();
+                for (unit, bundle) in unit_bundles {
+                    let unit_mods: Vec<Module> =
+                        modules.by_ref().take(bundle.blobs.len()).collect();
+                    let entry = Self::build_unit_entry_from_modules(unit_mods)?;
+                    let _ = catalog.units[unit.id() as usize].set(entry);
+                }
+            } else {
+                for (unit, bundle) in pack.iter_bundles() {
+                    catalog.install_unit_from_bundle(unit, bundle)?;
+                }
             }
         } else {
             for &unit in initial_units {
@@ -640,6 +657,13 @@ impl KernelCatalog {
         initial_units: &[KernelUnit],
         cache_dir_override: Option<&Path>,
     ) -> L0Result<Self> {
+        if ctx.xe().is_some() {
+            return Err(L0Error::InvalidArgument(
+                "SPIR-V kernel packs require the Level Zero backend; xe_direct loads only AOT .zebin \
+                 (set XEDEEK_GPU_BACKEND=level_zero)"
+                    .into(),
+            ));
+        }
         let info = ctx.device_info();
         let cache_arch = derived_cache_arch(info);
         let cache_path = match cache_dir_override {
@@ -783,10 +807,8 @@ impl KernelCatalog {
     }
 
     fn build_unit_entry(ctx: &L0Context, bundle: &ZebinBundle) -> L0Result<UnitEntry> {
-        let mut modules = Vec::with_capacity(bundle.blobs.len());
-        for blob in &bundle.blobs {
-            modules.push(Module::from_zebin_blob(ctx, blob)?);
-        }
+        let blobs: Vec<&crate::zebin::ZebinBlob> = bundle.blobs.iter().collect();
+        let modules = Module::from_zebin_blobs(ctx, &blobs)?;
         Self::build_unit_entry_from_modules(modules)
     }
 

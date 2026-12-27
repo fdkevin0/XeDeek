@@ -11,7 +11,10 @@
 //! - [`packets_gen`]: `@generated` Gen12.5 (`DG2` / Alchemist) command packet encoders.
 //! - [`heap`]: Bulk `.zebin` `.text.<kernel>` resident VRAM Instruction Heap loader.
 //! - [`dispatch`]: Streaming batch buffer ring and synchronous CCS/BCS dispatcher.
+//! - `backend` / `stream` / `sync`: the `L0Context` `XeDirect` backend (instruction window,
+//!   in-order CCS/BCS command streams, and event slots) behind the public `xedeek-l0` handles.
 
+pub(crate) mod backend;
 pub mod device;
 pub mod direct_io;
 pub mod dispatch;
@@ -25,11 +28,14 @@ pub mod mem;
 )]
 pub mod packets_gen;
 pub mod prebaked;
+pub(crate) mod stream;
+pub(crate) mod sync;
 pub mod uapi;
 
 pub use device::{
-    GpuVaAllocator, XeDevice, XeDeviceInfo, XePatTable, DEFAULT_RENDER_NODE, DEFAULT_VA_BASE,
-    DEFAULT_VRAM_BUDGET_BYTES, DEFAULT_WAIT_TIMEOUT_NS, PAGE_ALIGN_4K, VRAM_ALIGN_2MIB,
+    GpuVaAllocator, XeDevice, XeDeviceInfo, XePatTable, XeVaWindow, DEFAULT_RENDER_NODE,
+    DEFAULT_VA_BASE, DEFAULT_VRAM_BUDGET_BYTES, DEFAULT_WAIT_TIMEOUT_NS, PAGE_ALIGN_4K,
+    VRAM_ALIGN_2MIB,
 };
 pub use direct_io::{open_o_direct_read, write_o_direct_file, IoUringDirectReader};
 pub use dispatch::{PackedDispatchPayload, XeDispatcher, XeKernelArg};

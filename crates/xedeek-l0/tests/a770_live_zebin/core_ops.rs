@@ -908,3 +908,73 @@ fn live_a770_async_lifetime_guard_rejects_unsynced_reset_and_free_checked() {
     other_buf.free_checked().unwrap();
     rt.enter_idle().unwrap();
 }
+
+fn assert_zero_umd_mappings(backend: xedeek_l0::ActiveGpuBackend) {
+    if backend != xedeek_l0::ActiveGpuBackend::XeDirect {
+        return;
+    }
+    let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+    let umd_hits: Vec<&str> = maps
+        .lines()
+        .filter(|l| l.contains("libze_loader") || l.contains("libze_intel_gpu"))
+        .collect();
+    assert!(
+        umd_hits.is_empty(),
+        "XeDirect context loaded Level Zero UMD libraries: {umd_hits:#?}"
+    );
+}
+
+fn print_doctor_probe_metrics(
+    backend: xedeek_l0::ActiveGpuBackend,
+    cold_catalog_ms: f64,
+    report: &xedeek_l0::GpuDoctorReport,
+) {
+    eprintln!(
+        "[doctor_probe] backend={} device=`{}` eus={} clock={}MHz timer={}Hz bcs={} \
+         cold_catalog_ms={cold_catalog_ms:.2} d2d_gb_s={:.1} pcie_h2d_gb_s={:.2} \
+         pcie_d2h_gb_s={:.2} empty_launch_us={:.2}",
+        backend.as_str(),
+        report.device_name,
+        report.total_eus,
+        report.core_clock_mhz,
+        report.timer_resolution,
+        report.has_dedicated_bcs,
+        report.d2d_copy_gb_s,
+        report.pcie_h2d_gb_s,
+        report.pcie_d2h_gb_s,
+        report.empty_launch_us,
+    );
+    for op in &report.ops {
+        eprintln!(
+            "  op={:<34} med={:7.1}us p90={:7.1}us bw={:6.1}GB/s regime={:?}",
+            op.name, op.median_us, op.p90_us, op.achieved_gb_s, op.regime
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU and compiled .zebin_pack"]
+fn zero_umd_and_doctor_probe_xe_direct() {
+    let ctx = L0Context::new().expect("L0Context::new");
+    let backend = ctx.active_backend();
+    assert_zero_umd_mappings(backend);
+
+    let t0 = std::time::Instant::now();
+    let catalog = KernelCatalog::load_from_dir(&ctx, kernels_dir()).expect("KernelCatalog");
+    let cold_catalog_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_zero_umd_mappings(backend);
+
+    let mut rt = L0Runtime::new(ctx.clone());
+    let report =
+        xedeek_l0::run_gpu_doctor_probe_with_catalog(&ctx, &mut rt, &catalog).expect("doctor");
+    assert_zero_umd_mappings(backend);
+    assert!(report.d2d_copy_gb_s > 0.0, "d2d_copy_gb_s must be positive");
+    assert!(report.pcie_h2d_gb_s > 0.0, "pcie_h2d_gb_s must be positive");
+    assert!(report.pcie_d2h_gb_s > 0.0, "pcie_d2h_gb_s must be positive");
+    assert!(
+        report.empty_launch_us > 0.0,
+        "empty_launch_us must be positive"
+    );
+    assert!(!report.ops.is_empty(), "doctor probe ops must be non-empty");
+    print_doctor_probe_metrics(backend, cold_catalog_ms, &report);
+}

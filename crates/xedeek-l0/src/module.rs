@@ -7,7 +7,7 @@ use std::fmt;
 use std::ptr;
 use std::sync::Arc;
 
-use crate::context::L0Context;
+use crate::context::{L0Context, ZeContext};
 use crate::error::{ze_check, L0Error, L0Result};
 use crate::ffi::{
     ze_group_count_t, ze_kernel_desc_t, ze_kernel_handle_t, ze_module_build_log_handle_t,
@@ -18,6 +18,8 @@ use crate::ffi::{
 };
 use crate::memory::typed_buf::{DevBufMut, DevBufRef};
 use crate::memory::DeviceBuffer;
+use crate::xe_direct::backend::XeModuleImage;
+use crate::xe_direct::{LoadedKernel, XeKernelArg};
 use crate::zebin::{
     parse_ze_info_from_zebin, ZeArgKind, ZeArgSchema, ZeExecutionEnv, ZeInfo, ZeKernelInfo,
     ZebinBlob,
@@ -334,6 +336,21 @@ impl LaunchArgs {
     pub(crate) fn as_slice(&self) -> &[KernelArg] {
         self.args()
     }
+
+    /// Borrow these arguments as direct `xe.ko` payload arguments.
+    pub(crate) fn to_xe_args(&self) -> L0Result<Vec<XeKernelArg<'_>>> {
+        self.args
+            .iter()
+            .map(|arg| match arg {
+                KernelArg::DevicePtr(addr) => Ok(XeKernelArg::DevicePtr(*addr)),
+                KernelArg::Scalar(bytes) => Ok(XeKernelArg::ByValue(bytes)),
+                // No shipped kernel declares a dynamic SLM argument (all use static `slm_size`).
+                KernelArg::LocalMem(_) => Err(L0Error::InvalidArgument(
+                    "dynamic local_mem kernel arguments are unsupported under xe_direct".into(),
+                )),
+            })
+            .collect()
+    }
 }
 
 /// Builds a [`LaunchArgs`] list from typed kernel ABI arguments in exact Clang capture order.
@@ -372,9 +389,16 @@ macro_rules! launch_args {
 }
 pub(crate) use launch_args;
 
+enum ModuleImpl {
+    Ze(ze_module_handle_t),
+    /// Shared resident ISA image inside the context's instruction window (one image may back
+    /// several per-blob `Module` views loaded in bulk).
+    Xe(Arc<XeModuleImage>),
+}
+
 struct ModuleInner {
     ctx: L0Context,
-    handle: ze_module_handle_t,
+    imp: ModuleImpl,
     ze_info: ZeInfo,
     kernels_by_name: HashMap<String, ZeKernelInfo>,
 }
@@ -386,17 +410,18 @@ unsafe impl Sync for ModuleInner {}
 
 impl Drop for ModuleInner {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
+        if let (ModuleImpl::Ze(handle), Ok(ze)) = (&self.imp, self.ctx.ze()) {
             // SAFETY: Every `Kernel` holds an `Arc<ModuleInner>`, so the module is
             // destroyed strictly after all kernels created from it.
             unsafe {
-                let _ = (self.ctx.inner.lib.ze_module_destroy)(self.handle);
+                let _ = (ze.lib.ze_module_destroy)(*handle);
             }
         }
     }
 }
 
-/// RAII handle for a native `.zebin` Level Zero module (`ZE_MODULE_FORMAT_NATIVE`).
+/// RAII handle for a native `.zebin` module (Level Zero `ZE_MODULE_FORMAT_NATIVE`, or a
+/// resident ISA image in the shared instruction window under `XeDirect`).
 #[derive(Clone)]
 pub struct Module {
     inner: Arc<ModuleInner>,
@@ -405,7 +430,6 @@ pub struct Module {
 impl fmt::Debug for Module {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Module")
-            .field("handle", &self.inner.handle)
             .field("kernel_count", &self.inner.kernels_by_name.len())
             .finish_non_exhaustive()
     }
@@ -429,10 +453,10 @@ impl RawModuleGuard<'_> {
 
 impl Drop for RawModuleGuard<'_> {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
+        if let (false, Ok(ze)) = (self.handle.is_null(), self.ctx.ze()) {
             // SAFETY: `self.handle` is owned by this guard and was not transferred to `ModuleInner`.
             unsafe {
-                let _ = (self.ctx.inner.lib.ze_module_destroy)(self.handle);
+                let _ = (ze.lib.ze_module_destroy)(self.handle);
             }
         }
     }
@@ -451,16 +475,43 @@ impl Module {
         Self::from_native_zebin_with_info(ctx, &blob.bytes, blob.ze_info.clone())
     }
 
+    /// Load several [`ZebinBlob`]s, returning one `Module` per blob.
+    ///
+    /// Under `XeDirect` all blobs are parsed in parallel and share one resident VRAM BO inside the
+    /// instruction window; Level Zero creates one native module per blob.
+    pub fn from_zebin_blobs(ctx: &L0Context, blobs: &[&ZebinBlob]) -> L0Result<Vec<Self>> {
+        let Some(xe) = ctx.xe() else {
+            return blobs
+                .iter()
+                .map(|b| Self::from_zebin_blob(ctx, b))
+                .collect();
+        };
+        let bytes: Vec<&[u8]> = blobs.iter().map(|b| b.bytes.as_slice()).collect();
+        let image = xe.load_module_image(&bytes)?;
+        Ok(blobs
+            .iter()
+            .map(|b| Self::from_impl(ctx, ModuleImpl::Xe(Arc::clone(&image)), b.ze_info.clone()))
+            .collect())
+    }
+
     /// JIT-compile a SPIR-V IL module via `ZE_MODULE_FORMAT_IL_SPIRV`, extract its driver-compiled
     /// native `.zebin` binary via `zeModuleGetNativeBinary`, and strictly validate `.ze_info`.
     ///
     /// Returns both the live [`Module`] (avoiding a redundant native reload on cache miss) and the
-    /// extracted [`ZebinBlob`] ready for derived disk caching.
+    /// extracted [`ZebinBlob`] ready for derived disk caching. Level Zero only: `XeDirect` has no
+    /// SPIR-V compiler and returns an error.
     pub fn from_spirv(
         ctx: &L0Context,
         spirv_bytes: &[u8],
         is_esimd: bool,
     ) -> L0Result<(Self, ZebinBlob)> {
+        if ctx.xe().is_some() {
+            return Err(L0Error::InvalidArgument(
+                "SPIR-V JIT requires the Level Zero backend; xe_direct loads only AOT .zebin \
+                 (set XEDEEK_GPU_BACKEND=level_zero)"
+                    .into(),
+            ));
+        }
         if spirv_bytes.is_empty() {
             return Err(L0Error::InvalidArgument(
                 "SPIR-V module bytes must not be empty".into(),
@@ -492,7 +543,7 @@ impl Module {
         for kinfo in &ze_info.kernels {
             let _ = kinfo.arg_schemas()?;
         }
-        let module = Self::from_raw_handle(ctx, guard.disarm(), ze_info.clone());
+        let module = Self::from_impl(ctx, ModuleImpl::Ze(guard.disarm()), ze_info.clone());
         let blob = ZebinBlob {
             bytes: native_bytes,
             ze_info,
@@ -510,11 +561,19 @@ impl Module {
                 "zebin module bytes must not be empty".into(),
             ));
         }
-        let handle = create_raw_module(ctx, ZE_MODULE_FORMAT_NATIVE, zebin_bytes, None)?;
-        Ok(Self::from_raw_handle(ctx, handle, ze_info))
+        let imp = match ctx.xe() {
+            Some(xe) => ModuleImpl::Xe(xe.load_module_image(&[zebin_bytes])?),
+            None => ModuleImpl::Ze(create_raw_module(
+                ctx,
+                ZE_MODULE_FORMAT_NATIVE,
+                zebin_bytes,
+                None,
+            )?),
+        };
+        Ok(Self::from_impl(ctx, imp, ze_info))
     }
 
-    fn from_raw_handle(ctx: &L0Context, handle: ze_module_handle_t, ze_info: ZeInfo) -> Self {
+    fn from_impl(ctx: &L0Context, imp: ModuleImpl, ze_info: ZeInfo) -> Self {
         let kernels_by_name = ze_info
             .kernels
             .iter()
@@ -523,7 +582,7 @@ impl Module {
         Self {
             inner: Arc::new(ModuleInner {
                 ctx: ctx.clone(),
-                handle,
+                imp,
                 ze_info,
                 kernels_by_name,
             }),
@@ -543,52 +602,66 @@ impl Module {
             L0Error::Zebin(format!("kernel `{name}` not found in module .ze_info"))
         })?;
         let arg_schemas = kinfo.arg_schemas()?;
-        let c_name = CString::new(name).map_err(|_| {
-            L0Error::InvalidArgument(format!("kernel name `{name}` contains interior NUL"))
-        })?;
-        let desc = ze_kernel_desc_t {
-            stype: ZE_STRUCTURE_TYPE_KERNEL_DESC,
-            p_next: ptr::null(),
-            flags: 0,
-            p_kernel_name: c_name.as_ptr(),
+        let imp = match &self.inner.imp {
+            ModuleImpl::Xe(image) => KernelImpl::Xe {
+                loaded: Arc::clone(image.kernel(name).ok_or_else(|| {
+                    L0Error::Zebin(format!("kernel `{name}` missing from resident ISA image"))
+                })?),
+                _image: Arc::clone(image),
+            },
+            ModuleImpl::Ze(handle) => KernelImpl::Ze {
+                handle: ze_create_kernel(&self.inner.ctx, *handle, name)?,
+                module: Arc::clone(&self.inner),
+            },
         };
-        let mut handle: ze_kernel_handle_t = ptr::null_mut();
-        // SAFETY: `self.inner.handle` is a live module handle and `desc.p_kernel_name` is a valid NUL-terminated string.
-        let rc = unsafe {
-            (self.inner.ctx.inner.lib.ze_kernel_create)(
-                self.inner.handle,
-                &raw const desc,
-                &raw mut handle,
-            )
-        };
-        ze_check("zeKernelCreate", rc)?;
-
-        // Enable indirect access to sub-allocated DeviceArena pointers and host-pinned
-        // pointer tables (e.g. GdnReplayLayerPtrs) before any launch.
-        // SAFETY: `handle` is a live kernel handle returned by `zeKernelCreate`.
-        let indirect_rc = unsafe {
-            (self.inner.ctx.inner.lib.ze_kernel_set_indirect_access)(
-                handle,
-                ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE | ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST,
-            )
-        };
-        if let Err(err) = ze_check("zeKernelSetIndirectAccess", indirect_rc) {
-            // SAFETY: `handle` is live and not yet wrapped in `Kernel`, so destroy it on error.
-            unsafe {
-                let _ = (self.inner.ctx.inner.lib.ze_kernel_destroy)(handle);
-            }
-            return Err(err);
-        }
-
         Ok(Kernel {
-            module: Some(Arc::clone(&self.inner)),
-            handle,
+            imp,
             name: name.to_owned(),
             execution_env: kinfo.execution_env.clone(),
             arg_schemas,
             has_arg_schema: true,
         })
     }
+}
+
+/// Create a kernel in `module`, enabling `DEVICE | HOST` indirect USM pointer access.
+fn ze_create_kernel(
+    ctx: &L0Context,
+    module: ze_module_handle_t,
+    name: &str,
+) -> L0Result<ze_kernel_handle_t> {
+    let ze = ctx.ze()?;
+    let c_name = CString::new(name).map_err(|_| {
+        L0Error::InvalidArgument(format!("kernel name `{name}` contains interior NUL"))
+    })?;
+    let desc = ze_kernel_desc_t {
+        stype: ZE_STRUCTURE_TYPE_KERNEL_DESC,
+        p_next: ptr::null(),
+        flags: 0,
+        p_kernel_name: c_name.as_ptr(),
+    };
+    let mut handle: ze_kernel_handle_t = ptr::null_mut();
+    // SAFETY: `module` is a live module handle and `desc.p_kernel_name` is a valid NUL-terminated string.
+    let rc = unsafe { (ze.lib.ze_kernel_create)(module, &raw const desc, &raw mut handle) };
+    ze_check("zeKernelCreate", rc)?;
+
+    // Enable indirect access to sub-allocated DeviceArena pointers and host-pinned
+    // pointer tables (e.g. GdnReplayLayerPtrs) before any launch.
+    // SAFETY: `handle` is a live kernel handle returned by `zeKernelCreate`.
+    let indirect_rc = unsafe {
+        (ze.lib.ze_kernel_set_indirect_access)(
+            handle,
+            ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE | ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST,
+        )
+    };
+    if let Err(err) = ze_check("zeKernelSetIndirectAccess", indirect_rc) {
+        // SAFETY: `handle` is live and not yet wrapped in `Kernel`, so destroy it on error.
+        unsafe {
+            let _ = (ze.lib.ze_kernel_destroy)(handle);
+        }
+        return Err(err);
+    }
+    Ok(handle)
 }
 
 fn create_raw_module(
@@ -606,14 +679,15 @@ fn create_raw_module(
         p_build_flags: build_flags.map_or(ptr::null(), CStr::as_ptr),
         p_constants: ptr::null(),
     };
+    let ze = ctx.ze()?;
     let (mut handle, mut build_log): (ze_module_handle_t, ze_module_build_log_handle_t) =
         (ptr::null_mut(), ptr::null_mut());
-    // SAFETY: `ctx.inner.context` and `ctx.inner.device` are live handles; `desc.p_input_module`
+    // SAFETY: `ze.context` and `ze.device` are live handles; `desc.p_input_module`
     // points to `input_bytes` and `desc.p_build_flags` is either null or a valid NUL-terminated CStr.
     let rc = unsafe {
-        (ctx.inner.lib.ze_module_create)(
-            ctx.inner.context,
-            ctx.inner.device,
+        (ze.lib.ze_module_create)(
+            ze.context,
+            ze.device,
             &raw const desc,
             &raw mut handle,
             &raw mut build_log,
@@ -622,24 +696,24 @@ fn create_raw_module(
     if rc != ZE_RESULT_SUCCESS {
         return Err(L0Error::ModuleBuild {
             code: rc,
-            log: read_and_destroy_build_log(ctx, build_log),
+            log: read_and_destroy_build_log(ze, build_log),
         });
     }
     if !build_log.is_null() {
         // SAFETY: `build_log` was returned by `zeModuleCreate` and is non-null.
         unsafe {
-            let _ = (ctx.inner.lib.ze_module_build_log_destroy)(build_log);
+            let _ = (ze.lib.ze_module_build_log_destroy)(build_log);
         }
     }
     Ok(handle)
 }
 
 fn get_native_binary(ctx: &L0Context, handle: ze_module_handle_t) -> L0Result<Vec<u8>> {
+    let ze = ctx.ze()?;
     let mut size: usize = 0;
     // SAFETY: `handle` is a live module handle; querying native binary byte length with null buffer.
-    let rc = unsafe {
-        (ctx.inner.lib.ze_module_get_native_binary)(handle, &raw mut size, ptr::null_mut())
-    };
+    let rc =
+        unsafe { (ze.lib.ze_module_get_native_binary)(handle, &raw mut size, ptr::null_mut()) };
     ze_check("zeModuleGetNativeBinary(size)", rc)?;
     if size == 0 {
         return Err(L0Error::Zebin(
@@ -648,28 +722,27 @@ fn get_native_binary(ctx: &L0Context, handle: ze_module_handle_t) -> L0Result<Ve
     }
     let mut buf = vec![0u8; size];
     // SAFETY: `handle` is live and `buf` has capacity for `size` bytes.
-    let rc2 = unsafe {
-        (ctx.inner.lib.ze_module_get_native_binary)(handle, &raw mut size, buf.as_mut_ptr())
-    };
+    let rc2 =
+        unsafe { (ze.lib.ze_module_get_native_binary)(handle, &raw mut size, buf.as_mut_ptr()) };
     ze_check("zeModuleGetNativeBinary(data)", rc2)?;
     buf.truncate(size);
     Ok(buf)
 }
 
-fn read_and_destroy_build_log(ctx: &L0Context, build_log: ze_module_build_log_handle_t) -> String {
+fn read_and_destroy_build_log(ze: &ZeContext, build_log: ze_module_build_log_handle_t) -> String {
     if build_log.is_null() {
         return String::new();
     }
     let mut size: usize = 0;
     // SAFETY: `build_log` is non-null; querying log byte length with null output buffer.
     let rc = unsafe {
-        (ctx.inner.lib.ze_module_build_log_get_string)(build_log, &raw mut size, ptr::null_mut())
+        (ze.lib.ze_module_build_log_get_string)(build_log, &raw mut size, ptr::null_mut())
     };
     let text = if rc == ZE_RESULT_SUCCESS && size > 0 {
         let mut buf = vec![0u8; size];
         // SAFETY: `build_log` is valid and `buf` has capacity for `size` bytes.
         let rc2 = unsafe {
-            (ctx.inner.lib.ze_module_build_log_get_string)(
+            (ze.lib.ze_module_build_log_get_string)(
                 build_log,
                 &raw mut size,
                 buf.as_mut_ptr().cast(),
@@ -688,16 +761,36 @@ fn read_and_destroy_build_log(ctx: &L0Context, build_log: ze_module_build_log_ha
     };
     // SAFETY: `build_log` is non-null and owned by this helper; destroy once after reading.
     unsafe {
-        let _ = (ctx.inner.lib.ze_module_build_log_destroy)(build_log);
+        let _ = (ze.lib.ze_module_build_log_destroy)(build_log);
     }
     text
 }
 
-/// RAII handle for a compiled Level Zero kernel (`ze_kernel_handle_t`), or an offline
-/// synthetic kernel created for CPU-only mock dispatch verification.
+enum KernelImpl {
+    /// Offline synthetic kernel (no GPU backing).
+    Synthetic,
+    Ze {
+        module: Arc<ModuleInner>,
+        handle: ze_kernel_handle_t,
+    },
+    Xe {
+        _image: Arc<XeModuleImage>,
+        loaded: Arc<LoadedKernel>,
+    },
+}
+
+/// Backend launch target of a validated [`Kernel`].
+pub(crate) enum LaunchTarget<'a> {
+    /// Configured Level Zero kernel handle.
+    Ze(ze_kernel_handle_t),
+    /// Resident ISA + `.ze_info` dispatch metadata under `XeDirect`.
+    Xe(&'a Arc<LoadedKernel>),
+}
+
+/// RAII handle for a compiled kernel (Level Zero `ze_kernel_handle_t` or a resident `xe.ko`
+/// ISA entry), or an offline synthetic kernel created for CPU-only mock dispatch verification.
 pub struct Kernel {
-    module: Option<Arc<ModuleInner>>,
-    handle: ze_kernel_handle_t,
+    imp: KernelImpl,
     name: String,
     execution_env: ZeExecutionEnv,
     arg_schemas: Vec<ZeArgSchema>,
@@ -713,7 +806,6 @@ impl fmt::Debug for Kernel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Kernel")
             .field("name", &self.name)
-            .field("handle", &self.handle)
             .field("synthetic", &self.is_synthetic())
             .field("execution_env", &self.execution_env)
             .field("arg_count", &self.arg_schemas.len())
@@ -730,8 +822,7 @@ impl Kernel {
     /// [`crate::ImmediateList`].
     pub fn synthetic_untyped(name: impl Into<String>, execution_env: ZeExecutionEnv) -> Self {
         Self {
-            module: None,
-            handle: ptr::null_mut(),
+            imp: KernelImpl::Synthetic,
             name: name.into(),
             execution_env,
             arg_schemas: Vec::new(),
@@ -770,8 +861,7 @@ impl Kernel {
             }
         }
         Ok(Self {
-            module: None,
-            handle: ptr::null_mut(),
+            imp: KernelImpl::Synthetic,
             name,
             execution_env,
             arg_schemas,
@@ -783,8 +873,7 @@ impl Kernel {
     pub fn from_ze_kernel_info(info: &ZeKernelInfo) -> L0Result<Self> {
         let arg_schemas = info.arg_schemas()?;
         Ok(Self {
-            module: None,
-            handle: ptr::null_mut(),
+            imp: KernelImpl::Synthetic,
             name: info.name.clone(),
             execution_env: info.execution_env.clone(),
             arg_schemas,
@@ -795,7 +884,7 @@ impl Kernel {
     /// Returns `true` if this kernel is an offline synthetic handle (not backed by a live GPU driver).
     #[inline]
     pub const fn is_synthetic(&self) -> bool {
-        self.module.is_none()
+        matches!(self.imp, KernelImpl::Synthetic)
     }
 
     /// Returns `true` if this kernel carries an explicit `.ze_info` argument schema to enforce.
@@ -822,30 +911,37 @@ impl Kernel {
         &self.arg_schemas
     }
 
-    pub(crate) fn configure(&self, group_size: GroupSize, args: &LaunchArgs) -> L0Result<()> {
+    /// Validate `group_size` and `args` against `.ze_info`, then bind them (Level Zero) or return
+    /// the resident ISA entry (`XeDirect`).
+    pub(crate) fn prepare_launch(
+        &self,
+        group_size: GroupSize,
+        args: &LaunchArgs,
+    ) -> L0Result<LaunchTarget<'_>> {
         if group_size.x == 0 || group_size.y == 0 || group_size.z == 0 {
             return Err(L0Error::InvalidArgument(format!(
                 "group size dimensions must be > 0, got {group_size:?}"
             )));
         }
-        let Some(module) = self.module.as_ref() else {
-            return Err(L0Error::InvalidArgument(format!(
-                "cannot launch synthetic kernel `{}` on a live Level Zero command list",
-                self.name
-            )));
-        };
-        if self.handle.is_null() {
-            return Err(L0Error::InvalidArgument(format!(
-                "kernel `{}` has a null Level Zero handle",
-                self.name
-            )));
-        }
         let raw_args = args.as_slice();
+        let (module, handle) = match &self.imp {
+            KernelImpl::Synthetic => {
+                return Err(L0Error::InvalidArgument(format!(
+                    "cannot launch synthetic kernel `{}` on a live GPU command list",
+                    self.name
+                )));
+            }
+            KernelImpl::Xe { loaded, .. } => {
+                validate_launch_args(&self.name, &self.arg_schemas, raw_args)?;
+                return Ok(LaunchTarget::Xe(loaded));
+            }
+            KernelImpl::Ze { module, handle } => (module, *handle),
+        };
         validate_launch_args(&self.name, &self.arg_schemas, raw_args)?;
-        let lib = &module.ctx.inner.lib;
-        // SAFETY: `self.handle` is a live kernel handle and `group_size` dimensions are non-zero.
+        let lib = &module.ctx.ze()?.lib;
+        // SAFETY: `handle` is a live kernel handle and `group_size` dimensions are non-zero.
         let rc = unsafe {
-            (lib.ze_kernel_set_group_size)(self.handle, group_size.x, group_size.y, group_size.z)
+            (lib.ze_kernel_set_group_size)(handle, group_size.x, group_size.y, group_size.z)
         };
         ze_check("zeKernelSetGroupSize", rc)?;
 
@@ -872,27 +968,21 @@ impl Kernel {
                 ),
             };
             // SAFETY: `arg_index`, `size`, and `val_ptr` match the validated `.ze_info` schema; `raw_ptr`/`bytes` live for this FFI call.
-            let rc = unsafe {
-                (lib.ze_kernel_set_argument_value)(self.handle, arg_index, size, val_ptr)
-            };
+            let rc =
+                unsafe { (lib.ze_kernel_set_argument_value)(handle, arg_index, size, val_ptr) };
             ze_check(api, rc)?;
         }
-        Ok(())
-    }
-
-    #[inline]
-    pub(crate) fn raw(&self) -> ze_kernel_handle_t {
-        self.handle
+        Ok(LaunchTarget::Ze(handle))
     }
 }
 
 impl Drop for Kernel {
     fn drop(&mut self) {
-        if let Some(module) = self.module.as_ref() {
-            if !self.handle.is_null() {
+        if let KernelImpl::Ze { module, handle } = &self.imp {
+            if let Ok(ze) = module.ctx.ze() {
                 // SAFETY: `module` keeps the parent `Module` alive until after destroy.
                 unsafe {
-                    let _ = (module.ctx.inner.lib.ze_kernel_destroy)(self.handle);
+                    let _ = (ze.lib.ze_kernel_destroy)(*handle);
                 }
             }
         }

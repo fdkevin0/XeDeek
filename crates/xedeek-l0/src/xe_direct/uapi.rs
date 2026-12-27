@@ -127,6 +127,14 @@ pub const DRM_XE_DEVICE_QUERY_GT_LIST: u32 = 3;
 pub const DRM_XE_DEVICE_QUERY_HWCONFIG: u32 = 4;
 /// Query GT topology masks (`drm_xe_query_topology_mask`).
 pub const DRM_XE_DEVICE_QUERY_GT_TOPOLOGY: u32 = 5;
+/// `DRM_XE_TOPO_DSS_GEOMETRY` topology mask type.
+pub const DRM_XE_TOPO_DSS_GEOMETRY: u16 = 1;
+/// `DRM_XE_TOPO_DSS_COMPUTE` topology mask type.
+pub const DRM_XE_TOPO_DSS_COMPUTE: u16 = 2;
+/// `DRM_XE_TOPO_EU_PER_DSS` topology mask type (one bit per SIMD8 EU).
+pub const DRM_XE_TOPO_EU_PER_DSS: u16 = 4;
+/// `DRM_XE_TOPO_SIMD16_EU_PER_DSS` topology mask type (one bit per SIMD16 EU on Xe2+).
+pub const DRM_XE_TOPO_SIMD16_EU_PER_DSS: u16 = 5;
 
 // --- Query config indices & flags ---
 /// Config index 0: device ID (low 16 bits) and revision (bits 16..24).

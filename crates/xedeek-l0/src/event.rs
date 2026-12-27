@@ -1,10 +1,10 @@
-//! Host-visible Level Zero `EventPool` and `Event` with `20 µs` bounded-spin polling.
+//! Host-visible `EventPool` and `Event` with `20 µs` bounded-spin polling.
 //!
 //! Polling with `std::hint::spin_loop()` for a short bounded window before falling back
-//! to `zeEventHostSynchronize` eliminates OS futex wakeup jitter on microsecond-scale
-//! GPU kernels.
+//! to `zeEventHostSynchronize` (or `DRM_IOCTL_XE_WAIT_USER_FENCE` under `XeDirect`)
+//! eliminates OS futex wakeup jitter on microsecond-scale GPU kernels.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -19,15 +19,21 @@ use crate::ffi::{
     ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP, ZE_EVENT_SCOPE_FLAG_HOST, ZE_RESULT_NOT_READY,
     ZE_RESULT_SUCCESS, ZE_STRUCTURE_TYPE_EVENT_DESC, ZE_STRUCTURE_TYPE_EVENT_POOL_DESC,
 };
+use crate::xe_direct::sync::{XeEventSlots, XeSignal, XeWait};
 
 /// Default bounded-spin polling window (`20 µs`) before OS futex fallback.
 pub const DEFAULT_SPIN_BUDGET: Duration = Duration::from_micros(20);
 /// Router wait bounded-spin polling window (`250 µs`) before OS futex fallback.
 pub const ROUTE_SPIN_BUDGET_US: u64 = 250;
 
+enum PoolImpl {
+    Ze(ze_event_pool_handle_t),
+    Xe(XeEventSlots),
+}
+
 struct EventPoolInner {
     ctx: L0Context,
-    handle: ze_event_pool_handle_t,
+    imp: PoolImpl,
     capacity: u32,
     next_index: AtomicU32,
 }
@@ -37,13 +43,22 @@ unsafe impl Send for EventPoolInner {}
 // SAFETY: Event index allocation uses atomics and `zeEventCreate` is thread-safe per pool.
 unsafe impl Sync for EventPoolInner {}
 
+impl EventPoolInner {
+    fn xe_slots(&self) -> Option<&XeEventSlots> {
+        match &self.imp {
+            PoolImpl::Xe(slots) => Some(slots),
+            PoolImpl::Ze(_) => None,
+        }
+    }
+}
+
 impl Drop for EventPoolInner {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
+        if let (PoolImpl::Ze(handle), Ok(ze)) = (&self.imp, self.ctx.ze()) {
             // SAFETY: All `Event` handles hold an `Arc<EventPoolInner>`, so the pool
             // is destroyed strictly after every event created from it.
             unsafe {
-                let _ = (self.ctx.inner.lib.ze_event_pool_destroy)(self.handle);
+                let _ = (ze.lib.ze_event_pool_destroy)(*handle);
             }
         }
     }
@@ -58,7 +73,6 @@ pub struct EventPool {
 impl fmt::Debug for EventPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EventPool")
-            .field("handle", &self.inner.handle)
             .field("capacity", &self.inner.capacity)
             .field("allocated", &self.inner.next_index.load(Ordering::Relaxed))
             .finish_non_exhaustive()
@@ -86,29 +100,18 @@ impl EventPool {
                 "event pool capacity must be > 0".into(),
             ));
         }
-        let desc = ze_event_pool_desc_t {
-            stype: ZE_STRUCTURE_TYPE_EVENT_POOL_DESC,
-            p_next: ptr::null(),
-            flags,
-            count: capacity,
+        let imp = match ctx.xe() {
+            Some(xe) => PoolImpl::Xe(XeEventSlots::new(
+                xe.device(),
+                capacity,
+                flags & ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP != 0,
+            )?),
+            None => PoolImpl::Ze(ze_create_event_pool(ctx, capacity, flags)?),
         };
-        let mut device = ctx.inner.device;
-        let mut handle: ze_event_pool_handle_t = ptr::null_mut();
-        // SAFETY: `ctx.inner.context` and `device` are valid live handles and `desc`/`handle` pointers are valid.
-        let rc = unsafe {
-            (ctx.inner.lib.ze_event_pool_create)(
-                ctx.inner.context,
-                &raw const desc,
-                1,
-                &raw mut device,
-                &raw mut handle,
-            )
-        };
-        ze_check("zeEventPoolCreate", rc)?;
         Ok(Self {
             inner: Arc::new(EventPoolInner {
                 ctx: ctx.clone(),
-                handle,
+                imp,
                 capacity,
                 next_index: AtomicU32::new(0),
             }),
@@ -132,35 +135,84 @@ impl EventPool {
             .map_err(|_| L0Error::EventPoolExhausted {
                 capacity: self.inner.capacity,
             })?;
-        let desc = ze_event_desc_t {
-            stype: ZE_STRUCTURE_TYPE_EVENT_DESC,
-            p_next: ptr::null(),
-            index,
-            signal: ZE_EVENT_SCOPE_FLAG_HOST,
-            wait: ZE_EVENT_SCOPE_FLAG_HOST,
+        let imp = match &self.inner.imp {
+            // Fresh slots read 0, so target 1 means "unsignaled".
+            PoolImpl::Xe(_) => EventImpl::Xe {
+                index,
+                target: Cell::new(1),
+            },
+            PoolImpl::Ze(pool) => EventImpl::Ze(ze_create_event(&self.inner.ctx, *pool, index)?),
         };
-        let mut handle: ze_event_handle_t = ptr::null_mut();
-        // SAFETY: `self.inner.handle` is a valid live event pool and `index < capacity`.
-        let rc = unsafe {
-            (self.inner.ctx.inner.lib.ze_event_create)(
-                self.inner.handle,
-                &raw const desc,
-                &raw mut handle,
-            )
-        };
-        ze_check("zeEventCreate", rc)?;
         Ok(Event {
             pool: Arc::clone(&self.inner),
-            handle,
+            imp,
             bound_sync: RefCell::new(None),
         })
     }
 }
 
-/// RAII handle for a single host-visible Level Zero event.
+fn ze_create_event_pool(
+    ctx: &L0Context,
+    capacity: u32,
+    flags: u32,
+) -> L0Result<ze_event_pool_handle_t> {
+    let ze = ctx.ze()?;
+    let desc = ze_event_pool_desc_t {
+        stype: ZE_STRUCTURE_TYPE_EVENT_POOL_DESC,
+        p_next: ptr::null(),
+        flags,
+        count: capacity,
+    };
+    let mut device = ze.device;
+    let mut handle: ze_event_pool_handle_t = ptr::null_mut();
+    // SAFETY: `ze.context` and `device` are valid live handles and `desc`/`handle` pointers are valid.
+    let rc = unsafe {
+        (ze.lib.ze_event_pool_create)(
+            ze.context,
+            &raw const desc,
+            1,
+            &raw mut device,
+            &raw mut handle,
+        )
+    };
+    ze_check("zeEventPoolCreate", rc)?;
+    Ok(handle)
+}
+
+fn ze_create_event(
+    ctx: &L0Context,
+    pool: ze_event_pool_handle_t,
+    index: u32,
+) -> L0Result<ze_event_handle_t> {
+    let ze = ctx.ze()?;
+    let desc = ze_event_desc_t {
+        stype: ZE_STRUCTURE_TYPE_EVENT_DESC,
+        p_next: ptr::null(),
+        index,
+        signal: ZE_EVENT_SCOPE_FLAG_HOST,
+        wait: ZE_EVENT_SCOPE_FLAG_HOST,
+    };
+    let mut handle: ze_event_handle_t = ptr::null_mut();
+    // SAFETY: `pool` is a valid live event pool and `index < capacity`.
+    let rc = unsafe { (ze.lib.ze_event_create)(pool, &raw const desc, &raw mut handle) };
+    ze_check("zeEventCreate", rc)?;
+    Ok(handle)
+}
+
+enum EventImpl {
+    Ze(ze_event_handle_t),
+    /// Slot `index` of the pool's [`XeEventSlots`]; signaled once its fence reaches `target`.
+    /// Each reset of a signaled event bumps `target`, so stale in-flight writes never re-signal it.
+    Xe {
+        index: u32,
+        target: Cell<u64>,
+    },
+}
+
+/// RAII handle for a single host-visible event.
 pub struct Event {
     pool: Arc<EventPoolInner>,
-    handle: ze_event_handle_t,
+    imp: EventImpl,
     bound_sync: RefCell<Option<(Weak<ListSync>, u64)>>,
 }
 
@@ -170,9 +222,7 @@ unsafe impl Send for Event {}
 
 impl fmt::Debug for Event {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Event")
-            .field("handle", &self.handle)
-            .finish_non_exhaustive()
+        f.debug_struct("Event").finish_non_exhaustive()
     }
 }
 
@@ -188,10 +238,37 @@ impl Event {
         }
     }
 
+    fn xe_parts(&self) -> Option<(&XeEventSlots, u32, u64)> {
+        match (&self.imp, self.pool.xe_slots()) {
+            (EventImpl::Xe { index, target }, Some(slots)) => Some((slots, *index, target.get())),
+            _ => None,
+        }
+    }
+
+    /// Signal written by the GPU under `XeDirect` (`None` for Level Zero events).
+    pub(crate) fn xe_signal(&self) -> Option<XeSignal> {
+        self.xe_parts()
+            .map(|(slots, index, target)| slots.signal(index, target))
+    }
+
+    /// GPU-side VRAM wait under `XeDirect` (`None` for Level Zero events).
+    pub(crate) fn xe_wait(&self) -> Option<XeWait> {
+        self.xe_parts()
+            .map(|(slots, index, target)| slots.wait(index, target))
+    }
+
     /// Non-blocking status check (`true` if signaled, `false` if still in flight).
     pub fn is_complete(&self) -> L0Result<bool> {
-        // SAFETY: `self.handle` is a live event handle kept alive by `self.pool`.
-        let rc = unsafe { (self.pool.ctx.inner.lib.ze_event_query_status)(self.handle) };
+        if let Some((slots, index, target)) = self.xe_parts() {
+            let done = slots.host_value(index) >= target;
+            if done {
+                self.notify_signaled();
+            }
+            return Ok(done);
+        }
+        let ze = self.pool.ctx.ze()?;
+        // SAFETY: `self.raw()` is a live event handle kept alive by `self.pool`.
+        let rc = unsafe { (ze.lib.ze_event_query_status)(self.raw()) };
         match rc {
             ZE_RESULT_SUCCESS => {
                 self.notify_signaled();
@@ -208,8 +285,19 @@ impl Event {
     /// Reset this event to the unsignaled state for reuse.
     pub fn reset(&self) -> L0Result<()> {
         *self.bound_sync.borrow_mut() = None;
-        // SAFETY: `self.handle` is a live event handle kept alive by `self.pool`.
-        let rc = unsafe { (self.pool.ctx.inner.lib.ze_event_host_reset)(self.handle) };
+        if let EventImpl::Xe { index, target } = &self.imp {
+            if self
+                .pool
+                .xe_slots()
+                .is_some_and(|slots| slots.host_value(*index) >= target.get())
+            {
+                target.set(target.get() + 1);
+            }
+            return Ok(());
+        }
+        let ze = self.pool.ctx.ze()?;
+        // SAFETY: `self.raw()` is a live event handle kept alive by `self.pool`.
+        let rc = unsafe { (ze.lib.ze_event_host_reset)(self.raw()) };
         ze_check("zeEventHostReset", rc)
     }
 
@@ -253,10 +341,14 @@ impl Event {
             .inner
             .event_futex_fallbacks
             .fetch_add(1, Ordering::Relaxed);
-        // SAFETY: `self.handle` is a live event handle kept alive by `self.pool`.
-        let rc =
-            unsafe { (self.pool.ctx.inner.lib.ze_event_host_synchronize)(self.handle, u64::MAX) };
-        ze_check("zeEventHostSynchronize", rc)?;
+        if let Some((slots, index, target)) = self.xe_parts() {
+            slots.wait_host(index, target)?;
+        } else {
+            let ze = self.pool.ctx.ze()?;
+            // SAFETY: `self.raw()` is a live event handle kept alive by `self.pool`.
+            let rc = unsafe { (ze.lib.ze_event_host_synchronize)(self.raw(), u64::MAX) };
+            ze_check("zeEventHostSynchronize", rc)?;
+        }
         self.notify_signaled();
         Ok(())
     }
@@ -267,19 +359,26 @@ impl Event {
     /// Caller must ensure this event was created from a `ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP` pool
     /// and has already been signaled by a completed GPU command.
     pub fn query_kernel_timestamp_ticks(&self) -> L0Result<(u64, u64)> {
-        let mut res = ze_kernel_timestamp_result_t::default();
-        // SAFETY: `self.handle` is a live event handle kept alive by `self.pool` and `res` is valid.
-        let rc = unsafe {
-            (self.pool.ctx.inner.lib.ze_event_query_kernel_timestamp)(self.handle, &raw mut res)
-        };
-        ze_check("zeEventQueryKernelTimestamp", rc)?;
         let mask = valid_bits_mask(self.pool.ctx.device_info().kernel_timestamp_valid_bits);
+        if let Some((slots, index, _)) = self.xe_parts() {
+            let (start, end) = slots.timestamps(index)?;
+            return Ok((start & mask, end & mask));
+        }
+        let ze = self.pool.ctx.ze()?;
+        let mut res = ze_kernel_timestamp_result_t::default();
+        // SAFETY: `self.raw()` is a live event handle kept alive by `self.pool` and `res` is valid.
+        let rc = unsafe { (ze.lib.ze_event_query_kernel_timestamp)(self.raw(), &raw mut res) };
+        ze_check("zeEventQueryKernelTimestamp", rc)?;
         Ok((res.global.kernel_start & mask, res.global.kernel_end & mask))
     }
 
+    /// Level Zero event handle (null for `XeDirect` events).
     #[inline]
     pub(crate) fn raw(&self) -> ze_event_handle_t {
-        self.handle
+        match self.imp {
+            EventImpl::Ze(handle) => handle,
+            EventImpl::Xe { .. } => ptr::null_mut(),
+        }
     }
 }
 
@@ -384,10 +483,10 @@ impl TimestampEventPool {
 
 impl Drop for Event {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
+        if let (EventImpl::Ze(handle), Ok(ze)) = (&self.imp, self.pool.ctx.ze()) {
             // SAFETY: `self.pool` keeps the parent `EventPool` alive until after destroy.
             unsafe {
-                let _ = (self.pool.ctx.inner.lib.ze_event_destroy)(self.handle);
+                let _ = (ze.lib.ze_event_destroy)(*handle);
             }
         }
     }

@@ -7,6 +7,8 @@ use std::fmt;
 use std::ptr;
 use std::sync::Mutex;
 
+use xedeek_core::MemoryClass;
+
 use self::typed_buf::{
     full_region_elem_count, sub_region_addr, ArenaAccess, ArenaId, DevBufMut, DevBufRef,
     TypedArenaSlice,
@@ -17,6 +19,7 @@ use crate::ffi::{
     ze_device_mem_alloc_desc_t, ze_host_mem_alloc_desc_t, ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC,
     ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC,
 };
+use crate::xe_direct::{XeBuffer, XeBufferPlacement};
 
 /// Default 64-byte alignment matching Intel Arc LSC block load/store requirements.
 pub const DEFAULT_USM_ALIGNMENT: usize = 64;
@@ -65,12 +68,28 @@ macro_rules! impl_usm_sync_guard {
 impl_usm_sync_guard!(DeviceBuffer);
 impl_usm_sync_guard!(PinnedHostBuffer);
 
-/// RAII handle for a Level Zero device USM allocation (`zeMemAllocDevice`).
+/// GPU-visible address range of a buffer tagged with its backing placement.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GpuSpan {
+    pub(crate) addr: u64,
+    pub(crate) len: usize,
+    pub(crate) placement: XeBufferPlacement,
+}
+
+enum DeviceMem {
+    /// Level Zero device USM pointer (`zeMemAllocDevice`).
+    Ze(*mut c_void),
+    /// Direct `xe.ko` buffer object bound into the context VM.
+    Xe(Box<XeBuffer>),
+}
+
+/// RAII handle for a device allocation: Level Zero device USM (`zeMemAllocDevice`) or a
+/// `MemoryClass`-placed `xe.ko` buffer object under the `XeDirect` backend.
 ///
-/// Freed automatically via `zeMemFree` (after evicting if resident) on `Drop`.
+/// Freed automatically (after evicting if resident) on `Drop`.
 pub struct DeviceBuffer {
     ctx: L0Context,
-    ptr: *mut c_void,
+    mem: DeviceMem,
     len: usize,
     arena_id: ArenaId,
     alloc_epoch: u64,
@@ -85,7 +104,7 @@ unsafe impl Sync for DeviceBuffer {}
 impl fmt::Debug for DeviceBuffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DeviceBuffer")
-            .field("ptr", &self.ptr)
+            .field("addr", &self.device_addr())
             .field("len", &self.len)
             .field("arena_id", &self.arena_id)
             .field("resident", &self.resident)
@@ -94,36 +113,48 @@ impl fmt::Debug for DeviceBuffer {
 }
 
 impl DeviceBuffer {
-    /// Allocate `len` bytes of device-local VRAM with `alignment` (must be power of two).
+    /// Allocate `len` bytes of [`MemoryClass::L3ResidentState`] VRAM with `alignment` (power of two).
     pub fn alloc(ctx: &L0Context, len: usize, alignment: usize) -> L0Result<Self> {
+        Self::alloc_with_class(ctx, len, alignment, MemoryClass::L3ResidentState)
+    }
+
+    /// Allocate `len` bytes with `alignment` (power of two) placed per `class`.
+    ///
+    /// Under `XeDirect`, `class` selects DG2 placement, PAT, and `2 MiB` pages (e.g.
+    /// `StreamingWeight` binds `PAT=UC` to protect L3); Level Zero exposes no such control.
+    pub fn alloc_with_class(
+        ctx: &L0Context,
+        len: usize,
+        alignment: usize,
+        class: MemoryClass,
+    ) -> L0Result<Self> {
         validate_alloc_args(len, alignment)?;
-        let desc = ze_device_mem_alloc_desc_t {
-            stype: ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC,
-            p_next: ptr::null(),
-            flags: 0,
-            ordinal: 0,
-        };
-        let mut raw: *mut c_void = ptr::null_mut();
-        // SAFETY: `ctx.inner.context` and `ctx.inner.device` are live handles; `len > 0` and `alignment` is a power of two.
-        let rc = unsafe {
-            (ctx.inner.lib.ze_mem_alloc_device)(
-                ctx.inner.context,
-                &raw const desc,
+        let mem = match ctx.xe() {
+            Some(xe) => DeviceMem::Xe(Box::new(XeBuffer::alloc_classified_aligned(
+                xe.device(),
                 len,
-                alignment,
-                ctx.inner.device,
-                &raw mut raw,
-            )
+                class,
+                alignment as u64,
+            )?)),
+            None => DeviceMem::Ze(ze_alloc_device(ctx, len, alignment)?),
         };
-        check_alloc_ptr("zeMemAllocDevice", rc, raw)?;
         Ok(Self {
             ctx: ctx.clone(),
-            ptr: raw,
+            mem,
             len,
             arena_id: ArenaId::next(),
             alloc_epoch: ctx.submit_epoch(),
             resident: Mutex::new(false),
         })
+    }
+
+    /// Allocate `len` bytes with 64-byte LSC alignment placed per `class`.
+    pub fn alloc_aligned_with_class(
+        ctx: &L0Context,
+        len: usize,
+        class: MemoryClass,
+    ) -> L0Result<Self> {
+        Self::alloc_with_class(ctx, len, DEFAULT_USM_ALIGNMENT, class)
     }
 
     /// Allocate `len` bytes of device-local VRAM with 64-byte LSC alignment.
@@ -132,11 +163,13 @@ impl DeviceBuffer {
     }
 
     /// Pin this device allocation in GPU memory via `zeContextMakeMemoryResident`.
+    ///
+    /// No-op under `XeDirect`: the LR-mode VM keeps every bound BO resident.
     pub fn make_resident(&self) -> L0Result<()> {
         self.set_residency(true)
     }
 
-    /// Evict a resident device allocation via `zeContextEvictMemory`.
+    /// Evict a resident device allocation via `zeContextEvictMemory` (no-op under `XeDirect`).
     pub fn evict(&self) -> L0Result<()> {
         self.set_residency(false)
     }
@@ -149,27 +182,19 @@ impl DeviceBuffer {
         if *guard == target {
             return Ok(());
         }
-        let (api, f) = if target {
-            (
-                "zeContextMakeMemoryResident",
-                self.ctx.inner.lib.ze_context_make_memory_resident,
-            )
-        } else {
-            (
-                "zeContextEvictMemory",
-                self.ctx.inner.lib.ze_context_evict_memory,
-            )
-        };
-        // SAFETY: `self.ptr` is a live device USM allocation of `self.len` bytes in `self.ctx`.
-        let rc = unsafe {
-            f(
-                self.ctx.inner.context,
-                self.ctx.inner.device,
-                self.ptr,
-                self.len,
-            )
-        };
-        ze_check(api, rc)?;
+        if let DeviceMem::Ze(raw) = self.mem {
+            let ze = self.ctx.ze()?;
+            let (api, f) = if target {
+                (
+                    "zeContextMakeMemoryResident",
+                    ze.lib.ze_context_make_memory_resident,
+                )
+            } else {
+                ("zeContextEvictMemory", ze.lib.ze_context_evict_memory)
+            };
+            // SAFETY: `raw` is a live device USM allocation of `self.len` bytes in `self.ctx`.
+            ze_check(api, unsafe { f(ze.context, ze.device, raw, self.len) })?;
+        }
         *guard = target;
         Ok(())
     }
@@ -192,7 +217,21 @@ impl DeviceBuffer {
     /// Raw GPU virtual address as `u64` (useful for kernel pointer arguments).
     #[inline]
     pub fn device_addr(&self) -> u64 {
-        self.ptr as u64
+        match &self.mem {
+            DeviceMem::Ze(raw) => *raw as u64,
+            DeviceMem::Xe(bo) => bo.gpu_va(),
+        }
+    }
+
+    pub(crate) fn span(&self) -> GpuSpan {
+        GpuSpan {
+            addr: self.device_addr(),
+            len: self.len,
+            placement: match &self.mem {
+                DeviceMem::Ze(_) => XeBufferPlacement::Vram,
+                DeviceMem::Xe(bo) => bo.placement(),
+            },
+        }
     }
 
     /// Borrow the entire device buffer as a bounds-checked read-only [`DevBufRef`].
@@ -228,51 +267,68 @@ impl DeviceBuffer {
         let addr = sub_region_addr::<T>(self.device_addr(), self.len, byte_offset, len_elems)?;
         DevBufMut::new_checked(addr, len_elems, self.arena_id, false)
     }
+}
 
-    #[inline]
-    pub(crate) fn as_ptr(&self) -> *const c_void {
-        self.ptr.cast_const()
-    }
-
-    #[inline]
-    pub(crate) fn as_mut_ptr(&mut self) -> *mut c_void {
-        self.ptr
-    }
+fn ze_alloc_device(ctx: &L0Context, len: usize, alignment: usize) -> L0Result<*mut c_void> {
+    let ze = ctx.ze()?;
+    let desc = ze_device_mem_alloc_desc_t {
+        stype: ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC,
+        p_next: ptr::null(),
+        flags: 0,
+        ordinal: 0,
+    };
+    let mut raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `ze.context` and `ze.device` are live handles; `len > 0` and `alignment` is a power of two.
+    let rc = unsafe {
+        (ze.lib.ze_mem_alloc_device)(
+            ze.context,
+            &raw const desc,
+            len,
+            alignment,
+            ze.device,
+            &raw mut raw,
+        )
+    };
+    check_alloc_ptr("zeMemAllocDevice", rc, raw)?;
+    Ok(raw)
 }
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            self.note_drop();
-            let was_resident = *self
-                .resident
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if was_resident {
-                // SAFETY: `self.ptr` is still live and was made resident in `self.ctx`.
-                unsafe {
-                    let _ = (self.ctx.inner.lib.ze_context_evict_memory)(
-                        self.ctx.inner.context,
-                        self.ctx.inner.device,
-                        self.ptr,
-                        self.len,
-                    );
-                }
-            }
-            // SAFETY: `self.ptr` was allocated with `zeMemAllocDevice` in `self.ctx`.
+        self.note_drop();
+        let DeviceMem::Ze(raw) = self.mem else {
+            return;
+        };
+        let Ok(ze) = self.ctx.ze() else {
+            return;
+        };
+        let was_resident = *self
+            .resident
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if was_resident {
+            // SAFETY: `raw` is still live and was made resident in `self.ctx`.
             unsafe {
-                let _ = (self.ctx.inner.lib.ze_mem_free)(self.ctx.inner.context, self.ptr);
+                let _ = (ze.lib.ze_context_evict_memory)(ze.context, ze.device, raw, self.len);
             }
+        }
+        // SAFETY: `raw` was allocated with `zeMemAllocDevice` in `self.ctx`.
+        unsafe {
+            let _ = (ze.lib.ze_mem_free)(ze.context, raw);
         }
     }
 }
 
-/// RAII handle for a Level Zero page-locked (pinned) host USM allocation (`zeMemAllocHost`).
+/// RAII handle for page-locked host memory: Level Zero host USM (`zeMemAllocHost`) or, under
+/// `XeDirect`, a CPU-mapped coherent system BO with a GPU VA for direct BCS DMA.
 ///
 /// Eliminates the ~33.9% synchronous page-pinning overhead on H2D/D2H transfers.
 pub struct PinnedHostBuffer {
     ctx: L0Context,
+    /// CPU pointer to `len` mapped bytes.
     ptr: *mut u8,
+    /// Backing `xe.ko` BO under `XeDirect` (`None` = Level Zero host USM).
+    xe_bo: Option<Box<XeBuffer>>,
     len: usize,
     arena_id: ArenaId,
     alloc_epoch: u64,
@@ -293,29 +349,28 @@ impl fmt::Debug for PinnedHostBuffer {
 }
 
 impl PinnedHostBuffer {
-    /// Allocate `len` bytes of pinned host USM memory with `alignment` (power of two).
+    /// Allocate `len` bytes of pinned host memory with `alignment` (power of two).
     pub fn alloc(ctx: &L0Context, len: usize, alignment: usize) -> L0Result<Self> {
         validate_alloc_args(len, alignment)?;
-        let desc = ze_host_mem_alloc_desc_t {
-            stype: ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC,
-            p_next: ptr::null(),
-            flags: 0,
+        let (ptr, xe_bo) = match ctx.xe() {
+            Some(xe) => {
+                let mut bo = XeBuffer::alloc_classified_aligned(
+                    xe.device(),
+                    len,
+                    MemoryClass::HostShared,
+                    alignment as u64,
+                )?;
+                let cpu = bo.as_mut_slice().map(<[u8]>::as_mut_ptr).ok_or_else(|| {
+                    L0Error::InvalidArgument("xe host BO is not CPU-mapped".into())
+                })?;
+                (cpu, Some(Box::new(bo)))
+            }
+            None => (ze_alloc_host(ctx, len, alignment)?, None),
         };
-        let mut raw: *mut c_void = ptr::null_mut();
-        // SAFETY: `ctx.inner.context` is live; `len > 0` and `alignment` is a power of two.
-        let rc = unsafe {
-            (ctx.inner.lib.ze_mem_alloc_host)(
-                ctx.inner.context,
-                &raw const desc,
-                len,
-                alignment,
-                &raw mut raw,
-            )
-        };
-        check_alloc_ptr("zeMemAllocHost", rc, raw)?;
         Ok(Self {
             ctx: ctx.clone(),
-            ptr: raw.cast::<u8>(),
+            ptr,
+            xe_bo,
             len,
             arena_id: ArenaId::next(),
             alloc_epoch: ctx.submit_epoch(),
@@ -357,32 +412,50 @@ impl PinnedHostBuffer {
     /// Borrow this pinned host USM allocation as a bounds-checked read-only [`DevBufRef`]
     /// for kernels with `ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST` enabled.
     pub fn as_typed_ref<T>(&self) -> L0Result<DevBufRef<'_, T>> {
-        let addr = self.ptr as u64;
+        let addr = self.span().addr;
         let len_elems = full_region_elem_count::<T>(addr, self.len)?;
         DevBufRef::new_checked(addr, len_elems, self.arena_id, false)
     }
 
-    #[inline]
-    pub(crate) fn as_void_ptr(&self) -> *const c_void {
-        self.ptr.cast::<c_void>()
+    /// GPU-visible span (host USM pointer under Level Zero, bound GPU VA under `XeDirect`).
+    pub(crate) fn span(&self) -> GpuSpan {
+        GpuSpan {
+            addr: self
+                .xe_bo
+                .as_deref()
+                .map_or(self.ptr as u64, XeBuffer::gpu_va),
+            len: self.len,
+            placement: XeBufferPlacement::System,
+        }
     }
+}
 
-    #[inline]
-    pub(crate) fn as_mut_void_ptr(&mut self) -> *mut c_void {
-        self.ptr.cast::<c_void>()
-    }
+fn ze_alloc_host(ctx: &L0Context, len: usize, alignment: usize) -> L0Result<*mut u8> {
+    let ze = ctx.ze()?;
+    let desc = ze_host_mem_alloc_desc_t {
+        stype: ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC,
+        p_next: ptr::null(),
+        flags: 0,
+    };
+    let mut raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `ze.context` is live; `len > 0` and `alignment` is a power of two.
+    let rc = unsafe {
+        (ze.lib.ze_mem_alloc_host)(ze.context, &raw const desc, len, alignment, &raw mut raw)
+    };
+    check_alloc_ptr("zeMemAllocHost", rc, raw)?;
+    Ok(raw.cast::<u8>())
 }
 
 impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            self.note_drop();
+        self.note_drop();
+        if self.xe_bo.is_some() {
+            return;
+        }
+        if let Ok(ze) = self.ctx.ze() {
             // SAFETY: `self.ptr` was allocated with `zeMemAllocHost` in `self.ctx`.
             unsafe {
-                let _ = (self.ctx.inner.lib.ze_mem_free)(
-                    self.ctx.inner.context,
-                    self.ptr.cast::<c_void>(),
-                );
+                let _ = (ze.lib.ze_mem_free)(ze.context, self.ptr.cast::<c_void>());
             }
         }
     }
@@ -413,6 +486,7 @@ pub struct ArenaAlloc {
 pub struct DeviceArena {
     arena_id: ArenaId,
     max_slab_bytes: usize,
+    class: MemoryClass,
     slab_sizes: Vec<usize>,
     slabs: Vec<DeviceBuffer>,
     synthetic_slab_bases: Vec<u64>,
@@ -429,6 +503,7 @@ impl fmt::Debug for DeviceArena {
         f.debug_struct("DeviceArena")
             .field("arena_id", &self.arena_id)
             .field("max_slab_bytes", &self.max_slab_bytes)
+            .field("class", &self.class)
             .field("slab_count", &self.slab_sizes.len())
             .field("materialized_slabs", &self.slabs.len())
             .field("synthetic_slabs", &self.synthetic_slab_bases.len())
@@ -438,19 +513,25 @@ impl fmt::Debug for DeviceArena {
 }
 
 impl DeviceArena {
-    fn from_cap(max_slab_bytes: usize) -> Self {
+    fn from_cap(max_slab_bytes: usize, class: MemoryClass) -> Self {
         Self {
             arena_id: ArenaId::next(),
             max_slab_bytes,
+            class,
             slab_sizes: Vec::new(),
             slabs: Vec::new(),
             synthetic_slab_bases: Vec::new(),
         }
     }
 
-    /// Create a new 2-pass arena using [`DEFAULT_MAX_SLAB_BYTES`] (`2 GiB`).
+    /// Create a new 2-pass [`MemoryClass::L3ResidentState`] arena using [`DEFAULT_MAX_SLAB_BYTES`] (`2 GiB`).
     pub fn new() -> Self {
-        Self::from_cap(DEFAULT_MAX_SLAB_BYTES)
+        Self::new_with_class(MemoryClass::L3ResidentState)
+    }
+
+    /// Create a new 2-pass arena whose slabs are placed per `class` (`2 GiB` slabs).
+    pub fn new_with_class(class: MemoryClass) -> Self {
+        Self::from_cap(DEFAULT_MAX_SLAB_BYTES, class)
     }
 
     /// Create a new 2-pass arena capped to `min(2 GiB, device.max_mem_alloc_size)`.
@@ -461,17 +542,28 @@ impl DeviceArena {
         } else {
             DEFAULT_MAX_SLAB_BYTES
         };
-        Self::from_cap(cap)
+        Self::from_cap(cap, MemoryClass::L3ResidentState)
     }
 
     /// Create a new 2-pass arena with an explicit slab byte ceiling (`>= 256`).
     pub fn with_max_slab_bytes(max_slab_bytes: usize) -> L0Result<Self> {
+        Self::with_config_and_class(max_slab_bytes, MemoryClass::L3ResidentState)
+    }
+
+    /// Create a new 2-pass arena with an explicit slab byte ceiling (`>= 256`) and slab `class`.
+    pub fn with_config_and_class(max_slab_bytes: usize, class: MemoryClass) -> L0Result<Self> {
         if max_slab_bytes < DEFAULT_ARENA_ALIGNMENT {
             return Err(L0Error::InvalidArgument(format!(
                 "max_slab_bytes ({max_slab_bytes}) must be >= {DEFAULT_ARENA_ALIGNMENT}"
             )));
         }
-        Ok(Self::from_cap(max_slab_bytes))
+        Ok(Self::from_cap(max_slab_bytes, class))
+    }
+
+    /// Memory class used when materializing slabs.
+    #[inline]
+    pub const fn memory_class(&self) -> MemoryClass {
+        self.class
     }
 
     /// Current monotonic ownership/generation identifier of this arena (rotates on [`Self::reset`]).
@@ -574,7 +666,7 @@ impl DeviceArena {
         }
         let mut slabs = Vec::with_capacity(self.slab_sizes.len());
         for &sz in &self.slab_sizes {
-            let buf = DeviceBuffer::alloc(ctx, sz, DEFAULT_ARENA_ALIGNMENT)?;
+            let buf = DeviceBuffer::alloc_with_class(ctx, sz, DEFAULT_ARENA_ALIGNMENT, self.class)?;
             buf.make_resident()?;
             slabs.push(buf);
         }
@@ -997,5 +1089,21 @@ mod tests {
         assert_eq!(arena.total_reserved_bytes(), 768 + 512);
         // Oversized reservation fails cleanly.
         assert!(arena.reserve(1025).is_err());
+    }
+
+    #[test]
+    fn device_arena_class_defaults_to_l3_resident_state_and_survives_reset() {
+        assert_eq!(
+            DeviceArena::new().memory_class(),
+            MemoryClass::L3ResidentState
+        );
+        let mut weights = DeviceArena::new_with_class(MemoryClass::StreamingWeight);
+        weights.reserve(4096).expect("reserve");
+        weights.reset().expect("reset");
+        assert_eq!(weights.memory_class(), MemoryClass::StreamingWeight);
+        let scratch = DeviceArena::with_config_and_class(1024, MemoryClass::L3ResidentScratch)
+            .expect("arena");
+        assert_eq!(scratch.memory_class(), MemoryClass::L3ResidentScratch);
+        assert!(DeviceArena::with_config_and_class(64, MemoryClass::StreamingWeight).is_err());
     }
 }

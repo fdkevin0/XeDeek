@@ -1,12 +1,16 @@
-//! Safe RAII Level Zero context, GPU discovery, and Compute vs. BCS Copy ordinal selection.
+//! Safe RAII GPU context with `XeDirect` (zero-UMD `xe.ko`) and `LevelZero` backends, GPU
+//! discovery, and Compute vs. BCS Copy ordinal selection.
 
 use std::ffi::{c_void, CStr};
 use std::fmt;
 use std::ptr;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use crate::discovery::{resolve_kernel_source_for_arch, KernelSource};
 use crate::error::{ze_check, L0Error, L0Result};
+use crate::fat_binary::inspect_trailer;
 use crate::ffi::{
     ze_command_queue_group_properties_t, ze_context_desc_t, ze_context_handle_t,
     ze_device_handle_t, ze_device_memory_properties_t, ze_device_properties_t, ze_device_uuid_t,
@@ -21,6 +25,9 @@ use crate::ffi::{
     ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES, ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2,
     ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES,
 };
+use crate::xe_direct::backend::{find_xe_render_node, sysfs_max_freq_mhz, XeBackend};
+use crate::xe_direct::{XeDevice, XeDeviceInfo};
+use crate::zebin_pack::{resolve_pack_path_for_arch, PackPayloadKind, ZebinPack};
 
 /// Human-readable GPU device properties queried from Level Zero.
 #[derive(Debug, Clone)]
@@ -67,6 +74,142 @@ impl DeviceInfo {
             0xe202..=0xe216 => Some("bmg-g21"),
             _ => None,
         }
+    }
+}
+
+/// Environment variable selecting the GPU backend (`auto`, `xe`/`xe_direct`, `l0`/`level_zero`).
+pub const GPU_BACKEND_ENV_VAR: &str = "XEDEEK_GPU_BACKEND";
+
+/// Requested GPU backend for [`L0Context::new_with_backend`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GpuBackendSelection {
+    /// Prefer zero-UMD `XeDirect` on supported `xe.ko` GPUs with AOT kernels, else Level Zero.
+    #[default]
+    Auto,
+    /// Force zero-UMD direct `xe.ko` (never loads `libze_loader.so.1`).
+    XeDirect,
+    /// Force Level Zero (regression / bit-exact oracle).
+    LevelZero,
+}
+
+impl FromStr for GpuBackendSelection {
+    type Err = L0Error;
+
+    fn from_str(raw: &str) -> L0Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "xe" | "xe_direct" => Ok(Self::XeDirect),
+            "l0" | "level_zero" => Ok(Self::LevelZero),
+            other => Err(L0Error::InvalidArgument(format!(
+                "invalid {GPU_BACKEND_ENV_VAR}=`{other}` (expected auto, xe, xe_direct, l0, or level_zero)"
+            ))),
+        }
+    }
+}
+
+impl GpuBackendSelection {
+    /// Parse a backend selector (`auto`, `xe`/`xe_direct`, `l0`/`level_zero`, case-insensitive).
+    pub fn parse(raw: &str) -> L0Result<Self> {
+        raw.parse()
+    }
+
+    /// Parse [`GPU_BACKEND_ENV_VAR`], defaulting to [`Self::Auto`] when unset or empty.
+    pub fn from_env() -> L0Result<Self> {
+        std::env::var(GPU_BACKEND_ENV_VAR)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map_or(Ok(Self::Auto), |v| Self::parse(&v))
+    }
+}
+
+/// Backend actually driving an [`L0Context`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveGpuBackend {
+    /// Zero-UMD direct `xe.ko` DRM UAPI.
+    XeDirect,
+    /// Level Zero via `libze_loader.so.1`.
+    LevelZero,
+}
+
+impl ActiveGpuBackend {
+    /// Stable snake-case label for diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::XeDirect => "xe_direct",
+            Self::LevelZero => "level_zero",
+        }
+    }
+}
+
+/// Returns `true` for AOT architectures whose packets the `XeDirect` backend encodes.
+#[must_use]
+pub const fn xe_direct_supports_arch(arch: &str) -> bool {
+    matches!(arch.as_bytes(), b"acm-g10")
+}
+
+/// Returns `true` if `source` resolves to native AOT `.zebin` kernels for `arch` (not SPIR-V only).
+fn aot_kernel_source_available(source: &KernelSource, arch: &str) -> bool {
+    let embedded_aot = |path: &std::path::Path| {
+        inspect_trailer(path).ok().flatten().is_some_and(|t| {
+            t.entries
+                .iter()
+                .any(|e| e.slice_kind == PackPayloadKind::AotZebin && e.device_arch == arch)
+        })
+    };
+    let pack_aot = |path: &std::path::Path| {
+        resolve_pack_path_for_arch(path, Some(arch))
+            .and_then(|p| ZebinPack::inspect_file(p).ok())
+            .is_some_and(|h| h.payload_kind == PackPayloadKind::AotZebin && h.device_arch == arch)
+    };
+    match source {
+        KernelSource::EmbeddedSelf(exe) => embedded_aot(exe),
+        KernelSource::EnvOverride(path) | KernelSource::DevFallback(path) => {
+            embedded_aot(path) || pack_aot(path)
+        }
+    }
+}
+
+/// Map `DEVICE_QUERY` results to the backend-neutral [`DeviceInfo`].
+fn device_info_from_xe(info: &XeDeviceInfo, core_clock_mhz: u32) -> DeviceInfo {
+    let total_vram_bytes = info.total_vram_bytes();
+    let name = match info.device_id {
+        0x56a0 => "Intel(R) Arc(TM) A770 Graphics (xe.ko)".to_owned(),
+        0x56a1 => "Intel(R) Arc(TM) A750 Graphics (xe.ko)".to_owned(),
+        0x56a2 => "Intel(R) Arc(TM) A580 Graphics (xe.ko)".to_owned(),
+        0xe20b => "Intel(R) Arc(TM) B580 Graphics (xe.ko)".to_owned(),
+        0xe20c => "Intel(R) Arc(TM) B570 Graphics (xe.ko)".to_owned(),
+        other => format!("Intel(R) Xe GPU 0x{other:04x} (xe.ko)"),
+    };
+    DeviceInfo {
+        name,
+        vendor_id: 0x8086,
+        device_id: u32::from(info.device_id),
+        driver_version: 0,
+        total_vram_bytes,
+        max_mem_alloc_size: total_vram_bytes,
+        total_eus: info.total_eus,
+        core_clock_mhz,
+        timer_resolution: info.main_gt().map_or(0, |gt| u64::from(gt.reference_clock)),
+        kernel_timestamp_valid_bits: 36,
+    }
+}
+
+/// Map `xe.ko` engines to queue ordinals (`0` = CCS, `1` = BCS when present).
+fn queue_ordinals_from_xe(info: &XeDeviceInfo) -> QueueOrdinals {
+    let compute_num_queues = info.compute_engines().len() as u32;
+    let copy_num_queues = info.copy_engines().len() as u32;
+    let has_dedicated_bcs = copy_num_queues > 0;
+    QueueOrdinals {
+        compute: 0,
+        compute_num_queues,
+        copy: u32::from(has_dedicated_bcs),
+        copy_num_queues: if has_dedicated_bcs {
+            copy_num_queues
+        } else {
+            compute_num_queues
+        },
+        has_dedicated_bcs,
     }
 }
 
@@ -193,11 +336,39 @@ impl SyncTracker {
     }
 }
 
-pub(crate) struct ContextInner {
+/// Level Zero loader, driver, device, and context handles.
+pub(crate) struct ZeContext {
     pub(crate) lib: ZeLib,
     pub(crate) driver: ze_driver_handle_t,
     pub(crate) device: ze_device_handle_t,
     pub(crate) context: ze_context_handle_t,
+}
+
+// SAFETY: Level Zero context/driver/device handles are opaque driver objects safe to send across threads.
+unsafe impl Send for ZeContext {}
+// SAFETY: Level Zero context/device handles are thread-safe to share; mutable queues are synchronized at the Rust type level.
+unsafe impl Sync for ZeContext {}
+
+impl Drop for ZeContext {
+    fn drop(&mut self) {
+        if !self.context.is_null() {
+            // SAFETY: `self.context` is owned by `ZeContext` and destroyed once when
+            // all child buffers, modules, command lists, and event pools have been dropped.
+            unsafe {
+                let _ = (self.lib.ze_context_destroy)(self.context);
+            }
+        }
+    }
+}
+
+pub(crate) enum GpuBackend {
+    LevelZero(Box<ZeContext>),
+    XeDirect(XeBackend),
+}
+
+pub(crate) struct ContextInner {
+    pub(crate) backend: GpuBackend,
+    fallback_reason: Option<&'static str>,
     pub(crate) info: DeviceInfo,
     pub(crate) ordinals: QueueOrdinals,
     pub(crate) sync: SyncTracker,
@@ -210,26 +381,9 @@ pub(crate) struct ContextInner {
     pub(crate) event_futex_fallbacks: AtomicU64,
 }
 
-// SAFETY: Level Zero context/driver/device handles are opaque driver objects safe to send across threads.
-unsafe impl Send for ContextInner {}
-// SAFETY: Level Zero context/device handles are thread-safe to share; mutable queues are synchronized at the Rust type level.
-unsafe impl Sync for ContextInner {}
-
-impl Drop for ContextInner {
-    fn drop(&mut self) {
-        if !self.context.is_null() {
-            // SAFETY: `self.context` is owned by `ContextInner` and destroyed once when
-            // all child buffers, modules, command lists, and event pools have been dropped.
-            unsafe {
-                let _ = (self.lib.ze_context_destroy)(self.context);
-            }
-        }
-    }
-}
-
-/// Shared, reference-counted Level Zero GPU context.
+/// Shared, reference-counted GPU context (`XeDirect` or `LevelZero` backend).
 ///
-/// Cloning `L0Context` is cheap (`Arc` bump) and guarantees the underlying Level Zero
+/// Cloning `L0Context` is cheap (`Arc` bump) and guarantees the underlying backend
 /// context outlives every buffer, module, command list, and event pool created from it.
 #[derive(Clone)]
 pub struct L0Context {
@@ -239,6 +393,7 @@ pub struct L0Context {
 impl fmt::Debug for L0Context {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("L0Context")
+            .field("backend", &self.active_backend())
             .field("device", &self.inner.info)
             .field("ordinals", &self.inner.ordinals)
             .finish_non_exhaustive()
@@ -262,17 +417,144 @@ fn ze_query_vec<T: Clone>(
 }
 
 impl L0Context {
-    /// Initialize Level Zero via `libze_loader.so.1` and open the first available GPU device.
+    /// Open the first GPU with the backend selected by [`GPU_BACKEND_ENV_VAR`] (default `Auto`).
     pub fn new() -> L0Result<Self> {
-        Self::with_device_index(0)
+        Self::new_with_backend(GpuBackendSelection::from_env()?)
     }
 
-    /// Initialize Level Zero and open the GPU at `device_index`.
+    /// Open the first GPU with an explicit backend selection.
+    ///
+    /// `Auto` uses `XeDirect` (zero `dlopen` of `libze_loader.so.1`) when an `xe.ko` render node
+    /// exposes a supported arch with AOT kernels available, and otherwise falls back to Level
+    /// Zero, recording [`Self::backend_fallback_reason`]. `XeDirect` never falls back.
+    pub fn new_with_backend(selection: GpuBackendSelection) -> L0Result<Self> {
+        match selection {
+            GpuBackendSelection::LevelZero => Self::with_device_index(0),
+            GpuBackendSelection::XeDirect => {
+                Self::open_xe_direct(false).map_err(|(reason, err)| {
+                    L0Error::InvalidArgument(format!(
+                        "{GPU_BACKEND_ENV_VAR}=xe_direct unavailable ({reason}): {err}"
+                    ))
+                })
+            }
+            GpuBackendSelection::Auto => Self::open_xe_direct(true)
+                .or_else(|(reason, _)| Self::from_lib(ZeLib::load_default()?, 0, Some(reason))),
+        }
+    }
+
+    fn open_xe_direct(require_aot: bool) -> Result<Self, (&'static str, L0Error)> {
+        let node = find_xe_render_node().map_err(|reason| {
+            (
+                reason,
+                L0Error::InvalidArgument("no Intel render node bound to xe.ko".into()),
+            )
+        })?;
+        let device =
+            XeDevice::open_with_device_vram_budget(&node).map_err(|e| ("xe_open_failed", e))?;
+        let info = device_info_from_xe(device.info(), sysfs_max_freq_mhz(&node));
+        let arch = info
+            .expected_device_arch()
+            .filter(|&a| xe_direct_supports_arch(a))
+            .ok_or_else(|| {
+                (
+                    "unsupported_arch",
+                    L0Error::InvalidArgument(format!(
+                        "device 0x{:04x} arch {:?} is not supported by xe_direct",
+                        info.device_id,
+                        info.expected_device_arch()
+                    )),
+                )
+            })?;
+        if require_aot
+            && !aot_kernel_source_available(&resolve_kernel_source_for_arch(Some(arch)), arch)
+        {
+            return Err((
+                "spirv_only",
+                L0Error::Zebin(format!("no AOT .zebin kernels available for {arch}")),
+            ));
+        }
+        Self::from_xe_device(device, info).map_err(|e| ("xe_open_failed", e))
+    }
+
+    fn from_xe_device(device: XeDevice, info: DeviceInfo) -> L0Result<Self> {
+        let ordinals = queue_ordinals_from_xe(device.info());
+        let backend = XeBackend::new(device)?;
+        Ok(Self::from_parts(
+            GpuBackend::XeDirect(backend),
+            None,
+            info,
+            ordinals,
+        ))
+    }
+
+    fn from_parts(
+        backend: GpuBackend,
+        fallback_reason: Option<&'static str>,
+        info: DeviceInfo,
+        ordinals: QueueOrdinals,
+    ) -> Self {
+        Self {
+            inner: Arc::new(ContextInner {
+                backend,
+                fallback_reason,
+                info,
+                ordinals,
+                sync: SyncTracker::default(),
+                flushed_h2d_bytes: AtomicU64::new(0),
+                flushed_d2h_bytes: AtomicU64::new(0),
+                flushed_d2d_bytes: AtomicU64::new(0),
+                flushed_kernel_launches: AtomicU64::new(0),
+                event_waits: AtomicU64::new(0),
+                spin_wait_hits: AtomicU64::new(0),
+                event_futex_fallbacks: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// Initialize Level Zero via `libze_loader.so.1` and open the GPU at `device_index`.
     pub fn with_device_index(device_index: usize) -> L0Result<Self> {
-        Self::from_lib(ZeLib::load_default()?, device_index)
+        Self::from_lib(ZeLib::load_default()?, device_index, None)
     }
 
-    fn from_lib(lib: ZeLib, device_index: usize) -> L0Result<Self> {
+    /// Backend driving this context.
+    #[must_use]
+    pub fn active_backend(&self) -> ActiveGpuBackend {
+        match self.inner.backend {
+            GpuBackend::LevelZero(_) => ActiveGpuBackend::LevelZero,
+            GpuBackend::XeDirect(_) => ActiveGpuBackend::XeDirect,
+        }
+    }
+
+    /// Why `Auto` selection fell back to Level Zero (e.g. `"i915"`, `"unsupported_arch"`,
+    /// `"spirv_only"`, `"xe_open_failed"`), or `None`.
+    #[must_use]
+    pub fn backend_fallback_reason(&self) -> Option<&str> {
+        self.inner.fallback_reason
+    }
+
+    /// Level Zero handles, or an error under the `XeDirect` backend.
+    pub(crate) fn ze(&self) -> L0Result<&ZeContext> {
+        match &self.inner.backend {
+            GpuBackend::LevelZero(ze) => Ok(ze),
+            GpuBackend::XeDirect(_) => Err(L0Error::InvalidArgument(
+                "operation requires the Level Zero backend".into(),
+            )),
+        }
+    }
+
+    /// Direct `xe.ko` backend, or `None` under Level Zero.
+    pub(crate) fn xe(&self) -> Option<&XeBackend> {
+        match &self.inner.backend {
+            GpuBackend::XeDirect(xe) => Some(xe),
+            GpuBackend::LevelZero(_) => None,
+        }
+    }
+
+    fn from_lib(
+        lib: ZeLib,
+        device_index: usize,
+        fallback_reason: Option<&'static str>,
+    ) -> L0Result<Self> {
         // SAFETY: `zeInit` initializes the Level Zero loader/drivers for GPU devices.
         ze_check("zeInit", unsafe { (lib.ze_init)(ZE_INIT_FLAG_GPU_ONLY) })?;
 
@@ -315,25 +597,18 @@ impl L0Context {
         // SAFETY: `driver` is a valid driver handle and `desc`/`context` pointers are valid.
         let rc = unsafe { (lib.ze_context_create)(driver, &raw const desc, &raw mut context) };
         ze_check("zeContextCreate", rc)?;
-
-        Ok(Self {
-            inner: Arc::new(ContextInner {
-                lib,
-                driver,
-                device,
-                context,
-                info,
-                ordinals,
-                sync: SyncTracker::default(),
-                flushed_h2d_bytes: AtomicU64::new(0),
-                flushed_d2h_bytes: AtomicU64::new(0),
-                flushed_d2d_bytes: AtomicU64::new(0),
-                flushed_kernel_launches: AtomicU64::new(0),
-                event_waits: AtomicU64::new(0),
-                spin_wait_hits: AtomicU64::new(0),
-                event_futex_fallbacks: AtomicU64::new(0),
-            }),
-        })
+        let ze = ZeContext {
+            lib,
+            driver,
+            device,
+            context,
+        };
+        Ok(Self::from_parts(
+            GpuBackend::LevelZero(Box::new(ze)),
+            fallback_reason,
+            info,
+            ordinals,
+        ))
     }
 
     /// Return static properties of the selected GPU device.
@@ -366,15 +641,18 @@ impl L0Context {
             .load(Ordering::Relaxed)
     }
 
-    /// Enumerate all Level Zero extensions advertised by the active GPU driver.
+    /// Enumerate all Level Zero extensions advertised by the active GPU driver (empty under `XeDirect`).
     pub fn driver_extensions(&self) -> L0Result<Vec<DriverExtension>> {
+        let Ok(ze) = self.ze() else {
+            return Ok(Vec::new());
+        };
         let init = ze_driver_extension_properties_t {
             name: [0; ZE_MAX_EXTENSION_NAME],
             version: 0,
         };
         let raw = ze_query_vec("zeDriverGetExtensionProperties", init, |c, p| {
-            // SAFETY: `self.inner.driver` is valid; querying count (null `p`) or filling `p` with capacity `*c`.
-            unsafe { (self.inner.lib.ze_driver_get_extension_properties)(self.inner.driver, c, p) }
+            // SAFETY: `ze.driver` is valid; querying count (null `p`) or filling `p` with capacity `*c`.
+            unsafe { (ze.lib.ze_driver_get_extension_properties)(ze.driver, c, p) }
         })?;
         Ok(raw
             .into_iter()
@@ -400,16 +678,17 @@ impl L0Context {
     /// # Safety
     /// Caller must ensure `F` is the exact C ABI `unsafe extern "C" fn(...)` type for `name`.
     pub(crate) unsafe fn resolve_extension_fn<F: Copy>(&self, name: &CStr) -> Option<F> {
+        let ze = self.ze().ok()?;
         // SAFETY: Caller guarantees `F` matches the exported C ABI signature for `name`.
-        let loader_fn = unsafe { self.inner.lib.try_load_sym::<F>(name.to_bytes_with_nul()) };
+        let loader_fn = unsafe { ze.lib.try_load_sym::<F>(name.to_bytes_with_nul()) };
         if let Some(loader_fn) = loader_fn {
             return Some(loader_fn);
         }
         let mut addr: *mut c_void = ptr::null_mut();
-        // SAFETY: `self.inner.driver` is a valid driver handle and `name` is NUL-terminated.
+        // SAFETY: `ze.driver` is a valid driver handle and `name` is NUL-terminated.
         let rc = unsafe {
-            (self.inner.lib.ze_driver_get_extension_function_address)(
-                self.inner.driver,
+            (ze.lib.ze_driver_get_extension_function_address)(
+                ze.driver,
                 name.as_ptr(),
                 &raw mut addr,
             )
@@ -423,8 +702,19 @@ impl L0Context {
         }
     }
 
-    /// Probe Level Zero driver support for command-list graph replay and mutable command lists.
+    /// Probe driver support for command-list graph replay and mutable command lists.
+    ///
+    /// `XeDirect` always supports both (backed by second-level `XePrebakedBatch` replay).
     pub fn graph_capabilities(&self) -> L0Result<DriverGraphCaps> {
+        if self.xe().is_some() {
+            return Ok(DriverGraphCaps {
+                immediate_append_exp_version: Some(1 << 16),
+                mutable_command_list_exp_version: Some(1 << 16),
+                mutable_command_list_ext_version: None,
+                has_immediate_append_exp_fn: true,
+                has_mutable_cmdlist_exp_fns: true,
+            });
+        }
         let exts = self.driver_extensions()?;
         let find_ver = |target: &str| {
             exts.iter()
@@ -721,5 +1011,104 @@ mod tests {
         let l3 = tracker.register_list();
         assert!(!l3.has_in_flight_since(0));
         assert!(!tracker.has_in_flight_since(0));
+    }
+
+    #[test]
+    fn backend_selection_parses_case_insensitively_and_rejects_unknown_values() {
+        assert_eq!(GpuBackendSelection::default(), GpuBackendSelection::Auto);
+        assert_eq!(
+            GpuBackendSelection::parse("AUTO").expect("auto"),
+            GpuBackendSelection::Auto
+        );
+        assert_eq!(
+            GpuBackendSelection::parse(" xe ").expect("xe"),
+            GpuBackendSelection::XeDirect
+        );
+        assert_eq!(
+            GpuBackendSelection::parse("Xe_Direct").expect("xe_direct"),
+            GpuBackendSelection::XeDirect
+        );
+        assert_eq!(
+            GpuBackendSelection::parse("L0").expect("l0"),
+            GpuBackendSelection::LevelZero
+        );
+        assert_eq!(
+            GpuBackendSelection::parse("level_zero").expect("level_zero"),
+            GpuBackendSelection::LevelZero
+        );
+        assert!(GpuBackendSelection::parse("vulkan").is_err());
+        assert_eq!(ActiveGpuBackend::XeDirect.as_str(), "xe_direct");
+        assert_eq!(ActiveGpuBackend::LevelZero.as_str(), "level_zero");
+    }
+
+    #[test]
+    fn xe_direct_supports_only_acm_g10_in_phase1() {
+        assert!(xe_direct_supports_arch("acm-g10"));
+        assert!(!xe_direct_supports_arch("bmg-g21"));
+        assert!(!xe_direct_supports_arch("acm-g11"));
+        assert!(!xe_direct_supports_arch("spir64"));
+        assert!(!xe_direct_supports_arch(""));
+    }
+
+    #[test]
+    fn maps_xe_device_info_and_ordinals_without_level_zero() {
+        use crate::xe_direct::uapi::{
+            DrmXeEngineClassInstance, DrmXeGt, DrmXeMemRegion, DRM_XE_ENGINE_CLASS_COMPUTE,
+            DRM_XE_ENGINE_CLASS_COPY, DRM_XE_MEM_REGION_CLASS_VRAM,
+            DRM_XE_QUERY_CONFIG_FLAG_HAS_VRAM, DRM_XE_QUERY_GT_TYPE_MAIN,
+        };
+        use crate::xe_direct::XePatTable;
+
+        let raw = XeDeviceInfo {
+            device_id: 0x56a0,
+            revision: 0x0c,
+            config_flags: DRM_XE_QUERY_CONFIG_FLAG_HAS_VRAM,
+            min_alignment: 65536,
+            va_bits: 48,
+            max_exec_queue_priority: 2,
+            gts: vec![DrmXeGt {
+                gt_type: DRM_XE_QUERY_GT_TYPE_MAIN,
+                reference_clock: 38_400_000,
+                ..Default::default()
+            }],
+            mem_regions: vec![DrmXeMemRegion {
+                mem_class: DRM_XE_MEM_REGION_CLASS_VRAM,
+                instance: 1,
+                min_page_size: 65536,
+                total_size: 16 * 1024 * 1024 * 1024,
+                ..Default::default()
+            }],
+            engines: vec![
+                DrmXeEngineClassInstance {
+                    engine_class: DRM_XE_ENGINE_CLASS_COMPUTE,
+                    engine_instance: 0,
+                    gt_id: 0,
+                    pad: 0,
+                },
+                DrmXeEngineClassInstance {
+                    engine_class: DRM_XE_ENGINE_CLASS_COPY,
+                    engine_instance: 0,
+                    gt_id: 0,
+                    pad: 0,
+                },
+            ],
+            hwconfig: Vec::new(),
+            total_eus: 512,
+            pat: XePatTable::dg2(),
+        };
+        let info = device_info_from_xe(&raw, 2400);
+        assert_eq!(info.vendor_id, 0x8086);
+        assert_eq!(info.device_id, 0x56a0);
+        assert_eq!(info.expected_device_arch(), Some("acm-g10"));
+        assert_eq!(info.total_vram_bytes, 16 * 1024 * 1024 * 1024);
+        assert_eq!(info.total_eus, 512);
+        assert_eq!(info.core_clock_mhz, 2400);
+        assert_eq!(info.timer_resolution, 38_400_000);
+        assert_eq!(info.kernel_timestamp_valid_bits, 36);
+
+        let ord = queue_ordinals_from_xe(&raw);
+        assert_eq!(ord.compute, 0);
+        assert_eq!(ord.copy, 1);
+        assert!(ord.has_dedicated_bcs);
     }
 }

@@ -429,11 +429,36 @@ fn append_simd1_packed_local_ids(
 }
 
 /// Encode BCS linear buffer copy packets (`XY_BLOCK_COPY_BLT` chunks + `MI_FLUSH_DW`).
+pub fn encode_bcs_copy_packets(
+    src_gpu_va: u64,
+    src_placement: XeBufferPlacement,
+    dst_gpu_va: u64,
+    dst_placement: XeBufferPlacement,
+    byte_len: usize,
+    out: &mut Vec<u32>,
+) -> L0Result<()> {
+    encode_bcs_blits(
+        src_gpu_va,
+        src_placement,
+        dst_gpu_va,
+        dst_placement,
+        byte_len,
+        out,
+    )?;
+    MiFlushDw {
+        flush_llc: true,
+        ..Default::default()
+    }
+    .emit(out);
+    Ok(())
+}
+
+/// Encode `XY_BLOCK_COPY_BLT` chunks for a linear copy without a trailing flush.
 ///
 /// Uses `XY_BPP_128_BIT` (`16 B/pixel`, `64 KiB` linear rows) whenever `src`/`dst` are
 /// 16-byte aligned to saturate DG2 BCS/PCIe bandwidth, falling back to `XY_BPP_8_BIT`
 /// for arbitrary sub-16-byte tails or unaligned offsets.
-pub fn encode_bcs_copy_packets(
+pub(crate) fn encode_bcs_blits(
     src_gpu_va: u64,
     src_placement: XeBufferPlacement,
     dst_gpu_va: u64,
@@ -516,12 +541,6 @@ pub fn encode_bcs_copy_packets(
         offset += chunk_bytes;
         remaining -= chunk_bytes;
     }
-
-    MiFlushDw {
-        flush_llc: true,
-        ..Default::default()
-    }
-    .emit(out);
     Ok(())
 }
 
@@ -821,6 +840,14 @@ impl XeFencePage {
     pub(crate) fn next_seq(&mut self) -> u64 {
         self.seq += 1;
         self.seq
+    }
+
+    /// Latest sequence written by a retired batch's in-batch `MI_STORE_DATA_IMM`.
+    pub(crate) fn completed_seq(&self) -> u64 {
+        self.bo.cpu_ptr().map_or(0, |ptr| {
+            // SAFETY: `self.bo` is a live 4 KiB-aligned mapping; offset 0 holds the batch fence qword.
+            unsafe { &*ptr.add(BATCH_FENCE_OFFSET).cast::<AtomicU64>() }.load(Ordering::Acquire)
+        })
     }
 
     #[inline]

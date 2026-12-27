@@ -10,7 +10,8 @@ use crate::error::{L0Error, L0Result};
 use super::device::{XeDevice, DEFAULT_WAIT_TIMEOUT_NS};
 use super::dispatch::{encode_fence_and_end, XeFencePage};
 use super::mem::{XeBuffer, XeBufferPlacement};
-use super::packets_gen::{MiFlushDw, MiSemaphoreWait, MiStoreDataImm, PipeControl};
+use super::packets_gen::{MiFlushDw, MiStoreDataImm};
+use super::sync::{encode_ccs_full_flush, encode_vram_semaphore_wait_va};
 
 /// Cacheline stride (`64 B`) separating independent VRAM timeline slots to avoid false sharing.
 pub const VRAM_TIMELINE_SLOT_STRIDE: usize = 64;
@@ -81,19 +82,6 @@ pub fn encode_vram_semaphore_wait(
     Ok(())
 }
 
-/// Low-level encoder for VRAM-local `MI_SEMAPHORE_WAIT` (`*vram_va >= target_val`, PPGTT).
-pub(crate) fn encode_vram_semaphore_wait_va(vram_va: u64, target_val: u32, out: &mut Vec<u32>) {
-    MiSemaphoreWait {
-        compare_operation: MiSemaphoreWait::COMPARE_SAD_GREATER_THAN_OR_EQUAL_SDD,
-        wait_mode: MiSemaphoreWait::WAIT_MODE_POLLING_MODE,
-        memory_type: MiSemaphoreWait::MEMORY_TYPE_PER_PROCESS_GRAPHICS_ADDRESS,
-        semaphore_data_dword: target_val,
-        semaphore_address: vram_va,
-        ..Default::default()
-    }
-    .emit(out);
-}
-
 /// Encode BCS post-copy flush + VRAM timeline signal (`MI_FLUSH_DW` with immediate QWord write).
 pub fn encode_vram_signal_bcs(
     timeline: &XeVramTimeline,
@@ -134,16 +122,7 @@ pub fn encode_vram_signal_ccs(
 
 /// Low-level encoder for CCS `PIPE_CONTROL` + `MI_STORE_DATA_IMM` signal to a VRAM timeline slot.
 pub(crate) fn encode_vram_signal_ccs_va(vram_va: u64, value: u32, out: &mut Vec<u32>) {
-    PipeControl {
-        hdc_pipeline_flush_enable: true,
-        untyped_data_port_cache_flush_enable: true,
-        dc_flush_enable: true,
-        pipe_control_flush_enable: true,
-        command_streamer_stall_enable: true,
-        flush_llc: true,
-        ..Default::default()
-    }
-    .emit(out);
+    encode_ccs_full_flush(out);
     MiStoreDataImm {
         dword_length: 3,
         force_write_completion_check: true,

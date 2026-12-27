@@ -11,8 +11,8 @@ use xedeek_l0::xe_direct::{
 };
 use xedeek_l0::{
     f16_bits_to_f32, f32_to_f16_bits, resolve_kernels_path, resolve_pack_path, splitmix64,
-    DeviceBuffer, GroupCount, GroupSize, L0Context, L0Runtime, LaunchArgs, Module,
-    MoeRouter512Stage2Params, ZebinPack,
+    DeviceBuffer, GpuBackendSelection, GroupCount, GroupSize, L0Context, L0Runtime, LaunchArgs,
+    Module, MoeRouter512Stage2Params, ZebinPack,
 };
 
 const RESIDUAL_ADD_NEEDLE: &str =
@@ -179,7 +179,7 @@ fn l0_download(rt: &mut L0Runtime, dev: &DeviceBuffer, len: usize) -> Vec<u8> {
 }
 
 fn run_residual_add_l0(pack: &ZebinPack, kernel_name: &str, a: &[u16], b: &[u16]) -> Vec<u16> {
-    let ctx = L0Context::new().expect("L0Context");
+    let ctx = L0Context::new_with_backend(GpuBackendSelection::LevelZero).expect("L0Context");
     let mut rt = L0Runtime::new(ctx);
     let module = Module::from_native_zebin(rt.context(), find_blob_for_kernel(pack, kernel_name))
         .expect("L0 Module");
@@ -324,7 +324,7 @@ fn run_w4a16_dpas_xe(
 }
 
 fn run_w4a16_dpas_l0(pack: &ZebinPack, kernel_name: &str, inp: &W4a16DpasInputs) -> Vec<u16> {
-    let ctx = L0Context::new().expect("L0Context");
+    let ctx = L0Context::new_with_backend(GpuBackendSelection::LevelZero).expect("L0Context");
     let mut rt = L0Runtime::new(ctx);
     let module = Module::from_native_zebin(rt.context(), find_blob_for_kernel(pack, kernel_name))
         .expect("L0 Module");
@@ -494,7 +494,7 @@ fn run_moe_router_l0(
     logits: &[f32],
     top_k: i32,
 ) -> (Vec<u32>, Vec<u32>) {
-    let ctx = L0Context::new().expect("L0Context");
+    let ctx = L0Context::new_with_backend(GpuBackendSelection::LevelZero).expect("L0Context");
     let mut rt = L0Runtime::new(ctx);
     let module = Module::from_native_zebin(rt.context(), find_blob_for_kernel(pack, kernel_name))
         .expect("L0 Module");

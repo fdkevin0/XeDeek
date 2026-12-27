@@ -1,5 +1,7 @@
-//! In-order asynchronous Level Zero `ImmediateList` and Linux `xe` `gt-c0` idle queue draining.
+//! In-order asynchronous `ImmediateList` (Level Zero immediate command list or direct `xe.ko`
+//! command stream) and Linux `xe` `gt-c0` idle queue draining.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr;
@@ -18,8 +20,10 @@ use crate::ffi::{
     ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS, ZE_COMMAND_QUEUE_PRIORITY_NORMAL,
     ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
 };
-use crate::memory::{ArenaAlloc, DeviceArena, DeviceBuffer, PinnedHostBuffer};
-use crate::module::{GroupCount, GroupSize, Kernel, LaunchArgs};
+use crate::memory::{ArenaAlloc, DeviceArena, DeviceBuffer, GpuSpan, PinnedHostBuffer};
+use crate::module::{GroupCount, GroupSize, Kernel, LaunchArgs, LaunchTarget};
+use crate::xe_direct::stream::XeStreamQueue;
+use crate::xe_direct::sync::{XeEngine, XeSignal, XeWait};
 
 /// Hardware engine class targeted by an `ImmediateList`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,13 +237,23 @@ impl KernelTimestampRecorder {
     }
 }
 
-/// Safe RAII wrapper over an in-order asynchronous Level Zero immediate command list.
+/// Backend command submission object behind an [`ImmediateList`] / `CommandQueue`.
+pub(crate) enum ListImpl {
+    /// Level Zero immediate command list.
+    Ze(ze_command_list_handle_t),
+    /// Direct `xe.ko` in-order command stream (`RefCell` so `synchronize(&self)` can flush).
+    Xe(Box<RefCell<XeStreamQueue>>),
+}
+
+/// Safe RAII wrapper over an in-order asynchronous immediate command list.
 ///
 /// Immediate command lists bypass deferred queue submission overhead and match the
 /// low-latency ULLS path on Linux `xe` (`~2.46 µs` null-kernel latency on Arc A770).
+/// Under `XeDirect`, commands batch into WC VRAM batch buffers and submit on `synchronize`,
+/// on any signaled event, or when a batch fills.
 pub struct ImmediateList {
     ctx: L0Context,
-    handle: ze_command_list_handle_t,
+    imp: ListImpl,
     kind: QueueKind,
     ordinal: u32,
     h2d_bytes: u64,
@@ -257,7 +271,6 @@ unsafe impl Send for ImmediateList {}
 impl fmt::Debug for ImmediateList {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImmediateList")
-            .field("handle", &self.handle)
             .field("kind", &self.kind)
             .field("ordinal", &self.ordinal)
             .finish_non_exhaustive()
@@ -267,7 +280,7 @@ impl fmt::Debug for ImmediateList {
 macro_rules! impl_copy_pair {
     (
         $fn_full:ident, $fn_at:ident, $dir:expr,
-        $dst_ty:ty => $dst_ptr:ident, $src_ty:ty => $src_ptr:ident,
+        $dst_ty:ty, $src_ty:ty,
         $doc_full:literal, $doc_at:literal
     ) => {
         #[doc = $doc_full]
@@ -299,11 +312,9 @@ macro_rules! impl_copy_pair {
         ) -> L0Result<()> {
             self.copy_region(
                 $dir,
-                dst.$dst_ptr(),
-                dst.len(),
+                dst.span(),
                 dst_offset,
-                src.$src_ptr(),
-                src.len(),
+                src.span(),
                 src_offset,
                 len,
                 signal,
@@ -325,35 +336,28 @@ impl ImmediateList {
     }
 
     /// Create an immediate command list targeting an explicit queue group `ordinal` and `index`.
+    ///
+    /// Under `XeDirect`, `ordinal`/`index` are recorded for replay checks only; the list owns
+    /// dedicated CCS (and, for copies, BCS) exec queues.
     pub fn with_ordinal(
         ctx: &L0Context,
         kind: QueueKind,
         ordinal: u32,
         index: u32,
     ) -> L0Result<Self> {
-        let desc = ze_command_queue_desc_t {
-            stype: ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
-            p_next: ptr::null(),
-            ordinal,
-            index,
-            flags: ZE_COMMAND_QUEUE_FLAG_IN_ORDER,
-            mode: ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS,
-            priority: ZE_COMMAND_QUEUE_PRIORITY_NORMAL,
+        let imp = match ctx.xe() {
+            Some(xe) => {
+                let home = match kind {
+                    QueueKind::Copy if ctx.queue_ordinals().has_dedicated_bcs => XeEngine::Bcs,
+                    QueueKind::Copy | QueueKind::Compute => XeEngine::Ccs,
+                };
+                ListImpl::Xe(Box::new(RefCell::new(XeStreamQueue::new(xe, home)?)))
+            }
+            None => ListImpl::Ze(ze_create_immediate_list(ctx, ordinal, index)?),
         };
-        let mut handle: ze_command_list_handle_t = ptr::null_mut();
-        // SAFETY: `ctx.inner.context` and `ctx.inner.device` are live handles; `desc` and `handle` pointers are valid.
-        let rc = unsafe {
-            (ctx.inner.lib.ze_command_list_create_immediate)(
-                ctx.inner.context,
-                ctx.inner.device,
-                &raw const desc,
-                &raw mut handle,
-            )
-        };
-        ze_check("zeCommandListCreateImmediate", rc)?;
         Ok(Self {
             ctx: ctx.clone(),
-            handle,
+            imp,
             kind,
             ordinal,
             h2d_bytes: 0,
@@ -442,6 +446,53 @@ impl ImmediateList {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
+        self.check_replay_target(expected_ctx, list_ordinal)?;
+        let ListImpl::Ze(handle) = self.imp else {
+            return Err(L0Error::InvalidArgument(
+                "Level Zero graph replay on a non-Level Zero ImmediateList".into(),
+            ));
+        };
+        with_sync_events(
+            "zeCommandListImmediateAppendCommandListsExp",
+            signal,
+            wait,
+            |sig, n_wait, p_wait| {
+                // SAFETY: Caller upheld `raw_list` and `append_fn` validity; context and ordinal
+                // were verified above and `handle` + event handles are live.
+                unsafe { append_fn(handle, 1, &raw mut raw_list, sig, n_wait, p_wait) }
+            },
+        )?;
+        record_list_submit(&self.ctx, &self.sync, signal);
+        self.kernel_launches = self.kernel_launches.saturating_add(launch_count);
+        Ok(())
+    }
+
+    /// Replay a closed `XeDirect` graph onto this list's command stream.
+    pub(crate) fn replay_xe_graph(
+        &mut self,
+        expected_ctx: &L0Context,
+        list_ordinal: u32,
+        launch_count: u64,
+        signal: Option<&Event>,
+        wait: &[&Event],
+        replay: impl FnOnce(&mut XeStreamQueue, Option<&XeSignal>, &[XeWait]) -> L0Result<()>,
+    ) -> L0Result<()> {
+        self.check_replay_target(expected_ctx, list_ordinal)?;
+        submit_op(
+            &self.ctx,
+            &mut self.imp,
+            &self.sync,
+            signal,
+            wait,
+            signal.is_some(),
+            |_, _| Err(xe_only("graph replay")),
+            replay,
+        )?;
+        self.kernel_launches = self.kernel_launches.saturating_add(launch_count);
+        Ok(())
+    }
+
+    fn check_replay_target(&self, expected_ctx: &L0Context, list_ordinal: u32) -> L0Result<()> {
         if !Arc::ptr_eq(&self.ctx.inner, &expected_ctx.inner) {
             return Err(L0Error::InvalidArgument(
                 "CommandListGraph belongs to a different L0Context than the replay ImmediateList"
@@ -454,38 +505,32 @@ impl ImmediateList {
                 self.ordinal
             )));
         }
-        with_sync_events(
-            "zeCommandListImmediateAppendCommandListsExp",
-            signal,
-            wait,
-            |sig, n_wait, p_wait| {
-                // SAFETY: Caller upheld `raw_list` and `append_fn` validity; context and ordinal
-                // were verified above and `self.handle` + event handles are live.
-                unsafe { append_fn(self.handle, 1, &raw mut raw_list, sig, n_wait, p_wait) }
-            },
-        )?;
-        record_list_submit(&self.ctx, &self.sync, signal);
-        self.kernel_launches = self.kernel_launches.saturating_add(launch_count);
         Ok(())
     }
 
     impl_copy_pair!(
-        copy_h2d, copy_h2d_at, CopyDir::H2d,
-        DeviceBuffer => as_mut_ptr, PinnedHostBuffer => as_void_ptr,
+        copy_h2d,
+        copy_h2d_at,
+        CopyDir::H2d,
+        DeviceBuffer,
+        PinnedHostBuffer,
         "Enqueue an asynchronous host-to-device copy (`src[0..len]` -> `dst[0..len]`).",
         "Enqueue an asynchronous host-to-device copy (`src[src_offset..]` -> `dst[dst_offset..]`)."
     );
 
     impl_copy_pair!(
-        copy_d2h, copy_d2h_at, CopyDir::D2h,
-        PinnedHostBuffer => as_mut_void_ptr, DeviceBuffer => as_ptr,
+        copy_d2h,
+        copy_d2h_at,
+        CopyDir::D2h,
+        PinnedHostBuffer,
+        DeviceBuffer,
         "Enqueue an asynchronous device-to-host copy (`src[0..len]` -> `dst[0..len]`).",
         "Enqueue an asynchronous device-to-host copy (`src[src_offset..]` -> `dst[dst_offset..]`)."
     );
 
     impl_copy_pair!(
         copy_d2d, copy_d2d_at, CopyDir::D2d,
-        DeviceBuffer => as_mut_ptr, DeviceBuffer => as_ptr,
+        DeviceBuffer, DeviceBuffer,
         "Enqueue an asynchronous device-to-device copy (`src[0..len]` -> `dst[0..len]`).",
         "Enqueue an asynchronous device-to-device copy (`src[src_offset..]` -> `dst[dst_offset..]`)."
     );
@@ -508,21 +553,41 @@ impl ImmediateList {
     ) -> L0Result<()> {
         let (dst_addr, src_addr) =
             resolve_arena_d2d_addrs(arena, dst, dst_offset, src, src_offset, len)?;
-        // SAFETY: `resolve_arena_d2d_addrs` verified live `DeviceBuffer` slabs, bounds, and
-        // non-overlapping `[dst, dst+len)` vs `[src, src+len)` ranges.
-        unsafe {
-            append_copy_raw(
-                &self.ctx,
-                self.handle,
-                "zeCommandListAppendMemoryCopy(D2D_arena)",
-                dst_addr as *mut c_void,
-                src_addr as *const c_void,
-                len,
-                signal,
-                wait,
-            )?;
-        }
-        record_list_submit(&self.ctx, &self.sync, signal);
+        let dst_place = arena.slab(dst.slab_idx)?.span().placement;
+        let src_place = arena.slab(src.slab_idx)?.span().placement;
+        submit_op(
+            &self.ctx,
+            &mut self.imp,
+            &self.sync,
+            signal,
+            wait,
+            signal.is_some(),
+            |ctx, handle| {
+                // SAFETY: `resolve_arena_d2d_addrs` verified live `DeviceBuffer` slabs, bounds, and
+                // non-overlapping `[dst, dst+len)` vs `[src, src+len)` ranges.
+                unsafe {
+                    append_copy_raw(
+                        ctx,
+                        handle,
+                        "zeCommandListAppendMemoryCopy(D2D_arena)",
+                        dst_addr as *mut c_void,
+                        src_addr as *const c_void,
+                        len,
+                        signal,
+                        wait,
+                    )
+                }
+            },
+            |stream, sig, waits| {
+                stream.copy(
+                    (dst_addr, dst_place),
+                    (src_addr, src_place),
+                    len,
+                    sig,
+                    waits,
+                )
+            },
+        )?;
         self.d2d_bytes = self.d2d_bytes.saturating_add(len as u64);
         Ok(())
     }
@@ -531,44 +596,54 @@ impl ImmediateList {
     fn copy_region(
         &mut self,
         dir: CopyDir,
-        dst_base: *mut c_void,
-        dst_len: usize,
+        dst: GpuSpan,
         dst_offset: usize,
-        src_base: *const c_void,
-        src_len: usize,
+        src: GpuSpan,
         src_offset: usize,
         len: usize,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        validate_copy_range(src_offset, dst_offset, len, src_len, dst_len)?;
-        // SAFETY: `validate_copy_range` verified `[dst_offset..dst_offset + len)` and `[src_offset..src_offset + len)` bounds.
-        let (dst_ptr, src_ptr) = unsafe {
-            (
-                dst_base.cast::<u8>().add(dst_offset).cast::<c_void>(),
-                src_base.cast::<u8>().add(src_offset).cast::<c_void>(),
-            )
-        };
+        validate_copy_range(src_offset, dst_offset, len, src.len, dst.len)?;
+        let (dst_addr, src_addr) = (dst.addr + dst_offset as u64, src.addr + src_offset as u64);
         let (api_name, counter) = match dir {
             CopyDir::H2d => ("zeCommandListAppendMemoryCopy(H2D)", &mut self.h2d_bytes),
             CopyDir::D2h => ("zeCommandListAppendMemoryCopy(D2H)", &mut self.d2h_bytes),
             CopyDir::D2d => ("zeCommandListAppendMemoryCopy(D2D)", &mut self.d2d_bytes),
         };
-        // SAFETY: `validate_copy_range` verified bounds; distinct `&mut`/`&` borrows prevent aliasing.
-        unsafe {
-            append_copy_raw(
-                &self.ctx,
-                self.handle,
-                api_name,
-                dst_ptr,
-                src_ptr,
-                len,
-                signal,
-                wait,
-            )?;
-        }
+        submit_op(
+            &self.ctx,
+            &mut self.imp,
+            &self.sync,
+            signal,
+            wait,
+            signal.is_some(),
+            |ctx, handle| {
+                // SAFETY: `validate_copy_range` verified bounds; distinct `&mut`/`&` borrows prevent aliasing.
+                unsafe {
+                    append_copy_raw(
+                        ctx,
+                        handle,
+                        api_name,
+                        dst_addr as *mut c_void,
+                        src_addr as *const c_void,
+                        len,
+                        signal,
+                        wait,
+                    )
+                }
+            },
+            |stream, sig, waits| {
+                stream.copy(
+                    (dst_addr, dst.placement),
+                    (src_addr, src.placement),
+                    len,
+                    sig,
+                    waits,
+                )
+            },
+        )?;
         *counter = counter.saturating_add(len as u64);
-        record_list_submit(&self.ctx, &self.sync, signal);
         Ok(())
     }
 
@@ -597,24 +672,36 @@ impl ImmediateList {
         wait: &[&Event],
     ) -> L0Result<()> {
         validate_fill_range(dst_offset, len, dst.len())?;
-        // SAFETY: `validate_fill_range` verified `[dst_offset..dst_offset + len)` bounds.
-        let dst_ptr = unsafe {
-            dst.as_mut_ptr()
-                .cast::<u8>()
-                .add(dst_offset)
-                .cast::<c_void>()
-        };
-        // SAFETY: `validate_fill_range` verified `[dst_offset..dst_offset + len)` inside live `dst`.
-        unsafe { append_fill_zero_raw(&self.ctx, self.handle, dst_ptr, len, signal, wait)? };
-        record_list_submit(&self.ctx, &self.sync, signal);
-        Ok(())
+        let dst_addr = dst.device_addr() + dst_offset as u64;
+        submit_op(
+            &self.ctx,
+            &mut self.imp,
+            &self.sync,
+            signal,
+            wait,
+            signal.is_some(),
+            |ctx, handle| {
+                // SAFETY: `validate_fill_range` verified `[dst_offset..dst_offset + len)` inside live `dst`.
+                unsafe {
+                    append_fill_zero_raw(ctx, handle, dst_addr as *mut c_void, len, signal, wait)
+                }
+            },
+            |stream, sig, waits| stream.fill_zero(dst_addr, len, sig, waits),
+        )
     }
 
     /// Enqueue an execution/memory barrier on this immediate command list.
     pub fn barrier(&mut self, signal: Option<&Event>, wait: &[&Event]) -> L0Result<()> {
-        append_barrier_raw(&self.ctx, self.handle, signal, wait)?;
-        record_list_submit(&self.ctx, &self.sync, signal);
-        Ok(())
+        submit_op(
+            &self.ctx,
+            &mut self.imp,
+            &self.sync,
+            signal,
+            wait,
+            signal.is_some(),
+            |ctx, handle| append_barrier_raw(ctx, handle, signal, wait),
+            XeStreamQueue::barrier,
+        )
     }
 
     /// Configure group size + arguments and enqueue a kernel launch on this Compute list.
@@ -632,36 +719,146 @@ impl ImmediateList {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
+        validate_launch(self.kind, group_count, args)?;
         let eff_signal = signal.or_else(|| {
             self.profiler
                 .as_mut()
                 .and_then(|prof| prof.record_launch(kernel.name()))
         });
-        append_launch_raw(
+        // Profiler timestamp events do not force a submission; only caller signals do.
+        submit_op(
             &self.ctx,
-            self.handle,
-            self.kind,
-            kernel,
-            group_size,
-            group_count,
-            args,
+            &mut self.imp,
+            &self.sync,
             eff_signal,
             wait,
+            signal.is_some(),
+            |ctx, handle| {
+                append_launch_raw(
+                    ctx,
+                    handle,
+                    kernel,
+                    group_size,
+                    group_count,
+                    args,
+                    eff_signal,
+                    wait,
+                )
+            },
+            |stream, sig, waits| {
+                let LaunchTarget::Xe(loaded) = kernel.prepare_launch(group_size, args)? else {
+                    return Err(xe_only("Level Zero kernel launch"));
+                };
+                stream.launch(
+                    loaded,
+                    [group_size.x, group_size.y, group_size.z],
+                    [group_count.x, group_count.y, group_count.z],
+                    &args.to_xe_args()?,
+                    sig,
+                    waits,
+                )
+            },
         )?;
-        record_list_submit(&self.ctx, &self.sync, eff_signal);
         self.kernel_launches = self.kernel_launches.saturating_add(1);
         Ok(())
     }
 
     /// Block the host until every command appended to this immediate list has completed.
     pub fn synchronize(&self) -> L0Result<()> {
-        // SAFETY: `self.handle` is a live immediate command list owned by `self`.
-        let rc =
-            unsafe { (self.ctx.inner.lib.ze_command_list_host_synchronize)(self.handle, u64::MAX) };
-        ze_check("zeCommandListHostSynchronize", rc)?;
+        match &self.imp {
+            ListImpl::Ze(handle) => {
+                let ze = self.ctx.ze()?;
+                // SAFETY: `handle` is a live immediate command list owned by `self`.
+                let rc = unsafe { (ze.lib.ze_command_list_host_synchronize)(*handle, u64::MAX) };
+                ze_check("zeCommandListHostSynchronize", rc)?;
+            }
+            ListImpl::Xe(stream) => stream.borrow_mut().synchronize()?,
+        }
         self.sync.mark_all_completed();
         Ok(())
     }
+}
+
+/// Error for a backend-mismatched operation (e.g. a Level Zero handle on an `XeDirect` list).
+pub(crate) fn xe_only(what: &str) -> L0Error {
+    L0Error::InvalidArgument(format!("{what} is not available on this GPU backend"))
+}
+
+/// Translate events into direct `xe.ko` signal/wait targets.
+pub(crate) fn xe_sync(
+    signal: Option<&Event>,
+    wait: &[&Event],
+) -> L0Result<(Option<XeSignal>, Vec<XeWait>)> {
+    let foreign = || xe_only("Level Zero event");
+    let sig = signal
+        .map(|e| e.xe_signal().ok_or_else(foreign))
+        .transpose()?;
+    let waits = wait
+        .iter()
+        .map(|e| e.xe_wait().ok_or_else(foreign))
+        .collect::<L0Result<_>>()?;
+    Ok((sig, waits))
+}
+
+/// Append one command through the active backend and record the submission.
+///
+/// Under `XeDirect` the open batch is submitted when `flush` is set (a caller-visible signal).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "backend-neutral append with event sync"
+)]
+pub(crate) fn submit_op(
+    ctx: &L0Context,
+    imp: &mut ListImpl,
+    sync: &Arc<ListSync>,
+    signal: Option<&Event>,
+    wait: &[&Event],
+    flush: bool,
+    ze: impl FnOnce(&L0Context, ze_command_list_handle_t) -> L0Result<()>,
+    xe: impl FnOnce(&mut XeStreamQueue, Option<&XeSignal>, &[XeWait]) -> L0Result<()>,
+) -> L0Result<()> {
+    match imp {
+        ListImpl::Ze(handle) => ze(ctx, *handle)?,
+        ListImpl::Xe(stream) => {
+            let (sig, waits) = xe_sync(signal, wait)?;
+            let stream = stream.get_mut();
+            xe(stream, sig.as_ref(), &waits)?;
+            if flush {
+                stream.flush()?;
+            }
+        }
+    }
+    record_list_submit(ctx, sync, signal);
+    Ok(())
+}
+
+pub(crate) fn ze_create_immediate_list(
+    ctx: &L0Context,
+    ordinal: u32,
+    index: u32,
+) -> L0Result<ze_command_list_handle_t> {
+    let ze = ctx.ze()?;
+    let desc = ze_command_queue_desc_t {
+        stype: ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
+        p_next: ptr::null(),
+        ordinal,
+        index,
+        flags: ZE_COMMAND_QUEUE_FLAG_IN_ORDER,
+        mode: ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS,
+        priority: ZE_COMMAND_QUEUE_PRIORITY_NORMAL,
+    };
+    let mut handle: ze_command_list_handle_t = ptr::null_mut();
+    // SAFETY: `ze.context` and `ze.device` are live handles; `desc` and `handle` pointers are valid.
+    let rc = unsafe {
+        (ze.lib.ze_command_list_create_immediate)(
+            ze.context,
+            ze.device,
+            &raw const desc,
+            &raw mut handle,
+        )
+    };
+    ze_check("zeCommandListCreateImmediate", rc)?;
+    Ok(handle)
 }
 
 pub(crate) fn record_list_submit(ctx: &L0Context, sync: &Arc<ListSync>, signal: Option<&Event>) {
@@ -684,14 +881,15 @@ impl Drop for ImmediateList {
                 dst.fetch_add(val, Ordering::Relaxed);
             }
         }
-        if !self.handle.is_null() {
-            // SAFETY: `self.handle` is live and exclusively owned by `self`; drain before destroying.
+        if let (ListImpl::Ze(handle), Ok(ze)) = (&self.imp, self.ctx.ze()) {
+            // SAFETY: `handle` is live and exclusively owned by `self`; drain before destroying.
             unsafe {
-                let _ = (inner.lib.ze_command_list_host_synchronize)(self.handle, u64::MAX);
-                let _ = (inner.lib.ze_command_list_destroy)(self.handle);
+                let _ = (ze.lib.ze_command_list_host_synchronize)(*handle, u64::MAX);
+                let _ = (ze.lib.ze_command_list_destroy)(*handle);
             }
-            self.sync.mark_all_completed();
         }
+        // The `XeDirect` stream drains itself when dropped.
+        self.sync.mark_all_completed();
     }
 }
 
@@ -947,10 +1145,11 @@ pub(crate) unsafe fn append_copy_raw(
     signal: Option<&Event>,
     wait: &[&Event],
 ) -> L0Result<()> {
+    let lib = &ctx.ze()?.lib;
     with_sync_events(api_name, signal, wait, |sig, n_wait, p_wait| {
         // SAFETY: Caller upheld pointer validity, non-overlap, `len` bounds, and live handles.
         unsafe {
-            (ctx.inner.lib.ze_command_list_append_memory_copy)(
+            (lib.ze_command_list_append_memory_copy)(
                 handle, dst_ptr, src_ptr, len, sig, n_wait, p_wait,
             )
         }
@@ -968,6 +1167,7 @@ pub(crate) unsafe fn append_fill_zero_raw(
     signal: Option<&Event>,
     wait: &[&Event],
 ) -> L0Result<()> {
+    let lib = &ctx.ze()?.lib;
     let zero: u8 = 0;
     with_sync_events(
         "zeCommandListAppendMemoryFill(zero)",
@@ -976,7 +1176,7 @@ pub(crate) unsafe fn append_fill_zero_raw(
         |sig, n_wait, p_wait| {
             // SAFETY: Caller upheld `dst_ptr` range validity for `len` bytes and live handles.
             unsafe {
-                (ctx.inner.lib.ze_command_list_append_memory_fill)(
+                (lib.ze_command_list_append_memory_fill)(
                     handle,
                     dst_ptr,
                     (&raw const zero).cast(),
@@ -997,32 +1197,27 @@ pub(crate) fn append_barrier_raw(
     signal: Option<&Event>,
     wait: &[&Event],
 ) -> L0Result<()> {
+    let lib = &ctx.ze()?.lib;
     with_sync_events(
         "zeCommandListAppendBarrier",
         signal,
         wait,
         |sig, n_wait, p_wait| {
             // SAFETY: `handle` and all signal/wait event handles are live.
-            unsafe { (ctx.inner.lib.ze_command_list_append_barrier)(handle, sig, n_wait, p_wait) }
+            unsafe { (lib.ze_command_list_append_barrier)(handle, sig, n_wait, p_wait) }
         },
     )
 }
 
-#[expect(clippy::too_many_arguments, reason = "raw Level Zero launch wrapper")]
-pub(crate) fn append_launch_raw(
-    ctx: &L0Context,
-    handle: ze_command_list_handle_t,
+/// Backend-neutral launch checks shared by immediate lists and graphs.
+pub(crate) fn validate_launch(
     kind: QueueKind,
-    kernel: &Kernel,
-    group_size: GroupSize,
     group_count: GroupCount,
     args: &LaunchArgs,
-    signal: Option<&Event>,
-    wait: &[&Event],
 ) -> L0Result<()> {
     if args.has_synthetic() {
         return Err(L0Error::InvalidArgument(
-            "cannot launch synthetic device buffer on a live Level Zero command list".into(),
+            "cannot launch synthetic device buffer on a live GPU command list".into(),
         ));
     }
     if kind != QueueKind::Compute {
@@ -1035,7 +1230,25 @@ pub(crate) fn append_launch_raw(
             "group count dimensions must be > 0, got {group_count:?}"
         )));
     }
-    kernel.configure(group_size, args)?;
+    Ok(())
+}
+
+/// Append a validated launch (see [`validate_launch`]) to a Level Zero command list.
+#[expect(clippy::too_many_arguments, reason = "raw Level Zero launch wrapper")]
+pub(crate) fn append_launch_raw(
+    ctx: &L0Context,
+    handle: ze_command_list_handle_t,
+    kernel: &Kernel,
+    group_size: GroupSize,
+    group_count: GroupCount,
+    args: &LaunchArgs,
+    signal: Option<&Event>,
+    wait: &[&Event],
+) -> L0Result<()> {
+    let LaunchTarget::Ze(kernel_handle) = kernel.prepare_launch(group_size, args)? else {
+        return Err(xe_only("xe_direct kernel launch"));
+    };
+    let lib = &ctx.ze()?.lib;
     let raw_count = group_count.to_raw();
     with_sync_events(
         "zeCommandListAppendLaunchKernel",
@@ -1044,9 +1257,9 @@ pub(crate) fn append_launch_raw(
         |sig, n_wait, p_wait| {
             // SAFETY: `kernel` was configured and validated against `.ze_info`; `handle`, `raw_count`, and event handles are valid.
             unsafe {
-                (ctx.inner.lib.ze_command_list_append_launch_kernel)(
+                (lib.ze_command_list_append_launch_kernel)(
                     handle,
-                    kernel.raw(),
+                    kernel_handle,
                     &raw const raw_count,
                     sig,
                     n_wait,

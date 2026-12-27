@@ -21,10 +21,11 @@ use xedeek_l0::xe_direct::{
 };
 use xedeek_l0::{
     f32_to_f16_bits, resolve_kernels_path, resolve_pack_path, splitmix64, CommandListGraph,
-    CommandQueue, ComputeSink, DeviceBuffer, EventPool, Gqa64SinkKernels, Gqa64SinkParams,
-    ImmediateList, KernelCatalog, KernelSource, KernelUnit, L0Context, MiscKernels,
-    MutableKernelArgUpdate, PinnedHostBuffer, Q8G128LinearParams, QkvBiasRopeKvwrite64Params,
-    QueueKind, TypedQ8LinearArgs, TypedResidual, W4a16Kernels, ZebinPack,
+    CommandQueue, ComputeSink, DeviceBuffer, EventPool, GpuBackendSelection, Gqa64SinkKernels,
+    Gqa64SinkParams, ImmediateList, KernelCatalog, KernelSource, KernelUnit, L0Context,
+    MiscKernels, MutableKernelArgUpdate, PinnedHostBuffer, Q8G128LinearParams,
+    QkvBiasRopeKvwrite64Params, QueueKind, TypedQ8LinearArgs, TypedResidual, W4a16Kernels,
+    ZebinPack,
 };
 
 const RESIDUAL_ADD_1D: &str =
@@ -823,7 +824,7 @@ fn run_lever2_l0_baselines(
     const WARMUP: usize = 2;
     const MEAS: usize = 5;
 
-    let ctx = L0Context::new().expect("L0Context");
+    let ctx = L0Context::new_with_backend(GpuBackendSelection::LevelZero).expect("L0Context");
     let catalog = KernelCatalog::load_from_source(
         &ctx,
         &KernelSource::EnvOverride(pack_path.to_path_buf()),
@@ -1326,7 +1327,7 @@ fn run_lever3_l0_modes(
     let (n_waves, tile_bytes) = (waves_data.len(), waves_data[0].len());
     let elems = (tile_bytes / 2) as i32;
 
-    let ctx = L0Context::new().expect("L0Context");
+    let ctx = L0Context::new_with_backend(GpuBackendSelection::LevelZero).expect("L0Context");
     let catalog = KernelCatalog::load_from_source(
         &ctx,
         &KernelSource::EnvOverride(pack_path.to_path_buf()),

@@ -11,8 +11,8 @@ use xedeek_core::MemoryClass;
 use crate::error::{L0Error, L0Result};
 
 use super::device::{
-    align_up, XeDevice, XeDeviceInner, XePatTable, DEFAULT_WAIT_TIMEOUT_NS, PAGE_ALIGN_4K,
-    VRAM_ALIGN_2MIB, VRAM_MIN_PAGE_64K,
+    align_up, XeDevice, XeDeviceInner, XePatTable, XeVaWindow, DEFAULT_WAIT_TIMEOUT_NS,
+    PAGE_ALIGN_4K, VRAM_ALIGN_2MIB, VRAM_MIN_PAGE_64K,
 };
 use super::uapi::{
     ioctl_retry, mmap_bo, munmap_bo, DrmGemClose, DrmXeGemCreate, DrmXeGemMmapOffset,
@@ -129,6 +129,8 @@ pub fn compute_vram_bo_size(requested_bytes: usize, min_page_size: u32) -> L0Res
 /// VRAM budget counter.
 pub struct XeBuffer {
     device: Arc<XeDeviceInner>,
+    /// Sub-window the GPU VA was carved from (`None` = the device-wide allocator).
+    va_window: Option<Arc<XeVaWindow>>,
     placement: XeBufferPlacement,
     pat_index: u16,
     handle: u32,
@@ -140,6 +142,8 @@ pub struct XeBuffer {
 
 // SAFETY: `XeBuffer` exclusively owns its GEM handle, VA range, and optional mmap region.
 unsafe impl Send for XeBuffer {}
+// SAFETY: Shared references only read metadata/GPU VAs or expose immutable views of the mapping.
+unsafe impl Sync for XeBuffer {}
 
 impl XeBuffer {
     /// Allocate a buffer according to its vendor-agnostic semantic [`MemoryClass`].
@@ -148,13 +152,30 @@ impl XeBuffer {
         requested_bytes: usize,
         class: MemoryClass,
     ) -> L0Result<Self> {
+        Self::alloc_classified_aligned(device, requested_bytes, class, PAGE_ALIGN_4K)
+    }
+
+    /// Allocate a buffer according to its vendor-agnostic semantic [`MemoryClass`], with a GPU VA
+    /// aligned to at least `min_va_align` bytes (power of two).
+    pub fn alloc_classified_aligned(
+        device: &XeDevice,
+        requested_bytes: usize,
+        class: MemoryClass,
+        min_va_align: u64,
+    ) -> L0Result<Self> {
         let policy = XeMemoryPolicy::for_dg2(class, device.info().pat);
+        if min_va_align > policy.va_align && policy.placement == XeBufferPlacement::System {
+            return Err(L0Error::InvalidArgument(format!(
+                "host buffer alignment {min_va_align} exceeds {} B pages",
+                policy.va_align
+            )));
+        }
         match policy.placement {
             XeBufferPlacement::Vram => Self::alloc_vram_with_options(
                 device,
                 requested_bytes,
                 policy.pat_index,
-                policy.va_align,
+                policy.va_align.max(min_va_align),
                 policy.prefer_huge_pages,
                 false,
             ),
@@ -191,6 +212,49 @@ impl XeBuffer {
         prefer_huge_pages: bool,
         cpu_visible_mmap: bool,
     ) -> L0Result<Self> {
+        Self::alloc_vram_impl(
+            device,
+            None,
+            requested_bytes,
+            pat_index,
+            va_align,
+            prefer_huge_pages,
+            cpu_visible_mmap,
+        )
+    }
+
+    /// Allocate a CPU-visible WC-mapped VRAM BO whose GPU VA lies inside `window`
+    /// (`64 KiB` aligned, DG2 WB PAT).
+    pub fn alloc_vram_mappable_in_window(
+        device: &XeDevice,
+        window: &Arc<XeVaWindow>,
+        requested_bytes: usize,
+    ) -> L0Result<Self> {
+        let pat_wb = device.info().pat.wb;
+        Self::alloc_vram_impl(
+            device,
+            Some(window),
+            requested_bytes,
+            pat_wb,
+            VRAM_MIN_PAGE_64K,
+            false,
+            true,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Internal VRAM BO helper grouping DRM GEM/VM_BIND parameters"
+    )]
+    fn alloc_vram_impl(
+        device: &XeDevice,
+        va_window: Option<&Arc<XeVaWindow>>,
+        requested_bytes: usize,
+        pat_index: u16,
+        va_align: u64,
+        prefer_huge_pages: bool,
+        cpu_visible_mmap: bool,
+    ) -> L0Result<Self> {
         let inner = device.inner();
         let region = inner
             .info()
@@ -219,6 +283,7 @@ impl XeBuffer {
         inner.reserve_vram(bo_size)?;
         let res = create_and_bind_bo(
             Arc::clone(inner),
+            va_window.cloned(),
             XeBufferPlacement::Vram,
             requested_bytes,
             bo_size,
@@ -259,6 +324,7 @@ impl XeBuffer {
 
         create_and_bind_bo(
             Arc::clone(inner),
+            None,
             XeBufferPlacement::System,
             requested_bytes,
             bo_size,
@@ -352,6 +418,19 @@ impl XeBuffer {
         Ok(())
     }
 
+    /// Copy little-endian command `dwords` into the mapped buffer starting at `offset`.
+    pub(crate) fn write_dwords(&mut self, offset: usize, dwords: &[u32]) -> L0Result<()> {
+        const _: () = assert!(
+            cfg!(target_endian = "little"),
+            "xe.ko GPUs consume LE dwords"
+        );
+        // SAFETY: `u32` has no padding, so the dword slice is a valid byte view of the same length.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(dwords.as_ptr().cast::<u8>(), size_of_val(dwords))
+        };
+        self.write_bytes(offset, bytes)
+    }
+
     /// Copy bytes out of the mapped buffer starting at `offset` into `dst`.
     pub fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> L0Result<()> {
         let end = offset
@@ -380,7 +459,12 @@ impl Drop for XeBuffer {
         let unmap_op = DrmXeVmBindOp::unmap(self.gpu_va, self.bo_size);
         let _ = self.device.vm_bind_sync(unmap_op, DEFAULT_WAIT_TIMEOUT_NS);
         close_gem_handle(self.device.fd(), self.handle);
-        self.device.free_va(self.gpu_va, self.bo_size);
+        free_va(
+            &self.device,
+            self.va_window.as_ref(),
+            self.gpu_va,
+            self.bo_size,
+        );
         if self.placement == XeBufferPlacement::Vram {
             self.device.release_vram(self.bo_size);
         }
@@ -393,6 +477,7 @@ impl Drop for XeBuffer {
 )]
 fn create_and_bind_bo(
     device: Arc<XeDeviceInner>,
+    va_window: Option<Arc<XeVaWindow>>,
     placement: XeBufferPlacement,
     requested_size: usize,
     bo_size: u64,
@@ -418,7 +503,11 @@ fn create_and_bind_bo(
     unsafe { ioctl_retry(device.fd(), DRM_IOCTL_XE_GEM_CREATE, &mut create) }?;
     let handle = create.handle;
 
-    let gpu_va = match device.alloc_va(bo_size, va_align) {
+    let va = match va_window.as_ref() {
+        Some(window) => window.alloc(bo_size, va_align),
+        None => device.alloc_va(bo_size, va_align),
+    };
+    let gpu_va = match va {
         Ok(va) => va,
         Err(err) => {
             close_gem_handle(device.fd(), handle);
@@ -430,7 +519,7 @@ fn create_and_bind_bo(
         match map_gem_handle(device.fd(), handle, bo_size as usize) {
             Ok(ptr) => Some(ptr),
             Err(err) => {
-                device.free_va(gpu_va, bo_size);
+                free_va(&device, va_window.as_ref(), gpu_va, bo_size);
                 close_gem_handle(device.fd(), handle);
                 return Err(err);
             }
@@ -445,13 +534,14 @@ fn create_and_bind_bo(
             // SAFETY: `ptr` was just mapped and has no references.
             let _ = unsafe { munmap_bo(ptr, bo_size as usize) };
         }
-        device.free_va(gpu_va, bo_size);
+        free_va(&device, va_window.as_ref(), gpu_va, bo_size);
         close_gem_handle(device.fd(), handle);
         return Err(err);
     }
 
     Ok(XeBuffer {
         device,
+        va_window,
         placement,
         pat_index,
         handle,
@@ -460,6 +550,13 @@ fn create_and_bind_bo(
         bo_size,
         cpu_map,
     })
+}
+
+fn free_va(device: &XeDeviceInner, window: Option<&Arc<XeVaWindow>>, addr: u64, size: u64) {
+    match window {
+        Some(window) => window.free(addr, size),
+        None => device.free_va(addr, size),
+    }
 }
 
 fn map_gem_handle(fd: std::os::fd::RawFd, handle: u32, length: usize) -> L0Result<NonNull<u8>> {

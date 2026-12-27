@@ -81,7 +81,10 @@ pub use cmdlist::{
     measure_d2d_copy_bandwidth_gb_s, D2dBandwidthReport, ImmediateList, KernelTimestampRecord,
     L0Counters, L0Runtime, QueueKind, StepGpuTimestamps,
 };
-pub use context::{DeviceInfo, DriverExtension, DriverGraphCaps, L0Context, QueueOrdinals};
+pub use context::{
+    xe_direct_supports_arch, ActiveGpuBackend, DeviceInfo, DriverExtension, DriverGraphCaps,
+    GpuBackendSelection, L0Context, QueueOrdinals, GPU_BACKEND_ENV_VAR,
+};
 pub use dflash2_ops::{
     Dflash2FusedConvProjPrepArgs, Dflash2Kernels, Dflash2SelectorGatesArgs,
     Dflash2TopkCandidatesArgs,

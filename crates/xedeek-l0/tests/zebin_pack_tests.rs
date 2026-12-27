@@ -14,15 +14,16 @@ use xedeek_l0::spirv_cache::derived_cache_path_in_dir;
 use xedeek_l0::zebin_pack::{resolve_pack_path, resolve_pack_path_for_arch};
 use xedeek_l0::{
     embed_packs, has_embedded_trailer, inspect_trailer, parse_ze_info_from_zebin,
-    read_embedded_kernel_pack, read_embedded_pack, verify_trailer, DeviceArena, HotKernel,
-    KernelCatalog, KernelLoadOrigin, KernelPack, KernelUnit, L0Context, L0Error, L0Runtime,
-    PackCompression, PackPayloadKind, PinnedHostPool, SpirvBlob, SpirvBundle, SpirvPack,
-    SpirvPackEntry, ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZePayloadArg, ZebinBlob, ZebinBundle,
-    ZebinPack, ZebinPackEntry, BMG_G21_DEVICE_ARCH, BMG_G21_PACK_FILENAME, DEFAULT_DEVICE_ARCH,
-    DEFAULT_PACK_FILENAME, EXPECTED_KERNEL_ABI_SHA256, EXPECTED_KERNEL_ABI_SHA256_HEX,
-    FAT_BINARY_FOOTER_LEN, FAT_BINARY_VERSION, MAX_UNCOMPRESSED_PAYLOAD_LEN,
-    SPIRV_CAPABILITY_VECTOR_COMPUTE_INTEL, SPIRV_DEVICE_ARCH, SPIRV_MAGIC, SPIRV_OP_CAPABILITY,
-    SPIRV_PACK_FILENAME, ZEBIN_PACK_HEADER_LEN, ZEBIN_PACK_MAGIC, ZEBIN_PACK_VERSION,
+    read_embedded_kernel_pack, read_embedded_pack, verify_trailer, DeviceArena,
+    GpuBackendSelection, HotKernel, KernelCatalog, KernelLoadOrigin, KernelPack, KernelUnit,
+    L0Context, L0Error, L0Runtime, PackCompression, PackPayloadKind, PinnedHostPool, SpirvBlob,
+    SpirvBundle, SpirvPack, SpirvPackEntry, ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZePayloadArg,
+    ZebinBlob, ZebinBundle, ZebinPack, ZebinPackEntry, BMG_G21_DEVICE_ARCH, BMG_G21_PACK_FILENAME,
+    DEFAULT_DEVICE_ARCH, DEFAULT_PACK_FILENAME, EXPECTED_KERNEL_ABI_SHA256,
+    EXPECTED_KERNEL_ABI_SHA256_HEX, FAT_BINARY_FOOTER_LEN, FAT_BINARY_VERSION,
+    MAX_UNCOMPRESSED_PAYLOAD_LEN, SPIRV_CAPABILITY_VECTOR_COMPUTE_INTEL, SPIRV_DEVICE_ARCH,
+    SPIRV_MAGIC, SPIRV_OP_CAPABILITY, SPIRV_PACK_FILENAME, ZEBIN_PACK_HEADER_LEN, ZEBIN_PACK_MAGIC,
+    ZEBIN_PACK_VERSION,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -904,7 +905,8 @@ fn live_a770_spirv_fallback_jit_and_derived_cache_roundtrip() {
         );
     };
 
-    let ctx = L0Context::new().expect("L0Context::new");
+    let ctx = L0Context::new_with_backend(GpuBackendSelection::LevelZero)
+        .expect("L0Context::new_with_backend(LevelZero)");
     let info = ctx.device_info();
     assert_ne!(info.driver_version, 0, "driver_version should be populated");
     let mut rt = L0Runtime::new(ctx.clone());

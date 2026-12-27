@@ -15,18 +15,21 @@ use super::uapi::{
     ioctl_retry, DrmXeDeviceQuery, DrmXeEngine, DrmXeEngineClassInstance, DrmXeExec,
     DrmXeExecQueueCreate, DrmXeExecQueueDestroy, DrmXeExecQueueGetProperty, DrmXeGt,
     DrmXeMemRegion, DrmXeQueryConfigHeader, DrmXeQueryEnginesHeader, DrmXeQueryGtListHeader,
-    DrmXeQueryMemRegionsHeader, DrmXeSync, DrmXeVmBind, DrmXeVmBindOp, DrmXeVmCreate,
-    DrmXeVmDestroy, DrmXeWaitUserFence, DG2_PAT_INDEX_UC, DG2_PAT_INDEX_WB, DG2_PAT_INDEX_WC,
-    DG2_PAT_INDEX_WT, DRM_IOCTL_XE_DEVICE_QUERY, DRM_IOCTL_XE_EXEC, DRM_IOCTL_XE_EXEC_QUEUE_CREATE,
-    DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, DRM_IOCTL_XE_EXEC_QUEUE_GET_PROPERTY, DRM_IOCTL_XE_VM_BIND,
-    DRM_IOCTL_XE_VM_CREATE, DRM_IOCTL_XE_VM_DESTROY, DRM_IOCTL_XE_WAIT_USER_FENCE,
-    DRM_XE_DEVICE_QUERY_CONFIG, DRM_XE_DEVICE_QUERY_ENGINES, DRM_XE_DEVICE_QUERY_GT_LIST,
+    DrmXeQueryMemRegionsHeader, DrmXeQueryTopologyMaskHeader, DrmXeSync, DrmXeVmBind,
+    DrmXeVmBindOp, DrmXeVmCreate, DrmXeVmDestroy, DrmXeWaitUserFence, DG2_PAT_INDEX_UC,
+    DG2_PAT_INDEX_WB, DG2_PAT_INDEX_WC, DG2_PAT_INDEX_WT, DRM_IOCTL_XE_DEVICE_QUERY,
+    DRM_IOCTL_XE_EXEC, DRM_IOCTL_XE_EXEC_QUEUE_CREATE, DRM_IOCTL_XE_EXEC_QUEUE_DESTROY,
+    DRM_IOCTL_XE_EXEC_QUEUE_GET_PROPERTY, DRM_IOCTL_XE_VM_BIND, DRM_IOCTL_XE_VM_CREATE,
+    DRM_IOCTL_XE_VM_DESTROY, DRM_IOCTL_XE_WAIT_USER_FENCE, DRM_XE_DEVICE_QUERY_CONFIG,
+    DRM_XE_DEVICE_QUERY_ENGINES, DRM_XE_DEVICE_QUERY_GT_LIST, DRM_XE_DEVICE_QUERY_GT_TOPOLOGY,
     DRM_XE_DEVICE_QUERY_HWCONFIG, DRM_XE_DEVICE_QUERY_MEM_REGIONS, DRM_XE_ENGINE_CLASS_COMPUTE,
     DRM_XE_ENGINE_CLASS_COPY, DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN, DRM_XE_MEM_REGION_CLASS_SYSMEM,
     DRM_XE_MEM_REGION_CLASS_VRAM, DRM_XE_QUERY_CONFIG_FLAGS, DRM_XE_QUERY_CONFIG_FLAG_HAS_VRAM,
     DRM_XE_QUERY_CONFIG_MAX_EXEC_QUEUE_PRIORITY, DRM_XE_QUERY_CONFIG_MIN_ALIGNMENT,
     DRM_XE_QUERY_CONFIG_REV_AND_DEVICE_ID, DRM_XE_QUERY_CONFIG_VA_BITS, DRM_XE_QUERY_GT_TYPE_MAIN,
-    DRM_XE_UFENCE_WAIT_OP_GTE, DRM_XE_VM_CREATE_FLAG_LR_MODE, LINUX_ETIME,
+    DRM_XE_TOPO_DSS_COMPUTE, DRM_XE_TOPO_DSS_GEOMETRY, DRM_XE_TOPO_EU_PER_DSS,
+    DRM_XE_TOPO_SIMD16_EU_PER_DSS, DRM_XE_UFENCE_WAIT_OP_GTE, DRM_XE_VM_CREATE_FLAG_LR_MODE,
+    LINUX_ETIME,
 };
 
 /// Default Linux DRM render node path.
@@ -81,7 +84,11 @@ pub struct GpuVaAllocator {
 impl GpuVaAllocator {
     /// Create a new allocator starting at `base` within the canonical range for `va_bits`.
     pub fn new(base: u64, va_bits: u32) -> L0Result<Self> {
-        let limit = canonical_va_limit(va_bits)?;
+        Self::with_limit(base, canonical_va_limit(va_bits)?)
+    }
+
+    /// Create an allocator over `[base, limit)` (e.g. a sub-window reserved from another allocator).
+    pub fn with_limit(base: u64, limit: u64) -> L0Result<Self> {
         if base < PAGE_ALIGN_4K || !base.is_multiple_of(VRAM_ALIGN_2MIB) || base >= limit {
             return Err(L0Error::InvalidArgument(format!(
                 "invalid VA allocator base 0x{base:x} for limit 0x{limit:x}"
@@ -223,6 +230,9 @@ pub struct XeDeviceInfo {
     pub engines: Vec<DrmXeEngineClassInstance>,
     /// Raw `DRM_XE_DEVICE_QUERY_HWCONFIG` key-value words (empty if unsupported).
     pub hwconfig: Vec<u32>,
+    /// Enabled EUs on the main GT (`DSS count x EUs per DSS` from `DRM_XE_DEVICE_QUERY_GT_TOPOLOGY`,
+    /// `0` if unsupported).
+    pub total_eus: u32,
     /// Platform PAT index table.
     pub pat: XePatTable,
 }
@@ -497,6 +507,60 @@ impl Drop for XeDeviceInner {
     }
 }
 
+/// Contiguous GPU VA range reserved from an [`XeDevice`] and sub-allocated independently,
+/// e.g. the shared instruction window that gives every module one `instruction_base_va`.
+pub struct XeVaWindow {
+    device: Arc<XeDeviceInner>,
+    base: u64,
+    size: u64,
+    alloc: Mutex<GpuVaAllocator>,
+}
+
+impl XeVaWindow {
+    /// Reserve `size` bytes (`2 MiB` aligned) of GPU VA without backing memory.
+    pub fn reserve(device: &XeDevice, size: u64) -> L0Result<Arc<Self>> {
+        let inner = device.inner();
+        let base = inner.alloc_va(size, VRAM_ALIGN_2MIB)?;
+        match GpuVaAllocator::with_limit(base, base + size) {
+            Ok(alloc) => Ok(Arc::new(Self {
+                device: Arc::clone(inner),
+                base,
+                size,
+                alloc: Mutex::new(alloc),
+            })),
+            Err(err) => {
+                inner.free_va(base, size);
+                Err(err)
+            }
+        }
+    }
+
+    /// First GPU VA of the window.
+    #[must_use]
+    pub const fn base(&self) -> u64 {
+        self.base
+    }
+
+    pub(crate) fn alloc(&self, size: u64, align: u64) -> L0Result<u64> {
+        self.alloc
+            .lock()
+            .map_err(|_| L0Error::InvalidArgument("VA window mutex poisoned".into()))?
+            .alloc(size, align)
+    }
+
+    pub(crate) fn free(&self, addr: u64, size: u64) {
+        if let Ok(mut guard) = self.alloc.lock() {
+            guard.free(addr, size);
+        }
+    }
+}
+
+impl Drop for XeVaWindow {
+    fn drop(&mut self) {
+        self.device.free_va(self.base, self.size);
+    }
+}
+
 /// Direct `xe.ko` GPU device handle owning an LR-mode VM, default CCS compute queue,
 /// default BCS copy queue, deterministic VA allocator, and strict VRAM budget cap.
 #[derive(Clone)]
@@ -518,17 +582,24 @@ impl XeDevice {
 
     /// Open a DRM render node with an explicit VRAM budget in bytes.
     pub fn open_with_vram_budget(path: impl AsRef<Path>, vram_budget_bytes: u64) -> L0Result<Self> {
+        Self::open_with(path.as_ref(), |_| vram_budget_bytes)
+    }
+
+    /// Open a DRM render node whose VRAM budget is the full device VRAM reported by `DEVICE_QUERY`.
+    pub fn open_with_device_vram_budget(path: impl AsRef<Path>) -> L0Result<Self> {
+        Self::open_with(path.as_ref(), XeDeviceInfo::total_vram_bytes)
+    }
+
+    fn open_with(path: &Path, budget: impl FnOnce(&XeDeviceInfo) -> u64) -> L0Result<Self> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let fd = file.as_raw_fd();
+        let info = query_device_info(fd)?;
+        let vram_budget_bytes = budget(&info);
         if vram_budget_bytes == 0 {
             return Err(L0Error::InvalidArgument(
                 "vram_budget_bytes must be non-zero".into(),
             ));
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path.as_ref())?;
-        let fd = file.as_raw_fd();
-        let info = query_device_info(fd)?;
 
         let vm_id = create_lr_vm(fd)?;
         let ccs_engines = info.compute_engines();
@@ -862,6 +933,12 @@ fn query_device_info(fd: RawFd) -> L0Result<XeDeviceInfo> {
         Ok(raw) => parse_hwconfig_words(&raw),
         Err(_) => Vec::new(),
     };
+    let main_gt_id = gts
+        .iter()
+        .find(|gt| gt.gt_type == DRM_XE_QUERY_GT_TYPE_MAIN)
+        .map_or(0, |gt| gt.gt_id);
+    let total_eus = query_raw_bytes(fd, DRM_XE_DEVICE_QUERY_GT_TOPOLOGY)
+        .map_or(0, |raw| parse_query_topology_eus(&raw, main_gt_id));
 
     Ok(XeDeviceInfo {
         device_id,
@@ -874,6 +951,7 @@ fn query_device_info(fd: RawFd) -> L0Result<XeDeviceInfo> {
         mem_regions,
         engines,
         hwconfig,
+        total_eus,
         pat: XePatTable::dg2(),
     })
 }
@@ -967,6 +1045,35 @@ pub(crate) fn parse_query_engines(raw: &[u8]) -> L0Result<Vec<DrmXeEngineClassIn
         out.push(eng.instance);
     }
     Ok(out)
+}
+
+/// Count enabled EUs on `gt_id` from raw `DRM_XE_DEVICE_QUERY_GT_TOPOLOGY` bytes
+/// (`popcount(DSS_GEOMETRY | DSS_COMPUTE) * popcount(EU_PER_DSS)`).
+pub(crate) fn parse_query_topology_eus(raw: &[u8], gt_id: u16) -> u32 {
+    let hdr_len = size_of::<DrmXeQueryTopologyMaskHeader>();
+    let (mut dss, mut eu_per_dss) = (Vec::<u8>::new(), 0u32);
+    let mut off = 0usize;
+    while let Ok(hdr) = read_unaligned_struct::<DrmXeQueryTopologyMaskHeader>(raw, off, "topology")
+    {
+        let start = off + hdr_len;
+        let Some(mask) = raw.get(start..start + hdr.num_bytes as usize) else {
+            break;
+        };
+        if hdr.gt_id == gt_id {
+            match hdr.topo_type {
+                DRM_XE_TOPO_DSS_GEOMETRY | DRM_XE_TOPO_DSS_COMPUTE => {
+                    dss.resize(dss.len().max(mask.len()), 0);
+                    dss.iter_mut().zip(mask).for_each(|(d, m)| *d |= m);
+                }
+                DRM_XE_TOPO_EU_PER_DSS | DRM_XE_TOPO_SIMD16_EU_PER_DSS => {
+                    eu_per_dss = mask.iter().map(|b| b.count_ones()).sum();
+                }
+                _ => {}
+            }
+        }
+        off = start + hdr.num_bytes as usize;
+    }
+    dss.iter().map(|b| b.count_ones()).sum::<u32>() * eu_per_dss
 }
 
 /// Parse raw `DRM_XE_DEVICE_QUERY_HWCONFIG` bytes into little-endian 32-bit words.
@@ -1099,6 +1206,7 @@ mod tests {
             mem_regions: regions,
             engines,
             hwconfig: parse_hwconfig_words(&[1, 0, 0, 0, 2, 0, 0, 0]),
+            total_eus: 0,
             pat: XePatTable::dg2(),
         };
         assert!(info.has_vram());
@@ -1108,6 +1216,28 @@ mod tests {
         assert_eq!(info.copy_engines().len(), 1);
         assert_eq!(info.total_vram_bytes(), 16 * 1024 * 1024 * 1024);
         assert_eq!(info.hwconfig, vec![1, 2]);
+    }
+
+    #[test]
+    fn topology_eu_count_unions_dss_masks_on_the_requested_gt() {
+        let mask = |gt_id: u16, topo_type: u16, bytes: &[u8]| {
+            let mut v = to_bytes(&DrmXeQueryTopologyMaskHeader {
+                gt_id,
+                topo_type,
+                num_bytes: bytes.len() as u32,
+            });
+            v.extend_from_slice(bytes);
+            v
+        };
+        let raw = [
+            mask(0, DRM_XE_TOPO_DSS_GEOMETRY, &[0xff, 0x0f]),
+            mask(0, DRM_XE_TOPO_DSS_COMPUTE, &[0x0f, 0xf0]),
+            mask(0, DRM_XE_TOPO_EU_PER_DSS, &[0xff, 0xff]),
+            mask(1, DRM_XE_TOPO_DSS_COMPUTE, &[0xff, 0xff]),
+        ]
+        .concat();
+        assert_eq!(parse_query_topology_eus(&raw, 0), 16 * 16);
+        assert_eq!(parse_query_topology_eus(&raw[..4], 0), 0);
     }
 
     #[test]

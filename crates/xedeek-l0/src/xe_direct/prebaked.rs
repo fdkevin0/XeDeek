@@ -9,6 +9,8 @@
 //! dropped (`560.8 us/step`, `+79 us/step` slower than CPU direct-write WC patching at
 //! `482.0 us/step`).
 
+use std::ops::Range;
+
 use crate::error::{L0Error, L0Result};
 
 use super::device::{align_up, XeDevice, DEFAULT_WAIT_TIMEOUT_NS};
@@ -18,7 +20,8 @@ use super::dispatch::{
 };
 use super::heap::{InstructionHeap, LoadedKernel};
 use super::mem::XeBuffer;
-use super::packets_gen::{ComputeWalker, MiStoreDataImm, PipeControl};
+use super::packets_gen::{ComputeWalker, MiBatchBufferEnd, MiStoreDataImm, PipeControl};
+use super::sync::encode_ccs_full_flush;
 
 /// 64-byte alignment for IOH payloads and command buffer entry points.
 const BATCH_ALIGN: usize = 64;
@@ -74,13 +77,59 @@ pub fn locate_byvalue_u32_field(
         })?;
     let ct_offset =
         (slice_meta.offset as usize) + (field_offset_in_arg - (slice_meta.source_offset as usize));
+    locate_cross_thread(kernel, ct_offset, 4, ioh_offset, walker_cmd_byte_offset)
+}
+
+/// Resolve every payload slice of explicit argument `arg_index` (pointer or by-value) to its
+/// patch location, paired with the byte range of the argument value it holds.
+pub fn locate_arg_slices(
+    kernel: &LoadedKernel,
+    arg_index: u32,
+    ioh_offset: usize,
+    walker_cmd_byte_offset: usize,
+) -> L0Result<Vec<(RelativePatchField, Range<usize>)>> {
+    let slices: Vec<_> = kernel
+        .ze_info
+        .explicit_args()
+        .into_iter()
+        .filter(|s| s.arg_index == Some(arg_index))
+        .map(|s| {
+            let rel = locate_cross_thread(
+                kernel,
+                s.offset as usize,
+                s.size as usize,
+                ioh_offset,
+                walker_cmd_byte_offset,
+            )?;
+            let src = s.source_offset as usize;
+            Ok((rel, src..src + s.size as usize))
+        })
+        .collect::<L0Result<_>>()?;
+    if slices.is_empty() {
+        return Err(L0Error::InvalidArgument(format!(
+            "kernel `{}` has no payload slice for arg {arg_index}",
+            kernel.name
+        )));
+    }
+    Ok(slices)
+}
+
+/// Map `len` cross-thread payload bytes at `ct_offset` into `COMPUTE_WALKER.inline_data`
+/// (command stream) or the IOH region.
+fn locate_cross_thread(
+    kernel: &LoadedKernel,
+    ct_offset: usize,
+    len: usize,
+    ioh_offset: usize,
+    walker_cmd_byte_offset: usize,
+) -> L0Result<RelativePatchField> {
     let inline_req = kernel.ze_info.execution_env.inline_data_payload_size as usize;
     let inline_take = inline_req.min(32).min(kernel.cross_thread_size as usize);
 
     if inline_take > 0 && ct_offset < inline_take {
-        if ct_offset + 4 > inline_take {
+        if ct_offset + len > inline_take {
             return Err(L0Error::InvalidArgument(format!(
-                "kernel `{}` arg {arg_index} field at ct_offset {ct_offset} straddles \
+                "kernel `{}` payload bytes at ct_offset {ct_offset} straddle \
                  inline_data boundary ({inline_take})",
                 kernel.name
             )));
@@ -143,20 +192,6 @@ pub fn encode_post_patch_barrier(out: &mut Vec<u32>) {
     .emit(out);
 }
 
-/// Encode a single end-of-batch `PIPE_CONTROL` flushing L3/LLC to memory before host readback.
-fn encode_end_of_batch_llc_flush(out: &mut Vec<u32>) {
-    PipeControl {
-        hdc_pipeline_flush_enable: true,
-        untyped_data_port_cache_flush_enable: true,
-        dc_flush_enable: true,
-        pipe_control_flush_enable: true,
-        command_streamer_stall_enable: true,
-        flush_llc: true,
-        ..Default::default()
-    }
-    .emit(out);
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RecordedCcsState {
     has_dpas: bool,
@@ -190,14 +225,21 @@ pub struct XePrebakedBuilder {
     last_state: Option<RecordedCcsState>,
     launch_count: usize,
     mode_switches: (usize, usize, usize),
+    last_launch: Option<(usize, usize)>,
 }
 
 impl XePrebakedBuilder {
     /// Start recording a pre-baked CCS batch targeting `heap` and `private_scratch_va`.
     #[must_use]
     pub fn new(heap: &InstructionHeap, private_scratch_va: u64) -> Self {
+        Self::with_instruction_base(heap.gpu_va(), private_scratch_va)
+    }
+
+    /// Start recording a pre-baked CCS batch whose kernels are relative to `instruction_base_va`.
+    #[must_use]
+    pub fn with_instruction_base(instruction_base_va: u64, private_scratch_va: u64) -> Self {
         Self {
-            instruction_base_va: heap.gpu_va(),
+            instruction_base_va,
             private_scratch_va,
             // Reserve first 64 B so valid `IndirectDataStartAddress` offsets are always non-zero.
             ioh_bytes: vec![0u8; BATCH_ALIGN],
@@ -206,7 +248,14 @@ impl XePrebakedBuilder {
             last_state: None,
             launch_count: 0,
             mode_switches: (0, 0, 0),
+            last_launch: None,
         }
+    }
+
+    /// `(ioh_offset, walker_cmd_byte_offset)` of the most recently recorded kernel launch.
+    #[must_use]
+    pub const fn last_launch_offsets(&self) -> Option<(usize, usize)> {
+        self.last_launch
     }
 
     /// Record raw pre-encoded hardware command DWords (e.g. VRAM semaphore waits/signals or barriers).
@@ -320,6 +369,7 @@ impl XePrebakedBuilder {
             kind: RecordedOpKind::Walker { dwords: walker_dw },
         });
         self.launch_count += 1;
+        self.last_launch = Some((ioh_offset, walker_cmd_byte_offset));
 
         let mut patches = Vec::with_capacity(patch_requests.len());
         for &(arg_idx, field_off) in patch_requests {
@@ -347,10 +397,39 @@ impl XePrebakedBuilder {
         rel_patches: &[RelativePatchField],
     ) -> L0Result<(XePrebakedBatch, Vec<XePatchSlot>)> {
         let fence_page = XeFencePage::new(device)?;
+        let fence_va = fence_page.batch_fence_gpu_va();
+        let mut fence_imm_byte_offset = 0;
+        let mut batch = self.materialize(device, |cmd_offset, cmd_dwords| {
+            encode_ccs_full_flush(cmd_dwords);
+            // `MI_STORE_DATA_IMM` immediate_data qword starts at DW 3 of the 5-DW packet.
+            fence_imm_byte_offset = cmd_offset + (cmd_dwords.len() + 3) * 4;
+            encode_fence_and_end(fence_va, 0, cmd_dwords);
+        })?;
+        batch.fence = Some((fence_page, fence_imm_byte_offset));
+        let slots = rel_patches
+            .iter()
+            .map(|rel| batch.patch_slot(rel))
+            .collect();
+        Ok((batch, slots))
+    }
+
+    /// Materialize a second-level batch (ending in `MI_BATCH_BUFFER_END`) that a first-level
+    /// stream batch calls via `MI_BATCH_BUFFER_START`.
+    pub fn finish_second_level(self, device: &XeDevice) -> L0Result<XePrebakedBatch> {
+        self.materialize(device, |_, cmd_dwords| {
+            MiBatchBufferEnd::default().emit(cmd_dwords);
+        })
+    }
+
+    fn materialize(
+        self,
+        device: &XeDevice,
+        tail: impl FnOnce(usize, &mut Vec<u32>),
+    ) -> L0Result<XePrebakedBatch> {
         let cmd_offset = align_up(self.ioh_bytes.len() as u64, BATCH_ALIGN as u64)
             .ok_or_else(|| L0Error::InvalidArgument("prebaked cmd offset overflow".into()))?
             as usize;
-        // Estimate final byte length: IOH + cmd_dwords + end-of-batch LLC flush (6 DW) + fence/end (6 DW).
+        // Final byte length: IOH + cmd_dwords + end-of-batch LLC flush (6 DW) + fence/end (6 DW).
         let tail_dwords = 12;
         let total_bytes = cmd_offset + (self.cmd_dwords_len + tail_dwords) * 4;
         let mut bo = XeBuffer::alloc_vram_mappable(device, total_bytes)?;
@@ -377,45 +456,20 @@ impl XePrebakedBuilder {
                 }
             }
         }
-
-        encode_end_of_batch_llc_flush(&mut cmd_dwords);
-        let sdi_start_dw = cmd_dwords.len();
-        encode_fence_and_end(fence_page.batch_fence_gpu_va(), 0, &mut cmd_dwords);
-        // `MI_STORE_DATA_IMM` immediate_data qword starts at DW 3 of the 5-DW packet.
-        let fence_imm_byte_offset = cmd_offset + (sdi_start_dw + 3) * 4;
-
-        let cmd_bytes: Vec<u8> = cmd_dwords.iter().flat_map(|w| w.to_le_bytes()).collect();
+        tail(cmd_offset, &mut cmd_dwords);
         bo.write_bytes(0, &self.ioh_bytes)?;
-        bo.write_bytes(cmd_offset, &cmd_bytes)?;
+        bo.write_dwords(cmd_offset, &cmd_dwords)?;
+        super::dispatch::cpu_wc_store_fence();
 
-        let slots = rel_patches
-            .iter()
-            .map(|rel| {
-                let byte_offset = if rel.in_cmd_stream {
-                    cmd_offset + rel.region_byte_offset
-                } else {
-                    rel.region_byte_offset
-                };
-                XePatchSlot {
-                    byte_offset,
-                    gpu_va: bo_va + byte_offset as u64,
-                }
-            })
-            .collect();
-
-        Ok((
-            XePrebakedBatch {
-                device: device.clone(),
-                bo,
-                fence_page,
-                cmd_offset,
-                fence_imm_byte_offset,
-                launch_count: self.launch_count,
-                mode_switches: self.mode_switches,
-                timeout_ns: DEFAULT_WAIT_TIMEOUT_NS,
-            },
-            slots,
-        ))
+        Ok(XePrebakedBatch {
+            device: device.clone(),
+            bo,
+            fence: None,
+            cmd_offset,
+            launch_count: self.launch_count,
+            mode_switches: self.mode_switches,
+            timeout_ns: DEFAULT_WAIT_TIMEOUT_NS,
+        })
     }
 }
 
@@ -423,9 +477,10 @@ impl XePrebakedBuilder {
 pub struct XePrebakedBatch {
     device: XeDevice,
     bo: XeBuffer,
-    fence_page: XeFencePage,
+    /// Standalone fence page + byte offset of the in-batch fence immediate (`None` for
+    /// second-level batches, which complete inside their caller's batch).
+    fence: Option<(XeFencePage, usize)>,
     cmd_offset: usize,
-    fence_imm_byte_offset: usize,
     launch_count: usize,
     mode_switches: (usize, usize, usize),
     timeout_ns: i64,
@@ -448,6 +503,25 @@ impl XePrebakedBatch {
     #[must_use]
     pub const fn mode_switches(&self) -> (usize, usize, usize) {
         self.mode_switches
+    }
+
+    /// Resolve a builder-relative patch location to an absolute slot inside this batch.
+    #[must_use]
+    pub fn patch_slot(&self, rel: &RelativePatchField) -> XePatchSlot {
+        let byte_offset = if rel.in_cmd_stream {
+            self.cmd_offset + rel.region_byte_offset
+        } else {
+            rel.region_byte_offset
+        };
+        XePatchSlot {
+            byte_offset,
+            gpu_va: self.bo.gpu_va() + byte_offset as u64,
+        }
+    }
+
+    /// Overwrite `bytes` at `slot` in the WC-mapped BO (caller ensures no replay is in flight).
+    pub fn patch_bytes(&mut self, slot: XePatchSlot, bytes: &[u8]) -> L0Result<()> {
+        self.bo.write_bytes(slot.byte_offset, bytes)
     }
 
     /// Patch a 4-byte (`u32`) scalar directly into the WC-mapped VRAM BO in-place.
@@ -476,18 +550,18 @@ impl XePrebakedBatch {
 
     /// Submit this standalone pre-baked CCS batch asynchronously, returning its fence sequence number.
     pub fn submit_async(&mut self) -> L0Result<u64> {
-        let seq = self.fence_page.next_seq();
-        self.bo
-            .write_bytes(self.fence_imm_byte_offset, &seq.to_le_bytes())?;
-        let q = self.device.ccs_queue_id();
-        self.fence_page
-            .submit_async(&self.device, q, self.cmd_gpu_va(), seq)?;
+        let cmd_va = self.cmd_gpu_va();
+        let (fence_page, imm_offset) = self.fence.as_mut().ok_or_else(standalone_only)?;
+        let seq = fence_page.next_seq();
+        self.bo.write_bytes(*imm_offset, &seq.to_le_bytes())?;
+        fence_page.submit_async(&self.device, self.device.ccs_queue_id(), cmd_va, seq)?;
         Ok(seq)
     }
 
     /// Block until `seq` returned by [`Self::submit_async`] completes on the CCS queue.
     pub fn wait(&self, seq: u64) -> L0Result<()> {
-        self.fence_page.wait(
+        let (fence_page, _) = self.fence.as_ref().ok_or_else(standalone_only)?;
+        fence_page.wait(
             &self.device,
             self.device.ccs_queue_id(),
             seq,
@@ -500,6 +574,12 @@ impl XePrebakedBatch {
         let seq = self.submit_async()?;
         self.wait(seq)
     }
+}
+
+fn standalone_only() -> L0Error {
+    L0Error::InvalidArgument(
+        "second-level prebaked batches run only via MI_BATCH_BUFFER_START".into(),
+    )
 }
 
 #[cfg(test)]
@@ -566,5 +646,67 @@ kernels:
         // 4 QWords * 5 DW (`MI_STORE_DATA_IMM`) + 6 DW (`PIPE_CONTROL`) = 26 DW.
         assert_eq!(dw.len(), 26);
         assert!(encode_zero_fill_ccs(0x1004, 32, &mut dw).is_err());
+    }
+
+    #[test]
+    fn locates_multi_slice_byvalue_and_pointer_arg_slices() {
+        let yaml = r"---
+version: '1.74'
+kernels:
+  - name: test_multi_slice
+    execution_env:
+      grf_count: 128
+      simd_size: 1
+      inline_data_payload_size: 32
+    payload_arguments:
+      - arg_type: arg_bypointer
+        offset: 8
+        size: 8
+        arg_index: 0
+        addrspace: global
+      - arg_type: arg_byvalue
+        offset: 16
+        size: 16
+        arg_index: 1
+        source_offset: 0
+      - arg_type: arg_byvalue
+        offset: 32
+        size: 24
+        arg_index: 1
+        source_offset: 16
+";
+        let ze_info: ZeKernelInfo = parse_ze_info(yaml).expect("yaml").kernels.remove(0);
+        let explicit_schemas = ze_info.arg_schemas().expect("schemas");
+        let implicit_args = ze_info.implicit_args().expect("implicit");
+        let k = LoadedKernel {
+            name: ze_info.name.clone(),
+            text_offset: 256,
+            text_size: 512,
+            ze_info,
+            explicit_schemas,
+            implicit_args,
+            cross_thread_size: 64,
+        };
+        let ptr_slices = locate_arg_slices(&k, 0, 512, 1024).expect("ptr slices");
+        assert_eq!(ptr_slices.len(), 1);
+        assert!(ptr_slices[0].0.in_cmd_stream);
+        assert_eq!(
+            ptr_slices[0].0.region_byte_offset,
+            1024 + WALKER_INLINE_DATA_BYTE_OFFSET + 8
+        );
+        assert_eq!(ptr_slices[0].1, 0..8);
+
+        let pod_slices = locate_arg_slices(&k, 1, 512, 1024).expect("pod slices");
+        assert_eq!(pod_slices.len(), 2);
+        assert!(pod_slices[0].0.in_cmd_stream);
+        assert_eq!(
+            pod_slices[0].0.region_byte_offset,
+            1024 + WALKER_INLINE_DATA_BYTE_OFFSET + 16
+        );
+        assert_eq!(pod_slices[0].1, 0..16);
+        assert!(!pod_slices[1].0.in_cmd_stream);
+        assert_eq!(pod_slices[1].0.region_byte_offset, 512);
+        assert_eq!(pod_slices[1].1, 16..40);
+        assert!(locate_arg_slices(&k, 9, 512, 1024).is_err());
     }
 }
