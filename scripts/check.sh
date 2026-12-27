@@ -13,7 +13,7 @@ Usage: ./scripts/check.sh [--strict] [subcommand...]
 Options:
   --strict   Fail if any optional tool is missing (CI mode).
 Subcommands (default: all):
-  hygiene shell toml docs typos workflows rust-fmt rust-lint rust-arch
+  hygiene shell toml docs typos workflows xe-genxml rust-fmt rust-lint rust-arch
   rust-cpd test-cpd test-hygiene rust-dsm rust-doc rust-test python-fmt
   python-lint python-test kernels schema deps all
 EOF
@@ -89,6 +89,7 @@ run_workflows() {
   run_or_uvx zizmor "" "zizmor not installed" --no-online-audits .github/workflows/
 }
 
+run_xe_genxml() { step "xe-genxml"; python3 scripts/gen_xe_packets.py --check; }
 run_rust_fmt() { step "rust-fmt"; cargo fmt --all -- --check; }
 run_rust_lint() { step "rust-lint"; cargo clippy --workspace --all-targets --locked -- -D warnings; }
 run_rust_arch() { step "rust-arch"; run_tool deslop-please "deslop-please not installed" --allow .deslop-allow; }
@@ -183,7 +184,7 @@ run_deps() {
 }
 
 ALL_CHECKS=(
-  hygiene shell toml docs typos workflows
+  hygiene shell toml docs typos workflows xe-genxml
   rust-fmt rust-lint rust-arch rust-cpd test-cpd test-hygiene rust-dsm rust-doc rust-test
   python-fmt python-lint python-test kernels schema deps
 )

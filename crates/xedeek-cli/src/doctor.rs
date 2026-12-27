@@ -1369,8 +1369,10 @@ mod tests {
                                     grf_count: 128,
                                     simd_size: 1,
                                     slm_size: 0,
+                                    ..ZeExecutionEnv::default()
                                 },
                                 payload_arguments: Vec::new(),
+                                ..ZeKernelInfo::default()
                             }],
                         },
                     }],

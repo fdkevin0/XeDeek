@@ -174,5 +174,6 @@ pub(crate) fn payload_arg(
         is_ptr: false,
         addrspace: addrspace.map(str::to_owned),
         access_type: None,
+        ..ZePayloadArg::default()
     }
 }

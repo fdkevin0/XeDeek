@@ -54,6 +54,7 @@ fn offline_zebin_pack_enforces_esimd_dedup_and_strict_schema() {
             ..Default::default()
         },
         payload_arguments: vec![payload_arg("arg_byvalue", Some(0), 4, None)],
+        ..Default::default()
     };
     let esimd = ZeKernelInfo {
         name: "launch_rmsnormERN_test".into(),
@@ -70,6 +71,7 @@ fn offline_zebin_pack_enforces_esimd_dedup_and_strict_schema() {
             payload_arg("arg_byvalue", Some(4), 4, None),
             payload_arg("arg_bypointer", Some(5), 8, Some("global")),
         ],
+        ..Default::default()
     };
     let pack = ZebinPack::new(
         DEFAULT_DEVICE_ARCH,

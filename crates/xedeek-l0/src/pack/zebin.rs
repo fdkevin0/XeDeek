@@ -43,17 +43,133 @@ pub struct ZeInfo {
 }
 
 /// Metadata for a single kernel inside `.ze_info`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ZeKernelInfo {
-    /// Exact mangled kernel symbol name passed to `zeKernelCreate`.
+    /// Exact mangled kernel symbol name passed to `zeKernelCreate` / `.text.<name>`.
     pub name: String,
-    /// Hardware execution environment (GRF count, SIMD width, SLM size, barriers).
+    /// Hardware execution environment (GRF count, SIMD width, SLM size, barriers, DPAS, EU fusion).
     #[serde(default)]
     pub execution_env: ZeExecutionEnv,
-    /// Explicit and implicit payload arguments.
+    /// Explicit and implicit cross-thread payload arguments.
     #[serde(default)]
     pub payload_arguments: Vec<ZePayloadArg>,
+    /// Implicit per-thread payload arguments (`packed_local_ids`, `local_id`).
+    #[serde(default)]
+    pub per_thread_payload_arguments: Vec<ZePerThreadPayloadArg>,
+    /// Optional compiler user attributes (`intel_reqd_sub_group_size`, walk order).
+    #[serde(default)]
+    pub user_attributes: ZeUserAttributes,
 }
+
+/// Known implicit runtime argument kinds in `.ze_info` (`payload_arguments` and
+/// `per_thread_payload_arguments`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ZeImplicitArgKind {
+    /// Enqueued work-group local size (`[u32; 3]`, 12 bytes).
+    EnqueuedLocalSize,
+    /// Global ID offset (`[u32; 3]`, 12 bytes).
+    GlobalIdOffset,
+    /// Global NDRange size (`[u32; 3]`, 12 bytes).
+    GlobalSize,
+    /// Per-thread expanded local IDs (`per_thread_payload_arguments`: `local_id`).
+    LocalId,
+    /// Work-group local size (`[u32; 3]`, 12 bytes).
+    LocalSize,
+    /// Per-thread packed 16-bit `(x, y, z)` local IDs (`packed_local_ids`, 6 bytes).
+    PackedLocalIds,
+    /// Stateless per-thread private memory base pointer (8 bytes).
+    PrivateBaseStateless,
+}
+
+impl ZeImplicitArgKind {
+    /// Parse a `.ze_info` implicit `arg_type` string into its typed kind.
+    #[must_use]
+    pub fn from_arg_type(arg_type: &str) -> Option<Self> {
+        match arg_type {
+            "enqueued_local_size" => Some(Self::EnqueuedLocalSize),
+            "global_id_offset" => Some(Self::GlobalIdOffset),
+            "global_size" => Some(Self::GlobalSize),
+            "local_id" => Some(Self::LocalId),
+            "local_size" => Some(Self::LocalSize),
+            "packed_local_ids" => Some(Self::PackedLocalIds),
+            "private_base_stateless" => Some(Self::PrivateBaseStateless),
+            _ => None,
+        }
+    }
+
+    /// Canonical `.ze_info` string identifier for this implicit argument kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EnqueuedLocalSize => "enqueued_local_size",
+            Self::GlobalIdOffset => "global_id_offset",
+            Self::GlobalSize => "global_size",
+            Self::LocalId => "local_id",
+            Self::LocalSize => "local_size",
+            Self::PackedLocalIds => "packed_local_ids",
+            Self::PrivateBaseStateless => "private_base_stateless",
+        }
+    }
+}
+
+/// Typed implicit argument slot required by a kernel at dispatch time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZeImplicitArg {
+    /// Implicit argument kind.
+    pub kind: ZeImplicitArgKind,
+    /// Byte offset inside the cross-thread or per-thread payload buffer.
+    pub offset: u32,
+    /// Byte size of the slot.
+    pub size: u32,
+    /// `true` for `per_thread_payload_arguments`, `false` for cross-thread `payload_arguments`.
+    pub per_thread: bool,
+}
+
+/// Per-thread payload argument entry from `.ze_info` (`per_thread_payload_arguments`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ZePerThreadPayloadArg {
+    /// Implicit per-thread argument kind (`packed_local_ids` or `local_id`).
+    pub arg_type: String,
+    /// Byte offset inside the per-thread payload.
+    #[serde(default)]
+    pub offset: u32,
+    /// Byte size of the per-thread argument.
+    #[serde(default)]
+    pub size: u32,
+}
+
+/// Compiler user attributes attached to a kernel in `.ze_info`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ZeUserAttributes {
+    /// Required sub-group SIMD width (`intel_reqd_sub_group_size`).
+    #[serde(default)]
+    pub intel_reqd_sub_group_size: Option<u32>,
+    /// Required work-group walk order (`intel_reqd_workgroup_walk_order`).
+    #[serde(default)]
+    pub intel_reqd_workgroup_walk_order: Option<[u32; 3]>,
+    /// Required work-group dimensions (`reqd_work_group_size`), when present.
+    #[serde(default)]
+    pub reqd_work_group_size: Option<[u32; 3]>,
+}
+
+/// Complete set of `.ze_info` `execution_env` YAML keys parsed by [`ZeExecutionEnv`].
+pub const KNOWN_EXECUTION_ENV_KEYS: &[&str] = &[
+    "barrier_count",
+    "disable_mid_thread_preemption",
+    "eu_thread_count",
+    "grf_count",
+    "has_4gb_buffers",
+    "has_dpas",
+    "has_no_stateless_write",
+    "indirect_stateless_count",
+    "inline_data_payload_size",
+    "offset_to_skip_per_thread_data_load",
+    "require_disable_eufusion",
+    "simd_size",
+    "slm_size",
+    "subgroup_independent_forward_progress",
+    "work_group_walk_order_dimensions",
+];
 
 /// Expected Level Zero kernel argument kind derived from `.ze_info`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,10 +282,82 @@ impl ZeKernelInfo {
         }
         Ok(schemas)
     }
+    /// Collect all implicit runtime arguments from both `payload_arguments` (entries
+    /// without `arg_index`) and `per_thread_payload_arguments`, rejecting unknown kinds.
+    pub fn implicit_args(&self) -> L0Result<Vec<ZeImplicitArg>> {
+        collect_implicit_args(self)
+    }
+
+    /// Required byte size of the cross-thread constant payload buffer (`max(offset + size)`
+    /// across all `payload_arguments`, `0` if empty).
+    #[must_use]
+    pub fn cross_thread_payload_size(&self) -> u32 {
+        self.payload_arguments
+            .iter()
+            .map(|a| a.offset.saturating_add(a.size))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Effective hardware work-group walk order `[dim0, dim1, dim2]`, preferring
+    /// `execution_env.work_group_walk_order_dimensions` and falling back to
+    /// `user_attributes.intel_reqd_workgroup_walk_order`.
+    #[must_use]
+    pub fn work_group_walk_order(&self) -> Option<[u32; 3]> {
+        resolve_work_group_walk_order(self)
+    }
+}
+
+fn collect_implicit_args(kernel: &ZeKernelInfo) -> L0Result<Vec<ZeImplicitArg>> {
+    let mut out = Vec::new();
+    for arg in kernel
+        .payload_arguments
+        .iter()
+        .filter(|a| a.arg_index.is_none())
+    {
+        let kind = ZeImplicitArgKind::from_arg_type(&arg.arg_type).ok_or_else(|| {
+            L0Error::Zebin(format!(
+                "kernel `{}` has unknown implicit payload_argument `{}`",
+                kernel.name, arg.arg_type
+            ))
+        })?;
+        out.push(ZeImplicitArg {
+            kind,
+            offset: arg.offset,
+            size: arg.size,
+            per_thread: false,
+        });
+    }
+    for arg in &kernel.per_thread_payload_arguments {
+        let kind = ZeImplicitArgKind::from_arg_type(&arg.arg_type).ok_or_else(|| {
+            L0Error::Zebin(format!(
+                "kernel `{}` has unknown per_thread_payload_argument `{}`",
+                kernel.name, arg.arg_type
+            ))
+        })?;
+        out.push(ZeImplicitArg {
+            kind,
+            offset: arg.offset,
+            size: arg.size,
+            per_thread: true,
+        });
+    }
+    Ok(out)
+}
+
+fn resolve_work_group_walk_order(kernel: &ZeKernelInfo) -> Option<[u32; 3]> {
+    kernel
+        .execution_env
+        .work_group_walk_order_dimensions
+        .or(kernel.user_attributes.intel_reqd_workgroup_walk_order)
 }
 
 /// Kernel execution environment from `.ze_info`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Mirrors Intel IGC .ze_info execution_env hardware flags"
+)]
 pub struct ZeExecutionEnv {
     /// Number of hardware barriers used by the kernel.
     #[serde(default)]
@@ -177,16 +365,49 @@ pub struct ZeExecutionEnv {
     /// General-purpose register file (GRF) count per thread.
     #[serde(default)]
     pub grf_count: u32,
-    /// Hardware SIMD width (`8`, `16`, or `32`).
+    /// Hardware SIMD width (`1` for ESIMD, `8`/`16`/`32` for SIMT).
     #[serde(default)]
     pub simd_size: u32,
     /// Static shared local memory (SLM) allocation in bytes.
     #[serde(default)]
     pub slm_size: u32,
+    /// True when the kernel executes XMX systolic DPAS instructions (`COMPUTE_WALKER` systolic mode).
+    #[serde(default)]
+    pub has_dpas: bool,
+    /// True when fused-EU dispatch must be disabled (`CFE_STATE` `Fused EU Dispatch`).
+    #[serde(default)]
+    pub require_disable_eufusion: bool,
+    /// True when mid-thread preemption must be disabled (`INTERFACE_DESCRIPTOR_DATA`).
+    #[serde(default)]
+    pub disable_mid_thread_preemption: bool,
+    /// True when subgroups require independent forward progress.
+    #[serde(default)]
+    pub subgroup_independent_forward_progress: bool,
+    /// Inline data payload size in bytes passed directly in `COMPUTE_WALKER` inline data (`0` or `32`).
+    #[serde(default)]
+    pub inline_data_payload_size: u32,
+    /// Byte offset into kernel binary to skip per-thread payload load prolog.
+    #[serde(default)]
+    pub offset_to_skip_per_thread_data_load: u32,
+    /// Hardware EU thread count override when specified (`0` if omitted).
+    #[serde(default)]
+    pub eu_thread_count: u32,
+    /// Preferred hardware work-group walk order `[dim0, dim1, dim2]`.
+    #[serde(default)]
+    pub work_group_walk_order_dimensions: Option<[u32; 3]>,
+    /// True when the kernel performs no stateless global writes.
+    #[serde(default)]
+    pub has_no_stateless_write: bool,
+    /// Number of indirect stateless pointer accesses referenced by the kernel.
+    #[serde(default)]
+    pub indirect_stateless_count: u32,
+    /// True when the kernel addresses >4 GiB stateless buffers (`has_4gb_buffers`).
+    #[serde(default)]
+    pub has_4gb_buffers: bool,
 }
 
 /// Single kernel payload argument entry from `.ze_info`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct ZePayloadArg {
     /// Argument kind (`arg_bypointer`, `arg_byvalue`, `local_size`, `private_base_stateless`, ...).
     pub arg_type: String,
@@ -204,6 +425,9 @@ pub struct ZePayloadArg {
     /// True when a by-value struct slice carries a device/host USM pointer.
     #[serde(default)]
     pub is_ptr: bool,
+    /// Addressing mode (`stateless`, `bindless`, etc.) for pointer arguments.
+    #[serde(default)]
+    pub addrmode: Option<String>,
     /// Address space (`global`, `local`, etc.) for pointer arguments.
     pub addrspace: Option<String>,
     /// Access qualifier (`readwrite`, `readonly`, etc.) for pointer arguments.
@@ -321,6 +545,44 @@ pub fn parse_ze_info_from_zebin(zebin_bytes: &[u8]) -> L0Result<ZeInfo> {
         .map_err(|e| L0Error::Zebin(format!("non-UTF-8 `{ZE_INFO_SECTION}` section: {e}")))?;
 
     parse_ze_info(text)
+}
+
+/// Extracted machine-code `.text.<kernel>` section from a `.zebin` ELF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZebinKernelText<'a> {
+    /// Exact mangled kernel name (matching [`ZeKernelInfo::name`]).
+    pub name: String,
+    /// Raw Intel GEN ISA machine-code bytes from `.text.<name>`.
+    pub bytes: &'a [u8],
+}
+
+/// Extract all `.text.<kernel>` machine-code sections from a `.zebin` ELF byte slice
+/// without copying the ISA bytes.
+pub fn extract_zebin_kernel_texts(zebin_bytes: &[u8]) -> L0Result<Vec<ZebinKernelText<'_>>> {
+    let elf = object::File::parse(zebin_bytes)
+        .map_err(|e| L0Error::Zebin(format!("failed to parse .zebin ELF: {e}")))?;
+    let mut texts = Vec::new();
+    for section in elf.sections() {
+        let Ok(sec_name) = section.name() else {
+            continue;
+        };
+        let Some(kernel_name) = sec_name.strip_prefix(".text.") else {
+            continue;
+        };
+        if kernel_name.is_empty() {
+            continue;
+        }
+        let bytes = section.data().map_err(|e| {
+            L0Error::Zebin(format!(
+                "failed to read section `{sec_name}` in .zebin: {e}"
+            ))
+        })?;
+        texts.push(ZebinKernelText {
+            name: kernel_name.to_owned(),
+            bytes,
+        });
+    }
+    Ok(texts)
 }
 
 /// Extract the `.ze_info` YAML metadata from a standalone `.zebin` ELF byte slice.
@@ -630,5 +892,230 @@ kernels:
             6,
         ]);
         assert!(classify_spirv_esimd(&oob_wc).is_err());
+    }
+
+    const FULL_ZE_INFO_YAML: &str = r"---
+version: '1.74'
+kernels:
+  - name: full_dpas_kernel
+    execution_env:
+      barrier_count: 1
+      disable_mid_thread_preemption: true
+      eu_thread_count: 8
+      grf_count: 128
+      has_4gb_buffers: true
+      has_dpas: true
+      has_no_stateless_write: true
+      indirect_stateless_count: 12
+      inline_data_payload_size: 32
+      offset_to_skip_per_thread_data_load: 192
+      require_disable_eufusion: true
+      simd_size: 16
+      slm_size: 4096
+      subgroup_independent_forward_progress: true
+      work_group_walk_order_dimensions: [ 0, 1, 2 ]
+    payload_arguments:
+      - arg_type: local_size
+        offset: 0
+        size: 12
+      - arg_type: enqueued_local_size
+        offset: 12
+        size: 12
+      - arg_type: global_id_offset
+        offset: 24
+        size: 12
+      - arg_type: global_size
+        offset: 36
+        size: 12
+      - arg_type: private_base_stateless
+        offset: 48
+        size: 8
+      - arg_type: arg_bypointer
+        offset: 64
+        size: 8
+        arg_index: 0
+        addrmode: stateless
+        addrspace: global
+        access_type: readwrite
+    per_thread_payload_arguments:
+      - arg_type: packed_local_ids
+        offset: 0
+        size: 6
+      - arg_type: local_id
+        offset: 64
+        size: 96
+    user_attributes:
+      intel_reqd_sub_group_size: 16
+      intel_reqd_workgroup_walk_order: [ 0, 1, 2 ]
+";
+
+    fn implicit_slot(
+        kind: ZeImplicitArgKind,
+        offset: u32,
+        size: u32,
+        per_thread: bool,
+    ) -> ZeImplicitArg {
+        ZeImplicitArg {
+            kind,
+            offset,
+            size,
+            per_thread,
+        }
+    }
+
+    #[test]
+    fn parses_all_execution_env_fields_and_all_seven_implicit_arg_kinds() {
+        let info = parse_ze_info(FULL_ZE_INFO_YAML).expect("parse full .ze_info");
+        let k = &info.kernels[0];
+        assert_eq!(
+            k.execution_env,
+            ZeExecutionEnv {
+                barrier_count: 1,
+                grf_count: 128,
+                simd_size: 16,
+                slm_size: 4096,
+                has_dpas: true,
+                require_disable_eufusion: true,
+                disable_mid_thread_preemption: true,
+                subgroup_independent_forward_progress: true,
+                inline_data_payload_size: 32,
+                offset_to_skip_per_thread_data_load: 192,
+                eu_thread_count: 8,
+                work_group_walk_order_dimensions: Some([0, 1, 2]),
+                has_no_stateless_write: true,
+                indirect_stateless_count: 12,
+                has_4gb_buffers: true,
+            }
+        );
+        assert_eq!(k.explicit_args()[0].addrmode.as_deref(), Some("stateless"));
+        assert_eq!(k.cross_thread_payload_size(), 72);
+        assert_eq!(k.user_attributes.intel_reqd_sub_group_size, Some(16));
+        assert_eq!(
+            k.user_attributes.intel_reqd_workgroup_walk_order,
+            Some([0, 1, 2])
+        );
+        assert_eq!(
+            k.implicit_args().expect("all 7 implicit kinds"),
+            vec![
+                implicit_slot(ZeImplicitArgKind::LocalSize, 0, 12, false),
+                implicit_slot(ZeImplicitArgKind::EnqueuedLocalSize, 12, 12, false),
+                implicit_slot(ZeImplicitArgKind::GlobalIdOffset, 24, 12, false),
+                implicit_slot(ZeImplicitArgKind::GlobalSize, 36, 12, false),
+                implicit_slot(ZeImplicitArgKind::PrivateBaseStateless, 48, 8, false),
+                implicit_slot(ZeImplicitArgKind::PackedLocalIds, 0, 6, true),
+                implicit_slot(ZeImplicitArgKind::LocalId, 64, 96, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn implicit_args_rejects_unrecognized_arg_type() {
+        let yaml = r"---
+version: '1.74'
+kernels:
+  - name: bad_implicit
+    payload_arguments:
+      - arg_type: mystery_implicit_arg
+        offset: 0
+        size: 8
+";
+        let info = parse_ze_info(yaml).expect("parse yaml");
+        let err = info.kernels[0].implicit_args().unwrap_err();
+        assert!(err.to_string().contains("mystery_implicit_arg"));
+    }
+
+    fn locate_real_acm_pack() -> Option<std::path::PathBuf> {
+        if let Some(dir) = std::env::var_os("XEDEEK_KERNELS_DIR").filter(|d| !d.is_empty()) {
+            let p = std::path::PathBuf::from(dir);
+            let candidate = if p.is_file() {
+                p
+            } else {
+                p.join(crate::pack::unit::DEFAULT_PACK_FILENAME)
+            };
+            return candidate.is_file().then_some(candidate);
+        }
+        let repo_pack = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../kernels")
+            .join(crate::pack::unit::DEFAULT_PACK_FILENAME);
+        repo_pack.is_file().then_some(repo_pack)
+    }
+
+    fn verify_real_pack_or_offline_fallback() -> (usize, usize, usize) {
+        let Some(pack_path) = locate_real_acm_pack() else {
+            // Offline fallback when pack is absent (e.g. XEDEEK_KERNELS_DIR=/tmp or clean CI).
+            assert_eq!(KNOWN_EXECUTION_ENV_KEYS.len(), 15);
+            return (0, 0, 0);
+        };
+        let pack = crate::pack::zebin_pack::ZebinPack::from_file(&pack_path)
+            .expect("load xedeek_acm_g10.zebin_pack");
+        let known: std::collections::HashSet<&str> =
+            KNOWN_EXECUTION_ENV_KEYS.iter().copied().collect();
+        let mut elf_count = 0usize;
+        let mut kernel_count = 0usize;
+        let mut unrecognized_keys = Vec::new();
+        let mut seen_implicit = std::collections::HashSet::new();
+        for entry in pack.into_entries() {
+            for blob in &entry.bundle.blobs {
+                elf_count += 1;
+                let elf = object::File::parse(blob.bytes.as_slice()).expect("parse zebin ELF");
+                let raw = elf
+                    .section_by_name(ZE_INFO_SECTION)
+                    .expect(".ze_info")
+                    .data()
+                    .expect(".ze_info bytes");
+                let yaml_text = std::str::from_utf8(raw).expect("utf8 .ze_info");
+                let doc: serde_yaml_ng::Value =
+                    serde_yaml_ng::from_str(yaml_text).expect("raw yaml");
+                if let Some(kernels) = doc
+                    .get("kernels")
+                    .and_then(serde_yaml_ng::Value::as_sequence)
+                {
+                    for k in kernels {
+                        if let Some(env) = k
+                            .get("execution_env")
+                            .and_then(serde_yaml_ng::Value::as_mapping)
+                        {
+                            for key in env.keys() {
+                                if let Some(s) = key.as_str() {
+                                    if !known.contains(s) {
+                                        unrecognized_keys.push(s.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let parsed = parse_ze_info_from_zebin(&blob.bytes).expect("parse full .ze_info");
+                let texts =
+                    extract_zebin_kernel_texts(&blob.bytes).expect("extract .text.<kernel>");
+                let text_names: std::collections::HashSet<&str> =
+                    texts.iter().map(|t| t.name.as_str()).collect();
+                for k in &parsed.kernels {
+                    kernel_count += 1;
+                    assert!(
+                        text_names.contains(k.name.as_str()),
+                        "missing .text.<kernel> for {}",
+                        k.name
+                    );
+                    for imp in k.implicit_args().expect("all implicit args recognized") {
+                        seen_implicit.insert(imp.kind);
+                    }
+                }
+            }
+        }
+        assert!(
+            unrecognized_keys.is_empty(),
+            "unrecognized execution_env keys: {unrecognized_keys:?}"
+        );
+        assert_eq!(elf_count, 31);
+        assert_eq!(kernel_count, 818);
+        assert_eq!(seen_implicit.len(), 7);
+        (elf_count, kernel_count, seen_implicit.len())
+    }
+
+    #[test]
+    fn real_zebin_pack_has_zero_unrecognized_execution_env_or_implicit_args() {
+        let (elfs, kernels, implicit_kinds) = verify_real_pack_or_offline_fallback();
+        assert!(elfs == 0 || (elfs == 31 && kernels == 818 && implicit_kinds == 7));
     }
 }

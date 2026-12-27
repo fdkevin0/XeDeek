@@ -74,6 +74,7 @@ fn synthetic_elf_entry(
             is_ptr: a.5,
             addrspace: a.6.map(str::to_owned),
             access_type: a.7.map(str::to_owned),
+            ..ZePayloadArg::default()
         })
         .collect();
     ZebinPackEntry {
@@ -90,8 +91,10 @@ fn synthetic_elf_entry(
                             grf_count: env[1],
                             simd_size: env[2],
                             slm_size: env[3],
+                            ..ZeExecutionEnv::default()
                         },
                         payload_arguments,
+                        ..ZeKernelInfo::default()
                     }],
                 },
             }],

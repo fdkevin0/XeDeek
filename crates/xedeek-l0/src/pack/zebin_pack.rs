@@ -1101,6 +1101,7 @@ fn decode_ze_info(bytes: &[u8]) -> L0Result<ZeInfo> {
             grf_count: cur.read_u32()?,
             simd_size: cur.read_u32()?,
             slm_size: cur.read_u32()?,
+            ..ZeExecutionEnv::default()
         };
         let acount = cur.read_u32()? as usize;
         // Each encoded payload arg requires at least 20 bytes.
@@ -1131,12 +1132,14 @@ fn decode_ze_info(bytes: &[u8]) -> L0Result<ZeInfo> {
                 is_ptr,
                 addrspace,
                 access_type,
+                ..ZePayloadArg::default()
             });
         }
         kernels.push(ZeKernelInfo {
             name,
             execution_env,
             payload_arguments,
+            ..ZeKernelInfo::default()
         });
     }
     if cur.remaining() != 0 {
