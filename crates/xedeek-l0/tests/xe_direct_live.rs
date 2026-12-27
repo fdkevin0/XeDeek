@@ -712,6 +712,7 @@ fn xe_direct_step5_zero_umd_subprocess_proof() {
             "--ignored",
             "--nocapture",
         ])
+        .env("XEDEEK_XE_DIRECT_CHILD", "1")
         .env("XEDEEK_ZE_LOADER_PATH", "/nonexistent")
         .output()
         .expect("spawn zero-UMD child");
@@ -731,6 +732,13 @@ fn xe_direct_step5_zero_umd_subprocess_proof() {
 #[test]
 #[ignore = "child entrypoint invoked by xe_direct_step5_zero_umd_subprocess_proof"]
 fn xe_direct_step5_zero_umd_child() {
+    run_step5_zero_umd_child_if_requested();
+}
+
+fn run_step5_zero_umd_child_if_requested() {
+    if std::env::var_os("XEDEEK_XE_DIRECT_CHILD").is_none() {
+        return;
+    }
     assert_eq!(
         std::env::var("XEDEEK_ZE_LOADER_PATH").as_deref(),
         Ok("/nonexistent")

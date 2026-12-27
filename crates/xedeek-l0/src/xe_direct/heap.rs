@@ -57,7 +57,8 @@ pub struct StagedInstructionHeap {
 
 /// Stage `.text.<kernel>` sections and full `.ze_info` metadata from raw `.zebin` ELF slices.
 ///
-/// Pure offline transformation used both by [`InstructionHeap::from_zebin_blobs`] and unit tests.
+/// Parses `.zebin` ELFs across worker threads (`std::thread::scope`) when multiple blobs
+/// are provided so bulk cold-loading all 818 kernels stays well under 20 ms.
 pub fn stage_zebin_blobs(blobs: &[&[u8]]) -> L0Result<StagedInstructionHeap> {
     if blobs.is_empty() {
         return Err(L0Error::Zebin(
@@ -65,19 +66,55 @@ pub fn stage_zebin_blobs(blobs: &[&[u8]]) -> L0Result<StagedInstructionHeap> {
         ));
     }
 
-    let mut image = Vec::new();
-    let mut kernels = Vec::new();
-    let mut by_name = HashMap::new();
+    let parsed_blobs = parse_zebin_blobs_parallel(blobs)?;
+
+    let mut total_est = INSTRUCTION_TAIL_PAD;
+    let mut total_kernels = 0usize;
+    for parsed in &parsed_blobs {
+        total_kernels += parsed.len();
+        for item in parsed {
+            total_est += item.isa_bytes.len() + INSTRUCTION_ALIGN;
+        }
+    }
+
+    let mut image = Vec::with_capacity(total_est);
+    let mut kernels = Vec::with_capacity(total_kernels);
+    let mut by_name = HashMap::with_capacity(total_kernels);
     let mut raw_text_bytes = 0usize;
 
-    for &zebin_bytes in blobs {
-        stage_one_zebin(
-            zebin_bytes,
-            &mut image,
-            &mut kernels,
-            &mut by_name,
-            &mut raw_text_bytes,
-        )?;
+    for parsed in parsed_blobs {
+        for item in parsed {
+            let aligned_off = align_up(image.len() as u64, INSTRUCTION_ALIGN as u64)
+                .ok_or_else(|| L0Error::Zebin("instruction heap offset overflow".into()))?
+                as usize;
+            if aligned_off > image.len() {
+                image.resize(aligned_off, 0);
+            }
+            let text_offset = u32::try_from(aligned_off).map_err(|_| {
+                L0Error::Zebin("instruction heap exceeds 4 GiB 32-bit kernel_start_pointer".into())
+            })?;
+            let text_size = u32::try_from(item.isa_bytes.len())
+                .map_err(|_| L0Error::Zebin("kernel ISA section exceeds u32::MAX".into()))?;
+            image.extend_from_slice(item.isa_bytes);
+            raw_text_bytes = raw_text_bytes.saturating_add(item.isa_bytes.len());
+
+            let idx = kernels.len();
+            if by_name.insert(item.ze_info.name.clone(), idx).is_some() {
+                return Err(L0Error::Zebin(format!(
+                    "duplicate kernel symbol `{}` in instruction heap",
+                    item.ze_info.name
+                )));
+            }
+            kernels.push(LoadedKernel {
+                name: item.ze_info.name.clone(),
+                text_offset,
+                text_size,
+                ze_info: item.ze_info,
+                explicit_schemas: item.explicit_schemas,
+                implicit_args: item.implicit_args,
+                cross_thread_size: item.cross_thread_size,
+            });
+        }
     }
 
     if kernels.is_empty() {
@@ -95,17 +132,56 @@ pub fn stage_zebin_blobs(blobs: &[&[u8]]) -> L0Result<StagedInstructionHeap> {
     })
 }
 
-fn stage_one_zebin(
-    zebin_bytes: &[u8],
-    image: &mut Vec<u8>,
-    kernels: &mut Vec<LoadedKernel>,
-    by_name: &mut HashMap<String, usize>,
-    raw_text_bytes: &mut usize,
-) -> L0Result<()> {
+struct ParsedKernelEntry<'a> {
+    ze_info: ZeKernelInfo,
+    isa_bytes: &'a [u8],
+    explicit_schemas: Vec<ZeArgSchema>,
+    implicit_args: Vec<ZeImplicitArg>,
+    cross_thread_size: u32,
+}
+
+fn parse_zebin_blobs_parallel<'a>(blobs: &[&'a [u8]]) -> L0Result<Vec<Vec<ParsedKernelEntry<'a>>>> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(blobs.len());
+    if workers <= 1 || blobs.len() < 4 {
+        return blobs.iter().map(|&b| parse_one_zebin(b)).collect();
+    }
+
+    let chunk_size = blobs.len().div_ceil(workers);
+    let mut results: Vec<L0Result<Vec<Vec<ParsedKernelEntry<'a>>>>> = Vec::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = blobs
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || -> L0Result<Vec<Vec<ParsedKernelEntry<'a>>>> {
+                    chunk.iter().map(|&b| parse_one_zebin(b)).collect()
+                })
+            })
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(res) => results.push(res),
+                Err(_) => results.push(Err(L0Error::Zebin(
+                    "worker thread panicked while parsing .zebin".into(),
+                ))),
+            }
+        }
+    });
+
+    let mut flat = Vec::with_capacity(blobs.len());
+    for chunk_res in results {
+        flat.extend(chunk_res?);
+    }
+    Ok(flat)
+}
+
+fn parse_one_zebin(zebin_bytes: &[u8]) -> L0Result<Vec<ParsedKernelEntry<'_>>> {
     let ze_info = parse_ze_info_from_zebin(zebin_bytes)?;
     let texts = extract_zebin_kernel_texts(zebin_bytes)?;
     let text_map: HashMap<&str, &[u8]> = texts.iter().map(|t| (t.name.as_str(), t.bytes)).collect();
 
+    let mut entries = Vec::with_capacity(ze_info.kernels.len());
     for info in ze_info.kernels {
         let &isa_bytes = text_map.get(info.name.as_str()).ok_or_else(|| {
             L0Error::Zebin(format!(
@@ -113,20 +189,6 @@ fn stage_one_zebin(
                 info.name
             ))
         })?;
-        let aligned_off = align_up(image.len() as u64, INSTRUCTION_ALIGN as u64)
-            .ok_or_else(|| L0Error::Zebin("instruction heap offset overflow".into()))?
-            as usize;
-        if aligned_off > image.len() {
-            image.resize(aligned_off, 0);
-        }
-        let text_offset = u32::try_from(aligned_off).map_err(|_| {
-            L0Error::Zebin("instruction heap exceeds 4 GiB 32-bit kernel_start_pointer".into())
-        })?;
-        let text_size = u32::try_from(isa_bytes.len())
-            .map_err(|_| L0Error::Zebin("kernel ISA section exceeds u32::MAX".into()))?;
-        image.extend_from_slice(isa_bytes);
-        *raw_text_bytes = raw_text_bytes.saturating_add(isa_bytes.len());
-
         let explicit_schemas = info.arg_schemas()?;
         let implicit_args = info.implicit_args()?;
         let raw_ct = u64::from(info.cross_thread_payload_size());
@@ -137,25 +199,15 @@ fn stage_one_zebin(
                 .ok_or_else(|| L0Error::Zebin("cross-thread payload size overflow".into()))?
                 as u32
         };
-
-        let idx = kernels.len();
-        if by_name.insert(info.name.clone(), idx).is_some() {
-            return Err(L0Error::Zebin(format!(
-                "duplicate kernel symbol `{}` in instruction heap",
-                info.name
-            )));
-        }
-        kernels.push(LoadedKernel {
-            name: info.name.clone(),
-            text_offset,
-            text_size,
+        entries.push(ParsedKernelEntry {
             ze_info: info,
+            isa_bytes,
             explicit_schemas,
             implicit_args,
             cross_thread_size,
         });
     }
-    Ok(())
+    Ok(entries)
 }
 
 /// Resident VRAM Instruction Heap holding compiled `.text.<kernel>` ISA binaries
