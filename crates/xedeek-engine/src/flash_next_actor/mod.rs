@@ -270,6 +270,7 @@ impl BatchSlotBackend for RunnerState {
         &mut self,
         slot: usize,
         prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
         need_logits: bool,
         allow_l1: bool,
     ) -> Result<PrefixRestore, EngineError> {
@@ -278,16 +279,27 @@ impl BatchSlotBackend for RunnerState {
                 Host(&mut st.model),
                 slot,
                 prompt_ids,
-                &[],
+                multimodal_spans,
                 need_logits,
                 allow_l1,
             )
         })
     }
+    fn set_multimodal_inputs_slot(
+        &mut self,
+        slot: usize,
+        prompt_len: usize,
+        max_gen: usize,
+        inputs: Vec<MultimodalEmbedding>,
+    ) -> Result<(), EngineError> {
+        self.model
+            .set_multimodal_inputs_slot(slot, prompt_len, max_gen, inputs)
+    }
     fn save_prefix_checkpoint_slot(
         &mut self,
         slot: usize,
         prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
         next_tok: Option<i32>,
         cache_plan: &PromptCachePlan,
     ) -> Result<(), EngineError> {
@@ -296,7 +308,7 @@ impl BatchSlotBackend for RunnerState {
             Host(&mut self.model),
             slot,
             prompt_ids,
-            &[],
+            multimodal_spans,
             next_tok,
             allow_nvme,
         )
@@ -362,8 +374,9 @@ impl BatchSlotBackend for RunnerState {
         })
         .map(|(tok, _)| tok)
     }
-    fn record_recent_prompt(&mut self, prompt_ids: &[i32]) {
-        self.cache.record_recent_prompt(prompt_ids, &[]);
+    fn record_recent_prompt(&mut self, prompt_ids: &[i32], multimodal_spans: &[MultimodalSpanKey]) {
+        self.cache
+            .record_recent_prompt(prompt_ids, multimodal_spans);
     }
     fn invalidate_l1(&mut self) {
         self.cache.invalidate_l1();
@@ -621,7 +634,7 @@ impl ServingActorBackend for RunnerState {
             }
         };
         if is_multimodal {
-            self.model.active_multimodal = None;
+            self.model.slots[0].active_multimodal = None;
         }
         run_res?;
         self.finish_request_metrics(&mut metrics, req.prompt_ids.len());
@@ -633,6 +646,9 @@ impl ServingActorBackend for RunnerState {
         max_gen: usize,
         should_yield: &mut dyn FnMut() -> bool,
     ) -> Result<B1SpecOutcome, EngineError> {
+        if !item.req.multimodal_inputs.is_empty() {
+            return Ok(B1SpecOutcome::FallbackToPool);
+        }
         self.begin_request_metrics();
         let Self {
             ref mut model,
@@ -1294,21 +1310,33 @@ mod tests {
             &mut self,
             slot: usize,
             prompt_ids: &[i32],
+            multimodal_spans: &[MultimodalSpanKey],
             need_logits: bool,
             allow_l1: bool,
         ) -> Result<PrefixRestore, EngineError> {
-            self.inner
-                .try_restore_prefix_slot(slot, prompt_ids, need_logits, allow_l1)
+            self.inner.try_restore_prefix_slot(
+                slot,
+                prompt_ids,
+                multimodal_spans,
+                need_logits,
+                allow_l1,
+            )
         }
         fn save_prefix_checkpoint_slot(
             &mut self,
             slot: usize,
             prompt_ids: &[i32],
+            multimodal_spans: &[MultimodalSpanKey],
             next_tok: Option<i32>,
             cache_plan: &PromptCachePlan,
         ) -> Result<(), EngineError> {
-            self.inner
-                .save_prefix_checkpoint_slot(slot, prompt_ids, next_tok, cache_plan)
+            self.inner.save_prefix_checkpoint_slot(
+                slot,
+                prompt_ids,
+                multimodal_spans,
+                next_tok,
+                cache_plan,
+            )
         }
         fn prefill_chunk_slot(
             &mut self,

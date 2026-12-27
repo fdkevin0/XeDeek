@@ -144,7 +144,7 @@ struct PagedHarness {
     kv_layers: Vec<PagedKvLayer>,
     pt_addrs: [u64; 2],
     kv_quant: KvQuantMode,
-    rope: (u64, u64),
+    rope: [(u64, u64); crate::causal_target::MAX_VERIFY_M],
     gdn: ([u64; 2], [u64; 2]),
     layers: Vec<PagedLayerWeights>,
     moe: Option<MoeState>,
@@ -191,7 +191,7 @@ impl PagedHarness {
         };
         let moe = (meta.num_moe_layers > 0)
             .then(|| MoeState::new(&mut env, &cfg, meta.num_moe_layers, true));
-        let rope = env.rope(256, rot, 4);
+        let rope = [env.rope(256, rot, 4); crate::causal_target::MAX_VERIFY_M];
         Self {
             env,
             cfg,
@@ -224,7 +224,7 @@ impl PagedHarness {
             ws_arena,
             ws: &self.ws,
             nvfp4_seq: None,
-            rope_addrs: self.rope,
+            rope_addrs_per_slot: self.rope,
             kv: PagedKvView::from_parts(&self.kv_layers, &self.pt_addrs, self.kv_quant)
                 .with_sparse_decode(sparse_decode),
             gdn_conv_addrs: &self.gdn.0,
@@ -689,4 +689,125 @@ fn paged_causal_dc_box_sparse_decode_gqa256_strict() {
         sparse_pt256,
         exp_pos256,
     );
+}
+
+fn collect_kvwrite_rope_addrs(
+    env: &SyntheticModelHarness,
+    start: usize,
+    kernel_sub: &str,
+    cos_off: usize,
+    sin_off: usize,
+) -> Vec<(u64, u64)> {
+    env.sink.launches()[start..]
+        .iter()
+        .filter(|l| l.kernel_name.contains(kernel_sub))
+        .map(|l| {
+            let b = l.pod_bytes(0).unwrap();
+            (pod_u64(b, cos_off), pod_u64(b, sin_off))
+        })
+        .collect()
+}
+
+#[test]
+fn paged_causal_multimodal_1stream_and_per_slot_mrope_strict() {
+    use crate::multimodal::{
+        build_mrope_cos_sin_tables, overlay_multimodal_embeddings, MropeShape, MultimodalGeometry,
+    };
+    use xedeek_runtime::api::{MultimodalEmbedding, MultimodalPayload};
+
+    // Verify Qwen3-VL contiguous [16, 24, 24] 1-stream M-RoPE table + embedding splice.
+    let mm = MultimodalEmbedding {
+        token_offset: 2,
+        grid_thw: [1, 4, 4],
+        content_hash: [0x5A; 16],
+        payload: MultimodalPayload::Encoded(std::sync::Arc::from(vec![77u16; 4 * 512])),
+    };
+    let (cos_b, sin_b, delta) = build_mrope_cos_sin_tables(
+        MropeShape {
+            prompt_len: 8,
+            cap_tokens: 16,
+            half_rot: 64,
+            rope_theta: 1_000_000.0,
+            hidden_size: 512,
+            geom: MultimodalGeometry {
+                mrope_section: [16, 24, 24],
+                mrope_interleaved: false,
+                residual_streams: 1,
+            },
+        },
+        std::slice::from_ref(&mm),
+    )
+    .expect("qwen3-vl mrope build");
+    assert_eq!(
+        (cos_b.len(), sin_b.len(), delta),
+        (16 * 64 * 4, 16 * 64 * 4, -2)
+    );
+    let mut emb_buf = vec![11u16; 8 * 512];
+    overlay_multimodal_embeddings(&[mm], 0, 8, 512, 1, bytemuck::cast_slice_mut(&mut emb_buf))
+        .expect("1-stream splice");
+    assert_eq!(
+        (emb_buf[0], emb_buf[2 * 512], emb_buf[6 * 512]),
+        (11, 77, 11)
+    );
+
+    // Verify per-slot RoPE dispatch on GQA-128 mixed batch (slot 0 multimodal vs slot 1 text).
+    let mut h128 = PagedHarness::open(&base_cfg(
+        ModelFamily::Qwen3Dense,
+        [1, 512, 1024, 4, 2, 128, 256],
+    ));
+    let mm_rope0 = h128.env.rope(256, 128, 4);
+    let base_rope1 = h128.rope[1];
+    h128.rope[0] = mm_rope0;
+    let s0 = h128.env.sink.launch_count();
+    h128.run(
+        2,
+        PagedExecMode::Multi {
+            slots: &[0, 1],
+            positions: &[8, 24],
+        },
+        MoePass::Decode,
+    )
+    .expect("mixed GQA-128 batch");
+    let got128 = collect_kvwrite_rope_addrs(
+        &h128.env,
+        s0,
+        "qknorm_rope_kvwrite",
+        core::mem::offset_of!(xedeek_l0::FusedQknormRopeKvwriteParams, rope_cos),
+        core::mem::offset_of!(xedeek_l0::FusedQknormRopeKvwriteParams, rope_sin),
+    );
+    assert_eq!(got128, vec![mm_rope0, base_rope1]);
+
+    // Verify per-slot RoPE dispatch on GDN+GQA-256 (Qwen3.5-VL) mixed batch.
+    let mut cfg256 = base_cfg(ModelFamily::Qwen38Dense, [2, 512, 1024, 4, 2, 256, 256]);
+    cfg256.mixer.full_attn_stride = 2;
+    cfg256.mixer.partial_rotary_dim = 64;
+    cfg256.mixer.has_qk_norm = true;
+    cfg256.mixer.attn_gate_type = AttnGateType::Swish;
+    cfg256.mixer.gdn_gate_type = AttnGateType::Swish;
+    cfg256.mixer.gdn_num_k_heads = 4;
+    cfg256.mixer.gdn_num_v_heads = 8;
+    cfg256.mixer.gdn_head_dim = 128;
+    cfg256.mixer.gdn_conv_k = 4;
+    let mut h256 = PagedHarness::open(&cfg256);
+    let mm_rope256 = h256.env.rope(256, 64, 4);
+    let base_rope256 = h256.rope[1];
+    h256.rope[0] = mm_rope256;
+    let s1 = h256.env.sink.launch_count();
+    h256.run(
+        2,
+        PagedExecMode::Multi {
+            slots: &[0, 1],
+            positions: &[6, 18],
+        },
+        MoePass::Decode,
+    )
+    .expect("mixed GQA-256 batch");
+    let got256 = collect_kvwrite_rope_addrs(
+        &h256.env,
+        s1,
+        "qknorm_prope_kvwrite",
+        core::mem::offset_of!(xedeek_l0::QknormPropeKvwriteParams, rope_cos),
+        core::mem::offset_of!(xedeek_l0::QknormPropeKvwriteParams, rope_sin),
+    );
+    assert_eq!(got256, vec![mm_rope256, base_rope256]);
 }

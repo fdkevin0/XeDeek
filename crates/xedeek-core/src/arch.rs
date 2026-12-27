@@ -419,6 +419,10 @@ pub struct RopeSpec {
     pub freqs: Option<RopeFreqs>,
     /// Whether multimodal 3D/mRoPE position indexing is enabled.
     pub mrope: bool,
+    /// 3-axis `[T, H, W]` M-RoPE rotary pair section (`[11, 11, 10]` for Qwen4-VL).
+    pub mrope_section: [u32; 3],
+    /// Whether M-RoPE axes are interleaved (`true`) or contiguous blocks (`false`).
+    pub mrope_interleaved: bool,
 }
 
 impl Default for RopeSpec {
@@ -431,6 +435,8 @@ impl Default for RopeSpec {
             llama3: None,
             freqs: None,
             mrope: false,
+            mrope_section: [11, 11, 10],
+            mrope_interleaved: true,
         }
     }
 }
@@ -719,6 +725,8 @@ impl ModelPlan {
                 llama3: m.rope_llama3,
                 freqs: m.rope_freqs,
                 mrope: false,
+                mrope_section: m.mrope_section,
+                mrope_interleaved: m.mrope_interleaved,
             },
             residual,
             schedule,

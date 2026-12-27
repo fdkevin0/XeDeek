@@ -377,7 +377,7 @@ fn parse_core_config(tcfg: &RawHfConfig, family: ModelFamily) -> Result<ModelCon
             .unwrap_or(hidden_size / num_attention_heads.max(1))
     };
     let vocab_size = req_u32(tcfg.vocab_size, "vocab_size")?;
-    Ok(ModelConfig {
+    let mut cfg = ModelConfig {
         family,
         num_hidden_layers,
         hidden_size,
@@ -391,7 +391,28 @@ fn parse_core_config(tcfg: &RawHfConfig, family: ModelFamily) -> Result<ModelCon
         rope_theta: raw_rope_theta(tcfg, None, rope_theta),
         tie_word_embeddings: tcfg.tie_word_embeddings.unwrap_or(false),
         ..ModelConfig::default()
-    })
+    };
+    if let Some(sec) = tcfg
+        .rope_scaling
+        .as_ref()
+        .and_then(|r| r.mrope_section)
+        .or_else(|| tcfg.rope_parameters.as_ref().and_then(|r| r.mrope_section))
+    {
+        cfg.mixer.mrope_section = sec;
+    }
+    if let Some(inter) = tcfg
+        .rope_scaling
+        .as_ref()
+        .and_then(|r| r.mrope_interleaved)
+        .or_else(|| {
+            tcfg.rope_parameters
+                .as_ref()
+                .and_then(|r| r.mrope_interleaved)
+        })
+    {
+        cfg.mixer.mrope_interleaved = inter;
+    }
+    Ok(cfg)
 }
 
 fn parse_gdn_fields(tcfg: &RawHfConfig, cfg: &mut ModelConfig) -> Result<(), HfError> {

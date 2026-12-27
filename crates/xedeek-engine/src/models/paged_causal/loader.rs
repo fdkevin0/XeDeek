@@ -440,6 +440,7 @@ impl PagedCausalTarget {
             eagle3_nvme: None,
             nvme_stage,
             last_slot_argmax: vec![None; max_slots],
+            slot_multimodal: (0..max_slots).map(|_| None).collect(),
             d_gdn_conv_states,
             d_gdn_rec_states,
             spec_rollback: None,

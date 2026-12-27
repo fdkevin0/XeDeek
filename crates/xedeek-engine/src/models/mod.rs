@@ -131,5 +131,26 @@ macro_rules! causal_target_methods {
         ) -> Result<(), $crate::EngineError> { $body }
         $crate::models::causal_target_methods! { $($rest)* }
     };
+    (profile_decode_ops($s:ident => $rt:ident, $bytes:expr); $($rest:tt)*) => {
+        fn profile_decode_ops(
+            &mut $s,
+            prompt_ids: &[i32],
+            warmup_steps: usize,
+            measure_steps: usize,
+            measured_d2d_bw_gb_s: f64,
+        ) -> Result<Option<$crate::telemetry::op_profiler::OpProfileReport>, $crate::EngineError> {
+            $crate::causal_target::profile_causal_target_ops(
+                $s,
+                prompt_ids,
+                warmup_steps,
+                measure_steps,
+                measured_d2d_bw_gb_s,
+                |t| &mut t.$rt,
+                $bytes,
+            )
+            .map(Some)
+        }
+        $crate::models::causal_target_methods! { $($rest)* }
+    };
 }
 pub(crate) use causal_target_methods;

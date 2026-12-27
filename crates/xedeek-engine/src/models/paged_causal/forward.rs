@@ -4,6 +4,7 @@
 use std::time::Instant;
 
 use xedeek_l0::{ComputeSink, ImmediateList, KernelCatalog, L0Runtime};
+use xedeek_runtime::api::MultimodalEmbedding;
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_target::{AuxCaptureBuf, DFlashTargetRef, DevSlice, PrefixRestore, MAX_VERIFY_M};
@@ -16,6 +17,7 @@ use crate::kv::nvme_cache::{
     save_paged_kv_nvme_slot, NvmeStateCache, SegmentSrc,
 };
 use crate::kv::KV_PAGE_TOKENS;
+use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::models::causal::{
     commit_paged_verify, dispatch_paged_gqa_128_block, make_dflash_target_ref, rmsnorm_f16_typed,
@@ -23,6 +25,10 @@ use crate::models::causal::{
     Gqa128Layer, Gqa128Scratch, PagedAttnSlots, PagedForwardTarget, PagedIo,
 };
 use crate::moe::{MoeExecutor, MoeGpuCtx, MoePass, RoutedStep, Router512Dispatch};
+use crate::multimodal::{ActiveMultimodalState, MropeShape, MultimodalGeometry};
+use crate::telemetry::op_profiler::{
+    OpClass, NUM_OP_CLASSES, OP_TAG_DENSE_MLP, OP_TAG_NORM_RESIDUAL,
+};
 use crate::EngineError;
 
 use super::gdn::{dispatch_gdn_mixer, dispatch_gqa256_mixer};
@@ -47,6 +53,7 @@ impl PagedForwardTarget for PagedCausalTarget {
             d_norm: self.ws.s.d_norm,
             lm_head: &mut self.lm_head,
             aux: &mut self.aux,
+            slot_multimodal: &self.slot_multimodal,
         }
     }
 }
@@ -198,6 +205,7 @@ impl PagedCausalTarget {
         self.last_verify_m = 0;
         self.last_verify_pos_start = 0;
         self.last_slot_argmax.fill(None);
+        self.slot_multimodal.fill_with(|| None);
         if self.num_gdn_layers > 0 {
             let list = self.runtime.compute()?;
             for buf in self
@@ -234,6 +242,7 @@ impl PagedCausalTarget {
             dc.clear_slot(slot);
         }
         self.last_slot_argmax[slot] = None;
+        self.slot_multimodal[slot] = None;
         if self.num_gdn_layers > 0 {
             let list = self.runtime.compute()?;
             let (cl, rl) = (
@@ -245,6 +254,169 @@ impl PagedCausalTarget {
             list.synchronize()?;
         }
         Ok(())
+    }
+
+    #[inline]
+    fn rope_addrs_all_slots(&self) -> [(u64, u64); MAX_VERIFY_M] {
+        let base = (
+            self.ws.d_rope_cos.device_addr(),
+            self.ws.d_rope_sin.device_addr(),
+        );
+        let mut out = [base; MAX_VERIFY_M];
+        for (dst, mm) in out.iter_mut().zip(&self.slot_multimodal) {
+            if let Some(m) = mm.as_ref() {
+                *dst = m.rope_addrs();
+            }
+        }
+        out
+    }
+
+    pub(crate) fn set_multimodal_inputs_slot(
+        &mut self,
+        slot: usize,
+        prompt_len: usize,
+        max_gen: usize,
+        inputs: Vec<MultimodalEmbedding>,
+    ) -> Result<(), EngineError> {
+        if slot >= self.slot_multimodal.len() {
+            return Err(EngineError::Runtime(format!(
+                "paged_causal multimodal slot {slot} out of bounds (max={})",
+                self.slot_multimodal.len()
+            )));
+        }
+        if inputs.is_empty() {
+            self.slot_multimodal[slot] = None;
+            return Ok(());
+        }
+        if prompt_len > self.max_ctx {
+            return Err(EngineError::Runtime(format!(
+                "multimodal prompt_len ({prompt_len}) exceeds max_ctx ({})",
+                self.max_ctx
+            )));
+        }
+        let rot_dim = if self.cfg.mixer.partial_rotary_dim > 0 {
+            self.cfg.mixer.partial_rotary_dim as usize
+        } else if self.cfg.head_dim == 256 && self.num_gdn_layers > 0 {
+            64
+        } else {
+            self.cfg.head_dim as usize
+        };
+        let cap_tokens = prompt_len
+            .saturating_add(max_gen.min(4096))
+            .clamp(prompt_len, self.max_ctx);
+        let geom = MultimodalGeometry::from_config(&self.cfg, 1);
+        let ctx = self.runtime.context().clone();
+        let list = self.runtime.compute()?;
+        let mm = ActiveMultimodalState::build(
+            &ctx,
+            list,
+            MropeShape {
+                prompt_len,
+                cap_tokens,
+                half_rot: rot_dim / 2,
+                rope_theta: self.cfg.rope_theta,
+                hidden_size: self.cfg.hidden_size as usize,
+                geom,
+            },
+            inputs,
+        )?;
+        self.slot_multimodal[slot] = Some(mm);
+        Ok(())
+    }
+
+    fn ensure_mrope_pos_slot(&mut self, slot: usize, end_pos: usize) -> Result<(), EngineError> {
+        if self
+            .slot_multimodal
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|mm| end_pos > mm.cap_tokens)
+        {
+            let ctx = self.runtime.context().clone();
+            let list = self.runtime.compute()?;
+            if let Some(mm) = self.slot_multimodal[slot].as_mut() {
+                mm.ensure_capacity(&ctx, list, end_pos)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn compute_op_bytes_per_tok(&self, pos: usize) -> [u64; NUM_OP_CLASSES] {
+        let mut b = [0u64; NUM_OP_CLASSES];
+        let (h, tk) = (
+            u64::from(self.cfg.hidden_size),
+            u64::from(self.cfg.moe.num_experts_per_tok),
+        );
+        let (gu_b, dn_b) = self.moe_exec.as_ref().map_or((0u64, 0u64), |m| {
+            let lens = m.expert_lens();
+            (lens.gu_bytes() as u64, lens.dn_bytes() as u64)
+        });
+        for lw in &self.layers {
+            b[OpClass::NormResidual as usize] +=
+                DevSlice::total_bytes(&[lw.attn_norm, lw.mlp_norm]) + 8 * h;
+            match &lw.token {
+                PagedTokenMixer::Gqa128 {
+                    qkv,
+                    q_norm,
+                    k_norm,
+                    o_proj,
+                    ..
+                } => {
+                    b[OpClass::AttnGqa as usize] +=
+                        DevSlice::total_bytes(&[qkv.w, qkv.s, qkv.bias, *q_norm, *k_norm])
+                            + o_proj.vram_bytes();
+                }
+                PagedTokenMixer::Gqa256Gated {
+                    qkv,
+                    gate,
+                    q_norm,
+                    k_norm,
+                    o_proj,
+                    ..
+                } => {
+                    b[OpClass::AttnGqa as usize] +=
+                        DevSlice::total_bytes(&[qkv.w, qkv.s, qkv.bias, *q_norm, *k_norm])
+                            + gate.as_ref().map_or(0, LinearWeight::vram_bytes)
+                            + o_proj.vram_bytes();
+                }
+                PagedTokenMixer::Gdn(gdn) => {
+                    b[OpClass::GdnQkvZ as usize] += gdn.qkv.vram_bytes();
+                    b[OpClass::GdnAbConv as usize] +=
+                        DevSlice::total_bytes(&[gdn.a_w, gdn.b_w, gdn.conv_w]);
+                    b[OpClass::GdnRecurrent as usize] +=
+                        DevSlice::total_bytes(&[gdn.a_log, gdn.dt_bias, gdn.norm_w]);
+                    b[OpClass::GdnOut as usize] += gdn.out.vram_bytes();
+                }
+            }
+            match lw.channel {
+                PagedChannelMixer::Dense { mlp, .. } => {
+                    b[OpClass::DenseMlp as usize] +=
+                        DevSlice::total_bytes(&[mlp.gate_up_w, mlp.gate_up_s, mlp.gate_up_gs])
+                            + mlp.down.vram_bytes();
+                }
+                PagedChannelMixer::HybridMoe {
+                    router_w,
+                    router_bias,
+                    ..
+                } => {
+                    b[OpClass::MoeRouterPack as usize] +=
+                        DevSlice::total_bytes(&[router_w, router_bias]);
+                    b[OpClass::MoeW3Gu as usize] += tk * gu_b;
+                    b[OpClass::MoeW4Dn as usize] += tk * dn_b;
+                }
+            }
+        }
+        let kv_per_tok = (self.kv.bytes_per_page() / KV_PAGE_TOKENS) as u64;
+        b[OpClass::AttnGqa as usize] += ((pos + 1) as u64) * kv_per_tok;
+        if let Some(conv0) = self.d_gdn_conv_states.first() {
+            b[OpClass::GdnAbConv as usize] += 2 * (conv0.len() as u64);
+        }
+        if let Some(rec0) = self.d_gdn_rec_states.first() {
+            b[OpClass::GdnRecurrent as usize] += 2 * (rec0.len() as u64);
+        }
+        b[OpClass::NormResidual as usize] += DevSlice::total_bytes(&[self.final_norm]) + 4 * h;
+        b[OpClass::LmHeadArgmax as usize] +=
+            self.lm_head.vram_bytes() + 4 * u64::from(self.cfg.active_lm_head_vocab);
+        b
     }
 
     pub(crate) fn dflash_target_ref(&mut self) -> Option<DFlashTargetRef<'_>> {
@@ -401,6 +573,7 @@ impl PagedCausalTarget {
         capture_aux: bool,
         pass: MoePass,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
+        self.ensure_mrope_pos_slot(slot, pos_start + toks.len())?;
         let (max_ctx, chunk_m) = (self.max_ctx, self.prefill_chunk_m);
         let (tok, logits) = run_paged_chunk_slot(
             self,
@@ -463,6 +636,7 @@ impl PagedCausalTarget {
         out_vals: &mut [f32],
         out_ids: &mut [i32],
     ) -> Result<u64, EngineError> {
+        self.ensure_mrope_pos_slot(0, pos_start + tokens.len())?;
         let (m, max_ctx, aux_cap) = (tokens.len(), self.max_ctx, self.layers.len() + 1);
         let do_aux = capture_aux && !aux_layer_ids.is_empty();
         let record_replay = pass == MoePass::Verify && self.num_gdn_layers > 0;
@@ -555,6 +729,9 @@ impl PagedCausalTarget {
         out_vals: &mut [f32],
         out_ids: &mut [i32],
     ) -> Result<(), EngineError> {
+        for (&slot, &pos) in slots.iter().zip(positions) {
+            self.ensure_mrope_pos_slot(slot, pos + 1)?;
+        }
         let (max_slots, max_ctx) = (self.kv.max_slots().min(MAX_VERIFY_M), self.max_ctx);
         run_paged_batch_decode(
             self,
@@ -589,6 +766,7 @@ impl PagedCausalTarget {
             gdn_conv_addrs[i] = self.d_gdn_conv_states[i].device_addr();
             gdn_rec_addrs[i] = self.d_gdn_rec_states[i].device_addr();
         }
+        let rope_addrs_per_slot = self.rope_addrs_all_slots();
         let mut ctx = PagedDispatchCtx {
             catalog: &self.catalog,
             cfg: &self.cfg,
@@ -596,10 +774,7 @@ impl PagedCausalTarget {
             ws_arena: &mut self.ws_arena,
             ws: &self.ws.s,
             nvfp4_seq: self.ws.nvfp4_seq.as_ref(),
-            rope_addrs: (
-                self.ws.d_rope_cos.device_addr(),
-                self.ws.d_rope_sin.device_addr(),
-            ),
+            rope_addrs_per_slot,
             kv: self
                 .dc_box
                 .as_ref()
@@ -696,8 +871,7 @@ pub(crate) fn dispatch_paged_layers<B: PagedLayerBackend>(
         d_qkv_planar: ctx.ws.d_qkv_planar,
         d_q_rot: ctx.ws.d_q_rot,
         d_attn_out: ctx.ws.d_attn_out,
-        cos_addr: ctx.rope_addrs.0,
-        sin_addr: ctx.rope_addrs.1,
+        rope_addrs_per_slot: ctx.rope_addrs_per_slot,
     };
     for (l, lw) in layers.iter().enumerate() {
         if capture_aux {
@@ -721,6 +895,7 @@ fn rmsnorm_residual<S: ComputeSink + ?Sized>(
     norm_w: DevSlice,
     m: i32,
 ) -> Result<(), EngineError> {
+    sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
     rmsnorm_f16_typed(
         ctx.catalog,
         sink,
@@ -793,6 +968,7 @@ fn dispatch_channel_mixer<B: PagedLayerBackend>(
         PagedChannelMixer::Dense { mlp, inter } => {
             let sink = backend.compute_sink()?;
             rmsnorm_residual(ctx, sink, lw.mlp_norm, m_i32)?;
+            sink.set_profile_tag(OP_TAG_DENSE_MLP);
             mlp.dispatch_from_norm(
                 ctx.catalog,
                 ctx.weight_arena,

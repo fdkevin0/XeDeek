@@ -33,6 +33,22 @@ pub const OP_TAG_SHARED_EXPERT: u8 = 11;
 pub const OP_TAG_PLE_EMBED: u8 = 12;
 /// Final LM head projection + GPU argmax.
 pub const OP_TAG_LM_HEAD_ARGMAX: u8 = 13;
+/// Generic GQA / SWA attention (QKV proj, QK-norm, RoPE, KV-write, GQA decode, O-proj).
+pub const OP_TAG_ATTN_GQA: u8 = 14;
+/// Generic dense SwiGLU / GEGLU MLP (`gate_up` + `down`).
+pub const OP_TAG_DENSE_MLP: u8 = 15;
+/// RMSNorm, zero-pad, residual add, and stream mixing kernels.
+pub const OP_TAG_NORM_RESIDUAL: u8 = 16;
+/// Multi-Head Latent Attention (`MLA`) projection, RoPE, KV-write, and decode kernels.
+pub const OP_TAG_MLA_ATTN: u8 = 17;
+/// Gated Delta Product (`GDP`) recurrent attention projections, Conv1D, and state step.
+pub const OP_TAG_GDP_RECURRENT: u8 = 18;
+/// Dynamic Sparse Attention (`DSA`) Lightning Indexer + sparse decode attention.
+pub const OP_TAG_DSA_ATTN: u8 = 19;
+/// Looped `AttnRes` depth-norm and cross-pass controller kernels.
+pub const OP_TAG_LOOP_ATTN_RES: u8 = 20;
+/// Short-convolution (`SConv`) ring update kernels.
+pub const OP_TAG_SCONV: u8 = 21;
 
 const TIMESTAMP_POOL_CAPACITY: u32 = 2048;
 
@@ -56,8 +72,8 @@ macro_rules! define_op_classes {
             }
         }
 
-        const OP_TAG_TO_CLASS: [OpClass; 14] = {
-            let mut t = [OpClass::Other; 14];
+        const OP_TAG_TO_CLASS: [OpClass; 22] = {
+            let mut t = [OpClass::Other; 22];
             $($(t[$tag as usize] = OpClass::$var;)?)+
             t
         };
@@ -93,8 +109,24 @@ define_op_classes! {
     PleEmbed = 12 => ("ple_embed", OP_TAG_PLE_EMBED),
     /// LM head projection + GPU argmax.
     LmHeadArgmax = 13 => ("lm_head_argmax", OP_TAG_LM_HEAD_ARGMAX),
+    /// Generic GQA / SWA attention layers.
+    AttnGqa = 14 => ("attn_gqa", OP_TAG_ATTN_GQA),
+    /// Generic dense MLP layers.
+    DenseMlp = 15 => ("dense_mlp", OP_TAG_DENSE_MLP),
+    /// RMSNorm and residual stream operations.
+    NormResidual = 16 => ("norm_residual", OP_TAG_NORM_RESIDUAL),
+    /// Multi-Head Latent Attention (MLA) layers.
+    MlaAttn = 17 => ("mla_attn", OP_TAG_MLA_ATTN),
+    /// Gated Delta Product (GDP) recurrent layers.
+    GdpRecurrent = 18 => ("gdp_recurrent", OP_TAG_GDP_RECURRENT),
+    /// Dynamic Sparse Attention (DSA) layers.
+    DsaAttn = 19 => ("dsa_attn", OP_TAG_DSA_ATTN),
+    /// Looped AttnRes depth-norm and cross-pass controller.
+    LoopAttnRes = 20 => ("loop_attn_res", OP_TAG_LOOP_ATTN_RES),
+    /// Short-convolution (SConv) ring kernels.
+    Sconv = 21 => ("sconv", OP_TAG_SCONV),
     /// Any other unclassified kernel launch.
-    Other = 14 => ("other"),
+    Other = 22 => ("other"),
 }
 
 /// Classifies a `(profile_tag, kernel_name)` pair into its [`OpClass`] bucket.
@@ -223,7 +255,7 @@ pub fn aggregate_op_profile(
     let (mut ops, mut total_bytes_per_tok) = (Vec::with_capacity(NUM_OP_CLASSES), 0u64);
     for cls in OpClass::ALL {
         let idx = cls as usize;
-        if cls == OpClass::Other && op_launches[idx] == 0 {
+        if op_launches[idx] == 0 && bytes_per_op[idx] == 0 {
             continue;
         }
         let (ms_per_tok, b) = (mean_ms(op_ns[idx]), bytes_per_op[idx]);

@@ -11,7 +11,8 @@ use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use xedeek_runtime::api::{
-    GenMetrics, GenerateRequest, InferenceEngine, InferenceError, PromptCachePlan, TokenBatch,
+    GenMetrics, GenerateRequest, InferenceEngine, InferenceError, MultimodalEmbedding,
+    MultimodalSpanKey, PromptCachePlan, TokenBatch,
 };
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
@@ -26,7 +27,9 @@ use crate::causal_target::{
 };
 use crate::drafters::dflash2::DFlash2Runner;
 use crate::lm_head::LM_VERIFY_TOPK;
+use crate::multimodal::required_cached_prefix_len;
 use crate::spec_driver::SpecContinuation;
+use crate::telemetry::op_profiler::OpProfileReport;
 use crate::EngineError;
 
 /// RAII counter guard tracking in-flight GPU requests so `enter_idle()` skips active work.
@@ -70,6 +73,14 @@ pub(crate) enum ActorCmd<Ctrl> {
         reply: std_mpsc::SyncSender<Result<ParityOutput, EngineError>>,
         _guard: InFlightGuard,
     },
+    ProfileDecodeOps {
+        prompt_ids: Vec<i32>,
+        warmup_steps: usize,
+        measure_steps: usize,
+        measured_d2d_bw_gb_s: f64,
+        reply: std_mpsc::SyncSender<Result<Option<OpProfileReport>, EngineError>>,
+        _guard: InFlightGuard,
+    },
     Custom(Ctrl),
     Shutdown,
 }
@@ -104,6 +115,15 @@ pub(crate) trait ServingActorBackend: BatchSlotBackend {
         prompt_ids: &[i32],
         gen_steps: usize,
     ) -> Result<ParityOutput, EngineError>;
+    fn handle_profile_decode_ops(
+        &mut self,
+        _prompt_ids: &[i32],
+        _warmup_steps: usize,
+        _measure_steps: usize,
+        _measured_d2d_bw_gb_s: f64,
+    ) -> Result<Option<OpProfileReport>, EngineError> {
+        Ok(None)
+    }
     fn handle_custom(&mut self, ctrl: Self::Ctrl);
     fn execute_single_generate(
         &mut self,
@@ -279,6 +299,30 @@ impl<Ctrl: Send + 'static> ServingActor<Ctrl> {
         })
     }
 
+    pub(crate) fn profile_decode_ops(
+        &self,
+        prompt_ids: &[i32],
+        warmup_steps: usize,
+        measure_steps: usize,
+        measured_d2d_bw_gb_s: f64,
+    ) -> Result<Option<OpProfileReport>, EngineError> {
+        if prompt_ids.is_empty() {
+            return Err(EngineError::InvalidInput(
+                "prompt_ids cannot be empty".into(),
+            ));
+        }
+        let guard = self.acquire_in_flight();
+        let ids = prompt_ids.to_vec();
+        self.rpc(|reply| ActorCmd::ProfileDecodeOps {
+            prompt_ids: ids,
+            warmup_steps,
+            measure_steps,
+            measured_d2d_bw_gb_s,
+            reply,
+            _guard: guard,
+        })
+    }
+
     pub(crate) async fn generate(
         &self,
         req: GenerateRequest,
@@ -353,6 +397,24 @@ fn handle_actor_control<B: ServingActorBackend>(
             _guard: guard,
         } => {
             let res = st.handle_parity(&prompt_ids, gen_steps);
+            drop(guard);
+            let _ = reply.send(res);
+            false
+        }
+        ActorCmd::ProfileDecodeOps {
+            prompt_ids,
+            warmup_steps,
+            measure_steps,
+            measured_d2d_bw_gb_s,
+            reply,
+            _guard: guard,
+        } => {
+            let res = st.handle_profile_decode_ops(
+                &prompt_ids,
+                warmup_steps,
+                measure_steps,
+                measured_d2d_bw_gb_s,
+            );
             drop(guard);
             let _ = reply.send(res);
             false
@@ -848,7 +910,11 @@ fn restore_prefix_or_reset<T: CausalTarget>(
     Ok(restore)
 }
 
-struct CausalStandardOps<'a, T: CausalTarget>(&'a mut T);
+struct CausalStandardOps<'a, T: CausalTarget> {
+    target: &'a mut T,
+    multimodal_inputs: Vec<MultimodalEmbedding>,
+    max_gen: usize,
+}
 
 impl<T: CausalTarget> StandardDecodeOps for CausalStandardOps<'_, T> {
     fn try_restore_prefix(
@@ -856,7 +922,20 @@ impl<T: CausalTarget> StandardDecodeOps for CausalStandardOps<'_, T> {
         prompt_ids: &[i32],
         need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        restore_prefix_or_reset(self.0, None, prompt_ids, need_logits)
+        let restore = restore_prefix_or_reset(self.target, None, prompt_ids, need_logits)?;
+        let required = required_cached_prefix_len(&self.multimodal_inputs);
+        if required > restore.cached_tokens {
+            return Err(EngineError::MultimodalPrefixEvicted {
+                required,
+                actual: restore.cached_tokens,
+            });
+        }
+        if !self.multimodal_inputs.is_empty() {
+            let inputs = std::mem::take(&mut self.multimodal_inputs);
+            self.target
+                .set_multimodal_inputs_slot(0, prompt_ids.len(), self.max_gen, inputs)?;
+        }
+        Ok(restore)
     }
     fn checkpoints(
         &self,
@@ -873,10 +952,11 @@ impl<T: CausalTarget> StandardDecodeOps for CausalStandardOps<'_, T> {
         compute_last: bool,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.0.prefill(tokens, pos_start, compute_last, want_logits)
+        self.target
+            .prefill(tokens, pos_start, compute_last, want_logits)
     }
     fn save_checkpoint(&mut self, prefix: &[i32], _next_tok: Option<i32>) {
-        let _ = self.0.save_prefix_checkpoint(prefix);
+        let _ = self.target.save_prefix_checkpoint(prefix);
     }
     fn decode_one(
         &mut self,
@@ -884,7 +964,7 @@ impl<T: CausalTarget> StandardDecodeOps for CausalStandardOps<'_, T> {
         pos: usize,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.0.decode_one(token_id, pos, want_logits)
+        self.target.decode_one(token_id, pos, want_logits)
     }
 }
 
@@ -919,15 +999,27 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
         &mut self,
         slot: usize,
         prompt_ids: &[i32],
+        _multimodal_spans: &[MultimodalSpanKey],
         need_logits: bool,
         _allow_l1: bool,
     ) -> Result<PrefixRestore, EngineError> {
         restore_prefix_or_reset(&mut self.target, Some(slot), prompt_ids, need_logits)
     }
+    fn set_multimodal_inputs_slot(
+        &mut self,
+        slot: usize,
+        prompt_len: usize,
+        max_gen: usize,
+        inputs: Vec<MultimodalEmbedding>,
+    ) -> Result<(), EngineError> {
+        self.target
+            .set_multimodal_inputs_slot(slot, prompt_len, max_gen, inputs)
+    }
     fn save_prefix_checkpoint_slot(
         &mut self,
         slot: usize,
         prompt_ids: &[i32],
+        _multimodal_spans: &[MultimodalSpanKey],
         _next_tok: Option<i32>,
         _cache_plan: &PromptCachePlan,
     ) -> Result<(), EngineError> {
@@ -1003,6 +1095,22 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
         let _ = self.target.enter_idle();
         Ok(out)
     }
+    fn handle_profile_decode_ops(
+        &mut self,
+        prompt_ids: &[i32],
+        warmup_steps: usize,
+        measure_steps: usize,
+        measured_d2d_bw_gb_s: f64,
+    ) -> Result<Option<OpProfileReport>, EngineError> {
+        let out = self.target.profile_decode_ops(
+            prompt_ids,
+            warmup_steps,
+            measure_steps,
+            measured_d2d_bw_gb_s,
+        )?;
+        let _ = self.target.enter_idle();
+        Ok(out)
+    }
     fn handle_custom(&mut self, ctrl: CausalCustomCmd<T>) {
         let _ = ctrl.reply.send((ctrl.func)(&mut self.target));
     }
@@ -1020,8 +1128,9 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
             metrics.cancelled = cancel.is_cancelled() || tx.is_closed();
             return Ok(metrics);
         }
+        let is_multimodal = !req.multimodal_inputs.is_empty();
         let full_logits = requires_full_logits(&req.sampling);
-        if !full_logits && self.target.has_custom_speculative() {
+        if !full_logits && !is_multimodal && self.target.has_custom_speculative() {
             let mut cb = |batch: &[i32]| {
                 send_stream_event(tx, TokenBatch::from_tokens(batch.to_vec()), cancel)
             };
@@ -1037,7 +1146,7 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
         if let Some(spec) = self
             .dflash2
             .as_mut()
-            .filter(|_| !full_logits && max_gen > 1)
+            .filter(|_| !full_logits && !is_multimodal && max_gen > 1)
         {
             run_dflash2_spec(
                 &mut self.target,
@@ -1050,8 +1159,14 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
             )
             .map_err(EngineError::into_server_error)?;
         } else {
-            run_standard_decode(
-                &mut CausalStandardOps(&mut self.target),
+            let mut mm_inputs = req.multimodal_inputs.clone();
+            mm_inputs.sort_by_key(|m| m.token_offset);
+            let run_res = run_standard_decode(
+                &mut CausalStandardOps {
+                    target: &mut self.target,
+                    multimodal_inputs: mm_inputs,
+                    max_gen,
+                },
                 &mut self.structured_cache,
                 req,
                 max_gen,
@@ -1059,7 +1174,11 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
                 cancel,
                 &mut metrics,
             )
-            .map_err(EngineError::into_server_error)?;
+            .map_err(EngineError::into_server_error);
+            if is_multimodal {
+                let _ = self.target.set_multimodal_inputs_slot(0, 0, 0, Vec::new());
+            }
+            run_res?;
         }
         Ok(metrics)
     }
@@ -1069,6 +1188,9 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
         max_gen: usize,
         should_yield: &mut dyn FnMut() -> bool,
     ) -> Result<B1SpecOutcome, EngineError> {
+        if !item.req.multimodal_inputs.is_empty() {
+            return Ok(B1SpecOutcome::FallbackToPool);
+        }
         if self.target.has_custom_speculative() {
             let mut metrics = GenMetrics::default();
             let mut cb = |batch: &[i32]| {
@@ -1232,6 +1354,22 @@ impl<T: CausalTarget> ManagedCausalEngine<T> {
         gen_steps: usize,
     ) -> Result<ParityOutput, EngineError> {
         self.actor.forward_greedy_parity(prompt_ids, gen_steps)
+    }
+
+    /// Runs a calibrated per-op GPU hardware timestamp waterfall across warm `M=1` decode steps.
+    pub fn profile_decode_ops(
+        &self,
+        prompt_ids: &[i32],
+        warmup_steps: usize,
+        measure_steps: usize,
+        measured_d2d_bw_gb_s: f64,
+    ) -> Result<Option<OpProfileReport>, EngineError> {
+        self.actor.profile_decode_ops(
+            prompt_ids,
+            warmup_steps,
+            measure_steps,
+            measured_d2d_bw_gb_s,
+        )
     }
 }
 
@@ -1445,6 +1583,39 @@ mod tests {
                 out_ids[i * LM_VERIFY_TOPK] = tokens[i] + 1;
             }
             Ok(())
+        }
+        fn profile_decode_ops(
+            &mut self,
+            prompt_ids: &[i32],
+            warmup_steps: usize,
+            measure_steps: usize,
+            measured_d2d_bw_gb_s: f64,
+        ) -> Result<Option<OpProfileReport>, EngineError> {
+            self.record("profile_decode_ops");
+            let mut bytes = [0u64; crate::telemetry::op_profiler::NUM_OP_CLASSES];
+            bytes[crate::telemetry::op_profiler::OpClass::AttnGqa as usize] = 64_000_000;
+            let ts = xedeek_l0::StepGpuTimestamps {
+                records: vec![xedeek_l0::KernelTimestampRecord {
+                    tag: crate::telemetry::op_profiler::OP_TAG_ATTN_GQA,
+                    kernel_name: "gqa_flash_decoding".into(),
+                    start_tick: 10,
+                    end_tick: 110,
+                    duration_ns: 1_000_000.0,
+                }],
+                gpu_span_ns: 1_000_000.0,
+                kernel_sum_ns: 1_000_000.0,
+                gpu_bubbles_ns: 0.0,
+                dropped_launches: 0,
+                timer_resolution: 19_200_000,
+                valid_bits: 32,
+            };
+            Ok(Some(crate::telemetry::op_profiler::aggregate_op_profile(
+                &[(1_200_000.0, ts)],
+                &bytes,
+                warmup_steps,
+                prompt_ids.len() + measure_steps.saturating_sub(measure_steps),
+                measured_d2d_bw_gb_s,
+            )))
         }
     }
 
@@ -1798,5 +1969,29 @@ mod tests {
         assert_eq!(counter.load(Ordering::Acquire), 1);
         drop(g2);
         assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn managed_causal_engine_routes_profile_decode_ops_on_gpu_thread() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut target = MockTarget::simple();
+        target.events = Some(Arc::clone(&events));
+        let eng = ManagedCausalEngine::new(target);
+
+        assert!(eng.profile_decode_ops(&[], 2, 4, 400.0).is_err());
+        let report = eng
+            .profile_decode_ops(&[10, 20, 30], 2, 8, 400.0)
+            .expect("profile rpc")
+            .expect("some report");
+        assert_eq!((report.warmup_steps, report.prompt_tokens), (2, 3));
+        assert_eq!(report.ops.len(), 1);
+        assert_eq!(report.ops[0].op_class, "attn_gqa");
+        assert!((report.ops[0].achieved_gb_s - 64.0).abs() < 1e-6);
+        let log = events.lock().unwrap();
+        assert_eq!(
+            log.iter().map(|(op, ..)| *op).collect::<Vec<_>>(),
+            vec!["profile_decode_ops", "enter_idle"]
+        );
+        assert_eq!(log[0].2.as_deref(), Some("xedeek-gpu"));
     }
 }

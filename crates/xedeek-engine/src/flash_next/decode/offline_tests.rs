@@ -221,7 +221,8 @@ impl FlashLayerBackend for FlashHarness {
             ws_arena,
             ws: self.ws,
             nvfp4_seq: None,
-            rope_addrs: (self.ws.rope_cos.addr(), self.ws.rope_sin.addr()),
+            rope_addrs_per_slot: [(self.ws.rope_cos.addr(), self.ws.rope_sin.addr());
+                crate::flash_next::model_types::MAX_FLASH_NEXT_BATCH_SIZE],
             kv_quant: KvQuantMode::Q8_0,
             gu_quant: ExpertQuant::W3A16G64,
             dn_quant: ExpertQuant::W4A16G128,

@@ -86,6 +86,19 @@ impl RewindKeepConfig {
         };
         (keep_tokens as f64) + 1e-12 >= (resident_len as f64) * ratio
     }
+
+    /// Returns `true` when both the `rewind_keep` policy thresholds and `layout`'s algebraic
+    /// state invariants permit an exact in-place rewind from `high_water_tokens` to `keep_tokens`.
+    #[must_use]
+    pub fn allows_state_rewind(
+        &self,
+        layout: &crate::state::StateLayout,
+        high_water_tokens: usize,
+        keep_tokens: usize,
+    ) -> bool {
+        self.allows_rewind(high_water_tokens, keep_tokens)
+            && layout.can_rewind_in_place(keep_tokens, high_water_tokens)
+    }
 }
 
 /// Outcome of evaluating live L1 VRAM residency against an incoming prompt.

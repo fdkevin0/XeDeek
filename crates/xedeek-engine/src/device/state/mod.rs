@@ -1,0 +1,869 @@
+//! Algebraic persistent-state descriptor IR (`StateLayout`) and materialized [`StateArena`].
+//!
+//! Classifies every model family's KV cache, recurrent state (GDN / GDP / PLE / SConv ring),
+//! and ephemeral scratch into three algebraic variants ([`StateKind`]). In-place L1 prefix rewind
+//! eligibility, full vs. wrapping-only prefix snapshot extents, and speculative rollback strategy
+//! are derived mathematically from the descriptor set rather than model-family branches.
+
+use std::borrow::Cow;
+
+use xedeek_core::arch::{AttnWindow, ModelPlan, ResidualSpec, ScheduleSpec, TokenMixerSpec};
+use xedeek_l0::{ArenaAlloc, ComputeSink, DeviceArena, L0Context};
+
+use crate::causal_target::DevSlice;
+use crate::kv::KV_PAGE_TOKENS;
+use crate::EngineError;
+
+/// Default SConv4 power-of-two ring slot capacity used by looped `AttnRes` models.
+pub const DEFAULT_SCONV_RING_SLOTS: usize = 16;
+
+/// Default paged SWA headroom tokens added above the active sliding window when sizing ring buffers.
+const DEFAULT_SWA_RING_HEADROOM_TOKENS: usize = 512;
+
+/// Ring-buffer geometry (`slots` total circular slots, `taps` causal lookback taps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RingGeom {
+    /// Total circular buffer capacity in tokens.
+    pub slots: usize,
+    /// Number of causal lookback positions required at a boundary (`>= 1`).
+    pub taps: usize,
+}
+
+impl RingGeom {
+    /// Returns `true` when all `taps - 1` causal history positions preceding `keep_tokens`
+    /// remain un-overwritten in the circular buffer after advancing to `high_water_tokens`.
+    #[must_use]
+    pub const fn is_intact(self, keep_tokens: usize, high_water_tokens: usize) -> bool {
+        if keep_tokens > high_water_tokens || self.slots == 0 {
+            return false;
+        }
+        if keep_tokens == high_water_tokens || high_water_tokens == 0 {
+            return true;
+        }
+        let needed_history = self.taps.saturating_sub(1);
+        high_water_tokens
+            <= keep_tokens
+                .saturating_sub(needed_history)
+                .saturating_add(self.slots)
+    }
+}
+
+/// Speculative verification rollback mechanism for a [`StateKind::RecurrentFixed`] state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RollbackKind {
+    /// Speculative verify rollback is not supported for this recurrent state.
+    None,
+    /// Double-buffered ping-pong swap between primary and shadow state (`flash_next` GDN/PLE).
+    PingPong,
+    /// Snapshot before verify and replay only the accepted token tail (`paged_causal` GDN).
+    SnapshotReplay,
+    /// Async D2D pre-step snapshots per verify position (`nemochonk` GDP).
+    PreStepSnapshots,
+    /// O(1) cursor rewind inside a power-of-two ring buffer (`inkling` SConv rings).
+    RingCursor,
+}
+
+/// Algebraic classification of a single state tensor group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StateKind {
+    /// Append-only (or ring-bounded SWA) paged/linear KV cache.
+    AppendOnlyPaged {
+        /// Logical tokens per page (`64` for paged KV, `1` for linear MLA/DSA/Inkling KV).
+        page_tokens: usize,
+        /// Bytes stored per token across this state's sub-tensors.
+        bytes_per_tok: usize,
+        /// Fixed ring capacity in tokens for sliding-window caches (`None` for full KV).
+        ring_cap: Option<usize>,
+        /// Active sliding-window attention span in tokens (`None` for full KV).
+        window: Option<usize>,
+        /// Signed token-length offset relative to trunk prefix length (e.g. `-1` for MTP DSA).
+        token_bias: isize,
+    },
+    /// Fixed-size recurrent state (GDN, GDP, PLE, or SConv ring).
+    RecurrentFixed {
+        /// Fixed byte length of this recurrent state per slot.
+        byte_len: usize,
+        /// Optional circular ring geometry when rewinding within ring bounds is exact.
+        ring: Option<RingGeom>,
+        /// Mechanism used to restore state on rejected speculative tokens.
+        rollback: RollbackKind,
+    },
+    /// Ephemeral scratch/workspace buffer excluded from prefix snapshots (`0 B`).
+    SlotEphemeral {
+        /// Reserved byte length for transient scratch state.
+        byte_len: usize,
+    },
+}
+
+impl StateKind {
+    /// Total bytes reserved per slot for this state under `max_ctx`.
+    #[must_use]
+    pub const fn reservation_bytes(self, max_ctx: usize) -> usize {
+        match self {
+            Self::AppendOnlyPaged {
+                page_tokens,
+                bytes_per_tok,
+                ring_cap,
+                ..
+            } => {
+                let cap = match ring_cap {
+                    Some(c) => c,
+                    None => max_ctx,
+                };
+                let page = if page_tokens == 0 { 1 } else { page_tokens };
+                cap.div_ceil(page)
+                    .saturating_mul(page)
+                    .saturating_mul(bytes_per_tok)
+            }
+            Self::RecurrentFixed { byte_len, .. } | Self::SlotEphemeral { byte_len } => byte_len,
+        }
+    }
+
+    /// Returns `true` when this state can be rewound in place from `high_water_tokens` back to
+    /// `keep_tokens` without restoring a host/NVMe snapshot.
+    #[must_use]
+    pub const fn can_rewind_in_place(self, keep_tokens: usize, high_water_tokens: usize) -> bool {
+        if keep_tokens > high_water_tokens {
+            return false;
+        }
+        match self {
+            Self::AppendOnlyPaged { ring_cap: None, .. } | Self::SlotEphemeral { .. } => true,
+            Self::AppendOnlyPaged {
+                ring_cap: Some(cap),
+                window,
+                ..
+            } => {
+                let taps = match window {
+                    Some(w) => w,
+                    None => cap,
+                };
+                RingGeom { slots: cap, taps }.is_intact(keep_tokens, high_water_tokens)
+            }
+            Self::RecurrentFixed {
+                ring: Some(geom), ..
+            } => geom.is_intact(keep_tokens, high_water_tokens),
+            Self::RecurrentFixed { ring: None, .. } => false,
+        }
+    }
+
+    /// Returns the number of bytes to copy from this state into a prefix snapshot at `prefix_len`.
+    #[must_use]
+    pub const fn snapshot_byte_len(
+        self,
+        prefix_len: usize,
+        max_ctx: usize,
+        mask: SnapshotMask,
+    ) -> usize {
+        match self {
+            Self::SlotEphemeral { .. } => 0,
+            Self::RecurrentFixed { byte_len, .. } => {
+                if prefix_len == 0 {
+                    0
+                } else {
+                    byte_len
+                }
+            }
+            Self::AppendOnlyPaged {
+                page_tokens,
+                bytes_per_tok,
+                ring_cap,
+                token_bias,
+                ..
+            } => {
+                let biased = (prefix_len as isize).saturating_add(token_bias);
+                if biased <= 0 {
+                    return 0;
+                }
+                let eff_tokens = biased as usize;
+                if let Some(cap) = ring_cap {
+                    let page = if page_tokens == 0 { 1 } else { page_tokens };
+                    cap.div_ceil(page)
+                        .saturating_mul(page)
+                        .saturating_mul(bytes_per_tok)
+                } else {
+                    if matches!(mask, SnapshotMask::WrappingOnly) {
+                        return 0;
+                    }
+                    let clamped = if eff_tokens < max_ctx {
+                        eff_tokens
+                    } else {
+                        max_ctx
+                    };
+                    let page = if page_tokens == 0 { 1 } else { page_tokens };
+                    clamped
+                        .div_ceil(page)
+                        .saturating_mul(page)
+                        .saturating_mul(bytes_per_tok)
+                }
+            }
+        }
+    }
+}
+
+/// Filter controlling which persistent states are included in prefix snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SnapshotMask {
+    /// Capture all persistent KV and recurrent state (excluding `SlotEphemeral`).
+    Full,
+    /// Capture only wrapping rings and fixed recurrent states, leaving unbounded full KV in VRAM.
+    WrappingOnly,
+}
+
+/// Model-wide speculative verification rollback plan derived algebraically from all descriptors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpecRollbackPlan {
+    /// No recurrent states exist; truncating append-only KV cursors is exact.
+    TruncateOnly,
+    /// All recurrent states are ring-buffered (`RingCursor`); O(1) cursor rewind is exact.
+    RingCursorRewind,
+    /// Recurrent states use double-buffered ping-pong swaps (`PingPong`).
+    PingPongSwap,
+    /// Recurrent states snapshot before verify and replay accepted tokens (`SnapshotReplay`).
+    SnapshotAndReplay,
+    /// Recurrent states capture async per-step pre-step snapshots (`PreStepSnapshots`).
+    PreStepSnapshots,
+    /// At least one recurrent state declares `RollbackKind::None`.
+    Unsupported,
+}
+
+/// Declarative description of one state allocation in [`StateLayout`] / [`StateArena`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateDescriptor {
+    /// Stable identifier (e.g. `"kv.v0"`, `"gdn.v1"`, `"mtp.dsa"`, `"workspace"`).
+    pub id: Cow<'static, str>,
+    /// Algebraic state kind governing rewind, snapshotting, and speculative rollback.
+    pub kind: StateKind,
+    /// `true` when allocated independently per active batch slot (`0..max_slots`).
+    pub per_slot: bool,
+    /// Logical visit index associated with this descriptor (`None` for global/shared buffers).
+    pub visit_idx: Option<usize>,
+    /// Reserved byte size per slot (or single shared allocation when `!per_slot`).
+    pub reserved_bytes_per_slot: usize,
+}
+
+/// One contiguous device slice and byte extent to copy during a prefix snapshot or restore.
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotSegment {
+    /// Index of the originating [`StateDescriptor`] in [`StateLayout::descriptors`].
+    pub descriptor_idx: usize,
+    /// Materialized device slice (`DevSlice::null()` when queried from an offline [`StateLayout`]).
+    pub slice: DevSlice,
+    /// Byte length to transfer from the start of `slice` (`> 0`).
+    pub byte_len: usize,
+    /// Algebraic kind of the originating descriptor.
+    pub kind: StateKind,
+}
+
+/// Offline descriptor-only state layout usable without a Level Zero device or materialized into
+/// a [`StateArena`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateLayout {
+    max_ctx: usize,
+    max_slots: usize,
+    descriptors: Vec<StateDescriptor>,
+}
+
+impl StateLayout {
+    /// Creates an empty [`StateLayout`] for `max_ctx` context tokens and `max_slots` batch slots.
+    pub fn new(max_ctx: usize, max_slots: usize) -> Result<Self, EngineError> {
+        if max_ctx == 0 || max_slots == 0 {
+            return Err(EngineError::InvalidKvPlan(
+                "StateLayout requires positive max_ctx and max_slots",
+            ));
+        }
+        Ok(Self {
+            max_ctx,
+            max_slots,
+            descriptors: Vec::new(),
+        })
+    }
+
+    /// Derives the complete algebraic [`StateLayout`] directly from a declarative [`ModelPlan`].
+    pub fn from_model_plan(
+        plan: &ModelPlan,
+        max_ctx: usize,
+        max_slots: usize,
+    ) -> Result<Self, EngineError> {
+        plan.validate()?;
+        let mut layout = Self::new(max_ctx, max_slots)?;
+        let visits = expand_schedule_visits(plan);
+        let is_wide_res = matches!(plan.residual, ResidualSpec::WideResidual { .. });
+        let is_dhc = matches!(plan.residual, ResidualSpec::DynamicHc { .. });
+        let is_looped = matches!(plan.schedule, ScheduleSpec::Looped { .. });
+
+        for (visit_idx, phys_l) in visits.into_iter().enumerate() {
+            let layer = &plan.layers[phys_l];
+            push_mixer_descriptors(
+                &mut layout,
+                visit_idx,
+                &layer.token_mixer,
+                (is_wide_res, is_dhc, is_looped),
+            );
+            if plan.sconv_taps > 0 {
+                let sconv_bytes = sconv_ring_bytes(plan, &layer.token_mixer);
+                layout.push(
+                    format!("sconv.v{visit_idx}"),
+                    StateKind::RecurrentFixed {
+                        byte_len: sconv_bytes,
+                        ring: Some(RingGeom {
+                            slots: DEFAULT_SCONV_RING_SLOTS,
+                            taps: plan.sconv_taps as usize,
+                        }),
+                        rollback: RollbackKind::RingCursor,
+                    },
+                    true,
+                    Some(visit_idx),
+                );
+            }
+        }
+
+        for &ple_l in &plan.ple_layers {
+            let ple_bytes = (plan.dims.hidden_size as usize) * 4 * 2;
+            layout.push(
+                format!("ple.l{ple_l}"),
+                StateKind::RecurrentFixed {
+                    byte_len: ple_bytes,
+                    ring: None,
+                    rollback: if is_dhc {
+                        RollbackKind::PingPong
+                    } else {
+                        RollbackKind::SnapshotReplay
+                    },
+                },
+                true,
+                Some(ple_l as usize),
+            );
+        }
+
+        if plan.mtp.depth > 0 && is_wide_res {
+            layout.push(
+                "mtp.dsa",
+                StateKind::AppendOnlyPaged {
+                    page_tokens: 1,
+                    bytes_per_tok: dsa_bytes_per_tok(256, 128),
+                    ring_cap: None,
+                    window: None,
+                    token_bias: -1,
+                },
+                true,
+                None,
+            );
+        }
+
+        // Reserve a shared ephemeral workspace descriptor so snapshots always verify 0-B exclusion.
+        let ws_bytes = (plan.dims.hidden_size as usize) * 2 * 4;
+        layout.push(
+            "workspace.ephemeral",
+            StateKind::SlotEphemeral { byte_len: ws_bytes },
+            false,
+            None,
+        );
+
+        Ok(layout)
+    }
+
+    /// Appends a [`StateDescriptor`] and returns its descriptor index.
+    pub fn push(
+        &mut self,
+        id: impl Into<Cow<'static, str>>,
+        kind: StateKind,
+        per_slot: bool,
+        visit_idx: Option<usize>,
+    ) -> usize {
+        let idx = self.descriptors.len();
+        let reserved_bytes_per_slot = kind.reservation_bytes(self.max_ctx);
+        self.descriptors.push(StateDescriptor {
+            id: id.into(),
+            kind,
+            per_slot,
+            visit_idx,
+            reserved_bytes_per_slot,
+        });
+        idx
+    }
+
+    /// Configured maximum context length in tokens.
+    #[must_use]
+    pub const fn max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+
+    /// Configured maximum concurrent batch slot count.
+    #[must_use]
+    pub const fn max_slots(&self) -> usize {
+        self.max_slots
+    }
+
+    /// All registered state descriptors in deterministic reservation order.
+    #[must_use]
+    pub fn descriptors(&self) -> &[StateDescriptor] {
+        &self.descriptors
+    }
+
+    /// Total logical byte footprint across all descriptors and slots (excluding arena alignment).
+    #[must_use]
+    pub fn total_reserved_bytes(&self) -> usize {
+        self.descriptors.iter().fold(0usize, |acc, d| {
+            let mult = if d.per_slot { self.max_slots } else { 1 };
+            acc.saturating_add(d.reserved_bytes_per_slot.saturating_mul(mult))
+        })
+    }
+
+    /// Returns `true` iff every descriptor in the layout supports exact in-place rewind from
+    /// `high_water_tokens` back to `keep_tokens`.
+    #[must_use]
+    pub fn can_rewind_in_place(&self, keep_tokens: usize, high_water_tokens: usize) -> bool {
+        if keep_tokens > high_water_tokens {
+            return false;
+        }
+        self.descriptors
+            .iter()
+            .all(|d| d.kind.can_rewind_in_place(keep_tokens, high_water_tokens))
+    }
+
+    /// Computes all non-empty snapshot segments for `slot` at `prefix_len` under `mask`.
+    ///
+    /// On an unmaterialized [`StateLayout`], each segment carries [`DevSlice::null()`].
+    #[must_use]
+    pub fn snapshot_segments(
+        &self,
+        slot: usize,
+        prefix_len: usize,
+        mask: SnapshotMask,
+    ) -> Vec<SnapshotSegment> {
+        if slot >= self.max_slots {
+            return Vec::new();
+        }
+        self.collect_snapshot_segments(prefix_len, mask, |_| DevSlice::null())
+    }
+
+    /// Sum of `byte_len` across [`Self::snapshot_segments`].
+    #[must_use]
+    pub fn snapshot_total_bytes(
+        &self,
+        slot: usize,
+        prefix_len: usize,
+        mask: SnapshotMask,
+    ) -> usize {
+        self.snapshot_segments(slot, prefix_len, mask)
+            .into_iter()
+            .fold(0usize, |acc, s| acc.saturating_add(s.byte_len))
+    }
+
+    /// Derives the speculative verification rollback plan across all registered descriptors.
+    #[must_use]
+    pub fn speculative_rollback_plan(&self) -> SpecRollbackPlan {
+        let mut saw_recurrent = false;
+        let mut has_pre_step = false;
+        let mut has_snap_replay = false;
+        let mut has_ping_pong = false;
+        for d in &self.descriptors {
+            if let StateKind::RecurrentFixed { rollback, .. } = d.kind {
+                saw_recurrent = true;
+                match rollback {
+                    RollbackKind::None => return SpecRollbackPlan::Unsupported,
+                    RollbackKind::PreStepSnapshots => has_pre_step = true,
+                    RollbackKind::SnapshotReplay => has_snap_replay = true,
+                    RollbackKind::PingPong => has_ping_pong = true,
+                    RollbackKind::RingCursor => {}
+                }
+            }
+        }
+        if !saw_recurrent {
+            SpecRollbackPlan::TruncateOnly
+        } else if has_pre_step {
+            SpecRollbackPlan::PreStepSnapshots
+        } else if has_snap_replay {
+            SpecRollbackPlan::SnapshotAndReplay
+        } else if has_ping_pong {
+            SpecRollbackPlan::PingPongSwap
+        } else {
+            SpecRollbackPlan::RingCursorRewind
+        }
+    }
+
+    /// Returns `true` when speculative verification must capture pre-step/pre-verify snapshots
+    /// of recurrent state before advancing the target.
+    #[must_use]
+    pub fn requires_pre_step_snapshot(&self) -> bool {
+        matches!(
+            self.speculative_rollback_plan(),
+            SpecRollbackPlan::PreStepSnapshots | SpecRollbackPlan::SnapshotAndReplay
+        )
+    }
+
+    /// Materializes every descriptor into one contiguous Level Zero [`DeviceArena`].
+    pub fn materialize(&self, ctx: &L0Context) -> Result<StateArena, EngineError> {
+        let (mut arena, allocs) = self.reserve_into_arena(DeviceArena::for_device(ctx))?;
+        arena.materialize(ctx)?;
+        resolve_state_arena(self.clone(), arena, allocs)
+    }
+
+    /// Offline materialization backed by synthetic virtual addresses starting at `base_addr`,
+    /// compatible with [`xedeek_l0::RecordingComputeSink`].
+    pub fn materialize_synthetic(&self, base_addr: u64) -> Result<StateArena, EngineError> {
+        let (mut arena, allocs) = self.reserve_into_arena(DeviceArena::new())?;
+        arena.materialize_synthetic(base_addr)?;
+        resolve_state_arena(self.clone(), arena, allocs)
+    }
+
+    fn reserve_into_arena(
+        &self,
+        mut arena: DeviceArena,
+    ) -> Result<(DeviceArena, Vec<Vec<ArenaAlloc>>), EngineError> {
+        let mut all_allocs = Vec::with_capacity(self.descriptors.len());
+        for d in &self.descriptors {
+            let n = if d.per_slot { self.max_slots } else { 1 };
+            let mut slot_allocs = Vec::with_capacity(n);
+            for _ in 0..n {
+                let alloc = if d.reserved_bytes_per_slot == 0 {
+                    crate::causal_target::ZERO_ALLOC
+                } else {
+                    arena.reserve(d.reserved_bytes_per_slot)?
+                };
+                slot_allocs.push(alloc);
+            }
+            all_allocs.push(slot_allocs);
+        }
+        Ok((arena, all_allocs))
+    }
+
+    fn collect_snapshot_segments(
+        &self,
+        prefix_len: usize,
+        mask: SnapshotMask,
+        mut slice_for: impl FnMut(usize) -> DevSlice,
+    ) -> Vec<SnapshotSegment> {
+        let mut out = Vec::new();
+        for (descriptor_idx, d) in self.descriptors.iter().enumerate() {
+            let byte_len = d.kind.snapshot_byte_len(prefix_len, self.max_ctx, mask);
+            if byte_len > 0 {
+                out.push(SnapshotSegment {
+                    descriptor_idx,
+                    slice: slice_for(descriptor_idx),
+                    byte_len,
+                    kind: d.kind,
+                });
+            }
+        }
+        out
+    }
+}
+
+/// Materialized [`DeviceArena`] paired with its algebraic [`StateLayout`] and per-slot [`DevSlice`]s.
+pub struct StateArena {
+    arena: DeviceArena,
+    layout: StateLayout,
+    slices: Vec<Vec<DevSlice>>,
+}
+
+impl StateArena {
+    /// Underlying algebraic [`StateLayout`].
+    #[must_use]
+    pub const fn layout(&self) -> &StateLayout {
+        &self.layout
+    }
+
+    /// Underlying materialized [`DeviceArena`].
+    #[must_use]
+    pub const fn arena(&self) -> &DeviceArena {
+        &self.arena
+    }
+
+    /// Mutable reference to the backing [`DeviceArena`] for DMA / `ComputeSink` operations.
+    pub fn arena_mut(&mut self) -> &mut DeviceArena {
+        &mut self.arena
+    }
+
+    /// Total bytes reserved inside the materialized [`DeviceArena`] (including alignment).
+    #[must_use]
+    pub fn total_reserved_bytes(&self) -> usize {
+        self.arena.total_reserved_bytes()
+    }
+
+    /// Looks up the materialized [`DevSlice`] for `(descriptor_idx, slot)`.
+    #[must_use]
+    pub fn slice(&self, descriptor_idx: usize, slot: usize) -> Option<DevSlice> {
+        let desc = self.layout.descriptors.get(descriptor_idx)?;
+        let idx = if desc.per_slot { slot } else { 0 };
+        self.slices.get(descriptor_idx)?.get(idx).copied()
+    }
+
+    /// Delegates to [`StateLayout::can_rewind_in_place`].
+    #[must_use]
+    pub fn can_rewind_in_place(&self, keep_tokens: usize, high_water_tokens: usize) -> bool {
+        self.layout
+            .can_rewind_in_place(keep_tokens, high_water_tokens)
+    }
+
+    /// Computes materialized snapshot segments for `slot` at `prefix_len` under `mask`.
+    #[must_use]
+    pub fn snapshot_segments(
+        &self,
+        slot: usize,
+        prefix_len: usize,
+        mask: SnapshotMask,
+    ) -> Vec<SnapshotSegment> {
+        if slot >= self.layout.max_slots {
+            return Vec::new();
+        }
+        self.layout
+            .collect_snapshot_segments(prefix_len, mask, |idx| {
+                self.slice(idx, slot).unwrap_or_else(DevSlice::null)
+            })
+    }
+
+    /// Delegates to [`StateLayout::requires_pre_step_snapshot`].
+    #[must_use]
+    pub fn requires_pre_step_snapshot(&self) -> bool {
+        self.layout.requires_pre_step_snapshot()
+    }
+
+    /// Delegates to [`StateLayout::speculative_rollback_plan`].
+    #[must_use]
+    pub fn speculative_rollback_plan(&self) -> SpecRollbackPlan {
+        self.layout.speculative_rollback_plan()
+    }
+
+    /// Appends an intra-arena D2D copy (`src -> dst`, `byte_len` bytes) to any [`ComputeSink`]
+    /// (live `ImmediateList`, `CommandListGraph`, or offline `RecordingComputeSink`).
+    pub fn copy_segment_d2d<S: ComputeSink>(
+        &mut self,
+        sink: &mut S,
+        dst: DevSlice,
+        src: DevSlice,
+        byte_len: usize,
+    ) -> Result<(), EngineError> {
+        if byte_len == 0 {
+            return Ok(());
+        }
+        sink.copy_d2d_arena(
+            &mut self.arena,
+            dst.alloc(),
+            dst.inner_off(),
+            src.alloc(),
+            src.inner_off(),
+            byte_len,
+            None,
+            &[],
+        )?;
+        Ok(())
+    }
+}
+
+fn resolve_state_arena(
+    layout: StateLayout,
+    arena: DeviceArena,
+    allocs: Vec<Vec<ArenaAlloc>>,
+) -> Result<StateArena, EngineError> {
+    let mut slices = Vec::with_capacity(allocs.len());
+    for slot_allocs in allocs {
+        let mut resolved = Vec::with_capacity(slot_allocs.len());
+        for alloc in slot_allocs {
+            let s = if alloc == crate::causal_target::ZERO_ALLOC {
+                DevSlice::null()
+            } else {
+                DevSlice::from_alloc(&arena, alloc)?
+            };
+            resolved.push(s);
+        }
+        slices.push(resolved);
+    }
+    Ok(StateArena {
+        arena,
+        layout,
+        slices,
+    })
+}
+
+fn expand_schedule_visits(plan: &ModelPlan) -> Vec<usize> {
+    match plan.schedule {
+        ScheduleSpec::Linear => (0..plan.layers.len()).collect(),
+        ScheduleSpec::Looped {
+            start,
+            end,
+            repeats,
+        } => {
+            let (s, e) = (start as usize, end as usize);
+            let mut visits = Vec::with_capacity(
+                s + (e - s) * (repeats as usize) + plan.layers.len().saturating_sub(e),
+            );
+            visits.extend(0..s);
+            for _ in 0..repeats {
+                visits.extend(s..e);
+            }
+            visits.extend(e..plan.layers.len());
+            visits
+        }
+    }
+}
+
+const fn q8_kv_bytes_per_tok(n_kv_heads: u32, head_dim: u32) -> usize {
+    let kv = n_kv_heads as usize;
+    let hd = head_dim as usize;
+    let groups = if hd / 32 == 0 { 1 } else { hd / 32 };
+    // K+V int8 payload + K+V FP16 per-32 scales.
+    kv * (2 * hd + 4 * groups)
+}
+
+const fn dsa_bytes_per_tok(head_dim: u32, idx_dim: u32) -> usize {
+    // FP16 K + FP16 V + FP16 Lightning Indexer K.
+    (2 * (head_dim as usize) + (idx_dim as usize)) * 2
+}
+
+const fn mla_bytes_per_tok(kv_lora_rank: u32, qk_rope_head_dim: u32) -> usize {
+    let rank = kv_lora_rank as usize;
+    let groups = if rank / 32 == 0 { 1 } else { rank / 32 };
+    // kv_c_i8 (rank) + kv_c_sc (groups * 2) + kv_k_pe (qk_rope_head_dim * 2).
+    rank + groups * 2 + (qk_rope_head_dim as usize) * 2
+}
+
+fn sconv_ring_bytes(plan: &ModelPlan, mixer: &TokenMixerSpec) -> usize {
+    let h = plan.dims.hidden_size as usize;
+    let kv_dim = match *mixer {
+        TokenMixerSpec::Gqa {
+            n_kv_heads,
+            head_dim,
+            ..
+        } => (n_kv_heads as usize) * (head_dim as usize),
+        _ => 0,
+    };
+    // 4 FP16 rings: attn_sconv [slots, h], mlp_sconv [slots, h], k_sconv & v_sconv [slots, kv_dim].
+    DEFAULT_SCONV_RING_SLOTS * 2 * (2 * h + 2 * kv_dim)
+}
+
+fn gqa_state_kind(
+    n_kv_heads: u32,
+    head_dim: u32,
+    window: AttnWindow,
+    qsa_indexer: bool,
+    (is_wide_res, is_dhc, is_looped): (bool, bool, bool),
+) -> StateKind {
+    let (page_tokens, bytes_per_tok, ring_cap, win_opt) = if is_wide_res && qsa_indexer {
+        (1, dsa_bytes_per_tok(head_dim, 128), None, None)
+    } else if is_looped {
+        let (rc, wo) = match window {
+            AttnWindow::Sliding(w) => (Some(w as usize), Some(w as usize)),
+            AttnWindow::Full => (None, None),
+        };
+        (1, q8_kv_bytes_per_tok(n_kv_heads, head_dim), rc, wo)
+    } else {
+        let (rc, wo) = match window {
+            AttnWindow::Sliding(w) => {
+                let swa = w as usize;
+                let cap = swa
+                    .saturating_add(DEFAULT_SWA_RING_HEADROOM_TOKENS)
+                    .div_ceil(KV_PAGE_TOKENS)
+                    * KV_PAGE_TOKENS;
+                (Some(cap), Some(swa))
+            }
+            AttnWindow::Full => (None, None),
+        };
+        let bpt = q8_kv_bytes_per_tok(n_kv_heads, head_dim)
+            + if is_dhc && qsa_indexer {
+                4 * 128 * 2
+            } else {
+                0
+            };
+        (KV_PAGE_TOKENS, bpt, rc, wo)
+    };
+    StateKind::AppendOnlyPaged {
+        page_tokens,
+        bytes_per_tok,
+        ring_cap,
+        window: win_opt,
+        token_bias: 0,
+    }
+}
+
+fn push_mixer_descriptors(
+    layout: &mut StateLayout,
+    visit_idx: usize,
+    mixer: &TokenMixerSpec,
+    flags: (bool, bool, bool),
+) {
+    let (_, is_dhc, _) = flags;
+    match *mixer {
+        TokenMixerSpec::Gqa {
+            n_kv_heads,
+            head_dim,
+            window,
+            qsa_indexer,
+            kv_source_layer: None,
+            ..
+        } => {
+            let kind = gqa_state_kind(n_kv_heads, head_dim, window, qsa_indexer, flags);
+            layout.push(format!("kv.v{visit_idx}"), kind, true, Some(visit_idx));
+        }
+        TokenMixerSpec::Gqa {
+            kv_source_layer: Some(_),
+            ..
+        } => {}
+        TokenMixerSpec::Mla {
+            kv_lora_rank,
+            qk_rope_head_dim,
+            ..
+        } => {
+            layout.push(
+                format!("mla_kv.v{visit_idx}"),
+                StateKind::AppendOnlyPaged {
+                    page_tokens: 1,
+                    bytes_per_tok: mla_bytes_per_tok(kv_lora_rank, qk_rope_head_dim),
+                    ring_cap: None,
+                    window: None,
+                    token_bias: 0,
+                },
+                true,
+                Some(visit_idx),
+            );
+        }
+        TokenMixerSpec::Gdn {
+            n_k_heads,
+            n_v_heads,
+            head_dim,
+            conv_k,
+            ..
+        } => {
+            let conv_ch = (2 * (n_k_heads as usize) + (n_v_heads as usize)) * (head_dim as usize);
+            let conv_bytes = conv_ch * (conv_k as usize).saturating_sub(1) * 2;
+            let rec_bytes = (n_v_heads as usize) * (head_dim as usize) * (head_dim as usize) * 4;
+            layout.push(
+                format!("gdn.v{visit_idx}"),
+                StateKind::RecurrentFixed {
+                    byte_len: conv_bytes + rec_bytes,
+                    ring: None,
+                    rollback: if is_dhc {
+                        RollbackKind::PingPong
+                    } else {
+                        RollbackKind::SnapshotReplay
+                    },
+                },
+                true,
+                Some(visit_idx),
+            );
+        }
+        TokenMixerSpec::Gdp {
+            n_heads,
+            qk_head_dim,
+            v_head_dim,
+            conv_k,
+        } => {
+            let conv_ch = (n_heads as usize) * (2 * (qk_head_dim as usize) + (v_head_dim as usize));
+            let conv_bytes = (conv_k as usize) * conv_ch * 2;
+            let rec_bytes = (n_heads as usize) * (qk_head_dim as usize) * (v_head_dim as usize) * 4;
+            layout.push(
+                format!("gdp.v{visit_idx}"),
+                StateKind::RecurrentFixed {
+                    byte_len: conv_bytes + rec_bytes,
+                    ring: None,
+                    rollback: RollbackKind::PreStepSnapshots,
+                },
+                true,
+                Some(visit_idx),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

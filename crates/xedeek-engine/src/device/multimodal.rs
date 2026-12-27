@@ -1,20 +1,47 @@
-//! Per-request multimodal embedding injection and exact interleaved M-RoPE tables
-//! for `qwen4_moe_vision` (`mrope_section = [11, 11, 10]`, `mrope_interleaved = true`).
+//! Per-slot residual-agnostic multimodal embedding injection and parameterized M-RoPE tables
+//! supporting both multi-stream HC models (e.g. Qwen4 `[11, 11, 10]` interleaved, 4 streams)
+//! and 1-stream standard models (e.g. Qwen3-VL / Qwen3.5-VL contiguous or interleaved).
 
 use xedeek_core::rope::compute_rope_inv_freq;
-use xedeek_hf::vision::{
-    build_mrope_position_ids, interleaved_mrope_axis_map, MropeAxis, MropeSegment,
-    QWEN4_MROPE_SECTION,
-};
-use xedeek_l0::{DeviceBuffer, ImmediateList, L0Context};
+use xedeek_core::ModelConfig;
+use xedeek_hf::vision::{build_mrope_position_ids, mrope_axis_map, MropeAxis, MropeSegment};
+use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 use xedeek_runtime::api::{MultimodalEmbedding, MultimodalPayload};
 
-use crate::causal_target::upload_buf;
+use crate::causal_target::{upload_buf, DevSlice};
 use crate::EngineError;
 
 const SPATIAL_MERGE_SIZE: u32 = 2;
 
-/// Active per-request multimodal state for M-RoPE cos/sin tables and visual embedding overlay.
+/// Residual-stream and M-RoPE axis layout geometry for a multimodal model family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MultimodalGeometry {
+    /// 3-axis `[T, H, W]` rotary pair counts whose sum must equal `half_rot`.
+    pub(crate) mrope_section: [usize; 3],
+    /// `true` for interleaved `(T, H, W, ...)` pairs (Qwen4 / Qwen3.5-VL); `false` for contiguous blocks.
+    pub(crate) mrope_interleaved: bool,
+    /// Parallel residual streams per token (`4` for HC-4, `1` for standard single-stream residual).
+    pub(crate) residual_streams: usize,
+}
+
+impl MultimodalGeometry {
+    /// Builds [`MultimodalGeometry`] from `cfg.mixer` M-RoPE settings and `residual_streams`.
+    #[must_use]
+    pub(crate) const fn from_config(cfg: &ModelConfig, residual_streams: usize) -> Self {
+        let [t, h, w] = cfg.mixer.mrope_section;
+        Self {
+            mrope_section: [t as usize, h as usize, w as usize],
+            mrope_interleaved: cfg.mixer.mrope_interleaved,
+            residual_streams: if residual_streams == 0 {
+                1
+            } else {
+                residual_streams
+            },
+        }
+    }
+}
+
+/// Active per-slot multimodal state for M-RoPE cos/sin tables and visual embedding overlay.
 pub(crate) struct ActiveMultimodalState {
     pub(crate) inputs: Vec<MultimodalEmbedding>,
     d_rope_cos: DeviceBuffer,
@@ -25,6 +52,7 @@ pub(crate) struct ActiveMultimodalState {
     pub(crate) rope_delta: i32,
     half_rot: usize,
     rope_theta: f32,
+    residual_streams: usize,
 }
 
 #[inline]
@@ -60,21 +88,30 @@ pub(crate) fn required_cached_prefix_len(inputs: &[MultimodalEmbedding]) -> usiz
         .unwrap_or(0)
 }
 
-/// Validates multimodal inputs, builds `(cos_bytes, sin_bytes)` for `0..cap_tokens`,
+/// Validates multimodal inputs, builds `(cos_bytes, sin_bytes)` for `0..shape.cap_tokens`,
 /// and returns `(cos_bytes, sin_bytes, rope_delta)`.
 pub(crate) fn build_mrope_cos_sin_tables(
-    prompt_len: usize,
-    cap_tokens: usize,
-    half_rot: usize,
-    rope_theta: f32,
-    hidden_size: usize,
+    shape: MropeShape,
     inputs: &[MultimodalEmbedding],
 ) -> Result<(Vec<u8>, Vec<u8>, i32), EngineError> {
-    let axis_map = interleaved_mrope_axis_map(QWEN4_MROPE_SECTION);
+    let MropeShape {
+        prompt_len,
+        cap_tokens,
+        half_rot,
+        rope_theta,
+        hidden_size,
+        geom,
+    } = shape;
     let err = |m: String| Err(EngineError::Runtime(m));
+    if geom.residual_streams == 0 {
+        return err("M-RoPE residual_streams must be >= 1".into());
+    }
+    let axis_map = mrope_axis_map(geom.mrope_section, geom.mrope_interleaved);
     if half_rot != axis_map.len() {
         return err(format!(
-            "interleaved M-RoPE requires half_rot={} (got {half_rot})",
+            "M-RoPE section {:?} (interleaved={}) requires half_rot={} (got {half_rot})",
+            geom.mrope_section,
+            geom.mrope_interleaved,
             axis_map.len()
         ));
     }
@@ -162,8 +199,8 @@ pub(crate) fn build_mrope_cos_sin_tables(
     Ok((cos, sin, pos_ids.rope_delta))
 }
 
-/// Overwrites the 4 replicated Hyper-Connection streams in `dst_hc_bytes` for any token
-/// in `[pos_start .. pos_start + m)` that falls inside a multimodal image span.
+/// Overwrites `residual_streams` replicated streams in `dst_bytes` (`[m, residual_streams, hidden]`
+/// FP16) for any token in `[pos_start .. pos_start + m)` that falls inside a multimodal image span.
 ///
 /// Rejects any chunk that overlaps a [`MultimodalPayload::CachedPrefixSkip`] span as
 /// defense-in-depth against unprefilled skipped images.
@@ -172,8 +209,14 @@ pub(crate) fn overlay_multimodal_embeddings(
     pos_start: usize,
     m: usize,
     hidden: usize,
-    dst_hc_bytes: &mut [u8],
+    residual_streams: usize,
+    dst_bytes: &mut [u8],
 ) -> Result<(), EngineError> {
+    if residual_streams == 0 {
+        return Err(EngineError::Runtime(
+            "overlay_multimodal_embeddings requires residual_streams >= 1".into(),
+        ));
+    }
     let (emb_b, chunk_end) = (hidden * 2, pos_start.saturating_add(m));
     for mm in inputs {
         let span_end = mm.token_offset.saturating_add(mm.num_tokens());
@@ -192,16 +235,16 @@ pub(crate) fn overlay_multimodal_embeddings(
         for gpos in ov_s..ov_e {
             let (ti, vi) = (gpos - pos_start, gpos - mm.token_offset);
             let src = &raw[vi * emb_b..(vi + 1) * emb_b];
-            for s in 0..4 {
-                let b = (ti * 4 + s) * emb_b;
-                dst_hc_bytes[b..b + emb_b].copy_from_slice(src);
+            for s in 0..residual_streams {
+                let b = (ti * residual_streams + s) * emb_b;
+                dst_bytes[b..b + emb_b].copy_from_slice(src);
             }
         }
     }
     Ok(())
 }
 
-/// Geometry required to build interleaved M-RoPE cos/sin tables for a multimodal request.
+/// Geometry required to build M-RoPE cos/sin tables for a multimodal request.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MropeShape {
     pub(crate) prompt_len: usize,
@@ -209,6 +252,7 @@ pub(crate) struct MropeShape {
     pub(crate) half_rot: usize,
     pub(crate) rope_theta: f32,
     pub(crate) hidden_size: usize,
+    pub(crate) geom: MultimodalGeometry,
 }
 
 impl ActiveMultimodalState {
@@ -225,14 +269,7 @@ impl ActiveMultimodalState {
         mut inputs: Vec<MultimodalEmbedding>,
     ) -> Result<Self, EngineError> {
         inputs.sort_by_key(|m| m.token_offset);
-        let (cos_bytes, sin_bytes, rope_delta) = build_mrope_cos_sin_tables(
-            shape.prompt_len,
-            shape.cap_tokens,
-            shape.half_rot,
-            shape.rope_theta,
-            shape.hidden_size,
-            &inputs,
-        )?;
+        let (cos_bytes, sin_bytes, rope_delta) = build_mrope_cos_sin_tables(shape, &inputs)?;
         let (d_rope_cos, d_rope_sin) = (
             upload_buf(ctx, list, &cos_bytes)?,
             upload_buf(ctx, list, &sin_bytes)?,
@@ -247,6 +284,7 @@ impl ActiveMultimodalState {
             rope_delta,
             half_rot: shape.half_rot,
             rope_theta: shape.rope_theta,
+            residual_streams: shape.geom.residual_streams,
         })
     }
 
@@ -281,7 +319,47 @@ impl ActiveMultimodalState {
         hidden: usize,
         dst: &mut [u8],
     ) -> Result<(), EngineError> {
-        overlay_multimodal_embeddings(&self.inputs, pos_start, m, hidden, dst)
+        overlay_multimodal_embeddings(
+            &self.inputs,
+            pos_start,
+            m,
+            hidden,
+            self.residual_streams,
+            dst,
+        )
+    }
+
+    /// Stages 1-stream FP16 token embeddings, overlays active visual embeddings at `pos_start`,
+    /// and uploads `[toks.len(), hidden]` FP16 directly to `d_residual`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors stage_embed_to_dev arguments for 1-stream multimodal upload"
+    )]
+    pub(crate) fn stage_1stream_to_dev(
+        &self,
+        embed_mmap: &[u8],
+        vocab_size: u32,
+        hidden: usize,
+        toks: &[i32],
+        pos_start: usize,
+        stage: &mut PinnedHostBuffer,
+        ws_arena: &mut DeviceArena,
+        list: &mut ImmediateList,
+        d_residual: DevSlice,
+    ) -> Result<(), EngineError> {
+        let (row_b, vmax) = (hidden * 2, vocab_size.saturating_sub(1) as i32);
+        let bytes = toks.len() * row_b;
+        let dst = &mut stage.as_bytes_mut()[..bytes];
+        for (ti, &tok) in toks.iter().enumerate() {
+            let off = (tok.clamp(0, vmax) as usize) * row_b;
+            let src = embed_mmap
+                .get(off..off + row_b)
+                .ok_or_else(|| EngineError::Runtime("embed_tokens slice out of bounds".into()))?;
+            dst[ti * row_b..(ti + 1) * row_b].copy_from_slice(src);
+        }
+        self.overlay_embeddings(pos_start, toks.len(), hidden, dst)?;
+        d_residual.copy_h2d(ws_arena, list, stage, 0, bytes, None, &[])?;
+        Ok(())
     }
 }
 
@@ -289,7 +367,39 @@ impl ActiveMultimodalState {
 mod tests {
     use std::sync::Arc;
 
+    use xedeek_hf::vision::QWEN4_MROPE_SECTION;
+
     use super::*;
+
+    const QWEN4_GEOM: MultimodalGeometry = MultimodalGeometry {
+        mrope_section: QWEN4_MROPE_SECTION,
+        mrope_interleaved: true,
+        residual_streams: 4,
+    };
+
+    const QWEN3_VL_GEOM: MultimodalGeometry = MultimodalGeometry {
+        mrope_section: [16, 24, 24],
+        mrope_interleaved: false,
+        residual_streams: 1,
+    };
+
+    fn shape(
+        prompt_len: usize,
+        cap_tokens: usize,
+        half_rot: usize,
+        rope_theta: f32,
+        hidden_size: usize,
+        geom: MultimodalGeometry,
+    ) -> MropeShape {
+        MropeShape {
+            prompt_len,
+            cap_tokens,
+            half_rot,
+            rope_theta,
+            hidden_size,
+            geom,
+        }
+    }
 
     fn encoded_mm(offset: usize, grid_thw: [u32; 3], data: Vec<u16>) -> MultimodalEmbedding {
         MultimodalEmbedding {
@@ -314,7 +424,8 @@ mod tests {
         let mm = encoded_mm(2, [1, 4, 6], vec![0u16; 24]);
         let theta = 10_000_000.0_f32;
         let (cos_b, sin_b, delta) =
-            build_mrope_cos_sin_tables(10, 13, 32, theta, 4, &[mm]).expect("build");
+            build_mrope_cos_sin_tables(shape(10, 13, 32, theta, 4, QWEN4_GEOM), &[mm])
+                .expect("build");
         assert_eq!(delta, -3);
         let (cos, sin): (&[f32], &[f32]) =
             (bytemuck::cast_slice(&cos_b), bytemuck::cast_slice(&sin_b));
@@ -329,8 +440,42 @@ mod tests {
     }
 
     #[test]
+    fn mrope_tables_support_contiguous_qwen3_vl_and_1_stream_overlay() {
+        let mm = encoded_mm(
+            2,
+            [1, 4, 6],
+            vec![101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112],
+        );
+        let theta = 1_000_000.0_f32;
+        let (cos_b, sin_b, delta) = build_mrope_cos_sin_tables(
+            shape(10, 12, 64, theta, 2, QWEN3_VL_GEOM),
+            std::slice::from_ref(&mm),
+        )
+        .expect("build contiguous 1-stream");
+        assert_eq!(delta, -3);
+        let (cos, sin): (&[f32], &[f32]) =
+            (bytemuck::cast_slice(&cos_b), bytemuck::cast_slice(&sin_b));
+        assert_eq!((cos.len(), sin.len()), (12 * 64, 12 * 64));
+        // Token 6 is vision (t=0, h=1, w=1) -> pos=(2, 3, 3): pair 0 is T, pair 16 is H, pair 40 is W.
+        let f16 = 1.0_f64 / f64::from(theta).powf(32.0 / 128.0);
+        let f40 = 1.0_f64 / f64::from(theta).powf(80.0 / 128.0);
+        assert!((cos[6 * 64] - 2.0_f64.cos() as f32).abs() < 1e-6);
+        assert!((cos[6 * 64 + 16] - (3.0 * f16).cos() as f32).abs() < 1e-6);
+        assert!((cos[6 * 64 + 40] - (3.0 * f40).cos() as f32).abs() < 1e-6);
+        assert!((sin[10 * 64 + 16] - (7.0 * f16).sin() as f32).abs() < 1e-6);
+
+        // 1-stream overlay writes only the exact overlapping rows [pos 2..4) inside chunk [1..5).
+        let mut buf = vec![9u16; 8];
+        overlay_multimodal_embeddings(&[mm], 1, 4, 2, 1, bytemuck::cast_slice_mut(&mut buf))
+            .expect("1-stream overlay");
+        assert_eq!(&buf[0..2], &[9, 9]);
+        assert_eq!(&buf[2..8], &[101, 102, 103, 104, 105, 106]);
+    }
+
+    #[test]
     fn cached_prefix_skip_produces_bitwise_identical_mrope_tables_and_delta() {
         let theta = 10_000_000.0_f32;
+        let sh = shape(18, 24, 32, theta, 4, QWEN4_GEOM);
         let full_encoded = [
             encoded_mm(2, [1, 4, 6], vec![1u16; 24]),
             encoded_mm(12, [1, 2, 4], vec![2u16; 8]),
@@ -341,9 +486,9 @@ mod tests {
         ];
         let all_skip = [skipped_mm(2, [1, 4, 6]), skipped_mm(12, [1, 2, 4])];
 
-        let ref_out = build_mrope_cos_sin_tables(18, 24, 32, theta, 4, &full_encoded).unwrap();
-        let mixed_out = build_mrope_cos_sin_tables(18, 24, 32, theta, 4, &mixed_skip).unwrap();
-        let skip_out = build_mrope_cos_sin_tables(18, 24, 32, theta, 4, &all_skip).unwrap();
+        let ref_out = build_mrope_cos_sin_tables(sh, &full_encoded).unwrap();
+        let mixed_out = build_mrope_cos_sin_tables(sh, &mixed_skip).unwrap();
+        let skip_out = build_mrope_cos_sin_tables(sh, &all_skip).unwrap();
 
         assert_eq!(mixed_out, ref_out);
         assert_eq!(skip_out, ref_out);
@@ -356,7 +501,7 @@ mod tests {
     fn overlay_embeddings_overwrites_exact_hc_streams_across_chunk_boundary() {
         let mm = encoded_mm(1, [1, 2, 4], vec![11, 12, 21, 22]);
         let mut buf = vec![0u16; 16];
-        overlay_multimodal_embeddings(&[mm], 2, 2, 2, bytemuck::cast_slice_mut(&mut buf))
+        overlay_multimodal_embeddings(&[mm], 2, 2, 2, 4, bytemuck::cast_slice_mut(&mut buf))
             .expect("encoded overlay succeeds");
         assert_eq!(&buf[0..8], &[21, 22, 21, 22, 21, 22, 21, 22]);
         assert_eq!(&buf[8..16], &[0; 8]);
@@ -374,6 +519,7 @@ mod tests {
             5,
             2,
             2,
+            4,
             bytemuck::cast_slice_mut(&mut buf),
         )
         .expect("disjoint chunk succeeds");
@@ -386,6 +532,7 @@ mod tests {
             3,
             2,
             2,
+            4,
             bytemuck::cast_slice_mut(&mut buf),
         )
         .unwrap_err();
@@ -396,8 +543,15 @@ mod tests {
     fn overlay_embeddings_handles_usize_max_pos_without_overflow() {
         let mm = encoded_mm(0, [1, 2, 2], vec![7, 8]);
         let mut buf = vec![0u16; 16];
-        overlay_multimodal_embeddings(&[mm], usize::MAX, 2, 2, bytemuck::cast_slice_mut(&mut buf))
-            .expect("non-overlapping max pos");
+        overlay_multimodal_embeddings(
+            &[mm],
+            usize::MAX,
+            2,
+            2,
+            4,
+            bytemuck::cast_slice_mut(&mut buf),
+        )
+        .expect("non-overlapping max pos");
         assert_eq!(buf, vec![0u16; 16]);
     }
 }

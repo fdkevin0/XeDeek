@@ -37,7 +37,7 @@ fn prefill_checkpoints(
     allow_nvme: bool,
 ) -> Result<usize, EngineError> {
     let mut off = restored_len;
-    if model.active_multimodal.is_none() {
+    if !model.has_active_multimodal_slot(0) {
         for cp in model.prefill_plan.checkpoints(
             prompt_ids.len(),
             restored_len,
@@ -117,7 +117,7 @@ where
     if req.prompt_ids.is_empty() || req.max_new_tokens == 0 {
         return Ok(SpecRunOutcome::Finished(SpecRunOutput::default()));
     }
-    let is_multimodal = model.active_multimodal.is_some();
+    let is_multimodal = model.has_active_multimodal_slot(0);
     let pure_greedy = req.sampling.is_pure_greedy();
     let allow_nvme = !is_multimodal && cache.effective_allow_nvme(req.cache_plan);
     let prior_lcp = if is_multimodal {

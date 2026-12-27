@@ -51,6 +51,8 @@ pub(crate) mod ple;
 pub mod policy;
 pub(crate) mod prefix_cache;
 pub(crate) mod spec_driver;
+#[path = "device/state/mod.rs"]
+pub mod state;
 pub(crate) mod telemetry;
 
 pub use models::{cpu_ref, gpt_oss, inkling, mla_moe, nemochonk, paged_causal};
@@ -59,7 +61,8 @@ pub use causal_actor::{
     GptOssRunner, ManagedCausalEngine, MlaMoeRunner, NemoChonkRunner, PagedCausalRunner,
 };
 pub use causal_target::{
-    CausalTarget, CustomSpecOutput, ParityOutput, PrefixRestore, SpeculativeStats, MAX_VERIFY_M,
+    CausalTarget, CustomSpecOutput, DevSlice, ParityOutput, PrefixRestore, SpeculativeStats,
+    MAX_VERIFY_M,
 };
 pub use drafters::qwen4_mtp::spec_decode;
 pub use flash_next::decode::{

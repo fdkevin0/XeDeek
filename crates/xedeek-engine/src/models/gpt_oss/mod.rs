@@ -17,6 +17,7 @@ use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
 use crate::models::causal::run_prefill_chunks;
 use crate::moe::{moe_meta_bytes, resident_prefill_max_groups, HotExpertSlices, MoeDeviceScratch};
+use crate::telemetry::op_profiler::{OpClass, NUM_OP_CLASSES};
 use crate::EngineError;
 
 pub(crate) const GPT_OSS_PREFILL_CHUNK_M: usize = 256;
@@ -210,6 +211,41 @@ impl GptOssTarget {
     pub const fn max_ctx(&self) -> usize {
         self.max_ctx
     }
+
+    fn compute_op_bytes_per_tok(&self, pos: usize) -> [u64; NUM_OP_CLASSES] {
+        let mut b = [0u64; NUM_OP_CLASSES];
+        let (h, ne, tk) = (
+            u64::from(self.cfg.hidden_size),
+            u64::from(self.cfg.moe.num_experts).max(1),
+            u64::from(self.cfg.moe.num_experts_per_tok),
+        );
+        let kv_per_tok =
+            2 * u64::from(self.cfg.num_key_value_heads) * (GPT_OSS_HEAD_DIM as u64 + 4);
+        for lw in &self.layers {
+            let span = match lw.window {
+                GptOssAttnWindow::Full => (pos + 1) as u64,
+                GptOssAttnWindow::Sliding { window, .. } => ((pos + 1).min(window as usize)) as u64,
+            };
+            b[OpClass::NormResidual as usize] +=
+                DevSlice::total_bytes(&[lw.input_ln, lw.post_ln]) + 8 * h;
+            b[OpClass::AttnGqa as usize] += lw.qkv.vram_bytes()
+                + lw.o_proj.vram_bytes()
+                + DevSlice::total_bytes(&[lw.qkv_bias, lw.o_bias, lw.sinks])
+                + span * kv_per_tok;
+            b[OpClass::MoeRouterPack as usize] +=
+                DevSlice::total_bytes(&[lw.router_w, lw.router_bias]);
+            let gu_all =
+                DevSlice::total_bytes(&[lw.experts.gu_qw, lw.experts.gu_sc, lw.experts_gu_bias]);
+            let dn_all =
+                DevSlice::total_bytes(&[lw.experts.dn_qw, lw.experts.dn_sc, lw.experts_dn_bias]);
+            b[OpClass::MoeW3Gu as usize] += (gu_all / ne) * tk;
+            b[OpClass::MoeW4Dn as usize] += (dn_all / ne) * tk;
+        }
+        b[OpClass::NormResidual as usize] += DevSlice::total_bytes(&[self.final_norm]) + 4 * h;
+        b[OpClass::LmHeadArgmax as usize] +=
+            self.lm_head.vram_bytes() + 4 * u64::from(self.cfg.active_lm_head_vocab);
+        b
+    }
 }
 
 impl CausalTarget for GptOssTarget {
@@ -235,6 +271,7 @@ impl CausalTarget for GptOssTarget {
             })
         });
         decode_one(self, tok, pos, wl => self.forward_chunk(&[tok], pos, true, wl));
+        profile_decode_ops(self => runtime, Self::compute_op_bytes_per_tok);
     }
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {

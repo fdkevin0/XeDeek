@@ -315,6 +315,8 @@ pub(crate) struct RawRopeConfig {
     pub(crate) truncate: Option<bool>,
     pub(crate) mscale: Option<f32>,
     pub(crate) mscale_all_dim: Option<f32>,
+    pub(crate) mrope_section: Option<[u32; 3]>,
+    pub(crate) mrope_interleaved: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]

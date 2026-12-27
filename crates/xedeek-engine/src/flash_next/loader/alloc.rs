@@ -102,6 +102,7 @@ pub(crate) fn alloc_kv_and_slots(
             qsa_k_idx: ki,
             ple_conv_hist: ph,
             tok_hist: [0, 0],
+            active_multimodal: None,
         });
     }
     if !plan.host_sparse_kv {

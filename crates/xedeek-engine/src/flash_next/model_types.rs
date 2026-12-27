@@ -16,7 +16,7 @@ use crate::kv::tiered::host_sparse::{FlashNextKvPool, QsaHostSparseKv};
 use crate::model_loader::flash_budget::BaseWsSlices;
 pub(crate) use crate::moe::SharedExpertWeights;
 use crate::moe::{HotExpertSlices, LblHostWorkspace, MoeExecutor};
-use crate::multimodal::{ActiveMultimodalState, MropeShape};
+use crate::multimodal::{ActiveMultimodalState, MropeShape, MultimodalGeometry};
 use crate::ple::table::PleTableState;
 use crate::telemetry::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::EngineError;
@@ -233,6 +233,7 @@ pub(crate) struct SlotState {
     pub(crate) qsa_k_idx: Vec<DevSlice>,
     pub(crate) ple_conv_hist: DevSlice,
     pub(crate) tok_hist: [i32; 2],
+    pub(crate) active_multimodal: Option<ActiveMultimodalState>,
 }
 
 impl SlotState {
@@ -311,7 +312,6 @@ pub struct LoadedModel {
     /// Maximum concurrent continuous-batching slots (`1..=8`).
     pub max_batch_size: usize,
     pub(crate) batch_scratch: Option<BatchDecodeScratch>,
-    pub(crate) active_multimodal: Option<ActiveMultimodalState>,
     /// Model cold-load duration in milliseconds.
     pub load_ms: f64,
 }
@@ -376,21 +376,52 @@ impl LoadedModel {
 
     #[inline]
     #[must_use]
-    pub(crate) fn rope_addrs(&self) -> (u64, u64) {
-        self.active_multimodal.as_ref().map_or(
-            (self.ws.rope_cos.addr(), self.ws.rope_sin.addr()),
-            ActiveMultimodalState::rope_addrs,
-        )
+    pub(crate) fn rope_addrs_slot(&self, slot: usize) -> (u64, u64) {
+        self.slots
+            .get(slot)
+            .and_then(|s| s.active_multimodal.as_ref())
+            .map_or(
+                (self.ws.rope_cos.addr(), self.ws.rope_sin.addr()),
+                ActiveMultimodalState::rope_addrs,
+            )
     }
 
-    pub(crate) fn set_multimodal_inputs(
+    #[inline]
+    #[must_use]
+    pub(crate) fn rope_addrs_all_slots(&self) -> [(u64, u64); MAX_FLASH_NEXT_BATCH_SIZE] {
+        let base = (self.ws.rope_cos.addr(), self.ws.rope_sin.addr());
+        let mut out = [base; MAX_FLASH_NEXT_BATCH_SIZE];
+        for (dst, s) in out.iter_mut().zip(&self.slots) {
+            if let Some(ref mm) = s.active_multimodal {
+                *dst = mm.rope_addrs();
+            }
+        }
+        out
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_active_multimodal_slot(&self, slot: usize) -> bool {
+        self.slots
+            .get(slot)
+            .is_some_and(|s| s.active_multimodal.is_some())
+    }
+
+    pub(crate) fn set_multimodal_inputs_slot(
         &mut self,
+        slot: usize,
         prompt_len: usize,
         max_gen: usize,
         inputs: Vec<xedeek_runtime::api::MultimodalEmbedding>,
     ) -> Result<(), EngineError> {
+        if slot >= self.slots.len() {
+            return Err(EngineError::Runtime(format!(
+                "multimodal slot {slot} out of bounds (max={})",
+                self.slots.len()
+            )));
+        }
         if inputs.is_empty() {
-            self.active_multimodal = None;
+            self.slots[slot].active_multimodal = None;
             return Ok(());
         }
         if prompt_len > self.max_ctx {
@@ -407,6 +438,10 @@ impl LoadedModel {
         let cap_tokens = prompt_len
             .saturating_add(max_gen.min(4096))
             .clamp(prompt_len, self.max_ctx);
+        let geom = MultimodalGeometry::from_config(
+            &self.config,
+            self.config.residual.hc_count.max(1) as usize,
+        );
         let ctx = self.runtime.context().clone();
         let list = self.runtime.compute()?;
         let mm = ActiveMultimodalState::build(
@@ -418,11 +453,21 @@ impl LoadedModel {
                 half_rot,
                 rope_theta: self.config.rope_theta,
                 hidden_size: self.config.hidden_size as usize,
+                geom,
             },
             inputs,
         )?;
-        self.active_multimodal = Some(mm);
+        self.slots[slot].active_multimodal = Some(mm);
         Ok(())
+    }
+
+    pub(crate) fn set_multimodal_inputs(
+        &mut self,
+        prompt_len: usize,
+        max_gen: usize,
+        inputs: Vec<xedeek_runtime::api::MultimodalEmbedding>,
+    ) -> Result<(), EngineError> {
+        self.set_multimodal_inputs_slot(0, prompt_len, max_gen, inputs)
     }
 
     pub(crate) fn ple_overlap_active(&self) -> bool {
@@ -430,19 +475,28 @@ impl LoadedModel {
         l >= 1 && l < self.layers.len() && self.ple.is_some() && self.layers[l].attn_hc.dhc.active
     }
 
-    pub(crate) fn ensure_mrope_pos(&mut self, end_pos: usize) -> Result<(), EngineError> {
+    pub(crate) fn ensure_mrope_pos_slot(
+        &mut self,
+        slot: usize,
+        end_pos: usize,
+    ) -> Result<(), EngineError> {
         if self
-            .active_multimodal
-            .as_ref()
+            .slots
+            .get(slot)
+            .and_then(|s| s.active_multimodal.as_ref())
             .is_some_and(|mm| end_pos > mm.cap_tokens)
         {
             let ctx = self.runtime.context().clone();
             let list = self.runtime.compute()?;
-            if let Some(ref mut mm) = self.active_multimodal {
+            if let Some(ref mut mm) = self.slots[slot].active_multimodal {
                 mm.ensure_capacity(&ctx, list, end_pos)?;
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn ensure_mrope_pos(&mut self, end_pos: usize) -> Result<(), EngineError> {
+        self.ensure_mrope_pos_slot(0, end_pos)
     }
 
     pub(crate) fn gdn_conv_slot(&self, gdn: &GdnLayerWeights, slot: usize) -> DevSlice {

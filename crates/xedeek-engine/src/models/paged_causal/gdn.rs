@@ -14,6 +14,9 @@ use crate::gdn::{
 use crate::kv::paged::{dispatch_gqa_256, dispatch_qknorm_prope_kvwrite};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::model_loader::QkvWeight;
+use crate::telemetry::op_profiler::{
+    OP_TAG_ATTN_GQA, OP_TAG_GDN_AB_CONV, OP_TAG_GDN_OUT, OP_TAG_GDN_QKV_Z, OP_TAG_GDN_RECURRENT,
+};
 use crate::EngineError;
 
 use super::types::{
@@ -184,7 +187,7 @@ pub(crate) fn dispatch_gdn_mixer<S: ComputeSink + ?Sized>(
             AttnGateType::None => AttnGateType::Swish,
             other => other,
         },
-        profile_tags: None,
+        profile_tags: Some([OP_TAG_GDN_QKV_Z, OP_TAG_GDN_AB_CONV, OP_TAG_GDN_RECURRENT]),
     };
     let args = GdnStepArgs {
         replay_qkv,
@@ -202,6 +205,7 @@ pub(crate) fn dispatch_gdn_mixer<S: ComputeSink + ?Sized>(
         },
     };
     let m_i32 = dispatch_gdn_core(&mut env, sink, gdn_w, args)?;
+    sink.set_profile_tag(OP_TAG_GDN_OUT);
     gdn_w
         .out
         .linear_f16_residual(
@@ -265,6 +269,7 @@ pub(crate) fn dispatch_gqa256_mixer<S: ComputeSink + ?Sized>(
         ctx.cfg.kv_dim() as usize,
         ctx.cfg.qkv_dim() as usize,
     );
+    sink.set_profile_tag(OP_TAG_ATTN_GQA);
     qkv.dispatch_arena(
         ctx.catalog,
         ctx.weight_arena,
@@ -372,7 +377,7 @@ fn run_gqa256_step<S: ComputeSink + ?Sized>(
         ctx.weight_arena,
         ctx.cfg,
         norms,
-        ctx.rope_addrs,
+        ctx.rope_addrs_for_slot(slot),
         (qkv_addr, q_rot),
         (kv, kv_quant),
         None,

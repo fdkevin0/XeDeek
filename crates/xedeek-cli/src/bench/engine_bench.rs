@@ -642,6 +642,34 @@ mod tests {
         fn enter_idle(&self) -> std::result::Result<(), InferenceError> {
             Ok(())
         }
+        fn profile_decode_ops(
+            &self,
+            prompt_ids: &[i32],
+            warmup_steps: usize,
+            measure_steps: usize,
+            measured_d2d_bw_gb_s: f64,
+        ) -> std::result::Result<Option<OpProfileReport>, InferenceError> {
+            Ok(Some(OpProfileReport {
+                warmup_steps,
+                measured_steps: measure_steps,
+                prompt_tokens: prompt_ids.len(),
+                mean_step_wall_ms: 2.5,
+                mean_gpu_span_ms: 2.2,
+                mean_kernel_sum_ms: 2.0,
+                gpu_inter_kernel_bubbles_ms: 0.2,
+                gpu_inter_kernel_bubbles_pct: 8.0,
+                host_and_sync_overhead_ms: 0.3,
+                host_and_sync_overhead_pct: 12.0,
+                total_launches_per_tok: 48.0,
+                dropped_launches: 0,
+                total_bytes_per_tok: 500_000_000,
+                effective_step_gb_s: 200.0,
+                measured_d2d_bw_gb_s,
+                timer_resolution: 19_200_000,
+                kernel_timestamp_valid_bits: 32,
+                ops: Vec::new(),
+            }))
+        }
     }
 
     #[async_trait]
@@ -865,5 +893,30 @@ mod tests {
         .await
         .expect("mock single");
         assert_eq!(single.decode[0].label, "tg8");
+    }
+
+    #[tokio::test]
+    async fn run_bench_profile_ops_populates_report_across_causal_engines() {
+        let mut cfg = sample_cold_bench_config();
+        cfg.prefill_lengths.clear();
+        cfg.depth_lengths.clear();
+        cfg.decode_steps = vec![2];
+        cfg.warmup = 0;
+        cfg.repetitions = 1;
+        cfg.profile_ops = true;
+        let report = run_bench(
+            Arc::new(RecordingPromptEngine(Mutex::new(Vec::new()))),
+            &cfg,
+            4,
+            true,
+        )
+        .await
+        .expect("bench with profile_ops");
+        let prof = report.op_profile.expect("op_profile populated");
+        assert_eq!(
+            (prof.warmup_steps, prof.measured_steps, prof.prompt_tokens),
+            (2, 16, 32)
+        );
+        assert!((prof.effective_step_gb_s - 200.0).abs() < 1e-6);
     }
 }

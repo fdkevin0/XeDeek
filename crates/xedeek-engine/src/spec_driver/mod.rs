@@ -5,7 +5,9 @@
 pub(crate) mod coupled;
 pub(crate) mod mtp_k;
 pub use coupled::{CoupledSampler, CoupledSamplingMode, PenaltyHistoryRing, Philox4x32};
-pub(crate) use mtp_k::{DraftStepDecision, MtpAdaptiveKController, MtpDraftSession};
+pub(crate) use mtp_k::{
+    sample_mtp_topk_draft, DraftStepDecision, MtpAdaptiveKController, MtpDraftSession,
+};
 
 use std::time::Instant;
 
@@ -1204,6 +1206,40 @@ where
     let out = run_spec_loop_core(session, idx, &mut core, on_batch, should_yield)?;
     (state.cur_tok, state.cur_pos) = (core.cur_tok, core.cur_pos);
     Ok(out)
+}
+
+/// Runs either [`run_coupled_spec_loop`] (when `coupled` is `Some`) or greedy [`run_spec_loop`]
+/// (when `coupled` is `None`), returning `(outcome, cur_tok, cur_pos)`.
+pub(crate) fn run_spec_loop_auto<S, F, Y>(
+    session: &mut S,
+    idx: &mut SpecIndexes<'_>,
+    mut state: SpecLoopState<'_>,
+    coupled: Option<&mut CoupledSampler>,
+    on_batch: F,
+    should_yield: Y,
+) -> Result<(SpecLoopOutcome, i32, usize), EngineError>
+where
+    S: SpecSession,
+    F: FnMut(&[i32]) -> bool,
+    Y: FnMut() -> bool,
+{
+    if let Some(c) = coupled {
+        let mut cstate = CoupledSpecLoopState {
+            cur_tok: state.cur_tok,
+            cur_pos: state.cur_pos,
+            max_gen: state.max_gen,
+            stops: state.stops,
+            coupled: c,
+            recent: state.recent,
+            generated: state.generated,
+            stats: state.stats,
+        };
+        let out = run_coupled_spec_loop(session, idx, &mut cstate, on_batch, should_yield)?;
+        Ok((out, cstate.cur_tok, cstate.cur_pos))
+    } else {
+        let out = run_spec_loop(session, idx, &mut state, on_batch, should_yield)?;
+        Ok((out, state.cur_tok, state.cur_pos))
+    }
 }
 
 #[cfg(test)]

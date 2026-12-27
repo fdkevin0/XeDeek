@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use xedeek_hf::dir_has_embedded_mtp;
 use xedeek_runtime::api::StopTokens;
-use xedeek_runtime::sampler::{DraftDist, SamplingParams, TokenSampler};
+use xedeek_runtime::sampler::{SamplingParams, TokenSampler};
 
 use super::runner::{
     MtpDraftOutput, MtpReadoutMode, MtpTargetHcSrc, Qwen4MtpRunner, MTP_MAX_DRAFT_K,
@@ -25,9 +25,10 @@ use crate::flash_next::verify::target_verify::{
 use crate::flash_next::verify::verify_ws::{VerifyWorkspace, GPU_VERIFY_TOPK};
 use crate::spec_driver::{
     copy_recent_window, decode_target_only, initial_recent, ms_since, new_sampler_from_params,
-    run_spec_loop, sample_or_argmax, CommitAccounting, DraftRoundCtx, DraftStepDecision,
-    DraftedBurst, MtpAdaptiveKController, MtpDraftSession, RoundReport, SpecIndexes,
-    SpecLoopOutcome, SpecLoopState, SpecSession, VerifyCommit,
+    run_spec_loop_auto, sample_mtp_topk_draft, sample_or_argmax, CommitAccounting, CoupledSampler,
+    CoupledSamplingMode, DraftRoundCtx, DraftStepDecision, DraftedBurst, MtpAdaptiveKController,
+    MtpDraftSession, RoundReport, SpecIndexes, SpecLoopOutcome, SpecLoopState, SpecSession,
+    VerifyCommit,
 };
 use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
@@ -218,7 +219,8 @@ impl SpeculativeDecoder {
     /// Runs the speculative verify/draft loop, checking `should_yield()` after each committed round.
     #[expect(
         clippy::too_many_arguments,
-        reason = "cross-module interruptible speculative decode loop called from flash_next_actor and prefix_cache"
+        clippy::needless_pass_by_value,
+        reason = "preserves cross-module interruptible speculative decode signature called from flash_next_actor"
     )]
     pub(crate) fn run_decode_loop_interruptible<F, Y>(
         &mut self,
@@ -262,25 +264,28 @@ impl SpeculativeDecoder {
             pend_len: 0,
             draft_rec: Vec::new(),
         };
-        let mut loop_state = SpecLoopState {
+        let mut coupled = sampler
+            .is_some()
+            .then(|| CoupledSampler::new(sampling.clone(), CoupledSamplingMode::GumbelMax, recent));
+        let loop_state = SpecLoopState {
             cur_tok,
             cur_pos: start_pos,
             max_gen: max_new_tokens,
             stops,
-            sampler,
+            sampler: None,
             recent,
             generated,
             stats,
         };
-        let out = run_spec_loop(
+        let (out, next_tok, next_pos) = run_spec_loop_auto(
             &mut session,
             &mut SpecIndexes::disabled(),
-            &mut loop_state,
+            loop_state,
+            coupled.as_mut(),
             on_batch,
             should_yield,
         )?;
-        let yielded =
-            (out == SpecLoopOutcome::Yielded).then_some((loop_state.cur_tok, loop_state.cur_pos));
+        let yielded = (out == SpecLoopOutcome::Yielded).then_some((next_tok, next_pos));
         model.moe.wait_pending_promo()?;
         stats.decode_ms += ms_since(t_dec0);
         Ok(yielded)
@@ -315,26 +320,32 @@ struct FlashNextSpecSession<'a> {
 impl FlashNextSpecSession<'_> {
     fn sample_draft(
         &mut self,
+        ctx: &mut DraftRoundCtx<'_, '_, '_>,
+        step: usize,
         out: MtpDraftOutput,
-        sampler: Option<&mut TokenSampler>,
-        ddist_slot: &mut DraftDist,
     ) -> Result<(i32, f32), EngineError> {
         match out {
             MtpDraftOutput::Greedy { tok, prob } => Ok((tok, prob)),
             MtpDraftOutput::TopK64(topk) => {
                 let (vals, ids) = *topk;
-                let s = sampler
-                    .ok_or_else(|| EngineError::Runtime("TopK64 draft without sampler".into()))?;
-                let dist = s.build_draft_dist_from_topk(&vals, &ids, &self.draft_rec);
-                let tok = s.sample_from_draft_dist(&dist);
-                let prob = dist.prob_of(tok) as f32;
-                *ddist_slot = dist;
-                if self.penalty_window > 0 {
-                    self.draft_rec.push(tok);
-                }
-                Ok((tok, prob))
+                sample_mtp_topk_draft(
+                    ctx,
+                    step,
+                    (&vals, &ids),
+                    &mut self.draft_rec,
+                    self.penalty_window,
+                )
             }
         }
+    }
+
+    fn finish_target_only_bypass(&mut self, pos: usize, next: i32) -> Result<(), EngineError> {
+        // A target-only step discards the pending rows even when the draft KV filled.
+        self.mtp.reset_kv_for_bypass(pos);
+        self.mtp.save_last_target_hc(self.model, 0)?;
+        self.pend_len = 0;
+        self.mtp.observe_target_tokens(&[next]);
+        Ok(())
     }
 }
 
@@ -373,7 +384,7 @@ impl SpecSession for FlashNextSpecSession<'_> {
             return Ok(None);
         }
         let td0 = Instant::now();
-        if ctx.sampler.is_some() {
+        if ctx.coupled.is_none() && ctx.sampler.is_some() {
             copy_recent_window(&mut self.draft_rec, ctx.recent, self.penalty_window);
         }
         let (src0, toks0) = if self.pend_len > 0 {
@@ -406,8 +417,7 @@ impl SpecSession for FlashNextSpecSession<'_> {
                 self.round.d_self_steps += 1;
                 o
             };
-            let (tok, prob) =
-                self.sample_draft(out, ctx.sampler.as_deref_mut(), &mut ctx.ddists[step])?;
+            let (tok, prob) = self.sample_draft(ctx, step, out)?;
             let decision = if self.dynamic {
                 self.mtp_ctrl.evaluate_step(&mut session, prob, budget_k)
             } else {
@@ -494,11 +504,25 @@ impl SpecSession for FlashNextSpecSession<'_> {
                 SingleTokenDecodeOpts::decode(want_logits),
             )
         })?;
-        // A target-only step discards the pending rows even when the draft KV filled.
-        self.mtp.reset_kv_for_bypass(pos);
-        self.mtp.save_last_target_hc(self.model, 0)?;
-        self.pend_len = 0;
-        self.mtp.observe_target_tokens(&[next]);
+        self.finish_target_only_bypass(pos, next)?;
+        Ok(next)
+    }
+
+    fn decode_target_only_coupled(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        coupled: &mut CoupledSampler,
+    ) -> Result<i32, EngineError> {
+        self.model.moe.wait_pending_promo()?;
+        let (argmax, logits) = forward_single_token(
+            self.model,
+            cur_tok,
+            pos,
+            SingleTokenDecodeOpts::decode(true),
+        )?;
+        let next = logits.map_or(argmax, |mut l| coupled.sample_full_logits(pos, &mut l));
+        self.finish_target_only_bypass(pos, next)?;
         Ok(next)
     }
 
@@ -558,8 +582,372 @@ impl SpecSession for FlashNextSpecSession<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::{SpecGateState, SpecRuntimeGateConfig};
     use crate::{load_flash_next_model, FlashNextLoadOptions};
     use std::path::PathBuf;
+
+    struct OfflineQwen4MtpHarness {
+        vocab: usize,
+        max_ctx: usize,
+        draft_bias: f32,
+        synth_verify_ms: f64,
+        synth_draft_ms: f64,
+        synth_base_ms: f64,
+        ctrl: MtpAdaptiveKController,
+        round: MtpRoundState,
+        bypass_calls: usize,
+    }
+
+    impl OfflineQwen4MtpHarness {
+        fn new(
+            vocab: usize,
+            draft_bias: f32,
+            ctrl: MtpAdaptiveKController,
+            timings: (f64, f64, f64),
+        ) -> Self {
+            Self {
+                vocab,
+                max_ctx: 256,
+                draft_bias,
+                synth_draft_ms: timings.0,
+                synth_verify_ms: timings.1,
+                synth_base_ms: timings.2,
+                ctrl,
+                round: MtpRoundState::default(),
+                bypass_calls: 0,
+            }
+        }
+
+        fn target_logits(&self, tok: i32, pos: usize) -> Vec<f32> {
+            let mut logits = vec![-12.0f32; self.vocab];
+            let a = ((tok.unsigned_abs() as usize * 13 + pos * 5 + 3) % (self.vocab - 4)) + 1;
+            let b = ((a + 7) % (self.vocab - 4)) + 1;
+            let c = ((a + 19) % (self.vocab - 4)) + 1;
+            logits[a] = 3.1;
+            logits[b] = 2.5;
+            logits[c] = 1.9;
+            logits
+        }
+
+        fn topk_row(
+            &self,
+            tok: i32,
+            pos: usize,
+            bias: f32,
+        ) -> ([f32; GPU_VERIFY_TOPK], [i32; GPU_VERIFY_TOPK]) {
+            let mut logits = self.target_logits(tok, pos);
+            let mut pairs: Vec<(i32, f32)> = logits
+                .drain(..)
+                .enumerate()
+                .map(|(i, v)| (i as i32, v))
+                .collect();
+            pairs.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+            if bias != 0.0 && !pairs.is_empty() {
+                pairs[0].1 -= bias;
+                pairs.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+            }
+            let (mut vals, mut ids) = (
+                [f32::NEG_INFINITY; GPU_VERIFY_TOPK],
+                [0i32; GPU_VERIFY_TOPK],
+            );
+            for (i, &(id, v)) in pairs.iter().take(GPU_VERIFY_TOPK).enumerate() {
+                vals[i] = v;
+                ids[i] = id;
+            }
+            (vals, ids)
+        }
+    }
+
+    impl SpecSession for OfflineQwen4MtpHarness {
+        fn max_ctx(&self) -> usize {
+            self.max_ctx
+        }
+
+        fn draft_round(
+            &mut self,
+            ctx: &mut DraftRoundCtx<'_, '_, '_>,
+        ) -> Result<Option<DraftedBurst>, EngineError> {
+            self.round = MtpRoundState::default();
+            let avail_k = MTP_MAX_DRAFT_K
+                .min(ctx.rem_gen.saturating_sub(1))
+                .min(self.max_ctx.saturating_sub(ctx.cur_pos + 1));
+            if avail_k == 0 {
+                return Ok(None);
+            }
+            let (budget_k, is_probe) = self.ctrl.plan_max_k(avail_k);
+            self.round.is_probe = is_probe;
+            if budget_k == 0 {
+                self.round.ctrl_bypass = true;
+                return Ok(None);
+            }
+            ctx.batch[0] = ctx.cur_tok;
+            let mut ak = 0usize;
+            let mut session = MtpDraftSession::new();
+            let mut draft_rec = Vec::new();
+            for step in 0..budget_k {
+                let prev = ctx.batch[step];
+                let (vals, ids) = self.topk_row(prev, ctx.cur_pos + step, self.draft_bias);
+                let (tok, prob) = if ctx.coupled.is_some() || ctx.sampler.is_some() {
+                    sample_mtp_topk_draft(ctx, step, (&vals, &ids), &mut draft_rec, 0)?
+                } else {
+                    (ids[0], 0.92)
+                };
+                let decision = if self.ctrl.is_enabled() {
+                    self.ctrl.evaluate_step(&mut session, prob, budget_k)
+                } else {
+                    DraftStepDecision::Continue
+                };
+                if decision == DraftStepDecision::StopDrop {
+                    break;
+                }
+                ctx.batch[step + 1] = tok;
+                self.round.round_probs[step] = prob;
+                ak = step + 1;
+                if decision == DraftStepDecision::StopKeep {
+                    break;
+                }
+            }
+            self.round.d1_ms = self.synth_draft_ms;
+            self.round.d_self_ms = self.synth_draft_ms * ak.saturating_sub(1) as f64;
+            self.round.d_self_steps = ak.saturating_sub(1);
+            Ok(Some(DraftedBurst {
+                k: ak,
+                planned_k: budget_k,
+                used_lookup: false,
+            }))
+        }
+
+        fn verify_batch(
+            &mut self,
+            batch: &[i32],
+            pos: usize,
+            _greedy: bool,
+            vvals: &mut [f32],
+            vids: &mut [i32],
+        ) -> Result<(), EngineError> {
+            for (row, &tok) in batch.iter().enumerate() {
+                let (vals, ids) = self.topk_row(tok, pos + row, 0.0);
+                let off = row * GPU_VERIFY_TOPK;
+                vvals[off..off + GPU_VERIFY_TOPK].copy_from_slice(&vals);
+                vids[off..off + GPU_VERIFY_TOPK].copy_from_slice(&ids);
+            }
+            Ok(())
+        }
+
+        fn commit_or_rollback(
+            &mut self,
+            _commit: &VerifyCommit<'_>,
+        ) -> Result<CommitAccounting, EngineError> {
+            Ok(CommitAccounting::Split {
+                draft_ms: 0.0,
+                verify_ms: self.synth_verify_ms,
+            })
+        }
+
+        fn decode_target_only_step(
+            &mut self,
+            cur_tok: i32,
+            pos: usize,
+            _sampler: Option<&mut TokenSampler>,
+            _recent: &[i32],
+        ) -> Result<i32, EngineError> {
+            self.bypass_calls += 1;
+            Ok(self.topk_row(cur_tok, pos, 0.0).1[0])
+        }
+
+        fn decode_target_only_coupled(
+            &mut self,
+            cur_tok: i32,
+            pos: usize,
+            coupled: &mut CoupledSampler,
+        ) -> Result<i32, EngineError> {
+            self.bypass_calls += 1;
+            let mut logits = self.target_logits(cur_tok, pos);
+            Ok(coupled.sample_full_logits(pos, &mut logits))
+        }
+
+        fn on_spec_round_complete(&mut self, report: &RoundReport, stats: &mut SpeculativeStats) {
+            self.ctrl.observe_spec_round(
+                &self.round.round_probs[..report.k.min(MTP_MAX_DRAFT_K)],
+                report.accepted,
+                self.round.d1_ms,
+                self.round.d_self_ms,
+                self.round.d_self_steps,
+                self.synth_verify_ms,
+                self.round.is_probe,
+            );
+            stats.k_choice_counts[report.k.min(stats.k_choice_counts.len() - 1)] += 1;
+            stats.total_draft_proposed += report.k;
+            stats.total_draft_accepted += report.accepted;
+        }
+
+        fn on_target_only_step(
+            &mut self,
+            _step_ms: f64,
+            _emitted_tok: i32,
+            _pos_after: usize,
+            stats: &mut SpeculativeStats,
+        ) {
+            self.ctrl
+                .observe_bypass_round(self.synth_base_ms, self.round.ctrl_bypass);
+            stats.k_choice_counts[0] += 1;
+        }
+    }
+
+    fn target_only_coupled_seq(
+        vocab: usize,
+        prompt: &[i32],
+        first_tok: i32,
+        max_gen: usize,
+        sampling: &SamplingParams,
+    ) -> Vec<i32> {
+        let probe = OfflineQwen4MtpHarness::new(
+            vocab,
+            0.0,
+            MtpAdaptiveKController::new(AdaptiveKMode::Off, 1),
+            (1.0, 1.0, 1.0),
+        );
+        let mut recent = initial_recent(prompt, sampling, max_gen);
+        recent.push(first_tok);
+        let mut coupled =
+            CoupledSampler::new(sampling.clone(), CoupledSamplingMode::GumbelMax, &recent);
+        let mut out = vec![first_tok];
+        let (mut cur, mut pos) = (first_tok, prompt.len());
+        while out.len() < max_gen {
+            let mut logits = probe.target_logits(cur, pos);
+            let next = coupled.sample_full_logits(pos, &mut logits);
+            out.push(next);
+            cur = next;
+            pos += 1;
+        }
+        out
+    }
+
+    fn run_qwen4_harness_split(
+        harness: &mut OfflineQwen4MtpHarness,
+        prompt: &[i32],
+        first_tok: i32,
+        max_gen: usize,
+        sampling: &SamplingParams,
+        yield_after_rounds: usize,
+    ) -> (Vec<i32>, SpeculativeStats) {
+        let mut recent = initial_recent(prompt, sampling, max_gen);
+        if !sampling.is_pure_greedy() {
+            recent.push(first_tok);
+        }
+        let mut generated = vec![first_tok];
+        let mut stats = SpeculativeStats::default();
+        let (mut cur_tok, mut cur_pos) = (first_tok, prompt.len());
+        let mut did_yield = false;
+        loop {
+            let rounds = std::cell::Cell::new(0usize);
+            let mut coupled = (!sampling.is_pure_greedy()).then(|| {
+                CoupledSampler::new(sampling.clone(), CoupledSamplingMode::GumbelMax, &recent)
+            });
+            let st = SpecLoopState {
+                cur_tok,
+                cur_pos,
+                max_gen,
+                stops: StopTokens::new(-1, &[]),
+                sampler: None,
+                recent: &mut recent,
+                generated: &mut generated,
+                stats: &mut stats,
+            };
+            let (out, next_tok, next_pos) = run_spec_loop_auto(
+                harness,
+                &mut SpecIndexes::disabled(),
+                st,
+                coupled.as_mut(),
+                |_| {
+                    rounds.set(rounds.get() + 1);
+                    true
+                },
+                || yield_after_rounds > 0 && !did_yield && rounds.get() >= yield_after_rounds,
+            )
+            .unwrap();
+            (cur_tok, cur_pos) = (next_tok, next_pos);
+            if out == SpecLoopOutcome::Yielded {
+                did_yield = true;
+            } else {
+                break;
+            }
+        }
+        (generated, stats)
+    }
+
+    #[test]
+    fn qwen4_mtp_coupled_sampling_parity_across_yield_resume_and_gate_circuit_break() {
+        let (vocab, prompt, first_tok, max_gen) = (128, [4, 9, 15, 22, 31], 17, 26);
+        let sampling = SamplingParams {
+            temperature: 1.15,
+            top_p: 0.92,
+            top_k: 32,
+            repetition_penalty: 1.18,
+            penalty_window: 24,
+            seed: 0x4E57_2026,
+            ..SamplingParams::greedy()
+        };
+        let baseline = target_only_coupled_seq(vocab, &prompt, first_tok, max_gen, &sampling);
+
+        // 1. Coupled MTP with non-zero draft divergence + mid-request yield/resume matches baseline bit-exact.
+        let mut h_yield = OfflineQwen4MtpHarness::new(
+            vocab,
+            0.35,
+            MtpAdaptiveKController::new(AdaptiveKMode::Off, 3),
+            (0.85, 9.35, 7.65),
+        );
+        let (gen_yield, stats_yield) =
+            run_qwen4_harness_split(&mut h_yield, &prompt, first_tok, max_gen, &sampling, 2);
+        assert_eq!(gen_yield, baseline);
+        assert!(stats_yield.total_draft_accepted > 0);
+
+        // 2. Negative-ROI / zero-acceptance draft triggers SpecRuntimeGate circuit-break to M=1
+        //    target-only coupled decode (`sample_full_logits`) while preserving 100% trajectory parity!
+        let gate_ctrl = MtpAdaptiveKController::new(AdaptiveKMode::Calibrated, 3).with_gate_config(
+            SpecRuntimeGateConfig {
+                max_k: 3,
+                min_k: 1,
+                baseline_itl_ms: Some(7.65),
+                min_warmup_rounds: 2,
+                consec_zero_trip: 3,
+                cooldown_steps: 4,
+                max_reprobe_failures: 1,
+                ..SpecRuntimeGateConfig::default()
+            },
+        );
+        let mut h_trip = OfflineQwen4MtpHarness::new(vocab, 8.0, gate_ctrl, (1.5, 16.0, 7.65));
+        let (gen_trip, stats_trip) =
+            run_qwen4_harness_split(&mut h_trip, &prompt, first_tok, max_gen, &sampling, 0);
+        assert_eq!(gen_trip, baseline);
+        assert!(h_trip.bypass_calls >= 4);
+        assert!(stats_trip.k_choice_counts[0] >= 4);
+        assert!(matches!(
+            h_trip.ctrl.gate_state(),
+            SpecGateState::CircuitOpen { .. } | SpecGateState::Disabled
+        ));
+
+        // 3. Greedy fast path (temperature == 0) remains bit-exact and skips CoupledSampler.
+        let greedy = SamplingParams::greedy();
+        let mut h_greedy_off = OfflineQwen4MtpHarness::new(
+            vocab,
+            0.0,
+            MtpAdaptiveKController::new(AdaptiveKMode::Off, 3),
+            (0.85, 9.35, 7.65),
+        );
+        let mut h_greedy_div = OfflineQwen4MtpHarness::new(
+            vocab,
+            6.0,
+            MtpAdaptiveKController::new(AdaptiveKMode::Off, 2),
+            (0.85, 9.35, 7.65),
+        );
+        let (g_a, s_a) =
+            run_qwen4_harness_split(&mut h_greedy_off, &prompt, first_tok, 16, &greedy, 0);
+        let (g_b, _) =
+            run_qwen4_harness_split(&mut h_greedy_div, &prompt, first_tok, 16, &greedy, 0);
+        assert_eq!(g_a, g_b);
+        assert_eq!(s_a.total_draft_accepted, s_a.total_draft_proposed);
+    }
 
     #[test]
     #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]

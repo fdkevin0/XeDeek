@@ -21,7 +21,7 @@ pub use encoder::{
 };
 pub use error::VisionError;
 pub use mrope::{
-    build_mrope_position_ids, interleaved_mrope_axis_map, MropeAxis, MropePositionIds,
-    MropeSegment, QWEN4_MROPE_SECTION,
+    build_mrope_position_ids, contiguous_mrope_axis_map, interleaved_mrope_axis_map,
+    mrope_axis_map, MropeAxis, MropePositionIds, MropeSegment, QWEN4_MROPE_SECTION,
 };
 pub use pool::VisionThreadPool;

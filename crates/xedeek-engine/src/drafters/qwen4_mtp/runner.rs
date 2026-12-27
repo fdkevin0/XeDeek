@@ -377,7 +377,8 @@ impl Qwen4MtpRunner {
             ws_arena: &mut model.workspace_arena,
             ws,
             nvfp4_seq: None,
-            rope_addrs: (ws.rope_cos.addr(), ws.rope_sin.addr()),
+            rope_addrs_per_slot: [(ws.rope_cos.addr(), ws.rope_sin.addr());
+                crate::flash_next::model_types::MAX_FLASH_NEXT_BATCH_SIZE],
             kv_quant: xedeek_core::quant::kv_q4::KvQuantMode::Q8_0,
             gu_quant: self.w.moe_quants[0],
             dn_quant: self.w.moe_quants[1],
@@ -454,6 +455,7 @@ impl Qwen4MtpRunner {
                 addrs,
                 DevSlice::null(),
                 kv,
+                0,
                 (mi, pos_local as i32),
                 false,
                 true,

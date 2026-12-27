@@ -8,7 +8,7 @@ mod loader;
 mod moe_budget;
 pub mod types;
 
-use xedeek_runtime::api::GenerateRequest;
+use xedeek_runtime::api::{GenerateRequest, MultimodalEmbedding};
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_target::{CausalTarget, CustomSpecOutput, DFlashTargetRef};
@@ -45,6 +45,7 @@ impl CausalTarget for PagedCausalTarget {
         save_prefix_checkpoint_slot(self, slot, ids => self.save_nvme_slot(slot, ids));
         prefill_chunk_slot(self, slot, ids, pos, cl, wl => self.forward_chunk_slot(slot, ids, pos, cl, wl, false, MoePass::Prefill));
         decode_batch_topk64(self, sl, t, p, v, i => self.forward_batch_decode(sl, t, p, v, i));
+        profile_decode_ops(self => runtime, Self::compute_op_bytes_per_tok);
     }
 
     fn prefill_aux_topk64(
@@ -86,6 +87,16 @@ impl CausalTarget for PagedCausalTarget {
 
     fn dflash_target_ref(&mut self) -> Option<DFlashTargetRef<'_>> {
         PagedCausalTarget::dflash_target_ref(self)
+    }
+
+    fn set_multimodal_inputs_slot(
+        &mut self,
+        slot: usize,
+        prompt_len: usize,
+        max_gen: usize,
+        inputs: Vec<MultimodalEmbedding>,
+    ) -> Result<(), EngineError> {
+        PagedCausalTarget::set_multimodal_inputs_slot(self, slot, prompt_len, max_gen, inputs)
     }
 
     fn set_working_set_frozen(&mut self, frozen: bool) {

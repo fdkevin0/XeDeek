@@ -27,6 +27,7 @@ use crate::lm_head::LmHeadDevice;
 use crate::models::causal::run_prefill_chunks;
 use crate::moe::{HotExpertSlices, MoeDeviceScratch, MoeExecutor, MoePass};
 use crate::policy::DEFAULT_VRAM_HEADROOM_BYTES;
+use crate::telemetry::op_profiler::{OpClass, NUM_OP_CLASSES};
 use crate::EngineError;
 
 /// Compressed MLA KV latent rank (`512`).
@@ -617,6 +618,7 @@ impl CausalTarget for MlaMoeTarget {
             })
         });
         decode_one(self, tok, pos, wl => self.forward_chunk(&[tok], pos, true, wl, MoePass::Decode));
+        profile_decode_ops(self => runtime, Self::compute_op_bytes_per_tok);
     }
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {
@@ -704,6 +706,51 @@ impl CausalTarget for MlaMoeTarget {
     fn clear_prefix_cache(&mut self) {
         self.cached_tokens.clear();
         self.nvme_cache.flush();
+    }
+}
+
+impl MlaMoeTarget {
+    fn compute_op_bytes_per_tok(&self, pos: usize) -> [u64; NUM_OP_CLASSES] {
+        let mut b = [0u64; NUM_OP_CLASSES];
+        let (h, tk) = (
+            u64::from(self.cfg.hidden_size),
+            u64::from(self.cfg.moe.num_experts_per_tok),
+        );
+        let lens = self.moe_exec.expert_lens();
+        let (gu_b, dn_b) = (lens.gu_bytes() as u64, lens.dn_bytes() as u64);
+        let kv_tokens = (pos + 1).min(self.vram_kv_tokens) as u64;
+        for lw in &self.layers {
+            b[OpClass::NormResidual as usize] +=
+                DevSlice::total_bytes(&[lw.in_norm, lw.q_a_norm, lw.kv_a_norm, lw.post_norm])
+                    + 8 * h;
+            b[OpClass::MlaAttn as usize] += lw.q_a_proj.vram_bytes()
+                + u64::from(!lw.qkv_a_fused) * lw.kv_a_proj.vram_bytes()
+                + lw.q_b_proj.vram_bytes()
+                + lw.kv_b_proj.vram_bytes()
+                + lw.o_proj.vram_bytes()
+                + DevSlice::total_bytes(&[lw.w_uk_t_q8, lw.w_uk_t_sc])
+                + kv_tokens * (MLA_KV_BYTES_PER_TOK_LAYER as u64);
+            match &lw.ffn {
+                MlaChannelMixer::Dense(d) => {
+                    b[OpClass::DenseMlp as usize] +=
+                        d.gate.vram_bytes() + d.up.vram_bytes() + d.down.vram_bytes();
+                }
+                MlaChannelMixer::Moe(m) => {
+                    b[OpClass::MoeRouterPack as usize] +=
+                        DevSlice::total_bytes(&[m.router_w, m.router_e_bias]);
+                    b[OpClass::MoeW3Gu as usize] += tk * gu_b;
+                    b[OpClass::MoeW4Dn as usize] += tk * dn_b;
+                    if let Some(ref sh) = m.shared_mlp {
+                        b[OpClass::SharedExpert as usize] +=
+                            sh.gate.vram_bytes() + sh.up.vram_bytes() + sh.down.vram_bytes();
+                    }
+                }
+            }
+        }
+        b[OpClass::NormResidual as usize] += DevSlice::total_bytes(&[self.final_norm]) + 4 * h;
+        b[OpClass::LmHeadArgmax as usize] +=
+            self.lm_head.vram_bytes() + 4 * u64::from(self.cfg.active_lm_head_vocab);
+        b
     }
 }
 

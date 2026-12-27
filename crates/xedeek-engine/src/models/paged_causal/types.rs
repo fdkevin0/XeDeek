@@ -35,6 +35,7 @@ use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::lm_head::LmHeadDevice;
 use crate::model_loader::{upload_rope_tables_buf, DenseMlpWeights, QkvWeight};
 use crate::moe::{HotExpertSlices, MoeDeviceScratch, MoeExecutor, RoutedStep};
+use crate::multimodal::ActiveMultimodalState;
 use crate::policy::DEFAULT_VRAM_HEADROOM_BYTES;
 use crate::EngineError;
 
@@ -576,7 +577,7 @@ pub(crate) struct PagedDispatchCtx<'a> {
     pub(crate) ws_arena: &'a mut DeviceArena,
     pub(crate) ws: &'a PagedCausalWsSlices,
     pub(crate) nvfp4_seq: Option<&'a DenseNvfp4SeqBuf>,
-    pub(crate) rope_addrs: (u64, u64),
+    pub(crate) rope_addrs_per_slot: [(u64, u64); MAX_VERIFY_M],
     pub(crate) kv: PagedKvView<'a>,
     pub(crate) gdn_conv_addrs: &'a [u64],
     pub(crate) gdn_rec_addrs: &'a [u64],
@@ -584,6 +585,16 @@ pub(crate) struct PagedDispatchCtx<'a> {
     pub(crate) moe_sc: MoeDeviceScratch,
     pub(crate) moe_top_p: f32,
     pub(crate) moe_min_k: i32,
+}
+
+impl PagedDispatchCtx<'_> {
+    #[inline]
+    pub(crate) fn rope_addrs_for_slot(&self, slot: usize) -> (u64, u64) {
+        self.rope_addrs_per_slot
+            .get(slot)
+            .copied()
+            .unwrap_or(self.rope_addrs_per_slot[0])
+    }
 }
 
 /// Static monomorphized backend for [`super::forward::dispatch_paged_layers`].
@@ -710,6 +721,7 @@ pub struct PagedCausalTarget {
     pub(crate) eagle3_nvme: Option<NvmeStateCache>,
     pub(crate) nvme_stage: Option<PinnedHostBuffer>,
     pub(crate) last_slot_argmax: Vec<Option<(usize, i32)>>,
+    pub(crate) slot_multimodal: Vec<Option<ActiveMultimodalState>>,
     pub(crate) d_gdn_conv_states: Vec<DeviceBuffer>,
     pub(crate) d_gdn_rec_states: Vec<DeviceBuffer>,
     pub(crate) spec_rollback: Option<GdnSpecRollback>,
@@ -907,6 +919,8 @@ pub(crate) fn plan_to_paged_config(
             rope_freqs: plan.rope.freqs,
             rope_interleave: plan.rope.interleave,
             partial_rotary_dim: plan.rope.partial_rotary_dim,
+            mrope_section: plan.rope.mrope_section,
+            mrope_interleaved: plan.rope.mrope_interleaved,
             ..TokenMixerConfig::default()
         },
         ..ModelConfig::default()

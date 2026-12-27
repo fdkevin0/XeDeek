@@ -37,6 +37,7 @@ use crate::lm_head::LmHeadDevice;
 use crate::moe::{HotExpertSlices, MoeExecutor, OwnedLayerExperts, SplitMoeScratch};
 use crate::policy::DEFAULT_VRAM_HEADROOM_BYTES;
 use crate::spec_driver::MtpAdaptiveKController;
+use crate::telemetry::op_profiler::{OpClass, NUM_OP_CLASSES};
 use crate::EngineError;
 
 /// Maximum tokens per prefill chunk (`M <= 128` keeps FP32 3-stream + GDP workspace compact).
@@ -691,6 +692,7 @@ impl CausalTarget for NemoChonkTarget {
         load_ms(self => self.load_ms);
         prefill(self, ids, pos, cl, wl => self.prefill_tokens(ids, pos, cl, wl));
         decode_one(self, tok, pos, wl => self.forward_chunk(&[tok], pos, true, wl));
+        profile_decode_ops(self => runtime, Self::compute_op_bytes_per_tok);
     }
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {
@@ -760,6 +762,76 @@ impl CausalTarget for NemoChonkTarget {
         }
         let _ = self.save_nvme_prefix(&req.prompt_ids, true);
         Ok(Some(out))
+    }
+}
+
+impl NemoChonkTarget {
+    fn compute_op_bytes_per_tok(&self, pos: usize) -> [u64; NUM_OP_CLASSES] {
+        let mut b = [0u64; NUM_OP_CLASSES];
+        let (h, tk) = (
+            u64::from(self.cfg.hidden_size),
+            u64::from(self.cfg.moe.num_experts_per_tok),
+        );
+        let lens = self.moe_exec.expert_lens();
+        let (gu_b, dn_b) = (lens.gu_bytes() as u64, lens.dn_bytes() as u64);
+        let dsa_span = ((pos + 1).min(self.cfg.nemochonk.dsa_topk.max(1) as usize)) as u64;
+        let dsa_kv_tok = 2 * u64::from(self.cfg.head_dim) * 2
+            + u64::from(self.cfg.nemochonk.dsa_idx_head_dim) * 2;
+        for blk in &self.blocks {
+            b[OpClass::NormResidual as usize] += DevSlice::total_bytes(&[blk.attn_norm]) + 12 * h;
+            match &blk.mixer {
+                NemoChonkMixerWeights::Gdp(gdp) => {
+                    b[OpClass::GdpRecurrent as usize] += gdp.wqkv.vram_bytes()
+                        + gdp.w_dbg.vram_bytes()
+                        + gdp.wo.vram_bytes()
+                        + DevSlice::total_bytes(&[
+                            gdp.qkv_conv_w,
+                            gdp.a_log,
+                            gdp.dt_bias,
+                            gdp.o_norm,
+                        ])
+                        + 2 * DevSlice::total_bytes(&[gdp.state.conv_state, gdp.state.rec_state]);
+                }
+                NemoChonkMixerWeights::Dsa(dsa) => {
+                    b[OpClass::DsaAttn as usize] += dsa.wqkv.vram_bytes()
+                        + dsa.wo.vram_bytes()
+                        + dsa.idx_wq_b.vram_bytes()
+                        + dsa.idx_wk.vram_bytes()
+                        + dsa.idx_weights_proj.vram_bytes()
+                        + DevSlice::total_bytes(&[
+                            dsa.idx_q_norm_w,
+                            dsa.idx_q_norm_b,
+                            dsa.idx_k_norm_w,
+                            dsa.idx_k_norm_b,
+                        ])
+                        + dsa_span * dsa_kv_tok;
+                }
+            }
+            match &blk.ffn {
+                NemoChonkFfnWeights::None => {}
+                NemoChonkFfnWeights::Dense { norm, weights, .. } => {
+                    b[OpClass::NormResidual as usize] += DevSlice::total_bytes(&[*norm]) + 8 * h;
+                    b[OpClass::DenseMlp as usize] +=
+                        weights.w1.vram_bytes() + weights.w2.vram_bytes();
+                }
+                NemoChonkFfnWeights::Moe { norm, weights, .. } => {
+                    b[OpClass::NormResidual as usize] +=
+                        DevSlice::total_bytes(&[*norm, weights.shortcut_norm, weights.expert_norm])
+                            + 12 * h;
+                    b[OpClass::MoeRouterPack as usize] +=
+                        DevSlice::total_bytes(&[weights.router_w, weights.router_bias])
+                            + weights.down_proj.vram_bytes();
+                    b[OpClass::MoeW3Gu as usize] += tk * gu_b;
+                    b[OpClass::MoeW4Dn as usize] += tk * dn_b + weights.up_proj.vram_bytes();
+                    b[OpClass::SharedExpert as usize] +=
+                        weights.shared_w1.vram_bytes() + weights.shared_w2.vram_bytes();
+                }
+            }
+        }
+        b[OpClass::NormResidual as usize] += DevSlice::total_bytes(&[self.final_norm]) + 8 * h;
+        b[OpClass::LmHeadArgmax as usize] +=
+            self.lm_head.vram_bytes() + 4 * u64::from(self.cfg.active_lm_head_vocab);
+        b
     }
 }
 

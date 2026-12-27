@@ -12,7 +12,8 @@ use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use xedeek_runtime::api::{
-    GenMetrics, GenerateRequest, InferenceError, PromptCachePlan, TokenBatch,
+    GenMetrics, GenerateRequest, InferenceError, MultimodalEmbedding, MultimodalSpanKey,
+    PromptCachePlan, TokenBatch,
 };
 use xedeek_runtime::sampler::TokenSampler;
 
@@ -21,6 +22,7 @@ use crate::causal_target::{
     SpeculativeStats, MAX_VERIFY_M,
 };
 use crate::lm_head::LM_VERIFY_TOPK;
+use crate::multimodal::required_cached_prefix_len;
 use crate::spec_driver::SpecContinuation;
 use crate::EngineError;
 
@@ -65,7 +67,7 @@ pub(crate) struct PendingRequest<G> {
 
 impl<G> PendingRequest<G> {
     pub(crate) fn requires_exclusive_slot(&self) -> bool {
-        !self.req.multimodal_inputs.is_empty() || requires_full_logits(&self.req.sampling)
+        requires_full_logits(&self.req.sampling)
     }
 }
 
@@ -92,13 +94,30 @@ pub(crate) trait BatchSlotBackend {
         &mut self,
         slot: usize,
         prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
         need_logits: bool,
         allow_l1: bool,
     ) -> Result<PrefixRestore, EngineError>;
+    fn set_multimodal_inputs_slot(
+        &mut self,
+        _slot: usize,
+        _prompt_len: usize,
+        _max_gen: usize,
+        inputs: Vec<MultimodalEmbedding>,
+    ) -> Result<(), EngineError> {
+        if inputs.is_empty() {
+            Ok(())
+        } else {
+            Err(EngineError::InvalidInput(
+                "multimodal inputs are not supported by this backend".into(),
+            ))
+        }
+    }
     fn save_prefix_checkpoint_slot(
         &mut self,
         slot: usize,
         prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
         next_tok: Option<i32>,
         cache_plan: &PromptCachePlan,
     ) -> Result<(), EngineError>;
@@ -122,7 +141,12 @@ pub(crate) trait BatchSlotBackend {
         self.decode_batch_slots(&[inp], &mut vals, &mut ids)?;
         Ok(ids[0])
     }
-    fn record_recent_prompt(&mut self, _prompt_ids: &[i32]) {}
+    fn record_recent_prompt(
+        &mut self,
+        _prompt_ids: &[i32],
+        _multimodal_spans: &[MultimodalSpanKey],
+    ) {
+    }
     fn invalidate_l1(&mut self) {}
     fn begin_slot_metrics(&mut self, _slot: usize) {}
     fn adopt_slot_metrics(&mut self, _slot: usize, _prompt_new_tokens: usize) {}
@@ -165,6 +189,7 @@ struct ActiveSlot<G> {
     recent: Vec<i32>,
     metrics: GenMetrics,
     spec_stats: Option<SpeculativeStats>,
+    multimodal_spans: Vec<MultimodalSpanKey>,
 }
 
 impl<G> ActiveSlot<G> {
@@ -173,7 +198,7 @@ impl<G> ActiveSlot<G> {
     }
 
     fn finish(mut self, backend: &mut impl BatchSlotBackend, cancelled: bool) {
-        backend.record_recent_prompt(&self.req.prompt_ids);
+        backend.record_recent_prompt(&self.req.prompt_ids, &self.multimodal_spans);
         if let SlotPhase::Decoding {
             t_dec,
             decode_steps,
@@ -318,6 +343,7 @@ impl<G> SlotPool<G> {
             recent: cont.recent,
             metrics,
             spec_stats: Some(cont.stats),
+            multimodal_spans: Vec::new(),
         });
     }
 
@@ -328,13 +354,14 @@ impl<G> SlotPool<G> {
         backend: &mut impl BatchSlotBackend,
     ) -> Option<LoneSlot0SpecResume<G>> {
         if self.active_count() != 1
-            || !matches!(
-                self.slots
-                    .first()
-                    .and_then(Option::as_ref)
-                    .map(|s| &s.phase),
-                Some(SlotPhase::Decoding { .. })
-            )
+            || !self
+                .slots
+                .first()
+                .and_then(Option::as_ref)
+                .is_some_and(|s| {
+                    matches!(s.phase, SlotPhase::Decoding { .. })
+                        && s.req.multimodal_inputs.is_empty()
+                })
         {
             return None;
         }
@@ -436,11 +463,50 @@ impl<G> SlotPool<G> {
         }
     }
 
+    fn prepare_slot_admission(
+        backend: &mut impl BatchSlotBackend,
+        slot_id: usize,
+        req: &mut GenerateRequest,
+        max_gen: usize,
+        need_logits: bool,
+        allow_l1: bool,
+    ) -> Result<(PrefixRestore, Vec<MultimodalSpanKey>), EngineError> {
+        req.multimodal_inputs.sort_by_key(|m| m.token_offset);
+        let spans: Vec<MultimodalSpanKey> = req
+            .multimodal_inputs
+            .iter()
+            .map(MultimodalEmbedding::span_key)
+            .collect();
+        let outcome = backend.try_restore_prefix_slot(
+            slot_id,
+            &req.prompt_ids,
+            &spans,
+            need_logits,
+            allow_l1,
+        )?;
+        let required = required_cached_prefix_len(&req.multimodal_inputs);
+        if required > outcome.cached_tokens {
+            return Err(EngineError::MultimodalPrefixEvicted {
+                required,
+                actual: outcome.cached_tokens,
+            });
+        }
+        if !req.multimodal_inputs.is_empty() {
+            backend.set_multimodal_inputs_slot(
+                slot_id,
+                req.prompt_ids.len(),
+                max_gen,
+                req.multimodal_inputs.clone(),
+            )?;
+        }
+        Ok((outcome, spans))
+    }
+
     fn admit_one_slot(
         &mut self,
         backend: &mut impl BatchSlotBackend,
         slot_id: usize,
-        item: PendingRequest<G>,
+        mut item: PendingRequest<G>,
         max_gen: usize,
         allow_l1: bool,
     ) {
@@ -452,17 +518,22 @@ impl<G> SlotPool<G> {
         }
         let t_pre = Instant::now();
         backend.begin_slot_metrics(slot_id);
-        let outcome =
-            match backend.try_restore_prefix_slot(slot_id, &item.req.prompt_ids, !greedy, allow_l1)
-            {
-                Ok(o) => o,
-                Err(err) => {
-                    backend.discard_slot_metrics(slot_id);
-                    let _ = backend.reset_slot(slot_id);
-                    finish_pending(item, Err(err.into_server_error()));
-                    return;
-                }
-            };
+        let (outcome, multimodal_spans) = match Self::prepare_slot_admission(
+            backend,
+            slot_id,
+            &mut item.req,
+            max_gen,
+            !greedy,
+            allow_l1,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                backend.discard_slot_metrics(slot_id);
+                let _ = backend.reset_slot(slot_id);
+                finish_pending(item, Err(err.into_server_error()));
+                return;
+            }
+        };
 
         let mut metrics = GenMetrics {
             cache_tier: outcome.cache_tier,
@@ -496,7 +567,7 @@ impl<G> SlotPool<G> {
                 || metrics.generated.len() >= max_gen
                 || prompt_len >= max_ctx
             {
-                backend.record_recent_prompt(&item.req.prompt_ids);
+                backend.record_recent_prompt(&item.req.prompt_ids, &multimodal_spans);
                 metrics.cancelled = cancelled;
                 backend.finish_slot_metrics(slot_id, &mut metrics, 0);
                 let _ = backend.reset_slot(slot_id);
@@ -528,6 +599,7 @@ impl<G> SlotPool<G> {
             recent,
             metrics,
             spec_stats: None,
+            multimodal_spans,
         });
     }
 
@@ -605,6 +677,7 @@ impl<G> SlotPool<G> {
             let _ = backend.save_prefix_checkpoint_slot(
                 slot_id,
                 &slot.req.prompt_ids[..cursor + take],
+                &slot.multimodal_spans,
                 None,
                 &slot.req.cache_plan,
             );
@@ -643,6 +716,7 @@ impl<G> SlotPool<G> {
         let _ = backend.save_prefix_checkpoint_slot(
             slot_id,
             &slot.req.prompt_ids,
+            &slot.multimodal_spans,
             Some(argmax_tok),
             &slot.req.cache_plan,
         );
@@ -807,6 +881,7 @@ pub(crate) mod test_support {
         pub(crate) allow_l1_calls: Vec<(usize, bool)>,
         pub(crate) prefill_chunks: Vec<(usize, usize, usize)>,
         pub(crate) decode_batches: Vec<Vec<(usize, i32, usize)>>,
+        pub(crate) active_multimodal: Vec<Option<usize>>,
     }
 
     impl FakeBatchBackend {
@@ -818,6 +893,7 @@ pub(crate) mod test_support {
                 allow_l1_calls: Vec::new(),
                 prefill_chunks: Vec::new(),
                 decode_batches: Vec::new(),
+                active_multimodal: vec![None; max_slots],
             }
         }
     }
@@ -831,12 +907,16 @@ pub(crate) mod test_support {
         }
         fn reset_slot(&mut self, slot: usize) -> Result<(), EngineError> {
             self.kv.reset_slot(slot);
+            if let Some(m) = self.active_multimodal.get_mut(slot) {
+                *m = None;
+            }
             Ok(())
         }
         fn try_restore_prefix_slot(
             &mut self,
             slot: usize,
             _prompt_ids: &[i32],
+            _multimodal_spans: &[MultimodalSpanKey],
             _need_logits: bool,
             allow_l1: bool,
         ) -> Result<PrefixRestore, EngineError> {
@@ -844,10 +924,21 @@ pub(crate) mod test_support {
             self.kv.reset_slot(slot);
             Ok(PrefixRestore::default())
         }
+        fn set_multimodal_inputs_slot(
+            &mut self,
+            slot: usize,
+            _prompt_len: usize,
+            _max_gen: usize,
+            inputs: Vec<MultimodalEmbedding>,
+        ) -> Result<(), EngineError> {
+            self.active_multimodal[slot] = (!inputs.is_empty()).then_some(inputs.len());
+            Ok(())
+        }
         fn save_prefix_checkpoint_slot(
             &mut self,
             _slot: usize,
             _prompt_ids: &[i32],
+            _multimodal_spans: &[MultimodalSpanKey],
             _next_tok: Option<i32>,
             _cache_plan: &PromptCachePlan,
         ) -> Result<(), EngineError> {
@@ -1140,36 +1231,72 @@ mod tests {
     }
 
     #[test]
-    fn admit_from_pending_stops_before_multimodal_request() {
+    fn admit_from_pending_batches_concurrent_multimodal_slots_and_clears_independently() {
         let mut backend = FakeBatchBackend::new(16, 8, 4);
-        let mut pool = SlotPool::new(4);
+        let mut pool = SlotPool::new(4).with_prefill_chunk_m(8);
         let mut pending = VecDeque::new();
 
-        let (text_req, _rx0, _c0, _rep0) = make_pending_req(vec![1, 2, 3], 4);
-        let (mut mm_req, _rx1, _c1, _rep1) = make_pending_req(vec![10, 11, 12, 13], 4);
-        mm_req
-            .req
-            .multimodal_inputs
-            .push(xedeek_runtime::api::MultimodalEmbedding {
-                token_offset: 1,
-                grid_thw: [1, 2, 2],
-                content_hash: [0u8; 16],
-                payload: xedeek_runtime::api::MultimodalPayload::Encoded(std::sync::Arc::from(
-                    [0u16; 4],
-                )),
-            });
-        let (trailing_text, _rx2, _c2, _rep2) = make_pending_req(vec![20, 21], 4);
-        pending.push_back(text_req);
-        pending.push_back(mm_req);
-        pending.push_back(trailing_text);
+        let mk_mm = |offset: usize, hash: u8| MultimodalEmbedding {
+            token_offset: offset,
+            grid_thw: [1, 2, 2],
+            content_hash: [hash; 16],
+            payload: xedeek_runtime::api::MultimodalPayload::Encoded(std::sync::Arc::from(
+                [0u16; 4],
+            )),
+        };
+
+        let (mut mm0, _rx0, _c0, mut rep0) = make_pending_req(vec![10, 11, 12, 13], 2);
+        mm0.req.multimodal_inputs.push(mk_mm(1, 0x11));
+        let (mut mm1, _rx1, _c1, mut rep1) = make_pending_req(vec![20, 21, 22, 23], 3);
+        mm1.req.multimodal_inputs.push(mk_mm(2, 0x22));
+        let (text2, _rx2, _c2, mut rep2) = make_pending_req(vec![30, 31], 2);
+        pending.push_back(mm0);
+        pending.push_back(mm1);
+        pending.push_back(text2);
 
         pool.admit_from_pending(&mut backend, &mut pending);
-        assert_eq!(pool.active_count(), 1);
-        assert_eq!(pending.len(), 2);
-        assert_eq!(pending.front().unwrap().req.multimodal_inputs.len(), 1);
+        assert_eq!((pool.active_count(), pending.len()), (3, 0));
+        assert_eq!(
+            backend.active_multimodal,
+            vec![Some(1), Some(1), None, None]
+        );
 
+        // Step 1: prefill slot 0 + decode slot 0 (reaches max_gen=2 -> finishes & clears slot 0 only).
+        pool.step_once(&mut backend);
+        assert_eq!(rep0.try_recv().unwrap().unwrap().generated, vec![100, 101]);
+        assert_eq!(backend.active_multimodal, vec![None, Some(1), None, None]);
+
+        // Step 2: prefill slot 1 + decode slot 1 (2/3 tokens).
+        pool.step_once(&mut backend);
+        assert_eq!(backend.active_multimodal, vec![None, Some(1), None, None]);
+
+        // Step 3: prefill slot 2 + batched decode slots 1 and 2 (both finish & clear).
+        pool.step_once(&mut backend);
+        assert_eq!(
+            rep1.try_recv().unwrap().unwrap().generated,
+            vec![101, 102, 103]
+        );
+        assert_eq!(rep2.try_recv().unwrap().unwrap().generated, vec![102, 103]);
+        assert_eq!(pool.active_count(), 0);
+        assert_eq!(backend.active_multimodal, vec![None, None, None, None]);
+
+        // CachedPrefixSkip without restored prefix fails cleanly with MultimodalPrefixEvicted.
+        let (mut skip_req, _rx3, _c3, mut rep3) = make_pending_req(vec![40, 41, 42], 2);
+        skip_req.req.multimodal_inputs.push(MultimodalEmbedding {
+            token_offset: 1,
+            grid_thw: [1, 2, 2],
+            content_hash: [0x33; 16],
+            payload: xedeek_runtime::api::MultimodalPayload::CachedPrefixSkip,
+        });
+        pending.push_back(skip_req);
         pool.admit_from_pending(&mut backend, &mut pending);
-        assert_eq!(pool.active_count(), 1);
-        assert_eq!(pending.len(), 2);
+        assert_eq!(pool.active_count(), 0);
+        assert!(matches!(
+            rep3.try_recv().unwrap(),
+            Err(InferenceError::MultimodalPrefixEvicted {
+                required: 2,
+                actual: 0
+            })
+        ));
     }
 }

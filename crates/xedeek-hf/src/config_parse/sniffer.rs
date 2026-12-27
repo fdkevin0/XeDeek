@@ -765,6 +765,22 @@ fn probe_rope(tcfg: &RawHfConfig, layers: &[LayerPlan]) -> RopeSpec {
             .or(tcfg.rope_parameters.as_ref())
             .and_then(|r| r.rope_type.as_deref())
             .is_some_and(|s| s.eq_ignore_ascii_case("mrope")),
+        mrope_section: tcfg
+            .rope_scaling
+            .as_ref()
+            .and_then(|r| r.mrope_section)
+            .or_else(|| tcfg.rope_parameters.as_ref().and_then(|r| r.mrope_section))
+            .unwrap_or([11, 11, 10]),
+        mrope_interleaved: tcfg
+            .rope_scaling
+            .as_ref()
+            .and_then(|r| r.mrope_interleaved)
+            .or_else(|| {
+                tcfg.rope_parameters
+                    .as_ref()
+                    .and_then(|r| r.mrope_interleaved)
+            })
+            .unwrap_or(true),
     }
 }
 

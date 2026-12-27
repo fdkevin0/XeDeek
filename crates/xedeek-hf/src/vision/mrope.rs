@@ -1,4 +1,4 @@
-//! Interleaved M-RoPE position ID builder for Qwen4-35B-A3B (`mrope_section = [11, 11, 10]`).
+//! Interleaved and contiguous 3-axis M-RoPE position ID and axis map builders.
 
 use crate::vision::VisionError;
 
@@ -179,6 +179,28 @@ pub fn interleaved_mrope_axis_map(mrope_section: [usize; 3]) -> Vec<MropeAxis> {
     axes
 }
 
+/// Computes the contiguous M-RoPE axis assignment (`[T; s0] ++ [H; s1] ++ [W; s2]`)
+/// used by Qwen2.5-VL / Qwen3-VL models with `mrope_interleaved = false`.
+#[must_use]
+pub fn contiguous_mrope_axis_map(mrope_section: [usize; 3]) -> Vec<MropeAxis> {
+    let total = mrope_section[0] + mrope_section[1] + mrope_section[2];
+    let mut axes = Vec::with_capacity(total);
+    axes.resize(mrope_section[0], MropeAxis::Temporal);
+    axes.resize(mrope_section[0] + mrope_section[1], MropeAxis::Height);
+    axes.resize(total, MropeAxis::Width);
+    axes
+}
+
+/// Computes the M-RoPE axis assignment for `mrope_section` in either interleaved or contiguous layout.
+#[must_use]
+pub fn mrope_axis_map(mrope_section: [usize; 3], interleaved: bool) -> Vec<MropeAxis> {
+    if interleaved {
+        interleaved_mrope_axis_map(mrope_section)
+    } else {
+        contiguous_mrope_axis_map(mrope_section)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +279,18 @@ mod tests {
         );
         // Last 2 pairs (indices 30, 31): T, H (since W only has 10 entries: 2, 5, ..., 29)
         assert_eq!(&axes[30..32], &[MropeAxis::Temporal, MropeAxis::Height]);
+    }
+
+    #[test]
+    fn contiguous_mrope_axis_map_builds_qwen3_vl_blocks() {
+        let axes = mrope_axis_map([16, 24, 24], false);
+        assert_eq!(axes.len(), 64);
+        assert_eq!(&axes[..16], &[MropeAxis::Temporal; 16]);
+        assert_eq!(&axes[16..40], &[MropeAxis::Height; 24]);
+        assert_eq!(&axes[40..64], &[MropeAxis::Width; 24]);
+        assert_eq!(
+            mrope_axis_map(QWEN4_MROPE_SECTION, true),
+            interleaved_mrope_axis_map(QWEN4_MROPE_SECTION)
+        );
     }
 }

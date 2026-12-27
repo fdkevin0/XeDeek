@@ -193,6 +193,10 @@ define_config_with_defaults! {
         pub rope_llama3: Option<RopeLlama3Params> = None,
         /// Optional pre-baked per-dimension RoPE wavelength divisors (`rope_freqs.weight` in GGUF).
         pub rope_freqs: Option<RopeFreqs> = None,
+        /// 3-axis `[T, H, W]` M-RoPE rotary pair section (`[11, 11, 10]` for Qwen4-VL).
+        pub mrope_section: [u32; 3] = [11, 11, 10],
+        /// Whether M-RoPE axes are interleaved (`true`) or contiguous blocks (`false`).
+        pub mrope_interleaved: bool = true,
     }
 }
 

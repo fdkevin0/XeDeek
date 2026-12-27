@@ -100,7 +100,7 @@ pub(super) fn run_lbl_window(
         fill_replicated_embeddings(
             &model.embed_tokens_f16,
             &model.config,
-            model.active_multimodal.as_ref(),
+            model.slots[0].active_multimodal.as_ref(),
             toks,
             pos_start,
             lbl_ws.x_hc.as_bytes_mut(),

@@ -20,6 +20,10 @@ use crate::models::causal::{rmsnorm_f16_typed, run_prefill_chunks, update_l1_cac
 use crate::moe::{
     MoeExecutor, MoeGpuCtx, OwnedLayerExperts, RouteProbe, SplitMoeScratch, SplitRoutedStep,
 };
+use crate::telemetry::op_profiler::{
+    OP_TAG_DENSE_MLP, OP_TAG_DSA_ATTN, OP_TAG_GDP_RECURRENT, OP_TAG_MOE_ROUTER_PACK,
+    OP_TAG_MOE_W4_DN, OP_TAG_NORM_RESIDUAL, OP_TAG_SHARED_EXPERT,
+};
 use crate::EngineError;
 
 use super::{
@@ -493,6 +497,7 @@ pub(super) fn dispatch_shortcut_moe_route<B: NemoChonkLayerBackend>(
     let sc = nemochonk_moe_scratch(ctx.ws);
     {
         let sink = backend.compute_sink()?;
+        sink.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
         NemoChonkKernels::new(ctx.catalog).router_topk(
             sink,
             &NemoChonkRouterParams {
@@ -531,6 +536,7 @@ pub(super) fn dispatch_shared_expert_ffn<S: ComputeSink + ?Sized>(
 ) -> Result<(), EngineError> {
     let ws = *ctx.ws;
     let m_i32 = m as i32;
+    sink.set_profile_tag(OP_TAG_SHARED_EXPERT);
     ctx.lin(
         sink,
         &moe.shared_w1,
@@ -579,11 +585,13 @@ pub(super) fn finish_routed_moe<B: NemoChonkLayerBackend>(
     )?;
     let sink = backend.compute_sink()?;
     let (ws, m_i32, latent) = (*ctx.ws, m as i32, ctx.cfg.nemochonk.moe_latent_dim as i32);
+    sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
     ctx.norm(
         sink,
         (latent_src, moe.expert_norm, ws.d_latent_norm),
         (m_i32, latent),
     )?;
+    sink.set_profile_tag(OP_TAG_MOE_W4_DN);
     ctx.lin(
         sink,
         &moe.up_proj,
@@ -605,6 +613,7 @@ fn dispatch_nemochonk_block<B: NemoChonkLayerBackend>(
     let (m_i32, dim, ws) = (m as i32, ctx.cfg.hidden_size as usize, *ctx.ws);
     {
         let sink = backend.compute_sink()?;
+        sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
         ctx.wide_read_norm(
             sink,
             blk.attn_conn.read_w,
@@ -631,12 +640,15 @@ fn dispatch_nemochonk_block<B: NemoChonkLayerBackend>(
         let sink = backend.compute_sink()?;
         match &blk.mixer {
             NemoChonkMixerWeights::Gdp(gdp) => {
+                sink.set_profile_tag(OP_TAG_GDP_RECURRENT);
                 run_gdp_mixer(ctx, sink, gdp, (m_i32, pos_start as i32), gdp_snap)?;
             }
             NemoChonkMixerWeights::Dsa(dsa) => {
+                sink.set_profile_tag(OP_TAG_DSA_ATTN);
                 run_dsa_mixer(ctx, sink, dsa, (m_i32, pos_start as i32))?;
             }
         }
+        sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
         ctx.wide_write(sink, blk.attn_conn, ws.d_mixer_out, None, m_i32)?;
         match &blk.ffn {
             NemoChonkFfnWeights::None => {}
@@ -646,6 +658,7 @@ fn dispatch_nemochonk_block<B: NemoChonkLayerBackend>(
                 weights,
             } => {
                 ctx.wide_read_norm(sink, conn.read_w, *norm, ws.d_ffn_in, m_i32)?;
+                sink.set_profile_tag(OP_TAG_DENSE_MLP);
                 ctx.lin(
                     sink,
                     &weights.w1,
@@ -668,6 +681,7 @@ fn dispatch_nemochonk_block<B: NemoChonkLayerBackend>(
                     false,
                     m_i32,
                 )?;
+                sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
                 ctx.wide_write(sink, *conn, ws.d_routed_out, None, m_i32)?;
             }
             NemoChonkFfnWeights::Moe {
@@ -683,6 +697,7 @@ fn dispatch_nemochonk_block<B: NemoChonkLayerBackend>(
     let moe_probe = if let Some((fc, moe)) = blk.moe_with_conn() {
         let p = finish_routed_moe(ctx, backend, moe, None, m, want_probe)?;
         let sink = backend.compute_sink()?;
+        sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
         ctx.wide_write(sink, fc, ws.d_routed_out, Some(ws.d_shared_out), m_i32)?;
         p
     } else {
@@ -742,6 +757,7 @@ pub(crate) fn dispatch_nemochonk_trunk<B: NemoChonkLayerBackend>(
     }
     if let Some((readout_w, final_norm)) = readout {
         let sink = backend.compute_sink()?;
+        sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
         ctx.wide_read_norm(sink, readout_w, final_norm, ws.d_last_h, m_i32)?;
     }
     Ok(())

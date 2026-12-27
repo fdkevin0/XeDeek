@@ -17,6 +17,8 @@ use crate::kv::paged::{PagedKvDevice, PagedKvView};
 use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
 use crate::model_loader::{stage_embed_to_dev, QkvWeight};
+use crate::multimodal::ActiveMultimodalState;
+use crate::telemetry::op_profiler::{OP_TAG_ATTN_GQA, OP_TAG_NORM_RESIDUAL};
 use crate::EngineError;
 
 /// Updates contiguous L1 resident token prefix history after executing `[pos_start..pos_start+m)`.
@@ -45,6 +47,7 @@ pub(crate) struct PagedIo<'a> {
     pub(crate) d_norm: DevSlice,
     pub(crate) lm_head: &'a mut LmHeadDevice,
     pub(crate) aux: &'a mut AuxCaptureBuf,
+    pub(crate) slot_multimodal: &'a [Option<ActiveMultimodalState>],
 }
 
 /// Borrowed handle provider for shared paged-KV forward / verify / batch-decode scaffolding.
@@ -53,12 +56,33 @@ pub(crate) trait PagedForwardTarget {
 }
 
 impl PagedIo<'_> {
-    fn stage_embed(&mut self, toks: &[i32]) -> Result<(), EngineError> {
+    fn stage_embed(
+        &mut self,
+        slot: usize,
+        pos_start: usize,
+        toks: &[i32],
+    ) -> Result<(), EngineError> {
+        let hidden = self.cfg.hidden_size as usize;
         let list = self.runtime.compute()?;
+        if pos_start != usize::MAX {
+            if let Some(mm) = self.slot_multimodal.get(slot).and_then(Option::as_ref) {
+                return mm.stage_1stream_to_dev(
+                    self.embed_tokens_f16,
+                    self.cfg.vocab_size,
+                    hidden,
+                    toks,
+                    pos_start,
+                    self.h_embed_stage,
+                    self.ws_arena,
+                    list,
+                    self.d_residual,
+                );
+            }
+        }
         stage_embed_to_dev(
             self.embed_tokens_f16,
             self.cfg.vocab_size,
-            self.cfg.hidden_size as usize,
+            hidden,
             toks,
             self.h_embed_stage,
             self.ws_arena,
@@ -120,7 +144,7 @@ pub(crate) fn run_paged_chunk_slot<M: PagedForwardTarget>(
         }
         let list = io.runtime.compute()?;
         io.kv.ensure_tokens_slot(slot, list, pos_start + m)?;
-        io.stage_embed(toks)?;
+        io.stage_embed(slot, pos_start, toks)?;
     }
     run_layers(target, m)?;
     let io = target.paged_io();
@@ -170,7 +194,7 @@ pub(crate) fn run_paged_batch_decode<M: PagedForwardTarget>(
         for i in 0..b {
             io.kv.ensure_tokens_slot(slots[i], list, positions[i] + 1)?;
         }
-        io.stage_embed(tokens)?;
+        io.stage_embed(0, usize::MAX, tokens)?;
     }
     run_layers(target, b)?;
     target.paged_io().finalize_topk64(b, out_vals, out_ids)
@@ -219,7 +243,7 @@ pub(crate) fn run_paged_verify_batch<M: PagedForwardTarget>(
         let mut io = target.paged_io();
         let list = io.runtime.compute()?;
         io.kv.ensure_tokens_slot(0, list, pos_start + m)?;
-        io.stage_embed(tokens)?;
+        io.stage_embed(0, pos_start, tokens)?;
     }
     run_layers(target, m)?;
     let mut io = target.paged_io();
@@ -236,8 +260,7 @@ pub(crate) struct Gqa128Scratch {
     pub(crate) d_qkv_planar: DevSlice,
     pub(crate) d_q_rot: DevSlice,
     pub(crate) d_attn_out: DevSlice,
-    pub(crate) cos_addr: u64,
-    pub(crate) sin_addr: u64,
+    pub(crate) rope_addrs_per_slot: [(u64, u64); MAX_VERIFY_M],
 }
 
 /// Layer weights for [`dispatch_paged_gqa_128_block`].
@@ -253,8 +276,7 @@ pub(crate) struct Gqa128Layer<'a> {
 struct Gqa128KvCtx {
     q_norm: Option<u64>,
     k_norm: Option<u64>,
-    cos_addr: u64,
-    sin_addr: u64,
+    rope_addrs_per_slot: [(u64, u64); MAX_VERIFY_M],
     kp: u64,
     ks: u64,
     vp: u64,
@@ -276,6 +298,11 @@ fn dispatch_paged_gqa_128_slot<S: ComputeSink + ?Sized>(
 ) -> Result<(), EngineError> {
     let (slot, pos, count) = slot_pos_count;
     let (qkv_a, qrot_a, out_a) = addrs;
+    let (cos_addr, sin_addr) = ctx
+        .rope_addrs_per_slot
+        .get(slot)
+        .copied()
+        .unwrap_or(ctx.rope_addrs_per_slot[0]);
     let pt = kv.page_table_addr_slot(slot)?;
     let attn = AttnKernels::new(catalog);
     attn.fused_qknorm_rope_kvwrite(
@@ -284,8 +311,8 @@ fn dispatch_paged_gqa_128_slot<S: ComputeSink + ?Sized>(
             qkv: qkv_a,
             q_norm: ctx.q_norm.unwrap_or(0),
             k_norm: ctx.k_norm.unwrap_or(0),
-            rope_cos: ctx.cos_addr,
-            rope_sin: ctx.sin_addr,
+            rope_cos: cos_addr,
+            rope_sin: sin_addr,
             q_out: qrot_a,
             page_table: pt,
             k_pages: ctx.kp,
@@ -371,6 +398,7 @@ pub(crate) fn dispatch_paged_gqa_128_block<S: ComputeSink + ?Sized>(
 ) -> Result<(), EngineError> {
     let m_i32 = m as i32;
     let hidden = cfg.hidden_size as i32;
+    sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
     rmsnorm_f16_typed(
         catalog,
         sink,
@@ -383,6 +411,7 @@ pub(crate) fn dispatch_paged_gqa_128_block<S: ComputeSink + ?Sized>(
         hidden,
         cfg.rms_norm_eps,
     )?;
+    sink.set_profile_tag(OP_TAG_ATTN_GQA);
     lw.qkv.dispatch_arena(
         catalog,
         weight_arena,
@@ -400,8 +429,7 @@ pub(crate) fn dispatch_paged_gqa_128_block<S: ComputeSink + ?Sized>(
     let ctx = Gqa128KvCtx {
         q_norm: lw.q_norm,
         k_norm: lw.k_norm,
-        cos_addr: ws.cos_addr,
-        sin_addr: ws.sin_addr,
+        rope_addrs_per_slot: ws.rope_addrs_per_slot,
         kp: kv_l.k_pages_addr(),
         ks: kv_l.k_scales_addr(),
         vp: kv_l.v_pages_addr(),
@@ -552,6 +580,7 @@ pub(crate) fn finalize_last_token_lm_head(
     want_logits: bool,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
     let last_off = (m - 1) * hidden * 2;
+    list.set_profile_tag(OP_TAG_NORM_RESIDUAL);
     rmsnorm_f16_typed(
         catalog,
         list,

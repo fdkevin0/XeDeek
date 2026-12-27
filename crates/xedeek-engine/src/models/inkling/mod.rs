@@ -21,6 +21,7 @@ use crate::causal_target::{CausalTarget, DevSlice, ExpertQuant, PrefixRestore};
 use crate::linear_dispatch::LinearWeight;
 use crate::moe::{moe_meta_bytes, HotExpertSlices, DEV_HOT_META_SIZE_BYTES};
 use crate::prefix_cache::inkling_l1::{LoopedAttnResFingerprint, LoopedL1PrefixIndex};
+use crate::telemetry::op_profiler::{OpClass, NUM_OP_CLASSES};
 use crate::EngineError;
 
 pub(crate) const INKLING_UNPADDED_VOCAB: usize = 200_058;
@@ -206,6 +207,53 @@ impl InklingRunner {
             (self.moe_top_p, self.moe_min_k),
         )
     }
+
+    fn compute_op_bytes_per_tok(&self, pos: usize) -> [u64; NUM_OP_CLASSES] {
+        let mut b = [0u64; NUM_OP_CLASSES];
+        let (h, ne, tk) = (
+            u64::from(self.cfg.hidden_size),
+            u64::from(self.cfg.moe.num_experts).max(1),
+            u64::from(self.cfg.moe.num_experts_per_tok),
+        );
+        let kv_per_tok =
+            2 * u64::from(self.cfg.num_key_value_heads) * (u64::from(self.cfg.head_dim) + 4);
+        for v in &self.visits {
+            let lw = &self.layers[v.phys_layer];
+            let span = ((pos + 1).min(v.max_kv_slots)) as u64;
+            b[OpClass::LoopAttnRes as usize] += DevSlice::total_bytes(&[
+                lw.in_norms[0],
+                lw.in_norms[1],
+                lw.in_norms[2],
+                lw.attnres_q,
+                lw.mlp_norm,
+                lw.mlp_query,
+                lw.ctrl[0],
+                lw.ctrl[1],
+                lw.ctrl[2],
+            ]) + 8 * h;
+            b[OpClass::AttnGqa as usize] += lw.qkv.vram_bytes()
+                + lw.wk.vram_bytes()
+                + lw.wv.vram_bytes()
+                + lw.o_proj.vram_bytes()
+                + DevSlice::total_bytes(&[lw.q_clip_scale, lw.rel_clip_scale, lw.rel_bias])
+                + span * kv_per_tok;
+            b[OpClass::Sconv as usize] += DevSlice::total_bytes(&lw.sconv);
+            b[OpClass::MoeRouterPack as usize] +=
+                DevSlice::total_bytes(&[lw.router_w, lw.router_bias]);
+            let gu_all =
+                DevSlice::total_bytes(&[lw.experts.gu_qw, lw.experts.gu_sc, lw.experts.gu_gs]);
+            let dn_all =
+                DevSlice::total_bytes(&[lw.experts.dn_qw, lw.experts.dn_sc, lw.experts.dn_gs]);
+            b[OpClass::MoeW3Gu as usize] += (gu_all / ne) * tk;
+            b[OpClass::MoeW4Dn as usize] += (dn_all / ne) * tk;
+        }
+        b[OpClass::LoopAttnRes as usize] +=
+            DevSlice::total_bytes(&[self.globals.d_output_query, self.globals.d_final_norm])
+                + 4 * h;
+        b[OpClass::LmHeadArgmax as usize] +=
+            self.globals.lm_head.vram_bytes() + 2 * u64::from(self.cfg.active_lm_head_vocab);
+        b
+    }
 }
 
 impl CausalTarget for InklingRunner {
@@ -240,6 +288,7 @@ impl CausalTarget for InklingRunner {
         reset_state(self => InklingRunner::reset_state(self));
         prefill(self, ids, pos, cl, wl => self.prefill_tokens(ids, pos, cl, wl));
         decode_one(self, tok, pos, wl => self.decode_one_token(tok, pos, wl));
+        profile_decode_ops(self => runtime, Self::compute_op_bytes_per_tok);
     }
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {

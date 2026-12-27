@@ -56,6 +56,7 @@ pub(crate) fn ensure_kv_backing_for_range_slot(
 
 fn reset_slot_host_state(slot: &mut crate::flash_next::model_types::SlotState, max_ctx: usize) {
     slot.tok_hist = [0, 0];
+    slot.active_multimodal = None;
     if let Some(hsk) = slot.host_sparse_kv.as_mut() {
         hsk.reset(max_ctx, false);
     }
@@ -92,7 +93,6 @@ pub fn reset_slot_state(model: &mut LoadedModel, slot: usize) -> Result<(), Engi
 
 /// Clears all persistent sequence state across all slots.
 pub fn reset_states(model: &mut LoadedModel) -> Result<(), EngineError> {
-    model.active_multimodal = None;
     model.gdn_rec_swapped = false;
     let list = model.runtime.compute()?;
     model
@@ -146,9 +146,10 @@ pub(crate) fn fill_replicated_embeddings(
 }
 
 /// Stages `[m, 4, hidden]` FP16 replicated embeddings into `ws.x_hc`,
-/// overlaying active multimodal visual embeddings for any overlapping positions.
-pub fn stage_token_embeddings(
+/// overlaying active multimodal visual embeddings for `slot` at any overlapping positions.
+pub fn stage_token_embeddings_slot(
     model: &mut LoadedModel,
+    slot: usize,
     toks: &[i32],
     pos_start: usize,
 ) -> Result<(), EngineError> {
@@ -162,10 +163,14 @@ pub fn stage_token_embeddings(
     model
         .step_tracker
         .record(StepEvent::EmbedRead((m * emb_b) as u64));
+    let mm = model
+        .slots
+        .get(slot)
+        .and_then(|s| s.active_multimodal.as_ref());
     fill_replicated_embeddings(
         &model.embed_tokens_f16,
         &model.config,
-        model.active_multimodal.as_ref(),
+        mm,
         toks,
         pos_start,
         model.staging.h_embed_stage.as_bytes_mut(),
@@ -182,6 +187,15 @@ pub fn stage_token_embeddings(
         &[],
     )?;
     Ok(())
+}
+
+/// Stages `[m, 4, hidden]` FP16 replicated embeddings into `ws.x_hc` using slot `0` multimodal state.
+pub fn stage_token_embeddings(
+    model: &mut LoadedModel,
+    toks: &[i32],
+    pos_start: usize,
+) -> Result<(), EngineError> {
+    stage_token_embeddings_slot(model, 0, toks, pos_start)
 }
 
 /// Dispatches Dynamic Hyper-Connections input mix (`dhc4_fused_2k` for `m <= 8`, generic 5-step for `m > 8`).

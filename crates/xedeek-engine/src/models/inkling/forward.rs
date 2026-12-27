@@ -22,6 +22,10 @@ use crate::moe::{
     resident_prefill_max_groups, GroupedMoeDispatch, GroupedMoeIo, MoeActivation, MoeMetaTarget,
 };
 use crate::prefix_cache::inkling_l1::LoopedL1RestorePlan;
+use crate::telemetry::op_profiler::{
+    OP_TAG_ATTN_GQA, OP_TAG_LM_HEAD_ARGMAX, OP_TAG_LOOP_ATTN_RES, OP_TAG_MOE_ROUTER_PACK,
+    OP_TAG_MOE_W3_GU, OP_TAG_MOE_W4_DN, OP_TAG_SCONV,
+};
 use crate::EngineError;
 
 use super::{
@@ -708,6 +712,7 @@ fn dispatch_visit_pre_attn<S: ComputeSink + ?Sized>(
             .offset_bytes(*block_count * m * hidden * 2)
             .addr(),
     );
+    sink.set_profile_tag(OP_TAG_LOOP_ATTN_RES);
     ctx.depth_norm(
         sink,
         m,
@@ -799,6 +804,7 @@ fn dispatch_visit_qkv_prep<S: ComputeSink + ?Sized>(
         (in_q, in_q)
     };
     let qrgs_rows = lw.qkv.out_features;
+    sink.set_profile_tag(OP_TAG_ATTN_GQA);
     if m == 1
         && [lw.qkv.quant, lw.wk.quant, lw.wv.quant]
             .into_iter()
@@ -982,6 +988,7 @@ fn dispatch_visit_o_proj<S: ComputeSink + ?Sized>(
     let lw = &ctx.layers[visit.phys_layer];
     let ws = ctx.ws;
     let res_addr = (!is_boundary).then_some(ws.d_residual.addr());
+    sink.set_profile_tag(OP_TAG_ATTN_GQA);
     if m == 1 && lw.o_proj.quant == WeightQuant::W4A16G128 {
         LoopKernels::new(ctx.catalog).inkling_o_proj_sconv_res(
             sink,
@@ -1008,6 +1015,7 @@ fn dispatch_visit_o_proj<S: ComputeSink + ?Sized>(
             (ws.d_attn_out, ws.d_conv_out),
             m as i32,
         )?;
+        sink.set_profile_tag(OP_TAG_SCONV);
         ctx.sconv_batched(
             sink,
             (
@@ -1041,6 +1049,7 @@ fn dispatch_visit_moe_prep<S: ComputeSink + ?Sized>(
     let ws = ctx.ws;
     let loop_k = LoopKernels::new(ctx.catalog);
 
+    sink.set_profile_tag(OP_TAG_LOOP_ATTN_RES);
     ctx.depth_norm(
         sink,
         m,
@@ -1085,6 +1094,7 @@ fn dispatch_visit_moe_prep<S: ComputeSink + ?Sized>(
         )?;
     }
 
+    sink.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
     loop_k.inkling_moe_router_topk(
         sink,
         &InklingMoeRouterTopkParams {
@@ -1152,11 +1162,15 @@ fn dispatch_visit_moe_m1<S: ComputeSink + ?Sized>(
     };
     if lw.experts_quant == ExpertQuant::Nvfp4G16 {
         let nv = Nvfp4Kernels::new(ctx.catalog);
+        sink.set_profile_tag(OP_TAG_MOE_W3_GU);
         nv.moe_nvfp4_gate_up_swiglu(sink, &gu_p, (top_k, h_i32), 0, None, &[])?;
+        sink.set_profile_tag(OP_TAG_MOE_W4_DN);
         nv.moe_nvfp4_down_sconv_res(sink, &dn_p, 0, None, &[])?;
     } else {
         let loop_k = LoopKernels::new(ctx.catalog);
+        sink.set_profile_tag(OP_TAG_MOE_W3_GU);
         loop_k.inkling_moe_gate_up_swiglu(sink, &gu_p, top_k, h_i32)?;
+        sink.set_profile_tag(OP_TAG_MOE_W4_DN);
         loop_k.inkling_moe_down_sconv_res(sink, &dn_p)?;
     }
     Ok(())
@@ -1248,6 +1262,7 @@ fn dispatch_final_lm_head<S: ComputeSink + ?Sized>(
     let active_vocab = ctx.cfg.active_lm_head_vocab as i32;
     let argmax_vocab = active_vocab.min(INKLING_UNPADDED_VOCAB as i32);
     let loop_k = LoopKernels::new(ctx.catalog);
+    sink.set_profile_tag(OP_TAG_LOOP_ATTN_RES);
     ctx.depth_norm(
         sink,
         m,
@@ -1263,6 +1278,7 @@ fn dispatch_final_lm_head<S: ComputeSink + ?Sized>(
         },
     )?;
     let lm_in = ctx.ws.d_norm.offset_bytes((m - 1) * hidden * 2);
+    sink.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
     ctx.globals.lm_head.linear_f16(
         ctx.catalog,
         sink,

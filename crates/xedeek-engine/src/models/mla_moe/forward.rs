@@ -13,6 +13,10 @@ use crate::models::causal::{
     finalize_last_token_lm_head, rmsnorm_f16_typed, update_l1_cached_tokens,
 };
 use crate::moe::{MoeExecutor, MoeGpuCtx, MoePass, RoutedStep};
+use crate::telemetry::op_profiler::{
+    OP_TAG_DENSE_MLP, OP_TAG_MLA_ATTN, OP_TAG_MOE_ROUTER_PACK, OP_TAG_NORM_RESIDUAL,
+    OP_TAG_SHARED_EXPERT,
+};
 use crate::EngineError;
 
 use super::{
@@ -97,6 +101,7 @@ impl MlaDispatchCtx<'_> {
         (x, w, dst): (DevSlice, DevSlice, DevSlice),
         (m, cols): (i32, i32),
     ) -> Result<(), EngineError> {
+        sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
         rmsnorm_f16_typed(
             self.catalog,
             sink,
@@ -198,6 +203,7 @@ fn run_mla_qkv_rope<S: ComputeSink + ?Sized>(
         ctx.cfg.mixer.qk_nope_head_dim as i32,
     );
     ctx.norm(sink, (ws.d_residual, lw.in_norm, ws.d_norm), (m_i32, h))?;
+    sink.set_profile_tag(OP_TAG_MLA_ATTN);
     if m <= 8 && lw.qkv_a_fused {
         let args = xedeek_l0::W4a16LinearSplitArgs {
             x: ws.d_norm.addr(),
@@ -218,6 +224,7 @@ fn run_mla_qkv_rope<S: ComputeSink + ?Sized>(
         ctx.lin(sink, &lw.kv_a_proj, (ws.d_norm, ws.d_kv_a), false, m_i32)?;
     }
     ctx.norm(sink, (ws.d_q_a, lw.q_a_norm, ws.d_q_a_norm), (m_i32, q_l))?;
+    sink.set_profile_tag(OP_TAG_MLA_ATTN);
     ctx.lin(sink, &lw.q_b_proj, (ws.d_q_a_norm, ws.d_q_b), false, m_i32)?;
     let params = MlaRopeKvWriteParams {
         kv_a: ws.d_kv_a.addr(),
@@ -405,6 +412,7 @@ fn run_mla_ffn<B: MlaLayerBackend>(
             unreachable!()
         };
         let sink = backend.compute_sink()?;
+        sink.set_profile_tag(OP_TAG_DENSE_MLP);
         return run_mla_mlp_accum(ctx, sink, dense, m_i32);
     };
     let sc = mla_moe_scratch(ctx.ws);
@@ -427,6 +435,7 @@ fn run_mla_ffn<B: MlaLayerBackend>(
     };
     {
         let sink = backend.compute_sink()?;
+        sink.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
         let mla = MlaKernels::new(ctx.catalog);
         if m == 1 {
             mla.router_noaux_tc_m1(sink, &router_args, ctx.ws.d_proj_tmp.addr(), None, &[])?;
@@ -446,6 +455,7 @@ fn run_mla_ffn<B: MlaLayerBackend>(
     backend.exec_moe_layer(ctx.catalog, ctx.weight_arena, ctx.ws_arena, &step)?;
     if let Some(ref sh) = moe.shared_mlp {
         let sink = backend.compute_sink()?;
+        sink.set_profile_tag(OP_TAG_SHARED_EXPERT);
         run_mla_mlp_accum(ctx, sink, sh, m_i32)?;
     }
     Ok(())

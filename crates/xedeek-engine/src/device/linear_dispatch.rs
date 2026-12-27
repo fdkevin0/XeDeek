@@ -344,6 +344,13 @@ fn validate_linear_io(
 }
 
 impl LinearWeight {
+    /// Allocated weight + scale device bytes for this projection.
+    #[inline]
+    #[must_use]
+    pub(crate) fn vram_bytes(&self) -> u64 {
+        DevSlice::total_bytes(&[self.w, self.s])
+    }
+
     /// Borrows this weight as a bounds-checked [`LinearWeightRef`] from `weight_arena`.
     pub(crate) fn borrow<'a>(
         &self,

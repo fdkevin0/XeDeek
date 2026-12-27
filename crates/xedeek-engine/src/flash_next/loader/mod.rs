@@ -687,7 +687,6 @@ pub fn load_flash_next_model(
         step_tracker: EngineStepTracker::default(),
         max_batch_size,
         batch_scratch,
-        active_multimodal: None,
         load_ms: t0.elapsed().as_secs_f64() * 1000.0,
     };
     model.set_moe_top_p(opts.moe_top_p, opts.moe_min_k);

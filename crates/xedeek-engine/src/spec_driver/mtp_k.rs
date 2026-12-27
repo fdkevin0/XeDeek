@@ -1,18 +1,24 @@
-//! Dual-loop optimal-stopping dynamic draft-length controller for native Qwen4 MTP (`k in 0..=3`).
+//! Dual-loop optimal-stopping dynamic draft-length controller for native MTP (`k in 0..=3`).
 //!
-//! Separates draft-step latencies (`d1_ms`, `d_self_ms`) from monotone verify latencies
-//! (`v0_ms`, `v1_ms`, shared `v_slope_ms`) so pre-draft lookahead gates on total marginal cost
-//! while post-draft keep/drop treats the finished draft call as sunk cost.
+//! Combines:
+//! - Fast-loop Bellman optimal stopping separating sunk draft cost (`d1_ms`, `d_self_ms`) from
+//!   monotone verify cost (`v0_ms`, `v1_ms`, shared `v_slope_ms`).
+//! - Sole macro-gating and circuit-breaking via [`SpecRuntimeGate`] (dynamic `K` shrinkage,
+//!   measured-ITL negative-ROI circuit-breaking, cooldown baseline measurement, exponential-backoff
+//!   re-probing, and clean disable).
 
-use crate::policy::AdaptiveKMode;
+use crate::policy::{
+    AdaptiveKMode, SpecGatePlan, SpecGateState, SpecRuntimeGate, SpecRuntimeGateConfig,
+};
+use crate::spec_driver::DraftRoundCtx;
+use crate::EngineError;
 
-/// Maximum autoregressive draft length supported by native Qwen4 MTP (`M = k + 1 <= 4`).
+/// Maximum autoregressive draft length supported by native Qwen4 / NemoChonk MTP (`M = k + 1 <= 4`).
 pub const MTP_MAX_K: usize = 3;
 
 const MIN_DELTA_T_MS: f64 = 0.05;
 const TIMING_STALL_GATE: f64 = 2.5;
 const DRAFT_STALL_FLOOR_MS: f64 = 10.0;
-const DEFAULT_PROBE_INTERVAL: usize = 12;
 const DEFAULT_V0_MS: f64 = 7.65;
 const DEFAULT_V1_MS: f64 = 9.35;
 const DEFAULT_V_SLOPE_MS: f64 = 1.45;
@@ -21,10 +27,39 @@ const DEFAULT_D_SELF_MS: f64 = 0.65;
 const PROB_GAMMA: f64 = 1.85;
 const LOOKAHEAD_DISCOUNT: f64 = 0.75;
 const CAL_LR: f64 = 0.04;
-const S1_EMA_ALPHA: f64 = 0.05;
-const BYPASS_MIN_ROUNDS: u32 = 12;
-const BYPASS_MARGIN: f64 = 0.10;
-const BYPASS_CONSEC_ZERO: u32 = 10;
+
+/// Samples one MTP Top-64 draft step using [`CoupledSampler`](crate::spec_driver::CoupledSampler)
+/// when coupled sampling is active, falling back to legacy [`TokenSampler`](xedeek_runtime::sampler::TokenSampler).
+///
+/// Writes the resulting [`DraftDist`](xedeek_runtime::sampler::DraftDist) into `ctx.ddists[step]`
+/// and returns `(draft_tok, draft_prob)`.
+pub(crate) fn sample_mtp_topk_draft(
+    ctx: &mut DraftRoundCtx<'_, '_, '_>,
+    step: usize,
+    topk: (&[f32], &[i32]),
+    draft_rec: &mut Vec<i32>,
+    penalty_window: usize,
+) -> Result<(i32, f32), EngineError> {
+    let (vals, ids) = topk;
+    if let Some(coupled) = ctx.coupled.as_deref_mut() {
+        let (tok, dist) = coupled.draft_from_topk(ctx.cur_pos + step, vals, ids);
+        let prob = dist.prob_of(tok) as f32;
+        ctx.ddists[step] = dist;
+        return Ok((tok, prob));
+    }
+    let smp = ctx
+        .sampler
+        .as_deref_mut()
+        .ok_or_else(|| EngineError::Runtime("TopK64 draft without sampler".into()))?;
+    let dist = smp.build_draft_dist_from_topk(vals, ids, draft_rec);
+    let tok = smp.sample_from_draft_dist(&dist);
+    let prob = dist.prob_of(tok) as f32;
+    ctx.ddists[step] = dist;
+    if penalty_window > 0 {
+        draft_rec.push(tok);
+    }
+    Ok((tok, prob))
+}
 
 /// Fast-loop per-draft-step optimal stopping decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,49 +125,50 @@ fn clamp_prob(p: f64) -> f64 {
     }
 }
 
-/// Dual-loop optimal-stopping controller for Qwen4 MTP (`k in 0..=3`).
+fn default_mtp_gate_config(max_k: usize, baseline_itl_ms: f64) -> SpecRuntimeGateConfig {
+    SpecRuntimeGateConfig {
+        max_k,
+        min_k: 1,
+        baseline_itl_ms: Some(baseline_itl_ms),
+        ..SpecRuntimeGateConfig::default()
+    }
+}
+
+/// Dual-loop optimal-stopping controller for native MTP (`k in 0..=3`) backed by [`SpecRuntimeGate`].
 #[derive(Clone, Debug)]
 pub struct MtpAdaptiveKController {
     mode: AdaptiveKMode,
     max_k: usize,
-    probe_interval: usize,
+    gate: SpecRuntimeGate,
     v0: EmaTiming,
     v1: EmaTiming,
     v_slope: EmaTiming,
     d1: EmaTiming,
     d_self: EmaTiming,
     cal_scale: f64,
-    s1_accept_ema: f64,
-    rounds_since_exit: u32,
-    consec_zero: u32,
-    bypass_active: bool,
-    bypass_steps: usize,
 }
 
 impl MtpAdaptiveKController {
     #[must_use]
     pub fn new(mode: AdaptiveKMode, max_k: usize) -> Self {
+        let clamped_k = max_k.clamp(1, MTP_MAX_K);
         Self {
             mode,
-            max_k: max_k.clamp(1, MTP_MAX_K),
-            probe_interval: DEFAULT_PROBE_INTERVAL,
+            max_k: clamped_k,
+            gate: SpecRuntimeGate::new(default_mtp_gate_config(clamped_k, DEFAULT_V0_MS)),
             v0: EmaTiming::new(DEFAULT_V0_MS),
             v1: EmaTiming::new(DEFAULT_V1_MS),
             v_slope: EmaTiming::new(DEFAULT_V_SLOPE_MS),
             d1: EmaTiming::new(DEFAULT_D1_MS),
             d_self: EmaTiming::new(DEFAULT_D_SELF_MS),
             cal_scale: 1.0,
-            s1_accept_ema: 0.60,
-            rounds_since_exit: 0,
-            consec_zero: 0,
-            bypass_active: false,
-            bypass_steps: 0,
         }
     }
 
-    /// Overrides initial hardware timing priors before live EMA calibration converges.
+    /// Overrides initial hardware timing priors and seeds [`SpecRuntimeGate`]'s baseline ITL prior
+    /// before live EMA calibration converges.
     #[must_use]
-    pub const fn with_initial_timings(
+    pub fn with_initial_timings(
         mut self,
         v0_ms: f64,
         v1_ms: f64,
@@ -145,6 +181,16 @@ impl MtpAdaptiveKController {
         self.v_slope.hat = v_slope_ms;
         self.d1.hat = d1_ms;
         self.d_self.hat = d_self_ms;
+        self.gate = SpecRuntimeGate::new(default_mtp_gate_config(self.max_k, v0_ms));
+        self
+    }
+
+    /// Replaces the embedded [`SpecRuntimeGate`] configuration (clamping `max_k` to `MTP_MAX_K`).
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_gate_config(mut self, mut cfg: SpecRuntimeGateConfig) -> Self {
+        cfg.max_k = cfg.max_k.clamp(1, self.max_k);
+        self.gate = SpecRuntimeGate::new(cfg);
         self
     }
 
@@ -153,15 +199,22 @@ impl MtpAdaptiveKController {
         !matches!(self.mode, AdaptiveKMode::Off)
     }
 
-    /// Resets prompt/language-dependent state while preserving hardware verify latency estimates.
+    /// Current operating state of the embedded [`SpecRuntimeGate`].
+    #[cfg(test)]
+    #[must_use]
+    pub const fn gate_state(&self) -> SpecGateState {
+        self.gate.state()
+    }
+
+    /// Resets prompt/language-dependent state while preserving hardware verify latency estimates
+    /// and [`SpecRuntimeGate`]'s live baseline ITL.
     pub fn reset_for_request(&mut self) {
         (self.d1, self.d_self) = (
             EmaTiming::new(DEFAULT_D1_MS),
             EmaTiming::new(DEFAULT_D_SELF_MS),
         );
-        (self.cal_scale, self.s1_accept_ema) = (1.0, 0.60);
-        (self.rounds_since_exit, self.consec_zero) = (0, 0);
-        (self.bypass_active, self.bypass_steps) = (false, 0);
+        self.cal_scale = 1.0;
+        self.gate.reset_for_request();
     }
 
     #[must_use]
@@ -215,6 +268,7 @@ impl MtpAdaptiveKController {
         (d + self.delta_v_ms(jc)).max(MIN_DELTA_T_MS)
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn break_even_alpha_1(&self) -> f64 {
         (self.delta_t_ms(1) / self.estimated_t_ms(0)).clamp(0.0, 1.0)
@@ -225,16 +279,17 @@ impl MtpAdaptiveKController {
         (clamp_prob(p).powf(PROB_GAMMA) * self.cal_scale).clamp(0.0, 1.0)
     }
 
-    /// Plans `(budget_k, is_probe)` for the upcoming round given `avail_k` remaining slots.
+    /// Plans `(budget_k, is_probe)` for the upcoming round given `avail_k` remaining slots,
+    /// consulting [`SpecRuntimeGate`] as the sole macro-gating and circuit-breaker authority.
     #[must_use]
     pub fn plan_max_k(&self, avail_k: usize) -> (usize, bool) {
         let cap = self.max_k.min(avail_k);
-        if cap == 0 || !self.is_enabled() || !self.bypass_active {
-            (cap, false)
-        } else if self.bypass_steps >= self.probe_interval {
-            (1, true)
-        } else {
-            (0, false)
+        if cap == 0 || !self.is_enabled() {
+            return (cap, false);
+        }
+        match self.gate.plan(cap) {
+            SpecGatePlan::Draft { max_k, is_probe } => (max_k, is_probe),
+            SpecGatePlan::BypassToOrdinary => (0, false),
         }
     }
 
@@ -297,7 +352,7 @@ impl MtpAdaptiveKController {
         if !self.is_enabled() {
             return;
         }
-        if !is_probe && !self.bypass_active {
+        if !is_probe && matches!(self.gate.state(), SpecGateState::Active { .. }) {
             for (i, &p) in step_probs[..(acc + 1).min(k)].iter().enumerate() {
                 let base = clamp_prob(f64::from(p)).powf(PROB_GAMMA);
                 let pred = (base * self.cal_scale).clamp(0.0, 1.0);
@@ -306,38 +361,18 @@ impl MtpAdaptiveKController {
                     .clamp(0.45, 1.50);
             }
         }
-        let be1 = self.break_even_alpha_1();
-        if self.bypass_active {
-            if is_probe {
-                self.bypass_steps = 0;
-                if acc >= 1 {
-                    (self.bypass_active, self.rounds_since_exit, self.consec_zero) = (false, 0, 0);
-                    self.s1_accept_ema = be1.max(0.45);
-                }
-            }
-            return;
-        }
-        self.rounds_since_exit = self.rounds_since_exit.saturating_add(1);
-        self.s1_accept_ema = (1.0 - S1_EMA_ALPHA) * self.s1_accept_ema
-            + S1_EMA_ALPHA * f64::from(u8::from(acc >= 1));
-        self.consec_zero = if acc == 0 {
-            self.consec_zero.saturating_add(1)
-        } else {
-            0
-        };
-        if (self.rounds_since_exit >= BYPASS_MIN_ROUNDS
-            && self.s1_accept_ema < (be1 - BYPASS_MARGIN).max(0.05))
-            || self.consec_zero >= BYPASS_CONSEC_ZERO
-        {
-            (self.bypass_active, self.bypass_steps, self.consec_zero) = (true, 0, 0);
-        }
+        self.gate
+            .observe_spec_round(k, acc, d1_ms + d_self_ms, verify_ms);
     }
 
     /// Slow-loop update after a `k = 0` (`M = 1`) decode step.
     pub fn observe_bypass_round(&mut self, round_ms: f64, was_controller_bypass: bool) {
         self.observe_verify_timing(0, round_ms);
-        if was_controller_bypass && self.bypass_active {
-            self.bypass_steps = self.bypass_steps.saturating_add(1);
+        if !self.is_enabled() {
+            return;
+        }
+        if was_controller_bypass || matches!(self.gate.state(), SpecGateState::Active { .. }) {
+            self.gate.observe_ordinary_step(round_ms);
         }
     }
 
@@ -415,31 +450,62 @@ mod tests {
     }
 
     #[test]
-    fn circuit_breaker_and_cold_kv_probe_isolation() {
-        let mut c = MtpAdaptiveKController::new(AdaptiveKMode::Calibrated, 3);
-        c.probe_interval = 3;
-        repeat_spec_rounds(&mut c, 4, (&[0.60], 0, 0.90, 0.0, 0, 9.35, false));
-        assert!(!c.bypass_active);
+    fn spec_runtime_gate_shrinks_k_circuit_breaks_and_isolates_probes() {
+        let mut c = MtpAdaptiveKController::new(AdaptiveKMode::Calibrated, 3).with_gate_config(
+            SpecRuntimeGateConfig {
+                max_k: 3,
+                min_k: 1,
+                baseline_itl_ms: Some(7.65),
+                min_warmup_rounds: 2,
+                consec_zero_trip: 6,
+                cooldown_steps: 3,
+                max_reprobe_failures: 2,
+                ..SpecRuntimeGateConfig::default()
+            },
+        );
+        // High-ROI rounds keep K = 3 active.
         repeat_spec_rounds(
             &mut c,
-            20,
-            (&[0.95, 0.80, 0.70], 1, 0.90, 2.30, 2, 12.25, false),
+            3,
+            (&[0.95, 0.90, 0.85], 2, 0.85, 1.30, 2, 12.25, false),
         );
-        assert!(!c.bypass_active);
+        assert_eq!(c.plan_max_k(3), (3, false));
+
+        // Negative-ROI rounds fill the rolling window and step K down: 3 -> 2 -> 1.
         repeat_spec_rounds(
             &mut c,
-            BYPASS_CONSEC_ZERO,
-            (&[0.40], 0, 0.90, 0.0, 0, 9.35, false),
+            6,
+            (&[0.50, 0.40, 0.30], 1, 0.85, 1.30, 2, 15.0, false),
         );
-        assert!(c.bypass_active);
+        assert_eq!(c.plan_max_k(3), (2, false));
+        repeat_spec_rounds(&mut c, 2, (&[0.50, 0.40], 1, 0.85, 0.65, 1, 15.0, false));
+        assert_eq!(c.plan_max_k(3), (1, false));
+
+        // Consecutive zero-acceptance rounds trip CircuitOpen immediately.
+        repeat_spec_rounds(&mut c, 6, (&[0.40], 0, 0.85, 0.0, 0, 9.35, false));
+        assert!(matches!(c.gate_state(), SpecGateState::CircuitOpen { .. }));
+        assert_eq!(c.plan_max_k(3), (0, false));
+
+        // Cooldown ticks on controller bypasses and triggers a min_k=1 probe isolating cal_scale.
         let cal_before = c.cal_scale;
         repeat_bypass_rounds(&mut c, 3, 7.65, true);
         assert_eq!(c.plan_max_k(3), (1, true));
-        c.observe_spec_round(&[0.85], 0, 0.90, 0.0, 0, 9.35, true);
-        assert!(c.bypass_active && (c.cal_scale - cal_before).abs() < 1e-12);
-        repeat_bypass_rounds(&mut c, 3, 7.65, true);
-        c.observe_spec_round(&[0.85], 1, 0.90, 0.0, 0, 9.35, true);
-        assert!(!c.bypass_active && c.plan_max_k(3) == (3, false));
+        c.observe_spec_round(&[0.85], 0, 0.85, 0.0, 0, 9.35, true);
+        assert!(matches!(
+            c.gate_state(),
+            SpecGateState::CircuitOpen {
+                reprobe_failures: 1,
+                ..
+            }
+        ));
+        assert!((c.cal_scale - cal_before).abs() < 1e-12);
+
+        // Exponential backoff (3 * 2 = 6 steps) then a successful probe restores Active { max_k: 1 }.
+        repeat_bypass_rounds(&mut c, 6, 7.65, true);
+        assert_eq!(c.plan_max_k(3), (1, true));
+        c.observe_spec_round(&[0.85], 1, 0.85, 0.0, 0, 9.35, true);
+        assert_eq!(c.gate_state(), SpecGateState::Active { max_k: 1 });
+        assert_eq!(c.plan_max_k(3), (1, false));
     }
 
     #[test]
@@ -457,9 +523,11 @@ mod tests {
 
         c.reset_for_request();
         assert!((c.estimated_v_ms(1) - 46.75).abs() < 1e-6 && (c.cal_scale - 1.0).abs() < 1e-9);
+        assert_eq!(c.gate_state(), SpecGateState::Active { max_k: 3 });
 
         let mut off = MtpAdaptiveKController::new(AdaptiveKMode::Off, 2);
         repeat_spec_rounds(&mut off, 15, (&[0.10, 0.10], 0, 0.90, 1.15, 1, 10.8, false));
-        assert!(!off.bypass_active && off.plan_max_k(3) == (2, false));
+        assert_eq!(off.gate_state(), SpecGateState::Active { max_k: 2 });
+        assert_eq!(off.plan_max_k(3), (2, false));
     }
 }

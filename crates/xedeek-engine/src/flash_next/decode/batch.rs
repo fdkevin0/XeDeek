@@ -47,11 +47,11 @@ pub fn forward_batch_decode_slots(
             )));
         }
         ensure_kv_backing_for_range_slot(model, inp.slot_id, inp.pos, 1)?;
+        model.ensure_mrope_pos_slot(inp.slot_id, inp.pos + 1)?;
         clamped_toks.push(inp.tok_id.clamp(0, vocab_max));
         max_pos = max_pos.max(inp.pos);
     }
 
-    model.ensure_mrope_pos(max_pos + 1)?;
     model
         .step_tracker
         .record(StepEvent::GpuPass(&model.step_bytes, max_pos));

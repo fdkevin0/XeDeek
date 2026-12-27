@@ -89,6 +89,23 @@ impl ManagedEngine for FlashNextRunner {
 
 impl<T: CausalTarget + 'static> ManagedEngine for ManagedCausalEngine<T> {
     managed_engine_core!();
+
+    fn profile_decode_ops(
+        &self,
+        prompt_ids: &[i32],
+        warmup_steps: usize,
+        measure_steps: usize,
+        measured_d2d_bw_gb_s: f64,
+    ) -> std::result::Result<Option<xedeek_engine::OpProfileReport>, InferenceError> {
+        Self::profile_decode_ops(
+            self,
+            prompt_ids,
+            warmup_steps,
+            measure_steps,
+            measured_d2d_bw_gb_s,
+        )
+        .map_err(|e| InferenceError::Execution(e.to_string()))
+    }
 }
 
 /// Derives a [`SessionConfig`] from a resolved [`ModelSpec`] and [`DaemonConfig`].

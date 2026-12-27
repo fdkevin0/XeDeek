@@ -10,6 +10,9 @@ use crate::moe::{
     dispatch_resident_moe_step, HotExpertBiases, MoeActivation, MoeExecConfig, MoeMetaTarget,
     MoePass, ResidentMoeBufs, RoutedStep,
 };
+use crate::telemetry::op_profiler::{
+    OP_TAG_ATTN_GQA, OP_TAG_MOE_ROUTER_PACK, OP_TAG_NORM_RESIDUAL,
+};
 use crate::EngineError;
 
 use super::{
@@ -46,6 +49,7 @@ fn dispatch_gpt_oss_attention<S: ComputeSink + ?Sized>(
     } else {
         ws.d_norm
     };
+    sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
     rmsnorm_f16_typed(
         catalog,
         sink,
@@ -73,6 +77,7 @@ fn dispatch_gpt_oss_attention<S: ComputeSink + ?Sized>(
     } else {
         norm_dst
     };
+    sink.set_profile_tag(OP_TAG_ATTN_GQA);
     lw.qkv.linear_f16(
         catalog,
         sink,
@@ -179,6 +184,7 @@ pub(crate) fn dispatch_gpt_oss_layers<S: ComputeSink + ?Sized>(
             (lw, ws, addrs),
             (pad_k, m, pos_start),
         )?;
+        sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
         rmsnorm_f16_typed(
             catalog,
             sink,
@@ -191,6 +197,7 @@ pub(crate) fn dispatch_gpt_oss_layers<S: ComputeSink + ?Sized>(
             hidden,
             cfg.rms_norm_eps,
         )?;
+        sink.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
         mxfp4.gpt_oss_router_topk(
             sink,
             &xedeek_l0::GptOssRouterArgs {
@@ -284,6 +291,7 @@ impl GptOssTarget {
         } else {
             self.ws.d_norm
         };
+        list.set_profile_tag(OP_TAG_NORM_RESIDUAL);
         rmsnorm_f16_typed(
             &self.catalog,
             list,

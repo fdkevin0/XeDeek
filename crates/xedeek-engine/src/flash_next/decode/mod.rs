@@ -21,7 +21,7 @@ use crate::flash_next::model_types::{
 };
 use crate::flash_next::runtime_ops::{
     dispatch_hc_input_norm, ensure_kv_backing_for_range_slot, run_last_token_lm_head, run_ple,
-    stage_token_embeddings,
+    stage_token_embeddings_slot,
 };
 use crate::gdn::{
     dispatch_gdn_core, GdnDispatchEnv, GdnLayerWeights, GdnRecurrentMode, GdnStepArgs,
@@ -148,7 +148,7 @@ fn run_sparse_qsa(
 ) -> Result<(), EngineError> {
     let (ws, rope, max_ctx, budget, kv_quant) = (
         m.ws,
-        m.rope_addrs(),
+        m.rope_addrs_slot(slot),
         m.max_ctx,
         sparse_budget_for(m),
         m.kv_quant,
@@ -391,7 +391,7 @@ pub(crate) struct FlashDispatchCtx<'a> {
     pub(crate) ws_arena: &'a mut DeviceArena,
     pub(crate) ws: WorkspaceSlices,
     pub(crate) nvfp4_seq: Option<&'a DenseNvfp4SeqBuf>,
-    pub(crate) rope_addrs: (u64, u64),
+    pub(crate) rope_addrs_per_slot: [(u64, u64); MAX_FLASH_NEXT_BATCH_SIZE],
     pub(crate) kv_quant: KvQuantMode,
     pub(crate) gu_quant: ExpertQuant,
     pub(crate) dn_quant: ExpertQuant,
@@ -403,6 +403,14 @@ pub(crate) struct FlashDispatchCtx<'a> {
 }
 
 impl FlashDispatchCtx<'_> {
+    #[inline]
+    pub(crate) fn rope_addrs_for_slot(&self, slot: usize) -> (u64, u64) {
+        self.rope_addrs_per_slot
+            .get(slot)
+            .copied()
+            .unwrap_or(self.rope_addrs_per_slot[0])
+    }
+
     fn hc_input_norm<S: ComputeSink + ?Sized>(
         &mut self,
         sink: &mut S,
@@ -443,8 +451,8 @@ pub(crate) fn with_model_ctx<R>(
     model: &mut LoadedModel,
     f: impl FnOnce(&mut FlashDispatchCtx<'_>, &mut ImmediateList) -> Result<R, EngineError>,
 ) -> Result<R, EngineError> {
-    let (rope_addrs, sparse_budget, d_slot_table, (gu_quant, dn_quant)) = (
-        model.rope_addrs(),
+    let (rope_addrs_per_slot, sparse_budget, d_slot_table, (gu_quant, dn_quant)) = (
+        model.rope_addrs_all_slots(),
         sparse_budget_for(model),
         model.moe.d_slot_table_addr(),
         model.moe.quants(),
@@ -456,7 +464,7 @@ pub(crate) fn with_model_ctx<R>(
         ws_arena: &mut model.workspace_arena,
         ws: model.ws,
         nvfp4_seq: model.nvfp4_seq.as_ref(),
-        rope_addrs,
+        rope_addrs_per_slot,
         kv_quant: model.kv_quant,
         gu_quant,
         dn_quant,
@@ -910,6 +918,7 @@ pub(crate) fn dispatch_dense_qsa_attn<S: ComputeSink + ?Sized>(
     ),
     k_idx_cache: DevSlice,
     kv: PagedKvBufs,
+    slot: usize,
     (m, pos_start): (i32, i32),
     has_idx: bool,
     use_split_gqa: bool,
@@ -925,7 +934,7 @@ pub(crate) fn dispatch_dense_qsa_attn<S: ComputeSink + ?Sized>(
         ctx.weight_arena,
         ctx.cfg,
         (qsa.q_norm, qsa.k_norm),
-        ctx.rope_addrs,
+        ctx.rope_addrs_for_slot(slot),
         (qkv_addr, q_rot_addr),
         (kv, ctx.kv_quant),
         idx,
@@ -1040,6 +1049,7 @@ fn dispatch_qsa_layer_default<B: FlashLayerBackend + ?Sized>(
                 addrs,
                 k_idx,
                 kv,
+                slot,
                 (rows, pos as i32),
                 has_idx,
                 split,
@@ -1156,7 +1166,7 @@ pub(crate) fn run_target_qsa(
         );
         with_model_ctx(model, |ctx, list| {
             let mp = (dense_m as i32, pos_start as i32);
-            dispatch_dense_qsa_attn(ctx, list, qsa, addrs, k_idx_cache, kv, mp, has_idx, true)
+            dispatch_dense_qsa_attn(ctx, list, qsa, addrs, k_idx_cache, kv, 0, mp, has_idx, true)
         })?;
     }
     if dense_m < vram_m {
@@ -1188,7 +1198,7 @@ pub(crate) fn run_prefill_qsa_host_sparse(
     let (has_g, has_ix) =
         with_model_ctx(model, |ctx, list| ctx.qsa_qkv(list, qsa, None, m_i, true))?;
     if m > crate::causal_target::MAX_VERIFY_M {
-        let (rope, bud) = (model.rope_addrs(), sparse_budget_for(model) as i32);
+        let (rope, bud) = (model.rope_addrs_slot(slot), sparse_budget_for(model) as i32);
         let host_kv = model.slots[slot]
             .host_sparse_kv
             .as_ref()
@@ -1280,11 +1290,11 @@ pub fn forward_single_token_slot(
     let clamped_tok = tok_id.clamp(0, model.config.vocab_size.saturating_sub(1) as i32);
     let is_prefill = opts.phase == SingleTokenPhase::Prefill;
     ensure_kv_backing_for_range_slot(model, slot, pos, 1)?;
-    model.ensure_mrope_pos(pos + 1)?;
+    model.ensure_mrope_pos_slot(slot, pos + 1)?;
     model
         .step_tracker
         .record(StepEvent::GpuPass(&model.step_bytes, pos));
-    stage_token_embeddings(model, &[clamped_tok], pos)?;
+    stage_token_embeddings_slot(model, slot, &[clamped_tok], pos)?;
     run_layers_m1_slot(model, slot, clamped_tok, pos, opts.allow_eplb, is_prefill)?;
 
     let prev1 = if pos >= 1 {

@@ -17,13 +17,18 @@ use xedeek_l0::{
     Event, EventPool, ImmediateList, KernelCatalog, L0Context, L0Error, L0Result, L0Runtime,
     PinnedHostBuffer,
 };
-use xedeek_runtime::api::{GenMetrics, GenerateRequest, ResponseFormatMode, TokenBatch};
+use xedeek_runtime::api::{
+    GenMetrics, GenerateRequest, MultimodalEmbedding, ResponseFormatMode, TokenBatch,
+};
 use xedeek_runtime::sampler::{
     compute_token_logprob, SamplingParams, StructuredOutputFactory, StructuredOutputMask,
     TokenLogprob, TokenSampler,
 };
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
+use crate::telemetry::op_profiler::{
+    record_sample, run_op_profile_loop, OpProfileReport, NUM_OP_CLASSES,
+};
 use crate::EngineError;
 
 /// Maximum batch size for speculative verification (`M=1..=8`).
@@ -62,6 +67,16 @@ impl DevSlice {
             inner_off: 0,
             arena_id: None,
         }
+    }
+
+    /// Sum of allocated device bytes across all non-null slices in `slices`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn total_bytes(slices: &[Self]) -> u64 {
+        slices
+            .iter()
+            .map(|s| u64::from(!s.is_null()) * s.alloc_bytes() as u64)
+            .sum()
     }
 
     /// Resolves a materialized `ArenaAlloc` into a [`DevSlice`] tagged with `arena.arena_id()`.
@@ -1018,6 +1033,35 @@ pub trait CausalTarget: Send + 'static {
         }
     }
 
+    /// Attaches per-slot multimodal embeddings and M-RoPE geometry for `slot`.
+    /// Passing an empty `inputs` vector clears any active multimodal state on `slot`.
+    fn set_multimodal_inputs_slot(
+        &mut self,
+        _slot: usize,
+        _prompt_len: usize,
+        _max_gen: usize,
+        inputs: Vec<MultimodalEmbedding>,
+    ) -> Result<(), EngineError> {
+        if inputs.is_empty() {
+            Ok(())
+        } else {
+            Err(EngineError::InvalidInput(
+                "multimodal inputs are not supported by this target".into(),
+            ))
+        }
+    }
+
+    /// Runs a calibrated per-op GPU hardware timestamp waterfall across warm `M=1` decode steps.
+    fn profile_decode_ops(
+        &mut self,
+        _prompt_ids: &[i32],
+        _warmup_steps: usize,
+        _measure_steps: usize,
+        _measured_d2d_bw_gb_s: f64,
+    ) -> Result<Option<OpProfileReport>, EngineError> {
+        Ok(None)
+    }
+
     /// Executes one batched decode step (`M = slots.len() <= MAX_VERIFY_M`) across distinct active
     /// slots, writing Top-64 logits and token IDs per slot into `out_topk_vals` / `out_topk_ids`.
     fn decode_batch_topk64(
@@ -1032,6 +1076,42 @@ pub trait CausalTarget: Send + 'static {
             "decode_batch_topk64 not supported".into(),
         ))
     }
+}
+
+/// Generic per-op GPU timestamp profiling driver shared by all [`CausalTarget`] runners.
+pub(crate) fn profile_causal_target_ops<T: CausalTarget>(
+    target: &mut T,
+    prompt_ids: &[i32],
+    warmup_steps: usize,
+    measure_steps: usize,
+    measured_d2d_bw_gb_s: f64,
+    runtime_of: impl Fn(&mut T) -> &mut L0Runtime + Copy,
+    compute_bytes: impl FnOnce(&T, usize) -> [u64; NUM_OP_CLASSES],
+) -> Result<OpProfileReport, EngineError> {
+    if prompt_ids.is_empty() {
+        return Err(EngineError::InvalidInput(
+            "profile_decode_ops requires non-empty prompt_ids".into(),
+        ));
+    }
+    target.reset_state()?;
+    let (first_tok, _) = target.prefill(prompt_ids, 0, true, false)?;
+    let s = measure_steps.max(1);
+    let mut state = (first_tok, prompt_ids.len());
+    run_op_profile_loop(
+        target,
+        &mut state,
+        [warmup_steps, s, prompt_ids.len()],
+        measured_d2d_bw_gb_s,
+        runtime_of,
+        |t, &(_, pos)| compute_bytes(t, pos + s / 2),
+        |t, (tok, pos), out| {
+            let t0 = std::time::Instant::now();
+            let (next, _) = t.decode_one(*tok, *pos, false)?;
+            record_sample(runtime_of(t), t0, out)?;
+            (*tok, *pos) = (next, *pos + 1);
+            Ok(())
+        },
+    )
 }
 
 /// Returns `true` when `sampling` requires full-vocabulary CPU logits on every decode step

@@ -8,30 +8,17 @@ use crate::flash_next::model_types::{
 };
 use crate::flash_next::prefill::prefill_tokens;
 use crate::flash_next::runtime_ops::reset_states;
-use crate::linear_dispatch::LinearWeight;
 use crate::telemetry::op_profiler::{
     record_sample, run_op_profile_loop, OpClass, OpProfileReport, NUM_OP_CLASSES,
 };
 use crate::EngineError;
 
 #[inline]
-fn sbytes(slices: &[DevSlice]) -> u64 {
-    slices
-        .iter()
-        .map(|s| u64::from(!s.is_null()) * s.alloc_bytes() as u64)
-        .sum()
-}
-
-#[inline]
-fn lw_bytes(lw: &LinearWeight) -> u64 {
-    sbytes(&[lw.w, lw.s])
-}
-
-#[inline]
 fn add_dhc(dhc: &DynamicHcDeviceWeights, b: &mut [u64; NUM_OP_CLASSES]) {
     if dhc.active {
-        b[OpClass::DhcDown as usize] += sbytes(&[dhc.hc_norm, dhc.inject_w]) + lw_bytes(&dhc.down);
-        b[OpClass::DhcUp as usize] += lw_bytes(&dhc.up);
+        b[OpClass::DhcDown as usize] +=
+            DevSlice::total_bytes(&[dhc.hc_norm, dhc.inject_w]) + dhc.down.vram_bytes();
+        b[OpClass::DhcUp as usize] += dhc.up.vram_bytes();
     }
 }
 
@@ -57,39 +44,44 @@ pub fn compute_op_bytes_per_tok(model: &LoadedModel, pos: usize) -> [u64; NUM_OP
         b[HcInject as usize] += (18 + 2 * u64::from(sh.is_some())) * h;
         match &dl.mixer {
             TokenMixerDeviceWeights::Gdn(gdn) => {
-                b[GdnQkvZ as usize] += lw_bytes(&gdn.qkv);
-                b[GdnAbConv as usize] += sbytes(&[gdn.a_w, gdn.b_w, gdn.conv_w]);
-                b[GdnRecurrent as usize] += sbytes(&[gdn.a_log, gdn.dt_bias, gdn.norm_w]);
-                b[GdnOut as usize] += lw_bytes(&gdn.out);
+                b[GdnQkvZ as usize] += gdn.qkv.vram_bytes();
+                b[GdnAbConv as usize] += DevSlice::total_bytes(&[gdn.a_w, gdn.b_w, gdn.conv_w]);
+                b[GdnRecurrent as usize] +=
+                    DevSlice::total_bytes(&[gdn.a_log, gdn.dt_bias, gdn.norm_w]);
+                b[GdnOut as usize] += gdn.out.vram_bytes();
             }
             TokenMixerDeviceWeights::Qsa(qsa) => {
-                b[QsaAll as usize] += sbytes(&[qsa.qkv_w, qsa.qkv_s, qsa.q_norm, qsa.k_norm])
-                    + lw_bytes(&qsa.o_proj)
-                    + u64::from(!qsa.gate_concat) * sbytes(&[qsa.gate_w, qsa.gate_s])
-                    + u64::from(!qsa.idx_concat) * sbytes(&[qsa.idx_qk_w, qsa.idx_qk_s]);
+                b[QsaAll as usize] +=
+                    DevSlice::total_bytes(&[qsa.qkv_w, qsa.qkv_s, qsa.q_norm, qsa.k_norm])
+                        + qsa.o_proj.vram_bytes()
+                        + u64::from(!qsa.gate_concat)
+                            * DevSlice::total_bytes(&[qsa.gate_w, qsa.gate_s])
+                        + u64::from(!qsa.idx_concat)
+                            * DevSlice::total_bytes(&[qsa.idx_qk_w, qsa.idx_qk_s]);
             }
         }
         let sh_gate = sh.map_or(DevSlice::null(), |s| s.gate_w);
-        b[MoeRouterPack as usize] += sbytes(&[dl.router_w, dl.router_bias, sh_gate]);
+        b[MoeRouterPack as usize] += DevSlice::total_bytes(&[dl.router_w, dl.router_bias, sh_gate]);
         b[MoeW3Gu as usize] += tk * gu_b;
         b[MoeW4Dn as usize] += tk * dn_b;
         if let Some(sh) = sh {
-            b[SharedExpert as usize] += sbytes(&[sh.gu_w, sh.gu_s]) + lw_bytes(&sh.dn);
+            b[SharedExpert as usize] +=
+                DevSlice::total_bytes(&[sh.gu_w, sh.gu_s]) + sh.dn.vram_bytes();
         }
     }
 
-    b[GdnAbConv as usize] += 2 * sbytes(&[model.slots[0].gdn_conv_all]);
-    b[GdnRecurrent as usize] += 2 * sbytes(&[model.slots[0].gdn_rec_all]);
+    b[GdnAbConv as usize] += 2 * DevSlice::total_bytes(&[model.slots[0].gdn_conv_all]);
+    b[GdnRecurrent as usize] += 2 * DevSlice::total_bytes(&[model.slots[0].gdn_rec_all]);
     add_dhc(&model.final_dhc, &mut b);
     b[QsaAll as usize] +=
         ((pos + 1).min(model.step_bytes.qsa_budget) as u64) * model.step_bytes.kv_bytes_per_tok;
     if let Some(rp) = model.ple.as_deref() {
-        b[PleEmbed as usize] += lw_bytes(&rp.key_proj)
-            + lw_bytes(&rp.val_proj)
-            + sbytes(&[rp.norm_key_w, rp.norm_query_w, rp.norm_conv_w, rp.conv_w]);
+        b[PleEmbed as usize] += rp.key_proj.vram_bytes()
+            + rp.val_proj.vram_bytes()
+            + DevSlice::total_bytes(&[rp.norm_key_w, rp.norm_query_w, rp.norm_conv_w, rp.conv_w]);
     }
     b[LmHeadArgmax as usize] +=
-        lw_bytes(&model.lm_head) + 4 * u64::from(model.config.active_lm_head_vocab);
+        model.lm_head.vram_bytes() + 4 * u64::from(model.config.active_lm_head_vocab);
     b
 }
 

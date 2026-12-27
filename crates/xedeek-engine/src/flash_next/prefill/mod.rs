@@ -12,7 +12,7 @@ use crate::flash_next::decode::{
 use crate::flash_next::model_types::{LoadedModel, QsaLayerDeviceWeights};
 use crate::flash_next::prefill::moe::run_moe_prefill;
 use crate::flash_next::runtime_ops::{
-    ensure_kv_backing_for_range_slot, run_last_token_lm_head, stage_token_embeddings,
+    ensure_kv_backing_for_range_slot, run_last_token_lm_head, stage_token_embeddings_slot,
 };
 use crate::kv::MAX_FUSED_VERIFY_M;
 use crate::moe::{max_lbl_window_tokens, MoePass, PREFILL_CHUNK_M};
@@ -209,12 +209,13 @@ fn run_prefill_chunk_slot(
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
     let m = toks.len();
     ensure_kv_backing_for_range_slot(model, slot, pos_start, m)?;
+    model.ensure_mrope_pos_slot(slot, pos_start + m)?;
     let (hidden, vmax) = (
         model.config.hidden_size as usize,
         model.config.vocab_size.saturating_sub(1) as i32,
     );
     let clamped: Vec<i32> = toks.iter().map(|&t| t.clamp(0, vmax)).collect();
-    stage_token_embeddings(model, &clamped, pos_start)?;
+    stage_token_embeddings_slot(model, slot, &clamped, pos_start)?;
 
     let target_tile = model.prefill_plan.is_target_tile(m);
     run_live_flash_layers(
