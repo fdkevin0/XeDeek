@@ -1,5 +1,11 @@
-//! Streaming Gen12.5 (`DG2` / Arc Alchemist) batch buffer encoder and synchronous
-//! CCS/BCS dispatcher built exclusively on `@generated` Mesa `gen125.xml` packet encoders.
+//! Streaming per-generation ([`XeGen`]) batch buffer encoder and synchronous CCS/BCS
+//! dispatcher built exclusively on `@generated` Mesa `gen125.xml` / `xe2.xml` packet encoders.
+//!
+//! Packets whose `xe2.xml` definition is inherited verbatim from `gen125.xml`
+//! (`STATE_BASE_ADDRESS`, `MI_FLUSH_DW`, `MI_STORE_DATA_IMM`, `MI_BATCH_BUFFER_START/END`)
+//! are encoded with `packets_gen` for both generations, as is `PIPE_CONTROL`: every flag used
+//! here keeps its bit position, and DW1 bit 5 (`DC Flush Enable` on Gen12.5) is Xe2's
+//! `Force Device Coherency`, which Mesa sets for the same data-cache-flush intent.
 //!
 //! Synchronization uses GPU `MI_STORE_DATA_IMM` + `DRM_IOCTL_XE_WAIT_USER_FENCE` only
 //! (never GPU `MI_SEMAPHORE_WAIT` polling CPU memory over PCIe).
@@ -9,7 +15,7 @@ use std::sync::atomic::{fence, AtomicU64, Ordering};
 use crate::error::{L0Error, L0Result};
 use crate::pack::zebin::{ZeImplicitArgKind, ZeKernelInfo};
 
-use super::device::{align_up, XeDevice, DEFAULT_WAIT_TIMEOUT_NS};
+use super::device::{align_up, XeDevice, XeGen, DEFAULT_WAIT_TIMEOUT_NS};
 use super::heap::{InstructionHeap, LoadedKernel};
 use super::mem::{XeBuffer, XeBufferPlacement};
 use super::packets_gen::{
@@ -17,7 +23,8 @@ use super::packets_gen::{
     MiBatchBufferEnd, MiFlushDw, MiStoreDataImm, PipeControl, PipelineSelect, PostsyncData,
     StateBaseAddress, StateComputeMode, XyBlockCopyBlt,
 };
-use super::uapi::{DrmXeSync, DG2_MOCS_UC, DG2_MOCS_WB, DRM_XE_UFENCE_WAIT_OP_GTE};
+use super::packets_gen20 as xe2;
+use super::uapi::{DrmXeSync, DRM_XE_UFENCE_WAIT_OP_GTE};
 
 /// Mapped coherent host ring size (`2 MiB`, zero VRAM cost).
 const RING_BO_BYTES: usize = 2 * 1024 * 1024;
@@ -35,8 +42,8 @@ const KMD_FENCE_OFFSET: usize = 8;
 const PRIVATE_SCRATCH_BYTES: usize = 64 * 1024;
 /// Arc A770 maximum hardware threads across 32 Xe-cores (`32 * 16 EUs * 8 threads`).
 const DG2_MAX_HARDWARE_THREADS: u32 = 4096;
-/// DG2 GRF register width in bytes (`32 B`).
-const DG2_GRF_BYTES: usize = 32;
+/// Largest BMG-G21 SKU (B580 / Pro B60) hardware threads (`20 Xe2-cores * 8 XVEs * 8 threads`).
+const BMG_G21_MAX_HARDWARE_THREADS: u32 = 1280;
 /// 64-byte command / indirect data alignment required by `COMPUTE_WALKER`.
 const INDIRECT_DATA_ALIGN: usize = 64;
 /// 2D linear copy row width (`4096` pixels × `16 B/pixel` = `64 KiB` rows) for `XY_BPP_128_BIT`.
@@ -48,10 +55,28 @@ const BLT_8B_ROW_BYTES: usize = 4096;
 /// Maximum rows per single `XY_BLOCK_COPY_BLT` packet (`14-bit` height field -> `16384`).
 const BLT_MAX_ROWS: usize = 16384;
 
-/// DG2 `MEMORY_OBJECT_CONTROL_STATE` field encoding (`index << 1`, bit 0 = encrypted `0`).
-/// Note: DG2 `XY_BLOCK_COPY_BLT` requires `DG2_MOCS_UC` (`index 1: GO:Memory`) for DMA visibility.
-const DG2_MOCS_UC_FIELD: u32 = DG2_MOCS_UC << 1;
-const DG2_MOCS_WB_FIELD: u32 = DG2_MOCS_WB << 1;
+/// 7-bit `MEMORY_OBJECT_CONTROL_STATE` packet field (`index << 1`, bit 0 = encrypted `0`).
+const fn mocs_field(index: u32) -> u32 {
+    index << 1
+}
+
+/// Byte offset of `COMPUTE_WALKER` inline data from the packet start: one header DW plus the
+/// `COMPUTE_WALKER_BODY` `Inline Data` group DW (`gen125.xml`: 30, `xe2.xml`: 31).
+#[must_use]
+pub const fn walker_inline_data_byte_offset(gen: XeGen) -> usize {
+    match gen {
+        XeGen::Gen125 => 31 * 4,
+        XeGen::Xe2 => 32 * 4,
+    }
+}
+
+/// GRF register width in bytes (one runtime-packed local-ID block per hardware thread).
+const fn grf_bytes(gen: XeGen) -> usize {
+    match gen {
+        XeGen::Gen125 => 32,
+        XeGen::Xe2 => 64,
+    }
+}
 
 /// Explicit user kernel argument supplied to [`XeDispatcher::dispatch_kernel`].
 #[derive(Debug, Clone, Copy)]
@@ -95,9 +120,10 @@ pub struct PackedDispatchPayload {
     pub threads_per_wg: u32,
 }
 
-/// Encode `INTERFACE_DESCRIPTOR_DATA.SharedLocalMemorySize` (`0..=7`) from SLM bytes.
+/// Encode `INTERFACE_DESCRIPTOR_DATA.SharedLocalMemorySize` from SLM bytes (Xe2 extends the
+/// Gen12.5 `0K..=64K` encodings with `96K..=384K`).
 #[must_use]
-pub const fn encode_slm_size(slm_bytes: u32) -> u32 {
+pub const fn encode_slm_size(gen: XeGen, slm_bytes: u32) -> u32 {
     if slm_bytes == 0 {
         InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_0K
     } else if slm_bytes <= 1024 {
@@ -112,22 +138,51 @@ pub const fn encode_slm_size(slm_bytes: u32) -> u32 {
         InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_16K
     } else if slm_bytes <= 32768 {
         InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_32K
-    } else {
+    } else if matches!(gen, XeGen::Gen125) || slm_bytes <= 65536 {
         InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_64K
+    } else if slm_bytes <= 96 * 1024 {
+        xe2::InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_96K
+    } else if slm_bytes <= 128 * 1024 {
+        xe2::InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_128K
+    } else if slm_bytes <= 192 * 1024 {
+        xe2::InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_192K
+    } else if slm_bytes <= 256 * 1024 {
+        xe2::InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_256K
+    } else {
+        xe2::InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_384K
     }
 }
 
-/// Encode `INTERFACE_DESCRIPTOR_DATA.PreferredSlmAllocationSize` (`PREF_SLM_ALLOCATION_SIZE`).
+/// Encode `INTERFACE_DESCRIPTOR_DATA.PreferredSlmAllocationSize` (`PREF_SLM_ALLOCATION_SIZE`,
+/// whose values differ between Gen12.5 and Xe2).
 #[must_use]
-pub const fn encode_preferred_slm_size(slm_bytes: u32) -> u32 {
-    if slm_bytes == 0 {
-        0
-    } else if slm_bytes <= 16384 {
-        pref_slm_allocation_size::SLM_ENCODES_16K
-    } else if slm_bytes <= 32768 {
-        pref_slm_allocation_size::SLM_ENCODES_32K
-    } else {
-        pref_slm_allocation_size::SLM_ENCODES_64K
+pub const fn encode_preferred_slm_size(gen: XeGen, slm_bytes: u32) -> u32 {
+    use xe2::pref_slm_allocation_size as x2;
+    match gen {
+        XeGen::Gen125 => {
+            if slm_bytes == 0 {
+                0
+            } else if slm_bytes <= 16384 {
+                pref_slm_allocation_size::SLM_ENCODES_16K
+            } else if slm_bytes <= 32768 {
+                pref_slm_allocation_size::SLM_ENCODES_32K
+            } else {
+                pref_slm_allocation_size::SLM_ENCODES_64K
+            }
+        }
+        XeGen::Xe2 => match slm_bytes.div_ceil(16 * 1024) {
+            0 => x2::SLM_ENCODES_0K,
+            1 => x2::SLM_ENCODES_16K,
+            2 => x2::SLM_ENCODES_32K,
+            3..=4 => x2::SLM_ENCODES_64K,
+            5..=6 => x2::SLM_ENCODES_96K,
+            7..=8 => x2::SLM_ENCODES_128K,
+            9..=10 => x2::SLM_ENCODES_160K,
+            11..=12 => x2::SLM_ENCODES_192K,
+            13..=14 => x2::SLM_ENCODES_224K,
+            15..=16 => x2::SLM_ENCODES_256K,
+            _ => x2::SLM_ENCODES_384K,
+        },
     }
 }
 
@@ -147,6 +202,8 @@ pub const fn encode_barrier_count(barriers: u32) -> u32 {
 }
 
 /// Map `.ze_info` `simd_size` (`1 | 8 | 16 | 32`) to `COMPUTE_WALKER` hardware SIMD enum.
+///
+/// Xe2 `SIMT16` / `SIMT32` share the Gen12.5 `SIMD16` / `SIMD32` values (Xe2 has no SIMD8).
 #[must_use]
 pub const fn encode_walker_simd(simd_size: u32) -> u32 {
     match simd_size {
@@ -195,6 +252,7 @@ pub const fn encode_walk_order(order: Option<[u32; 3]>) -> u32 {
 /// Pack explicit arguments, implicit cross-thread arguments, inline data, and ESIMD
 /// `packed_local_ids` per-thread payload according to `kernel`'s `.ze_info` metadata.
 pub fn pack_kernel_payload(
+    gen: XeGen,
     kernel: &LoadedKernel,
     group_size: [u32; 3],
     group_count: [u32; 3],
@@ -258,6 +316,7 @@ pub fn pack_kernel_payload(
     if local_ids_by_runtime {
         append_simd1_packed_local_ids(
             &mut ioh_bytes,
+            grf_bytes(gen),
             group_size,
             kernel.ze_info.work_group_walk_order(),
         )?;
@@ -389,10 +448,11 @@ fn split_inline_payload(cross_thread: &[u8], inline_req: usize) -> ([u32; 8], bo
     (inline, true, &cross_thread[take..])
 }
 
-/// Emit Intel NEO `generateLocalIDsForSimdOne`: one 32-byte GRF per thread containing
+/// Emit Intel NEO `generateLocalIDsForSimdOne`: one GRF per thread containing
 /// `[local_x: u16, local_y: u16, local_z: u16]` in walk order.
 fn append_simd1_packed_local_ids(
     out: &mut Vec<u8>,
+    grf_bytes: usize,
     group_size: [u32; 3],
     walk_order: Option<[u32; 3]>,
 ) -> L0Result<()> {
@@ -409,7 +469,7 @@ fn append_simd1_packed_local_ids(
         .checked_mul(n1 as usize)
         .and_then(|v| v.checked_mul(n2 as usize))
         .ok_or_else(|| L0Error::InvalidArgument("local ID grid overflow".into()))?;
-    out.reserve(total * DG2_GRF_BYTES);
+    out.reserve(total * grf_bytes);
 
     for i2 in 0..n2 {
         for i1 in 0..n1 {
@@ -418,11 +478,11 @@ fn append_simd1_packed_local_ids(
                 coords[dims[0]] = i0 as u16;
                 coords[dims[1]] = i1 as u16;
                 coords[dims[2]] = i2 as u16;
-                let mut grf = [0u8; DG2_GRF_BYTES];
-                grf[0..2].copy_from_slice(&coords[0].to_le_bytes());
-                grf[2..4].copy_from_slice(&coords[1].to_le_bytes());
-                grf[4..6].copy_from_slice(&coords[2].to_le_bytes());
-                out.extend_from_slice(&grf);
+                let start = out.len();
+                out.resize(start + grf_bytes, 0);
+                out[start..start + 2].copy_from_slice(&coords[0].to_le_bytes());
+                out[start + 2..start + 4].copy_from_slice(&coords[1].to_le_bytes());
+                out[start + 4..start + 6].copy_from_slice(&coords[2].to_le_bytes());
             }
         }
     }
@@ -431,6 +491,7 @@ fn append_simd1_packed_local_ids(
 
 /// Encode BCS linear buffer copy packets (`XY_BLOCK_COPY_BLT` chunks + `MI_FLUSH_DW`).
 pub fn encode_bcs_copy_packets(
+    gen: XeGen,
     src_gpu_va: u64,
     src_placement: XeBufferPlacement,
     dst_gpu_va: u64,
@@ -439,6 +500,7 @@ pub fn encode_bcs_copy_packets(
     out: &mut Vec<u32>,
 ) -> L0Result<()> {
     encode_bcs_blits(
+        gen,
         src_gpu_va,
         src_placement,
         dst_gpu_va,
@@ -460,6 +522,7 @@ pub fn encode_bcs_copy_packets(
 /// 16-byte aligned to saturate DG2 BCS/PCIe bandwidth, falling back to `XY_BPP_8_BIT`
 /// for arbitrary sub-16-byte tails or unaligned offsets.
 pub(crate) fn encode_bcs_blits(
+    gen: XeGen,
     src_gpu_va: u64,
     src_placement: XeBufferPlacement,
     dst_gpu_va: u64,
@@ -512,37 +575,81 @@ pub(crate) fn encode_bcs_blits(
                 )
             };
 
-        let blt = XyBlockCopyBlt {
+        let rect = LinearBlt {
             color_depth,
-            destination_pitch: (pitch_bytes as u32) - 1,
-            destination_mocs: DG2_MOCS_UC_FIELD,
-            destination_tiling: XyBlockCopyBlt::XY_TILE_LINEAR,
-            destination_x1: 0,
-            destination_y1: 0,
-            destination_x2: width_px as i32,
-            destination_y2: height_rows as i32,
-            destination_base_address: dst_gpu_va + offset as u64,
-            destination_target_memory: dst_mem,
-            source_x1: 0,
-            source_y1: 0,
-            source_pitch: (pitch_bytes as u32) - 1,
-            source_mocs: DG2_MOCS_UC_FIELD,
-            source_tiling: XyBlockCopyBlt::XY_TILE_LINEAR,
-            source_base_address: src_gpu_va + offset as u64,
-            source_target_memory: src_mem,
-            destination_surface_height: (height_rows as u32) - 1,
-            destination_surface_width: (width_px as u32) - 1,
-            destination_surface_type: XyBlockCopyBlt::XY_SURFTYPE_2D,
-            source_surface_height: (height_rows as u32) - 1,
-            source_surface_width: (width_px as u32) - 1,
-            source_surface_type: XyBlockCopyBlt::XY_SURFTYPE_2D,
-            ..Default::default()
+            width_px: width_px as u32,
+            height_rows: height_rows as u32,
+            pitch_bytes: pitch_bytes as u32,
+            src: (src_gpu_va + offset as u64, src_mem),
+            dst: (dst_gpu_va + offset as u64, dst_mem),
         };
-        blt.emit(out);
+        rect.emit(gen, out);
         offset += chunk_bytes;
         remaining -= chunk_bytes;
     }
     Ok(())
+}
+
+/// One linear 2D `XY_BLOCK_COPY_BLT` rectangle (`(gpu_va, XY_MEM_*)` endpoints; the `XY_BPP_*`
+/// and `XY_MEM_*` values are identical in `gen125.xml` and `xe2.xml`).
+struct LinearBlt {
+    color_depth: u32,
+    width_px: u32,
+    height_rows: u32,
+    pitch_bytes: u32,
+    src: (u64, u32),
+    dst: (u64, u32),
+}
+
+impl LinearBlt {
+    fn emit(&self, gen: XeGen, out: &mut Vec<u32>) {
+        let (w, h, pitch) = (self.width_px, self.height_rows, self.pitch_bytes - 1);
+        match gen {
+            XeGen::Gen125 => XyBlockCopyBlt {
+                color_depth: self.color_depth,
+                destination_pitch: pitch,
+                destination_mocs: mocs_field(gen.mocs_blt()),
+                destination_x2: w as i32,
+                destination_y2: h as i32,
+                destination_base_address: self.dst.0,
+                destination_target_memory: self.dst.1,
+                source_pitch: pitch,
+                source_mocs: mocs_field(gen.mocs_blt()),
+                source_base_address: self.src.0,
+                source_target_memory: self.src.1,
+                destination_surface_height: h - 1,
+                destination_surface_width: w - 1,
+                destination_surface_type: XyBlockCopyBlt::XY_SURFTYPE_2D,
+                source_surface_height: h - 1,
+                source_surface_width: w - 1,
+                source_surface_type: XyBlockCopyBlt::XY_SURFTYPE_2D,
+                ..Default::default()
+            }
+            .emit(out),
+            // Xe2 replaces the shifted 7-bit `MOCS` with a raw 4-bit `MOCS index`.
+            XeGen::Xe2 => xe2::XyBlockCopyBlt {
+                color_depth: self.color_depth,
+                destination_pitch: pitch,
+                destination_mocs_index: gen.mocs_blt(),
+                destination_x2: w as i32,
+                destination_y2: h as i32,
+                destination_base_address: self.dst.0,
+                destination_target_memory: self.dst.1,
+                source_pitch: pitch,
+                source_mocs_index: gen.mocs_blt(),
+                source_base_address: self.src.0,
+                source_target_memory: self.src.1,
+                destination_surface_height: h - 1,
+                destination_surface_width: w - 1,
+                destination_surface_type: xe2::XyBlockCopyBlt::XY_SURFTYPE_2D,
+                source_surface_height: h - 1,
+                source_surface_width: w - 1,
+                source_surface_type: xe2::XyBlockCopyBlt::XY_SURFTYPE_2D,
+                ..Default::default()
+            }
+            .emit(out),
+        }
+    }
 }
 
 const fn placement_to_blt_mem(placement: XeBufferPlacement) -> u32 {
@@ -569,6 +676,7 @@ pub fn encode_fence_and_end(fence_gpu_va: u64, seq: u64, out: &mut Vec<u32>) {
 /// Encode CCS compute pipeline state preamble (`PIPE_CONTROL`, `PIPELINE_SELECT`,
 /// `STATE_COMPUTE_MODE`, `STATE_BASE_ADDRESS`, `CFE_STATE`).
 pub fn encode_ccs_preamble(
+    gen: XeGen,
     instruction_base_va: u64,
     indirect_base_va: u64,
     has_dpas: bool,
@@ -587,67 +695,46 @@ pub fn encode_ccs_preamble(
     }
     .emit(out);
 
-    PipelineSelect {
-        pipeline_selection: PipelineSelect::PIPELINE_SELECTION_GPGPU,
-        systolic_mode_enable: has_dpas,
-        // Mask bits [15:8] guard bits [7:0]: 0x03 updates pipeline_selection, 0x80 updates systolic_mode.
-        mask_bits: 0x83,
-        ..Default::default()
-    }
-    .emit(out);
+    encode_pipeline_select(gen, has_dpas, out);
+    encode_state_compute_mode(gen, large_grf, out);
 
-    StateComputeMode {
-        force_non_coherent_dg2: StateComputeMode::FORCE_NON_COHERENT_DG2_FORCE_GPU_NON_COHERENT,
-        force_non_coherent_dg2_mask: 0x3,
-        large_grf_mode: large_grf,
-        large_grf_mode_mask: true,
-        ..Default::default()
-    }
-    .emit(out);
-
+    let mocs_wb = mocs_field(gen.mocs_wb());
     StateBaseAddress {
-        // On Gen12.5 (Xe-HP / DG2), `COMPUTE_WALKER.IndirectDataStartAddress` is an offset
+        // On Gen12.5+ (Xe-HP / DG2 / Xe2), `COMPUTE_WALKER.IndirectDataStartAddress` is an offset
         // from `GeneralStateBaseAddress` (Intel NEO `state_base_address_xehp_and_later.inl`).
         general_state_base_address_modify_enable: true,
-        general_state_mocs: DG2_MOCS_WB_FIELD,
+        general_state_mocs: mocs_wb,
         general_state_base_address: indirect_base_va,
         general_state_buffer_size_modify_enable: true,
         general_state_buffer_size: 0x000f_ffff,
-        stateless_data_port_access_mocs: DG2_MOCS_WB_FIELD,
+        stateless_data_port_access_mocs: mocs_field(gen.mocs_stateless()),
         l1_cache_control: StateBaseAddress::L1CC_WB,
-        surface_state_mocs: DG2_MOCS_WB_FIELD,
-        dynamic_state_mocs: DG2_MOCS_WB_FIELD,
+        surface_state_mocs: mocs_wb,
+        dynamic_state_mocs: mocs_wb,
         indirect_object_base_address_modify_enable: true,
-        indirect_object_mocs: DG2_MOCS_WB_FIELD,
+        indirect_object_mocs: mocs_wb,
         indirect_object_base_address: indirect_base_va,
         indirect_object_buffer_size_modify_enable: true,
         indirect_object_buffer_size: 0x000f_ffff,
         instruction_base_address_modify_enable: true,
-        instruction_mocs: DG2_MOCS_WB_FIELD,
+        instruction_mocs: mocs_wb,
         instruction_base_address: instruction_base_va,
         instruction_buffer_size_modify_enable: true,
         instruction_buffer_size: 0x000f_ffff,
-        bindless_surface_state_mocs: DG2_MOCS_WB_FIELD,
-        bindless_sampler_state_mocs: DG2_MOCS_WB_FIELD,
+        bindless_surface_state_mocs: mocs_wb,
+        bindless_sampler_state_mocs: mocs_wb,
         ..Default::default()
     }
     .emit(out);
 
-    CfeState {
-        number_of_walkers: 1,
-        // On Gen12.5 (DG2), `Fused EU Dispatch = true` disables EU fusion (Intel NEO preamble_xe_hpg_core.cpp).
-        fused_eu_dispatch: disable_eu_fusion,
-        over_dispatch_control: CfeState::OVER_DISPATCH_CONTROL_OVER_DISPATCH_NONE,
-        maximum_number_of_threads: DG2_MAX_HARDWARE_THREADS,
-        ..Default::default()
-    }
-    .emit(out);
+    encode_cfe_state(gen, disable_eu_fusion, out);
 }
 
 /// Encode only the delta CCS mode packets (`PIPELINE_SELECT`, `STATE_COMPUTE_MODE`,
 /// `CFE_STATE`) that changed relative to `prev`, without re-emitting `STATE_BASE_ADDRESS`
 /// or stalling/invalidating instruction/texture caches mid-batch.
 pub fn encode_ccs_mode_switch(
+    gen: XeGen,
     prev: Option<(bool, bool, bool)>,
     has_dpas: bool,
     large_grf: bool,
@@ -655,39 +742,76 @@ pub fn encode_ccs_mode_switch(
     out: &mut Vec<u32>,
 ) {
     if prev.is_none_or(|(d, _, _)| d != has_dpas) {
-        PipelineSelect {
+        encode_pipeline_select(gen, has_dpas, out);
+    }
+    if prev.is_none_or(|(_, g, _)| g != large_grf) {
+        encode_state_compute_mode(gen, large_grf, out);
+    }
+    if prev.is_none_or(|(_, _, e)| e != disable_eu_fusion) {
+        encode_cfe_state(gen, disable_eu_fusion, out);
+    }
+}
+
+fn encode_pipeline_select(gen: XeGen, has_dpas: bool, out: &mut Vec<u32>) {
+    match gen {
+        XeGen::Gen125 => PipelineSelect {
             pipeline_selection: PipelineSelect::PIPELINE_SELECTION_GPGPU,
             systolic_mode_enable: has_dpas,
+            // Mask bits [15:8] guard bits [7:0]: 0x03 updates pipeline_selection, 0x80 updates systolic_mode.
             mask_bits: 0x83,
             ..Default::default()
         }
-        .emit(out);
+        .emit(out),
+        // Xe2 `PIPELINE_SELECT` is render-engine only and drops the systolic bit: CCS is always
+        // GPGPU and DPAS needs no pipeline mode.
+        XeGen::Xe2 => {}
     }
-    if prev.is_none_or(|(_, g, _)| g != large_grf) {
-        StateComputeMode {
+}
+
+fn encode_state_compute_mode(gen: XeGen, large_grf: bool, out: &mut Vec<u32>) {
+    match gen {
+        XeGen::Gen125 => StateComputeMode {
             force_non_coherent_dg2: StateComputeMode::FORCE_NON_COHERENT_DG2_FORCE_GPU_NON_COHERENT,
             force_non_coherent_dg2_mask: 0x3,
             large_grf_mode: large_grf,
             large_grf_mode_mask: true,
             ..Default::default()
         }
-        .emit(out);
+        .emit(out),
+        XeGen::Xe2 => xe2::StateComputeMode {
+            large_grf_mode: large_grf,
+            large_grf_mode_mask: true,
+            ..Default::default()
+        }
+        .emit(out),
     }
-    if prev.is_none_or(|(_, _, e)| e != disable_eu_fusion) {
-        CfeState {
+}
+
+fn encode_cfe_state(gen: XeGen, disable_eu_fusion: bool, out: &mut Vec<u32>) {
+    match gen {
+        XeGen::Gen125 => CfeState {
             number_of_walkers: 1,
+            // On Gen12.5 (DG2), `Fused EU Dispatch = true` disables EU fusion (Intel NEO preamble_xe_hpg_core.cpp).
             fused_eu_dispatch: disable_eu_fusion,
             over_dispatch_control: CfeState::OVER_DISPATCH_CONTROL_OVER_DISPATCH_NONE,
             maximum_number_of_threads: DG2_MAX_HARDWARE_THREADS,
             ..Default::default()
         }
-        .emit(out);
+        .emit(out),
+        // Xe2 has no EU fusion, so `disable_eu_fusion` has nothing to toggle.
+        XeGen::Xe2 => xe2::CfeState {
+            over_dispatch_control: xe2::CfeState::OVER_DISPATCH_CONTROL_OVER_DISPATCH_NONE,
+            maximum_number_of_threads: BMG_G21_MAX_HARDWARE_THREADS,
+            ..Default::default()
+        }
+        .emit(out),
     }
 }
 
 /// Encode `COMPUTE_WALKER` + post-dispatch `PIPE_CONTROL` flush for `kernel` (including
 /// LLC flush for standalone single-dispatch submissions).
 pub fn encode_compute_walker(
+    gen: XeGen,
     kernel: &LoadedKernel,
     payload: &PackedDispatchPayload,
     ioh_offset: u32,
@@ -696,6 +820,7 @@ pub fn encode_compute_walker(
     out: &mut Vec<u32>,
 ) {
     encode_compute_walker_with_sync(
+        gen,
         kernel,
         payload,
         ioh_offset,
@@ -711,7 +836,12 @@ pub fn encode_compute_walker(
 /// When `flush_llc` is `false` (intra-batch in-order dependencies on the same CCS engine),
 /// flushes only L1/HDC/untyped data port + CS stall so activations stay resident in the
 /// 16 MiB L3 cache instead of flushing L3 to GDDR6 between every launch.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Hardware packet encoder grouping generation, walker geometry, and payload"
+)]
 pub fn encode_compute_walker_with_sync(
+    gen: XeGen,
     kernel: &LoadedKernel,
     payload: &PackedDispatchPayload,
     ioh_offset: u32,
@@ -721,6 +851,7 @@ pub fn encode_compute_walker_with_sync(
     out: &mut Vec<u32>,
 ) {
     encode_compute_walker_with_timestamp(
+        gen,
         kernel,
         payload,
         ioh_offset,
@@ -740,6 +871,7 @@ pub fn encode_compute_walker_with_sync(
     reason = "Hardware packet encoder grouping walker geometry, payload, and timestamp address"
 )]
 pub(crate) fn encode_compute_walker_with_timestamp(
+    gen: XeGen,
     kernel: &LoadedKernel,
     payload: &PackedDispatchPayload,
     ioh_offset: u32,
@@ -760,20 +892,6 @@ pub(crate) fn encode_compute_walker_with_timestamp(
     } else {
         InterfaceDescriptorData::THREAD_GROUP_DISPATCH_SIZE_TG_SIZE_1
     };
-    let idd = InterfaceDescriptorData {
-        kernel_start_pointer,
-        denorm_mode: InterfaceDescriptorData::DENORM_MODE_SETBYKERNEL,
-        thread_preemption_disable: u32::from(env.disable_mid_thread_preemption),
-        number_of_threads_in_gpgpu_thread_group: payload.threads_per_wg,
-        shared_local_memory_size: encode_slm_size(env.slm_size),
-        barrier_enable: env.barrier_count > 0,
-        rounding_mode: InterfaceDescriptorData::ROUNDING_MODE_RTNE,
-        thread_group_dispatch_size: tg_dispatch_size,
-        number_of_barriers: encode_barrier_count(env.barrier_count),
-        preferred_slm_allocation_size: encode_preferred_slm_size(env.slm_size),
-        ..Default::default()
-    };
-
     let hw_simd = encode_walker_simd(env.simd_size);
     let wg_items = group_size[0] * group_size[1] * group_size[2];
     let hw_local_ids = !payload.local_ids_by_runtime
@@ -793,38 +911,29 @@ pub(crate) fn encode_compute_walker_with_timestamp(
         (ComputeWalkerBody::EMIT_LOCAL_EMIT_NONE, 0, 0, 0)
     };
 
-    let body = ComputeWalkerBody {
+    WalkerFields {
+        has_dpas: env.has_dpas,
         indirect_data_length: payload.ioh_bytes.len() as u32,
         indirect_data_start_address: ioh_offset,
-        message_simd: hw_simd,
+        hw_simd,
         walk_order: encode_walk_order(kernel.ze_info.work_group_walk_order()),
         emit_inline_parameter: payload.emit_inline_parameter,
         emit_local,
         generate_local_id: hw_local_ids,
-        simd_size: hw_simd,
         execution_mask: compute_execution_mask(env.simd_size, wg_items),
-        local_x_maximum: local_x_max,
-        local_y_maximum: local_y_max,
-        local_z_maximum: local_z_max,
-        thread_group_id_x_dimension: group_count[0],
-        thread_group_id_y_dimension: group_count[1],
-        thread_group_id_z_dimension: group_count[2],
-        interface_descriptor: idd,
-        post_sync: PostsyncData {
-            operation: PostsyncData::OPERATION_NO_WRITE,
-            mocs: DG2_MOCS_WB_FIELD,
-            ..Default::default()
-        },
+        local_max: [local_x_max, local_y_max, local_z_max],
+        group_count,
+        kernel_start_pointer,
+        thread_preemption_disable: u32::from(env.disable_mid_thread_preemption),
+        threads_per_wg: payload.threads_per_wg,
+        slm_size: encode_slm_size(gen, env.slm_size),
+        barrier_count: env.barrier_count,
+        tg_dispatch_size,
+        preferred_slm: encode_preferred_slm_size(gen, env.slm_size),
+        mocs_wb: mocs_field(gen.mocs_wb()),
         inline_data: payload.inline_data,
-        ..Default::default()
-    };
-
-    ComputeWalker {
-        systolic_mode_enable: env.has_dpas,
-        body,
-        ..Default::default()
     }
-    .emit(out);
+    .emit(gen, out);
 
     let (post_sync_operation, address) = match end_timestamp_va {
         Some(va) => (PipeControl::POST_SYNC_OPERATION_WRITE_TIMESTAMP, va),
@@ -843,6 +952,131 @@ pub(crate) fn encode_compute_walker_with_timestamp(
         ..Default::default()
     }
     .emit(out);
+}
+
+/// `COMPUTE_WALKER` field values shared by both generations. TG dispatch size, emit-local,
+/// walk-order, SIMD, barrier and `<= 64K` SLM encodings have identical values in `gen125.xml`
+/// and `xe2.xml`; only the packet layout differs.
+struct WalkerFields {
+    has_dpas: bool,
+    indirect_data_length: u32,
+    indirect_data_start_address: u32,
+    hw_simd: u32,
+    walk_order: u32,
+    emit_inline_parameter: bool,
+    emit_local: u32,
+    generate_local_id: bool,
+    execution_mask: u32,
+    local_max: [u32; 3],
+    group_count: [u32; 3],
+    kernel_start_pointer: u32,
+    /// Gen12.5 `Thread Preemption Disable` (Xe2 always disables mid-thread preemption).
+    thread_preemption_disable: u32,
+    threads_per_wg: u32,
+    slm_size: u32,
+    barrier_count: u32,
+    tg_dispatch_size: u32,
+    preferred_slm: u32,
+    mocs_wb: u32,
+    inline_data: [u32; 8],
+}
+
+impl WalkerFields {
+    fn emit(&self, gen: XeGen, out: &mut Vec<u32>) {
+        match gen {
+            XeGen::Gen125 => self.gen125().emit(out),
+            XeGen::Xe2 => self.xe2().emit(out),
+        }
+    }
+
+    fn gen125(&self) -> ComputeWalker {
+        ComputeWalker {
+            systolic_mode_enable: self.has_dpas,
+            body: ComputeWalkerBody {
+                indirect_data_length: self.indirect_data_length,
+                indirect_data_start_address: self.indirect_data_start_address,
+                message_simd: self.hw_simd,
+                walk_order: self.walk_order,
+                emit_inline_parameter: self.emit_inline_parameter,
+                emit_local: self.emit_local,
+                generate_local_id: self.generate_local_id,
+                simd_size: self.hw_simd,
+                execution_mask: self.execution_mask,
+                local_x_maximum: self.local_max[0],
+                local_y_maximum: self.local_max[1],
+                local_z_maximum: self.local_max[2],
+                thread_group_id_x_dimension: self.group_count[0],
+                thread_group_id_y_dimension: self.group_count[1],
+                thread_group_id_z_dimension: self.group_count[2],
+                interface_descriptor: InterfaceDescriptorData {
+                    kernel_start_pointer: self.kernel_start_pointer,
+                    denorm_mode: InterfaceDescriptorData::DENORM_MODE_SETBYKERNEL,
+                    thread_preemption_disable: self.thread_preemption_disable,
+                    number_of_threads_in_gpgpu_thread_group: self.threads_per_wg,
+                    shared_local_memory_size: self.slm_size,
+                    barrier_enable: self.barrier_count > 0,
+                    rounding_mode: InterfaceDescriptorData::ROUNDING_MODE_RTNE,
+                    thread_group_dispatch_size: self.tg_dispatch_size,
+                    number_of_barriers: encode_barrier_count(self.barrier_count),
+                    preferred_slm_allocation_size: self.preferred_slm,
+                    ..Default::default()
+                },
+                post_sync: PostsyncData {
+                    operation: PostsyncData::OPERATION_NO_WRITE,
+                    mocs: self.mocs_wb,
+                    ..Default::default()
+                },
+                inline_data: self.inline_data,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn xe2(&self) -> xe2::ComputeWalker {
+        xe2::ComputeWalker {
+            systolic_mode_enable: self.has_dpas,
+            body: xe2::ComputeWalkerBody {
+                indirect_data_length: self.indirect_data_length,
+                indirect_data_start_address: self.indirect_data_start_address,
+                message_simd: self.hw_simd,
+                walk_order: self.walk_order,
+                emit_inline_parameter: self.emit_inline_parameter,
+                emit_local: self.emit_local,
+                generate_local_id: self.generate_local_id,
+                simd_size: self.hw_simd,
+                execution_mask: self.execution_mask,
+                local_x_maximum: self.local_max[0],
+                local_y_maximum: self.local_max[1],
+                local_z_maximum: self.local_max[2],
+                thread_group_id_x_dimension: self.group_count[0],
+                thread_group_id_y_dimension: self.group_count[1],
+                thread_group_id_z_dimension: self.group_count[2],
+                interface_descriptor: xe2::InterfaceDescriptorData {
+                    kernel_start_pointer: self.kernel_start_pointer,
+                    denorm_mode: xe2::InterfaceDescriptorData::DENORM_MODE_SETBYKERNEL,
+                    // Mid-thread preemption needs a SIP kernel + preemption buffers this backend
+                    // never programs, so Xe2 stays at thread-group preemption granularity.
+                    thread_preemption: false,
+                    number_of_threads_in_gpgpu_thread_group: self.threads_per_wg,
+                    shared_local_memory_size: self.slm_size,
+                    rounding_mode: xe2::InterfaceDescriptorData::ROUNDING_MODE_RTNE,
+                    thread_group_dispatch_size: self.tg_dispatch_size,
+                    number_of_barriers: encode_barrier_count(self.barrier_count),
+                    preferred_slm_allocation_size: self.preferred_slm,
+                    ..Default::default()
+                },
+                post_sync: xe2::PostsyncData {
+                    operation: xe2::PostsyncData::OPERATION_NO_WRITE,
+                    mocs: self.mocs_wb,
+                    ..Default::default()
+                },
+                inline_data: self.inline_data,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
 }
 
 /// Flush CPU write-combining / store buffers so GPU reads observe prior CPU writes.
@@ -1034,6 +1268,7 @@ impl XeDispatcher {
         let fence_va = self.batch_fence_gpu_va();
         self.scratch_dwords.clear();
         encode_bcs_copy_packets(
+            self.device.info().gen,
             src_gpu_va,
             src_placement,
             dst_gpu_va,
@@ -1078,7 +1313,9 @@ impl XeDispatcher {
         group_count: [u32; 3],
         args: &[XeKernelArg<'_>],
     ) -> L0Result<()> {
+        let gen = self.device.info().gen;
         let payload = pack_kernel_payload(
+            gen,
             kernel,
             group_size,
             group_count,
@@ -1101,6 +1338,7 @@ impl XeDispatcher {
         self.scratch_dwords.clear();
         if self.last_ccs_state != Some(desired_state) {
             encode_ccs_preamble(
+                gen,
                 desired_state.instruction_base_va,
                 ring_gpu_va,
                 desired_state.has_dpas,
@@ -1110,6 +1348,7 @@ impl XeDispatcher {
             );
         }
         encode_compute_walker(
+            gen,
             kernel,
             &payload,
             ioh_offset,
@@ -1274,6 +1513,7 @@ kernels:
         let ptr_val: u64 = 0x0000_0010_0020_0000;
         let scratch_va: u64 = 0x0000_0010_0040_0000;
         let payload = pack_kernel_payload(
+            XeGen::Gen125,
             &k,
             [4, 2, 1],
             [16, 1, 1],
@@ -1332,10 +1572,27 @@ kernels:
     }
 
     #[test]
+    fn xe2_packs_runtime_local_ids_one_64_byte_grf_per_thread() {
+        let payload = pack_kernel_payload(
+            XeGen::Xe2,
+            &make_esimd_kernel(),
+            [4, 2, 1],
+            [16, 1, 1],
+            &[XeKernelArg::from_pod(&1u64), XeKernelArg::DevicePtr(0x1000)],
+            0x2000,
+        )
+        .expect("pack");
+        assert_eq!(payload.ioh_bytes.len(), 64 + 8 * 64);
+        // Thread 5 (x=1, y=1, z=0) starts at 64 + 5 * 64.
+        assert_eq!(&payload.ioh_bytes[384..390], &[1, 0, 1, 0, 0, 0]);
+    }
+
+    #[test]
     fn encodes_ccs_preamble_walker_and_bcs_copy_dwords_offline() {
         let k = make_esimd_kernel();
         let val: u64 = 1;
         let payload = pack_kernel_payload(
+            XeGen::Gen125,
             &k,
             [8, 1, 1],
             [2, 1, 1],
@@ -1346,6 +1603,7 @@ kernels:
 
         let mut dwords = Vec::new();
         encode_ccs_preamble(
+            XeGen::Gen125,
             0x10_0000_0000,
             0x10_0020_0000,
             true,
@@ -1353,7 +1611,15 @@ kernels:
             true,
             &mut dwords,
         );
-        encode_compute_walker(&k, &payload, 4096, [8, 1, 1], [2, 1, 1], &mut dwords);
+        encode_compute_walker(
+            XeGen::Gen125,
+            &k,
+            &payload,
+            4096,
+            [8, 1, 1],
+            [2, 1, 1],
+            &mut dwords,
+        );
         encode_fence_and_end(0x10_0020_0000, 99, &mut dwords);
 
         // PipeControl(6) + PipelineSelect(1) + StateComputeMode(2) + StateBaseAddress(22)
@@ -1378,6 +1644,7 @@ kernels:
         // 65536 + 8320 + 1 = 73857 bytes -> 1x 64KiB 128b + 1x 8320B 128b + 1x 1B 8b + 1 MI_FLUSH_DW.
         let mut blt = Vec::new();
         encode_bcs_copy_packets(
+            XeGen::Gen125,
             0x10_0000_0000,
             XeBufferPlacement::System,
             0x10_0020_0000,
@@ -1396,23 +1663,43 @@ kernels:
 
         // Verify delta mode switch emits only changed packets (0 DW when unchanged).
         let mut sw_same = Vec::new();
-        encode_ccs_mode_switch(Some((true, false, true)), true, false, true, &mut sw_same);
+        encode_ccs_mode_switch(
+            XeGen::Gen125,
+            Some((true, false, true)),
+            true,
+            false,
+            true,
+            &mut sw_same,
+        );
         assert_eq!(sw_same.len(), 0);
         let mut sw_grf = Vec::new();
-        encode_ccs_mode_switch(Some((true, false, true)), true, true, true, &mut sw_grf);
+        encode_ccs_mode_switch(
+            XeGen::Gen125,
+            Some((true, false, true)),
+            true,
+            true,
+            true,
+            &mut sw_grf,
+        );
         assert_eq!(sw_grf.len(), 2);
     }
 
     #[test]
     fn encodes_hardware_slm_barriers_and_simd_masks() {
-        assert_eq!(encode_slm_size(0), 0);
-        assert_eq!(encode_slm_size(2048), 2);
-        assert_eq!(encode_slm_size(33792), 7);
-        assert_eq!(encode_preferred_slm_size(0), 0);
+        assert_eq!(encode_slm_size(XeGen::Gen125, 0), 0);
+        assert_eq!(encode_slm_size(XeGen::Gen125, 2048), 2);
+        assert_eq!(encode_slm_size(XeGen::Gen125, 33792), 7);
+        assert_eq!(encode_preferred_slm_size(XeGen::Gen125, 0), 0);
         assert_eq!(
-            encode_preferred_slm_size(33792),
+            encode_preferred_slm_size(XeGen::Gen125, 33792),
             pref_slm_allocation_size::SLM_ENCODES_64K
         );
+        assert_eq!(encode_slm_size(XeGen::Gen125, 96 * 1024), 7);
+        assert_eq!(encode_slm_size(XeGen::Xe2, 96 * 1024), 10);
+        assert_eq!(encode_slm_size(XeGen::Xe2, 33792), 7);
+        assert_eq!(encode_preferred_slm_size(XeGen::Xe2, 0), 0);
+        assert_eq!(encode_preferred_slm_size(XeGen::Xe2, 33792), 3);
+        assert_eq!(encode_preferred_slm_size(XeGen::Xe2, 100 * 1024), 5);
         assert_eq!(encode_barrier_count(0), 0);
         assert_eq!(encode_barrier_count(1), 1);
         assert_eq!(encode_walker_simd(1), ComputeWalkerBody::SIMD_SIZE_SIMD32);

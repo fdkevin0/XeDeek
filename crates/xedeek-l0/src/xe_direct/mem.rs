@@ -11,13 +11,13 @@ use xedeek_core::MemoryClass;
 use crate::error::{L0Error, L0Result};
 
 use super::device::{
-    align_up, canonical_va_limit, XeDevice, XeDeviceInner, XePatTable, XeVaWindow, DEFAULT_VA_BASE,
+    align_up, canonical_va_limit, XeDevice, XeDeviceInner, XeGen, XeVaWindow, DEFAULT_VA_BASE,
     DEFAULT_WAIT_TIMEOUT_NS, PAGE_ALIGN_4K, VRAM_ALIGN_2MIB, VRAM_MIN_PAGE_64K, XE_BUMP_VA_LIMIT,
 };
 use super::uapi::{
     ioctl_retry, mmap_bo, munmap_bo, DrmGemClose, DrmXeGemCreate, DrmXeGemMmapOffset,
-    DrmXeVmBindOp, DG2_MOCS_UC_NON_COH, DG2_MOCS_WB, DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_XE_GEM_CREATE,
-    DRM_IOCTL_XE_GEM_MMAP_OFFSET, DRM_XE_GEM_CPU_CACHING_WB, DRM_XE_GEM_CPU_CACHING_WC,
+    DrmXeVmBindOp, DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_XE_GEM_CREATE, DRM_IOCTL_XE_GEM_MMAP_OFFSET,
+    DRM_XE_GEM_CPU_CACHING_WB, DRM_XE_GEM_CPU_CACHING_WC,
     DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM, DRM_XE_VM_BIND_FLAG_READONLY,
 };
 
@@ -30,15 +30,15 @@ pub enum XeBufferPlacement {
     System,
 }
 
-/// Platform-specific DG2 page attributes, MOCS index, placement, and VA alignment
+/// Platform-specific (DG2 / Xe2) page attributes, MOCS index, placement, and VA alignment
 /// resolved from a vendor-agnostic [`MemoryClass`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XeMemoryPolicy {
     /// Backing memory region (`Vram` vs `System`).
     pub placement: XeBufferPlacement,
-    /// DG2 `DRM_IOCTL_XE_VM_BIND` Page Attribute Table (`pat_index`).
+    /// `DRM_IOCTL_XE_VM_BIND` Page Attribute Table (`pat_index`).
     pub pat_index: u16,
-    /// DG2 `MEMORY_OBJECT_CONTROL_STATE` table index (`0..=3`, unshifted).
+    /// `MEMORY_OBJECT_CONTROL_STATE` table index (unshifted).
     pub mocs_index: u32,
     /// GPU virtual-address alignment in bytes (`2 MiB` for VRAM, `4 KiB` for host).
     pub va_align: u64,
@@ -47,7 +47,7 @@ pub struct XeMemoryPolicy {
 }
 
 impl XeMemoryPolicy {
-    /// Translate a vendor-agnostic [`MemoryClass`] into concrete Intel DG2 (`xe.ko`)
+    /// Translate a vendor-agnostic [`MemoryClass`] into concrete per-generation Intel (`xe.ko`)
     /// `PAT_INDEX`, MOCS, placement, and huge-page alignment attributes.
     ///
     /// Arc A770 (`0x56a0`) hardware measurements on 49.5 MiB W4A16 weights + 7 MiB hot
@@ -55,26 +55,27 @@ impl XeMemoryPolicy {
     /// and adding `PAT=3 (UC)` L3-bypass on `StreamingWeight` delivers an additional `+17.1%`
     /// (`590.7 → 504.3 us`, `265.1 GB/s`, `1.310x` combined) by protecting hot L3 state.
     #[must_use]
-    pub const fn for_dg2(class: MemoryClass, pat: XePatTable) -> Self {
+    pub const fn for_gen(gen: XeGen, class: MemoryClass) -> Self {
+        let pat = gen.pat_table();
         match class {
             MemoryClass::StreamingWeight => Self {
                 placement: XeBufferPlacement::Vram,
                 pat_index: pat.uc,
-                mocs_index: DG2_MOCS_UC_NON_COH,
+                mocs_index: gen.mocs_uc(),
                 va_align: VRAM_ALIGN_2MIB,
                 prefer_huge_pages: true,
             },
             MemoryClass::L3ResidentState | MemoryClass::L3ResidentScratch => Self {
                 placement: XeBufferPlacement::Vram,
                 pat_index: pat.wb,
-                mocs_index: DG2_MOCS_WB,
+                mocs_index: gen.mocs_wb(),
                 va_align: VRAM_ALIGN_2MIB,
                 prefer_huge_pages: true,
             },
             MemoryClass::HostShared => Self {
                 placement: XeBufferPlacement::System,
                 pat_index: pat.wb,
-                mocs_index: DG2_MOCS_WB,
+                mocs_index: gen.mocs_wb(),
                 va_align: PAGE_ALIGN_4K,
                 prefer_huge_pages: false,
             },
@@ -169,7 +170,7 @@ impl XeBuffer {
         class: MemoryClass,
         min_va_align: u64,
     ) -> L0Result<Self> {
-        let policy = XeMemoryPolicy::for_dg2(class, device.info().pat);
+        let policy = XeMemoryPolicy::for_gen(device.info().gen, class);
         if min_va_align > policy.va_align && policy.placement == XeBufferPlacement::System {
             return Err(L0Error::InvalidArgument(format!(
                 "host buffer alignment {min_va_align} exceeds {} B pages",
@@ -191,7 +192,7 @@ impl XeBuffer {
 
     /// Allocate a 2 MiB VA-aligned VRAM buffer object bound with DG2 WB PAT index.
     pub fn alloc_vram(device: &XeDevice, requested_bytes: usize) -> L0Result<Self> {
-        let pat_wb = device.info().pat.wb;
+        let pat_wb = device.info().pat().wb;
         Self::alloc_vram_with_options(
             device,
             requested_bytes,
@@ -204,7 +205,7 @@ impl XeBuffer {
 
     /// Allocate a 2 MiB VA-aligned CPU-visible VRAM buffer object and `mmap` it WC.
     pub fn alloc_vram_mappable(device: &XeDevice, requested_bytes: usize) -> L0Result<Self> {
-        let pat_wb = device.info().pat.wb;
+        let pat_wb = device.info().pat().wb;
         Self::alloc_vram_with_options(device, requested_bytes, pat_wb, VRAM_ALIGN_2MIB, true, true)
     }
 
@@ -236,7 +237,7 @@ impl XeBuffer {
         window: &Arc<XeVaWindow>,
         requested_bytes: usize,
     ) -> L0Result<Self> {
-        let pat_wb = device.info().pat.wb;
+        let pat_wb = device.info().pat().wb;
         Self::alloc_vram_impl(
             device,
             Some(window),
@@ -330,7 +331,7 @@ impl XeBuffer {
             .ok_or_else(|| {
                 L0Error::InvalidArgument("SYSMEM region instance out of range".into())
             })?;
-        let pat_index = inner.info().pat.wb;
+        let pat_index = inner.info().pat().wb;
 
         create_and_bind_bo(
             Arc::clone(inner),
@@ -378,7 +379,7 @@ impl XeBuffer {
             .ok_or_else(|| {
                 L0Error::InvalidArgument("SYSMEM region instance out of range".into())
             })?;
-        let pat_index = inner.info().pat.wb;
+        let pat_index = inner.info().pat().wb;
         let va_limit = canonical_va_limit(inner.info().va_bits)?;
 
         let mut create = DrmXeGemCreate {
@@ -469,6 +470,12 @@ impl XeBuffer {
     #[must_use]
     pub const fn placement(&self) -> XeBufferPlacement {
         self.placement
+    }
+
+    /// Packet generation of the device owning this buffer.
+    #[must_use]
+    pub(crate) fn gen(&self) -> XeGen {
+        self.device.info().gen
     }
 
     /// Return the DG2 `PAT_INDEX` used when binding this buffer into the GPU VM.
@@ -727,7 +734,8 @@ impl<'a> XeUserptrBinding<'a> {
         } else {
             0
         };
-        let op = DrmXeVmBindOp::map_userptr(userptr, gpu_va, byte_len, inner.info().pat.wb, flags);
+        let op =
+            DrmXeVmBindOp::map_userptr(userptr, gpu_va, byte_len, inner.info().pat().wb, flags);
         if let Err(err) = inner.vm_bind_sync(op, DEFAULT_WAIT_TIMEOUT_NS) {
             inner.free_va(gpu_va, byte_len);
             return Err(err);
@@ -877,7 +885,7 @@ impl XeUserptrBuffer {
             backing.as_ptr() as u64,
             gpu_va,
             len_u64,
-            inner.info().pat.wb,
+            inner.info().pat().wb,
             flags,
         );
         if let Err(err) = inner.vm_bind_sync(op, DEFAULT_WAIT_TIMEOUT_NS) {
@@ -936,6 +944,8 @@ impl Drop for XeUserptrBuffer {
 
 #[cfg(test)]
 mod tests {
+    use super::super::device::XePatTable;
+    use super::super::uapi::{DG2_MOCS_UC_NON_COH, DG2_MOCS_WB};
     use super::*;
 
     #[test]
@@ -968,7 +978,7 @@ mod tests {
     fn memory_class_maps_all_four_variants_to_dg2_pat_mocs_and_alignment() {
         let pat = XePatTable::dg2();
 
-        let weight = XeMemoryPolicy::for_dg2(MemoryClass::StreamingWeight, pat);
+        let weight = XeMemoryPolicy::for_gen(XeGen::Gen125, MemoryClass::StreamingWeight);
         assert_eq!(weight.placement, XeBufferPlacement::Vram);
         assert_eq!(weight.pat_index, pat.uc);
         assert_eq!(weight.mocs_index, DG2_MOCS_UC_NON_COH);
@@ -976,7 +986,7 @@ mod tests {
         assert_eq!(weight.va_align, VRAM_ALIGN_2MIB);
         assert!(weight.prefer_huge_pages);
 
-        let state = XeMemoryPolicy::for_dg2(MemoryClass::L3ResidentState, pat);
+        let state = XeMemoryPolicy::for_gen(XeGen::Gen125, MemoryClass::L3ResidentState);
         assert_eq!(state.placement, XeBufferPlacement::Vram);
         assert_eq!(state.pat_index, pat.wb);
         assert_eq!(state.mocs_index, DG2_MOCS_WB);
@@ -984,10 +994,10 @@ mod tests {
         assert_eq!(state.va_align, VRAM_ALIGN_2MIB);
         assert!(state.prefer_huge_pages);
 
-        let scratch = XeMemoryPolicy::for_dg2(MemoryClass::L3ResidentScratch, pat);
+        let scratch = XeMemoryPolicy::for_gen(XeGen::Gen125, MemoryClass::L3ResidentScratch);
         assert_eq!(scratch, state);
 
-        let host = XeMemoryPolicy::for_dg2(MemoryClass::HostShared, pat);
+        let host = XeMemoryPolicy::for_gen(XeGen::Gen125, MemoryClass::HostShared);
         assert_eq!(host.placement, XeBufferPlacement::System);
         assert_eq!(host.pat_index, pat.wb);
         assert_eq!(host.mocs_index, DG2_MOCS_WB);

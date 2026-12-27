@@ -3,7 +3,7 @@
 use bytemuck::cast_slice;
 use half::f16;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
-use xedeek_core::{ModelConfig, TensorDType};
+use xedeek_core::{MemoryClass, ModelConfig, TensorDType};
 use xedeek_hf::quant_ext::quantize_pack_w4a16_g128_bf16;
 use xedeek_hf::{
     f32_slice_to_f16_bits, load_fused_w13_experts_layer, load_quantized_f32, load_quantized_linear,
@@ -254,7 +254,7 @@ pub(crate) fn load_attnres_weights(
     let tp = run_two_pass(
         ctx,
         list,
-        DeviceArena::for_device(ctx),
+        DeviceArena::for_device_with_class(ctx, MemoryClass::StreamingWeight),
         Some(source),
         (0, 0),
         |p| {

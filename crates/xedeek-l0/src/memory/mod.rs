@@ -531,15 +531,21 @@ impl DeviceArena {
         Self::from_cap(DEFAULT_MAX_SLAB_BYTES, class)
     }
 
-    /// Create a new 2-pass arena capped to `min(2 GiB, device.max_mem_alloc_size)`.
+    /// Create a new 2-pass [`MemoryClass::L3ResidentState`] arena capped to
+    /// `min(2 GiB, device.max_mem_alloc_size)`.
     pub fn for_device(ctx: &L0Context) -> Self {
+        Self::for_device_with_class(ctx, MemoryClass::L3ResidentState)
+    }
+
+    /// Create a new 2-pass `class` arena capped to `min(2 GiB, device.max_mem_alloc_size)`.
+    pub fn for_device_with_class(ctx: &L0Context, class: MemoryClass) -> Self {
         let dev_max = usize::try_from(ctx.device_info().max_mem_alloc_size).unwrap_or(usize::MAX);
         let cap = if dev_max >= DEFAULT_ARENA_ALIGNMENT {
             DEFAULT_MAX_SLAB_BYTES.min(dev_max)
         } else {
             DEFAULT_MAX_SLAB_BYTES
         };
-        Self::from_cap(cap, MemoryClass::L3ResidentState)
+        Self::from_cap(cap, class)
     }
 
     /// Create a new 2-pass arena with an explicit slab byte ceiling (`>= 256`).

@@ -136,6 +136,14 @@ pub(crate) fn find_xe_render_node() -> Result<PathBuf, FallbackReason> {
     Err(reason)
 }
 
+/// Best-effort PCI device ID from `xe.ko` sysfs (`None` if unreadable).
+pub(crate) fn sysfs_device_id(render_node: &Path) -> Option<u32> {
+    let name = render_node.file_name()?;
+    let raw =
+        fs::read_to_string(Path::new("/sys/class/drm").join(name).join("device/device")).ok()?;
+    u32::from_str_radix(raw.trim().trim_start_matches("0x"), 16).ok()
+}
+
 /// Best-effort maximum GT frequency in MHz from `xe.ko` sysfs (`0` if unavailable).
 pub(crate) fn sysfs_max_freq_mhz(render_node: &Path) -> u32 {
     render_node

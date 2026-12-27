@@ -13,20 +13,21 @@ use std::ops::Range;
 
 use crate::error::{L0Error, L0Result};
 
-use super::device::{align_up, XeDevice, DEFAULT_WAIT_TIMEOUT_NS};
+use super::device::{align_up, XeDevice, XeGen, DEFAULT_WAIT_TIMEOUT_NS};
 use super::dispatch::{
     encode_ccs_mode_switch, encode_ccs_preamble, encode_compute_walker_with_sync,
-    encode_fence_and_end, pack_kernel_payload, XeFencePage, XeKernelArg,
+    encode_fence_and_end, pack_kernel_payload, walker_inline_data_byte_offset, XeFencePage,
+    XeKernelArg,
 };
 use super::heap::{InstructionHeap, LoadedKernel};
 use super::mem::XeBuffer;
-use super::packets_gen::{ComputeWalker, MiBatchBufferEnd, MiStoreDataImm, PipeControl};
+use super::packets_gen::{MiBatchBufferEnd, MiStoreDataImm, PipeControl};
 use super::sync::encode_ccs_full_flush;
 
 /// 64-byte alignment for IOH payloads and command buffer entry points.
 const BATCH_ALIGN: usize = 64;
-/// Byte offset of `ComputeWalker::body::inline_data[0]` inside an encoded 39-DW `COMPUTE_WALKER`.
-const WALKER_INLINE_DATA_BYTE_OFFSET: usize = 31 * 4;
+/// Upper bound on one recorded launch: `COMPUTE_WALKER` (`<= 40` DW) + `PIPE_CONTROL` (`6` DW).
+const LAUNCH_MAX_DWORDS: usize = 46;
 
 /// Exact byte offset (within the owning pre-baked BO) and bound GPU VA of a patchable
 /// 4-byte (`u32`/`i32`) scalar inside a recorded kernel's argument payload.
@@ -48,14 +49,14 @@ pub struct RelativePatchField {
 }
 
 /// Resolve the exact byte offset of a `4`-byte field at `field_offset_in_arg` inside
-/// explicit by-value argument `arg_index` of `kernel` (either inside `ioh_offset` or
-/// inside `walker_cmd_byte_offset + WALKER_INLINE_DATA_BYTE_OFFSET`).
+/// explicit by-value argument `arg_index` of `kernel` (either inside `ioh_offset` or inside the
+/// walker's inline data at `inline_data_byte_offset`).
 pub fn locate_byvalue_u32_field(
     kernel: &LoadedKernel,
     arg_index: u32,
     field_offset_in_arg: usize,
     ioh_offset: usize,
-    walker_cmd_byte_offset: usize,
+    inline_data_byte_offset: usize,
 ) -> L0Result<RelativePatchField> {
     let field_end = field_offset_in_arg + 4;
     let slice_meta = kernel
@@ -77,7 +78,7 @@ pub fn locate_byvalue_u32_field(
         })?;
     let ct_offset =
         (slice_meta.offset as usize) + (field_offset_in_arg - (slice_meta.source_offset as usize));
-    locate_cross_thread(kernel, ct_offset, 4, ioh_offset, walker_cmd_byte_offset)
+    locate_cross_thread(kernel, ct_offset, 4, ioh_offset, inline_data_byte_offset)
 }
 
 /// Resolve every payload slice of explicit argument `arg_index` (pointer or by-value) to its
@@ -86,7 +87,7 @@ pub fn locate_arg_slices(
     kernel: &LoadedKernel,
     arg_index: u32,
     ioh_offset: usize,
-    walker_cmd_byte_offset: usize,
+    inline_data_byte_offset: usize,
 ) -> L0Result<Vec<(RelativePatchField, Range<usize>)>> {
     let slices: Vec<_> = kernel
         .ze_info
@@ -99,7 +100,7 @@ pub fn locate_arg_slices(
                 s.offset as usize,
                 s.size as usize,
                 ioh_offset,
-                walker_cmd_byte_offset,
+                inline_data_byte_offset,
             )?;
             let src = s.source_offset as usize;
             Ok((rel, src..src + s.size as usize))
@@ -121,7 +122,7 @@ fn locate_cross_thread(
     ct_offset: usize,
     len: usize,
     ioh_offset: usize,
-    walker_cmd_byte_offset: usize,
+    inline_data_byte_offset: usize,
 ) -> L0Result<RelativePatchField> {
     let inline_req = kernel.ze_info.execution_env.inline_data_payload_size as usize;
     let inline_take = inline_req.min(32).min(kernel.cross_thread_size as usize);
@@ -136,7 +137,7 @@ fn locate_cross_thread(
         }
         return Ok(RelativePatchField {
             in_cmd_stream: true,
-            region_byte_offset: walker_cmd_byte_offset + WALKER_INLINE_DATA_BYTE_OFFSET + ct_offset,
+            region_byte_offset: inline_data_byte_offset + ct_offset,
         });
     }
 
@@ -217,6 +218,7 @@ enum RecordedOpKind {
 
 /// Builder recording CCS kernel launches and zero-fills into a single pre-baked WC VRAM BO.
 pub struct XePrebakedBuilder {
+    gen: XeGen,
     instruction_base_va: u64,
     private_scratch_va: u64,
     ioh_bytes: Vec<u8>,
@@ -232,13 +234,18 @@ impl XePrebakedBuilder {
     /// Start recording a pre-baked CCS batch targeting `heap` and `private_scratch_va`.
     #[must_use]
     pub fn new(heap: &InstructionHeap, private_scratch_va: u64) -> Self {
-        Self::with_instruction_base(heap.gpu_va(), private_scratch_va)
+        Self::with_instruction_base(heap.gen(), heap.gpu_va(), private_scratch_va)
     }
 
-    /// Start recording a pre-baked CCS batch whose kernels are relative to `instruction_base_va`.
+    /// Start recording a pre-baked `gen` CCS batch whose kernels are relative to `instruction_base_va`.
     #[must_use]
-    pub fn with_instruction_base(instruction_base_va: u64, private_scratch_va: u64) -> Self {
+    pub fn with_instruction_base(
+        gen: XeGen,
+        instruction_base_va: u64,
+        private_scratch_va: u64,
+    ) -> Self {
         Self {
+            gen,
             instruction_base_va,
             private_scratch_va,
             // Reserve first 64 B so valid `IndirectDataStartAddress` offsets are always non-zero.
@@ -252,7 +259,7 @@ impl XePrebakedBuilder {
         }
     }
 
-    /// `(ioh_offset, walker_cmd_byte_offset)` of the most recently recorded kernel launch.
+    /// `(ioh_offset, inline_data_byte_offset)` of the most recently recorded kernel launch.
     #[must_use]
     pub const fn last_launch_offsets(&self) -> Option<(usize, usize)> {
         self.last_launch
@@ -285,6 +292,7 @@ impl XePrebakedBuilder {
         patch_requests: &[(u32, usize)],
     ) -> L0Result<Vec<RelativePatchField>> {
         let payload = pack_kernel_payload(
+            self.gen,
             kernel,
             group_size,
             group_count,
@@ -321,6 +329,7 @@ impl XePrebakedBuilder {
                 }
                 let mut sw = Vec::with_capacity(9);
                 encode_ccs_mode_switch(
+                    self.gen,
                     Some((prev.has_dpas, prev.large_grf, prev.disable_eu_fusion)),
                     state.has_dpas,
                     state.large_grf,
@@ -336,6 +345,7 @@ impl XePrebakedBuilder {
             // Emit full `STATE_BASE_ADDRESS` preamble ONCE at the first kernel launch.
             let mut probe = Vec::with_capacity(40);
             encode_ccs_preamble(
+                self.gen,
                 self.instruction_base_va,
                 0,
                 state.has_dpas,
@@ -353,9 +363,11 @@ impl XePrebakedBuilder {
             self.last_state = Some(state);
         }
 
-        let walker_cmd_byte_offset = self.cmd_dwords_len * 4;
-        let mut walker_dw = Vec::with_capacity(ComputeWalker::LENGTH_DWORDS + 6);
+        let inline_data_byte_offset =
+            self.cmd_dwords_len * 4 + walker_inline_data_byte_offset(self.gen);
+        let mut walker_dw = Vec::with_capacity(LAUNCH_MAX_DWORDS);
         encode_compute_walker_with_sync(
+            self.gen,
             kernel,
             &payload,
             ioh_offset as u32,
@@ -369,7 +381,7 @@ impl XePrebakedBuilder {
             kind: RecordedOpKind::Walker { dwords: walker_dw },
         });
         self.launch_count += 1;
-        self.last_launch = Some((ioh_offset, walker_cmd_byte_offset));
+        self.last_launch = Some((ioh_offset, inline_data_byte_offset));
 
         let mut patches = Vec::with_capacity(patch_requests.len());
         for &(arg_idx, field_off) in patch_requests {
@@ -378,7 +390,7 @@ impl XePrebakedBuilder {
                 arg_idx,
                 field_off,
                 ioh_offset,
-                walker_cmd_byte_offset,
+                inline_data_byte_offset,
             )?);
         }
         Ok(patches)
@@ -446,6 +458,7 @@ impl XePrebakedBuilder {
                     state,
                 } => {
                     encode_ccs_preamble(
+                        self.gen,
                         instruction_base_va,
                         bo_va,
                         state.has_dpas,
@@ -629,10 +642,7 @@ kernels:
         let k_inline = make_pod_kernel(32);
         let f_in = locate_byvalue_u32_field(&k_inline, 0, 12, 512, 1024).expect("inline field");
         assert!(f_in.in_cmd_stream);
-        assert_eq!(
-            f_in.region_byte_offset,
-            1024 + WALKER_INLINE_DATA_BYTE_OFFSET + 12
-        );
+        assert_eq!(f_in.region_byte_offset, 1024 + 12);
 
         let f_rem = locate_byvalue_u32_field(&k_inline, 0, 84, 512, 1024).expect("ioh remainder");
         assert!(!f_rem.in_cmd_stream);
@@ -690,19 +700,13 @@ kernels:
         let ptr_slices = locate_arg_slices(&k, 0, 512, 1024).expect("ptr slices");
         assert_eq!(ptr_slices.len(), 1);
         assert!(ptr_slices[0].0.in_cmd_stream);
-        assert_eq!(
-            ptr_slices[0].0.region_byte_offset,
-            1024 + WALKER_INLINE_DATA_BYTE_OFFSET + 8
-        );
+        assert_eq!(ptr_slices[0].0.region_byte_offset, 1024 + 8);
         assert_eq!(ptr_slices[0].1, 0..8);
 
         let pod_slices = locate_arg_slices(&k, 1, 512, 1024).expect("pod slices");
         assert_eq!(pod_slices.len(), 2);
         assert!(pod_slices[0].0.in_cmd_stream);
-        assert_eq!(
-            pod_slices[0].0.region_byte_offset,
-            1024 + WALKER_INLINE_DATA_BYTE_OFFSET + 16
-        );
+        assert_eq!(pod_slices[0].0.region_byte_offset, 1024 + 16);
         assert_eq!(pod_slices[0].1, 0..16);
         assert!(!pod_slices[1].0.in_cmd_stream);
         assert_eq!(pod_slices[1].0.region_byte_offset, 512);

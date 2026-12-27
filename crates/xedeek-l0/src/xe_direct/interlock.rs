@@ -78,7 +78,7 @@ pub fn encode_vram_semaphore_wait(
     out: &mut Vec<u32>,
 ) -> L0Result<()> {
     let va = timeline.slot_gpu_va(slot)?;
-    encode_vram_semaphore_wait_va(va, target_val, out);
+    encode_vram_semaphore_wait_va(timeline.bo.gen(), va, target_val, out);
     Ok(())
 }
 
@@ -211,13 +211,14 @@ impl XeAsyncBatch {
 
 #[cfg(test)]
 mod tests {
+    use super::super::device::XeGen;
     use super::*;
 
     #[test]
     fn encodes_vram_semaphore_wait_and_ccs_bcs_signals_offline() {
         let vram_va = 0x0000_0010_0040_0000_u64;
         let mut wait_dw = Vec::new();
-        encode_vram_semaphore_wait_va(vram_va, 7, &mut wait_dw);
+        encode_vram_semaphore_wait_va(XeGen::Gen125, vram_va, 7, &mut wait_dw);
         assert_eq!(wait_dw.len(), 4);
         // Polling mode bit (15) set, PPGTT bit (22) = 0, compare GTE (1) in bits 12..=14.
         assert_ne!(wait_dw[0] & (1 << 15), 0);

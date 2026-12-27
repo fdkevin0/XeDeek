@@ -1,0 +1,734 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Minimal flattened XE2 (Intel Xe2-HPG / BMG / Arc Battlemage) GenXML subset
+  extracted verbatim from upstream Mesa `src/intel/genxml/xe2.xml` (with its
+  `<import>` chain resolved).
+
+  Upstream repository: https://gitlab.freedesktop.org/mesa/mesa
+  Upstream commit:     013d4795f3a4c097314c9868c2195e0b3182375b
+  Upstream date:       2026-12-02T20:11:46.000+00:00
+  Upstream path:       src/intel/genxml/xe2.xml
+
+  SPDX-License-Identifier: MIT
+
+  Copyright (C) 2015-2026 Intel Corporation
+
+  Permission is hereby granted, free of charge, to any person obtaining a
+  copy of this software and associated documentation files (the "Software"),
+  to deal in the Software without restriction, including without limitation
+  the rights to use, copy, modify, merge, publish, distribute, sublicense,
+  and/or sell copies of the Software, and to permit persons to whom the
+  Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice (including the next
+  paragraph) shall be included in all copies or substantial portions of the
+  Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+  THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+  FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  IN THE SOFTWARE.
+-->
+<genxml name="XE2" gen="20">
+  <enum name="L1_CACHE_CONTROL" prefix="L1CC">
+    <value name="WBP" value="0" />
+    <value name="UC" value="1" />
+    <value name="WB" value="2" />
+    <value name="WT" value="3" />
+    <value name="WS" value="4" />
+  </enum>
+  <enum name="PREF_SLM_ALLOCATION_SIZE">
+    <value name="SLM_ENCODES_0K" value="0" />
+    <value name="SLM_ENCODES_16K" value="1" />
+    <value name="SLM_ENCODES_32K" value="2" />
+    <value name="SLM_ENCODES_64K" value="3" />
+    <value name="SLM_ENCODES_96K" value="4" />
+    <value name="SLM_ENCODES_128K" value="5" />
+    <value name="SLM_ENCODES_160K" value="6" />
+    <value name="SLM_ENCODES_192K" value="7" />
+    <value name="SLM_ENCODES_224K" value="8" />
+    <value name="SLM_ENCODES_256K" value="9" />
+    <value name="SLM_ENCODES_384K" value="10" />
+  </enum>
+  <struct name="INTERFACE_DESCRIPTOR_DATA" length="8">
+    <field name="Kernel Start Pointer" dword="0" bits="31:6" type="offset" />
+    <field name="Software Exception Enable" dword="2" bits="7:7" type="bool" />
+    <field name="Illegal Opcode Exception Enable" dword="2" bits="13:13" type="bool" />
+    <field name="Floating Point Mode" dword="2" bits="16:16" type="uint">
+      <value name="IEEE-754" value="0" />
+      <value name="Alternate" value="1" />
+    </field>
+    <field name="Single Program Flow" dword="2" bits="18:18" type="bool" />
+    <field name="Denorm Mode" dword="2" bits="19:19" type="uint">
+      <value name="Ftz" value="0" />
+      <value name="SetByKernel" value="1" />
+    </field>
+    <field name="Thread Preemption" dword="2" bits="20:20" type="bool" />
+    <field name="Sampler Count" dword="3" bits="4:2" type="uint">
+      <value name="No samplers used" value="0" />
+      <value name="Between 1 and 4 samplers used" value="1" />
+      <value name="Between 5 and 8 samplers used" value="2" />
+      <value name="Between 9 and 12 samplers used" value="3" />
+      <value name="Between 13 and 16 samplers used" value="4" />
+    </field>
+    <field name="Sampler State Pointer" dword="3" bits="31:5" type="offset" />
+    <field name="Binding Table Entry Count" dword="4" bits="4:0" type="uint" />
+    <field name="Binding Table Pointer" dword="4" bits="20:5" type="offset" />
+    <field name="Number of Threads in GPGPU Thread Group" dword="5" bits="9:0" type="uint" />
+    <field name="Thread group forward progress guarantee" dword="5" bits="13:13" type="bool" />
+    <field name="Shared Local Memory Size" dword="5" bits="20:16" type="uint">
+      <value name="Encodes 0K" value="0" />
+      <value name="Encodes 1K" value="1" />
+      <value name="Encodes 2K" value="2" />
+      <value name="Encodes 4K" value="3" />
+      <value name="Encodes 8K" value="4" />
+      <value name="Encodes 16K" value="5" />
+      <value name="Encodes 32K" value="6" />
+      <value name="Encodes 64K" value="7" />
+      <value name="Encodes 96K" value="10" />
+      <value name="Encodes 128K" value="11" />
+      <value name="Encodes 192K" value="12" />
+      <value name="Encodes 256K" value="13" />
+      <value name="Encodes 384K" value="14" />
+    </field>
+    <field name="Rounding Mode" dword="5" bits="23:22" type="uint">
+      <value name="RTNE" value="0" />
+      <value name="RU" value="1" />
+      <value name="RD" value="2" />
+      <value name="RTZ" value="3" />
+    </field>
+    <field name="Thread Group Dispatch Size" dword="5" bits="27:26" type="uint">
+      <value name="TG size 8" value="0" />
+      <value name="TG size 4" value="1" />
+      <value name="TG size 2" value="2" />
+      <value name="TG size 1" value="3" />
+    </field>
+    <field name="Number Of Barriers" dword="5" bits="30:28" type="uint" prefix="BARRIER_SIZE">
+      <value name="NONE" value="0" />
+      <value name="B1" value="1" />
+      <value name="B2" value="2" />
+      <value name="B4" value="3" />
+      <value name="B8" value="4" />
+      <value name="B16" value="5" />
+      <value name="B24" value="6" />
+      <value name="B32" value="7" />
+    </field>
+    <field name="BTD Mode" dword="5" bits="31:31" type="uint" />
+    <field name="Preferred SLM Allocation Size" dword="7" bits="3:0" type="PREF_SLM_ALLOCATION_SIZE" />
+  </struct>
+  <struct name="POSTSYNC_DATA" length="5">
+    <field name="Operation" dword="0" bits="1:0" type="uint" default="0">
+      <value name="No Write" value="0" />
+      <value name="Write Immediate Data" value="1" />
+      <value name="Write Timestamp" value="3" />
+    </field>
+    <field name="HDC Pipeline Flush" dword="0" bits="2:2" type="bool" />
+    <field name="MOCS" dword="0" bits="10:4" type="uint" nonzero="true" />
+    <field name="System Memory Fence Request" dword="0" bits="11:11" type="bool" />
+    <field name="Dataport Subslice Cache Flush" dword="0" bits="12:12" type="bool" />
+    <field name="Destination Address" dword="1" bits="63:0" type="address" />
+    <field name="Immediate Data" dword="3" bits="63:0" type="uint" />
+  </struct>
+  <struct name="COMPUTE_WALKER_BODY" length="39">
+    <field name="Indirect Data Length" dword="1" bits="16:0" type="uint" />
+    <field name="L3 prefetch disable" dword="1" bits="17:17" type="bool" />
+    <field name="Partition Dispatch Parameter" dword="1" bits="29:18" type="uint" />
+    <field name="Partition Type" dword="1" bits="31:30" type="uint">
+      <value name="PartitionX" value="1" />
+      <value name="PartitionY" value="2" />
+      <value name="PartitionZ" value="3" />
+    </field>
+    <field name="Indirect Data Start Address" dword="2" bits="31:6" type="offset" />
+    <field name="Compute Dispatch All walker Enable" dword="3" bits="0:0" type="uint">
+      <value name="Disabled" value="0" />
+      <value name="Enabled" value="1" />
+    </field>
+    <field name="Dispatch Walk Order" dword="3" bits="6:5" type="uint">
+      <value name="Linear Walk" value="0" />
+      <value name="Y order walk" value="1" />
+    </field>
+    <field name="Message SIMD" dword="3" bits="18:17" type="uint">
+      <value name="SIMT16" value="1" />
+      <value name="SIMT32" value="2" />
+    </field>
+    <field name="Tile Layout" dword="3" bits="21:19" type="uint">
+      <value name="Linear" value="0" />
+      <value name="TileY 32bpe" value="1" />
+      <value name="TileY 64bpe" value="2" />
+      <value name="TileY 128bpe" value="3" />
+    </field>
+    <field name="Walk Order" dword="3" bits="24:22" type="uint">
+      <value name="Walk 012" value="0" />
+      <value name="Walk 021" value="1" />
+      <value name="Walk 102" value="2" />
+      <value name="Walk 120" value="3" />
+      <value name="Walk 201" value="4" />
+      <value name="Walk 210" value="5" />
+    </field>
+    <field name="Emit Inline Parameter" dword="3" bits="25:25" type="bool" />
+    <field name="Emit Local" dword="3" bits="28:26" type="uint">
+      <value name="Emit None" value="0" />
+      <value name="Emit X" value="1" />
+      <value name="Emit XY" value="3" />
+      <value name="Emit XYZ" value="7" />
+    </field>
+    <field name="Generate Local ID" dword="3" bits="29:29" type="bool" />
+    <field name="SIMD Size" dword="3" bits="31:30" type="uint">
+      <value name="SIMT16" value="1" />
+      <value name="SIMT32" value="2" />
+    </field>
+    <field name="Execution Mask" dword="4" bits="31:0" type="uint" />
+    <field name="Local X Maximum" dword="5" bits="9:0" type="uint" />
+    <field name="Local Y Maximum" dword="5" bits="19:10" type="uint" />
+    <field name="Local Z Maximum" dword="5" bits="29:20" type="uint" />
+    <field name="Thread Group ID X Dimension" dword="6" bits="31:0" type="uint" />
+    <field name="Thread Group ID Y Dimension" dword="7" bits="31:0" type="uint" />
+    <field name="Thread Group ID Z Dimension" dword="8" bits="31:0" type="uint" />
+    <field name="Thread Group ID Starting X" dword="9" bits="31:0" type="uint" />
+    <field name="Thread Group ID Starting Y" dword="10" bits="31:0" type="uint" />
+    <field name="Thread Group ID Starting Z" dword="11" bits="31:0" type="uint" />
+    <field name="Partition ID" dword="12" bits="31:0" type="uint" />
+    <field name="Partition Size" dword="13" bits="31:0" type="uint" />
+    <field name="Preempt X" dword="14" bits="31:0" type="uint" />
+    <field name="Preempt Y" dword="15" bits="31:0" type="uint" />
+    <field name="Preempt Z" dword="16" bits="31:0" type="uint" />
+    <field name="Walker ID" dword="17" bits="3:0" type="uint" />
+    <field name="Over dispatch TG count" dword="17" bits="23:8" type="uint" />
+    <field name="Interface Descriptor" dword="18" bits="255:0" type="INTERFACE_DESCRIPTOR_DATA" />
+    <field name="Post Sync" dword="26" bits="159:0" type="POSTSYNC_DATA" />
+    <group count="8" dword="31" size="32">
+      <field name="Inline Data" dword="0" bits="31:0" type="uint" />
+    </group>
+  </struct>
+  <struct name="MI_MATH_ALU_INSTRUCTION" length="1">
+    <field name="Operand 2" dword="0" bits="9:0" type="uint" prefix="MI_ALU">
+      <value name="REG0" value="0x00" />
+      <value name="REG1" value="0x01" />
+      <value name="REG2" value="0x02" />
+      <value name="REG3" value="0x03" />
+      <value name="REG4" value="0x04" />
+      <value name="REG5" value="0x05" />
+      <value name="REG6" value="0x06" />
+      <value name="REG7" value="0x07" />
+      <value name="REG8" value="0x08" />
+      <value name="REG9" value="0x09" />
+      <value name="REG10" value="0x0a" />
+      <value name="REG11" value="0x0b" />
+      <value name="REG12" value="0x0c" />
+      <value name="REG13" value="0x0d" />
+      <value name="REG14" value="0x0e" />
+      <value name="REG15" value="0x0f" />
+      <value name="SRCA" value="0x20" />
+      <value name="SRCB" value="0x21" />
+      <value name="ACCU" value="0x31" />
+      <value name="ZF" value="0x32" />
+      <value name="CF" value="0x33" />
+    </field>
+    <field name="Operand 1" dword="0" bits="19:10" type="uint" prefix="MI_ALU">
+      <value name="REG0" value="0x00" />
+      <value name="REG1" value="0x01" />
+      <value name="REG2" value="0x02" />
+      <value name="REG3" value="0x03" />
+      <value name="REG4" value="0x04" />
+      <value name="REG5" value="0x05" />
+      <value name="REG6" value="0x06" />
+      <value name="REG7" value="0x07" />
+      <value name="REG8" value="0x08" />
+      <value name="REG9" value="0x09" />
+      <value name="REG10" value="0x0a" />
+      <value name="REG11" value="0x0b" />
+      <value name="REG12" value="0x0c" />
+      <value name="REG13" value="0x0d" />
+      <value name="REG14" value="0x0e" />
+      <value name="REG15" value="0x0f" />
+      <value name="SRCA" value="0x20" />
+      <value name="SRCB" value="0x21" />
+      <value name="ACCU" value="0x31" />
+      <value name="ZF" value="0x32" />
+      <value name="CF" value="0x33" />
+    </field>
+    <field name="ALU Opcode" dword="0" bits="31:20" type="uint" prefix="MI_ALU">
+      <value name="NOOP" value="0x000" />
+      <value name="FENCE_RD" value="0x001" />
+      <value name="FENCE_WR" value="0x002" />
+      <value name="LOAD" value="0x080" />
+      <value name="LOADINV" value="0x480" />
+      <value name="LOAD0" value="0x081" />
+      <value name="LOAD1" value="0x481" />
+      <value name="LOADIND" value="0x082" />
+      <value name="ADD" value="0x100" />
+      <value name="SUB" value="0x101" />
+      <value name="AND" value="0x102" />
+      <value name="OR" value="0x103" />
+      <value name="XOR" value="0x104" />
+      <value name="SHL" value="0x105" />
+      <value name="SHR" value="0x106" />
+      <value name="SAR" value="0x107" />
+      <value name="STORE" value="0x180" />
+      <value name="STOREINV" value="0x580" />
+      <value name="STOREIND" value="0x181" />
+    </field>
+  </struct>
+  <instruction name="PIPELINE_SELECT" bias="1" length="1" engine="render">
+    <field name="Pipeline Selection" dword="0" bits="1:0" type="uint">
+      <value name="3D" value="0" />
+      <value name="Media" value="1" />
+      <value name="GPGPU" value="2" />
+    </field>
+    <field name="Mask Bits" dword="0" bits="15:8" type="uint" />
+    <field name="3D Command Sub Opcode" dword="0" bits="23:16" type="uint" default="4" />
+    <field name="3D Command Opcode" dword="0" bits="26:24" type="uint" default="1" />
+    <field name="Command SubType" dword="0" bits="28:27" type="uint" default="1" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="3" />
+  </instruction>
+  <instruction name="STATE_BASE_ADDRESS" bias="2" length="22" engine="render|compute">
+    <field name="DWord Length" dword="0" bits="7:0" type="uint" default="20" />
+    <field name="3D Command Sub Opcode" dword="0" bits="23:16" type="uint" default="1" />
+    <field name="3D Command Opcode" dword="0" bits="26:24" type="uint" default="1" />
+    <field name="Command SubType" dword="0" bits="28:27" type="uint" default="0" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="3" />
+    <field name="General State Base Address Modify Enable" dword="1" bits="0:0" type="bool" />
+    <field name="General State MOCS" dword="1" bits="10:4" type="uint" nonzero="true" />
+    <field name="General State Base Address" dword="1" bits="63:12" type="address" />
+    <field name="Stateless Data Port Access MOCS" dword="3" bits="22:16" type="uint" nonzero="true" />
+    <field name="L1 Cache Control" dword="3" bits="25:23" type="uint" prefix="L1CC">
+      <value name="WBP" value="0" dont_use="1" />
+      <value name="UC" value="1" dont_use="1" />
+      <value name="WB" value="2" />
+      <value name="WT" value="3" />
+      <value name="WS" value="4" />
+    </field>
+    <field name="Surface State Base Address Modify Enable" dword="4" bits="0:0" type="bool" />
+    <field name="Surface State MOCS" dword="4" bits="10:4" type="uint" nonzero="true" />
+    <field name="Surface State Base Address" dword="4" bits="63:12" type="address" />
+    <field name="Dynamic State Base Address Modify Enable" dword="6" bits="0:0" type="bool" />
+    <field name="Dynamic State MOCS" dword="6" bits="10:4" type="uint" nonzero="true" />
+    <field name="Dynamic State Base Address" dword="6" bits="63:12" type="address" />
+    <field name="Indirect Object Base Address Modify Enable" dword="8" bits="0:0" type="bool" />
+    <field name="Indirect Object MOCS" dword="8" bits="10:4" type="uint" nonzero="true" />
+    <field name="Indirect Object Base Address" dword="8" bits="63:12" type="address" />
+    <field name="Instruction Base Address Modify Enable" dword="10" bits="0:0" type="bool" />
+    <field name="Instruction MOCS" dword="10" bits="10:4" type="uint" nonzero="true" />
+    <field name="Instruction Base Address" dword="10" bits="63:12" type="address" />
+    <field name="General State Buffer Size Modify Enable" dword="12" bits="0:0" type="bool" />
+    <field name="General State Buffer Size" dword="12" bits="31:12" type="uint" />
+    <field name="Dynamic State Buffer Size Modify Enable" dword="13" bits="0:0" type="bool" />
+    <field name="Dynamic State Buffer Size" dword="13" bits="31:12" type="uint" />
+    <field name="Indirect Object Buffer Size Modify Enable" dword="14" bits="0:0" type="bool" />
+    <field name="Indirect Object Buffer Size" dword="14" bits="31:12" type="uint" />
+    <field name="Instruction Buffer size Modify Enable" dword="15" bits="0:0" type="bool" />
+    <field name="Instruction Buffer Size" dword="15" bits="31:12" type="uint" />
+    <field name="Bindless Surface State Base Address Modify Enable" dword="16" bits="0:0" type="bool" />
+    <field name="Bindless Surface State MOCS" dword="16" bits="10:4" type="uint" nonzero="true" />
+    <field name="Bindless Surface State Base Address" dword="16" bits="63:12" type="address" />
+    <field name="Bindless Surface State Size" dword="18" bits="31:0" type="uint" />
+    <field name="Bindless Sampler State Base Address Modify Enable" dword="19" bits="0:0" type="bool" />
+    <field name="Bindless Sampler State MOCS" dword="19" bits="10:4" type="uint" nonzero="true" />
+    <field name="Bindless Sampler State Base Address" dword="19" bits="63:12" type="address" />
+    <field name="Bindless Sampler State Buffer Size" dword="21" bits="31:12" type="uint" />
+  </instruction>
+  <instruction name="STATE_COMPUTE_MODE" bias="2" length="3" engine="render|compute">
+    <field name="DWord Length" dword="0" bits="7:0" type="uint" default="1" />
+    <field name="3D Command Sub Opcode" dword="0" bits="23:16" type="uint" default="5" />
+    <field name="3D Command Opcode" dword="0" bits="26:24" type="uint" default="1" />
+    <field name="Command SubType" dword="0" bits="28:27" type="uint" default="0" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="3" />
+    <field name="Z Pass Async Compute Thread Limit" dword="1" bits="2:0" type="uint" prefix="ZPACTL">
+      <value name="Max 60" value="0" />
+      <value name="Max 64" value="1" />
+      <value name="Max 56" value="2" />
+      <value name="Max 48" value="3" />
+      <value name="Max 40" value="4" />
+      <value name="Max 32" value="5" />
+    </field>
+    <field name="Z Async Throttle settings" dword="1" bits="4:3" type="uint" prefix="ZATS">
+      <value name="Defer to Async Compute Thread Limit" value="0" />
+      <value name="Max 32" value="1" />
+      <value name="Max 40" value="2" />
+      <value name="Max 48" value="3" />
+    </field>
+    <field name="Async Compute Thread Limit" dword="1" bits="9:7" type="uint" prefix="ACTL">
+      <value name="Disabled" value="0" />
+      <value name="Max 2" value="1" />
+      <value name="Max 8" value="2" />
+      <value name="Max 16" value="3" />
+      <value name="Max 24" value="4" />
+      <value name="Max 32" value="5" />
+      <value name="Max 40" value="6" />
+      <value name="Max 48" value="7" />
+    </field>
+    <field name="EU Thread Scheduling Mode Override" dword="1" bits="14:13" type="uint" />
+    <field name="Large GRF Mode" dword="1" bits="15:15" type="bool" />
+    <field name="Z Pass Async Compute Thread Limit Mask" dword="1" bits="18:16" type="uint" />
+    <field name="Mask1" dword="1" bits="31:16" type="uint" />
+    <field name="Z Async Throttle settings Mask" dword="1" bits="20:19" type="uint" />
+    <field name="Async Compute Thread Limit Mask" dword="1" bits="25:23" type="uint" />
+    <field name="EU Thread Scheduling Mode Override Mask" dword="1" bits="30:29" type="uint" />
+    <field name="Large GRF Mode Mask" dword="1" bits="31:31" type="bool" />
+    <field name="Midthread Preemption Delay Timer" dword="2" bits="2:0" type="uint">
+      <value name="MTP_TIMER_VAL_0" value="0" />
+      <value name="MTP_TIMER_VAL_50" value="1" />
+      <value name="MTP_TIMER_VAL_100" value="2" />
+      <value name="MTP_TIMER_VAL_150" value="3" />
+    </field>
+    <field name="Midthread Preemption Overdispatch Thread group count" dword="2" bits="4:3" type="uint">
+      <value name="OD_TG_M2" value="0" />
+      <value name="OD_TG_M4" value="1" />
+      <value name="OD_TG_M8" value="2" />
+      <value name="OD_TG_M16" value="3" />
+    </field>
+    <field name="Midthread Preemption Overdispatch Test mode" dword="2" bits="5:5" type="uint">
+      <value name="Regular" value="0" />
+      <value name="Test mode" value="1" />
+    </field>
+    <field name="UAV Coherency Mode" dword="2" bits="6:6" type="uint">
+      <value name="Drain DataPort Mode" value="0" />
+      <value name="Flush Dataport L1" value="1" />
+    </field>
+    <field name="Memory allocation for Scratch and Midthread Preemption buffers" dword="2" bits="11:11" type="uint">
+      <value name="Full" value="0" />
+      <value name="Min" value="1" />
+    </field>
+    <field name="Midthread Preemption Delay Timer Mask" dword="2" bits="18:16" type="uint" />
+    <field name="Mask2" dword="2" bits="31:16" type="uint" />
+    <field name="Midthread Preemption Overdispatch Thread group count Mask" dword="2" bits="20:19" type="uint" />
+    <field name="Midthread Preemption Overdispatch Test mode Mask" dword="2" bits="21:21" type="uint" />
+    <field name="UAV Coherency Mode Mask" dword="2" bits="22:22" type="uint" />
+    <field name="Memory allocation for Scratch and Midthread Preemption buffers Mask" dword="2" bits="27:27" type="uint" />
+  </instruction>
+  <instruction name="CFE_STATE" bias="2" length="6" engine="render|compute">
+    <field name="DWord Length" dword="0" bits="7:0" type="uint" default="4" />
+    <field name="CFE SubOpcode Variant" dword="0" bits="17:16" type="uint" default="0" />
+    <field name="CFE SubOpcode" dword="0" bits="23:18" type="uint" default="0" />
+    <field name="Compute Command Opcode" dword="0" bits="26:24" type="uint" default="2" />
+    <field name="Pipeline" dword="0" bits="28:27" type="uint" default="2" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="3" />
+    <field name="Scratch Space Buffer" dword="1" bits="31:10" type="uint" />
+    <field name="Stack ID Control" dword="3" bits="1:0" type="uint">
+      <value name="StackIDs 2048" value="0" />
+      <value name="StackIDs 1024" value="1" />
+      <value name="StackIDs 512" value="2" />
+      <value name="StackIDs 256" value="3" />
+    </field>
+    <field name="Compute Dispatch All walker Enable" dword="3" bits="12:12" type="bool" />
+    <field name="Single Slice Dispatch CCS Mode" dword="3" bits="13:13" type="bool" />
+    <field name="Over Dispatch Control" dword="3" bits="15:14" type="uint">
+      <value name="Over Dispatch None" value="0" />
+      <value name="Over Dispatch Low" value="1" />
+      <value name="Over Dispatch Normal" value="2" />
+      <value name="Over Dispatch High" value="3" />
+    </field>
+    <field name="Maximum Number of Threads" dword="3" bits="31:16" type="uint" />
+  </instruction>
+  <instruction name="COMPUTE_WALKER" bias="2" length="40" engine="render|compute">
+    <field name="DWord Length" dword="0" bits="7:0" type="uint" default="38" />
+    <field name="Predicate Enable" dword="0" bits="8:8" type="bool" />
+    <field name="Workload Partition Enable" dword="0" bits="9:9" type="bool" />
+    <field name="Indirect Parameter Enable" dword="0" bits="10:10" type="bool" />
+    <field name="Systolic Mode Enable" dword="0" bits="14:14" type="bool" />
+    <field name="CFE SubOpcode Variant" dword="0" bits="17:15" type="uint" default="0" />
+    <field name="CFE SubOpcode" dword="0" bits="23:18" type="uint" default="2" />
+    <field name="Compute Command Opcode" dword="0" bits="26:24" type="uint" default="2" />
+    <field name="Pipeline" dword="0" bits="28:27" type="uint" default="2" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="3" />
+    <field name="body" dword="1" bits="1248:0" type="COMPUTE_WALKER_BODY" />
+  </instruction>
+  <instruction name="PIPE_CONTROL" bias="2" length="6" engine="render|compute">
+    <field name="DWord Length" dword="0" bits="7:0" type="uint" default="4" />
+    <field name="HDC Pipeline Flush Enable" dword="0" bits="9:9" type="bool" />
+    <field name="L3 Read Only Cache Invalidation Enable" dword="0" bits="10:10" type="bool" />
+    <field name="Untyped Data Port Cache Flush Enable" dword="0" bits="11:11" type="bool" />
+    <field name="CCS Flush Enable" dword="0" bits="13:13" type="bool" />
+    <field name="3D Command Sub Opcode" dword="0" bits="23:16" type="uint" default="0" />
+    <field name="3D Command Opcode" dword="0" bits="26:24" type="uint" default="2" />
+    <field name="Command SubType" dword="0" bits="28:27" type="uint" default="3" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="3" />
+    <field name="Depth Cache Flush Enable" dword="1" bits="0:0" type="bool" />
+    <field name="Stall At Pixel Scoreboard" dword="1" bits="1:1" type="bool" />
+    <field name="State Cache Invalidation Enable" dword="1" bits="2:2" type="bool" />
+    <field name="Constant Cache Invalidation Enable" dword="1" bits="3:3" type="bool" />
+    <field name="VF Cache Invalidation Enable" dword="1" bits="4:4" type="bool" />
+    <field name="Force Device Coherency" dword="1" bits="5:5" type="bool" />
+    <field name="Pipe Control Flush Enable" dword="1" bits="7:7" type="bool" />
+    <field name="Notify Enable" dword="1" bits="8:8" type="bool" />
+    <field name="Indirect State Pointers Disable" dword="1" bits="9:9" type="bool" />
+    <field name="Texture Cache Invalidation Enable" dword="1" bits="10:10" type="bool" />
+    <field name="Instruction Cache Invalidate Enable" dword="1" bits="11:11" type="bool" />
+    <field name="Render Target Cache Flush Enable" dword="1" bits="12:12" type="bool" />
+    <field name="Depth Stall Enable" dword="1" bits="13:13" type="bool" />
+    <field name="Post Sync Operation" dword="1" bits="15:14" type="uint">
+      <value name="No Write" value="0" />
+      <value name="Write Immediate Data" value="1" />
+      <value name="Write PS Depth Count" value="2" />
+      <value name="Write Timestamp" value="3" />
+    </field>
+    <field name="PSS Stall Sync Enable" dword="1" bits="17:17" type="bool" />
+    <field name="TLB Invalidate" dword="1" bits="18:18" type="bool" />
+    <field name="Depth Stall Sync Enable" dword="1" bits="19:19" type="bool" />
+    <field name="Command Streamer Stall Enable" dword="1" bits="20:20" type="bool" />
+    <field name="Store Data Index" dword="1" bits="21:21" type="uint" />
+    <field name="Protected Memory Enable" dword="1" bits="22:22" type="bool" />
+    <field name="LRI Post Sync Operation" dword="1" bits="23:23" type="uint">
+      <value name="No LRI Operation" value="0" />
+      <value name="MMIO Write Immediate Data" value="1" />
+    </field>
+    <field name="Destination Address Type" dword="1" bits="24:24" type="uint" prefix="DAT">
+      <value name="PPGTT" value="0" />
+      <value name="GGTT" value="1" />
+    </field>
+    <field name="Flush LLC" dword="1" bits="26:26" type="bool" />
+    <field name="Protected Memory Disable" dword="1" bits="27:27" type="bool" />
+    <field name="Command Cache Invalidate Enable" dword="1" bits="29:29" type="bool" />
+    <field name="Address" dword="2" bits="47:2" type="address" />
+    <field name="Immediate Data" dword="4" bits="63:0" type="uint" />
+  </instruction>
+  <instruction name="MI_STORE_DATA_IMM" bias="2" length="4">
+    <field name="DWord Length" dword="0" bits="9:0" type="uint" default="2" />
+    <field name="Force Write Completion Check " dword="0" bits="10:10" type="bool" />
+    <field name="Store Qword" dword="0" bits="21:21" type="uint" />
+    <field name="Use Global GTT" dword="0" bits="22:22" type="bool" />
+    <field name="MI Command Opcode" dword="0" bits="28:23" type="uint" default="32" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="0" />
+    <field name="Core Mode Enable" dword="1" bits="0:0" type="uint" />
+    <field name="Address" dword="1" bits="47:2" type="address" />
+    <field name="Immediate Data" dword="3" bits="63:0" type="uint" />
+  </instruction>
+  <instruction name="MI_SEMAPHORE_WAIT" bias="2" length="5">
+    <field name="DWord Length" dword="0" bits="7:0" type="uint" default="3" />
+    <field name="Compare Operation" dword="0" bits="14:12" type="uint" prefix="COMPARE">
+      <value name="SAD_GREATER_THAN_SDD" value="0" />
+      <value name="SAD_GREATER_THAN_OR_EQUAL_SDD" value="1" />
+      <value name="SAD_LESS_THAN_SDD" value="2" />
+      <value name="SAD_LESS_THAN_OR_EQUAL_SDD" value="3" />
+      <value name="SAD_EQUAL_SDD" value="4" />
+      <value name="SAD_NOT_EQUAL_SDD" value="5" />
+    </field>
+    <field name="Wait Mode" dword="0" bits="15:15" type="uint">
+      <value name="Polling Mode" value="1" />
+      <value name="Signal Mode" value="0" />
+    </field>
+    <field name="Register Poll Mode" dword="0" bits="16:16" type="bool" />
+    <field name="Indirect Semaphore Data Dword" dword="0" bits="17:17" type="bool" />
+    <field name="Workload Partition ID Offset Enable" dword="0" bits="18:18" type="bool" />
+    <field name="Memory Type" dword="0" bits="22:22" type="uint">
+      <value name="Per Process Graphics Address" value="0" />
+      <value name="Global Graphics Address" value="1" />
+    </field>
+    <field name="MI Command Opcode" dword="0" bits="28:23" type="uint" default="28" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="0" />
+    <field name="Semaphore Data Dword" dword="1" bits="31:0" type="uint" />
+    <field name="Semaphore Address" dword="2" bits="63:2" type="address" />
+    <field name="Wait Token Number" dword="4" bits="9:2" type="uint" />
+  </instruction>
+  <instruction name="MI_COPY_MEM_MEM" bias="2" length="5">
+    <field name="DWord Length" dword="0" bits="7:0" type="uint" default="3" />
+    <field name="Use Global GTT Destination" dword="0" bits="21:21" type="bool" />
+    <field name="Use Global GTT Source" dword="0" bits="22:22" type="bool" />
+    <field name="MI Command Opcode" dword="0" bits="28:23" type="uint" default="46" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="0" />
+    <field name="Destination Memory Address" dword="1" bits="63:2" type="address" />
+    <field name="Source Memory Address" dword="3" bits="63:2" type="address" />
+  </instruction>
+  <instruction name="MI_MATH" bias="2">
+    <field name="DWord Length" dword="0" bits="7:0" type="uint" default="0" />
+    <field name="MOCS" dword="0" bits="14:8" type="uint" nonzero="true" />
+    <field name="Predication Enable" dword="0" bits="15:15" type="bool" />
+    <field name="MI Command Opcode" dword="0" bits="28:23" type="uint" default="26" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="0" />
+    <group count="0" dword="1" size="32">
+      <field name="Instruction" dword="0" bits="31:0" type="MI_MATH_ALU_INSTRUCTION" />
+    </group>
+  </instruction>
+  <instruction name="MI_LOAD_REGISTER_IMM" bias="2" length="3">
+    <field name="DWord Length" dword="0" bits="7:0" type="uint" default="1" />
+    <field name="Byte Write Disables" dword="0" bits="11:8" type="uint" />
+    <field name="Add CS MMIO Start Offset" dword="0" bits="19:19" type="uint" />
+    <field name="MI Command Opcode" dword="0" bits="28:23" type="uint" default="34" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="0" />
+    <field name="Register Offset" dword="1" bits="22:2" type="offset" />
+    <field name="Data DWord" dword="2" bits="31:0" type="uint" />
+    <group count="0" dword="3" size="64">
+      <field name="Register Offset" dword="0" bits="22:2" type="offset" />
+      <field name="Data DWord" dword="1" bits="31:0" type="uint" />
+    </group>
+  </instruction>
+  <instruction name="MI_LOAD_REGISTER_MEM" bias="2" length="4">
+    <field name="DWord Length" dword="0" bits="7:0" type="uint" default="2" />
+    <field name="Add CS MMIO Start Offset" dword="0" bits="19:19" type="uint" />
+    <field name="Add Loop Variable" dword="0" bits="20:20" type="uint" />
+    <field name="Async Mode Enable" dword="0" bits="21:21" type="bool" />
+    <field name="Use Global GTT" dword="0" bits="22:22" type="bool" />
+    <field name="MI Command Opcode" dword="0" bits="28:23" type="uint" default="41" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="0" />
+    <field name="Register Address" dword="1" bits="22:2" type="offset" />
+    <field name="Memory Address" dword="2" bits="63:2" type="address" />
+  </instruction>
+  <instruction name="MI_BATCH_BUFFER_START" bias="2" length="3">
+    <field name="DWord Length" dword="0" bits="7:0" type="uint" default="1" />
+    <field name="Address Space Indicator" dword="0" bits="8:8" type="uint" prefix="ASI">
+      <value name="GGTT" value="0" />
+      <value name="PPGTT" value="1" />
+    </field>
+    <field name="Resource Streamer Enable" dword="0" bits="10:10" type="bool" />
+    <field name="Predication Enable" dword="0" bits="15:15" type="bool" />
+    <field name="Second Level Batch Buffer" dword="0" bits="22:22" type="uint">
+      <value name="First level batch" value="0" />
+      <value name="Second level batch" value="1" />
+    </field>
+    <field name="MI Command Opcode" dword="0" bits="28:23" type="uint" default="49" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="0" />
+    <field name="Batch Buffer Start Address" dword="1" bits="63:2" type="address" />
+  </instruction>
+  <instruction name="MI_BATCH_BUFFER_END" bias="1" length="1">
+    <field name="End Context" dword="0" bits="0:0" type="bool" />
+    <field name="MI Command Opcode" dword="0" bits="28:23" type="uint" default="10" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="0" />
+  </instruction>
+  <instruction name="MI_ARB_CHECK" bias="1" length="1">
+    <field name="Pre-Parser Disable" dword="0" bits="0:0" type="bool" />
+    <field name="Pre-Parser Disable Mask" dword="0" bits="8:8" type="bool" />
+    <field name="MI Command Opcode" dword="0" bits="28:23" type="uint" default="5" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="0" />
+  </instruction>
+  <instruction name="MI_NOOP" bias="1" length="1">
+    <field name="Identification Number" dword="0" bits="21:0" type="uint" />
+    <field name="Identification Number Register Write Enable" dword="0" bits="22:22" type="bool" />
+    <field name="MI Command Opcode" dword="0" bits="28:23" type="uint" default="0" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="0" />
+  </instruction>
+  <instruction name="MI_FLUSH_DW" bias="2" length="5" engine="blitter|compute|video">
+    <field name="DWord Length" dword="0" bits="5:0" type="uint" default="3" />
+    <field name="Video Pipeline Cache Invalidate" dword="0" bits="7:7" type="bool" />
+    <field name="Notify Enable" dword="0" bits="8:8" type="bool" />
+    <field name="Flush LLC" dword="0" bits="9:9" type="bool" />
+    <field name="Post-Sync Operation" dword="0" bits="15:14" type="uint">
+      <value name="No Write" value="0" />
+      <value name="Write Immediate Data" value="1" />
+      <value name="Write Timestamp" value="3" />
+    </field>
+    <field name="Flush CCS" dword="0" bits="16:16" type="bool" />
+    <field name="TLB Invalidate" dword="0" bits="18:18" type="bool" />
+    <field name="Store Data Index" dword="0" bits="21:21" type="uint" />
+    <field name="MI Command Opcode" dword="0" bits="28:23" type="uint" default="38" />
+    <field name="Command Type" dword="0" bits="31:29" type="uint" default="0" />
+    <field name="Destination Address Type" dword="1" bits="2:2" type="uint" prefix="DAT">
+      <value name="PPGTT" value="0" />
+      <value name="GGTT" value="1" />
+    </field>
+    <field name="Address" dword="1" bits="47:3" type="address" />
+    <field name="Immediate Data" dword="3" bits="63:0" type="uint" />
+  </instruction>
+  <instruction name="XY_BLOCK_COPY_BLT" bias="2" length="22" engine="blitter">
+    <field name="DWord Length" dword="0" bits="7:0" type="uint" default="20" />
+    <field name="Special Mode of Operation" dword="0" bits="13:12" type="uint">
+      <value name="NONE" value="0" />
+      <value name="FULL_RESOLVE" value="1" />
+      <value name="PARTIAL_RESOLVE" value="2" />
+    </field>
+    <field name="Color Depth" dword="0" bits="21:19" type="uint" prefix="XY_BPP">
+      <value name="8_BIT" value="0" />
+      <value name="16_BIT" value="1" />
+      <value name="32_BIT" value="2" />
+      <value name="64_BIT" value="3" />
+      <value name="96_BIT" value="4" />
+      <value name="128_BIT" value="5" />
+    </field>
+    <field name="Opcode" dword="0" bits="28:22" type="uint" default="0x41" />
+    <field name="Client" dword="0" bits="31:29" type="uint" default="2" />
+    <field name="Destination Pitch" dword="1" bits="17:0" type="uint" />
+    <field name="Destination Encrypt En" dword="1" bits="21:21" type="uint" />
+    <field name="Destination MOCS index" dword="1" bits="27:24" type="uint" nonzero="true" />
+    <field name="Destination Tiling" dword="1" bits="31:30" type="uint" prefix="XY_TILE">
+      <value name="LINEAR" value="0" />
+      <value name="X" value="1" />
+      <value name="4" value="2" />
+      <value name="64" value="3" />
+    </field>
+    <field name="Destination X1" dword="2" bits="15:0" type="int" />
+    <field name="Destination Y1" dword="2" bits="31:16" type="int" />
+    <field name="Destination X2" dword="3" bits="15:0" type="int" />
+    <field name="Destination Y2" dword="3" bits="31:16" type="int" />
+    <field name="Destination Base Address" dword="4" bits="63:0" type="address" />
+    <field name="Destination X Offset" dword="6" bits="13:0" type="uint" />
+    <field name="Destination Y Offset" dword="6" bits="29:16" type="uint" />
+    <field name="Destination Target Memory" dword="6" bits="31:31" type="uint" prefix="XY_MEM">
+      <value name="LOCAL" value="0" />
+      <value name="SYSTEM" value="1" />
+    </field>
+    <field name="Source X1" dword="7" bits="15:0" type="int" />
+    <field name="Source Y1" dword="7" bits="31:16" type="int" />
+    <field name="Source Pitch" dword="8" bits="17:0" type="uint" />
+    <field name="Source Encrypt En" dword="8" bits="21:21" type="bool" />
+    <field name="Source MOCS index" dword="8" bits="27:24" type="uint" />
+    <field name="Source Tiling" dword="8" bits="31:30" type="uint" prefix="XY_TILE">
+      <value name="LINEAR" value="0" />
+      <value name="X" value="1" />
+      <value name="4" value="2" />
+      <value name="64" value="3" />
+    </field>
+    <field name="Source Base Address" dword="9" bits="63:0" type="address" />
+    <field name="Source X Offset" dword="11" bits="13:0" type="uint" />
+    <field name="Source Y Offset" dword="11" bits="29:16" type="uint" />
+    <field name="Source Target Memory" dword="11" bits="31:31" type="uint" prefix="XY_MEM">
+      <value name="LOCAL" value="0" />
+      <value name="SYSTEM" value="1" />
+    </field>
+    <field name="Source Compression Format" dword="12" bits="4:0" type="uint" />
+    <field name="Source Clear Value Enable" dword="12" bits="5:5" type="bool" />
+    <field name="Source Clear Address" dword="12" bits="47:6" type="address" />
+    <field name="Destination Compression Format" dword="14" bits="4:0" type="uint" />
+    <field name="Destination Clear Value Enable" dword="14" bits="5:5" type="bool" />
+    <field name="Destination Clear Address" dword="14" bits="47:6" type="address" />
+    <field name="Destination Surface Height" dword="16" bits="13:0" type="uint" />
+    <field name="Destination Surface Width" dword="16" bits="27:14" type="uint" />
+    <field name="Destination Surface Type" dword="16" bits="31:29" type="uint" prefix="XY_SURFTYPE">
+      <value name="1D" value="0" />
+      <value name="2D" value="1" />
+      <value name="3D" value="2" />
+      <value name="CUBE" value="3" />
+    </field>
+    <field name="Destination LOD" dword="17" bits="3:0" type="uint" />
+    <field name="Destination Surface QPitch" dword="17" bits="18:4" type="uint" />
+    <field name="Destination Surface Depth" dword="17" bits="31:21" type="uint" />
+    <field name="Destination Horizontal Align" dword="18" bits="1:0" type="uint">
+      <value name="HALIGN_16" value="0" />
+      <value name="HALIGN_32" value="1" />
+      <value name="HALIGN_64" value="2" />
+      <value name="HALIGN_128" value="3" />
+    </field>
+    <field name="Destination Vertical Align" dword="18" bits="4:3" type="uint">
+      <value name="VALIGN_4" value="1" />
+      <value name="VALIGN_8" value="2" />
+      <value name="VALIGN_16" value="3" />
+    </field>
+    <field name="Destination Mip Tail Start LOD" dword="18" bits="11:8" type="uint" />
+    <field name="Destination Array Index" dword="18" bits="31:21" type="uint" />
+    <field name="Source Surface Height" dword="19" bits="13:0" type="uint" />
+    <field name="Source Surface Width" dword="19" bits="27:14" type="uint" />
+    <field name="Source Surface Type" dword="19" bits="31:29" type="uint" prefix="XY_SURFTYPE">
+      <value name="1D" value="0" />
+      <value name="2D" value="1" />
+      <value name="3D" value="2" />
+      <value name="CUBE" value="3" />
+    </field>
+    <field name="Source LOD" dword="20" bits="3:0" type="uint" />
+    <field name="Source Surface QPitch" dword="20" bits="18:4" type="uint" />
+    <field name="Source Surface Depth" dword="20" bits="31:21" type="uint" />
+    <field name="Source Horizontal Align" dword="21" bits="1:0" type="uint">
+      <value name="HALIGN_16" value="0" />
+      <value name="HALIGN_32" value="1" />
+      <value name="HALIGN_64" value="2" />
+      <value name="HALIGN_128" value="3" />
+    </field>
+    <field name="Source Vertical Align" dword="21" bits="4:3" type="uint">
+      <value name="VALIGN_4" value="1" />
+      <value name="VALIGN_8" value="2" />
+      <value name="VALIGN_16" value="3" />
+    </field>
+    <field name="Source Mip Tail Start LOD" dword="21" bits="11:8" type="uint" />
+    <field name="Source Array Index" dword="21" bits="31:21" type="uint" />
+  </instruction>
+</genxml>

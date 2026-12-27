@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{L0Error, L0Result};
 
-use super::device::XeDevice;
+use super::device::{XeDevice, XeGen};
 use super::mem::XeBuffer;
 use super::packets_gen::{MiFlushDw, MiSemaphoreWait, MiStoreDataImm, PipeControl};
+use super::packets_gen20 as xe2;
 use super::uapi::DRM_XE_UFENCE_WAIT_OP_GTE;
 
 /// Byte stride between independent event slots (one cache line).
@@ -239,23 +240,40 @@ pub(crate) fn encode_signal(engine: XeEngine, sig: &XeSignal, out: &mut Vec<u32>
 }
 
 /// Low-level encoder for VRAM-local `MI_SEMAPHORE_WAIT` (`*vram_va >= target_val`, PPGTT).
-pub(crate) fn encode_vram_semaphore_wait_va(vram_va: u64, target_val: u32, out: &mut Vec<u32>) {
-    MiSemaphoreWait {
-        compare_operation: MiSemaphoreWait::COMPARE_SAD_GREATER_THAN_OR_EQUAL_SDD,
-        wait_mode: MiSemaphoreWait::WAIT_MODE_POLLING_MODE,
-        memory_type: MiSemaphoreWait::MEMORY_TYPE_PER_PROCESS_GRAPHICS_ADDRESS,
-        semaphore_data_dword: target_val,
-        semaphore_address: vram_va,
-        ..Default::default()
+pub(crate) fn encode_vram_semaphore_wait_va(
+    gen: XeGen,
+    vram_va: u64,
+    target_val: u32,
+    out: &mut Vec<u32>,
+) {
+    match gen {
+        XeGen::Gen125 => MiSemaphoreWait {
+            compare_operation: MiSemaphoreWait::COMPARE_SAD_GREATER_THAN_OR_EQUAL_SDD,
+            wait_mode: MiSemaphoreWait::WAIT_MODE_POLLING_MODE,
+            memory_type: MiSemaphoreWait::MEMORY_TYPE_PER_PROCESS_GRAPHICS_ADDRESS,
+            semaphore_data_dword: target_val,
+            semaphore_address: vram_va,
+            ..Default::default()
+        }
+        .emit(out),
+        // Xe2 grows the packet to 5 DWs (trailing `Wait Token Number` DW).
+        XeGen::Xe2 => xe2::MiSemaphoreWait {
+            compare_operation: xe2::MiSemaphoreWait::COMPARE_SAD_GREATER_THAN_OR_EQUAL_SDD,
+            wait_mode: xe2::MiSemaphoreWait::WAIT_MODE_POLLING_MODE,
+            memory_type: xe2::MiSemaphoreWait::MEMORY_TYPE_PER_PROCESS_GRAPHICS_ADDRESS,
+            semaphore_data_dword: target_val,
+            semaphore_address: vram_va,
+            ..Default::default()
+        }
+        .emit(out),
     }
-    .emit(out);
 }
 
 /// Encode `MI_SEMAPHORE_WAIT` on a VRAM timeline qword; on CCS also invalidate caches so
 /// subsequent kernels observe memory written by the signaling engine.
-pub(crate) fn encode_wait(engine: XeEngine, wait: &XeWait, out: &mut Vec<u32>) {
+pub(crate) fn encode_wait(gen: XeGen, engine: XeEngine, wait: &XeWait, out: &mut Vec<u32>) {
     // MI_SEMAPHORE_WAIT compares the low dword; targets stay far below 2^32 per event/stream.
-    encode_vram_semaphore_wait_va(wait.vram_va, wait.value as u32, out);
+    encode_vram_semaphore_wait_va(gen, wait.vram_va, wait.value as u32, out);
     if engine == XeEngine::Ccs {
         PipeControl {
             command_streamer_stall_enable: true,
@@ -337,6 +355,7 @@ mod tests {
     fn ccs_wait_polls_vram_then_invalidates_caches() {
         let mut out = Vec::new();
         encode_wait(
+            XeGen::Gen125,
             XeEngine::Ccs,
             &XeWait {
                 vram_va: 0x10_0040_0000,
@@ -352,6 +371,7 @@ mod tests {
         );
         let mut bcs = Vec::new();
         encode_wait(
+            XeGen::Gen125,
             XeEngine::Bcs,
             &XeWait {
                 vram_va: 0x10_0040_0000,
@@ -360,5 +380,22 @@ mod tests {
             &mut bcs,
         );
         assert_eq!(bcs.len(), 4);
+    }
+
+    #[test]
+    fn xe2_semaphore_wait_is_five_dwords_with_same_header_fields() {
+        let mut out = Vec::new();
+        encode_vram_semaphore_wait_va(XeGen::Xe2, 0x10_0040_0000, 3, &mut out);
+        // MI opcode 28, polling mode, compare `>=`, DWord Length 3 (5 DW total).
+        assert_eq!(
+            out,
+            [
+                (28 << 23) | (1 << 15) | (1 << 12) | 3,
+                3,
+                0x0040_0000,
+                0x10,
+                0
+            ]
+        );
     }
 }

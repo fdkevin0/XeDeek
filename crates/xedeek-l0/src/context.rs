@@ -25,9 +25,11 @@ use crate::ffi::{
     ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES, ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2,
     ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES,
 };
-use crate::xe_direct::backend::{find_xe_render_node, sysfs_max_freq_mhz, XeBackend};
+use crate::xe_direct::backend::{
+    find_xe_render_node, sysfs_device_id, sysfs_max_freq_mhz, XeBackend,
+};
 use crate::xe_direct::{XeDevice, XeDeviceInfo};
-use crate::zebin_pack::{resolve_pack_path_for_arch, PackPayloadKind, ZebinPack};
+use crate::zebin_pack::{intel_gpu_arch, resolve_pack_path_for_arch, PackPayloadKind, ZebinPack};
 
 /// Human-readable GPU device properties queried from Level Zero.
 #[derive(Debug, Clone)]
@@ -56,24 +58,10 @@ pub struct DeviceInfo {
 
 impl DeviceInfo {
     /// Maps Intel PCI `(vendor_id, device_id)` to the expected `ocloc` / `.zebin_pack`
-    /// AOT architecture tag (`"acm-g10"`, `"acm-g11"`, `"acm-g12"`, `"bmg-g21"`), or
-    /// `None` for unrecognized GPUs.
+    /// AOT architecture tag (see [`intel_gpu_arch`]).
     #[must_use]
     pub const fn expected_device_arch(&self) -> Option<&'static str> {
-        if self.vendor_id != 0x8086 {
-            return None;
-        }
-        match self.device_id {
-            // Intel Arc Alchemist ACM-G10 (A770 / A750 / A580 / A770M / A730M / Flex 170)
-            0x5690..=0x5692 | 0x56a0..=0x56a2 | 0x56b2 | 0x56b3 | 0x56c0 => Some("acm-g10"),
-            // Intel Arc Alchemist ACM-G11 (A380 / A310 / A370M / A350M / Flex 140)
-            0x5693..=0x5695 | 0x56a5..=0x56a6 | 0x56b0..=0x56b1 | 0x56c1 => Some("acm-g11"),
-            // Intel Arc Alchemist ACM-G12 (A580 / A570M / A530M / Pro A60)
-            0x5696..=0x5697 | 0x56a3..=0x56a4 | 0x56ba..=0x56bd | 0x56c2 => Some("acm-g12"),
-            // Intel Arc Battlemage BMG-G21 (B580 / B570 / Pro B60 / Pro B50)
-            0xe202..=0xe216 => Some("bmg-g21"),
-            _ => None,
-        }
+        intel_gpu_arch(self.vendor_id, self.device_id)
     }
 }
 
@@ -142,14 +130,22 @@ impl ActiveGpuBackend {
     }
 }
 
-/// Returns `true` for AOT architectures whose packets the `XeDirect` backend encodes.
+/// Returns `true` for AOT architectures whose packets the `XeDirect` backend encodes
+/// (selectable with `XEDEEK_GPU_BACKEND=xe`).
 #[must_use]
 pub const fn xe_direct_supports_arch(arch: &str) -> bool {
+    matches!(arch.as_bytes(), b"acm-g10" | b"bmg-g21")
+}
+
+/// Returns `true` for hardware-validated architectures that `Auto` routes to `XeDirect`.
+#[must_use]
+pub const fn xe_direct_supports_arch_auto(arch: &str) -> bool {
     matches!(arch.as_bytes(), b"acm-g10")
 }
 
 /// Returns `true` if `source` resolves to native AOT `.zebin` kernels for `arch` (not SPIR-V only).
-fn aot_kernel_source_available(source: &KernelSource, arch: &str) -> bool {
+#[must_use]
+pub fn aot_kernel_source_available(source: &KernelSource, arch: &str) -> bool {
     let embedded_aot = |path: &std::path::Path| {
         inspect_trailer(path).ok().flatten().is_some_and(|t| {
             t.entries
@@ -442,38 +438,54 @@ impl L0Context {
         }
     }
 
-    fn open_xe_direct(require_aot: bool) -> Result<Self, (&'static str, L0Error)> {
+    /// `auto` additionally requires a hardware-validated arch and AOT kernels.
+    fn open_xe_direct(auto: bool) -> Result<Self, (&'static str, L0Error)> {
         let node = find_xe_render_node().map_err(|reason| {
             (
                 reason,
                 L0Error::InvalidArgument("no Intel render node bound to xe.ko".into()),
             )
         })?;
+        if let Some(dev_id) = sysfs_device_id(&node) {
+            Self::validate_xe_direct_arch(dev_id, auto)?;
+        }
         let device =
             XeDevice::open_with_device_vram_budget(&node).map_err(|e| ("xe_open_failed", e))?;
         let info = device_info_from_xe(device.info(), sysfs_max_freq_mhz(&node));
-        let arch = info
-            .expected_device_arch()
+        Self::validate_xe_direct_arch(info.device_id, auto)?;
+        Self::from_xe_device(device, info).map_err(|e| ("xe_open_failed", e))
+    }
+
+    fn validate_xe_direct_arch(
+        device_id: u32,
+        auto: bool,
+    ) -> Result<&'static str, (&'static str, L0Error)> {
+        let detected = intel_gpu_arch(0x8086, device_id);
+        let arch = detected
             .filter(|&a| xe_direct_supports_arch(a))
             .ok_or_else(|| {
                 (
                     "unsupported_arch",
                     L0Error::InvalidArgument(format!(
-                        "device 0x{:04x} arch {:?} is not supported by xe_direct",
-                        info.device_id,
-                        info.expected_device_arch()
+                        "device 0x{device_id:04x} arch {detected:?} is not supported by xe_direct"
                     )),
                 )
             })?;
-        if require_aot
-            && !aot_kernel_source_available(&resolve_kernel_source_for_arch(Some(arch)), arch)
-        {
+        if auto && !xe_direct_supports_arch_auto(arch) {
+            return Err((
+                "experimental_arch",
+                L0Error::InvalidArgument(format!(
+                    "{arch} experimental; opt in with {GPU_BACKEND_ENV_VAR}=xe"
+                )),
+            ));
+        }
+        if auto && !aot_kernel_source_available(&resolve_kernel_source_for_arch(Some(arch)), arch) {
             return Err((
                 "spirv_only",
                 L0Error::Zebin(format!("no AOT .zebin kernels available for {arch}")),
             ));
         }
-        Self::from_xe_device(device, info).map_err(|e| ("xe_open_failed", e))
+        Ok(arch)
     }
 
     fn from_xe_device(device: XeDevice, info: DeviceInfo) -> L0Result<Self> {
@@ -526,7 +538,7 @@ impl L0Context {
     }
 
     /// Why `Auto` selection fell back to Level Zero (e.g. `"i915"`, `"unsupported_arch"`,
-    /// `"spirv_only"`, `"xe_open_failed"`), or `None`.
+    /// `"experimental_arch"`, `"spirv_only"`, `"xe_open_failed"`), or `None`.
     #[must_use]
     pub fn backend_fallback_reason(&self) -> Option<&str> {
         self.inner.fallback_reason
@@ -1042,12 +1054,14 @@ mod tests {
     }
 
     #[test]
-    fn xe_direct_supports_only_acm_g10_in_phase1() {
+    fn xe_direct_encodes_acm_g10_and_bmg_g21_but_auto_selects_only_validated_acm_g10() {
         assert!(xe_direct_supports_arch("acm-g10"));
-        assert!(!xe_direct_supports_arch("bmg-g21"));
+        assert!(xe_direct_supports_arch("bmg-g21"));
         assert!(!xe_direct_supports_arch("acm-g11"));
         assert!(!xe_direct_supports_arch("spir64"));
         assert!(!xe_direct_supports_arch(""));
+        assert!(xe_direct_supports_arch_auto("acm-g10"));
+        assert!(!xe_direct_supports_arch_auto("bmg-g21"));
     }
 
     #[test]
@@ -1057,7 +1071,7 @@ mod tests {
             DRM_XE_ENGINE_CLASS_COPY, DRM_XE_MEM_REGION_CLASS_VRAM,
             DRM_XE_QUERY_CONFIG_FLAG_HAS_VRAM, DRM_XE_QUERY_GT_TYPE_MAIN,
         };
-        use crate::xe_direct::XePatTable;
+        use crate::xe_direct::XeGen;
 
         let raw = XeDeviceInfo {
             device_id: 0x56a0,
@@ -1094,7 +1108,7 @@ mod tests {
             ],
             hwconfig: Vec::new(),
             total_eus: 512,
-            pat: XePatTable::dg2(),
+            gen: XeGen::Gen125,
         };
         let info = device_info_from_xe(&raw, 2400);
         assert_eq!(info.vendor_id, 0x8086);

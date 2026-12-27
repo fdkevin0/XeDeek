@@ -6,11 +6,15 @@
 #![forbid(unsafe_code)]
 
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use xedeek_core::{EnvCheckStatus, EnvDiagnostic};
-use xedeek_l0::DeviceInfo;
+use xedeek_l0::zebin_pack::intel_gpu_arch;
+use xedeek_l0::{
+    xe_direct_supports_arch, xe_direct_supports_arch_auto, GpuBackendSelection, L0Error,
+};
 
 const INTEL_VENDOR_ID: u32 = 0x8086;
 const PCI_CLASS_BRIDGE: u64 = 0x060400;
@@ -24,6 +28,8 @@ const PCIE_LINK_FIX: &str =
     "check PCIe slot seating/lanes, BIOS PCIe Gen/ASPM settings, and `lspci -vv`";
 const NVME_DIRECT_IO_FIX: &str =
     "point `kv_cache_dir` in daemon.json to a local NVMe ext4/xfs/btrfs/f2fs mount for O_DIRECT / io_uring KV streaming";
+const GPU_BACKEND_FIX: &str =
+    "unset `XEDEEK_GPU_BACKEND` (or set `auto`) to fall back to Level Zero automatically";
 
 #[derive(Debug, Clone)]
 struct DrmRenderDevice {
@@ -59,22 +65,6 @@ fn diag(
     }
 }
 
-fn intel_arc_arch(vendor_id: u32, device_id: u32) -> Option<&'static str> {
-    DeviceInfo {
-        name: String::new(),
-        vendor_id,
-        device_id,
-        driver_version: 0,
-        total_vram_bytes: 0,
-        max_mem_alloc_size: 0,
-        total_eus: 0,
-        core_clock_mhz: 0,
-        timer_resolution: 0,
-        kernel_timestamp_valid_bits: 0,
-    }
-    .expected_device_arch()
-}
-
 fn read_u64_sysfs(path: &Path) -> Option<u64> {
     let text = fs::read_to_string(path).ok()?;
     let tok = text.trim();
@@ -100,9 +90,10 @@ fn read_driver_name(dev_dir: &Path) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-fn discover_primary_render_device(drm_dir: &Path) -> Option<DrmRenderDevice> {
+fn discover_render_devices(drm_dir: &Path) -> Vec<DrmRenderDevice> {
     let mut entries: Vec<PathBuf> = fs::read_dir(drm_dir)
-        .ok()?
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
@@ -130,7 +121,7 @@ fn discover_primary_render_device(drm_dir: &Path) -> Option<DrmRenderDevice> {
         let device_id = read_u64_sysfs(&dev_dir.join("device"))
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0);
-        let arc_arch = intel_arc_arch(vendor_id, device_id);
+        let arc_arch = intel_gpu_arch(vendor_id, device_id);
         let driver = read_driver_name(&dev_dir);
         devices.push(DrmRenderDevice {
             node_name,
@@ -141,7 +132,11 @@ fn discover_primary_render_device(drm_dir: &Path) -> Option<DrmRenderDevice> {
             driver,
         });
     }
+    devices
+}
 
+fn discover_primary_render_device(drm_dir: &Path) -> Option<DrmRenderDevice> {
+    let devices = discover_render_devices(drm_dir);
     devices
         .iter()
         .find(|d| d.arc_arch.is_some())
@@ -188,6 +183,133 @@ pub(crate) fn check_drm_driver_in(drm_dir: &Path) -> Option<EnvDiagnostic> {
         ),
         None,
     ))
+}
+
+/// Intel render node state as seen by `L0Context` backend selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntelDrmNode {
+    /// First Intel render node bound to `xe.ko`, with its AOT arch when the PCI ID is listed.
+    Xe(Option<&'static str>),
+    /// No `xe.ko` node, but an Intel node bound to legacy `i915.ko`.
+    I915,
+    Absent,
+}
+
+/// Mirrors `L0Context` render-node selection: the first Intel node bound to `xe.ko` wins.
+#[must_use]
+pub(crate) fn probe_intel_drm_node_in(drm_dir: &Path) -> IntelDrmNode {
+    let intel: Vec<DrmRenderDevice> = discover_render_devices(drm_dir)
+        .into_iter()
+        .filter(|d| d.vendor_id == INTEL_VENDOR_ID)
+        .collect();
+    let bound_to = |driver: &str| intel.iter().find(|d| d.driver.as_deref() == Some(driver));
+    match (bound_to("xe"), bound_to("i915")) {
+        (Some(xe), _) => IntelDrmNode::Xe(xe.arc_arch),
+        (None, Some(_)) => IntelDrmNode::I915,
+        (None, None) => IntelDrmNode::Absent,
+    }
+}
+
+/// Why `XeDirect` cannot drive the host; mirrors `L0Context::backend_fallback_reason()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum XeDirectBlocker {
+    NoXeNode,
+    I915,
+    UnsupportedGpu,
+    /// Encodable arch that `Auto` does not select until it is hardware-validated.
+    Experimental(&'static str),
+    SpirvOnly,
+    ForcedLevelZero,
+}
+
+impl fmt::Display for XeDirectBlocker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoXeNode => f.write_str("no xe.ko render node"),
+            Self::I915 => f.write_str("i915"),
+            Self::UnsupportedGpu => f.write_str("unsupported GPU"),
+            Self::Experimental(arch) => {
+                write!(f, "experimental {arch}, opt in with XEDEEK_GPU_BACKEND=xe")
+            }
+            Self::SpirvOnly => f.write_str("SPIR-V only"),
+            Self::ForcedLevelZero => f.write_str("XEDEEK_GPU_BACKEND=l0 override"),
+        }
+    }
+}
+
+/// Backend `L0Context::new()` is predicted to open on this host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GpuBackendPrediction {
+    /// Zero-UMD direct `xe.ko`; `libze_loader.so.1` is never loaded.
+    XeDirect,
+    LevelZero(XeDirectBlocker),
+    /// `XEDEEK_GPU_BACKEND=xe` never falls back, so `L0Context::new()` fails.
+    XeDirectUnavailable(XeDirectBlocker),
+}
+
+impl GpuBackendPrediction {
+    /// `true` when the predicted backend never loads `libze_loader.so.1`.
+    #[must_use]
+    pub(crate) const fn skips_level_zero_loader(self) -> bool {
+        matches!(self, Self::XeDirect)
+    }
+}
+
+impl fmt::Display for GpuBackendPrediction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::XeDirect => f.write_str("Direct-xe (0 UMD)"),
+            Self::LevelZero(why) => write!(f, "Level Zero (fallback: {why})"),
+            Self::XeDirectUnavailable(why) => write!(f, "Direct-xe unavailable ({why})"),
+        }
+    }
+}
+
+/// Predicts the `L0Context::new_with_backend` outcome; only `Auto` requires a
+/// hardware-validated arch and an AOT slice for it.
+#[must_use]
+pub(crate) fn predict_gpu_backend(
+    selection: GpuBackendSelection,
+    node: IntelDrmNode,
+    aot_available: bool,
+) -> GpuBackendPrediction {
+    let auto = match selection {
+        GpuBackendSelection::LevelZero => {
+            return GpuBackendPrediction::LevelZero(XeDirectBlocker::ForcedLevelZero)
+        }
+        GpuBackendSelection::Auto => true,
+        GpuBackendSelection::XeDirect => false,
+    };
+    let blocker = match node {
+        IntelDrmNode::Absent => Some(XeDirectBlocker::NoXeNode),
+        IntelDrmNode::I915 => Some(XeDirectBlocker::I915),
+        IntelDrmNode::Xe(arch) => match arch.filter(|a| xe_direct_supports_arch(a)) {
+            None => Some(XeDirectBlocker::UnsupportedGpu),
+            Some(a) if auto && !xe_direct_supports_arch_auto(a) => {
+                Some(XeDirectBlocker::Experimental(a))
+            }
+            Some(_) if auto && !aot_available => Some(XeDirectBlocker::SpirvOnly),
+            Some(_) => None,
+        },
+    };
+    match (blocker, auto) {
+        (None, _) => GpuBackendPrediction::XeDirect,
+        (Some(why), true) => GpuBackendPrediction::LevelZero(why),
+        (Some(why), false) => GpuBackendPrediction::XeDirectUnavailable(why),
+    }
+}
+
+/// `gpu_backend` diagnostic; an invalid `XEDEEK_GPU_BACKEND` surfaces its parse error.
+#[must_use]
+pub(crate) fn gpu_backend_diag(backend: Result<GpuBackendPrediction, L0Error>) -> EnvDiagnostic {
+    let fix = Some(GPU_BACKEND_FIX.to_owned());
+    match backend {
+        Ok(p @ GpuBackendPrediction::XeDirectUnavailable(_)) => {
+            diag("gpu_backend", EnvCheckStatus::Fail, p.to_string(), fix)
+        }
+        Ok(p) => diag("gpu_backend", EnvCheckStatus::Ok, p.to_string(), None),
+        Err(e) => diag("gpu_backend", EnvCheckStatus::Fail, e.to_string(), fix),
+    }
 }
 
 fn parse_bar2_size_from_resource(path: &Path) -> Option<u64> {
@@ -682,6 +804,84 @@ mod tests {
 
         let empty = tempfile::tempdir().expect("tempdir");
         assert!(check_drm_driver_in(empty.path()).is_none());
+    }
+
+    #[test]
+    fn intel_drm_node_probe_prefers_first_xe_node_and_reports_i915_fallback() {
+        let tmp_i915 = tempfile::tempdir().expect("tempdir");
+        create_drm_fixture(tmp_i915.path(), "renderD128", "0x1002", "0x164e", "amdgpu");
+        create_drm_fixture(tmp_i915.path(), "renderD129", "0x8086", "0x56a0", "i915");
+        assert_eq!(probe_intel_drm_node_in(tmp_i915.path()), IntelDrmNode::I915);
+
+        let tmp_xe = tempfile::tempdir().expect("tempdir");
+        create_drm_fixture(tmp_xe.path(), "renderD128", "0x8086", "0x56a0", "i915");
+        create_drm_fixture(tmp_xe.path(), "renderD129", "0x8086", "0xe20b", "xe");
+        assert_eq!(
+            probe_intel_drm_node_in(tmp_xe.path()),
+            IntelDrmNode::Xe(Some("bmg-g21"))
+        );
+
+        let empty = tempfile::tempdir().expect("tempdir");
+        assert_eq!(probe_intel_drm_node_in(empty.path()), IntelDrmNode::Absent);
+    }
+
+    #[test]
+    fn gpu_backend_prediction_mirrors_auto_forced_xe_and_forced_l0_gating() {
+        use GpuBackendSelection::{Auto, LevelZero, XeDirect};
+        let acm = IntelDrmNode::Xe(Some("acm-g10"));
+        let bmg = IntelDrmNode::Xe(Some("bmg-g21"));
+
+        assert_eq!(
+            predict_gpu_backend(Auto, acm, true),
+            GpuBackendPrediction::XeDirect
+        );
+        assert_eq!(
+            predict_gpu_backend(Auto, acm, false),
+            GpuBackendPrediction::LevelZero(XeDirectBlocker::SpirvOnly)
+        );
+        assert_eq!(
+            predict_gpu_backend(Auto, bmg, true),
+            GpuBackendPrediction::LevelZero(XeDirectBlocker::Experimental("bmg-g21"))
+        );
+        assert_eq!(
+            predict_gpu_backend(Auto, IntelDrmNode::Xe(Some("acm-g11")), true),
+            GpuBackendPrediction::LevelZero(XeDirectBlocker::UnsupportedGpu)
+        );
+        assert_eq!(
+            predict_gpu_backend(Auto, IntelDrmNode::Xe(None), true),
+            GpuBackendPrediction::LevelZero(XeDirectBlocker::UnsupportedGpu)
+        );
+        assert_eq!(
+            predict_gpu_backend(Auto, IntelDrmNode::I915, true),
+            GpuBackendPrediction::LevelZero(XeDirectBlocker::I915)
+        );
+        assert_eq!(
+            predict_gpu_backend(Auto, IntelDrmNode::Absent, true),
+            GpuBackendPrediction::LevelZero(XeDirectBlocker::NoXeNode)
+        );
+        assert_eq!(
+            predict_gpu_backend(LevelZero, acm, true),
+            GpuBackendPrediction::LevelZero(XeDirectBlocker::ForcedLevelZero)
+        );
+        assert_eq!(
+            predict_gpu_backend(XeDirect, bmg, false),
+            GpuBackendPrediction::XeDirect
+        );
+        assert_eq!(
+            predict_gpu_backend(XeDirect, IntelDrmNode::I915, true),
+            GpuBackendPrediction::XeDirectUnavailable(XeDirectBlocker::I915)
+        );
+
+        let unavailable =
+            gpu_backend_diag(Ok(predict_gpu_backend(XeDirect, IntelDrmNode::I915, true)));
+        assert_eq!(unavailable.status, EnvCheckStatus::Fail);
+        assert_eq!(unavailable.remediation.as_deref(), Some(GPU_BACKEND_FIX));
+        let invalid = gpu_backend_diag(
+            GpuBackendSelection::parse("vulkan")
+                .map(|selection| predict_gpu_backend(selection, acm, true)),
+        );
+        assert_eq!(invalid.status, EnvCheckStatus::Fail);
+        assert_eq!(invalid.remediation.as_deref(), Some(GPU_BACKEND_FIX));
     }
 
     #[test]

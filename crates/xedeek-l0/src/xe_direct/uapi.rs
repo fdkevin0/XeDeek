@@ -223,6 +223,25 @@ pub const DG2_MOCS_UC_NON_COH: u32 = 2;
 /// DG2 MOCS index 3: Write-Back L3 Cached (`L3_3_WB | L3_LKUP(1)`).
 pub const DG2_MOCS_WB: u32 = 3;
 
+// --- Xe2 / Battlemage PAT indices (`drivers/gpu/drm/xe/xe_pat.c` `xe2_pat_table` + `xe->pat.idx[]`) ---
+// Xe2 PAT entries carry no GPU write-combine type; CPU caching is chosen at `GEM_CREATE` instead.
+/// Xe2 PAT index 0: L3 WB, L4 UC, `COH_NONE` (Mesa `writecombining` GPU side).
+pub const XE2_PAT_INDEX_WC: u16 = 0;
+/// Xe2 PAT index 2 (`XE_CACHE_WB`): L3 WB, L4 UC, 2-way coherent (valid for VRAM, SYSMEM WB, USERPTR).
+pub const XE2_PAT_INDEX_WB: u16 = 2;
+/// Xe2 PAT index 3 (`XE_CACHE_NONE`): L3 UC, L4 UC, `COH_NONE`, uncompressed.
+pub const XE2_PAT_INDEX_UC: u16 = 3;
+/// Xe2 PAT index 15 (`XE_CACHE_WT`): no-promote, **compressed**, L3 XD, L4 WT (display-only; never compute).
+pub const XE2_PAT_INDEX_WT: u16 = 15;
+
+// --- Xe2 / Battlemage MOCS indices (`drivers/gpu/drm/xe/xe_mocs.c` `xe2_mocs_table`) ---
+/// Xe2 MOCS index 0: defers to the per-page PAT (every other Xe2 entry sets `IG_PAT`).
+pub const XE2_MOCS_DEFER_TO_PAT: u32 = 0;
+/// Xe2 MOCS index 3 (`uc_index`): L3 UC + L4 UC, overrides PAT.
+pub const XE2_MOCS_UC: u32 = 3;
+/// Xe2 MOCS index 4 (`wb_index`): L3 WB + L4 WB, overrides PAT.
+pub const XE2_MOCS_WB: u32 = 4;
+
 // --- Exec queue flags & properties ---
 /// Low-latency scheduling hint for exec queue creation.
 pub const DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT: u32 = 1 << 0;

@@ -82,8 +82,9 @@ pub use cmdlist::{
     L0Counters, L0Runtime, QueueKind, StepGpuTimestamps,
 };
 pub use context::{
-    xe_direct_supports_arch, ActiveGpuBackend, DeviceInfo, DriverExtension, DriverGraphCaps,
-    GpuBackendSelection, L0Context, QueueOrdinals, GPU_BACKEND_ENV_VAR,
+    aot_kernel_source_available, xe_direct_supports_arch, xe_direct_supports_arch_auto,
+    ActiveGpuBackend, DeviceInfo, DriverExtension, DriverGraphCaps, GpuBackendSelection, L0Context,
+    QueueOrdinals, GPU_BACKEND_ENV_VAR,
 };
 pub use dflash2_ops::{
     Dflash2FusedConvProjPrepArgs, Dflash2Kernels, Dflash2SelectorGatesArgs,

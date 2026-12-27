@@ -12,7 +12,7 @@ use xedeek_core::arch::{
 };
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::rope::build_rope_cos_sin_f16_with_freqs;
-use xedeek_core::{AttnGateType, ModelConfig, TensorDType};
+use xedeek_core::{AttnGateType, MemoryClass, ModelConfig, TensorDType};
 use xedeek_hf::{
     concat_packed_linears, f32_slice_to_f16_bits, inspect_model_path, CheckpointSource,
     HfDirManifest, MoeQuantMode,
@@ -604,7 +604,8 @@ fn load_layers_two_pass(
 ) -> Result<(DeviceArena, Vec<DevSlice>, Vec<CompiledLayerWeights>, bool), EngineError> {
     let (h, nl) = (lc.cfg.hidden_size as usize, lc.plan.layers.len());
     let mpfx = lc.layer_prefix.strip_suffix("layers.").unwrap_or("model.");
-    let tp = run_two_pass(lc.ctx, list, DeviceArena::new(), Some(lc.src), fp8, |p| {
+    let weights = DeviceArena::new_with_class(MemoryClass::StreamingWeight);
+    let tp = run_two_pass(lc.ctx, list, weights, Some(lc.src), fp8, |p| {
         let (mut nw, mut ls) = (Vec::with_capacity(nl * 2 + 1), Vec::with_capacity(nl));
         for l in 0..nl {
             let (in_ln, post_ln, lw) = load_one(p, l)?;
@@ -1342,7 +1343,7 @@ fn load_paged_parts(
     let tp = run_two_pass(
         lc.ctx,
         list,
-        DeviceArena::for_device(lc.ctx),
+        DeviceArena::for_device_with_class(lc.ctx, MemoryClass::StreamingWeight),
         Some(lc.src),
         lc.fp8_block,
         |p| {
@@ -1785,9 +1786,9 @@ impl CompiledEngine {
                 )?
             };
         let ws_init = if is_ar || is_paged {
-            DeviceArena::for_device(&ctx)
+            DeviceArena::for_device_with_class(&ctx, MemoryClass::L3ResidentScratch)
         } else {
-            DeviceArena::new()
+            DeviceArena::new_with_class(MemoryClass::L3ResidentScratch)
         };
         let spec = parts.ws_flags.map_or_else(
             || compiled_ws_spec_full(cfg, pad_k, chunk_m, parts.qkv_rows, is_ar),

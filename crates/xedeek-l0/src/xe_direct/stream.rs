@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::error::{L0Error, L0Result};
 
 use super::backend::{XeBackend, ZERO_CHUNK_BYTES};
-use super::device::XeDevice;
+use super::device::{XeDevice, XeGen};
 use super::dispatch::{
     encode_bcs_blits, encode_ccs_mode_switch, encode_ccs_preamble,
     encode_compute_walker_with_timestamp, encode_fence_and_end, pack_kernel_payload, XeFencePage,
@@ -37,8 +37,8 @@ const MAX_SLOTS: usize = 4;
 const TAIL_RESERVE_DWORDS: usize = 64;
 /// Worst-case DWords for one launch (preamble + mode switch + walker + sync + timestamps).
 const LAUNCH_DWORDS: usize = 160;
-/// Worst-case DWords for one wait (`MI_SEMAPHORE_WAIT` + cache invalidation).
-const WAIT_DWORDS: usize = 10;
+/// Worst-case DWords for one wait (Xe2 5-DW `MI_SEMAPHORE_WAIT` + 6-DW cache invalidation).
+const WAIT_DWORDS: usize = 11;
 /// Worst-case DWords for one signal (timestamp + flush + two stores).
 const SIGNAL_DWORDS: usize = 32;
 /// First IOH bytes stay zero so every `IndirectDataStartAddress` is non-zero.
@@ -214,6 +214,10 @@ impl XeStreamQueue {
         })
     }
 
+    fn gen(&self) -> XeGen {
+        self.device.info().gen
+    }
+
     fn engine_queue(&mut self, engine: XeEngine) -> L0Result<&mut EngineQueue> {
         let slot = match engine {
             XeEngine::Ccs => &mut self.ccs,
@@ -281,7 +285,7 @@ impl XeStreamQueue {
                 vram_va: self.handoff.gpu_va(),
                 value: self.handoff_seq,
             };
-            encode_wait(engine, &wait, &mut cmd);
+            encode_wait(self.gen(), engine, &wait, &mut cmd);
         }
         let mut ioh = std::mem::take(&mut self.ioh_scratch);
         ioh.clear();
@@ -348,7 +352,9 @@ impl XeStreamQueue {
         signal: Option<&XeSignal>,
         wait: &[XeWait],
     ) -> L0Result<()> {
+        let gen = self.gen();
         let payload = pack_kernel_payload(
+            gen,
             kernel,
             group_size,
             group_count,
@@ -359,7 +365,7 @@ impl XeStreamQueue {
         let need = LAUNCH_DWORDS + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS;
         let b = self.begin(XeEngine::Ccs, need, payload.ioh_bytes.len())?;
         for w in wait {
-            encode_wait(XeEngine::Ccs, w, &mut b.cmd);
+            encode_wait(gen, XeEngine::Ccs, w, &mut b.cmd);
         }
         let ioh_offset = b.push_ioh(&payload.ioh_bytes);
         let env = &kernel.ze_info.execution_env;
@@ -373,6 +379,7 @@ impl XeStreamQueue {
         };
         match b.ccs_state {
             None => encode_ccs_preamble(
+                gen,
                 instruction_base_va,
                 b.ioh_base_va,
                 state.has_dpas,
@@ -381,6 +388,7 @@ impl XeStreamQueue {
                 &mut b.cmd,
             ),
             Some(prev) => encode_ccs_mode_switch(
+                gen,
                 Some(prev.tuple()),
                 state.has_dpas,
                 state.large_grf,
@@ -394,6 +402,7 @@ impl XeStreamQueue {
         }
         let end_ts = signal.and_then(|s| s.timestamp_va.map(|ts| ts + TS_END_DELTA));
         encode_compute_walker_with_timestamp(
+            gen,
             kernel,
             &payload,
             ioh_offset,
@@ -427,9 +436,10 @@ impl XeStreamQueue {
     ) -> L0Result<()> {
         let blits = len / (64 * 1024 * 1024) + 4;
         let need = blits * BLIT_DWORDS + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 16;
+        let gen = self.gen();
         let b = self.begin(XeEngine::Bcs, need, 0)?;
-        bcs_op(b, signal, wait, |out| {
-            encode_bcs_blits(src.0, src.1, dst.0, dst.1, len, out)
+        bcs_op(gen, b, signal, wait, |out| {
+            encode_bcs_blits(gen, src.0, src.1, dst.0, dst.1, len, out)
         })
     }
 
@@ -450,11 +460,12 @@ impl XeStreamQueue {
             && len.is_multiple_of(8)
             && self.home == XeEngine::Ccs
             && self.open.as_ref().is_none_or(|b| b.engine == XeEngine::Ccs);
+        let gen = self.gen();
         if inline_ccs {
             let need = (len / 8) * 5 + 6 + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 8;
             let b = self.begin(XeEngine::Ccs, need, 0)?;
             for w in wait {
-                encode_wait(XeEngine::Ccs, w, &mut b.cmd);
+                encode_wait(gen, XeEngine::Ccs, w, &mut b.cmd);
             }
             if let Some(ts) = signal.and_then(|s| s.timestamp_va) {
                 encode_timestamp(XeEngine::Ccs, ts, &mut b.cmd);
@@ -475,10 +486,11 @@ impl XeStreamQueue {
             let b = self.begin(XeEngine::Bcs, need, 0)?;
             let waits = if done == 0 { wait } else { &[] };
             let sig = if last { signal } else { None };
-            bcs_op(b, sig, waits, |out| {
+            bcs_op(gen, b, sig, waits, |out| {
                 (0..piece).step_by(ZERO_CHUNK_BYTES).try_for_each(|off| {
                     let n = (piece - off).min(ZERO_CHUNK_BYTES);
                     encode_bcs_blits(
+                        gen,
                         zero_va,
                         XeBufferPlacement::Vram,
                         dst_va + (done + off) as u64,
@@ -496,10 +508,11 @@ impl XeStreamQueue {
     /// Append an execution/memory barrier on the open engine (or the stream's home engine).
     pub(crate) fn barrier(&mut self, signal: Option<&XeSignal>, wait: &[XeWait]) -> L0Result<()> {
         let engine = self.open.as_ref().map_or(self.home, |b| b.engine);
+        let gen = self.gen();
         let need = wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 8;
         let b = self.begin(engine, need, 0)?;
         for w in wait {
-            encode_wait(engine, w, &mut b.cmd);
+            encode_wait(gen, engine, w, &mut b.cmd);
         }
         match engine {
             XeEngine::Ccs => PipeControl {
@@ -524,10 +537,11 @@ impl XeStreamQueue {
         signal: Option<&XeSignal>,
         wait: &[XeWait],
     ) -> L0Result<()> {
+        let gen = self.gen();
         let need = wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 8;
         let b = self.begin(XeEngine::Ccs, need, 0)?;
         for w in wait {
-            encode_wait(XeEngine::Ccs, w, &mut b.cmd);
+            encode_wait(gen, XeEngine::Ccs, w, &mut b.cmd);
         }
         if let Some(ts) = signal.and_then(|s| s.timestamp_va) {
             encode_timestamp(XeEngine::Ccs, ts, &mut b.cmd);
@@ -556,13 +570,14 @@ impl Drop for XeStreamQueue {
 }
 
 fn bcs_op(
+    gen: XeGen,
     b: &mut OpenBatch,
     signal: Option<&XeSignal>,
     wait: &[XeWait],
     encode: impl FnOnce(&mut Vec<u32>) -> L0Result<()>,
 ) -> L0Result<()> {
     for w in wait {
-        encode_wait(XeEngine::Bcs, w, &mut b.cmd);
+        encode_wait(gen, XeEngine::Bcs, w, &mut b.cmd);
     }
     if let Some(ts) = signal.and_then(|s| s.timestamp_va) {
         encode_timestamp(XeEngine::Bcs, ts, &mut b.cmd);

@@ -53,7 +53,9 @@ use crate::xe_direct::stream::{XeStreamQueue, INLINE_CCS_FILL_MAX_BYTES};
 use crate::xe_direct::sync::{
     encode_signal, encode_timestamp, encode_wait, XeEngine, XeSignal, XeWait,
 };
-use crate::xe_direct::{LoadedKernel, XeBufferPlacement, XePrebakedBatch, XePrebakedBuilder};
+use crate::xe_direct::{
+    LoadedKernel, XeBufferPlacement, XeGen, XePrebakedBatch, XePrebakedBuilder,
+};
 
 /// Lifecycle state of a recordable [`CommandListGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,10 +322,11 @@ struct MutableLaunchRecord {
     segment_idx: usize,
     kernel: Arc<LoadedKernel>,
     ioh_offset: usize,
-    walker_cmd_byte_offset: usize,
+    inline_data_byte_offset: usize,
 }
 
 struct XeGraph {
+    gen: XeGen,
     instruction_base_va: u64,
     private_scratch_va: u64,
     segments: Vec<XeGraphSegment>,
@@ -333,8 +336,9 @@ struct XeGraph {
 }
 
 impl XeGraph {
-    fn new(instruction_base_va: u64, private_scratch_va: u64) -> Self {
+    fn new(gen: XeGen, instruction_base_va: u64, private_scratch_va: u64) -> Self {
         Self {
+            gen,
             instruction_base_va,
             private_scratch_va,
             segments: Vec::new(),
@@ -348,6 +352,7 @@ impl XeGraph {
         if !matches!(self.segments.last(), Some(XeGraphSegment::OpenCcs(_))) {
             self.segments.push(XeGraphSegment::OpenCcs(
                 XePrebakedBuilder::with_instruction_base(
+                    self.gen,
                     self.instruction_base_va,
                     self.private_scratch_va,
                 ),
@@ -394,10 +399,11 @@ impl XeGraph {
     }
 
     fn record_barrier(&mut self, sig: Option<&XeSignal>, waits: &[XeWait]) {
+        let gen = self.gen;
         let (_, builder) = self.active_ccs_builder();
         let mut dw = Vec::with_capacity(waits.len() * 10 + 32);
         for w in waits {
-            encode_wait(XeEngine::Ccs, w, &mut dw);
+            encode_wait(gen, XeEngine::Ccs, w, &mut dw);
         }
         PipeControl {
             hdc_pipeline_flush_enable: true,
@@ -437,11 +443,12 @@ impl XeGraph {
         wait: Vec<XeWait>,
     ) -> L0Result<()> {
         if len <= INLINE_CCS_FILL_MAX_BYTES && dst_va.is_multiple_of(8) && len.is_multiple_of(8) {
+            let gen = self.gen;
             let (_, builder) = self.active_ccs_builder();
             if !wait.is_empty() || signal.as_ref().and_then(|s| s.timestamp_va).is_some() {
                 let mut pre = Vec::with_capacity(wait.len() * 10 + 6);
                 for w in &wait {
-                    encode_wait(XeEngine::Ccs, w, &mut pre);
+                    encode_wait(gen, XeEngine::Ccs, w, &mut pre);
                 }
                 if let Some(ts) = signal.as_ref().and_then(|s| s.timestamp_va) {
                     encode_timestamp(XeEngine::Ccs, ts, &mut pre);
@@ -476,11 +483,12 @@ impl XeGraph {
     ) -> L0Result<()> {
         let xe_args = args.to_xe_args()?;
         let pending_id = self.pending_cmd_id.take();
+        let gen = self.gen;
         let (seg_idx, builder) = self.active_ccs_builder();
         if !waits.is_empty() || sig.and_then(|s| s.timestamp_va).is_some() {
             let mut pre = Vec::with_capacity(waits.len() * 10 + 6);
             for w in waits {
-                encode_wait(XeEngine::Ccs, w, &mut pre);
+                encode_wait(gen, XeEngine::Ccs, w, &mut pre);
             }
             if let Some(ts) = sig.and_then(|s| s.timestamp_va) {
                 encode_timestamp(XeEngine::Ccs, ts, &mut pre);
@@ -500,7 +508,7 @@ impl XeGraph {
             encode_signal(XeEngine::Ccs, sig, &mut post);
             builder.record_raw_dwords(post);
         }
-        if let (Some(cmd_id), Some((ioh_offset, walker_cmd_byte_offset))) =
+        if let (Some(cmd_id), Some((ioh_offset, inline_data_byte_offset))) =
             (pending_id, launch_offsets)
         {
             self.mutable_launches.insert(
@@ -509,7 +517,7 @@ impl XeGraph {
                     segment_idx: seg_idx,
                     kernel: Arc::clone(loaded),
                     ioh_offset,
-                    walker_cmd_byte_offset,
+                    inline_data_byte_offset,
                 },
             );
         }
@@ -557,7 +565,7 @@ impl XeGraph {
                 &rec.kernel,
                 upd.arg_index,
                 rec.ioh_offset,
-                rec.walker_cmd_byte_offset,
+                rec.inline_data_byte_offset,
             )?;
             let Some(XeGraphSegment::ClosedCcs(batch)) = self.segments.get_mut(rec.segment_idx)
             else {
@@ -688,6 +696,7 @@ impl CommandListGraph {
     fn create(ctx: &L0Context, ordinal: u32, mutable: bool) -> L0Result<Self> {
         let imp = match ctx.xe() {
             Some(xe) => GraphImpl::Xe(XeGraph::new(
+                xe.device().info().gen,
                 xe.instruction_base_va(),
                 xe.private_scratch_va(),
             )),

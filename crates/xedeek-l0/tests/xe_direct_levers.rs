@@ -334,13 +334,13 @@ fn run_lever1_pat_hugepages() {
     let mut dispatcher = XeDispatcher::new(&device).expect("dispatcher");
     let heap = InstructionHeap::from_zebin_pack(&device, &pack).expect("instruction heap");
 
-    let pat = device.info().pat;
+    let gen = device.info().gen;
     assert_eq!(
-        XeMemoryPolicy::for_dg2(MemoryClass::StreamingWeight, pat).pat_index,
+        XeMemoryPolicy::for_gen(gen, MemoryClass::StreamingWeight).pat_index,
         DG2_PAT_INDEX_UC
     );
     assert_eq!(
-        XeMemoryPolicy::for_dg2(MemoryClass::L3ResidentState, pat).pat_index,
+        XeMemoryPolicy::for_gen(gen, MemoryClass::L3ResidentState).pat_index,
         DG2_PAT_INDEX_WB
     );
 
@@ -1599,6 +1599,7 @@ fn run_lever3_vram_ccs_bcs_interlock() {
                 .expect("bcs wait ccs");
         }
         xedeek_l0::xe_direct::dispatch::encode_bcs_copy_packets(
+            device.info().gen,
             h_w.gpu_va(),
             XeBufferPlacement::System,
             d_bank[idx % 2].gpu_va(),

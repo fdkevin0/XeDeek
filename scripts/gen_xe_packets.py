@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Deterministic Rust packet encoder generator from MIT Mesa GenXML (`gen125_min.xml`).
+"""Deterministic Rust packet encoder generator from MIT Mesa GenXML subsets.
 
-Reads `crates/xedeek-l0/genxml/gen125_min.xml` using Python's standard library only
-(`xml.etree.ElementTree`) and emits strongly typed, zero-`unsafe` Rust packet structs
-and bit-masked encoders into `crates/xedeek-l0/src/xe_direct/packets_gen.rs`.
+Reads each `crates/xedeek-l0/genxml/*_min.xml` in `TARGETS` using Python's standard
+library only (`xml.etree.ElementTree`) and emits strongly typed, zero-`unsafe` Rust
+packet structs and bit-masked encoders into `crates/xedeek-l0/src/xe_direct/`.
 
-Use `--check` in CI to verify the checked-in generated file is strictly up to date.
+Use `--check` in CI to verify every checked-in generated file is strictly up to date.
 """
 
 from __future__ import annotations
@@ -17,8 +17,31 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
-DEFAULT_XML_PATH = Path("crates/xedeek-l0/genxml/gen125_min.xml")
-DEFAULT_OUT_PATH = Path("crates/xedeek-l0/src/xe_direct/packets_gen.rs")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@dataclass(frozen=True)
+class Target:
+    xml: Path  # repo-relative GenXML subset
+    out: Path  # repo-relative generated Rust module
+    mesa_file: str  # upstream Mesa `src/intel/genxml/` file the subset is flattened from
+    platform: str
+
+
+TARGETS = (
+    Target(
+        xml=Path("crates/xedeek-l0/genxml/gen125_min.xml"),
+        out=Path("crates/xedeek-l0/src/xe_direct/packets_gen.rs"),
+        mesa_file="gen125.xml",
+        platform="GFX125 / DG2 / Arc Alchemist",
+    ),
+    Target(
+        xml=Path("crates/xedeek-l0/genxml/gen20_min.xml"),
+        out=Path("crates/xedeek-l0/src/xe_direct/packets_gen20.rs"),
+        mesa_file="xe2.xml",
+        platform="XE2 / BMG / Arc Battlemage",
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -111,8 +134,12 @@ def to_upper_ident(name: str) -> str:
     return cleaned
 
 
-def _parse_field(elem: ET.Element) -> XmlField:
+def _parse_field(elem: ET.Element, enum_names: set[str]) -> XmlField:
     xml_name = elem.attrib["name"].strip()
+    field_type = elem.attrib["type"].strip()
+    # Fields typed by a top-level `<enum>` (e.g. XE2 `PREF_SLM_ALLOCATION_SIZE`) are plain uints.
+    if field_type in enum_names:
+        field_type = "uint"
     dword = int(elem.attrib["dword"])
     end_str, start_str = elem.attrib["bits"].split(":")
     end_bit = int(end_str)
@@ -131,7 +158,7 @@ def _parse_field(elem: ET.Element) -> XmlField:
         dword=dword,
         start_bit=start_bit,
         end_bit=end_bit,
-        field_type=elem.attrib["type"].strip(),
+        field_type=field_type,
         default=default,
         prefix=elem.attrib.get("prefix"),
         nonzero=elem.attrib.get("nonzero", "false").lower() == "true",
@@ -141,6 +168,7 @@ def _parse_field(elem: ET.Element) -> XmlField:
 
 def parse_genxml(xml_path: Path) -> tuple[list[XmlEnum], list[XmlContainer], list[XmlContainer]]:
     root = ET.parse(xml_path).getroot()
+    enum_names = {e.attrib["name"].strip() for e in root.findall("enum")}
     enums: list[XmlEnum] = []
     structs: list[XmlContainer] = []
     instructions: list[XmlContainer] = []
@@ -163,9 +191,9 @@ def parse_genxml(xml_path: Path) -> tuple[list[XmlEnum], list[XmlContainer], lis
             groups: list[XmlGroup] = []
             for sub in child:
                 if sub.tag == "field":
-                    fields.append(_parse_field(sub))
+                    fields.append(_parse_field(sub, enum_names))
                 elif sub.tag == "group":
-                    g_fields = tuple(_parse_field(f) for f in sub.findall("field"))
+                    g_fields = tuple(_parse_field(f, enum_names) for f in sub.findall("field"))
                     groups.append(
                         XmlGroup(
                             count=int(sub.attrib["count"]),
@@ -297,6 +325,7 @@ def _emit_container(
     c: XmlContainer,
     struct_names: dict[str, str],
     struct_lengths: dict[str, int],
+    mesa_file: str,
 ) -> list[str]:
     lines: list[str] = []
     fixed_groups = [g for g in c.groups if g.count > 0]
@@ -310,7 +339,7 @@ def _emit_container(
 
     doc_kind = "Hardware struct" if c.kind == "struct" else "Hardware command"
     engine_note = f" (engine: `{c.engine}`)" if c.engine else ""
-    lines.append(f"/// {doc_kind} `{c.xml_name}` from Mesa `gen125.xml`{engine_note}.")
+    lines.append(f"/// {doc_kind} `{c.xml_name}` from Mesa `{mesa_file}`{engine_note}.")
     if all_zero_defaults:
         lines.append("#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]")
     else:
@@ -483,16 +512,16 @@ def _emit_container(
     return lines
 
 
-def generate_rust(xml_path: Path) -> str:
-    enums, structs, instructions = parse_genxml(xml_path)
+def generate_rust(target: Target) -> str:
+    enums, structs, instructions = parse_genxml(REPO_ROOT / target.xml)
     struct_names = {s.xml_name: s.rust_name for s in structs}
     struct_lengths: dict[str, int] = {}
     for s in structs:
         struct_lengths[s.xml_name] = _container_max_dwords(s, struct_lengths)
 
     out: list[str] = [
-        "// @generated by scripts/gen_xe_packets.py from crates/xedeek-l0/genxml/gen125_min.xml — DO NOT EDIT.",
-        "// Source: MIT-licensed upstream Mesa `src/intel/genxml/gen125.xml` (GFX125 / DG2 / Arc Alchemist).",
+        f"// @generated by scripts/gen_xe_packets.py from {target.xml.as_posix()} — DO NOT EDIT.",
+        f"// Source: MIT-licensed upstream Mesa `src/intel/genxml/{target.mesa_file}` ({target.platform}).",
         "",
         "#![forbid(unsafe_code)]",
         "#![allow(",
@@ -502,7 +531,7 @@ def generate_rust(xml_path: Path) -> str:
         "    clippy::cast_sign_loss,",
         "    clippy::unreadable_literal,",
         "    dead_code,",
-        '    reason = "Generated from MIT Mesa gen125.xml hardware packet definitions"',
+        f'    reason = "Generated from MIT Mesa {target.mesa_file} hardware packet definitions"',
         ")]",
         "",
         "#[inline]",
@@ -578,7 +607,7 @@ def generate_rust(xml_path: Path) -> str:
 
     for en in enums:
         mod_name = to_snake_case(en.name)
-        out.append(f"/// Hardware enum `{en.name}` from Mesa `gen125.xml`.")
+        out.append(f"/// Hardware enum `{en.name}` from Mesa `{target.mesa_file}`.")
         out.append(f"pub mod {mod_name} {{")
         for val in en.values:
             cname = (
@@ -591,57 +620,51 @@ def generate_rust(xml_path: Path) -> str:
         out.append("")
 
     for s in structs:
-        out.extend(_emit_container(s, struct_names, struct_lengths))
+        out.extend(_emit_container(s, struct_names, struct_lengths, target.mesa_file))
 
     for inst in instructions:
-        out.extend(_emit_container(inst, struct_names, struct_lengths))
+        out.extend(_emit_container(inst, struct_names, struct_lengths, target.mesa_file))
 
     return "\n".join(out).rstrip() + "\n"
 
 
+def sync_target(target: Target, *, check: bool) -> bool:
+    """Write (or with `check`, verify) one generated module; returns `False` on drift."""
+    generated = generate_rust(target)
+    out = REPO_ROOT / target.out
+
+    if check:
+        if not out.exists():
+            sys.stderr.write(f"FAIL [xe-genxml]: missing generated file {target.out}\n")
+            return False
+        if out.read_text(encoding="utf-8") != generated:
+            sys.stderr.write(
+                f"FAIL [xe-genxml]: {target.out} is out of date with {target.xml}. "
+                "Run `python3 scripts/gen_xe_packets.py` to regenerate.\n"
+            )
+            return False
+        print(f"OK [xe-genxml]: {target.out} matches {target.xml}.")
+        return True
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(generated, encoding="utf-8")
+    print(f"Wrote {target.out} ({len(generated.splitlines())} lines) from {target.xml}.")
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate Rust GFX125 packet encoders from MIT Mesa gen125_min.xml."
-    )
-    parser.add_argument(
-        "--xml",
-        type=Path,
-        default=DEFAULT_XML_PATH,
-        help="Input GenXML subset path (default: crates/xedeek-l0/genxml/gen125_min.xml).",
-    )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        default=DEFAULT_OUT_PATH,
-        help="Output Rust file path (default: crates/xedeek-l0/src/xe_direct/packets_gen.rs).",
+        description="Generate Rust Xe packet encoders from MIT Mesa GenXML subsets."
     )
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Verify output file matches freshly generated Rust without writing.",
+        help="Verify every generated file matches freshly generated Rust without writing.",
     )
     args = parser.parse_args(argv)
-
-    generated = generate_rust(args.xml)
-
-    if args.check:
-        if not args.out.exists():
-            sys.stderr.write(f"FAIL [xe-genxml]: missing generated file {args.out}\n")
-            return 1
-        existing = args.out.read_text(encoding="utf-8")
-        if existing != generated:
-            sys.stderr.write(
-                f"FAIL [xe-genxml]: {args.out} is out of date with {args.xml}. "
-                "Run `python3 scripts/gen_xe_packets.py` to regenerate.\n"
-            )
-            return 1
-        print(f"OK [xe-genxml]: {args.out} matches {args.xml}.")
-        return 0
-
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(generated, encoding="utf-8")
-    print(f"Wrote {args.out} ({len(generated.splitlines())} lines) from {args.xml}.")
-    return 0
+    # Sync every target (no short-circuit) so one run reports all drift.
+    results = [sync_target(t, check=args.check) for t in TARGETS]
+    return 0 if all(results) else 1
 
 
 if __name__ == "__main__":

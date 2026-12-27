@@ -10,26 +10,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{L0Error, L0Result};
+use crate::zebin_pack::intel_gpu_arch;
 
 use super::uapi::{
     ioctl_retry, DrmXeDeviceQuery, DrmXeEngine, DrmXeEngineClassInstance, DrmXeExec,
     DrmXeExecQueueCreate, DrmXeExecQueueDestroy, DrmXeExecQueueGetProperty, DrmXeGt,
     DrmXeMemRegion, DrmXeQueryConfigHeader, DrmXeQueryEnginesHeader, DrmXeQueryGtListHeader,
     DrmXeQueryMemRegionsHeader, DrmXeQueryTopologyMaskHeader, DrmXeSync, DrmXeVmBind,
-    DrmXeVmBindOp, DrmXeVmCreate, DrmXeVmDestroy, DrmXeWaitUserFence, DG2_PAT_INDEX_UC,
-    DG2_PAT_INDEX_WB, DG2_PAT_INDEX_WC, DG2_PAT_INDEX_WT, DRM_IOCTL_XE_DEVICE_QUERY,
-    DRM_IOCTL_XE_EXEC, DRM_IOCTL_XE_EXEC_QUEUE_CREATE, DRM_IOCTL_XE_EXEC_QUEUE_DESTROY,
-    DRM_IOCTL_XE_EXEC_QUEUE_GET_PROPERTY, DRM_IOCTL_XE_VM_BIND, DRM_IOCTL_XE_VM_CREATE,
-    DRM_IOCTL_XE_VM_DESTROY, DRM_IOCTL_XE_WAIT_USER_FENCE, DRM_XE_DEVICE_QUERY_CONFIG,
-    DRM_XE_DEVICE_QUERY_ENGINES, DRM_XE_DEVICE_QUERY_GT_LIST, DRM_XE_DEVICE_QUERY_GT_TOPOLOGY,
-    DRM_XE_DEVICE_QUERY_HWCONFIG, DRM_XE_DEVICE_QUERY_MEM_REGIONS, DRM_XE_ENGINE_CLASS_COMPUTE,
-    DRM_XE_ENGINE_CLASS_COPY, DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN, DRM_XE_MEM_REGION_CLASS_SYSMEM,
-    DRM_XE_MEM_REGION_CLASS_VRAM, DRM_XE_QUERY_CONFIG_FLAGS, DRM_XE_QUERY_CONFIG_FLAG_HAS_VRAM,
-    DRM_XE_QUERY_CONFIG_MAX_EXEC_QUEUE_PRIORITY, DRM_XE_QUERY_CONFIG_MIN_ALIGNMENT,
-    DRM_XE_QUERY_CONFIG_REV_AND_DEVICE_ID, DRM_XE_QUERY_CONFIG_VA_BITS, DRM_XE_QUERY_GT_TYPE_MAIN,
-    DRM_XE_TOPO_DSS_COMPUTE, DRM_XE_TOPO_DSS_GEOMETRY, DRM_XE_TOPO_EU_PER_DSS,
-    DRM_XE_TOPO_SIMD16_EU_PER_DSS, DRM_XE_UFENCE_WAIT_OP_GTE, DRM_XE_VM_CREATE_FLAG_LR_MODE,
-    LINUX_ETIME,
+    DrmXeVmBindOp, DrmXeVmCreate, DrmXeVmDestroy, DrmXeWaitUserFence, DG2_MOCS_UC,
+    DG2_MOCS_UC_NON_COH, DG2_MOCS_WB, DG2_PAT_INDEX_UC, DG2_PAT_INDEX_WB, DG2_PAT_INDEX_WC,
+    DG2_PAT_INDEX_WT, DRM_IOCTL_XE_DEVICE_QUERY, DRM_IOCTL_XE_EXEC, DRM_IOCTL_XE_EXEC_QUEUE_CREATE,
+    DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, DRM_IOCTL_XE_EXEC_QUEUE_GET_PROPERTY, DRM_IOCTL_XE_VM_BIND,
+    DRM_IOCTL_XE_VM_CREATE, DRM_IOCTL_XE_VM_DESTROY, DRM_IOCTL_XE_WAIT_USER_FENCE,
+    DRM_XE_DEVICE_QUERY_CONFIG, DRM_XE_DEVICE_QUERY_ENGINES, DRM_XE_DEVICE_QUERY_GT_LIST,
+    DRM_XE_DEVICE_QUERY_GT_TOPOLOGY, DRM_XE_DEVICE_QUERY_HWCONFIG, DRM_XE_DEVICE_QUERY_MEM_REGIONS,
+    DRM_XE_ENGINE_CLASS_COMPUTE, DRM_XE_ENGINE_CLASS_COPY, DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+    DRM_XE_MEM_REGION_CLASS_SYSMEM, DRM_XE_MEM_REGION_CLASS_VRAM, DRM_XE_QUERY_CONFIG_FLAGS,
+    DRM_XE_QUERY_CONFIG_FLAG_HAS_VRAM, DRM_XE_QUERY_CONFIG_MAX_EXEC_QUEUE_PRIORITY,
+    DRM_XE_QUERY_CONFIG_MIN_ALIGNMENT, DRM_XE_QUERY_CONFIG_REV_AND_DEVICE_ID,
+    DRM_XE_QUERY_CONFIG_VA_BITS, DRM_XE_QUERY_GT_TYPE_MAIN, DRM_XE_TOPO_DSS_COMPUTE,
+    DRM_XE_TOPO_DSS_GEOMETRY, DRM_XE_TOPO_EU_PER_DSS, DRM_XE_TOPO_SIMD16_EU_PER_DSS,
+    DRM_XE_UFENCE_WAIT_OP_GTE, DRM_XE_VM_CREATE_FLAG_LR_MODE, LINUX_ETIME, XE2_MOCS_DEFER_TO_PAT,
+    XE2_MOCS_UC, XE2_MOCS_WB, XE2_PAT_INDEX_UC, XE2_PAT_INDEX_WB, XE2_PAT_INDEX_WC,
+    XE2_PAT_INDEX_WT,
 };
 
 /// Default Linux DRM render node path.
@@ -208,6 +211,92 @@ impl XePatTable {
             uc: DG2_PAT_INDEX_UC,
         }
     }
+
+    /// Xe2 / Battlemage (`bmg-g21`) PAT table from Linux `drivers/gpu/drm/xe/xe_pat.c`.
+    #[must_use]
+    pub const fn xe2() -> Self {
+        Self {
+            wb: XE2_PAT_INDEX_WB,
+            wc: XE2_PAT_INDEX_WC,
+            wt: XE2_PAT_INDEX_WT,
+            uc: XE2_PAT_INDEX_UC,
+        }
+    }
+}
+
+/// Command-streamer hardware generation selecting packet layouts and cache attributes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XeGen {
+    /// Gen12.5 Xe-HPG (`DG2` / Arc Alchemist, `acm-g1x`): Mesa `gen125.xml` packets.
+    Gen125,
+    /// Xe2-HPG (`BMG` / Arc Battlemage, `bmg-g21`): Mesa `xe2.xml` packets.
+    Xe2,
+}
+
+impl XeGen {
+    /// Packet generation of an AOT architecture tag, or `None` when `xe_direct` has no encoder.
+    #[must_use]
+    pub const fn from_arch(arch: &str) -> Option<Self> {
+        match arch.as_bytes() {
+            b"acm-g10" | b"acm-g11" | b"acm-g12" => Some(Self::Gen125),
+            b"bmg-g21" => Some(Self::Xe2),
+            _ => None,
+        }
+    }
+
+    /// Packet generation of an Intel PCI device ID.
+    #[must_use]
+    pub fn from_device_id(device_id: u16) -> Option<Self> {
+        intel_gpu_arch(0x8086, u32::from(device_id)).and_then(Self::from_arch)
+    }
+
+    /// `DRM_IOCTL_XE_VM_BIND` PAT indices.
+    #[must_use]
+    pub const fn pat_table(self) -> XePatTable {
+        match self {
+            Self::Gen125 => XePatTable::dg2(),
+            Self::Xe2 => XePatTable::xe2(),
+        }
+    }
+
+    /// L3-cached MOCS index for state, stateless data and post-sync writes.
+    #[must_use]
+    pub const fn mocs_wb(self) -> u32 {
+        match self {
+            Self::Gen125 => DG2_MOCS_WB,
+            Self::Xe2 => XE2_MOCS_WB,
+        }
+    }
+
+    /// MOCS index for stateless data-port accesses (kernel loads/stores through pointers).
+    ///
+    /// Xe2 defers to PAT so each buffer's `XeMemoryPolicy` PAT (UC for `StreamingWeight`)
+    /// governs L3 caching; its WB/UC MOCS entries would override the PAT for every buffer.
+    #[must_use]
+    pub const fn mocs_stateless(self) -> u32 {
+        match self {
+            Self::Gen125 => DG2_MOCS_WB,
+            Self::Xe2 => XE2_MOCS_DEFER_TO_PAT,
+        }
+    }
+
+    /// L3-bypassing MOCS index for streamed read-once data.
+    #[must_use]
+    pub const fn mocs_uc(self) -> u32 {
+        match self {
+            Self::Gen125 => DG2_MOCS_UC_NON_COH,
+            Self::Xe2 => XE2_MOCS_UC,
+        }
+    }
+
+    /// MOCS index for `XY_BLOCK_COPY_BLT` surfaces (DG2 needs `GO:Memory` for DMA visibility).
+    #[must_use]
+    pub const fn mocs_blt(self) -> u32 {
+        match self {
+            Self::Gen125 => DG2_MOCS_UC,
+            Self::Xe2 => XE2_MOCS_UC,
+        }
+    }
 }
 
 /// Hardware capabilities and topology queried via `DRM_IOCTL_XE_DEVICE_QUERY`.
@@ -236,11 +325,17 @@ pub struct XeDeviceInfo {
     /// Enabled EUs on the main GT (`DSS count x EUs per DSS` from `DRM_XE_DEVICE_QUERY_GT_TOPOLOGY`,
     /// `0` if unsupported).
     pub total_eus: u32,
-    /// Platform PAT index table.
-    pub pat: XePatTable,
+    /// Packet generation (derived from `device_id`).
+    pub gen: XeGen,
 }
 
 impl XeDeviceInfo {
+    /// Platform PAT index table.
+    #[must_use]
+    pub const fn pat(&self) -> XePatTable {
+        self.gen.pat_table()
+    }
+
     /// Returns `true` if the device reports usable discrete VRAM.
     #[must_use]
     pub const fn has_vram(&self) -> bool {
@@ -956,7 +1051,11 @@ fn query_device_info(fd: RawFd) -> L0Result<XeDeviceInfo> {
         engines,
         hwconfig,
         total_eus,
-        pat: XePatTable::dg2(),
+        gen: XeGen::from_device_id(device_id).ok_or_else(|| {
+            L0Error::InvalidArgument(format!(
+                "xe device 0x{device_id:04x} has no xe_direct packet generation"
+            ))
+        })?,
     })
 }
 
@@ -1211,7 +1310,7 @@ mod tests {
             engines,
             hwconfig: parse_hwconfig_words(&[1, 0, 0, 0, 2, 0, 0, 0]),
             total_eus: 0,
-            pat: XePatTable::dg2(),
+            gen: XeGen::Gen125,
         };
         assert!(info.has_vram());
         assert_eq!(info.vram_region().expect("vram").instance, 1);

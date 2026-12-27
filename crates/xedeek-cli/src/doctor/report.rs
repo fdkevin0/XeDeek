@@ -228,6 +228,9 @@ fn build_card_rows(report: &DoctorReport) -> Vec<(&'static str, String)> {
             format!("{} (abi {abi})", k.origin)
         },
     );
+    if let Some(backend) = report.env_checks.iter().find(|c| c.name == "gpu_backend") {
+        rows.push(("Backend", backend.detail.clone()));
+    }
     rows.push(("Stack", format!("driver {driver} · kernels {kernel_desc}")));
 
     let daemon = if report.daemon_running {
@@ -761,6 +764,20 @@ mod tests {
         assert!(!rich.contains("should-not-render-on-ok"));
         assert!(rich.contains("████████") && rich.contains("82.9%"));
         assert!(rich.contains("correctness gate FAILED (nan_count=16)"));
+    }
+
+    #[test]
+    fn summary_card_shows_predicted_gpu_backend_badge() {
+        use super::super::hw_checks::{gpu_backend_diag, GpuBackendPrediction};
+        let mut report = sample_report();
+        report
+            .env_checks
+            .push(gpu_backend_diag(Ok(GpuBackendPrediction::XeDirect)));
+        let rows = build_card_rows(&report);
+        assert_eq!(
+            rows.iter().find(|(label, _)| *label == "Backend"),
+            Some(&("Backend", "Direct-xe (0 UMD)".to_owned()))
+        );
     }
 
     #[test]

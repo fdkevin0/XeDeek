@@ -19,11 +19,11 @@ use xedeek_core::{
 };
 use xedeek_cpu_moe::{run_cpu_doctor_probe, CpuDoctorReport};
 use xedeek_l0::{
-    inspect_trailer, resolve_kernel_source, resolve_kernel_source_for_arch,
-    resolve_pack_path_for_arch, run_gpu_doctor_probe_with_catalog, FatBinaryTrailer,
-    GpuDoctorReport, KernelCatalog, KernelLoadOrigin, KernelSource, KernelUnit, L0Context,
-    L0Runtime, PackPayloadKind, ZebinPack, EXPECTED_KERNEL_ABI_SHA256,
-    EXPECTED_KERNEL_ABI_SHA256_HEX,
+    aot_kernel_source_available, inspect_trailer, resolve_kernel_source,
+    resolve_kernel_source_for_arch, resolve_pack_path_for_arch, run_gpu_doctor_probe_with_catalog,
+    ActiveGpuBackend, FatBinaryTrailer, GpuBackendSelection, GpuDoctorReport, KernelCatalog,
+    KernelLoadOrigin, KernelSource, KernelUnit, L0Context, L0Runtime, PackPayloadKind, ZebinPack,
+    EXPECTED_KERNEL_ABI_SHA256, EXPECTED_KERNEL_ABI_SHA256_HEX,
 };
 use xedeek_runtime::telemetry::{timestamp_iso8601_utc, DaemonStateKind};
 use xedeek_server::DaemonStatusResponse;
@@ -31,7 +31,10 @@ use xedeek_server::DaemonStatusResponse;
 use crate::calibrate::{calibrate_vram_limit, probe_sysfs_vram_and_driver};
 use crate::cli::DoctorArgs;
 use crate::client::DaemonControlClient;
-use hw_checks::collect_hardware_optimization_checks;
+use hw_checks::{
+    collect_hardware_optimization_checks, gpu_backend_diag, predict_gpu_backend,
+    probe_intel_drm_node_in, IntelDrmNode,
+};
 pub use report::{format_doctor_report, DoctorReport, DoctorSummary, KernelPackDiagnostic};
 
 pub const MIN_HEALTHY_GPU_D2D_GB_S: f64 = 150.0;
@@ -435,45 +438,40 @@ fn check_drm_render_nodes_in(dri_dir: &Path) -> EnvDiagnostic {
     }
 }
 
+/// `xe_direct_ready`: the predicted backend never loads `libze_loader.so.1`, so a missing loader
+/// is not a failure.
 fn check_level_zero_loader_with(
     explicit_override: Option<&OsStr>,
     ld_library_path: Option<&OsStr>,
     standard_dirs: &[&Path],
+    xe_direct_ready: bool,
 ) -> EnvDiagnostic {
-    if let Some(raw) = explicit_override.filter(|s| !s.is_empty()) {
+    let found = if let Some(raw) = explicit_override.filter(|s| !s.is_empty()) {
         let p = PathBuf::from(raw);
-        return if p.is_file() {
-            env_ok(
-                "level_zero",
-                format!("{} (via XEDEEK_ZE_LOADER_PATH)", p.display()),
-            )
+        if p.is_file() {
+            Ok((p, " (via XEDEEK_ZE_LOADER_PATH)"))
         } else {
-            diag(
-                "level_zero",
-                EnvCheckStatus::Fail,
-                format!("XEDEEK_ZE_LOADER_PATH missing at {}", p.display()),
-                Some(L0_FIX),
+            Err(format!("XEDEEK_ZE_LOADER_PATH missing at {}", p.display()))
+        }
+    } else {
+        ld_library_path
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .map(|d| (d.join(DEFAULT_ZE_LOADER_SONAME), " (via LD_LIBRARY_PATH)"))
+            .chain(
+                standard_dirs
+                    .iter()
+                    .map(|d| (d.join(DEFAULT_ZE_LOADER_SONAME), "")),
             )
-        };
-    }
-    let found = ld_library_path
-        .into_iter()
-        .flat_map(std::env::split_paths)
-        .map(|d| (d.join(DEFAULT_ZE_LOADER_SONAME), " (via LD_LIBRARY_PATH)"))
-        .chain(
-            standard_dirs
-                .iter()
-                .map(|d| (d.join(DEFAULT_ZE_LOADER_SONAME), "")),
-        )
-        .find(|(p, _)| p.is_file());
+            .find(|(p, _)| p.is_file())
+            .ok_or_else(|| {
+                format!("{DEFAULT_ZE_LOADER_SONAME} not found in standard library paths")
+            })
+    };
     match found {
-        Some((p, suffix)) => env_ok("level_zero", format!("{}{suffix}", p.display())),
-        None => diag(
-            "level_zero",
-            EnvCheckStatus::Fail,
-            format!("{DEFAULT_ZE_LOADER_SONAME} not found in standard library paths"),
-            Some(L0_FIX),
-        ),
+        Ok((p, suffix)) => env_ok("level_zero", format!("{}{suffix}", p.display())),
+        Err(_) if xe_direct_ready => env_ok("level_zero", "not required: bypassed by xe_direct"),
+        Err(detail) => diag("level_zero", EnvCheckStatus::Fail, detail, Some(L0_FIX)),
     }
 }
 
@@ -813,13 +811,15 @@ struct HardwareTuneOutput {
     kernel_source: KernelSource,
     detected_arch: Option<&'static str>,
     load_origin: Option<KernelLoadOrigin>,
+    backend: ActiveGpuBackend,
 }
 
 fn run_hardware_tune_probes(cal_path: &Path) -> Result<HardwareTuneOutput> {
     let cpu = run_cpu_doctor_probe(None);
-    let (gpu, driver, kernel_source, detected_arch, load_origin) = {
+    let (gpu, driver, kernel_source, detected_arch, load_origin, backend) = {
         let ctx = L0Context::new()
             .context("failed to initialize Level Zero context for GPU doctor probe")?;
+        let backend = ctx.active_backend();
         let detected_arch = ctx.device_info().expected_device_arch();
         let max_alloc = ctx.device_info().max_mem_alloc_size;
         let mut rt = L0Runtime::new(ctx.clone());
@@ -836,7 +836,14 @@ fn run_hardware_tune_probes(cal_path: &Path) -> Result<HardwareTuneOutput> {
             gpu.device_id,
             max_alloc,
         );
-        (gpu, driver, kernel_source, detected_arch, load_origin)
+        (
+            gpu,
+            driver,
+            kernel_source,
+            detected_arch,
+            load_origin,
+            backend,
+        )
     };
     let cal = calibrate_vram_limit().context("VRAM calibration probe failed")?;
     if cal.safe_cap_mb == 0 {
@@ -870,6 +877,7 @@ fn run_hardware_tune_probes(cal_path: &Path) -> Result<HardwareTuneOutput> {
         kernel_source,
         detected_arch,
         load_origin,
+        backend,
     })
 }
 
@@ -889,13 +897,16 @@ async fn tune_and_persist_profile(
         tune.load_origin,
     );
     replace_or_push_env_check(&mut env_checks, zebin_check);
-    replace_or_push_env_check(
-        &mut env_checks,
-        env_ok(
-            "level_zero",
-            format!("libze_loader.so.1 ready ({})", tune.gpu.device_name),
-        ),
-    );
+    // XeDirect never loads the loader; keep the offline `level_zero` verdict.
+    if tune.backend == ActiveGpuBackend::LevelZero {
+        replace_or_push_env_check(
+            &mut env_checks,
+            env_ok(
+                "level_zero",
+                format!("libze_loader.so.1 ready ({})", tune.gpu.device_name),
+            ),
+        );
+    }
     replace_or_push_env_check(
         &mut env_checks,
         env_ok(
@@ -966,16 +977,23 @@ pub async fn run_doctor(args: &DoctorArgs, xdg: &XdgPaths) -> Result<DoctorRepor
     }
 
     let (zebin_check, _zebin_ok, kernels_diag) = check_zebin_pack();
+    let drm_node = probe_intel_drm_node_in(Path::new("/sys/class/drm"));
+    let aot_available = matches!(drm_node, IntelDrmNode::Xe(Some(arch))
+        if aot_kernel_source_available(&resolve_kernel_source_for_arch(Some(arch)), arch));
+    let backend = GpuBackendSelection::from_env()
+        .map(|selection| predict_gpu_backend(selection, drm_node, aot_available));
     let std_dirs: Vec<&Path> = STANDARD_ZE_LOADER_DIRS.iter().map(Path::new).collect();
     let l0_check = check_level_zero_loader_with(
         std::env::var_os("XEDEEK_ZE_LOADER_PATH").as_deref(),
         std::env::var_os("LD_LIBRARY_PATH").as_deref(),
         &std_dirs,
+        backend.as_ref().is_ok_and(|p| p.skips_level_zero_loader()),
     );
     let mut base_checks = vec![
         zebin_check,
         l0_check,
         check_drm_render_nodes_in(Path::new("/dev/dri")),
+        gpu_backend_diag(backend),
     ];
     let (daemon_cfg, cached_cal, cached_profile) = check_config_files(xdg, &mut base_checks);
     base_checks.push(check_daemon_status(&socket_path, daemon_status.as_ref()));
@@ -1156,28 +1174,69 @@ mod tests {
         fs::write(&fake_loader, b"ELF").expect("write fake loader");
 
         assert_eq!(
-            check_level_zero_loader_with(None, None, &[lib_dir.as_path()]).status,
+            check_level_zero_loader_with(None, None, &[lib_dir.as_path()], false).status,
             EnvCheckStatus::Ok
         );
         assert!(
-            check_level_zero_loader_with(Some(fake_loader.as_os_str()), None, &[])
+            check_level_zero_loader_with(Some(fake_loader.as_os_str()), None, &[], false)
                 .detail
                 .contains("XEDEEK_ZE_LOADER_PATH")
         );
         assert!(check_level_zero_loader_with(
             Some(tmp.path().join("missing.so").as_os_str()),
             None,
-            &[lib_dir.as_path()]
+            &[lib_dir.as_path()],
+            false
         )
         .remediation
         .as_deref()
         .unwrap_or("")
         .contains("libze_loader.so.1"));
-        assert!(check_level_zero_loader_with(None, None, &[])
+        assert!(check_level_zero_loader_with(None, None, &[], false)
             .remediation
             .as_deref()
             .unwrap_or("")
             .contains("intel-level-zero-gpu"));
+    }
+
+    #[test]
+    fn missing_level_zero_loader_is_ok_only_when_xe_direct_is_predicted() {
+        use GpuBackendSelection::{Auto, LevelZero};
+        let missing_loader = |selection, node, aot_available| {
+            let backend = predict_gpu_backend(selection, node, aot_available);
+            check_level_zero_loader_with(None, None, &[], backend.skips_level_zero_loader())
+        };
+        let acm = IntelDrmNode::Xe(Some("acm-g10"));
+
+        let bypassed = missing_loader(Auto, acm, true);
+        assert_eq!(bypassed.status, EnvCheckStatus::Ok);
+        assert_eq!(bypassed.detail, "not required: bypassed by xe_direct");
+        assert_eq!(bypassed.remediation, None);
+
+        let i915 = missing_loader(Auto, IntelDrmNode::I915, true);
+        assert_eq!(i915.status, EnvCheckStatus::Fail);
+        assert_eq!(i915.remediation.as_deref(), Some(L0_FIX));
+        let unsupported = missing_loader(Auto, IntelDrmNode::Xe(Some("acm-g11")), true);
+        assert_eq!(unsupported.status, EnvCheckStatus::Fail);
+        assert_eq!(
+            missing_loader(Auto, acm, false).status,
+            EnvCheckStatus::Fail
+        );
+        assert_eq!(
+            missing_loader(LevelZero, acm, true).status,
+            EnvCheckStatus::Fail
+        );
+        assert_eq!(
+            missing_loader(Auto, IntelDrmNode::Xe(Some("bmg-g21")), true).status,
+            EnvCheckStatus::Fail
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing_override = tmp.path().join("missing.so");
+        let bypassed_override =
+            check_level_zero_loader_with(Some(missing_override.as_os_str()), None, &[], true);
+        assert_eq!(bypassed_override.status, EnvCheckStatus::Ok);
+        assert_eq!(bypassed_override.remediation, None);
     }
 
     fn write_test_fat_binary(dir: &Path) -> (PathBuf, PathBuf) {

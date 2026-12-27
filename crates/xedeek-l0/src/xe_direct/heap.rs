@@ -248,6 +248,12 @@ impl InstructionHeap {
         })
     }
 
+    /// Packet generation of the device owning this heap.
+    #[must_use]
+    pub(crate) fn gen(&self) -> super::device::XeGen {
+        self.bo.gen()
+    }
+
     /// GPU virtual address of the instruction heap base (programmed into `STATE_BASE_ADDRESS`).
     #[must_use]
     pub const fn gpu_va(&self) -> u64 {
