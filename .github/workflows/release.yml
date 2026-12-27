@@ -401,7 +401,11 @@ jobs:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
     needs: [resolve, embed]
-    if: needs.resolve.outputs.should_publish == 'true'
+    if: >-
+      !cancelled() &&
+      needs.resolve.result == 'success' &&
+      needs.embed.result == 'success' &&
+      needs.resolve.outputs.should_publish == 'true'
     permissions:
       contents: write
       id-token: write
