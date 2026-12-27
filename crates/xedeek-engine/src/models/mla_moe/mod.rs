@@ -11,10 +11,15 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::arena_upload::define_arena_workspace;
 use crate::causal_target::{CausalTarget, DevSlice, PrefixRestore};
+use crate::kv::dc_box::{
+    select_pages_dual_channel, ColdBlockKey, ColdBlockRequest, DcBoxColdArchive, DcBoxConfig,
+    DcBoxIndex, DcBoxPageGeometry, PreIoReadPlan,
+};
 use crate::kv::nvme_cache::{
     l1_lcp_prefix_len, restore_arena_segments, save_device_segments, NvmeStateCache, SegmentSrc,
     DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS,
 };
+use crate::kv::KV_PAGE_TOKENS;
 use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
 use crate::models::causal::run_prefill_chunks;
@@ -57,6 +62,8 @@ pub struct MlaLoadOptions {
     pub kv_cache_disk_gb: f64,
     /// Sliding TTL in hours for L2 NVMe prefix cache entries (`<= 0.0` disables expiry).
     pub kv_cache_ttl_hours: f64,
+    /// Optional opt-in `DC-Box` absorbed MLA cold-page pruning configuration (`None` = exact).
+    pub dc_box: Option<DcBoxConfig>,
 }
 
 impl Default for MlaLoadOptions {
@@ -73,7 +80,108 @@ impl Default for MlaLoadOptions {
             kv_cache_dir: None,
             kv_cache_disk_gb: DEFAULT_NVME_CACHE_DISK_GB,
             kv_cache_ttl_hours: DEFAULT_NVME_CACHE_TTL_HOURS,
+            dc_box: None,
         }
+    }
+}
+
+/// Result of one absorbed MLA `DC-Box` cold-page selection and `DirectBlockIo` fetch step.
+#[derive(Debug, Clone)]
+pub struct MlaDcBoxSelection {
+    /// Selected logical page indices (`L0 ∪ top_k_ub ∪ top_k_mid ∪ L1_hot`).
+    pub selected_pages: Vec<usize>,
+    /// Verified cold page payloads fetched via `PreIoReadPlan` + `DirectBlockIo`.
+    pub fetched_cold_pages: Vec<Vec<u8>>,
+}
+
+/// Opt-in absorbed MLA `DC-Box` cold-page selector and `DirectBlockIo` archive controller.
+pub(crate) struct MlaDcBoxState {
+    cfg: DcBoxConfig,
+    pub(crate) index: DcBoxIndex,
+    pub(crate) cold_archive: Option<DcBoxColdArchive>,
+    active_sparse_pos: Vec<Option<usize>>,
+    pub(crate) vram_resident: Vec<Vec<bool>>,
+}
+
+impl MlaDcBoxState {
+    pub(crate) const fn config(&self) -> DcBoxConfig {
+        self.cfg
+    }
+
+    pub(crate) fn active_sparse_pos(&self) -> &[Option<usize>] {
+        &self.active_sparse_pos
+    }
+    pub(crate) fn new(
+        cfg: DcBoxConfig,
+        num_layers: usize,
+        max_ctx: usize,
+        spill_root: Option<&std::path::Path>,
+    ) -> Result<Self, EngineError> {
+        cfg.validate()?;
+        let max_pages = max_ctx.div_ceil(KV_PAGE_TOKENS);
+        let index = DcBoxIndex::new_mla(num_layers, max_pages)?;
+        let cold_archive = spill_root
+            .map(|r| DcBoxColdArchive::new_temp(r, DcBoxPageGeometry::MlaAbsorbed, max_pages))
+            .transpose()?;
+        Ok(Self {
+            cfg,
+            index,
+            cold_archive,
+            active_sparse_pos: vec![None; num_layers],
+            vram_resident: vec![vec![true; max_pages]; num_layers],
+        })
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.index.reset();
+        self.active_sparse_pos.fill(None);
+        for row in &mut self.vram_resident {
+            row.fill(true);
+        }
+    }
+
+    /// Selects absorbed MLA pages via `DC-Box`, fetches any cold pages via `PreIoReadPlan` +
+    /// `DirectBlockIo`, and updates `active_sparse_pos[layer]`.
+    pub(crate) fn plan_layer_decode(
+        &mut self,
+        layer: usize,
+        pos_start: usize,
+        m: usize,
+        q_nope_abs: &[f32],
+        q_pe: &[f32],
+    ) -> Result<Option<MlaDcBoxSelection>, EngineError> {
+        let total_tokens = pos_start + m;
+        if !self.cfg.is_active(total_tokens) {
+            self.active_sparse_pos[layer] = None;
+            return Ok(None);
+        }
+        let total_pages = total_tokens.div_ceil(KV_PAGE_TOKENS);
+        let scores = self
+            .index
+            .score_mla_pages(layer, q_nope_abs, q_pe, total_pages)?;
+        let selected_pages = select_pages_dual_channel(&scores, total_pages, &self.cfg);
+        let first_active = pos_start / KV_PAGE_TOKENS;
+        let prefix_count = selected_pages.iter().filter(|&&p| p < first_active).count();
+        self.active_sparse_pos[layer] =
+            Some(prefix_count * KV_PAGE_TOKENS + (pos_start % KV_PAGE_TOKENS));
+
+        let fetched_cold_pages = if let Some(archive) = self.cold_archive.as_mut() {
+            let reqs: Vec<ColdBlockRequest> = selected_pages
+                .iter()
+                .map(|&p| archive.make_request(0, ColdBlockKey::new(layer as u16, 0, p as u32)))
+                .collect();
+            let resident = &self.vram_resident[layer];
+            let plan = PreIoReadPlan::build(&reqs, |k| {
+                resident.get(k.page_id as usize).copied().unwrap_or(true)
+            });
+            archive.fetch_plan(&plan)?
+        } else {
+            Vec::new()
+        };
+        Ok(Some(MlaDcBoxSelection {
+            selected_pages,
+            fetched_cold_pages,
+        }))
     }
 }
 
@@ -245,9 +353,31 @@ pub struct MlaMoeTarget {
     pub(crate) h_nvme_stage: PinnedHostBuffer,
     pub(crate) cached_tokens: Vec<i32>,
     pub(crate) nvme_cache: NvmeStateCache,
+    pub(crate) dc_box: Option<MlaDcBoxState>,
 }
 
 impl MlaMoeTarget {
+    /// Returns the active opt-in `DC-Box` configuration (`None` = exact full attention).
+    #[must_use]
+    pub fn dc_box_config(&self) -> Option<DcBoxConfig> {
+        self.dc_box.as_ref().map(MlaDcBoxState::config)
+    }
+
+    /// Selects absorbed MLA cold pages via `DC-Box` and fetches non-VRAM pages via `DirectBlockIo`.
+    pub fn prepare_dc_box_decode_layer(
+        &mut self,
+        layer: usize,
+        pos_start: usize,
+        m: usize,
+        q_nope_abs: &[f32],
+        q_pe: &[f32],
+    ) -> Result<Option<MlaDcBoxSelection>, EngineError> {
+        let Some(state) = self.dc_box.as_mut() else {
+            return Ok(None);
+        };
+        state.plan_layer_decode(layer, pos_start, m, q_nope_abs, q_pe)
+    }
+
     /// Model configuration parsed from HuggingFace `config.json`.
     #[must_use]
     pub const fn config(&self) -> &ModelConfig {
@@ -301,6 +431,9 @@ impl CausalTarget for MlaMoeTarget {
     fn reset_state(&mut self) -> Result<(), EngineError> {
         self.moe_exec.flush_and_save(None)?;
         self.cached_tokens.clear();
+        if let Some(dc) = self.dc_box.as_mut() {
+            dc.reset();
+        }
         Ok(())
     }
 

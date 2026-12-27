@@ -378,13 +378,28 @@ fn run_gqa256_step<S: ComputeSink + ?Sized>(
         None,
         (cnt, pos),
     )?;
+    let (attn_kv, attn_pos) = if cnt <= 8 {
+        ctx.kv
+            .sparse_decode_for(kv_layer_idx, slot)
+            .map_or((kv, pos), |s| {
+                (
+                    xedeek_l0::PagedKvBufs {
+                        page_table: s.page_table_addr,
+                        ..kv
+                    },
+                    s.sparse_pos_start,
+                )
+            })
+    } else {
+        (kv, pos)
+    };
     dispatch_gqa_256(
         ctx.catalog,
         sink,
         ctx.cfg,
-        (kv, kv_quant),
+        (attn_kv, kv_quant),
         (q_rot, gate, out, 0),
-        (cnt, pos),
+        (cnt, attn_pos),
         gate_type,
         false,
     )?;

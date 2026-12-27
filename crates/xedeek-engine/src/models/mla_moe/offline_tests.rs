@@ -140,6 +140,15 @@ impl MlaHarness {
         }
     }
     fn run(&mut self, m: usize, pos: usize, pass: MoePass) -> Result<(), EngineError> {
+        self.run_with_sparse(m, pos, pass, None)
+    }
+    fn run_with_sparse(
+        &mut self,
+        m: usize,
+        pos: usize,
+        pass: MoePass,
+        sparse_kv_pos: Option<&[Option<usize>]>,
+    ) -> Result<(), EngineError> {
         let [weight_arena, _, ws_arena] = &mut self.arenas;
         let mut ctx = MlaDispatchCtx {
             catalog: &self.env.catalog,
@@ -149,6 +158,7 @@ impl MlaHarness {
             ws: &self.ws,
             rope_addrs: self.rope,
             prefill_chunk_m: 16,
+            sparse_kv_pos,
         };
         dispatch_mla_layers(
             &self.layers,
@@ -188,4 +198,143 @@ fn mla_moe_modes_and_strict_boundaries() {
         h.run(1, 0, MoePass::Decode),
         ""
     );
+}
+
+fn populate_mla_dc_box_state(
+    dc_cfg: DcBoxConfig,
+    num_layers: usize,
+    total_pages: usize,
+    needle_page: usize,
+) -> (MlaDcBoxState, Vec<f32>, Vec<f32>, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = MlaDcBoxState::new(
+        dc_cfg,
+        num_layers,
+        total_pages * KV_PAGE_TOKENS,
+        Some(tmp.path()),
+    )
+    .unwrap();
+    let q_nope: Vec<f32> = (0..4 * MLA_KV_LORA_RANK)
+        .map(|i| if (i % 2) == 0 { 0.5 } else { -0.5 })
+        .collect();
+    let q_pe: Vec<f32> = (0..4 * MLA_ROPE_DIM)
+        .map(|i| if (i % 2) == 0 { 0.4 } else { -0.4 })
+        .collect();
+    let [c_b, sc_b, pe_b] = DcBoxPageGeometry::mla_plane_bytes();
+    for l in 0..num_layers {
+        for p in 0..total_pages {
+            let mut c_kv = vec![0.01f32; KV_PAGE_TOKENS * MLA_KV_LORA_RANK];
+            let mut k_pe = vec![0.01f32; KV_PAGE_TOKENS * MLA_ROPE_DIM];
+            if p == needle_page {
+                for d in 0..MLA_KV_LORA_RANK {
+                    c_kv[d] = q_nope[d] * 3.0;
+                }
+                for d in 0..MLA_ROPE_DIM {
+                    k_pe[d] = q_pe[d] * 3.0;
+                }
+            }
+            state.index.update_mla_page(l, p, &c_kv, &k_pe).unwrap();
+            if p == needle_page {
+                let archive = state.cold_archive.as_mut().unwrap();
+                let key = ColdBlockKey::new(l as u16, 0, p as u32);
+                archive
+                    .write_mla_page(
+                        key,
+                        [&vec![0x5Au8; c_b], &vec![0xA5u8; sc_b], &vec![0x3Cu8; pe_b]],
+                    )
+                    .unwrap();
+                state.vram_resident[l][p] = false;
+            }
+        }
+    }
+    (state, q_nope, q_pe, tmp)
+}
+
+fn assert_mla_decode_positions(
+    env: &SyntheticModelHarness,
+    start: usize,
+    exp_write_pos: i32,
+    exp_decode_pos: i32,
+) {
+    let read_i32 = |b: &[u8], off: usize| i32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+    let mut writes = 0usize;
+    let mut decodes = 0usize;
+    for l in &env.sink.launches()[start..] {
+        if l.kernel_name.contains("mla_rope_kv_write") {
+            let b = l.pod_bytes(0).unwrap();
+            assert_eq!(
+                read_i32(
+                    b,
+                    core::mem::offset_of!(xedeek_l0::MlaRopeKvWriteParams, pos_start)
+                ),
+                exp_write_pos
+            );
+            writes += 1;
+        } else if l.kernel_name.contains("mla_absorbed_decode") {
+            let b = l.pod_bytes(0).unwrap();
+            assert_eq!(
+                read_i32(
+                    b,
+                    core::mem::offset_of!(xedeek_l0::MlaAbsorbedDecodeParams, pos_start)
+                ),
+                exp_decode_pos
+            );
+            decodes += 1;
+        }
+    }
+    assert!(writes > 0 && decodes > 0);
+}
+
+#[test]
+fn mla_moe_dc_box_absorbed_cold_page_selection_strict() {
+    let mut h = MlaHarness::open();
+    let total_pages = 16usize;
+    let pos_long = (total_pages - 1) * KV_PAGE_TOKENS + 11;
+    let dc_cfg = DcBoxConfig {
+        min_context_tokens: 512,
+        sink_pages: 1,
+        local_window_pages: 2,
+        top_k_ub: 2,
+        top_k_mid: 1,
+    };
+    let (mut state, q_nope, q_pe, _tmp) = populate_mla_dc_box_state(dc_cfg, 2, total_pages, 6);
+
+    // Below `min_context_tokens`: exact path (no pruning).
+    assert!(state
+        .plan_layer_decode(0, 128, 1, &q_nope, &q_pe)
+        .unwrap()
+        .is_none());
+
+    // Above `min_context_tokens`: recalls cold needle page 6 and fetches it via DirectBlockIo.
+    let sel0 = state
+        .plan_layer_decode(0, pos_long, 1, &q_nope, &q_pe)
+        .unwrap()
+        .unwrap();
+    let sel1 = state
+        .plan_layer_decode(1, pos_long, 1, &q_nope, &q_pe)
+        .unwrap()
+        .unwrap();
+    assert!(sel0.selected_pages.contains(&6) && sel1.selected_pages.contains(&6));
+    assert_eq!(
+        (sel0.fetched_cold_pages.len(), sel1.fetched_cold_pages.len()),
+        (1, 1)
+    );
+    let exp_sparse_pos = state.active_sparse_pos()[0].unwrap();
+    assert!(exp_sparse_pos < pos_long);
+
+    // Default disabled (`None`): full true `pos_start` for both KV write and absorbed decode.
+    let s0 = h.env.sink.launch_count();
+    h.run(1, pos_long, MoePass::Decode).unwrap();
+    assert_mla_decode_positions(&h.env, s0, pos_long as i32, pos_long as i32);
+
+    // Enabled above threshold: KV write uses true `pos_start`, absorbed decode uses sparse count.
+    let s1 = h.env.sink.launch_count();
+    h.run_with_sparse(
+        1,
+        pos_long,
+        MoePass::Decode,
+        Some(state.active_sparse_pos()),
+    )
+    .unwrap();
+    assert_mla_decode_positions(&h.env, s1, pos_long as i32, exp_sparse_pos as i32);
 }

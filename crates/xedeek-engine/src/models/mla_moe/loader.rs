@@ -25,7 +25,7 @@ use crate::moe::{
 use crate::EngineError;
 
 use super::{
-    mla_ws_spec, MlaChannelMixer, MlaKvLayerSlices, MlaKvLayerSpec, MlaLayerWeights,
+    mla_ws_spec, MlaChannelMixer, MlaDcBoxState, MlaKvLayerSlices, MlaKvLayerSpec, MlaLayerWeights,
     MlaLoadOptions, MlaMlpWeights, MlaMoeFfnWeights, MlaMoeTarget, MlaWsSlices,
     MLA_KV_BYTES_PER_TOK_LAYER, MLA_KV_GROUPS, MLA_KV_LORA_RANK, MLA_ROPE_DIM,
 };
@@ -579,6 +579,17 @@ impl MlaMoeTarget {
             opts.kv_cache_ttl_hours,
             fp,
         )?;
+        let dc_box = opts
+            .dc_box
+            .map(|dc_cfg| {
+                MlaDcBoxState::new(
+                    dc_cfg,
+                    cfg.num_hidden_layers as usize,
+                    max_ctx,
+                    opts.kv_cache_dir.as_deref(),
+                )
+            })
+            .transpose()?;
         Ok(Self {
             cfg,
             model_name,
@@ -603,6 +614,7 @@ impl MlaMoeTarget {
             h_nvme_stage,
             cached_tokens: Vec::new(),
             nvme_cache,
+            dc_box,
         })
     }
 }

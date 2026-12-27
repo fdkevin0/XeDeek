@@ -35,9 +35,9 @@ use crate::EngineError;
 use super::gdn::load_gqa256_mixer_pass;
 use super::moe_budget::{projection_bytes, resolve_vram_budget};
 use super::types::{
-    plan_to_paged_config, PagedCausalOptions, PagedCausalTarget, PagedCausalWorkspace,
-    PagedChannelMixer, PagedLayerWeights, PagedPlanMeta, PagedTokenMixer, PagedWsFlags,
-    MAX_GDN_BATCH_SIZE, MAX_PAGED_CAUSAL_BATCH_SIZE,
+    plan_to_paged_config, DcBoxPagedState, PagedCausalOptions, PagedCausalTarget,
+    PagedCausalWorkspace, PagedChannelMixer, PagedLayerWeights, PagedPlanMeta, PagedTokenMixer,
+    PagedWsFlags, MAX_GDN_BATCH_SIZE, MAX_PAGED_CAUSAL_BATCH_SIZE,
 };
 
 struct ProbedMoeLayout {
@@ -306,6 +306,24 @@ impl PagedCausalTarget {
             max_slots,
             total_kv_pages,
         )?;
+        let dc_box = opts
+            .dc_box
+            .map(|dc_cfg| {
+                DcBoxPagedState::allocate(
+                    &ctx,
+                    dc_cfg,
+                    opts.kv_quant,
+                    (
+                        meta.num_kv_layers.max(1),
+                        cfg.num_key_value_heads as usize,
+                        cfg.head_dim as usize,
+                        max_ctx.div_ceil(KV_PAGE_TOKENS),
+                        max_slots,
+                    ),
+                    opts.kv_cache_dir.as_deref(),
+                )
+            })
+            .transpose()?;
         let (d_gdn_conv_states, d_gdn_rec_states, gdn_stage_b) =
             alloc_gdn_slot_states(&ctx, list, &cfg, meta.num_gdn_layers, max_slots)?;
         let (ws_arena, ws) = PagedCausalWorkspace::allocate(
@@ -384,6 +402,7 @@ impl PagedCausalTarget {
             (up.arena.total_allocated_bytes() + ws_arena.total_allocated_bytes() + gdn_vram) as u64
                 + ws.extra_vram_bytes()
                 + kv.vram_bytes()
+                + dc_box.as_ref().map_or(0, DcBoxPagedState::vram_bytes)
                 + lm_head.vram_bytes();
         let moe_layer_indices = up
             .layers
@@ -414,6 +433,7 @@ impl PagedCausalTarget {
             final_norm: up.final_norm,
             lm_head,
             kv,
+            dc_box,
             nvme_cache,
             eagle3: None,
             eagle3_nvme: None,
@@ -498,6 +518,9 @@ fn validate_options(opts: &PagedCausalOptions) -> Result<(), EngineError> {
         return Err(EngineError::InvalidInput(
             "invalid PagedCausalOptions bounds (max_ctx/prefill_chunk_m must be > 0, moe_top_p in 0..=1)".into(),
         ));
+    }
+    if let Some(dc_cfg) = opts.dc_box {
+        dc_cfg.validate()?;
     }
     Ok(())
 }

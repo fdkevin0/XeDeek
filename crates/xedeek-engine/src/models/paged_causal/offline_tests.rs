@@ -7,7 +7,11 @@ use xedeek_l0::{ComputeSink, DeviceArena};
 
 use crate::causal_target::{DevSlice, ExpertQuant};
 use crate::gdn::gdn_slot_state_bytes;
-use crate::kv::paged::{KvPageLayout, PagedKvLayer, PagedKvView};
+use crate::kv::dc_box::{
+    compact_sparse_page_table, select_pages_dual_channel, DcBoxConfig, DcBoxIndex,
+};
+use crate::kv::paged::{KvPageLayout, PagedKvLayer, PagedKvView, SparsePageDispatch};
+use crate::kv::KV_PAGE_TOKENS;
 use crate::linear_dispatch::WeightQuant;
 use crate::model_loader::{DenseMlpWeights, QkvWeight};
 use crate::models::offline_harness::*;
@@ -203,6 +207,15 @@ impl PagedHarness {
         }
     }
     fn run(&mut self, m: usize, mode: PagedExecMode<'_>, pass: MoePass) -> Result<(), EngineError> {
+        self.run_with_sparse(m, mode, pass, None)
+    }
+    fn run_with_sparse(
+        &mut self,
+        m: usize,
+        mode: PagedExecMode<'_>,
+        pass: MoePass,
+        sparse_decode: Option<&[Option<SparsePageDispatch>]>,
+    ) -> Result<(), EngineError> {
         let [weight_arena, _, ws_arena] = &mut self.arenas;
         let mut ctx = PagedDispatchCtx {
             catalog: &self.env.catalog,
@@ -212,7 +225,8 @@ impl PagedHarness {
             ws: &self.ws,
             nvfp4_seq: None,
             rope_addrs: self.rope,
-            kv: PagedKvView::from_parts(&self.kv_layers, &self.pt_addrs, self.kv_quant),
+            kv: PagedKvView::from_parts(&self.kv_layers, &self.pt_addrs, self.kv_quant)
+                .with_sparse_decode(sparse_decode),
             gdn_conv_addrs: &self.gdn.0,
             gdn_rec_addrs: &self.gdn.1,
             spec_rollback: None,
@@ -392,5 +406,287 @@ fn hybrid_moe_modes_strict() {
         h.sgl(16, 0, MoePass::Prefill),
         "xmx_prefill_forward_impl prefill_hot_meta gate_up_swiglu_grouped",
         ""
+    );
+}
+
+fn build_dc_box_sparse_override(
+    num_kv_layers: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    pos_start: usize,
+    dc_cfg: &DcBoxConfig,
+    sparse_pt_addr: u64,
+) -> Vec<Option<SparsePageDispatch>> {
+    let total_tokens = pos_start + 1;
+    let total_pages = total_tokens.div_ceil(KV_PAGE_TOKENS);
+    let mut index =
+        DcBoxIndex::new_gqa(num_kv_layers, num_kv_heads, head_dim, total_pages).unwrap();
+    let full_pt: Vec<i32> = (0..total_pages as i32).collect();
+    let mut q_heads = vec![0.0f32; num_kv_heads * head_dim];
+    for (i, v) in q_heads.iter_mut().enumerate() {
+        *v = if (i % 2) == 0 { 0.5 } else { -0.5 };
+    }
+    let mut out = vec![None; num_kv_layers * 2];
+    if !dc_cfg.is_active(total_tokens) {
+        return out;
+    }
+    for l in 0..num_kv_layers {
+        for p in 0..total_pages {
+            for kvh in 0..num_kv_heads {
+                let mut keys = vec![0.02f32; KV_PAGE_TOKENS * head_dim];
+                if p == 5 && kvh == 0 {
+                    for d in 0..head_dim {
+                        keys[d] = q_heads[d] * 4.0;
+                    }
+                }
+                index.update_gqa_page(l, kvh, p, &keys).unwrap();
+            }
+        }
+        let scores = index.score_gqa_pages(l, &q_heads, total_pages).unwrap();
+        let selected = select_pages_dual_channel(&scores, total_pages, dc_cfg);
+        assert!(selected.contains(&5), "DC-Box must recall needle page 5");
+        let compacted = compact_sparse_page_table(&full_pt, &selected, pos_start, 1).unwrap();
+        assert!(compacted.sparse_pos_start < pos_start);
+        out[l * 2] = Some(SparsePageDispatch {
+            page_table_addr: sparse_pt_addr,
+            sparse_pos_start: compacted.sparse_pos_start as i32,
+        });
+    }
+    out
+}
+
+fn pod_u64(bytes: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+}
+
+fn pod_i32(bytes: &[u8], off: usize) -> i32 {
+    i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+}
+
+fn assert_gqa128_decode_pt_and_pos(
+    env: &SyntheticModelHarness,
+    start: usize,
+    exp_write_pt: u64,
+    exp_write_pos: i32,
+    exp_read_pt: u64,
+    exp_read_pos: i32,
+) {
+    let mut writes = 0usize;
+    let mut reads = 0usize;
+    for l in &env.sink.launches()[start..] {
+        if l.kernel_name.contains("qknorm_rope_kvwrite") {
+            let b = l.pod_bytes(0).unwrap();
+            assert_eq!(
+                pod_u64(
+                    b,
+                    core::mem::offset_of!(xedeek_l0::FusedQknormRopeKvwriteParams, page_table)
+                ),
+                exp_write_pt
+            );
+            assert_eq!(
+                pod_i32(
+                    b,
+                    core::mem::offset_of!(xedeek_l0::FusedQknormRopeKvwriteParams, pos_start_imm)
+                ),
+                exp_write_pos
+            );
+            writes += 1;
+        } else if l.kernel_name.contains("gqa_flash_decoding") {
+            let b = l.pod_bytes(0).unwrap();
+            assert_eq!(
+                pod_u64(
+                    b,
+                    core::mem::offset_of!(xedeek_l0::GqaFlashDecodeParams, page_table)
+                ),
+                exp_read_pt
+            );
+            assert_eq!(
+                pod_i32(
+                    b,
+                    core::mem::offset_of!(xedeek_l0::GqaFlashDecodeParams, pos_start_imm)
+                ),
+                exp_read_pos
+            );
+            reads += 1;
+        }
+    }
+    assert!(writes > 0 && reads > 0);
+}
+
+fn assert_gqa256_decode_pt_and_pos(
+    env: &SyntheticModelHarness,
+    start: usize,
+    exp_write_pt: u64,
+    exp_write_pos: i32,
+    exp_read_pt: u64,
+    exp_read_pos: i32,
+) {
+    let mut writes = 0usize;
+    let mut reads = 0usize;
+    for l in &env.sink.launches()[start..] {
+        if l.kernel_name.contains("qknorm_prope_kvwrite") {
+            let b = l.pod_bytes(0).unwrap();
+            assert_eq!(
+                pod_u64(
+                    b,
+                    core::mem::offset_of!(xedeek_l0::QknormPropeKvwriteParams, page_table)
+                ),
+                exp_write_pt
+            );
+            assert_eq!(
+                pod_i32(
+                    b,
+                    core::mem::offset_of!(xedeek_l0::QknormPropeKvwriteParams, pos_start_imm)
+                ),
+                exp_write_pos
+            );
+            writes += 1;
+        } else if l.kernel_name.contains("gqa_decode_256") {
+            let b = l.pod_bytes(0).unwrap();
+            assert_eq!(
+                pod_u64(
+                    b,
+                    core::mem::offset_of!(xedeek_l0::Gqa256Params, page_table)
+                ),
+                exp_read_pt
+            );
+            assert_eq!(
+                pod_i32(
+                    b,
+                    core::mem::offset_of!(xedeek_l0::Gqa256Params, pos_start_imm)
+                ),
+                exp_read_pos
+            );
+            reads += 1;
+        }
+    }
+    assert!(writes > 0 && reads > 0);
+}
+
+#[test]
+fn paged_causal_dc_box_sparse_decode_gqa128_strict() {
+    let mut h = PagedHarness::open(&base_cfg(
+        ModelFamily::Qwen3Dense,
+        [2, 512, 1024, 4, 2, 128, 1024],
+    ));
+    h.kv_quant = KvQuantMode::K8V4;
+    let sparse_pt = h.env.alloc("sparse_pt", 64 * 4);
+    let pos_long = 15 * KV_PAGE_TOKENS + 9;
+    let dc_cfg = DcBoxConfig {
+        min_context_tokens: 512,
+        sink_pages: 1,
+        local_window_pages: 2,
+        top_k_ub: 2,
+        top_k_mid: 1,
+    };
+
+    // Default disabled (`None`): full page table & true pos_start.
+    let s0 = h.env.sink.launch_count();
+    h.sgl(1, pos_long, MoePass::Decode).unwrap();
+    assert_gqa128_decode_pt_and_pos(
+        &h.env,
+        s0,
+        h.pt_addrs[0],
+        pos_long as i32,
+        h.pt_addrs[0],
+        pos_long as i32,
+    );
+
+    // Opt-in below `min_context_tokens`: exact fallback to full page table.
+    let pos_short = 3 * KV_PAGE_TOKENS + 5;
+    let below = build_dc_box_sparse_override(2, 2, 128, pos_short, &dc_cfg, sparse_pt);
+    let s1 = h.env.sink.launch_count();
+    h.run_with_sparse(
+        1,
+        PagedExecMode::Single {
+            slot: 0,
+            pos_start: pos_short,
+            capture_aux: false,
+            record_replay: false,
+        },
+        MoePass::Decode,
+        Some(&below),
+    )
+    .unwrap();
+    assert_gqa128_decode_pt_and_pos(
+        &h.env,
+        s1,
+        h.pt_addrs[0],
+        pos_short as i32,
+        h.pt_addrs[0],
+        pos_short as i32,
+    );
+
+    // Opt-in above `min_context_tokens`: full KV write + compacted sparse FlashDecoding.
+    let active = build_dc_box_sparse_override(2, 2, 128, pos_long, &dc_cfg, sparse_pt);
+    let exp_sparse_pos = active[0].unwrap().sparse_pos_start;
+    let s2 = h.env.sink.launch_count();
+    h.run_with_sparse(
+        1,
+        PagedExecMode::Single {
+            slot: 0,
+            pos_start: pos_long,
+            capture_aux: false,
+            record_replay: false,
+        },
+        MoePass::Decode,
+        Some(&active),
+    )
+    .unwrap();
+    assert_gqa128_decode_pt_and_pos(
+        &h.env,
+        s2,
+        h.pt_addrs[0],
+        pos_long as i32,
+        sparse_pt,
+        exp_sparse_pos,
+    );
+}
+
+#[test]
+fn paged_causal_dc_box_sparse_decode_gqa256_strict() {
+    let mut cfg256 = base_cfg(ModelFamily::Qwen38Dense, [2, 512, 1024, 4, 2, 256, 1024]);
+    cfg256.mixer.full_attn_stride = 2;
+    cfg256.mixer.partial_rotary_dim = 64;
+    cfg256.mixer.has_qk_norm = true;
+    cfg256.mixer.attn_gate_type = AttnGateType::Swish;
+    cfg256.mixer.gdn_gate_type = AttnGateType::Swish;
+    cfg256.mixer.gdn_num_k_heads = 4;
+    cfg256.mixer.gdn_num_v_heads = 8;
+    cfg256.mixer.gdn_head_dim = 128;
+    cfg256.mixer.gdn_conv_k = 4;
+    let mut h256 = PagedHarness::open(&cfg256);
+    h256.kv_quant = KvQuantMode::K8V4;
+    let sparse_pt256 = h256.env.alloc("sparse_pt_256", 64 * 4);
+    let pos_long = 15 * KV_PAGE_TOKENS + 9;
+    let dc_cfg = DcBoxConfig {
+        min_context_tokens: 512,
+        sink_pages: 1,
+        local_window_pages: 2,
+        top_k_ub: 2,
+        top_k_mid: 1,
+    };
+    let active256 = build_dc_box_sparse_override(1, 2, 256, pos_long, &dc_cfg, sparse_pt256);
+    let exp_pos256 = active256[0].unwrap().sparse_pos_start;
+    let s3 = h256.env.sink.launch_count();
+    h256.run_with_sparse(
+        1,
+        PagedExecMode::Single {
+            slot: 0,
+            pos_start: pos_long,
+            capture_aux: false,
+            record_replay: false,
+        },
+        MoePass::Decode,
+        Some(&active256),
+    )
+    .unwrap();
+    assert_gqa256_decode_pt_and_pos(
+        &h256.env,
+        s3,
+        h256.pt_addrs[0],
+        pos_long as i32,
+        sparse_pt256,
+        exp_pos256,
     );
 }

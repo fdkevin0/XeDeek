@@ -22,10 +22,15 @@ use crate::causal_target::{
 };
 use crate::drafters::eagle3::Eagle3Drafter;
 use crate::gdn::{gdn_layer_state_bytes, GdnLayerWeights};
+use crate::kv::dc_box::{
+    compact_sparse_page_table, select_pages_dual_channel, ColdBlockKey, ColdBlockRequest,
+    DcBoxColdArchive, DcBoxConfig, DcBoxIndex, DcBoxPageGeometry, PreIoReadPlan,
+};
 use crate::kv::nvme_cache::{
     NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS,
 };
-use crate::kv::paged::{PagedKvDevice, PagedKvView};
+use crate::kv::paged::{PagedKvDevice, PagedKvView, SparsePageDispatch};
+use crate::kv::KV_PAGE_TOKENS;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::lm_head::LmHeadDevice;
 use crate::model_loader::{upload_rope_tables_buf, DenseMlpWeights, QkvWeight};
@@ -76,6 +81,8 @@ pub struct PagedCausalOptions {
     pub moe_top_p: f32,
     /// Minimum active experts retained when dynamic `moe_top_p < 1.0`.
     pub moe_min_k: usize,
+    /// Optional opt-in `DC-Box` sparse decoding & cold-page pruning configuration (`None` = exact).
+    pub dc_box: Option<DcBoxConfig>,
 }
 
 impl Default for PagedCausalOptions {
@@ -98,7 +105,143 @@ impl Default for PagedCausalOptions {
             enable_eplb: true,
             moe_top_p: 1.0,
             moe_min_k: 0,
+            dc_box: None,
         }
+    }
+}
+
+/// Runtime state for opt-in `DC-Box` sparse GQA decoding and NVMe cold-page pruning.
+pub(crate) struct DcBoxPagedState {
+    cfg: DcBoxConfig,
+    index: DcBoxIndex,
+    cold_archive: Option<DcBoxColdArchive>,
+    num_kv_layers: usize,
+    max_slots: usize,
+    sparse_pts: Vec<(DeviceBuffer, PinnedHostBuffer)>,
+    active_dispatch: Vec<Option<SparsePageDispatch>>,
+    vram_resident: Vec<Vec<bool>>,
+}
+
+impl DcBoxPagedState {
+    pub(crate) fn allocate(
+        ctx: &L0Context,
+        cfg: DcBoxConfig,
+        kv_quant: KvQuantMode,
+        dims: (usize, usize, usize, usize, usize),
+        spill_root: Option<&std::path::Path>,
+    ) -> Result<Self, EngineError> {
+        cfg.validate()?;
+        let (num_kv_layers, num_kv_heads, head_dim, max_pages, max_slots) = dims;
+        let index = DcBoxIndex::new_gqa(num_kv_layers, num_kv_heads, head_dim, max_pages)?;
+        let geom = DcBoxPageGeometry::Gqa {
+            kv_quant,
+            num_kv_heads,
+            head_dim,
+        };
+        let cold_archive = spill_root
+            .map(|root| DcBoxColdArchive::new_temp(root, geom, max_pages))
+            .transpose()?;
+        let pt_bytes = max_pages.max(1) * 4;
+        let total_entries = num_kv_layers * max_slots;
+        let mut sparse_pts = Vec::with_capacity(total_entries);
+        for _ in 0..total_entries {
+            sparse_pts.push((
+                DeviceBuffer::alloc_aligned(ctx, pt_bytes)?,
+                PinnedHostBuffer::alloc_aligned(ctx, pt_bytes)?,
+            ));
+        }
+        Ok(Self {
+            cfg,
+            index,
+            cold_archive,
+            num_kv_layers,
+            max_slots,
+            sparse_pts,
+            active_dispatch: vec![None; total_entries],
+            vram_resident: vec![vec![true; max_pages]; num_kv_layers],
+        })
+    }
+
+    pub(crate) const fn config(&self) -> DcBoxConfig {
+        self.cfg
+    }
+
+    pub(crate) fn apply_view<'a>(&'a self, view: PagedKvView<'a>, m: usize) -> PagedKvView<'a> {
+        if m <= 8 {
+            view.with_sparse_decode(Some(&self.active_dispatch))
+        } else {
+            view
+        }
+    }
+
+    pub(crate) fn vram_bytes(&self) -> u64 {
+        self.sparse_pts.iter().map(|(d, _)| d.len() as u64).sum()
+    }
+
+    pub(crate) fn truncate_and_clear(&mut self, valid_tokens: usize) {
+        self.index.truncate_to_tokens(valid_tokens);
+        self.active_dispatch.fill(None);
+    }
+
+    pub(crate) fn clear_slot(&mut self, slot: usize) {
+        if slot >= self.max_slots {
+            return;
+        }
+        for l in 0..self.num_kv_layers {
+            self.active_dispatch[l * self.max_slots + slot] = None;
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.index.reset();
+        self.active_dispatch.fill(None);
+        for row in &mut self.vram_resident {
+            row.fill(true);
+        }
+    }
+
+    /// Selects active pages via `DC-Box` (`UB ∪ Midpoint`), fetches any non-VRAM cold pages via
+    /// [`PreIoReadPlan`] + [`DcBoxColdArchive`], compacts the physical page table, and uploads it.
+    pub(crate) fn prepare_layer_slot(
+        &mut self,
+        list: &mut ImmediateList,
+        (layer, slot, pos_start, m): (usize, usize, usize, usize),
+        q_heads: &[f32],
+        full_page_table: &[i32],
+    ) -> Result<Option<Vec<Vec<u8>>>, EngineError> {
+        let entry = layer * self.max_slots + slot;
+        let total_tokens = pos_start + m;
+        if !self.cfg.is_active(total_tokens) {
+            self.active_dispatch[entry] = None;
+            return Ok(None);
+        }
+        let total_pages = total_tokens.div_ceil(KV_PAGE_TOKENS);
+        let scores = self.index.score_gqa_pages(layer, q_heads, total_pages)?;
+        let selected = select_pages_dual_channel(&scores, total_pages, &self.cfg);
+        let fetched = if let Some(archive) = self.cold_archive.as_mut() {
+            let reqs: Vec<ColdBlockRequest> = selected
+                .iter()
+                .map(|&p| archive.make_request(slot, ColdBlockKey::new(layer as u16, 0, p as u32)))
+                .collect();
+            let vram = &self.vram_resident[layer];
+            let plan = PreIoReadPlan::build(&reqs, |k| {
+                vram.get(k.page_id as usize).copied().unwrap_or(true)
+            });
+            archive.fetch_plan(&plan)?
+        } else {
+            Vec::new()
+        };
+        let compacted = compact_sparse_page_table(full_page_table, &selected, pos_start, m)?;
+        let (d_pt, h_pt) = &mut self.sparse_pts[entry];
+        let bytes = compacted.physical_page_table.len() * 4;
+        h_pt.as_bytes_mut()[..bytes]
+            .copy_from_slice(bytemuck::cast_slice(&compacted.physical_page_table));
+        list.copy_h2d_at(d_pt, 0, h_pt, 0, bytes, None, &[])?;
+        self.active_dispatch[entry] = Some(SparsePageDispatch {
+            page_table_addr: d_pt.device_addr(),
+            sparse_pos_start: compacted.sparse_pos_start as i32,
+        });
+        Ok(Some(fetched))
     }
 }
 
@@ -511,6 +654,7 @@ pub struct PagedCausalTarget {
     pub(crate) final_norm: DevSlice,
     pub(crate) lm_head: LmHeadDevice,
     pub(crate) kv: PagedKvDevice,
+    pub(crate) dc_box: Option<DcBoxPagedState>,
     pub(crate) nvme_cache: NvmeStateCache,
     pub(crate) eagle3: Option<Box<(Eagle3Drafter, SpecDecodeConfig)>>,
     pub(crate) eagle3_nvme: Option<NvmeStateCache>,

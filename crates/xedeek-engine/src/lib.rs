@@ -71,6 +71,11 @@ pub use flash_next::model_types::{FlashNextLoadOptions, PleRamQuant};
 pub use flash_next::prefill::prefill_tokens;
 pub use flash_next::runtime_ops::reset_states;
 pub use flash_next_actor::FlashNextRunner;
+pub use kv::dc_box::{
+    compact_sparse_page_table, select_pages_dual_channel, ColdBlockKey, ColdBlockRequest,
+    CompactedSparsePageTable, DcBoxColdArchive, DcBoxConfig, DcBoxIndex, DcBoxPageGeometry,
+    DcBoxSelectionStats, PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource,
+};
 pub use kv::paged::{KvPageLayout, KvSlotAllocator};
 pub use kv::tiered::{
     gather_host_kv_tokens, host_sparse_kv_vram_cap_for_layers, HostSparseKvPlan,

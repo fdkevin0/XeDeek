@@ -269,6 +269,7 @@ fn dispatch_paged_gqa_128_slot<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
     kv: PagedKvView<'_>,
+    layer: usize,
     ctx: &Gqa128KvCtx,
     slot_pos_count: (usize, i32, i32),
     addrs: (u64, u64, u64),
@@ -301,6 +302,9 @@ fn dispatch_paged_gqa_128_slot<S: ComputeSink + ?Sized>(
         ctx.kv_quant,
     )?;
     if count <= 8 {
+        let (attn_pt, attn_pos) = kv
+            .sparse_decode_for(layer, slot)
+            .map_or((pt, pos), |s| (s.page_table_addr, s.sparse_pos_start));
         attn.gqa_flash_decoding(
             sink,
             &xedeek_l0::GqaFlashDecodeParams {
@@ -309,10 +313,10 @@ fn dispatch_paged_gqa_128_slot<S: ComputeSink + ?Sized>(
                 k_scales: ctx.ks,
                 v_pages: ctx.vp,
                 v_scales: ctx.vs,
-                page_table: pt,
+                page_table: attn_pt,
                 attn_out: out_a,
                 m: count,
-                pos_start_imm: pos,
+                pos_start_imm: attn_pos,
                 n_heads: ctx.n_heads,
                 n_kv_heads: ctx.n_kv,
                 ..Default::default()
@@ -416,6 +420,7 @@ pub(crate) fn dispatch_paged_gqa_128_block<S: ComputeSink + ?Sized>(
             catalog,
             sink,
             kv,
+            layer,
             &ctx,
             (slot, pos_start as i32, m_i32),
             (qkv_base, qrot_base, out_base),
@@ -427,6 +432,7 @@ pub(crate) fn dispatch_paged_gqa_128_block<S: ComputeSink + ?Sized>(
                     catalog,
                     sink,
                     kv,
+                    layer,
                     &ctx,
                     (slots[i], positions[i] as i32, 1),
                     (qkv_base + dqkv, qrot_base + dq, out_base + dq),

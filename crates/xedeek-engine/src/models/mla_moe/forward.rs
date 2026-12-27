@@ -69,6 +69,7 @@ pub(crate) struct MlaDispatchCtx<'a> {
     pub(crate) ws: &'a MlaWsSlices,
     pub(crate) rope_addrs: (u64, u64),
     pub(crate) prefill_chunk_m: usize,
+    pub(crate) sparse_kv_pos: Option<&'a [Option<usize>]>,
 }
 
 impl MlaDispatchCtx<'_> {
@@ -126,14 +127,14 @@ pub(crate) fn dispatch_mla_layers<B: MlaLayerBackend>(
     );
     let supports_unabsorbed = (dn == 192 && dv == 256) || (dn == 128 && dv == 128);
     let (m_i32, ws) = (m as i32, *ctx.ws);
-    for lw in layers {
+    for (layer_idx, lw) in layers.iter().enumerate() {
         {
             let sink = backend.compute_sink()?;
             run_mla_qkv_rope(ctx, sink, lw, pos_start, m)?;
             if m > 8 && supports_unabsorbed {
                 run_mla_unabsorbed_prefill(ctx, sink, lw, pos_start, m)?;
             } else {
-                run_mla_absorbed_attn(ctx, sink, lw, pos_start, m)?;
+                run_mla_absorbed_attn(ctx, sink, lw, layer_idx, pos_start, m)?;
             }
             ctx.lin(sink, &lw.o_proj, (ws.d_o_h, ws.d_residual), true, m_i32)?;
             ctx.norm(sink, (ws.d_residual, lw.post_norm, ws.d_norm), (m_i32, h))?;
@@ -311,6 +312,7 @@ fn run_mla_absorbed_attn<S: ComputeSink + ?Sized>(
     ctx: &MlaDispatchCtx<'_>,
     sink: &mut S,
     lw: &MlaLayerWeights,
+    layer_idx: usize,
     pos_start: usize,
     m: usize,
 ) -> Result<(), EngineError> {
@@ -335,6 +337,10 @@ fn run_mla_absorbed_attn<S: ComputeSink + ?Sized>(
         &[],
     )?;
     if m <= 8 {
+        let eff_pos = ctx
+            .sparse_kv_pos
+            .and_then(|v| v.get(layer_idx).copied().flatten())
+            .unwrap_or(pos_start);
         let p = MlaAbsorbedDecodeParams {
             q_abs: ws.d_q_abs.addr(),
             q_b: ws.d_q_b.addr(),
@@ -346,8 +352,8 @@ fn run_mla_absorbed_attn<S: ComputeSink + ?Sized>(
             part_m: ws.d_part_m.addr(),
             part_l: ws.d_part_l.addr(),
             n_heads: nh,
-            pos_start: pos_start as i32,
-            num_splits: MlaKernels::choose_num_splits(pos_start + m, m),
+            pos_start: eff_pos as i32,
+            num_splits: MlaKernels::choose_num_splits(eff_pos + m, m),
             d_nope: dn,
             softmax_scale: scale,
             ..Default::default()
@@ -483,6 +489,11 @@ impl MlaMoeTarget {
             ws: &self.ws,
             rope_addrs,
             prefill_chunk_m: self.prefill_chunk_m,
+            sparse_kv_pos: self
+                .dc_box
+                .as_ref()
+                .filter(|_| m <= 8)
+                .map(super::MlaDcBoxState::active_sparse_pos),
         };
         let mut backend = LiveMlaBackend {
             runtime: &mut self.runtime,

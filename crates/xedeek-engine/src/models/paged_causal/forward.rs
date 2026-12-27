@@ -9,6 +9,7 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 use crate::causal_target::{AuxCaptureBuf, DFlashTargetRef, DevSlice, PrefixRestore, MAX_VERIFY_M};
 use crate::drafters::eagle3::{Eagle3Drafter, Eagle3Exec, EAGLE_CHUNK_M};
 use crate::drafters::eagle3_spec::{Eagle3PrefillResult, Eagle3Target};
+use crate::kv::dc_box::DcBoxConfig;
 use crate::kv::nvme_cache::{
     restore_paged_kv_nvme_slot, restore_paged_kv_with_buffers, save_device_segments,
     save_paged_kv_nvme_slot, NvmeStateCache, SegmentSrc,
@@ -100,6 +101,32 @@ impl PagedCausalTarget {
         }
     }
 
+    /// Returns the active opt-in `DC-Box` sparse decoding configuration (`None` = exact).
+    #[must_use]
+    pub fn dc_box_config(&self) -> Option<DcBoxConfig> {
+        self.dc_box
+            .as_ref()
+            .map(super::types::DcBoxPagedState::config)
+    }
+
+    /// Prepares the compacted sparse page table (and fetches any NVMe cold pages via
+    /// `PreIoReadPlan` + `DirectBlockIo`) for one `(kv_layer, slot)` decode step.
+    pub fn prepare_dc_box_decode_layer(
+        &mut self,
+        kv_layer: usize,
+        slot: usize,
+        pos_start: usize,
+        m: usize,
+        q_heads: &[f32],
+    ) -> Result<Option<Vec<Vec<u8>>>, EngineError> {
+        let Some(state) = self.dc_box.as_mut() else {
+            return Ok(None);
+        };
+        let full_pt = self.kv.page_table_slot(slot);
+        let list = self.runtime.compute()?;
+        state.prepare_layer_slot(list, (kv_layer, slot, pos_start, m), q_heads, full_pt)
+    }
+
     /// Returns cumulative L2 NVMe prefix cache hits for the target model.
     #[must_use]
     pub fn kv_nvme_hits(&self) -> u64 {
@@ -149,6 +176,9 @@ impl PagedCausalTarget {
             moe.reset(true)?;
         }
         self.kv.reset();
+        if let Some(dc) = self.dc_box.as_mut() {
+            dc.reset();
+        }
         self.last_verify_m = 0;
         self.last_verify_pos_start = 0;
         self.last_slot_argmax.fill(None);
@@ -184,6 +214,9 @@ impl PagedCausalTarget {
             }
         }
         self.kv.reset_slot(slot);
+        if let Some(dc) = self.dc_box.as_mut() {
+            dc.clear_slot(slot);
+        }
         self.last_slot_argmax[slot] = None;
         if self.num_gdn_layers > 0 {
             let list = self.runtime.compute()?;
@@ -477,6 +510,9 @@ impl PagedCausalTarget {
             &mut self.last_verify_m,
             n_valid,
         )?;
+        if let Some(dc) = self.dc_box.as_mut() {
+            dc.truncate_and_clear(self.last_verify_pos_start + n_valid);
+        }
         if n_valid < prev_m && self.num_gdn_layers > 0 {
             self.replay_gdn_slot0(n_valid)?;
         }
@@ -548,7 +584,10 @@ impl PagedCausalTarget {
                 self.ws.d_rope_cos.device_addr(),
                 self.ws.d_rope_sin.device_addr(),
             ),
-            kv: self.kv.view(),
+            kv: self
+                .dc_box
+                .as_ref()
+                .map_or(self.kv.view(), |dc| dc.apply_view(self.kv.view(), m)),
             gdn_conv_addrs: &gdn_conv_addrs[..n_gdn_slots],
             gdn_rec_addrs: &gdn_rec_addrs[..n_gdn_slots],
             spec_rollback: self.spec_rollback.as_mut(),

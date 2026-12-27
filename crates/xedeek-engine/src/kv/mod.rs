@@ -16,12 +16,18 @@
 //! assert_eq!(KV_PAGE_TOKENS, 64);
 //! ```
 
+pub mod dc_box;
 pub mod error;
 pub mod nvme;
 pub(crate) mod nvme_cache;
 pub(crate) mod paged;
 pub(crate) mod tiered;
 
+pub use dc_box::{
+    compact_sparse_page_table, select_pages_dual_channel, ColdBlockKey, ColdBlockRequest,
+    CompactedSparsePageTable, DcBoxColdArchive, DcBoxConfig, DcBoxIndex, DcBoxPageGeometry,
+    DcBoxSelectionStats, PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource,
+};
 pub use error::KvError;
 pub use nvme::{
     DiskCheckpointMeta, NvmePrefixStore, NvmePrefixStoreConfig, PrefixHash, DIRECT_IO_ALIGN,
