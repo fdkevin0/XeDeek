@@ -83,6 +83,8 @@ pub struct PagedCausalOptions {
     pub moe_min_k: usize,
     /// Optional opt-in `DC-Box` sparse decoding & cold-page pruning configuration (`None` = exact).
     pub dc_box: Option<DcBoxConfig>,
+    /// Zero-Host-USM direct-to-NVMe cold KV spilling mode (`0 B` Host-USM KV; requires `kv_cache_dir`).
+    pub zero_host_kv: bool,
 }
 
 impl Default for PagedCausalOptions {
@@ -106,6 +108,7 @@ impl Default for PagedCausalOptions {
             moe_top_p: 1.0,
             moe_min_k: 0,
             dc_box: None,
+            zero_host_kv: false,
         }
     }
 }
@@ -119,7 +122,9 @@ pub(crate) struct DcBoxPagedState {
     max_slots: usize,
     sparse_pts: Vec<(DeviceBuffer, PinnedHostBuffer)>,
     active_dispatch: Vec<Option<SparsePageDispatch>>,
+    frozen_selected: Vec<Vec<usize>>,
     vram_resident: Vec<Vec<bool>>,
+    working_set_freeze_depth: u32,
 }
 
 impl DcBoxPagedState {
@@ -158,12 +163,30 @@ impl DcBoxPagedState {
             max_slots,
             sparse_pts,
             active_dispatch: vec![None; total_entries],
+            frozen_selected: vec![Vec::new(); total_entries],
             vram_resident: vec![vec![true; max_pages]; num_kv_layers],
+            working_set_freeze_depth: 0,
         })
     }
 
     pub(crate) const fn config(&self) -> DcBoxConfig {
         self.cfg
+    }
+
+    /// Re-entrantly freezes (`true`) or unfreezes (`false`) `DC-Box` cold-page refresh/fetching.
+    pub(crate) fn set_working_set_frozen(&mut self, frozen: bool) {
+        if crate::kv::dc_box::working_set::step_freeze_depth(
+            &mut self.working_set_freeze_depth,
+            frozen,
+        ) == 0
+        {
+            self.frozen_selected.iter_mut().for_each(Vec::clear);
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_working_set_frozen(&self) -> bool {
+        self.working_set_freeze_depth > 0
     }
 
     pub(crate) fn apply_view<'a>(&'a self, view: PagedKvView<'a>, m: usize) -> PagedKvView<'a> {
@@ -179,8 +202,12 @@ impl DcBoxPagedState {
     }
 
     pub(crate) fn truncate_and_clear(&mut self, valid_tokens: usize) {
+        let keep_pages = valid_tokens.div_ceil(KV_PAGE_TOKENS);
         self.index.truncate_to_tokens(valid_tokens);
         self.active_dispatch.fill(None);
+        for sel in &mut self.frozen_selected {
+            sel.retain(|&p| p < keep_pages);
+        }
     }
 
     pub(crate) fn clear_slot(&mut self, slot: usize) {
@@ -189,12 +216,17 @@ impl DcBoxPagedState {
         }
         for l in 0..self.num_kv_layers {
             self.active_dispatch[l * self.max_slots + slot] = None;
+            self.frozen_selected[l * self.max_slots + slot].clear();
         }
     }
 
     pub(crate) fn reset(&mut self) {
         self.index.reset();
         self.active_dispatch.fill(None);
+        for sel in &mut self.frozen_selected {
+            sel.clear();
+        }
+        self.working_set_freeze_depth = 0;
         for row in &mut self.vram_resident {
             row.fill(true);
         }
@@ -202,6 +234,9 @@ impl DcBoxPagedState {
 
     /// Selects active pages via `DC-Box` (`UB ∪ Midpoint`), fetches any non-VRAM cold pages via
     /// [`PreIoReadPlan`] + [`DcBoxColdArchive`], compacts the physical page table, and uploads it.
+    ///
+    /// While frozen (`is_working_set_frozen()`), suppresses cold-page refresh/fetches and reuses
+    /// the previously selected cold working set while still permitting `<= MAX_VERIFY_M` tail pages.
     pub(crate) fn prepare_layer_slot(
         &mut self,
         list: &mut ImmediateList,
@@ -215,21 +250,36 @@ impl DcBoxPagedState {
             self.active_dispatch[entry] = None;
             return Ok(None);
         }
-        let total_pages = total_tokens.div_ceil(KV_PAGE_TOKENS);
-        let scores = self.index.score_gqa_pages(layer, q_heads, total_pages)?;
-        let selected = select_pages_dual_channel(&scores, total_pages, &self.cfg);
-        let fetched = if let Some(archive) = self.cold_archive.as_mut() {
-            let reqs: Vec<ColdBlockRequest> = selected
-                .iter()
-                .map(|&p| archive.make_request(slot, ColdBlockKey::new(layer as u16, 0, p as u32)))
-                .collect();
-            let vram = &self.vram_resident[layer];
-            let plan = PreIoReadPlan::build(&reqs, |k| {
-                vram.get(k.page_id as usize).copied().unwrap_or(true)
-            });
-            archive.fetch_plan(&plan)?
+        let frozen = self.is_working_set_frozen();
+        let (selected, fetched) = if frozen && !self.frozen_selected[entry].is_empty() {
+            (self.frozen_selected[entry].clone(), Vec::new())
         } else {
-            Vec::new()
+            let total_pages = total_tokens.div_ceil(KV_PAGE_TOKENS);
+            let scores = self.index.score_gqa_pages(layer, q_heads, total_pages)?;
+            let selected = select_pages_dual_channel(&scores, total_pages, &self.cfg);
+            let fetched = if let Some(archive) = self.cold_archive.as_mut() {
+                if frozen {
+                    Vec::new()
+                } else {
+                    let reqs: Vec<ColdBlockRequest> = selected
+                        .iter()
+                        .map(|&p| {
+                            archive.make_request(slot, ColdBlockKey::new(layer as u16, 0, p as u32))
+                        })
+                        .collect();
+                    let vram = &self.vram_resident[layer];
+                    let plan = PreIoReadPlan::build(&reqs, |k| {
+                        vram.get(k.page_id as usize).copied().unwrap_or(true)
+                    });
+                    archive.fetch_plan(&plan)?
+                }
+            } else {
+                Vec::new()
+            };
+            if frozen {
+                self.frozen_selected[entry].clone_from(&selected);
+            }
+            (selected, fetched)
         };
         let compacted = compact_sparse_page_table(full_page_table, &selected, pos_start, m)?;
         let (d_pt, h_pt) = &mut self.sparse_pts[entry];
@@ -676,6 +726,7 @@ pub struct PagedCausalTarget {
     pub(crate) load_ms: f64,
     pub(crate) last_verify_pos_start: usize,
     pub(crate) last_verify_m: usize,
+    pub(crate) working_set_freeze_depth: u32,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -85,6 +85,8 @@ define_config_with_defaults! {
         pub fail_fast_on_full: bool,
         /// CPU thread count for hybrid MoE expert execution (`0` = auto-detect).
         pub moe_cpu_threads: usize,
+        /// Default toggle enabling zero-Host-USM direct-to-NVMe cold KV spilling (`0 B` Host-USM KV cache).
+        pub zero_host_kv: bool,
     }
 }
 
@@ -127,6 +129,10 @@ impl DaemonConfig {
         ensure_valid(
             self.max_batch_size != 0,
             "daemon.max_batch_size must be >= 1",
+        )?;
+        ensure_valid(
+            !self.zero_host_kv || self.kv_cache_disk_gb > 0.0,
+            "daemon.zero_host_kv requires daemon.kv_cache_disk_gb > 0",
         )
     }
 
@@ -270,6 +276,12 @@ impl DaemonConfig {
         self.port = addr.port();
         self.validate()
     }
+
+    /// Enables zero-Host-USM direct-to-NVMe cold KV spilling and validates the config.
+    pub fn enable_zero_host_kv(&mut self) -> Result<(), CoreError> {
+        self.zero_host_kv = true;
+        self.validate()
+    }
 }
 
 fn connect_host(host: &str) -> &str {
@@ -350,6 +362,13 @@ mod tests {
         assert!(cfg_with(|c| c.models_dir = PathBuf::from("   "))
             .validate()
             .is_err());
+        assert!(cfg_with(|c| {
+            c.zero_host_kv = true;
+            c.kv_cache_disk_gb = 0.0;
+        })
+        .validate()
+        .is_err());
+        assert!(cfg_with(|c| c.zero_host_kv = true).validate().is_ok());
     }
 
     #[test]

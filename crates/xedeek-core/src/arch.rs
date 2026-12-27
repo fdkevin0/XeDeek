@@ -567,6 +567,12 @@ impl ModelPlan {
                 && !has_wide,
             supports_vram_headroom: (has_moe && !has_dhc && !is_looped && !has_mxfp4) || has_wide,
             supports_moe_pruning: has_moe && !has_mla && !has_mxfp4 && !has_wide,
+            supports_zero_host_kv: matches!(
+                route,
+                EngineRoute::FlashNextSoL
+                    | EngineRoute::ComposableTier1
+                    | EngineRoute::MlaSpecialized
+            ),
             max_batch_size: if has_mla || is_looped || has_sinks || has_wide {
                 1
             } else if has_gdn && !has_dhc {

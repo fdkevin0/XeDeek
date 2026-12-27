@@ -1,19 +1,22 @@
 //! In-memory L2 NVMe prefix index state, content-addressed block refcounting, longest-prefix
 //! matching, and GC planning.
 
-use crate::kv::nvme::format::{encode_index, spans_match_prefix, DiskCheckpointMeta, PrefixHash};
+use crate::kv::nvme::format::{
+    encode_index, spans_match_prefix, DiskCheckpointMeta, PoolBlockKind, PrefixHash,
+};
 use crate::kv::nvme::hgdsf::{is_expired, select_eviction_victim};
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use xedeek_runtime::api::MultimodalSpanKey;
 
 #[derive(Debug, Clone, Copy)]
 struct BlockRef {
     refcount: u32,
     disk_bytes: u64,
+    kind: PoolBlockKind,
 }
 
-/// Pure in-memory L2 NVMe index tracking cached checkpoints and refcounted unique `.blk` pool files.
+/// Pure in-memory L2 NVMe index tracking cached checkpoints and refcounted unique `.blk`/`.box` files.
 #[derive(Debug, Default)]
 pub struct NvmeIndex {
     entries: HashMap<PrefixHash, DiskCheckpointMeta>,
@@ -21,6 +24,7 @@ pub struct NvmeIndex {
     total_disk_bytes: u64,
     generation: u64,
     persisted_generation: u64,
+    next_checkpoint_gen: u64,
 }
 
 impl NvmeIndex {
@@ -52,6 +56,17 @@ impl NvmeIndex {
     pub fn has_block(&self, block_hash: PrefixHash) -> bool {
         self.block_refs.contains_key(&block_hash)
     }
+    /// Returns the live `(kind, disk_bytes)` of `block_hash` if present in the pool.
+    pub fn block_info(&self, block_hash: PrefixHash) -> Option<(PoolBlockKind, u64)> {
+        self.block_refs
+            .get(&block_hash)
+            .map(|r| (r.kind, r.disk_bytes))
+    }
+    /// Allocates the next strictly increasing checkpoint generation ID (`>= 1`).
+    pub fn alloc_checkpoint_gen(&mut self) -> u64 {
+        self.next_checkpoint_gen = self.next_checkpoint_gen.saturating_add(1).max(1);
+        self.next_checkpoint_gen
+    }
     /// Looks up a checkpoint by its exact [`PrefixHash`].
     pub fn get(&self, hash: PrefixHash) -> Option<&DiskCheckpointMeta> {
         self.entries.get(&hash)
@@ -74,14 +89,15 @@ impl NvmeIndex {
         }
     }
 
-    fn retain_blocks(&mut self, hashes: &[PrefixHash], sizes: &[u64]) {
-        for (&bh, &disk_bytes) in hashes.iter().zip(sizes) {
+    fn retain_typed_blocks(&mut self, blocks: &[(PrefixHash, PoolBlockKind, u64)]) {
+        for &(bh, kind, disk_bytes) in blocks {
             match self.block_refs.entry(bh) {
                 Entry::Occupied(mut e) => e.get_mut().refcount = e.get().refcount.saturating_add(1),
                 Entry::Vacant(e) => {
                     e.insert(BlockRef {
                         refcount: 1,
                         disk_bytes,
+                        kind,
                     });
                     self.total_disk_bytes = self.total_disk_bytes.saturating_add(disk_bytes);
                 }
@@ -89,45 +105,79 @@ impl NvmeIndex {
         }
     }
 
-    fn release_blocks(&mut self, hashes: &[PrefixHash], unlinked: &mut Vec<PrefixHash>) {
-        for &bh in hashes {
+    fn release_blocks(
+        &mut self,
+        hashes: impl IntoIterator<Item = PrefixHash>,
+        unlinked: &mut Vec<(PrefixHash, PoolBlockKind)>,
+    ) {
+        for bh in hashes {
             if let Entry::Occupied(mut e) = self.block_refs.entry(bh) {
                 e.get_mut().refcount = e.get().refcount.saturating_sub(1);
                 if e.get().refcount == 0 {
-                    let sz = e.remove().disk_bytes;
-                    self.total_disk_bytes = self.total_disk_bytes.saturating_sub(sz);
-                    unlinked.push(bh);
+                    let removed = e.remove();
+                    self.total_disk_bytes =
+                        self.total_disk_bytes.saturating_sub(removed.disk_bytes);
+                    unlinked.push((bh, removed.kind));
                 }
             }
         }
     }
 
-    fn evict_entry(&mut self, hash: PrefixHash, unlink: &mut Vec<PrefixHash>) -> usize {
+    fn release_meta_blocks(
+        &mut self,
+        meta: &DiskCheckpointMeta,
+        unlinked: &mut Vec<(PrefixHash, PoolBlockKind)>,
+    ) {
+        let all = meta
+            .block_hashes
+            .iter()
+            .chain(&meta.box_block_hashes)
+            .chain(&meta.cold_kv_block_hashes)
+            .copied();
+        self.release_blocks(all, unlinked);
+    }
+
+    fn evict_entry(
+        &mut self,
+        hash: PrefixHash,
+        unlink: &mut Vec<(PrefixHash, PoolBlockKind)>,
+    ) -> usize {
         usize::from(self.entries.remove(&hash).is_some_and(|meta| {
-            self.release_blocks(&meta.block_hashes, unlink);
+            self.release_meta_blocks(&meta, unlink);
             true
         }))
     }
 
-    /// Inserts a validated checkpoint during startup load and retains its `.blk` refcounts.
-    pub fn insert_loaded(&mut self, hash: PrefixHash, meta: DiskCheckpointMeta, sizes: &[u64]) {
-        self.retain_blocks(&meta.block_hashes, sizes);
+    /// Inserts a validated checkpoint during startup load and retains its `.blk`/`.box` refcounts.
+    pub fn insert_loaded(
+        &mut self,
+        hash: PrefixHash,
+        meta: DiskCheckpointMeta,
+        blocks: &[(PrefixHash, PoolBlockKind, u64)],
+    ) {
+        self.next_checkpoint_gen = self.next_checkpoint_gen.max(meta.checkpoint_gen);
+        self.retain_typed_blocks(blocks);
         if let Some(prev) = self.entries.insert(hash, meta) {
-            self.release_blocks(&prev.block_hashes, &mut Vec::new());
+            self.release_meta_blocks(&prev, &mut Vec::new());
             self.mark_changed();
         }
     }
 
-    /// Upserts a newly written checkpoint and returns unreferenced block hashes (`refcount == 0`).
+    /// Upserts a newly written checkpoint and returns unreferenced `(hash, kind)` blocks (`refcount == 0`).
     pub fn upsert_written(
         &mut self,
         hash: PrefixHash,
         mut meta: DiskCheckpointMeta,
-        sizes: &[u64],
-    ) -> Vec<PrefixHash> {
+        blocks: &[(PrefixHash, PoolBlockKind, u64)],
+    ) -> Vec<(PrefixHash, PoolBlockKind)> {
         meta.hash = Some(hash);
+        if meta.checkpoint_gen == 0 {
+            meta.checkpoint_gen = self.alloc_checkpoint_gen();
+        } else {
+            self.next_checkpoint_gen = self.next_checkpoint_gen.max(meta.checkpoint_gen);
+        }
         let mut unlinked = Vec::new();
-        self.retain_blocks(&meta.block_hashes, sizes);
+        self.retain_typed_blocks(blocks);
         if let Some(prev) = self.entries.get_mut(&hash) {
             if prev.created_epoch_s > 0 {
                 meta.created_epoch_s = prev.created_epoch_s;
@@ -136,9 +186,8 @@ impl NvmeIndex {
             if meta.hot_expert_sketch.is_empty() {
                 meta.hot_expert_sketch = core::mem::take(&mut prev.hot_expert_sketch);
             }
-            let old_blocks = core::mem::take(&mut prev.block_hashes);
-            *prev = meta;
-            self.release_blocks(&old_blocks, &mut unlinked);
+            let old = core::mem::replace(prev, meta);
+            self.release_meta_blocks(&old, &mut unlinked);
         } else {
             self.entries.insert(hash, meta);
         }
@@ -198,8 +247,8 @@ impl NvmeIndex {
         best.map(|(_, e)| e.clone())
     }
 
-    /// Removes TTL-expired and H-GDSF-evicted checkpoints, skipping `protected_hash` and
-    /// `pinned_root`, and returning `(evicted, blocks_to_unlink)`.
+    /// Removes TTL-expired and H-GDSF-evicted checkpoints, skipping `protected_hash`,
+    /// `pinned_root`, and any hash in `mounted`, returning `(evicted, blocks_to_unlink)`.
     pub fn plan_gc(
         &mut self,
         now_s: i64,
@@ -207,9 +256,12 @@ impl NvmeIndex {
         max_disk_bytes: u64,
         protected_hash: Option<PrefixHash>,
         pinned_root: Option<PrefixHash>,
-    ) -> (usize, Vec<PrefixHash>) {
+        mounted: &HashSet<PrefixHash>,
+    ) -> (usize, Vec<(PrefixHash, PoolBlockKind)>) {
         let (mut evicted, mut unlink) = (0usize, Vec::new());
-        let is_protected = |h: PrefixHash| protected_hash == Some(h) || pinned_root == Some(h);
+        let is_protected = |h: PrefixHash| {
+            protected_hash == Some(h) || pinned_root == Some(h) || mounted.contains(&h)
+        };
         let expired: Vec<_> = self
             .entries
             .iter()
@@ -223,7 +275,7 @@ impl NvmeIndex {
             let candidates = self
                 .entries
                 .iter()
-                .filter(|&(&h, _)| pinned_root != Some(h));
+                .filter(|&(&h, _)| pinned_root != Some(h) && !mounted.contains(&h));
             let Some(victim) = select_eviction_victim(candidates, now_s, protected_hash) else {
                 break;
             };
@@ -235,7 +287,7 @@ impl NvmeIndex {
         (evicted, unlink)
     }
 
-    /// Encodes the current index snapshot into `index.bin` v5 bytes in deterministic `PrefixHash` order.
+    /// Encodes the current index snapshot into `index.bin` v7 bytes in deterministic `PrefixHash` order.
     pub fn encode_snapshot(&self) -> Vec<u8> {
         let mut ordered: Vec<_> = self.entries.iter().map(|(&h, m)| (h, m)).collect();
         ordered.sort_unstable_by_key(|&(h, _)| h);

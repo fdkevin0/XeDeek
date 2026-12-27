@@ -119,6 +119,11 @@
       "format": "uint",
       "minimum": 0,
       "default": 0
+    },
+    "zero_host_kv": {
+      "description": "Default toggle enabling zero-Host-USM direct-to-NVMe cold KV spilling (`0 B` Host-USM KV cache).",
+      "type": "boolean",
+      "default": false
     }
   },
   "additionalProperties": false

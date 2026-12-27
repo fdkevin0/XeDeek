@@ -6,10 +6,13 @@ use xedeek_l0::{DeviceArena, L0Runtime};
 
 use crate::flash_next::model_types::LoadedModel;
 use crate::flash_next::runtime_ops::{reset_slot_state, reset_states, sync_kv_page_table_slot};
+use crate::kv::dc_box::{DEFAULT_L4_LOCAL_WINDOW_TOKENS, DEFAULT_L4_SINK_TOKENS};
+use crate::kv::nvme::{ColdBoxDirectory, MountedCheckpointGuard};
 use crate::kv::paged::QsaLayerKvBuffers;
+use crate::kv::KV_PAGE_TOKENS;
 use crate::prefix_cache::store::{
-    compute_precision_digest, format_moe_pruning_fingerprint, prefill_arith_tag, HostCacheMeta,
-    PrefixCacheHost, SlotTransferMeta, SKETCH_TOP_K,
+    compute_precision_digest, format_moe_pruning_fingerprint, prefill_arith_tag, ColdExtentCapture,
+    HostCacheMeta, PrefixCacheHost, SlotTransferMeta, SKETCH_TOP_K,
 };
 use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
@@ -289,5 +292,43 @@ impl PrefixCacheHost for FlashPrefixHost<'_> {
         m.step_tracker
             .record(StepEvent::KvRestore(state_bytes_len as u64));
         Ok(())
+    }
+
+    fn capture_cold_extents(
+        &mut self,
+        slot: usize,
+        num_tokens: usize,
+    ) -> Result<Option<ColdExtentCapture>, EngineError> {
+        let Some(hsk) = self.0.slots[slot].host_sparse_kv.as_mut() else {
+            return Ok(None);
+        };
+        let sink_pages = DEFAULT_L4_SINK_TOKENS.div_ceil(KV_PAGE_TOKENS);
+        let tail_pages = DEFAULT_L4_LOCAL_WINDOW_TOKENS.div_ceil(KV_PAGE_TOKENS);
+        let Some((hot_sink_pages, hot_tail_start_page, hot_tail_pages, payload)) =
+            hsk.capture_cold_extents(num_tokens, sink_pages, tail_pages)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ColdExtentCapture {
+            hot_sink_pages,
+            hot_tail_start_page,
+            hot_tail_pages,
+            payload,
+        }))
+    }
+
+    fn mount_cold_extents(
+        &mut self,
+        slot: usize,
+        _num_tokens: usize,
+        box_dir: &ColdBoxDirectory,
+        guard: MountedCheckpointGuard,
+    ) -> Result<bool, EngineError> {
+        let Some(hsk) = self.0.slots[slot].host_sparse_kv.as_mut() else {
+            return Ok(false);
+        };
+        hsk.mount_cold_session(box_dir.clone(), guard)?;
+        hsk.migrated = true;
+        Ok(true)
     }
 }

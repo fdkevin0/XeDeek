@@ -88,6 +88,10 @@ impl CausalTarget for PagedCausalTarget {
         PagedCausalTarget::dflash_target_ref(self)
     }
 
+    fn set_working_set_frozen(&mut self, frozen: bool) {
+        PagedCausalTarget::set_working_set_frozen(self, frozen);
+    }
+
     fn has_custom_speculative(&self) -> bool {
         self.eagle3.is_some()
     }

@@ -33,6 +33,7 @@ use crate::flash_next::model_types::{
     RuntimeStaging, WeightQuant, MAX_FLASH_NEXT_BATCH_SIZE,
 };
 use crate::kv::tiered::host_sparse::host_sparse_kv_vram_cap_for_layers;
+use crate::kv::tiered::qsa_cold_pool::validate_zero_host_spill_dir;
 use crate::kv::PrefillPlan;
 use crate::model_loader::embed_and_lm_keys;
 use crate::model_loader::flash_budget::{
@@ -336,6 +337,26 @@ fn resolve_prefill_plan(
     }
 }
 
+/// Validates `--zero-host-kv` boundary invariants for [`FlashNextLoadOptions`].
+pub(crate) fn validate_flash_next_zero_host_kv(
+    opts: &FlashNextLoadOptions,
+) -> Result<Option<PathBuf>, EngineError> {
+    if !opts.zero_host_kv {
+        return Ok(None);
+    }
+    if opts.max_batch_size > 1 {
+        return Err(EngineError::InvalidKvPlan(
+            "zero_host_kv requires max_batch_size == 1",
+        ));
+    }
+    let dir = validate_zero_host_spill_dir(
+        opts.kv_cache_dir
+            .as_deref()
+            .or(opts.cold_expert_spill_dir.as_deref()),
+    )?;
+    Ok(Some(dir.to_path_buf()))
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single linear model-load entry point constructing LoadedModel without shuttle mirror structs"
@@ -346,6 +367,7 @@ pub fn load_flash_next_model(
     opts: &FlashNextLoadOptions,
 ) -> Result<LoadedModel, EngineError> {
     let (t0, hf_dir) = (Instant::now(), hf_dir.as_ref());
+    let _ = validate_flash_next_zero_host_kv(opts)?;
     let (manifest, source, cfg, fallback) = open_manifest_and_config(hf_dir, opts)?;
     let (nl, h, inter, num_e) = (
         cfg.num_hidden_layers as usize,
@@ -920,5 +942,42 @@ mod tests {
             None
         );
         Ok(())
+    }
+
+    #[test]
+    fn validate_flash_next_zero_host_kv_enforces_spill_dir_and_batch_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            validate_flash_next_zero_host_kv(&FlashNextLoadOptions::default())
+                .unwrap()
+                .is_none()
+        );
+
+        let missing_dir = FlashNextLoadOptions {
+            zero_host_kv: true,
+            kv_cache_dir: None,
+            cold_expert_spill_dir: None,
+            ..FlashNextLoadOptions::default()
+        };
+        assert!(validate_flash_next_zero_host_kv(&missing_dir).is_err());
+
+        let multi_batch = FlashNextLoadOptions {
+            zero_host_kv: true,
+            kv_cache_dir: Some(tmp.path().to_path_buf()),
+            max_batch_size: 2,
+            ..FlashNextLoadOptions::default()
+        };
+        assert!(validate_flash_next_zero_host_kv(&multi_batch).is_err());
+
+        let valid = FlashNextLoadOptions {
+            zero_host_kv: true,
+            kv_cache_dir: Some(tmp.path().to_path_buf()),
+            max_batch_size: 1,
+            ..FlashNextLoadOptions::default()
+        };
+        assert_eq!(
+            validate_flash_next_zero_host_kv(&valid).unwrap(),
+            Some(tmp.path().to_path_buf())
+        );
     }
 }

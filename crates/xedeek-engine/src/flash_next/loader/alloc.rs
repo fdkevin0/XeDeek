@@ -46,8 +46,13 @@ pub(crate) fn alloc_kv_and_slots(
     state_slices: ([Vec<DevSlice>; 3], Vec<Vec<DevSlice>>),
 ) -> Result<KvSlotsAlloc, EngineError> {
     let n_slots = opts.max_batch_size.clamp(1, MAX_FLASH_NEXT_BATCH_SIZE);
-    let host_sparse = max_ctx > host_sparse_kv_vram_cap_for_layers(num_kv_layers);
-    let plan = HostSparseKvPlan::plan_with_layers(cfg, num_kv_layers, max_ctx, host_sparse)?;
+    let vram_cap_floor = host_sparse_kv_vram_cap_for_layers(num_kv_layers);
+    let (plan_ctx, host_sparse) = if opts.zero_host_kv {
+        (max_ctx.min(vram_cap_floor), false)
+    } else {
+        (max_ctx, max_ctx > vram_cap_floor)
+    };
+    let plan = HostSparseKvPlan::plan_with_layers(cfg, num_kv_layers, plan_ctx, host_sparse)?;
     let (vl, dev) = (plan.vram_layout, |n| DeviceBuffer::alloc_aligned(ctx, n));
     let (db, sb) = (
         vl.data_bytes_per_layer * n_slots,

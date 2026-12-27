@@ -156,13 +156,31 @@ pub(crate) struct QsaColdPoolConfig {
     pub(crate) window_pages: usize,
 }
 
-/// Manages bounded Pinned Host-USM KV pages + on-demand `DirectBlockIo` NVMe cold KV streaming.
+/// Validates that a writable NVMe spill directory is configured for `--zero-host-kv` mode.
+pub(crate) fn validate_zero_host_spill_dir(spill_dir: Option<&Path>) -> Result<&Path, EngineError> {
+    let dir = spill_dir.ok_or(KvErr(
+        "zero_host_kv requires a writable NVMe spill directory",
+    ))?;
+    if dir.as_os_str().is_empty() {
+        return Err(KvErr(
+            "zero_host_kv requires a non-empty NVMe spill directory",
+        ));
+    }
+    if dir.exists() && !dir.is_dir() {
+        return Err(KvErr("zero_host_kv spill path is not a directory"));
+    }
+    Ok(dir)
+}
+
+/// Manages bounded Pinned Host-USM KV pages (or `0 B` Host-USM in `zero_host_kv` mode) +
+/// on-demand `DirectBlockIo` NVMe cold KV streaming.
 pub(crate) struct QsaColdBlockPool {
     pool_dir: PathBuf,
     io: DirectBlockIo,
     io_activity: Arc<AtomicU64>,
     apst_keepalive: Option<NvmeApstKeepalive>,
     pending_async: Option<PendingAsyncPrefetch>,
+    zero_host_kv: bool,
     num_kv_layers: usize,
     max_pages: usize,
     strides: [usize; 4],
@@ -180,13 +198,42 @@ pub(crate) struct QsaColdBlockPool {
 impl QsaColdBlockPool {
     /// Creates an isolated auto-cleaned NVMe spill pool under `cfg.spill_root`.
     pub(crate) fn new(cfg: &QsaColdPoolConfig) -> Result<Self, EngineError> {
+        Self::new_with_mode(cfg, false)
+    }
+
+    /// Creates a `zero_host_kv` NVMe spill pool with `0 B` Host-USM cold cache budget.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "direct VRAM-to-NVMe zero-host spill constructor")
+    )]
+    pub(crate) fn new_zero_host(cfg: &QsaColdPoolConfig) -> Result<Self, EngineError> {
+        Self::new_with_mode(cfg, true)
+    }
+
+    /// Creates an isolated auto-cleaned NVMe spill pool under `cfg.spill_root` with optional
+    /// `zero_host_kv` mode (`0 B` Host-USM pinned window, direct VRAM-hot -> `DirectBlockIo` NVMe).
+    pub(crate) fn new_with_mode(
+        cfg: &QsaColdPoolConfig,
+        zero_host_kv: bool,
+    ) -> Result<Self, EngineError> {
         let (nl, mp, kb, sb) = (cfg.num_kv_layers, cfg.max_pages, cfg.page_k_b, cfg.page_s_b);
         if nl == 0 || mp == 0 || kb == 0 || sb == 0 {
             return Err(KvErr("QsaColdBlockPool requires positive dimensions"));
         }
-        let ring = cfg.write_ring_pages.max(DEFAULT_QSA_COLD_WRITE_RING_PAGES);
-        let min_win = ring.saturating_add(16);
-        let win = cfg.window_pages.max(min_win).min(mp.max(min_win));
+        let (ring, win) = if zero_host_kv {
+            let _ = validate_zero_host_spill_dir(Some(cfg.spill_root.as_path()))?;
+            if cfg.vram_cap_pages == 0 {
+                return Err(KvErr(
+                    "zero_host_kv requires a positive VRAM hot window (vram_cap_pages > 0)",
+                ));
+            }
+            (0, 0)
+        } else {
+            let ring = cfg.write_ring_pages.max(DEFAULT_QSA_COLD_WRITE_RING_PAGES);
+            let min_win = ring.saturating_add(16);
+            let win = cfg.window_pages.max(min_win).min(mp.max(min_win));
+            (ring, win)
+        };
         let payload_bytes = kb
             .checked_mul(2)
             .and_then(|v| v.checked_add(sb.checked_mul(2)?))
@@ -206,12 +253,20 @@ impl QsaColdBlockPool {
                 .map_err(|e| EngineError::Runtime(format!("create QSA pool dir failed: {e}")))?;
         }
         let (io, io_activity) = open_tracked_block_io(DIRECT_BLOCK_DEFAULT_QD, block_disk_bytes)?;
+        let lru_caches = if zero_host_kv {
+            Vec::new()
+        } else {
+            (0..nl)
+                .map(|_| LayerLruCache::new(ring, win - ring))
+                .collect()
+        };
         Ok(Self {
             pool_dir,
             io,
             io_activity,
             apst_keepalive: None,
             pending_async: None,
+            zero_host_kv,
             num_kv_layers: nl,
             max_pages: mp,
             strides: [kb, kb, sb, sb],
@@ -222,9 +277,7 @@ impl QsaColdBlockPool {
             window_pages: win,
             ring_slots: vec![None; ring],
             spilled_per_layer: vec![vec![false; mp]; nl],
-            lru_caches: (0..nl)
-                .map(|_| LayerLruCache::new(ring, win - ring))
-                .collect(),
+            lru_caches,
             stats: QsaColdPoolStats::default(),
         })
     }
@@ -266,6 +319,11 @@ impl QsaColdBlockPool {
         qi: usize,
         logical_pages: &[usize],
     ) -> Result<usize, EngineError> {
+        if self.zero_host_kv {
+            return Err(KvErr(
+                "Host-USM cold cache is disabled in zero_host_kv mode",
+            ));
+        }
         if qi >= self.num_kv_layers {
             return Err(KvErr("QSA async prefetch layer index out of bounds"));
         }
@@ -316,6 +374,11 @@ impl QsaColdBlockPool {
         qi: usize,
         host: &mut [&mut [u8]; 4],
     ) -> Result<Vec<usize>, EngineError> {
+        if self.zero_host_kv {
+            return Err(KvErr(
+                "Host-USM cold cache is disabled in zero_host_kv mode",
+            ));
+        }
         let Some(pending) = self.pending_async.take() else {
             return Ok(Vec::new());
         };
@@ -360,6 +423,56 @@ impl QsaColdBlockPool {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "zero-host mode query for VRAM-to-NVMe spill paths"
+        )
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_zero_host_kv(&self) -> bool {
+        self.zero_host_kv
+    }
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Host-USM cold budget query (0 B in zero_host_kv mode)"
+        )
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn host_usm_budget_bytes(&self) -> usize {
+        if self.zero_host_kv {
+            0
+        } else {
+            self.window_pages * self.num_kv_layers * self.payload_bytes
+        }
+    }
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "4 KiB aligned on-disk block size query")
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn block_disk_bytes(&self) -> usize {
+        self.block_disk_bytes
+    }
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "spilled-page query for direct NVMe cold readback")
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_page_spilled(&self, qi: usize, lpage: usize) -> bool {
+        self.spilled_per_layer
+            .get(qi)
+            .and_then(|v| v.get(lpage))
+            .copied()
+            .unwrap_or(false)
+    }
     #[inline]
     #[must_use]
     pub(crate) const fn window_pages(&self) -> usize {
@@ -373,7 +486,7 @@ impl QsaColdBlockPool {
     #[inline]
     #[must_use]
     pub(crate) const fn lru_cap(&self) -> usize {
-        self.window_pages - self.write_ring_pages
+        self.window_pages.saturating_sub(self.write_ring_pages)
     }
     #[inline]
     #[must_use]
@@ -382,16 +495,24 @@ impl QsaColdBlockPool {
     }
 
     /// Builds the static write page-table (`lpage -> lpage % write_ring_pages`).
+    /// Returns an empty table in `zero_host_kv` mode (no Host-USM write ring).
     #[must_use]
     pub(crate) fn build_write_page_table(&self) -> Vec<i32> {
+        if self.write_ring_pages == 0 {
+            return Vec::new();
+        }
         (0..self.max_pages)
             .map(|p| (p % self.write_ring_pages) as i32)
             .collect()
     }
 
     /// Builds the static read page-table (`table[vram_cap_pages + slot] == slot`).
+    /// Returns an empty table in `zero_host_kv` mode (no Host-USM cold cache).
     #[must_use]
     pub(crate) fn build_read_page_table(&self) -> Vec<i32> {
+        if self.zero_host_kv {
+            return Vec::new();
+        }
         let mut table = vec![0i32; self.vram_cap_pages + self.window_pages];
         for (slot, dst) in table[self.vram_cap_pages..].iter_mut().enumerate() {
             *dst = slot as i32;
@@ -402,7 +523,7 @@ impl QsaColdBlockPool {
     /// Returns `true` if writing `[pos_start..pos_start + m)` requires spilling or preloading a boundary page.
     #[must_use]
     pub(crate) fn needs_sync_before_write(&self, pos_start: usize, m: usize) -> bool {
-        if m == 0 {
+        if m == 0 || self.zero_host_kv {
             return false;
         }
         let (p0, p1) = (
@@ -423,6 +544,11 @@ impl QsaColdBlockPool {
         m: usize,
         host: &mut [Vec<&mut [u8]>; 4],
     ) -> Result<usize, EngineError> {
+        if self.zero_host_kv {
+            return Err(KvErr(
+                "Host-USM cold cache is disabled in zero_host_kv mode",
+            ));
+        }
         if m == 0 {
             return Ok(0);
         }
@@ -503,14 +629,107 @@ impl QsaColdBlockPool {
         self.write_encoded_batch(&enc)?;
         for lp in start_page..start_page + num_pages {
             self.spilled_per_layer[qi][lp] = true;
-            self.lru_caches[qi].invalidate(lp);
-            // After rollback, contiguous migration reuses the old write ring as DMA scratch.
-            let slot = &mut self.ring_slots[lp % self.write_ring_pages];
-            if *slot == Some(lp) {
-                *slot = None;
+            if let Some(cache) = self.lru_caches.get_mut(qi) {
+                cache.invalidate(lp);
+            }
+            if !self.ring_slots.is_empty() {
+                // After rollback, contiguous migration reuses the old write ring as DMA scratch.
+                let slot = &mut self.ring_slots[lp % self.write_ring_pages];
+                if *slot == Some(lp) {
+                    *slot = None;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Spills arbitrary `logical_pages` directly from a VRAM-hot staging slice to `4096 B`-aligned
+    /// `DirectBlockIo` NVMe storage without allocating any persistent Host-USM cold pool.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "direct VRAM-to-NVMe zero-host spill entry point")
+    )]
+    pub(crate) fn spill_vram_pages_direct(
+        &mut self,
+        qi: usize,
+        logical_pages: &[usize],
+        planes: [&[u8]; 4],
+    ) -> Result<usize, EngineError> {
+        if logical_pages.is_empty() {
+            return Ok(0);
+        }
+        if qi >= self.num_kv_layers {
+            return Err(KvErr("spill_vram_pages_direct layer index out of bounds"));
+        }
+        for (p, b) in self.strides.into_iter().enumerate() {
+            if planes[p].len() < logical_pages.len() * b {
+                return Err(KvErr("spill_vram_pages_direct plane slice too small"));
+            }
+        }
+        let mut enc = Vec::with_capacity(logical_pages.len());
+        for (i, &lp) in logical_pages.iter().enumerate() {
+            if lp >= self.max_pages {
+                return Err(KvErr("spill_vram_pages_direct logical page out of bounds"));
+            }
+            enc.push((self.block_path(qi, lp), self.encode_slot(qi, lp, i, planes)));
+        }
+        self.write_encoded_batch(&enc)?;
+        for &lp in logical_pages {
+            self.spilled_per_layer[qi][lp] = true;
+            if let Some(cache) = self.lru_caches.get_mut(qi) {
+                cache.invalidate(lp);
+            }
+            if !self.ring_slots.is_empty() {
+                let slot = &mut self.ring_slots[lp % self.write_ring_pages];
+                if *slot == Some(lp) {
+                    *slot = None;
+                }
+            }
+        }
+        Ok(logical_pages.len())
+    }
+
+    /// Reads arbitrary spilled `logical_pages` directly from `4096 B`-aligned `DirectBlockIo` NVMe
+    /// storage into `dst` (reusable VRAM-H2D staging buffer), verifying headers and FNV-1a checksums.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "direct NVMe-to-VRAM zero-host readback entry point"
+        )
+    )]
+    pub(crate) fn read_cold_pages_direct(
+        &mut self,
+        qi: usize,
+        logical_pages: &[usize],
+        dst: &mut [&mut [u8]; 4],
+    ) -> Result<usize, EngineError> {
+        if logical_pages.is_empty() {
+            return Ok(0);
+        }
+        if qi >= self.num_kv_layers {
+            return Err(KvErr("read_cold_pages_direct layer index out of bounds"));
+        }
+        for (p, b) in self.strides.into_iter().enumerate() {
+            if dst[p].len() < logical_pages.len() * b {
+                return Err(KvErr("read_cold_pages_direct destination slice too small"));
+            }
+        }
+        let mut paths = Vec::with_capacity(logical_pages.len());
+        for &lp in logical_pages {
+            if lp >= self.max_pages {
+                return Err(KvErr("read_cold_pages_direct logical page out of bounds"));
+            }
+            if !self.spilled_per_layer[qi][lp] {
+                return Err(CacheErr("QSA cold KV page not spilled on NVMe"));
+            }
+            paths.push(self.block_path(qi, lp));
+        }
+        let raw_blocks = self.read_raw_batch(&paths)?;
+        for (i, (&lp, raw)) in logical_pages.iter().zip(&raw_blocks).enumerate() {
+            self.decode_slot_into(qi, lp, i, raw, dst)?;
+        }
+        Ok(logical_pages.len())
     }
 
     /// Ensures every logical page in `logical_pages` is resident in `host` (`[k, v, ks, vs]`) for layer `qi`.
@@ -520,6 +739,11 @@ impl QsaColdBlockPool {
         logical_pages: &[usize],
         host: &mut [&mut [u8]; 4],
     ) -> Result<(), EngineError> {
+        if self.zero_host_kv {
+            return Err(KvErr(
+                "Host-USM cold cache is disabled in zero_host_kv mode",
+            ));
+        }
         if qi >= self.num_kv_layers {
             return Err(KvErr("QSA layer index out of bounds"));
         }
@@ -559,6 +783,9 @@ impl QsaColdBlockPool {
     /// Returns the resident physical Host-USM slot `0..window_pages` for `(qi, lpage)`.
     #[inline]
     pub(crate) fn resident_slot_of(&self, qi: usize, lpage: usize) -> Option<usize> {
+        if self.zero_host_kv {
+            return None;
+        }
         let ring = lpage % self.write_ring_pages;
         if self.ring_slots[ring] == Some(lpage) {
             return Some(ring);
@@ -1066,5 +1293,131 @@ mod tests {
 
         drop(pool);
         assert!(!dir.exists());
+    }
+
+    fn concat_pages(qi: usize, pages: &[usize]) -> [Vec<u8>; 4] {
+        let pats: Vec<[Vec<u8>; 4]> = pages.iter().map(|&lp| page_bytes(qi, lp)).collect();
+        std::array::from_fn(|p| pats.iter().flat_map(|pat| &pat[p]).copied().collect())
+    }
+
+    fn assert_aligned_disk_blocks(pool: &QsaColdBlockPool, qi: usize, pages: &[usize]) {
+        for &lp in pages {
+            let meta = fs::metadata(pool.block_path(qi, lp)).unwrap();
+            assert_eq!(meta.len() as usize, pool.block_disk_bytes());
+            assert_eq!(meta.len() as usize % DIRECT_BLOCK_ALIGN, 0);
+            assert!(pool.is_page_spilled(qi, lp));
+        }
+    }
+
+    #[test]
+    fn qsa_cold_pool_zero_host_direct_nvme_spill_and_readback_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut pool = QsaColdBlockPool::new_zero_host(&QsaColdPoolConfig {
+            spill_root: tmp.path().to_path_buf(),
+            num_kv_layers: 2,
+            max_pages: 8_192,
+            vram_cap_pages: 64,
+            page_k_b: STRIDES[0],
+            page_s_b: STRIDES[2],
+            write_ring_pages: 16,
+            window_pages: 32,
+        })
+        .unwrap();
+        let dir = pool.pool_dir.clone();
+        assert!(pool.is_zero_host_kv());
+        assert_eq!(pool.host_usm_budget_bytes(), 0);
+        assert_eq!(
+            (pool.window_pages(), pool.write_ring_pages(), pool.lru_cap()),
+            (0, 0, 0)
+        );
+        assert_eq!(pool.block_disk_bytes() % DIRECT_BLOCK_ALIGN, 0);
+        assert_eq!(pool.build_write_page_table(), [] as [i32; 0]);
+        assert_eq!(pool.build_read_page_table(), [] as [i32; 0]);
+        assert_eq!(pool.resident_slot_of(0, 0), None);
+        assert!(!pool.needs_sync_before_write(0, KV_PAGE_TOKENS));
+
+        let l0_pages = [3, 19, 4_096];
+        let l1_pages = [7, 512];
+        let l0_src = concat_pages(0, &l0_pages);
+        let l1_src = concat_pages(1, &l1_pages);
+        assert_eq!(
+            pool.spill_vram_pages_direct(
+                0,
+                &l0_pages,
+                [&l0_src[0], &l0_src[1], &l0_src[2], &l0_src[3]],
+            )
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            pool.spill_vram_pages_direct(
+                1,
+                &l1_pages,
+                [&l1_src[0], &l1_src[1], &l1_src[2], &l1_src[3]],
+            )
+            .unwrap(),
+            2
+        );
+        assert_aligned_disk_blocks(&pool, 0, &l0_pages);
+        assert_aligned_disk_blocks(&pool, 1, &l1_pages);
+
+        let read_order = [4_096, 3, 19];
+        let exp_order = concat_pages(0, &read_order);
+        let mut dst: [Vec<u8>; 4] = std::array::from_fn(|p| vec![0u8; 3 * STRIDES[p]]);
+        let [dk, dv, dks, dvs] = &mut dst;
+        assert_eq!(
+            pool.read_cold_pages_direct(0, &read_order, &mut [dk, dv, dks, dvs])
+                .unwrap(),
+            3
+        );
+        assert_eq!(dst, exp_order);
+
+        let mut single: [Vec<u8>; 4] = std::array::from_fn(|p| vec![0u8; STRIDES[p]]);
+        let [sk, sv, sks, svs] = &mut single;
+        pool.read_logical_planes(1, 512, 1, [&[], &[], &[], &[]], &mut [sk, sv, sks, svs])
+            .unwrap();
+        assert_eq!(single, page_bytes(1, 512));
+
+        let mut empty_host: [&mut [u8]; 4] = [&mut [], &mut [], &mut [], &mut []];
+        assert!(pool
+            .ensure_layer_pages_resident(0, &[3], &mut empty_host)
+            .is_err());
+        assert!(pool.submit_prefetch_layer_pages(0, &[3]).is_err());
+
+        let p4096 = pool.block_path(0, 4_096);
+        assert!(p4096.exists());
+        pool.invalidate_from_pos(20 * KV_PAGE_TOKENS);
+        assert!(!p4096.exists());
+        assert!(!pool.is_page_spilled(0, 4_096));
+        assert!(pool.is_page_spilled(0, 19));
+
+        drop(pool);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn qsa_cold_pool_zero_host_rejects_missing_or_invalid_spill_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("not_a_dir");
+        fs::write(&file_path, b"x").unwrap();
+
+        assert!(validate_zero_host_spill_dir(None).is_err());
+        assert!(validate_zero_host_spill_dir(Some(Path::new(""))).is_err());
+        assert!(validate_zero_host_spill_dir(Some(&file_path)).is_err());
+        assert!(validate_zero_host_spill_dir(Some(tmp.path())).is_ok());
+
+        let base_cfg = |spill_root: PathBuf, vram_cap_pages: usize| QsaColdPoolConfig {
+            spill_root,
+            num_kv_layers: 1,
+            max_pages: 64,
+            vram_cap_pages,
+            page_k_b: STRIDES[0],
+            page_s_b: STRIDES[2],
+            write_ring_pages: 16,
+            window_pages: 32,
+        };
+        assert!(QsaColdBlockPool::new_zero_host(&base_cfg(PathBuf::new(), 16)).is_err());
+        assert!(QsaColdBlockPool::new_zero_host(&base_cfg(file_path, 16)).is_err());
+        assert!(QsaColdBlockPool::new_zero_host(&base_cfg(tmp.path().to_path_buf(), 0)).is_err());
     }
 }

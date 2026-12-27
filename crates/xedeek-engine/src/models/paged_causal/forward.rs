@@ -9,6 +9,7 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 use crate::causal_target::{AuxCaptureBuf, DFlashTargetRef, DevSlice, PrefixRestore, MAX_VERIFY_M};
 use crate::drafters::eagle3::{Eagle3Drafter, Eagle3Exec, EAGLE_CHUNK_M};
 use crate::drafters::eagle3_spec::{Eagle3PrefillResult, Eagle3Target};
+use crate::kv::dc_box::working_set::step_freeze_depth;
 use crate::kv::dc_box::DcBoxConfig;
 use crate::kv::nvme_cache::{
     restore_paged_kv_nvme_slot, restore_paged_kv_with_buffers, save_device_segments,
@@ -101,6 +102,20 @@ impl PagedCausalTarget {
         }
     }
 
+    /// Re-entrantly freezes (`true`) or unfreezes (`false`) `DC-Box` `L4` working-set refreshes.
+    pub fn set_working_set_frozen(&mut self, frozen: bool) {
+        step_freeze_depth(&mut self.working_set_freeze_depth, frozen);
+        if let Some(dc) = self.dc_box.as_mut() {
+            dc.set_working_set_frozen(frozen);
+        }
+    }
+
+    /// Returns the current re-entrant `L4` working-set freeze depth (`0` = unfrozen).
+    #[must_use]
+    pub const fn working_set_freeze_depth(&self) -> u32 {
+        self.working_set_freeze_depth
+    }
+
     /// Returns the active opt-in `DC-Box` sparse decoding configuration (`None` = exact).
     #[must_use]
     pub fn dc_box_config(&self) -> Option<DcBoxConfig> {
@@ -179,6 +194,7 @@ impl PagedCausalTarget {
         if let Some(dc) = self.dc_box.as_mut() {
             dc.reset();
         }
+        self.working_set_freeze_depth = 0;
         self.last_verify_m = 0;
         self.last_verify_pos_start = 0;
         self.last_slot_argmax.fill(None);
@@ -1038,5 +1054,9 @@ impl Eagle3Target for PagedCausalTarget {
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
         self.forward_chunk(&[cur_tok], pos, true, want_logits, false)
+    }
+
+    fn eagle3_set_working_set_frozen(&mut self, frozen: bool) {
+        self.set_working_set_frozen(frozen);
     }
 }

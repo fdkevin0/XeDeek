@@ -82,6 +82,19 @@ pub struct VerifyWorkspace {
     gdn_snap_stage_pending: [bool; 3],
     gdn_snap_mid_layer: usize,
     last_verify_gdn_mode: GdnVerifyMode,
+    working_set_freeze_held: bool,
+}
+
+impl LoadedModel {
+    /// Re-entrantly freezes (`true`) or unfreezes (`false`) `L4` working-set refreshes, bank
+    /// swaps, and active-`L4` LRU evictions across all active slots.
+    pub(crate) fn set_working_set_frozen(&mut self, frozen: bool) {
+        for slot in &mut self.slots {
+            if let Some(hsk) = slot.host_sparse_kv.as_mut() {
+                hsk.set_working_set_frozen(frozen);
+            }
+        }
+    }
 }
 
 impl Default for VerifyWorkspace {
@@ -109,6 +122,23 @@ impl VerifyWorkspace {
             gdn_snap_stage_pending: [false; 3],
             gdn_snap_mid_layer: 0,
             last_verify_gdn_mode: GdnVerifyMode::Standard,
+            working_set_freeze_held: false,
+        }
+    }
+
+    /// Acquires a re-entrant `L4` working-set freeze for the verify -> commit_verify span.
+    pub(crate) fn acquire_working_set_freeze(&mut self, model: &mut LoadedModel) {
+        if !self.working_set_freeze_held {
+            self.working_set_freeze_held = true;
+            model.set_working_set_frozen(true);
+        }
+    }
+
+    /// Releases any `L4` working-set freeze acquired by this workspace (idempotent).
+    pub(crate) fn release_working_set_freeze(&mut self, model: &mut LoadedModel) {
+        if self.working_set_freeze_held {
+            self.working_set_freeze_held = false;
+            model.set_working_set_frozen(false);
         }
     }
 
@@ -243,6 +273,17 @@ impl VerifyWorkspace {
                 self.last_verify_m
             )));
         }
+        let res = self.commit_verify_inner(model, n_valid, mode);
+        self.release_working_set_freeze(model);
+        res
+    }
+
+    fn commit_verify_inner(
+        &mut self,
+        model: &mut LoadedModel,
+        n_valid: usize,
+        mode: GdnVerifyMode,
+    ) -> Result<(), EngineError> {
         let layers = std::sync::Arc::clone(&model.layers);
         model.moe.commit_verify_routes(
             n_valid,

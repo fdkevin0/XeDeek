@@ -9,11 +9,32 @@ use xedeek_l0::{DeviceArena, L0Runtime, PinnedHostBuffer};
 use xedeek_runtime::api::MultimodalSpanKey;
 
 use crate::causal_target::{align64, DevSlice};
+use crate::kv::nvme::{ColdBoxDirectory, ColdExtentPayload, MountedCheckpointGuard};
 use crate::kv::nvme_cache::NvmeStateCache;
 use crate::kv::paged::{kv_page_byte_strides, QsaLayerKvBuffers};
 pub use crate::kv::MIN_EXACT_PREFIX_LEN;
 use crate::kv::{DiskCheckpointMeta, NvmePrefixStore, PrefillPlan, KV_PAGE_TOKENS};
 use crate::EngineError;
+
+/// Cold NVMe session extent capture returned by [`PrefixCacheHost::capture_cold_extents`].
+#[derive(Debug, Clone)]
+pub(crate) struct ColdExtentCapture {
+    /// Leading `L0` sink pages captured inline inside the `O(1)` hot state blob.
+    pub hot_sink_pages: usize,
+    /// First logical page index of the `L1_hot` tail captured inline in the `O(1)` hot blob.
+    pub hot_tail_start_page: usize,
+    /// Number of `L1_hot` tail pages captured inline in the `O(1)` hot state blob.
+    pub hot_tail_pages: usize,
+    /// Compact `.box` metadata and immutable `.blk` cold KV extent payloads/refs.
+    pub payload: ColdExtentPayload,
+}
+
+impl ColdExtentCapture {
+    #[inline]
+    pub(crate) const fn hot_pages_count(&self) -> usize {
+        self.hot_sink_pages + self.hot_tail_pages
+    }
+}
 
 /// Static model/KV metadata required to size checkpoints and plan prefix reuse.
 #[derive(Clone, Copy)]
@@ -96,6 +117,26 @@ pub(crate) trait PrefixCacheHost {
         hot_sketch: &[u16],
         use_paged_vram: bool,
     ) -> Result<(), EngineError>;
+    /// Captures compact `.box` index + immutable `.blk` cold extent refs when the slot uses a
+    /// cold-NVMe KV pool (`Ok(None)` falls back to full-slab persistence).
+    fn capture_cold_extents(
+        &mut self,
+        _slot: usize,
+        _num_tokens: usize,
+    ) -> Result<Option<ColdExtentCapture>, EngineError> {
+        Ok(None)
+    }
+    /// Lazily mounts cold `.blk`/`.box` extents by reference using `guard`, avoiding full-KV
+    /// reload into VRAM/RAM. Returns `Ok(true)` when mounted.
+    fn mount_cold_extents(
+        &mut self,
+        _slot: usize,
+        _num_tokens: usize,
+        _box_dir: &ColdBoxDirectory,
+        _guard: MountedCheckpointGuard,
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
 }
 
 /// Number of top routed experts captured per layer in a snapshot's TinyLFU sketch.
@@ -115,7 +156,7 @@ pub(crate) struct StateLayout {
 }
 
 /// Transient checkpoint snapshot materialized only during D2H store or H2D restore from L2 NVMe.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct PrefixSnapshot {
     pub tokens: Vec<i32>,
     pub next_token: Option<i32>,
@@ -123,6 +164,7 @@ pub(crate) struct PrefixSnapshot {
     pub layout: StateLayout,
     pub state_bytes: Arc<Vec<u8>>,
     pub hot_expert_sketch: Vec<u16>,
+    pub cold_mount: Option<(ColdBoxDirectory, MountedCheckpointGuard)>,
 }
 
 pub(crate) enum StagedPayload {
@@ -141,13 +183,18 @@ pub(crate) struct StagedSnapshot {
     pub layout: StateLayout,
     pub payload: StagedPayload,
     pub hot_expert_sketch: Vec<u16>,
+    pub cold_extents: Option<ColdExtentPayload>,
 }
 
 impl StagedSnapshot {
     pub fn into_snapshot(
         self,
         stage_buf: Option<&PinnedHostBuffer>,
-    ) -> (PrefixSnapshot, Vec<MultimodalSpanKey>) {
+    ) -> (
+        PrefixSnapshot,
+        Vec<MultimodalSpanKey>,
+        Option<ColdExtentPayload>,
+    ) {
         let buf = match self.payload {
             StagedPayload::Assembled(b) => b,
             StagedPayload::Staged {
@@ -175,8 +222,10 @@ impl StagedSnapshot {
                 layout: self.layout,
                 state_bytes: Arc::new(buf),
                 hot_expert_sketch: self.hot_expert_sketch,
+                cold_mount: None,
             },
             self.multimodal_spans,
+            self.cold_extents,
         )
     }
 }
@@ -184,6 +233,16 @@ impl StagedSnapshot {
 /// Computes exact aligned snapshot layout for `n_tok` tokens on `host`.
 #[must_use]
 pub(crate) fn compute_state_layout<H: PrefixCacheHost>(host: &H, n_tok: usize) -> StateLayout {
+    compute_state_layout_with_qsa_pages(host, n_tok, n_tok.div_ceil(KV_PAGE_TOKENS))
+}
+
+/// Computes exact aligned snapshot layout for `n_tok` tokens storing `qsa_num_pages` inline.
+#[must_use]
+pub(crate) fn compute_state_layout_with_qsa_pages<H: PrefixCacheHost>(
+    host: &H,
+    n_tok: usize,
+    qsa_num_pages: usize,
+) -> StateLayout {
     let m = host.cache_meta();
     let cfg = m.config;
     let (gdn_conv_bytes, gdn_rec_bytes) = if m.num_gdn_layers > 0 {
@@ -197,7 +256,6 @@ pub(crate) fn compute_state_layout<H: PrefixCacheHost>(host: &H, n_tok: usize) -
     } else {
         (0, 0)
     };
-    let qsa_num_pages = n_tok.div_ceil(KV_PAGE_TOKENS);
     let (page_k, page_s) = kv_page_byte_strides(
         m.kv_quant,
         cfg.num_key_value_heads as usize,
@@ -297,7 +355,17 @@ pub(crate) fn layout_from_disk_meta<H: PrefixCacheHost>(
     if n_tok == 0 || n_tok > host.cache_meta().max_ctx || meta.tokens.len() != n_tok {
         return None;
     }
-    let exp = compute_state_layout(host, n_tok);
+    let full_pages = n_tok.div_ceil(KV_PAGE_TOKENS);
+    let qsa_pages = if meta.has_cold_extents() {
+        let p = meta.qsa_num_pages as usize;
+        if p > full_pages {
+            return None;
+        }
+        p
+    } else {
+        full_pages
+    };
+    let exp = compute_state_layout_with_qsa_pages(host, n_tok, qsa_pages);
     let ok = meta.gdn_conv_bytes as usize == exp.gdn_conv_bytes
         && meta.gdn_rec_bytes as usize == exp.gdn_rec_bytes
         && meta.qsa_num_pages as usize == exp.qsa_num_pages
@@ -339,6 +407,18 @@ pub(crate) fn load_nvme_snapshot<H: PrefixCacheHost>(
     let mut state = vec![0u8; layout.total_bytes];
     nvme.load_blob(meta, &mut state, layout.total_bytes, None)
         .ok()?;
+    let cold_mount = if meta.has_cold_extents() {
+        let guard = nvme.mount_cold_extents(meta).ok()?;
+        let box_bytes = guard.read_box_payload().ok()?;
+        let box_dir = ColdBoxDirectory::decode(&box_bytes).ok()?;
+        let hot_pages = (box_dir.hot_sink_pages + box_dir.hot_tail_pages) as usize;
+        if hot_pages != layout.qsa_num_pages {
+            return None;
+        }
+        Some((box_dir, guard))
+    } else {
+        None
+    };
     Some(PrefixSnapshot {
         tokens: meta.tokens.clone(),
         next_token: meta.has_next_token.then_some(meta.next_token),
@@ -346,6 +426,7 @@ pub(crate) fn load_nvme_snapshot<H: PrefixCacheHost>(
         layout,
         state_bytes: Arc::new(state),
         hot_expert_sketch: meta.hot_expert_sketch.clone(),
+        cold_mount,
     })
 }
 
@@ -358,7 +439,7 @@ pub(crate) fn finalize_staged_checkpoint(
     let Some(store) = nvme else {
         return;
     };
-    let (snap, multimodal_spans) = staged.into_snapshot(stage_buf);
+    let (snap, multimodal_spans, cold_extents) = staged.into_snapshot(stage_buf);
     let mut meta = DiskCheckpointMeta::new(
         fingerprint.to_owned(),
         snap.tokens,
@@ -377,7 +458,11 @@ pub(crate) fn finalize_staged_checkpoint(
     meta.tok_hist = snap.tok_hist;
     meta.hot_expert_sketch = snap.hot_expert_sketch;
     let state_len = snap.state_bytes.len();
-    store.store_async(meta, Some(snap.state_bytes), state_len, None);
+    if let Some(extents) = cold_extents {
+        store.store_cold_async(meta, Some(snap.state_bytes), state_len, None, extents);
+    } else {
+        store.store_async(meta, Some(snap.state_bytes), state_len, None);
+    }
 }
 
 #[inline]

@@ -153,6 +153,9 @@ pub struct ModelSpec {
     /// Optional explicit EOS token ID override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eos_id: Option<u32>,
+    /// Optional toggle enabling zero-Host-USM direct-to-NVMe cold KV spilling (`0 B` persistent Host-USM KV cache).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_host_kv: Option<bool>,
 }
 
 impl ModelSpec {

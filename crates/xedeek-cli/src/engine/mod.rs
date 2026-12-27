@@ -232,6 +232,29 @@ fn infer_spec_strategy(model_path: &Path, draft_path: &Path) -> SpecStrategy {
     }
 }
 
+fn validate_zero_host_kv_for_family(
+    model_id: &str,
+    family: ModelFamily,
+    zero_host_kv: bool,
+    kv_cache_dir: Option<&Path>,
+) -> Result<()> {
+    if !zero_host_kv {
+        return Ok(());
+    }
+    if !family.capabilities().supports_zero_host_kv {
+        bail!(
+            "--zero-host-kv is not supported for {} ('{model_id}')",
+            family.display_name()
+        );
+    }
+    if kv_cache_dir.is_none_or(|p| p.as_os_str().is_empty()) {
+        bail!(
+            "--zero-host-kv requires an NVMe spill/cache directory for '{model_id}' (set kv_cache_disk_gb > 0 in daemon.json)"
+        );
+    }
+    Ok(())
+}
+
 fn validate_draft_for_family(
     model_id: &str,
     family: ModelFamily,
@@ -405,6 +428,7 @@ struct EngineBuildContext<'a> {
     effective_draft: Option<&'a Path>,
     draft_reserve: u64,
     spec_cfg: SpecDecodeConfig,
+    zero_host_kv: bool,
 }
 
 impl EngineBuildContext<'_> {
@@ -430,6 +454,7 @@ impl EngineBuildContext<'_> {
             vram_extra_reserve_bytes: self.draft_reserve,
             moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
             moe_min_k: self.spec.moe_min_k.unwrap_or(2),
+            zero_host_kv: self.zero_host_kv,
             ..PagedCausalOptions::default()
         }
     }
@@ -453,6 +478,32 @@ impl EngineBuildContext<'_> {
         })
     }
 
+    fn flash_next_options(&self) -> FlashNextLoadOptions {
+        FlashNextLoadOptions {
+            weight_precision: self.weight_precision,
+            kernels_dir: self.kernels_dir.clone(),
+            ple_quant: self.ple_quant,
+            max_ctx: self.max_ctx,
+            vram_cap_bytes: self.vram_cap_bytes,
+            cpu_threads: self.cpu_threads,
+            vram_extra_reserve_bytes: self.draft_reserve,
+            kv_cache_dir: self.kv_cache_dir.clone(),
+            kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
+            kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
+            max_batch_size: self.max_batch_size,
+            cold_expert_spill_dir: Some(self.xdg.cache_dir.clone()),
+            cold_expert_backing: ColdExpertBackingOverride::parse_env(
+                std::env::var("XEDEEK_COLD_EXPERT_MMAP").ok().as_deref(),
+            ),
+            moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
+            moe_min_k: self.spec.moe_min_k.unwrap_or(0),
+            qsa_nvme_threshold_tokens: env_usize("XEDEEK_QSA_NVME_THRESHOLD_TOKENS"),
+            qsa_cold_window_pages: env_usize("XEDEEK_QSA_COLD_WINDOW_PAGES"),
+            zero_host_kv: self.zero_host_kv,
+            ..FlashNextLoadOptions::default()
+        }
+    }
+
     fn load_route(
         self,
         route: EngineRoute,
@@ -462,41 +513,23 @@ impl EngineBuildContext<'_> {
         let vram_headroom_bytes = self.vram_headroom_bytes();
         let prefill_chunk_m = caps.default_prefill_chunk_m;
         match route {
-            EngineRoute::FlashNextSoL => Ok(Arc::new(
-                FlashNextRunner::load_with_spec(
-                    self.model_path,
-                    &FlashNextLoadOptions {
-                        weight_precision: self.weight_precision,
-                        kernels_dir: self.kernels_dir,
-                        ple_quant: self.ple_quant,
-                        max_ctx: self.max_ctx,
-                        vram_cap_bytes: self.vram_cap_bytes,
-                        cpu_threads: self.cpu_threads,
-                        vram_extra_reserve_bytes: self.draft_reserve,
-                        kv_cache_dir: self.kv_cache_dir,
-                        kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
-                        kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
-                        max_batch_size: self.max_batch_size,
-                        cold_expert_spill_dir: Some(self.xdg.cache_dir.clone()),
-                        cold_expert_backing: ColdExpertBackingOverride::parse_env(
-                            std::env::var("XEDEEK_COLD_EXPERT_MMAP").ok().as_deref(),
-                        ),
-                        moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
-                        moe_min_k: self.spec.moe_min_k.unwrap_or(0),
-                        qsa_nvme_threshold_tokens: env_usize("XEDEEK_QSA_NVME_THRESHOLD_TOKENS"),
-                        qsa_cold_window_pages: env_usize("XEDEEK_QSA_COLD_WINDOW_PAGES"),
-                        ..FlashNextLoadOptions::default()
-                    },
-                    self.effective_draft,
-                    self.spec_cfg,
-                )
-                .with_context(|| {
-                    format!(
-                        "failed to load {family_label} model from {}",
-                        self.model_path.display()
+            EngineRoute::FlashNextSoL => {
+                let opts = self.flash_next_options();
+                Ok(Arc::new(
+                    FlashNextRunner::load_with_spec(
+                        self.model_path,
+                        &opts,
+                        self.effective_draft,
+                        self.spec_cfg,
                     )
-                })?,
-            )),
+                    .with_context(|| {
+                        format!(
+                            "failed to load {family_label} model from {}",
+                            self.model_path.display()
+                        )
+                    })?,
+                ))
+            }
             EngineRoute::ComposableTier1 => self.load_tier1_causal(caps),
             EngineRoute::InklingSoL => Ok(Arc::new(ManagedCausalEngine::new(InklingRunner::load(
                 self.model_path,
@@ -527,6 +560,7 @@ impl EngineBuildContext<'_> {
                     kv_cache_dir: self.kv_cache_dir,
                     kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
                     kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
+                    zero_host_kv: self.zero_host_kv,
                     ..MlaLoadOptions::default()
                 },
             )?)),
@@ -724,6 +758,7 @@ impl DefaultEngineBuilder {
             effective_draft: None,
             draft_reserve: 0,
             spec_cfg: SpecDecodeConfig::default(),
+            zero_host_kv: spec.zero_host_kv.unwrap_or(daemon_cfg.zero_host_kv),
         };
 
         let manifest = match inspect_model_path(model_path) {
@@ -756,6 +791,12 @@ impl DefaultEngineBuilder {
             );
         };
         validate_draft_for_family(model_id, family, model_path, effective_draft)?;
+        validate_zero_host_kv_for_family(
+            model_id,
+            family,
+            ctx.zero_host_kv,
+            ctx.kv_cache_dir.as_deref(),
+        )?;
         ctx.vram_cap_bytes = resolve_vram_cap_bytes(spec, xdg);
         (ctx.effective_draft, ctx.draft_reserve, ctx.spec_cfg) = resolve_gated_draft(
             model_id,
@@ -1392,6 +1433,48 @@ mod tests {
         assert_eq!(
             effective_weight_precision(&explicit_w4, EngineRoute::MlaSpecialized, true),
             WeightPrecision::W4
+        );
+    }
+
+    #[test]
+    fn validate_zero_host_kv_checks_family_support_and_nvme_dir() {
+        let dir = Path::new("/tmp/xedeek-kv");
+        assert!(
+            validate_zero_host_kv_for_family("m", ModelFamily::FlashNextMoe, true, Some(dir))
+                .is_ok()
+        );
+        assert!(
+            validate_zero_host_kv_for_family("m", ModelFamily::MlaMoe, true, Some(dir)).is_ok()
+        );
+        assert!(
+            validate_zero_host_kv_for_family("m", ModelFamily::Qwen3Dense, true, Some(dir)).is_ok()
+        );
+        assert!(
+            validate_zero_host_kv_for_family("m", ModelFamily::HybridMoe, true, Some(dir)).is_ok()
+        );
+        assert!(
+            validate_zero_host_kv_for_family("m", ModelFamily::Qwen38Dense, true, Some(dir))
+                .is_ok()
+        );
+        assert!(validate_zero_host_kv_for_family(
+            "m",
+            ModelFamily::InklingLoopedMoe,
+            true,
+            Some(dir)
+        )
+        .is_err());
+        assert!(
+            validate_zero_host_kv_for_family("m", ModelFamily::GptOssMoe, true, Some(dir)).is_err()
+        );
+        assert!(
+            validate_zero_host_kv_for_family("m", ModelFamily::NemoChonk, true, Some(dir)).is_err()
+        );
+        assert!(
+            validate_zero_host_kv_for_family("m", ModelFamily::FlashNextMoe, true, None).is_err()
+        );
+        assert!(
+            validate_zero_host_kv_for_family("m", ModelFamily::InklingLoopedMoe, false, None)
+                .is_ok()
         );
     }
 }

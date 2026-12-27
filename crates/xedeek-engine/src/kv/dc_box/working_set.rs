@@ -296,6 +296,18 @@ fn merge_contiguous_pages(sorted_pages: &[usize]) -> Vec<CoalescedPageRun> {
     runs
 }
 
+/// Re-entrant counter step helper for `L4` working-set freeze depth (`true` increments,
+/// `false` saturating-decrements), returning the updated nesting depth.
+#[inline]
+pub(crate) fn step_freeze_depth(depth: &mut u32, frozen: bool) -> u32 {
+    *depth = if frozen {
+        depth.saturating_add(1)
+    } else {
+        depth.saturating_sub(1)
+    };
+    *depth
+}
+
 /// Active/staging bank selector for double-buffered `L4` working-set residency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BankId {
@@ -369,7 +381,7 @@ impl Default for LayerWorkingSet {
 pub struct StaggeredL4WorkingSet {
     cfg: L4WorkingSetConfig,
     layers: Vec<LayerWorkingSet>,
-    frozen: bool,
+    working_set_freeze_depth: u32,
 }
 
 impl StaggeredL4WorkingSet {
@@ -384,7 +396,7 @@ impl StaggeredL4WorkingSet {
         Ok(Self {
             cfg,
             layers: vec![LayerWorkingSet::default(); num_layers],
-            frozen: false,
+            working_set_freeze_depth: 0,
         })
     }
 
@@ -400,22 +412,36 @@ impl StaggeredL4WorkingSet {
         self.layers.len()
     }
 
-    /// Freezes or unfreezes working-set refreshes and bank swaps (e.g., during speculative verify).
-    pub fn set_frozen(&mut self, frozen: bool) {
-        self.frozen = frozen;
+    /// Re-entrantly increments (`true`) or saturating-decrements (`false`) the freeze depth.
+    ///
+    /// While `working_set_freeze_depth() > 0`, all `L4` working-set refreshes and double-buffer
+    /// bank swaps are suppressed.
+    pub fn set_working_set_frozen(&mut self, frozen: bool) {
+        step_freeze_depth(&mut self.working_set_freeze_depth, frozen);
     }
 
-    /// Returns `true` when refreshes and bank swaps are currently frozen.
+    /// Freezes or unfreezes working-set refreshes and bank swaps (alias for [`Self::set_working_set_frozen`]).
+    pub fn set_frozen(&mut self, frozen: bool) {
+        self.set_working_set_frozen(frozen);
+    }
+
+    /// Current re-entrant working-set freeze depth (`0` = unfrozen).
+    #[must_use]
+    pub const fn working_set_freeze_depth(&self) -> u32 {
+        self.working_set_freeze_depth
+    }
+
+    /// Returns `true` when refreshes and bank swaps are currently frozen (`depth > 0`).
     #[must_use]
     pub const fn is_frozen(&self) -> bool {
-        self.frozen
+        self.working_set_freeze_depth > 0
     }
 
     /// Returns `true` when `layer_idx` is scheduled to refresh at `decode_step`:
-    /// `!frozen && (decode_step + layer_idx) % refresh_interval == 0`.
+    /// `!is_frozen() && (decode_step + layer_idx) % refresh_interval == 0`.
     #[must_use]
     pub fn should_refresh(&self, layer_idx: usize, decode_step: u64) -> bool {
-        if self.frozen || layer_idx >= self.layers.len() {
+        if self.is_frozen() || layer_idx >= self.layers.len() {
             return false;
         }
         let phase = decode_step.wrapping_add(layer_idx as u64);
@@ -471,7 +497,7 @@ impl StaggeredL4WorkingSet {
         layer_idx: usize,
         mut pages: Vec<usize>,
     ) -> Result<BankId, KvError> {
-        if self.frozen {
+        if self.is_frozen() {
             return Err(KvError::InvalidPlan(
                 "cannot begin L4 staging refresh while working set is frozen",
             ));
@@ -493,7 +519,7 @@ impl StaggeredL4WorkingSet {
         layer_idx: usize,
         decode_step: u64,
     ) -> Result<BankId, KvError> {
-        if self.frozen {
+        if self.is_frozen() {
             return Err(KvError::InvalidPlan(
                 "cannot swap L4 working-set banks while frozen",
             ));
@@ -549,8 +575,9 @@ impl StaggeredL4WorkingSet {
         }
     }
 
-    /// Resets all layer banks and statistics for a fresh sequence.
+    /// Resets all layer banks, freeze depth, and statistics for a fresh sequence.
     pub fn reset(&mut self) {
+        self.working_set_freeze_depth = 0;
         for l in &mut self.layers {
             *l = LayerWorkingSet::default();
         }

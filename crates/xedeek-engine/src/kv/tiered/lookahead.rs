@@ -165,8 +165,14 @@ impl QsaLookaheadScheduler {
     }
 
     /// Mutable staggered double-buffered `L4` working-set state.
+    #[cfg(test)]
     pub fn working_set_mut(&mut self) -> &mut StaggeredL4WorkingSet {
         &mut self.working_set
+    }
+
+    /// Re-entrantly freezes (`true`) or unfreezes (`false`) the `L4` working set.
+    pub(crate) fn set_working_set_frozen(&mut self, frozen: bool) {
+        self.working_set.set_working_set_frozen(frozen);
     }
 
     /// Cumulative lookahead scheduler statistics.
@@ -299,6 +305,10 @@ impl QsaLookaheadScheduler {
         pool: &mut QsaColdBlockPool,
         host: &mut [&mut [u8]; 4],
     ) -> Result<LookaheadReapOutcome, EngineError> {
+        if self.working_set.is_frozen() {
+            self.cancel_and_drain(pool);
+            return Ok(LookaheadReapOutcome::NoPrefetchInFlight);
+        }
         let Some(inf) = self.in_flight.take() else {
             return Ok(LookaheadReapOutcome::NoPrefetchInFlight);
         };
@@ -607,5 +617,71 @@ mod tests {
         let mut h = host.planes_mut(0);
         let reap = sched.on_target_layer(3, 0, &mut pool, &mut h).unwrap();
         assert_eq!(reap, LookaheadReapOutcome::NoPrefetchInFlight);
+    }
+
+    #[test]
+    fn l4_working_set_reentrant_freeze_suppresses_refresh_swap_and_preserves_rollback() {
+        let (n_pages, total_tokens) = (32usize, 32 * KV_PAGE_TOKENS);
+        let (mut pool, mut host) = build_spilled_pool(n_pages);
+        let overlay = build_synthetic_overlay(3, n_pages, 4, &[5, 11]);
+        let mut sched =
+            QsaLookaheadScheduler::new(vec![3], L4WorkingSetConfig::default(), Some(overlay))
+                .unwrap();
+        let hidden = [1.0f32; 4];
+
+        // Nested re-entrant freeze: depth 0 -> 1 -> 2 -> 1 (still frozen) -> 0 (unfrozen).
+        assert_eq!(sched.working_set().working_set_freeze_depth(), 0);
+        sched.working_set_mut().set_working_set_frozen(true);
+        sched.working_set_mut().set_working_set_frozen(true);
+        assert_eq!(sched.working_set().working_set_freeze_depth(), 2);
+        assert!(sched.working_set().is_frozen());
+        assert!(!sched.working_set().should_refresh(0, 0));
+        assert!(sched
+            .working_set_mut()
+            .begin_stage_refresh(0, vec![5, 11])
+            .is_err());
+
+        // Trigger at layer 0 while frozen must reuse active bank with 0 NVMe reads.
+        let trig_frozen = sched
+            .on_trigger_layer(0, 0, total_tokens, Some(&hidden), 2, None, &mut pool)
+            .unwrap();
+        assert_eq!(
+            trig_frozen,
+            LookaheadTriggerOutcome::ReusedActiveBank { qsa_idx: 0 }
+        );
+        assert_eq!(pool.pending_async_reads(), 0);
+        assert_eq!(sched.stats().triggers_fired, 0);
+
+        // Speculative rollback (`invalidate_from`) must preserve freeze nesting depth.
+        sched.invalidate_from(total_tokens - 64, Some(&mut pool));
+        assert_eq!(sched.working_set().working_set_freeze_depth(), 2);
+
+        // Unwind one level: depth == 1, still frozen!
+        sched.working_set_mut().set_working_set_frozen(false);
+        assert_eq!(sched.working_set().working_set_freeze_depth(), 1);
+        assert!(sched.working_set().is_frozen());
+        assert!(!sched.working_set().should_refresh(0, 0));
+
+        // Unwind final level: depth == 0 -> refresh & double-buffer bank swap resume normally.
+        sched.working_set_mut().set_working_set_frozen(false);
+        assert_eq!(sched.working_set().working_set_freeze_depth(), 0);
+        assert!(!sched.working_set().is_frozen());
+        assert!(sched.working_set().should_refresh(0, 0));
+        let trig_live = sched
+            .on_trigger_layer(0, 0, total_tokens - 64, Some(&hidden), 2, None, &mut pool)
+            .unwrap();
+        assert!(matches!(
+            trig_live,
+            LookaheadTriggerOutcome::Submitted { .. }
+        ));
+        let mut h = host.planes_mut(0);
+        let reaped = sched.on_target_layer(3, 0, &mut pool, &mut h).unwrap();
+        assert!(matches!(
+            reaped,
+            LookaheadReapOutcome::ReapedAndSwapped {
+                new_active_bank: BankId::BankB,
+                ..
+            }
+        ));
     }
 }

@@ -21,6 +21,7 @@ use crate::drafters::eagle3::Eagle3Drafter;
 use crate::gdn::{gdn_layer_state_bytes, load_gdn_layer_pass};
 use crate::kv::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
 use crate::kv::paged::{PagedKvConfig, PagedKvDevice};
+use crate::kv::tiered::qsa_cold_pool::validate_zero_host_spill_dir;
 use crate::kv::KV_PAGE_TOKENS;
 use crate::linear_dispatch::WeightQuant;
 use crate::model_loader::{embed_and_lm_keys, load_embed_and_lm_head, DenseMlpWeights, QkvWeight};
@@ -455,6 +456,7 @@ impl PagedCausalTarget {
             load_ms: t0.elapsed().as_secs_f64() * 1000.0,
             last_verify_pos_start: 0,
             last_verify_m: 0,
+            working_set_freeze_depth: 0,
         })
     }
 
@@ -521,6 +523,9 @@ fn validate_options(opts: &PagedCausalOptions) -> Result<(), EngineError> {
     }
     if let Some(dc_cfg) = opts.dc_box {
         dc_cfg.validate()?;
+    }
+    if opts.zero_host_kv {
+        let _ = validate_zero_host_spill_dir(opts.kv_cache_dir.as_deref())?;
     }
     Ok(())
 }

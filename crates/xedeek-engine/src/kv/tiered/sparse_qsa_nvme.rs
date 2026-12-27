@@ -463,6 +463,147 @@ fn collect_cold_pages(rows: &[Vec<i32>], vram_cap: usize) -> Vec<usize> {
     pages
 }
 
+fn gather_cold_positions_frozen_no_evict(
+    pool: &mut QsaColdBlockPool,
+    qi: usize,
+    positions: &[i32],
+    host: [&[u8]; 4],
+    stage: &mut [&mut [u8]; 4],
+    dims: (usize, usize),
+    (pk, ps): (usize, usize),
+) -> Result<(), EngineError> {
+    if positions.is_empty() {
+        return Ok(());
+    }
+    let (mut resident, mut missing) = (Vec::new(), BTreeMap::<usize, Vec<(usize, usize)>>::new());
+    for (dst_idx, &p_i32) in positions.iter().enumerate() {
+        let pos = usize::try_from(p_i32)
+            .map_err(|_| CacheErr("negative token position in frozen cold gather"))?;
+        let (lp, toff) = (pos / KV_PAGE_TOKENS, pos % KV_PAGE_TOKENS);
+        if let Some(phys) = pool.resident_slot_of(qi, lp) {
+            resident.push((phys * KV_PAGE_TOKENS + toff, dst_idx));
+        } else {
+            missing.entry(lp).or_default().push((toff, dst_idx));
+        }
+    }
+    if !resident.is_empty() {
+        gather_kv_byte_pairs(host, stage, &resident, dims)?;
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let (mut dk, mut dv, mut dks, mut dvs) =
+        (vec![0u8; pk], vec![0u8; pk], vec![0u8; ps], vec![0u8; ps]);
+    for (lp, entries) in missing {
+        pool.read_logical_planes(qi, lp, 1, host, &mut [&mut dk, &mut dv, &mut dks, &mut dvs])?;
+        gather_kv_byte_pairs([&dk, &dv, &dks, &dvs], stage, &entries, dims)?;
+    }
+    Ok(())
+}
+
+fn pack_and_remap_decode_row_via_stage_frozen(
+    pool: &mut QsaColdBlockPool,
+    (qi, vram_cap, dims, strides): (usize, usize, (usize, usize), (usize, usize)),
+    raw_row: &[i32],
+    host: [&[u8]; 4],
+    stage: &mut [&mut [u8]; 4],
+    out: &mut [i32],
+) -> Result<(), EngineError> {
+    if out.len() < raw_row.len() {
+        return Err(CacheErr("stage decode remap output slice too small"));
+    }
+    let (mut cold_to_packed, mut unique_cold) = (HashMap::new(), Vec::new());
+    for &p in raw_row {
+        if p >= 0 && (p as usize) >= vram_cap {
+            cold_to_packed.entry(p).or_insert_with(|| {
+                unique_cold.push(p);
+                unique_cold.len() - 1
+            });
+        }
+    }
+    if unique_cold.len().div_ceil(KV_PAGE_TOKENS) > pool.window_pages() {
+        return Err(CacheErr("stage-packed cold tokens exceed window_pages"));
+    }
+    gather_cold_positions_frozen_no_evict(pool, qi, &unique_cold, host, stage, dims, strides)?;
+    let vram_base = pool.vram_cap_pages() * KV_PAGE_TOKENS;
+    for (&p, dst) in raw_row.iter().zip(out.iter_mut()) {
+        *dst = if p < 0 || (p as usize) < vram_cap {
+            p
+        } else {
+            (vram_base + cold_to_packed[&p]) as i32
+        };
+    }
+    Ok(())
+}
+
+fn prepare_nvme_decode_chunk(
+    h: &mut QsaHostSparseKv,
+    (qi, vram_cap, dims, strides): (usize, usize, (usize, usize), (usize, usize)),
+    (frozen, frozen_all_resident, lru_cap, stride): (bool, bool, usize, usize),
+    raw_rows: &[Vec<i32>],
+    range: std::ops::Range<usize>,
+    pages: &[usize],
+) -> Result<(PagedKvBufs, bool), EngineError> {
+    let (chunk_m, row_slots_bytes) = (range.len(), range.len() * stride * 4);
+    let pool = h
+        .cold_pool
+        .as_mut()
+        .ok_or_else(|| EngineError::Runtime("missing QsaColdBlockPool".into()))?;
+    let h_up = h
+        .h_qsa_upload_buf
+        .as_mut()
+        .ok_or_else(|| EngineError::Runtime("h_qsa_upload_buf missing".into()))?;
+    let (h_slots, h_counts) = split_upload_i32_mut(h_up, row_slots_bytes, chunk_m)?;
+    let mut host_b = kv4!(h, qi, as_bytes_mut);
+    if !frozen {
+        if let Some(ref mut la) = h.lookahead {
+            let _ = la.reap_for_qsa_layer(qi, h.decode_step, pool, &mut host_b)?;
+        }
+    }
+    if frozen && !frozen_all_resident {
+        let r = &raw_rows[range.start];
+        h_counts[0] = r.len() as i32;
+        let mut st_b = kv4!(stage h);
+        pack_and_remap_decode_row_via_stage_frozen(
+            pool,
+            (qi, vram_cap, dims, strides),
+            r,
+            [host_b[0], host_b[1], host_b[2], host_b[3]],
+            &mut st_b,
+            &mut h_slots[..r.len()],
+        )?;
+        return Ok((h.kv_bufs(None, true)?, true));
+    }
+    if pages.len() > lru_cap && !frozen {
+        let r = &raw_rows[range.start];
+        h_counts[0] = r.len() as i32;
+        let mut st_b = kv4!(stage h);
+        pack_and_remap_decode_row_via_stage(
+            pool,
+            (qi, vram_cap, dims),
+            r,
+            &mut host_b,
+            &mut st_b,
+            &mut h_slots[..r.len()],
+        )?;
+        return Ok((h.kv_bufs(None, true)?, true));
+    }
+    if !frozen {
+        pool.ensure_layer_pages_resident(qi, pages, &mut host_b)?;
+    }
+    for (lr, r) in range.enumerate() {
+        let rr = &raw_rows[r];
+        h_counts[lr] = rr.len() as i32;
+        pool.remap_positions_for_decode(
+            qi,
+            rr,
+            vram_cap,
+            &mut h_slots[lr * stride..lr * stride + rr.len()],
+        )?;
+    }
+    Ok((h.kv_bufs(Some(qi), true)?, false))
+}
+
 /// Streams cold pages (either GPU-indexer selected or sliding-window) and dispatches remapped USM sparse decode.
 pub(super) fn dispatch_nvme_sparse_decode(
     env: &mut TieredKvEnv<'_>,
@@ -471,22 +612,34 @@ pub(super) fn dispatch_nvme_sparse_decode(
     use_indexer: bool,
 ) -> Result<(), EngineError> {
     let raw_rows = collect_nvme_raw_rows(env, budget, row.pos_start, row.m, use_indexer)?;
-    let (q_dim, dims, stride) = (
+    let (q_dim, dims, strides, stride) = (
         env.cfg.q_dim() as usize,
         (
             env.cfg.num_key_value_heads as usize,
             env.cfg.head_dim as usize,
         ),
+        env_kv_strides(env),
         (budget + 15) & !15,
     );
     ensure_qsa_upload_buf(env, row.m * stride * 4 + ROW_COUNTS_ALIGNED_BYTES, false)?;
+    let frozen = env.hsk.is_working_set_frozen();
     let lru_cap = env
         .hsk
         .cold_pool
         .as_ref()
         .map_or(0, QsaColdBlockPool::lru_cap);
     let all_pages = collect_cold_pages(&raw_rows, vram_cap);
-    let single_batch = all_pages.len() <= lru_cap;
+    let frozen_all_resident = frozen
+        && env.hsk.cold_pool.as_ref().is_some_and(|pool| {
+            all_pages
+                .iter()
+                .all(|&lp| pool.resident_slot_of(qi, lp).is_some())
+        });
+    let single_batch = if frozen {
+        frozen_all_resident
+    } else {
+        all_pages.len() <= lru_cap
+    };
     let vram = env_vram_bufs(env, qi);
 
     for ci in 0..if single_batch { 1 } else { row.m } {
@@ -495,56 +648,21 @@ pub(super) fn dispatch_nvme_sparse_decode(
         }
         let range = if single_batch { 0..row.m } else { ci..ci + 1 };
         let (chunk_m, row_slots_bytes) = (range.len(), range.len() * stride * 4);
-        let (host, used_stage) = {
-            let h = &mut *env.hsk;
-            let sub_pages;
-            let pages = if single_batch {
-                all_pages.as_slice()
-            } else {
-                sub_pages = collect_cold_pages(&raw_rows[range.clone()], vram_cap);
-                sub_pages.as_slice()
-            };
-            let pool = h
-                .cold_pool
-                .as_mut()
-                .ok_or_else(|| EngineError::Runtime("missing QsaColdBlockPool".into()))?;
-            let h_up = h
-                .h_qsa_upload_buf
-                .as_mut()
-                .ok_or_else(|| EngineError::Runtime("h_qsa_upload_buf missing".into()))?;
-            let (h_slots, h_counts) = split_upload_i32_mut(h_up, row_slots_bytes, chunk_m)?;
-            let mut host_b = kv4!(h, qi, as_bytes_mut);
-            if let Some(ref mut la) = h.lookahead {
-                let _ = la.reap_for_qsa_layer(qi, h.decode_step, pool, &mut host_b)?;
-            }
-            if pages.len() > lru_cap {
-                let r = &raw_rows[range.start];
-                h_counts[0] = r.len() as i32;
-                let mut st_b = kv4!(stage h);
-                pack_and_remap_decode_row_via_stage(
-                    pool,
-                    (qi, vram_cap, dims),
-                    r,
-                    &mut host_b,
-                    &mut st_b,
-                    &mut h_slots[..r.len()],
-                )?;
-                (h.kv_bufs(None, true)?, true)
-            } else {
-                pool.ensure_layer_pages_resident(qi, pages, &mut host_b)?;
-                for (lr, r) in range.clone().enumerate() {
-                    let rr = &raw_rows[r];
-                    h_counts[lr] = rr.len() as i32;
-                    pool.remap_positions_for_decode(
-                        qi,
-                        rr,
-                        vram_cap,
-                        &mut h_slots[lr * stride..lr * stride + rr.len()],
-                    )?;
-                }
-                (h.kv_bufs(Some(qi), true)?, false)
-            }
+        let sub_pages;
+        let pages = if single_batch {
+            all_pages.as_slice()
+        } else {
+            sub_pages = collect_cold_pages(&raw_rows[range.clone()], vram_cap);
+            sub_pages.as_slice()
         };
+        let (host, used_stage) = prepare_nvme_decode_chunk(
+            env.hsk,
+            (qi, vram_cap, dims, strides),
+            (frozen, frozen_all_resident, lru_cap, stride),
+            &raw_rows,
+            range.clone(),
+            pages,
+        )?;
         upload_and_dispatch_usm(
             env,
             (row, vram_cap, (range.start * q_dim * 2) as u64),

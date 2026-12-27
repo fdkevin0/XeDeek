@@ -1,5 +1,5 @@
-//! Binary types, content-addressed hashes, 4 KiB-aligned `.blk` headers, and bounds-checked
-//! `index.bin` (v5/v6) codec for the L2 NVMe KV block pool.
+//! Binary types, content-addressed hashes, 4 KiB-aligned `.blk`/`.box` headers, and bounds-checked
+//! `index.bin` (v5/v6/v7) codec for the L2 NVMe KV block pool and cold session extents.
 
 use crate::kv::error::KvError;
 use sha2::{Digest, Sha256};
@@ -20,8 +20,45 @@ pub const DEFAULT_PREFETCH_CACHE_BYTES: usize = 64 * 1024 * 1024;
 pub const INDEX_MAGIC: [u8; 8] = *b"XDKIDX01";
 /// Legacy v5 index format version (read-compatible on upgrade; text-only checkpoints).
 pub const INDEX_VERSION_V5: u32 = 5;
-/// Current v6 index format version (adds content-addressed `multimodal_spans` per checkpoint).
+/// Legacy v6 index format version (read-compatible on upgrade; adds `multimodal_spans`).
 pub const INDEX_VERSION_V6: u32 = 6;
+/// Current v7 index format version (adds generation-isolated `.box` / cold `.blk` extent refs).
+pub const INDEX_VERSION_V7: u32 = 7;
+/// Magic header for 4 KiB-aligned content-addressed `.box` cold session metadata files.
+pub const BOX_MAGIC: [u8; 8] = *b"XDKBOX01";
+const BOX_DIR_MAGIC: [u8; 8] = *b"XDKBDR01";
+const BOX_DIR_VERSION: u32 = 1;
+/// Upper bound on serialized `DC-Box` summary bytes inside one [`ColdBoxDirectory`] (`16 MiB`).
+pub const MAX_COLD_BOX_SUMMARY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Physical file kind stored in the content-addressed NVMe block pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PoolBlockKind {
+    /// Content-addressed KV / hot-state `.blk` block (`BLOCK_MAGIC`).
+    Blk,
+    /// Content-addressed cold session `.box` index/summary block (`BOX_MAGIC`).
+    Box,
+}
+
+impl PoolBlockKind {
+    /// Returns the 8-byte on-disk header magic for this block kind.
+    #[must_use]
+    pub const fn magic(self) -> [u8; 8] {
+        match self {
+            Self::Blk => BLOCK_MAGIC,
+            Self::Box => BOX_MAGIC,
+        }
+    }
+
+    /// Returns the lowercase filename extension (`"blk"` or `"box"`).
+    #[must_use]
+    pub const fn ext(self) -> &'static str {
+        match self {
+            Self::Blk => "blk",
+            Self::Box => "box",
+        }
+    }
+}
 /// Maximum `multimodal_spans` entries accepted per checkpoint during index decoding.
 pub const MAX_MULTIMODAL_SPANS: usize = 64;
 /// Maximum `hot_expert_sketch` element count accepted during index decoding.
@@ -128,10 +165,24 @@ impl PrefixHash {
         })
     }
 
-    /// Computes the deterministic 128-bit block hash from `model_fingerprint` and `payload`.
+    /// Computes the deterministic 128-bit `.blk` hash from `model_fingerprint` and `payload`.
     pub fn compute_block(model_fingerprint: &str, payload: &[u8]) -> Self {
+        Self::compute_pool_block(PoolBlockKind::Blk, model_fingerprint, payload)
+    }
+
+    /// Computes the deterministic 128-bit `.box` hash from `model_fingerprint` and `payload`.
+    pub fn compute_box(model_fingerprint: &str, payload: &[u8]) -> Self {
+        Self::compute_pool_block(PoolBlockKind::Box, model_fingerprint, payload)
+    }
+
+    /// Computes a domain-separated 128-bit content hash for `kind` (`.blk` or `.box`).
+    pub fn compute_pool_block(
+        kind: PoolBlockKind,
+        model_fingerprint: &str,
+        payload: &[u8],
+    ) -> Self {
         let mut h = Sha256::new();
-        h.update(BLOCK_MAGIC);
+        h.update(kind.magic());
         Self::from_sha256(h, model_fingerprint, payload.len(), |h| h.update(payload))
     }
 
@@ -247,6 +298,18 @@ pub struct DiskCheckpointMeta {
     pub block_hashes: Vec<PrefixHash>,
     /// Content-addressed multimodal spans covering images inside `tokens` (sorted by `token_offset`).
     pub multimodal_spans: Vec<MultimodalSpanKey>,
+    /// Monotonic checkpoint generation assigned on persistence (`0` for legacy v5/v6 entries).
+    pub checkpoint_gen: u64,
+    /// Exact logical byte length of the serialized `.box` cold session metadata (`0` when absent).
+    pub box_bytes: u64,
+    /// Ordered content-addressed `.box` metadata block hashes (`BOX_MAGIC`).
+    pub box_block_hashes: Vec<PrefixHash>,
+    /// Exact unpadded logical payload bytes per cold KV `.blk` page extent (`0` when absent).
+    pub cold_kv_page_bytes: u32,
+    /// Logical count of cold KV pages persisted by reference (`0` = standard inline checkpoint).
+    pub cold_kv_page_count: u32,
+    /// Ordered content-addressed immutable `.blk` cold KV page extent hashes (`BLOCK_MAGIC`).
+    pub cold_kv_block_hashes: Vec<PrefixHash>,
 }
 
 impl DiskCheckpointMeta {
@@ -296,6 +359,148 @@ impl DiskCheckpointMeta {
         );
         Ok((state, aux, lens))
     }
+
+    /// Returns `true` when this checkpoint carries `.box` / cold `.blk` extent references.
+    #[must_use]
+    pub fn has_cold_extents(&self) -> bool {
+        !self.box_block_hashes.is_empty()
+            || !self.cold_kv_block_hashes.is_empty()
+            || self.cold_kv_page_count > 0
+    }
+
+    pub(crate) fn validated_box_lens(&self) -> Result<(usize, Vec<usize>), KvError> {
+        let sz = KvError::NvmeSizeMismatch;
+        let box_len =
+            usize::try_from(self.box_bytes).map_err(|_| sz("meta box_bytes overflows usize"))?;
+        let expected_blocks = box_len.div_ceil(KV_BLOCK_DATA_BYTES);
+        check_err!(
+            expected_blocks <= MAX_BLOCK_COUNT,
+            sz("checkpoint box block count exceeds cap")
+        );
+        let mut lens = Vec::with_capacity(expected_blocks);
+        lens.extend(core::iter::repeat_n(
+            KV_BLOCK_DATA_BYTES,
+            box_len / KV_BLOCK_DATA_BYTES,
+        ));
+        if box_len % KV_BLOCK_DATA_BYTES != 0 {
+            lens.push(box_len % KV_BLOCK_DATA_BYTES);
+        }
+        check_err!(
+            self.box_block_hashes.len() == lens.len(),
+            KvError::NvmeCorruptBlob("checkpoint box_block_hashes count mismatch")
+        );
+        Ok((box_len, lens))
+    }
+
+    pub(crate) fn validated_cold_kv_lens(&self) -> Result<Vec<usize>, KvError> {
+        if self.cold_kv_block_hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pb = self.cold_kv_page_bytes as usize;
+        let ok = (1..=KV_BLOCK_DATA_BYTES).contains(&pb)
+            && self.cold_kv_block_hashes.len() <= MAX_BLOCK_COUNT;
+        check_err!(
+            ok,
+            KvError::NvmeCorruptBlob("invalid cold_kv_page_bytes or extent count")
+        );
+        Ok(vec![pb; self.cold_kv_block_hashes.len()])
+    }
+}
+
+/// Compact `.box` cold session directory mapping `(layer, logical_page)` coordinates to
+/// immutable `.blk` extent indices inside [`DiskCheckpointMeta::cold_kv_block_hashes`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColdBoxDirectory {
+    /// Number of KV layers covered by this cold session.
+    pub num_kv_layers: u32,
+    /// Total logical pages covered by the session (`token_count.div_ceil(KV_PAGE_TOKENS)`).
+    pub total_pages: u32,
+    /// Leading `L0` sink pages captured inline in the `O(1)` hot state blob.
+    pub hot_sink_pages: u32,
+    /// First logical page index of the `L1_hot` tail captured inline in the `O(1)` hot blob.
+    pub hot_tail_start_page: u32,
+    /// Number of `L1_hot` tail pages captured inline in the `O(1)` hot state blob.
+    pub hot_tail_pages: u32,
+    /// Ordered `(layer_idx, logical_page)` entries aligned 1-to-1 with `cold_kv_block_hashes`.
+    pub cold_entries: Vec<(u16, u32)>,
+    /// Optional compact serialized `DC-Box` / QSA summary bytes for instant sparse scoring.
+    pub dc_box_summary: Vec<u8>,
+}
+
+impl ColdBoxDirectory {
+    /// Encodes this cold session directory into a checksummed binary payload for `.box` storage.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let entries = &self.cold_entries[..self.cold_entries.len().min(MAX_BLOCK_COUNT)];
+        let summary =
+            &self.dc_box_summary[..self.dc_box_summary.len().min(MAX_COLD_BOX_SUMMARY_BYTES)];
+        let mut out = Vec::with_capacity(48 + entries.len() * 6 + summary.len());
+        out.extend_from_slice(&BOX_DIR_MAGIC);
+        BOX_DIR_VERSION.write_le(&mut out);
+        self.num_kv_layers.write_le(&mut out);
+        self.total_pages.write_le(&mut out);
+        self.hot_sink_pages.write_le(&mut out);
+        self.hot_tail_start_page.write_le(&mut out);
+        self.hot_tail_pages.write_le(&mut out);
+        (entries.len() as u32).write_le(&mut out);
+        for &(layer, page) in entries {
+            layer.write_le(&mut out);
+            page.write_le(&mut out);
+        }
+        (summary.len() as u32).write_le(&mut out);
+        out.extend_from_slice(summary);
+        let csum = fnv1a_64(&out);
+        csum.write_le(&mut out);
+        out
+    }
+
+    /// Decodes and validates a [`ColdBoxDirectory`] payload read from `.box` storage.
+    pub fn decode(raw: &[u8]) -> Result<Self, KvError> {
+        let err = KvError::NvmeCorruptBlob;
+        check_err!(
+            raw.len() >= 48,
+            err("cold box directory shorter than header")
+        );
+        let (body, tail) = raw.split_at(raw.len() - 8);
+        let stored_csum = u64::from_le_bytes(tail.try_into().expect("8-byte checksum"));
+        check_err!(
+            fnv1a_64(body) == stored_csum,
+            err("cold box directory checksum mismatch")
+        );
+        let mut r = SliceReader::new(body);
+        check_err!(
+            r.read_bytes(8)? == BOX_DIR_MAGIC,
+            err("invalid cold box directory magic")
+        );
+        check_err!(
+            r.le::<u32>()? == BOX_DIR_VERSION,
+            err("unsupported cold box directory version")
+        );
+        let (num_kv_layers, total_pages, hot_sink_pages, hot_tail_start_page, hot_tail_pages) =
+            (r.le()?, r.le()?, r.le()?, r.le()?, r.le()?);
+        let cold_entries = r.read_vec(
+            None,
+            MAX_BLOCK_COUNT,
+            6,
+            "cold box entries exceed bounds",
+            |r| Ok((r.le::<u16>()?, r.le::<u32>()?)),
+        )?;
+        let summary_len = r.le::<u32>()? as usize;
+        check_err!(
+            summary_len <= MAX_COLD_BOX_SUMMARY_BYTES,
+            err("cold box summary exceeds cap")
+        );
+        let dc_box_summary = r.read_bytes(summary_len)?.to_vec();
+        Ok(Self {
+            num_kv_layers,
+            total_pages,
+            hot_sink_pages,
+            hot_tail_start_page,
+            hot_tail_pages,
+            cold_entries,
+            dc_box_summary,
+        })
+    }
 }
 
 /// Decoded 4 KiB `.blk` block header stored at offset `0` of every content-addressed block file.
@@ -312,10 +517,15 @@ pub struct BlockHeader {
 }
 
 impl BlockHeader {
-    /// Encodes this header into a zero-padded 4 KiB header page.
+    /// Encodes this header into a zero-padded 4 KiB `.blk` header page (`BLOCK_MAGIC`).
     pub fn encode(&self) -> [u8; BLOCK_HEADER_BYTES] {
+        self.encode_with_magic(BLOCK_MAGIC)
+    }
+
+    /// Encodes this header with `magic` (`BLOCK_MAGIC` or `BOX_MAGIC`) into a 4 KiB header page.
+    pub fn encode_with_magic(&self, magic: [u8; 8]) -> [u8; BLOCK_HEADER_BYTES] {
         let mut b = [0u8; BLOCK_HEADER_BYTES];
-        b[0..8].copy_from_slice(&BLOCK_MAGIC);
+        b[0..8].copy_from_slice(&magic);
         b[8..12].copy_from_slice(&BLOCK_VERSION.to_le_bytes());
         b[12..16].copy_from_slice(&(BLOCK_HEADER_BYTES as u32).to_le_bytes());
         b[16..20].copy_from_slice(&self.payload_bytes.to_le_bytes());
@@ -325,15 +535,23 @@ impl BlockHeader {
         b
     }
 
-    /// Decodes and validates a 4 KiB `.blk` header block.
+    /// Decodes and validates a 4 KiB `.blk` header block (`BLOCK_MAGIC`).
     pub fn decode(block: &[u8]) -> Result<Self, KvError> {
+        Self::decode_with_magic(block, BLOCK_MAGIC)
+    }
+
+    /// Decodes and validates a 4 KiB `.blk` or `.box` header block matching `expected_magic`.
+    pub fn decode_with_magic(block: &[u8], expected_magic: [u8; 8]) -> Result<Self, KvError> {
         let blk = KvError::NvmeCorruptBlob;
         check_err!(
             block.len() >= BLOCK_PACKED_HEADER_BYTES,
             blk("block header shorter than 64 bytes")
         );
         let mut r = SliceReader::new(block);
-        check_err!(r.read_bytes(8)? == BLOCK_MAGIC, blk("invalid block magic"));
+        check_err!(
+            r.read_bytes(8)? == expected_magic,
+            blk("invalid block magic")
+        );
         let (ver, hdr_sz, pb, tb, csum): (u32, u32, u32, u32, u64) =
             (r.le()?, r.le()?, r.le()?, r.le()?, r.le()?);
         let v_ok = ver == BLOCK_VERSION && hdr_sz as usize == BLOCK_HEADER_BYTES;
@@ -527,12 +745,12 @@ impl<'a> SliceReader<'a> {
     }
 }
 
-/// Serializes index entries into the `index.bin` v6 binary format (including `block_hashes`
-/// and `multimodal_spans`).
+/// Serializes index entries into the `index.bin` v7 binary format (including `block_hashes`,
+/// `multimodal_spans`, and generation-isolated `.box` / cold `.blk` extent refs).
 pub fn encode_index<'a>(entries: impl ExactSizeIterator<Item = &'a DiskCheckpointMeta>) -> Vec<u8> {
     let count = entries.len();
     let mut out = vec![0u8; INDEX_HEADER_BYTES];
-    out.reserve(count * 320);
+    out.reserve(count * 352);
 
     for m in entries {
         let hex = m
@@ -568,17 +786,31 @@ pub fn encode_index<'a>(entries: impl ExactSizeIterator<Item = &'a DiskCheckpoin
             }
             out.extend_from_slice(&s.content_hash);
         }
+        m.checkpoint_gen.write_le(&mut out);
+        m.box_bytes.write_le(&mut out);
+        let boxes = &m.box_block_hashes[..m.box_block_hashes.len().min(MAX_BLOCK_COUNT)];
+        (boxes.len() as u32).write_le(&mut out);
+        for bh in boxes {
+            out.extend_from_slice(&bh.as_bytes());
+        }
+        m.cold_kv_page_bytes.write_le(&mut out);
+        m.cold_kv_page_count.write_le(&mut out);
+        let cold = &m.cold_kv_block_hashes[..m.cold_kv_block_hashes.len().min(MAX_BLOCK_COUNT)];
+        (cold.len() as u32).write_le(&mut out);
+        for bh in cold {
+            out.extend_from_slice(&bh.as_bytes());
+        }
     }
 
     let csum = fnv1a_64(&out[INDEX_HEADER_BYTES..]);
     out[0..8].copy_from_slice(&INDEX_MAGIC);
-    out[8..12].copy_from_slice(&INDEX_VERSION_V6.to_le_bytes());
+    out[8..12].copy_from_slice(&INDEX_VERSION_V7.to_le_bytes());
     out[12..16].copy_from_slice(&(count as u32).to_le_bytes());
     out[16..24].copy_from_slice(&csum.to_le_bytes());
     out
 }
 
-/// Decodes `index.bin` (v5 or v6) with checksum verification and allocation bounds checks.
+/// Decodes `index.bin` (v5, v6, or v7) with checksum verification and allocation bounds checks.
 pub fn decode_index(raw: &[u8]) -> Result<Vec<DiskCheckpointMeta>, KvError> {
     let idx = KvError::NvmeCorruptIndex;
     check_err!(
@@ -589,7 +821,10 @@ pub fn decode_index(raw: &[u8]) -> Result<Vec<DiskCheckpointMeta>, KvError> {
     check_err!(r.read_bytes(8)? == INDEX_MAGIC, idx("invalid index magic"));
     let version = r.le::<u32>()?;
     check_err!(
-        version == INDEX_VERSION_V5 || version == INDEX_VERSION_V6,
+        matches!(
+            version,
+            INDEX_VERSION_V5 | INDEX_VERSION_V6 | INDEX_VERSION_V7
+        ),
         idx("unsupported index version")
     );
     let count = r.le::<u32>()? as usize;
@@ -615,7 +850,7 @@ pub fn decode_index(raw: &[u8]) -> Result<Vec<DiskCheckpointMeta>, KvError> {
         m.block_hashes = r.read_vec(None, MAX_BLOCK_COUNT, 16, blk_err, |r| {
             Ok(PrefixHash::from_bytes(r.read_array::<16>()?))
         })?;
-        if version == INDEX_VERSION_V6 {
+        if version >= INDEX_VERSION_V6 {
             let mm_err = "multimodal_span_count exceeds bounds or remaining bytes";
             m.multimodal_spans = r.read_vec(None, MAX_MULTIMODAL_SPANS, 44, mm_err, |r| {
                 let token_offset = usize::try_from(r.le::<u64>()?)
@@ -630,6 +865,20 @@ pub fn decode_index(raw: &[u8]) -> Result<Vec<DiskCheckpointMeta>, KvError> {
                     grid_thw,
                     content_hash,
                 })
+            })?;
+        }
+        if version >= INDEX_VERSION_V7 {
+            let box_err = "box_block_count exceeds bounds or remaining bytes";
+            let cold_err = "cold_kv_block_count exceeds bounds or remaining bytes";
+            m.checkpoint_gen = r.le()?;
+            m.box_bytes = r.le()?;
+            m.box_block_hashes = r.read_vec(None, MAX_BLOCK_COUNT, 16, box_err, |r| {
+                Ok(PrefixHash::from_bytes(r.read_array::<16>()?))
+            })?;
+            m.cold_kv_page_bytes = r.le()?;
+            m.cold_kv_page_count = r.le()?;
+            m.cold_kv_block_hashes = r.read_vec(None, MAX_BLOCK_COUNT, 16, cold_err, |r| {
+                Ok(PrefixHash::from_bytes(r.read_array::<16>()?))
             })?;
         }
         out.push(m);

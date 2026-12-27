@@ -4,10 +4,12 @@ use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Result, L0Runtime, P
 use xedeek_runtime::api::MultimodalSpanKey;
 
 use super::store::{
-    compute_state_layout, HostCacheMeta, LayerOffsets, PrefixCacheHost, PrefixSnapshot,
-    StagedPayload, StagedSnapshot, StateLayout, SKETCH_TOP_K,
+    compute_state_layout, compute_state_layout_with_qsa_pages, ColdExtentCapture, HostCacheMeta,
+    LayerOffsets, PrefixCacheHost, PrefixSnapshot, StagedPayload, StagedSnapshot, StateLayout,
+    SKETCH_TOP_K,
 };
 use crate::causal_target::{align64, DevSlice};
+use crate::kv::nvme::ColdBoxDirectory;
 use crate::kv::nvme_cache::{copy_dev_slice_h2d_chunked, copy_host_to_dev_at_chunked};
 use crate::kv::paged::kv_page_byte_strides;
 use crate::kv::KV_PAGE_TOKENS;
@@ -354,6 +356,44 @@ fn stage_one_qsa_layer_d2h<H: PrefixCacheHost>(
     Ok(())
 }
 
+fn stage_cold_hot_spans_d2h<H: PrefixCacheHost>(
+    host: &mut H,
+    slot: usize,
+    qi: usize,
+    (page_k_b, page_s_b): (usize, usize),
+    cap: &ColdExtentCapture,
+    lo: &LayerOffsets,
+    mut push: impl FnMut(usize, &[u8]),
+) -> Result<(), EngineError> {
+    let mut copy_span =
+        |start_page: usize, num_pages: usize, dst_page_off: usize| -> Result<(), EngineError> {
+            if num_pages == 0 {
+                return Ok(());
+            }
+            let (k_b, s_b) = (num_pages * page_k_b, num_pages * page_s_b);
+            let (k_dst, s_dst) = (dst_page_off * page_k_b, dst_page_off * page_s_b);
+            host.read_host_kv_overflow(
+                slot,
+                qi,
+                (start_page, num_pages),
+                (page_k_b, page_s_b),
+                (0, k_b, 0, s_b),
+                |k, v, ks, vs| {
+                    push(lo.k + k_dst, k);
+                    push(lo.v + k_dst, v);
+                    push(lo.k_scales + s_dst, ks);
+                    push(lo.v_scales + s_dst, vs);
+                },
+            )
+        };
+    copy_span(0, cap.hot_sink_pages, 0)?;
+    copy_span(
+        cap.hot_tail_start_page,
+        cap.hot_tail_pages,
+        cap.hot_sink_pages,
+    )
+}
+
 /// Captures GPU/host state of `slot` into `stage` via a single batched BCS D2H `synchronize()`.
 pub(crate) fn stage_snapshot_d2h_slot<H: PrefixCacheHost>(
     host: &mut H,
@@ -363,11 +403,16 @@ pub(crate) fn stage_snapshot_d2h_slot<H: PrefixCacheHost>(
     multimodal_spans: Vec<MultimodalSpanKey>,
     next_token: Option<i32>,
 ) -> Result<StagedSnapshot, EngineError> {
-    let layout = compute_state_layout(host, tokens.len());
+    let cold_cap = host.capture_cold_extents(slot, tokens.len())?;
+    let layout = match cold_cap.as_ref() {
+        Some(cap) => compute_state_layout_with_qsa_pages(host, tokens.len(), cap.hot_pages_count()),
+        None => compute_state_layout(host, tokens.len()),
+    };
     let (meta, sm) = (host.cache_meta(), host.slot_meta(slot));
-    let dims = kv_page_dims(meta, layout, sm.migrated);
+    let skip_vram = sm.migrated || cold_cap.is_some();
+    let dims = kv_page_dims(meta, layout, skip_vram);
     let (has_ple, migrated, use_paged_vram) = (meta.has_ple, sm.migrated, sm.use_paged_vram);
-    let page_table = if use_paged_vram && !migrated {
+    let page_table = if use_paged_vram && !skip_vram {
         sm.page_table.to_vec()
     } else {
         Vec::new()
@@ -380,34 +425,59 @@ pub(crate) fn stage_snapshot_d2h_slot<H: PrefixCacheHost>(
         sm.tok_hist,
     );
     let qsa_layers: Vec<(usize, DevSlice)> = sm.qsa_k_idx.iter().copied().enumerate().collect();
-
-    if slot == 0 && layout.gdn_rec_bytes > 0 {
-        host.sync_gdn_rec_to_primary()?;
-    }
-    let stage_buf = ensure_stage_buf(stage, host.state_transfer_mut().0, d2h_bytes.max(4096))?;
-    if d2h_bytes > 0 || migrated {
-        host.state_transfer_mut().0.compute()?.synchronize()?;
-    }
-
     let offs = layout.offsets(qsa_layers.iter().map(|(_, k_idx)| k_idx.addr() != 0));
-    let mut batch = D2hBatch::new(stage_buf, layout.total_bytes);
-    {
-        let (rt, arena, _) = host.state_transfer_mut();
-        batch.queue_slice(rt, arena, gdn_conv, offs.gdn_conv, layout.gdn_conv_bytes)?;
-        batch.queue_slice(rt, arena, gdn_rec, offs.gdn_rec, layout.gdn_rec_bytes)?;
-    }
 
-    let host_start = if migrated { 0 } else { dims.0 };
-    let qsa_ctx = QsaXferCtx::new(layout, &page_table, use_paged_vram, dims, host_start);
-    for (&(qi, k_idx), lo) in qsa_layers.iter().zip(&offs.layers) {
-        stage_one_qsa_layer_d2h(&mut batch, host, slot, &qsa_ctx, (qi, k_idx, lo))?;
-    }
-    if has_ple {
-        let (rt, arena, _) = host.state_transfer_mut();
-        batch.queue_slice(rt, arena, ple_hist, offs.ple_hist, layout.ple_hist_bytes)?;
-    }
-
-    let payload = batch.finish(host.state_transfer_mut().0)?;
+    let payload = if let Some(cap) = cold_cap.as_ref().filter(|_| d2h_bytes == 0) {
+        let mut assembled = vec![0u8; layout.total_bytes];
+        for (&(qi, _), lo) in qsa_layers.iter().zip(&offs.layers) {
+            stage_cold_hot_spans_d2h(host, slot, qi, (dims.1, dims.2), cap, lo, |off, data| {
+                assembled[off..off + data.len()].copy_from_slice(data);
+            })?;
+        }
+        StagedPayload::Assembled(assembled)
+    } else {
+        if slot == 0 && layout.gdn_rec_bytes > 0 {
+            host.sync_gdn_rec_to_primary()?;
+        }
+        let stage_buf = ensure_stage_buf(stage, host.state_transfer_mut().0, d2h_bytes.max(4096))?;
+        if d2h_bytes > 0 || migrated {
+            host.state_transfer_mut().0.compute()?.synchronize()?;
+        }
+        let mut batch = D2hBatch::new(stage_buf, layout.total_bytes);
+        {
+            let (rt, arena, _) = host.state_transfer_mut();
+            batch.queue_slice(rt, arena, gdn_conv, offs.gdn_conv, layout.gdn_conv_bytes)?;
+            batch.queue_slice(rt, arena, gdn_rec, offs.gdn_rec, layout.gdn_rec_bytes)?;
+        }
+        if let Some(cap) = cold_cap.as_ref() {
+            for (&(qi, k_idx), lo) in qsa_layers.iter().zip(&offs.layers) {
+                if let Some(idx_off) = lo.k_idx {
+                    let (rt, arena, _) = host.state_transfer_mut();
+                    batch.queue_slice(rt, arena, k_idx, idx_off, layout.qsa_idx_bytes_per_layer)?;
+                }
+                stage_cold_hot_spans_d2h(
+                    host,
+                    slot,
+                    qi,
+                    (dims.1, dims.2),
+                    cap,
+                    lo,
+                    |off, data| batch.push_host(off, data),
+                )?;
+            }
+        } else {
+            let host_start = if migrated { 0 } else { dims.0 };
+            let qsa_ctx = QsaXferCtx::new(layout, &page_table, use_paged_vram, dims, host_start);
+            for (&(qi, k_idx), lo) in qsa_layers.iter().zip(&offs.layers) {
+                stage_one_qsa_layer_d2h(&mut batch, host, slot, &qsa_ctx, (qi, k_idx, lo))?;
+            }
+        }
+        if has_ple {
+            let (rt, arena, _) = host.state_transfer_mut();
+            batch.queue_slice(rt, arena, ple_hist, offs.ple_hist, layout.ple_hist_bytes)?;
+        }
+        batch.finish(host.state_transfer_mut().0)?
+    };
     let hot_expert_sketch = host.extract_hot_sketch(SKETCH_TOP_K);
     Ok(StagedSnapshot {
         tokens: tokens.to_vec(),
@@ -417,7 +487,37 @@ pub(crate) fn stage_snapshot_d2h_slot<H: PrefixCacheHost>(
         layout,
         payload,
         hot_expert_sketch,
+        cold_extents: cold_cap.map(|c| c.payload),
     })
+}
+
+fn restore_qsa_k_idx_slice<H: PrefixCacheHost>(
+    host: &mut H,
+    stage_buf: &mut PinnedHostBuffer,
+    k_idx: DevSlice,
+    buf: &[u8],
+    idx_off: usize,
+    idx_bytes: usize,
+) -> Result<(), EngineError> {
+    let copy_b = idx_bytes.min(k_idx.alloc_bytes());
+    let (rt, arena, _) = host.state_transfer_mut();
+    if copy_b > 0 {
+        copy_dev_slice_h2d_chunked(
+            arena,
+            rt.compute()?,
+            k_idx,
+            &buf[idx_off..idx_off + copy_b],
+            stage_buf,
+        )?;
+    }
+    if k_idx.alloc_bytes() > copy_b {
+        let list = rt.compute()?;
+        k_idx
+            .offset_bytes(copy_b)
+            .fill_zero(arena, list, k_idx.alloc_bytes() - copy_b)?;
+        list.synchronize()?;
+    }
+    Ok(())
 }
 
 fn restore_one_qsa_layer<H: PrefixCacheHost>(
@@ -470,26 +570,52 @@ fn restore_one_qsa_layer<H: PrefixCacheHost>(
         )?;
     }
     if let Some(idx_off) = lo.k_idx {
-        let copy_b = ctx.layout.qsa_idx_bytes_per_layer.min(k_idx.alloc_bytes());
-        let (rt, arena, _) = host.state_transfer_mut();
-        if copy_b > 0 {
-            copy_dev_slice_h2d_chunked(
-                arena,
-                rt.compute()?,
-                k_idx,
-                &buf[idx_off..idx_off + copy_b],
-                stage_buf,
-            )?;
-        }
-        if k_idx.alloc_bytes() > copy_b {
-            let list = rt.compute()?;
-            k_idx
-                .offset_bytes(copy_b)
-                .fill_zero(arena, list, k_idx.alloc_bytes() - copy_b)?;
-            list.synchronize()?;
-        }
+        restore_qsa_k_idx_slice(
+            host,
+            stage_buf,
+            k_idx,
+            buf,
+            idx_off,
+            ctx.layout.qsa_idx_bytes_per_layer,
+        )?;
     }
     Ok(())
+}
+
+fn restore_cold_hot_spans<H: PrefixCacheHost>(
+    host: &mut H,
+    slot: usize,
+    qi: usize,
+    (page_k_b, page_s_b): (usize, usize),
+    box_dir: &ColdBoxDirectory,
+    buf: &[u8],
+    lo: &LayerOffsets,
+) -> Result<(), EngineError> {
+    let sink_n = box_dir.hot_sink_pages as usize;
+    let tail_start = box_dir.hot_tail_start_page as usize;
+    let tail_n = box_dir.hot_tail_pages as usize;
+    let mut write_span =
+        |start_page: usize, num_pages: usize, src_page_off: usize| -> Result<(), EngineError> {
+            if num_pages == 0 {
+                return Ok(());
+            }
+            let (k_off, k_b) = (src_page_off * page_k_b, num_pages * page_k_b);
+            let (s_off, s_b) = (src_page_off * page_s_b, num_pages * page_s_b);
+            host.write_host_kv_overflow(
+                slot,
+                qi,
+                (start_page, num_pages),
+                (start_page * page_k_b, start_page * page_s_b),
+                [
+                    &buf[lo.k + k_off..lo.k + k_off + k_b],
+                    &buf[lo.v + k_off..lo.v + k_off + k_b],
+                    &buf[lo.k_scales + s_off..lo.k_scales + s_off + s_b],
+                    &buf[lo.v_scales + s_off..lo.v_scales + s_off + s_b],
+                ],
+            )
+        };
+    write_span(0, sink_n, 0)?;
+    write_span(tail_start, tail_n, sink_n)
 }
 
 /// Restores a [`PrefixSnapshot`] into `slot`'s GPU/host state, leaving all other active slots untouched.
@@ -497,65 +623,107 @@ pub(crate) fn restore_snapshot_slot<H: PrefixCacheHost>(
     host: &mut H,
     slot: usize,
     stage: &mut Option<PinnedHostBuffer>,
-    snap: &PrefixSnapshot,
+    snap: PrefixSnapshot,
 ) -> Result<(), EngineError> {
-    let layout = snap.layout;
-    let max_xfer = layout
-        .gdn_rec_bytes
-        .max(layout.gdn_conv_bytes)
-        .max(layout.qsa_k_bytes_per_layer)
-        .max(layout.qsa_idx_bytes_per_layer)
-        .max(layout.ple_hist_bytes);
-    let stage_buf = ensure_stage_buf(stage, host.state_transfer_mut().0, max_xfer)?;
-    let buf = snap.state_bytes.as_slice();
-
+    let PrefixSnapshot {
+        tokens,
+        tok_hist,
+        layout,
+        state_bytes,
+        hot_expert_sketch,
+        cold_mount,
+        ..
+    } = snap;
+    let buf = state_bytes.as_slice();
     let (meta, sm) = (host.cache_meta(), host.slot_meta(slot));
     let has_ple = meta.has_ple;
-    let restore_to_host = sm.has_host_sparse_kv && snap.tokens.len() > meta.qsa_vram_cap_tokens;
+    let is_cold = cold_mount.is_some();
+    let restore_to_host =
+        is_cold || (sm.has_host_sparse_kv && tokens.len() > meta.qsa_vram_cap_tokens);
     let dims = kv_page_dims(meta, layout, restore_to_host);
     let (gdn_conv, gdn_rec, ple_hist) = (sm.gdn_conv_all, sm.gdn_rec_all, sm.ple_conv_hist);
     let qsa_layers: Vec<(usize, DevSlice)> = sm.qsa_k_idx.iter().copied().enumerate().collect();
     let offs = layout.offsets(qsa_layers.iter().map(|(_, k_idx)| k_idx.addr() != 0));
-    {
+    let needs_gpu_h2d = layout.gdn_conv_bytes > 0
+        || layout.gdn_rec_bytes > 0
+        || (layout.ple_hist_bytes > 0 && has_ple)
+        || dims.3 > 0
+        || dims.4 > 0
+        || offs.layers.iter().any(|lo| lo.k_idx.is_some());
+
+    let mut stage_buf = if needs_gpu_h2d {
+        let max_xfer = layout
+            .gdn_rec_bytes
+            .max(layout.gdn_conv_bytes)
+            .max(layout.qsa_k_bytes_per_layer)
+            .max(layout.qsa_idx_bytes_per_layer)
+            .max(layout.ple_hist_bytes);
+        Some(ensure_stage_buf(
+            stage,
+            host.state_transfer_mut().0,
+            max_xfer,
+        )?)
+    } else {
+        None
+    };
+
+    if let Some(st) = stage_buf.as_deref_mut() {
         let (rt, arena, _) = host.state_transfer_mut();
         for (sl, off, len) in [
             (gdn_conv, offs.gdn_conv, layout.gdn_conv_bytes),
             (gdn_rec, offs.gdn_rec, layout.gdn_rec_bytes),
         ] {
             if len > 0 {
-                copy_dev_slice_h2d_chunked(
-                    arena,
-                    rt.compute()?,
-                    sl,
-                    &buf[off..off + len],
-                    stage_buf,
-                )?;
+                copy_dev_slice_h2d_chunked(arena, rt.compute()?, sl, &buf[off..off + len], st)?;
             }
         }
     }
 
     let (use_paged_vram, page_table) =
-        host.prepare_restore_kv_backing(slot, snap.tokens.len(), restore_to_host)?;
-    let qsa_ctx = QsaXferCtx::new(layout, &page_table, use_paged_vram, dims, 0);
-    for (&(qi, k_idx), lo) in qsa_layers.iter().zip(&offs.layers) {
-        restore_one_qsa_layer(host, slot, stage_buf, buf, &qsa_ctx, (qi, k_idx, lo))?;
+        host.prepare_restore_kv_backing(slot, tokens.len(), restore_to_host)?;
+    if let Some((box_dir, guard)) = cold_mount {
+        for (&(qi, k_idx), lo) in qsa_layers.iter().zip(&offs.layers) {
+            restore_cold_hot_spans(host, slot, qi, (dims.1, dims.2), &box_dir, buf, lo)?;
+            if let (Some(idx_off), Some(st)) = (lo.k_idx, stage_buf.as_deref_mut()) {
+                restore_qsa_k_idx_slice(
+                    host,
+                    st,
+                    k_idx,
+                    buf,
+                    idx_off,
+                    layout.qsa_idx_bytes_per_layer,
+                )?;
+            }
+        }
+        if !host.mount_cold_extents(slot, tokens.len(), &box_dir, guard)? {
+            return Err(EngineError::Runtime(
+                "host does not support cold extent mounting".into(),
+            ));
+        }
+    } else if let Some(st) = stage_buf.as_deref_mut() {
+        let qsa_ctx = QsaXferCtx::new(layout, &page_table, use_paged_vram, dims, 0);
+        for (&(qi, k_idx), lo) in qsa_layers.iter().zip(&offs.layers) {
+            restore_one_qsa_layer(host, slot, st, buf, &qsa_ctx, (qi, k_idx, lo))?;
+        }
     }
 
     if layout.ple_hist_bytes > 0 && has_ple {
-        let (rt, arena, _) = host.state_transfer_mut();
-        copy_dev_slice_h2d_chunked(
-            arena,
-            rt.compute()?,
-            ple_hist,
-            &buf[offs.ple_hist..offs.ple_hist + layout.ple_hist_bytes],
-            stage_buf,
-        )?;
+        if let Some(st) = stage_buf {
+            let (rt, arena, _) = host.state_transfer_mut();
+            copy_dev_slice_h2d_chunked(
+                arena,
+                rt.compute()?,
+                ple_hist,
+                &buf[offs.ple_hist..offs.ple_hist + layout.ple_hist_bytes],
+                st,
+            )?;
+        }
     }
     host.finish_restore_metadata(
         slot,
-        snap.tok_hist,
-        (snap.tokens.len(), snap.state_bytes.len()),
-        &snap.hot_expert_sketch,
+        tok_hist,
+        (tokens.len(), state_bytes.len()),
+        &hot_expert_sketch,
         use_paged_vram,
     )
 }

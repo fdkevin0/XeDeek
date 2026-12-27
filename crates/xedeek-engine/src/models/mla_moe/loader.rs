@@ -25,8 +25,8 @@ use crate::moe::{
 use crate::EngineError;
 
 use super::{
-    mla_ws_spec, MlaChannelMixer, MlaDcBoxState, MlaKvLayerSlices, MlaKvLayerSpec, MlaLayerWeights,
-    MlaLoadOptions, MlaMlpWeights, MlaMoeFfnWeights, MlaMoeTarget, MlaWsSlices,
+    mla_ws_spec, plan_mla_kv, MlaChannelMixer, MlaDcBoxState, MlaKvLayerSlices, MlaKvLayerSpec,
+    MlaLayerWeights, MlaLoadOptions, MlaMlpWeights, MlaMoeFfnWeights, MlaMoeTarget, MlaWsSlices,
     MLA_KV_BYTES_PER_TOK_LAYER, MLA_KV_GROUPS, MLA_KV_LORA_RANK, MLA_ROPE_DIM,
 };
 
@@ -392,6 +392,7 @@ impl MlaMoeTarget {
             open_routed_checkpoint(hf_dir, EngineRoute::MlaSpecialized, "mla-moe")?;
         let cfg = manifest.config;
         let max_ctx = opts.max_ctx.clamp(16, cfg.max_position_embeddings as usize);
+        let kv_plan = plan_mla_kv(opts, max_ctx)?;
         let prefill_chunk_m = opts.prefill_chunk_m.clamp(1, PREFILL_CHUNK_M);
         let moe_layers = plan
             .layers
@@ -439,7 +440,7 @@ impl MlaMoeTarget {
         let _ = ws_p.reserve_layout::<MlaWsSlices>(mla_ws_spec(&cfg, prefill_chunk_m))?;
         let ws_est = ws_p.total_reserved_bytes() + SIZEOF_PREFILL_MOE_META + 64 * 1024 * 1024;
         let fixed = (backbone_bytes
-            + cfg.num_hidden_layers as usize * max_ctx * MLA_KV_BYTES_PER_TOK_LAYER
+            + cfg.num_hidden_layers as usize * kv_plan.vram_kv_tokens * MLA_KV_BYTES_PER_TOK_LAYER
             + ws_est) as u64;
         let per_slot = (moe_layers
             * (align_up(lens.gu_qw)
@@ -486,9 +487,9 @@ impl MlaMoeTarget {
         let h_nvme_stage = PinnedHostBuffer::alloc_aligned(&ctx, NVME_STAGE_CAP_BYTES)?;
         let mut kv_p = ArenaPlanner::default_arena();
         let kv_spec = MlaKvLayerSpec {
-            kv_c_i8: max_ctx * MLA_KV_LORA_RANK,
-            kv_c_sc: max_ctx * MLA_KV_GROUPS * 2,
-            kv_k_pe: max_ctx * MLA_ROPE_DIM * 2,
+            kv_c_i8: kv_plan.vram_kv_tokens * MLA_KV_LORA_RANK,
+            kv_c_sc: kv_plan.vram_kv_tokens * MLA_KV_GROUPS * 2,
+            kv_k_pe: kv_plan.vram_kv_tokens * MLA_ROPE_DIM * 2,
         };
         let kv_plans = (0..cfg.num_hidden_layers)
             .map(|_| kv_p.reserve_layout::<MlaKvLayerSlices>(kv_spec))
@@ -579,14 +580,15 @@ impl MlaMoeTarget {
             opts.kv_cache_ttl_hours,
             fp,
         )?;
-        let dc_box = opts
+        let dc_box = kv_plan
             .dc_box
             .map(|dc_cfg| {
-                MlaDcBoxState::new(
+                MlaDcBoxState::new_with_mode(
                     dc_cfg,
                     cfg.num_hidden_layers as usize,
                     max_ctx,
                     opts.kv_cache_dir.as_deref(),
+                    kv_plan.zero_host_kv,
                 )
             })
             .transpose()?;
@@ -594,6 +596,8 @@ impl MlaMoeTarget {
             cfg,
             model_name,
             max_ctx,
+            vram_kv_tokens: kv_plan.vram_kv_tokens,
+            zero_host_kv: kv_plan.zero_host_kv,
             prefill_chunk_m,
             load_ms: t0.elapsed().as_secs_f64() * 1000.0,
             vram_used_bytes,
@@ -615,6 +619,7 @@ impl MlaMoeTarget {
             cached_tokens: Vec::new(),
             nvme_cache,
             dc_box,
+            working_set_freeze_depth: 0,
         })
     }
 }

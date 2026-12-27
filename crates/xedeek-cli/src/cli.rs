@@ -197,6 +197,9 @@ pub struct DaemonRunArgs {
     /// Use the deterministic in-process/subprocess mock engine (no GPU required).
     #[arg(long)]
     pub mock_engine: bool,
+    /// Enable zero-Host-USM direct-to-NVMe cold KV spilling by default (`0 B` Host-USM KV cache).
+    #[arg(long)]
+    pub zero_host_kv: bool,
 }
 
 /// Arguments for `xedeek pull <REPO_ID[:QUANT]>`.
@@ -261,10 +264,13 @@ pub struct UseArgs {
     /// Immediately cancel in-flight requests instead of waiting for graceful drain.
     #[arg(long)]
     pub force: bool,
-    /// Persist overrides (`--weight-precision`, `--spec`/`--no-spec`, `--max-ctx`, `--max-batch-size`, `--keep-alive`)
+    /// Persist overrides (`--weight-precision`, `--spec`/`--no-spec`, `--max-ctx`, `--max-batch-size`, `--keep-alive`, `--zero-host-kv`)
     /// into `models.json` (and `daemon.json` for `--keep-alive`).
     #[arg(long)]
     pub save: bool,
+    /// Enable zero-Host-USM direct-to-NVMe cold KV spilling (`0 B` Host-USM KV cache).
+    #[arg(long)]
+    pub zero_host_kv: bool,
 }
 
 impl UseArgs {
@@ -275,6 +281,16 @@ impl UseArgs {
             Some(true)
         } else if self.no_spec {
             Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves `--zero-host-kv` into `LoadRequest::zero_host_kv`.
+    #[must_use]
+    pub const fn zero_host_kv_override(&self) -> Option<bool> {
+        if self.zero_host_kv {
+            Some(true)
         } else {
             None
         }
@@ -316,6 +332,10 @@ pub enum BenchSubcommand {
 
 /// Arguments for `xedeek bench`.
 #[derive(Args, Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap Args struct with four independent CLI flags (--verify-golden, --profile-ops, --mock-engine, --zero-host-kv)"
+)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct BenchArgs {
     /// Optional subcommand (e.g. `xedeek bench serve` for online HTTP/SSE benchmarking).
@@ -374,6 +394,9 @@ pub struct BenchArgs {
     /// Use the deterministic mock engine (skips GPU and daemon conflict check).
     #[arg(long)]
     pub mock_engine: bool,
+    /// Enable zero-Host-USM direct-to-NVMe cold KV spilling (`0 B` Host-USM KV cache).
+    #[arg(long)]
+    pub zero_host_kv: bool,
 }
 
 pub(crate) const fn resolve_bench_format(
@@ -401,6 +424,9 @@ impl BenchArgs {
         }
         spec.max_batch_size = self.max_batch_size.map(usize::from).or(spec.max_batch_size);
         spec.vram_cap_gb = self.vram_cap_gb.or(spec.vram_cap_gb);
+        if self.zero_host_kv {
+            spec.zero_host_kv = Some(true);
+        }
     }
 
     /// Effective prefill lengths to sweep (defaults to `[512, 4096]`).
@@ -664,5 +690,40 @@ mod tests {
         assert!(Cli::try_parse_from(["xedeek", "verify", "model.bin"]).is_err());
         assert!(Cli::try_parse_from(["xedeek", "repack", "a", "b"]).is_err());
         assert!(Cli::try_parse_from(["xedeek", "pull", "Qwen/Qwen3-8B", "--precompile"]).is_err());
+    }
+
+    #[test]
+    fn parses_zero_host_kv_flag_across_use_bench_and_daemon_run() {
+        let Command::Use(use_args) =
+            Cli::try_parse_from(["xedeek", "use", "qwen4-35b-a3b", "--zero-host-kv"])
+                .expect("parse use --zero-host-kv")
+                .command
+        else {
+            panic!("expected Use command");
+        };
+        assert!(use_args.zero_host_kv);
+        assert_eq!(use_args.zero_host_kv_override(), Some(true));
+
+        let Command::Bench(bench_args) =
+            Cli::try_parse_from(["xedeek", "bench", "qwen4-35b-a3b", "--zero-host-kv"])
+                .expect("parse bench --zero-host-kv")
+                .command
+        else {
+            panic!("expected Bench command");
+        };
+        assert!(bench_args.zero_host_kv);
+        let mut spec = xedeek_core::ModelSpec::new("qwen4-35b-a3b");
+        bench_args.apply_model_overrides(&mut spec);
+        assert_eq!(spec.zero_host_kv, Some(true));
+
+        let Command::Daemon {
+            action: DaemonAction::Run(run_args),
+        } = Cli::try_parse_from(["xedeek", "daemon", "run", "--zero-host-kv"])
+            .expect("parse daemon run --zero-host-kv")
+            .command
+        else {
+            panic!("expected Daemon::Run command");
+        };
+        assert!(run_args.zero_host_kv);
     }
 }

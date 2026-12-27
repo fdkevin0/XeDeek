@@ -32,7 +32,8 @@ pub use dc_box::{
 };
 pub use error::KvError;
 pub use nvme::{
-    DiskCheckpointMeta, NvmePrefixStore, NvmePrefixStoreConfig, PrefixHash, DIRECT_IO_ALIGN,
+    ColdBoxDirectory, ColdExtentPayload, DiskCheckpointMeta, MountedCheckpointGuard,
+    NvmePrefixStore, NvmePrefixStoreConfig, PoolBlockKind, PrefixHash, DIRECT_IO_ALIGN,
 };
 
 /// Tokens per paged KV cache page (`64` tokens, aligned with ESIMD attention tiles).

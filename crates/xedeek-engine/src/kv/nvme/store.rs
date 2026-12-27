@@ -9,8 +9,8 @@
 use crate::kv::error::KvError;
 pub use crate::kv::nvme::format::NvmePrefixStoreConfig;
 use crate::kv::nvme::format::{
-    block_disk_bytes, decode_index, fnv1a_64, BlockHeader, DiskCheckpointMeta, PrefixHash,
-    BLOCK_HEADER_BYTES, DIRECT_IO_ALIGN, KV_BLOCK_DATA_BYTES,
+    block_disk_bytes, decode_index, fnv1a_64, BlockHeader, DiskCheckpointMeta, PoolBlockKind,
+    PrefixHash, BLOCK_HEADER_BYTES, DIRECT_IO_ALIGN, KV_BLOCK_DATA_BYTES,
 };
 use crate::kv::nvme::hgdsf::is_expired;
 use crate::kv::nvme::index::{score_prefix_candidate, NvmeIndex, PrefixQuery};
@@ -61,8 +61,13 @@ impl Counter {
     }
 }
 
+fn pool_block_path(dir: &Path, bh: PrefixHash, kind: PoolBlockKind) -> PathBuf {
+    dir.join(format!("blocks/{}/{bh}.{}", bh.shard_prefix(), kind.ext()))
+}
+
+#[cfg(test)]
 fn block_path(dir: &Path, bh: PrefixHash) -> PathBuf {
-    dir.join(format!("blocks/{}/{bh}.blk", bh.shard_prefix()))
+    pool_block_path(dir, bh, PoolBlockKind::Blk)
 }
 
 fn walk_files(dir: &Path, f: &mut impl FnMut(&Path)) {
@@ -88,17 +93,17 @@ fn map_io_err(err: CpuMoeError) -> KvError {
     }
 }
 
-fn write_blocks(
+fn write_pool_blocks(
     io: &mut DirectBlockIo,
     dir: &Path,
-    blocks: &[(PrefixHash, &[u8])],
+    blocks: &[(PrefixHash, PoolBlockKind, &[u8])],
 ) -> Result<(), KvError> {
     if blocks.is_empty() {
         return Ok(());
     }
     let encoded: Vec<_> = blocks
         .iter()
-        .map(|&(bh, p)| {
+        .map(|&(bh, kind, p)| {
             let total = block_disk_bytes(p.len());
             let hdr = BlockHeader {
                 payload_bytes: p.len() as u32,
@@ -107,9 +112,9 @@ fn write_blocks(
                 hash_bytes: bh.to_hex_bytes(),
             };
             let mut buf = vec![0u8; total];
-            buf[..BLOCK_HEADER_BYTES].copy_from_slice(&hdr.encode());
+            buf[..BLOCK_HEADER_BYTES].copy_from_slice(&hdr.encode_with_magic(kind.magic()));
             buf[BLOCK_HEADER_BYTES..BLOCK_HEADER_BYTES + p.len()].copy_from_slice(p);
-            (block_path(dir, bh), buf)
+            (pool_block_path(dir, bh, kind), buf)
         })
         .collect();
     let writes: Vec<_> = encoded
@@ -119,27 +124,36 @@ fn write_blocks(
     io.write_blocks_batch(&writes).map_err(map_io_err)
 }
 
-fn read_verify_blocks(
+fn read_verify_pool_blocks(
     io: &mut DirectBlockIo,
     dir: &Path,
     fp: &str,
-    reqs: &[(PrefixHash, usize)],
+    reqs: &[(PrefixHash, PoolBlockKind, usize)],
 ) -> Result<HashMap<PrefixHash, Vec<u8>>, KvError> {
     if reqs.is_empty() {
         return Ok(HashMap::new());
     }
     let (mut seen, mut uniq) = (HashMap::new(), Vec::with_capacity(reqs.len()));
-    for &(bh, plen) in reqs {
-        if let Some(&prev) = seen.get(&bh) {
-            check_blk!(prev == plen, "conflicting expected block payload length");
+    for &(bh, kind, plen) in reqs {
+        if let Some(&(prev_kind, prev_len)) = seen.get(&bh) {
+            check_blk!(
+                prev_kind == kind && prev_len == plen,
+                "conflicting expected block kind or payload length"
+            );
             continue;
         }
-        seen.insert(bh, plen);
-        uniq.push((bh, plen, block_path(dir, bh), block_disk_bytes(plen)));
+        seen.insert(bh, (kind, plen));
+        uniq.push((
+            bh,
+            kind,
+            plen,
+            pool_block_path(dir, bh, kind),
+            block_disk_bytes(plen),
+        ));
     }
     let reads: Vec<_> = uniq
         .iter()
-        .map(|(_, _, path, len)| DirectBlockRead {
+        .map(|(_, _, _, path, len)| DirectBlockRead {
             path,
             expected_len: *len,
         })
@@ -149,12 +163,12 @@ fn read_verify_blocks(
         .map_err(map_io_err)?;
 
     let mut out = HashMap::with_capacity(uniq.len());
-    for ((bh, exp_p, _, exp_f), raw) in uniq.into_iter().zip(raws) {
+    for ((bh, kind, exp_p, _, exp_f), raw) in uniq.into_iter().zip(raws) {
         check_blk!(
             raw.len() == exp_f && raw.len() >= BLOCK_HEADER_BYTES,
             "block file size mismatch"
         );
-        let hdr = BlockHeader::decode(&raw[..BLOCK_HEADER_BYTES])?;
+        let hdr = BlockHeader::decode_with_magic(&raw[..BLOCK_HEADER_BYTES], kind.magic())?;
         check_blk!(
             hdr.hash_bytes == bh.to_hex_bytes(),
             "block hash header mismatch"
@@ -167,7 +181,7 @@ fn read_verify_blocks(
             "block payload checksum mismatch"
         );
         check_blk!(
-            PrefixHash::compute_block(fp, p) == bh,
+            PrefixHash::compute_pool_block(kind, fp, p) == bh,
             "block content hash mismatch"
         );
         out.insert(bh, p.to_vec());
@@ -175,27 +189,66 @@ fn read_verify_blocks(
     Ok(out)
 }
 
-fn disk_block_sizes(dir: &Path, m: &DiskCheckpointMeta) -> Option<(PrefixHash, Vec<u64>)> {
-    let (hash, (_, _, lens)) = (m.hash?, m.validated_block_lens().ok()?);
-    let sizes = m
-        .block_hashes
+fn read_verify_blocks(
+    io: &mut DirectBlockIo,
+    dir: &Path,
+    fp: &str,
+    reqs: &[(PrefixHash, usize)],
+) -> Result<HashMap<PrefixHash, Vec<u8>>, KvError> {
+    let typed: Vec<_> = reqs
         .iter()
-        .zip(&lens)
-        .map(|(&bh, &plen)| {
+        .map(|&(bh, plen)| (bh, PoolBlockKind::Blk, plen))
+        .collect();
+    read_verify_pool_blocks(io, dir, fp, &typed)
+}
+
+type PoolBlockEntry = (PrefixHash, PoolBlockKind, u64);
+
+fn disk_block_entries(
+    dir: &Path,
+    m: &DiskCheckpointMeta,
+) -> Option<(PrefixHash, Vec<PoolBlockEntry>)> {
+    let hash = m.hash?;
+    let (_, _, state_lens) = m.validated_block_lens().ok()?;
+    let (_, box_lens) = m.validated_box_lens().ok()?;
+    let cold_lens = m.validated_cold_kv_lens().ok()?;
+    let mut entries = Vec::with_capacity(state_lens.len() + box_lens.len() + cold_lens.len());
+    for (hashes, lens, kind) in [
+        (&m.block_hashes, &state_lens, PoolBlockKind::Blk),
+        (&m.box_block_hashes, &box_lens, PoolBlockKind::Box),
+        (&m.cold_kv_block_hashes, &cold_lens, PoolBlockKind::Blk),
+    ] {
+        for (&bh, &plen) in hashes.iter().zip(lens) {
             let exp = block_disk_bytes(plen) as u64;
-            fs::metadata(block_path(dir, bh))
+            fs::metadata(pool_block_path(dir, bh, kind))
                 .ok()
-                .filter(|fm| fm.len() == exp)
-                .map(|_| exp)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some((hash, sizes))
+                .filter(|fm| fm.len() == exp)?;
+            entries.push((bh, kind, exp));
+        }
+    }
+    Some((hash, entries))
+}
+
+/// Cold session extents persisted atomically alongside an `O(1)` hot state slab.
+#[derive(Debug, Clone, Default)]
+pub struct ColdExtentPayload {
+    /// Serialized `.box` metadata (e.g. encoded [`crate::kv::nvme::ColdBoxDirectory`]).
+    pub box_payload: Vec<u8>,
+    /// Exact unpadded payload byte size of each cold KV `.blk` page extent.
+    pub cold_kv_page_bytes: u32,
+    /// Logical cold KV page count indexed by `box_payload`.
+    pub cold_kv_page_count: u32,
+    /// Pre-existing immutable `.blk` hashes already present in the store (zero-copy re-save).
+    pub existing_cold_kv_hashes: Vec<PrefixHash>,
+    /// Newly spilled raw cold KV page payloads (`each.len() == cold_kv_page_bytes`).
+    pub cold_kv_pages: Vec<Vec<u8>>,
 }
 
 struct WriteJob {
     meta: DiskCheckpointMeta,
     state_slab: Option<Arc<Vec<u8>>>,
     aux_hidden: Option<Arc<[u16]>>,
+    cold_extents: Option<ColdExtentPayload>,
     queued_bytes: usize,
 }
 
@@ -283,8 +336,8 @@ struct StoreCounters {
 
 #[derive(Default)]
 struct IndexPublication {
-    // A zero-ref block may still belong to the last published index.
-    retired: HashSet<PrefixHash>,
+    // A zero-ref block may still belong to the last published index or a mounted guard.
+    retired: HashMap<PrefixHash, PoolBlockKind>,
     failed: bool,
 }
 
@@ -292,6 +345,10 @@ struct SharedState {
     config: NvmePrefixStoreConfig,
     index_mutex: Mutex<NvmeIndex>,
     pinned_root: Mutex<Option<PrefixHash>>,
+    // Active mounted cold-session checkpoint refcounts protecting entries from plan_gc.
+    mounted_refs: Mutex<HashMap<PrefixHash, usize>>,
+    // Active mounted `.blk`/`.box` block refcounts protecting files from unlink_blocks.
+    mounted_block_refs: Mutex<HashMap<PrefixHash, usize>>,
     // The writer and synchronous gc() serialize block changes and publication here.
     publication: Mutex<IndexPublication>,
     read_io: Mutex<DirectBlockIo>,
@@ -346,9 +403,9 @@ impl SharedState {
         };
         let mut idx = NvmeIndex::new();
         for mut m in decoded {
-            if let Some((hash, sizes)) = disk_block_sizes(dir, &m) {
-                m.payload_bytes = sizes.iter().copied().sum();
-                idx.insert_loaded(hash, m, &sizes);
+            if let Some((hash, entries)) = disk_block_entries(dir, &m) {
+                m.payload_bytes = entries.iter().map(|&(_, _, sz)| sz).sum();
+                idx.insert_loaded(hash, m, &entries);
             } else {
                 idx.mark_changed();
             }
@@ -356,11 +413,16 @@ impl SharedState {
         let mut stale = Vec::new();
         walk_files(&dir.join("blocks"), &mut |p| {
             let ext = p.extension().and_then(|e| e.to_str());
+            let kind = match ext {
+                Some("blk") => Some(PoolBlockKind::Blk),
+                Some("box") => Some(PoolBlockKind::Box),
+                _ => None,
+            };
             let stem = p.file_stem().and_then(|s| s.to_str());
-            let live = stem
-                .and_then(|s| PrefixHash::from_hex(s).ok())
-                .is_some_and(|h| idx.has_block(h));
-            if ext == Some("tmp") || (ext == Some("blk") && !live) {
+            let live = kind
+                .zip(stem.and_then(|s| PrefixHash::from_hex(s).ok()))
+                .is_some_and(|(k, h)| idx.block_info(h).is_some_and(|(lk, _)| lk == k));
+            if ext == Some("tmp") || (kind.is_some() && !live) {
                 stale.push(p.to_path_buf());
             }
         });
@@ -375,36 +437,211 @@ impl SharedState {
         Ok(())
     }
 
-    fn unlink_blocks(&self, blocks: &mut HashSet<PrefixHash>) {
+    fn unlink_blocks(&self, blocks: &mut HashMap<PrefixHash, PoolBlockKind>) {
         if blocks.is_empty() {
             return;
         }
         // A restore opens blocks in batches. Wait for a reader admitted before
         // eviction to finish. Later readers validate against the updated index.
         drop(lock(&self.read_io));
+        let mounted_blocks: HashSet<PrefixHash> =
+            lock(&self.mounted_block_refs).keys().copied().collect();
+        let to_remove: Vec<(PrefixHash, PoolBlockKind)> = blocks
+            .iter()
+            .filter(|&(bh, _)| !mounted_blocks.contains(bh))
+            .map(|(&bh, &kind)| (bh, kind))
+            .collect();
+        if to_remove.is_empty() {
+            return;
+        }
         {
             let mut pc = lock(&self.prefetch_cache);
-            for &bh in blocks.iter() {
+            for &(bh, _) in &to_remove {
                 pc.remove_one(bh);
             }
         }
-        for bh in blocks.drain() {
-            let _ = fs::remove_file(block_path(&self.config.cache_dir, bh));
+        for (bh, kind) in to_remove {
+            blocks.remove(&bh);
+            let _ = fs::remove_file(pool_block_path(&self.config.cache_dir, bh, kind));
         }
     }
 
-    fn plan_gc(&self, retired: &mut HashSet<PrefixHash>, protected: Option<PrefixHash>) -> usize {
+    fn plan_gc(
+        &self,
+        retired: &mut HashMap<PrefixHash, PoolBlockKind>,
+        protected: Option<PrefixHash>,
+    ) -> usize {
         let now_s = self.now_s();
         let pinned = *lock(&self.pinned_root);
-        let (evicted, unlink) = lock(&self.index_mutex).plan_gc(
+        let mut idx = lock(&self.index_mutex);
+        let mounted: HashSet<PrefixHash> = lock(&self.mounted_refs).keys().copied().collect();
+        let (evicted, unlink) = idx.plan_gc(
             now_s,
             self.config.ttl_seconds,
             self.config.max_disk_bytes,
             protected,
             pinned,
+            &mounted,
         );
         retired.extend(unlink);
         evicted
+    }
+}
+
+/// RAII pin keeping a mounted cold checkpoint and its `.blk`/`.box` extents immune to GC
+/// while a live session lazily reads cold pages by reference.
+pub struct MountedCheckpointGuard {
+    shared: Arc<SharedState>,
+    hash: PrefixHash,
+    checkpoint_gen: u64,
+    model_fingerprint: String,
+    box_bytes: usize,
+    box_block_hashes: Vec<PrefixHash>,
+    box_block_lens: Vec<usize>,
+    cold_kv_block_hashes: Vec<PrefixHash>,
+    cold_kv_page_bytes: usize,
+}
+
+impl MountedCheckpointGuard {
+    /// Content-addressed prefix hash of the mounted checkpoint.
+    #[must_use]
+    pub const fn checkpoint_hash(&self) -> PrefixHash {
+        self.hash
+    }
+
+    /// Monotonic generation ID of the mounted checkpoint.
+    #[must_use]
+    pub const fn checkpoint_gen(&self) -> u64 {
+        self.checkpoint_gen
+    }
+
+    /// Content-addressed `.box` block hashes pinned by this guard.
+    #[must_use]
+    pub fn box_block_hashes(&self) -> &[PrefixHash] {
+        &self.box_block_hashes
+    }
+
+    /// Content-addressed immutable `.blk` cold KV page hashes pinned by this guard.
+    #[must_use]
+    pub fn cold_kv_block_hashes(&self) -> &[PrefixHash] {
+        &self.cold_kv_block_hashes
+    }
+
+    /// Exact unpadded payload byte size of each cold KV `.blk` extent.
+    #[must_use]
+    pub const fn cold_kv_page_bytes(&self) -> usize {
+        self.cold_kv_page_bytes
+    }
+
+    /// Reads and verifies the full `.box` metadata payload from NVMe via `DirectBlockIo`.
+    pub fn read_box_payload(&self) -> Result<Vec<u8>, KvError> {
+        if self.box_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let reqs: Vec<_> = self
+            .box_block_hashes
+            .iter()
+            .copied()
+            .zip(self.box_block_lens.iter().copied())
+            .map(|(bh, len)| (bh, PoolBlockKind::Box, len))
+            .collect();
+        let fetched = {
+            let mut io = lock(&self.shared.read_io);
+            read_verify_pool_blocks(
+                &mut io,
+                &self.shared.config.cache_dir,
+                &self.model_fingerprint,
+                &reqs,
+            )?
+        };
+        let mut out = Vec::with_capacity(self.box_bytes);
+        for &bh in &self.box_block_hashes {
+            let chunk = fetched
+                .get(&bh)
+                .ok_or(KvError::NvmeCorruptBlob("missing fetched .box block"))?;
+            out.extend_from_slice(chunk);
+        }
+        Ok(out)
+    }
+
+    /// Lazily reads and verifies one cold KV `.blk` extent at `extent_idx` via `DirectBlockIo`.
+    pub fn read_cold_kv_block(&self, extent_idx: usize) -> Result<Vec<u8>, KvError> {
+        let mut blocks = self.read_cold_kv_blocks(&[extent_idx])?;
+        blocks
+            .pop()
+            .ok_or(KvError::NvmeCorruptBlob("missing cold KV extent payload"))
+    }
+
+    /// Lazily reads and verifies a batch of cold KV `.blk` extents via `DirectBlockIo`.
+    pub fn read_cold_kv_blocks(&self, extent_indices: &[usize]) -> Result<Vec<Vec<u8>>, KvError> {
+        if extent_indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut hashes = Vec::with_capacity(extent_indices.len());
+        let mut reqs = Vec::with_capacity(extent_indices.len());
+        for &idx in extent_indices {
+            let &bh = self
+                .cold_kv_block_hashes
+                .get(idx)
+                .ok_or(KvError::NvmeSizeMismatch(
+                    "cold KV extent index out of bounds",
+                ))?;
+            hashes.push(bh);
+            reqs.push((bh, PoolBlockKind::Blk, self.cold_kv_page_bytes));
+        }
+        let fetched = {
+            let mut io = lock(&self.shared.read_io);
+            read_verify_pool_blocks(
+                &mut io,
+                &self.shared.config.cache_dir,
+                &self.model_fingerprint,
+                &reqs,
+            )?
+        };
+        hashes
+            .into_iter()
+            .map(|bh| {
+                fetched
+                    .get(&bh)
+                    .cloned()
+                    .ok_or(KvError::NvmeCorruptBlob("missing fetched cold KV block"))
+            })
+            .collect()
+    }
+}
+
+impl fmt::Debug for MountedCheckpointGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MountedCheckpointGuard")
+            .field("hash", &self.hash)
+            .field("checkpoint_gen", &self.checkpoint_gen)
+            .field("box_blocks", &self.box_block_hashes.len())
+            .field("cold_kv_blocks", &self.cold_kv_block_hashes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn dec_ref(map: &mut HashMap<PrefixHash, usize>, key: PrefixHash) {
+    if let Some(cnt) = map.get_mut(&key) {
+        if *cnt <= 1 {
+            map.remove(&key);
+        } else {
+            *cnt -= 1;
+        }
+    }
+}
+
+impl Drop for MountedCheckpointGuard {
+    fn drop(&mut self) {
+        dec_ref(&mut lock(&self.shared.mounted_refs), self.hash);
+        let mut mb = lock(&self.shared.mounted_block_refs);
+        for &bh in self
+            .box_block_hashes
+            .iter()
+            .chain(&self.cold_kv_block_hashes)
+        {
+            dec_ref(&mut mb, bh);
+        }
     }
 }
 
@@ -457,6 +694,8 @@ impl NvmePrefixStore {
             config,
             index_mutex: Mutex::new(NvmeIndex::new()),
             pinned_root: Mutex::new(None),
+            mounted_refs: Mutex::new(HashMap::new()),
+            mounted_block_refs: Mutex::new(HashMap::new()),
             publication: Mutex::new(IndexPublication::default()),
             read_io: Mutex::new(read_io),
             prefetch_cache: Mutex::new(PrefetchCache {
@@ -483,10 +722,40 @@ impl NvmePrefixStore {
     /// Zero-copy asynchronous write-behind store with content-addressed block deduplication.
     pub fn store_async(
         &self,
+        meta: DiskCheckpointMeta,
+        state_slab: Option<Arc<Vec<u8>>>,
+        state_bytes: usize,
+        aux_hidden: Option<Arc<[u16]>>,
+    ) {
+        self.enqueue_write(meta, state_slab, state_bytes, aux_hidden, None);
+    }
+
+    /// Asynchronous generation-isolated store persisting an `O(1)` hot state slab alongside
+    /// `.box` metadata and immutable `.blk` cold KV page extents.
+    pub fn store_cold_async(
+        &self,
+        meta: DiskCheckpointMeta,
+        hot_state_slab: Option<Arc<Vec<u8>>>,
+        hot_state_bytes: usize,
+        aux_hidden: Option<Arc<[u16]>>,
+        extents: ColdExtentPayload,
+    ) {
+        self.enqueue_write(
+            meta,
+            hot_state_slab,
+            hot_state_bytes,
+            aux_hidden,
+            Some(extents),
+        );
+    }
+
+    fn enqueue_write(
+        &self,
         mut meta: DiskCheckpointMeta,
         state_slab: Option<Arc<Vec<u8>>>,
         state_bytes: usize,
         aux_hidden: Option<Arc<[u16]>>,
+        cold_extents: Option<ColdExtentPayload>,
     ) {
         if meta.tokens.is_empty() {
             return;
@@ -505,11 +774,22 @@ impl NvmePrefixStore {
         meta.token_count = u32::try_from(meta.tokens.len()).unwrap_or(u32::MAX);
         meta.hash = Some(hash);
         meta.block_hashes.clear();
+        meta.box_block_hashes.clear();
+        meta.cold_kv_block_hashes.clear();
         meta.state_bytes = state_bytes as u64;
         meta.aux_elems = aux_n as u64;
         meta.has_aux = meta.has_aux && aux_n > 0;
         if !meta.has_aux {
             meta.num_aux_layers = 0;
+        }
+        if let Some(ext) = cold_extents.as_ref() {
+            meta.box_bytes = ext.box_payload.len() as u64;
+            meta.cold_kv_page_bytes = ext.cold_kv_page_bytes;
+            meta.cold_kv_page_count = ext.cold_kv_page_count;
+        } else {
+            meta.box_bytes = 0;
+            meta.cold_kv_page_bytes = 0;
+            meta.cold_kv_page_count = 0;
         }
         if meta.created_epoch_s == 0 {
             meta.created_epoch_s = now;
@@ -519,7 +799,14 @@ impl NvmePrefixStore {
         }
         meta.hit_count = meta.hit_count.max(1);
 
-        let queued_bytes = state_bytes.saturating_add(aux_n.saturating_mul(2));
+        let cold_queued = cold_extents.as_ref().map_or(0, |e| {
+            e.box_payload
+                .len()
+                .saturating_add(e.cold_kv_pages.iter().map(Vec::len).sum())
+        });
+        let queued_bytes = state_bytes
+            .saturating_add(aux_n.saturating_mul(2))
+            .saturating_add(cold_queued);
         let mut q = lock(&self.shared.queue_mutex);
         let cfg = &self.shared.config;
         let full = q.stop
@@ -541,6 +828,7 @@ impl NvmePrefixStore {
             meta,
             state_slab,
             aux_hidden,
+            cold_extents,
             queued_bytes,
         });
         self.shared.queue_cv.notify_one();
@@ -846,11 +1134,76 @@ impl NvmePrefixStore {
         })
     }
 
+    /// Mounts a cold checkpoint's `.box` and `.blk` extents by reference and returns an RAII
+    /// [`MountedCheckpointGuard`] preventing `plan_gc` / `unlink_blocks` from removing them
+    /// while the session is live.
+    pub fn mount_cold_extents(
+        &self,
+        meta: &DiskCheckpointMeta,
+    ) -> Result<MountedCheckpointGuard, KvError> {
+        let hash = meta
+            .hash
+            .ok_or_else(|| KvError::NvmeInvalidHash(String::new()))?;
+        if meta.block_hashes.is_empty() && meta.box_block_hashes.is_empty() {
+            self.flush();
+        }
+        let idx = lock(&self.shared.index_mutex);
+        let entry = idx
+            .get(hash)
+            .filter(|e| meta.checkpoint_gen == 0 || e.checkpoint_gen == meta.checkpoint_gen)
+            .ok_or_else(|| {
+                std::io::Error::new(ErrorKind::NotFound, "NVMe cold checkpoint not available")
+            })?;
+        if !entry.has_cold_extents() {
+            return Err(KvError::NvmeCorruptBlob(
+                "checkpoint has no cold extents to mount",
+            ));
+        }
+        let (box_bytes, box_block_lens) = entry.validated_box_lens()?;
+        let _ = entry.validated_cold_kv_lens()?;
+        *lock(&self.shared.mounted_refs).entry(hash).or_insert(0) += 1;
+        {
+            let mut mb = lock(&self.shared.mounted_block_refs);
+            for &bh in entry
+                .box_block_hashes
+                .iter()
+                .chain(&entry.cold_kv_block_hashes)
+            {
+                *mb.entry(bh).or_insert(0) += 1;
+            }
+        }
+        Ok(MountedCheckpointGuard {
+            shared: Arc::clone(&self.shared),
+            hash,
+            checkpoint_gen: entry.checkpoint_gen,
+            model_fingerprint: entry.model_fingerprint.clone(),
+            box_bytes,
+            box_block_hashes: entry.box_block_hashes.clone(),
+            box_block_lens,
+            cold_kv_block_hashes: entry.cold_kv_block_hashes.clone(),
+            cold_kv_page_bytes: entry.cold_kv_page_bytes as usize,
+        })
+    }
+
+    /// Number of distinct checkpoints currently pinned by active [`MountedCheckpointGuard`]s.
+    pub fn mounted_checkpoint_count(&self) -> usize {
+        lock(&self.shared.mounted_refs).len()
+    }
+
+    /// Returns `true` if `hash` currently has at least one live [`MountedCheckpointGuard`].
+    pub fn is_checkpoint_mounted(&self, hash: PrefixHash) -> bool {
+        lock(&self.shared.mounted_refs).contains_key(&hash)
+    }
+
     /// Evicts expired and lowest-utility H-GDSF entries until within `max_disk_bytes`.
     pub fn gc(&self) -> usize {
         let mut publication = lock(&self.shared.publication);
         let evicted = self.shared.plan_gc(&mut publication.retired, None);
         self.shared.publish(&mut publication);
+        // Re-attempt unlink of any previously deferred blocks whose mount guards dropped.
+        if !publication.failed {
+            self.shared.unlink_blocks(&mut publication.retired);
+        }
         evicted
     }
     /// Pins (or unpins with `None`) a conversation root checkpoint against TTL and H-GDSF eviction.
@@ -983,6 +1336,7 @@ fn writer_loop(shared: &SharedState, mut worker_io: DirectBlockIo) {
                     meta: job.meta.clone(),
                     state_slab: job.state_slab.clone(),
                     aux_hidden: job.aux_hidden.clone(),
+                    cold_extents: None,
                     queued_bytes: 0,
                 });
                 q.busy = true;
@@ -1091,6 +1445,101 @@ fn build_chunks<'a>(
     out
 }
 
+fn build_box_chunks(payload: &[u8]) -> Vec<&[u8]> {
+    if payload.is_empty() {
+        return Vec::new();
+    }
+    payload.chunks(KV_BLOCK_DATA_BYTES).collect()
+}
+
+struct PreparedWriteBlocks<'a> {
+    state_hashes: Vec<PrefixHash>,
+    box_hashes: Vec<PrefixHash>,
+    cold_kv_hashes: Vec<PrefixHash>,
+    existing_cold_hashes: Vec<PrefixHash>,
+    all_entries: Vec<(PrefixHash, PoolBlockKind, u64)>,
+    new_payloads: Vec<(PrefixHash, PoolBlockKind, &'a [u8])>,
+}
+
+fn prepare_write_blocks<'a>(
+    fp: &str,
+    state_chunks: &'a [Cow<'a, [u8]>],
+    cold_extents: Option<&'a ColdExtentPayload>,
+) -> Result<PreparedWriteBlocks<'a>, KvError> {
+    let mut state_hashes = Vec::with_capacity(state_chunks.len());
+    let mut all_entries = Vec::with_capacity(state_chunks.len());
+    let mut new_payloads = Vec::with_capacity(state_chunks.len());
+    for c in state_chunks {
+        let bh = PrefixHash::compute_block(fp, c);
+        state_hashes.push(bh);
+        all_entries.push((bh, PoolBlockKind::Blk, block_disk_bytes(c.len()) as u64));
+        new_payloads.push((bh, PoolBlockKind::Blk, c.as_ref()));
+    }
+    let Some(ext) = cold_extents else {
+        return Ok(PreparedWriteBlocks {
+            state_hashes,
+            box_hashes: Vec::new(),
+            cold_kv_hashes: Vec::new(),
+            existing_cold_hashes: Vec::new(),
+            all_entries,
+            new_payloads,
+        });
+    };
+    let box_chunks = build_box_chunks(&ext.box_payload);
+    let mut box_hashes = Vec::with_capacity(box_chunks.len());
+    for c in box_chunks {
+        let bh = PrefixHash::compute_box(fp, c);
+        box_hashes.push(bh);
+        all_entries.push((bh, PoolBlockKind::Box, block_disk_bytes(c.len()) as u64));
+        new_payloads.push((bh, PoolBlockKind::Box, c));
+    }
+    let exp_pb = ext.cold_kv_page_bytes as usize;
+    let total_cold = ext.existing_cold_kv_hashes.len() + ext.cold_kv_pages.len();
+    if total_cold > 0 && !(1..=KV_BLOCK_DATA_BYTES).contains(&exp_pb) {
+        return Err(KvError::NvmeSizeMismatch("invalid cold_kv_page_bytes"));
+    }
+    let mut cold_kv_hashes = Vec::with_capacity(total_cold);
+    for &bh in &ext.existing_cold_kv_hashes {
+        cold_kv_hashes.push(bh);
+        all_entries.push((bh, PoolBlockKind::Blk, block_disk_bytes(exp_pb) as u64));
+    }
+    for page in &ext.cold_kv_pages {
+        if page.len() != exp_pb {
+            return Err(KvError::NvmeSizeMismatch(
+                "cold KV page length does not match cold_kv_page_bytes",
+            ));
+        }
+        let bh = PrefixHash::compute_block(fp, page);
+        cold_kv_hashes.push(bh);
+        all_entries.push((bh, PoolBlockKind::Blk, block_disk_bytes(exp_pb) as u64));
+        new_payloads.push((bh, PoolBlockKind::Blk, page.as_slice()));
+    }
+    Ok(PreparedWriteBlocks {
+        state_hashes,
+        box_hashes,
+        cold_kv_hashes,
+        existing_cold_hashes: ext.existing_cold_kv_hashes.clone(),
+        all_entries,
+        new_payloads,
+    })
+}
+
+fn existing_cold_extents_present(
+    shared: &SharedState,
+    retired: &HashMap<PrefixHash, PoolBlockKind>,
+    hashes: &[PrefixHash],
+) -> bool {
+    if hashes.is_empty() {
+        return true;
+    }
+    let idx = lock(&shared.index_mutex);
+    hashes.iter().all(|bh| {
+        idx.block_info(*bh)
+            .is_some_and(|(k, _)| k == PoolBlockKind::Blk)
+            || retired.get(bh) == Some(&PoolBlockKind::Blk)
+    })
+}
+
 fn process_write_job(
     shared: &SharedState,
     worker_io: &mut DirectBlockIo,
@@ -1106,28 +1555,34 @@ fn process_write_job(
     let state = job.state_slab.as_deref().map_or(&[][..], Vec::as_slice);
     let chunks = build_chunks(state, job.meta.state_bytes as usize, aux);
     let fp = &job.meta.model_fingerprint;
-    let (hashes, sizes): (Vec<_>, Vec<_>) = chunks
-        .iter()
-        .map(|c| {
-            (
-                PrefixHash::compute_block(fp, c),
-                block_disk_bytes(c.len()) as u64,
-            )
-        })
-        .unzip();
+    let prepared = match prepare_write_blocks(fp, &chunks, job.cold_extents.as_ref()) {
+        Ok(p) => p,
+        Err(err) => {
+            shared.stats.write_errors.add(1);
+            tracing::warn!(%hash, error = %err, "L2 NVMe cold extent preparation failed");
+            return false;
+        }
+    };
 
     // A later write in this batch can reference a retired block again. Reuse the
     // existing file and cancel retirement only after all missing writes succeed.
     let mut publication = lock(&shared.publication);
-    let missing_blocks = |retired: &HashSet<PrefixHash>| {
+    if !existing_cold_extents_present(shared, &publication.retired, &prepared.existing_cold_hashes)
+    {
+        shared.stats.write_errors.add(1);
+        tracing::warn!(%hash, "L2 NVMe existing cold KV extent missing");
+        return false;
+    }
+    let missing_blocks = |retired: &HashMap<PrefixHash, PoolBlockKind>| {
         let idx = lock(&shared.index_mutex);
         let mut seen = HashSet::new();
-        hashes
+        prepared
+            .new_payloads
             .iter()
             .copied()
-            .zip(&chunks)
-            .filter(|(bh, _)| !idx.has_block(*bh) && !retired.contains(bh) && seen.insert(*bh))
-            .map(|(bh, c)| (bh, c.as_ref()))
+            .filter(|&(bh, _, _)| {
+                !idx.has_block(bh) && !retired.contains_key(&bh) && seen.insert(bh)
+            })
             .collect::<Vec<_>>()
     };
     let mut to_write = missing_blocks(&publication.retired);
@@ -1141,24 +1596,34 @@ fn process_write_job(
         // Publishing may have reclaimed a block this checkpoint also needs.
         to_write = missing_blocks(&publication.retired);
     }
-    if let Err(err) = write_blocks(worker_io, &shared.config.cache_dir, &to_write) {
+    if let Err(err) = write_pool_blocks(worker_io, &shared.config.cache_dir, &to_write) {
         shared.stats.write_errors.add(1);
         tracing::warn!(%hash, error = %err, "L2 NVMe block batch write failed");
         return false;
     }
     let written = to_write.len() as u64;
-    let deduped = (chunks.len() as u64).saturating_sub(written);
+    let total_blocks = prepared.all_entries.len() as u64;
+    let deduped = total_blocks.saturating_sub(written);
+    let PreparedWriteBlocks {
+        state_hashes,
+        box_hashes,
+        cold_kv_hashes,
+        all_entries,
+        ..
+    } = prepared;
     drop(chunks);
-    drop((job.state_slab, job.aux_hidden));
+    drop((job.state_slab, job.aux_hidden, job.cold_extents));
 
-    for bh in &hashes {
-        publication.retired.remove(bh);
+    for &(bh, _, _) in &all_entries {
+        publication.retired.remove(&bh);
     }
-    job.meta.block_hashes = hashes;
-    job.meta.payload_bytes = sizes.iter().copied().sum();
+    job.meta.block_hashes = state_hashes;
+    job.meta.box_block_hashes = box_hashes;
+    job.meta.cold_kv_block_hashes = cold_kv_hashes;
+    job.meta.payload_bytes = all_entries.iter().map(|&(_, _, sz)| sz).sum();
     publication
         .retired
-        .extend(lock(&shared.index_mutex).upsert_written(hash, job.meta, &sizes));
+        .extend(lock(&shared.index_mutex).upsert_written(hash, job.meta, &all_entries));
     shared.plan_gc(&mut publication.retired, Some(hash));
     drop(publication);
     shared.stats.blocks_written.add(written);

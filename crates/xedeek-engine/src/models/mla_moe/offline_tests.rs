@@ -200,18 +200,26 @@ fn mla_moe_modes_and_strict_boundaries() {
     );
 }
 
-fn populate_mla_dc_box_state(
+fn populate_mla_dc_box_state_with_mode(
     dc_cfg: DcBoxConfig,
     num_layers: usize,
     total_pages: usize,
     needle_page: usize,
-) -> (MlaDcBoxState, Vec<f32>, Vec<f32>, tempfile::TempDir) {
+    zero_host_kv: bool,
+) -> (
+    MlaDcBoxState,
+    Vec<f32>,
+    Vec<f32>,
+    [Vec<u8>; 3],
+    tempfile::TempDir,
+) {
     let tmp = tempfile::tempdir().unwrap();
-    let mut state = MlaDcBoxState::new(
+    let mut state = MlaDcBoxState::new_with_mode(
         dc_cfg,
         num_layers,
         total_pages * KV_PAGE_TOKENS,
         Some(tmp.path()),
+        zero_host_kv,
     )
     .unwrap();
     let q_nope: Vec<f32> = (0..4 * MLA_KV_LORA_RANK)
@@ -221,6 +229,7 @@ fn populate_mla_dc_box_state(
         .map(|i| if (i % 2) == 0 { 0.4 } else { -0.4 })
         .collect();
     let [c_b, sc_b, pe_b] = DcBoxPageGeometry::mla_plane_bytes();
+    let needle_planes = [vec![0x5Au8; c_b], vec![0xA5u8; sc_b], vec![0x3Cu8; pe_b]];
     for l in 0..num_layers {
         for p in 0..total_pages {
             let mut c_kv = vec![0.01f32; KV_PAGE_TOKENS * MLA_KV_LORA_RANK];
@@ -235,19 +244,17 @@ fn populate_mla_dc_box_state(
             }
             state.index.update_mla_page(l, p, &c_kv, &k_pe).unwrap();
             if p == needle_page {
-                let archive = state.cold_archive.as_mut().unwrap();
-                let key = ColdBlockKey::new(l as u16, 0, p as u32);
-                archive
-                    .write_mla_page(
-                        key,
-                        [&vec![0x5Au8; c_b], &vec![0xA5u8; sc_b], &vec![0x3Cu8; pe_b]],
+                state
+                    .spill_cold_page_direct(
+                        l,
+                        p,
+                        [&needle_planes[0], &needle_planes[1], &needle_planes[2]],
                     )
                     .unwrap();
-                state.vram_resident[l][p] = false;
             }
         }
     }
-    (state, q_nope, q_pe, tmp)
+    (state, q_nope, q_pe, needle_planes, tmp)
 }
 
 fn assert_mla_decode_positions(
@@ -297,7 +304,8 @@ fn mla_moe_dc_box_absorbed_cold_page_selection_strict() {
         top_k_ub: 2,
         top_k_mid: 1,
     };
-    let (mut state, q_nope, q_pe, _tmp) = populate_mla_dc_box_state(dc_cfg, 2, total_pages, 6);
+    let (mut state, q_nope, q_pe, _planes, _tmp) =
+        populate_mla_dc_box_state_with_mode(dc_cfg, 2, total_pages, 6, false);
 
     // Below `min_context_tokens`: exact path (no pruning).
     assert!(state
@@ -337,4 +345,86 @@ fn mla_moe_dc_box_absorbed_cold_page_selection_strict() {
     )
     .unwrap();
     assert_mla_decode_positions(&h.env, s1, pos_long as i32, exp_sparse_pos as i32);
+}
+
+#[test]
+fn mla_moe_zero_host_kv_validation_and_direct_nvme_spill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let not_a_dir = tmp.path().join("file_marker");
+    std::fs::write(&not_a_dir, b"x").unwrap();
+
+    let default_plan = plan_mla_kv(&MlaLoadOptions::default(), 16_384).unwrap();
+    assert!(!default_plan.zero_host_kv);
+    assert_eq!(default_plan.vram_kv_tokens, 16_384);
+    assert_eq!(default_plan.host_usm_kv_bytes, 0);
+    assert!(default_plan.dc_box.is_none());
+
+    let missing_dir_opts = MlaLoadOptions {
+        zero_host_kv: true,
+        kv_cache_dir: None,
+        ..MlaLoadOptions::default()
+    };
+    assert!(plan_mla_kv(&missing_dir_opts, 16_384).is_err());
+
+    let file_dir_opts = MlaLoadOptions {
+        zero_host_kv: true,
+        kv_cache_dir: Some(not_a_dir),
+        ..MlaLoadOptions::default()
+    };
+    assert!(plan_mla_kv(&file_dir_opts, 16_384).is_err());
+
+    let valid_opts = MlaLoadOptions {
+        zero_host_kv: true,
+        kv_cache_dir: Some(tmp.path().to_path_buf()),
+        ..MlaLoadOptions::default()
+    };
+    let zh_plan = plan_mla_kv(&valid_opts, 16_384).unwrap();
+    assert!(zh_plan.zero_host_kv);
+    assert_eq!(zh_plan.host_usm_kv_bytes, 0);
+    assert!(zh_plan.vram_kv_tokens < 16_384);
+    assert!(zh_plan.dc_box.is_some());
+
+    let dc_cfg = DcBoxConfig {
+        min_context_tokens: 512,
+        sink_pages: 1,
+        local_window_pages: 2,
+        top_k_ub: 2,
+        top_k_mid: 1,
+    };
+    assert!(MlaDcBoxState::new_with_mode(dc_cfg, 2, 1024, None, true).is_err());
+
+    let (mut state, q_nope, q_pe, needle_planes, _tmp2) =
+        populate_mla_dc_box_state_with_mode(dc_cfg, 2, 16, 6, true);
+    assert!(state.is_zero_host_kv());
+    assert_eq!(state.host_usm_kv_bytes(), 0);
+    assert_eq!(state.vram_hot_pages(), dc_cfg.max_selected_pages());
+    assert!(!state.vram_resident[0][6]);
+
+    let archive = state.cold_archive.as_ref().unwrap();
+    let block_path = archive.block_path(ColdBlockKey::new(0, 0, 6));
+    let on_disk_len = std::fs::metadata(&block_path).unwrap().len() as usize;
+    assert_eq!(on_disk_len % xedeek_cpu_moe::DIRECT_BLOCK_ALIGN, 0);
+
+    let pos_long = 15 * KV_PAGE_TOKENS + 9;
+    let sel = state
+        .plan_layer_decode(0, pos_long, 1, &q_nope, &q_pe)
+        .unwrap()
+        .unwrap();
+    assert!(sel.selected_pages.contains(&6));
+    assert_eq!(sel.fetched_cold_pages.len(), 1);
+
+    let unpacked = state
+        .cold_archive
+        .as_ref()
+        .unwrap()
+        .unpack_mla_planes(&sel.fetched_cold_pages[0])
+        .unwrap();
+    assert_eq!(
+        unpacked,
+        [
+            needle_planes[0].as_slice(),
+            needle_planes[1].as_slice(),
+            needle_planes[2].as_slice(),
+        ]
+    );
 }

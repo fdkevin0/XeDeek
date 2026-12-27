@@ -1016,3 +1016,199 @@ fn round_policy_runtime_gate_circuit_breaks_zero_accept_spec_loop_to_ordinary_de
         crate::policy::SpecGateState::Disabled
     );
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FreezeFault {
+    None,
+    FailDraft,
+    FailVerify,
+    FailCommit,
+    FallbackTargetOnly,
+}
+
+struct FreezeAuditSession {
+    target: MockTarget,
+    ws: crate::kv::dc_box::StaggeredL4WorkingSet,
+    fault: FreezeFault,
+    draft_depths: Vec<u32>,
+    verify_depths: Vec<u32>,
+    commit_depths: Vec<u32>,
+    target_only_depths: Vec<u32>,
+    blocked_refresh_checks: usize,
+}
+
+impl FreezeAuditSession {
+    fn new(prompt: &[i32], fault: FreezeFault) -> Self {
+        Self {
+            target: MockTarget::new(128, 64, prompt),
+            ws: crate::kv::dc_box::StaggeredL4WorkingSet::new(
+                2,
+                crate::kv::dc_box::L4WorkingSetConfig::default(),
+            )
+            .unwrap(),
+            fault,
+            draft_depths: Vec::new(),
+            verify_depths: Vec::new(),
+            commit_depths: Vec::new(),
+            target_only_depths: Vec::new(),
+            blocked_refresh_checks: 0,
+        }
+    }
+}
+
+impl SpecSession for FreezeAuditSession {
+    fn max_ctx(&self) -> usize {
+        self.target.max_ctx()
+    }
+
+    fn set_working_set_frozen(&mut self, frozen: bool) {
+        self.ws.set_working_set_frozen(frozen);
+    }
+
+    fn draft_round(
+        &mut self,
+        ctx: &mut DraftRoundCtx<'_, '_, '_>,
+    ) -> Result<Option<DraftedBurst>, EngineError> {
+        self.draft_depths.push(self.ws.working_set_freeze_depth());
+        if !self.ws.should_refresh(0, 0) && self.ws.begin_stage_refresh(0, vec![2, 3]).is_err() {
+            self.blocked_refresh_checks += 1;
+        }
+        match self.fault {
+            FreezeFault::FailDraft => {
+                return Err(EngineError::Runtime("injected draft err".into()))
+            }
+            FreezeFault::FallbackTargetOnly => return Ok(None),
+            _ => {}
+        }
+        let k = 2.min(ctx.rem_gen);
+        ctx.batch[0] = ctx.cur_tok;
+        ctx.batch[1] = 7;
+        if k > 1 {
+            ctx.batch[2] = 9;
+        }
+        Ok(Some(DraftedBurst {
+            k,
+            planned_k: k,
+            used_lookup: false,
+        }))
+    }
+
+    fn verify_batch(
+        &mut self,
+        batch: &[i32],
+        pos: usize,
+        greedy: bool,
+        vvals: &mut [f32],
+        vids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        // Simulate re-entrant verify freeze nesting (like `VerifyWorkspace::acquire_working_set_freeze`).
+        self.ws.set_working_set_frozen(true);
+        self.verify_depths.push(self.ws.working_set_freeze_depth());
+        if self.fault == FreezeFault::FailVerify {
+            self.ws.set_working_set_frozen(false);
+            return Err(EngineError::Runtime("injected verify err".into()));
+        }
+        self.target
+            .verify_batch_topk(batch, pos, greedy, vvals, vids)
+    }
+
+    fn commit_or_rollback(
+        &mut self,
+        commit: &VerifyCommit<'_>,
+    ) -> Result<CommitAccounting, EngineError> {
+        self.commit_depths.push(self.ws.working_set_freeze_depth());
+        let res = if self.fault == FreezeFault::FailCommit {
+            Err(EngineError::Runtime("injected commit err".into()))
+        } else {
+            self.target
+                .commit_or_rollback(commit.pos_before, commit.emitted_tokens.len(), commit.k)
+        };
+        self.ws.set_working_set_frozen(false);
+        res?;
+        Ok(CommitAccounting::VerifyAll)
+    }
+
+    fn decode_target_only_step(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        sampler: Option<&mut TokenSampler>,
+        recent: &[i32],
+    ) -> Result<i32, EngineError> {
+        self.target_only_depths
+            .push(self.ws.working_set_freeze_depth());
+        decode_target_only(sampler, recent, |wl| {
+            self.target.decode_one(cur_tok, pos, wl)
+        })
+    }
+}
+
+fn run_freeze_audit_case(
+    prompt: &[i32],
+    max_gen: usize,
+    fault: FreezeFault,
+) -> (
+    FreezeAuditSession,
+    Result<SpecLoopOutcome, EngineError>,
+    Vec<i32>,
+) {
+    let mut session = FreezeAuditSession::new(prompt, fault);
+    let mut lookup = PromptLookupIndex::new();
+    let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, false);
+    let (mut generated, mut recent, mut stats) =
+        (Vec::new(), Vec::new(), SpeculativeStats::default());
+    idx.begin(prompt, &mut generated, 42);
+    let mut state = SpecLoopState {
+        cur_tok: 42,
+        cur_pos: prompt.len(),
+        max_gen,
+        stops: StopTokens::new(-1, &[]),
+        sampler: None,
+        recent: &mut recent,
+        generated: &mut generated,
+        stats: &mut stats,
+    };
+    let res = run_spec_loop(&mut session, &mut idx, &mut state, |_| true, || false);
+    (session, res, generated)
+}
+
+#[test]
+fn l4_working_set_freeze_guard_spans_full_spec_round_nesting_fallback_and_errors() {
+    let prompt = [3, 11, 19, 27];
+    let expected = greedy_baseline_tokens(&prompt, 42, 6);
+
+    // 1. Happy path: frozen (depth 1) at draft, nested (depth 2) across verify & commit, depth 0 after.
+    let (ok_sess, ok_res, ok_gen) =
+        run_freeze_audit_case(&prompt, expected.len(), FreezeFault::None);
+    assert_eq!(ok_res.unwrap(), SpecLoopOutcome::Finished);
+    assert_eq!(ok_gen, expected);
+    assert_ne!(ok_sess.draft_depths, Vec::<u32>::new());
+    assert!(ok_sess.draft_depths.iter().all(|&d| d == 1));
+    assert!(ok_sess.verify_depths.iter().all(|&d| d == 2));
+    assert!(ok_sess.commit_depths.iter().all(|&d| d == 2));
+    assert_eq!(ok_sess.blocked_refresh_checks, ok_sess.draft_depths.len());
+    assert_eq!(ok_sess.ws.working_set_freeze_depth(), 0);
+    assert!(ok_sess.ws.should_refresh(0, 0));
+
+    // 2. Target-only M=1 fallback unfreezes before `decode_target_only_step`.
+    let (fb_sess, fb_res, fb_gen) =
+        run_freeze_audit_case(&prompt, expected.len(), FreezeFault::FallbackTargetOnly);
+    assert_eq!(fb_res.unwrap(), SpecLoopOutcome::Finished);
+    assert_eq!(fb_gen, expected);
+    assert!(fb_sess.draft_depths.iter().all(|&d| d == 1));
+    assert!(fb_sess.target_only_depths.iter().all(|&d| d == 0));
+    assert_eq!(fb_sess.ws.working_set_freeze_depth(), 0);
+
+    // 3. Error returns from draft, verify, and commit MUST all unwind freeze depth cleanly to 0.
+    let (err_draft, r1, _) = run_freeze_audit_case(&prompt, 6, FreezeFault::FailDraft);
+    assert!(r1.is_err());
+    assert_eq!(err_draft.ws.working_set_freeze_depth(), 0);
+
+    let (err_verify, r2, _) = run_freeze_audit_case(&prompt, 6, FreezeFault::FailVerify);
+    assert!(r2.is_err());
+    assert_eq!(err_verify.ws.working_set_freeze_depth(), 0);
+
+    let (err_commit, r3, _) = run_freeze_audit_case(&prompt, 6, FreezeFault::FailCommit);
+    assert!(r3.is_err());
+    assert_eq!(err_commit.ws.working_set_freeze_depth(), 0);
+}

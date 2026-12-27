@@ -549,6 +549,10 @@ impl SpecSession for FlashNextSpecSession<'_> {
             pool.pool.truncate_to_tokens(0, cur_pos);
         }
     }
+
+    fn set_working_set_frozen(&mut self, frozen: bool) {
+        self.model.set_working_set_frozen(frozen);
+    }
 }
 
 #[cfg(test)]

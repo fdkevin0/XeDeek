@@ -187,6 +187,13 @@
           "format": "uint32",
           "minimum": 0
         },
+        "zero_host_kv": {
+          "description": "Optional toggle enabling zero-Host-USM direct-to-NVMe cold KV spilling (`0 B` persistent Host-USM KV cache).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "weight_precision": {
           "description": "Weight conversion policy. Defaults to native. Quantized targets require explicit selection.",
           "anyOf": [

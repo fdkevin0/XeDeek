@@ -309,18 +309,19 @@ impl PrefixCacheManager {
         host: &mut H,
         slot: usize,
         prompt_ids: &[i32],
-        snap: &PrefixSnapshot,
+        snap: PrefixSnapshot,
         t0: Instant,
     ) -> Result<CacheLookupOutcome, EngineError> {
-        restore_snapshot_slot(host, slot, &mut self.stage, snap)?;
         let cached_tokens = snap.tokens.len();
+        let exact_next_token = (cached_tokens == prompt_ids.len())
+            .then_some(snap.next_token)
+            .flatten();
+        restore_snapshot_slot(host, slot, &mut self.stage, snap)?;
         Ok(CacheLookupOutcome {
             cache_tier: 2,
             cached_tokens,
             restore_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            exact_next_token: (cached_tokens == prompt_ids.len())
-                .then_some(snap.next_token)
-                .flatten(),
+            exact_next_token,
         })
     }
 
@@ -370,7 +371,7 @@ impl PrefixCacheManager {
                     .and_then(|n| load_nvme_snapshot(n, &host, &meta))
                 {
                     let out =
-                        self.restore_snap_into_outcome(&mut host, slot, prompt_ids, &snap, t0)?;
+                        self.restore_snap_into_outcome(&mut host, slot, prompt_ids, snap, t0)?;
                     self.l2_hits += 1;
                     return Ok(out);
                 }
@@ -919,5 +920,307 @@ mod tests {
         assert_eq!((miss.cache_tier, miss.cached_tokens), (0, 0));
         assert_eq!(gdn_host.misses, 1);
         assert_eq!(gdn_host.rewound_to, Vec::<usize>::new());
+    }
+
+    struct ColdSessionMockHost {
+        cfg: xedeek_core::ModelConfig,
+        slot0_k_idx: [crate::causal_target::DevSlice; 1],
+        page_k_b: usize,
+        page_s_b: usize,
+        total_pages: usize,
+        pages_k: Vec<Vec<u8>>,
+        pages_v: Vec<Vec<u8>>,
+        pages_ks: Vec<Vec<u8>>,
+        pages_vs: Vec<Vec<u8>>,
+        restored_hot_ranges: Vec<(usize, usize)>,
+        mounted: Option<(
+            crate::kv::ColdBoxDirectory,
+            crate::kv::MountedCheckpointGuard,
+        )>,
+    }
+
+    impl ColdSessionMockHost {
+        fn new(total_pages: usize) -> Self {
+            let mut cfg = xedeek_core::ModelConfig {
+                num_key_value_heads: 2,
+                head_dim: 128,
+                ..Default::default()
+            };
+            cfg.mixer.qsa_indexer_heads = 0;
+            cfg.mixer.qsa_compress = 0;
+            let (page_k_b, page_s_b) = crate::kv::paged::kv_page_byte_strides(
+                xedeek_core::quant::kv_q4::KvQuantMode::Q8_0,
+                2,
+                128,
+            );
+            let make = |n: usize, len: usize, base: u8| -> Vec<Vec<u8>> {
+                (0..n)
+                    .map(|p| vec![base.wrapping_add(p as u8); len])
+                    .collect()
+            };
+            Self {
+                cfg,
+                slot0_k_idx: [crate::causal_target::DevSlice::null()],
+                page_k_b,
+                page_s_b,
+                total_pages,
+                pages_k: make(total_pages, page_k_b, 0x10),
+                pages_v: make(total_pages, page_k_b, 0x30),
+                pages_ks: make(total_pages, page_s_b, 0x50),
+                pages_vs: make(total_pages, page_s_b, 0x70),
+                restored_hot_ranges: Vec::new(),
+                mounted: None,
+            }
+        }
+
+        fn empty_like(&self) -> Self {
+            Self {
+                cfg: self.cfg,
+                slot0_k_idx: self.slot0_k_idx,
+                page_k_b: self.page_k_b,
+                page_s_b: self.page_s_b,
+                total_pages: self.total_pages,
+                pages_k: vec![vec![0u8; self.page_k_b]; self.total_pages],
+                pages_v: vec![vec![0u8; self.page_k_b]; self.total_pages],
+                pages_ks: vec![vec![0u8; self.page_s_b]; self.total_pages],
+                pages_vs: vec![vec![0u8; self.page_s_b]; self.total_pages],
+                restored_hot_ranges: Vec::new(),
+                mounted: None,
+            }
+        }
+    }
+
+    impl PrefixCacheHost for &mut ColdSessionMockHost {
+        fn cache_meta(&self) -> store::HostCacheMeta<'_> {
+            store::HostCacheMeta {
+                config: &self.cfg,
+                kv_quant: xedeek_core::quant::kv_q4::KvQuantMode::Q8_0,
+                num_gdn_layers: 0,
+                has_ple: false,
+                max_ctx: 4096,
+                qsa_vram_cap_tokens: 256,
+                prefill_plan: PrefillPlan::Chunked(512),
+                slot0_qsa_k_idx: &self.slot0_k_idx,
+            }
+        }
+        fn model_fingerprint(&self, _: &Path) -> String {
+            "cold-mock-fp".into()
+        }
+        fn slot_meta(&self, _: usize) -> store::SlotTransferMeta<'_> {
+            store::SlotTransferMeta {
+                gdn_conv_all: crate::causal_target::DevSlice::null(),
+                gdn_rec_all: crate::causal_target::DevSlice::null(),
+                ple_conv_hist: crate::causal_target::DevSlice::null(),
+                tok_hist: [42, 99],
+                qsa_k_idx: &self.slot0_k_idx,
+                has_host_sparse_kv: true,
+                migrated: true,
+                use_paged_vram: false,
+                page_table: &[],
+            }
+        }
+        fn state_transfer_mut(
+            &mut self,
+        ) -> (
+            &mut xedeek_l0::L0Runtime,
+            &mut xedeek_l0::DeviceArena,
+            &mut [crate::kv::paged::QsaLayerKvBuffers],
+        ) {
+            unreachable!("O(1) cold-NVMe host path must not require GPU DMA")
+        }
+        fn on_l1_hit(&mut self, _: usize) {}
+        fn reset_for_miss(&mut self, _: usize, _: bool) -> Result<(), EngineError> {
+            self.mounted = None;
+            Ok(())
+        }
+        fn sync_gdn_rec_to_primary(&mut self) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn read_host_kv_overflow(
+            &mut self,
+            _: usize,
+            _: usize,
+            (start_page, num_pages): (usize, usize),
+            _: (usize, usize),
+            _: (usize, usize, usize, usize),
+            on_slices: impl FnOnce(&[u8], &[u8], &[u8], &[u8]),
+        ) -> Result<(), EngineError> {
+            let concat = |src: &[Vec<u8>]| -> Vec<u8> {
+                src[start_page..start_page + num_pages]
+                    .iter()
+                    .flat_map(|v| v.iter().copied())
+                    .collect()
+            };
+            let (k, v, ks, vs) = (
+                concat(&self.pages_k),
+                concat(&self.pages_v),
+                concat(&self.pages_ks),
+                concat(&self.pages_vs),
+            );
+            on_slices(&k, &v, &ks, &vs);
+            Ok(())
+        }
+        fn extract_hot_sketch(&self, _: usize) -> Vec<u16> {
+            Vec::new()
+        }
+        fn prepare_restore_kv_backing(
+            &mut self,
+            _: usize,
+            _: usize,
+            _: bool,
+        ) -> Result<(bool, Vec<i32>), EngineError> {
+            self.mounted = None;
+            Ok((false, Vec::new()))
+        }
+        fn write_host_kv_overflow(
+            &mut self,
+            _: usize,
+            _: usize,
+            (start_page, num_pages): (usize, usize),
+            _: (usize, usize),
+            [k, v, ks, vs]: [&[u8]; 4],
+        ) -> Result<(), EngineError> {
+            self.restored_hot_ranges.push((start_page, num_pages));
+            for i in 0..num_pages {
+                let lp = start_page + i;
+                let (pk, ps) = (self.page_k_b, self.page_s_b);
+                self.pages_k[lp].copy_from_slice(&k[i * pk..(i + 1) * pk]);
+                self.pages_v[lp].copy_from_slice(&v[i * pk..(i + 1) * pk]);
+                self.pages_ks[lp].copy_from_slice(&ks[i * ps..(i + 1) * ps]);
+                self.pages_vs[lp].copy_from_slice(&vs[i * ps..(i + 1) * ps]);
+            }
+            Ok(())
+        }
+        fn finish_restore_metadata(
+            &mut self,
+            _: usize,
+            _: [i32; 2],
+            _: (usize, usize),
+            _: &[u16],
+            _: bool,
+        ) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn capture_cold_extents(
+            &mut self,
+            _: usize,
+            num_tokens: usize,
+        ) -> Result<Option<store::ColdExtentCapture>, EngineError> {
+            let total_pages = num_tokens.div_ceil(crate::kv::KV_PAGE_TOKENS);
+            let (sink_pages, tail_pages) = (1usize, 2usize);
+            let tail_start = total_pages - tail_pages;
+            let page_bytes = 2 * (self.page_k_b + self.page_s_b);
+            let mut entries = Vec::new();
+            let mut pages = Vec::new();
+            for lp in sink_pages..tail_start {
+                let mut packed = Vec::with_capacity(page_bytes);
+                packed.extend_from_slice(&self.pages_k[lp]);
+                packed.extend_from_slice(&self.pages_v[lp]);
+                packed.extend_from_slice(&self.pages_ks[lp]);
+                packed.extend_from_slice(&self.pages_vs[lp]);
+                entries.push((0u16, lp as u32));
+                pages.push(packed);
+            }
+            let dir = crate::kv::ColdBoxDirectory {
+                num_kv_layers: 1,
+                total_pages: total_pages as u32,
+                hot_sink_pages: sink_pages as u32,
+                hot_tail_start_page: tail_start as u32,
+                hot_tail_pages: tail_pages as u32,
+                cold_entries: entries,
+                dc_box_summary: vec![0xCC; 16],
+            };
+            Ok(Some(store::ColdExtentCapture {
+                hot_sink_pages: sink_pages,
+                hot_tail_start_page: tail_start,
+                hot_tail_pages: tail_pages,
+                payload: crate::kv::ColdExtentPayload {
+                    box_payload: dir.encode(),
+                    cold_kv_page_bytes: page_bytes as u32,
+                    cold_kv_page_count: pages.len() as u32,
+                    existing_cold_kv_hashes: Vec::new(),
+                    cold_kv_pages: pages,
+                },
+            }))
+        }
+        fn mount_cold_extents(
+            &mut self,
+            _: usize,
+            _: usize,
+            box_dir: &crate::kv::ColdBoxDirectory,
+            guard: crate::kv::MountedCheckpointGuard,
+        ) -> Result<bool, EngineError> {
+            self.mounted = Some((box_dir.clone(), guard));
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn prefix_cache_cold_session_saves_o1_hot_state_and_lazily_mounts_extents() {
+        let dir = tempfile::tempdir().unwrap();
+        let nvme =
+            NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, "cold-mock-fp".into()).unwrap();
+        let probe = Arc::new(PrefixCacheProbe::new(
+            nvme.clone_handle(),
+            PrefillPlan::Chunked(512),
+            4096,
+            false,
+        ));
+        let mut mgr = PrefixCacheManager {
+            nvme: nvme.clone_handle(),
+            probe,
+            stage: None,
+            l1_resident_tokens: Vec::new(),
+            l1_resident_spans: Vec::new(),
+            l1_prompt_len: 0,
+            l1_next_argmax: None,
+            recent_prompts: VecDeque::new(),
+            pinned_root: None,
+            rewind_cfg: RewindKeepConfig::default(),
+            l1_hits: 0,
+            l1_rewinds: 0,
+            l2_hits: 0,
+        };
+        let tokens: Vec<i32> = (1..=1024).collect(); // 16 pages: 1 sink + 13 cold + 2 tail
+        let mut src_host = ColdSessionMockHost::new(16);
+        mgr.save_checkpoint(&mut src_host, &tokens, &[], Some(777), true)
+            .unwrap();
+        mgr.flush_nvme();
+
+        let store = nvme.store().unwrap();
+        let meta = store
+            .find_longest_prefix("cold-mock-fp", &tokens, &[], false, false, 0, 0)
+            .unwrap();
+        assert_eq!(meta.qsa_num_pages, 3); // O(1): only 1 sink + 2 tail pages in hot slab!
+        assert_eq!(meta.cold_kv_page_count, 13);
+        assert_eq!(meta.cold_kv_block_hashes.len(), 13);
+
+        let mut dst_host = src_host.empty_like();
+        let out = mgr
+            .lookup_and_restore(&mut dst_host, &tokens, &[], false)
+            .unwrap();
+        assert_eq!(
+            (out.cache_tier, out.cached_tokens, out.exact_next_token),
+            (2, 1024, Some(777))
+        );
+        // Only L0 sink (0..1) and L1_hot tail (14..16) were restored eagerly; cold pages 1..14 remain zeroed!
+        assert_eq!(dst_host.restored_hot_ranges, vec![(0, 1), (14, 2)]);
+        assert_eq!(dst_host.pages_k[0], src_host.pages_k[0]);
+        assert_eq!(dst_host.pages_k[15], src_host.pages_k[15]);
+        assert_eq!(dst_host.pages_k[5], vec![0u8; src_host.page_k_b]);
+
+        // Cold extents are lazily mounted and pinned against GC until host resets/drops.
+        let hash = meta.hash.unwrap();
+        assert!(store.is_checkpoint_mounted(hash));
+        let (mounted_dir, guard) = dst_host.mounted.as_ref().unwrap();
+        assert_eq!(mounted_dir.cold_entries.len(), 13);
+        let page5_raw = guard.read_cold_kv_block(4).unwrap(); // cold index 4 == logical page 5
+        assert_eq!(
+            &page5_raw[..src_host.page_k_b],
+            src_host.pages_k[5].as_slice()
+        );
+
+        (&mut dst_host).reset_for_miss(0, true).unwrap();
+        assert!(!store.is_checkpoint_mounted(hash));
     }
 }

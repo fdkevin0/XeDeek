@@ -327,6 +327,7 @@ fn persist_use_overrides(
     spec.weight_precision = args.weight_precision.or(spec.weight_precision);
     spec.max_ctx = args.max_ctx.or(spec.max_ctx);
     spec.max_batch_size = args.max_batch_size.map(usize::from).or(spec.max_batch_size);
+    spec.zero_host_kv = args.zero_host_kv_override().or(spec.zero_host_kv);
 
     reg.insert(model_id, spec)
         .with_context(|| format!("invalid model spec update for '{model_id}'"))?;
@@ -384,6 +385,7 @@ pub async fn cmd_use(args: &UseArgs, xdg: &XdgPaths) -> Result<()> {
         max_ctx: args.max_ctx,
         max_batch_size: args.max_batch_size.map(usize::from),
         keep_alive_secs,
+        zero_host_kv: args.zero_host_kv_override(),
     };
     client
         .load_stream(&req, |ev| {
@@ -702,12 +704,17 @@ mod tests {
             max_batch_size: None,
             keep_alive: None,
             save: true,
+            zero_host_kv: true,
         };
         persist_use_overrides(&xdg, "qwen4-mtp", &spec_args, None)
             .expect("embedded MTP model must allow --spec --save");
         let reloaded = ModelRegistry::load_or_empty(xdg.models_registry_path()).expect("reload");
         assert_eq!(
             reloaded.get("qwen4-mtp").and_then(|s| s.spec_enabled),
+            Some(true)
+        );
+        assert_eq!(
+            reloaded.get("qwen4-mtp").and_then(|s| s.zero_host_kv),
             Some(true)
         );
 

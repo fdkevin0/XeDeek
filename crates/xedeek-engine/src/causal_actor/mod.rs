@@ -304,6 +304,10 @@ impl<T: CausalTarget> SpecSession for CausalDFlashSession<'_, T> {
     fn on_yield(&mut self, _cur_pos: usize) {
         self.dflash2.reset_context();
     }
+
+    fn set_working_set_frozen(&mut self, frozen: bool) {
+        self.target.set_working_set_frozen(frozen);
+    }
 }
 
 pub(crate) struct SpecReqCtx<'a> {

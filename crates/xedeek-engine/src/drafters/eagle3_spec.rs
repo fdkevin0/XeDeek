@@ -55,6 +55,7 @@ pub(crate) trait Eagle3Target {
         pos: usize,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError>;
+    fn eagle3_set_working_set_frozen(&mut self, _frozen: bool) {}
 }
 
 struct Eagle3SpecState<'a> {
@@ -355,6 +356,10 @@ impl<T: Eagle3Target> SpecSession for (&mut T, Eagle3SpecState<'_>) {
     ) {
         self.1.policy.observe_ordinary_step(step_ms);
         self.1.history.push(emitted_tok);
+    }
+
+    fn set_working_set_frozen(&mut self, frozen: bool) {
+        self.0.eagle3_set_working_set_frozen(frozen);
     }
 }
 

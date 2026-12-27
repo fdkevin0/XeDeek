@@ -98,6 +98,9 @@ pub struct LoadRequest {
     /// Optional Tier-2 idle auto-unload TTL override in seconds (`0` = never auto-unload).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_alive_secs: Option<u64>,
+    /// Optional zero-Host-USM direct-to-NVMe cold KV spilling override for this load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_host_kv: Option<bool>,
 }
 
 /// Request to unload the currently active model.
@@ -849,6 +852,20 @@ impl LifecycleActor {
         };
 
         resolved_spec.weight_precision = req.weight_precision.or(resolved_spec.weight_precision);
+        resolved_spec.zero_host_kv = req.zero_host_kv.or(resolved_spec.zero_host_kv);
+        if resolved_spec
+            .zero_host_kv
+            .unwrap_or(daemon_cfg.zero_host_kv)
+            && daemon_cfg.kv_cache_disk_gb <= 0.0
+        {
+            return Self::fail_load(
+                progress_tx,
+                req.model_id.clone(),
+                "zero_host_kv requires NVMe cache enabled (kv_cache_disk_gb > 0)".into(),
+            )
+            .await
+            .map(|_| unreachable!());
+        }
         if let Some(ctx) = req.max_ctx {
             if ctx == 0 {
                 return Self::fail_load(
@@ -903,6 +920,11 @@ impl LifecycleActor {
         canonical_spec.weight_precision = Some(resolved_spec.weight_precision.unwrap_or_default());
         canonical_spec.max_ctx = Some(desired_ctx);
         canonical_spec.max_batch_size = Some(desired_batch);
+        canonical_spec.zero_host_kv = Some(
+            resolved_spec
+                .zero_host_kv
+                .unwrap_or(daemon_cfg.zero_host_kv),
+        );
 
         Ok((
             daemon_cfg,

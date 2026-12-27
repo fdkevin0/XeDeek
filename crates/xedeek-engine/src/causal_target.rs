@@ -934,6 +934,9 @@ pub trait CausalTarget: Send + 'static {
     fn commit_verify(&mut self, _n_valid: usize) -> Result<(), EngineError> {
         Err(EngineError::Runtime("commit_verify not supported".into()))
     }
+    /// Re-entrantly freezes (`true`) or unfreezes (`false`) the target's `L4` sparse working set
+    /// across a speculative decoding round.
+    fn set_working_set_frozen(&mut self, _frozen: bool) {}
     /// Returns `true` when target owns a custom speculative drafter (EAGLE-3 or embedded MTP).
     fn has_custom_speculative(&self) -> bool {
         false

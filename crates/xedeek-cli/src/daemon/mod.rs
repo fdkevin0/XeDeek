@@ -119,8 +119,12 @@ pub async fn start_daemon_supervisor(
     })
 }
 
-fn config_loader_for(daemon_cfg_path: Option<&Path>, xdg: &XdgPaths) -> ConfigLoader {
-    if let Some(cfg_path) = daemon_cfg_path {
+fn config_loader_for(
+    daemon_cfg_path: Option<&Path>,
+    xdg: &XdgPaths,
+    force_zero_host_kv: bool,
+) -> ConfigLoader {
+    let base: ConfigLoader = if let Some(cfg_path) = daemon_cfg_path {
         let cfg_path = cfg_path.to_path_buf();
         let models_path = cfg_path
             .parent()
@@ -133,13 +137,21 @@ fn config_loader_for(daemon_cfg_path: Option<&Path>, xdg: &XdgPaths) -> ConfigLo
         })
     } else {
         xdg_config_loader(xdg.clone())
+    };
+    if !force_zero_host_kv {
+        return base;
     }
+    Arc::new(move || {
+        let (mut daemon, models) = base()?;
+        daemon.enable_zero_host_kv()?;
+        Ok((daemon, models))
+    })
 }
 
 /// Runs `xedeek daemon run` in the foreground until `SIGINT` or `SIGTERM`.
 pub async fn run_daemon_foreground(args: &DaemonRunArgs) -> Result<()> {
     let xdg = XdgPaths::from_env();
-    let config_loader = config_loader_for(args.config.as_deref(), &xdg);
+    let config_loader = config_loader_for(args.config.as_deref(), &xdg, args.zero_host_kv);
     let (daemon_cfg, registry) =
         config_loader().context("failed to load daemon.json / models.json configuration")?;
 

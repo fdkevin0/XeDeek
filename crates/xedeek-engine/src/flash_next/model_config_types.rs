@@ -87,6 +87,8 @@ pub struct FlashNextLoadOptions {
     /// Optional generic `L4` staggered double-buffered working-set + NVMe APST keepalive config.
     /// `None` (default) preserves every-step default behavior with zero overhead.
     pub l4_working_set: Option<L4WorkingSetConfig>,
+    /// Zero-Host-USM direct-to-NVMe cold KV spilling mode (`0 B` Host-USM KV; requires a writable NVMe spill dir).
+    pub zero_host_kv: bool,
 }
 
 impl Default for FlashNextLoadOptions {
@@ -117,6 +119,7 @@ impl Default for FlashNextLoadOptions {
             qsa_cold_window_pages: None,
             mflashkv_overlay_path: None,
             l4_working_set: None,
+            zero_host_kv: false,
         }
     }
 }

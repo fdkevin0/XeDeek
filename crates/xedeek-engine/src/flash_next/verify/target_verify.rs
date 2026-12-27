@@ -68,7 +68,7 @@ fn run_batch_verify_core(
     vws: &mut VerifyWorkspace,
     toks: &[i32],
     pos_start: usize,
-    mut output: BatchLmOut<'_>,
+    output: BatchLmOut<'_>,
 ) -> Result<(), EngineError> {
     let m_tot = toks.len();
     if !(1..=MAX_VERIFY_M).contains(&m_tot) {
@@ -87,6 +87,24 @@ fn run_batch_verify_core(
             "verify_batch output slice too small".into(),
         ));
     }
+    // Keep L4 working set frozen across split `MAX_FUSED_VERIFY_M = 4` chunks until
+    // `commit_verify` completes; release immediately if verification fails with an error.
+    vws.acquire_working_set_freeze(model);
+    let res = run_batch_verify_frozen(model, vws, toks, pos_start, output);
+    if res.is_err() {
+        vws.release_working_set_freeze(model);
+    }
+    res
+}
+
+fn run_batch_verify_frozen(
+    model: &mut LoadedModel,
+    vws: &mut VerifyWorkspace,
+    toks: &[i32],
+    pos_start: usize,
+    mut output: BatchLmOut<'_>,
+) -> Result<(), EngineError> {
+    let m_tot = toks.len();
     // Keep a single rollback boundary. Wider GEMMs round differently from decode.
     vws.snapshot(model, toks, pos_start)?;
     let vram_prefix = vws.prepare_kv_backing(model, pos_start, m_tot)?;

@@ -664,6 +664,10 @@ pub(crate) trait SpecSession {
     /// Invoked right before returning [`SpecLoopOutcome::Yielded`] so the session can reset
     /// transient draft context and truncate uncommitted KV pages cleanly.
     fn on_yield(&mut self, _cur_pos: usize) {}
+
+    /// Re-entrantly freezes (`true`) or unfreezes (`false`) the target's `L4` working set across
+    /// an entire speculative round (`draft_round -> verify_batch -> commit_or_rollback`).
+    fn set_working_set_frozen(&mut self, _frozen: bool) {}
 }
 
 /// Decoupled target verifier trait for offline mock testing.
@@ -701,6 +705,9 @@ pub(crate) trait SpecTarget {
 
     /// Optional hook invoked when the loop yields at `cur_pos`.
     fn on_yield(&mut self, _cur_pos: usize) {}
+
+    /// Optional re-entrant freeze hook suppressing `L4` working-set refresh/eviction across a round.
+    fn set_working_set_frozen(&mut self, _frozen: bool) {}
 }
 
 /// Decoupled speculative drafter trait for offline mock testing.
@@ -818,6 +825,10 @@ impl<T: SpecTarget, D: SpecDrafter> SpecSession for SpecPair<T, D> {
     fn on_yield(&mut self, cur_pos: usize) {
         self.drafter.on_yield(cur_pos);
         self.target.on_yield(cur_pos);
+    }
+
+    fn set_working_set_frozen(&mut self, frozen: bool) {
+        self.target.set_working_set_frozen(frozen);
     }
 }
 
@@ -1034,6 +1045,21 @@ where
     Ok(false)
 }
 
+struct SessionFreezeGuard<'a, S: SpecSession>(&'a mut S);
+
+impl<'a, S: SpecSession> SessionFreezeGuard<'a, S> {
+    fn new(session: &'a mut S) -> Self {
+        session.set_working_set_frozen(true);
+        Self(session)
+    }
+}
+
+impl<S: SpecSession> Drop for SessionFreezeGuard<'_, S> {
+    fn drop(&mut self) {
+        self.0.set_working_set_frozen(false);
+    }
+}
+
 fn run_spec_loop_core<S, F, Y>(
     session: &mut S,
     idx: &mut SpecIndexes<'_>,
@@ -1066,41 +1092,50 @@ where
             ActiveSampler::Coupled(c) => Some(c.history_mark()),
             ActiveSampler::Legacy(_) => None,
         };
-        let drafted = {
-            let (sampler, coupled) = match &mut state.sampler {
-                ActiveSampler::Legacy(s) => (s.as_deref_mut(), None),
-                ActiveSampler::Coupled(c) => (None, Some(&mut **c)),
+        // Freeze L4 working-set refreshes/swaps/evictions across the full speculative round
+        // (`draft_round -> verify_batch -> commit_or_rollback`), unfreezing on every exit path.
+        let spec_break = {
+            let frozen = SessionFreezeGuard::new(session);
+            let drafted = {
+                let (sampler, coupled) = match &mut state.sampler {
+                    ActiveSampler::Legacy(s) => (s.as_deref_mut(), None),
+                    ActiveSampler::Coupled(c) => (None, Some(&mut **c)),
+                };
+                let mut dctx = DraftRoundCtx {
+                    cur_tok: state.cur_tok,
+                    cur_pos: state.cur_pos,
+                    rem_gen,
+                    stops: state.stops,
+                    idx,
+                    sampler,
+                    coupled,
+                    recent: state.recent,
+                    batch: &mut scratch.batch,
+                    ddists: &mut scratch.ddists,
+                };
+                frozen.0.draft_round(&mut dctx)?
             };
-            let mut dctx = DraftRoundCtx {
-                cur_tok: state.cur_tok,
-                cur_pos: state.cur_pos,
-                rem_gen,
-                stops: state.stops,
-                idx,
-                sampler,
-                coupled,
-                recent: state.recent,
-                batch: &mut scratch.batch,
-                ddists: &mut scratch.ddists,
-            };
-            session.draft_round(&mut dctx)?
+            if let (Some(mark), ActiveSampler::Coupled(c)) = (history_mark, &mut state.sampler) {
+                c.rollback_history(mark);
+            }
+            let round_draft_ms = ms_since(td0);
+            if let Some(burst) = drafted {
+                Some(execute_spec_burst(
+                    frozen.0,
+                    idx,
+                    state,
+                    &mut scratch,
+                    (burst, round_draft_ms),
+                    &mut on_batch,
+                )?)
+            } else {
+                None
+            }
         };
-        if let (Some(mark), ActiveSampler::Coupled(c)) = (history_mark, &mut state.sampler) {
-            c.rollback_history(mark);
-        }
-        let round_draft_ms = ms_since(td0);
 
-        let should_break = if let Some(burst) = drafted {
-            execute_spec_burst(
-                session,
-                idx,
-                state,
-                &mut scratch,
-                (burst, round_draft_ms),
-                &mut on_batch,
-            )?
-        } else {
-            execute_target_only_step(session, idx, state, max_ctx, &mut on_batch)?
+        let should_break = match spec_break {
+            Some(b) => b,
+            None => execute_target_only_step(session, idx, state, max_ctx, &mut on_batch)?,
         };
         if should_break {
             break;

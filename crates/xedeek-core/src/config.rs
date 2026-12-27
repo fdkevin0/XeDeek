@@ -398,6 +398,8 @@ pub struct ModelFamilyCapabilities {
     pub supports_vram_headroom: bool,
     /// Whether the engine supports dynamic MoE router pruning (`moe_top_p`, `moe_min_k`).
     pub supports_moe_pruning: bool,
+    /// Whether the engine supports zero-Host-USM direct-to-NVMe cold KV spilling (`--zero-host-kv`).
+    pub supports_zero_host_kv: bool,
     /// Maximum continuous-batching concurrency supported by this family.
     pub max_batch_size: usize,
     /// Speculative decoding drafter support for this family.
@@ -472,7 +474,7 @@ impl ModelFamily {
             DFlash2, Eagle3OrDFlash2, EmbeddedMtp, EmbeddedMtpOnly, None as NoDraft, Unsupported,
         };
         const fn caps(
-            [ple, kv, headroom, prune, all_cores]: [bool; 5],
+            [ple, kv, headroom, prune, zero_host_kv, all_cores]: [bool; 6],
             max_batch_size: usize,
             draft_support: DraftSupport,
             default_prefill_chunk_m: usize,
@@ -482,22 +484,43 @@ impl ModelFamily {
                 supports_kv_quant: kv,
                 supports_vram_headroom: headroom,
                 supports_moe_pruning: prune,
+                supports_zero_host_kv: zero_host_kv,
                 max_batch_size,
                 draft_support,
                 default_prefill_chunk_m,
                 prefer_all_physical_cores_single_ccd: all_cores,
             }
         }
-        // Flags: [ple_quant, kv_quant, vram_headroom, moe_pruning, all_cores_single_ccd]
+        // Flags: [ple_quant, kv_quant, vram_headroom, moe_pruning, zero_host_kv, all_cores_single_ccd]
         match self {
-            Self::FlashNextMoe => caps([true, false, false, true, false], 8, EmbeddedMtpOnly, 256),
-            Self::Qwen38Dense => caps([false, false, false, false, false], 4, DFlash2, 256),
-            Self::InklingLoopedMoe => caps([false, false, false, true, false], 1, Unsupported, 256),
-            Self::Qwen3Dense => caps([false, true, false, false, false], 8, Eagle3OrDFlash2, 512),
-            Self::HybridMoe => caps([false, true, true, true, false], 8, DFlash2, 256),
-            Self::MlaMoe => caps([false, false, true, false, false], 1, NoDraft, 256),
-            Self::NemoChonk => caps([false, false, true, false, true], 1, EmbeddedMtp, 128),
-            Self::Eagle3Draft | Self::GptOssMoe => caps([false; 5], 1, NoDraft, 256),
+            Self::FlashNextMoe => caps(
+                [true, false, false, true, true, false],
+                8,
+                EmbeddedMtpOnly,
+                256,
+            ),
+            Self::Qwen38Dense => caps([false, false, false, false, true, false], 4, DFlash2, 256),
+            Self::InklingLoopedMoe => caps(
+                [false, false, false, true, false, false],
+                1,
+                Unsupported,
+                256,
+            ),
+            Self::Qwen3Dense => caps(
+                [false, true, false, false, true, false],
+                8,
+                Eagle3OrDFlash2,
+                512,
+            ),
+            Self::HybridMoe => caps([false, true, true, true, true, false], 8, DFlash2, 256),
+            Self::MlaMoe => caps([false, false, true, false, true, false], 1, NoDraft, 256),
+            Self::NemoChonk => caps(
+                [false, false, true, false, false, true],
+                1,
+                EmbeddedMtp,
+                128,
+            ),
+            Self::Eagle3Draft | Self::GptOssMoe => caps([false; 6], 1, NoDraft, 256),
         }
     }
 
