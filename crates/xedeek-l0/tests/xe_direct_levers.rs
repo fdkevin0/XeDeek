@@ -15,9 +15,9 @@ use xedeek_l0::xe_direct::uapi::{DG2_PAT_INDEX_UC, DG2_PAT_INDEX_WB, DG2_PAT_IND
 use xedeek_l0::xe_direct::{
     encode_vram_semaphore_wait, encode_vram_signal_bcs, encode_vram_signal_ccs, open_o_direct_read,
     write_o_direct_file, InstructionHeap, IoUringDirectReader, LoadedKernel, PageAlignedBuffer,
-    RelativePatchField, SelfDriveStepPlan, XeAsyncBatch, XeBuffer, XeBufferPlacement, XeDevice,
-    XeDispatcher, XeKernelArg, XeMemoryPolicy, XePrebakedBuilder, XeSelfDriveBatch,
-    XeUserptrBuffer, XeVramTimeline, DEFAULT_VRAM_BUDGET_BYTES, VRAM_ALIGN_2MIB,
+    RelativePatchField, XeAsyncBatch, XeBuffer, XeBufferPlacement, XeDevice, XeDispatcher,
+    XeKernelArg, XeMemoryPolicy, XePrebakedBuilder, XeUserptrBuffer, XeVramTimeline,
+    DEFAULT_VRAM_BUDGET_BYTES, VRAM_ALIGN_2MIB,
 };
 use xedeek_l0::{
     f32_to_f16_bits, resolve_kernels_path, resolve_pack_path, splitmix64, CommandListGraph,
@@ -336,7 +336,7 @@ fn run_lever1_pat_hugepages() {
     let pat = device.info().pat;
     assert_eq!(
         XeMemoryPolicy::for_dg2(MemoryClass::StreamingWeight, pat).pat_index,
-        DG2_PAT_INDEX_WB
+        DG2_PAT_INDEX_UC
     );
     assert_eq!(
         XeMemoryPolicy::for_dg2(MemoryClass::L3ResidentState, pat).pat_index,
@@ -1281,83 +1281,9 @@ fn run_lever2_prebaked_and_selfdrive() {
         }
     }
 
-    // Mode (d): Direct-xe GPU-Side MI_COPY_MEM_MEM 16-Step Self-Drive (1 single EXEC).
-    let (builder_d, rel_d) =
-        record_xe_24l_prebaked(&heap, dispatcher.private_scratch_gpu_va(), &addrs);
-    let rel_fields_d: Vec<_> = rel_d.iter().map(|(f, _)| *f).collect();
-    let (sub_batch, slots_d) = builder_d
-        .finish_second_level(&device, &rel_fields_d)
-        .expect("finish 2nd level");
-    let roles_d: Vec<_> = slots_d
-        .into_iter()
-        .zip(rel_d.iter().map(|(_, r)| *r))
-        .collect();
-
-    let all_inputs_flat: Vec<u8> = data.step_inputs.iter().flatten().copied().collect();
-    let d_all_inputs = XeBuffer::alloc_vram(&device, all_inputs_flat.len()).expect("all_in");
-    upload_xe_vram(&device, &mut dispatcher, &d_all_inputs, &all_inputs_flat);
-    let d_all_outputs = XeBuffer::alloc_vram(&device, 16 * 512).expect("all_out");
-    let step_consts: Vec<u8> = (0..17u32).flat_map(u32::to_le_bytes).collect();
-    let d_step_consts = XeBuffer::alloc_vram(&device, step_consts.len()).expect("consts");
-    upload_xe_vram(&device, &mut dispatcher, &d_step_consts, &step_consts);
-
-    let step_plans: Vec<SelfDriveStepPlan> = (0..16)
-        .map(|pos| SelfDriveStepPlan {
-            src_input_va: d_all_inputs.gpu_va() + (pos as u64) * 512,
-            dst_output_va: d_all_outputs.gpu_va() + (pos as u64) * 512,
-            dword_patches: roles_d
-                .iter()
-                .map(|&(slot, role)| {
-                    let idx = match role {
-                        XePatchRole::PosStart => pos,
-                        XePatchRole::KvLen => pos + 1,
-                    };
-                    (d_step_consts.gpu_va() + (idx as u64) * 4, slot)
-                })
-                .collect(),
-        })
-        .collect();
-
-    let mut self_drive = XeSelfDriveBatch::build(
-        &device,
-        &sub_batch,
-        d_in.gpu_va(),
-        512 / 4,
-        d_norm.gpu_va(),
-        512 / 4,
-        &step_plans,
-    )
-    .expect("build self-drive");
     assert!(device.vram_used_bytes() <= DEFAULT_VRAM_BUDGET_BYTES);
-
-    reset_xe_kv(&mut dispatcher);
-    self_drive
-        .exec_all_steps_and_wait()
-        .expect("exec self-drive verify");
-    let all_got = download_xe_vram(&device, &mut dispatcher, &d_all_outputs, 16 * 512);
-    for (pos, expected) in ref_outputs.iter().enumerate() {
-        assert_eq!(
-            &all_got[pos * 512..(pos + 1) * 512],
-            expected.as_slice(),
-            "Direct-xe GPU MI_COPY_MEM_MEM Self-Drive pos={pos} parity mismatch vs L0"
-        );
-    }
-
-    let mut sd_total = Vec::with_capacity(10);
-    for pass in 0..(WARMUP + 10) {
-        reset_xe_kv(&mut dispatcher);
-        let t0 = Instant::now();
-        self_drive.exec_all_steps_and_wait().expect("exec sd");
-        let elapsed = t0.elapsed().as_secs_f64() * 1e6;
-        if pass >= WARMUP {
-            sd_total.push(elapsed);
-        }
-    }
-
     let xe_c_p = summarize_us(&mut xe_c_patch);
     let xe_c_e = summarize_us(&mut xe_c_e2e);
-    let sd_t = summarize_us(&mut sd_total);
-    let (sd_step_med, sd_step_p95) = (sd_t.med_us / 16.0, sd_t.p95_us / 16.0);
 
     let (dpas_sw, grf_sw, cfe_sw) = prebaked.mode_switches();
     eprintln!(
@@ -1382,14 +1308,6 @@ fn run_lever2_prebaked_and_selfdrive() {
         xe_c_e.p95_us,
         l0_imm_e2e.med_us / xe_c_e.med_us.max(1e-3),
         l0_mut_e2e.med_us / xe_c_e.med_us.max(1e-3)
-    );
-    eprintln!(
-        "  (d) Direct-xe GPU MI_COPY_MEM_MEM:    16-step={:6.1} us  per_step_med={:6.1} us  p95={:6.1} us  vs_imm={:.2}x  vs_mut={:.2}x  [16/16 BIT-EXACT]",
-        sd_t.med_us,
-        sd_step_med,
-        sd_step_p95,
-        l0_imm_e2e.med_us / sd_step_med.max(1e-3),
-        l0_mut_e2e.med_us / sd_step_med.max(1e-3)
     );
 }
 
@@ -1907,45 +1825,8 @@ fn run_lever4_io_uring_userptr_zerocopy() {
     }
     drop(userptr);
 
-    let mut zc_oneshot_us = Vec::with_capacity(MEAS);
-    for iter in 0..(WARMUP + MEAS) {
-        if iter == 0 {
-            dispatcher
-                .copy_buffer_bcs(&poison_host, &d_vram, TRANSFER_BYTES)
-                .expect("poison vram");
-        }
-        let t0 = Instant::now();
-        let mut up =
-            XeUserptrBuffer::alloc_and_bind(&device, TRANSFER_BYTES, true).expect("oneshot bind");
-        reader
-            .read_exact_into(&file, up.as_mut_slice(), CHUNK_BYTES)
-            .expect("oneshot read");
-        dispatcher
-            .copy_va_bcs(
-                up.gpu_va(),
-                XeBufferPlacement::System,
-                d_vram.gpu_va(),
-                XeBufferPlacement::Vram,
-                TRANSFER_BYTES,
-            )
-            .expect("oneshot bcs");
-        drop(up);
-        let dt = t0.elapsed().as_secs_f64() * 1e6;
-        if iter == 0 {
-            assert_eq!(
-                download_xe_vram(&device, &mut dispatcher, &d_vram, TRANSFER_BYTES),
-                pattern_data,
-                "Lever 4 zero-copy USERPTR one-shot readback mismatch"
-            );
-        }
-        if iter >= WARMUP {
-            zc_oneshot_us.push(dt);
-        }
-    }
-
     let b_st = summarize_us(&mut base_us);
     let s_st = summarize_us(&mut zc_steady_us);
-    let o_st = summarize_us(&mut zc_oneshot_us);
     let gbs = |us: f64| (TRANSFER_BYTES as f64) / (us * 1e3);
 
     eprintln!(
@@ -1964,13 +1845,6 @@ fn run_lever4_io_uring_userptr_zerocopy() {
         s_st.p95_us,
         gbs(s_st.med_us),
         b_st.med_us / s_st.med_us.max(1e-3)
-    );
-    eprintln!(
-        "  (c) Zero-Copy USERPTR (one-shot bind+drop):  med={:7.1} us  p95={:7.1} us  {:5.2} GB/s  speedup={:.2}x  [BIT-EXACT]",
-        o_st.med_us,
-        o_st.p95_us,
-        gbs(o_st.med_us),
-        b_st.med_us / o_st.med_us.max(1e-3)
     );
 }
 

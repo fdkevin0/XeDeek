@@ -1,11 +1,13 @@
-//! Pre-baked WC-mapped CCS command batches with in-place `u32` patching and GPU-side
-//! `MI_COPY_MEM_MEM` multi-step self-drive (`MI_BATCH_BUFFER_START` 2nd-level invocation).
+//! Pre-baked WC-mapped CCS command batches with in-place `u32` patching.
 //!
 //! Eliminates per-step host command encoding by recording an entire layer sequence once
-//! into a CPU-visible WC-mapped VRAM buffer (`XeBuffer::alloc_vram_mappable`), then either:
-//! - patching dynamic scalar fields in-place via direct WC writes + a single `DRM_IOCTL_XE_EXEC`, or
-//! - chaining `N` dynamic steps completely on the GPU via `MI_COPY_MEM_MEM` + 2nd-level
-//!   `MI_BATCH_BUFFER_START` with zero CPU intervention between steps.
+//! into a CPU-visible WC-mapped VRAM buffer (`XeBuffer::alloc_vram_mappable`), then
+//! patching dynamic scalar fields in-place via direct WC writes (`~0.36 us` for 48 dynamic
+//! decode launches on Arc A770) and submitting a single `DRM_IOCTL_XE_EXEC`.
+//!
+//! Note: GPU-side `MI_COPY_MEM_MEM` multi-step self-drive was evaluated on Arc A770 and
+//! dropped (`560.8 us/step`, `+79 us/step` slower than CPU direct-write WC patching at
+//! `482.0 us/step`).
 
 use crate::error::{L0Error, L0Result};
 
@@ -16,9 +18,7 @@ use super::dispatch::{
 };
 use super::heap::{InstructionHeap, LoadedKernel};
 use super::mem::XeBuffer;
-use super::packets_gen::{
-    ComputeWalker, MiBatchBufferEnd, MiBatchBufferStart, MiCopyMemMem, MiStoreDataImm, PipeControl,
-};
+use super::packets_gen::{ComputeWalker, MiStoreDataImm, PipeControl};
 
 /// 64-byte alignment for IOH payloads and command buffer entry points.
 const BATCH_ALIGN: usize = 64;
@@ -128,33 +128,9 @@ pub fn encode_zero_fill_ccs(dst_gpu_va: u64, byte_len: usize, out: &mut Vec<u32>
     Ok(())
 }
 
-/// Encode `num_dwords` consecutive 32-bit `MI_COPY_MEM_MEM` transfers (`src_va -> dst_va`).
-pub fn encode_copy_mem_dwords(
-    src_gpu_va: u64,
-    dst_gpu_va: u64,
-    num_dwords: usize,
-    out: &mut Vec<u32>,
-) -> L0Result<()> {
-    if !src_gpu_va.is_multiple_of(4) || !dst_gpu_va.is_multiple_of(4) {
-        return Err(L0Error::InvalidArgument(format!(
-            "MI_COPY_MEM_MEM addresses must be 4-byte aligned (src=0x{src_gpu_va:x}, dst=0x{dst_gpu_va:x})"
-        )));
-    }
-    for i in 0..num_dwords {
-        let off = (i as u64) * 4;
-        MiCopyMemMem {
-            destination_memory_address: dst_gpu_va + off,
-            source_memory_address: src_gpu_va + off,
-            ..Default::default()
-        }
-        .emit(out);
-    }
-    Ok(())
-}
-
 /// Encode a `PIPE_CONTROL` barrier that stalls the command streamer and invalidates
-/// state/const/texture caches so subsequent `COMPUTE_WALKER`s observe prior `MI_COPY_MEM_MEM`
-/// or BCS writes without flushing the 16 MiB L3 out to GDDR6.
+/// state/const/texture caches so subsequent `COMPUTE_WALKER`s observe prior BCS writes
+/// without flushing the 16 MiB L3 out to GDDR6.
 pub fn encode_post_patch_barrier(out: &mut Vec<u32>) {
     PipeControl {
         command_streamer_stall_enable: true,
@@ -370,31 +346,12 @@ impl XePrebakedBuilder {
         device: &XeDevice,
         rel_patches: &[RelativePatchField],
     ) -> L0Result<(XePrebakedBatch, Vec<XePatchSlot>)> {
-        self.materialize(device, rel_patches, false)
-    }
-
-    /// Materialize a 2nd-level WC-mapped VRAM pre-baked batch callable from [`XeSelfDriveBatch`]
-    /// via `MI_BATCH_BUFFER_START` (`SECOND_LEVEL_BATCH_BUFFER_SECOND_LEVEL_BATCH`).
-    pub fn finish_second_level(
-        self,
-        device: &XeDevice,
-        rel_patches: &[RelativePatchField],
-    ) -> L0Result<(XePrebakedBatch, Vec<XePatchSlot>)> {
-        self.materialize(device, rel_patches, true)
-    }
-
-    fn materialize(
-        self,
-        device: &XeDevice,
-        rel_patches: &[RelativePatchField],
-        second_level: bool,
-    ) -> L0Result<(XePrebakedBatch, Vec<XePatchSlot>)> {
         let fence_page = XeFencePage::new(device)?;
         let cmd_offset = align_up(self.ioh_bytes.len() as u64, BATCH_ALIGN as u64)
             .ok_or_else(|| L0Error::InvalidArgument("prebaked cmd offset overflow".into()))?
             as usize;
         // Estimate final byte length: IOH + cmd_dwords + end-of-batch LLC flush (6 DW) + fence/end (6 DW).
-        let tail_dwords = if second_level { 1 } else { 12 };
+        let tail_dwords = 12;
         let total_bytes = cmd_offset + (self.cmd_dwords_len + tail_dwords) * 4;
         let mut bo = XeBuffer::alloc_vram_mappable(device, total_bytes)?;
         let bo_va = bo.gpu_va();
@@ -421,16 +378,11 @@ impl XePrebakedBuilder {
             }
         }
 
-        let fence_imm_byte_offset = if second_level {
-            MiBatchBufferEnd::default().emit(&mut cmd_dwords);
-            None
-        } else {
-            encode_end_of_batch_llc_flush(&mut cmd_dwords);
-            let sdi_start_dw = cmd_dwords.len();
-            encode_fence_and_end(fence_page.batch_fence_gpu_va(), 0, &mut cmd_dwords);
-            // `MI_STORE_DATA_IMM` immediate_data qword starts at DW 3 of the 5-DW packet.
-            Some(cmd_offset + (sdi_start_dw + 3) * 4)
-        };
+        encode_end_of_batch_llc_flush(&mut cmd_dwords);
+        let sdi_start_dw = cmd_dwords.len();
+        encode_fence_and_end(fence_page.batch_fence_gpu_va(), 0, &mut cmd_dwords);
+        // `MI_STORE_DATA_IMM` immediate_data qword starts at DW 3 of the 5-DW packet.
+        let fence_imm_byte_offset = cmd_offset + (sdi_start_dw + 3) * 4;
 
         let cmd_bytes: Vec<u8> = cmd_dwords.iter().flat_map(|w| w.to_le_bytes()).collect();
         bo.write_bytes(0, &self.ioh_bytes)?;
@@ -473,7 +425,7 @@ pub struct XePrebakedBatch {
     bo: XeBuffer,
     fence_page: XeFencePage,
     cmd_offset: usize,
-    fence_imm_byte_offset: Option<usize>,
+    fence_imm_byte_offset: usize,
     launch_count: usize,
     mode_switches: (usize, usize, usize),
     timeout_ns: i64,
@@ -524,11 +476,9 @@ impl XePrebakedBatch {
 
     /// Submit this standalone pre-baked CCS batch asynchronously, returning its fence sequence number.
     pub fn submit_async(&mut self) -> L0Result<u64> {
-        let fence_off = self.fence_imm_byte_offset.ok_or_else(|| {
-            L0Error::InvalidArgument("cannot exec a 2nd-level batch directly".into())
-        })?;
         let seq = self.fence_page.next_seq();
-        self.bo.write_bytes(fence_off, &seq.to_le_bytes())?;
+        self.bo
+            .write_bytes(self.fence_imm_byte_offset, &seq.to_le_bytes())?;
         let q = self.device.ccs_queue_id();
         self.fence_page
             .submit_async(&self.device, q, self.cmd_gpu_va(), seq)?;
@@ -549,107 +499,6 @@ impl XePrebakedBatch {
     pub fn exec_and_wait(&mut self) -> L0Result<()> {
         let seq = self.submit_async()?;
         self.wait(seq)
-    }
-}
-
-/// Configuration for a single step inside [`XeSelfDriveBatch`].
-#[derive(Debug, Clone)]
-pub struct SelfDriveStepPlan {
-    /// GPU VA of this step's input buffer (`input_dwords * 4` bytes) copied into `dst_input_va`.
-    pub src_input_va: u64,
-    /// GPU VA of this step's output destination (`output_dwords * 4` bytes) copied from `src_output_va`.
-    pub dst_output_va: u64,
-    /// Pairs of `(src_const_va, dst_patch_slot)` copied on GPU via `MI_COPY_MEM_MEM` before the step.
-    pub dword_patches: Vec<(u64, XePatchSlot)>,
-}
-
-/// Outer 1st-level CCS batch that self-drives `N` dynamic decode steps completely on GPU
-/// via `MI_COPY_MEM_MEM` patching + 2nd-level `MI_BATCH_BUFFER_START` invocation.
-pub struct XeSelfDriveBatch {
-    device: XeDevice,
-    bo: XeBuffer,
-    fence_page: XeFencePage,
-    fence_imm_byte_offset: usize,
-    step_count: usize,
-    timeout_ns: i64,
-}
-
-impl XeSelfDriveBatch {
-    /// Encode a multi-step self-driving 1st-level CCS batch calling `sub_batch` for every step in `steps`.
-    pub fn build(
-        device: &XeDevice,
-        sub_batch: &XePrebakedBatch,
-        dst_input_va: u64,
-        input_dwords: usize,
-        src_output_va: u64,
-        output_dwords: usize,
-        steps: &[SelfDriveStepPlan],
-    ) -> L0Result<Self> {
-        if steps.is_empty() {
-            return Err(L0Error::InvalidArgument(
-                "XeSelfDriveBatch requires at least one step".into(),
-            ));
-        }
-        let fence_page = XeFencePage::new(device)?;
-        let mut dwords = Vec::with_capacity(steps.len() * (input_dwords + output_dwords + 128) * 5);
-
-        for step in steps {
-            encode_copy_mem_dwords(step.src_input_va, dst_input_va, input_dwords, &mut dwords)?;
-            for &(src_va, slot) in &step.dword_patches {
-                encode_copy_mem_dwords(src_va, slot.gpu_va, 1, &mut dwords)?;
-            }
-            encode_post_patch_barrier(&mut dwords);
-            MiBatchBufferStart {
-                address_space_indicator: MiBatchBufferStart::ASI_PPGTT,
-                second_level_batch_buffer:
-                    MiBatchBufferStart::SECOND_LEVEL_BATCH_BUFFER_SECOND_LEVEL_BATCH,
-                batch_buffer_start_address: sub_batch.cmd_gpu_va(),
-                ..Default::default()
-            }
-            .emit(&mut dwords);
-            encode_post_patch_barrier(&mut dwords);
-            encode_copy_mem_dwords(
-                src_output_va,
-                step.dst_output_va,
-                output_dwords,
-                &mut dwords,
-            )?;
-        }
-
-        encode_end_of_batch_llc_flush(&mut dwords);
-        let sdi_start_dw = dwords.len();
-        encode_fence_and_end(fence_page.batch_fence_gpu_va(), 0, &mut dwords);
-        let fence_imm_byte_offset = (sdi_start_dw + 3) * 4;
-
-        let bytes: Vec<u8> = dwords.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let mut bo = XeBuffer::alloc_vram_mappable(device, bytes.len())?;
-        bo.write_bytes(0, &bytes)?;
-
-        Ok(Self {
-            device: device.clone(),
-            bo,
-            fence_page,
-            fence_imm_byte_offset,
-            step_count: steps.len(),
-            timeout_ns: DEFAULT_WAIT_TIMEOUT_NS,
-        })
-    }
-
-    /// Number of dynamic steps self-driven per single `DRM_IOCTL_XE_EXEC`.
-    #[must_use]
-    pub const fn step_count(&self) -> usize {
-        self.step_count
-    }
-
-    /// Execute all steps in one single `DRM_IOCTL_XE_EXEC` and wait for completion.
-    pub fn exec_all_steps_and_wait(&mut self) -> L0Result<()> {
-        let seq = self.fence_page.next_seq();
-        self.bo
-            .write_bytes(self.fence_imm_byte_offset, &seq.to_le_bytes())?;
-        let q = self.device.ccs_queue_id();
-        self.fence_page
-            .submit_async(&self.device, q, self.bo.gpu_va(), seq)?;
-        self.fence_page.wait(&self.device, q, seq, self.timeout_ns)
     }
 }
 
@@ -711,15 +560,11 @@ kernels:
     }
 
     #[test]
-    fn encodes_zero_fill_and_copy_mem_dwords_cleanly() {
+    fn encodes_zero_fill_ccs_dwords_cleanly() {
         let mut dw = Vec::new();
         encode_zero_fill_ccs(0x10_0020_0000, 32, &mut dw).expect("zero fill");
         // 4 QWords * 5 DW (`MI_STORE_DATA_IMM`) + 6 DW (`PIPE_CONTROL`) = 26 DW.
         assert_eq!(dw.len(), 26);
-
-        let mut cp = Vec::new();
-        encode_copy_mem_dwords(0x10_0040_0000, 0x10_0060_0000, 3, &mut cp).expect("copy mem");
-        assert_eq!(cp.len(), 15);
-        assert!(encode_copy_mem_dwords(0x1002, 0x2000, 1, &mut cp).is_err());
+        assert!(encode_zero_fill_ccs(0x1004, 32, &mut dw).is_err());
     }
 }

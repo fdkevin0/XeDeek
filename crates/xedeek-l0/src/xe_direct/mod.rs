@@ -45,7 +45,4 @@ pub use mem::{
     PageAlignedBuffer, XeBuffer, XeBufferPlacement, XeMemoryPolicy, XeUserptrBinding,
     XeUserptrBuffer,
 };
-pub use prebaked::{
-    RelativePatchField, SelfDriveStepPlan, XePatchSlot, XePrebakedBatch, XePrebakedBuilder,
-    XeSelfDriveBatch,
-};
+pub use prebaked::{RelativePatchField, XePatchSlot, XePrebakedBatch, XePrebakedBuilder};

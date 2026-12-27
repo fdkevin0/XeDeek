@@ -16,7 +16,7 @@ use super::device::{
 };
 use super::uapi::{
     ioctl_retry, mmap_bo, munmap_bo, DrmGemClose, DrmXeGemCreate, DrmXeGemMmapOffset,
-    DrmXeVmBindOp, DG2_MOCS_WB, DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_XE_GEM_CREATE,
+    DrmXeVmBindOp, DG2_MOCS_UC_NON_COH, DG2_MOCS_WB, DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_XE_GEM_CREATE,
     DRM_IOCTL_XE_GEM_MMAP_OFFSET, DRM_XE_GEM_CPU_CACHING_WB, DRM_XE_GEM_CPU_CACHING_WC,
     DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM, DRM_XE_VM_BIND_FLAG_READONLY,
 };
@@ -50,17 +50,21 @@ impl XeMemoryPolicy {
     /// Translate a vendor-agnostic [`MemoryClass`] into concrete Intel DG2 (`xe.ko`)
     /// `PAT_INDEX`, MOCS, placement, and huge-page alignment attributes.
     ///
-    /// Note: Arc A770 (`0x56a0`) hardware measurements show `2 MiB` huge-page alignment
-    /// yields `+20.5%` (`1.205x`) on streaming W4A16 + hot GQA/residual loops, whereas
-    /// `PAT=1 WC` (`0.88x`) and `PAT=3 UC` (`0.94x`) regress vs `WB + 2MiB` due to
-    /// intra-workgroup spatial L3 reuse on W4A16 weights. `StreamingWeight` therefore
-    /// maps to `PAT=WB` + `2 MiB` huge pages on DG2.
+    /// Arc A770 (`0x56a0`) hardware measurements on 49.5 MiB W4A16 weights + 7 MiB hot
+    /// GQA/residual working set show `2 MiB` huge pages alone deliver `+11.9%` (`660.8 → 590.7 us`)
+    /// and adding `PAT=3 (UC)` L3-bypass on `StreamingWeight` delivers an additional `+17.1%`
+    /// (`590.7 → 504.3 us`, `265.1 GB/s`, `1.310x` combined) by protecting hot L3 state.
     #[must_use]
     pub const fn for_dg2(class: MemoryClass, pat: XePatTable) -> Self {
         match class {
-            MemoryClass::StreamingWeight
-            | MemoryClass::L3ResidentState
-            | MemoryClass::L3ResidentScratch => Self {
+            MemoryClass::StreamingWeight => Self {
+                placement: XeBufferPlacement::Vram,
+                pat_index: pat.uc,
+                mocs_index: DG2_MOCS_UC_NON_COH,
+                va_align: VRAM_ALIGN_2MIB,
+                prefer_huge_pages: true,
+            },
+            MemoryClass::L3ResidentState | MemoryClass::L3ResidentScratch => Self {
                 placement: XeBufferPlacement::Vram,
                 pat_index: pat.wb,
                 mocs_index: DG2_MOCS_WB,
@@ -481,6 +485,11 @@ fn close_gem_handle(fd: std::os::fd::RawFd, handle: u32) {
 ///
 /// The lifetime `'a` statically guarantees that the host backing slice outlives the GPU
 /// page-table mapping; dropping the handle synchronously unbinds the VA range.
+///
+/// **Persistent-slab invariant**: Arc A770 measurements show per-transfer `VM_BIND` + unbind
+/// costs `~17.55 ms` for 16 MiB (`0.25x` vs 2-copy staging), whereas a pre-bound persistent
+/// `USERPTR` slab achieves `3.48 ms` (`1.26x`–`1.85x` over 2-copy staging, zero host `memcpy`).
+/// Callers must allocate and bind `USERPTR` slabs persistently across transfers.
 pub struct XeUserptrBinding<'a> {
     device: Arc<XeDeviceInner>,
     gpu_va: u64,
@@ -632,8 +641,12 @@ impl Drop for PageAlignedBuffer {
     }
 }
 
-/// Self-owning `4 KiB`-aligned host buffer bound into the GPU VM via
+/// Self-owning `4 KiB`-aligned persistent host slab bound into the GPU VM via
 /// `DRM_XE_VM_BIND_OP_MAP_USERPTR` (`PAT=WB`, 1-way coherent).
+///
+/// Designed as a long-lived pre-bound DMA ring/slab (Arc A770 hardware benchmarks show
+/// one-shot bind+drop costs `~17.55 ms` per 16 MiB transfer vs `3.48 ms` steady-state
+/// when reused across `io_uring O_DIRECT → BCS DMA` transfers).
 ///
 /// Enforces strict drop ordering: the GPU VA is synchronously unbound via `VM_BIND(UNMAP)`
 /// *before* the backing [`PageAlignedBuffer`] is deallocated, preventing dangling GPU PTEs.
@@ -755,9 +768,9 @@ mod tests {
 
         let weight = XeMemoryPolicy::for_dg2(MemoryClass::StreamingWeight, pat);
         assert_eq!(weight.placement, XeBufferPlacement::Vram);
-        assert_eq!(weight.pat_index, pat.wb);
-        assert_eq!(weight.mocs_index, DG2_MOCS_WB);
-        assert_eq!(weight.mocs_field(), DG2_MOCS_WB << 1);
+        assert_eq!(weight.pat_index, pat.uc);
+        assert_eq!(weight.mocs_index, DG2_MOCS_UC_NON_COH);
+        assert_eq!(weight.mocs_field(), DG2_MOCS_UC_NON_COH << 1);
         assert_eq!(weight.va_align, VRAM_ALIGN_2MIB);
         assert!(weight.prefer_huge_pages);
 
