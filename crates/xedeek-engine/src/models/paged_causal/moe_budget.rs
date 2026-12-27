@@ -55,11 +55,11 @@ pub(crate) fn resolve_vram_budget(
     );
     let per_layer_non_exp = total_e * hidden * 2 + (2 * hidden + 2 * (cfg.head_dim as usize)) * 4;
     let max_slots = opts.max_batch_size.clamp(1, MAX_PAGED_CAUSAL_BATCH_SIZE);
-    let (per_slot_pages, pd, ps) =
+    let (per_slot_pages, [k_pd, k_ps, v_pd, v_ps]) =
         PagedKvConfig::from_qwen3_config(cfg, max_ctx, opts.kv_quant)?.validate()?;
     let (min_shared_pages, max_shared_pages) =
         (per_slot_pages, per_slot_pages.saturating_mul(max_slots));
-    let page_bytes = n_layers * 2 * (pd + ps);
+    let page_bytes = n_layers * (k_pd + k_ps + v_pd + v_ps);
     let non_kv_fixed = projection_bytes
         .saturating_add(n_layers * per_layer_non_exp)
         .saturating_add(max_slots * per_slot_pages * 4)

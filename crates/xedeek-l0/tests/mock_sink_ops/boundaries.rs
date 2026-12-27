@@ -7,9 +7,9 @@ use xedeek_l0::{
     DhcUpGatedMixArgs, DhcWeightFormat, F16Epilogue, F16LinearArgs, FusedQknormRopeKvwriteParams,
     GdnChunkedPrefillParams, GdnConv1dArgs, GdnKernels, GdnRecurrentBatchedParams,
     GdnRestoreReplay36lParams, Gqa256Params, GqaSparseDecode256Params, GqaUsmSparseDecode256Params,
-    HotKernel, InklingSconvResBatchedArgs, Kernel, KernelCatalog, KernelUnit, L0Error, L0Result,
-    LaunchArgs, LoopKernels, MiscKernels, MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams,
-    MlaRouterNoAuxTcParams, MoeDownReduceArgs, MoeDownReduceHcInjectParams,
+    HotKernel, InklingSconvResBatchedArgs, Kernel, KernelCatalog, KernelUnit, KvQuantMode, L0Error,
+    L0Result, LaunchArgs, LoopKernels, MiscKernels, MlaFlashPrefillParams, MlaKernels,
+    MlaRopeKvWriteParams, MlaRouterNoAuxTcParams, MoeDownReduceArgs, MoeDownReduceHcInjectParams,
     MoeGroupedDownStage1Params, MoeKernels, MoeM1DownAccumParams, MoeRouter512PrefillParams,
     MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams,
     MoeW4a16DownMbHcInjectParams, Mxfp4Kernels, NemoChonkKernels, Nvfp4Kernels,
@@ -302,14 +302,14 @@ fn embedded_pod_device_pointers_reject_corrupt_addresses() {
     let fused = pod!(FusedQknormRopeKvwriteParams; qkv => a, q_norm => a, k_norm => a, rope_cos => a, rope_sin => a, q_out => b, page_table => kv.page_table, k_pages => BAD, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, pos_start_imm => 4, n_heads => 8, n_kv_heads => 2, eps => 1e-6);
     assert_rejects_with_substr(
         "fused k_pages",
-        attn.fused_qknorm_rope_kvwrite(&mut fx.sink, &fused, 1, false),
+        attn.fused_qknorm_rope_kvwrite(&mut fx.sink, &fused, 1, KvQuantMode::Q8_0),
         "k_pages",
     );
 
     let prope = pod!(QknormPropeKvwriteParams; qkv => a, rope_cos => a, rope_sin => a, q_out => BAD, k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, n_heads => 8, n_kv_heads => 2);
     assert_rejects_with_substr(
         "prope q_out",
-        attn.qknorm_prope_kvwrite(&mut fx.sink, &prope, 1, None, &[]),
+        attn.qknorm_prope_kvwrite(&mut fx.sink, &prope, 1, KvQuantMode::Q4_0, None, &[]),
         "q_out",
     );
     assert!(fx.sink.is_empty());
@@ -351,11 +351,11 @@ fn check_null_and_unpaired_pointers(cat: &KernelCatalog, fx: &mut Fixture) {
     let hc_red = pod!(MoeDownReduceHcInjectParams; pair_out_half => a, tok_hot_cnt => a, tok_hot_pair_ids => a, x_hc => b, mlp_post => a, shared_out => b, sh_post => 0, m => 2, top_k => 8, hidden => 2048, mlp_post_stride => 4, sh_post_stride => 4);
 
     reject_all!(fx.sink, 0;
-        "fused null k" => attn.fused_qknorm_rope_kvwrite(&mut fx.sink, &pod!(with fused; k_pages => 0), 1, false),
-        "fused norms" => attn.fused_qknorm_rope_kvwrite(&mut fx.sink, &pod!(with fused; q_norm => a, k_norm => 0), 1, false),
-        "fused pos<0" => attn.fused_qknorm_rope_kvwrite(&mut fx.sink, &pod!(with fused; pos_start_imm => -1), 1, false),
-        "prope norms" => attn.qknorm_prope_kvwrite(&mut fx.sink, &prope, 1, None, &[]),
-        "prope_idx null" => attn.qknorm_prope_kvwrite_with_idx(&mut fx.sink, &prope_idx, None, &[]),
+        "fused null k" => attn.fused_qknorm_rope_kvwrite(&mut fx.sink, &pod!(with fused; k_pages => 0), 1, KvQuantMode::Q8_0),
+        "fused norms" => attn.fused_qknorm_rope_kvwrite(&mut fx.sink, &pod!(with fused; q_norm => a, k_norm => 0), 1, KvQuantMode::K8V4),
+        "fused pos<0" => attn.fused_qknorm_rope_kvwrite(&mut fx.sink, &pod!(with fused; pos_start_imm => -1), 1, KvQuantMode::Q4_0),
+        "prope norms" => attn.qknorm_prope_kvwrite(&mut fx.sink, &prope, 1, KvQuantMode::K8V4, None, &[]),
+        "prope_idx null" => attn.qknorm_prope_kvwrite_with_idx(&mut fx.sink, &prope_idx, KvQuantMode::Q4_0, None, &[]),
         "router null w" => moe.moe_router_512_topk_with_hot_pack(&mut fx.sink, 0, None, &r_s2, 1, None),
         "router hot" => moe.moe_router_512_topk_with_hot_pack(&mut fx.sink, a, None, &pod!(with r_s2; slot_table_layer => a, out_hot_slots => 0, out_hot_wts => b), 1, None),
         "router sh_gu" => moe.moe_router_512_topk_with_hot_pack(&mut fx.sink, a, None, &r_s2, 1, Some(&bad_sh)),
@@ -437,9 +437,9 @@ fn check_attn_seq_invalid_dims(cat: &KernelCatalog, fx: &mut Fixture) {
         pod!(Dflash2RmsnormF32ToF16Params; x_f32 => a, weight => a, out_f16 => b, hidden => 32);
 
     reject_all!(fx.sink, 0;
-        "gqa ratio" => attn.gqa_decode_256(&mut fx.sink, &gqa, AttnGateType::None, None, &[]),
-        "sparse str" => attn.gqa_sparse_decode_256(&mut fx.sink, &sp, AttnGateType::None, None, &[]),
-        "usm cap" => attn.gqa_usm_sparse_decode_256(&mut fx.sink, &usm, AttnGateType::None, None, &[]),
+        "gqa ratio" => attn.gqa_decode_256(&mut fx.sink, &gqa, AttnGateType::None, KvQuantMode::Q4_0, None, &[]),
+        "sparse str" => attn.gqa_sparse_decode_256(&mut fx.sink, &sp, AttnGateType::None, KvQuantMode::K8V4, None, &[]),
+        "usm cap" => attn.gqa_usm_sparse_decode_256(&mut fx.sink, &usm, AttnGateType::None, KvQuantMode::Q8_0, None, &[]),
         "gdn conv" => gdn.gdn_conv1d_silu(&mut fx.sink, &args!(GdnConv1dArgs; qkv_in => a, conv_w => a, conv_bias => None, conv_state => a, qkv_out => b, m => 1, channels => 96, ring_pos_imm => 0, ring_pos_dev => None), None, &[]),
         "gdn rec" => gdn.gdn_recurrent_step(&mut fx.sink, &gdn_rec, 16, AttnGateType::None, None, &[]),
         "gdn rep" => gdn.gdn_restore_and_replay_36l(&mut fx.sink, &gdn_rep, 36, 16, None, &[]),

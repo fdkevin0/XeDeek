@@ -831,13 +831,15 @@ fn live_a770_load_from_pack_and_execute_esimd_zero_error() {
         assert_eq!(loaded, names.len());
         let simd = |key| catalog.hot_kernel(key).unwrap().execution_env().simd_size;
         let sparse_simd = [0, 1, 2].map(|gate_idx| {
-            [
-                HotKernel::Gqa256SparseDecode { gate_idx },
-                HotKernel::Gqa256UsmSparseDecode { gate_idx },
-            ]
-            .map(simd)
+            [0, 1, 2].map(|kv_idx| {
+                [
+                    HotKernel::Gqa256SparseDecode { gate_idx, kv_idx },
+                    HotKernel::Gqa256UsmSparseDecode { gate_idx, kv_idx },
+                ]
+                .map(simd)
+            })
         });
-        assert_eq!(sparse_simd, [[1; 2]; 3]);
+        assert_eq!(sparse_simd, [[[1; 2]; 3]; 3]);
         let w4 = [
             HotKernel::MoeW4a16GateUpSwigluGrouped {
                 sk_idx: HotKernel::moe_gu_sk_idx(1).unwrap(),

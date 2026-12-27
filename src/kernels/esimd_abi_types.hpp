@@ -12,6 +12,7 @@ namespace xedeek {
 enum class KvQuantMode : uint32_t {
   kQ8_0 = 0,
   kQ4_0 = 1,
+  kK8V4 = 2,
 };
 
 enum class AttnGateType : uint32_t {

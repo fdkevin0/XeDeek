@@ -1,8 +1,9 @@
 use half::f16;
 use xedeek_l0::{
-    ComputeSink, DeviceArena, F16Epilogue, F16LinearArgs, FusedQknormRopeKvwriteParams, GroupCount,
-    GroupSize, HotKernel, KernelCatalog, KernelUnit, L0Context, L0Runtime, LaunchArgs, MiscKernels,
-    Module, PinnedHostPool, Q8GateUpSiluParams, SyntheticDeviceRegion, W4a16Kernels,
+    AttnKernels, ComputeSink, DeviceArena, F16Epilogue, F16LinearArgs,
+    FusedQknormRopeKvwriteParams, GqaFlashDecodeParams, GqaXmxPrefill128Params, GroupCount,
+    GroupSize, HotKernel, KernelCatalog, KernelUnit, KvQuantMode, L0Context, L0Runtime, LaunchArgs,
+    MiscKernels, Module, PinnedHostPool, Q8GateUpSiluParams, SyntheticDeviceRegion, W4a16Kernels,
     W4a16LinearSplitArgs, ZebinBundle,
 };
 
@@ -11,7 +12,7 @@ use crate::harness::{
     pod, quantize_pack_q8_g128, quantize_pack_w4a16_g128, ref_q8_g128_linear, ref_w4a16_linear,
     silu, slice_to_bytes, GpuTestCtx,
 };
-use crate::refs::rmsnorm_f16_to_f32;
+use crate::refs::{rmsnorm_f16_to_f32, softmax_attn_f16};
 
 fn load_norms_rope_bundle() -> ZebinBundle {
     crate::common::read_pack(&kernels_dir())
@@ -509,7 +510,7 @@ fn dequant_kv_slot128(
 fn check_fused_qknorm_rope_kvwrite_case(
     g: &mut GpuTestCtx,
     has_qk_norm: bool,
-    is_q4: bool,
+    kv_quant: KvQuantMode,
     use_dev_pos: bool,
 ) {
     const M: usize = 2;
@@ -522,6 +523,7 @@ fn check_fused_qknorm_rope_kvwrite_case(
     const POS_START: usize = 66; // logical page 1 (`66 / 64 == 1`), slots 2 and 3
     const EPS: f32 = 1e-6;
 
+    let (k_is_q4, v_is_q4) = (kv_quant.k_is_q4(), kv_quant.v_is_q4());
     let qkv = f16_vec(M * QKV_DIM, 23 + usize::from(has_qk_norm) * 7, 1.3);
     let (q_norm, k_norm) = (f32_vec(HD, 101, 0.35, 0.85), f32_vec(HD, 211, 0.35, 0.90));
     let max_pos = POS_START + M + 2;
@@ -532,19 +534,23 @@ fn check_fused_qknorm_rope_kvwrite_case(
         .map(|i| ((i as f32) * 0.017).sin())
         .collect();
     let page_table = [2i32, 1];
-    let (pb, sb) = (
-        3 * NKV * 64 * if is_q4 { 64 } else { 128 },
-        3 * NKV * 64 * if is_q4 { 16 } else { 2 },
+    let (k_pb, k_sb) = (
+        3 * NKV * 64 * if k_is_q4 { 64 } else { 128 },
+        3 * NKV * 64 * if k_is_q4 { 16 } else { 2 },
+    );
+    let (v_pb, v_sb) = (
+        3 * NKV * 64 * if v_is_q4 { 64 } else { 128 },
+        3 * NKV * 64 * if v_is_q4 { 16 } else { 2 },
     );
 
     let (d_qkv, d_qn, d_kn) = (g.up(&qkv), g.up(&q_norm), g.up(&k_norm));
     let (d_cos, d_sin, d_pos) = (g.up(&rope_cos), g.up(&rope_sin), g.up(&[POS_START as i32]));
     let (d_q_out, d_pt) = (g.alloc_zeroed(M * Q_DIM * 2), g.upload(&page_table));
     let (d_kp, d_vp, d_ks, d_vs) = (
-        g.alloc_zeroed(pb),
-        g.alloc_zeroed(pb),
-        g.alloc_zeroed(sb),
-        g.alloc_zeroed(sb),
+        g.alloc_zeroed(k_pb),
+        g.alloc_zeroed(v_pb),
+        g.alloc_zeroed(k_sb),
+        g.alloc_zeroed(v_sb),
     );
     let total_heads = (NH + 2 * NKV) as i32;
     let params = pod!(exact FusedQknormRopeKvwriteParams;
@@ -557,7 +563,10 @@ fn check_fused_qknorm_rope_kvwrite_case(
         eps = if has_qk_norm { EPS } else { 0.0 });
     let kernel = g
         .catalog
-        .hot_kernel(HotKernel::FusedQknormRopeKvwrite { has_qk_norm, is_q4 })
+        .hot_kernel(HotKernel::FusedQknormRopeKvwrite {
+            has_qk_norm,
+            kv_idx: kv_quant.index(),
+        })
         .unwrap();
     let args = LaunchArgs::new().pod_bytes(&params.to_le_bytes());
     g.rt.compute()
@@ -593,7 +602,7 @@ fn check_fused_qknorm_rope_kvwrite_case(
         })
         .collect();
     g.sync_assert_f16(
-        &format!("fused_q_out qn={has_qk_norm} q4={is_q4}"),
+        &format!("fused_q_out qn={has_qk_norm} kv={kv_quant}"),
         d_q_out,
         &q_exp,
         3e-3,
@@ -601,14 +610,24 @@ fn check_fused_qknorm_rope_kvwrite_case(
     );
 
     let (k_sc, v_sc) = (
-        g.download::<f16>(d_ks, sb / 2),
-        g.download::<f16>(d_vs, sb / 2),
+        g.download::<f16>(d_ks, k_sb / 2),
+        g.download::<f16>(d_vs, v_sb / 2),
     );
-    let (k_pg, v_pg) = (g.download_bytes(d_kp, pb), g.download_bytes(d_vp, pb));
-    let p0 = (NKV * 64) * if is_q4 { 64 } else { 128 };
-    assert!(k_pg[..p0].iter().all(|&b| b == 0) && v_pg[..p0].iter().all(|&b| b == 0));
+    let (k_pg, v_pg) = (g.download_bytes(d_kp, k_pb), g.download_bytes(d_vp, v_pb));
+    let k_p0 = (NKV * 64) * if k_is_q4 { 64 } else { 128 };
+    let v_p0 = (NKV * 64) * if v_is_q4 { 64 } else { 128 };
+    assert!(k_pg[..k_p0].iter().all(|&b| b == 0) && v_pg[..v_p0].iter().all(|&b| b == 0));
 
-    let (tol, min_cos) = if is_q4 { (0.22, 0.996) } else { (0.03, 0.9999) };
+    let (k_tol, k_cos) = if k_is_q4 {
+        (0.22, 0.996)
+    } else {
+        (0.03, 0.9999)
+    };
+    let (v_tol, v_cos) = if v_is_q4 {
+        (0.22, 0.996)
+    } else {
+        (0.03, 0.9999)
+    };
     for tok in 0..M {
         let (pos, row) = (POS_START + tok, &qkv[tok * QKV_DIM..(tok + 1) * QKV_DIM]);
         let (c, s) = (
@@ -629,18 +648,18 @@ fn check_fused_qknorm_rope_kvwrite_case(
                 .map(|h| h.to_f32())
                 .collect();
             assert_parity(
-                &format!("fused_k qn={has_qk_norm} q4={is_q4} t={tok} kv={kvh}"),
-                &dequant_kv_slot128(&k_pg, &k_sc, so, is_q4),
+                &format!("fused_k qn={has_qk_norm} kv={kv_quant} t={tok} kv={kvh}"),
+                &dequant_kv_slot128(&k_pg, &k_sc, so, k_is_q4),
                 &k_ref,
-                tol,
-                min_cos,
+                k_tol,
+                k_cos,
             );
             assert_parity(
-                &format!("fused_v qn={has_qk_norm} q4={is_q4} t={tok} kv={kvh}"),
-                &dequant_kv_slot128(&v_pg, &v_sc, so, is_q4),
+                &format!("fused_v qn={has_qk_norm} kv={kv_quant} t={tok} kv={kvh}"),
+                &dequant_kv_slot128(&v_pg, &v_sc, so, v_is_q4),
                 &v_ref,
-                tol,
-                min_cos,
+                v_tol,
+                v_cos,
             );
         }
     }
@@ -650,14 +669,160 @@ fn check_fused_qknorm_rope_kvwrite_case(
 #[ignore = "requires live Intel Arc A770 GPU"]
 fn live_a770_fused_qknorm_rope_kvwrite_all_4_variants_preserve_page_table() {
     let mut g = GpuTestCtx::new();
-    for (qn, q4, dev_pos) in [
-        (false, false, false),
-        (true, false, true),
-        (false, true, true),
-        (true, true, false),
+    for (qn, kv_quant, dev_pos) in [
+        (false, KvQuantMode::Q8_0, false),
+        (true, KvQuantMode::Q8_0, true),
+        (false, KvQuantMode::Q4_0, true),
+        (true, KvQuantMode::Q4_0, false),
+        (false, KvQuantMode::K8V4, true),
+        (true, KvQuantMode::K8V4, false),
     ] {
-        check_fused_qknorm_rope_kvwrite_case(&mut g, qn, q4, dev_pos);
+        check_fused_qknorm_rope_kvwrite_case(&mut g, qn, kv_quant, dev_pos);
     }
+    g.finish();
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn live_a770_gqa128_k8v4_decode_and_prefill_parity() {
+    let mut g = GpuTestCtx::new();
+    const NH: usize = 8;
+    const NKV: usize = 2;
+    const HD: usize = 128;
+    const Q_DIM: usize = NH * HD;
+    const KV_DIM: usize = NKV * HD;
+    const QKV_DIM: usize = Q_DIM + 2 * KV_DIM;
+    const PREFILL_M: usize = 16;
+    const DECODE_M: usize = 2;
+    const TOTAL: usize = PREFILL_M + DECODE_M;
+    const EPS: f32 = 1e-6;
+
+    let qkv = f16_vec(TOTAL * QKV_DIM, 41, 0.9);
+    let (q_norm, k_norm) = (f32_vec(HD, 13, 0.3, 0.9), f32_vec(HD, 71, 0.3, 0.9));
+    let cos: Vec<f32> = (0..TOTAL * 64).map(|i| (i as f32 * 0.03).cos()).collect();
+    let sin: Vec<f32> = (0..TOTAL * 64).map(|i| (i as f32 * 0.03).sin()).collect();
+    let page_table = [1i32, 0];
+    let (d_qkv, d_qn, d_kn) = (g.up(&qkv), g.up(&q_norm), g.up(&k_norm));
+    let (d_cos, d_sin, d_pt) = (g.up(&cos), g.up(&sin), g.upload(&page_table));
+    let (d_q_rot, d_pf_out, d_dec_out) = (
+        g.alloc_zeroed(TOTAL * Q_DIM * 2),
+        g.alloc_zeroed(PREFILL_M * Q_DIM * 2),
+        g.alloc_zeroed(DECODE_M * Q_DIM * 2),
+    );
+    // K-Q8 (128B data + 2B scale), V-Q4 (64B data + 16B scale) across 2 physical pages.
+    let (d_kp, d_ks) = (
+        g.alloc_zeroed(2 * NKV * 64 * 128),
+        g.alloc_zeroed(2 * NKV * 64 * 2),
+    );
+    let (d_vp, d_vs) = (
+        g.alloc_zeroed(2 * NKV * 64 * 64),
+        g.alloc_zeroed(2 * NKV * 64 * 16),
+    );
+    {
+        let (attn, c) = (AttnKernels::new(&g.catalog), g.rt.compute().unwrap());
+        let wr_pf = pod!(FusedQknormRopeKvwriteParams;
+            qkv = d_qkv, q_norm = d_qn, k_norm = d_kn, rope_cos = d_cos, rope_sin = d_sin,
+            q_out = d_q_rot.addr, page_table = d_pt.addr, k_pages = d_kp.addr, k_scales = d_ks.addr,
+            v_pages = d_vp.addr, v_scales = d_vs.addr, pos_start_imm = 0,
+            n_heads = NH as i32, n_kv_heads = NKV as i32, eps = EPS);
+        attn.fused_qknorm_rope_kvwrite(c, &wr_pf, PREFILL_M as i32, KvQuantMode::K8V4)
+            .unwrap();
+        let pf = pod!(GqaXmxPrefill128Params;
+            q_rot = d_q_rot.addr, k_pages = d_kp.addr, k_scales = d_ks.addr,
+            v_pages = d_vp.addr, v_scales = d_vs.addr, page_table = d_pt.addr,
+            attn_out = d_pf_out.addr, m = PREFILL_M as i32, pos_start = 0,
+            n_heads = NH as i32, n_kv_heads = NKV as i32);
+        attn.gqa_xmx_prefill_128(c, &pf, KvQuantMode::K8V4, None, &[])
+            .unwrap();
+        let wr_dec = pod!(FusedQknormRopeKvwriteParams; ..wr_pf;
+            qkv = d_qkv + (PREFILL_M * QKV_DIM * 2) as u64,
+            q_out = d_q_rot.addr + (PREFILL_M * Q_DIM * 2) as u64,
+            pos_start_imm = PREFILL_M as i32);
+        attn.fused_qknorm_rope_kvwrite(c, &wr_dec, DECODE_M as i32, KvQuantMode::K8V4)
+            .unwrap();
+        let dec = pod!(GqaFlashDecodeParams;
+            q_rot = d_q_rot.addr + (PREFILL_M * Q_DIM * 2) as u64,
+            k_pages = d_kp.addr, k_scales = d_ks.addr, v_pages = d_vp.addr, v_scales = d_vs.addr,
+            page_table = d_pt.addr, attn_out = d_dec_out.addr, m = DECODE_M as i32,
+            pos_start_imm = PREFILL_M as i32, n_heads = NH as i32, n_kv_heads = NKV as i32);
+        attn.gqa_flash_decoding(c, &dec, KvQuantMode::K8V4, None, &[])
+            .unwrap();
+    }
+    g.sync();
+    assert_eq!(g.download::<i32>(d_pt, 2), page_table);
+
+    let (mut q_ref, mut k_ref, mut v_ref) = (Vec::new(), Vec::new(), Vec::new());
+    for pos in 0..TOTAL {
+        let row = &qkv[pos * QKV_DIM..(pos + 1) * QKV_DIM];
+        let (c, s) = (
+            &cos[pos * 64..(pos + 1) * 64],
+            &sin[pos * 64..(pos + 1) * 64],
+        );
+        for h in 0..NH {
+            q_ref.push(ref_neox_rope_head128(
+                &row[h * HD..(h + 1) * HD],
+                Some(&q_norm),
+                c,
+                s,
+                EPS,
+            ));
+        }
+        for kvh in 0..NKV {
+            k_ref.push(ref_neox_rope_head128(
+                &row[Q_DIM + kvh * HD..Q_DIM + (kvh + 1) * HD],
+                Some(&k_norm),
+                c,
+                s,
+                EPS,
+            ));
+            v_ref.push(
+                row[Q_DIM + KV_DIM + kvh * HD..Q_DIM + KV_DIM + (kvh + 1) * HD]
+                    .iter()
+                    .map(|x| x.to_f32())
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+    let scale = (HD as f32).sqrt().recip();
+    let ratio = NH / NKV;
+    let (q_sl, k_sl, v_sl) = (q_ref.as_slice(), k_ref.as_slice(), v_ref.as_slice());
+    let ref_range = |rows: std::ops::Range<usize>| -> Vec<f32> {
+        rows.flat_map(|t| {
+            (0..NH).flat_map(move |h| {
+                let kvh = h / ratio;
+                let scores: Vec<f32> = (0..=t)
+                    .map(|s| {
+                        q_sl[t * NH + h]
+                            .iter()
+                            .zip(&k_sl[s * NKV + kvh])
+                            .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                            .sum::<f64>() as f32
+                            * scale
+                    })
+                    .collect();
+                softmax_attn_f16(&scores, None, HD, |s, p, acc| {
+                    for d in 0..HD {
+                        acc[d] += p * v_sl[s * NKV + kvh][d];
+                    }
+                })
+            })
+        })
+        .collect()
+    };
+    g.sync_assert_f16(
+        "gqa128_k8v4_prefill",
+        d_pf_out,
+        &ref_range(0..PREFILL_M),
+        0.08,
+        0.996,
+    );
+    g.sync_assert_f16(
+        "gqa128_k8v4_decode",
+        d_dec_out,
+        &ref_range(PREFILL_M..TOTAL),
+        0.08,
+        0.996,
+    );
     g.finish();
 }
 

@@ -61,7 +61,7 @@ fields = [
 
 [[structs]]
 name = "FusedQknormRopeKvwriteParams"
-doc = "128-byte by-value parameter block for `launch_fused_qknorm_rope_kvwrite_impl` (all 4 QK-norm/Q4 variants)."
+doc = "128-byte by-value parameter block for `launch_fused_qknorm_rope_kvwrite_impl` (QK-norm × `Q8_0`/`Q4_0`/`K8V4`)."
 by_value = true
 fields = [
   { name = "qkv", ty = "const_ptr", doc = "Input FP16 packed QKV buffer `[m, qkv_dim]`." },
@@ -209,7 +209,7 @@ fields = [
 
 [[structs]]
 name = "QknormPropeKvwriteParams"
-doc = "128-byte by-value parameter block for head_dim=256 `launch_qwen38_qknorm_prope_kvwrite_impl`."
+doc = "128-byte by-value parameter block for head_dim=256 `launch_qwen38_qknorm_prope_kvwrite_impl` (`Q8_0`/`Q4_0`/`K8V4`)."
 by_value = true
 fields = [
   { name = "qkv", ty = "const_ptr", doc = "Input FP16 packed QKV buffer `[m, qkv_dim]`." },
@@ -236,7 +236,7 @@ fields = [
 
 [[structs]]
 name = "QknormPropeKvwriteWithIdxParams"
-doc = "192-byte by-value parameter block for fused `launch_qwen38_qknorm_prope_kvwrite_with_idx_impl`."
+doc = "192-byte by-value parameter block for fused `launch_qwen38_qknorm_prope_kvwrite_with_idx_impl` (`Q8_0`/`Q4_0`/`K8V4`)."
 by_value = true
 fields = [
   { name = "qkv", ty = "const_ptr", doc = "Input FP16 packed QKV buffer `[m, qkv_dim]`." },
@@ -274,7 +274,7 @@ fields = [
 
 [[structs]]
 name = "GqaUsmSparseDecode256Params"
-doc = "152-byte by-value parameter block for dual-source USM sparse head_dim=256 GQA decode and split-KV Stage 1."
+doc = "152-byte by-value parameter block for dual-source USM sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`)."
 by_value = true
 fields = [
   { name = "q_rot", ty = "const_ptr", doc = "Rotated FP16 queries `[m, q_dim]`." },
@@ -1008,7 +1008,7 @@ fields = [
 
 [[structs]]
 name = "GqaFlashDecodeParams"
-doc = "104-byte by-value parameter block shared by `launch_gqa_flash_decoding_slm` and `launch_gqa_group_flash_decoding` (`Q8_0` & `Q4_0`)."
+doc = "104-byte by-value parameter block shared by `launch_gqa_flash_decoding_slm` and `launch_gqa_group_flash_decoding` (`Q8_0`, `Q4_0`, & `K8V4`)."
 by_value = true
 fields = [
   { name = "q_rot", ty = "const_ptr", doc = "Rotated FP16 queries `[m, q_dim]`." },
@@ -1032,7 +1032,7 @@ fields = [
 
 [[structs]]
 name = "GqaSparseDecode256Params"
-doc = "104-byte by-value parameter block for single-tier sparse head_dim=256 GQA decode and split-KV Stage 1."
+doc = "104-byte by-value parameter block for single-tier sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`)."
 by_value = true
 fields = [
   { name = "q_rot", ty = "const_ptr", doc = "Rotated FP16 queries `[m, q_dim]`." },
@@ -1170,7 +1170,7 @@ fields = [
 
 [[structs]]
 name = "Gqa256Params"
-doc = "104-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill."
+doc = "104-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill (`Q8_0`/`Q4_0`/`K8V4`)."
 by_value = true
 fields = [
   { name = "q_rot", ty = "const_ptr", doc = "Rotated FP16 queries `[m, n_heads * 256]`." },
@@ -1194,7 +1194,7 @@ fields = [
 
 [[structs]]
 name = "GqaXmxPrefill128Params"
-doc = "88-byte by-value parameter block for head_dim=128 XMX causal GQA prefill (`Q8_0` or `Q4_0`)."
+doc = "88-byte by-value parameter block for head_dim=128 XMX causal GQA prefill (`Q8_0`, `Q4_0`, or `K8V4`)."
 by_value = true
 fields = [
   { name = "q_rot", ty = "const_ptr", doc = "Rotated FP16 queries `[m, n_heads * 128]`." },

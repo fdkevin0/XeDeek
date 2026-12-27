@@ -1,5 +1,6 @@
 //! Native `> qsa_vram_cap_tokens` zero-sync USM sparse QSA execution and straddle migration helpers.
 
+use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
     AttnKernels, DeviceBuffer, Gqa256Params, GqaSparseDecode256Params, ImmediateList,
@@ -130,7 +131,7 @@ pub(crate) fn restore_vram_kv_prefix_from_host(
 
 /// Runs in-VRAM sparse QSA attention using a caller-supplied monomorphic KV-write + indexer closure.
 pub(crate) fn run_in_vram_sparse_qsa(
-    (catalog, cfg): (&KernelCatalog, &ModelConfig),
+    (catalog, cfg, kv_quant): (&KernelCatalog, &ModelConfig, KvQuantMode),
     list: &mut ImmediateList,
     vram: PagedKvBufs,
     (qsa_indices, qsa_count, gqa_split_scratch): (u64, u64, u64),
@@ -164,6 +165,7 @@ pub(crate) fn run_in_vram_sparse_qsa(
             ..Default::default()
         },
         cfg.mixer.attn_gate_type,
+        kv_quant,
         gqa_split_scratch,
         None,
         &[],
@@ -250,6 +252,7 @@ pub(crate) fn run_host_sparse_qsa(
                 ..Default::default()
             },
             env.cfg.mixer.attn_gate_type,
+            env.kv_quant,
             None,
             &[],
         )?);

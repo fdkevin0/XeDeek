@@ -16,13 +16,13 @@ use xedeek_l0::{
     GqaXmxPrefill128Params, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
     InklingDepthNormParams, InklingF16SoftcapArgmaxArgs, InklingMoeRouterTopkParams,
     InklingOProjSconvResParams, InklingQrgsKvW4a16Params, InklingSconvResBatchedArgs,
-    KernelCatalog, LayerNormF16Args, LoopKernels, MiscKernels, MlaAbsorbedDecodeParams,
-    MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
-    MoeDownSconvResParams, MoeM1GateUpParams, NemoChonkGdpStepParams, NemoChonkKernels,
-    NemoChonkRouterParams, QknormPropeKvwriteParams, QknormPropeKvwriteWithIdxParams,
-    QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams,
-    RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams, WideResReadRmsNormArgs,
-    WideResWriteArgs, INKLING_HIDDEN,
+    KernelCatalog, KvQuantMode, LayerNormF16Args, LoopKernels, MiscKernels,
+    MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams,
+    MlaRouterNoAuxTcParams, MoeDownSconvResParams, MoeM1GateUpParams, NemoChonkGdpStepParams,
+    NemoChonkKernels, NemoChonkRouterParams, QknormPropeKvwriteParams,
+    QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams,
+    QsaIndexerScoreTopkParams, RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
+    WideResReadRmsNormArgs, WideResWriteArgs, INKLING_HIDDEN,
 };
 
 fn run_attn_and_gqa64(cat: &KernelCatalog, fx: &mut Fixture) {
@@ -36,104 +36,147 @@ fn run_attn_and_gqa64(cat: &KernelCatalog, fx: &mut Fixture) {
         )
         .unwrap();
 
-    for with_norm in [false, true] {
-        let (qn, kn) = if with_norm { (b[1], b[2]) } else { (0, 0) };
-        let prope = pod!(QknormPropeKvwriteParams; qkv => b[0], q_norm => qn, k_norm => kn, rope_cos => b[3], rope_sin => b[4], q_out => b[5], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, pos_start_imm => 32, n_heads => 16, n_kv_heads => 2, eps => 1e-6);
-        dispatched!(
-            fx,
-            attn.qknorm_prope_kvwrite(&mut fx.sink, &prope, 2, None, &[])
-        );
-        let idx = pod!(QknormPropeKvwriteWithIdxParams; qkv => b[0], q_norm => qn, k_norm => kn, rope_cos => b[3], rope_sin => b[4], q_out => b[5], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, idx_qk_f16 => b[6], idx_q_norm => b[7], idx_k_norm => b[8], q_idx_out => b[9], k_idx_cache => b[10], pos_start_imm => 32, n_heads => 16, n_kv_heads => 2, m => 2, idx_compress => 4, eps => 1e-6);
-        dispatched!(
-            fx,
-            attn.qknorm_prope_kvwrite_with_idx(&mut fx.sink, &idx, None, &[])
-        );
-        let fused = pod!(FusedQknormRopeKvwriteParams; qkv => b[0], q_norm => qn, k_norm => kn, rope_cos => b[3], rope_sin => b[4], q_out => b[5], page_table => kv.page_table, k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, pos_start_imm => 4, n_heads => 8, n_kv_heads => 2, eps => 1e-6);
-        dispatched!(
-            fx,
-            attn.fused_qknorm_rope_kvwrite(&mut fx.sink, &fused, 1, false)
-        );
+    const ALL_KV_MODES: [KvQuantMode; 3] =
+        [KvQuantMode::Q8_0, KvQuantMode::Q4_0, KvQuantMode::K8V4];
+
+    for kv_quant in ALL_KV_MODES {
+        for with_norm in [false, true] {
+            let (qn, kn) = if with_norm { (b[1], b[2]) } else { (0, 0) };
+            let prope = pod!(QknormPropeKvwriteParams; qkv => b[0], q_norm => qn, k_norm => kn, rope_cos => b[3], rope_sin => b[4], q_out => b[5], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, pos_start_imm => 32, n_heads => 16, n_kv_heads => 2, eps => 1e-6);
+            dispatched!(
+                fx,
+                attn.qknorm_prope_kvwrite(&mut fx.sink, &prope, 2, kv_quant, None, &[])
+            );
+            let idx = pod!(QknormPropeKvwriteWithIdxParams; qkv => b[0], q_norm => qn, k_norm => kn, rope_cos => b[3], rope_sin => b[4], q_out => b[5], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, idx_qk_f16 => b[6], idx_q_norm => b[7], idx_k_norm => b[8], q_idx_out => b[9], k_idx_cache => b[10], pos_start_imm => 32, n_heads => 16, n_kv_heads => 2, m => 2, idx_compress => 4, eps => 1e-6);
+            dispatched!(
+                fx,
+                attn.qknorm_prope_kvwrite_with_idx(&mut fx.sink, &idx, kv_quant, None, &[])
+            );
+            let fused = pod!(FusedQknormRopeKvwriteParams; qkv => b[0], q_norm => qn, k_norm => kn, rope_cos => b[3], rope_sin => b[4], q_out => b[5], page_table => kv.page_table, k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, pos_start_imm => 4, n_heads => 8, n_kv_heads => 2, eps => 1e-6);
+            dispatched!(
+                fx,
+                attn.fused_qknorm_rope_kvwrite(&mut fx.sink, &fused, 1, kv_quant)
+            );
+        }
     }
 
     let gqa_base = pod!(Gqa256Params; q_rot => b[5], attn_gate => b[6], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, out => b[7], m => 2, pos_start_imm => 512, n_heads => 16, n_kv_heads => 2);
-    dispatched!(
-        fx,
-        attn.gqa_decode_256(&mut fx.sink, &gqa_base, AttnGateType::Sigmoid, None, &[])
-    );
-    for (nh, nkv, gp, gate) in [
-        (16, 2, b[6], AttnGateType::Sigmoid),
-        (24, 2, 0, AttnGateType::None),
-    ] {
+    for kv_quant in ALL_KV_MODES {
         dispatched!(
             fx,
-            attn.gqa_decode_256_split(
+            attn.gqa_decode_256(
                 &mut fx.sink,
-                &pod!(with gqa_base; attn_gate => gp, n_heads => nh, n_kv_heads => nkv),
-                gate,
-                scratch,
-                None,
+                &gqa_base,
+                AttnGateType::Sigmoid,
+                kv_quant,
                 None,
                 &[]
             )
         );
-    }
-    for (gp, gate) in [
-        (0, AttnGateType::None),
-        (b[6], AttnGateType::Sigmoid),
-        (b[6], AttnGateType::Swish),
-    ] {
-        dispatched!(fx, attn.gqa_prefill_256(&mut fx.sink, &pod!(with gqa_base; attn_gate => gp, m => 32, pos_start_imm => 0, n_heads => 16, n_kv_heads => 4), gate));
+        for (nh, nkv, gp, gate) in [
+            (16, 2, b[6], AttnGateType::Sigmoid),
+            (24, 2, 0, AttnGateType::None),
+        ] {
+            dispatched!(
+                fx,
+                attn.gqa_decode_256_split(
+                    &mut fx.sink,
+                    &pod!(with gqa_base; attn_gate => gp, n_heads => nh, n_kv_heads => nkv),
+                    gate,
+                    kv_quant,
+                    scratch,
+                    None,
+                    None,
+                    &[]
+                )
+            );
+        }
+        for (gp, gate) in [
+            (0, AttnGateType::None),
+            (b[6], AttnGateType::Sigmoid),
+            (b[6], AttnGateType::Swish),
+        ] {
+            dispatched!(fx, attn.gqa_prefill_256(&mut fx.sink, &pod!(with gqa_base; attn_gate => gp, m => 32, pos_start_imm => 0, n_heads => 16, n_kv_heads => 4), gate, kv_quant));
+        }
     }
 
     let sp = pod!(GqaSparseDecode256Params; q_rot => b[5], attn_gate => b[6], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, row_slots => b[8], row_counts => b[9], out => b[7], m => 2, n_heads => 16, n_kv_heads => 2, row_slot_stride => 64);
     let usm = pod!(GqaUsmSparseDecode256Params; q_rot => b[5], attn_gate => b[6], k_pages_v => kv.k_pages, k_scales_v => kv.k_scales, v_pages_v => kv.v_pages, v_scales_v => kv.v_scales, page_table_v => kv.page_table, k_pages_h => kvh.k_pages, k_scales_h => kvh.k_scales, v_pages_h => kvh.v_pages, v_scales_h => kvh.v_scales, page_table_h => kvh.page_table, row_slots => b[8], row_counts => b[9], out => b[7], m => 2, n_heads => 16, n_kv_heads => 2, row_slot_stride => 64, vram_cap_tokens => 1024);
-    dispatched!(
-        fx,
-        attn.gqa_sparse_decode_256(&mut fx.sink, &sp, AttnGateType::Sigmoid, None, &[])
-    );
-    dispatched!(
-        fx,
-        attn.gqa_usm_sparse_decode_256(&mut fx.sink, &usm, AttnGateType::Swish, None, &[])
-    );
-    for (nh, nkv, gp, gate) in [
-        (16, 2, b[6], AttnGateType::Sigmoid),
-        (24, 2, 0, AttnGateType::None),
-        (20, 1, 0, AttnGateType::None),
-    ] {
+    for kv_quant in ALL_KV_MODES {
         dispatched!(
             fx,
-            attn.gqa_sparse_decode_256_split(
+            attn.gqa_sparse_decode_256(
                 &mut fx.sink,
-                &pod!(with sp; attn_gate => gp, n_heads => nh, n_kv_heads => nkv),
-                gate,
-                scratch,
+                &sp,
+                AttnGateType::Sigmoid,
+                kv_quant,
                 None,
                 &[]
             )
         );
         dispatched!(
             fx,
-            attn.gqa_usm_sparse_decode_256_split(
+            attn.gqa_usm_sparse_decode_256(
                 &mut fx.sink,
-                &pod!(with usm; attn_gate => gp, n_heads => nh, n_kv_heads => nkv),
-                gate,
-                scratch,
+                &usm,
+                AttnGateType::Swish,
+                kv_quant,
                 None,
                 &[]
             )
         );
+        for (nh, nkv, gp, gate) in [
+            (16, 2, b[6], AttnGateType::Sigmoid),
+            (24, 2, 0, AttnGateType::None),
+            (20, 1, 0, AttnGateType::None),
+        ] {
+            dispatched!(
+                fx,
+                attn.gqa_sparse_decode_256_split(
+                    &mut fx.sink,
+                    &pod!(with sp; attn_gate => gp, n_heads => nh, n_kv_heads => nkv),
+                    gate,
+                    kv_quant,
+                    scratch,
+                    None,
+                    &[]
+                )
+            );
+            dispatched!(
+                fx,
+                attn.gqa_usm_sparse_decode_256_split(
+                    &mut fx.sink,
+                    &pod!(with usm; attn_gate => gp, n_heads => nh, n_kv_heads => nkv),
+                    gate,
+                    kv_quant,
+                    scratch,
+                    None,
+                    &[]
+                )
+            );
+        }
     }
 
     let flash = pod!(GqaFlashDecodeParams; q_rot => b[5], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, attn_out => b[7], m => 1, pos_start_imm => 128, n_heads => 16, n_kv_heads => 4);
-    dispatched!(
-        fx,
-        attn.gqa_flash_decoding(&mut fx.sink, &flash, true, None, &[])
-    );
     let xmx = pod!(GqaXmxPrefill128Params; q_rot => b[5], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, attn_out => b[7], m => 64, pos_start => 0, n_heads => 16, n_kv_heads => 4);
-    dispatched!(
-        fx,
-        attn.gqa_xmx_prefill_128(&mut fx.sink, &xmx, false, None, &[])
-    );
+    for kv_quant in ALL_KV_MODES {
+        for (m, pos) in [(1, 128), (1, 1024), (4, 128)] {
+            dispatched!(
+                fx,
+                attn.gqa_flash_decoding(
+                    &mut fx.sink,
+                    &pod!(with flash; m => m, pos_start_imm => pos),
+                    kv_quant,
+                    None,
+                    &[]
+                )
+            );
+        }
+        dispatched!(
+            fx,
+            attn.gqa_xmx_prefill_128(&mut fx.sink, &xmx, kv_quant, None, &[])
+        );
+    }
 
     let qsa_prep = pod!(QsaIndexerPrepQkParams; qk_f16 => b[0], q_norm => b[1], k_norm => b[2], q_idx_out => b[3], k_idx_cache => b[4], k_idx_causal_out => b[5], m => 2, pos_start_imm => 16, compress => 4, eps => 1e-6);
     dispatched!(fx, attn.qsa_indexer_prep_qk(&mut fx.sink, &qsa_prep));

@@ -10,9 +10,9 @@ namespace xedeek::kernels::detail {
 
 namespace esimd = sycl::ext::intel::esimd;
 
-ESIMD_INLINE void quantize_store_kv_q4_head128(esimd::simd<float, 64> r0, esimd::simd<float, 64> r1,
-                                               int8_t* pages, sycl::half* scales,
-                                               size_t tok_slot_off) {
+ESIMD_INLINE void quantize_store_kv_q4_block128(esimd::simd<float, 64> r0,
+                                                esimd::simd<float, 64> r1, int8_t* data_dst,
+                                                sycl::half* scale_dst) {
   esimd::simd<sycl::half, 8> sz_h;
   esimd::simd<uint8_t, 32> u[4];
 
@@ -41,9 +41,47 @@ ESIMD_INLINE void quantize_store_kv_q4_head128(esimd::simd<float, 64> r0, esimd:
   packed.select<32, 1>(0) = u[0] | (u[2] << uint8_t(4));
   packed.select<32, 1>(32) = u[1] | (u[3] << uint8_t(4));
 
-  esimd::block_store<sycl::half, 8>(scales + tok_slot_off * 8u, sz_h, esimd_lsc::kStoreStream16);
-  esimd::block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(pages + tok_slot_off * 64u),
+  esimd::block_store<sycl::half, 8>(scale_dst, sz_h, esimd_lsc::kStoreStream16);
+  esimd::block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(data_dst),
                                    packed.bit_cast_view<uint32_t>(), esimd_lsc::kStoreStream64);
+}
+
+ESIMD_INLINE void quantize_store_kv_q4_head128(esimd::simd<float, 64> r0, esimd::simd<float, 64> r1,
+                                               int8_t* pages, sycl::half* scales,
+                                               size_t tok_slot_off) {
+  quantize_store_kv_q4_block128(r0, r1, pages + tok_slot_off * 64u, scales + tok_slot_off * 8u);
+}
+
+// head_dim=256 Q4_G32: two contiguous 128-dim Q4_G32 blocks (128B data + 16 FP16 scale/zeros).
+ESIMD_INLINE void quantize_store_kv_q4_head256(const esimd::simd<float, 64>& r0,
+                                               const esimd::simd<float, 64>& r1,
+                                               const esimd::simd<float, 64>& r2,
+                                               const esimd::simd<float, 64>& r3, int8_t* pages,
+                                               sycl::half* scales, size_t tok_slot_off) {
+  int8_t* data_base = pages + tok_slot_off * 128u;
+  sycl::half* scale_base = scales + tok_slot_off * 16u;
+  quantize_store_kv_q4_block128(r0, r1, data_base + 0u, scale_base + 0u);
+  quantize_store_kv_q4_block128(r2, r3, data_base + 64u, scale_base + 8u);
+}
+
+template <bool kApplyScale>
+ESIMD_INLINE esimd::simd<sycl::half, 128> dequant_kv_q4_block128(esimd::simd<uint8_t, 64> bytes,
+                                                                 esimd::simd<float, 8> sz,
+                                                                 float scale) {
+  esimd::simd<uint8_t, 64> lo = bytes & uint8_t(0x0F);
+  esimd::simd<uint8_t, 64> hi = bytes >> uint8_t(4);
+  esimd::simd<sycl::half, 128> out;
+  auto deq32 = [&](const esimd::simd<uint8_t, 32>& qv, int g) SYCL_ESIMD_FUNCTION {
+    esimd::simd<float, 32> f =
+        esimd::simd<float, 32>(qv) * static_cast<float>(sz[g]) + static_cast<float>(sz[g + 4]);
+    if constexpr (kApplyScale) f *= scale;
+    return esimd::simd<sycl::half, 32>(f);
+  };
+  out.select<32, 1>(0) = deq32(lo.select<32, 1>(0), 0);
+  out.select<32, 1>(32) = deq32(lo.select<32, 1>(32), 1);
+  out.select<32, 1>(64) = deq32(hi.select<32, 1>(0), 2);
+  out.select<32, 1>(96) = deq32(hi.select<32, 1>(32), 3);
+  return out;
 }
 
 }  // namespace xedeek::kernels::detail

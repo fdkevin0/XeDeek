@@ -1,4 +1,4 @@
-//! Shared device paged KV cache (`head_dim=128` `Q8_0`/`Q4_0` and `head_dim=256` `Q8_0`)
+//! Shared device paged KV cache (`head_dim=128/256` `Q8_0`/`Q4_0`/`K8V4`)
 //! with multi-slot physical page pooling and batched pinned-host D2H/H2D snapshot transfer.
 
 use crate::causal_target::DevSlice;
@@ -16,7 +16,8 @@ macro_rules! ensure_plan {
     };
 }
 
-/// Byte sizes `(data_bytes, scale_bytes)` of one 64-token KV page for one layer.
+/// Byte sizes `(data_bytes, scale_bytes)` of one 64-token KV page for one layer (exact for
+/// symmetric `Q8_0`/`Q4_0`; per-plane upper bound for asymmetric `K8V4`).
 #[inline]
 #[must_use]
 pub(crate) fn kv_page_byte_strides(
@@ -31,10 +32,27 @@ pub(crate) fn kv_page_byte_strides(
     )
 }
 
+/// Exact per-plane byte sizes `[k_data, k_scale, v_data, v_scale]` of one 64-token KV page.
+#[inline]
+#[must_use]
+pub(crate) fn kv_page_plane_byte_strides(
+    kv_quant: KvQuantMode,
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> [usize; 4] {
+    let nh_tok = num_kv_heads * KV_PAGE_TOKENS;
+    [
+        nh_tok * KvQ4G32Spec::k_data_bytes_per_head_token(kv_quant, head_dim),
+        nh_tok * KvQ4G32Spec::k_scale_halves_per_head_token(kv_quant, head_dim) * 2,
+        nh_tok * KvQ4G32Spec::v_data_bytes_per_head_token(kv_quant, head_dim),
+        nh_tok * KvQ4G32Spec::v_scale_halves_per_head_token(kv_quant, head_dim) * 2,
+    ]
+}
+
 /// Paged L1/host KV cache geometry and exact byte/element offset helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvPageLayout {
-    /// KV quantization mode (`Q8_0` or `Q4_0`).
+    /// KV quantization mode (`Q8_0`, `Q4_0`, or `K8V4`).
     pub kv_quant: KvQuantMode,
     /// Number of full/QSA attention layers carrying KV state.
     pub num_kv_layers: usize,
@@ -46,14 +64,22 @@ pub struct KvPageLayout {
     pub max_tokens: usize,
     /// Total allocated 64-token pages.
     pub max_pages: usize,
-    /// Quantized data bytes per `(head, token)`.
+    /// Quantized K-plane data bytes per `(head, token)`.
     pub data_bytes_per_ht: usize,
-    /// FP16 scale/zero half-words per `(head, token)`.
+    /// FP16 K-plane scale/zero half-words per `(head, token)`.
     pub scale_halves_per_ht: usize,
-    /// `k_pages` (or `v_pages`) byte count per layer.
+    /// Quantized V-plane data bytes per `(head, token)`.
+    pub v_data_bytes_per_ht: usize,
+    /// FP16 V-plane scale/zero half-words per `(head, token)`.
+    pub v_scale_halves_per_ht: usize,
+    /// `k_pages` byte count per layer.
     pub data_bytes_per_layer: usize,
-    /// `k_scales` (or `v_scales`) `u16` element count per layer.
+    /// `k_scales` `u16` element count per layer.
     pub scale_elems_per_layer: usize,
+    /// `v_pages` byte count per layer.
+    pub v_data_bytes_per_layer: usize,
+    /// `v_scales` `u16` element count per layer.
+    pub v_scale_elems_per_layer: usize,
     /// Device page-table byte count (`max_pages * 4`).
     pub page_table_bytes: usize,
     /// Total VRAM bytes across all layers (`K+V` data, scales, and page table).
@@ -105,19 +131,27 @@ impl KvPageLayout {
     ) -> Result<Self, KvError> {
         ensure_plan!(max_tokens > 0, "max_tokens must be > 0");
         ensure_plan!(
-            kv_quant != KvQuantMode::Q4_0 || head_dim == KvQ4G32Spec::HEAD_DIM,
-            "KV Q4_0 requires head_dim == 128"
+            kv_quant == KvQuantMode::Q8_0
+                || head_dim == KvQ4G32Spec::HEAD_DIM
+                || head_dim == KvQ4G32Spec::HEAD_DIM_256,
+            "KV Q4_0 and K8V4 require head_dim == 128 or 256"
         );
         let max_pages = max_tokens.div_ceil(KV_PAGE_TOKENS);
-        let data_bytes_per_ht = KvQ4G32Spec::data_bytes_per_head_token(kv_quant, head_dim);
-        let scale_halves_per_ht = KvQ4G32Spec::scale_halves_per_head_token(kv_quant, head_dim);
+        let data_bytes_per_ht = KvQ4G32Spec::k_data_bytes_per_head_token(kv_quant, head_dim);
+        let scale_halves_per_ht = KvQ4G32Spec::k_scale_halves_per_head_token(kv_quant, head_dim);
+        let v_data_bytes_per_ht = KvQ4G32Spec::v_data_bytes_per_head_token(kv_quant, head_dim);
+        let v_scale_halves_per_ht = KvQ4G32Spec::v_scale_halves_per_head_token(kv_quant, head_dim);
         let head_tok_slots = max_pages * num_kv_heads * KV_PAGE_TOKENS;
         let data_bytes_per_layer = head_tok_slots * data_bytes_per_ht;
         let scale_elems_per_layer = head_tok_slots * scale_halves_per_ht;
+        let v_data_bytes_per_layer = head_tok_slots * v_data_bytes_per_ht;
+        let v_scale_elems_per_layer = head_tok_slots * v_scale_halves_per_ht;
         let page_table_bytes = max_pages * 4;
-        let total_vram_bytes =
-            num_kv_layers * 2 * (data_bytes_per_layer + scale_elems_per_layer * 2)
-                + page_table_bytes;
+        let per_layer_bytes = data_bytes_per_layer
+            + scale_elems_per_layer * 2
+            + v_data_bytes_per_layer
+            + v_scale_elems_per_layer * 2;
+        let total_vram_bytes = num_kv_layers * per_layer_bytes + page_table_bytes;
         Ok(Self {
             kv_quant,
             num_kv_layers,
@@ -127,8 +161,12 @@ impl KvPageLayout {
             max_pages,
             data_bytes_per_ht,
             scale_halves_per_ht,
+            v_data_bytes_per_ht,
+            v_scale_halves_per_ht,
             data_bytes_per_layer,
             scale_elems_per_layer,
+            v_data_bytes_per_layer,
+            v_scale_elems_per_layer,
             page_table_bytes,
             total_vram_bytes,
         })
@@ -146,10 +184,16 @@ impl KvPageLayout {
         (page * self.num_kv_heads + kv_head) * KV_PAGE_TOKENS + slot
     }
 
-    /// Byte offset inside a layer's `k_pages` / `v_pages` buffer.
+    /// Byte offset inside a layer's `k_pages` buffer (also `v_pages` for symmetric modes).
     #[must_use]
     pub const fn data_byte_offset(&self, page: usize, kv_head: usize, slot: usize) -> usize {
         self.head_token_index(page, kv_head, slot) * self.data_bytes_per_ht
+    }
+
+    /// Byte offset inside a layer's `v_pages` buffer.
+    #[must_use]
+    pub const fn v_data_byte_offset(&self, page: usize, kv_head: usize, slot: usize) -> usize {
+        self.head_token_index(page, kv_head, slot) * self.v_data_bytes_per_ht
     }
 }
 
@@ -163,7 +207,7 @@ pub struct PagedKvConfig {
 }
 
 impl PagedKvConfig {
-    pub fn validate(&self) -> Result<(usize, usize, usize), KvError> {
+    pub fn validate(&self) -> Result<(usize, [usize; 4]), KvError> {
         let pos = self.num_kv_layers > 0 && self.num_kv_heads > 0 && self.max_ctx > 0;
         ensure_plan!(pos, "num_kv_layers, num_kv_heads, and max_ctx must be > 0");
         ensure_plan!(
@@ -177,11 +221,9 @@ impl PagedKvConfig {
             self.max_ctx,
             self.kv_quant,
         )?;
-        let nh_tok = self.num_kv_heads * KV_PAGE_TOKENS;
         Ok((
             lay.max_pages,
-            nh_tok * lay.data_bytes_per_ht,
-            nh_tok * lay.scale_halves_per_ht * 2,
+            kv_page_plane_byte_strides(self.kv_quant, self.num_kv_heads, self.head_dim),
         ))
     }
 
@@ -430,7 +472,7 @@ impl PagedKvLayer {
 pub struct PagedKvView<'a> {
     layers: &'a [PagedKvLayer],
     page_table_addrs: &'a [u64],
-    is_q4: bool,
+    kv_quant: KvQuantMode,
 }
 
 impl<'a> PagedKvView<'a> {
@@ -438,18 +480,18 @@ impl<'a> PagedKvView<'a> {
     pub const fn from_parts(
         layers: &'a [PagedKvLayer],
         page_table_addrs: &'a [u64],
-        is_q4: bool,
+        kv_quant: KvQuantMode,
     ) -> Self {
         Self {
             layers,
             page_table_addrs,
-            is_q4,
+            kv_quant,
         }
     }
 
     #[must_use]
-    pub const fn is_q4(&self) -> bool {
-        self.is_q4
+    pub const fn kv_quant(&self) -> KvQuantMode {
+        self.kv_quant
     }
 
     pub fn layer(&self, idx: usize) -> Result<&'a PagedKvLayer, KvError> {
@@ -469,13 +511,11 @@ impl<'a> PagedKvView<'a> {
 fn iter_page_slices(
     layers: &[PagedKvLayer],
     phys: usize,
-    pd: usize,
-    ps: usize,
+    plane_bytes: [usize; 4],
 ) -> impl Iterator<Item = (DevSlice, usize)> + '_ {
-    let lens = [pd, ps, pd, ps];
     layers.iter().flat_map(move |l| {
         l.0.into_iter()
-            .zip(lens)
+            .zip(plane_bytes)
             .map(move |(s, n)| (s.offset_bytes(phys * n), n))
     })
 }
@@ -490,8 +530,8 @@ fn batch_pages_for_stage(stage: &PinnedHostBuffer, page_bytes: usize) -> Result<
 
 pub struct PagedKvDevice {
     cfg: PagedKvConfig,
-    pd: usize,
-    ps: usize,
+    /// Per-page byte sizes `[k_data, k_scale, v_data, v_scale]`.
+    plane_bytes: [usize; 4],
     kv_arena: DeviceArena,
     layers: Vec<PagedKvLayer>,
     page_tables: Vec<(DeviceBuffer, PinnedHostBuffer)>,
@@ -512,7 +552,7 @@ impl PagedKvDevice {
         total_pages: usize,
     ) -> Result<Self, KvError> {
         let slots = max_slots.max(1);
-        let (per_slot, pd, ps) = cfg.validate()?;
+        let (per_slot, plane_bytes) = cfg.validate()?;
         let max_pool = per_slot
             .checked_mul(slots)
             .ok_or(KvError::InvalidPlan("total KV pages overflow"))?;
@@ -521,15 +561,15 @@ impl PagedKvDevice {
             ok,
             "shared KV total_pages must be in 1..=per_slot_pages*max_slots"
         );
-        let (dl, sl) = (total_pages * pd, total_pages * ps);
+        let layer_bytes = plane_bytes.map(|b| total_pages * b);
         let mut kv_arena = DeviceArena::for_device(ctx);
         let mut allocs = Vec::with_capacity(cfg.num_kv_layers);
         for _ in 0..cfg.num_kv_layers {
             allocs.push([
-                kv_arena.reserve(dl)?,
-                kv_arena.reserve(sl)?,
-                kv_arena.reserve(dl)?,
-                kv_arena.reserve(sl)?,
+                kv_arena.reserve(layer_bytes[0])?,
+                kv_arena.reserve(layer_bytes[1])?,
+                kv_arena.reserve(layer_bytes[2])?,
+                kv_arena.reserve(layer_bytes[3])?,
             ]);
         }
         kv_arena.materialize(ctx)?;
@@ -554,8 +594,7 @@ impl PagedKvDevice {
         let pool = MultiSlotPagePool::new(total_pages, per_slot, slots)?;
         Ok(Self {
             cfg,
-            pd,
-            ps,
+            plane_bytes,
             kv_arena,
             layers,
             page_tables,
@@ -567,11 +606,11 @@ impl PagedKvDevice {
 
     #[must_use]
     pub fn view(&self) -> PagedKvView<'_> {
-        PagedKvView::from_parts(&self.layers, &self.page_table_addrs, self.is_q4())
+        PagedKvView::from_parts(&self.layers, &self.page_table_addrs, self.kv_quant())
     }
 
-    pub const fn is_q4(&self) -> bool {
-        matches!(self.cfg.kv_quant, KvQuantMode::Q4_0)
+    pub const fn kv_quant(&self) -> KvQuantMode {
+        self.cfg.kv_quant
     }
     pub fn max_slots(&self) -> usize {
         self.pool.max_slots()
@@ -594,7 +633,8 @@ impl PagedKvDevice {
             .ok_or(KvError::InvalidPlan("kv_layer_idx out of bounds"))
     }
     pub const fn bytes_per_page(&self) -> usize {
-        self.layers.len() * 2 * (self.pd + self.ps)
+        let [kd, ks, vd, vs] = self.plane_bytes;
+        self.layers.len() * (kd + ks + vd + vs)
     }
     pub fn truncate_to_tokens(&mut self, n: usize) {
         self.pool.truncate_to_tokens(0, n);
@@ -648,7 +688,7 @@ impl PagedKvDevice {
         for (bi, chunk) in pt[..num_pages].chunks(batch_pages).enumerate() {
             let mut cur = 0;
             for &phys in chunk {
-                for (src, len) in iter_page_slices(&self.layers, phys as usize, self.pd, self.ps) {
+                for (src, len) in iter_page_slices(&self.layers, phys as usize, self.plane_bytes) {
                     src.copy_d2h(&self.kv_arena, list, stage, cur, len, None, &[])?;
                     cur += len;
                 }
@@ -688,7 +728,7 @@ impl PagedKvDevice {
             let p_off = bi * batch_pages;
             let mut cur = 0;
             for &phys in &self.pool.page_table(slot)[p_off..p_off + src_chunk.len() / page_bytes] {
-                for (dst, len) in iter_page_slices(&self.layers, phys as usize, self.pd, self.ps) {
+                for (dst, len) in iter_page_slices(&self.layers, phys as usize, self.plane_bytes) {
                     dst.copy_h2d(&mut self.kv_arena, list, stage, cur, len, None, &[])?;
                     cur += len;
                 }
@@ -712,7 +752,7 @@ pub(crate) fn dispatch_qknorm_prope_kvwrite<S: xedeek_l0::ComputeSink + ?Sized>(
     (q_norm, k_norm): (DevSlice, DevSlice),
     (rope_cos, rope_sin): (u64, u64),
     (qkv, q_out): (u64, u64),
-    kv: xedeek_l0::PagedKvBufs,
+    (kv, kv_quant): (xedeek_l0::PagedKvBufs, KvQuantMode),
     idx: Option<(u64, DevSlice, DevSlice, DevSlice)>,
     (m, pos_start): (i32, i32),
 ) -> xedeek_l0::L0Result<()> {
@@ -763,12 +803,12 @@ pub(crate) fn dispatch_qknorm_prope_kvwrite<S: xedeek_l0::ComputeSink + ?Sized>(
             idx_compress: cfg.mixer.qsa_compress as i32,
             ..Default::default()
         });
-        attn.qknorm_prope_kvwrite_with_idx(sink, &p, None, &[])
+        attn.qknorm_prope_kvwrite_with_idx(sink, &p, kv_quant, None, &[])
     } else {
         let p = kv_p!(QknormPropeKvwriteParams {
             ..Default::default()
         });
-        attn.qknorm_prope_kvwrite(sink, &p, m, None, &[])
+        attn.qknorm_prope_kvwrite(sink, &p, m, kv_quant, None, &[])
     }
 }
 
@@ -781,7 +821,7 @@ pub(crate) fn dispatch_gqa_256<S: xedeek_l0::ComputeSink + ?Sized>(
     cat: &xedeek_l0::KernelCatalog,
     sink: &mut S,
     cfg: &xedeek_core::ModelConfig,
-    kv: xedeek_l0::PagedKvBufs,
+    (kv, kv_quant): (xedeek_l0::PagedKvBufs, KvQuantMode),
     (q_rot, attn_gate, attn_out, split_scratch): (u64, Option<u64>, u64, u64),
     (m, pos_start): (i32, i32),
     gate_type: xedeek_core::AttnGateType,
@@ -804,11 +844,20 @@ pub(crate) fn dispatch_gqa_256<S: xedeek_l0::ComputeSink + ?Sized>(
         ..Default::default()
     };
     if m > 8 {
-        attn.gqa_prefill_256(sink, &params, gate_type)
+        attn.gqa_prefill_256(sink, &params, gate_type, kv_quant)
     } else if use_split {
-        attn.gqa_decode_256_split(sink, &params, gate_type, split_scratch, None, None, &[])
+        attn.gqa_decode_256_split(
+            sink,
+            &params,
+            gate_type,
+            kv_quant,
+            split_scratch,
+            None,
+            None,
+            &[],
+        )
     } else {
-        attn.gqa_decode_256(sink, &params, gate_type, None, &[])
+        attn.gqa_decode_256(sink, &params, gate_type, kv_quant, None, &[])
     }
 }
 
@@ -866,11 +915,14 @@ mod tests {
                 ..Default::default()
             },
             1,
-            false,
+            KvQuantMode::Q8_0,
         )?;
         let mut stage = PinnedHostBuffer::alloc_aligned(&ctx, kv.bytes_per_page())?;
         let page = kv.capture_slot_pages_d2h(0, list, &mut stage, 1)?;
-        assert_eq!(&page[kv.pd..kv.pd + 2], &f16::ONE.to_le_bytes());
+        assert_eq!(
+            &page[kv.plane_bytes[0]..kv.plane_bytes[0] + 2],
+            &f16::ONE.to_le_bytes()
+        );
         assert_eq!(&page[..128], &[127; 128]);
         list.copy_d2h(&mut stage, &kv.page_tables[0].0, 4, None, &[])?;
         list.synchronize()?;
@@ -879,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn paged_kv_config_validates_hd128_q8_q4_and_hd256_q8() {
+    fn paged_kv_config_validates_hd128_and_hd256_for_q8_q4_k8v4() {
         let mk = |head_dim, kv_quant| PagedKvConfig {
             num_kv_layers: 36,
             num_kv_heads: 8,
@@ -889,17 +941,38 @@ mod tests {
         };
         assert_eq!(
             mk(128, KvQuantMode::Q8_0).validate().unwrap(),
-            (32, 8 * 64 * 128, 8 * 64 * 2)
+            (32, [8 * 64 * 128, 8 * 64 * 2, 8 * 64 * 128, 8 * 64 * 2])
         );
         assert_eq!(
             mk(128, KvQuantMode::Q4_0).validate().unwrap(),
-            (32, 8 * 64 * 64, 8 * 64 * 16)
+            (32, [8 * 64 * 64, 8 * 64 * 16, 8 * 64 * 64, 8 * 64 * 16])
+        );
+        assert_eq!(
+            mk(128, KvQuantMode::K8V4).validate().unwrap(),
+            (32, [8 * 64 * 128, 8 * 64 * 2, 8 * 64 * 64, 8 * 64 * 16])
         );
         assert_eq!(
             mk(256, KvQuantMode::Q8_0).validate().unwrap(),
-            (32, 8 * 64 * 256, 8 * 64 * 2)
+            (32, [8 * 64 * 256, 8 * 64 * 2, 8 * 64 * 256, 8 * 64 * 2])
         );
-        assert!(mk(256, KvQuantMode::Q4_0).validate().is_err());
+        assert_eq!(
+            mk(256, KvQuantMode::Q4_0).validate().unwrap(),
+            (32, [8 * 64 * 128, 8 * 64 * 32, 8 * 64 * 128, 8 * 64 * 32])
+        );
+        assert_eq!(
+            mk(256, KvQuantMode::K8V4).validate().unwrap(),
+            (32, [8 * 64 * 256, 8 * 64 * 2, 8 * 64 * 128, 8 * 64 * 32])
+        );
+        assert!(mk(64, KvQuantMode::Q4_0).validate().is_err());
+        assert!(mk(64, KvQuantMode::K8V4).validate().is_err());
+
+        let lay_k8v4 = KvPageLayout::from_parts(4, 2, 256, 128, KvQuantMode::K8V4).unwrap();
+        assert_eq!(lay_k8v4.data_byte_offset(1, 0, 1), (2 * 64 + 1) * 256);
+        assert_eq!(lay_k8v4.v_data_byte_offset(1, 0, 1), (2 * 64 + 1) * 128);
+        assert_eq!(
+            lay_k8v4.total_vram_bytes,
+            4 * 2 * 2 * 64 * (258 + 160) + 2 * 4
+        );
     }
 
     #[test]

@@ -207,6 +207,7 @@ pub(super) fn dispatch_usm_sparse_decode(
                 ..Default::default()
             },
             cfg.mixer.attn_gate_type,
+            env.kv_quant,
             env.scratch_meta.1,
             None,
             &[],

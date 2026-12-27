@@ -26,7 +26,7 @@ pub enum CoreError {
     },
 
     /// Unknown KV cache quantization mode string.
-    #[error("unknown --kv-quant mode '{0}' (expected q8 or q4)")]
+    #[error("unknown --kv-quant mode '{0}' (expected q8, q4, or k8v4)")]
     InvalidKvQuantMode(String),
 
     /// Unknown numeric discriminant for a binary enum.

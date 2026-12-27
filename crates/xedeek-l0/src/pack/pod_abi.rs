@@ -94,7 +94,7 @@ pod_abi_struct! {
 }
 
 pod_abi_struct! {
-    /// 128-byte by-value parameter block for `launch_fused_qknorm_rope_kvwrite_impl` (all 4 QK-norm/Q4 variants).
+    /// 128-byte by-value parameter block for `launch_fused_qknorm_rope_kvwrite_impl` (QK-norm × `Q8_0`/`Q4_0`/`K8V4`).
     pub struct FusedQknormRopeKvwriteParams (size = 128, align = 8, ptrs = [("qkv", 0), ("q_norm", 8), ("k_norm", 16), ("rope_cos", 24), ("rope_sin", 32), ("q_out", 40), ("page_table", 48), ("k_pages", 56), ("k_scales", 64), ("v_pages", 72), ("v_scales", 80), ("pos_start_dev", 88)]) {
         0..8 => #[doc = "Input FP16 packed QKV buffer `[m, qkv_dim]`."] qkv: u64,
         8..16 => #[doc = "Optional FP32 Q RMSNorm weights `[head_dim]` (0 if disabled)."] q_norm: u64,
@@ -237,7 +237,7 @@ pod_abi_struct! {
 }
 
 pod_abi_struct! {
-    /// 128-byte by-value parameter block for head_dim=256 `launch_qwen38_qknorm_prope_kvwrite_impl`.
+    /// 128-byte by-value parameter block for head_dim=256 `launch_qwen38_qknorm_prope_kvwrite_impl` (`Q8_0`/`Q4_0`/`K8V4`).
     pub struct QknormPropeKvwriteParams (size = 128, align = 8, ptrs = [("qkv", 0), ("q_norm", 8), ("k_norm", 16), ("rope_cos", 24), ("rope_sin", 32), ("q_out", 40), ("k_pages", 48), ("k_scales", 56), ("v_pages", 64), ("v_scales", 72), ("page_table", 80), ("pos_start_dev", 88)]) {
         0..8 => #[doc = "Input FP16 packed QKV buffer `[m, qkv_dim]`."] qkv: u64,
         8..16 => #[doc = "Optional FP32 Q RMSNorm weights `[256]`."] q_norm: u64,
@@ -263,7 +263,7 @@ pod_abi_struct! {
 }
 
 pod_abi_struct! {
-    /// 192-byte by-value parameter block for fused `launch_qwen38_qknorm_prope_kvwrite_with_idx_impl`.
+    /// 192-byte by-value parameter block for fused `launch_qwen38_qknorm_prope_kvwrite_with_idx_impl` (`Q8_0`/`Q4_0`/`K8V4`).
     pub struct QknormPropeKvwriteWithIdxParams (size = 192, align = 8, ptrs = [("qkv", 0), ("q_norm", 8), ("k_norm", 16), ("rope_cos", 24), ("rope_sin", 32), ("q_out", 40), ("k_pages", 48), ("k_scales", 56), ("v_pages", 64), ("v_scales", 72), ("page_table", 80), ("pos_start_dev", 88), ("idx_qk_f16", 96), ("idx_q_norm", 104), ("idx_k_norm", 112), ("q_idx_out", 120), ("k_idx_cache", 128)]) {
         0..8 => #[doc = "Input FP16 packed QKV buffer `[m, qkv_dim]`."] qkv: u64,
         8..16 => #[doc = "Optional FP32 Q RMSNorm weights `[256]`."] q_norm: u64,
@@ -300,7 +300,7 @@ pod_abi_struct! {
 }
 
 pod_abi_struct! {
-    /// 152-byte by-value parameter block for dual-source USM sparse head_dim=256 GQA decode and split-KV Stage 1.
+    /// 152-byte by-value parameter block for dual-source USM sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`).
     pub struct GqaUsmSparseDecode256Params (size = 152, align = 8, ptrs = [("q_rot", 0), ("attn_gate", 8), ("k_pages_v", 16), ("k_scales_v", 24), ("v_pages_v", 32), ("v_scales_v", 40), ("page_table_v", 48), ("k_pages_h", 56), ("k_scales_h", 64), ("v_pages_h", 72), ("v_scales_h", 80), ("page_table_h", 88), ("row_slots", 96), ("row_counts", 104), ("out", 112)]) {
         0..8 => #[doc = "Rotated FP16 queries `[m, q_dim]`."] q_rot: u64,
         8..16 => #[doc = "Optional FP16 attention output gate (unused in split-S1)."] attn_gate: u64,
@@ -1007,7 +1007,7 @@ pod_abi_struct! {
 }
 
 pod_abi_struct! {
-    /// 104-byte by-value parameter block shared by `launch_gqa_flash_decoding_slm` and `launch_gqa_group_flash_decoding` (`Q8_0` & `Q4_0`).
+    /// 104-byte by-value parameter block shared by `launch_gqa_flash_decoding_slm` and `launch_gqa_group_flash_decoding` (`Q8_0`, `Q4_0`, & `K8V4`).
     pub struct GqaFlashDecodeParams (size = 104, align = 8, ptrs = [("q_rot", 0), ("k_pages", 8), ("k_scales", 16), ("v_pages", 24), ("v_scales", 32), ("page_table", 40), ("attn_out", 48), ("pos_start_dev", 56)]) {
         0..8 => #[doc = "Rotated FP16 queries `[m, q_dim]`."] q_rot: u64,
         8..16 => #[doc = "Quantized paged K cache storage."] k_pages: u64,
@@ -1030,7 +1030,7 @@ pod_abi_struct! {
 }
 
 pod_abi_struct! {
-    /// 104-byte by-value parameter block for single-tier sparse head_dim=256 GQA decode and split-KV Stage 1.
+    /// 104-byte by-value parameter block for single-tier sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`).
     pub struct GqaSparseDecode256Params (size = 104, align = 8, ptrs = [("q_rot", 0), ("attn_gate", 8), ("k_pages", 16), ("k_scales", 24), ("v_pages", 32), ("v_scales", 40), ("page_table", 48), ("row_slots", 56), ("row_counts", 64), ("out", 72)]) {
         0..8 => #[doc = "Rotated FP16 queries `[m, q_dim]`."] q_rot: u64,
         8..16 => #[doc = "Optional FP16 attention output gate (`0` if unused or split-S1)."] attn_gate: u64,
@@ -1162,7 +1162,7 @@ pod_abi_struct! {
 }
 
 pod_abi_struct! {
-    /// 104-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill.
+    /// 104-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill (`Q8_0`/`Q4_0`/`K8V4`).
     pub struct Gqa256Params (size = 104, align = 8, ptrs = [("q_rot", 0), ("attn_gate", 8), ("k_pages", 16), ("k_scales", 24), ("v_pages", 32), ("v_scales", 40), ("page_table", 48), ("pos_start_dev", 56), ("out", 64)]) {
         0..8 => #[doc = "Rotated FP16 queries `[m, n_heads * 256]`."] q_rot: u64,
         8..16 => #[doc = "Optional FP16 attention output gate (`0` if unused or split-S1)."] attn_gate: u64,
@@ -1185,7 +1185,7 @@ pod_abi_struct! {
 }
 
 pod_abi_struct! {
-    /// 88-byte by-value parameter block for head_dim=128 XMX causal GQA prefill (`Q8_0` or `Q4_0`).
+    /// 88-byte by-value parameter block for head_dim=128 XMX causal GQA prefill (`Q8_0`, `Q4_0`, or `K8V4`).
     pub struct GqaXmxPrefill128Params (size = 88, align = 8, ptrs = [("q_rot", 0), ("k_pages", 8), ("k_scales", 16), ("v_pages", 24), ("v_scales", 32), ("page_table", 40), ("attn_out", 48)]) {
         0..8 => #[doc = "Rotated FP16 queries `[m, n_heads * 128]`."] q_rot: u64,
         8..16 => #[doc = "Quantized paged K cache storage."] k_pages: u64,

@@ -16,6 +16,8 @@ use crate::pack::pod_abi::{
 };
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
+/// Paged KV cache quantization mode re-exported from [`xedeek_core::quant::kv_q4::KvQuantMode`].
+pub use xedeek_core::quant::kv_q4::KvQuantMode;
 /// Attention/GDN output gate activation re-exported from [`xedeek_core::AttnGateType`].
 pub use xedeek_core::AttnGateType;
 
@@ -65,12 +67,13 @@ macro_rules! check_kvwrite_params {
 }
 
 impl AttnKernels<'_> {
-    /// Launch head_dim=256 Q/K RMSNorm + 25% Partial RoPE + INT8 Paged KV write.
+    /// Launch head_dim=256 Q/K RMSNorm + 25% Partial RoPE + Quantized Paged KV write (`Q8_0`/`Q4_0`/`K8V4`).
     pub fn qknorm_prope_kvwrite<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
         p: &QknormPropeKvwriteParams,
         m: i32,
+        kv_quant: KvQuantMode,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -98,7 +101,7 @@ impl AttnKernels<'_> {
         params.q_dim = q_dim;
         params.kv_dim = kv_dim;
         dispatch_kernel!(
-            self.0, sink, hot: HotKernel::PropeKvwrite { has_qk_norm },
+            self.0, sink, hot: HotKernel::PropeKvwrite { has_qk_norm, kv_idx: kv_quant.index() },
             2d((8, 1), (ceil_div(total_heads, 8) as u32, m as u32)),
             [pod_struct: &params],
             signal, wait
@@ -110,6 +113,7 @@ impl AttnKernels<'_> {
         &self,
         sink: &mut S,
         p: &QknormPropeKvwriteWithIdxParams,
+        kv_quant: KvQuantMode,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -141,7 +145,7 @@ impl AttnKernels<'_> {
         params.inv_compress = 1.0f32 / (p.idx_compress as f32);
         params.pad = 0;
         dispatch_kernel!(
-            self.0, sink, hot: HotKernel::PropeKvwriteWithIdx { has_qk_norm },
+            self.0, sink, hot: HotKernel::PropeKvwriteWithIdx { has_qk_norm, kv_idx: kv_quant.index() },
             1d(8, (qkv_wgs + 1) as u32),
             [pod_struct: &params],
             signal, wait
@@ -154,6 +158,7 @@ impl AttnKernels<'_> {
         sink: &mut S,
         p: &Gqa256Params,
         gate_type: AttnGateType,
+        kv_quant: KvQuantMode,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -168,7 +173,7 @@ impl AttnKernels<'_> {
         params.q_wg_tiles = 0;
         params.pad = 0;
         dispatch_kernel!(
-            self.0, sink, hot: HotKernel::Gqa256Decode { gate_idx },
+            self.0, sink, hot: HotKernel::Gqa256Decode { gate_idx, kv_idx: kv_quant.index() },
             1d(GQA256_SPLITS, (p.m * p.n_heads) as u32),
             [pod_struct: &params],
             signal, wait
@@ -231,13 +236,14 @@ impl AttnKernels<'_> {
     /// Launch 2-Stage GQA-Grouped Split-KV `head_dim=256` FlashDecoding.
     #[expect(
         clippy::too_many_arguments,
-        reason = "split launcher takes params, gate_type, scratch buffer, and dual event sync"
+        reason = "split launcher takes params, gate_type, kv_quant, scratch buffer, and dual event sync"
     )]
     pub fn gqa_decode_256_split<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
         p: &Gqa256Params,
         gate_type: AttnGateType,
+        kv_quant: KvQuantMode,
         split_scratch: u64,
         s1_signal: Option<&Event>,
         signal: Option<&Event>,
@@ -246,7 +252,7 @@ impl AttnKernels<'_> {
         check_gqa_dims("gqa_decode_256_split", p.m, p.n_heads, p.n_kv_heads)?;
         let gqa_ratio = p.n_heads / p.n_kv_heads;
         if gqa_ratio > 16 {
-            return self.gqa_decode_256(sink, p, gate_type, signal, wait);
+            return self.gqa_decode_256(sink, p, gate_type, kv_quant, signal, wait);
         }
         let mut params_s1 = *p;
         params_s1.attn_gate = 0;
@@ -256,14 +262,15 @@ impl AttnKernels<'_> {
         params_s1.q_wg_tiles = 0;
         params_s1.pad = 0;
         let args_s1 = launch_args![pod_struct: &params_s1];
+        let kv_idx = kv_quant.index();
         self.launch_split_s1_s2(
             sink,
             p.m,
             p.n_heads,
             p.n_kv_heads,
             (
-                HotKernel::Gqa256DecodeSplitS1,
-                HotKernel::Gqa256DecodeSplitS1Sub4,
+                HotKernel::Gqa256DecodeSplitS1 { kv_idx },
+                HotKernel::Gqa256DecodeSplitS1Sub4 { kv_idx },
             ),
             &args_s1,
             split_scratch,
@@ -277,11 +284,16 @@ impl AttnKernels<'_> {
     }
 
     /// Launch 2-Stage GQA-Grouped Split-KV Sparse `head_dim=256` FlashDecoding.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "split launcher takes params, gate_type, kv_quant, scratch buffer, and event sync"
+    )]
     pub fn gqa_sparse_decode_256_split<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
         p: &GqaSparseDecode256Params,
         gate_type: AttnGateType,
+        kv_quant: KvQuantMode,
         split_scratch: u64,
         signal: Option<&Event>,
         wait: &[&Event],
@@ -294,7 +306,7 @@ impl AttnKernels<'_> {
         );
         let gqa_ratio = p.n_heads / p.n_kv_heads;
         if gqa_ratio > 16 {
-            return self.gqa_sparse_decode_256(sink, p, gate_type, signal, wait);
+            return self.gqa_sparse_decode_256(sink, p, gate_type, kv_quant, signal, wait);
         }
         let mut params_s1 = *p;
         params_s1.attn_gate = 0;
@@ -302,14 +314,15 @@ impl AttnKernels<'_> {
         params_s1.gqa_ratio = gqa_ratio;
         params_s1.q_dim = p.n_heads * 256;
         let args_s1 = launch_args![pod_struct: &params_s1];
+        let kv_idx = kv_quant.index();
         self.launch_split_s1_s2(
             sink,
             p.m,
             p.n_heads,
             p.n_kv_heads,
             (
-                HotKernel::Gqa256SparseDecodeSplitS1,
-                HotKernel::Gqa256SparseDecodeSplitS1Sub4,
+                HotKernel::Gqa256SparseDecodeSplitS1 { kv_idx },
+                HotKernel::Gqa256SparseDecodeSplitS1Sub4 { kv_idx },
             ),
             &args_s1,
             split_scratch,
@@ -323,11 +336,16 @@ impl AttnKernels<'_> {
     }
 
     /// Launch 2-Stage GQA-Grouped Split-KV Dual-Source (VRAM + Host USM) Sparse `head_dim=256` FlashDecoding.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "split launcher takes params, gate_type, kv_quant, scratch buffer, and event sync"
+    )]
     pub fn gqa_usm_sparse_decode_256_split<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
         p: &GqaUsmSparseDecode256Params,
         gate_type: AttnGateType,
+        kv_quant: KvQuantMode,
         split_scratch: u64,
         signal: Option<&Event>,
         wait: &[&Event],
@@ -346,7 +364,7 @@ impl AttnKernels<'_> {
         );
         let gqa_ratio = p.n_heads / p.n_kv_heads;
         if gqa_ratio > 16 {
-            return self.gqa_usm_sparse_decode_256(sink, p, gate_type, signal, wait);
+            return self.gqa_usm_sparse_decode_256(sink, p, gate_type, kv_quant, signal, wait);
         }
         let mut params_s1 = *p;
         params_s1.attn_gate = 0;
@@ -355,14 +373,15 @@ impl AttnKernels<'_> {
         params_s1.q_dim = p.n_heads * 256;
         params_s1.pad = 0;
         let args_s1 = launch_args![pod_struct: &params_s1];
+        let kv_idx = kv_quant.index();
         self.launch_split_s1_s2(
             sink,
             p.m,
             p.n_heads,
             p.n_kv_heads,
             (
-                HotKernel::Gqa256UsmSparseDecodeSplitS1,
-                HotKernel::Gqa256UsmSparseDecodeSplitS1Sub4,
+                HotKernel::Gqa256UsmSparseDecodeSplitS1 { kv_idx },
+                HotKernel::Gqa256UsmSparseDecodeSplitS1Sub4 { kv_idx },
             ),
             &args_s1,
             split_scratch,
@@ -381,6 +400,7 @@ impl AttnKernels<'_> {
         sink: &mut S,
         p: &GqaSparseDecode256Params,
         gate_type: AttnGateType,
+        kv_quant: KvQuantMode,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -398,7 +418,7 @@ impl AttnKernels<'_> {
         params.gqa_ratio = p.n_heads / p.n_kv_heads;
         params.q_dim = p.n_heads * 256;
         dispatch_kernel!(
-            self.0, sink, hot: HotKernel::Gqa256SparseDecode { gate_idx },
+            self.0, sink, hot: HotKernel::Gqa256SparseDecode { gate_idx, kv_idx: kv_quant.index() },
             1d(GQA256_SPLITS, (p.m * p.n_heads) as u32),
             [pod_struct: &params],
             signal, wait
@@ -411,6 +431,7 @@ impl AttnKernels<'_> {
         sink: &mut S,
         p: &GqaUsmSparseDecode256Params,
         gate_type: AttnGateType,
+        kv_quant: KvQuantMode,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -430,19 +451,19 @@ impl AttnKernels<'_> {
         params.q_dim = p.n_heads * 256;
         params.pad = 0;
         dispatch_kernel!(
-            self.0, sink, hot: HotKernel::Gqa256UsmSparseDecode { gate_idx },
+            self.0, sink, hot: HotKernel::Gqa256UsmSparseDecode { gate_idx, kv_idx: kv_quant.index() },
             1d(GQA256_SPLITS, (p.m * p.n_heads) as u32),
             [pod_struct: &params],
             signal, wait
         )
     }
 
-    /// Launch `head_dim=128` GQA FlashDecoding over `Q8_0` (`is_q4=false`) or `Q4_0` (`is_q4=true`) paged KV.
+    /// Launch `head_dim=128` GQA FlashDecoding over `Q8_0`, `Q4_0`, or `K8V4` paged KV.
     pub fn gqa_flash_decoding<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
         p: &GqaFlashDecodeParams,
-        is_q4: bool,
+        kv_quant: KvQuantMode,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -460,10 +481,11 @@ impl AttnKernels<'_> {
             !use_split1 && p.m > 1 && p.m * p.n_kv_heads >= 32 && matches!(gqa_ratio, 2 | 4 | 5);
         let split_kv = if p.m == 1 { 16 } else { 8 };
         let total_items = (p.m as u64) * (p.n_heads as u64);
+        let kv_idx = kv_quant.index();
 
         let (key, local, groups) = if use_split1 {
             (
-                HotKernel::GqaFlashDecodingSlm { sk_idx: 0, is_q4 },
+                HotKernel::GqaFlashDecodingSlm { sk_idx: 0, kv_idx },
                 16u32,
                 check_grid_u32("gqa_flash_decoding", total_items.div_ceil(16))?,
             )
@@ -474,7 +496,7 @@ impl AttnKernels<'_> {
                 _ => 2,
             };
             (
-                HotKernel::GqaGroupFlashDecoding { gqa_idx, is_q4 },
+                HotKernel::GqaGroupFlashDecoding { gqa_idx, kv_idx },
                 (gqa_ratio * 8) as u32,
                 (p.m * p.n_kv_heads) as u32,
             )
@@ -482,7 +504,7 @@ impl AttnKernels<'_> {
             (
                 HotKernel::GqaFlashDecodingSlm {
                     sk_idx: if split_kv == 8 { 1 } else { 2 },
-                    is_q4,
+                    kv_idx,
                 },
                 split_kv as u32,
                 (p.m * p.n_heads) as u32,
@@ -500,12 +522,12 @@ impl AttnKernels<'_> {
         )
     }
 
-    /// Launch 64-query SLM-tiled XMX `dpas<8,4>` causal GQA prefill (`head_dim=128`, `Q8_0` or `Q4_0`).
+    /// Launch 64-query SLM-tiled XMX `dpas<8,4>` causal GQA prefill (`head_dim=128`, `Q8_0`/`Q4_0`/`K8V4`).
     pub fn gqa_xmx_prefill_128<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
         p: &GqaXmxPrefill128Params,
-        is_q4: bool,
+        kv_quant: KvQuantMode,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -517,19 +539,20 @@ impl AttnKernels<'_> {
         params.q_wg_tiles = q_wg_tiles;
         params.inv_sqrt_d = 1.0f32 / (128.0f32).sqrt();
         dispatch_kernel!(
-            self.0, sink, hot: HotKernel::GqaXmxPrefill128 { is_q4 },
+            self.0, sink, hot: HotKernel::GqaXmxPrefill128 { kv_idx: kv_quant.index() },
             1d(16, (p.n_heads * q_wg_tiles) as u32),
             [pod_struct: &params],
             signal, wait
         )
     }
 
-    /// Launch `head_dim == 256` XMX causal GQA FlashAttention prefill (`m > 8`).
+    /// Launch `head_dim == 256` XMX causal GQA FlashAttention prefill (`m > 8`, `Q8_0`/`Q4_0`/`K8V4`).
     pub fn gqa_prefill_256<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
         p: &Gqa256Params,
         gate_type: AttnGateType,
+        kv_quant: KvQuantMode,
     ) -> L0Result<()> {
         check_gqa_dims("gqa_prefill_256", p.m, p.n_heads, p.n_kv_heads)?;
         let (has_gate, gate_idx) = resolve_gate(opt_ptr(p.attn_gate), gate_type);
@@ -544,19 +567,19 @@ impl AttnKernels<'_> {
         params.q_wg_tiles = q_wg_tiles;
         params.pad = 0;
         dispatch_kernel!(
-            self.0, sink, hot: HotKernel::Gqa256Prefill { gate_idx },
+            self.0, sink, hot: HotKernel::Gqa256Prefill { gate_idx, kv_idx: kv_quant.index() },
             1d(16, p.n_heads * q_wg_tiles),
             [pod_struct: &params]
         )
     }
 
-    /// Launch `head_dim == 128` fused Q/K RMSNorm + RoPE + paged KV write (`Q8_0` or `Q4_0`).
+    /// Launch `head_dim == 128` fused Q/K RMSNorm + RoPE + paged KV write (`Q8_0`/`Q4_0`/`K8V4`).
     pub fn fused_qknorm_rope_kvwrite<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
         p: &FusedQknormRopeKvwriteParams,
         m: i32,
-        is_q4: bool,
+        kv_quant: KvQuantMode,
     ) -> L0Result<()> {
         check_gqa_dims("fused_qknorm_rope_kvwrite", m, p.n_heads, p.n_kv_heads)?;
         check_kvwrite_params!("fused_qknorm_rope_kvwrite", p);
@@ -577,7 +600,7 @@ impl AttnKernels<'_> {
         params.q_dim = q_dim;
         params.kv_dim = kv_dim;
         dispatch_kernel!(
-            self.0, sink, hot: HotKernel::FusedQknormRopeKvwrite { has_qk_norm, is_q4 },
+            self.0, sink, hot: HotKernel::FusedQknormRopeKvwrite { has_qk_norm, kv_idx: kv_quant.index() },
             2d((8, 1), (ceil_div(total_heads, 8) as u32, m as u32)),
             [pod_struct: &params]
         )

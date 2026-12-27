@@ -365,6 +365,7 @@ fn run_gqa256_step<S: ComputeSink + ?Sized>(
         v_scales: kv_l.v_scales_addr(),
         page_table: ctx.kv.page_table_addr_slot(slot)?,
     };
+    let kv_quant = ctx.kv.kv_quant();
     dispatch_qknorm_prope_kvwrite(
         ctx.catalog,
         sink,
@@ -373,7 +374,7 @@ fn run_gqa256_step<S: ComputeSink + ?Sized>(
         norms,
         ctx.rope_addrs,
         (qkv_addr, q_rot),
-        kv,
+        (kv, kv_quant),
         None,
         (cnt, pos),
     )?;
@@ -381,7 +382,7 @@ fn run_gqa256_step<S: ComputeSink + ?Sized>(
         ctx.catalog,
         sink,
         ctx.cfg,
-        kv,
+        (kv, kv_quant),
         (q_rot, gate, out, 0),
         (cnt, pos),
         gate_type,

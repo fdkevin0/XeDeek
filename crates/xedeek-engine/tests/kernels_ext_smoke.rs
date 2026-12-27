@@ -11,8 +11,8 @@ use harness::{
 };
 use xedeek_core::quant::w4a16::ref_gemm_w4a16_g128;
 use xedeek_l0::{
-    AttnGateType, AttnKernels, GdnChunkedPrefillParams, GdnKernels, Gqa256Params, MiscKernels,
-    MoeKernels, PinnedHostBuffer, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams,
+    AttnGateType, AttnKernels, GdnChunkedPrefillParams, GdnKernels, Gqa256Params, KvQuantMode,
+    MiscKernels, MoeKernels, PinnedHostBuffer, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams,
     RealPleGateConvAddParams, W4a16Kernels,
 };
 
@@ -56,7 +56,7 @@ fn kernels_ext_a770_smoke() {
     let gqa_p = pod!(Gqa256Params;
         q_rot = pa, attn_gate = pb, k_pages = pb, k_scales = pc, v_pages = pb, v_scales = pc,
         page_table = pc, out = pc, m = 16, n_heads = 24, n_kv_heads = 2);
-    attn.gqa_prefill_256(sink, &gqa_p, AttnGateType::Sigmoid)
+    attn.gqa_prefill_256(sink, &gqa_p, AttnGateType::Sigmoid, KvQuantMode::Q8_0)
         .unwrap();
     for (w3, m, k, ng, h, inter) in [
         (true, 4, 10, 4, 2560, 640),
@@ -145,7 +145,14 @@ fn check_sparse_decode_zero_ulp(
             cap,
         );
         AttnKernels::new(&g.catalog)
-            .gqa_usm_sparse_decode_256(g.rt.compute().unwrap(), &p, gate, None, &[])
+            .gqa_usm_sparse_decode_256(
+                g.rt.compute().unwrap(),
+                &p,
+                gate,
+                KvQuantMode::Q8_0,
+                None,
+                &[],
+            )
             .unwrap();
         g.sync();
         (
@@ -164,7 +171,14 @@ fn check_sparse_decode_zero_ulp(
         let p =
             SparseKvFixture::sparse_params(pkv, (d_q, ga, d_out_sp.addr), (d_slots, d_cnts), dims);
         AttnKernels::new(&g.catalog)
-            .gqa_sparse_decode_256(g.rt.compute().unwrap(), &p, gate, None, &[])
+            .gqa_sparse_decode_256(
+                g.rt.compute().unwrap(),
+                &p,
+                gate,
+                KvQuantMode::Q8_0,
+                None,
+                &[],
+            )
             .unwrap();
         g.sync();
         (bufs, pt_d.addr)
@@ -193,7 +207,14 @@ fn check_sparse_decode_zero_ulp(
             v_scales = kv_ref[3].addr, page_table = pt_ref, out = d_out_ref.addr + off,
             m = 1, pos_start_imm = cnt - 1, n_heads = NH as i32, n_kv_heads = NKV as i32);
         AttnKernels::new(&g.catalog)
-            .gqa_decode_256(g.rt.compute().unwrap(), &p, gate, None, &[])
+            .gqa_decode_256(
+                g.rt.compute().unwrap(),
+                &p,
+                gate,
+                KvQuantMode::Q8_0,
+                None,
+                &[],
+            )
             .unwrap();
         g.sync();
     }

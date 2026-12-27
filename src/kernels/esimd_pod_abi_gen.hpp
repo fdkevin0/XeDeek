@@ -88,7 +88,7 @@ static_assert(offsetof(QsaStepBuffer, n_kv) == 4);
 static_assert(offsetof(QsaStepBuffer, n_bid) == 8);
 static_assert(offsetof(QsaStepBuffer, width) == 12);
 
-// 128-byte by-value parameter block for `launch_fused_qknorm_rope_kvwrite_impl` (all 4 QK-norm/Q4 variants).
+// 128-byte by-value parameter block for `launch_fused_qknorm_rope_kvwrite_impl` (QK-norm × `Q8_0`/`Q4_0`/`K8V4`).
 struct FusedQknormRopeKvwriteParams {
   const void* qkv = nullptr;
   const float* q_norm = nullptr;
@@ -354,7 +354,7 @@ static_assert(offsetof(SwaAttnVerifyParams, inv_sqrt_d) == 180);
 static_assert(offsetof(SwaAttnVerifyParams, qk_clip) == 184);
 static_assert(offsetof(SwaAttnVerifyParams, rel_clip) == 188);
 
-// 128-byte by-value parameter block for head_dim=256 `launch_qwen38_qknorm_prope_kvwrite_impl`.
+// 128-byte by-value parameter block for head_dim=256 `launch_qwen38_qknorm_prope_kvwrite_impl` (`Q8_0`/`Q4_0`/`K8V4`).
 struct QknormPropeKvwriteParams {
   const void* qkv = nullptr;
   const float* q_norm = nullptr;
@@ -402,7 +402,7 @@ static_assert(offsetof(QknormPropeKvwriteParams, n_kv_heads) == 116);
 static_assert(offsetof(QknormPropeKvwriteParams, kv_dim) == 120);
 static_assert(offsetof(QknormPropeKvwriteParams, eps) == 124);
 
-// 192-byte by-value parameter block for fused `launch_qwen38_qknorm_prope_kvwrite_with_idx_impl`.
+// 192-byte by-value parameter block for fused `launch_qwen38_qknorm_prope_kvwrite_with_idx_impl` (`Q8_0`/`Q4_0`/`K8V4`).
 struct QknormPropeKvwriteWithIdxParams {
   const void* qkv = nullptr;
   const float* q_norm = nullptr;
@@ -472,7 +472,7 @@ static_assert(offsetof(QknormPropeKvwriteWithIdxParams, inv_compress) == 180);
 static_assert(offsetof(QknormPropeKvwriteWithIdxParams, eps) == 184);
 static_assert(offsetof(QknormPropeKvwriteWithIdxParams, pad) == 188);
 
-// 152-byte by-value parameter block for dual-source USM sparse head_dim=256 GQA decode and split-KV Stage 1.
+// 152-byte by-value parameter block for dual-source USM sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`).
 struct GqaUsmSparseDecode256Params {
   const void* q_rot = nullptr;
   const void* attn_gate = nullptr;
@@ -1778,7 +1778,7 @@ static_assert(offsetof(GdnChunkedPrefillParams, eps) == 116);
 static_assert(offsetof(GdnChunkedPrefillParams, q_scale) == 120);
 static_assert(offsetof(GdnChunkedPrefillParams, pad) == 124);
 
-// 104-byte by-value parameter block shared by `launch_gqa_flash_decoding_slm` and `launch_gqa_group_flash_decoding` (`Q8_0` & `Q4_0`).
+// 104-byte by-value parameter block shared by `launch_gqa_flash_decoding_slm` and `launch_gqa_group_flash_decoding` (`Q8_0`, `Q4_0`, & `K8V4`).
 struct GqaFlashDecodeParams {
   const void* q_rot = nullptr;
   const int8_t* k_pages = nullptr;
@@ -1820,7 +1820,7 @@ static_assert(offsetof(GqaFlashDecodeParams, q_dim) == 92);
 static_assert(offsetof(GqaFlashDecodeParams, kv_cap) == 96);
 static_assert(offsetof(GqaFlashDecodeParams, inv_sqrt_d) == 100);
 
-// 104-byte by-value parameter block for single-tier sparse head_dim=256 GQA decode and split-KV Stage 1.
+// 104-byte by-value parameter block for single-tier sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`).
 struct GqaSparseDecode256Params {
   const void* q_rot = nullptr;
   const void* attn_gate = nullptr;
@@ -2060,7 +2060,7 @@ static_assert(offsetof(Dflash2FusedRmsnormConvPrepParams, write_norm) == 84);
 static_assert(offsetof(Dflash2FusedRmsnormConvPrepParams, inv_hidden) == 88);
 static_assert(offsetof(Dflash2FusedRmsnormConvPrepParams, eps) == 92);
 
-// 104-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill.
+// 104-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill (`Q8_0`/`Q4_0`/`K8V4`).
 struct Gqa256Params {
   const void* q_rot = nullptr;
   const void* attn_gate = nullptr;
@@ -2102,7 +2102,7 @@ static_assert(offsetof(Gqa256Params, q_dim) == 92);
 static_assert(offsetof(Gqa256Params, q_wg_tiles) == 96);
 static_assert(offsetof(Gqa256Params, pad) == 100);
 
-// 88-byte by-value parameter block for head_dim=128 XMX causal GQA prefill (`Q8_0` or `Q4_0`).
+// 88-byte by-value parameter block for head_dim=128 XMX causal GQA prefill (`Q8_0`, `Q4_0`, or `K8V4`).
 struct GqaXmxPrefill128Params {
   const void* q_rot = nullptr;
   const int8_t* k_pages = nullptr;

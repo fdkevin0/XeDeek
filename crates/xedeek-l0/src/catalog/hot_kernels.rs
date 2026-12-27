@@ -297,39 +297,40 @@ hot_kernels! {
     GdnRestoreAndReplay36l @ GatedDeltanet ; sub1!(H::GdnRestoreAndReplay36l, "launch_gdn_restore_and_replay_36l_implILb1EE"),
 
     // GqaRope
-    PropeKvwrite { has_qk_norm: bool } @ GqaRope [2] => has_qk_norm as usize ;
-        |t, u| t.for_bool(u, |has_qk_norm| H::PropeKvwrite { has_qk_norm }, |b| format!("launch_qwen38_qknorm_prope_kvwrite_implILb{b}EE")),
-    PropeKvwriteWithIdx { has_qk_norm: bool } @ GqaRope [2] => has_qk_norm as usize ;
-        |t, u| t.for_bool(u, |has_qk_norm| H::PropeKvwriteWithIdx { has_qk_norm }, |b| format!("launch_qwen38_qknorm_prope_kvwrite_with_idx_implILb{b}EE")),
-    Gqa256Decode { gate_idx: usize } @ GqaRope [3] => gate_idx ;
-        |t, u| t.for_gate(u, |gate_idx| H::Gqa256Decode { gate_idx }, |g| format!("launch_qwen38_gqa_decode_256_impl{g}E")),
-    Gqa256DecodeSplitS1 @ GqaRope ; sub1!(H::Gqa256DecodeSplitS1, "launch_qwen38_gqa_decode_256_split_s1_implILi16ELi8EE"),
-    Gqa256DecodeSplitS1Sub4 @ GqaRope ; sub1!(H::Gqa256DecodeSplitS1Sub4, "launch_qwen38_gqa_decode_256_split_s1_implILi16ELi4EE"),
+    PropeKvwrite { has_qk_norm: bool, kv_idx: usize } @ GqaRope [6] => (has_qk_norm as usize) * 3 + kv_idx ;
+        |t, u| t.for_bool_kv(u, |has_qk_norm, kv_idx| H::PropeKvwrite { has_qk_norm, kv_idx }, |b, kv| format!("launch_qwen38_qknorm_prope_kvwrite_implILb{b}ELNS_11KvQuantModeE{kv}EE")),
+    PropeKvwriteWithIdx { has_qk_norm: bool, kv_idx: usize } @ GqaRope [6] => (has_qk_norm as usize) * 3 + kv_idx ;
+        |t, u| t.for_bool_kv(u, |has_qk_norm, kv_idx| H::PropeKvwriteWithIdx { has_qk_norm, kv_idx }, |b, kv| format!("launch_qwen38_qknorm_prope_kvwrite_with_idx_implILb{b}ELNS_11KvQuantModeE{kv}EE")),
+    Gqa256Decode { gate_idx: usize, kv_idx: usize } @ GqaRope [9] => gate_idx * 3 + kv_idx ;
+        |t, u| t.for_gate_kv(u, |gate_idx, kv_idx| H::Gqa256Decode { gate_idx, kv_idx }, |g, kv| format!("launch_qwen38_gqa_decode_256_impl{g}LNS_11KvQuantModeE{kv}EE")),
+    Gqa256DecodeSplitS1 { kv_idx: usize } @ GqaRope [3] => kv_idx ;
+        |t, u| t.for_kv(u, |kv_idx| H::Gqa256DecodeSplitS1 { kv_idx }, |kv| format!("launch_qwen38_gqa_decode_256_split_s1_implILi16ELi8ELNS_11KvQuantModeE{kv}EE")),
+    Gqa256DecodeSplitS1Sub4 { kv_idx: usize } @ GqaRope [3] => kv_idx ;
+        |t, u| t.for_kv(u, |kv_idx| H::Gqa256DecodeSplitS1Sub4 { kv_idx }, |kv| format!("launch_qwen38_gqa_decode_256_split_s1_implILi16ELi4ELNS_11KvQuantModeE{kv}EE")),
     Gqa256DecodeSplitS2 { gate_idx: usize } @ GqaRope [3] => gate_idx ;
         |t, u| t.for_gate(u, |gate_idx| H::Gqa256DecodeSplitS2 { gate_idx }, |g| format!("launch_qwen38_gqa_decode_256_split_s2_impl{g}Li16EE")),
-    Gqa256SparseDecode { gate_idx: usize } @ GqaRope [3] => gate_idx ;
-        |t, u| t.for_gate(u, |gate_idx| H::Gqa256SparseDecode { gate_idx }, |g| format!("launch_qwen38_gqa_sparse_decode_256_impl{g}Li{GQA256_SPLITS}EE")),
-    Gqa256SparseDecodeSplitS1 @ GqaRope ; sub1!(H::Gqa256SparseDecodeSplitS1, "launch_qwen38_gqa_sparse_decode_256_split_s1_implILi16ELi8EE"),
-    Gqa256SparseDecodeSplitS1Sub4 @ GqaRope ; sub1!(H::Gqa256SparseDecodeSplitS1Sub4, "launch_qwen38_gqa_sparse_decode_256_split_s1_implILi16ELi4EE"),
-    Gqa256UsmSparseDecode { gate_idx: usize } @ GqaRope [3] => gate_idx ;
-        |t, u| t.for_gate(u, |gate_idx| H::Gqa256UsmSparseDecode { gate_idx }, |g| format!("launch_qwen38_gqa_usm_sparse_decode_256_impl{g}Li{GQA256_SPLITS}EE")),
-    Gqa256UsmSparseDecodeSplitS1 @ GqaRope ; sub1!(H::Gqa256UsmSparseDecodeSplitS1, "launch_qwen38_gqa_usm_sparse_decode_256_split_s1_implILi16ELi8EE"),
-    Gqa256UsmSparseDecodeSplitS1Sub4 @ GqaRope ; sub1!(H::Gqa256UsmSparseDecodeSplitS1Sub4, "launch_qwen38_gqa_usm_sparse_decode_256_split_s1_implILi16ELi4EE"),
-    Gqa256Prefill { gate_idx: usize } @ GqaRope [3] => gate_idx ;
-        |t, u| t.for_gate(u, |gate_idx| H::Gqa256Prefill { gate_idx }, |g| format!("launch_qwen38_gqa_prefill_256_impl{g}E")),
+    Gqa256SparseDecode { gate_idx: usize, kv_idx: usize } @ GqaRope [9] => gate_idx * 3 + kv_idx ;
+        |t, u| t.for_gate_kv(u, |gate_idx, kv_idx| H::Gqa256SparseDecode { gate_idx, kv_idx }, |g, kv| format!("launch_qwen38_gqa_sparse_decode_256_impl{g}Li{GQA256_SPLITS}ELNS_11KvQuantModeE{kv}EE")),
+    Gqa256SparseDecodeSplitS1 { kv_idx: usize } @ GqaRope [3] => kv_idx ;
+        |t, u| t.for_kv(u, |kv_idx| H::Gqa256SparseDecodeSplitS1 { kv_idx }, |kv| format!("launch_qwen38_gqa_sparse_decode_256_split_s1_implILi16ELi8ELNS_11KvQuantModeE{kv}EE")),
+    Gqa256SparseDecodeSplitS1Sub4 { kv_idx: usize } @ GqaRope [3] => kv_idx ;
+        |t, u| t.for_kv(u, |kv_idx| H::Gqa256SparseDecodeSplitS1Sub4 { kv_idx }, |kv| format!("launch_qwen38_gqa_sparse_decode_256_split_s1_implILi16ELi4ELNS_11KvQuantModeE{kv}EE")),
+    Gqa256UsmSparseDecode { gate_idx: usize, kv_idx: usize } @ GqaRope [9] => gate_idx * 3 + kv_idx ;
+        |t, u| t.for_gate_kv(u, |gate_idx, kv_idx| H::Gqa256UsmSparseDecode { gate_idx, kv_idx }, |g, kv| format!("launch_qwen38_gqa_usm_sparse_decode_256_impl{g}Li{GQA256_SPLITS}ELNS_11KvQuantModeE{kv}EE")),
+    Gqa256UsmSparseDecodeSplitS1 { kv_idx: usize } @ GqaRope [3] => kv_idx ;
+        |t, u| t.for_kv(u, |kv_idx| H::Gqa256UsmSparseDecodeSplitS1 { kv_idx }, |kv| format!("launch_qwen38_gqa_usm_sparse_decode_256_split_s1_implILi16ELi8ELNS_11KvQuantModeE{kv}EE")),
+    Gqa256UsmSparseDecodeSplitS1Sub4 { kv_idx: usize } @ GqaRope [3] => kv_idx ;
+        |t, u| t.for_kv(u, |kv_idx| H::Gqa256UsmSparseDecodeSplitS1Sub4 { kv_idx }, |kv| format!("launch_qwen38_gqa_usm_sparse_decode_256_split_s1_implILi16ELi4ELNS_11KvQuantModeE{kv}EE")),
+    Gqa256Prefill { gate_idx: usize, kv_idx: usize } @ GqaRope [9] => gate_idx * 3 + kv_idx ;
+        |t, u| t.for_gate_kv(u, |gate_idx, kv_idx| H::Gqa256Prefill { gate_idx, kv_idx }, |g, kv| format!("launch_qwen38_gqa_prefill_256_impl{g}LNS_11KvQuantModeE{kv}EE")),
 
     // NormsRope
     RmsnormFast { idx: usize } @ NormsRope [4] => idx ;
         |t, u| t.for_pairs(u, &RMS_FAST, |idx| H::RmsnormFast { idx }, |th, mc| format!("launch_rmsnorm_fastILi{th}ELi{mc}EE")),
     RmsnormGeneric @ NormsRope ; sub1!(H::RmsnormGeneric, "launch_rmsnormERN"),
     ResidualAddF16 @ NormsRope ; pred1!(H::ResidualAddF16, "_ZTS_mock_launch_residual_add_f16_nd_itemILi1EEEE_", |k| is_esimd_sub(k, "launch_residual_add_f16") && k.name.contains("nd_itemILi1EEEE_")),
-    FusedQknormRopeKvwrite { has_qk_norm: bool, is_q4: bool } @ NormsRope [4] => (has_qk_norm as usize) * 2 + is_q4 as usize ; |t, u| {
-        for has_qk_norm in [false, true] {
-            for is_q4 in [false, true] {
-                t.sub(H::FusedQknormRopeKvwrite { has_qk_norm, is_q4 }, u, &format!("launch_fused_qknorm_rope_kvwrite_implILb0ELb{}ELb{}EE", usize::from(has_qk_norm), usize::from(is_q4)));
-            }
-        }
-    },
+    FusedQknormRopeKvwrite { has_qk_norm: bool, kv_idx: usize } @ NormsRope [6] => (has_qk_norm as usize) * 3 + kv_idx ;
+        |t, u| t.for_bool_kv(u, |has_qk_norm, kv_idx| H::FusedQknormRopeKvwrite { has_qk_norm, kv_idx }, |b, kv| format!("launch_fused_qknorm_rope_kvwrite_implILb0ELb{b}ELNS_11KvQuantModeE{kv}EE")),
     CaptureAuxSlice @ NormsRope ; pred1!(H::CaptureAuxSlice, "_ZTS_mock_launch_capture_aux_slice_nd_itemILi2EEEE_", |k| is_esimd_sub(k, "launch_capture_aux_slice") && k.name.contains("nd_itemILi2EEEE_")),
     Eagle3DualRmsnormConcatFast { idx: usize } @ NormsRope [4] => idx ;
         |t, u| t.for_pairs(u, &RMS_FAST, |idx| H::Eagle3DualRmsnormConcatFast { idx }, |th, mc| format!("launch_eagle3_dual_rmsnorm_concat_fastILi{th}ELi{mc}EE")),
@@ -391,12 +392,12 @@ hot_kernels! {
     Dflash2SelectorGates @ Dflash2 ; sub1!(H::Dflash2SelectorGates, "launch_dflash2_selector_gatesERN"),
 
     // FlashAttn
-    GqaFlashDecodingSlm { sk_idx: usize, is_q4: bool } @ FlashAttn [6] => sk_idx * 2 + is_q4 as usize ;
-        |t, u| t.for_sk_bool(u, &SK_FLASH, |sk_idx, is_q4| H::GqaFlashDecodingSlm { sk_idx, is_q4 }, |sk, b| format!("launch_gqa_flash_decoding_slmILi{sk}ELb{b}EE")),
-    GqaGroupFlashDecoding { gqa_idx: usize, is_q4: bool } @ FlashAttn [6] => gqa_idx * 2 + is_q4 as usize ;
-        |t, u| t.for_sk_bool(u, &GQA_FLASH, |gqa_idx, is_q4| H::GqaGroupFlashDecoding { gqa_idx, is_q4 }, |gqa, b| format!("launch_gqa_group_flash_decodingILi{gqa}ELi8ELb{b}EE")),
-    GqaXmxPrefill128 { is_q4: bool } @ FlashAttn [2] => is_q4 as usize ;
-        |t, u| t.for_bool(u, |is_q4| H::GqaXmxPrefill128 { is_q4 }, |b| format!("xmx_prefill_forward_implILb{b}EE")),
+    GqaFlashDecodingSlm { sk_idx: usize, kv_idx: usize } @ FlashAttn [9] => sk_idx * 3 + kv_idx ;
+        |t, u| t.for_sk_kv(u, &SK_FLASH, |sk_idx, kv_idx| H::GqaFlashDecodingSlm { sk_idx, kv_idx }, |sk, kv| format!("launch_gqa_flash_decoding_slmILi{sk}ELNS_11KvQuantModeE{kv}EE")),
+    GqaGroupFlashDecoding { gqa_idx: usize, kv_idx: usize } @ FlashAttn [9] => gqa_idx * 3 + kv_idx ;
+        |t, u| t.for_sk_kv(u, &GQA_FLASH, |gqa_idx, kv_idx| H::GqaGroupFlashDecoding { gqa_idx, kv_idx }, |gqa, kv| format!("launch_gqa_group_flash_decodingILi{gqa}ELi8ELNS_11KvQuantModeE{kv}EE")),
+    GqaXmxPrefill128 { kv_idx: usize } @ FlashAttn [3] => kv_idx ;
+        |t, u| t.for_kv(u, |kv_idx| H::GqaXmxPrefill128 { kv_idx }, |kv| format!("xmx_prefill_forward_implILNS_11KvQuantModeE{kv}EE")),
 
     // SwaAttn
     SwaAttnDecode { sk_idx: usize, use_proj: bool } @ SwaAttn [8] => sk_idx * 2 + use_proj as usize ;
@@ -730,6 +731,53 @@ impl<'a> HotTable<'a> {
         for (gate_idx, (gc, gf)) in GATES.into_iter().enumerate() {
             let g = format!("ILNS_12AttnGateTypeE{gc}ELb{gf}E");
             self.sub(key(gate_idx), u, &pat(&g));
+        }
+    }
+
+    fn for_kv(&mut self, u: U, key: impl Fn(usize) -> H, pat: impl Fn(usize) -> String) {
+        for kv_idx in 0..3 {
+            self.sub(key(kv_idx), u, &pat(kv_idx));
+        }
+    }
+
+    fn for_bool_kv(
+        &mut self,
+        u: U,
+        key: impl Fn(bool, usize) -> H,
+        pat: impl Fn(usize, usize) -> String,
+    ) {
+        for b in [false, true] {
+            for kv_idx in 0..3 {
+                self.sub(key(b, kv_idx), u, &pat(usize::from(b), kv_idx));
+            }
+        }
+    }
+
+    fn for_sk_kv(
+        &mut self,
+        u: U,
+        sks: &[i32],
+        key: impl Fn(usize, usize) -> H,
+        pat: impl Fn(i32, usize) -> String,
+    ) {
+        for (sk_idx, &sk) in sks.iter().enumerate() {
+            for kv_idx in 0..3 {
+                self.sub(key(sk_idx, kv_idx), u, &pat(sk, kv_idx));
+            }
+        }
+    }
+
+    fn for_gate_kv(
+        &mut self,
+        u: U,
+        key: impl Fn(usize, usize) -> H,
+        pat: impl Fn(&str, usize) -> String,
+    ) {
+        for (gate_idx, (gc, gf)) in GATES.into_iter().enumerate() {
+            let g = format!("ILNS_12AttnGateTypeE{gc}ELb{gf}E");
+            for kv_idx in 0..3 {
+                self.sub(key(gate_idx, kv_idx), u, &pat(&g, kv_idx));
+            }
         }
     }
 

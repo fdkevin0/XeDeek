@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::attn_ops::{AttnGateType, AttnKernels};
+use crate::attn_ops::{AttnGateType, AttnKernels, KvQuantMode};
 use crate::catalog::{ComputeSink, KernelCatalog};
 use crate::cmdlist::{measure_d2d_copy_bandwidth_gb_s, ImmediateList, L0Runtime};
 use crate::context::L0Context;
@@ -591,7 +591,8 @@ impl ProbeRunner<'_> {
                     n_kv_heads: 2,
                     ..Default::default()
                 };
-                attn.gqa_decode_256_split(l, &p, AttnGateType::Sigmoid, sc, ev1, ev2, &[])
+                let (g, kv) = (AttnGateType::Sigmoid, KvQuantMode::Q8_0);
+                attn.gqa_decode_256_split(l, &p, g, kv, sc, ev1, ev2, &[])
             },
         )?;
         qsa.correctness = Some(verify_qsa_gqa_decode_256_split(self.rt, self.cat, pos)?);
@@ -997,7 +998,14 @@ pub fn verify_qsa_gqa_decode_256_split(
         ..Default::default()
     };
     run_sync(rt, |list| {
-        attn.gqa_decode_256(list, &base, AttnGateType::Sigmoid, None, &[])?;
+        attn.gqa_decode_256(
+            list,
+            &base,
+            AttnGateType::Sigmoid,
+            KvQuantMode::Q8_0,
+            None,
+            &[],
+        )?;
         let split = Gqa256Params {
             out: fast_out.device_addr(),
             ..base
@@ -1006,6 +1014,7 @@ pub fn verify_qsa_gqa_decode_256_split(
             list,
             &split,
             AttnGateType::Sigmoid,
+            KvQuantMode::Q8_0,
             split_scratch.device_addr(),
             None,
             None,

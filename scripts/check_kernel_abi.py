@@ -14,7 +14,11 @@ ENUM_CHECKS = (
         "crates/xedeek-core/src/roles.rs",
         {"kNone": "None", "kSwish": "Swish", "kSigmoid": "Sigmoid"},
     ),
-    ("KvQuantMode", "crates/xedeek-core/src/quant/kv_q4.rs", {"kQ8_0": "Q8_0", "kQ4_0": "Q4_0"}),
+    (
+        "KvQuantMode",
+        "crates/xedeek-core/src/quant/kv_q4.rs",
+        {"kQ8_0": "Q8_0", "kQ4_0": "Q4_0", "kK8V4": "K8V4"},
+    ),
 )
 _FP4_PAIRS = (
     ("kGroupSize", "GROUP_SIZE"),

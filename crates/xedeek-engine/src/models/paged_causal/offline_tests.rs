@@ -139,7 +139,7 @@ struct PagedHarness {
     ws: PagedCausalWsSlices,
     kv_layers: Vec<PagedKvLayer>,
     pt_addrs: [u64; 2],
-    kv_is_q4: bool,
+    kv_quant: KvQuantMode,
     rope: (u64, u64),
     gdn: ([u64; 2], [u64; 2]),
     layers: Vec<PagedLayerWeights>,
@@ -195,7 +195,7 @@ impl PagedHarness {
             ws,
             kv_layers,
             pt_addrs,
-            kv_is_q4: false,
+            kv_quant: KvQuantMode::Q8_0,
             rope,
             gdn,
             layers,
@@ -212,7 +212,7 @@ impl PagedHarness {
             ws: &self.ws,
             nvfp4_seq: None,
             rope_addrs: self.rope,
-            kv: PagedKvView::from_parts(&self.kv_layers, &self.pt_addrs, self.kv_is_q4),
+            kv: PagedKvView::from_parts(&self.kv_layers, &self.pt_addrs, self.kv_quant),
             gdn_conv_addrs: &self.gdn.0,
             gdn_rec_addrs: &self.gdn.1,
             spec_rollback: None,
@@ -255,14 +255,21 @@ fn qwen3_dense_modes_and_strict_boundaries() {
         "gqa_flash_decoding fused_gate_up_silu",
         "xmx_prefill"
     );
-    h.kv_is_q4 = true;
+    h.kv_quant = KvQuantMode::Q4_0;
     check_run!(
         h.env,
         h.sgl(4, 12, MoePass::Verify),
         "gqa_flash_decoding fused_gate_up_silu_verify",
         ""
     );
-    h.kv_is_q4 = false;
+    h.kv_quant = KvQuantMode::K8V4;
+    check_run!(
+        h.env,
+        h.sgl(1, 12, MoePass::Decode),
+        "KvQuantModeE2 gqa_flash_decoding",
+        ""
+    );
+    h.kv_quant = KvQuantMode::Q8_0;
     check_run!(
         h.env,
         h.sgl(16, 0, MoePass::Prefill),
@@ -329,6 +336,21 @@ fn qwen38_dense_modes_strict() {
         "gdn_chunked_prefill gqa_prefill_256",
         "gqa_decode_256"
     );
+    h.kv_quant = KvQuantMode::Q4_0;
+    check_run!(
+        h.env,
+        h.sgl(1, 10, MoePass::Decode),
+        "KvQuantModeE1 gqa_decode_256",
+        "gqa_prefill_256"
+    );
+    h.kv_quant = KvQuantMode::K8V4;
+    check_run!(
+        h.env,
+        h.sgl(16, 0, MoePass::Prefill),
+        "KvQuantModeE2 gqa_prefill_256",
+        "gqa_decode_256"
+    );
+    h.kv_quant = KvQuantMode::Q8_0;
     check_run!(
         h.env,
         h.run(

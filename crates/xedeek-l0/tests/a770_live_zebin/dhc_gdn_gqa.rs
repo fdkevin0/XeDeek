@@ -1,10 +1,11 @@
 use std::rc::Rc;
 
+use half::f16;
 use xedeek_l0::{
     AttnGateType, AttnKernels, DhcWeightFormat, GdnAbConv1dSiluParams, GdnConv1dArgs, GdnKernels,
     GdnRestoreReplay36lParams, Gqa256Params, GqaSparseDecode256Params, GqaUsmSparseDecode256Params,
-    MiscKernels, PagedKvBufs, QknormPropeKvwriteParams, QknormPropeKvwriteWithIdxParams,
-    QsaIndexerPrepQkParams,
+    KvQuantMode, MiscKernels, PagedKvBufs, QknormPropeKvwriteParams,
+    QknormPropeKvwriteWithIdxParams, QsaIndexerPrepQkParams,
 };
 
 use crate::harness::{
@@ -140,14 +141,14 @@ fn live_a770_family5_qwen38_qknorm_prope_and_gqa_decode() {
                 kv,
                 (pos as i32, NH, NKV),
             );
-            attn.qknorm_prope_kvwrite(c, &p, m as i32, None, &[])
+            attn.qknorm_prope_kvwrite(c, &p, m as i32, KvQuantMode::Q8_0, None, &[])
                 .unwrap();
         }
         let gqa = pod!(Gqa256Params;
             q_rot = d_q_rot, attn_gate = d_gate, k_pages = kv.k_pages, k_scales = kv.k_scales,
             v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = kv.page_table, out = d_attn_out.addr,
             m = 1, pos_start_imm = PREFILL_M as i32, n_heads = NH as i32, n_kv_heads = NKV as i32);
-        attn.gqa_decode_256(c, &gqa, AttnGateType::Sigmoid, None, &[])
+        attn.gqa_decode_256(c, &gqa, AttnGateType::Sigmoid, KvQuantMode::Q8_0, None, &[])
             .unwrap();
     }
     let exp = ref_qwen38_qknorm_prope_and_gqa_decode(
@@ -406,7 +407,7 @@ fn live_qwen38_qknorm_prope_kvwrite_with_idx_parity() {
             k_idx_cache = d_ki_u.addr, m = m, pos_start_imm = pos_start, compress = 4, eps = 1e-6);
         {
             let (attn, c) = (AttnKernels::new(&g.catalog), g.rt.compute().unwrap());
-            attn.qknorm_prope_kvwrite_with_idx(c, &fused, None, &[])
+            attn.qknorm_prope_kvwrite_with_idx(c, &fused, KvQuantMode::Q8_0, None, &[])
                 .unwrap();
             attn.qknorm_prope_kvwrite(
                 c,
@@ -419,6 +420,7 @@ fn live_qwen38_qknorm_prope_kvwrite_with_idx_parity() {
                     (pos_start, NH, NKV),
                 ),
                 m,
+                KvQuantMode::Q8_0,
                 None,
                 &[],
             )
@@ -522,22 +524,25 @@ fn live_a770_gqa_sparse_split_parity() {
         );
         {
             let (attn, s) = (AttnKernels::new(&g.catalog), g.rt.compute().unwrap());
-            attn.gqa_sparse_decode_256(s, &sp, gate, None, &[]).unwrap();
+            attn.gqa_sparse_decode_256(s, &sp, gate, KvQuantMode::Q8_0, None, &[])
+                .unwrap();
             attn.gqa_sparse_decode_256_split(
                 s,
                 &pod!(GqaSparseDecode256Params; ..sp; out = d_out_spl.addr),
                 gate,
+                KvQuantMode::Q8_0,
                 d_scratch,
                 None,
                 &[],
             )
             .unwrap();
-            attn.gqa_usm_sparse_decode_256(s, &usm, gate, None, &[])
+            attn.gqa_usm_sparse_decode_256(s, &usm, gate, KvQuantMode::Q8_0, None, &[])
                 .unwrap();
             attn.gqa_usm_sparse_decode_256_split(
                 s,
                 &pod!(GqaUsmSparseDecode256Params; ..usm; out = d_u_spl.addr),
                 gate,
+                KvQuantMode::Q8_0,
                 d_scratch,
                 None,
                 &[],
@@ -724,5 +729,265 @@ fn live_a770_qwen4_dhc_verify_rows_match_decode() {
             assert_rows_match_single(&format!("DHC M={m}, {name}"), &single[i], &results[i]);
         }
     }
+    g.finish();
+}
+
+fn dequant_kv_slot256(
+    pages_u8: &[u8],
+    scales_f16: &[f16],
+    slot_off: usize,
+    is_q4: bool,
+) -> Vec<f32> {
+    if !is_q4 {
+        let sc = scales_f16[slot_off].to_f32();
+        return pages_u8[slot_off * 256..(slot_off + 1) * 256]
+            .iter()
+            .map(|&q| f32::from(q as i8) * sc)
+            .collect();
+    }
+    let sz: Vec<f32> = scales_f16[slot_off * 16..(slot_off + 1) * 16]
+        .iter()
+        .map(|h| h.to_f32())
+        .collect();
+    let p = &pages_u8[slot_off * 128..(slot_off + 1) * 128];
+    let mut out = vec![0.0f32; 256];
+    for blk in 0..2 {
+        let (pb, sb, db) = (blk * 64, blk * 8, blk * 128);
+        for i in 0..32 {
+            out[db + i] = f32::from(p[pb + i] & 0x0F) * sz[sb] + sz[sb + 4];
+            out[db + 32 + i] = f32::from(p[pb + 32 + i] & 0x0F) * sz[sb + 1] + sz[sb + 5];
+            out[db + 64 + i] = f32::from((p[pb + i] >> 4) & 0x0F) * sz[sb + 2] + sz[sb + 6];
+            out[db + 96 + i] = f32::from((p[pb + 32 + i] >> 4) & 0x0F) * sz[sb + 3] + sz[sb + 7];
+        }
+    }
+    out
+}
+
+fn check_gqa256_lowbit_mode(g: &mut GpuTestCtx, kv_quant: KvQuantMode) {
+    const NH: usize = 16;
+    const NKV: usize = 2;
+    const HD: usize = 256;
+    const PREFILL_M: usize = 16;
+    const SEQ_LEN: usize = PREFILL_M + 1;
+    const Q_DIM: usize = NH * HD;
+    const QKV_DIM: usize = (NH + 2 * NKV) * HD;
+    const GUARD_PAGES: usize = 3; // physical page 0 is zero-guarded; page_table = [2, 1]
+
+    let (k_q4, v_q4) = (kv_quant.k_is_q4(), kv_quant.v_is_q4());
+    let (qkv_seq, gate_seq) = (
+        f16_vec(SEQ_LEN * QKV_DIM, 13, 0.9),
+        f16_vec(SEQ_LEN * Q_DIM, 733, 1.2),
+    );
+    let (q_norm, k_norm) = (f32_vec(HD, 5, 0.25, 0.9), f32_vec(HD, 61, 0.25, 0.9));
+    let cos: Vec<f32> = (0..SEQ_LEN * 32).map(|i| (i as f32 * 0.05).cos()).collect();
+    let sin: Vec<f32> = (0..SEQ_LEN * 32).map(|i| (i as f32 * 0.05).sin()).collect();
+    let pt = [2i32, 1];
+    let (k_pb, k_sb) = (
+        GUARD_PAGES * NKV * 64 * if k_q4 { 128 } else { 256 },
+        GUARD_PAGES * NKV * 64 * if k_q4 { 32 } else { 2 },
+    );
+    let (v_pb, v_sb) = (
+        GUARD_PAGES * NKV * 64 * if v_q4 { 128 } else { 256 },
+        GUARD_PAGES * NKV * 64 * if v_q4 { 32 } else { 2 },
+    );
+
+    let (d_qkv, d_gate, d_qn, d_kn) = (
+        g.up(&qkv_seq),
+        g.up(&gate_seq),
+        g.up(&q_norm),
+        g.up(&k_norm),
+    );
+    let (d_cos, d_sin, d_pt) = (g.up(&cos), g.up(&sin), g.upload(&pt));
+    let (d_q_rot, d_pf_out) = (
+        g.alloc_zeroed(SEQ_LEN * Q_DIM * 2),
+        g.alloc_zeroed(PREFILL_M * Q_DIM * 2),
+    );
+    let [d_dec_out, d_split_out, d_sp_out, d_sp_split_out, d_pf_chk] =
+        [Q_DIM * 2; 5].map(|b| g.alloc_zeroed(b));
+    let (d_kp, d_ks, d_vp, d_vs) = (
+        g.alloc_zeroed(k_pb),
+        g.alloc_zeroed(k_sb),
+        g.alloc_zeroed(v_pb),
+        g.alloc_zeroed(v_sb),
+    );
+    let d_scratch = g
+        .alloc_zeroed(AttnKernels::gqa_decode_256_split_scratch_bytes(1, NH))
+        .addr;
+    let slots: Vec<i32> = (0..SEQ_LEN as i32).collect();
+    let (d_slots, d_counts) = (g.up(&slots), g.up(&[SEQ_LEN as i32]));
+    let kv = paged_kv(d_kp.addr, d_ks.addr, d_vp.addr, d_vs.addr, d_pt.addr);
+    let last_off = (PREFILL_M * Q_DIM * 2) as u64;
+    let pf_last_off = ((PREFILL_M - 1) * Q_DIM * 2) as u64;
+    {
+        let (attn, c) = (AttnKernels::new(&g.catalog), g.rt.compute().unwrap());
+        let wr_pf = qknorm_prope_params(
+            d_qkv,
+            (d_qn, d_kn),
+            (d_cos, d_sin),
+            d_q_rot.addr,
+            kv,
+            (0, NH, NKV),
+        );
+        attn.qknorm_prope_kvwrite(c, &wr_pf, PREFILL_M as i32, kv_quant, None, &[])
+            .unwrap();
+        let pf = pod!(Gqa256Params;
+            q_rot = d_q_rot.addr, attn_gate = d_gate, k_pages = kv.k_pages, k_scales = kv.k_scales,
+            v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = kv.page_table, out = d_pf_out.addr,
+            m = PREFILL_M as i32, pos_start_imm = 0, n_heads = NH as i32, n_kv_heads = NKV as i32);
+        attn.gqa_prefill_256(c, &pf, AttnGateType::Sigmoid, kv_quant)
+            .unwrap();
+        let pf_dec = pod!(Gqa256Params; ..pf;
+            q_rot = d_q_rot.addr + pf_last_off, attn_gate = d_gate + pf_last_off,
+            out = d_pf_chk.addr, m = 1, pos_start_imm = (PREFILL_M - 1) as i32);
+        attn.gqa_decode_256(c, &pf_dec, AttnGateType::Sigmoid, kv_quant, None, &[])
+            .unwrap();
+        let wr_dec = qknorm_prope_params(
+            d_qkv + (PREFILL_M * QKV_DIM * 2) as u64,
+            (d_qn, d_kn),
+            (d_cos, d_sin),
+            d_q_rot.addr + last_off,
+            kv,
+            (PREFILL_M as i32, NH, NKV),
+        );
+        attn.qknorm_prope_kvwrite(c, &wr_dec, 1, kv_quant, None, &[])
+            .unwrap();
+        let dec = pod!(Gqa256Params; ..pf;
+            q_rot = d_q_rot.addr + last_off, attn_gate = d_gate + last_off,
+            out = d_dec_out.addr, m = 1, pos_start_imm = PREFILL_M as i32);
+        attn.gqa_decode_256(c, &dec, AttnGateType::Sigmoid, kv_quant, None, &[])
+            .unwrap();
+        attn.gqa_decode_256_split(
+            c,
+            &pod!(Gqa256Params; ..dec; out = d_split_out.addr),
+            AttnGateType::Sigmoid,
+            kv_quant,
+            d_scratch,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        let sp = SparseKvFixture::sparse_params(
+            kv,
+            (d_q_rot.addr + last_off, d_gate + last_off, d_sp_out.addr),
+            (d_slots, d_counts),
+            (1, NH, NKV, SEQ_LEN),
+        );
+        attn.gqa_sparse_decode_256(c, &sp, AttnGateType::Sigmoid, kv_quant, None, &[])
+            .unwrap();
+        attn.gqa_sparse_decode_256_split(
+            c,
+            &pod!(GqaSparseDecode256Params; ..sp; out = d_sp_split_out.addr),
+            AttnGateType::Sigmoid,
+            kv_quant,
+            d_scratch,
+            None,
+            &[],
+        )
+        .unwrap();
+    }
+    g.sync();
+
+    // Verify page_table integrity and zero OOB corruption on unmapped physical page 0.
+    assert_eq!(
+        g.download::<i32>(d_pt, 2),
+        pt,
+        "{kv_quant} page_table corrupted"
+    );
+    let (k_pg, v_pg) = (g.download_bytes(d_kp, k_pb), g.download_bytes(d_vp, v_pb));
+    let (k_sc, v_sc) = (
+        g.download::<f16>(d_ks, k_sb / 2),
+        g.download::<f16>(d_vs, v_sb / 2),
+    );
+    assert!(k_pg[..k_pb / GUARD_PAGES].iter().all(|&b| b == 0));
+    assert!(v_pg[..v_pb / GUARD_PAGES].iter().all(|&b| b == 0));
+    assert!(k_sc[..k_sc.len() / GUARD_PAGES]
+        .iter()
+        .all(|h| h.to_bits() == 0));
+    assert!(v_sc[..v_sc.len() / GUARD_PAGES]
+        .iter()
+        .all(|h| h.to_bits() == 0));
+
+    // Verify dequantized V slot on physical page 2 (`pt[0] == 2`, token `PREFILL_M`) matches input V.
+    let v_ref: Vec<f32> = qkv_seq
+        [PREFILL_M * QKV_DIM + (NH + NKV) * HD..PREFILL_M * QKV_DIM + (NH + NKV + 1) * HD]
+        .iter()
+        .map(|h| h.to_f32())
+        .collect();
+    let v_slot = (2 * NKV) * 64 + PREFILL_M;
+    assert_parity(
+        &format!("gqa256_{kv_quant}_v_dequant"),
+        &dequant_kv_slot256(&v_pg, &v_sc, v_slot, v_q4),
+        &v_ref,
+        0.22,
+        0.995,
+    );
+
+    // Compare decode output against FP32 CPU reference and cross-check split/sparse/prefill paths.
+    let exp = ref_qwen38_qknorm_prope_and_gqa_decode(
+        &qkv_seq,
+        &gate_seq[PREFILL_M * Q_DIM..(PREFILL_M + 1) * Q_DIM],
+        &q_norm,
+        &k_norm,
+        &cos,
+        &sin,
+        SEQ_LEN,
+        NH,
+        NKV,
+        1e-6,
+    );
+    let (tol, min_cos) = if kv_quant == KvQuantMode::K8V4 {
+        (0.08, 0.996)
+    } else {
+        (0.14, 0.992)
+    };
+    g.sync_assert_f16(
+        &format!("gqa256_{kv_quant}_decode"),
+        d_dec_out,
+        &exp,
+        tol,
+        min_cos,
+    );
+    g.assert_f16_pair(
+        &format!("gqa256_{kv_quant}_split"),
+        d_split_out,
+        d_dec_out,
+        Q_DIM,
+        3e-3,
+        0.99999,
+    );
+    g.assert_f16_pair(
+        &format!("gqa256_{kv_quant}_sparse"),
+        d_sp_out,
+        d_dec_out,
+        Q_DIM,
+        3e-3,
+        0.99999,
+    );
+    g.assert_f16_pair(
+        &format!("gqa256_{kv_quant}_sparse_split"),
+        d_sp_split_out,
+        d_dec_out,
+        Q_DIM,
+        3e-3,
+        0.99999,
+    );
+    let pf_all = g.download_f16(d_pf_out, PREFILL_M * Q_DIM);
+    let pf_chk = g.download_f16(d_pf_chk, Q_DIM);
+    assert_parity(
+        &format!("gqa256_{kv_quant}_prefill_last"),
+        &pf_all[(PREFILL_M - 1) * Q_DIM..],
+        &pf_chk,
+        3e-3,
+        0.99999,
+    );
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn live_a770_gqa256_q4_and_k8v4_kvwrite_decode_split_prefill_parity() {
+    let mut g = GpuTestCtx::new();
+    check_gqa256_lowbit_mode(&mut g, KvQuantMode::Q4_0);
+    check_gqa256_lowbit_mode(&mut g, KvQuantMode::K8V4);
     g.finish();
 }

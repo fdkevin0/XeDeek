@@ -198,13 +198,15 @@ inline sycl::event launch_rmsnorm_fast(sycl::queue& q, const sycl::half* x, cons
       });
 }
 
-template <bool kHasQkNorm, bool kIsQ4>
+template <bool kHasQkNorm, KvQuantMode kKvQuant>
 ESIMD_INLINE void fused_qknorm_rope_kvwrite_head(
     sycl::nd_item<2> item, int total_heads, const int32_t* pos_start_dev, int pos_start_imm,
     const sycl::half* qkv, int qkv_dim, int n_heads, const float* q_norm, const float* rope_cos,
     const float* rope_sin, float eps, sycl::half* q_out, int q_dim, int n_kv_heads,
     const float* k_norm, const int32_t* page_table, int8_t* k_pages, sycl::half* k_scales,
     int kv_dim, int8_t* v_pages, sycl::half* v_scales) {
+  constexpr bool kKIsQ4 = (kKvQuant == KvQuantMode::kQ4_0);
+  constexpr bool kVIsQ4 = (kKvQuant != KvQuantMode::kQ8_0);
   const int h = static_cast<int>(item.get_global_id(1));
   if (h >= total_heads) return;
   const int tok = static_cast<int>(item.get_group(0));
@@ -243,19 +245,19 @@ ESIMD_INLINE void fused_qknorm_rope_kvwrite_head(
       load_qknorm_rope_head128<false>(qkv_row + q_dim + kvh * kHeadDim, nullptr, rope_cos, rope_sin,
                                       pos, 0.0f, r0, r1);
     }
-    quantize_store_paged_kv_head128<kIsQ4>(r0, r1, page_table, pos, kvh, n_kv_heads, k_pages,
-                                           k_scales);
+    quantize_store_paged_kv_head128<kKIsQ4>(r0, r1, page_table, pos, kvh, n_kv_heads, k_pages,
+                                            k_scales);
   } else {
     const int kvh = h - n_heads - n_kv_heads;
     auto vh = esimd::block_load<sycl::half, kHeadDim>(qkv_row + q_dim + kv_dim + kvh * kHeadDim,
                                                       kLoadProps);
-    quantize_store_paged_kv_head128<kIsQ4>(vh.select<kHalfDim, 1>(0),
-                                           vh.select<kHalfDim, 1>(kHalfDim), page_table, pos, kvh,
-                                           n_kv_heads, v_pages, v_scales);
+    quantize_store_paged_kv_head128<kVIsQ4>(vh.select<kHalfDim, 1>(0),
+                                            vh.select<kHalfDim, 1>(kHalfDim), page_table, pos, kvh,
+                                            n_kv_heads, v_pages, v_scales);
   }
 }
 
-template <bool kHasKvWindow, bool kHasQkNorm = true, bool kIsQ4 = false>
+template <bool kHasKvWindow, bool kHasQkNorm = true, KvQuantMode kKvQuant = KvQuantMode::kQ8_0>
 inline sycl::event launch_fused_qknorm_rope_kvwrite_impl(
     sycl::queue& q, const sycl::half* qkv, const float* q_norm, const float* k_norm,
     const float* rope_cos, const float* rope_sin, sycl::half* q_out, int8_t* k_pages,
@@ -297,7 +299,7 @@ inline sycl::event launch_fused_qknorm_rope_kvwrite_impl(
       kHasQkNorm ? eps : 0.0f,
   };
   return q.parallel_for(grid, [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-    fused_qknorm_rope_kvwrite_head<kHasQkNorm, kIsQ4>(
+    fused_qknorm_rope_kvwrite_head<kHasQkNorm, kKvQuant>(
         item, p.total_heads, p.pos_start_dev, p.pos_start_imm,
         static_cast<const sycl::half*>(p.qkv), p.qkv_dim, p.n_heads, p.q_norm, p.rope_cos,
         p.rope_sin, p.eps, static_cast<sycl::half*>(p.q_out), p.q_dim, p.n_kv_heads, p.k_norm,
@@ -390,14 +392,16 @@ sycl::event launch_rmsnorm(sycl::queue& q, const sycl::half* x, const float* wei
 }
 
 void anchor_norms_rope_kernels(void (**out)()) {
-  *out++ = reinterpret_cast<void (*)()>(
-      &detail::launch_fused_qknorm_rope_kvwrite_impl<false, false, false>);
-  *out++ = reinterpret_cast<void (*)()>(
-      &detail::launch_fused_qknorm_rope_kvwrite_impl<false, true, false>);
-  *out++ = reinterpret_cast<void (*)()>(
-      &detail::launch_fused_qknorm_rope_kvwrite_impl<false, false, true>);
-  *out++ = reinterpret_cast<void (*)()>(
-      &detail::launch_fused_qknorm_rope_kvwrite_impl<false, true, true>);
+  auto anchor_kv = [&](auto kv_tag) {
+    constexpr KvQuantMode kKv = decltype(kv_tag)::value;
+    *out++ = reinterpret_cast<void (*)()>(
+        &detail::launch_fused_qknorm_rope_kvwrite_impl<false, false, kKv>);
+    *out++ = reinterpret_cast<void (*)()>(
+        &detail::launch_fused_qknorm_rope_kvwrite_impl<false, true, kKv>);
+  };
+  anchor_kv(std::integral_constant<KvQuantMode, KvQuantMode::kQ8_0>{});
+  anchor_kv(std::integral_constant<KvQuantMode, KvQuantMode::kQ4_0>{});
+  anchor_kv(std::integral_constant<KvQuantMode, KvQuantMode::kK8V4>{});
 }
 
 sycl::event launch_capture_aux_slice(sycl::queue& q, const sycl::half* residual,

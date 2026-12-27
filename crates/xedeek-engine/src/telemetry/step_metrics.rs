@@ -69,14 +69,13 @@ impl PrecomputedStepBytes {
             (cfg.num_full_attn_layers() as usize).max(1) as u64,
             cfg.head_dim as usize,
         );
-        let per_ht = KvQ4G32Spec::data_bytes_per_head_token(kv_quant, hd) as u64
-            + KvQ4G32Spec::scale_halves_per_head_token(kv_quant, hd) as u64 * 2;
+        let per_ht = KvQ4G32Spec::kv_bytes_per_head_token(kv_quant, hd) as u64;
         let total_hot_slots: u64 = layer_hot_caps.iter().map(|&c| u64::from(c)).sum();
         Self {
             expert_bytes,
             trunk_pass_bytes: weight_vram_bytes.saturating_sub(total_hot_slots * expert_bytes),
             gdn_state_rw_bytes,
-            kv_bytes_per_tok: 2 * n_kv_l * u64::from(cfg.num_key_value_heads) * per_ht,
+            kv_bytes_per_tok: n_kv_l * u64::from(cfg.num_key_value_heads) * per_ht,
             qsa_vram_cap_tokens,
             qsa_budget: (cfg.mixer.qsa_budget as usize).max(1),
             embed_bytes_per_tok: u64::from(cfg.hidden_size) * 2,

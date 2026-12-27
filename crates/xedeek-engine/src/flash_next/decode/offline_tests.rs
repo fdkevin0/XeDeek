@@ -222,6 +222,7 @@ impl FlashLayerBackend for FlashHarness {
             ws: self.ws,
             nvfp4_seq: None,
             rope_addrs: (self.ws.rope_cos.addr(), self.ws.rope_sin.addr()),
+            kv_quant: KvQuantMode::Q8_0,
             gu_quant: ExpertQuant::W3A16G64,
             dn_quant: ExpertQuant::W4A16G128,
             d_slot_table: self.moe.0,

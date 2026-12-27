@@ -170,7 +170,14 @@ fn q8_gemm_roundtrip() {
 fn kv_q4_mode_parsing_and_sizing() {
     assert_eq!(KvQuantMode::from_str("q8").unwrap(), KvQuantMode::Q8_0);
     assert_eq!(KvQuantMode::from_str("q4").unwrap(), KvQuantMode::Q4_0);
+    assert_eq!(KvQuantMode::from_str("k8v4").unwrap(), KvQuantMode::K8V4);
+    assert_eq!(KvQuantMode::from_str("k8_v4").unwrap(), KvQuantMode::K8V4);
+    assert_eq!(KvQuantMode::K8V4.to_string(), "k8v4");
+    assert!(!KvQuantMode::K8V4.k_is_q4() && KvQuantMode::K8V4.v_is_q4());
+    assert!(KvQuantMode::Q4_0.k_is_q4() && KvQuantMode::Q4_0.v_is_q4());
+    assert!(!KvQuantMode::Q8_0.k_is_q4() && !KvQuantMode::Q8_0.v_is_q4());
     assert!(KvQuantMode::from_str("fp4").is_err());
+
     assert_eq!(
         KvQ4G32Spec::bytes_per_head_token(KvQuantMode::Q8_0, 128),
         130
@@ -178,6 +185,22 @@ fn kv_q4_mode_parsing_and_sizing() {
     assert_eq!(
         KvQ4G32Spec::bytes_per_head_token(KvQuantMode::Q4_0, 128),
         80
+    );
+    assert_eq!(
+        KvQ4G32Spec::kv_bytes_per_head_token(KvQuantMode::K8V4, 128),
+        210
+    );
+    assert_eq!(
+        KvQ4G32Spec::bytes_per_head_token(KvQuantMode::Q8_0, 256),
+        258
+    );
+    assert_eq!(
+        KvQ4G32Spec::bytes_per_head_token(KvQuantMode::Q4_0, 256),
+        160
+    );
+    assert_eq!(
+        KvQ4G32Spec::kv_bytes_per_head_token(KvQuantMode::K8V4, 256),
+        418
     );
 }
 

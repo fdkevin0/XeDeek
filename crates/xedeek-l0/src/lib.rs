@@ -73,7 +73,7 @@ pub use catalog::hot_kernels;
 pub use catalog::spirv_cache;
 pub use pack::{discovery, fat_binary, unit, zebin, zebin_pack};
 
-pub use attn_ops::{AttnGateType, AttnKernels, PagedKvBufs};
+pub use attn_ops::{AttnGateType, AttnKernels, KvQuantMode, PagedKvBufs};
 pub use catalog::{mock, AsL0Context, ComputeSink, KernelCatalog, KernelLoadOrigin};
 pub use cmdlist::{
     measure_d2d_copy_bandwidth_gb_s, D2dBandwidthReport, ImmediateList, KernelTimestampRecord,

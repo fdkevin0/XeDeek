@@ -6,6 +6,7 @@ pub(crate) mod moe;
 
 pub use batch::forward_batch_decode_slots;
 
+use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
     AttnGateType, ComputeSink, DevBufMut, DeviceArena, ImmediateList, KernelCatalog, PagedKvBufs,
@@ -145,7 +146,13 @@ fn run_sparse_qsa(
     (row, (qkv, idx_qk, k_idx)): (SparseAttnRow, (u64, u64, DevSlice)),
     host_mode: Option<(bool, bool)>,
 ) -> Result<(), EngineError> {
-    let (ws, rope, max_ctx, budget) = (m.ws, m.rope_addrs(), m.max_ctx, sparse_budget_for(m));
+    let (ws, rope, max_ctx, budget, kv_quant) = (
+        m.ws,
+        m.rope_addrs(),
+        m.max_ctx,
+        sparse_budget_for(m),
+        m.kv_quant,
+    );
     let (cat, w_arena, cfg) = (&m.catalog, &m.weight_arena, &m.config);
     let kv_write = move |list: &mut ImmediateList, dst: PagedKvBufs, run_idx: bool, bud: usize| {
         let (mi, pi) = (row.m as i32, row.pos_start as i32);
@@ -157,7 +164,7 @@ fn run_sparse_qsa(
             (qsa.q_norm, qsa.k_norm),
             rope,
             (qkv, row.q_rot),
-            dst,
+            (dst, kv_quant),
             None,
             (mi, pi),
         )?;
@@ -197,7 +204,7 @@ fn run_sparse_qsa(
             ws.gqa_split_scratch.addr(),
         );
         run_in_vram_sparse_qsa(
-            (cat, cfg),
+            (cat, cfg, kv_quant),
             m.runtime.compute()?,
             vram,
             sc,
@@ -385,6 +392,7 @@ pub(crate) struct FlashDispatchCtx<'a> {
     pub(crate) ws: WorkspaceSlices,
     pub(crate) nvfp4_seq: Option<&'a DenseNvfp4SeqBuf>,
     pub(crate) rope_addrs: (u64, u64),
+    pub(crate) kv_quant: KvQuantMode,
     pub(crate) gu_quant: ExpertQuant,
     pub(crate) dn_quant: ExpertQuant,
     pub(crate) d_slot_table: u64,
@@ -449,6 +457,7 @@ pub(crate) fn with_model_ctx<R>(
         ws: model.ws,
         nvfp4_seq: model.nvfp4_seq.as_ref(),
         rope_addrs,
+        kv_quant: model.kv_quant,
         gu_quant,
         dn_quant,
         d_slot_table,
@@ -861,7 +870,7 @@ pub(crate) fn dispatch_dense_qsa_attn<S: ComputeSink + ?Sized>(
         (qsa.q_norm, qsa.k_norm),
         ctx.rope_addrs,
         (qkv_addr, q_rot_addr),
-        kv,
+        (kv, ctx.kv_quant),
         idx,
         (m, pos_start),
     )?;
@@ -869,7 +878,7 @@ pub(crate) fn dispatch_dense_qsa_attn<S: ComputeSink + ?Sized>(
         ctx.catalog,
         sink,
         ctx.cfg,
-        kv,
+        (kv, ctx.kv_quant),
         (
             q_rot_addr,
             gate_addr,
@@ -1137,7 +1146,7 @@ pub(crate) fn run_prefill_qsa_host_sparse(
             (qsa.q_norm, qsa.k_norm),
             rope,
             (ws.qkv.addr(), ws.q_rot.addr()),
-            host_kv,
+            (host_kv, model.kv_quant),
             None,
             (m_i, pos_i),
         )?;
@@ -1167,7 +1176,7 @@ pub(crate) fn run_prefill_qsa_host_sparse(
             &model.catalog,
             list,
             &model.config,
-            vram_kv,
+            (vram_kv, model.kv_quant),
             io,
             (m_i, n_base),
             model.config.mixer.attn_gate_type,

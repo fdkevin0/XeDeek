@@ -378,6 +378,7 @@ impl Qwen4MtpRunner {
             ws,
             nvfp4_seq: None,
             rope_addrs: (ws.rope_cos.addr(), ws.rope_sin.addr()),
+            kv_quant: xedeek_core::quant::kv_q4::KvQuantMode::Q8_0,
             gu_quant: self.w.moe_quants[0],
             dn_quant: self.w.moe_quants[1],
             d_slot_table: self.w.d_slot_table.addr(),

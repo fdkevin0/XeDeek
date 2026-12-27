@@ -364,7 +364,7 @@ impl Eagle3Drafter {
             self.cfg.rms_norm_eps,
         );
         let kv_l = self.kv.layer(0)?;
-        let (pt_addr, is_q4) = (self.kv.page_table_addr(), self.kv.is_q4());
+        let (pt_addr, kv_quant) = (self.kv.page_table_addr(), self.kv.kv_quant());
         let (kp, ks, vp, vs) = (
             kv_l.k_pages_addr(),
             kv_l.k_scales_addr(),
@@ -393,7 +393,7 @@ impl Eagle3Drafter {
                 ..Default::default()
             },
             m_i32,
-            is_q4,
+            kv_quant,
         )?;
         if m_i32 <= 8 {
             attn.gqa_flash_decoding(
@@ -412,7 +412,7 @@ impl Eagle3Drafter {
                     n_kv_heads: n_kv,
                     ..Default::default()
                 },
-                is_q4,
+                kv_quant,
                 None,
                 &[],
             )?;
@@ -433,7 +433,7 @@ impl Eagle3Drafter {
                     n_kv_heads: n_kv,
                     ..Default::default()
                 },
-                is_q4,
+                kv_quant,
                 None,
                 &[],
             )?;

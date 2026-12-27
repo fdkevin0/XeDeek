@@ -206,7 +206,7 @@ impl ModelSpec {
             "model spec 'model' path must not be empty",
         )?;
         if let Some(ref kv) = self.kv_quant {
-            if !matches!(kv.as_str(), "q8" | "q4") {
+            if !matches!(kv.as_str(), "q8" | "q4" | "k8v4") {
                 return Err(CoreError::InvalidKvQuantMode(kv.clone()));
             }
         }

@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
     AttnKernels, ComputeSink, DeviceArena, ImmediateList, KernelCatalog, L0Runtime,
@@ -261,7 +262,7 @@ struct Gqa128KvCtx {
     n_heads: i32,
     n_kv: i32,
     eps: f32,
-    is_q4: bool,
+    kv_quant: KvQuantMode,
 }
 
 fn dispatch_paged_gqa_128_slot<S: ComputeSink + ?Sized>(
@@ -297,7 +298,7 @@ fn dispatch_paged_gqa_128_slot<S: ComputeSink + ?Sized>(
             ..Default::default()
         },
         count,
-        ctx.is_q4,
+        ctx.kv_quant,
     )?;
     if count <= 8 {
         attn.gqa_flash_decoding(
@@ -316,7 +317,7 @@ fn dispatch_paged_gqa_128_slot<S: ComputeSink + ?Sized>(
                 n_kv_heads: ctx.n_kv,
                 ..Default::default()
             },
-            ctx.is_q4,
+            ctx.kv_quant,
             None,
             &[],
         )?;
@@ -337,7 +338,7 @@ fn dispatch_paged_gqa_128_slot<S: ComputeSink + ?Sized>(
                 n_kv_heads: ctx.n_kv,
                 ..Default::default()
             },
-            ctx.is_q4,
+            ctx.kv_quant,
             None,
             &[],
         )?;
@@ -404,7 +405,7 @@ pub(crate) fn dispatch_paged_gqa_128_block<S: ComputeSink + ?Sized>(
         n_heads: cfg.num_attention_heads as i32,
         n_kv: cfg.num_key_value_heads as i32,
         eps: cfg.rms_norm_eps,
-        is_q4: kv.is_q4(),
+        kv_quant: kv.kv_quant(),
     };
     let (qkv_b, q_b) = ((cfg.qkv_dim() as usize) * 2, (cfg.q_dim() as usize) * 2);
     let qkv_base = ws.d_qkv.checked_addr(ws_arena, m * qkv_b)?;

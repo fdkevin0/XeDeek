@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use xedeek_core::arch::{ChannelMixerSpec, ModelPlan, TokenMixerSpec};
-use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{model_registry::WeightPrecision, ModelConfig, ModelFamily, TensorDType};
 use xedeek_hf::{inspect_model_path, CheckpointSource, MoeQuantMode};
 use xedeek_l0::{
@@ -283,11 +282,6 @@ impl PagedCausalTarget {
         if up.need_f16_dense || head_quant == WeightQuant::F16 {
             catalog.hot_kernel(HotKernel::DenseF16)?;
         }
-        let eff_kv_quant = if meta.num_gdn_layers > 0 {
-            KvQuantMode::Q8_0
-        } else {
-            opts.kv_quant
-        };
         let max_slots = opts.max_batch_size.clamp(
             1,
             if meta.num_gdn_layers > 0 {
@@ -307,7 +301,7 @@ impl PagedCausalTarget {
                 num_kv_heads: cfg.num_key_value_heads as usize,
                 head_dim: cfg.head_dim as usize,
                 max_ctx,
-                kv_quant: eff_kv_quant,
+                kv_quant: opts.kv_quant,
             },
             max_slots,
             total_kv_pages,
@@ -365,7 +359,8 @@ impl PagedCausalTarget {
             head_quant.label()
         );
         let nvme_fp = format!(
-            "{}|fp={hf_fingerprint}|paged-kv-v2={eff_kv_quant:?}|ctx={max_ctx}|l={}|h={}",
+            "{}|fp={hf_fingerprint}|paged-kv-v2={:?}|ctx={max_ctx}|l={}|h={}",
+            opts.kv_quant,
             cfg.family.as_str(),
             cfg.num_hidden_layers,
             cfg.hidden_size
