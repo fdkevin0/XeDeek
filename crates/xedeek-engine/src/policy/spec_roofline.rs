@@ -166,10 +166,7 @@ impl SpecRooflineVerdict {
 
 fn effective_active_layer_count(cfg: &ModelConfig) -> usize {
     let phys = cfg.num_hidden_layers.max(1) as usize;
-    if matches!(cfg.family, ModelFamily::InklingLoopedMoe)
-        && cfg.residual.loop_count > 1
-        && cfg.residual.loop_end_layer > cfg.residual.loop_start_layer
-    {
+    if cfg.residual.loop_count > 1 && cfg.residual.loop_end_layer > cfg.residual.loop_start_layer {
         let looped = (cfg.residual.loop_end_layer - cfg.residual.loop_start_layer) as usize;
         phys.saturating_add(looped.saturating_mul((cfg.residual.loop_count - 1) as usize))
     } else {

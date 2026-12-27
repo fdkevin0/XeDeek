@@ -91,19 +91,22 @@ impl CompiledHarness {
                 norm_weights.push(w.s());
                 norm_weights.push(w.s());
                 CompiledLayerWeights {
-                    qkv: w.lin(q, qkvd, 384),
-                    qkv_bias: w.s(),
-                    o_proj: w.lin(q, 320, qd),
-                    o_bias: w.s(),
-                    sinks: w.s(),
-                    router_w: w.s(),
-                    router_bias: w.s(),
-                    experts_quant: ExpertQuant::Mxfp4G32,
-                    experts: w.exp(eq, [8, 320, 256], false),
-                    experts_gu_bias: w.s(),
-                    experts_dn_bias: w.s(),
-                    dense_mlp: None,
-                    window,
+                    token_mixer: TokenMixerWeights::Gqa(GqaLayerWeights {
+                        qkv: w.lin(q, qkvd, 384),
+                        qkv_bias: w.s(),
+                        o_proj: w.lin(q, 320, qd),
+                        o_bias: w.s(),
+                        sinks: w.s(),
+                        window,
+                    }),
+                    channel_mixer: ChannelMixerWeights::Moe(MoeLayerWeights {
+                        router_w: w.s(),
+                        router_bias: w.s(),
+                        experts_quant: ExpertQuant::Mxfp4G32,
+                        experts: w.exp(eq, [8, 320, 256], false),
+                        experts_gu_bias: w.s(),
+                        experts_dn_bias: w.s(),
+                    }),
                 }
             })
             .collect();
@@ -135,8 +138,19 @@ impl CompiledHarness {
         }
     }
 
-    fn run_single(&mut self, slot: usize, m: usize, pos: usize) -> Result<(), EngineError> {
-        let ops = self.program.ops_for_m(m);
+    fn run_with(
+        &mut self,
+        batch: ExecBatch<'_>,
+        lm_mode: CompiledLmMode,
+        use_sparse: bool,
+        patches: Option<&mut Vec<MutableDecodePatch>>,
+    ) -> Result<xedeek_l0::GraphArenaBindings, EngineError> {
+        let ops = self.program.ops_for_m(batch.m());
+        let sparse_overrides = if use_sparse {
+            SparseOverrideSource::Slice(&self.sparse_overrides, self.max_slots)
+        } else {
+            SparseOverrideSource::None
+        };
         let mut ctx = CompiledDispatchCtx {
             catalog: &self.env.catalog,
             cfg: &self.cfg,
@@ -148,43 +162,41 @@ impl CompiledHarness {
             kv_planes: &self.kv_planes,
             ws: &self.ws,
             addrs: self.addrs,
-            sparse_overrides: SparseOverrideSource::Slice(&self.sparse_overrides, self.max_slots),
+            sparse_overrides,
             pad_k: 384,
             prefill_chunk_m: 16,
-            batch: ExecBatch::Single {
+            batch,
+            lm_mode,
+            attn_res: None,
+            mutable_patches: patches,
+        };
+        record_decode_step_into_sink(ops, &mut ctx, &mut self.env.sink)
+    }
+
+    fn run_single(&mut self, slot: usize, m: usize, pos: usize) -> Result<(), EngineError> {
+        self.run_with(
+            ExecBatch::Single {
                 slot,
                 m,
                 pos_start: pos,
             },
-            lm_mode: CompiledLmMode::LastOnly {
+            CompiledLmMode::LastOnly {
                 write_logits_f32: false,
             },
-            attn_res: None,
-        };
-        execute_program(ops, &mut ctx, &mut self.env.sink)
+            true,
+            None,
+        )
+        .map(|_| ())
     }
 
     fn run_batch(&mut self, slots: &[usize], positions: &[usize]) -> Result<(), EngineError> {
-        let ops = self.program.ops_for_m(slots.len());
-        let mut ctx = CompiledDispatchCtx {
-            catalog: &self.env.catalog,
-            cfg: &self.cfg,
-            weight_arena: &self.weight_arena,
-            state_arena: &self.state_arena,
-            ws_arena: &mut self.ws_arena,
-            norm_weights: &self.norm_weights,
-            layers: &self.layers,
-            kv_planes: &self.kv_planes,
-            ws: &self.ws,
-            addrs: self.addrs,
-            sparse_overrides: SparseOverrideSource::Slice(&self.sparse_overrides, self.max_slots),
-            pad_k: 384,
-            prefill_chunk_m: 16,
-            batch: ExecBatch::Multi { slots, positions },
-            lm_mode: CompiledLmMode::AllRows,
-            attn_res: None,
-        };
-        execute_program(ops, &mut ctx, &mut self.env.sink)
+        self.run_with(
+            ExecBatch::Multi { slots, positions },
+            CompiledLmMode::AllRows,
+            true,
+            None,
+        )
+        .map(|_| ())
     }
 }
 
@@ -879,34 +891,20 @@ fn compiled_engine_rewind_keep_l2_nvme_dc_box_profiler_and_graph_bindings() {
     assert!(bytes[OpClass::LmHeadArgmax as usize] > 0);
 
     // 5. CommandListGraph recording path + GraphArenaBindings staleness rejection.
-    let ops = h.program.decode_ops();
-    let bindings = {
-        let mut ctx = CompiledDispatchCtx {
-            catalog: &h.env.catalog,
-            cfg: &h.cfg,
-            weight_arena: &h.weight_arena,
-            state_arena: &h.state_arena,
-            ws_arena: &mut h.ws_arena,
-            norm_weights: &h.norm_weights,
-            layers: &h.layers,
-            kv_planes: &h.kv_planes,
-            ws: &h.ws,
-            addrs: h.addrs,
-            sparse_overrides: SparseOverrideSource::None,
-            pad_k: 384,
-            prefill_chunk_m: 16,
-            batch: ExecBatch::Single {
+    let bindings = h
+        .run_with(
+            ExecBatch::Single {
                 slot: 0,
                 m: 1,
                 pos_start: 10,
             },
-            lm_mode: CompiledLmMode::LastOnly {
+            CompiledLmMode::LastOnly {
                 write_logits_f32: false,
             },
-            attn_res: None,
-        };
-        record_decode_step_into_sink(ops, &mut ctx, &mut h.env.sink).unwrap()
-    };
+            false,
+            None,
+        )
+        .unwrap();
     let live = [
         h.weight_arena.arena_id(),
         h.state_arena.arena_id(),
@@ -1041,7 +1039,7 @@ impl AttnResHarness {
             } else {
                 ExpertQuant::W4A16G128
             };
-            let lw = CompiledLayerWeights::base(
+            let lw = CompiledLayerWeights::gqa_moe(
                 w.lin(WeightQuant::W4A16G128, 6560, h),
                 w.lin(WeightQuant::W4A16G128, h, qd),
                 (w.s(), w.s()),
@@ -1113,6 +1111,7 @@ impl AttnResHarness {
             batch,
             lm_mode,
             attn_res: Some(ar),
+            mutable_patches: None,
         };
         execute_program(ops, &mut ctx, &mut self.env.sink)
     }
@@ -1249,6 +1248,7 @@ fn verify_attnres_graph_bindings(h: &mut AttnResHarness) {
                 write_logits_f32: false,
             },
             attn_res: Some(ar),
+            mutable_patches: None,
         };
         record_decode_step_into_sink(ops, &mut ctx, &mut h.env.sink).unwrap()
     };
@@ -1919,4 +1919,68 @@ fn compiled_attnres_program_matches_independent_tiny_fp32_cpu_ref() {
         argmax_tie_smallest(&ref_logits),
         argmax_tie_smallest(&prefill_logits)
     );
+}
+
+fn capture_mutable_patches(h: &mut CompiledHarness, pos: usize) -> Vec<MutableDecodePatch> {
+    let mut patches = Vec::new();
+    let _ = h
+        .run_with(
+            ExecBatch::Single {
+                slot: 0,
+                m: 1,
+                pos_start: pos,
+            },
+            CompiledLmMode::LastOnly {
+                write_logits_f32: false,
+            },
+            false,
+            Some(&mut patches),
+        )
+        .unwrap();
+    patches
+}
+
+fn extract_dynamic_pod_args(h: &CompiledHarness, start: usize) -> Vec<Vec<u8>> {
+    h.env.sink.launches()[start..]
+        .iter()
+        .filter(|l| {
+            l.kernel_name.contains("qkv_bias_rope_kvwrite_64")
+                || l.kernel_name.contains("gqa64_sink_decode")
+        })
+        .map(|l| l.args[0].as_scalar_bytes().unwrap().to_vec())
+        .collect()
+}
+
+#[test]
+fn mutable_decode_patches_match_direct_pod_args_and_gate_split_k_transitions() {
+    let mut h = CompiledHarness::open(1);
+    let patches = capture_mutable_patches(&mut h, 0);
+    assert_eq!(patches.len(), 4);
+
+    let start_pos7 = h.env.sink.launches().len();
+    h.run_single(0, 1, 7).unwrap();
+    let direct_pos7 = extract_dynamic_pod_args(&h, start_pos7);
+    let patched_pos7: Vec<Vec<u8>> = patches
+        .iter()
+        .map(|p| p.pod_bytes_if_compatible(7).unwrap().to_vec())
+        .collect();
+    assert_eq!(patched_pos7, direct_pos7);
+
+    // At pos=0..62 (win_len 1..63), split_k=1 remains compatible; at pos=63 (win_len=64), split_k flips to 4.
+    assert!(patches
+        .iter()
+        .all(|p| p.pod_bytes_if_compatible(62).is_some()));
+    assert!(!patches
+        .iter()
+        .all(|p| p.pod_bytes_if_compatible(63).is_some()));
+
+    assert!(!GraphReplayPolicy::Auto.should_replay_live());
+    assert!(!GraphReplayPolicy::Disabled.should_replay_live());
+    assert!(GraphReplayPolicy::Force.should_replay_live());
+    let mut gr = CompiledGraphReplay::with_policy(GraphReplayPolicy::Force);
+    gr.recorded_key = Some((0, 7));
+    gr.patches = patches;
+    gr.set_policy(GraphReplayPolicy::Auto);
+    assert_eq!(gr.recorded_key(), None);
+    assert_eq!(gr.patches.len(), 0);
 }

@@ -763,6 +763,14 @@ impl CommandListGraph {
 }
 
 impl ComputeSink for CommandListGraph {
+    fn reserve_mutable_arg_cmd_id(&mut self) -> L0Result<Option<u64>> {
+        if self.mutable {
+            self.next_mutable_arg_command_id().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     fn launch_kernel(
         &mut self,
         kernel: &Kernel,

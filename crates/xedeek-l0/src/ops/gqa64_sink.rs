@@ -13,6 +13,50 @@ define_kernel_facade!(
     Gqa64SinkKernels
 );
 
+impl QkvBiasRopeKvwrite64Params {
+    /// Populates derived head/dimension fields at `pos_start` matching `launch_qkv_bias_rope_kvwrite_64`.
+    #[inline]
+    #[must_use]
+    pub const fn finalized_at_pos(&self, pos_start: i32) -> Self {
+        let (q_dim, total_heads) = (self.n_heads * 64, self.n_heads + 2 * self.n_kv);
+        Self {
+            pos_start,
+            total_heads,
+            qkv_dim: q_dim + 2 * self.n_kv * 64,
+            q_dim,
+            pad: 0,
+            ..*self
+        }
+    }
+}
+
+impl Gqa64SinkParams {
+    /// Populates derived `M = 1` decode window fields at `pos_start` and returns `(params, split_k)`.
+    #[inline]
+    #[must_use]
+    pub const fn finalized_decode_at_pos(&self, pos_start: i32) -> (Self, i32) {
+        let kv_len = pos_start + 1;
+        let kv_start = if self.swa_window > 0 && kv_len > self.swa_window {
+            kv_len - self.swa_window
+        } else {
+            0
+        };
+        let win_len = kv_len - kv_start;
+        let p = Self {
+            m: 1,
+            pos_start,
+            gqa_ratio: self.n_heads / self.n_kv,
+            q_dim: self.n_heads * 64,
+            q_wg_tiles: 0,
+            kv_start,
+            kv_len,
+            win_len,
+            ..*self
+        };
+        (p, SplitKPolicy::attn_window_sk(win_len))
+    }
+}
+
 impl Gqa64SinkKernels<'_> {
     /// Launch fused QKV bias + full head-dim=64 RoPE + Q8_0 paged/SWA-ring KV cache write.
     pub fn qkv_bias_rope_kvwrite_64<S: ComputeSink + ?Sized>(
@@ -29,15 +73,10 @@ impl Gqa64SinkKernels<'_> {
             "qkv_bias_rope_kvwrite_64 invalid pos_start={}",
             p.pos_start
         );
-        let (q_dim, total_heads) = (p.n_heads * 64, p.n_heads + 2 * p.n_kv);
-        let mut params = *p;
-        params.total_heads = total_heads;
-        params.qkv_dim = q_dim + 2 * p.n_kv * 64;
-        params.q_dim = q_dim;
-        params.pad = 0;
+        let params = p.finalized_at_pos(p.pos_start);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::QkvBiasRopeKvwrite64,
-            2d((16, 1), (ceil_div(total_heads, 16) as u32, m as u32)),
+            2d((16, 1), (ceil_div(params.total_heads, 16) as u32, m as u32)),
             [pod_struct: &params],
             signal, wait
         )
@@ -57,23 +96,8 @@ impl Gqa64SinkKernels<'_> {
             "gqa64_sink_decode invalid pos_start={}",
             p.pos_start
         );
-        let kv_len = p.pos_start + 1;
-        let kv_start = if p.swa_window > 0 && kv_len > p.swa_window {
-            kv_len - p.swa_window
-        } else {
-            0
-        };
-        let win_len = kv_len - kv_start;
-        let sk = SplitKPolicy::attn_window_sk(win_len);
+        let (params, sk) = p.finalized_decode_at_pos(p.pos_start);
         let sk_idx = HotKernel::inkling_sk_idx(sk).unwrap_or(0);
-        let mut params = *p;
-        params.m = 1;
-        params.gqa_ratio = p.n_heads / p.n_kv;
-        params.q_dim = p.n_heads * 64;
-        params.q_wg_tiles = 0;
-        params.kv_start = kv_start;
-        params.kv_len = kv_len;
-        params.win_len = win_len;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa64SinkDecode { sk_idx },
             2d((sk as u32, 1), (1, p.n_heads as u32)),

@@ -855,13 +855,20 @@ fn alloc_graph_bench_bufs(g: &mut GpuTestCtx, cfg: &ModelConfig) -> GraphBenchBu
     b
 }
 
-fn emit_compiled_decode_step<S: ComputeSink + ?Sized>(
+#[derive(Clone, Copy)]
+enum SpikeDynKind {
+    KvWrite { swa_ring_cap: i32 },
+    GqaDecode { swa_window: i32, swa_ring_cap: i32 },
+}
+
+fn emit_compiled_decode_step_tracked<S: ComputeSink + ?Sized>(
     catalog: &xedeek_l0::KernelCatalog,
     ops: &[FusedOp],
     b: &mut GraphBenchBufs,
     use_b_input: bool,
     pos: i32,
     sink: &mut S,
+    mut dyn_cmds: Option<&mut Vec<(u64, SpikeDynKind)>>,
 ) {
     let (misc, w4, gqa) = (
         MiscKernels::new(catalog),
@@ -915,6 +922,11 @@ fn emit_compiled_decode_step<S: ComputeSink + ?Sized>(
                     &[],
                 )
                 .unwrap();
+                if let Some(cmds) = dyn_cmds.as_deref_mut() {
+                    if let Some(cid) = sink.reserve_mutable_arg_cmd_id().unwrap() {
+                        cmds.push((cid, SpikeDynKind::KvWrite { swa_ring_cap }));
+                    }
+                }
                 let p = pod!(QkvBiasRopeKvwrite64Params;
                     qkv = b.d_qkv.device_addr(), rope_cos = b.d_rope_cos.device_addr(),
                     rope_sin = b.d_rope_sin.device_addr(), q_out = b.d_q_rot.device_addr(),
@@ -930,6 +942,17 @@ fn emit_compiled_decode_step<S: ComputeSink + ?Sized>(
                 swa_ring_cap,
                 ..
             } => {
+                if let Some(cmds) = dyn_cmds.as_deref_mut() {
+                    if let Some(cid) = sink.reserve_mutable_arg_cmd_id().unwrap() {
+                        cmds.push((
+                            cid,
+                            SpikeDynKind::GqaDecode {
+                                swa_window,
+                                swa_ring_cap,
+                            },
+                        ));
+                    }
+                }
                 let p = pod!(Gqa64SinkParams;
                     q_rot = b.d_q_rot.device_addr(), k_pages = b.d_k_pages.device_addr(),
                     k_scales = b.d_k_scales.device_addr(), v_pages = b.d_v_pages.device_addr(),
@@ -1014,6 +1037,17 @@ fn emit_compiled_decode_step<S: ComputeSink + ?Sized>(
             _ => {}
         }
     }
+}
+
+fn emit_compiled_decode_step<S: ComputeSink + ?Sized>(
+    catalog: &xedeek_l0::KernelCatalog,
+    ops: &[FusedOp],
+    b: &mut GraphBenchBufs,
+    use_b_input: bool,
+    pos: i32,
+    sink: &mut S,
+) {
+    emit_compiled_decode_step_tracked(catalog, ops, b, use_b_input, pos, sink, None);
 }
 
 fn read_norm_u16(list: &mut xedeek_l0::ImmediateList, b: &mut GraphBenchBufs) -> Vec<u16> {
@@ -1166,4 +1200,326 @@ fn run_compiled_graph_replay_benchmark() {
 #[ignore = "requires live Intel Arc A770 GPU"]
 fn compiled_engine_l0_graph_replay_latency_live() {
     run_compiled_graph_replay_benchmark();
+}
+
+fn spike_reset_kv(list: &mut xedeek_l0::ImmediateList, b: &mut GraphBenchBufs) {
+    for kv in [
+        &mut b.d_k_pages,
+        &mut b.d_k_scales,
+        &mut b.d_v_pages,
+        &mut b.d_v_scales,
+    ] {
+        list.fill_zero(kv, None, &[]).unwrap();
+    }
+    list.synchronize().unwrap();
+}
+
+fn spike_stage_input(list: &mut xedeek_l0::ImmediateList, b: &mut GraphBenchBufs, vals: &[u16]) {
+    let bytes = bytemuck::cast_slice(vals);
+    b.h_stage.as_bytes_mut()[..bytes.len()].copy_from_slice(bytes);
+    list.copy_h2d(&mut b.d_in_a, &b.h_stage, bytes.len(), None, &[])
+        .unwrap();
+    list.synchronize().unwrap();
+}
+
+fn spike_build_pod_updates(
+    b: &GraphBenchBufs,
+    dyn_cmds: &[(u64, SpikeDynKind)],
+    pos: i32,
+) -> Vec<[u8; 112]> {
+    dyn_cmds
+        .iter()
+        .map(|&(_, kind)| match kind {
+            SpikeDynKind::KvWrite { swa_ring_cap } => pod!(QkvBiasRopeKvwrite64Params;
+                qkv = b.d_qkv.device_addr(), rope_cos = b.d_rope_cos.device_addr(),
+                rope_sin = b.d_rope_sin.device_addr(), q_out = b.d_q_rot.device_addr(),
+                k_pages = b.d_k_pages.device_addr(), k_scales = b.d_k_scales.device_addr(),
+                v_pages = b.d_v_pages.device_addr(), v_scales = b.d_v_scales.device_addr(),
+                page_table = b.d_pt.device_addr(), pos_start = pos, n_heads = 4, n_kv = 2,
+                swa_ring_cap = swa_ring_cap)
+            .finalized_at_pos(pos)
+            .to_le_bytes(),
+            SpikeDynKind::GqaDecode {
+                swa_window,
+                swa_ring_cap,
+            } => pod!(Gqa64SinkParams;
+                q_rot = b.d_q_rot.device_addr(), k_pages = b.d_k_pages.device_addr(),
+                k_scales = b.d_k_scales.device_addr(), v_pages = b.d_v_pages.device_addr(),
+                v_scales = b.d_v_scales.device_addr(), page_table = b.d_pt.device_addr(),
+                sinks = b.d_sinks.device_addr(), out = b.d_attn_out.device_addr(), m = 1,
+                pos_start = pos, n_heads = 4, n_kv = 2, swa_window = swa_window,
+                swa_ring_cap = swa_ring_cap)
+            .finalized_decode_at_pos(pos)
+            .0
+            .to_le_bytes(),
+        })
+        .collect()
+}
+
+fn spike_med_mean(v: &mut [f64]) -> (f64, f64) {
+    v.sort_unstable_by(f64::total_cmp);
+    let mean = v.iter().sum::<f64>() / (v.len() as f64);
+    (v[v.len() / 2], mean)
+}
+
+fn spike_verify_scalar_i32_patch(
+    g: &mut GpuTestCtx,
+    b: &mut GraphBenchBufs,
+    queue: &mut CommandQueue,
+) {
+    let mut sg = CommandListGraph::new_mutable_in_order(&g.ctx).unwrap();
+    let cid = sg.next_mutable_arg_command_id().unwrap();
+    // residual_add_f16_inplace arg 0 = chunks: i32 (elems / 32). Record with 128 elems (chunks=4).
+    MiscKernels::new(&g.catalog)
+        .residual_add_f16_inplace(
+            &mut sg,
+            b.d_norm.as_typed_mut::<u16>().unwrap(),
+            b.d_in_a.as_typed_ref::<u16>().unwrap(),
+            1,
+            128,
+            None,
+            &[],
+        )
+        .unwrap();
+    sg.close().unwrap();
+
+    // Patch chunks: i32 from 4 -> 8 (256 elems) and verify tail [128..256] is updated!
+    let list = g.rt.compute().unwrap();
+    list.fill_zero(&mut b.d_norm, None, &[]).unwrap();
+    list.synchronize().unwrap();
+    let chunks_8 = 8_i32.to_le_bytes();
+    let upd = MutableKernelArgUpdate {
+        command_id: cid,
+        arg_index: 0,
+        value_bytes: &chunks_8,
+    };
+    let patch_res = sg.update_mutable_kernel_args(&[upd]);
+    match patch_res {
+        Ok(()) => {
+            sg.replay_on_queue(queue).unwrap();
+            queue.synchronize().unwrap();
+            let got = read_norm_u16(g.rt.compute().unwrap(), b);
+            assert!(
+                got[128..256].iter().any(|&x| x != 0),
+                "scalar i32 mutable patch did not extend active range to [128..256]"
+            );
+            eprintln!("[A770 mutable spike] 4-byte scalar i32 arg patch: PASS");
+        }
+        Err(e) => eprintln!("[A770 mutable spike] 4-byte scalar i32 arg patch: ERR ({e})"),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "3-mode A770 dynamic-pos mutable graph spike"
+)]
+fn run_mutable_graph_dynamic_pos_spike() {
+    const STEPS: usize = 16;
+    const WARMUP_PASSES: usize = 2;
+    const MEAS_PASSES: usize = 3;
+
+    let mut g = GpuTestCtx::new();
+    let caps = g.ctx.graph_capabilities().unwrap();
+    assert!(
+        caps.supports_mutable_command_list_exp(),
+        "Arc A770 driver must support ZE_experimental_mutable_command_list"
+    );
+    let (cfg, _plan, program) = build_graph_bench_program();
+    let mut b = alloc_graph_bench_bufs(&mut g, &cfg);
+    let ops = program.decode_ops();
+    let mut queue = CommandQueue::new_compute(&g.ctx).unwrap();
+    let step_inputs: Vec<Vec<u16>> = (0..STEPS)
+        .map(|s| harness::f16_bits(&f16_vec(256, 31 + s * 17, 0.25)))
+        .collect();
+
+    spike_stage_input(g.rt.compute().unwrap(), &mut b, &step_inputs[0]);
+    spike_verify_scalar_i32_patch(&mut g, &mut b, &mut queue);
+
+    // Mode C: Direct ImmediateList reference across 16 dynamic steps (pos = 0..15).
+    let mut ref_outputs = Vec::with_capacity(STEPS);
+    spike_reset_kv(g.rt.compute().unwrap(), &mut b);
+    for (pos, inp) in step_inputs.iter().enumerate() {
+        let list = g.rt.compute().unwrap();
+        spike_stage_input(list, &mut b, inp);
+        list.fill_zero(&mut b.d_res, None, &[]).unwrap();
+        emit_compiled_decode_step(&g.catalog, ops, &mut b, false, pos as i32, list);
+        list.synchronize().unwrap();
+        ref_outputs.push(read_norm_u16(list, &mut b));
+    }
+    assert_ne!(ref_outputs[0], ref_outputs[1], "pos 0 vs 1 must diverge");
+    assert_ne!(ref_outputs[1], ref_outputs[15], "pos 1 vs 15 must diverge");
+
+    let mut dir_sub = Vec::with_capacity(STEPS * MEAS_PASSES);
+    let mut dir_e2e = Vec::with_capacity(STEPS * MEAS_PASSES);
+    for pass in 0..(WARMUP_PASSES + MEAS_PASSES) {
+        spike_reset_kv(g.rt.compute().unwrap(), &mut b);
+        for (pos, inp) in step_inputs.iter().enumerate() {
+            let list = g.rt.compute().unwrap();
+            spike_stage_input(list, &mut b, inp);
+            let t0 = Instant::now();
+            list.fill_zero(&mut b.d_res, None, &[]).unwrap();
+            emit_compiled_decode_step(&g.catalog, ops, &mut b, false, pos as i32, list);
+            let sub = t0.elapsed().as_secs_f64() * 1e6;
+            list.synchronize().unwrap();
+            let e2e = t0.elapsed().as_secs_f64() * 1e6;
+            if pass >= WARMUP_PASSES {
+                dir_sub.push(sub);
+                dir_e2e.push(e2e);
+            }
+        }
+    }
+
+    // Record mutable IN_ORDER graph ONCE at pos = 0, reserving cmd IDs for all 48 dynamic POD ops.
+    let mut mgraph = CommandListGraph::new_mutable_in_order(&g.ctx).unwrap();
+    let mut dyn_cmds = Vec::with_capacity(48);
+    let t_rec = Instant::now();
+    mgraph.fill_zero(&mut b.d_res, None, &[]).unwrap();
+    emit_compiled_decode_step_tracked(
+        &g.catalog,
+        ops,
+        &mut b,
+        false,
+        0,
+        &mut mgraph,
+        Some(&mut dyn_cmds),
+    );
+    mgraph.close().unwrap();
+    let record_us = t_rec.elapsed().as_secs_f64() * 1e6;
+    assert_eq!(dyn_cmds.len(), 48, "expected 24L * 2 dynamic POD launches");
+    let total_launches = mgraph.launch_count();
+
+    // Helper to patch all 48 112-byte POD structs for `pos`.
+    let apply_patch = |mg: &mut CommandListGraph, b: &GraphBenchBufs, pos: i32| {
+        let blobs = spike_build_pod_updates(b, &dyn_cmds, pos);
+        let upds: Vec<MutableKernelArgUpdate<'_>> = dyn_cmds
+            .iter()
+            .zip(blobs.iter())
+            .map(|(&(command_id, _), bytes)| MutableKernelArgUpdate {
+                command_id,
+                arg_index: 0,
+                value_bytes: bytes.as_slice(),
+            })
+            .collect();
+        mg.update_mutable_kernel_args(&upds)
+    };
+
+    // Mode A: MutableCmdListExp + replay_on_immediate (ImmediateAppendExp).
+    let mut imm_supported = false;
+    let mut imm_patch = Vec::with_capacity(STEPS * MEAS_PASSES);
+    let mut imm_sub = Vec::with_capacity(STEPS * MEAS_PASSES);
+    let mut imm_e2e = Vec::with_capacity(STEPS * MEAS_PASSES);
+    if mgraph.supports_immediate_replay() {
+        spike_reset_kv(g.rt.compute().unwrap(), &mut b);
+        spike_stage_input(g.rt.compute().unwrap(), &mut b, &step_inputs[0]);
+        match apply_patch(&mut mgraph, &b, 0)
+            .and_then(|()| mgraph.replay_on_immediate(g.rt.compute().unwrap(), None, &[]))
+        {
+            Ok(()) => {
+                g.rt.compute().unwrap().synchronize().unwrap();
+                let got0 = read_norm_u16(g.rt.compute().unwrap(), &mut b);
+                assert_eq!(got0, ref_outputs[0], "Mode A pos=0 parity mismatch");
+                for (pos, inp) in step_inputs.iter().enumerate().skip(1) {
+                    let list = g.rt.compute().unwrap();
+                    spike_stage_input(list, &mut b, inp);
+                    apply_patch(&mut mgraph, &b, pos as i32).unwrap();
+                    mgraph.replay_on_immediate(list, None, &[]).unwrap();
+                    list.synchronize().unwrap();
+                    let got = read_norm_u16(list, &mut b);
+                    assert_eq!(got, ref_outputs[pos], "Mode A pos={pos} parity mismatch");
+                }
+                imm_supported = true;
+                for pass in 0..(WARMUP_PASSES + MEAS_PASSES) {
+                    spike_reset_kv(g.rt.compute().unwrap(), &mut b);
+                    for (pos, inp) in step_inputs.iter().enumerate() {
+                        let list = g.rt.compute().unwrap();
+                        spike_stage_input(list, &mut b, inp);
+                        let t0 = Instant::now();
+                        apply_patch(&mut mgraph, &b, pos as i32).unwrap();
+                        let p_us = t0.elapsed().as_secs_f64() * 1e6;
+                        mgraph.replay_on_immediate(list, None, &[]).unwrap();
+                        let s_us = t0.elapsed().as_secs_f64() * 1e6;
+                        list.synchronize().unwrap();
+                        let e_us = t0.elapsed().as_secs_f64() * 1e6;
+                        if pass >= WARMUP_PASSES {
+                            imm_patch.push(p_us);
+                            imm_sub.push(s_us);
+                            imm_e2e.push(e_us);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[A770 mutable spike] Mode A (replay_on_immediate) ERR: {e}");
+            }
+        }
+    } else {
+        eprintln!("[A770 mutable spike] Mode A skipped (immediate_append_exp unavailable)");
+    }
+
+    // Mode B: MutableCmdListExp + replay_on_queue (CommandQueue).
+    spike_reset_kv(g.rt.compute().unwrap(), &mut b);
+    for (pos, inp) in step_inputs.iter().enumerate() {
+        spike_stage_input(g.rt.compute().unwrap(), &mut b, inp);
+        apply_patch(&mut mgraph, &b, pos as i32).unwrap();
+        mgraph.replay_on_queue(&mut queue).unwrap();
+        queue.synchronize().unwrap();
+        let got = read_norm_u16(g.rt.compute().unwrap(), &mut b);
+        assert_eq!(got, ref_outputs[pos], "Mode B pos={pos} parity mismatch");
+    }
+    let mut q_patch = Vec::with_capacity(STEPS * MEAS_PASSES);
+    let mut q_sub = Vec::with_capacity(STEPS * MEAS_PASSES);
+    let mut q_e2e = Vec::with_capacity(STEPS * MEAS_PASSES);
+    for pass in 0..(WARMUP_PASSES + MEAS_PASSES) {
+        spike_reset_kv(g.rt.compute().unwrap(), &mut b);
+        for (pos, inp) in step_inputs.iter().enumerate() {
+            spike_stage_input(g.rt.compute().unwrap(), &mut b, inp);
+            let t0 = Instant::now();
+            apply_patch(&mut mgraph, &b, pos as i32).unwrap();
+            let p_us = t0.elapsed().as_secs_f64() * 1e6;
+            mgraph.replay_on_queue(&mut queue).unwrap();
+            let s_us = t0.elapsed().as_secs_f64() * 1e6;
+            queue.synchronize().unwrap();
+            let e_us = t0.elapsed().as_secs_f64() * 1e6;
+            if pass >= WARMUP_PASSES {
+                q_patch.push(p_us);
+                q_sub.push(s_us);
+                q_e2e.push(e_us);
+            }
+        }
+    }
+
+    let (ds_med, ds_mean) = spike_med_mean(&mut dir_sub);
+    let (de_med, de_mean) = spike_med_mean(&mut dir_e2e);
+    let (qp_med, _) = spike_med_mean(&mut q_patch);
+    let (qs_med, qs_mean) = spike_med_mean(&mut q_sub);
+    let (qe_med, qe_mean) = spike_med_mean(&mut q_e2e);
+    eprintln!(
+        "=== Arc A770 Mutable Graph Dynamic-Pos Spike (24L, {total_launches} launches, 48x112B POD patches, 16 steps pos=0..15) ==="
+    );
+    eprintln!("  One-time mutable record+close: {record_us:.1} us");
+    eprintln!(
+        "  Mode C (Direct ImmediateList):            host_submit={ds_med:.1} us (mean {ds_mean:.1}), e2e={de_med:.1} us (mean {de_mean:.1}) [REF]"
+    );
+    if imm_supported {
+        let (ip_med, _) = spike_med_mean(&mut imm_patch);
+        let (is_med, is_mean) = spike_med_mean(&mut imm_sub);
+        let (ie_med, ie_mean) = spike_med_mean(&mut imm_e2e);
+        eprintln!(
+            "  Mode A (Mutable + replay_on_immediate):   patch={ip_med:.1} us, host_submit={is_med:.1} us (mean {is_mean:.1}, {:.2}x), e2e={ie_med:.1} us (mean {ie_mean:.1}, {:.2}x) [16/16 BIT-EXACT]",
+            ds_med / is_med.max(1e-3),
+            de_med / ie_med.max(1e-3)
+        );
+    }
+    eprintln!(
+        "  Mode B (Mutable + replay_on_queue):       patch={qp_med:.1} us, host_submit={qs_med:.1} us (mean {qs_mean:.1}, {:.2}x), e2e={qe_med:.1} us (mean {qe_mean:.1}, {:.2}x) [16/16 BIT-EXACT]",
+        ds_med / qs_med.max(1e-3),
+        de_med / qe_med.max(1e-3)
+    );
+    g.finish();
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn a770_mutable_graph_dynamic_pos_replay_spike() {
+    run_mutable_graph_dynamic_pos_spike();
 }

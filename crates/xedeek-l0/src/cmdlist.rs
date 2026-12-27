@@ -732,6 +732,14 @@ impl L0Runtime {
         &self.ctx
     }
 
+    /// Returns `true` if the active driver supports `ZE_experimental_mutable_command_list`.
+    pub fn supports_mutable_command_list_exp(&self) -> L0Result<bool> {
+        Ok(self
+            .ctx
+            .graph_capabilities()?
+            .supports_mutable_command_list_exp())
+    }
+
     /// Allocate a 64-byte aligned GPU device USM buffer in this runtime's context.
     pub fn alloc_device_aligned(&self, len: usize) -> L0Result<DeviceBuffer> {
         DeviceBuffer::alloc_aligned(&self.ctx, len)

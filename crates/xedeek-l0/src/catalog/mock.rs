@@ -564,6 +564,10 @@ impl ComputeSink for RecordingComputeSink {
         true
     }
 
+    fn reserve_mutable_arg_cmd_id(&mut self) -> L0Result<Option<u64>> {
+        Ok(Some((self.launches.len() + 1) as u64))
+    }
+
     fn launch_kernel(
         &mut self,
         kernel: &Kernel,

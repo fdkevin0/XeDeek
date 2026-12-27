@@ -1,38 +1,35 @@
 //! Unified compiled static fused-opcode engine (`ModelPlan -> CompiledProgram -> CompiledEngine`).
 
 pub(crate) mod attnres;
+mod dc_box;
 pub(crate) mod exec;
 mod loader;
+pub(crate) mod ops;
 pub mod program;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use xedeek_core::arch::{AttnWindow, LayerPlan, ResidualSpec, ScheduleSpec, TokenMixerSpec};
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
-    CommandListGraph, CommandQueue, ComputeSink, DeviceArena, DeviceBuffer, ImmediateList,
-    KernelCatalog, L0Context, L0Runtime, PinnedHostBuffer, INKLING_ATTNRES_MAX_BLOCKS,
-    INKLING_CROSS_PASS_RANK, INKLING_SCONV_RING_SLOTS,
+    CommandListGraph, CommandQueue, DeviceArena, DeviceBuffer, KernelCatalog, L0Runtime,
+    PinnedHostBuffer, INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK,
+    INKLING_SCONV_RING_SLOTS,
 };
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::arena_upload::define_arena_workspace;
 use crate::causal_target::{CausalTarget, DevSlice, ExpertQuant, PrefixRestore};
-use crate::kv::dc_box::working_set::step_freeze_depth;
-use crate::kv::dc_box::{
-    compact_sparse_page_table, select_pages_dual_channel, ColdBlockKey, ColdBlockRequest,
-    DcBoxColdArchive, DcBoxConfig, DcBoxIndex, DcBoxPageGeometry, PreIoReadPlan,
-};
+use crate::kv::dc_box::DcBoxConfig;
 use crate::kv::nvme_cache::{
     l1_lcp_prefix_len, NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS,
 };
-use crate::kv::KV_PAGE_TOKENS;
 use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
-use crate::models::causal::{rmsnorm_f16_typed, run_prefill_chunks};
+use crate::models::causal::run_prefill_chunks;
 use crate::moe::{
     moe_meta_bytes, resident_prefill_max_groups, HotExpertSlices, MoeDeviceScratch, MoeExecutor,
     DEV_HOT_META_SIZE_BYTES,
@@ -45,7 +42,12 @@ use crate::state::{SnapshotMask, StateArena};
 use crate::telemetry::op_profiler::{OpClass, NUM_OP_CLASSES};
 use crate::EngineError;
 
+pub use dc_box::CompiledDcBoxState;
+#[cfg(test)]
+pub(crate) use dc_box::CompiledSparseOverride;
+pub(crate) use dc_box::SparseOverrideSource;
 pub use exec::ReplayPath;
+pub(crate) use ops::MutableDecodePatch;
 pub use program::{
     expand_plan_visits, expand_plan_visits_with_pass, lower_model_plan, peephole_fuse,
     AttnResNormKind, CompiledMoeAct, CompiledProgram, FusedOp, FusionStats, LowerConfig, WsSlot,
@@ -59,6 +61,33 @@ pub(crate) const INKLING_MAX_MOE_GROUPS: usize = 384;
 pub(crate) const ATTNRES_IO_OUT_OFF: usize = COMPILED_PREFILL_CHUNK_M * 4;
 pub(crate) const ATTNRES_IO_KEFF_OFF: usize = (COMPILED_PREFILL_CHUNK_M + 1) * 4;
 const L1_STAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Policy for Level Zero mutable [`CommandListGraph`] replay on `M == 1` pure-GPU decode.
+///
+/// Arc A770 24L (`217` launches, `48x112B` POD patches, `pos=0..15`, `16/16` bit-exact):
+/// Direct `ImmediateList` `host=312.6us e2e=470.4us` vs `MutableCmdListExp`
+/// `replay_on_immediate` (`patch=2.3us host=3.9us 81.2x e2e=518.4us 0.91x`) /
+/// `replay_on_queue` (`patch=2.4us host=3.6us 86.1x e2e=517.1us 0.91x`).
+/// [`Self::Auto`] therefore defaults to direct `ImmediateList` (fastest E2E on Arc A770).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GraphReplayPolicy {
+    /// Always submit directly to `ImmediateList`.
+    Disabled,
+    /// Select the empirically fastest safe transport (direct `ImmediateList` on Arc A770).
+    #[default]
+    Auto,
+    /// Force live `MutableCmdListExp` record -> POD arg patch -> replay on eligible `M == 1` steps.
+    Force,
+}
+
+impl GraphReplayPolicy {
+    /// Returns `true` when `forward_chunk_slot` should actively use mutable graph replay.
+    #[inline]
+    #[must_use]
+    pub const fn should_replay_live(self) -> bool {
+        matches!(self, Self::Force)
+    }
+}
 
 /// Loader and runtime options for [`CompiledEngine`] / [`crate::CompiledRunner`].
 #[derive(Debug, Clone)]
@@ -93,6 +122,8 @@ pub struct CompiledLoadOptions {
     pub moe_top_p: f32,
     /// Minimum experts retained when `moe_top_p < 1.0`.
     pub moe_min_k: usize,
+    /// Policy governing live Level Zero mutable command-list graph replay (`M == 1`).
+    pub graph_replay_policy: GraphReplayPolicy,
 }
 
 impl Default for CompiledLoadOptions {
@@ -100,7 +131,8 @@ impl Default for CompiledLoadOptions {
         args!(Self; kernels_dir: xedeek_l0::resolve_kernels_path(), max_ctx: 16_384, prefill_chunk_m: COMPILED_PREFILL_CHUNK_M,
             max_batch_size: 1, kv_quant: KvQuantMode::Q8_0, kv_cache_dir: None, kv_cache_disk_gb: DEFAULT_NVME_CACHE_DISK_GB,
             kv_cache_ttl_hours: DEFAULT_NVME_CACHE_TTL_HOURS, hot_order_cache_dir: None, cpu_threads: 0,
-            rewind_keep: RewindKeepConfig::default(), dc_box: None, zero_host_kv: false, moe_top_p: 1.0, moe_min_k: 8)
+            rewind_keep: RewindKeepConfig::default(), dc_box: None, zero_host_kv: false, moe_top_p: 1.0, moe_min_k: 8,
+            graph_replay_policy: GraphReplayPolicy::Auto)
     }
 }
 
@@ -306,25 +338,6 @@ pub(crate) struct AttnResExecCtx<'a> {
     pub(crate) moe_min_k: usize,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum SparseOverrideSource<'a> {
-    None,
-    DcBox(&'a CompiledDcBoxState),
-    #[cfg(test)]
-    Slice(&'a [Option<CompiledSparseOverride>], usize),
-}
-
-impl SparseOverrideSource<'_> {
-    pub(crate) fn get(self, visit: usize, slot: usize) -> Option<CompiledSparseOverride> {
-        match self {
-            Self::None => None,
-            Self::DcBox(dc) => dc.sparse_override(visit, slot),
-            #[cfg(test)]
-            Self::Slice(s, max_slots) => s.get(visit * max_slots + slot).copied().flatten(),
-        }
-    }
-}
-
 /// Plain data context passed to static `FusedOp` dispatchers (zero `impl` methods, zero cycle).
 pub(crate) struct CompiledDispatchCtx<'a> {
     pub(crate) catalog: &'a KernelCatalog,
@@ -343,44 +356,7 @@ pub(crate) struct CompiledDispatchCtx<'a> {
     pub(crate) batch: ExecBatch<'a>,
     pub(crate) lm_mode: CompiledLmMode,
     pub(crate) attn_res: Option<AttnResExecCtx<'a>>,
-}
-
-pub(crate) fn ctx_rmsnorm<S: ComputeSink + ?Sized>(
-    ctx: &mut CompiledDispatchCtx<'_>,
-    sink: &mut S,
-    src: DevSlice,
-    w: DevSlice,
-    dst: DevSlice,
-    m: i32,
-) -> Result<(), EngineError> {
-    rmsnorm_f16_typed(
-        ctx.catalog,
-        sink,
-        ctx.ws_arena,
-        ctx.weight_arena,
-        src,
-        w,
-        dst,
-        m,
-        ctx.cfg.hidden_size as i32,
-        ctx.cfg.rms_norm_eps,
-    )
-}
-
-pub(crate) fn ctx_linear<S: ComputeSink + ?Sized>(
-    ctx: &mut CompiledDispatchCtx<'_>,
-    sink: &mut S,
-    w: &LinearWeight,
-    io: (DevSlice, DevSlice),
-) -> Result<(), EngineError> {
-    Ok(w.linear_f16(
-        ctx.catalog,
-        sink,
-        ctx.weight_arena,
-        ctx.ws_arena,
-        io,
-        ctx.batch.m() as i32,
-    )?)
+    pub(crate) mutable_patches: Option<&'a mut Vec<MutableDecodePatch>>,
 }
 
 /// `[embed_norm, output_query, cross_pass_q, cross_pass_kv_q, final_norm]` + LM head.
@@ -453,26 +429,58 @@ fn evict_snaps(snaps: &mut HashMap<u64, Vec<u8>>, ids: Vec<u64>) {
     }
 }
 
-/// Per-physical-layer weights indexed by static [`FusedOp`] handles.
+/// GQA token-mixer weights for one physical layer.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CompiledLayerWeights {
+pub(crate) struct GqaLayerWeights {
     pub(crate) qkv: LinearWeight,
     pub(crate) qkv_bias: DevSlice,
     pub(crate) o_proj: LinearWeight,
     pub(crate) o_bias: DevSlice,
     pub(crate) sinks: DevSlice,
+    pub(crate) window: CompiledAttnWindow,
+}
+
+/// Strictly orthogonal per-layer token-mixer weights (zero flat optional bags, zero `Box<dyn>`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TokenMixerWeights {
+    Gqa(GqaLayerWeights),
+}
+
+/// Sparse MoE channel-mixer weights for one physical layer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MoeLayerWeights {
     pub(crate) router_w: DevSlice,
     pub(crate) router_bias: DevSlice,
     pub(crate) experts_quant: ExpertQuant,
     pub(crate) experts: HotExpertSlices,
     pub(crate) experts_gu_bias: DevSlice,
     pub(crate) experts_dn_bias: DevSlice,
-    pub(crate) dense_mlp: Option<(LinearWeight, LinearWeight)>,
-    pub(crate) window: CompiledAttnWindow,
+}
+
+/// Strictly orthogonal per-layer channel-mixer weights (zero flat optional bags, zero `Box<dyn>`).
+#[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Copy hot-path enum; zero Box indirection"
+)]
+pub(crate) enum ChannelMixerWeights {
+    #[expect(dead_code, reason = "constructed by DenseMlp loaders in M2 PR 2/3")]
+    Dense {
+        gate_up: LinearWeight,
+        down: LinearWeight,
+    },
+    Moe(MoeLayerWeights),
+}
+
+/// Per-physical-layer weights indexed by static [`FusedOp`] handles.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompiledLayerWeights {
+    pub(crate) token_mixer: TokenMixerWeights,
+    pub(crate) channel_mixer: ChannelMixerWeights,
 }
 
 impl CompiledLayerWeights {
-    pub(crate) fn base(
+    pub(crate) fn gqa_moe(
         qkv: LinearWeight,
         o_proj: LinearWeight,
         router: (DevSlice, DevSlice),
@@ -480,192 +488,91 @@ impl CompiledLayerWeights {
         window: CompiledAttnWindow,
     ) -> Self {
         let z = DevSlice::null();
-        args!(Self; qkv: qkv, qkv_bias: z, o_proj: o_proj, o_bias: z, sinks: z, router_w: router.0, router_bias: router.1,
-            experts_quant: experts.0, experts: experts.1, experts_gu_bias: z, experts_dn_bias: z, dense_mlp: None, window: window)
-    }
-}
-
-/// Active per-`(visit, slot)` compacted sparse page-table override prepared by `DC-Box`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CompiledSparseOverride {
-    pub(crate) page_table_addr: u64,
-    pub(crate) sparse_pos: i32,
-}
-
-/// Opt-in `DC-Box` sparse decode state for [`CompiledEngine`].
-pub struct CompiledDcBoxState {
-    cfg: DcBoxConfig,
-    index: DcBoxIndex,
-    cold_archive: Option<DcBoxColdArchive>,
-    num_visits: usize,
-    max_slots: usize,
-    sparse_pts: Vec<(DeviceBuffer, PinnedHostBuffer)>,
-    active: Vec<Option<CompiledSparseOverride>>,
-    frozen_selected: Vec<Vec<usize>>,
-    vram_resident: Vec<Vec<bool>>,
-    freeze_depth: u32,
-}
-
-impl CompiledDcBoxState {
-    pub(crate) fn allocate(
-        ctx: &L0Context,
-        cfg: DcBoxConfig,
-        kv_quant: KvQuantMode,
-        (nv, n_kv, hd, max_pages, max_slots): (usize, usize, usize, usize, usize),
-        spill_root: Option<&Path>,
-    ) -> Result<Self, EngineError> {
-        cfg.validate()?;
-        let index = DcBoxIndex::new_gqa(nv, n_kv, hd, max_pages)?;
-        let geom = DcBoxPageGeometry::Gqa {
-            kv_quant,
-            num_kv_heads: n_kv,
-            head_dim: hd,
-        };
-        let cold_archive = spill_root
-            .map(|r| DcBoxColdArchive::new_temp(r, geom, max_pages))
-            .transpose()?;
-        let (pt_b, tot) = (max_pages.max(1) * 4, nv * max_slots);
-        let sparse_pts = (0..tot)
-            .map(|_| {
-                Ok::<_, EngineError>((
-                    DeviceBuffer::alloc_aligned(ctx, pt_b)?,
-                    PinnedHostBuffer::alloc_aligned(ctx, pt_b)?,
-                ))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(
-            args!(Self; cfg: cfg, index: index, cold_archive: cold_archive, num_visits: nv, max_slots: max_slots,
-            sparse_pts: sparse_pts, active: vec![None; tot], frozen_selected: vec![Vec::new(); tot],
-            vram_resident: vec![vec![true; max_pages]; nv], freeze_depth: 0),
-        )
-    }
-
-    /// Returns the configured [`DcBoxConfig`].
-    #[must_use]
-    pub const fn config(&self) -> DcBoxConfig {
-        self.cfg
-    }
-    /// Re-entrantly freezes (`true`) or unfreezes (`false`) `DC-Box` cold-page selection refreshes.
-    pub fn set_working_set_frozen(&mut self, frozen: bool) {
-        if step_freeze_depth(&mut self.freeze_depth, frozen) == 0 {
-            self.frozen_selected.iter_mut().for_each(Vec::clear);
+        Self {
+            token_mixer: TokenMixerWeights::Gqa(args!(GqaLayerWeights;
+                qkv: qkv, qkv_bias: z, o_proj: o_proj, o_bias: z, sinks: z, window: window
+            )),
+            channel_mixer: ChannelMixerWeights::Moe(args!(MoeLayerWeights;
+                router_w: router.0, router_bias: router.1, experts_quant: experts.0,
+                experts: experts.1, experts_gu_bias: z, experts_dn_bias: z
+            )),
         }
     }
-    /// Returns the current re-entrant freeze depth (`0` = unfrozen).
-    #[must_use]
-    pub const fn freeze_depth(&self) -> u32 {
-        self.freeze_depth
-    }
-    /// Total VRAM consumed by per-`(visit, slot)` compacted sparse page tables.
-    #[must_use]
-    pub fn vram_bytes(&self) -> u64 {
-        self.sparse_pts.iter().map(|(d, _)| d.len() as u64).sum()
+
+    pub(crate) const fn gqa(&self) -> &GqaLayerWeights {
+        let TokenMixerWeights::Gqa(ref g) = self.token_mixer;
+        g
     }
 
-    pub(crate) fn clear_slot(&mut self, slot: usize) {
-        if slot < self.max_slots {
-            for v in 0..self.num_visits {
-                let i = v * self.max_slots + slot;
-                self.active[i] = None;
-                self.frozen_selected[i].clear();
+    pub(crate) fn moe(&self, layer: u16) -> Result<&MoeLayerWeights, EngineError> {
+        match self.channel_mixer {
+            ChannelMixerWeights::Moe(ref m) => Ok(m),
+            ChannelMixerWeights::Dense { .. } => {
+                Err(EngineError::Runtime(format!("layer {layer} missing MoE")))
             }
         }
     }
 
-    pub(crate) fn reset(&mut self) {
-        self.index.reset();
-        self.active.fill(None);
-        self.frozen_selected.iter_mut().for_each(Vec::clear);
-        self.freeze_depth = 0;
-        self.vram_resident.iter_mut().for_each(|r| r.fill(true));
-    }
-
-    pub(crate) fn sparse_override(
+    pub(crate) fn dense_mlp(
         &self,
-        visit: usize,
-        slot: usize,
-    ) -> Option<CompiledSparseOverride> {
-        (visit < self.num_visits && slot < self.max_slots)
-            .then(|| self.active[visit * self.max_slots + slot])
-            .flatten()
-    }
-
-    pub(crate) fn prepare_visit_slot(
-        &mut self,
-        list: &mut ImmediateList,
-        (visit, slot, pos_start, m): (usize, usize, usize, usize),
-        q_heads: &[f32],
-        full_pt: &[i32],
-    ) -> Result<Option<Vec<Vec<u8>>>, EngineError> {
-        let (entry, tot) = (visit * self.max_slots + slot, pos_start + m);
-        if !self.cfg.is_active(tot) {
-            self.active[entry] = None;
-            return Ok(None);
+        layer: u16,
+    ) -> Result<(LinearWeight, LinearWeight), EngineError> {
+        match self.channel_mixer {
+            ChannelMixerWeights::Dense { gate_up, down } => Ok((gate_up, down)),
+            ChannelMixerWeights::Moe(_) => Err(EngineError::Runtime(format!(
+                "layer {layer} missing DenseMlp"
+            ))),
         }
-        let frozen = self.freeze_depth > 0;
-        let (sel, fetched) = if frozen && !self.frozen_selected[entry].is_empty() {
-            (self.frozen_selected[entry].clone(), Vec::new())
-        } else {
-            let tp = tot.div_ceil(KV_PAGE_TOKENS);
-            let sel = select_pages_dual_channel(
-                &self.index.score_gqa_pages(visit, q_heads, tp)?,
-                tp,
-                &self.cfg,
-            );
-            let fetched = match self.cold_archive.as_mut() {
-                Some(ar) if !frozen => {
-                    let reqs: Vec<ColdBlockRequest> = sel
-                        .iter()
-                        .map(|&p| {
-                            ar.make_request(
-                                slot,
-                                ColdBlockKey::new(visit as u16, slot as u16, p as u32),
-                            )
-                        })
-                        .collect();
-                    let res = &self.vram_resident[visit];
-                    ar.fetch_plan(&PreIoReadPlan::build(&reqs, |k| {
-                        res.get(k.page_id as usize).copied().unwrap_or(true)
-                    }))?
-                }
-                _ => Vec::new(),
-            };
-            if frozen {
-                self.frozen_selected[entry].clone_from(&sel);
-            }
-            (sel, fetched)
-        };
-        let comp = compact_sparse_page_table(full_pt, &sel, pos_start, m)?;
-        let (d_pt, h_pt) = &mut self.sparse_pts[entry];
-        let b = bytemuck::cast_slice(&comp.physical_page_table);
-        h_pt.as_bytes_mut()[..b.len()].copy_from_slice(b);
-        list.copy_h2d(d_pt, h_pt, b.len(), None, &[])?;
-        self.active[entry] = Some(
-            args!(CompiledSparseOverride; page_table_addr: d_pt.device_addr(), sparse_pos: comp.sparse_pos_start as i32),
-        );
-        Ok(Some(fetched))
     }
 }
 
 /// Level Zero [`CommandListGraph`] decode-step recording and replay manager for [`CompiledEngine`].
 #[derive(Default)]
 pub struct CompiledGraphReplay {
-    graph: Option<CommandListGraph>,
-    fallback_queue: Option<CommandQueue>,
-    recorded_key: Option<(usize, usize)>,
+    policy: GraphReplayPolicy,
+    pub(crate) graph: Option<CommandListGraph>,
+    pub(crate) fallback_queue: Option<CommandQueue>,
+    pub(crate) recorded_key: Option<(usize, usize)>,
+    pub(crate) recorded_slot_lm: Option<(usize, CompiledLmMode)>,
+    pub(crate) patches: Vec<MutableDecodePatch>,
 }
 
 impl CompiledGraphReplay {
     /// Creates an empty, unrecorded [`CompiledGraphReplay`] state (`0 B` overhead until used).
     #[must_use]
     pub const fn new() -> Self {
-        args!(Self; graph: None, fallback_queue: None, recorded_key: None)
+        Self::with_policy(GraphReplayPolicy::Auto)
     }
+
+    /// Creates an empty [`CompiledGraphReplay`] state with explicit [`GraphReplayPolicy`].
+    #[must_use]
+    pub const fn with_policy(policy: GraphReplayPolicy) -> Self {
+        args!(Self;
+            policy: policy, graph: None, fallback_queue: None, recorded_key: None,
+            recorded_slot_lm: None, patches: Vec::new()
+        )
+    }
+
+    /// Active [`GraphReplayPolicy`].
+    #[must_use]
+    pub const fn policy(&self) -> GraphReplayPolicy {
+        self.policy
+    }
+
+    /// Updates [`GraphReplayPolicy`] and invalidates any cached graph if disabled.
+    pub fn set_policy(&mut self, policy: GraphReplayPolicy) {
+        self.policy = policy;
+        if !policy.should_replay_live() {
+            self.invalidate();
+        }
+    }
+
     /// Returns the currently recorded `(slot, pos)` key if a closed graph is cached.
     #[must_use]
     pub const fn recorded_key(&self) -> Option<(usize, usize)> {
         self.recorded_key
     }
+
     /// Number of kernel launches recorded inside the cached graph (`0` if unrecorded).
     #[must_use]
     pub fn launch_count(&self) -> usize {
@@ -673,9 +580,12 @@ impl CompiledGraphReplay {
             .as_ref()
             .map_or(0, CommandListGraph::launch_count)
     }
-    /// Invalidates any cached recorded graph key.
+
+    /// Invalidates any cached recorded graph key and mutable patch descriptors.
     pub fn invalidate(&mut self) {
         self.recorded_key = None;
+        self.recorded_slot_lm = None;
+        self.patches.clear();
     }
 }
 
@@ -757,6 +667,10 @@ impl CompiledEngine {
     pub const fn graph_replay(&self) -> &CompiledGraphReplay {
         &self.graph_replay
     }
+    /// Sets the live Level Zero mutable graph replay [`GraphReplayPolicy`].
+    pub fn set_graph_replay_policy(&mut self, policy: GraphReplayPolicy) {
+        self.graph_replay.set_policy(policy);
+    }
 
     /// Prepares the compacted `DC-Box` sparse page table for `(visit, slot)` decode.
     pub fn prepare_dc_box_decode_visit(
@@ -770,6 +684,7 @@ impl CompiledEngine {
         let Some(dc) = self.dc_box.as_mut() else {
             return Ok(None);
         };
+        self.graph_replay.invalidate();
         let list = self.runtime.compute()?;
         dc.prepare_visit_slot(
             list,
@@ -827,11 +742,10 @@ impl CompiledEngine {
             &[],
         )?;
         list.synchronize()?;
-        let b: [u8; 4] = self.h_embed_stage.as_bytes()
-            [ATTNRES_IO_KEFF_OFF..ATTNRES_IO_KEFF_OFF + 4]
-            .try_into()
-            .map_err(|_| EngineError::Runtime("bad k_eff".into()))?;
-        Ok(f64::from(i32::from_le_bytes(b)) / (ar.moe_k_eff_calls as f64))
+        let sum = *bytemuck::from_bytes::<i32>(
+            &self.h_embed_stage.as_bytes()[ATTNRES_IO_KEFF_OFF..ATTNRES_IO_KEFF_OFF + 4],
+        );
+        Ok(f64::from(sum) / (ar.moe_k_eff_calls as f64))
     }
 
     pub(crate) fn reset_slot_sconv_rings(&mut self, slot: usize) -> Result<(), EngineError> {
@@ -909,43 +823,48 @@ impl CompiledEngine {
             let plan = ar.l1_slots[slot]
                 .0
                 .plan_restore(prompt_ids, max_t, need_logits, fp);
-            match plan {
+            let snap_bytes = match plan {
+                LoopedL1RestorePlan::SnapshotRestore { id, .. } => {
+                    ar.l1_slots[slot].1.get(&id).cloned()
+                }
+                _ => None,
+            };
+            let restore_ms =
+                if let (LoopedL1RestorePlan::SnapshotRestore { cached_tokens, .. }, Some(bytes)) =
+                    (plan, snap_bytes.as_deref())
+                {
+                    let t0 = Instant::now();
+                    let _ = self.l1_transfer_wrapping(slot, cached_tokens, Some(bytes))?;
+                    Some(t0.elapsed().as_secs_f64() * 1000.0)
+                } else {
+                    None
+                };
+            if let Some((n, tok, ms)) = match plan {
                 LoopedL1RestorePlan::ExactGreedy {
                     cached_tokens,
                     next_token,
-                } => {
-                    let _ = ar.l1_slots[slot].0.commit_restore(plan);
-                    return Ok(hit(cached_tokens, Some(next_token), 0.0));
-                }
+                } => Some((cached_tokens, Some(next_token), 0.0)),
                 LoopedL1RestorePlan::LiveAppend { cached_tokens }
                 | LoopedL1RestorePlan::LiveRewind {
                     keep_tokens: cached_tokens,
                     ..
                 } => {
+                    self.slots[slot].cached_tokens.truncate(cached_tokens);
+                    Some((cached_tokens, None, 0.0))
+                }
+                LoopedL1RestorePlan::SnapshotRestore { cached_tokens, .. }
+                    if restore_ms.is_some() =>
+                {
+                    self.slots[slot].cached_tokens = prompt_ids[..cached_tokens].to_vec();
+                    Some((cached_tokens, None, restore_ms.unwrap_or(0.0)))
+                }
+                _ => None,
+            } {
+                if let Some(ar) = self.attn_res.as_mut() {
                     let ev = ar.l1_slots[slot].0.commit_restore(plan);
                     evict_snaps(&mut ar.l1_slots[slot].1, ev);
-                    self.slots[slot].cached_tokens.truncate(cached_tokens);
-                    return Ok(hit(cached_tokens, None, 0.0));
                 }
-                LoopedL1RestorePlan::SnapshotRestore { id, cached_tokens } => {
-                    if let Some(bytes) = ar.l1_slots[slot].1.get(&id).cloned() {
-                        let t0 = Instant::now();
-                        let _ = self.l1_transfer_wrapping(slot, cached_tokens, Some(&bytes))?;
-                        let ar = self
-                            .attn_res
-                            .as_mut()
-                            .ok_or_else(|| EngineError::Runtime("missing AttnRes".into()))?;
-                        let ev = ar.l1_slots[slot].0.commit_restore(plan);
-                        evict_snaps(&mut ar.l1_slots[slot].1, ev);
-                        self.slots[slot].cached_tokens = prompt_ids[..cached_tokens].to_vec();
-                        return Ok(hit(
-                            cached_tokens,
-                            None,
-                            t0.elapsed().as_secs_f64() * 1000.0,
-                        ));
-                    }
-                }
-                LoopedL1RestorePlan::Miss => {}
+                return Ok(hit(n, tok, ms));
             }
         } else {
             let st = &self.slots[slot];
@@ -1019,24 +938,20 @@ impl CompiledEngine {
     }
 }
 
-fn add_moe_op_bytes(
-    b: &mut [u64; NUM_OP_CLASSES],
-    lw: &CompiledLayerWeights,
-    (ne, tk): (u64, u64),
-) {
-    b[OpClass::MoeRouterPack as usize] += DevSlice::total_bytes(&[lw.router_w, lw.router_bias]);
+fn add_moe_op_bytes(b: &mut [u64; NUM_OP_CLASSES], mw: &MoeLayerWeights, (ne, tk): (u64, u64)) {
+    b[OpClass::MoeRouterPack as usize] += DevSlice::total_bytes(&[mw.router_w, mw.router_bias]);
     b[OpClass::MoeW3Gu as usize] += (DevSlice::total_bytes(&[
-        lw.experts.gu_qw,
-        lw.experts.gu_sc,
-        lw.experts.gu_gs,
-        lw.experts_gu_bias,
+        mw.experts.gu_qw,
+        mw.experts.gu_sc,
+        mw.experts.gu_gs,
+        mw.experts_gu_bias,
     ]) / ne)
         * tk;
     b[OpClass::MoeW4Dn as usize] += (DevSlice::total_bytes(&[
-        lw.experts.dn_qw,
-        lw.experts.dn_sc,
-        lw.experts.dn_gs,
-        lw.experts_dn_bias,
+        mw.experts.dn_qw,
+        mw.experts.dn_sc,
+        mw.experts.dn_gs,
+        mw.experts_dn_bias,
     ]) / ne)
         * tk;
 }
@@ -1066,18 +981,21 @@ pub(crate) fn compute_compiled_op_bytes(
         let kv_pt = 2 * nkv * (u64::from(cfg.head_dim) + 4);
         prog.for_each_swa_rel_visit(|l, v| {
             let (lw, alw) = (&layers[l], &ar_ls[l]);
+            let TokenMixerWeights::Gqa(ref gw) = lw.token_mixer;
             b[OpClass::LoopAttnRes as usize] += DevSlice::total_bytes(&alw.in_norms)
                 + DevSlice::total_bytes(&alw.norms_q)
                 + DevSlice::total_bytes(&alw.ctrl)
                 + 8 * h;
-            b[OpClass::AttnGqa as usize] += lw.qkv.vram_bytes()
+            b[OpClass::AttnGqa as usize] += gw.qkv.vram_bytes()
                 + alw.wk.vram_bytes()
                 + alw.wv.vram_bytes()
-                + lw.o_proj.vram_bytes()
+                + gw.o_proj.vram_bytes()
                 + DevSlice::total_bytes(&alw.rel)
                 + ((pos + 1).min(kv_slots[v]) as u64) * kv_pt;
             b[OpClass::Sconv as usize] += DevSlice::total_bytes(&alw.sconv);
-            add_moe_op_bytes(&mut b, lw, (ne, tk));
+            if let ChannelMixerWeights::Moe(ref mw) = lw.channel_mixer {
+                add_moe_op_bytes(&mut b, mw, (ne, tk));
+            }
         });
         b[OpClass::LoopAttnRes as usize] +=
             DevSlice::total_bytes(&[globals.w[1], globals.w[4]]) + 4 * h;
@@ -1087,7 +1005,8 @@ pub(crate) fn compute_compiled_op_bytes(
     }
     let kv_pt = 2 * nkv * (u64::from(cfg.head_dim) + 2);
     for (l, lw) in layers.iter().enumerate() {
-        let span = match lw.window {
+        let TokenMixerWeights::Gqa(ref gw) = lw.token_mixer;
+        let span = match gw.window {
             CompiledAttnWindow::Full => (pos + 1) as u64,
             CompiledAttnWindow::Sliding { window, .. } => ((pos + 1).min(window as usize)) as u64,
         };
@@ -1096,14 +1015,15 @@ pub(crate) fn compute_compiled_op_bytes(
             norm_weights.get(l * 2 + 1).copied().unwrap_or_default(),
         ];
         b[OpClass::NormResidual as usize] += DevSlice::total_bytes(&lns) + 8 * h;
-        b[OpClass::AttnGqa as usize] += lw.qkv.vram_bytes()
-            + lw.o_proj.vram_bytes()
-            + DevSlice::total_bytes(&[lw.qkv_bias, lw.o_bias, lw.sinks])
+        b[OpClass::AttnGqa as usize] += gw.qkv.vram_bytes()
+            + gw.o_proj.vram_bytes()
+            + DevSlice::total_bytes(&[gw.qkv_bias, gw.o_bias, gw.sinks])
             + span * kv_pt;
-        if let Some((gu, dn)) = lw.dense_mlp {
-            b[OpClass::DenseMlp as usize] += gu.vram_bytes() + dn.vram_bytes();
-        } else {
-            add_moe_op_bytes(&mut b, lw, (ne, tk));
+        match lw.channel_mixer {
+            ChannelMixerWeights::Dense { gate_up, down } => {
+                b[OpClass::DenseMlp as usize] += gate_up.vram_bytes() + down.vram_bytes();
+            }
+            ChannelMixerWeights::Moe(ref mw) => add_moe_op_bytes(&mut b, mw, (ne, tk)),
         }
     }
     b[OpClass::NormResidual as usize] +=
@@ -1117,14 +1037,18 @@ impl CausalTarget for CompiledEngine {
     fn runtime_info(&self) -> ModelRuntimeInfo {
         let (hot_cap, moe_vram, mut moe_quant) = self.moe_exec.runtime_meta();
         if self.attn_res.is_some() {
-            let nv = self
-                .layers
-                .iter()
-                .any(|l| l.experts_quant == ExpertQuant::Nvfp4G16);
-            let w4 = self
-                .layers
-                .iter()
-                .any(|l| l.experts_quant == ExpertQuant::W4A16G128);
+            let nv = self.layers.iter().any(|l| {
+                matches!(
+                    l.channel_mixer,
+                    ChannelMixerWeights::Moe(ref m) if m.experts_quant == ExpertQuant::Nvfp4G16
+                )
+            });
+            let w4 = self.layers.iter().any(|l| {
+                matches!(
+                    l.channel_mixer,
+                    ChannelMixerWeights::Moe(ref m) if m.experts_quant == ExpertQuant::W4A16G128
+                )
+            });
             moe_quant = match (nv, w4) {
                 (true, true) => "mixed_nvfp4_w4a16",
                 (true, false) => "nvfp4_g16",

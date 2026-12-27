@@ -36,9 +36,10 @@ use crate::EngineError;
 use super::attnres::{load_attnres_embed_host, load_attnres_weights, ATTNRES_KERNEL_UNITS};
 use super::{
     args, compiled_layer_window, compiled_ws_spec_full, expand_plan_visits, AttnResRuntime,
-    CompiledAttnWindow, CompiledDcBoxState, CompiledEngine, CompiledGraphReplay,
-    CompiledLayerWeights, CompiledLoadOptions, CompiledProgram, CompiledQuadIds, CompiledSlotState,
-    CompiledWsSlices, LowerConfig, COMPILED_HEAD_DIM_GQA64, COMPILED_PREFILL_CHUNK_M,
+    ChannelMixerWeights, CompiledAttnWindow, CompiledDcBoxState, CompiledEngine,
+    CompiledGraphReplay, CompiledLayerWeights, CompiledLoadOptions, CompiledProgram,
+    CompiledQuadIds, CompiledSlotState, CompiledWsSlices, GqaLayerWeights, LowerConfig,
+    MoeLayerWeights, TokenMixerWeights, COMPILED_HEAD_DIM_GQA64, COMPILED_PREFILL_CHUNK_M,
     GPT_OSS_SWIGLU_ALPHA,
 };
 
@@ -216,15 +217,15 @@ fn load_std_layer(
                 .transpose()?
                 .unwrap_or_default();
         }
-        let mut lw =
-            CompiledLayerWeights::base(qkv, o_proj, (rw, rb), &(ExpertQuant::Mxfp4G32, hot), win);
-        (
-            lw.qkv_bias,
-            lw.o_bias,
-            lw.sinks,
-            lw.experts_gu_bias,
-            lw.experts_dn_bias,
-        ) = (qkv_bias, o_bias, sinks, gu_b, dn_b);
+        let lw = CompiledLayerWeights {
+            token_mixer: TokenMixerWeights::Gqa(args!(GqaLayerWeights;
+                qkv: qkv, qkv_bias: qkv_bias, o_proj: o_proj, o_bias: o_bias, sinks: sinks, window: win
+            )),
+            channel_mixer: ChannelMixerWeights::Moe(args!(MoeLayerWeights;
+                router_w: rw, router_bias: rb, experts_quant: ExpertQuant::Mxfp4G32,
+                experts: hot, experts_gu_bias: gu_b, experts_dn_bias: dn_b
+            )),
+        };
         Ok((in_ln, post_ln, lw))
     })
 }
@@ -462,10 +463,12 @@ impl CompiledEngine {
             list.synchronize()?;
         }
         let (moe_q, moe_act) = if is_ar {
-            let has_nv = parts
-                .layers
-                .iter()
-                .any(|l| l.experts_quant == ExpertQuant::Nvfp4G16);
+            let has_nv = parts.layers.iter().any(|l| {
+                matches!(
+                    l.channel_mixer,
+                    ChannelMixerWeights::Moe(ref m) if m.experts_quant == ExpertQuant::Nvfp4G16
+                )
+            });
             let q = if has_nv {
                 ExpertQuant::Nvfp4G16
             } else {
@@ -546,7 +549,8 @@ impl CompiledEngine {
             weight_arena: parts.weight_arena, state_arena: state_arena, ws_arena: ws_arena, norm_weights: parts.norm_weights,
             lm_head: parts.lm_head, layers: parts.layers, kv_planes: sb.kv_planes, ws: ws, static_bufs: parts.static_bufs,
             full_page_table_host: parts.full_page_table_host, h_embed_stage: h_embed_stage, moe_exec: moe_exec, hot_order_path: hot_order_path,
-            nvme_cache: nvme_cache, h_nvme_stage: h_nvme_stage, dc_box: dc_box, graph_replay: CompiledGraphReplay::new(),
+            nvme_cache: nvme_cache, h_nvme_stage: h_nvme_stage, dc_box: dc_box,
+            graph_replay: CompiledGraphReplay::with_policy(opts.graph_replay_policy),
             rewind_keep: opts.rewind_keep, slots: vec![CompiledSlotState::default(); max_slots], attn_res: parts.attn_res,
             vram_used_bytes: vram_used_bytes, load_ms: 0.0);
         if engine.attn_res.is_some() {

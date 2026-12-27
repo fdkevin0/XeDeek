@@ -65,6 +65,13 @@ pub trait ComputeSink {
     #[inline]
     fn set_profile_tag(&mut self, _tag: u8) {}
 
+    /// Reserves a mutable-argument command ID for the immediately following kernel launch when
+    /// recording into a mutable [`crate::CommandListGraph`] (`Ok(None)` on non-mutable sinks).
+    #[inline]
+    fn reserve_mutable_arg_cmd_id(&mut self) -> L0Result<Option<u64>> {
+        Ok(None)
+    }
+
     /// Enqueue a kernel launch on this compute command list.
     fn launch_kernel(
         &mut self,

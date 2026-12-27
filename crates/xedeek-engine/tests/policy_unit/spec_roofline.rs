@@ -229,4 +229,18 @@ fn roofline_bytes_reflect_weight_dtype_and_inkling_loop_count() {
         estimate_active_and_total_bytes_for_dtype(&inkling_3x, Some(TensorDType::W4A16G128));
     assert!(act_3x > act_1x);
     assert_eq!(tot_3x, tot_1x);
+
+    // Looped-depth scaling must depend strictly on `residual.loop_count > 1`, not `ModelFamily`.
+    let mut generic_loop_1x = dense;
+    generic_loop_1x.residual.loop_start_layer = 4;
+    generic_loop_1x.residual.loop_end_layer = 12;
+    generic_loop_1x.residual.loop_count = 1;
+    let mut generic_loop_3x = generic_loop_1x;
+    generic_loop_3x.residual.loop_count = 3;
+    let (g1, gt1) =
+        estimate_active_and_total_bytes_for_dtype(&generic_loop_1x, Some(TensorDType::W4A16G128));
+    let (g3, gt3) =
+        estimate_active_and_total_bytes_for_dtype(&generic_loop_3x, Some(TensorDType::W4A16G128));
+    assert!(g3 > g1);
+    assert_eq!(gt3, gt1);
 }
