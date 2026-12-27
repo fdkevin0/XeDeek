@@ -11,6 +11,7 @@
 
 mod forward;
 mod loader;
+mod nvme_prefix;
 #[cfg(test)]
 mod offline_tests;
 mod spec;
@@ -27,6 +28,10 @@ use crate::causal_target::{
     AdaptiveKMode, CausalTarget, CustomSpecOutput, DevSlice, ExpertByteLens, ExpertQuant,
     PrefixRestore,
 };
+use crate::kv::nvme_cache::{
+    NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS,
+};
+use crate::kv::MIN_EXACT_PREFIX_LEN;
 use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
 use crate::moe::{HotExpertSlices, MoeExecutor, OwnedLayerExperts, SplitMoeScratch};
@@ -68,8 +73,13 @@ pub struct NemoChonkLoadOptions {
     pub mtp_draft_k: usize,
     /// Dynamic draft-length policy for embedded MTP (`Calibrated` by default, `Off` for fixed `mtp_draft_k`).
     pub mtp_adaptive_k: AdaptiveKMode,
-    /// Optional cache directory for persisting `hot_order_<fingerprint>.bin` (`XDHOT02`).
+    /// Optional cache directory for persisting `hot_order_<fingerprint>.bin` (`XDHOT02`) and
+    /// L2 NVMe `DirectBlockIo` multi-session prefix checkpoints.
     pub kv_cache_dir: Option<PathBuf>,
+    /// L2 NVMe prefix cache disk quota in GiB (default `32.0`).
+    pub kv_cache_disk_gb: f64,
+    /// L2 NVMe prefix cache TTL in hours (`0.0` = no expiry; default `72.0`).
+    pub kv_cache_ttl_hours: f64,
 }
 
 impl Default for NemoChonkLoadOptions {
@@ -87,6 +97,8 @@ impl Default for NemoChonkLoadOptions {
             mtp_draft_k: NEMOCHONK_MTP_MAX_K,
             mtp_adaptive_k: AdaptiveKMode::Calibrated,
             kv_cache_dir: None,
+            kv_cache_disk_gb: DEFAULT_NVME_CACHE_DISK_GB,
+            kv_cache_ttl_hours: DEFAULT_NVME_CACHE_TTL_HOURS,
         }
     }
 }
@@ -496,6 +508,14 @@ impl NemoChonkBlockWeights {
     }
 
     #[inline]
+    pub(crate) const fn dsa(&self) -> Option<&DsaWeights> {
+        match &self.mixer {
+            NemoChonkMixerWeights::Dsa(d) => Some(d),
+            NemoChonkMixerWeights::Gdp(_) => None,
+        }
+    }
+
+    #[inline]
     pub(crate) const fn is_gdp(&self) -> bool {
         matches!(self.mixer, NemoChonkMixerWeights::Gdp(_))
     }
@@ -616,6 +636,8 @@ pub struct NemoChonkTarget {
     pub(crate) gdp_checkpoint_bytes: Vec<u8>,
     pub(crate) mtp_checkpoint_len: usize,
     pub(crate) mtp_checkpoint_h_last: Vec<u8>,
+    pub(crate) nvme_cache: NvmeStateCache,
+    pub(crate) h_nvme_stage: Option<PinnedHostBuffer>,
 }
 
 impl NemoChonkTarget {
@@ -673,6 +695,7 @@ impl CausalTarget for NemoChonkTarget {
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {
         self.flush_and_save_hot_order()?;
+        self.nvme_cache.flush();
         Ok(self.runtime.enter_idle()?)
     }
 
@@ -684,19 +707,29 @@ impl CausalTarget for NemoChonkTarget {
         &mut self,
         prompt_ids: &[i32],
         max_restore_tokens: usize,
-        _need_logits: bool,
+        need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
+        let l1_best = self.l1_restorable_len(prompt_ids, max_restore_tokens);
+        let cap = max_restore_tokens.min(prompt_ids.len().saturating_sub(1));
+        if self.nvme_cache.enabled() && cap >= MIN_EXACT_PREFIX_LEN && l1_best < cap {
+            let r = self.try_restore_nvme_prefix(prompt_ids, cap, need_logits, false, l1_best)?;
+            if r.cached_tokens > 0 {
+                return Ok(r);
+            }
+        }
         self.try_restore_prefix_impl(prompt_ids, max_restore_tokens)
     }
 
     fn save_prefix_checkpoint(&mut self, tokens: &[i32]) -> Result<(), EngineError> {
-        self.save_prefix_checkpoint_impl(tokens)
+        self.save_prefix_checkpoint_impl(tokens)?;
+        self.save_nvme_prefix(tokens, false)
     }
 
     fn clear_prefix_cache(&mut self) {
         self.cached_tokens.clear();
         self.gdp_checkpoint_len = 0;
         self.mtp_checkpoint_len = 0;
+        self.nvme_cache.flush();
     }
 
     fn has_custom_speculative(&self) -> bool {
@@ -712,13 +745,28 @@ impl CausalTarget for NemoChonkTarget {
         if !self.has_mtp() || max_gen <= 1 {
             return Ok(None);
         }
-        self.generate_spec_mtp(req, max_gen, on_batch).map(Some)
+        let cap = req.prompt_ids.len().saturating_sub(1);
+        let l1_spec = self.l1_spec_restorable_len(&req.prompt_ids);
+        let nvme_restore =
+            if self.nvme_cache.enabled() && cap >= MIN_EXACT_PREFIX_LEN && l1_spec < cap {
+                self.try_restore_nvme_prefix(&req.prompt_ids, cap, true, true, l1_spec)?
+            } else {
+                PrefixRestore::default()
+            };
+        let mut out = self.generate_spec_mtp(req, max_gen, on_batch)?;
+        if nvme_restore.cached_tokens > 0 {
+            out.cache_tier = 2;
+            out.restore_ms += nvme_restore.restore_ms;
+        }
+        let _ = self.save_nvme_prefix(&req.prompt_ids, true);
+        Ok(Some(out))
     }
 }
 
 impl Drop for NemoChonkTarget {
     fn drop(&mut self) {
         let _ = self.flush_and_save_hot_order();
+        self.nvme_cache.flush();
         let _ = self.runtime.enter_idle();
     }
 }
