@@ -213,6 +213,7 @@ pub struct XePrebakedBuilder {
     cmd_dwords_len: usize,
     last_state: Option<RecordedCcsState>,
     launch_count: usize,
+    mode_switches: (usize, usize, usize),
 }
 
 impl XePrebakedBuilder {
@@ -228,6 +229,7 @@ impl XePrebakedBuilder {
             cmd_dwords_len: 0,
             last_state: None,
             launch_count: 0,
+            mode_switches: (0, 0, 0),
         }
     }
 
@@ -272,13 +274,26 @@ impl XePrebakedBuilder {
         self.ioh_bytes.resize(aligned_end, 0);
 
         let env = &kernel.ze_info.execution_env;
+        // Once EU fusion is disabled in `CFE_STATE`, keep it latched for the rest of the batch
+        // so we never pay mid-batch `CFE_STATE` front-end drains toggling fusion back on.
+        let disable_eu_fusion = env.require_disable_eufusion
+            || self.last_state.is_some_and(|prev| prev.disable_eu_fusion);
         let state = RecordedCcsState {
             has_dpas: env.has_dpas,
             large_grf: env.grf_count > 128,
-            disable_eu_fusion: env.require_disable_eufusion,
+            disable_eu_fusion,
         };
         if let Some(prev) = self.last_state {
             if prev != state {
+                if prev.has_dpas != state.has_dpas {
+                    self.mode_switches.0 += 1;
+                }
+                if prev.large_grf != state.large_grf {
+                    self.mode_switches.1 += 1;
+                }
+                if prev.disable_eu_fusion != state.disable_eu_fusion {
+                    self.mode_switches.2 += 1;
+                }
                 let mut sw = Vec::with_capacity(9);
                 encode_ccs_mode_switch(
                     Some((prev.has_dpas, prev.large_grf, prev.disable_eu_fusion)),
@@ -444,6 +459,7 @@ impl XePrebakedBuilder {
                 cmd_offset,
                 fence_imm_byte_offset,
                 launch_count: self.launch_count,
+                mode_switches: self.mode_switches,
                 timeout_ns: DEFAULT_WAIT_TIMEOUT_NS,
             },
             slots,
@@ -459,6 +475,7 @@ pub struct XePrebakedBatch {
     cmd_offset: usize,
     fence_imm_byte_offset: Option<usize>,
     launch_count: usize,
+    mode_switches: (usize, usize, usize),
     timeout_ns: i64,
 }
 
@@ -473,6 +490,12 @@ impl XePrebakedBatch {
     #[must_use]
     pub const fn launch_count(&self) -> usize {
         self.launch_count
+    }
+
+    /// Mid-batch CCS mode switch counts `(dpas_switches, large_grf_switches, cfe_switches)`.
+    #[must_use]
+    pub const fn mode_switches(&self) -> (usize, usize, usize) {
+        self.mode_switches
     }
 
     /// Patch a 4-byte (`u32`) scalar directly into the WC-mapped VRAM BO in-place.

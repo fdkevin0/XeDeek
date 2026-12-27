@@ -1359,8 +1359,9 @@ fn run_lever2_prebaked_and_selfdrive() {
     let sd_t = summarize_us(&mut sd_total);
     let (sd_step_med, sd_step_p95) = (sd_t.med_us / 16.0, sd_t.p95_us / 16.0);
 
+    let (dpas_sw, grf_sw, cfe_sw) = prebaked.mode_switches();
     eprintln!(
-        "=== [Lever 2] 24L / 217 Launches / 16 Dynamic Pos Steps (PR #182 Isomorphic, vram={:.1} MiB) ===",
+        "=== [Lever 2] 24L / 217 Launches / 16 Dynamic Pos Steps (PR #182 Isomorphic, vram={:.1} MiB, mode_sw=dpas:{dpas_sw}/grf:{grf_sw}/cfe:{cfe_sw}) ===",
         (device.vram_used_bytes() as f64) / (1024.0 * 1024.0)
     );
     eprintln!(
