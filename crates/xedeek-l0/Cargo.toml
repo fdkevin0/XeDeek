@@ -24,6 +24,9 @@ thiserror.workspace = true
 xedeek-core.workspace = true
 zstd = { version = "0.14", default-features = false, optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring.workspace = true
+
 [build-dependencies]
 sha2.workspace = true
 

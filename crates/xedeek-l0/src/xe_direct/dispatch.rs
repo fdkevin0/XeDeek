@@ -686,6 +686,98 @@ pub fn encode_compute_walker(
     .emit(out);
 }
 
+/// Flush CPU write-combining / store buffers so GPU reads observe prior CPU writes.
+#[inline]
+pub(crate) fn cpu_wc_store_fence() {
+    fence(Ordering::Release);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_sfence` is a baseline SSE2 instruction present on all x86_64 CPUs.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+}
+
+/// Coherent `4 KiB` host fence page holding both the GPU in-batch `MI_STORE_DATA_IMM`
+/// timeline qword (offset `0`) and the `xe.ko` `DRM_XE_SYNC_TYPE_USER_FENCE` qword (offset `8`).
+pub(crate) struct XeFencePage {
+    bo: XeBuffer,
+    seq: u64,
+}
+
+impl XeFencePage {
+    /// Allocate and zero-initialize a `4 KiB` coherent host fence page.
+    pub(crate) fn new(device: &XeDevice) -> L0Result<Self> {
+        let mut bo = XeBuffer::alloc_host(device, 4096)?;
+        if let Some(slice) = bo.as_mut_slice() {
+            slice[..64].fill(0);
+        }
+        Ok(Self { bo, seq: 0 })
+    }
+
+    #[inline]
+    pub(crate) fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    #[inline]
+    pub(crate) const fn batch_fence_gpu_va(&self) -> u64 {
+        self.bo.gpu_va() + BATCH_FENCE_OFFSET as u64
+    }
+
+    #[inline]
+    pub(crate) const fn kmd_fence_gpu_va(&self) -> u64 {
+        self.bo.gpu_va() + KMD_FENCE_OFFSET as u64
+    }
+
+    /// Submit `batch_gpu_va` to `queue_id` asynchronously, signaling this page's KMD user fence.
+    pub(crate) fn submit_async(
+        &self,
+        device: &XeDevice,
+        queue_id: u32,
+        batch_gpu_va: u64,
+        seq: u64,
+    ) -> L0Result<()> {
+        cpu_wc_store_fence();
+        let sync = DrmXeSync::signal_user_fence(self.kmd_fence_gpu_va(), seq);
+        device.exec(queue_id, batch_gpu_va, &[sync])
+    }
+
+    /// Block until both `WAIT_USER_FENCE` and the in-batch `MI_STORE_DATA_IMM` reach `seq`.
+    pub(crate) fn wait(
+        &self,
+        device: &XeDevice,
+        queue_id: u32,
+        seq: u64,
+        timeout_ns: i64,
+    ) -> L0Result<()> {
+        let cpu_ptr = self
+            .bo
+            .cpu_ptr()
+            .ok_or_else(|| L0Error::InvalidArgument("fence BO is not CPU-mapped".into()))?;
+        let kmd_fence_cpu = (cpu_ptr as u64) + KMD_FENCE_OFFSET as u64;
+        // SAFETY: `self.bo` is live for the duration of `wait` and `KMD_FENCE_OFFSET` is 8-byte aligned.
+        unsafe {
+            device.wait_user_fence_addr(
+                kmd_fence_cpu,
+                seq,
+                DRM_XE_UFENCE_WAIT_OP_GTE,
+                u64::MAX,
+                timeout_ns,
+                queue_id,
+            )?;
+        }
+        // SAFETY: `cpu_ptr` is 4 KiB-aligned and live; offset 0 holds the 64-bit GPU timeline fence.
+        let gpu_fence = unsafe { &*(cpu_ptr.cast::<AtomicU64>()) }.load(Ordering::Acquire);
+        if gpu_fence < seq {
+            return Err(L0Error::InvalidArgument(format!(
+                "in-batch MI_STORE_DATA_IMM fence mismatch: observed {gpu_fence}, expected >= {seq}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CcsPipelineState {
     instruction_base_va: u64,
@@ -740,6 +832,11 @@ impl XeDispatcher {
         self.private_bo.gpu_va()
     }
 
+    /// Invalidate cached CCS pipeline preamble state (e.g. after running an external batch on the CCS queue).
+    pub fn invalidate_ccs_state(&mut self) {
+        self.last_ccs_state = None;
+    }
+
     /// Submit a minimal no-op CCS batch (`MI_STORE_DATA_IMM` + `MI_BATCH_BUFFER_END`)
     /// and wait for completion via `DRM_IOCTL_XE_WAIT_USER_FENCE`.
     pub fn submit_noop_ccs(&mut self) -> L0Result<()> {
@@ -748,6 +845,37 @@ impl XeDispatcher {
         self.scratch_dwords.clear();
         encode_fence_and_end(fence_va, seq, &mut self.scratch_dwords);
         self.submit_scratch_and_wait(self.device.ccs_queue_id(), seq)
+    }
+
+    /// Copy `byte_len` bytes between arbitrary bound GPU VAs (e.g. `USERPTR` host memory to VRAM)
+    /// on the hardware Blitter/Copy Engine (`BCS`).
+    pub fn copy_va_bcs(
+        &mut self,
+        src_gpu_va: u64,
+        src_placement: XeBufferPlacement,
+        dst_gpu_va: u64,
+        dst_placement: XeBufferPlacement,
+        byte_len: usize,
+    ) -> L0Result<()> {
+        let bcs_q = self.device.bcs_queue_id();
+        if bcs_q == 0 {
+            return Err(L0Error::InvalidArgument(
+                "device has no BCS copy exec queue".into(),
+            ));
+        }
+        let seq = self.next_seq();
+        let fence_va = self.batch_fence_gpu_va();
+        self.scratch_dwords.clear();
+        encode_bcs_copy_packets(
+            src_gpu_va,
+            src_placement,
+            dst_gpu_va,
+            dst_placement,
+            byte_len,
+            &mut self.scratch_dwords,
+        )?;
+        encode_fence_and_end(fence_va, seq, &mut self.scratch_dwords);
+        self.submit_scratch_and_wait(bcs_q, seq)
     }
 
     /// Copy `byte_len` bytes from `src` to `dst` on the hardware Blitter/Copy Engine (`BCS`)
@@ -765,25 +893,13 @@ impl XeDispatcher {
                 dst.size()
             )));
         }
-        let bcs_q = self.device.bcs_queue_id();
-        if bcs_q == 0 {
-            return Err(L0Error::InvalidArgument(
-                "device has no BCS copy exec queue".into(),
-            ));
-        }
-        let seq = self.next_seq();
-        let fence_va = self.batch_fence_gpu_va();
-        self.scratch_dwords.clear();
-        encode_bcs_copy_packets(
+        self.copy_va_bcs(
             src.gpu_va(),
             src.placement(),
             dst.gpu_va(),
             dst.placement(),
             byte_len,
-            &mut self.scratch_dwords,
-        )?;
-        encode_fence_and_end(fence_va, seq, &mut self.scratch_dwords);
-        self.submit_scratch_and_wait(bcs_q, seq)
+        )
     }
 
     /// Dispatch a compiled kernel from `heap` on the CCS compute queue and wait for completion.

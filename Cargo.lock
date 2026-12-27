@@ -3106,6 +3106,7 @@ name = "xedeek-l0"
 version = "0.0.0-dev"
 dependencies = [
  "half",
+ "io-uring",
  "libloading",
  "object",
  "ruzstd",
