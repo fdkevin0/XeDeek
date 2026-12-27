@@ -489,11 +489,51 @@ fn binary_executes_doctor_json_in_isolated_xdg_without_touching_gpu() {
                 {"name": "level_zero", "status": "fail"},
                 {"name": "drm_render"}
             ],
-            "summary": {"env_warn": 5, "op_ok": 0}
+            "summary": {"op_ok": 0}
         }),
     );
     assert!(report["profile"].is_null());
-    assert_eq!(report["env_checks"].as_array().unwrap().len(), 8);
+    let checks = report["env_checks"].as_array().unwrap();
+    let env_ok = report["summary"]["env_ok"].as_u64().unwrap() as usize;
+    let env_warn = report["summary"]["env_warn"].as_u64().unwrap() as usize;
+    let env_fail = report["summary"]["env_fail"].as_u64().unwrap() as usize;
+    assert!(checks.len() >= 8);
+    assert!(env_warn >= 5);
+    assert_eq!(env_ok + env_warn + env_fail, checks.len());
+
+    let piped = isolated_cmd(dir.path())
+        .args(["doctor"])
+        .env("XEDEEK_KERNELS_DIR", dir.path().join("missing.zebin_pack"))
+        .env("XEDEEK_ZE_LOADER_PATH", dir.path().join("missing_ze.so"))
+        .output()
+        .unwrap();
+    assert!(piped.status.success());
+    let plain_text = String::from_utf8(piped.stdout).unwrap();
+    assert!(!plain_text.contains('\x1b'));
+    assert!(plain_text.contains("=== XeDeek Doctor (check) ==="));
+
+    let forced_rich = isolated_cmd(dir.path())
+        .args(["doctor"])
+        .env("CLICOLOR_FORCE", "1")
+        .env("XEDEEK_KERNELS_DIR", dir.path().join("missing.zebin_pack"))
+        .env("XEDEEK_ZE_LOADER_PATH", dir.path().join("missing_ze.so"))
+        .output()
+        .unwrap();
+    assert!(forced_rich.status.success());
+    let rich_text = String::from_utf8(forced_rich.stdout).unwrap();
+    assert!(rich_text.contains('\x1b') && rich_text.contains("╭─"));
+
+    let no_color = isolated_cmd(dir.path())
+        .args(["doctor"])
+        .env("CLICOLOR_FORCE", "1")
+        .env("NO_COLOR", "1")
+        .env("XEDEEK_KERNELS_DIR", dir.path().join("missing.zebin_pack"))
+        .env("XEDEEK_ZE_LOADER_PATH", dir.path().join("missing_ze.so"))
+        .output()
+        .unwrap();
+    assert!(no_color.status.success());
+    let no_color_text = String::from_utf8(no_color.stdout).unwrap();
+    assert!(!no_color_text.contains('\x1b'));
 }
 
 #[tokio::test]

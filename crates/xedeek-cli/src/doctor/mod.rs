@@ -3,13 +3,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::ffi::OsStr;
-use std::fmt::Write as _;
+mod hw_checks;
+mod report;
+
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
 use xedeek_core::{
     evaluate_op_health, BaselineHealth, CalibrationStore, CpuProfile, DaemonConfig, DispatchPolicy,
     EnvCheckStatus, EnvDiagnostic, GpuProfile, HardwareFingerprint, HardwareProfile,
@@ -30,6 +31,8 @@ use xedeek_server::DaemonStatusResponse;
 use crate::calibrate::{calibrate_vram_limit, probe_sysfs_vram_and_driver};
 use crate::cli::DoctorArgs;
 use crate::client::DaemonControlClient;
+use hw_checks::collect_hardware_optimization_checks;
+pub use report::{format_doctor_report, DoctorReport, DoctorSummary, KernelPackDiagnostic};
 
 pub const MIN_HEALTHY_GPU_D2D_GB_S: f64 = 150.0;
 pub const MIN_HEALTHY_PCIE_GB_S: f64 = 10.0;
@@ -51,72 +54,6 @@ const STANDARD_ZE_LOADER_DIRS: &[&str] = &[
     "/lib/x86_64-linux-gnu",
 ];
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct DoctorSummary {
-    pub env_ok: usize,
-    pub env_warn: usize,
-    pub env_fail: usize,
-    pub op_ok: usize,
-    pub op_optimize: usize,
-    pub op_fault: usize,
-}
-
-impl DoctorSummary {
-    #[must_use]
-    pub fn from_diagnostics(env_checks: &[EnvDiagnostic], op_health: &[OpDiagnostic]) -> Self {
-        let mut s = Self::default();
-        for c in env_checks {
-            *match c.status {
-                EnvCheckStatus::Ok => &mut s.env_ok,
-                EnvCheckStatus::Warn => &mut s.env_warn,
-                EnvCheckStatus::Fail => &mut s.env_fail,
-            } += 1;
-        }
-        for op in op_health {
-            *match op.status {
-                OpHealthStatus::Ok => &mut s.op_ok,
-                OpHealthStatus::Optimize => &mut s.op_optimize,
-                OpHealthStatus::Fault => &mut s.op_fault,
-            } += 1;
-        }
-        s
-    }
-}
-
-/// Structured kernel pack provenance emitted in [`DoctorReport`] JSON output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct KernelPackDiagnostic {
-    /// Load origin (`embedded-aot`, `embedded-spirv-cache`, `embedded-spirv-jit`, `env-override`, `dev-fallback`).
-    pub origin: String,
-    /// Short 16-hex-char SHA-256 ABI digest read from the active trailer or pack, when available.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub abi_sha256: Option<String>,
-    /// Compile-time expected 16-hex-char SHA-256 ABI digest (`EXPECTED_KERNEL_ABI_SHA256`).
-    pub expected_abi_sha256: String,
-    /// Embedded `XZFB` slices (e.g. `acm-g10 (aot)`, `spir64 (spirv-il)`).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub embedded_slices: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct DoctorReport {
-    pub mode: String,
-    pub hardware_profile_path: String,
-    pub daemon_running: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub daemon_state: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub daemon_active_model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kernels: Option<KernelPackDiagnostic>,
-    pub env_checks: Vec<EnvDiagnostic>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile: Option<HardwareProfile>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub calibration: Option<VramCalibrationRecord>,
-    pub summary: DoctorSummary,
-}
-
 fn diag(
     name: &str,
     status: EnvCheckStatus,
@@ -133,6 +70,24 @@ fn diag(
 
 fn env_ok(name: &str, detail: impl Into<String>) -> EnvDiagnostic {
     diag(name, EnvCheckStatus::Ok, detail, None)
+}
+
+fn configured_kv_cache_dir(cfg: &DaemonConfig) -> Option<PathBuf> {
+    let sentinel = XdgPaths::resolve_with(
+        |_| Some(OsString::from("/__xedeek_doctor_unset_kv__")),
+        None,
+    );
+    let effective = cfg.effective_kv_cache_dir(&sentinel, "probe");
+    (effective != sentinel.kv_cache_dir_for_model("probe"))
+        .then(|| effective.parent().unwrap_or(&effective).to_path_buf())
+}
+
+fn replace_or_push_env_check(env_checks: &mut Vec<EnvDiagnostic>, check: EnvDiagnostic) {
+    if let Some(slot) = env_checks.iter_mut().find(|c| c.name == check.name) {
+        *slot = check;
+    } else {
+        env_checks.push(check);
+    }
 }
 
 fn eval_op_with_correctness(
@@ -561,14 +516,18 @@ fn check_store_file<T>(
 fn check_config_files(
     xdg: &XdgPaths,
     env_checks: &mut Vec<EnvDiagnostic>,
-) -> (Option<VramCalibrationRecord>, Option<HardwareProfile>) {
+) -> (
+    Option<DaemonConfig>,
+    Option<VramCalibrationRecord>,
+    Option<HardwareProfile>,
+) {
     let (cfg_p, reg_p, cal_p, prof_p) = (
         xdg.daemon_config_path(),
         xdg.models_registry_path(),
         xdg.calibration_path(),
         xdg.hardware_profile_path(),
     );
-    check_store_file(
+    let daemon_cfg = check_store_file(
         env_checks,
         "daemon_config",
         &cfg_p,
@@ -582,15 +541,13 @@ fn check_config_files(
                 .exists()
                 .then(|| {
                     let c = DaemonConfig::load(&cfg_p)?;
-                    Ok((
-                        (),
-                        format!(
-                            "bind {}, batch={}, moe_threads={}",
-                            c.bind_addr(),
-                            c.max_batch_size,
-                            c.moe_cpu_threads
-                        ),
-                    ))
+                    let detail = format!(
+                        "bind {}, batch={}, moe_threads={}",
+                        c.bind_addr(),
+                        c.max_batch_size,
+                        c.moe_cpu_threads
+                    );
+                    Ok((c, detail))
                 })
                 .transpose()
         },
@@ -654,7 +611,7 @@ fn check_config_files(
                 }))
         },
     );
-    (cal, prof)
+    (daemon_cfg, cal, prof)
 }
 
 fn check_daemon_status(socket_path: &Path, status: Option<&DaemonStatusResponse>) -> EnvDiagnostic {
@@ -848,99 +805,6 @@ pub fn build_hardware_profile(
     }
 }
 
-#[must_use]
-pub fn format_doctor_report(report: &DoctorReport) -> String {
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "=== XeDeek Doctor ({}) ===\nProfile Path: {}\n\nEnv Checks:\n  {:<18} {:<6} DETAIL",
-        report.mode, report.hardware_profile_path, "CHECK", "STATUS"
-    );
-    for c in &report.env_checks {
-        let st = match c.status {
-            EnvCheckStatus::Ok => "OK",
-            EnvCheckStatus::Warn => "WARN",
-            EnvCheckStatus::Fail => "FAIL",
-        };
-        let _ = writeln!(out, "  {:<18} {:<6} {}", c.name, st, c.detail);
-        if let Some(ref fix) = c.remediation {
-            let _ = writeln!(out, "  {:<18} {:<6} -> {fix}", "", "");
-        }
-    }
-
-    if let Some(ref p) = report.profile {
-        let hdr = if report.mode == "tune" {
-            "Hardware Profile & Dispatch Policy"
-        } else {
-            "Cached Hardware Profile & Dispatch Policy"
-        };
-        let _ = writeln!(
-            out,
-            "\n{hdr} (updated {}):\n  GPU      : {} ({} EUs @ {} MHz, driver={})\n  GPU BW   : D2D {:.1} GB/s | PCIe H2D {:.1} GB/s, D2H {:.1} GB/s | launch {:.2} us\n  CPU      : {} ({}P/{}L, {}x L3 {}, ISA={})\n  CPU BW   : RAM peak {:.1} GB/s, opt {:.1} GB/s | SpinPool {:.2} us | PLE mmap {:.1} ns\n  Dispatch : moe_cpu_threads={} | w4a16_isa={} | w3a16_isa={}",
-            p.updated_at_utc, p.gpu.name, p.gpu.total_eus, p.gpu.core_clock_mhz, p.fingerprint.gpu_driver,
-            p.gpu.d2d_copy_gb_s, p.gpu.pcie_h2d_gb_s, p.gpu.pcie_d2h_gb_s, p.gpu.empty_launch_us,
-            p.cpu.model, p.cpu.physical_cores, p.cpu.logical_cores, p.cpu.l3_domains, p.cpu.l3_size, p.cpu.isa_flags,
-            p.cpu.host_ram_peak_gb_s, p.cpu.host_ram_optimal_gb_s, p.cpu.empty_launch_us, p.cpu.ple_mmap_ns_per_lookup,
-            p.dispatch_policy.optimal_moe_cpu_threads, p.dispatch_policy.cpu_moe_w4a16_isa, p.dispatch_policy.cpu_moe_w3a16_isa
-        );
-        if !p.op_health.is_empty() {
-            let _ = writeln!(out, "\nOp Health (OK / OPTIMIZE / FAULT):\n  {:<5} {:<44} {:<10} {:>8} {:>8} {:>8} {:>6}  STATUS", "DEV", "OP", "REGIME", "MEAS_US", "SOL_US", "BW_GBS", "EFF%");
-            for op in &p.op_health {
-                let reg = match op.regime {
-                    OpRegime::MemoryBandwidth => "mem_bw",
-                    OpRegime::ReadWriteSymmetric => "rw_sym",
-                    OpRegime::LatencyBound => "latency",
-                    OpRegime::ComputeBound => "compute",
-                };
-                let st = match op.status {
-                    OpHealthStatus::Ok => "OK",
-                    OpHealthStatus::Optimize => "OPTIMIZE",
-                    OpHealthStatus::Fault => "FAULT",
-                };
-                let _ = writeln!(
-                    out,
-                    "  {:<5} {:<44} {:<10} {:>8.2} {:>8.2} {:>8.1} {:>5.1}%  {st}",
-                    op.device,
-                    op.name,
-                    reg,
-                    op.measured_us,
-                    op.sol_us,
-                    op.achieved_gb_s,
-                    op.efficiency_pct
-                );
-                if op.status == OpHealthStatus::Fault {
-                    if let Some(ref note) = op.note {
-                        let _ = writeln!(out, "        -> {note}");
-                    }
-                }
-            }
-        }
-    } else {
-        let _ = writeln!(
-            out,
-            "\nCached Hardware Profile: none (run `xedeek doctor --tune` while GPU is idle)"
-        );
-    }
-
-    if let Some(ref cal) = report.calibration {
-        let _ = writeln!(
-            out,
-            "VRAM Cap : {} MiB ({:.2} GiB) | peak_no_evict={} MiB ({})",
-            cal.safe_cap_mb,
-            cal.safe_cap_mb as f64 / 1024.0,
-            cal.peak_no_evict_mb,
-            cal.device
-        );
-    }
-    let s = &report.summary;
-    let _ = writeln!(
-        out,
-        "\nSummary: env(ok={}, warn={}, fail={}) | ops(ok={}, optimize={}, fault={})",
-        s.env_ok, s.env_warn, s.env_fail, s.op_ok, s.op_optimize, s.op_fault
-    );
-    out
-}
-
 struct HardwareTuneOutput {
     cpu: CpuDoctorReport,
     gpu: GpuDoctorReport,
@@ -1024,24 +888,33 @@ async fn tune_and_persist_profile(
         DetectedGpuArch::from_probed(tune.detected_arch),
         tune.load_origin,
     );
-    env_checks[0] = zebin_check;
-    env_checks[1] = env_ok(
-        "level_zero",
-        format!("libze_loader.so.1 ready ({})", tune.gpu.device_name),
-    );
-    env_checks[5] = env_ok(
-        "calibration",
-        format!(
-            "{} (safe_cap={} MiB, peak_no_evict={} MiB, device={})",
-            cal_path.display(),
-            tune.calibration.safe_cap_mb,
-            tune.calibration.peak_no_evict_mb,
-            tune.calibration.device
+    replace_or_push_env_check(&mut env_checks, zebin_check);
+    replace_or_push_env_check(
+        &mut env_checks,
+        env_ok(
+            "level_zero",
+            format!("libze_loader.so.1 ready ({})", tune.gpu.device_name),
         ),
     );
-    env_checks[6] = env_ok(
-        "hardware_profile",
-        format!("saved to {} ({ts})", profile_path.display()),
+    replace_or_push_env_check(
+        &mut env_checks,
+        env_ok(
+            "calibration",
+            format!(
+                "{} (safe_cap={} MiB, peak_no_evict={} MiB, device={})",
+                cal_path.display(),
+                tune.calibration.safe_cap_mb,
+                tune.calibration.peak_no_evict_mb,
+                tune.calibration.device
+            ),
+        ),
+    );
+    replace_or_push_env_check(
+        &mut env_checks,
+        env_ok(
+            "hardware_profile",
+            format!("saved to {} ({ts})", profile_path.display()),
+        ),
     );
     let profile =
         build_hardware_profile(&tune.cpu, &tune.gpu, tune.driver, zebin_ok, env_checks, ts);
@@ -1104,8 +977,15 @@ pub async fn run_doctor(args: &DoctorArgs, xdg: &XdgPaths) -> Result<DoctorRepor
         l0_check,
         check_drm_render_nodes_in(Path::new("/dev/dri")),
     ];
-    let (cached_cal, cached_profile) = check_config_files(xdg, &mut base_checks);
+    let (daemon_cfg, cached_cal, cached_profile) = check_config_files(xdg, &mut base_checks);
     base_checks.push(check_daemon_status(&socket_path, daemon_status.as_ref()));
+    let kv_cache_dir = daemon_cfg.as_ref().and_then(configured_kv_cache_dir);
+    base_checks.extend(collect_hardware_optimization_checks(
+        Path::new("/sys/class/drm"),
+        kv_cache_dir.as_deref(),
+        Path::new("/proc/mounts"),
+        Path::new("/sys/block"),
+    ));
     let (mode, env_checks, profile, calibration, kernels) = if args.tune {
         let (profile, cal, live_kernels) = tune_and_persist_profile(xdg, base_checks).await?;
         let env_checks = profile.env_checks.clone();
@@ -1146,48 +1026,6 @@ mod tests {
         assert_eq!(format_utc_rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_utc_rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(format_utc_rfc3339(1_735_689_600), "2025-01-01T00:00:00Z");
-    }
-
-    #[test]
-    fn doctor_summary_tallies_env_and_op_statuses() {
-        let envs = [
-            diag("a", EnvCheckStatus::Ok, "ok", None),
-            diag("b", EnvCheckStatus::Warn, "warn", Some("")),
-            diag("c", EnvCheckStatus::Fail, "fail", Some("")),
-        ];
-        let mk = |name, us, bw, base| {
-            evaluate_op_health(&OpHealthInput {
-                name,
-                device: "gpu",
-                regime: OpRegime::MemoryBandwidth,
-                bytes: 4_000_000,
-                flops: 0,
-                measured_us: us,
-                empty_launch_us: 4.0,
-                measured_bw_gb_s: bw,
-                peak_tflops: 0.0,
-                baseline_health: base,
-            })
-        };
-        let s = DoctorSummary::from_diagnostics(
-            &envs,
-            &[
-                mk("fast", 12.0, 340.0, BaselineHealth::Healthy),
-                mk("slow", 40.0, 340.0, BaselineHealth::Healthy),
-                mk("faulty", 12.0, 100.0, BaselineHealth::Degraded),
-            ],
-        );
-        assert_eq!(
-            (
-                s.env_ok,
-                s.env_warn,
-                s.env_fail,
-                s.op_ok,
-                s.op_optimize,
-                s.op_fault
-            ),
-            (1, 1, 1, 1, 1, 1)
-        );
     }
 
     #[test]
