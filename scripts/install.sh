@@ -22,7 +22,10 @@ EOF
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --tag)
-      [ "$#" -ge 2 ] && [ -n "$2" ] || { printf 'error: --tag requires a non-empty value\n' >&2; exit 2; }
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        printf 'error: --tag requires a non-empty value\n' >&2
+        exit 2
+      fi
       TAG="$2"
       shift 2
       ;;
