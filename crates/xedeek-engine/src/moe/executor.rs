@@ -24,7 +24,7 @@ use crate::EngineError;
 
 use super::cold::{
     partition_m1_routes, run_cold_eval_upload, stage_and_copy_expert_swap, ColdBatchRoutes,
-    ColdEvalWork, ColdMoeSpec, ExpertSwapBuffers, GroupedMoeRoutes, HotExpertSlices,
+    ColdEvalWork, ColdMoeSpec, ExpertSwapBuffers, GroupedHotCsr, GroupedMoeRoutes, HotExpertSlices,
     PreparedColdPrefill,
 };
 use super::kernels::{
@@ -42,11 +42,14 @@ use super::meta::{
     MoePass, VerifyRouteBuffer,
 };
 use super::packs::{
-    batch_routed_slices, PrefillMoeScratch, RoutedPack, DEV_HOT_META_SIZE_BYTES,
+    batch_routed_slices, PrefillMoeScratch, RoutedPack, DEV_HOT_META_SIZE_BYTES, MAX_PCIE_MISSES,
     MAX_ROUTED_EXPERTS_CAP, PREFILL_CHUNK_M, PREFILL_META_MAX_GROUPS, SIZEOF_BATCH_ROUTED_PACK,
     SIZEOF_PREFILL_MOE_META, SIZEOF_PREFILL_ROUTED_PACK, SIZEOF_ROUTED_PACK,
 };
-use super::waves::{lbl_phase_b, run_cold_waves, ColdWaveEnv, ColdWaveMode, LblHostWorkspace};
+use super::waves::{
+    lbl_phase_b, run_cold_waves, run_split_cold_waves, split_prefill_uses_waves, ColdWaveEnv,
+    ColdWaveMode, LblHostWorkspace, PcieDsts, SplitWaveStaging, WaveStagingRef, SPLIT_WAVE_MIN_M,
+};
 
 const HOT_ORDER_CHECKPOINT_ROUTES: u64 = 4096;
 
@@ -154,6 +157,7 @@ pub(crate) struct MoeExecutor {
     h_wts: PinnedHostBuffer,
     h_keff: Option<PinnedHostBuffer>,
     packed: Option<PackedWaveStaging>,
+    split_wave: Option<SplitWaveStaging>,
     h_meta_stage: PinnedHostBuffer,
     h_promo_stage: PinnedHostBuffer,
     h_slot_table: Vec<i16>,
@@ -216,10 +220,23 @@ impl MoeExecutor {
         } else {
             CpuMoeEngine::new(cpu_threads)
         };
-        let ev_pool = EventPool::new(ctx, if packed.is_some() { 10 } else { 4 })?;
+        let need_split_waves = packed.is_none()
+            && matches!(cfg.mode, MoeExecMode::SplitPhase { .. })
+            && cfg.max_chunk_m >= SPLIT_WAVE_MIN_M
+            && cfg.hot_cap < cfg.num_experts
+            && cfg.top_k <= MAX_ROUTED_EXPERTS_CAP
+            && exp_b > 0;
+        let ev_pool = EventPool::new(
+            ctx,
+            if packed.is_some() || need_split_waves {
+                10
+            } else {
+                4
+            },
+        )?;
         let (msz, rb) = (SIZEOF_PREFILL_MOE_META, cfg.max_chunk_m * cfg.top_k * 4);
         let (mut d_batch_meta, mut d_pref_meta, mut extra_vram) = (None, None, 0u64);
-        let (mut h_keff, mut pk, mut hot_order_path) = (None, None, None);
+        let (mut h_keff, mut pk, mut split_wave, mut hot_order_path) = (None, None, None, None);
         let (mut ids_b, mut wts_b, mut meta_b, mut promo_b, mut vl) =
             (rb, rb, msz, (exp_b + 12 + cfg.num_experts * 2).max(256), 0);
         if let Some((pcie_miss_cap, alloc_batch, path)) = packed {
@@ -249,6 +266,21 @@ impl MoeExecutor {
             meta_b = ((max_groups * (2 + cfg.max_chunk_m * 3) + cfg.max_chunk_m * (1 + cfg.top_k))
                 * 4)
             .max(256);
+            if need_split_waves {
+                let cold_e = cfg.num_experts.saturating_sub(cfg.hot_cap);
+                let cap = MAX_PCIE_MISSES.min(cold_e.next_multiple_of(2)).max(2);
+                let sw = SplitWaveStaging::alloc(
+                    ctx,
+                    &ev_pool,
+                    cfg.expert_lens(),
+                    (cfg.gu_quant, cfg.dn_quant),
+                    cap,
+                    cfg.max_chunk_m,
+                )?;
+                extra_vram = sw.vram_bytes();
+                d_pref_meta = Some(dev(sw.wave_meta_cfg().2)?);
+                split_wave = Some(sw);
+            }
         }
         let vram_bytes = extra_vram
             + [
@@ -285,6 +317,7 @@ impl MoeExecutor {
             h_wts: pin(wts_b)?,
             h_keff,
             packed: pk,
+            split_wave,
             h_meta_stage: pin(meta_b)?,
             h_promo_stage: pin(promo_b)?,
             h_slot_table,
@@ -628,6 +661,9 @@ impl MoeExecutor {
         self.finish_pending_promotion(None)?;
         if std::mem::take(&mut self.promo_ev_pending) {
             self.ev_promo.wait()?;
+        }
+        if let Some(sw) = self.split_wave.as_mut() {
+            sw.wait_banks_idle()?;
         }
         Ok(())
     }
@@ -1134,27 +1170,18 @@ impl MoeExecutor {
         Ok((sc.d_out, true))
     }
 
-    fn finish_split_grouped(
+    fn upload_and_launch_split_hot(
         &mut self,
         s: &SplitRoutedStep<'_>,
         gpu: &mut MoeGpuCtx<'_>,
-        has_hot_pool: bool,
+        csr: &GroupedHotCsr,
+        residual_add: Option<u64>,
         sig_eplb: bool,
-    ) -> Result<(DevSlice, bool), EngineError> {
-        let (m, tk, sc, ml) = (s.m, self.cfg.top_k, s.sc, s.moe_layer_idx.unwrap_or(0));
-        let (ids, wts) = route_slices(&self.h_ids, &self.h_wts, m * tk);
-        let g = GroupedMoeRoutes::partition(&self.residency, ml, has_hot_pool, m, tk, ids, wts);
-        let has_cold = !g.cold_by_eid.is_empty();
-        if has_cold {
-            let job = ColdWork::Prefill(m, Some(&g.cold_by_eid));
-            self.eval_cold(s.moe_layer_idx, s.cold_override, job, sc.d_y_cpu, None, gpu)?;
-        }
-        let Some(ref csr) = g.hot_csr else {
-            return Ok((sc.d_y_cpu, false));
-        };
+    ) -> Result<(), EngineError> {
         if sig_eplb {
             self.ev_hot_moe.reset()?;
         }
+        let (m, tk, sc) = (s.m, self.cfg.top_k, s.sc);
         let list = gpu.runtime.compute()?;
         let srcs: [&[u8]; 7] = [
             cast_slice(&csr.slots),
@@ -1190,7 +1217,7 @@ impl MoeExecutor {
             mid: sc.d_moe_mid.addr(),
             pair_out: sc.d_moe_pair_out.addr(),
             y: sc.d_out.addr(),
-            residual_add: has_cold.then_some(sc.d_y_cpu.addr()),
+            residual_add,
         };
         self.launch_grouped_hot(
             gpu.catalog,
@@ -1198,6 +1225,82 @@ impl MoeExecutor {
             s.hot,
             (meta, io, m),
             sig_eplb.then_some(&self.ev_hot_moe),
+        )
+    }
+
+    fn finish_split_grouped(
+        &mut self,
+        s: &SplitRoutedStep<'_>,
+        gpu: &mut MoeGpuCtx<'_>,
+        has_hot_pool: bool,
+        sig_eplb: bool,
+    ) -> Result<(DevSlice, bool), EngineError> {
+        let (m, tk, sc, ml) = (s.m, self.cfg.top_k, s.sc, s.moe_layer_idx.unwrap_or(0));
+        let (ids, wts) = route_slices(&self.h_ids, &self.h_wts, m * tk);
+        let g = GroupedMoeRoutes::partition(&self.residency, ml, has_hot_pool, m, tk, ids, wts);
+        let has_cold = !g.cold_by_eid.is_empty();
+        let has_owned = s.cold_override.is_some()
+            || s.moe_layer_idx
+                .and_then(|i| self.cold_layers.get(i).and_then(LayerColdBank::owned))
+                .is_some();
+        let can_wave = self.split_wave.is_some() && self.d_prefill_moe_meta.is_some() && has_owned;
+        if split_prefill_uses_waves(m, has_cold, can_wave) {
+            let has_hot = if let Some(ref csr) = g.hot_csr {
+                self.upload_and_launch_split_hot(s, gpu, csr, None, sig_eplb)?;
+                true
+            } else {
+                false
+            };
+            let hot_groups = g.hot_csr.as_ref().map_or(0, |c| c.slots.len());
+            let owned = s.cold_override.or_else(|| {
+                s.moe_layer_idx
+                    .and_then(|i| self.cold_layers.get(i).and_then(LayerColdBank::owned))
+            });
+            let sw = self
+                .split_wave
+                .as_mut()
+                .ok_or_else(|| EngineError::Runtime("missing split_wave".into()))?;
+            let d_meta = self
+                .d_prefill_moe_meta
+                .as_mut()
+                .ok_or_else(|| EngineError::Runtime("missing prefill_meta".into()))?;
+            let out = run_split_cold_waves(
+                gpu,
+                sw,
+                &self.cpu_engine,
+                &mut self.moe_scratch,
+                owned,
+                (
+                    &g.cold_by_eid,
+                    sc,
+                    d_meta,
+                    &self.h_x_norm,
+                    &mut self.h_y_cpu,
+                ),
+                (
+                    self.cfg.num_experts,
+                    tk,
+                    m,
+                    self.expert_lens,
+                    self.cfg.cold_moe_spec(),
+                ),
+                (has_hot, hot_groups),
+            )?;
+            return Ok((out, has_hot));
+        }
+        if has_cold {
+            let job = ColdWork::Prefill(m, Some(&g.cold_by_eid));
+            self.eval_cold(s.moe_layer_idx, s.cold_override, job, sc.d_y_cpu, None, gpu)?;
+        }
+        let Some(ref csr) = g.hot_csr else {
+            return Ok((sc.d_y_cpu, false));
+        };
+        self.upload_and_launch_split_hot(
+            s,
+            gpu,
+            csr,
+            has_cold.then_some(sc.d_y_cpu.addr()),
+            sig_eplb,
         )?;
         Ok((sc.d_out, true))
     }
@@ -1724,8 +1827,10 @@ impl MoeExecutor {
             .ok_or_else(|| EngineError::Runtime("missing packed".into()))?;
         let mut env = ColdWaveEnv {
             gpu,
-            pk,
-            cfg: s.cfg,
+            pk: WaveStagingRef::from_packed(pk),
+            dsts: PcieDsts::Arena(&s.io.pcie_dsts),
+            num_experts: num_e,
+            top_k: tk,
             lens: self.expert_lens,
             spec: self.cfg.cold_moe_spec(),
             io: s.io,
@@ -1734,6 +1839,12 @@ impl MoeExecutor {
             m: s.m,
             prior_init: ng > 0,
             ready_gpu_us: (ng as f64) * 1.5,
+            max_pairs: usize::MAX,
+            mcfg: (
+                PREFILL_META_MAX_GROUPS,
+                PREFILL_CHUNK_M,
+                SIZEOF_PREFILL_MOE_META,
+            ),
             d_meta,
             h_x_norm: &self.h_x_norm,
             h_y_cpu: &mut self.h_y_cpu,
@@ -1822,8 +1933,10 @@ impl MoeExecutor {
             .ok_or_else(|| EngineError::Runtime("missing packed".into()))?;
         let mut env = ColdWaveEnv {
             gpu,
-            pk,
-            cfg,
+            pk: WaveStagingRef::from_packed(pk),
+            dsts: PcieDsts::Arena(&io.pcie_dsts),
+            num_experts: cfg.moe.num_experts as usize,
+            top_k: cfg.moe.num_experts_per_tok as usize,
             lens: self.expert_lens,
             spec: self.cfg.cold_moe_spec(),
             io: *io,

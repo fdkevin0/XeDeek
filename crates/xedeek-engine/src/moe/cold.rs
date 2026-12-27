@@ -20,7 +20,10 @@ use crate::causal_target::{
 use crate::policy::residency::{ExpertResidencyTracker, PreparedSwap, MAX_EXPERTS};
 use crate::EngineError;
 
-use super::kernels::{HotExpertAddrs, MoeActivation};
+use super::kernels::{
+    GroupedMoeDispatch, GroupedMoeIo, HotExpertAddrs, HotExpertBiases, MoeActivation,
+};
+use super::meta::GroupedHotMeta;
 use super::packs::MAX_ROUTED_EXPERTS_CAP;
 
 /// Maximum cold expert groups in a batched decode/verify step (`MAX_VERIFY_M * MAX_ROUTED_EXPERTS_CAP`).
@@ -420,6 +423,29 @@ enum ColdMoeBackend {
 }
 
 impl ColdMoeSpec {
+    /// Builds a grouped GPU MoE dispatch matching this cold spec's quants, activation, and latent dims.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn grouped_dispatch(
+        self,
+        weights: HotExpertAddrs,
+        meta: GroupedHotMeta,
+        io: GroupedMoeIo,
+        m: usize,
+    ) -> GroupedMoeDispatch {
+        GroupedMoeDispatch {
+            quants: (self.gu_quant, self.dn_quant),
+            activation: self.activation,
+            weights,
+            biases: HotExpertBiases { gu: None, dn: None },
+            meta,
+            io,
+            m: m as i32,
+            hidden: self.hidden as i32,
+            inter: self.inter as i32,
+        }
+    }
+
     fn backend(self) -> Result<ColdMoeBackend, EngineError> {
         match (self.gu_quant, self.dn_quant, self.activation) {
             (
