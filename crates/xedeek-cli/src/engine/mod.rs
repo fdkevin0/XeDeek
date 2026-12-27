@@ -10,13 +10,12 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use xedeek_core::arch::EngineRoute;
+use xedeek_core::arch::{EngineRoute, ModelPlan};
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{
-    CalibrationStore, DaemonConfig, DispatchPolicy, DraftSupport, HardwareProfileStore,
-    ModelConfig, ModelFamily, ModelFamilyCapabilities, ModelSpec, VramCalibrationLookupStatus,
-    XdgPaths,
+    CalibrationStore, DaemonConfig, DispatchPolicy, DraftSupport, EffectiveCapabilities,
+    HardwareProfileStore, ModelConfig, ModelSpec, VramCalibrationLookupStatus, XdgPaths,
 };
 use xedeek_engine::gpt_oss::GptOssLoadOptions;
 use xedeek_engine::inkling::{InklingLoadOptions, InklingRunner};
@@ -173,39 +172,46 @@ fn resolve_vram_cap_bytes(spec: &ModelSpec, xdg: &XdgPaths) -> Option<u64> {
     )
 }
 
-fn warn_ignored_spec_options(model_id: &str, family: ModelFamily, spec: &ModelSpec) {
+fn warn_ignored_spec_options(
+    model_id: &str,
+    label: &str,
+    caps: EffectiveCapabilities,
+    spec: &ModelSpec,
+) {
     if spec.l2_cache_mb.is_some() {
         tracing::warn!(model = %model_id, "l2_cache_mb is deprecated and ignored in 2-tier (L1 VRAM + L2 NVMe) mode; configure kv_cache_disk_gb in daemon.json");
     }
-    let c = family.capabilities();
     let ignored: Vec<_> = [
         (
             "ple_quant",
-            !c.supports_ple_quant && spec.ple_quant.is_some(),
+            !caps.supports_ple_quant && spec.ple_quant.is_some(),
         ),
-        ("kv_quant", !c.supports_kv_quant && spec.kv_quant.is_some()),
+        (
+            "kv_quant",
+            !caps.supports_kv_quant && spec.kv_quant.is_some(),
+        ),
         (
             "vram_headroom_mb",
-            !c.supports_vram_headroom && spec.vram_headroom_mb.is_some(),
+            !caps.supports_vram_headroom && spec.vram_headroom_mb.is_some(),
         ),
         (
             "moe_top_p",
-            !c.supports_moe_pruning && spec.moe_top_p.is_some(),
+            !caps.supports_moe_pruning && spec.moe_top_p.is_some(),
         ),
         (
             "moe_min_k",
-            !c.supports_moe_pruning && spec.moe_min_k.is_some(),
+            !caps.supports_moe_pruning && spec.moe_min_k.is_some(),
         ),
         (
             "max_batch_size",
-            spec.max_batch_size.is_some_and(|b| b > c.max_batch_size),
+            spec.max_batch_size.is_some_and(|b| b > caps.max_batch_size),
         ),
     ]
     .into_iter()
     .filter_map(|(n, bad)| bad.then_some(n))
     .collect();
     if !ignored.is_empty() {
-        tracing::warn!(model = %model_id, family = family.as_str(), ignored_fields = %ignored.join(", "), "models.json specifies options unsupported by this model family");
+        tracing::warn!(model = %model_id, arch = label, ignored_fields = %ignored.join(", "), "models.json specifies options unsupported by this model plan/backend");
     }
 }
 
@@ -232,20 +238,18 @@ fn infer_spec_strategy(model_path: &Path, draft_path: &Path) -> SpecStrategy {
     }
 }
 
-fn validate_zero_host_kv_for_family(
+fn validate_zero_host_kv(
     model_id: &str,
-    family: ModelFamily,
+    label: &str,
+    caps: EffectiveCapabilities,
     zero_host_kv: bool,
     kv_cache_dir: Option<&Path>,
 ) -> Result<()> {
     if !zero_host_kv {
         return Ok(());
     }
-    if !family.capabilities().supports_zero_host_kv {
-        bail!(
-            "--zero-host-kv is not supported for {} ('{model_id}')",
-            family.display_name()
-        );
+    if !caps.supports_zero_host_kv {
+        bail!("--zero-host-kv is not supported for {label} ('{model_id}')");
     }
     if kv_cache_dir.is_none_or(|p| p.as_os_str().is_empty()) {
         bail!(
@@ -255,22 +259,22 @@ fn validate_zero_host_kv_for_family(
     Ok(())
 }
 
-fn validate_draft_for_family(
+fn validate_draft(
     model_id: &str,
-    family: ModelFamily,
+    label: &str,
+    caps: EffectiveCapabilities,
     model_path: &Path,
     effective_draft: Option<&Path>,
 ) -> Result<()> {
     let Some(dp) = effective_draft else {
         return Ok(());
     };
-    let name = family.display_name();
-    match family.capabilities().draft_support {
+    match caps.draft_support {
         DraftSupport::Unsupported => bail!(
-            "speculative decoding (--draft-model) is not supported for {name} ('{model_id}')"
+            "speculative decoding (--draft-model) is not supported for {label} ('{model_id}')"
         ),
         DraftSupport::EmbeddedMtpOnly if dp != model_path && !dir_has_embedded_mtp(dp) => bail!(
-            "{name} ('{model_id}') only supports embedded Qwen4 MTP weights; external DFlash2 drafters are not supported ({})",
+            "{label} ('{model_id}') only supports embedded Qwen4 MTP weights; external DFlash2 drafters are not supported ({})",
             dp.display()
         ),
         _ => Ok(()),
@@ -459,7 +463,7 @@ impl EngineBuildContext<'_> {
         }
     }
 
-    fn load_tier1_causal(self, caps: ModelFamilyCapabilities) -> Result<Arc<dyn ManagedEngine>> {
+    fn load_tier1_causal(self, caps: EffectiveCapabilities) -> Result<Arc<dyn ManagedEngine>> {
         let (model_path, effective_draft, spec_cfg) =
             (self.model_path, self.effective_draft, self.spec_cfg);
         let opts = self.paged_causal_options(caps.default_prefill_chunk_m);
@@ -508,7 +512,7 @@ impl EngineBuildContext<'_> {
         self,
         route: EngineRoute,
         family_label: &str,
-        caps: ModelFamilyCapabilities,
+        caps: EffectiveCapabilities,
     ) -> Result<Arc<dyn ManagedEngine>> {
         let vram_headroom_bytes = self.vram_headroom_bytes();
         let prefill_chunk_m = caps.default_prefill_chunk_m;
@@ -774,26 +778,32 @@ impl DefaultEngineBuilder {
                 return Ok(finalize_loaded_engine(model_id, model_path, spec, engine));
             }
         };
-        manifest.config.validate().with_context(|| {
+        let plan = ModelPlan::from_config(&manifest.config).with_context(|| {
             format!(
                 "invalid HuggingFace model config in {}",
                 model_path.display()
             )
         })?;
-
         let family = manifest.family;
-        let caps = family.capabilities();
-        let Some(route) = EngineRoute::from_family(family) else {
+        let Some(route) = EngineRoute::from_plan(&plan) else {
             bail!(
                 "model '{model_id}' at {} is an {} draft model and cannot be loaded as a target model",
                 model_path.display(),
                 family.display_name()
             );
         };
-        validate_draft_for_family(model_id, family, model_path, effective_draft)?;
-        validate_zero_host_kv_for_family(
+        let caps = plan.effective_capabilities(route);
+        validate_draft(
             model_id,
-            family,
+            family.display_name(),
+            caps,
+            model_path,
+            effective_draft,
+        )?;
+        validate_zero_host_kv(
+            model_id,
+            family.display_name(),
+            caps,
             ctx.zero_host_kv,
             ctx.kv_cache_dir.as_deref(),
         )?;
@@ -811,7 +821,7 @@ impl DefaultEngineBuilder {
             .unwrap_or(daemon_cfg.max_batch_size)
             .clamp(1, caps.max_batch_size);
 
-        warn_ignored_spec_options(model_id, family, spec);
+        warn_ignored_spec_options(model_id, family.as_str(), caps, spec);
         ctx.weight_precision = effective_weight_precision(spec, route, is_gguf);
         xedeek_hf::precision::validate_precision(family, ctx.weight_precision)?;
 
@@ -832,9 +842,19 @@ fn load_sniffed_fallback(
             model_path.display()
         )
     })?;
-    match sniffed.plan.route() {
-        EngineRoute::ComposableTier1 => {
-            let caps = sniffed.plan.capabilities();
+    match EngineRoute::from_plan(&sniffed.plan) {
+        Some(EngineRoute::ComposableTier1) => {
+            let caps = sniffed
+                .plan
+                .effective_capabilities(EngineRoute::ComposableTier1);
+            validate_zero_host_kv(
+                model_id,
+                "auto-sniffed",
+                caps,
+                ctx.zero_host_kv,
+                ctx.kv_cache_dir.as_deref(),
+            )?;
+            warn_ignored_spec_options(model_id, "auto-sniffed", caps, ctx.spec);
             ctx.max_batch_size = ctx
                 .spec
                 .max_batch_size
@@ -855,7 +875,7 @@ fn load_sniffed_fallback(
             )?))
         }
         other => bail!(
-            "auto-sniffed model '{model_id}' at {} resolved to specialized route {other:?}, but legacy inspection failed: {legacy_err}",
+            "auto-sniffed model '{model_id}' at {} resolved to route {other:?}, but legacy inspection failed: {legacy_err}",
             model_path.display()
         ),
     }
@@ -1314,7 +1334,6 @@ mod tests {
         let model_dir = Path::new("/tmp/model");
         let draft_dir = Path::new("/tmp/dflash2-draft");
         let qwen3_8b = ModelConfig {
-            family: ModelFamily::Qwen3Dense,
             num_hidden_layers: 36,
             hidden_size: 4096,
             intermediate_size: 12_288,
@@ -1362,44 +1381,52 @@ mod tests {
         assert_eq!(embedded_out, Some(model_dir));
     }
 
+    fn caps_for_route(route: EngineRoute) -> EffectiveCapabilities {
+        let b = route.backend_capabilities();
+        EffectiveCapabilities {
+            supports_ple_quant: b.supports_ple_quant,
+            supports_kv_quant: b.supports_kv_quant,
+            supports_vram_headroom: b.supports_vram_headroom,
+            supports_moe_pruning: b.supports_moe_pruning,
+            supports_zero_host_kv: b.supports_zero_host_kv,
+            supports_inplace_rewind: b.supports_inplace_rewind,
+            max_batch_size: b.max_batch_size,
+            draft_support: b.draft_support,
+            default_prefill_chunk_m: b.default_prefill_chunk_m,
+            prefer_all_physical_cores_single_ccd: b.prefer_all_physical_cores_single_ccd,
+        }
+    }
+
     #[test]
     fn validate_draft_rejects_inkling_and_flash_next_external_dflash2() {
         let model = Path::new("/tmp/target-model");
         let draft = Path::new("/tmp/external-dflash2");
+        let ink_caps = caps_for_route(EngineRoute::InklingSoL);
+        let fn_caps = ModelPlan::from_config(&ModelConfig::qwen38_flash_next())
+            .expect("flash-next plan")
+            .effective_capabilities(EngineRoute::FlashNextSoL);
+        let tier1_caps = caps_for_route(EngineRoute::ComposableTier1);
+
+        assert!(validate_draft("inkling", "Inkling-2-Mini", ink_caps, model, None).is_ok());
         assert!(
-            validate_draft_for_family("inkling", ModelFamily::InklingLoopedMoe, model, None)
-                .is_ok()
+            validate_draft("inkling", "Inkling-2-Mini", ink_caps, model, Some(draft))
+                .unwrap_err()
+                .to_string()
+                .contains("Inkling")
         );
-        assert!(validate_draft_for_family(
-            "inkling",
-            ModelFamily::InklingLoopedMoe,
-            model,
-            Some(draft),
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("Inkling"));
-        assert!(validate_draft_for_family(
-            "flash-next",
-            ModelFamily::FlashNextMoe,
-            model,
-            Some(model),
-        )
-        .is_ok());
-        assert!(validate_draft_for_family(
-            "flash-next",
-            ModelFamily::FlashNextMoe,
-            model,
-            Some(draft),
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("DFlash2"));
-        assert!(validate_draft_for_family(
+        assert!(validate_draft("flash-next", "FlashNext", fn_caps, model, Some(model)).is_ok());
+        assert!(
+            validate_draft("flash-next", "FlashNext", fn_caps, model, Some(draft))
+                .unwrap_err()
+                .to_string()
+                .contains("DFlash2")
+        );
+        assert!(validate_draft(
             "qwen3.5-27b",
-            ModelFamily::Qwen38Dense,
+            "Qwen3.8-Dense",
+            tier1_caps,
             model,
-            Some(draft),
+            Some(draft)
         )
         .is_ok());
     }
@@ -1437,44 +1464,22 @@ mod tests {
     }
 
     #[test]
-    fn validate_zero_host_kv_checks_family_support_and_nvme_dir() {
+    fn validate_zero_host_kv_checks_plan_backend_support_and_nvme_dir() {
         let dir = Path::new("/tmp/xedeek-kv");
-        assert!(
-            validate_zero_host_kv_for_family("m", ModelFamily::FlashNextMoe, true, Some(dir))
-                .is_ok()
-        );
-        assert!(
-            validate_zero_host_kv_for_family("m", ModelFamily::MlaMoe, true, Some(dir)).is_ok()
-        );
-        assert!(
-            validate_zero_host_kv_for_family("m", ModelFamily::Qwen3Dense, true, Some(dir)).is_ok()
-        );
-        assert!(
-            validate_zero_host_kv_for_family("m", ModelFamily::HybridMoe, true, Some(dir)).is_ok()
-        );
-        assert!(
-            validate_zero_host_kv_for_family("m", ModelFamily::Qwen38Dense, true, Some(dir))
-                .is_ok()
-        );
-        assert!(validate_zero_host_kv_for_family(
-            "m",
-            ModelFamily::InklingLoopedMoe,
-            true,
-            Some(dir)
-        )
-        .is_err());
-        assert!(
-            validate_zero_host_kv_for_family("m", ModelFamily::GptOssMoe, true, Some(dir)).is_err()
-        );
-        assert!(
-            validate_zero_host_kv_for_family("m", ModelFamily::NemoChonk, true, Some(dir)).is_err()
-        );
-        assert!(
-            validate_zero_host_kv_for_family("m", ModelFamily::FlashNextMoe, true, None).is_err()
-        );
-        assert!(
-            validate_zero_host_kv_for_family("m", ModelFamily::InklingLoopedMoe, false, None)
-                .is_ok()
-        );
+        let fn_caps = caps_for_route(EngineRoute::FlashNextSoL);
+        let mla_caps = caps_for_route(EngineRoute::MlaSpecialized);
+        let tier1_caps = caps_for_route(EngineRoute::ComposableTier1);
+        let ink_caps = caps_for_route(EngineRoute::InklingSoL);
+        let oss_caps = caps_for_route(EngineRoute::GptOssSpecialized);
+        let nc_caps = caps_for_route(EngineRoute::NemoChonkSpecialized);
+
+        assert!(validate_zero_host_kv("m", "FlashNext", fn_caps, true, Some(dir)).is_ok());
+        assert!(validate_zero_host_kv("m", "MLA-MoE", mla_caps, true, Some(dir)).is_ok());
+        assert!(validate_zero_host_kv("m", "Tier1", tier1_caps, true, Some(dir)).is_ok());
+        assert!(validate_zero_host_kv("m", "Inkling", ink_caps, true, Some(dir)).is_err());
+        assert!(validate_zero_host_kv("m", "gpt-oss", oss_caps, true, Some(dir)).is_err());
+        assert!(validate_zero_host_kv("m", "NemoChonk", nc_caps, true, Some(dir)).is_err());
+        assert!(validate_zero_host_kv("m", "FlashNext", fn_caps, true, None).is_err());
+        assert!(validate_zero_host_kv("m", "Inkling", ink_caps, false, None).is_ok());
     }
 }

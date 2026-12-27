@@ -52,6 +52,15 @@ pub const ZE_INIT_FLAG_GPU_ONLY: ze_init_flags_t = 1 << 0;
 pub const ZE_DEVICE_TYPE_GPU: ze_device_type_t = 1;
 pub const ZE_MAX_DEVICE_UUID_SIZE: usize = 16;
 pub const ZE_MAX_DEVICE_NAME: usize = 256;
+pub const ZE_MAX_EXTENSION_NAME: usize = 256;
+
+/// Extension name for Level Zero immediate command-list append (`zeCommandListImmediateAppendCommandListsExp`).
+pub const ZE_IMMEDIATE_COMMAND_LIST_APPEND_EXP_NAME: &str =
+    "ZE_experimental_immediate_command_list_append";
+/// Extension name for Level Zero experimental mutable command lists.
+pub const ZE_MUTABLE_COMMAND_LIST_EXP_NAME: &str = "ZE_experimental_mutable_command_list";
+/// Extension name for Level Zero promoted mutable command lists.
+pub const ZE_MUTABLE_COMMAND_LIST_EXT_NAME: &str = "ZE_extension_mutable_command_list";
 
 pub const ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES: ze_structure_type_t = 0x1;
 pub const ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2: ze_structure_type_t = 0x0002_0006;
@@ -59,12 +68,20 @@ pub const ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES: ze_structure_type_t 
 pub const ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES: ze_structure_type_t = 0x7;
 pub const ZE_STRUCTURE_TYPE_CONTEXT_DESC: ze_structure_type_t = 0xd;
 pub const ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC: ze_structure_type_t = 0xe;
+pub const ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC: ze_structure_type_t = 0xf;
 pub const ZE_STRUCTURE_TYPE_EVENT_POOL_DESC: ze_structure_type_t = 0x10;
 pub const ZE_STRUCTURE_TYPE_EVENT_DESC: ze_structure_type_t = 0x11;
 pub const ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC: ze_structure_type_t = 0x15;
 pub const ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC: ze_structure_type_t = 0x16;
 pub const ZE_STRUCTURE_TYPE_MODULE_DESC: ze_structure_type_t = 0x1b;
 pub const ZE_STRUCTURE_TYPE_KERNEL_DESC: ze_structure_type_t = 0x1d;
+pub const ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_LIST_EXP_DESC: ze_structure_type_t = 0x0002_0016;
+pub const ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_ID_EXP_DESC: ze_structure_type_t = 0x0002_0017;
+pub const ZE_STRUCTURE_TYPE_MUTABLE_COMMANDS_EXP_DESC: ze_structure_type_t = 0x0002_0018;
+pub const ZE_STRUCTURE_TYPE_MUTABLE_KERNEL_ARGUMENT_EXP_DESC: ze_structure_type_t = 0x0002_0019;
+
+pub const ZE_COMMAND_LIST_FLAG_IN_ORDER: ze_command_list_flags_t = 1 << 3;
+pub const ZE_MUTABLE_COMMAND_EXP_FLAG_KERNEL_ARGUMENTS: u32 = 1 << 0;
 
 pub const ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE: ze_command_queue_group_property_flags_t =
     1 << 0;
@@ -99,6 +116,64 @@ pub struct ze_driver_properties_t {
     pub uuid: ze_device_uuid_t,
     pub driver_version: u32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ze_driver_extension_properties_t {
+    pub name: [c_char; ZE_MAX_EXTENSION_NAME],
+    pub version: u32,
+}
+
+#[repr(C)]
+pub struct ze_mutable_command_list_exp_desc_t {
+    pub stype: ze_structure_type_t,
+    pub p_next: *const c_void,
+    pub flags: u32,
+}
+
+#[repr(C)]
+pub struct ze_mutable_command_id_exp_desc_t {
+    pub stype: ze_structure_type_t,
+    pub p_next: *const c_void,
+    pub flags: u32,
+}
+
+#[repr(C)]
+pub struct ze_mutable_commands_exp_desc_t {
+    pub stype: ze_structure_type_t,
+    pub p_next: *const c_void,
+    pub flags: u32,
+}
+
+#[repr(C)]
+pub struct ze_mutable_kernel_argument_exp_desc_t {
+    pub stype: ze_structure_type_t,
+    pub p_next: *const c_void,
+    pub command_id: u64,
+    pub arg_index: u32,
+    pub arg_size: usize,
+    pub p_arg_value: *const c_void,
+}
+
+pub type PfnZeCommandListImmediateAppendCommandListsExp = unsafe extern "C" fn(
+    ze_command_list_handle_t,
+    u32,
+    *mut ze_command_list_handle_t,
+    ze_event_handle_t,
+    u32,
+    *mut ze_event_handle_t,
+) -> ze_result_t;
+
+pub type PfnZeCommandListGetNextCommandIdExp = unsafe extern "C" fn(
+    ze_command_list_handle_t,
+    *const ze_mutable_command_id_exp_desc_t,
+    *mut u64,
+) -> ze_result_t;
+
+pub type PfnZeCommandListUpdateMutableCommandsExp = unsafe extern "C" fn(
+    ze_command_list_handle_t,
+    *const ze_mutable_commands_exp_desc_t,
+) -> ze_result_t;
 
 #[repr(C)]
 pub struct ze_device_properties_t {
@@ -278,6 +353,8 @@ define_ze_lib! {
     ze_init: b"zeInit\0" => fn(ze_init_flags_t) -> ze_result_t;
     ze_driver_get: b"zeDriverGet\0" => fn(*mut u32, *mut ze_driver_handle_t) -> ze_result_t;
     ze_driver_get_properties: b"zeDriverGetProperties\0" => fn(ze_driver_handle_t, *mut ze_driver_properties_t) -> ze_result_t;
+    ze_driver_get_extension_properties: b"zeDriverGetExtensionProperties\0" => fn(ze_driver_handle_t, *mut u32, *mut ze_driver_extension_properties_t) -> ze_result_t;
+    ze_driver_get_extension_function_address: b"zeDriverGetExtensionFunctionAddress\0" => fn(ze_driver_handle_t, *const c_char, *mut *mut c_void) -> ze_result_t;
     ze_device_get: b"zeDeviceGet\0" => fn(ze_driver_handle_t, *mut u32, *mut ze_device_handle_t) -> ze_result_t;
     ze_device_get_properties: b"zeDeviceGetProperties\0" => fn(ze_device_handle_t, *mut ze_device_properties_t) -> ze_result_t;
     ze_device_get_command_queue_group_properties: b"zeDeviceGetCommandQueueGroupProperties\0" => fn(ze_device_handle_t, *mut u32, *mut ze_command_queue_group_properties_t) -> ze_result_t;
@@ -367,5 +444,15 @@ impl ZeLib {
             message: e.to_string(),
         })?;
         Self::load_table(lib, path)
+    }
+
+    /// Resolve an optional C ABI function pointer directly from the loaded `libze_loader` DSO.
+    ///
+    /// # Safety
+    /// Caller must ensure `T` is the exact C ABI `unsafe extern "C" fn(...)` type exported for `name`.
+    pub(crate) unsafe fn try_load_sym<T: Copy>(&self, name: &[u8]) -> Option<T> {
+        // SAFETY: Caller guarantees `T` matches the exported C ABI symbol signature and `self._lib`
+        // remains loaded for the lifetime of `ZeLib`.
+        unsafe { self._lib.get::<T>(name).ok().map(|sym| *sym) }
     }
 }

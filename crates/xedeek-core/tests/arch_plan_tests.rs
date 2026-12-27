@@ -1,13 +1,14 @@
 //! Behavioral tests for `xedeek_core::arch::ModelPlan` validation, capabilities, and routing.
 
 use xedeek_core::arch::{
-    AttnWindow, ChannelMixerSpec, CoreDims, EngineRoute, LayerPlan, ModelPlan, ModelQuantSpec,
-    ResidualSpec, RopeSpec, ScheduleSpec, TensorNamingSpec, TokenMixerSpec,
+    AttnWindow, BackendCapabilities, ChannelMixerSpec, CoreDims, DraftSupport,
+    EffectiveCapabilities, EngineRoute, LayerPlan, ModelPlan, ModelQuantSpec, ResidualSpec,
+    RopeSpec, ScheduleSpec, StructuralCapabilities, TensorNamingSpec, TokenMixerSpec,
 };
 use xedeek_core::{
-    AttnBias, AttnGateType, ModelConfig, ModelFamily, MoeConfig, NemoChonkBlock, NemoChonkConfig,
-    NemoChonkFfnKind, NemoChonkMixerKind, RopeFreqs, RopeLlama3Params, TensorDType,
-    TokenMixerConfig,
+    AttnBias, AttnGateType, ModelConfig, ModelFamily, MoeConfig, MtpConfig, NemoChonkBlock,
+    NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind, ResidualConfig, RopeFreqs,
+    RopeLlama3Params, TensorDType, TokenMixerConfig,
 };
 
 fn gqa(head_dim: u32, sinks: bool, qsa_indexer: bool) -> TokenMixerSpec {
@@ -94,132 +95,460 @@ fn make_plan(
             })
             .collect(),
         ple_layers,
+        sconv_taps: 0,
+        mtp: MtpConfig::default(),
         logit_softcap: None,
         quant: ModelQuantSpec::default(),
         tensor_map: TensorNamingSpec::default(),
     }
 }
 
-fn assert_family_routes(cases: &[(ModelPlan, ModelFamily, EngineRoute)]) {
-    for (plan, fam, expected_route) in cases {
-        plan.validate().expect("valid family plan");
-        assert_eq!(plan.capabilities(), fam.capabilities());
-        assert_eq!(plan.route(), *expected_route);
-        assert_eq!(EngineRoute::from_family(*fam), Some(*expected_route));
+fn assert_plan_route_and_caps(
+    plan: &ModelPlan,
+    expected_route: EngineRoute,
+    expected_structural: StructuralCapabilities,
+    expected_effective: EffectiveCapabilities,
+) {
+    plan.validate().expect("valid plan");
+    assert_eq!(EngineRoute::from_plan(plan), Some(expected_route));
+    assert_eq!(plan.route(), expected_route);
+    let structural = plan.structural_capabilities();
+    assert_eq!(structural, expected_structural);
+    let effective = plan.effective_capabilities(expected_route);
+    assert_eq!(effective, expected_effective);
+    assert_eq!(
+        effective,
+        structural.intersect(BackendCapabilities::for_route(expected_route))
+    );
+}
+
+fn s_caps(f: [bool; 5], draft: DraftSupport) -> StructuralCapabilities {
+    StructuralCapabilities {
+        supports_ple_quant: f[0],
+        supports_kv_quant: f[1],
+        supports_moe: f[2],
+        supports_zero_host_kv: f[3],
+        supports_inplace_rewind: f[4],
+        draft_support: draft,
+    }
+}
+
+fn e_caps(f: [bool; 7], batch: usize, draft: DraftSupport, chunk: usize) -> EffectiveCapabilities {
+    EffectiveCapabilities {
+        supports_ple_quant: f[0],
+        supports_kv_quant: f[1],
+        supports_vram_headroom: f[2],
+        supports_moe_pruning: f[3],
+        supports_zero_host_kv: f[4],
+        supports_inplace_rewind: f[5],
+        max_batch_size: batch,
+        draft_support: draft,
+        default_prefill_chunk_m: chunk,
+        prefer_all_physical_cores_single_ccd: f[6],
     }
 }
 
 #[test]
-fn capabilities_and_routes_match_all_model_families() {
-    let cases = [
-        (
-            make_plan(
-                vec![(gqa(128, false, false), dense())],
-                ResidualSpec::Standard,
-                ScheduleSpec::Linear,
-                vec![],
-            ),
-            ModelFamily::Qwen3Dense,
-            EngineRoute::ComposableTier1,
+fn tier1_and_flashnext_routes_and_capabilities_match_structural_math() {
+    use DraftSupport::{DFlash2, Eagle3OrDFlash2, EmbeddedMtpOnly};
+    let (lin, std) = (ScheduleSpec::Linear, ResidualSpec::Standard);
+
+    let dense_plan = make_plan(vec![(gqa(128, false, false), dense())], std, lin, vec![]);
+    assert_plan_route_and_caps(
+        &dense_plan,
+        EngineRoute::ComposableTier1,
+        s_caps([false, true, false, true, true], Eagle3OrDFlash2),
+        e_caps(
+            [false, true, false, false, true, true, false],
+            8,
+            Eagle3OrDFlash2,
+            512,
         ),
-        (
-            make_plan(
-                vec![(gdn(), dense()), (gqa(256, false, false), dense())],
-                ResidualSpec::Standard,
-                ScheduleSpec::Linear,
-                vec![],
-            ),
-            ModelFamily::Qwen38Dense,
-            EngineRoute::ComposableTier1,
+    );
+
+    let q38_plan = make_plan(
+        vec![(gdn(), dense()), (gqa(256, false, false), dense())],
+        std,
+        lin,
+        vec![],
+    );
+    assert_plan_route_and_caps(
+        &q38_plan,
+        EngineRoute::ComposableTier1,
+        s_caps([false, true, false, true, false], DFlash2),
+        e_caps(
+            [false, true, false, false, true, false, false],
+            4,
+            DFlash2,
+            256,
         ),
-        (
-            make_plan(
-                vec![(gqa(128, false, false), moe(TensorDType::W4A16G128))],
-                ResidualSpec::Standard,
-                ScheduleSpec::Linear,
-                vec![],
-            ),
-            ModelFamily::HybridMoe,
-            EngineRoute::ComposableTier1,
+    );
+
+    let hmoe_plan = make_plan(
+        vec![(gqa(128, false, false), moe(TensorDType::W4A16G128))],
+        std,
+        lin,
+        vec![],
+    );
+    assert_plan_route_and_caps(
+        &hmoe_plan,
+        EngineRoute::ComposableTier1,
+        s_caps([false, true, true, true, true], DFlash2),
+        e_caps(
+            [false, true, true, true, true, true, false],
+            8,
+            DFlash2,
+            256,
         ),
-        (
-            make_plan(
-                vec![
-                    (gdn(), moe(TensorDType::W4A16G128)),
-                    (gqa(256, false, true), moe(TensorDType::W4A16G128)),
-                ],
-                ResidualSpec::DynamicHc {
-                    streams: 4,
-                    lowrank: 64,
-                    has_final_mixer: true,
-                },
-                ScheduleSpec::Linear,
-                vec![0],
-            ),
-            ModelFamily::FlashNextMoe,
-            EngineRoute::FlashNextSoL,
+    );
+
+    let fn_plan = make_plan(
+        vec![
+            (gdn(), moe(TensorDType::W4A16G128)),
+            (gqa(256, false, true), moe(TensorDType::W4A16G128)),
+        ],
+        ResidualSpec::DynamicHc {
+            streams: 4,
+            lowrank: 64,
+            has_final_mixer: true,
+        },
+        lin,
+        vec![0],
+    );
+    assert_plan_route_and_caps(
+        &fn_plan,
+        EngineRoute::FlashNextSoL,
+        s_caps([true, true, true, true, false], EmbeddedMtpOnly),
+        e_caps(
+            [true, false, false, true, true, false, false],
+            8,
+            EmbeddedMtpOnly,
+            256,
         ),
-        (
-            make_plan(
-                vec![(mla(), moe(TensorDType::W4A16G128))],
-                ResidualSpec::Standard,
-                ScheduleSpec::Linear,
-                vec![],
-            ),
-            ModelFamily::MlaMoe,
-            EngineRoute::MlaSpecialized,
+    );
+}
+
+#[test]
+fn specialized_routes_and_capabilities_intersect_structural_with_backend() {
+    use DraftSupport::{DFlash2, EmbeddedMtp, None as NoDraft, Unsupported};
+    let (lin, std) = (ScheduleSpec::Linear, ResidualSpec::Standard);
+
+    let mla_plan = make_plan(vec![(mla(), moe(TensorDType::W4A16G128))], std, lin, vec![]);
+    assert_plan_route_and_caps(
+        &mla_plan,
+        EngineRoute::MlaSpecialized,
+        s_caps([false, false, true, true, true], NoDraft),
+        e_caps(
+            [false, false, true, false, true, true, false],
+            1,
+            NoDraft,
+            256,
         ),
-        (
-            make_plan(
-                vec![(gqa(64, true, false), moe(TensorDType::Mxfp4G32))],
-                ResidualSpec::Standard,
-                ScheduleSpec::Linear,
-                vec![],
-            ),
-            ModelFamily::GptOssMoe,
-            EngineRoute::GptOssSpecialized,
+    );
+
+    let oss_plan = make_plan(
+        vec![(gqa(64, true, false), moe(TensorDType::Mxfp4G32))],
+        std,
+        lin,
+        vec![],
+    );
+    assert_plan_route_and_caps(
+        &oss_plan,
+        EngineRoute::GptOssSpecialized,
+        s_caps([false, false, true, true, true], DFlash2),
+        e_caps(
+            [false, false, false, false, false, true, false],
+            1,
+            NoDraft,
+            256,
         ),
-        (
-            make_plan(
-                vec![
-                    (gqa(128, false, false), moe(TensorDType::W4A16G128)),
-                    (gqa(128, false, false), moe(TensorDType::W4A16G128)),
-                ],
-                ResidualSpec::AttnRes { block_size: 2 },
-                ScheduleSpec::Looped {
-                    start: 0,
-                    end: 2,
-                    repeats: 2,
-                },
-                vec![],
-            ),
-            ModelFamily::InklingLoopedMoe,
-            EngineRoute::InklingSoL,
+    );
+
+    let mut ink_plan = make_plan(
+        vec![
+            (gqa(128, false, false), moe(TensorDType::W4A16G128)),
+            (gqa(128, false, false), moe(TensorDType::W4A16G128)),
+        ],
+        ResidualSpec::AttnRes { block_size: 2 },
+        ScheduleSpec::Looped {
+            start: 0,
+            end: 2,
+            repeats: 2,
+        },
+        vec![],
+    );
+    ink_plan.sconv_taps = 4;
+    assert_plan_route_and_caps(
+        &ink_plan,
+        EngineRoute::InklingSoL,
+        s_caps([false, true, true, true, false], Unsupported),
+        e_caps(
+            [false, false, false, true, false, false, false],
+            1,
+            Unsupported,
+            256,
         ),
-        (
-            make_plan(
-                vec![
-                    (
-                        TokenMixerSpec::Gdp {
-                            n_heads: 4,
-                            qk_head_dim: 128,
-                            v_head_dim: 64,
-                            conv_k: 4,
-                        },
-                        moe(TensorDType::Mxfp4G32),
-                    ),
-                    (gqa(256, false, true), ChannelMixerSpec::None),
-                ],
-                ResidualSpec::WideResidual { streams: 3 },
-                ScheduleSpec::Linear,
-                vec![],
-            ),
-            ModelFamily::NemoChonk,
-            EngineRoute::NemoChonkSpecialized,
+    );
+
+    let gdp = TokenMixerSpec::Gdp {
+        n_heads: 4,
+        qk_head_dim: 128,
+        v_head_dim: 64,
+        conv_k: 4,
+    };
+    let nc_plan = make_plan(
+        vec![
+            (gdp, moe(TensorDType::Mxfp4G32)),
+            (gqa(256, false, true), ChannelMixerSpec::None),
+        ],
+        ResidualSpec::WideResidual { streams: 3 },
+        lin,
+        vec![],
+    );
+    assert_plan_route_and_caps(
+        &nc_plan,
+        EngineRoute::NemoChonkSpecialized,
+        s_caps([false, true, true, true, false], EmbeddedMtp),
+        e_caps(
+            [false, false, true, false, false, false, true],
+            1,
+            EmbeddedMtp,
+            128,
         ),
-    ];
-    assert_family_routes(&cases);
-    assert_eq!(EngineRoute::from_family(ModelFamily::Eagle3Draft), None);
+    );
+}
+
+fn base_dense_cfg() -> ModelConfig {
+    ModelConfig {
+        family: ModelFamily::GptOssMoe,
+        num_hidden_layers: 2,
+        hidden_size: 2048,
+        intermediate_size: 4096,
+        num_attention_heads: 16,
+        num_key_value_heads: 4,
+        head_dim: 128,
+        ..ModelConfig::default()
+    }
+}
+
+#[test]
+fn from_config_routes_tier1_and_flashnext_independent_of_family_label() {
+    let mut dense = base_dense_cfg();
+    let dense_plan = ModelPlan::from_config(&dense).unwrap();
+    assert_eq!(
+        EngineRoute::from_plan(&dense_plan),
+        Some(EngineRoute::ComposableTier1)
+    );
+    dense.family = ModelFamily::Qwen3Dense;
+    assert_eq!(ModelPlan::from_config(&dense).unwrap(), dense_plan);
+
+    let q38 = ModelConfig {
+        num_hidden_layers: 4,
+        head_dim: 256,
+        mixer: TokenMixerConfig {
+            full_attn_stride: 4,
+            gdn_num_k_heads: 8,
+            gdn_num_v_heads: 16,
+            gdn_head_dim: 128,
+            gdn_conv_k: 4,
+            partial_rotary_dim: 64,
+            attn_gate_type: AttnGateType::Swish,
+            ..TokenMixerConfig::default()
+        },
+        ..dense
+    };
+    let q38_plan = ModelPlan::from_config(&q38).unwrap();
+    assert_eq!(
+        EngineRoute::from_plan(&q38_plan),
+        Some(EngineRoute::ComposableTier1)
+    );
+    assert!(q38_plan.has_recurrent_state());
+    assert!(
+        q38_plan
+            .effective_capabilities(EngineRoute::ComposableTier1)
+            .supports_kv_quant
+    );
+
+    let hmoe = ModelConfig {
+        moe: MoeConfig {
+            num_experts: 64,
+            num_experts_per_tok: 4,
+            moe_intermediate_size: 1024,
+            ..MoeConfig::default()
+        },
+        ..dense
+    };
+    assert_eq!(
+        EngineRoute::from_plan(&ModelPlan::from_config(&hmoe).unwrap()),
+        Some(EngineRoute::ComposableTier1)
+    );
+
+    let fn_plan = ModelPlan::from_config(&ModelConfig::qwen38_flash_next()).unwrap();
+    assert_eq!(
+        EngineRoute::from_plan(&fn_plan),
+        Some(EngineRoute::FlashNextSoL)
+    );
+    assert!(fn_plan.has_recurrent_state());
+}
+
+#[test]
+fn from_config_routes_inkling_and_mla_structurally() {
+    let dense = base_dense_cfg();
+    let ink = ModelConfig {
+        num_hidden_layers: 4,
+        residual: ResidualConfig {
+            attnres_block_size: 2,
+            loop_start_layer: 1,
+            loop_end_layer: 3,
+            loop_count: 2,
+            ..ResidualConfig::default()
+        },
+        mixer: TokenMixerConfig {
+            sconv_taps: 4,
+            swa_window_size: 1024,
+            global_attn_stride: 2,
+            ..TokenMixerConfig::default()
+        },
+        moe: MoeConfig {
+            num_experts: 64,
+            num_experts_per_tok: 4,
+            moe_intermediate_size: 1024,
+            ..MoeConfig::default()
+        },
+        ..dense
+    };
+    let ink_plan = ModelPlan::from_config(&ink).unwrap();
+    assert_eq!(
+        EngineRoute::from_plan(&ink_plan),
+        Some(EngineRoute::InklingSoL)
+    );
+    assert!(ink_plan.has_recurrent_state());
+
+    let mla_cfg = ModelConfig {
+        num_attention_heads: 20,
+        num_key_value_heads: 20,
+        head_dim: 256,
+        mixer: TokenMixerConfig {
+            q_lora_rank: 768,
+            kv_lora_rank: 512,
+            qk_nope_head_dim: 192,
+            qk_rope_head_dim: 64,
+            v_head_dim: 256,
+            ..TokenMixerConfig::default()
+        },
+        moe: MoeConfig {
+            num_experts: 64,
+            num_experts_per_tok: 4,
+            moe_intermediate_size: 1536,
+            first_k_dense_replace: 1,
+            ..MoeConfig::default()
+        },
+        ..dense
+    };
+    let mla_plan = ModelPlan::from_config(&mla_cfg).unwrap();
+    assert_eq!(
+        EngineRoute::from_plan(&mla_plan),
+        Some(EngineRoute::MlaSpecialized)
+    );
+    assert!(!mla_plan.has_recurrent_state());
+}
+
+#[test]
+fn from_config_routes_gptoss_and_eagle3_draft_structurally() {
+    let dense = base_dense_cfg();
+    let oss_cfg = ModelConfig {
+        hidden_size: 2880,
+        intermediate_size: 2880,
+        num_attention_heads: 64,
+        num_key_value_heads: 8,
+        head_dim: 64,
+        mixer: TokenMixerConfig {
+            swa_window_size: 128,
+            global_attn_stride: 2,
+            attn_sinks: true,
+            ..TokenMixerConfig::default()
+        },
+        moe: MoeConfig {
+            num_experts: 32,
+            num_experts_per_tok: 4,
+            moe_intermediate_size: 2880,
+            swiglu_limit: 7.0,
+            ..MoeConfig::default()
+        },
+        ..dense
+    };
+    let oss_plan = ModelPlan::from_config(&oss_cfg).unwrap();
+    assert_eq!(
+        EngineRoute::from_plan(&oss_plan),
+        Some(EngineRoute::GptOssSpecialized)
+    );
+    assert!(!oss_plan.has_recurrent_state());
+
+    let eagle3_cfg = ModelConfig {
+        num_hidden_layers: 1,
+        mtp: MtpConfig {
+            qkv_input_dim: 4096,
+            num_aux_layers: 3,
+            aux_layer_ids: [2, 10, 18, 0, 0, 0, 0, 0],
+            ..MtpConfig::default()
+        },
+        ..dense
+    };
+    let eagle3_plan = ModelPlan::from_config(&eagle3_cfg).unwrap();
+    assert!(eagle3_plan.is_draft_only());
+    assert_eq!(EngineRoute::from_plan(&eagle3_plan), None);
+    assert_eq!(
+        eagle3_plan.structural_capabilities().draft_support,
+        DraftSupport::None
+    );
+}
+
+#[test]
+fn inplace_rewind_tracks_recurrent_state_primitives_exactly() {
+    let pure = make_plan(
+        vec![(gqa(128, false, false), dense())],
+        ResidualSpec::Standard,
+        ScheduleSpec::Linear,
+        vec![],
+    );
+    assert!(!pure.has_recurrent_state());
+    assert!(pure.structural_capabilities().supports_inplace_rewind);
+
+    let mut with_sconv = pure.clone();
+    with_sconv.sconv_taps = 4;
+    assert!(with_sconv.has_recurrent_state());
+    assert!(!with_sconv.structural_capabilities().supports_inplace_rewind);
+
+    let mut with_ple = pure;
+    with_ple.ple_layers = vec![0];
+    assert!(with_ple.has_recurrent_state());
+    assert!(!with_ple.structural_capabilities().supports_inplace_rewind);
+
+    let with_gdn = make_plan(
+        vec![(gdn(), dense())],
+        ResidualSpec::Standard,
+        ScheduleSpec::Linear,
+        vec![],
+    );
+    assert!(with_gdn.has_recurrent_state());
+    assert!(!with_gdn.structural_capabilities().supports_inplace_rewind);
+
+    let with_gdp = make_plan(
+        vec![(
+            TokenMixerSpec::Gdp {
+                n_heads: 4,
+                qk_head_dim: 128,
+                v_head_dim: 64,
+                conv_k: 4,
+            },
+            dense(),
+        )],
+        ResidualSpec::Standard,
+        ScheduleSpec::Linear,
+        vec![],
+    );
+    assert!(with_gdp.has_recurrent_state());
+    assert!(!with_gdp.structural_capabilities().supports_inplace_rewind);
 }
 
 fn set_tied_expert(plan: &mut ModelPlan, layer: usize, src: Option<u32>) {
@@ -498,8 +827,17 @@ fn from_config_lowers_nemochonk_blocks_and_routes() {
         ..ModelConfig::default()
     };
     let plan = ModelPlan::from_config(&cfg).unwrap();
-    assert_eq!(plan.route(), EngineRoute::NemoChonkSpecialized);
-    assert_eq!(plan.capabilities(), ModelFamily::NemoChonk.capabilities());
+    assert_eq!(
+        EngineRoute::from_plan(&plan),
+        Some(EngineRoute::NemoChonkSpecialized)
+    );
+    assert!(plan.structural_capabilities().supports_kv_quant);
+    assert!(
+        !plan
+            .effective_capabilities(EngineRoute::NemoChonkSpecialized)
+            .supports_kv_quant
+    );
+    assert!(plan.has_recurrent_state());
     assert_eq!(plan.residual, ResidualSpec::WideResidual { streams: 3 });
     assert!(matches!(
         plan.layers[0].token_mixer,

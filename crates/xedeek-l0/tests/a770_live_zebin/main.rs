@@ -7,6 +7,7 @@
 mod common;
 mod core_ops;
 mod dhc_gdn_gqa;
+mod graph_replay_spike;
 mod harness;
 mod moe_hc_router;
 mod nemochonk;

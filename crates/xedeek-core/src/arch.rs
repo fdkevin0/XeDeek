@@ -2,13 +2,252 @@
 
 use std::collections::BTreeSet;
 
-use crate::config::{
-    DraftSupport, ModelConfig, ModelFamily, ModelFamilyCapabilities, NemoChonkFfnKind,
-    NemoChonkMixerKind,
-};
+use crate::config::{ModelConfig, MtpConfig, NemoChonkFfnKind, NemoChonkMixerKind};
 use crate::error::CoreError;
 use crate::roles::{AttnGateType, TensorDType, WeightQuant};
 use crate::rope::{RopeFreqs, RopeLlama3Params, RopeYarnParams};
+
+/// Speculative decoding drafter modes supported structurally or by a runner backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DraftSupport {
+    /// Speculative decoding is not supported for this architecture/backend.
+    Unsupported,
+    /// Only embedded MTP weights are supported; external drafters are rejected.
+    EmbeddedMtpOnly,
+    /// Embedded MTP speculation is supported.
+    EmbeddedMtp,
+    /// External EAGLE-3 or DFlash2 drafters are supported.
+    Eagle3OrDFlash2,
+    /// External DFlash2 drafters are supported.
+    DFlash2,
+    /// No speculative drafter path is wired for this architecture/backend.
+    None,
+}
+
+impl DraftSupport {
+    /// Intersects structural draft compatibility with a runner backend's wired draft support.
+    #[must_use]
+    pub const fn intersect(self, backend: Self) -> Self {
+        use DraftSupport::{
+            DFlash2, Eagle3OrDFlash2, EmbeddedMtp, EmbeddedMtpOnly, None as NoDraft, Unsupported,
+        };
+        match (self, backend) {
+            (Unsupported, _) | (_, Unsupported) => Unsupported,
+            (EmbeddedMtpOnly, EmbeddedMtpOnly | EmbeddedMtp) | (EmbeddedMtp, EmbeddedMtpOnly) => {
+                EmbeddedMtpOnly
+            }
+            (EmbeddedMtp, EmbeddedMtp) => EmbeddedMtp,
+            (Eagle3OrDFlash2, Eagle3OrDFlash2) => Eagle3OrDFlash2,
+            (Eagle3OrDFlash2 | DFlash2, DFlash2) | (DFlash2, Eagle3OrDFlash2) => DFlash2,
+            _ => NoDraft,
+        }
+    }
+}
+
+/// Architecture-intrinsic capabilities derived purely from [`ModelPlan`] structure,
+/// independent of which runner backend executes the plan.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "declarative structural capability flags derived from ModelPlan"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StructuralCapabilities {
+    /// Plan contains at least one Per-Layer Embedding (`PLE`) layer.
+    pub supports_ple_quant: bool,
+    /// Plan uses KV-paged GQA/QSA/DSA attention with `head_dim ∈ {128, 256}`, unlocking
+    /// `KvQuantMode::{Q8_0, Q4_0, K8V4}` structurally.
+    pub supports_kv_quant: bool,
+    /// Plan contains Sparse Mixture-of-Experts layers (`ChannelMixerSpec::SparseMoe`).
+    pub supports_moe: bool,
+    /// Plan has paged/tiered KV cache layers eligible for zero-Host-USM direct-to-NVMe spilling.
+    pub supports_zero_host_kv: bool,
+    /// Plan has no recurrent state (`Gdn` / `SConv` / `Gdp` / `Ple`), so in-place KV rewind is exact.
+    pub supports_inplace_rewind: bool,
+    /// Structural speculative drafter compatibility derived from `plan.mtp` and architecture traits.
+    pub draft_support: DraftSupport,
+}
+
+impl StructuralCapabilities {
+    /// Intersects structural capabilities with a runner backend's implementation limits.
+    #[must_use]
+    pub const fn intersect(self, backend: BackendCapabilities) -> EffectiveCapabilities {
+        let max_batch_size = if self.supports_inplace_rewind {
+            backend.max_batch_size
+        } else if backend.max_recurrent_batch_size < backend.max_batch_size {
+            backend.max_recurrent_batch_size
+        } else {
+            backend.max_batch_size
+        };
+        let default_prefill_chunk_m = if backend.default_prefill_chunk_m == 512
+            && (self.supports_moe || !self.supports_inplace_rewind)
+        {
+            256
+        } else {
+            backend.default_prefill_chunk_m
+        };
+        EffectiveCapabilities {
+            supports_ple_quant: self.supports_ple_quant && backend.supports_ple_quant,
+            supports_kv_quant: self.supports_kv_quant && backend.supports_kv_quant,
+            supports_vram_headroom: self.supports_moe && backend.supports_vram_headroom,
+            supports_moe_pruning: self.supports_moe && backend.supports_moe_pruning,
+            supports_zero_host_kv: self.supports_zero_host_kv && backend.supports_zero_host_kv,
+            supports_inplace_rewind: self.supports_inplace_rewind
+                && backend.supports_inplace_rewind,
+            max_batch_size,
+            draft_support: self.draft_support.intersect(backend.draft_support),
+            default_prefill_chunk_m,
+            prefer_all_physical_cores_single_ccd: self.supports_moe
+                && backend.prefer_all_physical_cores_single_ccd,
+        }
+    }
+}
+
+/// Implementation limits of a specific [`EngineRoute`] runner backend.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "declarative per-backend capability implementation flags"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendCapabilities {
+    /// Backend wires PLE N-gram RAM quantization (`ple_quant`).
+    pub supports_ple_quant: bool,
+    /// Backend wires configurable KV cache quantization (`kv_quant`).
+    pub supports_kv_quant: bool,
+    /// Backend wires configurable VRAM headroom (`vram_headroom_mb`) for hybrid hot/cold MoE.
+    pub supports_vram_headroom: bool,
+    /// Backend wires dynamic MoE router pruning (`moe_top_p`, `moe_min_k`).
+    pub supports_moe_pruning: bool,
+    /// Backend wires zero-Host-USM direct-to-NVMe cold KV spilling (`--zero-host-kv`).
+    pub supports_zero_host_kv: bool,
+    /// Backend supports exact in-place KV rewind when the plan has no recurrent state.
+    pub supports_inplace_rewind: bool,
+    /// Maximum continuous-batching concurrency for append-only KV plans.
+    pub max_batch_size: usize,
+    /// Maximum continuous-batching concurrency for plans with recurrent state (`Gdn`/`Gdp`/`SConv`/`Ple`).
+    pub max_recurrent_batch_size: usize,
+    /// Speculative decoding drafter modes wired in this backend.
+    pub draft_support: DraftSupport,
+    /// Default prefill chunk token width (`M`) for this backend.
+    pub default_prefill_chunk_m: usize,
+    /// Whether CPU MoE prefill should expand to all physical cores on single-CCD hosts.
+    pub prefer_all_physical_cores_single_ccd: bool,
+}
+
+impl BackendCapabilities {
+    /// Returns the implementation capability profile for `route`.
+    #[must_use]
+    pub const fn for_route(route: EngineRoute) -> Self {
+        match route {
+            EngineRoute::ComposableTier1 => Self {
+                supports_ple_quant: false,
+                supports_kv_quant: true,
+                supports_vram_headroom: true,
+                supports_moe_pruning: true,
+                supports_zero_host_kv: true,
+                supports_inplace_rewind: true,
+                max_batch_size: 8,
+                max_recurrent_batch_size: 4,
+                draft_support: DraftSupport::Eagle3OrDFlash2,
+                default_prefill_chunk_m: 512,
+                prefer_all_physical_cores_single_ccd: false,
+            },
+            EngineRoute::FlashNextSoL => Self {
+                supports_ple_quant: true,
+                supports_kv_quant: false,
+                supports_vram_headroom: false,
+                supports_moe_pruning: true,
+                supports_zero_host_kv: true,
+                supports_inplace_rewind: false,
+                max_batch_size: 8,
+                max_recurrent_batch_size: 8,
+                draft_support: DraftSupport::EmbeddedMtpOnly,
+                default_prefill_chunk_m: 256,
+                prefer_all_physical_cores_single_ccd: false,
+            },
+            EngineRoute::InklingSoL => Self {
+                supports_ple_quant: false,
+                supports_kv_quant: false,
+                supports_vram_headroom: false,
+                supports_moe_pruning: true,
+                supports_zero_host_kv: false,
+                supports_inplace_rewind: false,
+                max_batch_size: 1,
+                max_recurrent_batch_size: 1,
+                draft_support: DraftSupport::Unsupported,
+                default_prefill_chunk_m: 256,
+                prefer_all_physical_cores_single_ccd: false,
+            },
+            EngineRoute::MlaSpecialized => Self {
+                supports_ple_quant: false,
+                supports_kv_quant: false,
+                supports_vram_headroom: true,
+                supports_moe_pruning: false,
+                supports_zero_host_kv: true,
+                supports_inplace_rewind: true,
+                max_batch_size: 1,
+                max_recurrent_batch_size: 1,
+                draft_support: DraftSupport::None,
+                default_prefill_chunk_m: 256,
+                prefer_all_physical_cores_single_ccd: false,
+            },
+            EngineRoute::GptOssSpecialized => Self {
+                supports_ple_quant: false,
+                supports_kv_quant: false,
+                supports_vram_headroom: false,
+                supports_moe_pruning: false,
+                supports_zero_host_kv: false,
+                supports_inplace_rewind: true,
+                max_batch_size: 1,
+                max_recurrent_batch_size: 1,
+                draft_support: DraftSupport::None,
+                default_prefill_chunk_m: 256,
+                prefer_all_physical_cores_single_ccd: false,
+            },
+            EngineRoute::NemoChonkSpecialized => Self {
+                supports_ple_quant: false,
+                supports_kv_quant: false,
+                supports_vram_headroom: true,
+                supports_moe_pruning: false,
+                supports_zero_host_kv: false,
+                supports_inplace_rewind: false,
+                max_batch_size: 1,
+                max_recurrent_batch_size: 1,
+                draft_support: DraftSupport::EmbeddedMtp,
+                default_prefill_chunk_m: 128,
+                prefer_all_physical_cores_single_ccd: true,
+            },
+        }
+    }
+}
+
+/// Effective runtime capabilities computed as `StructuralCapabilities ∩ BackendCapabilities`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "declarative effective capability feature flags"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveCapabilities {
+    /// Whether the engine supports PLE N-gram RAM quantization (`ple_quant`).
+    pub supports_ple_quant: bool,
+    /// Whether the engine supports configurable KV cache quantization (`kv_quant`).
+    pub supports_kv_quant: bool,
+    /// Whether the engine supports configurable VRAM headroom (`vram_headroom_mb`).
+    pub supports_vram_headroom: bool,
+    /// Whether the engine supports dynamic MoE router pruning (`moe_top_p`, `moe_min_k`).
+    pub supports_moe_pruning: bool,
+    /// Whether the engine supports zero-Host-USM direct-to-NVMe cold KV spilling (`--zero-host-kv`).
+    pub supports_zero_host_kv: bool,
+    /// Whether exact in-place KV rewind is supported without snapshot rollback.
+    pub supports_inplace_rewind: bool,
+    /// Maximum continuous-batching concurrency supported for this plan and backend.
+    pub max_batch_size: usize,
+    /// Speculative decoding drafter support for this plan and backend.
+    pub draft_support: DraftSupport,
+    /// Default prefill chunk token width (`M`) for this plan and backend.
+    pub default_prefill_chunk_m: usize,
+    /// Whether CPU MoE prefill should expand to all physical cores on single-CCD hosts.
+    pub prefer_all_physical_cores_single_ccd: bool,
+}
 
 /// Canonical runner route derived purely from declarative [`ModelPlan`] features.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,20 +267,78 @@ pub enum EngineRoute {
 }
 
 impl EngineRoute {
-    /// Maps a [`ModelFamily`] to its canonical target runner route (`None` for draft-only models).
+    /// Classifies a declarative [`ModelPlan`] into its canonical target runner route
+    /// purely from structural plan features (`None` for draft-only feature-fusion models).
     #[must_use]
-    pub const fn from_family(family: ModelFamily) -> Option<Self> {
-        match family {
-            ModelFamily::FlashNextMoe => Some(Self::FlashNextSoL),
-            ModelFamily::InklingLoopedMoe => Some(Self::InklingSoL),
-            ModelFamily::MlaMoe => Some(Self::MlaSpecialized),
-            ModelFamily::GptOssMoe => Some(Self::GptOssSpecialized),
-            ModelFamily::NemoChonk => Some(Self::NemoChonkSpecialized),
-            ModelFamily::Qwen3Dense | ModelFamily::Qwen38Dense | ModelFamily::HybridMoe => {
-                Some(Self::ComposableTier1)
-            }
-            ModelFamily::Eagle3Draft => None,
+    pub fn from_plan(plan: &ModelPlan) -> Option<Self> {
+        if plan.is_draft_only() {
+            return None;
         }
+        if !plan.layers.is_empty()
+            && matches!(plan.residual, ResidualSpec::DynamicHc { streams: 4, .. })
+            && matches!(plan.schedule, ScheduleSpec::Linear)
+        {
+            let (mut has_gdn, mut has_qsa) = (false, false);
+            let all_ok = plan.layers.iter().all(|l| {
+                let tok = match l.token_mixer {
+                    TokenMixerSpec::Gdn { .. } => {
+                        has_gdn = true;
+                        true
+                    }
+                    TokenMixerSpec::Gqa {
+                        head_dim: 256,
+                        qsa_indexer: true,
+                        ..
+                    } => {
+                        has_qsa = true;
+                        true
+                    }
+                    _ => false,
+                };
+                tok && matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. })
+            });
+            if all_ok && has_gdn && has_qsa {
+                return Some(Self::FlashNextSoL);
+            }
+        }
+        if !plan.layers.is_empty()
+            && matches!(plan.schedule, ScheduleSpec::Looped { .. })
+            && matches!(plan.residual, ResidualSpec::AttnRes { .. })
+            && plan.layers.iter().all(|l| {
+                matches!(l.token_mixer, TokenMixerSpec::Gqa { .. })
+                    && matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. })
+            })
+        {
+            return Some(Self::InklingSoL);
+        }
+        if !plan.layers.is_empty()
+            && matches!(plan.residual, ResidualSpec::WideResidual { streams: 3 })
+            && matches!(plan.schedule, ScheduleSpec::Linear)
+        {
+            return Some(Self::NemoChonkSpecialized);
+        }
+        if plan
+            .layers
+            .iter()
+            .any(|l| matches!(l.token_mixer, TokenMixerSpec::Mla { .. }))
+        {
+            return Some(Self::MlaSpecialized);
+        }
+        if plan
+            .layers
+            .iter()
+            .any(|l| matches!(l.token_mixer, TokenMixerSpec::Gqa { sinks: true, .. }))
+            || plan.has_mxfp4_moe()
+        {
+            return Some(Self::GptOssSpecialized);
+        }
+        Some(Self::ComposableTier1)
+    }
+
+    /// Returns the backend implementation capability profile for this route.
+    #[must_use]
+    pub const fn backend_capabilities(self) -> BackendCapabilities {
+        BackendCapabilities::for_route(self)
     }
 }
 
@@ -60,6 +357,10 @@ pub struct ModelPlan {
     pub layers: Vec<LayerPlan>,
     /// Physical layer indices carrying Per-Layer Embedding (`PLE`) tables.
     pub ple_layers: Vec<u32>,
+    /// Short-convolution tap count (`> 0` when layers carry recurrent `SConv` ring state).
+    pub sconv_taps: u32,
+    /// Multi-Token Prediction (`MTP`) and feature-fusion draft metadata.
+    pub mtp: MtpConfig,
     /// Optional final logit softcapping threshold (`tanh(x / cap) * cap`).
     pub logit_softcap: Option<f32>,
     /// Model-wide quantization defaults and checkpoint pre-quantization metadata.
@@ -364,12 +665,9 @@ impl ModelPlan {
         } else {
             cfg.active_lm_head_vocab
         };
-        let norm_add_one = matches!(
-            cfg.family,
-            ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe
-        );
+        let norm_add_one = cfg.has_gdn();
         let (m, r) = (&cfg.mixer, &cfg.residual);
-        let residual = if matches!(cfg.family, ModelFamily::NemoChonk) {
+        let residual = if cfg.has_nemochonk_blocks() {
             ResidualSpec::WideResidual {
                 streams: cfg.nemochonk.num_residual_streams,
             }
@@ -386,7 +684,7 @@ impl ModelPlan {
         } else {
             ResidualSpec::Standard
         };
-        let schedule = if cfg.family.is_looped() && r.loop_count > 1 {
+        let schedule = if cfg.is_looped_schedule() {
             ScheduleSpec::Looped {
                 start: r.loop_start_layer,
                 end: r.loop_end_layer,
@@ -395,7 +693,7 @@ impl ModelPlan {
         } else {
             ScheduleSpec::Linear
         };
-        let moe_dt = if matches!(cfg.family, ModelFamily::GptOssMoe | ModelFamily::NemoChonk) {
+        let moe_dt = if cfg.has_nemochonk_blocks() || m.attn_sinks || cfg.moe.swiglu_limit > 0.0 {
             TensorDType::Mxfp4G32
         } else {
             TensorDType::W4A16G128
@@ -430,12 +728,35 @@ impl ModelPlan {
             } else {
                 Vec::new()
             },
+            sconv_taps: m.sconv_taps,
+            mtp: cfg.mtp,
             logit_softcap: (r.final_logit_softcap > 0.0).then_some(r.final_logit_softcap),
             quant: ModelQuantSpec::default(),
             tensor_map: TensorNamingSpec::default(),
         };
         plan.validate()?;
         Ok(plan)
+    }
+
+    /// Returns `true` when this plan describes a feature-fusion draft-only model (e.g. EAGLE-3)
+    /// that cannot be loaded as a standalone target runner.
+    #[must_use]
+    pub const fn is_draft_only(&self) -> bool {
+        self.mtp.qkv_input_dim > 0 && self.mtp.num_aux_layers > 0
+    }
+
+    /// Returns `true` if any layer or model feature maintains recurrent / non-append-only state
+    /// (`Gdn`, `Gdp`, `SConv`, or `Ple`) that cannot be rewound purely by truncating paged KV.
+    #[must_use]
+    pub fn has_recurrent_state(&self) -> bool {
+        self.sconv_taps > 0
+            || !self.ple_layers.is_empty()
+            || self.layers.iter().any(|l| {
+                matches!(
+                    l.token_mixer,
+                    TokenMixerSpec::Gdn { .. } | TokenMixerSpec::Gdp { .. }
+                )
+            })
     }
 
     fn has_mxfp4_moe(&self) -> bool {
@@ -453,140 +774,71 @@ impl ModelPlan {
         })
     }
 
-    /// Canonical runner route classification derived purely from structural plan features.
+    /// Canonical target runner route classification derived purely from structural plan features.
     #[must_use]
     pub fn route(&self) -> EngineRoute {
-        if !self.layers.is_empty()
-            && matches!(self.residual, ResidualSpec::DynamicHc { streams: 4, .. })
-            && matches!(self.schedule, ScheduleSpec::Linear)
-        {
-            let (mut has_gdn, mut has_qsa) = (false, false);
-            let all_ok = self.layers.iter().all(|l| {
-                let tok = match l.token_mixer {
-                    TokenMixerSpec::Gdn { .. } => {
-                        has_gdn = true;
-                        true
-                    }
-                    TokenMixerSpec::Gqa {
-                        head_dim: 256,
-                        qsa_indexer: true,
-                        ..
-                    } => {
-                        has_qsa = true;
-                        true
-                    }
-                    _ => false,
-                };
-                tok && matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. })
-            });
-            if all_ok && has_gdn && has_qsa {
-                return EngineRoute::FlashNextSoL;
-            }
-        }
-        if !self.layers.is_empty()
-            && matches!(self.schedule, ScheduleSpec::Looped { .. })
-            && matches!(self.residual, ResidualSpec::AttnRes { .. })
-            && self.layers.iter().all(|l| {
-                matches!(l.token_mixer, TokenMixerSpec::Gqa { .. })
-                    && matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. })
-            })
-        {
-            return EngineRoute::InklingSoL;
-        }
-        if !self.layers.is_empty()
-            && matches!(self.residual, ResidualSpec::WideResidual { streams: 3 })
-            && matches!(self.schedule, ScheduleSpec::Linear)
-        {
-            return EngineRoute::NemoChonkSpecialized;
-        }
-        if self
-            .layers
-            .iter()
-            .any(|l| matches!(l.token_mixer, TokenMixerSpec::Mla { .. }))
-        {
-            return EngineRoute::MlaSpecialized;
-        }
-        if self
-            .layers
-            .iter()
-            .any(|l| matches!(l.token_mixer, TokenMixerSpec::Gqa { sinks: true, .. }))
-            || self.has_mxfp4_moe()
-        {
-            return EngineRoute::GptOssSpecialized;
-        }
-        EngineRoute::ComposableTier1
+        EngineRoute::from_plan(self).unwrap_or(EngineRoute::ComposableTier1)
     }
 
-    /// Derives runtime capabilities directly from the declarative plan features.
+    /// Derives architecture-intrinsic capabilities purely from [`ModelPlan`] structure.
     #[must_use]
-    pub fn capabilities(&self) -> ModelFamilyCapabilities {
-        let has_gdn = self
+    pub fn structural_capabilities(&self) -> StructuralCapabilities {
+        let has_gqa = self
             .layers
             .iter()
-            .any(|l| matches!(l.token_mixer, TokenMixerSpec::Gdn { .. }));
-        let has_gdp = self
-            .layers
-            .iter()
-            .any(|l| matches!(l.token_mixer, TokenMixerSpec::Gdp { .. }));
-        let has_mla = self
-            .layers
-            .iter()
-            .any(|l| matches!(l.token_mixer, TokenMixerSpec::Mla { .. }));
-        let has_sinks = self
-            .layers
-            .iter()
-            .any(|l| matches!(l.token_mixer, TokenMixerSpec::Gqa { sinks: true, .. }));
-        let is_looped = matches!(self.schedule, ScheduleSpec::Looped { .. });
-        let has_dhc = matches!(self.residual, ResidualSpec::DynamicHc { .. });
-        let has_wide = matches!(self.residual, ResidualSpec::WideResidual { .. });
-        let has_moe = self
+            .any(|l| matches!(l.token_mixer, TokenMixerSpec::Gqa { .. }));
+        let has_kv_cache = self.layers.iter().any(|l| {
+            matches!(
+                l.token_mixer,
+                TokenMixerSpec::Gqa { .. } | TokenMixerSpec::Mla { .. }
+            )
+        });
+        let supports_kv_quant = self.layers.iter().any(|l| {
+            matches!(
+                l.token_mixer,
+                TokenMixerSpec::Gqa {
+                    head_dim: 128 | 256,
+                    ..
+                }
+            )
+        });
+        let supports_moe = self
             .layers
             .iter()
             .any(|l| matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. }));
-        let has_mxfp4 = self.has_mxfp4_moe();
-        let route = self.route();
-        let (draft_support, default_prefill_chunk_m) = match route {
-            EngineRoute::FlashNextSoL => (DraftSupport::EmbeddedMtpOnly, 256),
-            EngineRoute::InklingSoL => (DraftSupport::Unsupported, 256),
-            EngineRoute::NemoChonkSpecialized => (DraftSupport::EmbeddedMtp, 128),
-            EngineRoute::MlaSpecialized | EngineRoute::GptOssSpecialized => {
-                (DraftSupport::None, 256)
-            }
-            EngineRoute::ComposableTier1 if !has_gdn && !has_moe => {
-                (DraftSupport::Eagle3OrDFlash2, 512)
-            }
-            EngineRoute::ComposableTier1 => (DraftSupport::DFlash2, 256),
+        let has_recurrent = self.has_recurrent_state();
+        let draft_support = if self.is_draft_only() {
+            DraftSupport::None
+        } else if matches!(self.schedule, ScheduleSpec::Looped { .. }) {
+            DraftSupport::Unsupported
+        } else if self.mtp.depth > 0 {
+            DraftSupport::EmbeddedMtp
+        } else if matches!(self.residual, ResidualSpec::DynamicHc { .. }) {
+            DraftSupport::EmbeddedMtpOnly
+        } else if matches!(self.residual, ResidualSpec::WideResidual { .. }) {
+            DraftSupport::EmbeddedMtp
+        } else if !has_recurrent && !supports_moe && has_gqa {
+            DraftSupport::Eagle3OrDFlash2
+        } else if has_gqa {
+            DraftSupport::DFlash2
+        } else {
+            DraftSupport::None
         };
-        ModelFamilyCapabilities {
+        StructuralCapabilities {
             supports_ple_quant: !self.ple_layers.is_empty(),
-            supports_kv_quant: !has_gdn
-                && !has_gdp
-                && !has_mla
-                && !has_sinks
-                && !is_looped
-                && !has_wide,
-            supports_vram_headroom: (has_moe && !has_dhc && !is_looped && !has_mxfp4) || has_wide,
-            supports_moe_pruning: has_moe && !has_mla && !has_mxfp4 && !has_wide,
-            supports_zero_host_kv: matches!(
-                route,
-                EngineRoute::FlashNextSoL
-                    | EngineRoute::ComposableTier1
-                    | EngineRoute::MlaSpecialized
-            ),
-            max_batch_size: if has_mla || is_looped || has_sinks || has_wide {
-                1
-            } else if has_gdn && !has_dhc {
-                4
-            } else {
-                8
-            },
+            supports_kv_quant,
+            supports_moe,
+            supports_zero_host_kv: has_kv_cache,
+            supports_inplace_rewind: !has_recurrent,
             draft_support,
-            default_prefill_chunk_m,
-            prefer_all_physical_cores_single_ccd: matches!(
-                route,
-                EngineRoute::NemoChonkSpecialized
-            ),
         }
+    }
+
+    /// Computes effective runtime capabilities as `self.structural_capabilities() ∩ BackendCapabilities::for_route(route)`.
+    #[must_use]
+    pub fn effective_capabilities(&self, route: EngineRoute) -> EffectiveCapabilities {
+        self.structural_capabilities()
+            .intersect(BackendCapabilities::for_route(route))
     }
 
     /// Validates all global, schedule, residual, per-layer, and PLE invariants.
@@ -878,11 +1130,11 @@ fn nemochonk_layer_plan(cfg: &ModelConfig, l: u32, moe_dt: TensorDType) -> Layer
 }
 
 fn layer_plan_from_config(cfg: &ModelConfig, l: u32, moe_dt: TensorDType) -> LayerPlan {
-    if matches!(cfg.family, ModelFamily::NemoChonk) {
+    if cfg.has_nemochonk_blocks() {
         return nemochonk_layer_plan(cfg, l, moe_dt);
     }
     let m = &cfg.mixer;
-    let token_mixer = if cfg.family.is_mla() {
+    let token_mixer = if cfg.has_mla() {
         TokenMixerSpec::Mla {
             n_heads: cfg.num_attention_heads,
             q_lora_rank: m.q_lora_rank,
@@ -908,19 +1160,18 @@ fn layer_plan_from_config(cfg: &ModelConfig, l: u32, moe_dt: TensorDType) -> Lay
             attn_bias: m.attn_bias.has_qkv(),
             has_o_bias: m.attn_bias.has_o(),
             output_gate: m.attn_gate_type,
-            interleaved_q_gate: matches!(cfg.family, ModelFamily::Qwen38Dense)
-                || (m.attn_gate_type != AttnGateType::None && cfg.head_dim == 256),
+            interleaved_q_gate: m.attn_gate_type != AttnGateType::None && cfg.head_dim == 256,
             window: if cfg.is_swa_layer(l) {
                 AttnWindow::Sliding(m.swa_window_size)
             } else {
                 AttnWindow::Full
             },
-            sinks: matches!(cfg.family, ModelFamily::GptOssMoe),
+            sinks: m.attn_sinks || cfg.moe.swiglu_limit > 0.0,
             qsa_indexer: m.qsa_indexer_heads > 0,
             kv_source_layer: None,
         }
     };
-    let channel_mixer = if cfg.family.is_moe() && !cfg.is_dense_mlp_layer(l) {
+    let channel_mixer = if cfg.has_moe() && !cfg.is_dense_mlp_layer(l) {
         sparse_moe_from_config(cfg, moe_dt)
     } else {
         ChannelMixerSpec::DenseMlp {

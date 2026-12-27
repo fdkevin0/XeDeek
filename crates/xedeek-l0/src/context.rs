@@ -1,6 +1,6 @@
 //! Safe RAII Level Zero context, GPU discovery, and Compute vs. BCS Copy ordinal selection.
 
-use std::ffi::CStr;
+use std::ffi::{c_void, CStr};
 use std::fmt;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,9 +10,13 @@ use crate::error::{ze_check, L0Error, L0Result};
 use crate::ffi::{
     ze_command_queue_group_properties_t, ze_context_desc_t, ze_context_handle_t,
     ze_device_handle_t, ze_device_memory_properties_t, ze_device_properties_t, ze_device_uuid_t,
-    ze_driver_handle_t, ze_driver_properties_t, ze_result_t, ZeLib,
-    ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE, ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY,
-    ZE_DEVICE_TYPE_GPU, ZE_INIT_FLAG_GPU_ONLY, ZE_MAX_DEVICE_NAME, ZE_MAX_DEVICE_UUID_SIZE,
+    ze_driver_extension_properties_t, ze_driver_handle_t, ze_driver_properties_t, ze_result_t,
+    PfnZeCommandListGetNextCommandIdExp, PfnZeCommandListImmediateAppendCommandListsExp,
+    PfnZeCommandListUpdateMutableCommandsExp, ZeLib, ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE,
+    ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY, ZE_DEVICE_TYPE_GPU,
+    ZE_IMMEDIATE_COMMAND_LIST_APPEND_EXP_NAME, ZE_INIT_FLAG_GPU_ONLY, ZE_MAX_DEVICE_NAME,
+    ZE_MAX_DEVICE_UUID_SIZE, ZE_MAX_EXTENSION_NAME, ZE_MUTABLE_COMMAND_LIST_EXP_NAME,
+    ZE_MUTABLE_COMMAND_LIST_EXT_NAME, ZE_RESULT_SUCCESS,
     ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES, ZE_STRUCTURE_TYPE_CONTEXT_DESC,
     ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES, ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2,
     ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES,
@@ -63,6 +67,62 @@ impl DeviceInfo {
             0xe202..=0xe216 => Some("bmg-g21"),
             _ => None,
         }
+    }
+}
+
+/// Advertised Level Zero driver extension name and packed `(major << 16 | minor)` version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverExtension {
+    /// Extension identifier reported by `zeDriverGetExtensionProperties`.
+    pub name: String,
+    /// Packed Level Zero extension version (`ZE_MAKE_VERSION(major, minor)`).
+    pub version: u32,
+}
+
+impl DriverExtension {
+    /// Major extension version component (`version >> 16`).
+    #[inline]
+    #[must_use]
+    pub const fn major(&self) -> u32 {
+        self.version >> 16
+    }
+
+    /// Minor extension version component (`version & 0xffff`).
+    #[inline]
+    #[must_use]
+    pub const fn minor(&self) -> u32 {
+        self.version & 0xffff
+    }
+}
+
+/// Probed Level Zero command-list graph / replay driver capabilities.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DriverGraphCaps {
+    /// Version of `ZE_experimental_immediate_command_list_append` if advertised by the driver.
+    pub immediate_append_exp_version: Option<u32>,
+    /// Version of `ZE_experimental_mutable_command_list` if advertised by the driver.
+    pub mutable_command_list_exp_version: Option<u32>,
+    /// Version of `ZE_extension_mutable_command_list` if advertised by the driver.
+    pub mutable_command_list_ext_version: Option<u32>,
+    /// `true` when `zeCommandListImmediateAppendCommandListsExp` resolved to a non-null pointer.
+    pub has_immediate_append_exp_fn: bool,
+    /// `true` when both `zeCommandListGetNextCommandIdExp` and `zeCommandListUpdateMutableCommandsExp` resolved.
+    pub has_mutable_cmdlist_exp_fns: bool,
+}
+
+impl DriverGraphCaps {
+    /// Returns `true` if `zeCommandListImmediateAppendCommandListsExp` is usable on this driver.
+    #[inline]
+    #[must_use]
+    pub const fn supports_immediate_append_exp(&self) -> bool {
+        self.immediate_append_exp_version.is_some() && self.has_immediate_append_exp_fn
+    }
+
+    /// Returns `true` if `ZE_experimental_mutable_command_list` functions are usable on this driver.
+    #[inline]
+    #[must_use]
+    pub const fn supports_mutable_command_list_exp(&self) -> bool {
+        self.mutable_command_list_exp_version.is_some() && self.has_mutable_cmdlist_exp_fns
     }
 }
 
@@ -135,7 +195,7 @@ impl SyncTracker {
 
 pub(crate) struct ContextInner {
     pub(crate) lib: ZeLib,
-    pub(crate) _driver: ze_driver_handle_t,
+    pub(crate) driver: ze_driver_handle_t,
     pub(crate) device: ze_device_handle_t,
     pub(crate) context: ze_context_handle_t,
     pub(crate) info: DeviceInfo,
@@ -259,7 +319,7 @@ impl L0Context {
         Ok(Self {
             inner: Arc::new(ContextInner {
                 lib,
-                _driver: driver,
+                driver,
                 device,
                 context,
                 info,
@@ -304,6 +364,102 @@ impl L0Context {
             .sync
             .unsynced_buffer_drops
             .load(Ordering::Relaxed)
+    }
+
+    /// Enumerate all Level Zero extensions advertised by the active GPU driver.
+    pub fn driver_extensions(&self) -> L0Result<Vec<DriverExtension>> {
+        let init = ze_driver_extension_properties_t {
+            name: [0; ZE_MAX_EXTENSION_NAME],
+            version: 0,
+        };
+        let raw = ze_query_vec("zeDriverGetExtensionProperties", init, |c, p| {
+            // SAFETY: `self.inner.driver` is valid; querying count (null `p`) or filling `p` with capacity `*c`.
+            unsafe { (self.inner.lib.ze_driver_get_extension_properties)(self.inner.driver, c, p) }
+        })?;
+        Ok(raw
+            .into_iter()
+            .map(|ext| {
+                let raw_bytes: [u8; ZE_MAX_EXTENSION_NAME] = ext.name.map(|c| c as u8);
+                let name = CStr::from_bytes_until_nul(&raw_bytes).map_or_else(
+                    |_| String::from_utf8_lossy(&raw_bytes).into_owned(),
+                    |s| s.to_string_lossy().into_owned(),
+                );
+                DriverExtension {
+                    name,
+                    version: ext.version,
+                }
+            })
+            .collect())
+    }
+
+    /// Resolve a typed Level Zero extension function pointer by exact C symbol name.
+    ///
+    /// Checks `libze_loader` exports first (preserving loader handle translation), then falls
+    /// back to `zeDriverGetExtensionFunctionAddress`. Returns `None` if unavailable.
+    ///
+    /// # Safety
+    /// Caller must ensure `F` is the exact C ABI `unsafe extern "C" fn(...)` type for `name`.
+    pub(crate) unsafe fn resolve_extension_fn<F: Copy>(&self, name: &CStr) -> Option<F> {
+        // SAFETY: Caller guarantees `F` matches the exported C ABI signature for `name`.
+        let loader_fn = unsafe { self.inner.lib.try_load_sym::<F>(name.to_bytes_with_nul()) };
+        if let Some(loader_fn) = loader_fn {
+            return Some(loader_fn);
+        }
+        let mut addr: *mut c_void = ptr::null_mut();
+        // SAFETY: `self.inner.driver` is a valid driver handle and `name` is NUL-terminated.
+        let rc = unsafe {
+            (self.inner.lib.ze_driver_get_extension_function_address)(
+                self.inner.driver,
+                name.as_ptr(),
+                &raw mut addr,
+            )
+        };
+        if rc == ZE_RESULT_SUCCESS && !addr.is_null() {
+            // SAFETY: `zeDriverGetExtensionFunctionAddress` returned a non-null C function pointer
+            // and caller guarantees `F` matches its exact `ze_api.h` ABI.
+            Some(unsafe { std::mem::transmute_copy::<*mut c_void, F>(&addr) })
+        } else {
+            None
+        }
+    }
+
+    /// Probe Level Zero driver support for command-list graph replay and mutable command lists.
+    pub fn graph_capabilities(&self) -> L0Result<DriverGraphCaps> {
+        let exts = self.driver_extensions()?;
+        let find_ver = |target: &str| {
+            exts.iter()
+                .find(|ext| ext.name == target)
+                .map(|ext| ext.version)
+        };
+        let immediate_append_exp_version = find_ver(ZE_IMMEDIATE_COMMAND_LIST_APPEND_EXP_NAME);
+        let mutable_command_list_exp_version = find_ver(ZE_MUTABLE_COMMAND_LIST_EXP_NAME);
+        let mutable_command_list_ext_version = find_ver(ZE_MUTABLE_COMMAND_LIST_EXT_NAME);
+        // SAFETY: Each `Pfn*` type alias matches the exact `ze_api.h` C ABI for its symbol.
+        let has_immediate_append_exp_fn = unsafe {
+            self.resolve_extension_fn::<PfnZeCommandListImmediateAppendCommandListsExp>(
+                c"zeCommandListImmediateAppendCommandListsExp",
+            )
+        }
+        .is_some();
+        // SAFETY: Each `Pfn*` type alias matches the exact `ze_api.h` C ABI for its symbol.
+        let has_mutable_cmdlist_exp_fns = unsafe {
+            self.resolve_extension_fn::<PfnZeCommandListGetNextCommandIdExp>(
+                c"zeCommandListGetNextCommandIdExp",
+            )
+            .is_some()
+                && self
+                    .resolve_extension_fn::<PfnZeCommandListUpdateMutableCommandsExp>(
+                        c"zeCommandListUpdateMutableCommandsExp",
+                    )
+                    .is_some()
+        };
+        Ok(DriverGraphCaps {
+            immediate_append_exp_version,
+            mutable_command_list_exp_version,
+            mutable_command_list_ext_version,
+            has_immediate_append_exp_fn,
+            has_mutable_cmdlist_exp_fns,
+        })
     }
 }
 

@@ -1002,6 +1002,8 @@ mod tests {
                 })
                 .collect(),
             ple_layers: vec![],
+            sconv_taps: 0,
+            mtp: xedeek_core::MtpConfig::default(),
             logit_softcap: None,
             quant: ModelQuantSpec::default(),
             tensor_map: TensorNamingSpec::default(),

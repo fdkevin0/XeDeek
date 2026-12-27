@@ -151,6 +151,8 @@ define_config_with_defaults! {
         pub rel_pos_clip: f32 = 0.0,
         /// Short conv tap count.
         pub sconv_taps: u32 = 0,
+        /// `true` when attention layers carry learned softmax sinks (`gpt-oss`).
+        pub attn_sinks: bool = false,
         /// GDN key head count.
         pub gdn_num_k_heads: u32 = 0,
         /// GDN value head count.
@@ -366,51 +368,8 @@ impl DFlash2Config {
     }
 }
 
-/// Speculative decoding drafter modes supported by a [`ModelFamily`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DraftSupport {
-    /// Speculative decoding is not supported for this family (`InklingLoopedMoe`).
-    Unsupported,
-    /// Only embedded Qwen4 MTP weights are supported; external drafters are rejected (`FlashNextMoe`).
-    EmbeddedMtpOnly,
-    /// Embedded MTP speculation is supported (`NemoChonk`).
-    EmbeddedMtp,
-    /// External EAGLE-3 or DFlash2 drafters are supported (`Qwen3Dense`).
-    Eagle3OrDFlash2,
-    /// External DFlash2 drafters are supported (`Qwen38Dense`, `HybridMoe`).
-    DFlash2,
-    /// No speculative drafter path is wired for this family (`Eagle3Draft`, `GptOssMoe`, `MlaMoe`).
-    None,
-}
-
-/// Declarative runtime capability profile for a [`ModelFamily`].
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "declarative per-family capability feature flags"
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ModelFamilyCapabilities {
-    /// Whether the engine supports PLE N-gram RAM quantization (`ple_quant`).
-    pub supports_ple_quant: bool,
-    /// Whether the engine supports configurable KV cache quantization (`kv_quant`).
-    pub supports_kv_quant: bool,
-    /// Whether the engine supports configurable VRAM headroom (`vram_headroom_mb`).
-    pub supports_vram_headroom: bool,
-    /// Whether the engine supports dynamic MoE router pruning (`moe_top_p`, `moe_min_k`).
-    pub supports_moe_pruning: bool,
-    /// Whether the engine supports zero-Host-USM direct-to-NVMe cold KV spilling (`--zero-host-kv`).
-    pub supports_zero_host_kv: bool,
-    /// Maximum continuous-batching concurrency supported by this family.
-    pub max_batch_size: usize,
-    /// Speculative decoding drafter support for this family.
-    pub draft_support: DraftSupport,
-    /// Default prefill chunk token width (`M`) for this family.
-    pub default_prefill_chunk_m: usize,
-    /// Whether CPU MoE prefill should expand to all physical cores on single-CCD hosts.
-    pub prefer_all_physical_cores_single_ccd: bool,
-}
-
-/// Typed model architecture family carried directly on [`ModelConfig`].
+/// Typed model architecture family carried directly on [`ModelConfig`] for diagnostic,
+/// logging, and CLI display metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ModelFamily {
     /// Standard dense transformer (Qwen3-0.6B / 8B / 14B).
@@ -464,63 +423,6 @@ impl ModelFamily {
             Self::GptOssMoe => "gpt-oss",
             Self::MlaMoe => "MLA-MoE",
             Self::NemoChonk => "NemoChonk",
-        }
-    }
-
-    /// Declarative runtime capability profile for this model family.
-    #[must_use]
-    pub const fn capabilities(self) -> ModelFamilyCapabilities {
-        use DraftSupport::{
-            DFlash2, Eagle3OrDFlash2, EmbeddedMtp, EmbeddedMtpOnly, None as NoDraft, Unsupported,
-        };
-        const fn caps(
-            [ple, kv, headroom, prune, zero_host_kv, all_cores]: [bool; 6],
-            max_batch_size: usize,
-            draft_support: DraftSupport,
-            default_prefill_chunk_m: usize,
-        ) -> ModelFamilyCapabilities {
-            ModelFamilyCapabilities {
-                supports_ple_quant: ple,
-                supports_kv_quant: kv,
-                supports_vram_headroom: headroom,
-                supports_moe_pruning: prune,
-                supports_zero_host_kv: zero_host_kv,
-                max_batch_size,
-                draft_support,
-                default_prefill_chunk_m,
-                prefer_all_physical_cores_single_ccd: all_cores,
-            }
-        }
-        // Flags: [ple_quant, kv_quant, vram_headroom, moe_pruning, zero_host_kv, all_cores_single_ccd]
-        match self {
-            Self::FlashNextMoe => caps(
-                [true, false, false, true, true, false],
-                8,
-                EmbeddedMtpOnly,
-                256,
-            ),
-            Self::Qwen38Dense => caps([false, false, false, false, true, false], 4, DFlash2, 256),
-            Self::InklingLoopedMoe => caps(
-                [false, false, false, true, false, false],
-                1,
-                Unsupported,
-                256,
-            ),
-            Self::Qwen3Dense => caps(
-                [false, true, false, false, true, false],
-                8,
-                Eagle3OrDFlash2,
-                512,
-            ),
-            Self::HybridMoe => caps([false, true, true, true, true, false], 8, DFlash2, 256),
-            Self::MlaMoe => caps([false, false, true, false, true, false], 1, NoDraft, 256),
-            Self::NemoChonk => caps(
-                [false, false, true, false, false, true],
-                1,
-                EmbeddedMtp,
-                128,
-            ),
-            Self::Eagle3Draft | Self::GptOssMoe => caps([false; 6], 1, NoDraft, 256),
         }
     }
 
@@ -653,15 +555,60 @@ impl ModelConfig {
         self.mixer.gdn_num_v_heads * self.mixer.gdn_head_dim
     }
 
+    /// Returns `true` when structural GDN (`linear_attn`) dimensions are configured.
+    #[must_use]
+    pub const fn has_gdn(&self) -> bool {
+        self.mixer.gdn_num_k_heads > 0
+            || self.mixer.gdn_num_v_heads > 0
+            || self.mixer.gdn_head_dim > 0
+            || self.mixer.gdn_conv_k > 0
+    }
+
+    /// Returns `true` when structural Multi-Head Latent Attention (`MLA`) ranks are configured.
+    #[must_use]
+    pub const fn has_mla(&self) -> bool {
+        self.mixer.kv_lora_rank > 0 || self.mixer.q_lora_rank > 0
+    }
+
+    /// Returns `true` when structural Sparse MoE fields are configured.
+    #[must_use]
+    pub const fn has_moe(&self) -> bool {
+        self.moe.num_experts > 0
+            || self.moe.num_experts_per_tok > 0
+            || self.moe.moe_intermediate_size > 0
+    }
+
+    /// Returns `true` when structural Wide-Residual GDP/DSA fused blocks are configured.
+    #[must_use]
+    pub const fn has_nemochonk_blocks(&self) -> bool {
+        self.nemochonk.num_blocks > 0
+            || self.nemochonk.gdp_num_heads > 0
+            || self.nemochonk.dsa_topk > 0
+            || self.nemochonk.moe_latent_dim > 0
+    }
+
+    /// Returns `true` when a looped transformer schedule is configured.
+    #[must_use]
+    pub const fn is_looped_schedule(&self) -> bool {
+        self.residual.loop_count > 1
+            && self.residual.loop_end_layer > self.residual.loop_start_layer
+    }
+
+    /// Returns `true` when feature-fusion QKV input widening (`mtp.qkv_input_dim > 0`) is configured.
+    #[must_use]
+    pub const fn is_feature_fusion_draft(&self) -> bool {
+        self.mtp.qkv_input_dim > 0
+    }
+
     /// Returns `true` if `layer_idx` uses Gated DeltaNet instead of full/QSA attention.
     #[must_use]
     pub const fn is_gdn_layer(&self, layer_idx: u32) -> bool {
-        self.family.is_qwen38()
+        self.has_gdn()
             && self.mixer.full_attn_stride > 1
             && !(layer_idx + 1).is_multiple_of(self.mixer.full_attn_stride)
     }
 
-    /// Returns `true` when `layer_idx` uses sliding-window attention (`GptOssMoe` / `Inkling`).
+    /// Returns `true` when `layer_idx` uses sliding-window attention (`swa_window_size > 0`).
     #[must_use]
     pub const fn is_swa_layer(&self, layer_idx: u32) -> bool {
         self.mixer.swa_window_size > 0
@@ -672,19 +619,19 @@ impl ModelConfig {
     /// Number of layers that maintain a full-attention KV cache.
     #[must_use]
     pub const fn num_full_attn_layers(&self) -> u32 {
-        if matches!(self.family, ModelFamily::NemoChonk) {
+        if self.has_nemochonk_blocks() {
             return nemochonk_dsa_blocks(&self.nemochonk);
         }
-        if matches!(self.family, ModelFamily::GptOssMoe)
+        if !self.is_looped_schedule()
             && self.mixer.swa_window_size > 0
             && self.mixer.global_attn_stride > 1
         {
             return self.num_hidden_layers / self.mixer.global_attn_stride;
         }
-        if !self.family.is_qwen38() || self.mixer.full_attn_stride <= 1 {
-            return self.logical_num_layers();
+        if self.has_gdn() && self.mixer.full_attn_stride > 1 {
+            return self.num_hidden_layers / self.mixer.full_attn_stride;
         }
-        self.num_hidden_layers / self.mixer.full_attn_stride
+        self.logical_num_layers()
     }
 
     /// Effective input width of the QKV projection (`mtp.qkv_input_dim` if non-zero, else `hidden_size`).
@@ -711,10 +658,10 @@ impl ModelConfig {
         &self.mtp.aux_layer_ids[..count]
     }
 
-    /// Input width of the EAGLE-3 feature-fusion FC layer (`0` for non-EAGLE-3 models).
+    /// Input width of the EAGLE-3 feature-fusion FC layer (`0` for non-feature-fusion models).
     #[must_use]
     pub const fn eagle_fc_in_dim(&self) -> u32 {
-        if self.family.is_eagle3() {
+        if self.is_feature_fusion_draft() {
             self.mtp.num_aux_layers * self.hidden_size
         } else {
             0
@@ -725,16 +672,16 @@ impl ModelConfig {
     #[must_use]
     pub const fn logical_num_layers(&self) -> u32 {
         let r = &self.residual;
-        if !self.family.is_looped() || r.loop_count <= 1 || r.loop_end_layer <= r.loop_start_layer {
+        if !self.is_looped_schedule() {
             return self.num_hidden_layers;
         }
         self.num_hidden_layers + (r.loop_count - 1) * (r.loop_end_layer - r.loop_start_layer)
     }
 
-    /// Returns `true` when `layer_idx` uses a dense SwiGLU MLP instead of Sparse MoE (`MlaMoe`).
+    /// Returns `true` when `layer_idx` uses a dense SwiGLU MLP instead of Sparse MoE.
     #[must_use]
     pub const fn is_dense_mlp_layer(&self, layer_idx: u32) -> bool {
-        self.family.is_mla() && layer_idx < self.moe.first_k_dense_replace
+        self.has_moe() && layer_idx < self.moe.first_k_dense_replace
     }
 
     /// Total MLA Q/K head dimension (`qk_nope_head_dim + qk_rope_head_dim`).
@@ -758,7 +705,7 @@ impl ModelConfig {
     /// Bytes per token for a Q8_0 KV cache across all full-attention layers.
     #[must_use]
     pub const fn kv_bytes_per_token(&self) -> usize {
-        if self.family.is_mla() {
+        if self.has_mla() {
             // Compressed MLA KV: c_kv[512] Q8_0_G32 (512B i8 + 32B f16 scales) + k_pe[64] FP16 (128B).
             return (self.num_hidden_layers as usize) * 672;
         }
@@ -768,10 +715,14 @@ impl ModelConfig {
             * ((self.head_dim as usize) + core::mem::size_of::<u16>())
     }
 
-    /// Validates all dimensional, alignment, MoE, looped, EAGLE-3, Qwen3.8, and MLA invariants.
+    /// Validates all dimensional, alignment, MoE, looped, feature-fusion, GDN, MLA, and Wide-Residual invariants.
     pub fn validate(&self) -> Result<(), CoreError> {
         let (m, r, moe) = (&self.mixer, &self.residual, &self.moe);
-        let align = if matches!(self.family, ModelFamily::GptOssMoe) {
+        let align = if self.head_dim == 64
+            || m.attn_sinks
+            || moe.swiglu_limit > 0.0
+            || self.has_nemochonk_blocks()
+        {
             64
         } else {
             128
@@ -802,7 +753,7 @@ impl ModelConfig {
             "Invalid ModelConfig dimensions",
         )?;
 
-        if self.family.is_moe() {
+        if self.has_moe() {
             ensure_cfg(
                 moe.num_experts > 0
                     && moe.num_experts_per_tok > 0
@@ -843,7 +794,7 @@ impl ModelConfig {
         )?;
 
         if let Some(ref rf) = m.rope_freqs {
-            let eff_rot_dim = match (self.family.is_mla(), m.partial_rotary_dim) {
+            let eff_rot_dim = match (self.has_mla(), m.partial_rotary_dim) {
                 (true, _) => m.qk_rope_head_dim,
                 (false, d) if d > 0 => d,
                 _ => self.head_dim,
@@ -854,13 +805,13 @@ impl ModelConfig {
             )?;
         }
 
-        self.validate_family_extensions()
+        self.validate_structural_extensions()
     }
 
-    fn validate_family_extensions(&self) -> Result<(), CoreError> {
+    fn validate_structural_extensions(&self) -> Result<(), CoreError> {
         let (m, r, moe, mtp) = (&self.mixer, &self.residual, &self.moe, &self.mtp);
         let max_aux = EAGLE3_MAX_AUX_LAYERS as u32;
-        if self.family.is_eagle3() {
+        if self.is_feature_fusion_draft() {
             let two_hidden = self
                 .hidden_size
                 .checked_mul(2)
@@ -877,41 +828,45 @@ impl ModelConfig {
             ensure_cfg(mtp.num_aux_layers <= max_aux, "Invalid aux_layer_ids count")?;
         }
 
-        match self.family {
-            ModelFamily::InklingLoopedMoe => ensure_cfg(
+        if r.loop_count != 1 || r.loop_start_layer > 0 || r.loop_end_layer > 0 {
+            ensure_cfg(
                 r.loop_start_layer < r.loop_end_layer
                     && r.loop_end_layer <= self.num_hidden_layers
                     && r.loop_count > 0,
                 "Invalid looped transformer ModelConfig fields",
-            ),
-            ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe => {
-                ensure_cfg(
-                    m.gdn_num_k_heads > 0
-                        && m.gdn_num_v_heads > 0
-                        && m.gdn_num_v_heads.is_multiple_of(m.gdn_num_k_heads)
-                        && m.gdn_head_dim > 0
-                        && m.gdn_conv_k > 0
-                        && m.partial_rotary_dim <= self.head_dim
-                        && m.partial_rotary_dim.is_multiple_of(2),
-                    "Invalid Qwen3.8 GDN/RoPE fields in ModelConfig",
-                )?;
-                ensure_cfg(
-                    moe.shared_inter == 0 || moe.shared_inter.is_multiple_of(128),
-                    "Invalid Qwen3.8 shared_inter in ModelConfig",
-                )?;
-                ensure_cfg(
-                    m.qsa_indexer_heads == 0 || m.qsa_indexer_head_dim > 0,
-                    "Invalid Qwen3.8 QSA indexer dimensions in ModelConfig",
-                )?;
-                ensure_cfg(
-                    r.ple_heads == 0
-                        || (r.ple_dim > 0
-                            && r.ple_ngram > 0
-                            && r.ple_layer < self.num_hidden_layers),
-                    "Invalid Qwen3.8 PLE parameters in ModelConfig",
-                )
-            }
-            ModelFamily::MlaMoe => ensure_cfg(
+            )?;
+        }
+
+        if self.has_gdn() {
+            ensure_cfg(
+                m.gdn_num_k_heads > 0
+                    && m.gdn_num_v_heads > 0
+                    && m.gdn_num_v_heads.is_multiple_of(m.gdn_num_k_heads)
+                    && m.gdn_head_dim > 0
+                    && m.gdn_conv_k > 0,
+                "Invalid GDN fields in ModelConfig",
+            )?;
+            ensure_cfg(
+                moe.shared_inter == 0 || moe.shared_inter.is_multiple_of(128),
+                "Invalid shared_inter in ModelConfig",
+            )?;
+        }
+        ensure_cfg(
+            m.partial_rotary_dim <= self.head_dim && m.partial_rotary_dim.is_multiple_of(2),
+            "Invalid partial_rotary_dim in ModelConfig",
+        )?;
+        ensure_cfg(
+            m.qsa_indexer_heads == 0 || m.qsa_indexer_head_dim > 0,
+            "Invalid QSA indexer dimensions in ModelConfig",
+        )?;
+        ensure_cfg(
+            r.ple_heads == 0
+                || (r.ple_dim > 0 && r.ple_ngram > 0 && r.ple_layer < self.num_hidden_layers),
+            "Invalid PLE parameters in ModelConfig",
+        )?;
+
+        if self.has_mla() {
+            ensure_cfg(
                 m.kv_lora_rank == 512
                     && m.qk_rope_head_dim == 64
                     && m.qk_nope_head_dim > 0
@@ -926,10 +881,13 @@ impl ModelConfig {
                     && moe.num_experts.is_multiple_of(moe.n_group)
                     && (1..=moe.n_group).contains(&moe.topk_group),
                 "Invalid MLA ModelConfig parameters",
-            ),
-            ModelFamily::NemoChonk => validate_nemochonk(self),
-            _ => Ok(()),
+            )?;
         }
+
+        if self.has_nemochonk_blocks() {
+            validate_nemochonk(self)?;
+        }
+        Ok(())
     }
 }
 

@@ -11,7 +11,7 @@ use xedeek_core::arch::{
     AttnWindow, ChannelMixerSpec, CoreDims, LayerPlan, ModelPlan, ModelQuantSpec, ResidualSpec,
     RopeSpec, ScheduleSpec, TensorNamingSpec, TokenMixerSpec,
 };
-use xedeek_core::{AttnGateType, TensorDType, WeightQuant};
+use xedeek_core::{AttnGateType, MtpConfig, TensorDType, WeightQuant};
 
 use super::manifest::{
     compute_hf_dir_fingerprint, parse_raw_hf_config, raw_fp8_block_size, raw_partial_rotary_dim,
@@ -383,6 +383,8 @@ fn sniff_from_catalog(
         residual: probe_residual(catalog, &layer_prefix, &root_prefix, num_layers, tcfg),
         schedule: probe_schedule(tcfg, &raw),
         ple_layers,
+        sconv_taps: tcfg.sconv_kernel_size.unwrap_or(0),
+        mtp: MtpConfig::default(),
         logit_softcap: tcfg.final_logit_softcapping.filter(|&v| v > 0.0),
         quant: probe_model_quant(
             catalog,

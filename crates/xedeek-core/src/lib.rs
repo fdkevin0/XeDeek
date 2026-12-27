@@ -44,11 +44,11 @@ pub use model_registry::{ModelRegistry, ModelSpec};
 pub use xdg::{XdgPaths, ENV_MODELS_DIR, KERNEL_PACK_FILENAME};
 
 // Core re-exports
+pub use arch::{BackendCapabilities, DraftSupport, EffectiveCapabilities, StructuralCapabilities};
 pub use config::{
-    AttnBias, DFlash2Config, DraftSupport, ModelConfig, ModelFamily, ModelFamilyCapabilities,
-    MoeConfig, MtpConfig, NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind,
-    ResidualConfig, TokenMixerConfig, EAGLE3_MAX_AUX_LAYERS, IMAGE_PAD_TOKEN_ID,
-    NEMOCHONK_MAX_BLOCKS,
+    AttnBias, DFlash2Config, ModelConfig, ModelFamily, MoeConfig, MtpConfig, NemoChonkBlock,
+    NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind, ResidualConfig, TokenMixerConfig,
+    EAGLE3_MAX_AUX_LAYERS, IMAGE_PAD_TOKEN_ID, NEMOCHONK_MAX_BLOCKS,
 };
 pub use error::CoreError;
 pub use probe::{

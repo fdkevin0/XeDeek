@@ -42,6 +42,7 @@ mod ffi;
 pub mod gdn_ops;
 #[path = "ops/gqa64_sink.rs"]
 pub mod gqa64_sink_ops;
+pub mod graph;
 #[path = "ops/loop_ops.rs"]
 pub mod loop_ops;
 pub mod memory;
@@ -79,7 +80,7 @@ pub use cmdlist::{
     measure_d2d_copy_bandwidth_gb_s, D2dBandwidthReport, ImmediateList, KernelTimestampRecord,
     L0Counters, L0Runtime, QueueKind, StepGpuTimestamps,
 };
-pub use context::{DeviceInfo, L0Context, QueueOrdinals};
+pub use context::{DeviceInfo, DriverExtension, DriverGraphCaps, L0Context, QueueOrdinals};
 pub use dflash2_ops::{
     Dflash2FusedConvProjPrepArgs, Dflash2Kernels, Dflash2SelectorGatesArgs,
     Dflash2TopkCandidatesArgs,
@@ -108,6 +109,9 @@ pub use fat_binary::{
 };
 pub use gdn_ops::{GdnConv1dArgs, GdnKernels};
 pub use gqa64_sink_ops::Gqa64SinkKernels;
+pub use graph::{
+    CommandListGraph, CommandQueue, GraphArenaBindings, GraphState, MutableKernelArgUpdate,
+};
 pub use hot_kernels::HotKernel;
 pub use loop_ops::{
     InklingF16SoftcapArgmaxArgs, InklingSconvResBatchedArgs, LoopKernels,

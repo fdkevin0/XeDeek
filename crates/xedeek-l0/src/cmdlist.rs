@@ -14,8 +14,9 @@ use crate::error::{ze_check, L0Error, L0Result};
 use crate::event::{ticks_delta, ticks_to_ns, Event, EventPool, TimestampEventPool};
 use crate::ffi::{
     ze_command_list_handle_t, ze_command_queue_desc_t, ze_event_handle_t, ze_result_t,
-    ZE_COMMAND_QUEUE_FLAG_IN_ORDER, ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS,
-    ZE_COMMAND_QUEUE_PRIORITY_NORMAL, ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
+    PfnZeCommandListImmediateAppendCommandListsExp, ZE_COMMAND_QUEUE_FLAG_IN_ORDER,
+    ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS, ZE_COMMAND_QUEUE_PRIORITY_NORMAL,
+    ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
 };
 use crate::memory::{ArenaAlloc, DeviceArena, DeviceBuffer, PinnedHostBuffer};
 use crate::module::{GroupCount, GroupSize, Kernel, LaunchArgs};
@@ -421,6 +422,53 @@ impl ImmediateList {
         self.ordinal
     }
 
+    /// Append a closed regular command list onto this immediate command list via
+    /// `zeCommandListImmediateAppendCommandListsExp`, validating context and ordinal parity.
+    ///
+    /// # Safety
+    /// Caller must ensure `raw_list` is a live closed regular command list created in `expected_ctx`
+    /// on `list_ordinal`, and `append_fn` is a valid `zeCommandListImmediateAppendCommandListsExp` pointer.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal command-list graph replay handoff encapsulating ImmediateList state"
+    )]
+    pub(crate) unsafe fn append_closed_command_list_exp(
+        &mut self,
+        expected_ctx: &L0Context,
+        list_ordinal: u32,
+        mut raw_list: ze_command_list_handle_t,
+        launch_count: u64,
+        append_fn: PfnZeCommandListImmediateAppendCommandListsExp,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        if !Arc::ptr_eq(&self.ctx.inner, &expected_ctx.inner) {
+            return Err(L0Error::InvalidArgument(
+                "CommandListGraph belongs to a different L0Context than the replay ImmediateList"
+                    .into(),
+            ));
+        }
+        if self.ordinal != list_ordinal {
+            return Err(L0Error::InvalidArgument(format!(
+                "CommandListGraph ordinal {list_ordinal} does not match ImmediateList ordinal {}",
+                self.ordinal
+            )));
+        }
+        with_sync_events(
+            "zeCommandListImmediateAppendCommandListsExp",
+            signal,
+            wait,
+            |sig, n_wait, p_wait| {
+                // SAFETY: Caller upheld `raw_list` and `append_fn` validity; context and ordinal
+                // were verified above and `self.handle` + event handles are live.
+                unsafe { append_fn(self.handle, 1, &raw mut raw_list, sig, n_wait, p_wait) }
+            },
+        )?;
+        record_list_submit(&self.ctx, &self.sync, signal);
+        self.kernel_launches = self.kernel_launches.saturating_add(launch_count);
+        Ok(())
+    }
+
     impl_copy_pair!(
         copy_h2d, copy_h2d_at, CopyDir::H2d,
         DeviceBuffer => as_mut_ptr, PinnedHostBuffer => as_void_ptr,
@@ -616,7 +664,7 @@ impl ImmediateList {
     }
 }
 
-fn record_list_submit(ctx: &L0Context, sync: &Arc<ListSync>, signal: Option<&Event>) {
+pub(crate) fn record_list_submit(ctx: &L0Context, sync: &Arc<ListSync>, signal: Option<&Event>) {
     let seq = sync.record_submit(ctx.inner.sync.next_submit_epoch());
     if let Some(ev) = signal {
         ev.bind_list_sync(sync, seq);
@@ -881,7 +929,7 @@ where
 /// Caller must ensure `dst_ptr` and `src_ptr` point to valid, non-overlapping live memory
 /// ranges of at least `len` bytes and that `handle` is live.
 #[expect(clippy::too_many_arguments, reason = "raw Level Zero copy wrapper")]
-unsafe fn append_copy_raw(
+pub(crate) unsafe fn append_copy_raw(
     ctx: &L0Context,
     handle: ze_command_list_handle_t,
     api_name: &'static str,
@@ -904,7 +952,7 @@ unsafe fn append_copy_raw(
 /// # Safety
 /// Caller must ensure `dst_ptr` points to a valid live device buffer range of at least `len`
 /// bytes and that `handle` is live.
-unsafe fn append_fill_zero_raw(
+pub(crate) unsafe fn append_fill_zero_raw(
     ctx: &L0Context,
     handle: ze_command_list_handle_t,
     dst_ptr: *mut c_void,
@@ -935,7 +983,7 @@ unsafe fn append_fill_zero_raw(
     )
 }
 
-fn append_barrier_raw(
+pub(crate) fn append_barrier_raw(
     ctx: &L0Context,
     handle: ze_command_list_handle_t,
     signal: Option<&Event>,
@@ -953,7 +1001,7 @@ fn append_barrier_raw(
 }
 
 #[expect(clippy::too_many_arguments, reason = "raw Level Zero launch wrapper")]
-fn append_launch_raw(
+pub(crate) fn append_launch_raw(
     ctx: &L0Context,
     handle: ze_command_list_handle_t,
     kind: QueueKind,
@@ -1020,7 +1068,7 @@ fn validate_non_overlapping_same_slab(
     Ok(())
 }
 
-fn resolve_arena_d2d_addrs(
+pub(crate) fn resolve_arena_d2d_addrs(
     arena: &DeviceArena,
     dst: ArenaAlloc,
     dst_offset: usize,
@@ -1073,7 +1121,7 @@ fn validate_range(label: &str, offset: usize, len: usize, bound: usize) -> L0Res
     Ok(())
 }
 
-fn validate_copy_range(
+pub(crate) fn validate_copy_range(
     src_offset: usize,
     dst_offset: usize,
     len: usize,
@@ -1084,7 +1132,7 @@ fn validate_copy_range(
     validate_range("destination copy", dst_offset, len, dst_len)
 }
 
-fn validate_fill_range(dst_offset: usize, len: usize, dst_len: usize) -> L0Result<()> {
+pub(crate) fn validate_fill_range(dst_offset: usize, len: usize, dst_len: usize) -> L0Result<()> {
     validate_range("fill", dst_offset, len, dst_len)
 }
 
