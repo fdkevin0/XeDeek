@@ -190,14 +190,14 @@ impl BackendCapabilities {
                 default_prefill_chunk_m: 256,
                 prefer_all_physical_cores_single_ccd: false,
             },
-            EngineRoute::GptOssSpecialized => Self {
+            EngineRoute::Compiled => Self {
                 supports_ple_quant: false,
-                supports_kv_quant: false,
-                supports_vram_headroom: false,
-                supports_moe_pruning: false,
-                supports_zero_host_kv: false,
+                supports_kv_quant: true,
+                supports_vram_headroom: true,
+                supports_moe_pruning: true,
+                supports_zero_host_kv: true,
                 supports_inplace_rewind: true,
-                max_batch_size: 1,
+                max_batch_size: 8,
                 max_recurrent_batch_size: 1,
                 draft_support: DraftSupport::None,
                 default_prefill_chunk_m: 256,
@@ -258,8 +258,8 @@ pub enum EngineRoute {
     InklingSoL,
     /// Specialized Multi-Head Latent Attention runner (`MlaMoeRunner`).
     MlaSpecialized,
-    /// Specialized MXFP4 + Sinks GQA-64 runner (`GptOssRunner`).
-    GptOssSpecialized,
+    /// Compiled static fused-opcode engine (`CompiledRunner` / `CompiledEngine`).
+    Compiled,
     /// Specialized Mistral 5 (`NemoChonk`) GDP/DSA + Wide Residual + Latent MXFP4 MoE runner.
     NemoChonkSpecialized,
     /// Tier-1 composable paged-KV execution (`PagedCausalRunner::load_from_plan`).
@@ -330,7 +330,7 @@ impl EngineRoute {
             .any(|l| matches!(l.token_mixer, TokenMixerSpec::Gqa { sinks: true, .. }))
             || plan.has_mxfp4_moe()
         {
-            return Some(Self::GptOssSpecialized);
+            return Some(Self::Compiled);
         }
         Some(Self::ComposableTier1)
     }

@@ -17,7 +17,7 @@ use xedeek_core::{
     CalibrationStore, DaemonConfig, DispatchPolicy, DraftSupport, EffectiveCapabilities,
     HardwareProfileStore, ModelConfig, ModelSpec, VramCalibrationLookupStatus, XdgPaths,
 };
-use xedeek_engine::gpt_oss::GptOssLoadOptions;
+use xedeek_engine::compiled::CompiledLoadOptions;
 use xedeek_engine::inkling::{InklingLoadOptions, InklingRunner};
 use xedeek_engine::mla_moe::MlaLoadOptions;
 use xedeek_engine::nemochonk::NemoChonkLoadOptions;
@@ -27,7 +27,7 @@ use xedeek_engine::policy::{
 };
 use xedeek_engine::spec_decode::{parse_adaptive_k_mode, SpecDecodeConfig};
 use xedeek_engine::{
-    CausalTarget, ColdExpertBackingOverride, FlashNextLoadOptions, FlashNextRunner, GptOssRunner,
+    CausalTarget, ColdExpertBackingOverride, CompiledRunner, FlashNextLoadOptions, FlashNextRunner,
     ManagedCausalEngine, MlaMoeRunner, NemoChonkRunner, PagedCausalRunner,
 };
 pub use xedeek_hf::is_supported_model_path;
@@ -561,12 +561,21 @@ impl EngineBuildContext<'_> {
                     moe_min_k: self.spec.moe_min_k.unwrap_or(2),
                 },
             )?))),
-            EngineRoute::GptOssSpecialized => Ok(Arc::new(GptOssRunner::load(
+            EngineRoute::Compiled => Ok(Arc::new(CompiledRunner::load(
                 self.model_path,
-                &GptOssLoadOptions {
+                &CompiledLoadOptions {
                     kernels_dir: self.kernels_dir,
                     max_ctx: self.max_ctx,
                     prefill_chunk_m,
+                    max_batch_size: self.max_batch_size,
+                    kv_quant: self.kv_quant,
+                    kv_cache_dir: self.kv_cache_dir,
+                    kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
+                    kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
+                    hot_order_cache_dir: Some(self.xdg.cache_dir.clone()),
+                    cpu_threads: self.cpu_threads,
+                    zero_host_kv: self.zero_host_kv,
+                    ..CompiledLoadOptions::default()
                 },
             )?)),
             EngineRoute::MlaSpecialized => Ok(Arc::new(MlaMoeRunner::load(
@@ -623,9 +632,7 @@ fn effective_weight_precision(
     is_gguf: bool,
 ) -> WeightPrecision {
     spec.weight_precision.unwrap_or(match route {
-        EngineRoute::MlaSpecialized | EngineRoute::GptOssSpecialized if is_gguf => {
-            WeightPrecision::Q8
-        }
+        EngineRoute::MlaSpecialized | EngineRoute::Compiled if is_gguf => WeightPrecision::Q8,
         _ => WeightPrecision::Native,
     })
 }
@@ -1456,7 +1463,7 @@ mod tests {
             WeightPrecision::Q8
         );
         assert_eq!(
-            effective_weight_precision(&unset, EngineRoute::GptOssSpecialized, true),
+            effective_weight_precision(&unset, EngineRoute::Compiled, true),
             WeightPrecision::Q8
         );
         assert_eq!(
@@ -1464,7 +1471,7 @@ mod tests {
             WeightPrecision::Native
         );
         assert_eq!(
-            effective_weight_precision(&unset, EngineRoute::GptOssSpecialized, false),
+            effective_weight_precision(&unset, EngineRoute::Compiled, false),
             WeightPrecision::Native
         );
         assert_eq!(
@@ -1487,14 +1494,14 @@ mod tests {
         let mla_caps = caps_for_route(EngineRoute::MlaSpecialized);
         let tier1_caps = caps_for_route(EngineRoute::ComposableTier1);
         let ink_caps = caps_for_route(EngineRoute::InklingSoL);
-        let oss_caps = caps_for_route(EngineRoute::GptOssSpecialized);
+        let compiled_caps = caps_for_route(EngineRoute::Compiled);
         let nc_caps = caps_for_route(EngineRoute::NemoChonkSpecialized);
 
         assert!(validate_zero_host_kv("m", "FlashNext", fn_caps, true, Some(dir)).is_ok());
         assert!(validate_zero_host_kv("m", "MLA-MoE", mla_caps, true, Some(dir)).is_ok());
         assert!(validate_zero_host_kv("m", "Tier1", tier1_caps, true, Some(dir)).is_ok());
+        assert!(validate_zero_host_kv("m", "Compiled", compiled_caps, true, Some(dir)).is_ok());
         assert!(validate_zero_host_kv("m", "Inkling", ink_caps, true, Some(dir)).is_err());
-        assert!(validate_zero_host_kv("m", "gpt-oss", oss_caps, true, Some(dir)).is_err());
         assert!(validate_zero_host_kv("m", "NemoChonk", nc_caps, true, Some(dir)).is_err());
         assert!(validate_zero_host_kv("m", "FlashNext", fn_caps, true, None).is_err());
         assert!(validate_zero_host_kv("m", "Inkling", ink_caps, false, None).is_ok());

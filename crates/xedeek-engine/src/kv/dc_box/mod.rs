@@ -141,9 +141,12 @@ impl DcBoxPageGeometry {
                 if num_kv_heads == 0 {
                     return Err(KvError::InvalidPlan("GQA num_kv_heads must be > 0"));
                 }
-                if head_dim != KvQ4G32Spec::HEAD_DIM && head_dim != KvQ4G32Spec::HEAD_DIM_256 {
+                if !matches!(
+                    head_dim,
+                    64 | KvQ4G32Spec::HEAD_DIM | KvQ4G32Spec::HEAD_DIM_256
+                ) {
                     return Err(KvError::InvalidPlan(
-                        "GQA DC-Box requires head_dim 128 or 256",
+                        "GQA DC-Box requires head_dim 64, 128, or 256",
                     ));
                 }
                 let _ = kv_quant;

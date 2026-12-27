@@ -240,7 +240,7 @@ fn sniffs_specialized_routes_flashnext_inkling_mla_gptoss() {
     let oss_plan = ModelSniffer::sniff_from_metadata(&oss_cfg, &oss_t)
         .unwrap()
         .plan;
-    assert_eq!(oss_plan.route(), EngineRoute::GptOssSpecialized);
+    assert_eq!(oss_plan.route(), EngineRoute::Compiled);
     assert!(oss_plan.quant.prequant);
 }
 

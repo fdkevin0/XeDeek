@@ -147,9 +147,9 @@ impl DcBoxIndex {
                 "DcBoxIndex::new_gqa requires positive layers, kv_heads, and max_pages",
             ));
         }
-        if head_dim != 128 && head_dim != 256 {
+        if !matches!(head_dim, 64 | 128 | 256) {
             return Err(KvError::InvalidPlan(
-                "DcBoxIndex::new_gqa requires head_dim == 128 or 256",
+                "DcBoxIndex::new_gqa requires head_dim == 64, 128, or 256",
             ));
         }
         let planes = (0..num_layers * num_kv_heads)

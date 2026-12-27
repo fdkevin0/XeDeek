@@ -526,7 +526,7 @@ impl PackedWaveStaging {
     }
 }
 
-/// Device scratch slices owned by standard callers (`paged_causal`, `mla_moe`, `gpt_oss`).
+/// Device scratch slices owned by standard callers (`paged_causal`, `mla_moe`, `compiled`).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct MoeDeviceScratch {
     pub(crate) d_moe_mid: DevSlice,

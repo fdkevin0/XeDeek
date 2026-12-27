@@ -19,7 +19,7 @@ use super::packs::{
 /// Target buffer layout for [`build_prefill_hot_meta_dev`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum MoeMetaTarget {
-    /// Contiguous flat device buffer (`PrefillMoeMeta` / `InklingPrefillMoeMeta` / `GptOssWsSlices`).
+    /// Contiguous flat device buffer (`PrefillMoeMeta` / `InklingPrefillMoeMeta` / `CompiledWsSlices`).
     Flat {
         base: u64,
         max_groups: usize,

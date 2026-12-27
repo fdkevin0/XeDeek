@@ -17,7 +17,7 @@ use crate::causal_target::{fill_custom_spec, send_stream_event, CausalTarget, Cu
 use crate::causal_target::{SpecDecodeConfig, SpeculativeStats, MAX_VERIFY_M};
 use crate::drafters::dflash2::{loader::DFLASH2_TOPK, DFlash2Runner};
 use crate::lm_head::LM_VERIFY_TOPK;
-use crate::models::gpt_oss::{GptOssLoadOptions, GptOssTarget};
+use crate::models::compiled::{CompiledEngine, CompiledLoadOptions};
 use crate::models::mla_moe::{MlaLoadOptions, MlaMoeTarget};
 use crate::models::nemochonk::{NemoChonkLoadOptions, NemoChonkTarget};
 use crate::models::paged_causal::{PagedCausalOptions, PagedCausalTarget};
@@ -34,8 +34,8 @@ use crate::EngineError;
 
 pub use causal_engine::ManagedCausalEngine;
 
-/// High-level Safe Rust runner for `openai/gpt-oss-20b` (`MXFP4_G32`).
-pub type GptOssRunner = ManagedCausalEngine<GptOssTarget>;
+/// High-level Safe Rust runner for compiled static fused-opcode models (`CompiledEngine`).
+pub type CompiledRunner = ManagedCausalEngine<CompiledEngine>;
 /// High-level Safe Rust runner for Unified MLA Sparse MoE models (`GLM-4.7-Flash`, `DeepSeek-V3`).
 pub type MlaMoeRunner = ManagedCausalEngine<MlaMoeTarget>;
 /// High-level Safe Rust runner for Mistral 5 (`NemoChonk`).
@@ -43,10 +43,14 @@ pub type NemoChonkRunner = ManagedCausalEngine<NemoChonkTarget>;
 /// High-level Safe Rust runner for Tier-1 paged-KV causal models (`Qwen3Dense`, `Qwen38Dense`, `HybridMoe`).
 pub type PagedCausalRunner = ManagedCausalEngine<PagedCausalTarget>;
 
-impl GptOssRunner {
-    /// Loads a `GptOssMoe` HuggingFace Safetensors directory 100% into VRAM.
-    pub fn load(hf_dir: impl AsRef<Path>, opts: &GptOssLoadOptions) -> Result<Self, EngineError> {
-        Ok(Self::new(GptOssTarget::load(hf_dir.as_ref(), opts)?))
+impl CompiledRunner {
+    /// Loads a [`xedeek_core::arch::EngineRoute::Compiled`] checkpoint (Safetensors or GGUF)
+    /// into [`CompiledEngine`], lowering and peephole-fusing its static [`crate::compiled::CompiledProgram`].
+    pub fn load(
+        model_path: impl AsRef<Path>,
+        opts: &CompiledLoadOptions,
+    ) -> Result<Self, EngineError> {
+        Ok(Self::new(CompiledEngine::load(model_path.as_ref(), opts)?))
     }
 }
 

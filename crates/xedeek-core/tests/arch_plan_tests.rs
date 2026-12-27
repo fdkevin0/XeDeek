@@ -254,11 +254,11 @@ fn specialized_routes_and_capabilities_intersect_structural_with_backend() {
     );
     assert_plan_route_and_caps(
         &oss_plan,
-        EngineRoute::GptOssSpecialized,
+        EngineRoute::Compiled,
         s_caps([false, false, true, true, true], DFlash2),
         e_caps(
-            [false, false, false, false, false, true, false],
-            1,
+            [false, false, true, true, true, true, false],
+            8,
             NoDraft,
             256,
         ),
@@ -480,7 +480,7 @@ fn from_config_routes_gptoss_and_eagle3_draft_structurally() {
     let oss_plan = ModelPlan::from_config(&oss_cfg).unwrap();
     assert_eq!(
         EngineRoute::from_plan(&oss_plan),
-        Some(EngineRoute::GptOssSpecialized)
+        Some(EngineRoute::Compiled)
     );
     assert!(!oss_plan.has_recurrent_state());
 

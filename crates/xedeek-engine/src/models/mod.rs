@@ -5,7 +5,7 @@ pub mod cpu_ref;
 #[cfg(test)]
 pub(crate) mod offline_harness;
 
-pub mod gpt_oss;
+pub mod compiled;
 pub mod inkling;
 pub mod mla_moe;
 pub mod nemochonk;
