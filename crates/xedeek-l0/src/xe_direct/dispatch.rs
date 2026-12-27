@@ -550,18 +550,17 @@ pub fn encode_ccs_preamble(
     .emit(out);
 
     StateBaseAddress {
+        // On Gen12.5 (Xe-HP / DG2), `COMPUTE_WALKER.IndirectDataStartAddress` is an offset
+        // from `GeneralStateBaseAddress` (Intel NEO `state_base_address_xehp_and_later.inl`).
         general_state_base_address_modify_enable: true,
         general_state_mocs: DG2_MOCS_WB_FIELD,
+        general_state_base_address: indirect_base_va,
         general_state_buffer_size_modify_enable: true,
         general_state_buffer_size: 0x000f_ffff,
         stateless_data_port_access_mocs: DG2_MOCS_WB_FIELD,
         l1_cache_control: StateBaseAddress::L1CC_WB,
-        surface_state_base_address_modify_enable: true,
         surface_state_mocs: DG2_MOCS_WB_FIELD,
-        dynamic_state_base_address_modify_enable: true,
         dynamic_state_mocs: DG2_MOCS_WB_FIELD,
-        dynamic_state_buffer_size_modify_enable: true,
-        dynamic_state_buffer_size: 0x000f_ffff,
         indirect_object_base_address_modify_enable: true,
         indirect_object_mocs: DG2_MOCS_WB_FIELD,
         indirect_object_base_address: indirect_base_va,
@@ -572,9 +571,7 @@ pub fn encode_ccs_preamble(
         instruction_base_address: instruction_base_va,
         instruction_buffer_size_modify_enable: true,
         instruction_buffer_size: 0x000f_ffff,
-        bindless_surface_state_base_address_modify_enable: true,
         bindless_surface_state_mocs: DG2_MOCS_WB_FIELD,
-        bindless_sampler_state_base_address_modify_enable: true,
         bindless_sampler_state_mocs: DG2_MOCS_WB_FIELD,
         ..Default::default()
     }
@@ -1079,6 +1076,15 @@ kernels:
         // PipeControl(6) + PipelineSelect(1) + StateComputeMode(2) + StateBaseAddress(22)
         // + CfeState(6) + ComputeWalker(39) + PipeControl(6) + MiStoreDataImm(5) + MiBatchBufferEnd(1) = 88 DW.
         assert_eq!(dwords.len(), 88);
+        // Verify Gen12.5 GeneralStateBaseAddress (SBA DW1..DW2) carries indirect_base_va (0x10_0020_0000).
+        let sba_base = 6 + 1 + 2;
+        let gen_state_va =
+            (u64::from(dwords[sba_base + 1]) & !0xFFF) | (u64::from(dwords[sba_base + 2]) << 32);
+        assert_eq!(gen_state_va, 0x10_0020_0000);
+        // Verify InstructionBaseAddress (SBA DW10..DW11) carries instruction_base_va (0x10_0000_0000).
+        let inst_va =
+            (u64::from(dwords[sba_base + 10]) & !0xFFF) | (u64::from(dwords[sba_base + 11]) << 32);
+        assert_eq!(inst_va, 0x10_0000_0000);
         // Verify systolic bit on COMPUTE_WALKER header DW0 (bit 14).
         let walker_dw0 = dwords[6 + 1 + 2 + 22 + 6];
         assert_ne!(walker_dw0 & (1 << 14), 0);
