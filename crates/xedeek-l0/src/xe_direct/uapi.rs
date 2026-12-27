@@ -206,8 +206,12 @@ pub const DG2_PAT_INDEX_WT: u16 = 2;
 pub const DG2_PAT_INDEX_UC: u16 = 3;
 
 // --- DG2 / Alchemist MOCS indices (`drivers/gpu/drm/xe/xe_mocs.c` `dg2_mocs_desc`) ---
+/// DG2 MOCS index 0: Uncached Coherent, Global Observation L3 (`L3_1_UC | L3_LKUP(1)`).
+pub const DG2_MOCS_UC_COH_L3: u32 = 0;
 /// DG2 MOCS index 1: Uncached Coherent, Global Observation Memory (`L3_1_UC | L3_GLBGO(1) | L3_LKUP(1)`).
 pub const DG2_MOCS_UC: u32 = 1;
+/// DG2 MOCS index 2: Uncached Non-Coherent, Global Observation Memory (`L3_1_UC | L3_GLBGO(1)`, pure L3 bypass).
+pub const DG2_MOCS_UC_NON_COH: u32 = 2;
 /// DG2 MOCS index 3: Write-Back L3 Cached (`L3_3_WB | L3_LKUP(1)`).
 pub const DG2_MOCS_WB: u32 = 3;
 

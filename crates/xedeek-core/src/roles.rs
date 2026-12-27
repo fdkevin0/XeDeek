@@ -234,3 +234,79 @@ impl_quant_conversions!(ExpertQuant, "MoE expert", "W3A16G64, W4A16G128, W4A16G3
     Nvfp4G16 => (Nvfp4G16, "nvfp4_g16"),
     Mxfp4G32 => (Mxfp4G32, "mxfp4_g32"),
 });
+
+/// Vendor-agnostic semantic memory access class for GPU buffer allocation and cache residency.
+///
+/// Backends translate each variant into platform-specific page attributes, cache policies,
+/// and virtual-address alignment (such as Intel DG2 `PAT_INDEX`/MOCS and 2 MiB huge pages)
+/// without exposing vendor constants in `xedeek-core`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MemoryClass {
+    /// Large read-mostly weight tensors streamed once per token (eligible for L3 bypass
+    /// and huge-page alignment so cold weights do not evict hot state from on-chip cache).
+    StreamingWeight,
+    /// Persistent hot device state (KV cache, residual stream, recurrent state) kept L3-resident.
+    #[default]
+    L3ResidentState,
+    /// Ephemeral per-step activation scratch reused across adjacent layers in L3.
+    L3ResidentScratch,
+    /// Coherent host-visible system RAM shared between CPU and GPU (rings, fences, staging,
+    /// or zero-copy `USERPTR` buffers).
+    HostShared,
+}
+
+impl MemoryClass {
+    /// Returns `true` when buffers of this class reside in discrete device memory rather than host RAM.
+    #[inline]
+    #[must_use]
+    pub const fn is_device_local(self) -> bool {
+        !matches!(self, Self::HostShared)
+    }
+
+    /// Returns `true` when buffers of this class are expected to stay resident in on-chip GPU L3 cache.
+    #[inline]
+    #[must_use]
+    pub const fn prefers_l3_residency(self) -> bool {
+        matches!(self, Self::L3ResidentState | Self::L3ResidentScratch)
+    }
+
+    /// Short telemetry label for this semantic memory class.
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StreamingWeight => "streaming_weight",
+            Self::L3ResidentState => "l3_resident_state",
+            Self::L3ResidentScratch => "l3_resident_scratch",
+            Self::HostShared => "host_shared",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MemoryClass;
+
+    #[test]
+    fn memory_class_semantics_are_vendor_agnostic_and_consistent() {
+        assert_eq!(MemoryClass::default(), MemoryClass::L3ResidentState);
+        assert!(MemoryClass::StreamingWeight.is_device_local());
+        assert!(!MemoryClass::StreamingWeight.prefers_l3_residency());
+        assert_eq!(MemoryClass::StreamingWeight.label(), "streaming_weight");
+
+        assert!(MemoryClass::L3ResidentState.is_device_local());
+        assert!(MemoryClass::L3ResidentState.prefers_l3_residency());
+        assert_eq!(MemoryClass::L3ResidentState.label(), "l3_resident_state");
+
+        assert!(MemoryClass::L3ResidentScratch.is_device_local());
+        assert!(MemoryClass::L3ResidentScratch.prefers_l3_residency());
+        assert_eq!(
+            MemoryClass::L3ResidentScratch.label(),
+            "l3_resident_scratch"
+        );
+
+        assert!(!MemoryClass::HostShared.is_device_local());
+        assert!(!MemoryClass::HostShared.prefers_l3_residency());
+        assert_eq!(MemoryClass::HostShared.label(), "host_shared");
+    }
+}

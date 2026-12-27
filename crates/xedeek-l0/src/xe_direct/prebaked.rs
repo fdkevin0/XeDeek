@@ -1,0 +1,570 @@
+//! Pre-baked WC-mapped CCS command batches with in-place `u32` patching.
+//!
+//! Eliminates per-step host command encoding by recording an entire layer sequence once
+//! into a CPU-visible WC-mapped VRAM buffer (`XeBuffer::alloc_vram_mappable`), then
+//! patching dynamic scalar fields in-place via direct WC writes (`~0.36 us` for 48 dynamic
+//! decode launches on Arc A770) and submitting a single `DRM_IOCTL_XE_EXEC`.
+//!
+//! Note: GPU-side `MI_COPY_MEM_MEM` multi-step self-drive was evaluated on Arc A770 and
+//! dropped (`560.8 us/step`, `+79 us/step` slower than CPU direct-write WC patching at
+//! `482.0 us/step`).
+
+use crate::error::{L0Error, L0Result};
+
+use super::device::{align_up, XeDevice, DEFAULT_WAIT_TIMEOUT_NS};
+use super::dispatch::{
+    encode_ccs_mode_switch, encode_ccs_preamble, encode_compute_walker_with_sync,
+    encode_fence_and_end, pack_kernel_payload, XeFencePage, XeKernelArg,
+};
+use super::heap::{InstructionHeap, LoadedKernel};
+use super::mem::XeBuffer;
+use super::packets_gen::{ComputeWalker, MiStoreDataImm, PipeControl};
+
+/// 64-byte alignment for IOH payloads and command buffer entry points.
+const BATCH_ALIGN: usize = 64;
+/// Byte offset of `ComputeWalker::body::inline_data[0]` inside an encoded 39-DW `COMPUTE_WALKER`.
+const WALKER_INLINE_DATA_BYTE_OFFSET: usize = 31 * 4;
+
+/// Exact byte offset (within the owning pre-baked BO) and bound GPU VA of a patchable
+/// 4-byte (`u32`/`i32`) scalar inside a recorded kernel's argument payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XePatchSlot {
+    /// Byte offset inside the owning [`XePrebakedBatch`] BO (4-byte aligned).
+    pub byte_offset: usize,
+    /// Bound 48-bit GPU virtual address corresponding to `byte_offset`.
+    pub gpu_va: u64,
+}
+
+/// Relative location of a patchable 4-byte scalar before the final BO GPU VA is assigned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelativePatchField {
+    /// Whether the field lives inside `COMPUTE_WALKER.inline_data` (command stream) vs IOH.
+    pub in_cmd_stream: bool,
+    /// Byte offset from the start of either the IOH region or the command stream region.
+    pub region_byte_offset: usize,
+}
+
+/// Resolve the exact byte offset of a `4`-byte field at `field_offset_in_arg` inside
+/// explicit by-value argument `arg_index` of `kernel` (either inside `ioh_offset` or
+/// inside `walker_cmd_byte_offset + WALKER_INLINE_DATA_BYTE_OFFSET`).
+pub fn locate_byvalue_u32_field(
+    kernel: &LoadedKernel,
+    arg_index: u32,
+    field_offset_in_arg: usize,
+    ioh_offset: usize,
+    walker_cmd_byte_offset: usize,
+) -> L0Result<RelativePatchField> {
+    let field_end = field_offset_in_arg + 4;
+    let slice_meta = kernel
+        .ze_info
+        .explicit_args()
+        .into_iter()
+        .find(|s| {
+            s.arg_index == Some(arg_index)
+                && s.arg_type == "arg_byvalue"
+                && (s.source_offset as usize) <= field_offset_in_arg
+                && ((s.source_offset + s.size) as usize) >= field_end
+        })
+        .ok_or_else(|| {
+            L0Error::InvalidArgument(format!(
+                "kernel `{}` arg {arg_index} has no arg_byvalue slice covering \
+                 bytes {field_offset_in_arg}..{field_end}",
+                kernel.name
+            ))
+        })?;
+    let ct_offset =
+        (slice_meta.offset as usize) + (field_offset_in_arg - (slice_meta.source_offset as usize));
+    let inline_req = kernel.ze_info.execution_env.inline_data_payload_size as usize;
+    let inline_take = inline_req.min(32).min(kernel.cross_thread_size as usize);
+
+    if inline_take > 0 && ct_offset < inline_take {
+        if ct_offset + 4 > inline_take {
+            return Err(L0Error::InvalidArgument(format!(
+                "kernel `{}` arg {arg_index} field at ct_offset {ct_offset} straddles \
+                 inline_data boundary ({inline_take})",
+                kernel.name
+            )));
+        }
+        return Ok(RelativePatchField {
+            in_cmd_stream: true,
+            region_byte_offset: walker_cmd_byte_offset + WALKER_INLINE_DATA_BYTE_OFFSET + ct_offset,
+        });
+    }
+
+    Ok(RelativePatchField {
+        in_cmd_stream: false,
+        region_byte_offset: ioh_offset + (ct_offset - inline_take),
+    })
+}
+
+/// Encode inline GPU zero-fill of `[dst_gpu_va, dst_gpu_va + byte_len)` using QWord
+/// `MI_STORE_DATA_IMM` packets followed by a `PIPE_CONTROL` flush + CS stall.
+pub fn encode_zero_fill_ccs(dst_gpu_va: u64, byte_len: usize, out: &mut Vec<u32>) -> L0Result<()> {
+    if byte_len == 0 || !byte_len.is_multiple_of(8) || !dst_gpu_va.is_multiple_of(8) {
+        return Err(L0Error::InvalidArgument(format!(
+            "encode_zero_fill_ccs requires non-zero 8-byte aligned va=0x{dst_gpu_va:x}, len={byte_len}"
+        )));
+    }
+    let qwords = byte_len / 8;
+    for q in 0..qwords {
+        MiStoreDataImm {
+            dword_length: 3,
+            force_write_completion_check: q + 1 == qwords,
+            store_qword: 1,
+            address: dst_gpu_va + (q as u64) * 8,
+            immediate_data: 0,
+            ..Default::default()
+        }
+        .emit(out);
+    }
+    PipeControl {
+        hdc_pipeline_flush_enable: true,
+        untyped_data_port_cache_flush_enable: true,
+        dc_flush_enable: true,
+        command_streamer_stall_enable: true,
+        ..Default::default()
+    }
+    .emit(out);
+    Ok(())
+}
+
+/// Encode a `PIPE_CONTROL` barrier that stalls the command streamer and invalidates
+/// state/const/texture caches so subsequent `COMPUTE_WALKER`s observe prior BCS writes
+/// without flushing the 16 MiB L3 out to GDDR6.
+pub fn encode_post_patch_barrier(out: &mut Vec<u32>) {
+    PipeControl {
+        command_streamer_stall_enable: true,
+        state_cache_invalidation_enable: true,
+        constant_cache_invalidation_enable: true,
+        texture_cache_invalidation_enable: true,
+        dc_flush_enable: true,
+        ..Default::default()
+    }
+    .emit(out);
+}
+
+/// Encode a single end-of-batch `PIPE_CONTROL` flushing L3/LLC to memory before host readback.
+fn encode_end_of_batch_llc_flush(out: &mut Vec<u32>) {
+    PipeControl {
+        hdc_pipeline_flush_enable: true,
+        untyped_data_port_cache_flush_enable: true,
+        dc_flush_enable: true,
+        pipe_control_flush_enable: true,
+        command_streamer_stall_enable: true,
+        flush_llc: true,
+        ..Default::default()
+    }
+    .emit(out);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordedCcsState {
+    has_dpas: bool,
+    large_grf: bool,
+    disable_eu_fusion: bool,
+}
+
+struct RecordedOp {
+    /// Either a raw pre-encoded DWord sequence or a kernel launch requiring `GeneralStateBaseAddress`.
+    kind: RecordedOpKind,
+}
+
+enum RecordedOpKind {
+    RawDwords(Vec<u32>),
+    Preamble {
+        instruction_base_va: u64,
+        state: RecordedCcsState,
+    },
+    Walker {
+        dwords: Vec<u32>,
+    },
+}
+
+/// Builder recording CCS kernel launches and zero-fills into a single pre-baked WC VRAM BO.
+pub struct XePrebakedBuilder {
+    instruction_base_va: u64,
+    private_scratch_va: u64,
+    ioh_bytes: Vec<u8>,
+    ops: Vec<RecordedOp>,
+    cmd_dwords_len: usize,
+    last_state: Option<RecordedCcsState>,
+    launch_count: usize,
+    mode_switches: (usize, usize, usize),
+}
+
+impl XePrebakedBuilder {
+    /// Start recording a pre-baked CCS batch targeting `heap` and `private_scratch_va`.
+    #[must_use]
+    pub fn new(heap: &InstructionHeap, private_scratch_va: u64) -> Self {
+        Self {
+            instruction_base_va: heap.gpu_va(),
+            private_scratch_va,
+            // Reserve first 64 B so valid `IndirectDataStartAddress` offsets are always non-zero.
+            ioh_bytes: vec![0u8; BATCH_ALIGN],
+            ops: Vec::new(),
+            cmd_dwords_len: 0,
+            last_state: None,
+            launch_count: 0,
+            mode_switches: (0, 0, 0),
+        }
+    }
+
+    /// Record raw pre-encoded hardware command DWords (e.g. VRAM semaphore waits/signals or barriers).
+    pub fn record_raw_dwords(&mut self, dwords: Vec<u32>) {
+        self.cmd_dwords_len += dwords.len();
+        self.ops.push(RecordedOp {
+            kind: RecordedOpKind::RawDwords(dwords),
+        });
+    }
+
+    /// Record an inline GPU zero-fill (`MI_STORE_DATA_IMM` + `PIPE_CONTROL`) at the current position.
+    pub fn record_zero_fill(&mut self, dst_gpu_va: u64, byte_len: usize) -> L0Result<()> {
+        let mut dw = Vec::with_capacity((byte_len / 8) * 5 + 6);
+        encode_zero_fill_ccs(dst_gpu_va, byte_len, &mut dw)?;
+        self.record_raw_dwords(dw);
+        Ok(())
+    }
+
+    /// Record a kernel launch, returning relative patch locations for each requested
+    /// `(arg_index, field_offset_in_arg)` `u32` field.
+    pub fn record_kernel(
+        &mut self,
+        kernel: &LoadedKernel,
+        group_size: [u32; 3],
+        group_count: [u32; 3],
+        args: &[XeKernelArg<'_>],
+        patch_requests: &[(u32, usize)],
+    ) -> L0Result<Vec<RelativePatchField>> {
+        let payload = pack_kernel_payload(
+            kernel,
+            group_size,
+            group_count,
+            args,
+            self.private_scratch_va,
+        )?;
+        let ioh_offset = self.ioh_bytes.len();
+        self.ioh_bytes.extend_from_slice(&payload.ioh_bytes);
+        let aligned_end = align_up(self.ioh_bytes.len() as u64, BATCH_ALIGN as u64)
+            .ok_or_else(|| L0Error::InvalidArgument("prebaked IOH overflow".into()))?
+            as usize;
+        self.ioh_bytes.resize(aligned_end, 0);
+
+        let env = &kernel.ze_info.execution_env;
+        // Once EU fusion is disabled in `CFE_STATE`, keep it latched for the rest of the batch
+        // so we never pay mid-batch `CFE_STATE` front-end drains toggling fusion back on.
+        let disable_eu_fusion = env.require_disable_eufusion
+            || self.last_state.is_some_and(|prev| prev.disable_eu_fusion);
+        let state = RecordedCcsState {
+            has_dpas: env.has_dpas,
+            large_grf: env.grf_count > 128,
+            disable_eu_fusion,
+        };
+        if let Some(prev) = self.last_state {
+            if prev != state {
+                if prev.has_dpas != state.has_dpas {
+                    self.mode_switches.0 += 1;
+                }
+                if prev.large_grf != state.large_grf {
+                    self.mode_switches.1 += 1;
+                }
+                if prev.disable_eu_fusion != state.disable_eu_fusion {
+                    self.mode_switches.2 += 1;
+                }
+                let mut sw = Vec::with_capacity(9);
+                encode_ccs_mode_switch(
+                    Some((prev.has_dpas, prev.large_grf, prev.disable_eu_fusion)),
+                    state.has_dpas,
+                    state.large_grf,
+                    state.disable_eu_fusion,
+                    &mut sw,
+                );
+                if !sw.is_empty() {
+                    self.record_raw_dwords(sw);
+                }
+                self.last_state = Some(state);
+            }
+        } else {
+            // Emit full `STATE_BASE_ADDRESS` preamble ONCE at the first kernel launch.
+            let mut probe = Vec::with_capacity(40);
+            encode_ccs_preamble(
+                self.instruction_base_va,
+                0,
+                state.has_dpas,
+                state.large_grf,
+                state.disable_eu_fusion,
+                &mut probe,
+            );
+            self.cmd_dwords_len += probe.len();
+            self.ops.push(RecordedOp {
+                kind: RecordedOpKind::Preamble {
+                    instruction_base_va: self.instruction_base_va,
+                    state,
+                },
+            });
+            self.last_state = Some(state);
+        }
+
+        let walker_cmd_byte_offset = self.cmd_dwords_len * 4;
+        let mut walker_dw = Vec::with_capacity(ComputeWalker::LENGTH_DWORDS + 6);
+        encode_compute_walker_with_sync(
+            kernel,
+            &payload,
+            ioh_offset as u32,
+            group_size,
+            group_count,
+            false,
+            &mut walker_dw,
+        );
+        self.cmd_dwords_len += walker_dw.len();
+        self.ops.push(RecordedOp {
+            kind: RecordedOpKind::Walker { dwords: walker_dw },
+        });
+        self.launch_count += 1;
+
+        let mut patches = Vec::with_capacity(patch_requests.len());
+        for &(arg_idx, field_off) in patch_requests {
+            patches.push(locate_byvalue_u32_field(
+                kernel,
+                arg_idx,
+                field_off,
+                ioh_offset,
+                walker_cmd_byte_offset,
+            )?);
+        }
+        Ok(patches)
+    }
+
+    /// Number of kernel launches recorded so far.
+    #[must_use]
+    pub const fn launch_count(&self) -> usize {
+        self.launch_count
+    }
+
+    /// Materialize a standalone WC-mapped VRAM pre-baked batch executable via single `DRM_IOCTL_XE_EXEC`.
+    pub fn finish_standalone(
+        self,
+        device: &XeDevice,
+        rel_patches: &[RelativePatchField],
+    ) -> L0Result<(XePrebakedBatch, Vec<XePatchSlot>)> {
+        let fence_page = XeFencePage::new(device)?;
+        let cmd_offset = align_up(self.ioh_bytes.len() as u64, BATCH_ALIGN as u64)
+            .ok_or_else(|| L0Error::InvalidArgument("prebaked cmd offset overflow".into()))?
+            as usize;
+        // Estimate final byte length: IOH + cmd_dwords + end-of-batch LLC flush (6 DW) + fence/end (6 DW).
+        let tail_dwords = 12;
+        let total_bytes = cmd_offset + (self.cmd_dwords_len + tail_dwords) * 4;
+        let mut bo = XeBuffer::alloc_vram_mappable(device, total_bytes)?;
+        let bo_va = bo.gpu_va();
+
+        let mut cmd_dwords = Vec::with_capacity(self.cmd_dwords_len + tail_dwords);
+        for op in self.ops {
+            match op.kind {
+                RecordedOpKind::RawDwords(dw) | RecordedOpKind::Walker { dwords: dw } => {
+                    cmd_dwords.extend_from_slice(&dw);
+                }
+                RecordedOpKind::Preamble {
+                    instruction_base_va,
+                    state,
+                } => {
+                    encode_ccs_preamble(
+                        instruction_base_va,
+                        bo_va,
+                        state.has_dpas,
+                        state.large_grf,
+                        state.disable_eu_fusion,
+                        &mut cmd_dwords,
+                    );
+                }
+            }
+        }
+
+        encode_end_of_batch_llc_flush(&mut cmd_dwords);
+        let sdi_start_dw = cmd_dwords.len();
+        encode_fence_and_end(fence_page.batch_fence_gpu_va(), 0, &mut cmd_dwords);
+        // `MI_STORE_DATA_IMM` immediate_data qword starts at DW 3 of the 5-DW packet.
+        let fence_imm_byte_offset = cmd_offset + (sdi_start_dw + 3) * 4;
+
+        let cmd_bytes: Vec<u8> = cmd_dwords.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bo.write_bytes(0, &self.ioh_bytes)?;
+        bo.write_bytes(cmd_offset, &cmd_bytes)?;
+
+        let slots = rel_patches
+            .iter()
+            .map(|rel| {
+                let byte_offset = if rel.in_cmd_stream {
+                    cmd_offset + rel.region_byte_offset
+                } else {
+                    rel.region_byte_offset
+                };
+                XePatchSlot {
+                    byte_offset,
+                    gpu_va: bo_va + byte_offset as u64,
+                }
+            })
+            .collect();
+
+        Ok((
+            XePrebakedBatch {
+                device: device.clone(),
+                bo,
+                fence_page,
+                cmd_offset,
+                fence_imm_byte_offset,
+                launch_count: self.launch_count,
+                mode_switches: self.mode_switches,
+                timeout_ns: DEFAULT_WAIT_TIMEOUT_NS,
+            },
+            slots,
+        ))
+    }
+}
+
+/// Pre-baked CCS command + IOH buffer resident in CPU-visible WC-mapped VRAM.
+pub struct XePrebakedBatch {
+    device: XeDevice,
+    bo: XeBuffer,
+    fence_page: XeFencePage,
+    cmd_offset: usize,
+    fence_imm_byte_offset: usize,
+    launch_count: usize,
+    mode_switches: (usize, usize, usize),
+    timeout_ns: i64,
+}
+
+impl XePrebakedBatch {
+    /// Bound GPU VA of the command buffer entry point inside this pre-baked BO.
+    #[must_use]
+    pub const fn cmd_gpu_va(&self) -> u64 {
+        self.bo.gpu_va() + self.cmd_offset as u64
+    }
+
+    /// Number of kernel launches baked into this batch.
+    #[must_use]
+    pub const fn launch_count(&self) -> usize {
+        self.launch_count
+    }
+
+    /// Mid-batch CCS mode switch counts `(dpas_switches, large_grf_switches, cfe_switches)`.
+    #[must_use]
+    pub const fn mode_switches(&self) -> (usize, usize, usize) {
+        self.mode_switches
+    }
+
+    /// Patch a 4-byte (`u32`) scalar directly into the WC-mapped VRAM BO in-place.
+    #[inline]
+    pub fn patch_u32(&mut self, slot: XePatchSlot, value: u32) -> L0Result<()> {
+        let ptr = self
+            .bo
+            .cpu_ptr()
+            .ok_or_else(|| L0Error::InvalidArgument("prebaked BO is not CPU-mapped".into()))?;
+        if slot.byte_offset + 4 > self.bo.size() || !slot.byte_offset.is_multiple_of(4) {
+            return Err(L0Error::InvalidArgument(format!(
+                "patch slot offset {} out of bounds for size {}",
+                slot.byte_offset,
+                self.bo.size()
+            )));
+        }
+        // SAFETY: `slot.byte_offset` is verified 4-byte aligned and within `self.bo.size()`;
+        // `&mut self` guarantees exclusive CPU access before submission.
+        unsafe {
+            ptr.add(slot.byte_offset)
+                .cast::<u32>()
+                .write_volatile(value);
+        }
+        Ok(())
+    }
+
+    /// Submit this standalone pre-baked CCS batch asynchronously, returning its fence sequence number.
+    pub fn submit_async(&mut self) -> L0Result<u64> {
+        let seq = self.fence_page.next_seq();
+        self.bo
+            .write_bytes(self.fence_imm_byte_offset, &seq.to_le_bytes())?;
+        let q = self.device.ccs_queue_id();
+        self.fence_page
+            .submit_async(&self.device, q, self.cmd_gpu_va(), seq)?;
+        Ok(seq)
+    }
+
+    /// Block until `seq` returned by [`Self::submit_async`] completes on the CCS queue.
+    pub fn wait(&self, seq: u64) -> L0Result<()> {
+        self.fence_page.wait(
+            &self.device,
+            self.device.ccs_queue_id(),
+            seq,
+            self.timeout_ns,
+        )
+    }
+
+    /// Submit this standalone pre-baked batch via a single `DRM_IOCTL_XE_EXEC` and wait on `WAIT_USER_FENCE`.
+    pub fn exec_and_wait(&mut self) -> L0Result<()> {
+        let seq = self.submit_async()?;
+        self.wait(seq)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack::zebin::{parse_ze_info, ZeKernelInfo};
+
+    fn make_pod_kernel(inline_size: u32) -> LoadedKernel {
+        let yaml = format!(
+            r"---
+version: '1.74'
+kernels:
+  - name: test_pod_patch
+    execution_env:
+      grf_count: 128
+      simd_size: 1
+      inline_data_payload_size: {inline_size}
+    payload_arguments:
+      - arg_type: arg_byvalue
+        offset: 0
+        size: 112
+        arg_index: 0
+        source_offset: 0
+"
+        );
+        let ze_info: ZeKernelInfo = parse_ze_info(&yaml).expect("yaml").kernels.remove(0);
+        let explicit_schemas = ze_info.arg_schemas().expect("schemas");
+        let implicit_args = ze_info.implicit_args().expect("implicit");
+        LoadedKernel {
+            name: ze_info.name.clone(),
+            text_offset: 256,
+            text_size: 512,
+            ze_info,
+            explicit_schemas,
+            implicit_args,
+            cross_thread_size: 128,
+        }
+    }
+
+    #[test]
+    fn locates_byvalue_fields_in_ioh_and_inline_data() {
+        let k_ioh = make_pod_kernel(0);
+        let f = locate_byvalue_u32_field(&k_ioh, 0, 84, 512, 1024).expect("ioh field");
+        assert!(!f.in_cmd_stream);
+        assert_eq!(f.region_byte_offset, 512 + 84);
+
+        let k_inline = make_pod_kernel(32);
+        let f_in = locate_byvalue_u32_field(&k_inline, 0, 12, 512, 1024).expect("inline field");
+        assert!(f_in.in_cmd_stream);
+        assert_eq!(
+            f_in.region_byte_offset,
+            1024 + WALKER_INLINE_DATA_BYTE_OFFSET + 12
+        );
+
+        let f_rem = locate_byvalue_u32_field(&k_inline, 0, 84, 512, 1024).expect("ioh remainder");
+        assert!(!f_rem.in_cmd_stream);
+        assert_eq!(f_rem.region_byte_offset, 512 + (84 - 32));
+    }
+
+    #[test]
+    fn encodes_zero_fill_ccs_dwords_cleanly() {
+        let mut dw = Vec::new();
+        encode_zero_fill_ccs(0x10_0020_0000, 32, &mut dw).expect("zero fill");
+        // 4 QWords * 5 DW (`MI_STORE_DATA_IMM`) + 6 DW (`PIPE_CONTROL`) = 26 DW.
+        assert_eq!(dw.len(), 26);
+        assert!(encode_zero_fill_ccs(0x1004, 32, &mut dw).is_err());
+    }
+}

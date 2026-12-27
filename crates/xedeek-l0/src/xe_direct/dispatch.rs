@@ -39,12 +39,17 @@ const DG2_MAX_HARDWARE_THREADS: u32 = 4096;
 const DG2_GRF_BYTES: usize = 32;
 /// 64-byte command / indirect data alignment required by `COMPUTE_WALKER`.
 const INDIRECT_DATA_ALIGN: usize = 64;
-/// 2D linear copy row width (`4096 B`) for `XY_BLOCK_COPY_BLT` chunking (`<= 16384`).
-const BLT_ROW_WIDTH_BYTES: usize = 4096;
+/// 2D linear copy row width (`4096` pixels × `16 B/pixel` = `64 KiB` rows) for `XY_BPP_128_BIT`.
+const BLT_128B_PIXEL_BYTES: usize = 16;
+const BLT_128B_ROW_PIXELS: usize = 4096;
+const BLT_128B_ROW_BYTES: usize = BLT_128B_ROW_PIXELS * BLT_128B_PIXEL_BYTES;
+/// Fallback 8-bit linear row width (`4096 B`) for unaligned addresses or `< 16 B` tails.
+const BLT_8B_ROW_BYTES: usize = 4096;
 /// Maximum rows per single `XY_BLOCK_COPY_BLT` packet (`14-bit` height field -> `16384`).
 const BLT_MAX_ROWS: usize = 16384;
 
 /// DG2 `MEMORY_OBJECT_CONTROL_STATE` field encoding (`index << 1`, bit 0 = encrypted `0`).
+/// Note: DG2 `XY_BLOCK_COPY_BLT` requires `DG2_MOCS_UC` (`index 1: GO:Memory`) for DMA visibility.
 const DG2_MOCS_UC_FIELD: u32 = DG2_MOCS_UC << 1;
 const DG2_MOCS_WB_FIELD: u32 = DG2_MOCS_WB << 1;
 
@@ -424,6 +429,10 @@ fn append_simd1_packed_local_ids(
 }
 
 /// Encode BCS linear buffer copy packets (`XY_BLOCK_COPY_BLT` chunks + `MI_FLUSH_DW`).
+///
+/// Uses `XY_BPP_128_BIT` (`16 B/pixel`, `64 KiB` linear rows) whenever `src`/`dst` are
+/// 16-byte aligned to saturate DG2 BCS/PCIe bandwidth, falling back to `XY_BPP_8_BIT`
+/// for arbitrary sub-16-byte tails or unaligned offsets.
 pub fn encode_bcs_copy_packets(
     src_gpu_va: u64,
     src_placement: XeBufferPlacement,
@@ -439,40 +448,67 @@ pub fn encode_bcs_copy_packets(
     }
     let src_mem = placement_to_blt_mem(src_placement);
     let dst_mem = placement_to_blt_mem(dst_placement);
+    let aligned_16 = (src_gpu_va | dst_gpu_va).is_multiple_of(BLT_128B_PIXEL_BYTES as u64);
     let mut offset = 0usize;
     let mut remaining = byte_len;
 
     while remaining > 0 {
-        let (width, height) = if remaining >= BLT_ROW_WIDTH_BYTES {
-            let rows = (remaining / BLT_ROW_WIDTH_BYTES).min(BLT_MAX_ROWS);
-            (BLT_ROW_WIDTH_BYTES, rows)
-        } else {
-            (remaining, 1)
-        };
-        let chunk_bytes = width * height;
+        let (color_depth, width_px, height_rows, pitch_bytes, chunk_bytes) =
+            if aligned_16 && remaining >= BLT_128B_ROW_BYTES {
+                let rows = (remaining / BLT_128B_ROW_BYTES).min(BLT_MAX_ROWS);
+                (
+                    XyBlockCopyBlt::XY_BPP_128_BIT,
+                    BLT_128B_ROW_PIXELS,
+                    rows,
+                    BLT_128B_ROW_BYTES,
+                    BLT_128B_ROW_BYTES * rows,
+                )
+            } else if aligned_16 && remaining >= BLT_128B_PIXEL_BYTES {
+                let px = (remaining / BLT_128B_PIXEL_BYTES).min(BLT_128B_ROW_PIXELS);
+                let bytes = px * BLT_128B_PIXEL_BYTES;
+                (XyBlockCopyBlt::XY_BPP_128_BIT, px, 1, bytes, bytes)
+            } else if remaining >= BLT_8B_ROW_BYTES {
+                let rows = (remaining / BLT_8B_ROW_BYTES).min(BLT_MAX_ROWS);
+                (
+                    XyBlockCopyBlt::XY_BPP_8_BIT,
+                    BLT_8B_ROW_BYTES,
+                    rows,
+                    BLT_8B_ROW_BYTES,
+                    BLT_8B_ROW_BYTES * rows,
+                )
+            } else {
+                (
+                    XyBlockCopyBlt::XY_BPP_8_BIT,
+                    remaining,
+                    1,
+                    remaining,
+                    remaining,
+                )
+            };
+
         let blt = XyBlockCopyBlt {
-            color_depth: XyBlockCopyBlt::XY_BPP_8_BIT,
-            destination_pitch: (width as u32) - 1,
+            color_depth,
+            destination_pitch: (pitch_bytes as u32) - 1,
             destination_mocs: DG2_MOCS_UC_FIELD,
             destination_tiling: XyBlockCopyBlt::XY_TILE_LINEAR,
             destination_x1: 0,
             destination_y1: 0,
-            destination_x2: width as i32,
-            destination_y2: height as i32,
+            destination_x2: width_px as i32,
+            destination_y2: height_rows as i32,
             destination_base_address: dst_gpu_va + offset as u64,
             destination_target_memory: dst_mem,
             source_x1: 0,
             source_y1: 0,
-            source_pitch: (width as u32) - 1,
+            source_pitch: (pitch_bytes as u32) - 1,
             source_mocs: DG2_MOCS_UC_FIELD,
             source_tiling: XyBlockCopyBlt::XY_TILE_LINEAR,
             source_base_address: src_gpu_va + offset as u64,
             source_target_memory: src_mem,
-            destination_surface_height: (height as u32) - 1,
-            destination_surface_width: (width as u32) - 1,
+            destination_surface_height: (height_rows as u32) - 1,
+            destination_surface_width: (width_px as u32) - 1,
             destination_surface_type: XyBlockCopyBlt::XY_SURFTYPE_2D,
-            source_surface_height: (height as u32) - 1,
-            source_surface_width: (width as u32) - 1,
+            source_surface_height: (height_rows as u32) - 1,
+            source_surface_width: (width_px as u32) - 1,
             source_surface_type: XyBlockCopyBlt::XY_SURFTYPE_2D,
             ..Default::default()
         };
@@ -588,13 +624,80 @@ pub fn encode_ccs_preamble(
     .emit(out);
 }
 
-/// Encode `COMPUTE_WALKER` + post-dispatch `PIPE_CONTROL` flush for `kernel`.
+/// Encode only the delta CCS mode packets (`PIPELINE_SELECT`, `STATE_COMPUTE_MODE`,
+/// `CFE_STATE`) that changed relative to `prev`, without re-emitting `STATE_BASE_ADDRESS`
+/// or stalling/invalidating instruction/texture caches mid-batch.
+pub fn encode_ccs_mode_switch(
+    prev: Option<(bool, bool, bool)>,
+    has_dpas: bool,
+    large_grf: bool,
+    disable_eu_fusion: bool,
+    out: &mut Vec<u32>,
+) {
+    if prev.is_none_or(|(d, _, _)| d != has_dpas) {
+        PipelineSelect {
+            pipeline_selection: PipelineSelect::PIPELINE_SELECTION_GPGPU,
+            systolic_mode_enable: has_dpas,
+            mask_bits: 0x83,
+            ..Default::default()
+        }
+        .emit(out);
+    }
+    if prev.is_none_or(|(_, g, _)| g != large_grf) {
+        StateComputeMode {
+            force_non_coherent_dg2: StateComputeMode::FORCE_NON_COHERENT_DG2_FORCE_GPU_NON_COHERENT,
+            force_non_coherent_dg2_mask: 0x3,
+            large_grf_mode: large_grf,
+            large_grf_mode_mask: true,
+            ..Default::default()
+        }
+        .emit(out);
+    }
+    if prev.is_none_or(|(_, _, e)| e != disable_eu_fusion) {
+        CfeState {
+            number_of_walkers: 1,
+            fused_eu_dispatch: disable_eu_fusion,
+            over_dispatch_control: CfeState::OVER_DISPATCH_CONTROL_OVER_DISPATCH_NONE,
+            maximum_number_of_threads: DG2_MAX_HARDWARE_THREADS,
+            ..Default::default()
+        }
+        .emit(out);
+    }
+}
+
+/// Encode `COMPUTE_WALKER` + post-dispatch `PIPE_CONTROL` flush for `kernel` (including
+/// LLC flush for standalone single-dispatch submissions).
 pub fn encode_compute_walker(
     kernel: &LoadedKernel,
     payload: &PackedDispatchPayload,
     ioh_offset: u32,
     group_size: [u32; 3],
     group_count: [u32; 3],
+    out: &mut Vec<u32>,
+) {
+    encode_compute_walker_with_sync(
+        kernel,
+        payload,
+        ioh_offset,
+        group_size,
+        group_count,
+        true,
+        out,
+    );
+}
+
+/// Encode `COMPUTE_WALKER` + post-dispatch `PIPE_CONTROL`.
+///
+/// When `flush_llc` is `false` (intra-batch in-order dependencies on the same CCS engine),
+/// flushes only L1/HDC/untyped data port + CS stall so activations stay resident in the
+/// 16 MiB L3 cache instead of flushing L3 to GDDR6 between every launch.
+pub fn encode_compute_walker_with_sync(
+    kernel: &LoadedKernel,
+    payload: &PackedDispatchPayload,
+    ioh_offset: u32,
+    group_size: [u32; 3],
+    group_count: [u32; 3],
+    flush_llc: bool,
     out: &mut Vec<u32>,
 ) {
     let env = &kernel.ze_info.execution_env;
@@ -677,13 +780,105 @@ pub fn encode_compute_walker(
     PipeControl {
         hdc_pipeline_flush_enable: true,
         untyped_data_port_cache_flush_enable: true,
-        dc_flush_enable: true,
-        pipe_control_flush_enable: true,
+        dc_flush_enable: flush_llc,
+        pipe_control_flush_enable: flush_llc,
         command_streamer_stall_enable: true,
-        flush_llc: true,
+        flush_llc,
         ..Default::default()
     }
     .emit(out);
+}
+
+/// Flush CPU write-combining / store buffers so GPU reads observe prior CPU writes.
+#[inline]
+pub(crate) fn cpu_wc_store_fence() {
+    fence(Ordering::Release);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_sfence` is a baseline SSE2 instruction present on all x86_64 CPUs.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+}
+
+/// Coherent `4 KiB` host fence page holding both the GPU in-batch `MI_STORE_DATA_IMM`
+/// timeline qword (offset `0`) and the `xe.ko` `DRM_XE_SYNC_TYPE_USER_FENCE` qword (offset `8`).
+pub(crate) struct XeFencePage {
+    bo: XeBuffer,
+    seq: u64,
+}
+
+impl XeFencePage {
+    /// Allocate and zero-initialize a `4 KiB` coherent host fence page.
+    pub(crate) fn new(device: &XeDevice) -> L0Result<Self> {
+        let mut bo = XeBuffer::alloc_host(device, 4096)?;
+        if let Some(slice) = bo.as_mut_slice() {
+            slice[..64].fill(0);
+        }
+        Ok(Self { bo, seq: 0 })
+    }
+
+    #[inline]
+    pub(crate) fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    #[inline]
+    pub(crate) const fn batch_fence_gpu_va(&self) -> u64 {
+        self.bo.gpu_va() + BATCH_FENCE_OFFSET as u64
+    }
+
+    #[inline]
+    pub(crate) const fn kmd_fence_gpu_va(&self) -> u64 {
+        self.bo.gpu_va() + KMD_FENCE_OFFSET as u64
+    }
+
+    /// Submit `batch_gpu_va` to `queue_id` asynchronously, signaling this page's KMD user fence.
+    pub(crate) fn submit_async(
+        &self,
+        device: &XeDevice,
+        queue_id: u32,
+        batch_gpu_va: u64,
+        seq: u64,
+    ) -> L0Result<()> {
+        cpu_wc_store_fence();
+        let sync = DrmXeSync::signal_user_fence(self.kmd_fence_gpu_va(), seq);
+        device.exec(queue_id, batch_gpu_va, &[sync])
+    }
+
+    /// Block until both `WAIT_USER_FENCE` and the in-batch `MI_STORE_DATA_IMM` reach `seq`.
+    pub(crate) fn wait(
+        &self,
+        device: &XeDevice,
+        queue_id: u32,
+        seq: u64,
+        timeout_ns: i64,
+    ) -> L0Result<()> {
+        let cpu_ptr = self
+            .bo
+            .cpu_ptr()
+            .ok_or_else(|| L0Error::InvalidArgument("fence BO is not CPU-mapped".into()))?;
+        let kmd_fence_cpu = (cpu_ptr as u64) + KMD_FENCE_OFFSET as u64;
+        // SAFETY: `self.bo` is live for the duration of `wait` and `KMD_FENCE_OFFSET` is 8-byte aligned.
+        unsafe {
+            device.wait_user_fence_addr(
+                kmd_fence_cpu,
+                seq,
+                DRM_XE_UFENCE_WAIT_OP_GTE,
+                u64::MAX,
+                timeout_ns,
+                queue_id,
+            )?;
+        }
+        // SAFETY: `cpu_ptr` is 4 KiB-aligned and live; offset 0 holds the 64-bit GPU timeline fence.
+        let gpu_fence = unsafe { &*(cpu_ptr.cast::<AtomicU64>()) }.load(Ordering::Acquire);
+        if gpu_fence < seq {
+            return Err(L0Error::InvalidArgument(format!(
+                "in-batch MI_STORE_DATA_IMM fence mismatch: observed {gpu_fence}, expected >= {seq}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -740,6 +935,11 @@ impl XeDispatcher {
         self.private_bo.gpu_va()
     }
 
+    /// Invalidate cached CCS pipeline preamble state (e.g. after running an external batch on the CCS queue).
+    pub fn invalidate_ccs_state(&mut self) {
+        self.last_ccs_state = None;
+    }
+
     /// Submit a minimal no-op CCS batch (`MI_STORE_DATA_IMM` + `MI_BATCH_BUFFER_END`)
     /// and wait for completion via `DRM_IOCTL_XE_WAIT_USER_FENCE`.
     pub fn submit_noop_ccs(&mut self) -> L0Result<()> {
@@ -748,6 +948,37 @@ impl XeDispatcher {
         self.scratch_dwords.clear();
         encode_fence_and_end(fence_va, seq, &mut self.scratch_dwords);
         self.submit_scratch_and_wait(self.device.ccs_queue_id(), seq)
+    }
+
+    /// Copy `byte_len` bytes between arbitrary bound GPU VAs (e.g. `USERPTR` host memory to VRAM)
+    /// on the hardware Blitter/Copy Engine (`BCS`).
+    pub fn copy_va_bcs(
+        &mut self,
+        src_gpu_va: u64,
+        src_placement: XeBufferPlacement,
+        dst_gpu_va: u64,
+        dst_placement: XeBufferPlacement,
+        byte_len: usize,
+    ) -> L0Result<()> {
+        let bcs_q = self.device.bcs_queue_id();
+        if bcs_q == 0 {
+            return Err(L0Error::InvalidArgument(
+                "device has no BCS copy exec queue".into(),
+            ));
+        }
+        let seq = self.next_seq();
+        let fence_va = self.batch_fence_gpu_va();
+        self.scratch_dwords.clear();
+        encode_bcs_copy_packets(
+            src_gpu_va,
+            src_placement,
+            dst_gpu_va,
+            dst_placement,
+            byte_len,
+            &mut self.scratch_dwords,
+        )?;
+        encode_fence_and_end(fence_va, seq, &mut self.scratch_dwords);
+        self.submit_scratch_and_wait(bcs_q, seq)
     }
 
     /// Copy `byte_len` bytes from `src` to `dst` on the hardware Blitter/Copy Engine (`BCS`)
@@ -765,25 +996,13 @@ impl XeDispatcher {
                 dst.size()
             )));
         }
-        let bcs_q = self.device.bcs_queue_id();
-        if bcs_q == 0 {
-            return Err(L0Error::InvalidArgument(
-                "device has no BCS copy exec queue".into(),
-            ));
-        }
-        let seq = self.next_seq();
-        let fence_va = self.batch_fence_gpu_va();
-        self.scratch_dwords.clear();
-        encode_bcs_copy_packets(
+        self.copy_va_bcs(
             src.gpu_va(),
             src.placement(),
             dst.gpu_va(),
             dst.placement(),
             byte_len,
-            &mut self.scratch_dwords,
-        )?;
-        encode_fence_and_end(fence_va, seq, &mut self.scratch_dwords);
-        self.submit_scratch_and_wait(bcs_q, seq)
+        )
     }
 
     /// Dispatch a compiled kernel from `heap` on the CCS compute queue and wait for completion.
@@ -1091,18 +1310,33 @@ kernels:
         // Verify MI_BATCH_BUFFER_END terminator.
         assert_eq!(dwords[87], MiBatchBufferEnd::default().encode()[0]);
 
-        // Verify BCS copy chunks (4096 * 2 + 128 = 8320 bytes -> 2 XY_BLOCK_COPY_BLT + 1 MI_FLUSH_DW).
+        // Verify BCS 128-bit wide copy + 8-bit tail:
+        // 65536 + 8320 + 1 = 73857 bytes -> 1x 64KiB 128b + 1x 8320B 128b + 1x 1B 8b + 1 MI_FLUSH_DW.
         let mut blt = Vec::new();
         encode_bcs_copy_packets(
             0x10_0000_0000,
             XeBufferPlacement::System,
             0x10_0020_0000,
             XeBufferPlacement::Vram,
-            8320,
+            65536 + 8321,
             &mut blt,
         )
         .expect("blt");
-        assert_eq!(blt.len(), 22 * 2 + 5);
+        assert_eq!(blt.len(), 22 * 3 + 5);
+        // Packet 0 uses XY_BPP_128_BIT (5) at DW0 bits 19..=21 and pitch 65535.
+        assert_eq!((blt[0] >> 19) & 0x7, XyBlockCopyBlt::XY_BPP_128_BIT);
+        assert_eq!(blt[1] & 0x3_FFFF, 65535);
+        // Packet 2 (1-byte tail) uses XY_BPP_8_BIT (0) and pitch 0.
+        assert_eq!((blt[44] >> 19) & 0x7, XyBlockCopyBlt::XY_BPP_8_BIT);
+        assert_eq!(blt[45] & 0x3_FFFF, 0);
+
+        // Verify delta mode switch emits only changed packets (0 DW when unchanged).
+        let mut sw_same = Vec::new();
+        encode_ccs_mode_switch(Some((true, false, true)), true, false, true, &mut sw_same);
+        assert_eq!(sw_same.len(), 0);
+        let mut sw_grf = Vec::new();
+        encode_ccs_mode_switch(Some((true, false, true)), true, true, true, &mut sw_grf);
+        assert_eq!(sw_grf.len(), 2);
     }
 
     #[test]

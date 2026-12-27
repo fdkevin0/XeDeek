@@ -1,19 +1,23 @@
 //! Direct `xe.ko` GPU virtual address allocator, VRAM/Host BO management, and `USERPTR` bindings.
 
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::sync::Arc;
+
+use xedeek_core::MemoryClass;
 
 use crate::error::{L0Error, L0Result};
 
 use super::device::{
-    align_up, XeDevice, XeDeviceInner, DEFAULT_WAIT_TIMEOUT_NS, PAGE_ALIGN_4K, VRAM_ALIGN_2MIB,
-    VRAM_MIN_PAGE_64K,
+    align_up, XeDevice, XeDeviceInner, XePatTable, DEFAULT_WAIT_TIMEOUT_NS, PAGE_ALIGN_4K,
+    VRAM_ALIGN_2MIB, VRAM_MIN_PAGE_64K,
 };
 use super::uapi::{
     ioctl_retry, mmap_bo, munmap_bo, DrmGemClose, DrmXeGemCreate, DrmXeGemMmapOffset,
-    DrmXeVmBindOp, DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_XE_GEM_CREATE, DRM_IOCTL_XE_GEM_MMAP_OFFSET,
-    DRM_XE_GEM_CPU_CACHING_WB, DRM_XE_GEM_CPU_CACHING_WC,
+    DrmXeVmBindOp, DG2_MOCS_UC_NON_COH, DG2_MOCS_WB, DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_XE_GEM_CREATE,
+    DRM_IOCTL_XE_GEM_MMAP_OFFSET, DRM_XE_GEM_CPU_CACHING_WB, DRM_XE_GEM_CPU_CACHING_WC,
     DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM, DRM_XE_VM_BIND_FLAG_READONLY,
 };
 
@@ -26,9 +30,72 @@ pub enum XeBufferPlacement {
     System,
 }
 
-/// Compute aligned VRAM BO size: `>= 2 MiB` requests round to `2 MiB` hugepages;
-/// smaller requests round to `max(min_page_size, 64 KiB)` to stay lean inside the 96 MiB cap.
-pub fn compute_vram_bo_size(requested_bytes: usize, min_page_size: u32) -> L0Result<u64> {
+/// Platform-specific DG2 page attributes, MOCS index, placement, and VA alignment
+/// resolved from a vendor-agnostic [`MemoryClass`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XeMemoryPolicy {
+    /// Backing memory region (`Vram` vs `System`).
+    pub placement: XeBufferPlacement,
+    /// DG2 `DRM_IOCTL_XE_VM_BIND` Page Attribute Table (`pat_index`).
+    pub pat_index: u16,
+    /// DG2 `MEMORY_OBJECT_CONTROL_STATE` table index (`0..=3`, unshifted).
+    pub mocs_index: u32,
+    /// GPU virtual-address alignment in bytes (`2 MiB` for VRAM, `4 KiB` for host).
+    pub va_align: u64,
+    /// Whether large VRAM BOs (`>= 2 MiB`) round up to `2 MiB` huge-page multiples.
+    pub prefer_huge_pages: bool,
+}
+
+impl XeMemoryPolicy {
+    /// Translate a vendor-agnostic [`MemoryClass`] into concrete Intel DG2 (`xe.ko`)
+    /// `PAT_INDEX`, MOCS, placement, and huge-page alignment attributes.
+    ///
+    /// Arc A770 (`0x56a0`) hardware measurements on 49.5 MiB W4A16 weights + 7 MiB hot
+    /// GQA/residual working set show `2 MiB` huge pages alone deliver `+11.9%` (`660.8 → 590.7 us`)
+    /// and adding `PAT=3 (UC)` L3-bypass on `StreamingWeight` delivers an additional `+17.1%`
+    /// (`590.7 → 504.3 us`, `265.1 GB/s`, `1.310x` combined) by protecting hot L3 state.
+    #[must_use]
+    pub const fn for_dg2(class: MemoryClass, pat: XePatTable) -> Self {
+        match class {
+            MemoryClass::StreamingWeight => Self {
+                placement: XeBufferPlacement::Vram,
+                pat_index: pat.uc,
+                mocs_index: DG2_MOCS_UC_NON_COH,
+                va_align: VRAM_ALIGN_2MIB,
+                prefer_huge_pages: true,
+            },
+            MemoryClass::L3ResidentState | MemoryClass::L3ResidentScratch => Self {
+                placement: XeBufferPlacement::Vram,
+                pat_index: pat.wb,
+                mocs_index: DG2_MOCS_WB,
+                va_align: VRAM_ALIGN_2MIB,
+                prefer_huge_pages: true,
+            },
+            MemoryClass::HostShared => Self {
+                placement: XeBufferPlacement::System,
+                pat_index: pat.wb,
+                mocs_index: DG2_MOCS_WB,
+                va_align: PAGE_ALIGN_4K,
+                prefer_huge_pages: false,
+            },
+        }
+    }
+
+    /// Encode `mocs_index` into the shifted hardware packet field (`index << 1`, encrypted=0).
+    #[inline]
+    #[must_use]
+    pub const fn mocs_field(self) -> u32 {
+        self.mocs_index << 1
+    }
+}
+
+/// Compute aligned VRAM BO size: when `prefer_huge_pages` is `true`, `>= 2 MiB` requests
+/// round to `2 MiB` huge pages; otherwise requests round to `max(min_page_size, 64 KiB)`.
+pub fn compute_vram_bo_size_with_huge_pages(
+    requested_bytes: usize,
+    min_page_size: u32,
+    prefer_huge_pages: bool,
+) -> L0Result<u64> {
     if requested_bytes == 0 {
         return Err(L0Error::InvalidArgument(
             "buffer size must be greater than zero".into(),
@@ -41,13 +108,18 @@ pub fn compute_vram_bo_size(requested_bytes: usize, min_page_size: u32) -> L0Res
             "VRAM min_page_size {page_align} is not a power of two"
         )));
     }
-    let target_align = if req >= VRAM_ALIGN_2MIB {
+    let target_align = if prefer_huge_pages && req >= VRAM_ALIGN_2MIB {
         VRAM_ALIGN_2MIB.max(page_align)
     } else {
         page_align
     };
     align_up(req, target_align)
         .ok_or_else(|| L0Error::InvalidArgument("VRAM BO size alignment overflow".into()))
+}
+
+/// Compute aligned VRAM BO size with `2 MiB` huge-page promotion enabled for `>= 2 MiB` requests.
+pub fn compute_vram_bo_size(requested_bytes: usize, min_page_size: u32) -> L0Result<u64> {
+    compute_vram_bo_size_with_huge_pages(requested_bytes, min_page_size, true)
 }
 
 /// Direct `xe.ko` GEM buffer object bound into the device's LR-mode VM.
@@ -58,6 +130,7 @@ pub fn compute_vram_bo_size(requested_bytes: usize, min_page_size: u32) -> L0Res
 pub struct XeBuffer {
     device: Arc<XeDeviceInner>,
     placement: XeBufferPlacement,
+    pat_index: u16,
     handle: u32,
     gpu_va: u64,
     requested_size: usize,
@@ -69,19 +142,53 @@ pub struct XeBuffer {
 unsafe impl Send for XeBuffer {}
 
 impl XeBuffer {
+    /// Allocate a buffer according to its vendor-agnostic semantic [`MemoryClass`].
+    pub fn alloc_classified(
+        device: &XeDevice,
+        requested_bytes: usize,
+        class: MemoryClass,
+    ) -> L0Result<Self> {
+        let policy = XeMemoryPolicy::for_dg2(class, device.info().pat);
+        match policy.placement {
+            XeBufferPlacement::Vram => Self::alloc_vram_with_options(
+                device,
+                requested_bytes,
+                policy.pat_index,
+                policy.va_align,
+                policy.prefer_huge_pages,
+                false,
+            ),
+            XeBufferPlacement::System => Self::alloc_host(device, requested_bytes),
+        }
+    }
+
     /// Allocate a 2 MiB VA-aligned VRAM buffer object bound with DG2 WB PAT index.
     pub fn alloc_vram(device: &XeDevice, requested_bytes: usize) -> L0Result<Self> {
-        Self::alloc_vram_inner(device, requested_bytes, false)
+        let pat_wb = device.info().pat.wb;
+        Self::alloc_vram_with_options(
+            device,
+            requested_bytes,
+            pat_wb,
+            VRAM_ALIGN_2MIB,
+            true,
+            false,
+        )
     }
 
     /// Allocate a 2 MiB VA-aligned CPU-visible VRAM buffer object and `mmap` it WC.
     pub fn alloc_vram_mappable(device: &XeDevice, requested_bytes: usize) -> L0Result<Self> {
-        Self::alloc_vram_inner(device, requested_bytes, true)
+        let pat_wb = device.info().pat.wb;
+        Self::alloc_vram_with_options(device, requested_bytes, pat_wb, VRAM_ALIGN_2MIB, true, true)
     }
 
-    fn alloc_vram_inner(
+    /// Allocate a VRAM buffer object with explicit DG2 `pat_index`, GPU VA alignment,
+    /// `2 MiB` huge-page promotion toggle, and optional CPU-visible WC `mmap`.
+    pub fn alloc_vram_with_options(
         device: &XeDevice,
         requested_bytes: usize,
+        pat_index: u16,
+        va_align: u64,
+        prefer_huge_pages: bool,
         cpu_visible_mmap: bool,
     ) -> L0Result<Self> {
         let inner = device.inner();
@@ -89,7 +196,17 @@ impl XeBuffer {
             .info()
             .vram_region()
             .ok_or_else(|| L0Error::InvalidArgument("device has no VRAM memory region".into()))?;
-        let bo_size = compute_vram_bo_size(requested_bytes, region.min_page_size)?;
+        let bo_size = compute_vram_bo_size_with_huge_pages(
+            requested_bytes,
+            region.min_page_size,
+            prefer_huge_pages,
+        )?;
+        let min_align = u64::from(region.min_page_size).max(VRAM_MIN_PAGE_64K);
+        if !va_align.is_power_of_two() || va_align < min_align {
+            return Err(L0Error::InvalidArgument(format!(
+                "VRAM va_align {va_align} must be a power of two >= {min_align}"
+            )));
+        }
         let placement_mask = 1u32
             .checked_shl(u32::from(region.instance))
             .ok_or_else(|| L0Error::InvalidArgument("VRAM region instance out of range".into()))?;
@@ -98,7 +215,6 @@ impl XeBuffer {
         } else {
             0
         };
-        let pat_index = inner.info().pat.wb;
 
         inner.reserve_vram(bo_size)?;
         let res = create_and_bind_bo(
@@ -109,7 +225,7 @@ impl XeBuffer {
             placement_mask,
             flags,
             DRM_XE_GEM_CPU_CACHING_WC,
-            VRAM_ALIGN_2MIB,
+            va_align,
             pat_index,
             cpu_visible_mmap,
         );
@@ -183,6 +299,12 @@ impl XeBuffer {
     #[must_use]
     pub const fn placement(&self) -> XeBufferPlacement {
         self.placement
+    }
+
+    /// Return the DG2 `PAT_INDEX` used when binding this buffer into the GPU VM.
+    #[must_use]
+    pub const fn pat_index(&self) -> u16 {
+        self.pat_index
     }
 
     /// Return the raw CPU pointer if this buffer is `mmap`'d.
@@ -331,6 +453,7 @@ fn create_and_bind_bo(
     Ok(XeBuffer {
         device,
         placement,
+        pat_index,
         handle,
         gpu_va,
         requested_size,
@@ -362,6 +485,11 @@ fn close_gem_handle(fd: std::os::fd::RawFd, handle: u32) {
 ///
 /// The lifetime `'a` statically guarantees that the host backing slice outlives the GPU
 /// page-table mapping; dropping the handle synchronously unbinds the VA range.
+///
+/// **Persistent-slab invariant**: Arc A770 measurements show per-transfer `VM_BIND` + unbind
+/// costs `~17.55 ms` for 16 MiB (`0.25x` vs 2-copy staging), whereas a pre-bound persistent
+/// `USERPTR` slab achieves `3.48 ms` (`1.26x`–`1.85x` over 2-copy staging, zero host `memcpy`).
+/// Callers must allocate and bind `USERPTR` slabs persistently across transfers.
 pub struct XeUserptrBinding<'a> {
     device: Arc<XeDeviceInner>,
     gpu_va: u64,
@@ -437,6 +565,173 @@ impl Drop for XeUserptrBinding<'_> {
     }
 }
 
+/// 4 KiB-aligned, page-faulted host byte buffer suitable for `O_DIRECT` + `io_uring`
+/// and `DRM_XE_VM_BIND_OP_MAP_USERPTR` zero-copy GPU bindings.
+pub struct PageAlignedBuffer {
+    ptr: NonNull<u8>,
+    layout: Layout,
+}
+
+// SAFETY: `PageAlignedBuffer` exclusively owns its heap allocation.
+unsafe impl Send for PageAlignedBuffer {}
+// SAFETY: Shared references only allow immutable byte reads.
+unsafe impl Sync for PageAlignedBuffer {}
+
+impl PageAlignedBuffer {
+    /// Allocate a zero-filled `4 KiB`-aligned host buffer whose length is a non-zero
+    /// multiple of `4096` bytes.
+    pub fn alloc_zeroed(byte_len: usize) -> L0Result<Self> {
+        let align = PAGE_ALIGN_4K as usize;
+        if byte_len == 0 || !byte_len.is_multiple_of(align) {
+            return Err(L0Error::InvalidArgument(format!(
+                "PageAlignedBuffer length {byte_len} must be a non-zero multiple of {align}"
+            )));
+        }
+        let layout = Layout::from_size_align(byte_len, align)
+            .map_err(|e| L0Error::InvalidArgument(format!("invalid aligned layout: {e}")))?;
+        // SAFETY: `layout` has non-zero size and power-of-two alignment `4096`.
+        let raw = unsafe { alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).ok_or_else(|| {
+            L0Error::InvalidArgument(format!(
+                "failed to allocate {byte_len} B aligned host buffer"
+            ))
+        })?;
+        let mut buf = Self { ptr, layout };
+        // Fault every 4 KiB page explicitly so physical RAM pages are resident before
+        // `DRM_XE_VM_BIND_OP_MAP_USERPTR` or `O_DIRECT` pins them.
+        for page_off in (0..byte_len).step_by(align) {
+            buf.as_mut()[page_off] = 0;
+        }
+        Ok(buf)
+    }
+
+    /// Buffer length in bytes.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.layout.size()
+    }
+
+    /// Always `false` because empty allocations are rejected.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.layout.size() == 0
+    }
+}
+
+impl Deref for PageAlignedBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `self.ptr` points to `self.layout.size()` initialized bytes owned by `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.layout.size()) }
+    }
+}
+
+impl DerefMut for PageAlignedBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `&mut self` grants exclusive mutable access to the owned allocation.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
+    }
+}
+
+impl Drop for PageAlignedBuffer {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated via `alloc_zeroed(self.layout)` and no aliases remain.
+        unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+/// Self-owning `4 KiB`-aligned persistent host slab bound into the GPU VM via
+/// `DRM_XE_VM_BIND_OP_MAP_USERPTR` (`PAT=WB`, 1-way coherent).
+///
+/// Designed as a long-lived pre-bound DMA ring/slab (Arc A770 hardware benchmarks show
+/// one-shot bind+drop costs `~17.55 ms` per 16 MiB transfer vs `3.48 ms` steady-state
+/// when reused across `io_uring O_DIRECT → BCS DMA` transfers).
+///
+/// Enforces strict drop ordering: the GPU VA is synchronously unbound via `VM_BIND(UNMAP)`
+/// *before* the backing [`PageAlignedBuffer`] is deallocated, preventing dangling GPU PTEs.
+pub struct XeUserptrBuffer {
+    device: Arc<XeDeviceInner>,
+    gpu_va: u64,
+    backing: PageAlignedBuffer,
+}
+
+// SAFETY: `XeUserptrBuffer` exclusively owns both the host allocation and its GPU VA mapping.
+unsafe impl Send for XeUserptrBuffer {}
+
+impl XeUserptrBuffer {
+    /// Allocate a `4 KiB`-aligned host buffer and bind it read-only into the GPU VM via `USERPTR`.
+    pub fn alloc_and_bind(device: &XeDevice, byte_len: usize, readonly: bool) -> L0Result<Self> {
+        let backing = PageAlignedBuffer::alloc_zeroed(byte_len)?;
+        let inner = device.inner();
+        let len_u64 = byte_len as u64;
+        let gpu_va = inner.alloc_va(len_u64, PAGE_ALIGN_4K)?;
+        let flags = if readonly {
+            DRM_XE_VM_BIND_FLAG_READONLY
+        } else {
+            0
+        };
+        let op = DrmXeVmBindOp::map_userptr(
+            backing.as_ptr() as u64,
+            gpu_va,
+            len_u64,
+            inner.info().pat.wb,
+            flags,
+        );
+        if let Err(err) = inner.vm_bind_sync(op, DEFAULT_WAIT_TIMEOUT_NS) {
+            inner.free_va(gpu_va, len_u64);
+            return Err(err);
+        }
+        Ok(Self {
+            device: Arc::clone(inner),
+            gpu_va,
+            backing,
+        })
+    }
+
+    /// Bound GPU virtual address mapped to the host buffer.
+    #[must_use]
+    pub const fn gpu_va(&self) -> u64 {
+        self.gpu_va
+    }
+
+    /// Byte length of the mapped host buffer.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.backing.len()
+    }
+
+    /// Always `false` for constructed buffers.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.backing.is_empty()
+    }
+
+    /// Borrow the underlying host byte slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.backing
+    }
+
+    /// Mutably borrow the underlying `4 KiB`-aligned host byte slice (e.g. as an `O_DIRECT`
+    /// + `io_uring` DMA target while no GPU command is concurrently accessing this buffer).
+    #[must_use]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.backing
+    }
+}
+
+impl Drop for XeUserptrBuffer {
+    fn drop(&mut self) {
+        let len_u64 = self.backing.len() as u64;
+        let unmap = DrmXeVmBindOp::unmap(self.gpu_va, len_u64);
+        let _ = self.device.vm_bind_sync(unmap, DEFAULT_WAIT_TIMEOUT_NS);
+        self.device.free_va(self.gpu_va, len_u64);
+        // `self.backing` is dropped *after* this `Drop::drop` body returns, guaranteeing
+        // GPU page-table unbind completes strictly before host deallocation.
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,6 +754,57 @@ mod tests {
             compute_vram_bo_size(VRAM_ALIGN_2MIB as usize + 1, 65536).expect("4m"),
             2 * VRAM_ALIGN_2MIB
         );
+        assert_eq!(
+            compute_vram_bo_size_with_huge_pages(VRAM_ALIGN_2MIB as usize + 1, 65536, false)
+                .expect("64k non-huge"),
+            VRAM_ALIGN_2MIB + VRAM_MIN_PAGE_64K
+        );
         assert!(compute_vram_bo_size(0, 65536).is_err());
+    }
+
+    #[test]
+    fn memory_class_maps_all_four_variants_to_dg2_pat_mocs_and_alignment() {
+        let pat = XePatTable::dg2();
+
+        let weight = XeMemoryPolicy::for_dg2(MemoryClass::StreamingWeight, pat);
+        assert_eq!(weight.placement, XeBufferPlacement::Vram);
+        assert_eq!(weight.pat_index, pat.uc);
+        assert_eq!(weight.mocs_index, DG2_MOCS_UC_NON_COH);
+        assert_eq!(weight.mocs_field(), DG2_MOCS_UC_NON_COH << 1);
+        assert_eq!(weight.va_align, VRAM_ALIGN_2MIB);
+        assert!(weight.prefer_huge_pages);
+
+        let state = XeMemoryPolicy::for_dg2(MemoryClass::L3ResidentState, pat);
+        assert_eq!(state.placement, XeBufferPlacement::Vram);
+        assert_eq!(state.pat_index, pat.wb);
+        assert_eq!(state.mocs_index, DG2_MOCS_WB);
+        assert_eq!(state.mocs_field(), DG2_MOCS_WB << 1);
+        assert_eq!(state.va_align, VRAM_ALIGN_2MIB);
+        assert!(state.prefer_huge_pages);
+
+        let scratch = XeMemoryPolicy::for_dg2(MemoryClass::L3ResidentScratch, pat);
+        assert_eq!(scratch, state);
+
+        let host = XeMemoryPolicy::for_dg2(MemoryClass::HostShared, pat);
+        assert_eq!(host.placement, XeBufferPlacement::System);
+        assert_eq!(host.pat_index, pat.wb);
+        assert_eq!(host.mocs_index, DG2_MOCS_WB);
+        assert_eq!(host.va_align, PAGE_ALIGN_4K);
+        assert!(!host.prefer_huge_pages);
+    }
+
+    #[test]
+    fn page_aligned_buffer_enforces_4k_alignment_and_zero_init() {
+        let mut buf = PageAlignedBuffer::alloc_zeroed(8192).expect("alloc 8k");
+        assert_eq!(buf.len(), 8192);
+        assert!(!buf.is_empty());
+        assert_eq!((buf.as_ptr() as usize) % (PAGE_ALIGN_4K as usize), 0);
+        assert_eq!(buf[0], 0);
+        assert_eq!(buf[8191], 0);
+        buf[4096] = 0xAB;
+        assert_eq!(buf[4096], 0xAB);
+
+        assert!(PageAlignedBuffer::alloc_zeroed(0).is_err());
+        assert!(PageAlignedBuffer::alloc_zeroed(4097).is_err());
     }
 }

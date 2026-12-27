@@ -13,8 +13,10 @@
 //! - [`dispatch`]: Streaming batch buffer ring and synchronous CCS/BCS dispatcher.
 
 pub mod device;
+pub mod direct_io;
 pub mod dispatch;
 pub mod heap;
+pub mod interlock;
 pub mod mem;
 /// `@generated` Gen12.5 (`DG2` / Alchemist) hardware command packet encoders from Mesa `gen125.xml`.
 #[allow(
@@ -22,15 +24,25 @@ pub mod mem;
     reason = "Generated hardware packet definitions from MIT Mesa gen125.xml"
 )]
 pub mod packets_gen;
+pub mod prebaked;
 pub mod uapi;
 
 pub use device::{
     GpuVaAllocator, XeDevice, XeDeviceInfo, XePatTable, DEFAULT_RENDER_NODE, DEFAULT_VA_BASE,
     DEFAULT_VRAM_BUDGET_BYTES, DEFAULT_WAIT_TIMEOUT_NS, PAGE_ALIGN_4K, VRAM_ALIGN_2MIB,
 };
+pub use direct_io::{open_o_direct_read, write_o_direct_file, IoUringDirectReader};
 pub use dispatch::{PackedDispatchPayload, XeDispatcher, XeKernelArg};
 pub use heap::{
     stage_zebin_blobs, InstructionHeap, LoadedKernel, StagedInstructionHeap, INSTRUCTION_ALIGN,
     INSTRUCTION_TAIL_PAD,
 };
-pub use mem::{XeBuffer, XeBufferPlacement, XeUserptrBinding};
+pub use interlock::{
+    encode_vram_semaphore_wait, encode_vram_signal_bcs, encode_vram_signal_ccs, XeAsyncBatch,
+    XeVramTimeline,
+};
+pub use mem::{
+    PageAlignedBuffer, XeBuffer, XeBufferPlacement, XeMemoryPolicy, XeUserptrBinding,
+    XeUserptrBuffer,
+};
+pub use prebaked::{RelativePatchField, XePatchSlot, XePrebakedBatch, XePrebakedBuilder};
