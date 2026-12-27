@@ -17,7 +17,7 @@ use super::packets_gen::{
     MiBatchBufferEnd, MiFlushDw, MiStoreDataImm, PipeControl, PipelineSelect, PostsyncData,
     StateBaseAddress, StateComputeMode, XyBlockCopyBlt,
 };
-use super::uapi::{DrmXeSync, DG2_MOCS_WB, DRM_XE_UFENCE_WAIT_OP_GTE};
+use super::uapi::{DrmXeSync, DG2_MOCS_UC, DG2_MOCS_WB, DRM_XE_UFENCE_WAIT_OP_GTE};
 
 /// Mapped coherent host ring size (`2 MiB`, zero VRAM cost).
 const RING_BO_BYTES: usize = 2 * 1024 * 1024;
@@ -49,6 +49,8 @@ const BLT_8B_ROW_BYTES: usize = 4096;
 const BLT_MAX_ROWS: usize = 16384;
 
 /// DG2 `MEMORY_OBJECT_CONTROL_STATE` field encoding (`index << 1`, bit 0 = encrypted `0`).
+/// Note: DG2 `XY_BLOCK_COPY_BLT` requires `DG2_MOCS_UC` (`index 1: GO:Memory`) for DMA visibility.
+const DG2_MOCS_UC_FIELD: u32 = DG2_MOCS_UC << 1;
 const DG2_MOCS_WB_FIELD: u32 = DG2_MOCS_WB << 1;
 
 /// Explicit user kernel argument supplied to [`XeDispatcher::dispatch_kernel`].
@@ -487,7 +489,7 @@ pub fn encode_bcs_copy_packets(
         let blt = XyBlockCopyBlt {
             color_depth,
             destination_pitch: (pitch_bytes as u32) - 1,
-            destination_mocs: DG2_MOCS_WB_FIELD,
+            destination_mocs: DG2_MOCS_UC_FIELD,
             destination_tiling: XyBlockCopyBlt::XY_TILE_LINEAR,
             destination_x1: 0,
             destination_y1: 0,
@@ -498,7 +500,7 @@ pub fn encode_bcs_copy_packets(
             source_x1: 0,
             source_y1: 0,
             source_pitch: (pitch_bytes as u32) - 1,
-            source_mocs: DG2_MOCS_WB_FIELD,
+            source_mocs: DG2_MOCS_UC_FIELD,
             source_tiling: XyBlockCopyBlt::XY_TILE_LINEAR,
             source_base_address: src_gpu_va + offset as u64,
             source_target_memory: src_mem,
