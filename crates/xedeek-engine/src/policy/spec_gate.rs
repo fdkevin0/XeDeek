@@ -234,7 +234,7 @@ impl SpecRuntimeGate {
             .fold((0.0f64, 0usize), |(m, t), s| {
                 (m + s.round_ms, t + s.emitted)
             });
-        (tok > 0 && ms.is_finite() && ms > 0.0).then(|| ms / (tok as f64))
+        (tok > 0 && ms.is_finite() && ms > 0.0).then_some(ms / (tok as f64))
     }
 
     /// Rolling net decode speedup `baseline_itl_ms / rolling_spec_itl_ms` (`None` until observed).
