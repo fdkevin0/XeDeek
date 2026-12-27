@@ -66,6 +66,7 @@ mod pack;
 pub mod w4a16_g32_asym_ops;
 #[path = "ops/quant/w4a16.rs"]
 pub mod w4a16_ops;
+pub mod xe_direct;
 
 pub(crate) use module::launch_args;
 pub(crate) use ops_common::dispatch_kernel;
