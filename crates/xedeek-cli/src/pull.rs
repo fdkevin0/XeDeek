@@ -340,7 +340,7 @@ pub(crate) fn run_pull_with_progress(
     let dest_dir = models_dir.join(&model_name);
 
     let client = HfClient::new(
-        format!("xedeek/{}", xedeek_core::XEDEEK_VERSION),
+        format!("xedeek/{}", crate::XEDEEK_VERSION),
         Duration::from_secs(args.timeout.max(1)),
     );
     let repo_files = client

@@ -65,7 +65,7 @@ impl BenchConfig {
             profile_ops: args.profile_ops,
             d2d_bandwidth: None,
             provenance: BenchProvenance {
-                xedeek_version: xedeek_core::XEDEEK_VERSION.to_owned(),
+                xedeek_version: crate::XEDEEK_VERSION.to_owned(),
                 model_id: model_name.clone(),
                 max_ctx: effective_ctx,
                 cache_mode: args.cache_mode,
@@ -746,7 +746,7 @@ mod tests {
             eos_id: -1,
             model_name: "recording-mock".into(),
             provenance: BenchProvenance {
-                xedeek_version: xedeek_core::XEDEEK_VERSION.to_owned(),
+                xedeek_version: crate::XEDEEK_VERSION.to_owned(),
                 model_id: "recording-mock".into(),
                 max_ctx: 8192,
                 cache_mode: CacheMode::Cold,

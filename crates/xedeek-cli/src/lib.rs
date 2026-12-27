@@ -56,6 +56,15 @@ pub use systemd::{
     SystemCommandRunner,
 };
 
+/// Compile-time XeDeek version (`XEDEEK_VERSION` override, falling back to `CARGO_PKG_VERSION`).
+///
+/// Defined in the leaf `xedeek-cli` crate so CalVer builds only recompile the CLI rather than
+/// invalidating the entire Cargo workspace cache.
+pub const XEDEEK_VERSION: &str = match option_env!("XEDEEK_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 /// Serializes `value` as pretty-printed JSON with a trailing newline and writes it atomically.
 pub(crate) fn write_pretty_json<T: serde::Serialize>(
     value: &T,
@@ -67,4 +76,20 @@ pub(crate) fn write_pretty_json<T: serde::Serialize>(
         .with_context(|| format!("failed to serialize {label}"))?;
     xedeek_core::write_atomic(path, format!("{rendered}\n").as_bytes())
         .with_context(|| format!("failed to write {label} to {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::XEDEEK_VERSION;
+
+    #[test]
+    fn xedeek_version_matches_compile_time_env_or_pkg_version() {
+        assert_ne!(XEDEEK_VERSION, "");
+        assert_eq!(
+            XEDEEK_VERSION,
+            option_env!("XEDEEK_VERSION")
+                .filter(|v| !v.is_empty())
+                .unwrap_or(env!("CARGO_PKG_VERSION"))
+        );
+    }
 }

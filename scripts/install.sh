@@ -22,7 +22,7 @@ EOF
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --tag)
-      [ "$#" -ge 2 ] || { printf 'error: --tag requires a value\n' >&2; exit 2; }
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { printf 'error: --tag requires a non-empty value\n' >&2; exit 2; }
       TAG="$2"
       shift 2
       ;;
@@ -54,7 +54,7 @@ if [ "$OS" != "Linux" ] || [ "$ARCH" != "x86_64" ]; then
   exit 1
 fi
 
-for cmd in curl tar sha256sum mktemp; do
+for cmd in awk curl tar sha256sum mktemp; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     printf 'error: required tool not found in PATH: %s\n' "$cmd" >&2
     exit 1
@@ -67,6 +67,10 @@ if [ -z "$TAG" ]; then
 fi
 
 case "$TAG" in
+  ""|*..*|*[!0-9A-Za-z._-]*)
+    printf 'error: invalid release tag "%s"\n' "$TAG" >&2
+    exit 1
+    ;;
   v[0-9]*) ;;
   *)
     printf 'error: could not resolve a valid release tag (got "%s")\n' "$TAG" >&2
@@ -101,14 +105,11 @@ printf 'Downloading %s (%s)...\n' "$ASSET" "$TAG"
 curl -fsSL "${BASE_URL}/${ASSET}" -o "${WORK_DIR}/${ASSET}"
 curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${WORK_DIR}/SHA256SUMS.txt"
 
-(
-  cd "$WORK_DIR"
-  if ! grep -q "  ${ASSET}\$" SHA256SUMS.txt; then
-    printf 'error: %s missing from SHA256SUMS.txt\n' "$ASSET" >&2
-    exit 1
-  fi
-  grep "  ${ASSET}\$" SHA256SUMS.txt | sha256sum -c -
-)
+if ! awk -v a="$ASSET" '$2 == a { print; found=1 } END { exit !found }' "${WORK_DIR}/SHA256SUMS.txt" \
+  | (cd "$WORK_DIR" && sha256sum -c -); then
+  printf 'error: checksum verification failed for %s\n' "$ASSET" >&2
+  exit 1
+fi
 
 tar -xzf "${WORK_DIR}/${ASSET}" -C "$WORK_DIR"
 

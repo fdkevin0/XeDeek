@@ -697,6 +697,6 @@ async fn cli_version_flag_prints_compile_time_xedeek_version() {
     let stdout = run_cli_ok(tmp.path(), "--version", None).await;
     assert_eq!(
         stdout.trim(),
-        format!("xedeek {}", xedeek_core::XEDEEK_VERSION)
+        format!("xedeek {}", xedeek_cli::XEDEEK_VERSION)
     );
 }

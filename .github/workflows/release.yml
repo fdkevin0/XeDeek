@@ -58,15 +58,31 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          RELEASE_COMMIT_RE='^(feat|fix|perf)(\([^)]+\))?!?:'
+          RELEASE_COMMIT_RE='^(feat|fix|perf|security|revert)(\([^)]+\))?!?:'
           CALVER_TAG_RE='^v0\.[0-9]{8}\.[0-9]+$'
           if [ "$EVENT_NAME" = "push" ]; then
-            SUBJECT="${HEAD_COMMIT_MESSAGE%%$'\n'*}"
-            if [[ "$SUBJECT" =~ $RELEASE_COMMIT_RE ]]; then
+            COMMIT_SUBJECTS=""
+            if [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
+              COMMIT_SUBJECTS="$(jq -r '.commits[]?.message // empty | split("\n")[0] | sub("\r$"; "")' "$GITHUB_EVENT_PATH")"
+            fi
+            if [ -z "$COMMIT_SUBJECTS" ]; then
+              COMMIT_SUBJECTS="${HEAD_COMMIT_MESSAGE%%$'\n'*}"
+              COMMIT_SUBJECTS="${COMMIT_SUBJECTS%$'\r'}"
+            fi
+            MATCHED_SUBJECT=""
+            while IFS= read -r subject; do
+              [ -n "$subject" ] || continue
+              if [[ "$subject" =~ $RELEASE_COMMIT_RE ]]; then
+                MATCHED_SUBJECT="$subject"
+                break
+              fi
+            done <<< "$COMMIT_SUBJECTS"
+            if [ -n "$MATCHED_SUBJECT" ]; then
+              echo "Triggering release: matched commit subject '$MATCHED_SUBJECT'."
               SHOULD_RUN="true"
               SHOULD_PUBLISH="true"
             else
-              echo "Skipping release: commit subject '$SUBJECT' does not match feat/fix/perf."
+              echo "Skipping release: no pushed commit subject matches feat/fix/perf/security/revert."
               {
                 echo "should_run=false"
                 echo "should_publish=false"
@@ -124,7 +140,7 @@ jobs:
         id: kernel-key
         if: steps.meta.outputs.should_run == 'true'
         env:
-          KEY: xedeek-kernel-slices-v1-${{ hashFiles('src/kernels/pod_abi.toml', 'src/kernels/*.cpp', 'src/kernels/*.hpp', 'crates/xedeek-l0/src/pack/unit.rs', 'scripts/build_zebin_pack.sh') }}
+          KEY: xedeek-kernel-slices-v1-${{ hashFiles('src/kernels/pod_abi.toml', 'src/kernels/*.cpp', 'src/kernels/*.hpp', 'crates/xedeek-l0/build.rs', 'crates/xedeek-l0/src/pack/unit.rs', 'crates/xedeek-l0/src/pack/zebin.rs', 'crates/xedeek-l0/src/pack/zebin_pack.rs', 'crates/xedeek-l0/src/bin/xedeek-pack-zebin.rs', 'scripts/build_zebin_pack.sh') }}
         run: |
           set -euo pipefail
           echo "Kernel cache key: $KEY"

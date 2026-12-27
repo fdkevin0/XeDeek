@@ -66,25 +66,3 @@ pub use util::{
     fnv1a_32, fnv1a_64, fnv1a_64_update, hex_decode, hex_decode_to_slice, hex_encode,
     hex_encode_to_slice, lexically_normalize, write_atomic, AtomicTempFile,
 };
-
-/// Compile-time XeDeek version (`XEDEEK_VERSION` override, falling back to `CARGO_PKG_VERSION`).
-pub const XEDEEK_VERSION: &str = match option_env!("XEDEEK_VERSION") {
-    Some(v) if !v.is_empty() => v,
-    _ => env!("CARGO_PKG_VERSION"),
-};
-
-#[cfg(test)]
-mod tests {
-    use super::XEDEEK_VERSION;
-
-    #[test]
-    fn xedeek_version_matches_compile_time_env_or_pkg_version() {
-        assert_ne!(XEDEEK_VERSION, "");
-        assert_eq!(
-            XEDEEK_VERSION,
-            option_env!("XEDEEK_VERSION")
-                .filter(|v| !v.is_empty())
-                .unwrap_or(env!("CARGO_PKG_VERSION"))
-        );
-    }
-}
