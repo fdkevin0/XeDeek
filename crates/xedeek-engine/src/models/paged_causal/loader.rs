@@ -526,6 +526,24 @@ fn moe_quant_from_plan(plan: &ModelPlan) -> MoeQuantMode {
     MoeQuantMode::W4a16G128
 }
 
+fn probe_gdn_w4_g32(
+    source: &CheckpointSource,
+    lp: &str,
+    proj_fb: TensorDType,
+) -> Result<bool, EngineError> {
+    let qkv_dt = source.probe_linear_dtype(&format!("{lp}.linear_attn.in_proj_qkv"), proj_fb)?;
+    let out_dt = source.probe_linear_dtype(&format!("{lp}.linear_attn.out_proj"), proj_fb)?;
+    let mut need = qkv_dt == TensorDType::W4A16G32Asym || out_dt == TensorDType::W4A16G32Asym;
+    let z_p = format!("{lp}.linear_attn.in_proj_z");
+    if source.has(&format!("{z_p}.weight"))
+        || source.has(&format!("{z_p}.qweight"))
+        || source.has(&format!("{z_p}.weight_packed"))
+    {
+        need |= source.probe_linear_dtype(&z_p, proj_fb)? == TensorDType::W4A16G32Asym;
+    }
+    Ok(need)
+}
+
 fn probe_layout(
     source: &CheckpointSource,
     plan: &ModelPlan,
@@ -569,23 +587,36 @@ fn probe_layout(
 
     for layer in &plan.layers {
         let lp = format!("{}{}", plan.tensor_map.layer_prefix, layer.layer_idx);
-        if matches!(layer.token_mixer, TokenMixerSpec::Gqa { .. }) {
-            let (qp, kp, vp) = (
-                format!("{lp}.self_attn.q_proj"),
-                format!("{lp}.self_attn.k_proj"),
-                format!("{lp}.self_attn.v_proj"),
-            );
-            let qkv_dt = source.probe_qkv_dtype(&qp, &kp, &vp, proj_fb)?;
-            let o_dt = source.probe_linear_dtype(&format!("{lp}.self_attn.o_proj"), proj_fb)?;
-            need_w4_g32 |= qkv_dt == TensorDType::W4A16G32Asym || o_dt == TensorDType::W4A16G32Asym;
-            if meta.num_moe_layers > 0 {
-                let has_qkv_b = source.has(&format!("{qp}.bias"))
-                    || source.has(&format!("{kp}.bias"))
-                    || source.has(&format!("{vp}.bias"));
-                extra_bias_bytes += usize::from(has_qkv_b) * qkv_dim * 2
-                    + usize::from(source.has(&format!("{lp}.mlp.gate.bias"))) * num_experts * 4;
-                layer_attn_dtypes.push((qkv_dt, o_dt));
+        match layer.token_mixer {
+            TokenMixerSpec::Gqa {
+                interleaved_q_gate, ..
+            } => {
+                let (qp, kp, vp) = (
+                    format!("{lp}.self_attn.q_proj"),
+                    format!("{lp}.self_attn.k_proj"),
+                    format!("{lp}.self_attn.v_proj"),
+                );
+                let qkv_dt = source.probe_qkv_dtype(&qp, &kp, &vp, proj_fb)?;
+                let o_dt = source.probe_linear_dtype(&format!("{lp}.self_attn.o_proj"), proj_fb)?;
+                need_w4_g32 |=
+                    qkv_dt == TensorDType::W4A16G32Asym || o_dt == TensorDType::W4A16G32Asym;
+                if interleaved_q_gate {
+                    let gate_dt = source.probe_linear_dtype(&qp, proj_fb)?;
+                    need_w4_g32 |= gate_dt == TensorDType::W4A16G32Asym;
+                }
+                if meta.num_moe_layers > 0 {
+                    let has_qkv_b = source.has(&format!("{qp}.bias"))
+                        || source.has(&format!("{kp}.bias"))
+                        || source.has(&format!("{vp}.bias"));
+                    extra_bias_bytes += usize::from(has_qkv_b) * qkv_dim * 2
+                        + usize::from(source.has(&format!("{lp}.mlp.gate.bias"))) * num_experts * 4;
+                    layer_attn_dtypes.push((qkv_dt, o_dt));
+                }
             }
+            TokenMixerSpec::Gdn { .. } => {
+                need_w4_g32 |= probe_gdn_w4_g32(source, &lp, proj_fb)?;
+            }
+            _ => {}
         }
         if matches!(layer.channel_mixer, ChannelMixerSpec::DenseMlp { .. }) {
             let gu_dt = source.probe_gate_up_dtype(
@@ -844,7 +875,7 @@ fn load_token_mixer_pass(
             *kv_seq += 1;
             load_gqa256_mixer_pass(
                 p,
-                uc.source.as_safetensors(),
+                uc.source,
                 uc.cfg,
                 uc.proj_fb,
                 lp,

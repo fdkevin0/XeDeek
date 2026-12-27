@@ -562,6 +562,19 @@ impl EngineBuildContext<'_> {
     }
 }
 
+fn effective_weight_precision(
+    spec: &ModelSpec,
+    route: EngineRoute,
+    is_gguf: bool,
+) -> WeightPrecision {
+    spec.weight_precision.unwrap_or(match route {
+        EngineRoute::MlaSpecialized | EngineRoute::GptOssSpecialized if is_gguf => {
+            WeightPrecision::Q8
+        }
+        _ => WeightPrecision::Native,
+    })
+}
+
 /// Default production/mock engine builder for `xedeek-cli`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultEngineBuilder;
@@ -692,6 +705,7 @@ impl DefaultEngineBuilder {
         if model_path.as_os_str().is_empty() {
             bail!("model '{model_id}' has an empty `model` path in models.json");
         }
+        let is_gguf = is_gguf_model_path(model_path);
         let mut ctx = EngineBuildContext {
             model_path,
             spec,
@@ -714,7 +728,7 @@ impl DefaultEngineBuilder {
 
         let manifest = match inspect_model_path(model_path) {
             Ok(m) => m,
-            Err(inspect_err) if is_gguf_model_path(model_path) => {
+            Err(inspect_err) if is_gguf => {
                 return Err(anyhow::Error::new(inspect_err).context(format!(
                     "failed to inspect GGUF checkpoint at {}",
                     model_path.display()
@@ -757,6 +771,7 @@ impl DefaultEngineBuilder {
             .clamp(1, caps.max_batch_size);
 
         warn_ignored_spec_options(model_id, family, spec);
+        ctx.weight_precision = effective_weight_precision(spec, route, is_gguf);
         xedeek_hf::precision::validate_precision(family, ctx.weight_precision)?;
 
         let engine = ctx.load_route(route, family.as_str(), caps)?;
@@ -1346,5 +1361,37 @@ mod tests {
             Some(draft),
         )
         .is_ok());
+    }
+
+    #[test]
+    fn effective_weight_precision_defaults_gguf_mla_and_gpt_oss_to_q8() {
+        let unset = ModelSpec::new("/models/m.gguf");
+        assert_eq!(
+            effective_weight_precision(&unset, EngineRoute::MlaSpecialized, true),
+            WeightPrecision::Q8
+        );
+        assert_eq!(
+            effective_weight_precision(&unset, EngineRoute::GptOssSpecialized, true),
+            WeightPrecision::Q8
+        );
+        assert_eq!(
+            effective_weight_precision(&unset, EngineRoute::MlaSpecialized, false),
+            WeightPrecision::Native
+        );
+        assert_eq!(
+            effective_weight_precision(&unset, EngineRoute::GptOssSpecialized, false),
+            WeightPrecision::Native
+        );
+        assert_eq!(
+            effective_weight_precision(&unset, EngineRoute::ComposableTier1, true),
+            WeightPrecision::Native
+        );
+
+        let mut explicit_w4 = unset;
+        explicit_w4.weight_precision = Some(WeightPrecision::W4);
+        assert_eq!(
+            effective_weight_precision(&explicit_w4, EngineRoute::MlaSpecialized, true),
+            WeightPrecision::W4
+        );
     }
 }

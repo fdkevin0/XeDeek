@@ -1,18 +1,15 @@
-//! 2-pass [`ModelPlan`]-driven HuggingFace Safetensors loader for [`MlaMoeTarget`]
-//! (`GLM-4.7-Flash`, `DeepSeek-V3`).
+//! 2-pass [`ModelPlan`]-driven [`CheckpointSource`] (HuggingFace Safetensors & GGUF) loader
+//! for [`MlaMoeTarget`] (`GLM-4.7-Flash`, `DeepSeek-V3`).
 
 use std::path::Path;
 use std::time::Instant;
 
 use bytemuck::cast_slice;
 use xedeek_core::arch::{ChannelMixerSpec, EngineRoute, LayerPlan, ModelPlan};
-use xedeek_core::{build_rope_cos_sin_f16, ModelConfig, TensorDType};
-use xedeek_hf::{
-    f32_slice_to_f16_bits, load_mla_kv_b_proj, load_moe_experts_layer, load_norm_f32,
-    probe_linear_dtype, HfDirManifest, SafetensorsLoader,
-};
+use xedeek_core::{build_rope_cos_sin_f16_with_freqs, ModelConfig, TensorDType};
+use xedeek_hf::{f32_slice_to_f16_bits, CheckpointSource, HfDirManifest};
 use xedeek_l0::{
-    DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer,
+    DeviceArena, HotKernel, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer,
     DEFAULT_ARENA_ALIGNMENT,
 };
 
@@ -42,12 +39,12 @@ fn linear_sizes(dt: TensorDType, rows: usize, cols: usize) -> (usize, usize) {
     (q.qweight_bytes(rows, cols), q.scale_bytes(rows, cols))
 }
 
-fn has_shared_experts(loader: &SafetensorsLoader, lp: &str, cfg: &ModelConfig) -> bool {
+fn has_shared_experts(source: &CheckpointSource, lp: &str, cfg: &ModelConfig) -> bool {
     cfg.moe.num_shared_experts > 0
         && cfg.moe.shared_inter > 0
         && ["weight", "qweight", "weight_packed"]
             .iter()
-            .any(|s| loader.has(&format!("{lp}.mlp.shared_experts.gate_proj.{s}")))
+            .any(|s| source.has(&format!("{lp}.mlp.shared_experts.gate_proj.{s}")))
 }
 
 fn load_mlp(
@@ -66,12 +63,12 @@ fn load_mlp(
 }
 
 fn probe_mla_backbone_bytes(
-    loader: &SafetensorsLoader,
+    source: &CheckpointSource,
     plan: &ModelPlan,
     cfg: &ModelConfig,
     lp_base: &str,
     lm_head_dtype: TensorDType,
-) -> usize {
+) -> Result<(usize, bool), EngineError> {
     let (h, q_l, kv_l, nh, dn, dv) = (
         cfg.hidden_size as usize,
         cfg.mixer.q_lora_rank as usize,
@@ -81,32 +78,45 @@ fn probe_mla_backbone_bytes(
         cfg.mixer.v_head_dim as usize,
     );
     let (sh_i, ne) = (cfg.moe.shared_inter as usize, cfg.moe.num_experts as usize);
-    let (lm_w, lm_s) = linear_sizes(lm_head_dtype, cfg.vocab_size as usize, h);
+    let lm_rows = if source.is_gguf() {
+        (cfg.vocab_size as usize).next_multiple_of(64)
+    } else {
+        cfg.vocab_size as usize
+    };
+    let (lm_w, lm_s) = linear_sizes(lm_head_dtype, lm_rows, h);
     let mut b = align_up(h * 4) + align_up(lm_w) + align_up(lm_s);
-    let add_lin = |key: &str, r: usize, c: usize, acc: &mut usize| {
-        let (w, s) = linear_sizes(probe_linear_dtype(loader, key, TensorDType::Q8_0), r, c);
+    let mut need_w4_g32 = lm_head_dtype == TensorDType::W4A16G32Asym;
+    let add_lin = |dt: TensorDType, r: usize, c: usize, acc: &mut usize, w4: &mut bool| {
+        *w4 |= dt == TensorDType::W4A16G32Asym;
+        let (w, s) = linear_sizes(dt, r, c);
         *acc += align_up(w) + align_up(s);
     };
-    let add_mlp = |pfx: &str, inter: usize, acc: &mut usize| {
-        for (rel, r, c) in [
-            ("gate_proj", inter, h),
-            ("up_proj", inter, h),
-            ("down_proj", h, inter),
-        ] {
-            add_lin(&format!("{pfx}.{rel}"), r, c, acc);
-        }
-    };
+    let add_mlp =
+        |pfx: &str, inter: usize, acc: &mut usize, w4: &mut bool| -> Result<(), EngineError> {
+            for (rel, r, c) in [
+                ("gate_proj", inter, h),
+                ("up_proj", inter, h),
+                ("down_proj", h, inter),
+            ] {
+                let dt = source.probe_linear_dtype(&format!("{pfx}.{rel}"), TensorDType::Q8_0)?;
+                add_lin(dt, r, c, acc, w4);
+            }
+            Ok(())
+        };
     for layer in &plan.layers {
         let lp = format!("{lp_base}{}", layer.layer_idx);
         for (rel, r, c) in [
             ("self_attn.q_a_proj", q_l, h),
             ("self_attn.q_b_proj", nh * (dn + MLA_ROPE_DIM), q_l),
             ("self_attn.kv_a_proj_with_mqa", kv_l + MLA_ROPE_DIM, h),
-            ("self_attn.kv_b_proj", nh * (dn + dv), kv_l),
             ("self_attn.o_proj", h, nh * dv),
         ] {
-            add_lin(&format!("{lp}.{rel}"), r, c, &mut b);
+            let dt = source.probe_linear_dtype(&format!("{lp}.{rel}"), TensorDType::Q8_0)?;
+            add_lin(dt, r, c, &mut b, &mut need_w4_g32);
         }
+        let kvb_dt =
+            source.probe_mla_kv_b_dtype(&format!("{lp}.self_attn.kv_b_proj"), TensorDType::Q8_0)?;
+        add_lin(kvb_dt, nh * (dn + dv), kv_l, &mut b, &mut need_w4_g32);
         b += align_up(nh * kv_l * dn)
             + align_up(nh * kv_l * (dn / 64) * 2)
             + align_up(h * 4) * 2
@@ -117,23 +127,33 @@ fn probe_mla_backbone_bytes(
             ChannelMixerSpec::DenseMlp {
                 intermediate_size, ..
             } => {
-                add_mlp(&format!("{lp}.mlp"), intermediate_size as usize, &mut b);
+                add_mlp(
+                    &format!("{lp}.mlp"),
+                    intermediate_size as usize,
+                    &mut b,
+                    &mut need_w4_g32,
+                )?;
             }
             ChannelMixerSpec::SparseMoe { .. } => {
-                if has_shared_experts(loader, &lp, cfg) {
-                    add_mlp(&format!("{lp}.mlp.shared_experts"), sh_i, &mut b);
+                if has_shared_experts(source, &lp, cfg) {
+                    add_mlp(
+                        &format!("{lp}.mlp.shared_experts"),
+                        sh_i,
+                        &mut b,
+                        &mut need_w4_g32,
+                    )?;
                 }
-                let has_eb = loader.has(&format!("{lp}.mlp.gate.e_score_correction_bias"));
+                let has_eb = source.has(&format!("{lp}.mlp.gate.e_score_correction_bias"));
                 b += align_up(ne * h * 2) + usize::from(has_eb) * align_up(ne * 4);
             }
         }
     }
-    b
+    Ok((b, need_w4_g32))
 }
 
 fn load_mla_qa_kva_pass(
     p: &mut WeightPass<'_>,
-    loader: &SafetensorsLoader,
+    source: &CheckpointSource,
     lp: &str,
     cfg: &ModelConfig,
     fp8_block: (usize, usize),
@@ -145,12 +165,12 @@ fn load_mla_qa_kva_pass(
     );
     let qa_k = format!("{lp}.self_attn.q_a_proj");
     let kva_k = format!("{lp}.self_attn.kv_a_proj_with_mqa");
-    let qa_dt = probe_linear_dtype(loader, &qa_k, TensorDType::Q8_0);
-    let kva_dt = probe_linear_dtype(loader, &kva_k, TensorDType::Q8_0);
+    let qa_dt = source.probe_linear_dtype(&qa_k, TensorDType::Q8_0)?;
+    let kva_dt = source.probe_linear_dtype(&kva_k, TensorDType::Q8_0)?;
     let (qa_wb, qa_sb) = linear_sizes(qa_dt, q_l, h);
     let (kva_wb, kva_sb) = linear_sizes(kva_dt, kva_rows, h);
-    let can_fuse = qa_dt != TensorDType::Q8_0
-        && kva_dt != TensorDType::Q8_0
+    let can_fuse = qa_dt == TensorDType::W4A16G128
+        && kva_dt == TensorDType::W4A16G128
         && (qa_wb % DEFAULT_ARENA_ALIGNMENT) == 0
         && (qa_sb % DEFAULT_ARENA_ALIGNMENT) == 0;
     let (qa, kva) = if can_fuse {
@@ -162,7 +182,7 @@ fn load_mla_qa_kva_pass(
         ];
         p.upload_with(|arena, list, ring| {
             let mut up = |key, dt, aw, as_| -> Result<LinearWeight, EngineError> {
-                let pk = xedeek_hf::load_linear(loader, key, dt, fp8_block)?;
+                let pk = source.load_linear(key, dt, fp8_block)?;
                 let (w, s) = (
                     DevSlice::from_alloc(arena, aw)?,
                     DevSlice::from_alloc(arena, as_)?,
@@ -195,7 +215,7 @@ fn load_mla_qa_kva_pass(
 
 fn load_mla_kvb_pass(
     p: &mut WeightPass<'_>,
-    loader: &SafetensorsLoader,
+    source: &CheckpointSource,
     lp: &str,
     cfg: &ModelConfig,
     fp8_block: (usize, usize),
@@ -207,7 +227,7 @@ fn load_mla_kvb_pass(
         cfg.mixer.kv_lora_rank as usize,
     );
     let key = format!("{lp}.self_attn.kv_b_proj");
-    let kvb_dt = probe_linear_dtype(loader, &key, TensorDType::Q8_0);
+    let kvb_dt = source.probe_mla_kv_b_dtype(&key, TensorDType::Q8_0)?;
     let (kvb_w, kvb_s) = linear_sizes(kvb_dt, nh * (dn + dv), kv_l);
     let (a_w, a_s, a_q8, a_sc) = (
         p.step_alloc(kvb_w)?,
@@ -218,7 +238,7 @@ fn load_mla_kvb_pass(
     if !p.is_upload() {
         return Ok(Default::default());
     }
-    let pk = load_mla_kv_b_proj(loader, &key, kvb_dt, fp8_block, nh, dn, dv, kv_l)?;
+    let pk = source.load_mla_kv_b_proj(&key, kvb_dt, fp8_block, nh, dn, dv, kv_l)?;
     let kvb = p
         .upload_with(|a, l, r| {
             let (w, s) = (DevSlice::from_alloc(a, a_w)?, DevSlice::from_alloc(a, a_s)?);
@@ -234,7 +254,7 @@ fn load_mla_kvb_pass(
 
 fn load_mla_ffn_pass(
     p: &mut WeightPass<'_>,
-    loader: &SafetensorsLoader,
+    source: &CheckpointSource,
     manifest: &HfDirManifest,
     cfg: &ModelConfig,
     (layer, moe_idx): (&LayerPlan, usize),
@@ -254,7 +274,7 @@ fn load_mla_ffn_pass(
             h,
         )?));
     }
-    let shared_mlp = has_shared_experts(loader, &lp, cfg)
+    let shared_mlp = has_shared_experts(source, &lp, cfg)
         .then(|| {
             load_mlp(
                 p,
@@ -268,11 +288,10 @@ fn load_mla_ffn_pass(
     let (ne, moe_i) = (moe.num_experts as usize, moe.moe_intermediate_size as usize);
     let eb_key = format!("{lp}.mlp.gate.e_score_correction_bias");
     let router_w = p.f16(&format!("{lp}.mlp.gate.weight"), ne * h)?;
-    let router_e_bias = p.norm_if(loader.has(&eb_key), &eb_key, false, ne)?;
+    let router_e_bias = p.norm_if(source.has(&eb_key), &eb_key, false, ne)?;
     let spec = RoutedExpertPassSpec::new(ne, h, hot_cap, quants, lens);
     let (hot, bank) = load_routed_experts_pass(p, &spec, ExpertSeedPolicy::Identity, None, || {
-        Ok(load_moe_experts_layer(
-            loader,
+        Ok(source.load_moe_experts_layer(
             &manifest.layer_prefix,
             l,
             ne,
@@ -296,7 +315,7 @@ fn load_mla_ffn_pass(
 
 fn load_mla_layer_pass(
     p: &mut WeightPass<'_>,
-    loader: &SafetensorsLoader,
+    source: &CheckpointSource,
     manifest: &HfDirManifest,
     cfg: &ModelConfig,
     (layer, moe_idx, kv): (&LayerPlan, usize, MlaKvLayerSlices),
@@ -314,7 +333,7 @@ fn load_mla_layer_pass(
     let mut lw = p.with_prefix(&lp, |p| {
         let in_norm = p.norm("input_layernorm.weight", false, h)?;
         let (q_a_proj, kv_a_proj, qkv_a_fused) =
-            load_mla_qa_kva_pass(p, loader, &lp, cfg, manifest.fp8_block_size)?;
+            load_mla_qa_kva_pass(p, source, &lp, cfg, manifest.fp8_block_size)?;
         let q_a_norm = p.norm("self_attn.q_a_layernorm.weight", false, q_l)?;
         let q_b_proj = p.linear_probed(
             "self_attn.q_b_proj",
@@ -323,15 +342,13 @@ fn load_mla_layer_pass(
             q_l,
         )?;
         let kv_a_norm = p.custom_bytes(kv_l * 2, || {
-            let f16 = f32_slice_to_f16_bits(&load_norm_f32(
-                loader,
-                &format!("{lp}.self_attn.kv_a_layernorm.weight"),
-                false,
-            )?);
+            let f16 = f32_slice_to_f16_bits(
+                &source.load_norm_f32(&format!("{lp}.self_attn.kv_a_layernorm.weight"), false)?,
+            );
             Ok(cast_slice::<u16, u8>(&f16).to_vec())
         })?;
         let (kv_b_proj, w_uk_t_q8, w_uk_t_sc) =
-            load_mla_kvb_pass(p, loader, &lp, cfg, manifest.fp8_block_size)?;
+            load_mla_kvb_pass(p, source, &lp, cfg, manifest.fp8_block_size)?;
         let o_proj = p.linear_probed("self_attn.o_proj", TensorDType::Q8_0, h, nh * dv)?;
         let post_norm = p.norm("post_attention_layernorm.weight", false, h)?;
         Ok(MlaLayerWeights {
@@ -353,7 +370,7 @@ fn load_mla_layer_pass(
     })?;
     lw.ffn = load_mla_ffn_pass(
         p,
-        loader,
+        source,
         manifest,
         cfg,
         (layer, moe_idx),
@@ -364,7 +381,7 @@ fn load_mla_layer_pass(
 }
 
 impl MlaMoeTarget {
-    /// Loads a Unified MLA (`glm4_moe_lite` or `deepseek_v3`) HuggingFace Safetensors directory.
+    /// Loads a Unified MLA (`glm4_moe_lite` or `deepseek_v3`) Safetensors or GGUF checkpoint.
     #[expect(
         clippy::too_many_lines,
         reason = "single linear MlaMoeTarget load pipeline without tuple-shuttle helpers"
@@ -373,26 +390,9 @@ impl MlaMoeTarget {
         let t0 = Instant::now();
         let (manifest, source, plan, model_name) =
             open_routed_checkpoint(hf_dir, EngineRoute::MlaSpecialized, "mla-moe")?;
-        let loader = source
-            .as_safetensors()
-            .ok_or_else(|| EngineError::Runtime("mla-moe requires Safetensors".into()))?;
         let cfg = manifest.config;
         let max_ctx = opts.max_ctx.clamp(16, cfg.max_position_embeddings as usize);
         let prefill_chunk_m = opts.prefill_chunk_m.clamp(1, PREFILL_CHUNK_M);
-        let ctx = L0Context::new()?;
-        let mut runtime = L0Runtime::new(ctx.clone());
-        let catalog = KernelCatalog::load_units_from_dir(
-            &ctx,
-            &opts.kernels_dir,
-            &[
-                KernelUnit::W4a16Gemv,
-                KernelUnit::MoeW4a16,
-                KernelUnit::MoeW3a16,
-                KernelUnit::NormsRope,
-                KernelUnit::EmbedSample,
-                KernelUnit::Mla,
-            ],
-        )?;
         let moe_layers = plan
             .layers
             .iter()
@@ -408,13 +408,33 @@ impl MlaMoeTarget {
             cfg.hidden_size as usize,
             cfg.moe.moe_intermediate_size as usize,
         );
-        let backbone_bytes = probe_mla_backbone_bytes(
-            loader,
+        let (backbone_bytes, need_w4_g32) = probe_mla_backbone_bytes(
+            &source,
             &plan,
             &cfg,
             &manifest.layer_prefix,
             manifest.lm_head_dtype,
-        );
+        )?;
+        let mut units = vec![
+            KernelUnit::W4a16Gemv,
+            KernelUnit::MoeW4a16,
+            KernelUnit::MoeW3a16,
+            KernelUnit::NormsRope,
+            KernelUnit::EmbedSample,
+            KernelUnit::Mla,
+        ];
+        if need_w4_g32 {
+            units.push(KernelUnit::W4a16G32Asym);
+        }
+        if quants.0 == ExpertQuant::W4A16G32Asym || quants.1 == ExpertQuant::W4A16G32Asym {
+            units.push(KernelUnit::MoeW4a16G32Asym);
+        }
+        if matches!(manifest.lm_head_dtype, TensorDType::F16 | TensorDType::Q8_0) {
+            units.push(KernelUnit::Dflash2);
+        }
+        let ctx = L0Context::new()?;
+        let mut runtime = L0Runtime::new(ctx.clone());
+        let catalog = KernelCatalog::load_units_from_dir(&ctx, &opts.kernels_dir, &units)?;
         let mut ws_p = ArenaPlanner::default_arena();
         let _ = ws_p.reserve_layout::<MlaWsSlices>(mla_ws_spec(&cfg, prefill_chunk_m))?;
         let ws_est = ws_p.total_reserved_bytes() + SIZEOF_PREFILL_MOE_META + 64 * 1024 * 1024;
@@ -449,8 +469,14 @@ impl MlaMoeTarget {
         )?;
         let (ws_arena, ws) =
             MlaWsSlices::allocate(&ctx, DeviceArena::new(), mla_ws_spec(&cfg, prefill_chunk_m))?;
-        let (cos_b, sin_b) =
-            build_rope_cos_sin_f16(max_ctx, MLA_ROPE_DIM, cfg.rope_theta, cfg.mixer.rope_yarn);
+        let (cos_b, sin_b) = build_rope_cos_sin_f16_with_freqs(
+            max_ctx,
+            MLA_ROPE_DIM,
+            cfg.rope_theta,
+            cfg.mixer.rope_yarn,
+            cfg.mixer.rope_llama3,
+            cfg.mixer.rope_freqs.as_deref(),
+        )?;
         let rope_bufs = [
             upload_buf(&ctx, list, &cos_b)?,
             upload_buf(&ctx, list, &sin_b)?,
@@ -488,7 +514,7 @@ impl MlaMoeTarget {
                 for (layer, &kv) in plan.layers.iter().zip(&kv_layers) {
                     layers.push(load_mla_layer_pass(
                         p,
-                        loader,
+                        &source,
                         &manifest,
                         &cfg,
                         (layer, moe_idx, kv),
@@ -509,6 +535,9 @@ impl MlaMoeTarget {
         )?;
         let (weight_arena, kv_arena, (final_norm, layers)) =
             (tp.arena, kv_mat.into_arena(), tp.value);
+        if tp.need_f16_dense || lm_head.dtype() == TensorDType::F16 {
+            catalog.hot_kernel(HotKernel::DenseF16)?;
+        }
         let moe_cfg = MoeExecConfig {
             num_moe_layers: moe_layers.max(1),
             dn_split_k: if ((cfg.moe.moe_intermediate_size as usize) / 128).is_multiple_of(4) {

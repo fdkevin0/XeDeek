@@ -1,14 +1,14 @@
-//! Shared Gated DeltaNet (`GDN`) weight layout, state sizing, two-pass Safetensors loading,
-//! and pre-`out_proj` [`ComputeSink`]-generic kernel dispatch across `flash_next` and `paged_causal`.
+//! Shared Gated DeltaNet (`GDN`) weight layout, state sizing, two-pass [`CheckpointSource`]
+//! loading, and pre-`out_proj` [`ComputeSink`]-generic kernel dispatch across `flash_next` and
+//! `paged_causal`.
 
 use xedeek_core::{AttnGateType, ModelConfig, TensorDType};
-use xedeek_hf::{load_conv1d_tap_major_f32, load_linear, probe_linear_dtype};
 use xedeek_l0::{
     ComputeSink, DevBufMut, DeviceArena, GdnAbConv1dSiluParams, GdnChunkedPrefillParams,
     GdnConv1dArgs, GdnKernels, GdnRecurrentBatchedParams, GdnRestoreReplay36lParams, KernelCatalog,
 };
 
-use crate::arena_upload::WeightPass;
+use crate::arena_upload::{check_packed_shape, WeightPass};
 use crate::causal_target::DevSlice;
 use crate::linear_dispatch::{dispatch_gdn_qkv_z, LinearWeight, WeightQuant};
 use crate::EngineError;
@@ -66,7 +66,7 @@ pub(crate) fn load_gdn_layer_pass(
     fallback: TensorDType,
     gdn_idx: usize,
 ) -> Result<GdnLayerWeights, EngineError> {
-    let loader = p.loader()?;
+    let source = p.source()?;
     let (h, qd, vd, vh, hd, ck) = (
         cfg.hidden_size as usize,
         cfg.gdn_qkv_dim() as usize,
@@ -79,13 +79,13 @@ pub(crate) fn load_gdn_layer_pass(
         p.key("linear_attn.in_proj_qkv").into_owned(),
         p.key("linear_attn.in_proj_z").into_owned(),
     );
-    let qq = WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, &qkv_k, fallback))?;
+    let qq = WeightQuant::from_tensor_dtype(source.probe_linear_dtype(&qkv_k, fallback)?)?;
     let (qw, qs) = (qq.qweight_bytes(qd, h), qq.scale_bytes(qd, h));
-    let has_z = loader.has(&format!("{z_k}.weight"))
-        || loader.has(&format!("{z_k}.qweight"))
-        || loader.has(&format!("{z_k}.weight_packed"));
+    let has_z = source.has(&format!("{z_k}.weight"))
+        || source.has(&format!("{z_k}.qweight"))
+        || source.has(&format!("{z_k}.weight_packed"));
     let (zw, zs) = if has_z {
-        let zq = WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, &z_k, fallback))?;
+        let zq = WeightQuant::from_tensor_dtype(source.probe_linear_dtype(&z_k, fallback)?)?;
         (zq.qweight_bytes(vd, h), zq.scale_bytes(vd, h))
     } else {
         (0, 0)
@@ -94,7 +94,8 @@ pub(crate) fn load_gdn_layer_pass(
     let (mut qkv, mut z) = (LinearWeight::default(), None);
     if p.is_upload() {
         let mut pack = |k: &str, w, s, n| -> Result<_, EngineError> {
-            let lp = load_linear(loader, k, fallback, p.fp8_block())?;
+            let lp = source.load_linear(k, fallback, p.fp8_block())?;
+            check_packed_shape(k, &lp, n, h)?;
             let (quant, global_scale) = p.packed_at(w, s, &lp)?;
             Ok(LinearWeight {
                 quant,
@@ -116,17 +117,17 @@ pub(crate) fn load_gdn_layer_pass(
         }
     }
     let conv_k = p.key("linear_attn.conv1d.weight").into_owned();
+    let a_log_k = p.key("linear_attn.A_log").into_owned();
     Ok(GdnLayerWeights {
         gdn_idx,
         qkv,
         z,
         a_w: p.f16("linear_attn.in_proj_a.weight", vh * h)?,
         b_w: p.f16("linear_attn.in_proj_b.weight", vh * h)?,
-        conv_w: p.custom_f32s(
-            ck * qd,
-            || Ok(load_conv1d_tap_major_f32(loader, &conv_k)?.2),
-        )?,
-        a_log: p.f32("linear_attn.A_log", vh)?,
+        conv_w: p.custom_f32s(ck * qd, || {
+            Ok(source.load_conv1d_tap_major_f32(&conv_k, qd, ck)?)
+        })?,
+        a_log: p.custom_f32s(vh, || Ok(source.load_gdn_a_log_f32(&a_log_k, vh)?))?,
         dt_bias: p.f32("linear_attn.dt_bias", vh)?,
         // `linear_attn.norm.weight` is unshifted in Qwen3.8/Qwen4 (no +1.0 offset).
         norm_w: p.norm("linear_attn.norm.weight", false, hd)?,

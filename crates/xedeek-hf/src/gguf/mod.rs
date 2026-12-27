@@ -6,6 +6,8 @@
 
 pub mod config;
 pub mod dequant;
+pub mod mla_gdn;
+pub mod resolve;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};

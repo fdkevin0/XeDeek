@@ -149,6 +149,7 @@ fn gpt2_bpe_presets_unknown_pre_rejection_control_eog_and_jinja_bos_injection() 
             "deepseek-llm",
             "deepseek-r1-qwen",
             "chatglm-bpe",
+            "glm4",
             "tekken",
             "smollm",
             "gpt-2",
@@ -290,6 +291,67 @@ fn phi3_gguf_retains_control_end_delimiter_as_eog_stop() {
     let phi_tok = ModelTokenizer::from_gguf(&GgufLoader::open(&phi_path).unwrap(), None).unwrap();
     assert_eq!(phi_tok.chat_protocol(), Some(ChatProtocol::Jinja));
     assert_eq!(phi_tok.generation().eos_token_ids, vec![256, 257]);
+}
+
+#[test]
+fn glm4_gguf_preset_and_gmask_sop_register_user_and_observation_eog_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let glm_controls = [
+        "<|endoftext|>",
+        "[MASK]",
+        "[gMASK]",
+        "<sop>",
+        "<|system|>",
+        "<|user|>",
+        "<|assistant|>",
+        "<|observation|>",
+    ];
+    let (endoftext_id, gmask_id, user_id, assistant_id, observation_id) =
+        (256i32, 258u32, 261i32, 262i32, 263i32);
+
+    let glm_path = dir.path().join("glm47_flash_tok.gguf");
+    write_controls_gpt2_gguf(
+        &glm_path,
+        "deepseek2",
+        "glm4",
+        &glm_controls,
+        Some(gmask_id),
+        endoftext_id as u32,
+        Some(
+            "[gMASK]<sop>{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}<|assistant|></think>",
+        ),
+    );
+
+    let glm_tok = ModelTokenizer::from_gguf(&GgufLoader::open(&glm_path).unwrap(), None).unwrap();
+    assert_eq!(glm_tok.chat_protocol(), Some(ChatProtocol::Jinja));
+    assert_eq!(glm_tok.generation().primary(), endoftext_id);
+    assert_eq!(
+        glm_tok.generation().eos_token_ids,
+        vec![endoftext_id, user_id, observation_id]
+    );
+    assert!(!glm_tok.generation().eos_token_ids.contains(&assistant_id));
+
+    let mut body = json!({ "messages": [{ "role": "user", "content": "Hi" }] });
+    let req = glm_tok
+        .prepare_chat(&mut body, &mut Vec::new(), false)
+        .unwrap();
+    let prompt = glm_tok.encode_chat(&req, false, None).unwrap();
+    assert_eq!(prompt.token_ids[0], gmask_id as i32);
+
+    // Without `[gMASK]` + `<sop>`, `<|user|>` and `<|observation|>` must NOT become EOG stops.
+    let non_glm_path = dir.path().join("non_glm_user_tok.gguf");
+    write_controls_gpt2_gguf(
+        &non_glm_path,
+        "qwen3",
+        "qwen2",
+        &["<|endoftext|>", "<|user|>", "<|observation|>"],
+        None,
+        256,
+        None,
+    );
+    let non_glm_tok =
+        ModelTokenizer::from_gguf(&GgufLoader::open(&non_glm_path).unwrap(), None).unwrap();
+    assert_eq!(non_glm_tok.generation().eos_token_ids, vec![256]);
 }
 
 fn write_synth_llama_spm_gguf(path: &Path) {

@@ -2,13 +2,10 @@
 //! and single-launch speculative snapshot/replay rollback for [`PagedCausalTarget`].
 
 use xedeek_core::{AttnGateType, ModelConfig, TensorDType};
-use xedeek_hf::{
-    concat_packed_linears, load_deinterleaved_q_gate, load_linear, probe_linear_dtype,
-    probe_qkv_dtype, SafetensorsLoader,
-};
+use xedeek_hf::{concat_packed_linears, CheckpointSource};
 use xedeek_l0::{ComputeSink, GdnKernels, KernelCatalog};
 
-use crate::arena_upload::WeightPass;
+use crate::arena_upload::{check_packed_shape, WeightPass};
 use crate::causal_target::{qkv_scales_equal, DevSlice, MAX_VERIFY_M};
 use crate::gdn::{
     dispatch_gdn_core, dispatch_gdn_restore_and_replay, gdn_layer_state_bytes, GdnDispatchEnv,
@@ -26,7 +23,7 @@ use super::types::{
 /// Two-pass weight reserve/upload for a `head_dim=256` PRoPE full-attention layer.
 pub(crate) fn load_gqa256_mixer_pass(
     p: &mut WeightPass<'_>,
-    loader: Option<&SafetensorsLoader>,
+    source: &CheckpointSource,
     cfg: &ModelConfig,
     fallback: TensorDType,
     lp: &str,
@@ -42,19 +39,15 @@ pub(crate) fn load_gqa256_mixer_pass(
         cfg.qkv_dim() as usize,
     );
     let (qkv, gate) = if interleaved_q_gate {
-        let loader = loader.ok_or_else(|| {
-            EngineError::Runtime(
-                "GDN and interleaved gated GQA-256 checkpoints currently require a Safetensors directory".into(),
-            )
-        })?;
         let (qp, kp, vp) = (
             format!("{lp}.self_attn.q_proj"),
             format!("{lp}.self_attn.k_proj"),
             format!("{lp}.self_attn.v_proj"),
         );
-        let qkv_q =
-            WeightQuant::from_tensor_dtype(probe_qkv_dtype(loader, &qp, &kp, &vp, fallback))?;
-        let gate_q = WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, &qp, fallback))?;
+        let qkv_dt = source.probe_qkv_dtype(&qp, &kp, &vp, fallback)?;
+        let gate_dt = source.probe_linear_dtype(&qp, fallback)?;
+        let qkv_q = WeightQuant::from_tensor_dtype(qkv_dt)?;
+        let gate_q = WeightQuant::from_tensor_dtype(gate_dt)?;
         let (w, s, gw, gs) = (
             p.alloc_slice(qkv_q.qweight_bytes(qkv_dim, hidden))?,
             p.alloc_slice(qkv_q.scale_bytes(qkv_dim, hidden))?,
@@ -63,13 +56,13 @@ pub(crate) fn load_gqa256_mixer_pass(
         );
         let (mut qkv, mut attn_gate) = (QkvWeight::default(), LinearWeight::default());
         if p.is_upload() {
-            let (q_p, gate_p) =
-                load_deinterleaved_q_gate(loader, &qp, n_heads, head_dim, fallback, fp8_block)?;
-            let qkv_p = concat_packed_linears(&[
-                q_p,
-                load_linear(loader, &kp, fallback, fp8_block)?,
-                load_linear(loader, &vp, fallback, fp8_block)?,
-            ])?;
+            let (q_p, gate_p) = source
+                .load_deinterleaved_q_gate(&qp, n_heads, head_dim, hidden, qkv_dt, gate_dt)?;
+            let k_p = source.load_linear_with_target_dtype(&kp, qkv_dt, fp8_block)?;
+            let v_p = source.load_linear_with_target_dtype(&vp, qkv_dt, fp8_block)?;
+            let qkv_p = concat_packed_linears(&[q_p, k_p, v_p])?;
+            check_packed_shape(&format!("{lp}.self_attn.qkv"), &qkv_p, qkv_dim, hidden)?;
+            check_packed_shape(&format!("{lp}.self_attn.attn_gate"), &gate_p, q_dim, hidden)?;
             let (quant, _) = p.packed_at(w, s, &qkv_p)?;
             let qkv_gs = qkv_p.qkv_global_scales();
             p.need_qkv_planar |= quant == WeightQuant::Nvfp4G16 && !qkv_scales_equal(qkv_gs);

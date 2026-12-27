@@ -391,6 +391,16 @@ pub fn encode_q6_k_block(d: f16, scales: &[i8; 16], q256: &[i8; 256]) -> [u8; 21
     out
 }
 
+/// Encodes one 32-element `block_q8_0` (`d` + `qs[32]` signed `i8`, `34` bytes).
+pub fn encode_q8_0_block(d: f16, qs: &[i8; 32]) -> [u8; 34] {
+    let mut out = [0u8; 34];
+    out[0..2].copy_from_slice(&d.to_le_bytes());
+    for (j, &q) in qs.iter().enumerate() {
+        out[2 + j] = q as u8;
+    }
+    out
+}
+
 /// Encodes one 32-element `block_mxfp4` (`e` + planar `qs[16]`).
 pub fn encode_mxfp4_block(e: u8, nibbles: &[u8; 32]) -> [u8; 17] {
     let mut out = [0u8; 17];
