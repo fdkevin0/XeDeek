@@ -35,7 +35,7 @@ fn dispatch_unabsorbed_prefill<S: ComputeSink + ?Sized>(
     (visit, slot, pos, m): (u16, usize, usize, usize),
 ) -> Result<(), EngineError> {
     let (ws, mx) = (*ctx.ws, &ctx.cfg.mixer);
-    let kv = ctx.kv_planes[visit as usize].resolve3(ctx.state_arena, slot)?;
+    let kv = ctx.kv.resolve_mla3(ctx.state_arena, visit as usize, slot)?;
     let (nh, dn, dv) = (
         ctx.cfg.num_attention_heads as i32,
         mx.qk_nope_head_dim as i32,
@@ -97,7 +97,7 @@ fn dispatch_absorbed_attn<S: ComputeSink + ?Sized>(
         let qa_r = (nh as usize) * MLA_KV_LORA_RANK * 2;
         for i in 0..iters {
             let (slot, pos) = ctx.batch.slot_pos_at(i);
-            let kv = ctx.kv_planes[visit as usize].resolve3(ctx.state_arena, slot)?;
+            let kv = ctx.kv.resolve_mla3(ctx.state_arena, visit as usize, slot)?;
             let eff = ctx
                 .sparse_overrides
                 .get(visit as usize, slot)
@@ -112,7 +112,7 @@ fn dispatch_absorbed_attn<S: ComputeSink + ?Sized>(
         }
     } else {
         let (slot, pos) = ctx.batch.slot_pos_at(0);
-        let kv = ctx.kv_planes[visit as usize].resolve3(ctx.state_arena, slot)?;
+        let kv = ctx.kv.resolve_mla3(ctx.state_arena, visit as usize, slot)?;
         let p = pod!(MlaFlashPrefillParams; q_abs = qa, q_b = qb, c_kv_i8 = kv[0].addr(), c_kv_sc = kv[1].addr(),
             k_pe_f16 = kv[2].addr(), out = ws.d_mla_o_latent.addr(), m = m as i32, pos_start = pos as i32,
             n_heads = nh, d_nope = dn, softmax_scale = scale);
@@ -188,9 +188,10 @@ pub(crate) fn dispatch_mla_attention<S: ComputeSink + ?Sized>(
     let qb_r = (nh as usize) * (dn as usize + MLA_ROPE_DIM) * 2;
     for i in 0..iters {
         let (slot, pos) = ctx.batch.slot_pos_at(i);
-        let kv = ctx.kv_planes[visit as usize].resolve3(ctx.state_arena, slot)?;
+        let kv = ctx.kv.resolve_mla3(ctx.state_arena, visit as usize, slot)?;
+        let (cos_a, sin_a) = ctx.addrs.rope_addrs_for_slot(slot);
         let p = pod!(MlaRopeKvWriteParams; kv_a = ws.d_mla_kv_a.offset_bytes(i * kva_r).addr(), kv_a_norm_w = mw.kv_a_norm.addr(),
-            q_b = ws.d_mla_q_b.offset_bytes(i * qb_r).addr(), rope_cos = ctx.addrs.rope_cos, rope_sin = ctx.addrs.rope_sin,
+            q_b = ws.d_mla_q_b.offset_bytes(i * qb_r).addr(), rope_cos = cos_a, rope_sin = sin_a,
             c_kv_i8 = kv[0].addr(), c_kv_sc = kv[1].addr(), k_pe_f16 = kv[2].addr(), pos_start = pos as i32,
             n_heads = nh, d_nope = dn, rope_interleave = i32::from(ctx.cfg.mixer.rope_interleave), eps = ctx.cfg.rms_norm_eps);
         MlaKernels::new(ctx.catalog).rope_kv_write(sink, &p, per_m, None, &[])?;

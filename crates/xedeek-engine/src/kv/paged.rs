@@ -467,15 +467,6 @@ impl PagedKvLayer {
 }
 
 /// Per-layer compacted sparse page-table override for opt-in `DC-Box` GQA decode/verify.
-///
-/// RoPE + KV write always uses the full `page_table` and true `pos_start`; attention reads
-/// use this compacted view when `DC-Box` is active above `min_context_tokens`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SparsePageDispatch {
-    pub(crate) page_table_addr: u64,
-    pub(crate) sparse_pos_start: i32,
-}
-
 /// Borrowed read-only view of paged KV layers and per-slot page-table device addresses,
 /// shared by live [`PagedKvDevice`] and synthetic offline arena tests.
 #[derive(Clone, Copy)]
@@ -483,7 +474,6 @@ pub struct PagedKvView<'a> {
     layers: &'a [PagedKvLayer],
     page_table_addrs: &'a [u64],
     kv_quant: KvQuantMode,
-    sparse_decode: Option<&'a [Option<SparsePageDispatch>]>,
 }
 
 impl<'a> PagedKvView<'a> {
@@ -497,37 +487,12 @@ impl<'a> PagedKvView<'a> {
             layers,
             page_table_addrs,
             kv_quant,
-            sparse_decode: None,
         }
-    }
-
-    /// Attaches an optional `[kv_layer_idx * num_slots + slot]` sparse page-table override table.
-    #[must_use]
-    pub(crate) const fn with_sparse_decode(
-        mut self,
-        sparse_decode: Option<&'a [Option<SparsePageDispatch>]>,
-    ) -> Self {
-        self.sparse_decode = sparse_decode;
-        self
     }
 
     #[must_use]
     pub const fn kv_quant(&self) -> KvQuantMode {
         self.kv_quant
-    }
-
-    /// Returns the active sparse page-table override for `(kv_layer_idx, slot)`, if enabled.
-    #[must_use]
-    pub(crate) fn sparse_decode_for(
-        &self,
-        kv_layer_idx: usize,
-        slot: usize,
-    ) -> Option<SparsePageDispatch> {
-        let table = self.sparse_decode?;
-        let idx = kv_layer_idx
-            .checked_mul(self.page_table_addrs.len())?
-            .checked_add(slot)?;
-        table.get(idx).copied().flatten()
     }
 
     pub fn layer(&self, idx: usize) -> Result<&'a PagedKvLayer, KvError> {

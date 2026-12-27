@@ -1,4 +1,4 @@
-//! Live Arc A770 parity & throughput gate for `PagedCausalRunner` on `Qwen3-30B-A3B` + `DFlash2`.
+//! Live Arc A770 parity & throughput gate for `CompiledRunner` on `Qwen3-30B-A3B` + `DFlash2`.
 
 mod common;
 
@@ -6,10 +6,10 @@ use std::time::Instant;
 
 use common::{assert_zero_gtt_spill, require_hf_pair, run_generate_greedy, tok_s};
 use xedeek_core::model_registry::WeightPrecision;
-use xedeek_engine::paged_causal::PagedCausalOptions;
+use xedeek_engine::compiled::CompiledLoadOptions;
 use xedeek_engine::policy::AdaptiveKMode;
 use xedeek_engine::spec_decode::SpecDecodeConfig;
-use xedeek_engine::PagedCausalRunner;
+use xedeek_engine::CompiledRunner;
 use xedeek_runtime::api::InferenceEngine;
 
 const EOS_ID: i32 = 151_645;
@@ -36,7 +36,7 @@ fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
     };
 
     // 1. Pure 100% GPU-hot (`hot_cap = 128`) + DFlash2.
-    let opts_128 = PagedCausalOptions {
+    let opts_128 = CompiledLoadOptions {
         weight_precision: WeightPrecision::W4,
         max_ctx: 1024,
         prefill_chunk_m: 128,
@@ -47,7 +47,7 @@ fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
         ..Default::default()
     };
     let runner_128 =
-        PagedCausalRunner::load_with_dflash2(&model_path, &draft_path, &opts_128, spec_cfg)
+        CompiledRunner::load_with_dflash2(&model_path, &draft_path, &opts_128, spec_cfg)
             .expect("load hot128 + dflash2");
     assert_eq!(runner_128.runtime_info().hot_cap, 128);
     let base_128 = runner_128
@@ -77,7 +77,7 @@ fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
     // 2. Heterogeneous GPU-hot (`hot_cap = 96`) || Zen 4 CPU `SpinPool` + DFlash2.
     let cache_dir =
         std::env::temp_dir().join(format!("xedeek_hybrid_moe_live_{}", std::process::id()));
-    let opts_96 = PagedCausalOptions {
+    let opts_96 = CompiledLoadOptions {
         weight_precision: WeightPrecision::W4,
         max_ctx: 2048,
         prefill_chunk_m: 128,
@@ -88,9 +88,8 @@ fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
         kv_cache_dir: Some(cache_dir.clone()),
         ..Default::default()
     };
-    let runner_96 =
-        PagedCausalRunner::load_with_dflash2(&model_path, &draft_path, &opts_96, spec_cfg)
-            .expect("load hot96 + dflash2");
+    let runner_96 = CompiledRunner::load_with_dflash2(&model_path, &draft_path, &opts_96, spec_cfg)
+        .expect("load hot96 + dflash2");
     assert_eq!(runner_96.runtime_info().hot_cap, 96);
     let base_96 = runner_96
         .forward_greedy_parity(&PROMPT_IDS, GEN_STEPS)
@@ -132,7 +131,7 @@ fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
         "expected persisted hot_order_*.bin in cache_dir"
     );
 
-    let opts_eplb = PagedCausalOptions {
+    let opts_eplb = CompiledLoadOptions {
         enable_eplb: true,
         moe_top_p: 0.99,
         moe_min_k: 4,
@@ -140,7 +139,7 @@ fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
     };
     let t_eplb0 = Instant::now();
     let runner_eplb =
-        PagedCausalRunner::load_with_dflash2(&model_path, &draft_path, &opts_eplb, spec_cfg)
+        CompiledRunner::load_with_dflash2(&model_path, &draft_path, &opts_eplb, spec_cfg)
             .expect("load hot96 + eplb");
     let spec_eplb = run_generate_greedy(&runner_eplb, &PROMPT_IDS, 32, EOS_ID);
     assert_eq!(spec_eplb.generated.len(), 32);

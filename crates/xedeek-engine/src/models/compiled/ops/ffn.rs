@@ -3,10 +3,9 @@
 use xedeek_l0::{ComputeSink, GptOssRouterArgs, Mxfp4Kernels};
 
 use crate::causal_target::ExpertQuant;
-use crate::linear_dispatch::dispatch_shared_gu_silu;
 use crate::moe::{
     dispatch_resident_moe_step, HotExpertBiases, MoeActivation, MoeExecConfig, MoeMetaTarget,
-    MoePass, ResidentMoeBufs, RoutedStep,
+    ResidentMoeBufs, RoutedStep, Router512Dispatch,
 };
 use crate::telemetry::op_profiler::{
     OP_TAG_DENSE_MLP, OP_TAG_MOE_ROUTER_PACK, OP_TAG_SHARED_EXPERT,
@@ -70,6 +69,22 @@ fn dispatch_router<S: ComputeSink + ?Sized>(
             Ok(Mxfp4Kernels::new(ctx.catalog).gpt_oss_router_topk(sink, &ra, None, &[])?)
         }
         CompiledRouterKind::NoAuxTc => dispatch_router_noaux_tc(ctx, sink, mw, d_norm),
+        CompiledRouterKind::Router512 => {
+            let r = Router512Dispatch {
+                x: d_norm.addr(),
+                router_w: mw.router_w.addr(),
+                router_bias: mw.router_bias.opt_addr(),
+                router_logits: ctx.ws.d_router_logits.addr(),
+                out_ids: ctx.ws.d_router_ids.addr(),
+                out_wts: ctx.ws.d_router_wts.addr(),
+                out_keff: Some(ctx.ws.d_router_keff.addr()),
+                m: ctx.batch.m(),
+                top_p: ctx.moe_top_p,
+                min_k: ctx.moe_min_k,
+                ..Router512Dispatch::from_config(ctx.cfg)
+            };
+            Ok(r.dispatch(ctx.catalog, sink)?)
+        }
     }
 }
 
@@ -88,16 +103,13 @@ pub(crate) fn dispatch_moe<S: ComputeSink + ?Sized>(
     let (m, mw) = (ctx.batch.m(), *ctx.layers[l as usize].moe(l)?);
     let (d_norm, d_res) = (ws_slot(ctx.ws, src), ws_slot(ctx.ws, acc));
     match backend {
-        CompiledBackend::Live(rt, _) => dispatch_router(ctx, rt.compute()?, &mw, d_norm, router)?,
-        CompiledBackend::Sink(s) => dispatch_router(ctx, *s, &mw, d_norm, router)?,
+        CompiledBackend::Live(rt, _, _, _) => {
+            dispatch_router(ctx, rt.compute()?, &mw, d_norm, router)?;
+        }
+        CompiledBackend::Sink(s, _) => dispatch_router(ctx, *s, &mw, d_norm, router)?,
     }
     let sc = compiled_moe_scratch(ctx.ws);
-    let pass = if m == 1 {
-        MoePass::Decode
-    } else {
-        MoePass::Prefill
-    };
-    let step = args!(RoutedStep; moe_idx: moe_idx as usize, m: m, hot: &mw.experts, sc: &sc, d_norm: d_norm, d_res: d_res, pass: pass);
+    let step = args!(RoutedStep; moe_idx: moe_idx as usize, m: m, hot: &mw.experts, sc: &sc, d_norm: d_norm, d_res: d_res, pass: ctx.moe_pass);
     backend.exec_routed_moe(ctx, &step, &mw, act)
 }
 
@@ -125,35 +137,28 @@ pub(crate) fn dispatch_dense_mlp<S: ComputeSink + ?Sized>(
         )));
     };
     match dm {
-        DenseMlpWeights::Fused { gate_up, down } => {
+        DenseMlpWeights::Fused { mlp, inter } => {
             let (s, a, mid, m) = (
                 ws_slot(ctx.ws, src),
                 ws_slot(ctx.ws, acc),
                 ctx.ws.d_moe_mid,
                 ctx.batch.m() as i32,
             );
-            dispatch_shared_gu_silu(
+            mlp.dispatch_from_norm(
                 ctx.catalog,
-                sink,
-                gate_up.quant,
-                s.addr(),
-                gate_up.w.addr(),
-                gate_up.s.addr(),
-                0,
-                None,
-                mid.addr(),
-                m,
-                gate_up.out_features / 2,
-                gate_up.in_features,
-            )?;
-            Ok(down.linear_f16_residual(
-                ctx.catalog,
-                sink,
                 ctx.weight_arena,
                 ctx.ws_arena,
-                (mid, a, Some(a)),
+                sink,
+                s,
+                mid,
+                (ctx.ws.d_mla_mlp_up.addr() != 0).then_some(ctx.ws.d_mla_mlp_up),
+                a,
+                a,
+                ctx.nvfp4_seq,
                 m,
-            )?)
+                ctx.cfg.hidden_size as i32,
+                inter,
+            )
         }
         DenseMlpWeights::Separate(mlp) => dispatch_separate_mlp_accum(ctx, sink, &mlp, (src, acc)),
     }

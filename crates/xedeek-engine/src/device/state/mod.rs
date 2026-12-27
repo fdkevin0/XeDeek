@@ -61,7 +61,7 @@ pub enum RollbackKind {
     None,
     /// Double-buffered ping-pong swap between primary and shadow state (`flash_next` GDN/PLE).
     PingPong,
-    /// Snapshot before verify and replay only the accepted token tail (`paged_causal` GDN).
+    /// Snapshot before verify and replay only the accepted token tail (`compiled` GDN).
     SnapshotReplay,
     /// Async D2D pre-step snapshots per verify position (`nemochonk` GDP).
     PreStepSnapshots,
@@ -681,6 +681,46 @@ impl StateArena {
         let desc = self.layout.descriptors.get(descriptor_idx)?;
         let idx = if desc.per_slot { slot } else { 0 };
         self.slices.get(descriptor_idx)?.get(idx).copied()
+    }
+
+    /// Logical reserved byte length per slot for `descriptor_idx`.
+    #[must_use]
+    pub(crate) fn slot_reserved_bytes(&self, descriptor_idx: usize) -> Option<usize> {
+        Some(
+            self.layout
+                .descriptors
+                .get(descriptor_idx)?
+                .reserved_bytes_per_slot,
+        )
+    }
+
+    /// Builds a [`SegmentSrc`] referencing `(descriptor_idx, slot)` for L2 NVMe saving.
+    #[must_use]
+    pub(crate) fn segment_src_slot(
+        &self,
+        descriptor_idx: usize,
+        slot: usize,
+    ) -> Option<SegmentSrc<'_>> {
+        Some(SegmentSrc::ArenaSlice {
+            arena: &self.arena,
+            slice: self.slice(descriptor_idx, slot)?,
+            len: self.slot_reserved_bytes(descriptor_idx)?,
+        })
+    }
+
+    /// Uploads raw host bytes into `(descriptor_idx, slot)` via a chunked H2D staging buffer.
+    pub(crate) fn copy_plane_slot_h2d(
+        &mut self,
+        list: &mut xedeek_l0::ImmediateList,
+        stage: &mut PinnedHostBuffer,
+        descriptor_idx: usize,
+        slot: usize,
+        src: &[u8],
+    ) -> Result<(), EngineError> {
+        let sl = self.slice(descriptor_idx, slot).ok_or_else(|| {
+            EngineError::Runtime(format!("StateArena plane {descriptor_idx} slot {slot} OOB"))
+        })?;
+        crate::kv::nvme_cache::copy_dev_slice_h2d_chunked(&mut self.arena, list, sl, src, stage)
     }
 
     /// Delegates to [`StateLayout::can_rewind_in_place`].

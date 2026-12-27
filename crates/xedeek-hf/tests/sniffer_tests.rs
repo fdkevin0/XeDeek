@@ -106,7 +106,7 @@ fn sniffs_unseen_dense_gqa_and_hybrid_layers() {
         "use_sliding_window": true
     });
     let plan = ModelSniffer::sniff_from_metadata(&cfg, &t).unwrap().plan;
-    assert_eq!(plan.route(), EngineRoute::ComposableTier1);
+    assert_eq!(plan.route(), EngineRoute::Compiled);
     assert_eq!(plan.dims.hidden_size, 4096);
     assert!(plan.dims.tie_word_embeddings && plan.tensor_map.lm_head_key.is_none());
     assert!(matches!(

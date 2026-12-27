@@ -175,6 +175,15 @@ impl CompiledDcBoxState {
         self.sparse_pts.iter().map(|(d, _)| d.len() as u64).sum()
     }
 
+    pub(crate) fn truncate_and_clear(&mut self, valid_tokens: usize) {
+        let keep_pages = valid_tokens.div_ceil(KV_PAGE_TOKENS);
+        self.index.truncate_to_tokens(valid_tokens);
+        self.active.fill(None);
+        for sel in &mut self.frozen_selected {
+            sel.retain(|&p| p < keep_pages);
+        }
+    }
+
     pub(crate) fn clear_slot(&mut self, slot: usize) {
         if slot < self.max_slots {
             for v in 0..self.num_visits {

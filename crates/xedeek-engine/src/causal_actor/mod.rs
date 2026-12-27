@@ -19,7 +19,6 @@ use crate::drafters::dflash2::{loader::DFLASH2_TOPK, DFlash2Runner};
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::models::compiled::{CompiledEngine, CompiledLoadOptions};
 use crate::models::nemochonk::{NemoChonkLoadOptions, NemoChonkTarget};
-use crate::models::paged_causal::{PagedCausalOptions, PagedCausalTarget};
 use crate::policy::{
     sample_dflash2_stochastic_draft, truncate_draft_by_confidence, AdaptiveKConfig,
     AdaptiveKController, ChainLookupIndex, DraftStepSampler, PromptLookupIndex,
@@ -37,8 +36,6 @@ pub use causal_engine::ManagedCausalEngine;
 pub type CompiledRunner = ManagedCausalEngine<CompiledEngine>;
 /// High-level Safe Rust runner for Mistral 5 (`NemoChonk`).
 pub type NemoChonkRunner = ManagedCausalEngine<NemoChonkTarget>;
-/// High-level Safe Rust runner for Tier-1 paged-KV causal models (`Qwen3Dense`, `Qwen38Dense`, `HybridMoe`).
-pub type PagedCausalRunner = ManagedCausalEngine<PagedCausalTarget>;
 
 impl CompiledRunner {
     /// Loads a [`xedeek_core::arch::EngineRoute::Compiled`] checkpoint (Safetensors or GGUF)
@@ -49,6 +46,48 @@ impl CompiledRunner {
     ) -> Result<Self, EngineError> {
         Ok(Self::new(CompiledEngine::load(model_path.as_ref(), opts)?))
     }
+
+    /// Loads any linear standard-residual [`ModelPlan`] (GQA-128, GDN + GQA-256, DenseMlp, or SparseMoE).
+    pub fn load_from_plan(
+        model_path: impl AsRef<Path>,
+        plan: &ModelPlan,
+        fingerprint: Option<&str>,
+        opts: &CompiledLoadOptions,
+    ) -> Result<Self, EngineError> {
+        Ok(Self::new(CompiledEngine::load_from_plan(
+            model_path.as_ref(),
+            plan,
+            fingerprint,
+            opts,
+        )?))
+    }
+
+    /// Loads a compiled target paired with a `DFlash2` block-diffusion drafter.
+    pub fn load_with_dflash2(
+        model_path: impl AsRef<Path>,
+        draft_path: impl AsRef<Path>,
+        opts: &CompiledLoadOptions,
+        spec_cfg: SpecDecodeConfig,
+    ) -> Result<Self, EngineError> {
+        let (target, dflash2) =
+            CompiledEngine::load_with_dflash2(model_path.as_ref(), draft_path.as_ref(), opts)?;
+        Self::with_dflash2(target, dflash2, spec_cfg)
+    }
+
+    /// Loads a compiled target paired with a 1-layer linear-chain `EAGLE-3` drafter.
+    pub fn load_with_eagle3(
+        model_path: impl AsRef<Path>,
+        draft_path: impl AsRef<Path>,
+        opts: &CompiledLoadOptions,
+        spec_cfg: SpecDecodeConfig,
+    ) -> Result<Self, EngineError> {
+        Ok(Self::new(CompiledEngine::load_with_eagle3(
+            model_path.as_ref(),
+            draft_path.as_ref(),
+            opts,
+            spec_cfg,
+        )?))
+    }
 }
 
 impl NemoChonkRunner {
@@ -58,61 +97,6 @@ impl NemoChonkRunner {
         opts: &NemoChonkLoadOptions,
     ) -> Result<Self, EngineError> {
         Ok(Self::new(NemoChonkTarget::load(hf_dir.as_ref(), opts)?))
-    }
-}
-
-impl PagedCausalRunner {
-    /// Loads a Tier-1 paged-KV checkpoint (`Safetensors` or `GGUF`) without speculative decoding.
-    pub fn load(
-        model_path: impl AsRef<Path>,
-        opts: &PagedCausalOptions,
-    ) -> Result<Self, EngineError> {
-        Ok(Self::new(PagedCausalTarget::load(
-            model_path.as_ref(),
-            opts,
-        )?))
-    }
-
-    /// Loads any Tier-1 [`ModelPlan`] (GQA-128, GDN + GQA-256, DenseMlp, or SparseMoE).
-    pub fn load_from_plan(
-        model_path: impl AsRef<Path>,
-        plan: &ModelPlan,
-        fingerprint: Option<&str>,
-        opts: &PagedCausalOptions,
-    ) -> Result<Self, EngineError> {
-        Ok(Self::new(PagedCausalTarget::load_from_plan(
-            model_path.as_ref(),
-            plan,
-            fingerprint,
-            opts,
-        )?))
-    }
-
-    /// Loads a Tier-1 target paired with a `DFlash2` block-diffusion drafter.
-    pub fn load_with_dflash2(
-        model_path: impl AsRef<Path>,
-        draft_path: impl AsRef<Path>,
-        opts: &PagedCausalOptions,
-        spec_cfg: SpecDecodeConfig,
-    ) -> Result<Self, EngineError> {
-        let (target, dflash2) =
-            PagedCausalTarget::load_with_dflash2(model_path.as_ref(), draft_path.as_ref(), opts)?;
-        Self::with_dflash2(target, dflash2, spec_cfg)
-    }
-
-    /// Loads a Tier-1 target paired with a 1-layer linear-chain `EAGLE-3` drafter.
-    pub fn load_with_eagle3(
-        model_path: impl AsRef<Path>,
-        draft_path: impl AsRef<Path>,
-        opts: &PagedCausalOptions,
-        spec_cfg: SpecDecodeConfig,
-    ) -> Result<Self, EngineError> {
-        Ok(Self::new(PagedCausalTarget::load_with_eagle3(
-            model_path.as_ref(),
-            draft_path.as_ref(),
-            opts,
-            spec_cfg,
-        )?))
     }
 }
 

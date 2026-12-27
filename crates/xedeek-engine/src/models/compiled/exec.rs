@@ -1,5 +1,6 @@
-//! Zero-`Box<dyn>` static [`FusedOp`] interpreter, continuous-batching `B > 1` decode, and
-//! live Level Zero mutable [`CommandListGraph`] recording/replay for [`CompiledEngine`].
+//! Zero-`Box<dyn>` static [`FusedOp`] interpreter, continuous-batching `B > 1` decode,
+//! speculative verify/commit, and live Level Zero mutable [`CommandListGraph`] recording/replay
+//! for [`CompiledEngine`].
 
 use bytemuck::{cast_slice, from_bytes};
 use xedeek_l0::{
@@ -7,16 +8,22 @@ use xedeek_l0::{
     MutableKernelArgUpdate,
 };
 
-use crate::causal_target::DevSlice;
+use crate::causal_target::{DevSlice, MAX_VERIFY_M};
+use crate::gdn::dispatch_gdn_restore_and_replay;
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::model_loader::stage_embed_to_dev;
-use crate::models::causal::{update_l1_cached_tokens, validate_batch_decode};
+use crate::models::causal::update_l1_cached_tokens;
+use crate::moe::MoePass;
 use crate::EngineError;
 
-use super::ops::{dispatch_attnres_lm_row, dispatch_fused_op, CompiledBackend};
+use super::ops::{
+    dispatch_attnres_lm_row, dispatch_fused_op, dispatch_snapshot_gdn_slot0, CompiledBackend,
+    GdnSpecRollback,
+};
 use super::{
-    args, CompiledDispatchCtx, CompiledEngine, CompiledLmMode, CompiledStaticAddrs, ExecBatch,
-    FusedOp, SparseOverrideSource, ATTNRES_IO_OUT_OFF, INKLING_UNPADDED_VOCAB,
+    args, ChannelMixerWeights, CompiledDispatchCtx, CompiledEngine, CompiledKvStore,
+    CompiledLmMode, CompiledStaticAddrs, ExecBatch, FusedOp, SparseOverrideSource,
+    ATTNRES_IO_OUT_OFF, INKLING_UNPADDED_VOCAB,
 };
 
 /// Level Zero graph replay transport actually executed by [`CompiledEngine::replay_decode_step_graph`].
@@ -29,12 +36,15 @@ pub enum ReplayPath {
 }
 
 macro_rules! dispatch_ctx {
-    ($s:expr, $addrs:expr, $batch:expr, $lm:expr, $patches:expr) => {
+    ($s:expr, $addrs:expr, $batch:expr, $lm:expr, $pass:expr, $aux:expr, $replay:expr, $patches:expr) => {
         args!(CompiledDispatchCtx; catalog: &$s.catalog, cfg: &$s.cfg, weight_arena: &mut $s.weight_arena,
             state_arena: &$s.state_arena, ws_arena: &mut $s.ws_arena, norm_weights: &$s.norm_weights,
-            layers: &$s.layers, kv_planes: &$s.kv_planes, ws: &$s.ws, addrs: $addrs,
+            layers: &$s.layers, kv: $s.kv_store.view($addrs.page_table), gdn_planes: $s.gdn_planes,
+            ws: &$s.ws, nvfp4_seq: $s.nvfp4_seq.as_ref(), addrs: $addrs,
             sparse_overrides: $s.dc_box.as_ref().map_or(SparseOverrideSource::None, SparseOverrideSource::DcBox),
             pad_k: $s.pad_k, prefill_chunk_m: $s.prefill_chunk_m, batch: $batch, lm_mode: $lm,
+            moe_pass: $pass, moe_top_p: $s.moe_top_p, moe_min_k: $s.moe_min_k, capture_aux: $aux,
+            record_gdn_replay: $replay, spec_rollback: $s.spec_rollback.as_mut(),
             attn_res: $s.attn_res.as_ref().map(super::AttnResRuntime::exec_ctx), mutable_patches: $patches)
     };
 }
@@ -45,7 +55,23 @@ pub(crate) fn execute_program<S: ComputeSink + ?Sized>(
     ctx: &mut CompiledDispatchCtx<'_>,
     sink: &mut S,
 ) -> Result<(), EngineError> {
-    let mut b = CompiledBackend::Sink(sink);
+    let mut b = CompiledBackend::Sink(sink, None);
+    ops.iter()
+        .try_for_each(|&op| dispatch_fused_op(op, ctx, &mut b))
+}
+
+#[cfg(test)]
+pub(crate) fn execute_program_with_moe<S: ComputeSink + ?Sized>(
+    ops: &[FusedOp],
+    ctx: &mut CompiledDispatchCtx<'_>,
+    sink: &mut S,
+    moe_fn: &dyn Fn(
+        &CompiledDispatchCtx<'_>,
+        &mut S,
+        &crate::moe::RoutedStep<'_>,
+    ) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let mut b = CompiledBackend::Sink(sink, Some(moe_fn));
     ops.iter()
         .try_for_each(|&op| dispatch_fused_op(op, ctx, &mut b))
 }
@@ -69,11 +95,21 @@ pub(crate) fn record_decode_step_into_sink<S: ComputeSink + ?Sized>(
 
 impl CompiledEngine {
     fn static_addrs(&self) -> CompiledStaticAddrs {
+        let base_cos = self
+            .static_bufs
+            .first()
+            .map_or(0, DeviceBuffer::device_addr);
+        let base_sin = self.static_bufs.get(1).map_or(0, DeviceBuffer::device_addr);
+        let mut rope_addrs_per_slot = [(base_cos, base_sin); MAX_VERIFY_M];
+        for (dst, mm) in rope_addrs_per_slot.iter_mut().zip(&self.slot_multimodal) {
+            if let Some(m) = mm.as_ref() {
+                *dst = m.rope_addrs();
+            }
+        }
         args!(CompiledStaticAddrs;
-            rope_cos: self.static_bufs.first().map_or(0, DeviceBuffer::device_addr),
-            rope_sin: self.static_bufs.get(1).map_or(0, DeviceBuffer::device_addr),
+            rope_addrs_per_slot: rope_addrs_per_slot,
             page_table: self.static_bufs.get(2).map_or(0, DeviceBuffer::device_addr),
-            slot_table: self.moe_exec.d_slot_table_addr())
+            slot_table: self.moe_exec.as_ref().map_or(0, crate::moe::MoeExecutor::d_slot_table_addr))
     }
 
     fn live_arena_ids(&self) -> [xedeek_l0::ArenaId; 3] {
@@ -84,7 +120,12 @@ impl CompiledEngine {
         ]
     }
 
-    fn stage_tokens_embed(&mut self, tokens: &[i32]) -> Result<(), EngineError> {
+    fn stage_tokens_embed(
+        &mut self,
+        slot: usize,
+        pos_start: usize,
+        tokens: &[i32],
+    ) -> Result<(), EngineError> {
         let (h, m, list) = (
             self.cfg.hidden_size as usize,
             tokens.len(),
@@ -116,6 +157,21 @@ impl CompiledEngine {
                 &[],
             )?);
         }
+        if pos_start != usize::MAX {
+            if let Some(mm) = self.slot_multimodal.get(slot).and_then(Option::as_ref) {
+                return mm.stage_1stream_to_dev(
+                    &self.embed_tokens_f16,
+                    self.cfg.vocab_size,
+                    h,
+                    tokens,
+                    pos_start,
+                    &mut self.h_embed_stage,
+                    &mut self.ws_arena,
+                    list,
+                    self.ws.d_residual,
+                );
+            }
+        }
         stage_embed_to_dev(
             &self.embed_tokens_f16,
             self.cfg.vocab_size,
@@ -132,14 +188,35 @@ impl CompiledEngine {
         &mut self,
         batch: ExecBatch<'_>,
         lm: CompiledLmMode,
+        pass: MoePass,
+        capture_aux: bool,
+        record_replay: bool,
     ) -> Result<(), EngineError> {
         let (addrs, ops) = (self.static_addrs(), self.program.ops_for_m(batch.m()));
-        let mut dctx = dispatch_ctx!(self, addrs, batch, lm, None);
-        let mut backend: CompiledBackend<'_> =
-            CompiledBackend::Live(&mut self.runtime, &mut self.moe_exec);
+        let mut dctx = dispatch_ctx!(
+            self,
+            addrs,
+            batch,
+            lm,
+            pass,
+            capture_aux,
+            record_replay,
+            None
+        );
+        let mut backend: CompiledBackend<'_> = CompiledBackend::Live(
+            &mut self.runtime,
+            self.moe_exec.as_mut(),
+            &mut self.aux,
+            &mut self.total_layer_tokens,
+        );
         ops.iter()
             .try_for_each(|&op| dispatch_fused_op(op, &mut dctx, &mut backend))?;
-        self.moe_exec.flush_and_save(None)
+        if let Some(mx) = self.moe_exec.as_mut() {
+            if !matches!(self.kv_store, CompiledKvStore::Paged(_)) {
+                mx.flush_and_save(None)?;
+            }
+        }
+        Ok(())
     }
 
     fn record_m1_graph_inner(
@@ -169,7 +246,16 @@ impl CompiledEngine {
                 pos_start: pos,
             },
         );
-        let mut dctx = dispatch_ctx!(self, addrs, batch, lm, mutable.then_some(&mut patches));
+        let mut dctx = dispatch_ctx!(
+            self,
+            addrs,
+            batch,
+            lm,
+            MoePass::Decode,
+            false,
+            false,
+            mutable.then_some(&mut patches)
+        );
         let bindings = record_decode_step_into_sink(self.program.ops_for_m(1), &mut dctx, graph)?;
         for &id in bindings.bound_ids() {
             graph.bind_arena_id(id);
@@ -193,7 +279,12 @@ impl CompiledEngine {
         if !self.graph_replay.policy().should_replay_live()
             || self.attn_res.is_some()
             || self.dc_box.is_some()
-            || self.moe_exec.runtime_meta().0 < self.cfg.moe.num_experts as usize
+            || self.cfg.head_dim != 64
+            || matches!(self.kv_store, CompiledKvStore::Paged(_))
+            || self
+                .moe_exec
+                .as_ref()
+                .is_some_and(|m| m.runtime_meta().0 < self.cfg.moe.num_experts as usize)
             || self
                 .program
                 .ops_for_m(1)
@@ -403,13 +494,17 @@ impl CompiledEngine {
         }
     }
 
+    fn std_lm_row_elems(&self) -> usize {
+        self.pad_k.max(self.cfg.hidden_size as usize)
+    }
+
     pub(crate) fn forward_chunk_slot(
         &mut self,
         slot: usize,
         tokens: &[i32],
         pos_start: usize,
-        compute_last: bool,
-        want_logits: bool,
+        (compute_last, want_logits, capture_aux): (bool, bool, bool),
+        pass: MoePass,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
         let m = tokens.len();
         if m == 0
@@ -421,10 +516,14 @@ impl CompiledEngine {
                 "forward_chunk_slot invalid slot={slot} m={m} pos={pos_start}"
             )));
         }
+        self.ensure_mrope_pos_slot(slot, pos_start + m)?;
+        if let CompiledKvStore::Paged(kv) = &mut self.kv_store {
+            kv.ensure_tokens_slot(slot, self.runtime.compute()?, pos_start + m)?;
+        }
         if self.attn_res.is_some() && pos_start == 0 {
             self.reset_slot_sconv_rings(slot)?;
         }
-        self.stage_tokens_embed(tokens)?;
+        self.stage_tokens_embed(slot, pos_start, tokens)?;
         let lm = if compute_last {
             CompiledLmMode::LastOnly {
                 write_logits_f32: want_logits,
@@ -432,8 +531,14 @@ impl CompiledEngine {
         } else {
             CompiledLmMode::Skip
         };
-        if m != 1 || !self.try_run_mutable_graph_m1(slot, pos_start, lm)? {
-            self.run_on_compute(ExecBatch::Single { slot, m, pos_start }, lm)?;
+        if m != 1 || capture_aux || !self.try_run_mutable_graph_m1(slot, pos_start, lm)? {
+            self.run_on_compute(
+                ExecBatch::Single { slot, m, pos_start },
+                lm,
+                pass,
+                capture_aux,
+                false,
+            )?;
         }
         let st = &mut self.slots[slot];
         if pos_start == 0 {
@@ -447,29 +552,209 @@ impl CompiledEngine {
             if let Some(ar) = self.attn_res.as_mut() {
                 ar.l1_slots[slot].0.record_prefill(pos_start, tokens, None);
             }
+            self.last_slot_argmax[slot] = None;
             return Ok((0, None));
         }
-        if self.attn_res.is_some() {
+        let out = if self.attn_res.is_some() {
             let out = self.read_attnres_output(want_logits)?;
             if let Some(ar) = self.attn_res.as_mut() {
-                let l1 = &mut ar.l1_slots[slot].0;
                 if m == 1 {
-                    l1.record_decode(pos_start, tokens[0], out.0);
+                    ar.l1_slots[slot]
+                        .0
+                        .record_decode(pos_start, tokens[0], out.0);
                 } else {
-                    l1.record_prefill(pos_start, tokens, Some(out.0));
+                    ar.l1_slots[slot]
+                        .0
+                        .record_prefill(pos_start, tokens, Some(out.0));
                 }
             }
-            return Ok(out);
+            out
+        } else {
+            let lm_in = self
+                .std_lm_slice(1)
+                .as_typed_ref::<u16>(&self.ws_arena, self.std_lm_row_elems())?;
+            let list = self.runtime.compute()?;
+            self.lm_head
+                .as_mut()
+                .ok_or_else(|| EngineError::Runtime("missing LmHead".into()))?
+                .forward_last_token(&self.catalog, list, lm_in, want_logits)?
+        };
+        self.last_slot_argmax[slot] = Some((pos_start + m, out.0));
+        Ok(out)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared Top-64 prefill_aux and verify_batch execution path"
+    )]
+    pub(crate) fn forward_topk64(
+        &mut self,
+        tokens: &[i32],
+        pos_start: usize,
+        pass: MoePass,
+        aux_layer_ids: &[u32],
+        capture_aux: bool,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<u64, EngineError> {
+        let m = tokens.len();
+        if !(1..=MAX_VERIFY_M).contains(&m) || pos_start + m > self.max_ctx {
+            return Err(EngineError::Runtime(format!(
+                "CompiledEngine verify_batch invalid m={m}, pos={pos_start}"
+            )));
         }
+        self.ensure_mrope_pos_slot(0, pos_start + m)?;
+        let do_aux = capture_aux && !aux_layer_ids.is_empty();
+        if do_aux {
+            let ctx = self.runtime.context().clone();
+            self.aux.ensure_allocated(
+                &ctx,
+                MAX_VERIFY_M,
+                aux_layer_ids,
+                self.cfg.hidden_size as usize,
+                self.layers.len() + 1,
+            )?;
+        }
+        let record_replay = pass == MoePass::Verify && self.num_gdn_layers > 0;
+        if record_replay {
+            if self.spec_rollback.is_none() {
+                let ctx = self.runtime.context().clone();
+                self.spec_rollback = Some(GdnSpecRollback::allocate(
+                    &ctx,
+                    self.runtime.compute()?,
+                    &self.cfg,
+                    &self.layers,
+                    self.num_gdn_layers,
+                )?);
+            }
+            self.snapshot_gdn_slot0()?;
+        }
+        if let CompiledKvStore::Paged(kv) = &mut self.kv_store {
+            kv.ensure_tokens_slot(0, self.runtime.compute()?, pos_start + m)?;
+        }
+        self.stage_tokens_embed(0, pos_start, tokens)?;
+        self.run_on_compute(
+            ExecBatch::Single {
+                slot: 0,
+                m,
+                pos_start,
+            },
+            CompiledLmMode::AllRows,
+            pass,
+            do_aux,
+            record_replay,
+        )?;
         let lm_in = self
-            .std_lm_slice(1)
-            .as_typed_ref::<u16>(&self.ws_arena, self.pad_k)?;
+            .std_lm_slice(m)
+            .as_typed_ref::<u16>(&self.ws_arena, m * self.std_lm_row_elems())?;
         let list = self.runtime.compute()?;
-        let lmh = self
-            .lm_head
+        self.lm_head
             .as_mut()
-            .ok_or_else(|| EngineError::Runtime("missing LmHead".into()))?;
-        lmh.forward_last_token(&self.catalog, list, lm_in, want_logits)
+            .ok_or_else(|| EngineError::Runtime("missing LmHead".into()))?
+            .forward_verify_topk64(&self.catalog, list, lm_in, m, out_vals, out_ids)?;
+        if pass == MoePass::Verify {
+            (self.last_verify_pos_start, self.last_verify_m) = (pos_start, m);
+        }
+        self.last_slot_argmax[0] = out_ids
+            .get((m - 1) * LM_VERIFY_TOPK)
+            .copied()
+            .map(|tok| (pos_start + m, tok));
+        Ok(self.aux.addr())
+    }
+
+    fn gdn_slot0_addrs(&self) -> Result<(u64, u64), EngineError> {
+        let [c_id, r_id] = self
+            .gdn_planes
+            .ok_or_else(|| EngineError::Runtime("missing GDN planes".into()))?;
+        let oob = || EngineError::Runtime("missing GDN slot 0".into());
+        Ok((
+            self.state_arena.slice(c_id, 0).ok_or_else(oob)?.addr(),
+            self.state_arena.slice(r_id, 0).ok_or_else(oob)?.addr(),
+        ))
+    }
+
+    fn snapshot_gdn_slot0(&mut self) -> Result<(), EngineError> {
+        let Some(rb) = self
+            .spec_rollback
+            .as_ref()
+            .filter(|_| self.gdn_planes.is_some())
+        else {
+            return Ok(());
+        };
+        let (dst, src) = (
+            (rb.d_conv_snap.device_addr(), rb.d_rec_snap.device_addr()),
+            self.gdn_slot0_addrs()?,
+        );
+        dispatch_snapshot_gdn_slot0(
+            &self.catalog,
+            self.runtime.compute()?,
+            &self.cfg,
+            self.num_gdn_layers,
+            src,
+            dst,
+        )
+    }
+
+    fn replay_gdn_slot0(&mut self, n_valid: usize) -> Result<(), EngineError> {
+        let (conv0, rec0) = self.gdn_slot0_addrs()?;
+        let rb = self
+            .spec_rollback
+            .as_ref()
+            .ok_or_else(|| EngineError::Runtime("missing GdnSpecRollback".into()))?;
+        let states = (
+            rb.d_conv_snap.device_addr(),
+            rb.d_rec_snap.device_addr(),
+            conv0,
+            rec0,
+        );
+        let replay = (
+            rb.d_replay_qkv.device_addr(),
+            rb.d_replay_a.device_addr(),
+            rb.d_replay_b.device_addr(),
+            rb.d_layer_ptrs.device_addr(),
+        );
+        dispatch_gdn_restore_and_replay(
+            &self.catalog,
+            self.runtime.compute()?,
+            &self.cfg,
+            self.num_gdn_layers,
+            states,
+            replay,
+            (n_valid, self.last_verify_pos_start),
+        )
+    }
+
+    pub(crate) fn commit_verify(&mut self, n_valid: usize) -> Result<(), EngineError> {
+        let prev_m = self.last_verify_m;
+        if n_valid > prev_m {
+            return Err(EngineError::Runtime(format!(
+                "commit_verify n_valid={n_valid} > last_verify_m={prev_m}"
+            )));
+        }
+        let end = self.last_verify_pos_start + n_valid;
+        if let CompiledKvStore::Paged(kv) = &mut self.kv_store {
+            kv.truncate_to_tokens(end);
+        }
+        if let Some(dc) = self.dc_box.as_mut() {
+            dc.truncate_and_clear(end);
+        }
+        self.last_verify_m = n_valid;
+        if n_valid < prev_m && self.num_gdn_layers > 0 {
+            self.replay_gdn_slot0(n_valid)?;
+        }
+        if let Some(moe_exec) = self.moe_exec.as_mut() {
+            let (layers, moe_indices) = (&self.layers, &self.moe_layer_indices);
+            moe_exec.commit_verify_routes(
+                n_valid,
+                &mut self.weight_arena,
+                &mut self.runtime,
+                |i| match layers[moe_indices[i]].channel_mixer {
+                    ChannelMixerWeights::Moe(ref m) => m.experts,
+                    ChannelMixerWeights::Dense(_) => unreachable!("moe_layer_indices invariant"),
+                },
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn forward_batch_decode(
@@ -480,18 +765,34 @@ impl CompiledEngine {
         out_vals: &mut [f32],
         out_ids: &mut [i32],
     ) -> Result<(), EngineError> {
-        let b = validate_batch_decode(
-            "CompiledEngine",
-            slots,
-            tokens,
-            positions,
-            self.max_slots,
-            self.max_ctx,
-        )?;
-        self.stage_tokens_embed(tokens)?;
+        let b = slots.len();
+        if b == 0
+            || b > self.max_slots
+            || tokens.len() != b
+            || positions.len() != b
+            || slots.iter().any(|&s| s >= self.max_slots)
+            || positions.iter().any(|&p| p >= self.max_ctx)
+        {
+            return Err(EngineError::Runtime(format!(
+                "CompiledEngine batch_decode invalid b={b}"
+            )));
+        }
+        for (&slot, &pos) in slots.iter().zip(positions) {
+            self.ensure_mrope_pos_slot(slot, pos + 1)?;
+        }
+        if let CompiledKvStore::Paged(kv) = &mut self.kv_store {
+            let list = self.runtime.compute()?;
+            for i in 0..b {
+                kv.ensure_tokens_slot(slots[i], list, positions[i] + 1)?;
+            }
+        }
+        self.stage_tokens_embed(0, usize::MAX, tokens)?;
         self.run_on_compute(
             ExecBatch::Multi { slots, positions },
             CompiledLmMode::AllRows,
+            MoePass::Decode,
+            false,
+            false,
         )?;
         for i in 0..b {
             let st = &mut self.slots[slots[i]];
@@ -514,7 +815,7 @@ impl CompiledEngine {
         }
         let lm_in = self
             .std_lm_slice(b)
-            .as_typed_ref::<u16>(&self.ws_arena, b * self.pad_k)?;
+            .as_typed_ref::<u16>(&self.ws_arena, b * self.std_lm_row_elems())?;
         let list = self.runtime.compute()?;
         let lmh = self
             .lm_head

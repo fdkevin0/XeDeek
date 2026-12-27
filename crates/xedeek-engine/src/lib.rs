@@ -2,7 +2,7 @@
 //!
 //! Covers host preparation (`policy`, `kv::paged`, `kv::nvme`, `arena_upload`, `prefix_cache`,
 //! `spec_driver`) and heterogeneous Intel Arc Level Zero GPU + CPU MoE execution across
-//! `flash_next`, `paged_causal`, `nemochonk`, `compiled`, and offline `cpu_ref`.
+//! `flash_next`, `nemochonk`, `compiled`, and offline `cpu_ref`.
 //!
 //! # Example
 //!
@@ -55,9 +55,9 @@ pub(crate) mod spec_driver;
 pub mod state;
 pub(crate) mod telemetry;
 
-pub use models::{compiled, cpu_ref, nemochonk, paged_causal};
+pub use models::{compiled, cpu_ref, nemochonk};
 
-pub use causal_actor::{CompiledRunner, ManagedCausalEngine, NemoChonkRunner, PagedCausalRunner};
+pub use causal_actor::{CompiledRunner, ManagedCausalEngine, NemoChonkRunner};
 pub use causal_target::{
     CausalTarget, CustomSpecOutput, DevSlice, ParityOutput, PrefixRestore, SpeculativeStats,
     MAX_VERIFY_M,

@@ -246,7 +246,7 @@ pub(crate) fn dispatch_swa_rel_attn<S: ComputeSink + ?Sized>(
         (in_q, in_q)
     };
     let (d_k, d_v) = (ctx.ws.d_kv_proj, ctx.ws.d_kv_proj.offset_bytes(m * kvd * 2));
-    let (qrgs, lk) = (gqa_w.qkv.out_features, LoopKernels::new(ctx.catalog));
+    let (qrgs, lk) = (gqa_w.qkv_out, LoopKernels::new(ctx.catalog));
     sink.set_profile_tag(OP_TAG_ATTN_GQA);
     let all_w4 = [gqa_w.qkv.quant, alw.wk.quant, alw.wv.quant]
         .into_iter()
@@ -259,7 +259,7 @@ pub(crate) fn dispatch_swa_rel_attn<S: ComputeSink + ?Sized>(
         lk.inkling_qrgs_kv_w4a16(sink, &p, qrgs, kvd as i32, h as i32)?;
     } else {
         for (w, io) in [
-            (gqa_w.qkv, (in_q, ctx.ws.d_qkv)),
+            (gqa_w.qkv_as_linear(), (in_q, ctx.ws.d_qkv)),
             (alw.wk, (in_k, d_k)),
             (alw.wv, (in_v, d_v)),
         ] {
@@ -274,7 +274,7 @@ pub(crate) fn dispatch_swa_rel_attn<S: ComputeSink + ?Sized>(
     let max_kv = ar.visit_kv_slots[v as usize] as i32;
     for i in 0..m {
         let (slot, pos) = ctx.batch.slot_pos_at(i);
-        let kv = ctx.kv_planes[v as usize].resolve(ctx.state_arena, slot)?;
+        let kv = ctx.kv.resolve(ctx.state_arena, v as usize, slot)?;
         let rings = ar.ring_planes[v as usize].resolve(ctx.state_arena, slot)?;
         let p = pod!(InklingAttnPrepStoreQ8Params;
             qrgs = ctx.ws.d_qkv.offset_bytes(i * qrgs as usize * 2).addr(), k_proj = d_k.offset_bytes(i * kvd * 2).addr(),
@@ -282,7 +282,7 @@ pub(crate) fn dispatch_swa_rel_attn<S: ComputeSink + ?Sized>(
             in_v = opt(is_g, in_v.addr() + (i * h * 2) as u64), k_sconv_w = alw.sconv[1].addr(), v_sconv_w = alw.sconv[2].addr(),
             k_sconv_proj = opt(is_g, alw.sconv[3].addr()), v_sconv_proj = opt(is_g, alw.sconv[4].addr()),
             k_ring = rings[2].addr(), v_ring = rings[3].addr(), q_clip_scale = alw.rel[0].addr(), rel_clip_scale = alw.rel[1].addr(),
-            k_cache = kv[0].addr(), k_scales = kv[1].addr(), v_cache = kv[2].addr(), v_scales = kv[3].addr(),
+            k_cache = kv.k_pages, k_scales = kv.k_scales, v_cache = kv.v_pages, v_scales = kv.v_scales,
             num_heads = nh, num_kv_heads = nkv, head_dim = cfg.head_dim as i32, d_rel = d_rel, hidden = h as i32,
             max_kv_slots = max_kv, pos_imm = pos as i32, qk_clip = cfg.mixer.qk_clip, rel_clip = cfg.mixer.rel_pos_clip, eps = cfg.rms_norm_eps);
         lk.inkling_attn_prep_store_q8(sink, &p, is_g)?;
@@ -295,11 +295,11 @@ pub(crate) fn dispatch_swa_rel_attn<S: ComputeSink + ?Sized>(
     } = ctx.batch
     {
         if sm > 1 {
-            let kv = ctx.kv_planes[v as usize].resolve(ctx.state_arena, slot)?;
+            let kv = ctx.kv.resolve(ctx.state_arena, v as usize, slot)?;
             let qa = ctx.ws.d_qkv.addr();
             let p = pod!(SwaAttnVerifyParams;
                 q_in = qa, r_in = qa + (qd * 2) as u64, gate_in = qa + ((qd + r_dim) * 2) as u64,
-                k_cache = kv[0].addr(), v_cache = kv[2].addr(), k_scales = kv[1].addr(), v_scales = kv[3].addr(),
+                k_cache = kv.k_pages, v_cache = kv.v_pages, k_scales = kv.k_scales, v_scales = kv.v_scales,
                 rel_logits_proj = alw.rel[2].addr(), sinks = qa + ((2 * qd + r_dim) * 2) as u64, out = ctx.ws.d_attn_out.addr(),
                 num_heads = nh, pos_start = pos_start as i32, swa_window = eff_swa,
                 q_stride = qrgs, r_stride = qrgs, gate_stride = qrgs, sinks_stride = qrgs,
@@ -309,11 +309,11 @@ pub(crate) fn dispatch_swa_rel_attn<S: ComputeSink + ?Sized>(
     }
     for i in 0..m {
         let (slot, pos) = ctx.batch.slot_pos_at(i);
-        let kv = ctx.kv_planes[v as usize].resolve(ctx.state_arena, slot)?;
+        let kv = ctx.kv.resolve(ctx.state_arena, v as usize, slot)?;
         let qa = ctx.ws.d_qkv.offset_bytes(i * qrgs as usize * 2).addr();
         let p = pod!(SwaAttnDecodeParams;
             q_in = qa, r_in = qa + (qd * 2) as u64, gate_in = qa + ((qd + r_dim) * 2) as u64,
-            k_cache = kv[0].addr(), v_cache = kv[2].addr(), k_scales = kv[1].addr(), v_scales = kv[3].addr(),
+            k_cache = kv.k_pages, v_cache = kv.v_pages, k_scales = kv.k_scales, v_scales = kv.v_scales,
             rel_logits_proj = alw.rel[2].addr(), sinks = qa + ((2 * qd + r_dim) * 2) as u64,
             out = ctx.ws.d_attn_out.offset_bytes(i * qd as usize * 2).addr(), pos_imm = pos as i32, swa_window = eff_swa,
             d_rel = d_rel, max_kv_slots = max_kv, rel_ext = alw.rel_dims[0], is_global = u32::from(is_g));

@@ -91,14 +91,14 @@ impl CompiledHarness {
                 norm_weights.push(w.s());
                 norm_weights.push(w.s());
                 CompiledLayerWeights {
-                    token_mixer: TokenMixerWeights::Gqa(GqaLayerWeights {
-                        qkv: w.lin(q, qkvd, 384),
-                        qkv_bias: w.s(),
-                        o_proj: w.lin(q, 320, qd),
-                        o_bias: w.s(),
-                        sinks: w.s(),
+                    token_mixer: TokenMixerWeights::Gqa(GqaLayerWeights::from_linear_qkv(
+                        w.lin(q, qkvd, 384),
+                        w.s(),
+                        w.lin(q, 320, qd),
+                        w.s(),
+                        w.s(),
                         window,
-                    }),
+                    )),
                     channel_mixer: ChannelMixerWeights::Moe(MoeLayerWeights {
                         router_w: w.s(),
                         router_bias: w.s(),
@@ -115,12 +115,12 @@ impl CompiledHarness {
 
         let fp = 256usize.div_ceil(KV_PAGE_TOKENS);
         let (rope_cos, rope_sin) = env.rope(256, COMPILED_HEAD_DIM_GQA64, 2);
-        let addrs = CompiledStaticAddrs {
+        let addrs = CompiledStaticAddrs::uniform(
             rope_cos,
             rope_sin,
-            page_table: env.alloc("pt", (fp * 4) as u64),
-            slot_table: env.alloc("st", (2 * 8 * 2) as u64),
-        };
+            env.alloc("pt", (fp * 4) as u64),
+            env.alloc("st", (2 * 8 * 2) as u64),
+        );
         let sparse_overrides = vec![None; program.num_visits() * max_slots];
         Self {
             env,
@@ -152,25 +152,15 @@ impl CompiledHarness {
         } else {
             SparseOverrideSource::None
         };
-        let mut ctx = CompiledDispatchCtx {
-            catalog: &self.env.catalog,
-            cfg: &self.cfg,
-            weight_arena: &mut self.weight_arena,
-            state_arena: &self.state_arena,
-            ws_arena: &mut self.ws_arena,
-            norm_weights: &self.norm_weights,
-            layers: &self.layers,
-            kv_planes: &self.kv_planes,
-            ws: &self.ws,
-            addrs: self.addrs,
-            sparse_overrides,
-            pad_k: 384,
-            prefill_chunk_m: 16,
-            batch,
-            lm_mode,
-            attn_res: None,
-            mutable_patches: patches,
-        };
+        let mut ctx = args!(CompiledDispatchCtx;
+            catalog: &self.env.catalog, cfg: &self.cfg, weight_arena: &mut self.weight_arena,
+            state_arena: &self.state_arena, ws_arena: &mut self.ws_arena, norm_weights: &self.norm_weights,
+            layers: &self.layers, kv: CompiledKvView::Arena { kv_planes: &self.kv_planes, page_table: self.addrs.page_table, kv_quant: KvQuantMode::Q8_0 },
+            gdn_planes: None, ws: &self.ws, nvfp4_seq: None, addrs: self.addrs, sparse_overrides: sparse_overrides,
+            pad_k: 384, prefill_chunk_m: 16, batch: batch, lm_mode: lm_mode,
+            moe_pass: if batch.m() == 1 { MoePass::Decode } else { MoePass::Prefill },
+            moe_top_p: 1.0, moe_min_k: self.cfg.moe.num_experts_per_tok as i32,
+            capture_aux: false, record_gdn_replay: false, spec_rollback: None, attn_res: None, mutable_patches: patches);
         record_decode_step_into_sink(ops, &mut ctx, &mut self.env.sink)
     }
 
@@ -699,6 +689,7 @@ fn eval_compiled_op_step(
             );
         }
         FusedOp::DenseMlp { .. }
+        | FusedOp::GdnRecurrent { .. }
         | FusedOp::LoopPassPrep(..)
         | FusedOp::AttnResDepthNorm(..)
         | FusedOp::SwaRelAttn { .. }
@@ -885,8 +876,14 @@ fn compiled_engine_rewind_keep_l2_nvme_dc_box_profiler_and_graph_bindings() {
     );
 
     // 4. OpProfiler per-token bytes accounting covers all active op classes.
-    let bytes =
-        compute_compiled_op_bytes(&h.cfg, &h.norm_weights, &h.layers, (4096, 256), 64, None);
+    let bytes = compute_compiled_op_bytes(
+        &h.cfg,
+        &h.norm_weights,
+        &h.layers,
+        (4096, 256, None, None),
+        64,
+        None,
+    );
     assert!(bytes[OpClass::NormResidual as usize] > 0);
     assert!(bytes[OpClass::AttnGqa as usize] > 0);
     assert!(bytes[OpClass::MoeRouterPack as usize] > 0);
@@ -1063,12 +1060,7 @@ impl AttnResHarness {
             layers.push(lw);
             ar_layers.push(ar);
         }
-        let addrs = CompiledStaticAddrs {
-            rope_cos: 0,
-            rope_sin: 0,
-            page_table: 0,
-            slot_table: env.alloc("ar_st", (4 * 128 * 2) as u64),
-        };
+        let addrs = CompiledStaticAddrs::uniform(0, 0, 0, env.alloc("ar_st", (4 * 128 * 2) as u64));
         Self {
             env,
             cfg,
@@ -1098,25 +1090,14 @@ impl AttnResHarness {
             moe_top_p: 0.9,
             moe_min_k: 1,
         };
-        let mut ctx = CompiledDispatchCtx {
-            catalog: &self.env.catalog,
-            cfg: &self.cfg,
-            weight_arena: &mut self.weight_arena,
-            state_arena: &self.state_arena,
-            ws_arena: &mut self.ws_arena,
-            norm_weights: &[],
-            layers: &self.layers,
-            kv_planes: &self.kv_planes,
-            ws: &self.ws,
-            addrs: self.addrs,
-            sparse_overrides: SparseOverrideSource::None,
-            pad_k: 0,
-            prefill_chunk_m: 16,
-            batch,
-            lm_mode,
-            attn_res: Some(ar),
-            mutable_patches: None,
-        };
+        let mut ctx = args!(CompiledDispatchCtx;
+            catalog: &self.env.catalog, cfg: &self.cfg, weight_arena: &mut self.weight_arena,
+            state_arena: &self.state_arena, ws_arena: &mut self.ws_arena, norm_weights: &[],
+            layers: &self.layers, kv: CompiledKvView::Arena { kv_planes: &self.kv_planes, page_table: 0, kv_quant: KvQuantMode::Q8_0 },
+            gdn_planes: None, ws: &self.ws, nvfp4_seq: None, addrs: self.addrs,
+            sparse_overrides: SparseOverrideSource::None, pad_k: 0, prefill_chunk_m: 16, batch: batch,
+            lm_mode: lm_mode, moe_pass: MoePass::Decode, moe_top_p: 0.9, moe_min_k: 1,
+            capture_aux: false, record_gdn_replay: false, spec_rollback: None, attn_res: Some(ar), mutable_patches: None);
         execute_program(ops, &mut ctx, &mut self.env.sink)
     }
 
@@ -1237,8 +1218,14 @@ fn verify_attnres_graph_bindings(h: &mut AttnResHarness) {
             ws_arena: &mut h.ws_arena,
             norm_weights: &[],
             layers: &h.layers,
-            kv_planes: &h.kv_planes,
+            kv: CompiledKvView::Arena {
+                kv_planes: &h.kv_planes,
+                page_table: 0,
+                kv_quant: KvQuantMode::Q8_0,
+            },
+            gdn_planes: None,
             ws: &h.ws,
+            nvfp4_seq: None,
             addrs: h.addrs,
             sparse_overrides: SparseOverrideSource::None,
             pad_k: 0,
@@ -1251,6 +1238,12 @@ fn verify_attnres_graph_bindings(h: &mut AttnResHarness) {
             lm_mode: CompiledLmMode::LastOnly {
                 write_logits_f32: false,
             },
+            moe_pass: MoePass::Decode,
+            moe_top_p: 0.9,
+            moe_min_k: 1,
+            capture_aux: false,
+            record_gdn_replay: false,
+            spec_rollback: None,
             attn_res: Some(ar),
             mutable_patches: None,
         };
@@ -1346,7 +1339,7 @@ fn compiled_attnres_strict_decode_prefill_batch_l1_nvme_profiler_k8v4() {
         &h.cfg,
         &[],
         &h.layers,
-        (h.globals.lm_head.vram_bytes(), 256),
+        (h.globals.lm_head.vram_bytes(), 256, None, None),
         32,
         Some((&h.globals, &h.ar_layers, &h.visit_kv_slots, &h.program)),
     );

@@ -93,7 +93,7 @@ fn build_plan(
 }
 
 #[test]
-fn paged_causal_pure_and_hybrid_gdn_derive_rewind_and_rollback() {
+fn compiled_pure_and_hybrid_gdn_derive_rewind_and_rollback() {
     let pure_plan = build_plan(
         vec![
             (gqa_mixer(4, 128, AttnWindow::Full, false), dense_mlp()),

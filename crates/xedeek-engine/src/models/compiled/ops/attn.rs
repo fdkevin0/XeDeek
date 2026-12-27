@@ -1,8 +1,15 @@
-//! Stateless attention primitive dispatchers (GQA-64 + mutable decode arg patch descriptors).
+//! Stateless GQA attention primitive dispatchers covering `head_dim ∈ {64, 128, 256}`,
+//! `KvQuantMode::{Q8_0, Q4_0, K8V4}`, optional `attn_gate`, per-slot M-RoPE, `DC-Box` sparse
+//! page tables, and mutable `M == 1` decode patch descriptors.
 
-use xedeek_l0::{ComputeSink, Gqa64SinkKernels, Gqa64SinkParams, QkvBiasRopeKvwrite64Params};
+use xedeek_core::AttnGateType;
+use xedeek_l0::{
+    AttnKernels, ComputeSink, FusedQknormRopeKvwriteParams, Gqa64SinkKernels, Gqa64SinkParams,
+    GqaFlashDecodeParams, GqaXmxPrefill128Params, PagedKvBufs, QkvBiasRopeKvwrite64Params,
+};
 
 use crate::causal_target::DevSlice;
+use crate::kv::paged::{dispatch_gqa_256, dispatch_qknorm_prope_kvwrite};
 use crate::telemetry::op_profiler::OP_TAG_ATTN_GQA;
 use crate::EngineError;
 
@@ -57,32 +64,114 @@ fn capture_patch<S: ComputeSink + ?Sized>(
     Ok(())
 }
 
+pub(crate) fn dispatch_qkv_proj<S: ComputeSink + ?Sized>(
+    ctx: &mut CompiledDispatchCtx<'_>,
+    sink: &mut S,
+    (l, src, dst): (u16, DevSlice, DevSlice),
+) -> Result<(), EngineError> {
+    let (gw, m) = (*ctx.layers[l as usize].gqa(l)?, ctx.batch.m() as i32);
+    if ctx.cfg.head_dim == 64 {
+        return Ok(gw.qkv_as_linear().linear_f16(
+            ctx.catalog,
+            sink,
+            ctx.weight_arena,
+            ctx.ws_arena,
+            (src, dst),
+            m,
+        )?);
+    }
+    gw.qkv.dispatch_arena(
+        ctx.catalog,
+        ctx.weight_arena,
+        ctx.ws_arena,
+        sink,
+        src,
+        dst,
+        ctx.ws.d_qkv_planar,
+        m,
+        ctx.cfg.q_dim() as i32,
+        ctx.cfg.kv_dim() as i32,
+        ctx.cfg.hidden_size as i32,
+    )?;
+    if let Some(g) = gw.gate {
+        g.linear_f16(
+            ctx.catalog,
+            sink,
+            ctx.weight_arena,
+            ctx.ws_arena,
+            (src, ctx.ws.d_attn_gate),
+            m,
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn dispatch_kv_write<S: ComputeSink + ?Sized>(
     ctx: &mut CompiledDispatchCtx<'_>,
     sink: &mut S,
-    (l, v, qkv, q_rot, cap): (u16, u16, DevSlice, DevSlice, i32),
+    (l, kv_idx, qkv, q_rot, cap): (u16, u16, DevSlice, DevSlice, i32),
 ) -> Result<(), EngineError> {
-    let (gw, qd, qkvd) = (
-        ctx.layers[l as usize].gqa(l)?,
-        ctx.cfg.q_dim() as usize,
-        ctx.cfg.qkv_dim() as usize,
+    let (gw, c, m) = (*ctx.layers[l as usize].gqa(l)?, ctx.cfg, ctx.batch.m());
+    let (qd, qkvd, (iters, per_m), kv_q) = (
+        c.q_dim() as usize,
+        c.qkv_dim() as usize,
+        ctx.batch.iters_per_m(),
+        ctx.kv.kv_quant(),
     );
-    let (gqa, (iters, per_m)) = (Gqa64SinkKernels::new(ctx.catalog), ctx.batch.iters_per_m());
+    let (nh, nkv) = (c.num_attention_heads as i32, c.num_key_value_heads as i32);
+    let (qkv_b, qrot_b) = (
+        qkv.checked_addr(ctx.ws_arena, m * qkvd * 2)?,
+        q_rot.checked_addr(ctx.ws_arena, m * qd * 2)?,
+    );
     for i in 0..iters {
         let (slot, pos) = ctx.batch.slot_pos_at(i);
-        let kv = ctx.kv_planes[v as usize].resolve(ctx.state_arena, slot)?;
-        let p = pod!(QkvBiasRopeKvwrite64Params;
-            qkv = qkv.offset_bytes(i * qkvd * 2).addr(), qkv_bias = gw.qkv_bias.opt_addr().unwrap_or(0),
-            rope_cos = ctx.addrs.rope_cos, rope_sin = ctx.addrs.rope_sin, q_out = q_rot.offset_bytes(i * qd * 2).addr(),
-            k_pages = kv[0].addr(), k_scales = kv[1].addr(), v_pages = kv[2].addr(), v_scales = kv[3].addr(),
-            page_table = ctx.addrs.page_table, pos_start = pos as i32, n_heads = ctx.cfg.num_attention_heads as i32,
-            n_kv = ctx.cfg.num_key_value_heads as i32, swa_ring_cap = cap);
-        if per_m == 1 {
-            capture_patch(&mut ctx.mutable_patches, sink, |cmd_id| {
-                MutableDecodePatch::KvWrite64 { cmd_id, base: p }
-            })?;
+        let kv = ctx.kv.resolve(ctx.state_arena, kv_idx as usize, slot)?;
+        let (cos_a, sin_a) = ctx.addrs.rope_addrs_for_slot(slot);
+        let (qkv_a, qrot_a) = (qkv_b + (i * qkvd * 2) as u64, qrot_b + (i * qd * 2) as u64);
+        match c.head_dim {
+            64 => {
+                let p = pod!(QkvBiasRopeKvwrite64Params; qkv = qkv_a, qkv_bias = gw.qkv_bias.opt_addr().unwrap_or(0),
+                    rope_cos = cos_a, rope_sin = sin_a, q_out = qrot_a, k_pages = kv.k_pages, k_scales = kv.k_scales,
+                    v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = kv.page_table, pos_start = pos as i32,
+                    n_heads = nh, n_kv = nkv, swa_ring_cap = cap);
+                if per_m == 1 {
+                    capture_patch(&mut ctx.mutable_patches, sink, |cmd_id| {
+                        MutableDecodePatch::KvWrite64 { cmd_id, base: p }
+                    })?;
+                }
+                Gqa64SinkKernels::new(ctx.catalog).qkv_bias_rope_kvwrite_64(
+                    sink,
+                    &p,
+                    per_m,
+                    None,
+                    &[],
+                )?;
+            }
+            128 => {
+                let p = pod!(FusedQknormRopeKvwriteParams; qkv = qkv_a, q_norm = gw.q_norm.opt_addr().unwrap_or(0),
+                    k_norm = gw.k_norm.opt_addr().unwrap_or(0), rope_cos = cos_a, rope_sin = sin_a, q_out = qrot_a,
+                    page_table = kv.page_table, k_pages = kv.k_pages, k_scales = kv.k_scales, v_pages = kv.v_pages,
+                    v_scales = kv.v_scales, pos_start_imm = pos as i32, n_heads = nh, n_kv_heads = nkv, eps = c.rms_norm_eps);
+                AttnKernels::new(ctx.catalog).fused_qknorm_rope_kvwrite(sink, &p, per_m, kv_q)?;
+            }
+            256 => dispatch_qknorm_prope_kvwrite(
+                ctx.catalog,
+                sink,
+                ctx.weight_arena,
+                c,
+                (gw.q_norm, gw.k_norm),
+                (cos_a, sin_a),
+                (qkv_a, qrot_a),
+                (kv, kv_q),
+                None,
+                (per_m, pos as i32),
+            )?,
+            o => {
+                return Err(EngineError::Runtime(format!(
+                    "unsupported GQA head_dim={o}"
+                )))
+            }
         }
-        gqa.qkv_bias_rope_kvwrite_64(sink, &p, per_m, None, &[])?;
     }
     Ok(())
 }
@@ -90,35 +179,100 @@ pub(crate) fn dispatch_kv_write<S: ComputeSink + ?Sized>(
 pub(crate) fn dispatch_gqa<S: ComputeSink + ?Sized>(
     ctx: &mut CompiledDispatchCtx<'_>,
     sink: &mut S,
-    (l, v, q_rot, out, w, cap): (u16, u16, DevSlice, DevSlice, i32, i32),
+    (l, kv_idx, q_rot, out, head_dim, w, cap): (u16, u16, DevSlice, DevSlice, u16, i32, i32),
 ) -> Result<(), EngineError> {
-    let (gw, qd) = (ctx.layers[l as usize].gqa(l)?, ctx.cfg.q_dim() as usize);
-    let (gqa, (iters, per_m)) = (Gqa64SinkKernels::new(ctx.catalog), ctx.batch.iters_per_m());
+    let (gw, c, m) = (*ctx.layers[l as usize].gqa(l)?, ctx.cfg, ctx.batch.m());
+    let (qd, (iters, per_m), kv_q) = (
+        c.q_dim() as usize,
+        ctx.batch.iters_per_m(),
+        ctx.kv.kv_quant(),
+    );
+    let (nh, nkv) = (c.num_attention_heads as i32, c.num_key_value_heads as i32);
+    let (qrot_b, out_b) = (
+        q_rot.checked_addr(ctx.ws_arena, m * qd * 2)?,
+        out.checked_addr(ctx.ws_arena, m * qd * 2)?,
+    );
+    let eff_gate = if gw.gate.is_some() {
+        gw.gate_type
+    } else {
+        AttnGateType::None
+    };
     for i in 0..iters {
         let (slot, pos) = ctx.batch.slot_pos_at(i);
-        let kv = ctx.kv_planes[v as usize].resolve(ctx.state_arena, slot)?;
-        let ov = (per_m == 1 && w == 0)
-            .then(|| ctx.sparse_overrides.get(v as usize, slot))
-            .flatten();
-        let (pt, eff) = ov.map_or((ctx.addrs.page_table, pos as i32), |o| {
-            (o.page_table_addr, o.sparse_pos)
-        });
-        let p = pod!(Gqa64SinkParams;
-            q_rot = q_rot.offset_bytes(i * qd * 2).addr(), k_pages = kv[0].addr(), k_scales = kv[1].addr(),
-            v_pages = kv[2].addr(), v_scales = kv[3].addr(), page_table = pt, sinks = gw.sinks.opt_addr().unwrap_or(0),
-            out = out.offset_bytes(i * qd * 2).addr(), m = per_m, pos_start = eff,
-            n_heads = ctx.cfg.num_attention_heads as i32, n_kv = ctx.cfg.num_key_value_heads as i32, swa_window = w, swa_ring_cap = cap);
-        if per_m == 1 {
-            capture_patch(&mut ctx.mutable_patches, sink, |cmd_id| {
-                MutableDecodePatch::Gqa64Decode {
-                    cmd_id,
-                    base: p,
-                    recorded_sk: p.finalized_decode_at_pos(eff).1,
+        let kv = ctx.kv.resolve(ctx.state_arena, kv_idx as usize, slot)?;
+        let sp = w == 0
+            && if head_dim == 64 {
+                per_m == 1
+            } else {
+                per_m <= 8
+            };
+        let (pt, eff) = sp
+            .then(|| ctx.sparse_overrides.get(kv_idx as usize, slot))
+            .flatten()
+            .map_or((kv.page_table, pos as i32), |o| {
+                (o.page_table_addr, o.sparse_pos)
+            });
+        let (qrot_a, out_a) = (qrot_b + (i * qd * 2) as u64, out_b + (i * qd * 2) as u64);
+        match head_dim {
+            64 => {
+                let p = pod!(Gqa64SinkParams; q_rot = qrot_a, k_pages = kv.k_pages, k_scales = kv.k_scales,
+                    v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = pt, sinks = gw.sinks.opt_addr().unwrap_or(0),
+                    out = out_a, m = per_m, pos_start = eff, n_heads = nh, n_kv = nkv, swa_window = w, swa_ring_cap = cap);
+                let gqa = Gqa64SinkKernels::new(ctx.catalog);
+                if per_m == 1 {
+                    capture_patch(&mut ctx.mutable_patches, sink, |cmd_id| {
+                        MutableDecodePatch::Gqa64Decode {
+                            cmd_id,
+                            base: p,
+                            recorded_sk: p.finalized_decode_at_pos(eff).1,
+                        }
+                    })?;
+                    gqa.gqa64_sink_decode(sink, &p, None, &[])?;
+                } else {
+                    gqa.gqa64_sink_prefill(sink, &p, None, &[])?;
                 }
-            })?;
-            gqa.gqa64_sink_decode(sink, &p, None, &[])?;
-        } else {
-            gqa.gqa64_sink_prefill(sink, &p, None, &[])?;
+            }
+            128 => {
+                let attn = AttnKernels::new(ctx.catalog);
+                if per_m <= 8 {
+                    let p = pod!(GqaFlashDecodeParams; q_rot = qrot_a, k_pages = kv.k_pages, k_scales = kv.k_scales,
+                        v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = pt, attn_out = out_a, m = per_m,
+                        pos_start_imm = eff, n_heads = nh, n_kv_heads = nkv);
+                    attn.gqa_flash_decoding(sink, &p, kv_q, None, &[])?;
+                } else {
+                    let p = pod!(GqaXmxPrefill128Params; q_rot = qrot_a, k_pages = kv.k_pages, k_scales = kv.k_scales,
+                        v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = kv.page_table, attn_out = out_a,
+                        m = per_m, pos_start = pos as i32, n_heads = nh, n_kv_heads = nkv);
+                    attn.gqa_xmx_prefill_128(sink, &p, kv_q, None, &[])?;
+                }
+            }
+            256 => dispatch_gqa_256(
+                ctx.catalog,
+                sink,
+                c,
+                (
+                    PagedKvBufs {
+                        page_table: pt,
+                        ..kv
+                    },
+                    kv_q,
+                ),
+                (
+                    qrot_a,
+                    gw.gate
+                        .map(|_| ctx.ws.d_attn_gate.offset_bytes(i * qd * 2).addr()),
+                    out_a,
+                    0,
+                ),
+                (per_m, eff),
+                eff_gate,
+                false,
+            )?,
+            o => {
+                return Err(EngineError::Runtime(format!(
+                    "unsupported GQA head_dim={o}"
+                )))
+            }
         }
     }
     Ok(())
@@ -130,19 +284,29 @@ pub(crate) fn dispatch_oproj<S: ComputeSink + ?Sized>(
     (layer, src, dst, add_residual): (u16, WsSlot, WsSlot, bool),
 ) -> Result<(), EngineError> {
     sink.set_profile_tag(OP_TAG_ATTN_GQA);
-    let gw = ctx.layers[layer as usize].gqa(layer)?;
-    let io = (
+    let (gw, s, d, m) = (
+        *ctx.layers[layer as usize].gqa(layer)?,
         ws_slot(ctx.ws, src),
         ws_slot(ctx.ws, dst),
-        gw.o_bias,
-        add_residual,
-    );
-    Ok(gw.o_proj.linear_q8_bias_residual(
-        ctx.catalog,
-        sink,
-        ctx.weight_arena,
-        ctx.ws_arena,
-        io,
         ctx.batch.m() as i32,
-    )?)
+    );
+    if gw.o_bias.addr() != 0 || ctx.cfg.head_dim == 64 {
+        Ok(gw.o_proj.linear_q8_bias_residual(
+            ctx.catalog,
+            sink,
+            ctx.weight_arena,
+            ctx.ws_arena,
+            (s, d, gw.o_bias, add_residual),
+            m,
+        )?)
+    } else {
+        Ok(gw.o_proj.linear_f16_residual(
+            ctx.catalog,
+            sink,
+            ctx.weight_arena,
+            ctx.ws_arena,
+            (s, d, add_residual.then_some(d)),
+            m,
+        )?)
+    }
 }

@@ -19,14 +19,13 @@ use xedeek_core::{
 };
 use xedeek_engine::compiled::CompiledLoadOptions;
 use xedeek_engine::nemochonk::NemoChonkLoadOptions;
-use xedeek_engine::paged_causal::PagedCausalOptions;
 use xedeek_engine::policy::{
     evaluate_spec_roofline, SpecRooflineInput, SpecRooflineVerdict, SpecStrategy,
 };
 use xedeek_engine::spec_decode::{parse_adaptive_k_mode, SpecDecodeConfig};
 use xedeek_engine::{
     CausalTarget, ColdExpertBackingOverride, CompiledRunner, FlashNextLoadOptions, FlashNextRunner,
-    ManagedCausalEngine, NemoChonkRunner, PagedCausalRunner,
+    ManagedCausalEngine, NemoChonkRunner,
 };
 pub use xedeek_hf::is_supported_model_path;
 use xedeek_hf::sniffer::ModelSniffer;
@@ -455,45 +454,46 @@ impl EngineBuildContext<'_> {
         self.spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024
     }
 
-    fn paged_causal_options(self, prefill_chunk_m: usize) -> PagedCausalOptions {
+    fn compiled_options(self, prefill_chunk_m: usize) -> CompiledLoadOptions {
         let vram_headroom_bytes = self.vram_headroom_bytes();
-        PagedCausalOptions {
+        CompiledLoadOptions {
             kernels_dir: self.kernels_dir,
             max_ctx: self.max_ctx,
             prefill_chunk_m,
             weight_precision: self.weight_precision,
+            max_batch_size: self.max_batch_size,
             kv_quant: self.kv_quant,
             kv_cache_dir: self.kv_cache_dir,
             kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
             kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
-            max_batch_size: self.max_batch_size,
-            cpu_threads: self.cpu_threads,
+            hot_order_cache_dir: Some(self.xdg.cache_dir.clone()),
             vram_cap_bytes: self.vram_cap_bytes,
             vram_headroom_bytes,
             vram_extra_reserve_bytes: self.draft_reserve,
+            cpu_threads: self.cpu_threads,
+            zero_host_kv: self.zero_host_kv,
             moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
             moe_min_k: self.spec.moe_min_k.unwrap_or(2),
-            zero_host_kv: self.zero_host_kv,
-            ..PagedCausalOptions::default()
+            ..CompiledLoadOptions::default()
         }
     }
 
-    fn load_tier1_causal(self, caps: EffectiveCapabilities) -> Result<Arc<dyn ManagedEngine>> {
+    fn load_compiled(self, caps: EffectiveCapabilities) -> Result<Arc<dyn ManagedEngine>> {
         let (model_path, effective_draft, spec_cfg) =
             (self.model_path, self.effective_draft, self.spec_cfg);
-        let opts = self.paged_causal_options(caps.default_prefill_chunk_m);
+        let opts = self.compiled_options(caps.default_prefill_chunk_m);
         Ok(match effective_draft {
             Some(dp) if caps.draft_support == DraftSupport::Eagle3OrDFlash2 => {
                 match detect_draft_family(dp).with_context(|| {
                     format!("failed to inspect HuggingFace draft directory at {}", dp.display())
                 })? {
-                    HfDraftFamily::Eagle3 => Arc::new(PagedCausalRunner::load_with_eagle3(model_path, dp, &opts, spec_cfg)?),
-                    HfDraftFamily::DFlash2 => Arc::new(PagedCausalRunner::load_with_dflash2(model_path, dp, &opts, spec_cfg)?),
+                    HfDraftFamily::Eagle3 => Arc::new(CompiledRunner::load_with_eagle3(model_path, dp, &opts, spec_cfg)?),
+                    HfDraftFamily::DFlash2 => Arc::new(CompiledRunner::load_with_dflash2(model_path, dp, &opts, spec_cfg)?),
                     other => bail!("unsupported dense draft family {other:?} at {} (expected EAGLE-3 or DFlash2)", dp.display()),
                 }
             }
-            Some(dp) => Arc::new(PagedCausalRunner::load_with_dflash2(model_path, dp, &opts, spec_cfg)?),
-            None => Arc::new(PagedCausalRunner::load(model_path, &opts)?),
+            Some(dp) => Arc::new(CompiledRunner::load_with_dflash2(model_path, dp, &opts, spec_cfg)?),
+            None => Arc::new(CompiledRunner::load(model_path, &opts)?),
         })
     }
 
@@ -549,28 +549,7 @@ impl EngineBuildContext<'_> {
                     })?,
                 ))
             }
-            EngineRoute::ComposableTier1 => self.load_tier1_causal(caps),
-            EngineRoute::Compiled => Ok(Arc::new(CompiledRunner::load(
-                self.model_path,
-                &CompiledLoadOptions {
-                    kernels_dir: self.kernels_dir,
-                    max_ctx: self.max_ctx,
-                    prefill_chunk_m,
-                    max_batch_size: self.max_batch_size,
-                    kv_quant: self.kv_quant,
-                    kv_cache_dir: self.kv_cache_dir,
-                    kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
-                    kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
-                    hot_order_cache_dir: Some(self.xdg.cache_dir.clone()),
-                    vram_cap_bytes: self.vram_cap_bytes,
-                    vram_headroom_bytes,
-                    cpu_threads: self.cpu_threads,
-                    zero_host_kv: self.zero_host_kv,
-                    moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
-                    moe_min_k: self.spec.moe_min_k.unwrap_or(2),
-                    ..CompiledLoadOptions::default()
-                },
-            )?)),
+            EngineRoute::Compiled => self.load_compiled(caps),
             EngineRoute::NemoChonkSpecialized => {
                 let cpu_threads = if caps.prefer_all_physical_cores_single_ccd {
                     let topo = xedeek_cpu_moe::detect_cpu_topology();
@@ -605,12 +584,15 @@ impl EngineBuildContext<'_> {
 
 fn effective_weight_precision(
     spec: &ModelSpec,
-    route: EngineRoute,
+    plan: &ModelPlan,
     is_gguf: bool,
 ) -> WeightPrecision {
-    spec.weight_precision.unwrap_or(match route {
-        EngineRoute::Compiled if is_gguf => WeightPrecision::Q8,
-        _ => WeightPrecision::Native,
+    spec.weight_precision.unwrap_or_else(|| {
+        if is_gguf && (plan.has_mla() || plan.has_mxfp4_moe()) {
+            WeightPrecision::Q8
+        } else {
+            WeightPrecision::Native
+        }
     })
 }
 
@@ -823,7 +805,7 @@ impl DefaultEngineBuilder {
             .clamp(1, caps.max_batch_size);
 
         warn_ignored_spec_options(model_id, family.as_str(), caps, spec);
-        ctx.weight_precision = effective_weight_precision(spec, route, is_gguf);
+        ctx.weight_precision = effective_weight_precision(spec, &plan, is_gguf);
         xedeek_hf::precision::validate_precision(family, ctx.weight_precision)?;
 
         let engine = ctx.load_route(route, family.as_str(), caps)?;
@@ -844,10 +826,8 @@ fn load_sniffed_fallback(
         )
     })?;
     match EngineRoute::from_plan(&sniffed.plan) {
-        Some(EngineRoute::ComposableTier1) => {
-            let caps = sniffed
-                .plan
-                .effective_capabilities(EngineRoute::ComposableTier1);
+        Some(EngineRoute::Compiled) => {
+            let caps = sniffed.plan.effective_capabilities(EngineRoute::Compiled);
             validate_zero_host_kv(
                 model_id,
                 "auto-sniffed",
@@ -862,13 +842,13 @@ fn load_sniffed_fallback(
                 .unwrap_or(ctx.daemon_cfg.max_batch_size)
                 .clamp(1, caps.max_batch_size);
             ctx.vram_cap_bytes = resolve_vram_cap_bytes(ctx.spec, ctx.xdg);
-            let opts = ctx.paged_causal_options(caps.default_prefill_chunk_m);
+            let opts = ctx.compiled_options(caps.default_prefill_chunk_m);
             tracing::info!(
                 model = %model_id,
                 layers = sniffed.plan.layers.len(),
-                "routing auto-sniffed model to Tier-1 PagedCausalRunner::load_from_plan"
+                "routing auto-sniffed model to CompiledRunner::load_from_plan"
             );
-            Ok(Arc::new(PagedCausalRunner::load_from_plan(
+            Ok(Arc::new(CompiledRunner::load_from_plan(
                 model_path,
                 &sniffed.plan,
                 sniffed.fingerprint.as_deref(),
@@ -1423,7 +1403,7 @@ mod tests {
         let fn_caps = ModelPlan::from_config(&ModelConfig::qwen38_flash_next())
             .expect("flash-next plan")
             .effective_capabilities(EngineRoute::FlashNextSoL);
-        let tier1_caps = caps_for_route(EngineRoute::ComposableTier1);
+        let compiled_caps = caps_for_route(EngineRoute::Compiled);
 
         assert!(validate_draft("inkling", "Inkling-2-Mini", ink_caps, model, None).is_ok());
         assert!(
@@ -1442,7 +1422,7 @@ mod tests {
         assert!(validate_draft(
             "qwen3.5-27b",
             "Qwen3.8-Dense",
-            tier1_caps,
+            compiled_caps,
             model,
             Some(draft)
         )
@@ -1450,25 +1430,43 @@ mod tests {
     }
 
     #[test]
-    fn effective_weight_precision_defaults_gguf_compiled_to_q8() {
+    fn effective_weight_precision_defaults_only_mla_and_mxfp4_gguf_to_q8() {
         let unset = ModelSpec::new("/models/m.gguf");
+        let dense_cfg = ModelConfig {
+            num_hidden_layers: 2,
+            hidden_size: 2048,
+            intermediate_size: 4096,
+            num_attention_heads: 16,
+            num_key_value_heads: 4,
+            head_dim: 128,
+            ..ModelConfig::default()
+        };
+        let dense_plan = ModelPlan::from_config(&dense_cfg).expect("dense plan");
+        let mut oss_cfg = dense_cfg;
+        oss_cfg.head_dim = 64;
+        oss_cfg.mixer.attn_sinks = true;
+        oss_cfg.moe.num_experts = 8;
+        oss_cfg.moe.num_experts_per_tok = 2;
+        oss_cfg.moe.moe_intermediate_size = 512;
+        oss_cfg.moe.swiglu_limit = 7.0;
+        let oss_plan = ModelPlan::from_config(&oss_cfg).expect("oss plan");
         assert_eq!(
-            effective_weight_precision(&unset, EngineRoute::Compiled, true),
+            effective_weight_precision(&unset, &oss_plan, true),
             WeightPrecision::Q8
         );
         assert_eq!(
-            effective_weight_precision(&unset, EngineRoute::Compiled, false),
+            effective_weight_precision(&unset, &oss_plan, false),
             WeightPrecision::Native
         );
         assert_eq!(
-            effective_weight_precision(&unset, EngineRoute::ComposableTier1, true),
+            effective_weight_precision(&unset, &dense_plan, true),
             WeightPrecision::Native
         );
 
         let mut explicit_w4 = unset;
         explicit_w4.weight_precision = Some(WeightPrecision::W4);
         assert_eq!(
-            effective_weight_precision(&explicit_w4, EngineRoute::Compiled, true),
+            effective_weight_precision(&explicit_w4, &oss_plan, true),
             WeightPrecision::W4
         );
     }
@@ -1477,12 +1475,10 @@ mod tests {
     fn validate_zero_host_kv_checks_plan_backend_support_and_nvme_dir() {
         let dir = Path::new("/tmp/xedeek-kv");
         let fn_caps = caps_for_route(EngineRoute::FlashNextSoL);
-        let tier1_caps = caps_for_route(EngineRoute::ComposableTier1);
         let compiled_caps = caps_for_route(EngineRoute::Compiled);
         let nc_caps = caps_for_route(EngineRoute::NemoChonkSpecialized);
 
         assert!(validate_zero_host_kv("m", "FlashNext", fn_caps, true, Some(dir)).is_ok());
-        assert!(validate_zero_host_kv("m", "Tier1", tier1_caps, true, Some(dir)).is_ok());
         assert!(validate_zero_host_kv("m", "Compiled", compiled_caps, true, Some(dir)).is_ok());
         assert!(validate_zero_host_kv("m", "NemoChonk", nc_caps, true, Some(dir)).is_err());
         assert!(validate_zero_host_kv("m", "FlashNext", fn_caps, true, None).is_err());

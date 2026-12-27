@@ -7,7 +7,6 @@ pub(crate) mod offline_harness;
 
 pub mod compiled;
 pub mod nemochonk;
-pub mod paged_causal;
 
 /// Generates standard [`crate::causal_target::CausalTarget`] forwarding methods inside an `impl` block.
 macro_rules! causal_target_methods {

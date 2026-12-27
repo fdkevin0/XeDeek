@@ -303,8 +303,6 @@ pub(crate) enum SegmentSrc<'a> {
         slot: usize,
         n_tokens: usize,
     },
-    /// Full standalone [`DeviceBuffer`].
-    DeviceBuf(&'a DeviceBuffer),
     /// Slice inside a [`DeviceArena`] with explicit byte length.
     ArenaSlice {
         arena: &'a DeviceArena,
@@ -322,7 +320,6 @@ impl SegmentSrc<'_> {
             Self::PagedKv { kv, n_tokens, .. } => {
                 n_tokens.div_ceil(KV_PAGE_TOKENS) * kv.bytes_per_page()
             }
-            Self::DeviceBuf(buf) => buf.len(),
             Self::ArenaSlice { len, .. } => len,
             Self::HostBytes(bytes) => bytes.len(),
         }
@@ -362,9 +359,6 @@ pub(crate) fn save_device_segments(
                     blob.extend_from_slice(&bytes);
                 }
             }
-            SegmentSrc::DeviceBuf(buf) => {
-                copy_dev_to_host_into(list, buf, stage, &mut blob)?;
-            }
             SegmentSrc::ArenaSlice { arena, slice, len } => {
                 copy_dev_slice_d2h_chunked(arena, list, slice, len, stage, &mut blob)?;
             }
@@ -375,63 +369,6 @@ pub(crate) fn save_device_segments(
     }
     cache.store_bytes(tokens, blob, exact_next_token);
     Ok(())
-}
-
-/// Restores paged KV `slot` followed by `extra` [`DeviceBuffer`] segments from L2 NVMe.
-/// Returns `(PrefixRestore, raw_meta_next_token)`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "multi-segment paged KV + extra DeviceBuffer restore operands"
-)]
-pub(crate) fn restore_paged_kv_with_buffers(
-    cache: &NvmeStateCache,
-    kv: &mut PagedKvDevice,
-    extra: &mut [&mut DeviceBuffer],
-    stage: &mut Option<PinnedHostBuffer>,
-    runtime: &mut L0Runtime,
-    slot: usize,
-    prompt_ids: &[i32],
-    max_restore_tokens: usize,
-    need_logits: bool,
-) -> Result<(PrefixRestore, Option<i32>), EngineError> {
-    let Some(stage_buf) = stage.as_mut() else {
-        return Ok((PrefixRestore::default(), None));
-    };
-    let Some(loaded) =
-        cache.find_and_load_segments(prompt_ids, max_restore_tokens, need_logits, |n_tok| {
-            if !kv.can_fit_tokens_slot(slot, n_tok) {
-                return None;
-            }
-            let mut lens = Vec::with_capacity(1 + extra.len());
-            lens.push(n_tok.div_ceil(KV_PAGE_TOKENS) * kv.bytes_per_page());
-            lens.extend(extra.iter().map(|buf| buf.len()));
-            Some(lens)
-        })
-    else {
-        return Ok((PrefixRestore::default(), None));
-    };
-    let Some(segs) = loaded.segments() else {
-        return Ok((PrefixRestore::default(), None));
-    };
-    let list = runtime.compute()?;
-    let n_tok = loaded.token_count();
-    kv.restore_slot_pages_h2d(slot, list, stage_buf, n_tok, segs[0])?;
-    for (buf, seg) in extra.iter_mut().zip(&segs[1..]) {
-        copy_host_to_dev_chunked(list, buf, stage_buf, seg)?;
-    }
-    let meta_next_tok = loaded.exact_next_token_meta();
-    let exact_next_token = (n_tok == prompt_ids.len())
-        .then_some(meta_next_tok)
-        .flatten();
-    Ok((
-        PrefixRestore {
-            cache_tier: 2,
-            cached_tokens: n_tok,
-            restore_ms: loaded.elapsed_ms(),
-            exact_next_token,
-        },
-        meta_next_tok,
-    ))
 }
 
 /// Restores a sequence of [`DevSlice`] segments inside `arena` from L2 NVMe.
@@ -530,26 +467,6 @@ pub(crate) fn save_paged_kv_nvme_slot(
     Ok(())
 }
 
-/// Appends a full [`DeviceBuffer`] into `dst` in `stage.len()`-bounded chunks.
-fn copy_dev_to_host_into(
-    list: &mut ImmediateList,
-    src: &DeviceBuffer,
-    stage: &mut PinnedHostBuffer,
-    dst: &mut Vec<u8>,
-) -> Result<(), EngineError> {
-    let total = src.len();
-    let chunk_cap = stage.len().max(1);
-    let mut off = 0usize;
-    while off < total {
-        let len = (total - off).min(chunk_cap);
-        list.copy_d2h_at(stage, 0, src, off, len, None, &[])?;
-        list.synchronize()?;
-        dst.extend_from_slice(&stage.as_bytes()[..len]);
-        off += len;
-    }
-    Ok(())
-}
-
 /// Copies `src` into `dst` at `dev_off` in `stage.len()`-bounded chunks.
 pub(crate) fn copy_host_to_dev_at_chunked(
     list: &mut ImmediateList,
@@ -565,23 +482,6 @@ pub(crate) fn copy_host_to_dev_at_chunked(
         list.synchronize()?;
     }
     Ok(())
-}
-
-/// Restores a full [`DeviceBuffer`] from host RAM in `stage.len()`-bounded chunks.
-fn copy_host_to_dev_chunked(
-    list: &mut ImmediateList,
-    dst: &mut DeviceBuffer,
-    stage: &mut PinnedHostBuffer,
-    src: &[u8],
-) -> Result<(), EngineError> {
-    if dst.len() != src.len() {
-        return Err(EngineError::Runtime(format!(
-            "L2 NVMe state restore size mismatch: host={} device={}",
-            src.len(),
-            dst.len()
-        )));
-    }
-    copy_host_to_dev_at_chunked(list, dst, 0, stage, src)
 }
 
 /// Copies `slice[0..total_bytes]` from a [`DeviceArena`] to `dst` using chunked pinned staging.

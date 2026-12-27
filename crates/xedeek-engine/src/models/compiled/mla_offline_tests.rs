@@ -137,12 +137,12 @@ impl CompiledMlaHarness {
             .collect();
         norm_weights.push(w.s());
         let (rope_cos, rope_sin) = env.rope(256, MLA_ROPE_DIM, 2);
-        let addrs = CompiledStaticAddrs {
+        let addrs = CompiledStaticAddrs::uniform(
             rope_cos,
             rope_sin,
-            page_table: 0,
-            slot_table: env.alloc("mla_st", (16 * 2) as u64),
-        };
+            0,
+            env.alloc("mla_st", (16 * 2) as u64),
+        );
         Self {
             env,
             cfg,
@@ -173,8 +173,14 @@ impl CompiledMlaHarness {
             ws_arena: &mut self.ws_arena,
             norm_weights: &self.norm_weights,
             layers: &self.layers,
-            kv_planes: &self.kv_planes,
+            kv: CompiledKvView::Arena {
+                kv_planes: &self.kv_planes,
+                page_table: self.addrs.page_table,
+                kv_quant: KvQuantMode::Q8_0,
+            },
+            gdn_planes: None,
             ws: &self.ws,
+            nvfp4_seq: None,
             addrs: self.addrs,
             sparse_overrides,
             pad_k: 0,
@@ -183,6 +189,16 @@ impl CompiledMlaHarness {
             lm_mode: CompiledLmMode::LastOnly {
                 write_logits_f32: false,
             },
+            moe_pass: if batch.m() == 1 {
+                MoePass::Decode
+            } else {
+                MoePass::Prefill
+            },
+            moe_top_p: 1.0,
+            moe_min_k: self.cfg.moe.num_experts_per_tok as i32,
+            capture_aux: false,
+            record_gdn_replay: false,
+            spec_rollback: None,
             attn_res: None,
             mutable_patches: None,
         };
@@ -360,8 +376,14 @@ fn compiled_mla_modes_batch_profiler_and_strict_boundaries() {
         4
     );
 
-    let op_bytes =
-        compute_compiled_op_bytes(&h.cfg, &h.norm_weights, &h.layers, (4096, 256), 12, None);
+    let op_bytes = compute_compiled_op_bytes(
+        &h.cfg,
+        &h.norm_weights,
+        &h.layers,
+        (4096, 256, None, None),
+        12,
+        None,
+    );
     assert!(op_bytes[OpClass::MlaAttn as usize] > 0);
     assert!(op_bytes[OpClass::DenseMlp as usize] > 0);
     assert!(op_bytes[OpClass::SharedExpert as usize] > 0);

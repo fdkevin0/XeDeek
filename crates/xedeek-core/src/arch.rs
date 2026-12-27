@@ -138,19 +138,6 @@ impl BackendCapabilities {
     #[must_use]
     pub const fn for_route(route: EngineRoute) -> Self {
         match route {
-            EngineRoute::ComposableTier1 => Self {
-                supports_ple_quant: false,
-                supports_kv_quant: true,
-                supports_vram_headroom: true,
-                supports_moe_pruning: true,
-                supports_zero_host_kv: true,
-                supports_inplace_rewind: true,
-                max_batch_size: 8,
-                max_recurrent_batch_size: 4,
-                draft_support: DraftSupport::Eagle3OrDFlash2,
-                default_prefill_chunk_m: 512,
-                prefer_all_physical_cores_single_ccd: false,
-            },
             EngineRoute::FlashNextSoL => Self {
                 supports_ple_quant: true,
                 supports_kv_quant: false,
@@ -172,9 +159,9 @@ impl BackendCapabilities {
                 supports_zero_host_kv: true,
                 supports_inplace_rewind: true,
                 max_batch_size: 8,
-                max_recurrent_batch_size: 8,
-                draft_support: DraftSupport::None,
-                default_prefill_chunk_m: 256,
+                max_recurrent_batch_size: 4,
+                draft_support: DraftSupport::Eagle3OrDFlash2,
+                default_prefill_chunk_m: 512,
                 prefer_all_physical_cores_single_ccd: false,
             },
             EngineRoute::NemoChonkSpecialized => Self {
@@ -232,8 +219,6 @@ pub enum EngineRoute {
     Compiled,
     /// Specialized Mistral 5 (`NemoChonk`) GDP/DSA + Wide Residual + Latent MXFP4 MoE runner.
     NemoChonkSpecialized,
-    /// Tier-1 composable paged-KV execution (`PagedCausalRunner::load_from_plan`).
-    ComposableTier1,
 }
 
 impl EngineRoute {
@@ -287,16 +272,7 @@ impl EngineRoute {
         {
             return Some(Self::NemoChonkSpecialized);
         }
-        if plan.layers.iter().any(|l| {
-            matches!(
-                l.token_mixer,
-                TokenMixerSpec::Mla { .. } | TokenMixerSpec::Gqa { sinks: true, .. }
-            )
-        }) || plan.has_mxfp4_moe()
-        {
-            return Some(Self::Compiled);
-        }
-        Some(Self::ComposableTier1)
+        Some(Self::Compiled)
     }
 
     /// Returns the backend implementation capability profile for this route.
@@ -731,7 +707,17 @@ impl ModelPlan {
             })
     }
 
-    fn has_mxfp4_moe(&self) -> bool {
+    /// Returns `true` if any layer uses Multi-Head Latent Attention (`MLA`).
+    #[must_use]
+    pub fn has_mla(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| matches!(l.token_mixer, TokenMixerSpec::Mla { .. }))
+    }
+
+    /// Returns `true` if any MoE layer stores routed experts in `Mxfp4G32`.
+    #[must_use]
+    pub fn has_mxfp4_moe(&self) -> bool {
         self.layers.iter().any(|l| {
             matches!(
                 l.channel_mixer,
@@ -749,16 +735,12 @@ impl ModelPlan {
     /// Canonical target runner route classification derived purely from structural plan features.
     #[must_use]
     pub fn route(&self) -> EngineRoute {
-        EngineRoute::from_plan(self).unwrap_or(EngineRoute::ComposableTier1)
+        EngineRoute::from_plan(self).unwrap_or(EngineRoute::Compiled)
     }
 
     /// Derives architecture-intrinsic capabilities purely from [`ModelPlan`] structure.
     #[must_use]
     pub fn structural_capabilities(&self) -> StructuralCapabilities {
-        let has_gqa = self
-            .layers
-            .iter()
-            .any(|l| matches!(l.token_mixer, TokenMixerSpec::Gqa { .. }));
         let has_kv_cache = self.layers.iter().any(|l| {
             matches!(
                 l.token_mixer,
@@ -789,9 +771,9 @@ impl ModelPlan {
             DraftSupport::EmbeddedMtpOnly
         } else if matches!(self.residual, ResidualSpec::WideResidual { .. }) {
             DraftSupport::EmbeddedMtp
-        } else if !has_recurrent && !supports_moe && has_gqa {
+        } else if !has_recurrent && !supports_moe && supports_kv_quant {
             DraftSupport::Eagle3OrDFlash2
-        } else if has_gqa {
+        } else if supports_kv_quant {
             DraftSupport::DFlash2
         } else {
             DraftSupport::None

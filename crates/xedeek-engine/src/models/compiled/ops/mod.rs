@@ -1,17 +1,18 @@
 //! Deep stateless primitive dispatcher module for [`super::CompiledEngine`].
 //!
-//! Exposes [`CompiledBackend`], [`dispatch_fused_op`], [`MutableDecodePatch`], and
-//! [`dispatch_attnres_lm_row`] while encapsulating GQA, MLA, FFN, and `AttnRes` kernel-level
-//! dispatchers in private submodules.
+//! Exposes [`CompiledBackend`], [`dispatch_fused_op`], [`MutableDecodePatch`],
+//! [`dispatch_snapshot_gdn_slot0`], and [`dispatch_attnres_lm_row`] while encapsulating GQA,
+//! GDN, MLA, FFN, and `AttnRes` kernel-level dispatchers in private submodules.
 
 mod attn;
 mod attnres;
 mod ffn;
+mod gdn;
 mod mla;
 
 use xedeek_l0::{ComputeSink, Gqa64SinkKernels, ImmediateList, L0Runtime, MiscKernels};
 
-use crate::causal_target::DevSlice;
+use crate::causal_target::{AuxCaptureBuf, DevSlice};
 use crate::linear_dispatch::LinearWeight;
 use crate::models::causal::rmsnorm_f16_typed;
 use crate::moe::{MoeExecutor, MoeGpuCtx, RoutedStep};
@@ -26,14 +27,44 @@ use super::{
 pub(crate) use attn::MutableDecodePatch;
 pub(crate) use attnres::dispatch_attnres_lm_row;
 use ffn::dispatch_resident_compiled_moe;
+#[cfg(test)]
+pub(crate) use gdn::encode_gdn_replay_layer_ptrs;
+pub(crate) use gdn::{dispatch_snapshot_gdn_slot0, GdnSpecRollback};
 
-/// Zero-cost backend separating GPU compute submission from hybrid CPU/GPU `MoeExecutor`.
+pub(crate) type MockMoeHook<'a, S> =
+    &'a dyn Fn(&CompiledDispatchCtx<'_>, &mut S, &RoutedStep<'_>) -> Result<(), EngineError>;
+
+/// Zero-cost backend separating GPU compute submission from hybrid CPU/GPU `MoeExecutor`
+/// and optional speculative `AuxCaptureBuf`.
 pub(crate) enum CompiledBackend<'a, S: ComputeSink + ?Sized = ImmediateList> {
-    Live(&'a mut L0Runtime, &'a mut MoeExecutor),
-    Sink(&'a mut S),
+    Live(
+        &'a mut L0Runtime,
+        Option<&'a mut MoeExecutor>,
+        &'a mut AuxCaptureBuf,
+        &'a mut u64,
+    ),
+    Sink(&'a mut S, Option<MockMoeHook<'a, S>>),
 }
 
 impl<S: ComputeSink + ?Sized> CompiledBackend<'_, S> {
+    pub(crate) fn capture_aux(
+        &mut self,
+        ctx: &CompiledDispatchCtx<'_>,
+        layer: usize,
+    ) -> Result<(), EngineError> {
+        if let Self::Live(rt, _, aux, _) = self {
+            let list = rt.compute()?;
+            aux.capture_layer(
+                ctx.catalog,
+                list,
+                layer,
+                ctx.ws.d_residual.addr(),
+                ctx.batch.m() as i32,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn exec_routed_moe(
         &mut self,
         ctx: &mut CompiledDispatchCtx<'_>,
@@ -42,8 +73,13 @@ impl<S: ComputeSink + ?Sized> CompiledBackend<'_, S> {
         act: CompiledMoeAct,
     ) -> Result<(), EngineError> {
         match self {
-            Self::Live(rt, mx) => {
+            Self::Live(rt, mx_opt, _, total_lt) => {
+                **total_lt += step.m as u64;
+                let mx = mx_opt
+                    .as_deref_mut()
+                    .ok_or_else(|| EngineError::Runtime("missing MoeExecutor".into()))?;
                 if mx.runtime_meta().0 == ctx.cfg.moe.num_experts as usize
+                    && !matches!(ctx.kv, super::CompiledKvView::Paged(_))
                     && dispatch_resident_compiled_moe(ctx, rt.compute()?, step, mw, act)?
                 {
                     return Ok(());
@@ -51,9 +87,14 @@ impl<S: ComputeSink + ?Sized> CompiledBackend<'_, S> {
                 let mut gpu = args!(MoeGpuCtx; weight_arena: ctx.weight_arena, ws_arena: ctx.ws_arena, runtime: rt, catalog: ctx.catalog);
                 mx.exec_routed(step, &mut gpu)
             }
-            Self::Sink(s) => dispatch_resident_compiled_moe(ctx, *s, step, mw, act)?
-                .then_some(())
-                .ok_or_else(|| EngineError::Runtime("resident MoE sink fallback".into())),
+            Self::Sink(s, custom_moe) => {
+                if let Some(f) = custom_moe {
+                    return f(ctx, *s, step);
+                }
+                dispatch_resident_compiled_moe(ctx, *s, step, mw, act)?
+                    .then_some(())
+                    .ok_or_else(|| EngineError::Runtime("resident MoE sink fallback".into()))
+            }
         }
     }
 }
@@ -188,6 +229,13 @@ pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
     ctx: &mut CompiledDispatchCtx<'_>,
     backend: &mut CompiledBackend<'_, S>,
 ) -> Result<(), EngineError> {
+    if ctx.capture_aux {
+        if let FusedOp::RmsNorm { norm, .. } | FusedOp::FusedFinalNormLmHead { norm, .. } = op {
+            if norm % 2 == 0 {
+                backend.capture_aux(ctx, (norm / 2) as usize)?;
+            }
+        }
+    }
     if let FusedOp::MoeBlock {
         layer,
         moe_idx,
@@ -200,8 +248,8 @@ pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
         return ffn::dispatch_moe(ctx, backend, (layer, moe_idx, src, acc, router, act));
     }
     match backend {
-        CompiledBackend::Live(rt, _) => dispatch_non_moe(op, ctx, rt.compute()?),
-        CompiledBackend::Sink(s) => dispatch_non_moe(op, ctx, *s),
+        CompiledBackend::Live(rt, _, _, _) => dispatch_non_moe(op, ctx, rt.compute()?),
+        CompiledBackend::Sink(s, _) => dispatch_non_moe(op, ctx, *s),
     }
 }
 
@@ -249,44 +297,42 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
         }
         FusedOp::QkvProj { layer, src, dst } => {
             sink.set_profile_tag(OP_TAG_ATTN_GQA);
-            let w = ctx.layers[layer as usize].gqa(layer)?.qkv;
-            ctx_linear(ctx, sink, &w, (ws_slot(ws, src), ws_slot(ws, dst)))
+            attn::dispatch_qkv_proj(ctx, sink, (layer, ws_slot(ws, src), ws_slot(ws, dst)))
         }
         FusedOp::KvWrite {
             layer,
-            visit,
+            kv_idx,
             qkv,
             swa_ring_cap,
+            ..
         } => {
             sink.set_profile_tag(OP_TAG_ATTN_GQA);
             attn::dispatch_kv_write(
                 ctx,
                 sink,
-                (layer, visit, ws_slot(ws, qkv), ws.d_q_rot, swa_ring_cap),
+                (layer, kv_idx, ws_slot(ws, qkv), ws.d_q_rot, swa_ring_cap),
             )
         }
         FusedOp::FusedQkvRopeKvWrite {
             layer,
-            visit,
+            kv_idx,
             src,
             qkv,
             q_rot,
             swa_ring_cap,
+            ..
         } => {
             sink.set_profile_tag(OP_TAG_ATTN_GQA);
-            let (dq, dr, w) = (
-                ws_slot(ws, qkv),
-                ws_slot(ws, q_rot),
-                ctx.layers[layer as usize].gqa(layer)?.qkv,
-            );
-            ctx_linear(ctx, sink, &w, (ws_slot(ws, src), dq))?;
-            attn::dispatch_kv_write(ctx, sink, (layer, visit, dq, dr, swa_ring_cap))
+            let (dq, dr) = (ws_slot(ws, qkv), ws_slot(ws, q_rot));
+            attn::dispatch_qkv_proj(ctx, sink, (layer, ws_slot(ws, src), dq))?;
+            attn::dispatch_kv_write(ctx, sink, (layer, kv_idx, dq, dr, swa_ring_cap))
         }
         FusedOp::GqaAttention {
             layer,
-            visit,
+            kv_idx,
             q_rot,
             out,
+            head_dim,
             swa_window,
             swa_ring_cap,
             ..
@@ -294,14 +340,21 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
             sink.set_profile_tag(OP_TAG_ATTN_GQA);
             let a = (
                 layer,
-                visit,
+                kv_idx,
                 ws_slot(ws, q_rot),
                 ws_slot(ws, out),
+                head_dim,
                 swa_window,
                 swa_ring_cap,
             );
             attn::dispatch_gqa(ctx, sink, a)
         }
+        FusedOp::GdnRecurrent {
+            layer,
+            gdn_idx,
+            src,
+            acc,
+        } => gdn::dispatch_gdn_recurrent(ctx, sink, (layer, gdn_idx, src, acc)),
         FusedOp::MlaAttention {
             layer,
             visit,

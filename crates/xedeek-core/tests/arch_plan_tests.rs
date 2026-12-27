@@ -156,7 +156,7 @@ fn tier1_and_flashnext_routes_and_capabilities_match_structural_math() {
     let dense_plan = make_plan(vec![(gqa(128, false, false), dense())], std, lin, vec![]);
     assert_plan_route_and_caps(
         &dense_plan,
-        EngineRoute::ComposableTier1,
+        EngineRoute::Compiled,
         s_caps([false, true, false, true, true], Eagle3OrDFlash2),
         e_caps(
             [false, true, false, false, true, true, false],
@@ -174,7 +174,7 @@ fn tier1_and_flashnext_routes_and_capabilities_match_structural_math() {
     );
     assert_plan_route_and_caps(
         &q38_plan,
-        EngineRoute::ComposableTier1,
+        EngineRoute::Compiled,
         s_caps([false, true, false, true, false], DFlash2),
         e_caps(
             [false, true, false, false, true, false, false],
@@ -192,7 +192,7 @@ fn tier1_and_flashnext_routes_and_capabilities_match_structural_math() {
     );
     assert_plan_route_and_caps(
         &hmoe_plan,
-        EngineRoute::ComposableTier1,
+        EngineRoute::Compiled,
         s_caps([false, true, true, true, true], DFlash2),
         e_caps(
             [false, true, true, true, true, true, false],
@@ -230,7 +230,7 @@ fn tier1_and_flashnext_routes_and_capabilities_match_structural_math() {
 
 #[test]
 fn specialized_routes_and_capabilities_intersect_structural_with_backend() {
-    use DraftSupport::{DFlash2, EmbeddedMtp, None as NoDraft, Unsupported};
+    use DraftSupport::{EmbeddedMtp, None as NoDraft, Unsupported};
     let (lin, std) = (ScheduleSpec::Linear, ResidualSpec::Standard);
 
     let mla_plan = make_plan(vec![(mla(), moe(TensorDType::W4A16G128))], std, lin, vec![]);
@@ -255,7 +255,7 @@ fn specialized_routes_and_capabilities_intersect_structural_with_backend() {
     assert_plan_route_and_caps(
         &oss_plan,
         EngineRoute::Compiled,
-        s_caps([false, false, true, true, true], DFlash2),
+        s_caps([false, false, true, true, true], NoDraft),
         e_caps(
             [false, false, true, true, true, true, false],
             8,
@@ -284,7 +284,7 @@ fn specialized_routes_and_capabilities_intersect_structural_with_backend() {
         s_caps([false, true, true, true, false], Unsupported),
         e_caps(
             [false, true, true, true, true, false, false],
-            8,
+            4,
             Unsupported,
             256,
         ),
@@ -337,7 +337,7 @@ fn from_config_routes_tier1_and_flashnext_independent_of_family_label() {
     let dense_plan = ModelPlan::from_config(&dense).unwrap();
     assert_eq!(
         EngineRoute::from_plan(&dense_plan),
-        Some(EngineRoute::ComposableTier1)
+        Some(EngineRoute::Compiled)
     );
     dense.family = ModelFamily::Qwen3Dense;
     assert_eq!(ModelPlan::from_config(&dense).unwrap(), dense_plan);
@@ -360,12 +360,12 @@ fn from_config_routes_tier1_and_flashnext_independent_of_family_label() {
     let q38_plan = ModelPlan::from_config(&q38).unwrap();
     assert_eq!(
         EngineRoute::from_plan(&q38_plan),
-        Some(EngineRoute::ComposableTier1)
+        Some(EngineRoute::Compiled)
     );
     assert!(q38_plan.has_recurrent_state());
     assert!(
         q38_plan
-            .effective_capabilities(EngineRoute::ComposableTier1)
+            .effective_capabilities(EngineRoute::Compiled)
             .supports_kv_quant
     );
 
@@ -380,7 +380,7 @@ fn from_config_routes_tier1_and_flashnext_independent_of_family_label() {
     };
     assert_eq!(
         EngineRoute::from_plan(&ModelPlan::from_config(&hmoe).unwrap()),
-        Some(EngineRoute::ComposableTier1)
+        Some(EngineRoute::Compiled)
     );
 
     let fn_plan = ModelPlan::from_config(&ModelConfig::qwen38_flash_next()).unwrap();
@@ -682,7 +682,7 @@ fn from_config_populates_tier1_families_and_extended_fields() {
         ..ModelConfig::default()
     };
     let dense_plan = ModelPlan::from_config(&dense_cfg).unwrap();
-    assert_eq!(dense_plan.route(), EngineRoute::ComposableTier1);
+    assert_eq!(dense_plan.route(), EngineRoute::Compiled);
     assert!(!dense_plan.dims.norm_add_one);
     assert_eq!(dense_plan.rope.llama3, Some(llama3));
     assert_eq!(dense_plan.rope.freqs, Some(freqs));
@@ -718,7 +718,7 @@ fn from_config_populates_tier1_families_and_extended_fields() {
         ..ModelConfig::default()
     };
     let q38_plan = ModelPlan::from_config(&q38_cfg).unwrap();
-    assert_eq!(q38_plan.route(), EngineRoute::ComposableTier1);
+    assert_eq!(q38_plan.route(), EngineRoute::Compiled);
     assert!(q38_plan.dims.norm_add_one);
     assert!(matches!(
         q38_plan.layers[0].token_mixer,
@@ -755,7 +755,7 @@ fn from_config_populates_tier1_families_and_extended_fields() {
         ..ModelConfig::default()
     };
     let moe_plan = ModelPlan::from_config(&moe_cfg).unwrap();
-    assert_eq!(moe_plan.route(), EngineRoute::ComposableTier1);
+    assert_eq!(moe_plan.route(), EngineRoute::Compiled);
     assert!(!moe_plan.dims.norm_add_one);
     let ChannelMixerSpec::SparseMoe {
         num_experts,

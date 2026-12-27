@@ -1,6 +1,6 @@
 //! Shared Gated DeltaNet (`GDN`) weight layout, state sizing, two-pass [`CheckpointSource`]
 //! loading, and pre-`out_proj` [`ComputeSink`]-generic kernel dispatch across `flash_next` and
-//! `paged_causal`.
+//! `compiled`.
 
 use xedeek_core::{AttnGateType, ModelConfig, TensorDType};
 use xedeek_l0::{
@@ -156,7 +156,7 @@ pub(crate) struct GdnDispatchEnv<'a> {
     pub(crate) profile_tags: Option<[u8; 3]>,
 }
 
-/// Per-step GDN input layout shared across `flash_next` and `paged_causal`.
+/// Per-step GDN input layout shared across `flash_next` and `compiled`.
 pub(crate) struct GdnStepArgs<'a> {
     pub(crate) replay_qkv: Option<DevBufMut<'a, u16>>,
     pub(crate) a_dst: u64,

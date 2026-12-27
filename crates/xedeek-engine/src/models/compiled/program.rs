@@ -5,7 +5,7 @@ use xedeek_core::arch::{
     AttnWindow, ChannelMixerSpec, ModelPlan, ResidualSpec, ScheduleSpec, TokenMixerSpec,
 };
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_core::TensorDType;
+use xedeek_core::{AttnBias, ModelConfig, ModelFamily, TensorDType, TokenMixerConfig};
 
 use crate::EngineError;
 
@@ -51,6 +51,8 @@ pub enum CompiledRouterKind {
     GptOss = 0,
     /// Sigmoid grouped `noaux_tc` router (`GLM-4.7-Flash`, `DeepSeek-V3`).
     NoAuxTc = 1,
+    /// Softmax top-k / dynamic top-p router up to 512 experts (`HybridMoE` / `Qwen3-30B-A3B`).
+    Router512 = 2,
 }
 
 /// Depth-norm role for [`FusedOp::AttnResDepthNorm`].
@@ -135,8 +137,10 @@ pub enum FusedOp {
     KvWrite {
         /// Physical layer index.
         layer: u16,
-        /// Logical visit index into [`crate::state::StateArena`].
+        /// Logical visit index.
         visit: u16,
+        /// Dense KV layer index (`0..num_kv_layers`).
+        kv_idx: u16,
         /// QKV buffer slot.
         qkv: WsSlot,
         /// SWA ring capacity in tokens (`0` for unbounded full KV).
@@ -146,8 +150,10 @@ pub enum FusedOp {
     FusedQkvRopeKvWrite {
         /// Physical layer index.
         layer: u16,
-        /// Logical visit index into [`crate::state::StateArena`].
+        /// Logical visit index.
         visit: u16,
+        /// Dense KV layer index (`0..num_kv_layers`).
+        kv_idx: u16,
         /// Input normalized activation slot.
         src: WsSlot,
         /// Intermediate QKV buffer slot.
@@ -162,8 +168,10 @@ pub enum FusedOp {
     GqaAttention {
         /// Physical layer index.
         layer: u16,
-        /// Logical visit index into [`crate::state::StateArena`].
+        /// Logical visit index.
         visit: u16,
+        /// Dense KV layer index (`0..num_kv_layers`).
+        kv_idx: u16,
         /// Rotated query buffer slot.
         q_rot: WsSlot,
         /// Attention output slot.
@@ -178,6 +186,17 @@ pub enum FusedOp {
         swa_ring_cap: i32,
         /// KV cache quantization mode.
         kv_quant: KvQuantMode,
+    },
+    /// Gated DeltaNet (`linear_attn`) recurrent/chunked token mixer accumulated into `acc`.
+    GdnRecurrent {
+        /// Physical layer index.
+        layer: u16,
+        /// Dense GDN layer index (`0..num_gdn_layers`).
+        gdn_idx: u16,
+        /// Normalized input activation slot.
+        src: WsSlot,
+        /// Residual accumulator slot.
+        acc: WsSlot,
     },
     /// Unfused output projection (`src -> dst`, fused into [`Self::OProjAddResidual`]).
     LinearProj {
@@ -461,7 +480,7 @@ pub fn expand_plan_visits(plan: &ModelPlan) -> Vec<usize> {
 fn lower_layer_visit(
     plan: &ModelPlan,
     cfg: &LowerConfig,
-    (vi, pl, moe_idx): (usize, usize, u16),
+    (vi, pl, kv_idx, gdn_idx, moe_idx): (usize, usize, u16, u16, u16),
     (h, pad_k, pad): (usize, usize, bool),
     ops: &mut Vec<FusedOp>,
 ) -> Result<(), EngineError> {
@@ -471,8 +490,9 @@ fn lower_layer_visit(
     let visit =
         u16::try_from(vi).map_err(|_| EngineError::Runtime(format!("visit {vi} exceeds u16")))?;
     let is_mla = matches!(lp.token_mixer, TokenMixerSpec::Mla { .. });
+    let is_gqa64 = matches!(lp.token_mixer, TokenMixerSpec::Gqa { head_dim: 64, .. });
     ops.push(args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: layer * 2, dst: WsSlot::Norm));
-    let qkv_src = if pad && !is_mla {
+    let qkv_src = if pad && is_gqa64 {
         ops.push(args!(FusedOp::ZeroPadRows; src: WsSlot::Norm, dst: WsSlot::NormPad, src_cols: h as u16, dst_cols: pad_k as u16));
         WsSlot::NormPad
     } else {
@@ -480,7 +500,7 @@ fn lower_layer_visit(
     };
     match lp.token_mixer {
         TokenMixerSpec::Gqa {
-            head_dim,
+            head_dim: hd @ (64 | 128 | 256),
             window,
             sinks,
             ..
@@ -492,12 +512,15 @@ fn lower_layer_visit(
             ops.extend_from_slice(&[
                 args!(FusedOp::QkvProj; layer: layer, src: qkv_src, dst: WsSlot::Qkv),
                 args!(FusedOp::Rope; layer: layer, qkv: WsSlot::Qkv, q_rot: WsSlot::QRot),
-                args!(FusedOp::KvWrite; layer: layer, visit: visit, qkv: WsSlot::Qkv, swa_ring_cap: swa_cap),
-                args!(FusedOp::GqaAttention; layer: layer, visit: visit, q_rot: WsSlot::QRot, out: WsSlot::AttnOut, head_dim: head_dim as u16, sinks: sinks, swa_window: swa_w, swa_ring_cap: swa_cap, kv_quant: cfg.kv_quant),
+                args!(FusedOp::KvWrite; layer: layer, visit: visit, kv_idx: kv_idx, qkv: WsSlot::Qkv, swa_ring_cap: swa_cap),
+                args!(FusedOp::GqaAttention; layer: layer, visit: visit, kv_idx: kv_idx, q_rot: WsSlot::QRot, out: WsSlot::AttnOut, head_dim: hd as u16, sinks: sinks, swa_window: swa_w, swa_ring_cap: swa_cap, kv_quant: cfg.kv_quant),
                 args!(FusedOp::LinearProj; layer: layer, src: WsSlot::AttnOut, dst: WsSlot::MlpOut),
                 args!(FusedOp::AddResidual; acc: WsSlot::Residual, addend: WsSlot::MlpOut),
             ]);
         }
+        TokenMixerSpec::Gdn { .. } => ops.push(
+            args!(FusedOp::GdnRecurrent; layer: layer, gdn_idx: gdn_idx, src: WsSlot::Norm, acc: WsSlot::Residual),
+        ),
         TokenMixerSpec::Mla { .. } => ops.push(
             args!(FusedOp::MlaAttention; layer: layer, visit: visit, src: WsSlot::Norm, acc: WsSlot::Residual),
         ),
@@ -514,15 +537,18 @@ fn lower_layer_visit(
             args!(FusedOp::DenseMlp; layer: layer, src: WsSlot::Norm, acc: WsSlot::Residual),
         ]),
         ChannelMixerSpec::SparseMoe { gu_dtype, .. } => {
-            let act = if cfg.use_gpt_oss_swiglu || gu_dtype == TensorDType::Mxfp4G32 {
+            let is_oss = cfg.use_gpt_oss_swiglu || gu_dtype == TensorDType::Mxfp4G32;
+            let act = if is_oss {
                 CompiledMoeAct::GptOssSwiGlu
             } else {
                 CompiledMoeAct::SwiGlu
             };
             let router = if is_mla {
                 CompiledRouterKind::NoAuxTc
-            } else {
+            } else if is_oss {
                 CompiledRouterKind::GptOss
+            } else {
+                CompiledRouterKind::Router512
             };
             ops.extend_from_slice(&[
                 args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: layer * 2 + 1, dst: WsSlot::Norm),
@@ -604,17 +630,22 @@ pub fn lower_model_plan(plan: &ModelPlan, cfg: &LowerConfig) -> Result<Vec<Fused
     }
     let h = plan.dims.hidden_size as usize;
     let (pad_k, visits) = (cfg.pad_k.max(h), expand_plan_visits(plan));
-    let mut next_moe = 0u16;
-    let moe_idx: Vec<u16> = plan
+    let (mut next_kv, mut next_gdn, mut next_moe) = (0u16, 0u16, 0u16);
+    let idx_map: Vec<(u16, u16, u16)> = plan
         .layers
         .iter()
         .map(|l| {
-            let i = next_moe;
+            let out = (next_kv, next_gdn, next_moe);
+            next_kv += u16::from(matches!(
+                l.token_mixer,
+                TokenMixerSpec::Gqa { .. } | TokenMixerSpec::Mla { .. }
+            ));
+            next_gdn += u16::from(matches!(l.token_mixer, TokenMixerSpec::Gdn { .. }));
             next_moe += u16::from(matches!(
                 l.channel_mixer,
                 ChannelMixerSpec::SparseMoe { .. }
             ));
-            i
+            out
         })
         .collect();
     let mut ops = Vec::with_capacity(visits.len() * 10 + 4);
@@ -622,10 +653,11 @@ pub fn lower_model_plan(plan: &ModelPlan, cfg: &LowerConfig) -> Result<Vec<Fused
         dst: WsSlot::Residual,
     });
     for (vi, pl) in visits.into_iter().enumerate() {
+        let (kv_i, gdn_i, moe_i) = idx_map[pl];
         lower_layer_visit(
             plan,
             cfg,
-            (vi, pl, moe_idx[pl]),
+            (vi, pl, kv_i, gdn_i, moe_i),
             (h, pad_k, pad_k > h),
             &mut ops,
         )?;
@@ -693,6 +725,7 @@ fn try_fuse_window(win: &[FusedOp], stats: &mut FusionStats) -> Option<(FusedOp,
         }, FusedOp::KvWrite {
             layer: l3,
             visit,
+            kv_idx,
             qkv: qkv2,
             swa_ring_cap,
         }, ..]
@@ -700,7 +733,7 @@ fn try_fuse_window(win: &[FusedOp], stats: &mut FusionStats) -> Option<(FusedOp,
         {
             stats.qkv_rope_kv_fusions += 1;
             Some((
-                args!(FusedOp::FusedQkvRopeKvWrite; layer: layer, visit: visit, src: src, qkv: dst, q_rot: q_rot, swa_ring_cap: swa_ring_cap),
+                args!(FusedOp::FusedQkvRopeKvWrite; layer: layer, visit: visit, kv_idx: kv_idx, src: src, qkv: dst, q_rot: q_rot, swa_ring_cap: swa_ring_cap),
                 3,
             ))
         }
@@ -781,4 +814,179 @@ pub fn peephole_fuse(ops: Vec<FusedOp>, is_decode: bool) -> (Vec<FusedOp>, Fusio
     }
     stats.ops_after = out.len();
     (out, stats)
+}
+
+/// Structural summary extracted when lowering a [`ModelPlan`] for `CompiledEngine::load_from_plan`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CompiledPlanMeta {
+    pub(crate) num_kv_layers: usize,
+    pub(crate) num_gdn_layers: usize,
+    pub(crate) num_moe_layers: usize,
+    pub(crate) has_dense_mlp: bool,
+    pub(crate) has_gqa256_gate: bool,
+    pub(crate) norm_add_one: bool,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "validating and folding one LayerPlan token+channel mixer into ModelConfig"
+)]
+fn apply_plan_layer(
+    idx: usize,
+    layer: &xedeek_core::arch::LayerPlan,
+    partial_rotary_dim: u32,
+    cfg: &mut ModelConfig,
+    meta: &mut CompiledPlanMeta,
+) -> Result<(), EngineError> {
+    let bad = |m: String| Err(EngineError::InvalidInput(m));
+    match layer.token_mixer {
+        TokenMixerSpec::Gqa {
+            n_heads,
+            n_kv_heads,
+            head_dim: hd @ (128 | 256),
+            qk_norm,
+            attn_bias,
+            has_o_bias,
+            output_gate,
+            interleaved_q_gate,
+            window: AttnWindow::Full | AttnWindow::Sliding(_),
+            sinks: false,
+            qsa_indexer: false,
+            kv_source_layer: None,
+        } => {
+            if hd == 128 && partial_rotary_dim != 0 && partial_rotary_dim != 128 {
+                return bad("GQA-128 requires full rotary".into());
+            }
+            meta.has_gqa256_gate |= hd == 256 && interleaved_q_gate;
+            if meta.num_kv_layers == 0 {
+                (
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                ) = (n_heads, n_kv_heads, hd);
+                (cfg.mixer.has_qk_norm, cfg.mixer.attn_gate_type) = (qk_norm, output_gate);
+                cfg.mixer.attn_bias = AttnBias::from_flags(attn_bias, has_o_bias);
+            } else if (n_heads, n_kv_heads, hd)
+                != (
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                )
+            {
+                return bad(format!("layer {idx} GQA shape mismatch"));
+            }
+            meta.num_kv_layers += 1;
+        }
+        TokenMixerSpec::Gdn {
+            n_k_heads,
+            n_v_heads,
+            head_dim: 128,
+            conv_k: 4,
+            gate_type,
+        } => {
+            let m = &mut cfg.mixer;
+            if meta.num_gdn_layers == 0 {
+                (
+                    m.gdn_num_k_heads,
+                    m.gdn_num_v_heads,
+                    m.gdn_head_dim,
+                    m.gdn_conv_k,
+                    m.gdn_gate_type,
+                ) = (n_k_heads, n_v_heads, 128, 4, gate_type);
+            } else if (n_k_heads, n_v_heads) != (m.gdn_num_k_heads, m.gdn_num_v_heads) {
+                return bad(format!("layer {idx} GDN heads mismatch"));
+            }
+            meta.num_gdn_layers += 1;
+        }
+        ref o => return bad(format!("unsupported layer {idx} token mixer {o:?}")),
+    }
+    match layer.channel_mixer {
+        ChannelMixerSpec::DenseMlp {
+            intermediate_size,
+            bias: false,
+        } => {
+            meta.has_dense_mlp = true;
+            cfg.intermediate_size = cfg.intermediate_size.max(intermediate_size);
+        }
+        ChannelMixerSpec::SparseMoe {
+            num_experts,
+            top_k,
+            moe_intermediate_size,
+            norm_topk_prob,
+            route_scale,
+            swiglu_gate_cap,
+            swiglu_up_cap,
+            tied_expert_layer: None,
+            ..
+        } => {
+            let mc = &mut cfg.moe;
+            if meta.num_moe_layers == 0 {
+                (
+                    mc.num_experts,
+                    mc.num_experts_per_tok,
+                    mc.moe_intermediate_size,
+                ) = (num_experts, top_k, moe_intermediate_size);
+                (
+                    mc.norm_topk_prob,
+                    mc.route_scale,
+                    mc.swiglu_gate_cap,
+                    mc.swiglu_up_cap,
+                ) = (norm_topk_prob, route_scale, swiglu_gate_cap, swiglu_up_cap);
+            } else if (num_experts, top_k, moe_intermediate_size)
+                != (
+                    mc.num_experts,
+                    mc.num_experts_per_tok,
+                    mc.moe_intermediate_size,
+                )
+            {
+                return bad(format!("layer {idx} SparseMoe shape mismatch"));
+            }
+            meta.num_moe_layers += 1;
+        }
+        ref o => return bad(format!("unsupported layer {idx} channel mixer {o:?}")),
+    }
+    Ok(())
+}
+
+/// Validates and lowers a linear standard-residual [`ModelPlan`] (GQA-128/256, GDN, DenseMlp,
+/// SparseMoE) into `(ModelConfig, CompiledPlanMeta)` for [`super::CompiledEngine::load_from_plan`].
+pub(crate) fn plan_to_compiled_config(
+    plan: &ModelPlan,
+) -> Result<(ModelConfig, CompiledPlanMeta), EngineError> {
+    plan.validate()?;
+    if !matches!(plan.schedule, ScheduleSpec::Linear)
+        || !matches!(plan.residual, ResidualSpec::Standard)
+    {
+        return Err(EngineError::InvalidInput(
+            "CompiledEngine::load_from_plan requires Linear + Standard residual".into(),
+        ));
+    }
+    let (d, r) = (&plan.dims, &plan.rope);
+    let mut cfg = super::pod!(ModelConfig; num_hidden_layers = plan.layers.len() as u32, hidden_size = d.hidden_size,
+        vocab_size = d.vocab_size, active_lm_head_vocab = d.active_vocab_size, max_position_embeddings = d.max_position_embeddings,
+        rms_norm_eps = d.rms_norm_eps, tie_word_embeddings = d.tie_word_embeddings, rope_theta = r.theta,
+        mixer = super::pod!(TokenMixerConfig; rope_yarn = r.yarn, rope_llama3 = r.llama3, rope_freqs = r.freqs,
+            rope_interleave = r.interleave, partial_rotary_dim = r.partial_rotary_dim, mrope_section = r.mrope_section, mrope_interleaved = r.mrope_interleaved));
+    let mut meta = super::pod!(CompiledPlanMeta; norm_add_one = d.norm_add_one);
+    for (idx, layer) in plan.layers.iter().enumerate() {
+        apply_plan_layer(idx, layer, r.partial_rotary_dim, &mut cfg, &mut meta)?;
+    }
+    if meta.num_kv_layers == 0 {
+        return Err(EngineError::InvalidInput(
+            "CompiledEngine::load_from_plan requires >=1 GQA layer".into(),
+        ));
+    }
+    if !meta.has_dense_mlp {
+        cfg.intermediate_size = cfg.moe.moe_intermediate_size;
+    }
+    cfg.family = if meta.num_gdn_layers > 0 {
+        cfg.mixer.full_attn_stride = (plan.layers.len() / meta.num_kv_layers).max(1) as u32;
+        ModelFamily::Qwen38Dense
+    } else if meta.num_moe_layers > 0 {
+        ModelFamily::HybridMoe
+    } else {
+        ModelFamily::Qwen3Dense
+    };
+    cfg.normalize_active_vocab();
+    Ok((cfg, meta))
 }
