@@ -1,0 +1,1120 @@
+//! Streaming Gen12.5 (`DG2` / Arc Alchemist) batch buffer encoder and synchronous
+//! CCS/BCS dispatcher built exclusively on `@generated` Mesa `gen125.xml` packet encoders.
+//!
+//! Synchronization uses GPU `MI_STORE_DATA_IMM` + `DRM_IOCTL_XE_WAIT_USER_FENCE` only
+//! (never GPU `MI_SEMAPHORE_WAIT` polling CPU memory over PCIe).
+
+use std::sync::atomic::{fence, AtomicU64, Ordering};
+
+use crate::error::{L0Error, L0Result};
+use crate::pack::zebin::{ZeImplicitArgKind, ZeKernelInfo};
+
+use super::device::{align_up, XeDevice, DEFAULT_WAIT_TIMEOUT_NS};
+use super::heap::{InstructionHeap, LoadedKernel};
+use super::mem::{XeBuffer, XeBufferPlacement};
+use super::packets_gen::{
+    pref_slm_allocation_size, CfeState, ComputeWalker, ComputeWalkerBody, InterfaceDescriptorData,
+    MiBatchBufferEnd, MiFlushDw, MiStoreDataImm, PipeControl, PipelineSelect, PostsyncData,
+    StateBaseAddress, StateComputeMode, XyBlockCopyBlt,
+};
+use super::uapi::{DrmXeSync, DG2_MOCS_UC, DG2_MOCS_WB, DRM_XE_UFENCE_WAIT_OP_GTE};
+
+/// Mapped coherent host ring size (`2 MiB`, zero VRAM cost).
+const RING_BO_BYTES: usize = 2 * 1024 * 1024;
+/// Offset of the Indirect Object Heap (IOH) region inside the ring BO.
+const IOH_BASE_OFFSET: usize = 4096;
+/// Byte size of the IOH region (`1 MiB - 4 KiB`).
+const IOH_LIMIT_OFFSET: usize = 1024 * 1024;
+/// Offset of the Command Batch Buffer region inside the ring BO.
+const CMD_BASE_OFFSET: usize = 1024 * 1024;
+/// Byte offset inside the fence page for GPU-emitted `MI_STORE_DATA_IMM` timeline fence.
+const BATCH_FENCE_OFFSET: usize = 0;
+/// Byte offset inside the fence page for `xe.ko` `DRM_XE_SYNC_TYPE_USER_FENCE`.
+const KMD_FENCE_OFFSET: usize = 8;
+/// Dummy resident private/scratch VRAM BO (`64 KiB`) backing `private_base_stateless`.
+const PRIVATE_SCRATCH_BYTES: usize = 64 * 1024;
+/// Arc A770 maximum hardware threads across 32 Xe-cores (`32 * 16 EUs * 8 threads`).
+const DG2_MAX_HARDWARE_THREADS: u32 = 4096;
+/// DG2 GRF register width in bytes (`32 B`).
+const DG2_GRF_BYTES: usize = 32;
+/// 64-byte command / indirect data alignment required by `COMPUTE_WALKER`.
+const INDIRECT_DATA_ALIGN: usize = 64;
+/// 2D linear copy row width (`4096 B`) for `XY_BLOCK_COPY_BLT` chunking (`<= 16384`).
+const BLT_ROW_WIDTH_BYTES: usize = 4096;
+/// Maximum rows per single `XY_BLOCK_COPY_BLT` packet (`14-bit` height field -> `16384`).
+const BLT_MAX_ROWS: usize = 16384;
+
+/// DG2 `MEMORY_OBJECT_CONTROL_STATE` field encoding (`index << 1`, bit 0 = encrypted `0`).
+const DG2_MOCS_UC_FIELD: u32 = DG2_MOCS_UC << 1;
+const DG2_MOCS_WB_FIELD: u32 = DG2_MOCS_WB << 1;
+
+/// Explicit user kernel argument supplied to [`XeDispatcher::dispatch_kernel`].
+#[derive(Debug, Clone, Copy)]
+pub enum XeKernelArg<'a> {
+    /// 64-bit GPU virtual address (`arg_bypointer`).
+    DevicePtr(u64),
+    /// By-value scalar or `#[repr(C)]` POD struct bytes (`arg_byvalue`).
+    ByValue(&'a [u8]),
+}
+
+impl XeKernelArg<'_> {
+    /// Construct a by-value argument from any `Copy` POD value's raw byte representation.
+    ///
+    /// # Safety
+    /// `T` must have no uninitialized padding bytes read by the kernel (standard `#[repr(C)]` POD).
+    #[must_use]
+    pub fn from_pod<T: Copy>(val: &T) -> XeKernelArg<'_> {
+        // SAFETY: Reading the byte representation of a live `Copy` POD reference for kernel upload.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::from_ref(val).cast::<u8>(),
+                std::mem::size_of::<T>(),
+            )
+        };
+        XeKernelArg::ByValue(bytes)
+    }
+}
+
+/// Packed Indirect Object Heap payload + inline data ready for `COMPUTE_WALKER`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedDispatchPayload {
+    /// 64-byte-aligned IOH byte buffer (`cross_thread_remainder || per_thread_local_ids`).
+    pub ioh_bytes: Vec<u8>,
+    /// Optional 32-byte inline parameter block placed directly in `COMPUTE_WALKER`.
+    pub inline_data: [u32; 8],
+    /// True when `COMPUTE_WALKER` must set `emit_inline_parameter`.
+    pub emit_inline_parameter: bool,
+    /// True when local IDs were packed into `ioh_bytes` by the runtime (ESIMD `simd_size == 1`).
+    pub local_ids_by_runtime: bool,
+    /// Number of hardware threads per work-group (`INTERFACE_DESCRIPTOR_DATA`).
+    pub threads_per_wg: u32,
+}
+
+/// Encode `INTERFACE_DESCRIPTOR_DATA.SharedLocalMemorySize` (`0..=7`) from SLM bytes.
+#[must_use]
+pub const fn encode_slm_size(slm_bytes: u32) -> u32 {
+    if slm_bytes == 0 {
+        InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_0K
+    } else if slm_bytes <= 1024 {
+        InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_1K
+    } else if slm_bytes <= 2048 {
+        InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_2K
+    } else if slm_bytes <= 4096 {
+        InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_4K
+    } else if slm_bytes <= 8192 {
+        InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_8K
+    } else if slm_bytes <= 16384 {
+        InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_16K
+    } else if slm_bytes <= 32768 {
+        InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_32K
+    } else {
+        InterfaceDescriptorData::SHARED_LOCAL_MEMORY_SIZE_ENCODES_64K
+    }
+}
+
+/// Encode `INTERFACE_DESCRIPTOR_DATA.PreferredSlmAllocationSize` (`PREF_SLM_ALLOCATION_SIZE`).
+#[must_use]
+pub const fn encode_preferred_slm_size(slm_bytes: u32) -> u32 {
+    if slm_bytes == 0 {
+        0
+    } else if slm_bytes <= 16384 {
+        pref_slm_allocation_size::SLM_ENCODES_16K
+    } else if slm_bytes <= 32768 {
+        pref_slm_allocation_size::SLM_ENCODES_32K
+    } else {
+        pref_slm_allocation_size::SLM_ENCODES_64K
+    }
+}
+
+/// Encode `INTERFACE_DESCRIPTOR_DATA.NumberOfBarriers` (`BARRIER_SIZE_*`).
+#[must_use]
+pub const fn encode_barrier_count(barriers: u32) -> u32 {
+    match barriers {
+        0 => InterfaceDescriptorData::BARRIER_SIZE_NONE,
+        1 => InterfaceDescriptorData::BARRIER_SIZE_B1,
+        2 => InterfaceDescriptorData::BARRIER_SIZE_B2,
+        3..=4 => InterfaceDescriptorData::BARRIER_SIZE_B4,
+        5..=8 => InterfaceDescriptorData::BARRIER_SIZE_B8,
+        9..=16 => InterfaceDescriptorData::BARRIER_SIZE_B16,
+        17..=24 => InterfaceDescriptorData::BARRIER_SIZE_B24,
+        _ => InterfaceDescriptorData::BARRIER_SIZE_B32,
+    }
+}
+
+/// Map `.ze_info` `simd_size` (`1 | 8 | 16 | 32`) to `COMPUTE_WALKER` hardware SIMD enum.
+#[must_use]
+pub const fn encode_walker_simd(simd_size: u32) -> u32 {
+    match simd_size {
+        8 => ComputeWalkerBody::SIMD_SIZE_SIMD8,
+        16 => ComputeWalkerBody::SIMD_SIZE_SIMD16,
+        // Both ESIMD (`simd_size == 1`) and SIMT32 use `SIMD32` per Intel NEO `simd_helper.h`.
+        _ => ComputeWalkerBody::SIMD_SIZE_SIMD32,
+    }
+}
+
+/// Compute `COMPUTE_WALKER.ExecutionMask` matching Intel NEO `EncodeDispatchKernel`.
+#[must_use]
+pub const fn compute_execution_mask(simd_size: u32, work_group_items: u32) -> u32 {
+    if simd_size <= 1 || simd_size >= 32 {
+        if simd_size == 1 {
+            return u32::MAX;
+        }
+        let rem = work_group_items & 31;
+        return if rem == 0 {
+            u32::MAX
+        } else {
+            (1u32 << rem) - 1
+        };
+    }
+    let rem = work_group_items & (simd_size - 1);
+    if rem == 0 {
+        (1u32 << simd_size) - 1
+    } else {
+        (1u32 << rem) - 1
+    }
+}
+
+/// Compute `COMPUTE_WALKER.WalkOrder` from `.ze_info` `[dim0, dim1, dim2]`.
+#[must_use]
+pub const fn encode_walk_order(order: Option<[u32; 3]>) -> u32 {
+    match order {
+        Some([0, 2, 1]) => ComputeWalkerBody::WALK_ORDER_WALK_021,
+        Some([1, 0, 2]) => ComputeWalkerBody::WALK_ORDER_WALK_102,
+        Some([1, 2, 0]) => ComputeWalkerBody::WALK_ORDER_WALK_120,
+        Some([2, 0, 1]) => ComputeWalkerBody::WALK_ORDER_WALK_201,
+        Some([2, 1, 0]) => ComputeWalkerBody::WALK_ORDER_WALK_210,
+        _ => ComputeWalkerBody::WALK_ORDER_WALK_012,
+    }
+}
+
+/// Pack explicit arguments, implicit cross-thread arguments, inline data, and ESIMD
+/// `packed_local_ids` per-thread payload according to `kernel`'s `.ze_info` metadata.
+pub fn pack_kernel_payload(
+    kernel: &LoadedKernel,
+    group_size: [u32; 3],
+    group_count: [u32; 3],
+    args: &[XeKernelArg<'_>],
+    private_base_gpu_va: u64,
+) -> L0Result<PackedDispatchPayload> {
+    if group_size[0] == 0
+        || group_size[1] == 0
+        || group_size[2] == 0
+        || group_count[0] == 0
+        || group_count[1] == 0
+        || group_count[2] == 0
+    {
+        return Err(L0Error::InvalidArgument(format!(
+            "kernel `{}` grid dimensions must be non-zero (group_size={group_size:?}, \
+             group_count={group_count:?})",
+            kernel.name
+        )));
+    }
+    if args.len() != kernel.explicit_schemas.len() {
+        return Err(L0Error::InvalidArgument(format!(
+            "kernel `{}` expects {} explicit args, got {}",
+            kernel.name,
+            kernel.explicit_schemas.len(),
+            args.len()
+        )));
+    }
+
+    let mut cross_thread = vec![0u8; kernel.cross_thread_size as usize];
+    write_explicit_args(&kernel.ze_info, args, &mut cross_thread)?;
+    write_implicit_cross_thread_args(
+        kernel,
+        group_size,
+        group_count,
+        private_base_gpu_va,
+        &mut cross_thread,
+    )?;
+
+    let inline_req = kernel.ze_info.execution_env.inline_data_payload_size as usize;
+    let (inline_data, emit_inline_parameter, ct_rem) =
+        split_inline_payload(&cross_thread, inline_req);
+
+    let wg_items = group_size[0]
+        .checked_mul(group_size[1])
+        .and_then(|v| v.checked_mul(group_size[2]))
+        .ok_or_else(|| L0Error::InvalidArgument("work-group item count overflow".into()))?;
+    let simd = kernel.ze_info.execution_env.simd_size.max(1);
+    let threads_per_wg = if simd == 1 {
+        wg_items
+    } else {
+        wg_items.div_ceil(simd)
+    };
+
+    let has_packed_local_ids = kernel
+        .implicit_args
+        .iter()
+        .any(|a| a.per_thread && a.kind == ZeImplicitArgKind::PackedLocalIds);
+    let local_ids_by_runtime = simd == 1 && has_packed_local_ids;
+
+    let mut ioh_bytes = ct_rem.to_vec();
+    if local_ids_by_runtime {
+        append_simd1_packed_local_ids(
+            &mut ioh_bytes,
+            group_size,
+            kernel.ze_info.work_group_walk_order(),
+        )?;
+    }
+
+    let aligned_len = align_up(ioh_bytes.len() as u64, INDIRECT_DATA_ALIGN as u64)
+        .ok_or_else(|| L0Error::InvalidArgument("IOH payload length overflow".into()))?
+        as usize;
+    ioh_bytes.resize(aligned_len, 0);
+
+    Ok(PackedDispatchPayload {
+        ioh_bytes,
+        inline_data,
+        emit_inline_parameter,
+        local_ids_by_runtime,
+        threads_per_wg,
+    })
+}
+
+fn write_explicit_args(
+    info: &ZeKernelInfo,
+    args: &[XeKernelArg<'_>],
+    cross_thread: &mut [u8],
+) -> L0Result<()> {
+    let ct_len = cross_thread.len();
+    for slice_meta in info.explicit_args() {
+        let arg_idx = slice_meta.arg_index.ok_or_else(|| {
+            L0Error::Zebin("explicit_args returned entry without arg_index".into())
+        })? as usize;
+        let dst_start = slice_meta.offset as usize;
+        let dst_end = dst_start + slice_meta.size as usize;
+        let dst = cross_thread.get_mut(dst_start..dst_end).ok_or_else(|| {
+            L0Error::Zebin(format!(
+                "kernel `{}` arg {arg_idx} offset {dst_start}..{dst_end} exceeds cross-thread \
+                 buffer {ct_len}",
+                info.name,
+            ))
+        })?;
+        match (slice_meta.arg_type.as_str(), args[arg_idx]) {
+            ("arg_bypointer", XeKernelArg::DevicePtr(va)) => {
+                let bytes = va.to_le_bytes();
+                let copy_len = dst.len().min(bytes.len());
+                dst[..copy_len].copy_from_slice(&bytes[..copy_len]);
+            }
+            ("arg_byvalue", XeKernelArg::ByValue(src)) => {
+                let src_start = slice_meta.source_offset as usize;
+                let src_end = src_start + slice_meta.size as usize;
+                let part = src.get(src_start..src_end).ok_or_else(|| {
+                    L0Error::InvalidArgument(format!(
+                        "kernel `{}` arg {arg_idx} by-value buffer len {} too small for \
+                         source slice {src_start}..{src_end}",
+                        info.name,
+                        src.len()
+                    ))
+                })?;
+                dst.copy_from_slice(part);
+            }
+            (expected, supplied) => {
+                return Err(L0Error::InvalidArgument(format!(
+                    "kernel `{}` arg {arg_idx} type mismatch: expected `{expected}`, got \
+                     {supplied:?}",
+                    info.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_implicit_cross_thread_args(
+    kernel: &LoadedKernel,
+    group_size: [u32; 3],
+    group_count: [u32; 3],
+    private_base_gpu_va: u64,
+    cross_thread: &mut [u8],
+) -> L0Result<()> {
+    let global_size = [
+        group_size[0].saturating_mul(group_count[0]),
+        group_size[1].saturating_mul(group_count[1]),
+        group_size[2].saturating_mul(group_count[2]),
+    ];
+    for imp in kernel.implicit_args.iter().filter(|a| !a.per_thread) {
+        let start = imp.offset as usize;
+        let end = start + imp.size as usize;
+        let dst = cross_thread.get_mut(start..end).ok_or_else(|| {
+            L0Error::Zebin(format!(
+                "kernel `{}` implicit {:?} range {start}..{end} out of bounds",
+                kernel.name, imp.kind
+            ))
+        })?;
+        match imp.kind {
+            ZeImplicitArgKind::LocalSize | ZeImplicitArgKind::EnqueuedLocalSize => {
+                write_u32_triple(dst, group_size);
+            }
+            ZeImplicitArgKind::GlobalSize => write_u32_triple(dst, global_size),
+            ZeImplicitArgKind::GlobalIdOffset => write_u32_triple(dst, [0, 0, 0]),
+            ZeImplicitArgKind::PrivateBaseStateless => {
+                let bytes = private_base_gpu_va.to_le_bytes();
+                let n = dst.len().min(bytes.len());
+                dst[..n].copy_from_slice(&bytes[..n]);
+            }
+            ZeImplicitArgKind::LocalId | ZeImplicitArgKind::PackedLocalIds => {}
+        }
+    }
+    Ok(())
+}
+
+fn write_u32_triple(dst: &mut [u8], vals: [u32; 3]) {
+    let mut tmp = [0u8; 12];
+    tmp[0..4].copy_from_slice(&vals[0].to_le_bytes());
+    tmp[4..8].copy_from_slice(&vals[1].to_le_bytes());
+    tmp[8..12].copy_from_slice(&vals[2].to_le_bytes());
+    let n = dst.len().min(tmp.len());
+    dst[..n].copy_from_slice(&tmp[..n]);
+}
+
+fn split_inline_payload(cross_thread: &[u8], inline_req: usize) -> ([u32; 8], bool, &[u8]) {
+    if inline_req == 0 || cross_thread.is_empty() {
+        return ([0u32; 8], false, cross_thread);
+    }
+    let take = inline_req.min(32).min(cross_thread.len());
+    let mut raw = [0u8; 32];
+    raw[..take].copy_from_slice(&cross_thread[..take]);
+    let mut inline = [0u32; 8];
+    for (idx, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+        inline[idx] = u32::from_le_bytes(*chunk);
+    }
+    (inline, true, &cross_thread[take..])
+}
+
+/// Emit Intel NEO `generateLocalIDsForSimdOne`: one 32-byte GRF per thread containing
+/// `[local_x: u16, local_y: u16, local_z: u16]` in walk order.
+fn append_simd1_packed_local_ids(
+    out: &mut Vec<u8>,
+    group_size: [u32; 3],
+    walk_order: Option<[u32; 3]>,
+) -> L0Result<()> {
+    let dims = match walk_order {
+        Some([d0, d1, d2]) if d0 < 3 && d1 < 3 && d2 < 3 && d0 != d1 && d1 != d2 && d0 != d2 => {
+            [d0 as usize, d1 as usize, d2 as usize]
+        }
+        _ => [0, 1, 2],
+    };
+    let n0 = group_size[dims[0]];
+    let n1 = group_size[dims[1]];
+    let n2 = group_size[dims[2]];
+    let total = (n0 as usize)
+        .checked_mul(n1 as usize)
+        .and_then(|v| v.checked_mul(n2 as usize))
+        .ok_or_else(|| L0Error::InvalidArgument("local ID grid overflow".into()))?;
+    out.reserve(total * DG2_GRF_BYTES);
+
+    for i2 in 0..n2 {
+        for i1 in 0..n1 {
+            for i0 in 0..n0 {
+                let mut coords = [0u16; 3];
+                coords[dims[0]] = i0 as u16;
+                coords[dims[1]] = i1 as u16;
+                coords[dims[2]] = i2 as u16;
+                let mut grf = [0u8; DG2_GRF_BYTES];
+                grf[0..2].copy_from_slice(&coords[0].to_le_bytes());
+                grf[2..4].copy_from_slice(&coords[1].to_le_bytes());
+                grf[4..6].copy_from_slice(&coords[2].to_le_bytes());
+                out.extend_from_slice(&grf);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Encode BCS linear buffer copy packets (`XY_BLOCK_COPY_BLT` chunks + `MI_FLUSH_DW`).
+pub fn encode_bcs_copy_packets(
+    src_gpu_va: u64,
+    src_placement: XeBufferPlacement,
+    dst_gpu_va: u64,
+    dst_placement: XeBufferPlacement,
+    byte_len: usize,
+    out: &mut Vec<u32>,
+) -> L0Result<()> {
+    if byte_len == 0 {
+        return Err(L0Error::InvalidArgument(
+            "BCS copy length must be greater than zero".into(),
+        ));
+    }
+    let src_mem = placement_to_blt_mem(src_placement);
+    let dst_mem = placement_to_blt_mem(dst_placement);
+    let mut offset = 0usize;
+    let mut remaining = byte_len;
+
+    while remaining > 0 {
+        let (width, height) = if remaining >= BLT_ROW_WIDTH_BYTES {
+            let rows = (remaining / BLT_ROW_WIDTH_BYTES).min(BLT_MAX_ROWS);
+            (BLT_ROW_WIDTH_BYTES, rows)
+        } else {
+            (remaining, 1)
+        };
+        let chunk_bytes = width * height;
+        let blt = XyBlockCopyBlt {
+            color_depth: XyBlockCopyBlt::XY_BPP_8_BIT,
+            destination_pitch: (width as u32) - 1,
+            destination_mocs: DG2_MOCS_UC_FIELD,
+            destination_tiling: XyBlockCopyBlt::XY_TILE_LINEAR,
+            destination_x1: 0,
+            destination_y1: 0,
+            destination_x2: width as i32,
+            destination_y2: height as i32,
+            destination_base_address: dst_gpu_va + offset as u64,
+            destination_target_memory: dst_mem,
+            source_x1: 0,
+            source_y1: 0,
+            source_pitch: (width as u32) - 1,
+            source_mocs: DG2_MOCS_UC_FIELD,
+            source_tiling: XyBlockCopyBlt::XY_TILE_LINEAR,
+            source_base_address: src_gpu_va + offset as u64,
+            source_target_memory: src_mem,
+            destination_surface_height: (height as u32) - 1,
+            destination_surface_width: (width as u32) - 1,
+            destination_surface_type: XyBlockCopyBlt::XY_SURFTYPE_2D,
+            source_surface_height: (height as u32) - 1,
+            source_surface_width: (width as u32) - 1,
+            source_surface_type: XyBlockCopyBlt::XY_SURFTYPE_2D,
+            ..Default::default()
+        };
+        blt.emit(out);
+        offset += chunk_bytes;
+        remaining -= chunk_bytes;
+    }
+
+    MiFlushDw {
+        flush_llc: true,
+        ..Default::default()
+    }
+    .emit(out);
+    Ok(())
+}
+
+const fn placement_to_blt_mem(placement: XeBufferPlacement) -> u32 {
+    match placement {
+        XeBufferPlacement::Vram => XyBlockCopyBlt::XY_MEM_LOCAL,
+        XeBufferPlacement::System => XyBlockCopyBlt::XY_MEM_SYSTEM,
+    }
+}
+
+/// Encode a 64-bit `MI_STORE_DATA_IMM` timeline fence write + `MI_BATCH_BUFFER_END`.
+pub fn encode_fence_and_end(fence_gpu_va: u64, seq: u64, out: &mut Vec<u32>) {
+    MiStoreDataImm {
+        dword_length: 3, // 5 DWords total for 64-bit QWord store
+        force_write_completion_check: true,
+        store_qword: 1,
+        address: fence_gpu_va,
+        immediate_data: seq,
+        ..Default::default()
+    }
+    .emit(out);
+    MiBatchBufferEnd::default().emit(out);
+}
+
+/// Encode CCS compute pipeline state preamble (`PIPE_CONTROL`, `PIPELINE_SELECT`,
+/// `STATE_COMPUTE_MODE`, `STATE_BASE_ADDRESS`, `CFE_STATE`).
+pub fn encode_ccs_preamble(
+    instruction_base_va: u64,
+    indirect_base_va: u64,
+    has_dpas: bool,
+    large_grf: bool,
+    disable_eu_fusion: bool,
+    out: &mut Vec<u32>,
+) {
+    PipeControl {
+        command_streamer_stall_enable: true,
+        instruction_cache_invalidate_enable: true,
+        state_cache_invalidation_enable: true,
+        constant_cache_invalidation_enable: true,
+        texture_cache_invalidation_enable: true,
+        dc_flush_enable: true,
+        ..Default::default()
+    }
+    .emit(out);
+
+    PipelineSelect {
+        pipeline_selection: PipelineSelect::PIPELINE_SELECTION_GPGPU,
+        systolic_mode_enable: has_dpas,
+        // Mask bits [15:8] guard bits [7:0]: 0x03 updates pipeline_selection, 0x80 updates systolic_mode.
+        mask_bits: 0x83,
+        ..Default::default()
+    }
+    .emit(out);
+
+    StateComputeMode {
+        force_non_coherent_dg2: StateComputeMode::FORCE_NON_COHERENT_DG2_FORCE_GPU_NON_COHERENT,
+        force_non_coherent_dg2_mask: 0x3,
+        large_grf_mode: large_grf,
+        large_grf_mode_mask: true,
+        ..Default::default()
+    }
+    .emit(out);
+
+    StateBaseAddress {
+        general_state_base_address_modify_enable: true,
+        general_state_mocs: DG2_MOCS_WB_FIELD,
+        general_state_buffer_size_modify_enable: true,
+        general_state_buffer_size: 0x000f_ffff,
+        stateless_data_port_access_mocs: DG2_MOCS_WB_FIELD,
+        l1_cache_control: StateBaseAddress::L1CC_WB,
+        surface_state_base_address_modify_enable: true,
+        surface_state_mocs: DG2_MOCS_WB_FIELD,
+        dynamic_state_base_address_modify_enable: true,
+        dynamic_state_mocs: DG2_MOCS_WB_FIELD,
+        dynamic_state_buffer_size_modify_enable: true,
+        dynamic_state_buffer_size: 0x000f_ffff,
+        indirect_object_base_address_modify_enable: true,
+        indirect_object_mocs: DG2_MOCS_WB_FIELD,
+        indirect_object_base_address: indirect_base_va,
+        indirect_object_buffer_size_modify_enable: true,
+        indirect_object_buffer_size: 0x000f_ffff,
+        instruction_base_address_modify_enable: true,
+        instruction_mocs: DG2_MOCS_WB_FIELD,
+        instruction_base_address: instruction_base_va,
+        instruction_buffer_size_modify_enable: true,
+        instruction_buffer_size: 0x000f_ffff,
+        bindless_surface_state_base_address_modify_enable: true,
+        bindless_surface_state_mocs: DG2_MOCS_WB_FIELD,
+        bindless_sampler_state_base_address_modify_enable: true,
+        bindless_sampler_state_mocs: DG2_MOCS_WB_FIELD,
+        ..Default::default()
+    }
+    .emit(out);
+
+    CfeState {
+        number_of_walkers: 1,
+        // On Gen12.5 (DG2), `Fused EU Dispatch = true` disables EU fusion (Intel NEO preamble_xe_hpg_core.cpp).
+        fused_eu_dispatch: disable_eu_fusion,
+        over_dispatch_control: CfeState::OVER_DISPATCH_CONTROL_OVER_DISPATCH_NONE,
+        maximum_number_of_threads: DG2_MAX_HARDWARE_THREADS,
+        ..Default::default()
+    }
+    .emit(out);
+}
+
+/// Encode `COMPUTE_WALKER` + post-dispatch `PIPE_CONTROL` flush for `kernel`.
+pub fn encode_compute_walker(
+    kernel: &LoadedKernel,
+    payload: &PackedDispatchPayload,
+    ioh_offset: u32,
+    group_size: [u32; 3],
+    group_count: [u32; 3],
+    out: &mut Vec<u32>,
+) {
+    let env = &kernel.ze_info.execution_env;
+    let kernel_start_pointer = if payload.local_ids_by_runtime {
+        kernel.text_offset
+    } else {
+        kernel.text_offset + env.offset_to_skip_per_thread_data_load
+    };
+    let tg_dispatch_size = if payload.threads_per_wg == 1 {
+        InterfaceDescriptorData::THREAD_GROUP_DISPATCH_SIZE_TG_SIZE_2
+    } else {
+        InterfaceDescriptorData::THREAD_GROUP_DISPATCH_SIZE_TG_SIZE_1
+    };
+    let idd = InterfaceDescriptorData {
+        kernel_start_pointer,
+        denorm_mode: InterfaceDescriptorData::DENORM_MODE_SETBYKERNEL,
+        thread_preemption_disable: u32::from(env.disable_mid_thread_preemption),
+        number_of_threads_in_gpgpu_thread_group: payload.threads_per_wg,
+        shared_local_memory_size: encode_slm_size(env.slm_size),
+        barrier_enable: env.barrier_count > 0,
+        rounding_mode: InterfaceDescriptorData::ROUNDING_MODE_RTNE,
+        thread_group_dispatch_size: tg_dispatch_size,
+        number_of_barriers: encode_barrier_count(env.barrier_count),
+        preferred_slm_allocation_size: encode_preferred_slm_size(env.slm_size),
+        ..Default::default()
+    };
+
+    let hw_simd = encode_walker_simd(env.simd_size);
+    let wg_items = group_size[0] * group_size[1] * group_size[2];
+    let hw_local_ids = !payload.local_ids_by_runtime
+        && kernel
+            .implicit_args
+            .iter()
+            .any(|a| a.per_thread && a.kind == ZeImplicitArgKind::LocalId);
+
+    let (emit_local, local_x_max, local_y_max, local_z_max) = if hw_local_ids {
+        (
+            ComputeWalkerBody::EMIT_LOCAL_EMIT_XYZ,
+            group_size[0] - 1,
+            group_size[1] - 1,
+            group_size[2] - 1,
+        )
+    } else {
+        (ComputeWalkerBody::EMIT_LOCAL_EMIT_NONE, 0, 0, 0)
+    };
+
+    let body = ComputeWalkerBody {
+        indirect_data_length: payload.ioh_bytes.len() as u32,
+        indirect_data_start_address: ioh_offset,
+        message_simd: hw_simd,
+        walk_order: encode_walk_order(kernel.ze_info.work_group_walk_order()),
+        emit_inline_parameter: payload.emit_inline_parameter,
+        emit_local,
+        generate_local_id: hw_local_ids,
+        simd_size: hw_simd,
+        execution_mask: compute_execution_mask(env.simd_size, wg_items),
+        local_x_maximum: local_x_max,
+        local_y_maximum: local_y_max,
+        local_z_maximum: local_z_max,
+        thread_group_id_x_dimension: group_count[0],
+        thread_group_id_y_dimension: group_count[1],
+        thread_group_id_z_dimension: group_count[2],
+        interface_descriptor: idd,
+        post_sync: PostsyncData {
+            operation: PostsyncData::OPERATION_NO_WRITE,
+            mocs: DG2_MOCS_WB_FIELD,
+            ..Default::default()
+        },
+        inline_data: payload.inline_data,
+        ..Default::default()
+    };
+
+    ComputeWalker {
+        systolic_mode_enable: env.has_dpas,
+        body,
+        ..Default::default()
+    }
+    .emit(out);
+
+    PipeControl {
+        hdc_pipeline_flush_enable: true,
+        untyped_data_port_cache_flush_enable: true,
+        dc_flush_enable: true,
+        pipe_control_flush_enable: true,
+        command_streamer_stall_enable: true,
+        flush_llc: true,
+        ..Default::default()
+    }
+    .emit(out);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CcsPipelineState {
+    instruction_base_va: u64,
+    has_dpas: bool,
+    large_grf: bool,
+    disable_eu_fusion: bool,
+}
+
+/// Streaming batch buffer ring & synchronous CCS/BCS dispatcher over [`XeDevice`].
+pub struct XeDispatcher {
+    device: XeDevice,
+    ring_bo: XeBuffer,
+    private_bo: XeBuffer,
+    ioh_cursor: usize,
+    cmd_cursor: usize,
+    timeline_seq: u64,
+    timeout_ns: i64,
+    last_ccs_state: Option<CcsPipelineState>,
+    scratch_dwords: Vec<u32>,
+}
+
+impl XeDispatcher {
+    /// Create a new dispatcher owning a `2 MiB` coherent host ring BO and a `64 KiB` VRAM scratch BO.
+    pub fn new(device: &XeDevice) -> L0Result<Self> {
+        let mut ring_bo = XeBuffer::alloc_host(device, RING_BO_BYTES)?;
+        if let Some(slice) = ring_bo.as_mut_slice() {
+            slice[..4096].fill(0);
+        }
+        let private_bo = XeBuffer::alloc_vram(device, PRIVATE_SCRATCH_BYTES)?;
+        Ok(Self {
+            device: device.clone(),
+            ring_bo,
+            private_bo,
+            ioh_cursor: IOH_BASE_OFFSET,
+            cmd_cursor: CMD_BASE_OFFSET,
+            timeline_seq: 0,
+            timeout_ns: DEFAULT_WAIT_TIMEOUT_NS,
+            last_ccs_state: None,
+            scratch_dwords: Vec::with_capacity(256),
+        })
+    }
+
+    /// Borrow the underlying [`XeDevice`].
+    #[must_use]
+    pub const fn device(&self) -> &XeDevice {
+        &self.device
+    }
+
+    /// Return the GPU VA of the resident `64 KiB` private/scratch BO.
+    #[must_use]
+    pub const fn private_scratch_gpu_va(&self) -> u64 {
+        self.private_bo.gpu_va()
+    }
+
+    /// Submit a minimal no-op CCS batch (`MI_STORE_DATA_IMM` + `MI_BATCH_BUFFER_END`)
+    /// and wait for completion via `DRM_IOCTL_XE_WAIT_USER_FENCE`.
+    pub fn submit_noop_ccs(&mut self) -> L0Result<()> {
+        let seq = self.next_seq();
+        let fence_va = self.batch_fence_gpu_va();
+        self.scratch_dwords.clear();
+        encode_fence_and_end(fence_va, seq, &mut self.scratch_dwords);
+        self.submit_scratch_and_wait(self.device.ccs_queue_id(), seq)
+    }
+
+    /// Copy `byte_len` bytes from `src` to `dst` on the hardware Blitter/Copy Engine (`BCS`)
+    /// using `XY_BLOCK_COPY_BLT` + `MI_FLUSH_DW` + `MI_STORE_DATA_IMM` + `WAIT_USER_FENCE`.
+    pub fn copy_buffer_bcs(
+        &mut self,
+        src: &XeBuffer,
+        dst: &XeBuffer,
+        byte_len: usize,
+    ) -> L0Result<()> {
+        if byte_len > src.size() || byte_len > dst.size() {
+            return Err(L0Error::InvalidArgument(format!(
+                "BCS copy length {byte_len} exceeds buffer sizes (src={}, dst={})",
+                src.size(),
+                dst.size()
+            )));
+        }
+        let bcs_q = self.device.bcs_queue_id();
+        if bcs_q == 0 {
+            return Err(L0Error::InvalidArgument(
+                "device has no BCS copy exec queue".into(),
+            ));
+        }
+        let seq = self.next_seq();
+        let fence_va = self.batch_fence_gpu_va();
+        self.scratch_dwords.clear();
+        encode_bcs_copy_packets(
+            src.gpu_va(),
+            src.placement(),
+            dst.gpu_va(),
+            dst.placement(),
+            byte_len,
+            &mut self.scratch_dwords,
+        )?;
+        encode_fence_and_end(fence_va, seq, &mut self.scratch_dwords);
+        self.submit_scratch_and_wait(bcs_q, seq)
+    }
+
+    /// Dispatch a compiled kernel from `heap` on the CCS compute queue and wait for completion.
+    pub fn dispatch_kernel(
+        &mut self,
+        heap: &InstructionHeap,
+        kernel: &LoadedKernel,
+        group_size: [u32; 3],
+        group_count: [u32; 3],
+        args: &[XeKernelArg<'_>],
+    ) -> L0Result<()> {
+        let payload = pack_kernel_payload(
+            kernel,
+            group_size,
+            group_count,
+            args,
+            self.private_bo.gpu_va(),
+        )?;
+        let ioh_offset = self.stage_ioh_bytes(&payload.ioh_bytes)?;
+
+        let env = &kernel.ze_info.execution_env;
+        let desired_state = CcsPipelineState {
+            instruction_base_va: heap.gpu_va(),
+            has_dpas: env.has_dpas,
+            large_grf: env.grf_count > 128,
+            disable_eu_fusion: env.require_disable_eufusion,
+        };
+
+        let seq = self.next_seq();
+        let fence_va = self.batch_fence_gpu_va();
+        let ring_gpu_va = self.ring_bo.gpu_va();
+        self.scratch_dwords.clear();
+        if self.last_ccs_state != Some(desired_state) {
+            encode_ccs_preamble(
+                desired_state.instruction_base_va,
+                ring_gpu_va,
+                desired_state.has_dpas,
+                desired_state.large_grf,
+                desired_state.disable_eu_fusion,
+                &mut self.scratch_dwords,
+            );
+        }
+        encode_compute_walker(
+            kernel,
+            &payload,
+            ioh_offset,
+            group_size,
+            group_count,
+            &mut self.scratch_dwords,
+        );
+        encode_fence_and_end(fence_va, seq, &mut self.scratch_dwords);
+
+        self.submit_scratch_and_wait(self.device.ccs_queue_id(), seq)?;
+        self.last_ccs_state = Some(desired_state);
+        Ok(())
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.timeline_seq += 1;
+        self.timeline_seq
+    }
+
+    fn batch_fence_gpu_va(&self) -> u64 {
+        self.ring_bo.gpu_va() + BATCH_FENCE_OFFSET as u64
+    }
+
+    fn kmd_fence_gpu_va(&self) -> u64 {
+        self.ring_bo.gpu_va() + KMD_FENCE_OFFSET as u64
+    }
+
+    fn stage_ioh_bytes(&mut self, bytes: &[u8]) -> L0Result<u32> {
+        if bytes.is_empty() {
+            return Ok(IOH_BASE_OFFSET as u32);
+        }
+        let max_ioh = IOH_LIMIT_OFFSET - IOH_BASE_OFFSET;
+        if bytes.len() > max_ioh {
+            return Err(L0Error::InvalidArgument(format!(
+                "kernel indirect payload {} B exceeds IOH ring capacity {max_ioh} B",
+                bytes.len()
+            )));
+        }
+        if self.ioh_cursor + bytes.len() > IOH_LIMIT_OFFSET {
+            self.ioh_cursor = IOH_BASE_OFFSET;
+        }
+        let off = self.ioh_cursor;
+        self.ring_bo.write_bytes(off, bytes)?;
+        self.ioh_cursor = (off + bytes.len()).next_multiple_of(INDIRECT_DATA_ALIGN);
+        Ok(off as u32)
+    }
+
+    fn submit_scratch_and_wait(&mut self, queue_id: u32, seq: u64) -> L0Result<()> {
+        let byte_len = self.scratch_dwords.len() * 4;
+        let max_cmd = RING_BO_BYTES - CMD_BASE_OFFSET;
+        if byte_len == 0 || byte_len > max_cmd {
+            return Err(L0Error::InvalidArgument(format!(
+                "batch size {byte_len} B out of range (max {max_cmd} B)"
+            )));
+        }
+        if self.cmd_cursor + byte_len > RING_BO_BYTES {
+            self.cmd_cursor = CMD_BASE_OFFSET;
+        }
+        let cmd_off = self.cmd_cursor;
+        let cmd_bytes: Vec<u8> = self
+            .scratch_dwords
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        self.ring_bo.write_bytes(cmd_off, &cmd_bytes)?;
+        self.cmd_cursor = (cmd_off + byte_len).next_multiple_of(INDIRECT_DATA_ALIGN);
+
+        // Ensure all CPU writes to the WB ring BO are visible before handing the batch to xe.ko.
+        fence(Ordering::Release);
+
+        let batch_gpu_va = self.ring_bo.gpu_va() + cmd_off as u64;
+        let sync = DrmXeSync::signal_user_fence(self.kmd_fence_gpu_va(), seq);
+        self.device.exec(queue_id, batch_gpu_va, &[sync])?;
+
+        let ring_cpu = self
+            .ring_bo
+            .cpu_ptr()
+            .ok_or_else(|| L0Error::InvalidArgument("ring BO is not CPU-mapped".into()))?;
+        let kmd_fence_cpu = (ring_cpu as u64) + KMD_FENCE_OFFSET as u64;
+        // SAFETY: `ring_bo` is mapped for the lifetime of `self` and `KMD_FENCE_OFFSET` is 8-byte aligned.
+        unsafe {
+            self.device.wait_user_fence_addr(
+                kmd_fence_cpu,
+                seq,
+                DRM_XE_UFENCE_WAIT_OP_GTE,
+                u64::MAX,
+                self.timeout_ns,
+                queue_id,
+            )?;
+        }
+
+        // Verify the GPU's in-batch `MI_STORE_DATA_IMM` also landed in coherent host memory.
+        // SAFETY: `ring_cpu` is 4 KiB-aligned and live; offset 0 holds the 64-bit GPU timeline fence.
+        let gpu_fence = unsafe { &*(ring_cpu.cast::<AtomicU64>()) }.load(Ordering::Acquire);
+        if gpu_fence < seq {
+            return Err(L0Error::InvalidArgument(format!(
+                "in-batch MI_STORE_DATA_IMM fence mismatch: observed {gpu_fence}, expected >= {seq}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack::zebin::{parse_ze_info, ZeKernelInfo};
+
+    fn make_esimd_kernel() -> LoadedKernel {
+        let yaml = r"---
+version: '1.74'
+kernels:
+  - name: test_esimd
+    execution_env:
+      barrier_count: 1
+      grf_count: 128
+      simd_size: 1
+      slm_size: 33792
+      has_dpas: true
+      require_disable_eufusion: true
+      offset_to_skip_per_thread_data_load: 128
+    payload_arguments:
+      - arg_type: local_size
+        offset: 0
+        size: 12
+      - arg_type: private_base_stateless
+        offset: 16
+        size: 8
+      - arg_type: arg_byvalue
+        offset: 24
+        size: 8
+        arg_index: 0
+        source_offset: 0
+      - arg_type: arg_bypointer
+        offset: 32
+        size: 8
+        arg_index: 1
+        addrspace: global
+    per_thread_payload_arguments:
+      - arg_type: packed_local_ids
+        offset: 0
+        size: 6
+";
+        let ze_info: ZeKernelInfo = parse_ze_info(yaml).expect("yaml").kernels.remove(0);
+        let explicit_schemas = ze_info.arg_schemas().expect("schemas");
+        let implicit_args = ze_info.implicit_args().expect("implicit");
+        LoadedKernel {
+            name: ze_info.name.clone(),
+            text_offset: 512,
+            text_size: 1024,
+            ze_info,
+            explicit_schemas,
+            implicit_args,
+            cross_thread_size: 64,
+        }
+    }
+
+    #[test]
+    fn packs_esimd_payload_with_implicit_args_and_packed_local_ids() {
+        let k = make_esimd_kernel();
+        let count_val: u64 = 0x1122_3344_5566_7788;
+        let ptr_val: u64 = 0x0000_0010_0020_0000;
+        let scratch_va: u64 = 0x0000_0010_0040_0000;
+        let payload = pack_kernel_payload(
+            &k,
+            [4, 2, 1],
+            [16, 1, 1],
+            &[
+                XeKernelArg::from_pod(&count_val),
+                XeKernelArg::DevicePtr(ptr_val),
+            ],
+            scratch_va,
+        )
+        .expect("pack");
+
+        assert!(payload.local_ids_by_runtime);
+        assert!(!payload.emit_inline_parameter);
+        assert_eq!(payload.threads_per_wg, 8);
+        assert_eq!(payload.ioh_bytes.len(), 64 + 8 * 32);
+
+        // Verify local_size [4, 2, 1], private_base_stateless, explicit scalar & ptr.
+        assert_eq!(
+            u32::from_le_bytes(payload.ioh_bytes[0..4].try_into().expect("x")),
+            4
+        );
+        assert_eq!(
+            u32::from_le_bytes(payload.ioh_bytes[4..8].try_into().expect("y")),
+            2
+        );
+        assert_eq!(
+            u32::from_le_bytes(payload.ioh_bytes[8..12].try_into().expect("z")),
+            1
+        );
+        assert_eq!(
+            u64::from_le_bytes(payload.ioh_bytes[16..24].try_into().expect("priv")),
+            scratch_va
+        );
+        assert_eq!(
+            u64::from_le_bytes(payload.ioh_bytes[24..32].try_into().expect("scalar")),
+            count_val
+        );
+        assert_eq!(
+            u64::from_le_bytes(payload.ioh_bytes[32..40].try_into().expect("ptr")),
+            ptr_val
+        );
+        // Verify thread 5 (x=1, y=1, z=0) packed_local_ids at 64 + 5 * 32.
+        let t5 = 64 + 5 * 32;
+        assert_eq!(
+            u16::from_le_bytes(payload.ioh_bytes[t5..t5 + 2].try_into().expect("lx")),
+            1
+        );
+        assert_eq!(
+            u16::from_le_bytes(payload.ioh_bytes[t5 + 2..t5 + 4].try_into().expect("ly")),
+            1
+        );
+        assert_eq!(
+            u16::from_le_bytes(payload.ioh_bytes[t5 + 4..t5 + 6].try_into().expect("lz")),
+            0
+        );
+    }
+
+    #[test]
+    fn encodes_ccs_preamble_walker_and_bcs_copy_dwords_offline() {
+        let k = make_esimd_kernel();
+        let val: u64 = 1;
+        let payload = pack_kernel_payload(
+            &k,
+            [8, 1, 1],
+            [2, 1, 1],
+            &[XeKernelArg::from_pod(&val), XeKernelArg::DevicePtr(0x1000)],
+            0x2000,
+        )
+        .expect("pack");
+
+        let mut dwords = Vec::new();
+        encode_ccs_preamble(
+            0x10_0000_0000,
+            0x10_0020_0000,
+            true,
+            false,
+            true,
+            &mut dwords,
+        );
+        encode_compute_walker(&k, &payload, 4096, [8, 1, 1], [2, 1, 1], &mut dwords);
+        encode_fence_and_end(0x10_0020_0000, 99, &mut dwords);
+
+        // PipeControl(6) + PipelineSelect(1) + StateComputeMode(2) + StateBaseAddress(22)
+        // + CfeState(6) + ComputeWalker(39) + PipeControl(6) + MiStoreDataImm(5) + MiBatchBufferEnd(1) = 88 DW.
+        assert_eq!(dwords.len(), 88);
+        // Verify systolic bit on COMPUTE_WALKER header DW0 (bit 14).
+        let walker_dw0 = dwords[6 + 1 + 2 + 22 + 6];
+        assert_ne!(walker_dw0 & (1 << 14), 0);
+        // Verify MI_BATCH_BUFFER_END terminator.
+        assert_eq!(dwords[87], MiBatchBufferEnd::default().encode()[0]);
+
+        // Verify BCS copy chunks (4096 * 2 + 128 = 8320 bytes -> 2 XY_BLOCK_COPY_BLT + 1 MI_FLUSH_DW).
+        let mut blt = Vec::new();
+        encode_bcs_copy_packets(
+            0x10_0000_0000,
+            XeBufferPlacement::System,
+            0x10_0020_0000,
+            XeBufferPlacement::Vram,
+            8320,
+            &mut blt,
+        )
+        .expect("blt");
+        assert_eq!(blt.len(), 22 * 2 + 5);
+    }
+
+    #[test]
+    fn encodes_hardware_slm_barriers_and_simd_masks() {
+        assert_eq!(encode_slm_size(0), 0);
+        assert_eq!(encode_slm_size(2048), 2);
+        assert_eq!(encode_slm_size(33792), 7);
+        assert_eq!(encode_preferred_slm_size(0), 0);
+        assert_eq!(
+            encode_preferred_slm_size(33792),
+            pref_slm_allocation_size::SLM_ENCODES_64K
+        );
+        assert_eq!(encode_barrier_count(0), 0);
+        assert_eq!(encode_barrier_count(1), 1);
+        assert_eq!(encode_walker_simd(1), ComputeWalkerBody::SIMD_SIZE_SIMD32);
+        assert_eq!(encode_walker_simd(16), ComputeWalkerBody::SIMD_SIZE_SIMD16);
+        assert_eq!(compute_execution_mask(1, 8), u32::MAX);
+        assert_eq!(compute_execution_mask(16, 16), 0xFFFF);
+        assert_eq!(compute_execution_mask(16, 5), 0x1F);
+    }
+}

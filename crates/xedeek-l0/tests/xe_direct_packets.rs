@@ -3,10 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-#[path = "../src/xe_direct/packets_gen.rs"]
-mod packets_gen;
-
-use packets_gen::{
+use xedeek_l0::xe_direct::packets_gen::{
     l1_cache_control, pref_slm_allocation_size, CfeState, ComputeWalker, ComputeWalkerBody,
     InterfaceDescriptorData, MiBatchBufferEnd, MiBatchBufferStart, MiCopyMemMem, MiFlushDw,
     MiLoadRegisterImm, MiLoadRegisterMem, MiMath, MiMathAluInstruction, MiSemaphoreWait,

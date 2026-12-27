@@ -1,19 +1,36 @@
 //! Direct Linux `xe.ko` DRM UAPI backend for Intel Arc GPUs (zero Level Zero UMD).
 //!
 //! This module bypasses `libze_loader.so.1` and `libze_intel_gpu.so.1` by speaking
-//! directly to `/dev/dri/renderD*` via pure-Rust Linux 7.0 `xe` ioctls:
+//! directly to `/dev/dri/renderD*` via pure-Rust Linux 7.0 `xe` ioctls and
+//! `@generated` Mesa `gen125.xml` hardware packets:
 //! - [`uapi`]: `#[repr(C)]` DRM/Xe UAPI structs, ioctl numbers, and syscall wrappers.
 //! - [`device`]: Render-node discovery, `DEVICE_QUERY`, LR-mode VM, CCS/BCS exec queues,
-//!   and `WAIT_USER_FENCE` synchronization.
+//!   deterministic 48-bit PPGTT VA allocation, and `WAIT_USER_FENCE` synchronization.
 //! - [`mem`]: 2 MiB VA-aligned VRAM BOs, mapped coherent host BOs, `USERPTR` bindings,
-//!   deterministic 48-bit PPGTT VA allocation, and strict VRAM budget enforcement.
+//!   and strict VRAM budget enforcement (`<= 96 MiB` default).
+//! - [`packets_gen`]: `@generated` Gen12.5 (`DG2` / Alchemist) command packet encoders.
+//! - [`heap`]: Bulk `.zebin` `.text.<kernel>` resident VRAM Instruction Heap loader.
+//! - [`dispatch`]: Streaming batch buffer ring and synchronous CCS/BCS dispatcher.
 
 pub mod device;
+pub mod dispatch;
+pub mod heap;
 pub mod mem;
+/// `@generated` Gen12.5 (`DG2` / Alchemist) hardware command packet encoders from Mesa `gen125.xml`.
+#[allow(
+    missing_docs,
+    reason = "Generated hardware packet definitions from MIT Mesa gen125.xml"
+)]
+pub mod packets_gen;
 pub mod uapi;
 
 pub use device::{
     GpuVaAllocator, XeDevice, XeDeviceInfo, XePatTable, DEFAULT_RENDER_NODE, DEFAULT_VA_BASE,
     DEFAULT_VRAM_BUDGET_BYTES, DEFAULT_WAIT_TIMEOUT_NS, PAGE_ALIGN_4K, VRAM_ALIGN_2MIB,
+};
+pub use dispatch::{PackedDispatchPayload, XeDispatcher, XeKernelArg};
+pub use heap::{
+    stage_zebin_blobs, InstructionHeap, LoadedKernel, StagedInstructionHeap, INSTRUCTION_ALIGN,
+    INSTRUCTION_TAIL_PAD,
 };
 pub use mem::{XeBuffer, XeBufferPlacement, XeUserptrBinding};
