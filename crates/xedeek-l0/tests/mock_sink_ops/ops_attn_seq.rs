@@ -11,13 +11,13 @@ use xedeek_l0::{
     DhcWeightFormat, DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdParams,
     Eagle3DualRmsnormConcatParams, FusedQknormRopeKvwriteParams, GdnAbConv1dSiluParams,
     GdnChunkedPrefillParams, GdnConv1dArgs, GdnKernels, GdnRecurrentBatchedParams,
-    GdnRestoreReplay36lParams, Gqa256Params, Gqa64SinkKernels, Gqa64SinkParams,
-    GqaFlashDecodeParams, GqaSparseDecode256Params, GqaUsmSparseDecode256Params,
-    GqaXmxPrefill128Params, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
-    InklingDepthNormParams, InklingF16SoftcapArgmaxArgs, InklingMoeRouterTopkParams,
-    InklingOProjSconvResParams, InklingQrgsKvW4a16Params, InklingSconvResBatchedArgs,
-    KernelCatalog, KvQuantMode, LayerNormF16Args, LoopKernels, MiscKernels,
-    MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams,
+    GdnRestoreReplay36lParams, GpuArgmaxTop1ProbParams, Gqa256Params, Gqa64SinkKernels,
+    Gqa64SinkParams, GqaFlashDecodeParams, GqaSparseDecode256Params, GqaUsmSparseDecode256Params,
+    GqaXmxPrefill128Params, GroupCount, GroupSize, InklingAttnPrepStoreQ8Params,
+    InklingControllerV2Params, InklingDepthNormParams, InklingF16SoftcapArgmaxArgs,
+    InklingMoeRouterTopkParams, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
+    InklingSconvResBatchedArgs, KernelCatalog, KvQuantMode, LayerNormF16Args, LoopKernels,
+    MiscKernels, MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams,
     MlaRouterNoAuxTcParams, MoeDownSconvResParams, MoeM1GateUpParams, NemoChonkGdpStepParams,
     NemoChonkKernels, NemoChonkRouterParams, QknormPropeKvwriteParams,
     QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams,
@@ -528,6 +528,19 @@ fn run_nemochonk_and_misc(cat: &KernelCatalog, fx: &mut Fixture) {
             &[]
         )
     );
+    let top1_p = pod!(GpuArgmaxTop1ProbParams;
+        logits => b[0],
+        scratch_vals => b[1],
+        scratch_idxs => b[2],
+        scratch_sums => b[3],
+        out_results => b[4],
+        m => 1,
+        vocab => 262_144
+    );
+    dispatched!(
+        fx,
+        misc.gpu_argmax_top1_prob_f32(&mut fx.sink, &top1_p, None, &[])
+    );
     dispatched!(
         fx,
         misc.gpu_topk64_logits_f16(&mut fx.sink, b[0], b[1], b[2], 4, 32_768, None, &[])
@@ -751,4 +764,55 @@ fn loop_and_dflash2_ops_validate_against_schema() {
     let mut fx = Fixture::new(strict);
     run_loop_and_dflash2(&cat, &mut fx);
     assert!(fx.sink.launch_count() > 0);
+}
+
+#[test]
+fn gpu_argmax_top1_prob_f32_validates_two_stage_launch_and_schema() {
+    let (cat, strict) = load_catalog();
+    let mut fx = Fixture::new(strict);
+    let misc = MiscKernels::new(&cat);
+    let b = fx.b;
+
+    let p1 = pod!(GpuArgmaxTop1ProbParams;
+        logits => b[0], scratch_vals => b[1], scratch_idxs => b[2],
+        scratch_sums => b[3], out_results => b[4], m => 1, vocab => 262_144);
+    let p4 = pod!(with p1; m => 4);
+
+    misc.gpu_argmax_top1_prob_f32(&mut fx.sink, &p1, None, &[])
+        .unwrap();
+    misc.gpu_argmax_top1_prob_f32(&mut fx.sink, &p4, None, &[])
+        .unwrap();
+
+    let launches = fx.sink.launches();
+    assert_eq!(launches.len(), 4);
+    let p1_bytes = p1.to_le_bytes();
+    let p4_bytes = p4.to_le_bytes();
+
+    assert!(launches[0]
+        .kernel_name
+        .contains("launch_gpu_argmax_top1_prob_f32_stage1"));
+    assert_eq!(launches[0].group_size, GroupSize::new(32, 1, 1));
+    assert_eq!(launches[0].group_count, GroupCount::new(32, 1, 1));
+    assert_eq!(launches[0].pod_bytes(0), Some(p1_bytes.as_slice()));
+
+    assert!(launches[1]
+        .kernel_name
+        .contains("launch_gpu_argmax_top1_prob_f32_stage2"));
+    assert_eq!(launches[1].group_size, GroupSize::d1(16));
+    assert_eq!(launches[1].group_count, GroupCount::d1(1));
+    assert_eq!(launches[1].pod_bytes(0), Some(p1_bytes.as_slice()));
+
+    assert!(launches[2]
+        .kernel_name
+        .contains("launch_gpu_argmax_top1_prob_f32_stage1"));
+    assert_eq!(launches[2].group_size, GroupSize::new(32, 1, 1));
+    assert_eq!(launches[2].group_count, GroupCount::new(32, 4, 1));
+    assert_eq!(launches[2].pod_bytes(0), Some(p4_bytes.as_slice()));
+
+    assert!(launches[3]
+        .kernel_name
+        .contains("launch_gpu_argmax_top1_prob_f32_stage2"));
+    assert_eq!(launches[3].group_size, GroupSize::d1(16));
+    assert_eq!(launches[3].group_count, GroupCount::d1(1));
+    assert_eq!(launches[3].pod_bytes(0), Some(p4_bytes.as_slice()));
 }

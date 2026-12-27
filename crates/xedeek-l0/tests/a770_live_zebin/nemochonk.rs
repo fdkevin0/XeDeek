@@ -1,12 +1,15 @@
 //! Live Intel Arc A770 differential parity tests for Mistral 5 (`NemoChonk`) ESIMD kernels
 //! and non-gated `MXFP4_G32` `clamped_relu2` MoE kernels.
 
+use std::time::Instant;
+
 use half::f16;
 use xedeek_core::quant::mxfp4::{dequantize_unpack_mxfp4_g32, pack_mxfp4_from_hf_blocks};
 use xedeek_l0::{
-    DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdParams, KernelUnit, LayerNormF16Args,
-    Mxfp4Kernels, NemoChonkGdpStepParams, NemoChonkKernels, NemoChonkRouterParams,
-    WideResReadRmsNormArgs, WideResWriteArgs,
+    ArgmaxTop1ProbResult, DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdParams,
+    GpuArgmaxTop1ProbParams, KernelUnit, LayerNormF16Args, MiscKernels, Mxfp4Kernels,
+    NemoChonkGdpStepParams, NemoChonkKernels, NemoChonkRouterParams, WideResReadRmsNormArgs,
+    WideResWriteArgs,
 };
 
 use crate::harness::{
@@ -497,6 +500,185 @@ fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
         ),
         0.25,
         0.99999,
+    );
+    g.finish();
+}
+
+fn ref_argmax_top1_prob_f64(row: &[f32]) -> (u32, f32, f32) {
+    let mut best_val = f32::NEG_INFINITY;
+    let mut best_idx = 0u32;
+    for (i, &v) in row.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best_idx = i as u32;
+        }
+    }
+    if !best_val.is_finite() {
+        return (0, 0.0, best_val);
+    }
+    let sum: f64 = row
+        .iter()
+        .filter(|v| v.is_finite())
+        .map(|&v| (f64::from(v) - f64::from(best_val)).exp())
+        .sum();
+    (best_idx, (1.0 / sum) as f32, best_val)
+}
+
+fn build_262k_readout_cases() -> Vec<(&'static str, Vec<f32>)> {
+    const V: usize = 262_144;
+    let mut peaked = f32_vec(V, 151, 2.5, 90.0);
+    peaked[198_765] = 104.5;
+
+    let flat = vec![-100.0f32; V];
+
+    let mut multi_wg_tie = f32_vec(V, 157, 1.5, -104.0);
+    for idx in [13_000usize, 131_072, 262_143] {
+        multi_wg_tie[idx] = -100.0;
+    }
+
+    let mut intra_wg_tie = f32_vec(V, 163, 1.5, 95.0);
+    for idx in [33usize, 63, 97] {
+        intra_wg_tie[idx] = 100.25;
+    }
+
+    let mut skewed_padded = f32_vec(V, 167, 4.0, 96.0);
+    skewed_padded[250_000] = 106.25;
+    skewed_padded[V - 128..].fill(f32::NEG_INFINITY);
+
+    vec![
+        ("peaked_plus100", peaked),
+        ("flat_minus100", flat),
+        ("multi_wg_tie_minus100", multi_wg_tie),
+        ("intra_wg_tie_plus100", intra_wg_tie),
+        ("skewed_padded_neg_inf", skewed_padded),
+    ]
+}
+
+fn decode_argmax_top1_records(words: &[u32]) -> Vec<(u32, f32, f32)> {
+    words
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| (w[0], f32::from_bits(w[1]), f32::from_bits(w[2])))
+        .collect()
+}
+
+fn bench_single_step_us(mut step: impl FnMut()) -> (f64, f64) {
+    for _ in 0..5 {
+        step();
+    }
+    let mut samples = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let t0 = Instant::now();
+        step();
+        samples.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+    samples.sort_by(f64::total_cmp);
+    let median = samples[samples.len() / 2];
+    let mean = samples.iter().sum::<f64>() / (samples.len() as f64);
+    (median, mean)
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn nemochonk_argmax_top1_prob_262k_live() {
+    const VOCAB: usize = 262_144;
+    let mut g = GpuTestCtx::new();
+    let cat = g.catalog.clone();
+    assert!(cat.has_unit(KernelUnit::EmbedSample));
+    let misc = MiscKernels::new(&cat);
+
+    let cases = build_262k_readout_cases();
+    let d_logits = g.alloc(4 * VOCAB * 4);
+    let (d_sv, d_si) = g.alloc_pair(4 * 32 * 4);
+    let d_ss = g.alloc(4 * 32 * 4);
+    let d_out = g.alloc(4 * ArgmaxTop1ProbResult::BYTE_SIZE);
+    let (d_tk_v, d_tk_i) = g.alloc_pair(64 * 4);
+    let p1 = pod!(exact GpuArgmaxTop1ProbParams;
+        logits = d_logits.addr, scratch_vals = d_sv.addr, scratch_idxs = d_si.addr,
+        scratch_sums = d_ss.addr, out_results = d_out.addr, m = 1, vocab = VOCAB as i32);
+
+    for (name, row) in &cases {
+        g.write(d_logits, row);
+        {
+            let list = g.rt.compute().unwrap();
+            misc.gpu_argmax_top1_prob_f32(list, &p1, None, &[]).unwrap();
+            misc.gpu_topk64_logits_f32(
+                list,
+                d_logits.addr,
+                d_tk_v.addr,
+                d_tk_i.addr,
+                1,
+                VOCAB as i32,
+                None,
+                &[],
+            )
+            .unwrap();
+        }
+        g.sync();
+        let (ref_id, ref_prob, ref_max) = ref_argmax_top1_prob_f64(row);
+        let topk_id = g.download::<i32>(d_tk_i, 1)[0] as u32;
+        let (got_id, got_prob, got_max) =
+            decode_argmax_top1_records(&g.download::<u32>(d_out, 4))[0];
+        let prob_err = (got_prob - ref_prob).abs();
+        println!(
+            "[262k_readout:{name}] id={got_id} (ref={ref_id}, topk64={topk_id}) prob={got_prob:.7} (ref={ref_prob:.7}, err={prob_err:.2e}) max={got_max}"
+        );
+        assert_eq!(got_id, ref_id, "{name}: argmax_id != FP64 ref");
+        assert_eq!(got_id, topk_id, "{name}: argmax_id != 1-WG topk64 ref");
+        assert!(prob_err <= 1e-5, "{name}: top1_prob err {prob_err} > 1e-5");
+        assert_eq!(got_max, ref_max, "{name}: max_logit mismatch");
+    }
+
+    // Batched m=4 parity check across 4 distinct 262,144-vocab rows.
+    let mut batch_logits = Vec::with_capacity(4 * VOCAB);
+    for (_, row) in &cases[..4] {
+        batch_logits.extend_from_slice(row);
+    }
+    g.write(d_logits, &batch_logits);
+    let p4 = pod!(GpuArgmaxTop1ProbParams; ..p1; m = 4);
+    misc.gpu_argmax_top1_prob_f32(g.rt.compute().unwrap(), &p4, None, &[])
+        .unwrap();
+    g.sync();
+    let got_batch = decode_argmax_top1_records(&g.download::<u32>(d_out, 16));
+    for (r, (name, row)) in cases[..4].iter().enumerate() {
+        let (ref_id, ref_prob, ref_max) = ref_argmax_top1_prob_f64(row);
+        let (got_id, got_prob, got_max) = got_batch[r];
+        assert_eq!(got_id, ref_id, "m4[{r}:{name}]: argmax_id mismatch");
+        assert!(
+            (got_prob - ref_prob).abs() <= 1e-5,
+            "m4[{r}:{name}]: top1_prob mismatch"
+        );
+        assert_eq!(got_max, ref_max, "m4[{r}:{name}]: max_logit mismatch");
+    }
+
+    // Single-step GPU latency benchmark on 262,144 FP32 logits: 1-WG topk64 vs 32-WG 2-stage.
+    g.write(d_logits, &cases[0].1);
+    let (topk_med_us, topk_mean_us) = bench_single_step_us(|| {
+        let list = g.rt.compute().unwrap();
+        misc.gpu_topk64_logits_f32(
+            list,
+            d_logits.addr,
+            d_tk_v.addr,
+            d_tk_i.addr,
+            1,
+            VOCAB as i32,
+            None,
+            &[],
+        )
+        .unwrap();
+        list.synchronize().unwrap();
+    });
+    let (fast_med_us, fast_mean_us) = bench_single_step_us(|| {
+        let list = g.rt.compute().unwrap();
+        misc.gpu_argmax_top1_prob_f32(list, &p1, None, &[]).unwrap();
+        list.synchronize().unwrap();
+    });
+    println!(
+        "[262k_readout_bench] 1-WG gpu_topk64_logits_f32: median={topk_med_us:.1} us (mean={topk_mean_us:.1} us) | \
+         32-WG gpu_argmax_top1_prob_f32: median={fast_med_us:.1} us (mean={fast_mean_us:.1} us) | \
+         speedup={:.2}x",
+        topk_med_us / fast_med_us
     );
     g.finish();
 }

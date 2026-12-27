@@ -8,7 +8,8 @@ use crate::memory::typed_buf::{DevBufMut, DevBufRef};
 use crate::module::{GroupCount, GroupSize};
 use crate::ops_common::{ceil_div, check_grid_u32};
 use crate::pack::pod_abi::{
-    Dhc4NormDownSiluParams, Eagle3DualRmsnormConcatParams, RealPleGateConvAddParams,
+    Dhc4NormDownSiluParams, Eagle3DualRmsnormConcatParams, GpuArgmaxTop1ProbParams,
+    RealPleGateConvAddParams,
 };
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
@@ -526,6 +527,50 @@ impl MiscKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GpuArgmaxF32Stage2, 1d(16, 1),
             [i32: m, ptr: scratch_vals, ptr: scratch_idxs, i32: vocab, ptr: out_token_ids, opt: draft_vocab_map],
+            signal, &[]
+        )
+    }
+
+    /// Launch 2-stage 32-WG ESIMD FP32 argmax + exact top-1 softmax probability readout.
+    ///
+    /// Stage 1 partitions `[0..vocab)` across 32 workgroups (32 threads/WG) computing per-WG
+    /// `(max_logit, argmax_id, online_exp_sum)`. Stage 2 merges the 32 partials into `[m]`
+    /// [`crate::ArgmaxTop1ProbResult`] records with deterministic lowest-index tie-breaking.
+    pub fn gpu_argmax_top1_prob_f32<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        p: &GpuArgmaxTop1ProbParams,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            (1..=16).contains(&p.m)
+                && p.vocab >= 1
+                && p.logits != 0
+                && p.logits.is_multiple_of(64)
+                && (p.m == 1 || (p.vocab % 16) == 0)
+                && p.scratch_vals != 0
+                && p.scratch_vals.is_multiple_of(64)
+                && p.scratch_idxs != 0
+                && p.scratch_idxs.is_multiple_of(64)
+                && p.scratch_sums != 0
+                && p.scratch_sums.is_multiple_of(64)
+                && p.out_results != 0
+                && p.out_results.is_multiple_of(16),
+            "gpu_argmax_top1_prob_f32 requires 1<=m<=16, vocab>=1, 64B logits/scratch, 16B out_results (and vocab%16==0 for m>1) (got m={}, vocab={})",
+            p.m,
+            p.vocab
+        );
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GpuArgmaxTop1ProbF32Stage1,
+            2d((32, 1), (32, p.m as u32)),
+            [pod_struct: p],
+            None, wait
+        )?;
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GpuArgmaxTop1ProbF32Stage2,
+            1d(16, 1),
+            [pod_struct: p],
             signal, &[]
         )
     }

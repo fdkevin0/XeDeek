@@ -345,6 +345,8 @@ hot_kernels! {
     GpuArgmaxF32Single @ EmbedSample ; pred1!(H::GpuArgmaxF32Single, "_ZTS_mock_launch_gpu_argmax_f32_nd_itemILi2EEEE0_", |k| is_esimd_sub(k, "launch_gpu_argmax_f32") && k.name.contains("nd_itemILi2EEEE0_")),
     GpuArgmaxF32Stage1 @ EmbedSample ; pred1!(H::GpuArgmaxF32Stage1, "_ZTS_mock_launch_gpu_argmax_f32_nd_itemILi2EEEE_", |k| is_esimd_sub(k, "launch_gpu_argmax_f32") && k.name.ends_with("nd_itemILi2EEEE_")),
     GpuArgmaxF32Stage2 @ EmbedSample ; pred1!(H::GpuArgmaxF32Stage2, "_ZTS_mock_launch_gpu_argmax_f32_nd_itemILi1EEEE_", |k| is_esimd_sub(k, "launch_gpu_argmax_f32") && k.name.ends_with("nd_itemILi1EEEE_")),
+    GpuArgmaxTop1ProbF32Stage1 @ EmbedSample ; sub1!(H::GpuArgmaxTop1ProbF32Stage1, "launch_gpu_argmax_top1_prob_f32_stage1"),
+    GpuArgmaxTop1ProbF32Stage2 @ EmbedSample ; sub1!(H::GpuArgmaxTop1ProbF32Stage2, "launch_gpu_argmax_top1_prob_f32_stage2"),
     F16ToF32Vec8 @ EmbedSample ; pred1!(H::F16ToF32Vec8, env("_ZTS_mock_launch_f16_to_f32_nd_itemILi1EEEE_", 16, 0), |k| k.name.contains("launch_f16_to_f32") && k.name.contains("nd_item")),
     F16ToF32Scalar @ EmbedSample ; pred1!(H::F16ToF32Scalar, env("_ZTS_mock_launch_f16_to_f32_scalar_", 16, 0), |k| k.name.contains("launch_f16_to_f32") && !k.name.contains("nd_item") && !k.name.contains("Rounded")),
     Q8LmHeadVerify { m_idx: usize, sk4: bool } @ EmbedSample [14] => m_idx * 2 + sk4 as usize ;

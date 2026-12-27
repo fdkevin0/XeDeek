@@ -6,18 +6,19 @@ use xedeek_l0::{
     Dflash2Kernels, Dflash2RmsnormF32ToF16Params, Dflash2SelectorGatesArgs, Dhc4NormDownSiluParams,
     DhcUpGatedMixArgs, DhcWeightFormat, F16Epilogue, F16LinearArgs, FusedQknormRopeKvwriteParams,
     GdnChunkedPrefillParams, GdnConv1dArgs, GdnKernels, GdnRecurrentBatchedParams,
-    GdnRestoreReplay36lParams, Gqa256Params, GqaSparseDecode256Params, GqaUsmSparseDecode256Params,
-    HotKernel, InklingSconvResBatchedArgs, Kernel, KernelCatalog, KernelUnit, KvQuantMode, L0Error,
-    L0Result, LaunchArgs, LoopKernels, MiscKernels, MlaFlashPrefillParams, MlaKernels,
-    MlaRopeKvWriteParams, MlaRouterNoAuxTcParams, MoeDownReduceArgs, MoeDownReduceHcInjectParams,
-    MoeGroupedDownStage1Params, MoeKernels, MoeM1DownAccumParams, MoeRouter512PrefillParams,
-    MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams,
-    MoeW4a16DownMbHcInjectParams, Mxfp4Kernels, NemoChonkKernels, Nvfp4Kernels,
-    QknormPropeKvwriteParams, QknormPropeKvwriteWithIdxParams, RecordingComputeSink,
-    SwaAttnVerifyParams, SyntheticDeviceRegion, TypedQ8LinearArgs, TypedResidual,
-    TypedW4a16LinearArgs, W4a16G32AsymKernels, W4a16HcInjectArgs, W4a16Kernels,
-    W4a16LinearSplitArgs, ZeArgKind, ZeArgSchema, ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZebinBlob,
-    ZebinBundle, ZebinPack, ZebinPackEntry, DEFAULT_DEVICE_ARCH, INKLING_HIDDEN,
+    GdnRestoreReplay36lParams, GpuArgmaxTop1ProbParams, Gqa256Params, GqaSparseDecode256Params,
+    GqaUsmSparseDecode256Params, HotKernel, InklingSconvResBatchedArgs, Kernel, KernelCatalog,
+    KernelUnit, KvQuantMode, L0Error, L0Result, LaunchArgs, LoopKernels, MiscKernels,
+    MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
+    MoeDownReduceArgs, MoeDownReduceHcInjectParams, MoeGroupedDownStage1Params, MoeKernels,
+    MoeM1DownAccumParams, MoeRouter512PrefillParams, MoeRouter512Stage2MetaParams,
+    MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams, MoeW4a16DownMbHcInjectParams,
+    Mxfp4Kernels, NemoChonkKernels, Nvfp4Kernels, QknormPropeKvwriteParams,
+    QknormPropeKvwriteWithIdxParams, RecordingComputeSink, SwaAttnVerifyParams,
+    SyntheticDeviceRegion, TypedQ8LinearArgs, TypedResidual, TypedW4a16LinearArgs,
+    W4a16G32AsymKernels, W4a16HcInjectArgs, W4a16Kernels, W4a16LinearSplitArgs, ZeArgKind,
+    ZeArgSchema, ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZebinBlob, ZebinBundle, ZebinPack,
+    ZebinPackEntry, DEFAULT_DEVICE_ARCH, INKLING_HIDDEN,
 };
 
 fn assert_all_mock_units(catalog: &KernelCatalog) {
@@ -435,6 +436,13 @@ fn check_attn_seq_invalid_dims(cat: &KernelCatalog, fx: &mut Fixture) {
     let swa_v = pod!(SwaAttnVerifyParams; q_in => a, r_in => a, gate_in => a, k_cache => a, v_cache => a, sinks => a, out => b, num_heads => 16);
     let df_rms =
         pod!(Dflash2RmsnormF32ToF16Params; x_f32 => a, weight => a, out_f16 => b, hidden => 32);
+    let top1_ok = pod!(GpuArgmaxTop1ProbParams; logits => a, scratch_vals => a, scratch_idxs => a, scratch_sums => a, out_results => b, m => 1, vocab => 262_144);
+    let top1_m0 = pod!(with top1_ok; m => 0);
+    let top1_m17 = pod!(with top1_ok; m => 17);
+    let top1_v0 = pod!(with top1_ok; vocab => 0);
+    let top1_unaligned_row = pod!(with top1_ok; m => 2, vocab => 25);
+    let top1_bad_align = pod!(with top1_ok; out_results => b + 4);
+    let top1_null_sums = pod!(with top1_ok; scratch_sums => 0);
 
     reject_all!(fx.sink, 0;
         "gqa ratio" => attn.gqa_decode_256(&mut fx.sink, &gqa, AttnGateType::None, KvQuantMode::Q4_0, None, &[]),
@@ -453,6 +461,12 @@ fn check_attn_seq_invalid_dims(cat: &KernelCatalog, fx: &mut Fixture) {
         "dhc nd" => misc.dhc4_fused_norm_down_silu(&mut fx.sink, DhcWeightFormat::Q8_0, &dhc_nd, 2, None, &[]),
         "dhc up" => misc.dhc4_fused_up_gated_mix(&mut fx.sink, &args!(DhcUpGatedMixArgs; format => DhcWeightFormat::Q8_0, mid_pad => a, hc_normed => a, up_w => a, up_s => a, out_mixed => b, hidden => 2560, up_k_pad => 64, m => 2), None, &[]),
         "argmax2" => misc.gpu_argmax_f32_2stage(&mut fx.sink, a, b, None, a, a, 2, 1024, None, &[]),
+        "top1 m0" => misc.gpu_argmax_top1_prob_f32(&mut fx.sink, &top1_m0, None, &[]),
+        "top1 m17" => misc.gpu_argmax_top1_prob_f32(&mut fx.sink, &top1_m17, None, &[]),
+        "top1 v0" => misc.gpu_argmax_top1_prob_f32(&mut fx.sink, &top1_v0, None, &[]),
+        "top1 row" => misc.gpu_argmax_top1_prob_f32(&mut fx.sink, &top1_unaligned_row, None, &[]),
+        "top1 align" => misc.gpu_argmax_top1_prob_f32(&mut fx.sink, &top1_bad_align, None, &[]),
+        "top1 null" => misc.gpu_argmax_top1_prob_f32(&mut fx.sink, &top1_null_sums, None, &[]),
         "topk64" => misc.gpu_topk64_logits_f16(&mut fx.sink, a, b, b, 17, 32_768, None, &[]),
         "swa ver" => loops.swa_attn_verify(&mut fx.sink, &swa_v, (0, 4), 8, None, &[]),
         "sconv" => loops.inkling_sconv_res_batched(&mut fx.sink, &args!(InklingSconvResBatchedArgs; cur_in => a, w_static => a, ring => a, res_in => None, out => b, hidden => INKLING_HIDDEN, batch_m => 0, pos_imm => 0, pos_dev => None)),

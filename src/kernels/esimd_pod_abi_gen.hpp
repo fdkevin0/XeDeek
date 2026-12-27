@@ -2668,4 +2668,42 @@ static_assert(offsetof(InklingOProjSconvResParams, num_n_tiles) == 76);
 static_assert(offsetof(InklingOProjSconvResParams, num_k_groups) == 80);
 static_assert(offsetof(InklingOProjSconvResParams, pad) == 84);
 
+// 16-byte per-row output record written by 32-WG 2-stage `launch_gpu_argmax_top1_prob_f32_stage2`.
+struct ArgmaxTop1ProbResult {
+  uint32_t argmax_id = 0;
+  float top1_prob = 0.0f;
+  float max_logit = 0.0f;
+  uint32_t pad = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<ArgmaxTop1ProbResult>);
+static_assert(sizeof(ArgmaxTop1ProbResult) == 16);
+static_assert(alignof(ArgmaxTop1ProbResult) == 4);
+static_assert(offsetof(ArgmaxTop1ProbResult, argmax_id) == 0);
+static_assert(offsetof(ArgmaxTop1ProbResult, top1_prob) == 4);
+static_assert(offsetof(ArgmaxTop1ProbResult, max_logit) == 8);
+static_assert(offsetof(ArgmaxTop1ProbResult, pad) == 12);
+
+// 48-byte by-value parameter block shared by 32-WG Stage-1 and Stage-2 `launch_gpu_argmax_top1_prob_f32_stage{1,2}`.
+struct GpuArgmaxTop1ProbParams {
+  const float* logits = nullptr;
+  float* scratch_vals = nullptr;
+  int32_t* scratch_idxs = nullptr;
+  float* scratch_sums = nullptr;
+  void* out_results = nullptr;
+  int32_t m = 0;
+  int32_t vocab = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<GpuArgmaxTop1ProbParams>);
+static_assert(sizeof(GpuArgmaxTop1ProbParams) == 48);
+static_assert(alignof(GpuArgmaxTop1ProbParams) == 8);
+static_assert(offsetof(GpuArgmaxTop1ProbParams, logits) == 0);
+static_assert(offsetof(GpuArgmaxTop1ProbParams, scratch_vals) == 8);
+static_assert(offsetof(GpuArgmaxTop1ProbParams, scratch_idxs) == 16);
+static_assert(offsetof(GpuArgmaxTop1ProbParams, scratch_sums) == 24);
+static_assert(offsetof(GpuArgmaxTop1ProbParams, out_results) == 32);
+static_assert(offsetof(GpuArgmaxTop1ProbParams, m) == 40);
+static_assert(offsetof(GpuArgmaxTop1ProbParams, vocab) == 44);
+
 }  // namespace xedeek

@@ -1498,3 +1498,26 @@ pod_abi_struct! {
         84..88 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
     }
 }
+
+pod_abi_struct! {
+    /// 16-byte per-row output record written by 32-WG 2-stage `launch_gpu_argmax_top1_prob_f32_stage2`.
+    pub struct ArgmaxTop1ProbResult (size = 16, align = 4, ptrs = []) {
+        0..4 => #[doc = "Winning argmax vocabulary index (deterministic lowest-index tie-break)."] argmax_id: u32,
+        4..8 => #[doc = "Exact top-1 softmax probability `1.0f / sum_j exp(logit_j - max_logit)`."] top1_prob: f32,
+        8..12 => #[doc = "Maximum logit value across the row."] max_logit: f32,
+        12..16 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
+    }
+}
+
+pod_abi_struct! {
+    /// 48-byte by-value parameter block shared by 32-WG Stage-1 and Stage-2 `launch_gpu_argmax_top1_prob_f32_stage{1,2}`.
+    pub struct GpuArgmaxTop1ProbParams (size = 48, align = 8, ptrs = [("logits", 0), ("scratch_vals", 8), ("scratch_idxs", 16), ("scratch_sums", 24), ("out_results", 32)]) {
+        0..8 => #[doc = "Input FP32 logits `[m, vocab]` (64B-aligned; `vocab % 16 == 0` when `m > 1`)."] logits: u64,
+        8..16 => #[doc = "Stage-1/2 per-WG max logit scratch `[m, 32]` FP32 (64B-aligned)."] scratch_vals: u64,
+        16..24 => #[doc = "Stage-1/2 per-WG argmax index scratch `[m, 32]` I32 (64B-aligned)."] scratch_idxs: u64,
+        24..32 => #[doc = "Stage-1/2 per-WG online exp-sum scratch `[m, 32]` FP32 (64B-aligned)."] scratch_sums: u64,
+        32..40 => #[doc = "Output `[m]` `ArgmaxTop1ProbResult` records (16B each, 16B-aligned)."] out_results: u64,
+        40..44 => #[doc = "Batch row count (`1..=16`)."] m: i32,
+        44..48 => #[doc = "Vocabulary size (`>= 1`)."] vocab: i32,
+    }
+}

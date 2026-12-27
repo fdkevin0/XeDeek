@@ -4,8 +4,9 @@
 use xedeek_core::TensorDType;
 use xedeek_hf::PackedLinear;
 use xedeek_l0::{
-    ComputeSink, DevBufMut, DevBufRef, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog,
-    L0Context, L0Result, MiscKernels, PinnedHostBuffer, TypedResidual, W4a16Kernels,
+    ArgmaxTop1ProbResult, ComputeSink, DevBufMut, DevBufRef, DeviceArena, DeviceBuffer,
+    GpuArgmaxTop1ProbParams, ImmediateList, KernelCatalog, L0Context, L0Result, MiscKernels,
+    PinnedHostBuffer, TypedResidual, W4a16Kernels,
 };
 
 use crate::causal_target::{argmax_tie_smallest, upload_buf, with_upload_ring, DevSlice};
@@ -52,10 +53,13 @@ pub struct LmHeadDevice {
     d_out_token: DeviceBuffer,
     d_topk_vals: DeviceBuffer,
     d_topk_ids: DeviceBuffer,
+    d_argmax_sums: DeviceBuffer,
+    d_top1_out: DeviceBuffer,
     h_logits_f32: PinnedHostBuffer,
     h_out_token: PinnedHostBuffer,
     h_topk_vals: PinnedHostBuffer,
     h_topk_ids: PinnedHostBuffer,
+    h_top1_out: PinnedHostBuffer,
     vram_bytes: u64,
 }
 
@@ -129,13 +133,18 @@ impl LmHeadDevice {
         let topk_bytes = max_batch * LM_VERIFY_TOPK * 4;
         let d_topk_vals = DeviceBuffer::alloc_aligned(ctx, topk_bytes)?;
         let d_topk_ids = DeviceBuffer::alloc_aligned(ctx, topk_bytes)?;
+        let d_argmax_sums = DeviceBuffer::alloc_aligned(ctx, max_batch * 32 * 4)?;
+        let top1_out_bytes = max_batch * ArgmaxTop1ProbResult::BYTE_SIZE;
+        let d_top1_out = DeviceBuffer::alloc_aligned(ctx, top1_out_bytes)?;
         let vram_bytes = (d_w.len()
             + d_s.as_ref().map_or(0, DeviceBuffer::len)
             + d_pad_neg_inf.as_ref().map_or(0, DeviceBuffer::len)
             + d_logits_f16.as_ref().map_or(0, DeviceBuffer::len)
             + d_logits_f32.len()
             + d_out_token.len()
-            + 2 * topk_bytes) as u64;
+            + 2 * topk_bytes
+            + d_argmax_sums.len()
+            + d_top1_out.len()) as u64;
 
         Ok(Self {
             dtype,
@@ -152,10 +161,13 @@ impl LmHeadDevice {
             d_out_token,
             d_topk_vals,
             d_topk_ids,
+            d_argmax_sums,
+            d_top1_out,
             h_logits_f32: PinnedHostBuffer::alloc_aligned(ctx, vocab * 4)?,
             h_out_token: PinnedHostBuffer::alloc_aligned(ctx, 4)?,
             h_topk_vals: PinnedHostBuffer::alloc_aligned(ctx, topk_bytes)?,
             h_topk_ids: PinnedHostBuffer::alloc_aligned(ctx, topk_bytes)?,
+            h_top1_out: PinnedHostBuffer::alloc_aligned(ctx, top1_out_bytes)?,
             vram_bytes,
         })
     }
@@ -311,17 +323,33 @@ impl LmHeadDevice {
                 &[],
             )?;
         } else if gpu_fast_ok {
-            MiscKernels::new(catalog).gpu_topk64_logits_f32(
-                list,
-                self.d_logits_f32.device_addr(),
-                self.d_topk_vals.device_addr(),
-                self.d_topk_ids.device_addr(),
-                1,
-                v_i32,
-                None,
-                &[],
-            )?;
-            return read_single_i32(list, &self.d_topk_ids, &mut self.h_out_token)
+            let misc = MiscKernels::new(catalog);
+            if self.vocab >= 32_768 {
+                misc.gpu_argmax_f32_2stage(
+                    list,
+                    self.d_logits_f32.device_addr(),
+                    self.d_out_token.device_addr(),
+                    None,
+                    self.d_topk_vals.device_addr(),
+                    self.d_topk_ids.device_addr(),
+                    1,
+                    v_i32,
+                    None,
+                    &[],
+                )?;
+            } else {
+                misc.gpu_argmax_f32_single(
+                    list,
+                    self.d_logits_f32.device_addr(),
+                    self.d_out_token.device_addr(),
+                    None,
+                    1,
+                    v_i32,
+                    None,
+                    &[],
+                )?;
+            }
+            return read_single_i32(list, &self.d_out_token, &mut self.h_out_token)
                 .map(|t| (t.min(self.active_vocab.saturating_sub(1) as i32), None));
         }
         let n_bytes = self.active_vocab * 4;
@@ -336,6 +364,61 @@ impl LmHeadDevice {
         let logits: Vec<f32> =
             bytemuck::cast_slice(&self.h_logits_f32.as_bytes()[..n_bytes]).to_vec();
         Ok((argmax_tie_smallest(&logits), want_logits.then_some(logits)))
+    }
+
+    /// Evaluates single-token LM head on `norm_hidden` and returns exact
+    /// `(argmax_id, top1_softmax_prob, max_logit)` using the 32-WG 2-stage readout kernel.
+    pub fn forward_last_token_argmax_top1_prob(
+        &mut self,
+        catalog: &KernelCatalog,
+        list: &mut ImmediateList,
+        norm_hidden: DevBufRef<'_, u16>,
+    ) -> Result<(i32, f32, f32), EngineError> {
+        let misc = MiscKernels::new(catalog);
+        if let Some(f16_addr) = self.dispatch_logits(catalog, list, norm_hidden, 1)? {
+            misc.f16_to_f32(
+                list,
+                f16_addr,
+                self.d_logits_f32.device_addr(),
+                self.vocab as u64,
+                None,
+                &[],
+            )?;
+        }
+        let params = GpuArgmaxTop1ProbParams {
+            logits: self.d_logits_f32.device_addr(),
+            scratch_vals: self.d_topk_vals.device_addr(),
+            scratch_idxs: self.d_topk_ids.device_addr(),
+            scratch_sums: self.d_argmax_sums.device_addr(),
+            out_results: self.d_top1_out.device_addr(),
+            m: 1,
+            vocab: self.vocab as i32,
+        };
+        misc.gpu_argmax_top1_prob_f32(list, &params, None, &[])?;
+        let n_bytes = ArgmaxTop1ProbResult::BYTE_SIZE;
+        list.copy_d2h(&mut self.h_top1_out, &self.d_top1_out, n_bytes, None, &[])?;
+        list.synchronize()?;
+        let raw = &self.h_top1_out.as_bytes()[..n_bytes];
+        let argmax_id = u32::from_le_bytes(
+            raw[0..4]
+                .try_into()
+                .map_err(|_| EngineError::Runtime("invalid argmax_id D2H bytes".into()))?,
+        ) as i32;
+        let top1_prob = f32::from_le_bytes(
+            raw[4..8]
+                .try_into()
+                .map_err(|_| EngineError::Runtime("invalid top1_prob D2H bytes".into()))?,
+        );
+        let max_logit = f32::from_le_bytes(
+            raw[8..12]
+                .try_into()
+                .map_err(|_| EngineError::Runtime("invalid max_logit D2H bytes".into()))?,
+        );
+        Ok((
+            argmax_id.min(self.active_vocab.saturating_sub(1) as i32),
+            top1_prob,
+            max_logit,
+        ))
     }
 
     /// Evaluates batched LM head (`1 <= m <= max_batch`) and extracts Top-64 logits/IDs.

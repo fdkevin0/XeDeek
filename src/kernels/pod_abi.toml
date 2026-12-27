@@ -1522,3 +1522,28 @@ fields = [
   { name = "num_k_groups", ty = "i32", doc = "`q_dim / 128`." },
   { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
 ]
+
+[[structs]]
+name = "ArgmaxTop1ProbResult"
+doc = "16-byte per-row output record written by 32-WG 2-stage `launch_gpu_argmax_top1_prob_f32_stage2`."
+by_value = true
+fields = [
+  { name = "argmax_id", ty = "u32", doc = "Winning argmax vocabulary index (deterministic lowest-index tie-break)." },
+  { name = "top1_prob", ty = "f32", doc = "Exact top-1 softmax probability `1.0f / sum_j exp(logit_j - max_logit)`." },
+  { name = "max_logit", ty = "f32", doc = "Maximum logit value across the row." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+]
+
+[[structs]]
+name = "GpuArgmaxTop1ProbParams"
+doc = "48-byte by-value parameter block shared by 32-WG Stage-1 and Stage-2 `launch_gpu_argmax_top1_prob_f32_stage{1,2}`."
+by_value = true
+fields = [
+  { name = "logits", ty = "const_f32_ptr", doc = "Input FP32 logits `[m, vocab]` (64B-aligned; `vocab % 16 == 0` when `m > 1`)." },
+  { name = "scratch_vals", ty = "f32_ptr", doc = "Stage-1/2 per-WG max logit scratch `[m, 32]` FP32 (64B-aligned)." },
+  { name = "scratch_idxs", ty = "i32_ptr", doc = "Stage-1/2 per-WG argmax index scratch `[m, 32]` I32 (64B-aligned)." },
+  { name = "scratch_sums", ty = "f32_ptr", doc = "Stage-1/2 per-WG online exp-sum scratch `[m, 32]` FP32 (64B-aligned)." },
+  { name = "out_results", ty = "ptr", doc = "Output `[m]` `ArgmaxTop1ProbResult` records (16B each, 16B-aligned)." },
+  { name = "m", ty = "i32", doc = "Batch row count (`1..=16`)." },
+  { name = "vocab", ty = "i32", doc = "Vocabulary size (`>= 1`)." },
+]

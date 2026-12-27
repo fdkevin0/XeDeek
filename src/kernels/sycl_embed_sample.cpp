@@ -196,6 +196,21 @@ ESIMD_INLINE void argmax_reduce_lanes(const esimd::simd<float, N>& vals,
   win_i = esimd::hmin<int32_t>(cands);
 }
 
+template <int N>
+ESIMD_INLINE void argmax_softmax_reduce_lanes(const esimd::simd<float, N>& maxs,
+                                              const esimd::simd<int32_t, N>& idxs,
+                                              const esimd::simd<float, N>& sums, int vocab,
+                                              float& win_v, int32_t& win_i, float& win_sum) {
+  constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+  argmax_reduce_lanes<N>(maxs, idxs, vocab, win_v, win_i);
+  const esimd::simd_mask<N> valid = (sums > 0.0f) & (maxs > kNegInf);
+  esimd::simd<float, N> diff = 0.0f;
+  diff.merge(maxs - win_v, valid);
+  esimd::simd<float, N> scaled = 0.0f;
+  scaled.merge(sums * esimd::exp(diff), valid);
+  win_sum = esimd::reduce<float>(scaled, std::plus<>{});
+}
+
 template <typename LogitT, int kThreads, int kBlocks>
 ESIMD_INLINE bool argmax_wg_reduce(sycl::nd_item<2> item, const LogitT* logits, int vocab,
                                    int& row_out, int& blk_out, float& win_v_out,
@@ -702,6 +717,135 @@ sycl::event launch_gpu_argmax_f32(sycl::queue& q, const float* logits, int32_t* 
           store_mapped_argmax(raw_id, vocab, out_token_ids + row, draft_vocab_map);
         }
       });
+}
+
+sycl::event launch_gpu_argmax_top1_prob_f32_stage1(sycl::queue& q,
+                                                   const ::xedeek::GpuArgmaxTop1ProbParams& p) {
+  constexpr int kBlocks = 32;
+  constexpr int kThreads = 32;
+  constexpr int kVec = 32;
+  constexpr uint32_t kSlmIdxsOff = kThreads * sizeof(float);
+  constexpr uint32_t kSlmSumsOff = kSlmIdxsOff + kThreads * sizeof(int32_t);
+  constexpr uint32_t kSlmBytes = kSlmSumsOff + kThreads * sizeof(float);
+  constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+
+  return q.parallel_for(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(p.m), kBlocks * kThreads),
+                        sycl::range<2>(1, kThreads)),
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+        const int row = static_cast<int>(item.get_group(0));
+        const int blk = static_cast<int>(item.get_group(1));
+        const int lid = static_cast<int>(item.get_local_id(1));
+        const int vocab = p.vocab;
+        const float* row_ptr = p.logits + static_cast<size_t>(row) * vocab;
+
+        const esimd::simd<int32_t, kVec> lanes(0, 1);
+        float my_max = kNegInf;
+        int32_t my_idx = vocab;
+        float my_sum = 0.0f;
+
+        const int total_vec = vocab / kVec;
+        const int chunks_per_wg = (total_vec + kBlocks - 1) / kBlocks;
+        const int wg_begin = blk * chunks_per_wg;
+        int wg_end = wg_begin + chunks_per_wg;
+        if (wg_end > total_vec) wg_end = total_vec;
+
+        for (int vidx = wg_begin + lid; vidx < wg_end; vidx += kThreads) {
+          const int base_id = vidx * kVec;
+          const esimd::simd<float, kVec> v =
+              esimd::block_load<float, kVec>(row_ptr + base_id, xedeek::esimd_lsc::kLoadStream64);
+          const float chunk_max = esimd::hmax<float>(v);
+          if (chunk_max > kNegInf) {
+            if (chunk_max > my_max) {
+              if (my_sum > 0.0f) {
+                my_sum *= esimd::exp(my_max - chunk_max);
+              }
+              my_max = chunk_max;
+              esimd::simd<int32_t, kVec> cands = vocab;
+              cands.merge(lanes + base_id, v == chunk_max);
+              my_idx = esimd::hmin<int32_t>(cands);
+            }
+            const esimd::simd_mask<kVec> finite_v = (v > kNegInf);
+            esimd::simd<float, kVec> diff = 0.0f;
+            diff.merge(v - my_max, finite_v);
+            esimd::simd<float, kVec> e = 0.0f;
+            e.merge(esimd::exp(diff), finite_v);
+            my_sum += esimd::reduce<float>(e, std::plus<>{});
+          }
+        }
+
+        if (blk == 0 && lid == 0) {
+          for (int id = total_vec * kVec; id < vocab; ++id) {
+            const float val = row_ptr[id];
+            if (val > kNegInf) {
+              if (val > my_max) {
+                if (my_sum > 0.0f) {
+                  my_sum *= esimd::exp(my_max - val);
+                }
+                my_max = val;
+                my_idx = id;
+                my_sum += 1.0f;
+              } else {
+                my_sum += esimd::exp(val - my_max);
+              }
+            }
+          }
+        }
+
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(lid) * sizeof(float), my_max);
+        esimd::slm_scalar_store<int32_t>(kSlmIdxsOff + static_cast<uint32_t>(lid) * sizeof(int32_t),
+                                         my_idx);
+        esimd::slm_scalar_store<float>(kSlmSumsOff + static_cast<uint32_t>(lid) * sizeof(float),
+                                       my_sum);
+        esimd::barrier();
+
+        if (lid == 0) {
+          float wg_max = kNegInf;
+          int32_t wg_idx = vocab;
+          float wg_sum = 0.0f;
+          argmax_softmax_reduce_lanes<kThreads>(
+              esimd::slm_block_load<float, kThreads>(0u),
+              esimd::slm_block_load<int32_t, kThreads>(kSlmIdxsOff),
+              esimd::slm_block_load<float, kThreads>(kSlmSumsOff), vocab, wg_max, wg_idx, wg_sum);
+          const size_t off = static_cast<size_t>(row) * kBlocks + blk;
+          p.scratch_vals[off] = wg_max;
+          p.scratch_idxs[off] = wg_idx;
+          p.scratch_sums[off] = wg_sum;
+        }
+      });
+}
+
+sycl::event launch_gpu_argmax_top1_prob_f32_stage2(sycl::queue& q,
+                                                   const ::xedeek::GpuArgmaxTop1ProbParams& p) {
+  constexpr int kBlocks = 32;
+  return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
+                        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                          const int row = static_cast<int>(item.get_local_id(0));
+                          if (row >= p.m) return;
+                          const size_t off = static_cast<size_t>(row) * kBlocks;
+                          float win_v = 0.0f;
+                          int32_t raw_id = 0;
+                          float win_sum = 0.0f;
+                          argmax_softmax_reduce_lanes<kBlocks>(
+                              esimd::block_load<float, kBlocks>(p.scratch_vals + off),
+                              esimd::block_load<int32_t, kBlocks>(p.scratch_idxs + off),
+                              esimd::block_load<float, kBlocks>(p.scratch_sums + off), p.vocab,
+                              win_v, raw_id, win_sum);
+                          if (raw_id >= p.vocab) raw_id = 0;
+                          const float top1_prob = (win_sum > 0.0f) ? (1.0f / win_sum) : 0.0f;
+                          esimd::simd<float, 2> fvals;
+                          fvals[0] = top1_prob;
+                          fvals[1] = win_v;
+                          const auto fbits = fvals.bit_cast_view<uint32_t>();
+                          esimd::simd<uint32_t, 4> packed = 0u;
+                          packed[0] = static_cast<uint32_t>(raw_id);
+                          packed[1] = fbits[0];
+                          packed[2] = fbits[1];
+                          esimd::block_store<uint32_t, 4>(
+                              static_cast<uint32_t*>(p.out_results) + static_cast<size_t>(row) * 4u,
+                              packed);
+                        });
 }
 
 sycl::event launch_f16_to_f32(sycl::queue& q, const sycl::half* src, float* dst, size_t n_elems) {

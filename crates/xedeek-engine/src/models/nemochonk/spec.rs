@@ -33,18 +33,10 @@ use super::forward::{
 };
 use super::{MtpDeviceWeights, NemoChonkMtpOutput, NemoChonkTarget, NEMOCHONK_MTP_MAX_K};
 
-#[inline]
-fn topk_top1_prob(vals: &[f32]) -> f32 {
-    if vals.is_empty() || !vals[0].is_finite() {
-        return 0.0;
-    }
-    let max_v = vals[0];
-    let sum: f64 = vals
-        .iter()
-        .filter(|v| v.is_finite())
-        .map(|&v| f64::from(v - max_v).exp())
-        .sum();
-    (1.0 / sum.max(1.0)) as f32
+enum MtpReadout<'a> {
+    None,
+    TopK64(&'a mut [f32], &'a mut [i32]),
+    GreedyTop1(&'a mut (i32, f32)),
 }
 
 struct MtpPrefillOut {
@@ -173,7 +165,7 @@ impl NemoChonkTarget {
         h_prev: DevSlice,
         out_h: DevSlice,
         pos_start: usize,
-        topk_out: Option<(&mut [f32], &mut [i32])>,
+        readout: MtpReadout<'_>,
     ) -> Result<i32, EngineError> {
         let m = tokens.len();
         self.validate_mtp_range("forward_mtp_device", m, pos_start)?;
@@ -266,16 +258,40 @@ impl NemoChonkTarget {
         step_res?;
 
         self.mtp_seq_pos = pos_start + m;
-        if let Some((vals, ids)) = topk_out {
-            let list = self.runtime.compute()?;
-            let last_h = out_h
-                .offset_bytes((m - 1) * dim * 2)
-                .as_typed_ref::<u16>(&self.ws_arena, dim)?;
-            self.lm_head
-                .forward_verify_topk64(&self.catalog, list, last_h, 1, vals, ids)?;
-            Ok(ids[0])
-        } else {
-            Ok(-1)
+        self.readout_mtp_last_h(out_h, m, readout)
+    }
+
+    fn readout_mtp_last_h(
+        &mut self,
+        out_h: DevSlice,
+        m: usize,
+        readout: MtpReadout<'_>,
+    ) -> Result<i32, EngineError> {
+        let dim = self.cfg.hidden_size as usize;
+        match readout {
+            MtpReadout::None => Ok(-1),
+            MtpReadout::TopK64(vals, ids) => {
+                let list = self.runtime.compute()?;
+                let last_h = out_h
+                    .offset_bytes((m - 1) * dim * 2)
+                    .as_typed_ref::<u16>(&self.ws_arena, dim)?;
+                self.lm_head
+                    .forward_verify_topk64(&self.catalog, list, last_h, 1, vals, ids)?;
+                Ok(ids[0])
+            }
+            MtpReadout::GreedyTop1(out) => {
+                let list = self.runtime.compute()?;
+                let last_h = out_h
+                    .offset_bytes((m - 1) * dim * 2)
+                    .as_typed_ref::<u16>(&self.ws_arena, dim)?;
+                let (tok, prob, _max_logit) = self.lm_head.forward_last_token_argmax_top1_prob(
+                    &self.catalog,
+                    list,
+                    last_h,
+                )?;
+                *out = (tok, prob);
+                Ok(tok)
+            }
         }
     }
 
@@ -302,7 +318,7 @@ impl NemoChonkTarget {
             self.ws.s.d_mtp_h_a,
             self.ws.s.d_last_h,
             pos_start,
-            None,
+            MtpReadout::None,
         )?;
         let h_out_bytes = self.copy_last_h_slice_d2h(0, m)?;
         let list = self.runtime.compute()?;
@@ -493,8 +509,7 @@ impl NemoChonkTarget {
     fn sync_pending_mtp_and_draft_first(
         &mut self,
         pending: PendingMtpSync,
-        out_vals: &mut [f32; LM_VERIFY_TOPK],
-        out_ids: &mut [i32; LM_VERIFY_TOPK],
+        readout: MtpReadout<'_>,
     ) -> Result<DevSlice, EngineError> {
         let (dim_bytes, ws) = ((self.cfg.hidden_size as usize) * 2, self.ws.s);
         match pending {
@@ -511,7 +526,7 @@ impl NemoChonkTarget {
                     ws.d_last_h.offset_bytes((len - 1) * dim_bytes),
                     ws.d_mtp_h_a,
                     pos_start + len - 1,
-                    Some((out_vals, out_ids)),
+                    readout,
                 )?;
                 Ok(ws.d_mtp_h_a)
             }
@@ -543,7 +558,7 @@ impl NemoChonkTarget {
                     ws.d_mtp_h_b,
                     ws.d_mtp_h_a,
                     pos_start + prefix_len,
-                    Some((out_vals, out_ids)),
+                    readout,
                 )?;
                 Ok(ws.d_mtp_h_a)
             }
@@ -681,6 +696,18 @@ impl NemoChonkMtpState {
             last_d_self_steps: 0,
         }
     }
+
+    fn draft_readout<'a>(
+        &'a mut self,
+        is_sampling: bool,
+        greedy_top1: &'a mut (i32, f32),
+    ) -> MtpReadout<'a> {
+        if is_sampling {
+            MtpReadout::TopK64(&mut self.d_vals, &mut self.d_ids)
+        } else {
+            MtpReadout::GreedyTop1(greedy_top1)
+        }
+    }
 }
 
 impl NemoChonkTarget {
@@ -707,15 +734,19 @@ impl NemoChonkTarget {
         }
 
         let td0 = Instant::now();
-        if ctx.sampler.is_some() {
+        let is_sampling = ctx.sampler.is_some();
+        if is_sampling {
             copy_recent_window(&mut st.draft_rec, ctx.recent, st.penalty_window);
         }
         let pending = st
             .pending
             .take()
             .ok_or_else(|| EngineError::Runtime("missing pending MTP sync state".into()))?;
-        let h1_dev =
-            self.sync_pending_mtp_and_draft_first(pending, &mut st.d_vals, &mut st.d_ids)?;
+        let mut greedy_top1 = (0i32, 0.0f32);
+        let h1_dev = self.sync_pending_mtp_and_draft_first(
+            pending,
+            st.draft_readout(is_sampling, &mut greedy_top1),
+        )?;
         st.last_d1_ms = ms_since(td0);
         let committed_mtp_pos = self.mtp_seq_pos;
 
@@ -741,7 +772,7 @@ impl NemoChonkTarget {
                     cur_h_dev,
                     out_h,
                     committed_mtp_pos + step - 1,
-                    Some((&mut st.d_vals, &mut st.d_ids)),
+                    st.draft_readout(is_sampling, &mut greedy_top1),
                 )?;
                 d_self_ms += ms_since(ts0);
                 d_self_steps += 1;
@@ -760,7 +791,7 @@ impl NemoChonkTarget {
                     }
                     (t, p)
                 }
-                None => (st.d_ids[0], topk_top1_prob(&st.d_vals)),
+                None => greedy_top1,
             };
 
             let decision = if st.mtp_dynamic {
