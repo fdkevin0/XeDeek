@@ -46,6 +46,9 @@ pub const VRAM_MIN_PAGE_64K: u64 = 64 * 1024;
 pub const VRAM_ALIGN_2MIB: u64 = 2 * 1024 * 1024;
 /// Default deterministic GPU VA base (`64 GiB`, safely inside canonical 48-bit DG2 PPGTT).
 pub const DEFAULT_VA_BASE: u64 = 0x0000_0010_0000_0000;
+/// Upper bound of the bump-allocated GPU VA pool (`64 TiB`), leaving `[64 TiB, 128 TiB)` free
+/// for Linux x86_64 user `mmap` VAs bound with `CPU VA == GPU VA` (`PinnedHostBuffer` SVM).
+pub(crate) const XE_BUMP_VA_LIMIT: u64 = 0x0000_4000_0000_0000;
 
 /// Round `value` up to the next multiple of power-of-two `align`.
 #[must_use]
@@ -625,7 +628,8 @@ impl XeDevice {
             None => 0,
         };
 
-        let va_alloc = GpuVaAllocator::new(DEFAULT_VA_BASE, info.va_bits)?;
+        let bump_limit = canonical_va_limit(info.va_bits)?.min(XE_BUMP_VA_LIMIT);
+        let va_alloc = GpuVaAllocator::with_limit(DEFAULT_VA_BASE, bump_limit)?;
         Ok(Self {
             inner: Arc::new(XeDeviceInner {
                 file,

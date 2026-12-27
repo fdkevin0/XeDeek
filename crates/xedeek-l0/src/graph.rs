@@ -49,7 +49,7 @@ use crate::pack::zebin::ZeArgKind;
 use crate::xe_direct::dispatch::cpu_wc_store_fence;
 use crate::xe_direct::packets_gen::PipeControl;
 use crate::xe_direct::prebaked::locate_arg_slices;
-use crate::xe_direct::stream::XeStreamQueue;
+use crate::xe_direct::stream::{XeStreamQueue, INLINE_CCS_FILL_MAX_BYTES};
 use crate::xe_direct::sync::{
     encode_signal, encode_timestamp, encode_wait, XeEngine, XeSignal, XeWait,
 };
@@ -435,13 +435,34 @@ impl XeGraph {
         len: usize,
         signal: Option<XeSignal>,
         wait: Vec<XeWait>,
-    ) {
+    ) -> L0Result<()> {
+        if len <= INLINE_CCS_FILL_MAX_BYTES && dst_va.is_multiple_of(8) && len.is_multiple_of(8) {
+            let (_, builder) = self.active_ccs_builder();
+            if !wait.is_empty() || signal.as_ref().and_then(|s| s.timestamp_va).is_some() {
+                let mut pre = Vec::with_capacity(wait.len() * 10 + 6);
+                for w in &wait {
+                    encode_wait(XeEngine::Ccs, w, &mut pre);
+                }
+                if let Some(ts) = signal.as_ref().and_then(|s| s.timestamp_va) {
+                    encode_timestamp(XeEngine::Ccs, ts, &mut pre);
+                }
+                builder.record_raw_dwords(pre);
+            }
+            builder.record_zero_fill(dst_va, len)?;
+            if let Some(sig) = signal.as_ref() {
+                let mut post = Vec::with_capacity(24);
+                encode_signal(XeEngine::Ccs, sig, &mut post);
+                builder.record_raw_dwords(post);
+            }
+            return Ok(());
+        }
         self.segments.push(XeGraphSegment::BcsFillZero {
             dst_va,
             len,
             signal,
             wait,
         });
+        Ok(())
     }
 
     fn record_launch(
@@ -524,9 +545,9 @@ impl XeGraph {
                     )));
                 }
             };
-            if upd.value_bytes.len() != expected_len {
+            if upd.value_bytes.len() > expected_len {
                 return Err(L0Error::InvalidArgument(format!(
-                    "mutable arg {} on `{}` expects {expected_len} B, got {} B",
+                    "mutable arg {} on `{}` expects <= {expected_len} B, got {} B",
                     upd.arg_index,
                     rec.kernel.name,
                     upd.value_bytes.len()
@@ -544,9 +565,14 @@ impl XeGraph {
                     "mutable command does not reference a closed CCS batch".into(),
                 ));
             };
+            // Match Level Zero `zeCommandListUpdateMutableCommandsExp`: patching `N <= arg_size`
+            // bytes updates the leading `N` little-endian bytes of the argument payload.
             for (rel, src_range) in slices {
-                let slot = batch.patch_slot(&rel);
-                batch.patch_bytes(slot, &upd.value_bytes[src_range])?;
+                let copy_end = src_range.end.min(upd.value_bytes.len());
+                if src_range.start < copy_end {
+                    let slot = batch.patch_slot(&rel);
+                    batch.patch_bytes(slot, &upd.value_bytes[src_range.start..copy_end])?;
+                }
             }
         }
         cpu_wc_store_fence();
@@ -830,7 +856,7 @@ impl CommandListGraph {
                 append_barrier_raw(&self.ctx, ze_graph.handle, signal, wait)?;
             }
             GraphImpl::Xe(xe_graph) => {
-                let (sig, waits) = xe_sync(signal, wait)?;
+                let (sig, waits) = xe_sync(signal, wait, None)?;
                 xe_graph.record_barrier(sig.as_ref(), &waits);
             }
         }
@@ -938,7 +964,7 @@ impl CommandListGraph {
                 }
             }
             GraphImpl::Xe(xe_graph) => {
-                let (sig, waits) = xe_sync(signal, wait)?;
+                let (sig, waits) = xe_sync(signal, wait, None)?;
                 xe_graph.record_copy(
                     (dst.addr, dst.placement),
                     (src.addr, src.placement),
@@ -977,8 +1003,8 @@ impl CommandListGraph {
                 }
             }
             GraphImpl::Xe(xe_graph) => {
-                let (sig, waits) = xe_sync(signal, wait)?;
-                xe_graph.record_fill_zero(dst_addr, dst.len(), sig, waits);
+                let (sig, waits) = xe_sync(signal, wait, None)?;
+                xe_graph.record_fill_zero(dst_addr, dst.len(), sig, waits)?;
             }
         }
         self.bind_arena_id(dst.arena_id());
@@ -1264,7 +1290,7 @@ impl ComputeSink for CommandListGraph {
                 let LaunchTarget::Xe(loaded) = kernel.prepare_launch(group_size, args)? else {
                     return Err(xe_only("Level Zero kernel launch"));
                 };
-                let (sig, waits) = xe_sync(signal, wait)?;
+                let (sig, waits) = xe_sync(signal, wait, None)?;
                 xe_graph.record_launch(
                     loaded,
                     group_size,
@@ -1314,7 +1340,7 @@ impl ComputeSink for CommandListGraph {
                 }
             }
             GraphImpl::Xe(xe_graph) => {
-                let (sig, waits) = xe_sync(signal, wait)?;
+                let (sig, waits) = xe_sync(signal, wait, None)?;
                 xe_graph.record_copy(
                     (dst_addr, dst_place),
                     (src_addr, src_place),

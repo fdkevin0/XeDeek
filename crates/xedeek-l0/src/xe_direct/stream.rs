@@ -7,20 +7,24 @@
 //! stream sequence, and a batch following one on the other engine starts with
 //! `MI_SEMAPHORE_WAIT` on it.
 
+use std::time::{Duration, Instant};
+
 use crate::error::{L0Error, L0Result};
 
 use super::backend::{XeBackend, ZERO_CHUNK_BYTES};
 use super::device::XeDevice;
 use super::dispatch::{
-    encode_bcs_blits, encode_ccs_mode_switch, encode_ccs_preamble, encode_compute_walker_with_sync,
-    encode_fence_and_end, pack_kernel_payload, XeFencePage, XeKernelArg,
+    encode_bcs_blits, encode_ccs_mode_switch, encode_ccs_preamble,
+    encode_compute_walker_with_timestamp, encode_fence_and_end, pack_kernel_payload, XeFencePage,
+    XeKernelArg,
 };
 use super::heap::LoadedKernel;
 use super::mem::{XeBuffer, XeBufferPlacement};
 use super::packets_gen::{MiBatchBufferStart, MiFlushDw, PipeControl};
+use super::prebaked::encode_zero_fill_ccs;
 use super::sync::{
-    encode_flush_and_store, encode_signal, encode_timestamp, encode_wait, XeEngine, XeSignal,
-    XeWait, XE_HOST_WAIT_TIMEOUT_NS,
+    encode_flush_and_store, encode_signal, encode_signal_stores, encode_timestamp, encode_wait,
+    XeEngine, XeSignal, XeWait, TS_END_DELTA, XE_HOST_WAIT_TIMEOUT_NS,
 };
 
 /// Bytes per batch slot (`[0, IOH_REGION_BYTES)` IOH, remainder commands).
@@ -45,6 +49,10 @@ const FILL_BYTES_PER_BATCH: usize = 1024 * ZERO_CHUNK_BYTES;
 const BLITS_PER_CHUNK: usize = 3;
 /// `XY_BLOCK_COPY_BLT` DWords.
 const BLIT_DWORDS: usize = 22;
+/// Small 8B-aligned fills on CCS stay inline via `MI_STORE_DATA_IMM` (zero BCS engine switch).
+pub(crate) const INLINE_CCS_FILL_MAX_BYTES: usize = 4096;
+/// Bounded userspace spin before falling back to `DRM_IOCTL_XE_WAIT_USER_FENCE`.
+const STREAM_SPIN_BUDGET: Duration = Duration::from_micros(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CcsState {
@@ -90,8 +98,18 @@ impl EngineQueue {
     }
 
     fn wait(&self, seq: u64) -> L0Result<()> {
-        if seq == 0 || self.fence.completed_seq() >= seq {
+        if seq == 0 {
             return Ok(());
+        }
+        let start = Instant::now();
+        loop {
+            if self.fence.completed_seq() >= seq {
+                return Ok(());
+            }
+            if start.elapsed() >= STREAM_SPIN_BUDGET {
+                break;
+            }
+            std::hint::spin_loop();
         }
         self.fence
             .wait(&self.device, self.queue_id, seq, XE_HOST_WAIT_TIMEOUT_NS)
@@ -162,6 +180,8 @@ pub(crate) struct XeStreamQueue {
     private_scratch_va: u64,
     zero_chunk_va: u64,
     open: Option<OpenBatch>,
+    cmd_scratch: Vec<u32>,
+    ioh_scratch: Vec<u8>,
     slots: Vec<BatchSlot>,
     next_slot: usize,
     handoff: XeBuffer,
@@ -184,6 +204,8 @@ impl XeStreamQueue {
             private_scratch_va: backend.private_scratch_va(),
             zero_chunk_va: backend.zero_chunk_va(),
             open: None,
+            cmd_scratch: Vec::with_capacity(4096),
+            ioh_scratch: Vec::with_capacity(64 * 1024),
             slots: Vec::new(),
             next_slot: 0,
             handoff,
@@ -252,7 +274,8 @@ impl XeStreamQueue {
         } else if let Some((busy_engine, seq)) = self.slots[idx].busy.take() {
             self.wait_engine_seq(busy_engine, seq)?;
         }
-        let mut cmd = Vec::with_capacity(1024);
+        let mut cmd = std::mem::take(&mut self.cmd_scratch);
+        cmd.clear();
         if self.last_submitted.is_some_and(|e| e != engine) {
             let wait = XeWait {
                 vram_va: self.handoff.gpu_va(),
@@ -260,12 +283,15 @@ impl XeStreamQueue {
             };
             encode_wait(engine, &wait, &mut cmd);
         }
+        let mut ioh = std::mem::take(&mut self.ioh_scratch);
+        ioh.clear();
+        ioh.resize(IOH_RESERVED, 0);
         self.open = Some(OpenBatch {
             engine,
             slot: idx,
             ioh_base_va: self.slots[idx].bo.gpu_va(),
             cmd,
-            ioh: vec![0; IOH_RESERVED],
+            ioh,
             ccs_state: None,
         });
         Ok(())
@@ -294,7 +320,10 @@ impl XeStreamQueue {
             XeEngine::Bcs => self.bcs.as_mut(),
         }
         .ok_or_else(|| L0Error::InvalidArgument("engine queue missing".into()))?;
-        q.submit_slot(slot, batch.engine, &batch.ioh, &mut batch.cmd)?;
+        let res = q.submit_slot(slot, batch.engine, &batch.ioh, &mut batch.cmd);
+        self.cmd_scratch = batch.cmd;
+        self.ioh_scratch = batch.ioh;
+        res?;
         self.last_submitted = Some(batch.engine);
         Ok(())
     }
@@ -363,17 +392,26 @@ impl XeStreamQueue {
         if let Some(ts) = signal.and_then(|s| s.timestamp_va) {
             encode_timestamp(XeEngine::Ccs, ts, &mut b.cmd);
         }
-        encode_compute_walker_with_sync(
+        let end_ts = signal.and_then(|s| s.timestamp_va.map(|ts| ts + TS_END_DELTA));
+        encode_compute_walker_with_timestamp(
             kernel,
             &payload,
             ioh_offset,
             group_size,
             group_count,
+            end_ts,
             false,
             &mut b.cmd,
         );
         if let Some(sig) = signal {
-            encode_signal(XeEngine::Ccs, sig, &mut b.cmd);
+            encode_signal_stores(
+                XeEngine::Ccs,
+                sig.vram_va,
+                Some(sig.host_va),
+                sig.value,
+                sig.timestamp_va.is_none(),
+                &mut b.cmd,
+            );
         }
         Ok(())
     }
@@ -395,7 +433,11 @@ impl XeStreamQueue {
         })
     }
 
-    /// Append a zero fill of `[dst_va, dst_va + len)` on BCS (block copies from a zeroed VRAM chunk).
+    /// Append a zero fill of `[dst_va, dst_va + len)`.
+    ///
+    /// Small 8-byte-aligned fills (`<= 4 KiB`) on a CCS stream stay inline via `MI_STORE_DATA_IMM`
+    /// to avoid a BCS engine switch; larger or unaligned fills use chunked BCS block copies from
+    /// the zeroed VRAM chunk.
     pub(crate) fn fill_zero(
         &mut self,
         dst_va: u64,
@@ -403,6 +445,26 @@ impl XeStreamQueue {
         signal: Option<&XeSignal>,
         wait: &[XeWait],
     ) -> L0Result<()> {
+        let inline_ccs = len <= INLINE_CCS_FILL_MAX_BYTES
+            && dst_va.is_multiple_of(8)
+            && len.is_multiple_of(8)
+            && self.home == XeEngine::Ccs
+            && self.open.as_ref().is_none_or(|b| b.engine == XeEngine::Ccs);
+        if inline_ccs {
+            let need = (len / 8) * 5 + 6 + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 8;
+            let b = self.begin(XeEngine::Ccs, need, 0)?;
+            for w in wait {
+                encode_wait(XeEngine::Ccs, w, &mut b.cmd);
+            }
+            if let Some(ts) = signal.and_then(|s| s.timestamp_va) {
+                encode_timestamp(XeEngine::Ccs, ts, &mut b.cmd);
+            }
+            encode_zero_fill_ccs(dst_va, len, &mut b.cmd)?;
+            if let Some(sig) = signal {
+                encode_signal(XeEngine::Ccs, sig, &mut b.cmd);
+            }
+            return Ok(());
+        }
         let zero_va = self.zero_chunk_va;
         let mut done = 0usize;
         while done < len {

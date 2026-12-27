@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::context::{L0Context, ListSync};
@@ -19,6 +19,7 @@ use crate::ffi::{
     ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP, ZE_EVENT_SCOPE_FLAG_HOST, ZE_RESULT_NOT_READY,
     ZE_RESULT_SUCCESS, ZE_STRUCTURE_TYPE_EVENT_DESC, ZE_STRUCTURE_TYPE_EVENT_POOL_DESC,
 };
+use crate::xe_direct::stream::XeStreamQueue;
 use crate::xe_direct::sync::{XeEventSlots, XeSignal, XeWait};
 
 /// Default bounded-spin polling window (`20 µs`) before OS futex fallback.
@@ -147,6 +148,7 @@ impl EventPool {
             pool: Arc::clone(&self.inner),
             imp,
             bound_sync: RefCell::new(None),
+            xe_producer: RefCell::new(None),
         })
     }
 }
@@ -214,6 +216,7 @@ pub struct Event {
     pool: Arc<EventPoolInner>,
     imp: EventImpl,
     bound_sync: RefCell<Option<(Weak<ListSync>, u64)>>,
+    xe_producer: RefCell<Option<Weak<Mutex<XeStreamQueue>>>>,
 }
 
 // SAFETY: Level Zero event handles are opaque driver objects safe to send across threads.
@@ -229,6 +232,32 @@ impl fmt::Debug for Event {
 impl Event {
     pub(crate) fn bind_list_sync(&self, sync: &Arc<ListSync>, seq: u64) {
         *self.bound_sync.borrow_mut() = Some((Arc::downgrade(sync), seq));
+    }
+
+    pub(crate) fn bind_xe_producer(&self, stream: &Arc<Mutex<XeStreamQueue>>) {
+        *self.xe_producer.borrow_mut() = Some(Arc::downgrade(stream));
+    }
+
+    /// Flush the producing `XeStreamQueue` if this event was recorded in an unsubmitted batch
+    /// on a stream other than `skip`.
+    pub(crate) fn flush_xe_producer(
+        &self,
+        skip: Option<&Arc<Mutex<XeStreamQueue>>>,
+    ) -> L0Result<()> {
+        let Some(weak) = self.xe_producer.borrow_mut().take() else {
+            return Ok(());
+        };
+        let Some(stream) = weak.upgrade() else {
+            return Ok(());
+        };
+        if skip.is_some_and(|s| Arc::ptr_eq(s, &stream)) {
+            return Ok(());
+        }
+        let res = stream
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .flush();
+        res
     }
     fn notify_signaled(&self) {
         if let Some((w, seq)) = self.bound_sync.borrow_mut().take() {
@@ -260,6 +289,7 @@ impl Event {
     /// Non-blocking status check (`true` if signaled, `false` if still in flight).
     pub fn is_complete(&self) -> L0Result<bool> {
         if let Some((slots, index, target)) = self.xe_parts() {
+            self.flush_xe_producer(None)?;
             let done = slots.host_value(index) >= target;
             if done {
                 self.notify_signaled();
@@ -285,6 +315,7 @@ impl Event {
     /// Reset this event to the unsignaled state for reuse.
     pub fn reset(&self) -> L0Result<()> {
         *self.bound_sync.borrow_mut() = None;
+        *self.xe_producer.borrow_mut() = None;
         if let EventImpl::Xe { index, target } = &self.imp {
             if self
                 .pool

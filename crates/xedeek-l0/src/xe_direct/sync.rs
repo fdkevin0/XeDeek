@@ -140,6 +140,9 @@ impl XeEventSlots {
     }
 }
 
+/// Byte offset of the end timestamp relative to `XeSignal::timestamp_va` (`start_tick`).
+pub(crate) const TS_END_DELTA: u64 = TS_END_OFFSET - TS_START_OFFSET;
+
 /// Encode a GPU timestamp write (`PIPE_CONTROL` / `MI_FLUSH_DW` post-sync `WriteTimestamp`).
 pub(crate) fn encode_timestamp(engine: XeEngine, va: u64, out: &mut Vec<u32>) {
     match engine {
@@ -161,18 +164,21 @@ pub(crate) fn encode_timestamp(engine: XeEngine, va: u64, out: &mut Vec<u32>) {
     }
 }
 
-/// Encode an end-of-work flush to memory followed by writes of `value` into `vram_va` and
-/// (optionally) `host_va`.
-pub(crate) fn encode_flush_and_store(
+/// Encode an end-of-work flush to memory (when `flush_memory` is `true`) followed by writes of
+/// `value` into `vram_va` and (optionally) `host_va`.
+pub(crate) fn encode_signal_stores(
     engine: XeEngine,
     vram_va: u64,
     host_va: Option<u64>,
     value: u64,
+    flush_memory: bool,
     out: &mut Vec<u32>,
 ) {
     match engine {
         XeEngine::Ccs => {
-            encode_ccs_full_flush(out);
+            if flush_memory {
+                encode_ccs_full_flush(out);
+            }
             for va in std::iter::once(vram_va).chain(host_va) {
                 MiStoreDataImm {
                     dword_length: 3,
@@ -188,7 +194,7 @@ pub(crate) fn encode_flush_and_store(
         XeEngine::Bcs => {
             for va in std::iter::once(vram_va).chain(host_va) {
                 MiFlushDw {
-                    flush_llc: true,
+                    flush_llc: flush_memory,
                     post_sync_operation: MiFlushDw::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA,
                     destination_address_type: MiFlushDw::DAT_PPGTT,
                     address: va,
@@ -201,12 +207,35 @@ pub(crate) fn encode_flush_and_store(
     }
 }
 
+/// Encode an end-of-work flush to memory followed by writes of `value` into `vram_va` and
+/// (optionally) `host_va`.
+pub(crate) fn encode_flush_and_store(
+    engine: XeEngine,
+    vram_va: u64,
+    host_va: Option<u64>,
+    value: u64,
+    out: &mut Vec<u32>,
+) {
+    encode_signal_stores(engine, vram_va, host_va, value, true, out);
+}
+
 /// Encode an event signal (end timestamp if profiled, then flush + fence writes).
+///
+/// Timestamp events on CCS skip mid-batch `flush_llc` so two-stage profiled ops stay L3-hot
+/// between stages; end-of-batch submission still emits a full `flush_llc`.
 pub(crate) fn encode_signal(engine: XeEngine, sig: &XeSignal, out: &mut Vec<u32>) {
     if let Some(ts) = sig.timestamp_va {
-        encode_timestamp(engine, ts + (TS_END_OFFSET - TS_START_OFFSET), out);
+        encode_timestamp(engine, ts + TS_END_DELTA, out);
     }
-    encode_flush_and_store(engine, sig.vram_va, Some(sig.host_va), sig.value, out);
+    let flush_memory = engine == XeEngine::Bcs || sig.timestamp_va.is_none();
+    encode_signal_stores(
+        engine,
+        sig.vram_va,
+        Some(sig.host_va),
+        sig.value,
+        flush_memory,
+        out,
+    );
 }
 
 /// Low-level encoder for VRAM-local `MI_SEMAPHORE_WAIT` (`*vram_va >= target_val`, PPGTT).
@@ -271,8 +300,8 @@ mod tests {
         };
         let mut ccs = Vec::new();
         encode_signal(XeEngine::Ccs, &sig, &mut ccs);
-        // PIPE_CONTROL(ts, 6) + PIPE_CONTROL(flush, 6) + 2 x MI_STORE_DATA_IMM(5).
-        assert_eq!(ccs.len(), 6 + 6 + 5 + 5);
+        // PIPE_CONTROL(ts, 6) + 2 x MI_STORE_DATA_IMM(5) (no mid-batch flush_llc for timestamps).
+        assert_eq!(ccs.len(), 6 + 5 + 5);
         assert_eq!(
             (ccs[1] >> 14) & 0x3,
             PipeControl::POST_SYNC_OPERATION_WRITE_TIMESTAMP
@@ -281,9 +310,9 @@ mod tests {
             u64::from(ccs[2]) | (u64::from(ccs[3]) << 32),
             0x10_0000_1010
         );
-        assert_eq!(u64::from(ccs[13]) | (u64::from(ccs[14]) << 32), sig.vram_va);
-        assert_eq!(u64::from(ccs[18]) | (u64::from(ccs[19]) << 32), sig.host_va);
-        assert_eq!(ccs[20], 7);
+        assert_eq!(u64::from(ccs[7]) | (u64::from(ccs[8]) << 32), sig.vram_va);
+        assert_eq!(u64::from(ccs[12]) | (u64::from(ccs[13]) << 32), sig.host_va);
+        assert_eq!(ccs[14], 7);
 
         let mut bcs = Vec::new();
         encode_signal(XeEngine::Bcs, &sig, &mut bcs);

@@ -354,12 +354,9 @@ impl PinnedHostBuffer {
         validate_alloc_args(len, alignment)?;
         let (ptr, xe_bo) = match ctx.xe() {
             Some(xe) => {
-                let mut bo = XeBuffer::alloc_classified_aligned(
-                    xe.device(),
-                    len,
-                    MemoryClass::HostShared,
-                    alignment as u64,
-                )?;
+                // SVM-bind at `gpu_va == cpu_ptr as u64` so callers passing
+                // `pinned.as_bytes().as_ptr() as u64` directly to GPU kernels match Level Zero USM.
+                let mut bo = XeBuffer::alloc_host_svm(xe.device(), len, alignment as u64)?;
                 let cpu = bo.as_mut_slice().map(<[u8]>::as_mut_ptr).ok_or_else(|| {
                     L0Error::InvalidArgument("xe host BO is not CPU-mapped".into())
                 })?;

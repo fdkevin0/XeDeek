@@ -1,12 +1,11 @@
 //! In-order asynchronous `ImmediateList` (Level Zero immediate command list or direct `xe.ko`
 //! command stream) and Linux `xe` `gt-c0` idle queue draining.
 
-use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -241,8 +240,8 @@ impl KernelTimestampRecorder {
 pub(crate) enum ListImpl {
     /// Level Zero immediate command list.
     Ze(ze_command_list_handle_t),
-    /// Direct `xe.ko` in-order command stream (`RefCell` so `synchronize(&self)` can flush).
-    Xe(Box<RefCell<XeStreamQueue>>),
+    /// Direct `xe.ko` in-order command stream shared weakly with signaled events for lazy flush.
+    Xe(Arc<Mutex<XeStreamQueue>>),
 }
 
 /// Safe RAII wrapper over an in-order asynchronous immediate command list.
@@ -351,7 +350,7 @@ impl ImmediateList {
                     QueueKind::Copy if ctx.queue_ordinals().has_dedicated_bcs => XeEngine::Bcs,
                     QueueKind::Copy | QueueKind::Compute => XeEngine::Ccs,
                 };
-                ListImpl::Xe(Box::new(RefCell::new(XeStreamQueue::new(xe, home)?)))
+                ListImpl::Xe(Arc::new(Mutex::new(XeStreamQueue::new(xe, home)?)))
             }
             None => ListImpl::Ze(ze_create_immediate_list(ctx, ordinal, index)?),
         };
@@ -725,14 +724,17 @@ impl ImmediateList {
                 .as_mut()
                 .and_then(|prof| prof.record_launch(kernel.name()))
         });
-        // Profiler timestamp events do not force a submission; only caller signals do.
+        // Flush immediately only for non-timestamp caller signals (e.g. async BCS H2D overlap);
+        // timestamp events stay batched and flush lazily on `synchronize()` or `Event::wait()`.
+        let eager_flush =
+            signal.is_some_and(|ev| ev.xe_signal().is_some_and(|s| s.timestamp_va.is_none()));
         submit_op(
             &self.ctx,
             &mut self.imp,
             &self.sync,
             eff_signal,
             wait,
-            signal.is_some(),
+            eager_flush,
             |ctx, handle| {
                 append_launch_raw(
                     ctx,
@@ -772,7 +774,10 @@ impl ImmediateList {
                 let rc = unsafe { (ze.lib.ze_command_list_host_synchronize)(*handle, u64::MAX) };
                 ze_check("zeCommandListHostSynchronize", rc)?;
             }
-            ListImpl::Xe(stream) => stream.borrow_mut().synchronize()?,
+            ListImpl::Xe(stream) => stream
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .synchronize()?,
         }
         self.sync.mark_all_completed();
         Ok(())
@@ -784,25 +789,26 @@ pub(crate) fn xe_only(what: &str) -> L0Error {
     L0Error::InvalidArgument(format!("{what} is not available on this GPU backend"))
 }
 
-/// Translate events into direct `xe.ko` signal/wait targets.
+/// Translate events into direct `xe.ko` signal/wait targets, flushing any other stream that
+/// produced a wait event so cross-queue waits never deadlock on an unsubmitted batch.
 pub(crate) fn xe_sync(
     signal: Option<&Event>,
     wait: &[&Event],
+    current_stream: Option<&Arc<Mutex<XeStreamQueue>>>,
 ) -> L0Result<(Option<XeSignal>, Vec<XeWait>)> {
     let foreign = || xe_only("Level Zero event");
     let sig = signal
         .map(|e| e.xe_signal().ok_or_else(foreign))
         .transpose()?;
-    let waits = wait
-        .iter()
-        .map(|e| e.xe_wait().ok_or_else(foreign))
-        .collect::<L0Result<_>>()?;
+    let mut waits = Vec::with_capacity(wait.len());
+    for ev in wait {
+        ev.flush_xe_producer(current_stream)?;
+        waits.push(ev.xe_wait().ok_or_else(foreign)?);
+    }
     Ok((sig, waits))
 }
 
 /// Append one command through the active backend and record the submission.
-///
-/// Under `XeDirect` the open batch is submitted when `flush` is set (a caller-visible signal).
 #[expect(
     clippy::too_many_arguments,
     reason = "backend-neutral append with event sync"
@@ -819,12 +825,20 @@ pub(crate) fn submit_op(
 ) -> L0Result<()> {
     match imp {
         ListImpl::Ze(handle) => ze(ctx, *handle)?,
-        ListImpl::Xe(stream) => {
-            let (sig, waits) = xe_sync(signal, wait)?;
-            let stream = stream.get_mut();
-            xe(stream, sig.as_ref(), &waits)?;
-            if flush {
-                stream.flush()?;
+        ListImpl::Xe(stream_arc) => {
+            let (sig, waits) = xe_sync(signal, wait, Some(stream_arc))?;
+            let eager_flush = flush && sig.as_ref().is_none_or(|s| s.timestamp_va.is_none());
+            {
+                let mut stream = stream_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                xe(&mut stream, sig.as_ref(), &waits)?;
+                if eager_flush {
+                    stream.flush()?;
+                }
+            }
+            if !eager_flush {
+                if let Some(ev) = signal {
+                    ev.bind_xe_producer(stream_arc);
+                }
             }
         }
     }

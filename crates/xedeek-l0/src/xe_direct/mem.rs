@@ -11,8 +11,8 @@ use xedeek_core::MemoryClass;
 use crate::error::{L0Error, L0Result};
 
 use super::device::{
-    align_up, XeDevice, XeDeviceInner, XePatTable, XeVaWindow, DEFAULT_WAIT_TIMEOUT_NS,
-    PAGE_ALIGN_4K, VRAM_ALIGN_2MIB, VRAM_MIN_PAGE_64K,
+    align_up, canonical_va_limit, XeDevice, XeDeviceInner, XePatTable, XeVaWindow, DEFAULT_VA_BASE,
+    DEFAULT_WAIT_TIMEOUT_NS, PAGE_ALIGN_4K, VRAM_ALIGN_2MIB, VRAM_MIN_PAGE_64K, XE_BUMP_VA_LIMIT,
 };
 use super::uapi::{
     ioctl_retry, mmap_bo, munmap_bo, DrmGemClose, DrmXeGemCreate, DrmXeGemMmapOffset,
@@ -122,15 +122,21 @@ pub fn compute_vram_bo_size(requested_bytes: usize, min_page_size: u32) -> L0Res
     compute_vram_bo_size_with_huge_pages(requested_bytes, min_page_size, true)
 }
 
+enum VaOwner {
+    DeviceAllocator,
+    Window(Arc<XeVaWindow>),
+    /// VA is the CPU `mmap` address (`CPU VA == GPU VA`), owned by OS `mmap`/`munmap`.
+    ExternalSvm,
+}
+
 /// Direct `xe.ko` GEM buffer object bound into the device's LR-mode VM.
 ///
-/// Dropping an [`XeBuffer`] unmaps any CPU mapping, synchronously unbinds the GPU VA,
-/// closes the GEM handle (`DRM_IOCTL_GEM_CLOSE`), frees the VA range, and refunds the
-/// VRAM budget counter.
+/// Dropping an [`XeBuffer`] synchronously unbinds the GPU VA, unmaps any CPU mapping,
+/// closes the GEM handle (`DRM_IOCTL_GEM_CLOSE`), frees the VA range (when bump-allocated),
+/// and refunds the VRAM budget counter.
 pub struct XeBuffer {
     device: Arc<XeDeviceInner>,
-    /// Sub-window the GPU VA was carved from (`None` = the device-wide allocator).
-    va_window: Option<Arc<XeVaWindow>>,
+    va_owner: VaOwner,
     placement: XeBufferPlacement,
     pat_index: u16,
     handle: u32,
@@ -280,10 +286,14 @@ impl XeBuffer {
             0
         };
 
+        let va_owner = match va_window {
+            Some(window) => VaOwner::Window(Arc::clone(window)),
+            None => VaOwner::DeviceAllocator,
+        };
         inner.reserve_vram(bo_size)?;
         let res = create_and_bind_bo(
             Arc::clone(inner),
-            va_window.cloned(),
+            va_owner,
             XeBufferPlacement::Vram,
             requested_bytes,
             bo_size,
@@ -324,7 +334,7 @@ impl XeBuffer {
 
         create_and_bind_bo(
             Arc::clone(inner),
-            None,
+            VaOwner::DeviceAllocator,
             XeBufferPlacement::System,
             requested_bytes,
             bo_size,
@@ -335,6 +345,100 @@ impl XeBuffer {
             pat_index,
             true,
         )
+    }
+
+    /// Allocate a coherent host system RAM BO, `mmap` it WB, and bind it into the GPU VM at
+    /// **`gpu_va == cpu_ptr as u64`** (preserving Level Zero host USM pointer identity for
+    /// indirect-access kernels that dereference host addresses directly).
+    pub fn alloc_host_svm(
+        device: &XeDevice,
+        requested_bytes: usize,
+        min_align: u64,
+    ) -> L0Result<Self> {
+        if requested_bytes == 0 {
+            return Err(L0Error::InvalidArgument(
+                "host buffer size must be greater than zero".into(),
+            ));
+        }
+        let inner = device.inner();
+        let region = inner
+            .info()
+            .sysmem_region()
+            .ok_or_else(|| L0Error::InvalidArgument("device has no SYSMEM memory region".into()))?;
+        let page_align = u64::from(region.min_page_size).max(PAGE_ALIGN_4K);
+        if min_align > page_align {
+            return Err(L0Error::InvalidArgument(format!(
+                "host SVM buffer alignment {min_align} exceeds {page_align} B OS pages"
+            )));
+        }
+        let bo_size = align_up(requested_bytes as u64, page_align)
+            .ok_or_else(|| L0Error::InvalidArgument("host BO size alignment overflow".into()))?;
+        let placement_mask = 1u32
+            .checked_shl(u32::from(region.instance))
+            .ok_or_else(|| {
+                L0Error::InvalidArgument("SYSMEM region instance out of range".into())
+            })?;
+        let pat_index = inner.info().pat.wb;
+        let va_limit = canonical_va_limit(inner.info().va_bits)?;
+
+        let mut create = DrmXeGemCreate {
+            extensions: 0,
+            size: bo_size,
+            placement: placement_mask,
+            flags: 0,
+            vm_id: inner.vm_id(),
+            handle: 0,
+            cpu_caching: DRM_XE_GEM_CPU_CACHING_WB,
+            pad: [0; 3],
+            reserved: [0; 2],
+        };
+        // SAFETY: `inner.fd()` is an open DRM xe descriptor and `create` matches kernel ABI.
+        unsafe { ioctl_retry(inner.fd(), DRM_IOCTL_XE_GEM_CREATE, &mut create) }?;
+        let handle = create.handle;
+
+        let cpu_ptr = match map_gem_handle(inner.fd(), handle, bo_size as usize) {
+            Ok(ptr) => ptr,
+            Err(err) => {
+                close_gem_handle(inner.fd(), handle);
+                return Err(err);
+            }
+        };
+        let gpu_va = cpu_ptr.as_ptr() as u64;
+        let end = gpu_va.checked_add(bo_size);
+        let disjoint_from_bump =
+            end.is_some_and(|e| e <= DEFAULT_VA_BASE) || gpu_va >= XE_BUMP_VA_LIMIT;
+        if !gpu_va.is_multiple_of(page_align)
+            || !disjoint_from_bump
+            || end.is_none_or(|e| e > va_limit)
+        {
+            // SAFETY: `cpu_ptr` was just mapped and has no GPU binding or external references.
+            let _ = unsafe { munmap_bo(cpu_ptr, bo_size as usize) };
+            close_gem_handle(inner.fd(), handle);
+            return Err(L0Error::InvalidArgument(format!(
+                "host mmap VA 0x{gpu_va:x}..+0x{bo_size:x} cannot be SVM-bound in PPGTT \
+                 (bump pool 0x{DEFAULT_VA_BASE:x}..0x{XE_BUMP_VA_LIMIT:x}, limit 0x{va_limit:x})"
+            )));
+        }
+
+        let map_op = DrmXeVmBindOp::map_bo(handle, 0, gpu_va, bo_size, pat_index);
+        if let Err(err) = inner.vm_bind_sync(map_op, DEFAULT_WAIT_TIMEOUT_NS) {
+            // SAFETY: `cpu_ptr` was just mapped and `vm_bind_sync` failed.
+            let _ = unsafe { munmap_bo(cpu_ptr, bo_size as usize) };
+            close_gem_handle(inner.fd(), handle);
+            return Err(err);
+        }
+
+        Ok(Self {
+            device: Arc::clone(inner),
+            va_owner: VaOwner::ExternalSvm,
+            placement: XeBufferPlacement::System,
+            pat_index,
+            handle,
+            gpu_va,
+            requested_size: requested_bytes,
+            bo_size,
+            cpu_map: Some(cpu_ptr),
+        })
     }
 
     /// Return the GPU virtual address bound in the device VM.
@@ -452,19 +556,16 @@ impl XeBuffer {
 
 impl Drop for XeBuffer {
     fn drop(&mut self) {
+        // Unbind GPU PTEs *before* `munmap` so the OS cannot hand this VA to another `mmap`
+        // while the GPU still holds a live mapping to it (critical for `ExternalSvm`).
+        let unmap_op = DrmXeVmBindOp::unmap(self.gpu_va, self.bo_size);
+        let _ = self.device.vm_bind_sync(unmap_op, DEFAULT_WAIT_TIMEOUT_NS);
         if let Some(ptr) = self.cpu_map.take() {
             // SAFETY: `ptr` was returned by `mmap_bo` for `self.bo_size` and no references remain.
             let _ = unsafe { munmap_bo(ptr, self.bo_size as usize) };
         }
-        let unmap_op = DrmXeVmBindOp::unmap(self.gpu_va, self.bo_size);
-        let _ = self.device.vm_bind_sync(unmap_op, DEFAULT_WAIT_TIMEOUT_NS);
         close_gem_handle(self.device.fd(), self.handle);
-        free_va(
-            &self.device,
-            self.va_window.as_ref(),
-            self.gpu_va,
-            self.bo_size,
-        );
+        free_va(&self.device, &self.va_owner, self.gpu_va, self.bo_size);
         if self.placement == XeBufferPlacement::Vram {
             self.device.release_vram(self.bo_size);
         }
@@ -477,7 +578,7 @@ impl Drop for XeBuffer {
 )]
 fn create_and_bind_bo(
     device: Arc<XeDeviceInner>,
-    va_window: Option<Arc<XeVaWindow>>,
+    va_owner: VaOwner,
     placement: XeBufferPlacement,
     requested_size: usize,
     bo_size: u64,
@@ -503,9 +604,12 @@ fn create_and_bind_bo(
     unsafe { ioctl_retry(device.fd(), DRM_IOCTL_XE_GEM_CREATE, &mut create) }?;
     let handle = create.handle;
 
-    let va = match va_window.as_ref() {
-        Some(window) => window.alloc(bo_size, va_align),
-        None => device.alloc_va(bo_size, va_align),
+    let va = match &va_owner {
+        VaOwner::Window(window) => window.alloc(bo_size, va_align),
+        VaOwner::DeviceAllocator => device.alloc_va(bo_size, va_align),
+        VaOwner::ExternalSvm => Err(L0Error::InvalidArgument(
+            "ExternalSvm buffers must use alloc_host_svm".into(),
+        )),
     };
     let gpu_va = match va {
         Ok(va) => va,
@@ -519,7 +623,7 @@ fn create_and_bind_bo(
         match map_gem_handle(device.fd(), handle, bo_size as usize) {
             Ok(ptr) => Some(ptr),
             Err(err) => {
-                free_va(&device, va_window.as_ref(), gpu_va, bo_size);
+                free_va(&device, &va_owner, gpu_va, bo_size);
                 close_gem_handle(device.fd(), handle);
                 return Err(err);
             }
@@ -534,14 +638,14 @@ fn create_and_bind_bo(
             // SAFETY: `ptr` was just mapped and has no references.
             let _ = unsafe { munmap_bo(ptr, bo_size as usize) };
         }
-        free_va(&device, va_window.as_ref(), gpu_va, bo_size);
+        free_va(&device, &va_owner, gpu_va, bo_size);
         close_gem_handle(device.fd(), handle);
         return Err(err);
     }
 
     Ok(XeBuffer {
         device,
-        va_window,
+        va_owner,
         placement,
         pat_index,
         handle,
@@ -552,10 +656,11 @@ fn create_and_bind_bo(
     })
 }
 
-fn free_va(device: &XeDeviceInner, window: Option<&Arc<XeVaWindow>>, addr: u64, size: u64) {
-    match window {
-        Some(window) => window.free(addr, size),
-        None => device.free_va(addr, size),
+fn free_va(device: &XeDeviceInner, owner: &VaOwner, addr: u64, size: u64) {
+    match owner {
+        VaOwner::Window(window) => window.free(addr, size),
+        VaOwner::DeviceAllocator => device.free_va(addr, size),
+        VaOwner::ExternalSvm => {}
     }
 }
 
