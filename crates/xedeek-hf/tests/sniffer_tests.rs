@@ -175,7 +175,7 @@ fn sniffs_specialized_routes_flashnext_inkling_mla_gptoss() {
     let ink_plan = ModelSniffer::sniff_from_metadata(&ink_cfg, &ink_t)
         .unwrap()
         .plan;
-    assert_eq!(ink_plan.route(), EngineRoute::InklingSoL);
+    assert_eq!(ink_plan.route(), EngineRoute::Compiled);
     assert!(matches!(
         ink_plan.schedule,
         ScheduleSpec::Looped {

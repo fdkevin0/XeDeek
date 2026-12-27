@@ -164,19 +164,6 @@ impl BackendCapabilities {
                 default_prefill_chunk_m: 256,
                 prefer_all_physical_cores_single_ccd: false,
             },
-            EngineRoute::InklingSoL => Self {
-                supports_ple_quant: false,
-                supports_kv_quant: false,
-                supports_vram_headroom: false,
-                supports_moe_pruning: true,
-                supports_zero_host_kv: false,
-                supports_inplace_rewind: false,
-                max_batch_size: 1,
-                max_recurrent_batch_size: 1,
-                draft_support: DraftSupport::Unsupported,
-                default_prefill_chunk_m: 256,
-                prefer_all_physical_cores_single_ccd: false,
-            },
             EngineRoute::MlaSpecialized => Self {
                 supports_ple_quant: false,
                 supports_kv_quant: false,
@@ -198,7 +185,7 @@ impl BackendCapabilities {
                 supports_zero_host_kv: true,
                 supports_inplace_rewind: true,
                 max_batch_size: 8,
-                max_recurrent_batch_size: 1,
+                max_recurrent_batch_size: 8,
                 draft_support: DraftSupport::None,
                 default_prefill_chunk_m: 256,
                 prefer_all_physical_cores_single_ccd: false,
@@ -254,8 +241,6 @@ pub struct EffectiveCapabilities {
 pub enum EngineRoute {
     /// Tier-2 Speed-of-Light fast path (`FlashNextRunner`: DHC-4 + GDN/QSA-256 + SparseMoE).
     FlashNextSoL,
-    /// Specialized looped runner (`InklingRunner`: Looped + AttnRes + GQA + SparseMoE).
-    InklingSoL,
     /// Specialized Multi-Head Latent Attention runner (`MlaMoeRunner`).
     MlaSpecialized,
     /// Compiled static fused-opcode engine (`CompiledRunner` / `CompiledEngine`).
@@ -309,7 +294,7 @@ impl EngineRoute {
                     && matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. })
             })
         {
-            return Some(Self::InklingSoL);
+            return Some(Self::Compiled);
         }
         if !plan.layers.is_empty()
             && matches!(plan.residual, ResidualSpec::WideResidual { streams: 3 })

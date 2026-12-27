@@ -6,7 +6,6 @@ pub mod cpu_ref;
 pub(crate) mod offline_harness;
 
 pub mod compiled;
-pub mod inkling;
 pub mod mla_moe;
 pub mod nemochonk;
 pub mod paged_causal;

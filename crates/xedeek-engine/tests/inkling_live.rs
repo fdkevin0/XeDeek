@@ -1,12 +1,12 @@
-//! Live Arc A770 parity & throughput gate for `InklingRunner`.
+//! Live Arc A770 parity & throughput gate for Inkling-2-Mini on `CompiledRunner`.
 
 mod common;
 
 use std::time::Instant;
 
 use common::{assert_zero_gtt_spill, require_hf_model, tok_s};
-use xedeek_engine::inkling::{InklingLoadOptions, InklingRunner};
-use xedeek_engine::ManagedCausalEngine;
+use xedeek_engine::compiled::{CompiledEngine, CompiledLoadOptions};
+use xedeek_engine::CompiledRunner;
 
 const GEN_STEPS: usize = 64;
 const PROMPT_IDS: [i32; 45] = [
@@ -24,24 +24,25 @@ fn inkling_2_mini_m1_parity_and_throughput_live() {
         return;
     };
 
-    let opts = InklingLoadOptions {
+    let opts = CompiledLoadOptions {
         max_ctx: 2048,
         moe_top_p: 1.0,
         moe_min_k: 8,
-        ..InklingLoadOptions::default()
+        ..CompiledLoadOptions::default()
     };
     let t_load = Instant::now();
-    let runner = InklingRunner::load(&model_path, &opts).expect("InklingRunner::load");
-    let info = runner.config();
+    let engine = CompiledRunner::load(&model_path, &opts).expect("CompiledRunner::load");
+    let (nl, h, av) = engine
+        .with_target_mut(|t| {
+            let c = t.config();
+            Ok((c.num_hidden_layers, c.hidden_size, c.active_lm_head_vocab))
+        })
+        .expect("read config");
     eprintln!(
-        "[Inkling load] {:.1} ms | layers={} hidden={} visits=48 active_vocab={}",
-        t_load.elapsed().as_secs_f64() * 1000.0,
-        info.num_hidden_layers,
-        info.hidden_size,
-        info.active_lm_head_vocab
+        "[Inkling CompiledEngine load] {:.1} ms | layers={nl} hidden={h} visits=48 active_vocab={av}",
+        t_load.elapsed().as_secs_f64() * 1000.0
     );
     assert_zero_gtt_spill("Inkling-2-Mini loaded");
-    let engine = ManagedCausalEngine::new(runner);
 
     // 1. M=1 greedy baseline (64 tokens).
     let m1 = engine
@@ -72,7 +73,7 @@ fn inkling_2_mini_m1_parity_and_throughput_live() {
         .expect("M=1 top_p=0.85");
     assert_eq!(m1_dyn.generated_ids.len(), GEN_STEPS);
     let mean_k_eff = engine
-        .with_target_mut(InklingRunner::read_mean_moe_k_eff)
+        .with_target_mut(CompiledEngine::read_mean_moe_k_eff)
         .expect("read_mean_moe_k_eff");
     eprintln!("[Inkling top_p=0.85/min_k=4] mean_k_eff={mean_k_eff:.2}");
     assert!(

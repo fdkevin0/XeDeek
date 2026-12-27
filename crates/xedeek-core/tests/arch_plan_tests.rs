@@ -280,11 +280,11 @@ fn specialized_routes_and_capabilities_intersect_structural_with_backend() {
     ink_plan.sconv_taps = 4;
     assert_plan_route_and_caps(
         &ink_plan,
-        EngineRoute::InklingSoL,
+        EngineRoute::Compiled,
         s_caps([false, true, true, true, false], Unsupported),
         e_caps(
-            [false, false, false, true, false, false, false],
-            1,
+            [false, true, true, true, true, false, false],
+            8,
             Unsupported,
             256,
         ),
@@ -420,7 +420,7 @@ fn from_config_routes_inkling_and_mla_structurally() {
     let ink_plan = ModelPlan::from_config(&ink).unwrap();
     assert_eq!(
         EngineRoute::from_plan(&ink_plan),
-        Some(EngineRoute::InklingSoL)
+        Some(EngineRoute::Compiled)
     );
     assert!(ink_plan.has_recurrent_state());
 

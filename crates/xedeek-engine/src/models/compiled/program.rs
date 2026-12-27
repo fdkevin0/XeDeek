@@ -1,11 +1,15 @@
 //! Static `ModelPlan -> lower -> peephole_fuse -> CompiledProgram` IR with zero `Box<dyn>`
 //! on the hot execution path.
 
-use xedeek_core::arch::{AttnWindow, ChannelMixerSpec, ModelPlan, ScheduleSpec, TokenMixerSpec};
+use xedeek_core::arch::{
+    AttnWindow, ChannelMixerSpec, ModelPlan, ResidualSpec, ScheduleSpec, TokenMixerSpec,
+};
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::TensorDType;
 
 use crate::EngineError;
+
+use super::args;
 
 /// Named GPU workspace buffer slot referenced by static [`FusedOp`] operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,6 +41,19 @@ pub enum CompiledMoeAct {
     SwiGlu = 0,
     /// Clamped GptOss SwiGLU (`alpha=1.702`, `limit=swiglu_limit`).
     GptOssSwiGlu = 1,
+}
+
+/// Depth-norm role for [`FusedOp::AttnResDepthNorm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttnResNormKind {
+    /// Post-embedding RMSNorm (`embed_norm.weight`).
+    Embed,
+    /// Pre-attention `AttnRes` depth norm (`(is_global, is_boundary)`).
+    PreAttn(bool, bool),
+    /// Pre-MLP `AttnRes` depth norm.
+    PreMlp,
+    /// Final output `AttnRes` depth norm before LM head.
+    Final,
 }
 
 /// Compact static IR instruction (`Copy`, zero `Box<dyn>` dispatch) executed straight-line
@@ -204,6 +221,29 @@ pub enum FusedOp {
         /// Normalized buffer slot fed into LM head (`Norm`, `NormPad`, or `NormPadM1`).
         norm_dst: WsSlot,
     },
+    /// Looped-core pass transition (`0` saves prelude; `> 0` restores prelude & prior-pass state).
+    LoopPassPrep(u8),
+    /// `AttnRes` depth-attention norm (`(layer, block_count, kind, use_prior)`).
+    AttnResDepthNorm(u16, u8, AttnResNormKind, bool),
+    /// Fused QRGS+K/V projection, Q/R clip, K/V `SConv4`, `Q8_0` KV store, and SWA/Global GQA-128.
+    SwaRelAttn {
+        /// Physical layer index.
+        layer: u16,
+        /// Logical visit index.
+        visit: u16,
+        /// `(is_global, distinct_inputs)`.
+        flags: (bool, bool),
+        /// Sliding window span (`0` for global).
+        swa_window: i32,
+        /// Configured KV quantization mode.
+        kv_quant: KvQuantMode,
+    },
+    /// Output projection + static 4-tap `SConv` + optional residual (`(layer, visit, add_res)`).
+    OProjSconvRes(u16, u16, bool),
+    /// Sigmoid top-k/top-p SparseMoE + post-MLP `SConv4` + residual (`(layer, visit)`).
+    MoeSconvBlock(u16, u16),
+    /// Peephole-fused final `AttnRes` depth norm + LM head + softcap argmax (`block_count`).
+    FusedAttnResFinalLmHead(u8),
 }
 
 /// Verifiable counters emitted by [`peephole_fuse`].
@@ -256,6 +296,7 @@ pub struct CompiledProgram {
     unfused_op_count: usize,
     num_visits: usize,
     num_norm_weights: usize,
+    is_attn_res: bool,
     decode_ops: Vec<FusedOp>,
     decode_stats: FusionStats,
     prefill_ops: Vec<FusedOp>,
@@ -266,57 +307,57 @@ impl CompiledProgram {
     /// Compiles a declarative [`ModelPlan`] into fused `M=1` decode and `M>1` prefill tapes.
     pub fn compile(plan: &ModelPlan, cfg: &LowerConfig) -> Result<Self, EngineError> {
         let unfused = lower_model_plan(plan, cfg)?;
-        let unfused_op_count = unfused.len();
-        let num_visits = expand_plan_visits(plan).len();
-        let num_norm_weights = plan.layers.len() * 2 + 1;
+        let (unfused_op_count, num_visits) = (unfused.len(), expand_plan_visits(plan).len());
+        let is_attn_res = matches!(plan.residual, ResidualSpec::AttnRes { .. });
+        let num_norm_weights = if is_attn_res {
+            0
+        } else {
+            plan.layers.len() * 2 + 1
+        };
         let (decode_ops, decode_stats) = peephole_fuse(unfused.clone(), true);
         let (prefill_ops, prefill_stats) = peephole_fuse(unfused, false);
-        Ok(Self {
-            unfused_op_count,
-            num_visits,
-            num_norm_weights,
-            decode_ops,
-            decode_stats,
-            prefill_ops,
-            prefill_stats,
-        })
+        Ok(
+            args!(Self; unfused_op_count: unfused_op_count, num_visits: num_visits, num_norm_weights: num_norm_weights,
+            is_attn_res: is_attn_res, decode_ops: decode_ops, decode_stats: decode_stats, prefill_ops: prefill_ops, prefill_stats: prefill_stats),
+        )
     }
 
+    /// Returns `true` when lowered from a `ResidualSpec::AttnRes` plan.
+    #[inline]
+    #[must_use]
+    pub const fn is_attn_res(&self) -> bool {
+        self.is_attn_res
+    }
     /// Instruction count before peephole fusion.
     #[inline]
     #[must_use]
     pub const fn unfused_op_count(&self) -> usize {
         self.unfused_op_count
     }
-
     /// Total logical layer visits unrolled from [`ScheduleSpec`].
     #[inline]
     #[must_use]
     pub const fn num_visits(&self) -> usize {
         self.num_visits
     }
-
     /// Total RMSNorm weight table slots (`2 * num_layers + 1`).
     #[inline]
     #[must_use]
     pub const fn num_norm_weights(&self) -> usize {
         self.num_norm_weights
     }
-
     /// Peephole-fused straight-line instruction tape for `M == 1` decode.
     #[inline]
     #[must_use]
     pub fn decode_ops(&self) -> &[FusedOp] {
         &self.decode_ops
     }
-
     /// Peephole-fused straight-line instruction tape for `M > 1` prefill / batched decode.
     #[inline]
     #[must_use]
     pub fn prefill_ops(&self) -> &[FusedOp] {
         &self.prefill_ops
     }
-
     /// Selects the decode tape (`m == 1`) or prefill/batched tape (`m > 1`).
     #[inline]
     #[must_use]
@@ -327,27 +368,33 @@ impl CompiledProgram {
             &self.prefill_ops
         }
     }
-
     /// Fusion statistics for the `M == 1` decode tape.
     #[inline]
     #[must_use]
     pub const fn decode_stats(&self) -> FusionStats {
         self.decode_stats
     }
-
     /// Fusion statistics for the `M > 1` prefill/batched tape.
     #[inline]
     #[must_use]
     pub const fn prefill_stats(&self) -> FusionStats {
         self.prefill_stats
     }
+
+    pub(crate) fn for_each_swa_rel_visit(&self, mut f: impl FnMut(usize, usize)) {
+        for &op in &self.decode_ops {
+            if let FusedOp::SwaRelAttn { layer, visit, .. } = op {
+                f(layer as usize, visit as usize);
+            }
+        }
+    }
 }
 
-/// Unrolls a [`ModelPlan`]'s [`ScheduleSpec`] into ordered physical layer indices.
+/// Unrolls a [`ModelPlan`]'s [`ScheduleSpec`] into ordered `(phys_layer, pass_idx)` pairs.
 #[must_use]
-pub fn expand_plan_visits(plan: &ModelPlan) -> Vec<usize> {
+pub fn expand_plan_visits_with_pass(plan: &ModelPlan) -> Vec<(usize, usize)> {
     match plan.schedule {
-        ScheduleSpec::Linear => (0..plan.layers.len()).collect(),
+        ScheduleSpec::Linear => (0..plan.layers.len()).map(|l| (l, 0)).collect(),
         ScheduleSpec::Looped {
             start,
             end,
@@ -355,96 +402,46 @@ pub fn expand_plan_visits(plan: &ModelPlan) -> Vec<usize> {
         } => {
             let (s, e) = (start as usize, end as usize);
             let mut out = Vec::with_capacity(
-                s + (e.saturating_sub(s)) * (repeats as usize)
-                    + plan.layers.len().saturating_sub(e),
+                s + e.saturating_sub(s) * (repeats as usize) + plan.layers.len().saturating_sub(e),
             );
-            out.extend(0..s);
-            for _ in 0..repeats {
-                out.extend(s..e);
+            out.extend((0..s).map(|l| (l, 0)));
+            for p in 0..repeats as usize {
+                out.extend((s..e).map(|l| (l, p)));
             }
-            out.extend(e..plan.layers.len());
+            out.extend((e..plan.layers.len()).map(|l| (l, 0)));
             out
         }
     }
 }
 
-fn lower_channel_mixer(
-    mixer: &ChannelMixerSpec,
-    layer: u16,
-    post_ln: u16,
-    use_gpt_oss_swiglu: bool,
-    ops: &mut Vec<FusedOp>,
-) {
-    match *mixer {
-        ChannelMixerSpec::None => {}
-        ChannelMixerSpec::DenseMlp { .. } => {
-            ops.extend_from_slice(&[
-                FusedOp::RmsNorm {
-                    src: WsSlot::Residual,
-                    norm: post_ln,
-                    dst: WsSlot::Norm,
-                },
-                FusedOp::DenseMlp {
-                    layer,
-                    src: WsSlot::Norm,
-                    acc: WsSlot::Residual,
-                },
-            ]);
-        }
-        ChannelMixerSpec::SparseMoe { gu_dtype, .. } => {
-            let act = if use_gpt_oss_swiglu || gu_dtype == TensorDType::Mxfp4G32 {
-                CompiledMoeAct::GptOssSwiGlu
-            } else {
-                CompiledMoeAct::SwiGlu
-            };
-            ops.extend_from_slice(&[
-                FusedOp::RmsNorm {
-                    src: WsSlot::Residual,
-                    norm: post_ln,
-                    dst: WsSlot::Norm,
-                },
-                FusedOp::MoeBlock {
-                    layer,
-                    src: WsSlot::Norm,
-                    acc: WsSlot::Residual,
-                    act,
-                },
-            ]);
-        }
-    }
+/// Unrolls a [`ModelPlan`]'s [`ScheduleSpec`] into ordered physical layer indices.
+#[must_use]
+pub fn expand_plan_visits(plan: &ModelPlan) -> Vec<usize> {
+    expand_plan_visits_with_pass(plan)
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect()
 }
 
 fn lower_layer_visit(
     plan: &ModelPlan,
     cfg: &LowerConfig,
-    (visit_idx, phys_l): (usize, usize),
-    (h, pad_k, needs_pad): (usize, usize, bool),
+    (vi, pl): (usize, usize),
+    (h, pad_k, pad): (usize, usize, bool),
     ops: &mut Vec<FusedOp>,
 ) -> Result<(), EngineError> {
-    let lp = &plan.layers[phys_l];
-    let layer = u16::try_from(phys_l)
-        .map_err(|_| EngineError::Runtime(format!("layer index {phys_l} exceeds u16")))?;
-    let visit = u16::try_from(visit_idx)
-        .map_err(|_| EngineError::Runtime(format!("visit index {visit_idx} exceeds u16")))?;
-    let (input_ln, post_ln) = (layer * 2, layer * 2 + 1);
-
-    ops.push(FusedOp::RmsNorm {
-        src: WsSlot::Residual,
-        norm: input_ln,
-        dst: WsSlot::Norm,
-    });
-    let qkv_src = if needs_pad {
-        ops.push(FusedOp::ZeroPadRows {
-            src: WsSlot::Norm,
-            dst: WsSlot::NormPad,
-            src_cols: h as u16,
-            dst_cols: pad_k as u16,
-        });
+    let lp = &plan.layers[pl];
+    let layer =
+        u16::try_from(pl).map_err(|_| EngineError::Runtime(format!("layer {pl} exceeds u16")))?;
+    let visit =
+        u16::try_from(vi).map_err(|_| EngineError::Runtime(format!("visit {vi} exceeds u16")))?;
+    ops.push(args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: layer * 2, dst: WsSlot::Norm));
+    let qkv_src = if pad {
+        ops.push(args!(FusedOp::ZeroPadRows; src: WsSlot::Norm, dst: WsSlot::NormPad, src_cols: h as u16, dst_cols: pad_k as u16));
         WsSlot::NormPad
     } else {
         WsSlot::Norm
     };
-
     match lp.token_mixer {
         TokenMixerSpec::Gqa {
             head_dim,
@@ -452,99 +449,122 @@ fn lower_layer_visit(
             sinks,
             ..
         } => {
-            let (swa_window, swa_ring_cap) = match window {
+            let (swa_w, swa_cap) = match window {
                 AttnWindow::Full => (0, 0),
                 AttnWindow::Sliding(w) => (w as i32, cfg.swa_ring_cap),
             };
             ops.extend_from_slice(&[
-                FusedOp::QkvProj {
-                    layer,
-                    src: qkv_src,
-                    dst: WsSlot::Qkv,
-                },
-                FusedOp::Rope {
-                    layer,
-                    qkv: WsSlot::Qkv,
-                    q_rot: WsSlot::QRot,
-                },
-                FusedOp::KvWrite {
-                    layer,
-                    visit,
-                    qkv: WsSlot::Qkv,
-                    swa_ring_cap,
-                },
-                FusedOp::GqaAttention {
-                    layer,
-                    visit,
-                    q_rot: WsSlot::QRot,
-                    out: WsSlot::AttnOut,
-                    head_dim: head_dim as u16,
-                    sinks,
-                    swa_window,
-                    swa_ring_cap,
-                    kv_quant: cfg.kv_quant,
-                },
-                FusedOp::LinearProj {
-                    layer,
-                    src: WsSlot::AttnOut,
-                    dst: WsSlot::MlpOut,
-                },
-                FusedOp::AddResidual {
-                    acc: WsSlot::Residual,
-                    addend: WsSlot::MlpOut,
-                },
+                args!(FusedOp::QkvProj; layer: layer, src: qkv_src, dst: WsSlot::Qkv),
+                args!(FusedOp::Rope; layer: layer, qkv: WsSlot::Qkv, q_rot: WsSlot::QRot),
+                args!(FusedOp::KvWrite; layer: layer, visit: visit, qkv: WsSlot::Qkv, swa_ring_cap: swa_cap),
+                args!(FusedOp::GqaAttention; layer: layer, visit: visit, q_rot: WsSlot::QRot, out: WsSlot::AttnOut, head_dim: head_dim as u16, sinks: sinks, swa_window: swa_w, swa_ring_cap: swa_cap, kv_quant: cfg.kv_quant),
+                args!(FusedOp::LinearProj; layer: layer, src: WsSlot::AttnOut, dst: WsSlot::MlpOut),
+                args!(FusedOp::AddResidual; acc: WsSlot::Residual, addend: WsSlot::MlpOut),
             ]);
         }
-        ref other => {
+        ref o => {
             return Err(EngineError::Runtime(format!(
-                "CompiledProgram layer {phys_l} unsupported token mixer {other:?}"
-            )));
+                "layer {pl} unsupported token mixer {o:?}"
+            )))
         }
     }
-    lower_channel_mixer(
-        &lp.channel_mixer,
-        layer,
-        post_ln,
-        cfg.use_gpt_oss_swiglu,
-        ops,
-    );
+    match lp.channel_mixer {
+        ChannelMixerSpec::None => {}
+        ChannelMixerSpec::DenseMlp { .. } => ops.extend_from_slice(&[
+            args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: layer * 2 + 1, dst: WsSlot::Norm),
+            args!(FusedOp::DenseMlp; layer: layer, src: WsSlot::Norm, acc: WsSlot::Residual),
+        ]),
+        ChannelMixerSpec::SparseMoe { gu_dtype, .. } => {
+            let act = if cfg.use_gpt_oss_swiglu || gu_dtype == TensorDType::Mxfp4G32 {
+                CompiledMoeAct::GptOssSwiGlu
+            } else {
+                CompiledMoeAct::SwiGlu
+            };
+            ops.extend_from_slice(&[
+                args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: layer * 2 + 1, dst: WsSlot::Norm),
+                args!(FusedOp::MoeBlock; layer: layer, src: WsSlot::Norm, acc: WsSlot::Residual, act: act),
+            ]);
+        }
+    }
     Ok(())
+}
+
+fn lower_attnres_plan(
+    plan: &ModelPlan,
+    cfg: &LowerConfig,
+    block_size: usize,
+) -> Result<Vec<FusedOp>, EngineError> {
+    let visits = expand_plan_visits_with_pass(plan);
+    let (ls, le) = match plan.schedule {
+        ScheduleSpec::Looped { start, end, .. } => (start as usize, end as usize),
+        ScheduleSpec::Linear => (usize::MAX, 0),
+    };
+    let mut ops = Vec::with_capacity(visits.len() * 6 + 4);
+    ops.extend_from_slice(&[
+        FusedOp::EmbedLookup { dst: WsSlot::Norm },
+        FusedOp::AttnResDepthNorm(0, 0, AttnResNormKind::Embed, false),
+    ]);
+    let (mut bc, mut has_prior) = (0u8, false);
+    for (vi, (pl, pi)) in visits.into_iter().enumerate() {
+        let (layer, visit, in_l) = (pl as u16, vi as u16, (ls..le).contains(&pl));
+        if in_l && pl == ls {
+            ops.push(FusedOp::LoopPassPrep(pi as u8));
+            if pi > 0 {
+                (bc, has_prior) = (1, true);
+            }
+        }
+        let (up, bnd) = (in_l && has_prior, pl.is_multiple_of(block_size));
+        let (is_g, swa_w) = match plan.layers[pl].token_mixer {
+            TokenMixerSpec::Gqa {
+                window: AttnWindow::Sliding(w),
+                ..
+            } => (false, w as i32),
+            TokenMixerSpec::Gqa {
+                window: AttnWindow::Full,
+                ..
+            } => (true, 0),
+            ref o => {
+                return Err(EngineError::Runtime(format!(
+                    "AttnRes layer {pl} requires GQA ({o:?})"
+                )))
+            }
+        };
+        ops.extend_from_slice(&[
+            FusedOp::AttnResDepthNorm(layer, bc, AttnResNormKind::PreAttn(is_g, bnd), up),
+            args!(FusedOp::SwaRelAttn; layer: layer, visit: visit, flags: (is_g, is_g || up), swa_window: swa_w, kv_quant: cfg.kv_quant),
+            FusedOp::OProjSconvRes(layer, visit, !bnd),
+        ]);
+        bc += u8::from(bnd);
+        ops.extend_from_slice(&[
+            FusedOp::AttnResDepthNorm(layer, bc, AttnResNormKind::PreMlp, up),
+            FusedOp::MoeSconvBlock(layer, visit),
+        ]);
+    }
+    ops.extend_from_slice(&[
+        FusedOp::AttnResDepthNorm(0, bc, AttnResNormKind::Final, false),
+        FusedOp::LmHeadArgmax { src: WsSlot::Norm },
+    ]);
+    Ok(ops)
 }
 
 /// Lowers a validated [`ModelPlan`] into an unfused straight-line [`FusedOp`] sequence.
 pub fn lower_model_plan(plan: &ModelPlan, cfg: &LowerConfig) -> Result<Vec<FusedOp>, EngineError> {
     plan.validate()?;
+    if let ResidualSpec::AttnRes { block_size } = plan.residual {
+        return lower_attnres_plan(plan, cfg, (block_size as usize).max(1));
+    }
     let h = plan.dims.hidden_size as usize;
-    let pad_k = cfg.pad_k.max(h);
-    let needs_pad = pad_k > h;
-    let visits = expand_plan_visits(plan);
+    let (pad_k, visits) = (cfg.pad_k.max(h), expand_plan_visits(plan));
     let mut ops = Vec::with_capacity(visits.len() * 10 + 4);
     ops.push(FusedOp::EmbedLookup {
         dst: WsSlot::Residual,
     });
-    for (visit_idx, phys_l) in visits.into_iter().enumerate() {
-        lower_layer_visit(
-            plan,
-            cfg,
-            (visit_idx, phys_l),
-            (h, pad_k, needs_pad),
-            &mut ops,
-        )?;
+    for (vi, pl) in visits.into_iter().enumerate() {
+        lower_layer_visit(plan, cfg, (vi, pl), (h, pad_k, pad_k > h), &mut ops)?;
     }
-
-    let final_norm = (plan.layers.len() * 2) as u16;
-    ops.push(FusedOp::RmsNorm {
-        src: WsSlot::Residual,
-        norm: final_norm,
-        dst: WsSlot::Norm,
-    });
-    let lm_src = if needs_pad {
-        ops.push(FusedOp::ZeroPadRows {
-            src: WsSlot::Norm,
-            dst: WsSlot::NormPad,
-            src_cols: h as u16,
-            dst_cols: pad_k as u16,
-        });
+    ops.push(args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: (plan.layers.len() * 2) as u16, dst: WsSlot::Norm));
+    let lm_src = if pad_k > h {
+        ops.push(args!(FusedOp::ZeroPadRows; src: WsSlot::Norm, dst: WsSlot::NormPad, src_cols: h as u16, dst_cols: pad_k as u16));
         WsSlot::NormPad
     } else {
         WsSlot::Norm
@@ -553,29 +573,8 @@ pub fn lower_model_plan(plan: &ModelPlan, cfg: &LowerConfig) -> Result<Vec<Fused
     Ok(ops)
 }
 
-fn rewrite_pad_consumer(op: FusedOp) -> FusedOp {
-    match op {
-        FusedOp::QkvProj {
-            layer,
-            src: WsSlot::NormPad,
-            dst,
-        } => FusedOp::QkvProj {
-            layer,
-            src: WsSlot::NormPadM1,
-            dst,
-        },
-        FusedOp::LmHeadArgmax {
-            src: WsSlot::NormPad,
-        } => FusedOp::LmHeadArgmax {
-            src: WsSlot::NormPadM1,
-        },
-        other => other,
-    }
-}
-
 fn elide_decode_pads(ops: &[FusedOp], stats: &mut FusionStats) -> Vec<FusedOp> {
-    let mut out = Vec::with_capacity(ops.len());
-    let mut i = 0usize;
+    let (mut out, mut i) = (Vec::with_capacity(ops.len()), 0usize);
     while i < ops.len() {
         if let (
             Some(FusedOp::RmsNorm {
@@ -590,15 +589,23 @@ fn elide_decode_pads(ops: &[FusedOp], stats: &mut FusionStats) -> Vec<FusedOp> {
             }),
         ) = (ops.get(i).copied(), ops.get(i + 1).copied())
         {
-            out.push(FusedOp::RmsNorm {
-                src,
-                norm,
-                dst: WsSlot::NormPadM1,
-            });
+            out.push(args!(FusedOp::RmsNorm; src: src, norm: norm, dst: WsSlot::NormPadM1));
             stats.pad_elisions += 1;
             i += 2;
             if let Some(&next) = ops.get(i) {
-                out.push(rewrite_pad_consumer(next));
+                out.push(match next {
+                    FusedOp::QkvProj {
+                        layer,
+                        src: WsSlot::NormPad,
+                        dst,
+                    } => args!(FusedOp::QkvProj; layer: layer, src: WsSlot::NormPadM1, dst: dst),
+                    FusedOp::LmHeadArgmax {
+                        src: WsSlot::NormPad,
+                    } => FusedOp::LmHeadArgmax {
+                        src: WsSlot::NormPadM1,
+                    },
+                    other => other,
+                });
                 i += 1;
             }
             continue;
@@ -609,7 +616,7 @@ fn elide_decode_pads(ops: &[FusedOp], stats: &mut FusionStats) -> Vec<FusedOp> {
     out
 }
 
-fn try_fuse_triple(win: &[FusedOp], stats: &mut FusionStats) -> Option<(FusedOp, usize)> {
+fn try_fuse_window(win: &[FusedOp], stats: &mut FusionStats) -> Option<(FusedOp, usize)> {
     match *win {
         [FusedOp::QkvProj { layer, src, dst }, FusedOp::Rope {
             layer: l2,
@@ -625,14 +632,7 @@ fn try_fuse_triple(win: &[FusedOp], stats: &mut FusionStats) -> Option<(FusedOp,
         {
             stats.qkv_rope_kv_fusions += 1;
             Some((
-                FusedOp::FusedQkvRopeKvWrite {
-                    layer,
-                    visit,
-                    src,
-                    qkv: dst,
-                    q_rot,
-                    swa_ring_cap,
-                },
+                args!(FusedOp::FusedQkvRopeKvWrite; layer: layer, visit: visit, src: src, qkv: dst, q_rot: q_rot, swa_ring_cap: swa_ring_cap),
                 3,
             ))
         }
@@ -649,37 +649,25 @@ fn try_fuse_triple(win: &[FusedOp], stats: &mut FusionStats) -> Option<(FusedOp,
         }, ..] => {
             stats.final_norm_lm_head_fusions += 1;
             Some((
-                FusedOp::FusedFinalNormLmHead {
-                    src,
-                    norm,
-                    norm_dst: WsSlot::NormPad,
-                },
+                args!(FusedOp::FusedFinalNormLmHead; src: src, norm: norm, norm_dst: WsSlot::NormPad),
                 3,
             ))
         }
-        _ => None,
-    }
-}
-
-fn try_fuse_pair(win: &[FusedOp], stats: &mut FusionStats) -> Option<(FusedOp, usize)> {
-    match *win {
         [FusedOp::LinearProj { layer, src, dst }, FusedOp::AddResidual { acc, addend }, ..]
             if dst == addend =>
         {
             stats.oproj_residual_fusions += 1;
-            Some((FusedOp::OProjAddResidual { layer, src, acc }, 2))
+            Some((
+                args!(FusedOp::OProjAddResidual; layer: layer, src: src, acc: acc),
+                2,
+            ))
         }
         [FusedOp::AddResidual { acc, addend }, FusedOp::RmsNorm { src, norm, dst }, ..]
             if acc == src =>
         {
             stats.residual_norm_fusions += 1;
             Some((
-                FusedOp::FusedResidualRmsNorm {
-                    acc,
-                    addend,
-                    norm,
-                    norm_dst: dst,
-                },
+                args!(FusedOp::FusedResidualRmsNorm; acc: acc, addend: addend, norm: norm, norm_dst: dst),
                 2,
             ))
         }
@@ -688,27 +676,20 @@ fn try_fuse_pair(win: &[FusedOp], stats: &mut FusionStats) -> Option<(FusedOp, u
         {
             stats.final_norm_lm_head_fusions += 1;
             Some((
-                FusedOp::FusedFinalNormLmHead {
-                    src,
-                    norm,
-                    norm_dst: dst,
-                },
+                args!(FusedOp::FusedFinalNormLmHead; src: src, norm: norm, norm_dst: dst),
                 2,
             ))
+        }
+        [FusedOp::AttnResDepthNorm(_, bc, AttnResNormKind::Final, _), FusedOp::LmHeadArgmax { .. }, ..] =>
+        {
+            stats.final_norm_lm_head_fusions += 1;
+            Some((FusedOp::FusedAttnResFinalLmHead(bc), 2))
         }
         _ => None,
     }
 }
 
 /// Optimizes an unfused [`FusedOp`] sequence via deterministic multi-rule peephole fusion.
-///
-/// Rules applied in order:
-/// 1. `M=1` pad elision: `RmsNorm(Norm) + ZeroPadRows(Norm -> NormPad) -> RmsNorm(NormPadM1)`
-///    with consumer input rewritten to `NormPadM1`.
-/// 2. `QkvProj + Rope + KvWrite -> FusedQkvRopeKvWrite`.
-/// 3. `LinearProj + AddResidual -> OProjAddResidual`.
-/// 4. `AddResidual + RmsNorm -> FusedResidualRmsNorm`.
-/// 5. `RmsNorm [+ ZeroPadRows] + LmHeadArgmax -> FusedFinalNormLmHead`.
 #[must_use]
 pub fn peephole_fuse(ops: Vec<FusedOp>, is_decode: bool) -> (Vec<FusedOp>, FusionStats) {
     let mut stats = FusionStats {
@@ -720,12 +701,9 @@ pub fn peephole_fuse(ops: Vec<FusedOp>, is_decode: bool) -> (Vec<FusedOp>, Fusio
     } else {
         ops
     };
-    let mut out = Vec::with_capacity(stage1.len());
-    let mut i = 0usize;
+    let (mut out, mut i) = (Vec::with_capacity(stage1.len()), 0usize);
     while i < stage1.len() {
-        if let Some((fused, consumed)) = try_fuse_triple(&stage1[i..], &mut stats)
-            .or_else(|| try_fuse_pair(&stage1[i..], &mut stats))
-        {
+        if let Some((fused, consumed)) = try_fuse_window(&stage1[i..], &mut stats) {
             out.push(fused);
             i += consumed;
         } else {

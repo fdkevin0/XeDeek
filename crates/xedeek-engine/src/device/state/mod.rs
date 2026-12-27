@@ -14,7 +14,8 @@ use xedeek_l0::{
 
 use crate::causal_target::{DevSlice, PrefixRestore};
 use crate::kv::nvme_cache::{
-    restore_arena_segments, save_device_segments, NvmeStateCache, SegmentSrc,
+    copy_dev_slice_d2h_chunked, copy_dev_slice_h2d_chunked, restore_arena_segments,
+    save_device_segments, NvmeStateCache, SegmentSrc,
 };
 use crate::kv::KV_PAGE_TOKENS;
 use crate::EngineError;
@@ -716,6 +717,50 @@ impl StateArena {
     #[must_use]
     pub fn speculative_rollback_plan(&self) -> SpecRollbackPlan {
         self.layout.speculative_rollback_plan()
+    }
+
+    /// Zeroes every [`StateKind::RecurrentFixed`] descriptor belonging to `slot` and synchronizes.
+    pub(crate) fn zero_slot_recurrent(
+        &mut self,
+        list: &mut xedeek_l0::ImmediateList,
+        slot: usize,
+    ) -> Result<(), EngineError> {
+        for (i, d) in self.layout.descriptors.iter().enumerate() {
+            if let StateKind::RecurrentFixed { byte_len, .. } = d.kind {
+                let s = if d.per_slot { slot } else { 0 };
+                if let Some(&sl) = self.slices.get(i).and_then(|v| v.get(s)) {
+                    sl.fill_zero(&mut self.arena, list, byte_len)?;
+                }
+            }
+        }
+        Ok(list.synchronize()?)
+    }
+
+    /// Captures (`src = None`) or restores (`src = Some`) snapshot segments for `(slot, prefix_len, mask)`.
+    pub(crate) fn transfer_snapshot_segments(
+        &mut self,
+        list: &mut xedeek_l0::ImmediateList,
+        stage: &mut PinnedHostBuffer,
+        (slot, len, mask): (usize, usize, SnapshotMask),
+        src: Option<&[u8]>,
+    ) -> Result<Vec<u8>, EngineError> {
+        let segs = self.snapshot_segments(slot, len, mask);
+        if let Some(bytes) = src {
+            let mut off = 0usize;
+            for s in segs {
+                let b = bytes
+                    .get(off..off + s.byte_len)
+                    .ok_or_else(|| EngineError::Runtime("L1 snapshot truncated".into()))?;
+                copy_dev_slice_h2d_chunked(&mut self.arena, list, s.slice, b, stage)?;
+                off += s.byte_len;
+            }
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(segs.iter().map(|s| s.byte_len).sum());
+        for s in segs {
+            copy_dev_slice_d2h_chunked(&self.arena, list, s.slice, s.byte_len, stage, &mut out)?;
+        }
+        Ok(out)
     }
 
     /// Appends an intra-arena D2D copy (`src -> dst`, `byte_len` bytes) to any [`ComputeSink`]

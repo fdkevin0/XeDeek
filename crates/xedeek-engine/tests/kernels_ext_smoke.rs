@@ -3,17 +3,26 @@
 #[path = "../../xedeek-l0/tests/a770_live_zebin/harness.rs"]
 mod harness;
 
+use std::time::Instant;
+
 use half::f16;
 use harness::{
     assert_rows_match_single, f16_vec, f32_vec, interleave_w4_gate_up_tiles, moe_down_reduce_args,
     paged_kv, pod, quantize_pack_q8_g128, quantize_pack_w4a16_g128, router_s1_params,
     router_s2_meta_params, router_s2_params, silu, GpuTestCtx, MoeBank, MoeGrp, SparseKvFixture,
 };
+use xedeek_core::arch::{EngineRoute, ModelPlan};
 use xedeek_core::quant::w4a16::ref_gemm_w4a16_g128;
+use xedeek_core::rope::build_rope_cos_sin_f16;
+use xedeek_core::{ModelConfig, ModelFamily};
+use xedeek_engine::compiled::{CompiledProgram, FusedOp, LowerConfig, WsSlot};
+use xedeek_engine::state::StateLayout;
 use xedeek_l0::{
-    AttnGateType, AttnKernels, GdnChunkedPrefillParams, GdnKernels, Gqa256Params, KvQuantMode,
-    MiscKernels, MoeKernels, PinnedHostBuffer, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams,
-    RealPleGateConvAddParams, W4a16Kernels,
+    AttnGateType, AttnKernels, CommandListGraph, CommandQueue, ComputeSink, DeviceBuffer,
+    GdnChunkedPrefillParams, GdnKernels, Gqa256Params, Gqa64SinkKernels, Gqa64SinkParams,
+    KvQuantMode, MiscKernels, MoeKernels, MutableKernelArgUpdate, PinnedHostBuffer,
+    QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams,
+    RealPleGateConvAddParams, TypedQ8LinearArgs, TypedResidual, W4a16Kernels,
 };
 
 #[test]
@@ -717,4 +726,444 @@ fn qwen4_shared_gu_preserves_small_terms_across_verify_rows() {
         );
     }
     g.finish();
+}
+
+struct GraphBenchBufs {
+    d_in_a: DeviceBuffer,
+    d_in_b: DeviceBuffer,
+    d_res: DeviceBuffer,
+    d_norm: DeviceBuffer,
+    d_qkv: DeviceBuffer,
+    d_q_rot: DeviceBuffer,
+    d_attn_out: DeviceBuffer,
+    d_mlp_out: DeviceBuffer,
+    d_norm_w: DeviceBuffer,
+    d_qkv_qw: DeviceBuffer,
+    d_qkv_sc: DeviceBuffer,
+    d_o_qw: DeviceBuffer,
+    d_o_sc: DeviceBuffer,
+    d_sinks: DeviceBuffer,
+    d_rope_cos: DeviceBuffer,
+    d_rope_sin: DeviceBuffer,
+    d_pt: DeviceBuffer,
+    d_k_pages: DeviceBuffer,
+    d_k_scales: DeviceBuffer,
+    d_v_pages: DeviceBuffer,
+    d_v_scales: DeviceBuffer,
+    h_stage: PinnedHostBuffer,
+}
+
+fn upload_dev_bytes(
+    ctx: &xedeek_l0::L0Context,
+    list: &mut xedeek_l0::ImmediateList,
+    bytes: &[u8],
+) -> DeviceBuffer {
+    let mut d = DeviceBuffer::alloc_aligned(ctx, bytes.len().max(64)).unwrap();
+    let mut h = PinnedHostBuffer::alloc_aligned(ctx, bytes.len().max(64)).unwrap();
+    h.write_bytes(bytes).unwrap();
+    list.copy_h2d(&mut d, &h, bytes.len(), None, &[]).unwrap();
+    list.synchronize().unwrap();
+    d
+}
+
+fn build_graph_bench_program() -> (ModelConfig, ModelPlan, CompiledProgram) {
+    let mut cfg = ModelConfig {
+        family: ModelFamily::GptOssMoe,
+        num_hidden_layers: 24,
+        hidden_size: 256,
+        intermediate_size: 256,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 64,
+        vocab_size: 1024,
+        active_lm_head_vocab: 1024,
+        max_position_embeddings: 128,
+        rms_norm_eps: 1e-5,
+        ..Default::default()
+    };
+    cfg.mixer.swa_window_size = 64;
+    cfg.mixer.global_attn_stride = 2;
+    cfg.mixer.attn_sinks = true;
+    cfg.moe.num_experts = 8;
+    cfg.moe.num_experts_per_tok = 2;
+    cfg.moe.moe_intermediate_size = 256;
+    cfg.moe.swiglu_limit = 7.0;
+    let plan = ModelPlan::from_config(&cfg).unwrap();
+    assert_eq!(plan.route(), EngineRoute::Compiled);
+    let program = CompiledProgram::compile(
+        &plan,
+        &LowerConfig {
+            pad_k: 256,
+            swa_ring_cap: 64,
+            kv_quant: KvQuantMode::Q8_0,
+            use_gpt_oss_swiglu: true,
+        },
+    )
+    .unwrap();
+    (cfg, plan, program)
+}
+
+fn alloc_graph_bench_bufs(g: &mut GpuTestCtx, cfg: &ModelConfig) -> GraphBenchBufs {
+    const H: usize = 256;
+    const Q_DIM: usize = 256;
+    const QKV_DIM: usize = 512;
+    const MAX_CTX: usize = 128;
+    let ctx = &g.ctx;
+    let list = g.rt.compute().unwrap();
+    let in_a = f16_vec(H, 11, 0.25);
+    let in_b = f16_vec(H, 29, 0.35);
+    let norm_w = vec![1.0f32; H];
+    let (qkv_qw, qkv_sc) = quantize_pack_q8_g128(&f32_vec(QKV_DIM * H, 101, 0.05, 0.0), QKV_DIM, H);
+    let (o_qw, o_sc) = quantize_pack_q8_g128(&f32_vec(H * Q_DIM, 202, 0.05, 0.0), H, Q_DIM);
+    let (rc, rs) = build_rope_cos_sin_f16(MAX_CTX, 64, cfg.rope_theta, None);
+    let pt: Vec<i32> = (0..2).collect();
+    let sinks = vec![0.0f32; 4];
+    let alloc = |n: usize| DeviceBuffer::alloc_aligned(ctx, n).unwrap();
+    let mut b = GraphBenchBufs {
+        d_in_a: upload_dev_bytes(ctx, list, bytemuck::cast_slice(&in_a)),
+        d_in_b: upload_dev_bytes(ctx, list, bytemuck::cast_slice(&in_b)),
+        d_res: alloc(H * 2),
+        d_norm: alloc(H * 2),
+        d_qkv: alloc(QKV_DIM * 2),
+        d_q_rot: alloc(Q_DIM * 2),
+        d_attn_out: alloc(Q_DIM * 2),
+        d_mlp_out: alloc(H * 2),
+        d_norm_w: upload_dev_bytes(ctx, list, bytemuck::cast_slice(&norm_w)),
+        d_qkv_qw: upload_dev_bytes(ctx, list, bytemuck::cast_slice(&qkv_qw)),
+        d_qkv_sc: upload_dev_bytes(ctx, list, bytemuck::cast_slice(&qkv_sc)),
+        d_o_qw: upload_dev_bytes(ctx, list, bytemuck::cast_slice(&o_qw)),
+        d_o_sc: upload_dev_bytes(ctx, list, bytemuck::cast_slice(&o_sc)),
+        d_sinks: upload_dev_bytes(ctx, list, bytemuck::cast_slice(&sinks)),
+        d_rope_cos: upload_dev_bytes(ctx, list, bytemuck::cast_slice(&rc)),
+        d_rope_sin: upload_dev_bytes(ctx, list, bytemuck::cast_slice(&rs)),
+        d_pt: upload_dev_bytes(ctx, list, bytemuck::cast_slice(&pt)),
+        d_k_pages: alloc(MAX_CTX * 128),
+        d_k_scales: alloc(MAX_CTX * 4),
+        d_v_pages: alloc(MAX_CTX * 128),
+        d_v_scales: alloc(MAX_CTX * 4),
+        h_stage: PinnedHostBuffer::alloc_aligned(ctx, H * 2).unwrap(),
+    };
+    for kv in [
+        &mut b.d_k_pages,
+        &mut b.d_k_scales,
+        &mut b.d_v_pages,
+        &mut b.d_v_scales,
+    ] {
+        list.fill_zero(kv, None, &[]).unwrap();
+    }
+    list.synchronize().unwrap();
+    b
+}
+
+fn emit_compiled_decode_step<S: ComputeSink + ?Sized>(
+    catalog: &xedeek_l0::KernelCatalog,
+    ops: &[FusedOp],
+    b: &mut GraphBenchBufs,
+    use_b_input: bool,
+    pos: i32,
+    sink: &mut S,
+) {
+    let (misc, w4, gqa) = (
+        MiscKernels::new(catalog),
+        W4a16Kernels::new(catalog),
+        Gqa64SinkKernels::new(catalog),
+    );
+    let src_in = if use_b_input { &b.d_in_b } else { &b.d_in_a };
+    let mut first_norm = true;
+    for &op in ops {
+        match op {
+            FusedOp::RmsNorm { dst, .. } => {
+                let x_in = if first_norm {
+                    first_norm = false;
+                    src_in.as_typed_ref::<u16>().unwrap()
+                } else {
+                    b.d_res.as_typed_ref::<u16>().unwrap()
+                };
+                let y_out = if dst == WsSlot::Norm {
+                    b.d_norm.as_typed_mut::<u16>().unwrap()
+                } else {
+                    b.d_mlp_out.as_typed_mut::<u16>().unwrap()
+                };
+                misc.rmsnorm(
+                    sink,
+                    x_in,
+                    b.d_norm_w.as_typed_ref().unwrap(),
+                    y_out,
+                    1,
+                    256,
+                    1e-5,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            }
+            FusedOp::FusedQkvRopeKvWrite { swa_ring_cap, .. } => {
+                w4.q8_g128_linear_f16(
+                    sink,
+                    TypedQ8LinearArgs {
+                        x: b.d_norm.as_typed_ref().unwrap(),
+                        qweight: b.d_qkv_qw.as_typed_ref().unwrap(),
+                        scales: b.d_qkv_sc.as_typed_ref().unwrap(),
+                        out: b.d_qkv.as_typed_mut().unwrap(),
+                        bias: None,
+                        residual: TypedResidual::None,
+                        m: 1,
+                        out_features: 512,
+                        in_features: 256,
+                    },
+                    None,
+                    &[],
+                )
+                .unwrap();
+                let p = pod!(QkvBiasRopeKvwrite64Params;
+                    qkv = b.d_qkv.device_addr(), rope_cos = b.d_rope_cos.device_addr(),
+                    rope_sin = b.d_rope_sin.device_addr(), q_out = b.d_q_rot.device_addr(),
+                    k_pages = b.d_k_pages.device_addr(), k_scales = b.d_k_scales.device_addr(),
+                    v_pages = b.d_v_pages.device_addr(), v_scales = b.d_v_scales.device_addr(),
+                    page_table = b.d_pt.device_addr(), pos_start = pos, n_heads = 4, n_kv = 2,
+                    swa_ring_cap = swa_ring_cap);
+                gqa.qkv_bias_rope_kvwrite_64(sink, &p, 1, None, &[])
+                    .unwrap();
+            }
+            FusedOp::GqaAttention {
+                swa_window,
+                swa_ring_cap,
+                ..
+            } => {
+                let p = pod!(Gqa64SinkParams;
+                    q_rot = b.d_q_rot.device_addr(), k_pages = b.d_k_pages.device_addr(),
+                    k_scales = b.d_k_scales.device_addr(), v_pages = b.d_v_pages.device_addr(),
+                    v_scales = b.d_v_scales.device_addr(), page_table = b.d_pt.device_addr(),
+                    sinks = b.d_sinks.device_addr(), out = b.d_attn_out.device_addr(), m = 1,
+                    pos_start = pos, n_heads = 4, n_kv = 2, swa_window = swa_window,
+                    swa_ring_cap = swa_ring_cap);
+                gqa.gqa64_sink_decode(sink, &p, None, &[]).unwrap();
+            }
+            FusedOp::OProjAddResidual { .. } => {
+                w4.q8_g128_linear_f16(
+                    sink,
+                    TypedQ8LinearArgs {
+                        x: b.d_attn_out.as_typed_ref().unwrap(),
+                        qweight: b.d_o_qw.as_typed_ref().unwrap(),
+                        scales: b.d_o_sc.as_typed_ref().unwrap(),
+                        out: b.d_mlp_out.as_typed_mut().unwrap(),
+                        bias: None,
+                        residual: TypedResidual::None,
+                        m: 1,
+                        out_features: 256,
+                        in_features: 256,
+                    },
+                    None,
+                    &[],
+                )
+                .unwrap();
+                misc.residual_add_f16_inplace(
+                    sink,
+                    b.d_res.as_typed_mut().unwrap(),
+                    b.d_mlp_out.as_typed_ref().unwrap(),
+                    1,
+                    256,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            }
+            FusedOp::MoeBlock { .. } => {
+                w4.q8_g128_linear_f16(
+                    sink,
+                    TypedQ8LinearArgs {
+                        x: b.d_norm.as_typed_ref().unwrap(),
+                        qweight: b.d_o_qw.as_typed_ref().unwrap(),
+                        scales: b.d_o_sc.as_typed_ref().unwrap(),
+                        out: b.d_mlp_out.as_typed_mut().unwrap(),
+                        bias: None,
+                        residual: TypedResidual::None,
+                        m: 1,
+                        out_features: 256,
+                        in_features: 256,
+                    },
+                    None,
+                    &[],
+                )
+                .unwrap();
+                misc.residual_add_f16_inplace(
+                    sink,
+                    b.d_res.as_typed_mut().unwrap(),
+                    b.d_mlp_out.as_typed_ref().unwrap(),
+                    1,
+                    256,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            }
+            FusedOp::FusedFinalNormLmHead { .. } => {
+                misc.rmsnorm(
+                    sink,
+                    b.d_res.as_typed_ref().unwrap(),
+                    b.d_norm_w.as_typed_ref().unwrap(),
+                    b.d_norm.as_typed_mut().unwrap(),
+                    1,
+                    256,
+                    1e-5,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn read_norm_u16(list: &mut xedeek_l0::ImmediateList, b: &mut GraphBenchBufs) -> Vec<u16> {
+    list.copy_d2h(&mut b.h_stage, &b.d_norm, 256 * 2, None, &[])
+        .unwrap();
+    list.synchronize().unwrap();
+    bytemuck::cast_slice(&b.h_stage.as_bytes()[..256 * 2]).to_vec()
+}
+
+fn run_compiled_graph_replay_benchmark() {
+    let mut g = GpuTestCtx::new();
+    let (cfg, plan, program) = build_graph_bench_program();
+    let state_arena = StateLayout::from_model_plan(&plan, 128, 1)
+        .unwrap()
+        .materialize(&g.ctx)
+        .unwrap();
+    let mut b = alloc_graph_bench_bufs(&mut g, &cfg);
+    let ops = program.decode_ops();
+    let caps = g.ctx.graph_capabilities().unwrap();
+
+    // Direct ImmediateList reference outputs for Step A and Step B.
+    let run_direct = |g: &mut GpuTestCtx, b: &mut GraphBenchBufs, use_b: bool| -> Vec<u16> {
+        let list = g.rt.compute().unwrap();
+        list.fill_zero(&mut b.d_res, None, &[]).unwrap();
+        emit_compiled_decode_step(&g.catalog, ops, b, use_b, 8, list);
+        list.synchronize().unwrap();
+        read_norm_u16(list, b)
+    };
+    let out_direct_a = run_direct(&mut g, &mut b, false);
+    let out_direct_b = run_direct(&mut g, &mut b, true);
+    assert_ne!(
+        out_direct_a, out_direct_b,
+        "Step A and Step B inputs must diverge"
+    );
+
+    // Record regular IN_ORDER CommandListGraph for Step A.
+    let mut graph = CommandListGraph::new_in_order(&g.ctx).unwrap();
+    graph.fill_zero(&mut b.d_res, None, &[]).unwrap();
+    emit_compiled_decode_step(&g.catalog, ops, &mut b, false, 8, &mut graph);
+    graph.bind_arena_id(state_arena.arena_id());
+    graph.bind_arena_id(b.d_res.arena_id());
+    graph.close().unwrap();
+    let launches = graph.launch_count();
+    assert!(
+        launches >= 120,
+        "expected full 24L decode step launches, got {launches}"
+    );
+    graph
+        .verify_arena_ids(&[state_arena.arena_id(), b.d_res.arena_id()])
+        .unwrap();
+
+    let mut fallback_q = CommandQueue::new_compute(&g.ctx).unwrap();
+    let replay_once =
+        |g: &mut GpuTestCtx, q: &mut CommandQueue, gr: &CommandListGraph| -> (f64, f64) {
+            let t0 = Instant::now();
+            if gr.supports_immediate_replay() {
+                let list = g.rt.compute().unwrap();
+                gr.replay_on_immediate(list, None, &[]).unwrap();
+                let sub = t0.elapsed().as_secs_f64() * 1e6;
+                list.synchronize().unwrap();
+                (sub, t0.elapsed().as_secs_f64() * 1e6)
+            } else {
+                gr.replay_on_queue(q).unwrap();
+                let sub = t0.elapsed().as_secs_f64() * 1e6;
+                q.synchronize().unwrap();
+                (sub, t0.elapsed().as_secs_f64() * 1e6)
+            }
+        };
+
+    // Parity check: regular graph replay Step A == direct Step A.
+    let _ = replay_once(&mut g, &mut fallback_q, &graph);
+    let out_graph_a = read_norm_u16(g.rt.compute().unwrap(), &mut b);
+    assert_eq!(
+        out_graph_a, out_direct_a,
+        "CommandListGraph Step A parity mismatch"
+    );
+
+    // Benchmark 20 measured steps after 5 warmups.
+    let mut base_sub = Vec::with_capacity(20);
+    let mut base_tot = Vec::with_capacity(20);
+    let mut gr_sub = Vec::with_capacity(20);
+    let mut gr_tot = Vec::with_capacity(20);
+    for iter in 0..25 {
+        let t0 = Instant::now();
+        let list = g.rt.compute().unwrap();
+        list.fill_zero(&mut b.d_res, None, &[]).unwrap();
+        emit_compiled_decode_step(&g.catalog, ops, &mut b, false, 8, list);
+        let sub = t0.elapsed().as_secs_f64() * 1e6;
+        list.synchronize().unwrap();
+        let tot = t0.elapsed().as_secs_f64() * 1e6;
+        let (gs, gt) = replay_once(&mut g, &mut fallback_q, &graph);
+        if iter >= 5 {
+            base_sub.push(sub);
+            base_tot.push(tot);
+            gr_sub.push(gs);
+            gr_tot.push(gt);
+        }
+    }
+    let med = |v: &mut Vec<f64>| {
+        v.sort_unstable_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let (baseline_us, graph_replay_us) = (med(&mut base_sub), med(&mut gr_sub));
+    let (baseline_e2e_us, graph_e2e_us) = (med(&mut base_tot), med(&mut gr_tot));
+    let saved_us = baseline_us - graph_replay_us;
+    let speedup_x = baseline_us / graph_replay_us.max(1e-3);
+    let imm_exp = graph.supports_immediate_replay();
+    eprintln!(
+        "[CompiledEngine L0 Graph Replay 24L ({launches} launches, imm_exp={imm_exp})] \
+         baseline_us={baseline_us:.1} graph_replay_us={graph_replay_us:.1} \
+         saved_us={saved_us:.1} speedup_x={speedup_x:.2}x \
+         (e2e: direct={baseline_e2e_us:.1}us graph={graph_e2e_us:.1}us)"
+    );
+
+    // MutableCmdListExp patching: patch arg 0 of first RmsNorm (d_in_a -> d_in_b) without re-recording!
+    if caps.supports_mutable_command_list_exp() {
+        let mut mgraph = CommandListGraph::new_mutable_in_order(&g.ctx).unwrap();
+        mgraph.fill_zero(&mut b.d_res, None, &[]).unwrap();
+        let first_cmd = mgraph.next_mutable_arg_command_id().unwrap();
+        emit_compiled_decode_step(&g.catalog, ops, &mut b, false, 8, &mut mgraph);
+        mgraph.close().unwrap();
+
+        let _ = replay_once(&mut g, &mut fallback_q, &mgraph);
+        let out_mut_a = read_norm_u16(g.rt.compute().unwrap(), &mut b);
+        assert_eq!(
+            out_mut_a, out_direct_a,
+            "MutableCmdListExp Step A parity mismatch"
+        );
+
+        let addr_b = b.d_in_b.device_addr();
+        let upd = MutableKernelArgUpdate {
+            command_id: first_cmd,
+            arg_index: 0,
+            value_bytes: &addr_b.to_ne_bytes(),
+        };
+        mgraph.update_mutable_kernel_args(&[upd]).unwrap();
+
+        let _ = replay_once(&mut g, &mut fallback_q, &mgraph);
+        let out_mut_b = read_norm_u16(g.rt.compute().unwrap(), &mut b);
+        assert_eq!(
+            out_mut_b, out_direct_b,
+            "MutableCmdListExp patched Step B parity mismatch"
+        );
+        eprintln!("[CompiledEngine L0 Graph Replay] MutableCmdListExp arg patch parity: PASS");
+    }
+    g.finish();
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn compiled_engine_l0_graph_replay_latency_live() {
+    run_compiled_graph_replay_benchmark();
 }

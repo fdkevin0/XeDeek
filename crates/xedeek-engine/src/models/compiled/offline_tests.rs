@@ -20,10 +20,7 @@ use crate::state::{SnapshotMask, StateArena};
 use crate::telemetry::op_profiler::OpClass;
 use crate::EngineError;
 
-use super::exec::{
-    execute_program, record_decode_step_into_sink, CompiledDispatchCtx, CompiledStaticAddrs,
-    ExecBatch, SparseOverrideSource,
-};
+use super::exec::{execute_program, record_decode_step_into_sink};
 use super::loader::build_compiled_state_layout;
 use super::*;
 
@@ -37,7 +34,7 @@ struct CompiledHarness {
     norm_weights: Vec<DevSlice>,
     ws: CompiledWsSlices,
     layers: Vec<CompiledLayerWeights>,
-    kv_planes: Vec<CompiledKvPlaneIds>,
+    kv_planes: Vec<CompiledQuadIds>,
     addrs: CompiledStaticAddrs,
     max_slots: usize,
     sparse_overrides: Vec<Option<CompiledSparseOverride>>,
@@ -57,8 +54,9 @@ impl CompiledHarness {
         let plan = ModelPlan::from_config(&cfg).unwrap();
         assert_eq!(plan.route(), EngineRoute::Compiled);
 
+        let sb = build_compiled_state_layout(&plan, &cfg, 256, 16, max_slots).unwrap();
         let (state_layout, kv_planes, wins, swa_ring_cap) =
-            build_compiled_state_layout(&plan, &cfg, 256, 16, max_slots).unwrap();
+            (sb.layout, sb.kv_planes, sb.windows, sb.swa_ring_cap);
         let program = CompiledProgram::compile(
             &plan,
             &LowerConfig {
@@ -75,7 +73,10 @@ impl CompiledHarness {
             (state_layout.total_reserved_bytes() + 65_536) as u64,
         );
         let state_arena = state_layout.materialize_synthetic(state_base).unwrap();
-        let (ws_arena, ws) = env.layout::<CompiledWsSlices>("ws", compiled_ws_spec(&cfg, 384, 16));
+        let (ws_arena, ws) = env.layout::<CompiledWsSlices>(
+            "ws",
+            compiled_ws_spec_full(&cfg, 384, 16, cfg.qkv_dim() as usize, false),
+        );
 
         let (qd, qkvd) = (cfg.q_dim() as usize, cfg.qkv_dim() as usize);
         let (q, eq) = (
@@ -97,6 +98,7 @@ impl CompiledHarness {
                     sinks: w.s(),
                     router_w: w.s(),
                     router_bias: w.s(),
+                    experts_quant: ExpertQuant::Mxfp4G32,
                     experts: w.exp(eq, [8, 320, 256], false),
                     experts_gu_bias: w.s(),
                     experts_dn_bias: w.s(),
@@ -154,8 +156,10 @@ impl CompiledHarness {
                 m,
                 pos_start: pos,
             },
-            compute_final_norm: true,
-            final_norm_all_rows: false,
+            lm_mode: CompiledLmMode::LastOnly {
+                write_logits_f32: false,
+            },
+            attn_res: None,
         };
         execute_program(ops, &mut ctx, &mut self.env.sink)
     }
@@ -177,8 +181,8 @@ impl CompiledHarness {
             pad_k: 384,
             prefill_chunk_m: 16,
             batch: ExecBatch::Multi { slots, positions },
-            compute_final_norm: true,
-            final_norm_all_rows: true,
+            lm_mode: CompiledLmMode::AllRows,
+            attn_res: None,
         };
         execute_program(ops, &mut ctx, &mut self.env.sink)
     }
@@ -681,7 +685,13 @@ fn eval_compiled_op_step(
                 None,
             );
         }
-        FusedOp::DenseMlp { .. } => unreachable!(),
+        FusedOp::DenseMlp { .. }
+        | FusedOp::LoopPassPrep(..)
+        | FusedOp::AttnResDepthNorm(..)
+        | FusedOp::SwaRelAttn { .. }
+        | FusedOp::OProjSconvRes(..)
+        | FusedOp::MoeSconvBlock(..)
+        | FusedOp::FusedAttnResFinalLmHead(..) => unreachable!(),
     }
 }
 
@@ -860,7 +870,7 @@ fn compiled_engine_rewind_keep_l2_nvme_dc_box_profiler_and_graph_bindings() {
     );
 
     // 4. OpProfiler per-token bytes accounting covers all active op classes.
-    let bytes = compute_compiled_op_bytes(&h.cfg, &h.norm_weights, &h.layers, 4096, 64);
+    let bytes = compute_compiled_op_bytes(&h.cfg, &h.norm_weights, &h.layers, 4096, 64, None);
     assert!(bytes[OpClass::NormResidual as usize] > 0);
     assert!(bytes[OpClass::AttnGqa as usize] > 0);
     assert!(bytes[OpClass::MoeRouterPack as usize] > 0);
@@ -890,8 +900,10 @@ fn compiled_engine_rewind_keep_l2_nvme_dc_box_profiler_and_graph_bindings() {
                 m: 1,
                 pos_start: 10,
             },
-            compute_final_norm: true,
-            final_norm_all_rows: false,
+            lm_mode: CompiledLmMode::LastOnly {
+                write_logits_f32: false,
+            },
+            attn_res: None,
         };
         record_decode_step_into_sink(ops, &mut ctx, &mut h.env.sink).unwrap()
     };
@@ -938,5 +950,973 @@ fn compiled_program_matches_independent_tiny_fp32_cpu_ref() {
     assert_eq!(
         argmax_tie_smallest(&ref_logits),
         argmax_tie_smallest(&fused_prefill_logits)
+    );
+}
+
+// ============================================================================
+// Looped AttnRes + SConv4 + SWA/Global + SparseMoE Offline Verification & Parity
+// ============================================================================
+
+fn attnres_cfg() -> ModelConfig {
+    let mut cfg = base_cfg(
+        ModelFamily::InklingLoopedMoe,
+        [4, xedeek_l0::INKLING_HIDDEN as u32, 256, 4, 2, 128, 512],
+    );
+    cfg.active_lm_head_vocab = 512;
+    cfg.mixer.swa_window_size = 64;
+    cfg.mixer.global_attn_stride = 2;
+    cfg.mixer.attn_sinks = true;
+    cfg.mixer.qk_clip = 0.0;
+    cfg.mixer.rel_pos_clip = 0.0;
+    cfg.moe.moe_intermediate_size = 256;
+    cfg.moe.num_experts = 128;
+    cfg.moe.num_experts_per_tok = 8;
+    cfg.moe.route_scale = 1.0;
+    cfg.moe.swiglu_gate_cap = 7.0;
+    cfg.moe.swiglu_up_cap = 7.0;
+    cfg.residual.loop_start_layer = 1;
+    cfg.residual.loop_end_layer = 3;
+    cfg.residual.loop_count = 2;
+    cfg.residual.attnres_block_size = 2;
+    cfg.residual.final_logit_softcap = 30.0;
+    cfg
+}
+
+struct AttnResHarness {
+    env: SyntheticModelHarness,
+    cfg: ModelConfig,
+    plan: ModelPlan,
+    program: CompiledProgram,
+    weight_arena: DeviceArena,
+    state_arena: StateArena,
+    ws_arena: DeviceArena,
+    ws: CompiledWsSlices,
+    layers: Vec<CompiledLayerWeights>,
+    kv_planes: Vec<CompiledQuadIds>,
+    ring_planes: Vec<CompiledQuadIds>,
+    visit_kv_slots: Vec<usize>,
+    globals: AttnResGlobals,
+    ar_layers: Vec<AttnResLayerWeights>,
+    addrs: CompiledStaticAddrs,
+}
+
+impl AttnResHarness {
+    fn open(max_slots: usize, kv_quant: KvQuantMode) -> Self {
+        let mut env = SyntheticModelHarness::open();
+        let cfg = attnres_cfg();
+        let plan = ModelPlan::from_config(&cfg).unwrap();
+        let sb = build_compiled_state_layout(&plan, &cfg, 128, 16, max_slots).unwrap();
+        let program = CompiledProgram::compile(
+            &plan,
+            &LowerConfig {
+                pad_k: xedeek_l0::INKLING_HIDDEN as usize,
+                swa_ring_cap: sb.swa_ring_cap,
+                kv_quant,
+                use_gpt_oss_swiglu: false,
+            },
+        )
+        .unwrap();
+        let state_base = env.alloc(
+            "ar_state",
+            (sb.layout.total_reserved_bytes() + 65_536) as u64,
+        );
+        let state_arena = sb.layout.materialize_synthetic(state_base).unwrap();
+        let (ws_arena, ws) =
+            env.layout::<CompiledWsSlices>("ar_ws", compiled_ws_spec_full(&cfg, 0, 16, 6560, true));
+        let (h, kvd, qd) = (
+            cfg.hidden_size as usize,
+            cfg.kv_dim() as usize,
+            cfg.q_dim() as usize,
+        );
+        let mut w = env.weights();
+        let globals = AttnResGlobals {
+            w: [w.s(), w.s(), w.s(), w.s(), w.s()],
+            lm_head: w.lin(WeightQuant::W4A16G128, 512, h),
+        };
+        let mut layers = Vec::with_capacity(sb.windows.len());
+        let mut ar_layers = Vec::with_capacity(sb.windows.len());
+        for (l, &win) in sb.windows.iter().enumerate() {
+            let eq = if l % 2 == 0 {
+                ExpertQuant::Nvfp4G16
+            } else {
+                ExpertQuant::W4A16G128
+            };
+            let lw = CompiledLayerWeights::base(
+                w.lin(WeightQuant::W4A16G128, 6560, h),
+                w.lin(WeightQuant::W4A16G128, h, qd),
+                (w.s(), w.s()),
+                &(eq, w.exp((eq, eq), [128, h, 256], false)),
+                win,
+            );
+            let ar = AttnResLayerWeights {
+                in_norms: [w.s(), w.s(), w.s()],
+                sconv: [w.s(), w.s(), w.s(), w.s(), w.s(), w.s()],
+                wk: w.lin(WeightQuant::W4A16G128, kvd, h),
+                wv: w.lin(WeightQuant::W4A16G128, kvd, h),
+                rel: [w.s(), w.s(), w.s()],
+                rel_dims: [128, 16],
+                norms_q: [w.s(), w.s(), w.s()],
+                ctrl: [w.s(), w.s(), w.s()],
+            };
+            layers.push(lw);
+            ar_layers.push(ar);
+        }
+        let addrs = CompiledStaticAddrs {
+            rope_cos: 0,
+            rope_sin: 0,
+            page_table: 0,
+            slot_table: env.alloc("ar_st", (4 * 128 * 2) as u64),
+        };
+        Self {
+            env,
+            cfg,
+            plan,
+            program,
+            weight_arena: w.arena,
+            state_arena,
+            ws_arena,
+            ws,
+            layers,
+            kv_planes: sb.kv_planes,
+            ring_planes: sb.ring_planes,
+            visit_kv_slots: sb.visit_kv_slots,
+            globals,
+            ar_layers,
+            addrs,
+        }
+    }
+
+    fn run(&mut self, batch: ExecBatch<'_>, lm_mode: CompiledLmMode) -> Result<(), EngineError> {
+        let ops = self.program.ops_for_m(batch.m());
+        let ar = AttnResExecCtx {
+            globals: self.globals,
+            layers: &self.ar_layers,
+            ring_planes: &self.ring_planes,
+            visit_kv_slots: &self.visit_kv_slots,
+            moe_top_p: 0.9,
+            moe_min_k: 1,
+        };
+        let mut ctx = CompiledDispatchCtx {
+            catalog: &self.env.catalog,
+            cfg: &self.cfg,
+            weight_arena: &self.weight_arena,
+            state_arena: &self.state_arena,
+            ws_arena: &mut self.ws_arena,
+            norm_weights: &[],
+            layers: &self.layers,
+            kv_planes: &self.kv_planes,
+            ws: &self.ws,
+            addrs: self.addrs,
+            sparse_overrides: SparseOverrideSource::None,
+            pad_k: 0,
+            prefill_chunk_m: 16,
+            batch,
+            lm_mode,
+            attn_res: Some(ar),
+        };
+        execute_program(ops, &mut ctx, &mut self.env.sink)
+    }
+
+    fn count_from(&self, start: usize, substr: &str) -> usize {
+        self.env.sink.launches()[start..]
+            .iter()
+            .filter(|l| l.kernel_name.contains(substr))
+            .count()
+    }
+}
+
+fn verify_attnres_l1_and_nvme(h: &AttnResHarness) {
+    let prompt: Vec<i32> = (100..132).collect();
+    let wrap = h
+        .state_arena
+        .snapshot_segments(0, prompt.len(), SnapshotMask::WrappingOnly);
+    let full = h
+        .state_arena
+        .snapshot_segments(0, prompt.len(), SnapshotMask::Full);
+    let wrap_bytes: usize = wrap.iter().map(|s| s.byte_len).sum();
+    let full_bytes: usize = full.iter().map(|s| s.byte_len).sum();
+    assert!(wrap_bytes > 0 && wrap_bytes < full_bytes);
+    assert!(full.len() > wrap.len());
+
+    let dir = tempfile::tempdir().unwrap();
+    let lens: Vec<usize> = full.iter().map(|s| s.byte_len).collect();
+    let payload: Vec<u8> = (0..full_bytes)
+        .map(|i| ((i * 19 + 3) & 0xFF) as u8)
+        .collect();
+    {
+        let cache =
+            NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, "attnres-fp-v1".into()).unwrap();
+        cache.store_bytes(&prompt, payload.clone(), None);
+        cache.flush();
+    }
+    let mut query = prompt.clone();
+    query.push(777);
+    let reopened =
+        NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, "attnres-fp-v1".into()).unwrap();
+    let hit = reopened
+        .find_and_load_segments(&query, prompt.len(), true, |_| Some(lens.clone()))
+        .expect("AttnRes L2 NVMe hit");
+    let restored: Vec<u8> = hit
+        .segments()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(restored, payload);
+    let bad = NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, "attnres-fp-other".into()).unwrap();
+    assert!(bad
+        .find_and_load_segments(&query, prompt.len(), true, |_| Some(lens.clone()))
+        .is_none());
+
+    let fp1 = LoopedAttnResFingerprint::from_plan(
+        "inkling-test",
+        &h.plan,
+        &h.cfg,
+        (128, h.ring_planes.len(), INKLING_SCONV_RING_SLOTS),
+        (1.0, 2),
+    );
+    let fp2 = LoopedAttnResFingerprint::from_plan(
+        "inkling-test",
+        &h.plan,
+        &h.cfg,
+        (128, h.ring_planes.len(), INKLING_SCONV_RING_SLOTS),
+        (0.85, 1),
+    );
+    let mut l1 = LoopedL1PrefixIndex::new(fp1);
+    l1.record_prefill(0, &prompt[..16], None);
+    let (snap_id, _) = l1
+        .reserve_snapshot(&prompt[..16], true)
+        .expect("snapshot at len 16");
+    l1.record_prefill(16, &prompt[16..], Some(555));
+    let mut ext = prompt.clone();
+    ext.push(555);
+    assert!(matches!(
+        l1.plan_restore(&ext, ext.len(), false, fp1),
+        LoopedL1RestorePlan::LiveAppend { cached_tokens: 32 }
+    ));
+    let mut rewind_q = prompt[..24].to_vec();
+    rewind_q.push(888);
+    assert!(matches!(
+        l1.plan_restore(&rewind_q, rewind_q.len(), false, fp1),
+        LoopedL1RestorePlan::LiveRewind {
+            keep_tokens: 24,
+            ..
+        }
+    ));
+    let mut diverge = prompt[..16].to_vec();
+    diverge.push(999);
+    let p_snap = l1.plan_restore(&diverge, diverge.len(), false, fp1);
+    assert!(matches!(
+        p_snap,
+        LoopedL1RestorePlan::SnapshotRestore { id, cached_tokens: 16 } if id == snap_id
+    ));
+    let evicted = l1.sync_fingerprint(fp2);
+    assert!(evicted.contains(&snap_id));
+}
+
+fn verify_attnres_graph_bindings(h: &mut AttnResHarness) {
+    let ops = h.program.decode_ops();
+    let bindings = {
+        let ar = AttnResExecCtx {
+            globals: h.globals,
+            layers: &h.ar_layers,
+            ring_planes: &h.ring_planes,
+            visit_kv_slots: &h.visit_kv_slots,
+            moe_top_p: 0.9,
+            moe_min_k: 1,
+        };
+        let mut ctx = CompiledDispatchCtx {
+            catalog: &h.env.catalog,
+            cfg: &h.cfg,
+            weight_arena: &h.weight_arena,
+            state_arena: &h.state_arena,
+            ws_arena: &mut h.ws_arena,
+            norm_weights: &[],
+            layers: &h.layers,
+            kv_planes: &h.kv_planes,
+            ws: &h.ws,
+            addrs: h.addrs,
+            sparse_overrides: SparseOverrideSource::None,
+            pad_k: 0,
+            prefill_chunk_m: 16,
+            batch: ExecBatch::Single {
+                slot: 0,
+                m: 1,
+                pos_start: 7,
+            },
+            lm_mode: CompiledLmMode::LastOnly {
+                write_logits_f32: false,
+            },
+            attn_res: Some(ar),
+        };
+        record_decode_step_into_sink(ops, &mut ctx, &mut h.env.sink).unwrap()
+    };
+    let live = [
+        h.weight_arena.arena_id(),
+        h.state_arena.arena_id(),
+        h.ws_arena.arena_id(),
+    ];
+    bindings.verify_all_live(&live).unwrap();
+    let _ = h.env.rotate(&mut h.ws_arena);
+    let stale = [
+        h.weight_arena.arena_id(),
+        h.state_arena.arena_id(),
+        h.ws_arena.arena_id(),
+    ];
+    assert!(bindings.verify_all_live(&stale).is_err());
+}
+
+#[test]
+fn compiled_attnres_strict_decode_prefill_batch_l1_nvme_profiler_k8v4() {
+    let mut h = AttnResHarness::open(2, KvQuantMode::K8V4);
+    assert_eq!(h.plan.route(), EngineRoute::Compiled);
+    assert!(h.program.is_attn_res());
+    assert_eq!(h.program.num_visits(), 6);
+    assert_eq!(h.program.decode_stats().final_norm_lm_head_fusions, 1);
+    assert!(h.program.decode_stats().ops_after < h.program.unfused_op_count());
+
+    check_run!(
+        h.env,
+        h.run(
+            ExecBatch::Single {
+                slot: 0,
+                m: 1,
+                pos_start: 9,
+            },
+            CompiledLmMode::LastOnly {
+                write_logits_f32: false,
+            },
+        ),
+        "inkling_depth_norm inkling_controller_v2 inkling_qrgs_kv_w4a16 inkling_attn_prep_store_q8 inkling_attn_decode_q8 inkling_o_proj_sconv_res inkling_moe_router_topk moe_nvfp4_gate_up_swiglu moe_nvfp4_down_sconv_res inkling_moe_gate_up_swiglu inkling_moe_down_sconv_res inkling_f16_softcap_argmax",
+        "inkling_attn_verify_q8"
+    );
+    check_run!(
+        h.env,
+        h.run(
+            ExecBatch::Single {
+                slot: 0,
+                m: 4,
+                pos_start: 0,
+            },
+            CompiledLmMode::LastOnly {
+                write_logits_f32: true,
+            },
+        ),
+        "inkling_attn_verify_q8 moe_build_batch_hot_meta_dev moe_nvfp4_gate_up_swiglu_grouped inkling_sconv_res_batched inkling_f16_softcap_argmax",
+        "inkling_attn_decode_q8"
+    );
+    check_run!(
+        h.env,
+        h.run(
+            ExecBatch::Single {
+                slot: 0,
+                m: 16,
+                pos_start: 0,
+            },
+            CompiledLmMode::Skip,
+        ),
+        "inkling_attn_verify_q8 moe_build_prefill_hot_meta_dev",
+        "inkling_f16_softcap_argmax"
+    );
+
+    let b_start = h.env.sink.launch_count();
+    h.run(
+        ExecBatch::Multi {
+            slots: &[0, 1],
+            positions: &[5, 19],
+        },
+        CompiledLmMode::AllRows,
+    )
+    .unwrap();
+    h.env.assert_branches(
+        b_start,
+        "inkling_attn_decode_q8 inkling_attn_prep_store_q8 inkling_sconv_res_batched",
+        "inkling_attn_verify_q8 inkling_f16_softcap_argmax",
+    );
+    assert_eq!(h.count_from(b_start, "inkling_attn_decode_q8"), 12);
+    assert_eq!(h.count_from(b_start, "inkling_attn_prep_store_q8"), 12);
+
+    verify_attnres_l1_and_nvme(&h);
+    let op_bytes = compute_compiled_op_bytes(
+        &h.cfg,
+        &[],
+        &h.layers,
+        h.globals.lm_head.vram_bytes(),
+        32,
+        Some((&h.globals, &h.ar_layers, &h.visit_kv_slots, &h.program)),
+    );
+    assert!(op_bytes[OpClass::LoopAttnRes as usize] > 0);
+    assert!(op_bytes[OpClass::Sconv as usize] > 0);
+    assert!(op_bytes[OpClass::AttnGqa as usize] > 0);
+    assert!(op_bytes[OpClass::MoeRouterPack as usize] > 0);
+    assert!(op_bytes[OpClass::MoeW3Gu as usize] > 0);
+    assert!(op_bytes[OpClass::MoeW4Dn as usize] > 0);
+    assert!(op_bytes[OpClass::LmHeadArgmax as usize] > 0);
+    verify_attnres_graph_bindings(&mut h);
+}
+
+#[test]
+fn compiled_attnres_strict_boundaries_reject_corrupted_slice_and_stale_arena() {
+    let mut h = AttnResHarness::open(1, KvQuantMode::Q8_0);
+    assert_strict_boundaries!(
+        h.env,
+        h.ws_arena,
+        h.ws.d_router_ids,
+        h.run(
+            ExecBatch::Single {
+                slot: 0,
+                m: 1,
+                pos_start: 0,
+            },
+            CompiledLmMode::LastOnly {
+                write_logits_f32: false,
+            },
+        ),
+        ""
+    );
+}
+
+// ============================================================================
+// Independent Tiny FP32 CPU Reference for Looped + AttnRes + SConv4 + SparseMoE
+// ============================================================================
+
+struct TinyAttnResWeights {
+    h: usize,
+    n_heads: usize,
+    n_kv: usize,
+    hd: usize,
+    inter: usize,
+    ne: usize,
+    top_k: usize,
+    vocab: usize,
+    eps: f32,
+    softcap: f32,
+    block_size: usize,
+    loop_start: usize,
+    loop_end: usize,
+    embed: Vec<f32>,
+    embed_norm: Vec<f32>,
+    output_q: Vec<f32>,
+    final_norm: Vec<f32>,
+    lm_head: Vec<f32>,
+    cp_q: Vec<Vec<f32>>,
+    in_norm: Vec<Vec<f32>>,
+    mlp_norm: Vec<Vec<f32>>,
+    attn_q: Vec<Vec<f32>>,
+    mlp_q: Vec<Vec<f32>>,
+    wq: Vec<Vec<f32>>,
+    wk: Vec<Vec<f32>>,
+    wv: Vec<Vec<f32>>,
+    wo: Vec<Vec<f32>>,
+    sconv_a: Vec<Vec<f32>>,
+    sconv_m: Vec<Vec<f32>>,
+    sconv_k: Vec<Vec<f32>>,
+    sconv_v: Vec<Vec<f32>>,
+    router_w: Vec<Vec<f32>>,
+    router_b: Vec<Vec<f32>>,
+    exp_gu: Vec<Vec<f32>>,
+    exp_dn: Vec<Vec<f32>>,
+    is_global: Vec<bool>,
+    swa_window: usize,
+}
+
+impl TinyAttnResWeights {
+    fn synthetic(seed: u64) -> (ModelPlan, Self) {
+        let mut rng = TinyRng(seed);
+        let (nl, h, n_heads, n_kv, hd, inter, ne, top_k, vocab) = (6, 64, 2, 2, 64, 64, 4, 2, 24);
+        let mut cfg = base_cfg(
+            ModelFamily::InklingLoopedMoe,
+            [
+                nl as u32,
+                h as u32,
+                inter as u32,
+                n_heads as u32,
+                n_kv as u32,
+                hd as u32,
+                vocab as u32,
+            ],
+        );
+        cfg.active_lm_head_vocab = vocab as u32;
+        cfg.mixer.swa_window_size = 3;
+        cfg.mixer.global_attn_stride = 2;
+        cfg.mixer.attn_sinks = true;
+        cfg.moe.moe_intermediate_size = inter as u32;
+        cfg.moe.num_experts = ne as u32;
+        cfg.moe.num_experts_per_tok = top_k as u32;
+        cfg.residual.loop_start_layer = 1;
+        cfg.residual.loop_end_layer = 5;
+        cfg.residual.loop_count = 2;
+        cfg.residual.attnres_block_size = 2;
+        cfg.residual.final_logit_softcap = 30.0;
+        let plan = ModelPlan::from_config(&cfg).unwrap();
+        let (qd, kvd) = (n_heads * hd, n_kv * hd);
+        let w = Self {
+            h,
+            n_heads,
+            n_kv,
+            hd,
+            inter,
+            ne,
+            top_k,
+            vocab,
+            eps: cfg.rms_norm_eps,
+            softcap: cfg.residual.final_logit_softcap,
+            block_size: 2,
+            loop_start: 1,
+            loop_end: 5,
+            embed: rng.vec(vocab * h, 0.3),
+            embed_norm: (0..h).map(|_| 1.0 + rng.next_f32(0.1)).collect(),
+            output_q: rng.vec(h, 0.25),
+            final_norm: (0..h).map(|_| 1.0 + rng.next_f32(0.1)).collect(),
+            lm_head: rng.vec(vocab * h, 0.25),
+            cp_q: (0..nl).map(|_| rng.vec(h, 0.2)).collect(),
+            in_norm: (0..nl)
+                .map(|_| (0..h).map(|_| 1.0 + rng.next_f32(0.1)).collect())
+                .collect(),
+            mlp_norm: (0..nl)
+                .map(|_| (0..h).map(|_| 1.0 + rng.next_f32(0.1)).collect())
+                .collect(),
+            attn_q: (0..nl).map(|_| rng.vec(h, 0.25)).collect(),
+            mlp_q: (0..nl).map(|_| rng.vec(h, 0.25)).collect(),
+            wq: (0..nl).map(|_| rng.vec(qd * h, 0.2)).collect(),
+            wk: (0..nl).map(|_| rng.vec(kvd * h, 0.2)).collect(),
+            wv: (0..nl).map(|_| rng.vec(kvd * h, 0.2)).collect(),
+            wo: (0..nl).map(|_| rng.vec(h * qd, 0.2)).collect(),
+            sconv_a: (0..nl).map(|_| rng.vec(4 * h, 0.2)).collect(),
+            sconv_m: (0..nl).map(|_| rng.vec(4 * h, 0.2)).collect(),
+            sconv_k: (0..nl).map(|_| rng.vec(4 * kvd, 0.2)).collect(),
+            sconv_v: (0..nl).map(|_| rng.vec(4 * kvd, 0.2)).collect(),
+            router_w: (0..nl).map(|_| rng.vec(ne * h, 0.3)).collect(),
+            router_b: (0..nl).map(|_| rng.vec(ne, 0.05)).collect(),
+            exp_gu: (0..nl).map(|_| rng.vec(ne * 2 * inter * h, 0.15)).collect(),
+            exp_dn: (0..nl).map(|_| rng.vec(ne * h * inter, 0.15)).collect(),
+            is_global: (0..nl).map(|l| (l + 1) % 2 == 0).collect(),
+            swa_window: 3,
+        };
+        (plan, w)
+    }
+}
+
+fn fp32_rmsnorm_unit(x: &[f32], eps: f32) -> Vec<f32> {
+    let ones = vec![1.0f32; x.len()];
+    fp32_rmsnorm(x, &ones, eps)
+}
+
+fn fp32_depth_mix(x: &[f32], blocks: &[Vec<f32>], q: Option<&[f32]>, eps: f32) -> Vec<f32> {
+    let Some(qv) = q else {
+        return x.to_vec();
+    };
+    if blocks.is_empty() {
+        return x.to_vec();
+    }
+    let mut vals: Vec<&[f32]> = blocks.iter().map(Vec::as_slice).collect();
+    vals.push(x);
+    let scores: Vec<f32> = vals
+        .iter()
+        .map(|v| {
+            let n = fp32_rmsnorm_unit(v, eps);
+            n.iter().zip(qv).map(|(a, b)| a * b).sum::<f32>()
+        })
+        .collect();
+    let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f32> = scores.iter().map(|&s| (s - mx).exp()).collect();
+    let inv = 1.0 / exps.iter().sum::<f32>();
+    let mut out = vec![0.0f32; x.len()];
+    for (v, &e) in vals.iter().zip(&exps) {
+        let wt = e * inv;
+        for d in 0..x.len() {
+            out[d] += wt * v[d];
+        }
+    }
+    out
+}
+
+fn fp32_cross_pass_mix(
+    cur: &[f32],
+    saved: &[f32],
+    prior_last: &[f32],
+    cp_q: &[f32],
+    eps: f32,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; cur.len()];
+    let s1 = fp32_rmsnorm_unit(saved, eps)
+        .iter()
+        .zip(cp_q)
+        .map(|(a, b)| a * b)
+        .sum::<f32>();
+    let s2 = fp32_rmsnorm_unit(prior_last, eps)
+        .iter()
+        .zip(cp_q)
+        .map(|(a, b)| a * b)
+        .sum::<f32>();
+    let g = 1.0 / (1.0 + (-(s1 - s2)).exp());
+    for d in 0..cur.len() {
+        out[d] = cur[d] + g * saved[d] + (1.0 - g) * prior_last[d];
+    }
+    out
+}
+
+fn fp32_sconv4_step(cur: &[f32], w4: &[f32], ring: &mut [Vec<f32>; 4], pos: usize) -> Vec<f32> {
+    let ch = cur.len();
+    ring[pos % 4] = cur.to_vec();
+    let mut out = vec![0.0f32; ch];
+    for tap in 0..4 {
+        if pos >= tap {
+            let src = &ring[(pos - tap) % 4];
+            for c in 0..ch {
+                out[c] += w4[(3 - tap) * ch + c] * src[c];
+            }
+        }
+    }
+    out
+}
+
+fn fp32_sigmoid_moe(w: &TinyAttnResWeights, l: usize, x: &[f32]) -> Vec<f32> {
+    let raw = fp32_matvec(&w.router_w[l], x, w.ne, w.h, Some(&w.router_b[l]));
+    let probs: Vec<f32> = raw.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
+    let mut idx: Vec<usize> = (0..w.ne).collect();
+    idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
+    let top = &idx[..w.top_k];
+    let inv = 1.0 / top.iter().map(|&e| probs[e]).sum::<f32>().max(1e-6);
+    let mut acc = vec![0.0f32; w.h];
+    for &e in top {
+        let wt = probs[e] * inv;
+        let gu = fp32_matvec(
+            &w.exp_gu[l][e * 2 * w.inter * w.h..(e + 1) * 2 * w.inter * w.h],
+            x,
+            2 * w.inter,
+            w.h,
+            None,
+        );
+        let mid: Vec<f32> = (0..w.inter)
+            .map(|i| (gu[i] / (1.0 + (-gu[i]).exp())) * gu[w.inter + i])
+            .collect();
+        let y = fp32_matvec(
+            &w.exp_dn[l][e * w.h * w.inter..(e + 1) * w.h * w.inter],
+            &mid,
+            w.h,
+            w.inter,
+            None,
+        );
+        for d in 0..w.h {
+            acc[d] += wt * y[d];
+        }
+    }
+    acc
+}
+
+fn fp32_softcap_logits(w: &TinyAttnResWeights, final_h: &[f32]) -> Vec<f32> {
+    fp32_matvec(&w.lm_head, final_h, w.vocab, w.h, None)
+        .into_iter()
+        .map(|v| (v / w.softcap).tanh() * w.softcap)
+        .collect()
+}
+
+struct TinyAttnResVisitState {
+    k_hist: Vec<Vec<f32>>,
+    v_hist: Vec<Vec<f32>>,
+    rings: [[Vec<f32>; 4]; 4],
+}
+
+impl TinyAttnResVisitState {
+    fn new(n_visits: usize, h: usize, kvd: usize) -> Vec<Self> {
+        (0..n_visits)
+            .map(|_| Self {
+                k_hist: Vec::new(),
+                v_hist: Vec::new(),
+                rings: [
+                    std::array::from_fn(|_| vec![0.0; h]),
+                    std::array::from_fn(|_| vec![0.0; h]),
+                    std::array::from_fn(|_| vec![0.0; kvd]),
+                    std::array::from_fn(|_| vec![0.0; kvd]),
+                ],
+            })
+            .collect()
+    }
+}
+
+fn eval_independent_attnres_ref(
+    plan: &ModelPlan,
+    w: &TinyAttnResWeights,
+    tokens: &[i32],
+) -> Vec<f32> {
+    let visits = expand_plan_visits_with_pass(plan);
+    let mut vst = TinyAttnResVisitState::new(visits.len(), w.h, w.n_kv * w.hd);
+    let zero_sinks = vec![0.0f32; w.n_heads];
+    let mut last_logits = Vec::new();
+    for (pos, &tok) in tokens.iter().enumerate() {
+        let emb = &w.embed[tok as usize * w.h..(tok as usize + 1) * w.h];
+        let mut res = fp32_rmsnorm(emb, &w.embed_norm, w.eps);
+        let (mut prelude, mut saved, mut prior_last) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut blocks, mut has_prior): (Vec<Vec<f32>>, bool) = (Vec::new(), false);
+        for (vi, &(pl, pi)) in visits.iter().enumerate() {
+            let in_l = (w.loop_start..w.loop_end).contains(&pl);
+            if in_l && pl == w.loop_start {
+                if pi == 0 {
+                    prelude = res.clone();
+                } else {
+                    saved = blocks[2].clone();
+                    prior_last = fp32_rmsnorm_unit(&res, w.eps);
+                    res = prelude.clone();
+                    blocks.truncate(1);
+                    has_prior = true;
+                }
+            }
+            let (up, bnd) = (in_l && has_prior, pl.is_multiple_of(w.block_size));
+            let mixed_a = fp32_depth_mix(&res, &blocks, (pl > 0).then_some(&w.attn_q[pl]), w.eps);
+            if bnd {
+                blocks.push(res.clone());
+            }
+            let in_a = if up {
+                fp32_rmsnorm(
+                    &fp32_cross_pass_mix(&mixed_a, &saved, &prior_last, &w.cp_q[pl], w.eps),
+                    &w.in_norm[pl],
+                    w.eps,
+                )
+            } else {
+                fp32_rmsnorm(&mixed_a, &w.in_norm[pl], w.eps)
+            };
+            let q = fp32_matvec(&w.wq[pl], &in_a, w.n_heads * w.hd, w.h, None);
+            let k = fp32_sconv4_step(
+                &fp32_matvec(&w.wk[pl], &in_a, w.n_kv * w.hd, w.h, None),
+                &w.sconv_k[pl],
+                &mut vst[vi].rings[2],
+                pos,
+            );
+            let v = fp32_sconv4_step(
+                &fp32_matvec(&w.wv[pl], &in_a, w.n_kv * w.hd, w.h, None),
+                &w.sconv_v[pl],
+                &mut vst[vi].rings[3],
+                pos,
+            );
+            vst[vi].k_hist.push(k);
+            vst[vi].v_hist.push(v);
+            let win = if w.is_global[pl] { 0 } else { w.swa_window };
+            let attn = fp32_gqa_sink(
+                &q,
+                &vst[vi].k_hist,
+                &vst[vi].v_hist,
+                &zero_sinks,
+                (w.n_heads, w.n_kv, w.hd, win),
+            );
+            let o = fp32_sconv4_step(
+                &fp32_matvec(&w.wo[pl], &attn, w.h, w.n_heads * w.hd, None),
+                &w.sconv_a[pl],
+                &mut vst[vi].rings[0],
+                pos,
+            );
+            let post_a: Vec<f32> = if bnd {
+                o
+            } else {
+                o.iter().zip(&res).map(|(a, b)| a + b).collect()
+            };
+            let mixed_m = fp32_depth_mix(&post_a, &blocks, Some(&w.mlp_q[pl]), w.eps);
+            let in_m = if up {
+                fp32_rmsnorm(
+                    &fp32_cross_pass_mix(&mixed_m, &saved, &prior_last, &w.cp_q[pl], w.eps),
+                    &w.mlp_norm[pl],
+                    w.eps,
+                )
+            } else {
+                fp32_rmsnorm(&mixed_m, &w.mlp_norm[pl], w.eps)
+            };
+            let moe_y = fp32_sconv4_step(
+                &fp32_sigmoid_moe(w, pl, &in_m),
+                &w.sconv_m[pl],
+                &mut vst[vi].rings[1],
+                pos,
+            );
+            res = moe_y.iter().zip(&post_a).map(|(a, b)| a + b).collect();
+        }
+        let fin_mix = fp32_depth_mix(&res, &blocks, Some(&w.output_q), w.eps);
+        let fin_h = fp32_rmsnorm(&fin_mix, &w.final_norm, w.eps);
+        last_logits = fp32_softcap_logits(w, &fin_h);
+    }
+    last_logits
+}
+
+fn eval_attnres_norm_op(
+    (l, bc, kind, up): (u16, u8, AttnResNormKind, bool),
+    w: &TinyAttnResWeights,
+    (res, norm, post_a): (&mut Vec<f32>, &mut Vec<f32>, &[f32]),
+    (saved, prior_last, blocks): (&[f32], &[f32], &mut Vec<Vec<f32>>),
+) {
+    match kind {
+        AttnResNormKind::Embed => *res = fp32_rmsnorm(norm, &w.embed_norm, w.eps),
+        AttnResNormKind::PreAttn(_, bnd) => {
+            let pl = l as usize;
+            assert_eq!(blocks.len(), usize::from(bc));
+            let m = fp32_depth_mix(res, blocks, (pl > 0).then_some(&w.attn_q[pl]), w.eps);
+            if bnd {
+                blocks.push(res.clone());
+            }
+            let s = if up {
+                fp32_cross_pass_mix(&m, saved, prior_last, &w.cp_q[pl], w.eps)
+            } else {
+                m
+            };
+            *norm = fp32_rmsnorm(&s, &w.in_norm[pl], w.eps);
+        }
+        AttnResNormKind::PreMlp => {
+            let pl = l as usize;
+            assert_eq!(blocks.len(), usize::from(bc));
+            let m = fp32_depth_mix(post_a, blocks, Some(&w.mlp_q[pl]), w.eps);
+            let s = if up {
+                fp32_cross_pass_mix(&m, saved, prior_last, &w.cp_q[pl], w.eps)
+            } else {
+                m
+            };
+            *norm = fp32_rmsnorm(&s, &w.mlp_norm[pl], w.eps);
+        }
+        AttnResNormKind::Final => {
+            assert_eq!(blocks.len(), usize::from(bc));
+            let m = fp32_depth_mix(res, blocks, Some(&w.output_q), w.eps);
+            *norm = fp32_rmsnorm(&m, &w.final_norm, w.eps);
+        }
+    }
+}
+
+fn eval_attnres_ops_fp32(
+    ops: &[FusedOp],
+    n_visits: usize,
+    w: &TinyAttnResWeights,
+    tokens: &[i32],
+) -> Vec<f32> {
+    let mut vst = TinyAttnResVisitState::new(n_visits, w.h, w.n_kv * w.hd);
+    let zero_sinks = vec![0.0f32; w.n_heads];
+    let mut last_logits = Vec::new();
+    for (pos, &tok) in tokens.iter().enumerate() {
+        let (mut res, mut norm, mut post_a, mut attn_out) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut prelude, mut saved, mut prior_last) = (Vec::new(), Vec::new(), Vec::new());
+        let mut blocks: Vec<Vec<f32>> = Vec::new();
+        for &op in ops {
+            match op {
+                FusedOp::EmbedLookup { .. } => {
+                    norm = w.embed[tok as usize * w.h..(tok as usize + 1) * w.h].to_vec();
+                }
+                FusedOp::LoopPassPrep(0) => prelude = res.clone(),
+                FusedOp::LoopPassPrep(_) => {
+                    saved = blocks[2].clone();
+                    prior_last = fp32_rmsnorm_unit(&res, w.eps);
+                    res = prelude.clone();
+                    blocks.truncate(1);
+                }
+                FusedOp::AttnResDepthNorm(l, bc, k, up) => {
+                    eval_attnres_norm_op(
+                        (l, bc, k, up),
+                        w,
+                        (&mut res, &mut norm, &post_a),
+                        (&saved, &prior_last, &mut blocks),
+                    );
+                }
+                FusedOp::SwaRelAttn {
+                    layer,
+                    visit,
+                    swa_window,
+                    ..
+                } => {
+                    let (pl, vi) = (layer as usize, visit as usize);
+                    let q = fp32_matvec(&w.wq[pl], &norm, w.n_heads * w.hd, w.h, None);
+                    let k = fp32_sconv4_step(
+                        &fp32_matvec(&w.wk[pl], &norm, w.n_kv * w.hd, w.h, None),
+                        &w.sconv_k[pl],
+                        &mut vst[vi].rings[2],
+                        pos,
+                    );
+                    let v = fp32_sconv4_step(
+                        &fp32_matvec(&w.wv[pl], &norm, w.n_kv * w.hd, w.h, None),
+                        &w.sconv_v[pl],
+                        &mut vst[vi].rings[3],
+                        pos,
+                    );
+                    vst[vi].k_hist.push(k);
+                    vst[vi].v_hist.push(v);
+                    attn_out = fp32_gqa_sink(
+                        &q,
+                        &vst[vi].k_hist,
+                        &vst[vi].v_hist,
+                        &zero_sinks,
+                        (w.n_heads, w.n_kv, w.hd, swa_window as usize),
+                    );
+                }
+                FusedOp::OProjSconvRes(l, v, add_res) => {
+                    let o = fp32_sconv4_step(
+                        &fp32_matvec(&w.wo[l as usize], &attn_out, w.h, w.n_heads * w.hd, None),
+                        &w.sconv_a[l as usize],
+                        &mut vst[v as usize].rings[0],
+                        pos,
+                    );
+                    post_a = if add_res {
+                        o.iter().zip(&res).map(|(a, b)| a + b).collect()
+                    } else {
+                        o
+                    };
+                }
+                FusedOp::MoeSconvBlock(l, v) => {
+                    let y = fp32_sconv4_step(
+                        &fp32_sigmoid_moe(w, l as usize, &norm),
+                        &w.sconv_m[l as usize],
+                        &mut vst[v as usize].rings[1],
+                        pos,
+                    );
+                    res = y.iter().zip(&post_a).map(|(a, b)| a + b).collect();
+                }
+                FusedOp::LmHeadArgmax { .. } => last_logits = fp32_softcap_logits(w, &norm),
+                FusedOp::FusedAttnResFinalLmHead(bc) => {
+                    eval_attnres_norm_op(
+                        (0, bc, AttnResNormKind::Final, false),
+                        w,
+                        (&mut res, &mut norm, &post_a),
+                        (&saved, &prior_last, &mut blocks),
+                    );
+                    last_logits = fp32_softcap_logits(w, &norm);
+                }
+                other => panic!("unexpected AttnRes op {other:?}"),
+            }
+        }
+    }
+    last_logits
+}
+
+#[test]
+fn compiled_attnres_program_matches_independent_tiny_fp32_cpu_ref() {
+    let (plan, weights) = TinyAttnResWeights::synthetic(0xA774_3E50_5EED);
+    let lower_cfg = LowerConfig {
+        pad_k: weights.h,
+        swa_ring_cap: weights.swa_window as i32,
+        kv_quant: KvQuantMode::Q8_0,
+        use_gpt_oss_swiglu: false,
+    };
+    let unfused = lower_model_plan(&plan, &lower_cfg).unwrap();
+    let compiled = CompiledProgram::compile(&plan, &lower_cfg).unwrap();
+    let tokens = [2i32, 9, 4, 13, 6];
+
+    let ref_logits = eval_independent_attnres_ref(&plan, &weights, &tokens);
+    let unfused_logits = eval_attnres_ops_fp32(&unfused, compiled.num_visits(), &weights, &tokens);
+    let decode_logits = eval_attnres_ops_fp32(
+        compiled.decode_ops(),
+        compiled.num_visits(),
+        &weights,
+        &tokens,
+    );
+    let prefill_logits = eval_attnres_ops_fp32(
+        compiled.prefill_ops(),
+        compiled.num_visits(),
+        &weights,
+        &tokens,
+    );
+
+    assert!(max_abs_diff(&ref_logits, &unfused_logits) < 1e-5);
+    assert!(max_abs_diff(&ref_logits, &decode_logits) < 1e-5);
+    assert!(max_abs_diff(&ref_logits, &prefill_logits) < 1e-5);
+    assert_eq!(
+        argmax_tie_smallest(&ref_logits),
+        argmax_tie_smallest(&decode_logits)
+    );
+    assert_eq!(
+        argmax_tie_smallest(&ref_logits),
+        argmax_tie_smallest(&prefill_logits)
     );
 }

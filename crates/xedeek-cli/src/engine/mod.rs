@@ -18,7 +18,6 @@ use xedeek_core::{
     HardwareProfileStore, ModelConfig, ModelSpec, VramCalibrationLookupStatus, XdgPaths,
 };
 use xedeek_engine::compiled::CompiledLoadOptions;
-use xedeek_engine::inkling::{InklingLoadOptions, InklingRunner};
 use xedeek_engine::mla_moe::MlaLoadOptions;
 use xedeek_engine::nemochonk::NemoChonkLoadOptions;
 use xedeek_engine::paged_causal::PagedCausalOptions;
@@ -552,15 +551,6 @@ impl EngineBuildContext<'_> {
                 ))
             }
             EngineRoute::ComposableTier1 => self.load_tier1_causal(caps),
-            EngineRoute::InklingSoL => Ok(Arc::new(ManagedCausalEngine::new(InklingRunner::load(
-                self.model_path,
-                &InklingLoadOptions {
-                    kernels_dir: self.kernels_dir,
-                    max_ctx: self.max_ctx,
-                    moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
-                    moe_min_k: self.spec.moe_min_k.unwrap_or(2),
-                },
-            )?))),
             EngineRoute::Compiled => Ok(Arc::new(CompiledRunner::load(
                 self.model_path,
                 &CompiledLoadOptions {
@@ -575,6 +565,8 @@ impl EngineBuildContext<'_> {
                     hot_order_cache_dir: Some(self.xdg.cache_dir.clone()),
                     cpu_threads: self.cpu_threads,
                     zero_host_kv: self.zero_host_kv,
+                    moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
+                    moe_min_k: self.spec.moe_min_k.unwrap_or(2),
                     ..CompiledLoadOptions::default()
                 },
             )?)),
@@ -1425,7 +1417,24 @@ mod tests {
     fn validate_draft_rejects_inkling_and_flash_next_external_dflash2() {
         let model = Path::new("/tmp/target-model");
         let draft = Path::new("/tmp/external-dflash2");
-        let ink_caps = caps_for_route(EngineRoute::InklingSoL);
+        let mut ink_cfg = ModelConfig {
+            num_hidden_layers: 4,
+            hidden_size: 2048,
+            num_attention_heads: 16,
+            num_key_value_heads: 4,
+            head_dim: 128,
+            ..ModelConfig::default()
+        };
+        ink_cfg.residual.attnres_block_size = 2;
+        ink_cfg.residual.loop_start_layer = 1;
+        ink_cfg.residual.loop_end_layer = 3;
+        ink_cfg.residual.loop_count = 2;
+        ink_cfg.moe.num_experts = 64;
+        ink_cfg.moe.num_experts_per_tok = 4;
+        ink_cfg.moe.moe_intermediate_size = 1024;
+        let ink_caps = ModelPlan::from_config(&ink_cfg)
+            .expect("inkling plan")
+            .effective_capabilities(EngineRoute::Compiled);
         let fn_caps = ModelPlan::from_config(&ModelConfig::qwen38_flash_next())
             .expect("flash-next plan")
             .effective_capabilities(EngineRoute::FlashNextSoL);
@@ -1493,7 +1502,6 @@ mod tests {
         let fn_caps = caps_for_route(EngineRoute::FlashNextSoL);
         let mla_caps = caps_for_route(EngineRoute::MlaSpecialized);
         let tier1_caps = caps_for_route(EngineRoute::ComposableTier1);
-        let ink_caps = caps_for_route(EngineRoute::InklingSoL);
         let compiled_caps = caps_for_route(EngineRoute::Compiled);
         let nc_caps = caps_for_route(EngineRoute::NemoChonkSpecialized);
 
@@ -1501,9 +1509,8 @@ mod tests {
         assert!(validate_zero_host_kv("m", "MLA-MoE", mla_caps, true, Some(dir)).is_ok());
         assert!(validate_zero_host_kv("m", "Tier1", tier1_caps, true, Some(dir)).is_ok());
         assert!(validate_zero_host_kv("m", "Compiled", compiled_caps, true, Some(dir)).is_ok());
-        assert!(validate_zero_host_kv("m", "Inkling", ink_caps, true, Some(dir)).is_err());
         assert!(validate_zero_host_kv("m", "NemoChonk", nc_caps, true, Some(dir)).is_err());
         assert!(validate_zero_host_kv("m", "FlashNext", fn_caps, true, None).is_err());
-        assert!(validate_zero_host_kv("m", "Inkling", ink_caps, false, None).is_ok());
+        assert!(validate_zero_host_kv("m", "NemoChonk", nc_caps, false, None).is_ok());
     }
 }
