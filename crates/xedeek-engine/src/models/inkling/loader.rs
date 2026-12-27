@@ -1,5 +1,6 @@
 //! Direct HuggingFace Safetensors 2-pass loader for real `Inkling-2-Mini`.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -24,6 +25,7 @@ use crate::model_loader::open_routed_checkpoint;
 use crate::moe::{
     load_routed_experts_pass, ExpertSeedPolicy, HotExpertSlices, RoutedExpertPassSpec,
 };
+use crate::prefix_cache::inkling_l1::{LoopedAttnResFingerprint, LoopedL1PrefixIndex};
 use crate::EngineError;
 
 use super::{
@@ -97,13 +99,26 @@ impl InklingRunner {
             + workspace_arena.total_allocated_bytes()) as u64;
 
         let active_vocab = cfg.active_lm_head_vocab as usize;
+        let moe_top_p = opts.moe_top_p.clamp(0.01, 1.0);
+        let moe_min_k = opts
+            .moe_min_k
+            .clamp(1, cfg.moe.num_experts_per_tok as usize);
+        let l1_fp = LoopedAttnResFingerprint::from_plan(
+            &model_name,
+            &plan,
+            &cfg,
+            (max_ctx, visits.len(), xedeek_l0::INKLING_SCONV_RING_SLOTS),
+            (moe_top_p, moe_min_k),
+        );
         let mut runner = Self {
             model_name,
             h_io_buf: PinnedHostBuffer::alloc_aligned(&ctx, (INKLING_BATCH_M + 2) * 4)?,
             h_logits_f32: PinnedHostBuffer::alloc_aligned(&ctx, active_vocab * 4)?,
+            h_l1_stage: None,
             runtime,
             catalog,
             cfg,
+            schedule: plan.schedule,
             max_ctx,
             attnres_block_size,
             load_ms: 0.0,
@@ -116,11 +131,11 @@ impl InklingRunner {
             layers,
             visits,
             ws,
-            moe_top_p: opts.moe_top_p.clamp(0.01, 1.0),
-            moe_min_k: opts
-                .moe_min_k
-                .clamp(1, cfg.moe.num_experts_per_tok as usize),
+            moe_top_p,
+            moe_min_k,
             moe_k_eff_calls: 0,
+            l1_index: LoopedL1PrefixIndex::new(l1_fp),
+            l1_snapshots: HashMap::new(),
         };
         runner.reset_state()?;
         runner.load_ms = t0.elapsed().as_secs_f64() * 1000.0;

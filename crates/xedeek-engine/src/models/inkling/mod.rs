@@ -5,9 +5,10 @@ pub(crate) mod loader;
 #[cfg(test)]
 mod offline_tests;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-use xedeek_core::arch::{AttnWindow, ModelPlan, ScheduleSpec, TokenMixerSpec};
+use xedeek_core::arch::{AttnWindow, ModelPlan, ResidualSpec, ScheduleSpec, TokenMixerSpec};
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
     DeviceArena, KernelCatalog, L0Context, L0Runtime, PinnedHostBuffer, INKLING_ATTNRES_MAX_BLOCKS,
@@ -16,9 +17,10 @@ use xedeek_l0::{
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::arena_upload::{define_arena_workspace, ArenaPlanner};
-use crate::causal_target::{CausalTarget, DevSlice, ExpertQuant};
+use crate::causal_target::{CausalTarget, DevSlice, ExpertQuant, PrefixRestore};
 use crate::linear_dispatch::LinearWeight;
 use crate::moe::{moe_meta_bytes, HotExpertSlices, DEV_HOT_META_SIZE_BYTES};
+use crate::prefix_cache::inkling_l1::{LoopedAttnResFingerprint, LoopedL1PrefixIndex};
 use crate::EngineError;
 
 pub(crate) const INKLING_UNPADDED_VOCAB: usize = 200_058;
@@ -134,23 +136,32 @@ pub(crate) struct InklingVisit {
     pub(crate) rings: InklingVisitRingSlices,
 }
 
+/// Lightweight host snapshot of Inkling's wrapping state (48-visit SConv rings + local SWA KV)
+/// enabling fast L1 prefix restoration on branched turns while keeping Global KV intact in VRAM.
+#[derive(Debug, Clone)]
+pub(crate) struct InklingL1Snapshot {
+    pub(crate) rings_bytes: Vec<u8>,
+    pub(crate) local_kv_bytes: Vec<u8>,
+}
+
 /// Pure Safe Rust `Inkling-2-Mini` Looped MoE runner.
 pub struct InklingRunner {
     pub(crate) model_name: String,
     pub(crate) runtime: L0Runtime,
     pub(crate) catalog: KernelCatalog,
     pub(crate) cfg: ModelConfig,
+    pub(crate) schedule: ScheduleSpec,
     pub(crate) max_ctx: usize,
     pub(crate) attnres_block_size: usize,
     pub(crate) load_ms: f64,
     pub(crate) vram_bytes: u64,
     pub(crate) weight_arena: DeviceArena,
-    #[expect(dead_code, reason = "owns resident Inkling Q8 KV slabs")]
     pub(crate) kv_arena: DeviceArena,
     pub(crate) workspace_arena: DeviceArena,
     pub(crate) h_embed_tokens: PinnedHostBuffer,
     pub(crate) h_io_buf: PinnedHostBuffer,
     pub(crate) h_logits_f32: PinnedHostBuffer,
+    pub(crate) h_l1_stage: Option<PinnedHostBuffer>,
     pub(crate) globals: InklingGlobals,
     pub(crate) layers: Vec<InklingLayerWeights>,
     pub(crate) visits: Vec<InklingVisit>,
@@ -158,6 +169,8 @@ pub struct InklingRunner {
     pub(crate) moe_top_p: f32,
     pub(crate) moe_min_k: usize,
     pub(crate) moe_k_eff_calls: u64,
+    pub(crate) l1_index: LoopedL1PrefixIndex,
+    pub(crate) l1_snapshots: HashMap<u64, InklingL1Snapshot>,
 }
 
 impl InklingRunner {
@@ -177,6 +190,21 @@ impl InklingRunner {
     #[must_use]
     pub const fn target_vram_bytes(&self) -> u64 {
         self.vram_bytes
+    }
+
+    /// Current architecture, loop-schedule, `AttnRes`, SWA/SConv, and MoE-routing L1 fingerprint.
+    #[must_use]
+    pub(crate) fn current_l1_fingerprint(&self) -> LoopedAttnResFingerprint {
+        LoopedAttnResFingerprint::new(
+            &self.model_name,
+            self.schedule,
+            ResidualSpec::AttnRes {
+                block_size: self.attnres_block_size as u32,
+            },
+            &self.cfg,
+            (self.max_ctx, self.visits.len(), INKLING_SCONV_RING_SLOTS),
+            (self.moe_top_p, self.moe_min_k),
+        )
     }
 }
 
@@ -216,6 +244,23 @@ impl CausalTarget for InklingRunner {
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {
         self.runtime.enter_idle().map_err(EngineError::from)
+    }
+
+    fn try_restore_prefix(
+        &mut self,
+        prompt_ids: &[i32],
+        max_restore_tokens: usize,
+        need_logits: bool,
+    ) -> Result<PrefixRestore, EngineError> {
+        self.try_restore_l1_prefix(prompt_ids, max_restore_tokens, need_logits)
+    }
+
+    fn save_prefix_checkpoint(&mut self, tokens: &[i32]) -> Result<(), EngineError> {
+        self.save_l1_checkpoint(tokens, false)
+    }
+
+    fn clear_prefix_cache(&mut self) {
+        self.clear_l1_prefix_cache();
     }
 }
 

@@ -193,3 +193,76 @@ fn inkling_modes_and_strict_boundaries() {
         ""
     );
 }
+
+#[test]
+fn inkling_l1_prefix_reuse_indexes_looped_attnres_and_validates_fingerprint() {
+    use crate::prefix_cache::inkling_l1::{
+        LoopedAttnResFingerprint, LoopedL1PrefixIndex, LoopedL1RestorePlan,
+    };
+
+    let h = InklingHarness::open();
+    let plan = ModelPlan::from_config(&h.cfg).unwrap();
+    let fp = LoopedAttnResFingerprint::from_plan(
+        "inkling-2-mini",
+        &plan,
+        &h.cfg,
+        (128, h.visits.len(), INKLING_SCONV_RING_SLOTS),
+        (1.0, 8),
+    );
+    let mut idx = LoopedL1PrefixIndex::new(fp);
+
+    let turn1: Vec<i32> = (10..50).collect();
+    idx.record_prefill(0, &turn1, Some(100));
+    let (root_id, ev) = idx.reserve_snapshot(&turn1, true).unwrap();
+    assert_eq!(ev, Vec::<u64>::new());
+    idx.record_decode(40, 100, 101);
+    idx.record_decode(41, 101, 102);
+
+    // Turn 2 multi-turn continuation reuses all 42 resident tokens at 0 ms (t2_cached = 42 > 0).
+    let mut turn2 = turn1.clone();
+    turn2.extend([100, 101, 102, 200, 201]);
+    let append_plan = idx.plan_restore(&turn2, turn2.len(), false, fp);
+    assert_eq!(
+        append_plan,
+        LoopedL1RestorePlan::LiveAppend { cached_tokens: 42 }
+    );
+    assert_eq!(idx.commit_restore(append_plan), Vec::<u64>::new());
+
+    // Bounded `<think>` strip within SConv (16) and SWA (64) intact window rewinds in place.
+    idx.record_prefill(42, &turn2[42..], Some(300));
+    let mut stripped = turn1.clone();
+    stripped.extend([500, 501]);
+    let rewind_plan = idx.plan_restore(&stripped, stripped.len(), false, fp);
+    assert_eq!(
+        rewind_plan,
+        LoopedL1RestorePlan::LiveRewind {
+            keep_tokens: 40,
+            discarded_tokens: 5,
+        }
+    );
+    assert_eq!(idx.commit_restore(rewind_plan), Vec::<u64>::new());
+
+    // After wrapping SConv ring (> 13 tokens beyond root), snapshot restore recovers pinned root.
+    idx.record_prefill(40, &(600..630).collect::<Vec<i32>>(), Some(700));
+    let snap_plan = idx.plan_restore(&stripped, stripped.len(), false, fp);
+    assert_eq!(
+        snap_plan,
+        LoopedL1RestorePlan::SnapshotRestore {
+            id: root_id,
+            cached_tokens: 40,
+        }
+    );
+
+    // Dynamic `moe_top_p` change alters fingerprint and invalidates L1 reuse cleanly.
+    let fp_pruned = LoopedAttnResFingerprint::from_plan(
+        "inkling-2-mini",
+        &plan,
+        &h.cfg,
+        (128, h.visits.len(), INKLING_SCONV_RING_SLOTS),
+        (0.85, 4),
+    );
+    assert_eq!(
+        idx.plan_restore(&stripped, stripped.len(), false, fp_pruned),
+        LoopedL1RestorePlan::Miss
+    );
+}

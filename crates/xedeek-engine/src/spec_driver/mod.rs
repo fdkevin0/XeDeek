@@ -2,7 +2,9 @@
 //! EAGLE-3, `NemoChonk`, and `flash_next` MTP runners: prompt-lookup / chain indexes,
 //! drafting helpers, lossless verification, and per-round adaptive-k / cooldown policy.
 
+pub(crate) mod coupled;
 pub(crate) mod mtp_k;
+pub use coupled::{CoupledSampler, CoupledSamplingMode, PenaltyHistoryRing, Philox4x32};
 pub(crate) use mtp_k::{DraftStepDecision, MtpAdaptiveKController, MtpDraftSession};
 
 use std::time::Instant;
@@ -10,7 +12,8 @@ use std::time::Instant;
 use crate::causal_target::{SpecDecodeConfig, SpeculativeStats, MAX_VERIFY_M};
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::policy::{
-    dflash2_survival_cutoff, AdaptiveKController, ChainLookupIndex, PromptLookupIndex,
+    dflash2_survival_cutoff, AdaptiveKController, AdaptiveKMode, ChainLookupIndex,
+    PromptLookupIndex, SpecGatePlan, SpecRuntimeGate, SpecRuntimeGateConfig,
     CHAIN_DEFAULT_MIN_MATCH_LEN,
 };
 use crate::EngineError;
@@ -345,6 +348,66 @@ pub(crate) fn verify_round(
     }
 }
 
+/// Lossless coupled verification of `batch[1..=k]` against Target top-k rows (`vvals`/`vids`)
+/// starting at `pos_before`, sharing [`CoupledSampler`]'s Philox RNG stream and
+/// [`PenaltyHistoryRing`] with draft proposal.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "per-round scratch buffers mirror verify_round"
+)]
+pub(crate) fn verify_round_coupled(
+    idx: &mut SpecIndexes<'_>,
+    pos_before: usize,
+    k: usize,
+    batch: &[i32; 8],
+    vvals: &[f32],
+    vids: &[i32],
+    ddists: &[DraftDist; 8],
+    coupled: &mut CoupledSampler,
+    recent: &mut Vec<i32>,
+    generated: &mut Vec<i32>,
+    max_new_tokens: usize,
+    stops: StopTokens<'_>,
+    mut cur_tok: i32,
+) -> Verified {
+    let (mut accepted, mut all_accepted, mut hit_eos) = (0usize, true, false);
+    for (i, &draft_tok) in batch[1..=k].iter().enumerate() {
+        let r = i * LM_VERIFY_TOPK;
+        let res = coupled.verify_from_topk(
+            pos_before + i,
+            &vvals[r..r + LM_VERIFY_TOPK],
+            &vids[r..r + LM_VERIFY_TOPK],
+            draft_tok,
+            &ddists[i],
+        );
+        idx.emit(generated, recent, true, res.token);
+        cur_tok = res.token;
+        accepted += usize::from(res.accepted);
+        hit_eos = stops.contains(res.token);
+        if !res.accepted || hit_eos || generated.len() >= max_new_tokens {
+            all_accepted = false;
+            break;
+        }
+    }
+    if all_accepted && generated.len() < max_new_tokens {
+        let r = k * LM_VERIFY_TOPK;
+        cur_tok = coupled.sample_from_topk(
+            pos_before + k,
+            &vvals[r..r + LM_VERIFY_TOPK],
+            &vids[r..r + LM_VERIFY_TOPK],
+        );
+        idx.emit(generated, recent, true, cur_tok);
+        hit_eos = stops.contains(cur_tok);
+    }
+    coupled.compact_history();
+    Verified {
+        accepted,
+        all_accepted,
+        hit_eos,
+        cur_tok,
+    }
+}
+
 /// One verified round as seen by the policy.
 /// Completed speculative round report passed to [`RoundPolicy::observe`] and
 /// [`SpecSession::on_spec_round_complete`].
@@ -359,11 +422,12 @@ pub(crate) struct RoundReport {
     pub verify_ms: f64,
 }
 
-/// Lookup cooldown and survival cutoff carried across rounds.
+/// Lookup cooldown, survival cutoff, and optional runtime ITL feedback gate carried across rounds.
 pub(crate) struct RoundPolicy {
     cooldown: usize,
     cutoff: f32,
     draft_conf: f32,
+    gate: Option<SpecRuntimeGate>,
 }
 
 impl RoundPolicy {
@@ -372,6 +436,38 @@ impl RoundPolicy {
             cooldown: 0,
             cutoff: draft_conf,
             draft_conf,
+            gate: None,
+        }
+    }
+
+    /// Creates a [`RoundPolicy`] paired with a [`SpecRuntimeGate`] for dynamic `K` shrinking
+    /// and negative-ROI circuit-breaking back to ordinary `M=1` decode.
+    pub(crate) fn with_gate(draft_conf: f32, gate: SpecRuntimeGate) -> Self {
+        Self {
+            cooldown: 0,
+            cutoff: draft_conf,
+            draft_conf,
+            gate: Some(gate),
+        }
+    }
+
+    /// Convenience constructor enabling clean-disable runtime gating for external drafters when
+    /// `mode != AdaptiveKMode::Off`.
+    pub(crate) fn for_external_drafter(draft_conf: f32, mode: AdaptiveKMode, max_k: usize) -> Self {
+        if mode == AdaptiveKMode::Off {
+            Self::new(draft_conf)
+        } else {
+            Self::with_gate(
+                draft_conf,
+                SpecRuntimeGate::new(SpecRuntimeGateConfig {
+                    max_k,
+                    min_k: 1,
+                    // External drafters (DFlash2/EAGLE-3) keep aux queues tied to target steps,
+                    // so circuit-breaking cleanly disables speculation for the rest of the request.
+                    cooldown_steps: 0,
+                    ..SpecRuntimeGateConfig::default()
+                }),
+            )
         }
     }
 
@@ -383,7 +479,33 @@ impl RoundPolicy {
         self.cutoff
     }
 
-    /// Feeds one round into `adaptive`, the cooldown/cutoff, and `stats` (lookup + draft counters).
+    /// Returns the runtime-gated draft cap (`None` when the circuit breaker requests ordinary
+    /// `M=1` decode, `Some(k)` otherwise).
+    #[must_use]
+    pub(crate) fn plan_max_k(&self, avail_k: usize) -> Option<usize> {
+        let Some(gate) = self.gate.as_ref() else {
+            return (avail_k > 0).then_some(avail_k);
+        };
+        match gate.plan(avail_k) {
+            SpecGatePlan::Draft { max_k, .. } if max_k > 0 => Some(max_k),
+            SpecGatePlan::Draft { .. } | SpecGatePlan::BypassToOrdinary => None,
+        }
+    }
+
+    /// Feeds one ordinary `M=1` decode step latency into the runtime feedback gate.
+    pub(crate) fn observe_ordinary_step(&mut self, step_ms: f64) {
+        if let Some(gate) = self.gate.as_mut() {
+            gate.observe_ordinary_step(step_ms);
+        }
+    }
+
+    /// Returns a reference to the attached [`SpecRuntimeGate`], if any.
+    #[cfg(test)]
+    pub(crate) fn gate(&self) -> Option<&SpecRuntimeGate> {
+        self.gate.as_ref()
+    }
+
+    /// Feeds one round into `adaptive`, the cooldown/cutoff, the runtime feedback gate, and `stats`.
     pub(crate) fn observe(
         &mut self,
         adaptive: &mut AdaptiveKController,
@@ -406,6 +528,9 @@ impl RoundPolicy {
                 r.verify_ms,
                 r.all_accepted,
             );
+            if let Some(gate) = self.gate.as_mut() {
+                gate.observe_spec_round(r.k, r.accepted, r.draft_ms, r.verify_ms);
+            }
             self.cutoff = dflash2_survival_cutoff(adaptive, r.planned_k, self.draft_conf);
         }
     }
@@ -431,6 +556,7 @@ pub(crate) struct DraftRoundCtx<'a, 'idx, 's> {
     pub(crate) stops: StopTokens<'s>,
     pub(crate) idx: &'a mut SpecIndexes<'idx>,
     pub(crate) sampler: Option<&'a mut TokenSampler>,
+    pub(crate) coupled: Option<&'a mut CoupledSampler>,
     pub(crate) recent: &'a [i32],
     pub(crate) batch: &'a mut [i32; MAX_VERIFY_M],
     pub(crate) ddists: &'a mut [DraftDist; MAX_VERIFY_M],
@@ -502,6 +628,16 @@ pub(crate) trait SpecSession {
         sampler: Option<&mut TokenSampler>,
         recent: &[i32],
     ) -> Result<i32, EngineError>;
+
+    /// Executes a target-only `M=1` decode step using [`CoupledSampler`] when coupled sampling is active.
+    fn decode_target_only_coupled(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        _coupled: &mut CoupledSampler,
+    ) -> Result<i32, EngineError> {
+        self.decode_target_only_step(cur_tok, pos, None, &[])
+    }
 
     /// Updates adaptive-K / controller state and session-specific counters after a verified round.
     fn on_spec_round_complete(&mut self, _report: &RoundReport, _stats: &mut SpeculativeStats) {}
@@ -653,6 +789,16 @@ impl<T: SpecTarget, D: SpecDrafter> SpecSession for SpecPair<T, D> {
         })
     }
 
+    fn decode_target_only_coupled(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        coupled: &mut CoupledSampler,
+    ) -> Result<i32, EngineError> {
+        let (argmax, logits) = self.target.decode_one(cur_tok, pos, true)?;
+        Ok(logits.map_or(argmax, |mut l| coupled.sample_full_logits(pos, &mut l)))
+    }
+
     fn on_spec_round_complete(&mut self, report: &RoundReport, stats: &mut SpeculativeStats) {
         record_draft_round_stats(stats, report.used_lookup, report.k, report.accepted);
         stats.k_choice_counts[report.k.min(stats.k_choice_counts.len() - 1)] += 1;
@@ -687,6 +833,40 @@ pub(crate) struct SpecLoopState<'a> {
     pub(crate) stats: &'a mut SpeculativeStats,
 }
 
+/// Mutable per-request decode state threaded through [`run_coupled_spec_loop`].
+pub(crate) struct CoupledSpecLoopState<'a> {
+    pub(crate) cur_tok: i32,
+    pub(crate) cur_pos: usize,
+    pub(crate) max_gen: usize,
+    pub(crate) stops: StopTokens<'a>,
+    pub(crate) coupled: &'a mut CoupledSampler,
+    pub(crate) recent: &'a mut Vec<i32>,
+    pub(crate) generated: &'a mut Vec<i32>,
+    pub(crate) stats: &'a mut SpeculativeStats,
+}
+
+enum ActiveSampler<'a> {
+    Legacy(Option<&'a mut TokenSampler>),
+    Coupled(&'a mut CoupledSampler),
+}
+
+impl ActiveSampler<'_> {
+    const fn is_greedy(&self) -> bool {
+        matches!(self, Self::Legacy(None))
+    }
+}
+
+struct CoreLoopState<'a> {
+    cur_tok: i32,
+    cur_pos: usize,
+    max_gen: usize,
+    stops: StopTokens<'a>,
+    sampler: ActiveSampler<'a>,
+    recent: &'a mut Vec<i32>,
+    generated: &'a mut Vec<i32>,
+    stats: &'a mut SpeculativeStats,
+}
+
 /// Termination reason returned by [`run_spec_loop`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SpecLoopOutcome {
@@ -706,7 +886,7 @@ struct SpecLoopScratch {
 fn execute_spec_burst<S, F>(
     session: &mut S,
     idx: &mut SpecIndexes<'_>,
-    state: &mut SpecLoopState<'_>,
+    state: &mut CoreLoopState<'_>,
     scratch: &mut SpecLoopScratch,
     (burst, mut round_draft_ms): (DraftedBurst, f64),
     on_batch: &mut F,
@@ -717,7 +897,7 @@ where
 {
     debug_assert!((1..MAX_VERIFY_M).contains(&burst.k));
     state.stats.draft_ms += round_draft_ms;
-    let greedy = state.sampler.is_none();
+    let greedy = state.sampler.is_greedy();
     let vm = burst.k + 1;
     let tv0 = Instant::now();
     session.verify_batch(
@@ -729,20 +909,37 @@ where
     )?;
     let gen_before = state.generated.len();
     let pos_before = state.cur_pos;
-    let v = verify_round(
-        idx,
-        burst.k,
-        &scratch.batch,
-        &scratch.vvals[..vm * LM_VERIFY_TOPK],
-        &scratch.vids[..vm * LM_VERIFY_TOPK],
-        &scratch.ddists,
-        state.sampler.as_deref_mut(),
-        state.recent,
-        state.generated,
-        state.max_gen,
-        state.stops,
-        state.cur_tok,
-    );
+    let v = match &mut state.sampler {
+        ActiveSampler::Legacy(smp) => verify_round(
+            idx,
+            burst.k,
+            &scratch.batch,
+            &scratch.vvals[..vm * LM_VERIFY_TOPK],
+            &scratch.vids[..vm * LM_VERIFY_TOPK],
+            &scratch.ddists,
+            smp.as_deref_mut(),
+            state.recent,
+            state.generated,
+            state.max_gen,
+            state.stops,
+            state.cur_tok,
+        ),
+        ActiveSampler::Coupled(coupled) => verify_round_coupled(
+            idx,
+            pos_before,
+            burst.k,
+            &scratch.batch,
+            &scratch.vvals[..vm * LM_VERIFY_TOPK],
+            &scratch.vids[..vm * LM_VERIFY_TOPK],
+            &scratch.ddists,
+            coupled,
+            state.recent,
+            state.generated,
+            state.max_gen,
+            state.stops,
+            state.cur_tok,
+        ),
+    };
     let mut round_verify_ms = ms_since(tv0);
     state.cur_tok = v.cur_tok;
     let emitted = state.generated.len() - gen_before;
@@ -795,7 +992,7 @@ where
 fn execute_target_only_step<S, F>(
     session: &mut S,
     idx: &mut SpecIndexes<'_>,
-    state: &mut SpecLoopState<'_>,
+    state: &mut CoreLoopState<'_>,
     max_ctx: usize,
     on_batch: &mut F,
 ) -> Result<bool, EngineError>
@@ -803,14 +1000,19 @@ where
     S: SpecSession,
     F: FnMut(&[i32]) -> bool,
 {
-    let greedy = state.sampler.is_none();
+    let greedy = state.sampler.is_greedy();
     let tv0 = Instant::now();
-    let next_tok = session.decode_target_only_step(
-        state.cur_tok,
-        state.cur_pos,
-        state.sampler.as_deref_mut(),
-        state.recent,
-    )?;
+    let next_tok = match &mut state.sampler {
+        ActiveSampler::Legacy(smp) => session.decode_target_only_step(
+            state.cur_tok,
+            state.cur_pos,
+            smp.as_deref_mut(),
+            state.recent,
+        )?,
+        ActiveSampler::Coupled(coupled) => {
+            session.decode_target_only_coupled(state.cur_tok, state.cur_pos, coupled)?
+        }
+    };
     let step_ms = ms_since(tv0);
     idx.emit(state.generated, state.recent, !greedy, next_tok);
     state.cur_tok = next_tok;
@@ -832,15 +1034,10 @@ where
     Ok(false)
 }
 
-/// Unified lossless speculative decoding loop shared across runners.
-///
-/// Consolidates yield checks, drafting, greedy/stochastic Leviathan verification (`verify_round`),
-/// primary + secondary stop-token truncation, target/draft commit & rollback sequencing,
-/// statistics accounting, and target-only `M=1` fallback.
-pub(crate) fn run_spec_loop<S, F, Y>(
+fn run_spec_loop_core<S, F, Y>(
     session: &mut S,
     idx: &mut SpecIndexes<'_>,
-    state: &mut SpecLoopState<'_>,
+    state: &mut CoreLoopState<'_>,
     mut on_batch: F,
     mut should_yield: Y,
 ) -> Result<SpecLoopOutcome, EngineError>
@@ -865,18 +1062,32 @@ where
 
         let rem_gen = state.max_gen - state.generated.len();
         let td0 = Instant::now();
-        let mut dctx = DraftRoundCtx {
-            cur_tok: state.cur_tok,
-            cur_pos: state.cur_pos,
-            rem_gen,
-            stops: state.stops,
-            idx,
-            sampler: state.sampler.as_deref_mut(),
-            recent: state.recent,
-            batch: &mut scratch.batch,
-            ddists: &mut scratch.ddists,
+        let history_mark = match &state.sampler {
+            ActiveSampler::Coupled(c) => Some(c.history_mark()),
+            ActiveSampler::Legacy(_) => None,
         };
-        let drafted = session.draft_round(&mut dctx)?;
+        let drafted = {
+            let (sampler, coupled) = match &mut state.sampler {
+                ActiveSampler::Legacy(s) => (s.as_deref_mut(), None),
+                ActiveSampler::Coupled(c) => (None, Some(&mut **c)),
+            };
+            let mut dctx = DraftRoundCtx {
+                cur_tok: state.cur_tok,
+                cur_pos: state.cur_pos,
+                rem_gen,
+                stops: state.stops,
+                idx,
+                sampler,
+                coupled,
+                recent: state.recent,
+                batch: &mut scratch.batch,
+                ddists: &mut scratch.ddists,
+            };
+            session.draft_round(&mut dctx)?
+        };
+        if let (Some(mark), ActiveSampler::Coupled(c)) = (history_mark, &mut state.sampler) {
+            c.rollback_history(mark);
+        }
         let round_draft_ms = ms_since(td0);
 
         let should_break = if let Some(burst) = drafted {
@@ -897,6 +1108,67 @@ where
     }
 
     Ok(SpecLoopOutcome::Finished)
+}
+
+/// Unified lossless speculative decoding loop shared across runners.
+///
+/// Consolidates yield checks, drafting, greedy/stochastic Leviathan verification (`verify_round`),
+/// primary + secondary stop-token truncation, target/draft commit & rollback sequencing,
+/// statistics accounting, and target-only `M=1` fallback.
+pub(crate) fn run_spec_loop<S, F, Y>(
+    session: &mut S,
+    idx: &mut SpecIndexes<'_>,
+    state: &mut SpecLoopState<'_>,
+    on_batch: F,
+    should_yield: Y,
+) -> Result<SpecLoopOutcome, EngineError>
+where
+    S: SpecSession,
+    F: FnMut(&[i32]) -> bool,
+    Y: FnMut() -> bool,
+{
+    let mut core = CoreLoopState {
+        cur_tok: state.cur_tok,
+        cur_pos: state.cur_pos,
+        max_gen: state.max_gen,
+        stops: state.stops,
+        sampler: ActiveSampler::Legacy(state.sampler.as_deref_mut()),
+        recent: state.recent,
+        generated: state.generated,
+        stats: state.stats,
+    };
+    let out = run_spec_loop_core(session, idx, &mut core, on_batch, should_yield)?;
+    (state.cur_tok, state.cur_pos) = (core.cur_tok, core.cur_pos);
+    Ok(out)
+}
+
+/// Runs the unified speculative loop with deterministic coupled sampling ([`CoupledSampler`]),
+/// automatically rolling back the shared [`PenaltyHistoryRing`] between draft and verify.
+pub(crate) fn run_coupled_spec_loop<S, F, Y>(
+    session: &mut S,
+    idx: &mut SpecIndexes<'_>,
+    state: &mut CoupledSpecLoopState<'_>,
+    on_batch: F,
+    should_yield: Y,
+) -> Result<SpecLoopOutcome, EngineError>
+where
+    S: SpecSession,
+    F: FnMut(&[i32]) -> bool,
+    Y: FnMut() -> bool,
+{
+    let mut core = CoreLoopState {
+        cur_tok: state.cur_tok,
+        cur_pos: state.cur_pos,
+        max_gen: state.max_gen,
+        stops: state.stops,
+        sampler: ActiveSampler::Coupled(state.coupled),
+        recent: state.recent,
+        generated: state.generated,
+        stats: state.stats,
+    };
+    let out = run_spec_loop_core(session, idx, &mut core, on_batch, should_yield)?;
+    (state.cur_tok, state.cur_pos) = (core.cur_tok, core.cur_pos);
+    Ok(out)
 }
 
 #[cfg(test)]

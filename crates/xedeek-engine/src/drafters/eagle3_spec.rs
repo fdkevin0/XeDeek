@@ -15,9 +15,9 @@ use crate::policy::{
     AdaptiveKController, ChainLookupIndex, PromptLookupIndex,
 };
 use crate::spec_driver::{
-    copy_recent_window, initial_recent, new_sampler, run_spec_loop, sample_or_argmax,
-    CommitAccounting, DraftRoundCtx, DraftedBurst, RoundPolicy, RoundReport, SpecIndexes,
-    SpecLoopState, SpecSession, VerifyCommit,
+    copy_recent_window, initial_recent, run_coupled_spec_loop, run_spec_loop, CommitAccounting,
+    CoupledSampler, CoupledSamplingMode, CoupledSpecLoopState, DraftRoundCtx, DraftedBurst,
+    RoundPolicy, RoundReport, SpecIndexes, SpecLoopState, SpecSession, VerifyCommit,
 };
 use crate::EngineError;
 
@@ -93,7 +93,11 @@ impl<'a> Eagle3SpecState<'a> {
                 cfg.draft_k,
                 8,
             )),
-            policy: RoundPolicy::new(cfg.draft_conf.clamp(0.0, 1.0)),
+            policy: RoundPolicy::for_external_drafter(
+                cfg.draft_conf.clamp(0.0, 1.0),
+                cfg.adaptive_k,
+                cfg.draft_k.min(7),
+            ),
             eagle_kv_pos,
             aux_in_queue: 1,
             history,
@@ -116,7 +120,20 @@ fn pick_eagle3_draft_token(
     survival: &mut f32,
 ) -> bool {
     let (win, cutoff) = (st.penalty_window, st.policy.cutoff());
-    if let Some(smp) = ctx.sampler.as_deref_mut() {
+    if let Some(coupled) = ctx.coupled.as_deref_mut() {
+        let (d_tok, dist) = coupled.draft_from_topk(ctx.cur_pos + step, &st.dvals, &st.dids);
+        if step >= 1
+            && cutoff > 0.0
+            && *survival * dflash2_step_concentration(&st.dvals, &st.dids, &dist) < cutoff
+        {
+            return false;
+        }
+        ctx.ddists[step] = dist;
+        ctx.batch[step + 1] = d_tok;
+        if cutoff > 0.0 {
+            *survival *= topk_token_unary_prob(&st.dvals, &st.dids, d_tok).clamp(0.0, 1.0);
+        }
+    } else if let Some(smp) = ctx.sampler.as_deref_mut() {
         let dist = smp.build_draft_dist_from_topk(&st.dvals, &st.dids, &st.draft_recent);
         if step >= 1
             && cutoff > 0.0
@@ -154,8 +171,10 @@ fn eagle3_draft_round<T: Eagle3Target>(
     if max_k < 1 {
         return Ok(None);
     }
-    let greedy = ctx.sampler.is_none();
-    let max_rem = ctx.rem_gen.min(max_k);
+    let greedy = ctx.sampler.is_none() && ctx.coupled.is_none();
+    let Some(max_rem) = st.policy.plan_max_k(ctx.rem_gen.min(max_k)) else {
+        return Ok(None);
+    };
     if st.policy.lookup_ready() {
         let k = ctx.idx.lookup_draft(
             st.max_draft_k,
@@ -308,7 +327,19 @@ impl<T: Eagle3Target> SpecSession for (&mut T, Eagle3SpecState<'_>) {
         recent: &[i32],
     ) -> Result<i32, EngineError> {
         let (nt, nl) = self.0.eagle3_decode_one(cur_tok, pos, sampler.is_some())?;
-        Ok(sample_or_argmax(sampler, nt, nl, recent))
+        Ok(crate::spec_driver::sample_or_argmax(
+            sampler, nt, nl, recent,
+        ))
+    }
+
+    fn decode_target_only_coupled(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        coupled: &mut CoupledSampler,
+    ) -> Result<i32, EngineError> {
+        let (nt, nl) = self.0.eagle3_decode_one(cur_tok, pos, true)?;
+        Ok(nl.map_or(nt, |mut l| coupled.sample_full_logits(pos, &mut l)))
     }
 
     fn on_spec_round_complete(&mut self, report: &RoundReport, stats: &mut SpeculativeStats) {
@@ -317,11 +348,12 @@ impl<T: Eagle3Target> SpecSession for (&mut T, Eagle3SpecState<'_>) {
 
     fn on_target_only_step(
         &mut self,
-        _step_ms: f64,
+        step_ms: f64,
         emitted_tok: i32,
         _pos_after: usize,
         _stats: &mut SpeculativeStats,
     ) {
+        self.1.policy.observe_ordinary_step(step_ms);
         self.1.history.push(emitted_tok);
     }
 }
@@ -342,10 +374,16 @@ pub(crate) fn run_eagle3_speculative<T: Eagle3Target>(
     let (mut cur_tok, cached_tokens, restore_ms) =
         (prefill.cur_tok, prefill.cached_tokens, prefill.restore_ms);
 
-    let mut sampler = new_sampler(req);
+    let mut coupled = (!greedy).then(|| {
+        CoupledSampler::new(
+            req.sampling.clone(),
+            CoupledSamplingMode::GumbelMax,
+            prompt_ids,
+        )
+    });
     let mut recent = initial_recent(prompt_ids, &req.sampling, 0);
-    if let (Some(smp), Some(mut l)) = (sampler.as_mut(), prefill.logits_opt) {
-        cur_tok = smp.sample(&mut l, &recent);
+    if let (Some(c), Some(mut l)) = (coupled.as_mut(), prefill.logits_opt) {
+        cur_tok = c.sample_full_logits(prompt_ids.len().saturating_sub(1), &mut l);
         recent.push(cur_tok);
     }
 
@@ -384,17 +422,31 @@ pub(crate) fn run_eagle3_speculative<T: Eagle3Target>(
             history,
         ),
     );
-    let mut loop_state = SpecLoopState {
-        cur_tok,
-        cur_pos: prompt_ids.len(),
-        max_gen,
-        stops: req.stop_tokens(),
-        sampler: sampler.as_mut(),
-        recent: &mut recent,
-        generated: &mut generated,
-        stats: &mut stats,
-    };
-    let _ = run_spec_loop(&mut session, &mut idx, &mut loop_state, on_batch, || false)?;
+    if let Some(c) = coupled.as_mut() {
+        let mut loop_state = CoupledSpecLoopState {
+            cur_tok,
+            cur_pos: prompt_ids.len(),
+            max_gen,
+            stops: req.stop_tokens(),
+            coupled: c,
+            recent: &mut recent,
+            generated: &mut generated,
+            stats: &mut stats,
+        };
+        let _ = run_coupled_spec_loop(&mut session, &mut idx, &mut loop_state, on_batch, || false)?;
+    } else {
+        let mut loop_state = SpecLoopState {
+            cur_tok,
+            cur_pos: prompt_ids.len(),
+            max_gen,
+            stops: req.stop_tokens(),
+            sampler: None,
+            recent: &mut recent,
+            generated: &mut generated,
+            stats: &mut stats,
+        };
+        let _ = run_spec_loop(&mut session, &mut idx, &mut loop_state, on_batch, || false)?;
+    }
     stats.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
     stats.k_choice_counts = session.1.k_choice_counts();
     Ok(CustomSpecOutput {

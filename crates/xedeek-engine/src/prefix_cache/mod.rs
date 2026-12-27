@@ -1,7 +1,9 @@
 //! Cross-request 2-tier (L1 VRAM in-place + L2 NVMe `DirectBlockIo`) prefix cache manager
 //! (`PrefixCacheManager`), backed by [`crate::kv::NvmePrefixStore`] and [`store::PrefixCacheHost`].
 
+pub(crate) mod inkling_l1;
 pub(crate) mod probe;
+pub(crate) mod rewind;
 pub(crate) mod store;
 mod transfer;
 
@@ -15,9 +17,13 @@ use xedeek_runtime::api::{MultimodalSpanKey, PromptCachePlan};
 
 use crate::kv::nvme::spans_for_prefix;
 use crate::kv::nvme_cache::NvmeStateCache;
+use crate::kv::PrefixHash;
 use crate::EngineError;
-use probe::eval_l1_match;
 pub(crate) use probe::PrefixCacheProbe;
+#[cfg(test)]
+use rewind::eval_l1_match;
+pub use rewind::RewindKeepConfig;
+use rewind::{eval_l1_rewind_decision, lcp_with_spans, L1ResidentView, L1RewindDecision};
 use store::{
     compute_state_layout, finalize_staged_checkpoint, load_nvme_snapshot, match_nvme_meta,
     PrefixCacheHost, PrefixSnapshot, StagedSnapshot, MIN_EXACT_PREFIX_LEN,
@@ -31,8 +37,12 @@ const MAX_RECENT_PROMPTS: usize = 8;
 /// Runtime telemetry counters for [`PrefixCacheManager`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrefixCacheStats {
-    /// Cumulative L1 VRAM in-place reuse hits.
+    /// Cumulative L1 VRAM in-place reuse hits (including `l1_rewinds`).
     pub l1_hits: u64,
+    /// Cumulative L1 in-place `rewind_keep` fast-path hits (zero D2H/NVMe park copy).
+    pub l1_rewinds: u64,
+    /// Token length of the pinned shared conversation root checkpoint (`0` if unpinned).
+    pub pinned_root_tokens: usize,
     /// Cumulative L2 NVMe `DirectBlockIo` hits.
     pub l2_hits: u64,
     /// Current number of entries indexed in L2 NVMe SSD.
@@ -49,43 +59,6 @@ pub struct PrefixCacheStats {
     pub l2_prefetch_hits: u64,
 }
 
-/// Computes the longest common prefix length of two prompts, clamped at the first mismatched
-/// multimodal span offset so two different images of identical resolution never share an LCP.
-#[must_use]
-fn lcp_with_spans(
-    prev_ids: &[i32],
-    prev_spans: &[MultimodalSpanKey],
-    query_ids: &[i32],
-    query_spans: &[MultimodalSpanKey],
-) -> usize {
-    let mut lcp = prev_ids
-        .iter()
-        .zip(query_ids.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut pi = prev_spans.iter().filter(|s| s.token_offset < lcp);
-    let mut qi = query_spans.iter().filter(|s| s.token_offset < lcp);
-    loop {
-        match (pi.next(), qi.next()) {
-            (Some(p), Some(q)) if p == q => {}
-            (Some(p), Some(q)) => {
-                lcp = lcp.min(p.token_offset.min(q.token_offset));
-                break;
-            }
-            (Some(p), None) => {
-                lcp = lcp.min(p.token_offset);
-                break;
-            }
-            (None, Some(q)) => {
-                lcp = lcp.min(q.token_offset);
-                break;
-            }
-            (None, None) => break,
-        }
-    }
-    lcp
-}
-
 /// Manages 2-tier L1 VRAM in-place sequence reuse and L2 NVMe `DirectBlockIo` persistence.
 pub struct PrefixCacheManager {
     nvme: NvmeStateCache,
@@ -97,7 +70,10 @@ pub struct PrefixCacheManager {
     l1_prompt_len: usize,
     l1_next_argmax: Option<i32>,
     recent_prompts: VecDeque<(Vec<i32>, Vec<MultimodalSpanKey>)>,
+    pinned_root: Option<(PrefixHash, usize)>,
+    rewind_cfg: RewindKeepConfig,
     l1_hits: u64,
+    l1_rewinds: u64,
     l2_hits: u64,
 }
 
@@ -117,10 +93,12 @@ impl PrefixCacheManager {
             host.model_fingerprint(q3a_path.as_ref()),
         )?;
         let meta = host.cache_meta();
+        let can_rewind = meta.num_gdn_layers == 0 && !meta.has_ple;
         let probe = Arc::new(PrefixCacheProbe::new(
             nvme.clone_handle(),
             meta.prefill_plan,
             meta.max_ctx,
+            can_rewind,
         ));
         let mut stage = None;
         if nvme.enabled() {
@@ -143,7 +121,10 @@ impl PrefixCacheManager {
             l1_prompt_len: 0,
             l1_next_argmax: None,
             recent_prompts: VecDeque::with_capacity(MAX_RECENT_PROMPTS),
+            pinned_root: None,
+            rewind_cfg: RewindKeepConfig::default(),
             l1_hits: 0,
+            l1_rewinds: 0,
             l2_hits: 0,
         })
     }
@@ -178,6 +159,64 @@ impl PrefixCacheManager {
         self.probe.clear_l1();
     }
 
+    /// Pins the shared conversation root checkpoint `(tokens, spans)` against L2 NVMe TTL/H-GDSF
+    /// eviction so multi-turn leaf checkpoints never evict a long shared system prompt.
+    ///
+    /// Replaces any previously pinned root cleanly; returns `false` if `tokens` is shorter than
+    /// `MIN_EXACT_PREFIX_LEN`.
+    pub fn pin_root_prefix(&mut self, tokens: &[i32], spans: &[MultimodalSpanKey]) -> bool {
+        if tokens.len() < MIN_EXACT_PREFIX_LEN {
+            return false;
+        }
+        let prefix_spans = spans_for_prefix(spans, tokens.len());
+        let hash =
+            PrefixHash::compute_with_multimodal(self.nvme.fingerprint(), tokens, &prefix_spans);
+        self.pinned_root = Some((hash, tokens.len()));
+        if let Some(store) = self.nvme.store() {
+            store.set_pinned_root(Some(hash));
+        }
+        true
+    }
+
+    /// Pins the system-prompt root declared by `plan.sys_prefix_len` when present in `prompt_ids`.
+    #[cfg(test)]
+    pub fn pin_root_for_plan(
+        &mut self,
+        prompt_ids: &[i32],
+        spans: &[MultimodalSpanKey],
+        plan: &PromptCachePlan,
+    ) -> bool {
+        if plan.sys_prefix_len < MIN_EXACT_PREFIX_LEN || plan.sys_prefix_len > prompt_ids.len() {
+            return false;
+        }
+        self.pin_root_prefix(&prompt_ids[..plan.sys_prefix_len], spans)
+    }
+
+    /// Clears any pinned root checkpoint so it becomes eligible for normal L2 eviction.
+    pub fn unpin_root_prefix(&mut self) {
+        self.pinned_root = None;
+        if let Some(store) = self.nvme.store() {
+            store.set_pinned_root(None);
+        }
+    }
+
+    /// Token length of the currently pinned conversation root (`0` if unpinned).
+    #[must_use]
+    pub const fn pinned_root_tokens(&self) -> usize {
+        match self.pinned_root {
+            Some((_, len)) => len,
+            None => 0,
+        }
+    }
+
+    /// Clears L1 residency, unpins any pinned root, clears recent prompts, and flushes L2 NVMe.
+    pub fn clear_cache_state(&mut self) {
+        self.invalidate_l1();
+        self.unpin_root_prefix();
+        self.recent_prompts.clear();
+        self.flush_nvme();
+    }
+
     /// Flushes any pending async L2 NVMe writes to disk.
     pub fn flush_nvme(&self) {
         self.nvme.flush();
@@ -188,6 +227,8 @@ impl PrefixCacheManager {
     pub fn stats(&self) -> PrefixCacheStats {
         let mut s = PrefixCacheStats {
             l1_hits: self.l1_hits,
+            l1_rewinds: self.l1_rewinds,
+            pinned_root_tokens: self.pinned_root_tokens(),
             l2_hits: self.l2_hits,
             ..Default::default()
         };
@@ -283,7 +324,8 @@ impl PrefixCacheManager {
         })
     }
 
-    /// Finds the longest L1 VRAM or L2 NVMe prefix match for `(prompt_ids, spans)` and restores into `slot`.
+    /// Finds the longest L1 VRAM (exact/append or in-place `rewind_keep`) or L2 NVMe prefix
+    /// match for `(prompt_ids, spans)` and restores into `slot`.
     pub(crate) fn lookup_and_restore_slot(
         &mut self,
         mut host: impl PrefixCacheHost,
@@ -294,18 +336,28 @@ impl PrefixCacheManager {
         allow_l1: bool,
     ) -> Result<CacheLookupOutcome, EngineError> {
         let plan = host.cache_meta().prefill_plan;
-        let compatible = plan.accepts_resident(
-            self.l1_prompt_len,
-            self.l1_resident_tokens.len(),
-            prompt_ids.len(),
-        );
-        let l1 = self.take_l1_match(
-            prompt_ids,
-            spans,
-            need_logits,
-            allow_l1 && slot == 0 && compatible,
-        );
-        let l1_len = l1.cached_tokens;
+        let l1_decision = {
+            let view = L1ResidentView {
+                tokens: &self.l1_resident_tokens,
+                spans: &self.l1_resident_spans,
+                prompt_len: self.l1_prompt_len,
+                next_argmax: self.l1_next_argmax,
+            };
+            eval_l1_rewind_decision(
+                &view,
+                (prompt_ids, spans),
+                plan,
+                self.rewind_cfg,
+                need_logits,
+                allow_l1 && slot == 0,
+                |res_len, keep_len| host.can_rewind_l1_in_place(res_len, keep_len),
+            )
+        };
+        // Consuming slot 0 invalidates the previous L1 mapping before any fallible restore or prefill.
+        if allow_l1 && slot == 0 {
+            self.invalidate_l1();
+        }
+        let l1_len = l1_decision.cached_tokens();
 
         if prompt_ids.len() > l1_len && prompt_ids.len() >= MIN_EXACT_PREFIX_LEN {
             let nvme_meta =
@@ -325,10 +377,32 @@ impl PrefixCacheManager {
             }
         }
 
-        if l1_len > 0 {
-            self.l1_hits += 1;
-            host.on_l1_hit(l1_len);
-            return Ok(l1);
+        match l1_decision {
+            L1RewindDecision::ExactOrAppend {
+                cached_tokens,
+                exact_next_token,
+            } => {
+                self.l1_hits += 1;
+                host.on_l1_hit(cached_tokens);
+                return Ok(CacheLookupOutcome {
+                    cache_tier: 1,
+                    cached_tokens,
+                    restore_ms: 0.0,
+                    exact_next_token,
+                });
+            }
+            L1RewindDecision::RewindInPlace { keep_tokens, .. } => {
+                host.rewind_l1_in_place(keep_tokens)?;
+                self.l1_hits += 1;
+                self.l1_rewinds += 1;
+                return Ok(CacheLookupOutcome {
+                    cache_tier: 1,
+                    cached_tokens: keep_tokens,
+                    restore_ms: 0.0,
+                    exact_next_token: None,
+                });
+            }
+            L1RewindDecision::Miss => {}
         }
 
         host.reset_for_miss(slot, allow_l1)?;
@@ -414,6 +488,7 @@ impl PrefixCacheManager {
 
     /// Taking slot zero for a request consumes the previous mapping before any
     /// fallible restore or prefill can overwrite it. Only completion publishes a new one.
+    #[cfg(test)]
     fn take_l1_match(
         &mut self,
         prompt_ids: &[i32],
@@ -456,6 +531,7 @@ mod tests {
             nvme.clone_handle(),
             PrefillPlan::Chunked(512),
             4096,
+            false,
         ));
         PrefixCacheManager {
             nvme,
@@ -466,7 +542,10 @@ mod tests {
             l1_prompt_len: 0,
             l1_next_argmax: None,
             recent_prompts: VecDeque::new(),
+            pinned_root: None,
+            rewind_cfg: RewindKeepConfig::default(),
             l1_hits: 0,
+            l1_rewinds: 0,
             l2_hits: 0,
         }
     }
@@ -597,7 +676,8 @@ mod tests {
     fn prefix_cache_probe_matches_l2_nvme_without_mutating_hit_counters() {
         let dir = tempfile::tempdir().expect("tempdir");
         let nvme = NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, "probe-fp".into()).unwrap();
-        let probe = PrefixCacheProbe::new(nvme.clone_handle(), PrefillPlan::Chunked(512), 4096);
+        let probe =
+            PrefixCacheProbe::new(nvme.clone_handle(), PrefillPlan::Chunked(512), 4096, false);
         let span_a = span(4, 4, 0x11);
         let span_b = span(4, 4, 0x22);
         let span_c = span(PROMPT.len() + 2, 4, 0x33);
@@ -621,5 +701,223 @@ mod tests {
         assert_eq!(probe.match_len(&PROMPT, &[span_b], false), 0);
         assert_eq!(probe.match_len(&PROMPT, &[], false), 0);
         assert_eq!(nvme.store().unwrap().hits(), 0);
+    }
+
+    fn store_sized_nvme_entry(cache: &NvmeStateCache, tokens: &[i32], byte_val: u8, bytes: usize) {
+        let meta =
+            crate::kv::DiskCheckpointMeta::new(cache.fingerprint(), tokens.to_vec(), bytes as u64);
+        cache.store().unwrap().store_async(
+            meta,
+            Some(Arc::new(vec![byte_val; bytes])),
+            bytes,
+            None,
+        );
+    }
+
+    #[test]
+    fn root_pinning_protects_shared_system_prompt_against_leaf_eviction_and_unpins_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Disk quota ~2.5 MiB: holds ~2 unique 1 MiB checkpoints at a time.
+        let nvme =
+            NvmeStateCache::open(Some(dir.path()), 2.5 / 1024.0, 24.0, "pin-fp".into()).unwrap();
+        let probe = Arc::new(PrefixCacheProbe::new(
+            nvme.clone_handle(),
+            PrefillPlan::Chunked(512),
+            4096,
+            true,
+        ));
+        let mut mgr = PrefixCacheManager {
+            nvme: nvme.clone_handle(),
+            probe,
+            stage: None,
+            l1_resident_tokens: Vec::new(),
+            l1_resident_spans: Vec::new(),
+            l1_prompt_len: 0,
+            l1_next_argmax: None,
+            recent_prompts: VecDeque::new(),
+            pinned_root: None,
+            rewind_cfg: RewindKeepConfig::default(),
+            l1_hits: 0,
+            l1_rewinds: 0,
+            l2_hits: 0,
+        };
+
+        let root: Vec<i32> = (100..132).collect();
+        let mut leaf1 = root.clone();
+        leaf1.extend(1..20);
+        let mut leaf2 = root.clone();
+        leaf2.extend(50..70);
+        let mut leaf3 = root.clone();
+        leaf3.extend(90..110);
+
+        let plan = PromptCachePlan {
+            sys_prefix_len: root.len(),
+            allow_nvme_spill: true,
+            ..PromptCachePlan::default()
+        };
+        assert!(mgr.pin_root_for_plan(&leaf1, &[], &plan));
+        assert_eq!(mgr.stats().pinned_root_tokens, root.len());
+
+        // Store pinned root + 3 distinct 1 MiB leaf checkpoints exceeding the 2.5 MiB cap.
+        store_sized_nvme_entry(&nvme, &root, 0x11, 1024 * 1024);
+        nvme.flush();
+        store_sized_nvme_entry(&nvme, &leaf1, 0x22, 1024 * 1024);
+        nvme.flush();
+        store_sized_nvme_entry(&nvme, &leaf2, 0x33, 1024 * 1024);
+        nvme.flush();
+        store_sized_nvme_entry(&nvme, &leaf3, 0x44, 1024 * 1024);
+        nvme.flush();
+
+        // Pinned root MUST survive all leaf evictions while older leaf1/leaf2 are reclaimed.
+        assert!(nvme.has_exact(&root, &[], false));
+        assert!(!nvme.has_exact(&leaf1, &[], false));
+
+        // Replacing pin with leaf3 + explicit GC unpins root; clear_cache_state clears pin cleanly.
+        assert!(mgr.pin_root_prefix(&leaf3, &[]));
+        assert_eq!(mgr.pinned_root_tokens(), leaf3.len());
+        mgr.clear_cache_state();
+        assert_eq!(mgr.pinned_root_tokens(), 0);
+        assert_eq!(nvme.store().unwrap().pinned_root(), None);
+    }
+
+    struct RewindProbeHost {
+        cfg: xedeek_core::ModelConfig,
+        can_rewind: bool,
+        rewound_to: Vec<usize>,
+        misses: usize,
+        l1_hits: usize,
+    }
+
+    impl PrefixCacheHost for &mut RewindProbeHost {
+        fn cache_meta(&self) -> store::HostCacheMeta<'_> {
+            store::HostCacheMeta {
+                config: &self.cfg,
+                kv_quant: xedeek_core::quant::kv_q4::KvQuantMode::Q8_0,
+                num_gdn_layers: usize::from(!self.can_rewind),
+                has_ple: false,
+                max_ctx: 4096,
+                qsa_vram_cap_tokens: 4096,
+                prefill_plan: PrefillPlan::Chunked(512),
+                slot0_qsa_k_idx: &[],
+            }
+        }
+        fn model_fingerprint(&self, _: &Path) -> String {
+            "rewind-host".into()
+        }
+        fn slot_meta(&self, _: usize) -> store::SlotTransferMeta<'_> {
+            unreachable!("no NVMe D2H/H2D should occur on L1 rewind fast path")
+        }
+        fn state_transfer_mut(
+            &mut self,
+        ) -> (
+            &mut xedeek_l0::L0Runtime,
+            &mut xedeek_l0::DeviceArena,
+            &mut [crate::kv::paged::QsaLayerKvBuffers],
+        ) {
+            unreachable!("no GPU DMA should occur on L1 rewind fast path")
+        }
+        fn on_l1_hit(&mut self, _: usize) {
+            self.l1_hits += 1;
+        }
+        fn can_rewind_l1_in_place(&self, resident: usize, keep: usize) -> bool {
+            self.can_rewind && keep < resident
+        }
+        fn rewind_l1_in_place(&mut self, keep_tokens: usize) -> Result<(), EngineError> {
+            self.rewound_to.push(keep_tokens);
+            Ok(())
+        }
+        fn reset_for_miss(&mut self, _: usize, _: bool) -> Result<(), EngineError> {
+            self.misses += 1;
+            Ok(())
+        }
+        fn sync_gdn_rec_to_primary(&mut self) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn read_host_kv_overflow(
+            &mut self,
+            _: usize,
+            _: usize,
+            _: (usize, usize),
+            _: (usize, usize),
+            _: (usize, usize, usize, usize),
+            _: impl FnOnce(&[u8], &[u8], &[u8], &[u8]),
+        ) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn extract_hot_sketch(&self, _: usize) -> Vec<u16> {
+            Vec::new()
+        }
+        fn prepare_restore_kv_backing(
+            &mut self,
+            _: usize,
+            _: usize,
+            _: bool,
+        ) -> Result<(bool, Vec<i32>), EngineError> {
+            Ok((false, Vec::new()))
+        }
+        fn write_host_kv_overflow(
+            &mut self,
+            _: usize,
+            _: usize,
+            _: (usize, usize),
+            _: (usize, usize),
+            _: [&[u8]; 4],
+        ) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn finish_restore_metadata(
+            &mut self,
+            _: usize,
+            _: [i32; 2],
+            _: (usize, usize),
+            _: &[u16],
+            _: bool,
+        ) -> Result<(), EngineError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn lookup_and_restore_uses_rewind_keep_in_place_without_nvme_copy() {
+        let mut cache = memory_only_cache();
+        let shared: Vec<i32> = (1..129).collect();
+        let think_suffix: Vec<i32> = (9000..9032).collect();
+        cache.record_l1_resident(&shared, &[], &think_suffix, Some(77));
+
+        let mut turn2 = shared.clone();
+        turn2.extend(500..520);
+        let mut host = RewindProbeHost {
+            cfg: xedeek_core::ModelConfig::default(),
+            can_rewind: true,
+            rewound_to: Vec::new(),
+            misses: 0,
+            l1_hits: 0,
+        };
+        let out = cache
+            .lookup_and_restore(&mut host, &turn2, &[], false)
+            .unwrap();
+        assert_eq!(
+            (out.cache_tier, out.cached_tokens, out.exact_next_token),
+            (1, 128, None)
+        );
+        assert_eq!(host.rewound_to, vec![128]);
+        assert_eq!(host.misses, 0);
+        assert_eq!((cache.stats().l1_hits, cache.stats().l1_rewinds), (1, 1));
+
+        // Non-rewindable GDN host must miss and invoke `reset_for_miss` instead of corrupting state.
+        cache.record_l1_resident(&shared, &[], &think_suffix, Some(77));
+        let mut gdn_host = RewindProbeHost {
+            cfg: xedeek_core::ModelConfig::default(),
+            can_rewind: false,
+            rewound_to: Vec::new(),
+            misses: 0,
+            l1_hits: 0,
+        };
+        let miss = cache
+            .lookup_and_restore(&mut gdn_host, &turn2, &[], false)
+            .unwrap();
+        assert_eq!((miss.cache_tier, miss.cached_tokens), (0, 0));
+        assert_eq!(gdn_host.misses, 1);
+        assert_eq!(gdn_host.rewound_to, Vec::<usize>::new());
     }
 }

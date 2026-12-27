@@ -37,6 +37,7 @@ pub mod host_memory;
 pub(crate) mod hot_order;
 pub mod makespan;
 pub mod residency;
+pub mod spec_gate;
 pub mod spec_roofline;
 
 pub use adaptive_k::{AdaptiveKConfig, AdaptiveKController, AdaptiveKMode, MedianRing};
@@ -56,6 +57,7 @@ pub use residency::{
     ExpertResidencyConfig, ExpertResidencyTracker, LayerResidencyStats, SwapDecision,
     QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS,
 };
+pub use spec_gate::{SpecGatePlan, SpecGateState, SpecRuntimeGate, SpecRuntimeGateConfig};
 pub use spec_roofline::{
     estimate_active_and_total_bytes, estimate_active_and_total_bytes_for_dtype,
     evaluate_spec_roofline, SpecRooflineInput, SpecRooflineVerdict, SpecStrategy,

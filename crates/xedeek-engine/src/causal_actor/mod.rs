@@ -185,7 +185,9 @@ impl<T: CausalTarget> SpecSession for CausalDFlashSession<'_, T> {
             return Ok(None);
         }
         let greedy = ctx.sampler.is_none();
-        let max_rem = ctx.rem_gen.min(max_k);
+        let Some(max_rem) = self.policy.plan_max_k(ctx.rem_gen.min(max_k)) else {
+            return Ok(None);
+        };
         let mut k = 0usize;
         if self.policy.lookup_ready() {
             k = ctx.idx.lookup_draft(
@@ -287,6 +289,16 @@ impl<T: CausalTarget> SpecSession for CausalDFlashSession<'_, T> {
 
     fn on_spec_round_complete(&mut self, report: &RoundReport, stats: &mut SpeculativeStats) {
         self.policy.observe(self.adaptive, stats, report);
+    }
+
+    fn on_target_only_step(
+        &mut self,
+        step_ms: f64,
+        _emitted_tok: i32,
+        _pos_after: usize,
+        _stats: &mut SpeculativeStats,
+    ) {
+        self.policy.observe_ordinary_step(step_ms);
     }
 
     fn on_yield(&mut self, _cur_pos: usize) {
@@ -471,7 +483,7 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
         dflash2: &mut spec.dflash2,
         aux_layers: &spec.aux_layers,
         adaptive: &mut spec.adaptive,
-        policy: RoundPolicy::new(spec.cfg.draft_conf),
+        policy: RoundPolicy::for_external_drafter(spec.cfg.draft_conf, spec.cfg.adaptive_k, max_dk),
         target_max_ctx,
         draft_max_ctx,
         max_dk,

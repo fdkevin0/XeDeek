@@ -92,6 +92,8 @@ pub use policy::{
     compute_auto_vram_cap_bytes, plan_nonuniform_hot_caps, CALIBRATED_MIN_VRAM_RESERVE_BYTES,
     DEFAULT_VRAM_HEADROOM_BYTES, MIN_VRAM_DRIVER_RESERVE_BYTES, QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS,
 };
+pub use prefix_cache::RewindKeepConfig;
+pub use spec_driver::{CoupledSampler, CoupledSamplingMode, PenaltyHistoryRing, Philox4x32};
 pub use telemetry::{OpClass, OpProfileEntry, OpProfileReport, PleCacheStats};
 
 use crate::kv::KvError;

@@ -5,36 +5,10 @@ use std::sync::{Mutex, PoisonError};
 
 use xedeek_runtime::api::MultimodalSpanKey;
 
+use super::rewind::{eval_l1_rewind_decision, L1ResidentView, RewindKeepConfig};
 use super::store::{match_nvme_meta, MIN_EXACT_PREFIX_LEN};
-use crate::kv::nvme::spans_match_prefix;
 use crate::kv::nvme_cache::NvmeStateCache;
 use crate::kv::PrefillPlan;
-
-/// Evaluates whether the L1 resident sequence matches `(prompt_ids, query_spans)` without mutating state.
-#[must_use]
-pub(crate) fn eval_l1_match(
-    resident_tokens: &[i32],
-    resident_spans: &[MultimodalSpanKey],
-    resident_next_argmax: Option<i32>,
-    prompt_ids: &[i32],
-    query_spans: &[MultimodalSpanKey],
-    need_logits: bool,
-    allow_l1: bool,
-) -> (usize, Option<i32>) {
-    let len = resident_tokens.len();
-    let exact = len == prompt_ids.len();
-    let exact_next_token = resident_next_argmax.filter(|_| exact && !need_logits);
-    let matches = allow_l1
-        && len >= MIN_EXACT_PREFIX_LEN
-        && (!exact || exact_next_token.is_some())
-        && prompt_ids.starts_with(resident_tokens)
-        && spans_match_prefix(query_spans, len, resident_spans);
-    if matches {
-        (len, exact_next_token)
-    } else {
-        (0, None)
-    }
-}
 
 #[derive(Default)]
 struct L1ProbeState {
@@ -42,6 +16,8 @@ struct L1ProbeState {
     spans: Vec<MultimodalSpanKey>,
     prompt_len: usize,
     next_argmax: Option<i32>,
+    can_rewind: bool,
+    rewind_cfg: RewindKeepConfig,
 }
 
 /// Non-blocking, read-only view of L1 VRAM residency + L2 NVMe index for pre-querying
@@ -54,9 +30,18 @@ pub(crate) struct PrefixCacheProbe {
 }
 
 impl PrefixCacheProbe {
-    pub(crate) fn new(nvme: NvmeStateCache, plan: PrefillPlan, max_ctx: usize) -> Self {
+    pub(crate) fn new(
+        nvme: NvmeStateCache,
+        plan: PrefillPlan,
+        max_ctx: usize,
+        can_rewind: bool,
+    ) -> Self {
         Self {
-            l1: Mutex::new(L1ProbeState::default()),
+            l1: Mutex::new(L1ProbeState {
+                can_rewind,
+                rewind_cfg: RewindKeepConfig::default(),
+                ..L1ProbeState::default()
+            }),
             nvme,
             plan,
             max_ctx,
@@ -101,19 +86,22 @@ impl PrefixCacheProbe {
         }
         let l1_len = {
             let st = self.l1.lock().unwrap_or_else(PoisonError::into_inner);
-            let compatible =
-                self.plan
-                    .accepts_resident(st.prompt_len, st.tokens.len(), prompt_ids.len());
-            eval_l1_match(
-                &st.tokens,
-                &st.spans,
-                st.next_argmax,
-                prompt_ids,
-                multimodal_spans,
+            let view = L1ResidentView {
+                tokens: &st.tokens,
+                spans: &st.spans,
+                prompt_len: st.prompt_len,
+                next_argmax: st.next_argmax,
+            };
+            eval_l1_rewind_decision(
+                &view,
+                (prompt_ids, multimodal_spans),
+                self.plan,
+                st.rewind_cfg,
                 need_logits,
-                compatible,
+                true,
+                |_, _| st.can_rewind,
             )
-            .0
+            .cached_tokens()
         };
         let mut best = l1_len;
         let cap = prompt_ids.len().min(self.max_ctx);

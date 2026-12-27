@@ -100,6 +100,34 @@ impl PrefixCacheHost for FlashPrefixHost<'_> {
         self.0.moe.reset_prefill_window(cached_tokens as u32);
     }
 
+    fn can_rewind_l1_in_place(&self, resident_tokens: usize, keep_tokens: usize) -> bool {
+        let m = &*self.0;
+        let unmigrated = m.slots[0]
+            .host_sparse_kv
+            .as_ref()
+            .is_none_or(|h| !h.migrated);
+        m.num_gdn_layers == 0
+            && m.ple.is_none()
+            && unmigrated
+            && keep_tokens > 0
+            && keep_tokens < resident_tokens
+            && keep_tokens <= m.qsa_vram_cap_tokens
+    }
+
+    fn rewind_l1_in_place(&mut self, keep_tokens: usize) -> Result<(), EngineError> {
+        let m = &mut *self.0;
+        let vram_toks = keep_tokens.min(m.qsa_vram_cap_tokens);
+        if let Some(ref mut pool) = m.kv_pool {
+            pool.pool.truncate_to_tokens(0, vram_toks);
+            m.kv_alloc.truncate_to_tokens(vram_toks);
+            sync_kv_page_table_slot(m, 0)?;
+        } else {
+            m.kv_alloc.truncate_to_tokens(vram_toks);
+        }
+        m.moe.reset_prefill_window(keep_tokens as u32);
+        Ok(())
+    }
+
     fn reset_for_miss(&mut self, slot: usize, allow_l1: bool) -> Result<(), EngineError> {
         if allow_l1 && slot == 0 && self.0.max_batch_size <= 1 {
             reset_states(self.0)

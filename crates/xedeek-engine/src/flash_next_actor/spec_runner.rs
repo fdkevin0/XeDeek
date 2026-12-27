@@ -46,6 +46,9 @@ fn prefill_checkpoints(
             allow_nvme,
         ) {
             prefill_tokens(model, &prompt_ids[off..cp], off, false, false)?;
+            if cache_plan.sys_prefix_len > 0 && cp == cache_plan.sys_prefix_len {
+                cache.pin_root_prefix(&prompt_ids[..cp], &[]);
+            }
             cache.save_checkpoint(Host(model), &prompt_ids[..cp], &[], None, allow_nvme)?;
             off = cp;
         }

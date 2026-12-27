@@ -1,6 +1,8 @@
 //! Unified `M=1` decode, chunked prefill (`M<=256`), and dynamic MoE top-p telemetry for
 //! `Inkling-2-Mini`.
 
+use std::time::Instant;
+
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
     ComputeSink, DeviceArena, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
@@ -11,19 +13,24 @@ use xedeek_l0::{
     INKLING_SCONV_RING_SLOTS,
 };
 
-use crate::causal_target::{DevSlice, ExpertQuant, MAX_VERIFY_M};
+use crate::causal_target::{DevSlice, ExpertQuant, PrefixRestore, MAX_VERIFY_M};
+use crate::kv::nvme_cache::{copy_dev_slice_d2h_chunked, copy_dev_slice_h2d_chunked};
 use crate::linear_dispatch::WeightQuant;
 use crate::models::causal::{rmsnorm_f16_typed, run_prefill_chunks};
 use crate::moe::{
     build_batch_hot_meta_dev, build_prefill_hot_meta_dev, dispatch_grouped_moe_pair,
     resident_prefill_max_groups, GroupedMoeDispatch, GroupedMoeIo, MoeActivation, MoeMetaTarget,
 };
+use crate::prefix_cache::inkling_l1::LoopedL1RestorePlan;
 use crate::EngineError;
 
 use super::{
-    InklingGlobals, InklingLayerWeights, InklingRunner, InklingVisit, InklingWorkspace,
-    INKLING_BATCH_M, INKLING_MAX_MOE_GROUPS, INKLING_UNPADDED_VOCAB,
+    inkling_kv_spec, inkling_ring_spec, InklingGlobals, InklingL1Snapshot, InklingLayerWeights,
+    InklingRunner, InklingVisit, InklingWorkspace, INKLING_BATCH_M, INKLING_MAX_MOE_GROUPS,
+    INKLING_UNPADDED_VOCAB,
 };
+
+const L1_STAGE_BYTES: usize = 4 * 1024 * 1024;
 
 const IO_OUT_OFF: usize = INKLING_BATCH_M * 4;
 const IO_KEFF_OFF: usize = (INKLING_BATCH_M + 1) * 4;
@@ -83,6 +90,8 @@ impl InklingRunner {
             .fill_zero(&mut self.workspace_arena, list, 4)?;
         self.moe_k_eff_calls = 0;
         list.synchronize()?;
+        let _ = self.l1_index.clear_all();
+        self.l1_snapshots.clear();
         Ok(())
     }
 
@@ -90,6 +99,197 @@ impl InklingRunner {
     pub fn set_moe_top_p(&mut self, top_p: f32, min_k: usize) {
         self.moe_top_p = top_p.clamp(0.01, 1.0);
         self.moe_min_k = min_k.clamp(1, self.cfg.moe.num_experts_per_tok as usize);
+        let fp = self.current_l1_fingerprint();
+        for id in self.l1_index.sync_fingerprint(fp) {
+            self.l1_snapshots.remove(&id);
+        }
+    }
+
+    /// Clears all Inkling L1 prefix tracking and retained ring/SWA snapshots.
+    pub fn clear_l1_prefix_cache(&mut self) {
+        let _ = self.l1_index.clear_all();
+        self.l1_snapshots.clear();
+    }
+
+    /// Attempts L1 prefix reuse for `prompt_ids` (0-ms live append/rewind or ring+SWA snapshot).
+    pub(crate) fn try_restore_l1_prefix(
+        &mut self,
+        prompt_ids: &[i32],
+        max_restore_tokens: usize,
+        need_logits: bool,
+    ) -> Result<PrefixRestore, EngineError> {
+        let fp = self.current_l1_fingerprint();
+        let plan = self
+            .l1_index
+            .plan_restore(prompt_ids, max_restore_tokens, need_logits, fp);
+        match plan {
+            LoopedL1RestorePlan::ExactGreedy {
+                cached_tokens,
+                next_token,
+            } => {
+                let _ = self.l1_index.commit_restore(plan);
+                Ok(PrefixRestore {
+                    cache_tier: 1,
+                    cached_tokens,
+                    restore_ms: 0.0,
+                    exact_next_token: Some(next_token),
+                })
+            }
+            LoopedL1RestorePlan::LiveAppend { cached_tokens }
+            | LoopedL1RestorePlan::LiveRewind {
+                keep_tokens: cached_tokens,
+                ..
+            } => {
+                for id in self.l1_index.commit_restore(plan) {
+                    self.l1_snapshots.remove(&id);
+                }
+                Ok(PrefixRestore {
+                    cache_tier: 1,
+                    cached_tokens,
+                    restore_ms: 0.0,
+                    exact_next_token: None,
+                })
+            }
+            LoopedL1RestorePlan::SnapshotRestore { id, cached_tokens } => {
+                let Some(snap) = self.l1_snapshots.get(&id).cloned() else {
+                    return Ok(PrefixRestore::default());
+                };
+                let t0 = Instant::now();
+                self.restore_l1_snapshot(&snap)?;
+                for evicted in self.l1_index.commit_restore(plan) {
+                    self.l1_snapshots.remove(&evicted);
+                }
+                Ok(PrefixRestore {
+                    cache_tier: 1,
+                    cached_tokens,
+                    restore_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    exact_next_token: None,
+                })
+            }
+            LoopedL1RestorePlan::Miss => Ok(PrefixRestore::default()),
+        }
+    }
+
+    /// Captures a lightweight host snapshot of Inkling's SConv rings + local SWA KV for `tokens`.
+    pub(crate) fn save_l1_checkpoint(
+        &mut self,
+        tokens: &[i32],
+        pin_as_root: bool,
+    ) -> Result<(), EngineError> {
+        let fp = self.current_l1_fingerprint();
+        for id in self.l1_index.sync_fingerprint(fp) {
+            self.l1_snapshots.remove(&id);
+        }
+        let Some((new_id, evicted)) = self.l1_index.reserve_snapshot(tokens, pin_as_root) else {
+            return Ok(());
+        };
+        for id in evicted {
+            self.l1_snapshots.remove(&id);
+        }
+        let snap = self.capture_l1_snapshot()?;
+        self.l1_snapshots.insert(new_id, snap);
+        Ok(())
+    }
+
+    fn capture_l1_snapshot(&mut self) -> Result<InklingL1Snapshot, EngineError> {
+        if self.h_l1_stage.is_none() {
+            self.h_l1_stage = Some(self.runtime.alloc_pinned_aligned(L1_STAGE_BYTES)?);
+        }
+        let stage = self
+            .h_l1_stage
+            .as_mut()
+            .ok_or_else(|| EngineError::Runtime("Inkling L1 stage buffer missing".into()))?;
+        let list = self.runtime.compute()?;
+        let rspec = inkling_ring_spec(&self.cfg);
+        let ring_visit_bytes =
+            rspec.sconv_ring + rspec.mlp_sconv_ring + rspec.k_sconv_ring + rspec.v_sconv_ring;
+        let mut rings_bytes = Vec::with_capacity(self.visits.len() * ring_visit_bytes);
+        let mut local_kv_bytes = Vec::new();
+        for v in &self.visits {
+            for (sl, len) in [
+                (v.rings.sconv_ring, rspec.sconv_ring),
+                (v.rings.mlp_sconv_ring, rspec.mlp_sconv_ring),
+                (v.rings.k_sconv_ring, rspec.k_sconv_ring),
+                (v.rings.v_sconv_ring, rspec.v_sconv_ring),
+            ] {
+                copy_dev_slice_d2h_chunked(
+                    &self.workspace_arena,
+                    list,
+                    sl,
+                    len,
+                    stage,
+                    &mut rings_bytes,
+                )?;
+            }
+            if !v.is_global {
+                let kspec = inkling_kv_spec(&self.cfg, v.max_kv_slots);
+                for (sl, len) in [
+                    (v.kv.k_cache, kspec.k_cache),
+                    (v.kv.k_scales, kspec.k_scales),
+                    (v.kv.v_cache, kspec.v_cache),
+                    (v.kv.v_scales, kspec.v_scales),
+                ] {
+                    copy_dev_slice_d2h_chunked(
+                        &self.kv_arena,
+                        list,
+                        sl,
+                        len,
+                        stage,
+                        &mut local_kv_bytes,
+                    )?;
+                }
+            }
+        }
+        Ok(InklingL1Snapshot {
+            rings_bytes,
+            local_kv_bytes,
+        })
+    }
+
+    fn restore_l1_snapshot(&mut self, snap: &InklingL1Snapshot) -> Result<(), EngineError> {
+        if self.h_l1_stage.is_none() {
+            self.h_l1_stage = Some(self.runtime.alloc_pinned_aligned(L1_STAGE_BYTES)?);
+        }
+        let stage = self
+            .h_l1_stage
+            .as_mut()
+            .ok_or_else(|| EngineError::Runtime("Inkling L1 stage buffer missing".into()))?;
+        let list = self.runtime.compute()?;
+        let rspec = inkling_ring_spec(&self.cfg);
+        let (mut r_off, mut kv_off) = (0usize, 0usize);
+        for v in &self.visits {
+            for (sl, len) in [
+                (v.rings.sconv_ring, rspec.sconv_ring),
+                (v.rings.mlp_sconv_ring, rspec.mlp_sconv_ring),
+                (v.rings.k_sconv_ring, rspec.k_sconv_ring),
+                (v.rings.v_sconv_ring, rspec.v_sconv_ring),
+            ] {
+                let src = snap.rings_bytes.get(r_off..r_off + len).ok_or_else(|| {
+                    EngineError::Runtime("Inkling L1 ring snapshot truncated".into())
+                })?;
+                copy_dev_slice_h2d_chunked(&mut self.workspace_arena, list, sl, src, stage)?;
+                r_off += len;
+            }
+            if !v.is_global {
+                let kspec = inkling_kv_spec(&self.cfg, v.max_kv_slots);
+                for (sl, len) in [
+                    (v.kv.k_cache, kspec.k_cache),
+                    (v.kv.k_scales, kspec.k_scales),
+                    (v.kv.v_cache, kspec.v_cache),
+                    (v.kv.v_scales, kspec.v_scales),
+                ] {
+                    let src = snap
+                        .local_kv_bytes
+                        .get(kv_off..kv_off + len)
+                        .ok_or_else(|| {
+                            EngineError::Runtime("Inkling L1 local KV snapshot truncated".into())
+                        })?;
+                    copy_dev_slice_h2d_chunked(&mut self.kv_arena, list, sl, src, stage)?;
+                    kv_off += len;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Resets the device dynamic-k accumulator and call counter.
@@ -142,7 +342,9 @@ impl InklingRunner {
                 write_logits_f32: want_logits,
             },
         )?;
-        self.read_step_output(want_logits)
+        let out = self.read_step_output(want_logits)?;
+        self.l1_index.record_decode(pos, token_id, out.0);
+        Ok(out)
     }
 
     /// Processes `prompt_ids` via chunked batched prefill (`M <= 256`) starting at `pos_start`,
@@ -157,7 +359,7 @@ impl InklingRunner {
         if pos_start == 0 && !prompt_ids.is_empty() {
             self.reset_state()?;
         }
-        run_prefill_chunks(
+        let out = run_prefill_chunks(
             "InklingRunner",
             prompt_ids,
             pos_start,
@@ -180,7 +382,10 @@ impl InklingRunner {
                     Ok((0, None))
                 }
             },
-        )
+        )?;
+        self.l1_index
+            .record_prefill(pos_start, prompt_ids, compute_last.then_some(out.0));
+        Ok(out)
     }
 
     pub(crate) fn run_forward(

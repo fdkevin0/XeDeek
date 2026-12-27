@@ -653,3 +653,366 @@ fn unified_loop_rolls_back_rejected_drafts_on_zero_and_partial_acceptance() {
     );
     assert_eq!(target.kv_tokens.len(), prompt.len() + generated.len() - 1);
 }
+
+fn normalized_probs_from_logits(logits: &[f32], temp: f32) -> Vec<f64> {
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let weights: Vec<f64> = logits
+        .iter()
+        .map(|&v| (f64::from(v - max_l) / f64::from(temp)).exp())
+        .collect();
+    let sum: f64 = weights.iter().sum();
+    weights.into_iter().map(|w| w / sum).collect()
+}
+
+fn sample_coupled_marginal_and_accept(
+    mode: CoupledSamplingMode,
+    target_logits: &[f32],
+    draft_logits: &[f32],
+    temp: f32,
+    trials: usize,
+) -> (Vec<f64>, f64) {
+    let ids: Vec<i32> = (0..target_logits.len() as i32).collect();
+    let params = SamplingParams {
+        temperature: temp,
+        top_p: 1.0,
+        top_k: 0,
+        seed: 0x5EED_C0DE_1234_5678,
+        penalty_window: 0,
+        ..SamplingParams::greedy()
+    };
+    let mut sampler = CoupledSampler::new(params, mode, &[]);
+    let mut counts = vec![0usize; target_logits.len()];
+    let mut accepted = 0usize;
+    for pos in 0..trials {
+        let mark = sampler.history_mark();
+        let (draft_tok, draft_dist) = sampler.draft_from_topk(pos, draft_logits, &ids);
+        sampler.rollback_history(mark);
+        let res = sampler.verify_from_topk(pos, target_logits, &ids, draft_tok, &draft_dist);
+        counts[res.token as usize] += 1;
+        accepted += usize::from(res.accepted);
+    }
+    let freqs = counts
+        .into_iter()
+        .map(|c| (c as f64) / (trials as f64))
+        .collect();
+    (freqs, (accepted as f64) / (trials as f64))
+}
+
+fn max_abs_diff(a: &[f64], b: &[f64]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f64, f64::max)
+}
+
+#[test]
+fn coupled_sampling_preserves_exact_target_marginal_and_boosts_acceptance() {
+    let target_logits = [2.4f32, 1.9, 1.5, 1.1, 0.7, 0.3, -0.2, -0.8];
+    let shifted_draft = [2.1f32, 2.0, 1.6, 1.0, 0.8, 0.4, 0.0, -0.5];
+    let temp = 1.25f32;
+    let exact_p = normalized_probs_from_logits(&target_logits, temp);
+    let draft_q = normalized_probs_from_logits(&shifted_draft, temp);
+    let independent_accept: f64 = exact_p.iter().zip(&draft_q).map(|(p, q)| p * q).sum();
+    let overlap_min: f64 = exact_p.iter().zip(&draft_q).map(|(p, q)| p.min(*q)).sum();
+
+    // 1. Exact marginal equivalence & high acceptance when q != p (both GumbelMax & PhiloxLeviathan).
+    let (gm_freqs, gm_acc) = sample_coupled_marginal_and_accept(
+        CoupledSamplingMode::GumbelMax,
+        &target_logits,
+        &shifted_draft,
+        temp,
+        12_000,
+    );
+    let (pl_freqs, pl_acc) = sample_coupled_marginal_and_accept(
+        CoupledSamplingMode::PhiloxLeviathan,
+        &target_logits,
+        &shifted_draft,
+        temp,
+        12_000,
+    );
+    assert!(
+        max_abs_diff(&gm_freqs, &exact_p) < 0.015,
+        "GumbelMax marginal drift too large: {gm_freqs:?} vs {exact_p:?}"
+    );
+    assert!(
+        max_abs_diff(&pl_freqs, &exact_p) < 0.015,
+        "PhiloxLeviathan marginal drift too large: {pl_freqs:?} vs {exact_p:?}"
+    );
+    assert!(
+        gm_acc > independent_accept * 3.0 && gm_acc > 0.75,
+        "GumbelMax acceptance {gm_acc:.3} must dominate independent {independent_accept:.3}"
+    );
+    assert!(
+        (pl_acc - overlap_min).abs() < 0.02,
+        "PhiloxLeviathan acceptance {pl_acc:.3} must match maximal coupling {overlap_min:.3}"
+    );
+
+    // 2. When q == p on a flat high-temperature distribution, coupled acceptance is 100%.
+    let flat_logits = [1.0f32; 8];
+    let (_, gm_same) = sample_coupled_marginal_and_accept(
+        CoupledSamplingMode::GumbelMax,
+        &flat_logits,
+        &flat_logits,
+        1.5,
+        512,
+    );
+    let (_, pl_same) = sample_coupled_marginal_and_accept(
+        CoupledSamplingMode::PhiloxLeviathan,
+        &flat_logits,
+        &flat_logits,
+        1.5,
+        512,
+    );
+    assert!((gm_same - 1.0).abs() < 1e-12);
+    assert!((pl_same - 1.0).abs() < 1e-12);
+}
+
+struct CoupledMockDrafter {
+    vocab_size: usize,
+    k: usize,
+    logit_bias: f32,
+}
+
+impl SpecDrafter for CoupledMockDrafter {
+    fn draft(
+        &mut self,
+        ctx: &mut DraftRoundCtx<'_, '_, '_>,
+        target_max_ctx: usize,
+    ) -> Result<Option<DraftedBurst>, EngineError> {
+        let max_rem = ctx
+            .rem_gen
+            .min(7.min(target_max_ctx.saturating_sub(ctx.cur_pos + 1)));
+        if max_rem < 1 {
+            return Ok(None);
+        }
+        let actual_k = self.k.min(max_rem);
+        ctx.batch[0] = ctx.cur_tok;
+        let Some(coupled) = ctx.coupled.as_deref_mut() else {
+            return Ok(None);
+        };
+        let target_probe = MockTarget::new(self.vocab_size, target_max_ctx, &[]);
+        let mut prev = ctx.cur_tok;
+        let mut vals = [0.0f32; LM_VERIFY_TOPK];
+        let mut ids = [0i32; LM_VERIFY_TOPK];
+        for s in 0..actual_k {
+            target_probe.fill_topk_row(prev, ctx.cur_pos + s, &mut vals, &mut ids);
+            // Perturb top-1 slightly so draft != target while sharing the same penalty ring.
+            vals[0] -= self.logit_bias;
+            let (tok, dist) = coupled.draft_from_topk(ctx.cur_pos + s, &vals, &ids);
+            ctx.batch[s + 1] = tok;
+            ctx.ddists[s] = dist;
+            prev = tok;
+        }
+        Ok(Some(DraftedBurst {
+            k: actual_k,
+            planned_k: actual_k,
+            used_lookup: false,
+        }))
+    }
+}
+
+fn run_coupled_target_only_baseline(
+    vocab: usize,
+    prompt: &[i32],
+    first_tok: i32,
+    max_gen: usize,
+    sampling: &SamplingParams,
+) -> Vec<i32> {
+    let mut target = MockTarget::new(vocab, 128, prompt);
+    let mut coupled = CoupledSampler::new(sampling.clone(), CoupledSamplingMode::GumbelMax, prompt);
+    coupled.push_history(first_tok);
+    let mut seq = vec![first_tok];
+    let (mut cur_tok, mut cur_pos) = (first_tok, prompt.len());
+    while seq.len() < max_gen {
+        let (_, logits) = target.decode_one(cur_tok, cur_pos, true).unwrap();
+        let next = coupled.sample_full_logits(cur_pos, &mut logits.unwrap());
+        seq.push(next);
+        (cur_tok, cur_pos) = (next, cur_pos + 1);
+    }
+    seq
+}
+
+#[test]
+fn coupled_gumbel_max_spec_loop_matches_target_only_trajectory_with_penalties() {
+    let (vocab, prompt, first_tok, max_gen) = (64, [3, 7, 11, 15, 7, 3], 19, 28);
+    let sampling = SamplingParams {
+        temperature: 1.1,
+        top_p: 0.92,
+        top_k: 16,
+        repetition_penalty: 1.25,
+        presence_penalty: 0.15,
+        frequency_penalty: 0.10,
+        penalty_window: 16,
+        seed: 2026_2423,
+        ..SamplingParams::greedy()
+    };
+    let expected = run_coupled_target_only_baseline(vocab, &prompt, first_tok, max_gen, &sampling);
+
+    let mut pair = SpecPair::new(
+        MockTarget::new(vocab, 128, &prompt),
+        CoupledMockDrafter {
+            vocab_size: vocab,
+            k: 4,
+            logit_bias: 0.45,
+        },
+    );
+    let mut coupled = CoupledSampler::new(sampling, CoupledSamplingMode::GumbelMax, &prompt);
+    coupled.push_history(first_tok);
+    let mut lookup = PromptLookupIndex::new();
+    let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, false);
+    let (mut generated, mut recent, mut stats) =
+        (Vec::new(), Vec::new(), SpeculativeStats::default());
+    idx.begin(&prompt, &mut generated, first_tok);
+    let mut state = CoupledSpecLoopState {
+        cur_tok: first_tok,
+        cur_pos: prompt.len(),
+        max_gen,
+        stops: StopTokens::new(-1, &[]),
+        coupled: &mut coupled,
+        recent: &mut recent,
+        generated: &mut generated,
+        stats: &mut stats,
+    };
+    let outcome =
+        run_coupled_spec_loop(&mut pair, &mut idx, &mut state, |_| true, || false).unwrap();
+    assert_eq!(outcome, SpecLoopOutcome::Finished);
+    assert_eq!(generated, expected);
+    assert!(
+        stats.total_draft_accepted > stats.total_draft_proposed / 2,
+        "coupled acceptance should exceed 50% (got {}/{})",
+        stats.total_draft_accepted,
+        stats.total_draft_proposed
+    );
+    assert_eq!(
+        pair.target.kv_tokens.len(),
+        prompt.len() + expected.len() - 1
+    );
+}
+
+struct GatedMockSession {
+    target: MockTarget,
+    adaptive: AdaptiveKController,
+    policy: RoundPolicy,
+    draft_rounds: usize,
+    ordinary_steps: usize,
+}
+
+impl SpecSession for GatedMockSession {
+    fn max_ctx(&self) -> usize {
+        self.target.max_ctx()
+    }
+    fn draft_round(
+        &mut self,
+        ctx: &mut DraftRoundCtx<'_, '_, '_>,
+    ) -> Result<Option<DraftedBurst>, EngineError> {
+        let Some(k) = self.policy.plan_max_k(ctx.rem_gen.min(4)) else {
+            return Ok(None);
+        };
+        self.draft_rounds += 1;
+        ctx.batch[0] = ctx.cur_tok;
+        for s in 0..k {
+            // Deliberately wrong token so acceptance stays 0% and trips the runtime gate.
+            ctx.batch[s + 1] = 120;
+        }
+        Ok(Some(DraftedBurst {
+            k,
+            planned_k: k,
+            used_lookup: false,
+        }))
+    }
+    fn verify_batch(
+        &mut self,
+        batch: &[i32],
+        pos: usize,
+        greedy: bool,
+        vvals: &mut [f32],
+        vids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        self.target
+            .verify_batch_topk(batch, pos, greedy, vvals, vids)
+    }
+    fn commit_or_rollback(
+        &mut self,
+        commit: &VerifyCommit<'_>,
+    ) -> Result<CommitAccounting, EngineError> {
+        self.target
+            .commit_or_rollback(commit.pos_before, commit.emitted_tokens.len(), commit.k)?;
+        Ok(CommitAccounting::Split {
+            draft_ms: 8.0,
+            verify_ms: 14.0,
+        })
+    }
+    fn decode_target_only_step(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        sampler: Option<&mut TokenSampler>,
+        recent: &[i32],
+    ) -> Result<i32, EngineError> {
+        decode_target_only(sampler, recent, |wl| {
+            self.target.decode_one(cur_tok, pos, wl)
+        })
+    }
+    fn on_spec_round_complete(&mut self, report: &RoundReport, stats: &mut SpeculativeStats) {
+        self.policy.observe(&mut self.adaptive, stats, report);
+    }
+    fn on_target_only_step(
+        &mut self,
+        _step_ms: f64,
+        _emitted_tok: i32,
+        _pos_after: usize,
+        _stats: &mut SpeculativeStats,
+    ) {
+        self.ordinary_steps += 1;
+        self.policy.observe_ordinary_step(10.0);
+    }
+}
+
+#[test]
+fn round_policy_runtime_gate_circuit_breaks_zero_accept_spec_loop_to_ordinary_decode() {
+    let prompt = [3, 11, 19, 27];
+    let expected = greedy_baseline_tokens(&prompt, 42, 16);
+    let gate = SpecRuntimeGate::new(SpecRuntimeGateConfig {
+        max_k: 4,
+        min_k: 1,
+        baseline_itl_ms: Some(10.0),
+        consec_zero_trip: 3,
+        cooldown_steps: 0,
+        ..SpecRuntimeGateConfig::default()
+    });
+    let mut session = GatedMockSession {
+        target: MockTarget::new(128, 64, &prompt),
+        adaptive: AdaptiveKController::new(crate::policy::AdaptiveKConfig::for_draft_k(
+            AdaptiveKMode::Calibrated,
+            4,
+            8,
+        )),
+        policy: RoundPolicy::with_gate(0.0, gate),
+        draft_rounds: 0,
+        ordinary_steps: 0,
+    };
+    let mut lookup = PromptLookupIndex::new();
+    let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, false);
+    let (mut generated, mut recent, mut stats) =
+        (Vec::new(), Vec::new(), SpeculativeStats::default());
+    idx.begin(&prompt, &mut generated, 42);
+    let mut state = SpecLoopState {
+        cur_tok: 42,
+        cur_pos: prompt.len(),
+        max_gen: expected.len(),
+        stops: StopTokens::new(-1, &[]),
+        sampler: None,
+        recent: &mut recent,
+        generated: &mut generated,
+        stats: &mut stats,
+    };
+    let out = run_spec_loop(&mut session, &mut idx, &mut state, |_| true, || false).unwrap();
+    assert_eq!(out, SpecLoopOutcome::Finished);
+    assert_eq!(generated, expected);
+    assert_eq!(session.draft_rounds, 3);
+    assert_eq!(session.ordinary_steps, expected.len() - 1 - 3);
+    assert_eq!(
+        session.policy.gate().unwrap().state(),
+        crate::policy::SpecGateState::Disabled
+    );
+}

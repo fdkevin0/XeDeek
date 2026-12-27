@@ -51,6 +51,17 @@ pub(crate) trait PrefixCacheHost {
         &mut self,
     ) -> (&mut L0Runtime, &mut DeviceArena, &mut [QsaLayerKvBuffers]);
     fn on_l1_hit(&mut self, cached_tokens: usize);
+    /// Returns `true` when slot 0 can rewind live L1 KV/state in place from `resident_tokens`
+    /// back to `keep_tokens` without corrupting recurrent or sliding-window state.
+    fn can_rewind_l1_in_place(&self, _resident_tokens: usize, _keep_tokens: usize) -> bool {
+        false
+    }
+    /// Rewinds live L1 slot-0 KV/state in place to `keep_tokens` (truncating trailing pages).
+    fn rewind_l1_in_place(&mut self, _keep_tokens: usize) -> Result<(), EngineError> {
+        Err(EngineError::Runtime(
+            "in-place L1 prefix rewind not supported by host".into(),
+        ))
+    }
     fn reset_for_miss(&mut self, slot: usize, allow_l1: bool) -> Result<(), EngineError>;
     fn sync_gdn_rec_to_primary(&mut self) -> Result<(), EngineError>;
     fn read_host_kv_overflow(

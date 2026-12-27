@@ -198,27 +198,33 @@ impl NvmeIndex {
         best.map(|(_, e)| e.clone())
     }
 
-    /// Removes TTL-expired and H-GDSF-evicted checkpoints, returning `(evicted, blocks_to_unlink)`.
+    /// Removes TTL-expired and H-GDSF-evicted checkpoints, skipping `protected_hash` and
+    /// `pinned_root`, and returning `(evicted, blocks_to_unlink)`.
     pub fn plan_gc(
         &mut self,
         now_s: i64,
         ttl_seconds: i64,
         max_disk_bytes: u64,
         protected_hash: Option<PrefixHash>,
+        pinned_root: Option<PrefixHash>,
     ) -> (usize, Vec<PrefixHash>) {
         let (mut evicted, mut unlink) = (0usize, Vec::new());
+        let is_protected = |h: PrefixHash| protected_hash == Some(h) || pinned_root == Some(h);
         let expired: Vec<_> = self
             .entries
             .iter()
-            .filter(|&(&h, m)| protected_hash != Some(h) && is_expired(m, now_s, ttl_seconds))
+            .filter(|&(&h, m)| !is_protected(h) && is_expired(m, now_s, ttl_seconds))
             .map(|(&h, _)| h)
             .collect();
         for hash in expired {
             evicted += self.evict_entry(hash, &mut unlink);
         }
         while self.total_disk_bytes > max_disk_bytes {
-            let Some(victim) = select_eviction_victim(self.entries.iter(), now_s, protected_hash)
-            else {
+            let candidates = self
+                .entries
+                .iter()
+                .filter(|&(&h, _)| pinned_root != Some(h));
+            let Some(victim) = select_eviction_victim(candidates, now_s, protected_hash) else {
                 break;
             };
             evicted += self.evict_entry(victim, &mut unlink);

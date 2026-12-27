@@ -585,7 +585,7 @@ fn copy_host_to_dev_chunked(
 }
 
 /// Copies `slice[0..total_bytes]` from a [`DeviceArena`] to `dst` using chunked pinned staging.
-fn copy_dev_slice_d2h_chunked(
+pub(crate) fn copy_dev_slice_d2h_chunked(
     arena: &DeviceArena,
     list: &mut ImmediateList,
     slice: DevSlice,

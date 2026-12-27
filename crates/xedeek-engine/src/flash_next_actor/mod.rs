@@ -479,8 +479,7 @@ impl ServingActorBackend for RunnerState {
         self.model.runtime.enter_idle().map_err(EngineError::from)
     }
     fn handle_clear_prefix_cache(&mut self) {
-        self.cache.invalidate_l1();
-        self.cache.flush_nvme();
+        self.cache.clear_cache_state();
     }
     fn handle_set_vocab_pieces(&mut self, vocab: Arc<Vec<Vec<u8>>>) {
         self.structured_cache.set_vocab_pieces(vocab);
@@ -604,6 +603,7 @@ impl ServingActorBackend for RunnerState {
                     cache,
                     multimodal_inputs,
                     multimodal_spans,
+                    sys_prefix_len: req.cache_plan.sys_prefix_len,
                     max_gen,
                     allow_nvme,
                     prior_lcp,
@@ -774,6 +774,7 @@ struct FlashStandardOps<'a> {
     cache: &'a mut PrefixCacheManager,
     multimodal_inputs: Vec<MultimodalEmbedding>,
     multimodal_spans: Vec<MultimodalSpanKey>,
+    sys_prefix_len: usize,
     max_gen: usize,
     allow_nvme: bool,
     prior_lcp: usize,
@@ -829,6 +830,9 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
         prefill_tokens(self.model, tokens, pos_start, compute_last, want_logits)
     }
     fn save_checkpoint(&mut self, prefix: &[i32], next_tok: Option<i32>) {
+        if self.sys_prefix_len > 0 && prefix.len() == self.sys_prefix_len {
+            self.cache.pin_root_prefix(prefix, &self.multimodal_spans);
+        }
         let _ = self.cache.save_checkpoint(
             Host(self.model),
             prefix,

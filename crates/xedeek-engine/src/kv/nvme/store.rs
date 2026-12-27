@@ -291,6 +291,7 @@ struct IndexPublication {
 struct SharedState {
     config: NvmePrefixStoreConfig,
     index_mutex: Mutex<NvmeIndex>,
+    pinned_root: Mutex<Option<PrefixHash>>,
     // The writer and synchronous gc() serialize block changes and publication here.
     publication: Mutex<IndexPublication>,
     read_io: Mutex<DirectBlockIo>,
@@ -394,11 +395,13 @@ impl SharedState {
 
     fn plan_gc(&self, retired: &mut HashSet<PrefixHash>, protected: Option<PrefixHash>) -> usize {
         let now_s = self.now_s();
+        let pinned = *lock(&self.pinned_root);
         let (evicted, unlink) = lock(&self.index_mutex).plan_gc(
             now_s,
             self.config.ttl_seconds,
             self.config.max_disk_bytes,
             protected,
+            pinned,
         );
         retired.extend(unlink);
         evicted
@@ -453,6 +456,7 @@ impl NvmePrefixStore {
         let shared = Arc::new(SharedState {
             config,
             index_mutex: Mutex::new(NvmeIndex::new()),
+            pinned_root: Mutex::new(None),
             publication: Mutex::new(IndexPublication::default()),
             read_io: Mutex::new(read_io),
             prefetch_cache: Mutex::new(PrefetchCache {
@@ -848,6 +852,14 @@ impl NvmePrefixStore {
         let evicted = self.shared.plan_gc(&mut publication.retired, None);
         self.shared.publish(&mut publication);
         evicted
+    }
+    /// Pins (or unpins with `None`) a conversation root checkpoint against TTL and H-GDSF eviction.
+    pub fn set_pinned_root(&self, hash: Option<PrefixHash>) {
+        *lock(&self.shared.pinned_root) = hash;
+    }
+    /// Returns the currently pinned root checkpoint hash, if any.
+    pub fn pinned_root(&self) -> Option<PrefixHash> {
+        *lock(&self.shared.pinned_root)
     }
     /// Number of cached checkpoints currently in the L2 NVMe index.
     pub fn entries(&self) -> usize {
