@@ -51,8 +51,9 @@ pub use spin_pool::{
     VitCorePlan,
 };
 pub use types::{
-    cpu_moe_isa_policy, cpu_supports_avx2_moe, cpu_supports_avx512_moe, resolve_cpu_moe_isa,
-    resolve_cpu_moe_isa_for, resolve_isa_choice, set_cpu_moe_isa_policy, CpuExpertBatchGroup,
+    cpu_moe_isa_policy, cpu_supports_avx2_moe, cpu_supports_avx512_bf16_moe,
+    cpu_supports_avx512_moe, resolve_cpu_moe_isa, resolve_cpu_moe_isa_for, resolve_isa_choice,
+    resolve_isa_choice_with_bf16, set_cpu_moe_isa_policy, CpuExpertBatchGroup,
     CpuExpertPrefillGroup, CpuExpertView, CpuIsaChoice, CpuMoeIsa, CpuMoeIsaPolicy,
     MoeWeightFormat, Mxfp4Relu2ExpertView, Mxfp4Relu2Group,
 };

@@ -21,7 +21,7 @@ fn assert_group_slices(k: usize, grp: usize, x_len: usize, bias_len: usize) {
 macro_rules! dispatch_simd_isa {
     ($isa:expr, $avx512:ident, $avx2:ident, ($($arg:expr),+ $(,)?)) => {
         match $isa {
-            CpuMoeIsa::Avx512 => {
+            CpuMoeIsa::Avx512Bf16 | CpuMoeIsa::Avx512 => {
                 // SAFETY: Caller verified `avx512f` (+ `f16c` where required) and slice bounds.
                 return unsafe { $avx512($($arg),+) };
             }
@@ -398,6 +398,134 @@ define_simd_util_width!(
     ]
 );
 
+/// Permutation table grouping 32 BF16 lanes into 4x8 stride-4 pairs `(0,4), (1,5), (2,6), (3,7)`
+/// so each `u32` matches the `(lo16, hi16)` nibbles `(n0, n4), ..., (n3, n7)` extracted by `vpermw`.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const BF16_PERM_STRIDE4: [i16; 32] = [
+    0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15, 16, 20, 17, 21, 18, 22, 19, 23, 24, 28,
+    25, 29, 26, 30, 27, 31,
+];
+
+/// Permutation table grouping 32 BF16 lanes into 2x16 stride-8 pairs `(0,8), (1,9), ..., (7,15)`
+/// for `W3A16_G64` 2+1 split-plane `vpermw` weight decoding.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const BF16_PERM_STRIDE8: [i16; 32] = [
+    0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15, 16, 24, 17, 25, 18, 26, 19, 27, 20, 28,
+    21, 29, 22, 30, 23, 31,
+];
+
+/// Converts FP16 slice (`len` multiple of 32) directly into permuted packed BF16 `u32` pairs
+/// using AVX-512 `vcvtph2ps` + `vcvtne2ps2bf16` + `vpermw` (zero FP32 temporary buffer).
+///
+/// # Safety
+///
+/// Caller must ensure host supports `avx512f,avx512bw,avx512vl,avx512bf16,f16c`,
+/// `src.len() % 32 == 0`, and `dst.len() >= src.len() / 2`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16,f16c")]
+pub(crate) unsafe fn pack_bf16_pairs_from_f16_avx512bf16(
+    src: &[u16],
+    dst: &mut [u32],
+    perm: &[i16; 32],
+) {
+    use core::arch::x86_64::{
+        __m256i, __m512bh, __m512i, _mm256_loadu_si256, _mm512_cvtne2ps_pbh, _mm512_cvtph_ps,
+        _mm512_loadu_si512, _mm512_permutexvar_epi16, _mm512_storeu_si512,
+    };
+    debug_assert!(src.len().is_multiple_of(32) && dst.len() >= src.len() / 2);
+    let perm_v = _mm512_loadu_si512(perm.as_ptr().cast::<__m512i>());
+    let mut i = 0usize;
+    while i < src.len() {
+        let f0 = _mm512_cvtph_ps(_mm256_loadu_si256(src.as_ptr().add(i).cast::<__m256i>()));
+        let f1 = _mm512_cvtph_ps(_mm256_loadu_si256(
+            src.as_ptr().add(i + 16).cast::<__m256i>(),
+        ));
+        let bh: __m512bh = _mm512_cvtne2ps_pbh(f1, f0);
+        // SAFETY: `__m512bh` and `__m512i` have identical 512-bit representation for `vpermw`.
+        let bits: __m512i = core::mem::transmute(bh);
+        let packed = _mm512_permutexvar_epi16(perm_v, bits);
+        _mm512_storeu_si512(dst.as_mut_ptr().add(i / 2).cast::<__m512i>(), packed);
+        i += 32;
+    }
+}
+
+/// Converts FP32 slice (`len` multiple of 32) into permuted packed BF16 `u32` pairs
+/// using AVX-512 `vcvtne2ps2bf16` + `vpermw`.
+///
+/// # Safety
+///
+/// Caller must ensure host supports `avx512f,avx512bw,avx512vl,avx512bf16`,
+/// `src.len() % 32 == 0`, and `dst.len() >= src.len() / 2`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+pub(crate) unsafe fn pack_bf16_pairs_from_f32_avx512bf16(
+    src: &[f32],
+    dst: &mut [u32],
+    perm: &[i16; 32],
+) {
+    use core::arch::x86_64::{
+        __m512bh, __m512i, _mm512_cvtne2ps_pbh, _mm512_loadu_ps, _mm512_loadu_si512,
+        _mm512_permutexvar_epi16, _mm512_storeu_si512,
+    };
+    debug_assert!(src.len().is_multiple_of(32) && dst.len() >= src.len() / 2);
+    let perm_v = _mm512_loadu_si512(perm.as_ptr().cast::<__m512i>());
+    let mut i = 0usize;
+    while i < src.len() {
+        let f0 = _mm512_loadu_ps(src.as_ptr().add(i));
+        let f1 = _mm512_loadu_ps(src.as_ptr().add(i + 16));
+        let bh: __m512bh = _mm512_cvtne2ps_pbh(f1, f0);
+        // SAFETY: `__m512bh` and `__m512i` have identical 512-bit representation for `vpermw`.
+        let bits: __m512i = core::mem::transmute(bh);
+        let packed = _mm512_permutexvar_epi16(perm_v, bits);
+        _mm512_storeu_si512(dst.as_mut_ptr().add(i / 2).cast::<__m512i>(), packed);
+        i += 32;
+    }
+}
+
+/// Accumulates one 8-element 4-bit nibble-packed sub-block (`16` N-rows x `8` K-cols) across
+/// `CNT` tokens into dual FP32 accumulators `(acc0, acc1)` using duplicated-LUT `vpermw` + `vdpbf16ps`.
+///
+/// # Safety
+///
+/// Caller must ensure host supports `avx512f,avx512bw,avx512vl,avx512bf16` and every pointer in
+/// `x_pair_ptrs` is valid for reads at `pair_off..pair_off + 4`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+#[inline]
+pub(crate) unsafe fn accum_4bit_sub_avx512bf16<const CNT: usize>(
+    p0: core::arch::x86_64::__m512i,
+    lut_bf16: core::arch::x86_64::__m512i,
+    x_pair_ptrs: &[*const u32; CNT],
+    pair_off: usize,
+    acc0: &mut [core::arch::x86_64::__m512; CNT],
+    acc1: &mut [core::arch::x86_64::__m512; CNT],
+) {
+    use core::arch::x86_64::{
+        __m512bh, _mm512_dpbf16_ps, _mm512_permutexvar_epi16, _mm512_set1_epi32, _mm512_srli_epi32,
+    };
+    let pairs = [
+        p0,
+        _mm512_srli_epi32(p0, 4),
+        _mm512_srli_epi32(p0, 8),
+        _mm512_srli_epi32(p0, 12),
+    ];
+    for (pair_idx, p_vec) in pairs.into_iter().enumerate() {
+        // SAFETY: `vpermw` produces 32 bit-exact BF16 lanes in the same 512-bit register layout as `__m512bh`.
+        let w_bh: __m512bh = core::mem::transmute(_mm512_permutexvar_epi16(p_vec, lut_bf16));
+        let acc = if (pair_idx & 1) == 0 {
+            &mut *acc0
+        } else {
+            &mut *acc1
+        };
+        for j in 0..CNT {
+            let x_pair = (*x_pair_ptrs[j].add(pair_off + pair_idx)).cast_signed();
+            // SAFETY: Reinterpreting broadcast 32-bit `[lo_bf16, hi_bf16]` lanes as `__m512bh`.
+            let x_bh: __m512bh = core::mem::transmute(_mm512_set1_epi32(x_pair));
+            acc[j] = _mm512_dpbf16_ps(acc[j], w_bh, x_bh);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,5 +538,6 @@ mod tests {
         let expected = sum_u64_stream(CpuMoeIsa::Scalar, &data);
         assert_eq!(sum_u64_stream(CpuMoeIsa::Avx2, &data), expected);
         assert_eq!(sum_u64_stream(CpuMoeIsa::Avx512, &data), expected);
+        assert_eq!(sum_u64_stream(CpuMoeIsa::Avx512Bf16, &data), expected);
     }
 }

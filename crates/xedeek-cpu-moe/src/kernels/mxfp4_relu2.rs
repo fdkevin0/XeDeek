@@ -11,12 +11,36 @@ use crate::error::CpuMoeError;
 use crate::mmap::InferenceActiveGuard;
 use crate::scratch::{ensure_zeroed, ScratchBuffers, SyncMutPtr};
 use crate::simd_util::convert_f32_to_f16;
+#[cfg(target_arch = "x86_64")]
+use crate::simd_util::{
+    accum_4bit_sub_avx512bf16, pack_bf16_pairs_from_f16_avx512bf16, BF16_PERM_STRIDE4,
+};
 use crate::spin_pool::SpinPool;
 use crate::types::{CpuMoeIsa, Mxfp4Relu2ExpertView, Mxfp4Relu2Group};
 
 const E2M1_LUT: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
+
+/// Exact BF16 encodings of all 16 E2M1 values, duplicated across `[0..16]` and `[16..32]` so
+/// AVX-512BW `vpermw` ignores bit 4 and decodes `(nibble_lo16, nibble_hi16)` with zero masking.
+#[cfg(target_arch = "x86_64")]
+const E2M1_BF16_LUT32: [u16; 32] = {
+    let mut lut = [0u16; 32];
+    let mut i = 0;
+    while i < 16 {
+        let bits = E2M1_LUT[i].to_bits();
+        assert!(
+            bits.trailing_zeros() >= 16,
+            "E2M1 value must be bit-exact in BF16"
+        );
+        let bf16 = (bits >> 16) as u16;
+        lut[i] = bf16;
+        lut[i + 16] = bf16;
+        i += 1;
+    }
+    lut
+};
 
 const K_BLK: usize = Mxfp4G32Spec::K_BLOCK;
 const U32_PER_KBLK: usize = Mxfp4G32Spec::SUBS_PER_KBLOCK * Mxfp4G32Spec::TILE_N; // 128
@@ -73,6 +97,34 @@ fn gemv_mxfp4_tile_scalar(
     out
 }
 
+/// Decodes 16 consecutive `UE8M0` scale bytes into 16 FP32 scale factors using AVX-512.
+///
+/// # Safety
+///
+/// Caller must ensure host supports `avx512f,avx512bw,avx512vl` and `ptr` covers 16 bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+unsafe fn decode_ue8m0_16_avx512(
+    ptr: *const u8,
+    zero_i: core::arch::x86_64::__m512i,
+    ff_i: core::arch::x86_64::__m512i,
+    subnorm_bits: core::arch::x86_64::__m512i,
+) -> core::arch::x86_64::__m512 {
+    use core::arch::x86_64::{
+        __m128i, _mm512_castsi512_ps, _mm512_cmpeq_epi32_mask, _mm512_cvtepu8_epi32,
+        _mm512_mask_blend_epi32, _mm512_slli_epi32, _mm_loadu_si128,
+    };
+    let raw_u8 = _mm_loadu_si128(ptr.cast::<__m128i>());
+    let e_i32 = _mm512_cvtepu8_epi32(raw_u8);
+    let mut s_bits = _mm512_slli_epi32(e_i32, 23);
+    let m_zero = _mm512_cmpeq_epi32_mask(e_i32, zero_i);
+    let m_ff = _mm512_cmpeq_epi32_mask(e_i32, ff_i);
+    s_bits = _mm512_mask_blend_epi32(m_zero, s_bits, subnorm_bits);
+    s_bits = _mm512_mask_blend_epi32(m_ff, s_bits, zero_i);
+    _mm512_castsi512_ps(s_bits)
+}
+
 /// AVX-512 single-instruction `vpermps` E2M1 + UE8M0 `MXFP4_G32` GEMV for one 16-row tile
 /// across `CNT` tokens simultaneously.
 ///
@@ -90,11 +142,9 @@ unsafe fn gemv_mxfp4_tile_avx512<const CNT: usize>(
     num_kblk: usize,
 ) -> [[f32; 16]; CNT] {
     use core::arch::x86_64::{
-        __m128i, __m512i, _mm512_add_ps, _mm512_and_si512, _mm512_castsi512_ps,
-        _mm512_cmpeq_epi32_mask, _mm512_cvtepu8_epi32, _mm512_fmadd_ps, _mm512_loadu_ps,
-        _mm512_loadu_si512, _mm512_mask_blend_epi32, _mm512_permutexvar_ps, _mm512_set1_epi32,
-        _mm512_set1_ps, _mm512_setzero_ps, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_storeu_ps,
-        _mm_loadu_si128, _mm_prefetch, _MM_HINT_T0,
+        __m512i, _mm512_add_ps, _mm512_and_si512, _mm512_fmadd_ps, _mm512_loadu_ps,
+        _mm512_loadu_si512, _mm512_permutexvar_ps, _mm512_set1_epi32, _mm512_set1_ps,
+        _mm512_setzero_ps, _mm512_srli_epi32, _mm512_storeu_ps, _mm_prefetch, _MM_HINT_T0,
     };
 
     let lut = _mm512_loadu_ps(E2M1_LUT.as_ptr());
@@ -146,14 +196,7 @@ unsafe fn gemv_mxfp4_tile_avx512<const CNT: usize>(
             if CNT == 1 {
                 acc[0] = _mm512_add_ps(acc[0], acc1);
             }
-            let raw_u8 = _mm_loadu_si128(sc_blk.add(g * 16).cast::<__m128i>());
-            let e_i32 = _mm512_cvtepu8_epi32(raw_u8);
-            let mut s_bits = _mm512_slli_epi32(e_i32, 23);
-            let m_zero = _mm512_cmpeq_epi32_mask(e_i32, zero_i);
-            let m_ff = _mm512_cmpeq_epi32_mask(e_i32, ff_i);
-            s_bits = _mm512_mask_blend_epi32(m_zero, s_bits, subnorm_bits);
-            s_bits = _mm512_mask_blend_epi32(m_ff, s_bits, zero_i);
-            let sc_f32 = _mm512_castsi512_ps(s_bits);
+            let sc_f32 = decode_ue8m0_16_avx512(sc_blk.add(g * 16), zero_i, ff_i, subnorm_bits);
             for j in 0..CNT {
                 totals[j] = _mm512_fmadd_ps(acc[j], sc_f32, totals[j]);
             }
@@ -165,6 +208,100 @@ unsafe fn gemv_mxfp4_tile_avx512<const CNT: usize>(
         _mm512_storeu_ps(out[j].as_mut_ptr(), totals[j]);
     }
     out
+}
+
+/// AVX-512 BF16 (`vpermw` + `vdpbf16ps`) `MXFP4_G32` GEMV for one 16-row tile across `CNT` tokens.
+///
+/// Decodes stride-4 E2M1 nibble pairs `(n0, n4), (n1, n5), (n2, n6), (n3, n7)` directly into
+/// bit-exact BF16 pairs via duplicated-LUT `vpermw` with zero masking, accumulates with dual
+/// `vdpbf16ps` streams per token, and applies 16-lane vectorized `UE8M0` scales.
+///
+/// # Safety
+///
+/// Caller must ensure host supports `avx512f,avx512bw,avx512vl,avx512bf16,fma` and pointers cover
+/// `num_kblk * 32` packed BF16 `u32` pairs (`x_pair_ptrs`), `num_kblk * 128` `u32` (`qw_tile`),
+/// and `num_kblk * 32` `u8` (`sc_tile`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16,fma")]
+#[inline]
+unsafe fn gemv_mxfp4_tile_avx512bf16<const CNT: usize>(
+    x_pair_ptrs: &[*const u32; CNT],
+    qw_tile: *const u32,
+    sc_tile: *const u8,
+    num_kblk: usize,
+) -> [[f32; 16]; CNT] {
+    use core::arch::x86_64::{
+        __m512i, _mm512_add_ps, _mm512_fmadd_ps, _mm512_loadu_si512, _mm512_set1_epi32,
+        _mm512_setzero_ps, _mm512_storeu_ps, _mm_prefetch, _MM_HINT_T0,
+    };
+
+    let lut_bf16 = _mm512_loadu_si512(E2M1_BF16_LUT32.as_ptr().cast::<__m512i>());
+    let zero_i = _mm512_set1_epi32(0);
+    let ff_i = _mm512_set1_epi32(0xFF);
+    let subnorm_bits = _mm512_set1_epi32(0x0040_0000);
+    let mut totals = [_mm512_setzero_ps(); CNT];
+
+    for kb in 0..num_kblk {
+        let qw_blk = qw_tile.add(kb * U32_PER_KBLK);
+        let sc_blk = sc_tile.add(kb * SC_PER_KBLK);
+        if kb + 1 < num_kblk {
+            _mm_prefetch::<_MM_HINT_T0>(qw_blk.add(U32_PER_KBLK).cast::<i8>());
+            _mm_prefetch::<_MM_HINT_T0>(sc_blk.add(SC_PER_KBLK).cast::<i8>());
+        }
+        for g in 0..2 {
+            let mut acc0 = [_mm512_setzero_ps(); CNT];
+            let mut acc1 = [_mm512_setzero_ps(); CNT];
+            for sub_in_g in 0..4 {
+                let sub = g * 4 + sub_in_g;
+                let p0 = _mm512_loadu_si512(qw_blk.add(sub * 16).cast::<__m512i>());
+                accum_4bit_sub_avx512bf16(
+                    p0,
+                    lut_bf16,
+                    x_pair_ptrs,
+                    kb * (K_BLK / 2) + sub * 4,
+                    &mut acc0,
+                    &mut acc1,
+                );
+            }
+            let sc_f32 = decode_ue8m0_16_avx512(sc_blk.add(g * 16), zero_i, ff_i, subnorm_bits);
+            for j in 0..CNT {
+                totals[j] = _mm512_fmadd_ps(_mm512_add_ps(acc0[j], acc1[j]), sc_f32, totals[j]);
+            }
+        }
+    }
+
+    let mut out = [[0.0f32; 16]; CNT];
+    for j in 0..CNT {
+        _mm512_storeu_ps(out[j].as_mut_ptr(), totals[j]);
+    }
+    out
+}
+
+/// Converts 16 `f32` outputs of one Phase-1 tile into 8 stride-4 packed BF16 `u32` pairs
+/// (`[0,4,1,5,2,6,3,7 | 8,12,9,13,10,14,11,15]`) and stores directly to `dst`.
+///
+/// # Safety
+///
+/// Caller must ensure host supports `avx512f,avx512bw,avx512vl,avx512bf16` and `dst` covers 8 `u32`s.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+#[inline]
+unsafe fn store_16_f32_as_bf16_stride4_pairs(vals: &[f32; 16], dst: *mut u32) {
+    use core::arch::x86_64::{
+        __m256bh, __m256i, _mm256_setr_epi8, _mm256_shuffle_epi8, _mm256_storeu_si256,
+        _mm512_cvtneps_pbh, _mm512_loadu_ps,
+    };
+    let f = _mm512_loadu_ps(vals.as_ptr());
+    let bh: __m256bh = _mm512_cvtneps_pbh(f);
+    // SAFETY: `__m256bh` and `__m256i` share identical 256-bit layout for `vpshufb`.
+    let bits: __m256i = core::mem::transmute(bh);
+    let shuf = _mm256_setr_epi8(
+        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14,
+        15, // lane 0: (0,4),(1,5),(2,6),(3,7)
+        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14,
+        15, // lane 1: (8,12),(9,13),(10,14),(11,15)
+    );
+    _mm256_storeu_si256(dst.cast::<__m256i>(), _mm256_shuffle_epi8(bits, shuf));
 }
 
 /// Decodes 8 consecutive `UE8M0` scale bytes into 8 FP32 scale factors using AVX2.
@@ -277,10 +414,24 @@ unsafe fn gemv_mxfp4_tile_avx2<const CNT: usize>(
     out
 }
 
+#[derive(Clone, Copy)]
+enum Mxfp4TileInput<'a> {
+    F32(&'a [f32]),
+    #[cfg(target_arch = "x86_64")]
+    Bf16Pairs(&'a [u32]),
+}
+
+#[derive(Clone, Copy)]
+enum Mxfp4PhaseOut {
+    F32(SyncMutPtr<f32>),
+    #[cfg(target_arch = "x86_64")]
+    Bf16Pairs(SyncMutPtr<u32>),
+}
+
 #[inline]
 fn dispatch_mxfp4_tile(
     isa: CpuMoeIsa,
-    x_f32: &[f32],
+    input: Mxfp4TileInput<'_>,
     x_offsets: &[usize],
     qw_tile: &[u32],
     sc_tile: &[u8],
@@ -289,6 +440,42 @@ fn dispatch_mxfp4_tile(
 ) {
     let cnt = x_offsets.len();
     debug_assert!((1..=4).contains(&cnt) && out_rows.len() == cnt);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Mxfp4TileInput::Bf16Pairs(x_pairs) = input {
+            macro_rules! run_bf16 {
+                ($c:expr) => {{
+                    let ptrs: [*const u32; $c] = std::array::from_fn(|j| {
+                        // SAFETY: `x_offsets[j] / 2 + num_kblk * 32 <= x_pairs.len()` validated up-front.
+                        unsafe { x_pairs.as_ptr().add(x_offsets[j] / 2) }
+                    });
+                    let res = {
+                        // SAFETY: Caller verified `Avx512Bf16` via `clamp_to_supported()` and slice lengths.
+                        unsafe {
+                            gemv_mxfp4_tile_avx512bf16::<$c>(
+                                &ptrs,
+                                qw_tile.as_ptr(),
+                                sc_tile.as_ptr(),
+                                num_kblk,
+                            )
+                        }
+                    };
+                    out_rows[..$c].copy_from_slice(&res);
+                    return;
+                }};
+            }
+            match cnt {
+                1 => run_bf16!(1),
+                2 => run_bf16!(2),
+                3 => run_bf16!(3),
+                4 => run_bf16!(4),
+                _ => return,
+            }
+        }
+    }
+    let Mxfp4TileInput::F32(x_f32) = input else {
+        unreachable!("Bf16Pairs handled on x86_64 above");
+    };
     #[cfg(target_arch = "x86_64")]
     {
         macro_rules! run_simd {
@@ -306,10 +493,10 @@ fn dispatch_mxfp4_tile(
             }};
         }
         match (isa, cnt) {
-            (CpuMoeIsa::Avx512, 1) => run_simd!(gemv_mxfp4_tile_avx512, 1),
-            (CpuMoeIsa::Avx512, 2) => run_simd!(gemv_mxfp4_tile_avx512, 2),
-            (CpuMoeIsa::Avx512, 3) => run_simd!(gemv_mxfp4_tile_avx512, 3),
-            (CpuMoeIsa::Avx512, 4) => run_simd!(gemv_mxfp4_tile_avx512, 4),
+            (CpuMoeIsa::Avx512Bf16 | CpuMoeIsa::Avx512, 1) => run_simd!(gemv_mxfp4_tile_avx512, 1),
+            (CpuMoeIsa::Avx512Bf16 | CpuMoeIsa::Avx512, 2) => run_simd!(gemv_mxfp4_tile_avx512, 2),
+            (CpuMoeIsa::Avx512Bf16 | CpuMoeIsa::Avx512, 3) => run_simd!(gemv_mxfp4_tile_avx512, 3),
+            (CpuMoeIsa::Avx512Bf16 | CpuMoeIsa::Avx512, 4) => run_simd!(gemv_mxfp4_tile_avx512, 4),
             (CpuMoeIsa::Avx2, 1) => run_simd!(gemv_mxfp4_tile_avx2, 1),
             (CpuMoeIsa::Avx2, 2) => run_simd!(gemv_mxfp4_tile_avx2, 2),
             (CpuMoeIsa::Avx2, 3) => run_simd!(gemv_mxfp4_tile_avx2, 3),
@@ -387,8 +574,8 @@ fn run_mxfp4_phase<const IS_W2: bool>(
     req: &Mxfp4EvalReq<'_>,
     active_groups: &[usize],
     slot_offs: &[usize],
-    in_slice: &[f32],
-    out_ptr: SyncMutPtr<f32>,
+    in_slice: Mxfp4TileInput<'_>,
+    out_ptr: Mxfp4PhaseOut,
 ) {
     let total_elems = req.num_tokens * req.latent;
     let (k_dim, n_dim) = if IS_W2 {
@@ -439,21 +626,42 @@ fn run_mxfp4_phase<const IS_W2: bool>(
                 );
                 for (j, row) in tile_out.iter().enumerate().take(cnt) {
                     if IS_W2 {
+                        let Mxfp4PhaseOut::F32(dst_f32) = out_ptr else {
+                            unreachable!("Phase 2 always accumulates into f32 TLS");
+                        };
                         let (tok, wt) = (toks[i + j], wts[i + j]);
                         let dst_off = tid * total_elems + tok * req.latent + tile * 16;
                         for (lane, &val) in row.iter().enumerate() {
                             // SAFETY: `tid` owns `tls_y_tile[tid * total_elems..(tid + 1) * total_elems]`.
                             unsafe {
-                                *out_ptr.ptr().add(dst_off + lane) += val * wt;
+                                *dst_f32.ptr().add(dst_off + lane) += val * wt;
                             }
                         }
                     } else {
-                        let dst_off = (slot_base + i + j) * req.inter + tile * 16;
-                        for (lane, &val) in row.iter().enumerate() {
-                            // SAFETY: `(slot_base + i + j, tile)` is unique across Phase 1 tasks.
-                            unsafe {
-                                *out_ptr.ptr().add(dst_off + lane) =
-                                    clamped_relu2_scalar(val, req.clamp_scale);
+                        match out_ptr {
+                            Mxfp4PhaseOut::F32(dst_f32) => {
+                                let dst_off = (slot_base + i + j) * req.inter + tile * 16;
+                                for (lane, &val) in row.iter().enumerate() {
+                                    // SAFETY: `(slot_base + i + j, tile)` is unique across Phase 1 tasks.
+                                    unsafe {
+                                        *dst_f32.ptr().add(dst_off + lane) =
+                                            clamped_relu2_scalar(val, req.clamp_scale);
+                                    }
+                                }
+                            }
+                            #[cfg(target_arch = "x86_64")]
+                            Mxfp4PhaseOut::Bf16Pairs(dst_bf16) => {
+                                let activated: [f32; 16] = std::array::from_fn(|lane| {
+                                    clamped_relu2_scalar(row[lane], req.clamp_scale)
+                                });
+                                let dst_off = (slot_base + i + j) * (req.inter / 2) + tile * 8;
+                                // SAFETY: Host supports `Avx512Bf16` and `(slot_base + i + j, tile)` owns 8 unique `u32` pairs.
+                                unsafe {
+                                    store_16_f32_as_bf16_stride4_pairs(
+                                        &activated,
+                                        dst_bf16.ptr().add(dst_off),
+                                    );
+                                }
                             }
                         }
                     }
@@ -462,6 +670,78 @@ fn run_mxfp4_phase<const IS_W2: bool>(
             }
         }
     });
+}
+
+fn eval_mxfp4_two_phase(
+    pool: &mut SpinPool,
+    sc: &mut ScratchBuffers,
+    isa: CpuMoeIsa,
+    req: &Mxfp4EvalReq<'_>,
+    total_elems: usize,
+    mid_elems: usize,
+    tls_ptr: Mxfp4PhaseOut,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if isa == CpuMoeIsa::Avx512Bf16 {
+        let (x_pairs_len, mid_pairs_len) = (total_elems / 2, mid_elems / 2);
+        ensure_zeroed(&mut sc.x_bf16_pairs, x_pairs_len);
+        ensure_zeroed(&mut sc.mid_bf16_pairs, mid_pairs_len);
+        // SAFETY: `isa == Avx512Bf16` after `clamp_to_supported()`, `total_elems % 64 == 0`.
+        unsafe {
+            pack_bf16_pairs_from_f16_avx512bf16(
+                &req.x_f16[..total_elems],
+                &mut sc.x_bf16_pairs[..x_pairs_len],
+                &BF16_PERM_STRIDE4,
+            );
+        }
+        let mid_ptr = Mxfp4PhaseOut::Bf16Pairs(SyncMutPtr::new(sc.mid_bf16_pairs.as_mut_ptr()));
+        run_mxfp4_phase::<false>(
+            pool,
+            isa,
+            req,
+            &sc.active_groups,
+            &sc.group_slot_off,
+            Mxfp4TileInput::Bf16Pairs(&sc.x_bf16_pairs[..x_pairs_len]),
+            mid_ptr,
+        );
+        run_mxfp4_phase::<true>(
+            pool,
+            isa,
+            req,
+            &sc.active_groups,
+            &sc.group_slot_off,
+            Mxfp4TileInput::Bf16Pairs(&sc.mid_bf16_pairs[..mid_pairs_len]),
+            tls_ptr,
+        );
+        return;
+    }
+    ensure_zeroed(&mut sc.x_f32, total_elems);
+    ensure_zeroed(&mut sc.mid_f32, mid_elems);
+    for (dst, &src) in sc.x_f32[..total_elems]
+        .iter_mut()
+        .zip(req.x_f16[..total_elems].iter())
+    {
+        *dst = f16_bits_to_f32(src);
+    }
+    let mid_ptr = Mxfp4PhaseOut::F32(SyncMutPtr::new(sc.mid_f32.as_mut_ptr()));
+    run_mxfp4_phase::<false>(
+        pool,
+        isa,
+        req,
+        &sc.active_groups,
+        &sc.group_slot_off,
+        Mxfp4TileInput::F32(&sc.x_f32[..total_elems]),
+        mid_ptr,
+    );
+    run_mxfp4_phase::<true>(
+        pool,
+        isa,
+        req,
+        &sc.active_groups,
+        &sc.group_slot_off,
+        Mxfp4TileInput::F32(&sc.mid_f32[..mid_elems]),
+        tls_ptr,
+    );
 }
 
 /// Evaluates grouped cold `MXFP4_G32` non-gated clamped squared-ReLU experts over `SpinPool`.
@@ -501,6 +781,7 @@ pub(crate) fn eval_mxfp4_relu2_core(
     }
 
     let _guard = InferenceActiveGuard::acquire();
+    let isa = isa.clamp_to_supported();
     let nt = pool.num_threads();
     let mid_elems = total_slots
         .checked_mul(req.inter)
@@ -508,38 +789,10 @@ pub(crate) fn eval_mxfp4_relu2_core(
     let tls_elems = nt
         .checked_mul(total_elems)
         .ok_or(CpuMoeError::InvalidArgument("tls_y_tile size overflow"))?;
-    ensure_zeroed(&mut sc.x_f32, total_elems);
-    ensure_zeroed(&mut sc.mid_f32, mid_elems);
     ensure_zeroed(&mut sc.tls_y_tile, tls_elems);
     sc.tls_y_tile[..tls_elems].fill(0.0);
-
-    for (dst, &src) in sc.x_f32[..total_elems]
-        .iter_mut()
-        .zip(req.x_f16[..total_elems].iter())
-    {
-        *dst = f16_bits_to_f32(src);
-    }
-
-    let mid_ptr = SyncMutPtr::new(sc.mid_f32.as_mut_ptr());
-    let tls_ptr = SyncMutPtr::new(sc.tls_y_tile.as_mut_ptr());
-    run_mxfp4_phase::<false>(
-        pool,
-        isa,
-        &req,
-        &sc.active_groups,
-        &sc.group_slot_off,
-        &sc.x_f32[..total_elems],
-        mid_ptr,
-    );
-    run_mxfp4_phase::<true>(
-        pool,
-        isa,
-        &req,
-        &sc.active_groups,
-        &sc.group_slot_off,
-        &sc.mid_f32[..total_slots * req.inter],
-        tls_ptr,
-    );
+    let tls_ptr = Mxfp4PhaseOut::F32(SyncMutPtr::new(sc.tls_y_tile.as_mut_ptr()));
+    eval_mxfp4_two_phase(pool, sc, isa, &req, total_elems, mid_elems, tls_ptr);
 
     // Deterministic reduction across threads -> FP16 output
     let tls = &mut sc.tls_y_tile[..nt * total_elems];

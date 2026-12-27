@@ -3,9 +3,29 @@
 use xedeek_core::quant::w3a16::W3A16G64Spec;
 
 use crate::kernel_skeleton::QuantKernel;
+#[cfg(target_arch = "x86_64")]
+use crate::simd_util::BF16_PERM_STRIDE8;
 
 const GRP: usize = W3A16G64Spec::GROUP_SIZE;
 const U32_PER_GRP: usize = W3A16G64Spec::U32_PER_TILE_GROUP;
+
+/// Exact BF16 encodings of signed 3-bit weights `[-4.0..=3.0]` repeated 4x across 32 lanes
+/// so AVX-512BW `vpermw` ignores bits `4:3` and decodes 3-bit indices with zero masking.
+#[cfg(target_arch = "x86_64")]
+const W3_SIGNED_BF16_LUT32: [u16; 32] = {
+    let mut lut = [0u16; 32];
+    let mut i = 0;
+    while i < 32 {
+        let bits = (((i & 7) as i32 - 4) as f32).to_bits();
+        assert!(
+            bits.trailing_zeros() >= 16,
+            "INT3 weight must be bit-exact in BF16"
+        );
+        lut[i] = (bits >> 16) as u16;
+        i += 1;
+    }
+    lut
+};
 
 pub(crate) struct W3A16Kernel<const PREFILL: bool = false>;
 
@@ -15,6 +35,8 @@ impl<const PREFILL: bool> QuantKernel for W3A16Kernel<PREFILL> {
     const U32_PER_GRP: usize = U32_PER_GRP;
     const AVX512_M1_UNROLL: usize = 4;
     const AVX512_BATCH_DN_UNROLL: usize = 2;
+    #[cfg(target_arch = "x86_64")]
+    const BF16_PERM: &'static [i16; 32] = &BF16_PERM_STRIDE8;
 
     fn accum_kg_scalar(x_grp: &[f32], qw_grp: &[u32], acc: &mut [f32; 16]) {
         for q in 0..2 {
@@ -49,6 +71,20 @@ impl<const PREFILL: bool> QuantKernel for W3A16Kernel<PREFILL> {
             sc_tiles,
             num_kg,
         )
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    unsafe fn gemv_ntiles_avx512bf16<const N: usize, const CNT: usize>(
+        x_pair_ptrs: &[*const u32; CNT],
+        _x_bias_ptrs: &[*const f32; CNT],
+        qw_tiles: [*const u32; N],
+        sc_tiles: [*const u16; N],
+        num_kg: usize,
+    ) -> [[core::arch::x86_64::__m512; CNT]; N] {
+        std::array::from_fn(|i| {
+            gemv_w3a16_g64_tile_avx512bf16::<CNT>(x_pair_ptrs, qw_tiles[i], sc_tiles[i], num_kg)
+        })
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -148,6 +184,84 @@ unsafe fn w3_prefetch_tiles(qw_tiles: &[*const u32], next_off: usize) {
         _mm_prefetch::<_MM_HINT_T0>(nxt.add(128));
         _mm_prefetch::<_MM_HINT_T0>(nxt.add(256));
     }
+}
+
+/// AVX-512 BF16 (`vpternlogd` + `vpermw` + `vdpbf16ps`) 2+1 split-plane `W3A16_G64` GEMV
+/// for one 16-row tile across `CNT` tokens simultaneously.
+///
+/// Combines 2-bit `lo` and 1-bit `hi` planes into 3-bit `(lo16, hi16)` indices via a single
+/// `vpternlogd` per stride-8 pair, decodes signed weights `[-4..=3]` bit-exact into BF16 via
+/// 4x-repeated `vpermw`, and accumulates with dual `vdpbf16ps` streams.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16,f16c,fma")]
+#[inline]
+unsafe fn gemv_w3a16_g64_tile_avx512bf16<const CNT: usize>(
+    x_pair_ptrs: &[*const u32; CNT],
+    qw_tile: *const u32,
+    sc_tile: *const u16,
+    num_kg: usize,
+) -> [core::arch::x86_64::__m512; CNT] {
+    use core::arch::x86_64::{
+        __m256i, __m512bh, __m512i, _mm256_loadu_si256, _mm512_add_ps, _mm512_cvtph_ps,
+        _mm512_dpbf16_ps, _mm512_fmadd_ps, _mm512_loadu_si512, _mm512_permutexvar_epi16,
+        _mm512_set1_epi32, _mm512_setzero_ps, _mm512_slli_epi32, _mm512_srli_epi32,
+        _mm512_ternarylogic_epi32,
+    };
+    let lut_bf16 = _mm512_loadu_si512(W3_SIGNED_BF16_LUT32.as_ptr().cast::<__m512i>());
+    let mask_lo16 = _mm512_set1_epi32(0x0000_FFFF);
+    let mask_03 = _mm512_set1_epi32(0x0003_0003);
+    let mut totals = [_mm512_setzero_ps(); CNT];
+    for kg in 0..num_kg {
+        let grp_off = kg * U32_PER_GRP;
+        if kg + 1 < num_kg {
+            w3_prefetch_tiles(&[qw_tile], grp_off + U32_PER_GRP);
+        }
+        let mut acc0 = [_mm512_setzero_ps(); CNT];
+        let mut acc1 = [_mm512_setzero_ps(); CNT];
+        for q in 0..2 {
+            let hi_raw = _mm512_loadu_si512(qw_tile.add(grp_off + 64 + q * 16).cast::<__m512i>());
+            for sub in 0..2 {
+                let p = q * 2 + sub;
+                let mut lo = _mm512_loadu_si512(qw_tile.add(grp_off + p * 16).cast::<__m512i>());
+                let mut hi = if sub == 0 {
+                    _mm512_ternarylogic_epi32::<0xE4>(
+                        _mm512_slli_epi32(hi_raw, 2),
+                        _mm512_slli_epi32(hi_raw, 10),
+                        mask_lo16,
+                    )
+                } else {
+                    _mm512_ternarylogic_epi32::<0xE4>(
+                        _mm512_srli_epi32(hi_raw, 14),
+                        _mm512_srli_epi32(hi_raw, 6),
+                        mask_lo16,
+                    )
+                };
+                let pair_off = kg * (GRP / 2) + p * 8;
+                for j in 0..8 {
+                    let idx = _mm512_ternarylogic_epi32::<0xE4>(lo, hi, mask_03);
+                    // SAFETY: `vpermw` produces 32 bit-exact BF16 lanes in the same 512-bit register layout as `__m512bh`.
+                    let w_bh: __m512bh =
+                        core::mem::transmute(_mm512_permutexvar_epi16(idx, lut_bf16));
+                    let acc = if (j & 1) == 0 { &mut acc0 } else { &mut acc1 };
+                    for t in 0..CNT {
+                        let x_pair = (*x_pair_ptrs[t].add(pair_off + j)).cast_signed();
+                        // SAFETY: Reinterpreting broadcast 32-bit `[lo_bf16, hi_bf16]` lanes as `__m512bh`.
+                        let x_bh: __m512bh = core::mem::transmute(_mm512_set1_epi32(x_pair));
+                        acc[t] = _mm512_dpbf16_ps(acc[t], w_bh, x_bh);
+                    }
+                    if j < 7 {
+                        lo = _mm512_srli_epi32(lo, 2);
+                        hi = _mm512_srli_epi32(hi, 1);
+                    }
+                }
+            }
+        }
+        let sc_f = _mm512_cvtph_ps(_mm256_loadu_si256(sc_tile.add(kg * 16).cast::<__m256i>()));
+        for t in 0..CNT {
+            totals[t] = _mm512_fmadd_ps(_mm512_add_ps(acc0[t], acc1[t]), sc_f, totals[t]);
+        }
+    }
+    totals
 }
 
 /// Keep the same pairwise sums for single and shared experts during verification.

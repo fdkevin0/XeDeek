@@ -7,6 +7,28 @@ use xedeek_core::quant::w4a16_g32_asym::W4A16G32AsymSpec;
 #[cfg(target_arch = "x86_64")]
 use crate::kernel_skeleton::accum_half_pair_kg_avx2;
 use crate::kernel_skeleton::QuantKernel;
+#[cfg(target_arch = "x86_64")]
+use crate::simd_util::{accum_4bit_sub_avx512bf16, BF16_PERM_STRIDE4};
+
+/// Exact BF16 encodings of centered signed 4-bit weights `[-8.0..=7.0]`, duplicated across
+/// `[0..16]` and `[16..32]` so `vpermw` ignores bit 4 and avoids `8 * sum(x)` cancellation.
+#[cfg(target_arch = "x86_64")]
+const W4_SIGNED_BF16_LUT32: [u16; 32] = {
+    let mut lut = [0u16; 32];
+    let mut i = 0;
+    while i < 16 {
+        let bits = ((i as i32 - 8) as f32).to_bits();
+        assert!(
+            bits.trailing_zeros() >= 16,
+            "INT4 weight must be bit-exact in BF16"
+        );
+        let bf16 = (bits >> 16) as u16;
+        lut[i] = bf16;
+        lut[i + 16] = bf16;
+        i += 1;
+    }
+    lut
+};
 
 /// Compile-time specialized 4-bit nibble-packed MoE kernel shared by `W4A16_G128` (`SUBS = 16`,
 /// `ASYM = false`) and `W4A16_G32_ASYM` (`SUBS = 4`, `ASYM = true`).
@@ -42,6 +64,8 @@ impl<const PREFILL: bool, const SUBS: usize, const ASYM: bool> QuantKernel
     const ASYM_SCALE_MIN: bool = ASYM;
     const AVX512_M1_UNROLL: usize = 1;
     const AVX512_BATCH_DN_UNROLL: usize = 1;
+    #[cfg(target_arch = "x86_64")]
+    const BF16_PERM: &'static [i16; 32] = &BF16_PERM_STRIDE4;
 
     #[inline]
     fn qw_tile_stride(k: usize) -> usize {
@@ -95,6 +119,26 @@ impl<const PREFILL: bool, const SUBS: usize, const ASYM: bool> QuantKernel
 
     #[cfg(target_arch = "x86_64")]
     #[inline]
+    unsafe fn gemv_ntiles_avx512bf16<const N: usize, const CNT: usize>(
+        x_pair_ptrs: &[*const u32; CNT],
+        x_bias_ptrs: &[*const f32; CNT],
+        qw_tiles: [*const u32; N],
+        sc_tiles: [*const u16; N],
+        num_kg: usize,
+    ) -> [[core::arch::x86_64::__m512; CNT]; N] {
+        std::array::from_fn(|i| {
+            gemv_w4a16_tile_avx512bf16::<CNT, SUBS, ASYM>(
+                x_pair_ptrs,
+                x_bias_ptrs,
+                qw_tiles[i],
+                sc_tiles[i],
+                num_kg,
+            )
+        })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
     unsafe fn prefetch_next_kg_avx2(qw_grp: *const u32) {
         use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
         _mm_prefetch::<_MM_HINT_T0>(qw_grp.add(Self::U32_PER_GRP).cast::<i8>());
@@ -134,6 +178,72 @@ impl<const PREFILL: bool, const SUBS: usize, const ASYM: bool> QuantKernel
             accum_half_pair_kg_avx2::<Self, CHUNK>(x_ptrs, x_bias_ptrs, kg, qw_grp, sc_grp, totals);
         }
     }
+}
+
+/// AVX-512 BF16 (`vpermw` + `vdpbf16ps`) 4-bit nibble-packed GEMV for one 16-row tile
+/// across `CNT` tokens simultaneously.
+///
+/// Decodes stride-4 nibble pairs `(n0, n4), (n1, n5), (n2, n6), (n3, n7)` directly into
+/// centered bit-exact BF16 values `[-8..=7]`. For asymmetric `W4A16_G32_ASYM`, rewrites
+/// `d * u + m = d * (u - 8) + (m + 8 * d)` to eliminate BF16/FP32 mean-term cancellation.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16,f16c,fma")]
+#[inline]
+unsafe fn gemv_w4a16_tile_avx512bf16<const CNT: usize, const SUBS: usize, const ASYM: bool>(
+    x_pair_ptrs: &[*const u32; CNT],
+    x_bias_ptrs: &[*const f32; CNT],
+    qw_tile: *const u32,
+    sc_tile: *const u16,
+    num_kg: usize,
+) -> [core::arch::x86_64::__m512; CNT] {
+    use core::arch::x86_64::{
+        __m256i, __m512i, _mm256_loadu_si256, _mm512_add_ps, _mm512_cvtph_ps, _mm512_fmadd_ps,
+        _mm512_loadu_si512, _mm512_set1_ps, _mm512_setzero_ps, _mm_prefetch, _MM_HINT_T0,
+    };
+    let (pair_grp, u32_per_grp, sc_u16_per_grp) = (SUBS * 4, SUBS * 16, if ASYM { 32 } else { 16 });
+    let lut_bf16 = _mm512_loadu_si512(W4_SIGNED_BF16_LUT32.as_ptr().cast::<__m512i>());
+    let eight = _mm512_set1_ps(8.0);
+    let mut totals = [_mm512_setzero_ps(); CNT];
+    for kg in 0..num_kg {
+        let qw_grp = qw_tile.add(kg * u32_per_grp);
+        let sc_grp = sc_tile.add(kg * sc_u16_per_grp);
+        let mut acc0 = [_mm512_setzero_ps(); CNT];
+        let mut acc1 = [_mm512_setzero_ps(); CNT];
+        if kg + 1 < num_kg {
+            _mm_prefetch::<_MM_HINT_T0>(qw_grp.add(u32_per_grp).cast::<i8>());
+            _mm_prefetch::<_MM_HINT_T0>(qw_grp.add(u32_per_grp + 16).cast::<i8>());
+        }
+        for sub in 0..SUBS {
+            if sub + 4 < SUBS {
+                _mm_prefetch::<_MM_HINT_T0>(qw_grp.add((sub + 4) * 16).cast::<i8>());
+            }
+            let p0 = _mm512_loadu_si512(qw_grp.add(sub * 16).cast::<__m512i>());
+            accum_4bit_sub_avx512bf16(
+                p0,
+                lut_bf16,
+                x_pair_ptrs,
+                kg * pair_grp + sub * 4,
+                &mut acc0,
+                &mut acc1,
+            );
+        }
+        let d_f = _mm512_cvtph_ps(_mm256_loadu_si256(sc_grp.cast::<__m256i>()));
+        if ASYM {
+            let m_f = _mm512_cvtph_ps(_mm256_loadu_si256(sc_grp.add(16).cast::<__m256i>()));
+            let m_adj = _mm512_fmadd_ps(eight, d_f, m_f);
+            for j in 0..CNT {
+                let dot_centered = _mm512_add_ps(acc0[j], acc1[j]);
+                let x_sum = _mm512_set1_ps(*x_bias_ptrs[j].add(kg));
+                totals[j] = _mm512_fmadd_ps(dot_centered, d_f, totals[j]);
+                totals[j] = _mm512_fmadd_ps(x_sum, m_adj, totals[j]);
+            }
+        } else {
+            for j in 0..CNT {
+                totals[j] = _mm512_fmadd_ps(_mm512_add_ps(acc0[j], acc1[j]), d_f, totals[j]);
+            }
+        }
+    }
+    totals
 }
 
 /// Split even and odd nibbles for verification so sharing an expert with a
@@ -433,6 +543,7 @@ mod tests {
         let y_scalar = eval_isa(CpuMoeIsa::Scalar);
         let y_avx2 = eval_isa(CpuMoeIsa::Avx2);
         let y_avx512 = eval_isa(CpuMoeIsa::Avx512);
+        let y_bf16 = eval_isa(CpuMoeIsa::Avx512Bf16);
 
         let max_rel_err = |got: &[f32]| -> f32 {
             let norm_ref: f32 = y_ref.iter().map(|&v| v * v).sum::<f32>().sqrt();
@@ -447,5 +558,6 @@ mod tests {
         assert!(max_rel_err(&y_scalar) < 1e-4);
         assert!(max_rel_err(&y_avx2) < 1e-4);
         assert!(max_rel_err(&y_avx512) < 1e-4);
+        assert!(max_rel_err(&y_bf16) < 1e-2);
     }
 }

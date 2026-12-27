@@ -242,6 +242,10 @@ fn assert_decode_rows(isa: CpuMoeIsa, gu: MoeWeightFormat, dn: MoeWeightFormat, 
 fn verify_rows_match_decode_when_drafts_share_experts() {
     use MoeWeightFormat::{W4A16G32Asym as W4G32, W3A16G64 as W3, W4A16G128 as W4};
     let _gate = BENCH_GATE.read().unwrap();
+    assert_decode_rows(CpuMoeIsa::Avx512Bf16, W4, W4, 32);
+    assert_decode_rows(CpuMoeIsa::Avx512Bf16, W3, W3, 38);
+    assert_decode_rows(CpuMoeIsa::Avx512Bf16, W3, W4, 32);
+    assert_decode_rows(CpuMoeIsa::Avx512Bf16, W4G32, W4G32, 32);
     assert_decode_rows(CpuMoeIsa::Avx512, W4, W4, 32);
     assert_decode_rows(CpuMoeIsa::Avx512, W3, W3, 38);
     assert_decode_rows(CpuMoeIsa::Avx512, W3, W4, 32);
@@ -277,6 +281,14 @@ fn prefill_preserves_prompt_rounding_for_shared_experts() {
     };
     assert_eq!(prefill(CpuMoeIsa::Avx512), 0x253d);
     assert_eq!(prefill(CpuMoeIsa::Avx2), 0x253d);
+}
+
+fn min_cosine_sim_for(isa: CpuMoeIsa) -> f64 {
+    if isa == CpuMoeIsa::Avx512Bf16 {
+        0.99998
+    } else {
+        0.999999
+    }
 }
 
 fn cosine_sim_f64(a: &[f32], b: &[f64]) -> f64 {
@@ -318,8 +330,9 @@ fn run_parity_suite(gu_fmt: MoeWeightFormat, dn_fmt: MoeWeightFormat, seed: u64)
     eng_1t
         .eval_cold_experts_f16(gu_fmt, dn_fmt, &x_m1, &views, &wts, H, I, &mut y_1t)
         .unwrap();
+    let min_cos = min_cosine_sim_for(eng_6t.active_isa());
     assert_eq!(y_6t, y_1t);
-    assert!(cosine_sim_f64(&f16_vec_to_f32(&y_6t), &ref_m1) >= 0.999999);
+    assert!(cosine_sim_f64(&f16_vec_to_f32(&y_6t), &ref_m1) >= min_cos);
 
     // M=4 batch parity
     let x_m4 = rng.f16_vec(4 * H);
@@ -348,7 +361,7 @@ fn run_parity_suite(gu_fmt: MoeWeightFormat, dn_fmt: MoeWeightFormat, seed: u64)
     eng_6t
         .eval_cold_experts_batch_f16(gu_fmt, dn_fmt, &x_m4, 4, &groups, H, I, &mut y_b_f16)
         .unwrap();
-    assert!(cosine_sim_f64(&f16_vec_to_f32(&y_b_f16), &ref_m4) >= 0.999999);
+    assert!(cosine_sim_f64(&f16_vec_to_f32(&y_b_f16), &ref_m4) >= min_cos);
 
     // M=12 prefill (>8 tokens per group) parity
     let m12 = 12usize;
@@ -383,7 +396,7 @@ fn run_parity_suite(gu_fmt: MoeWeightFormat, dn_fmt: MoeWeightFormat, seed: u64)
     eng_6t
         .eval_cold_experts_prefill_f16(gu_fmt, dn_fmt, &x_m12, m12, &p_groups, H, I, &mut y_p_f16)
         .unwrap();
-    assert!(cosine_sim_f64(&f16_vec_to_f32(&y_p_f16), &ref_m12) >= 0.999999);
+    assert!(cosine_sim_f64(&f16_vec_to_f32(&y_p_f16), &ref_m12) >= min_cos);
 }
 
 #[test]
@@ -606,7 +619,8 @@ fn check_fused_parity_for_isa(isa: CpuMoeIsa) {
         y_m1, y_m1_1t,
         "{isa:?} M=1 6T fused must be bit-identical to 1T"
     );
-    assert!(cosine_sim_f64(&f16_vec_to_f32(&y_m1), &ref_m1) >= 0.999999);
+    let min_cos = min_cosine_sim_for(isa);
+    assert!(cosine_sim_f64(&f16_vec_to_f32(&y_m1), &ref_m1) >= min_cos);
 
     for (m, cnts, toks, wts) in [
         (
@@ -636,12 +650,15 @@ fn check_fused_parity_for_isa(isa: CpuMoeIsa) {
             y_6t, y_1t,
             "{isa:?} M={m} 6T fused must be bit-identical to 1T"
         );
-        assert!(cosine_sim_f64(&f16_vec_to_f32(&y_6t), &ref_m) >= 0.999999);
+        assert!(cosine_sim_f64(&f16_vec_to_f32(&y_6t), &ref_m) >= min_cos);
     }
 }
 
 fn check_fused_parity_all_supported_isas() {
     check_fused_parity_for_isa(CpuMoeIsa::Scalar);
+    if xedeek_cpu_moe::cpu_supports_avx512_bf16_moe() {
+        check_fused_parity_for_isa(CpuMoeIsa::Avx512Bf16);
+    }
     if xedeek_cpu_moe::cpu_supports_avx512_moe() {
         check_fused_parity_for_isa(CpuMoeIsa::Avx512);
     }
@@ -735,5 +752,71 @@ fn w3gu_w4dn_grouped_9exp_m6_parity_h2560_i640() {
     eng_6t
         .eval_cold_experts_batch_f16(gu_fmt, dn_fmt, &x_m6, 6, &groups, H, I, &mut y_f16)
         .unwrap();
-    assert!(cosine_sim_f64(&f16_vec_to_f32(&y_f16), &ref_m6) >= 0.999999);
+    assert!(
+        cosine_sim_f64(&f16_vec_to_f32(&y_f16), &ref_m6) >= min_cosine_sim_for(eng_6t.active_isa())
+    );
+}
+
+fn assert_bf16_cnt1_to_4_boundary(fmt: MoeWeightFormat, h: usize, inter: usize, seed: u64) {
+    let mut rng = Rng(seed);
+    let expert = make_expert(&mut rng, fmt, fmt, h, inter);
+    let views = [expert.view()];
+    let x_all = rng.f16_vec(4 * h);
+    let wts = [0.65, 0.45, 0.55, 0.35, 0.0, 0.0, 0.0, 0.0];
+    let eng_scalar = CpuMoeEngine::with_isa(2, CpuMoeIsa::Scalar);
+    let eng_bf16 = CpuMoeEngine::with_isa(2, CpuMoeIsa::Avx512Bf16);
+    for cnt in 1usize..=4 {
+        let groups = make_batch_groups(&views, &[cnt], [0, 1, 2, 3, 0, 0, 0, 0], wts);
+        let (mut y_scalar, mut y_bf16) = (vec![0u16; cnt * h], vec![0u16; cnt * h]);
+        eng_scalar
+            .eval_cold_experts_batch_f16(
+                fmt,
+                fmt,
+                &x_all[..cnt * h],
+                cnt,
+                &groups,
+                h,
+                inter,
+                &mut y_scalar,
+            )
+            .unwrap();
+        eng_bf16
+            .eval_cold_experts_batch_f16(
+                fmt,
+                fmt,
+                &x_all[..cnt * h],
+                cnt,
+                &groups,
+                h,
+                inter,
+                &mut y_bf16,
+            )
+            .unwrap();
+        let ref_f64: Vec<f64> = y_scalar
+            .iter()
+            .map(|&v| f64::from(f16_bits_to_f32(v)))
+            .collect();
+        let got_f32 = f16_vec_to_f32(&y_bf16);
+        let rel = rel_err_f64(&got_f32, &ref_f64);
+        let cos = cosine_sim_f64(&got_f32, &ref_f64);
+        assert!(
+            rel < 1e-2,
+            "{fmt:?} ({h}x{inter}, CNT={cnt}) rel_err={rel:.4e}"
+        );
+        assert!(
+            cos >= 0.9999,
+            "{fmt:?} ({h}x{inter}, CNT={cnt}) cos={cos:.6}"
+        );
+    }
+}
+
+#[test]
+fn avx512bf16_cnt1_to_4_and_boundary_shapes_match_scalar() {
+    let _gate = BENCH_GATE.read().unwrap();
+    assert_bf16_cnt1_to_4_boundary(MoeWeightFormat::W4A16G128, 128, 128, 2_026_701);
+    assert_bf16_cnt1_to_4_boundary(MoeWeightFormat::W4A16G128, 384, 256, 2_026_702);
+    assert_bf16_cnt1_to_4_boundary(MoeWeightFormat::W4A16G32Asym, 32, 32, 2_026_703);
+    assert_bf16_cnt1_to_4_boundary(MoeWeightFormat::W4A16G32Asym, 96, 64, 2_026_704);
+    assert_bf16_cnt1_to_4_boundary(MoeWeightFormat::W3A16G64, 64, 64, 2_026_705);
+    assert_bf16_cnt1_to_4_boundary(MoeWeightFormat::W3A16G64, 192, 128, 2_026_706);
 }

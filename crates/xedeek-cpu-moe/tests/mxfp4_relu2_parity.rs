@@ -125,6 +125,89 @@ fn max_ulp(a: &[u16], b: &[u16]) -> u16 {
         .unwrap_or(0)
 }
 
+fn l2_rel_err_f16(got: &[u16], want: &[u16]) -> f64 {
+    let norm_want = want
+        .iter()
+        .map(|&w| f64::from(f16_bits_to_f32(w)).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let norm_diff = got
+        .iter()
+        .zip(want.iter())
+        .map(|(&g, &w)| (f64::from(f16_bits_to_f32(g)) - f64::from(f16_bits_to_f32(w))).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    norm_diff / norm_want.max(1e-12)
+}
+
+fn cosine_sim_f16(got: &[u16], want: &[u16]) -> f64 {
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&g, &w) in got.iter().zip(want.iter()) {
+        let a = f64::from(f16_bits_to_f32(g));
+        let b = f64::from(f16_bits_to_f32(w));
+        dot += a * b;
+        na += a * a;
+        nb += b * b;
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
+fn assert_mxfp4_bf16_shape_and_cnt_parity(latent: usize, inter: usize, seed: u64) {
+    let clamp_scale = 16.0f32;
+    let params = (latent, inter, clamp_scale);
+    let (e0_w1q, e0_w1s, e0_w2q, e0_w2s) = make_deterministic_expert(seed, latent, inter);
+    let e0 = Mxfp4Relu2ExpertView {
+        w1_qw: &e0_w1q,
+        w1_sc: &e0_w1s,
+        w2_qw: &e0_w2q,
+        w2_sc: &e0_w2s,
+    };
+    let x_all = make_test_inputs(5, latent);
+    let wts_all = [0.6f32, 0.4, 0.75, 0.5, 0.85];
+    let toks_all = [0usize, 1, 2, 3, 4];
+
+    // M=1 reference per token under Avx512Bf16 to verify CNT=1..4 bit-exact decode-vs-verify parity.
+    let single_bf16: Vec<Vec<u16>> = (0..4)
+        .map(|t| {
+            eval_m1_isa(
+                CpuMoeIsa::Avx512Bf16,
+                &x_all[t * latent..(t + 1) * latent],
+                &[e0],
+                &[wts_all[t]],
+                params,
+            )
+        })
+        .collect();
+
+    for cnt in [1usize, 2, 3, 4, 5] {
+        let groups = [Mxfp4Relu2Group {
+            expert: e0,
+            token_indices: &toks_all[..cnt],
+            route_weights: &wts_all[..cnt],
+        }];
+        let x_slice = &x_all[..cnt * latent];
+        let y_scalar = eval_grouped_isa(CpuMoeIsa::Scalar, x_slice, cnt, &groups, params);
+        let y_bf16 = eval_grouped_isa(CpuMoeIsa::Avx512Bf16, x_slice, cnt, &groups, params);
+        let l2 = l2_rel_err_f16(&y_bf16, &y_scalar);
+        let cos = cosine_sim_f16(&y_bf16, &y_scalar);
+        assert!(
+            l2 < 1e-2,
+            "MXFP4 BF16 ({latent}x{inter}, CNT={cnt}) l2_rel={l2:.4e}"
+        );
+        assert!(
+            cos >= 0.9999,
+            "MXFP4 BF16 ({latent}x{inter}, CNT={cnt}) cos={cos:.6}"
+        );
+        for (t, expected_row) in single_bf16.iter().enumerate().take(cnt.min(4)) {
+            assert_eq!(
+                &y_bf16[t * latent..(t + 1) * latent],
+                expected_row.as_slice(),
+                "MXFP4 BF16 ({latent}x{inter}, CNT={cnt}) row {t} must match M=1 bit-exact"
+            );
+        }
+    }
+}
+
 #[test]
 fn mxfp4_relu2_m1_and_grouped_match_reference_across_scalar_avx2_avx512() {
     let (latent, inter, clamp_scale) = (64usize, 128usize, 16.0f32);
@@ -230,4 +313,12 @@ fn mxfp4_relu2_m1_and_grouped_match_reference_across_scalar_avx2_avx512() {
         yg_avx2, yg_avx512,
         "Grouped AVX2 and AVX-512 (both FMA) must match bit-exact"
     );
+}
+
+#[test]
+fn mxfp4_relu2_avx512bf16_matches_scalar_across_cnt1_to_5_and_boundary_shapes() {
+    assert_mxfp4_bf16_shape_and_cnt_parity(64, 64, 11);
+    assert_mxfp4_bf16_shape_and_cnt_parity(128, 64, 22);
+    assert_mxfp4_bf16_shape_and_cnt_parity(64, 128, 33);
+    assert_mxfp4_bf16_shape_and_cnt_parity(192, 320, 44);
 }

@@ -63,6 +63,9 @@ pub(crate) trait QuantKernel: Sized {
     const AVX512_M1_UNROLL: usize;
     /// Batched `down_proj` AVX-512 tile unroll width (`2` for W3A16, `1` for W4A16).
     const AVX512_BATCH_DN_UNROLL: usize;
+    /// BF16 pair packing permutation matching this kernel's `vpermw` nibble pairing.
+    #[cfg(target_arch = "x86_64")]
+    const BF16_PERM: &'static [i16; 32];
 
     #[inline]
     fn qw_tile_stride(k: usize) -> usize {
@@ -114,6 +117,15 @@ pub(crate) trait QuantKernel: Sized {
     #[cfg(target_arch = "x86_64")]
     unsafe fn gemv_ntiles_avx512<const N: usize, const CNT: usize>(
         x_ptrs: &[*const f32; CNT],
+        x_bias_ptrs: &[*const f32; CNT],
+        qw_tiles: [*const u32; N],
+        sc_tiles: [*const u16; N],
+        num_kg: usize,
+    ) -> [[core::arch::x86_64::__m512; CNT]; N];
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn gemv_ntiles_avx512bf16<const N: usize, const CNT: usize>(
+        x_pair_ptrs: &[*const u32; CNT],
         x_bias_ptrs: &[*const f32; CNT],
         qw_tiles: [*const u32; N],
         sc_tiles: [*const u16; N],
@@ -175,20 +187,41 @@ macro_rules! dispatch_batch {
 }
 
 #[cfg(target_arch = "x86_64")]
+macro_rules! dispatch_batch_4 {
+    ($len:expr, $fn:ident, $k:ty, $($arg:expr),+) => {
+        match $len {
+            1 => $fn::<$k, 1>($($arg),+),
+            2 => $fn::<$k, 2>($($arg),+),
+            3 => $fn::<$k, 3>($($arg),+),
+            4 => $fn::<$k, 4>($($arg),+),
+            _ => {}
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
 macro_rules! dispatch_isa_chunks {
-    ($isa:expr, $len:expr, $avx512:ident, $avx2:ident, $k:ty, |$off:ident, $end:ident| ($($arg:expr),+ $(,)?)) => {
+    ($isa:expr, $len:expr, $avx512bf16:ident, $avx512:ident, $avx2:ident, $k:ty, |$off:ident, $end:ident| ($($arg:expr),+ $(,)?)) => {
         if $isa != CpuMoeIsa::Scalar {
-            // Larger AVX-512 groups spill the dual sums for gate/up. AVX2 already
-            // splits each tile into subgroups of at most four tokens internally.
-            let width = if $isa == CpuMoeIsa::Avx512 && !<$k>::PREFILL { 4 } else { 8 };
+            // Larger AVX-512 groups spill the dual sums for gate/up. AVX512-BF16 always
+            // caps chunks at 4 tokens so dual `vdpbf16ps` accumulators stay spill-free and
+            // stack BF16 buffers avoid heap allocations.
+            let width = if $isa == CpuMoeIsa::Avx512Bf16
+                || ($isa == CpuMoeIsa::Avx512 && !<$k>::PREFILL)
+            {
+                4
+            } else {
+                8
+            };
             let mut $off = 0usize;
             while $off < $len {
                 let take = ($len - $off).min(width);
                 let $end = $off + take;
-                // SAFETY: `isa.clamp_to_supported()` verified the target SIMD ISA, `take` is in `1..=8`,
+                // SAFETY: `isa.clamp_to_supported()` verified the target SIMD ISA, `take` is in `1..=width`,
                 // and all slice lengths and token offsets were asserted above.
                 unsafe {
                     match $isa {
+                        CpuMoeIsa::Avx512Bf16 => dispatch_batch_4!(take, $avx512bf16, $k, $($arg),+),
                         CpuMoeIsa::Avx512 => dispatch_batch!(take, $avx512, $k, $($arg),+),
                         CpuMoeIsa::Avx2 => dispatch_batch!(take, $avx2, $k, $($arg),+),
                         CpuMoeIsa::Scalar => unreachable!("Scalar handled below"),
@@ -310,13 +343,21 @@ pub(crate) fn eval_gu_batch_slices<K: QuantKernel>(
     }
     let isa = isa.clamp_to_supported();
     #[cfg(target_arch = "x86_64")]
-    dispatch_isa_chunks!(isa, x_ptrs.len(), gu_avx512, gu_avx2, K, |off, end| (
-        &x_ptrs[off..end],
-        &xb_ptrs[off..end],
-        w,
-        &mut mid_out_ptrs[off..end],
-        r,
-    ));
+    dispatch_isa_chunks!(
+        isa,
+        x_ptrs.len(),
+        gu_avx512bf16,
+        gu_avx512,
+        gu_avx2,
+        K,
+        |off, end| (
+            &x_ptrs[off..end],
+            &xb_ptrs[off..end],
+            w,
+            &mut mid_out_ptrs[off..end],
+            r,
+        )
+    );
     let _ = isa;
     for j in 0..x_ptrs.len() {
         for nt in r.begin..r.end {
@@ -376,21 +417,29 @@ pub(crate) fn eval_dn_batch<K: QuantKernel>(
     }
     let isa = isa.clamp_to_supported();
     #[cfg(target_arch = "x86_64")]
-    dispatch_isa_chunks!(isa, mid_ptrs.len(), dn_avx512, dn_avx2, K, |off, end| (
-        BatchX {
-            rows: &mid_ptrs[off..end],
-            bias: &midb_ptrs[off..end],
-        },
-        w,
-        DownAccum {
-            token_indices: &token_indices[off..end],
-            route_weights: &route_weights[off..end],
-            y: y_accum_batch,
-            hidden,
-            acc,
-        },
-        r,
-    ));
+    dispatch_isa_chunks!(
+        isa,
+        mid_ptrs.len(),
+        dn_avx512bf16,
+        dn_avx512,
+        dn_avx2,
+        K,
+        |off, end| (
+            BatchX {
+                rows: &mid_ptrs[off..end],
+                bias: &midb_ptrs[off..end],
+            },
+            w,
+            DownAccum {
+                token_indices: &token_indices[off..end],
+                route_weights: &route_weights[off..end],
+                y: y_accum_batch,
+                hidden,
+                acc,
+            },
+            r,
+        )
+    );
     let _ = isa;
     for j in 0..mid_ptrs.len() {
         let tok = token_indices[j];
@@ -414,6 +463,113 @@ pub(crate) fn eval_dn_batch<K: QuantKernel>(
             }
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+std::thread_local! {
+    static BF16_PAIR_SCRATCH: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16,f16c,fma")]
+unsafe fn with_packed_rows_bf16<K: QuantKernel, const CNT: usize>(
+    rows: &[&[f32]],
+    k: usize,
+    f: impl FnOnce(&[*const u32; CNT]),
+) {
+    use crate::simd_util::pack_bf16_pairs_from_f32_avx512bf16;
+    let pair_len = k / 2;
+    let total = CNT * pair_len;
+    BF16_PAIR_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < total {
+            buf.resize(total, 0);
+        }
+        for j in 0..CNT {
+            pack_bf16_pairs_from_f32_avx512bf16(
+                &rows[j][..k],
+                &mut buf[j * pair_len..(j + 1) * pair_len],
+                K::BF16_PERM,
+            );
+        }
+        let base = buf.as_ptr();
+        let ptrs: [*const u32; CNT] = std::array::from_fn(|j| base.add(j * pair_len));
+        f(&ptrs);
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16,f16c,fma")]
+unsafe fn gu_avx512bf16<K: QuantKernel, const CNT: usize>(
+    x_ptrs: &[&[f32]],
+    xb_ptrs: &[&[f32]],
+    w: TileWeights<'_>,
+    mid_out_ptrs: &mut [&mut [f32]],
+    r: TileRange,
+) {
+    use crate::simd_util::swiglu_f16round_avx512;
+    use core::arch::x86_64::_mm512_storeu_ps;
+    let xbp: [*const f32; CNT] = std::array::from_fn(|j| xb_ptrs[j].as_ptr());
+    let mp: [*mut f32; CNT] = std::array::from_fn(|j| mid_out_ptrs[j].as_mut_ptr());
+    let (num_kg, qw_s, sc_s) = tile_strides::<K>(r.k);
+    with_packed_rows_bf16::<K, CNT>(x_ptrs, r.k, |xp| {
+        for nt in r.begin..r.end {
+            let qwp = [
+                w.qw.as_ptr().add((2 * nt) * qw_s),
+                w.qw.as_ptr().add((2 * nt + 1) * qw_s),
+            ];
+            let scp = [
+                w.sc.as_ptr().add((2 * nt) * sc_s),
+                w.sc.as_ptr().add((2 * nt + 1) * sc_s),
+            ];
+            let outs = K::gemv_ntiles_avx512bf16::<2, CNT>(xp, &xbp, qwp, scp, num_kg);
+            for j in 0..CNT {
+                _mm512_storeu_ps(
+                    mp[j].add(nt * 16),
+                    swiglu_f16round_avx512(outs[0][j], outs[1][j]),
+                );
+            }
+        }
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16,f16c,fma")]
+unsafe fn dn_avx512bf16<K: QuantKernel, const CNT: usize>(
+    m: BatchX<'_>,
+    w: TileWeights<'_>,
+    out: DownAccum<'_>,
+    r: TileRange,
+) {
+    use core::arch::x86_64::_mm512_set1_ps;
+    let (mid_ptrs, midb_ptrs) = (m.rows, m.bias);
+    let (token_indices, route_weights, y_accum, hidden, acc) = (
+        out.token_indices,
+        out.route_weights,
+        out.y,
+        out.hidden,
+        out.acc,
+    );
+    let mbp: [*const f32; CNT] = std::array::from_fn(|j| midb_ptrs[j].as_ptr());
+    let rws: [_; CNT] = std::array::from_fn(|j| _mm512_set1_ps(route_weights[j]));
+    let (num_kg, qw_s, sc_s) = tile_strides::<K>(r.k);
+    with_packed_rows_bf16::<K, CNT>(mid_ptrs, r.k, |mp| {
+        for nt in r.begin..r.end {
+            let yv = K::gemv_ntiles_avx512bf16::<1, CNT>(
+                mp,
+                &mbp,
+                [w.qw.as_ptr().add(nt * qw_s)],
+                [w.sc.as_ptr().add(nt * sc_s)],
+                num_kg,
+            );
+            for j in 0..CNT {
+                let dst = y_accum
+                    .as_mut_ptr()
+                    .add(token_indices[j] * hidden + nt * 16);
+                store_dn_avx512(dst, yv[0][j], rws[j], CNT > 1 || acc);
+            }
+        }
+    });
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -802,29 +958,35 @@ pub(crate) fn assert_batch_len_1_and_9_parity<K: QuantKernel>(qw_fill: u32, bias
     };
 
     let (x1, xb1) = ([&x_row[..]], [&xb_row[..]]);
-    let (mid1_ref, mid1_avx) = (
+    let (mid1_ref, mid1_avx, mid1_bf16) = (
         run_gu(CpuMoeIsa::Scalar, &x1, &xb1),
         run_gu(CpuMoeIsa::Avx512, &x1, &xb1),
+        run_gu(CpuMoeIsa::Avx512Bf16, &x1, &xb1),
     );
     assert!(mid1_ref[0].abs() > 1e-3);
     assert_ends(&mid1_avx, &mid1_ref, 0, dim - 1, 1e-3);
+    assert_ends(&mid1_bf16, &mid1_ref, 0, dim - 1, 5e-2);
 
     let mb1 = [bias_scale * mid1_ref.iter().sum::<f32>()];
     let (m1, mb1_p) = ([&mid1_ref[..]], [&mb1[..]]);
-    let (y1_ref, y1_avx) = (
+    let (y1_ref, y1_avx, y1_bf16) = (
         run_dn(CpuMoeIsa::Scalar, &m1, &mb1_p, &[0], &[0.5]),
         run_dn(CpuMoeIsa::Avx512, &m1, &mb1_p, &[0], &[0.5]),
+        run_dn(CpuMoeIsa::Avx512Bf16, &m1, &mb1_p, &[0], &[0.5]),
     );
     assert!(y1_ref[0].abs() > 1e-3);
     assert_ends(&y1_avx, &y1_ref, 0, dim - 1, 1e-2);
+    assert_ends(&y1_bf16, &y1_ref, 0, dim - 1, 1e-1);
 
     let (x9, xb9) = ([&x_row[..]; 9], [&xb_row[..]; 9]);
-    let (mid9_ref, mid9_512, mid9_2) = (
+    let (mid9_ref, mid9_512, mid9_bf16, mid9_2) = (
         run_gu(CpuMoeIsa::Scalar, &x9, &xb9),
         run_gu(CpuMoeIsa::Avx512, &x9, &xb9),
+        run_gu(CpuMoeIsa::Avx512Bf16, &x9, &xb9),
         run_gu(CpuMoeIsa::Avx2, &x9, &xb9),
     );
     assert_ends(&mid9_512, &mid9_ref, 8 * dim, 9 * dim - 1, 1e-3);
+    assert_ends(&mid9_bf16, &mid9_ref, 8 * dim, 9 * dim - 1, 5e-2);
     assert_ends(&mid9_2, &mid9_ref, 8 * dim, 9 * dim - 1, 1e-3);
 
     let (m9, mb9, tok9, wts9) = (
@@ -833,11 +995,13 @@ pub(crate) fn assert_batch_len_1_and_9_parity<K: QuantKernel>(qw_fill: u32, bias
         [0, 1, 2, 3, 4, 5, 6, 7, 8],
         [0.5f32; 9],
     );
-    let (y9_ref, y9_512, y9_2) = (
+    let (y9_ref, y9_512, y9_bf16, y9_2) = (
         run_dn(CpuMoeIsa::Scalar, &m9, &mb9, &tok9, &wts9),
         run_dn(CpuMoeIsa::Avx512, &m9, &mb9, &tok9, &wts9),
+        run_dn(CpuMoeIsa::Avx512Bf16, &m9, &mb9, &tok9, &wts9),
         run_dn(CpuMoeIsa::Avx2, &m9, &mb9, &tok9, &wts9),
     );
     assert_ends(&y9_512, &y9_ref, 8 * dim, 9 * dim - 1, 1e-2);
+    assert_ends(&y9_bf16, &y9_ref, 8 * dim, 9 * dim - 1, 1e-1);
     assert_ends(&y9_2, &y9_ref, 8 * dim, 9 * dim - 1, 1e-2);
 }

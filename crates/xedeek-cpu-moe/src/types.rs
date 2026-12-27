@@ -123,6 +123,8 @@ pub enum CpuMoeIsa {
     Avx2,
     /// x86-64 AVX-512 (`avx512f + avx512bw + avx512vl + f16c + fma`).
     Avx512,
+    /// x86-64 AVX-512 BF16 (`avx512bf16 + avx512f + avx512bw + avx512vl + f16c + fma`).
+    Avx512Bf16,
 }
 
 impl CpuMoeIsa {
@@ -133,18 +135,20 @@ impl CpuMoeIsa {
             Self::Scalar => "Scalar",
             Self::Avx2 => "AVX2",
             Self::Avx512 => "AVX-512",
+            Self::Avx512Bf16 => "AVX-512 BF16",
         }
     }
 
     /// Clamps `self` to the highest ISA supported by the current host CPU.
     ///
-    /// Guarantees that dispatching to `Avx512` or `Avx2` target-feature kernels
-    /// cannot execute unsupported instructions on older CPUs.
+    /// Guarantees that dispatching to `Avx512Bf16`, `Avx512`, or `Avx2` target-feature
+    /// kernels cannot execute unsupported instructions on older CPUs.
     #[must_use]
     pub fn clamp_to_supported(self) -> Self {
         match self {
-            Self::Avx512 if cpu_supports_avx512_moe() => Self::Avx512,
-            Self::Avx512 | Self::Avx2 if cpu_supports_avx2_moe() => Self::Avx2,
+            Self::Avx512Bf16 if cpu_supports_avx512_bf16_moe() => Self::Avx512Bf16,
+            Self::Avx512Bf16 | Self::Avx512 if cpu_supports_avx512_moe() => Self::Avx512,
+            Self::Avx512Bf16 | Self::Avx512 | Self::Avx2 if cpu_supports_avx2_moe() => Self::Avx2,
             _ => Self::Scalar,
         }
     }
@@ -155,7 +159,7 @@ impl CpuMoeIsa {
         match self {
             Self::Scalar => CpuIsaChoice::Scalar,
             Self::Avx2 => CpuIsaChoice::Avx2,
-            Self::Avx512 => CpuIsaChoice::Avx512,
+            Self::Avx512 | Self::Avx512Bf16 => CpuIsaChoice::Avx512,
         }
     }
 }
@@ -224,9 +228,25 @@ pub const fn resolve_isa_choice(
     supports_avx512: bool,
     supports_avx2: bool,
 ) -> CpuMoeIsa {
+    resolve_isa_choice_with_bf16(choice, false, supports_avx512, supports_avx2)
+}
+
+/// Resolves a requested [`CpuIsaChoice`] against explicit host capability flags including `AVX512-BF16`.
+///
+/// Always falls back safely (`Avx512Bf16 -> Avx512 -> Avx2 -> Scalar`) if the requested ISA is not
+/// supported on the target CPU.
+#[must_use]
+pub const fn resolve_isa_choice_with_bf16(
+    choice: CpuIsaChoice,
+    supports_avx512_bf16: bool,
+    supports_avx512: bool,
+    supports_avx2: bool,
+) -> CpuMoeIsa {
     match choice {
         CpuIsaChoice::Auto | CpuIsaChoice::Avx512 => {
-            if supports_avx512 {
+            if supports_avx512_bf16 {
+                CpuMoeIsa::Avx512Bf16
+            } else if supports_avx512 {
                 CpuMoeIsa::Avx512
             } else if supports_avx2 {
                 CpuMoeIsa::Avx2
@@ -277,14 +297,29 @@ pub fn cpu_supports_avx512_moe() -> bool {
     }
 }
 
-/// Resolves active CPU MoE ISA (`AVX-512 -> AVX2 -> Scalar`), respecting `XEDEEK_CPU_ISA=scalar|avx2|avx512`.
+/// Returns `true` if the host CPU supports AVX-512 BF16 (`avx512bf16`) plus all base AVX-512 MoE instructions.
+#[must_use]
+pub fn cpu_supports_avx512_bf16_moe() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        cpu_supports_avx512_moe() && std::is_x86_feature_detected!("avx512bf16")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Resolves active CPU MoE ISA (`AVX-512 BF16 -> AVX-512 -> AVX2 -> Scalar`), respecting
+/// `XEDEEK_CPU_ISA=scalar|avx2|avx512|avx512bf16`.
 #[must_use]
 pub fn resolve_cpu_moe_isa() -> CpuMoeIsa {
     if let Some(env_isa) = parse_env_isa_override() {
         return env_isa;
     }
-    resolve_isa_choice(
+    resolve_isa_choice_with_bf16(
         CpuIsaChoice::Auto,
+        cpu_supports_avx512_bf16_moe(),
         cpu_supports_avx512_moe(),
         cpu_supports_avx2_moe(),
     )
@@ -293,9 +328,9 @@ pub fn resolve_cpu_moe_isa() -> CpuMoeIsa {
 /// Resolves the active CPU MoE ISA for a specific weight format (`W4A16_G128` vs `W3A16_G64`).
 ///
 /// Precedence:
-/// 1. Explicit `XEDEEK_CPU_ISA=scalar|avx2|avx512` environment override (clamped to host support).
+/// 1. Explicit `XEDEEK_CPU_ISA=scalar|avx2|avx512|avx512bf16` environment override (clamped to host support).
 /// 2. Process-wide policy set via [`set_cpu_moe_isa_policy`] (clamped to host support).
-/// 3. Highest ISA supported by the host (`AVX-512 -> AVX2 -> Scalar`).
+/// 3. Highest ISA supported by the host (`AVX-512 BF16 -> AVX-512 -> AVX2 -> Scalar`).
 #[must_use]
 pub fn resolve_cpu_moe_isa_for(fmt: MoeWeightFormat) -> CpuMoeIsa {
     if let Some(env_isa) = parse_env_isa_override() {
@@ -306,26 +341,32 @@ pub fn resolve_cpu_moe_isa_for(fmt: MoeWeightFormat) -> CpuMoeIsa {
         MoeWeightFormat::W4A16G128 | MoeWeightFormat::W4A16G32Asym => policy.w4a16,
         MoeWeightFormat::W3A16G64 => policy.w3a16,
     };
-    resolve_isa_choice(choice, cpu_supports_avx512_moe(), cpu_supports_avx2_moe())
+    resolve_isa_choice_with_bf16(
+        choice,
+        cpu_supports_avx512_bf16_moe(),
+        cpu_supports_avx512_moe(),
+        cpu_supports_avx2_moe(),
+    )
 }
 
 fn parse_env_isa_override() -> Option<CpuMoeIsa> {
     let env_val = std::env::var("XEDEEK_CPU_ISA").ok()?;
     let trimmed = env_val.trim();
-    let choice = if trimmed.eq_ignore_ascii_case("scalar") {
-        CpuIsaChoice::Scalar
+    let requested = if trimmed.eq_ignore_ascii_case("scalar") {
+        CpuMoeIsa::Scalar
     } else if trimmed.eq_ignore_ascii_case("avx2") {
-        CpuIsaChoice::Avx2
+        CpuMoeIsa::Avx2
     } else if trimmed.eq_ignore_ascii_case("avx512") {
-        CpuIsaChoice::Avx512
+        CpuMoeIsa::Avx512
+    } else if trimmed.eq_ignore_ascii_case("avx512bf16")
+        || trimmed.eq_ignore_ascii_case("avx512_bf16")
+        || trimmed.eq_ignore_ascii_case("avx512-bf16")
+    {
+        CpuMoeIsa::Avx512Bf16
     } else {
         return None;
     };
-    Some(resolve_isa_choice(
-        choice,
-        cpu_supports_avx512_moe(),
-        cpu_supports_avx2_moe(),
-    ))
+    Some(requested.clamp_to_supported())
 }
 
 /// Non-owning borrowed view of one MoE expert's quantized weights in DDR5 RAM.

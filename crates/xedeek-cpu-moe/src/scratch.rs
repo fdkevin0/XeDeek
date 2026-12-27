@@ -43,10 +43,14 @@ pub(crate) struct GuTask {
 #[derive(Default)]
 pub(crate) struct ScratchBuffers {
     pub(crate) x_f32: Vec<f32>,
+    /// Packed BF16 activation pairs (`u32` = `[lo_bf16, hi_bf16]`) for `AVX512-BF16` kernels.
+    pub(crate) x_bf16_pairs: Vec<u32>,
     /// Per-group precomputed activation sum (`-8 * sum(x_g128)` for `W4A16G128`,
     /// `-4 * sum(x_g64)` for `W3A16G64`, `+1.0 * sum(x_g32)` `x_sum` for `W4A16G32Asym`).
     pub(crate) x_bias: Vec<f32>,
     pub(crate) mid_f32: Vec<f32>,
+    /// Packed BF16 intermediate pairs for `AVX512-BF16` Phase 2 (`w2` / `down_proj`).
+    pub(crate) mid_bf16_pairs: Vec<u32>,
     /// Per-group precomputed intermediate activation sum (`+1.0 * sum(mid_g32)` for `W4A16G32Asym`).
     pub(crate) mid_bias: Vec<f32>,
     pub(crate) tls_y_tile: Vec<f32>,
@@ -71,9 +75,9 @@ pub(crate) fn check_y_out_f16(y_out_f16: &[u16], expected: usize) -> Result<(), 
     Ok(())
 }
 
-pub(crate) fn ensure_zeroed(buf: &mut Vec<f32>, len: usize) {
+pub(crate) fn ensure_zeroed<T: Copy + Default>(buf: &mut Vec<T>, len: usize) {
     if buf.len() < len {
-        buf.resize(len, 0.0);
+        buf.resize(len, T::default());
     }
 }
 
