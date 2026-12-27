@@ -24,9 +24,11 @@ pub(crate) mod paged;
 pub(crate) mod tiered;
 
 pub use dc_box::{
-    compact_sparse_page_table, select_pages_dual_channel, ColdBlockKey, ColdBlockRequest,
-    CompactedSparsePageTable, DcBoxColdArchive, DcBoxConfig, DcBoxIndex, DcBoxPageGeometry,
-    DcBoxSelectionStats, PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource,
+    compact_sparse_page_table, expand_and_coalesce_spans, select_pages_dual_channel, BankId,
+    CoalescedPageRun, CoalescedSpanPlan, ColdBlockKey, ColdBlockRequest, CompactedSparsePageTable,
+    DcBoxColdArchive, DcBoxConfig, DcBoxIndex, DcBoxPageGeometry, DcBoxSelectionStats,
+    L4WorkingSetConfig, PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource, StaggeredL4WorkingSet,
+    TokenSpan, WorkingSetLayerStats,
 };
 pub use error::KvError;
 pub use nvme::{

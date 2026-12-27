@@ -292,6 +292,7 @@ pub(super) fn run_layer_pre_moe(
         model,
         ple_target: PleTarget::Slot(0, clamped, pos_start),
         ple_overlap: false,
+        lookahead_slot_pos: None,
         hook: PrefillHook {
             slot: 0,
             clamped,

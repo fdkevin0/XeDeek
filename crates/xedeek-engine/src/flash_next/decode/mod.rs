@@ -612,6 +612,7 @@ pub(crate) struct LiveFlashBackend<'a, H: LiveModeHook> {
     pub(crate) model: &'a mut LoadedModel,
     pub(crate) ple_target: PleTarget<'a>,
     pub(crate) ple_overlap: bool,
+    pub(crate) lookahead_slot_pos: Option<(usize, usize)>,
     pub(crate) hook: H,
 }
 
@@ -644,25 +645,29 @@ impl<H: LiveModeHook> FlashLayerBackend for LiveFlashBackend<'_, H> {
         layer: usize,
     ) -> Result<(), EngineError> {
         match stage {
-            LayerStage::BeforeLayer
+            LayerStage::BeforeLayer => {
+                if let Some((slot, pos)) = self.lookahead_slot_pos {
+                    maybe_trigger_qsa_lookahead(self.model, slot, layer, pos)?;
+                }
                 if self.model.ple.is_some()
                     && dl.attn_hc.dhc.active
-                    && layer == self.model.config.residual.ple_layer as usize =>
-            {
-                run_ple(
-                    self.model,
-                    self.ple_target,
-                    if self.ple_overlap {
-                        PleStage::Gpu
-                    } else {
-                        PleStage::Full
-                    },
-                )?;
+                    && layer == self.model.config.residual.ple_layer as usize
+                {
+                    run_ple(
+                        self.model,
+                        self.ple_target,
+                        if self.ple_overlap {
+                            PleStage::Gpu
+                        } else {
+                            PleStage::Full
+                        },
+                    )?;
+                }
             }
             LayerStage::AfterLayer0 if self.ple_overlap => {
                 run_ple(self.model, self.ple_target, PleStage::Host)?;
             }
-            _ => {}
+            LayerStage::AfterLayer0 => {}
         }
         Ok(())
     }
@@ -717,6 +722,31 @@ impl<H: LiveModeHook> FlashLayerBackend for LiveFlashBackend<'_, H> {
     }
 }
 
+fn maybe_trigger_qsa_lookahead(
+    model: &mut LoadedModel,
+    slot: usize,
+    layer: usize,
+    pos: usize,
+) -> Result<(), EngineError> {
+    let top_k_pages = sparse_budget_for(model).div_ceil(crate::kv::KV_PAGE_TOKENS);
+    let Some(hsk) = model.slots[slot].host_sparse_kv.as_mut() else {
+        return Ok(());
+    };
+    let (Some(la), Some(pool)) = (hsk.lookahead.as_mut(), hsk.cold_pool.as_mut()) else {
+        return Ok(());
+    };
+    let _ = la.on_trigger_layer(
+        layer,
+        hsk.decode_step,
+        pos + 1,
+        None,
+        top_k_pages,
+        None,
+        pool,
+    )?;
+    Ok(())
+}
+
 /// Runs [`dispatch_flash_layers`] on a live [`LoadedModel`] with PLE prefetch/overlap handling.
 pub(crate) fn run_live_flash_layers<H: LiveModeHook>(
     model: &mut LoadedModel,
@@ -732,13 +762,40 @@ pub(crate) fn run_live_flash_layers<H: LiveModeHook>(
     if ple_overlap || (ple_prefetch_always && model.ple.is_some()) {
         run_ple(model, ple_target, PleStage::Prefetch)?;
     }
+    let lookahead_slot_pos = match mode {
+        FlashExecMode::Contiguous {
+            slot,
+            m: 1,
+            pos_start,
+            ..
+        } if model
+            .slots
+            .get(slot)
+            .and_then(|s| s.host_sparse_kv.as_ref())
+            .is_some_and(crate::kv::tiered::host_sparse::QsaHostSparseKv::has_active_lookahead) =>
+        {
+            Some((slot, pos_start))
+        }
+        _ => None,
+    };
     let mut backend = LiveFlashBackend {
         model,
         ple_target,
         ple_overlap,
+        lookahead_slot_pos,
         hook,
     };
-    dispatch_flash_layers(&mut backend, &layers, mode)
+    let res = dispatch_flash_layers(&mut backend, &layers, mode);
+    if let Some((slot, _)) = lookahead_slot_pos {
+        if let Some(hsk) = backend.model.slots[slot].host_sparse_kv.as_mut() {
+            if res.is_ok() {
+                hsk.decode_step = hsk.decode_step.wrapping_add(1);
+            } else {
+                hsk.cancel_lookahead();
+            }
+        }
+    }
+    res
 }
 
 /// Injects one `[m, hidden]` block output back into `ws.x_hc` using DHC or static `h_post`.

@@ -4,12 +4,15 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use xedeek_core::fnv1a_64;
 use xedeek_cpu_moe::{
-    DirectBlockIo, DirectBlockRead, DirectBlockWrite, DIRECT_BLOCK_ALIGN, DIRECT_BLOCK_DEFAULT_QD,
+    ApstKeepaliveConfig, DirectBlockIo, DirectBlockRead, DirectBlockWrite, NvmeApstKeepalive,
+    DIRECT_BLOCK_ALIGN, DIRECT_BLOCK_DEFAULT_QD,
 };
 
+use crate::kv::dc_box::working_set::{open_tracked_block_io, spawn_apst_keepalive_in_dir};
 use crate::kv::KV_PAGE_TOKENS;
 use crate::EngineError;
 use EngineError::{InvalidKvPlan as KvErr, SparseSlotCache as CacheErr};
@@ -32,6 +35,14 @@ struct QsaColdPoolStats {
     cache_hits: u64,
     cache_misses: u64,
     cache_evictions: u64,
+    async_prefetches_submitted: u64,
+    async_prefetches_reaped: u64,
+    async_prefetches_cancelled: u64,
+}
+
+struct PendingAsyncPrefetch {
+    qi: usize,
+    pages: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -149,6 +160,9 @@ pub(crate) struct QsaColdPoolConfig {
 pub(crate) struct QsaColdBlockPool {
     pool_dir: PathBuf,
     io: DirectBlockIo,
+    io_activity: Arc<AtomicU64>,
+    apst_keepalive: Option<NvmeApstKeepalive>,
+    pending_async: Option<PendingAsyncPrefetch>,
     num_kv_layers: usize,
     max_pages: usize,
     strides: [usize; 4],
@@ -191,9 +205,13 @@ impl QsaColdBlockPool {
             fs::create_dir_all(pool_dir.join(format!("l{qi:02}")))
                 .map_err(|e| EngineError::Runtime(format!("create QSA pool dir failed: {e}")))?;
         }
+        let (io, io_activity) = open_tracked_block_io(DIRECT_BLOCK_DEFAULT_QD, block_disk_bytes)?;
         Ok(Self {
             pool_dir,
-            io: DirectBlockIo::new(DIRECT_BLOCK_DEFAULT_QD, block_disk_bytes)?,
+            io,
+            io_activity,
+            apst_keepalive: None,
+            pending_async: None,
             num_kv_layers: nl,
             max_pages: mp,
             strides: [kb, kb, sb, sb],
@@ -209,6 +227,137 @@ impl QsaColdBlockPool {
                 .collect(),
             stats: QsaColdPoolStats::default(),
         })
+    }
+
+    /// Enables or disables the optional NVMe APST keepalive probe wired to this pool's
+    /// `DirectBlockIo` activity tracker. Returns `true` when keepalive is active.
+    pub(crate) fn enable_apst_keepalive(
+        &mut self,
+        cfg: ApstKeepaliveConfig,
+    ) -> Result<bool, EngineError> {
+        self.apst_keepalive = None;
+        self.apst_keepalive =
+            spawn_apst_keepalive_in_dir(&self.pool_dir, cfg, Arc::clone(&self.io_activity))
+                .map_err(|e| {
+                    EngineError::Runtime(format!("QSA APST keepalive spawn failed: {e}"))
+                })?;
+        Ok(self.apst_keepalive.is_some())
+    }
+
+    /// Shared monotonic/epoch millisecond activity tracker updated on every `DirectBlockIo` I/O.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn io_activity_tracker(&self) -> &Arc<AtomicU64> {
+        &self.io_activity
+    }
+
+    /// Number of in-flight asynchronous reads queued in `DirectBlockIo`.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn pending_async_reads(&self) -> usize {
+        self.io.pending_async_reads()
+    }
+
+    /// Submits asynchronous `DirectBlockIo::submit_read_blocks_async` reads for spilled,
+    /// non-resident pages in `logical_pages` targeting QSA layer `qi`.
+    pub(crate) fn submit_prefetch_layer_pages(
+        &mut self,
+        qi: usize,
+        logical_pages: &[usize],
+    ) -> Result<usize, EngineError> {
+        if qi >= self.num_kv_layers {
+            return Err(KvErr("QSA async prefetch layer index out of bounds"));
+        }
+        self.cancel_pending_prefetch();
+        let lru_cap = self.lru_cap();
+        let mut to_fetch = Vec::with_capacity(logical_pages.len().min(lru_cap));
+        for &lp in logical_pages {
+            if to_fetch.len() >= lru_cap {
+                break;
+            }
+            if lp < self.max_pages
+                && self.resident_slot_of(qi, lp).is_none()
+                && self.spilled_per_layer[qi][lp]
+                && !to_fetch.contains(&lp)
+            {
+                to_fetch.push(lp);
+            }
+        }
+        if to_fetch.is_empty() {
+            return Ok(0);
+        }
+        to_fetch.sort_unstable();
+        let paths: Vec<PathBuf> = to_fetch.iter().map(|&lp| self.block_path(qi, lp)).collect();
+        let len = self.block_disk_bytes;
+        let reads: Vec<DirectBlockRead<'_>> = paths
+            .iter()
+            .map(|path| DirectBlockRead {
+                path,
+                expected_len: len,
+            })
+            .collect();
+        let submitted = self.io.submit_read_blocks_async(&reads)?;
+        if submitted > 0 {
+            to_fetch.truncate(submitted);
+            self.pending_async = Some(PendingAsyncPrefetch {
+                qi,
+                pages: to_fetch,
+            });
+            self.stats.async_prefetches_submitted += submitted as u64;
+        }
+        Ok(submitted)
+    }
+
+    /// Reaps any in-flight asynchronous prefetch for layer `qi` via `DirectBlockIo::reap_read_blocks_async`
+    /// and decodes the completed pages into `host`'s Host-USM LRU slots.
+    pub(crate) fn reap_prefetch_layer_pages(
+        &mut self,
+        qi: usize,
+        host: &mut [&mut [u8]; 4],
+    ) -> Result<Vec<usize>, EngineError> {
+        let Some(pending) = self.pending_async.take() else {
+            return Ok(Vec::new());
+        };
+        if pending.qi != qi {
+            self.pending_async = Some(pending);
+            self.cancel_pending_prefetch();
+            return Ok(Vec::new());
+        }
+        let n = pending.pages.len();
+        let mut raw_bufs = vec![vec![0u8; self.block_disk_bytes]; n];
+        let mut slices: Vec<&mut [u8]> = raw_bufs.iter_mut().map(Vec::as_mut_slice).collect();
+        self.io.reap_read_blocks_async(&mut slices)?;
+        self.stats.nvme_blocks_read += n as u64;
+        self.stats.async_prefetches_reaped += n as u64;
+
+        self.lru_caches[qi].begin_batch();
+        let mut loaded = Vec::with_capacity(n);
+        for (&lp, raw) in pending.pages.iter().zip(&raw_bufs) {
+            if self.ring_slots[lp % self.write_ring_pages] == Some(lp) {
+                loaded.push(lp);
+                continue;
+            }
+            let (phys, ev) = self.lru_caches[qi].allocate_and_pin(lp)?;
+            self.stats.cache_evictions += u64::from(ev);
+            self.decode_slot_into(qi, lp, phys, raw, host)?;
+            loaded.push(lp);
+        }
+        Ok(loaded)
+    }
+
+    /// Cleanly drains and discards any in-flight asynchronous `DirectBlockIo` reads.
+    pub(crate) fn cancel_pending_prefetch(&mut self) {
+        let had_pending = self.pending_async.take().is_some();
+        let n = self.io.pending_async_reads();
+        if n > 0 {
+            let mut discard = vec![vec![0u8; self.block_disk_bytes]; n];
+            let mut slices: Vec<&mut [u8]> = discard.iter_mut().map(Vec::as_mut_slice).collect();
+            let _ = self.io.reap_read_blocks_async(&mut slices);
+        }
+        if had_pending || n > 0 {
+            self.stats.async_prefetches_cancelled += 1;
+        }
     }
 
     #[inline]
@@ -483,6 +632,7 @@ impl QsaColdBlockPool {
 
     /// Invalidates pages strictly past `valid_end` on speculative verify rollback.
     pub(crate) fn invalidate_from_pos(&mut self, valid_end: usize) {
+        self.cancel_pending_prefetch();
         if valid_end == 0 {
             self.reset();
             return;
@@ -501,6 +651,7 @@ impl QsaColdBlockPool {
 
     /// Clears all in-memory page mappings and removes spilled NVMe block files for a fresh sequence.
     pub(crate) fn reset(&mut self) {
+        self.cancel_pending_prefetch();
         self.ring_slots.fill(None);
         for cache in &mut self.lru_caches {
             cache.reset();
@@ -521,6 +672,7 @@ impl QsaColdBlockPool {
     }
 
     fn write_encoded_batch(&mut self, enc: &[(PathBuf, Vec<u8>)]) -> Result<(), EngineError> {
+        self.cancel_pending_prefetch();
         let writes: Vec<_> = enc
             .iter()
             .map(|(path, data)| DirectBlockWrite { path, data })
@@ -532,6 +684,7 @@ impl QsaColdBlockPool {
     }
 
     fn read_raw_batch(&mut self, paths: &[PathBuf]) -> Result<Vec<Vec<u8>>, EngineError> {
+        self.cancel_pending_prefetch();
         let len = self.block_disk_bytes;
         let reads: Vec<_> = paths
             .iter()
@@ -603,6 +756,8 @@ impl QsaColdBlockPool {
 
 impl Drop for QsaColdBlockPool {
     fn drop(&mut self) {
+        self.cancel_pending_prefetch();
+        self.apst_keepalive = None;
         if self.stats.nvme_blocks_written > 0 || self.stats.nvme_blocks_read > 0 {
             tracing::debug!(
                 dir = %self.pool_dir.display(),
@@ -611,6 +766,9 @@ impl Drop for QsaColdBlockPool {
                 lru_hits = self.stats.cache_hits,
                 lru_misses = self.stats.cache_misses,
                 lru_evictions = self.stats.cache_evictions,
+                async_submitted = self.stats.async_prefetches_submitted,
+                async_reaped = self.stats.async_prefetches_reaped,
+                async_cancelled = self.stats.async_prefetches_cancelled,
                 "QSA NVMe cold KV pool teardown"
             );
         }

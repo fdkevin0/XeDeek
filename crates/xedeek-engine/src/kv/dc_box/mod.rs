@@ -7,6 +7,7 @@
 pub mod index;
 pub mod nvme_cold;
 pub mod pre_io;
+pub mod working_set;
 
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,12 @@ pub use index::{select_pages_dual_channel, DcBoxIndex, DcBoxSelectionStats};
 pub use nvme_cold::DcBoxColdArchive;
 pub use pre_io::{
     ColdBlockKey, ColdBlockRequest, PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource,
+};
+pub use working_set::{
+    expand_and_coalesce_spans, BankId, CoalescedPageRun, CoalescedSpanPlan, L4WorkingSetConfig,
+    StaggeredL4WorkingSet, TokenSpan, WorkingSetLayerStats, DEFAULT_L4_EXPAND_AFTER,
+    DEFAULT_L4_EXPAND_BEFORE, DEFAULT_L4_LOCAL_WINDOW_TOKENS, DEFAULT_L4_REFRESH_INTERVAL,
+    DEFAULT_L4_SINK_TOKENS, MAX_L4_REFRESH_INTERVAL, MIN_L4_REFRESH_INTERVAL,
 };
 
 /// Header bytes prepended to each `4096 B`-aligned cold KV page file.

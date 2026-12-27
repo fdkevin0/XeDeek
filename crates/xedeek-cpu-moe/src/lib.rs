@@ -38,9 +38,10 @@ pub use engine::CpuMoeEngine;
 pub use error::CpuMoeError;
 pub use mmap::{
     align_direct_range, direct_ple_slot_bytes, fs_available_bytes, host_mem_available_bytes,
-    inference_active_count, is_prewarm_complete, DirectBlockIo, DirectBlockRead, DirectBlockWrite,
-    DirectPleReader, DirectReadReq, InferenceActiveGuard, ReadOnlyMmap, TempFileMmap,
-    TempFileMmapWriter, DIRECT_BLOCK_ALIGN, DIRECT_BLOCK_DEFAULT_QD, DIRECT_PLE_BLOCK_BYTES,
+    inference_active_count, is_prewarm_complete, new_io_activity_tracker, ApstKeepaliveConfig,
+    DirectBlockIo, DirectBlockRead, DirectBlockWrite, DirectPleReader, DirectReadReq,
+    InferenceActiveGuard, NvmeApstKeepalive, ReadOnlyMmap, TempFileMmap, TempFileMmapWriter,
+    APST_DEFAULT_INTERVAL_MS, DIRECT_BLOCK_ALIGN, DIRECT_BLOCK_DEFAULT_QD, DIRECT_PLE_BLOCK_BYTES,
     DIRECT_PLE_MAX_BATCH,
 };
 pub use simd_util::{convert_f32_to_f16, prepare_x_bias_from_f32, prepare_x_f32, sum_u64_stream};

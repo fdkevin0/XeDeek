@@ -22,6 +22,7 @@ use crate::telemetry::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::EngineError;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::ModelConfig;
+use xedeek_hf::mflashkv::MFlashKvOverlay;
 use xedeek_l0::{
     DeviceArena, DeviceBuffer, Event, KernelCatalog, L0Context, L0Runtime, PinnedHostBuffer,
 };
@@ -290,6 +291,7 @@ pub struct LoadedModel {
     pub(crate) kv_quant: KvQuantMode,
     pub(crate) kv_alloc: KvSlotAllocator,
     pub(crate) kv_pool: Option<FlashNextKvPool>,
+    pub(crate) mflashkv_overlay: Option<Arc<MFlashKvOverlay>>,
     pub(crate) slots: Vec<SlotState>,
     /// Lazily allocated alternate GDN recurrent state buffer for Slot 0 (`0 B` VRAM when unused).
     pub(crate) gdn_rec_alt: Option<DeviceBuffer>,
@@ -315,6 +317,12 @@ pub struct LoadedModel {
 }
 
 impl LoadedModel {
+    /// Returns the attached optional `Qwen4` 3-layer MFlashKV lookahead overlay, if loaded.
+    #[must_use]
+    pub fn mflashkv_overlay(&self) -> Option<&MFlashKvOverlay> {
+        self.mflashkv_overlay.as_deref()
+    }
+
     pub(crate) fn with_batch_scratch(
         &mut self,
         op: impl FnOnce(&mut Self, &mut BatchDecodeScratch) -> Result<(), EngineError>,

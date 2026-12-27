@@ -1,8 +1,10 @@
 //! Paged KV cache, host-pinned sparse KV mirror, and aliased device workspace allocation.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use xedeek_core::{build_rope_cos_sin_f32, ModelConfig};
+use xedeek_hf::mflashkv::MFlashKvOverlay;
 use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 
 use crate::arena_upload::ArenaLayout;
@@ -40,6 +42,7 @@ pub(crate) fn alloc_kv_and_slots(
     max_ctx: usize,
     spill_root: &Path,
     opts: &FlashNextLoadOptions,
+    mflashkv_overlay: Option<&Arc<MFlashKvOverlay>>,
     state_slices: ([Vec<DevSlice>; 3], Vec<Vec<DevSlice>>),
 ) -> Result<KvSlotsAlloc, EngineError> {
     let n_slots = opts.max_batch_size.clamp(1, MAX_FLASH_NEXT_BATCH_SIZE);
@@ -81,6 +84,8 @@ pub(crate) fn alloc_kv_and_slots(
                     spill_root,
                     opts.qsa_nvme_threshold_tokens,
                     opts.qsa_cold_window_pages,
+                    opts.l4_working_set,
+                    mflashkv_overlay.cloned(),
                 )
             })
             .transpose()?;

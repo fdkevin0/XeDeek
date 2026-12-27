@@ -6,11 +6,13 @@ pub(crate) mod alloc;
 pub(crate) mod layers;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{model_registry::WeightPrecision, ModelConfig, TensorDType};
 use xedeek_cpu_moe::{fs_available_bytes, host_mem_available_bytes};
+use xedeek_hf::mflashkv::MFlashKvOverlay;
 use xedeek_hf::{
     inspect_model_path, load_tensor_f16_bytes,
     precision::{dense_targets, validate_precision},
@@ -519,6 +521,8 @@ pub fn load_flash_next_model(
         .then(|| DenseNvfp4SeqBuf::allocate(&ctx, list, PREFILL_CHUNK_M.max(MAX_VERIFY_M)))
         .transpose()?;
 
+    let mflashkv_overlay =
+        MFlashKvOverlay::load_optional(opts.mflashkv_overlay_path.as_deref())?.map(Arc::new);
     let (kv_layers, qsa_vram_cap_tokens, kv_alloc, kv_pool, mut batch_scratch, slots) =
         alloc_kv_and_slots(
             &cfg,
@@ -528,6 +532,7 @@ pub fn load_flash_next_model(
             max_ctx,
             &spill_dir,
             opts,
+            mflashkv_overlay.as_ref(),
             (state_3, qsa_k_idx),
         )?;
     let alloc_batch_moe = max_batch_size > 1 || prefill_plan == PrefillPlan::PageTail;
@@ -643,6 +648,7 @@ pub fn load_flash_next_model(
         kv_quant: KvQuantMode::Q8_0,
         kv_alloc,
         kv_pool,
+        mflashkv_overlay,
         slots,
         gdn_rec_alt: None,
         gdn_rec_swapped: false,

@@ -72,14 +72,17 @@ pub use flash_next::prefill::prefill_tokens;
 pub use flash_next::runtime_ops::reset_states;
 pub use flash_next_actor::FlashNextRunner;
 pub use kv::dc_box::{
-    compact_sparse_page_table, select_pages_dual_channel, ColdBlockKey, ColdBlockRequest,
-    CompactedSparsePageTable, DcBoxColdArchive, DcBoxConfig, DcBoxIndex, DcBoxPageGeometry,
-    DcBoxSelectionStats, PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource,
+    compact_sparse_page_table, expand_and_coalesce_spans, select_pages_dual_channel, BankId,
+    CoalescedPageRun, CoalescedSpanPlan, ColdBlockKey, ColdBlockRequest, CompactedSparsePageTable,
+    DcBoxColdArchive, DcBoxConfig, DcBoxIndex, DcBoxPageGeometry, DcBoxSelectionStats,
+    L4WorkingSetConfig, PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource, StaggeredL4WorkingSet,
+    TokenSpan, WorkingSetLayerStats,
 };
 pub use kv::paged::{KvPageLayout, KvSlotAllocator};
 pub use kv::tiered::{
     gather_host_kv_tokens, host_sparse_kv_vram_cap_for_layers, HostSparseKvPlan,
-    HostSparseKvSlotCache, SparseSlotCacheStats, HOST_SPARSE_KV_VRAM_CAP_TOKENS,
+    HostSparseKvSlotCache, LookaheadReapOutcome, LookaheadTriggerOutcome, QsaLookaheadScheduler,
+    QsaLookaheadStats, SparseSlotCacheStats, HOST_SPARSE_KV_VRAM_CAP_TOKENS,
 };
 pub use kv::{build_checkpoints, KV_PAGE_TOKENS};
 pub use linear_dispatch::{LinearWeight, WeightQuant};

@@ -8,6 +8,7 @@ pub use xedeek_hf::PleRamQuant;
 use xedeek_l0::{ComputeSink, KernelCatalog, L0Result};
 
 pub use crate::causal_target::DevSlice;
+use crate::kv::dc_box::L4WorkingSetConfig;
 pub use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::policy::host_memory::ColdExpertBackingOverride;
 
@@ -80,6 +81,12 @@ pub struct FlashNextLoadOptions {
     /// Optional bounded Pinned Host-USM window size in 64-token pages when QSA NVMe streaming is
     /// active (`None` = `512` pages = `32,768` tokens).
     pub qsa_cold_window_pages: Option<usize>,
+    /// Optional `Qwen4-35B-A3B-MFlashKV` 3-layer lookahead overlay path (`.safetensors` file or
+    /// directory). `None` (default) disables lookahead with zero overhead.
+    pub mflashkv_overlay_path: Option<PathBuf>,
+    /// Optional generic `L4` staggered double-buffered working-set + NVMe APST keepalive config.
+    /// `None` (default) preserves every-step default behavior with zero overhead.
+    pub l4_working_set: Option<L4WorkingSetConfig>,
 }
 
 impl Default for FlashNextLoadOptions {
@@ -108,6 +115,8 @@ impl Default for FlashNextLoadOptions {
             moe_min_k: 0,
             qsa_nvme_threshold_tokens: None,
             qsa_cold_window_pages: None,
+            mflashkv_overlay_path: None,
+            l4_working_set: None,
         }
     }
 }

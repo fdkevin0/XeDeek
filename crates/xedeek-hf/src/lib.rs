@@ -22,6 +22,7 @@ pub mod gguf;
 #[cfg(feature = "hub")]
 pub mod hf;
 pub mod load;
+pub mod mflashkv;
 #[path = "quant/mxfp4.rs"]
 pub mod mxfp4;
 pub use config_parse::precision;
@@ -68,6 +69,7 @@ pub use load::{
     require_packed_experts, DynamicHcPacked, MlaKvBProjPacked, PackedExpertBank, PackedLinear,
     PleMetaPacked, PrunedDraftLmHead,
 };
+pub use mflashkv::{MFlashKvOverlay, MFlashKvOverlayLayer, MFLASHKV_LOOKAHEAD_LAYERS};
 pub use mxfp4::{
     load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,
     load_mxfp4_experts_layer, load_nemochonk_mxfp4_experts_layer, PackedNemoChonkMxfp4Experts,

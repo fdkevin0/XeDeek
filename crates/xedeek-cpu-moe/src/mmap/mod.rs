@@ -1,11 +1,15 @@
 //! Safe read-only `mmap` wrapper for large HuggingFace `.safetensors` weight files
 //! and unlinked `O_TMPFILE` spill mappings for large cold-expert banks.
 
+mod apst;
 mod direct_block;
 mod direct_io;
 mod direct_ple;
 mod spill;
 
+pub use apst::{
+    new_io_activity_tracker, ApstKeepaliveConfig, NvmeApstKeepalive, APST_DEFAULT_INTERVAL_MS,
+};
 pub use direct_block::{
     DirectBlockIo, DirectBlockRead, DirectBlockWrite, DIRECT_BLOCK_ALIGN, DIRECT_BLOCK_DEFAULT_QD,
 };

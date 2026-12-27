@@ -4,13 +4,14 @@
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::sync::atomic::Ordering;
 
 use rand::Rng as _;
 use rand::SeedableRng as _;
 use rand_chacha::ChaCha8Rng;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_cpu_moe::dc_box::{DC_BOX_MLA_KV_LORA_DIM, DC_BOX_MLA_K_PE_DIM};
-use xedeek_cpu_moe::DIRECT_BLOCK_ALIGN;
+use xedeek_cpu_moe::{ApstKeepaliveConfig, NvmeApstKeepalive, DIRECT_BLOCK_ALIGN};
 
 use super::*;
 use crate::kv::KV_PAGE_TOKENS;
@@ -499,4 +500,203 @@ fn compact_sparse_page_table_maps_decode_and_cross_page_verify_exact() {
     assert_eq!(verify.logical_pages, vec![0, 7, 15, 16]);
     assert_eq!(verify.physical_page_table, vec![100, 107, 115, 116]);
     assert_eq!(verify.sparse_pos_start, 2 * 64 + 62);
+}
+
+fn simulate_staggered_schedule(
+    num_layers: usize,
+    interval: usize,
+    steps: u64,
+) -> (StaggeredL4WorkingSet, Vec<Vec<u64>>) {
+    let cfg = L4WorkingSetConfig {
+        refresh_interval: interval,
+        ..Default::default()
+    };
+    let mut ws = StaggeredL4WorkingSet::new(num_layers, cfg).unwrap();
+    let mut refreshed_at = vec![Vec::new(); num_layers];
+    for step in 0..steps {
+        for (layer, hits) in refreshed_at.iter_mut().enumerate() {
+            if ws.should_refresh(layer, step) {
+                let prev_bank = ws.active_bank_id(layer);
+                let prev_pages = ws.active_pages(layer).to_vec();
+                let new_pages = vec![layer + 10, (step as usize) + 100];
+                let staged = ws.begin_stage_refresh(layer, new_pages.clone()).unwrap();
+                assert_eq!(staged, prev_bank.other());
+                // Active bank remains readable and unmodified until atomic swap commits.
+                assert_eq!(ws.active_bank_id(layer), prev_bank);
+                assert_eq!(ws.active_pages(layer), prev_pages.as_slice());
+                let swapped = ws.commit_staging_swap(layer, step).unwrap();
+                assert_eq!(swapped, staged);
+                assert_eq!(ws.active_pages(layer), new_pages.as_slice());
+                hits.push(step);
+            } else {
+                ws.record_reuse(layer);
+            }
+        }
+    }
+    (ws, refreshed_at)
+}
+
+#[test]
+fn staggered_l4_working_set_staggers_layers_reuses_active_bank_and_swaps_double_buffers() {
+    let invalid_lo = L4WorkingSetConfig {
+        refresh_interval: 8,
+        ..Default::default()
+    };
+    let invalid_hi = L4WorkingSetConfig {
+        refresh_interval: 64,
+        ..Default::default()
+    };
+    assert!(StaggeredL4WorkingSet::new(4, invalid_lo).is_err());
+    assert!(StaggeredL4WorkingSet::new(4, invalid_hi).is_err());
+
+    let (mut ws, refreshed_at) = simulate_staggered_schedule(4, 16, 32);
+    assert_eq!(refreshed_at[0], vec![0, 16]);
+    assert_eq!(refreshed_at[1], vec![15, 31]);
+    assert_eq!(refreshed_at[2], vec![14, 30]);
+    assert_eq!(refreshed_at[3], vec![13, 29]);
+
+    let s0 = ws.layer_stats(0);
+    assert_eq!(s0.refresh_count, 2);
+    assert_eq!(s0.reuse_count, 30);
+    assert_eq!(s0.active_bank, BankId::BankA);
+    assert_eq!(s0.last_refresh_step, Some(16));
+    assert!(!s0.staging_pending);
+
+    let s1 = ws.layer_stats(1);
+    assert_eq!(s1.refresh_count, 2);
+    assert_eq!(s1.reuse_count, 30);
+    assert_eq!(s1.last_refresh_step, Some(31));
+
+    // Frozen working set suppresses refreshes and swaps without mutating active bank.
+    ws.set_frozen(true);
+    assert!(!ws.should_refresh(0, 32));
+    assert!(ws.begin_stage_refresh(0, vec![5, 6]).is_err());
+    ws.set_frozen(false);
+    assert!(ws.should_refresh(0, 32));
+}
+
+#[test]
+fn expand_and_coalesce_spans_handles_sub_box_page_boundaries_dedup_and_filtering() {
+    let cfg = L4WorkingSetConfig::default();
+    let total_tokens = 2048; // 32 pages: L0 sink = [0], L1_hot = [24..32]
+    assert_eq!(cfg.sink_pages(), 1);
+    assert_eq!(cfg.local_window_start_page(total_tokens), 24);
+
+    // Sub-box 7 is tokens [112..128) (last sub-box of page 1): [-1..+4] -> [111..132)
+    // crosses B=16 into sub-box 6 (tok 111) AND crosses 64-token boundary into page 2 (sub-box 8).
+    // Sub-box 12 is tokens [192..208) (first sub-box of page 3): [-1..+4] -> [191..212)
+    // crosses 64-token boundary left into page 2 (sub-box 11) and right into sub-box 13.
+    // Token 10 is in L0 sink (page 0), token 1540 is in L1_hot (page 24), page 9 is L4 resident.
+    let spans = [
+        TokenSpan::token(10),
+        TokenSpan::sub_box(7),
+        TokenSpan::sub_box(12),
+        TokenSpan::sub_box(12), // duplicate span
+        TokenSpan::page(9),
+        TokenSpan::token(1540),
+    ];
+    let resident: HashSet<usize> = [9usize].into_iter().collect();
+    let plan = expand_and_coalesce_spans(&spans, total_tokens, &cfg, |p| resident.contains(&p));
+
+    // Sub-box 7 expanded -> [6, 7, 8]; sub-box 12 expanded -> [11, 12, 13].
+    assert!(plan.expanded_sub_boxes.contains(&6));
+    assert!(plan.expanded_sub_boxes.contains(&7));
+    assert!(plan.expanded_sub_boxes.contains(&8));
+    assert!(plan.expanded_sub_boxes.contains(&11));
+    assert!(plan.expanded_sub_boxes.contains(&12));
+    assert!(plan.expanded_sub_boxes.contains(&13));
+
+    // Page 0 (L0) and page 24 (L1_hot) filtered out; page 9 (L4 resident) filtered out.
+    // Page 9's [-1..+4] expansion touches page 8 (tok 575) and page 10 (tok 640..644)!
+    assert_eq!(plan.cold_pages, vec![1, 2, 3, 8, 10]);
+    assert_eq!(
+        plan.page_runs,
+        vec![
+            CoalescedPageRun {
+                start_page: 1,
+                page_count: 3,
+            },
+            CoalescedPageRun {
+                start_page: 8,
+                page_count: 1,
+            },
+            CoalescedPageRun {
+                start_page: 10,
+                page_count: 1,
+            },
+        ]
+    );
+    assert_eq!(plan.skipped_hot_pages, 2);
+    assert_eq!(plan.skipped_resident_pages, 1);
+
+    let pre_io = plan.to_pre_io_plan(0, 0, 7, |k| u64::from(k.page_id) * 4096);
+    assert_eq!(
+        pre_io.contiguous_extents(4096),
+        vec![(4096, 3), (8 * 4096, 1), (10 * 4096, 1)]
+    );
+}
+
+#[test]
+fn dc_box_archive_apst_keepalive_wires_activity_tracker_deterministically() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geom = DcBoxPageGeometry::MlaAbsorbed;
+    let mut archive = DcBoxColdArchive::new_temp(tmp.path(), geom, 16).unwrap();
+
+    // Disabled by default -> returns Ok(false) and spawns no keepalive thread.
+    assert!(!archive
+        .enable_apst_keepalive(ApstKeepaliveConfig::default())
+        .unwrap());
+    assert_eq!(archive.apst_ping_count(), 0);
+
+    // Performing a DirectBlockIo write updates the shared activity tracker.
+    let key = ColdBlockKey::new(0, 0, 2);
+    let payload = vec![0x5Au8; archive.payload_bytes()];
+    archive.write_pages(&[(key, payload.as_slice())]).unwrap();
+    let tracker = archive.io_activity_tracker();
+    let last_io = tracker.load(Ordering::Relaxed);
+    assert!(
+        last_io > 0,
+        "DirectBlockIo write must record I/O activity timestamp"
+    );
+
+    // Deterministic suppression while streaming vs firing when idle (zero sleep!).
+    let mut last_ping = 0u64;
+    assert!(!NvmeApstKeepalive::tick_if_due_at(
+        last_io + 100,
+        tracker,
+        &mut last_ping,
+        500
+    ));
+    assert!(NvmeApstKeepalive::tick_if_due_at(
+        last_io + 500,
+        tracker,
+        &mut last_ping,
+        500
+    ));
+    assert!(!NvmeApstKeepalive::tick_if_due_at(
+        last_io + 750,
+        tracker,
+        &mut last_ping,
+        500
+    ));
+    assert!(NvmeApstKeepalive::tick_if_due_at(
+        last_io + 1000,
+        tracker,
+        &mut last_ping,
+        500
+    ));
+
+    // Enabling live keepalive creates the >= 4096 B probe file and shuts down cleanly on Drop.
+    let active = archive
+        .enable_apst_keepalive(ApstKeepaliveConfig {
+            enabled: true,
+            interval_ms: 500,
+        })
+        .unwrap();
+    assert!(active);
+    let probe_meta = std::fs::metadata(archive.root_dir().join(".xedeek_apst_probe")).unwrap();
+    assert!(probe_meta.len() >= DIRECT_BLOCK_ALIGN as u64);
+    let root = archive.root_dir().to_path_buf();
+    drop(archive);
+    assert!(!root.exists());
 }

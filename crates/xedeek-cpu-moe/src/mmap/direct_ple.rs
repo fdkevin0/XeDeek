@@ -7,7 +7,10 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
+use super::apst::touch_io_activity;
 use super::direct_io::{
     open_direct_read, pread_at_least, AlignedDmaPool, DirectIoBackend, DIRECT_IO_ALIGN,
 };
@@ -81,6 +84,7 @@ pub struct DirectPleReader {
     max_row_bytes: usize,
     batch_cap: usize,
     backend: DirectIoBackend,
+    activity_tracker: Option<Arc<AtomicU64>>,
     pending_meta: Vec<PendingSlotMeta>,
     pending_count: usize,
     pending_submitted: bool,
@@ -131,10 +135,16 @@ impl DirectPleReader {
             max_row_bytes,
             batch_cap: cap,
             backend: DirectIoBackend::new(cap),
+            activity_tracker: None,
             pending_meta: vec![PendingSlotMeta::default(); cap],
             pending_count: 0,
             pending_submitted: false,
         })
+    }
+
+    /// Attaches a shared NVMe I/O activity tracker updated on reads and async prefetches.
+    pub fn set_activity_tracker(&mut self, tracker: Arc<AtomicU64>) {
+        self.activity_tracker = Some(tracker);
     }
 
     /// Number of opened shard files.
@@ -202,9 +212,13 @@ impl DirectPleReader {
             Ok(Some(pushed)) => {
                 self.pending_count = pushed;
                 self.pending_submitted = true;
+                touch_io_activity(self.activity_tracker.as_ref());
                 Ok(pushed)
             }
-            Ok(None) => Ok(count),
+            Ok(None) => {
+                touch_io_activity(self.activity_tracker.as_ref());
+                Ok(count)
+            }
             Err(err) => {
                 self.pending_count = 0;
                 Err(err)
@@ -311,23 +325,30 @@ impl DirectPleReader {
     }
 
     fn finish_pending_into_bounce(&mut self, count: usize) -> Result<(), CpuMoeError> {
-        if self.pending_submitted {
+        let res = if self.pending_submitted {
             let pending = &self.pending_meta;
-            return self.backend.reap_async_reads(count, |slot| {
+            self.backend.reap_async_reads(count, |slot| {
                 pending.get(slot).map(|m| m.in_buf_off + m.byte_len)
-            });
-        }
-        for slot in 0..count {
-            let meta = self.pending_meta[slot];
-            let buf = &mut self.bounce.slot_mut(slot, self.slot_bytes)[..meta.aligned_len];
-            pread_at_least(
-                &self.files[meta.file_idx].file,
-                meta.aligned_off,
-                buf,
-                meta.in_buf_off + meta.byte_len,
-            )?;
-        }
-        Ok(())
+            })
+        } else {
+            let mut err = Ok(());
+            for slot in 0..count {
+                let meta = self.pending_meta[slot];
+                let buf = &mut self.bounce.slot_mut(slot, self.slot_bytes)[..meta.aligned_len];
+                if let Err(io_err) = pread_at_least(
+                    &self.files[meta.file_idx].file,
+                    meta.aligned_off,
+                    buf,
+                    meta.in_buf_off + meta.byte_len,
+                ) {
+                    err = Err(io_err.into());
+                    break;
+                }
+            }
+            err
+        };
+        touch_io_activity(self.activity_tracker.as_ref());
+        res
     }
 
     fn drain_pending_discard(&mut self) {
@@ -403,6 +424,8 @@ mod tests {
         }
 
         let mut reader = DirectPleReader::open(&[path.as_path()], 320, 16).unwrap();
+        let tracker = crate::mmap::new_io_activity_tracker();
+        reader.set_activity_tracker(Arc::clone(&tracker));
         assert_eq!(reader.file_count(), 1);
         assert_eq!(reader.file_len(0), Some(file_size as u64));
 
@@ -431,6 +454,7 @@ mod tests {
         assert_eq!(reader.collect_prefetch(320, &mut async_dst).unwrap(), 4);
         assert_eq!(reader.pending_prefetch_count(), 0);
         assert_eq!(async_dst, dst);
+        assert!(tracker.load(std::sync::atomic::Ordering::Acquire) > 0);
 
         let oob = [req((file_size - 100) as u64, 320)];
         assert!(reader.read_batch(&oob, 320, &mut dst[..320]).is_err());

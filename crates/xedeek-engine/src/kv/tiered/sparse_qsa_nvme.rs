@@ -514,6 +514,9 @@ pub(super) fn dispatch_nvme_sparse_decode(
                 .ok_or_else(|| EngineError::Runtime("h_qsa_upload_buf missing".into()))?;
             let (h_slots, h_counts) = split_upload_i32_mut(h_up, row_slots_bytes, chunk_m)?;
             let mut host_b = kv4!(h, qi, as_bytes_mut);
+            if let Some(ref mut la) = h.lookahead {
+                let _ = la.reap_for_qsa_layer(qi, h.decode_step, pool, &mut host_b)?;
+            }
             if pages.len() > lru_cap {
                 let r = &raw_rows[range.start];
                 h_counts[0] = r.len() as i32;

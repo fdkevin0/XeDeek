@@ -6,14 +6,17 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use xedeek_core::fnv1a_64;
 use xedeek_cpu_moe::{
-    DirectBlockIo, DirectBlockRead, DirectBlockWrite, DIRECT_BLOCK_ALIGN, DIRECT_BLOCK_DEFAULT_QD,
+    ApstKeepaliveConfig, DirectBlockIo, DirectBlockRead, DirectBlockWrite, NvmeApstKeepalive,
+    DIRECT_BLOCK_ALIGN, DIRECT_BLOCK_DEFAULT_QD,
 };
 
 use crate::kv::KvError;
 
+use super::working_set::{open_tracked_block_io, spawn_apst_keepalive_in_dir};
 use super::{
     ColdBlockKey, ColdBlockRequest, DcBoxPageGeometry, PreIoReadPlan, DC_BOX_COLD_HEADER_BYTES,
 };
@@ -45,6 +48,8 @@ pub struct DcBoxColdArchive {
     disk_block_bytes: usize,
     geom_tag: u32,
     io: DirectBlockIo,
+    io_activity: Arc<AtomicU64>,
+    apst_keepalive: Option<NvmeApstKeepalive>,
     stats: DcBoxArchiveStats,
 }
 
@@ -86,7 +91,7 @@ impl DcBoxColdArchive {
         }
         let (payload_bytes, disk_block_bytes) = geometry.validate()?;
         fs::create_dir_all(&root_dir)?;
-        let io = DirectBlockIo::new(DIRECT_BLOCK_DEFAULT_QD, disk_block_bytes)
+        let (io, io_activity) = open_tracked_block_io(DIRECT_BLOCK_DEFAULT_QD, disk_block_bytes)
             .map_err(|e| KvError::Io(io::Error::other(e.to_string())))?;
         Ok(Self {
             root_dir,
@@ -97,8 +102,33 @@ impl DcBoxColdArchive {
             disk_block_bytes,
             geom_tag: geometry.geom_tag(),
             io,
+            io_activity,
+            apst_keepalive: None,
             stats: DcBoxArchiveStats::default(),
         })
+    }
+
+    /// Enables or disables the optional NVMe APST keepalive probe wired to this archive's
+    /// `DirectBlockIo` activity tracker. Returns `true` when the keepalive worker is active.
+    pub fn enable_apst_keepalive(&mut self, cfg: ApstKeepaliveConfig) -> Result<bool, KvError> {
+        self.apst_keepalive = None;
+        self.apst_keepalive =
+            spawn_apst_keepalive_in_dir(&self.root_dir, cfg, Arc::clone(&self.io_activity))?;
+        Ok(self.apst_keepalive.is_some())
+    }
+
+    /// Shared monotonic/epoch millisecond activity tracker updated on every `DirectBlockIo` I/O.
+    #[must_use]
+    pub fn io_activity_tracker(&self) -> &Arc<AtomicU64> {
+        &self.io_activity
+    }
+
+    /// Number of APST keepalive pings issued (`0` when keepalive is disabled).
+    #[must_use]
+    pub fn apst_ping_count(&self) -> u64 {
+        self.apst_keepalive
+            .as_ref()
+            .map_or(0, NvmeApstKeepalive::ping_count)
     }
 
     /// Archive root directory on disk.
@@ -325,6 +355,7 @@ impl DcBoxColdArchive {
 
 impl Drop for DcBoxColdArchive {
     fn drop(&mut self) {
+        self.apst_keepalive = None;
         if self.cleanup_on_drop {
             let _ = fs::remove_dir_all(&self.root_dir);
         }

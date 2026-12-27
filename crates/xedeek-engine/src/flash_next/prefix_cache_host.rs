@@ -59,12 +59,16 @@ impl PrefixCacheHost for FlashPrefixHost<'_> {
             }),
         );
         let moe_pruning = format_moe_pruning_fingerprint(m.moe_top_p, m.moe_min_k);
+        let mflashkv_tag = m
+            .mflashkv_overlay
+            .as_deref()
+            .map_or_default(|o| format!("|mflashkv={}x{}", o.lookahead_layers, o.total_bytes()));
         let arith = prefill_arith_tag(m.prefill_plan, m.moe.has_indirect_experts());
         let (gu_quant, dn_quant) = m.moe.quants();
         // CPU and GPU reductions affect both recurrent state and the next token.
         // Bump this tag only for incompatible arithmetic changes.
         format!(
-            "xedeek-hf-fp32|dir={dir_fp}|gu={gu_quant:?}|dn={dn_quant:?}|kv={:?}|ple={ple_tag}|prec={prec_hash:016x}{moe_pruning}|ctx={}|vcap={}|l={}|h={}|layers=0..{}|arith={arith}",
+            "xedeek-hf-fp32|dir={dir_fp}|gu={gu_quant:?}|dn={dn_quant:?}|kv={:?}|ple={ple_tag}|prec={prec_hash:016x}{moe_pruning}{mflashkv_tag}|ctx={}|vcap={}|l={}|h={}|layers=0..{}|arith={arith}",
             m.kv_quant,
             m.max_ctx,
             m.qsa_vram_cap_tokens,

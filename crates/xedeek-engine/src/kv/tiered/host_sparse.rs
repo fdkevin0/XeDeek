@@ -1,18 +1,22 @@
 //! Host-pinned sparse KV planning, backing action decisions, USM mirrors, and D2H transfer helpers.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::ModelConfig;
+use xedeek_hf::mflashkv::MFlashKvOverlay;
 use xedeek_l0::{DeviceBuffer, ImmediateList, L0Context, L0Runtime, PagedKvBufs, PinnedHostBuffer};
 
 use crate::causal_target::{upload_buf, MAX_VERIFY_M};
+use crate::kv::dc_box::L4WorkingSetConfig;
 use crate::kv::paged::{
     kv_page_byte_strides, KvPageLayout, KvSlotAllocator, MultiSlotPagePool, QsaLayerKvBuffers,
 };
 use crate::kv::KV_PAGE_TOKENS;
 use crate::EngineError;
 
+use super::lookahead::QsaLookaheadScheduler;
 use super::qsa_cold_pool::{
     QsaColdBlockPool, QsaColdPoolConfig, DEFAULT_QSA_COLD_WINDOW_PAGES,
     DEFAULT_QSA_COLD_WRITE_RING_PAGES, DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
@@ -262,6 +266,8 @@ pub struct QsaHostSparseKv {
     pub(crate) qsa_sel_scratch: Vec<i32>,
     pub(crate) slot_caches: Vec<HostSparseKvSlotCache>,
     pub(crate) slot_cache_begin: usize,
+    pub(crate) lookahead: Option<QsaLookaheadScheduler>,
+    pub(crate) decode_step: u64,
     pub(crate) migrated: bool,
 }
 
@@ -282,6 +288,23 @@ impl QsaHostSparseKv {
     #[must_use]
     pub(crate) fn is_nvme_streaming(&self) -> bool {
         self.cold_pool.is_some()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_active_lookahead(&self) -> bool {
+        self.migrated
+            && self.cold_pool.is_some()
+            && self
+                .lookahead
+                .as_ref()
+                .is_some_and(QsaLookaheadScheduler::is_overlay_active)
+    }
+
+    pub(crate) fn cancel_lookahead(&mut self) {
+        if let (Some(la), Some(pool)) = (self.lookahead.as_mut(), self.cold_pool.as_mut()) {
+            la.cancel_and_drain(pool);
+        }
     }
 
     #[inline]
@@ -434,6 +457,9 @@ impl QsaHostSparseKv {
         for sc in &mut self.slot_caches {
             sc.invalidate_from(valid_end as i32);
         }
+        if let Some(ref mut la) = self.lookahead {
+            la.invalidate_from(valid_end, self.cold_pool.as_mut());
+        }
         if let Some(ref mut pool) = self.cold_pool {
             pool.invalidate_from_pos(valid_end);
         }
@@ -441,6 +467,10 @@ impl QsaHostSparseKv {
 
     pub(crate) fn reset(&mut self, max_ctx: usize, migrated: bool) {
         self.migrated = migrated;
+        self.decode_step = 0;
+        if let Some(ref mut la) = self.lookahead {
+            la.reset(self.cold_pool.as_mut());
+        }
         if let Some(ref mut pool) = self.cold_pool {
             pool.reset();
         }
@@ -452,6 +482,12 @@ impl QsaHostSparseKv {
             sc.ensure_initialized(max_ctx, self.slot_cache_begin, cap);
             sc.reset();
         }
+    }
+}
+
+impl Drop for QsaHostSparseKv {
+    fn drop(&mut self) {
+        self.cancel_lookahead();
     }
 }
 
@@ -469,6 +505,8 @@ pub(crate) fn alloc_host_sparse_kv_slot(
     spill_root: &Path,
     nvme_threshold_tokens: Option<usize>,
     cold_window_pages: Option<usize>,
+    l4_working_set: Option<L4WorkingSetConfig>,
+    mflashkv_overlay: Option<Arc<MFlashKvOverlay>>,
 ) -> Result<QsaHostSparseKv, EngineError> {
     let (Some(hl), Some(sl)) = (plan.host_layout, plan.stage_layout) else {
         return Err(EngineError::Runtime(
@@ -489,7 +527,7 @@ pub(crate) fn alloc_host_sparse_kv_slot(
         let window_pages = cold_window_pages
             .unwrap_or(DEFAULT_QSA_COLD_WINDOW_PAGES)
             .max(sl.max_pages);
-        let pool = QsaColdBlockPool::new(&QsaColdPoolConfig {
+        let mut pool = QsaColdBlockPool::new(&QsaColdPoolConfig {
             spill_root: spill_root.to_path_buf(),
             num_kv_layers: hl.num_kv_layers,
             max_pages: hl.max_pages,
@@ -499,6 +537,9 @@ pub(crate) fn alloc_host_sparse_kv_slot(
             write_ring_pages: DEFAULT_QSA_COLD_WRITE_RING_PAGES,
             window_pages,
         })?;
+        if let Some(ws_cfg) = l4_working_set {
+            let _ = pool.enable_apst_keepalive(ws_cfg.apst_keepalive)?;
+        }
         let (d_w, d_r) = (
             up_i32(list, &pool.build_write_page_table())?,
             up_i32(list, &pool.build_read_page_table())?,
@@ -516,6 +557,15 @@ pub(crate) fn alloc_host_sparse_kv_slot(
     } else {
         let pt: Vec<i32> = (0..hl.max_pages as i32).collect();
         (None, up_i32(list, &pt)?, None)
+    };
+    let lookahead = if l4_working_set.is_some() || mflashkv_overlay.is_some() {
+        Some(QsaLookaheadScheduler::from_model_config(
+            cfg,
+            l4_working_set.unwrap_or_default(),
+            mflashkv_overlay,
+        )?)
+    } else {
+        None
     };
     let slot_caches = (0..hl.num_kv_layers)
         .map(|_| {
@@ -544,6 +594,8 @@ pub(crate) fn alloc_host_sparse_kv_slot(
         qsa_sel_scratch: Vec::with_capacity(qsa_b),
         slot_caches,
         slot_cache_begin: plan.slot_cache_begin,
+        lookahead,
+        decode_step: 0,
         migrated: false,
     })
 }
