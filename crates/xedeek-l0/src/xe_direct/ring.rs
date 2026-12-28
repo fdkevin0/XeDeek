@@ -214,11 +214,16 @@ pub fn encode_ring_ccs_preamble(
 /// 3. `512 B` (`128` DWords) of `MI_NOOP` prefetch fence so DG2's CS command prefetcher cannot
 ///    speculatively follow `MI_BATCH_BUFFER_START` into a recycled slot before doorbell wake.
 /// 4. `PIPE_CONTROL` (`cs_stall` + command/state/constant/texture/VF/L3-RO invalidate +
-///    `pipe_control_flush` + `QW_WRITE` post-sync to `doorbell_vram.scratch_gpu_va()`, NO
-///    `flush_llc` and NO `instruction_cache_invalidate`) matching `xe_ring_ops.c` invalidation
-///    semantics while preserving L3 activations/weights and I-cache.
+///    `pipe_control_flush` + `QW_WRITE` post-sync to `doorbell_vram.scratch_gpu_va()`; on ring
+///    wraparound (`flush_l3_on_wrap = true`, once per `RING_SLOTS` submits) also flushes HDC /
+///    untyped-data-port / DC / L3 so recycled slots never hit stale L3 lines from the prior lap,
+///    while all other 31/32 submits stay 100% L3-hot and I-cache stays hot across every submit).
 /// 5. First-level chained `MI_BATCH_BUFFER_START` (`ASI_PPGTT`, `FIRST_LEVEL_BATCH`) jumping
 ///    to `next_slot_cmd_va`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Hardware packet encoder grouping generation, mailbox, doorbell, jump target, and wrap flag"
+)]
 pub fn encode_ring_slot_tail(
     gen: XeGen,
     completed_mailbox_host_va: u64,
@@ -226,6 +231,7 @@ pub fn encode_ring_slot_tail(
     doorbell_vram: VramDoorbellAddr,
     next_doorbell: u32,
     next_slot_cmd_va: u64,
+    flush_l3_on_wrap: bool,
     out: &mut Vec<u32>,
 ) {
     MiStoreDataImm {
@@ -240,6 +246,10 @@ pub fn encode_ring_slot_tail(
     encode_vram_semaphore_wait_va(gen, doorbell_vram.gpu_va(), next_doorbell, out);
     out.resize(out.len() + RING_PREFETCH_NOOP_DWORDS, 0);
     PipeControl {
+        hdc_pipeline_flush_enable: flush_l3_on_wrap,
+        untyped_data_port_cache_flush_enable: flush_l3_on_wrap,
+        dc_flush_enable: flush_l3_on_wrap,
+        flush_llc: flush_l3_on_wrap,
         command_streamer_stall_enable: true,
         command_cache_invalidate_enable: true,
         state_cache_invalidation_enable: true,
@@ -485,6 +495,7 @@ impl RingInner {
             self.doorbell_va,
             next_doorbell,
             self.slot_cmd_va(next_slot),
+            next_slot == 0,
             cmd,
         );
 
