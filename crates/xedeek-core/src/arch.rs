@@ -20,6 +20,8 @@ pub enum DraftSupport {
     Eagle3OrDFlash2,
     /// External DFlash2 drafters are supported.
     DFlash2,
+    /// Both embedded MTP and external (`EAGLE-3` / `DFlash2`) drafters are supported.
+    All,
     /// No speculative drafter path is wired for this architecture/backend.
     None,
 }
@@ -29,10 +31,12 @@ impl DraftSupport {
     #[must_use]
     pub const fn intersect(self, backend: Self) -> Self {
         use DraftSupport::{
-            DFlash2, Eagle3OrDFlash2, EmbeddedMtp, EmbeddedMtpOnly, None as NoDraft, Unsupported,
+            All, DFlash2, Eagle3OrDFlash2, EmbeddedMtp, EmbeddedMtpOnly, None as NoDraft,
+            Unsupported,
         };
         match (self, backend) {
             (Unsupported, _) | (_, Unsupported) => Unsupported,
+            (s, All) | (All, s) => s,
             (EmbeddedMtpOnly, EmbeddedMtpOnly | EmbeddedMtp) | (EmbeddedMtp, EmbeddedMtpOnly) => {
                 EmbeddedMtpOnly
             }
@@ -160,22 +164,9 @@ impl BackendCapabilities {
                 supports_inplace_rewind: true,
                 max_batch_size: 8,
                 max_recurrent_batch_size: 4,
-                draft_support: DraftSupport::Eagle3OrDFlash2,
+                draft_support: DraftSupport::All,
                 default_prefill_chunk_m: 512,
                 prefer_all_physical_cores_single_ccd: false,
-            },
-            EngineRoute::NemoChonkSpecialized => Self {
-                supports_ple_quant: false,
-                supports_kv_quant: false,
-                supports_vram_headroom: true,
-                supports_moe_pruning: false,
-                supports_zero_host_kv: false,
-                supports_inplace_rewind: false,
-                max_batch_size: 1,
-                max_recurrent_batch_size: 1,
-                draft_support: DraftSupport::EmbeddedMtp,
-                default_prefill_chunk_m: 128,
-                prefer_all_physical_cores_single_ccd: true,
             },
         }
     }
@@ -217,8 +208,6 @@ pub enum EngineRoute {
     FlashNextSoL,
     /// Compiled static fused-opcode engine (`CompiledRunner` / `CompiledEngine`).
     Compiled,
-    /// Specialized Mistral 5 (`NemoChonk`) GDP/DSA + Wide Residual + Latent MXFP4 MoE runner.
-    NemoChonkSpecialized,
 }
 
 impl EngineRoute {
@@ -265,12 +254,6 @@ impl EngineRoute {
             })
         {
             return Some(Self::Compiled);
-        }
-        if !plan.layers.is_empty()
-            && matches!(plan.residual, ResidualSpec::WideResidual { streams: 3 })
-            && matches!(plan.schedule, ScheduleSpec::Linear)
-        {
-            return Some(Self::NemoChonkSpecialized);
         }
         Some(Self::Compiled)
     }
@@ -741,21 +724,23 @@ impl ModelPlan {
     /// Derives architecture-intrinsic capabilities purely from [`ModelPlan`] structure.
     #[must_use]
     pub fn structural_capabilities(&self) -> StructuralCapabilities {
+        let is_wide_res = matches!(self.residual, ResidualSpec::WideResidual { .. });
         let has_kv_cache = self.layers.iter().any(|l| {
             matches!(
                 l.token_mixer,
                 TokenMixerSpec::Gqa { .. } | TokenMixerSpec::Mla { .. }
             )
         });
-        let supports_kv_quant = self.layers.iter().any(|l| {
-            matches!(
-                l.token_mixer,
-                TokenMixerSpec::Gqa {
-                    head_dim: 128 | 256,
-                    ..
-                }
-            )
-        });
+        let supports_kv_quant = !is_wide_res
+            && self.layers.iter().any(|l| {
+                matches!(
+                    l.token_mixer,
+                    TokenMixerSpec::Gqa {
+                        head_dim: 128 | 256,
+                        ..
+                    }
+                )
+            });
         let supports_moe = self
             .layers
             .iter()
@@ -769,7 +754,7 @@ impl ModelPlan {
             DraftSupport::EmbeddedMtp
         } else if matches!(self.residual, ResidualSpec::DynamicHc { .. }) {
             DraftSupport::EmbeddedMtpOnly
-        } else if matches!(self.residual, ResidualSpec::WideResidual { .. }) {
+        } else if is_wide_res {
             DraftSupport::EmbeddedMtp
         } else if !has_recurrent && !supports_moe && supports_kv_quant {
             DraftSupport::Eagle3OrDFlash2
@@ -782,17 +767,26 @@ impl ModelPlan {
             supports_ple_quant: !self.ple_layers.is_empty(),
             supports_kv_quant,
             supports_moe,
-            supports_zero_host_kv: has_kv_cache,
+            supports_zero_host_kv: !is_wide_res && has_kv_cache,
             supports_inplace_rewind: !has_recurrent,
             draft_support,
         }
     }
 
-    /// Computes effective runtime capabilities as `self.structural_capabilities() ∩ BackendCapabilities::for_route(route)`.
+    /// Computes effective runtime capabilities as `self.structural_capabilities() ∩ BackendCapabilities::for_route(route)`
+    /// with plan-specific refinements (e.g. `WideResidual` single-slot / 128-chunk limits on `Compiled`).
     #[must_use]
     pub fn effective_capabilities(&self, route: EngineRoute) -> EffectiveCapabilities {
-        self.structural_capabilities()
-            .intersect(BackendCapabilities::for_route(route))
+        let mut eff = self
+            .structural_capabilities()
+            .intersect(BackendCapabilities::for_route(route));
+        if matches!(self.residual, ResidualSpec::WideResidual { .. }) {
+            eff.supports_moe_pruning = false;
+            eff.max_batch_size = 1;
+            eff.default_prefill_chunk_m = 128;
+            eff.prefer_all_physical_cores_single_ccd = eff.supports_vram_headroom;
+        }
+        eff
     }
 
     /// Validates all global, schedule, residual, per-layer, and PLE invariants.

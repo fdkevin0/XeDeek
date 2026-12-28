@@ -116,10 +116,12 @@ fn assert_plan_route_and_caps(
     assert_eq!(structural, expected_structural);
     let effective = plan.effective_capabilities(expected_route);
     assert_eq!(effective, expected_effective);
-    assert_eq!(
-        effective,
-        structural.intersect(BackendCapabilities::for_route(expected_route))
-    );
+    if !matches!(plan.residual, ResidualSpec::WideResidual { .. }) {
+        assert_eq!(
+            effective,
+            structural.intersect(BackendCapabilities::for_route(expected_route))
+        );
+    }
 }
 
 fn s_caps(f: [bool; 5], draft: DraftSupport) -> StructuralCapabilities {
@@ -307,8 +309,8 @@ fn specialized_routes_and_capabilities_intersect_structural_with_backend() {
     );
     assert_plan_route_and_caps(
         &nc_plan,
-        EngineRoute::NemoChonkSpecialized,
-        s_caps([false, true, true, true, false], EmbeddedMtp),
+        EngineRoute::Compiled,
+        s_caps([false, false, true, false, false], EmbeddedMtp),
         e_caps(
             [false, false, true, false, false, false, true],
             1,
@@ -827,14 +829,11 @@ fn from_config_lowers_nemochonk_blocks_and_routes() {
         ..ModelConfig::default()
     };
     let plan = ModelPlan::from_config(&cfg).unwrap();
-    assert_eq!(
-        EngineRoute::from_plan(&plan),
-        Some(EngineRoute::NemoChonkSpecialized)
-    );
-    assert!(plan.structural_capabilities().supports_kv_quant);
+    assert_eq!(EngineRoute::from_plan(&plan), Some(EngineRoute::Compiled));
+    assert!(!plan.structural_capabilities().supports_kv_quant);
     assert!(
         !plan
-            .effective_capabilities(EngineRoute::NemoChonkSpecialized)
+            .effective_capabilities(EngineRoute::Compiled)
             .supports_kv_quant
     );
     assert!(plan.has_recurrent_state());

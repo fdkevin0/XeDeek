@@ -18,7 +18,6 @@ use crate::causal_target::{SpecDecodeConfig, SpeculativeStats, MAX_VERIFY_M};
 use crate::drafters::dflash2::{loader::DFLASH2_TOPK, DFlash2Runner};
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::models::compiled::{CompiledEngine, CompiledLoadOptions};
-use crate::models::nemochonk::{NemoChonkLoadOptions, NemoChonkTarget};
 use crate::policy::{
     sample_dflash2_stochastic_draft, truncate_draft_by_confidence, AdaptiveKConfig,
     AdaptiveKController, ChainLookupIndex, DraftStepSampler, PromptLookupIndex,
@@ -34,8 +33,6 @@ pub use causal_engine::ManagedCausalEngine;
 
 /// High-level Safe Rust runner for compiled static fused-opcode models (`CompiledEngine`).
 pub type CompiledRunner = ManagedCausalEngine<CompiledEngine>;
-/// High-level Safe Rust runner for Mistral 5 (`NemoChonk`).
-pub type NemoChonkRunner = ManagedCausalEngine<NemoChonkTarget>;
 
 impl CompiledRunner {
     /// Loads a [`xedeek_core::arch::EngineRoute::Compiled`] checkpoint (Safetensors or GGUF)
@@ -87,16 +84,6 @@ impl CompiledRunner {
             opts,
             spec_cfg,
         )?))
-    }
-}
-
-impl NemoChonkRunner {
-    /// Loads a Mistral 5 (`NemoChonk`) HuggingFace Safetensors directory into hybrid VRAM + host RAM.
-    pub fn load(
-        hf_dir: impl AsRef<Path>,
-        opts: &NemoChonkLoadOptions,
-    ) -> Result<Self, EngineError> {
-        Ok(Self::new(NemoChonkTarget::load(hf_dir.as_ref(), opts)?))
     }
 }
 

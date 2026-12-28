@@ -160,7 +160,7 @@ fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
 #[ignore = "requires live Intel Arc A770 GPU and local NemoChonk checkpoint via XEDEEK_NEMOCHONK_DIR"]
 fn nemochonk_nano_live_a770_golden_parity_and_mtp() {
     use std::path::PathBuf;
-    use xedeek_engine::nemochonk::{NemoChonkLoadOptions, NemoChonkTarget};
+    use xedeek_engine::compiled::{CompiledEngine, CompiledLoadOptions};
     use xedeek_engine::CausalTarget;
 
     let model_dir = PathBuf::from(
@@ -172,7 +172,7 @@ fn nemochonk_nano_live_a770_golden_parity_and_mtp() {
 
     let tmp_cache = tempfile::tempdir().expect("create temp hot_order dir");
 
-    let opts = NemoChonkLoadOptions {
+    let opts = CompiledLoadOptions {
         kernels_dir,
         max_ctx: 4096,
         prefill_chunk_m: 64,
@@ -183,10 +183,10 @@ fn nemochonk_nano_live_a770_golden_parity_and_mtp() {
         enable_eplb: false,
         load_mtp: true,
         kv_cache_dir: Some(tmp_cache.path().to_path_buf()),
-        ..NemoChonkLoadOptions::default()
+        ..CompiledLoadOptions::default()
     };
 
-    let mut target = NemoChonkTarget::load(&model_dir, &opts).expect("load NemoChonkTarget");
+    let mut target = CompiledEngine::load(&model_dir, &opts).expect("load CompiledEngine");
     let info = target.runtime_info();
     eprintln!(
         "[load] model={} hot_cap={}/{} vram={:.2}/{:.2} GiB load_ms={:.0} has_mtp={}",

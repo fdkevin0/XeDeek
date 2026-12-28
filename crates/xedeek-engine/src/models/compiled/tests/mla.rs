@@ -16,9 +16,9 @@ use crate::state::StateArena;
 use crate::telemetry::op_profiler::OpClass;
 use crate::EngineError;
 
-use super::exec::execute_program;
-use super::loader::build_compiled_state_layout;
-use super::*;
+use super::super::exec::execute_program;
+use super::super::loader::build_compiled_state_layout;
+use super::super::*;
 
 fn sep_mlp(w: &mut Bump, inter: usize, h: usize) -> SeparateMlpWeights {
     let q = WeightQuant::W4A16G128;
@@ -172,6 +172,8 @@ impl CompiledMlaHarness {
             state_arena: &self.state_arena,
             ws_arena: &mut self.ws_arena,
             norm_weights: &self.norm_weights,
+            wide_conns: &[],
+            wide_readout_w: DevSlice::null(),
             layers: &self.layers,
             kv: CompiledKvView::Arena {
                 kv_planes: &self.kv_planes,
@@ -179,6 +181,8 @@ impl CompiledMlaHarness {
                 kv_quant: KvQuantMode::Q8_0,
             },
             gdn_planes: None,
+            gdp_planes: &[],
+            dsa_planes: &[],
             ws: &self.ws,
             nvfp4_seq: None,
             addrs: self.addrs,
@@ -198,6 +202,8 @@ impl CompiledMlaHarness {
             moe_min_k: self.cfg.moe.num_experts_per_tok as i32,
             capture_aux: false,
             record_gdn_replay: false,
+            record_gdp_snaps: false,
+            probe_blocks: &[],
             spec_rollback: None,
             attn_res: None,
             mutable_patches: None,

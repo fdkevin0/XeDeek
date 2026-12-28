@@ -6,7 +6,6 @@ pub mod cpu_ref;
 pub(crate) mod offline_harness;
 
 pub mod compiled;
-pub mod nemochonk;
 
 /// Generates standard [`crate::causal_target::CausalTarget`] forwarding methods inside an `impl` block.
 macro_rules! causal_target_methods {

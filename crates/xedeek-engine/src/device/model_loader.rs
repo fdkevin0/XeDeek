@@ -4,16 +4,11 @@
 #[path = "flash_budget.rs"]
 pub(crate) mod flash_budget;
 
-use std::path::Path;
-
-use xedeek_core::arch::{EngineRoute, ModelPlan, TensorNamingSpec};
+use xedeek_core::arch::TensorNamingSpec;
 use xedeek_core::{
     build_rope_cos_sin_f32_with_freqs, ModelConfig, RopeLlama3Params, RopeYarnParams, TensorDType,
 };
-use xedeek_hf::{
-    inspect_model_path, loader_has_nvfp4, loader_has_prequant, CheckpointSource, HfDirManifest,
-    SafetensorsLoader,
-};
+use xedeek_hf::{loader_has_nvfp4, loader_has_prequant, CheckpointSource, SafetensorsLoader};
 use xedeek_l0::{
     ComputeSink, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context, MlaKernels,
     PinnedHostBuffer, TypedResidual,
@@ -34,31 +29,6 @@ fn has_proj(loader: &SafetensorsLoader, prefix: &str) -> bool {
     loader.has(&format!("{prefix}.weight"))
         || loader.has(&format!("{prefix}.qweight"))
         || loader.has(&format!("{prefix}.weight_packed"))
-}
-
-/// Inspects a checkpoint directory, lowers its config into a validated [`ModelPlan`], verifies
-/// `plan.route() == expected`, and opens [`CheckpointSource`] alongside the display `model_name`.
-pub(crate) fn open_routed_checkpoint(
-    model_path: &Path,
-    expected: EngineRoute,
-    default_name: &str,
-) -> Result<(HfDirManifest, CheckpointSource, ModelPlan, String), EngineError> {
-    let mut manifest = inspect_model_path(model_path)?;
-    manifest.config.normalize_active_vocab();
-    let plan = ModelPlan::from_config(&manifest.config)?;
-    if plan.route() != expected {
-        return Err(EngineError::Runtime(format!(
-            "expected EngineRoute::{expected:?} (got {:?})",
-            plan.route()
-        )));
-    }
-    let source = CheckpointSource::open(model_path)?;
-    let name = model_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(default_name)
-        .to_owned();
-    Ok((manifest, source, plan, name))
 }
 
 /// Computes `(vram_cap_bytes, hot_experts_per_layer)` for a hybrid hot/cold MoE runner.

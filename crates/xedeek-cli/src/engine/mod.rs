@@ -18,14 +18,13 @@ use xedeek_core::{
     HardwareProfileStore, ModelConfig, ModelSpec, VramCalibrationLookupStatus, XdgPaths,
 };
 use xedeek_engine::compiled::CompiledLoadOptions;
-use xedeek_engine::nemochonk::NemoChonkLoadOptions;
 use xedeek_engine::policy::{
     evaluate_spec_roofline, SpecRooflineInput, SpecRooflineVerdict, SpecStrategy,
 };
 use xedeek_engine::spec_decode::{parse_adaptive_k_mode, SpecDecodeConfig};
 use xedeek_engine::{
     CausalTarget, ColdExpertBackingOverride, CompiledRunner, FlashNextLoadOptions, FlashNextRunner,
-    ManagedCausalEngine, NemoChonkRunner,
+    ManagedCausalEngine,
 };
 pub use xedeek_hf::is_supported_model_path;
 use xedeek_hf::sniffer::ModelSniffer;
@@ -454,12 +453,22 @@ impl EngineBuildContext<'_> {
         self.spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024
     }
 
-    fn compiled_options(self, prefill_chunk_m: usize) -> CompiledLoadOptions {
+    fn compiled_options(self, caps: EffectiveCapabilities) -> CompiledLoadOptions {
         let vram_headroom_bytes = self.vram_headroom_bytes();
+        let cpu_threads = if caps.prefer_all_physical_cores_single_ccd {
+            let topo = xedeek_cpu_moe::detect_cpu_topology();
+            effective_single_ccd_cpu_threads(
+                self.daemon_cfg.moe_cpu_threads,
+                self.cpu_threads,
+                &topo,
+            )
+        } else {
+            self.cpu_threads
+        };
         CompiledLoadOptions {
             kernels_dir: self.kernels_dir,
             max_ctx: self.max_ctx,
-            prefill_chunk_m,
+            prefill_chunk_m: caps.default_prefill_chunk_m,
             weight_precision: self.weight_precision,
             max_batch_size: self.max_batch_size,
             kv_quant: self.kv_quant,
@@ -470,10 +479,13 @@ impl EngineBuildContext<'_> {
             vram_cap_bytes: self.vram_cap_bytes,
             vram_headroom_bytes,
             vram_extra_reserve_bytes: self.draft_reserve,
-            cpu_threads: self.cpu_threads,
+            cpu_threads,
             zero_host_kv: self.zero_host_kv,
             moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
             moe_min_k: self.spec.moe_min_k.unwrap_or(2),
+            load_mtp: self.effective_draft.is_some(),
+            mtp_draft_k: self.spec.draft_k.map_or(3, |k| k.clamp(1, 3)),
+            mtp_adaptive_k: self.spec_cfg.adaptive_k,
             ..CompiledLoadOptions::default()
         }
     }
@@ -481,7 +493,7 @@ impl EngineBuildContext<'_> {
     fn load_compiled(self, caps: EffectiveCapabilities) -> Result<Arc<dyn ManagedEngine>> {
         let (model_path, effective_draft, spec_cfg) =
             (self.model_path, self.effective_draft, self.spec_cfg);
-        let opts = self.compiled_options(caps.default_prefill_chunk_m);
+        let opts = self.compiled_options(caps);
         Ok(match effective_draft {
             Some(dp) if caps.draft_support == DraftSupport::Eagle3OrDFlash2 => {
                 match detect_draft_family(dp).with_context(|| {
@@ -491,6 +503,9 @@ impl EngineBuildContext<'_> {
                     HfDraftFamily::DFlash2 => Arc::new(CompiledRunner::load_with_dflash2(model_path, dp, &opts, spec_cfg)?),
                     other => bail!("unsupported dense draft family {other:?} at {} (expected EAGLE-3 or DFlash2)", dp.display()),
                 }
+            }
+            Some(_) if caps.draft_support == DraftSupport::EmbeddedMtp => {
+                Arc::new(CompiledRunner::load(model_path, &opts)?)
             }
             Some(dp) => Arc::new(CompiledRunner::load_with_dflash2(model_path, dp, &opts, spec_cfg)?),
             None => Arc::new(CompiledRunner::load(model_path, &opts)?),
@@ -529,8 +544,6 @@ impl EngineBuildContext<'_> {
         family_label: &str,
         caps: EffectiveCapabilities,
     ) -> Result<Arc<dyn ManagedEngine>> {
-        let vram_headroom_bytes = self.vram_headroom_bytes();
-        let prefill_chunk_m = caps.default_prefill_chunk_m;
         match route {
             EngineRoute::FlashNextSoL => {
                 let opts = self.flash_next_options();
@@ -550,34 +563,6 @@ impl EngineBuildContext<'_> {
                 ))
             }
             EngineRoute::Compiled => self.load_compiled(caps),
-            EngineRoute::NemoChonkSpecialized => {
-                let cpu_threads = if caps.prefer_all_physical_cores_single_ccd {
-                    let topo = xedeek_cpu_moe::detect_cpu_topology();
-                    effective_single_ccd_cpu_threads(
-                        self.daemon_cfg.moe_cpu_threads,
-                        self.cpu_threads,
-                        &topo,
-                    )
-                } else {
-                    self.cpu_threads
-                };
-                Ok(Arc::new(NemoChonkRunner::load(
-                    self.model_path,
-                    &NemoChonkLoadOptions {
-                        kernels_dir: self.kernels_dir,
-                        max_ctx: self.max_ctx,
-                        prefill_chunk_m,
-                        cpu_threads,
-                        vram_cap_bytes: self.vram_cap_bytes,
-                        vram_headroom_bytes,
-                        load_mtp: self.effective_draft.is_some(),
-                        mtp_draft_k: self.spec.draft_k.map_or(3, |k| k.clamp(1, 3)),
-                        mtp_adaptive_k: self.spec_cfg.adaptive_k,
-                        kv_cache_dir: self.kv_cache_dir,
-                        ..NemoChonkLoadOptions::default()
-                    },
-                )?))
-            }
         }
     }
 }
@@ -842,7 +827,7 @@ fn load_sniffed_fallback(
                 .unwrap_or(ctx.daemon_cfg.max_batch_size)
                 .clamp(1, caps.max_batch_size);
             ctx.vram_cap_bytes = resolve_vram_cap_bytes(ctx.spec, ctx.xdg);
-            let opts = ctx.compiled_options(caps.default_prefill_chunk_m);
+            let opts = ctx.compiled_options(caps);
             tracing::info!(
                 model = %model_id,
                 layers = sniffed.plan.layers.len(),
@@ -1476,7 +1461,10 @@ mod tests {
         let dir = Path::new("/tmp/xedeek-kv");
         let fn_caps = caps_for_route(EngineRoute::FlashNextSoL);
         let compiled_caps = caps_for_route(EngineRoute::Compiled);
-        let nc_caps = caps_for_route(EngineRoute::NemoChonkSpecialized);
+        let nc_caps = EffectiveCapabilities {
+            supports_zero_host_kv: false,
+            ..compiled_caps
+        };
 
         assert!(validate_zero_host_kv("m", "FlashNext", fn_caps, true, Some(dir)).is_ok());
         assert!(validate_zero_host_kv("m", "Compiled", compiled_caps, true, Some(dir)).is_ok());
