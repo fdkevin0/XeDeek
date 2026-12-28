@@ -13,11 +13,12 @@ use std::ops::Range;
 
 use crate::error::{L0Error, L0Result};
 
-use super::device::{align_up, XeDevice, XeGen, DEFAULT_WAIT_TIMEOUT_NS};
+use super::device::{align_up, XeDevice, XeGen, DEFAULT_WAIT_TIMEOUT_NS, VRAM_ALIGN_2MIB};
 use super::dispatch::{
-    encode_ccs_mode_switch, encode_ccs_preamble, encode_compute_walker_with_sync,
-    encode_fence_and_end, is_fused_eu_disabled_for_dpas, pack_kernel_payload,
-    walker_inline_data_byte_offset, XeFencePage, XeKernelArg,
+    encode_ccs_batch_preamble, encode_ccs_mode_switch, encode_ccs_preamble,
+    encode_compute_walker_with_sync, encode_fence_and_end, is_fused_eu_disabled_for_dpas,
+    pack_kernel_payload, walker_inline_data_byte_offset, CcsCachePolicy, CcsMode, XeFencePage,
+    XeKernelArg,
 };
 use super::heap::{InstructionHeap, LoadedKernel};
 use super::mem::XeBuffer;
@@ -530,7 +531,14 @@ impl XePrebakedBuilder {
         // Final byte length: IOH + cmd_dwords + end-of-batch LLC flush (6 DW) + fence/end (6 DW).
         let tail_dwords = 12;
         let total_bytes = cmd_offset + (self.cmd_dwords_len + tail_dwords) * 4;
-        let mut bo = XeBuffer::alloc_vram_mappable(device, total_bytes)?;
+        let mut bo = XeBuffer::alloc_vram_with_options(
+            device,
+            total_bytes,
+            device.info().pat().uc,
+            VRAM_ALIGN_2MIB,
+            true,
+            true,
+        )?;
         let bo_va = bo.gpu_va();
 
         let mut cmd_dwords = Vec::with_capacity(self.cmd_dwords_len + tail_dwords);
@@ -543,13 +551,17 @@ impl XePrebakedBuilder {
                     instruction_base_va,
                     state,
                 } => {
-                    encode_ccs_preamble(
+                    encode_ccs_batch_preamble(
                         self.gen,
                         instruction_base_va,
                         bo_va,
-                        state.has_dpas,
-                        state.large_grf,
-                        state.disable_eu_fusion,
+                        CcsMode {
+                            has_dpas: state.has_dpas,
+                            large_grf: state.large_grf,
+                            disable_eu_fusion: state.disable_eu_fusion,
+                        },
+                        CcsCachePolicy::InvalidateAll,
+                        true,
                         &mut cmd_dwords,
                     );
                 }

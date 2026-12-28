@@ -738,18 +738,22 @@ pub fn encode_ccs_preamble(
             disable_eu_fusion,
         },
         CcsCachePolicy::InvalidateAll,
+        false,
         out,
     );
 }
 
 /// Encode CCS compute pipeline state preamble, optionally skipping instruction/texture/constant
-/// cache invalidation on consecutive CCS batches that share the immutable instruction heap.
+/// cache invalidation on consecutive CCS batches that share the immutable instruction heap,
+/// and optionally marking `GeneralState`/`IndirectObject` MOCS uncached so CPU-written WC
+/// IOH buffers stay coherent across persistent ring wraps and mutable graph replays.
 pub(crate) fn encode_ccs_batch_preamble(
     gen: XeGen,
     instruction_base_va: u64,
     indirect_base_va: u64,
     mode: CcsMode,
     cache_policy: CcsCachePolicy,
+    ioh_uncached: bool,
     out: &mut Vec<u32>,
 ) {
     let invalidate_caches = matches!(cache_policy, CcsCachePolicy::InvalidateAll);
@@ -768,11 +772,16 @@ pub(crate) fn encode_ccs_batch_preamble(
     encode_state_compute_mode(gen, mode.large_grf, out);
 
     let mocs_wb = mocs_field(gen.mocs_wb());
+    let ioh_mocs = if ioh_uncached {
+        mocs_field(gen.mocs_uc())
+    } else {
+        mocs_wb
+    };
     StateBaseAddress {
         // On Gen12.5+ (Xe-HP / DG2 / Xe2), `COMPUTE_WALKER.IndirectDataStartAddress` is an offset
         // from `GeneralStateBaseAddress` (Intel NEO `state_base_address_xehp_and_later.inl`).
         general_state_base_address_modify_enable: true,
-        general_state_mocs: mocs_wb,
+        general_state_mocs: ioh_mocs,
         general_state_base_address: indirect_base_va,
         general_state_buffer_size_modify_enable: true,
         general_state_buffer_size: 0x000f_ffff,
@@ -781,7 +790,7 @@ pub(crate) fn encode_ccs_batch_preamble(
         surface_state_mocs: mocs_wb,
         dynamic_state_mocs: mocs_wb,
         indirect_object_base_address_modify_enable: true,
-        indirect_object_mocs: mocs_wb,
+        indirect_object_mocs: ioh_mocs,
         indirect_object_base_address: indirect_base_va,
         indirect_object_buffer_size_modify_enable: true,
         indirect_object_buffer_size: 0x000f_ffff,
@@ -1818,6 +1827,7 @@ kernels:
             0x10_0020_0000,
             mode,
             CcsCachePolicy::InvalidateAll,
+            false,
             &mut full,
         );
         let mut reuse = Vec::new();
@@ -1827,6 +1837,7 @@ kernels:
             0x10_0020_0000,
             mode,
             CcsCachePolicy::ReuseInstructionHeap,
+            false,
             &mut reuse,
         );
         assert_eq!(full.len(), 37);

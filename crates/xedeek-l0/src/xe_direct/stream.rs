@@ -23,6 +23,10 @@ use super::heap::LoadedKernel;
 use super::mem::{XeBuffer, XeBufferPlacement};
 use super::packets_gen::{MiBatchBufferStart, MiFlushDw, PipeControl};
 use super::prebaked::{encode_inline_write_ccs, encode_mem_copy_ccs, encode_zero_fill_ccs};
+use super::ring::{
+    persistent_ring_enabled, ring_slot_ioh_offset, XePersistentRing, RING_SLOT_CMD_DWORDS,
+    RING_SLOT_IOH_BYTES,
+};
 use super::sync::{
     encode_signal, encode_signal_stores, encode_timestamp, encode_wait, XeEngine, XeSignal, XeWait,
     TS_END_DELTA, XE_HOST_WAIT_TIMEOUT_NS,
@@ -104,11 +108,12 @@ struct EngineQueue {
     device: XeDevice,
     queue_id: u32,
     fence: XeFencePage,
+    ring: Option<XePersistentRing>,
     last_seq: u64,
 }
 
 impl EngineQueue {
-    fn create(device: &XeDevice, engine: XeEngine) -> L0Result<Self> {
+    fn create(device: &XeDevice, engine: XeEngine, use_ring: bool) -> L0Result<Self> {
         let info = device.info();
         let instance = match engine {
             XeEngine::Ccs => info.compute_engines().first().copied(),
@@ -121,21 +126,37 @@ impl EngineQueue {
             0
         };
         let queue_id = device.create_exec_queue(&[instance], flags)?;
-        match XeFencePage::new(device) {
-            Ok(fence) => Ok(Self {
-                device: device.clone(),
-                queue_id,
-                fence,
-                last_seq: 0,
-            }),
+        let fence = match XeFencePage::new(device) {
+            Ok(fence) => fence,
             Err(err) => {
                 let _ = device.destroy_exec_queue(queue_id);
-                Err(err)
+                return Err(err);
             }
-        }
+        };
+        let ring = if use_ring && engine == XeEngine::Ccs {
+            match XePersistentRing::new(device, queue_id) {
+                Ok(ring) => Some(ring),
+                Err(err) => {
+                    let _ = device.destroy_exec_queue(queue_id);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            device: device.clone(),
+            queue_id,
+            fence,
+            ring,
+            last_seq: 0,
+        })
     }
 
     fn wait(&self, seq: u64) -> L0Result<()> {
+        if let Some(ring) = &self.ring {
+            return ring.wait_seq(seq);
+        }
         if seq == 0 {
             return Ok(());
         }
@@ -154,11 +175,43 @@ impl EngineQueue {
     }
 
     fn is_completed(&self, seq: u64) -> bool {
-        self.fence.completed_seq() >= seq
+        self.ring.as_ref().map_or_else(
+            || self.fence.completed_seq(),
+            XePersistentRing::completed_seq,
+        ) >= seq
     }
 
     fn wait_idle(&self) -> L0Result<()> {
-        self.wait(self.last_seq)
+        if let Some(ring) = &self.ring {
+            ring.wait_idle()
+        } else {
+            self.wait(self.last_seq)
+        }
+    }
+
+    fn park(&self) -> L0Result<()> {
+        if let Some(ring) = &self.ring {
+            ring.park()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn begin_ring_slot(&self) -> L0Result<(usize, u64)> {
+        let ring = self
+            .ring
+            .as_ref()
+            .ok_or_else(|| L0Error::InvalidArgument("CCS persistent ring missing".into()))?;
+        Ok((ring.begin_slot()?, ring.ring_ioh_base_va()))
+    }
+
+    fn submit_ring_slot(&mut self, slot: usize, ioh: &[u8], cmd: &mut Vec<u32>) -> L0Result<()> {
+        let ring = self.ring.as_ref().ok_or_else(|| {
+            L0Error::InvalidArgument("CCS persistent ring not initialized".into())
+        })?;
+        let seq = ring.submit_slot(slot, ioh, cmd)?;
+        self.last_seq = seq;
+        Ok(())
     }
 
     fn submit_slot(
@@ -183,7 +236,11 @@ impl EngineQueue {
 
 impl Drop for EngineQueue {
     fn drop(&mut self) {
-        let _ = self.wait(self.last_seq);
+        if let Some(ring) = &self.ring {
+            let _ = ring.close_and_park();
+        } else {
+            let _ = self.wait(self.last_seq);
+        }
         let _ = self.device.destroy_exec_queue(self.queue_id);
     }
 }
@@ -197,6 +254,8 @@ struct OpenBatch {
     engine: XeEngine,
     slot: usize,
     ioh_base_va: u64,
+    ioh_slot_offset: usize,
+    ioh_uncached: bool,
     cmd: Vec<u32>,
     ioh: Vec<u8>,
     ccs_state: Option<CcsMode>,
@@ -210,17 +269,18 @@ impl OpenBatch {
         let off = self.ioh.len();
         self.ioh.extend_from_slice(bytes);
         self.ioh.resize(self.ioh.len().next_multiple_of(64), 0);
-        off as u32
+        (self.ioh_slot_offset + off) as u32
     }
 }
 
 /// In-order direct `xe.ko` command stream (one per `ImmediateList` / `CommandQueue`).
 pub(crate) struct XeStreamQueue {
     device: XeDevice,
-    // Engine queues drop (draining their last batch) before the slot BOs below are released.
+    // Engine queues drop (parking CCS ring / draining last batch) before slot BOs are released.
     ccs: Option<EngineQueue>,
     bcs: Option<EngineQueue>,
     home: XeEngine,
+    use_ccs_ring: bool,
     instruction_base_va: u64,
     private_scratch_va: u64,
     zero_chunk_va: u64,
@@ -235,7 +295,7 @@ pub(crate) struct XeStreamQueue {
     handoff_seq: u64,
     last_submitted: Option<XeEngine>,
     /// Last CCS hardware LRC state (`(ioh_base_va, CcsMode)`) programmed on `self.ccs`; reused
-    /// across consecutive CCS batches on the same slot to avoid 40x/tok `STATE_BASE_ADDRESS` stalls.
+    /// across consecutive CCS batches sharing the same `GeneralStateBaseAddress`.
     ccs_lrc_state: Option<(u64, CcsMode)>,
 }
 
@@ -250,6 +310,7 @@ impl XeStreamQueue {
             ccs: None,
             bcs: None,
             home,
+            use_ccs_ring: persistent_ring_enabled(),
             instruction_base_va: backend.instruction_base_va(),
             private_scratch_va: backend.private_scratch_va(),
             zero_chunk_va: backend.zero_chunk_va(),
@@ -272,12 +333,13 @@ impl XeStreamQueue {
     }
 
     fn engine_queue(&mut self, engine: XeEngine) -> L0Result<&mut EngineQueue> {
+        let use_ring = self.use_ccs_ring && engine == XeEngine::Ccs;
         let slot = match engine {
             XeEngine::Ccs => &mut self.ccs,
             XeEngine::Bcs => &mut self.bcs,
         };
         if slot.is_none() {
-            *slot = Some(EngineQueue::create(&self.device, engine)?);
+            *slot = Some(EngineQueue::create(&self.device, engine, use_ring)?);
         }
         slot.as_mut()
             .ok_or_else(|| L0Error::InvalidArgument("engine queue missing".into()))
@@ -291,6 +353,14 @@ impl XeStreamQueue {
         q.map_or(Ok(()), |q| q.wait(seq))
     }
 
+    fn slot_limits(&self, engine: XeEngine) -> (usize, usize) {
+        if engine == XeEngine::Ccs && self.use_ccs_ring {
+            (RING_SLOT_CMD_DWORDS, RING_SLOT_IOH_BYTES)
+        } else {
+            (CMD_REGION_DWORDS, IOH_REGION_BYTES)
+        }
+    }
+
     /// Ensure an open batch on `engine` with room for `need_dw` command DWords and `need_ioh` bytes.
     fn begin(
         &mut self,
@@ -298,15 +368,16 @@ impl XeStreamQueue {
         need_dw: usize,
         need_ioh: usize,
     ) -> L0Result<&mut OpenBatch> {
-        if need_ioh + IOH_RESERVED > IOH_REGION_BYTES {
+        let (max_cmd_dw, max_ioh_bytes) = self.slot_limits(engine);
+        if need_ioh + IOH_RESERVED > max_ioh_bytes {
             return Err(L0Error::InvalidArgument(format!(
-                "indirect payload {need_ioh} B exceeds batch IOH capacity"
+                "indirect payload {need_ioh} B exceeds batch IOH capacity ({max_ioh_bytes} B)"
             )));
         }
         let must_rotate = self.open.as_ref().is_some_and(|b| {
             b.engine != engine
-                || b.cmd.len() + need_dw + TAIL_RESERVE_DWORDS > CMD_REGION_DWORDS
-                || b.ioh.len() + need_ioh > IOH_REGION_BYTES
+                || b.cmd.len() + need_dw + TAIL_RESERVE_DWORDS > max_cmd_dw
+                || b.ioh.len() + need_ioh > max_ioh_bytes
         });
         if must_rotate {
             self.submit()?;
@@ -328,31 +399,49 @@ impl XeStreamQueue {
     }
 
     fn open_batch(&mut self, engine: XeEngine) -> L0Result<()> {
-        self.engine_queue(engine)?;
-        // Prefer reusing the most recently used slot when already retired so consecutive CCS
-        // batches keep the same `GeneralStateBaseAddress` (`ioh_base_va`) and skip `SBA` stalls.
-        let prev_idx = if self.slots.is_empty() {
-            None
-        } else {
-            let p = (self.next_slot + self.slots.len() - 1) % self.slots.len();
-            self.is_slot_idle(&self.slots[p]).then_some(p)
-        };
-        let idx = if let Some(p) = prev_idx {
-            self.slots[p].busy = None;
-            p
-        } else {
-            let i = self.next_slot;
-            self.next_slot = (i + 1) % MAX_SLOTS;
-            if i == self.slots.len() {
-                self.slots.push(BatchSlot {
-                    bo: XeBuffer::alloc_vram_mappable(&self.device, SLOT_BYTES)?,
-                    busy: None,
-                });
-            } else if let Some((busy_engine, seq)) = self.slots[i].busy.take() {
-                self.wait_engine_seq(busy_engine, seq)?;
+        if engine == XeEngine::Bcs {
+            // Bounded park on engine switch: cleanly exit the CCS persistent ring before BCS DMA.
+            if let Some(ccs) = self.ccs.as_ref() {
+                ccs.park()?;
             }
-            i
-        };
+        }
+        self.engine_queue(engine)?;
+        let (idx, ioh_base_va, ioh_slot_offset, ioh_uncached) =
+            if engine == XeEngine::Ccs && self.use_ccs_ring {
+                let ccs = self
+                    .ccs
+                    .as_ref()
+                    .ok_or_else(|| L0Error::InvalidArgument("CCS engine queue missing".into()))?;
+                let (slot, ioh_base) = ccs.begin_ring_slot()?;
+                (slot, ioh_base, ring_slot_ioh_offset(slot), true)
+            } else {
+                // Prefer reusing the most recently used slot when already retired so consecutive
+                // legacy CCS batches keep the same `GeneralStateBaseAddress` (`ioh_base_va`).
+                let prev_idx = if self.slots.is_empty() {
+                    None
+                } else {
+                    let p = (self.next_slot + self.slots.len() - 1) % self.slots.len();
+                    self.is_slot_idle(&self.slots[p]).then_some(p)
+                };
+                let i = if let Some(p) = prev_idx {
+                    self.slots[p].busy = None;
+                    p
+                } else {
+                    let next = self.next_slot;
+                    self.next_slot = (next + 1) % MAX_SLOTS;
+                    if next == self.slots.len() {
+                        self.slots.push(BatchSlot {
+                            bo: XeBuffer::alloc_vram_mappable(&self.device, SLOT_BYTES)?,
+                            busy: None,
+                        });
+                    } else if let Some((busy_engine, seq)) = self.slots[next].busy.take() {
+                        self.wait_engine_seq(busy_engine, seq)?;
+                    }
+                    next
+                };
+                (i, self.slots[i].bo.gpu_va(), 0, false)
+            };
+
         let mut cmd = std::mem::take(&mut self.cmd_scratch);
         cmd.clear();
         if self.last_submitted.is_some_and(|e| e != engine) {
@@ -365,7 +454,6 @@ impl XeStreamQueue {
         let mut ioh = std::mem::take(&mut self.ioh_scratch);
         ioh.clear();
         ioh.resize(IOH_RESERVED, 0);
-        let ioh_base_va = self.slots[idx].bo.gpu_va();
         let inherited_ccs = (engine == XeEngine::Ccs && self.last_submitted != Some(XeEngine::Bcs))
             .then_some(self.ccs_lrc_state)
             .flatten()
@@ -375,6 +463,8 @@ impl XeStreamQueue {
             engine,
             slot: idx,
             ioh_base_va,
+            ioh_slot_offset,
+            ioh_uncached,
             cmd,
             ioh,
             ccs_state: inherited_ccs,
@@ -408,13 +498,21 @@ impl XeStreamQueue {
             need_flush,
             &mut batch.cmd,
         );
-        let slot = &mut self.slots[batch.slot];
-        let q = match batch.engine {
-            XeEngine::Ccs => self.ccs.as_mut(),
-            XeEngine::Bcs => self.bcs.as_mut(),
-        }
-        .ok_or_else(|| L0Error::InvalidArgument("engine queue missing".into()))?;
-        let res = q.submit_slot(slot, batch.engine, &batch.ioh, &mut batch.cmd);
+        let res = if batch.engine == XeEngine::Ccs && self.use_ccs_ring {
+            let q = self
+                .ccs
+                .as_mut()
+                .ok_or_else(|| L0Error::InvalidArgument("CCS engine queue missing".into()))?;
+            q.submit_ring_slot(batch.slot, &batch.ioh, &mut batch.cmd)
+        } else {
+            let slot = &mut self.slots[batch.slot];
+            let q = match batch.engine {
+                XeEngine::Ccs => self.ccs.as_mut(),
+                XeEngine::Bcs => self.bcs.as_mut(),
+            }
+            .ok_or_else(|| L0Error::InvalidArgument("engine queue missing".into()))?;
+            q.submit_slot(slot, batch.engine, &batch.ioh, &mut batch.cmd)
+        };
         self.cmd_scratch = batch.cmd;
         self.ioh_scratch = batch.ioh;
         res?;
@@ -426,10 +524,26 @@ impl XeStreamQueue {
     }
 
     /// Submit the open batch and block until every submitted batch has retired.
+    ///
+    /// Keeps the CCS persistent ring armed across decode-step syncs (zero ioctls on hot path).
     pub(crate) fn synchronize(&mut self) -> L0Result<()> {
         self.submit()?;
         for q in [self.ccs.as_ref(), self.bcs.as_ref()].into_iter().flatten() {
             q.wait_idle()?;
+        }
+        self.slots.iter_mut().for_each(|s| s.busy = None);
+        Ok(())
+    }
+
+    /// Submit any open batch, drain BCS, and cleanly park the CCS persistent ring.
+    pub(crate) fn park(&mut self) -> L0Result<()> {
+        self.submit()?;
+        if let Some(bcs) = self.bcs.as_ref() {
+            bcs.wait_idle()?;
+        }
+        if let Some(ccs) = self.ccs.as_ref() {
+            ccs.wait_idle()?;
+            ccs.park()?;
         }
         self.slots.iter_mut().for_each(|s| s.busy = None);
         Ok(())
@@ -481,6 +595,7 @@ impl XeStreamQueue {
                 b.ioh_base_va,
                 state,
                 cache_policy,
+                b.ioh_uncached,
                 &mut b.cmd,
             ),
             Some(prev) => encode_ccs_mode_switch(
@@ -961,13 +1076,25 @@ impl XeStreamQueue {
         wait: &[XeWait],
     ) -> L0Result<()> {
         let gen = self.gen();
-        let need = wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 8;
+        let invalidate_for_ring = self.use_ccs_ring;
+        let need = wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 16;
         let b = self.begin(XeEngine::Ccs, need, 0)?;
         for w in wait {
             encode_wait(gen, XeEngine::Ccs, w, &mut b.cmd);
         }
         if let Some(ts) = signal.and_then(|s| s.timestamp_va) {
             encode_timestamp(XeEngine::Ccs, ts, &mut b.cmd);
+        }
+        if invalidate_for_ring {
+            // Ensure mutable-graph WC patches are observed by CS/CFE without a KMD exec prologue.
+            PipeControl {
+                command_streamer_stall_enable: true,
+                command_cache_invalidate_enable: true,
+                state_cache_invalidation_enable: true,
+                l3_read_only_cache_invalidation_enable: true,
+                ..Default::default()
+            }
+            .emit(&mut b.cmd);
         }
         MiBatchBufferStart {
             address_space_indicator: MiBatchBufferStart::ASI_PPGTT,
@@ -988,7 +1115,7 @@ impl XeStreamQueue {
 
 impl Drop for XeStreamQueue {
     fn drop(&mut self) {
-        let _ = self.synchronize();
+        let _ = self.park();
     }
 }
 

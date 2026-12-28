@@ -5,6 +5,7 @@
 //! `MI_SEMAPHORE_WAIT` (never host memory over PCIe). Signals write a monotonically increasing
 //! per-event target value, so a host `reset()` never races an in-flight GPU write.
 
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,6 @@ use super::device::{XeDevice, XeGen};
 use super::mem::XeBuffer;
 use super::packets_gen::{MiFlushDw, MiSemaphoreWait, MiStoreDataImm, PipeControl};
 use super::packets_gen20 as xe2;
-use super::uapi::DRM_XE_UFENCE_WAIT_OP_GTE;
 
 /// Byte stride between independent event slots (one cache line).
 pub(crate) const EVENT_SLOT_STRIDE: usize = 64;
@@ -54,7 +54,6 @@ pub(crate) struct XeWait {
 
 /// Backing storage for one `EventPool`.
 pub(crate) struct XeEventSlots {
-    device: XeDevice,
     host: XeBuffer,
     vram: XeBuffer,
     timestamps: bool,
@@ -70,7 +69,6 @@ impl XeEventSlots {
         // Freshly created xe.ko VRAM BOs are zero-cleared, matching every event's initial target 1.
         let vram = XeBuffer::alloc_vram(device, bytes)?;
         Ok(Self {
-            device: device.clone(),
             host,
             vram,
             timestamps,
@@ -126,11 +124,12 @@ impl XeEventSlots {
         ))
     }
 
-    /// Spin briefly on the host-coherent fence word, then block in `DRM_IOCTL_XE_WAIT_USER_FENCE`
-    /// until slot `index` reaches `value`.
+    /// Spin briefly on the host-coherent fence word, then back off with short sleeps until
+    /// slot `index` reaches `value` or `XE_HOST_WAIT_TIMEOUT_NS` expires.
     ///
-    /// Every submitted batch carries a KMD user fence whose completion wakes all waiters, so a
-    /// GPU `MI_STORE_DATA_IMM` into this slot is observed once its batch retires.
+    /// Persistent CCS rings signal events mid-batch via `MI_STORE_DATA_IMM` without retiring a
+    /// KMD user fence, so polling coherent WB Host SYSMEM works identically for both persistent
+    /// ring submissions and standalone batches with zero PCIe read traffic.
     pub(crate) fn wait_host(&self, index: u32, value: u64) -> L0Result<()> {
         let start = Instant::now();
         loop {
@@ -142,17 +141,24 @@ impl XeEventSlots {
             }
             std::hint::spin_loop();
         }
-        let addr = std::ptr::from_ref(self.host_word(index, 0)) as u64;
-        // SAFETY: `addr` points into the CPU-mapped host BO owned by `self` for the whole call.
-        unsafe {
-            self.device.wait_user_fence_addr(
-                addr,
-                value,
-                DRM_XE_UFENCE_WAIT_OP_GTE,
-                u64::MAX,
-                XE_HOST_WAIT_TIMEOUT_NS,
-                0,
-            )
+        let timeout = Duration::from_nanos(XE_HOST_WAIT_TIMEOUT_NS as u64);
+        let mut sleep_us = 50u64;
+        loop {
+            if self.host_value(index) >= value {
+                return Ok(());
+            }
+            if start.elapsed() >= timeout {
+                return Err(L0Error::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "xe_direct event slot {index} timed out waiting for {value} \
+                         (observed {})",
+                        self.host_value(index)
+                    ),
+                )));
+            }
+            std::thread::sleep(Duration::from_micros(sleep_us));
+            sleep_us = (sleep_us * 2).min(1000);
         }
     }
 }
