@@ -600,6 +600,7 @@ impl XeStreamQueue {
             // A BCS DMA wrote VRAM since our last CCS batch; invalidate L3/DC/RO so CCS sees
             // fresh GDDR6 bytes (covers both cross-stream and same-stream BCS writes).
             self.seen_bcs_epoch = bcs_epoch;
+            super::backend::record_stat(|s| &s.sysmem_inv_bcs_write_epoch);
             encode_ccs_sysmem_read_invalidate(&mut cmd);
         }
         let mut ioh = std::mem::take(&mut self.ioh_scratch);
@@ -690,6 +691,7 @@ impl XeStreamQueue {
             self.coherence.mark_ccs_l3_dirty();
         }
         if batch.engine == XeEngine::Bcs {
+            super::backend::record_stat(|s| &s.bcs_submits);
             self.coherence.note_bcs_write();
         }
         if batch.engine == XeEngine::Ccs {
@@ -739,6 +741,9 @@ impl XeStreamQueue {
             && args
                 .iter()
                 .any(|a| matches!(a, XeKernelArg::DevicePtr(va) if *va >= XE_BUMP_VA_LIMIT));
+        if reads_host_svm {
+            super::backend::record_stat(|s| &s.sysmem_inv_reads_host_svm);
+        }
         self.launch_inner(
             kernel,
             group_size,
@@ -871,6 +876,7 @@ impl XeStreamQueue {
             && dst.0.is_multiple_of(4)
             && len.is_multiple_of(4);
         if inline_ccs {
+            super::backend::record_stat(|s| &s.h2d_inline_sdi);
             let gen = self.gen();
             let need = (len / 8 + 2) * 5 + 6 + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 8;
             let b = self.begin(XeEngine::Ccs, need, 0)?;
@@ -896,6 +902,7 @@ impl XeStreamQueue {
             && len.is_multiple_of(4)
             && self.ccs_copy_kernel().is_some();
         if staged_vram_h2d {
+            super::backend::record_stat(|s| &s.h2d_vram_staged);
             // Reserve CMD + IOH + stage capacity up front so `self.copy` never rotates slots
             // after computing `stage_va`.
             let need_dw = LAUNCH_DWORDS + 360 + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS;
@@ -944,6 +951,9 @@ impl XeStreamQueue {
         let zero_i32 = 0i32.to_le_bytes();
         let mut cur_wait = wait;
         let mut need_sysmem_inv = self.use_ccs_ring && src_is_system;
+        if need_sysmem_inv && (full_rows > 0 || rem_chunks > 0) {
+            super::backend::record_stat(|s| &s.sysmem_inv_h2d_sysmem);
+        }
         if full_rows > 0 {
             let chunks_b = (CCS_COPY_ROW_CHUNKS as i32).to_le_bytes();
             let hidden_b = ((CCS_COPY_ROW_CHUNKS * 128) as i32).to_le_bytes();
@@ -1048,6 +1058,7 @@ impl XeStreamQueue {
             plan_ccs_d2h_uc_copy(on_ccs, src, dst, len)
         {
             if let Some((_img, kernel)) = self.ccs_d2h_uc_kernel() {
+                super::backend::record_stat(|s| &s.d2h_st_uc);
                 // `launch_xe_copy_d2h_uc` writes with L1/L2 uncached directly to coherent PCIe
                 // Host SYSMEM (never reading Host SYSMEM), so `host_write` stays off L3 WB and
                 // no Host SYSMEM read invalidation or 16 MiB L3 flush is needed.
@@ -1136,6 +1147,7 @@ impl XeStreamQueue {
             encode_wait(gen, XeEngine::Ccs, w, &mut b.cmd);
         }
         if inv_sysmem {
+            super::backend::record_stat(|s| &s.sysmem_inv_h2d_sysmem);
             encode_ccs_sysmem_read_invalidate(&mut b.cmd);
         }
         if let Some(ts) = signal.and_then(|s| s.timestamp_va) {
@@ -1276,6 +1288,10 @@ impl XeStreamQueue {
 
     /// Append an execution/memory barrier on the open engine (or the stream's home engine).
     pub(crate) fn barrier(&mut self, signal: Option<&XeSignal>, wait: &[XeWait]) -> L0Result<()> {
+        super::backend::record_stat(|s| &s.append_barrier);
+        if signal.is_some() {
+            super::backend::record_stat(|s| &s.append_barrier_signal);
+        }
         let engine = self.open.as_ref().map_or(self.home, |b| b.engine);
         let gen = self.gen();
         let need = wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 8;

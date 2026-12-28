@@ -464,6 +464,7 @@ impl RingInner {
         cpu_wc_store_fence();
         wait_res?;
         self.park_count += 1;
+        super::backend::record_stat(|s| &s.ring_parks);
         Ok(())
     }
 
@@ -524,6 +525,7 @@ impl RingInner {
             None => (false, 1u32, 2u32),
         };
 
+        let flush_l3_on_wrap = next_slot == 0;
         encode_ring_slot_tail(
             self.gen,
             self.completed_mailbox_va(),
@@ -532,9 +534,10 @@ impl RingInner {
             next_doorbell,
             self.slot_cmd_va(next_slot),
             flush_dc,
-            next_slot == 0,
+            flush_l3_on_wrap,
             cmd,
         );
+        super::backend::record_ring_submit(flush_l3_on_wrap, flush_dc);
 
         if ioh.len() > RING_IOH_RESERVED {
             self.ring_bo.write_bytes(
@@ -571,6 +574,7 @@ impl RingInner {
                 arm_epoch: epoch,
             });
             self.arm_count += 1;
+            super::backend::record_stat(|s| &s.ring_rearms);
             true
         };
 

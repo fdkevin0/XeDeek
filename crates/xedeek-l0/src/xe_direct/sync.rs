@@ -316,6 +316,7 @@ pub(crate) fn encode_ccs_vram_signal_store(sig: &XeSignal, out: &mut Vec<u32>) {
 
 /// Full CCS flush to memory (L3 + LLC) required before host or cross-engine visibility.
 pub(crate) fn encode_ccs_full_flush(out: &mut Vec<u32>) {
+    super::backend::record_stat(|s| &s.ccs_full_flush);
     PipeControl {
         hdc_pipeline_flush_enable: true,
         untyped_data_port_cache_flush_enable: true,

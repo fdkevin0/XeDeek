@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use crate::error::{L0Error, L0Result};
 
@@ -115,6 +115,154 @@ impl XeCoherenceState {
     }
 }
 
+/// Env-gated (`XEDEEK_XE_DIRECT_STATS=1`) hardware packet and persistent-ring attribution
+/// counters (zero atomic writes when unset; dumped and reset on [`XeBackend::drop`]).
+pub(crate) struct XeDirectStats {
+    pub(crate) sysmem_inv_reads_host_svm: AtomicU64,
+    pub(crate) sysmem_inv_bcs_write_epoch: AtomicU64,
+    pub(crate) sysmem_inv_h2d_sysmem: AtomicU64,
+    pub(crate) ccs_full_flush: AtomicU64,
+    pub(crate) append_barrier: AtomicU64,
+    pub(crate) append_barrier_signal: AtomicU64,
+    pub(crate) pipeline_select: AtomicU64,
+    pub(crate) state_compute_mode: AtomicU64,
+    pub(crate) cfe_state: AtomicU64,
+    pub(crate) ccs_batch_preamble: AtomicU64,
+    pub(crate) compute_walkers: AtomicU64,
+    pub(crate) ring_submits: AtomicU64,
+    pub(crate) ring_wraps: AtomicU64,
+    pub(crate) ring_parks: AtomicU64,
+    pub(crate) ring_rearms: AtomicU64,
+    pub(crate) ring_dc_flush_tails: AtomicU64,
+    pub(crate) h2d_vram_staged: AtomicU64,
+    pub(crate) h2d_inline_sdi: AtomicU64,
+    pub(crate) d2h_st_uc: AtomicU64,
+    pub(crate) bcs_submits: AtomicU64,
+}
+
+impl XeDirectStats {
+    const fn new() -> Self {
+        Self {
+            sysmem_inv_reads_host_svm: AtomicU64::new(0),
+            sysmem_inv_bcs_write_epoch: AtomicU64::new(0),
+            sysmem_inv_h2d_sysmem: AtomicU64::new(0),
+            ccs_full_flush: AtomicU64::new(0),
+            append_barrier: AtomicU64::new(0),
+            append_barrier_signal: AtomicU64::new(0),
+            pipeline_select: AtomicU64::new(0),
+            state_compute_mode: AtomicU64::new(0),
+            cfe_state: AtomicU64::new(0),
+            ccs_batch_preamble: AtomicU64::new(0),
+            compute_walkers: AtomicU64::new(0),
+            ring_submits: AtomicU64::new(0),
+            ring_wraps: AtomicU64::new(0),
+            ring_parks: AtomicU64::new(0),
+            ring_rearms: AtomicU64::new(0),
+            ring_dc_flush_tails: AtomicU64::new(0),
+            h2d_vram_staged: AtomicU64::new(0),
+            h2d_inline_sdi: AtomicU64::new(0),
+            d2h_st_uc: AtomicU64::new(0),
+            bcs_submits: AtomicU64::new(0),
+        }
+    }
+
+    fn take_summary(&self) -> Option<String> {
+        let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
+        let svm = take(&self.sysmem_inv_reads_host_svm);
+        let bcs_ep = take(&self.sysmem_inv_bcs_write_epoch);
+        let h2d_sys = take(&self.sysmem_inv_h2d_sysmem);
+        let sys_tot = svm + bcs_ep + h2d_sys;
+        let full_flush = take(&self.ccs_full_flush);
+        let bar = take(&self.append_barrier);
+        let bar_sig = take(&self.append_barrier_signal);
+        let pipe_sel = take(&self.pipeline_select);
+        let scm = take(&self.state_compute_mode);
+        let cfe = take(&self.cfe_state);
+        let pre = take(&self.ccs_batch_preamble);
+        let walkers = take(&self.compute_walkers);
+        let r_sub = take(&self.ring_submits);
+        let r_wrap = take(&self.ring_wraps);
+        let r_park = take(&self.ring_parks);
+        let r_rearm = take(&self.ring_rearms);
+        let r_dc = take(&self.ring_dc_flush_tails);
+        let h2d_stg = take(&self.h2d_vram_staged);
+        let h2d_sdi = take(&self.h2d_inline_sdi);
+        let d2h_uc = take(&self.d2h_st_uc);
+        let bcs_sub = take(&self.bcs_submits);
+        let any = sys_tot
+            | full_flush
+            | bar
+            | pipe_sel
+            | scm
+            | cfe
+            | pre
+            | walkers
+            | r_sub
+            | r_wrap
+            | r_park
+            | r_rearm
+            | r_dc
+            | h2d_stg
+            | h2d_sdi
+            | d2h_uc
+            | bcs_sub;
+        if any == 0 {
+            return None;
+        }
+        Some(format!(
+            "=== xe_direct hardware packet stats (XEDEEK_XE_DIRECT_STATS=1) ===\n\
+             ccs_sysmem_read_invalidate: total={sys_tot} (reads_host_svm={svm}, bcs_write_epoch={bcs_ep}, h2d_sysmem={h2d_sys})\n\
+             ccs_full_flush: {full_flush} | append_barrier: {bar} (with_signal={bar_sig}) | compute_walkers: {walkers}\n\
+             ccs_mode_packets: preamble={pre}, pipeline_select={pipe_sel}, state_compute_mode={scm}, cfe_state={cfe}\n\
+             ring: submits={r_sub}, wraps={r_wrap}, parks={r_park}, rearms={r_rearm}, dc_flush_tails={r_dc}\n\
+             transfers: h2d_vram_staged={h2d_stg}, h2d_inline_sdi={h2d_sdi}, d2h_st_uc={d2h_uc}, bcs_submits={bcs_sub}"
+        ))
+    }
+}
+
+static XE_DIRECT_STATS: XeDirectStats = XeDirectStats::new();
+
+pub(crate) fn parse_stats_enabled(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("yes")
+    )
+}
+
+#[inline]
+pub(crate) fn stats_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_stats_enabled(std::env::var("XEDEEK_XE_DIRECT_STATS").ok().as_deref())
+    })
+}
+
+#[inline]
+pub(crate) fn record_stat(counter: fn(&XeDirectStats) -> &AtomicU64) {
+    if stats_enabled() {
+        counter(&XE_DIRECT_STATS).fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn record_ring_submit(is_wrap: bool, flush_dc: bool) {
+    if stats_enabled() {
+        XE_DIRECT_STATS.ring_submits.fetch_add(1, Ordering::Relaxed);
+        if is_wrap {
+            XE_DIRECT_STATS.ring_wraps.fetch_add(1, Ordering::Relaxed);
+        }
+        if flush_dc {
+            XE_DIRECT_STATS
+                .ring_dc_flush_tails
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Direct `xe.ko` backend owned by an `L0Context`.
 pub(crate) struct XeBackend {
     device: XeDevice,
@@ -217,6 +365,16 @@ impl XeBackend {
     }
 }
 
+impl Drop for XeBackend {
+    fn drop(&mut self) {
+        if stats_enabled() {
+            if let Some(summary) = XE_DIRECT_STATS.take_summary() {
+                eprintln!("{summary}");
+            }
+        }
+    }
+}
+
 /// Resident ISA image for one or more `.zebin` ELFs inside the instruction window.
 ///
 /// Every [`LoadedKernel::text_offset`] is relative to the context's instruction window base.
@@ -283,4 +441,29 @@ pub(crate) fn sysfs_max_freq_mhz(render_node: &Path) -> u32 {
         .and_then(|p| fs::read_to_string(p).ok())
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_toggle_and_summary_reset() {
+        assert!(!parse_stats_enabled(None));
+        assert!(!parse_stats_enabled(Some("0")));
+        assert!(!parse_stats_enabled(Some("false")));
+        assert!(parse_stats_enabled(Some("1")));
+        assert!(parse_stats_enabled(Some("TRUE")));
+
+        let stats = XeDirectStats::new();
+        assert!(stats.take_summary().is_none());
+        stats.sysmem_inv_reads_host_svm.fetch_add(3, Ordering::Relaxed);
+        stats.sysmem_inv_bcs_write_epoch.fetch_add(2, Ordering::Relaxed);
+        stats.sysmem_inv_h2d_sysmem.fetch_add(1, Ordering::Relaxed);
+        stats.ring_submits.fetch_add(10, Ordering::Relaxed);
+        let summary = stats.take_summary().expect("non-zero stats should format");
+        assert!(summary.contains("total=6 (reads_host_svm=3, bcs_write_epoch=2, h2d_sysmem=1)"));
+        assert!(summary.contains("submits=10"));
+        assert!(stats.take_summary().is_none());
+    }
 }
