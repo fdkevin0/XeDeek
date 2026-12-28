@@ -30,9 +30,9 @@ use super::ring::{
     RING_SLOT_IOH_BYTES, RING_TAIL_DWORDS,
 };
 use super::sync::{
-    encode_ccs_full_flush, encode_ccs_sysmem_read_invalidate, encode_signal, encode_signal_stores,
-    encode_timestamp, encode_wait, XeEngine, XeSignal, XeWait, TS_END_DELTA,
-    XE_HOST_WAIT_TIMEOUT_NS,
+    encode_ccs_full_flush, encode_ccs_host_ordered_signal, encode_ccs_sysmem_read_invalidate,
+    encode_signal, encode_signal_stores, encode_timestamp, encode_wait, XeEngine, XeSignal, XeWait,
+    TS_END_DELTA, XE_HOST_WAIT_TIMEOUT_NS,
 };
 use super::uapi::{DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT, DRM_XE_QUERY_CONFIG_FLAG_HAS_LOW_LATENCY};
 
@@ -61,9 +61,11 @@ const BLIT_DWORDS: usize = 22;
 /// Tiny 4B-aligned fills (`< 256 B`) stay inline via `MI_STORE_DATA_IMM`; aligned `>= 256 B` fills
 /// replicate `zero_chunk` via the 256B-streaming ESIMD copy kernel on CCS.
 pub(crate) const INLINE_CCS_FILL_MAX_BYTES: usize = 256;
-/// Tiny 4B-aligned H2D writes (`< 256 B`) stay inline via `MI_STORE_DATA_IMM`; aligned `>= 256 B`
-/// H2D copies stream directly from SVM `PinnedHostBuffer` via the ESIMD copy kernel on CCS.
-const INLINE_CCS_H2D_MAX_BYTES: usize = 256;
+/// 4B-aligned H2D writes up to `4 KiB` (covering per-layer MoE cold-expert outputs) stay
+/// inline via QWord `MI_STORE_DATA_IMM` directly in the WC ring slot, avoiding a `CaptureAuxSlice`
+/// dispatch, PCIe read, and 16 MiB L3 `flush_llc`; larger aligned H2D copies stream from SVM
+/// `PinnedHostBuffer` via the 256B-streaming ESIMD copy kernel on CCS.
+const INLINE_CCS_H2D_MAX_BYTES: usize = 4096;
 /// Tiny 4B-aligned D2H/D2D copies (and `< 256 B` tails after CCS kernel copy) use
 /// `MI_COPY_MEM_MEM` on CCS; larger aligned copies use the 256B-streaming ESIMD copy kernel.
 const INLINE_CCS_COPY_MAX_BYTES: usize = 256;
@@ -682,7 +684,6 @@ impl XeStreamQueue {
             } else {
                 CcsCachePolicy::ReuseInstructionHeap
             };
-        let use_ccs_ring = self.use_ccs_ring;
         let b = self.begin(XeEngine::Ccs, need, payload.ioh_bytes.len())?;
         for w in wait {
             encode_wait(gen, XeEngine::Ccs, w, &mut b.cmd);
@@ -735,18 +736,24 @@ impl XeStreamQueue {
             &mut b.cmd,
         );
         if let Some(sig) = signal {
-            let flush_mem = sig.timestamp_va.is_none() && (b.dirty_sysmem_l3 || use_ccs_ring);
-            encode_signal_stores(
-                XeEngine::Ccs,
-                sig.vram_va,
-                Some(sig.host_va),
-                sig.value,
-                flush_mem,
-                &mut b.cmd,
-            );
-            if flush_mem {
-                b.dirty_sysmem_l3 = false;
-                b.llc_flushed = true;
+            if sig.timestamp_va.is_none() && !b.dirty_sysmem_l3 {
+                // Keep DG2's 16 MiB L3 hot across per-layer `ev_route` D2H (`st.uc`) signals
+                // while hardware-ordering prior `st.uc` PCIe writes before the host fence write.
+                encode_ccs_host_ordered_signal(sig, &mut b.cmd);
+            } else {
+                let flush_mem = sig.timestamp_va.is_none() && b.dirty_sysmem_l3;
+                encode_signal_stores(
+                    XeEngine::Ccs,
+                    sig.vram_va,
+                    Some(sig.host_va),
+                    sig.value,
+                    flush_mem,
+                    &mut b.cmd,
+                );
+                if flush_mem {
+                    b.dirty_sysmem_l3 = false;
+                    b.llc_flushed = true;
+                }
             }
         }
         Ok(())

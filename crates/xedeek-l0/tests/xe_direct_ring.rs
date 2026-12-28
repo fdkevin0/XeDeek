@@ -485,6 +485,36 @@ fn xe_direct_ring_microbench_vs_legacy() {
     );
 }
 
+fn run_40x_ring_round(
+    rt: &mut L0Runtime,
+    misc: MiscKernels<'_>,
+    d_a: &DeviceBuffer,
+    d_b: &DeviceBuffer,
+    d_out: &mut DeviceBuffer,
+    d2h: Option<(&mut PinnedHostBuffer, &mut PinnedHostBuffer)>,
+) {
+    let mut d2h = d2h;
+    for _ in 0..40 {
+        let cl = rt.compute().unwrap();
+        misc.residual_add_f16(
+            cl,
+            d_a.as_typed_ref().unwrap(),
+            d_b.as_typed_ref().unwrap(),
+            d_out.as_typed_mut().unwrap(),
+            1,
+            2048,
+            None,
+            &[],
+        )
+        .unwrap();
+        if let Some((h_40, h_4k)) = d2h.as_mut() {
+            cl.copy_d2h(h_40, d_out, 40, None, &[]).unwrap();
+            cl.copy_d2h(h_4k, d_out, 4096, None, &[]).unwrap();
+        }
+        cl.synchronize().unwrap();
+    }
+}
+
 #[test]
 #[ignore = "child entrypoint invoked by xe_direct_ring_microbench_vs_legacy"]
 fn xe_direct_ring_microbench_child() {
@@ -507,106 +537,125 @@ fn xe_direct_ring_microbench_child() {
     let mut d_b = DeviceBuffer::alloc(&ctx, 4096, 64).expect("d_b");
     let mut d_out = DeviceBuffer::alloc(&ctx, 4096, 64).expect("d_out");
 
-    h_init.as_bytes_mut().copy_from_slice(&a_raw);
-    rt.compute()
-        .unwrap()
-        .copy_h2d(&mut d_a, &h_init, 4096, None, &[])
-        .unwrap();
-    rt.compute().unwrap().synchronize().unwrap();
-    h_init.as_bytes_mut().copy_from_slice(&b_raw);
-    rt.compute()
-        .unwrap()
-        .copy_h2d(&mut d_b, &h_init, 4096, None, &[])
-        .unwrap();
-    rt.compute().unwrap().synchronize().unwrap();
+    for (raw, dst) in [(&a_raw, &mut d_a), (&b_raw, &mut d_b)] {
+        h_init.as_bytes_mut().copy_from_slice(raw);
+        let cl = rt.compute().unwrap();
+        cl.copy_h2d(dst, &h_init, 4096, None, &[]).unwrap();
+        cl.synchronize().unwrap();
+    }
 
-    // Warmup GPU clocks & arm persistent ring.
     for _ in 0..20 {
-        for _ in 0..40 {
-            let cl = rt.compute().unwrap();
-            misc.residual_add_f16(
-                cl,
-                d_a.as_typed_ref().unwrap(),
-                d_b.as_typed_ref().unwrap(),
-                d_out.as_typed_mut().unwrap(),
-                1,
-                2048,
-                None,
-                &[],
-            )
-            .unwrap();
-            cl.copy_d2h(&mut h_40, &d_out, 40, None, &[]).unwrap();
-            cl.copy_d2h(&mut h_4k, &d_out, 4096, None, &[]).unwrap();
-            cl.synchronize().unwrap();
-        }
+        run_40x_ring_round(
+            &mut rt,
+            misc,
+            &d_a,
+            &d_b,
+            &mut d_out,
+            Some((&mut h_40, &mut h_4k)),
+        );
     }
 
     let rounds = 21usize;
     let mut add_samples = Vec::with_capacity(rounds);
     for _ in 0..rounds {
         let t0 = Instant::now();
-        for _ in 0..40 {
-            let cl = rt.compute().unwrap();
-            misc.residual_add_f16(
-                cl,
-                d_a.as_typed_ref().unwrap(),
-                d_b.as_typed_ref().unwrap(),
-                d_out.as_typed_mut().unwrap(),
-                1,
-                2048,
-                None,
-                &[],
-            )
-            .unwrap();
-            cl.synchronize().unwrap();
-        }
+        run_40x_ring_round(&mut rt, misc, &d_a, &d_b, &mut d_out, None);
         add_samples.push(t0.elapsed().as_secs_f64() * 1e6);
     }
 
     let mut full_samples = Vec::with_capacity(rounds);
     for _ in 0..rounds {
         let t0 = Instant::now();
-        for _ in 0..40 {
-            let cl = rt.compute().unwrap();
-            misc.residual_add_f16(
-                cl,
-                d_a.as_typed_ref().unwrap(),
-                d_b.as_typed_ref().unwrap(),
-                d_out.as_typed_mut().unwrap(),
-                1,
-                2048,
-                None,
-                &[],
-            )
-            .unwrap();
-            cl.copy_d2h(&mut h_40, &d_out, 40, None, &[]).unwrap();
-            cl.copy_d2h(&mut h_4k, &d_out, 4096, None, &[]).unwrap();
-            cl.synchronize().unwrap();
-        }
+        run_40x_ring_round(
+            &mut rt,
+            misc,
+            &d_a,
+            &d_b,
+            &mut d_out,
+            Some((&mut h_40, &mut h_4k)),
+        );
         full_samples.push(t0.elapsed().as_secs_f64() * 1e6);
     }
 
-    let got_4k = decode_u16_le(h_4k.as_bytes());
-    let got_40 = decode_u16_le(&h_40.as_bytes()[..40]);
-    assert_eq!(got_4k, expected, "residual_add_f16 4K bit-exact check");
     assert_eq!(
-        got_40,
+        decode_u16_le(h_4k.as_bytes()),
+        expected,
+        "residual_add_f16 4K bit-exact check"
+    );
+    assert_eq!(
+        decode_u16_le(&h_40.as_bytes()[..40]),
         &expected[..20],
         "residual_add_f16 40B bit-exact check"
     );
 
     add_samples.sort_by(f64::total_cmp);
     full_samples.sort_by(f64::total_cmp);
-    let add_med = add_samples[rounds / 2];
-    let add_p95 = add_samples[(rounds * 95) / 100];
-    let full_med = full_samples[rounds / 2];
-    let full_p95 = full_samples[(rounds * 95) / 100];
-    let hash_4k = hash_bytes_fnv(h_4k.as_bytes());
-    let hash_40 = hash_bytes_fnv(&h_40.as_bytes()[..40]);
+    let (add_med, add_p95) = (add_samples[rounds / 2], add_samples[(rounds * 95) / 100]);
+    let (full_med, full_p95) = (full_samples[rounds / 2], full_samples[(rounds * 95) / 100]);
+    let (hash_4k, hash_40) = (
+        hash_bytes_fnv(h_4k.as_bytes()),
+        hash_bytes_fnv(&h_40.as_bytes()[..40]),
+    );
     rt.enter_idle().unwrap();
     println!(
         "RING_BENCH_RESULT {add_med:.3} {add_p95:.3} {full_med:.3} {full_p95:.3} {hash_4k} {hash_40}"
     );
+}
+
+struct StabilityRig<'a> {
+    gen: XeGen,
+    ring: &'a XePersistentRing,
+    heap: &'a InstructionHeap,
+    private_va: u64,
+    add_kernel: &'a LoadedKernel,
+    d2h_kernel: &'a LoadedKernel,
+    d_a_va: u64,
+    d_b_va: u64,
+    d_out_va: u64,
+    elems: usize,
+    expected_ab: &'a [u16],
+    expected_aa: &'a [u16],
+}
+
+fn verify_stability_step(
+    rig: &StabilityRig<'_>,
+    h_out: &mut XeBuffer,
+    use_b: bool,
+    check_this: bool,
+    emit_preamble: bool,
+    poison: u8,
+    label: &str,
+) -> u64 {
+    let byte_len = rig.elems * 2;
+    if check_this {
+        h_out.write_bytes(0, &vec![poison; byte_len]).unwrap();
+    }
+    let seq = submit_add_on_ring(&RingAddDispatch {
+        gen: rig.gen,
+        ring: rig.ring,
+        heap: rig.heap,
+        private_va: rig.private_va,
+        add_kernel: rig.add_kernel,
+        d2h_kernel: check_this.then_some(rig.d2h_kernel),
+        d_a_va: rig.d_a_va,
+        d_b_va: if use_b { rig.d_b_va } else { rig.d_a_va },
+        d_out_va: rig.d_out_va,
+        h_out_va: h_out.gpu_va(),
+        elems: rig.elems,
+        emit_preamble,
+    });
+    if check_this {
+        rig.ring.wait_seq(seq).expect("wait check");
+        let mut raw = vec![0u8; byte_len];
+        h_out.read_bytes(0, &mut raw).expect("read h_out");
+        let expected = if use_b {
+            rig.expected_ab
+        } else {
+            rig.expected_aa
+        };
+        assert_eq!(decode_u16_le(&raw), *expected, "{label}");
+    }
+    seq
 }
 
 #[test]
@@ -638,14 +687,12 @@ fn xe_direct_ring_stability_5000_submits_and_100_park_rearm() {
     let d_b = XeBuffer::alloc_vram(&device, byte_len).expect("d_b");
     let d_out = XeBuffer::alloc_vram(&device, byte_len).expect("d_out");
 
-    h_stage.write_bytes(0, &a_raw).expect("write a");
-    dispatcher
-        .copy_buffer_bcs(&h_stage, &d_a, byte_len)
-        .expect("upload d_a");
-    h_stage.write_bytes(0, &b_raw).expect("write b");
-    dispatcher
-        .copy_buffer_bcs(&h_stage, &d_b, byte_len)
-        .expect("upload d_b");
+    for (raw, dst) in [(&a_raw, &d_a), (&b_raw, &d_b)] {
+        h_stage.write_bytes(0, raw).expect("write stage");
+        dispatcher
+            .copy_buffer_bcs(&h_stage, dst, byte_len)
+            .expect("upload input");
+    }
 
     let ccs_q = create_ccs_queue(&device);
     let ring = XePersistentRing::with_idle_timeout(&device, ccs_q, None).expect("persistent ring");
@@ -655,52 +702,39 @@ fn xe_direct_ring_stability_5000_submits_and_100_park_rearm() {
         device.vram_used_bytes()
     );
 
-    let gen = device.info().gen;
-    let priv_va = dispatcher.private_scratch_gpu_va();
+    let rig = StabilityRig {
+        gen: device.info().gen,
+        ring: &ring,
+        heap: &heap,
+        private_va: dispatcher.private_scratch_gpu_va(),
+        add_kernel: &add_kernel,
+        d2h_kernel: &d2h_kernel,
+        d_a_va: d_a.gpu_va(),
+        d_b_va: d_b.gpu_va(),
+        d_out_va: d_out.gpu_va(),
+        elems,
+        expected_ab: &expected_ab,
+        expected_aa: &expected_aa,
+    };
 
     // 1. 5,000 continuous submits across >156 full 32-slot ring wraps with ZERO hot-path ioctls.
     let t_5k = Instant::now();
     for step in 0..5000usize {
-        // Flip parity across wraps so every reused ring slot receives distinct IOH pointers.
         let use_b = ((step ^ (step / RING_SLOTS)) & 1) == 0;
-        let second_va = if use_b { d_b.gpu_va() } else { d_a.gpu_va() };
         let check_this = step == 0 || step == 4999 || (step % 500 == 0);
-        if check_this {
-            h_out.write_bytes(0, &vec![0x5Au8; byte_len]).unwrap();
-        }
-        let seq = submit_add_on_ring(&RingAddDispatch {
-            gen,
-            ring: &ring,
-            heap: &heap,
-            private_va: priv_va,
-            add_kernel: &add_kernel,
-            d2h_kernel: check_this.then_some(&d2h_kernel),
-            d_a_va: d_a.gpu_va(),
-            d_b_va: second_va,
-            d_out_va: d_out.gpu_va(),
-            h_out_va: h_out.gpu_va(),
-            elems,
-            emit_preamble: step == 0,
-        });
-        if check_this {
-            ring.wait_seq(seq).expect("wait 5k check");
-            let mut raw = vec![0u8; byte_len];
-            h_out.read_bytes(0, &mut raw).expect("read h_out");
-            let expected = if use_b { &expected_ab } else { &expected_aa };
-            assert_eq!(
-                decode_u16_le(&raw),
-                *expected,
-                "5000-submit mismatch at step {step}"
-            );
-        }
+        verify_stability_step(
+            &rig,
+            &mut h_out,
+            use_b,
+            check_this,
+            step == 0,
+            0x5A,
+            &format!("5000-submit mismatch at step {step}"),
+        );
     }
     ring.wait_idle().expect("wait_idle after 5k");
     let elapsed_5k_ms = t_5k.elapsed().as_secs_f64() * 1e3;
-    assert_eq!(
-        ring.arm_count(),
-        1,
-        "5,000 continuous submits must issue exactly 1 arming DRM_IOCTL_XE_EXEC"
-    );
+    assert_eq!(ring.arm_count(), 1);
     assert_eq!(ring.park_count(), 0);
     assert!(ring.is_armed());
 
@@ -709,43 +743,22 @@ fn xe_direct_ring_stability_5000_submits_and_100_park_rearm() {
     assert!(!ring.is_armed());
     let t_park = Instant::now();
     for cycle in 0..100usize {
-        let use_b = (cycle & 1) == 0;
-        let second_va = if use_b { d_b.gpu_va() } else { d_a.gpu_va() };
-        h_out.write_bytes(0, &vec![0xA5u8; byte_len]).unwrap();
-        let seq = submit_add_on_ring(&RingAddDispatch {
-            gen,
-            ring: &ring,
-            heap: &heap,
-            private_va: priv_va,
-            add_kernel: &add_kernel,
-            d2h_kernel: Some(&d2h_kernel),
-            d_a_va: d_a.gpu_va(),
-            d_b_va: second_va,
-            d_out_va: d_out.gpu_va(),
-            h_out_va: h_out.gpu_va(),
-            elems,
-            emit_preamble: false,
-        });
-        ring.wait_seq(seq).expect("wait park cycle");
-        assert!(ring.is_armed());
-        let mut raw = vec![0u8; byte_len];
-        h_out.read_bytes(0, &mut raw).expect("read cycle h_out");
-        let expected = if use_b { &expected_ab } else { &expected_aa };
-        assert_eq!(
-            decode_u16_le(&raw),
-            *expected,
-            "park/re-arm cycle {cycle} mismatch"
+        verify_stability_step(
+            &rig,
+            &mut h_out,
+            (cycle & 1) == 0,
+            true,
+            false,
+            0xA5,
+            &format!("park/re-arm cycle {cycle} mismatch"),
         );
+        assert!(ring.is_armed());
         ring.park().expect("park cycle");
         assert!(!ring.is_armed());
     }
     let elapsed_park_ms = t_park.elapsed().as_secs_f64() * 1e3;
-    assert_eq!(ring.arm_count(), 101);
-    assert_eq!(ring.park_count(), 101);
-    assert!(
-        !device.is_queue_banned(ccs_q).expect("check ban"),
-        "CCS queue must not be banned"
-    );
+    assert_eq!((ring.arm_count(), ring.park_count()), (101, 101));
+    assert!(!device.is_queue_banned(ccs_q).expect("check ban"));
     drop(ring);
     device.destroy_exec_queue(ccs_q).expect("destroy CCS queue");
 

@@ -22,10 +22,10 @@ const TS_START_OFFSET: u64 = 8;
 const TS_END_OFFSET: u64 = 16;
 /// Host wait timeout before reporting a hung GPU (`WAIT_USER_FENCE`).
 pub(crate) const XE_HOST_WAIT_TIMEOUT_NS: i64 = 30_000_000_000;
-/// Bounded userspace spin before falling back to `DRM_IOCTL_XE_WAIT_USER_FENCE` (avoids
-/// ~30–40 us GuC IRQ + kernel scheduler wakeup jitter on per-layer decode syncs while still
-/// sleeping with 0% CPU during long prefill batches).
-const EVENT_HOST_SPIN_BUDGET: Duration = Duration::from_millis(2);
+/// Bounded userspace spin before falling back to adaptive polling (covers single-token
+/// decode ops including ~2.7 ms `lm_head` without sleep-overshoot jitter while still sleeping
+/// with ~0% CPU during long prefill batches).
+const EVENT_HOST_SPIN_BUDGET: Duration = Duration::from_millis(5);
 
 /// GPU engine class a command is encoded for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +158,7 @@ impl XeEventSlots {
                 )));
             }
             std::thread::sleep(Duration::from_micros(sleep_us));
-            sleep_us = (sleep_us * 2).min(1000);
+            sleep_us = (sleep_us * 2).min(250);
         }
     }
 }
@@ -298,6 +298,34 @@ pub(crate) fn encode_wait(gen: XeGen, engine: XeEngine, wait: &XeWait, out: &mut
         }
         .emit(out);
     }
+}
+
+/// Encode a CCS event signal whose host fence write is hardware-ordered after prior EU/LSC
+/// uncached (`st.uc`) PCIe stores via `PIPE_CONTROL` post-sync, without flushing the 16 MiB
+/// L3 cache out to GDDR6 (`flush_llc = false`).
+pub(crate) fn encode_ccs_host_ordered_signal(sig: &XeSignal, out: &mut Vec<u32>) {
+    PipeControl {
+        hdc_pipeline_flush_enable: true,
+        untyped_data_port_cache_flush_enable: true,
+        dc_flush_enable: true,
+        pipe_control_flush_enable: true,
+        command_streamer_stall_enable: true,
+        post_sync_operation: PipeControl::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA,
+        destination_address_type: PipeControl::DAT_PPGTT,
+        address: sig.host_va,
+        immediate_data: sig.value,
+        ..Default::default()
+    }
+    .emit(out);
+    MiStoreDataImm {
+        dword_length: 3,
+        force_write_completion_check: false,
+        store_qword: 1,
+        address: sig.vram_va,
+        immediate_data: sig.value,
+        ..Default::default()
+    }
+    .emit(out);
 }
 
 /// Full CCS flush to memory (L3 + LLC) required before host or cross-engine visibility.

@@ -66,7 +66,7 @@ const DOORBELL_BO_REQUESTED_BYTES: usize = 128;
 const MAILBOX_COMPLETED_OFFSET: usize = 0;
 const MAILBOX_KMD_FENCE_OFFSET: usize = 8;
 const DEFAULT_IDLE_PARK_MS: u64 = 100;
-const RING_SPIN_BUDGET: Duration = Duration::from_millis(2);
+const RING_SPIN_BUDGET: Duration = Duration::from_millis(5);
 const RING_WAIT_TIMEOUT: Duration = Duration::from_nanos(XE_HOST_WAIT_TIMEOUT_NS as u64);
 const RING_BAN_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 const DOORBELL_WRAP_PARK_THRESHOLD: u32 = u32::MAX - 2;
@@ -603,7 +603,7 @@ fn wait_atomic_seq(
             }
         }
         std::thread::sleep(Duration::from_micros(sleep_us));
-        sleep_us = (sleep_us * 2).min(1000);
+        sleep_us = (sleep_us * 2).min(250);
     }
 }
 

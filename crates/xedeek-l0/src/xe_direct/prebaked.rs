@@ -195,6 +195,10 @@ fn encode_imm_stores_ccs(
         untyped_data_port_cache_flush_enable: true,
         dc_flush_enable: true,
         command_streamer_stall_enable: true,
+        state_cache_invalidation_enable: true,
+        constant_cache_invalidation_enable: true,
+        texture_cache_invalidation_enable: true,
+        l3_read_only_cache_invalidation_enable: true,
         ..Default::default()
     }
     .emit(out);

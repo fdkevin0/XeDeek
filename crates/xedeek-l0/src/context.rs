@@ -178,10 +178,10 @@ const fn xe_usable_vram_bytes(raw: u64) -> u64 {
     if raw <= 512 * 1024 * 1024 {
         return raw;
     }
-    let pct97 = ((raw as u128 * 97) / 100) as u64;
+    let pct975 = ((raw as u128 * 975) / 1000) as u64;
     let sub384 = raw.saturating_sub(XE_DIRECT_MIN_VRAM_RESERVE_BYTES);
-    if pct97 < sub384 {
-        pct97
+    if pct975 < sub384 {
+        pct975
     } else {
         sub384
     }
