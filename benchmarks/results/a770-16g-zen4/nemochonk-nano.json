@@ -1,0 +1,40 @@
+{
+  "git_sha": "be9e193203ac",
+  "hardware": {
+    "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
+    "release": "v0.20261228.1",
+    "weight_precision": "q8"
+  },
+  "host": "a770-16g-zen4",
+  "layer1": {
+    "decode_tok_s": {
+      "tg128@d0": 25.87,
+      "tg128@d4096": 24.55
+    },
+    "load_s": 34.41,
+    "peak_rss_gib": 47.42,
+    "peak_vram_gib": 15.29,
+    "prefill_tok_s": {
+      "pp2048": 471.92,
+      "pp512": 462.59
+    }
+  },
+  "layer3": {
+    "flags": [],
+    "gates": {
+      "chat": true,
+      "load": true,
+      "memory": true,
+      "needle": true,
+      "reasoning": true,
+      "tools": true
+    },
+    "ok": true,
+    "peak_rss_gib": 49.17,
+    "peak_vram_gib": 15.28
+  },
+  "model": "nemochonk-nano",
+  "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-28T15:45:43Z"
+}
