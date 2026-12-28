@@ -852,11 +852,15 @@ mod tests {
 
         assert_eq!(
             predict_gpu_backend(Auto, acm, true),
-            GpuBackendPrediction::XeDirect
+            GpuBackendPrediction::LevelZero(XeDirectBlocker::Experimental("acm-g10"))
         );
         assert_eq!(
             predict_gpu_backend(Auto, acm, false),
-            GpuBackendPrediction::LevelZero(XeDirectBlocker::SpirvOnly)
+            GpuBackendPrediction::LevelZero(XeDirectBlocker::Experimental("acm-g10"))
+        );
+        assert_eq!(
+            predict_gpu_backend(XeDirect, acm, true),
+            GpuBackendPrediction::XeDirect
         );
         assert_eq!(
             predict_gpu_backend(Auto, bmg, true),

@@ -138,9 +138,12 @@ pub const fn xe_direct_supports_arch(arch: &str) -> bool {
 }
 
 /// Returns `true` for hardware-validated architectures that `Auto` routes to `XeDirect`.
+///
+/// Temporarily returns `false` while Direct-`xe` prefill/decode parity is finalized in PR 2b;
+/// `XEDEEK_GPU_BACKEND=xe` remains available for explicit zero-UMD opt-in on supported arches.
 #[must_use]
-pub const fn xe_direct_supports_arch_auto(arch: &str) -> bool {
-    matches!(arch.as_bytes(), b"acm-g10")
+pub const fn xe_direct_supports_arch_auto(_arch: &str) -> bool {
+    false
 }
 
 /// Returns `true` if `source` resolves to native AOT `.zebin` kernels for `arch` (not SPIR-V only).
@@ -1072,13 +1075,13 @@ mod tests {
     }
 
     #[test]
-    fn xe_direct_encodes_acm_g10_and_bmg_g21_but_auto_selects_only_validated_acm_g10() {
+    fn xe_direct_encodes_acm_g10_and_bmg_g21_while_auto_defers_to_level_zero() {
         assert!(xe_direct_supports_arch("acm-g10"));
         assert!(xe_direct_supports_arch("bmg-g21"));
         assert!(!xe_direct_supports_arch("acm-g11"));
         assert!(!xe_direct_supports_arch("spir64"));
         assert!(!xe_direct_supports_arch(""));
-        assert!(xe_direct_supports_arch_auto("acm-g10"));
+        assert!(!xe_direct_supports_arch_auto("acm-g10"));
         assert!(!xe_direct_supports_arch_auto("bmg-g21"));
     }
 

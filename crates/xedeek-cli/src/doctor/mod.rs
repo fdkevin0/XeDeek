@@ -1343,17 +1343,19 @@ mod tests {
 
     #[test]
     fn missing_level_zero_loader_is_ok_only_when_xe_direct_is_predicted() {
-        use GpuBackendSelection::{Auto, LevelZero};
+        use GpuBackendSelection::{Auto, LevelZero, XeDirect};
         let missing_loader = |selection, node, aot_available| {
             let backend = predict_gpu_backend(selection, node, aot_available);
             check_level_zero_loader_with(None, None, &[], backend.skips_level_zero_loader())
         };
         let acm = IntelDrmNode::Xe(Some("acm-g10"));
 
-        let bypassed = missing_loader(Auto, acm, true);
+        let bypassed = missing_loader(XeDirect, acm, true);
         assert_eq!(bypassed.status, EnvCheckStatus::Ok);
         assert_eq!(bypassed.detail, "not required: bypassed by xe_direct");
         assert_eq!(bypassed.remediation, None);
+
+        assert_eq!(missing_loader(Auto, acm, true).status, EnvCheckStatus::Fail);
 
         let i915 = missing_loader(Auto, IntelDrmNode::I915, true);
         assert_eq!(i915.status, EnvCheckStatus::Fail);
