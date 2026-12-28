@@ -57,36 +57,45 @@ fn ring_tail_encodes_vram_semaphore_wait_cc_invalidate_and_first_level_jump_gen1
         &mut out,
     );
 
-    // MI_STORE_DATA_IMM(5) + MI_SEMAPHORE_WAIT(4) + MI_NOOP(128) + PIPE_CONTROL(6) + BBS(3).
-    let pc_off = 9 + RING_PREFETCH_NOOP_DWORDS;
+    // PIPE_CONTROL(6) + MI_SEMAPHORE_WAIT(4) + MI_NOOP(1024) + PIPE_CONTROL(6) + BBS(3).
+    let pc_off = 10 + RING_PREFETCH_NOOP_DWORDS;
     let bbs_off = pc_off + 6;
     assert_eq!(out.len(), bbs_off + 3);
     assert!(out.len() <= RING_TAIL_DWORDS);
 
-    // 1. QWord MI_STORE_DATA_IMM to Host completion mailbox with force_write_completion_check.
-    assert_eq!(out[0], (32 << 23) | (1 << 21) | (1 << 10) | 3);
-    assert_eq!(
-        u64::from(out[1]) | (u64::from(out[2]) << 32),
-        host_mailbox_va
-    );
-    assert_eq!(u64::from(out[3]) | (u64::from(out[4]) << 32), 42);
+    // 1. Completion PIPE_CONTROL writing 64-bit seq to Host mailbox (keeps L3 hot: flush_llc=0).
+    let expected_comp_pc = PipeControl {
+        hdc_pipeline_flush_enable: true,
+        untyped_data_port_cache_flush_enable: true,
+        dc_flush_enable: true,
+        pipe_control_flush_enable: true,
+        command_streamer_stall_enable: true,
+        post_sync_operation: PipeControl::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA,
+        destination_address_type: PipeControl::DAT_PPGTT,
+        address: host_mailbox_va,
+        immediate_data: 42,
+        ..Default::default()
+    }
+    .encode();
+    assert_eq!(&out[0..6], &expected_comp_pc);
+    assert_eq!(out[1] & (1 << 26), 0);
 
     // 2. Gen12.5 MI_SEMAPHORE_WAIT polling strictly VRAM Doorbell VA (>= 43, PPGTT).
     assert_eq!(
-        out[5],
+        out[6],
         (28 << 23)
             | (MiSemaphoreWait::WAIT_MODE_POLLING_MODE << 15)
             | (MiSemaphoreWait::COMPARE_SAD_GREATER_THAN_OR_EQUAL_SDD << 12)
             | 2
     );
-    assert_eq!(out[6], 43);
+    assert_eq!(out[7], 43);
     assert_eq!(
-        u64::from(out[7]) | (u64::from(out[8]) << 32),
+        u64::from(out[8]) | (u64::from(out[9]) << 32),
         doorbell.gpu_va()
     );
 
     // 3. 4 KiB (1 page) MI_NOOP prefetch fence.
-    assert_eq!(&out[9..pc_off], &[0u32; RING_PREFETCH_NOOP_DWORDS]);
+    assert_eq!(&out[10..pc_off], &[0u32; RING_PREFETCH_NOOP_DWORDS]);
 
     // 4. PIPE_CONTROL: CS stall + CC/State/Const/Tex/VF/L3-RO invalidate + QW post-sync, NO flush_llc.
     let expected_pc = PipeControl {
@@ -138,18 +147,18 @@ fn ring_tail_encodes_five_dword_semaphore_wait_on_xe2() {
         &mut out,
     );
 
-    // MI_STORE_DATA_IMM(5) + Xe2 MI_SEMAPHORE_WAIT(5) + MI_NOOP(128) + PIPE_CONTROL(6) + BBS(3).
-    let pc_off = 10 + RING_PREFETCH_NOOP_DWORDS;
+    // PIPE_CONTROL(6) + Xe2 MI_SEMAPHORE_WAIT(5) + MI_NOOP(1024) + PIPE_CONTROL(6) + BBS(3).
+    let pc_off = 11 + RING_PREFETCH_NOOP_DWORDS;
     let bbs_off = pc_off + 6;
     assert_eq!(out.len(), bbs_off + 3);
     assert!(out.len() <= RING_TAIL_DWORDS);
-    assert_eq!(out[5], (28 << 23) | (1 << 15) | (1 << 12) | 3);
-    assert_eq!(out[6], 8);
+    assert_eq!(out[6], (28 << 23) | (1 << 15) | (1 << 12) | 3);
+    assert_eq!(out[7], 8);
     assert_eq!(
-        u64::from(out[7]) | (u64::from(out[8]) << 32),
+        u64::from(out[8]) | (u64::from(out[9]) << 32),
         doorbell.gpu_va()
     );
-    assert_eq!(out[9], 0);
+    assert_eq!(out[10], 0);
     // Wraparound tail sets DC flush (DW1 bit 5) and flush_llc (DW1 bit 26).
     assert_ne!(out[pc_off + 1] & (1 << 5), 0);
     assert_ne!(out[pc_off + 1] & (1 << 26), 0);

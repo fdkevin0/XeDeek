@@ -7,7 +7,7 @@ use std::mem::size_of;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::error::{L0Error, L0Result};
 use crate::zebin_pack::intel_gpu_arch;
@@ -398,6 +398,10 @@ impl XeDeviceInfo {
     }
 }
 
+/// Callback invoked before any `DRM_IOCTL_XE_VM_BIND` (MAP or UNMAP) on an LR-mode VM so
+/// armed persistent CCS rings cleanly drain and exit before PPGTT tables are modified.
+pub(crate) type PreVmBindHook = dyn Fn() + Send + Sync;
+
 /// Shared inner state owned by [`XeDevice`] and referenced by live [`super::XeBuffer`] handles
 /// so buffers always unbind and close before the VM and DRM file descriptor are torn down.
 pub(crate) struct XeDeviceInner {
@@ -410,6 +414,7 @@ pub(crate) struct XeDeviceInner {
     vram_used_bytes: AtomicU64,
     vram_budget_bytes: u64,
     vm_bind_seq: AtomicU64,
+    pre_vm_bind_hooks: Mutex<Vec<Weak<PreVmBindHook>>>,
 }
 
 impl XeDeviceInner {
@@ -481,12 +486,27 @@ impl XeDeviceInner {
         self.vram_used_bytes.fetch_sub(bytes, Ordering::AcqRel);
     }
 
+    pub(crate) fn run_pre_vm_bind_hooks(&self) {
+        let hooks: Vec<Arc<PreVmBindHook>> = {
+            let mut guard = self
+                .pre_vm_bind_hooks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.retain(|w| w.strong_count() > 0);
+            guard.iter().filter_map(Weak::upgrade).collect()
+        };
+        for hook in hooks {
+            hook();
+        }
+    }
+
     pub(crate) fn vm_bind_sync(&self, op: DrmXeVmBindOp, timeout_ns: i64) -> L0Result<()> {
         if timeout_ns <= 0 {
             return Err(L0Error::InvalidArgument(format!(
                 "vm_bind_sync timeout must be positive nanoseconds, got {timeout_ns}"
             )));
         }
+        self.run_pre_vm_bind_hooks();
         let target_val = self.vm_bind_seq.fetch_add(1, Ordering::Relaxed) + 1;
         // Allocate the user fence on the heap so if `wait_user_fence` ever times out
         // or fails, we intentionally leak the 8-byte slot rather than allowing KMD to
@@ -736,8 +756,24 @@ impl XeDevice {
                 vram_used_bytes: AtomicU64::new(0),
                 vram_budget_bytes,
                 vm_bind_seq: AtomicU64::new(0),
+                pre_vm_bind_hooks: Mutex::new(Vec::new()),
             }),
         })
+    }
+
+    pub(crate) fn register_pre_vm_bind_hook(&self, hook: Weak<PreVmBindHook>) {
+        let mut guard = self
+            .inner
+            .pre_vm_bind_hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(hook);
+    }
+
+    #[inline]
+    pub(crate) fn vm_bind_seq(&self) -> u64 {
+        self.inner.vm_bind_seq.load(Ordering::Acquire)
     }
 
     pub(crate) fn inner(&self) -> &Arc<XeDeviceInner> {

@@ -209,6 +209,10 @@ impl EngineQueue {
         }
     }
 
+    fn park_count(&self) -> u64 {
+        self.ring.as_deref().map_or(0, XePersistentRing::park_count)
+    }
+
     fn begin_ring_slot(&self) -> L0Result<(usize, u64)> {
         let ring = self
             .ring
@@ -304,6 +308,8 @@ pub(crate) struct XeStreamQueue {
     use_ccs_ring: bool,
     coherence: Arc<XeCoherenceState>,
     seen_bcs_epoch: u64,
+    seen_vm_bind_seq: u64,
+    seen_ccs_park_count: u64,
     instruction_base_va: u64,
     private_scratch_va: u64,
     zero_chunk_va: u64,
@@ -330,6 +336,7 @@ impl XeStreamQueue {
         let handoff = XeBuffer::alloc_vram(&device, 64)?;
         let coherence = backend.coherence();
         let seen_bcs_epoch = coherence.bcs_write_epoch();
+        let seen_vm_bind_seq = device.vm_bind_seq();
         Ok(Self {
             device,
             ccs: None,
@@ -338,6 +345,8 @@ impl XeStreamQueue {
             use_ccs_ring: persistent_ring_enabled(),
             coherence,
             seen_bcs_epoch,
+            seen_vm_bind_seq,
+            seen_ccs_park_count: 0,
             instruction_base_va: backend.instruction_base_va(),
             private_scratch_va: backend.private_scratch_va(),
             zero_chunk_va: backend.zero_chunk_va(),
@@ -446,10 +455,20 @@ impl XeStreamQueue {
         self.engine_queue(engine)?;
         let (idx, ioh_base_va, ioh_slot_offset, ioh_uncached) =
             if engine == XeEngine::Ccs && self.use_ccs_ring {
+                let vm_seq = self.device.vm_bind_seq();
                 let ccs = self
                     .ccs
                     .as_ref()
                     .ok_or_else(|| L0Error::InvalidArgument("CCS engine queue missing".into()))?;
+                if vm_seq != self.seen_vm_bind_seq {
+                    ccs.park()?;
+                    self.seen_vm_bind_seq = vm_seq;
+                }
+                let parks = ccs.park_count();
+                if parks != self.seen_ccs_park_count {
+                    self.ccs_lrc_state = None;
+                    self.seen_ccs_park_count = parks;
+                }
                 let (slot, ioh_base) = ccs.begin_ring_slot()?;
                 (slot, ioh_base, ring_slot_ioh_offset(slot), true)
             } else {

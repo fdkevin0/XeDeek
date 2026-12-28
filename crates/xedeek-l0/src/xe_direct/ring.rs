@@ -10,8 +10,10 @@
 //!    in CPU-visible WC VRAM (`XeBufferPlacement::Vram`, `PAT = UC`), enforced by
 //!    [`VramDoorbellAddr`]. `MI_SEMAPHORE_WAIT` NEVER polls Host SYSMEM over PCIe.
 //! 2. **Coherent host mailbox**: GPU completion sequence writes target WB Host SYSMEM
-//!    via `MI_STORE_DATA_IMM` (`force_write_completion_check = true`), so CPU `sync()`
-//!    reads local cachelines with zero PCIe read polling.
+//!    via `PIPE_CONTROL` (`POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA` with `hdc + untyped_dp +
+//!    dc_flush + pipe_control_flush + cs_stall`, keeping L3 hot with `flush_llc = false`),
+//!    ordering all prior EU/LSC `st.uc` PCIe stores before signaling CPU `sync()` with zero
+//!    PCIe read polling.
 //! 3. **Bounded park**: Idle inactivity (`XEDEEK_XE_DIRECT_RING_IDLE_MS`, default 100 ms),
 //!    BCS engine switches, explicit [`XePersistentRing::park`], doorbell wrap prevention,
 //!    and `Drop` all emit `MI_BATCH_BUFFER_END`, ring the doorbell, and await the arming
@@ -24,10 +26,10 @@ use std::time::{Duration, Instant};
 
 use crate::error::{L0Error, L0Result};
 
-use super::device::{XeDevice, XeGen, VRAM_ALIGN_2MIB, VRAM_MIN_PAGE_64K};
+use super::device::{PreVmBindHook, XeDevice, XeGen, VRAM_ALIGN_2MIB, VRAM_MIN_PAGE_64K};
 use super::dispatch::{cpu_wc_store_fence, encode_ccs_batch_preamble, CcsCachePolicy, CcsMode};
 use super::mem::{XeBuffer, XeBufferPlacement};
-use super::packets_gen::{MiBatchBufferEnd, MiBatchBufferStart, MiStoreDataImm, PipeControl};
+use super::packets_gen::{MiBatchBufferEnd, MiBatchBufferStart, PipeControl};
 use super::sync::{encode_ccs_full_flush, encode_vram_semaphore_wait_va, XE_HOST_WAIT_TIMEOUT_NS};
 use super::uapi::{DrmXeSync, DRM_XE_UFENCE_WAIT_OP_GTE};
 
@@ -51,7 +53,7 @@ pub const RING_IOH_RESERVED: usize = 64;
 /// slot while stalled on the VRAM doorbell.
 pub const RING_PREFETCH_NOOP_DWORDS: usize = 1024;
 /// Worst-case DWords appended by [`encode_ring_slot_tail`]
-/// (`SDI(5) + SEM(5) + NOOP(1024) + PC(6) + BBS(3) = 1043 DW`, rounded to 1056).
+/// (`PC(6) + SEM(5) + NOOP(1024) + PC(6) + BBS(3) = 1044 DW`, rounded to 1056).
 pub const RING_TAIL_DWORDS: usize = 1056;
 /// Park slot command buffer length in DWords (`16 DW = 64 B` cacheline).
 pub const RING_PARK_DWORDS: usize = 16;
@@ -208,12 +210,15 @@ pub fn encode_ring_ccs_preamble(
 }
 
 /// Encode the persistent ring slot tail:
-/// 1. 64-bit `MI_STORE_DATA_IMM` (`force_write_completion_check = true`) writing `seq` into
-///    the Host SYSMEM completion mailbox.
+/// 1. Completion `PIPE_CONTROL` (`hdc + untyped_dp + dc_flush + pipe_control_flush + cs_stall`,
+///    `flush_llc = false`, `POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA`) writing 64-bit `seq` into
+///    the Host SYSMEM completion mailbox strictly after all prior EU/LSC `st.uc` PCIe stores and
+///    second-level batch commands reach global observation.
 /// 2. `MI_SEMAPHORE_WAIT` (`POLLING_MODE`, `>=`, PPGTT) strictly on `doorbell_vram` waiting
 ///    for `next_doorbell`.
-/// 3. `512 B` (`128` DWords) of `MI_NOOP` prefetch fence so DG2's CS command prefetcher cannot
-///    speculatively follow `MI_BATCH_BUFFER_START` into a recycled slot before doorbell wake.
+/// 3. `4 KiB` (`1024` DWords, one PPGTT page) of `MI_NOOP` prefetch fence so DG2's CS command
+///    prefetcher cannot speculatively follow `MI_BATCH_BUFFER_START` into a recycled slot before
+///    doorbell wake.
 /// 4. `PIPE_CONTROL` (`cs_stall` + command/state/constant/texture/VF/L3-RO invalidate +
 ///    `pipe_control_flush` + `QW_WRITE` post-sync to `doorbell_vram.scratch_gpu_va()`; on ring
 ///    wraparound (`flush_l3_on_wrap = true`, once per `RING_SLOTS` submits) also flushes HDC /
@@ -235,10 +240,14 @@ pub fn encode_ring_slot_tail(
     flush_l3_on_wrap: bool,
     out: &mut Vec<u32>,
 ) {
-    MiStoreDataImm {
-        dword_length: 3,
-        force_write_completion_check: true,
-        store_qword: 1,
+    PipeControl {
+        hdc_pipeline_flush_enable: true,
+        untyped_data_port_cache_flush_enable: true,
+        dc_flush_enable: true,
+        pipe_control_flush_enable: true,
+        command_streamer_stall_enable: true,
+        post_sync_operation: PipeControl::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA,
+        destination_address_type: PipeControl::DAT_PPGTT,
         address: completed_mailbox_host_va,
         immediate_data: seq,
         ..Default::default()
@@ -705,6 +714,7 @@ pub struct XePersistentRing {
     mailbox_completed_ptr: usize,
     last_activity_ns: Arc<AtomicU64>,
     epoch_start: Instant,
+    _vm_bind_guard: Arc<PreVmBindHook>,
     inner: Arc<Mutex<RingInner>>,
 }
 
@@ -791,6 +801,16 @@ impl XePersistentRing {
         if idle_timeout.is_some() {
             IdleReaper::global().register(&inner);
         }
+        let hook_inner = Arc::downgrade(&inner);
+        let vm_bind_guard: Arc<PreVmBindHook> = Arc::new(move || {
+            if let Some(ring_inner) = hook_inner.upgrade() {
+                let mut guard = ring_inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.armed.is_some() && !guard.batch_open {
+                    let _ = guard.park_locked();
+                }
+            }
+        });
+        device.register_pre_vm_bind_hook(Arc::downgrade(&vm_bind_guard));
         Ok(Self {
             device: device.clone(),
             queue_id,
@@ -799,6 +819,7 @@ impl XePersistentRing {
             mailbox_completed_ptr,
             last_activity_ns,
             epoch_start,
+            _vm_bind_guard: vm_bind_guard,
             inner,
         })
     }
