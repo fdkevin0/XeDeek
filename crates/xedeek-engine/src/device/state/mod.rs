@@ -8,15 +8,11 @@
 use std::borrow::Cow;
 
 use xedeek_core::arch::{AttnWindow, ModelPlan, ResidualSpec, ScheduleSpec, TokenMixerSpec};
-use xedeek_l0::{
-    ArenaAlloc, ArenaId, ComputeSink, DeviceArena, L0Context, L0Runtime, PinnedHostBuffer,
-};
+use xedeek_core::MemoryClass;
+use xedeek_l0::{ArenaAlloc, ArenaId, ComputeSink, DeviceArena, L0Context, PinnedHostBuffer};
 
-use crate::causal_target::{DevSlice, PrefixRestore};
-use crate::kv::nvme_cache::{
-    copy_dev_slice_d2h_chunked, copy_dev_slice_h2d_chunked, restore_arena_segments,
-    save_device_segments, NvmeStateCache, SegmentSrc,
-};
+use crate::causal_target::DevSlice;
+use crate::kv::nvme_cache::{copy_dev_slice_d2h_chunked, copy_dev_slice_h2d_chunked, SegmentSrc};
 use crate::kv::KV_PAGE_TOKENS;
 use crate::EngineError;
 
@@ -500,7 +496,8 @@ impl StateLayout {
 
     /// Materializes every descriptor into one contiguous Level Zero [`DeviceArena`].
     pub fn materialize(&self, ctx: &L0Context) -> Result<StateArena, EngineError> {
-        let (mut arena, allocs) = self.reserve_into_arena(DeviceArena::for_device(ctx))?;
+        let (mut arena, allocs) =
+            self.reserve_into_arena(DeviceArena::for_device_with_class(ctx, MemoryClass::L3ResidentState))?;
         arena.materialize(ctx)?;
         resolve_state_arena(self.clone(), arena, allocs)
     }
@@ -599,82 +596,6 @@ impl StateArena {
         self.arena.arena_id()
     }
 
-    /// Captures all snapshot segments for `slot` at `tokens.len()` under `mask` and writes them
-    /// asynchronously to the L2 NVMe `DirectBlockIo` prefix cache.
-    pub(crate) fn save_nvme_prefix_slot(
-        &self,
-        cache: &NvmeStateCache,
-        runtime: &mut L0Runtime,
-        stage: &mut PinnedHostBuffer,
-        slot: usize,
-        tokens: &[i32],
-        mask: SnapshotMask,
-    ) -> Result<(), EngineError> {
-        let snap = self.snapshot_segments(slot, tokens.len(), mask);
-        if snap.is_empty() {
-            return Ok(());
-        }
-        let srcs: Vec<SegmentSrc<'_>> = snap
-            .iter()
-            .map(|s| SegmentSrc::ArenaSlice {
-                arena: &self.arena,
-                slice: s.slice,
-                len: s.byte_len,
-            })
-            .collect();
-        save_device_segments(cache, runtime, stage, tokens, None, &srcs)
-    }
-
-    /// Restores the longest matching L2 NVMe `DirectBlockIo` prefix checkpoint into `slot`
-    /// using this arena's algebraic [`Self::snapshot_segments`] layout.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors restore_arena_segments operands for slot-scoped L2 NVMe restore"
-    )]
-    pub(crate) fn restore_nvme_prefix_slot(
-        &mut self,
-        cache: &NvmeStateCache,
-        runtime: &mut L0Runtime,
-        stage: &mut PinnedHostBuffer,
-        slot: usize,
-        prompt_ids: &[i32],
-        max_restore_tokens: usize,
-        need_logits: bool,
-        mask: SnapshotMask,
-    ) -> Result<Option<(PrefixRestore, Vec<i32>)>, EngineError> {
-        let Self {
-            arena,
-            layout,
-            slices,
-        } = self;
-        restore_arena_segments(
-            cache,
-            arena,
-            stage,
-            runtime,
-            prompt_ids,
-            max_restore_tokens,
-            need_logits,
-            |n_tok| {
-                let segs: Vec<(DevSlice, usize)> = layout
-                    .snapshot_segments(slot, n_tok, mask)
-                    .into_iter()
-                    .map(|s| {
-                        let desc = &layout.descriptors[s.descriptor_idx];
-                        let idx = if desc.per_slot { slot } else { 0 };
-                        let sl = slices
-                            .get(s.descriptor_idx)
-                            .and_then(|v| v.get(idx))
-                            .copied()
-                            .unwrap_or_else(DevSlice::null);
-                        (sl, s.byte_len)
-                    })
-                    .collect();
-                (!segs.is_empty()).then_some(segs)
-            },
-        )
-    }
-
     /// Looks up the materialized [`DevSlice`] for `(descriptor_idx, slot)`.
     #[must_use]
     pub fn slice(&self, descriptor_idx: usize, slot: usize) -> Option<DevSlice> {
@@ -691,20 +612,6 @@ impl StateArena {
                 .descriptors
                 .get(descriptor_idx)?
                 .reserved_bytes_per_slot,
-        )
-    }
-
-    /// Builds a [`SegmentSrc`] referencing `(descriptor_idx, slot)` for L2 NVMe saving.
-    #[must_use]
-    pub(crate) fn segment_src_slot(
-        &self,
-        descriptor_idx: usize,
-        slot: usize,
-    ) -> Option<SegmentSrc<'_>> {
-        self.segment_src_slot_len(
-            descriptor_idx,
-            slot,
-            self.slot_reserved_bytes(descriptor_idx)?,
         )
     }
 

@@ -23,8 +23,7 @@ use xedeek_engine::policy::{
 };
 use xedeek_engine::spec_decode::{parse_adaptive_k_mode, SpecDecodeConfig};
 use xedeek_engine::{
-    CausalTarget, ColdExpertBackingOverride, CompiledRunner, FlashNextLoadOptions, FlashNextRunner,
-    ManagedCausalEngine,
+    CausalTarget, ColdExpertBackingOverride, CompiledRunner, ManagedCausalEngine,
 };
 pub use xedeek_hf::is_supported_model_path;
 use xedeek_hf::sniffer::ModelSniffer;
@@ -40,52 +39,22 @@ use crate::calibrate::probe_sysfs_vram_and_driver;
 pub use crate::mock::{MockEngine, MockEngineConfig};
 pub use crate::traits::ManagedEngine;
 
-macro_rules! managed_engine_core {
-    () => {
-        fn as_inference_engine(self: Arc<Self>) -> Arc<dyn InferenceEngine> {
-            self
-        }
-        fn load_ms(&self) -> f64 {
-            Self::load_ms(self)
-        }
-        fn enter_idle(&self) -> std::result::Result<(), InferenceError> {
-            Self::enter_idle(self).map_err(|e| InferenceError::Execution(e.to_string()))
-        }
-        fn set_vocab_pieces(
-            &self,
-            vocab: Arc<Vec<Vec<u8>>>,
-        ) -> std::result::Result<(), InferenceError> {
-            Self::set_vocab_pieces(self, vocab)
-                .map_err(|e| InferenceError::Execution(e.to_string()))
-        }
-    };
-}
-
-impl ManagedEngine for FlashNextRunner {
-    managed_engine_core!();
-
-    fn profile_decode_ops(
-        &self,
-        prompt_ids: &[i32],
-        warmup_steps: usize,
-        measure_steps: usize,
-        measured_d2d_bw_gb_s: f64,
-    ) -> std::result::Result<Option<xedeek_engine::OpProfileReport>, InferenceError> {
-        Self::profile_decode_ops(
-            self,
-            prompt_ids,
-            warmup_steps,
-            measure_steps,
-            measured_d2d_bw_gb_s,
-        )
-        .map(Some)
-        .map_err(|e| InferenceError::Execution(e.to_string()))
-    }
-}
-
 impl<T: CausalTarget + 'static> ManagedEngine for ManagedCausalEngine<T> {
-    managed_engine_core!();
-
+    fn as_inference_engine(self: Arc<Self>) -> Arc<dyn InferenceEngine> {
+        self
+    }
+    fn load_ms(&self) -> f64 {
+        Self::load_ms(self)
+    }
+    fn enter_idle(&self) -> std::result::Result<(), InferenceError> {
+        Self::enter_idle(self).map_err(|e| InferenceError::Execution(e.to_string()))
+    }
+    fn set_vocab_pieces(
+        &self,
+        vocab: Arc<Vec<Vec<u8>>>,
+    ) -> std::result::Result<(), InferenceError> {
+        Self::set_vocab_pieces(self, vocab).map_err(|e| InferenceError::Execution(e.to_string()))
+    }
     fn profile_decode_ops(
         &self,
         prompt_ids: &[i32],
@@ -482,60 +451,74 @@ impl EngineBuildContext<'_> {
             cpu_threads,
             zero_host_kv: self.zero_host_kv,
             moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
-            moe_min_k: self.spec.moe_min_k.unwrap_or(2),
+            moe_min_k: self
+                .spec
+                .moe_min_k
+                .unwrap_or(if caps.supports_ple_quant { 0 } else { 2 }),
             load_mtp: self.effective_draft.is_some(),
             mtp_draft_k: self.spec.draft_k.map_or(3, |k| k.clamp(1, 3)),
             mtp_adaptive_k: self.spec_cfg.adaptive_k,
+            ple_quant: self.ple_quant,
+            cold_expert_spill_dir: Some(self.xdg.cache_dir.clone()),
+            cold_expert_backing: ColdExpertBackingOverride::parse_env(
+                std::env::var("XEDEEK_COLD_EXPERT_MMAP").ok().as_deref(),
+            ),
+            qsa_nvme_threshold_tokens: env_usize("XEDEEK_QSA_NVME_THRESHOLD_TOKENS"),
+            qsa_cold_window_pages: env_usize("XEDEEK_QSA_COLD_WINDOW_PAGES"),
             ..CompiledLoadOptions::default()
         }
     }
 
-    fn load_compiled(self, caps: EffectiveCapabilities) -> Result<Arc<dyn ManagedEngine>> {
+    fn load_compiled(
+        self,
+        family_label: &str,
+        caps: EffectiveCapabilities,
+    ) -> Result<Arc<dyn ManagedEngine>> {
         let (model_path, effective_draft, spec_cfg) =
             (self.model_path, self.effective_draft, self.spec_cfg);
         let opts = self.compiled_options(caps);
         Ok(match effective_draft {
             Some(dp) if caps.draft_support == DraftSupport::Eagle3OrDFlash2 => {
                 match detect_draft_family(dp).with_context(|| {
-                    format!("failed to inspect HuggingFace draft directory at {}", dp.display())
+                    format!(
+                        "failed to inspect HuggingFace draft directory at {}",
+                        dp.display()
+                    )
                 })? {
-                    HfDraftFamily::Eagle3 => Arc::new(CompiledRunner::load_with_eagle3(model_path, dp, &opts, spec_cfg)?),
-                    HfDraftFamily::DFlash2 => Arc::new(CompiledRunner::load_with_dflash2(model_path, dp, &opts, spec_cfg)?),
-                    other => bail!("unsupported dense draft family {other:?} at {} (expected EAGLE-3 or DFlash2)", dp.display()),
+                    HfDraftFamily::Eagle3 => Arc::new(CompiledRunner::load_with_eagle3(
+                        model_path, dp, &opts, spec_cfg,
+                    )?),
+                    HfDraftFamily::DFlash2 => Arc::new(CompiledRunner::load_with_dflash2(
+                        model_path, dp, &opts, spec_cfg,
+                    )?),
+                    other => bail!(
+                        "unsupported dense draft family {other:?} at {} (expected EAGLE-3 or DFlash2)",
+                        dp.display()
+                    ),
                 }
             }
+            Some(dp) if caps.draft_support == DraftSupport::EmbeddedMtpOnly => Arc::new(
+                CompiledRunner::load_with_spec(model_path, &opts, Some(dp), spec_cfg)
+                    .with_context(|| {
+                        format!(
+                            "failed to load {family_label} model from {}",
+                            model_path.display()
+                        )
+                    })?,
+            ),
             Some(_) if caps.draft_support == DraftSupport::EmbeddedMtp => {
                 Arc::new(CompiledRunner::load(model_path, &opts)?)
             }
-            Some(dp) => Arc::new(CompiledRunner::load_with_dflash2(model_path, dp, &opts, spec_cfg)?),
-            None => Arc::new(CompiledRunner::load(model_path, &opts)?),
+            Some(dp) => Arc::new(CompiledRunner::load_with_dflash2(
+                model_path, dp, &opts, spec_cfg,
+            )?),
+            None => Arc::new(CompiledRunner::load(model_path, &opts).with_context(|| {
+                format!(
+                    "failed to load {family_label} model from {}",
+                    model_path.display()
+                )
+            })?),
         })
-    }
-
-    fn flash_next_options(&self) -> FlashNextLoadOptions {
-        FlashNextLoadOptions {
-            weight_precision: self.weight_precision,
-            kernels_dir: self.kernels_dir.clone(),
-            ple_quant: self.ple_quant,
-            max_ctx: self.max_ctx,
-            vram_cap_bytes: self.vram_cap_bytes,
-            cpu_threads: self.cpu_threads,
-            vram_extra_reserve_bytes: self.draft_reserve,
-            kv_cache_dir: self.kv_cache_dir.clone(),
-            kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
-            kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
-            max_batch_size: self.max_batch_size,
-            cold_expert_spill_dir: Some(self.xdg.cache_dir.clone()),
-            cold_expert_backing: ColdExpertBackingOverride::parse_env(
-                std::env::var("XEDEEK_COLD_EXPERT_MMAP").ok().as_deref(),
-            ),
-            moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
-            moe_min_k: self.spec.moe_min_k.unwrap_or(0),
-            qsa_nvme_threshold_tokens: env_usize("XEDEEK_QSA_NVME_THRESHOLD_TOKENS"),
-            qsa_cold_window_pages: env_usize("XEDEEK_QSA_COLD_WINDOW_PAGES"),
-            zero_host_kv: self.zero_host_kv,
-            ..FlashNextLoadOptions::default()
-        }
     }
 
     fn load_route(
@@ -545,24 +528,7 @@ impl EngineBuildContext<'_> {
         caps: EffectiveCapabilities,
     ) -> Result<Arc<dyn ManagedEngine>> {
         match route {
-            EngineRoute::FlashNextSoL => {
-                let opts = self.flash_next_options();
-                Ok(Arc::new(
-                    FlashNextRunner::load_with_spec(
-                        self.model_path,
-                        &opts,
-                        self.effective_draft,
-                        self.spec_cfg,
-                    )
-                    .with_context(|| {
-                        format!(
-                            "failed to load {family_label} model from {}",
-                            self.model_path.display()
-                        )
-                    })?,
-                ))
-            }
-            EngineRoute::Compiled => self.load_compiled(caps),
+            EngineRoute::Compiled => self.load_compiled(family_label, caps),
         }
     }
 }
@@ -1387,7 +1353,7 @@ mod tests {
             .effective_capabilities(EngineRoute::Compiled);
         let fn_caps = ModelPlan::from_config(&ModelConfig::qwen38_flash_next())
             .expect("flash-next plan")
-            .effective_capabilities(EngineRoute::FlashNextSoL);
+            .effective_capabilities(EngineRoute::Compiled);
         let compiled_caps = caps_for_route(EngineRoute::Compiled);
 
         assert!(validate_draft("inkling", "Inkling-2-Mini", ink_caps, model, None).is_ok());
@@ -1459,7 +1425,9 @@ mod tests {
     #[test]
     fn validate_zero_host_kv_checks_plan_backend_support_and_nvme_dir() {
         let dir = Path::new("/tmp/xedeek-kv");
-        let fn_caps = caps_for_route(EngineRoute::FlashNextSoL);
+        let fn_caps = ModelPlan::from_config(&ModelConfig::qwen38_flash_next())
+            .expect("flash-next plan")
+            .effective_capabilities(EngineRoute::Compiled);
         let compiled_caps = caps_for_route(EngineRoute::Compiled);
         let nc_caps = EffectiveCapabilities {
             supports_zero_host_kv: false,

@@ -2,7 +2,7 @@
 //!
 //! Covers host preparation (`policy`, `kv::paged`, `kv::nvme`, `arena_upload`, `prefix_cache`,
 //! `spec_driver`) and heterogeneous Intel Arc Level Zero GPU + CPU MoE execution across
-//! `flash_next`, `compiled`, and offline `cpu_ref`.
+//! `compiled` and offline `cpu_ref`.
 //!
 //! # Example
 //!
@@ -32,8 +32,6 @@ pub(crate) mod arena_upload;
 pub(crate) mod causal_actor;
 pub(crate) mod causal_target;
 pub(crate) mod drafters;
-pub(crate) mod flash_next;
-pub(crate) mod flash_next_actor;
 #[path = "device/gdn.rs"]
 pub(crate) mod gdn;
 pub mod kv;
@@ -59,19 +57,14 @@ pub use models::{compiled, cpu_ref};
 
 pub use causal_actor::{CompiledRunner, ManagedCausalEngine};
 pub use causal_target::{
-    CausalTarget, CustomSpecOutput, DevSlice, ParityOutput, PrefixRestore, SpeculativeStats,
-    MAX_VERIFY_M,
+    CachedParityOutput, CausalTarget, CustomSpecOutput, CustomSpecRunOutcome, DevSlice,
+    ParityOutput, PrefixRestore, SpeculativeStats, MAX_VERIFY_M,
 };
 pub use drafters::qwen4_mtp::spec_decode;
-pub use flash_next::decode::{
-    forward_single_token, LogitReadout, SingleTokenDecodeOpts, SingleTokenPhase,
-};
-pub use flash_next::loader::load_flash_next_model;
-pub use flash_next::model_config_types::PrefillParityMode;
-pub use flash_next::model_types::{FlashNextLoadOptions, PleRamQuant};
-pub use flash_next::prefill::prefill_tokens;
-pub use flash_next::runtime_ops::reset_states;
-pub use flash_next_actor::FlashNextRunner;
+pub use models::compiled::ops::dhc_exec::{LogitReadout, SingleTokenDecodeOpts, SingleTokenPhase};
+pub use models::compiled::{CompiledEngine, CompiledLoadOptions, PrefillParityMode};
+pub use prefix_cache::{PrefixCacheProbe, PrefixCacheStats, RewindKeepConfig};
+pub use xedeek_hf::PleRamQuant;
 pub use kv::dc_box::{
     compact_sparse_page_table, expand_and_coalesce_spans, select_pages_dual_channel, BankId,
     CoalescedPageRun, CoalescedSpanPlan, ColdBlockKey, ColdBlockRequest, CompactedSparsePageTable,
@@ -101,8 +94,9 @@ pub use policy::{
     compute_auto_vram_cap_bytes, plan_nonuniform_hot_caps, CALIBRATED_MIN_VRAM_RESERVE_BYTES,
     DEFAULT_VRAM_HEADROOM_BYTES, MIN_VRAM_DRIVER_RESERVE_BYTES, QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS,
 };
-pub use prefix_cache::RewindKeepConfig;
-pub use spec_driver::{CoupledSampler, CoupledSamplingMode, PenaltyHistoryRing, Philox4x32};
+pub use spec_driver::{
+    CoupledSampler, CoupledSamplingMode, PenaltyHistoryRing, Philox4x32, SpecContinuation,
+};
 pub use telemetry::{OpClass, OpProfileEntry, OpProfileReport, PleCacheStats};
 
 use crate::kv::KvError;

@@ -41,8 +41,12 @@ macro_rules! dispatch_ctx {
         args!(CompiledDispatchCtx; catalog: &$s.catalog, cfg: &$s.cfg, weight_arena: &mut $s.weight_arena,
             state_arena: &$s.state_arena, ws_arena: &mut $s.ws_arena, norm_weights: &$s.norm_weights,
             wide_conns: &$s.wide_conns, wide_readout_w: $s.wide_readout_w,
+            dhc_hc: &$s.dhc_hc, dhc_final: $s.dhc_final, dhc_exec: super::DhcExecFlags::default(),
+            gdn_rec_alt_addr: $s.gdn_rec_alt.as_ref().map_or(0, DeviceBuffer::device_addr),
+            gdn_rec_swapped: $s.gdn_rec_swapped,
             layers: &$s.layers, kv: $s.kv_store.view($addrs.page_table),
-            gdn_planes: $s.planes.gdn, gdp_planes: &$s.planes.gdp, dsa_planes: &$s.planes.dsa,
+            gdn_planes: $s.planes.gdn, qsa_k_idx_planes: &$s.planes.qsa_k_idx,
+            gdp_planes: &$s.planes.gdp, dsa_planes: &$s.planes.dsa,
             ws: &$s.ws, nvfp4_seq: $s.nvfp4_seq.as_ref(), addrs: $addrs,
             sparse_overrides: $s.cache.dc_box.as_ref().map_or(SparseOverrideSource::None, SparseOverrideSource::DcBox),
             pad_k: $s.pad_k, prefill_chunk_m: $s.prefill_chunk_m, batch: $batch, lm_mode: $lm,
@@ -528,6 +532,25 @@ impl CompiledEngine {
         (compute_last, want_logits, capture_aux): (bool, bool, bool),
         pass: MoePass,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
+        if self.program.is_dhc() {
+            return if pass == MoePass::Prefill {
+                self.prefill_dhc_chunk_slot(slot, tokens, pos_start, compute_last, want_logits)
+            } else {
+                self.forward_dhc_single_token_slot(
+                    slot,
+                    tokens[0],
+                    pos_start,
+                    super::ops::dhc_exec::SingleTokenDecodeOpts {
+                        readout: super::ops::dhc_exec::LogitReadout::from_flags(
+                            compute_last,
+                            want_logits,
+                        ),
+                        phase: super::ops::dhc_exec::SingleTokenPhase::Decode,
+                        allow_eplb: pass != MoePass::DecodeNoEplb,
+                    },
+                )
+            };
+        }
         let m = tokens.len();
         if m == 0
             || m > self.prefill_chunk_m
@@ -1052,6 +1075,9 @@ impl CompiledEngine {
         out_vals: &mut [f32],
         out_ids: &mut [i32],
     ) -> Result<(), EngineError> {
+        if self.program.is_dhc() {
+            return self.forward_dhc_batch_decode(slots, tokens, positions, out_vals, out_ids);
+        }
         let b = slots.len();
         if b == 0
             || b > self.max_slots

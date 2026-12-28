@@ -13,8 +13,6 @@ mod packs;
 mod waves;
 
 pub(crate) use cold::{populate_slot_table, HotExpertSlices};
-#[cfg(test)]
-pub(crate) use executor::SwapExecMode;
 pub(crate) use executor::{MoeExecutor, RouteProbe};
 pub(crate) use kernels::{
     dispatch_grouped_moe_pair, dispatch_resident_packed_moe, GroupedMoeDispatch, GroupedMoeIo,
@@ -35,8 +33,6 @@ pub(crate) use meta::{
     build_batch_hot_meta_dev, build_prefill_hot_meta_dev, resident_prefill_max_groups,
     MoeMetaTarget, MoePass,
 };
-#[cfg(test)]
-pub(crate) use packs::SIZEOF_ROUTED_PACK;
 pub(crate) use packs::{
     moe_meta_bytes, DispatchPack, RoutedPack, DEV_HOT_META_SIZE_BYTES, LBL_WINDOW_TOKENS,
     SIZEOF_BATCH_ROUTED_PACK, SIZEOF_MOE_BATCH_META, SIZEOF_PREFILL_MOE_META,

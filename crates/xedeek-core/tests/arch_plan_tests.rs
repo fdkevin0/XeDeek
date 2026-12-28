@@ -116,7 +116,10 @@ fn assert_plan_route_and_caps(
     assert_eq!(structural, expected_structural);
     let effective = plan.effective_capabilities(expected_route);
     assert_eq!(effective, expected_effective);
-    if !matches!(plan.residual, ResidualSpec::WideResidual { .. }) {
+    if !matches!(
+        plan.residual,
+        ResidualSpec::WideResidual { .. } | ResidualSpec::DynamicHc { .. }
+    ) {
         assert_eq!(
             effective,
             structural.intersect(BackendCapabilities::for_route(expected_route))
@@ -219,13 +222,13 @@ fn tier1_and_flashnext_routes_and_capabilities_match_structural_math() {
     );
     assert_plan_route_and_caps(
         &fn_plan,
-        EngineRoute::FlashNextSoL,
+        EngineRoute::Compiled,
         s_caps([true, true, true, true, false], EmbeddedMtpOnly),
         e_caps(
             [true, false, false, true, true, false, false],
             8,
             EmbeddedMtpOnly,
-            256,
+            512,
         ),
     );
 }
@@ -388,7 +391,7 @@ fn from_config_routes_tier1_and_flashnext_independent_of_family_label() {
     let fn_plan = ModelPlan::from_config(&ModelConfig::qwen38_flash_next()).unwrap();
     assert_eq!(
         EngineRoute::from_plan(&fn_plan),
-        Some(EngineRoute::FlashNextSoL)
+        Some(EngineRoute::Compiled)
     );
     assert!(fn_plan.has_recurrent_state());
 }

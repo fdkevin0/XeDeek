@@ -1,5 +1,5 @@
 //! Lock-fast read-only prefix-cache probe shared between [`super::PrefixCacheManager`]
-//! and [`crate::FlashNextRunner`] without blocking on the `xedeek-gpu` actor thread.
+//! and [`crate::CompiledRunner`] without blocking on the `xedeek-gpu` actor thread.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -22,7 +22,7 @@ struct L1ProbeState {
 
 /// Non-blocking, read-only view of L1 VRAM residency + L2 NVMe index for pre-querying
 /// prefix match lengths before running CPU ViT encoding.
-pub(crate) struct PrefixCacheProbe {
+pub struct PrefixCacheProbe {
     l1: Mutex<L1ProbeState>,
     nvme: NvmeStateCache,
     plan: PrefillPlan,

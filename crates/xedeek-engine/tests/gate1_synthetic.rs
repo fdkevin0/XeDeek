@@ -4,7 +4,7 @@ mod common;
 
 use common::{generate_synthetic_fixture, kernels_dir, run_generate_greedy};
 use serde::Deserialize;
-use xedeek_engine::{FlashNextLoadOptions, FlashNextRunner};
+use xedeek_engine::{CompiledLoadOptions, CompiledRunner};
 
 #[derive(Debug, Deserialize)]
 struct GoldenJson {
@@ -38,7 +38,7 @@ fn verify_mode_and_streaming(moe_quant: &str, hot_cap: usize, chunk_m: usize) {
     let golden: GoldenJson =
         serde_json::from_slice(&std::fs::read(&golden_path).expect("read golden"))
             .expect("parse golden json");
-    let opts = FlashNextLoadOptions {
+    let opts = CompiledLoadOptions {
         weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         kernels_dir: kernels_dir(),
         max_ctx: 256,
@@ -50,9 +50,9 @@ fn verify_mode_and_streaming(moe_quant: &str, hot_cap: usize, chunk_m: usize) {
         prefill_chunk_m: chunk_m,
         pcie_miss_cap: 16,
         vram_extra_reserve_bytes: 0,
-        ..FlashNextLoadOptions::default()
+        ..CompiledLoadOptions::default()
     };
-    let runner = FlashNextRunner::load(&hf_dir, &opts).expect("load synthetic Flash-Next runner");
+    let runner = CompiledRunner::load(&hf_dir, &opts).expect("load synthetic Flash-Next runner");
     let parity = runner
         .forward_greedy_parity(&golden.prompt_ids, golden.generated_ids.len())
         .expect("forward_greedy_parity");

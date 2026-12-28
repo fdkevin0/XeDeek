@@ -16,15 +16,15 @@ use super::super::dflash2::loader::{DFLASH2_TOPK, DFLASH2_TOPK_BLOCKS};
 use crate::arena_upload::{define_arena_workspace, run_two_pass, ArenaLayout, WeightPass};
 use crate::causal_target::{
     cpu_moe_fmt_to_expert_quant, tensor_dtype_cpu_moe_fmt, upload_bytes_arena, with_upload_ring,
-    ExpertByteLens, ExpertQuant, MAX_VERIFY_M,
-};
-use crate::flash_next::loader::layers::{load_dhc_pass, load_qsa_layer_pass};
-use crate::flash_next::model_types::{
-    DevSlice, DynamicHcDeviceWeights, HcLayerWeights, LayerDeviceWeights, TokenMixerDeviceWeights,
+    DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M,
 };
 use crate::kv::paged::KvPageLayout;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::model_loader::load_shared_expert_pass;
+use crate::models::compiled::loader::dhc::{load_dhc_pass, load_qsa_layer_pass};
+use crate::models::compiled::{
+    DynamicHcDeviceWeights, HcLayerWeights, PackedMoeLayerWeights, QsaLayerDeviceWeights,
+};
 use crate::moe::{
     load_routed_experts_pass, ExpertSeedPolicy, HotExpertSlices, LayerColdBank, OwnedLayerExperts,
     RoutedExpertPassSpec, DEV_HOT_META_SIZE_BYTES, GPU_VERIFY_TOPK, SIZEOF_BATCH_ROUTED_PACK,
@@ -50,6 +50,14 @@ pub(crate) const fn effective_mtp_kv_ctx(model_max_ctx: usize) -> usize {
     }
 }
 
+/// 1-layer QSA + DHC + Packed MoE weights owned by [`Qwen4MtpRunner`].
+pub(crate) struct MtpLayerWeights {
+    pub(crate) attn_hc: HcLayerWeights,
+    pub(crate) mlp_hc: HcLayerWeights,
+    pub(crate) qsa: QsaLayerDeviceWeights,
+    pub(crate) moe: PackedMoeLayerWeights,
+}
+
 /// All GPU weights and host vocab map loaded directly from Qwen4 Native MTP HF weights.
 pub(crate) struct MtpDeviceWeights {
     pub(crate) weight_arena: DeviceArena,
@@ -57,7 +65,7 @@ pub(crate) struct MtpDeviceWeights {
     pub(crate) pre_fc_norm: [DevSlice; 2],
     /// `[fc_embed, fc_hidden]`.
     pub(crate) fc: [LinearWeight; 2],
-    pub(crate) layer: LayerDeviceWeights,
+    pub(crate) layer: MtpLayerWeights,
     pub(crate) final_dhc: DynamicHcDeviceWeights,
     pub(crate) d_slot_table: DevSlice,
     /// Host-CPU routed expert bank (`180B+` offload; `None` when GPU-resident).
@@ -221,7 +229,7 @@ fn load_mtp_layer_pass(
     cfg: &ModelConfig,
     moe_quants: [ExpertQuant; 2],
     gpu_experts: bool,
-) -> Result<(LayerDeviceWeights, DevSlice, Option<OwnedLayerExperts>), EngineError> {
+) -> Result<(MtpLayerWeights, DevSlice, Option<OwnedLayerExperts>), EngineError> {
     let (h, num_e, ld) = (
         cfg.hidden_size as usize,
         cfg.moe.num_experts as usize,
@@ -243,14 +251,16 @@ fn load_mtp_layer_pass(
     let (hot_experts, d_slot_table, host_experts) =
         load_mtp_experts_pass(p, cfg, moe_quants, gpu_experts)?;
     Ok((
-        LayerDeviceWeights {
+        MtpLayerWeights {
             attn_hc,
             mlp_hc,
-            mixer: TokenMixerDeviceWeights::Qsa(qsa),
-            shared_expert,
-            router_w,
-            router_bias,
-            hot_experts,
+            qsa,
+            moe: PackedMoeLayerWeights {
+                router_w,
+                router_bias,
+                shared_expert,
+                hot_experts,
+            },
         },
         d_slot_table,
         host_experts,

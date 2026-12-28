@@ -1,17 +1,17 @@
-//! GPU/host prefix state D2H snapshot capture and H2D restoration.
+//! Generic GPU/host prefix state D2H snapshot capture and H2D restoration over
+//! [`crate::state::StateArena`] segments plus optional external `Paged`/`Tiered` KV caches.
 
 use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Result, L0Runtime, PinnedHostBuffer};
 use xedeek_runtime::api::MultimodalSpanKey;
 
 use super::store::{
-    compute_state_layout, compute_state_layout_with_qsa_pages, ColdExtentCapture, HostCacheMeta,
-    LayerOffsets, PrefixCacheHost, PrefixSnapshot, StagedPayload, StagedSnapshot, StateLayout,
-    SKETCH_TOP_K,
+    compute_state_layout, compute_state_layout_with_kv_pages, ColdExtentCapture, ExternalKvKind,
+    ExternalKvTransfer, HostCacheMeta, LayerOffsets, PrefixCacheHost, PrefixSnapshot,
+    StagedPayload, StagedSnapshot, StateLayout, SKETCH_TOP_K,
 };
 use crate::causal_target::{align64, DevSlice};
 use crate::kv::nvme::ColdBoxDirectory;
 use crate::kv::nvme_cache::{copy_dev_slice_h2d_chunked, copy_host_to_dev_at_chunked};
-use crate::kv::paged::kv_page_byte_strides;
 use crate::kv::KV_PAGE_TOKENS;
 use crate::EngineError;
 
@@ -70,26 +70,29 @@ impl KvPairPlan<'_> {
     }
 }
 
-fn kv_page_dims(
-    meta: HostCacheMeta<'_>,
-    layout: StateLayout,
+fn tiered_kv_dims(
+    meta: HostCacheMeta,
+    layout: &StateLayout,
     skip_vram: bool,
 ) -> (usize, usize, usize, usize, usize) {
-    let (page_k, page_s) = kv_page_byte_strides(
-        meta.kv_quant,
-        meta.config.num_key_value_heads as usize,
-        meta.config.head_dim as usize,
-    );
+    let ExternalKvKind::Tiered {
+        page_k_bytes,
+        page_s_bytes,
+        ..
+    } = meta.external_kv
+    else {
+        return (0, 0, 0, 0, 0);
+    };
     let vram_pages = meta
-        .qsa_vram_cap_tokens
+        .vram_kv_cap_tokens
         .div_ceil(KV_PAGE_TOKENS)
-        .min(layout.qsa_num_pages);
+        .min(layout.kv_num_pages);
     let (vk, vs) = if skip_vram {
         (0, 0)
     } else {
-        (vram_pages * page_k, vram_pages * page_s)
+        (vram_pages * page_k_bytes, vram_pages * page_s_bytes)
     };
-    (vram_pages, page_k, page_s, vk, vs)
+    (vram_pages, page_k_bytes, page_s_bytes, vk, vs)
 }
 
 struct D2hBatch<'a> {
@@ -235,35 +238,9 @@ fn restore_kv_pair_vram(
     })
 }
 
-fn calc_stage_d2h_bytes(
-    qsa_k_idx: &[DevSlice],
-    has_ple: bool,
-    layout: StateLayout,
-    vram_k_b: usize,
-    vram_s_b: usize,
-) -> usize {
-    let kv_b = if vram_k_b > 0 {
-        2 * align64(vram_k_b)
-    } else {
-        0
-    } + if vram_s_b > 0 {
-        2 * align64(vram_s_b)
-    } else {
-        0
-    };
-    let idx_b = align64(layout.qsa_idx_bytes_per_layer);
-    let layers_b: usize = qsa_k_idx
-        .iter()
-        .map(|k| kv_b + usize::from(k.addr() != 0 && layout.qsa_idx_bytes_per_layer > 0) * idx_b)
-        .sum();
-    align64(layout.gdn_conv_bytes)
-        + align64(layout.gdn_rec_bytes)
-        + layers_b
-        + usize::from(has_ple && layout.ple_hist_bytes > 0) * align64(layout.ple_hist_bytes)
-}
-
-struct QsaXferCtx<'a> {
-    layout: StateLayout,
+struct TieredXferCtx<'a> {
+    kv_k_len: usize,
+    kv_s_len: usize,
     page_k_b: usize,
     page_s_b: usize,
     vram_k_b: usize,
@@ -274,9 +251,9 @@ struct QsaXferCtx<'a> {
     s_plan: KvPairPlan<'a>,
 }
 
-impl<'a> QsaXferCtx<'a> {
+impl<'a> TieredXferCtx<'a> {
     fn new(
-        layout: StateLayout,
+        layout: &StateLayout,
         page_table: &'a [i32],
         use_paged: bool,
         (vram_pages, page_k_b, page_s_b, vram_k_b, vram_s_b): (usize, usize, usize, usize, usize),
@@ -290,57 +267,47 @@ impl<'a> QsaXferCtx<'a> {
             use_paged,
         };
         Self {
-            layout,
+            kv_k_len: layout.kv_k_bytes_per_layer,
+            kv_s_len: layout.kv_s_bytes_per_layer,
             page_k_b,
             page_s_b,
             vram_k_b,
             vram_s_b,
             host_start_page,
-            host_pages: layout.qsa_num_pages.saturating_sub(host_start_page),
+            host_pages: layout.kv_num_pages.saturating_sub(host_start_page),
             k_plan: mk(page_k_b, vram_k_b),
             s_plan: mk(page_s_b, vram_s_b),
         }
     }
 }
 
-fn stage_one_qsa_layer_d2h<H: PrefixCacheHost>(
+fn stage_one_tiered_layer_d2h<H: PrefixCacheHost>(
     batch: &mut D2hBatch<'_>,
     host: &mut H,
     slot: usize,
-    ctx: &QsaXferCtx<'_>,
-    (qi, k_idx, lo): (usize, DevSlice, &LayerOffsets),
+    ctx: &TieredXferCtx<'_>,
+    (qi, lo): (usize, &LayerOffsets),
 ) -> Result<(), EngineError> {
-    let (k_len, s_len) = (
-        ctx.layout.qsa_k_bytes_per_layer,
-        ctx.layout.qsa_s_bytes_per_layer,
-    );
     {
-        let (rt, arena, kv_layers) = host.state_transfer_mut();
-        let kv = &kv_layers[qi];
-        batch.queue_kv_pair_vram(rt, (&kv.k_pages, &kv.v_pages), &ctx.k_plan, (lo.k, lo.v))?;
-        batch.queue_kv_pair_vram(
-            rt,
-            (&kv.k_scales, &kv.v_scales),
-            &ctx.s_plan,
-            (lo.k_scales, lo.v_scales),
-        )?;
-        if let Some(idx_off) = lo.k_idx {
-            batch.queue_slice(
+        let (rt, _, ext) = host.state_transfer_mut();
+        if let ExternalKvTransfer::Tiered(kv_layers) = ext {
+            let kv = &kv_layers[qi];
+            batch.queue_kv_pair_vram(rt, (&kv.k_pages, &kv.v_pages), &ctx.k_plan, (lo.k, lo.v))?;
+            batch.queue_kv_pair_vram(
                 rt,
-                arena,
-                k_idx,
-                idx_off,
-                ctx.layout.qsa_idx_bytes_per_layer,
+                (&kv.k_scales, &kv.v_scales),
+                &ctx.s_plan,
+                (lo.k_scales, lo.v_scales),
             )?;
         }
     }
-    if k_len > ctx.vram_k_b || s_len > ctx.vram_s_b {
+    if ctx.kv_k_len > ctx.vram_k_b || ctx.kv_s_len > ctx.vram_s_b {
         host.read_host_kv_overflow(
             slot,
             qi,
             (ctx.host_start_page, ctx.host_pages),
             (ctx.page_k_b, ctx.page_s_b),
-            (ctx.vram_k_b, k_len, ctx.vram_s_b, s_len),
+            (ctx.vram_k_b, ctx.kv_k_len, ctx.vram_s_b, ctx.kv_s_len),
             |k, v, ks, vs| {
                 if !k.is_empty() {
                     batch.push_host(lo.k + ctx.vram_k_b, k);
@@ -394,7 +361,7 @@ fn stage_cold_hot_spans_d2h<H: PrefixCacheHost>(
     )
 }
 
-/// Captures GPU/host state of `slot` into `stage` via a single batched BCS D2H `synchronize()`.
+/// Captures GPU/host state of `slot` into `stage` via batched BCS D2H `synchronize()`.
 pub(crate) fn stage_snapshot_d2h_slot<H: PrefixCacheHost>(
     host: &mut H,
     slot: usize,
@@ -405,56 +372,63 @@ pub(crate) fn stage_snapshot_d2h_slot<H: PrefixCacheHost>(
 ) -> Result<StagedSnapshot, EngineError> {
     let cold_cap = host.capture_cold_extents(slot, tokens.len())?;
     let layout = match cold_cap.as_ref() {
-        Some(cap) => compute_state_layout_with_qsa_pages(host, tokens.len(), cap.hot_pages_count()),
+        Some(cap) => compute_state_layout_with_kv_pages(host, tokens.len(), cap.hot_pages_count()),
         None => compute_state_layout(host, tokens.len()),
     };
     let (meta, sm) = (host.cache_meta(), host.slot_meta(slot));
     let skip_vram = sm.migrated || cold_cap.is_some();
-    let dims = kv_page_dims(meta, layout, skip_vram);
-    let (has_ple, migrated, use_paged_vram) = (meta.has_ple, sm.migrated, sm.use_paged_vram);
+    let dims = tiered_kv_dims(meta, &layout, skip_vram);
+    let ext_kv_kind = meta.external_kv;
+    let (migrated, use_paged_vram, slot_tok_hist) = (sm.migrated, sm.use_paged_vram, sm.tok_hist);
     let page_table = if use_paged_vram && !skip_vram {
         sm.page_table.to_vec()
     } else {
         Vec::new()
     };
-    let d2h_bytes = calc_stage_d2h_bytes(sm.qsa_k_idx, has_ple, layout, dims.3, dims.4);
-    let (gdn_conv, gdn_rec, ple_hist, slot_tok_hist) = (
-        sm.gdn_conv_all,
-        sm.gdn_rec_all,
-        sm.ple_conv_hist,
-        sm.tok_hist,
-    );
-    let qsa_layers: Vec<(usize, DevSlice)> = sm.qsa_k_idx.iter().copied().enumerate().collect();
-    let offs = layout.offsets(qsa_layers.iter().map(|(_, k_idx)| k_idx.addr() != 0));
+    let arena_segs = host.arena_snapshot_segments(slot, tokens.len());
+    let offs = layout.offsets();
+    let tiered_vram_b = layout.external_kv_layers
+        * (if dims.3 > 0 { 2 * align64(dims.3) } else { 0 }
+            + if dims.4 > 0 { 2 * align64(dims.4) } else { 0 });
+    let paged_b = offs.paged_kv.map_or(0, |(_, len)| len);
+    let d2h_bytes = layout.arena_total_bytes + tiered_vram_b + paged_b;
 
     let payload = if let Some(cap) = cold_cap.as_ref().filter(|_| d2h_bytes == 0) {
         let mut assembled = vec![0u8; layout.total_bytes];
-        for (&(qi, _), lo) in qsa_layers.iter().zip(&offs.layers) {
+        for (qi, lo) in offs.layers.iter().enumerate() {
             stage_cold_hot_spans_d2h(host, slot, qi, (dims.1, dims.2), cap, lo, |off, data| {
                 assembled[off..off + data.len()].copy_from_slice(data);
             })?;
         }
         StagedPayload::Assembled(assembled)
     } else {
-        if slot == 0 && layout.gdn_rec_bytes > 0 {
+        if slot == 0 && !arena_segs.is_empty() {
             host.sync_gdn_rec_to_primary()?;
         }
-        let stage_buf = ensure_stage_buf(stage, host.state_transfer_mut().0, d2h_bytes.max(4096))?;
+        let stage_want = match ext_kv_kind {
+            ExternalKvKind::Paged { bytes_per_page } => d2h_bytes.max(bytes_per_page),
+            _ => d2h_bytes,
+        };
+        let stage_buf = ensure_stage_buf(stage, host.state_transfer_mut().0, stage_want.max(4096))?;
         if d2h_bytes > 0 || migrated {
             host.state_transfer_mut().0.compute()?.synchronize()?;
         }
         let mut batch = D2hBatch::new(stage_buf, layout.total_bytes);
-        {
+        if !arena_segs.is_empty() {
             let (rt, arena, _) = host.state_transfer_mut();
-            batch.queue_slice(rt, arena, gdn_conv, offs.gdn_conv, layout.gdn_conv_bytes)?;
-            batch.queue_slice(rt, arena, gdn_rec, offs.gdn_rec, layout.gdn_rec_bytes)?;
+            for (seg, &(off, len)) in arena_segs.iter().zip(&offs.arena) {
+                batch.queue_slice(rt, arena, seg.slice, off, len)?;
+            }
         }
-        if let Some(cap) = cold_cap.as_ref() {
-            for (&(qi, k_idx), lo) in qsa_layers.iter().zip(&offs.layers) {
-                if let Some(idx_off) = lo.k_idx {
-                    let (rt, arena, _) = host.state_transfer_mut();
-                    batch.queue_slice(rt, arena, k_idx, idx_off, layout.qsa_idx_bytes_per_layer)?;
-                }
+        if let Some((kv_off, _)) = offs.paged_kv {
+            batch.flush_stage(host.state_transfer_mut().0)?;
+            let (rt, _, ext) = host.state_transfer_mut();
+            if let ExternalKvTransfer::Paged(kv) = ext {
+                let bytes = kv.capture_slot_pages_d2h(slot, rt.compute()?, batch.st, tokens.len())?;
+                batch.push_host(kv_off, &bytes);
+            }
+        } else if let Some(cap) = cold_cap.as_ref() {
+            for (qi, lo) in offs.layers.iter().enumerate() {
                 stage_cold_hot_spans_d2h(
                     host,
                     slot,
@@ -465,16 +439,12 @@ pub(crate) fn stage_snapshot_d2h_slot<H: PrefixCacheHost>(
                     |off, data| batch.push_host(off, data),
                 )?;
             }
-        } else {
+        } else if !offs.layers.is_empty() {
             let host_start = if migrated { 0 } else { dims.0 };
-            let qsa_ctx = QsaXferCtx::new(layout, &page_table, use_paged_vram, dims, host_start);
-            for (&(qi, k_idx), lo) in qsa_layers.iter().zip(&offs.layers) {
-                stage_one_qsa_layer_d2h(&mut batch, host, slot, &qsa_ctx, (qi, k_idx, lo))?;
+            let qsa_ctx = TieredXferCtx::new(&layout, &page_table, use_paged_vram, dims, host_start);
+            for (qi, lo) in offs.layers.iter().enumerate() {
+                stage_one_tiered_layer_d2h(&mut batch, host, slot, &qsa_ctx, (qi, lo))?;
             }
-        }
-        if has_ple {
-            let (rt, arena, _) = host.state_transfer_mut();
-            batch.queue_slice(rt, arena, ple_hist, offs.ple_hist, layout.ple_hist_bytes)?;
         }
         batch.finish(host.state_transfer_mut().0)?
     };
@@ -491,92 +461,51 @@ pub(crate) fn stage_snapshot_d2h_slot<H: PrefixCacheHost>(
     })
 }
 
-fn restore_qsa_k_idx_slice<H: PrefixCacheHost>(
-    host: &mut H,
-    stage_buf: &mut PinnedHostBuffer,
-    k_idx: DevSlice,
-    buf: &[u8],
-    idx_off: usize,
-    idx_bytes: usize,
-) -> Result<(), EngineError> {
-    let copy_b = idx_bytes.min(k_idx.alloc_bytes());
-    let (rt, arena, _) = host.state_transfer_mut();
-    if copy_b > 0 {
-        copy_dev_slice_h2d_chunked(
-            arena,
-            rt.compute()?,
-            k_idx,
-            &buf[idx_off..idx_off + copy_b],
-            stage_buf,
-        )?;
-    }
-    if k_idx.alloc_bytes() > copy_b {
-        let list = rt.compute()?;
-        k_idx
-            .offset_bytes(copy_b)
-            .fill_zero(arena, list, k_idx.alloc_bytes() - copy_b)?;
-        list.synchronize()?;
-    }
-    Ok(())
-}
-
-fn restore_one_qsa_layer<H: PrefixCacheHost>(
+fn restore_one_tiered_layer<H: PrefixCacheHost>(
     host: &mut H,
     slot: usize,
     stage_buf: &mut PinnedHostBuffer,
     buf: &[u8],
-    ctx: &QsaXferCtx<'_>,
-    (qi, k_idx, lo): (usize, DevSlice, &LayerOffsets),
+    ctx: &TieredXferCtx<'_>,
+    (qi, lo): (usize, &LayerOffsets),
 ) -> Result<(), EngineError> {
-    let (k_len, s_len) = (
-        ctx.layout.qsa_k_bytes_per_layer,
-        ctx.layout.qsa_s_bytes_per_layer,
-    );
     {
-        let (rt, _, kv_layers) = host.state_transfer_mut();
-        let kv = &mut kv_layers[qi];
-        restore_kv_pair_vram(
-            rt,
-            stage_buf,
-            (&mut kv.k_pages, &mut kv.v_pages),
-            buf,
-            &ctx.k_plan,
-            (lo.k, lo.v),
-        )?;
-        restore_kv_pair_vram(
-            rt,
-            stage_buf,
-            (&mut kv.k_scales, &mut kv.v_scales),
-            buf,
-            &ctx.s_plan,
-            (lo.k_scales, lo.v_scales),
-        )?;
+        let (rt, _, ext) = host.state_transfer_mut();
+        if let ExternalKvTransfer::Tiered(kv_layers) = ext {
+            let kv = &mut kv_layers[qi];
+            restore_kv_pair_vram(
+                rt,
+                stage_buf,
+                (&mut kv.k_pages, &mut kv.v_pages),
+                buf,
+                &ctx.k_plan,
+                (lo.k, lo.v),
+            )?;
+            restore_kv_pair_vram(
+                rt,
+                stage_buf,
+                (&mut kv.k_scales, &mut kv.v_scales),
+                buf,
+                &ctx.s_plan,
+                (lo.k_scales, lo.v_scales),
+            )?;
+        }
     }
-    if k_len > ctx.vram_k_b || s_len > ctx.vram_s_b {
+    if ctx.kv_k_len > ctx.vram_k_b || ctx.kv_s_len > ctx.vram_s_b {
         host.write_host_kv_overflow(
             slot,
             qi,
             (
                 ctx.vram_k_b / ctx.page_k_b,
-                k_len.saturating_sub(ctx.vram_k_b) / ctx.page_k_b,
+                ctx.kv_k_len.saturating_sub(ctx.vram_k_b) / ctx.page_k_b,
             ),
             (ctx.vram_k_b, ctx.vram_s_b),
             [
-                &buf[lo.k + ctx.vram_k_b..lo.k + k_len],
-                &buf[lo.v + ctx.vram_k_b..lo.v + k_len],
-                &buf[lo.k_scales + ctx.vram_s_b..lo.k_scales + s_len],
-                &buf[lo.v_scales + ctx.vram_s_b..lo.v_scales + s_len],
+                &buf[lo.k + ctx.vram_k_b..lo.k + ctx.kv_k_len],
+                &buf[lo.v + ctx.vram_k_b..lo.v + ctx.kv_k_len],
+                &buf[lo.k_scales + ctx.vram_s_b..lo.k_scales + ctx.kv_s_len],
+                &buf[lo.v_scales + ctx.vram_s_b..lo.v_scales + ctx.kv_s_len],
             ],
-        )?;
-    }
-    if let Some(idx_off) = lo.k_idx {
-        restore_qsa_k_idx_slice(
-            host,
-            stage_buf,
-            k_idx,
-            buf,
-            idx_off,
-            ctx.layout.qsa_idx_bytes_per_layer,
         )?;
     }
     Ok(())
@@ -636,32 +565,26 @@ pub(crate) fn restore_snapshot_slot<H: PrefixCacheHost>(
     } = snap;
     let buf = state_bytes.as_slice();
     let (meta, sm) = (host.cache_meta(), host.slot_meta(slot));
-    let has_ple = meta.has_ple;
     let is_cold = cold_mount.is_some();
     let restore_to_host =
-        is_cold || (sm.has_host_sparse_kv && tokens.len() > meta.qsa_vram_cap_tokens);
-    let dims = kv_page_dims(meta, layout, restore_to_host);
-    let (gdn_conv, gdn_rec, ple_hist) = (sm.gdn_conv_all, sm.gdn_rec_all, sm.ple_conv_hist);
-    let qsa_layers: Vec<(usize, DevSlice)> = sm.qsa_k_idx.iter().copied().enumerate().collect();
-    let offs = layout.offsets(qsa_layers.iter().map(|(_, k_idx)| k_idx.addr() != 0));
-    let needs_gpu_h2d = layout.gdn_conv_bytes > 0
-        || layout.gdn_rec_bytes > 0
-        || (layout.ple_hist_bytes > 0 && has_ple)
-        || dims.3 > 0
-        || dims.4 > 0
-        || offs.layers.iter().any(|lo| lo.k_idx.is_some());
+        is_cold || (sm.has_host_sparse_kv && tokens.len() > meta.vram_kv_cap_tokens);
+    let dims = tiered_kv_dims(meta, &layout, restore_to_host);
+    let arena_segs = host.arena_snapshot_segments(slot, tokens.len());
+    let offs = layout.offsets();
+    let needs_gpu_h2d =
+        !arena_segs.is_empty() || offs.paged_kv.is_some() || dims.3 > 0 || dims.4 > 0;
 
     let mut stage_buf = if needs_gpu_h2d {
-        let max_xfer = layout
-            .gdn_rec_bytes
-            .max(layout.gdn_conv_bytes)
-            .max(layout.qsa_k_bytes_per_layer)
-            .max(layout.qsa_idx_bytes_per_layer)
-            .max(layout.ple_hist_bytes);
+        let want = match meta.external_kv {
+            ExternalKvKind::Paged { bytes_per_page } => {
+                layout.max_transfer_bytes().max(bytes_per_page)
+            }
+            _ => layout.max_transfer_bytes(),
+        };
         Some(ensure_stage_buf(
             stage,
             host.state_transfer_mut().0,
-            max_xfer,
+            want.max(4096),
         )?)
     } else {
         None
@@ -669,31 +592,47 @@ pub(crate) fn restore_snapshot_slot<H: PrefixCacheHost>(
 
     if let Some(st) = stage_buf.as_deref_mut() {
         let (rt, arena, _) = host.state_transfer_mut();
-        for (sl, off, len) in [
-            (gdn_conv, offs.gdn_conv, layout.gdn_conv_bytes),
-            (gdn_rec, offs.gdn_rec, layout.gdn_rec_bytes),
-        ] {
-            if len > 0 {
-                copy_dev_slice_h2d_chunked(arena, rt.compute()?, sl, &buf[off..off + len], st)?;
+        for (seg, &(off, len)) in arena_segs.iter().zip(&offs.arena) {
+            let copy_b = len.min(seg.slice.alloc_bytes());
+            if copy_b > 0 {
+                copy_dev_slice_h2d_chunked(
+                    arena,
+                    rt.compute()?,
+                    seg.slice,
+                    &buf[off..off + copy_b],
+                    st,
+                )?;
+            }
+            if seg.slice.alloc_bytes() > copy_b
+                && matches!(seg.kind, crate::state::StateKind::AppendOnlyPaged { .. })
+            {
+                let list = rt.compute()?;
+                seg.slice
+                    .offset_bytes(copy_b)
+                    .fill_zero(arena, list, seg.slice.alloc_bytes() - copy_b)?;
+                list.synchronize()?;
             }
         }
     }
 
     let (use_paged_vram, page_table) =
         host.prepare_restore_kv_backing(slot, tokens.len(), restore_to_host)?;
-    if let Some((box_dir, guard)) = cold_mount {
-        for (&(qi, k_idx), lo) in qsa_layers.iter().zip(&offs.layers) {
-            restore_cold_hot_spans(host, slot, qi, (dims.1, dims.2), &box_dir, buf, lo)?;
-            if let (Some(idx_off), Some(st)) = (lo.k_idx, stage_buf.as_deref_mut()) {
-                restore_qsa_k_idx_slice(
-                    host,
+    if let Some((kv_off, kv_len)) = offs.paged_kv {
+        if let Some(st) = stage_buf.as_deref_mut() {
+            let (rt, _, ext) = host.state_transfer_mut();
+            if let ExternalKvTransfer::Paged(kv) = ext {
+                kv.restore_slot_pages_h2d(
+                    slot,
+                    rt.compute()?,
                     st,
-                    k_idx,
-                    buf,
-                    idx_off,
-                    layout.qsa_idx_bytes_per_layer,
+                    tokens.len(),
+                    &buf[kv_off..kv_off + kv_len],
                 )?;
             }
+        }
+    } else if let Some((box_dir, guard)) = cold_mount {
+        for (qi, lo) in offs.layers.iter().enumerate() {
+            restore_cold_hot_spans(host, slot, qi, (dims.1, dims.2), &box_dir, buf, lo)?;
         }
         if !host.mount_cold_extents(slot, tokens.len(), &box_dir, guard)? {
             return Err(EngineError::Runtime(
@@ -701,24 +640,12 @@ pub(crate) fn restore_snapshot_slot<H: PrefixCacheHost>(
             ));
         }
     } else if let Some(st) = stage_buf.as_deref_mut() {
-        let qsa_ctx = QsaXferCtx::new(layout, &page_table, use_paged_vram, dims, 0);
-        for (&(qi, k_idx), lo) in qsa_layers.iter().zip(&offs.layers) {
-            restore_one_qsa_layer(host, slot, st, buf, &qsa_ctx, (qi, k_idx, lo))?;
+        let qsa_ctx = TieredXferCtx::new(&layout, &page_table, use_paged_vram, dims, 0);
+        for (qi, lo) in offs.layers.iter().enumerate() {
+            restore_one_tiered_layer(host, slot, st, buf, &qsa_ctx, (qi, lo))?;
         }
     }
 
-    if layout.ple_hist_bytes > 0 && has_ple {
-        if let Some(st) = stage_buf {
-            let (rt, arena, _) = host.state_transfer_mut();
-            copy_dev_slice_h2d_chunked(
-                arena,
-                rt.compute()?,
-                ple_hist,
-                &buf[offs.ple_hist..offs.ple_hist + layout.ple_hist_bytes],
-                st,
-            )?;
-        }
-    }
     host.finish_restore_metadata(
         slot,
         tok_hist,

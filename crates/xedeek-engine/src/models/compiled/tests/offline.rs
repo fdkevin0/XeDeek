@@ -157,8 +157,10 @@ impl CompiledHarness {
             catalog: &self.env.catalog, cfg: &self.cfg, weight_arena: &mut self.weight_arena,
             state_arena: &self.state_arena, ws_arena: &mut self.ws_arena, norm_weights: &self.norm_weights,
             wide_conns: &[], wide_readout_w: DevSlice::null(),
+            dhc_hc: &[], dhc_final: DhcFinalWeights::default(), dhc_exec: DhcExecFlags::default(),
+            gdn_rec_alt_addr: 0, gdn_rec_swapped: false,
             layers: &self.layers, kv: CompiledKvView::Arena { kv_planes: &self.kv_planes, page_table: self.addrs.page_table, kv_quant: KvQuantMode::Q8_0 },
-            gdn_planes: None, gdp_planes: &[], dsa_planes: &[], ws: &self.ws, nvfp4_seq: None, addrs: self.addrs, sparse_overrides: sparse_overrides,
+            gdn_planes: None, qsa_k_idx_planes: &[], gdp_planes: &[], dsa_planes: &[], ws: &self.ws, nvfp4_seq: None, addrs: self.addrs, sparse_overrides: sparse_overrides,
             pad_k: 384, prefill_chunk_m: 16, batch: batch, lm_mode: lm_mode,
             moe_pass: if batch.m() == 1 { MoePass::Decode } else { MoePass::Prefill },
             moe_top_p: 1.0, moe_min_k: self.cfg.moe.num_experts_per_tok as i32,
@@ -710,7 +712,13 @@ fn eval_compiled_op_step(
         | FusedOp::DenseRelu2Mlp(..)
         | FusedOp::LatentMoeRoute(..)
         | FusedOp::LatentSharedExpert(..)
-        | FusedOp::LatentMoeFinish(..) => unreachable!(),
+        | FusedOp::LatentMoeFinish(..)
+        | FusedOp::PleInject { .. }
+        | FusedOp::DhcInputMix { .. }
+        | FusedOp::QsaAttention { .. }
+        | FusedOp::DhcBlockInject { .. }
+        | FusedOp::DhcMoeBlock { .. }
+        | FusedOp::DhcFinalCollapse { .. } => unreachable!(),
     }
 }
 
@@ -1107,8 +1115,10 @@ impl AttnResHarness {
             catalog: &self.env.catalog, cfg: &self.cfg, weight_arena: &mut self.weight_arena,
             state_arena: &self.state_arena, ws_arena: &mut self.ws_arena, norm_weights: &[],
             wide_conns: &[], wide_readout_w: DevSlice::null(),
+            dhc_hc: &[], dhc_final: DhcFinalWeights::default(), dhc_exec: DhcExecFlags::default(),
+            gdn_rec_alt_addr: 0, gdn_rec_swapped: false,
             layers: &self.layers, kv: CompiledKvView::Arena { kv_planes: &self.kv_planes, page_table: 0, kv_quant: KvQuantMode::Q8_0 },
-            gdn_planes: None, gdp_planes: &[], dsa_planes: &[], ws: &self.ws, nvfp4_seq: None, addrs: self.addrs,
+            gdn_planes: None, qsa_k_idx_planes: &[], gdp_planes: &[], dsa_planes: &[], ws: &self.ws, nvfp4_seq: None, addrs: self.addrs,
             sparse_overrides: SparseOverrideSource::None, pad_k: 0, prefill_chunk_m: 16, batch: batch,
             lm_mode: lm_mode, moe_pass: MoePass::Decode, moe_top_p: 0.9, moe_min_k: 1,
             capture_aux: false, record_gdn_replay: false, record_gdp_snaps: false, probe_blocks: &[],
@@ -1234,6 +1244,11 @@ fn verify_attnres_graph_bindings(h: &mut AttnResHarness) {
             norm_weights: &[],
             wide_conns: &[],
             wide_readout_w: DevSlice::null(),
+            dhc_hc: &[],
+            dhc_final: DhcFinalWeights::default(),
+            dhc_exec: DhcExecFlags::default(),
+            gdn_rec_alt_addr: 0,
+            gdn_rec_swapped: false,
             layers: &h.layers,
             kv: CompiledKvView::Arena {
                 kv_planes: &h.kv_planes,
@@ -1241,6 +1256,7 @@ fn verify_attnres_graph_bindings(h: &mut AttnResHarness) {
                 kv_quant: KvQuantMode::Q8_0,
             },
             gdn_planes: None,
+            qsa_k_idx_planes: &[],
             gdp_planes: &[],
             dsa_planes: &[],
             ws: &h.ws,

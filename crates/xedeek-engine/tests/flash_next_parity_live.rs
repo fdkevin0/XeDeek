@@ -5,7 +5,7 @@ mod common;
 use std::process::Command;
 
 use common::{kernels_dir, require_hf_model, tok_s, QWEN38_SHORT_PROMPT};
-use xedeek_engine::{FlashNextLoadOptions, FlashNextRunner};
+use xedeek_engine::{CompiledLoadOptions, CompiledRunner};
 
 #[test]
 fn gate2_zero_sycl_dynamic_linkage_ldd() {
@@ -31,7 +31,7 @@ fn gate2_r60_180b_greedy_32_token_parity_live() {
     let Some(model_path) = require_hf_model("qwen3.8-flash-next") else {
         return;
     };
-    let opts = FlashNextLoadOptions {
+    let opts = CompiledLoadOptions {
         weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         kernels_dir: kernels_dir(),
         max_ctx: 512,
@@ -43,9 +43,9 @@ fn gate2_r60_180b_greedy_32_token_parity_live() {
         prefill_chunk_m: 64,
         pcie_miss_cap: 16,
         vram_extra_reserve_bytes: 0,
-        ..FlashNextLoadOptions::default()
+        ..CompiledLoadOptions::default()
     };
-    let runner = FlashNextRunner::load(&model_path, &opts).expect("load R60 model");
+    let runner = CompiledRunner::load(&model_path, &opts).expect("load R60 model");
     let expected_32 = [
         248068, 198, 760, 1156, 16561, 264, 4145, 57879, 3296, 25, 328, 3710, 369, 279, 6511, 314,
         9338, 7285, 321, 7154, 264, 799, 1284, 17834, 4087, 13, 561, 4087, 369, 11751, 13, 353,

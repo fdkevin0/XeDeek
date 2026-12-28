@@ -19,7 +19,7 @@ use crate::kv::nvme::spans_for_prefix;
 use crate::kv::nvme_cache::NvmeStateCache;
 use crate::kv::PrefixHash;
 use crate::EngineError;
-pub(crate) use probe::PrefixCacheProbe;
+pub use probe::PrefixCacheProbe;
 #[cfg(test)]
 use rewind::eval_l1_match;
 pub use rewind::RewindKeepConfig;
@@ -85,6 +85,7 @@ impl PrefixCacheManager {
         nvme_dir: Option<&Path>,
         nvme_disk_gb: f64,
         nvme_ttl_hours: f64,
+        rewind_cfg: RewindKeepConfig,
     ) -> Result<Self, EngineError> {
         let nvme = NvmeStateCache::open(
             nvme_dir,
@@ -93,21 +94,21 @@ impl PrefixCacheManager {
             host.model_fingerprint(q3a_path.as_ref()),
         )?;
         let meta = host.cache_meta();
-        let can_rewind = meta.num_gdn_layers == 0 && !meta.has_ple;
         let probe = Arc::new(PrefixCacheProbe::new(
             nvme.clone_handle(),
             meta.prefill_plan,
             meta.max_ctx,
-            can_rewind,
+            meta.can_rewind_default,
         ));
         let mut stage = None;
         if nvme.enabled() {
             let layout = compute_state_layout(&host, meta.max_ctx);
-            let want = layout
-                .gdn_rec_bytes
-                .max(layout.gdn_conv_bytes)
-                .max(layout.qsa_k_bytes_per_layer)
-                .max(layout.ple_hist_bytes);
+            let want = match meta.external_kv {
+                store::ExternalKvKind::Paged { bytes_per_page } => {
+                    layout.max_transfer_bytes().max(bytes_per_page)
+                }
+                _ => layout.max_transfer_bytes(),
+            };
             if want > 0 {
                 ensure_stage_buf(&mut stage, host.state_transfer_mut().0, want)?;
             }
@@ -122,11 +123,23 @@ impl PrefixCacheManager {
             l1_next_argmax: None,
             recent_prompts: VecDeque::with_capacity(MAX_RECENT_PROMPTS),
             pinned_root: None,
-            rewind_cfg: RewindKeepConfig::default(),
+            rewind_cfg,
             l1_hits: 0,
             l1_rewinds: 0,
             l2_hits: 0,
         })
+    }
+
+    /// Underlying `NvmeStateCache` handle (e.g. for deriving sibling drafter namespaces).
+    #[must_use]
+    pub(crate) fn nvme_cache(&self) -> &NvmeStateCache {
+        &self.nvme
+    }
+
+    /// Cumulative L2 NVMe prefix cache hits.
+    #[must_use]
+    pub const fn l2_hits(&self) -> u64 {
+        self.l2_hits
     }
 
     /// Returns a lock-fast read-only probe synchronized with this manager's L1/L2 cache state.
@@ -790,16 +803,13 @@ mod tests {
     }
 
     impl PrefixCacheHost for &mut RewindProbeHost {
-        fn cache_meta(&self) -> store::HostCacheMeta<'_> {
+        fn cache_meta(&self) -> store::HostCacheMeta {
             store::HostCacheMeta {
-                config: &self.cfg,
-                kv_quant: xedeek_core::quant::kv_q4::KvQuantMode::Q8_0,
-                num_gdn_layers: usize::from(!self.can_rewind),
-                has_ple: false,
                 max_ctx: 4096,
-                qsa_vram_cap_tokens: 4096,
+                vram_kv_cap_tokens: 4096,
                 prefill_plan: PrefillPlan::Chunked(512),
-                slot0_qsa_k_idx: &[],
+                can_rewind_default: self.can_rewind,
+                external_kv: store::ExternalKvKind::None,
             }
         }
         fn model_fingerprint(&self, _: &Path) -> String {
@@ -808,12 +818,19 @@ mod tests {
         fn slot_meta(&self, _: usize) -> store::SlotTransferMeta<'_> {
             unreachable!("no NVMe D2H/H2D should occur on L1 rewind fast path")
         }
+        fn arena_snapshot_segments(
+            &self,
+            _: usize,
+            _: usize,
+        ) -> Vec<crate::state::SnapshotSegment> {
+            Vec::new()
+        }
         fn state_transfer_mut(
             &mut self,
         ) -> (
             &mut xedeek_l0::L0Runtime,
             &mut xedeek_l0::DeviceArena,
-            &mut [crate::kv::paged::QsaLayerKvBuffers],
+            store::ExternalKvTransfer<'_>,
         ) {
             unreachable!("no GPU DMA should occur on L1 rewind fast path")
         }
@@ -924,7 +941,6 @@ mod tests {
 
     struct ColdSessionMockHost {
         cfg: xedeek_core::ModelConfig,
-        slot0_k_idx: [crate::causal_target::DevSlice; 1],
         page_k_b: usize,
         page_s_b: usize,
         total_pages: usize,
@@ -960,7 +976,6 @@ mod tests {
             };
             Self {
                 cfg,
-                slot0_k_idx: [crate::causal_target::DevSlice::null()],
                 page_k_b,
                 page_s_b,
                 total_pages,
@@ -976,7 +991,6 @@ mod tests {
         fn empty_like(&self) -> Self {
             Self {
                 cfg: self.cfg,
-                slot0_k_idx: self.slot0_k_idx,
                 page_k_b: self.page_k_b,
                 page_s_b: self.page_s_b,
                 total_pages: self.total_pages,
@@ -991,16 +1005,17 @@ mod tests {
     }
 
     impl PrefixCacheHost for &mut ColdSessionMockHost {
-        fn cache_meta(&self) -> store::HostCacheMeta<'_> {
+        fn cache_meta(&self) -> store::HostCacheMeta {
             store::HostCacheMeta {
-                config: &self.cfg,
-                kv_quant: xedeek_core::quant::kv_q4::KvQuantMode::Q8_0,
-                num_gdn_layers: 0,
-                has_ple: false,
                 max_ctx: 4096,
-                qsa_vram_cap_tokens: 256,
+                vram_kv_cap_tokens: 256,
                 prefill_plan: PrefillPlan::Chunked(512),
-                slot0_qsa_k_idx: &self.slot0_k_idx,
+                can_rewind_default: false,
+                external_kv: store::ExternalKvKind::Tiered {
+                    num_layers: 1,
+                    page_k_bytes: self.page_k_b,
+                    page_s_bytes: self.page_s_b,
+                },
             }
         }
         fn model_fingerprint(&self, _: &Path) -> String {
@@ -1008,23 +1023,26 @@ mod tests {
         }
         fn slot_meta(&self, _: usize) -> store::SlotTransferMeta<'_> {
             store::SlotTransferMeta {
-                gdn_conv_all: crate::causal_target::DevSlice::null(),
-                gdn_rec_all: crate::causal_target::DevSlice::null(),
-                ple_conv_hist: crate::causal_target::DevSlice::null(),
                 tok_hist: [42, 99],
-                qsa_k_idx: &self.slot0_k_idx,
                 has_host_sparse_kv: true,
                 migrated: true,
                 use_paged_vram: false,
                 page_table: &[],
             }
         }
+        fn arena_snapshot_segments(
+            &self,
+            _: usize,
+            _: usize,
+        ) -> Vec<crate::state::SnapshotSegment> {
+            Vec::new()
+        }
         fn state_transfer_mut(
             &mut self,
         ) -> (
             &mut xedeek_l0::L0Runtime,
             &mut xedeek_l0::DeviceArena,
-            &mut [crate::kv::paged::QsaLayerKvBuffers],
+            store::ExternalKvTransfer<'_>,
         ) {
             unreachable!("O(1) cold-NVMe host path must not require GPU DMA")
         }

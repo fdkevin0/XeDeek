@@ -1,6 +1,7 @@
 //! Unified 2-pass [`ModelPlan`]-driven loader coordinator for [`CompiledEngine`] delegating to
 //! `state`, `weights`, `kv`, and `wide_res` submodules.
 
+pub(crate) mod dhc;
 mod kv;
 pub(crate) mod state;
 mod weights;
@@ -23,26 +24,32 @@ use crate::arena_upload::ArenaLayout;
 use crate::causal_target::{upload_buf, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, ExpertQuant};
 use crate::kv::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
 use crate::kv::tiered::qsa_cold_pool::validate_zero_host_spill_dir;
-use crate::kv::KV_PAGE_TOKENS;
+use crate::kv::{PrefillPlan, KV_PAGE_TOKENS};
 use crate::linear_dispatch::WeightQuant;
 use crate::lm_head::LmHeadDevice;
 use crate::moe::{
     init_default_residency, LayerColdBank, MoeActivation, MoeExecConfig, MoeExecutor,
     PREFILL_CHUNK_M,
 };
+use crate::ple::table::PleTableState;
 use crate::policy::hot_order::{hot_order_cache_path, try_load_persisted_hot_order};
+use crate::prefix_cache::PrefixCacheManager;
+use crate::telemetry::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::EngineError;
 
 use super::attnres::ATTNRES_KERNEL_UNITS;
+use super::ops::dhc::HcLayerWeights;
+use super::ops::mtp_verify::BatchDecodeScratch;
+use super::prefix_host::CompiledPrefixHost;
 use super::program::{plan_to_compiled_config, CompiledPlanMeta};
 use super::{
     args, compiled_ws_spec_full, compiled_ws_spec_wide_res, compiled_ws_spec_with_flags,
     plan_zero_host_kv_window, AttnResRuntime, ChannelMixerWeights, CompiledCacheState,
     CompiledDcBoxState, CompiledEngine, CompiledGraphReplay, CompiledKvStore, CompiledLayerWeights,
     CompiledLoadOptions, CompiledMoeState, CompiledProgram, CompiledSlotState, CompiledSpecState,
-    CompiledStatePlanes, CompiledWsSlices, EmbeddedMtpState, LowerConfig, WideResConn,
-    COMPILED_HEAD_DIM_GQA64, COMPILED_PREFILL_CHUNK_M, MAX_COMPILED_BATCH_SIZE, MAX_GDN_BATCH_SIZE,
-    NEMOCHONK_PREFILL_CHUNK_M,
+    CompiledStatePlanes, CompiledWsSlices, DhcFinalWeights, EmbeddedMtpState, LowerConfig,
+    WideResConn, COMPILED_HEAD_DIM_GQA64, COMPILED_PREFILL_CHUNK_M, MAX_COMPILED_BATCH_SIZE,
+    MAX_GDN_BATCH_SIZE, NEMOCHONK_PREFILL_CHUNK_M,
 };
 #[cfg(test)]
 pub(crate) use state::build_compiled_state_layout;
@@ -131,6 +138,13 @@ pub(super) struct BackendParts {
     pub(super) attn_res: Option<AttnResRuntime>,
     pub(super) wide_conns: Vec<[WideResConn; 2]>,
     pub(super) wide_readout_w: DevSlice,
+    pub(super) dhc_hc: Vec<[HcLayerWeights; 2]>,
+    pub(super) dhc_final: DhcFinalWeights,
+    pub(super) dhc_ws: Option<(DeviceArena, CompiledWsSlices)>,
+    pub(super) ple: Option<Box<PleTableState>>,
+    pub(super) prefill_plan: PrefillPlan,
+    pub(super) step_bytes: Option<PrecomputedStepBytes>,
+    pub(super) batch_scratch: Option<BatchDecodeScratch>,
     pub(super) mtp: Option<Box<EmbeddedMtpState>>,
     pub(super) moe_exec: Option<MoeExecutor>,
     pub(super) hot_order_path: Option<PathBuf>,
@@ -213,7 +227,9 @@ pub(super) fn arena_parts(
         weight_arena: weight_arena, norm_weights: norm_weights, layers: layers, lm_head: lm_head,
         embed_tokens_f16: embed_tokens_f16, kv_store: kv_store, static_bufs: static_bufs, nvfp4_seq: None,
         qkv_rows: qkv_rows, ws_flags: None, attn_res: attn_res, wide_conns: Vec::new(),
-        wide_readout_w: DevSlice::null(), mtp: None, moe_exec: moe_exec,
+        wide_readout_w: DevSlice::null(), dhc_hc: Vec::new(), dhc_final: DhcFinalWeights::default(),
+        dhc_ws: None, ple: None, prefill_plan: PrefillPlan::Chunked(lc.chunk_m), step_bytes: None,
+        batch_scratch: None, mtp: None, moe_exec: moe_exec,
         hot_order_path: lc.hot_path.map(Path::to_path_buf), weight_label: "compiled", hf_fingerprint: fp,
         nvme_fp: nvme_fp, nvme_stage_bytes: NVME_STAGE_CAP_BYTES, vram_cap_bytes: vram_cap_bytes)
 }
@@ -265,7 +281,9 @@ impl CompiledEngine {
         let src = CheckpointSource::open(model_path)?;
         let is_paged = !matches!(
             plan.residual,
-            ResidualSpec::AttnRes { .. } | ResidualSpec::WideResidual { .. }
+            ResidualSpec::AttnRes { .. }
+                | ResidualSpec::WideResidual { .. }
+                | ResidualSpec::DynamicHc { .. }
         ) && !plan.has_mla()
             && man.config.head_dim as usize != COMPILED_HEAD_DIM_GQA64;
         let meta = if is_paged {
@@ -320,9 +338,10 @@ impl CompiledEngine {
             ResidualSpec::AttnRes { block_size } => Some((block_size as usize).max(1)),
             _ => None,
         };
-        let (is_ar, is_wide, is_mla, is_paged) = (
+        let (is_ar, is_wide, is_dhc, is_mla, is_paged) = (
             ar_block.is_some(),
             matches!(plan.residual, ResidualSpec::WideResidual { .. }),
+            matches!(plan.residual, ResidualSpec::DynamicHc { .. }),
             plan.has_mla(),
             paged_meta.is_some(),
         );
@@ -351,25 +370,35 @@ impl CompiledEngine {
             cfg.head_dim as usize,
         );
         let pad_k =
-            usize::from(!(is_ar || is_mla || is_paged || is_wide)) * h.next_multiple_of(128);
+            usize::from(!(is_ar || is_mla || is_paged || is_wide || is_dhc)) * h.next_multiple_of(128);
         let max_ctx = opts.max_ctx.clamp(
             if is_wide { 16 } else { 1 },
             cfg.max_position_embeddings as usize,
         );
-        let (dc_cfg, z_toks) = plan_zero_host_kv_window(opts, max_ctx)?;
+        let (dc_cfg, z_toks) = if is_dhc {
+            (None, max_ctx)
+        } else {
+            plan_zero_host_kv_window(opts, max_ctx)?
+        };
         let vram_kv_tokens = if is_mla { z_toks } else { max_ctx };
         let chunk_cap = if is_wide {
             NEMOCHONK_PREFILL_CHUNK_M
-        } else if is_paged {
+        } else if is_paged || is_dhc {
             PREFILL_CHUNK_M
         } else {
             COMPILED_PREFILL_CHUNK_M
         };
         let chunk_m = opts.prefill_chunk_m.clamp(1, chunk_cap);
-        let num_gdn = paged_meta.as_ref().map_or(0, |m| m.num_gdn_layers);
+        let num_gdn = if is_dhc {
+            (0..cfg.num_hidden_layers)
+                .filter(|&l| cfg.is_gdn_layer(l))
+                .count()
+        } else {
+            paged_meta.as_ref().map_or(0, |m| m.num_gdn_layers)
+        };
         let slot_cap = if is_wide {
             1
-        } else if num_gdn > 0 {
+        } else if num_gdn > 0 && !is_dhc {
             MAX_GDN_BATCH_SIZE
         } else {
             MAX_COMPILED_BATCH_SIZE
@@ -384,7 +413,7 @@ impl CompiledEngine {
             has_mtp,
         )?;
         let lcfg = args!(LowerConfig; pad_k: pad_k.max(h), swa_ring_cap: sb.swa_ring_cap, kv_quant: opts.kv_quant,
-            use_gpt_oss_swiglu: !is_ar && !is_mla && !is_paged && !is_wide && cfg.moe.swiglu_limit > 0.0);
+            use_gpt_oss_swiglu: !is_ar && !is_mla && !is_paged && !is_wide && !is_dhc && cfg.moe.swiglu_limit > 0.0);
         let program = CompiledProgram::compile(plan, &lcfg)?;
         let paged_probe = paged_meta
             .map(|m| kv::probe_paged_layout(src, plan, cfg, m, moe_quant, opts))
@@ -395,6 +424,8 @@ impl CompiledEngine {
             .transpose()?;
         let def_units = if is_wide {
             wide_res::WIDE_RES_KERNEL_UNITS
+        } else if is_dhc {
+            dhc::DHC_KERNEL_UNITS
         } else if is_ar {
             ATTNRES_KERNEL_UNITS
         } else {
@@ -409,7 +440,7 @@ impl CompiledEngine {
         let mut runtime = L0Runtime::new(ctx.clone());
         let catalog = KernelCatalog::load_units_from_dir(&ctx, &opts.kernels_dir, units)?;
         let mut state_arena = sb.layout.materialize(&ctx)?;
-        if is_wide {
+        if is_wide || is_dhc {
             state_arena.zero_all_slabs(runtime.compute()?)?;
         } else if sb.gdn_planes.is_some() || is_ar {
             let list = runtime.compute()?;
@@ -418,12 +449,24 @@ impl CompiledEngine {
             }
             list.synchronize()?;
         }
-        let moe_top_p = if is_paged {
-            opts.moe_top_p
+        let moe_top_p = if is_paged || is_dhc {
+            if !opts.moe_top_p.is_finite() || opts.moe_top_p >= 1.0 {
+                1.0
+            } else {
+                opts.moe_top_p.clamp(0.01, 1.0)
+            }
         } else {
             opts.moe_top_p.clamp(0.01, 1.0)
         };
-        let moe_min_k = if is_paged {
+        let moe_min_k = if is_dhc {
+            let tk = cfg.moe.num_experts_per_tok.max(1) as usize;
+            if moe_top_p >= 1.0 {
+                tk
+            } else {
+                let floor = if opts.moe_min_k == 0 { 2 } else { opts.moe_min_k };
+                floor.clamp(1, tk)
+            }
+        } else if is_paged {
             opts.moe_min_k
         } else {
             opts.moe_min_k
@@ -451,8 +494,14 @@ impl CompiledEngine {
             moe_top_p.to_bits()
         );
         let (list, sb_bytes) = (runtime.compute()?, state_arena.total_allocated_bytes());
+        let gdn_b_slot0 = sb.gdn_planes.map_or(0u64, |[c, r]| {
+            (state_arena.slot_reserved_bytes(c).unwrap_or(0)
+                + state_arena.slot_reserved_bytes(r).unwrap_or(0)) as u64
+        });
         let parts = if is_wide {
             wide_res::load_wide_res_parts(&lc, list, sb_bytes, has_mtp, &fp_str)?
+        } else if let (true, Some(m)) = (is_dhc, man) {
+            dhc::load_dhc_parts(&lc, list, &catalog, m, gdn_b_slot0)?
         } else if let (Some(m), Some((pfb, hfb, _, ref ml))) = (paged_meta, paged_probe.as_ref()) {
             kv::load_paged_parts(&lc, list, &catalog, (m, *pfb, *hfb, ml.as_ref(), fp_in))?
         } else if let Some((q, bb, _)) = mla_probe {
@@ -479,28 +528,46 @@ impl CompiledEngine {
                 (fp_str, arena_nvme_fp),
             )?
         };
-        let ws_init = if is_ar || is_paged {
-            DeviceArena::for_device_with_class(&ctx, MemoryClass::L3ResidentScratch)
+        let (mut ws_arena, ws) = if let Some(pair) = parts.dhc_ws {
+            pair
         } else {
-            DeviceArena::new_with_class(MemoryClass::L3ResidentScratch)
+            let ws_init = if is_ar || is_paged {
+                DeviceArena::for_device_with_class(&ctx, MemoryClass::L3ResidentScratch)
+            } else {
+                DeviceArena::new_with_class(MemoryClass::L3ResidentScratch)
+            };
+            let spec = if is_wide {
+                compiled_ws_spec_wide_res(cfg, max_ctx, chunk_m, has_mtp)
+            } else {
+                parts.ws_flags.map_or_else(
+                    || compiled_ws_spec_full(cfg, pad_k, chunk_m, parts.qkv_rows, is_ar),
+                    |fl| compiled_ws_spec_with_flags(cfg, pad_k, chunk_m, parts.qkv_rows, fl),
+                )
+            };
+            CompiledWsSlices::allocate(&ctx, ws_init, spec)?
         };
-        let spec = if is_wide {
-            compiled_ws_spec_wide_res(cfg, max_ctx, chunk_m, has_mtp)
-        } else {
-            parts.ws_flags.map_or_else(
-                || compiled_ws_spec_full(cfg, pad_k, chunk_m, parts.qkv_rows, is_ar),
-                |fl| compiled_ws_spec_with_flags(cfg, pad_k, chunk_m, parts.qkv_rows, fl),
-            )
-        };
-        let (mut ws_arena, ws) = CompiledWsSlices::allocate(&ctx, ws_init, spec)?;
         let stage_b = if is_ar {
             (COMPILED_PREFILL_CHUNK_M + 2) * 4
+        } else if is_dhc {
+            chunk_m * 4 * h * 2
         } else if is_wide {
             chunk_m.max(6) * h * 2
         } else {
             (chunk_m * h * 2).max(pad_k * 2)
         };
         let mut h_embed_stage = PinnedHostBuffer::alloc_aligned(&ctx, stage_b)?;
+        let (h_ple_emb, h_out_tok, h_logits) = if is_dhc {
+            (
+                Some(PinnedHostBuffer::alloc_aligned(&ctx, chunk_m * h * 2)?),
+                Some(PinnedHostBuffer::alloc_aligned(&ctx, 4)?),
+                Some(PinnedHostBuffer::alloc_aligned(
+                    &ctx,
+                    (cfg.active_lm_head_vocab as usize) * 4,
+                )?),
+            )
+        } else {
+            (None, None, None)
+        };
         if pad_k > 0 {
             h_embed_stage.as_bytes_mut()[..pad_k * 2].fill(0);
             let list = runtime.compute()?;
@@ -515,18 +582,25 @@ impl CompiledEngine {
             )?;
             list.synchronize()?;
         }
-        let (nvme_cache, h_nvme_stage) = NvmeStateCache::open_staged(
+        let (nvme_cache, h_nvme_stage) = if is_wide {
+            NvmeStateCache::open_staged(
+                (
+                    opts.kv_cache_dir.as_deref(),
+                    opts.kv_cache_disk_gb,
+                    opts.kv_cache_ttl_hours,
+                ),
+                parts.nvme_fp,
+                &ctx,
+                parts.nvme_stage_bytes,
+            )?
+        } else {
             (
-                opts.kv_cache_dir.as_deref(),
-                opts.kv_cache_disk_gb,
-                opts.kv_cache_ttl_hours,
-            ),
-            parts.nvme_fp,
-            &ctx,
-            parts.nvme_stage_bytes,
-        )?;
+                NvmeStateCache::open(None, 0.0, 0.0, parts.nvme_fp)?,
+                None,
+            )
+        };
         let dc_box = dc_cfg
-            .filter(|_| !is_ar && !is_wide)
+            .filter(|_| !is_ar && !is_wide && !is_dhc)
             .map(|c| {
                 let gqa = (!is_mla).then_some((
                     &ctx,
@@ -551,6 +625,7 @@ impl CompiledEngine {
         let static_b: usize = parts.static_bufs.iter().map(DeviceBuffer::len).sum();
         let kv_b = match &parts.kv_store {
             CompiledKvStore::Paged(kv) => kv.vram_bytes(),
+            CompiledKvStore::Tiered(tkv) => tkv.vram_bytes(),
             CompiledKvStore::Arena { .. } => 0,
         };
         let vram_used_bytes = (parts.weight_arena.total_allocated_bytes()
@@ -570,33 +645,57 @@ impl CompiledEngine {
             .filter_map(|(i, l)| {
                 matches!(
                     l.channel_mixer,
-                    ChannelMixerWeights::Moe(_) | ChannelMixerWeights::LatentMoe(_)
+                    ChannelMixerWeights::Moe(_)
+                        | ChannelMixerWeights::LatentMoe(_)
+                        | ChannelMixerWeights::PackedMoe(_)
                 )
                 .then_some(i)
             })
             .collect();
         let mut engine = args!(Self;
-            model_name: model_name, weight_label: parts.weight_label, hf_fingerprint: parts.hf_fingerprint,
+            model_name: model_name, model_dir: model_path.to_path_buf(), weight_precision: opts.weight_precision,
+            weight_label: parts.weight_label, hf_fingerprint: parts.hf_fingerprint,
             cfg: *cfg, runtime: runtime, catalog: catalog, program: program, embed_tokens_f16: parts.embed_tokens_f16,
-            max_ctx: max_ctx, vram_kv_tokens: vram_kv_tokens, zero_host_kv: opts.zero_host_kv,
-            prefill_chunk_m: chunk_m, max_slots: max_slots, pad_k: pad_k, num_gdn_layers: num_gdn,
+            max_ctx: max_ctx, vram_kv_tokens: vram_kv_tokens,
+            prefill_chunk_m: chunk_m, prefill_plan: parts.prefill_plan, max_slots: max_slots, pad_k: pad_k, num_gdn_layers: num_gdn,
             weight_arena: parts.weight_arena, state_arena: state_arena, ws_arena: ws_arena,
             norm_weights: parts.norm_weights, wide_conns: parts.wide_conns, wide_readout_w: parts.wide_readout_w,
+            dhc_hc: parts.dhc_hc, dhc_final: parts.dhc_final, ple: parts.ple,
             lm_head: parts.lm_head, layers: parts.layers, kv_store: parts.kv_store,
-            planes: args!(CompiledStatePlanes; gdn: sb.gdn_planes, gdp: sb.gdp_planes, dsa: sb.dsa_planes, mtp_dsa: sb.mtp_dsa_planes),
+            planes: args!(CompiledStatePlanes; gdn: sb.gdn_planes, ple: sb.ple_plane, qsa_k_idx: sb.qsa_k_idx_planes, gdp: sb.gdp_planes, dsa: sb.dsa_planes, mtp_dsa: sb.mtp_dsa_planes),
             ws: ws, nvfp4_seq: parts.nvfp4_seq, static_bufs: parts.static_bufs, h_embed_stage: h_embed_stage,
+            h_ple_emb: h_ple_emb, h_out_tok: h_out_tok, h_logits: h_logits, lbl_ws: None,
+            batch_scratch: parts.batch_scratch, gdn_rec_alt: None, gdn_rec_swapped: false,
+            slot_tok_hist: vec![[0, 0]; max_slots],
             moe: args!(CompiledMoeState; exec: parts.moe_exec, layer_indices: moe_layer_indices, top_p: moe_top_p,
                 min_k: moe_min_k as i32, total_layer_tokens: 0, hot_order_path: parts.hot_order_path),
             cache: args!(CompiledCacheState; nvme_cache: nvme_cache, eagle3_nvme: None, h_nvme_stage: h_nvme_stage,
-                h_gdp_ckpt_stage: None, dc_box: dc_box, rewind_keep: opts.rewind_keep,
+                h_gdp_ckpt_stage: None, dc_box: dc_box,
                 slots: vec![CompiledSlotState::default(); max_slots], last_slot_argmax: vec![None; max_slots],
                 gdp_ckpt_len: 0, gdp_ckpt_bytes: Vec::new(), mtp_ckpt_len: 0, mtp_ckpt_h_last: Vec::new()),
-            spec: args!(CompiledSpecState; eagle3: None, mtp: parts.mtp, aux: AuxCaptureBuf::new(),
+            prefix_cache: None,
+            spec: args!(CompiledSpecState; eagle3: None, mtp: parts.mtp, qwen4_mtp: None, aux: AuxCaptureBuf::new(),
                 gdn_rollback: None, last_verify_pos_start: 0, last_verify_m: 0),
             slot_multimodal: (0..max_slots).map(|_| None).collect(),
+            step_bytes: parts.step_bytes, step_tracker: EngineStepTracker::default(),
+            slot_trackers: (0..max_slots).map(|_| None).collect(), batch_proc_cursor: None,
             graph_replay: CompiledGraphReplay::with_policy(opts.graph_replay_policy),
             attn_res: parts.attn_res, vram_used_bytes: vram_used_bytes, vram_cap_bytes: parts.vram_cap_bytes,
             load_ms: 0.0);
+        if !is_wide {
+            let nvme_dir = (!opts.zero_host_kv || is_dhc)
+                .then_some(opts.kv_cache_dir.as_deref())
+                .flatten();
+            let pc = PrefixCacheManager::new(
+                model_path,
+                CompiledPrefixHost(&mut engine),
+                nvme_dir,
+                opts.kv_cache_disk_gb,
+                opts.kv_cache_ttl_hours,
+                opts.rewind_keep,
+            )?;
+            engine.prefix_cache = Some(pc);
+        }
         if engine.attn_res.is_some() {
             engine.reset_moe_k_eff_stats()?;
         }

@@ -9,14 +9,14 @@ use common::{
     run_generate_sync, QWEN38_SHORT_PROMPT,
 };
 use xedeek_engine::build_checkpoints;
-use xedeek_engine::{FlashNextLoadOptions, FlashNextRunner};
+use xedeek_engine::{CompiledLoadOptions, CompiledRunner};
 use xedeek_runtime::api::{GenMetrics, PromptCachePlan};
 use xedeek_runtime::sampler::SamplingParams;
 
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn run_greedy_cached(
-    runner: &FlashNextRunner,
+    runner: &CompiledRunner,
     prompt_ids: &[i32],
     cache_plan: PromptCachePlan,
     max_tokens: usize,
@@ -75,7 +75,7 @@ fn prefix_cache_synthetic_2l_bit_exact_l1_l2_l3_parity() {
     let prompt_a = [shared_64.as_slice(), &suffix_a].concat();
     let prompt_b = [shared_64.as_slice(), &suffix_b].concat();
 
-    let cold_opts = FlashNextLoadOptions {
+    let cold_opts = CompiledLoadOptions {
         weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         kernels_dir: kernels_dir(),
         max_ctx: 256,
@@ -86,9 +86,9 @@ fn prefix_cache_synthetic_2l_bit_exact_l1_l2_l3_parity() {
         prefill_chunk_m: 64,
         pcie_miss_cap: 16,
         kv_cache_dir: None,
-        ..FlashNextLoadOptions::default()
+        ..CompiledLoadOptions::default()
     };
-    let cold_runner = FlashNextRunner::load(&hf_dir, &cold_opts).expect("load cold runner");
+    let cold_runner = CompiledRunner::load(&hf_dir, &cold_opts).expect("load cold runner");
     let cold_b = cold_runner
         .forward_greedy_parity_cached(&prompt_b, &PromptCachePlan::default(), 8)
         .expect("cold prompt_b");
@@ -96,7 +96,7 @@ fn prefix_cache_synthetic_2l_bit_exact_l1_l2_l3_parity() {
     drop(cold_runner);
 
     // 1. L1 VRAM in-place reuse parity.
-    let l1_runner = FlashNextRunner::load(&hf_dir, &cold_opts).expect("load l1 runner");
+    let l1_runner = CompiledRunner::load(&hf_dir, &cold_opts).expect("load l1 runner");
     assert_eq!(
         run_greedy_cached(&l1_runner, &shared_64, PromptCachePlan::default(), 1, -1)
             .0
@@ -119,11 +119,11 @@ fn prefix_cache_synthetic_2l_bit_exact_l1_l2_l3_parity() {
     drop(l1_runner);
 
     // 2. L2 NVMe DirectBlockIo parity (in-process hit + generate() GenMetrics).
-    let cached_opts = FlashNextLoadOptions {
+    let cached_opts = CompiledLoadOptions {
         kv_cache_dir: Some(l3_dir),
         ..cold_opts
     };
-    let runner1 = FlashNextRunner::load(&hf_dir, &cached_opts).expect("load cached runner1");
+    let runner1 = CompiledRunner::load(&hf_dir, &cached_opts).expect("load cached runner1");
     let sys_plan = PromptCachePlan {
         sys_prefix_len: shared_64.len(),
         allow_nvme_spill: true,
@@ -154,7 +154,7 @@ fn prefix_cache_synthetic_2l_bit_exact_l1_l2_l3_parity() {
     drop(runner1);
 
     // 3. L2 NVMe persistent restart parity across runner drop/reload.
-    let runner2 = FlashNextRunner::load(&hf_dir, &cached_opts).expect("reload runner2");
+    let runner2 = CompiledRunner::load(&hf_dir, &cached_opts).expect("reload runner2");
     let l2_restart_b = runner2
         .forward_greedy_parity_cached(&prompt_b, &PromptCachePlan::default(), 8)
         .expect("l2 restart");
@@ -192,7 +192,7 @@ fn prefix_cache_r60_180b_4k_l1_l2_l3_live() {
     let _ = std::fs::remove_dir_all(&l3_dir);
     std::fs::create_dir_all(&l3_dir).expect("create l3 dir");
 
-    let opts = FlashNextLoadOptions {
+    let opts = CompiledLoadOptions {
         weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         kernels_dir: kernels_dir(),
         max_ctx: 4608,
@@ -202,7 +202,7 @@ fn prefix_cache_r60_180b_4k_l1_l2_l3_live() {
         cpu_threads: 6,
         prefill_chunk_m: 512,
         kv_cache_dir: Some(l3_dir),
-        ..FlashNextLoadOptions::default()
+        ..CompiledLoadOptions::default()
     };
 
     let sys_4k: Vec<i32> = QWEN38_SHORT_PROMPT
@@ -223,7 +223,7 @@ fn prefix_cache_r60_180b_4k_l1_l2_l3_live() {
         ..PromptCachePlan::default()
     };
 
-    let runner1 = FlashNextRunner::load(&model_path, &opts).expect("load runner1");
+    let runner1 = CompiledRunner::load(&model_path, &opts).expect("load runner1");
     let cold_b = runner1
         .forward_greedy_parity(&prompt_b_1tok, 24)
         .expect("cold baseline prompt_b_1tok");
@@ -251,7 +251,7 @@ fn prefix_cache_r60_180b_4k_l1_l2_l3_live() {
     runner1.flush_nvme_cache().expect("flush L2 NVMe");
     drop(runner1);
 
-    let runner2 = FlashNextRunner::load(&model_path, &opts).expect("reload runner2");
+    let runner2 = CompiledRunner::load(&model_path, &opts).expect("reload runner2");
     let cold_c = runner2
         .forward_greedy_parity(&prompt_c_1tok, 24)
         .expect("cold baseline prompt_c_1tok");

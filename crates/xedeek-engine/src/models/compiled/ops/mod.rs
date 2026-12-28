@@ -2,11 +2,16 @@
 
 mod attn;
 mod attnres;
+pub(crate) mod dhc;
+pub(crate) mod dhc_exec;
 pub(crate) mod dsa;
 pub(crate) mod ffn;
-mod gdn;
+pub(crate) mod gdn;
 mod gdp;
 mod mla;
+pub(crate) mod mtp_verify;
+pub(crate) mod ple;
+pub(crate) mod qsa;
 mod wide_res;
 
 use bytemuck::cast_slice;
@@ -354,6 +359,36 @@ pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
             backend.set_last_moe_probe(probe);
             return Ok(());
         }
+        FusedOp::DhcMoeBlock { layer, .. } => {
+            return match backend {
+                CompiledBackend::Live(rt, mx_opt, _, total_lt, _) => {
+                    **total_lt += ctx.batch.m() as u64;
+                    let mx = mx_opt
+                        .as_deref_mut()
+                        .ok_or_else(|| EngineError::Runtime("missing MoeExecutor".into()))?;
+                    dhc::run_live_dhc_moe(ctx, rt, mx, None, layer as usize)
+                }
+                CompiledBackend::Sink(s, _) => {
+                    let l = layer as usize;
+                    let pm = *ctx.layers[l].packed_moe(layer)?;
+                    let mlp_hc = ctx.dhc_hc[l][1];
+                    let ne = ctx.cfg.moe.num_experts as usize;
+                    let d_slot_row = ctx.addrs.slot_table + (l * ne * 2) as u64;
+                    dhc::dispatch_resident_dhc_moe(
+                        (ctx.catalog, ctx.cfg, ctx.weight_arena, ctx.ws_arena, ctx.ws),
+                        *s,
+                        &mlp_hc,
+                        &pm,
+                        (ctx.dhc_exec.moe_quants, ctx.nvfp4_seq, ctx.moe_top_p, ctx.moe_min_k),
+                        (l, ctx.batch.m(), d_slot_row),
+                        None,
+                        (0, 0),
+                        (true, ctx.dhc_exec.allow_fuse_hc),
+                    )
+                    .map(|_| ())
+                }
+            };
+        }
         _ => {}
     }
     match backend {
@@ -381,7 +416,82 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
         | FusedOp::Rope { .. }
         | FusedOp::MoeBlock { .. }
         | FusedOp::LatentMoeRoute(..)
-        | FusedOp::LatentMoeFinish(..) => Ok(()),
+        | FusedOp::LatentMoeFinish(..)
+        | FusedOp::PleInject { .. }
+        | FusedOp::DhcMoeBlock { .. } => Ok(()),
+        FusedOp::DhcInputMix {
+            layer,
+            is_mlp,
+            src,
+            dst,
+            ..
+        } => dhc::dispatch_dhc_input_mix(ctx, sink, (layer, is_mlp, src, dst)),
+        FusedOp::DhcBlockInject { layer, block_out } => {
+            dhc::dispatch_dhc_block_inject(ctx, sink, (layer, block_out))
+        }
+        FusedOp::DhcFinalCollapse { src, dst } => {
+            dhc::dispatch_dhc_final_collapse(ctx, sink, (src, dst))
+        }
+        FusedOp::QsaAttention { layer, qsa_idx, .. } => {
+            let l = layer as usize;
+            let super::TokenMixerWeights::Qsa(qsa) = ctx.layers[l].token_mixer else {
+                return Err(EngineError::Runtime(format!("layer {layer} missing QSA")));
+            };
+            let (has_gate, has_idx) = qsa::dispatch_qsa_qkv_gate_idx(
+                ctx.catalog,
+                sink,
+                ctx.cfg,
+                ctx.weight_arena,
+                ctx.ws_arena,
+                ctx.ws,
+                &qsa,
+                None,
+                m,
+                ctx.dhc_exec.use_planar_qkv,
+            )?;
+            let st = qsa::qsa_row_strides(ctx.cfg);
+            let (iters, rows) = ctx.batch.iters_per_m();
+            let kv_q = ctx.kv.kv_quant();
+            for bi in 0..iters {
+                let (slot, pos) = ctx.batch.slot_pos_at(bi);
+                let addrs = qsa::qsa_row_addrs(st, ctx.ws, has_gate, None, bi);
+                let kv = ctx.kv.resolve(ctx.state_arena, qsa_idx as usize, slot)?;
+                let k_idx = ctx
+                    .qsa_k_idx_planes
+                    .get(qsa_idx as usize)
+                    .and_then(|&id| ctx.state_arena.slice(id, slot))
+                    .unwrap_or_default();
+                let rope = ctx.addrs.rope_addrs_for_slot(slot);
+                qsa::dispatch_dense_qsa_attn(
+                    (ctx.catalog, ctx.cfg, ctx.weight_arena, ctx.ws, kv_q),
+                    sink,
+                    &qsa,
+                    addrs,
+                    (k_idx, kv, rope),
+                    (
+                        ctx.state_arena.layout().max_ctx(),
+                        ctx.state_arena.layout().max_ctx(),
+                        rows,
+                        pos as i32,
+                    ),
+                    (has_idx, ctx.dhc_exec.use_split_gqa || iters > 1),
+                )?;
+            }
+            let attn_hc = ctx.dhc_hc[l][0];
+            let fuse = dhc::dhc_mixer_fuses_hc(ctx.cfg, &ctx.layers[l], ctx.dhc_exec.allow_fuse_hc);
+            dhc::dispatch_linear_or_hc_inject(
+                (ctx.catalog, ctx.weight_arena, ctx.ws_arena, ctx.ws),
+                sink,
+                ctx.ws.d_attn_out,
+                &qsa.o_proj,
+                m,
+                (
+                    fuse,
+                    attn_hc.post_addr(ctx.ws.d_hc_post),
+                    attn_hc.post_stride(),
+                ),
+            )
+        }
         FusedOp::RmsNorm { src, norm, dst } => {
             sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
             ctx_rmsnorm(

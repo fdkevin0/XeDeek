@@ -9,7 +9,7 @@ use std::time::Instant;
 use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, L0Runtime, PinnedHostBuffer};
 use xedeek_runtime::api::MultimodalSpanKey;
 
-use crate::causal_target::{DevSlice, PrefixRestore};
+use crate::causal_target::DevSlice;
 use crate::kv::paged::PagedKvDevice;
 use crate::kv::{DiskCheckpointMeta, NvmePrefixStore, KV_PAGE_TOKENS, MIN_EXACT_PREFIX_LEN};
 use crate::EngineError;
@@ -368,102 +368,6 @@ pub(crate) fn save_device_segments(
         }
     }
     cache.store_bytes(tokens, blob, exact_next_token);
-    Ok(())
-}
-
-/// Restores a sequence of [`DevSlice`] segments inside `arena` from L2 NVMe.
-/// Returns `Some((PrefixRestore, restored_tokens))` on hit, or `None` on miss.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "multi-segment arena DevSlice restore operands"
-)]
-pub(crate) fn restore_arena_segments(
-    cache: &NvmeStateCache,
-    arena: &mut DeviceArena,
-    stage: &mut PinnedHostBuffer,
-    runtime: &mut L0Runtime,
-    prompt_ids: &[i32],
-    max_restore_tokens: usize,
-    need_logits: bool,
-    plan_segments: impl FnOnce(usize) -> Option<Vec<(DevSlice, usize)>>,
-) -> Result<Option<(PrefixRestore, Vec<i32>)>, EngineError> {
-    let mut planned = None;
-    let Some(loaded) =
-        cache.find_and_load_segments(prompt_ids, max_restore_tokens, need_logits, |n_tok| {
-            let segs = plan_segments(n_tok)?;
-            let lens = segs.iter().map(|&(_, len)| len).collect();
-            planned = Some(segs);
-            Some(lens)
-        })
-    else {
-        return Ok(None);
-    };
-    let (Some(planned), Some(slices)) = (planned, loaded.segments()) else {
-        return Ok(None);
-    };
-    let list = runtime.compute()?;
-    for ((dev_slice, _), bytes) in planned.into_iter().zip(slices) {
-        copy_dev_slice_h2d_chunked(arena, list, dev_slice, bytes, stage)?;
-    }
-    let restore = PrefixRestore {
-        cache_tier: 2,
-        cached_tokens: loaded.token_count(),
-        restore_ms: loaded.elapsed_ms(),
-        exact_next_token: loaded.exact_next_token_meta(),
-    };
-    Ok(Some((restore, loaded.meta.tokens)))
-}
-
-/// Restores the longest matching L2 NVMe paged-KV checkpoint into `kv` `slot` using batched H2D.
-pub(crate) fn restore_paged_kv_nvme_slot(
-    cache: &NvmeStateCache,
-    kv: &mut PagedKvDevice,
-    stage: &mut Option<PinnedHostBuffer>,
-    list: &mut ImmediateList,
-    slot: usize,
-    prompt_ids: &[i32],
-    max_restore_tokens: usize,
-) -> Result<PrefixRestore, EngineError> {
-    let Some(stage_buf) = stage.as_mut() else {
-        return Ok(PrefixRestore::default());
-    };
-    let cap = max_restore_tokens.min(prompt_ids.len().saturating_sub(1));
-    let Some(loaded) = cache.find_and_load_segments(prompt_ids, cap, true, |n_tok| {
-        kv.can_fit_tokens_slot(slot, n_tok)
-            .then(|| vec![n_tok.div_ceil(KV_PAGE_TOKENS) * kv.bytes_per_page()])
-    }) else {
-        return Ok(PrefixRestore::default());
-    };
-    let Some(segs) = loaded.segments() else {
-        return Ok(PrefixRestore::default());
-    };
-    let n_tok = loaded.token_count();
-    kv.restore_slot_pages_h2d(slot, list, stage_buf, n_tok, segs[0])?;
-    Ok(PrefixRestore {
-        cache_tier: 2,
-        cached_tokens: n_tok,
-        restore_ms: loaded.elapsed_ms(),
-        exact_next_token: None,
-    })
-}
-
-/// Captures `tokens` from `kv` `slot` via batched D2H and writes it asynchronously to L2 NVMe.
-pub(crate) fn save_paged_kv_nvme_slot(
-    cache: &NvmeStateCache,
-    kv: &PagedKvDevice,
-    stage: &mut Option<PinnedHostBuffer>,
-    list: &mut ImmediateList,
-    slot: usize,
-    tokens: &[i32],
-) -> Result<(), EngineError> {
-    if !cache.can_store_exact(tokens, false) {
-        return Ok(());
-    }
-    let Some(stage_buf) = stage.as_mut() else {
-        return Ok(());
-    };
-    let bytes = kv.capture_slot_pages_d2h(slot, list, stage_buf, tokens.len())?;
-    cache.store_bytes(tokens, bytes, None);
     Ok(())
 }
 

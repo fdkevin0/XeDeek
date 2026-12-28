@@ -1,4 +1,4 @@
-//! Lossless speculative decoder (`SpeculativeDecoder`) pairing Flash-Next Target `LoadedModel`
+//! Lossless speculative decoder (`SpeculativeDecoder`) pairing DHC-4 [`CompiledEngine`]
 //! with native Qwen4 MTP (`NEXTN`, `k=0..=3`, `M=1..=4` verify) over a shared `VerifyWorkspace`
 //! and lossless `TokenSampler` verification.
 
@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use xedeek_hf::dir_has_embedded_mtp;
-use xedeek_runtime::api::StopTokens;
+use xedeek_runtime::api::{PromptCachePlan, StopTokens};
 use xedeek_runtime::sampler::{SamplingParams, TokenSampler};
 
 use super::runner::{
@@ -15,28 +15,45 @@ use super::runner::{
 pub use crate::causal_target::{
     parse_adaptive_k_mode, AdaptiveKMode, SpecDecodeConfig, SpeculativeStats,
 };
-use crate::flash_next::decode::{forward_single_token, SingleTokenDecodeOpts};
-use crate::flash_next::model_types::LoadedModel;
-use crate::flash_next::prefill::{prefill_tokens, prefill_with_hc};
-use crate::flash_next::runtime_ops::reset_states;
-use crate::flash_next::verify::target_verify::{
-    commit_verify, verify_batch_argmax, verify_batch_topk64,
+use crate::models::compiled::ops::dhc_exec::SingleTokenDecodeOpts;
+use crate::models::compiled::ops::mtp_verify::{
+    commit_verify, verify_batch_argmax, verify_batch_topk64, VerifyWorkspace, GPU_VERIFY_TOPK,
 };
-use crate::flash_next::verify::verify_ws::{VerifyWorkspace, GPU_VERIFY_TOPK};
+use crate::models::compiled::prefix_host::CompiledPrefixHost as Host;
+use crate::models::compiled::{CompiledEngine, CompiledKvStore};
+use crate::prefix_cache::{CacheLookupOutcome, PrefixCacheManager};
 use crate::spec_driver::{
     copy_recent_window, decode_target_only, initial_recent, ms_since, new_sampler_from_params,
     run_spec_loop_auto, sample_mtp_topk_draft, sample_or_argmax, CommitAccounting, CoupledSampler,
     CoupledSamplingMode, DraftRoundCtx, DraftStepDecision, DraftedBurst, MtpAdaptiveKController,
-    MtpDraftSession, RoundReport, SpecIndexes, SpecLoopOutcome, SpecLoopState, SpecSession,
-    VerifyCommit,
+    MtpDraftSession, RoundReport, SpecContinuation, SpecIndexes, SpecLoopOutcome, SpecLoopState,
+    SpecSession, VerifyCommit,
 };
 use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
 
+/// Output telemetry returned by [`run_speculative_with_cache`].
+pub(crate) type SpecRunOutput = crate::causal_target::CustomSpecOutput;
+
+/// Outcome of an interruptible `B == 1` speculative run.
+pub(crate) enum SpecRunOutcome {
+    Finished(SpecRunOutput),
+    Yielded(Box<SpecContinuation>),
+}
+
+/// Bundled per-request parameters for prefix-cached speculative generation.
+pub(crate) struct SpecCacheRunReq<'a> {
+    pub(crate) prompt_ids: &'a [i32],
+    pub(crate) cache_plan: &'a PromptCachePlan,
+    pub(crate) max_new_tokens: usize,
+    pub(crate) stops: StopTokens<'a>,
+    pub(crate) sampling: &'a SamplingParams,
+}
+
 /// Prefills `prompt_ids` while feeding shifted `(tok[i+1], target_hc_hidden[i])` pairs into
 /// [`Qwen4MtpRunner`]'s 1-layer QSA KV cache and saving `target_hc_hidden[last]` for the first draft.
 fn prefill_prompt_with_mtp(
-    model: &mut LoadedModel,
+    model: &mut CompiledEngine,
     mtp: &mut Qwen4MtpRunner,
     prompt_ids: &[i32],
     pos_start: usize,
@@ -46,8 +63,7 @@ fn prefill_prompt_with_mtp(
     let start = end - crate::spec_driver::prefill_tail_len(prompt_ids.len());
     mtp.reset_context(start);
     // The draft context is bounded, but the target must keep its ordinary chunking and arithmetic.
-    prefill_with_hc(
-        model,
+    model.prefill_dhc_with_hc(
         prompt_ids,
         pos_start,
         true,
@@ -58,8 +74,8 @@ fn prefill_prompt_with_mtp(
                 return Ok(());
             }
             mtp.feed_pending_hc(model, tokens[skip])?;
-            let row_bytes = 8 * model.config.hidden_size as usize;
-            let hc = model.ws.x_hc.offset_bytes(skip * row_bytes);
+            let row_bytes = 8 * model.cfg.hidden_size as usize;
+            let hc = model.ws.d_xhc.offset_bytes(skip * row_bytes);
             mtp.prefill_context(model, &tokens[skip + 1..], hc)?;
             mtp.save_last_target_hc(model, tokens.len() - 1)?;
             Ok(())
@@ -67,7 +83,7 @@ fn prefill_prompt_with_mtp(
     )
 }
 
-/// Lossless speculative decoder pairing Target `LoadedModel` with native `Qwen4MtpRunner`.
+/// Lossless speculative decoder pairing Target [`CompiledEngine`] with native `Qwen4MtpRunner`.
 pub struct SpeculativeDecoder {
     pub(crate) mtp: Box<Qwen4MtpRunner>,
     pub(crate) mtp_ctrl: Box<MtpAdaptiveKController>,
@@ -77,14 +93,14 @@ pub struct SpeculativeDecoder {
 impl SpeculativeDecoder {
     /// Loads embedded Qwen4 MTP weights from `draft_dir` into `model`'s `L0Context`.
     pub fn new(
-        model: &mut LoadedModel,
+        model: &mut CompiledEngine,
         draft_dir: impl AsRef<Path>,
         cfg: SpecDecodeConfig,
     ) -> Result<Self, EngineError> {
         let path = draft_dir.as_ref();
         if !dir_has_embedded_mtp(path) {
             return Err(EngineError::InvalidInput(format!(
-                "FlashNext speculative decoding requires embedded Qwen4 MTP weights: {}",
+                "Qwen4 speculative decoding requires embedded Qwen4 MTP weights: {}",
                 path.display()
             )));
         }
@@ -131,7 +147,7 @@ impl SpeculativeDecoder {
     /// Return both the emitted token and the target argmax retained for prefix checkpoints.
     pub(crate) fn prefill_prompt(
         &mut self,
-        model: &mut LoadedModel,
+        model: &mut CompiledEngine,
         prompt: &[i32],
         pos: usize,
         mut sampler: Option<&mut TokenSampler>,
@@ -149,7 +165,7 @@ impl SpeculativeDecoder {
     /// Generates up to `max_new_tokens` tokens using lossless speculative decoding.
     pub fn generate<'a>(
         &mut self,
-        model: &mut LoadedModel,
+        model: &mut CompiledEngine,
         prompt_ids: &[i32],
         max_new_tokens: usize,
         stops: impl Into<StopTokens<'a>>,
@@ -161,7 +177,7 @@ impl SpeculativeDecoder {
     /// Generates up to `max_new_tokens` tokens, invoking `on_batch` per emitted token batch (`false` cancels).
     pub fn generate_stream<'a, F>(
         &mut self,
-        model: &mut LoadedModel,
+        model: &mut CompiledEngine,
         prompt_ids: &[i32],
         max_new_tokens: usize,
         stops: impl Into<StopTokens<'a>>,
@@ -175,7 +191,7 @@ impl SpeculativeDecoder {
         if prompt_ids.is_empty() || max_new_tokens == 0 {
             return Ok((Vec::new(), stats));
         }
-        reset_states(model)?;
+        model.reset_internal_states()?;
         self.reset_draft_context(0);
         self.reset_round_state();
 
@@ -183,8 +199,13 @@ impl SpeculativeDecoder {
         let mut recent = initial_recent(prompt_ids, sampling, max_new_tokens);
         let tp0 = Instant::now();
         let cur = if max_new_tokens == 1 {
-            let (argmax, l_opt) =
-                prefill_tokens(model, prompt_ids, 0, true, !sampling.is_pure_greedy())?;
+            let (argmax, l_opt) = model.prefill_dhc_with_hc(
+                prompt_ids,
+                0,
+                true,
+                !sampling.is_pure_greedy(),
+                |_, _, _| Ok(()),
+            )?;
             sample_or_argmax(smp.as_mut(), argmax, l_opt, &recent)
         } else {
             self.prefill_prompt(model, prompt_ids, 0, smp.as_mut(), &mut recent)?
@@ -220,11 +241,11 @@ impl SpeculativeDecoder {
     #[expect(
         clippy::too_many_arguments,
         clippy::needless_pass_by_value,
-        reason = "preserves cross-module interruptible speculative decode signature called from flash_next_actor"
+        reason = "preserves cross-module interruptible speculative decode signature"
     )]
     pub(crate) fn run_decode_loop_interruptible<F, Y>(
         &mut self,
-        model: &mut LoadedModel,
+        model: &mut CompiledEngine,
         cur_tok: i32,
         start_pos: usize,
         max_new_tokens: usize,
@@ -286,10 +307,305 @@ impl SpeculativeDecoder {
             should_yield,
         )?;
         let yielded = (out == SpecLoopOutcome::Yielded).then_some((next_tok, next_pos));
-        model.moe.wait_pending_promo()?;
+        if let Some(mx) = model.moe.exec.as_mut() {
+            mx.wait_pending_promo()?;
+        }
         stats.decode_ms += ms_since(t_dec0);
         Ok(yielded)
     }
+}
+
+fn prefill_checkpoints(
+    model: &mut CompiledEngine,
+    cache: &mut PrefixCacheManager,
+    prompt_ids: &[i32],
+    restored_len: usize,
+    prior_lcp: usize,
+    cache_plan: &PromptCachePlan,
+    allow_nvme: bool,
+) -> Result<usize, EngineError> {
+    let mut off = restored_len;
+    if !model.slot_multimodal.first().is_some_and(Option::is_some) {
+        for cp in model.prefill_plan.checkpoints(
+            prompt_ids.len(),
+            restored_len,
+            prior_lcp,
+            cache_plan,
+            allow_nvme,
+        ) {
+            model.prefill_dhc_with_hc(&prompt_ids[off..cp], off, false, false, |_, _, _| Ok(()))?;
+            if cache_plan.sys_prefix_len > 0 && cp == cache_plan.sys_prefix_len {
+                cache.pin_root_prefix(&prompt_ids[..cp], &[]);
+            }
+            cache.save_checkpoint(Host(model), &prompt_ids[..cp], &[], None, allow_nvme)?;
+            off = cp;
+        }
+    }
+    Ok(off)
+}
+
+fn finish_outcome(
+    cache: &mut PrefixCacheManager,
+    is_multimodal: bool,
+    prompt_ids: &[i32],
+    out: SpecRunOutput,
+    next_argmax: Option<i32>,
+) -> SpecRunOutcome {
+    if !is_multimodal {
+        cache.record_l1_resident(prompt_ids, &[], &out.generated, next_argmax);
+        cache.record_recent_prompt(prompt_ids, &[]);
+    }
+    SpecRunOutcome::Finished(out)
+}
+
+/// Executes prefix-cached MTP speculative generation for `req.prompt_ids`.
+#[cfg(test)]
+pub(crate) fn run_speculative_with_cache<F>(
+    model: &mut CompiledEngine,
+    spec: &mut SpeculativeDecoder,
+    cache: &mut PrefixCacheManager,
+    req: &SpecCacheRunReq<'_>,
+    on_batch: F,
+) -> Result<SpecRunOutput, EngineError>
+where
+    F: FnMut(&[i32]) -> bool,
+{
+    match run_speculative_with_cache_interruptible(model, spec, cache, req, on_batch, || false)? {
+        SpecRunOutcome::Finished(out) => Ok(out),
+        SpecRunOutcome::Yielded(_) => unreachable!("non-interruptible spec run never yields"),
+    }
+}
+
+/// Executes prefix-cached speculative generation on Slot `0`, yielding cleanly after
+/// the current committed verify round whenever `should_yield()` returns `true`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single linear prefix-cached speculative decode pipeline without single-use shuttle structs"
+)]
+pub(crate) fn run_speculative_with_cache_interruptible<F, Y>(
+    model: &mut CompiledEngine,
+    spec: &mut SpeculativeDecoder,
+    cache: &mut PrefixCacheManager,
+    req: &SpecCacheRunReq<'_>,
+    mut on_batch: F,
+    mut should_yield: Y,
+) -> Result<SpecRunOutcome, EngineError>
+where
+    F: FnMut(&[i32]) -> bool,
+    Y: FnMut() -> bool,
+{
+    if req.prompt_ids.is_empty() || req.max_new_tokens == 0 {
+        return Ok(SpecRunOutcome::Finished(SpecRunOutput::default()));
+    }
+    let is_multimodal = model.slot_multimodal.first().is_some_and(Option::is_some);
+    let pure_greedy = req.sampling.is_pure_greedy();
+    let allow_nvme = !is_multimodal && cache.effective_allow_nvme(req.cache_plan);
+    let prior_lcp = if is_multimodal {
+        0
+    } else {
+        cache.best_recent_lcp(req.prompt_ids, &[])
+    };
+    let outcome = if is_multimodal {
+        spec.reset_draft_context(0);
+        CacheLookupOutcome::default()
+    } else {
+        // An exact greedy hit has no pending HC. The first target-only step supplies it.
+        let o = cache.lookup_and_restore(Host(model), req.prompt_ids, &[], !pure_greedy)?;
+        spec.reset_draft_context(o.cached_tokens);
+        o
+    };
+    spec.reset_round_state();
+
+    let mut stats = SpeculativeStats::default();
+    let mut sampler = new_sampler_from_params(req.sampling);
+    let mut recent_tokens = initial_recent(req.prompt_ids, req.sampling, req.max_new_tokens);
+    let restored_len = outcome.cached_tokens;
+
+    if req.max_new_tokens == 1 {
+        let tp0 = Instant::now();
+        let (tok, next_argmax) = if let Some(tok) = outcome.exact_next_token {
+            stats.prefill_ms = outcome.restore_ms;
+            (tok, tok)
+        } else {
+            let off = prefill_checkpoints(
+                model,
+                cache,
+                req.prompt_ids,
+                restored_len,
+                prior_lcp,
+                req.cache_plan,
+                allow_nvme,
+            )?;
+            let (argmax_tok, logits_opt) = model.prefill_dhc_with_hc(
+                &req.prompt_ids[off..],
+                off,
+                true,
+                !pure_greedy,
+                |_, _, _| Ok(()),
+            )?;
+            stats.prefill_ms = ms_since(tp0);
+            let tok = sample_or_argmax(sampler.as_mut(), argmax_tok, logits_opt, &recent_tokens);
+            if !is_multimodal {
+                let _ = cache.save_checkpoint(
+                    Host(model),
+                    req.prompt_ids,
+                    &[],
+                    Some(argmax_tok),
+                    allow_nvme,
+                );
+            }
+            (tok, argmax_tok)
+        };
+        stats.cancelled = !on_batch(&[tok]);
+        stats.total_emitted = 1;
+        let out = SpecRunOutput {
+            generated: vec![tok],
+            stats,
+            cache_tier: outcome.cache_tier,
+            cached_tokens: restored_len,
+            restore_ms: outcome.restore_ms,
+        };
+        return Ok(finish_outcome(
+            cache,
+            is_multimodal,
+            req.prompt_ids,
+            out,
+            Some(next_argmax),
+        ));
+    }
+
+    let (cur_tok, tail_argmax, prefill_ms) = if restored_len == req.prompt_ids.len() {
+        let tok = outcome
+            .exact_next_token
+            .ok_or_else(|| EngineError::Runtime("exact prefix hit missing next_token".into()))?;
+        (tok, None, outcome.restore_ms)
+    } else {
+        let tp0 = Instant::now();
+        let off = prefill_checkpoints(
+            model,
+            cache,
+            req.prompt_ids,
+            restored_len,
+            prior_lcp,
+            req.cache_plan,
+            allow_nvme,
+        )?;
+        let (tok, argmax_tok) = spec.prefill_prompt(
+            model,
+            &req.prompt_ids[off..],
+            off,
+            sampler.as_mut(),
+            &mut recent_tokens,
+        )?;
+        (tok, Some(argmax_tok), ms_since(tp0))
+    };
+    stats.prefill_ms = prefill_ms;
+    if let Some(sb) = model.step_bytes.as_ref() {
+        model.step_tracker.record(StepEvent::PrefillUntracked(
+            sb,
+            restored_len,
+            req.prompt_ids.len().saturating_sub(restored_len),
+        ));
+    }
+
+    let mut generated = Vec::with_capacity(req.max_new_tokens);
+    generated.push(cur_tok);
+    let batch_ok = on_batch(&[cur_tok]);
+    model.step_tracker.record(StepEvent::FirstToken);
+    if !batch_ok || req.stops.contains(cur_tok) {
+        if !is_multimodal {
+            if let Some(argmax_tok) = tail_argmax {
+                let _ = cache.save_checkpoint(
+                    Host(model),
+                    req.prompt_ids,
+                    &[],
+                    Some(argmax_tok),
+                    allow_nvme,
+                );
+            }
+        }
+        stats.cancelled = !batch_ok;
+        stats.total_emitted = 1;
+        let out = SpecRunOutput {
+            generated,
+            stats,
+            cache_tier: outcome.cache_tier,
+            cached_tokens: restored_len,
+            restore_ms: outcome.restore_ms,
+        };
+        return Ok(finish_outcome(
+            cache,
+            is_multimodal,
+            req.prompt_ids,
+            out,
+            Some(tail_argmax.unwrap_or(cur_tok)),
+        ));
+    }
+
+    // Stage only the BCS D2H transfer before decode mutates GPU state; assemble Vec<u8> + L2 NVMe write after decode finishes.
+    let staged_tail = (!is_multimodal)
+        .then_some(tail_argmax)
+        .flatten()
+        .and_then(|argmax_tok| {
+            cache
+                .stage_prompt_checkpoint(
+                    Host(model),
+                    req.prompt_ids,
+                    &[],
+                    Some(argmax_tok),
+                    allow_nvme,
+                )
+                .ok()
+                .flatten()
+        });
+
+    let yielded = spec.run_decode_loop_interruptible(
+        model,
+        cur_tok,
+        req.prompt_ids.len(),
+        req.max_new_tokens,
+        req.stops,
+        req.sampling,
+        sampler.as_mut(),
+        &mut generated,
+        &mut recent_tokens,
+        true,
+        &mut on_batch,
+        &mut stats,
+        &mut should_yield,
+    )?;
+    if let Some(staged) = staged_tail {
+        cache.finalize_staged_checkpoint(staged);
+    }
+    if let Some((cur_tok, cur_pos)) = yielded {
+        return Ok(SpecRunOutcome::Yielded(Box::new(SpecContinuation {
+            cur_tok,
+            cur_pos,
+            generated,
+            recent: recent_tokens,
+            sampler,
+            t_dec: Instant::now(),
+            stats,
+            cache_tier: outcome.cache_tier,
+            cached_tokens: restored_len,
+            restore_ms: outcome.restore_ms,
+        })));
+    }
+    let next_argmax = generated.last().copied().filter(|_| pure_greedy);
+    let out = SpecRunOutput {
+        generated,
+        stats,
+        cache_tier: outcome.cache_tier,
+        cached_tokens: restored_len,
+        restore_ms: outcome.restore_ms,
+    };
+    Ok(finish_outcome(
+        cache,
+        is_multimodal,
+        req.prompt_ids,
+        out,
+        next_argmax,
+    ))
 }
 
 #[derive(Default)]
@@ -306,7 +622,7 @@ struct FlashNextSpecSession<'a> {
     mtp: &'a mut Qwen4MtpRunner,
     mtp_ctrl: &'a mut MtpAdaptiveKController,
     vws: &'a mut VerifyWorkspace,
-    model: &'a mut LoadedModel,
+    model: &'a mut CompiledEngine,
     penalty_window: usize,
     track_metrics: bool,
     dynamic: bool,
@@ -389,7 +705,7 @@ impl SpecSession for FlashNextSpecSession<'_> {
         }
         let (src0, toks0) = if self.pend_len > 0 {
             (
-                MtpTargetHcSrc::ModelWs(self.model.ws.x_hc),
+                MtpTargetHcSrc::ModelWs(self.model.ws.d_xhc),
                 &self.pend_toks[..self.pend_len],
             )
         } else {
@@ -495,10 +811,12 @@ impl SpecSession for FlashNextSpecSession<'_> {
         recent: &[i32],
     ) -> Result<i32, EngineError> {
         // Drain any in-flight VerifyCopy EPLB promotion before M=1 decode touches slot tables or staging.
-        self.model.moe.wait_pending_promo()?;
+        if let Some(mx) = self.model.moe.exec.as_mut() {
+            mx.wait_pending_promo()?;
+        }
         let next = decode_target_only(sampler, recent, |want_logits| {
-            forward_single_token(
-                self.model,
+            self.model.forward_dhc_single_token_slot(
+                0,
                 cur_tok,
                 pos,
                 SingleTokenDecodeOpts::decode(want_logits),
@@ -514,9 +832,11 @@ impl SpecSession for FlashNextSpecSession<'_> {
         pos: usize,
         coupled: &mut CoupledSampler,
     ) -> Result<i32, EngineError> {
-        self.model.moe.wait_pending_promo()?;
-        let (argmax, logits) = forward_single_token(
-            self.model,
+        if let Some(mx) = self.model.moe.exec.as_mut() {
+            mx.wait_pending_promo()?;
+        }
+        let (argmax, logits) = self.model.forward_dhc_single_token_slot(
+            0,
             cur_tok,
             pos,
             SingleTokenDecodeOpts::decode(true),
@@ -569,21 +889,23 @@ impl SpecSession for FlashNextSpecSession<'_> {
 
     fn on_yield(&mut self, cur_pos: usize) {
         self.mtp.reset_context(cur_pos);
-        if let Some(pool) = self.model.kv_pool.as_mut() {
-            pool.pool.truncate_to_tokens(0, cur_pos);
+        if let CompiledKvStore::Tiered(tkv) = &mut self.model.kv_store {
+            if let Some(pool) = tkv.kv_pool.as_mut() {
+                pool.pool.truncate_to_tokens(0, cur_pos);
+            }
         }
     }
 
     fn set_working_set_frozen(&mut self, frozen: bool) {
-        self.model.set_working_set_frozen(frozen);
+        self.model.set_all_working_sets_frozen(frozen);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::compiled::CompiledLoadOptions;
     use crate::policy::{SpecGateState, SpecRuntimeGateConfig};
-    use crate::{load_flash_next_model, FlashNextLoadOptions};
     use std::path::PathBuf;
 
     struct OfflineQwen4MtpHarness {
@@ -954,13 +1276,13 @@ mod tests {
     fn mtp_resumes_after_local_kv_exhaustion() -> Result<(), EngineError> {
         let root = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"));
         let path = root.join("qwen4-35b-a3b");
-        let opts = FlashNextLoadOptions {
+        let opts = CompiledLoadOptions {
             weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
             hot_experts_per_layer: Some(128),
             enable_eplb: false,
-            ..FlashNextLoadOptions::default()
+            ..CompiledLoadOptions::default()
         };
-        let mut model = load_flash_next_model(&path, &opts)?;
+        let mut model = CompiledEngine::load(&path, &opts)?;
         let prompt = [100; crate::kv::KV_PAGE_TOKENS];
         // Leave one free draft row after shifted prefill, keeping the target context large.
         let mtp = Qwen4MtpRunner::load_for_model(&mut model, &path, prompt.len())?;
@@ -980,6 +1302,65 @@ mod tests {
             "K counts {:?}",
             stats.k_choice_counts
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model with embedded MTP"]
+    fn mtp_streams_the_full_vocab_first_draw_but_caches_the_target_argmax(
+    ) -> Result<(), EngineError> {
+        let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"))
+            .join("qwen4-35b-a3b");
+        let opts = CompiledLoadOptions {
+            weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
+            hot_experts_per_layer: Some(128),
+            enable_eplb: false,
+            ..CompiledLoadOptions::default()
+        };
+        let mut model = CompiledEngine::load(&dir, &opts)?;
+        let mut spec = SpeculativeDecoder::new(&mut model, &dir, SpecDecodeConfig::default())?;
+        let mut cache = model.prefix_cache.take().expect("prefix_cache");
+        let prompt = [
+            100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115,
+        ];
+        let sampling = SamplingParams {
+            temperature: 3.0,
+            seed: 42,
+            ..SamplingParams::greedy()
+        };
+
+        let (argmax, logits) =
+            model.prefill_dhc_with_hc(&prompt, 0, true, true, |_, _, _| Ok(()))?;
+        let (first, _) = spec.generate(&mut model, &prompt, 1, -1, &sampling)?;
+        let mut logits = logits.unwrap();
+        let score = logits[first[0] as usize];
+        let (_, cutoff, _) = logits.select_nth_unstable_by(63, |a, b| b.total_cmp(a));
+        assert!(score < *cutoff);
+
+        let (direct, stats) =
+            spec.generate_stream(&mut model, &prompt, 4, first[0], &sampling, |_| true)?;
+        assert_eq!(direct, first);
+        assert_eq!(stats.verify_rounds, 0);
+        let mut streamed = Vec::new();
+        let cache_plan = PromptCachePlan::default();
+        let req = SpecCacheRunReq {
+            prompt_ids: &prompt,
+            cache_plan: &cache_plan,
+            max_new_tokens: 4,
+            stops: StopTokens::new(-1, &first),
+            sampling: &sampling,
+        };
+        let out = run_speculative_with_cache(&mut model, &mut spec, &mut cache, &req, |batch| {
+            streamed.extend_from_slice(batch);
+            true
+        })?;
+        assert_eq!(streamed, first);
+        assert_eq!(out.generated, first);
+        assert!(!out.stats.cancelled);
+        assert_eq!(out.stats.verify_rounds, 0);
+        let hit = cache.lookup_and_restore(Host(&mut model), &prompt, &[], false)?;
+        assert_eq!(hit.cached_tokens, prompt.len());
+        assert_eq!(hit.exact_next_token, Some(argmax));
         Ok(())
     }
 }

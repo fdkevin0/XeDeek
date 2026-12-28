@@ -142,21 +142,8 @@ impl BackendCapabilities {
     #[must_use]
     pub const fn for_route(route: EngineRoute) -> Self {
         match route {
-            EngineRoute::FlashNextSoL => Self {
-                supports_ple_quant: true,
-                supports_kv_quant: false,
-                supports_vram_headroom: false,
-                supports_moe_pruning: true,
-                supports_zero_host_kv: true,
-                supports_inplace_rewind: false,
-                max_batch_size: 8,
-                max_recurrent_batch_size: 8,
-                draft_support: DraftSupport::EmbeddedMtpOnly,
-                default_prefill_chunk_m: 256,
-                prefer_all_physical_cores_single_ccd: false,
-            },
             EngineRoute::Compiled => Self {
-                supports_ple_quant: false,
+                supports_ple_quant: true,
                 supports_kv_quant: true,
                 supports_vram_headroom: true,
                 supports_moe_pruning: true,
@@ -204,8 +191,6 @@ pub struct EffectiveCapabilities {
 /// Canonical runner route derived purely from declarative [`ModelPlan`] features.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EngineRoute {
-    /// Tier-2 Speed-of-Light fast path (`FlashNextRunner`: DHC-4 + GDN/QSA-256 + SparseMoE).
-    FlashNextSoL,
     /// Compiled static fused-opcode engine (`CompiledRunner` / `CompiledEngine`).
     Compiled,
 }
@@ -217,43 +202,6 @@ impl EngineRoute {
     pub fn from_plan(plan: &ModelPlan) -> Option<Self> {
         if plan.is_draft_only() {
             return None;
-        }
-        if !plan.layers.is_empty()
-            && matches!(plan.residual, ResidualSpec::DynamicHc { streams: 4, .. })
-            && matches!(plan.schedule, ScheduleSpec::Linear)
-        {
-            let (mut has_gdn, mut has_qsa) = (false, false);
-            let all_ok = plan.layers.iter().all(|l| {
-                let tok = match l.token_mixer {
-                    TokenMixerSpec::Gdn { .. } => {
-                        has_gdn = true;
-                        true
-                    }
-                    TokenMixerSpec::Gqa {
-                        head_dim: 256,
-                        qsa_indexer: true,
-                        ..
-                    } => {
-                        has_qsa = true;
-                        true
-                    }
-                    _ => false,
-                };
-                tok && matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. })
-            });
-            if all_ok && has_gdn && has_qsa {
-                return Some(Self::FlashNextSoL);
-            }
-        }
-        if !plan.layers.is_empty()
-            && matches!(plan.schedule, ScheduleSpec::Looped { .. })
-            && matches!(plan.residual, ResidualSpec::AttnRes { .. })
-            && plan.layers.iter().all(|l| {
-                matches!(l.token_mixer, TokenMixerSpec::Gqa { .. })
-                    && matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. })
-            })
-        {
-            return Some(Self::Compiled);
         }
         Some(Self::Compiled)
     }
@@ -780,7 +728,12 @@ impl ModelPlan {
         let mut eff = self
             .structural_capabilities()
             .intersect(BackendCapabilities::for_route(route));
-        if matches!(self.residual, ResidualSpec::WideResidual { .. }) {
+        if matches!(self.residual, ResidualSpec::DynamicHc { .. }) {
+            eff.supports_kv_quant = false;
+            eff.supports_vram_headroom = false;
+            eff.max_batch_size = 8;
+            eff.default_prefill_chunk_m = 512;
+        } else if matches!(self.residual, ResidualSpec::WideResidual { .. }) {
             eff.supports_moe_pruning = false;
             eff.max_batch_size = 1;
             eff.default_prefill_chunk_m = 128;

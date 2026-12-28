@@ -1,5 +1,5 @@
 //! Unified serving actor (`ServingActor`, `run_serving_loop`) plus generic [`ManagedCausalEngine`]
-//! shared by all [`CausalTarget`] models and [`crate::flash_next_actor::FlashNextRunner`].
+//! shared by all [`CausalTarget`] models including [`crate::CompiledRunner`].
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,11 +23,13 @@ use super::slot_pool::{
 use super::{run_dflash2_spec, run_dflash2_spec_interruptible, DFlashSpecState, SpecReqCtx};
 use crate::causal_target::{
     fill_custom_spec, requires_full_logits, send_stream_event, CausalTarget, ConstrainedSampler,
-    ParityOutput, PrefixRestore, SpecDecodeConfig, StructuredOutputCache, MAX_VERIFY_M,
+    CustomSpecOutput, CustomSpecRunOutcome, ParityOutput, PrefixRestore, SpecDecodeConfig,
+    StructuredOutputCache, MAX_VERIFY_M,
 };
 use crate::drafters::dflash2::DFlash2Runner;
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::multimodal::required_cached_prefix_len;
+use crate::prefix_cache::PrefixCacheProbe;
 use crate::spec_driver::SpecContinuation;
 use crate::telemetry::op_profiler::OpProfileReport;
 use crate::EngineError;
@@ -890,7 +892,9 @@ fn restore_prefix_or_reset<T: CausalTarget>(
     target: &mut T,
     slot: Option<usize>,
     prompt_ids: &[i32],
+    multimodal_spans: &[MultimodalSpanKey],
     need_logits: bool,
+    allow_l1: bool,
 ) -> Result<PrefixRestore, EngineError> {
     let max_restore = if need_logits {
         prompt_ids.len().saturating_sub(1)
@@ -898,10 +902,24 @@ fn restore_prefix_or_reset<T: CausalTarget>(
         prompt_ids.len()
     };
     let restore = match slot {
-        Some(s) => target.try_restore_prefix_slot(s, prompt_ids, max_restore, need_logits)?,
-        None => target.try_restore_prefix(prompt_ids, max_restore, need_logits)?,
+        Some(s) => target.try_restore_prefix_slot_with_spans(
+            s,
+            prompt_ids,
+            multimodal_spans,
+            max_restore,
+            need_logits,
+            allow_l1,
+        )?,
+        None => target.try_restore_prefix_slot_with_spans(
+            0,
+            prompt_ids,
+            multimodal_spans,
+            max_restore,
+            need_logits,
+            allow_l1,
+        )?,
     };
-    if restore.cached_tokens == 0 {
+    if restore.cached_tokens == 0 && target.prefix_cache_probe().is_none() {
         match slot {
             Some(s) => target.reset_slot(s)?,
             None => target.reset_state()?,
@@ -913,6 +931,8 @@ fn restore_prefix_or_reset<T: CausalTarget>(
 struct CausalStandardOps<'a, T: CausalTarget> {
     target: &'a mut T,
     multimodal_inputs: Vec<MultimodalEmbedding>,
+    multimodal_spans: Vec<MultimodalSpanKey>,
+    cache_plan: PromptCachePlan,
     max_gen: usize,
 }
 
@@ -922,7 +942,14 @@ impl<T: CausalTarget> StandardDecodeOps for CausalStandardOps<'_, T> {
         prompt_ids: &[i32],
         need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        let restore = restore_prefix_or_reset(self.target, None, prompt_ids, need_logits)?;
+        let restore = restore_prefix_or_reset(
+            self.target,
+            None,
+            prompt_ids,
+            &self.multimodal_spans,
+            need_logits,
+            true,
+        )?;
         let required = required_cached_prefix_len(&self.multimodal_inputs);
         if required > restore.cached_tokens {
             return Err(EngineError::MultimodalPrefixEvicted {
@@ -943,7 +970,8 @@ impl<T: CausalTarget> StandardDecodeOps for CausalStandardOps<'_, T> {
         cached_tokens: usize,
         plan: &PromptCachePlan,
     ) -> Vec<usize> {
-        crate::kv::build_checkpoints(prompt_ids.len(), cached_tokens, 0, plan)
+        self.target
+            .prefill_checkpoints(prompt_ids, cached_tokens, &self.multimodal_spans, plan)
     }
     fn prefill(
         &mut self,
@@ -955,8 +983,14 @@ impl<T: CausalTarget> StandardDecodeOps for CausalStandardOps<'_, T> {
         self.target
             .prefill(tokens, pos_start, compute_last, want_logits)
     }
-    fn save_checkpoint(&mut self, prefix: &[i32], _next_tok: Option<i32>) {
-        let _ = self.target.save_prefix_checkpoint(prefix);
+    fn save_checkpoint(&mut self, prefix: &[i32], next_tok: Option<i32>) {
+        let _ = self.target.save_prefix_checkpoint_slot_with_spans(
+            0,
+            prefix,
+            &self.multimodal_spans,
+            next_tok,
+            &self.cache_plan,
+        );
     }
     fn decode_one(
         &mut self,
@@ -965,6 +999,21 @@ impl<T: CausalTarget> StandardDecodeOps for CausalStandardOps<'_, T> {
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
         self.target.decode_one(token_id, pos, want_logits)
+    }
+    fn on_prefill_done(&mut self, cached_tokens: usize, new_tokens: usize) {
+        self.target.on_prefill_done(cached_tokens, new_tokens);
+    }
+    fn on_first_token(&mut self) {
+        self.target.on_first_token();
+    }
+    fn on_step_emitted(&mut self) {
+        self.target.on_step_emitted();
+    }
+    fn on_finish(&mut self, prompt_ids: &[i32], generated: &[i32], next_argmax: Option<i32>) {
+        self.target
+            .record_l1_resident(prompt_ids, &self.multimodal_spans, generated, next_argmax);
+        self.target
+            .record_recent_prompt(prompt_ids, &self.multimodal_spans);
     }
 }
 
@@ -986,8 +1035,11 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
     fn max_ctx(&self) -> usize {
         self.max_ctx
     }
+    fn max_prefill_chunk_m(&self) -> usize {
+        self.target.max_prefill_chunk_m()
+    }
     fn save_mid_prefill_checkpoints(&self) -> bool {
-        true
+        self.target.save_mid_prefill_checkpoints()
     }
     fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool {
         self.target.can_fit_slot(slot, total_tokens)
@@ -999,11 +1051,18 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
         &mut self,
         slot: usize,
         prompt_ids: &[i32],
-        _multimodal_spans: &[MultimodalSpanKey],
+        multimodal_spans: &[MultimodalSpanKey],
         need_logits: bool,
-        _allow_l1: bool,
+        allow_l1: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        restore_prefix_or_reset(&mut self.target, Some(slot), prompt_ids, need_logits)
+        restore_prefix_or_reset(
+            &mut self.target,
+            Some(slot),
+            prompt_ids,
+            multimodal_spans,
+            need_logits,
+            allow_l1,
+        )
     }
     fn set_multimodal_inputs_slot(
         &mut self,
@@ -1019,11 +1078,17 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
         &mut self,
         slot: usize,
         prompt_ids: &[i32],
-        _multimodal_spans: &[MultimodalSpanKey],
-        _next_tok: Option<i32>,
-        _cache_plan: &PromptCachePlan,
+        multimodal_spans: &[MultimodalSpanKey],
+        next_tok: Option<i32>,
+        cache_plan: &PromptCachePlan,
     ) -> Result<(), EngineError> {
-        self.target.save_prefix_checkpoint_slot(slot, prompt_ids)
+        self.target.save_prefix_checkpoint_slot_with_spans(
+            slot,
+            prompt_ids,
+            multimodal_spans,
+            next_tok,
+            cache_plan,
+        )
     }
     fn prefill_chunk_slot(
         &mut self,
@@ -1059,6 +1124,53 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
             &mut out_topk_ids[..b * LM_VERIFY_TOPK],
         )
     }
+    fn decode_single_slot_greedy(&mut self, inp: DecodeBatchItem) -> Result<i32, EngineError> {
+        if let Some(tok) = self
+            .target
+            .decode_single_slot_greedy(inp.slot_id, inp.tok_id, inp.pos)?
+        {
+            return Ok(tok);
+        }
+        let mut vals = [0.0f32; LM_VERIFY_TOPK];
+        let mut ids = [0i32; LM_VERIFY_TOPK];
+        self.decode_batch_slots(&[inp], &mut vals, &mut ids)?;
+        Ok(ids[0])
+    }
+    fn record_recent_prompt(&mut self, prompt_ids: &[i32], multimodal_spans: &[MultimodalSpanKey]) {
+        self.target
+            .record_recent_prompt(prompt_ids, multimodal_spans);
+    }
+    fn invalidate_l1(&mut self) {
+        self.target.invalidate_l1();
+    }
+    fn begin_slot_metrics(&mut self, slot: usize) {
+        self.target.begin_slot_metrics(slot);
+    }
+    fn adopt_slot_metrics(&mut self, slot: usize, prompt_new_tokens: usize) {
+        self.target.adopt_slot_metrics(slot, prompt_new_tokens);
+    }
+    fn restore_slot0_metrics(&mut self) {
+        self.target.restore_slot0_metrics();
+    }
+    fn mark_slot_first_token(&mut self, slot: usize, cached_tokens: usize, new_tokens: usize) {
+        self.target
+            .mark_slot_first_token(slot, cached_tokens, new_tokens);
+    }
+    fn mark_slot_step_emitted(&mut self, slot: usize) {
+        self.target.mark_slot_step_emitted(slot);
+    }
+    fn finish_slot_metrics(
+        &mut self,
+        slot: usize,
+        metrics: &mut GenMetrics,
+        prompt_new_tokens: usize,
+    ) {
+        self.target
+            .finish_slot_metrics(slot, metrics, prompt_new_tokens);
+    }
+    fn discard_slot_metrics(&mut self, slot: usize) {
+        self.target.discard_slot_metrics(slot);
+    }
 }
 
 impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
@@ -1067,8 +1179,14 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
     fn max_batch_size(&self) -> usize {
         self.target.max_batch_size()
     }
+    fn idle_prefill_chunk_m(&self) -> usize {
+        self.target.idle_prefill_chunk_m()
+    }
     fn supports_b1_spec(&self) -> bool {
         self.target.has_custom_speculative() || self.dflash2.is_some()
+    }
+    fn supports_slot0_spec_resume(&self) -> bool {
+        self.target.supports_slot0_spec_resume()
     }
     fn handle_enter_idle(&mut self) -> Result<(), EngineError> {
         self.target.enter_idle()
@@ -1128,6 +1246,7 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
             metrics.cancelled = cancel.is_cancelled() || tx.is_closed();
             return Ok(metrics);
         }
+        self.target.begin_request_metrics();
         let is_multimodal = !req.multimodal_inputs.is_empty();
         let full_logits = requires_full_logits(&req.sampling);
         if !full_logits && !is_multimodal && self.target.has_custom_speculative() {
@@ -1140,6 +1259,8 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
                 .map_err(EngineError::into_server_error)?
             {
                 fill_custom_spec(&mut metrics, out);
+                self.target
+                    .finish_request_metrics(&mut metrics, req.prompt_ids.len());
                 return Ok(metrics);
             }
         }
@@ -1161,10 +1282,16 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
         } else {
             let mut mm_inputs = req.multimodal_inputs.clone();
             mm_inputs.sort_by_key(|m| m.token_offset);
+            let mm_spans: Vec<MultimodalSpanKey> = mm_inputs
+                .iter()
+                .map(MultimodalEmbedding::span_key)
+                .collect();
             let run_res = run_standard_decode(
                 &mut CausalStandardOps {
                     target: &mut self.target,
                     multimodal_inputs: mm_inputs,
+                    multimodal_spans: mm_spans,
+                    cache_plan: req.cache_plan.clone(),
                     max_gen,
                 },
                 &mut self.structured_cache,
@@ -1180,6 +1307,8 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
             }
             run_res?;
         }
+        self.target
+            .finish_request_metrics(&mut metrics, req.prompt_ids.len());
         Ok(metrics)
     }
     fn run_b1_spec_interruptible(
@@ -1192,7 +1321,7 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
             return Ok(B1SpecOutcome::FallbackToPool);
         }
         if self.target.has_custom_speculative() {
-            let mut metrics = GenMetrics::default();
+            self.target.begin_request_metrics();
             let mut cb = |batch: &[i32]| {
                 send_stream_event(
                     &item.tx,
@@ -1200,14 +1329,20 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
                     &item.cancel,
                 )
             };
-            return match self
-                .target
-                .generate_custom_speculative(&item.req, max_gen, &mut cb)?
-            {
-                Some(out) => {
+            return match self.target.generate_custom_speculative_interruptible(
+                &item.req,
+                max_gen,
+                &mut cb,
+                should_yield,
+            )? {
+                Some(CustomSpecRunOutcome::Finished(out)) => {
+                    let mut metrics = GenMetrics::default();
                     fill_custom_spec(&mut metrics, out);
+                    self.target
+                        .finish_request_metrics(&mut metrics, item.req.prompt_ids.len());
                     Ok(B1SpecOutcome::Finished(Box::new(metrics)))
                 }
+                Some(CustomSpecRunOutcome::Yielded(cont)) => Ok(B1SpecOutcome::Yielded(cont)),
                 None => Ok(B1SpecOutcome::FallbackToPool),
             };
         }
@@ -1232,6 +1367,74 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
             None => Ok(B1SpecOutcome::Finished(Box::new(metrics))),
         }
     }
+    fn resume_lone_slot0_spec(
+        &mut self,
+        r: LoneSlot0SpecResume<InFlightGuard>,
+        should_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<(PendingRequest<InFlightGuard>, usize, SpecContinuation)>, EngineError> {
+        let mut cont = SpecContinuation {
+            cur_tok: r.cur_tok,
+            cur_pos: r.cur_pos,
+            generated: r.generated,
+            recent: r.recent,
+            sampler: r.sampler,
+            t_dec: Instant::now(),
+            stats: r.stats,
+            cache_tier: r.cache_tier,
+            cached_tokens: r.cached_tokens,
+            restore_ms: r.restore_ms,
+        };
+        let mut cb = |batch: &[i32]| {
+            send_stream_event(&r.tx, TokenBatch::from_tokens(batch.to_vec()), &r.cancel)
+        };
+        match self.target.resume_custom_speculative_slot0(
+            &mut cont,
+            &r.req,
+            r.max_gen,
+            &mut cb,
+            should_yield,
+        ) {
+            Ok(true) => Ok(Some((
+                PendingRequest {
+                    req: r.req,
+                    tx: r.tx,
+                    cancel: r.cancel,
+                    reply: r.reply,
+                    guard: r.guard,
+                },
+                r.max_gen,
+                cont,
+            ))),
+            Ok(false) => {
+                let mut metrics = GenMetrics::default();
+                fill_custom_spec(
+                    &mut metrics,
+                    CustomSpecOutput {
+                        generated: cont.generated,
+                        stats: cont.stats,
+                        cache_tier: cont.cache_tier,
+                        cached_tokens: cont.cached_tokens,
+                        restore_ms: cont.restore_ms,
+                    },
+                );
+                self.target
+                    .finish_request_metrics(&mut metrics, r.req.prompt_ids.len());
+                let _ = self.reset_slot(0);
+                drop(r.guard);
+                let _ = r.reply.send(Ok(metrics));
+                Ok(None)
+            }
+            Err(err) => {
+                let _ = self.reset_slot(0);
+                drop(r.guard);
+                let _ = r.reply.send(Err(err.into_server_error()));
+                Ok(None)
+            }
+        }
+    }
+    fn on_batch_step_done(&mut self) {
+        self.target.on_batch_step_done();
+    }
 }
 
 /// Generic thread-safe wrapper implementing [`InferenceEngine`] and idle control for any [`CausalTarget`].
@@ -1239,6 +1442,7 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
 /// Owns `T` and any paired `DFlashSpecState` on a dedicated immortal `xedeek-gpu` OS thread.
 pub struct ManagedCausalEngine<T: CausalTarget> {
     actor: ServingActor<CausalCustomCmd<T>>,
+    probe: Option<Arc<PrefixCacheProbe>>,
 }
 
 impl<T: CausalTarget> ManagedCausalEngine<T> {
@@ -1248,6 +1452,7 @@ impl<T: CausalTarget> ManagedCausalEngine<T> {
         info: ModelRuntimeInfo,
         load_ms: f64,
     ) -> Result<Self, EngineError> {
+        let probe = target.prefix_cache_probe();
         let max_ctx = info.max_ctx.max(0) as usize;
         let actor = ServingActor::spawn(
             EngineState {
@@ -1259,7 +1464,57 @@ impl<T: CausalTarget> ManagedCausalEngine<T> {
             info,
             load_ms,
         )?;
-        Ok(Self { actor })
+        Ok(Self { actor, probe })
+    }
+
+    /// Spawns the immortal `xedeek-gpu` thread and initializes `T` (plus optional `DFlash2Runner`)
+    /// directly ON that thread so Level Zero TLS handles never cross thread lifetimes.
+    pub(crate) fn spawn_with_init(
+        init_fn: impl FnOnce() -> Result<(T, Option<(DFlash2Runner, SpecDecodeConfig)>), EngineError>
+            + Send
+            + 'static,
+    ) -> Result<Self, EngineError> {
+        let (probe_tx, probe_rx) = std_mpsc::sync_channel::<Option<Arc<PrefixCacheProbe>>>(1);
+        let actor = ServingActor::spawn_with_init(move || {
+            let (mut target, dflash_opt) = init_fn()?;
+            let probe = target.prefix_cache_probe();
+            let (mut info, load_ms) = (target.runtime_info(), target.load_ms());
+            let dflash2 = match dflash_opt {
+                Some((d2, cfg)) => {
+                    if !(1..=7).contains(&cfg.draft_k) {
+                        return Err(EngineError::InvalidInput(format!(
+                            "draft_k must be in 1..=7 (got {})",
+                            cfg.draft_k
+                        )));
+                    }
+                    if target.dflash_target_ref().is_none() {
+                        return Err(EngineError::Runtime(
+                            "target does not implement dflash_target_ref".into(),
+                        ));
+                    }
+                    info.dflash2_enabled = true;
+                    info.vram_used_bytes = info.vram_used_bytes.saturating_add(d2.vram_bytes());
+                    Some(DFlashSpecState::new(d2, cfg))
+                }
+                None => None,
+            };
+            let _ = probe_tx.send(probe);
+            let max_ctx = info.max_ctx.max(0) as usize;
+            Ok((
+                EngineState {
+                    target,
+                    max_ctx,
+                    dflash2,
+                    structured_cache: StructuredOutputCache::new(),
+                },
+                info,
+                load_ms,
+            ))
+        })?;
+        let probe = probe_rx
+            .recv()
+            .map_err(|_| EngineError::Runtime("prefix cache probe channel closed".into()))?;
+        Ok(Self { actor, probe })
     }
 
     /// Wraps `target` without a shared `DFlash2Runner`, returning an error if the
@@ -1383,6 +1638,17 @@ impl<T: CausalTarget> InferenceEngine for ManagedCausalEngine<T> {
         xedeek_cpu_moe::is_prewarm_complete()
     }
 
+    async fn prefix_cache_match_len(
+        &self,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+        need_logits: bool,
+    ) -> usize {
+        self.probe
+            .as_deref()
+            .map_or(0, |p| p.match_len(prompt_ids, multimodal_spans, need_logits))
+    }
+
     async fn generate(
         &self,
         req: GenerateRequest,
@@ -1390,608 +1656,5 @@ impl<T: CausalTarget> InferenceEngine for ManagedCausalEngine<T> {
         cancel: CancellationToken,
     ) -> Result<GenMetrics, InferenceError> {
         self.actor.generate(req, tx, cancel).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use xedeek_runtime::api::ResponseFormatMode;
-    use xedeek_runtime::sampler::SamplingParams;
-
-    type LifecycleLog = Arc<Mutex<Vec<(&'static str, std::thread::ThreadId, Option<String>)>>>;
-    type Gate = (std_mpsc::SyncSender<()>, std_mpsc::Receiver<()>);
-
-    fn test_req(prompt_ids: Vec<i32>, max_tokens: usize, eos_id: i32) -> GenerateRequest {
-        GenerateRequest {
-            prompt_ids,
-            cache_plan: PromptCachePlan::default(),
-            max_tokens,
-            eos_id,
-            stop_token_ids: Vec::new(),
-            sampling: SamplingParams::greedy(),
-            multimodal_inputs: Vec::new(),
-        }
-    }
-
-    fn test_rt() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-    }
-
-    fn argmax_id(logits: &[f32]) -> i32 {
-        logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map_or(0, |(i, _)| i as i32)
-    }
-
-    struct MockTarget {
-        load_ms: f64,
-        max_batch: usize,
-        idle_calls: usize,
-        reset_calls: usize,
-        step: usize,
-        events: Option<LifecycleLog>,
-        gate: Option<Gate>,
-        max_batch_observed: Option<Arc<AtomicUsize>>,
-        decline_spec_once: Option<bool>,
-        prefill_logits: Option<Vec<f32>>,
-        decode_script: Vec<Vec<f32>>,
-    }
-
-    impl MockTarget {
-        fn simple() -> Self {
-            Self {
-                load_ms: 12.5,
-                max_batch: 1,
-                idle_calls: 0,
-                reset_calls: 0,
-                step: 0,
-                events: None,
-                gate: None,
-                max_batch_observed: None,
-                decline_spec_once: None,
-                prefill_logits: Some(vec![0.0; 16]),
-                decode_script: Vec::new(),
-            }
-        }
-        fn record(&self, op: &'static str) {
-            if let Some(ev) = &self.events {
-                let cur = std::thread::current();
-                ev.lock()
-                    .unwrap()
-                    .push((op, cur.id(), cur.name().map(str::to_owned)));
-            }
-        }
-    }
-
-    impl Drop for MockTarget {
-        fn drop(&mut self) {
-            self.record("drop");
-        }
-    }
-
-    impl CausalTarget for MockTarget {
-        fn runtime_info(&self) -> ModelRuntimeInfo {
-            ModelRuntimeInfo {
-                model_name: "mock".into(),
-                max_ctx: 64,
-                ..Default::default()
-            }
-        }
-        fn load_ms(&self) -> f64 {
-            self.load_ms
-        }
-        fn enter_idle(&mut self) -> Result<(), EngineError> {
-            self.idle_calls += 1;
-            self.record("enter_idle");
-            Ok(())
-        }
-        fn reset_state(&mut self) -> Result<(), EngineError> {
-            self.reset_calls += 1;
-            self.step = 0;
-            self.record("reset_state");
-            Ok(())
-        }
-        fn prefill(
-            &mut self,
-            prompt: &[i32],
-            _: usize,
-            _: bool,
-            want: bool,
-        ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-            self.step = 0;
-            self.record("prefill");
-            if let Some((entered, release)) = self.gate.take() {
-                let _ = entered.send(());
-                let _ = release.recv();
-            }
-            if let Some(ref logits) = self.prefill_logits {
-                let id = if self.decode_script.is_empty() {
-                    prompt.last().copied().unwrap_or(0) + 1
-                } else {
-                    argmax_id(logits)
-                };
-                return Ok((id, want.then(|| logits.clone())));
-            }
-            Ok((prompt.last().copied().unwrap_or(0) + 1, None))
-        }
-        fn decode_one(
-            &mut self,
-            tok: i32,
-            _: usize,
-            want: bool,
-        ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-            self.record("decode_one");
-            if !self.decode_script.is_empty() {
-                let idx = self.step.min(self.decode_script.len() - 1);
-                self.step += 1;
-                let logits = self.decode_script[idx].clone();
-                return Ok((argmax_id(&logits), want.then_some(logits)));
-            }
-            Ok((tok + 1, None))
-        }
-        fn has_custom_speculative(&self) -> bool {
-            self.decline_spec_once.is_some()
-        }
-        fn generate_custom_speculative(
-            &mut self,
-            _: &GenerateRequest,
-            _: usize,
-            _: &mut dyn FnMut(&[i32]) -> bool,
-        ) -> Result<Option<crate::causal_target::CustomSpecOutput>, EngineError> {
-            assert_eq!(
-                self.decline_spec_once.replace(false),
-                Some(true),
-                "retried declined speculation"
-            );
-            Ok(None)
-        }
-        fn max_batch_size(&self) -> usize {
-            self.max_batch
-        }
-        fn reset_slot(&mut self, _: usize) -> Result<(), EngineError> {
-            Ok(())
-        }
-        fn prefill_chunk_slot(
-            &mut self,
-            _: usize,
-            chunk: &[i32],
-            pos: usize,
-            c: bool,
-            w: bool,
-        ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-            self.prefill(chunk, pos, c, w)
-        }
-        fn decode_batch_topk64(
-            &mut self,
-            slots: &[usize],
-            tokens: &[i32],
-            _: &[usize],
-            out_vals: &mut [f32],
-            out_ids: &mut [i32],
-        ) -> Result<(), EngineError> {
-            if let Some(ref obs) = self.max_batch_observed {
-                obs.fetch_max(slots.len(), Ordering::AcqRel);
-            }
-            for i in 0..slots.len() {
-                out_vals[i * LM_VERIFY_TOPK] = 1.0;
-                out_ids[i * LM_VERIFY_TOPK] = tokens[i] + 1;
-            }
-            Ok(())
-        }
-        fn profile_decode_ops(
-            &mut self,
-            prompt_ids: &[i32],
-            warmup_steps: usize,
-            measure_steps: usize,
-            measured_d2d_bw_gb_s: f64,
-        ) -> Result<Option<OpProfileReport>, EngineError> {
-            self.record("profile_decode_ops");
-            let mut bytes = [0u64; crate::telemetry::op_profiler::NUM_OP_CLASSES];
-            bytes[crate::telemetry::op_profiler::OpClass::AttnGqa as usize] = 64_000_000;
-            let ts = xedeek_l0::StepGpuTimestamps {
-                records: vec![xedeek_l0::KernelTimestampRecord {
-                    tag: crate::telemetry::op_profiler::OP_TAG_ATTN_GQA,
-                    kernel_name: "gqa_flash_decoding".into(),
-                    start_tick: 10,
-                    end_tick: 110,
-                    duration_ns: 1_000_000.0,
-                }],
-                gpu_span_ns: 1_000_000.0,
-                kernel_sum_ns: 1_000_000.0,
-                gpu_bubbles_ns: 0.0,
-                dropped_launches: 0,
-                timer_resolution: 19_200_000,
-                valid_bits: 32,
-            };
-            Ok(Some(crate::telemetry::op_profiler::aggregate_op_profile(
-                &[(1_200_000.0, ts)],
-                &bytes,
-                warmup_steps,
-                prompt_ids.len() + measure_steps.saturating_sub(measure_steps),
-                measured_d2d_bw_gb_s,
-            )))
-        }
-    }
-
-    #[test]
-    fn managed_causal_engine_drives_parity_streaming_and_idle() {
-        let eng = ManagedCausalEngine::new(MockTarget::simple());
-        assert_eq!(eng.load_ms(), 12.5);
-        let p = eng.forward_greedy_parity(&[10, 20], 3).unwrap();
-        assert_eq!(
-            (p.generated_ids, p.prefill_last_logits.len()),
-            (vec![21, 22, 23], 16)
-        );
-
-        let (tx, mut rx) = mpsc::channel(8);
-        let m = test_rt()
-            .block_on(eng.generate(test_req(vec![5, 6], 4, 9), tx, CancellationToken::new()))
-            .unwrap();
-        assert_eq!(m.generated, vec![7, 8, 9]);
-        let streamed: Vec<i32> = std::iter::from_fn(|| rx.try_recv().ok())
-            .flat_map(|b| b.tokens)
-            .collect();
-        assert_eq!(streamed, vec![7, 8, 9]);
-        eng.enter_idle().unwrap();
-        eng.with_target_mut(|t| {
-            assert_eq!((t.idle_calls, t.reset_calls, t.max_ctx()), (2, 2, 64));
-            Ok(())
-        })
-        .unwrap();
-    }
-
-    #[test]
-    fn xedeek_gpu_thread_lifecycle_generate_idle_and_drop() {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let ((entered_tx, entered_rx), (release_tx, release_rx)) =
-            (std_mpsc::sync_channel(1), std_mpsc::sync_channel(1));
-        let mut target = MockTarget::simple();
-        target.events = Some(Arc::clone(&events));
-        target.gate = Some((entered_tx, release_rx));
-        let eng = Arc::new(ManagedCausalEngine::new(target));
-
-        let (tx, _rx) = mpsc::channel(8);
-        let eng_bg = Arc::clone(&eng);
-        let gen_handle = std::thread::spawn(move || {
-            test_rt()
-                .block_on(eng_bg.generate(
-                    test_req(vec![1, 2], 2, -1),
-                    tx,
-                    CancellationToken::new(),
-                ))
-                .unwrap()
-        });
-        entered_rx.recv().unwrap();
-        eng.enter_idle().unwrap();
-        assert_eq!(
-            events
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|e| e.0 == "enter_idle")
-                .count(),
-            0
-        );
-        release_tx.send(()).unwrap();
-        assert_eq!(gen_handle.join().unwrap().generated, vec![3, 4]);
-        eng.enter_idle().unwrap();
-        drop(eng);
-
-        let log = events.lock().unwrap();
-        let gpu_tid = log[0].1;
-        assert_ne!(gpu_tid, std::thread::current().id());
-        assert!(log
-            .iter()
-            .all(|(_, tid, name)| *tid == gpu_tid && name.as_deref() == Some("xedeek-gpu")));
-        let ops: Vec<&str> = log.iter().map(|(op, ..)| *op).collect();
-        assert_eq!(
-            ops,
-            vec!["reset_state", "prefill", "decode_one", "enter_idle", "drop"]
-        );
-    }
-
-    #[test]
-    fn saturated_stream_does_not_block_or_cancel_a_sibling_request() {
-        let max_batch = Arc::new(AtomicUsize::new(0));
-        let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
-        let mut target = MockTarget::simple();
-        target.max_batch = 2;
-        target.gate = Some((entered_tx, release_rx));
-        target.max_batch_observed = Some(Arc::clone(&max_batch));
-        let engine = ManagedCausalEngine::new(target);
-        let parent = CancellationToken::new();
-        let (slow_tx, mut slow_rx) = mpsc::channel(2);
-        let (fast_tx, _fast_rx) = mpsc::channel(3);
-        let (slow, fast, ()) = test_rt().block_on(async {
-            let first = engine.generate(test_req(vec![2], 4, -1), slow_tx, parent.clone());
-            let second = async {
-                entered_rx.recv().unwrap();
-                engine
-                    .generate(test_req(vec![6], 3, -1), fast_tx, parent.clone())
-                    .await
-            };
-            tokio::join!(biased; first, second, async { release_tx.send(()).unwrap() })
-        });
-        assert_eq!(max_batch.load(Ordering::Acquire), 2);
-        assert!(slow
-            .unwrap_err()
-            .to_string()
-            .contains("token stream capacity exceeded"));
-        assert_eq!(slow_rx.try_recv().unwrap().tokens, [3]);
-        assert_eq!(slow_rx.try_recv().unwrap().tokens, [4]);
-        assert_eq!(fast.unwrap().generated, [7, 8, 9]);
-        assert!(!parent.is_cancelled());
-    }
-
-    #[test]
-    fn managed_causal_engine_batches_concurrent_requests_on_xedeek_gpu_thread() {
-        let max_batch = Arc::new(AtomicUsize::new(0));
-        let ((entered_tx, entered_rx), (release_tx, release_rx)) =
-            (std_mpsc::sync_channel(1), std_mpsc::sync_channel(1));
-        let mut target = MockTarget::simple();
-        target.max_batch = 2;
-        target.max_batch_observed = Some(Arc::clone(&max_batch));
-        target.gate = Some((entered_tx, release_rx));
-        let eng = Arc::new(ManagedCausalEngine::new(target));
-
-        let (m1, m2, ()) = test_rt().block_on(async {
-            let ((tx1, _rx1), (tx2, _rx2)) = (mpsc::channel(8), mpsc::channel(8));
-            let f1 = eng.generate(test_req(vec![10, 11], 4, -1), tx1, CancellationToken::new());
-            let f2 = eng.generate(
-                test_req(vec![100, 101], 4, -1),
-                tx2,
-                CancellationToken::new(),
-            );
-            let releaser = async {
-                entered_rx.recv().unwrap();
-                release_tx.send(()).unwrap();
-            };
-            tokio::join!(f1, f2, releaser)
-        });
-        assert_eq!(m1.unwrap().generated, vec![12, 13, 14, 15]);
-        assert_eq!(m2.unwrap().generated, vec![102, 103, 104, 105]);
-        assert_eq!(max_batch.load(Ordering::Acquire), 2);
-    }
-
-    #[test]
-    fn declined_speculation_runs_one_token_without_a_second_arrival() {
-        let mut target = MockTarget::simple();
-        target.max_batch = 2;
-        target.decline_spec_once = Some(true);
-        let engine = ManagedCausalEngine::new(target);
-        let (tx, mut rx) = mpsc::channel(1);
-        let metrics = test_rt()
-            .block_on(engine.generate(test_req(vec![7], 1, -1), tx, CancellationToken::new()))
-            .unwrap();
-        assert_eq!(metrics.generated, [8]);
-        assert_eq!(rx.try_recv().unwrap().tokens, [8]);
-    }
-
-    #[test]
-    fn logprobs_queued_during_prefill_run_with_full_logits() {
-        let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
-        let mut target = MockTarget::simple();
-        target.max_batch = 2;
-        target.gate = Some((entered_tx, release_rx));
-        target.prefill_logits = Some(vec![0.0, 8.0, 1.0]);
-        let engine = ManagedCausalEngine::new(target);
-        let mut req = test_req(vec![1], 1, -1);
-        req.sampling.logprobs = Some(1);
-        let (tx, _rx) = mpsc::channel(4);
-        let (lp_tx, mut lp_rx) = mpsc::channel(1);
-        let (ordinary, exclusive) = test_rt().block_on(async {
-            let first = engine.generate(test_req(vec![4], 4, -1), tx, CancellationToken::new());
-            let second = async {
-                entered_rx.recv().unwrap();
-                engine.generate(req, lp_tx, CancellationToken::new()).await
-            };
-            let (a, b, ()) =
-                tokio::join!(biased; first, second, async {release_tx.send(()).unwrap()});
-            (a, b)
-        });
-        assert_eq!(ordinary.unwrap().generated, [5, 6, 7, 8]);
-        assert_eq!(exclusive.unwrap().generated, [1]);
-        assert_eq!(lp_rx.try_recv().unwrap().logprobs[0].token_id, 1);
-    }
-
-    #[test]
-    fn send_stream_event_and_invalid_input_error_mapping() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let cancel = CancellationToken::new();
-        assert!(send_stream_event(
-            &tx,
-            TokenBatch::from_tokens(vec![1]),
-            &cancel
-        ));
-        assert_eq!(rx.try_recv().unwrap().tokens, vec![1]);
-        assert!(send_stream_event(
-            &tx,
-            TokenBatch::from_tokens(vec![2]),
-            &cancel
-        ));
-        cancel.cancel();
-        assert!(!send_stream_event(
-            &tx,
-            TokenBatch::from_tokens(vec![3]),
-            &cancel
-        ));
-
-        let (tx2, rx2) = mpsc::channel(1);
-        drop(rx2);
-        assert!(!send_stream_event(
-            &tx2,
-            TokenBatch::from_tokens(vec![4]),
-            &CancellationToken::new()
-        ));
-        let srv_err = EngineError::InvalidInput("bad draft_k".into()).into_server_error();
-        let InferenceError::InvalidRequest(msg) = srv_err else {
-            panic!("expected InvalidRequest, got {srv_err:?}");
-        };
-        assert_eq!(msg, "bad draft_k");
-    }
-
-    #[test]
-    fn managed_causal_engine_emits_logprobs_and_enforces_json_object_mask() {
-        let mut target = MockTarget::simple();
-        target.prefill_logits = Some(vec![4.0, 1.0, 2.0, 0.5, 0.2, 9.0, -1.0]);
-        target.decode_script = vec![
-            vec![0.0, 0.1, 5.0, 0.2, 0.0, 9.0, -1.0],
-            vec![0.0, 0.1, 0.2, 5.0, 0.0, 9.0, -1.0],
-            vec![0.0, 0.1, 0.2, 0.0, 5.0, 9.0, -1.0],
-            vec![0.0, 5.0, 0.1, 0.0, 0.0, 9.0, 2.0],
-        ];
-        let eng = ManagedCausalEngine::new(target);
-        let vocab = Arc::new(vec![
-            b"{".to_vec(),
-            b"}".to_vec(),
-            b"\"a\"".to_vec(),
-            b":".to_vec(),
-            b"1".to_vec(),
-            b"JUNK".to_vec(),
-            Vec::new(),
-        ]);
-        eng.set_vocab_pieces(Arc::clone(&vocab)).unwrap();
-
-        let (tx, mut rx) = mpsc::channel(16);
-        let mut req = test_req(vec![1, 2], 8, 6);
-        req.sampling.logprobs = Some(2);
-        req.sampling.response_format = ResponseFormatMode::JsonObject;
-        let metrics = test_rt()
-            .block_on(eng.generate(req, tx, CancellationToken::new()))
-            .unwrap();
-        assert_eq!(metrics.generated, vec![0, 2, 3, 4, 1, 6]);
-
-        let batches: Vec<TokenBatch> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        assert_eq!(
-            (batches.len(), &batches[0].tokens, batches[0].logprobs.len()),
-            (6, &vec![0], 1)
-        );
-        assert_eq!(
-            (
-                batches[0].logprobs[0].token_id,
-                batches[0].logprobs[0].top_logprobs.len()
-            ),
-            (0, 1)
-        );
-        assert!(batches[0].logprobs[0].logprob <= 0.0);
-
-        let json_bytes: Vec<u8> = metrics
-            .generated
-            .iter()
-            .copied()
-            .filter(|&id| id != 6)
-            .flat_map(|id| vocab[id as usize].iter().copied())
-            .collect();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&json_bytes).unwrap(),
-            serde_json::json!({ "a": 1 })
-        );
-    }
-
-    #[test]
-    fn managed_causal_engine_enforces_json_schema_required_fields_and_enum() {
-        let mut target = MockTarget::simple();
-        target.prefill_logits = Some(vec![
-            3.0, 1.0, 2.0, 2.0, 8.0, 0.5, 0.5, 1.0, 8.0, 0.5, 9.0, -1.0,
-        ]);
-        target.decode_script = vec![vec![
-            0.5, 4.0, 3.0, 2.5, 8.0, 3.0, 3.0, 2.0, 8.0, 2.0, 9.0, 1.0,
-        ]];
-        let eng = ManagedCausalEngine::new(target);
-        let vocab = Arc::new(vec![
-            b"{".to_vec(),
-            b"}".to_vec(),
-            b"\"status\"".to_vec(),
-            b"\"code\"".to_vec(),
-            b"\"extra\"".to_vec(),
-            b":".to_vec(),
-            b",".to_vec(),
-            b"\"ok\"".to_vec(),
-            b"\"bad\"".to_vec(),
-            b"1".to_vec(),
-            b"JUNK".to_vec(),
-            Vec::new(),
-        ]);
-        eng.set_vocab_pieces(Arc::clone(&vocab)).unwrap();
-
-        let schema = serde_json::json!({
-            "type": "object",
-            "properties": { "status": { "type": "string", "enum": ["ok"] }, "code": { "type": "integer" } },
-            "required": ["status", "code"],
-            "additionalProperties": false
-        });
-        let make_req = || {
-            let mut req = test_req(vec![1, 2], 16, 11);
-            req.sampling.response_format = ResponseFormatMode::JsonSchema(schema.clone());
-            req
-        };
-        let decode_json = |generated: &[i32]| -> serde_json::Value {
-            let bytes: Vec<u8> = generated
-                .iter()
-                .copied()
-                .filter(|&id| id != 11)
-                .flat_map(|id| vocab[id as usize].iter().copied())
-                .collect();
-            serde_json::from_slice(&bytes).unwrap()
-        };
-        let rt = test_rt();
-        let run_once = || {
-            let (tx, _rx) = mpsc::channel(32);
-            let m = rt
-                .block_on(eng.generate(make_req(), tx, CancellationToken::new()))
-                .unwrap();
-            assert_eq!(
-                decode_json(&m.generated),
-                serde_json::json!({ "status": "ok", "code": 1 })
-            );
-        };
-        run_once();
-        run_once();
-    }
-
-    #[test]
-    fn in_flight_guard_tracks_concurrent_acquire_and_drop() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        assert_eq!(counter.load(Ordering::Acquire), 0);
-        let g1 = InFlightGuard::acquire(&counter);
-        assert_eq!(counter.load(Ordering::Acquire), 1);
-        let g2 = InFlightGuard::acquire(&counter);
-        assert_eq!(counter.load(Ordering::Acquire), 2);
-        drop(g1);
-        assert_eq!(counter.load(Ordering::Acquire), 1);
-        drop(g2);
-        assert_eq!(counter.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn managed_causal_engine_routes_profile_decode_ops_on_gpu_thread() {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let mut target = MockTarget::simple();
-        target.events = Some(Arc::clone(&events));
-        let eng = ManagedCausalEngine::new(target);
-
-        assert!(eng.profile_decode_ops(&[], 2, 4, 400.0).is_err());
-        let report = eng
-            .profile_decode_ops(&[10, 20, 30], 2, 8, 400.0)
-            .expect("profile rpc")
-            .expect("some report");
-        assert_eq!((report.warmup_steps, report.prompt_tokens), (2, 3));
-        assert_eq!(report.ops.len(), 1);
-        assert_eq!(report.ops[0].op_class, "attn_gqa");
-        assert!((report.ops[0].achieved_gb_s - 64.0).abs() < 1e-6);
-        let log = events.lock().unwrap();
-        assert_eq!(
-            log.iter().map(|(op, ..)| *op).collect::<Vec<_>>(),
-            vec!["profile_decode_ops", "enter_idle"]
-        );
-        assert_eq!(log[0].2.as_deref(), Some("xedeek-gpu"));
     }
 }

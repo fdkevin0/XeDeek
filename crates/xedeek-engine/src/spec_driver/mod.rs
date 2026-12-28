@@ -24,7 +24,7 @@ use xedeek_runtime::sampler::{DraftDist, SamplingParams, TokenSampler};
 
 /// State at a committed speculative boundary. The sampler owns the RNG cursor, which
 /// cannot be reconstructed from token counts after draft and rejection sampling.
-pub(crate) struct SpecContinuation {
+pub struct SpecContinuation {
     pub(crate) cur_tok: i32,
     pub(crate) cur_pos: usize,
     pub(crate) generated: Vec<i32>,

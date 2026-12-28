@@ -1,16 +1,25 @@
 //! Named GPU scratch workspace layout (`CompiledWsSlices`), per-family spec builders,
 //! and WideResidual (`NemoChonk`) dimension helpers for [`super::CompiledEngine`].
 
-use xedeek_core::{AttnGateType, ModelConfig, NemoChonkFfnKind, NemoChonkMixerKind};
-use xedeek_l0::{INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK};
-
-use crate::arena_upload::define_arena_workspace;
-use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant};
-use crate::kv::nvme_cache::checked_segment_total;
-use crate::moe::{
-    moe_meta_bytes, resident_prefill_max_groups, MoeDeviceScratch, SplitMoeScratch,
-    DEV_HOT_META_SIZE_BYTES,
+use xedeek_core::{
+    build_rope_cos_sin_f32, AttnGateType, MemoryClass, ModelConfig, NemoChonkFfnKind,
+    NemoChonkMixerKind,
 };
+use xedeek_l0::{
+    DeviceArena, ImmediateList, L0Context, INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK,
+};
+
+use crate::arena_upload::{define_arena_workspace, ArenaLayout};
+use crate::causal_target::{
+    align64, upload_bytes_arena, with_upload_ring, DevSlice, ExpertByteLens, ExpertQuant,
+};
+use crate::kv::nvme_cache::checked_segment_total;
+use crate::model_loader::flash_budget::{BaseWsSlices, WorkspaceAllocConfig};
+use crate::moe::{
+    moe_meta_bytes, resident_prefill_max_groups, MoeDeviceScratch, PackedMoeIo, SplitMoeScratch,
+    DEV_HOT_META_SIZE_BYTES, PREFILL_CHUNK_M,
+};
+use crate::EngineError;
 
 use super::{
     args, pod, WsSlot, MLA_MAX_SPLITS, MLA_ROPE_DIM, NEMOCHONK_DSA_MAX_SPLITS, NEMOCHONK_MAX_TOPK,
@@ -21,6 +30,7 @@ pub(crate) const NEMOCHONK_PFX_HEADER_BYTES: usize = 48;
 
 define_arena_workspace! {
     /// Named GPU scratch slices for [`super::CompiledEngine`] (unused family slices reserve `0 B`).
+    #[derive(Default)]
     pub(crate) struct CompiledWsSlices {
         spec: CompiledWsSpec,
         plan: CompiledWsPlan,
@@ -35,7 +45,13 @@ define_arena_workspace! {
             d_tokens, d_h_pool, d_kv_proj, d_ctrl, d_router_logits, d_logits, d_logits_f16, d_misc,
             d_streams, d_wide_in, d_shortcut_in, d_shared_out, d_latent_in, d_latent_out,
             d_idx_q_norm, d_idx_q, d_idx_k_raw, d_idx_w, d_idx_scores, d_idx_topk,
-            d_mtp_x, d_mtp_res, d_mtp_h_a, d_mtp_h_b, d_gdp_snap_conv, d_gdp_snap_rec
+            d_mtp_x, d_mtp_res, d_mtp_h_a, d_mtp_h_b, d_gdp_snap_conv, d_gdp_snap_rec,
+            d_xhc, d_x_in, d_hc_post, d_rope_cos, d_rope_sin, d_gqa_split_scratch,
+            d_qsa_q_idx, d_qsa_k_idx_causal, d_qsa_scores, d_qsa_indices, d_qsa_count,
+            d_qsa_idx_qk_f16, d_shared_mid, d_shared_hc_post, d_moe_out, d_routed_pack, d_hot_pack,
+            d_out_token, d_argmax_vals, d_argmax_idxs, d_pcie_gu_qw, d_pcie_gu_sc, d_pcie_gu_gs,
+            d_pcie_dn_qw, d_pcie_dn_sc, d_pcie_dn_gs, d_ple_emb, d_ple_key, d_ple_val,
+            d_hc_normed, d_hc_mid, d_hc_mid_pad, d_hc_gate
         }
     }
 }
@@ -59,6 +75,102 @@ pub(crate) const fn ws_slot(ws: &CompiledWsSlices, s: WsSlot) -> DevSlice {
         WsSlot::WideIn => ws.d_wide_in,
         WsSlot::ShortcutIn => ws.d_shortcut_in,
         WsSlot::SharedOut => ws.d_shared_out,
+        WsSlot::Xhc => ws.d_xhc,
+        WsSlot::HcPost => ws.d_hc_post,
+    }
+}
+
+fn phase_slices<const N: usize>(base: DevSlice, sizes: [usize; N]) -> [DevSlice; N] {
+    let (mut out, mut off) = ([base; N], 0usize);
+    for (dst, sz) in out.iter_mut().zip(sizes) {
+        *dst = base.offset_bytes(off);
+        off += align64(sz);
+    }
+    out
+}
+
+/// Aliases non-overlapping DHC/GDN/QSA/PLE/logits phases over `base.moe_pair_out` (`0 B` extra VRAM).
+pub(crate) fn alias_dhc_workspace_phases(
+    base: &BaseWsSlices,
+    dims: [usize; 10],
+) -> CompiledWsSlices {
+    let [h_b, hc_b, m_lr, m_upk, gqkv_b, gv_b, gvh_b, qkv_b, q_b, lf32] = dims;
+    let p = base.moe_pair_out;
+    let [ple_emb, ple_key, ple_val] = phase_slices(p, [h_b, hc_b, 0]);
+    let [hc_normed, hc_mid, hc_mid_pad, hc_gate] = phase_slices(p, [hc_b, m_lr, m_upk, 0]);
+    let [attn_proj, gdn_qkv, gdn_qkv_conv, gdn_z, gdn_a, gdn_b, gdn_out] =
+        phase_slices(p, [h_b, gqkv_b, gqkv_b, gv_b, gvh_b, gvh_b, 0]);
+    let [_, qkv, q_rot, attn_gate, attn_out, qsa_idx_qk_f16] =
+        phase_slices(p, [h_b, qkv_b, q_b, q_b, q_b, 0]);
+    let [logits_f32, logits_f16] = phase_slices(p, [lf32, 0]);
+    pod!(CompiledWsSlices;
+        d_residual = base.x_hc, d_xhc = base.x_hc, d_x_in = base.x_in, d_norm = base.norm,
+        d_hc_post = base.hc_post, d_rope_cos = base.rope_cos, d_rope_sin = base.rope_sin,
+        d_qkv = qkv, d_qkv_planar = base.qkv_planar, d_attn_gate = attn_gate, d_q_rot = q_rot,
+        d_attn_out = attn_out, d_mlp_out = attn_proj, d_gdn_qkv = gdn_qkv,
+        d_gdn_qkv_conv = gdn_qkv_conv, d_gdn_z = gdn_z, d_gdn_a = gdn_a, d_gdn_b = gdn_b,
+        d_gdn_out = gdn_out, d_moe_mid = base.moe_mid, d_pair_out = base.moe_pair_out,
+        d_moe_out = base.moe_out, d_y_cpu = base.y_cpu, d_router_logits = base.router_logits,
+        d_logits = logits_f32, d_logits_f16 = logits_f16, d_shared_out = base.shared_out,
+        d_shared_mid = base.shared_mid, d_shared_hc_post = base.shared_hc_post,
+        d_gqa_split_scratch = base.gqa_split_scratch, d_qsa_q_idx = base.qsa_q_idx,
+        d_qsa_k_idx_causal = base.qsa_k_idx_causal, d_qsa_scores = base.qsa_scores,
+        d_qsa_indices = base.qsa_indices, d_qsa_count = base.qsa_count,
+        d_qsa_idx_qk_f16 = qsa_idx_qk_f16, d_routed_pack = base.routed_pack,
+        d_hot_pack = base.hot_pack, d_out_token = base.out_token,
+        d_argmax_vals = base.argmax_vals, d_argmax_idxs = base.argmax_idxs,
+        d_pcie_gu_qw = base.pcie_gu_qw, d_pcie_gu_sc = base.pcie_gu_sc,
+        d_pcie_gu_gs = base.pcie_gu_gs, d_pcie_dn_qw = base.pcie_dn_qw,
+        d_pcie_dn_sc = base.pcie_dn_sc, d_pcie_dn_gs = base.pcie_dn_gs,
+        d_ple_emb = ple_emb, d_ple_key = ple_key, d_ple_val = ple_val,
+        d_hc_normed = hc_normed, d_hc_mid = hc_mid, d_hc_mid_pad = hc_mid_pad, d_hc_gate = hc_gate)
+}
+
+/// Allocates and populates the aliased DHC-4 scratch arena (including Partial RoPE tables).
+pub(crate) fn alloc_dhc_workspace(
+    cfg: &ModelConfig,
+    ctx: &L0Context,
+    list: &mut ImmediateList,
+    ws_cfg: WorkspaceAllocConfig,
+) -> Result<(DeviceArena, CompiledWsSlices), EngineError> {
+    let half_rot = if cfg.mixer.partial_rotary_dim > 0 {
+        cfg.mixer.partial_rotary_dim as usize
+    } else {
+        cfg.head_dim as usize
+    } / 2;
+    let (spec, dims) = ws_cfg.ws_spec(cfg, PREFILL_CHUNK_M);
+    let init = DeviceArena::for_device_with_class(ctx, MemoryClass::L3ResidentScratch);
+    let (mut a, base) = BaseWsSlices::allocate(ctx, init, spec)?;
+    let (cos_b, sin_b) = build_rope_cos_sin_f32(ws_cfg.max_ctx, half_rot * 2, cfg.rope_theta, None);
+    with_upload_ring(ctx, list, |ring, list| {
+        upload_bytes_arena(&mut a, list, ring, base.rope_cos, &cos_b)?;
+        upload_bytes_arena(&mut a, list, ring, base.rope_sin, &sin_b)
+    })?;
+    Ok((a, alias_dhc_workspace_phases(&base, dims)))
+}
+
+#[inline]
+pub(crate) const fn compiled_packed_moe_io(ws: &CompiledWsSlices) -> PackedMoeIo {
+    PackedMoeIo {
+        norm: ws.d_norm,
+        moe_mid: ws.d_moe_mid,
+        moe_pair_out: ws.d_pair_out,
+        moe_out: ws.d_moe_out,
+        y_cpu: ws.d_y_cpu,
+        routed_pack: ws.d_routed_pack,
+        hot_pack: ws.d_hot_pack,
+        shared_mid: ws.d_shared_mid,
+        shared_out: ws.d_shared_out,
+        shared_hc_post: ws.d_shared_hc_post,
+        pcie_dsts: [
+            ws.d_pcie_gu_qw,
+            ws.d_pcie_gu_sc,
+            ws.d_pcie_gu_gs,
+            ws.d_pcie_dn_qw,
+            ws.d_pcie_dn_gs,
+            ws.d_pcie_dn_sc,
+        ],
+        x_hc: ws.d_xhc,
     }
 }
 

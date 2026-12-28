@@ -1079,7 +1079,10 @@ pub(super) fn load_wide_res_parts(
         embed_tokens_f16: embed,
         kv_store: CompiledKvStore::Arena { kv_planes: Vec::new(), full_page_table_host: Vec::new(), kv_quant: lc.opts.kv_quant },
         static_bufs: Vec::new(), nvfp4_seq: None, qkv_rows: dims.max_qkv_dim(), ws_flags: None,
-        attn_res: None, wide_conns: wide_conns, wide_readout_w: wide_readout_w, mtp: mtp,
+        attn_res: None, wide_conns: wide_conns, wide_readout_w: wide_readout_w,
+        dhc_hc: Vec::new(), dhc_final: super::super::DhcFinalWeights::default(),
+        dhc_ws: None, ple: None, prefill_plan: crate::kv::PrefillPlan::Chunked(lc.chunk_m),
+        step_bytes: None, batch_scratch: None, mtp: mtp,
         moe_exec: Some(moe_exec), hot_order_path: hot_order_path, weight_label: "mxfp4_g32",
         hf_fingerprint: fp_str.to_owned(), nvme_fp: nemochonk_nvme_fingerprint(fp_str, &dims),
         nvme_stage_bytes: nvme_stage_bytes, vram_cap_bytes: vram_cap_bytes))

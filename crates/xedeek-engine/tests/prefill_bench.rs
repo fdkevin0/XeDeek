@@ -3,7 +3,7 @@
 mod common;
 
 use common::{kernels_dir, require_hf_model, tok_s, QWEN38_SHORT_PROMPT};
-use xedeek_engine::{FlashNextLoadOptions, FlashNextRunner};
+use xedeek_engine::{CompiledLoadOptions, CompiledRunner};
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU / local model weights"]
@@ -11,7 +11,7 @@ fn prefill_bench_r60_pp512_pp4096_live() {
     let Some(model_path) = require_hf_model("qwen3.8-flash-next") else {
         return;
     };
-    let opts = FlashNextLoadOptions {
+    let opts = CompiledLoadOptions {
         weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         kernels_dir: kernels_dir(),
         max_ctx: 4608,
@@ -23,9 +23,9 @@ fn prefill_bench_r60_pp512_pp4096_live() {
         prefill_chunk_m: 512,
         pcie_miss_cap: 16,
         vram_extra_reserve_bytes: 0,
-        ..FlashNextLoadOptions::default()
+        ..CompiledLoadOptions::default()
     };
-    let runner = FlashNextRunner::load(&model_path, &opts).expect("load R60 model");
+    let runner = CompiledRunner::load(&model_path, &opts).expect("load R60 model");
     let make_prompt = |len: usize| -> Vec<i32> {
         QWEN38_SHORT_PROMPT
             .iter()

@@ -1,4 +1,5 @@
-//! Prefix snapshot data model, [`PrefixCacheHost`] trait, and L2 NVMe persistence helpers.
+//! Generic prefix snapshot data model, [`PrefixCacheHost`] trait backed by [`crate::state::StateArena`],
+//! and L2 NVMe persistence helpers.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -8,12 +9,13 @@ use xedeek_core::{ModelConfig, WeightQuant};
 use xedeek_l0::{DeviceArena, L0Runtime, PinnedHostBuffer};
 use xedeek_runtime::api::MultimodalSpanKey;
 
-use crate::causal_target::{align64, DevSlice};
+use crate::causal_target::align64;
 use crate::kv::nvme::{ColdBoxDirectory, ColdExtentPayload, MountedCheckpointGuard};
 use crate::kv::nvme_cache::NvmeStateCache;
-use crate::kv::paged::{kv_page_byte_strides, QsaLayerKvBuffers};
+use crate::kv::paged::{kv_page_byte_strides, PagedKvDevice, QsaLayerKvBuffers};
 pub use crate::kv::MIN_EXACT_PREFIX_LEN;
 use crate::kv::{DiskCheckpointMeta, NvmePrefixStore, PrefillPlan, KV_PAGE_TOKENS};
+use crate::state::SnapshotSegment;
 use crate::EngineError;
 
 /// Cold NVMe session extent capture returned by [`PrefixCacheHost::capture_cold_extents`].
@@ -23,7 +25,7 @@ pub(crate) struct ColdExtentCapture {
     pub hot_sink_pages: usize,
     /// First logical page index of the `L1_hot` tail captured inline in the `O(1)` hot blob.
     pub hot_tail_start_page: usize,
-    /// Number of `L1_hot` tail pages captured inline in the `O(1)` hot state blob.
+    /// Number of `L1_hot` tail pages captured inline in the `O(1)` hot blob.
     pub hot_tail_pages: usize,
     /// Compact `.box` metadata and immutable `.blk` cold KV extent payloads/refs.
     pub payload: ColdExtentPayload,
@@ -36,27 +38,42 @@ impl ColdExtentCapture {
     }
 }
 
-/// Static model/KV metadata required to size checkpoints and plan prefix reuse.
-#[derive(Clone, Copy)]
-pub(crate) struct HostCacheMeta<'a> {
-    pub config: &'a ModelConfig,
-    pub kv_quant: KvQuantMode,
-    pub num_gdn_layers: usize,
-    pub has_ple: bool,
-    pub max_ctx: usize,
-    pub qsa_vram_cap_tokens: usize,
-    pub prefill_plan: PrefillPlan,
-    pub slot0_qsa_k_idx: &'a [DevSlice],
+/// Optional external (non-`StateArena`) KV cache geometry for Paged or Tiered models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExternalKvKind {
+    /// All persistent state (including KV) lives directly in [`crate::state::StateArena`].
+    None,
+    /// Shared [`PagedKvDevice`] (`GQA-128`/`256`, `HybridMoE`).
+    Paged { bytes_per_page: usize },
+    /// Per-layer [`QsaLayerKvBuffers`] + optional `QsaHostSparseKv` / cold NVMe pool (`QSA-256`).
+    Tiered {
+        num_layers: usize,
+        page_k_bytes: usize,
+        page_s_bytes: usize,
+    },
 }
 
-/// Borrowed per-slot state slices and KV paging metadata for snapshot D2H/H2D transfer.
+/// Mutable handle to external (non-`StateArena`) KV buffers during snapshot D2H/H2D transfer.
+pub(crate) enum ExternalKvTransfer<'a> {
+    None,
+    Paged(&'a mut PagedKvDevice),
+    Tiered(&'a mut [QsaLayerKvBuffers]),
+}
+
+/// Static model/KV metadata required to size checkpoints and plan prefix reuse.
+#[derive(Clone, Copy)]
+pub(crate) struct HostCacheMeta {
+    pub max_ctx: usize,
+    pub vram_kv_cap_tokens: usize,
+    pub prefill_plan: PrefillPlan,
+    pub can_rewind_default: bool,
+    pub external_kv: ExternalKvKind,
+}
+
+/// Borrowed per-slot metadata for snapshot D2H/H2D transfer.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SlotTransferMeta<'a> {
-    pub gdn_conv_all: DevSlice,
-    pub gdn_rec_all: DevSlice,
-    pub ple_conv_hist: DevSlice,
     pub tok_hist: [i32; 2],
-    pub qsa_k_idx: &'a [DevSlice],
     pub has_host_sparse_kv: bool,
     pub migrated: bool,
     pub use_paged_vram: bool,
@@ -65,12 +82,14 @@ pub(crate) struct SlotTransferMeta<'a> {
 
 /// Concrete host operations required by [`super::PrefixCacheManager`] and its transfer layer.
 pub(crate) trait PrefixCacheHost {
-    fn cache_meta(&self) -> HostCacheMeta<'_>;
+    fn cache_meta(&self) -> HostCacheMeta;
     fn model_fingerprint(&self, hf_dir: &Path) -> String;
     fn slot_meta(&self, slot: usize) -> SlotTransferMeta<'_>;
+    /// Returns all persistent [`crate::state::StateArena`] snapshot segments for `(slot, n_tok)`.
+    fn arena_snapshot_segments(&self, slot: usize, n_tok: usize) -> Vec<SnapshotSegment>;
     fn state_transfer_mut(
         &mut self,
-    ) -> (&mut L0Runtime, &mut DeviceArena, &mut [QsaLayerKvBuffers]);
+    ) -> (&mut L0Runtime, &mut DeviceArena, ExternalKvTransfer<'_>);
     fn on_l1_hit(&mut self, cached_tokens: usize);
     /// Returns `true` when slot 0 can rewind live L1 KV/state in place from `resident_tokens`
     /// back to `keep_tokens` without corrupting recurrent or sliding-window state.
@@ -143,15 +162,21 @@ pub(crate) trait PrefixCacheHost {
 pub(crate) const SKETCH_TOP_K: usize = 16;
 
 /// Byte sizes of each state section inside a serialized [`PrefixSnapshot`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StateLayout {
-    pub gdn_conv_bytes: usize,
-    pub gdn_rec_bytes: usize,
-    pub qsa_num_pages: usize,
-    pub qsa_k_bytes_per_layer: usize,
-    pub qsa_s_bytes_per_layer: usize,
-    pub qsa_idx_bytes_per_layer: usize,
-    pub ple_hist_bytes: usize,
+    /// Byte lengths of each [`crate::state::StateArena`] snapshot segment in deterministic order.
+    pub arena_segments: Vec<usize>,
+    /// Aligned byte total of all `arena_segments`.
+    pub arena_total_bytes: usize,
+    /// Number of external KV pages stored inline (`0` for Arena-only KV).
+    pub kv_num_pages: usize,
+    /// Per-layer external KV K/V data bytes (`Paged` total blob bytes when `external_kv_layers == 0`).
+    pub kv_k_bytes_per_layer: usize,
+    /// Per-layer external KV scale bytes (`0` for `None` or `Paged`).
+    pub kv_s_bytes_per_layer: usize,
+    /// Number of external Tiered KV layers (`0` for `None` or `Paged`).
+    pub external_kv_layers: usize,
+    /// Total 64B-aligned serialized blob size.
     pub total_bytes: usize,
 }
 
@@ -233,115 +258,139 @@ impl StagedSnapshot {
 /// Computes exact aligned snapshot layout for `n_tok` tokens on `host`.
 #[must_use]
 pub(crate) fn compute_state_layout<H: PrefixCacheHost>(host: &H, n_tok: usize) -> StateLayout {
-    compute_state_layout_with_qsa_pages(host, n_tok, n_tok.div_ceil(KV_PAGE_TOKENS))
+    compute_state_layout_with_kv_pages(host, n_tok, n_tok.div_ceil(KV_PAGE_TOKENS))
 }
 
-/// Computes exact aligned snapshot layout for `n_tok` tokens storing `qsa_num_pages` inline.
+/// Computes exact aligned snapshot layout for `n_tok` tokens storing `kv_pages` inline.
 #[must_use]
-pub(crate) fn compute_state_layout_with_qsa_pages<H: PrefixCacheHost>(
+pub(crate) fn compute_state_layout_with_kv_pages<H: PrefixCacheHost>(
     host: &H,
     n_tok: usize,
-    qsa_num_pages: usize,
+    kv_pages: usize,
 ) -> StateLayout {
     let m = host.cache_meta();
-    let cfg = m.config;
-    let (gdn_conv_bytes, gdn_rec_bytes) = if m.num_gdn_layers > 0 {
-        (
-            m.num_gdn_layers * 4 * (cfg.gdn_qkv_dim() as usize) * 2,
-            m.num_gdn_layers
-                * (cfg.mixer.gdn_num_v_heads as usize)
-                * (cfg.mixer.gdn_head_dim as usize).pow(2)
-                * 4,
-        )
-    } else {
-        (0, 0)
-    };
-    let (page_k, page_s) = kv_page_byte_strides(
-        m.kv_quant,
-        cfg.num_key_value_heads as usize,
-        cfg.head_dim as usize,
-    );
-    let qsa_k_bytes_per_layer = qsa_num_pages * page_k;
-    let qsa_s_bytes_per_layer = qsa_num_pages * page_s;
-    let mx = &cfg.mixer;
-    let qsa_idx_bytes_per_layer = if mx.qsa_indexer_heads > 0 && mx.qsa_compress > 0 {
-        n_tok.div_ceil(mx.qsa_compress as usize) * (mx.qsa_indexer_head_dim as usize) * 4
-    } else {
-        0
-    };
-    let ple_hist_bytes = if m.has_ple {
-        10 * 4 * (cfg.hidden_size as usize) * 4
-    } else {
-        0
-    };
-
+    let arena_segments: Vec<usize> = host
+        .arena_snapshot_segments(0, n_tok)
+        .into_iter()
+        .map(|s| s.byte_len)
+        .collect();
+    let arena_total_bytes: usize = arena_segments.iter().map(|&b| align64(b)).sum();
+    let (kv_num_pages, kv_k_bytes_per_layer, kv_s_bytes_per_layer, external_kv_layers) =
+        match m.external_kv {
+            ExternalKvKind::None => (0, 0, 0, 0),
+            ExternalKvKind::Paged { bytes_per_page } => (kv_pages, kv_pages * bytes_per_page, 0, 0),
+            ExternalKvKind::Tiered {
+                num_layers,
+                page_k_bytes,
+                page_s_bytes,
+            } => (
+                kv_pages,
+                kv_pages * page_k_bytes,
+                kv_pages * page_s_bytes,
+                num_layers,
+            ),
+        };
     let mut layout = StateLayout {
-        gdn_conv_bytes,
-        gdn_rec_bytes,
-        qsa_num_pages,
-        qsa_k_bytes_per_layer,
-        qsa_s_bytes_per_layer,
-        qsa_idx_bytes_per_layer,
-        ple_hist_bytes,
+        arena_segments,
+        arena_total_bytes,
+        kv_num_pages,
+        kv_k_bytes_per_layer,
+        kv_s_bytes_per_layer,
+        external_kv_layers,
         total_bytes: 0,
     };
-    let has_idx = m.slot0_qsa_k_idx.iter().map(|s| s.addr() != 0);
-    layout.total_bytes = layout.offsets(has_idx).total;
+    layout.total_bytes = layout.offsets().total;
     layout
 }
 
-/// Byte offsets of one full-attention layer's sections inside the serialized state blob.
+/// Byte offsets of one external Tiered KV layer's sections inside the serialized state blob.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LayerOffsets {
     pub k: usize,
     pub v: usize,
     pub k_scales: usize,
     pub v_scales: usize,
-    /// Compressed QSA indexer cache (`None` when the layer has no indexer buffer).
-    pub k_idx: Option<usize>,
 }
 
 /// Declarative `align64` section table of a serialized state blob:
-/// `[gdn_conv | gdn_rec | per-layer (K, V, K scales, V scales, idx?)... | ple_hist]`.
+/// `[StateArena segments... | optional Paged KV blob OR per-layer Tiered (K, V, Ks, Vs)...]`.
 #[derive(Debug, Clone)]
 pub(crate) struct StateOffsets {
-    pub gdn_conv: usize,
-    pub gdn_rec: usize,
+    pub arena: Vec<(usize, usize)>,
+    pub paged_kv: Option<(usize, usize)>,
     pub layers: Vec<LayerOffsets>,
-    pub ple_hist: usize,
     pub total: usize,
 }
 
 impl StateLayout {
-    /// Walks the section table for the non-GDN layers whose indexer-cache presence is `has_idx`.
-    pub(crate) fn offsets(&self, has_idx: impl IntoIterator<Item = bool>) -> StateOffsets {
-        let gdn_rec = align64(self.gdn_conv_bytes);
-        let mut cur = align64(gdn_rec + self.gdn_rec_bytes);
+    /// Walks the section table across all `StateArena` segments and optional external KV layers.
+    #[must_use]
+    pub(crate) fn offsets(&self) -> StateOffsets {
+        let mut cur = 0usize;
         let mut section = |len: usize| {
             let off = cur;
             cur = align64(cur + len);
             off
         };
-        let layers = has_idx
-            .into_iter()
-            .map(|idx| {
-                let (k_len, s_len) = (self.qsa_k_bytes_per_layer, self.qsa_s_bytes_per_layer);
-                LayerOffsets {
+        let arena: Vec<(usize, usize)> = self
+            .arena_segments
+            .iter()
+            .map(|&len| (section(len), len))
+            .collect();
+        let (paged_kv, layers) = if self.external_kv_layers > 0 {
+            let (k_len, s_len) = (self.kv_k_bytes_per_layer, self.kv_s_bytes_per_layer);
+            let ls = (0..self.external_kv_layers)
+                .map(|_| LayerOffsets {
                     k: section(k_len),
                     v: section(k_len),
                     k_scales: section(s_len),
                     v_scales: section(s_len),
-                    k_idx: idx.then(|| section(self.qsa_idx_bytes_per_layer)),
-                }
-            })
-            .collect();
+                })
+                .collect();
+            (None, ls)
+        } else if self.kv_k_bytes_per_layer > 0 {
+            let len = self.kv_k_bytes_per_layer;
+            (Some((section(len), len)), Vec::new())
+        } else {
+            (None, Vec::new())
+        };
         StateOffsets {
-            gdn_conv: 0,
-            gdn_rec,
+            arena,
+            paged_kv,
             layers,
-            ple_hist: cur,
-            total: align64(cur + self.ple_hist_bytes),
+            total: cur,
         }
+    }
+
+    /// Maximum single D2H/H2D transfer chunk size for sizing the pinned staging buffer.
+    #[must_use]
+    pub(crate) fn max_transfer_bytes(&self) -> usize {
+        self.arena_segments
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(self.kv_k_bytes_per_layer)
+            .max(self.kv_s_bytes_per_layer)
+    }
+}
+
+/// Helper for computing Tiered KV [`ExternalKvKind`] from config & layer count.
+#[must_use]
+pub(crate) fn tiered_external_kv_kind(
+    cfg: &ModelConfig,
+    kv_quant: KvQuantMode,
+    num_layers: usize,
+) -> ExternalKvKind {
+    let (page_k_bytes, page_s_bytes) = kv_page_byte_strides(
+        kv_quant,
+        cfg.num_key_value_heads as usize,
+        cfg.head_dim as usize,
+    );
+    ExternalKvKind::Tiered {
+        num_layers,
+        page_k_bytes,
+        page_s_bytes,
     }
 }
 
@@ -356,7 +405,7 @@ pub(crate) fn layout_from_disk_meta<H: PrefixCacheHost>(
         return None;
     }
     let full_pages = n_tok.div_ceil(KV_PAGE_TOKENS);
-    let qsa_pages = if meta.has_cold_extents() {
+    let kv_pages = if meta.has_cold_extents() {
         let p = meta.qsa_num_pages as usize;
         if p > full_pages {
             return None;
@@ -365,14 +414,13 @@ pub(crate) fn layout_from_disk_meta<H: PrefixCacheHost>(
     } else {
         full_pages
     };
-    let exp = compute_state_layout_with_qsa_pages(host, n_tok, qsa_pages);
-    let ok = meta.gdn_conv_bytes as usize == exp.gdn_conv_bytes
-        && meta.gdn_rec_bytes as usize == exp.gdn_rec_bytes
-        && meta.qsa_num_pages as usize == exp.qsa_num_pages
-        && meta.qsa_k_bytes_per_layer as usize == exp.qsa_k_bytes_per_layer
-        && meta.qsa_s_bytes_per_layer as usize == exp.qsa_s_bytes_per_layer
-        && meta.qsa_idx_bytes_per_layer as usize == exp.qsa_idx_bytes_per_layer
-        && meta.ple_hist_bytes as usize == exp.ple_hist_bytes
+    let exp = compute_state_layout_with_kv_pages(host, n_tok, kv_pages);
+    let ok = meta.gdn_conv_bytes as usize == exp.arena_total_bytes
+        && meta.gdn_rec_bytes as usize == exp.arena_segments.len()
+        && meta.qsa_num_pages as usize == exp.kv_num_pages
+        && meta.qsa_k_bytes_per_layer as usize == exp.kv_k_bytes_per_layer
+        && meta.qsa_s_bytes_per_layer as usize == exp.kv_s_bytes_per_layer
+        && meta.qsa_idx_bytes_per_layer as usize == exp.external_kv_layers
         && meta.state_bytes as usize == exp.total_bytes;
     ok.then_some(exp)
 }
@@ -412,7 +460,7 @@ pub(crate) fn load_nvme_snapshot<H: PrefixCacheHost>(
         let box_bytes = guard.read_box_payload().ok()?;
         let box_dir = ColdBoxDirectory::decode(&box_bytes).ok()?;
         let hot_pages = (box_dir.hot_sink_pages + box_dir.hot_tail_pages) as usize;
-        if hot_pages != layout.qsa_num_pages {
+        if hot_pages != layout.kv_num_pages {
             return None;
         }
         Some((box_dir, guard))
@@ -448,13 +496,13 @@ pub(crate) fn finalize_staged_checkpoint(
     meta.multimodal_spans = multimodal_spans;
     meta.has_next_token = snap.next_token.is_some();
     meta.next_token = snap.next_token.unwrap_or(0);
-    meta.gdn_conv_bytes = snap.layout.gdn_conv_bytes as u64;
-    meta.gdn_rec_bytes = snap.layout.gdn_rec_bytes as u64;
-    meta.qsa_num_pages = snap.layout.qsa_num_pages as u64;
-    meta.qsa_k_bytes_per_layer = snap.layout.qsa_k_bytes_per_layer as u64;
-    meta.qsa_s_bytes_per_layer = snap.layout.qsa_s_bytes_per_layer as u64;
-    meta.qsa_idx_bytes_per_layer = snap.layout.qsa_idx_bytes_per_layer as u64;
-    meta.ple_hist_bytes = snap.layout.ple_hist_bytes as u64;
+    meta.gdn_conv_bytes = snap.layout.arena_total_bytes as u64;
+    meta.gdn_rec_bytes = snap.layout.arena_segments.len() as u64;
+    meta.qsa_num_pages = snap.layout.kv_num_pages as u64;
+    meta.qsa_k_bytes_per_layer = snap.layout.kv_k_bytes_per_layer as u64;
+    meta.qsa_s_bytes_per_layer = snap.layout.kv_s_bytes_per_layer as u64;
+    meta.qsa_idx_bytes_per_layer = snap.layout.external_kv_layers as u64;
+    meta.ple_hist_bytes = 0;
     meta.tok_hist = snap.tok_hist;
     meta.hot_expert_sketch = snap.hot_expert_sketch;
     let state_len = snap.state_bytes.len();
@@ -507,10 +555,9 @@ pub(crate) fn compute_precision_digest(
     h
 }
 
-/// Formats the optional MoE top-p/min-k router pruning suffix for [`compute_model_fingerprint`].
+/// Formats the optional MoE top-p/min-k router pruning suffix for model fingerprints.
 ///
-/// Returns an empty string when pruning is disabled (`!top_p.is_finite() || top_p >= 1.0`) so
-/// default unpruned L2 NVMe prefix caches remain compatible.
+/// Returns an empty string when pruning is disabled (`!top_p.is_finite() || top_p >= 1.0`).
 #[must_use]
 pub(crate) fn format_moe_pruning_fingerprint(moe_top_p: f32, moe_min_k: i32) -> String {
     if !moe_top_p.is_finite() || moe_top_p >= 1.0 {
@@ -542,23 +589,19 @@ mod tests {
     #[test]
     fn offsets_follow_align64_section_order() {
         let layout = StateLayout {
-            gdn_conv_bytes: 100,
-            gdn_rec_bytes: 64,
-            qsa_num_pages: 1,
-            qsa_k_bytes_per_layer: 70,
-            qsa_s_bytes_per_layer: 10,
-            qsa_idx_bytes_per_layer: 8,
-            ple_hist_bytes: 5,
+            arena_segments: vec![100, 64, 8],
+            arena_total_bytes: 128 + 64 + 64,
+            kv_num_pages: 1,
+            kv_k_bytes_per_layer: 70,
+            kv_s_bytes_per_layer: 10,
+            external_kv_layers: 2,
             total_bytes: 0,
         };
-        let o = layout.offsets([true, false]);
-        assert_eq!((o.gdn_conv, o.gdn_rec), (0, 128));
+        let o = layout.offsets();
+        assert_eq!(o.arena, vec![(0, 100), (128, 64), (192, 8)]);
         let l0 = o.layers[0];
-        assert_eq!((l0.k, l0.v, l0.k_scales, l0.v_scales), (192, 320, 448, 512));
-        assert_eq!(l0.k_idx, Some(576));
+        assert_eq!((l0.k, l0.v, l0.k_scales, l0.v_scales), (256, 384, 512, 576));
         assert_eq!(o.layers[1].k, 640);
-        assert_eq!(o.layers[1].k_idx, None);
-        assert_eq!(o.ple_hist, o.layers[1].v_scales + 64);
         assert_eq!(o.total % 64, 0);
     }
 
@@ -571,7 +614,6 @@ mod tests {
         let d_same = compute_precision_digest(q8, (true, w4), Some((w4, w4)), base_layers);
         assert_eq!(d_base, d_same);
 
-        // Single-layer attn_dhc or mlp_dhc flip must invalidate even when final_dhc is unchanged.
         let l1_attn_q8 = [((true, w4), (true, w4)), ((true, q8), (true, w4))];
         let l1_mlp_q8 = [((true, w4), (true, w4)), ((true, w4), (true, q8))];
         let d_l1_attn = compute_precision_digest(q8, (true, w4), Some((w4, w4)), l1_attn_q8);
@@ -580,7 +622,6 @@ mod tests {
         assert_ne!(d_l1_mlp, d_base);
         assert_ne!(d_l1_attn, d_l1_mlp);
 
-        // final_dhc inactive vs active, PLE val_proj flip, and lm_head flip must all diverge.
         let d_final_q8 = compute_precision_digest(q8, (true, q8), Some((w4, w4)), base_layers);
         let d_final_off = compute_precision_digest(q8, (false, w4), Some((w4, w4)), base_layers);
         let d_ple_val_q8 = compute_precision_digest(q8, (true, w4), Some((w4, q8)), base_layers);

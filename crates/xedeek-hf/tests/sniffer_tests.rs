@@ -160,7 +160,7 @@ fn sniffs_specialized_routes_flashnext_inkling_mla_gptoss() {
     let fn_plan = ModelSniffer::sniff_from_metadata(&fn_cfg, &fn_t)
         .unwrap()
         .plan;
-    assert_eq!(fn_plan.route(), EngineRoute::FlashNextSoL);
+    assert_eq!(fn_plan.route(), EngineRoute::Compiled);
     assert_eq!(fn_plan.ple_layers, vec![0]);
 
     // Inkling (Looped + AttnRes + SparseMoE)

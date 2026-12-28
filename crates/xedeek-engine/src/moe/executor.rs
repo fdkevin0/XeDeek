@@ -460,27 +460,6 @@ impl MoeExecutor {
         capture_residency(&self.residency, self.cfg.num_moe_layers)
     }
 
-    #[cfg(test)]
-    pub(crate) const fn residency(&self) -> &ExpertResidencyTracker {
-        &self.residency
-    }
-    #[cfg(test)]
-    pub(crate) const fn residency_mut(&mut self) -> &mut ExpertResidencyTracker {
-        &mut self.residency
-    }
-    #[cfg(test)]
-    pub(crate) fn h_x_norm_mut(&mut self) -> &mut PinnedHostBuffer {
-        &mut self.h_x_norm
-    }
-    #[cfg(test)]
-    pub(crate) fn h_routed_pack_bytes(&self) -> &[u8] {
-        self.h_ids.as_bytes()
-    }
-    #[cfg(test)]
-    pub(crate) fn hot_order_path(&self) -> Option<&Path> {
-        self.hot_order_path.as_deref()
-    }
-
     fn submit_planned_swaps(
         &mut self,
         weight_arena: &mut DeviceArena,

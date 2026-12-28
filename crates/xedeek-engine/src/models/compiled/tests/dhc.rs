@@ -1,0 +1,655 @@
+//! Offline [`RecordingComputeSink`] and planner/verify tests for DHC-4 / QSA-256 / PLE
+//! inside [`super::super::CompiledEngine`].
+
+use std::path::Path;
+
+use xedeek_core::quant::kv_q4::KvQuantMode;
+use xedeek_core::{ModelConfig, TensorDType};
+use xedeek_hf::SafetensorsLoader;
+use xedeek_l0::{DeviceArena, PagedKvBufs};
+
+use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant};
+use crate::kv::paged::KvPageLayout;
+use crate::kv::PrefillPlan;
+use crate::linear_dispatch::WeightQuant;
+use crate::model_loader::flash_budget::{BaseWsSlices, WorkspaceAllocConfig};
+use crate::models::compiled::loader::dhc::{
+    resolve_native_ple_proj_dtype, resolve_prefill_plan, validate_dhc_zero_host_kv,
+};
+use crate::models::compiled::ops::dhc::{
+    dhc_mixer_fuses_hc, dispatch_hc_input_norm, dispatch_inject_hc_block,
+    dispatch_linear_or_hc_inject, dispatch_resident_dhc_moe, should_use_lbl_window,
+    DynamicHcDeviceWeights, HcLayerWeights, PackedMoeLayerWeights, PrefillParityMode,
+};
+use crate::gdn::{dispatch_gdn_core, GdnDispatchEnv, GdnRecurrentMode, GdnStepArgs};
+use crate::models::compiled::ops::mtp_verify::{supports_fused_verify_m1_4, GdnVerifyMode};
+use crate::models::compiled::ops::qsa::{
+    dispatch_dense_qsa_attn, dispatch_qsa_qkv_gate_idx, QsaLayerDeviceWeights,
+};
+use crate::models::compiled::{
+    alias_dhc_workspace_phases, ChannelMixerWeights, CompiledLayerWeights, CompiledLoadOptions,
+    CompiledWsSlices, TokenMixerWeights,
+};
+use crate::models::offline_harness::*;
+use crate::moe::*;
+use crate::ple::runtime::{dispatch_ple_gpu_kernels, DecodeSlotInput, PleGpuWeights, PleWsSlices};
+use crate::EngineError;
+
+fn build_hc(w: &mut Bump, use_dhc: bool) -> HcLayerWeights {
+    let (q, norm, hc) = (WeightQuant::W4A16G128, w.s(), w.s());
+    let dhc = if use_dhc {
+        DynamicHcDeviceWeights {
+            active: true,
+            quant: q,
+            hc_norm: norm,
+            down: w.lin(q, 64, 8192),
+            up: w.lin(q, 8192, 128),
+            inject_w: w.s(),
+            lowrank: 64,
+            up_k_pad: 128,
+        }
+    } else {
+        DynamicHcDeviceWeights::default()
+    };
+    HcLayerWeights {
+        norm,
+        hc_pre: hc,
+        hc_post: hc.offset_bytes(16),
+        hc_res: hc.offset_bytes(32),
+        dhc,
+    }
+}
+
+fn build_dhc_layer(
+    w: &mut Bump,
+    cfg: &ModelConfig,
+    is_gdn: bool,
+    dhc: bool,
+    idx: bool,
+) -> (CompiledLayerWeights, [HcLayerWeights; 2]) {
+    let q = WeightQuant::W4A16G128;
+    let token_mixer = if is_gdn {
+        TokenMixerWeights::Gdn(w.gdn(0, cfg, false))
+    } else {
+        let (qd, qkvd) = (cfg.q_dim() as usize, cfg.qkv_dim() as usize);
+        let qkv = w.lin(q, qkvd + qd + usize::from(idx) * 640, 2048);
+        TokenMixerWeights::Qsa(QsaLayerDeviceWeights {
+            qsa_idx: 0,
+            qkv_quant: q,
+            qkv_w: qkv.w,
+            qkv_s: qkv.s,
+            qkv_gs: [1.0; 3],
+            gate_quant: q,
+            gate_w: w.s(),
+            gate_s: w.s(),
+            gate_gs: 1.0,
+            gate_concat: true,
+            idx_qk_quant: q,
+            idx_qk_w: if idx { qkv.w } else { DevSlice::null() },
+            idx_qk_s: if idx { qkv.s } else { DevSlice::null() },
+            idx_qk_gs: 1.0,
+            idx_concat: idx,
+            idx_q_norm: w.opt(idx),
+            idx_k_norm: w.opt(idx),
+            idx_wt: w.opt(idx),
+            q_norm: w.s(),
+            k_norm: w.s(),
+            o_proj: w.lin(q, 2048, qd),
+        })
+    };
+    let sgu = w.lin(q, 1024, 2048);
+    let lw = CompiledLayerWeights {
+        token_mixer,
+        channel_mixer: ChannelMixerWeights::PackedMoe(PackedMoeLayerWeights {
+            router_w: w.s(),
+            router_bias: w.s(),
+            shared_expert: Some(SharedExpertWeights {
+                gu_quant: sgu.quant,
+                gu_w: sgu.w,
+                gu_s: sgu.s,
+                gu_gs: DevSlice::null(),
+                dn: w.lin(q, 2048, 512),
+                gate_w: w.s(),
+            }),
+            hot_experts: w.exp(
+                (ExpertQuant::W3A16G64, ExpertQuant::W4A16G128),
+                [16, 2048, 512],
+                false,
+            ),
+        }),
+    };
+    (lw, [build_hc(w, dhc), build_hc(w, dhc)])
+}
+
+struct DhcHarness {
+    env: SyntheticModelHarness,
+    cfg: ModelConfig,
+    arenas: [DeviceArena; 3],
+    ws: CompiledWsSlices,
+    ple: (PleGpuWeights, u64),
+    moe: (u64, (u64, u64), (u64, u64)),
+    kv: [PagedKvBufs; 2],
+    gdn: ([u64; 2], [u64; 2]),
+    qsa_idx: [DevSlice; 2],
+    flags: (bool, bool),
+}
+
+impl DhcHarness {
+    fn open(dhc: bool, idx: bool) -> (Self, Vec<CompiledLayerWeights>, Vec<[HcLayerWeights; 2]>) {
+        let mut env = SyntheticModelHarness::open();
+        let mut cfg = ModelConfig::qwen4_35b_a3b();
+        cfg.num_hidden_layers = 2;
+        cfg.num_key_value_heads = 4;
+        cfg.vocab_size = 1024;
+        cfg.active_lm_head_vocab = 1024;
+        cfg.max_position_embeddings = 256;
+        cfg.mixer.full_attn_stride = 2;
+        cfg.moe.num_experts = 16;
+        cfg.moe.num_experts_per_tok = 4;
+        cfg.mixer.qsa_indexer_heads = if idx { 4 } else { 0 };
+        cfg.mixer.qsa_compress = 16;
+        cfg.mixer.qsa_budget = if idx { 64 } else { 256 };
+
+        let lens =
+            ExpertByteLens::compute(ExpertQuant::W3A16G64, ExpertQuant::W4A16G128, 2048, 512);
+        let ws_cfg = WorkspaceAllocConfig {
+            max_ctx: 256,
+            dhc_lowrank: 64,
+            dhc_up_k: 128,
+            pcie_miss_cap: 0,
+            expert_bytes: lens.as_bytes_array(),
+            need_qkv_planar: false,
+            nvfp4_gu: false,
+            nvfp4_dn: false,
+        };
+        let (ws_spec, dims) = ws_cfg.ws_spec(&cfg, 16);
+        let (ws_a, base_ws) = env.layout::<BaseWsSlices>("ws", ws_spec);
+        let ws = alias_dhc_workspace_phases(&base_ws, dims);
+
+        let mut w = env.weights();
+        let (l0, h0) = build_dhc_layer(&mut w, &cfg, true, dhc, idx);
+        let (l1, h1) = build_dhc_layer(&mut w, &cfg, false, dhc, idx);
+        let ple_w = PleGpuWeights {
+            key_proj: w.lin(WeightQuant::W4A16G128, 8192, 2048),
+            val_proj: w.lin(WeightQuant::W4A16G128, 2048, 2048),
+            norms: std::array::from_fn(|_| w.s().addr()),
+        };
+        let kvl = KvPageLayout::plan_with_layers(&cfg, 1, 256, KvQuantMode::Q8_0).unwrap();
+        let [k_pages, v_pages] = env.alloc2("kvp", (kvl.data_bytes_per_layer * 2) as u64);
+        let [k_scales, v_scales] = env.alloc2("kvs", (kvl.scale_elems_per_layer * 4) as u64);
+        let kv = env
+            .alloc2("pt", kvl.page_table_bytes as u64)
+            .map(|page_table| PagedKvBufs {
+                k_pages,
+                k_scales,
+                v_pages,
+                v_scales,
+                page_table,
+            });
+        let gdn = (
+            env.alloc2("gc", u64::from(4 * cfg.gdn_qkv_dim() * 2)),
+            env.alloc2("gr", 32 * 128 * 128 * 4),
+        );
+        let mut st = env.bump("st", 16 << 20);
+        let qsa_idx = [st.opt(idx), st.opt(idx)];
+        let ple = (ple_w, env.alloc("ple", 10 * 4 * 2048 * 4));
+        let moe = (
+            env.alloc("slot_t", 64),
+            (
+                env.alloc("bp", SIZEOF_BATCH_ROUTED_PACK as u64),
+                env.alloc("bm", DEV_HOT_META_SIZE_BYTES as u64),
+            ),
+            (
+                env.alloc("pp", SIZEOF_PREFILL_ROUTED_PACK as u64),
+                env.alloc("pm", SIZEOF_PREFILL_MOE_META as u64),
+            ),
+        );
+        (
+            Self {
+                env,
+                cfg,
+                arenas: [w.arena, st.arena, ws_a],
+                ws,
+                ple,
+                moe,
+                kv,
+                gdn,
+                qsa_idx,
+                flags: (true, true),
+            },
+            vec![l0, l1],
+            vec![h0, h1],
+        )
+    }
+
+    fn run_layers(
+        &mut self,
+        layers: &[CompiledLayerWeights],
+        hcs: &[[HcLayerWeights; 2]],
+        slots: Option<&[DecodeSlotInput]>,
+        (m, pos_start, prefill): (usize, usize, bool),
+    ) -> Result<(), EngineError> {
+        let is_batch = slots.is_some();
+        let m = slots.map_or(m, |s| s.len());
+        let allow_fuse = !prefill && !is_batch;
+        let rope = (self.ws.d_rope_cos.addr(), self.ws.d_rope_sin.addr());
+        let [w_arena, _, ws_arena] = &mut self.arenas;
+        for (l, (lw, [ahc, mhc])) in layers.iter().zip(hcs).enumerate() {
+            dispatch_hc_input_norm(
+                (&self.env.catalog, &self.cfg, w_arena, &self.ws),
+                &mut self.env.sink,
+                ws_arena,
+                &ahc.dhc,
+                (ahc.hc_pre, Some(ahc.hc_res), ahc.norm, self.ws.d_xhc, self.ws.d_norm),
+                m,
+                true,
+            )?;
+            let fuse = dhc_mixer_fuses_hc(&self.cfg, lw, allow_fuse);
+            match &lw.token_mixer {
+                TokenMixerWeights::Gdn(gdn) => {
+                    let (cs, rs, ps): (Vec<u64>, Vec<u64>, Vec<i32>) = match slots {
+                        Some(sl) => (
+                            sl.iter().map(|x| self.gdn.0[x.slot_id]).collect(),
+                            sl.iter().map(|x| self.gdn.1[x.slot_id]).collect(),
+                            sl.iter().map(|x| x.pos as i32).collect(),
+                        ),
+                        None => (vec![self.gdn.0[0]], vec![self.gdn.1[0]], vec![pos_start as i32]),
+                    };
+                    let mut env = GdnDispatchEnv {
+                        catalog: &self.env.catalog,
+                        cfg: &self.cfg,
+                        weight_arena: w_arena,
+                        ws_arena,
+                        ws: [
+                            self.ws.d_norm,
+                            self.ws.d_gdn_qkv,
+                            self.ws.d_gdn_qkv_conv,
+                            self.ws.d_gdn_z,
+                            self.ws.d_gdn_out,
+                        ],
+                        gate_type: self.cfg.effective_gdn_gate_type(),
+                        profile_tags: None,
+                    };
+                    let rec_mode = if prefill && m > 1 {
+                        GdnRecurrentMode::Chunked
+                    } else {
+                        GdnRecurrentMode::Standard
+                    };
+                    let sa = GdnStepArgs {
+                        replay_qkv: None,
+                        a_dst: self.ws.d_gdn_a.addr(),
+                        b_dst: self.ws.d_gdn_b.addr(),
+                        conv_states: &cs,
+                        rec_states: &rs,
+                        positions: &ps,
+                        step_m: if is_batch { 1 } else { m as i32 },
+                        use_fused_ab_conv: allow_fuse,
+                        rec_mode,
+                    };
+                    let mi = dispatch_gdn_core(&mut env, &mut self.env.sink, gdn, sa)?;
+                    dispatch_linear_or_hc_inject(
+                        (&self.env.catalog, w_arena, ws_arena, &self.ws),
+                        &mut self.env.sink,
+                        self.ws.d_gdn_out,
+                        &gdn.out,
+                        mi,
+                        (fuse, ahc.post_addr(self.ws.d_hc_post), ahc.post_stride()),
+                    )?;
+                }
+                TokenMixerWeights::Qsa(qsa) => {
+                    let (has_g, has_idx) = dispatch_qsa_qkv_gate_idx(
+                        &self.env.catalog,
+                        &mut self.env.sink,
+                        &self.cfg,
+                        w_arena,
+                        ws_arena,
+                        &self.ws,
+                        qsa,
+                        None,
+                        m as i32,
+                        false,
+                    )?;
+                    let strides = crate::models::compiled::ops::qsa::qsa_row_strides(&self.cfg);
+                    match slots {
+                        Some(sl) => {
+                            for (ri, s) in sl.iter().enumerate() {
+                                let addrs = crate::models::compiled::ops::qsa::qsa_row_addrs(
+                                    strides,
+                                    &self.ws,
+                                    has_g,
+                                    None,
+                                    ri,
+                                );
+                                dispatch_dense_qsa_attn(
+                                    (&self.env.catalog, &self.cfg, w_arena, &self.ws, KvQuantMode::Q8_0),
+                                    &mut self.env.sink,
+                                    qsa,
+                                    addrs,
+                                    (self.qsa_idx[s.slot_id], self.kv[s.slot_id], rope),
+                                    (256, self.cfg.mixer.qsa_budget as usize, 1, s.pos as i32),
+                                    (has_idx, true),
+                                )?;
+                            }
+                        }
+                        None => {
+                            let addrs = (
+                                self.ws.d_qkv.addr(),
+                                self.ws.d_q_rot.addr(),
+                                has_g.then_some(self.ws.d_attn_gate.addr()),
+                                self.ws.d_attn_out.addr(),
+                                self.ws.d_qsa_idx_qk_f16.addr(),
+                            );
+                            dispatch_dense_qsa_attn(
+                                (&self.env.catalog, &self.cfg, w_arena, &self.ws, KvQuantMode::Q8_0),
+                                &mut self.env.sink,
+                                qsa,
+                                addrs,
+                                (self.qsa_idx[0], self.kv[0], rope),
+                                (256, self.cfg.mixer.qsa_budget as usize, m as i32, pos_start as i32),
+                                (has_idx, !prefill),
+                            )?;
+                        }
+                    }
+                    dispatch_linear_or_hc_inject(
+                        (&self.env.catalog, w_arena, ws_arena, &self.ws),
+                        &mut self.env.sink,
+                        self.ws.d_attn_out,
+                        &qsa.o_proj,
+                        m as i32,
+                        (fuse, ahc.post_addr(self.ws.d_hc_post), ahc.post_stride()),
+                    )?;
+                }
+                _ => {}
+            }
+            if !fuse {
+                dispatch_inject_hc_block(
+                    (&self.env.catalog, self.cfg.hidden_size as usize, &self.ws),
+                    &mut self.env.sink,
+                    ahc.dhc.active,
+                    self.ws.d_mlp_out,
+                    ahc.hc_post,
+                    m,
+                )?;
+            }
+            dispatch_hc_input_norm(
+                (&self.env.catalog, &self.cfg, w_arena, &self.ws),
+                &mut self.env.sink,
+                ws_arena,
+                &mhc.dhc,
+                (mhc.hc_pre, Some(mhc.hc_res), mhc.norm, self.ws.d_xhc, self.ws.d_norm),
+                m,
+                true,
+            )?;
+            let ChannelMixerWeights::PackedMoe(ref pm) = lw.channel_mixer else {
+                unreachable!()
+            };
+            assert!(dispatch_resident_dhc_moe(
+                (&self.env.catalog, &self.cfg, w_arena, ws_arena, &self.ws),
+                &mut self.env.sink,
+                mhc,
+                pm,
+                ((ExpertQuant::W3A16G64, ExpertQuant::W4A16G128), None, 0.0, 0),
+                (l, m, self.moe.0),
+                Some(self.moe.1),
+                self.moe.2,
+                self.flags,
+            )?);
+        }
+        Ok(())
+    }
+}
+
+fn write_st(path: &Path, header: &serde_json::Value, data_len: usize) {
+    let hdr = serde_json::to_vec(header).unwrap();
+    let mut out = vec![0u8; 8 + hdr.len() + data_len];
+    out[..8].copy_from_slice(&(hdr.len() as u64).to_le_bytes());
+    out[8..8 + hdr.len()].copy_from_slice(&hdr);
+    std::fs::write(path, out).unwrap();
+}
+
+#[test]
+fn qwen4_dhc_modes_and_strict_boundaries() {
+    let (mut h, ls, hcs) = DhcHarness::open(true, false);
+    check_run!(
+        h.env,
+        h.run_layers(&ls, &hcs, None, (1, 12, false)),
+        "dhc4_fused gdn_recurrent_m1 gqa_decode_256_split",
+        "hc_block_inject"
+    );
+    check_run!(
+        h.env,
+        h.run_layers(&ls, &hcs, None, (4, 16, false)),
+        "dhc4_fused w4a16_mb_hc_inject_slm moe_w4a16_down_mb_hc_inject_ordered",
+        ""
+    );
+    h.flags = (false, false);
+    let slots = [
+        DecodeSlotInput {
+            slot_id: 0,
+            tok_id: 11,
+            pos: 5,
+        },
+        DecodeSlotInput {
+            slot_id: 1,
+            tok_id: 22,
+            pos: 19,
+        },
+    ];
+    check_run!(
+        h.env,
+        h.run_layers(&ls, &hcs, Some(&slots), (2, 0, false)),
+        "gdn_conv1d_silu hc_block_inject batch_hot_meta",
+        ""
+    );
+    check_run!(
+        h.env,
+        h.run_layers(&ls, &hcs, None, (16, 0, true)),
+        "dhc_4stream_rmsnorm_inject_post gdn_chunked_prefill gqa_prefill_256",
+        "dhc4_fused"
+    );
+    h.flags = (true, true);
+    assert_strict_boundaries!(
+        h.env,
+        h.arenas[2],
+        h.ws.d_xhc,
+        h.run_layers(&ls, &hcs, None, (1, 0, false)),
+        "gdn_ qknorm_ moe_"
+    );
+}
+
+#[test]
+fn static_hc_qsa_indexer_and_ple_gpu_kernels_strict() {
+    let (mut h, ls, hcs) = DhcHarness::open(false, true);
+    h.run_layers(&ls, &hcs, None, (1, 8, false)).unwrap();
+    let p = PleWsSlices {
+        ple_emb: h.ws.d_ple_emb,
+        ple_key: h.ws.d_ple_key,
+        ple_val: h.ws.d_ple_val,
+        x_hc: h.ws.d_xhc,
+    };
+    let [wa, _, ws] = &mut h.arenas;
+    dispatch_ple_gpu_kernels(
+        (&h.env.catalog, &h.cfg, wa, p),
+        &mut h.env.sink,
+        ws,
+        h.ple.0,
+        1,
+        |_| h.ple.1,
+        |_| 8,
+    )
+    .unwrap();
+    h.env.assert_branches(
+        0,
+        "hc_input_mix qknorm_prope_kvwrite_with_idx real_ple_gate_conv_add",
+        "",
+    );
+}
+
+#[test]
+fn prefill_parity_mode_roundtrips_kebab_case() {
+    assert_eq!(
+        serde_json::to_string(&PrefillParityMode::Fast).unwrap(),
+        "\"fast\""
+    );
+    assert_eq!(
+        serde_json::to_string(&PrefillParityMode::StrictBitwise).unwrap(),
+        "\"strict-bitwise\""
+    );
+    assert_eq!(
+        serde_json::from_str::<PrefillParityMode>("\"fast\"").unwrap(),
+        PrefillParityMode::Fast
+    );
+    assert_eq!(
+        serde_json::from_str::<PrefillParityMode>("\"strict-bitwise\"").unwrap(),
+        PrefillParityMode::StrictBitwise
+    );
+    assert!(serde_json::from_str::<PrefillParityMode>("\"StrictBitwise\"").is_err());
+}
+
+#[test]
+fn should_use_lbl_window_skips_full_resident_and_preserves_cold_expert_lbl() {
+    assert!(!should_use_lbl_window(4096, 512, 4096, true));
+    assert!(should_use_lbl_window(4096, 512, 4096, false));
+    assert!(!should_use_lbl_window(512, 512, 4096, false));
+    assert!(!should_use_lbl_window(4096, 512, 512, false));
+}
+
+#[test]
+fn native_ple_dtype_preserves_packed_and_uses_f16_for_floating_autoround() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = dir.path().join("model.safetensors");
+    write_st(
+        &st,
+        &serde_json::json!({
+            "model.layers.1.ple.key_proj.weight": {"dtype": "BF16", "shape": [16, 128], "data_offsets": [0, 4096]},
+            "model.layers.1.ple.value_proj.weight": {"dtype": "BF16", "shape": [16, 128], "data_offsets": [4096, 8192]},
+        }),
+        8192,
+    );
+    let ld = SafetensorsLoader::open(dir.path()).unwrap();
+    assert_eq!(
+        resolve_native_ple_proj_dtype(&ld, "model.layers.", 1, TensorDType::F16),
+        TensorDType::F16
+    );
+
+    write_st(
+        &st,
+        &serde_json::json!({
+            "model.layers.1.ple.key_proj.qweight": {"dtype": "I32", "shape": [16, 16], "data_offsets": [0, 1024]},
+            "model.layers.1.ple.key_proj.scales": {"dtype": "F16", "shape": [1, 16], "data_offsets": [1024, 1056]},
+            "model.layers.1.ple.value_proj.weight": {"dtype": "BF16", "shape": [16, 128], "data_offsets": [1056, 5152]},
+        }),
+        5152,
+    );
+    let ld = SafetensorsLoader::open(dir.path()).unwrap();
+    assert_eq!(
+        resolve_native_ple_proj_dtype(&ld, "model.layers.", 1, TensorDType::F16),
+        TensorDType::F16
+    );
+
+    write_st(
+        &st,
+        &serde_json::json!({
+            "model.layers.1.ple.key_proj.qweight": {"dtype": "I32", "shape": [16, 16], "data_offsets": [0, 1024]},
+            "model.layers.1.ple.key_proj.scales": {"dtype": "F16", "shape": [1, 16], "data_offsets": [1024, 1056]},
+            "model.layers.1.ple.value_proj.qweight": {"dtype": "I32", "shape": [16, 16], "data_offsets": [1056, 2080]},
+            "model.layers.1.ple.value_proj.scales": {"dtype": "F16", "shape": [1, 16], "data_offsets": [2080, 2112]},
+        }),
+        2112,
+    );
+    let ld = SafetensorsLoader::open(dir.path()).unwrap();
+    assert_eq!(
+        resolve_native_ple_proj_dtype(&ld, "model.layers.", 1, TensorDType::F16),
+        TensorDType::W4A16G128
+    );
+}
+
+#[test]
+fn resolve_prefill_plan_selects_chunked_for_fast_and_validates_strict_bitwise() {
+    assert!(matches!(
+        resolve_prefill_plan(PrefillParityMode::Fast, true, 1, PREFILL_CHUNK_M),
+        Ok(PrefillPlan::Chunked(PREFILL_CHUNK_M))
+    ));
+    assert!(matches!(
+        resolve_prefill_plan(PrefillParityMode::Fast, false, 4, 256),
+        Ok(PrefillPlan::Chunked(256))
+    ));
+    assert!(matches!(
+        resolve_prefill_plan(PrefillParityMode::StrictBitwise, true, 1, PREFILL_CHUNK_M),
+        Ok(PrefillPlan::PageTail)
+    ));
+
+    let err_non_indirect =
+        resolve_prefill_plan(PrefillParityMode::StrictBitwise, false, 1, PREFILL_CHUNK_M)
+            .err()
+            .expect("StrictBitwise must reject non-indirect configs");
+    assert!(matches!(err_non_indirect, EngineError::InvalidInput(_)));
+    assert!(err_non_indirect.to_string().contains("indirect=false"));
+
+    let err_batch =
+        resolve_prefill_plan(PrefillParityMode::StrictBitwise, true, 2, PREFILL_CHUNK_M)
+            .err()
+            .expect("StrictBitwise must reject max_batch_size > 1");
+    assert!(matches!(err_batch, EngineError::InvalidInput(_)));
+    assert!(err_batch.to_string().contains("max_batch_size=2"));
+
+    let err_chunk = resolve_prefill_plan(PrefillParityMode::StrictBitwise, true, 1, 256)
+        .err()
+        .expect("StrictBitwise must reject non-512 prefill_chunk_m");
+    assert!(matches!(err_chunk, EngineError::InvalidInput(_)));
+    assert!(err_chunk.to_string().contains("prefill_chunk_m=256"));
+}
+
+#[test]
+fn validate_dhc_zero_host_kv_enforces_spill_dir_and_batch_bounds() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(
+        validate_dhc_zero_host_kv(&CompiledLoadOptions::default())
+            .unwrap()
+            .is_none()
+    );
+
+    let missing_dir = CompiledLoadOptions {
+        zero_host_kv: true,
+        kv_cache_dir: None,
+        cold_expert_spill_dir: None,
+        ..CompiledLoadOptions::default()
+    };
+    assert!(validate_dhc_zero_host_kv(&missing_dir).is_err());
+
+    let multi_batch = CompiledLoadOptions {
+        zero_host_kv: true,
+        kv_cache_dir: Some(tmp.path().to_path_buf()),
+        max_batch_size: 2,
+        ..CompiledLoadOptions::default()
+    };
+    assert!(validate_dhc_zero_host_kv(&multi_batch).is_err());
+
+    let valid = CompiledLoadOptions {
+        zero_host_kv: true,
+        kv_cache_dir: Some(tmp.path().to_path_buf()),
+        max_batch_size: 1,
+        ..CompiledLoadOptions::default()
+    };
+    assert_eq!(
+        validate_dhc_zero_host_kv(&valid).unwrap(),
+        Some(tmp.path().to_path_buf())
+    );
+}
+
+#[test]
+fn gdn_verify_mode_and_fused_verify_m_gates_cover_m1_through_m5() {
+    assert_eq!(GdnVerifyMode::select(0, 2), GdnVerifyMode::Standard);
+    assert_eq!(GdnVerifyMode::select(30, 1), GdnVerifyMode::Standard);
+    assert_eq!(GdnVerifyMode::select(30, 2), GdnVerifyMode::PingPongM2);
+    assert_eq!(GdnVerifyMode::select(30, 3), GdnVerifyMode::PingPongBatched);
+    assert_eq!(GdnVerifyMode::select(30, 4), GdnVerifyMode::PingPongBatched);
+    assert_eq!(GdnVerifyMode::select(30, 5), GdnVerifyMode::Standard);
+
+    assert!(!supports_fused_verify_m1_4(0));
+    assert!(supports_fused_verify_m1_4(1));
+    assert!(supports_fused_verify_m1_4(2));
+    assert!(supports_fused_verify_m1_4(3));
+    assert!(supports_fused_verify_m1_4(4));
+    assert!(!supports_fused_verify_m1_4(5));
+}

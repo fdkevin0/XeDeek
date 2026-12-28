@@ -18,7 +18,8 @@ use xedeek_l0::{
     PinnedHostBuffer,
 };
 use xedeek_runtime::api::{
-    GenMetrics, GenerateRequest, MultimodalEmbedding, ResponseFormatMode, TokenBatch,
+    GenMetrics, GenerateRequest, MultimodalEmbedding, MultimodalSpanKey, PromptCachePlan,
+    ResponseFormatMode, TokenBatch,
 };
 use xedeek_runtime::sampler::{
     compute_token_logprob, SamplingParams, StructuredOutputFactory, StructuredOutputMask,
@@ -564,6 +565,19 @@ pub struct ParityOutput {
     pub decode_ms: f64,
 }
 
+/// Prefix-cached greedy parity output returned by `CompiledRunner::forward_greedy_parity_cached`.
+#[derive(Debug, Clone)]
+pub struct CachedParityOutput {
+    /// Logits, generated token IDs, and prefill/decode timings.
+    pub parity: ParityOutput,
+    /// Prefix cache hit tier (`0`=miss, `1`=L1 VRAM, `2`=L2 NVMe).
+    pub cache_tier: i32,
+    /// Prompt tokens restored from prefix cache.
+    pub cached_tokens: usize,
+    /// Snapshot restoration latency in milliseconds.
+    pub restore_ms: f64,
+}
+
 /// Parse CLI/preset `--adaptive-k` name (`"off"`, `"streak"`, `"calibrated"`).
 #[must_use]
 pub fn parse_adaptive_k_mode(name: &str) -> AdaptiveKMode {
@@ -862,6 +876,14 @@ pub struct CustomSpecOutput {
     pub restore_ms: f64,
 }
 
+/// Outcome of an interruptible `B == 1` custom speculative decode run.
+pub enum CustomSpecRunOutcome {
+    /// Speculative generation ran to completion or cancellation.
+    Finished(CustomSpecOutput),
+    /// Speculative generation yielded cleanly on a committed verify boundary for continuous batching.
+    Yielded(Box<crate::spec_driver::SpecContinuation>),
+}
+
 /// Hardware-backed causal language model target managed by `ManagedCausalEngine`.
 pub trait CausalTarget: Send + 'static {
     /// Returns static model and VRAM metadata for `/metrics` and `/v1/models`.
@@ -1076,6 +1098,156 @@ pub trait CausalTarget: Send + 'static {
             "decode_batch_topk64 not supported".into(),
         ))
     }
+
+    /// Optional lock-free read-only prefix cache probe used by `InferenceEngine::prefix_cache_match_len`.
+    fn prefix_cache_probe(&self) -> Option<Arc<crate::prefix_cache::PrefixCacheProbe>> {
+        None
+    }
+
+    /// Maximum tokens processed per single prefill chunk in continuous-batching `SlotPool`.
+    fn max_prefill_chunk_m(&self) -> usize {
+        crate::causal_actor::slot_pool::CB_PREFILL_CHUNK_M
+    }
+
+    /// Idle-slot prefill chunk size used when only one slot is active in `SlotPool`.
+    fn idle_prefill_chunk_m(&self) -> usize {
+        crate::causal_actor::slot_pool::CB_PREFILL_CHUNK_M
+    }
+
+    /// Whether `SlotPool` should save mid-prefill prefix checkpoints during chunked prefill.
+    fn save_mid_prefill_checkpoints(&self) -> bool {
+        true
+    }
+
+    /// Computes prompt prefix checkpoint offsets for `prompt_ids` starting after `cached_tokens`.
+    fn prefill_checkpoints(
+        &self,
+        prompt_ids: &[i32],
+        cached_tokens: usize,
+        _multimodal_spans: &[MultimodalSpanKey],
+        plan: &PromptCachePlan,
+    ) -> Vec<usize> {
+        crate::kv::build_checkpoints(prompt_ids.len(), cached_tokens, 0, plan)
+    }
+
+    /// Restores prefix cache into `slot` with multimodal span keys and L1 residency control.
+    fn try_restore_prefix_slot_with_spans(
+        &mut self,
+        slot: usize,
+        prompt_ids: &[i32],
+        _multimodal_spans: &[MultimodalSpanKey],
+        max_restore_tokens: usize,
+        need_logits: bool,
+        _allow_l1: bool,
+    ) -> Result<PrefixRestore, EngineError> {
+        self.try_restore_prefix_slot(slot, prompt_ids, max_restore_tokens, need_logits)
+    }
+
+    /// Saves a prefix checkpoint for `slot` with multimodal span keys, optional argmax, and cache plan.
+    fn save_prefix_checkpoint_slot_with_spans(
+        &mut self,
+        slot: usize,
+        prompt_ids: &[i32],
+        _multimodal_spans: &[MultimodalSpanKey],
+        _next_tok: Option<i32>,
+        _cache_plan: &PromptCachePlan,
+    ) -> Result<(), EngineError> {
+        self.save_prefix_checkpoint_slot(slot, prompt_ids)
+    }
+
+    /// Records the L1-resident prompt + generated sequence after Slot `0` finishes.
+    fn record_l1_resident(
+        &mut self,
+        _prompt_ids: &[i32],
+        _multimodal_spans: &[MultimodalSpanKey],
+        _generated: &[i32],
+        _next_argmax: Option<i32>,
+    ) {
+    }
+
+    /// Records a completed prompt into the recent-prompt LCP history.
+    fn record_recent_prompt(
+        &mut self,
+        _prompt_ids: &[i32],
+        _multimodal_spans: &[MultimodalSpanKey],
+    ) {
+    }
+
+    /// Invalidates L1 prefix residency tracking when slot `0` is reset.
+    fn invalidate_l1(&mut self) {}
+
+    /// Optional fast-path single-slot greedy decode (returns `Ok(None)` to fall back to `decode_batch_topk64`).
+    fn decode_single_slot_greedy(
+        &mut self,
+        _slot: usize,
+        _tok_id: i32,
+        _pos: usize,
+    ) -> Result<Option<i32>, EngineError> {
+        Ok(None)
+    }
+
+    /// Returns `true` when Slot `0` can seamlessly re-enter speculative decoding after other batch slots finish.
+    fn supports_slot0_spec_resume(&self) -> bool {
+        false
+    }
+
+    /// Interruptible variant of [`Self::generate_custom_speculative`] for `B == 1` continuous batching.
+    fn generate_custom_speculative_interruptible(
+        &mut self,
+        req: &GenerateRequest,
+        max_gen: usize,
+        on_batch: &mut dyn FnMut(&[i32]) -> bool,
+        _should_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<CustomSpecRunOutcome>, EngineError> {
+        Ok(self
+            .generate_custom_speculative(req, max_gen, on_batch)?
+            .map(CustomSpecRunOutcome::Finished))
+    }
+
+    /// Resumes a lone decoding Slot `0` in custom speculative mode, returning `Ok(true)` if it yielded again.
+    fn resume_custom_speculative_slot0(
+        &mut self,
+        _cont: &mut crate::spec_driver::SpecContinuation,
+        _req: &GenerateRequest,
+        _max_gen: usize,
+        _on_batch: &mut dyn FnMut(&[i32]) -> bool,
+        _should_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+
+    /// Per-request telemetry window start (single-slot / `B == 1` path).
+    fn begin_request_metrics(&mut self) {}
+    /// Per-request telemetry window flush into `metrics`.
+    fn finish_request_metrics(&mut self, _metrics: &mut GenMetrics, _prompt_len: usize) {}
+    /// Standard decode telemetry hook: prefill completed.
+    fn on_prefill_done(&mut self, _cached_tokens: usize, _new_tokens: usize) {}
+    /// Standard decode telemetry hook: first token emitted.
+    fn on_first_token(&mut self) {}
+    /// Standard decode telemetry hook: decode token emitted.
+    fn on_step_emitted(&mut self) {}
+    /// Continuous-batching telemetry hook: allocate tracker for `slot`.
+    fn begin_slot_metrics(&mut self, _slot: usize) {}
+    /// Continuous-batching telemetry hook: adopt yielded `B == 1` tracker into `slot`.
+    fn adopt_slot_metrics(&mut self, _slot: usize, _prompt_new_tokens: usize) {}
+    /// Continuous-batching telemetry hook: restore Slot `0` tracker for speculative resume.
+    fn restore_slot0_metrics(&mut self) {}
+    /// Continuous-batching telemetry hook: mark first token for `slot`.
+    fn mark_slot_first_token(&mut self, _slot: usize, _cached_tokens: usize, _new_tokens: usize) {}
+    /// Continuous-batching telemetry hook: mark step emitted for `slot`.
+    fn mark_slot_step_emitted(&mut self, _slot: usize) {}
+    /// Continuous-batching telemetry hook: finalize `slot` tracker into `metrics`.
+    fn finish_slot_metrics(
+        &mut self,
+        _slot: usize,
+        _metrics: &mut GenMetrics,
+        _prompt_new_tokens: usize,
+    ) {
+    }
+    /// Continuous-batching telemetry hook: discard tracker on cancelled/errored `slot`.
+    fn discard_slot_metrics(&mut self, _slot: usize) {}
+    /// Post-step maintenance hook (e.g. periodic `XDHOT02` checkpointing).
+    fn on_batch_step_done(&mut self) {}
 }
 
 /// Generic per-op GPU timestamp profiling driver shared by all [`CausalTarget`] runners.

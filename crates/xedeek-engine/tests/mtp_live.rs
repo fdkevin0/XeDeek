@@ -10,8 +10,8 @@ use common::{
 };
 use xedeek_engine::spec_decode::{AdaptiveKMode, SpecDecodeConfig, SpeculativeDecoder};
 use xedeek_engine::{
-    forward_single_token, load_flash_next_model, prefill_tokens, reset_states,
-    FlashNextLoadOptions, SingleTokenDecodeOpts,
+    CausalTarget, CompiledEngine, CompiledLoadOptions, CompiledRunner, PrefillParityMode,
+    SingleTokenDecodeOpts,
 };
 use xedeek_hf::resolve_tokenizer_path;
 use xedeek_hf::tokenizer::ModelTokenizer;
@@ -76,14 +76,15 @@ fn parity_cases([prose, code]: &[Vec<i32>; 2]) -> [(&'static str, &[i32], usize)
     ]
 }
 
-fn parity_options() -> FlashNextLoadOptions {
-    FlashNextLoadOptions {
+fn parity_options() -> CompiledLoadOptions {
+    CompiledLoadOptions {
         weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         kernels_dir: kernels_dir(),
         max_ctx: 16384,
+        prefill_chunk_m: xedeek_engine::PREFILL_CHUNK_M,
         vram_extra_reserve_bytes: 460 * 1024 * 1024,
         max_batch_size: 1,
-        ..FlashNextLoadOptions::default()
+        ..CompiledLoadOptions::default()
     }
 }
 
@@ -93,19 +94,19 @@ fn first_difference(a: &[i32], b: &[i32]) -> Option<usize> {
 
 macro_rules! run_m1_greedy {
     ($model:expr, $prompt:expr, $max_new:expr) => {{
-        reset_states(&mut $model).expect("reset base");
-        let (mut cur, _) =
-            prefill_tokens(&mut $model, $prompt, 0, true, false).expect("prefill base");
+        $model.reset_state().expect("reset base");
+        let (mut cur, _) = $model.prefill($prompt, 0, true, false).expect("prefill base");
         let mut out = vec![cur];
         let tb0 = Instant::now();
         out.extend((1..$max_new).map(|i| {
-            let (nxt, _) = forward_single_token(
-                &mut $model,
-                cur,
-                $prompt.len() + i - 1,
-                SingleTokenDecodeOpts::decode_greedy(),
-            )
-            .expect("decode base");
+            let (nxt, _) = $model
+                .forward_dhc_single_token_slot(
+                    0,
+                    cur,
+                    $prompt.len() + i - 1,
+                    SingleTokenDecodeOpts::decode_greedy(),
+                )
+                .expect("decode base");
             cur = nxt;
             nxt
         }));
@@ -135,20 +136,19 @@ macro_rules! log_mtp_row {
 #[ignore = "requires Arc A770 and Qwen4 with embedded MTP"]
 fn qwen4_cached_greedy_matches_cold_prefill_and_resumes_drafting() {
     use common::{assert_logits_bit_exact, run_generate_greedy};
-    use xedeek_engine::{FlashNextRunner, PrefillParityMode};
     use xedeek_runtime::api::PromptCachePlan;
 
     let dir = test_model_path("qwen4-35b-a3b");
     let [prompt, _] = english_prompts(&dir);
     let cache = tempfile::tempdir().unwrap();
-    let opts = FlashNextLoadOptions {
+    let opts = CompiledLoadOptions {
         kv_cache_dir: Some(cache.path().to_owned()),
         kv_cache_disk_gb: 1.0,
         prefill_parity: PrefillParityMode::StrictBitwise,
         ..parity_options()
     };
     let load = || {
-        FlashNextRunner::load_with_spec(&dir, &opts, Some(&dir), SpecDecodeConfig::default())
+        CompiledRunner::load_with_spec(&dir, &opts, Some(&dir), SpecDecodeConfig::default())
             .unwrap()
     };
     let runner = load();
@@ -225,7 +225,7 @@ fn qwen4_cached_greedy_matches_cold_prefill_and_resumes_drafting() {
 fn qwen4_mtp_live_parity_and_acceptance() {
     let model_path = test_model_path("qwen4-35b-a3b");
     let english = english_prompts(&model_path);
-    let mut model = load_flash_next_model(&model_path, &parity_options()).expect("load target");
+    let mut model = CompiledEngine::load(&model_path, &parity_options()).expect("load target");
     let mut dec = SpeculativeDecoder::new(&mut model, &model_path, SpecDecodeConfig::default())
         .expect("load MTP");
     let _ = dec
@@ -275,7 +275,7 @@ fn qwen4_mtp_live_parity_and_acceptance() {
 fn qwen4_mtp_fixed_layout_parity() {
     let model_path = test_model_path("qwen4-35b-a3b");
     let english = english_prompts(&model_path);
-    let opts = FlashNextLoadOptions {
+    let opts = CompiledLoadOptions {
         weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         enable_eplb: false,
         hot_experts_per_layer: Some(237),
@@ -288,10 +288,10 @@ fn qwen4_mtp_fixed_layout_parity() {
 
 fn check_draft_widths<const N: usize>(
     model_path: &Path,
-    opts: &FlashNextLoadOptions,
+    opts: &CompiledLoadOptions,
     cases: [(&str, &[i32], usize); N],
 ) {
-    let mut model = load_flash_next_model(model_path, opts).expect("load target");
+    let mut model = CompiledEngine::load(model_path, opts).expect("load target");
     let warmup = cases[0].1;
     let _ = run_m1_greedy!(model, warmup, 16);
     let baselines = cases.map(|(name, prompt, max_new)| {
@@ -354,7 +354,7 @@ fn qwen4_mtp_ab_k1_k2_k3_bilingual() {
         std::path::PathBuf::from,
     );
     let [prose, code] = english_prompts(&model_path);
-    let opts = FlashNextLoadOptions {
+    let opts = CompiledLoadOptions {
         vram_extra_reserve_bytes: 520 * 1024 * 1024,
         ..parity_options()
     };
@@ -376,15 +376,16 @@ fn qwen4_moe_top_p_ab() {
         std::path::PathBuf::from,
     );
     let [prose, code] = english_prompts(&model_path);
-    let opts = FlashNextLoadOptions {
+    let opts = CompiledLoadOptions {
         weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         kernels_dir: kernels_dir(),
         max_ctx: 16384,
+        prefill_chunk_m: xedeek_engine::PREFILL_CHUNK_M,
         vram_extra_reserve_bytes: 520 * 1024 * 1024,
         max_batch_size: 1,
-        ..FlashNextLoadOptions::default()
+        ..CompiledLoadOptions::default()
     };
-    let mut model = load_flash_next_model(&model_path, &opts).expect("load target");
+    let mut model = CompiledEngine::load(&model_path, &opts).expect("load target");
     let mut dec = SpeculativeDecoder::new(
         &mut model,
         &model_path,

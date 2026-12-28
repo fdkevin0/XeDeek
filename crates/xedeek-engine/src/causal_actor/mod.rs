@@ -1,8 +1,11 @@
 //! Generic causal GPU actor (`ManagedCausalEngine`) and shared DFlash2 speculative
-//! decoding helpers for `Qwen3Dense`, `Qwen38Dense`, `HybridMoe`, and `Inkling`.
+//! decoding helpers for all [`CompiledEngine`] architectures.
 
 pub mod causal_engine;
 pub(crate) mod slot_pool;
+#[cfg(test)]
+#[path = "tests.rs"]
+mod actor_tests;
 
 use std::path::Path;
 use std::time::Instant;
@@ -10,11 +13,13 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use xedeek_core::arch::ModelPlan;
-use xedeek_runtime::api::{GenMetrics, GenerateRequest, TokenBatch};
+use xedeek_runtime::api::{GenMetrics, GenerateRequest, PromptCachePlan, TokenBatch};
 use xedeek_runtime::sampler::{DraftDist, TokenSampler};
 
-use crate::causal_target::{fill_custom_spec, send_stream_event, CausalTarget, CustomSpecOutput};
-use crate::causal_target::{SpecDecodeConfig, SpeculativeStats, MAX_VERIFY_M};
+use crate::causal_target::{
+    fill_custom_spec, send_stream_event, CachedParityOutput, CausalTarget, CustomSpecOutput,
+    SpecDecodeConfig, SpeculativeStats, MAX_VERIFY_M,
+};
 use crate::drafters::dflash2::{loader::DFLASH2_TOPK, DFlash2Runner};
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::models::compiled::{CompiledEngine, CompiledLoadOptions};
@@ -22,6 +27,7 @@ use crate::policy::{
     sample_dflash2_stochastic_draft, truncate_draft_by_confidence, AdaptiveKConfig,
     AdaptiveKController, ChainLookupIndex, DraftStepSampler, PromptLookupIndex,
 };
+use crate::prefix_cache::PrefixCacheStats;
 use crate::spec_driver::{
     clamp_spec_max_k, copy_recent_window, decode_target_only, initial_recent, new_sampler,
     run_spec_loop, CommitAccounting, DraftRoundCtx, DraftedBurst, RoundPolicy, RoundReport,
@@ -36,12 +42,34 @@ pub type CompiledRunner = ManagedCausalEngine<CompiledEngine>;
 
 impl CompiledRunner {
     /// Loads a [`xedeek_core::arch::EngineRoute::Compiled`] checkpoint (Safetensors or GGUF)
-    /// into [`CompiledEngine`], lowering and peephole-fusing its static [`crate::compiled::CompiledProgram`].
+    /// into [`CompiledEngine`] directly on the immortal `xedeek-gpu` thread.
     pub fn load(
         model_path: impl AsRef<Path>,
         opts: &CompiledLoadOptions,
     ) -> Result<Self, EngineError> {
-        Ok(Self::new(CompiledEngine::load(model_path.as_ref(), opts)?))
+        Self::load_with_spec(model_path, opts, None, SpecDecodeConfig::default())
+    }
+
+    /// Loads a compiled target with an optional embedded Qwen4 MTP drafter on `xedeek-gpu`.
+    pub fn load_with_spec(
+        model_path: impl AsRef<Path>,
+        opts: &CompiledLoadOptions,
+        draft_path: Option<&Path>,
+        spec_cfg: SpecDecodeConfig,
+    ) -> Result<Self, EngineError> {
+        let model_buf = model_path.as_ref().to_path_buf();
+        let opts_owned = opts.clone();
+        let draft_buf = draft_path.map(Path::to_path_buf);
+        Self::spawn_with_init(move || {
+            let engine = CompiledEngine::load_with_qwen4_mtp(
+                &model_buf,
+                &opts_owned,
+                draft_buf.as_deref(),
+                spec_cfg,
+            )?;
+            engine.pin_caller_thread();
+            Ok((engine, None))
+        })
     }
 
     /// Loads any linear standard-residual [`ModelPlan`] (GQA-128, GDN + GQA-256, DenseMlp, or SparseMoE).
@@ -51,12 +79,20 @@ impl CompiledRunner {
         fingerprint: Option<&str>,
         opts: &CompiledLoadOptions,
     ) -> Result<Self, EngineError> {
-        Ok(Self::new(CompiledEngine::load_from_plan(
-            model_path.as_ref(),
-            plan,
-            fingerprint,
-            opts,
-        )?))
+        let model_buf = model_path.as_ref().to_path_buf();
+        let plan_owned = plan.clone();
+        let fp_owned = fingerprint.map(str::to_owned);
+        let opts_owned = opts.clone();
+        Self::spawn_with_init(move || {
+            let engine = CompiledEngine::load_from_plan(
+                &model_buf,
+                &plan_owned,
+                fp_owned.as_deref(),
+                &opts_owned,
+            )?;
+            engine.pin_caller_thread();
+            Ok((engine, None))
+        })
     }
 
     /// Loads a compiled target paired with a `DFlash2` block-diffusion drafter.
@@ -66,9 +102,17 @@ impl CompiledRunner {
         opts: &CompiledLoadOptions,
         spec_cfg: SpecDecodeConfig,
     ) -> Result<Self, EngineError> {
-        let (target, dflash2) =
-            CompiledEngine::load_with_dflash2(model_path.as_ref(), draft_path.as_ref(), opts)?;
-        Self::with_dflash2(target, dflash2, spec_cfg)
+        let (model_buf, draft_buf, opts_owned) = (
+            model_path.as_ref().to_path_buf(),
+            draft_path.as_ref().to_path_buf(),
+            opts.clone(),
+        );
+        Self::spawn_with_init(move || {
+            let (target, dflash2) =
+                CompiledEngine::load_with_dflash2(&model_buf, &draft_buf, &opts_owned)?;
+            target.pin_caller_thread();
+            Ok((target, Some((dflash2, spec_cfg))))
+        })
     }
 
     /// Loads a compiled target paired with a 1-layer linear-chain `EAGLE-3` drafter.
@@ -78,12 +122,51 @@ impl CompiledRunner {
         opts: &CompiledLoadOptions,
         spec_cfg: SpecDecodeConfig,
     ) -> Result<Self, EngineError> {
-        Ok(Self::new(CompiledEngine::load_with_eagle3(
-            model_path.as_ref(),
-            draft_path.as_ref(),
-            opts,
-            spec_cfg,
-        )?))
+        let (model_buf, draft_buf, opts_owned) = (
+            model_path.as_ref().to_path_buf(),
+            draft_path.as_ref().to_path_buf(),
+            opts.clone(),
+        );
+        Self::spawn_with_init(move || {
+            let engine =
+                CompiledEngine::load_with_eagle3(&model_buf, &draft_buf, &opts_owned, spec_cfg)?;
+            engine.pin_caller_thread();
+            Ok((engine, None))
+        })
+    }
+
+    /// Resets GPU/host sequence state and invalidates L1 tracking.
+    pub fn reset(&self) -> Result<(), EngineError> {
+        self.with_target_mut(CausalTarget::reset_state)
+    }
+
+    /// Blocks until all queued async L2 NVMe writes finish hitting disk.
+    pub fn flush_nvme_cache(&self) -> Result<(), EngineError> {
+        self.with_target_mut(|e| {
+            e.flush_nvme_cache();
+            Ok(())
+        })
+    }
+
+    /// Returns current 2-tier (L1 VRAM / L2 NVMe) prefix cache counters.
+    pub fn prefix_cache_stats(&self) -> Result<PrefixCacheStats, EngineError> {
+        self.with_target_mut(|e| Ok(e.prefix_cache_stats()))
+    }
+
+    /// Runs 2-tier (L1/L2 NVMe) prefix-cached prefill + greedy decode, returning full FP32 logits.
+    pub fn forward_greedy_parity_cached(
+        &self,
+        prompt_ids: &[i32],
+        cache_plan: &PromptCachePlan,
+        gen_steps: usize,
+    ) -> Result<CachedParityOutput, EngineError> {
+        if prompt_ids.is_empty() {
+            return Err(EngineError::InvalidInput(
+                "prompt_ids cannot be empty".into(),
+            ));
+        }
+        let (ids, plan) = (prompt_ids.to_vec(), cache_plan.clone());
+        self.with_target_mut(move |e| e.forward_greedy_parity_cached(&ids, &plan, gen_steps))
     }
 }
 

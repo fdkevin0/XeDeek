@@ -37,6 +37,10 @@ pub enum WsSlot {
     ShortcutIn = 9,
     /// Latent MoE shared expert output `[m, hidden]` FP16.
     SharedOut = 10,
+    /// Dynamic Hyper-Connections 4-stream state `[m, 4, hidden]` FP16.
+    Xhc = 11,
+    /// Dynamic Hyper-Connections per-token post-injection weights `[m, 4]` FP32.
+    HcPost = 12,
 }
 
 /// Role selector for WideResidual 3-stream read/write instructions.
@@ -336,6 +340,59 @@ pub enum FusedOp {
     LatentSharedExpert(u16, WsSlot, WsSlot),
     /// Phase 2 of SplitPhase Latent MXFP4 MoE (`(layer, moe_idx, dst)`).
     LatentMoeFinish(u16, u16, WsSlot),
+    /// Per-Layer Embedding (`PLE`) N-gram lookup + projection + conv + residual inject into `Xhc`.
+    PleInject {
+        /// Physical layer index carrying PLE.
+        layer: u16,
+    },
+    /// Dynamic/Static Hyper-Connections 4-stream input mix (`src -> dst`, optional `post`).
+    DhcInputMix {
+        /// Physical layer index.
+        layer: u16,
+        /// `false` = pre-mixer (`attn_hc`), `true` = pre-MLP (`mlp_hc`).
+        is_mlp: bool,
+        /// 4-stream source slot (`WsSlot::Xhc`).
+        src: WsSlot,
+        /// Mixed normalized destination slot (`WsSlot::Norm`).
+        dst: WsSlot,
+        /// Dynamic post-injection vector destination slot (`WsSlot::HcPost`).
+        post: WsSlot,
+    },
+    /// Quadratic Sparse Attention (`QSA-256`) with optional indexer, split-K GQA-256,
+    /// host-sparse/NVMe tiered KV, MFlashKV lookahead, and output projection.
+    QsaAttention {
+        /// Physical layer index.
+        layer: u16,
+        /// Dense QSA layer index (`0..num_qsa_layers`).
+        qsa_idx: u16,
+        /// Normalized input slot (`WsSlot::Norm`).
+        src: WsSlot,
+        /// Output slot (`WsSlot::AttnOut`).
+        out: WsSlot,
+    },
+    /// Injects `[m, hidden]` mixer block output back into `WsSlot::Xhc` (skipped when fused).
+    DhcBlockInject {
+        /// Physical layer index.
+        layer: u16,
+        /// Block output slot (`WsSlot::MlpOut`).
+        block_out: WsSlot,
+    },
+    /// Packed DHC-4 Sparse MoE + shared expert + HC residual inject (`layer`, `moe_idx`).
+    DhcMoeBlock {
+        /// Physical layer index.
+        layer: u16,
+        /// Dense MoE layer index.
+        moe_idx: u16,
+        /// Normalized input slot (`WsSlot::Norm`).
+        src: WsSlot,
+    },
+    /// Final 4-stream Hyper-Connections collapse (`final_dhc` or mean) + final norm into `dst`.
+    DhcFinalCollapse {
+        /// 4-stream source slot (`WsSlot::Xhc`).
+        src: WsSlot,
+        /// Normalized single-stream destination slot (`WsSlot::Norm`).
+        dst: WsSlot,
+    },
 }
 
 /// Verifiable counters emitted by [`peephole_fuse`].
@@ -390,6 +447,7 @@ pub struct CompiledProgram {
     num_norm_weights: usize,
     is_attn_res: bool,
     is_wide_res: bool,
+    is_dhc: bool,
     decode_ops: Vec<FusedOp>,
     decode_stats: FusionStats,
     prefill_ops: Vec<FusedOp>,
@@ -403,7 +461,8 @@ impl CompiledProgram {
         let (unfused_op_count, num_visits) = (unfused.len(), expand_plan_visits(plan).len());
         let is_attn_res = matches!(plan.residual, ResidualSpec::AttnRes { .. });
         let is_wide_res = matches!(plan.residual, ResidualSpec::WideResidual { .. });
-        let num_norm_weights = if is_attn_res {
+        let is_dhc = matches!(plan.residual, ResidualSpec::DynamicHc { .. });
+        let num_norm_weights = if is_attn_res || is_dhc {
             0
         } else {
             plan.layers.len() * 2 + 1
@@ -412,7 +471,7 @@ impl CompiledProgram {
         let (prefill_ops, prefill_stats) = peephole_fuse(unfused, false);
         Ok(
             args!(Self; unfused_op_count: unfused_op_count, num_visits: num_visits, num_norm_weights: num_norm_weights,
-            is_attn_res: is_attn_res, is_wide_res: is_wide_res, decode_ops: decode_ops, decode_stats: decode_stats, prefill_ops: prefill_ops, prefill_stats: prefill_stats),
+            is_attn_res: is_attn_res, is_wide_res: is_wide_res, is_dhc: is_dhc, decode_ops: decode_ops, decode_stats: decode_stats, prefill_ops: prefill_ops, prefill_stats: prefill_stats),
         )
     }
 
@@ -427,6 +486,12 @@ impl CompiledProgram {
     #[must_use]
     pub const fn is_wide_res(&self) -> bool {
         self.is_wide_res
+    }
+    /// Returns `true` when lowered from a `ResidualSpec::DynamicHc` plan (`Qwen4` / `FlashNext`).
+    #[inline]
+    #[must_use]
+    pub const fn is_dhc(&self) -> bool {
+        self.is_dhc
     }
     /// Instruction count before peephole fusion.
     #[inline]
@@ -758,6 +823,48 @@ fn lower_wide_res_plan(plan: &ModelPlan, streams: u8) -> Result<Vec<FusedOp>, En
     Ok(ops)
 }
 
+fn lower_dhc_plan(plan: &ModelPlan) -> Result<Vec<FusedOp>, EngineError> {
+    let mut ops = Vec::with_capacity(plan.layers.len() * 6 + 4);
+    ops.push(FusedOp::EmbedLookup { dst: WsSlot::Xhc });
+    let (mut gdn_idx, mut qsa_idx, mut moe_idx) = (0u16, 0u16, 0u16);
+    for lp in &plan.layers {
+        let layer = u16::try_from(lp.layer_idx)
+            .map_err(|_| EngineError::Runtime(format!("layer {} exceeds u16", lp.layer_idx)))?;
+        if plan.ple_layers.contains(&lp.layer_idx) {
+            ops.push(FusedOp::PleInject { layer });
+        }
+        ops.push(args!(FusedOp::DhcInputMix; layer: layer, is_mlp: false, src: WsSlot::Xhc, dst: WsSlot::Norm, post: WsSlot::HcPost));
+        match lp.token_mixer {
+            TokenMixerSpec::Gdn { .. } => {
+                ops.push(
+                    args!(FusedOp::GdnRecurrent; layer: layer, gdn_idx: gdn_idx, src: WsSlot::Norm, acc: WsSlot::Xhc),
+                );
+                gdn_idx += 1;
+            }
+            TokenMixerSpec::Gqa { .. } => {
+                ops.push(
+                    args!(FusedOp::QsaAttention; layer: layer, qsa_idx: qsa_idx, src: WsSlot::Norm, out: WsSlot::AttnOut),
+                );
+                qsa_idx += 1;
+            }
+            ref o => {
+                return Err(EngineError::Runtime(format!(
+                    "DynamicHc layer {layer} unsupported mixer {o:?}"
+                )))
+            }
+        }
+        ops.push(args!(FusedOp::DhcBlockInject; layer: layer, block_out: WsSlot::MlpOut));
+        ops.push(args!(FusedOp::DhcInputMix; layer: layer, is_mlp: true, src: WsSlot::Xhc, dst: WsSlot::Norm, post: WsSlot::HcPost));
+        ops.push(args!(FusedOp::DhcMoeBlock; layer: layer, moe_idx: moe_idx, src: WsSlot::Norm));
+        moe_idx += 1;
+    }
+    ops.extend_from_slice(&[
+        args!(FusedOp::DhcFinalCollapse; src: WsSlot::Xhc, dst: WsSlot::Norm),
+        FusedOp::LmHeadArgmax { src: WsSlot::Norm },
+    ]);
+    Ok(ops)
+}
+
 /// Lowers a validated [`ModelPlan`] into an unfused straight-line [`FusedOp`] sequence.
 pub fn lower_model_plan(plan: &ModelPlan, cfg: &LowerConfig) -> Result<Vec<FusedOp>, EngineError> {
     plan.validate()?;
@@ -766,6 +873,9 @@ pub fn lower_model_plan(plan: &ModelPlan, cfg: &LowerConfig) -> Result<Vec<Fused
     }
     if let ResidualSpec::WideResidual { streams } = plan.residual {
         return lower_wide_res_plan(plan, streams as u8);
+    }
+    if matches!(plan.residual, ResidualSpec::DynamicHc { .. }) {
+        return lower_dhc_plan(plan);
     }
     let h = plan.dims.hidden_size as usize;
     let (pad_k, visits) = (cfg.pad_k.max(h), expand_plan_visits(plan));

@@ -20,12 +20,62 @@ pub(crate) struct CompiledStateBuild {
     pub(crate) kv_planes: Vec<CompiledQuadIds>,
     pub(crate) ring_planes: Vec<CompiledQuadIds>,
     pub(crate) gdn_planes: Option<[usize; 2]>,
+    pub(crate) ple_plane: Option<usize>,
+    pub(crate) qsa_k_idx_planes: Vec<usize>,
     pub(crate) gdp_planes: Vec<[usize; 2]>,
     pub(crate) dsa_planes: Vec<[usize; 3]>,
     pub(crate) mtp_dsa_planes: Option<[usize; 3]>,
     pub(crate) visit_kv_slots: Vec<usize>,
     pub(crate) windows: Vec<CompiledAttnWindow>,
     pub(crate) swa_ring_cap: i32,
+}
+
+fn build_dhc_state_layout(
+    plan: &ModelPlan,
+    cfg: &ModelConfig,
+    max_ctx: usize,
+    max_slots: usize,
+    windows: Vec<CompiledAttnWindow>,
+) -> Result<CompiledStateBuild, EngineError> {
+    let mut layout = StateLayout::new(max_ctx, max_slots)?;
+    let num_gdn = plan
+        .layers
+        .iter()
+        .filter(|l| matches!(l.token_mixer, TokenMixerSpec::Gdn { .. }))
+        .count();
+    let num_qsa = plan.layers.len().saturating_sub(num_gdn);
+    let gdn_planes = (num_gdn > 0).then(|| {
+        let (c1, r1) = gdn_layer_state_bytes(cfg);
+        let mk = |b| args!(StateKind::RecurrentFixed; byte_len: b, ring: None, rollback: RollbackKind::PingPong);
+        [
+            layout.push("gdn.conv", mk(num_gdn * c1), true, None),
+            layout.push("gdn.rec", mk(num_gdn * r1), true, None),
+        ]
+    });
+    let ple_plane = (!plan.ple_layers.is_empty()).then(|| {
+        let b = 160 * cfg.hidden_size as usize;
+        layout.push(
+            "ple.conv_hist",
+            args!(StateKind::RecurrentFixed; byte_len: b, ring: None, rollback: RollbackKind::PingPong),
+            true,
+            plan.ple_layers.first().map(|&l| l as usize),
+        )
+    });
+    let mut qsa_k_idx_planes = Vec::with_capacity(num_qsa);
+    if cfg.mixer.qsa_indexer_heads > 0 && cfg.mixer.qsa_compress > 0 {
+        let comp = cfg.mixer.qsa_compress as usize;
+        let blk_b = (cfg.mixer.qsa_indexer_head_dim as usize) * 4;
+        let bpt = blk_b.div_ceil(comp);
+        for qi in 0..num_qsa {
+            let k = args!(StateKind::AppendOnlyPaged; page_tokens: comp, bytes_per_tok: bpt, ring_cap: None, window: None, token_bias: 0);
+            qsa_k_idx_planes.push(layout.push(format!("qsa.k_idx.{qi}"), k, true, Some(qi)));
+        }
+    }
+    Ok(args!(CompiledStateBuild;
+        layout: layout, kv_planes: Vec::new(), ring_planes: Vec::new(), gdn_planes: gdn_planes,
+        ple_plane: ple_plane, qsa_k_idx_planes: qsa_k_idx_planes,
+        gdp_planes: Vec::new(), dsa_planes: Vec::new(), mtp_dsa_planes: None,
+        visit_kv_slots: Vec::new(), windows: windows, swa_ring_cap: 0))
 }
 
 fn build_wide_res_state_layout(
@@ -72,13 +122,14 @@ fn build_wide_res_state_layout(
     });
     Ok(args!(CompiledStateBuild;
         layout: layout, kv_planes: Vec::new(), ring_planes: Vec::new(), gdn_planes: None,
+        ple_plane: None, qsa_k_idx_planes: Vec::new(),
         gdp_planes: gdp_planes, dsa_planes: dsa_planes, mtp_dsa_planes: mtp_dsa_planes,
         visit_kv_slots: Vec::new(), windows: windows, swa_ring_cap: 0))
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "single unified StateLayout builder for GQA, MLA, GDN, AttnRes, and WideResidual planes"
+    reason = "single unified StateLayout builder for GQA, MLA, GDN, DHC/QSA/PLE, AttnRes, and WideResidual planes"
 )]
 pub(crate) fn build_compiled_state_layout_with_mtp(
     plan: &ModelPlan,
@@ -90,7 +141,8 @@ pub(crate) fn build_compiled_state_layout_with_mtp(
 ) -> Result<CompiledStateBuild, EngineError> {
     let is_ar = matches!(plan.residual, ResidualSpec::AttnRes { .. });
     let is_wide = matches!(plan.residual, ResidualSpec::WideResidual { .. });
-    let swa_ring_cap = if is_wide {
+    let is_dhc = matches!(plan.residual, ResidualSpec::DynamicHc { .. });
+    let swa_ring_cap = if is_wide || is_dhc {
         0
     } else if is_ar {
         cfg.mixer.swa_window_size as i32
@@ -107,6 +159,9 @@ pub(crate) fn build_compiled_state_layout_with_mtp(
         .collect();
     if is_wide {
         return build_wide_res_state_layout(plan, cfg, max_ctx, has_mtp, windows);
+    }
+    if is_dhc {
+        return build_dhc_state_layout(plan, cfg, max_ctx, max_slots, windows);
     }
     let (h, n_kv, hd) = (
         cfg.hidden_size as usize,
@@ -149,6 +204,7 @@ pub(crate) fn build_compiled_state_layout_with_mtp(
         });
         return Ok(args!(CompiledStateBuild;
             layout: layout, kv_planes: kv_planes, ring_planes: ring_planes, gdn_planes: gdn_planes,
+            ple_plane: None, qsa_k_idx_planes: Vec::new(),
             gdp_planes: Vec::new(), dsa_planes: Vec::new(), mtp_dsa_planes: None,
             visit_kv_slots: visit_kv_slots, windows: windows, swa_ring_cap: swa_ring_cap));
     }
@@ -207,6 +263,7 @@ pub(crate) fn build_compiled_state_layout_with_mtp(
     }
     Ok(args!(CompiledStateBuild;
         layout: layout, kv_planes: kv_planes, ring_planes: ring_planes, gdn_planes: None,
+        ple_plane: None, qsa_k_idx_planes: Vec::new(),
         gdp_planes: Vec::new(), dsa_planes: Vec::new(), mtp_dsa_planes: None,
         visit_kv_slots: visit_kv_slots, windows: windows, swa_ring_cap: swa_ring_cap))
 }
