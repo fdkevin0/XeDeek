@@ -158,10 +158,15 @@ struct CompiledWideResHarness {
     layers: Vec<CompiledLayerWeights>,
     gdp_planes: Vec<[usize; 2]>,
     dsa_planes: Vec<[usize; 3]>,
+    prefill_chunk_m: usize,
 }
 
 impl CompiledWideResHarness {
     fn open() -> Self {
+        Self::open_with(16, 16, 4, false)
+    }
+
+    fn open_with(chunk_m: usize, num_experts: u32, top_k: u32, has_mtp: bool) -> Self {
         let mut env = SyntheticModelHarness::open();
         let mut nc = NemoChonkConfig {
             num_blocks: 3,
@@ -188,13 +193,14 @@ impl CompiledWideResHarness {
         nc.blocks[2] = b(NemoChonkMixerKind::Dsa, NemoChonkFfnKind::None, 4, 0);
         let mut cfg = base_cfg(ModelFamily::NemoChonk, [3, 512, 512, 4, 1, 256, 256]);
         cfg.moe.moe_intermediate_size = 256;
-        cfg.moe.num_experts = 16;
-        cfg.moe.num_experts_per_tok = 4;
+        cfg.moe.num_experts = num_experts;
+        cfg.moe.num_experts_per_tok = top_k;
+        cfg.mtp.depth = if has_mtp { 3 } else { 0 };
         cfg.nemochonk = nc;
         let plan = ModelPlan::from_config(&cfg).unwrap();
         assert_eq!(plan.route(), EngineRoute::Compiled);
-        let dims = NemoChonkDims::from_config(&cfg, 256, 16, false);
-        let sb = build_compiled_state_layout(&plan, &cfg, 256, 16, 1).unwrap();
+        let dims = NemoChonkDims::from_config(&cfg, 256, chunk_m, has_mtp);
+        let sb = build_compiled_state_layout(&plan, &cfg, 256, chunk_m, 1).unwrap();
         let lcfg = LowerConfig {
             pad_k: 512,
             swa_ring_cap: 0,
@@ -206,8 +212,10 @@ impl CompiledWideResHarness {
 
         let state_base = env.alloc("st", (sb.layout.total_reserved_bytes() + 65_536) as u64);
         let state_arena = sb.layout.materialize_synthetic(state_base).unwrap();
-        let (ws_arena, ws) =
-            env.layout::<CompiledWsSlices>("ws", compiled_ws_spec_wide_res(&cfg, 256, 16, false));
+        let (ws_arena, ws) = env.layout::<CompiledWsSlices>(
+            "ws",
+            compiled_ws_spec_wide_res(&cfg, 256, chunk_m, has_mtp),
+        );
         let mut w = env.weights();
         let wide_readout_w = w.s();
         let (norm_weights, wide_conns, layers) = build_wide_blocks(&mut w, &plan, &dims);
@@ -225,10 +233,16 @@ impl CompiledWideResHarness {
             layers,
             gdp_planes: sb.gdp_planes,
             dsa_planes: sb.dsa_planes,
+            prefill_chunk_m: chunk_m,
         }
     }
 
-    fn run(&mut self, m: usize, pos: usize) -> Result<(), EngineError> {
+    fn run_opts(
+        &mut self,
+        m: usize,
+        pos: usize,
+        record_gdp_snaps: bool,
+    ) -> Result<(), EngineError> {
         let mut ctx = CompiledDispatchCtx {
             catalog: &self.env.catalog,
             cfg: &self.cfg,
@@ -252,7 +266,7 @@ impl CompiledWideResHarness {
             addrs: CompiledStaticAddrs::uniform(0, 0, 0, 0),
             sparse_overrides: SparseOverrideSource::None,
             pad_k: 0,
-            prefill_chunk_m: 16,
+            prefill_chunk_m: self.prefill_chunk_m,
             batch: ExecBatch::Single {
                 slot: 0,
                 m,
@@ -268,7 +282,7 @@ impl CompiledWideResHarness {
             moe_min_k: 4,
             capture_aux: false,
             record_gdn_replay: false,
-            record_gdp_snaps: false,
+            record_gdp_snaps,
             probe_blocks: &[],
             spec_rollback: None,
             attn_res: None,
@@ -276,6 +290,54 @@ impl CompiledWideResHarness {
         };
         execute_program(self.program.ops_for_m(m), &mut ctx, &mut self.env.sink)
     }
+
+    fn run(&mut self, m: usize, pos: usize) -> Result<(), EngineError> {
+        self.run_opts(m, pos, false)
+    }
+}
+
+fn assert_split_moe_scratch_bounds(
+    ws_arena: &DeviceArena,
+    ws: &CompiledWsSlices,
+    cfg: &ModelConfig,
+    chunk_m: usize,
+) {
+    let (tk, ne, latent) = (
+        cfg.moe.num_experts_per_tok as usize,
+        cfg.moe.num_experts as usize,
+        cfg.nemochonk.moe_latent_dim as usize,
+    );
+    let mg = split_moe_max_groups(chunk_m, tk, ne);
+    let sc = compiled_split_moe_scratch(ws, cfg, chunk_m);
+    let grp_elems = [
+        mg,
+        mg,
+        mg * chunk_m,
+        mg * chunk_m,
+        mg * chunk_m,
+        chunk_m,
+        chunk_m * tk,
+    ];
+    for (slice, elems) in sc.d_grp.into_iter().zip(grp_elems) {
+        slice.as_typed_ref::<u32>(ws_arena, elems).unwrap();
+    }
+    sc.d_x
+        .as_typed_ref::<u16>(ws_arena, chunk_m * latent)
+        .unwrap();
+    sc.d_out
+        .as_typed_ref::<u16>(ws_arena, chunk_m * latent)
+        .unwrap();
+    sc.d_y_cpu
+        .as_typed_ref::<u16>(ws_arena, chunk_m * latent)
+        .unwrap();
+    sc.d_router_ids
+        .as_typed_ref::<i32>(ws_arena, chunk_m * tk)
+        .unwrap();
+    sc.d_router_wts
+        .as_typed_ref::<f32>(ws_arena, chunk_m * tk)
+        .unwrap();
+    sc.d_hot_ids.as_typed_ref::<i32>(ws_arena, tk).unwrap();
+    sc.d_hot_wts.as_typed_ref::<f32>(ws_arena, tk).unwrap();
 }
 
 #[test]
@@ -300,6 +362,31 @@ fn nemochonk_modes_and_strict_boundaries() {
         "dsa_mqa256_split_reduce"
     );
     assert_strict_boundaries!(h.env, h.ws_arena, h.ws.d_streams, h.run(1, 0), "");
+}
+
+#[test]
+fn nemochonk_95b_prefill_m64_decode_m1_mtp_verify_bounds_and_strict_sink() {
+    let mut h = CompiledWideResHarness::open_with(128, 512, 16, true);
+    assert_split_moe_scratch_bounds(&h.ws_arena, &h.ws, &h.cfg, 128);
+    check_run!(
+        h.env,
+        h.run(64, 0),
+        "wide_res_init gdp_step dsa_mqa256_fwd moe_mxfp4_up_relu2_grouped moe_w4a16_down_reduce_stage2",
+        "dsa_mqa256_split_reduce"
+    );
+    check_run!(
+        h.env,
+        h.run(1, 64),
+        "wide_res_init gdp_step dsa_mqa256_fwd moe_mxfp4_up_relu2",
+        "dsa_indexer_scores"
+    );
+    check_run!(
+        h.env,
+        h.run_opts(4, 65, true),
+        "wide_res_init gdp_step dsa_mqa256_fwd moe_mxfp4_up_relu2_grouped",
+        ""
+    );
+    assert_strict_boundaries!(h.env, h.ws_arena, h.ws.d_streams, h.run(64, 0), "");
 }
 
 // --- Parallel BF16 -> Q8_0 packer + bounded pipeline offline parity helpers ---

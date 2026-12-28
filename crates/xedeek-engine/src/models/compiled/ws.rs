@@ -92,14 +92,25 @@ pub(crate) const fn split_moe_meta_layout(
     (offs, cur)
 }
 
+#[inline]
+pub(crate) fn split_moe_max_groups(m: usize, top_k: usize, num_experts: usize) -> usize {
+    (m * top_k).min(num_experts).max(1)
+}
+
 pub(crate) fn compiled_split_moe_scratch(
     ws: &CompiledWsSlices,
     cfg: &ModelConfig,
     prefill_chunk_m: usize,
 ) -> SplitMoeScratch {
-    let mg = compiled_max_groups(cfg, prefill_chunk_m);
-    let (offs, _) =
-        split_moe_meta_layout(mg, prefill_chunk_m, cfg.moe.num_experts_per_tok as usize);
+    let (tk, ne) = (
+        cfg.moe.num_experts_per_tok as usize,
+        cfg.moe.num_experts as usize,
+    );
+    let (offs, _) = split_moe_meta_layout(
+        split_moe_max_groups(prefill_chunk_m, tk, ne),
+        prefill_chunk_m,
+        tk,
+    );
     args!(SplitMoeScratch; d_x: ws.d_latent_in, d_out: ws.d_latent_out, d_y_cpu: ws.d_y_cpu,
         d_router_ids: ws.d_router_ids, d_router_wts: ws.d_router_wts, d_hot_ids: ws.d_hot_slots,
         d_hot_wts: ws.d_hot_wts, d_moe_mid: ws.d_moe_mid, d_moe_pair_out: ws.d_pair_out,
@@ -251,7 +262,7 @@ impl NemoChonkDims {
         (self.gdp_heads * 64).max(self.n_heads * self.head_dim)
     }
     pub(crate) fn max_groups(&self) -> usize {
-        (self.prefill_chunk_m * self.top_k).min(self.num_experts)
+        split_moe_max_groups(self.prefill_chunk_m, self.top_k, self.num_experts)
     }
     pub(crate) fn expert_lens(&self) -> ExpertByteLens {
         ExpertByteLens::compute_non_gated(
@@ -281,7 +292,7 @@ pub(crate) fn compiled_ws_spec_wide_res(
         d_attn_out = m * d.max_mixer_mid() * 2, d_mlp_out = m * dim * 2,
         d_gdn_qkv_conv = m * d.gdp_heads * 704 * 2, d_gdn_z = m * d.gdp_heads * 68 * 2,
         d_router_ids = m * d.top_k * 4, d_router_wts = m * d.top_k * 4,
-        d_hot_slots = NEMOCHONK_MAX_TOPK * 4, d_hot_wts = NEMOCHONK_MAX_TOPK * 4,
+        d_hot_slots = d.top_k.max(NEMOCHONK_MAX_TOPK) * 4, d_hot_wts = d.top_k.max(NEMOCHONK_MAX_TOPK) * 4,
         d_moe_mid = (m * d.top_k * d.moe_inter).max(m * d.dense_inter) * 2,
         d_pair_out = m * d.top_k * d.latent * 2, d_y_cpu = m * d.latent * 2, d_moe_meta = meta_b,
         d_mla_part_o = NEMOCHONK_DSA_MAX_SPLITS * d.n_heads * d.head_dim * 4,
