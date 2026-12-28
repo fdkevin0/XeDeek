@@ -28,7 +28,7 @@ use super::device::{XeDevice, XeGen, VRAM_ALIGN_2MIB, VRAM_MIN_PAGE_64K};
 use super::dispatch::{cpu_wc_store_fence, encode_ccs_batch_preamble, CcsCachePolicy, CcsMode};
 use super::mem::{XeBuffer, XeBufferPlacement};
 use super::packets_gen::{MiBatchBufferEnd, MiBatchBufferStart, MiStoreDataImm, PipeControl};
-use super::sync::{encode_vram_semaphore_wait_va, XE_HOST_WAIT_TIMEOUT_NS};
+use super::sync::{encode_ccs_full_flush, encode_vram_semaphore_wait_va, XE_HOST_WAIT_TIMEOUT_NS};
 use super::uapi::{DrmXeSync, DRM_XE_UFENCE_WAIT_OP_GTE};
 
 /// Number of chained ring slots inside one contiguous `8 MiB` WC VRAM ring BO.
@@ -275,15 +275,12 @@ pub fn encode_ring_slot_tail(
     .emit(out);
 }
 
-/// Encode a bounded-park slot (`PIPE_CONTROL(cs_stall)` + `MI_BATCH_BUFFER_END` + `MI_NOOP`
-/// padding to 64 bytes) so the armed LR batch cleanly exits and triggers its KMD user fence.
+/// Encode a bounded-park slot (`PIPE_CONTROL` full L3/DC flush + `MI_BATCH_BUFFER_END` +
+/// `MI_NOOP` padding to 64 bytes) so the armed LR batch flushes all dirty CCS L3 cachelines
+/// to GDDR6 and cleanly exits, triggering its KMD user fence.
 pub fn encode_ring_park_slot(out: &mut Vec<u32>) {
     let start = out.len();
-    PipeControl {
-        command_streamer_stall_enable: true,
-        ..Default::default()
-    }
-    .emit(out);
+    encode_ccs_full_flush(out);
     MiBatchBufferEnd::default().emit(out);
     out.resize(start + RING_PARK_DWORDS, 0);
 }
@@ -885,6 +882,20 @@ impl XePersistentRing {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .park_locked()
+    }
+
+    /// Park (and flush L3 to GDDR6) only if the ring is currently idle and no batch is open.
+    /// Returns `Ok(true)` if the ring is now parked, or `Ok(false)` if work is still in flight.
+    pub(crate) fn park_if_idle(&self) -> L0Result<bool> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.armed.is_none() {
+            return Ok(true);
+        }
+        if inner.batch_open || inner.completed_seq() < inner.last_submitted_seq {
+            return Ok(false);
+        }
+        inner.park_locked()?;
+        Ok(true)
     }
 
     /// Permanently close and park the ring (called before destroying `queue_id`).

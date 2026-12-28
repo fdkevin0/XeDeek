@@ -167,7 +167,12 @@ fn ring_park_slot_encodes_cs_stall_batch_buffer_end_and_cacheline_pad() {
     assert_eq!(out.len(), RING_PARK_DWORDS);
     assert_eq!(RING_PARK_DWORDS, 16);
     let expected_pc = PipeControl {
+        hdc_pipeline_flush_enable: true,
+        untyped_data_port_cache_flush_enable: true,
+        dc_flush_enable: true,
+        pipe_control_flush_enable: true,
         command_streamer_stall_enable: true,
+        flush_llc: true,
         ..Default::default()
     }
     .encode();

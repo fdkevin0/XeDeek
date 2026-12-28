@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use crate::error::{L0Error, L0Result};
 
-use super::backend::{CcsCopyKernelSlot, XeBackend, XeModuleImage, ZERO_CHUNK_BYTES};
+use super::backend::{
+    CcsCopyKernelSlot, XeBackend, XeCoherenceState, XeModuleImage, ZERO_CHUNK_BYTES,
+};
 use super::device::{XeDevice, XeGen, XE_BUMP_VA_LIMIT};
 use super::dispatch::{
     encode_bcs_blits, encode_ccs_batch_preamble, encode_ccs_mode_switch,
@@ -28,8 +30,9 @@ use super::ring::{
     RING_SLOT_IOH_BYTES, RING_TAIL_DWORDS,
 };
 use super::sync::{
-    encode_ccs_sysmem_read_invalidate, encode_signal, encode_signal_stores, encode_timestamp,
-    encode_wait, XeEngine, XeSignal, XeWait, TS_END_DELTA, XE_HOST_WAIT_TIMEOUT_NS,
+    encode_ccs_full_flush, encode_ccs_sysmem_read_invalidate, encode_signal, encode_signal_stores,
+    encode_timestamp, encode_wait, XeEngine, XeSignal, XeWait, TS_END_DELTA,
+    XE_HOST_WAIT_TIMEOUT_NS,
 };
 use super::uapi::{DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT, DRM_XE_QUERY_CONFIG_FLAG_HAS_LOW_LATENCY};
 
@@ -108,12 +111,17 @@ struct EngineQueue {
     device: XeDevice,
     queue_id: u32,
     fence: XeFencePage,
-    ring: Option<XePersistentRing>,
+    ring: Option<Arc<XePersistentRing>>,
     last_seq: u64,
 }
 
 impl EngineQueue {
-    fn create(device: &XeDevice, engine: XeEngine, use_ring: bool) -> L0Result<Self> {
+    fn create(
+        device: &XeDevice,
+        engine: XeEngine,
+        use_ring: bool,
+        coherence: &XeCoherenceState,
+    ) -> L0Result<Self> {
         let info = device.info();
         let instance = match engine {
             XeEngine::Ccs => info.compute_engines().first().copied(),
@@ -135,7 +143,11 @@ impl EngineQueue {
         };
         let ring = if use_ring && engine == XeEngine::Ccs {
             match XePersistentRing::new(device, queue_id) {
-                Ok(ring) => Some(ring),
+                Ok(ring) => {
+                    let arc = Arc::new(ring);
+                    coherence.register_ccs_ring(&arc);
+                    Some(arc)
+                }
                 Err(err) => {
                     let _ = device.destroy_exec_queue(queue_id);
                     return Err(err);
@@ -175,7 +187,7 @@ impl EngineQueue {
     }
 
     fn is_completed(&self, seq: u64) -> bool {
-        self.ring.as_ref().map_or_else(
+        self.ring.as_deref().map_or_else(
             || self.fence.completed_seq(),
             XePersistentRing::completed_seq,
         ) >= seq
@@ -205,10 +217,19 @@ impl EngineQueue {
         Ok((ring.begin_slot()?, ring.ring_ioh_base_va()))
     }
 
-    fn submit_ring_slot(&mut self, slot: usize, ioh: &[u8], cmd: &mut Vec<u32>) -> L0Result<()> {
+    fn submit_ring_slot(
+        &mut self,
+        slot: usize,
+        ioh: &[u8],
+        cmd: &mut Vec<u32>,
+        coherence: &XeCoherenceState,
+    ) -> L0Result<()> {
         let ring = self.ring.as_ref().ok_or_else(|| {
             L0Error::InvalidArgument("CCS persistent ring not initialized".into())
         })?;
+        if !ring.is_armed() {
+            coherence.park_other_idle_ccs_rings(ring)?;
+        }
         let seq = ring.submit_slot(slot, ioh, cmd)?;
         self.last_seq = seq;
         Ok(())
@@ -281,6 +302,8 @@ pub(crate) struct XeStreamQueue {
     bcs: Option<EngineQueue>,
     home: XeEngine,
     use_ccs_ring: bool,
+    coherence: Arc<XeCoherenceState>,
+    seen_bcs_epoch: u64,
     instruction_base_va: u64,
     private_scratch_va: u64,
     zero_chunk_va: u64,
@@ -305,12 +328,16 @@ impl XeStreamQueue {
         let device = backend.device().clone();
         // Zero-cleared by xe.ko at creation, matching `handoff_seq == 0`.
         let handoff = XeBuffer::alloc_vram(&device, 64)?;
+        let coherence = backend.coherence();
+        let seen_bcs_epoch = coherence.bcs_write_epoch();
         Ok(Self {
             device,
             ccs: None,
             bcs: None,
             home,
             use_ccs_ring: persistent_ring_enabled(),
+            coherence,
+            seen_bcs_epoch,
             instruction_base_va: backend.instruction_base_va(),
             private_scratch_va: backend.private_scratch_va(),
             zero_chunk_va: backend.zero_chunk_va(),
@@ -339,7 +366,12 @@ impl XeStreamQueue {
             XeEngine::Bcs => &mut self.bcs,
         };
         if slot.is_none() {
-            *slot = Some(EngineQueue::create(&self.device, engine, use_ring)?);
+            *slot = Some(EngineQueue::create(
+                &self.device,
+                engine,
+                use_ring,
+                &self.coherence,
+            )?);
         }
         slot.as_mut()
             .ok_or_else(|| L0Error::InvalidArgument("engine queue missing".into()))
@@ -404,10 +436,12 @@ impl XeStreamQueue {
 
     fn open_batch(&mut self, engine: XeEngine) -> L0Result<()> {
         if engine == XeEngine::Bcs {
-            // Bounded park on engine switch: cleanly exit the CCS persistent ring before BCS DMA.
+            // Bounded park on engine switch + cross-stream L3 flush so BCS sees fresh GDDR6 data
+            // written by any persistent CCS ring in this context.
             if let Some(ccs) = self.ccs.as_ref() {
                 ccs.park()?;
             }
+            self.coherence.prepare_bcs_read()?;
         }
         self.engine_queue(engine)?;
         let (idx, ioh_base_va, ioh_slot_offset, ioh_uncached) =
@@ -448,12 +482,19 @@ impl XeStreamQueue {
 
         let mut cmd = std::mem::take(&mut self.cmd_scratch);
         cmd.clear();
+        let bcs_epoch = self.coherence.bcs_write_epoch();
         if self.last_submitted.is_some_and(|e| e != engine) {
             let wait = XeWait {
                 vram_va: self.handoff.gpu_va(),
                 value: self.handoff_seq,
             };
             encode_wait(self.gen(), engine, &wait, &mut cmd);
+        }
+        if engine == XeEngine::Ccs && self.use_ccs_ring && bcs_epoch != self.seen_bcs_epoch {
+            // A BCS DMA wrote VRAM since our last CCS batch; invalidate L3/DC/RO so CCS sees
+            // fresh GDDR6 bytes (covers both cross-stream and same-stream BCS writes).
+            self.seen_bcs_epoch = bcs_epoch;
+            encode_ccs_sysmem_read_invalidate(&mut cmd);
         }
         let mut ioh = std::mem::take(&mut self.ioh_scratch);
         ioh.clear();
@@ -487,27 +528,34 @@ impl XeStreamQueue {
         let Some(mut batch) = self.open.take() else {
             return Ok(());
         };
-        self.handoff_seq += 1;
         // On CCS, only flush the 16 MiB L3 to GDDR6/PCIe when a kernel wrote to SYSMEM since the
         // last flush (or when BCS ran); intra-VRAM CCS batches stay L3-hot across submissions.
         let need_flush = match batch.engine {
             XeEngine::Bcs => !batch.llc_flushed,
             XeEngine::Ccs => batch.dirty_sysmem_l3 && !batch.llc_flushed,
         };
-        encode_signal_stores(
-            batch.engine,
-            self.handoff.gpu_va(),
-            None,
-            self.handoff_seq,
-            need_flush,
-            &mut batch.cmd,
-        );
-        let res = if batch.engine == XeEngine::Ccs && self.use_ccs_ring {
+        let ccs_on_ring = batch.engine == XeEngine::Ccs && self.use_ccs_ring;
+        if ccs_on_ring {
+            if need_flush {
+                encode_ccs_full_flush(&mut batch.cmd);
+            }
+        } else {
+            self.handoff_seq += 1;
+            encode_signal_stores(
+                batch.engine,
+                self.handoff.gpu_va(),
+                None,
+                self.handoff_seq,
+                need_flush,
+                &mut batch.cmd,
+            );
+        }
+        let res = if ccs_on_ring {
             let q = self
                 .ccs
                 .as_mut()
                 .ok_or_else(|| L0Error::InvalidArgument("CCS engine queue missing".into()))?;
-            q.submit_ring_slot(batch.slot, &batch.ioh, &mut batch.cmd)
+            q.submit_ring_slot(batch.slot, &batch.ioh, &mut batch.cmd, &self.coherence)
         } else {
             let slot = &mut self.slots[batch.slot];
             let q = match batch.engine {
@@ -520,6 +568,12 @@ impl XeStreamQueue {
         self.cmd_scratch = batch.cmd;
         self.ioh_scratch = batch.ioh;
         res?;
+        if ccs_on_ring && !batch.llc_flushed && !need_flush {
+            self.coherence.mark_ccs_l3_dirty();
+        }
+        if batch.engine == XeEngine::Bcs {
+            self.coherence.note_bcs_write();
+        }
         if batch.engine == XeEngine::Ccs {
             self.ccs_lrc_state = batch.ccs_state.map(|s| (batch.ioh_base_va, s));
         }
@@ -609,6 +663,7 @@ impl XeStreamQueue {
             } else {
                 CcsCachePolicy::ReuseInstructionHeap
             };
+        let use_ccs_ring = self.use_ccs_ring;
         let b = self.begin(XeEngine::Ccs, need, payload.ioh_bytes.len())?;
         for w in wait {
             encode_wait(gen, XeEngine::Ccs, w, &mut b.cmd);
@@ -661,7 +716,7 @@ impl XeStreamQueue {
             &mut b.cmd,
         );
         if let Some(sig) = signal {
-            let flush_mem = sig.timestamp_va.is_none() && b.dirty_sysmem_l3;
+            let flush_mem = sig.timestamp_va.is_none() && (b.dirty_sysmem_l3 || use_ccs_ring);
             encode_signal_stores(
                 XeEngine::Ccs,
                 sig.vram_va,
@@ -1141,8 +1196,13 @@ impl XeStreamQueue {
             encode_timestamp(XeEngine::Ccs, ts, &mut b.cmd);
         }
         if invalidate_for_ring {
-            // Ensure mutable-graph WC patches are observed by CS/CFE without a KMD exec prologue.
+            // Ensure mutable-graph WC patches in second-level BOs are observed by L3/CS/CFE
+            // without a KMD exec prologue.
             PipeControl {
+                hdc_pipeline_flush_enable: true,
+                untyped_data_port_cache_flush_enable: true,
+                dc_flush_enable: true,
+                flush_llc: true,
                 command_streamer_stall_enable: true,
                 command_cache_invalidate_enable: true,
                 state_cache_invalidation_enable: true,
@@ -1165,8 +1225,10 @@ impl XeStreamQueue {
         .emit(&mut b.cmd);
         // The graph programs its own STATE_BASE_ADDRESS (its own IOH base); re-emit ours next.
         b.ccs_state = None;
+        b.llc_flushed = false;
         if let Some(sig) = signal {
             encode_signal(XeEngine::Ccs, sig, &mut b.cmd);
+            b.llc_flushed = sig.timestamp_va.is_none();
         }
         Ok(())
     }

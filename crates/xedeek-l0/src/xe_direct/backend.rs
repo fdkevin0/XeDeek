@@ -5,13 +5,15 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::error::{L0Error, L0Result};
 
 use super::device::{XeDevice, XeVaWindow};
 use super::heap::{stage_zebin_blobs, LoadedKernel};
 use super::mem::XeBuffer;
+use super::ring::XePersistentRing;
 
 /// Reserved PPGTT instruction window shared by every module of one context (no physical
 /// VRAM until modules load), so all kernels share one `STATE_BASE_ADDRESS.InstructionBase`.
@@ -26,6 +28,93 @@ pub(crate) const ZERO_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 /// a `CCS <-> BCS0` engine switch or full LLC flush.
 pub(crate) type CcsCopyKernelSlot = Arc<Mutex<Option<(Weak<XeModuleImage>, Arc<LoadedKernel>)>>>;
 
+/// Shared cross-stream coherence state coordinating persistent CCS rings and BCS copy streams
+/// within one `L0Context` (zero overhead on pure single-stream CCS decode).
+pub(crate) struct XeCoherenceState {
+    ccs_l3_dirty: AtomicBool,
+    bcs_write_epoch: AtomicU64,
+    ccs_rings: Mutex<Vec<Weak<XePersistentRing>>>,
+}
+
+impl XeCoherenceState {
+    fn new() -> Self {
+        Self {
+            ccs_l3_dirty: AtomicBool::new(false),
+            bcs_write_epoch: AtomicU64::new(0),
+            ccs_rings: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn register_ccs_ring(&self, ring: &Arc<XePersistentRing>) {
+        let mut guard = self
+            .ccs_rings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|w| w.strong_count() > 0);
+        let weak = Arc::downgrade(ring);
+        if !guard.iter().any(|w| Weak::ptr_eq(w, &weak)) {
+            guard.push(weak);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_ccs_l3_dirty(&self) {
+        if !self.ccs_l3_dirty.load(Ordering::Relaxed) {
+            self.ccs_l3_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_bcs_write(&self) {
+        self.bcs_write_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn bcs_write_epoch(&self) -> u64 {
+        self.bcs_write_epoch.load(Ordering::Acquire)
+    }
+
+    fn live_rings(&self) -> Vec<Arc<XePersistentRing>> {
+        let mut guard = self
+            .ccs_rings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|w| w.strong_count() > 0);
+        guard.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Flush L3 to GDDR6 and park any idle persistent CCS rings before a BCS stream reads VRAM.
+    pub(crate) fn prepare_bcs_read(&self) -> L0Result<()> {
+        if !self.ccs_l3_dirty.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let mut any_still_busy = false;
+        for ring in self.live_rings() {
+            if !ring.park_if_idle()? {
+                any_still_busy = true;
+            }
+        }
+        if any_still_busy {
+            self.ccs_l3_dirty.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Park any OTHER idle CCS rings before arming `current` so two CCS queues do not
+    /// time-slice spinning `MI_SEMAPHORE_WAIT` loops on CCS0.
+    pub(crate) fn park_other_idle_ccs_rings(
+        &self,
+        current: &Arc<XePersistentRing>,
+    ) -> L0Result<()> {
+        for ring in self.live_rings() {
+            if !Arc::ptr_eq(&ring, current) {
+                let _ = ring.park_if_idle()?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Direct `xe.ko` backend owned by an `L0Context`.
 pub(crate) struct XeBackend {
     device: XeDevice,
@@ -34,6 +123,7 @@ pub(crate) struct XeBackend {
     zero_chunk: XeBuffer,
     ccs_copy_kernel: CcsCopyKernelSlot,
     ccs_d2h_uc_kernel: CcsCopyKernelSlot,
+    coherence: Arc<XeCoherenceState>,
 }
 
 impl XeBackend {
@@ -54,7 +144,12 @@ impl XeBackend {
             zero_chunk,
             ccs_copy_kernel: Arc::new(Mutex::new(None)),
             ccs_d2h_uc_kernel: Arc::new(Mutex::new(None)),
+            coherence: Arc::new(XeCoherenceState::new()),
         })
+    }
+
+    pub(crate) fn coherence(&self) -> Arc<XeCoherenceState> {
+        Arc::clone(&self.coherence)
     }
 
     pub(crate) fn ccs_copy_kernel_slot(&self) -> CcsCopyKernelSlot {
