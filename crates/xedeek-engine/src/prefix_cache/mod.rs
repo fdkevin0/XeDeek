@@ -25,8 +25,8 @@ use rewind::eval_l1_match;
 pub use rewind::RewindKeepConfig;
 use rewind::{eval_l1_rewind_decision, lcp_with_spans, L1ResidentView, L1RewindDecision};
 use store::{
-    compute_state_layout, finalize_staged_checkpoint, load_nvme_snapshot, match_nvme_meta,
-    PrefixCacheHost, PrefixSnapshot, StagedSnapshot, MIN_EXACT_PREFIX_LEN,
+    finalize_staged_checkpoint, load_nvme_snapshot, match_nvme_meta, PrefixCacheHost,
+    PrefixSnapshot, StagedSnapshot, MIN_EXACT_PREFIX_LEN,
 };
 use transfer::{ensure_stage_buf, restore_snapshot_slot, stage_snapshot_d2h_slot};
 
@@ -34,7 +34,7 @@ pub use crate::causal_target::PrefixRestore as CacheLookupOutcome;
 
 const MAX_RECENT_PROMPTS: usize = 8;
 
-/// Runtime telemetry counters for [`PrefixCacheManager`].
+/// Runtime telemetry counters for `PrefixCacheManager`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrefixCacheStats {
     /// Cumulative L1 VRAM in-place reuse hits (including `l1_rewinds`).
@@ -78,22 +78,17 @@ pub struct PrefixCacheManager {
 }
 
 impl PrefixCacheManager {
-    /// Initializes 2-tier (L1 VRAM + L2 NVMe) prefix cache state for `host`.
-    pub(crate) fn new(
-        q3a_path: impl AsRef<Path>,
-        mut host: impl PrefixCacheHost,
+    /// Initializes 2-tier (L1 VRAM + L2 NVMe) prefix cache state directly from precomputed metadata.
+    pub(crate) fn new_with_meta(
+        meta: store::HostCacheMeta,
+        fingerprint: String,
+        arena_segs: &[crate::state::SnapshotSegment],
+        rt: &mut xedeek_l0::L0Runtime,
         nvme_dir: Option<&Path>,
-        nvme_disk_gb: f64,
-        nvme_ttl_hours: f64,
+        (nvme_disk_gb, nvme_ttl_hours): (f64, f64),
         rewind_cfg: RewindKeepConfig,
     ) -> Result<Self, EngineError> {
-        let nvme = NvmeStateCache::open(
-            nvme_dir,
-            nvme_disk_gb,
-            nvme_ttl_hours,
-            host.model_fingerprint(q3a_path.as_ref()),
-        )?;
-        let meta = host.cache_meta();
+        let nvme = NvmeStateCache::open(nvme_dir, nvme_disk_gb, nvme_ttl_hours, fingerprint)?;
         let probe = Arc::new(PrefixCacheProbe::new(
             nvme.clone_handle(),
             meta.prefill_plan,
@@ -102,7 +97,7 @@ impl PrefixCacheManager {
         ));
         let mut stage = None;
         if nvme.enabled() {
-            let layout = compute_state_layout(&host, meta.max_ctx);
+            let layout = store::compute_state_layout_from_parts(meta, arena_segs, meta.max_ctx);
             let want = match meta.external_kv {
                 store::ExternalKvKind::Paged { bytes_per_page } => {
                     layout.max_transfer_bytes().max(bytes_per_page)
@@ -110,7 +105,7 @@ impl PrefixCacheManager {
                 _ => layout.max_transfer_bytes(),
             };
             if want > 0 {
-                ensure_stage_buf(&mut stage, host.state_transfer_mut().0, want)?;
+                ensure_stage_buf(&mut stage, rt, want)?;
             }
         }
         Ok(Self {
@@ -130,10 +125,10 @@ impl PrefixCacheManager {
         })
     }
 
-    /// Underlying `NvmeStateCache` handle (e.g. for deriving sibling drafter namespaces).
+    /// Derives a sibling `NvmeStateCache` handle with an alternate model fingerprint.
     #[must_use]
-    pub(crate) fn nvme_cache(&self) -> &NvmeStateCache {
-        &self.nvme
+    pub(crate) fn with_nvme_fingerprint(&self, fingerprint: String) -> NvmeStateCache {
+        self.nvme.with_fingerprint(fingerprint)
     }
 
     /// Cumulative L2 NVMe prefix cache hits.
@@ -795,7 +790,6 @@ mod tests {
     }
 
     struct RewindProbeHost {
-        cfg: xedeek_core::ModelConfig,
         can_rewind: bool,
         rewound_to: Vec<usize>,
         misses: usize,
@@ -812,9 +806,6 @@ mod tests {
                 external_kv: store::ExternalKvKind::None,
             }
         }
-        fn model_fingerprint(&self, _: &Path) -> String {
-            "rewind-host".into()
-        }
         fn slot_meta(&self, _: usize) -> store::SlotTransferMeta<'_> {
             unreachable!("no NVMe D2H/H2D should occur on L1 rewind fast path")
         }
@@ -829,7 +820,7 @@ mod tests {
             &mut self,
         ) -> (
             &mut xedeek_l0::L0Runtime,
-            &mut xedeek_l0::DeviceArena,
+            Option<&mut crate::state::StateArena>,
             store::ExternalKvTransfer<'_>,
         ) {
             unreachable!("no GPU DMA should occur on L1 rewind fast path")
@@ -905,7 +896,6 @@ mod tests {
         let mut turn2 = shared.clone();
         turn2.extend(500..520);
         let mut host = RewindProbeHost {
-            cfg: xedeek_core::ModelConfig::default(),
             can_rewind: true,
             rewound_to: Vec::new(),
             misses: 0,
@@ -925,7 +915,6 @@ mod tests {
         // Non-rewindable GDN host must miss and invoke `reset_for_miss` instead of corrupting state.
         cache.record_l1_resident(&shared, &[], &think_suffix, Some(77));
         let mut gdn_host = RewindProbeHost {
-            cfg: xedeek_core::ModelConfig::default(),
             can_rewind: false,
             rewound_to: Vec::new(),
             misses: 0,
@@ -1018,9 +1007,6 @@ mod tests {
                 },
             }
         }
-        fn model_fingerprint(&self, _: &Path) -> String {
-            "cold-mock-fp".into()
-        }
         fn slot_meta(&self, _: usize) -> store::SlotTransferMeta<'_> {
             store::SlotTransferMeta {
                 tok_hist: [42, 99],
@@ -1041,7 +1027,7 @@ mod tests {
             &mut self,
         ) -> (
             &mut xedeek_l0::L0Runtime,
-            &mut xedeek_l0::DeviceArena,
+            Option<&mut crate::state::StateArena>,
             store::ExternalKvTransfer<'_>,
         ) {
             unreachable!("O(1) cold-NVMe host path must not require GPU DMA")

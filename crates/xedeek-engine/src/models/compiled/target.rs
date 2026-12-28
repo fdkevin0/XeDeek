@@ -2,39 +2,36 @@
 //! bandwidth accounting for [`CompiledEngine`].
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use xedeek_core::ModelConfig;
 use xedeek_runtime::api::{
     GenMetrics, GenerateRequest, MultimodalEmbedding, MultimodalSpanKey, PromptCachePlan,
 };
-use xedeek_runtime::telemetry::ModelRuntimeInfo;
+use xedeek_runtime::telemetry::{global_host_prober, ModelRuntimeInfo};
 
 use crate::causal_target::{
-    CausalTarget, CustomSpecOutput, CustomSpecRunOutcome, DFlashTargetRef, DevSlice,
-    ExpertByteLens, ExpertQuant, PrefixRestore,
+    run_greedy_decode_steps, CachedParityOutput, CausalTarget, CustomSpecOutput, DFlashTargetRef,
+    DevSlice, ExpertByteLens, ExpertQuant, ParityOutput, PrefixMatchProbe, PrefixRestore,
+    CB_PREFILL_CHUNK_M,
 };
-use crate::drafters::qwen4_mtp::spec_decode::SpeculativeDecoder;
 use crate::kv::{KV_PAGE_TOKENS, MIN_EXACT_PREFIX_LEN};
 use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
 use crate::models::causal::run_prefill_chunks;
 use crate::moe::{MoePass, PREFILL_CHUNK_M};
 use crate::prefix_cache::inkling_l1::LoopedL1RestorePlan;
-use crate::prefix_cache::PrefixCacheProbe;
-use crate::spec_driver::SpecContinuation;
 use crate::state::SnapshotMask;
 use crate::telemetry::op_profiler::{OpClass, NUM_OP_CLASSES};
-use crate::telemetry::step_metrics::StepEvent;
+use crate::telemetry::step_metrics::{EngineStepTracker, StepEvent};
 use crate::EngineError;
 
 use super::ops::dhc_exec::SingleTokenDecodeOpts;
-use super::prefix_host::CompiledPrefixHost;
 use super::{
     args, evict_snaps, AttnResGlobals, AttnResLayerWeights, ChannelMixerWeights,
     CompiledAttnWindow, CompiledDcBoxState, CompiledEngine, CompiledKvStore, CompiledLayerWeights,
-    CompiledProgram, CompiledSlotState, DenseMlpWeights, DynamicHcDeviceWeights, GdnSpecRollback,
-    MoeLayerWeights, TokenMixerWeights, MLA_KV_BYTES_PER_TOK_LAYER,
+    CompiledProgram, DenseMlpWeights, DynamicHcDeviceWeights, GdnSpecRollback, MoeLayerWeights,
+    TokenMixerWeights, MLA_KV_BYTES_PER_TOK_LAYER,
 };
 
 const L1_STAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -225,7 +222,7 @@ pub(crate) fn compute_compiled_op_bytes(
 
 impl CompiledEngine {
     pub(crate) fn compute_op_bytes_per_tok(&self, pos: usize) -> [u64; NUM_OP_CLASSES] {
-        let lm_b = if self.program.is_dhc() {
+        let lm_b = if self.is_dhc() {
             self.dhc_final.lm_head.vram_bytes()
         } else {
             self.lm_head.as_ref().map_or_else(
@@ -242,7 +239,7 @@ impl CompiledEngine {
                 &a.globals,
                 a.layers.as_slice(),
                 a.visit_kv_slots.as_slice(),
-                &self.program,
+                self.program(),
             )
         });
         let kv_paged_pt = match &self.kv_store {
@@ -263,7 +260,7 @@ impl CompiledEngine {
             pos,
             ar,
         );
-        if self.program.is_dhc() {
+        if self.is_dhc() {
             let (h, tk) = (
                 u64::from(self.cfg.hidden_size),
                 u64::from(self.cfg.moe.num_experts_per_tok),
@@ -277,10 +274,7 @@ impl CompiledEngine {
             for (l, [ahc, mhc]) in self.dhc_hc.iter().enumerate() {
                 add_dhc_op_bytes(&ahc.dhc, &mut b);
                 add_dhc_op_bytes(&mhc.dhc, &mut b);
-                let has_sh = matches!(
-                    self.layers[l].channel_mixer,
-                    ChannelMixerWeights::PackedMoe(ref pm) if pm.shared_expert().is_some()
-                );
+                let has_sh = matches!(self.layers[l].channel_mixer, ChannelMixerWeights::PackedMoe(ref pm) if pm.shared_expert().is_some());
                 b[OpClass::HcInject as usize] += (18 + 2 * u64::from(has_sh)) * h;
                 b[OpClass::MoeW3Gu as usize] += tk * gu_b;
                 b[OpClass::MoeW4Dn as usize] += tk * dn_b;
@@ -388,249 +382,82 @@ impl CompiledEngine {
         Ok(None)
     }
 
-    pub(crate) fn try_restore_prefix_for_slot_with_spans(
+    /// Runs 2-tier (L1/L2 NVMe) prefix-cached prefill + greedy decode, returning full FP32 logits.
+    pub fn forward_greedy_parity_cached(
         &mut self,
-        slot: usize,
         prompt_ids: &[i32],
-        multimodal_spans: &[MultimodalSpanKey],
-        max_t: usize,
-        need_logits: bool,
-        allow_l1: bool,
-    ) -> Result<PrefixRestore, EngineError> {
-        if slot >= self.max_slots {
-            return Err(EngineError::Runtime(format!("slot {slot} out of bounds")));
-        }
-        if self.program.is_wide_res() {
-            let (l1_best, cap) = (
-                self.wide_l1_restorable_len(prompt_ids, max_t),
-                max_t.min(prompt_ids.len().saturating_sub(1)),
-            );
-            if self.cache.nvme_cache.enabled() && cap >= MIN_EXACT_PREFIX_LEN && l1_best < cap {
-                let r = self.try_restore_wide_nvme_prefix(
-                    prompt_ids,
-                    cap,
-                    need_logits,
-                    false,
-                    l1_best,
-                )?;
-                if r.cached_tokens > 0 {
-                    return Ok(r);
-                }
-            }
-            return self.try_restore_wide_l1_prefix(prompt_ids, max_t);
-        }
-        if self.attn_res.is_some() {
-            if let Some(hit) = self.try_restore_attnres_l1(slot, prompt_ids, max_t, need_logits)? {
-                return Ok(hit);
-            }
-        }
-        let capped = if max_t < prompt_ids.len() {
-            &prompt_ids[..max_t]
-        } else {
-            prompt_ids
-        };
-        let allow_l1_eff = allow_l1 && self.attn_res.is_none();
-        let restore = self
-            .with_prefix_cache(|e, pc| {
-                pc.lookup_and_restore_slot(
-                    CompiledPrefixHost(e),
-                    slot,
-                    capped,
-                    multimodal_spans,
-                    need_logits,
-                    allow_l1_eff,
-                )
-            })
-            .transpose()?
-            .unwrap_or_default();
-        if restore.cached_tokens > 0 {
-            let restored = capped[..restore.cached_tokens].to_vec();
-            if let Some(ar) = self.attn_res.as_mut() {
-                ar.l1_slots[slot]
-                    .0
-                    .record_prefill(0, &restored, restore.exact_next_token);
-            }
-            (
-                self.cache.slots[slot].cached_tokens,
-                self.cache.slots[slot].kv_high_water,
-            ) = (restored, restore.cached_tokens);
-        }
-        Ok(restore)
-    }
-
-    pub(crate) fn save_prefix_checkpoint_for_slot_with_spans(
-        &mut self,
-        slot: usize,
-        tokens: &[i32],
-        multimodal_spans: &[MultimodalSpanKey],
-        next_tok: Option<i32>,
         cache_plan: &PromptCachePlan,
-    ) -> Result<(), EngineError> {
-        if slot >= self.max_slots || tokens.is_empty() || tokens.len() > self.max_ctx {
-            return Ok(());
-        }
-        if self.program.is_wide_res() {
-            self.save_wide_l1_checkpoint(tokens)?;
-            return self.save_wide_nvme_prefix(tokens, false);
-        }
-        if let Some(ar) = self.attn_res.as_mut() {
-            let fp = ar.fingerprint(&self.model_name, &self.cfg, self.max_ctx);
-            let ev = ar.l1_slots[slot].0.sync_fingerprint(fp);
-            evict_snaps(&mut ar.l1_slots[slot].1, ev);
-            if let Some((new_id, ev)) = ar.l1_slots[slot].0.reserve_snapshot(tokens, false) {
-                evict_snaps(&mut ar.l1_slots[slot].1, ev);
-                let payload = self.l1_transfer_wrapping(slot, tokens.len(), None)?;
-                if let Some(ar) = self.attn_res.as_mut() {
-                    ar.l1_slots[slot].1.insert(new_id, payload);
+        gen_steps: usize,
+    ) -> Result<CachedParityOutput, EngineError> {
+        let mut pc_opt = self.prefix_cache.take();
+        let res = (|| -> Result<CachedParityOutput, EngineError> {
+            let t_pre = Instant::now();
+            let (outcome, allow_nvme, off) = if let Some(pc) = pc_opt.as_mut() {
+                let allow = pc.effective_allow_nvme(cache_plan);
+                let lcp = pc.best_recent_lcp(prompt_ids, &[]);
+                let out = pc.lookup_and_restore(&mut *self, prompt_ids, &[], true)?;
+                let mut o = out.cached_tokens;
+                for cp in self
+                    .prefill_plan
+                    .checkpoints(prompt_ids.len(), o, lcp, cache_plan, allow)
+                {
+                    self.prefill(&prompt_ids[o..cp], o, false, false)?;
+                    pc.save_checkpoint(&mut *self, &prompt_ids[..cp], &[], None, allow)?;
+                    o = cp;
                 }
+                (out, allow, o)
+            } else {
+                self.reset_state()?;
+                (crate::prefix_cache::CacheLookupOutcome::default(), false, 0)
+            };
+            let (first_tok, logits_opt) = self.prefill(&prompt_ids[off..], off, true, true)?;
+            let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+            if let Some(pc) = pc_opt.as_mut() {
+                pc.save_checkpoint(&mut *self, prompt_ids, &[], Some(first_tok), allow_nvme)?;
             }
-        }
-        let next_tok = next_tok.or_else(|| {
-            self.cache.last_slot_argmax[slot]
-                .filter(|&(len, _)| len == tokens.len())
-                .map(|(_, t)| t)
-        });
-        let sys_len = cache_plan.sys_prefix_len;
-        if let Some(res) = self.with_prefix_cache(|e, pc| {
-            let allow_nvme = pc.effective_allow_nvme(cache_plan);
-            if sys_len > 0 && tokens.len() == sys_len {
-                pc.pin_root_prefix(tokens, multimodal_spans);
-            }
-            pc.save_checkpoint_slot(
-                CompiledPrefixHost(e),
-                slot,
-                tokens,
-                multimodal_spans,
-                next_tok,
-                allow_nvme,
-            )
-        }) {
-            res?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn reset_internal_states(&mut self) -> Result<(), EngineError> {
-        if self.program.is_wide_res() {
-            return self.reset_wide_state();
-        }
-        if let Some(mx) = self.moe.exec.as_mut() {
-            mx.reset(true)?;
-        }
-        match &mut self.kv_store {
-            CompiledKvStore::Arena { .. } => {}
-            CompiledKvStore::Paged(kv) => kv.reset(),
-            CompiledKvStore::Tiered(tkv) => {
-                tkv.kv_alloc.reset();
-                if let Some(pool) = tkv.kv_pool.as_mut() {
-                    for s in 0..self.max_slots {
-                        pool.pool.reset_slot(s);
-                    }
-                }
-                for hsk in tkv.host_sparse_kv.iter_mut().flatten() {
-                    hsk.reset(self.max_ctx, false);
-                }
-            }
-        }
-        if let Some(dc) = self.cache.dc_box.as_mut() {
-            dc.reset();
-        }
-        for slot in 0..self.max_slots {
-            self.state_arena
-                .zero_slot_recurrent(self.runtime.compute()?, slot)?;
-            if let Some(ar) = self.attn_res.as_mut() {
-                let _ = ar.l1_slots[slot].0.clear_all();
-                ar.l1_slots[slot].1.clear();
-            }
-        }
-        self.gdn_rec_swapped = false;
-        self.slot_tok_hist.fill([0, 0]);
-        self.reset_moe_k_eff_stats()?;
-        self.graph_replay.invalidate();
-        (self.spec.last_verify_m, self.spec.last_verify_pos_start) = (0, 0);
-        self.cache.last_slot_argmax.fill(None);
-        self.slot_multimodal.fill_with(|| None);
-        if let Some(e) = self.spec.eagle3.as_mut() {
-            e.0.reset_kv();
-        }
-        self.cache.slots.iter_mut().for_each(|s| {
-            s.cached_tokens.clear();
-            s.kv_high_water = 0;
-        });
-        Ok(())
-    }
-
-    pub(crate) fn reset_internal_slot(&mut self, slot: usize) -> Result<(), EngineError> {
-        if slot >= self.max_slots {
-            return Err(EngineError::Runtime(format!(
-                "reset_slot {slot} out of bounds"
-            )));
-        }
-        if self.program.is_wide_res() {
-            return self.reset_wide_state();
-        }
-        match &mut self.kv_store {
-            CompiledKvStore::Arena { .. } => {}
-            CompiledKvStore::Paged(kv) => {
-                kv.reset_slot(slot);
-                if let Some(mx) = self.moe.exec.as_mut() {
-                    if slot == 0 {
-                        mx.reset(false)?;
-                        (self.spec.last_verify_m, self.spec.last_verify_pos_start) = (0, 0);
+            let is_dhc = self.is_dhc();
+            let (generated_ids, decode_ms) =
+                run_greedy_decode_steps(prompt_ids.len(), first_tok, gen_steps, |tok, pos| {
+                    if is_dhc {
+                        Ok(self
+                            .forward_dhc_single_token_slot(
+                                0,
+                                tok,
+                                pos,
+                                SingleTokenDecodeOpts::decode_greedy(),
+                            )?
+                            .0)
                     } else {
-                        mx.flush_and_save(None)?;
+                        Ok(self.decode_one(tok, pos, false)?.0)
                     }
-                }
+                })?;
+            if let Some(pc) = pc_opt.as_mut() {
+                pc.record_l1_resident(
+                    prompt_ids,
+                    &[],
+                    &generated_ids,
+                    generated_ids.last().copied(),
+                );
+                pc.record_recent_prompt(prompt_ids, &[]);
             }
-            CompiledKvStore::Tiered(tkv) => {
-                if let Some(pool) = tkv.kv_pool.as_mut() {
-                    pool.pool.reset_slot(slot);
-                }
-                if slot == 0 {
-                    tkv.kv_alloc.reset();
-                    self.gdn_rec_swapped = false;
-                }
-                if let Some(hsk) = tkv.host_sparse_kv[slot].as_mut() {
-                    hsk.reset(self.max_ctx, false);
-                }
-                if let Some(mx) = self.moe.exec.as_mut() {
-                    mx.wait_pending_promo()?;
-                    mx.reset_prefill_window(0);
-                }
-            }
-        }
-        self.state_arena
-            .zero_slot_recurrent(self.runtime.compute()?, slot)?;
-        if let Some(ar) = self.attn_res.as_mut() {
-            let _ = ar.l1_slots[slot].0.clear_all();
-            ar.l1_slots[slot].1.clear();
-        }
-        self.slot_tok_hist[slot] = [0, 0];
-        (
-            self.cache.slots[slot],
-            self.cache.last_slot_argmax[slot],
-            self.slot_multimodal[slot],
-        ) = (CompiledSlotState::default(), None, None);
-        if let Some(dc) = self.cache.dc_box.as_mut() {
-            dc.clear_slot(slot);
-        }
-        if slot == 0 {
-            if let Some(e) = self.spec.eagle3.as_mut() {
-                e.0.reset_kv();
-            }
-        }
-        if self
-            .graph_replay
-            .recorded_key()
-            .is_some_and(|(s, _)| s == slot)
-        {
-            self.graph_replay.invalidate();
-        }
-        Ok(())
+            Ok(CachedParityOutput {
+                parity: ParityOutput {
+                    prefill_last_logits: logits_opt.unwrap_or_default(),
+                    generated_ids,
+                    prefill_ms,
+                    decode_ms,
+                },
+                cache_tier: outcome.cache_tier,
+                cached_tokens: outcome.cached_tokens,
+                restore_ms: outcome.restore_ms,
+            })
+        })();
+        self.prefix_cache = pc_opt;
+        res
     }
 
     fn flush_moe_hot_order(&mut self) -> Result<(), EngineError> {
-        let is_wide = self.program.is_wide_res();
+        let is_wide = self.is_wide_res();
         if let Some(mx) = self.moe.exec.as_mut() {
             let path = (!(is_wide && mx.aggregate_stats().0 == 0))
                 .then_some(self.moe.hot_order_path.as_deref())
@@ -673,12 +500,7 @@ impl CausalTarget for CompiledEngine {
             .gdn_rollback
             .as_ref()
             .map_or(0, GdnSpecRollback::vram_bytes)
-            + self.spec.eagle3.as_ref().map_or(0, |e| e.0.vram_bytes)
-            + self
-                .spec
-                .qwen4_mtp
-                .as_deref()
-                .map_or(0, SpeculativeDecoder::vram_bytes);
+            + self.spec.eagle3.as_ref().map_or(0, |e| e.0.vram_bytes);
         let tot = self.vram_used_bytes
             + moe_vram
             + self.spec.aux.vram_bytes()
@@ -702,7 +524,7 @@ impl CausalTarget for CompiledEngine {
         load_ms(self => self.load_ms);
         max_batch_size(self => self.max_slots);
         decode_one(self, tok, pos, wl => {
-            if self.program.is_dhc() {
+            if self.is_dhc() {
                 self.forward_dhc_single_token_slot(0, tok, pos, SingleTokenDecodeOpts::decode(wl))
             } else {
                 self.forward_chunk_slot(0, &[tok], pos, (true, wl, false), MoePass::Decode)
@@ -721,7 +543,7 @@ impl CausalTarget for CompiledEngine {
         compute_last: bool,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        if self.program.is_dhc() {
+        if self.is_dhc() {
             return self.prefill_dhc_with_hc(
                 prompt_ids,
                 pos_start,
@@ -780,7 +602,7 @@ impl CausalTarget for CompiledEngine {
         max_t: usize,
         need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        self.try_restore_prefix_for_slot_with_spans(slot, prompt_ids, &[], max_t, need_logits, true)
+        self.try_restore_prefix_slot_with_spans(slot, prompt_ids, &[], max_t, need_logits, true)
     }
 
     fn save_prefix_checkpoint_slot(
@@ -788,7 +610,7 @@ impl CausalTarget for CompiledEngine {
         slot: usize,
         tokens: &[i32],
     ) -> Result<(), EngineError> {
-        self.save_prefix_checkpoint_for_slot_with_spans(
+        self.save_prefix_checkpoint_slot_with_spans(
             slot,
             tokens,
             &[],
@@ -845,11 +667,7 @@ impl CausalTarget for CompiledEngine {
     }
 
     fn has_custom_speculative(&self) -> bool {
-        self.spec.eagle3.is_some() || self.spec.mtp.is_some() || self.spec.qwen4_mtp.is_some()
-    }
-
-    fn supports_slot0_spec_resume(&self) -> bool {
-        self.spec.qwen4_mtp.is_some()
+        self.spec.eagle3.is_some() || self.spec.mtp.is_some()
     }
 
     fn generate_custom_speculative(
@@ -858,17 +676,6 @@ impl CausalTarget for CompiledEngine {
         max_gen: usize,
         on_batch: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<Option<CustomSpecOutput>, EngineError> {
-        if self.spec.qwen4_mtp.is_some() {
-            return match self.generate_qwen4_mtp_interruptible(req, max_gen, on_batch, &mut || {
-                false
-            })? {
-                Some(CustomSpecRunOutcome::Finished(out)) => Ok(Some(out)),
-                Some(CustomSpecRunOutcome::Yielded(_)) => {
-                    unreachable!("non-interruptible Qwen4 MTP never yields")
-                }
-                None => Ok(None),
-            };
-        }
         if let Some(mut eagle) = self.spec.eagle3.take() {
             let res = crate::drafters::eagle3_spec::run_eagle3_speculative(
                 self,
@@ -901,32 +708,6 @@ impl CausalTarget for CompiledEngine {
         }
         let _ = self.save_wide_nvme_prefix(&req.prompt_ids, true);
         Ok(Some(out))
-    }
-
-    fn generate_custom_speculative_interruptible(
-        &mut self,
-        req: &GenerateRequest,
-        max_gen: usize,
-        on_batch: &mut dyn FnMut(&[i32]) -> bool,
-        should_yield: &mut dyn FnMut() -> bool,
-    ) -> Result<Option<CustomSpecRunOutcome>, EngineError> {
-        if self.spec.qwen4_mtp.is_some() {
-            return self.generate_qwen4_mtp_interruptible(req, max_gen, on_batch, should_yield);
-        }
-        Ok(self
-            .generate_custom_speculative(req, max_gen, on_batch)?
-            .map(CustomSpecRunOutcome::Finished))
-    }
-
-    fn resume_custom_speculative_slot0(
-        &mut self,
-        cont: &mut SpecContinuation,
-        req: &GenerateRequest,
-        max_gen: usize,
-        on_batch: &mut dyn FnMut(&[i32]) -> bool,
-        should_yield: &mut dyn FnMut() -> bool,
-    ) -> Result<bool, EngineError> {
-        self.resume_qwen4_mtp_slot0(cont, req, max_gen, on_batch, should_yield)
     }
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {
@@ -971,28 +752,28 @@ impl CausalTarget for CompiledEngine {
         self.set_all_working_sets_frozen(frozen);
     }
 
-    fn prefix_cache_probe(&self) -> Option<Arc<PrefixCacheProbe>> {
-        CompiledEngine::prefix_cache_probe(self)
+    fn prefix_cache_probe(&self) -> Option<Arc<dyn PrefixMatchProbe>> {
+        CompiledEngine::prefix_cache_probe(self).map(|p| p as Arc<dyn PrefixMatchProbe>)
     }
 
     fn max_prefill_chunk_m(&self) -> usize {
-        if self.program.is_dhc() {
+        if self.is_dhc() {
             self.prefill_plan.chunk_size()
         } else {
-            crate::causal_actor::slot_pool::CB_PREFILL_CHUNK_M
+            CB_PREFILL_CHUNK_M
         }
     }
 
     fn idle_prefill_chunk_m(&self) -> usize {
-        if self.program.is_dhc() {
+        if self.is_dhc() {
             PREFILL_CHUNK_M
         } else {
-            crate::causal_actor::slot_pool::CB_PREFILL_CHUNK_M
+            CB_PREFILL_CHUNK_M
         }
     }
 
     fn save_mid_prefill_checkpoints(&self) -> bool {
-        !self.program.is_dhc()
+        !self.is_dhc()
     }
 
     fn prefill_checkpoints(
@@ -1001,14 +782,17 @@ impl CausalTarget for CompiledEngine {
         cached_tokens: usize,
         multimodal_spans: &[MultimodalSpanKey],
         plan: &PromptCachePlan,
-    ) -> Vec<usize> {
-        let Some(pc) = self.prefix_cache.as_ref() else {
-            return crate::kv::build_checkpoints(prompt_ids.len(), cached_tokens, 0, plan);
-        };
+    ) -> Option<Vec<usize>> {
+        let pc = self.prefix_cache.as_ref()?;
         let allow_nvme = pc.effective_allow_nvme(plan);
         let prior_lcp = pc.best_recent_lcp(prompt_ids, multimodal_spans);
-        self.prefill_plan
-            .checkpoints(prompt_ids.len(), cached_tokens, prior_lcp, plan, allow_nvme)
+        Some(self.prefill_plan.checkpoints(
+            prompt_ids.len(),
+            cached_tokens,
+            prior_lcp,
+            plan,
+            allow_nvme,
+        ))
     }
 
     fn try_restore_prefix_slot_with_spans(
@@ -1021,32 +805,106 @@ impl CausalTarget for CompiledEngine {
         allow_l1: bool,
     ) -> Result<PrefixRestore, EngineError> {
         self.run_with_step_delta(&[slot], true, 0, |e| {
-            e.try_restore_prefix_for_slot_with_spans(
-                slot,
-                prompt_ids,
-                multimodal_spans,
-                max_restore_tokens,
-                need_logits,
-                allow_l1,
-            )
+            if slot >= e.max_slots {
+                return Err(EngineError::Runtime(format!("slot {slot} out of bounds")));
+            }
+            if e.is_wide_res() {
+                let (l1_best, cap) = (
+                    e.wide_l1_restorable_len(prompt_ids, max_restore_tokens),
+                    max_restore_tokens.min(prompt_ids.len().saturating_sub(1)),
+                );
+                if e.cache.nvme_cache.enabled() && cap >= MIN_EXACT_PREFIX_LEN && l1_best < cap {
+                    let r = e.try_restore_wide_nvme_prefix(
+                        prompt_ids,
+                        cap,
+                        need_logits,
+                        false,
+                        l1_best,
+                    )?;
+                    if r.cached_tokens > 0 {
+                        return Ok(r);
+                    }
+                }
+                return e.try_restore_wide_l1_prefix(prompt_ids, max_restore_tokens);
+            }
+            if let Some(hit) =
+                e.try_restore_attnres_l1(slot, prompt_ids, max_restore_tokens, need_logits)?
+            {
+                return Ok(hit);
+            }
+            let capped = &prompt_ids[..max_restore_tokens.min(prompt_ids.len())];
+            let allow_l1_eff = allow_l1 && e.attn_res.is_none();
+            let restore = e
+                .with_prefix_cache(|e, pc| {
+                    pc.lookup_and_restore_slot(
+                        e,
+                        slot,
+                        capped,
+                        multimodal_spans,
+                        need_logits,
+                        allow_l1_eff,
+                    )
+                })
+                .transpose()?
+                .unwrap_or_default();
+            if restore.cached_tokens > 0 {
+                let restored = capped[..restore.cached_tokens].to_vec();
+                if let Some(ar) = e.attn_res.as_mut() {
+                    ar.l1_slots[slot]
+                        .0
+                        .record_prefill(0, &restored, restore.exact_next_token);
+                }
+                (
+                    e.cache.slots[slot].cached_tokens,
+                    e.cache.slots[slot].kv_high_water,
+                ) = (restored, restore.cached_tokens);
+            }
+            Ok(restore)
         })
     }
 
     fn save_prefix_checkpoint_slot_with_spans(
         &mut self,
         slot: usize,
-        prompt_ids: &[i32],
+        tokens: &[i32],
         multimodal_spans: &[MultimodalSpanKey],
         next_tok: Option<i32>,
         cache_plan: &PromptCachePlan,
     ) -> Result<(), EngineError> {
-        self.save_prefix_checkpoint_for_slot_with_spans(
-            slot,
-            prompt_ids,
-            multimodal_spans,
-            next_tok,
-            cache_plan,
-        )
+        if slot >= self.max_slots || tokens.is_empty() || tokens.len() > self.max_ctx {
+            return Ok(());
+        }
+        if self.is_wide_res() {
+            self.save_wide_l1_checkpoint(tokens)?;
+            return self.save_wide_nvme_prefix(tokens, false);
+        }
+        if let Some(ar) = self.attn_res.as_mut() {
+            let fp = ar.fingerprint(&self.model_name, &self.cfg, self.max_ctx);
+            let ev = ar.l1_slots[slot].0.sync_fingerprint(fp);
+            evict_snaps(&mut ar.l1_slots[slot].1, ev);
+            if let Some((new_id, ev)) = ar.l1_slots[slot].0.reserve_snapshot(tokens, false) {
+                evict_snaps(&mut ar.l1_slots[slot].1, ev);
+                let payload = self.l1_transfer_wrapping(slot, tokens.len(), None)?;
+                if let Some(ar) = self.attn_res.as_mut() {
+                    ar.l1_slots[slot].1.insert(new_id, payload);
+                }
+            }
+        }
+        let next_tok = next_tok.or_else(|| {
+            self.cache.last_slot_argmax[slot]
+                .filter(|&(len, _)| len == tokens.len())
+                .map(|(_, t)| t)
+        });
+        let sys_len = cache_plan.sys_prefix_len;
+        self.with_prefix_cache(|e, pc| {
+            let allow_nvme = pc.effective_allow_nvme(cache_plan);
+            if sys_len > 0 && tokens.len() == sys_len {
+                pc.pin_root_prefix(tokens, multimodal_spans);
+            }
+            pc.save_checkpoint_slot(e, slot, tokens, multimodal_spans, next_tok, allow_nvme)
+        })
+        .transpose()?;
+        Ok(())
     }
 
     fn record_l1_resident(
@@ -1061,11 +919,7 @@ impl CausalTarget for CompiledEngine {
         }
     }
 
-    fn record_recent_prompt(
-        &mut self,
-        prompt_ids: &[i32],
-        multimodal_spans: &[MultimodalSpanKey],
-    ) {
+    fn record_recent_prompt(&mut self, prompt_ids: &[i32], multimodal_spans: &[MultimodalSpanKey]) {
         if let Some(pc) = self.prefix_cache.as_mut() {
             pc.record_recent_prompt(prompt_ids, multimodal_spans);
         }
@@ -1083,7 +937,7 @@ impl CausalTarget for CompiledEngine {
         tok_id: i32,
         pos: usize,
     ) -> Result<Option<i32>, EngineError> {
-        if !self.program.is_dhc() {
+        if !self.is_dhc() {
             return Ok(None);
         }
         self.run_with_step_delta(&[slot], false, 0, |e| {
@@ -1098,15 +952,24 @@ impl CausalTarget for CompiledEngine {
     }
 
     fn begin_request_metrics(&mut self) {
-        self.begin_request_step_metrics();
+        if self.step_bytes.is_some() {
+            let (res, l0, ple) = self.step_counters();
+            self.step_tracker.start_live_window(res, l0, ple, None);
+        }
     }
     fn finish_request_metrics(&mut self, metrics: &mut GenMetrics, prompt_len: usize) {
-        self.finish_request_step_metrics(metrics, prompt_len);
+        if self.step_bytes.is_some() {
+            let prompt_new = prompt_len.saturating_sub(metrics.cached_tokens.max(0) as usize);
+            let mut tracker = std::mem::take(&mut self.step_tracker);
+            self.finish_tracker_into_metrics(&mut tracker, metrics, prompt_new);
+            self.step_tracker = tracker;
+        }
+        self.maybe_checkpoint_hot_order();
     }
-    fn on_prefill_done(&mut self, cached_tokens: usize, new_tokens: usize) {
+    fn on_prefill_done(&mut self, cached: usize, new_toks: usize) {
         if let Some(sb) = self.step_bytes.as_ref() {
             self.step_tracker
-                .record(StepEvent::PrefillUntracked(sb, cached_tokens, new_tokens));
+                .record(StepEvent::PrefillUntracked(sb, cached, new_toks));
         }
     }
     fn on_first_token(&mut self) {
@@ -1116,19 +979,62 @@ impl CausalTarget for CompiledEngine {
         self.step_tracker.record(StepEvent::StepEmitted);
     }
     fn begin_slot_metrics(&mut self, slot: usize) {
-        self.begin_slot_step_metrics(slot);
+        if self.step_bytes.is_some() {
+            self.batch_proc_cursor.get_or_insert_with(|| {
+                (
+                    Instant::now(),
+                    global_host_prober().snapshot_request_cached(Duration::ZERO),
+                )
+            });
+            if let Some(e) = self.slot_trackers.get_mut(slot) {
+                *e = Some(EngineStepTracker::default());
+            }
+        }
     }
     fn adopt_slot_metrics(&mut self, slot: usize, prompt_new_tokens: usize) {
-        self.adopt_slot_step_metrics(slot, prompt_new_tokens);
+        let Some(sb) = self.step_bytes.as_ref() else {
+            return;
+        };
+        let (res, l0, ple) = self.step_counters();
+        let end_proc = self
+            .step_tracker
+            .flush_live_window(sb, res, l0, ple, 0, prompt_new_tokens);
+        self.batch_proc_cursor.get_or_insert_with(|| {
+            (
+                Instant::now(),
+                end_proc.unwrap_or_else(|| {
+                    global_host_prober().snapshot_request_cached(Duration::ZERO)
+                }),
+            )
+        });
+        if let Some(e) = self.slot_trackers.get_mut(slot) {
+            *e = Some(std::mem::take(&mut self.step_tracker));
+        }
     }
     fn restore_slot0_metrics(&mut self) {
-        self.restore_slot0_step_metrics();
+        if self.slot_trackers.first().is_some_and(Option::is_some) {
+            let proc_now = self.flush_batch_proc_across_active();
+            if let Some(mut tracker) = self.slot_trackers[0].take() {
+                let (res, l0, ple) = self.step_counters();
+                tracker.start_live_window(res, l0, ple, Some(proc_now));
+                self.step_tracker = tracker;
+            }
+            self.clear_proc_cursor_if_idle();
+        }
     }
-    fn mark_slot_first_token(&mut self, slot: usize, cached_tokens: usize, new_tokens: usize) {
-        self.mark_slot_first_token_metrics(slot, cached_tokens, new_tokens);
+    fn mark_slot_first_token(&mut self, slot: usize, cached: usize, new_toks: usize) {
+        if let (Some(sb), Some(tr)) = (
+            self.step_bytes.as_ref(),
+            self.slot_trackers.get_mut(slot).and_then(Option::as_mut),
+        ) {
+            tr.record(StepEvent::PrefillUntracked(sb, cached, new_toks));
+            tr.record(StepEvent::FirstToken);
+        }
     }
     fn mark_slot_step_emitted(&mut self, slot: usize) {
-        self.mark_slot_step_emitted_metrics(slot);
+        if let Some(tr) = self.slot_trackers.get_mut(slot).and_then(Option::as_mut) {
+            tr.record(StepEvent::StepEmitted);
+        }
     }
     fn finish_slot_metrics(
         &mut self,
@@ -1136,10 +1042,28 @@ impl CausalTarget for CompiledEngine {
         metrics: &mut GenMetrics,
         prompt_new_tokens: usize,
     ) {
-        self.finish_slot_step_metrics(slot, metrics, prompt_new_tokens);
+        if self.step_bytes.is_none() {
+            return;
+        }
+        let active = self.slot_trackers.iter().filter(|t| t.is_some()).count();
+        if self
+            .slot_trackers
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|tr| !tr.has_proc_sample() || active == 1)
+        {
+            let _ = self.flush_batch_proc_across_active();
+        }
+        if let Some(mut tr) = self.slot_trackers.get_mut(slot).and_then(Option::take) {
+            self.finish_tracker_into_metrics(&mut tr, metrics, prompt_new_tokens);
+        }
+        self.clear_proc_cursor_if_idle();
     }
     fn discard_slot_metrics(&mut self, slot: usize) {
-        self.discard_slot_step_metrics(slot);
+        if let Some(entry) = self.slot_trackers.get_mut(slot) {
+            *entry = None;
+        }
+        self.clear_proc_cursor_if_idle();
     }
     fn on_batch_step_done(&mut self) {
         self.maybe_checkpoint_hot_order();

@@ -23,8 +23,7 @@ use xedeek_l0::{
 use crate::arena_upload::ArenaLayout;
 use crate::causal_target::{upload_buf, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, ExpertQuant};
 use crate::kv::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
-use crate::kv::tiered::qsa_cold_pool::validate_zero_host_spill_dir;
-use crate::kv::{PrefillPlan, KV_PAGE_TOKENS};
+use crate::kv::{validate_zero_host_spill_dir, PrefillPlan, KV_PAGE_TOKENS};
 use crate::linear_dispatch::WeightQuant;
 use crate::lm_head::LmHeadDevice;
 use crate::moe::{
@@ -34,13 +33,13 @@ use crate::moe::{
 use crate::ple::table::PleTableState;
 use crate::policy::hot_order::{hot_order_cache_path, try_load_persisted_hot_order};
 use crate::prefix_cache::PrefixCacheManager;
+use crate::state::SnapshotMask;
 use crate::telemetry::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::EngineError;
 
 use super::attnres::ATTNRES_KERNEL_UNITS;
 use super::ops::dhc::HcLayerWeights;
-use super::ops::mtp_verify::BatchDecodeScratch;
-use super::prefix_host::CompiledPrefixHost;
+use super::ops::dhc_exec::BatchDecodeScratch;
 use super::program::{plan_to_compiled_config, CompiledPlanMeta};
 use super::{
     args, compiled_ws_spec_full, compiled_ws_spec_wide_res, compiled_ws_spec_with_flags,
@@ -369,8 +368,8 @@ impl CompiledEngine {
             cfg.num_key_value_heads as usize,
             cfg.head_dim as usize,
         );
-        let pad_k =
-            usize::from(!(is_ar || is_mla || is_paged || is_wide || is_dhc)) * h.next_multiple_of(128);
+        let pad_k = usize::from(!(is_ar || is_mla || is_paged || is_wide || is_dhc))
+            * h.next_multiple_of(128);
         let max_ctx = opts.max_ctx.clamp(
             if is_wide { 16 } else { 1 },
             cfg.max_position_embeddings as usize,
@@ -463,7 +462,11 @@ impl CompiledEngine {
             if moe_top_p >= 1.0 {
                 tk
             } else {
-                let floor = if opts.moe_min_k == 0 { 2 } else { opts.moe_min_k };
+                let floor = if opts.moe_min_k == 0 {
+                    2
+                } else {
+                    opts.moe_min_k
+                };
                 floor.clamp(1, tk)
             }
         } else if is_paged {
@@ -594,10 +597,7 @@ impl CompiledEngine {
                 parts.nvme_stage_bytes,
             )?
         } else {
-            (
-                NvmeStateCache::open(None, 0.0, 0.0, parts.nvme_fp)?,
-                None,
-            )
+            (NvmeStateCache::open(None, 0.0, 0.0, parts.nvme_fp)?, None)
         };
         let dc_box = dc_cfg
             .filter(|_| !is_ar && !is_wide && !is_dhc)
@@ -674,24 +674,29 @@ impl CompiledEngine {
                 slots: vec![CompiledSlotState::default(); max_slots], last_slot_argmax: vec![None; max_slots],
                 gdp_ckpt_len: 0, gdp_ckpt_bytes: Vec::new(), mtp_ckpt_len: 0, mtp_ckpt_h_last: Vec::new()),
             prefix_cache: None,
-            spec: args!(CompiledSpecState; eagle3: None, mtp: parts.mtp, qwen4_mtp: None, aux: AuxCaptureBuf::new(),
+            spec: args!(CompiledSpecState; eagle3: None, mtp: parts.mtp, aux: AuxCaptureBuf::new(),
                 gdn_rollback: None, last_verify_pos_start: 0, last_verify_m: 0),
             slot_multimodal: (0..max_slots).map(|_| None).collect(),
             step_bytes: parts.step_bytes, step_tracker: EngineStepTracker::default(),
             slot_trackers: (0..max_slots).map(|_| None).collect(), batch_proc_cursor: None,
             graph_replay: CompiledGraphReplay::with_policy(opts.graph_replay_policy),
-            attn_res: parts.attn_res, vram_used_bytes: vram_used_bytes, vram_cap_bytes: parts.vram_cap_bytes,
-            load_ms: 0.0);
+            attn_res: parts.attn_res, vram_used_bytes: vram_used_bytes, vram_cap_bytes: parts.vram_cap_bytes, load_ms: 0.0);
         if !is_wide {
             let nvme_dir = (!opts.zero_host_kv || is_dhc)
                 .then_some(opts.kv_cache_dir.as_deref())
                 .flatten();
-            let pc = PrefixCacheManager::new(
-                model_path,
-                CompiledPrefixHost(&mut engine),
+            let meta = engine.prefix_cache_meta();
+            let fp = engine.prefix_model_fingerprint(model_path);
+            let segs = engine
+                .state_arena
+                .snapshot_segments(0, meta.max_ctx, SnapshotMask::Full);
+            let pc = PrefixCacheManager::new_with_meta(
+                meta,
+                fp,
+                &segs,
+                &mut engine.runtime,
                 nvme_dir,
-                opts.kv_cache_disk_gb,
-                opts.kv_cache_ttl_hours,
+                (opts.kv_cache_disk_gb, opts.kv_cache_ttl_hours),
                 opts.rewind_keep,
             )?;
             engine.prefix_cache = Some(pc);

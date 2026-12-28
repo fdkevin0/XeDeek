@@ -496,8 +496,10 @@ impl StateLayout {
 
     /// Materializes every descriptor into one contiguous Level Zero [`DeviceArena`].
     pub fn materialize(&self, ctx: &L0Context) -> Result<StateArena, EngineError> {
-        let (mut arena, allocs) =
-            self.reserve_into_arena(DeviceArena::for_device_with_class(ctx, MemoryClass::L3ResidentState))?;
+        let (mut arena, allocs) = self.reserve_into_arena(DeviceArena::for_device_with_class(
+            ctx,
+            MemoryClass::L3ResidentState,
+        ))?;
         arena.materialize(ctx)?;
         resolve_state_arena(self.clone(), arena, allocs)
     }
@@ -561,21 +563,68 @@ pub struct StateArena {
 }
 
 impl StateArena {
-    /// Underlying algebraic [`StateLayout`].
+    /// Maximum context length in tokens configured for this arena.
     #[must_use]
-    pub const fn layout(&self) -> &StateLayout {
-        &self.layout
+    pub const fn max_ctx(&self) -> usize {
+        self.layout.max_ctx()
     }
 
-    /// Underlying materialized [`DeviceArena`].
+    /// Number of persistent state descriptors tracked by this arena.
     #[must_use]
-    pub const fn arena(&self) -> &DeviceArena {
-        &self.arena
+    pub fn descriptor_count(&self) -> usize {
+        self.layout.descriptors().len()
     }
 
-    /// Mutable reference to the backing [`DeviceArena`] for DMA / `ComputeSink` operations.
-    pub fn arena_mut(&mut self) -> &mut DeviceArena {
-        &mut self.arena
+    pub(crate) fn copy_slice_d2d_to_buf(
+        &self,
+        sl: DevSlice,
+        list: &mut xedeek_l0::ImmediateList,
+        dst: &mut xedeek_l0::DeviceBuffer,
+        (dst_off, len): (usize, usize),
+        (sig, wait): (Option<&xedeek_l0::Event>, &[&xedeek_l0::Event]),
+    ) -> xedeek_l0::L0Result<()> {
+        sl.copy_d2d_to_buf(&self.arena, list, dst, dst_off, len, sig, wait)
+    }
+
+    pub(crate) fn copy_slice_d2d_from_buf(
+        &mut self,
+        sl: DevSlice,
+        list: &mut xedeek_l0::ImmediateList,
+        src: &xedeek_l0::DeviceBuffer,
+        src_off: usize,
+        len: usize,
+    ) -> xedeek_l0::L0Result<()> {
+        sl.copy_d2d_from_buf(&mut self.arena, list, src, src_off, len, None, &[])
+    }
+
+    pub(crate) fn copy_slice_d2h(
+        &self,
+        sl: DevSlice,
+        list: &mut xedeek_l0::ImmediateList,
+        stage: &mut PinnedHostBuffer,
+        stage_off: usize,
+        len: usize,
+    ) -> xedeek_l0::L0Result<()> {
+        sl.copy_d2h(&self.arena, list, stage, stage_off, len, None, &[])
+    }
+
+    pub(crate) fn copy_slice_h2d_chunked(
+        &mut self,
+        list: &mut xedeek_l0::ImmediateList,
+        sl: DevSlice,
+        src: &[u8],
+        stage: &mut PinnedHostBuffer,
+    ) -> Result<(), EngineError> {
+        crate::kv::nvme_cache::copy_dev_slice_h2d_chunked(&mut self.arena, list, sl, src, stage)
+    }
+
+    pub(crate) fn fill_slice_zero(
+        &mut self,
+        sl: DevSlice,
+        list: &mut xedeek_l0::ImmediateList,
+        len: usize,
+    ) -> xedeek_l0::L0Result<()> {
+        sl.fill_zero(&mut self.arena, list, len)
     }
 
     /// Total bytes reserved inside the materialized [`DeviceArena`] (including alignment).

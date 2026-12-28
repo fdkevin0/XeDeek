@@ -22,9 +22,7 @@ use xedeek_engine::policy::{
     evaluate_spec_roofline, SpecRooflineInput, SpecRooflineVerdict, SpecStrategy,
 };
 use xedeek_engine::spec_decode::{parse_adaptive_k_mode, SpecDecodeConfig};
-use xedeek_engine::{
-    CausalTarget, ColdExpertBackingOverride, CompiledRunner, ManagedCausalEngine,
-};
+use xedeek_engine::{CausalTarget, ColdExpertBackingOverride, CompiledRunner, ManagedCausalEngine};
 pub use xedeek_hf::is_supported_model_path;
 use xedeek_hf::sniffer::ModelSniffer;
 use xedeek_hf::tokenizer::ModelTokenizer;
@@ -449,6 +447,7 @@ impl EngineBuildContext<'_> {
             vram_headroom_bytes,
             vram_extra_reserve_bytes: self.draft_reserve,
             cpu_threads,
+            dc_box: self.spec.dc_box.or(self.daemon_cfg.dc_box),
             zero_host_kv: self.zero_host_kv,
             moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
             moe_min_k: self

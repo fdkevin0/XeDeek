@@ -11,6 +11,7 @@ pub(crate) use mtp_k::{
 
 use std::time::Instant;
 
+pub use crate::causal_target::SpecContinuation;
 use crate::causal_target::{SpecDecodeConfig, SpeculativeStats, MAX_VERIFY_M};
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::policy::{
@@ -21,21 +22,6 @@ use crate::policy::{
 use crate::EngineError;
 use xedeek_runtime::api::{GenerateRequest, StopTokens};
 use xedeek_runtime::sampler::{DraftDist, SamplingParams, TokenSampler};
-
-/// State at a committed speculative boundary. The sampler owns the RNG cursor, which
-/// cannot be reconstructed from token counts after draft and rejection sampling.
-pub struct SpecContinuation {
-    pub(crate) cur_tok: i32,
-    pub(crate) cur_pos: usize,
-    pub(crate) generated: Vec<i32>,
-    pub(crate) recent: Vec<i32>,
-    pub(crate) sampler: Option<TokenSampler>,
-    pub(crate) t_dec: Instant,
-    pub(crate) stats: SpeculativeStats,
-    pub(crate) cache_tier: i32,
-    pub(crate) cached_tokens: usize,
-    pub(crate) restore_ms: f64,
-}
 
 /// Clamps maximum speculative burst `k` (`<= 7`) to remaining target and draft context.
 #[inline]

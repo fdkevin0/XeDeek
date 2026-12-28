@@ -26,15 +26,17 @@ use crate::kv::tiered::sparse_qsa::{
 };
 use crate::kv::tiered::sparse_qsa_nvme::{SparseAttnRow, TieredKvEnv};
 use crate::kv::KV_PAGE_TOKENS;
-use crate::linear_dispatch::{dispatch_qkv_nvfp4_arena, LinearWeight, LinearWeightRef, WeightQuant};
+use crate::linear_dispatch::{
+    dispatch_qkv_nvfp4_arena, LinearWeight, LinearWeightRef, WeightQuant,
+};
 use crate::telemetry::op_profiler::OP_TAG_QSA_ALL;
 use crate::EngineError;
 
-use super::super::{CompiledEngine, CompiledKvStore, CompiledWsSlices};
+use super::super::{CompiledEngine, CompiledKvStore, CompiledWsSlices, ExecBatch};
 use super::dhc::dispatch_linear_or_hc_inject;
 
 /// Device weight slices for a Quadratic Sparse Attention (`QSA-256`) token-mixer layer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct QsaLayerDeviceWeights {
     pub(crate) qsa_idx: usize,
     pub(crate) qkv_quant: WeightQuant,
@@ -57,34 +59,6 @@ pub struct QsaLayerDeviceWeights {
     pub(crate) idx_q_norm: DevSlice,
     pub(crate) idx_k_norm: DevSlice,
     pub(crate) idx_wt: DevSlice,
-}
-
-impl Default for QsaLayerDeviceWeights {
-    fn default() -> Self {
-        Self {
-            qsa_idx: 0,
-            qkv_quant: WeightQuant::default(),
-            qkv_w: DevSlice::null(),
-            qkv_s: DevSlice::null(),
-            qkv_gs: [1.0; 3],
-            gate_concat: false,
-            idx_concat: false,
-            gate_quant: WeightQuant::default(),
-            gate_w: DevSlice::null(),
-            gate_s: DevSlice::null(),
-            gate_gs: 1.0,
-            q_norm: DevSlice::null(),
-            k_norm: DevSlice::null(),
-            o_proj: LinearWeight::default(),
-            idx_qk_quant: WeightQuant::default(),
-            idx_qk_w: DevSlice::null(),
-            idx_qk_s: DevSlice::null(),
-            idx_qk_gs: 1.0,
-            idx_q_norm: DevSlice::null(),
-            idx_k_norm: DevSlice::null(),
-            idx_wt: DevSlice::null(),
-        }
-    }
 }
 
 /// Tiered VRAM + optional Host-USM/NVMe sparse KV cache for `QSA-256` models.
@@ -141,6 +115,13 @@ impl TieredKvDevice {
         pool.sync_page_table_slot(slot, &mut self.d_kv_page_tables[slot], list)
     }
 
+    pub(crate) fn is_host_migrated(&self, slot: usize) -> bool {
+        self.host_sparse_kv
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|h| h.migrated)
+    }
+
     pub(crate) fn set_working_set_frozen(&mut self, frozen: bool) {
         for hsk in self.host_sparse_kv.iter_mut().flatten() {
             hsk.set_working_set_frozen(frozen);
@@ -153,7 +134,7 @@ impl TieredKvDevice {
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "flat QSA input projection operands across NVFP4, fused W4A16 split, and dense paths"
+    reason = "single flat QSA QKV+gate+indexer projection dispatcher"
 )]
 pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
     cat: &KernelCatalog,
@@ -178,10 +159,10 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
         ((cfg.mixer.qsa_indexer_heads + 1) * cfg.mixer.qsa_indexer_head_dim) as i32,
         cfg.hidden_size as i32,
     );
-    let planar = (use_planar_qkv && ws.d_qkv_planar.addr() != 0).then_some(ws.d_qkv_planar);
     let nvfp4 = qsa.qkv_quant == WeightQuant::Nvfp4G16;
     sink.set_profile_tag(OP_TAG_QSA_ALL);
     if nvfp4 {
+        let planar = (use_planar_qkv && ws.d_qkv_planar.addr() != 0).then_some(ws.d_qkv_planar);
         dispatch_qkv_nvfp4_arena(
             cat,
             ws_arena,
@@ -238,20 +219,10 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
                 .as_ref()
                 .filter(|_| qsa.idx_concat)
                 .map_or((0, 0), |i| (i.device_addr(), idx_dim));
-            let args = xedeek_l0::W4a16LinearSplitArgs {
-                x: x.device_addr(),
-                qweight: qsa.qkv_w.addr(),
-                scales: qsa.qkv_s.addr(),
-                y0: y_qkv.device_addr(),
-                n0: qkv_dim,
-                y1,
-                n1,
-                y2,
-                n2,
-                m,
-                k: h,
-            };
-            W4a16Kernels::new(cat).w4a16_linear_split(sink, &args, None, &[])?;
+            let a = super::super::args!(xedeek_l0::W4a16LinearSplitArgs; x: x.device_addr(),
+                qweight: qsa.qkv_w.addr(), scales: qsa.qkv_s.addr(), y0: y_qkv.device_addr(), n0: qkv_dim,
+                y1: y1, n1: n1, y2: y2, n2: n2, m: m, k: h);
+            W4a16Kernels::new(cat).w4a16_linear_split(sink, &a, None, &[])?;
         } else {
             dense(
                 sink,
@@ -260,17 +231,15 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
             )?;
         }
     }
-    if let (false, Some(out)) = (qsa.gate_concat, y_gate) {
-        dense(
-            sink,
-            out,
+    for (concat, out, spec) in [
+        (
+            qsa.gate_concat,
+            y_gate,
             (qsa.gate_quant, qsa.gate_w, qsa.gate_s, qsa.gate_gs, q_dim),
-        )?;
-    }
-    if let (false, Some(out)) = (qsa.idx_concat, y_idx) {
-        dense(
-            sink,
-            out,
+        ),
+        (
+            qsa.idx_concat,
+            y_idx,
             (
                 qsa.idx_qk_quant,
                 qsa.idx_qk_w,
@@ -278,13 +247,20 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
                 qsa.idx_qk_gs,
                 idx_dim,
             ),
-        )?;
+        ),
+    ] {
+        if let (false, Some(out)) = (concat, out) {
+            dense(sink, out, spec)?;
+        }
     }
     Ok((has_gate, has_idx))
 }
 
 /// Dispatches QSA indexer `prep_qk` + `score_topk` (single-row prefill or batched decode/verify).
-#[expect(clippy::too_many_arguments, reason = "shared QSA indexer prep+score helper")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared QSA indexer prep+score helper"
+)]
 pub(crate) fn dispatch_qsa_indexer<S: ComputeSink + ?Sized>(
     cat: &KernelCatalog,
     sink: &mut S,
@@ -300,31 +276,14 @@ pub(crate) fn dispatch_qsa_indexer<S: ComputeSink + ?Sized>(
         cfg.rms_norm_eps,
         AttnKernels::new(cat),
     );
-    let mut sp = QsaIndexerScoreTopkParams {
-        q_idx: ws.d_qsa_q_idx.addr(),
-        k_idx: k_idx_cache.addr(),
-        head_weights: qsa.idx_wt.addr(),
-        scores_scratch: ws.d_qsa_scores.addr(),
-        out_indices: ws.d_qsa_indices.addr(),
-        out_count: ws.d_qsa_count.addr(),
-        compress: comp,
-        budget,
-        use_relu: 1,
-        scale: 1.0 / (128.0_f32).sqrt(),
-        ..Default::default()
-    };
-    let mut prep = QsaIndexerPrepQkParams {
-        qk_f16: idx_qk,
-        q_norm: qsa.idx_q_norm.opt_addr().unwrap_or(0),
-        k_norm: qsa.idx_k_norm.opt_addr().unwrap_or(0),
-        q_idx_out: ws.d_qsa_q_idx.addr(),
-        k_idx_cache: k_idx_cache.opt_addr().unwrap_or(0),
-        m,
-        pos_start_imm: pos,
-        compress: comp,
-        eps,
-        ..Default::default()
-    };
+    let mut sp = super::super::pod!(QsaIndexerScoreTopkParams; q_idx = ws.d_qsa_q_idx.addr(),
+        k_idx = k_idx_cache.addr(), head_weights = qsa.idx_wt.addr(), scores_scratch = ws.d_qsa_scores.addr(),
+        out_indices = ws.d_qsa_indices.addr(), out_count = ws.d_qsa_count.addr(),
+        compress = comp, budget = budget, use_relu = 1, scale = 1.0 / (128.0_f32).sqrt());
+    let mut prep = super::super::pod!(QsaIndexerPrepQkParams; qk_f16 = idx_qk,
+        q_norm = qsa.idx_q_norm.opt_addr().unwrap_or(0), k_norm = qsa.idx_k_norm.opt_addr().unwrap_or(0),
+        q_idx_out = ws.d_qsa_q_idx.addr(), k_idx_cache = k_idx_cache.opt_addr().unwrap_or(0),
+        m = m, pos_start_imm = pos, compress = comp, eps = eps);
     if batched {
         prep.k_idx_causal_out = ws.d_qsa_k_idx_causal.addr();
         attn.qsa_indexer_prep_qk_batched(sink, &prep)?;
@@ -344,7 +303,6 @@ pub(crate) fn dispatch_qsa_indexer<S: ComputeSink + ?Sized>(
 }
 
 /// Dispatches dense QSA `qknorm_prope_kvwrite[_with_idx]` + GQA-256 (`prefill` or `decode[_split]`).
-#[expect(clippy::too_many_arguments, reason = "shared dense QSA KV-write + GQA dispatch")]
 pub(crate) fn dispatch_dense_qsa_attn<S: ComputeSink + ?Sized>(
     (cat, cfg, w_arena, ws, kv_quant): (
         &KernelCatalog,
@@ -366,11 +324,9 @@ pub(crate) fn dispatch_dense_qsa_attn<S: ComputeSink + ?Sized>(
     (max_ctx, sparse_bud, m, pos_start): (usize, usize, i32, i32),
     (has_idx, use_split_gqa): (bool, bool),
 ) -> Result<(), EngineError> {
-    let idx = (has_idx
-        && k_idx_cache.addr() != 0
-        && max_ctx > sparse_bud
-        && cfg.mixer.qsa_compress > 0)
-        .then_some((idx_qk_addr, qsa.idx_q_norm, qsa.idx_k_norm, k_idx_cache));
+    let idx =
+        (has_idx && k_idx_cache.addr() != 0 && max_ctx > sparse_bud && cfg.mixer.qsa_compress > 0)
+            .then_some((idx_qk_addr, qsa.idx_q_norm, qsa.idx_k_norm, k_idx_cache));
     dispatch_qknorm_prope_kvwrite(
         cat,
         sink,
@@ -431,314 +387,305 @@ pub(crate) fn qsa_row_addrs(
     )
 }
 
-#[inline]
-pub(crate) fn sparse_budget_for_engine(engine: &CompiledEngine) -> usize {
-    let cap = match &engine.kv_store {
-        CompiledKvStore::Tiered(tkv) => tkv.qsa_vram_cap_tokens,
-        _ => engine.vram_kv_tokens,
-    };
-    sparse_budget(&engine.cfg, cap)
-}
-
-/// Splits a prefill range when it crosses the Tiered VRAM -> Host-USM migration cap.
-pub(crate) fn vram_cap_split(
-    engine: &CompiledEngine,
-    slot: usize,
-    pos: usize,
-    len: usize,
-) -> Option<usize> {
-    let CompiledKvStore::Tiered(tkv) = &engine.kv_store else {
-        return None;
-    };
-    let cap = tkv.qsa_vram_cap_tokens;
-    (tkv.host_sparse_kv
-        .get(slot)
-        .and_then(Option::as_ref)
-        .is_some_and(|h| !h.migrated)
-        && pos < cap
-        && pos + len > cap)
-        .then(|| cap - pos)
-}
-
-/// Ensures Tiered KV backing covers `[pos_start..pos_start + m)` for `slot`.
-pub(crate) fn ensure_tiered_kv_backing_slot(
-    engine: &mut CompiledEngine,
-    slot: usize,
-    pos_start: usize,
-    m: usize,
-) -> Result<(), EngineError> {
-    let CompiledKvStore::Tiered(tkv) = &mut engine.kv_store else {
-        return Ok(());
-    };
-    ensure_slot_kv_backing(
-        &engine.cfg,
-        tkv.kv_quant,
-        (engine.max_ctx, tkv.qsa_vram_cap_tokens),
-        &tkv.kv_layers,
-        tkv.kv_pool.as_mut(),
-        &mut tkv.kv_alloc,
-        &mut tkv.d_kv_page_tables[slot],
-        tkv.host_sparse_kv[slot].as_mut(),
-        &mut engine.runtime,
-        slot,
-        (pos_start, m),
-    )
-}
-
 macro_rules! tiered_env {
     ($e:expr, $tkv:expr, $slot:expr) => {{
-        let ws = $e.ws;
         let d_pt = $tkv.d_kv_page_tables[$slot].device_addr();
+        tiered_env!($e, $tkv, $slot, d_pt)
+    }};
+    ($e:expr, $tkv:expr, $slot:expr, $d_pt:expr) => {{
+        let ws = $e.ws;
         let hsk = $tkv.host_sparse_kv[$slot]
             .as_mut()
             .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
         TieredKvEnv {
-            cfg: &$e.cfg,
-            kv_quant: $tkv.kv_quant,
-            qsa_vram_cap_tokens: $tkv.qsa_vram_cap_tokens,
-            catalog: &$e.catalog,
-            runtime: &mut $e.runtime,
-            ws_arena: &mut $e.ws_arena,
+            cfg: &$e.cfg, kv_quant: $tkv.kv_quant, qsa_vram_cap_tokens: $tkv.qsa_vram_cap_tokens,
+            catalog: &$e.catalog, runtime: &mut $e.runtime, ws_arena: &mut $e.ws_arena,
             ev_qsa_sync: &$tkv.ev_qsa_sync,
             scratch: [ws.d_qsa_indices, ws.d_qsa_count, ws.d_mlp_out],
             scratch_meta: (
                 ws.d_q_rot.addr().saturating_sub(ws.d_mlp_out.addr()) as usize,
                 ws.d_gqa_split_scratch.addr(),
             ),
-            kv_layers: &mut $tkv.kv_layers,
-            d_kv_page_table: d_pt,
-            hsk,
+            kv_layers: &mut $tkv.kv_layers, d_kv_page_table: $d_pt, hsk,
         }
     }};
 }
 
-/// Triggers optional 3-layer MFlashKV lookahead prefetch for `slot` at `(layer, pos)`.
-pub(crate) fn maybe_trigger_qsa_lookahead(
-    engine: &mut CompiledEngine,
-    slot: usize,
-    layer: usize,
-    pos: usize,
-) -> Result<(), EngineError> {
-    let top_k_pages = sparse_budget_for_engine(engine).div_ceil(KV_PAGE_TOKENS);
-    let CompiledKvStore::Tiered(tkv) = &mut engine.kv_store else {
-        return Ok(());
-    };
-    let Some(hsk) = tkv.host_sparse_kv.get_mut(slot).and_then(Option::as_mut) else {
-        return Ok(());
-    };
-    let (Some(la), Some(pool)) = (hsk.lookahead.as_mut(), hsk.cold_pool.as_mut()) else {
-        return Ok(());
-    };
-    let _ = la.on_trigger_layer(
-        layer,
-        hsk.decode_step,
-        pos + 1,
-        None,
-        top_k_pages,
-        None,
-        pool,
-    )?;
-    Ok(())
-}
+impl CompiledEngine {
+    #[inline]
+    pub(crate) fn sparse_budget_for_engine(&self) -> usize {
+        let cap = match &self.kv_store {
+            CompiledKvStore::Tiered(tkv) => tkv.qsa_vram_cap_tokens,
+            _ => self.vram_kv_tokens,
+        };
+        sparse_budget(&self.cfg, cap)
+    }
 
-pub(crate) fn restore_vram_kv_prefix_from_host(
-    engine: &mut CompiledEngine,
-    valid_end: usize,
-) -> Result<(), EngineError> {
-    let CompiledKvStore::Tiered(mut tkv) =
-        std::mem::replace(&mut engine.kv_store, CompiledKvStore::empty_arena())
-    else {
-        return Ok(());
-    };
-    let res = if tkv.host_sparse_kv[0].is_some() {
-        let max_pages = tkv.kv_alloc.max_pages();
-        tiered_restore_vram_kv(&mut tiered_env!(engine, tkv, 0), max_pages, valid_end)
-    } else {
-        Ok(())
-    };
-    engine.kv_store = CompiledKvStore::Tiered(tkv);
-    res
-}
+    pub(crate) fn vram_cap_split(&self, slot: usize, pos: usize, len: usize) -> Option<usize> {
+        let CompiledKvStore::Tiered(tkv) = &self.kv_store else {
+            return None;
+        };
+        let cap = tkv.qsa_vram_cap_tokens;
+        (tkv.host_sparse_kv
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|h| !h.migrated)
+            && pos < cap
+            && pos + len > cap)
+            .then(|| cap - pos)
+    }
 
-fn run_sparse_qsa_inner(
-    engine: &mut CompiledEngine,
-    tkv: &mut TieredKvDevice,
-    slot: usize,
-    qsa: &QsaLayerDeviceWeights,
-    (row, (qkv, idx_qk, k_idx)): (SparseAttnRow, (u64, u64, DevSlice)),
-    host_mode: Option<(bool, bool)>,
-) -> Result<(), EngineError> {
-    let (ws, rope, max_ctx, budget, kv_quant) = (
-        engine.ws,
-        engine.rope_addrs_slot(slot),
-        engine.max_ctx,
-        sparse_budget(&engine.cfg, tkv.qsa_vram_cap_tokens),
-        tkv.kv_quant,
-    );
-    let (cat, w_arena, cfg) = (&engine.catalog, &engine.weight_arena, &engine.cfg);
-    let kv_write = move |list: &mut ImmediateList, dst: PagedKvBufs, run_idx: bool, bud: usize| {
-        let (mi, pi) = (row.m as i32, row.pos_start as i32);
-        dispatch_qknorm_prope_kvwrite(
-            cat,
-            list,
-            w_arena,
-            cfg,
-            (qsa.q_norm, qsa.k_norm),
-            rope,
-            (qkv, row.q_rot),
-            (dst, kv_quant),
-            None,
-            (mi, pi),
-        )?;
-        if run_idx {
-            let max_blk = max_ctx
-                .div_ceil(cfg.mixer.qsa_compress.max(1) as usize)
-                .max(1) as i32;
-            dispatch_qsa_indexer(
-                cat,
-                list,
-                cfg,
-                &ws,
-                qsa,
-                (idx_qk, k_idx),
-                (mi, pi, bud as i32, max_blk),
-                true,
-            )?;
-        }
-        Ok(())
-    };
-    if let Some((has_idx, use_vram_prefix)) = host_mode {
-        let mut env = tiered_env!(engine, tkv, slot);
-        run_host_sparse_qsa(
-            &mut env,
-            qsa.qsa_idx,
-            row,
-            has_idx,
-            use_vram_prefix,
-            kv_write,
-        )
-    } else {
-        let vram = tkv.paged_bufs(qsa.qsa_idx, slot);
-        let sc = (
-            ws.d_qsa_indices.addr(),
-            ws.d_qsa_count.addr(),
-            ws.d_gqa_split_scratch.addr(),
-        );
-        run_in_vram_sparse_qsa(
-            (cat, cfg, kv_quant),
-            engine.runtime.compute()?,
-            vram,
-            sc,
-            row,
-            budget,
-            kv_write,
+    pub(crate) fn ensure_tiered_kv_backing_slot(
+        &mut self,
+        slot: usize,
+        pos_start: usize,
+        m: usize,
+    ) -> Result<(), EngineError> {
+        let CompiledKvStore::Tiered(tkv) = &mut self.kv_store else {
+            return Ok(());
+        };
+        ensure_slot_kv_backing(
+            &self.cfg,
+            tkv.kv_quant,
+            (self.max_ctx, tkv.qsa_vram_cap_tokens),
+            &tkv.kv_layers,
+            tkv.kv_pool.as_mut(),
+            &mut tkv.kv_alloc,
+            &mut tkv.d_kv_page_tables[slot],
+            tkv.host_sparse_kv[slot].as_mut(),
+            &mut self.runtime,
+            slot,
+            (pos_start, m),
         )
     }
-}
 
-fn projected_sparse_row(
-    engine: &CompiledEngine,
-    qsa: &QsaLayerDeviceWeights,
-    idx_qk_src: u64,
-    pos_start: usize,
-    rows: std::ops::Range<usize>,
-) -> (SparseAttnRow, (u64, u64, DevSlice), bool) {
-    let (c, k_idx) = (&engine.cfg, engine.qsa_k_idx_slot(qsa.qsa_idx, 0));
-    let has_idx = c.mixer.qsa_indexer_heads > 0 && qsa.idx_qk_w.addr() != 0 && k_idx.addr() != 0;
-    let has_gate = qsa.gate_w.addr() != 0 && c.mixer.attn_gate_type != AttnGateType::None;
-    let mut st = qsa_row_strides(c);
-    st[2] *= usize::from(has_idx);
-    let (qkv, q_rot, gate, attn_out, idx_qk) =
-        qsa_row_addrs(st, &engine.ws, has_gate, Some(idx_qk_src), rows.start);
-    let row = SparseAttnRow {
-        q_rot,
-        gate,
-        attn_out,
-        pos_start: pos_start + rows.start,
-        m: rows.len(),
-    };
-    (row, (qkv, idx_qk, k_idx), has_idx)
-}
+    pub(crate) fn maybe_trigger_qsa_lookahead(
+        &mut self,
+        slot: usize,
+        layer: usize,
+        pos: usize,
+    ) -> Result<(), EngineError> {
+        let top_k = self.sparse_budget_for_engine().div_ceil(KV_PAGE_TOKENS);
+        if let CompiledKvStore::Tiered(tkv) = &mut self.kv_store {
+            if let Some(hsk) = tkv.host_sparse_kv.get_mut(slot).and_then(Option::as_mut) {
+                if let (Some(la), Some(pool)) = (hsk.lookahead.as_mut(), hsk.cold_pool.as_mut()) {
+                    let _ = la.on_trigger_layer(
+                        layer,
+                        hsk.decode_step,
+                        pos + 1,
+                        None,
+                        top_k,
+                        None,
+                        pool,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
 
-/// Runs live QSA layer across dense in-VRAM, sparse in-VRAM, host-sparse, and batched modes.
-#[expect(clippy::too_many_arguments, reason = "flat live QSA layer dispatch")]
-pub(crate) fn run_live_qsa_layer(
-    engine: &mut CompiledEngine,
-    qsa: &QsaLayerDeviceWeights,
-    batch: super::super::ExecBatch<'_>,
-    replay_idx_qk: Option<DevBufMut<'_, u16>>,
-    (use_planar, use_split_gqa, target_tile, vram_prefix_m): (bool, bool, bool, usize),
-    fuse_hc: (bool, u64, i32),
-) -> Result<(), EngineError> {
-    let CompiledKvStore::Tiered(mut tkv) =
-        std::mem::replace(&mut engine.kv_store, CompiledKvStore::empty_arena())
-    else {
-        return Err(EngineError::Runtime("QsaAttention requires TieredKvDevice".into()));
-    };
-    let res = run_live_qsa_with_tkv(
-        engine,
-        &mut tkv,
-        qsa,
-        batch,
-        replay_idx_qk,
-        (use_planar, use_split_gqa, target_tile, vram_prefix_m),
-        fuse_hc,
-    );
-    engine.kv_store = CompiledKvStore::Tiered(tkv);
-    res
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "single unified QSA dense/sparse/host-sparse/verify dispatcher"
-)]
-fn run_live_qsa_with_tkv(
-    engine: &mut CompiledEngine,
-    tkv: &mut TieredKvDevice,
-    qsa: &QsaLayerDeviceWeights,
-    batch: super::super::ExecBatch<'_>,
-    replay_idx_qk: Option<DevBufMut<'_, u16>>,
-    (use_planar, use_split_gqa, target_tile, vram_prefix_m): (bool, bool, bool, usize),
-    fuse_hc: (bool, u64, i32),
-) -> Result<(), EngineError> {
-    let (m, ws, qi) = (batch.m(), engine.ws, qsa.qsa_idx);
-    let m_i = m as i32;
-    let idx_qk_dst = replay_idx_qk
-        .as_ref()
-        .map_or(ws.d_qsa_idx_qk_f16.addr(), DevBufMut::device_addr);
-    let is_verify_or_tile = replay_idx_qk.is_some() || target_tile;
-    let (has_gate, has_idx) = dispatch_qsa_qkv_gate_idx(
-        &engine.catalog,
-        engine.runtime.compute()?,
-        &engine.cfg,
-        &engine.weight_arena,
-        &mut engine.ws_arena,
-        &ws,
-        qsa,
-        replay_idx_qk,
-        m_i,
-        use_planar && !is_verify_or_tile,
-    )?;
-    let bud = sparse_budget(&engine.cfg, tkv.qsa_vram_cap_tokens);
-
-    if is_verify_or_tile {
-        let super::super::ExecBatch::Single { pos_start, .. } = batch else {
-            return Err(EngineError::Runtime("target QSA verify requires Single batch".into()));
+    pub(crate) fn restore_vram_kv_prefix_from_host(
+        &mut self,
+        valid_end: usize,
+    ) -> Result<(), EngineError> {
+        let CompiledKvStore::Tiered(mut tkv) =
+            std::mem::replace(&mut self.kv_store, CompiledKvStore::empty_arena())
+        else {
+            return Ok(());
         };
-        let host_mig = tkv.host_sparse_kv[0].as_ref().is_some_and(|h| h.migrated);
+        let res = if tkv.host_sparse_kv[0].is_some() {
+            let max_pages = tkv.kv_alloc.max_pages();
+            tiered_restore_vram_kv(&mut tiered_env!(self, tkv, 0), max_pages, valid_end)
+        } else {
+            Ok(())
+        };
+        self.kv_store = CompiledKvStore::Tiered(tkv);
+        res
+    }
+
+    fn run_sparse_qsa_inner(
+        &mut self,
+        tkv: &mut TieredKvDevice,
+        slot: usize,
+        qsa: &QsaLayerDeviceWeights,
+        (row, (qkv, idx_qk, k_idx)): (SparseAttnRow, (u64, u64, DevSlice)),
+        host_mode: Option<(bool, bool)>,
+    ) -> Result<(), EngineError> {
+        let (ws, rope, max_ctx, budget, kv_quant) = (
+            self.ws,
+            self.rope_addrs_slot(slot),
+            self.max_ctx,
+            sparse_budget(&self.cfg, tkv.qsa_vram_cap_tokens),
+            tkv.kv_quant,
+        );
+        let (cat, w_arena, cfg) = (&self.catalog, &self.weight_arena, &self.cfg);
+        let kv_write =
+            move |list: &mut ImmediateList, dst: PagedKvBufs, run_idx: bool, bud: usize| {
+                let (mi, pi) = (row.m as i32, row.pos_start as i32);
+                dispatch_qknorm_prope_kvwrite(
+                    cat,
+                    list,
+                    w_arena,
+                    cfg,
+                    (qsa.q_norm, qsa.k_norm),
+                    rope,
+                    (qkv, row.q_rot),
+                    (dst, kv_quant),
+                    None,
+                    (mi, pi),
+                )?;
+                if run_idx {
+                    let max_blk = max_ctx
+                        .div_ceil(cfg.mixer.qsa_compress.max(1) as usize)
+                        .max(1) as i32;
+                    dispatch_qsa_indexer(
+                        cat,
+                        list,
+                        cfg,
+                        &ws,
+                        qsa,
+                        (idx_qk, k_idx),
+                        (mi, pi, bud as i32, max_blk),
+                        true,
+                    )?;
+                }
+                Ok(())
+            };
+        if let Some((has_idx, use_vram_prefix)) = host_mode {
+            run_host_sparse_qsa(
+                &mut tiered_env!(self, tkv, slot),
+                qsa.qsa_idx,
+                row,
+                has_idx,
+                use_vram_prefix,
+                kv_write,
+            )
+        } else {
+            let vram = tkv.paged_bufs(qsa.qsa_idx, slot);
+            let sc = (
+                ws.d_qsa_indices.addr(),
+                ws.d_qsa_count.addr(),
+                ws.d_gqa_split_scratch.addr(),
+            );
+            run_in_vram_sparse_qsa(
+                (cat, cfg, kv_quant),
+                self.runtime.compute()?,
+                vram,
+                sc,
+                row,
+                budget,
+                kv_write,
+            )
+        }
+    }
+
+    fn projected_sparse_row(
+        &self,
+        qsa: &QsaLayerDeviceWeights,
+        idx_qk_src: u64,
+        pos_start: usize,
+        rows: std::ops::Range<usize>,
+    ) -> (SparseAttnRow, (u64, u64, DevSlice), bool) {
+        let (c, k_idx) = (&self.cfg, self.qsa_k_idx_slot(qsa.qsa_idx, 0));
+        let has_idx =
+            c.mixer.qsa_indexer_heads > 0 && qsa.idx_qk_w.addr() != 0 && k_idx.addr() != 0;
+        let has_gate = qsa.gate_w.addr() != 0 && c.mixer.attn_gate_type != AttnGateType::None;
+        let mut st = qsa_row_strides(c);
+        st[2] *= usize::from(has_idx);
+        let (qkv, q_rot, gate, attn_out, idx_qk) =
+            qsa_row_addrs(st, &self.ws, has_gate, Some(idx_qk_src), rows.start);
+        (
+            super::super::args!(SparseAttnRow; q_rot: q_rot, gate: gate, attn_out: attn_out, pos_start: pos_start + rows.start, m: rows.len()),
+            (qkv, idx_qk, k_idx),
+            has_idx,
+        )
+    }
+
+    /// Runs live QSA layer across dense in-VRAM, sparse in-VRAM, host-sparse, and batched modes.
+    pub(crate) fn run_live_qsa_layer(
+        &mut self,
+        qsa: &QsaLayerDeviceWeights,
+        batch: ExecBatch<'_>,
+        replay_idx_qk: Option<DevBufMut<'_, u16>>,
+        flags: (bool, bool, bool, usize),
+        fuse_hc: (bool, u64, i32),
+    ) -> Result<(), EngineError> {
+        let CompiledKvStore::Tiered(mut tkv) =
+            std::mem::replace(&mut self.kv_store, CompiledKvStore::empty_arena())
+        else {
+            return Err(EngineError::Runtime(
+                "QsaAttention requires TieredKvDevice".into(),
+            ));
+        };
+        let res = self.run_live_qsa_with_tkv(&mut tkv, qsa, batch, replay_idx_qk, flags, fuse_hc);
+        self.kv_store = CompiledKvStore::Tiered(tkv);
+        res
+    }
+
+    fn run_qsa_o_proj(
+        &mut self,
+        qsa: &QsaLayerDeviceWeights,
+        m_i: i32,
+        fuse_hc: (bool, u64, i32),
+    ) -> Result<(), EngineError> {
+        let ws = self.ws;
+        dispatch_linear_or_hc_inject(
+            (&self.catalog, &self.weight_arena, &mut self.ws_arena, &ws),
+            self.runtime.compute()?,
+            ws.d_attn_out,
+            &qsa.o_proj,
+            m_i,
+            fuse_hc,
+        )
+    }
+
+    fn dispatch_dense_qsa_slot(
+        &mut self,
+        tkv: &TieredKvDevice,
+        qsa: &QsaLayerDeviceWeights,
+        slot: usize,
+        addrs: (u64, u64, Option<u64>, u64, u64),
+        (k_idx, bud, rows, pos): (DevSlice, usize, i32, i32),
+        (has_idx, use_split): (bool, bool),
+    ) -> Result<(), EngineError> {
+        let (ws, rope) = (self.ws, self.rope_addrs_slot(slot));
+        dispatch_dense_qsa_attn(
+            (
+                &self.catalog,
+                &self.cfg,
+                &self.weight_arena,
+                &ws,
+                tkv.kv_quant,
+            ),
+            self.runtime.compute()?,
+            qsa,
+            addrs,
+            (k_idx, tkv.paged_bufs(qsa.qsa_idx, slot), rope),
+            (self.max_ctx, bud, rows, pos),
+            (has_idx, use_split),
+        )
+    }
+
+    fn run_verify_or_tile_qsa(
+        &mut self,
+        tkv: &mut TieredKvDevice,
+        qsa: &QsaLayerDeviceWeights,
+        (pos_start, m, vram_prefix_m, bud): (usize, usize, usize, usize),
+        (has_gate, has_idx, idx_qk_dst): (bool, bool, u64),
+    ) -> Result<(), EngineError> {
+        let (ws, qi) = (self.ws, qsa.qsa_idx);
+        let host_mig = tkv.is_host_migrated(0);
         let vram_m = if host_mig { vram_prefix_m.min(m) } else { m };
         if host_mig && vram_m > 0 {
             tkv.kv_alloc.ensure_tokens(pos_start + vram_m)?;
         }
-        let k_idx = engine.qsa_k_idx_slot(qi, 0);
+        let k_idx = self.qsa_k_idx_slot(qi, 0);
         let dense_m = if has_idx && k_idx.addr() != 0 {
             bud.saturating_sub(pos_start).min(vram_m)
         } else {
             vram_m
         };
         if dense_m > 0 {
-            let kv = tkv.paged_bufs(qi, 0);
             let addrs = (
                 ws.d_qkv.addr(),
                 ws.d_q_rot.addr(),
@@ -746,236 +693,247 @@ fn run_live_qsa_with_tkv(
                 ws.d_attn_out.addr(),
                 idx_qk_dst,
             );
-            let rope = engine.rope_addrs_slot(0);
-            dispatch_dense_qsa_attn(
-                (&engine.catalog, &engine.cfg, &engine.weight_arena, &ws, tkv.kv_quant),
-                engine.runtime.compute()?,
+            self.dispatch_dense_qsa_slot(
+                tkv,
                 qsa,
+                0,
                 addrs,
-                (k_idx, kv, rope),
-                (engine.max_ctx, bud, dense_m as i32, pos_start as i32),
+                (k_idx, bud, dense_m as i32, pos_start as i32),
                 (has_idx, true),
             )?;
         }
         if dense_m < vram_m {
             let (row, qkv_idx, _) =
-                projected_sparse_row(engine, qsa, idx_qk_dst, pos_start, dense_m..vram_m);
-            run_sparse_qsa_inner(engine, tkv, 0, qsa, (row, qkv_idx), None)?;
+                self.projected_sparse_row(qsa, idx_qk_dst, pos_start, dense_m..vram_m);
+            self.run_sparse_qsa_inner(tkv, 0, qsa, (row, qkv_idx), None)?;
         }
         if host_mig {
             if vram_m > 0 {
-                tiered_mirror_vram_kv(&mut tiered_env!(engine, tkv, 0), qi, pos_start, vram_m)?;
+                tiered_mirror_vram_kv(&mut tiered_env!(self, tkv, 0), qi, pos_start, vram_m)?;
             }
             if m > vram_m {
                 let (row, qkv_idx, hi) =
-                    projected_sparse_row(engine, qsa, idx_qk_dst, pos_start, vram_m..m);
-                run_sparse_qsa_inner(engine, tkv, 0, qsa, (row, qkv_idx), Some((hi, true)))?;
+                    self.projected_sparse_row(qsa, idx_qk_dst, pos_start, vram_m..m);
+                self.run_sparse_qsa_inner(tkv, 0, qsa, (row, qkv_idx), Some((hi, true)))?;
             }
         }
-        return dispatch_linear_or_hc_inject(
-            (&engine.catalog, &engine.weight_arena, &mut engine.ws_arena, &ws),
-            engine.runtime.compute()?,
-            ws.d_attn_out,
-            &qsa.o_proj,
-            m_i,
-            fuse_hc,
-        );
+        Ok(())
     }
 
-    // Host-migrated prefill (M > 1) path.
-    if let super::super::ExecBatch::Single {
-        slot,
-        m: rm,
-        pos_start,
-    } = batch
-    {
-        if rm > 1 && tkv.host_sparse_kv[slot].as_ref().is_some_and(|h| h.migrated) {
-            let k_idx = engine.qsa_k_idx_slot(qi, slot);
-            if rm > crate::causal_target::MAX_VERIFY_M {
-                let rope = engine.rope_addrs_slot(slot);
-                let host_kv = tkv.host_sparse_kv[slot]
-                    .as_ref()
-                    .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?
-                    .kv_bufs(Some(qi), false)?;
-                let list = engine.runtime.compute()?;
-                dispatch_qknorm_prope_kvwrite(
-                    &engine.catalog,
+    fn run_migrated_prefill_qsa(
+        &mut self,
+        tkv: &mut TieredKvDevice,
+        qsa: &QsaLayerDeviceWeights,
+        (slot, rm, pos_start, bud): (usize, usize, usize, usize),
+        (has_gate, has_idx): (bool, bool),
+    ) -> Result<(), EngineError> {
+        let (ws, qi, m_i) = (self.ws, qsa.qsa_idx, rm as i32);
+        let k_idx = self.qsa_k_idx_slot(qi, slot);
+        if rm > crate::causal_target::MAX_VERIFY_M {
+            let host_kv = tkv.host_sparse_kv[slot]
+                .as_ref()
+                .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?
+                .kv_bufs(Some(qi), false)?;
+            let (rope, list) = (self.rope_addrs_slot(slot), self.runtime.compute()?);
+            dispatch_qknorm_prope_kvwrite(
+                &self.catalog,
+                list,
+                &self.weight_arena,
+                &self.cfg,
+                (qsa.q_norm, qsa.k_norm),
+                rope,
+                (ws.d_qkv.addr(), ws.d_q_rot.addr()),
+                (host_kv, tkv.kv_quant),
+                None,
+                (m_i, pos_start as i32),
+            )?;
+            if has_idx {
+                dispatch_qsa_indexer(
+                    &self.catalog,
                     list,
-                    &engine.weight_arena,
-                    &engine.cfg,
-                    (qsa.q_norm, qsa.k_norm),
-                    rope,
-                    (ws.d_qkv.addr(), ws.d_q_rot.addr()),
-                    (host_kv, tkv.kv_quant),
-                    None,
-                    (m_i, pos_start as i32),
-                )?;
-                if has_idx {
-                    dispatch_qsa_indexer(
-                        &engine.catalog,
-                        list,
-                        &engine.cfg,
-                        &ws,
-                        qsa,
-                        (ws.d_qsa_idx_qk_f16.addr(), k_idx),
-                        (m_i, pos_start as i32, bud as i32, 0),
-                        false,
-                    )?;
-                }
-                let n_base = stage_host_sparse_layer(engine, tkv, slot, qi, pos_start, rm, has_idx)?
-                    as i32;
-                let vram_kv = tkv.paged_bufs(qi, slot);
-                dispatch_gqa_256(
-                    &engine.catalog,
-                    engine.runtime.compute()?,
-                    &engine.cfg,
-                    (vram_kv, tkv.kv_quant),
-                    (
-                        ws.d_q_rot.addr(),
-                        has_gate.then_some(ws.d_attn_gate.addr()),
-                        ws.d_attn_out.addr(),
-                        ws.d_gqa_split_scratch.addr(),
-                    ),
-                    (m_i, n_base),
-                    engine.cfg.mixer.attn_gate_type,
+                    &self.cfg,
+                    &ws,
+                    qsa,
+                    (ws.d_qsa_idx_qk_f16.addr(), k_idx),
+                    (m_i, pos_start as i32, bud as i32, 0),
                     false,
                 )?;
-            } else if slot == 0 && tkv.kv_pool.is_none() {
-                let (row, qkv_idx, hi) =
-                    projected_sparse_row(engine, qsa, ws.d_qsa_idx_qk_f16.addr(), pos_start, 0..rm);
-                run_sparse_qsa_inner(engine, tkv, 0, qsa, (row, qkv_idx), Some((hi, true)))?;
-            } else {
-                let st = qsa_row_strides(&engine.cfg);
-                for ti in 0..rm {
-                    let addrs = qsa_row_addrs(st, &ws, has_gate, None, ti);
-                    let row = SparseAttnRow {
-                        q_rot: addrs.1,
-                        gate: addrs.2,
-                        attn_out: addrs.3,
-                        pos_start: pos_start + ti,
-                        m: 1,
-                    };
-                    let hi = engine.cfg.mixer.qsa_indexer_heads > 0
-                        && qsa.idx_qk_w.addr() != 0
-                        && k_idx.addr() != 0;
-                    run_sparse_qsa_inner(
-                        engine,
-                        tkv,
-                        slot,
-                        qsa,
-                        (row, (addrs.0, addrs.4, k_idx)),
-                        Some((hi, false)),
-                    )?;
-                }
             }
-            return dispatch_linear_or_hc_inject(
-                (&engine.catalog, &engine.weight_arena, &mut engine.ws_arena, &ws),
-                engine.runtime.compute()?,
-                ws.d_attn_out,
-                &qsa.o_proj,
-                m_i,
-                (false, 0, 0),
-            );
-        }
-    }
-
-    // Standard contiguous or multi-slot batch path.
-    let st = qsa_row_strides(&engine.cfg);
-    let (iters, rows) = batch.iters_per_m();
-    for bi in 0..iters {
-        let (slot, pos) = batch.slot_pos_at(bi);
-        let addrs = qsa_row_addrs(st, &ws, has_gate, None, bi);
-        let k_idx = engine.qsa_k_idx_slot(qi, slot);
-        let host_mig = tkv.host_sparse_kv[slot].as_ref().is_some_and(|h| h.migrated);
-        if rows == 1 && (host_mig || (has_idx && k_idx.addr() != 0 && pos >= bud)) {
-            let row = SparseAttnRow {
-                q_rot: addrs.1,
-                gate: addrs.2,
-                attn_out: addrs.3,
-                pos_start: pos,
-                m: 1,
-            };
-            let hi = engine.cfg.mixer.qsa_indexer_heads > 0
-                && qsa.idx_qk_w.addr() != 0
-                && k_idx.addr() != 0;
-            run_sparse_qsa_inner(
-                engine,
-                tkv,
-                slot,
-                qsa,
-                (row, (addrs.0, addrs.4, k_idx)),
-                host_mig.then_some((hi, false)),
+            let n_base =
+                self.stage_host_sparse_layer(tkv, slot, qi, pos_start, rm, has_idx)? as i32;
+            dispatch_gqa_256(
+                &self.catalog,
+                self.runtime.compute()?,
+                &self.cfg,
+                (tkv.paged_bufs(qi, slot), tkv.kv_quant),
+                (
+                    ws.d_q_rot.addr(),
+                    has_gate.then_some(ws.d_attn_gate.addr()),
+                    ws.d_attn_out.addr(),
+                    ws.d_gqa_split_scratch.addr(),
+                ),
+                (m_i, n_base),
+                self.cfg.mixer.attn_gate_type,
+                false,
             )?;
+        } else if slot == 0 && tkv.kv_pool.is_none() {
+            let (row, qkv_idx, hi) =
+                self.projected_sparse_row(qsa, ws.d_qsa_idx_qk_f16.addr(), pos_start, 0..rm);
+            self.run_sparse_qsa_inner(tkv, 0, qsa, (row, qkv_idx), Some((hi, true)))?;
         } else {
-            let kv = tkv.paged_bufs(qi, slot);
-            let rope = engine.rope_addrs_slot(slot);
-            dispatch_dense_qsa_attn(
-                (&engine.catalog, &engine.cfg, &engine.weight_arena, &ws, tkv.kv_quant),
-                engine.runtime.compute()?,
-                qsa,
-                addrs,
-                (k_idx, kv, rope),
-                (engine.max_ctx, bud, rows, pos as i32),
-                (has_idx, use_split_gqa || iters > 1),
-            )?;
+            let st = qsa_row_strides(&self.cfg);
+            for ti in 0..rm {
+                self.run_sparse_row_m1(
+                    tkv,
+                    qsa,
+                    qsa_row_addrs(st, &ws, has_gate, None, ti),
+                    k_idx,
+                    (slot, pos_start + ti, true),
+                )?;
+            }
         }
+        Ok(())
     }
-    dispatch_linear_or_hc_inject(
-        (&engine.catalog, &engine.weight_arena, &mut engine.ws_arena, &ws),
-        engine.runtime.compute()?,
-        ws.d_attn_out,
-        &qsa.o_proj,
-        m_i,
-        fuse_hc,
-    )
-}
 
-fn stage_host_sparse_layer(
-    engine: &mut CompiledEngine,
-    tkv: &mut TieredKvDevice,
-    slot: usize,
-    qi: usize,
-    pos_start: usize,
-    rows_m: usize,
-    use_idx: bool,
-) -> Result<usize, EngineError> {
-    let d_pt = tkv.d_kv_page_tables[slot].device_addr();
-    let ws = engine.ws;
-    let pt = if slot == 0 && tkv.kv_pool.is_none() {
-        SlotPageTable::Contiguous
-    } else if let Some(pool) = tkv.kv_pool.as_mut() {
-        let stage = pool
-            .h_pt_stage
-            .get_mut(slot)
-            .ok_or(EngineError::InvalidKvPlan("KV page table slot out of range"))?;
-        SlotPageTable::Pooled {
-            pool: &mut pool.pool,
-            stage,
-            d_pt: &mut tkv.d_kv_page_tables[slot],
-            slot,
+    fn run_live_qsa_with_tkv(
+        &mut self,
+        tkv: &mut TieredKvDevice,
+        qsa: &QsaLayerDeviceWeights,
+        batch: ExecBatch<'_>,
+        replay_idx_qk: Option<DevBufMut<'_, u16>>,
+        (use_planar, use_split_gqa, target_tile, vram_prefix_m): (bool, bool, bool, usize),
+        fuse_hc: (bool, u64, i32),
+    ) -> Result<(), EngineError> {
+        let (m, ws, qi) = (batch.m(), self.ws, qsa.qsa_idx);
+        let (m_i, idx_qk_dst) = (
+            m as i32,
+            replay_idx_qk
+                .as_ref()
+                .map_or(ws.d_qsa_idx_qk_f16.addr(), DevBufMut::device_addr),
+        );
+        let is_verify_or_tile = replay_idx_qk.is_some() || target_tile;
+        let (has_gate, has_idx) = dispatch_qsa_qkv_gate_idx(
+            &self.catalog,
+            self.runtime.compute()?,
+            &self.cfg,
+            &self.weight_arena,
+            &mut self.ws_arena,
+            &ws,
+            qsa,
+            replay_idx_qk,
+            m_i,
+            use_planar && !is_verify_or_tile,
+        )?;
+        let bud = sparse_budget(&self.cfg, tkv.qsa_vram_cap_tokens);
+        if is_verify_or_tile {
+            let ExecBatch::Single { pos_start, .. } = batch else {
+                return Err(EngineError::Runtime(
+                    "target QSA verify requires Single batch".into(),
+                ));
+            };
+            self.run_verify_or_tile_qsa(
+                tkv,
+                qsa,
+                (pos_start, m, vram_prefix_m, bud),
+                (has_gate, has_idx, idx_qk_dst),
+            )?;
+            return self.run_qsa_o_proj(qsa, m_i, fuse_hc);
         }
-    } else {
-        SlotPageTable::HostSlice(tkv.kv_alloc.page_table())
-    };
-    let hsk = tkv.host_sparse_kv[slot]
-        .as_mut()
-        .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
-    let mut env = TieredKvEnv {
-        cfg: &engine.cfg,
-        kv_quant: tkv.kv_quant,
-        qsa_vram_cap_tokens: tkv.qsa_vram_cap_tokens,
-        catalog: &engine.catalog,
-        runtime: &mut engine.runtime,
-        ws_arena: &mut engine.ws_arena,
-        ev_qsa_sync: &tkv.ev_qsa_sync,
-        scratch: [ws.d_qsa_indices, ws.d_qsa_count, ws.d_mlp_out],
-        scratch_meta: (
-            ws.d_q_rot.addr().saturating_sub(ws.d_mlp_out.addr()) as usize,
-            ws.d_gqa_split_scratch.addr(),
-        ),
-        kv_layers: &mut tkv.kv_layers,
-        d_kv_page_table: d_pt,
-        hsk,
-    };
-    stage_host_sparse_kv_layer(&mut env, qi, pos_start, rows_m, use_idx, pt)
+        if let ExecBatch::Single {
+            slot,
+            m: rm,
+            pos_start,
+        } = batch
+        {
+            if rm > 1 && tkv.is_host_migrated(slot) {
+                self.run_migrated_prefill_qsa(
+                    tkv,
+                    qsa,
+                    (slot, rm, pos_start, bud),
+                    (has_gate, has_idx),
+                )?;
+                return self.run_qsa_o_proj(qsa, m_i, (false, 0, 0));
+            }
+        }
+        let (st, (iters, rows)) = (qsa_row_strides(&self.cfg), batch.iters_per_m());
+        for bi in 0..iters {
+            let (slot, pos) = batch.slot_pos_at(bi);
+            let (a, k_idx, host_mig) = (
+                qsa_row_addrs(st, &ws, has_gate, None, bi),
+                self.qsa_k_idx_slot(qi, slot),
+                tkv.is_host_migrated(slot),
+            );
+            if rows == 1 && (host_mig || (has_idx && k_idx.addr() != 0 && pos >= bud)) {
+                self.run_sparse_row_m1(tkv, qsa, a, k_idx, (slot, pos, host_mig))?;
+            } else {
+                self.dispatch_dense_qsa_slot(
+                    tkv,
+                    qsa,
+                    slot,
+                    a,
+                    (k_idx, bud, rows, pos as i32),
+                    (has_idx, use_split_gqa || iters > 1),
+                )?;
+            }
+        }
+        self.run_qsa_o_proj(qsa, m_i, fuse_hc)
+    }
+
+    fn run_sparse_row_m1(
+        &mut self,
+        tkv: &mut TieredKvDevice,
+        qsa: &QsaLayerDeviceWeights,
+        a: (u64, u64, Option<u64>, u64, u64),
+        k_idx: DevSlice,
+        (slot, pos_start, host_mig): (usize, usize, bool),
+    ) -> Result<(), EngineError> {
+        let row = super::super::args!(SparseAttnRow; q_rot: a.1, gate: a.2, attn_out: a.3, pos_start: pos_start, m: 1);
+        let hi =
+            self.cfg.mixer.qsa_indexer_heads > 0 && qsa.idx_qk_w.addr() != 0 && k_idx.addr() != 0;
+        self.run_sparse_qsa_inner(
+            tkv,
+            slot,
+            qsa,
+            (row, (a.0, a.4, k_idx)),
+            host_mig.then_some((hi, false)),
+        )
+    }
+
+    fn stage_host_sparse_layer(
+        &mut self,
+        tkv: &mut TieredKvDevice,
+        slot: usize,
+        qi: usize,
+        pos_start: usize,
+        rows_m: usize,
+        use_idx: bool,
+    ) -> Result<usize, EngineError> {
+        let d_pt = tkv.d_kv_page_tables[slot].device_addr();
+        let pt = if slot == 0 && tkv.kv_pool.is_none() {
+            SlotPageTable::Contiguous
+        } else if let Some(pool) = tkv.kv_pool.as_mut() {
+            let stage = pool
+                .h_pt_stage
+                .get_mut(slot)
+                .ok_or(EngineError::InvalidKvPlan(
+                    "KV page table slot out of range",
+                ))?;
+            SlotPageTable::Pooled {
+                pool: &mut pool.pool,
+                stage,
+                d_pt: &mut tkv.d_kv_page_tables[slot],
+                slot,
+            }
+        } else {
+            SlotPageTable::HostSlice(tkv.kv_alloc.page_table())
+        };
+        stage_host_sparse_kv_layer(
+            &mut tiered_env!(self, tkv, slot, d_pt),
+            qi,
+            pos_start,
+            rows_m,
+            use_idx,
+            pt,
+        )
+    }
 }

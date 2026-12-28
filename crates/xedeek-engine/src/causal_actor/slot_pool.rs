@@ -27,7 +27,8 @@ use crate::spec_driver::SpecContinuation;
 use crate::EngineError;
 
 /// Maximum prompt tokens prefilled per chunk when interleaving prefill with active decode slots.
-pub const CB_PREFILL_CHUNK_M: usize = 256;
+/// Default continuous-batching prefill chunk size (re-exported from `causal_target`).
+pub use crate::causal_target::CB_PREFILL_CHUNK_M;
 
 /// One active slot's input for a batched `M = B` decode step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -13,8 +13,7 @@ use xedeek_hf::mflashkv::MFlashKvOverlay;
 use xedeek_hf::{
     concat_packed_linears, load_deinterleaved_q_gate, load_dynamic_hc, load_fused_qkv, load_linear,
     load_moe_experts_layer, load_tensor_f16_bytes, precision::dense_targets, probe_linear_dtype,
-    probe_qkv_dtype, require_packed_experts, DynamicHcPacked, HfDirManifest, HfDynamicHcMeta,
-    SafetensorsLoader,
+    probe_qkv_dtype, require_packed_experts, HfDirManifest, HfDynamicHcMeta, SafetensorsLoader,
 };
 use xedeek_l0::{
     DeviceArena, DeviceBuffer, EventPool, ImmediateList, KernelCatalog, KernelUnit, L0Context,
@@ -31,7 +30,7 @@ use crate::kv::tiered::host_sparse::{
     alloc_host_sparse_kv_slot, host_sparse_kv_vram_cap_for_layers, FlashNextKvPool,
     HostSparseKvPlan,
 };
-use crate::kv::tiered::qsa_cold_pool::validate_zero_host_spill_dir;
+use crate::kv::validate_zero_host_spill_dir;
 use crate::kv::PrefillPlan;
 use crate::linear_dispatch::WeightQuant;
 use crate::model_loader::flash_budget::{
@@ -56,7 +55,7 @@ use crate::EngineError;
 use super::super::ops::dhc::{
     DynamicHcDeviceWeights, HcLayerWeights, PackedMoeLayerWeights, PrefillParityMode,
 };
-use super::super::ops::mtp_verify::BatchDecodeScratch;
+use super::super::ops::dhc_exec::BatchDecodeScratch;
 use super::super::ops::qsa::{QsaLayerDeviceWeights, TieredKvDevice};
 use super::super::{
     alloc_dhc_workspace, args, ChannelMixerWeights, CompiledKvStore, CompiledLayerWeights,
@@ -137,31 +136,6 @@ pub(crate) fn validate_dhc_zero_host_kv(
     Ok(Some(dir.to_path_buf()))
 }
 
-pub(crate) fn upload_dhc_packed_pass(
-    p: &mut WeightPass<'_>,
-    packed: &DynamicHcPacked,
-    hc_norm: DevSlice,
-    hidden: usize,
-) -> Result<DynamicHcDeviceWeights, EngineError> {
-    let (quant, hc_h) = (WeightQuant::from_tensor_dtype(packed.dtype)?, 4 * hidden);
-    Ok(DynamicHcDeviceWeights {
-        active: true,
-        quant,
-        lowrank: packed.lowrank as i32,
-        up_k_pad: packed.up_k_pad as i32,
-        hc_norm,
-        down: p.raw_linear(
-            quant,
-            packed.lowrank,
-            hc_h,
-            &packed.down_qw,
-            &packed.down_sc,
-        )?,
-        up: p.raw_linear(quant, hc_h, packed.up_k_pad, &packed.up_qw, &packed.up_sc)?,
-        inject_w: p.opt_slice(packed.inject_f16.as_deref())?,
-    })
-}
-
 pub(crate) fn load_dhc_pass(
     p: &mut WeightPass<'_>,
     rel: &str,
@@ -173,34 +147,17 @@ pub(crate) fn load_dhc_pass(
     if quant == WeightQuant::F16 {
         if !meta.lowrank.is_multiple_of(64) {
             return Err(EngineError::InvalidInput(format!(
-                "native DHC requires a multiple of 64 channels (got {})",
+                "native DHC lowrank {} not multiple of 64",
                 meta.lowrank
             )));
         }
-        return Ok(DynamicHcDeviceWeights {
-            active: true,
-            quant,
-            lowrank: meta.lowrank as i32,
-            up_k_pad: meta.up_k_pad as i32,
-            hc_norm,
-            down: p.linear_probed(
-                &format!("{rel}.input_mix_weight_down"),
-                meta.dtype,
-                meta.lowrank,
-                hc_h,
-            )?,
-            up: p.linear_probed(
-                &format!("{rel}.input_mix_weight_up"),
-                meta.dtype,
-                hc_h,
-                meta.lowrank,
-            )?,
-            inject_w: p.f16_if(
-                meta.has_inject,
-                &format!("{rel}.block_inject_weight.weight"),
-                4 * hc_h,
-            )?,
-        });
+        return Ok(
+            args!(DynamicHcDeviceWeights; active: true, quant: quant, lowrank: meta.lowrank as i32,
+            up_k_pad: meta.up_k_pad as i32, hc_norm: hc_norm,
+            down: p.linear_probed(&format!("{rel}.input_mix_weight_down"), meta.dtype, meta.lowrank, hc_h)?,
+            up: p.linear_probed(&format!("{rel}.input_mix_weight_up"), meta.dtype, hc_h, meta.lowrank)?,
+            inject_w: p.f16_if(meta.has_inject, &format!("{rel}.block_inject_weight.weight"), 4 * hc_h)?),
+        );
     }
     if !p.is_upload() {
         for bytes in [
@@ -215,58 +172,58 @@ pub(crate) fn load_dhc_pass(
         return Ok(DynamicHcDeviceWeights::default());
     }
     let key = p.key(rel);
-    let mut packed = load_dynamic_hc(
+    let mut pk = load_dynamic_hc(
         p.loader()?,
         &key,
         quant == WeightQuant::Q8G128,
         meta.has_inject,
     )?;
     if !meta.has_inject {
-        packed.inject_f16 = None;
+        pk.inject_f16 = None;
     }
-    upload_dhc_packed_pass(p, &packed, hc_norm, hidden)
+    let pq = WeightQuant::from_tensor_dtype(pk.dtype)?;
+    Ok(
+        args!(DynamicHcDeviceWeights; active: true, quant: pq, lowrank: pk.lowrank as i32,
+        up_k_pad: pk.up_k_pad as i32, hc_norm: hc_norm,
+        down: p.raw_linear(pq, pk.lowrank, hc_h, &pk.down_qw, &pk.down_sc)?,
+        up: p.raw_linear(pq, hc_h, pk.up_k_pad, &pk.up_qw, &pk.up_sc)?,
+        inject_w: p.opt_slice(pk.inject_f16.as_deref())?),
+    )
 }
 
-#[derive(Clone, Copy)]
-enum ConcatPlan {
-    Empty,
-    Concat(usize, usize),
-    Separate(DevSlice, DevSlice),
-}
+type AuxPlan = Result<(usize, usize), (DevSlice, DevSlice)>;
 
-impl ConcatPlan {
-    fn is_concat(self) -> bool {
-        matches!(self, Self::Concat(..))
-    }
-
-    fn resolve(self, base_w: DevSlice, base_s: DevSlice) -> (DevSlice, DevSlice) {
-        match self {
-            Self::Concat(ow, os) => (base_w.offset_bytes(ow), base_s.offset_bytes(os)),
-            Self::Separate(w, s) => (w, s),
-            Self::Empty => (DevSlice::null(), DevSlice::null()),
-        }
-    }
-}
-
-fn plan_qsa_aux_proj(
+fn plan_qsa_aux(
     p: &mut WeightPass<'_>,
     key: &str,
     (rows, h): (usize, usize),
-    (qkv_dt, fallback, allow_concat): (TensorDType, TensorDType, bool),
+    (qkv_dt, fb, allow_concat): (TensorDType, TensorDType, bool),
     (cw, cs): (&mut usize, &mut usize),
-) -> Result<ConcatPlan, EngineError> {
-    let dt = probe_linear_dtype(p.loader()?, key, fallback);
+) -> Result<AuxPlan, EngineError> {
+    let dt = probe_linear_dtype(p.loader()?, key, fb);
     let q = WeightQuant::from_tensor_dtype(dt)?;
     let (wb, sb) = (q.qweight_bytes(rows, h), q.scale_bytes(rows, h));
     if allow_concat && qkv_dt == TensorDType::W4A16G128 && dt == qkv_dt {
         let off = (*cw, *cs);
         (*cw, *cs) = (*cw + wb, *cs + sb);
-        Ok(ConcatPlan::Concat(off.0, off.1))
+        Ok(Ok(off))
     } else {
-        Ok(ConcatPlan::Separate(p.alloc_slice(wb)?, p.alloc_slice(sb)?))
+        Ok(Err((p.alloc_slice(wb)?, p.alloc_slice(sb)?)))
     }
 }
 
+fn resolve_aux(o: Option<AuxPlan>, bw: DevSlice, bs: DevSlice) -> (bool, DevSlice, DevSlice) {
+    match o {
+        Some(Ok((ow, os))) => (true, bw.offset_bytes(ow), bs.offset_bytes(os)),
+        Some(Err((w, s))) => (false, w, s),
+        None => (false, DevSlice::null(), DevSlice::null()),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single two-pass QSA QKV/gate/indexer weight layout + upload"
+)]
 pub(crate) fn load_qsa_layer_pass(
     p: &mut WeightPass<'_>,
     cfg: &ModelConfig,
@@ -292,45 +249,43 @@ pub(crate) fn load_qsa_layer_pass(
         qkv_q.scale_bytes(cfg.qkv_dim() as usize, h),
     );
     let has_gate = cfg.mixer.attn_gate_type != xedeek_core::AttnGateType::None;
-    let gate_plan = if has_gate {
-        plan_qsa_aux_proj(p, &qp, (q_dim, h), (qkv_dt, fb, true), (&mut cw, &mut cs))?
-    } else {
-        ConcatPlan::Empty
-    };
+    let gp = has_gate
+        .then(|| plan_qsa_aux(p, &qp, (q_dim, h), (qkv_dt, fb, true), (&mut cw, &mut cs)))
+        .transpose()?;
     let idx_p = p.key("self_attn.indexer.index_qk_proj").into_owned();
     let has_idx = allow_idx
         && cfg.mixer.qsa_indexer_heads > 0
         && ["weight", "qweight", "weight_packed"]
             .iter()
             .any(|s| loader.has(&format!("{idx_p}.{s}")));
-    let idx_plan = if has_idx {
-        let rows = ((cfg.mixer.qsa_indexer_heads + 1) * cfg.mixer.qsa_indexer_head_dim) as usize;
-        let allow = !has_gate || gate_plan.is_concat();
-        plan_qsa_aux_proj(
-            p,
-            &idx_p,
-            (rows, h),
-            (qkv_dt, fb, allow),
-            (&mut cw, &mut cs),
-        )?
-    } else {
-        ConcatPlan::Empty
-    };
+    let ip = has_idx
+        .then(|| {
+            let rows =
+                ((cfg.mixer.qsa_indexer_heads + 1) * cfg.mixer.qsa_indexer_head_dim) as usize;
+            plan_qsa_aux(
+                p,
+                &idx_p,
+                (rows, h),
+                (qkv_dt, fb, gp.is_none_or(|g| g.is_ok())),
+                (&mut cw, &mut cs),
+            )
+        })
+        .transpose()?;
     let (qkv_w, qkv_s) = (p.alloc_slice(cw)?, p.alloc_slice(cs)?);
-    let (gate_w, gate_s) = gate_plan.resolve(qkv_w, qkv_s);
-    let (idx_qk_w, idx_qk_s) = idx_plan.resolve(qkv_w, qkv_s);
+    let ((gate_concat, gate_w, gate_s), (idx_concat, idx_qk_w, idx_qk_s)) =
+        (resolve_aux(gp, qkv_w, qkv_s), resolve_aux(ip, qkv_w, qkv_s));
     let mut out = QsaLayerDeviceWeights {
         qsa_idx,
         qkv_quant: qkv_q,
         qkv_w,
         qkv_s,
-        gate_concat: gate_plan.is_concat(),
+        gate_concat,
         gate_w,
         gate_s,
-        idx_concat: idx_plan.is_concat(),
+        idx_concat,
         idx_qk_w,
         idx_qk_s,
-        ..QsaLayerDeviceWeights::default()
+        ..Default::default()
     };
     if p.is_upload() {
         let (qkv_p, gate_p) = if has_gate {
@@ -342,9 +297,14 @@ pub(crate) fn load_qsa_layer_pass(
                 fb,
                 fp8,
             )?;
-            let kl = load_linear(loader, &kp, fb, fp8)?;
-            let vl = load_linear(loader, &vp, fb, fp8)?;
-            (concat_packed_linears(&[qo, kl, vl])?, Some(g))
+            (
+                concat_packed_linears(&[
+                    qo,
+                    load_linear(loader, &kp, fb, fp8)?,
+                    load_linear(loader, &vp, fb, fp8)?,
+                ])?,
+                Some(g),
+            )
         } else {
             (load_fused_qkv(loader, &qp, &kp, &vp, fb, fp8)?, None)
         };
@@ -369,9 +329,18 @@ pub(crate) fn load_qsa_layer_pass(
         out.idx_k_norm = p.norm("self_attn.indexer.k_layernorm.weight", true, ihd)?;
         out.idx_wt = p.slice(&vec![1.0f32; ih])?;
     }
-    let (qn_k, kn_k) = ("self_attn.q_norm.weight", "self_attn.k_norm.weight");
-    out.q_norm = p.norm_if(loader.has(&p.key(qn_k)), qn_k, true, hd)?;
-    out.k_norm = p.norm_if(loader.has(&p.key(kn_k)), kn_k, true, hd)?;
+    out.q_norm = p.norm_if(
+        loader.has(&p.key("self_attn.q_norm.weight")),
+        "self_attn.q_norm.weight",
+        true,
+        hd,
+    )?;
+    out.k_norm = p.norm_if(
+        loader.has(&p.key("self_attn.k_norm.weight")),
+        "self_attn.k_norm.weight",
+        true,
+        hd,
+    )?;
     out.o_proj = p.linear_probed("self_attn.o_proj", fb, h, q_dim)?;
     Ok(out)
 }
@@ -410,19 +379,17 @@ fn load_hc_weights(
 fn alloc_tiered_kv_device(
     cfg: &ModelConfig,
     num_kv_layers: usize,
-    ctx: &L0Context,
-    list: &mut ImmediateList,
-    max_ctx: usize,
-    spill_root: &Path,
+    (ctx, list): (&L0Context, &mut ImmediateList),
+    (max_ctx, spill_root): (usize, &Path),
     opts: &CompiledLoadOptions,
     mflashkv_overlay: Option<Arc<MFlashKvOverlay>>,
 ) -> Result<(TieredKvDevice, Option<BatchDecodeScratch>), EngineError> {
     let n_slots = opts.max_batch_size.clamp(1, MAX_COMPILED_BATCH_SIZE);
-    let vram_cap_floor = host_sparse_kv_vram_cap_for_layers(num_kv_layers);
+    let floor = host_sparse_kv_vram_cap_for_layers(num_kv_layers);
     let (plan_ctx, host_sparse) = if opts.zero_host_kv {
-        (max_ctx.min(vram_cap_floor), false)
+        (max_ctx.min(floor), false)
     } else {
-        (max_ctx, max_ctx > vram_cap_floor)
+        (max_ctx, max_ctx > floor)
     };
     let plan = HostSparseKvPlan::plan_with_layers(cfg, num_kv_layers, plan_ctx, host_sparse)?;
     let (vl, dev) = (plan.vram_layout, |n| DeviceBuffer::alloc_aligned(ctx, n));
@@ -430,15 +397,9 @@ fn alloc_tiered_kv_device(
         vl.data_bytes_per_layer * n_slots,
         vl.scale_elems_per_layer * 2 * n_slots,
     );
-    let mut kv_layers = Vec::with_capacity(vl.num_kv_layers);
-    for _ in 0..vl.num_kv_layers {
-        kv_layers.push(QsaLayerKvBuffers {
-            k_pages: dev(db)?,
-            v_pages: dev(db)?,
-            k_scales: dev(sb)?,
-            v_scales: dev(sb)?,
-        });
-    }
+    let kv_layers: Vec<_> = (0..vl.num_kv_layers)
+        .map(|_| Ok(args!(QsaLayerKvBuffers; k_pages: dev(db)?, v_pages: dev(db)?, k_scales: dev(sb)?, v_scales: dev(sb)?)))
+        .collect::<Result<_, EngineError>>()?;
     let pt_vals: Vec<i32> = (0..vl.max_pages as i32).collect();
     let pt_b: &[u8] = cast_slice(&pt_vals);
     let mut pt_stage = PinnedHostBuffer::alloc_aligned(ctx, pt_b.len())?;
@@ -471,26 +432,17 @@ fn alloc_tiered_kv_device(
     if !plan.host_sparse_kv {
         list.synchronize()?;
     }
-    let kv_alloc = KvSlotAllocator::new(vl.max_pages)?;
     let kv_pool = (n_slots > 1)
         .then(|| FlashNextKvPool::new(ctx, vl.max_pages * n_slots, vl.max_pages, n_slots))
         .transpose()?;
     let batch_scratch = (n_slots > 1)
         .then(|| BatchDecodeScratch::alloc(ctx, n_slots * GPU_VERIFY_TOPK * 4))
         .transpose()?;
-    let ev_pool = EventPool::new(ctx, 1)?;
     Ok((
-        TieredKvDevice {
-            kv_layers,
-            kv_quant: KvQuantMode::Q8_0,
-            qsa_vram_cap_tokens: plan.vram_cap_tokens,
-            kv_alloc,
-            kv_pool,
-            d_kv_page_tables,
-            host_sparse_kv,
-            mflashkv_overlay,
-            ev_qsa_sync: ev_pool.create_event()?,
-        },
+        args!(TieredKvDevice; kv_layers: kv_layers, kv_quant: KvQuantMode::Q8_0,
+            qsa_vram_cap_tokens: plan.vram_cap_tokens, kv_alloc: KvSlotAllocator::new(vl.max_pages)?,
+            kv_pool: kv_pool, d_kv_page_tables: d_kv_page_tables, host_sparse_kv: host_sparse_kv,
+            mflashkv_overlay: mflashkv_overlay, ev_qsa_sync: EventPool::new(ctx, 1)?.create_event()?),
         batch_scratch,
     ))
 }
@@ -557,43 +509,38 @@ pub(super) fn load_dhc_parts(
         cfg.moe.moe_intermediate_size as usize,
         cfg.moe.num_experts as usize,
     );
-    let lm_q = WeightQuant::from_tensor_dtype(man.lm_head_dtype)?;
-    let (gu_q, dn_q) = (
+    let (lm_q, gu_q, dn_q) = (
+        WeightQuant::from_tensor_dtype(man.lm_head_dtype)?,
         ExpertQuant::from_tensor_dtype(man.gu_dtype)?,
         ExpertQuant::from_tensor_dtype(man.dn_dtype)?,
     );
-    let lens = ExpertByteLens::compute(gu_q, dn_q, h, inter);
-    let dhc_summary = summarize_manifest_dhc(&man)?;
-    let (ple_mode, ple_q) = match man.ple_meta.as_ref() {
-        Some(pm) => (true, WeightQuant::from_tensor_dtype(pm.proj_dtype)?),
-        None => (false, WeightQuant::W4A16G128),
-    };
+    let (lens, dhc_sum) = (
+        ExpertByteLens::compute(gu_q, dn_q, h, inter),
+        summarize_manifest_dhc(&man)?,
+    );
+    let (ple_mode, ple_q) = man
+        .ple_meta
+        .as_ref()
+        .map_or(Ok((false, WeightQuant::W4A16G128)), |pm| {
+            Ok::<_, EngineError>((true, WeightQuant::from_tensor_dtype(pm.proj_dtype)?))
+        })?;
     let vram_cap_bytes = device_vram_cap(
         lc.ctx.device_info().total_vram_bytes,
         crate::policy::DEFAULT_VRAM_HEADROOM_BYTES,
         lc.opts.vram_cap_bytes,
         lc.opts.vram_extra_reserve_bytes,
     );
-    let num_gdn = (0..nl).filter(|&l| cfg.is_gdn_layer(l as u32)).count();
-    let num_qsa = nl.saturating_sub(num_gdn);
+    let num_qsa = nl - (0..nl).filter(|&l| cfg.is_gdn_layer(l as u32)).count();
     let hot_cap = if let Some(c) = lc.opts.hot_experts_per_layer {
         c.min(num_e)
     } else {
-        let bp = VramBudgetParams {
-            max_ctx: lc.max_ctx,
-            lm_head_quant: lm_q,
-            gu_dtype: man.gu_dtype,
-            dn_dtype: man.dn_dtype,
-            has_dynamic_hc: dhc_summary.has_dynamic_hc,
-            dhc_quant: dhc_summary.representative_quant,
-            dhc_lowrank: dhc_summary.max_lowrank,
-            dhc_up_k_pad: dhc_summary.max_up_k_pad,
-            ple_mode,
-            ple_proj_quant: ple_q,
+        let bp = args!(VramBudgetParams; max_ctx: lc.max_ctx, lm_head_quant: lm_q,
+            gu_dtype: man.gu_dtype, dn_dtype: man.dn_dtype, has_dynamic_hc: dhc_sum.has_dynamic_hc,
+            dhc_quant: dhc_sum.representative_quant, dhc_lowrank: dhc_sum.max_lowrank,
+            dhc_up_k_pad: dhc_sum.max_up_k_pad, ple_mode: ple_mode, ple_proj_quant: ple_q,
             host_sparse_kv: lc.max_ctx > host_sparse_kv_vram_cap_for_layers(num_qsa),
             effective_vram_cap_bytes: vram_cap_bytes as usize,
-            dhc_weights_bytes_override: Some(dhc_summary.total_weight_bytes),
-        };
+            dhc_weights_bytes_override: Some(dhc_sum.total_weight_bytes));
         estimate_vram_budget_slots(
             cfg,
             &bp,
@@ -613,7 +560,7 @@ pub(super) fn load_dhc_parts(
     let persisted_counts = persisted.as_ref().and_then(|p| p.counts_by_eid.as_deref());
     let layer_hot_caps =
         plan_nonuniform_hot_caps(cfg, hot_cap, lc.opts.nonuniform_slots, persisted_counts)?;
-    let per_layer_hot_capacity = if layer_hot_caps.iter().any(|&c| c as usize != hot_cap) {
+    let per_layer = if layer_hot_caps.iter().any(|&c| c as usize != hot_cap) {
         layer_hot_caps.clone()
     } else {
         Vec::new()
@@ -622,7 +569,7 @@ pub(super) fn load_dhc_parts(
         num_layers: nl as u32,
         num_experts: cfg.moe.num_experts,
         hot_capacity: hot_cap as u32,
-        per_layer_hot_capacity,
+        per_layer_hot_capacity: per_layer,
         max_swaps_per_rebalance: 2,
         ..Default::default()
     })?;
@@ -644,16 +591,10 @@ pub(super) fn load_dhc_parts(
             pm.shards.iter().map(|s| s.row_count).sum(),
         )
     });
-    let host_plan = HostMemoryPlan::plan(&HostMemoryInput {
-        total_cold_bytes: tot_cold,
-        ple_quant: lc.opts.ple_quant,
-        ple_bytes: ple_b,
-        ple_dim,
-        ple_total_rows: ple_rows,
-        avail_ram_bytes: host_mem_available_bytes(),
-        avail_disk_bytes: fs_available_bytes(&spill_dir),
-        cold_backing_override: lc.opts.cold_expert_backing,
-    });
+    let host_plan = HostMemoryPlan::plan(&args!(HostMemoryInput; total_cold_bytes: tot_cold,
+        ple_quant: lc.opts.ple_quant, ple_bytes: ple_b, ple_dim: ple_dim, ple_total_rows: ple_rows,
+        avail_ram_bytes: host_mem_available_bytes(), avail_disk_bytes: fs_available_bytes(&spill_dir),
+        cold_backing_override: lc.opts.cold_expert_backing));
     let cold_spill =
         (host_plan.cold_backing == ColdExpertBacking::TmpFileMmap).then_some(spill_dir.as_path());
     let indirect = man.has_embedded_mtp
@@ -662,21 +603,20 @@ pub(super) fn load_dhc_parts(
         && cold_spill.is_none()
         && !layer_hot_caps.contains(&0)
         && layer_hot_caps.iter().any(|&c| c < cfg.moe.num_experts);
-    let prefill_plan = resolve_prefill_plan(
-        lc.opts.prefill_parity,
-        indirect,
-        lc.max_slots,
-        lc.chunk_m,
-    )?;
+    let prefill_plan =
+        resolve_prefill_plan(lc.opts.prefill_parity, indirect, lc.max_slots, lc.chunk_m)?;
     if indirect {
         catalog.require_indirect_moe()?;
     }
 
-    let root = man
-        .layer_prefix
-        .strip_suffix("layers.")
-        .unwrap_or("model.");
-    let final_norm_key = if man.final_dhc.is_some() {
+    let (mut layers, mut dhc_hc, mut banks, mut slots) = (
+        Vec::with_capacity(nl),
+        Vec::with_capacity(nl),
+        Vec::with_capacity(nl),
+        Vec::with_capacity(nl * num_e),
+    );
+    let root = man.layer_prefix.strip_suffix("layers.").unwrap_or("model.");
+    let fn_key = if man.final_dhc.is_some() {
         format!("{root}hyper_connection_mixer.hc_norm.weight")
     } else {
         format!("{root}norm.weight")
@@ -692,7 +632,7 @@ pub(super) fn load_dhc_parts(
         man.fp8_block_size,
         |p| {
             let fn_s = p.norm(
-                &final_norm_key,
+                &fn_key,
                 true,
                 if man.final_dhc.is_some() { 4 * h } else { h },
             )?;
@@ -728,12 +668,10 @@ pub(super) fn load_dhc_parts(
                 })
                 .transpose()?
                 .flatten();
-            let (mut layers, mut dhc_hc, mut banks, mut slots) = (
-                Vec::with_capacity(nl),
-                Vec::with_capacity(nl),
-                Vec::with_capacity(nl),
-                Vec::with_capacity(nl * num_e),
-            );
+            layers.clear();
+            dhc_hc.clear();
+            banks.clear();
+            slots.clear();
             let (mut gdn_seq, mut qsa_seq) = (0usize, 0usize);
             for (l, &cap) in layer_hot_caps.iter().enumerate() {
                 let lp = format!("{}{l}", man.layer_prefix);
@@ -756,12 +694,7 @@ pub(super) fn load_dhc_parts(
                     )?;
                     let tm = if cfg.is_gdn_layer(l as u32) {
                         gdn_seq += 1;
-                        TokenMixerWeights::Gdn(load_gdn_layer_pass(
-                            p,
-                            cfg,
-                            fallback,
-                            gdn_seq - 1,
-                        )?)
+                        TokenMixerWeights::Gdn(load_gdn_layer_pass(p, cfg, fallback, gdn_seq - 1)?)
                     } else {
                         qsa_seq += 1;
                         TokenMixerWeights::Qsa(load_qsa_layer_pass(
@@ -785,45 +718,34 @@ pub(super) fn load_dhc_parts(
                     retain_cold_when_full: true,
                     ..RoutedExpertPassSpec::new(num_e, h, cap as usize, (gu_q, dn_q), lens)
                 };
-                let seed = ExpertSeedPolicy::Residency {
-                    residency: &mut residency,
-                    moe_layer_idx: l,
-                    router_w_f16: &rw_b,
-                    router_bias: rb_v.as_deref(),
-                    persisted: persisted.as_ref(),
-                    identity_if_full: false,
-                };
-                let (hot, bank) = load_routed_experts_pass(p, &spec, seed, Some(&mut slots), || {
-                    Ok(load_moe_experts_layer(
-                        loader,
-                        &man.layer_prefix,
-                        l,
-                        num_e,
-                        inter,
-                        h,
-                        man.moe_quant,
-                        man.fp8_block_size,
-                    )?)
-                })?;
+                let seed = args!(ExpertSeedPolicy::Residency; residency: &mut residency, moe_layer_idx: l,
+                router_w_f16: &rw_b, router_bias: rb_v.as_deref(), persisted: persisted.as_ref(), identity_if_full: false);
+                let (hot, bank) =
+                    load_routed_experts_pass(p, &spec, seed, Some(&mut slots), || {
+                        Ok(load_moe_experts_layer(
+                            loader,
+                            &man.layer_prefix,
+                            l,
+                            num_e,
+                            inter,
+                            h,
+                            man.moe_quant,
+                            man.fp8_block_size,
+                        )?)
+                    })?;
                 banks.extend(bank);
                 dhc_hc.push([ahc, mhc]);
-                layers.push(CompiledLayerWeights {
-                    token_mixer: tm,
-                    channel_mixer: ChannelMixerWeights::PackedMoe(PackedMoeLayerWeights {
-                        router_w: rw,
-                        router_bias: rb,
-                        shared_expert: sh,
-                        hot_experts: hot,
-                    }),
-                });
+                layers.push(args!(CompiledLayerWeights; token_mixer: tm,
+                channel_mixer: ChannelMixerWeights::PackedMoe(args!(PackedMoeLayerWeights;
+                    router_w: rw, router_bias: rb, shared_expert: sh, hot_experts: hot))));
             }
-            Ok((fn_s, lm_w, mh_s, fdhc, layers, dhc_hc, banks, slots, ple_st))
+            Ok((fn_s, lm_w, mh_s, fdhc, ple_st))
         },
     )?;
     if tp.need_f16_dense || lm_q == WeightQuant::F16 {
         catalog.hot_kernel(xedeek_l0::HotKernel::DenseF16)?;
     }
-    let (fn_s, lm_w, mh_s, fdhc, layers, dhc_hc, banks, slots, ple_st) = tp.value;
+    let (fn_s, lm_w, mh_s, fdhc, ple_st) = tp.value;
     let embed_tokens_f16 = load_tensor_f16_bytes(loader, embed_key)?.1;
     let nvfp4_seq = tp
         .need_nvfp4_seq
@@ -834,10 +756,8 @@ pub(super) fn load_dhc_parts(
     let (tkv, mut batch_scratch) = alloc_tiered_kv_device(
         cfg,
         num_qsa,
-        lc.ctx,
-        list,
-        lc.max_ctx,
-        &spill_dir,
+        (lc.ctx, list),
+        (lc.max_ctx, &spill_dir),
         lc.opts,
         mflashkv_overlay,
     )?;
@@ -854,25 +774,13 @@ pub(super) fn load_dhc_parts(
         cfg,
         lc.ctx,
         list,
-        WorkspaceAllocConfig {
-            max_ctx: lc.max_ctx,
-            dhc_lowrank: dhc_summary.max_lowrank,
-            dhc_up_k: dhc_summary.max_up_k_pad,
-            pcie_miss_cap,
-            expert_bytes: lens.as_bytes_array(),
-            need_qkv_planar: tp.need_qkv_planar,
-            nvfp4_gu: gu_q == ExpertQuant::Nvfp4G16,
-            nvfp4_dn: dn_q == ExpertQuant::Nvfp4G16,
-        },
+        args!(WorkspaceAllocConfig; max_ctx: lc.max_ctx, dhc_lowrank: dhc_sum.max_lowrank,
+            dhc_up_k: dhc_sum.max_up_k_pad, pcie_miss_cap: pcie_miss_cap,
+            expert_bytes: lens.as_bytes_array(), need_qkv_planar: tp.need_qkv_planar,
+            nvfp4_gu: gu_q == ExpertQuant::Nvfp4G16, nvfp4_dn: dn_q == ExpertQuant::Nvfp4G16),
     )?;
-    let moe_cfg = MoeExecConfig::from_model_cfg(
-        cfg,
-        hot_cap,
-        (gu_q, dn_q),
-        lc.chunk_m,
-        lc.opts.enable_eplb,
-    );
-    let weight_vram_bytes = tp.arena.total_allocated_bytes() as u64;
+    let moe_cfg =
+        MoeExecConfig::from_model_cfg(cfg, hot_cap, (gu_q, dn_q), lc.chunk_m, lc.opts.enable_eplb);
     let moe = MoeExecutor::new_packed(
         lc.ctx,
         list,
@@ -896,7 +804,7 @@ pub(super) fn load_dhc_parts(
     let step_bytes = PrecomputedStepBytes::compute(
         cfg,
         KvQuantMode::Q8_0,
-        weight_vram_bytes,
+        tp.arena.total_allocated_bytes() as u64,
         gdn_state_bytes_slot0,
         tkv.qsa_vram_cap_tokens,
         &layer_hot_caps,

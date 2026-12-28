@@ -123,3 +123,14 @@ impl PrefixCacheProbe {
         best
     }
 }
+
+impl crate::causal_target::PrefixMatchProbe for PrefixCacheProbe {
+    fn match_len(
+        &self,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+        need_logits: bool,
+    ) -> usize {
+        Self::match_len(self, prompt_ids, multimodal_spans, need_logits)
+    }
+}

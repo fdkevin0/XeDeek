@@ -1,11 +1,11 @@
 //! Generic causal GPU actor (`ManagedCausalEngine`) and shared DFlash2 speculative
 //! decoding helpers for all [`CompiledEngine`] architectures.
 
-pub mod causal_engine;
-pub(crate) mod slot_pool;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod actor_tests;
+pub mod causal_engine;
+pub(crate) mod slot_pool;
 
 use std::path::Path;
 use std::time::Instant;
@@ -28,6 +28,7 @@ use crate::policy::{
     AdaptiveKController, ChainLookupIndex, DraftStepSampler, PromptLookupIndex,
 };
 use crate::prefix_cache::PrefixCacheStats;
+use crate::qwen4_mtp::spec_decode::SpeculativeDecoder;
 use crate::spec_driver::{
     clamp_spec_max_k, copy_recent_window, decode_target_only, initial_recent, new_sampler,
     run_spec_loop, CommitAccounting, DraftRoundCtx, DraftedBurst, RoundPolicy, RoundReport,
@@ -61,14 +62,23 @@ impl CompiledRunner {
         let opts_owned = opts.clone();
         let draft_buf = draft_path.map(Path::to_path_buf);
         Self::spawn_with_init(move || {
-            let engine = CompiledEngine::load_with_qwen4_mtp(
-                &model_buf,
-                &opts_owned,
-                draft_buf.as_deref(),
-                spec_cfg,
-            )?;
+            if draft_buf.is_some() {
+                xedeek_hf::precision::require_w4_draft(opts_owned.weight_precision)?;
+            }
+            let mut engine = CompiledEngine::load(&model_buf, &opts_owned)?;
+            let custom_spec: Option<
+                Box<dyn crate::causal_target::CustomSpecRunner<CompiledEngine>>,
+            > = if let Some(dp) = draft_buf.as_deref() {
+                Some(Box::new(SpeculativeDecoder::new(
+                    &mut engine,
+                    dp,
+                    spec_cfg,
+                )?))
+            } else {
+                None
+            };
             engine.pin_caller_thread();
-            Ok((engine, None))
+            Ok((engine, None, custom_spec))
         })
     }
 
@@ -91,7 +101,7 @@ impl CompiledRunner {
                 &opts_owned,
             )?;
             engine.pin_caller_thread();
-            Ok((engine, None))
+            Ok((engine, None, None))
         })
     }
 
@@ -111,7 +121,7 @@ impl CompiledRunner {
             let (target, dflash2) =
                 CompiledEngine::load_with_dflash2(&model_buf, &draft_buf, &opts_owned)?;
             target.pin_caller_thread();
-            Ok((target, Some((dflash2, spec_cfg))))
+            Ok((target, Some((dflash2, spec_cfg)), None))
         })
     }
 
@@ -131,7 +141,7 @@ impl CompiledRunner {
             let engine =
                 CompiledEngine::load_with_eagle3(&model_buf, &draft_buf, &opts_owned, spec_cfg)?;
             engine.pin_caller_thread();
-            Ok((engine, None))
+            Ok((engine, None, None))
         })
     }
 

@@ -1,12 +1,11 @@
 //! Generic prefix snapshot data model, [`PrefixCacheHost`] trait backed by [`crate::state::StateArena`],
 //! and L2 NVMe persistence helpers.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, WeightQuant};
-use xedeek_l0::{DeviceArena, L0Runtime, PinnedHostBuffer};
+use xedeek_l0::{L0Runtime, PinnedHostBuffer};
 use xedeek_runtime::api::MultimodalSpanKey;
 
 use crate::causal_target::align64;
@@ -15,7 +14,7 @@ use crate::kv::nvme_cache::NvmeStateCache;
 use crate::kv::paged::{kv_page_byte_strides, PagedKvDevice, QsaLayerKvBuffers};
 pub use crate::kv::MIN_EXACT_PREFIX_LEN;
 use crate::kv::{DiskCheckpointMeta, NvmePrefixStore, PrefillPlan, KV_PAGE_TOKENS};
-use crate::state::SnapshotSegment;
+use crate::state::{SnapshotSegment, StateArena};
 use crate::EngineError;
 
 /// Cold NVMe session extent capture returned by [`PrefixCacheHost::capture_cold_extents`].
@@ -83,13 +82,16 @@ pub(crate) struct SlotTransferMeta<'a> {
 /// Concrete host operations required by [`super::PrefixCacheManager`] and its transfer layer.
 pub(crate) trait PrefixCacheHost {
     fn cache_meta(&self) -> HostCacheMeta;
-    fn model_fingerprint(&self, hf_dir: &Path) -> String;
     fn slot_meta(&self, slot: usize) -> SlotTransferMeta<'_>;
     /// Returns all persistent [`crate::state::StateArena`] snapshot segments for `(slot, n_tok)`.
     fn arena_snapshot_segments(&self, slot: usize, n_tok: usize) -> Vec<SnapshotSegment>;
     fn state_transfer_mut(
         &mut self,
-    ) -> (&mut L0Runtime, &mut DeviceArena, ExternalKvTransfer<'_>);
+    ) -> (
+        &mut L0Runtime,
+        Option<&mut StateArena>,
+        ExternalKvTransfer<'_>,
+    );
     fn on_l1_hit(&mut self, cached_tokens: usize);
     /// Returns `true` when slot 0 can rewind live L1 KV/state in place from `resident_tokens`
     /// back to `keep_tokens` without corrupting recurrent or sliding-window state.
@@ -261,19 +263,12 @@ pub(crate) fn compute_state_layout<H: PrefixCacheHost>(host: &H, n_tok: usize) -
     compute_state_layout_with_kv_pages(host, n_tok, n_tok.div_ceil(KV_PAGE_TOKENS))
 }
 
-/// Computes exact aligned snapshot layout for `n_tok` tokens storing `kv_pages` inline.
-#[must_use]
-pub(crate) fn compute_state_layout_with_kv_pages<H: PrefixCacheHost>(
-    host: &H,
-    n_tok: usize,
+pub(crate) fn compute_state_layout_from_parts(
+    m: HostCacheMeta,
+    arena_segs: &[SnapshotSegment],
     kv_pages: usize,
 ) -> StateLayout {
-    let m = host.cache_meta();
-    let arena_segments: Vec<usize> = host
-        .arena_snapshot_segments(0, n_tok)
-        .into_iter()
-        .map(|s| s.byte_len)
-        .collect();
+    let arena_segments: Vec<usize> = arena_segs.iter().map(|s| s.byte_len).collect();
     let arena_total_bytes: usize = arena_segments.iter().map(|&b| align64(b)).sum();
     let (kv_num_pages, kv_k_bytes_per_layer, kv_s_bytes_per_layer, external_kv_layers) =
         match m.external_kv {
@@ -301,6 +296,20 @@ pub(crate) fn compute_state_layout_with_kv_pages<H: PrefixCacheHost>(
     };
     layout.total_bytes = layout.offsets().total;
     layout
+}
+
+/// Computes exact aligned snapshot layout for `n_tok` tokens storing `kv_pages` inline.
+#[must_use]
+pub(crate) fn compute_state_layout_with_kv_pages<H: PrefixCacheHost>(
+    host: &H,
+    n_tok: usize,
+    kv_pages: usize,
+) -> StateLayout {
+    compute_state_layout_from_parts(
+        host.cache_meta(),
+        &host.arena_snapshot_segments(0, n_tok),
+        kv_pages,
+    )
 }
 
 /// Byte offsets of one external Tiered KV layer's sections inside the serialized state blob.

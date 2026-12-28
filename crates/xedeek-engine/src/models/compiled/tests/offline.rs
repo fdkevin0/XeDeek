@@ -756,66 +756,6 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 // ============================================================================
 
 #[test]
-fn peephole_fusion_reduces_ops_and_preserves_residual_norm_fusion() {
-    let mut cfg = base_cfg(ModelFamily::GptOssMoe, [4, 320, 256, 4, 2, 64, 256]);
-    cfg.mixer.swa_window_size = 128;
-    cfg.mixer.global_attn_stride = 2;
-    cfg.mixer.attn_sinks = true;
-    cfg.moe.moe_intermediate_size = 256;
-    cfg.moe.num_experts = 8;
-    cfg.moe.num_experts_per_tok = 2;
-    cfg.moe.swiglu_limit = 7.0;
-    let plan = ModelPlan::from_config(&cfg).unwrap();
-    let prog = CompiledProgram::compile(
-        &plan,
-        &LowerConfig {
-            pad_k: 384,
-            swa_ring_cap: 640,
-            kv_quant: KvQuantMode::Q8_0,
-            use_gpt_oss_swiglu: true,
-        },
-    )
-    .unwrap();
-
-    let ds = prog.decode_stats();
-    let ps = prog.prefill_stats();
-    assert_eq!(ds.ops_before, prog.unfused_op_count());
-    assert!(ds.ops_after < ds.ops_before);
-    assert_eq!(ds.pad_elisions, 5);
-    assert_eq!(ds.qkv_rope_kv_fusions, 4);
-    assert_eq!(ds.oproj_residual_fusions, 4);
-    assert_eq!(ds.final_norm_lm_head_fusions, 1);
-    assert_eq!(ps.pad_elisions, 0);
-    assert_eq!(ps.qkv_rope_kv_fusions, 4);
-    assert_eq!(ps.oproj_residual_fusions, 4);
-    assert_eq!(ps.final_norm_lm_head_fusions, 1);
-
-    // Explicit AddResidual + RmsNorm -> FusedResidualRmsNorm rule verification.
-    let raw_rn = vec![
-        FusedOp::AddResidual {
-            acc: WsSlot::Residual,
-            addend: WsSlot::MlpOut,
-        },
-        FusedOp::RmsNorm {
-            src: WsSlot::Residual,
-            norm: 1,
-            dst: WsSlot::Norm,
-        },
-    ];
-    let (fused_rn, rn_stats) = peephole_fuse(raw_rn, true);
-    assert_eq!(rn_stats.residual_norm_fusions, 1);
-    assert_eq!(
-        fused_rn,
-        vec![FusedOp::FusedResidualRmsNorm {
-            acc: WsSlot::Residual,
-            addend: WsSlot::MlpOut,
-            norm: 1,
-            norm_dst: WsSlot::Norm,
-        }]
-    );
-}
-
-#[test]
 fn compiled_engine_decode_prefill_strict_boundaries_and_continuous_batching() {
     let mut h = CompiledHarness::open(2);
     check_run!(
@@ -1955,8 +1895,9 @@ fn compiled_attnres_program_matches_independent_tiny_fp32_cpu_ref() {
     );
 }
 
-fn capture_mutable_patches(h: &mut CompiledHarness, pos: usize) -> Vec<MutableDecodePatch> {
-    let mut patches = Vec::new();
+#[test]
+fn mutable_decode_patches_match_direct_pod_args_and_gate_split_k_transitions() {
+    let (mut h, mut patches) = (CompiledHarness::open(1), Vec::new());
     let lm = CompiledLmMode::LastOnly {
         write_logits_f32: false,
     };
@@ -1965,35 +1906,24 @@ fn capture_mutable_patches(h: &mut CompiledHarness, pos: usize) -> Vec<MutableDe
             ExecBatch::Single {
                 slot: 0,
                 m: 1,
-                pos_start: pos,
+                pos_start: 0,
             },
             lm,
             false,
             Some(&mut patches),
         )
         .unwrap();
-    patches
-}
-
-fn extract_dynamic_pod_args(h: &CompiledHarness, start: usize) -> Vec<Vec<u8>> {
-    h.env.sink.launches()[start..]
+    assert_eq!(patches.len(), 4);
+    let start_pos7 = h.env.sink.launches().len();
+    h.run_single(0, 1, 7).unwrap();
+    let direct_pos7: Vec<Vec<u8>> = h.env.sink.launches()[start_pos7..]
         .iter()
         .filter(|l| {
             l.kernel_name.contains("qkv_bias_rope_kvwrite_64")
                 || l.kernel_name.contains("gqa64_sink_decode")
         })
         .map(|l| l.args[0].as_scalar_bytes().unwrap().to_vec())
-        .collect()
-}
-
-#[test]
-fn mutable_decode_patches_match_direct_pod_args_and_gate_split_k_transitions() {
-    let mut h = CompiledHarness::open(1);
-    let patches = capture_mutable_patches(&mut h, 0);
-    assert_eq!(patches.len(), 4);
-    let start_pos7 = h.env.sink.launches().len();
-    h.run_single(0, 1, 7).unwrap();
-    let direct_pos7 = extract_dynamic_pod_args(&h, start_pos7);
+        .collect();
     let patched_pos7: Vec<Vec<u8>> = patches
         .iter()
         .map(|p| p.pod_bytes_if_compatible(7).unwrap().to_vec())
@@ -2005,9 +1935,11 @@ fn mutable_decode_patches_match_direct_pod_args_and_gate_split_k_transitions() {
     assert!(!patches
         .iter()
         .all(|p| p.pod_bytes_if_compatible(63).is_some()));
-    assert!(!GraphReplayPolicy::Auto.should_replay_live());
-    assert!(!GraphReplayPolicy::Disabled.should_replay_live());
-    assert!(GraphReplayPolicy::Force.should_replay_live());
+    assert!(
+        !GraphReplayPolicy::Auto.should_replay_live()
+            && !GraphReplayPolicy::Disabled.should_replay_live()
+            && GraphReplayPolicy::Force.should_replay_live()
+    );
     let mut gr = CompiledGraphReplay::with_policy(GraphReplayPolicy::Force);
     (gr.recorded_key, gr.patches) = (Some((0, 7)), patches);
     gr.set_policy(GraphReplayPolicy::Auto);

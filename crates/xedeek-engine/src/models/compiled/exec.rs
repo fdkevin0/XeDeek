@@ -18,14 +18,89 @@ use crate::EngineError;
 
 use super::ops::{
     dispatch_attnres_lm_row, dispatch_fused_op, dispatch_snapshot_gdn_slot0, CompiledBackend,
-    GdnSpecRollback, WideProbeCapture,
+    GdnSpecRollback, MutableDecodePatch, WideProbeCapture,
 };
 use super::{
-    args, ChannelMixerWeights, CompiledDispatchCtx, CompiledEngine, CompiledKvStore,
+    args, dispatch_ctx, ChannelMixerWeights, CompiledDispatchCtx, CompiledEngine, CompiledKvStore,
     CompiledLmMode, CompiledStaticAddrs, ExecBatch, FusedOp, NemoChonkBlockProbe,
     NemoChonkProbeOutput, SparseOverrideSource, ATTNRES_IO_OUT_OFF, INKLING_UNPADDED_VOCAB,
     NEMOCHONK_MTP_MAX_K,
 };
+
+/// Policy for Level Zero mutable [`CommandListGraph`] replay on `M == 1` pure-GPU decode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GraphReplayPolicy {
+    /// Always submit directly to `ImmediateList`.
+    Disabled,
+    /// Select the empirically fastest safe transport (direct `ImmediateList` on Arc A770).
+    #[default]
+    Auto,
+    /// Force live `MutableCmdListExp` record -> POD arg patch -> replay on eligible `M == 1` steps.
+    Force,
+}
+
+impl GraphReplayPolicy {
+    /// Returns `true` when `forward_chunk_slot` should actively use mutable graph replay.
+    #[inline]
+    #[must_use]
+    pub const fn should_replay_live(self) -> bool {
+        matches!(self, Self::Force)
+    }
+}
+
+/// Level Zero [`CommandListGraph`] decode-step recording and replay manager for [`CompiledEngine`].
+#[derive(Default)]
+pub struct CompiledGraphReplay {
+    policy: GraphReplayPolicy,
+    pub(crate) graph: Option<CommandListGraph>,
+    pub(crate) fallback_queue: Option<CommandQueue>,
+    pub(crate) recorded_key: Option<(usize, usize)>,
+    pub(crate) recorded_slot_lm: Option<(usize, CompiledLmMode)>,
+    pub(crate) patches: Vec<MutableDecodePatch>,
+}
+
+impl CompiledGraphReplay {
+    /// Creates an empty, unrecorded [`CompiledGraphReplay`] state (`0 B` overhead until used).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_policy(GraphReplayPolicy::Auto)
+    }
+    /// Creates an empty [`CompiledGraphReplay`] state with explicit [`GraphReplayPolicy`].
+    #[must_use]
+    pub const fn with_policy(policy: GraphReplayPolicy) -> Self {
+        args!(Self; policy: policy, graph: None, fallback_queue: None, recorded_key: None,
+            recorded_slot_lm: None, patches: Vec::new())
+    }
+    /// Active [`GraphReplayPolicy`].
+    #[must_use]
+    pub const fn policy(&self) -> GraphReplayPolicy {
+        self.policy
+    }
+    /// Updates [`GraphReplayPolicy`] and invalidates any cached graph if disabled.
+    pub fn set_policy(&mut self, policy: GraphReplayPolicy) {
+        self.policy = policy;
+        if !policy.should_replay_live() {
+            self.invalidate();
+        }
+    }
+    /// Returns the currently recorded `(slot, pos)` key if a closed graph is cached.
+    #[must_use]
+    pub const fn recorded_key(&self) -> Option<(usize, usize)> {
+        self.recorded_key
+    }
+    /// Number of kernel launches recorded inside the cached graph (`0` if unrecorded).
+    #[must_use]
+    pub fn launch_count(&self) -> usize {
+        self.graph
+            .as_ref()
+            .map_or(0, CommandListGraph::launch_count)
+    }
+    /// Invalidates any cached recorded graph key and mutable patch descriptors.
+    pub fn invalidate(&mut self) {
+        (self.recorded_key, self.recorded_slot_lm) = (None, None);
+        self.patches.clear();
+    }
+}
 
 /// Level Zero graph replay transport actually executed by [`CompiledEngine::replay_decode_step_graph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,27 +109,6 @@ pub enum ReplayPath {
     ImmediateExp,
     /// Replayed via `zeCommandQueueExecuteCommandLists` fallback queue.
     CommandQueue,
-}
-
-macro_rules! dispatch_ctx {
-    ($s:expr, $addrs:expr, $batch:expr, $lm:expr, $pass:expr, $aux:expr, $replay:expr, $gdp_snap:expr, $probes:expr, $patches:expr) => {
-        args!(CompiledDispatchCtx; catalog: &$s.catalog, cfg: &$s.cfg, weight_arena: &mut $s.weight_arena,
-            state_arena: &$s.state_arena, ws_arena: &mut $s.ws_arena, norm_weights: &$s.norm_weights,
-            wide_conns: &$s.wide_conns, wide_readout_w: $s.wide_readout_w,
-            dhc_hc: &$s.dhc_hc, dhc_final: $s.dhc_final, dhc_exec: super::DhcExecFlags::default(),
-            gdn_rec_alt_addr: $s.gdn_rec_alt.as_ref().map_or(0, DeviceBuffer::device_addr),
-            gdn_rec_swapped: $s.gdn_rec_swapped,
-            layers: &$s.layers, kv: $s.kv_store.view($addrs.page_table),
-            gdn_planes: $s.planes.gdn, qsa_k_idx_planes: &$s.planes.qsa_k_idx,
-            gdp_planes: &$s.planes.gdp, dsa_planes: &$s.planes.dsa,
-            ws: &$s.ws, nvfp4_seq: $s.nvfp4_seq.as_ref(), addrs: $addrs,
-            sparse_overrides: $s.cache.dc_box.as_ref().map_or(SparseOverrideSource::None, SparseOverrideSource::DcBox),
-            pad_k: $s.pad_k, prefill_chunk_m: $s.prefill_chunk_m, batch: $batch, lm_mode: $lm,
-            moe_pass: $pass, moe_top_p: $s.moe.top_p, moe_min_k: $s.moe.min_k, capture_aux: $aux,
-            record_gdn_replay: $replay, record_gdp_snaps: $gdp_snap, probe_blocks: $probes,
-            spec_rollback: $s.spec.gdn_rollback.as_mut(),
-            attn_res: $s.attn_res.as_ref().map(super::AttnResRuntime::exec_ctx), mutable_patches: $patches)
-    };
 }
 
 /// Executes a pre-compiled static `&[FusedOp]` tape directly onto any [`ComputeSink`].
@@ -1124,5 +1178,189 @@ impl CompiledEngine {
             out_vals,
             out_ids,
         )
+    }
+
+    pub(crate) fn prefix_cache_meta(&self) -> crate::prefix_cache::store::HostCacheMeta {
+        use crate::prefix_cache::store::{tiered_external_kv_kind, ExternalKvKind, HostCacheMeta};
+        let (vram_kv_cap_tokens, external_kv) = match &self.kv_store {
+            CompiledKvStore::Arena { .. } => (self.vram_kv_tokens, ExternalKvKind::None),
+            CompiledKvStore::Paged(kv) => (
+                self.max_ctx,
+                ExternalKvKind::Paged {
+                    bytes_per_page: kv.bytes_per_page(),
+                },
+            ),
+            CompiledKvStore::Tiered(tkv) => (
+                tkv.qsa_vram_cap_tokens,
+                tiered_external_kv_kind(&self.cfg, tkv.kv_quant, tkv.kv_layers.len()),
+            ),
+        };
+        args!(HostCacheMeta; max_ctx: self.max_ctx, vram_kv_cap_tokens: vram_kv_cap_tokens,
+            prefill_plan: self.prefill_plan,
+            can_rewind_default: self.state_arena.can_rewind_in_place(1, 2) && self.ple.is_none(),
+            external_kv: external_kv)
+    }
+
+    pub(crate) fn prefix_model_fingerprint(&self, hf_dir: &std::path::Path) -> String {
+        use crate::linear_dispatch::WeightQuant;
+        use crate::prefix_cache::store::{
+            compute_precision_digest, format_moe_pruning_fingerprint, prefill_arith_tag,
+        };
+        let dir_fp = if self.hf_fingerprint.is_empty() {
+            xedeek_hf::compute_hf_dir_fingerprint(hf_dir)
+                .unwrap_or_else(|_| hf_dir.to_string_lossy().into_owned())
+        } else {
+            self.hf_fingerprint.clone()
+        };
+        let (ple_tag, ple_q) = self.ple.as_deref().map_or(("none", None), |s| {
+            (
+                s.backing.mode_name(),
+                Some((s.key_proj.quant, s.val_proj.quant)),
+            )
+        });
+        let lm_q = if self.is_dhc() {
+            self.dhc_final.lm_head.quant
+        } else if let Some(lm) = self.lm_head.as_ref() {
+            WeightQuant::from_tensor_dtype(lm.dtype()).unwrap_or(WeightQuant::F16)
+        } else {
+            self.attn_res
+                .as_ref()
+                .map_or(WeightQuant::F16, |a| a.globals.lm_head.quant)
+        };
+        let prec = compute_precision_digest(
+            lm_q,
+            (
+                self.dhc_final.final_dhc.active,
+                self.dhc_final.final_dhc.quant,
+            ),
+            ple_q,
+            self.dhc_hc
+                .iter()
+                .map(|[a, m]| ((a.dhc.active, a.dhc.quant), (m.dhc.active, m.dhc.quant))),
+        );
+        let moe_p = format_moe_pruning_fingerprint(self.moe.top_p, self.moe.min_k);
+        let (kv_q, vcap, mf_tag) = match &self.kv_store {
+            CompiledKvStore::Arena { kv_quant, .. } => {
+                (*kv_quant, self.vram_kv_tokens, String::new())
+            }
+            CompiledKvStore::Paged(kv) => (kv.view().kv_quant(), self.max_ctx, String::new()),
+            CompiledKvStore::Tiered(tkv) => (
+                tkv.kv_quant,
+                tkv.qsa_vram_cap_tokens,
+                tkv.mflashkv_overlay.as_deref().map_or_default(|o| {
+                    format!("|mflashkv={}x{}", o.lookahead_layers, o.total_bytes())
+                }),
+            ),
+        };
+        let (ind, gu_dn) = self.moe.exec.as_ref().map_or((false, None), |m| {
+            (m.has_indirect_experts(), Some(m.quants()))
+        });
+        let (arith, sd) = (
+            prefill_arith_tag(self.prefill_plan, ind),
+            self.state_arena.descriptor_count(),
+        );
+        format!(
+            "xedeek-compiled-sa2|dir={dir_fp}|moe={gu_dn:?}|kv={kv_q:?}|ple={ple_tag}|prec={prec:016x}{moe_p}{mf_tag}|ctx={}|vcap={vcap}|l={}|h={}|sd={sd}|arith={arith}",
+            self.max_ctx, self.cfg.num_hidden_layers, self.cfg.hidden_size
+        )
+    }
+
+    pub(crate) fn reset_internal_states(&mut self) -> Result<(), EngineError> {
+        if self.is_wide_res() {
+            return self.reset_wide_state();
+        }
+        if let Some(mx) = self.moe.exec.as_mut() {
+            mx.reset(true)?;
+        }
+        if let Some(dc) = self.cache.dc_box.as_mut() {
+            dc.reset();
+        }
+        for slot in 0..self.max_slots {
+            self.reset_slot_local(slot)?;
+        }
+        self.gdn_rec_swapped = false;
+        self.reset_moe_k_eff_stats()?;
+        self.graph_replay.invalidate();
+        (self.spec.last_verify_m, self.spec.last_verify_pos_start) = (0, 0);
+        Ok(())
+    }
+
+    fn reset_slot_local(&mut self, slot: usize) -> Result<(), EngineError> {
+        match &mut self.kv_store {
+            CompiledKvStore::Arena { .. } => {}
+            CompiledKvStore::Paged(kv) => kv.reset_slot(slot),
+            CompiledKvStore::Tiered(tkv) => {
+                if let Some(pool) = tkv.kv_pool.as_mut() {
+                    pool.pool.reset_slot(slot);
+                }
+                if slot == 0 {
+                    tkv.kv_alloc.reset();
+                    self.gdn_rec_swapped = false;
+                }
+                if let Some(hsk) = tkv.host_sparse_kv[slot].as_mut() {
+                    hsk.reset(self.max_ctx, false);
+                }
+            }
+        }
+        self.state_arena
+            .zero_slot_recurrent(self.runtime.compute()?, slot)?;
+        if let Some(ar) = self.attn_res.as_mut() {
+            let _ = ar.l1_slots[slot].0.clear_all();
+            ar.l1_slots[slot].1.clear();
+        }
+        self.slot_tok_hist[slot] = [0, 0];
+        (
+            self.cache.slots[slot],
+            self.cache.last_slot_argmax[slot],
+            self.slot_multimodal[slot],
+        ) = (super::CompiledSlotState::default(), None, None);
+        if let Some(dc) = self.cache.dc_box.as_mut() {
+            dc.clear_slot(slot);
+        }
+        if slot == 0 {
+            if let Some(e) = self.spec.eagle3.as_mut() {
+                e.0.reset_kv();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reset_internal_slot(&mut self, slot: usize) -> Result<(), EngineError> {
+        if slot >= self.max_slots {
+            return Err(EngineError::Runtime(format!(
+                "reset_slot {slot} out of bounds"
+            )));
+        }
+        if self.is_wide_res() {
+            return self.reset_wide_state();
+        }
+        match &self.kv_store {
+            CompiledKvStore::Paged(_) => {
+                if let Some(mx) = self.moe.exec.as_mut() {
+                    if slot == 0 {
+                        mx.reset(false)?;
+                        (self.spec.last_verify_m, self.spec.last_verify_pos_start) = (0, 0);
+                    } else {
+                        mx.flush_and_save(None)?;
+                    }
+                }
+            }
+            CompiledKvStore::Tiered(_) => {
+                if let Some(mx) = self.moe.exec.as_mut() {
+                    mx.wait_pending_promo()?;
+                    mx.reset_prefill_window(0);
+                }
+            }
+            CompiledKvStore::Arena { .. } => {}
+        }
+        self.reset_slot_local(slot)?;
+        if self
+            .graph_replay
+            .recorded_key()
+            .is_some_and(|(s, _)| s == slot)
+        {
+            self.graph_replay.invalidate();
+        }
+        Ok(())
     }
 }

@@ -48,6 +48,7 @@ pub(crate) mod multimodal;
 pub(crate) mod ple;
 pub mod policy;
 pub(crate) mod prefix_cache;
+pub(crate) mod qwen4_mtp;
 pub(crate) mod spec_driver;
 #[path = "device/state/mod.rs"]
 pub mod state;
@@ -60,11 +61,6 @@ pub use causal_target::{
     CachedParityOutput, CausalTarget, CustomSpecOutput, CustomSpecRunOutcome, DevSlice,
     ParityOutput, PrefixRestore, SpeculativeStats, MAX_VERIFY_M,
 };
-pub use drafters::qwen4_mtp::spec_decode;
-pub use models::compiled::ops::dhc_exec::{LogitReadout, SingleTokenDecodeOpts, SingleTokenPhase};
-pub use models::compiled::{CompiledEngine, CompiledLoadOptions, PrefillParityMode};
-pub use prefix_cache::{PrefixCacheProbe, PrefixCacheStats, RewindKeepConfig};
-pub use xedeek_hf::PleRamQuant;
 pub use kv::dc_box::{
     compact_sparse_page_table, expand_and_coalesce_spans, select_pages_dual_channel, BankId,
     CoalescedPageRun, CoalescedSpanPlan, ColdBlockKey, ColdBlockRequest, CompactedSparsePageTable,
@@ -84,6 +80,8 @@ pub use model_loader::flash_budget::{
     dhc_block_weight_bytes, estimate_vram_budget, summarize_manifest_dhc, ManifestDhcSummary,
     VramBudgetEstimate, VramBudgetParams, VRAM_ARENA_ALIGN,
 };
+pub use models::compiled::ops::dhc_exec::{LogitReadout, SingleTokenDecodeOpts, SingleTokenPhase};
+pub use models::compiled::{CompiledEngine, CompiledLoadOptions, PrefillParityMode};
 pub use moe::{MAX_PCIE_MISSES, PREFILL_CHUNK_M};
 pub use ple::table::{
     compute_ple_global_rows, PleCache, PleCompressedFormat, PleMetaBlob, PleMmapSpan,
@@ -94,10 +92,13 @@ pub use policy::{
     compute_auto_vram_cap_bytes, plan_nonuniform_hot_caps, CALIBRATED_MIN_VRAM_RESERVE_BYTES,
     DEFAULT_VRAM_HEADROOM_BYTES, MIN_VRAM_DRIVER_RESERVE_BYTES, QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS,
 };
+pub use prefix_cache::{PrefixCacheProbe, PrefixCacheStats, RewindKeepConfig};
+pub use qwen4_mtp::spec_decode;
 pub use spec_driver::{
     CoupledSampler, CoupledSamplingMode, PenaltyHistoryRing, Philox4x32, SpecContinuation,
 };
 pub use telemetry::{OpClass, OpProfileEntry, OpProfileReport, PleCacheStats};
+pub use xedeek_hf::PleRamQuant;
 
 use crate::kv::KvError;
 use crate::policy::PolicyError;
@@ -215,7 +216,7 @@ mod decode_tok_s_tests {
 
     use crate::causal_target::{fill_custom_spec, CustomSpecOutput};
     use crate::compute_decode_tok_s;
-    use crate::drafters::qwen4_mtp::spec_decode::SpeculativeStats;
+    use crate::qwen4_mtp::spec_decode::SpeculativeStats;
 
     #[test]
     fn compute_decode_tok_s_uses_gen_minus_one_denominator() {

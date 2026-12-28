@@ -658,7 +658,7 @@ fn compiled_qwen38_gdn_gqa256_modes_strict() {
     assert!(h.gdn_planes.is_some());
     assert!(!h.state_arena.can_rewind_in_place(4, 8));
     assert_eq!(
-        h.state_arena.layout().speculative_rollback_plan(),
+        h.state_arena.speculative_rollback_plan(),
         SpecRollbackPlan::SnapshotAndReplay
     );
     check_run!(
@@ -1077,5 +1077,71 @@ fn resolve_vram_budget_accounts_for_gguf_w4a16_g32_asym_and_q8_non_expert_weight
     assert!(
         ((exact_q8 + exact.hot_cap * 48 * 2_949_120 + kv_bytes + 32 * 1024 * 1024) as u64)
             <= exact.vram_cap_bytes
+    );
+}
+
+#[test]
+fn peephole_fusion_reduces_ops_and_preserves_residual_norm_fusion() {
+    let mut cfg = base_cfg(ModelFamily::GptOssMoe, [4, 320, 256, 4, 2, 64, 256]);
+    cfg.mixer.swa_window_size = 128;
+    cfg.mixer.global_attn_stride = 2;
+    cfg.mixer.attn_sinks = true;
+    cfg.moe.moe_intermediate_size = 256;
+    cfg.moe.num_experts = 8;
+    cfg.moe.num_experts_per_tok = 2;
+    cfg.moe.swiglu_limit = 7.0;
+    let plan = ModelPlan::from_config(&cfg).unwrap();
+    let prog = CompiledProgram::compile(
+        &plan,
+        &LowerConfig {
+            pad_k: 384,
+            swa_ring_cap: 640,
+            kv_quant: KvQuantMode::Q8_0,
+            use_gpt_oss_swiglu: true,
+        },
+    )
+    .unwrap();
+    let (ds, ps) = (prog.decode_stats(), prog.prefill_stats());
+    assert_eq!(ds.ops_before, prog.unfused_op_count());
+    assert!(ds.ops_after < ds.ops_before);
+    assert_eq!(
+        (
+            ds.pad_elisions,
+            ds.qkv_rope_kv_fusions,
+            ds.oproj_residual_fusions,
+            ds.final_norm_lm_head_fusions
+        ),
+        (5, 4, 4, 1)
+    );
+    assert_eq!(
+        (
+            ps.pad_elisions,
+            ps.qkv_rope_kv_fusions,
+            ps.oproj_residual_fusions,
+            ps.final_norm_lm_head_fusions
+        ),
+        (0, 4, 4, 1)
+    );
+    let raw_rn = vec![
+        FusedOp::AddResidual {
+            acc: WsSlot::Residual,
+            addend: WsSlot::MlpOut,
+        },
+        FusedOp::RmsNorm {
+            src: WsSlot::Residual,
+            norm: 1,
+            dst: WsSlot::Norm,
+        },
+    ];
+    let (fused_rn, rn_stats) = peephole_fuse(raw_rn, true);
+    assert_eq!(rn_stats.residual_norm_fusions, 1);
+    assert_eq!(
+        fused_rn,
+        vec![FusedOp::FusedResidualRmsNorm {
+            acc: WsSlot::Residual,
+            addend: WsSlot::MlpOut,
+            norm: 1,
+            norm_dst: WsSlot::Norm,
+        }]
     );
 }

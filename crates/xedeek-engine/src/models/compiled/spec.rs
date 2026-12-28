@@ -9,15 +9,12 @@ use xedeek_runtime::api::GenerateRequest;
 use xedeek_runtime::sampler::TokenSampler;
 
 use crate::causal_target::{
-    CustomSpecOutput, CustomSpecRunOutcome, DFlashTargetRef, DevSlice, PrefixRestore,
-    SpecDecodeConfig, SpeculativeStats, MAX_VERIFY_M,
+    CustomSpecOutput, DFlashTargetRef, DevSlice, PrefixRestore, SpecDecodeConfig, SpeculativeStats,
+    MAX_VERIFY_M,
 };
 use crate::drafters::dflash2::DFlash2Runner;
 use crate::drafters::eagle3::{Eagle3Drafter, Eagle3Exec, EAGLE_CHUNK_M};
 use crate::drafters::eagle3_spec::{Eagle3PrefillResult, Eagle3Target};
-use crate::drafters::qwen4_mtp::spec_decode::{
-    run_speculative_with_cache_interruptible, SpecCacheRunReq, SpecRunOutcome, SpeculativeDecoder,
-};
 use crate::kv::nvme_cache::{save_device_segments, SegmentSrc};
 use crate::kv::KV_PAGE_TOKENS;
 use crate::lm_head::LM_VERIFY_TOPK;
@@ -25,12 +22,11 @@ use crate::model_loader::stage_embed_to_dev;
 use crate::models::causal::rmsnorm_f16_typed;
 use crate::moe::{MoeGpuCtx, MoePass, SplitRoutedStep};
 use crate::policy::PromptLookupIndex;
-use crate::prefix_cache::PrefixCacheManager;
 use crate::spec_driver::{
     copy_recent_window, initial_recent, ms_since, run_spec_loop_auto, sample_mtp_topk_draft,
     CommitAccounting, CoupledSampler, CoupledSamplingMode, DraftRoundCtx, DraftStepDecision,
-    DraftedBurst, MtpDraftSession, RoundReport, SpecContinuation, SpecIndexes, SpecLoopState,
-    SpecSession, VerifyCommit,
+    DraftedBurst, MtpDraftSession, RoundReport, SpecIndexes, SpecLoopState, SpecSession,
+    VerifyCommit,
 };
 use crate::EngineError;
 
@@ -104,117 +100,15 @@ impl CompiledEngine {
             opts.kv_quant,
             e.max_ctx
         );
-        let eagle_nvme = t
-            .prefix_cache
-            .as_ref()
-            .map_or(&t.cache.nvme_cache, PrefixCacheManager::nvme_cache)
-            .with_fingerprint(fp);
+        let eagle_nvme = t.prefix_cache.as_ref().map_or_else(
+            || t.cache.nvme_cache.with_fingerprint(fp.clone()),
+            |pc| pc.with_nvme_fingerprint(fp.clone()),
+        );
         if eagle_nvme.enabled() && t.cache.h_nvme_stage.is_none() {
             t.cache.h_nvme_stage = Some(t.runtime.alloc_pinned_aligned(16 * 1024 * 1024)?);
         }
         (t.cache.eagle3_nvme, t.spec.eagle3) = (Some(eagle_nvme), Some(Box::new((e, spec_cfg))));
         Ok(t)
-    }
-
-    pub(crate) fn load_with_qwen4_mtp(
-        model_path: &Path,
-        opts: &CompiledLoadOptions,
-        draft_path: Option<&Path>,
-        spec_cfg: SpecDecodeConfig,
-    ) -> Result<Self, EngineError> {
-        if draft_path.is_some() {
-            xedeek_hf::precision::require_w4_draft(opts.weight_precision)?;
-        }
-        let mut t = Self::load(model_path, opts)?;
-        if let Some(dp) = draft_path {
-            let dec = SpeculativeDecoder::new(&mut t, dp, spec_cfg)?;
-            t.spec.qwen4_mtp = Some(Box::new(dec));
-        }
-        Ok(t)
-    }
-
-    pub(crate) fn generate_qwen4_mtp_interruptible(
-        &mut self,
-        req: &GenerateRequest,
-        max_gen: usize,
-        on_batch: &mut dyn FnMut(&[i32]) -> bool,
-        should_yield: &mut dyn FnMut() -> bool,
-    ) -> Result<Option<CustomSpecRunOutcome>, EngineError> {
-        let (Some(mut spec), Some(mut cache)) =
-            (self.spec.qwen4_mtp.take(), self.prefix_cache.take())
-        else {
-            return Ok(None);
-        };
-        let spec_req = SpecCacheRunReq {
-            prompt_ids: &req.prompt_ids,
-            cache_plan: &req.cache_plan,
-            max_new_tokens: max_gen,
-            stops: req.stop_tokens(),
-            sampling: &req.sampling,
-        };
-        let res = run_speculative_with_cache_interruptible(
-            self,
-            &mut spec,
-            &mut cache,
-            &spec_req,
-            on_batch,
-            should_yield,
-        );
-        self.spec.qwen4_mtp = Some(spec);
-        self.prefix_cache = Some(cache);
-        res.map(|o| {
-            Some(match o {
-                SpecRunOutcome::Finished(out) => CustomSpecRunOutcome::Finished(out),
-                SpecRunOutcome::Yielded(cont) => CustomSpecRunOutcome::Yielded(cont),
-            })
-        })
-    }
-
-    pub(crate) fn resume_qwen4_mtp_slot0(
-        &mut self,
-        cont: &mut SpecContinuation,
-        req: &GenerateRequest,
-        max_gen: usize,
-        mut on_batch: &mut dyn FnMut(&[i32]) -> bool,
-        mut should_yield: &mut dyn FnMut() -> bool,
-    ) -> Result<bool, EngineError> {
-        let Some(mut spec) = self.spec.qwen4_mtp.take() else {
-            return Err(EngineError::Runtime(
-                "speculative decoder missing on slot0 resume".into(),
-            ));
-        };
-        spec.reset_draft_context(cont.cur_pos);
-        spec.reset_round_state();
-        let res = spec.run_decode_loop_interruptible(
-            self,
-            cont.cur_tok,
-            cont.cur_pos,
-            max_gen,
-            req.stop_tokens(),
-            &req.sampling,
-            cont.sampler.as_mut(),
-            &mut cont.generated,
-            &mut cont.recent,
-            true,
-            &mut on_batch,
-            &mut cont.stats,
-            &mut should_yield,
-        );
-        self.spec.qwen4_mtp = Some(spec);
-        match res? {
-            Some((y_tok, y_pos)) => {
-                cont.cur_tok = y_tok;
-                cont.cur_pos = y_pos;
-                cont.t_dec = Instant::now();
-                Ok(true)
-            }
-            None => {
-                if let Some(pc) = self.prefix_cache.as_mut() {
-                    pc.record_recent_prompt(&req.prompt_ids, &[]);
-                }
-                Ok(false)
-            }
-        }
     }
 
     pub(crate) fn dflash_target_ref(&mut self) -> Option<DFlashTargetRef<'_>> {

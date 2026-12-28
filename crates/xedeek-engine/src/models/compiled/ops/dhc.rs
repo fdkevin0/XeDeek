@@ -3,13 +3,13 @@
 
 use serde::{Deserialize, Serialize};
 use xedeek_core::ModelConfig;
-use xedeek_l0::{ComputeSink, DeviceArena, KernelCatalog, L0Result, MiscKernels, PinnedHostBuffer};
+use xedeek_l0::{ComputeSink, DeviceArena, KernelCatalog, MiscKernels};
 
 use crate::causal_target::{DenseNvfp4SeqBuf, DevSlice, ExpertQuant, MAX_VERIFY_M};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::moe::{
-    dispatch_resident_packed_moe, HcDownInjectPlan, LblHostWorkspace, MoeExecutor, MoeGpuCtx,
-    MoePass, PackedLayerStep, SharedExpertWeights, LBL_WINDOW_TOKENS, PREFILL_CHUNK_M,
+    dispatch_resident_packed_moe, HcDownInjectPlan, MoeExecutor, MoeGpuCtx, MoePass,
+    PackedLayerStep, SharedExpertWeights,
 };
 use crate::multimodal::ActiveMultimodalState;
 use crate::telemetry::op_profiler::{OP_TAG_DHC, OP_TAG_HC_INJECT};
@@ -17,8 +17,8 @@ use crate::telemetry::step_metrics::EngineStepTracker;
 use crate::EngineError;
 
 use super::super::{
-    compiled_packed_moe_io, ws_slot, CompiledDispatchCtx, CompiledEngine, CompiledLayerWeights,
-    CompiledWsSlices, WsSlot,
+    compiled_packed_moe_io, ws_slot, CompiledDispatchCtx, CompiledLayerWeights, CompiledWsSlices,
+    WsSlot,
 };
 
 /// Prefill execution parity mode for `DynamicHc` prompts and prefix checkpoints.
@@ -46,78 +46,18 @@ pub struct DynamicHcDeviceWeights {
     pub(crate) inject_w: DevSlice,
 }
 
-/// Dynamic operands for [`DynamicHcDeviceWeights::fused_2k`].
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DhcFusedLaunchArgs {
-    pub(crate) x_hc: u64,
-    pub(crate) hc_normed_scratch: u64,
-    pub(crate) hc_mid_pad_scratch: u64,
-    pub(crate) out_mixed: u64,
-    pub(crate) out_post: Option<u64>,
-    pub(crate) hidden: i32,
-    pub(crate) eps: f32,
-    pub(crate) m: i32,
-}
-
 impl DynamicHcDeviceWeights {
-    /// Returns whether these DHC weights and `(hidden, m)` satisfy the fused 2-kernel pipeline.
     #[inline]
-    pub(crate) const fn supports_fused_2k(&self, hidden: i32, m: i32) -> bool {
+    pub(crate) const fn supports_fused_2k(&self, h: i32, m: i32) -> bool {
         matches!(self.quant, WeightQuant::W4A16G128 | WeightQuant::Q8G128)
             && m > 0
             && m <= 8
-            && hidden > 0
-            && hidden % 32 == 0
+            && h > 0
+            && h % 32 == 0
             && self.lowrank > 0
             && self.lowrank % 16 == 0
             && self.up_k_pad >= self.lowrank
             && self.up_k_pad % 128 == 0
-    }
-
-    /// Launches the fused 2-kernel Dynamic HC-4 pipeline for the weight quantization format.
-    #[inline]
-    pub(crate) fn fused_2k<S: ComputeSink + ?Sized>(
-        &self,
-        catalog: &KernelCatalog,
-        sink: &mut S,
-        args: DhcFusedLaunchArgs,
-    ) -> L0Result<()> {
-        let format = match self.quant {
-            WeightQuant::W4A16G128 => xedeek_l0::DhcWeightFormat::W4A16,
-            WeightQuant::Q8G128 => xedeek_l0::DhcWeightFormat::Q8_0,
-            other @ (WeightQuant::F16 | WeightQuant::Nvfp4G16 | WeightQuant::W4A16G32Asym) => {
-                return Err(xedeek_l0::L0Error::InvalidArgument(format!(
-                    "DHC fused_2k supports only W4A16G128 or Q8G128 (got {other:?})"
-                )));
-            }
-        };
-        xedeek_l0::MiscKernels::new(catalog).dhc4_fused_2k(
-            sink,
-            &xedeek_l0::DhcFused2kArgs {
-                format,
-                x_hc: args.x_hc,
-                hc_norm_w: self.hc_norm.addr(),
-                inject_w_f16: self.inject_w.opt_addr(),
-                down_w: self.down.w.addr(),
-                down_s: self.down.s.addr(),
-                up_w: self.up.w.addr(),
-                up_s: self.up.s.addr(),
-                hc_normed_scratch: args.hc_normed_scratch,
-                hc_mid_pad_scratch: args.hc_mid_pad_scratch,
-                out_mixed: args.out_mixed,
-                out_post: args.out_post,
-                hidden: args.hidden,
-                lowrank: self.lowrank,
-                up_k_pad: self.up_k_pad,
-                eps: args.eps,
-                m: args.m,
-                prev_block_out: None,
-                prev_h_post: None,
-                x_hc_injected_out: None,
-            },
-            None,
-            &[],
-        )
     }
 }
 
@@ -141,7 +81,6 @@ impl HcLayerWeights {
             self.hc_post.addr()
         }
     }
-
     #[inline]
     #[must_use]
     pub(crate) const fn post_stride(&self) -> i32 {
@@ -204,30 +143,39 @@ pub(crate) fn fill_replicated_embeddings(
 
 /// Dispatches Dynamic HC-4 input mix (`dhc4_fused_2k` for `m <= 8`, generic 5-step for `m > 8`).
 pub(crate) fn dispatch_dynamic_hc_input<S: ComputeSink + ?Sized>(
-    (cat, cfg, w_arena, ws): (&KernelCatalog, &ModelConfig, &DeviceArena, &CompiledWsSlices),
+    (cat, cfg, w_arena, ws): (
+        &KernelCatalog,
+        &ModelConfig,
+        &DeviceArena,
+        &CompiledWsSlices,
+    ),
     sink: &mut S,
     ws_arena: &mut DeviceArena,
     dhc: &DynamicHcDeviceWeights,
     (x_hc, out_mixed, out_post): (DevSlice, DevSlice, Option<u64>),
     m: i32,
 ) -> Result<(), EngineError> {
-    let (h, eps) = (cfg.hidden_size as i32, cfg.rms_norm_eps);
+    let (h, eps, misc) = (
+        cfg.hidden_size as i32,
+        cfg.rms_norm_eps,
+        MiscKernels::new(cat),
+    );
+    let (normed, mid, mid_pad, gate) = (ws.d_hc_normed, ws.d_hc_mid, ws.d_hc_mid_pad, ws.d_hc_gate);
     sink.set_profile_tag(OP_TAG_DHC);
     if dhc.supports_fused_2k(h, m) {
-        let a = DhcFusedLaunchArgs {
-            x_hc: x_hc.addr(),
-            hc_normed_scratch: ws.d_hc_normed.addr(),
-            hc_mid_pad_scratch: ws.d_hc_mid_pad.addr(),
-            out_mixed: out_mixed.addr(),
-            out_post,
-            hidden: h,
-            eps,
-            m,
+        let format = if dhc.quant == WeightQuant::Q8G128 {
+            xedeek_l0::DhcWeightFormat::Q8_0
+        } else {
+            xedeek_l0::DhcWeightFormat::W4A16
         };
-        return Ok(dhc.fused_2k(cat, sink, a)?);
+        let a = super::super::args!(xedeek_l0::DhcFused2kArgs; format: format, x_hc: x_hc.addr(),
+            hc_norm_w: dhc.hc_norm.addr(), inject_w_f16: dhc.inject_w.opt_addr(),
+            down_w: dhc.down.w.addr(), down_s: dhc.down.s.addr(), up_w: dhc.up.w.addr(), up_s: dhc.up.s.addr(),
+            hc_normed_scratch: normed.addr(), hc_mid_pad_scratch: mid_pad.addr(), out_mixed: out_mixed.addr(),
+            out_post: out_post, hidden: h, lowrank: dhc.lowrank, up_k_pad: dhc.up_k_pad, eps: eps, m: m,
+            prev_block_out: None, prev_h_post: None, x_hc_injected_out: None);
+        return Ok(misc.dhc4_fused_2k(sink, &a, None, &[])?);
     }
-    let misc = MiscKernels::new(cat);
-    let (normed, mid, mid_pad, gate) = (ws.d_hc_normed, ws.d_hc_mid, ws.d_hc_mid_pad, ws.d_hc_gate);
     misc.dhc_4stream_rmsnorm_inject_post(
         sink,
         x_hc.addr(),
@@ -256,7 +204,12 @@ pub(crate) fn dispatch_dynamic_hc_input<S: ComputeSink + ?Sized>(
 
 /// Dispatches HC/DHC 4-stream collapse (`x_hc -> dst`) with optional static RMSNorm on `sink`.
 pub(crate) fn dispatch_hc_input_norm<S: ComputeSink + ?Sized>(
-    ctx: (&KernelCatalog, &ModelConfig, &DeviceArena, &CompiledWsSlices),
+    ctx: (
+        &KernelCatalog,
+        &ModelConfig,
+        &DeviceArena,
+        &CompiledWsSlices,
+    ),
     sink: &mut S,
     ws_arena: &mut DeviceArena,
     dhc: &DynamicHcDeviceWeights,
@@ -266,14 +219,21 @@ pub(crate) fn dispatch_hc_input_norm<S: ComputeSink + ?Sized>(
 ) -> Result<(), EngineError> {
     let (cat, cfg, w_arena, ws) = ctx;
     if dhc.active {
-        let post = write_post.then_some(ws.d_hc_post.addr());
-        return dispatch_dynamic_hc_input(ctx, sink, ws_arena, dhc, (x_hc, dst, post), m as i32);
+        return dispatch_dynamic_hc_input(
+            ctx,
+            sink,
+            ws_arena,
+            dhc,
+            (x_hc, dst, write_post.then_some(ws.d_hc_post.addr())),
+            m as i32,
+        );
     }
-    let (h, eps) = (cfg.hidden_size as i32, cfg.rms_norm_eps);
+    let (h, res) = (cfg.hidden_size as i32, hc_res.map(DevSlice::addr));
     for ti in 0..m {
-        let xhc_t = x_hc.offset_bytes(ti * 8 * h as usize).addr();
-        let xin_t = ws.d_x_in.offset_bytes(ti * 2 * h as usize).addr();
-        let res = hc_res.map(DevSlice::addr);
+        let (xhc_t, xin_t) = (
+            x_hc.offset_bytes(ti * 8 * h as usize).addr(),
+            ws.d_x_in.offset_bytes(ti * 2 * h as usize).addr(),
+        );
         MiscKernels::new(cat).hc_input_mix(
             sink,
             xhc_t,
@@ -286,34 +246,17 @@ pub(crate) fn dispatch_hc_input_norm<S: ComputeSink + ?Sized>(
         )?;
     }
     crate::causal_target::rmsnorm_f16_typed(
-        cat, sink, ws_arena, w_arena, ws.d_x_in, norm_w, dst, m as i32, h, eps,
+        cat,
+        sink,
+        ws_arena,
+        w_arena,
+        ws.d_x_in,
+        norm_w,
+        dst,
+        m as i32,
+        h,
+        cfg.rms_norm_eps,
     )
-}
-
-/// Injects one `[m, hidden]` block output back into `ws.d_xhc` using DHC or static `h_post`.
-pub(crate) fn dispatch_inject_hc_block<S: ComputeSink + ?Sized>(
-    (cat, hidden, ws): (&KernelCatalog, usize, &CompiledWsSlices),
-    sink: &mut S,
-    dhc_active: bool,
-    block_out: DevSlice,
-    hc_post_static: DevSlice,
-    m: usize,
-) -> Result<(), EngineError> {
-    let misc = MiscKernels::new(cat);
-    sink.set_profile_tag(OP_TAG_HC_INJECT);
-    for ti in 0..if dhc_active { 1 } else { m } {
-        let (xhc, bo) = (
-            ws.d_xhc.offset_bytes(ti * 8 * hidden).addr(),
-            block_out.offset_bytes(ti * 2 * hidden).addr(),
-        );
-        let (post, bn) = if dhc_active {
-            (ws.d_hc_post.addr(), m as i32)
-        } else {
-            (hc_post_static.addr(), 1)
-        };
-        misc.hc_block_inject(sink, xhc, bo, post, xhc, hidden as i32, bn, None)?;
-    }
-    Ok(())
 }
 
 /// Launches fused `w4a16_linear_hc_inject` directly into `ws.d_xhc` or standard `linear_f16` into `ws.d_mlp_out`.
@@ -326,27 +269,17 @@ pub(crate) fn dispatch_linear_or_hc_inject<S: ComputeSink + ?Sized>(
     ),
     sink: &mut S,
     x: DevSlice,
-    weight: &LinearWeight,
+    w: &LinearWeight,
     m: i32,
     (fuse_hc, hc_post, hc_post_stride): (bool, u64, i32),
 ) -> Result<(), EngineError> {
     if fuse_hc {
-        let args = xedeek_l0::W4a16HcInjectArgs {
-            x: x.addr(),
-            qweight: weight.w.addr(),
-            scales: weight.s.addr(),
-            x_hc: ws.d_xhc.addr(),
-            hc_post,
-            hc_post_stride,
-            m,
-            n: weight.out_features,
-            k: weight.in_features,
-        };
-        Ok(
-            xedeek_l0::W4a16Kernels::new(cat).w4a16_linear_hc_inject(sink, &args, None, &[])?,
-        )
+        let a = super::super::args!(xedeek_l0::W4a16HcInjectArgs; x: x.addr(), qweight: w.w.addr(),
+            scales: w.s.addr(), x_hc: ws.d_xhc.addr(), hc_post: hc_post, hc_post_stride: hc_post_stride,
+            m: m, n: w.out_features, k: w.in_features);
+        Ok(xedeek_l0::W4a16Kernels::new(cat).w4a16_linear_hc_inject(sink, &a, None, &[])?)
     } else {
-        Ok(weight.linear_f16(cat, sink, w_arena, ws_arena, (x, ws.d_mlp_out), m)?)
+        Ok(w.linear_f16(cat, sink, w_arena, ws_arena, (x, ws.d_mlp_out), m)?)
     }
 }
 
@@ -355,14 +288,9 @@ pub(crate) fn dispatch_linear_or_hc_inject<S: ComputeSink + ?Sized>(
 pub(crate) fn dhc_mixer_fuses_hc(
     cfg: &ModelConfig,
     lw: &CompiledLayerWeights,
-    allow_fuse_hc: bool,
+    allow: bool,
 ) -> bool {
-    let out_q = match &lw.token_mixer {
-        super::super::TokenMixerWeights::Gdn(g) => g.out.quant,
-        super::super::TokenMixerWeights::Qsa(q) => q.o_proj.quant,
-        _ => return false,
-    };
-    allow_fuse_hc && cfg.residual.hc_count == 4 && out_q == WeightQuant::W4A16G128
+    allow && cfg.residual.hc_count == 4 && lw.dhc_out_quant() == Some(WeightQuant::W4A16G128)
 }
 
 #[inline]
@@ -374,14 +302,17 @@ fn mlp_post_addrs(
     let sh = pm.shared_expert();
     let has_gate = sh.is_some_and(|s| s.gate_w.addr() != 0);
     let mp = mlp_hc.post_addr(ws.d_hc_post);
-    let sp = sh.map(|_| {
-        if has_gate {
-            ws.d_shared_hc_post.addr()
-        } else {
-            mp
-        }
-    });
-    (mp, sp, has_gate)
+    (
+        mp,
+        sh.map(|_| {
+            if has_gate {
+                ws.d_shared_hc_post.addr()
+            } else {
+                mp
+            }
+        }),
+        has_gate,
+    )
 }
 
 /// Builds a [`PackedLayerStep`] for a DHC-4 packed MoE layer (also shared by Qwen4 MTP).
@@ -389,37 +320,20 @@ fn mlp_post_addrs(
 pub(crate) fn make_packed_step<'a>(
     cfg: &'a ModelConfig,
     ws: &CompiledWsSlices,
-    quants: (ExpertQuant, ExpertQuant),
-    nvfp4_seq: Option<&'a DenseNvfp4SeqBuf>,
+    (quants, nvfp4_seq): ((ExpertQuant, ExpertQuant), Option<&'a DenseNvfp4SeqBuf>),
     (moe_top_p, moe_min_k): (f32, i32),
-    mlp_hc: &HcLayerWeights,
-    pm: &'a PackedMoeLayerWeights,
+    (mlp_hc, pm): (&HcLayerWeights, &'a PackedMoeLayerWeights),
     (layer, m, fuse_hc): (usize, usize, bool),
 ) -> PackedLayerStep<'a> {
     let (mp, sp, has_gate) = mlp_post_addrs(mlp_hc, pm, ws);
-    PackedLayerStep {
-        cfg,
-        layer,
-        m,
-        quants,
-        hot_addrs: pm.hot_experts.addrs(),
-        shared: pm.shared_expert(),
-        router_w: pm.router_w.addr(),
-        router_bias: pm.router_bias.opt_addr(),
-        router_logits: ws.d_router_logits.addr(),
-        nvfp4_seq,
-        io: compiled_packed_moe_io(ws),
-        hc_post: Some((mp, mlp_hc.dhc.active)),
-        hc_plan: fuse_hc.then_some(HcDownInjectPlan {
-            x_hc: ws.d_xhc.addr(),
-            mlp_post: mp,
-            sh_post: sp.unwrap_or(0),
-            mlp_post_stride: mlp_hc.post_stride(),
-            sh_post_stride: if mlp_hc.dhc.active || has_gate { 4 } else { 0 },
-        }),
-        moe_top_p,
-        moe_min_k,
-    }
+    super::super::args!(PackedLayerStep; cfg: cfg, layer: layer, m: m, quants: quants,
+        hot_addrs: pm.hot_experts.addrs(), shared: pm.shared_expert(), router_w: pm.router_w.addr(),
+        router_bias: pm.router_bias.opt_addr(), router_logits: ws.d_router_logits.addr(),
+        nvfp4_seq: nvfp4_seq, io: compiled_packed_moe_io(ws), hc_post: Some((mp, mlp_hc.dhc.active)),
+        hc_plan: fuse_hc.then_some(super::super::args!(HcDownInjectPlan; x_hc: ws.d_xhc.addr(),
+            mlp_post: mp, sh_post: sp.unwrap_or(0), mlp_post_stride: mlp_hc.post_stride(),
+            sh_post_stride: if mlp_hc.dhc.active || has_gate { 4 } else { 0 })),
+        moe_top_p: moe_top_p, moe_min_k: moe_min_k)
 }
 
 /// Injects MoE + optional shared-expert + optional CPU cold residual into `ws.d_xhc` on `sink`.
@@ -496,11 +410,9 @@ pub(crate) fn dispatch_resident_dhc_moe<S: ComputeSink + ?Sized>(
     let step = make_packed_step(
         cfg,
         ws,
-        quants,
-        nvfp4_seq,
+        (quants, nvfp4_seq),
         (moe_top_p, moe_min_k),
-        mlp_hc,
-        pm,
+        (mlp_hc, pm),
         (layer, m, fuse_hc && m <= MAX_VERIFY_M),
     );
     let ok = dispatch_resident_packed_moe(
@@ -543,6 +455,38 @@ pub(crate) fn dispatch_dhc_input_mix<S: ComputeSink + ?Sized>(
     )
 }
 
+/// Injects one `[m, hidden]` block output back into `ws.d_xhc` using DHC or static `h_post`.
+pub(crate) fn dispatch_inject_hc_block<S: ComputeSink + ?Sized>(
+    (cat, hidden, ws): (&KernelCatalog, usize, &CompiledWsSlices),
+    sink: &mut S,
+    dhc_active: bool,
+    block_out: DevSlice,
+    hc_post_static: DevSlice,
+    m: usize,
+) -> Result<(), EngineError> {
+    let misc = MiscKernels::new(cat);
+    sink.set_profile_tag(OP_TAG_HC_INJECT);
+    for ti in 0..if dhc_active { 1 } else { m } {
+        let xhc = ws.d_xhc.offset_bytes(ti * 8 * hidden).addr();
+        let (post, bn) = if dhc_active {
+            (ws.d_hc_post.addr(), m as i32)
+        } else {
+            (hc_post_static.addr(), 1)
+        };
+        misc.hc_block_inject(
+            sink,
+            xhc,
+            block_out.offset_bytes(ti * 2 * hidden).addr(),
+            post,
+            xhc,
+            hidden as i32,
+            bn,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
 /// Dispatches `FusedOp::DhcBlockInject` on `sink` (no-op if mixer fused into `d_xhc`).
 pub(crate) fn dispatch_dhc_block_inject<S: ComputeSink + ?Sized>(
     ctx: &mut CompiledDispatchCtx<'_>,
@@ -553,13 +497,13 @@ pub(crate) fn dispatch_dhc_block_inject<S: ComputeSink + ?Sized>(
     if dhc_mixer_fuses_hc(ctx.cfg, &ctx.layers[l], ctx.dhc_exec.allow_fuse_hc) {
         return Ok(());
     }
-    let attn_hc = ctx.dhc_hc[l][0];
+    let hc = ctx.dhc_hc[l][0];
     dispatch_inject_hc_block(
         (ctx.catalog, ctx.cfg.hidden_size as usize, ctx.ws),
         sink,
-        attn_hc.dhc.active,
+        hc.dhc.active,
         ws_slot(ctx.ws, block_out),
-        attn_hc.hc_post,
+        hc.hc_post,
         ctx.batch.m(),
     )
 }
@@ -598,7 +542,6 @@ pub(crate) fn dispatch_dhc_final_collapse<S: ComputeSink + ?Sized>(
 }
 
 /// Runs a live DHC-4 packed MoE step (`M=1`, `M=2..=8` batch/verify, or `M>1` prefill waves).
-#[expect(clippy::too_many_arguments, reason = "flat live DHC MoE step operands")]
 pub(crate) fn run_live_dhc_moe(
     ctx: &mut CompiledDispatchCtx<'_>,
     rt: &mut xedeek_l0::L0Runtime,
@@ -606,29 +549,32 @@ pub(crate) fn run_live_dhc_moe(
     tracker: Option<(&mut EngineStepTracker, u64)>,
     layer: usize,
 ) -> Result<(), EngineError> {
-    let m = ctx.batch.m();
-    let h = ctx.cfg.hidden_size as usize;
-    let ws = *ctx.ws;
-    let mlp_hc = ctx.dhc_hc[layer][1];
+    let (m, h, ws, mlp_hc, quants) = (
+        ctx.batch.m(),
+        ctx.cfg.hidden_size as usize,
+        *ctx.ws,
+        ctx.dhc_hc[layer][1],
+        moe.quants(),
+    );
     let pm = *ctx.layers[layer].packed_moe(layer as u16)?;
-    let quants = moe.quants();
-    if matches!(ctx.moe_pass, MoePass::Prefill) && m > 1 && !ctx.dhc_exec.target_tile {
-        let step = make_packed_step(
-            ctx.cfg,
-            &ws,
-            quants,
-            ctx.nvfp4_seq,
-            (ctx.moe_top_p, ctx.moe_min_k),
-            &mlp_hc,
-            &pm,
-            (layer, m, false),
-        );
-        let mut gpu = MoeGpuCtx {
-            weight_arena: ctx.weight_arena,
-            ws_arena: ctx.ws_arena,
-            runtime: rt,
-            catalog: ctx.catalog,
-        };
+    let is_wide_prefill =
+        matches!(ctx.moe_pass, MoePass::Prefill) && m > 1 && !ctx.dhc_exec.target_tile;
+    let use_batch = ctx.dhc_exec.use_batch_moe;
+    let fuse_hc = !is_wide_prefill
+        && moe.layer_hot_cap(layer) > 0
+        && (!use_batch || !ctx.moe_pass.is_decode())
+        && quants.1 == ExpertQuant::W4A16G128
+        && ctx.cfg.residual.hc_count == 4;
+    let step = make_packed_step(
+        ctx.cfg,
+        &ws,
+        (quants, ctx.nvfp4_seq),
+        (ctx.moe_top_p, ctx.moe_min_k),
+        (&mlp_hc, &pm),
+        (layer, m, fuse_hc),
+    );
+    let mut gpu = super::super::args!(MoeGpuCtx; weight_arena: ctx.weight_arena, ws_arena: ctx.ws_arena, runtime: rt, catalog: ctx.catalog);
+    if is_wide_prefill {
         let (gw, yc) = moe.exec_packed_prefill_with_waves(&step, &pm.hot_experts, &mut gpu)?;
         return dispatch_inject_moe_residual(
             (gpu.catalog, h, &ws),
@@ -638,28 +584,6 @@ pub(crate) fn run_live_dhc_moe(
             (m, gw, yc, false),
         );
     }
-    let use_batch = ctx.dhc_exec.use_batch_moe;
-    let allow_fused = !use_batch || !ctx.moe_pass.is_decode();
-    let fuse_hc = moe.layer_hot_cap(layer) > 0
-        && allow_fused
-        && quants.1 == ExpertQuant::W4A16G128
-        && ctx.cfg.residual.hc_count == 4;
-    let step = make_packed_step(
-        ctx.cfg,
-        &ws,
-        quants,
-        ctx.nvfp4_seq,
-        (ctx.moe_top_p, ctx.moe_min_k),
-        &mlp_hc,
-        &pm,
-        (layer, m, fuse_hc),
-    );
-    let mut gpu = MoeGpuCtx {
-        weight_arena: ctx.weight_arena,
-        ws_arena: ctx.ws_arena,
-        runtime: rt,
-        catalog: ctx.catalog,
-    };
     moe.exec_packed_step(
         &step,
         &pm.hot_experts,
@@ -677,253 +601,4 @@ pub(crate) fn run_live_dhc_moe(
             )
         },
     )
-}
-
-/// Returns whether prefill should use Layer-by-Layer (`LBL`) MoE coalescing for the remaining segment.
-#[must_use]
-pub(crate) const fn should_use_lbl_window(
-    seg_rem: usize,
-    chunk_cap: usize,
-    max_lbl_w: usize,
-    all_layers_resident: bool,
-) -> bool {
-    !all_layers_resident && seg_rem > PREFILL_CHUNK_M && max_lbl_w > chunk_cap
-}
-
-fn transfer_lbl_chunk(
-    engine: &mut CompiledEngine,
-    lbl_ws: &mut LblHostWorkspace,
-    (co, cm, has_sh, mlp_dhc): (usize, usize, bool, bool),
-    to_dev: bool,
-) -> Result<(), EngineError> {
-    let (h, ws, a, l) = (
-        engine.cfg.hidden_size as usize,
-        engine.ws,
-        &mut engine.ws_arena,
-        engine.runtime.compute()?,
-    );
-    let mut xfer = |dev: DevSlice, host: &mut PinnedHostBuffer, st| -> Result<(), EngineError> {
-        if to_dev {
-            dev.copy_h2d(a, l, host, co * st, cm * st, None, &[])?;
-        } else {
-            dev.copy_d2h(a, l, host, co * st, cm * st, None, &[])?;
-        }
-        Ok(())
-    };
-    xfer(ws.d_xhc, &mut lbl_ws.x_hc, 8 * h)?;
-    if mlp_dhc {
-        xfer(ws.d_hc_post, &mut lbl_ws.mlp_post, 16)?;
-    }
-    if has_sh {
-        xfer(ws.d_shared_out, &mut lbl_ws.shared_out, 2 * h)?;
-        xfer(ws.d_shared_hc_post, &mut lbl_ws.shared_hc_post, 16)?;
-    }
-    Ok(())
-}
-
-/// Runs a DHC-4 macro-window (`win_m <= 4096`) in Layer-by-Layer (`for l in 0..n_layers`) order.
-pub(crate) fn run_lbl_window(
-    engine: &mut CompiledEngine,
-    toks: &[i32],
-    pos_start: usize,
-    compute_logits: bool,
-    want_logits: bool,
-    on_hc: &mut impl FnMut(&mut CompiledEngine, usize, &[i32]) -> Result<(), EngineError>,
-) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-    super::qsa::ensure_tiered_kv_backing_slot(engine, 0, pos_start, toks.len())?;
-    let cap = engine.prefill_plan.chunk_size();
-    let want = toks
-        .len()
-        .div_ceil(cap)
-        .saturating_mul(cap)
-        .clamp(cap, LBL_WINDOW_TOKENS);
-    let mut lbl_ws = if let Some(mut ws) = engine.lbl_ws.take().filter(|w| w.cap_w >= want) {
-        ws.chunk_has_hot.resize(want.div_ceil(cap), false);
-        ws
-    } else {
-        engine.runtime.compute()?.synchronize()?;
-        LblHostWorkspace::alloc(
-            &engine.runtime,
-            want,
-            cap,
-            engine.cfg.hidden_size as usize,
-            (engine.cfg.moe.num_experts_per_tok as usize).max(1),
-        )?
-    };
-    let win = (toks.len(), cap, pos_start, toks.len().div_ceil(cap));
-    let res = (|| -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        let (h, nl, ple_l) = (
-            engine.cfg.hidden_size as usize,
-            engine.layers.len(),
-            engine.cfg.residual.ple_layer as usize,
-        );
-        let win_hist = engine.slot_tok_hist[0];
-        fill_replicated_embeddings(
-            &engine.embed_tokens_f16,
-            &engine.cfg,
-            engine.slot_multimodal[0].as_ref(),
-            toks,
-            pos_start,
-            lbl_ws.x_hc.as_bytes_mut(),
-            Some(&mut lbl_ws.clamped_toks),
-        )?;
-        if let Some(rp) = engine.ple.as_deref_mut() {
-            rp.cache.begin_direct_prefetch_tokens(
-                &rp.backing,
-                &rp.meta,
-                win_hist,
-                &lbl_ws.clamped_toks[..toks.len().min(64)],
-                pos_start,
-            )?;
-        }
-        if nl > 0 {
-            if ple_l == 0 {
-                engine.slot_tok_hist[0] = win_hist;
-            }
-            for c in 0..win.3 {
-                lbl_phase_a(engine, &mut lbl_ws, win, 0, c, true)?;
-            }
-        }
-        for l in 0..nl {
-            lbl_commit_layer(engine, &mut lbl_ws, win, (l, nl, ple_l, win_hist), toks, on_hc)?;
-        }
-        engine.slot_tok_hist[0] = win_hist;
-        engine.advance_slot_tok_hist(0, &lbl_ws.clamped_toks[..win.0]);
-        if !compute_logits {
-            engine.runtime.compute()?.synchronize()?;
-            return Ok((0, None));
-        }
-        let last_cm = (win.0 - (win.3 - 1) * cap).min(cap);
-        engine.dhc_last_token_lm_head(
-            engine.ws.d_xhc.offset_bytes((last_cm - 1) * 8 * h),
-            want_logits,
-        )
-    })();
-    engine.lbl_ws = Some(lbl_ws);
-    res
-}
-
-fn lbl_commit_layer(
-    engine: &mut CompiledEngine,
-    lbl_ws: &mut LblHostWorkspace,
-    win @ (win_m, cap, pos_start, chunks): (usize, usize, usize, usize),
-    (l, nl, ple_l, win_hist): (usize, usize, usize, [i32; 2]),
-    toks: &[i32],
-    on_hc: &mut impl FnMut(&mut CompiledEngine, usize, &[i32]) -> Result<(), EngineError>,
-) -> Result<(), EngineError> {
-    let (h, is_last, ws) = (engine.cfg.hidden_size as usize, l + 1 == nl, engine.ws);
-    let mlp_hc = engine.dhc_hc[l][1];
-    let pm = *engine.layers[l].packed_moe(l as u16)?;
-    let (gpu_wrote, has_cpu) = {
-        let moe = engine
-            .moe
-            .exec
-            .as_mut()
-            .ok_or_else(|| EngineError::Runtime("missing MoeExecutor for LBL".into()))?;
-        let step = make_packed_step(
-            &engine.cfg,
-            &ws,
-            moe.quants(),
-            engine.nvfp4_seq.as_ref(),
-            (engine.moe.top_p, engine.moe.min_k),
-            &mlp_hc,
-            &pm,
-            (l, cap, false),
-        );
-        let mut gpu = MoeGpuCtx {
-            weight_arena: &mut engine.weight_arena,
-            ws_arena: &mut engine.ws_arena,
-            runtime: &mut engine.runtime,
-            catalog: &engine.catalog,
-        };
-        moe.run_lbl_phase_b(
-            step.cfg,
-            l,
-            &pm.hot_experts,
-            &step.io,
-            &mut gpu,
-            lbl_ws,
-            (win_m, cap, chunks),
-        )?
-    };
-    let (has_sh, mlp_dhc) = (pm.shared_expert().is_some(), mlp_hc.dhc.active);
-    for c in 0..chunks {
-        let (co, cm) = (c * cap, (win_m - c * cap).min(cap));
-        let gw = gpu_wrote || lbl_ws.chunk_has_hot[c];
-        transfer_lbl_chunk(engine, lbl_ws, (co, cm, has_sh, mlp_dhc), true)?;
-        let (a, cl) = (&mut engine.ws_arena, engine.runtime.compute()?);
-        if gw {
-            ws.d_moe_out
-                .copy_h2d(a, cl, &lbl_ws.hot_out, co * 2 * h, cm * 2 * h, None, &[])?;
-        }
-        if has_cpu {
-            let dst = if gw { ws.d_y_cpu } else { ws.d_moe_out };
-            dst.copy_h2d(a, cl, &lbl_ws.y_cpu, co * 2 * h, cm * 2 * h, None, &[])?;
-        }
-        dispatch_inject_moe_residual(
-            (&engine.catalog, h, &ws),
-            cl,
-            &mlp_hc,
-            &pm,
-            (cm, gw || has_cpu, has_cpu && gw, false),
-        )?;
-        if is_last {
-            on_hc(engine, pos_start + co, &toks[co..co + cm])?;
-        } else {
-            if c == 0 && l + 1 == ple_l {
-                engine.slot_tok_hist[0] = win_hist;
-            }
-            lbl_phase_a(engine, lbl_ws, win, l + 1, c, false)?;
-        }
-    }
-    Ok(())
-}
-
-fn lbl_phase_a(
-    engine: &mut CompiledEngine,
-    lbl_ws: &mut LblHostWorkspace,
-    (win_m, cap, pos_start, chunks): (usize, usize, usize, usize),
-    layer: usize,
-    c: usize,
-    upload_xhc: bool,
-) -> Result<(), EngineError> {
-    let (h, co, ws) = (engine.cfg.hidden_size as usize, c * cap, engine.ws);
-    let cm = (win_m - co).min(cap);
-    if upload_xhc {
-        let (a, cl) = (&mut engine.ws_arena, engine.runtime.compute()?);
-        ws.d_xhc
-            .copy_h2d(a, cl, &lbl_ws.x_hc, co * 8 * h, cm * 8 * h, None, &[])?;
-    }
-    engine.run_dhc_layer_pre_moe(layer, &lbl_ws.clamped_toks[co..co + cm], pos_start + co)?;
-    if layer == engine.cfg.residual.ple_layer as usize {
-        engine.advance_slot_tok_hist(0, &lbl_ws.clamped_toks[co..co + cm]);
-    }
-    let mlp_hc = engine.dhc_hc[layer][1];
-    let pm = *engine.layers[layer].packed_moe(layer as u16)?;
-    let (has_sh, dhc) = (pm.shared_expert().is_some(), mlp_hc.dhc.active);
-    {
-        let moe = engine
-            .moe
-            .exec
-            .as_mut()
-            .ok_or_else(|| EngineError::Runtime("missing MoeExecutor for LBL".into()))?;
-        let step = make_packed_step(
-            &engine.cfg,
-            &ws,
-            moe.quants(),
-            engine.nvfp4_seq.as_ref(),
-            (engine.moe.top_p, engine.moe.min_k),
-            &mlp_hc,
-            &pm,
-            (layer, cm, false),
-        );
-        let mut gpu = MoeGpuCtx {
-            weight_arena: &mut engine.weight_arena,
-            ws_arena: &mut engine.ws_arena,
-            runtime: &mut engine.runtime,
-            catalog: &engine.catalog,
-        };
-        moe.lbl_phase_a_route_and_d2h(&step, &mut gpu, lbl_ws, (co, c + 1 == chunks))?;
-    }
-    transfer_lbl_chunk(engine, lbl_ws, (co, cm, has_sh, dhc), false)
 }

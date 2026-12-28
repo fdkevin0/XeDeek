@@ -27,8 +27,8 @@ use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{AttnGateType, ModelConfig};
 use xedeek_hf::PleRamQuant;
 use xedeek_l0::{
-    CommandListGraph, CommandQueue, DeviceArena, DeviceBuffer, KernelCatalog, L0Runtime,
-    PagedKvBufs, PinnedHostBuffer, INKLING_SCONV_RING_SLOTS,
+    DeviceArena, DeviceBuffer, KernelCatalog, L0Runtime, PagedKvBufs, PinnedHostBuffer,
+    INKLING_SCONV_RING_SLOTS,
 };
 use xedeek_runtime::api::MultimodalEmbedding;
 use xedeek_runtime::telemetry::RequestResourceSnapshot;
@@ -38,7 +38,6 @@ use crate::causal_target::{
     MAX_VERIFY_M,
 };
 use crate::drafters::eagle3::Eagle3Drafter;
-use crate::drafters::qwen4_mtp::spec_decode::SpeculativeDecoder;
 use crate::gdn::GdnLayerWeights;
 use crate::kv::dc_box::{DcBoxConfig, L4WorkingSetConfig};
 use crate::kv::nvme_cache::{
@@ -57,7 +56,9 @@ use crate::ple::table::PleTableState;
 use crate::policy::host_memory::ColdExpertBackingOverride;
 use crate::policy::DEFAULT_VRAM_HEADROOM_BYTES;
 use crate::prefix_cache::inkling_l1::{LoopedAttnResFingerprint, LoopedL1PrefixIndex};
-use crate::prefix_cache::{PrefixCacheManager, PrefixCacheProbe, PrefixCacheStats, RewindKeepConfig};
+use crate::prefix_cache::{
+    PrefixCacheManager, PrefixCacheProbe, PrefixCacheStats, RewindKeepConfig,
+};
 use crate::spec_driver::MtpAdaptiveKController;
 use crate::state::StateArena;
 use crate::telemetry::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
@@ -68,10 +69,11 @@ pub use crate::gdn::gdn_slot_state_bytes;
 pub(crate) use dc_box::CompiledSparseOverride;
 pub(crate) use dc_box::{plan_zero_host_kv_window, SparseOverrideSource};
 pub use dc_box::{CompiledDcBoxState, MlaDcBoxSelection};
-pub use exec::ReplayPath;
-pub use ops::dhc::{DynamicHcDeviceWeights, HcLayerWeights, PrefillParityMode};
+pub use exec::{CompiledGraphReplay, GraphReplayPolicy, ReplayPath};
 pub(crate) use ops::dhc::PackedMoeLayerWeights;
-pub(crate) use ops::mtp_verify::{BatchDecodeScratch, GdnVerifyMode};
+pub use ops::dhc::{DynamicHcDeviceWeights, HcLayerWeights, PrefillParityMode};
+pub(crate) use ops::dhc_exec::BatchDecodeScratch;
+pub(crate) use ops::gdn::GdnVerifyMode;
 pub use ops::qsa::QsaLayerDeviceWeights;
 pub(crate) use ops::qsa::TieredKvDevice;
 pub(crate) use ops::{GdnSpecRollback, MutableDecodePatch};
@@ -108,27 +110,6 @@ pub(crate) const INKLING_UNPADDED_VOCAB: usize = 200_058;
 pub(crate) const INKLING_MAX_MOE_GROUPS: usize = 384;
 pub(crate) const ATTNRES_IO_OUT_OFF: usize = COMPILED_PREFILL_CHUNK_M * 4;
 pub(crate) const ATTNRES_IO_KEFF_OFF: usize = (COMPILED_PREFILL_CHUNK_M + 1) * 4;
-
-/// Policy for Level Zero mutable [`CommandListGraph`] replay on `M == 1` pure-GPU decode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum GraphReplayPolicy {
-    /// Always submit directly to `ImmediateList`.
-    Disabled,
-    /// Select the empirically fastest safe transport (direct `ImmediateList` on Arc A770).
-    #[default]
-    Auto,
-    /// Force live `MutableCmdListExp` record -> POD arg patch -> replay on eligible `M == 1` steps.
-    Force,
-}
-
-impl GraphReplayPolicy {
-    /// Returns `true` when `forward_chunk_slot` should actively use mutable graph replay.
-    #[inline]
-    #[must_use]
-    pub const fn should_replay_live(self) -> bool {
-        matches!(self, Self::Force)
-    }
-}
 
 /// Cumulative MoE routing and EPLB residency statistics.
 #[derive(Debug, Clone, Copy, Default)]
@@ -205,6 +186,10 @@ pub struct NemoChonkMtpOutput {
 }
 
 /// Loader and runtime options for [`CompiledEngine`] / [`crate::CompiledRunner`].
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public load options mirror CLI/config flags"
+)]
 #[derive(Debug, Clone)]
 pub struct CompiledLoadOptions {
     /// Directory containing `xedeek_acm_g10.zebin_pack` (or `.cpp.o` kernel bundles).
@@ -324,7 +309,30 @@ macro_rules! pod {
 macro_rules! args {
     ($($ty:ident)::+; $($f:ident : $v:expr),* $(,)?) => { $($ty)::+ { $($f: $v),* } };
 }
-pub(crate) use {args, pod};
+macro_rules! dispatch_ctx {
+    ($s:expr, $addrs:expr, $batch:expr, $lm:expr, $pass:expr, $aux:expr, $replay:expr, $gdp_snap:expr, $probes:expr, $patches:expr) => {
+        dispatch_ctx!($s, $addrs, $batch, $lm, $pass, $aux, $replay, $gdp_snap, $probes, $patches, $crate::models::compiled::DhcExecFlags::default())
+    };
+    ($s:expr, $addrs:expr, $batch:expr, $lm:expr, $pass:expr, $aux:expr, $replay:expr, $gdp_snap:expr, $probes:expr, $patches:expr, $dhc_exec:expr) => {
+        args!(CompiledDispatchCtx; catalog: &$s.catalog, cfg: &$s.cfg, weight_arena: &mut $s.weight_arena,
+            state_arena: &$s.state_arena, ws_arena: &mut $s.ws_arena, norm_weights: &$s.norm_weights,
+            wide_conns: &$s.wide_conns, wide_readout_w: $s.wide_readout_w,
+            dhc_hc: &$s.dhc_hc, dhc_final: $s.dhc_final, dhc_exec: $dhc_exec,
+            gdn_rec_alt_addr: $s.gdn_rec_alt.as_ref().map_or(0, DeviceBuffer::device_addr),
+            gdn_rec_swapped: $s.gdn_rec_swapped,
+            layers: &$s.layers, kv: $s.kv_store.view($addrs.page_table),
+            gdn_planes: $s.planes.gdn, qsa_k_idx_planes: &$s.planes.qsa_k_idx,
+            gdp_planes: &$s.planes.gdp, dsa_planes: &$s.planes.dsa,
+            ws: &$s.ws, nvfp4_seq: $s.nvfp4_seq.as_ref(), addrs: $addrs,
+            sparse_overrides: $s.cache.dc_box.as_ref().map_or(SparseOverrideSource::None, SparseOverrideSource::DcBox),
+            pad_k: $s.pad_k, prefill_chunk_m: $s.prefill_chunk_m, batch: $batch, lm_mode: $lm,
+            moe_pass: $pass, moe_top_p: $s.moe.top_p, moe_min_k: $s.moe.min_k, capture_aux: $aux,
+            record_gdn_replay: $replay, record_gdp_snaps: $gdp_snap, probe_blocks: $probes,
+            spec_rollback: $s.spec.gdn_rollback.as_mut(),
+            attn_res: $s.attn_res.as_ref().map($crate::models::compiled::AttnResRuntime::exec_ctx), mutable_patches: $patches)
+    };
+}
+pub(crate) use {args, dispatch_ctx, pod};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompiledQuadIds(pub(crate) [usize; 4]);
@@ -376,11 +384,9 @@ impl CompiledKvStore {
                 kv_planes,
                 kv_quant,
                 ..
-            } => CompiledKvView::Arena {
-                kv_planes,
-                page_table: static_pt_addr,
-                kv_quant: *kv_quant,
-            },
+            } => {
+                args!(CompiledKvView::Arena; kv_planes: kv_planes, page_table: static_pt_addr, kv_quant: *kv_quant)
+            }
             Self::Paged(kv) => CompiledKvView::Paged(kv.view()),
             Self::Tiered(tkv) => CompiledKvView::Tiered(tkv.as_ref()),
         }
@@ -538,6 +544,7 @@ pub(crate) struct AttnResExecCtx<'a> {
     pub(crate) moe_min_k: usize,
 }
 
+/// Device slices for DHC-4 final collapse and LM head.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DhcFinalWeights {
     pub(crate) final_norm: DevSlice,
@@ -546,7 +553,11 @@ pub(crate) struct DhcFinalWeights {
     pub(crate) lm_head: LinearWeight,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "internal DHC dispatch toggles"
+)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DhcExecFlags {
     pub(crate) allow_fuse_hc: bool,
     pub(crate) use_fused_ab_conv: bool,
@@ -559,23 +570,11 @@ pub(crate) struct DhcExecFlags {
     pub(crate) moe_quants: (ExpertQuant, ExpertQuant),
 }
 
-impl Default for DhcExecFlags {
-    fn default() -> Self {
-        Self {
-            allow_fuse_hc: false,
-            use_fused_ab_conv: false,
-            use_chunked_gdn: false,
-            use_planar_qkv: false,
-            use_split_gqa: false,
-            target_tile: false,
-            use_batch_moe: false,
-            gdn_verify_mode: None,
-            moe_quants: (ExpertQuant::W4A16G128, ExpertQuant::W4A16G128),
-        }
-    }
-}
-
 /// Plain data context passed to static `FusedOp` dispatchers (zero `impl` methods, zero cycle).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat internal op dispatch context"
+)]
 pub(crate) struct CompiledDispatchCtx<'a> {
     pub(crate) catalog: &'a KernelCatalog,
     pub(crate) cfg: &'a ModelConfig,
@@ -868,6 +867,17 @@ pub(crate) struct CompiledLayerWeights {
     pub(crate) channel_mixer: ChannelMixerWeights,
 }
 
+macro_rules! layer_part {
+    ($fn:ident, $field:ident, $pat:path, $ret:ty, $lbl:literal) => {
+        pub(crate) fn $fn(&self, l: u16) -> Result<&$ret, EngineError> {
+            match self.$field {
+                $pat(ref v) => Ok(v),
+                _ => Err(EngineError::Runtime(format!("layer {l} missing {}", $lbl))),
+            }
+        }
+    };
+}
+
 impl CompiledLayerWeights {
     pub(crate) fn gqa_moe(
         qkv: LinearWeight,
@@ -887,29 +897,41 @@ impl CompiledLayerWeights {
         }
     }
 
-    pub(crate) fn gqa(&self, l: u16) -> Result<&GqaLayerWeights, EngineError> {
-        let TokenMixerWeights::Gqa(ref g) = self.token_mixer else {
-            return Err(EngineError::Runtime(format!("layer {l} missing GQA")));
-        };
-        Ok(g)
-    }
-    pub(crate) fn moe(&self, l: u16) -> Result<&MoeLayerWeights, EngineError> {
-        let ChannelMixerWeights::Moe(ref m) = self.channel_mixer else {
-            return Err(EngineError::Runtime(format!("layer {l} missing MoE")));
-        };
-        Ok(m)
-    }
-    pub(crate) fn latent_moe(&self, l: u16) -> Result<&LatentMoeWeights, EngineError> {
-        let ChannelMixerWeights::LatentMoe(ref m) = self.channel_mixer else {
-            return Err(EngineError::Runtime(format!("layer {l} missing LatentMoe")));
-        };
-        Ok(m)
-    }
-    pub(crate) fn packed_moe(&self, l: u16) -> Result<&PackedMoeLayerWeights, EngineError> {
-        let ChannelMixerWeights::PackedMoe(ref m) = self.channel_mixer else {
-            return Err(EngineError::Runtime(format!("layer {l} missing PackedMoe")));
-        };
-        Ok(m)
+    layer_part!(
+        gqa,
+        token_mixer,
+        TokenMixerWeights::Gqa,
+        GqaLayerWeights,
+        "GQA"
+    );
+    layer_part!(
+        moe,
+        channel_mixer,
+        ChannelMixerWeights::Moe,
+        MoeLayerWeights,
+        "MoE"
+    );
+    layer_part!(
+        latent_moe,
+        channel_mixer,
+        ChannelMixerWeights::LatentMoe,
+        LatentMoeWeights,
+        "LatentMoe"
+    );
+    layer_part!(
+        packed_moe,
+        channel_mixer,
+        ChannelMixerWeights::PackedMoe,
+        PackedMoeLayerWeights,
+        "PackedMoe"
+    );
+
+    pub(crate) fn dhc_out_quant(&self) -> Option<WeightQuant> {
+        match &self.token_mixer {
+            TokenMixerWeights::Gdn(g) => Some(g.out.quant),
+            TokenMixerWeights::Qsa(q) => Some(q.o_proj.quant),
+            _ => None,
+        }
     }
     pub(crate) fn push_projection_quants(&self, out: &mut Vec<WeightQuant>) {
         match self.token_mixer {
@@ -959,61 +981,6 @@ impl CompiledLayerWeights {
     }
 }
 
-/// Level Zero [`CommandListGraph`] decode-step recording and replay manager for [`CompiledEngine`].
-#[derive(Default)]
-pub struct CompiledGraphReplay {
-    policy: GraphReplayPolicy,
-    pub(crate) graph: Option<CommandListGraph>,
-    pub(crate) fallback_queue: Option<CommandQueue>,
-    pub(crate) recorded_key: Option<(usize, usize)>,
-    pub(crate) recorded_slot_lm: Option<(usize, CompiledLmMode)>,
-    pub(crate) patches: Vec<MutableDecodePatch>,
-}
-
-impl CompiledGraphReplay {
-    /// Creates an empty, unrecorded [`CompiledGraphReplay`] state (`0 B` overhead until used).
-    #[must_use]
-    pub const fn new() -> Self {
-        Self::with_policy(GraphReplayPolicy::Auto)
-    }
-    /// Creates an empty [`CompiledGraphReplay`] state with explicit [`GraphReplayPolicy`].
-    #[must_use]
-    pub const fn with_policy(policy: GraphReplayPolicy) -> Self {
-        args!(Self; policy: policy, graph: None, fallback_queue: None, recorded_key: None,
-            recorded_slot_lm: None, patches: Vec::new())
-    }
-    /// Active [`GraphReplayPolicy`].
-    #[must_use]
-    pub const fn policy(&self) -> GraphReplayPolicy {
-        self.policy
-    }
-    /// Updates [`GraphReplayPolicy`] and invalidates any cached graph if disabled.
-    pub fn set_policy(&mut self, policy: GraphReplayPolicy) {
-        self.policy = policy;
-        if !policy.should_replay_live() {
-            self.invalidate();
-        }
-    }
-    /// Returns the currently recorded `(slot, pos)` key if a closed graph is cached.
-    #[must_use]
-    pub const fn recorded_key(&self) -> Option<(usize, usize)> {
-        self.recorded_key
-    }
-    /// Number of kernel launches recorded inside the cached graph (`0` if unrecorded).
-    #[must_use]
-    pub fn launch_count(&self) -> usize {
-        self.graph
-            .as_ref()
-            .map_or(0, CommandListGraph::launch_count)
-    }
-    /// Invalidates any cached recorded graph key and mutable patch descriptors.
-    pub fn invalidate(&mut self) {
-        self.recorded_key = None;
-        self.recorded_slot_lm = None;
-        self.patches.clear();
-    }
-}
-
 #[derive(Debug, Default, Clone)]
 pub(crate) struct CompiledSlotState {
     pub(crate) cached_tokens: Vec<i32>,
@@ -1056,7 +1023,6 @@ pub(crate) struct CompiledCacheState {
 pub(crate) struct CompiledSpecState {
     pub(crate) eagle3: Option<Box<(Eagle3Drafter, SpecDecodeConfig)>>,
     pub(crate) mtp: Option<Box<EmbeddedMtpState>>,
-    pub(crate) qwen4_mtp: Option<Box<SpeculativeDecoder>>,
     pub(crate) aux: AuxCaptureBuf,
     pub(crate) gdn_rollback: Option<GdnSpecRollback>,
     pub(crate) last_verify_pos_start: usize,
@@ -1134,6 +1100,14 @@ impl CompiledEngine {
     pub const fn program(&self) -> &CompiledProgram {
         &self.program
     }
+    #[must_use]
+    pub(crate) const fn is_dhc(&self) -> bool {
+        self.program.is_dhc()
+    }
+    #[must_use]
+    pub(crate) const fn is_wide_res(&self) -> bool {
+        self.program.is_wide_res()
+    }
     /// Algebraic [`StateArena`] owning persistent KV, SWA ring, GDN, GDP, and DSA buffers.
     #[must_use]
     pub const fn state_arena(&self) -> &StateArena {
@@ -1149,10 +1123,10 @@ impl CompiledEngine {
     pub fn hot_cap(&self) -> usize {
         self.moe.exec.as_ref().map_or(0, |m| m.runtime_meta().0)
     }
-    /// Returns `true` when an embedded MTP drafter layer is loaded (`WideResidual` or `Qwen4` MTP).
+    /// Returns `true` when an embedded MTP drafter layer is loaded.
     #[must_use]
     pub const fn has_mtp(&self) -> bool {
-        self.spec.mtp.is_some() || self.spec.qwen4_mtp.is_some()
+        self.spec.mtp.is_some()
     }
     /// Returns the attached optional `Qwen4` 3-layer MFlashKV lookahead overlay, if loaded.
     #[must_use]
@@ -1199,7 +1173,7 @@ impl CompiledEngine {
             moe.maybe_checkpoint_hot_order();
         }
     }
-    pub(crate) fn with_prefix_cache<R>(
+    pub(super) fn with_prefix_cache<R>(
         &mut self,
         f: impl FnOnce(&mut Self, &mut PrefixCacheManager) -> R,
     ) -> Option<R> {
@@ -1220,7 +1194,9 @@ impl CompiledEngine {
             (self.ws.d_rope_cos.addr(), self.ws.d_rope_sin.addr())
         } else {
             (
-                self.static_bufs.first().map_or(0, DeviceBuffer::device_addr),
+                self.static_bufs
+                    .first()
+                    .map_or(0, DeviceBuffer::device_addr),
                 self.static_bufs.get(1).map_or(0, DeviceBuffer::device_addr),
             )
         };
@@ -1272,11 +1248,12 @@ impl CompiledEngine {
         page: usize,
         planes: [&[u8]; 3],
     ) -> Result<(), EngineError> {
-        let err = EngineError::InvalidKvPlan("MLA cold spill requires DC-Box or zero_host_kv");
         self.cache
             .dc_box
             .as_mut()
-            .ok_or(err)?
+            .ok_or(EngineError::InvalidKvPlan(
+                "MLA cold spill requires DC-Box or zero_host_kv",
+            ))?
             .spill_cold_page_direct(layer, page, planes)
     }
     /// Selects absorbed MLA cold pages via `DC-Box` and fetches non-VRAM pages via `DirectBlockIo`.
@@ -1317,7 +1294,6 @@ impl CompiledEngine {
     pub fn set_graph_replay_policy(&mut self, policy: GraphReplayPolicy) {
         self.graph_replay.set_policy(policy);
     }
-
     /// Prepares the compacted `DC-Box` sparse page table for `(visit, slot)` decode.
     pub fn prepare_dc_box_decode_visit(
         &mut self,
@@ -1332,10 +1308,13 @@ impl CompiledEngine {
         };
         self.graph_replay.invalidate();
         let full_pt = self.kv_store.page_table_slot(slot);
-        let list = self.runtime.compute()?;
-        dc.prepare_visit_slot(list, (visit, slot, pos_start, m), q_heads, full_pt)
+        dc.prepare_visit_slot(
+            self.runtime.compute()?,
+            (visit, slot, pos_start, m),
+            q_heads,
+            full_pt,
+        )
     }
-
     /// Installs per-slot multimodal embeddings (1-stream or 4-stream DHC) and synthesizes M-RoPE `cos`/`sin`.
     pub fn set_multimodal_inputs_slot(
         &mut self,
@@ -1358,7 +1337,8 @@ impl CompiledEngine {
         } else {
             1
         };
-        let shape = args!(MropeShape; prompt_len: prompt_len, cap_tokens: prompt_len.saturating_add(max_gen.min(4096)).clamp(prompt_len, self.max_ctx),
+        let shape = args!(MropeShape; prompt_len: prompt_len,
+            cap_tokens: prompt_len.saturating_add(max_gen.min(4096)).clamp(prompt_len, self.max_ctx),
             half_rot: paged_rotary_dim(&self.cfg, self.num_gdn_layers) / 2, rope_theta: self.cfg.rope_theta,
             hidden_size: self.cfg.hidden_size as usize, geom: MultimodalGeometry::from_config(&self.cfg, hc_count));
         let ctx = self.runtime.context().clone();
@@ -1370,7 +1350,6 @@ impl CompiledEngine {
         )?);
         Ok(())
     }
-
     pub(crate) fn ensure_mrope_pos_slot(
         &mut self,
         slot: usize,
@@ -1389,7 +1368,6 @@ impl CompiledEngine {
         }
         Ok(())
     }
-
     /// Configures dynamic top-p MoE truncation (`top_p = 1.0` = fixed top-k) and syncs L1 prefix state.
     pub fn set_moe_top_p(&mut self, top_p: f32, min_k: usize) {
         self.moe.top_p = top_p.clamp(0.01, 1.0);
@@ -1402,7 +1380,6 @@ impl CompiledEngine {
             }
         }
     }
-
     /// Resets the device dynamic-k accumulator and call counter.
     pub fn reset_moe_k_eff_stats(&mut self) -> Result<(), EngineError> {
         let Some(ar) = self.attn_res.as_mut() else {
@@ -1417,7 +1394,6 @@ impl CompiledEngine {
         ar.moe_k_eff_calls = 0;
         Ok(())
     }
-
     /// Returns the mean effective active experts per MoE call since last reset.
     pub fn read_mean_moe_k_eff(&mut self) -> Result<f64, EngineError> {
         let tk = self.cfg.moe.num_experts_per_tok as usize;
@@ -1444,7 +1420,6 @@ impl CompiledEngine {
         );
         Ok(f64::from(sum) / (ar.moe_k_eff_calls as f64))
     }
-
     pub(crate) fn reset_slot_sconv_rings(&mut self, slot: usize) -> Result<(), EngineError> {
         if self.attn_res.is_none() && self.planes.gdn.is_none() {
             return Ok(());

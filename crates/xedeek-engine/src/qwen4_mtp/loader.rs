@@ -12,12 +12,12 @@ use xedeek_hf::{
 };
 use xedeek_l0::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
 
-use super::super::dflash2::loader::{DFLASH2_TOPK, DFLASH2_TOPK_BLOCKS};
 use crate::arena_upload::{define_arena_workspace, run_two_pass, ArenaLayout, WeightPass};
 use crate::causal_target::{
     cpu_moe_fmt_to_expert_quant, tensor_dtype_cpu_moe_fmt, upload_bytes_arena, with_upload_ring,
     DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M,
 };
+use crate::drafters::dflash2::loader::{DFLASH2_TOPK, DFLASH2_TOPK_BLOCKS};
 use crate::kv::paged::KvPageLayout;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::model_loader::load_shared_expert_pass;
@@ -26,7 +26,7 @@ use crate::models::compiled::{
     DynamicHcDeviceWeights, HcLayerWeights, PackedMoeLayerWeights, QsaLayerDeviceWeights,
 };
 use crate::moe::{
-    load_routed_experts_pass, ExpertSeedPolicy, HotExpertSlices, LayerColdBank, OwnedLayerExperts,
+    load_routed_experts_pass, ExpertSeedPolicy, LayerColdBank, OwnedLayerExperts,
     RoutedExpertPassSpec, DEV_HOT_META_SIZE_BYTES, GPU_VERIFY_TOPK, SIZEOF_BATCH_ROUTED_PACK,
 };
 use crate::EngineError;
@@ -185,55 +185,18 @@ fn load_mtp_dhc_pass(
     load_dhc_pass(p, rel, meta, hc_norm, h)
 }
 
-fn load_mtp_experts_pass(
+fn load_mtp_layer_pass(
     p: &mut WeightPass<'_>,
     cfg: &ModelConfig,
     [gq, dq]: [ExpertQuant; 2],
     gpu_experts: bool,
-) -> Result<(HotExpertSlices, DevSlice, Option<OwnedLayerExperts>), EngineError> {
-    let (h, ne, mi) = (
+) -> Result<(MtpLayerWeights, DevSlice, Option<OwnedLayerExperts>), EngineError> {
+    let (h, ne, mi, ld, fp8) = (
         cfg.hidden_size as usize,
         cfg.moe.num_experts as usize,
         cfg.moe.moe_intermediate_size as usize,
-    );
-    let lens = ExpertByteLens::compute(gq, dq, h, mi);
-    let spec = RoutedExpertPassSpec::new(ne, h, usize::from(gpu_experts) * ne, (gq, dq), lens);
-    let (loader, fp8) = (p.loader()?, p.fp8_block());
-    let (hot, bank) = load_routed_experts_pass(p, &spec, ExpertSeedPolicy::Identity, None, || {
-        Ok(load_moe_experts_layer(
-            loader,
-            "mtp.layers.",
-            0,
-            ne,
-            mi,
-            h,
-            MoeQuantMode::W3GuW4Dn,
-            fp8,
-        )?)
-    })?;
-    let slots: Vec<u8> = (0..ne as i16).flat_map(i16::to_le_bytes).collect();
-    let d_slots = if gpu_experts {
-        p.bytes(&slots)?
-    } else {
-        DevSlice::null()
-    };
-    let owned = bank.and_then(|b| match b {
-        LayerColdBank::Hybrid(o) => Some(o),
-        LayerColdBank::Direct { .. } => None,
-    });
-    Ok((hot, d_slots, owned))
-}
-
-fn load_mtp_layer_pass(
-    p: &mut WeightPass<'_>,
-    cfg: &ModelConfig,
-    moe_quants: [ExpertQuant; 2],
-    gpu_experts: bool,
-) -> Result<(MtpLayerWeights, DevSlice, Option<OwnedLayerExperts>), EngineError> {
-    let (h, num_e, ld) = (
-        cfg.hidden_size as usize,
-        cfg.moe.num_experts as usize,
         p.loader()?,
+        p.fp8_block(),
     );
     let shared_expert = load_shared_expert_pass(p, cfg, W4_DT)?;
     let attn_hc = HcLayerWeights {
@@ -244,12 +207,42 @@ fn load_mtp_layer_pass(
         dhc: load_mtp_dhc_pass(p, "mlp_hyper_connection", true, h)?,
         ..Default::default()
     };
-    let qsa = load_qsa_layer_pass(p, cfg, (W4_DT, p.fp8_block()), 0, false)?;
+    let qsa = load_qsa_layer_pass(p, cfg, (W4_DT, fp8), 0, false)?;
     let rb = "mlp.gate.e_score_correction_bias";
-    let router_w = p.f16("mlp.gate.weight", num_e * h)?;
-    let router_bias = p.f32_if(ld.has(&p.key(rb)), rb, num_e)?;
-    let (hot_experts, d_slot_table, host_experts) =
-        load_mtp_experts_pass(p, cfg, moe_quants, gpu_experts)?;
+    let (router_w, router_bias) = (
+        p.f16("mlp.gate.weight", ne * h)?,
+        p.f32_if(ld.has(&p.key(rb)), rb, ne)?,
+    );
+    let spec = RoutedExpertPassSpec::new(
+        ne,
+        h,
+        usize::from(gpu_experts) * ne,
+        (gq, dq),
+        ExpertByteLens::compute(gq, dq, h, mi),
+    );
+    let (hot_experts, bank) =
+        load_routed_experts_pass(p, &spec, ExpertSeedPolicy::Identity, None, || {
+            Ok(load_moe_experts_layer(
+                ld,
+                "mtp.layers.",
+                0,
+                ne,
+                mi,
+                h,
+                MoeQuantMode::W3GuW4Dn,
+                fp8,
+            )?)
+        })?;
+    let slots: Vec<u8> = (0..ne as i16).flat_map(i16::to_le_bytes).collect();
+    let d_slot_table = if gpu_experts {
+        p.bytes(&slots)?
+    } else {
+        DevSlice::null()
+    };
+    let host_experts = bank.and_then(|b| match b {
+        LayerColdBank::Hybrid(o) => Some(o),
+        LayerColdBank::Direct { .. } => None,
+    });
     Ok((
         MtpLayerWeights {
             attn_hc,

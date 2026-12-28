@@ -9,6 +9,7 @@ use xedeek_hf::SafetensorsLoader;
 use xedeek_l0::{DeviceArena, PagedKvBufs};
 
 use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant};
+use crate::gdn::{dispatch_gdn_core, GdnDispatchEnv, GdnRecurrentMode, GdnStepArgs};
 use crate::kv::paged::KvPageLayout;
 use crate::kv::PrefillPlan;
 use crate::linear_dispatch::WeightQuant;
@@ -18,10 +19,10 @@ use crate::models::compiled::loader::dhc::{
 };
 use crate::models::compiled::ops::dhc::{
     dhc_mixer_fuses_hc, dispatch_hc_input_norm, dispatch_inject_hc_block,
-    dispatch_linear_or_hc_inject, dispatch_resident_dhc_moe, should_use_lbl_window,
-    DynamicHcDeviceWeights, HcLayerWeights, PackedMoeLayerWeights, PrefillParityMode,
+    dispatch_linear_or_hc_inject, dispatch_resident_dhc_moe, DynamicHcDeviceWeights,
+    HcLayerWeights, PackedMoeLayerWeights, PrefillParityMode,
 };
-use crate::gdn::{dispatch_gdn_core, GdnDispatchEnv, GdnRecurrentMode, GdnStepArgs};
+use crate::models::compiled::ops::dhc_exec::should_use_lbl_window;
 use crate::models::compiled::ops::mtp_verify::{supports_fused_verify_m1_4, GdnVerifyMode};
 use crate::models::compiled::ops::qsa::{
     dispatch_dense_qsa_attn, dispatch_qsa_qkv_gate_idx, QsaLayerDeviceWeights,
@@ -222,6 +223,7 @@ impl DhcHarness {
         )
     }
 
+    #[expect(clippy::too_many_lines, reason = "offline DHC layer loop harness")]
     fn run_layers(
         &mut self,
         layers: &[CompiledLayerWeights],
@@ -230,7 +232,7 @@ impl DhcHarness {
         (m, pos_start, prefill): (usize, usize, bool),
     ) -> Result<(), EngineError> {
         let is_batch = slots.is_some();
-        let m = slots.map_or(m, |s| s.len());
+        let m = slots.map_or(m, <[DecodeSlotInput]>::len);
         let allow_fuse = !prefill && !is_batch;
         let rope = (self.ws.d_rope_cos.addr(), self.ws.d_rope_sin.addr());
         let [w_arena, _, ws_arena] = &mut self.arenas;
@@ -240,7 +242,13 @@ impl DhcHarness {
                 &mut self.env.sink,
                 ws_arena,
                 &ahc.dhc,
-                (ahc.hc_pre, Some(ahc.hc_res), ahc.norm, self.ws.d_xhc, self.ws.d_norm),
+                (
+                    ahc.hc_pre,
+                    Some(ahc.hc_res),
+                    ahc.norm,
+                    self.ws.d_xhc,
+                    self.ws.d_norm,
+                ),
                 m,
                 true,
             )?;
@@ -253,7 +261,11 @@ impl DhcHarness {
                             sl.iter().map(|x| self.gdn.1[x.slot_id]).collect(),
                             sl.iter().map(|x| x.pos as i32).collect(),
                         ),
-                        None => (vec![self.gdn.0[0]], vec![self.gdn.1[0]], vec![pos_start as i32]),
+                        None => (
+                            vec![self.gdn.0[0]],
+                            vec![self.gdn.1[0]],
+                            vec![pos_start as i32],
+                        ),
                     };
                     let mut env = GdnDispatchEnv {
                         catalog: &self.env.catalog,
@@ -310,45 +322,55 @@ impl DhcHarness {
                         false,
                     )?;
                     let strides = crate::models::compiled::ops::qsa::qsa_row_strides(&self.cfg);
-                    match slots {
-                        Some(sl) => {
-                            for (ri, s) in sl.iter().enumerate() {
-                                let addrs = crate::models::compiled::ops::qsa::qsa_row_addrs(
-                                    strides,
-                                    &self.ws,
-                                    has_g,
-                                    None,
-                                    ri,
-                                );
-                                dispatch_dense_qsa_attn(
-                                    (&self.env.catalog, &self.cfg, w_arena, &self.ws, KvQuantMode::Q8_0),
-                                    &mut self.env.sink,
-                                    qsa,
-                                    addrs,
-                                    (self.qsa_idx[s.slot_id], self.kv[s.slot_id], rope),
-                                    (256, self.cfg.mixer.qsa_budget as usize, 1, s.pos as i32),
-                                    (has_idx, true),
-                                )?;
-                            }
-                        }
-                        None => {
-                            let addrs = (
-                                self.ws.d_qkv.addr(),
-                                self.ws.d_q_rot.addr(),
-                                has_g.then_some(self.ws.d_attn_gate.addr()),
-                                self.ws.d_attn_out.addr(),
-                                self.ws.d_qsa_idx_qk_f16.addr(),
+                    if let Some(sl) = slots {
+                        for (ri, s) in sl.iter().enumerate() {
+                            let addrs = crate::models::compiled::ops::qsa::qsa_row_addrs(
+                                strides, &self.ws, has_g, None, ri,
                             );
                             dispatch_dense_qsa_attn(
-                                (&self.env.catalog, &self.cfg, w_arena, &self.ws, KvQuantMode::Q8_0),
+                                (
+                                    &self.env.catalog,
+                                    &self.cfg,
+                                    w_arena,
+                                    &self.ws,
+                                    KvQuantMode::Q8_0,
+                                ),
                                 &mut self.env.sink,
                                 qsa,
                                 addrs,
-                                (self.qsa_idx[0], self.kv[0], rope),
-                                (256, self.cfg.mixer.qsa_budget as usize, m as i32, pos_start as i32),
-                                (has_idx, !prefill),
+                                (self.qsa_idx[s.slot_id], self.kv[s.slot_id], rope),
+                                (256, self.cfg.mixer.qsa_budget as usize, 1, s.pos as i32),
+                                (has_idx, true),
                             )?;
                         }
+                    } else {
+                        let addrs = (
+                            self.ws.d_qkv.addr(),
+                            self.ws.d_q_rot.addr(),
+                            has_g.then_some(self.ws.d_attn_gate.addr()),
+                            self.ws.d_attn_out.addr(),
+                            self.ws.d_qsa_idx_qk_f16.addr(),
+                        );
+                        dispatch_dense_qsa_attn(
+                            (
+                                &self.env.catalog,
+                                &self.cfg,
+                                w_arena,
+                                &self.ws,
+                                KvQuantMode::Q8_0,
+                            ),
+                            &mut self.env.sink,
+                            qsa,
+                            addrs,
+                            (self.qsa_idx[0], self.kv[0], rope),
+                            (
+                                256,
+                                self.cfg.mixer.qsa_budget as usize,
+                                m as i32,
+                                pos_start as i32,
+                            ),
+                            (has_idx, !prefill),
+                        )?;
                     }
                     dispatch_linear_or_hc_inject(
                         (&self.env.catalog, w_arena, ws_arena, &self.ws),
@@ -376,7 +398,13 @@ impl DhcHarness {
                 &mut self.env.sink,
                 ws_arena,
                 &mhc.dhc,
-                (mhc.hc_pre, Some(mhc.hc_res), mhc.norm, self.ws.d_xhc, self.ws.d_norm),
+                (
+                    mhc.hc_pre,
+                    Some(mhc.hc_res),
+                    mhc.norm,
+                    self.ws.d_xhc,
+                    self.ws.d_norm,
+                ),
                 m,
                 true,
             )?;
@@ -388,7 +416,12 @@ impl DhcHarness {
                 &mut self.env.sink,
                 mhc,
                 pm,
-                ((ExpertQuant::W3A16G64, ExpertQuant::W4A16G128), None, 0.0, 0),
+                (
+                    (ExpertQuant::W3A16G64, ExpertQuant::W4A16G128),
+                    None,
+                    0.0,
+                    0
+                ),
                 (l, m, self.moe.0),
                 Some(self.moe.1),
                 self.moe.2,
@@ -603,11 +636,9 @@ fn resolve_prefill_plan_selects_chunked_for_fast_and_validates_strict_bitwise() 
 #[test]
 fn validate_dhc_zero_host_kv_enforces_spill_dir_and_batch_bounds() {
     let tmp = tempfile::tempdir().unwrap();
-    assert!(
-        validate_dhc_zero_host_kv(&CompiledLoadOptions::default())
-            .unwrap()
-            .is_none()
-    );
+    assert!(validate_dhc_zero_host_kv(&CompiledLoadOptions::default())
+        .unwrap()
+        .is_none());
 
     let missing_dir = CompiledLoadOptions {
         zero_host_kv: true,

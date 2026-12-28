@@ -21,7 +21,27 @@ use super::super::{
     MAX_COMPILED_BATCH_SIZE,
 };
 use super::dhc::{dhc_mixer_fuses_hc, dispatch_linear_or_hc_inject};
-use super::mtp_verify::GdnVerifyMode;
+/// Active GDN state rollback strategy for speculative verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GdnVerifyMode {
+    /// Standard full snapshot (`conv_all` + `rec_all`) and in-place forward + replay.
+    Standard,
+    /// Zero-copy `M=2` ping-pong (`S_cur -> S_1`, `S_spec -> S_2`).
+    PingPongM2,
+    /// Out-of-place `M=3..4` ping-pong (`S_cur` untouched, `S_spec -> S_m`).
+    PingPongBatched,
+}
+
+impl GdnVerifyMode {
+    #[must_use]
+    pub(crate) const fn select(num_gdn: usize, m: usize) -> Self {
+        match (num_gdn > 0, m) {
+            (true, 2) => Self::PingPongM2,
+            (true, 3 | 4) => Self::PingPongBatched,
+            _ => Self::Standard,
+        }
+    }
+}
 
 pub(crate) fn encode_gdn_replay_layer_ptrs(
     layers: &[CompiledLayerWeights],
@@ -211,11 +231,7 @@ pub(crate) fn dispatch_gdn_recurrent<S: ComputeSink + ?Sized>(
         let l = layer as usize;
         let attn_hc = ctx.dhc_hc[l][0];
         let fuse = dhc_mixer_fuses_hc(ctx.cfg, &ctx.layers[l], ctx.dhc_exec.allow_fuse_hc);
-        let fuse_hc = (
-            fuse,
-            attn_hc.post_addr(ws.d_hc_post),
-            attn_hc.post_stride(),
-        );
+        let fuse_hc = (fuse, attn_hc.post_addr(ws.d_hc_post), attn_hc.post_stride());
         dispatch_linear_or_hc_inject(
             (ctx.catalog, ctx.weight_arena, ctx.ws_arena, &ws),
             sink,

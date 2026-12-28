@@ -22,14 +22,14 @@ use super::slot_pool::{
 };
 use super::{run_dflash2_spec, run_dflash2_spec_interruptible, DFlashSpecState, SpecReqCtx};
 use crate::causal_target::{
-    fill_custom_spec, requires_full_logits, send_stream_event, CausalTarget, ConstrainedSampler,
-    CustomSpecOutput, CustomSpecRunOutcome, ParityOutput, PrefixRestore, SpecDecodeConfig,
-    StructuredOutputCache, MAX_VERIFY_M,
+    fill_custom_spec, requires_full_logits, run_greedy_decode_steps, send_stream_event,
+    CausalTarget, ConstrainedSampler, CustomSpecOutput, CustomSpecRunOutcome, CustomSpecRunner,
+    ParityOutput, PrefixMatchProbe, PrefixRestore, SpecDecodeConfig, StructuredOutputCache,
+    MAX_VERIFY_M,
 };
 use crate::drafters::dflash2::DFlash2Runner;
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::multimodal::required_cached_prefix_len;
-use crate::prefix_cache::PrefixCacheProbe;
 use crate::spec_driver::SpecContinuation;
 use crate::telemetry::op_profiler::OpProfileReport;
 use crate::EngineError;
@@ -698,29 +698,6 @@ fn run_serving_loop<B: ServingActorBackend>(mut st: B, rx: &std_mpsc::Receiver<A
     }
 }
 
-/// Shared greedy parity decode loop returning `(generated_ids, decode_ms)`.
-pub(crate) fn run_greedy_decode_steps(
-    prompt_len: usize,
-    first_tok: i32,
-    gen_steps: usize,
-    mut decode_step: impl FnMut(i32, usize) -> Result<i32, EngineError>,
-) -> Result<(Vec<i32>, f64), EngineError> {
-    let mut generated_ids = Vec::with_capacity(gen_steps);
-    let t_dec = Instant::now();
-    if gen_steps > 0 {
-        let mut cur_tok = first_tok;
-        generated_ids.push(cur_tok);
-        let mut pos = prompt_len;
-        while generated_ids.len() < gen_steps {
-            let next_tok = decode_step(cur_tok, pos)?;
-            generated_ids.push(next_tok);
-            cur_tok = next_tok;
-            pos += 1;
-        }
-    }
-    Ok((generated_ids, t_dec.elapsed().as_secs_f64() * 1000.0))
-}
-
 /// Runs timed prefill + greedy autoregressive decode steps and packages [`ParityOutput`].
 pub(crate) fn run_greedy_parity<C>(
     ctx: &mut C,
@@ -972,6 +949,9 @@ impl<T: CausalTarget> StandardDecodeOps for CausalStandardOps<'_, T> {
     ) -> Vec<usize> {
         self.target
             .prefill_checkpoints(prompt_ids, cached_tokens, &self.multimodal_spans, plan)
+            .unwrap_or_else(|| {
+                crate::kv::build_checkpoints(prompt_ids.len(), cached_tokens, 0, plan)
+            })
     }
     fn prefill(
         &mut self,
@@ -1028,6 +1008,7 @@ struct EngineState<T: CausalTarget> {
     target: T,
     max_ctx: usize,
     dflash2: Option<DFlashSpecState>,
+    custom_spec: Option<Box<dyn CustomSpecRunner<T>>>,
     structured_cache: StructuredOutputCache,
 }
 
@@ -1125,9 +1106,9 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
         )
     }
     fn decode_single_slot_greedy(&mut self, inp: DecodeBatchItem) -> Result<i32, EngineError> {
-        if let Some(tok) = self
-            .target
-            .decode_single_slot_greedy(inp.slot_id, inp.tok_id, inp.pos)?
+        if let Some(tok) =
+            self.target
+                .decode_single_slot_greedy(inp.slot_id, inp.tok_id, inp.pos)?
         {
             return Ok(tok);
         }
@@ -1183,10 +1164,10 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
         self.target.idle_prefill_chunk_m()
     }
     fn supports_b1_spec(&self) -> bool {
-        self.target.has_custom_speculative() || self.dflash2.is_some()
+        self.custom_spec.is_some() || self.target.has_custom_speculative() || self.dflash2.is_some()
     }
     fn supports_slot0_spec_resume(&self) -> bool {
-        self.target.supports_slot0_spec_resume()
+        self.custom_spec.is_some()
     }
     fn handle_enter_idle(&mut self) -> Result<(), EngineError> {
         self.target.enter_idle()
@@ -1249,6 +1230,22 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
         self.target.begin_request_metrics();
         let is_multimodal = !req.multimodal_inputs.is_empty();
         let full_logits = requires_full_logits(&req.sampling);
+        if !is_multimodal {
+            if let Some(runner) = self.custom_spec.as_mut() {
+                let mut cb = |batch: &[i32]| {
+                    send_stream_event(tx, TokenBatch::from_tokens(batch.to_vec()), cancel)
+                };
+                if let CustomSpecRunOutcome::Finished(out) = runner
+                    .run_interruptible(&mut self.target, req, max_gen, &mut cb, &mut || false)
+                    .map_err(EngineError::into_server_error)?
+                {
+                    fill_custom_spec(&mut metrics, out);
+                    self.target
+                        .finish_request_metrics(&mut metrics, req.prompt_ids.len());
+                    return Ok(metrics);
+                }
+            }
+        }
         if !full_logits && !is_multimodal && self.target.has_custom_speculative() {
             let mut cb = |batch: &[i32]| {
                 send_stream_event(tx, TokenBatch::from_tokens(batch.to_vec()), cancel)
@@ -1320,6 +1317,32 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
         if !item.req.multimodal_inputs.is_empty() {
             return Ok(B1SpecOutcome::FallbackToPool);
         }
+        if let Some(runner) = self.custom_spec.as_mut() {
+            self.target.begin_request_metrics();
+            let mut cb = |batch: &[i32]| {
+                send_stream_event(
+                    &item.tx,
+                    TokenBatch::from_tokens(batch.to_vec()),
+                    &item.cancel,
+                )
+            };
+            return match runner.run_interruptible(
+                &mut self.target,
+                &item.req,
+                max_gen,
+                &mut cb,
+                should_yield,
+            )? {
+                CustomSpecRunOutcome::Finished(out) => {
+                    let mut metrics = GenMetrics::default();
+                    fill_custom_spec(&mut metrics, out);
+                    self.target
+                        .finish_request_metrics(&mut metrics, item.req.prompt_ids.len());
+                    Ok(B1SpecOutcome::Finished(Box::new(metrics)))
+                }
+                CustomSpecRunOutcome::Yielded(cont) => Ok(B1SpecOutcome::Yielded(cont)),
+            };
+        }
         if self.target.has_custom_speculative() {
             self.target.begin_request_metrics();
             let mut cb = |batch: &[i32]| {
@@ -1329,20 +1352,17 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
                     &item.cancel,
                 )
             };
-            return match self.target.generate_custom_speculative_interruptible(
-                &item.req,
-                max_gen,
-                &mut cb,
-                should_yield,
-            )? {
-                Some(CustomSpecRunOutcome::Finished(out)) => {
+            return match self
+                .target
+                .generate_custom_speculative(&item.req, max_gen, &mut cb)?
+            {
+                Some(out) => {
                     let mut metrics = GenMetrics::default();
                     fill_custom_spec(&mut metrics, out);
                     self.target
                         .finish_request_metrics(&mut metrics, item.req.prompt_ids.len());
                     Ok(B1SpecOutcome::Finished(Box::new(metrics)))
                 }
-                Some(CustomSpecRunOutcome::Yielded(cont)) => Ok(B1SpecOutcome::Yielded(cont)),
                 None => Ok(B1SpecOutcome::FallbackToPool),
             };
         }
@@ -1387,7 +1407,11 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
         let mut cb = |batch: &[i32]| {
             send_stream_event(&r.tx, TokenBatch::from_tokens(batch.to_vec()), &r.cancel)
         };
-        match self.target.resume_custom_speculative_slot0(
+        let Some(runner) = self.custom_spec.as_mut() else {
+            return Ok(None);
+        };
+        match runner.resume_slot0(
+            &mut self.target,
             &mut cont,
             &r.req,
             r.max_gen,
@@ -1442,7 +1466,7 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
 /// Owns `T` and any paired `DFlashSpecState` on a dedicated immortal `xedeek-gpu` OS thread.
 pub struct ManagedCausalEngine<T: CausalTarget> {
     actor: ServingActor<CausalCustomCmd<T>>,
-    probe: Option<Arc<PrefixCacheProbe>>,
+    probe: Option<Arc<dyn PrefixMatchProbe>>,
 }
 
 impl<T: CausalTarget> ManagedCausalEngine<T> {
@@ -1459,6 +1483,7 @@ impl<T: CausalTarget> ManagedCausalEngine<T> {
                 target,
                 max_ctx,
                 dflash2,
+                custom_spec: None,
                 structured_cache: StructuredOutputCache::new(),
             },
             info,
@@ -1467,18 +1492,28 @@ impl<T: CausalTarget> ManagedCausalEngine<T> {
         Ok(Self { actor, probe })
     }
 
-    /// Spawns the immortal `xedeek-gpu` thread and initializes `T` (plus optional `DFlash2Runner`)
+    /// Spawns the immortal `xedeek-gpu` thread and initializes `T` (plus optional `DFlash2` or custom spec runner)
     /// directly ON that thread so Level Zero TLS handles never cross thread lifetimes.
     pub(crate) fn spawn_with_init(
-        init_fn: impl FnOnce() -> Result<(T, Option<(DFlash2Runner, SpecDecodeConfig)>), EngineError>
-            + Send
+        init_fn: impl FnOnce() -> Result<
+                (
+                    T,
+                    Option<(DFlash2Runner, SpecDecodeConfig)>,
+                    Option<Box<dyn CustomSpecRunner<T>>>,
+                ),
+                EngineError,
+            > + Send
             + 'static,
     ) -> Result<Self, EngineError> {
-        let (probe_tx, probe_rx) = std_mpsc::sync_channel::<Option<Arc<PrefixCacheProbe>>>(1);
+        let (probe_tx, probe_rx) = std_mpsc::sync_channel::<Option<Arc<dyn PrefixMatchProbe>>>(1);
         let actor = ServingActor::spawn_with_init(move || {
-            let (mut target, dflash_opt) = init_fn()?;
+            let (mut target, dflash_opt, custom_spec) = init_fn()?;
             let probe = target.prefix_cache_probe();
             let (mut info, load_ms) = (target.runtime_info(), target.load_ms());
+            if let Some(cs) = custom_spec.as_ref() {
+                info.dflash2_enabled = true;
+                info.vram_used_bytes = info.vram_used_bytes.saturating_add(cs.vram_bytes());
+            }
             let dflash2 = match dflash_opt {
                 Some((d2, cfg)) => {
                     if !(1..=7).contains(&cfg.draft_k) {
@@ -1505,6 +1540,7 @@ impl<T: CausalTarget> ManagedCausalEngine<T> {
                     target,
                     max_ctx,
                     dflash2,
+                    custom_spec,
                     structured_cache: StructuredOutputCache::new(),
                 },
                 info,
@@ -1644,9 +1680,9 @@ impl<T: CausalTarget> InferenceEngine for ManagedCausalEngine<T> {
         multimodal_spans: &[MultimodalSpanKey],
         need_logits: bool,
     ) -> usize {
-        self.probe
-            .as_deref()
-            .map_or(0, |p| p.match_len(prompt_ids, multimodal_spans, need_logits))
+        self.probe.as_deref().map_or(0, |p| {
+            p.match_len(prompt_ids, multimodal_spans, need_logits)
+        })
     }
 
     async fn generate(

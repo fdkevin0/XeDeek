@@ -95,7 +95,9 @@ fn first_difference(a: &[i32], b: &[i32]) -> Option<usize> {
 macro_rules! run_m1_greedy {
     ($model:expr, $prompt:expr, $max_new:expr) => {{
         $model.reset_state().expect("reset base");
-        let (mut cur, _) = $model.prefill($prompt, 0, true, false).expect("prefill base");
+        let (mut cur, _) = $model
+            .prefill($prompt, 0, true, false)
+            .expect("prefill base");
         let mut out = vec![cur];
         let tb0 = Instant::now();
         out.extend((1..$max_new).map(|i| {
