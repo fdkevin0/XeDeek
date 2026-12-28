@@ -16,6 +16,8 @@
 //! assert_eq!(KV_PAGE_TOKENS, 64);
 //! ```
 
+use std::path::Path;
+
 pub mod dc_box;
 pub mod error;
 pub mod nvme;
@@ -44,6 +46,24 @@ pub(crate) const MAX_FUSED_VERIFY_M: usize = 4;
 
 /// Minimum prefix length eligible for checkpointing (`16` tokens for exact/short prefixes).
 pub const MIN_EXACT_PREFIX_LEN: usize = 16;
+
+/// Validates that a writable NVMe spill directory is configured for `--zero-host-kv` mode.
+pub(crate) fn validate_zero_host_spill_dir(spill_dir: Option<&Path>) -> Result<&Path, KvError> {
+    let dir = spill_dir.ok_or(KvError::InvalidPlan(
+        "zero_host_kv requires a writable NVMe spill directory",
+    ))?;
+    if dir.as_os_str().is_empty() {
+        return Err(KvError::InvalidPlan(
+            "zero_host_kv requires a non-empty NVMe spill directory",
+        ));
+    }
+    if dir.exists() && !dir.is_dir() {
+        return Err(KvError::InvalidPlan(
+            "zero_host_kv spill path is not a directory",
+        ));
+    }
+    Ok(dir)
+}
 
 /// Prefill chunking and tail-parity plan shared by prefix caching and GPU prefill runners.
 #[derive(Clone, Copy, PartialEq, Eq)]

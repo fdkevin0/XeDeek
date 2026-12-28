@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::util::{ensure_valid, impl_btree_store};
-use crate::{lexically_normalize, CoreError};
+use crate::{lexically_normalize, CoreError, DcBoxConfig};
 
 /// Explicit chat encoder and output protocol selected for a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +156,9 @@ pub struct ModelSpec {
     /// Optional toggle enabling zero-Host-USM direct-to-NVMe cold KV spilling (`0 B` persistent Host-USM KV cache).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_host_kv: Option<bool>,
+    /// Optional per-model `DC-Box` dual-channel sparse KV page selection configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dc_box: Option<DcBoxConfig>,
 }
 
 impl ModelSpec {
@@ -246,7 +249,11 @@ impl ModelSpec {
                 .is_none_or(|v| v.is_finite() && v > 0.0 && v <= 1.0),
             "moe_top_p must be finite and in (0.0, 1.0]",
         )?;
-        ensure_valid(self.moe_min_k != Some(0), "moe_min_k must be >= 1")
+        ensure_valid(self.moe_min_k != Some(0), "moe_min_k must be >= 1")?;
+        if let Some(dc_box) = &self.dc_box {
+            dc_box.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -391,6 +398,13 @@ mod tests {
         bad(|s| s.max_ctx = Some(0));
         bad(|s| s.vram_cap_gb = Some(-2.0));
         bad(|s| s.moe_min_k = Some(0));
+        bad(|s| {
+            s.dc_box = Some(DcBoxConfig {
+                top_k_ub: 0,
+                top_k_mid: 0,
+                ..DcBoxConfig::default()
+            });
+        });
 
         #[cfg(feature = "schema")]
         {

@@ -199,28 +199,41 @@ impl DcBoxColdArchive {
                     "DC-Box cold page payload length mismatch",
                 ));
             }
-            encoded.push((self.block_path(key), self.encode_block(key, payload)));
+            encoded.push((self.block_path(key), self.encode_slices(key, &[payload])));
         }
-        let writes: Vec<DirectBlockWrite<'_>> = encoded
-            .iter()
-            .map(|(path, data)| DirectBlockWrite { path, data })
-            .collect();
-        self.io
-            .write_blocks_batch(&writes)
-            .map_err(|e| KvError::Io(io::Error::other(e.to_string())))?;
-        self.stats.pages_written += pages.len() as u64;
-        Ok(())
+        self.write_encoded_blocks(&encoded)
+    }
+
+    /// Writes a batch of 4-plane payloads `(key, [p0, p1, p2, p3])` via `DirectBlockIo` for
+    /// [`DcBoxPageGeometry::Gqa`] or [`DcBoxPageGeometry::RawQuad`].
+    pub fn write_quad_pages(
+        &mut self,
+        pages: &[(ColdBlockKey, [&[u8]; 4])],
+    ) -> Result<(), KvError> {
+        let Some(expected) = self.geometry.quad_plane_bytes() else {
+            return Err(KvError::InvalidPlan(
+                "write_quad_pages requires a 4-plane DcBoxPageGeometry",
+            ));
+        };
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let mut encoded = Vec::with_capacity(pages.len());
+        for &(key, planes) in pages {
+            check_plane_lengths(&planes, &expected)?;
+            encoded.push((self.block_path(key), self.encode_slices(key, &planes)));
+        }
+        self.write_encoded_blocks(&encoded)
     }
 
     /// Packs and writes one GQA page `[k_data, k_scale, v_data, v_scale]` via `DirectBlockIo`.
     pub fn write_gqa_page(&mut self, key: ColdBlockKey, planes: [&[u8]; 4]) -> Result<(), KvError> {
-        let Some(expected) = self.geometry.gqa_plane_bytes() else {
+        if self.geometry.gqa_plane_bytes().is_none() {
             return Err(KvError::InvalidPlan(
                 "write_gqa_page requires GQA DcBoxPageGeometry",
             ));
-        };
-        let packed = concat_checked_planes(&planes, &expected)?;
-        self.write_pages(&[(key, packed.as_slice())])
+        }
+        self.write_quad_pages(&[(key, planes)])
     }
 
     /// Packs and writes one absorbed MLA page `[c_kv_i8, c_kv_sc, k_pe_f16]` via `DirectBlockIo`.
@@ -230,9 +243,21 @@ impl DcBoxColdArchive {
                 "write_mla_page requires MlaAbsorbed DcBoxPageGeometry",
             ));
         }
-        let expected = DcBoxPageGeometry::mla_plane_bytes();
-        let packed = concat_checked_planes(&planes, &expected)?;
-        self.write_pages(&[(key, packed.as_slice())])
+        check_plane_lengths(&planes, &DcBoxPageGeometry::mla_plane_bytes())?;
+        let encoded = [(self.block_path(key), self.encode_slices(key, &planes))];
+        self.write_encoded_blocks(&encoded)
+    }
+
+    fn write_encoded_blocks(&mut self, encoded: &[(PathBuf, Vec<u8>)]) -> Result<(), KvError> {
+        let writes: Vec<DirectBlockWrite<'_>> = encoded
+            .iter()
+            .map(|(path, data)| DirectBlockWrite { path, data })
+            .collect();
+        self.io
+            .write_blocks_batch(&writes)
+            .map_err(|e| KvError::Io(io::Error::other(e.to_string())))?;
+        self.stats.pages_written += encoded.len() as u64;
+        Ok(())
     }
 
     /// Executes a deduplicated, offset-sorted [`PreIoReadPlan`] via `DirectBlockIo` and returns
@@ -242,6 +267,88 @@ impl DcBoxColdArchive {
         self.stats.vram_hits_skipped += plan.vram_hits as u64;
         self.stats.dedup_saved += plan.dedup_saved as u64;
         plan.drive_io(|keys| self.read_keys(keys))
+    }
+
+    /// Deduplicates and offset-sorts `(tag, key)` reads via [`PreIoReadPlan`], fetches unique
+    /// blocks via `DirectBlockIo`, and passes `(tag, payload)` to `on_fetched` in request order.
+    pub fn fetch_keys_with<E: From<KvError>>(
+        &mut self,
+        items: &[(usize, ColdBlockKey)],
+        mut on_fetched: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let reqs: Vec<ColdBlockRequest> = items
+            .iter()
+            .map(|&(_, key)| self.make_request(0, key))
+            .collect();
+        let plan = PreIoReadPlan::build(&reqs, |_| false);
+        let fetched = self.fetch_plan(&plan)?;
+        for (&(tag, _), (_, payload)) in items.iter().zip(plan.resolve_for_requester(0, &fetched)) {
+            if let Some(bytes) = payload {
+                on_fetched(tag, bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Submits asynchronous `DirectBlockIo::submit_read_blocks_async` reads for `keys`.
+    pub fn submit_read_keys_async(&mut self, keys: &[ColdBlockKey]) -> Result<usize, KvError> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let paths: Vec<PathBuf> = keys.iter().map(|&k| self.block_path(k)).collect();
+        let reads: Vec<DirectBlockRead<'_>> = paths
+            .iter()
+            .map(|path| DirectBlockRead {
+                path,
+                expected_len: self.disk_block_bytes,
+            })
+            .collect();
+        self.io
+            .submit_read_blocks_async(&reads)
+            .map_err(|e| KvError::Io(io::Error::other(e.to_string())))
+    }
+
+    /// Reaps in-flight asynchronous reads matching `keys` and verifies headers and checksums.
+    pub fn reap_read_keys_async(&mut self, keys: &[ColdBlockKey]) -> Result<Vec<Vec<u8>>, KvError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut raw_bufs = vec![vec![0u8; self.disk_block_bytes]; keys.len()];
+        let mut slices: Vec<&mut [u8]> = raw_bufs.iter_mut().map(Vec::as_mut_slice).collect();
+        self.io
+            .reap_read_blocks_async(&mut slices)
+            .map_err(|e| KvError::Io(io::Error::other(e.to_string())))?;
+        self.stats.pages_read += keys.len() as u64;
+        let mut payloads = Vec::with_capacity(keys.len());
+        for (&key, raw) in keys.iter().zip(&raw_bufs) {
+            payloads.push(self.decode_block(key, raw)?);
+        }
+        Ok(payloads)
+    }
+
+    /// Drains and discards any pending asynchronous `DirectBlockIo` reads, returning the count drained.
+    pub fn cancel_pending_async_reads(&mut self) -> usize {
+        let n = self.io.pending_async_reads();
+        if n > 0 {
+            let mut discard = vec![vec![0u8; self.disk_block_bytes]; n];
+            let mut slices: Vec<&mut [u8]> = discard.iter_mut().map(Vec::as_mut_slice).collect();
+            let _ = self.io.reap_read_blocks_async(&mut slices);
+        }
+        n
+    }
+
+    /// Number of in-flight asynchronous reads currently queued in `DirectBlockIo`.
+    #[must_use]
+    pub fn pending_async_reads(&self) -> usize {
+        self.io.pending_async_reads()
+    }
+
+    /// Unlinks the on-disk block file for `key` if present.
+    pub fn remove_block(&self, key: ColdBlockKey) {
+        let _ = fs::remove_file(self.block_path(key));
     }
 
     fn read_keys(&mut self, keys: &[ColdBlockKey]) -> Result<Vec<Vec<u8>>, KvError> {
@@ -307,10 +414,43 @@ impl DcBoxColdArchive {
         Ok([p0, p1, p2])
     }
 
-    fn encode_block(&self, key: ColdBlockKey, payload: &[u8]) -> Vec<u8> {
+    /// Copies a recovered 4-plane payload into `slot` of strided destination planes `dst`.
+    pub fn unpack_quad_into_slot(
+        &self,
+        payload: &[u8],
+        slot: usize,
+        dst: &mut [&mut [u8]; 4],
+    ) -> Result<(), KvError> {
+        let Some(strides) = self.geometry.quad_plane_bytes() else {
+            return Err(KvError::InvalidPlan(
+                "unpack_quad_into_slot requires a 4-plane DcBoxPageGeometry",
+            ));
+        };
+        if payload.len() != self.payload_bytes {
+            return Err(KvError::NvmeSizeMismatch(
+                "quad page payload length mismatch",
+            ));
+        }
+        let mut rest = payload;
+        for (p, b) in strides.into_iter().enumerate() {
+            let (plane, tail) = rest.split_at(b);
+            dst[p][slot * b..(slot + 1) * b].copy_from_slice(plane);
+            rest = tail;
+        }
+        Ok(())
+    }
+
+    fn encode_slices(&self, key: ColdBlockKey, slices: &[&[u8]]) -> Vec<u8> {
         debug_assert!(self.disk_block_bytes.is_multiple_of(DIRECT_BLOCK_ALIGN));
         let mut buf = vec![0u8; self.disk_block_bytes];
-        let checksum = fnv1a_64(payload);
+        let mut off = DC_BOX_COLD_HEADER_BYTES;
+        for s in slices {
+            buf[off..off + s.len()].copy_from_slice(s);
+            off += s.len();
+        }
+        debug_assert_eq!(off, DC_BOX_COLD_HEADER_BYTES + self.payload_bytes);
+        let checksum =
+            fnv1a_64(&buf[DC_BOX_COLD_HEADER_BYTES..DC_BOX_COLD_HEADER_BYTES + self.payload_bytes]);
         buf[0..8].copy_from_slice(&DC_BOX_COLD_MAGIC);
         buf[8..10].copy_from_slice(&key.layer.to_le_bytes());
         buf[10..12].copy_from_slice(&key.head_group.to_le_bytes());
@@ -318,8 +458,6 @@ impl DcBoxColdArchive {
         buf[16..20].copy_from_slice(&(self.payload_bytes as u32).to_le_bytes());
         buf[20..24].copy_from_slice(&self.geom_tag.to_le_bytes());
         buf[24..32].copy_from_slice(&checksum.to_le_bytes());
-        buf[DC_BOX_COLD_HEADER_BYTES..DC_BOX_COLD_HEADER_BYTES + self.payload_bytes]
-            .copy_from_slice(payload);
         buf
     }
 
@@ -355,6 +493,7 @@ impl DcBoxColdArchive {
 
 impl Drop for DcBoxColdArchive {
     fn drop(&mut self) {
+        let _ = self.cancel_pending_async_reads();
         self.apst_keepalive = None;
         if self.cleanup_on_drop {
             let _ = fs::remove_dir_all(&self.root_dir);
@@ -362,19 +501,13 @@ impl Drop for DcBoxColdArchive {
     }
 }
 
-fn concat_checked_planes(planes: &[&[u8]], expected: &[usize]) -> Result<Vec<u8>, KvError> {
-    let mut total = 0usize;
+fn check_plane_lengths(planes: &[&[u8]], expected: &[usize]) -> Result<(), KvError> {
     for (plane, &exp) in planes.iter().zip(expected) {
         if plane.len() != exp {
             return Err(KvError::NvmeSizeMismatch(
                 "DC-Box cold page plane byte length mismatch",
             ));
         }
-        total += exp;
     }
-    let mut out = Vec::with_capacity(total);
-    for plane in planes {
-        out.extend_from_slice(plane);
-    }
-    Ok(out)
+    Ok(())
 }

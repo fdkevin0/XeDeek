@@ -21,6 +21,8 @@ use xedeek_cpu_moe::DIRECT_BLOCK_ALIGN;
 use crate::kv::paged::kv_page_plane_byte_strides;
 use crate::kv::{KvError, KV_PAGE_TOKENS};
 
+pub use xedeek_core::DcBoxConfig;
+
 pub use index::{select_pages_dual_channel, DcBoxIndex, DcBoxSelectionStats};
 pub use nvme_cold::DcBoxColdArchive;
 pub use pre_io::{
@@ -41,79 +43,9 @@ pub const DC_BOX_MLA_KV_GROUPS: usize = DC_BOX_MLA_KV_LORA_DIM / 32;
 
 /// Compile-time invariant: each 64-token KV page partitions into 4×16-token `DC-Box` sub-boxes.
 const _: () = assert!(DC_BOX_SUB_BOXES_PER_PAGE * DC_BOX_BLOCK_TOKENS == KV_PAGE_TOKENS);
+const _: () = assert!(xedeek_core::dc_box_config::DC_BOX_PAGE_TOKENS == KV_PAGE_TOKENS);
 
-/// Opt-in, threshold-gated configuration for `DC-Box` dual-channel sparse KV page selection.
-///
-/// Disabled (`Option<DcBoxConfig> = None`) by default so standard/short-context greedy decode
-/// executes exact full attention unchanged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DcBoxConfig {
-    /// Minimum context length in tokens required before sparse page pruning activates.
-    pub min_context_tokens: usize,
-    /// Number of initial `L0` sink pages (`64` tokens each) always retained.
-    pub sink_pages: usize,
-    /// Number of most-recent `L1_hot` local window pages (`64` tokens each) always retained.
-    pub local_window_pages: usize,
-    /// Top-`k` candidate pages retained by exact Upper Bound (`ub`) score.
-    pub top_k_ub: usize,
-    /// Top-`k` candidate pages retained by Midpoint (`midpoint`) score.
-    pub top_k_mid: usize,
-}
-
-impl Default for DcBoxConfig {
-    fn default() -> Self {
-        Self {
-            min_context_tokens: 4096,
-            sink_pages: 1,
-            local_window_pages: 4,
-            top_k_ub: 16,
-            top_k_mid: 16,
-        }
-    }
-}
-
-impl DcBoxConfig {
-    /// Validates configuration invariants.
-    pub fn validate(&self) -> Result<(), KvError> {
-        if self.min_context_tokens == 0 {
-            return Err(KvError::InvalidPlan(
-                "DcBoxConfig min_context_tokens must be > 0",
-            ));
-        }
-        if self.local_window_pages == 0 {
-            return Err(KvError::InvalidPlan(
-                "DcBoxConfig local_window_pages must be >= 1 to retain the active tail page",
-            ));
-        }
-        if self.top_k_ub == 0 && self.top_k_mid == 0 {
-            return Err(KvError::InvalidPlan(
-                "DcBoxConfig requires top_k_ub > 0 or top_k_mid > 0",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Returns `true` when `total_tokens` crosses `min_context_tokens` and has cold candidate pages.
-    #[must_use]
-    pub const fn is_active(&self, total_tokens: usize) -> bool {
-        if total_tokens < self.min_context_tokens {
-            return false;
-        }
-        let total_pages = total_tokens.div_ceil(KV_PAGE_TOKENS);
-        total_pages > self.sink_pages.saturating_add(self.local_window_pages)
-    }
-
-    /// Upper bound on pages retained per decode step (`L0 + L1_hot + top_k_ub + top_k_mid`).
-    #[must_use]
-    pub const fn max_selected_pages(&self) -> usize {
-        self.sink_pages
-            .saturating_add(self.local_window_pages)
-            .saturating_add(self.top_k_ub)
-            .saturating_add(self.top_k_mid)
-    }
-}
-
-/// Cold-block payload geometry for a single 64-token KV page (GQA or absorbed MLA).
+/// Cold-block payload geometry for a single 64-token KV page (GQA, absorbed MLA, or raw 4-plane).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DcBoxPageGeometry {
     /// Paged GQA (`head_dim = 128 | 256`, `kv_quant = Q8_0 | Q4_0 | K8V4`).
@@ -127,12 +59,17 @@ pub enum DcBoxPageGeometry {
     },
     /// Absorbed MLA (`c_KV[512]` `Q8_0_G32` + `k_pe[64]` FP16, 1 shared KV head per layer).
     MlaAbsorbed,
+    /// Custom 4-plane paged KV block with explicit per-plane byte sizes `[p0, p1, p2, p3]`.
+    RawQuad {
+        /// Byte size of each of the 4 planes in a single 64-token page.
+        plane_bytes: [usize; 4],
+    },
 }
 
 impl DcBoxPageGeometry {
     /// Validates the geometry and returns `(payload_bytes, aligned_disk_bytes)`.
     pub fn validate(&self) -> Result<(usize, usize), KvError> {
-        match *self {
+        let payload = match *self {
             Self::Gqa {
                 kv_quant,
                 num_kv_heads,
@@ -150,10 +87,21 @@ impl DcBoxPageGeometry {
                     ));
                 }
                 let _ = kv_quant;
+                self.payload_bytes()
             }
-            Self::MlaAbsorbed => {}
-        }
-        let payload = self.payload_bytes();
+            Self::MlaAbsorbed => self.payload_bytes(),
+            Self::RawQuad { plane_bytes } => {
+                if plane_bytes.contains(&0) {
+                    return Err(KvError::InvalidPlan(
+                        "RawQuad DC-Box requires positive plane byte sizes",
+                    ));
+                }
+                plane_bytes
+                    .into_iter()
+                    .try_fold(0usize, usize::checked_add)
+                    .ok_or(KvError::InvalidPlan("RawQuad DC-Box payload size overflow"))?
+            }
+        };
         let disk = DC_BOX_COLD_HEADER_BYTES
             .checked_add(payload)
             .and_then(|v| v.checked_next_multiple_of(DIRECT_BLOCK_ALIGN))
@@ -170,6 +118,20 @@ impl DcBoxPageGeometry {
                 num_kv_heads,
                 head_dim,
             } => Some(kv_page_plane_byte_strides(kv_quant, num_kv_heads, head_dim)),
+            Self::MlaAbsorbed | Self::RawQuad { .. } => None,
+        }
+    }
+
+    /// Exact per-plane byte sizes for any 4-plane geometry (`Gqa` or `RawQuad`).
+    #[must_use]
+    pub const fn quad_plane_bytes(&self) -> Option<[usize; 4]> {
+        match *self {
+            Self::Gqa {
+                kv_quant,
+                num_kv_heads,
+                head_dim,
+            } => Some(kv_page_plane_byte_strides(kv_quant, num_kv_heads, head_dim)),
+            Self::RawQuad { plane_bytes } => Some(plane_bytes),
             Self::MlaAbsorbed => None,
         }
     }
@@ -200,6 +162,9 @@ impl DcBoxPageGeometry {
                 let [c_i8, c_sc, k_pe] = Self::mla_plane_bytes();
                 c_i8 + c_sc + k_pe
             }
+            Self::RawQuad { plane_bytes } => {
+                plane_bytes[0] + plane_bytes[1] + plane_bytes[2] + plane_bytes[3]
+            }
         }
     }
 
@@ -227,6 +192,13 @@ impl DcBoxPageGeometry {
                 (2u32 << 28)
                     | ((DC_BOX_MLA_KV_LORA_DIM as u32) << 12)
                     | (DC_BOX_MLA_K_PE_DIM as u32)
+            }
+            Self::RawQuad { plane_bytes } => {
+                let mix = (plane_bytes[0] as u32)
+                    ^ (plane_bytes[1] as u32).rotate_left(7)
+                    ^ (plane_bytes[2] as u32).rotate_left(14)
+                    ^ (plane_bytes[3] as u32).rotate_left(21);
+                (3u32 << 28) | (mix & 0x0FFF_FFFF)
             }
         }
     }

@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
+use xedeek_core::DcBoxConfig;
 
 /// Prefix-cache control mode for direct-engine `xedeek bench` sweeps.
 #[derive(ValueEnum, Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -96,6 +97,10 @@ pub struct Cli {
 
 /// Top-level `xedeek` subcommands.
 #[derive(Subcommand, Debug, Clone, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "top-level CLI Command enum is parsed once at startup"
+)]
 pub enum Command {
     /// Show unified daemon, active model, VRAM, slots, spec, context, TTL, and endpoint status.
     #[command(visible_alias = "ps")]
@@ -188,6 +193,54 @@ pub struct DaemonLogsArgs {
     pub lines: usize,
 }
 
+/// Shared `--dc-box*` CLI flags flattened into `daemon run`, `use`, and `bench`.
+#[derive(Args, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DcBoxCliArgs {
+    /// Enable `DC-Box` dual-channel sparse KV page selection with default thresholds.
+    #[arg(long)]
+    pub dc_box: bool,
+    /// Enable `DC-Box` sparse KV selection with minimum active context length `<N>` tokens.
+    #[arg(long = "dc-box-min-ctx", value_name = "N")]
+    pub dc_box_min_ctx: Option<u32>,
+    /// Enable `DC-Box` sparse KV selection with `top_k_ub = K` and `top_k_mid = K`.
+    #[arg(long = "dc-box-top-k", value_name = "K")]
+    pub dc_box_top_k: Option<u32>,
+}
+
+impl DcBoxCliArgs {
+    /// Returns `true` when any `--dc-box*` flag was supplied on the CLI.
+    #[must_use]
+    pub const fn is_set(&self) -> bool {
+        self.dc_box || self.dc_box_min_ctx.is_some() || self.dc_box_top_k.is_some()
+    }
+
+    /// Merges CLI `--dc-box*` overrides on top of an existing `base` configuration.
+    #[must_use]
+    pub fn merge_into(&self, base: Option<DcBoxConfig>) -> Option<DcBoxConfig> {
+        if !self.is_set() {
+            return base;
+        }
+        let mut cfg = base.unwrap_or_default();
+        if let Some(min_ctx) = self.dc_box_min_ctx {
+            cfg.min_context_tokens = min_ctx as usize;
+        }
+        if let Some(top_k) = self.dc_box_top_k {
+            cfg.top_k_ub = top_k as usize;
+            cfg.top_k_mid = top_k as usize;
+        }
+        Some(cfg)
+    }
+
+    /// Builds and validates a standalone [`DcBoxConfig`] override from CLI flags (`None` if unset).
+    pub fn override_config(&self) -> Result<Option<DcBoxConfig>> {
+        let Some(cfg) = self.merge_into(None) else {
+            return Ok(None);
+        };
+        cfg.validate()?;
+        Ok(Some(cfg))
+    }
+}
+
 /// Arguments for `xedeek daemon run`.
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct DaemonRunArgs {
@@ -200,6 +253,9 @@ pub struct DaemonRunArgs {
     /// Enable zero-Host-USM direct-to-NVMe cold KV spilling by default (`0 B` Host-USM KV cache).
     #[arg(long)]
     pub zero_host_kv: bool,
+    /// Optional default `DC-Box` sparse KV flags (`--dc-box`, `--dc-box-min-ctx`, `--dc-box-top-k`).
+    #[command(flatten)]
+    pub dc_box: DcBoxCliArgs,
 }
 
 /// Arguments for `xedeek pull <REPO_ID[:QUANT]>`.
@@ -264,13 +320,16 @@ pub struct UseArgs {
     /// Immediately cancel in-flight requests instead of waiting for graceful drain.
     #[arg(long)]
     pub force: bool,
-    /// Persist overrides (`--weight-precision`, `--spec`/`--no-spec`, `--max-ctx`, `--max-batch-size`, `--keep-alive`, `--zero-host-kv`)
+    /// Persist overrides (`--weight-precision`, `--spec`/`--no-spec`, `--max-ctx`, `--max-batch-size`, `--keep-alive`, `--zero-host-kv`, `--dc-box*`)
     /// into `models.json` (and `daemon.json` for `--keep-alive`).
     #[arg(long)]
     pub save: bool,
     /// Enable zero-Host-USM direct-to-NVMe cold KV spilling (`0 B` Host-USM KV cache).
     #[arg(long)]
     pub zero_host_kv: bool,
+    /// Optional `DC-Box` sparse KV overrides (`--dc-box`, `--dc-box-min-ctx`, `--dc-box-top-k`).
+    #[command(flatten)]
+    pub dc_box: DcBoxCliArgs,
 }
 
 impl UseArgs {
@@ -397,6 +456,9 @@ pub struct BenchArgs {
     /// Enable zero-Host-USM direct-to-NVMe cold KV spilling (`0 B` Host-USM KV cache).
     #[arg(long)]
     pub zero_host_kv: bool,
+    /// Optional `DC-Box` sparse KV overrides (`--dc-box`, `--dc-box-min-ctx`, `--dc-box-top-k`).
+    #[command(flatten)]
+    pub dc_box: DcBoxCliArgs,
 }
 
 pub(crate) const fn resolve_bench_format(
@@ -427,6 +489,7 @@ impl BenchArgs {
         if self.zero_host_kv {
             spec.zero_host_kv = Some(true);
         }
+        spec.dc_box = self.dc_box.merge_into(spec.dc_box);
     }
 
     /// Effective prefill lengths to sweep (defaults to `[512, 4096]`).
@@ -725,5 +788,96 @@ mod tests {
             panic!("expected Daemon::Run command");
         };
         assert!(run_args.zero_host_kv);
+    }
+
+    #[test]
+    fn parses_dc_box_flags_and_precedence_across_use_bench_and_daemon_run() {
+        let Command::Use(use_default) =
+            Cli::try_parse_from(["xedeek", "use", "qwen4-35b-a3b", "--dc-box"])
+                .expect("parse use --dc-box")
+                .command
+        else {
+            panic!("expected Use command");
+        };
+        assert_eq!(
+            use_default.dc_box.override_config().unwrap(),
+            Some(DcBoxConfig::default())
+        );
+
+        let Command::Use(use_tuned) = Cli::try_parse_from([
+            "xedeek",
+            "use",
+            "qwen4-35b-a3b",
+            "--dc-box-min-ctx",
+            "8192",
+            "--dc-box-top-k",
+            "24",
+        ])
+        .expect("parse use --dc-box-min-ctx --dc-box-top-k")
+        .command
+        else {
+            panic!("expected Use command");
+        };
+        assert_eq!(
+            use_tuned.dc_box.override_config().unwrap(),
+            Some(DcBoxConfig {
+                min_context_tokens: 8192,
+                top_k_ub: 24,
+                top_k_mid: 24,
+                ..DcBoxConfig::default()
+            })
+        );
+
+        let Command::Bench(bench_top_k) =
+            Cli::try_parse_from(["xedeek", "bench", "qwen4-35b-a3b", "--dc-box-top-k", "32"])
+                .expect("parse bench --dc-box-top-k")
+                .command
+        else {
+            panic!("expected Bench command");
+        };
+        let mut spec = xedeek_core::ModelSpec {
+            dc_box: Some(DcBoxConfig {
+                min_context_tokens: 16_384,
+                sink_pages: 2,
+                ..DcBoxConfig::default()
+            }),
+            ..xedeek_core::ModelSpec::new("qwen4-35b-a3b")
+        };
+        bench_top_k.apply_model_overrides(&mut spec);
+        assert_eq!(
+            spec.dc_box,
+            Some(DcBoxConfig {
+                min_context_tokens: 16_384,
+                sink_pages: 2,
+                top_k_ub: 32,
+                top_k_mid: 32,
+                ..DcBoxConfig::default()
+            })
+        );
+
+        let Command::Daemon {
+            action: DaemonAction::Run(run_args),
+        } = Cli::try_parse_from(["xedeek", "daemon", "run", "--dc-box-min-ctx", "12288"])
+            .expect("parse daemon run --dc-box-min-ctx")
+            .command
+        else {
+            panic!("expected Daemon::Run command");
+        };
+        assert_eq!(
+            run_args.dc_box.override_config().unwrap(),
+            Some(DcBoxConfig {
+                min_context_tokens: 12_288,
+                ..DcBoxConfig::default()
+            })
+        );
+
+        let Command::Use(invalid_zero) =
+            Cli::try_parse_from(["xedeek", "use", "qwen4-35b-a3b", "--dc-box-top-k", "0"])
+                .expect("parse use --dc-box-top-k 0")
+                .command
+        else {
+            panic!("expected Use command");
+        };
+        assert!(invalid_zero.dc_box.override_config().is_err());
     }
 }

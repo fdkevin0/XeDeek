@@ -9,7 +9,7 @@ use crate::util::{
     define_config_with_defaults, ensure_valid, load_json, load_json_or, save_json_atomic,
 };
 use crate::xdg::{sanitize_model_id, XdgPaths};
-use crate::CoreError;
+use crate::{CoreError, DcBoxConfig};
 
 /// Default HTTP bind host.
 pub const DEFAULT_DAEMON_HOST: &str = "127.0.0.1";
@@ -87,6 +87,9 @@ define_config_with_defaults! {
         pub moe_cpu_threads: usize,
         /// Default toggle enabling zero-Host-USM direct-to-NVMe cold KV spilling (`0 B` Host-USM KV cache).
         pub zero_host_kv: bool,
+        /// Optional default `DC-Box` dual-channel sparse KV page selection configuration.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub dc_box: Option<DcBoxConfig>,
     }
 }
 
@@ -133,7 +136,11 @@ impl DaemonConfig {
         ensure_valid(
             !self.zero_host_kv || self.kv_cache_disk_gb > 0.0,
             "daemon.zero_host_kv requires daemon.kv_cache_disk_gb > 0",
-        )
+        )?;
+        if let Some(dc_box) = &self.dc_box {
+            dc_box.validate()?;
+        }
+        Ok(())
     }
 
     fn from_json_str(text: &str) -> Result<Self, CoreError> {
@@ -282,6 +289,13 @@ impl DaemonConfig {
         self.zero_host_kv = true;
         self.validate()
     }
+
+    /// Sets the default `DC-Box` sparse KV configuration and validates the config.
+    pub fn set_dc_box(&mut self, dc_box: DcBoxConfig) -> Result<(), CoreError> {
+        dc_box.validate()?;
+        self.dc_box = Some(dc_box);
+        self.validate()
+    }
 }
 
 fn connect_host(host: &str) -> &str {
@@ -369,6 +383,36 @@ mod tests {
         .validate()
         .is_err());
         assert!(cfg_with(|c| c.zero_host_kv = true).validate().is_ok());
+
+        let dc_path = dir.path().join("daemon_dcbox.json");
+        let with_dc = cfg_with(|c| {
+            c.dc_box = Some(DcBoxConfig {
+                min_context_tokens: 8192,
+                top_k_ub: 24,
+                top_k_mid: 24,
+                ..DcBoxConfig::default()
+            });
+        });
+        with_dc.save(&dc_path).unwrap();
+        assert_eq!(DaemonConfig::load(&dc_path).unwrap(), with_dc);
+
+        let partial_dc = dir.path().join("partial_dcbox.json");
+        fs::write(&partial_dc, r#"{"dc_box": {"min_context_tokens": 16384}}"#).unwrap();
+        assert_eq!(
+            DaemonConfig::load(&partial_dc).unwrap().dc_box,
+            Some(DcBoxConfig {
+                min_context_tokens: 16384,
+                ..DcBoxConfig::default()
+            })
+        );
+        assert!(cfg_with(|c| {
+            c.dc_box = Some(DcBoxConfig {
+                min_context_tokens: 0,
+                ..DcBoxConfig::default()
+            });
+        })
+        .validate()
+        .is_err());
     }
 
     #[test]

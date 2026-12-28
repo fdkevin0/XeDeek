@@ -101,6 +101,9 @@ pub struct LoadRequest {
     /// Optional zero-Host-USM direct-to-NVMe cold KV spilling override for this load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_host_kv: Option<bool>,
+    /// Optional `DC-Box` dual-channel sparse KV page selection override for this load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dc_box: Option<xedeek_core::DcBoxConfig>,
 }
 
 /// Request to unload the currently active model.
@@ -851,62 +854,15 @@ impl LifecycleActor {
             return Err(err);
         };
 
-        resolved_spec.weight_precision = req.weight_precision.or(resolved_spec.weight_precision);
-        resolved_spec.zero_host_kv = req.zero_host_kv.or(resolved_spec.zero_host_kv);
-        if resolved_spec
-            .zero_host_kv
-            .unwrap_or(daemon_cfg.zero_host_kv)
-            && daemon_cfg.kv_cache_disk_gb <= 0.0
-        {
-            return Self::fail_load(
-                progress_tx,
-                req.model_id.clone(),
-                "zero_host_kv requires NVMe cache enabled (kv_cache_disk_gb > 0)".into(),
-            )
-            .await
-            .map(|_| unreachable!());
-        }
-        if let Some(ctx) = req.max_ctx {
-            if ctx == 0 {
-                return Self::fail_load(
-                    progress_tx,
-                    req.model_id.clone(),
-                    "max_ctx must be >= 1".into(),
-                )
-                .await
-                .map(|_| unreachable!());
+        let has_available_draft = match apply_load_overrides(req, &daemon_cfg, &mut resolved_spec) {
+            Ok(has_draft) => has_draft,
+            Err(reason) => {
+                return Self::fail_load(progress_tx, req.model_id.clone(), reason)
+                    .await
+                    .map(|_| unreachable!());
             }
-            resolved_spec.max_ctx = Some(ctx);
-        }
-        if let Some(bs) = req.max_batch_size {
-            if bs == 0 || bs > 8 {
-                return Self::fail_load(
-                    progress_tx,
-                    req.model_id.clone(),
-                    "max_batch_size must be in 1..=8".into(),
-                )
-                .await
-                .map(|_| unreachable!());
-            }
-            resolved_spec.max_batch_size = Some(bs);
-        }
-
-        let has_available_draft = xedeek_hf::has_available_draft(
-            &resolved_spec.model,
-            resolved_spec.draft_model.as_deref(),
-        );
-        let effective_spec_override = req.spec_enabled.or(resolved_spec.spec_enabled);
-        if effective_spec_override == Some(true) && !has_available_draft {
-            let reason = format!(
-                "speculative decoding requested for '{}', but no `draft_model` or embedded MTP weights are present",
-                req.model_id
-            );
-            return Self::fail_load(progress_tx, req.model_id.clone(), reason)
-                .await
-                .map(|_| unreachable!());
-        }
-
-        resolved_spec.spec_enabled = effective_spec_override;
+        };
+        let effective_spec_override = resolved_spec.spec_enabled;
         let desired_spec = resolved_spec.speculation_enabled(has_available_draft);
         let desired_ctx = resolved_spec.max_ctx.unwrap_or(4096);
         let desired_batch = resolved_spec
@@ -925,6 +881,7 @@ impl LifecycleActor {
                 .zero_host_kv
                 .unwrap_or(daemon_cfg.zero_host_kv),
         );
+        canonical_spec.dc_box = resolved_spec.dc_box.or(daemon_cfg.dc_box);
 
         Ok((
             daemon_cfg,
@@ -1412,4 +1369,47 @@ impl DaemonState {
         let metrics = Arc::clone(&self.metrics);
         tokio::task::spawn_blocking(move || metrics.render_json()).await
     }
+}
+
+fn apply_load_overrides(
+    req: &LoadRequest,
+    daemon_cfg: &DaemonConfig,
+    resolved_spec: &mut ModelSpec,
+) -> Result<bool, String> {
+    resolved_spec.weight_precision = req.weight_precision.or(resolved_spec.weight_precision);
+    resolved_spec.zero_host_kv = req.zero_host_kv.or(resolved_spec.zero_host_kv);
+    resolved_spec.dc_box = req.dc_box.or(resolved_spec.dc_box);
+    if let Some(dc_box) = resolved_spec.dc_box.or(daemon_cfg.dc_box) {
+        dc_box.validate().map_err(|err| err.to_string())?;
+    }
+    if resolved_spec
+        .zero_host_kv
+        .unwrap_or(daemon_cfg.zero_host_kv)
+        && daemon_cfg.kv_cache_disk_gb <= 0.0
+    {
+        return Err("zero_host_kv requires NVMe cache enabled (kv_cache_disk_gb > 0)".into());
+    }
+    if let Some(ctx) = req.max_ctx {
+        if ctx == 0 {
+            return Err("max_ctx must be >= 1".into());
+        }
+        resolved_spec.max_ctx = Some(ctx);
+    }
+    if let Some(bs) = req.max_batch_size {
+        if bs == 0 || bs > 8 {
+            return Err("max_batch_size must be in 1..=8".into());
+        }
+        resolved_spec.max_batch_size = Some(bs);
+    }
+    let has_available_draft =
+        xedeek_hf::has_available_draft(&resolved_spec.model, resolved_spec.draft_model.as_deref());
+    let effective_spec_override = req.spec_enabled.or(resolved_spec.spec_enabled);
+    if effective_spec_override == Some(true) && !has_available_draft {
+        return Err(format!(
+            "speculative decoding requested for '{}', but no `draft_model` or embedded MTP weights are present",
+            req.model_id
+        ));
+    }
+    resolved_spec.spec_enabled = effective_spec_override;
+    Ok(has_available_draft)
 }

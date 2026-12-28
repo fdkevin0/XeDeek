@@ -14,6 +14,7 @@
 #[path = "env/calibration.rs"]
 pub mod calibration;
 pub mod daemon_config;
+pub mod dc_box_config;
 #[path = "env/hardware_profile.rs"]
 pub mod hardware_profile;
 pub mod model_registry;
@@ -35,6 +36,7 @@ pub mod util;
 // v2 API re-exports
 pub use calibration::{CalibrationStore, VramCalibrationLookupStatus, VramCalibrationRecord};
 pub use daemon_config::DaemonConfig;
+pub use dc_box_config::DcBoxConfig;
 pub use hardware_profile::{
     evaluate_op_health, BaselineHealth, CpuIsaChoice, CpuProfile, DispatchPolicy, EnvCheckStatus,
     EnvDiagnostic, GpuProfile, HardwareFingerprint, HardwareProfile, HardwareProfileStore,

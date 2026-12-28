@@ -328,6 +328,7 @@ fn persist_use_overrides(
     spec.max_ctx = args.max_ctx.or(spec.max_ctx);
     spec.max_batch_size = args.max_batch_size.map(usize::from).or(spec.max_batch_size);
     spec.zero_host_kv = args.zero_host_kv_override().or(spec.zero_host_kv);
+    spec.dc_box = args.dc_box.merge_into(spec.dc_box);
 
     reg.insert(model_id, spec)
         .with_context(|| format!("invalid model spec update for '{model_id}'"))?;
@@ -350,6 +351,7 @@ pub async fn cmd_use(args: &UseArgs, xdg: &XdgPaths) -> Result<()> {
     if args.max_ctx == Some(0) {
         bail!("--max-ctx must be >= 1");
     }
+    let dc_box = args.dc_box.override_config()?;
     let keep_alive_secs = args
         .keep_alive
         .as_deref()
@@ -386,6 +388,7 @@ pub async fn cmd_use(args: &UseArgs, xdg: &XdgPaths) -> Result<()> {
         max_batch_size: args.max_batch_size.map(usize::from),
         keep_alive_secs,
         zero_host_kv: args.zero_host_kv_override(),
+        dc_box,
     };
     client
         .load_stream(&req, |ev| {
@@ -500,6 +503,9 @@ pub async fn cmd_bench(args: &BenchArgs, json: bool, xdg: &XdgPaths) -> Result<(
     };
     apply_spec_override(model_arg, &mut spec, None)?;
     args.apply_model_overrides(&mut spec);
+    if let Some(dc_box) = spec.dc_box {
+        dc_box.validate()?;
+    }
 
     let d2d_bandwidth = if args.profile_ops && !args.mock_engine {
         Some(
@@ -655,7 +661,7 @@ mod tests {
     use xedeek_core::{ModelRegistry, ModelSpec, XdgPaths};
 
     use super::persist_use_overrides;
-    use crate::cli::UseArgs;
+    use crate::cli::{DcBoxCliArgs, UseArgs};
 
     fn test_xdg(root: &std::path::Path) -> XdgPaths {
         XdgPaths {
@@ -705,6 +711,11 @@ mod tests {
             keep_alive: None,
             save: true,
             zero_host_kv: true,
+            dc_box: DcBoxCliArgs {
+                dc_box: false,
+                dc_box_min_ctx: Some(8192),
+                dc_box_top_k: Some(24),
+            },
         };
         persist_use_overrides(&xdg, "qwen4-mtp", &spec_args, None)
             .expect("embedded MTP model must allow --spec --save");
@@ -716,6 +727,15 @@ mod tests {
         assert_eq!(
             reloaded.get("qwen4-mtp").and_then(|s| s.zero_host_kv),
             Some(true)
+        );
+        assert_eq!(
+            reloaded.get("qwen4-mtp").and_then(|s| s.dc_box),
+            Some(xedeek_core::DcBoxConfig {
+                min_context_tokens: 8192,
+                top_k_ub: 24,
+                top_k_mid: 24,
+                ..xedeek_core::DcBoxConfig::default()
+            })
         );
 
         let err = persist_use_overrides(&xdg, "plain", &spec_args, None)

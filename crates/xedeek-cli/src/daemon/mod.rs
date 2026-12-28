@@ -19,7 +19,7 @@ use xedeek_server::{
     ConfigLoader, DaemonState, LifecycleProgressEvent, LoadRequest,
 };
 
-use crate::cli::DaemonRunArgs;
+use crate::cli::{DaemonRunArgs, DcBoxCliArgs};
 use crate::runner::{ensure_runtime_dir_0700, ProcessRunnerBackend};
 
 /// Handle to a running daemon supervisor instance (used by CLI and Tier 1 integration tests).
@@ -123,6 +123,7 @@ fn config_loader_for(
     daemon_cfg_path: Option<&Path>,
     xdg: &XdgPaths,
     force_zero_host_kv: bool,
+    dc_box_override: DcBoxCliArgs,
 ) -> ConfigLoader {
     let base: ConfigLoader = if let Some(cfg_path) = daemon_cfg_path {
         let cfg_path = cfg_path.to_path_buf();
@@ -138,20 +139,27 @@ fn config_loader_for(
     } else {
         xdg_config_loader(xdg.clone())
     };
-    if !force_zero_host_kv {
+    if !force_zero_host_kv && !dc_box_override.is_set() {
         return base;
     }
     Arc::new(move || {
         let (mut daemon, models) = base()?;
-        daemon.enable_zero_host_kv()?;
+        if force_zero_host_kv {
+            daemon.enable_zero_host_kv()?;
+        }
+        if let Some(dc_box) = dc_box_override.merge_into(daemon.dc_box) {
+            daemon.set_dc_box(dc_box)?;
+        }
         Ok((daemon, models))
     })
 }
 
 /// Runs `xedeek daemon run` in the foreground until `SIGINT` or `SIGTERM`.
 pub async fn run_daemon_foreground(args: &DaemonRunArgs) -> Result<()> {
+    let _ = args.dc_box.override_config()?;
     let xdg = XdgPaths::from_env();
-    let config_loader = config_loader_for(args.config.as_deref(), &xdg, args.zero_host_kv);
+    let config_loader =
+        config_loader_for(args.config.as_deref(), &xdg, args.zero_host_kv, args.dc_box);
     let (daemon_cfg, registry) =
         config_loader().context("failed to load daemon.json / models.json configuration")?;
 

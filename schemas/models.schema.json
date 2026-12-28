@@ -194,6 +194,17 @@
             "null"
           ]
         },
+        "dc_box": {
+          "description": "Optional per-model `DC-Box` dual-channel sparse KV page selection configuration.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DcBoxConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "weight_precision": {
           "description": "Weight conversion policy. Defaults to native. Quantized targets require explicit selection.",
           "anyOf": [
@@ -270,6 +281,48 @@
           "const": "q8"
         }
       ]
+    },
+    "DcBoxConfig": {
+      "description": "Opt-in, threshold-gated configuration for `DC-Box` dual-channel sparse KV page selection.\n\nDisabled (`Option<DcBoxConfig> = None`) by default so standard/short-context greedy decode\nexecutes exact full attention unchanged.",
+      "type": "object",
+      "properties": {
+        "min_context_tokens": {
+          "description": "Minimum context length in tokens required before sparse page pruning activates.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 1,
+          "default": 4096
+        },
+        "sink_pages": {
+          "description": "Number of initial `L0` sink pages (`64` tokens each) always retained.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 1
+        },
+        "local_window_pages": {
+          "description": "Number of most-recent `L1_hot` local window pages (`64` tokens each) always retained.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 1,
+          "default": 4
+        },
+        "top_k_ub": {
+          "description": "Top-`k` candidate pages retained by exact Upper Bound (`ub`) score.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 16
+        },
+        "top_k_mid": {
+          "description": "Top-`k` candidate pages retained by Midpoint (`midpoint`) score.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 16
+        }
+      },
+      "additionalProperties": false
     }
   }
 }
