@@ -85,7 +85,7 @@ fn ring_tail_encodes_vram_semaphore_wait_cc_invalidate_and_first_level_jump_gen1
         doorbell.gpu_va()
     );
 
-    // 3. 512 B MI_NOOP prefetch fence.
+    // 3. 4 KiB (1 page) MI_NOOP prefetch fence.
     assert_eq!(&out[9..pc_off], &[0u32; RING_PREFETCH_NOOP_DWORDS]);
 
     // 4. PIPE_CONTROL: CS stall + CC/State/Const/Tex/VF/L3-RO invalidate + QW post-sync, NO flush_llc.

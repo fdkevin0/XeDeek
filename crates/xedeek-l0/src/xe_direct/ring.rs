@@ -45,13 +45,14 @@ pub const RING_SLOT_BYTES: usize = RING_SLOT_IOH_BYTES + RING_SLOT_CMD_BYTES;
 pub const RING_BO_BYTES: usize = RING_SLOTS * RING_SLOT_BYTES;
 /// Reserved prefix at the start of every slot's IOH so `IndirectDataStartAddress` is non-zero.
 pub const RING_IOH_RESERVED: usize = 64;
-/// Number of `MI_NOOP` DWords (`512 B`) emitted between `MI_SEMAPHORE_WAIT` and
-/// `PIPE_CONTROL` + `MI_BATCH_BUFFER_START` so DG2's CS command prefetcher never speculatively
-/// fetches into an unwritten/recycled next slot while stalled on the VRAM doorbell.
-pub const RING_PREFETCH_NOOP_DWORDS: usize = 128;
+/// Number of `MI_NOOP` DWords (`4 KiB`, one full PPGTT page) emitted between
+/// `MI_SEMAPHORE_WAIT` and `PIPE_CONTROL` + `MI_BATCH_BUFFER_START` so DG2's CS command
+/// prefetcher cannot cross the 4 KiB page boundary to speculatively fetch a recycled next
+/// slot while stalled on the VRAM doorbell.
+pub const RING_PREFETCH_NOOP_DWORDS: usize = 1024;
 /// Worst-case DWords appended by [`encode_ring_slot_tail`]
-/// (`SDI(5) + SEM(5) + NOOP(128) + PC(6) + BBS(3) = 147 DW`, rounded to 160).
-pub const RING_TAIL_DWORDS: usize = 160;
+/// (`SDI(5) + SEM(5) + NOOP(1024) + PC(6) + BBS(3) = 1043 DW`, rounded to 1056).
+pub const RING_TAIL_DWORDS: usize = 1056;
 /// Park slot command buffer length in DWords (`16 DW = 64 B` cacheline).
 pub const RING_PARK_DWORDS: usize = 16;
 

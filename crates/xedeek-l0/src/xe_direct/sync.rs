@@ -314,6 +314,25 @@ pub(crate) fn encode_ccs_full_flush(out: &mut Vec<u32>) {
     .emit(out);
 }
 
+/// Flush and invalidate GPU L3/DC/RO caches before a persistent-ring CCS kernel reads
+/// CPU-written Host SYSMEM (`PinnedHostBuffer` / SVM) without a KMD `DRM_IOCTL_XE_EXEC` prologue.
+pub(crate) fn encode_ccs_sysmem_read_invalidate(out: &mut Vec<u32>) {
+    PipeControl {
+        hdc_pipeline_flush_enable: true,
+        untyped_data_port_cache_flush_enable: true,
+        dc_flush_enable: true,
+        pipe_control_flush_enable: true,
+        command_streamer_stall_enable: true,
+        flush_llc: true,
+        state_cache_invalidation_enable: true,
+        constant_cache_invalidation_enable: true,
+        texture_cache_invalidation_enable: true,
+        l3_read_only_cache_invalidation_enable: true,
+        ..Default::default()
+    }
+    .emit(out);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

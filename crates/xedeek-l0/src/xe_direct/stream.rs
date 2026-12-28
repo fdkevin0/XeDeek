@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crate::error::{L0Error, L0Result};
 
 use super::backend::{CcsCopyKernelSlot, XeBackend, XeModuleImage, ZERO_CHUNK_BYTES};
-use super::device::{XeDevice, XeGen};
+use super::device::{XeDevice, XeGen, XE_BUMP_VA_LIMIT};
 use super::dispatch::{
     encode_bcs_blits, encode_ccs_batch_preamble, encode_ccs_mode_switch,
     encode_compute_walker_with_timestamp, encode_fence_and_end, is_fused_eu_disabled_for_dpas,
@@ -28,8 +28,8 @@ use super::ring::{
     RING_SLOT_IOH_BYTES, RING_TAIL_DWORDS,
 };
 use super::sync::{
-    encode_signal, encode_signal_stores, encode_timestamp, encode_wait, XeEngine, XeSignal, XeWait,
-    TS_END_DELTA, XE_HOST_WAIT_TIMEOUT_NS,
+    encode_ccs_sysmem_read_invalidate, encode_signal, encode_signal_stores, encode_timestamp,
+    encode_wait, XeEngine, XeSignal, XeWait, TS_END_DELTA, XE_HOST_WAIT_TIMEOUT_NS,
 };
 use super::uapi::{DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT, DRM_XE_QUERY_CONFIG_FLAG_HAS_LOW_LATENCY};
 
@@ -563,6 +563,35 @@ impl XeStreamQueue {
         signal: Option<&XeSignal>,
         wait: &[XeWait],
     ) -> L0Result<()> {
+        let reads_host_svm = self.use_ccs_ring
+            && args
+                .iter()
+                .any(|a| matches!(a, XeKernelArg::DevicePtr(va) if *va >= XE_BUMP_VA_LIMIT));
+        self.launch_inner(
+            kernel,
+            group_size,
+            group_count,
+            args,
+            signal,
+            wait,
+            reads_host_svm,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal CCS kernel launch with optional Host SYSMEM L3 read invalidation"
+    )]
+    fn launch_inner(
+        &mut self,
+        kernel: &LoadedKernel,
+        group_size: [u32; 3],
+        group_count: [u32; 3],
+        args: &[XeKernelArg<'_>],
+        signal: Option<&XeSignal>,
+        wait: &[XeWait],
+        invalidate_sysmem_read: bool,
+    ) -> L0Result<()> {
         let gen = self.gen();
         let payload = pack_kernel_payload(
             gen,
@@ -573,7 +602,7 @@ impl XeStreamQueue {
             self.private_scratch_va,
         )?;
         let instruction_base_va = self.instruction_base_va;
-        let need = LAUNCH_DWORDS + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS;
+        let need = LAUNCH_DWORDS + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 6;
         let cache_policy =
             if self.ccs_lrc_state.is_none() || self.last_submitted == Some(XeEngine::Bcs) {
                 CcsCachePolicy::InvalidateAll
@@ -583,6 +612,9 @@ impl XeStreamQueue {
         let b = self.begin(XeEngine::Ccs, need, payload.ioh_bytes.len())?;
         for w in wait {
             encode_wait(gen, XeEngine::Ccs, w, &mut b.cmd);
+        }
+        if invalidate_sysmem_read {
+            encode_ccs_sysmem_read_invalidate(&mut b.cmd);
         }
         let ioh_offset = b.push_ioh(&payload.ioh_bytes);
         let env = &kernel.ze_info.execution_env;
@@ -705,6 +737,7 @@ impl XeStreamQueue {
         &mut self,
         kernel: &LoadedKernel,
         src_va: u64,
+        src_is_system: bool,
         dst_va: u64,
         dst_is_system: bool,
         total_chunks: usize,
@@ -716,6 +749,7 @@ impl XeStreamQueue {
         let one_i32 = 1i32.to_le_bytes();
         let zero_i32 = 0i32.to_le_bytes();
         let mut cur_wait = wait;
+        let mut need_sysmem_inv = self.use_ccs_ring && src_is_system;
         if full_rows > 0 {
             let chunks_b = (CCS_COPY_ROW_CHUNKS as i32).to_le_bytes();
             let hidden_b = ((CCS_COPY_ROW_CHUNKS * 128) as i32).to_le_bytes();
@@ -728,14 +762,16 @@ impl XeStreamQueue {
                 XeKernelArg::DevicePtr(src_va),
                 XeKernelArg::DevicePtr(dst_va),
             ];
-            self.launch(
+            self.launch_inner(
                 kernel,
                 [8, 1, 1],
                 [(CCS_COPY_ROW_CHUNKS / 8) as u32, full_rows as u32, 1],
                 &args,
                 if dst_is_system { None } else { sig },
                 cur_wait,
+                need_sysmem_inv,
             )?;
+            need_sysmem_inv = false;
             if dst_is_system {
                 if let Some(b) = self.open.as_mut() {
                     b.dirty_sysmem_l3 = true;
@@ -758,13 +794,14 @@ impl XeStreamQueue {
                 XeKernelArg::DevicePtr(src_va + off),
                 XeKernelArg::DevicePtr(dst_va + off),
             ];
-            self.launch(
+            self.launch_inner(
                 kernel,
                 [8, 1, 1],
                 [rem_chunks.div_ceil(8) as u32, 1, 1],
                 &args,
                 if dst_is_system { None } else { signal },
                 cur_wait,
+                need_sysmem_inv,
             )?;
             if dst_is_system {
                 if let Some(b) = self.open.as_mut() {
@@ -818,15 +855,23 @@ impl XeStreamQueue {
         {
             if let Some((_img, kernel)) = self.ccs_d2h_uc_kernel() {
                 // `launch_xe_copy_d2h_uc` writes with L1/L2 uncached directly to coherent PCIe
-                // Host SYSMEM, so `dirty_sysmem_l3` stays false and `self.launch` emits only a
-                // lightweight CS-stall + untyped-data-port flush (no 16 MiB L3 flush).
+                // Host SYSMEM (never reading Host SYSMEM), so `dirty_sysmem_l3` stays false and
+                // no Host SYSMEM read invalidation or 16 MiB L3 flush is needed.
                 let n_dwords_b = n_dwords.to_le_bytes();
                 let args = [
                     XeKernelArg::DevicePtr(src.0),
                     XeKernelArg::DevicePtr(dst.0),
                     XeKernelArg::ByValue(&n_dwords_b),
                 ];
-                return self.launch(&kernel, group_size, group_count, &args, signal, wait);
+                return self.launch_inner(
+                    &kernel,
+                    group_size,
+                    group_count,
+                    &args,
+                    signal,
+                    wait,
+                    false,
+                );
             }
         }
         if on_ccs
@@ -851,6 +896,7 @@ impl XeStreamQueue {
                 self.launch_ccs_copy_chunks(
                     &kernel,
                     src.0,
+                    src.1 == XeBufferPlacement::System,
                     dst.0,
                     dst.1 == XeBufferPlacement::System,
                     body / CCS_COPY_CHUNK_BYTES,
@@ -887,10 +933,14 @@ impl XeStreamQueue {
         wait: &[XeWait],
     ) -> L0Result<()> {
         let gen = self.gen();
-        let need = (len / 4) * 5 + 12 + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 8;
+        let inv_sysmem = self.use_ccs_ring && src.1 == XeBufferPlacement::System;
+        let need = (len / 4) * 5 + 18 + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 8;
         let b = self.begin(XeEngine::Ccs, need, 0)?;
         for w in wait {
             encode_wait(gen, XeEngine::Ccs, w, &mut b.cmd);
+        }
+        if inv_sysmem {
+            encode_ccs_sysmem_read_invalidate(&mut b.cmd);
         }
         if let Some(ts) = signal.and_then(|s| s.timestamp_va) {
             encode_timestamp(XeEngine::Ccs, ts, &mut b.cmd);
@@ -978,6 +1028,7 @@ impl XeStreamQueue {
                     self.launch_ccs_copy_chunks(
                         &kernel,
                         zero_va,
+                        false,
                         dst_va + done as u64,
                         false,
                         piece / CCS_COPY_CHUNK_BYTES,
