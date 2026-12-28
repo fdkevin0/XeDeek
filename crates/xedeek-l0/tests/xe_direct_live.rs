@@ -946,6 +946,73 @@ fn measure_prefill_gemm_and_d2h(
     rt.compute().unwrap().synchronize().unwrap();
     let walkers_800_us = t_w.elapsed().as_secs_f64() * 1e6;
 
+    // 4-way breakdown isolating submit+sync floor vs d2h40 vs d2h4k vs pure batched d2h4k kernel.
+    let t_add_sync = Instant::now();
+    for _ in 0..40 {
+        let cl = rt.compute().unwrap();
+        misc.residual_add_f16(
+            cl,
+            d_a.as_typed_ref().unwrap(),
+            d_b.as_typed_ref().unwrap(),
+            d_out.as_typed_mut().unwrap(),
+            1,
+            2048,
+            None,
+            &[],
+        )
+        .unwrap();
+        cl.synchronize().unwrap();
+    }
+    let add_sync_40_us = t_add_sync.elapsed().as_secs_f64() * 1e6;
+
+    let t_d2h40_sync = Instant::now();
+    for _ in 0..40 {
+        let cl = rt.compute().unwrap();
+        misc.residual_add_f16(
+            cl,
+            d_a.as_typed_ref().unwrap(),
+            d_b.as_typed_ref().unwrap(),
+            d_out.as_typed_mut().unwrap(),
+            1,
+            2048,
+            None,
+            &[],
+        )
+        .unwrap();
+        cl.copy_d2h(&mut h_40, &d_out, 40, None, &[]).unwrap();
+        cl.synchronize().unwrap();
+    }
+    let d2h40_sync_40_us = t_d2h40_sync.elapsed().as_secs_f64() * 1e6;
+
+    let t_d2h4k_sync = Instant::now();
+    for _ in 0..40 {
+        let cl = rt.compute().unwrap();
+        misc.residual_add_f16(
+            cl,
+            d_a.as_typed_ref().unwrap(),
+            d_b.as_typed_ref().unwrap(),
+            d_out.as_typed_mut().unwrap(),
+            1,
+            2048,
+            None,
+            &[],
+        )
+        .unwrap();
+        cl.copy_d2h(&mut h_4k, &d_out, 4096, None, &[]).unwrap();
+        cl.synchronize().unwrap();
+    }
+    let d2h4k_sync_40_us = t_d2h4k_sync.elapsed().as_secs_f64() * 1e6;
+
+    let t_d2h4k_batch = Instant::now();
+    for _ in 0..40 {
+        rt.compute()
+            .unwrap()
+            .copy_d2h(&mut h_4k, &d_out, 4096, None, &[])
+            .unwrap();
+    }
+    rt.compute().unwrap().synchronize().unwrap();
+    let d2h4k_batch_40_us = t_d2h4k_batch.elapsed().as_secs_f64() * 1e6;
+
     // Warmup + measure 40x (residual_add + d2h40 + d2h4k + sync + h2d4k + residual_add) — exact tg128 layer
     let t1 = Instant::now();
     for _ in 0..40 {
@@ -969,7 +1036,10 @@ fn measure_prefill_gemm_and_d2h(
     rt.compute().unwrap().synchronize().unwrap();
     let d2h_40_us = t1.elapsed().as_secs_f64() * 1e6;
     eprintln!(
-        "  [{selection:?}] 800x_walkers={walkers_800_us:.1} us ({:.2} us/w) | 40x(add+d2h40+d2h4k+sync+h2d4k)={d2h_40_us:.1} us",
+        "  [{selection:?}] 800x_walkers={walkers_800_us:.1} us ({:.2} us/w) | \
+         40x(add+sync)={add_sync_40_us:.1} us | 40x(add+d2h40+sync)={d2h40_sync_40_us:.1} us | \
+         40x(add+d2h4k+sync)={d2h4k_sync_40_us:.1} us | 40x_batched(d2h4k)={d2h4k_batch_40_us:.1} us | \
+         40x(add+d2h40+d2h4k+sync+h2d4k)={d2h_40_us:.1} us",
         walkers_800_us / 800.0
     );
     let out_u16 = bytes_to_u16_vec(h_4k.as_bytes());

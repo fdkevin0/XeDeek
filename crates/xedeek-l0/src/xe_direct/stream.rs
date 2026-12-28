@@ -64,8 +64,8 @@ const INLINE_CCS_COPY_MAX_BYTES: usize = 256;
 /// LSC stores directly to coherent PCIe Host SYSMEM, avoiding both serial `MI_COPY_MEM_MEM`
 /// and 16 MiB L3 `flush_llc`).
 pub(crate) const CCS_D2H_UC_MAX_BYTES: usize = 16 * 1024;
-/// DWords copied per hardware thread in `launch_xe_copy_d2h_uc` (`16 DW = 64 B`).
-const CCS_D2H_UC_DWORDS_PER_THREAD: usize = 16;
+/// DWords copied per hardware thread in `launch_xe_copy_d2h_uc` (`64 DW = 256 B`).
+const CCS_D2H_UC_DWORDS_PER_THREAD: usize = 64;
 /// Work-group size (`kLocal = 8`) for `launch_xe_copy_d2h_uc`.
 const CCS_D2H_UC_LOCAL_SIZE: u32 = 8;
 /// Bytes per `CaptureAuxSlice` 128-half LSC block chunk (`128 * 2 = 256 B`).
@@ -1041,11 +1041,11 @@ mod tests {
         );
         assert_eq!(
             plan_ccs_d2h_uc_copy(true, vram, sys, 4096),
-            Some(([8, 1, 1], [8, 1, 1], 1024))
+            Some(([8, 1, 1], [2, 1, 1], 1024))
         );
         assert_eq!(
             plan_ccs_d2h_uc_copy(true, vram, sys, 16384),
-            Some(([8, 1, 1], [32, 1, 1], 4096))
+            Some(([8, 1, 1], [8, 1, 1], 4096))
         );
     }
 
