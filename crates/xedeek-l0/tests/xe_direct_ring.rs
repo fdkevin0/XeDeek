@@ -10,9 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use xedeek_l0::xe_direct::dispatch::{
-    encode_ccs_preamble, encode_compute_walker, pack_kernel_payload,
-};
+use xedeek_l0::xe_direct::dispatch::{encode_compute_walker, pack_kernel_payload};
 use xedeek_l0::xe_direct::packets_gen::{
     MiBatchBufferEnd, MiBatchBufferStart, MiSemaphoreWait, MiStoreDataImm, PipeControl,
 };
@@ -20,12 +18,12 @@ use xedeek_l0::xe_direct::uapi::{
     DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT, DRM_XE_QUERY_CONFIG_FLAG_HAS_LOW_LATENCY,
 };
 use xedeek_l0::xe_direct::{
-    encode_ring_park_slot, encode_ring_slot_tail, parse_idle_park_ms, parse_ring_enabled,
-    ring_next_slot, ring_slot_cmd_offset, ring_slot_ioh_offset, InstructionHeap, LoadedKernel,
-    VramDoorbellAddr, XeBuffer, XeBufferPlacement, XeDevice, XeDispatcher, XeGen, XeKernelArg,
-    XePersistentRing, DEFAULT_VRAM_BUDGET_BYTES, RING_BO_BYTES, RING_IOH_RESERVED,
-    RING_PARK_DWORDS, RING_SLOTS, RING_SLOT_BYTES, RING_SLOT_CMD_BYTES, RING_SLOT_IOH_BYTES,
-    RING_TAIL_DWORDS,
+    encode_ring_ccs_preamble, encode_ring_park_slot, encode_ring_slot_tail, parse_idle_park_ms,
+    parse_ring_enabled, ring_next_slot, ring_slot_cmd_offset, ring_slot_ioh_offset,
+    InstructionHeap, LoadedKernel, VramDoorbellAddr, XeBuffer, XeBufferPlacement, XeDevice,
+    XeDispatcher, XeGen, XeKernelArg, XePersistentRing, DEFAULT_VRAM_BUDGET_BYTES, RING_BO_BYTES,
+    RING_IOH_RESERVED, RING_PARK_DWORDS, RING_PREFETCH_NOOP_DWORDS, RING_SLOTS, RING_SLOT_BYTES,
+    RING_SLOT_CMD_BYTES, RING_SLOT_IOH_BYTES, RING_TAIL_DWORDS,
 };
 use xedeek_l0::{
     f16_bits_to_f32, f32_to_f16_bits, resolve_kernels_path, resolve_pack_path, splitmix64,
@@ -58,8 +56,10 @@ fn ring_tail_encodes_vram_semaphore_wait_cc_invalidate_and_first_level_jump_gen1
         &mut out,
     );
 
-    // MI_STORE_DATA_IMM(5) + MI_SEMAPHORE_WAIT(4) + PIPE_CONTROL(6) + MI_BATCH_BUFFER_START(3) = 18 DW.
-    assert_eq!(out.len(), 18);
+    // MI_STORE_DATA_IMM(5) + MI_SEMAPHORE_WAIT(4) + MI_NOOP(128) + PIPE_CONTROL(6) + BBS(3).
+    let pc_off = 9 + RING_PREFETCH_NOOP_DWORDS;
+    let bbs_off = pc_off + 6;
+    assert_eq!(out.len(), bbs_off + 3);
     assert!(out.len() <= RING_TAIL_DWORDS);
 
     // 1. QWord MI_STORE_DATA_IMM to Host completion mailbox with force_write_completion_check.
@@ -84,19 +84,30 @@ fn ring_tail_encodes_vram_semaphore_wait_cc_invalidate_and_first_level_jump_gen1
         doorbell.gpu_va()
     );
 
-    // 3. PIPE_CONTROL: CS stall + CC invalidate + State invalidate + L3 RO invalidate, NO flush_llc.
+    // 3. 512 B MI_NOOP prefetch fence.
+    assert_eq!(&out[9..pc_off], &[0u32; RING_PREFETCH_NOOP_DWORDS]);
+
+    // 4. PIPE_CONTROL: CS stall + CC/State/Const/Tex/VF/L3-RO invalidate + QW post-sync, NO flush_llc.
     let expected_pc = PipeControl {
         command_streamer_stall_enable: true,
         command_cache_invalidate_enable: true,
         state_cache_invalidation_enable: true,
+        constant_cache_invalidation_enable: true,
+        texture_cache_invalidation_enable: true,
+        vf_cache_invalidation_enable: true,
         l3_read_only_cache_invalidation_enable: true,
+        pipe_control_flush_enable: true,
+        post_sync_operation: PipeControl::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA,
+        destination_address_type: PipeControl::DAT_PPGTT,
+        address: doorbell.scratch_gpu_va(),
+        immediate_data: 42,
         ..Default::default()
     }
     .encode();
-    assert_eq!(&out[9..15], &expected_pc);
-    assert_eq!(out[10] & (1 << 26), 0);
+    assert_eq!(&out[pc_off..bbs_off], &expected_pc);
+    assert_eq!(out[pc_off + 1] & (1 << 26), 0);
 
-    // 4. First-level chained MI_BATCH_BUFFER_START (PPGTT bit 8 = 1, second-level bit 22 = 0).
+    // 5. First-level chained MI_BATCH_BUFFER_START (PPGTT bit 8 = 1, second-level bit 22 = 0).
     let expected_bbs = MiBatchBufferStart {
         address_space_indicator: MiBatchBufferStart::ASI_PPGTT,
         second_level_batch_buffer: MiBatchBufferStart::SECOND_LEVEL_BATCH_BUFFER_FIRST_LEVEL_BATCH,
@@ -104,8 +115,8 @@ fn ring_tail_encodes_vram_semaphore_wait_cc_invalidate_and_first_level_jump_gen1
         ..Default::default()
     }
     .encode();
-    assert_eq!(&out[15..18], &expected_bbs);
-    assert_eq!(out[15] & (1 << 22), 0);
+    assert_eq!(&out[bbs_off..bbs_off + 3], &expected_bbs);
+    assert_eq!(out[bbs_off] & (1 << 22), 0);
 }
 
 #[test]
@@ -125,8 +136,9 @@ fn ring_tail_encodes_five_dword_semaphore_wait_on_xe2() {
         &mut out,
     );
 
-    // MI_STORE_DATA_IMM(5) + Xe2 MI_SEMAPHORE_WAIT(5) + PIPE_CONTROL(6) + MI_BATCH_BUFFER_START(3) = 19 DW.
-    assert_eq!(out.len(), 19);
+    // MI_STORE_DATA_IMM(5) + Xe2 MI_SEMAPHORE_WAIT(5) + MI_NOOP(128) + PIPE_CONTROL(6) + BBS(3).
+    let bbs_off = 10 + RING_PREFETCH_NOOP_DWORDS + 6;
+    assert_eq!(out.len(), bbs_off + 3);
     assert!(out.len() <= RING_TAIL_DWORDS);
     assert_eq!(out[5], (28 << 23) | (1 << 15) | (1 << 12) | 3);
     assert_eq!(out[6], 8);
@@ -135,7 +147,10 @@ fn ring_tail_encodes_five_dword_semaphore_wait_on_xe2() {
         doorbell.gpu_va()
     );
     assert_eq!(out[9], 0);
-    assert_eq!(u64::from(out[17]) | (u64::from(out[18]) << 32), next_cmd_va);
+    assert_eq!(
+        u64::from(out[bbs_off + 1]) | (u64::from(out[bbs_off + 2]) << 32),
+        next_cmd_va
+    );
 }
 
 #[test]
@@ -321,7 +336,7 @@ fn submit_add_on_ring(job: &RingAddDispatch<'_>) -> u64 {
     ioh.resize(ioh.len().next_multiple_of(64), 0);
 
     if job.emit_preamble {
-        encode_ccs_preamble(
+        encode_ring_ccs_preamble(
             job.gen,
             job.heap.gpu_va(),
             job.ring.ring_ioh_base_va(),
@@ -475,6 +490,7 @@ fn xe_direct_ring_microbench_child() {
         .unwrap()
         .copy_h2d(&mut d_a, &h_init, 4096, None, &[])
         .unwrap();
+    rt.compute().unwrap().synchronize().unwrap();
     h_init.as_bytes_mut().copy_from_slice(&b_raw);
     rt.compute()
         .unwrap()
@@ -623,7 +639,8 @@ fn xe_direct_ring_stability_5000_submits_and_100_park_rearm() {
     // 1. 5,000 continuous submits across >156 full 32-slot ring wraps with ZERO hot-path ioctls.
     let t_5k = Instant::now();
     for step in 0..5000usize {
-        let use_b = (step & 1) == 0;
+        // Flip parity across wraps so every reused ring slot receives distinct IOH pointers.
+        let use_b = ((step ^ (step / RING_SLOTS)) & 1) == 0;
         let second_va = if use_b { d_b.gpu_va() } else { d_a.gpu_va() };
         let check_this = step == 0 || step == 4999 || (step % 500 == 0);
         if check_this {

@@ -25,7 +25,7 @@ use super::packets_gen::{MiBatchBufferStart, MiFlushDw, PipeControl};
 use super::prebaked::{encode_inline_write_ccs, encode_mem_copy_ccs, encode_zero_fill_ccs};
 use super::ring::{
     persistent_ring_enabled, ring_slot_ioh_offset, XePersistentRing, RING_SLOT_CMD_DWORDS,
-    RING_SLOT_IOH_BYTES,
+    RING_SLOT_IOH_BYTES, RING_TAIL_DWORDS,
 };
 use super::sync::{
     encode_signal, encode_signal_stores, encode_timestamp, encode_wait, XeEngine, XeSignal, XeWait,
@@ -353,11 +353,15 @@ impl XeStreamQueue {
         q.map_or(Ok(()), |q| q.wait(seq))
     }
 
-    fn slot_limits(&self, engine: XeEngine) -> (usize, usize) {
+    fn slot_limits(&self, engine: XeEngine) -> (usize, usize, usize) {
         if engine == XeEngine::Ccs && self.use_ccs_ring {
-            (RING_SLOT_CMD_DWORDS, RING_SLOT_IOH_BYTES)
+            (
+                RING_SLOT_CMD_DWORDS,
+                RING_SLOT_IOH_BYTES,
+                RING_TAIL_DWORDS + TAIL_RESERVE_DWORDS,
+            )
         } else {
-            (CMD_REGION_DWORDS, IOH_REGION_BYTES)
+            (CMD_REGION_DWORDS, IOH_REGION_BYTES, TAIL_RESERVE_DWORDS)
         }
     }
 
@@ -368,7 +372,7 @@ impl XeStreamQueue {
         need_dw: usize,
         need_ioh: usize,
     ) -> L0Result<&mut OpenBatch> {
-        let (max_cmd_dw, max_ioh_bytes) = self.slot_limits(engine);
+        let (max_cmd_dw, max_ioh_bytes, tail_reserve) = self.slot_limits(engine);
         if need_ioh + IOH_RESERVED > max_ioh_bytes {
             return Err(L0Error::InvalidArgument(format!(
                 "indirect payload {need_ioh} B exceeds batch IOH capacity ({max_ioh_bytes} B)"
@@ -376,7 +380,7 @@ impl XeStreamQueue {
         }
         let must_rotate = self.open.as_ref().is_some_and(|b| {
             b.engine != engine
-                || b.cmd.len() + need_dw + TAIL_RESERVE_DWORDS > max_cmd_dw
+                || b.cmd.len() + need_dw + tail_reserve > max_cmd_dw
                 || b.ioh.len() + need_ioh > max_ioh_bytes
         });
         if must_rotate {
@@ -1091,7 +1095,11 @@ impl XeStreamQueue {
                 command_streamer_stall_enable: true,
                 command_cache_invalidate_enable: true,
                 state_cache_invalidation_enable: true,
+                constant_cache_invalidation_enable: true,
+                texture_cache_invalidation_enable: true,
+                vf_cache_invalidation_enable: true,
                 l3_read_only_cache_invalidation_enable: true,
+                pipe_control_flush_enable: true,
                 ..Default::default()
             }
             .emit(&mut b.cmd);

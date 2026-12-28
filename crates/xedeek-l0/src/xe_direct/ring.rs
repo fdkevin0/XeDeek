@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use crate::error::{L0Error, L0Result};
 
 use super::device::{XeDevice, XeGen, VRAM_ALIGN_2MIB, VRAM_MIN_PAGE_64K};
-use super::dispatch::cpu_wc_store_fence;
+use super::dispatch::{cpu_wc_store_fence, encode_ccs_batch_preamble, CcsCachePolicy, CcsMode};
 use super::mem::{XeBuffer, XeBufferPlacement};
 use super::packets_gen::{MiBatchBufferEnd, MiBatchBufferStart, MiStoreDataImm, PipeControl};
 use super::sync::{encode_vram_semaphore_wait_va, XE_HOST_WAIT_TIMEOUT_NS};
@@ -45,12 +45,21 @@ pub const RING_SLOT_BYTES: usize = RING_SLOT_IOH_BYTES + RING_SLOT_CMD_BYTES;
 pub const RING_BO_BYTES: usize = RING_SLOTS * RING_SLOT_BYTES;
 /// Reserved prefix at the start of every slot's IOH so `IndirectDataStartAddress` is non-zero.
 pub const RING_IOH_RESERVED: usize = 64;
-/// Worst-case DWords appended by [`encode_ring_slot_tail`] (`SDI(5) + SEM(5) + PC(6) + BBS(3)`).
-pub const RING_TAIL_DWORDS: usize = 24;
+/// Number of `MI_NOOP` DWords (`512 B`) emitted between `MI_SEMAPHORE_WAIT` and
+/// `PIPE_CONTROL` + `MI_BATCH_BUFFER_START` so DG2's CS command prefetcher never speculatively
+/// fetches into an unwritten/recycled next slot while stalled on the VRAM doorbell.
+pub const RING_PREFETCH_NOOP_DWORDS: usize = 128;
+/// Worst-case DWords appended by [`encode_ring_slot_tail`]
+/// (`SDI(5) + SEM(5) + NOOP(128) + PC(6) + BBS(3) = 147 DW`, rounded to 160).
+pub const RING_TAIL_DWORDS: usize = 160;
 /// Park slot command buffer length in DWords (`16 DW = 64 B` cacheline).
 pub const RING_PARK_DWORDS: usize = 16;
 
 const DOORBELL_OFFSET: usize = 0;
+/// Cacheline-isolated scratch qword inside `doorbell_bo` used as the `PIPE_CONTROL` post-sync
+/// write target on slot-transition cache invalidations (matching `xe_ring_ops.c`).
+const DOORBELL_SCRATCH_DELTA: u64 = 64;
+const DOORBELL_BO_REQUESTED_BYTES: usize = 128;
 const MAILBOX_COMPLETED_OFFSET: usize = 0;
 const MAILBOX_KMD_FENCE_OFFSET: usize = 8;
 const DEFAULT_IDLE_PARK_MS: u64 = 100;
@@ -161,6 +170,40 @@ impl VramDoorbellAddr {
     pub const fn gpu_va(self) -> u64 {
         self.0
     }
+
+    /// Return the cacheline-isolated VRAM scratch qword VA (`gpu_va + 64`) used as the
+    /// `PIPE_CONTROL` post-sync write target during slot-transition invalidation.
+    #[inline]
+    #[must_use]
+    pub const fn scratch_gpu_va(self) -> u64 {
+        self.0 + DOORBELL_SCRATCH_DELTA
+    }
+}
+
+/// Encode a CCS pipeline preamble with uncached `GeneralState`/`IndirectObject` MOCS so
+/// CPU-written WC IOH payloads remain coherent across persistent ring wraps.
+pub fn encode_ring_ccs_preamble(
+    gen: XeGen,
+    instruction_base_va: u64,
+    ring_ioh_base_va: u64,
+    has_dpas: bool,
+    large_grf: bool,
+    disable_eu_fusion: bool,
+    out: &mut Vec<u32>,
+) {
+    encode_ccs_batch_preamble(
+        gen,
+        instruction_base_va,
+        ring_ioh_base_va,
+        CcsMode {
+            has_dpas,
+            large_grf,
+            disable_eu_fusion,
+        },
+        CcsCachePolicy::InvalidateAll,
+        true,
+        out,
+    );
 }
 
 /// Encode the persistent ring slot tail:
@@ -168,9 +211,13 @@ impl VramDoorbellAddr {
 ///    the Host SYSMEM completion mailbox.
 /// 2. `MI_SEMAPHORE_WAIT` (`POLLING_MODE`, `>=`, PPGTT) strictly on `doorbell_vram` waiting
 ///    for `next_doorbell`.
-/// 3. `PIPE_CONTROL` (`cs_stall` + command/state/L3-RO cache invalidate, NO `flush_llc`) so
-///    post-wake fetches never hit stale CS command or state cachelines on slot wrap.
-/// 4. First-level chained `MI_BATCH_BUFFER_START` (`ASI_PPGTT`, `FIRST_LEVEL_BATCH`) jumping
+/// 3. `512 B` (`128` DWords) of `MI_NOOP` prefetch fence so DG2's CS command prefetcher cannot
+///    speculatively follow `MI_BATCH_BUFFER_START` into a recycled slot before doorbell wake.
+/// 4. `PIPE_CONTROL` (`cs_stall` + command/state/constant/texture/VF/L3-RO invalidate +
+///    `pipe_control_flush` + `QW_WRITE` post-sync to `doorbell_vram.scratch_gpu_va()`, NO
+///    `flush_llc` and NO `instruction_cache_invalidate`) matching `xe_ring_ops.c` invalidation
+///    semantics while preserving L3 activations/weights and I-cache.
+/// 5. First-level chained `MI_BATCH_BUFFER_START` (`ASI_PPGTT`, `FIRST_LEVEL_BATCH`) jumping
 ///    to `next_slot_cmd_va`.
 pub fn encode_ring_slot_tail(
     gen: XeGen,
@@ -191,11 +238,20 @@ pub fn encode_ring_slot_tail(
     }
     .emit(out);
     encode_vram_semaphore_wait_va(gen, doorbell_vram.gpu_va(), next_doorbell, out);
+    out.resize(out.len() + RING_PREFETCH_NOOP_DWORDS, 0);
     PipeControl {
         command_streamer_stall_enable: true,
         command_cache_invalidate_enable: true,
         state_cache_invalidation_enable: true,
+        constant_cache_invalidation_enable: true,
+        texture_cache_invalidation_enable: true,
+        vf_cache_invalidation_enable: true,
         l3_read_only_cache_invalidation_enable: true,
+        pipe_control_flush_enable: true,
+        post_sync_operation: PipeControl::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA,
+        destination_address_type: PipeControl::DAT_PPGTT,
+        address: doorbell_vram.scratch_gpu_va(),
+        immediate_data: seq,
         ..Default::default()
     }
     .emit(out);
@@ -677,10 +733,16 @@ impl XePersistentRing {
             ));
         }
 
-        let mut doorbell_bo =
-            XeBuffer::alloc_vram_with_options(device, 64, pat_uc, VRAM_MIN_PAGE_64K, false, true)?;
+        let mut doorbell_bo = XeBuffer::alloc_vram_with_options(
+            device,
+            DOORBELL_BO_REQUESTED_BYTES,
+            pat_uc,
+            VRAM_MIN_PAGE_64K,
+            false,
+            true,
+        )?;
         let doorbell_va = VramDoorbellAddr::from_buffer(&doorbell_bo)?;
-        doorbell_bo.write_bytes(0, &[0u8; 64])?;
+        doorbell_bo.write_bytes(0, &[0u8; DOORBELL_BO_REQUESTED_BYTES])?;
         cpu_wc_store_fence();
 
         let mut mailbox_bo = XeBuffer::alloc_host(device, 4096)?;
