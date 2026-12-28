@@ -57,10 +57,6 @@ pub const ZE_MAX_EXTENSION_NAME: usize = 256;
 /// Extension name for Level Zero immediate command-list append (`zeCommandListImmediateAppendCommandListsExp`).
 pub const ZE_IMMEDIATE_COMMAND_LIST_APPEND_EXP_NAME: &str =
     "ZE_experimental_immediate_command_list_append";
-/// Extension name for Level Zero experimental mutable command lists.
-pub const ZE_MUTABLE_COMMAND_LIST_EXP_NAME: &str = "ZE_experimental_mutable_command_list";
-/// Extension name for Level Zero promoted mutable command lists.
-pub const ZE_MUTABLE_COMMAND_LIST_EXT_NAME: &str = "ZE_extension_mutable_command_list";
 
 pub const ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES: ze_structure_type_t = 0x1;
 pub const ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2: ze_structure_type_t = 0x0002_0006;
@@ -75,13 +71,8 @@ pub const ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC: ze_structure_type_t = 0x15;
 pub const ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC: ze_structure_type_t = 0x16;
 pub const ZE_STRUCTURE_TYPE_MODULE_DESC: ze_structure_type_t = 0x1b;
 pub const ZE_STRUCTURE_TYPE_KERNEL_DESC: ze_structure_type_t = 0x1d;
-pub const ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_LIST_EXP_DESC: ze_structure_type_t = 0x0002_0016;
-pub const ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_ID_EXP_DESC: ze_structure_type_t = 0x0002_0017;
-pub const ZE_STRUCTURE_TYPE_MUTABLE_COMMANDS_EXP_DESC: ze_structure_type_t = 0x0002_0018;
-pub const ZE_STRUCTURE_TYPE_MUTABLE_KERNEL_ARGUMENT_EXP_DESC: ze_structure_type_t = 0x0002_0019;
 
 pub const ZE_COMMAND_LIST_FLAG_IN_ORDER: ze_command_list_flags_t = 1 << 3;
-pub const ZE_MUTABLE_COMMAND_EXP_FLAG_KERNEL_ARGUMENTS: u32 = 1 << 0;
 
 pub const ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE: ze_command_queue_group_property_flags_t =
     1 << 0;
@@ -124,37 +115,6 @@ pub struct ze_driver_extension_properties_t {
     pub version: u32,
 }
 
-#[repr(C)]
-pub struct ze_mutable_command_list_exp_desc_t {
-    pub stype: ze_structure_type_t,
-    pub p_next: *const c_void,
-    pub flags: u32,
-}
-
-#[repr(C)]
-pub struct ze_mutable_command_id_exp_desc_t {
-    pub stype: ze_structure_type_t,
-    pub p_next: *const c_void,
-    pub flags: u32,
-}
-
-#[repr(C)]
-pub struct ze_mutable_commands_exp_desc_t {
-    pub stype: ze_structure_type_t,
-    pub p_next: *const c_void,
-    pub flags: u32,
-}
-
-#[repr(C)]
-pub struct ze_mutable_kernel_argument_exp_desc_t {
-    pub stype: ze_structure_type_t,
-    pub p_next: *const c_void,
-    pub command_id: u64,
-    pub arg_index: u32,
-    pub arg_size: usize,
-    pub p_arg_value: *const c_void,
-}
-
 pub type PfnZeCommandListImmediateAppendCommandListsExp = unsafe extern "C" fn(
     ze_command_list_handle_t,
     u32,
@@ -162,17 +122,6 @@ pub type PfnZeCommandListImmediateAppendCommandListsExp = unsafe extern "C" fn(
     ze_event_handle_t,
     u32,
     *mut ze_event_handle_t,
-) -> ze_result_t;
-
-pub type PfnZeCommandListGetNextCommandIdExp = unsafe extern "C" fn(
-    ze_command_list_handle_t,
-    *const ze_mutable_command_id_exp_desc_t,
-    *mut u64,
-) -> ze_result_t;
-
-pub type PfnZeCommandListUpdateMutableCommandsExp = unsafe extern "C" fn(
-    ze_command_list_handle_t,
-    *const ze_mutable_commands_exp_desc_t,
 ) -> ze_result_t;
 
 #[repr(C)]

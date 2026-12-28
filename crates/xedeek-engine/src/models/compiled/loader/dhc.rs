@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytemuck::cast_slice;
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_core::{ModelConfig, TensorDType};
+use xedeek_core::{MemoryClass, ModelConfig, TensorDType};
 use xedeek_cpu_moe::{fs_available_bytes, host_mem_available_bytes};
 use xedeek_hf::mflashkv::MFlashKvOverlay;
 use xedeek_hf::{
@@ -618,9 +618,9 @@ pub(super) fn load_dhc_parts(
     };
     let (embed_key, lm_key) = embed_and_lm_keys(loader, cfg)?;
     let lm_prefix = lm_key.unwrap_or(embed_key).trim_end_matches(".weight");
-    // Default `L3ResidentState` (`PAT=0 WB + 2 MiB`); `XEDEEK_AB_STREAM_WEIGHT=0|1|moe` selects PAT policy.
-    let sw_policy = super::StreamWeightPolicy::from_env();
-    let arena_init = DeviceArena::for_device_with_class(lc.ctx, sw_policy.dense_class());
+    // Keep dual-phase prefill+decode weight arena L3-cacheable (`PAT=0 WB + 2 MiB`): Arc A770
+    // measurements showed `PAT=3 UC` breaks multi-Xe-core L3 weight broadcast on `pp512` (-37%).
+    let arena_init = DeviceArena::for_device_with_class(lc.ctx, MemoryClass::L3ResidentState);
     let tp = run_two_pass(
         lc.ctx,
         list,
@@ -717,7 +717,7 @@ pub(super) fn load_dhc_parts(
                 };
                 let seed = args!(ExpertSeedPolicy::Residency; residency: &mut residency, moe_layer_idx: l,
                 router_w_f16: &rw_b, router_bias: rb_v.as_deref(), persisted: persisted.as_ref(), identity_if_full: false);
-                let (hot, bank) = p.with_memory_class(sw_policy.moe_class(), |p| {
+                let (hot, bank) =
                     load_routed_experts_pass(p, &spec, seed, Some(&mut slots), || {
                         Ok(load_moe_experts_layer(
                             loader,
@@ -729,8 +729,7 @@ pub(super) fn load_dhc_parts(
                             man.moe_quant,
                             man.fp8_block_size,
                         )?)
-                    })
-                })?;
+                    })?;
                 banks.extend(bank);
                 dhc_hc.push([ahc, mhc]);
                 layers.push(args!(CompiledLayerWeights; token_mixer: tm,

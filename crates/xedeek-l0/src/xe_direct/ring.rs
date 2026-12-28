@@ -51,14 +51,13 @@ pub const RING_SLOT_BYTES: usize =
 pub const RING_BO_BYTES: usize = RING_SLOTS * RING_SLOT_BYTES;
 /// Reserved prefix at the start of every slot's IOH so `IndirectDataStartAddress` is non-zero.
 pub const RING_IOH_RESERVED: usize = 64;
-/// Number of `MI_NOOP` DWords (`4 KiB`, one full PPGTT page) emitted between
-/// `MI_SEMAPHORE_WAIT` and `PIPE_CONTROL` + `MI_BATCH_BUFFER_START` so DG2's CS command
-/// prefetcher cannot cross the 4 KiB page boundary to speculatively fetch a recycled next
-/// slot while stalled on the VRAM doorbell.
-pub const RING_PREFETCH_NOOP_DWORDS: usize = 1024;
+/// Number of `MI_NOOP` DWords (`1 KiB`, 16 cachelines) emitted between `MI_SEMAPHORE_WAIT`
+/// and `PIPE_CONTROL` + `MI_BATCH_BUFFER_START` so DG2's CS command prefetcher cannot
+/// speculatively fetch a recycled next slot while stalled on the VRAM doorbell.
+pub const RING_PREFETCH_NOOP_DWORDS: usize = 256;
 /// Worst-case DWords appended by [`encode_ring_slot_tail`]
-/// (`PC(6) + SEM(5) + NOOP(1024) + PC(6) + BBS(3) = 1044 DW`, rounded to 1056).
-pub const RING_TAIL_DWORDS: usize = 1056;
+/// (`PC(6) + SEM(5) + NOOP(256) + PC(6) + BBS(3) = 276 DW`, rounded to 288).
+pub const RING_TAIL_DWORDS: usize = 288;
 /// Park slot command buffer length in DWords (`16 DW = 64 B` cacheline).
 pub const RING_PARK_DWORDS: usize = 16;
 
@@ -194,8 +193,8 @@ impl VramDoorbellAddr {
     }
 }
 
-/// Encode a CCS pipeline preamble with uncached `GeneralState`/`IndirectObject` MOCS so
-/// CPU-written WC IOH payloads remain coherent across persistent ring wraps.
+/// Encode a CCS pipeline preamble with L3-cached WB `GeneralState`/`IndirectObject` MOCS
+/// (coherent across wraps via `flush_l3_on_wrap` on `next_slot == 0`).
 pub fn encode_ring_ccs_preamble(
     gen: XeGen,
     instruction_base_va: u64,
@@ -227,8 +226,8 @@ pub fn encode_ring_ccs_preamble(
 ///    lightweight (`cs_stall + pipe_control_flush`) on pure compute or pre-flushed `ev_route` slots.
 /// 2. `MI_SEMAPHORE_WAIT` (`POLLING_MODE`, `>=`, PPGTT) strictly on `doorbell_vram` waiting
 ///    for `next_doorbell`.
-/// 3. `4 KiB` (`1024` DWords, one PPGTT page) of `MI_NOOP` prefetch fence so DG2's CS command
-///    prefetcher cannot speculatively follow `MI_BATCH_BUFFER_START` into a recycled slot before
+/// 3. `1 KiB` (`256` DWords) of `MI_NOOP` prefetch fence so DG2's CS command prefetcher
+///    cannot speculatively follow `MI_BATCH_BUFFER_START` into a recycled slot before
 ///    doorbell wake.
 /// 4. Post-wake `PIPE_CONTROL`: lightweight `cs_stall + command_cache_invalidate` on 63/64
 ///    non-wrap submits (keeping L3-RO, Constant, Texture, State, and VF caches hot and avoiding
@@ -252,36 +251,6 @@ pub fn encode_ring_slot_tail(
     flush_l3_on_wrap: bool,
     out: &mut Vec<u32>,
 ) {
-    encode_ring_slot_tail_with_noop(
-        gen,
-        completed_mailbox_host_va,
-        seq,
-        doorbell_vram,
-        next_doorbell,
-        next_slot_cmd_va,
-        flush_dc,
-        flush_l3_on_wrap,
-        RING_PREFETCH_NOOP_DWORDS,
-        out,
-    );
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Hardware packet encoder grouping generation, mailbox, doorbell, jump target, flush flags, and NOOP fence"
-)]
-fn encode_ring_slot_tail_with_noop(
-    gen: XeGen,
-    completed_mailbox_host_va: u64,
-    seq: u64,
-    doorbell_vram: VramDoorbellAddr,
-    next_doorbell: u32,
-    next_slot_cmd_va: u64,
-    flush_dc: bool,
-    flush_l3_on_wrap: bool,
-    noop_dwords: usize,
-    out: &mut Vec<u32>,
-) {
     PipeControl {
         hdc_pipeline_flush_enable: flush_dc,
         untyped_data_port_cache_flush_enable: flush_dc,
@@ -296,7 +265,7 @@ fn encode_ring_slot_tail_with_noop(
     }
     .emit(out);
     encode_vram_semaphore_wait_va(gen, doorbell_vram.gpu_va(), next_doorbell, out);
-    out.resize(out.len() + noop_dwords, 0);
+    out.resize(out.len() + RING_PREFETCH_NOOP_DWORDS, 0);
     if flush_l3_on_wrap {
         PipeControl {
             hdc_pipeline_flush_enable: true,
@@ -494,7 +463,6 @@ impl RingInner {
         cpu_wc_store_fence();
         wait_res?;
         self.park_count += 1;
-        super::backend::record_stat(|s| &s.ring_parks);
         Ok(())
     }
 
@@ -555,8 +523,7 @@ impl RingInner {
             None => (false, 1u32, 2u32),
         };
 
-        let flush_l3_on_wrap = next_slot == 0;
-        encode_ring_slot_tail_with_noop(
+        encode_ring_slot_tail(
             self.gen,
             self.completed_mailbox_va(),
             seq,
@@ -564,11 +531,9 @@ impl RingInner {
             next_doorbell,
             self.slot_cmd_va(next_slot),
             flush_dc,
-            flush_l3_on_wrap,
-            super::backend::ab_noop_dwords(),
+            next_slot == 0,
             cmd,
         );
-        super::backend::record_ring_submit(flush_l3_on_wrap, flush_dc);
 
         if ioh.len() > RING_IOH_RESERVED {
             self.ring_bo.write_bytes(
@@ -605,7 +570,6 @@ impl RingInner {
                 arm_epoch: epoch,
             });
             self.arm_count += 1;
-            super::backend::record_stat(|s| &s.ring_rearms);
             true
         };
 

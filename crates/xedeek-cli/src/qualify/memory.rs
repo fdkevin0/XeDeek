@@ -156,7 +156,7 @@ impl ProcMemoryTracker {
         MemorySummary {
             pid,
             samples: self.samples,
-            peak_drm_vram_gib: round_metric(self.peak_drm_total_bytes as f64 / GIB_F64, 4),
+            peak_drm_vram_gib: round_metric(self.peak_vram_bytes as f64 / GIB_F64, 4),
             peak_rss_gib: round_metric(self.peak_rss_bytes as f64 / GIB_F64, 4),
             peak_total_gib: round_metric(self.peak_total_bytes as f64 / GIB_F64, 4),
             cap_exceeded: self.cap_exceeded,
@@ -315,7 +315,7 @@ mod tests {
         let q = under.qualify_summary(100);
         assert_eq!(q.samples, 2);
         assert!(!q.cap_exceeded);
-        assert!((q.peak_drm_vram_gib - 11.0).abs() < 1e-6);
+        assert!((q.peak_drm_vram_gib - 9.0).abs() < 1e-6);
         assert!((q.peak_rss_gib - 4.0).abs() < 1e-6);
         assert!((q.peak_total_gib - 15.0).abs() < 1e-6);
 

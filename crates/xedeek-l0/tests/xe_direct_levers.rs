@@ -20,12 +20,11 @@ use xedeek_l0::xe_direct::{
     DEFAULT_VRAM_BUDGET_BYTES, VRAM_ALIGN_2MIB,
 };
 use xedeek_l0::{
-    f32_to_f16_bits, resolve_kernels_path, resolve_pack_path, splitmix64, CommandListGraph,
-    CommandQueue, ComputeSink, DeviceBuffer, EventPool, GpuBackendSelection, Gqa64SinkKernels,
-    Gqa64SinkParams, ImmediateList, KernelCatalog, KernelSource, KernelUnit, L0Context,
-    MiscKernels, MutableKernelArgUpdate, PinnedHostBuffer, Q8G128LinearParams,
-    QkvBiasRopeKvwrite64Params, QueueKind, TypedQ8LinearArgs, TypedResidual, W4a16Kernels,
-    ZebinPack,
+    f32_to_f16_bits, resolve_kernels_path, resolve_pack_path, splitmix64, ComputeSink,
+    DeviceBuffer, EventPool, GpuBackendSelection, Gqa64SinkKernels, Gqa64SinkParams, ImmediateList,
+    KernelCatalog, KernelSource, KernelUnit, L0Context, MiscKernels, PinnedHostBuffer,
+    Q8G128LinearParams, QkvBiasRopeKvwrite64Params, QueueKind, TypedQ8LinearArgs, TypedResidual,
+    W4a16Kernels, ZebinPack,
 };
 
 const RESIDUAL_ADD_1D: &str =
@@ -622,12 +621,6 @@ impl L0Lever2Bufs {
     }
 }
 
-#[derive(Clone, Copy)]
-enum L0DynKind {
-    KvWrite { swa_ring_cap: i32 },
-    GqaDecode { swa_window: i32, swa_ring_cap: i32 },
-}
-
 fn l0_q8_lin<S: ComputeSink + ?Sized>(
     w4: W4a16Kernels<'_>,
     sink: &mut S,
@@ -665,7 +658,6 @@ fn emit_l0_24l_step<S: ComputeSink + ?Sized>(
     b: &mut L0Lever2Bufs,
     pos: i32,
     sink: &mut S,
-    mut dyn_cmds: Option<&mut Vec<(u64, L0DynKind)>>,
 ) {
     let (misc, w4, gqa) = (
         MiscKernels::new(catalog),
@@ -697,11 +689,6 @@ fn emit_l0_24l_step<S: ComputeSink + ?Sized>(
             &mut b.d_qkv,
             512,
         );
-        if let Some(cmds) = dyn_cmds.as_deref_mut() {
-            if let Some(cid) = sink.reserve_mutable_arg_cmd_id().expect("cid") {
-                cmds.push((cid, L0DynKind::KvWrite { swa_ring_cap }));
-            }
-        }
         gqa.qkv_bias_rope_kvwrite_64(
             sink,
             &make_kvwrite_params(&addrs, pos, swa_ring_cap),
@@ -710,17 +697,6 @@ fn emit_l0_24l_step<S: ComputeSink + ?Sized>(
             &[],
         )
         .expect("l0 kvwrite");
-        if let Some(cmds) = dyn_cmds.as_deref_mut() {
-            if let Some(cid) = sink.reserve_mutable_arg_cmd_id().expect("cid") {
-                cmds.push((
-                    cid,
-                    L0DynKind::GqaDecode {
-                        swa_window,
-                        swa_ring_cap,
-                    },
-                ));
-            }
-        }
         gqa.gqa64_sink_decode(
             sink,
             &make_gqa64_params(&addrs, pos, swa_window, swa_ring_cap),
@@ -819,20 +795,10 @@ fn l0_read_norm(list: &mut ImmediateList, b: &mut L0Lever2Bufs) -> Vec<u8> {
     b.h_stage.as_bytes()[..512].to_vec()
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "existing long integration test function"
-)]
 fn run_lever2_l0_baselines(
     pack_path: &Path,
     data: &Lever2SharedData,
-) -> (
-    Vec<Vec<u8>>,
-    TimingStats,
-    TimingStats,
-    TimingStats,
-    TimingStats,
-) {
+) -> (Vec<Vec<u8>>, TimingStats, TimingStats) {
     const WARMUP: usize = 2;
     const MEAS: usize = 5;
 
@@ -848,7 +814,6 @@ fn run_lever2_l0_baselines(
     )
     .expect("load 3 units");
     let mut list = ImmediateList::new(&ctx, QueueKind::Compute).expect("l0 compute list");
-    let mut queue = CommandQueue::new_compute(&ctx).expect("l0 cmd queue");
     let alloc = |n: usize| DeviceBuffer::alloc_aligned(&ctx, n).expect("l0 alloc");
     let mut b = L0Lever2Bufs {
         d_in: alloc(512),
@@ -879,7 +844,7 @@ fn run_lever2_l0_baselines(
     for (pos, inp) in data.step_inputs.iter().enumerate() {
         l0_stage_in(&mut list, &mut b, inp);
         list.fill_zero(&mut b.d_res, None, &[]).expect("zero res");
-        emit_l0_24l_step(&catalog, &mut b, pos as i32, &mut list, None);
+        emit_l0_24l_step(&catalog, &mut b, pos as i32, &mut list);
         list.synchronize().expect("sync ref");
         ref_outputs.push(l0_read_norm(&mut list, &mut b));
     }
@@ -894,7 +859,7 @@ fn run_lever2_l0_baselines(
             l0_stage_in(&mut list, &mut b, inp);
             let t0 = Instant::now();
             list.fill_zero(&mut b.d_res, None, &[]).expect("zero res");
-            emit_l0_24l_step(&catalog, &mut b, pos as i32, &mut list, None);
+            emit_l0_24l_step(&catalog, &mut b, pos as i32, &mut list);
             let sub = t0.elapsed().as_secs_f64() * 1e6;
             list.synchronize().expect("sync imm");
             let e2e = t0.elapsed().as_secs_f64() * 1e6;
@@ -905,83 +870,10 @@ fn run_lever2_l0_baselines(
         }
     }
 
-    let mut mgraph = CommandListGraph::new_mutable_in_order(&ctx).expect("mutable graph");
-    let mut dyn_cmds = Vec::with_capacity(48);
-    mgraph.fill_zero(&mut b.d_res, None, &[]).expect("zero res");
-    emit_l0_24l_step(&catalog, &mut b, 0, &mut mgraph, Some(&mut dyn_cmds));
-    mgraph.close().expect("close mutable graph");
-    assert_eq!(mgraph.launch_count(), 217);
-    assert_eq!(dyn_cmds.len(), 48);
-    let addrs = b.addrs();
-
-    let patch_mgraph = |mg: &mut CommandListGraph, pos: i32| {
-        let blobs: Vec<[u8; 112]> = dyn_cmds
-            .iter()
-            .map(|&(_, kind)| match kind {
-                L0DynKind::KvWrite { swa_ring_cap } => {
-                    make_kvwrite_params(&addrs, pos, swa_ring_cap)
-                        .finalized_at_pos(pos)
-                        .to_le_bytes()
-                }
-                L0DynKind::GqaDecode {
-                    swa_window,
-                    swa_ring_cap,
-                } => make_gqa64_params(&addrs, pos, swa_window, swa_ring_cap)
-                    .finalized_decode_at_pos(pos)
-                    .0
-                    .to_le_bytes(),
-            })
-            .collect();
-        let upds: Vec<_> = dyn_cmds
-            .iter()
-            .zip(blobs.iter())
-            .map(|(&(command_id, _), bytes)| MutableKernelArgUpdate {
-                command_id,
-                arg_index: 0,
-                value_bytes: bytes.as_slice(),
-            })
-            .collect();
-        mg.update_mutable_kernel_args(&upds).expect("patch mgraph");
-    };
-
-    l0_reset_kv(&mut list, &mut b);
-    for (pos, inp) in data.step_inputs.iter().enumerate() {
-        l0_stage_in(&mut list, &mut b, inp);
-        patch_mgraph(&mut mgraph, pos as i32);
-        mgraph.replay_on_queue(&mut queue).expect("replay mgraph");
-        queue.synchronize().expect("sync mgraph");
-        assert_eq!(
-            l0_read_norm(&mut list, &mut b),
-            ref_outputs[pos],
-            "L0 MutableCmdListExp pos={pos} parity mismatch"
-        );
-    }
-
-    let mut mut_sub = Vec::with_capacity(16 * MEAS);
-    let mut mut_e2e = Vec::with_capacity(16 * MEAS);
-    for pass in 0..(WARMUP + MEAS) {
-        l0_reset_kv(&mut list, &mut b);
-        for (pos, inp) in data.step_inputs.iter().enumerate() {
-            l0_stage_in(&mut list, &mut b, inp);
-            let t0 = Instant::now();
-            patch_mgraph(&mut mgraph, pos as i32);
-            mgraph.replay_on_queue(&mut queue).expect("replay mgraph");
-            let sub = t0.elapsed().as_secs_f64() * 1e6;
-            queue.synchronize().expect("sync mgraph");
-            let e2e = t0.elapsed().as_secs_f64() * 1e6;
-            if pass >= WARMUP {
-                mut_sub.push(sub);
-                mut_e2e.push(e2e);
-            }
-        }
-    }
-
     (
         ref_outputs,
         summarize_us(&mut imm_sub),
         summarize_us(&mut imm_e2e),
-        summarize_us(&mut mut_sub),
-        summarize_us(&mut mut_e2e),
     )
 }
 
@@ -1170,8 +1062,7 @@ fn run_lever2_prebaked_and_selfdrive() {
 
     let (pack_path, pack) = load_pack_and_path();
     let data = build_lever2_data();
-    let (ref_outputs, l0_imm_sub, l0_imm_e2e, l0_mut_sub, l0_mut_e2e) =
-        run_lever2_l0_baselines(&pack_path, &data);
+    let (ref_outputs, l0_imm_sub, l0_imm_e2e) = run_lever2_l0_baselines(&pack_path, &data);
 
     let device = XeDevice::open_default().expect("open xe device");
     let mut dispatcher = XeDispatcher::new(&device).expect("dispatcher");
@@ -1316,19 +1207,11 @@ fn run_lever2_prebaked_and_selfdrive() {
         l0_imm_sub.med_us, l0_imm_e2e.med_us, l0_imm_e2e.p95_us
     );
     eprintln!(
-        "  (b) L0 MutableCmdListExp (48x112B):   submit={:6.1} us  e2e_med={:6.1} us  e2e_p95={:6.1} us  vs_imm={:.2}x  [16/16 BIT-EXACT]",
-        l0_mut_sub.med_us,
-        l0_mut_e2e.med_us,
-        l0_mut_e2e.p95_us,
-        l0_imm_e2e.med_us / l0_mut_e2e.med_us.max(1e-3)
-    );
-    eprintln!(
-        "  (c) Direct-xe WC Pre-Baked Batch:     patch ={:6.2} us  e2e_med={:6.1} us  e2e_p95={:6.1} us  vs_imm={:.2}x  vs_mut={:.2}x  [16/16 BIT-EXACT]",
+        "  (c) Direct-xe WC Pre-Baked Batch:     patch ={:6.2} us  e2e_med={:6.1} us  e2e_p95={:6.1} us  vs_imm={:.2}x  [16/16 BIT-EXACT]",
         xe_c_p.med_us,
         xe_c_e.med_us,
         xe_c_e.p95_us,
         l0_imm_e2e.med_us / xe_c_e.med_us.max(1e-3),
-        l0_mut_e2e.med_us / xe_c_e.med_us.max(1e-3)
     );
 }
 

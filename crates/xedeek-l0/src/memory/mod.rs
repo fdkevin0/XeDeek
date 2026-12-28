@@ -485,7 +485,6 @@ pub struct DeviceArena {
     max_slab_bytes: usize,
     class: MemoryClass,
     slab_sizes: Vec<usize>,
-    slab_classes: Vec<MemoryClass>,
     slabs: Vec<DeviceBuffer>,
     synthetic_slab_bases: Vec<u64>,
 }
@@ -517,7 +516,6 @@ impl DeviceArena {
             max_slab_bytes,
             class,
             slab_sizes: Vec::new(),
-            slab_classes: Vec::new(),
             slabs: Vec::new(),
             synthetic_slab_bases: Vec::new(),
         }
@@ -565,16 +563,10 @@ impl DeviceArena {
         Ok(Self::from_cap(max_slab_bytes, class))
     }
 
-    /// Memory class used when materializing newly opened slabs.
+    /// Memory class used when materializing slabs.
     #[inline]
     pub const fn memory_class(&self) -> MemoryClass {
         self.class
-    }
-
-    /// Update the active [`MemoryClass`] used for subsequent Pass-1 reservations.
-    #[inline]
-    pub fn set_memory_class(&mut self, class: MemoryClass) {
-        self.class = class;
     }
 
     /// Current monotonic ownership/generation identifier of this arena (rotates on [`Self::reset`]).
@@ -610,25 +602,16 @@ impl DeviceArena {
                 self.max_slab_bytes
             )));
         }
-        let target_slab = self
-            .slab_sizes
-            .iter()
-            .zip(&self.slab_classes)
-            .enumerate()
-            .rev()
-            .find(|(_, (&cur, &cls))| {
-                cls == self.class
-                    && align_up(cur, eff_align)
-                        .ok()
-                        .and_then(|off| off.checked_add(aligned_size))
-                        .is_some_and(|end| end <= self.max_slab_bytes)
-            })
-            .map(|(idx, _)| idx);
-        let slab_idx = target_slab.unwrap_or_else(|| {
+        let need_new_slab = match self.slab_sizes.last().copied() {
+            None => true,
+            Some(cur) => align_up(cur, eff_align)?
+                .checked_add(aligned_size)
+                .is_none_or(|end| end > self.max_slab_bytes),
+        };
+        if need_new_slab {
             self.slab_sizes.push(0);
-            self.slab_classes.push(self.class);
-            self.slab_sizes.len() - 1
-        });
+        }
+        let slab_idx = self.slab_sizes.len() - 1;
         let offset = align_up(self.slab_sizes[slab_idx], eff_align)?;
         self.slab_sizes[slab_idx] = offset + aligned_size;
         Ok(ArenaAlloc {
@@ -685,8 +668,8 @@ impl DeviceArena {
             ));
         }
         let mut slabs = Vec::with_capacity(self.slab_sizes.len());
-        for (&sz, &cls) in self.slab_sizes.iter().zip(&self.slab_classes) {
-            let buf = DeviceBuffer::alloc_with_class(ctx, sz, DEFAULT_ARENA_ALIGNMENT, cls)?;
+        for &sz in &self.slab_sizes {
+            let buf = DeviceBuffer::alloc_with_class(ctx, sz, DEFAULT_ARENA_ALIGNMENT, self.class)?;
             buf.make_resident()?;
             slabs.push(buf);
         }
@@ -935,7 +918,6 @@ impl DeviceArena {
         self.slabs.clear();
         self.synthetic_slab_bases.clear();
         self.slab_sizes.clear();
-        self.slab_classes.clear();
         self.arena_id = ArenaId::next();
         Ok(())
     }

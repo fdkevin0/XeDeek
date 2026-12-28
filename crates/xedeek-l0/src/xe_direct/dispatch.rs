@@ -758,7 +758,6 @@ pub(crate) fn encode_ccs_batch_preamble(
     ioh_uncached: bool,
     out: &mut Vec<u32>,
 ) {
-    super::backend::record_stat(|s| &s.ccs_batch_preamble);
     let invalidate_caches = matches!(cache_policy, CcsCachePolicy::InvalidateAll);
     PipeControl {
         command_streamer_stall_enable: true,
@@ -835,17 +834,14 @@ pub fn encode_ccs_mode_switch(
 
 fn encode_pipeline_select(gen: XeGen, has_dpas: bool, out: &mut Vec<u32>) {
     match gen {
-        XeGen::Gen125 => {
-            super::backend::record_stat(|s| &s.pipeline_select);
-            PipelineSelect {
-                pipeline_selection: PipelineSelect::PIPELINE_SELECTION_GPGPU,
-                systolic_mode_enable: has_dpas,
-                // Mask bits [15:8] guard bits [7:0]: 0x03 updates pipeline_selection, 0x80 updates systolic_mode.
-                mask_bits: 0x83,
-                ..Default::default()
-            }
-            .emit(out);
+        XeGen::Gen125 => PipelineSelect {
+            pipeline_selection: PipelineSelect::PIPELINE_SELECTION_GPGPU,
+            systolic_mode_enable: has_dpas,
+            // Mask bits [15:8] guard bits [7:0]: 0x03 updates pipeline_selection, 0x80 updates systolic_mode.
+            mask_bits: 0x83,
+            ..Default::default()
         }
+        .emit(out),
         // Xe2 `PIPELINE_SELECT` is render-engine only and drops the systolic bit: CCS is always
         // GPGPU and DPAS needs no pipeline mode.
         XeGen::Xe2 => {}
@@ -853,7 +849,6 @@ fn encode_pipeline_select(gen: XeGen, has_dpas: bool, out: &mut Vec<u32>) {
 }
 
 fn encode_state_compute_mode(gen: XeGen, large_grf: bool, out: &mut Vec<u32>) {
-    super::backend::record_stat(|s| &s.state_compute_mode);
     match gen {
         XeGen::Gen125 => StateComputeMode {
             force_non_coherent_dg2: StateComputeMode::FORCE_NON_COHERENT_DG2_FORCE_GPU_NON_COHERENT,
@@ -894,7 +889,6 @@ pub(crate) const fn is_fused_eu_disabled_for_dpas(
 }
 
 fn encode_cfe_state(gen: XeGen, disable_eu_fusion: bool, out: &mut Vec<u32>) {
-    super::backend::record_stat(|s| &s.cfe_state);
     match gen {
         XeGen::Gen125 => CfeState {
             number_of_walkers: 1,
@@ -997,7 +991,6 @@ pub(crate) fn encode_compute_walker_with_post_sync(
     flush_llc: bool,
     out: &mut Vec<u32>,
 ) {
-    super::backend::record_stat(|s| &s.compute_walkers);
     let env = &kernel.ze_info.execution_env;
     let kernel_start_pointer = if payload.local_ids_by_runtime {
         kernel.text_offset

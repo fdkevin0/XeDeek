@@ -316,7 +316,7 @@ pub(crate) fn encode_ccs_vram_signal_store(sig: &XeSignal, out: &mut Vec<u32>) {
 
 /// Emit VRAM + Host signal stores without CS completion-check stalls after an already-emitted
 /// post-walker `PIPE_CONTROL(hdc + untyped_dp + cs_stall)`.
-pub(crate) fn encode_ccs_signal_stores_unstalled(sig: &XeSignal, out: &mut Vec<u32>) {
+pub(crate) fn encode_ccs_signal_stores_posted(sig: &XeSignal, out: &mut Vec<u32>) {
     for va in [sig.vram_va, sig.host_va] {
         MiStoreDataImm {
             dword_length: 3,
@@ -332,7 +332,6 @@ pub(crate) fn encode_ccs_signal_stores_unstalled(sig: &XeSignal, out: &mut Vec<u
 
 /// Full CCS flush to memory (L3 + LLC) required before host or cross-engine visibility.
 pub(crate) fn encode_ccs_full_flush(out: &mut Vec<u32>) {
-    super::backend::record_stat(|s| &s.ccs_full_flush);
     PipeControl {
         hdc_pipeline_flush_enable: true,
         untyped_data_port_cache_flush_enable: true,

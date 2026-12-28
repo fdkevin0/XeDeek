@@ -8,7 +8,6 @@ mod weights;
 pub(crate) mod wide_res;
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::Instant;
 
 use xedeek_core::arch::{EngineRoute, ModelPlan, ResidualSpec};
@@ -63,41 +62,6 @@ const STD_KERNEL_UNITS: &[KernelUnit] = &[
     KernelUnit::Mxfp4,
     KernelUnit::Gqa64Sink,
 ];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StreamWeightPolicy {
-    AllL3,
-    AllStream,
-    MoeOnly,
-}
-
-impl StreamWeightPolicy {
-    pub(super) fn from_env() -> Self {
-        static POLICY: OnceLock<StreamWeightPolicy> = OnceLock::new();
-        *POLICY.get_or_init(|| match std::env::var("XEDEEK_AB_STREAM_WEIGHT").ok() {
-            Some(v) => match v.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "on" | "yes" | "all" => Self::AllStream,
-                "moe" => Self::MoeOnly,
-                _ => Self::AllL3,
-            },
-            None => Self::AllL3,
-        })
-    }
-
-    pub(super) const fn dense_class(self) -> MemoryClass {
-        match self {
-            Self::AllStream => MemoryClass::StreamingWeight,
-            Self::AllL3 | Self::MoeOnly => MemoryClass::L3ResidentState,
-        }
-    }
-
-    pub(super) const fn moe_class(self) -> MemoryClass {
-        match self {
-            Self::AllStream | Self::MoeOnly => MemoryClass::StreamingWeight,
-            Self::AllL3 => MemoryClass::L3ResidentState,
-        }
-    }
-}
 
 pub(super) fn lin_bytes(dt: TensorDType, rows: usize, cols: usize) -> (usize, usize) {
     let q = WeightQuant::from_tensor_dtype(dt).unwrap_or(WeightQuant::W4A16G128);

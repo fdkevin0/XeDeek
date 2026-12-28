@@ -31,16 +31,10 @@ use crate::error::{ze_check, L0Error, L0Result};
 use crate::event::Event;
 use crate::ffi::{
     ze_command_list_desc_t, ze_command_list_handle_t, ze_command_queue_desc_t,
-    ze_command_queue_handle_t, ze_mutable_command_id_exp_desc_t,
-    ze_mutable_command_list_exp_desc_t, ze_mutable_commands_exp_desc_t,
-    ze_mutable_kernel_argument_exp_desc_t, PfnZeCommandListGetNextCommandIdExp,
-    PfnZeCommandListImmediateAppendCommandListsExp, PfnZeCommandListUpdateMutableCommandsExp,
+    ze_command_queue_handle_t, PfnZeCommandListImmediateAppendCommandListsExp,
     ZE_COMMAND_LIST_FLAG_IN_ORDER, ZE_COMMAND_QUEUE_FLAG_IN_ORDER,
     ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS, ZE_COMMAND_QUEUE_PRIORITY_NORMAL,
-    ZE_MUTABLE_COMMAND_EXP_FLAG_KERNEL_ARGUMENTS, ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
-    ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC, ZE_STRUCTURE_TYPE_MUTABLE_COMMANDS_EXP_DESC,
-    ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_ID_EXP_DESC, ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_LIST_EXP_DESC,
-    ZE_STRUCTURE_TYPE_MUTABLE_KERNEL_ARGUMENT_EXP_DESC,
+    ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
 };
 use crate::memory::typed_buf::ArenaId;
 use crate::memory::{ArenaAlloc, DeviceArena, DeviceBuffer, GpuSpan, PinnedHostBuffer};
@@ -296,8 +290,6 @@ impl Drop for CommandQueue {
 struct ZeGraph {
     handle: ze_command_list_handle_t,
     immediate_append_fn: Option<PfnZeCommandListImmediateAppendCommandListsExp>,
-    next_cmd_id_fn: Option<PfnZeCommandListGetNextCommandIdExp>,
-    update_mutable_fn: Option<PfnZeCommandListUpdateMutableCommandsExp>,
 }
 
 enum XeGraphSegment {
@@ -679,28 +671,33 @@ impl CommandListGraph {
         Self::create(ctx, ctx.queue_ordinals().compute, false)
     }
 
-    /// Create a new open mutable `IN_ORDER` compute command list.
+    /// Create a new open mutable `IN_ORDER` compute command list (`XeDirect` only).
     ///
-    /// Fails with [`L0Error::InvalidArgument`] if the active driver does not expose mutable
-    /// command lists (`XeDirect` always supports mutable graphs).
+    /// Fails with [`L0Error::InvalidArgument`] on the frozen `LevelZero` compatibility fallback.
     pub fn new_mutable_in_order(ctx: &L0Context) -> L0Result<Self> {
         let caps = ctx.graph_capabilities()?;
         if !caps.supports_mutable_command_list_exp() {
             return Err(L0Error::InvalidArgument(
-                "driver does not support ZE_experimental_mutable_command_list".into(),
+                "mutable CommandListGraph is only supported on the XeDirect backend".into(),
             ));
         }
         Self::create(ctx, ctx.queue_ordinals().compute, true)
     }
 
     fn create(ctx: &L0Context, ordinal: u32, mutable: bool) -> L0Result<Self> {
-        let imp = match ctx.xe() {
-            Some(xe) => GraphImpl::Xe(XeGraph::new(
+        let imp = if let Some(xe) = ctx.xe() {
+            GraphImpl::Xe(XeGraph::new(
                 xe.device().info().gen,
                 xe.instruction_base_va(),
                 xe.private_scratch_va(),
-            )),
-            None => GraphImpl::Ze(ze_create_graph(ctx, ordinal, mutable)?),
+            ))
+        } else {
+            if mutable {
+                return Err(L0Error::InvalidArgument(
+                    "mutable CommandListGraph is only supported on the XeDirect backend".into(),
+                ));
+            }
+            GraphImpl::Ze(ze_create_graph(ctx, ordinal)?)
         };
         Ok(Self {
             ctx: ctx.clone(),
@@ -1101,7 +1098,7 @@ impl CommandListGraph {
     }
 
     /// Reserve a mutable command ID for the immediately following kernel launch in an open
-    /// mutable graph.
+    /// mutable graph (`XeDirect` only).
     pub fn next_mutable_arg_command_id(&mut self) -> L0Result<u64> {
         self.ensure_open("get next mutable command id")?;
         if !self.mutable {
@@ -1110,30 +1107,15 @@ impl CommandListGraph {
             ));
         }
         match &mut self.imp {
-            GraphImpl::Ze(ze_graph) => {
-                let get_id_fn = ze_graph.next_cmd_id_fn.ok_or_else(|| {
-                    L0Error::InvalidArgument(
-                        "CommandListGraph was not created with ZE_experimental_mutable_command_list"
-                            .into(),
-                    )
-                })?;
-                let desc = ze_mutable_command_id_exp_desc_t {
-                    stype: ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_ID_EXP_DESC,
-                    p_next: ptr::null(),
-                    flags: ZE_MUTABLE_COMMAND_EXP_FLAG_KERNEL_ARGUMENTS,
-                };
-                let mut cmd_id: u64 = 0;
-                // SAFETY: `ze_graph.handle` is a live open mutable command list and `desc`/`cmd_id` are valid.
-                let rc = unsafe { get_id_fn(ze_graph.handle, &raw const desc, &raw mut cmd_id) };
-                ze_check("zeCommandListGetNextCommandIdExp", rc)?;
-                Ok(cmd_id)
-            }
+            GraphImpl::Ze(_) => Err(L0Error::InvalidArgument(
+                "mutable CommandListGraph is only supported on the XeDirect backend".into(),
+            )),
             GraphImpl::Xe(xe_graph) => Ok(xe_graph.reserve_cmd_id()),
         }
     }
 
     /// Patch one or more kernel arguments in a closed mutable graph via direct WC writes
-    /// (`XeDirect`) or `zeCommandListUpdateMutableCommandsExp` + `zeCommandListClose` (`LevelZero`).
+    /// (`XeDirect` only).
     ///
     /// Caller must synchronize all prior executions of this graph before calling this method.
     pub fn update_mutable_kernel_args(
@@ -1152,30 +1134,23 @@ impl CommandListGraph {
         }
         match &mut self.imp {
             GraphImpl::Xe(xe_graph) => xe_graph.update_mutable_args(updates),
-            GraphImpl::Ze(ze_graph) => ze_update_mutable_args(&self.ctx, ze_graph, updates),
+            GraphImpl::Ze(_) => Err(L0Error::InvalidArgument(
+                "mutable CommandListGraph is only supported on the XeDirect backend".into(),
+            )),
         }
     }
 }
 
-fn ze_create_graph(ctx: &L0Context, ordinal: u32, mutable: bool) -> L0Result<ZeGraph> {
+fn ze_create_graph(ctx: &L0Context, ordinal: u32) -> L0Result<ZeGraph> {
     let ze = ctx.ze()?;
-    let mut_desc = ze_mutable_command_list_exp_desc_t {
-        stype: ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_LIST_EXP_DESC,
-        p_next: ptr::null(),
-        flags: 0,
-    };
     let desc = ze_command_list_desc_t {
         stype: ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
-        p_next: if mutable {
-            (&raw const mut_desc).cast::<c_void>()
-        } else {
-            ptr::null()
-        },
+        p_next: ptr::null(),
         command_queue_group_ordinal: ordinal,
         flags: ZE_COMMAND_LIST_FLAG_IN_ORDER,
     };
     let mut handle: ze_command_list_handle_t = ptr::null_mut();
-    // SAFETY: `ze.context` and `ze.device` are live handles; `desc` (and chained `mut_desc` when `mutable`) live for the call.
+    // SAFETY: `ze.context` and `ze.device` are live handles; `desc` lives for the call.
     let rc = unsafe {
         (ze.lib.ze_command_list_create)(ze.context, ze.device, &raw const desc, &raw mut handle)
     };
@@ -1192,74 +1167,10 @@ fn ze_create_graph(ctx: &L0Context, ordinal: u32, mutable: bool) -> L0Result<ZeG
     } else {
         None
     };
-    let next_cmd_id_fn = if mutable {
-        // SAFETY: `PfnZeCommandListGetNextCommandIdExp` matches upstream `ze_api.h`.
-        unsafe {
-            ctx.resolve_extension_fn::<PfnZeCommandListGetNextCommandIdExp>(
-                c"zeCommandListGetNextCommandIdExp",
-            )
-        }
-    } else {
-        None
-    };
-    let update_mutable_fn = if mutable {
-        // SAFETY: `PfnZeCommandListUpdateMutableCommandsExp` matches upstream `ze_api.h`.
-        unsafe {
-            ctx.resolve_extension_fn::<PfnZeCommandListUpdateMutableCommandsExp>(
-                c"zeCommandListUpdateMutableCommandsExp",
-            )
-        }
-    } else {
-        None
-    };
     Ok(ZeGraph {
         handle,
         immediate_append_fn,
-        next_cmd_id_fn,
-        update_mutable_fn,
     })
-}
-
-fn ze_update_mutable_args(
-    ctx: &L0Context,
-    ze_graph: &ZeGraph,
-    updates: &[MutableKernelArgUpdate<'_>],
-) -> L0Result<()> {
-    let ze = ctx.ze()?;
-    let update_fn = ze_graph.update_mutable_fn.ok_or_else(|| {
-        L0Error::InvalidArgument(
-            "CommandListGraph was not created with ZE_experimental_mutable_command_list".into(),
-        )
-    })?;
-    let mut arg_descs: Vec<ze_mutable_kernel_argument_exp_desc_t> = updates
-        .iter()
-        .map(|u| ze_mutable_kernel_argument_exp_desc_t {
-            stype: ZE_STRUCTURE_TYPE_MUTABLE_KERNEL_ARGUMENT_EXP_DESC,
-            p_next: ptr::null(),
-            command_id: u.command_id,
-            arg_index: u.arg_index,
-            arg_size: u.value_bytes.len(),
-            p_arg_value: u.value_bytes.as_ptr().cast::<c_void>(),
-        })
-        .collect();
-    for idx in 0..arg_descs.len().saturating_sub(1) {
-        let next_ptr = (&raw const arg_descs[idx + 1]).cast::<c_void>();
-        arg_descs[idx].p_next = next_ptr;
-    }
-    let root_desc = ze_mutable_commands_exp_desc_t {
-        stype: ZE_STRUCTURE_TYPE_MUTABLE_COMMANDS_EXP_DESC,
-        p_next: arg_descs.as_ptr().cast::<c_void>(),
-        flags: 0,
-    };
-    // SAFETY: `ze_graph.handle` is a live closed mutable command list; `root_desc`, `arg_descs`,
-    // and all `value_bytes` slices stay alive for the duration of the call.
-    let rc = unsafe { update_fn(ze_graph.handle, &raw const root_desc) };
-    ze_check("zeCommandListUpdateMutableCommandsExp", rc)?;
-    // Level Zero spec requires calling `zeCommandListClose` after completing mutable updates.
-    // SAFETY: `ze_graph.handle` is live and ready to be re-closed after mutable command update.
-    let close_rc = unsafe { (ze.lib.ze_command_list_close)(ze_graph.handle) };
-    ze_check("zeCommandListClose(after_mutable_update)", close_rc)?;
-    Ok(())
 }
 
 impl ComputeSink for CommandListGraph {

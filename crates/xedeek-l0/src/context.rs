@@ -15,12 +15,10 @@ use crate::ffi::{
     ze_command_queue_group_properties_t, ze_context_desc_t, ze_context_handle_t,
     ze_device_handle_t, ze_device_memory_properties_t, ze_device_properties_t, ze_device_uuid_t,
     ze_driver_extension_properties_t, ze_driver_handle_t, ze_driver_properties_t, ze_result_t,
-    PfnZeCommandListGetNextCommandIdExp, PfnZeCommandListImmediateAppendCommandListsExp,
-    PfnZeCommandListUpdateMutableCommandsExp, ZeLib, ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE,
-    ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY, ZE_DEVICE_TYPE_GPU,
-    ZE_IMMEDIATE_COMMAND_LIST_APPEND_EXP_NAME, ZE_INIT_FLAG_GPU_ONLY, ZE_MAX_DEVICE_NAME,
-    ZE_MAX_DEVICE_UUID_SIZE, ZE_MAX_EXTENSION_NAME, ZE_MUTABLE_COMMAND_LIST_EXP_NAME,
-    ZE_MUTABLE_COMMAND_LIST_EXT_NAME, ZE_RESULT_SUCCESS,
+    PfnZeCommandListImmediateAppendCommandListsExp, ZeLib,
+    ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE, ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY,
+    ZE_DEVICE_TYPE_GPU, ZE_IMMEDIATE_COMMAND_LIST_APPEND_EXP_NAME, ZE_INIT_FLAG_GPU_ONLY,
+    ZE_MAX_DEVICE_NAME, ZE_MAX_DEVICE_UUID_SIZE, ZE_MAX_EXTENSION_NAME, ZE_RESULT_SUCCESS,
     ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES, ZE_STRUCTURE_TYPE_CONTEXT_DESC,
     ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES, ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2,
     ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES,
@@ -139,11 +137,12 @@ pub const fn xe_direct_supports_arch(arch: &str) -> bool {
 
 /// Returns `true` for hardware-validated architectures that `Auto` routes to `XeDirect`.
 ///
-/// Temporarily returns `false` while Direct-`xe` prefill/decode parity is finalized in PR 2b;
-/// `XEDEEK_GPU_BACKEND=xe` remains available for explicit zero-UMD opt-in on supported arches.
+/// Both DG2 (`acm-g10`) and Xe2 (`bmg-g21`) default to zero-UMD `XeDirect` when running on
+/// `xe.ko` with matching AOT `.zebin_pack`, falling back cleanly to `LevelZero` on `i915.ko`,
+/// unsupported GPUs, or `spir64` JIT fallback.
 #[must_use]
-pub const fn xe_direct_supports_arch_auto(_arch: &str) -> bool {
-    false
+pub const fn xe_direct_supports_arch_auto(arch: &str) -> bool {
+    xe_direct_supports_arch(arch)
 }
 
 /// Returns `true` if `source` resolves to native AOT `.zebin` kernels for `arch` (not SPIR-V only).
@@ -755,33 +754,21 @@ impl L0Context {
                 .map(|ext| ext.version)
         };
         let immediate_append_exp_version = find_ver(ZE_IMMEDIATE_COMMAND_LIST_APPEND_EXP_NAME);
-        let mutable_command_list_exp_version = find_ver(ZE_MUTABLE_COMMAND_LIST_EXP_NAME);
-        let mutable_command_list_ext_version = find_ver(ZE_MUTABLE_COMMAND_LIST_EXT_NAME);
-        // SAFETY: Each `Pfn*` type alias matches the exact `ze_api.h` C ABI for its symbol.
+        // SAFETY: `PfnZeCommandListImmediateAppendCommandListsExp` matches the exact `ze_api.h` C ABI.
         let has_immediate_append_exp_fn = unsafe {
             self.resolve_extension_fn::<PfnZeCommandListImmediateAppendCommandListsExp>(
                 c"zeCommandListImmediateAppendCommandListsExp",
             )
         }
         .is_some();
-        // SAFETY: Each `Pfn*` type alias matches the exact `ze_api.h` C ABI for its symbol.
-        let has_mutable_cmdlist_exp_fns = unsafe {
-            self.resolve_extension_fn::<PfnZeCommandListGetNextCommandIdExp>(
-                c"zeCommandListGetNextCommandIdExp",
-            )
-            .is_some()
-                && self
-                    .resolve_extension_fn::<PfnZeCommandListUpdateMutableCommandsExp>(
-                        c"zeCommandListUpdateMutableCommandsExp",
-                    )
-                    .is_some()
-        };
+        // Level Zero `MutableCmdListExp` was removed (negative ROI vs Direct-xe prebaked/ring);
+        // mutable graphs remain supported exclusively on the `XeDirect` backend.
         Ok(DriverGraphCaps {
             immediate_append_exp_version,
-            mutable_command_list_exp_version,
-            mutable_command_list_ext_version,
+            mutable_command_list_exp_version: None,
+            mutable_command_list_ext_version: None,
             has_immediate_append_exp_fn,
-            has_mutable_cmdlist_exp_fns,
+            has_mutable_cmdlist_exp_fns: false,
         })
     }
 }
@@ -1075,14 +1062,16 @@ mod tests {
     }
 
     #[test]
-    fn xe_direct_encodes_acm_g10_and_bmg_g21_while_auto_defers_to_level_zero() {
+    fn xe_direct_encodes_and_auto_routes_acm_g10_and_bmg_g21() {
         assert!(xe_direct_supports_arch("acm-g10"));
         assert!(xe_direct_supports_arch("bmg-g21"));
         assert!(!xe_direct_supports_arch("acm-g11"));
         assert!(!xe_direct_supports_arch("spir64"));
         assert!(!xe_direct_supports_arch(""));
-        assert!(!xe_direct_supports_arch_auto("acm-g10"));
-        assert!(!xe_direct_supports_arch_auto("bmg-g21"));
+        assert!(xe_direct_supports_arch_auto("acm-g10"));
+        assert!(xe_direct_supports_arch_auto("bmg-g21"));
+        assert!(!xe_direct_supports_arch_auto("acm-g11"));
+        assert!(!xe_direct_supports_arch_auto("spir64"));
     }
 
     #[test]

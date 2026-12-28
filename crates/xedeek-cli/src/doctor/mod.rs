@@ -1355,7 +1355,7 @@ mod tests {
         assert_eq!(bypassed.detail, "not required: bypassed by xe_direct");
         assert_eq!(bypassed.remediation, None);
 
-        assert_eq!(missing_loader(Auto, acm, true).status, EnvCheckStatus::Fail);
+        assert_eq!(missing_loader(Auto, acm, true).status, EnvCheckStatus::Ok);
 
         let i915 = missing_loader(Auto, IntelDrmNode::I915, true);
         assert_eq!(i915.status, EnvCheckStatus::Fail);
@@ -1372,7 +1372,7 @@ mod tests {
         );
         assert_eq!(
             missing_loader(Auto, IntelDrmNode::Xe(Some("bmg-g21")), true).status,
-            EnvCheckStatus::Fail
+            EnvCheckStatus::Ok
         );
 
         let tmp = tempfile::tempdir().expect("tempdir");
