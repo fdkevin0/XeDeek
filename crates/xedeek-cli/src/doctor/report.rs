@@ -7,23 +7,37 @@ use std::fmt::Write as _;
 use std::io::IsTerminal as _;
 
 use serde::Serialize;
+use xedeek_core::EnvCheckStatus::{Fail, Ok as OkS, Warn};
 use xedeek_core::{
     EnvCheckStatus, EnvDiagnostic, HardwareProfile, OpDiagnostic, OpHealthStatus, OpRegime,
     VramCalibrationRecord,
 };
 
-pub(crate) const EFFICIENCY_BAR_WIDTH: usize = 10;
-const CARD_MIN_INNER_WIDTH: usize = 78;
-
-const ANSI_RESET: &str = "\x1b[0m";
-const ANSI_BOLD: &str = "\x1b[1m";
-const ANSI_DIM: &str = "\x1b[2m";
-const ANSI_RED: &str = "\x1b[31m";
-const ANSI_GREEN: &str = "\x1b[32m";
-const ANSI_YELLOW: &str = "\x1b[33m";
-const ANSI_CYAN: &str = "\x1b[36m";
-const ANSI_BOLD_RED: &str = "\x1b[1;31m";
-const ANSI_BOLD_CYAN: &str = "\x1b[1;36m";
+const BAR_WIDTH: usize = 8;
+const CHECK_MAX_COLS: usize = 88;
+const TUNE_MAX_COLS: usize = 96;
+const OP_NAME_MAX_COLS: usize = 36;
+const ROW_PREFIX_COLS: usize = 13; // "  ✓ label    "
+const TUNE_FIX: &str = "run xedeek doctor --tune";
+const GPU_CHECKS: [&str; 6] = [
+    "drm_render",
+    "gpu_backend",
+    "level_zero",
+    "drm_driver",
+    "pcie_link",
+    "rebar",
+];
+const RICH_ANSI: [&str; 8] = [
+    "\x1b[0m",
+    "\x1b[1m",
+    "\x1b[2m",
+    "\x1b[31m",
+    "\x1b[32m",
+    "\x1b[33m",
+    "\x1b[1;31m",
+    "\x1b[1;36m",
+];
+const PLAIN_ANSI: [&str; 8] = [""; 8];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RenderMode {
@@ -47,9 +61,9 @@ impl DoctorSummary {
         let mut s = Self::default();
         for c in env_checks {
             *match c.status {
-                EnvCheckStatus::Ok => &mut s.env_ok,
-                EnvCheckStatus::Warn => &mut s.env_warn,
-                EnvCheckStatus::Fail => &mut s.env_fail,
+                OkS => &mut s.env_ok,
+                Warn => &mut s.env_warn,
+                Fail => &mut s.env_fail,
             } += 1;
         }
         for op in op_health {
@@ -103,16 +117,11 @@ pub(crate) fn resolve_render_mode(
     no_color: Option<&OsStr>,
     clicolor_force: Option<&OsStr>,
 ) -> RenderMode {
-    if no_color.is_some_and(|v| !v.is_empty()) {
-        return RenderMode::Plain;
-    }
-    if clicolor_force.is_some_and(|v| !v.is_empty() && v != OsStr::new("0")) {
-        return RenderMode::Rich;
-    }
-    if is_tty {
-        RenderMode::Rich
-    } else {
+    let force = clicolor_force.is_some_and(|v| !v.is_empty() && v != OsStr::new("0"));
+    if no_color.is_some_and(|v| !v.is_empty()) || !(force || is_tty) {
         RenderMode::Plain
+    } else {
+        RenderMode::Rich
     }
 }
 
@@ -125,387 +134,366 @@ pub(crate) fn detect_stdout_render_mode() -> RenderMode {
     )
 }
 
-fn efficiency_bar_counts(efficiency_pct: f64, width: usize) -> (usize, usize) {
-    let clamped = if efficiency_pct.is_nan() {
+type Row = (&'static str, EnvCheckStatus, String, Option<String>);
+
+fn bar_counts(pct: f64, width: usize) -> (usize, usize) {
+    let c = if pct.is_nan() {
         0.0
     } else {
-        efficiency_pct.clamp(0.0, 100.0)
+        pct.clamp(0.0, 100.0)
     };
-    let filled = ((clamped / 100.0) * width as f64).round() as usize;
-    let filled = filled.min(width);
+    let filled = (((c / 100.0) * width as f64).round() as usize).min(width);
     (filled, width - filled)
 }
 
-/// Renders a fixed-width Unicode SoL efficiency progress bar (e.g. `████████░░`).
-#[must_use]
-pub(crate) fn format_efficiency_bar(efficiency_pct: f64, width: usize) -> String {
-    let (filled, empty) = efficiency_bar_counts(efficiency_pct, width);
-    format!("{}{}", "█".repeat(filled), "░".repeat(empty))
+fn truncate_cols(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut head: String = s.chars().take(max - 1).collect();
+    head.push('…');
+    head
 }
 
-fn build_card_rows(report: &DoctorReport) -> Vec<(&'static str, String)> {
-    let mut rows = Vec::with_capacity(6);
-    if let Some(ref p) = report.profile {
-        let cap = report.calibration.as_ref().map_or_else(String::new, |c| {
-            format!(
-                " · cap {} MiB ({:.2} GiB)",
-                c.safe_cap_mb,
-                c.safe_cap_mb as f64 / 1024.0
-            )
-        });
-        rows.push((
-            "GPU",
-            format!(
-                "{} ({} EUs @ {} MHz){cap}",
-                p.gpu.name, p.gpu.total_eus, p.gpu.core_clock_mhz
-            ),
-        ));
-        rows.push((
-            "CPU",
-            format!(
-                "{} ({}P/{}L, {}x L3 {}, {})",
-                p.cpu.model,
-                p.cpu.physical_cores,
-                p.cpu.logical_cores,
-                p.cpu.l3_domains,
-                p.cpu.l3_size,
-                p.cpu.isa_flags
-            ),
-        ));
-        rows.push((
-            "Bandwidth",
-            format!(
-                "VRAM D2D {:.1} GB/s · PCIe {:.1}/{:.1} GB/s · RAM {:.1} GB/s (peak {:.1})",
-                p.gpu.d2d_copy_gb_s,
-                p.gpu.pcie_h2d_gb_s,
-                p.gpu.pcie_d2h_gb_s,
-                p.cpu.host_ram_optimal_gb_s,
-                p.cpu.host_ram_peak_gb_s
-            ),
-        ));
-        rows.push((
-            "Dispatch",
-            format!(
-                "moe_cpu_threads={} · w4a16={} · w3a16={} · launch {:.2}/{:.2} us",
-                p.dispatch_policy.optimal_moe_cpu_threads,
-                p.dispatch_policy.cpu_moe_w4a16_isa,
-                p.dispatch_policy.cpu_moe_w3a16_isa,
-                p.gpu.empty_launch_us,
-                p.cpu.empty_launch_us
-            ),
-        ));
-    } else {
-        let gpu_line = report.calibration.as_ref().map_or_else(
-            || "not tuned (run `xedeek doctor --tune` while GPU is idle)".to_owned(),
-            |c| {
-                format!(
-                    "{} · cap {} MiB ({:.2} GiB)",
-                    c.device,
-                    c.safe_cap_mb,
-                    c.safe_cap_mb as f64 / 1024.0
-                )
-            },
-        );
-        rows.push(("GPU", gpu_line));
+fn compact_fix(raw: &str) -> String {
+    let clean = raw.replace('`', "");
+    if let Some(i) = clean.find("i915.force_probe=") {
+        let params: Vec<&str> = clean[i..].split_whitespace().take(2).collect();
+        return format!("xe.ko: {}", params.join(" "));
     }
-
-    let driver = report
-        .profile
-        .as_ref()
-        .map(|p| p.fingerprint.gpu_driver.as_str())
-        .or_else(|| {
-            report
-                .env_checks
-                .iter()
-                .find(|c| c.name == "drm_driver")
-                .map(|c| c.detail.as_str())
-        })
-        .unwrap_or("unprobed");
-    let kernel_desc = report.kernels.as_ref().map_or_else(
-        || "none".to_owned(),
-        |k| {
-            let abi = k.abi_sha256.as_deref().unwrap_or(&k.expected_abi_sha256);
-            format!("{} (abi {abi})", k.origin)
-        },
-    );
-    if let Some(backend) = report.env_checks.iter().find(|c| c.name == "gpu_backend") {
-        rows.push(("Backend", backend.detail.clone()));
+    for (k, v) in [
+        ("xedeek doctor --tune", TUNE_FIX),
+        ("xedeek daemon start", "run xedeek daemon start"),
+        (
+            "XEDEEK_KERNELS_DIR",
+            "get release binary or set XEDEEK_KERNELS_DIR",
+        ),
+        ("intel-level-zero-gpu", "install intel-level-zero-gpu"),
+    ] {
+        if clean.contains(k) {
+            return v.into();
+        }
     }
-    rows.push(("Stack", format!("driver {driver} · kernels {kernel_desc}")));
-
-    let daemon = if report.daemon_running {
-        let st = report.daemon_state.as_deref().unwrap_or("running");
-        let model = report.daemon_active_model.as_deref().unwrap_or("none");
-        format!("running ({st}, model={model})")
-    } else {
-        "stopped".to_owned()
-    };
-    rows.push((
-        "Daemon",
-        format!("{daemon} · profile {}", report.hardware_profile_path),
-    ));
-    rows
+    clean
 }
 
-fn write_rich_summary_card(out: &mut String, report: &DoctorReport) {
-    let title = format!("XeDeek Doctor ({})", report.mode);
-    let rows = build_card_rows(report);
-    let label_width = rows
-        .iter()
-        .map(|(k, _)| k.chars().count())
-        .max()
-        .unwrap_or(9);
-    let max_line = rows
-        .iter()
-        .map(|(_, v)| label_width + 2 + v.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max(title.chars().count() + 4);
-    let inner = (max_line + 2).max(CARD_MIN_INNER_WIDTH);
-    let right_bar = inner.saturating_sub(title.chars().count() + 3);
-
-    let _ = writeln!(
-        out,
-        "{ANSI_CYAN}╭─ {ANSI_BOLD_CYAN}{title}{ANSI_RESET}{ANSI_CYAN} {}╮{ANSI_RESET}",
-        "─".repeat(right_bar)
-    );
-    for (label, value) in rows {
-        let content_len = label_width + 2 + value.chars().count();
-        let pad = inner.saturating_sub(content_len + 2);
-        let _ = writeln!(
-            out,
-            "{ANSI_CYAN}│{ANSI_RESET} {ANSI_BOLD}{label:<label_width$}{ANSI_RESET}  {value}{} {ANSI_CYAN}│{ANSI_RESET}",
-            " ".repeat(pad)
-        );
-    }
-    let _ = writeln!(out, "{ANSI_CYAN}╰{}╯{ANSI_RESET}", "─".repeat(inner));
+fn find<'a>(r: &'a DoctorReport, name: &str) -> Option<&'a EnvDiagnostic> {
+    r.env_checks.iter().find(|c| c.name == name)
 }
 
-fn write_rich_env_checks(out: &mut String, report: &DoctorReport) {
-    let s = &report.summary;
-    let _ = writeln!(
-        out,
-        "\n{ANSI_BOLD}Environment{ANSI_RESET}  {ANSI_DIM}({} ok · {} warn · {} fail){ANSI_RESET}",
-        s.env_ok, s.env_warn, s.env_fail
-    );
-    let name_w = report
-        .env_checks
+fn fix_of(c: Option<&EnvDiagnostic>) -> Option<String> {
+    let raw = c.filter(|d| d.status != OkS)?.remediation.as_deref()?;
+    Some(compact_fix(raw))
+}
+
+fn worst<'a>(r: &'a DoctorReport, names: &[&str]) -> (EnvCheckStatus, Option<&'a EnvDiagnostic>) {
+    let rank = |s| usize::from(s == Warn) + usize::from(s == Fail) * 2;
+    let best = names
         .iter()
-        .map(|c| c.name.chars().count())
-        .max()
-        .unwrap_or(18)
-        .max(18);
-    for c in &report.env_checks {
-        let (icon, color) = match c.status {
-            EnvCheckStatus::Ok => ("✓", ANSI_GREEN),
-            EnvCheckStatus::Warn => ("▲", ANSI_YELLOW),
-            EnvCheckStatus::Fail => ("✗", ANSI_RED),
+        .filter_map(|n| find(r, n))
+        .max_by_key(|d| rank(d.status));
+    best.map_or((OkS, None), |d| (d.status, Some(d)))
+}
+
+fn after_colon(s: &str) -> &str {
+    s.split_once(": ").map_or(s, |(_, x)| x)
+}
+
+fn gpu_row(r: &DoctorReport, tune: bool) -> Row {
+    let (st, culprit) = worst(r, &GPU_CHECKS);
+    let fix = fix_of(culprit);
+    if st == Fail {
+        let d = culprit.map_or("unavailable", |c| c.detail.as_str());
+        return ("gpu", st, d.into(), fix);
+    }
+    let drv = find(r, "drm_driver").map(|c| after_colon(&c.detail));
+    let mut p: Vec<String> = Vec::with_capacity(5);
+    if let Some(ref prof) = r.profile {
+        let g = &prof.gpu;
+        let eu = format!("{} ({} EU @ {}MHz)", g.name, g.total_eus, g.core_clock_mhz);
+        p.push(if tune { eu } else { g.name.clone() });
+    } else if let Some(ref cal) = r.calibration {
+        p.push(cal.device.clone());
+    } else if let Some((_, x)) = drv.and_then(|s| s.split_once('(')) {
+        p.extend(x.split(')').next().map(str::to_owned));
+    }
+    if let Some(b) = drv {
+        let k = if b.contains("i915") {
+            "i915"
+        } else {
+            b.split_whitespace().next().unwrap_or(b)
         };
-        let _ = writeln!(
-            out,
-            "  {color}{icon}{ANSI_RESET} {:<name_w$}  {}",
-            c.name, c.detail
+        p.push(k.into());
+    }
+    if let Some(d) = find(r, "gpu_backend").map(|b| b.detail.as_str()) {
+        let s = if d.starts_with("Direct-xe") {
+            "Direct-xe"
+        } else if d.starts_with("Level Zero") {
+            "L0"
+        } else {
+            d
+        };
+        p.push(s.into());
+    }
+    if tune {
+        if let Some(ref c) = r.calibration {
+            p.push(format!("cap {} MiB", c.safe_cap_mb));
+        }
+    } else {
+        if let Some(c) = find(r, "pcie_link") {
+            let l = after_colon(&c.detail).split(" (").next().unwrap_or("");
+            let l = l.replace(" PCIe", "").replace(".0 GT/s", "GT/s");
+            let tag = if c.status == OkS { "" } else { " (downgraded)" };
+            p.push(format!("PCIe {l}{tag}"));
+        }
+        if let Some(c) = find(r, "rebar") {
+            let sz = c.detail.split_once("BAR2 ").map_or("?", |(_, x)| x);
+            let sz = sz.split(['/', '(']).next().unwrap_or("?").trim();
+            let tag = if c.status == OkS { "" } else { " (capped)" };
+            p.push(format!("ReBAR {sz}{tag}"));
+        }
+    }
+    let detail = if p.is_empty() {
+        "unprobed".into()
+    } else {
+        p.join(" · ")
+    };
+    ("gpu", st, detail, fix)
+}
+
+fn push_core_rows(rows: &mut Vec<Row>, r: &DoctorReport, tune: bool) {
+    rows.push(gpu_row(r, tune));
+    let cpu_d = find(r, "cpu").map(|c| c.detail.clone()).or_else(|| {
+        let c = &r.profile.as_ref()?.cpu;
+        Some(format!(
+            "{} ({}P/{}L, {})",
+            c.model, c.physical_cores, c.logical_cores, c.isa_flags
+        ))
+    });
+    rows.push(("cpu", OkS, cpu_d.unwrap_or_else(|| "unprobed".into()), None));
+
+    let kc = find(r, "zebin_pack");
+    let kst = kc.map_or(OkS, |d| d.status);
+    let kd = if kst != OkS {
+        let raw = kc.map_or("missing", |x| x.detail.as_str());
+        raw.split_once(", ").map_or(raw, |(_, rest)| rest).into()
+    } else if let Some(ref k) = r.kernels {
+        let abi = k.abi_sha256.as_deref().unwrap_or(&k.expected_abi_sha256);
+        let sl: Vec<&str> = k
+            .embedded_slices
+            .iter()
+            .map(|s| s.split(" (").next().unwrap_or(s))
+            .collect();
+        let h = if sl.is_empty() {
+            k.origin.clone()
+        } else {
+            format!("{} [{}]", k.origin, sl.join(", "))
+        };
+        format!("{h} · abi {abi}")
+    } else {
+        kc.map_or("ok", |x| x.detail.as_str()).into()
+    };
+    rows.push(("kernels", kst, kd, fix_of(kc)));
+}
+
+fn push_check_rows(rows: &mut Vec<Row>, r: &DoctorReport) {
+    let cfg_fail = ["daemon_config", "models_registry"]
+        .into_iter()
+        .filter_map(|n| find(r, n))
+        .find(|c| c.status == Fail);
+    if let Some(c) = cfg_fail {
+        let d = format!("{}: {}", c.name, c.detail);
+        rows.push(("service", Fail, d, fix_of(Some(c))));
+    } else if !r.daemon_running {
+        rows.push((
+            "service",
+            Warn,
+            "stopped".into(),
+            Some("run xedeek daemon start".into()),
+        ));
+    } else {
+        let st = r.daemon_state.as_deref().unwrap_or("running");
+        let model = r.daemon_active_model.as_deref().unwrap_or("none");
+        let bind = find(r, "daemon_status")
+            .and_then(|c| c.detail.split_once("http://"))
+            .map(|(_, x)| x.trim_end_matches(')'));
+        let d = bind.map_or_else(
+            || format!("{st} · {model}"),
+            |a| format!("{st} · {model} · {a}"),
         );
-        if c.status != EnvCheckStatus::Ok {
-            if let Some(ref fix) = c.remediation {
-                let _ = writeln!(out, "    {color}└─{ANSI_RESET} {ANSI_DIM}{fix}{ANSI_RESET}");
-            }
+        rows.push(("service", OkS, d, None));
+    }
+
+    let tf = Some(TUNE_FIX.into());
+    if let Some(c) = find(r, "hardware_profile").filter(|d| d.status != OkS) {
+        let d = if c.status == Fail {
+            &c.detail
+        } else if c.detail.starts_with("outdated") {
+            c.detail.split(" — ").next().unwrap_or(&c.detail)
+        } else {
+            "outdated"
+        };
+        rows.push(("profile", c.status, d.into(), tf));
+    } else if let Some(c) = find(r, "calibration").filter(|d| d.status != OkS) {
+        rows.push(("profile", c.status, "outdated (calibration)".into(), tf));
+    } else if let Some(ref p) = r.profile {
+        let cap = r
+            .calibration
+            .as_ref()
+            .map_or_else(String::new, |c| format!(" · cap {} MiB", c.safe_cap_mb));
+        let d = &p.dispatch_policy;
+        let s = format!(
+            "ok{cap} · {}T · w4={} w3={}",
+            d.optimal_moe_cpu_threads, d.cpu_moe_w4a16_isa, d.cpu_moe_w3a16_isa
+        );
+        rows.push(("profile", OkS, s, None));
+    } else {
+        rows.push(("profile", Warn, "outdated".into(), tf));
+    }
+}
+
+fn write_rows(out: &mut String, mode: &str, rows: &[Row], a: &[&str; 8], max_cols: usize) {
+    let [rst, bold, dim, red, grn, yel, _, bcyan] = *a;
+    let ok = rows.iter().filter(|r| r.1 == OkS).count();
+    let warn = rows.iter().filter(|r| r.1 == Warn).count();
+    let fail = rows.len() - ok - warn;
+    let wc = if warn > 0 { yel } else { dim };
+    let fc = if fail > 0 { red } else { dim };
+    let _ = writeln!(out, "{bcyan}XeDeek Doctor ({mode}){rst}  {grn}{ok} ok{rst} · {wc}{warn} warn{rst} · {fc}{fail} fail{rst}");
+    let budget = max_cols.saturating_sub(ROW_PREFIX_COLS);
+    for (label, st, detail, fix) in rows {
+        let (icon, col) = match st {
+            OkS => ("✓", grn),
+            Warn => ("▲", yel),
+            Fail => ("✗", red),
+        };
+        let _ = write!(out, "  {col}{icon}{rst} {bold}{label:<7}{rst}  ");
+        if let Some(fix) = fix.as_deref().filter(|_| *st != OkS) {
+            let f = truncate_cols(fix, budget.saturating_sub(11));
+            let d = truncate_cols(detail, budget.saturating_sub(f.chars().count() + 3));
+            let _ = writeln!(out, "{d} {dim}→ {f}{rst}");
+        } else {
+            let _ = writeln!(out, "{}", truncate_cols(detail, budget));
         }
     }
 }
 
-const fn regime_label(regime: OpRegime) -> &'static str {
-    match regime {
-        OpRegime::MemoryBandwidth => "mem_bw",
-        OpRegime::ReadWriteSymmetric => "rw_sym",
-        OpRegime::LatencyBound => "latency",
-        OpRegime::ComputeBound => "compute",
-    }
+fn op_label(name: &str) -> String {
+    let s = name
+        .replace("_H2048_I512", "")
+        .replace("[AVX-512 BF16]", "[BF16]")
+        .replace("[AVX-512]", "[AVX512]");
+    truncate_cols(&s, OP_NAME_MAX_COLS)
 }
 
-fn write_rich_op_health(out: &mut String, ops: &[OpDiagnostic]) {
+fn write_op_health_table(out: &mut String, ops: &[OpDiagnostic], s: &DoctorSummary, a: &[&str; 8]) {
     if ops.is_empty() {
         return;
     }
+    let [rst, bold, dim, red, grn, yel, bred, _] = *a;
     let op_w = ops
         .iter()
-        .map(|o| o.name.chars().count())
+        .map(|o| op_label(&o.name).chars().count())
         .max()
-        .unwrap_or(24)
-        .max(24);
+        .unwrap_or(20)
+        .clamp(20, OP_NAME_MAX_COLS);
+    let oc = if s.op_optimize > 0 { yel } else { dim };
+    let fc = if s.op_fault > 0 { red } else { dim };
+    let rule = "─".repeat((59 + op_w).min(TUNE_MAX_COLS - 2));
     let _ = writeln!(
         out,
-        "\n{ANSI_BOLD}Op Health{ANSI_RESET}  {ANSI_DIM}(OK / OPTIMIZE / FAULT){ANSI_RESET}\n\
-         {ANSI_DIM}  {:<5} {:<op_w$} {:<8} {:>8} {:>8} {:>8}  {:<18} STATUS{ANSI_RESET}",
-        "DEV", "OP", "REGIME", "MEAS_US", "SOL_US", "BW_GBS", "EFFICIENCY"
+        "\n{bold}Op Health{rst}  {grn}{} ok{rst} · {oc}{} optimize{rst} · {fc}{} fault{rst}",
+        s.op_ok, s.op_optimize, s.op_fault
     );
-    let rule_w = 5 + 1 + op_w + 1 + 8 + 1 + 8 + 1 + 8 + 1 + 8 + 2 + 18 + 1 + 8;
-    let _ = writeln!(out, "  {ANSI_DIM}{}{ANSI_RESET}", "─".repeat(rule_w));
-
+    let _ = writeln!(out, "{dim}  DEV {:<op_w$} REGIME    MEAS    SOL  GB/S EFFICIENCY      STATUS{rst}\n{dim}  {rule}{rst}", "OP");
     for op in ops {
-        let (st_label, bar_color, st_color) = match op.status {
-            OpHealthStatus::Ok => ("OK", ANSI_GREEN, ANSI_GREEN),
-            OpHealthStatus::Optimize => ("OPTIMIZE", ANSI_YELLOW, ANSI_YELLOW),
-            OpHealthStatus::Fault => ("FAULT", ANSI_RED, ANSI_BOLD_RED),
+        let reg = match op.regime {
+            OpRegime::MemoryBandwidth => "mem_bw",
+            OpRegime::ReadWriteSymmetric => "rw_sym",
+            OpRegime::LatencyBound => "latency",
+            OpRegime::ComputeBound => "compute",
         };
-        let (filled, empty) = efficiency_bar_counts(op.efficiency_pct, EFFICIENCY_BAR_WIDTH);
-        let eff_pct = if op.efficiency_pct.is_finite() {
+        let (st, bc, sc) = match op.status {
+            OpHealthStatus::Ok => ("OK", grn, grn),
+            OpHealthStatus::Optimize => ("OPTIMIZE", yel, yel),
+            OpHealthStatus::Fault => ("FAULT", red, bred),
+        };
+        let (f, e) = bar_counts(op.efficiency_pct, BAR_WIDTH);
+        let eff = if op.efficiency_pct.is_finite() {
             op.efficiency_pct
         } else {
             0.0
         };
-        let _ = writeln!(
-            out,
-            "  {:<5} {:<op_w$} {:<8} {:>8.2} {:>8.2} {:>8.1}  {bar_color}{}{ANSI_DIM}{}{ANSI_RESET} {:>5.1}%  {st_color}{st_label}{ANSI_RESET}",
-            op.device,
-            op.name,
-            regime_label(op.regime),
-            op.measured_us,
-            op.sol_us,
-            op.achieved_gb_s,
-            "█".repeat(filled),
-            "░".repeat(empty),
-            eff_pct
-        );
-        if op.status == OpHealthStatus::Fault {
-            if let Some(ref note) = op.note {
-                let _ = writeln!(
-                    out,
-                    "        {ANSI_RED}└─{ANSI_RESET} {ANSI_DIM}{note}{ANSI_RESET}"
-                );
-            }
-        }
-    }
-}
-
-fn format_doctor_rich(report: &DoctorReport) -> String {
-    let mut out = String::with_capacity(1024);
-    write_rich_summary_card(&mut out, report);
-    write_rich_env_checks(&mut out, report);
-    if let Some(ref p) = report.profile {
-        write_rich_op_health(&mut out, &p.op_health);
-    }
-    let s = &report.summary;
-    let warn_c = if s.env_warn > 0 {
-        ANSI_YELLOW
-    } else {
-        ANSI_DIM
-    };
-    let fail_c = if s.env_fail > 0 { ANSI_RED } else { ANSI_DIM };
-    let opt_c = if s.op_optimize > 0 {
-        ANSI_YELLOW
-    } else {
-        ANSI_DIM
-    };
-    let fault_c = if s.op_fault > 0 { ANSI_RED } else { ANSI_DIM };
-    let _ = writeln!(
-        out,
-        "\n{ANSI_BOLD}Summary:{ANSI_RESET} env({ANSI_GREEN}ok={}{ANSI_RESET}, {warn_c}warn={}{ANSI_RESET}, {fail_c}fail={}{ANSI_RESET}) | ops({ANSI_GREEN}ok={}{ANSI_RESET}, {opt_c}optimize={}{ANSI_RESET}, {fault_c}fault={}{ANSI_RESET})",
-        s.env_ok, s.env_warn, s.env_fail, s.op_ok, s.op_optimize, s.op_fault
-    );
-    out
-}
-
-fn format_doctor_plain(report: &DoctorReport) -> String {
-    let mut out = String::with_capacity(1024);
-    let _ = writeln!(
-        out,
-        "=== XeDeek Doctor ({}) ===\nProfile Path: {}\n\nEnvironment:\n  {:<18} {:<6} DETAIL",
-        report.mode, report.hardware_profile_path, "CHECK", "STATUS"
-    );
-    for c in &report.env_checks {
-        let st = match c.status {
-            EnvCheckStatus::Ok => "OK",
-            EnvCheckStatus::Warn => "WARN",
-            EnvCheckStatus::Fail => "FAIL",
-        };
-        let _ = writeln!(out, "  {:<18} {:<6} {}", c.name, st, c.detail);
-        if c.status != EnvCheckStatus::Ok {
-            if let Some(ref fix) = c.remediation {
-                let _ = writeln!(out, "  {:<18} {:<6} -> {fix}", "", "");
-            }
-        }
-    }
-
-    if let Some(ref p) = report.profile {
-        let hdr = if report.mode == "tune" {
-            "Hardware Profile & Dispatch Policy"
-        } else {
-            "Cached Hardware Profile & Dispatch Policy"
-        };
-        let _ = writeln!(
-            out,
-            "\n{hdr} (updated {}):\n  GPU      : {} ({} EUs @ {} MHz, driver={})\n  GPU BW   : D2D {:.1} GB/s | PCIe H2D {:.1} GB/s, D2H {:.1} GB/s | launch {:.2} us\n  CPU      : {} ({}P/{}L, {}x L3 {}, ISA={})\n  CPU BW   : RAM peak {:.1} GB/s, opt {:.1} GB/s | SpinPool {:.2} us | PLE mmap {:.1} ns\n  Dispatch : moe_cpu_threads={} | w4a16_isa={} | w3a16_isa={}",
-            p.updated_at_utc, p.gpu.name, p.gpu.total_eus, p.gpu.core_clock_mhz, p.fingerprint.gpu_driver,
-            p.gpu.d2d_copy_gb_s, p.gpu.pcie_h2d_gb_s, p.gpu.pcie_d2h_gb_s, p.gpu.empty_launch_us,
-            p.cpu.model, p.cpu.physical_cores, p.cpu.logical_cores, p.cpu.l3_domains, p.cpu.l3_size, p.cpu.isa_flags,
-            p.cpu.host_ram_peak_gb_s, p.cpu.host_ram_optimal_gb_s, p.cpu.empty_launch_us, p.cpu.ple_mmap_ns_per_lookup,
-            p.dispatch_policy.optimal_moe_cpu_threads, p.dispatch_policy.cpu_moe_w4a16_isa, p.dispatch_policy.cpu_moe_w3a16_isa
-        );
-        if !p.op_health.is_empty() {
+        let name = op_label(&op.name);
+        let (bf, be) = ("█".repeat(f), "░".repeat(e));
+        let _ = writeln!(out, "  {:<3} {name:<op_w$} {reg:<7} {:>6.1} {:>6.1} {:>5.1} {bc}{bf}{rst}{dim}{be}{rst} {eff:>5.1}% {sc}{st}{rst}", op.device, op.measured_us, op.sol_us, op.achieved_gb_s);
+        if let Some(note) = op
+            .note
+            .as_deref()
+            .filter(|_| op.status == OpHealthStatus::Fault)
+        {
             let _ = writeln!(
                 out,
-                "\nOp Health (OK / OPTIMIZE / FAULT):\n  {:<5} {:<44} {:<10} {:>8} {:>8} {:>8}  {:<18} STATUS",
-                "DEV", "OP", "REGIME", "MEAS_US", "SOL_US", "BW_GBS", "EFFICIENCY"
+                "      {red}→ {}{rst}",
+                truncate_cols(note, TUNE_MAX_COLS - 10)
             );
-            for op in &p.op_health {
-                let st = match op.status {
-                    OpHealthStatus::Ok => "OK",
-                    OpHealthStatus::Optimize => "OPTIMIZE",
-                    OpHealthStatus::Fault => "FAULT",
-                };
-                let bar = format_efficiency_bar(op.efficiency_pct, EFFICIENCY_BAR_WIDTH);
-                let _ = writeln!(
-                    out,
-                    "  {:<5} {:<44} {:<10} {:>8.2} {:>8.2} {:>8.1}  {bar} {:>5.1}%  {st}",
-                    op.device,
-                    op.name,
-                    regime_label(op.regime),
-                    op.measured_us,
-                    op.sol_us,
-                    op.achieved_gb_s,
-                    op.efficiency_pct
-                );
-                if op.status == OpHealthStatus::Fault {
-                    if let Some(ref note) = op.note {
-                        let _ = writeln!(out, "        -> {note}");
-                    }
-                }
-            }
         }
-    } else {
-        let _ = writeln!(
-            out,
-            "\nCached Hardware Profile: none (run `xedeek doctor --tune` while GPU is idle)"
-        );
     }
-
-    if let Some(ref cal) = report.calibration {
-        let _ = writeln!(
-            out,
-            "VRAM Cap : {} MiB ({:.2} GiB) | peak_no_evict={} MiB ({})",
-            cal.safe_cap_mb,
-            cal.safe_cap_mb as f64 / 1024.0,
-            cal.peak_no_evict_mb,
-            cal.device
-        );
-    }
-    let s = &report.summary;
-    let _ = writeln!(
-        out,
-        "\nSummary: env(ok={}, warn={}, fail={}) | ops(ok={}, optimize={}, fault={})",
-        s.env_ok, s.env_warn, s.env_fail, s.op_ok, s.op_optimize, s.op_fault
-    );
-    out
 }
 
 /// Renders a [`DoctorReport`] using the specified terminal [`RenderMode`].
 #[must_use]
 pub(crate) fn format_doctor_report_with_mode(report: &DoctorReport, mode: RenderMode) -> String {
-    match mode {
-        RenderMode::Rich => format_doctor_rich(report),
-        RenderMode::Plain => format_doctor_plain(report),
+    let ansi = if mode == RenderMode::Rich {
+        &RICH_ANSI
+    } else {
+        &PLAIN_ANSI
+    };
+    let tune = report.mode == "tune";
+    let mut rows = Vec::with_capacity(6);
+    push_core_rows(&mut rows, report, tune);
+    if let (true, Some(p)) = (tune, report.profile.as_ref()) {
+        let (g, c, d) = (&p.gpu, &p.cpu, &p.dispatch_policy);
+        let (bw_st, bw_c) = worst(report, &["gpu_d2d_bw", "gpu_pcie_bw", "cpu_host_ram_bw"]);
+        let bw = format!(
+            "VRAM {:.1} · PCIe {:.1}/{:.1} · RAM {:.1} GB/s (peak {:.1})",
+            g.d2d_copy_gb_s,
+            g.pcie_h2d_gb_s,
+            g.pcie_d2h_gb_s,
+            c.host_ram_optimal_gb_s,
+            c.host_ram_peak_gb_s
+        );
+        let pol = format!(
+            "threads={} · w4={} · w3={} · launch {:.1}/{:.1}us · PLE {:.0}ns",
+            d.optimal_moe_cpu_threads,
+            d.cpu_moe_w4a16_isa,
+            d.cpu_moe_w3a16_isa,
+            g.empty_launch_us,
+            c.empty_launch_us,
+            c.ple_mmap_ns_per_lookup
+        );
+        rows.push(("bw", bw_st, bw, fix_of(bw_c)));
+        rows.push(("policy", OkS, pol, None));
+    } else if !tune {
+        push_check_rows(&mut rows, report);
     }
+    if let Some(c) = find(report, "nvme_direct_io") {
+        rows.push(("storage", c.status, c.detail.clone(), fix_of(Some(c))));
+    }
+    if tune {
+        let saved = format!("saved {}", report.hardware_profile_path);
+        rows.push(("profile", OkS, saved, None));
+    }
+    let mut out = String::with_capacity(if tune { 1024 } else { 512 });
+    let cols = if tune { TUNE_MAX_COLS } else { CHECK_MAX_COLS };
+    write_rows(&mut out, &report.mode, &rows, ansi, cols);
+    if let (true, Some(p)) = (tune, report.profile.as_ref()) {
+        write_op_health_table(&mut out, &p.op_health, &report.summary, ansi);
+    }
+    out
 }
 
 /// Renders a [`DoctorReport`] for stdout, enabling Rich TTY formatting automatically when stdout
@@ -524,6 +512,40 @@ mod tests {
     };
 
     use super::*;
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for next in chars.by_ref() {
+                    if next == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn max_visible_width(rendered: &str) -> usize {
+        rendered
+            .lines()
+            .map(|l| strip_ansi(l).chars().count())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn env(name: &str, status: EnvCheckStatus, detail: &str, fix: Option<&str>) -> EnvDiagnostic {
+        EnvDiagnostic {
+            name: name.into(),
+            status,
+            detail: detail.into(),
+            remediation: fix.map(str::to_owned),
+        }
+    }
 
     fn sample_profile(
         env_checks: Vec<EnvDiagnostic>,
@@ -549,7 +571,7 @@ mod tests {
             },
             cpu: CpuProfile {
                 model: "AMD Ryzen 9 7950X".into(),
-                isa_flags: "AVX-512".into(),
+                isa_flags: "avx512f,avx512bw,avx512vl,avx512bf16,avx2,fma,f16c".into(),
                 physical_cores: 16,
                 logical_cores: 32,
                 l3_domains: 2,
@@ -570,49 +592,29 @@ mod tests {
         }
     }
 
-    fn sample_report() -> DoctorReport {
-        let env_checks = vec![
-            EnvDiagnostic {
-                name: "zebin_pack".into(),
-                status: EnvCheckStatus::Ok,
-                detail: "origin=embedded-aot, abi_sha256=0123456789abcdef".into(),
-                remediation: Some("should-not-render-on-ok".into()),
-            },
-            EnvDiagnostic {
-                name: "drm_driver".into(),
-                status: EnvCheckStatus::Warn,
-                detail: "renderD128: bound to legacy i915.ko (Intel Arc 0x56a0)".into(),
-                remediation: Some("i915.force_probe=!56a0 xe.force_probe=56a0".into()),
-            },
-            EnvDiagnostic {
-                name: "level_zero".into(),
-                status: EnvCheckStatus::Fail,
-                detail: "libze_loader.so.1 not found".into(),
-                remediation: Some("install intel-level-zero-gpu".into()),
-            },
-        ];
-        let op_health = vec![
+    fn sample_ops() -> Vec<OpDiagnostic> {
+        vec![
             OpDiagnostic {
                 name: "gdn_recurrent_m1".into(),
                 device: "gpu".into(),
                 regime: OpRegime::ReadWriteSymmetric,
                 bytes: 4_194_304,
-                measured_us: 15.0,
-                sol_us: 12.44,
-                achieved_gb_s: 279.6,
-                efficiency_pct: 82.9,
+                measured_us: 18.0,
+                sol_us: 17.98,
+                achieved_gb_s: 233.0,
+                efficiency_pct: 99.9,
                 status: OpHealthStatus::Ok,
                 note: None,
             },
             OpDiagnostic {
-                name: "moe_w4a16 [avx512]".into(),
+                name: "moe_w4a16_g128_gate_up_swiglu_H2048_I512 [AVX-512 BF16]".into(),
                 device: "cpu".into(),
                 regime: OpRegime::MemoryBandwidth,
                 bytes: 1_048_576,
                 measured_us: 40.0,
-                sol_us: 18.0,
+                sol_us: 20.0,
                 achieved_gb_s: 26.2,
-                efficiency_pct: 45.0,
+                efficiency_pct: 50.0,
                 status: OpHealthStatus::Optimize,
                 note: None,
             },
@@ -622,16 +624,66 @@ mod tests {
                 regime: OpRegime::MemoryBandwidth,
                 bytes: 4_000_000,
                 measured_us: 50.0,
-                sol_us: 12.0,
+                sol_us: 13.5,
                 achieved_gb_s: 80.0,
-                efficiency_pct: 24.0,
+                efficiency_pct: 27.0,
                 status: OpHealthStatus::Fault,
                 note: Some("correctness gate FAILED (nan_count=16)".into()),
             },
+        ]
+    }
+
+    fn sample_report(mode: &str) -> DoctorReport {
+        let env_checks = vec![
+            env(
+                "zebin_pack",
+                OkS,
+                "origin=embedded-aot, abi_sha256=0123456789abcdef",
+                Some("should-not-render-on-ok"),
+            ),
+            env(
+                "drm_driver",
+                OkS,
+                "renderD128: xe (Intel Arc 0x56a0, acm-g10)",
+                None,
+            ),
+            env("gpu_backend", OkS, "Direct-xe (0 UMD)", None),
+            env(
+                "pcie_link",
+                OkS,
+                "renderD128: 16.0 GT/s PCIe x16 (max 16.0 GT/s PCIe x16)",
+                None,
+            ),
+            env(
+                "rebar",
+                OkS,
+                "renderD128: BAR2 16.0 GiB / VRAM 16.0 GiB (Resizable BAR enabled)",
+                None,
+            ),
+            env(
+                "cpu",
+                OkS,
+                "AMD Ryzen 9 7950X (16P/32L, AVX-512 BF16)",
+                None,
+            ),
+            env(
+                "daemon_status",
+                OkS,
+                "running (state=ready, model=qwen4-35b-a3b, http://127.0.0.1:8080)",
+                None,
+            ),
+            env(
+                "hardware_profile",
+                Warn,
+                "outdated (backend, AVX512-BF16) — updated 2026-12-01T00:00:00Z",
+                Some("run `xedeek doctor --tune`"),
+            ),
         ];
+        let op_health = sample_ops();
         let summary = DoctorSummary::from_diagnostics(&env_checks, &op_health);
+        let profile = sample_profile(env_checks.clone(), op_health);
         DoctorReport {
-            mode: "check".into(),
+            mode: mode.into(),
             hardware_profile_path: "/tmp/xedeek/hardware_profile.json".into(),
             daemon_running: true,
             daemon_state: Some("ready".into()),
@@ -640,41 +692,26 @@ mod tests {
                 origin: "embedded-aot".into(),
                 abi_sha256: Some("0123456789abcdef".into()),
                 expected_abi_sha256: "0123456789abcdef".into(),
-                embedded_slices: vec!["acm-g10 (aot)".into()],
+                embedded_slices: vec!["acm-g10 (aot)".into(), "spir64 (spirv-il)".into()],
             }),
-            env_checks: env_checks.clone(),
-            profile: Some(sample_profile(env_checks, op_health)),
+            summary,
+            env_checks,
+            profile: Some(profile),
             calibration: Some(VramCalibrationRecord {
                 device: "Intel Arc A770".into(),
                 driver: "l0-xe-7.0.0".into(),
                 peak_no_evict_mb: 16000,
                 safe_cap_mb: 15744,
             }),
-            summary,
         }
     }
 
     #[test]
     fn doctor_summary_tallies_env_and_op_statuses() {
         let envs = [
-            EnvDiagnostic {
-                name: "a".into(),
-                status: EnvCheckStatus::Ok,
-                detail: "ok".into(),
-                remediation: None,
-            },
-            EnvDiagnostic {
-                name: "b".into(),
-                status: EnvCheckStatus::Warn,
-                detail: "warn".into(),
-                remediation: Some(String::new()),
-            },
-            EnvDiagnostic {
-                name: "c".into(),
-                status: EnvCheckStatus::Fail,
-                detail: "fail".into(),
-                remediation: Some(String::new()),
-            },
+            env("a", OkS, "ok", None),
+            env("b", Warn, "w", Some("")),
+            env("c", Fail, "f", Some("")),
         ];
         let mk = |name, us, bw, base| {
             evaluate_op_health(&OpHealthInput {
@@ -693,9 +730,9 @@ mod tests {
         let s = DoctorSummary::from_diagnostics(
             &envs,
             &[
-                mk("fast", 12.0, 340.0, BaselineHealth::Healthy),
+                mk("fast", 16.0, 340.0, BaselineHealth::Healthy),
                 mk("slow", 40.0, 340.0, BaselineHealth::Healthy),
-                mk("faulty", 12.0, 100.0, BaselineHealth::Degraded),
+                mk("faulty", 16.0, 100.0, BaselineHealth::Degraded),
             ],
         );
         assert_eq!(
@@ -739,59 +776,96 @@ mod tests {
 
     #[test]
     fn efficiency_bar_handles_zero_mid_full_overflow_negative_and_nan() {
-        assert_eq!(format_efficiency_bar(0.0, 10), "░░░░░░░░░░");
-        assert_eq!(format_efficiency_bar(50.0, 10), "█████░░░░░");
-        assert_eq!(format_efficiency_bar(82.9, 10), "████████░░");
-        assert_eq!(format_efficiency_bar(100.0, 10), "██████████");
-        assert_eq!(format_efficiency_bar(142.5, 10), "██████████");
-        assert_eq!(format_efficiency_bar(-12.0, 10), "░░░░░░░░░░");
-        assert_eq!(format_efficiency_bar(f64::NAN, 10), "░░░░░░░░░░");
-        assert_eq!(format_efficiency_bar(f64::NEG_INFINITY, 10), "░░░░░░░░░░");
-        assert_eq!(format_efficiency_bar(f64::INFINITY, 10), "██████████");
+        assert_eq!(bar_counts(0.0, 10), (0, 10));
+        assert_eq!(bar_counts(50.0, 10), (5, 5));
+        assert_eq!(bar_counts(82.9, 10), (8, 2));
+        assert_eq!(bar_counts(100.0, 10), (10, 0));
+        assert_eq!(bar_counts(142.5, 10), (10, 0));
+        assert_eq!(bar_counts(-12.0, 10), (0, 10));
+        assert_eq!(bar_counts(f64::NAN, 10), (0, 10));
+        assert_eq!(bar_counts(f64::NEG_INFINITY, 10), (0, 10));
+        assert_eq!(bar_counts(f64::INFINITY, 10), (10, 0));
     }
 
     #[test]
-    fn rich_renderer_emits_card_semantic_icons_remediation_and_efficiency_bars() {
-        let report = sample_report();
+    fn check_mode_is_compact_6_to_8_lines_under_88_cols_without_stale_ops() {
+        let report = sample_report("check");
         let rich = format_doctor_report_with_mode(&report, RenderMode::Rich);
+        let plain = format_doctor_report_with_mode(&report, RenderMode::Plain);
 
-        assert!(rich.contains('\x1b'));
-        assert!(rich.contains("╭─") && rich.contains("╰─") && rich.contains("Intel Arc A770"));
-        assert!(rich.contains("VRAM D2D 420.0 GB/s") && rich.contains("embedded-aot"));
-        assert!(rich.contains("✓") && rich.contains("▲") && rich.contains("✗"));
-        assert!(rich.contains("└─") && rich.contains("i915.force_probe=!56a0 xe.force_probe=56a0"));
-        assert!(rich.contains("install intel-level-zero-gpu"));
-        assert!(!rich.contains("should-not-render-on-ok"));
-        assert!(rich.contains("████████") && rich.contains("82.9%"));
-        assert!(rich.contains("correctness gate FAILED (nan_count=16)"));
-    }
-
-    #[test]
-    fn summary_card_shows_predicted_gpu_backend_badge() {
-        use super::super::hw_checks::{gpu_backend_diag, GpuBackendPrediction};
-        let mut report = sample_report();
-        report
-            .env_checks
-            .push(gpu_backend_diag(Ok(GpuBackendPrediction::XeDirect)));
-        let rows = build_card_rows(&report);
-        assert_eq!(
-            rows.iter().find(|(label, _)| *label == "Backend"),
-            Some(&("Backend", "Direct-xe (0 UMD)".to_owned()))
+        assert!(rich.contains('\x1b') && !plain.contains('\x1b') && strip_ansi(&rich) == plain);
+        assert!((6..=8).contains(&plain.lines().count()), "lines:\n{plain}");
+        assert!(
+            max_visible_width(&rich) <= CHECK_MAX_COLS,
+            "width:\n{plain}"
+        );
+        assert!(!plain.contains("╭─") && !plain.contains("╰─"));
+        assert!(!plain.contains("Op Health") && !plain.contains("gdn_recurrent_m1"));
+        assert!(!plain.contains("should-not-render-on-ok"));
+        assert!(
+            plain.contains("✓ gpu")
+                && plain.contains("Direct-xe")
+                && plain.contains("ReBAR 16.0 GiB")
+        );
+        assert!(plain.contains("✓ cpu") && plain.contains("AVX-512 BF16"));
+        assert!(plain.contains("✓ kernels") && plain.contains("embedded-aot [acm-g10, spir64]"));
+        assert!(plain.contains("✓ service") && plain.contains("qwen4-35b-a3b"));
+        assert!(
+            plain.contains("▲ profile")
+                && plain.contains("outdated (backend, AVX512-BF16) → run xedeek doctor --tune")
         );
     }
 
     #[test]
-    fn plain_renderer_strips_ansi_and_preserves_structured_output() {
-        let report = sample_report();
+    fn check_mode_surfaces_inline_remediation_for_warn_and_fail_items() {
+        let mut report = sample_report("check");
+        report.env_checks[1] = env(
+            "drm_driver",
+            Warn,
+            "renderD128: bound to legacy i915.ko (Intel Arc 0x56a0, acm-g10)",
+            Some("switch to xe.ko by adding `i915.force_probe=!56a0 xe.force_probe=56a0`"),
+        );
+        report.daemon_running = false;
+        let plain = format_doctor_report_with_mode(&report, RenderMode::Plain);
+        assert!(max_visible_width(&plain) <= CHECK_MAX_COLS, "{plain}");
+        assert!(
+            plain.contains("▲ gpu")
+                && plain.contains("→ xe.ko: i915.force_probe=!56a0 xe.force_probe=56a0")
+        );
+        assert!(plain.contains("▲ service") && plain.contains("stopped → run xedeek daemon start"));
+    }
+
+    #[test]
+    fn tune_mode_renders_live_bandwidth_and_op_table_within_96_cols() {
+        let report = sample_report("tune");
+        let rich = format_doctor_report_with_mode(&report, RenderMode::Rich);
         let plain = format_doctor_report_with_mode(&report, RenderMode::Plain);
 
-        assert!(!plain.contains('\x1b'));
-        assert!(plain.contains("=== XeDeek Doctor (check) ==="));
-        assert!(plain.contains("i915.force_probe=!56a0 xe.force_probe=56a0"));
-        assert!(!plain.contains("should-not-render-on-ok"));
-        assert!(plain.contains("████████░░  82.9%"));
-        assert!(
-            plain.contains("Summary: env(ok=1, warn=1, fail=1) | ops(ok=1, optimize=1, fault=1)")
+        assert!(rich.contains('\x1b') && !plain.contains('\x1b') && strip_ansi(&rich) == plain);
+        assert!(!plain.contains("╭─") && !plain.contains("╰─"));
+        assert!(max_visible_width(&rich) <= TUNE_MAX_COLS, "width:\n{plain}");
+        assert!(plain.contains("VRAM 420.0") && plain.contains("threads=8"));
+        assert!(plain.contains("Op Health") && plain.contains("gdn_recurrent_m1"));
+        assert!(plain.contains("moe_w4a16_g128_gate_up_swiglu [BF16]"));
+        assert!(plain.contains("████████") && plain.contains("99.9%"));
+        assert!(plain.contains("correctness gate FAILED (nan_count=16)"));
+    }
+
+    #[test]
+    fn json_serialization_preserves_backward_compatible_schema() {
+        let val = serde_json::to_value(sample_report("check")).expect("serialize DoctorReport");
+        assert_eq!(val["mode"], "check");
+        assert_eq!(val["daemon_running"], true);
+        assert_eq!(val["kernels"]["origin"], "embedded-aot");
+        assert!(val["env_checks"].is_array() && val["profile"]["op_health"].is_array());
+        assert_eq!(val["calibration"]["safe_cap_mb"], 15744);
+        assert_eq!(
+            (
+                val["summary"]["op_ok"].as_u64(),
+                val["summary"]["op_optimize"].as_u64(),
+                val["summary"]["op_fault"].as_u64()
+            ),
+            (Some(1), Some(1), Some(1))
         );
     }
 }

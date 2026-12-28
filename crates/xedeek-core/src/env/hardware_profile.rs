@@ -193,7 +193,12 @@ pub struct OpDiagnostic {
     pub note: Option<String>,
 }
 
-/// Unified first-principles operator health classifier (`T_SOL = max(launch, bytes/bw, flops/peak)`).
+/// Unified first-principles operator health classifier.
+///
+/// Memory-bound regimes (`MemoryBandwidth`, `ReadWriteSymmetric`) use the additive physical
+/// lower bound `launch_sol_us + bw_sol_us` so small kernels whose launch overhead is comparable
+/// to their transfer time are not falsely flagged as `OPTIMIZE`. Latency- and compute-bound
+/// regimes use `max(launch, bytes/bw, flops/peak)`.
 #[must_use]
 pub fn evaluate_op_health(input: &OpHealthInput<'_>) -> OpDiagnostic {
     let make = |sol_us, achieved_gb_s, efficiency_pct, status, note| OpDiagnostic {
@@ -236,7 +241,14 @@ pub fn evaluate_op_health(input: &OpHealthInput<'_>) -> OpDiagnostic {
         .map_or(0.0, |tf| (input.flops as f64) / (tf * 1_000_000.0));
     let launch_sol_us = pos_finite(input.empty_launch_us).unwrap_or(0.0);
 
-    let sol_us = launch_sol_us.max(bw_sol_us).max(compute_sol_us);
+    let sol_us = match input.regime {
+        OpRegime::MemoryBandwidth | OpRegime::ReadWriteSymmetric => {
+            (launch_sol_us + bw_sol_us).max(compute_sol_us)
+        }
+        OpRegime::LatencyBound | OpRegime::ComputeBound => {
+            launch_sol_us.max(bw_sol_us).max(compute_sol_us)
+        }
+    };
     let achieved_gb_s = (input.bytes as f64) / (input.measured_us * 1_000.0);
     let efficiency_pct = if sol_us > 0.0 {
         ((sol_us / input.measured_us) * 100.0).min(100.0)
@@ -468,7 +480,9 @@ mod tests {
             335.0,
         ));
         assert_eq!(slow.status, OpHealthStatus::Optimize);
-        assert!((slow.sol_us - 1_180_000.0 / 335_000.0).abs() < 1e-6 && slow.note.is_some());
+        assert!(
+            (slow.sol_us - (3.0 + 1_180_000.0 / 335_000.0)).abs() < 1e-6 && slow.note.is_some()
+        );
 
         let fast = evaluate_op_health(&gpu_op(
             "dhc_down",
@@ -480,6 +494,21 @@ mod tests {
         ));
         assert_eq!(fast.status, OpHealthStatus::Ok);
         assert!(fast.note.is_none());
+
+        // Small memory-bound ops combine launch floor + transfer floor (`launch + bw`) so
+        // micro-ops like `moe_router`/`dhc_up`/`shared_expert` are not falsely flagged OPTIMIZE.
+        let small_mem = evaluate_op_health(&gpu_op(
+            "moe_router",
+            OpRegime::MemoryBandwidth,
+            1_049_600,
+            7.5,
+            4.0,
+            420.0,
+        ));
+        let expected_small_sol = 4.0 + 1_049_600.0 / 420_000.0;
+        assert!((small_mem.sol_us - expected_small_sol).abs() < 1e-6);
+        assert_eq!(small_mem.status, OpHealthStatus::Ok);
+        assert!(small_mem.note.is_none());
 
         let lat_ok = evaluate_op_health(&gpu_op(
             "hc_inject",
@@ -509,7 +538,7 @@ mod tests {
             4.0,
             400.0,
         ));
-        assert!((rw.sol_us - (4.0 * 1024.0 * 1024.0) / 300_000.0).abs() < 1e-6);
+        assert!((rw.sol_us - (4.0 + (4.0 * 1024.0 * 1024.0) / 300_000.0)).abs() < 1e-6);
         assert_eq!(rw.status, OpHealthStatus::Ok);
 
         let comp = evaluate_op_health(&OpHealthInput {

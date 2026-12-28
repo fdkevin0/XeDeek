@@ -145,6 +145,25 @@ fn discover_primary_render_device(drm_dir: &Path) -> Option<DrmRenderDevice> {
         .cloned()
 }
 
+/// Primary DRM render device PCI identity and bound kernel driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrimaryDrmIdentity {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub driver: Option<String>,
+}
+
+/// Returns the primary Intel/DRM render device's PCI vendor/device ID and bound driver.
+#[must_use]
+pub(crate) fn probe_primary_drm_identity_in(drm_dir: &Path) -> Option<PrimaryDrmIdentity> {
+    let dev = discover_primary_render_device(drm_dir)?;
+    Some(PrimaryDrmIdentity {
+        vendor_id: dev.vendor_id,
+        device_id: dev.device_id,
+        driver: dev.driver,
+    })
+}
+
 /// Checks `/sys/class/drm/renderD*/device/{driver,vendor,device}` and warns if an
 /// `xe`-capable Intel Arc discrete GPU is bound to legacy `i915.ko`.
 #[must_use]

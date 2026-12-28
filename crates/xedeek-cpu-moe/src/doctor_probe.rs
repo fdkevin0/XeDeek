@@ -16,7 +16,7 @@ use crate::simd_util::{prepare_x_bias_from_f32, prepare_x_f32, sum_u64_stream};
 use crate::spin_pool::{detect_cpu_topology, read_cpu_sysfs, CpuTopology, SpinPool};
 use crate::types::{
     cpu_supports_avx2_moe, cpu_supports_avx512_bf16_moe, cpu_supports_avx512_moe,
-    resolve_cpu_moe_isa, CpuIsaChoice, CpuMoeIsa, MoeWeightFormat,
+    resolve_cpu_moe_isa, resolve_isa_choice_with_bf16, CpuIsaChoice, CpuMoeIsa, MoeWeightFormat,
 };
 pub use xedeek_core::{
     evaluate_f32_differential, next_range_f32, percentile_stats, splitmix64, OpCorrectnessResult,
@@ -312,6 +312,34 @@ pub struct CpuDoctorReport {
     pub op_results: Vec<CpuOpBenchSample>,
     /// PLE `ReadOnlyMmap` random-lookup measurement (`None` if temp-file I/O failed).
     pub ple_result: Option<PleMmapBenchSample>,
+}
+
+impl CpuDoctorReport {
+    /// Resolves the concrete CPU ISA selected by the dispatch policy for `fmt`.
+    #[must_use]
+    pub fn selected_isa_for(&self, fmt: MoeWeightFormat) -> CpuMoeIsa {
+        let choice = match fmt {
+            MoeWeightFormat::W3A16G64 => self.recommended_w3a16_isa,
+            MoeWeightFormat::W4A16G128 | MoeWeightFormat::W4A16G32Asym => {
+                self.recommended_w4a16_isa
+            }
+        };
+        let f = self.host.isa_flags;
+        let base_avx512 = f.avx512f && f.avx512bw && f.avx512vl && f.f16c && f.fma;
+        let supports_bf16 =
+            (base_avx512 && f.avx512bf16) || self.host.active_isa == CpuMoeIsa::Avx512Bf16;
+        let supports_avx512 = base_avx512
+            || matches!(
+                self.host.active_isa,
+                CpuMoeIsa::Avx512 | CpuMoeIsa::Avx512Bf16
+            );
+        let supports_avx2 = (f.avx2 && f.f16c && f.fma)
+            || matches!(
+                self.host.active_isa,
+                CpuMoeIsa::Avx2 | CpuMoeIsa::Avx512 | CpuMoeIsa::Avx512Bf16
+            );
+        resolve_isa_choice_with_bf16(choice, supports_bf16, supports_avx512, supports_avx2)
+    }
 }
 
 /// Reads the first `model name` entry from `/proc/cpuinfo` (or `"unknown"`).
@@ -971,10 +999,7 @@ pub fn run_cpu_doctor_probe(threads_override: Option<usize>) -> CpuDoctorReport 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{
-        cpu_moe_isa_policy, resolve_isa_choice, resolve_isa_choice_with_bf16,
-        set_cpu_moe_isa_policy,
-    };
+    use crate::types::{cpu_moe_isa_policy, resolve_isa_choice, set_cpu_moe_isa_policy};
 
     fn scale_sample(threads: usize, achieved_gb_s: f64) -> ThreadScaleSample {
         ThreadScaleSample {

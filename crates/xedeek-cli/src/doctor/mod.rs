@@ -17,7 +17,10 @@ use xedeek_core::{
     HardwareProfileStore, ModelRegistry, OpCorrectnessResult, OpDiagnostic, OpHealthInput,
     OpHealthStatus, OpRegime, VramCalibrationRecord, XdgPaths,
 };
-use xedeek_cpu_moe::{run_cpu_doctor_probe, CpuDoctorReport};
+use xedeek_cpu_moe::{
+    detect_cpu_topology, read_cpu_model, resolve_cpu_moe_isa, run_cpu_doctor_probe,
+    CpuDoctorReport, CpuIsaFlags,
+};
 use xedeek_l0::{
     aot_kernel_source_available, inspect_trailer, resolve_kernel_source,
     resolve_kernel_source_for_arch, resolve_pack_path_for_arch, run_gpu_doctor_probe_with_catalog,
@@ -33,7 +36,7 @@ use crate::cli::DoctorArgs;
 use crate::client::DaemonControlClient;
 use hw_checks::{
     collect_hardware_optimization_checks, gpu_backend_diag, predict_gpu_backend,
-    probe_intel_drm_node_in, IntelDrmNode,
+    probe_intel_drm_node_in, probe_primary_drm_identity_in, IntelDrmNode, PrimaryDrmIdentity,
 };
 pub use report::{format_doctor_report, DoctorReport, DoctorSummary, KernelPackDiagnostic};
 
@@ -612,6 +615,129 @@ fn check_config_files(
     (daemon_cfg, cal, prof)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveProfileContext {
+    gpu_vendor_id: Option<u32>,
+    gpu_device_id: Option<u32>,
+    gpu_driver: Option<String>,
+    gpu_backend: Option<String>,
+    cpu_model: String,
+    cpuset_cores: usize,
+    cpu_isa_flags: String,
+}
+
+fn format_live_driver(driver: &str, osrelease: Option<&str>) -> String {
+    match osrelease.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rel) => format!("l0-{driver}-{rel}"),
+        None => format!("l0-{driver}"),
+    }
+}
+
+fn collect_live_profile_context(
+    drm_id: Option<&PrimaryDrmIdentity>,
+    osrelease_path: &Path,
+    gpu_backend: Option<String>,
+) -> (LiveProfileContext, EnvDiagnostic) {
+    let topo = detect_cpu_topology();
+    let cpu_model = read_cpu_model();
+    let isa_flags = CpuIsaFlags::detect();
+    let active_isa = resolve_cpu_moe_isa();
+    let cpuset_cores = topo.cpu_order.len().max(1);
+    let osrelease = fs::read_to_string(osrelease_path).ok();
+    let gpu_driver = drm_id
+        .and_then(|d| d.driver.as_deref())
+        .map(|drv| format_live_driver(drv, osrelease.as_deref()));
+
+    let ctx = LiveProfileContext {
+        gpu_vendor_id: drm_id.map(|d| d.vendor_id),
+        gpu_device_id: drm_id.map(|d| d.device_id),
+        gpu_driver,
+        gpu_backend,
+        cpu_model: cpu_model.clone(),
+        cpuset_cores,
+        cpu_isa_flags: isa_flags.summary(),
+    };
+    let cpu_diag = env_ok(
+        "cpu",
+        format!(
+            "{cpu_model} ({}P/{}L, {})",
+            topo.physical_cores,
+            cpuset_cores,
+            active_isa.name()
+        ),
+    );
+    (ctx, cpu_diag)
+}
+
+fn profile_outdated_reasons(
+    profile: &HardwareProfile,
+    live: &LiveProfileContext,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    if let (Some(v), Some(d)) = (live.gpu_vendor_id, live.gpu_device_id) {
+        if profile.fingerprint.gpu_vendor_id != v || profile.fingerprint.gpu_device_id != d {
+            reasons.push("gpu");
+        }
+    }
+    if let Some(ref drv) = live.gpu_driver {
+        if profile.fingerprint.gpu_driver != *drv {
+            reasons.push("driver");
+        }
+    }
+    if let Some(ref backend) = live.gpu_backend {
+        let cached_backend = profile
+            .env_checks
+            .iter()
+            .find(|c| c.name == "gpu_backend")
+            .map(|c| c.detail.as_str());
+        if cached_backend != Some(backend.as_str()) {
+            reasons.push("backend");
+        }
+    }
+    if profile.fingerprint.cpu_model != live.cpu_model
+        || profile.fingerprint.cpuset_cores != live.cpuset_cores
+    {
+        reasons.push("cpu");
+    }
+    if profile.cpu.isa_flags != live.cpu_isa_flags {
+        if live.cpu_isa_flags.contains("avx512bf16")
+            && !profile.cpu.isa_flags.contains("avx512bf16")
+        {
+            reasons.push("AVX512-BF16");
+        } else {
+            reasons.push("cpu_isa");
+        }
+    }
+    reasons
+}
+
+fn mark_outdated_profile_check(
+    env_checks: &mut Vec<EnvDiagnostic>,
+    profile: Option<&HardwareProfile>,
+    live: &LiveProfileContext,
+) {
+    let Some(prof) = profile else {
+        return;
+    };
+    let reasons = profile_outdated_reasons(prof, live);
+    if reasons.is_empty() {
+        return;
+    }
+    replace_or_push_env_check(
+        env_checks,
+        diag(
+            "hardware_profile",
+            EnvCheckStatus::Warn,
+            format!(
+                "outdated ({}) — updated {}",
+                reasons.join(", "),
+                prof.updated_at_utc
+            ),
+            Some("run `xedeek doctor --tune`"),
+        ),
+    );
+}
+
 fn check_daemon_status(socket_path: &Path, status: Option<&DaemonStatusResponse>) -> EnvDiagnostic {
     match status {
         Some(st) => {
@@ -737,16 +863,20 @@ fn evaluate_hardware_op_health(
         };
         eval_op_with_correctness(&inp, o.correctness.as_ref())
     });
-    let cpu_iter = cpu.op_results.iter().map(|s| {
-        let name = format!("{} [{}]", s.op, s.isa.name());
-        let inp = OpHealthInput {
-            name: &name,
-            bytes: s.bytes_per_op,
-            measured_us: s.median_us,
-            ..cpu_base_in
-        };
-        eval_op_with_correctness(&inp, s.correctness.as_ref())
-    });
+    let cpu_iter = cpu
+        .op_results
+        .iter()
+        .filter(|s| s.isa == cpu.selected_isa_for(s.fmt))
+        .map(|s| {
+            let name = format!("{} [{}]", s.op, s.isa.name());
+            let inp = OpHealthInput {
+                name: &name,
+                bytes: s.bytes_per_op,
+                measured_us: s.median_us,
+                ..cpu_base_in
+            };
+            eval_op_with_correctness(&inp, s.correctness.as_ref())
+        });
     gpu_iter.chain(cpu_iter).collect()
 }
 
@@ -977,11 +1107,14 @@ pub async fn run_doctor(args: &DoctorArgs, xdg: &XdgPaths) -> Result<DoctorRepor
     }
 
     let (zebin_check, _zebin_ok, kernels_diag) = check_zebin_pack();
-    let drm_node = probe_intel_drm_node_in(Path::new("/sys/class/drm"));
+    let drm_dir = Path::new("/sys/class/drm");
+    let drm_node = probe_intel_drm_node_in(drm_dir);
+    let drm_id = probe_primary_drm_identity_in(drm_dir);
     let aot_available = matches!(drm_node, IntelDrmNode::Xe(Some(arch))
         if aot_kernel_source_available(&resolve_kernel_source_for_arch(Some(arch)), arch));
     let backend = GpuBackendSelection::from_env()
         .map(|selection| predict_gpu_backend(selection, drm_node, aot_available));
+    let predicted_backend_label = backend.as_ref().ok().map(ToString::to_string);
     let std_dirs: Vec<&Path> = STANDARD_ZE_LOADER_DIRS.iter().map(Path::new).collect();
     let l0_check = check_level_zero_loader_with(
         std::env::var_os("XEDEEK_ZE_LOADER_PATH").as_deref(),
@@ -989,17 +1122,26 @@ pub async fn run_doctor(args: &DoctorArgs, xdg: &XdgPaths) -> Result<DoctorRepor
         &std_dirs,
         backend.as_ref().is_ok_and(|p| p.skips_level_zero_loader()),
     );
+    let (live_ctx, cpu_check) = collect_live_profile_context(
+        drm_id.as_ref(),
+        Path::new("/proc/sys/kernel/osrelease"),
+        predicted_backend_label,
+    );
     let mut base_checks = vec![
         zebin_check,
         l0_check,
         check_drm_render_nodes_in(Path::new("/dev/dri")),
         gpu_backend_diag(backend),
+        cpu_check,
     ];
     let (daemon_cfg, cached_cal, cached_profile) = check_config_files(xdg, &mut base_checks);
+    if !args.tune {
+        mark_outdated_profile_check(&mut base_checks, cached_profile.as_ref(), &live_ctx);
+    }
     base_checks.push(check_daemon_status(&socket_path, daemon_status.as_ref()));
     let kv_cache_dir = daemon_cfg.as_ref().and_then(configured_kv_cache_dir);
     base_checks.extend(collect_hardware_optimization_checks(
-        Path::new("/sys/class/drm"),
+        drm_dir,
         kv_cache_dir.as_deref(),
         Path::new("/proc/mounts"),
         Path::new("/sys/block"),
@@ -1395,5 +1537,160 @@ mod tests {
             Some(KernelLoadOrigin::EmbeddedSpirvCache),
         );
         assert!(ok_cached && info_cached.origin == "embedded-spirv-cache");
+    }
+
+    #[test]
+    fn op_health_grades_only_selected_cpu_isa_per_weight_format() {
+        use xedeek_core::CpuIsaChoice;
+        use xedeek_cpu_moe::{
+            CpuHostInfo, CpuIsaFlags, CpuMoeIsa, CpuOpBenchSample, MoeWeightFormat,
+        };
+
+        let mk_cpu_op = |op: &str, fmt, isa, median_us| CpuOpBenchSample {
+            op: op.into(),
+            fmt,
+            isa,
+            threads: 8,
+            num_slots: 64,
+            pool_mib: 256.0,
+            median_us,
+            min_us: median_us * 0.95,
+            p90_us: median_us * 1.05,
+            bytes_per_op: 1_048_576,
+            achieved_gb_s: 1_048_576.0 / (median_us * 1_000.0),
+            pct_of_host_ram_ceiling: 80.0,
+            correctness: None,
+        };
+        let cpu = CpuDoctorReport {
+            host: CpuHostInfo {
+                model: "AMD Ryzen 9 7950X".into(),
+                isa_flags: CpuIsaFlags {
+                    avx512f: true,
+                    avx512bw: true,
+                    avx512vl: true,
+                    avx512vnni: true,
+                    avx512bf16: true,
+                    avx2: true,
+                    fma: true,
+                    f16c: true,
+                },
+                active_isa: CpuMoeIsa::Avx512Bf16,
+                visible_logical_cores: 16,
+                physical_cores: 8,
+                l3_domains: 1,
+                l3_size: "32M".into(),
+                spin_pool_threads: 8,
+            },
+            host_ram_peak_gb_s: 60.0,
+            host_ram_optimal_gb_s: 58.0,
+            optimal_moe_cpu_threads: 8,
+            recommended_w4a16_isa: CpuIsaChoice::Avx512,
+            recommended_w3a16_isa: CpuIsaChoice::Avx2,
+            empty_launch_us: 2.0,
+            thread_scaling: vec![],
+            ple_result: None,
+            op_results: vec![
+                // W4A16: Avx512Bf16 is selected (fast -> Ok); Avx512 & Avx2 are discarded (slow).
+                mk_cpu_op(
+                    "w4_gu",
+                    MoeWeightFormat::W4A16G128,
+                    CpuMoeIsa::Avx512Bf16,
+                    20.5,
+                ),
+                mk_cpu_op("w4_gu", MoeWeightFormat::W4A16G128, CpuMoeIsa::Avx512, 80.0),
+                mk_cpu_op("w4_gu", MoeWeightFormat::W4A16G128, CpuMoeIsa::Avx2, 95.0),
+                // W3A16: Avx2 is selected (fast -> Ok); Avx512Bf16 is discarded (slow).
+                mk_cpu_op(
+                    "w3_gu",
+                    MoeWeightFormat::W3A16G64,
+                    CpuMoeIsa::Avx512Bf16,
+                    90.0,
+                ),
+                mk_cpu_op("w3_gu", MoeWeightFormat::W3A16G64, CpuMoeIsa::Avx2, 21.0),
+            ],
+        };
+        let gpu = GpuDoctorReport {
+            device_name: "Test Arc A770".into(),
+            vendor_id: 0x8086,
+            device_id: 0x56a0,
+            total_eus: 512,
+            core_clock_mhz: 2400,
+            timer_resolution: 52,
+            has_dedicated_bcs: true,
+            d2d_copy_gb_s: 420.0,
+            pcie_h2d_gb_s: 24.0,
+            pcie_d2h_gb_s: 24.0,
+            empty_launch_us: 4.0,
+            ops: vec![],
+        };
+
+        let prof = build_hardware_profile(
+            &cpu,
+            &gpu,
+            "l0-xe-7.0.0".into(),
+            true,
+            vec![],
+            "2026-12-28T00:00:00Z".into(),
+        );
+        let summary = DoctorSummary::from_diagnostics(&prof.env_checks, &prof.op_health);
+        assert_eq!(prof.op_health.len(), 2);
+        assert_eq!(prof.op_health[0].name, "w4_gu [AVX-512 BF16]");
+        assert_eq!(prof.op_health[0].status, OpHealthStatus::Ok);
+        assert_eq!(prof.op_health[1].name, "w3_gu [AVX2]");
+        assert_eq!(prof.op_health[1].status, OpHealthStatus::Ok);
+        assert_eq!(
+            (summary.op_ok, summary.op_optimize, summary.op_fault),
+            (2, 0, 0)
+        );
+    }
+
+    #[test]
+    fn profile_outdated_reasons_detects_driver_backend_and_avx512_bf16_drift() {
+        let live = LiveProfileContext {
+            gpu_vendor_id: Some(0x8086),
+            gpu_device_id: Some(0x56a0),
+            gpu_driver: Some("l0-xe-7.0.0".into()),
+            gpu_backend: Some("Direct-xe (0 UMD)".into()),
+            cpu_model: "AMD Ryzen 9 7950X".into(),
+            cpuset_cores: 16,
+            cpu_isa_flags: "avx512f,avx512bw,avx512vl,avx512bf16,avx2,fma,f16c".into(),
+        };
+        let fresh = HardwareProfile {
+            fingerprint: HardwareFingerprint {
+                gpu_vendor_id: 0x8086,
+                gpu_device_id: 0x56a0,
+                gpu_driver: "l0-xe-7.0.0".into(),
+                cpu_model: "AMD Ryzen 9 7950X".into(),
+                cpuset_cores: 16,
+            },
+            cpu: CpuProfile {
+                isa_flags: live.cpu_isa_flags.clone(),
+                ..CpuProfile::default()
+            },
+            env_checks: vec![env_ok("gpu_backend", "Direct-xe (0 UMD)")],
+            ..HardwareProfile::default()
+        };
+        assert_eq!(profile_outdated_reasons(&fresh, &live), Vec::<&str>::new());
+
+        let mut stale_driver = fresh.clone();
+        stale_driver.fingerprint.gpu_driver = "l0-i915-6.8.0".into();
+        assert_eq!(
+            profile_outdated_reasons(&stale_driver, &live),
+            vec!["driver"]
+        );
+
+        let mut stale_backend = fresh.clone();
+        stale_backend.env_checks.clear();
+        assert_eq!(
+            profile_outdated_reasons(&stale_backend, &live),
+            vec!["backend"]
+        );
+
+        let mut stale_bf16 = fresh;
+        stale_bf16.cpu.isa_flags = "avx512f,avx512bw,avx512vl,avx2,fma,f16c".into();
+        assert_eq!(
+            profile_outdated_reasons(&stale_bf16, &live),
+            vec!["AVX512-BF16"]
+        );
     }
 }

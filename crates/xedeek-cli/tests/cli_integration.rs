@@ -510,7 +510,13 @@ fn binary_executes_doctor_json_in_isolated_xdg_without_touching_gpu() {
     assert!(piped.status.success());
     let plain_text = String::from_utf8(piped.stdout).unwrap();
     assert!(!plain_text.contains('\x1b'));
-    assert!(plain_text.contains("=== XeDeek Doctor (check) ==="));
+    assert!(plain_text.starts_with("XeDeek Doctor (check)"));
+    assert!(!plain_text.contains("╭─") && !plain_text.contains("Op Health"));
+    assert!((6..=8).contains(&plain_text.lines().count()));
+    assert!(
+        plain_text.contains("▲ profile")
+            && plain_text.contains("outdated → run xedeek doctor --tune")
+    );
 
     let forced_rich = isolated_cmd(dir.path())
         .args(["doctor"])
@@ -521,7 +527,7 @@ fn binary_executes_doctor_json_in_isolated_xdg_without_touching_gpu() {
         .unwrap();
     assert!(forced_rich.status.success());
     let rich_text = String::from_utf8(forced_rich.stdout).unwrap();
-    assert!(rich_text.contains('\x1b') && rich_text.contains("╭─"));
+    assert!(rich_text.contains('\x1b') && !rich_text.contains("╭─"));
 
     let no_color = isolated_cmd(dir.path())
         .args(["doctor"])
@@ -534,6 +540,7 @@ fn binary_executes_doctor_json_in_isolated_xdg_without_touching_gpu() {
     assert!(no_color.status.success());
     let no_color_text = String::from_utf8(no_color.stdout).unwrap();
     assert!(!no_color_text.contains('\x1b'));
+    assert_eq!(no_color_text, plain_text);
 }
 
 #[tokio::test]

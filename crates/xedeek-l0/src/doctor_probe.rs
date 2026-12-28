@@ -566,6 +566,7 @@ impl ProbeRunner<'_> {
         let qsa_b = (kv_len * 2 * (256 * 2 + 4) + 16 * 256 * 6) as u64;
         let mut qsa = self.run_cold_probe(
             ColdProbeSpec {
+                regime: GpuOpRegime::LatencyBound,
                 bytes_per_launch: Some(qsa_b),
                 two_stage: true,
                 ..cold(
