@@ -46,7 +46,8 @@ fn load_layers_two_pass(
 ) -> Result<(DeviceArena, Vec<DevSlice>, Vec<CompiledLayerWeights>, bool), EngineError> {
     let (h, nl) = (lc.cfg.hidden_size as usize, lc.plan.layers.len());
     let mpfx = lc.layer_prefix.strip_suffix("layers.").unwrap_or("model.");
-    let weights = DeviceArena::new_with_class(MemoryClass::StreamingWeight);
+    // Keep dual-phase prefill+decode weights L3-cacheable (`PAT=0 WB + 2 MiB`) for prefill broadcast.
+    let weights = DeviceArena::new_with_class(MemoryClass::L3ResidentState);
     let tp = run_two_pass(lc.ctx, list, weights, Some(lc.src), fp8, |p| {
         let (mut nw, mut ls) = (Vec::with_capacity(nl * 2 + 1), Vec::with_capacity(nl));
         for l in 0..nl {

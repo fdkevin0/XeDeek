@@ -254,7 +254,8 @@ pub(crate) fn load_attnres_weights(
     let tp = run_two_pass(
         ctx,
         list,
-        DeviceArena::for_device_with_class(ctx, MemoryClass::StreamingWeight),
+        // Keep dual-phase prefill+decode weights L3-cacheable (`PAT=0 WB + 2 MiB`) for prefill broadcast.
+        DeviceArena::for_device_with_class(ctx, MemoryClass::L3ResidentState),
         Some(source),
         (0, 0),
         |p| {

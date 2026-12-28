@@ -453,7 +453,8 @@ pub(super) fn load_paged_parts(
         None => (0, None, None),
     };
     let mut hl = Vec::with_capacity(meta.num_moe_layers);
-    let arena = DeviceArena::for_device_with_class(lc.ctx, MemoryClass::StreamingWeight);
+    // Keep dual-phase prefill+decode weights L3-cacheable (`PAT=0 WB + 2 MiB`) for prefill broadcast.
+    let arena = DeviceArena::for_device_with_class(lc.ctx, MemoryClass::L3ResidentState);
     let tp = run_two_pass(lc.ctx, list, arena, Some(lc.src), lc.fp8_block, |p| {
         let nl = lc.plan.layers.len();
         let (mut nw, mut ls, mut gs, mut ms) =

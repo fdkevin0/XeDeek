@@ -153,24 +153,45 @@ pub const fn encode_slm_size(gen: XeGen, slm_bytes: u32) -> u32 {
     }
 }
 
-/// Encode `INTERFACE_DESCRIPTOR_DATA.PreferredSlmAllocationSize` (`PREF_SLM_ALLOCATION_SIZE`,
-/// whose values differ between Gen12.5 and Xe2).
+/// Encode per-DSS `INTERFACE_DESCRIPTOR_DATA.PreferredSlmAllocationSize`
+/// (`PREF_SLM_ALLOCATION_SIZE`, whose values differ between Gen12.5 and Xe2), sizing total
+/// SLM across concurrent workgroups per Xe-core matching Intel NEO/Mesa occupancy rules.
 #[must_use]
-pub const fn encode_preferred_slm_size(gen: XeGen, slm_bytes: u32) -> u32 {
+pub const fn encode_preferred_slm_size(gen: XeGen, slm_bytes: u32, threads_per_wg: u32) -> u32 {
     use xe2::pref_slm_allocation_size as x2;
+    if slm_bytes == 0 {
+        return match gen {
+            XeGen::Gen125 => 0,
+            XeGen::Xe2 => x2::SLM_ENCODES_0K,
+        };
+    }
+    let t = if threads_per_wg == 0 {
+        1
+    } else {
+        threads_per_wg
+    };
+    let max_threads = match gen {
+        XeGen::Gen125 => 128,
+        XeGen::Xe2 => 64,
+    };
+    let raw_wgs = max_threads / t;
+    let wgs_per_dss = if raw_wgs < 1 {
+        1
+    } else if raw_wgs > 16 {
+        16
+    } else {
+        raw_wgs
+    };
+    let desired = slm_bytes.saturating_mul(wgs_per_dss);
     match gen {
-        XeGen::Gen125 => {
-            if slm_bytes == 0 {
-                0
-            } else if slm_bytes <= 16384 {
-                pref_slm_allocation_size::SLM_ENCODES_16K
-            } else if slm_bytes <= 32768 {
-                pref_slm_allocation_size::SLM_ENCODES_32K
-            } else {
-                pref_slm_allocation_size::SLM_ENCODES_64K
-            }
-        }
-        XeGen::Xe2 => match slm_bytes.div_ceil(16 * 1024) {
+        XeGen::Gen125 => match desired.div_ceil(16 * 1024) {
+            0..=1 => pref_slm_allocation_size::SLM_ENCODES_16K,
+            2 => pref_slm_allocation_size::SLM_ENCODES_32K,
+            3..=4 => pref_slm_allocation_size::SLM_ENCODES_64K,
+            5..=6 => pref_slm_allocation_size::SLM_ENCODES_96K,
+            _ => pref_slm_allocation_size::SLM_ENCODES_128K,
+        },
+        XeGen::Xe2 => match desired.div_ceil(16 * 1024) {
             0 => x2::SLM_ENCODES_0K,
             1 => x2::SLM_ENCODES_16K,
             2 => x2::SLM_ENCODES_32K,
@@ -929,7 +950,7 @@ pub(crate) fn encode_compute_walker_with_timestamp(
         slm_size: encode_slm_size(gen, env.slm_size),
         barrier_count: env.barrier_count,
         tg_dispatch_size,
-        preferred_slm: encode_preferred_slm_size(gen, env.slm_size),
+        preferred_slm: encode_preferred_slm_size(gen, env.slm_size, payload.threads_per_wg),
         mocs_wb: mocs_field(gen.mocs_wb()),
         inline_data: payload.inline_data,
     }
@@ -1689,17 +1710,22 @@ kernels:
         assert_eq!(encode_slm_size(XeGen::Gen125, 0), 0);
         assert_eq!(encode_slm_size(XeGen::Gen125, 2048), 2);
         assert_eq!(encode_slm_size(XeGen::Gen125, 33792), 7);
-        assert_eq!(encode_preferred_slm_size(XeGen::Gen125, 0), 0);
+        assert_eq!(encode_preferred_slm_size(XeGen::Gen125, 0, 32), 0);
         assert_eq!(
-            encode_preferred_slm_size(XeGen::Gen125, 33792),
+            encode_preferred_slm_size(XeGen::Gen125, 33792, 128),
             pref_slm_allocation_size::SLM_ENCODES_64K
+        );
+        assert_eq!(
+            encode_preferred_slm_size(XeGen::Gen125, 32 * 1024, 32),
+            pref_slm_allocation_size::SLM_ENCODES_128K
         );
         assert_eq!(encode_slm_size(XeGen::Gen125, 96 * 1024), 7);
         assert_eq!(encode_slm_size(XeGen::Xe2, 96 * 1024), 10);
         assert_eq!(encode_slm_size(XeGen::Xe2, 33792), 7);
-        assert_eq!(encode_preferred_slm_size(XeGen::Xe2, 0), 0);
-        assert_eq!(encode_preferred_slm_size(XeGen::Xe2, 33792), 3);
-        assert_eq!(encode_preferred_slm_size(XeGen::Xe2, 100 * 1024), 5);
+        assert_eq!(encode_preferred_slm_size(XeGen::Xe2, 0, 32), 0);
+        assert_eq!(encode_preferred_slm_size(XeGen::Xe2, 33792, 64), 3);
+        assert_eq!(encode_preferred_slm_size(XeGen::Xe2, 32 * 1024, 16), 5);
+        assert_eq!(encode_preferred_slm_size(XeGen::Xe2, 100 * 1024, 64), 5);
         assert_eq!(encode_barrier_count(0), 0);
         assert_eq!(encode_barrier_count(1), 1);
         assert_eq!(encode_walker_simd(1), ComputeWalkerBody::SIMD_SIZE_SIMD32);

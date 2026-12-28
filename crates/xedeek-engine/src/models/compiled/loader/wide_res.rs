@@ -1,5 +1,5 @@
 //! Streaming two-pass Safetensors loader for WideResidual (`NemoChonk`) models with parallel
-//! `BF16 -> Q8_0` repacking, bounded CPU/PCIe pipeline overlap, `MemoryClass::StreamingWeight`
+//! `BF16 -> Q8_0` repacking, bounded CPU/PCIe pipeline overlap, `MemoryClass::L3ResidentState`
 //! arena, auto-sized native `MXFP4_G32` hot VRAM pool, and zero-dequant host RAM cold store.
 
 use bytemuck::cast_slice;
@@ -965,9 +965,10 @@ pub(super) fn load_wide_res_parts(
     }
     let (mut cold_opts, mut mtp_cold): (Vec<Option<OwnedLayerExperts>>, Option<OwnedLayerExperts>) =
         ((0..dims.num_moe).map(|_| None).collect(), None);
+    // Keep dual-phase prefill+decode weights L3-cacheable (`PAT=0 WB + 2 MiB`) for prefill broadcast.
     let (workers, arena) = (
         cold_load_worker_count(),
-        DeviceArena::new_with_class(MemoryClass::StreamingWeight),
+        DeviceArena::new_with_class(MemoryClass::L3ResidentState),
     );
     let tp = run_two_pass(lc.ctx, list, arena, Some(lc.src), (1, 1), |p| {
         let nl = lc.plan.layers.len();

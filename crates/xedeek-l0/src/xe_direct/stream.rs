@@ -287,19 +287,11 @@ impl XeStreamQueue {
         let mut cmd = std::mem::take(&mut self.cmd_scratch);
         cmd.clear();
         if self.last_submitted.is_some_and(|e| e != engine) {
-            if self.home == XeEngine::Ccs && engine == XeEngine::Bcs {
-                // Drain our CCS queue on CPU instead of parking the shared physical BCS0
-                // engine in a `MI_SEMAPHORE_WAIT(CCS)` spin that starves dedicated copy lists.
-                if let Some(ccs) = self.ccs.as_ref() {
-                    ccs.wait_idle()?;
-                }
-            } else {
-                let wait = XeWait {
-                    vram_va: self.handoff.gpu_va(),
-                    value: self.handoff_seq,
-                };
-                encode_wait(self.gen(), engine, &wait, &mut cmd);
-            }
+            let wait = XeWait {
+                vram_va: self.handoff.gpu_va(),
+                value: self.handoff_seq,
+            };
+            encode_wait(self.gen(), engine, &wait, &mut cmd);
         }
         let mut ioh = std::mem::take(&mut self.ioh_scratch);
         ioh.clear();

@@ -618,7 +618,9 @@ pub(super) fn load_dhc_parts(
     };
     let (embed_key, lm_key) = embed_and_lm_keys(loader, cfg)?;
     let lm_prefix = lm_key.unwrap_or(embed_key).trim_end_matches(".weight");
-    let arena_init = DeviceArena::for_device_with_class(lc.ctx, MemoryClass::StreamingWeight);
+    // Keep dual-phase prefill+decode weight arena L3-cacheable (`PAT=0 WB + 2 MiB`): Arc A770
+    // measurements showed `PAT=3 UC` breaks multi-Xe-core L3 weight broadcast on `pp512` (-37%).
+    let arena_init = DeviceArena::for_device_with_class(lc.ctx, MemoryClass::L3ResidentState);
     let tp = run_two_pass(
         lc.ctx,
         list,
