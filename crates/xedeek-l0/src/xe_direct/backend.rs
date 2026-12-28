@@ -210,12 +210,15 @@ impl XeDirectStats {
             return None;
         }
         Some(format!(
-            "=== xe_direct hardware packet stats (XEDEEK_XE_DIRECT_STATS=1) ===\n\
+            "=== xe_direct hardware packet stats (XEDEEK_XE_DIRECT_STATS=1; A1_defer_barrier={} A2_ioh_wb={} A3_stage16k={}) ===\n\
              ccs_sysmem_read_invalidate: total={sys_tot} (reads_host_svm={svm}, bcs_write_epoch={bcs_ep}, h2d_sysmem={h2d_sys})\n\
              ccs_full_flush: {full_flush} | append_barrier: {bar} (with_signal={bar_sig}) | compute_walkers: {walkers}\n\
              ccs_mode_packets: preamble={pre}, pipeline_select={pipe_sel}, state_compute_mode={scm}, cfe_state={cfe}\n\
              ring: submits={r_sub}, wraps={r_wrap}, parks={r_park}, rearms={r_rearm}, dc_flush_tails={r_dc}\n\
-             transfers: h2d_vram_staged={h2d_stg}, h2d_inline_sdi={h2d_sdi}, d2h_st_uc={d2h_uc}, bcs_submits={bcs_sub}"
+             transfers: h2d_vram_staged={h2d_stg}, h2d_inline_sdi={h2d_sdi}, d2h_st_uc={d2h_uc}, bcs_submits={bcs_sub}",
+            u8::from(ab_defer_barrier_enabled()),
+            u8::from(ab_ioh_wb_enabled()),
+            u8::from(ab_stage16k_enabled()),
         ))
     }
 }
@@ -231,6 +234,41 @@ pub(crate) fn parse_stats_enabled(raw: Option<&str>) -> bool {
                 || v.eq_ignore_ascii_case("on")
                 || v.eq_ignore_ascii_case("yes")
     )
+}
+
+pub(crate) fn parse_flag_default_on(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim),
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no")
+    )
+}
+
+#[inline]
+pub(crate) fn ab_defer_barrier_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_flag_default_on(std::env::var("XEDEEK_AB_DEFER_BARRIER").ok().as_deref())
+    })
+}
+
+#[inline]
+pub(crate) fn ab_ioh_wb_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_flag_default_on(std::env::var("XEDEEK_AB_IOH_WB").ok().as_deref())
+    })
+}
+
+#[inline]
+pub(crate) fn ab_stage16k_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_flag_default_on(std::env::var("XEDEEK_AB_STAGE16K").ok().as_deref())
+    })
 }
 
 #[inline]
@@ -454,6 +492,10 @@ mod tests {
         assert!(!parse_stats_enabled(Some("false")));
         assert!(parse_stats_enabled(Some("1")));
         assert!(parse_stats_enabled(Some("TRUE")));
+        assert!(parse_flag_default_on(None));
+        assert!(parse_flag_default_on(Some("1")));
+        assert!(!parse_flag_default_on(Some("0")));
+        assert!(!parse_flag_default_on(Some("off")));
 
         let stats = XeDirectStats::new();
         assert!(stats.take_summary().is_none());

@@ -63,10 +63,14 @@ const BLIT_DWORDS: usize = 22;
 pub(crate) const INLINE_CCS_FILL_MAX_BYTES: usize = 256;
 /// Tiny 4B-aligned H2D writes (`<= 256 B`) stay inline via `MI_STORE_DATA_IMM`.
 const INLINE_CCS_H2D_MAX_BYTES: usize = 256;
-/// Medium 4B-aligned H2D writes (`257..=4096 B`, covering per-layer MoE cold-expert outputs)
-/// stage into the current ring slot's `PAT = UC` WC VRAM slice and copy VRAM->VRAM via
-/// `CaptureAuxSlice`, avoiding both 512x SDI CS bloat and Host SYSMEM `flush_llc`.
+/// Medium 4B-aligned H2D writes (`257..=4096 B`, baseline R2) stage into the current ring
+/// slot's WC VRAM slice and copy VRAM->VRAM via `CaptureAuxSlice`.
 const STAGED_CCS_H2D_MAX_BYTES: usize = 4096;
+/// Chunked staged H2D cap (`64 KiB`, in `<= 16 KiB` ring-slot pieces) eliminating per-token
+/// `16 KiB` embedding `ccs_sysmem_read_invalidate` (`flush_llc`) when `XEDEEK_AB_STAGE16K=1`.
+const STAGED_CCS_H2D_CHUNKED_MAX_BYTES: usize = 64 * 1024;
+/// IOH reservation for `CaptureAuxSlice` launch inside staged H2D (covers Gen12.5 320 B & Xe2 576 B).
+const STAGED_CCS_H2D_IOH_RESERVE: usize = 1024;
 /// Tiny 4B-aligned D2H/D2D copies (and `< 256 B` tails after CCS kernel copy) use
 /// `MI_COPY_MEM_MEM` on CCS; larger aligned copies use the 256B-streaming ESIMD copy kernel.
 const INLINE_CCS_COPY_MAX_BYTES: usize = 256;
@@ -428,6 +432,13 @@ impl XeStreamQueue {
         })
     }
 
+    /// Returns `true` when `barrier(Some(signal), _)` should stay batched inside the open CCS
+    /// persistent ring slot and flush lazily only if a host or cross-stream waiter observes it.
+    pub(crate) fn defer_barrier_signal_flush(&self) -> bool {
+        let engine = self.open.as_ref().map_or(self.home, |b| b.engine);
+        self.use_ccs_ring && engine == XeEngine::Ccs && super::backend::ab_defer_barrier_enabled()
+    }
+
     fn gen(&self) -> XeGen {
         self.device.info().gen
     }
@@ -556,7 +567,7 @@ impl XeStreamQueue {
                     ioh_base,
                     ring_slot_ioh_offset(slot),
                     ring_slot_stage_offset(slot),
-                    true,
+                    !super::backend::ab_ioh_wb_enabled(),
                 )
             } else {
                 // Prefer reusing the most recently used slot when already retired so consecutive
@@ -894,24 +905,48 @@ impl XeStreamQueue {
             }
             return Ok(());
         }
+        let max_staged = if super::backend::ab_stage16k_enabled() {
+            STAGED_CCS_H2D_CHUNKED_MAX_BYTES
+        } else {
+            STAGED_CCS_H2D_MAX_BYTES
+        };
         let staged_vram_h2d = on_ccs
             && self.use_ccs_ring
             && len > INLINE_CCS_H2D_MAX_BYTES
-            && len <= STAGED_CCS_H2D_MAX_BYTES
+            && len <= max_staged
             && dst.0.is_multiple_of(64)
             && len.is_multiple_of(4)
             && self.ccs_copy_kernel().is_some();
         if staged_vram_h2d {
-            super::backend::record_stat(|s| &s.h2d_vram_staged);
-            // Reserve CMD + IOH + stage capacity up front so `self.copy` never rotates slots
-            // after computing `stage_va`.
-            let need_dw = LAUNCH_DWORDS + 360 + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS;
-            let need_stage = len.next_multiple_of(64);
-            let stage_va = {
-                let b = self.begin_with_stage(XeEngine::Ccs, need_dw, 256, need_stage)?;
-                b.push_h2d_stage(src_bytes)
-            };
-            return self.copy(dst, (stage_va, XeBufferPlacement::Vram), len, signal, wait);
+            let mut off = 0usize;
+            while off < len {
+                let piece = (len - off).min(RING_SLOT_STAGE_BYTES);
+                let (is_first, is_last) = (off == 0, off + piece == len);
+                let need_dw = LAUNCH_DWORDS
+                    + 360
+                    + if is_first { wait.len() * WAIT_DWORDS } else { 0 }
+                    + if is_last { SIGNAL_DWORDS } else { 0 };
+                // Reserve CMD + IOH + stage up front so `self.copy` never rotates slots after `stage_va`.
+                let stage_va = {
+                    let b = self.begin_with_stage(
+                        XeEngine::Ccs,
+                        need_dw,
+                        STAGED_CCS_H2D_IOH_RESERVE,
+                        piece.next_multiple_of(64),
+                    )?;
+                    b.push_h2d_stage(&src_bytes[off..off + piece])
+                };
+                super::backend::record_stat(|s| &s.h2d_vram_staged);
+                self.copy(
+                    (dst.0 + off as u64, dst.1),
+                    (stage_va, XeBufferPlacement::Vram),
+                    piece,
+                    if is_last { signal } else { None },
+                    if is_first { wait } else { &[] },
+                )?;
+                off += piece;
+            }
+            return Ok(());
         }
         self.copy(dst, src, len, signal, wait)
     }

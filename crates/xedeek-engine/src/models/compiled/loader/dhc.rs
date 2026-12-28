@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytemuck::cast_slice;
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_core::{MemoryClass, ModelConfig, TensorDType};
+use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_cpu_moe::{fs_available_bytes, host_mem_available_bytes};
 use xedeek_hf::mflashkv::MFlashKvOverlay;
 use xedeek_hf::{
@@ -618,9 +618,8 @@ pub(super) fn load_dhc_parts(
     };
     let (embed_key, lm_key) = embed_and_lm_keys(loader, cfg)?;
     let lm_prefix = lm_key.unwrap_or(embed_key).trim_end_matches(".weight");
-    // Keep dual-phase prefill+decode weight arena L3-cacheable (`PAT=0 WB + 2 MiB`): Arc A770
-    // measurements showed `PAT=3 UC` breaks multi-Xe-core L3 weight broadcast on `pp512` (-37%).
-    let arena_init = DeviceArena::for_device_with_class(lc.ctx, MemoryClass::L3ResidentState);
+    // Default `L3ResidentState` (`PAT=0 WB + 2 MiB`); `XEDEEK_AB_STREAM_WEIGHT=1` tests `StreamingWeight`.
+    let arena_init = DeviceArena::for_device_with_class(lc.ctx, super::weight_arena_class());
     let tp = run_two_pass(
         lc.ctx,
         list,

@@ -215,7 +215,7 @@ pub fn encode_ring_ccs_preamble(
             disable_eu_fusion,
         },
         CcsCachePolicy::InvalidateAll,
-        true,
+        !super::backend::ab_ioh_wb_enabled(),
         out,
     );
 }
@@ -776,10 +776,15 @@ impl XePersistentRing {
         }
         let gen = device.info().gen;
         let pat_uc = device.info().pat().uc;
+        let ring_pat = if super::backend::ab_ioh_wb_enabled() {
+            device.info().pat().wb
+        } else {
+            pat_uc
+        };
         let ring_bo = XeBuffer::alloc_vram_with_options(
             device,
             RING_BO_BYTES,
-            pat_uc,
+            ring_pat,
             VRAM_ALIGN_2MIB,
             true,
             true,

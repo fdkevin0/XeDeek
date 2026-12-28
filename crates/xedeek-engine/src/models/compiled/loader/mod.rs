@@ -8,6 +8,7 @@ mod weights;
 pub(crate) mod wide_res;
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use xedeek_core::arch::{EngineRoute, ModelPlan, ResidualSpec};
@@ -62,6 +63,24 @@ const STD_KERNEL_UNITS: &[KernelUnit] = &[
     KernelUnit::Mxfp4,
     KernelUnit::Gqa64Sink,
 ];
+
+pub(super) fn weight_arena_class() -> MemoryClass {
+    static STREAM_WEIGHT: OnceLock<bool> = OnceLock::new();
+    let stream = *STREAM_WEIGHT.get_or_init(|| {
+        std::env::var("XEDEEK_AB_STREAM_WEIGHT").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1"
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("yes")
+        })
+    });
+    if stream {
+        MemoryClass::StreamingWeight
+    } else {
+        MemoryClass::L3ResidentState
+    }
+}
 
 pub(super) fn lin_bytes(dt: TensorDType, rows: usize, cols: usize) -> (usize, usize) {
     let q = WeightQuant::from_tensor_dtype(dt).unwrap_or(WeightQuant::W4A16G128);

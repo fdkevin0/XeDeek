@@ -244,15 +244,18 @@ impl Event {
         &self,
         skip: Option<&Arc<Mutex<XeStreamQueue>>>,
     ) -> L0Result<()> {
-        let Some(weak) = self.xe_producer.borrow_mut().take() else {
-            return Ok(());
+        let stream_opt = {
+            let guard = self.xe_producer.borrow();
+            guard.as_ref().and_then(Weak::upgrade)
         };
-        let Some(stream) = weak.upgrade() else {
+        let Some(stream) = stream_opt else {
+            *self.xe_producer.borrow_mut() = None;
             return Ok(());
         };
         if skip.is_some_and(|s| Arc::ptr_eq(s, &stream)) {
             return Ok(());
         }
+        *self.xe_producer.borrow_mut() = None;
         let res = stream
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
