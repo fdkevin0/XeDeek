@@ -16,12 +16,12 @@ use crate::error::{L0Error, L0Result};
 use super::device::{align_up, XeDevice, XeGen, DEFAULT_WAIT_TIMEOUT_NS};
 use super::dispatch::{
     encode_ccs_mode_switch, encode_ccs_preamble, encode_compute_walker_with_sync,
-    encode_fence_and_end, pack_kernel_payload, walker_inline_data_byte_offset, XeFencePage,
-    XeKernelArg,
+    encode_fence_and_end, is_fused_eu_disabled_for_dpas, pack_kernel_payload,
+    walker_inline_data_byte_offset, XeFencePage, XeKernelArg,
 };
 use super::heap::{InstructionHeap, LoadedKernel};
 use super::mem::XeBuffer;
-use super::packets_gen::{MiBatchBufferEnd, MiStoreDataImm, PipeControl};
+use super::packets_gen::{MiBatchBufferEnd, MiCopyMemMem, MiStoreDataImm, PipeControl};
 use super::sync::encode_ccs_full_flush;
 
 /// 64-byte alignment for IOH payloads and command buffer entry points.
@@ -147,28 +147,47 @@ fn locate_cross_thread(
     })
 }
 
-fn encode_qword_stores_ccs(
+fn encode_imm_stores_ccs(
     dst_gpu_va: u64,
     byte_len: usize,
-    mut qword_at: impl FnMut(usize) -> u64,
+    mut dword_at: impl FnMut(usize) -> u32,
     out: &mut Vec<u32>,
 ) -> L0Result<()> {
-    if byte_len == 0 || !byte_len.is_multiple_of(8) || !dst_gpu_va.is_multiple_of(8) {
+    if byte_len == 0 || !byte_len.is_multiple_of(4) || !dst_gpu_va.is_multiple_of(4) {
         return Err(L0Error::InvalidArgument(format!(
-            "inline CCS store requires non-zero 8-byte aligned va=0x{dst_gpu_va:x}, len={byte_len}"
+            "inline CCS store requires non-zero 4-byte aligned va=0x{dst_gpu_va:x}, len={byte_len}"
         )));
     }
-    let qwords = byte_len / 8;
-    for q in 0..qwords {
-        MiStoreDataImm {
-            dword_length: 3,
-            force_write_completion_check: q + 1 == qwords,
-            store_qword: 1,
-            address: dst_gpu_va + (q as u64) * 8,
-            immediate_data: qword_at(q),
-            ..Default::default()
+    let mut off = 0usize;
+    while off < byte_len {
+        let addr = dst_gpu_va + off as u64;
+        let can_qword = addr.is_multiple_of(8) && (byte_len - off) >= 8;
+        let step = if can_qword { 8 } else { 4 };
+        let is_last = off + step == byte_len;
+        if can_qword {
+            let lo = u64::from(dword_at(off));
+            let hi = u64::from(dword_at(off + 4));
+            MiStoreDataImm {
+                dword_length: 3,
+                force_write_completion_check: is_last,
+                store_qword: 1,
+                address: addr,
+                immediate_data: lo | (hi << 32),
+                ..Default::default()
+            }
+            .emit(out);
+        } else {
+            MiStoreDataImm {
+                dword_length: 2,
+                force_write_completion_check: is_last,
+                store_qword: 0,
+                address: addr,
+                immediate_data: u64::from(dword_at(off)),
+                ..Default::default()
+            }
+            .emit(out);
         }
-        .emit(out);
+        off += step;
     }
     PipeControl {
         hdc_pipeline_flush_enable: true,
@@ -181,25 +200,70 @@ fn encode_qword_stores_ccs(
     Ok(())
 }
 
-/// Encode inline GPU zero-fill of `[dst_gpu_va, dst_gpu_va + byte_len)` using QWord
+/// Encode inline GPU zero-fill of `[dst_gpu_va, dst_gpu_va + byte_len)` using QWord/DWord
 /// `MI_STORE_DATA_IMM` packets followed by a `PIPE_CONTROL` flush + CS stall.
 pub fn encode_zero_fill_ccs(dst_gpu_va: u64, byte_len: usize, out: &mut Vec<u32>) -> L0Result<()> {
-    encode_qword_stores_ccs(dst_gpu_va, byte_len, |_| 0, out)
+    encode_imm_stores_ccs(dst_gpu_va, byte_len, |_| 0, out)
 }
 
 /// Encode inline GPU H2D write of `data` into `[dst_gpu_va, dst_gpu_va + data.len())` on CCS
-/// using QWord `MI_STORE_DATA_IMM` packets followed by a `PIPE_CONTROL` flush + CS stall.
+/// using QWord/DWord `MI_STORE_DATA_IMM` packets followed by a `PIPE_CONTROL` flush + CS stall.
 pub(crate) fn encode_inline_write_ccs(
     dst_gpu_va: u64,
     data: &[u8],
     out: &mut Vec<u32>,
 ) -> L0Result<()> {
-    encode_qword_stores_ccs(
+    encode_imm_stores_ccs(
         dst_gpu_va,
         data.len(),
-        |q| u64::from_le_bytes(data[q * 8..q * 8 + 8].try_into().unwrap_or([0; 8])),
+        |off| u32::from_le_bytes(data[off..off + 4].try_into().unwrap_or([0; 4])),
         out,
     )
+}
+
+/// Encode an inline CCS `MI_COPY_MEM_MEM` copy of `[src_gpu_va, src_gpu_va + byte_len)` to
+/// `[dst_gpu_va, dst_gpu_va + byte_len)` (4-byte aligned), avoiding a `CCS -> BCS0` engine
+/// switch and full LLC flush for small D2H/D2D transfers.
+pub(crate) fn encode_mem_copy_ccs(
+    src_gpu_va: u64,
+    dst_gpu_va: u64,
+    byte_len: usize,
+    dst_is_vram: bool,
+    out: &mut Vec<u32>,
+) -> L0Result<()> {
+    if byte_len == 0
+        || !byte_len.is_multiple_of(4)
+        || !src_gpu_va.is_multiple_of(4)
+        || !dst_gpu_va.is_multiple_of(4)
+    {
+        return Err(L0Error::InvalidArgument(format!(
+            "inline CCS copy requires non-zero 4-byte aligned src=0x{src_gpu_va:x}, \
+             dst=0x{dst_gpu_va:x}, len={byte_len}"
+        )));
+    }
+    // Flush untyped data port / L1 / DC + CS stall so CS `MI_COPY_MEM_MEM` observes recent EU
+    // writes without flushing the entire 16 MiB L3 to GDDR6.
+    PipeControl {
+        hdc_pipeline_flush_enable: true,
+        untyped_data_port_cache_flush_enable: true,
+        dc_flush_enable: true,
+        command_streamer_stall_enable: true,
+        ..Default::default()
+    }
+    .emit(out);
+    for off in (0..byte_len).step_by(4) {
+        let o = off as u64;
+        MiCopyMemMem {
+            destination_memory_address: dst_gpu_va + o,
+            source_memory_address: src_gpu_va + o,
+            ..Default::default()
+        }
+        .emit(out);
+    }
+    if dst_is_vram {
+        encode_post_patch_barrier(out);
+    }
+    Ok(())
 }
 
 /// Encode a `PIPE_CONTROL` barrier that stalls the command streamer and invalidates
@@ -331,10 +395,8 @@ impl XePrebakedBuilder {
         self.ioh_bytes.resize(aligned_end, 0);
 
         let env = &kernel.ze_info.execution_env;
-        // Once EU fusion is disabled in `CFE_STATE`, keep it latched for the rest of the batch
-        // so we never pay mid-batch `CFE_STATE` front-end drains toggling fusion back on.
         let disable_eu_fusion = env.require_disable_eufusion
-            || self.last_state.is_some_and(|prev| prev.disable_eu_fusion);
+            || is_fused_eu_disabled_for_dpas(self.gen, env.has_dpas, group_size, group_count);
         let state = RecordedCcsState {
             has_dpas: env.has_dpas,
             large_grf: env.grf_count > 128,

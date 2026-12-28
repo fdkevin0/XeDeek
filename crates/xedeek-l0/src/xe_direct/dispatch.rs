@@ -705,13 +705,41 @@ pub fn encode_ccs_preamble(
     disable_eu_fusion: bool,
     out: &mut Vec<u32>,
 ) {
+    encode_ccs_batch_preamble(
+        gen,
+        instruction_base_va,
+        indirect_base_va,
+        has_dpas,
+        large_grf,
+        disable_eu_fusion,
+        true,
+        out,
+    );
+}
+
+/// Encode CCS compute pipeline state preamble, optionally skipping instruction/texture/constant
+/// cache invalidation on consecutive CCS batches that share the immutable instruction heap.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hardware CCS preamble packet encoder"
+)]
+pub(crate) fn encode_ccs_batch_preamble(
+    gen: XeGen,
+    instruction_base_va: u64,
+    indirect_base_va: u64,
+    has_dpas: bool,
+    large_grf: bool,
+    disable_eu_fusion: bool,
+    invalidate_caches: bool,
+    out: &mut Vec<u32>,
+) {
     PipeControl {
         command_streamer_stall_enable: true,
-        instruction_cache_invalidate_enable: true,
+        instruction_cache_invalidate_enable: invalidate_caches,
         state_cache_invalidation_enable: true,
-        constant_cache_invalidation_enable: true,
-        texture_cache_invalidation_enable: true,
-        dc_flush_enable: true,
+        constant_cache_invalidation_enable: invalidate_caches,
+        texture_cache_invalidation_enable: invalidate_caches,
+        dc_flush_enable: invalidate_caches,
         ..Default::default()
     }
     .emit(out);
@@ -737,10 +765,10 @@ pub fn encode_ccs_preamble(
         indirect_object_base_address: indirect_base_va,
         indirect_object_buffer_size_modify_enable: true,
         indirect_object_buffer_size: 0x000f_ffff,
-        instruction_base_address_modify_enable: true,
+        instruction_base_address_modify_enable: invalidate_caches,
         instruction_mocs: mocs_wb,
         instruction_base_address: instruction_base_va,
-        instruction_buffer_size_modify_enable: true,
+        instruction_buffer_size_modify_enable: invalidate_caches,
         instruction_buffer_size: 0x000f_ffff,
         bindless_surface_state_mocs: mocs_wb,
         bindless_sampler_state_mocs: mocs_wb,
@@ -808,21 +836,42 @@ fn encode_state_compute_mode(gen: XeGen, large_grf: bool, out: &mut Vec<u32>) {
     }
 }
 
+/// Gen12.5 (DG2) DPAS EU-fusion hardware rule (Intel NEO `os_agnostic_product_helper_dg2.inl`):
+/// disable EU fusion for DPAS kernels only when local workgroup size is odd (`> 1`), or when
+/// `lws == 1` and `group_count[0]` is odd.
+#[must_use]
+pub(crate) const fn is_fused_eu_disabled_for_dpas(
+    gen: XeGen,
+    has_dpas: bool,
+    group_size: [u32; 3],
+    group_count: [u32; 3],
+) -> bool {
+    if !matches!(gen, XeGen::Gen125) || !has_dpas {
+        return false;
+    }
+    let lws = (group_size[0] as u64) * (group_size[1] as u64) * (group_size[2] as u64);
+    if lws > 1 {
+        (lws & 1) != 0
+    } else {
+        (group_count[0] & 1) != 0
+    }
+}
+
 fn encode_cfe_state(gen: XeGen, disable_eu_fusion: bool, out: &mut Vec<u32>) {
     match gen {
         XeGen::Gen125 => CfeState {
             number_of_walkers: 1,
             // On Gen12.5 (DG2), `Fused EU Dispatch = true` disables EU fusion (Intel NEO preamble_xe_hpg_core.cpp).
             fused_eu_dispatch: disable_eu_fusion,
-            over_dispatch_control: CfeState::OVER_DISPATCH_CONTROL_OVER_DISPATCH_NONE,
-            maximum_number_of_threads: DG2_MAX_HARDWARE_THREADS,
+            over_dispatch_control: CfeState::OVER_DISPATCH_CONTROL_OVER_DISPATCH_NORMAL,
+            maximum_number_of_threads: DG2_MAX_HARDWARE_THREADS - 1,
             ..Default::default()
         }
         .emit(out),
         // Xe2 has no EU fusion, so `disable_eu_fusion` has nothing to toggle.
         XeGen::Xe2 => xe2::CfeState {
-            over_dispatch_control: xe2::CfeState::OVER_DISPATCH_CONTROL_OVER_DISPATCH_NONE,
-            maximum_number_of_threads: BMG_G21_MAX_HARDWARE_THREADS,
+            over_dispatch_control: xe2::CfeState::OVER_DISPATCH_CONTROL_OVER_DISPATCH_NORMAL,
+            maximum_number_of_threads: BMG_G21_MAX_HARDWARE_THREADS - 1,
             ..Default::default()
         }
         .emit(out),

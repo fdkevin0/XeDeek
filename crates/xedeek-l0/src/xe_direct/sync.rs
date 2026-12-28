@@ -6,6 +6,7 @@
 //! per-event target value, so a host `reset()` never races an in-flight GPU write.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::error::{L0Error, L0Result};
 
@@ -21,6 +22,10 @@ const TS_START_OFFSET: u64 = 8;
 const TS_END_OFFSET: u64 = 16;
 /// Host wait timeout before reporting a hung GPU (`WAIT_USER_FENCE`).
 pub(crate) const XE_HOST_WAIT_TIMEOUT_NS: i64 = 30_000_000_000;
+/// Bounded userspace spin before falling back to `DRM_IOCTL_XE_WAIT_USER_FENCE` (avoids
+/// ~30–40 us GuC IRQ + kernel scheduler wakeup jitter on per-layer decode syncs while still
+/// sleeping with 0% CPU during long prefill batches).
+const EVENT_HOST_SPIN_BUDGET: Duration = Duration::from_millis(2);
 
 /// GPU engine class a command is encoded for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,11 +126,22 @@ impl XeEventSlots {
         ))
     }
 
-    /// Block in `DRM_IOCTL_XE_WAIT_USER_FENCE` until slot `index` reaches `value`.
+    /// Spin briefly on the host-coherent fence word, then block in `DRM_IOCTL_XE_WAIT_USER_FENCE`
+    /// until slot `index` reaches `value`.
     ///
     /// Every submitted batch carries a KMD user fence whose completion wakes all waiters, so a
     /// GPU `MI_STORE_DATA_IMM` into this slot is observed once its batch retires.
     pub(crate) fn wait_host(&self, index: u32, value: u64) -> L0Result<()> {
+        let start = Instant::now();
+        loop {
+            if self.host_value(index) >= value {
+                return Ok(());
+            }
+            if start.elapsed() >= EVENT_HOST_SPIN_BUDGET {
+                break;
+            }
+            std::hint::spin_loop();
+        }
         let addr = std::ptr::from_ref(self.host_word(index, 0)) as u64;
         // SAFETY: `addr` points into the CPU-mapped host BO owned by `self` for the whole call.
         unsafe {
@@ -206,18 +222,6 @@ pub(crate) fn encode_signal_stores(
             }
         }
     }
-}
-
-/// Encode an end-of-work flush to memory followed by writes of `value` into `vram_va` and
-/// (optionally) `host_va`.
-pub(crate) fn encode_flush_and_store(
-    engine: XeEngine,
-    vram_va: u64,
-    host_va: Option<u64>,
-    value: u64,
-    out: &mut Vec<u32>,
-) {
-    encode_signal_stores(engine, vram_va, host_va, value, true, out);
 }
 
 /// Encode an event signal (end timestamp if profiled, then flush + fence writes).

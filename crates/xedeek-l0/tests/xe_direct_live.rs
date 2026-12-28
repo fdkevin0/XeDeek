@@ -11,8 +11,8 @@ use xedeek_l0::xe_direct::{
 };
 use xedeek_l0::{
     f16_bits_to_f32, f32_to_f16_bits, resolve_kernels_path, resolve_pack_path, splitmix64,
-    DeviceBuffer, GpuBackendSelection, GroupCount, GroupSize, L0Context, L0Runtime, LaunchArgs,
-    Module, MoeRouter512Stage2Params, ZebinPack,
+    DeviceBuffer, GpuBackendSelection, GroupCount, GroupSize, KernelCatalog, L0Context, L0Runtime,
+    LaunchArgs, Module, MoeRouter512Stage2Params, PinnedHostBuffer, W4a16G32AsymKernels, ZebinPack,
 };
 
 const RESIDUAL_ADD_NEEDLE: &str =
@@ -779,5 +779,164 @@ fn run_step5_zero_umd_child_if_requested() {
         "[Step 5 child PASS] 0 libze_loader, 0 libze_intel_gpu in /proc/self/maps, \
          vram_used={} MiB",
         device.vram_used_bytes() / (1024 * 1024)
+    );
+}
+
+fn measure_prefill_gemm_and_d2h(selection: GpuBackendSelection) -> (f64, f64, Vec<u16>) {
+    let ctx = L0Context::new_with_backend(selection).expect("ctx");
+    let mut rt = L0Runtime::new(ctx.clone());
+    let catalog = KernelCatalog::load_from_dir(&ctx, &resolve_kernels_path()).expect("catalog");
+    let (m, n, k) = (512usize, 2048usize, 2048usize);
+    let mut d_x = DeviceBuffer::alloc(&ctx, m * k * 2, 64).expect("d_x");
+    let mut d_qw = DeviceBuffer::alloc(&ctx, n * (k / 2), 64).expect("d_qw");
+    let mut d_sm = DeviceBuffer::alloc(&ctx, n * (k / 32) * 4, 64).expect("d_sm");
+    let d_y = DeviceBuffer::alloc(&ctx, m * n * 2, 64).expect("d_y");
+    let mut d_a = DeviceBuffer::alloc(&ctx, 2048 * 2, 64).expect("d_a");
+    let mut d_b = DeviceBuffer::alloc(&ctx, 2048 * 2, 64).expect("d_b");
+    let mut d_out = DeviceBuffer::alloc(&ctx, 2048 * 2, 64).expect("d_out");
+    let mut h_40 = PinnedHostBuffer::alloc(&ctx, 64, 64).expect("h_40");
+    let mut h_4k = PinnedHostBuffer::alloc(&ctx, 4096, 64).expect("h_4k");
+    let a_vals = fill_f16_vec(2048, 0xABCD, 1.0);
+    let b_vals = fill_f16_vec(2048, 0x1234, 1.0);
+    let mut h_init = PinnedHostBuffer::alloc(&ctx, 4096, 64).expect("h_init");
+    h_init
+        .as_bytes_mut()
+        .copy_from_slice(&u16_slice_as_bytes(&a_vals));
+    rt.compute()
+        .unwrap()
+        .copy_h2d(&mut d_a, &h_init, 4096, None, &[])
+        .unwrap();
+    h_init
+        .as_bytes_mut()
+        .copy_from_slice(&u16_slice_as_bytes(&b_vals));
+    rt.compute()
+        .unwrap()
+        .copy_h2d(&mut d_b, &h_init, 4096, None, &[])
+        .unwrap();
+    rt.compute()
+        .unwrap()
+        .fill_zero(&mut d_x, None, &[])
+        .unwrap();
+    rt.compute()
+        .unwrap()
+        .fill_zero(&mut d_qw, None, &[])
+        .unwrap();
+    rt.compute()
+        .unwrap()
+        .fill_zero(&mut d_sm, None, &[])
+        .unwrap();
+    rt.compute().unwrap().synchronize().unwrap();
+
+    let w4 = W4a16G32AsymKernels::new(&catalog);
+    let misc = xedeek_l0::MiscKernels::new(&catalog);
+    let (da, dqw, dsm, dy) = (
+        d_x.device_addr(),
+        d_qw.device_addr(),
+        d_sm.device_addr(),
+        d_y.device_addr(),
+    );
+    // Warmup GPU clock to 2400 MHz before timing
+    for _ in 0..100 {
+        w4.w4a16_g32_asym_linear(
+            rt.compute().unwrap(),
+            da,
+            dqw,
+            dsm,
+            dy,
+            m as i32,
+            n as i32,
+            k as i32,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+    }
+    rt.compute().unwrap().synchronize().unwrap();
+    let t0 = Instant::now();
+    for _ in 0..50 {
+        w4.w4a16_g32_asym_linear(
+            rt.compute().unwrap(),
+            da,
+            dqw,
+            dsm,
+            dy,
+            m as i32,
+            n as i32,
+            k as i32,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+    }
+    rt.compute().unwrap().synchronize().unwrap();
+    let gemm_us = t0.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+    // Measure 800x back-to-back walkers in 1 batch (no syncs) — isolates per-walker PipeControl
+    let t_w = Instant::now();
+    for _ in 0..800 {
+        let cl = rt.compute().unwrap();
+        misc.residual_add_f16(
+            cl,
+            d_a.as_typed_ref().unwrap(),
+            d_b.as_typed_ref().unwrap(),
+            d_out.as_typed_mut().unwrap(),
+            1,
+            2048,
+            None,
+            &[],
+        )
+        .unwrap();
+    }
+    rt.compute().unwrap().synchronize().unwrap();
+    let walkers_800_us = t_w.elapsed().as_secs_f64() * 1e6;
+
+    // Warmup + measure 40x (residual_add + d2h40 + d2h4k + sync + h2d4k + residual_add) — exact tg128 layer
+    let t1 = Instant::now();
+    for _ in 0..40 {
+        let cl = rt.compute().unwrap();
+        misc.residual_add_f16(
+            cl,
+            d_a.as_typed_ref().unwrap(),
+            d_b.as_typed_ref().unwrap(),
+            d_out.as_typed_mut().unwrap(),
+            1,
+            2048,
+            None,
+            &[],
+        )
+        .unwrap();
+        cl.copy_d2h(&mut h_40, &d_out, 40, None, &[]).unwrap();
+        cl.copy_d2h(&mut h_4k, &d_out, 4096, None, &[]).unwrap();
+        cl.synchronize().unwrap();
+        cl.copy_h2d(&mut d_a, &h_init, 4096, None, &[]).unwrap();
+    }
+    rt.compute().unwrap().synchronize().unwrap();
+    let d2h_40_us = t1.elapsed().as_secs_f64() * 1e6;
+    eprintln!(
+        "  [{selection:?}] 800x_walkers={walkers_800_us:.1} us ({:.2} us/w) | 40x(add+d2h40+d2h4k+sync+h2d4k)={d2h_40_us:.1} us",
+        walkers_800_us / 800.0
+    );
+    let out_u16 = bytes_to_u16_vec(h_4k.as_bytes());
+    let out_40 = bytes_to_u16_vec(&h_40.as_bytes()[..40]);
+    assert_eq!(&out_u16[..20], &out_40[..20]);
+    rt.enter_idle().unwrap();
+    (gemm_us, d2h_40_us, out_u16)
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn xe_direct_prefill_gemm_and_inline_d2h_bench() {
+    let (l0_gemm, l0_d2h, l0_out) = measure_prefill_gemm_and_d2h(GpuBackendSelection::LevelZero);
+    let (xe_gemm, xe_d2h, xe_out) = measure_prefill_gemm_and_d2h(GpuBackendSelection::XeDirect);
+    assert_eq!(
+        xe_out, l0_out,
+        "Direct-xe inline CCS copy must be bit-exact vs L0"
+    );
+    eprintln!(
+        "[DG2 bench] W4A16_G32 M=512 N=2048 K=2048: L0={l0_gemm:.1} us vs Direct-xe={xe_gemm:.1} us ({:.2}x) | 40x(add+d2h+h2d): L0={l0_d2h:.1} us vs Direct-xe={xe_d2h:.1} us ({:.2}x)",
+        xe_gemm / l0_gemm,
+        xe_d2h / l0_d2h,
     );
 }

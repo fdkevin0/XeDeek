@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::error::{L0Error, L0Result};
 
@@ -21,12 +21,18 @@ const PRIVATE_SCRATCH_BYTES: usize = 64 * 1024;
 /// Zeroed VRAM source chunk replicated by BCS block copies for `fill_zero`.
 pub(crate) const ZERO_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
+/// Shared slot holding the ESIMD 256B-streaming `CaptureAuxSlice` kernel once `NormsRope` loads,
+/// letting `XeStreamQueue` execute aligned D2H/D2D/H2D copies and large `fill_zero` on CCS without
+/// a `CCS <-> BCS0` engine switch or full LLC flush.
+pub(crate) type CcsCopyKernelSlot = Arc<Mutex<Option<(Weak<XeModuleImage>, Arc<LoadedKernel>)>>>;
+
 /// Direct `xe.ko` backend owned by an `L0Context`.
 pub(crate) struct XeBackend {
     device: XeDevice,
     instruction_window: Arc<XeVaWindow>,
     private_scratch: XeBuffer,
     zero_chunk: XeBuffer,
+    ccs_copy_kernel: CcsCopyKernelSlot,
 }
 
 impl XeBackend {
@@ -45,7 +51,12 @@ impl XeBackend {
             instruction_window,
             private_scratch,
             zero_chunk,
+            ccs_copy_kernel: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub(crate) fn ccs_copy_kernel_slot(&self) -> CcsCopyKernelSlot {
+        Arc::clone(&self.ccs_copy_kernel)
     }
 
     pub(crate) const fn device(&self) -> &XeDevice {
@@ -86,7 +97,15 @@ impl XeBackend {
                 (k.name.clone(), Arc::new(k))
             })
             .collect();
-        Ok(Arc::new(XeModuleImage { _bo: bo, kernels }))
+        let image = Arc::new(XeModuleImage { _bo: bo, kernels });
+        if let Some((_, k)) = image.kernels.iter().find(|(name, _)| {
+            name.contains("launch_capture_aux_slice") && name.contains("nd_itemILi2EEEE_")
+        }) {
+            if let Ok(mut slot) = self.ccs_copy_kernel.lock() {
+                *slot = Some((Arc::downgrade(&image), Arc::clone(k)));
+            }
+        }
+        Ok(image)
     }
 }
 
