@@ -741,7 +741,11 @@ kernels:
         encode_zero_fill_ccs(0x10_0020_0000, 32, &mut dw).expect("zero fill");
         // 4 QWords * 5 DW (`MI_STORE_DATA_IMM`) + 6 DW (`PIPE_CONTROL`) = 26 DW.
         assert_eq!(dw.len(), 26);
-        assert!(encode_zero_fill_ccs(0x1004, 32, &mut dw).is_err());
+        let mut dw4 = Vec::new();
+        encode_zero_fill_ccs(0x1004, 12, &mut dw4).expect("4B-aligned zero fill");
+        // 4B head (4 DW) + 8B aligned QWord (5 DW) + PIPE_CONTROL (6 DW) = 15 DW.
+        assert_eq!(dw4.len(), 15);
+        assert!(encode_zero_fill_ccs(0x1002, 32, &mut dw).is_err());
 
         let mut wdw = Vec::new();
         let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
@@ -749,7 +753,12 @@ kernels:
         assert_eq!(wdw.len(), 11);
         assert_eq!(wdw[3], 0x4433_2211);
         assert_eq!(wdw[4], 0x8877_6655);
-        assert!(encode_inline_write_ccs(0x10_0020_0000, &payload[..4], &mut wdw).is_err());
+        let mut wdw4 = Vec::new();
+        encode_inline_write_ccs(0x10_0020_0000, &payload[..4], &mut wdw4).expect("4B write");
+        // 1 DWord store (4 DW) + PIPE_CONTROL (6 DW) = 10 DW.
+        assert_eq!(wdw4.len(), 10);
+        assert_eq!(wdw4[3], 0x4433_2211);
+        assert!(encode_inline_write_ccs(0x10_0020_0000, &payload[..3], &mut wdw).is_err());
     }
 
     #[test]

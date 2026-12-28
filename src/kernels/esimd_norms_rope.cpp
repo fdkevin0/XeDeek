@@ -539,4 +539,42 @@ sycl::event launch_residual_add_f16(sycl::queue& q, const sycl::half* a, const s
       });
 }
 
+sycl::event launch_xe_copy_d2h_uc(sycl::queue& q, const uint32_t* src, uint32_t* dst,
+                                  int n_dwords) {
+  constexpr int kDwordsPerThread = 16;
+  constexpr size_t kLocal = 8u;
+  const size_t total_threads =
+      (static_cast<size_t>(n_dwords) + kDwordsPerThread - 1u) / kDwordsPerThread;
+  const size_t global = ((total_threads + kLocal - 1u) / kLocal) * kLocal;
+  return q.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kLocal)),
+      [src, dst, n_dwords](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        const int base = static_cast<int>(item.get_global_linear_id()) * kDwordsPerThread;
+        if (base >= n_dwords) return;
+        const int rem = n_dwords - base;
+        const bool aligned16 =
+            ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u;
+        if (aligned16 && rem >= kDwordsPerThread) {
+          const auto v =
+              esimd::block_load<uint32_t, 16>(src + base, xedeek::esimd_lsc::kLoadCached16);
+          esimd::block_store<uint32_t, 16>(dst + base, v, xedeek::esimd_lsc::kStoreUncached16);
+          return;
+        }
+        int i = 0;
+        const int count = (rem < kDwordsPerThread) ? rem : kDwordsPerThread;
+        if (aligned16) {
+          for (; i + 4 <= count; i += 4) {
+            const auto v =
+                esimd::block_load<uint32_t, 4>(src + base + i, xedeek::esimd_lsc::kLoadCached16);
+            esimd::block_store<uint32_t, 4>(dst + base + i, v, xedeek::esimd_lsc::kStoreUncached16);
+          }
+        }
+        for (; i < count; ++i) {
+          const auto v =
+              esimd::block_load<uint32_t, 1>(src + base + i, xedeek::esimd_lsc::kLoadCached4);
+          esimd::block_store<uint32_t, 1>(dst + base + i, v, xedeek::esimd_lsc::kStoreUncached4);
+        }
+      });
+}
+
 }  // namespace xedeek::kernels

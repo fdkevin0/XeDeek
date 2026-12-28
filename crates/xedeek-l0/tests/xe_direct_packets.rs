@@ -774,7 +774,7 @@ fn xe2_ccs_preamble_skips_pipeline_select_and_programs_xe2_compute_mode_mocs_and
     // Stateless MOCS 0 defers to per-buffer PAT (UC `StreamingWeight`); L1 cache control WB.
     assert_eq!(dw[12], 2 << 23);
     assert_eq!(dw[31], 0x7200_0004);
-    assert_eq!(dw[34], 1280 << 16);
+    assert_eq!(dw[34], (1279 << 16) | (2 << 14));
 }
 
 #[test]
@@ -794,7 +794,7 @@ fn gen125_ccs_preamble_keeps_dg2_pipeline_select_mocs_and_fused_eu_cfe() {
     assert_eq!(dw[6], 0x6904_0000 | (0x83 << 8) | (1 << 7) | 2);
     assert_eq!(dw[10], 0x0020_0000 | (6 << 4) | 1);
     assert_eq!(dw[12], (6 << 16) | (2 << 23));
-    assert_eq!(dw[34], (4096 << 16) | (1 << 6) | (1 << 3));
+    assert_eq!(dw[34], (4095 << 16) | (2 << 14) | (1 << 6) | (1 << 3));
 }
 
 #[test]

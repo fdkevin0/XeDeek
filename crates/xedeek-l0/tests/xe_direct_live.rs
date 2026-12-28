@@ -782,10 +782,64 @@ fn run_step5_zero_umd_child_if_requested() {
     );
 }
 
-fn measure_prefill_gemm_and_d2h(selection: GpuBackendSelection) -> (f64, f64, Vec<u16>) {
+fn verify_d2h_sizes(ctx: &L0Context, rt: &mut L0Runtime) -> Vec<Vec<u8>> {
+    const POISON: u8 = 0xA5;
+    let src_data = fill_pattern(16384 + 16, 0xD240_C0DE);
+    let mut h_src = PinnedHostBuffer::alloc(ctx, src_data.len(), 64).expect("h_src");
+    h_src.as_bytes_mut().copy_from_slice(&src_data);
+    let mut d_src = DeviceBuffer::alloc(ctx, src_data.len(), 64).expect("d_src");
+    let mut h_dst = PinnedHostBuffer::alloc(ctx, 16384 + 64, 64).expect("h_dst");
+    {
+        let cl = rt.compute().unwrap();
+        cl.copy_h2d(&mut d_src, &h_src, src_data.len(), None, &[])
+            .unwrap();
+        cl.synchronize().unwrap();
+    }
+    // Cover 4 B, 40 B, 132 B (both 16B-aligned and +4 B non-16B-aligned!), 4096 B, and 16384 B.
+    let cases: [(usize, usize, usize); 6] = [
+        (0, 0, 4),
+        (0, 0, 40),
+        (0, 0, 132),
+        (4, 4, 132),
+        (0, 0, 4096),
+        (0, 0, 16384),
+    ];
+    let mut results = Vec::with_capacity(cases.len());
+    for (src_off, dst_off, len) in cases {
+        h_dst.as_bytes_mut().fill(POISON);
+        {
+            let cl = rt.compute().unwrap();
+            cl.copy_d2h_at(&mut h_dst, dst_off, &d_src, src_off, len, None, &[])
+                .unwrap();
+            cl.synchronize().unwrap();
+        }
+        let buf = h_dst.as_bytes();
+        assert!(
+            buf[..dst_off].iter().all(|&b| b == POISON),
+            "OOB write before dst_off={dst_off} for len={len}"
+        );
+        assert!(
+            buf[dst_off + len..].iter().all(|&b| b == POISON),
+            "OOB write past dst_off+len={} for len={len}",
+            dst_off + len
+        );
+        assert_eq!(
+            &buf[dst_off..dst_off + len],
+            &src_data[src_off..src_off + len],
+            "D2H mismatch for src_off={src_off} dst_off={dst_off} len={len}"
+        );
+        results.push(buf[dst_off..dst_off + len].to_vec());
+    }
+    results
+}
+
+fn measure_prefill_gemm_and_d2h(
+    selection: GpuBackendSelection,
+) -> (f64, f64, Vec<u16>, Vec<Vec<u8>>) {
     let ctx = L0Context::new_with_backend(selection).expect("ctx");
     let mut rt = L0Runtime::new(ctx.clone());
-    let catalog = KernelCatalog::load_from_dir(&ctx, &resolve_kernels_path()).expect("catalog");
+    let catalog = KernelCatalog::load_from_dir(&ctx, resolve_kernels_path()).expect("catalog");
+    let d2h_samples = verify_d2h_sizes(&ctx, &mut rt);
     let (m, n, k) = (512usize, 2048usize, 2048usize);
     let mut d_x = DeviceBuffer::alloc(&ctx, m * k * 2, 64).expect("d_x");
     let mut d_qw = DeviceBuffer::alloc(&ctx, n * (k / 2), 64).expect("d_qw");
@@ -922,17 +976,23 @@ fn measure_prefill_gemm_and_d2h(selection: GpuBackendSelection) -> (f64, f64, Ve
     let out_40 = bytes_to_u16_vec(&h_40.as_bytes()[..40]);
     assert_eq!(&out_u16[..20], &out_40[..20]);
     rt.enter_idle().unwrap();
-    (gemm_us, d2h_40_us, out_u16)
+    (gemm_us, d2h_40_us, out_u16, d2h_samples)
 }
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU"]
 fn xe_direct_prefill_gemm_and_inline_d2h_bench() {
-    let (l0_gemm, l0_d2h, l0_out) = measure_prefill_gemm_and_d2h(GpuBackendSelection::LevelZero);
-    let (xe_gemm, xe_d2h, xe_out) = measure_prefill_gemm_and_d2h(GpuBackendSelection::XeDirect);
+    let (l0_gemm, l0_d2h, l0_out, l0_d2h_samples) =
+        measure_prefill_gemm_and_d2h(GpuBackendSelection::LevelZero);
+    let (xe_gemm, xe_d2h, xe_out, xe_d2h_samples) =
+        measure_prefill_gemm_and_d2h(GpuBackendSelection::XeDirect);
     assert_eq!(
         xe_out, l0_out,
         "Direct-xe inline CCS copy must be bit-exact vs L0"
+    );
+    assert_eq!(
+        xe_d2h_samples, l0_d2h_samples,
+        "Direct-xe uncached D2H (4 B, 40 B, 132 B aligned/unaligned, 4096 B, 16384 B) must be bit-exact vs L0"
     );
     eprintln!(
         "[DG2 bench] W4A16_G32 M=512 N=2048 K=2048: L0={l0_gemm:.1} us vs Direct-xe={xe_gemm:.1} us ({:.2}x) | 40x(add+d2h+h2d): L0={l0_d2h:.1} us vs Direct-xe={xe_d2h:.1} us ({:.2}x)",

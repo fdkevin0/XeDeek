@@ -113,4 +113,16 @@ inline constexpr esimd::properties kStoreWb32{
     esimd::cache_hint_L2<esimd::cache_hint::write_back>,
 };
 
+// Uncached stores: L1 uncached, L2 uncached (direct coherent PCIe D2H SYSMEM writes).
+inline constexpr esimd::properties kStoreUncached4{
+    esimd::alignment<4>,
+    esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+    esimd::cache_hint_L2<esimd::cache_hint::uncached>,
+};
+inline constexpr esimd::properties kStoreUncached16{
+    esimd::alignment<16>,
+    esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+    esimd::cache_hint_L2<esimd::cache_hint::uncached>,
+};
+
 }  // namespace xedeek::esimd_lsc

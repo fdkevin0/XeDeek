@@ -17,7 +17,7 @@ use super::device::{XeDevice, XeGen};
 use super::dispatch::{
     encode_bcs_blits, encode_ccs_batch_preamble, encode_ccs_mode_switch,
     encode_compute_walker_with_timestamp, encode_fence_and_end, is_fused_eu_disabled_for_dpas,
-    pack_kernel_payload, XeFencePage, XeKernelArg,
+    pack_kernel_payload, CcsCachePolicy, CcsMode, XeFencePage, XeKernelArg,
 };
 use super::heap::LoadedKernel;
 use super::mem::{XeBuffer, XeBufferPlacement};
@@ -60,6 +60,14 @@ const INLINE_CCS_H2D_MAX_BYTES: usize = 256;
 /// Tiny 4B-aligned D2H/D2D copies (and `< 256 B` tails after CCS kernel copy) use
 /// `MI_COPY_MEM_MEM` on CCS; larger aligned copies use the 256B-streaming ESIMD copy kernel.
 const INLINE_CCS_COPY_MAX_BYTES: usize = 256;
+/// Maximum 4B-aligned D2H transfer routed through `launch_xe_copy_d2h_uc` (L1/L2 uncached
+/// LSC stores directly to coherent PCIe Host SYSMEM, avoiding both serial `MI_COPY_MEM_MEM`
+/// and 16 MiB L3 `flush_llc`).
+pub(crate) const CCS_D2H_UC_MAX_BYTES: usize = 16 * 1024;
+/// DWords copied per hardware thread in `launch_xe_copy_d2h_uc` (`16 DW = 64 B`).
+const CCS_D2H_UC_DWORDS_PER_THREAD: usize = 16;
+/// Work-group size (`kLocal = 8`) for `launch_xe_copy_d2h_uc`.
+const CCS_D2H_UC_LOCAL_SIZE: u32 = 8;
 /// Bytes per `CaptureAuxSlice` 128-half LSC block chunk (`128 * 2 = 256 B`).
 const CCS_COPY_CHUNK_BYTES: usize = 256;
 /// Row width in chunks (`512 * 256 B = 128 KiB` per 2D row) so 256 MiB fits in `2048` Y-groups.
@@ -67,17 +75,29 @@ const CCS_COPY_ROW_CHUNKS: usize = 512;
 /// Bounded userspace spin before falling back to `DRM_IOCTL_XE_WAIT_USER_FENCE`.
 const STREAM_SPIN_BUDGET: Duration = Duration::from_millis(2);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CcsState {
-    has_dpas: bool,
-    large_grf: bool,
-    disable_eu_fusion: bool,
-}
-
-impl CcsState {
-    const fn tuple(self) -> (bool, bool, bool) {
-        (self.has_dpas, self.large_grf, self.disable_eu_fusion)
+/// Compute `(group_size, group_count, n_dwords)` for `launch_xe_copy_d2h_uc`, returning `None`
+/// unless the copy is a 4B-aligned `4 B..=16 KiB` VRAM->System transfer on CCS.
+pub(crate) fn plan_ccs_d2h_uc_copy(
+    on_ccs: bool,
+    src: (u64, XeBufferPlacement),
+    dst: (u64, XeBufferPlacement),
+    len: usize,
+) -> Option<([u32; 3], [u32; 3], i32)> {
+    if !on_ccs
+        || src.1 != XeBufferPlacement::Vram
+        || dst.1 != XeBufferPlacement::System
+        || len == 0
+        || len > CCS_D2H_UC_MAX_BYTES
+        || !src.0.is_multiple_of(4)
+        || !dst.0.is_multiple_of(4)
+        || !len.is_multiple_of(4)
+    {
+        return None;
     }
+    let n_dwords = (len / 4) as i32;
+    let total_threads = (len / 4).div_ceil(CCS_D2H_UC_DWORDS_PER_THREAD);
+    let groups = total_threads.div_ceil(CCS_D2H_UC_LOCAL_SIZE as usize) as u32;
+    Some(([CCS_D2H_UC_LOCAL_SIZE, 1, 1], [groups, 1, 1], n_dwords))
 }
 
 struct EngineQueue {
@@ -133,6 +153,10 @@ impl EngineQueue {
             .wait(&self.device, self.queue_id, seq, XE_HOST_WAIT_TIMEOUT_NS)
     }
 
+    fn is_completed(&self, seq: u64) -> bool {
+        self.fence.completed_seq() >= seq
+    }
+
     fn wait_idle(&self) -> L0Result<()> {
         self.wait(self.last_seq)
     }
@@ -175,7 +199,7 @@ struct OpenBatch {
     ioh_base_va: u64,
     cmd: Vec<u32>,
     ioh: Vec<u8>,
-    ccs_state: Option<CcsState>,
+    ccs_state: Option<CcsMode>,
     /// True when a CCS kernel wrote to a `System` buffer (L3 WB) since the last full LLC flush.
     dirty_sysmem_l3: bool,
     llc_flushed: bool,
@@ -201,6 +225,7 @@ pub(crate) struct XeStreamQueue {
     private_scratch_va: u64,
     zero_chunk_va: u64,
     ccs_copy_kernel: CcsCopyKernelSlot,
+    ccs_d2h_uc_kernel: CcsCopyKernelSlot,
     open: Option<OpenBatch>,
     cmd_scratch: Vec<u32>,
     ioh_scratch: Vec<u8>,
@@ -209,9 +234,9 @@ pub(crate) struct XeStreamQueue {
     handoff: XeBuffer,
     handoff_seq: u64,
     last_submitted: Option<XeEngine>,
-    /// Last CCS hardware LRC state (`(ioh_base_va, CcsState)`) programmed on `self.ccs`; reused
+    /// Last CCS hardware LRC state (`(ioh_base_va, CcsMode)`) programmed on `self.ccs`; reused
     /// across consecutive CCS batches on the same slot to avoid 40x/tok `STATE_BASE_ADDRESS` stalls.
-    ccs_lrc_state: Option<(u64, CcsState)>,
+    ccs_lrc_state: Option<(u64, CcsMode)>,
 }
 
 impl XeStreamQueue {
@@ -229,6 +254,7 @@ impl XeStreamQueue {
             private_scratch_va: backend.private_scratch_va(),
             zero_chunk_va: backend.zero_chunk_va(),
             ccs_copy_kernel: backend.ccs_copy_kernel_slot(),
+            ccs_d2h_uc_kernel: backend.ccs_d2h_uc_kernel_slot(),
             open: None,
             cmd_scratch: Vec::with_capacity(4096),
             ioh_scratch: Vec::with_capacity(64 * 1024),
@@ -296,14 +322,8 @@ impl XeStreamQueue {
     fn is_slot_idle(&self, slot: &BatchSlot) -> bool {
         match slot.busy {
             None => true,
-            Some((XeEngine::Ccs, seq)) => self
-                .ccs
-                .as_ref()
-                .is_none_or(|q| q.fence.completed_seq() >= seq),
-            Some((XeEngine::Bcs, seq)) => self
-                .bcs
-                .as_ref()
-                .is_none_or(|q| q.fence.completed_seq() >= seq),
+            Some((XeEngine::Ccs, seq)) => self.ccs.as_ref().is_none_or(|q| q.is_completed(seq)),
+            Some((XeEngine::Bcs, seq)) => self.bcs.as_ref().is_none_or(|q| q.is_completed(seq)),
         }
     }
 
@@ -436,15 +456,19 @@ impl XeStreamQueue {
         )?;
         let instruction_base_va = self.instruction_base_va;
         let need = LAUNCH_DWORDS + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS;
-        let need_cache_inval =
-            self.ccs_lrc_state.is_none() || self.last_submitted == Some(XeEngine::Bcs);
+        let cache_policy =
+            if self.ccs_lrc_state.is_none() || self.last_submitted == Some(XeEngine::Bcs) {
+                CcsCachePolicy::InvalidateAll
+            } else {
+                CcsCachePolicy::ReuseInstructionHeap
+            };
         let b = self.begin(XeEngine::Ccs, need, payload.ioh_bytes.len())?;
         for w in wait {
             encode_wait(gen, XeEngine::Ccs, w, &mut b.cmd);
         }
         let ioh_offset = b.push_ioh(&payload.ioh_bytes);
         let env = &kernel.ze_info.execution_env;
-        let state = CcsState {
+        let state = CcsMode {
             has_dpas: env.has_dpas,
             large_grf: env.grf_count > 128,
             disable_eu_fusion: env.require_disable_eufusion
@@ -455,10 +479,8 @@ impl XeStreamQueue {
                 gen,
                 instruction_base_va,
                 b.ioh_base_va,
-                state.has_dpas,
-                state.large_grf,
-                state.disable_eu_fusion,
-                need_cache_inval,
+                state,
+                cache_policy,
                 &mut b.cmd,
             ),
             Some(prev) => encode_ccs_mode_switch(
@@ -544,6 +566,12 @@ impl XeStreamQueue {
 
     fn ccs_copy_kernel(&self) -> Option<(Arc<XeModuleImage>, Arc<LoadedKernel>)> {
         let guard = self.ccs_copy_kernel.lock().ok()?;
+        let (weak_img, kernel) = guard.as_ref()?;
+        Some((weak_img.upgrade()?, Arc::clone(kernel)))
+    }
+
+    fn ccs_d2h_uc_kernel(&self) -> Option<(Arc<XeModuleImage>, Arc<LoadedKernel>)> {
+        let guard = self.ccs_d2h_uc_kernel.lock().ok()?;
         let (weak_img, kernel) = guard.as_ref()?;
         Some((weak_img.upgrade()?, Arc::clone(kernel)))
     }
@@ -652,8 +680,9 @@ impl XeStreamQueue {
         Ok(())
     }
 
-    /// Append a linear copy on CCS (using `MI_COPY_MEM_MEM` for `<= 256 B` and the 256B-streaming
-    /// ESIMD copy kernel for aligned `>= 256 B` transfers on compute streams) or BCS otherwise.
+    /// Append a linear copy on CCS (`launch_xe_copy_d2h_uc` for 4B-aligned `<= 16 KiB` D2H with
+    /// L1/L2 uncached PCIe stores, `MI_COPY_MEM_MEM` for `<= 256 B` D2D/fallback, and the
+    /// 256B-streaming ESIMD copy kernel for larger aligned transfers on compute streams) or BCS.
     pub(crate) fn copy(
         &mut self,
         dst: (u64, XeBufferPlacement),
@@ -665,6 +694,22 @@ impl XeStreamQueue {
         let gen = self.gen();
         let on_ccs = self.home == XeEngine::Ccs
             && self.open.as_ref().is_none_or(|b| b.engine == XeEngine::Ccs);
+        if let Some((group_size, group_count, n_dwords)) =
+            plan_ccs_d2h_uc_copy(on_ccs, src, dst, len)
+        {
+            if let Some((_img, kernel)) = self.ccs_d2h_uc_kernel() {
+                // `launch_xe_copy_d2h_uc` writes with L1/L2 uncached directly to coherent PCIe
+                // Host SYSMEM, so `dirty_sysmem_l3` stays false and `self.launch` emits only a
+                // lightweight CS-stall + untyped-data-port flush (no 16 MiB L3 flush).
+                let n_dwords_b = n_dwords.to_le_bytes();
+                let args = [
+                    XeKernelArg::DevicePtr(src.0),
+                    XeKernelArg::DevicePtr(dst.0),
+                    XeKernelArg::ByValue(&n_dwords_b),
+                ];
+                return self.launch(&kernel, group_size, group_count, &args, signal, wait);
+            }
+        }
         if on_ccs
             && len > 0
             && len <= INLINE_CCS_COPY_MAX_BYTES
@@ -970,4 +1015,63 @@ fn bcs_op(
         encode_signal(XeEngine::Bcs, sig, &mut b.cmd);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_ccs_d2h_uc_routes_4b_to_16kib_aligned_vram_to_system_copies() {
+        let vram = (0x10_0000_0000, XeBufferPlacement::Vram);
+        let sys = (0x10_0020_0000, XeBufferPlacement::System);
+        let sys_unaligned16 = (0x10_0020_0004, XeBufferPlacement::System);
+
+        assert_eq!(
+            plan_ccs_d2h_uc_copy(true, vram, sys, 4),
+            Some(([8, 1, 1], [1, 1, 1], 1))
+        );
+        assert_eq!(
+            plan_ccs_d2h_uc_copy(true, vram, sys, 40),
+            Some(([8, 1, 1], [1, 1, 1], 10))
+        );
+        assert_eq!(
+            plan_ccs_d2h_uc_copy(true, vram, sys_unaligned16, 132),
+            Some(([8, 1, 1], [1, 1, 1], 33))
+        );
+        assert_eq!(
+            plan_ccs_d2h_uc_copy(true, vram, sys, 4096),
+            Some(([8, 1, 1], [8, 1, 1], 1024))
+        );
+        assert_eq!(
+            plan_ccs_d2h_uc_copy(true, vram, sys, 16384),
+            Some(([8, 1, 1], [32, 1, 1], 4096))
+        );
+    }
+
+    #[test]
+    fn plan_ccs_d2h_uc_rejects_oversized_unaligned_and_non_d2h_transfers() {
+        let vram = (0x10_0000_0000, XeBufferPlacement::Vram);
+        let sys = (0x10_0020_0000, XeBufferPlacement::System);
+
+        assert_eq!(plan_ccs_d2h_uc_copy(false, vram, sys, 40), None);
+        assert_eq!(plan_ccs_d2h_uc_copy(true, vram, sys, 0), None);
+        assert_eq!(
+            plan_ccs_d2h_uc_copy(true, vram, sys, CCS_D2H_UC_MAX_BYTES + 4),
+            None
+        );
+        assert_eq!(plan_ccs_d2h_uc_copy(true, vram, sys, 6), None);
+        assert_eq!(
+            plan_ccs_d2h_uc_copy(true, (0x10_0000_0002, XeBufferPlacement::Vram), sys, 40),
+            None
+        );
+        assert_eq!(
+            plan_ccs_d2h_uc_copy(true, vram, (0x10_0020_0002, XeBufferPlacement::System), 40),
+            None
+        );
+        // D2D and H2D must stay on L3-cached paths rather than uncached PCIe D2H.
+        assert_eq!(plan_ccs_d2h_uc_copy(true, vram, vram, 4096), None);
+        assert_eq!(plan_ccs_d2h_uc_copy(true, sys, vram, 4096), None);
+        assert_eq!(plan_ccs_d2h_uc_copy(true, sys, sys, 4096), None);
+    }
 }

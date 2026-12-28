@@ -694,6 +694,29 @@ pub fn encode_fence_and_end(fence_gpu_va: u64, seq: u64, out: &mut Vec<u32>) {
     MiBatchBufferEnd::default().emit(out);
 }
 
+/// CCS compute pipeline mode flags (`PIPELINE_SELECT`, `STATE_COMPUTE_MODE`, `CFE_STATE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CcsMode {
+    pub(crate) has_dpas: bool,
+    pub(crate) large_grf: bool,
+    pub(crate) disable_eu_fusion: bool,
+}
+
+impl CcsMode {
+    pub(crate) const fn tuple(self) -> (bool, bool, bool) {
+        (self.has_dpas, self.large_grf, self.disable_eu_fusion)
+    }
+}
+
+/// Cache-invalidation policy for [`encode_ccs_batch_preamble`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CcsCachePolicy {
+    /// Flush DC, invalidate instruction/constant/texture caches, and reprogram `InstructionBase`.
+    InvalidateAll,
+    /// Reuse the immutable instruction heap and L3 contents across consecutive CCS batches.
+    ReuseInstructionHeap,
+}
+
 /// Encode CCS compute pipeline state preamble (`PIPE_CONTROL`, `PIPELINE_SELECT`,
 /// `STATE_COMPUTE_MODE`, `STATE_BASE_ADDRESS`, `CFE_STATE`).
 pub fn encode_ccs_preamble(
@@ -709,30 +732,27 @@ pub fn encode_ccs_preamble(
         gen,
         instruction_base_va,
         indirect_base_va,
-        has_dpas,
-        large_grf,
-        disable_eu_fusion,
-        true,
+        CcsMode {
+            has_dpas,
+            large_grf,
+            disable_eu_fusion,
+        },
+        CcsCachePolicy::InvalidateAll,
         out,
     );
 }
 
 /// Encode CCS compute pipeline state preamble, optionally skipping instruction/texture/constant
 /// cache invalidation on consecutive CCS batches that share the immutable instruction heap.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "hardware CCS preamble packet encoder"
-)]
 pub(crate) fn encode_ccs_batch_preamble(
     gen: XeGen,
     instruction_base_va: u64,
     indirect_base_va: u64,
-    has_dpas: bool,
-    large_grf: bool,
-    disable_eu_fusion: bool,
-    invalidate_caches: bool,
+    mode: CcsMode,
+    cache_policy: CcsCachePolicy,
     out: &mut Vec<u32>,
 ) {
+    let invalidate_caches = matches!(cache_policy, CcsCachePolicy::InvalidateAll);
     PipeControl {
         command_streamer_stall_enable: true,
         instruction_cache_invalidate_enable: invalidate_caches,
@@ -744,8 +764,8 @@ pub(crate) fn encode_ccs_batch_preamble(
     }
     .emit(out);
 
-    encode_pipeline_select(gen, has_dpas, out);
-    encode_state_compute_mode(gen, large_grf, out);
+    encode_pipeline_select(gen, mode.has_dpas, out);
+    encode_state_compute_mode(gen, mode.large_grf, out);
 
     let mocs_wb = mocs_field(gen.mocs_wb());
     StateBaseAddress {
@@ -776,7 +796,7 @@ pub(crate) fn encode_ccs_batch_preamble(
     }
     .emit(out);
 
-    encode_cfe_state(gen, disable_eu_fusion, out);
+    encode_cfe_state(gen, mode.disable_eu_fusion, out);
 }
 
 /// Encode only the delta CCS mode packets (`PIPELINE_SELECT`, `STATE_COMPUTE_MODE`,
@@ -1782,5 +1802,51 @@ kernels:
         assert_eq!(compute_execution_mask(1, 8), u32::MAX);
         assert_eq!(compute_execution_mask(16, 16), 0xFFFF);
         assert_eq!(compute_execution_mask(16, 5), 0x1F);
+    }
+
+    #[test]
+    fn batch_preamble_respects_cache_policy_and_programs_cfe_overdispatch_normal() {
+        let mode = CcsMode {
+            has_dpas: false,
+            large_grf: false,
+            disable_eu_fusion: false,
+        };
+        let mut full = Vec::new();
+        encode_ccs_batch_preamble(
+            XeGen::Gen125,
+            0x10_0000_0000,
+            0x10_0020_0000,
+            mode,
+            CcsCachePolicy::InvalidateAll,
+            &mut full,
+        );
+        let mut reuse = Vec::new();
+        encode_ccs_batch_preamble(
+            XeGen::Gen125,
+            0x10_0000_0000,
+            0x10_0020_0000,
+            mode,
+            CcsCachePolicy::ReuseInstructionHeap,
+            &mut reuse,
+        );
+        assert_eq!(full.len(), 37);
+        assert_eq!(reuse.len(), 37);
+        // Full preamble sets DC flush + IC/CC/TC invalidation (DW1 bits 5, 11, 3, 10) and
+        // InstructionBaseAddressModifyEnable (SBA DW10 bit 0) + InstructionBufferSizeModifyEnable (SBA DW15 bit 0).
+        assert_ne!(full[1] & (1 << 5), 0);
+        assert_ne!(full[1] & (1 << 11), 0);
+        assert_eq!(reuse[1] & (1 << 5), 0);
+        assert_eq!(reuse[1] & (1 << 11), 0);
+        let sba_base = 6 + 1 + 2;
+        assert_eq!(full[sba_base + 10] & 1, 1);
+        assert_eq!(full[sba_base + 15] & 1, 1);
+        assert_eq!(reuse[sba_base + 10] & 1, 0);
+        assert_eq!(reuse[sba_base + 15] & 1, 0);
+        // Both program DG2 CFE_STATE DW3 = (4095 << 16) | (OVER_DISPATCH_NORMAL << 14) | (1 << 3).
+        let expected_cfe_dw3 = ((DG2_MAX_HARDWARE_THREADS - 1) << 16)
+            | (CfeState::OVER_DISPATCH_CONTROL_OVER_DISPATCH_NORMAL << 14)
+            | (1 << 3);
+        assert_eq!(full[34], expected_cfe_dw3);
+        assert_eq!(reuse[34], expected_cfe_dw3);
     }
 }

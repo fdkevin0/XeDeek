@@ -33,6 +33,7 @@ pub(crate) struct XeBackend {
     private_scratch: XeBuffer,
     zero_chunk: XeBuffer,
     ccs_copy_kernel: CcsCopyKernelSlot,
+    ccs_d2h_uc_kernel: CcsCopyKernelSlot,
 }
 
 impl XeBackend {
@@ -52,11 +53,16 @@ impl XeBackend {
             private_scratch,
             zero_chunk,
             ccs_copy_kernel: Arc::new(Mutex::new(None)),
+            ccs_d2h_uc_kernel: Arc::new(Mutex::new(None)),
         })
     }
 
     pub(crate) fn ccs_copy_kernel_slot(&self) -> CcsCopyKernelSlot {
         Arc::clone(&self.ccs_copy_kernel)
+    }
+
+    pub(crate) fn ccs_d2h_uc_kernel_slot(&self) -> CcsCopyKernelSlot {
+        Arc::clone(&self.ccs_d2h_uc_kernel)
     }
 
     pub(crate) const fn device(&self) -> &XeDevice {
@@ -102,6 +108,13 @@ impl XeBackend {
             name.contains("launch_capture_aux_slice") && name.contains("nd_itemILi2EEEE_")
         }) {
             if let Ok(mut slot) = self.ccs_copy_kernel.lock() {
+                *slot = Some((Arc::downgrade(&image), Arc::clone(k)));
+            }
+        }
+        if let Some((_, k)) = image.kernels.iter().find(|(name, _)| {
+            name.contains("launch_xe_copy_d2h_uc") && name.contains("nd_itemILi1EEEE_")
+        }) {
+            if let Ok(mut slot) = self.ccs_d2h_uc_kernel.lock() {
                 *slot = Some((Arc::downgrade(&image), Arc::clone(k)));
             }
         }
