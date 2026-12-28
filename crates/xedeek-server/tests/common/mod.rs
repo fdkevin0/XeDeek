@@ -146,7 +146,13 @@ impl HttpReply {
     }
 }
 
-pub async fn http_io<S>(stream: S, method: &str, path: &str, body: Option<&str>) -> HttpReply
+pub async fn http_io_with_headers<S>(
+    stream: S,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> HttpReply
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -161,6 +167,9 @@ where
         .header("host", "localhost");
     if body.is_some() {
         b = b.header("content-type", "application/json");
+    }
+    for &(name, value) in extra_headers {
+        b = b.header(name, value);
     }
     let resp = sender
         .send_request(b.body(Full::new(payload)).unwrap())
@@ -180,8 +189,32 @@ where
     }
 }
 
+pub async fn http_io<S>(stream: S, method: &str, path: &str, body: Option<&str>) -> HttpReply
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    http_io_with_headers(stream, method, path, body, &[]).await
+}
+
 pub async fn http_tcp(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> HttpReply {
     http_io(TcpStream::connect(addr).await.unwrap(), method, path, body).await
+}
+
+pub async fn http_tcp_with_headers(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> HttpReply {
+    http_io_with_headers(
+        TcpStream::connect(addr).await.unwrap(),
+        method,
+        path,
+        body,
+        extra_headers,
+    )
+    .await
 }
 
 pub async fn http_uds(sock: &Path, method: &str, path: &str, body: Option<&str>) -> HttpReply {

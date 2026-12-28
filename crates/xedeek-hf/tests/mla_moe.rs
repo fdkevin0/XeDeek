@@ -67,6 +67,10 @@ struct MlaDims {
     seq_len: usize,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn eval_mla_absorbed_vs_expanded(
     w_kv_b: &[f32],
     w_uk_t_q8: &[i8],

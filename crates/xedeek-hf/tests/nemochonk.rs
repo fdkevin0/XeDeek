@@ -68,6 +68,10 @@ fn parse_nemochonk_nano_hybrid_pattern_matches_exact_40_block_schedule() {
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn write_synth_nemochonk_dir() -> tempfile::TempDir {
     let dir = tempdir().expect("tempdir");
     let params = json!({

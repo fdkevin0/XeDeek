@@ -15,6 +15,10 @@ fn fp16(v: f32) -> u16 {
     f16::from_f32(v).to_bits()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing multi-parameter test reference helper"
+)]
 fn fp64_greedy_ref(
     a_tbl: &[u16],
     b_tbl: &[u16],
@@ -134,6 +138,10 @@ fn rand_normal(rng: &mut ChaCha20Rng) -> f32 {
     ((-2.0 * u1.ln()).sqrt() * (core::f64::consts::TAU * u2).cos() * 0.4) as f32
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing multi-parameter test reference helper"
+)]
 fn run_stochastic<const M: usize>(
     sampler: &mut TestSampler,
     sel: Option<&mut DFlash2PathSelector<'_>>,

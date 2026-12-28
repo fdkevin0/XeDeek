@@ -124,6 +124,10 @@ fn ref_gdp_step(
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn nemochonk_wide_res_layernorm_relu2_router_live() {
     let mut g = GpuTestCtx::new();
     let cat = g.catalog.clone();
@@ -278,6 +282,10 @@ fn nemochonk_wide_res_layernorm_relu2_router_live() {
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
     let mut g = GpuTestCtx::new();
     let cat = g.catalog.clone();

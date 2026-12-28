@@ -20,13 +20,6 @@
 //! ```
 
 #![forbid(unsafe_code)]
-#![warn(
-    missing_docs,
-    clippy::too_many_lines,
-    clippy::too_many_arguments,
-    clippy::struct_excessive_bools,
-    clippy::fn_params_excessive_bools
-)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
 pub mod assistant_cache;
@@ -57,7 +50,8 @@ pub use lifecycle::{
     RunnerExit, RunnerSpawnRequest, SpawnedRunner, UnloadRequest,
 };
 pub use routes::{
-    build_daemon_router, build_daemon_router_with_cors, serve_daemon_tcp, CorsPolicy,
+    build_daemon_router, build_daemon_router_with_auth, build_daemon_router_with_cors,
+    serve_daemon_tcp, CorsPolicy,
 };
 pub use runner_proto::{
     serve_internal_runner_uds, GenerateStreamFrame, InternalRunnerState, RunnerReadyInfo,

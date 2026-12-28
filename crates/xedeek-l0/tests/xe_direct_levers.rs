@@ -148,6 +148,10 @@ struct Lever1Result {
     hot_out_bytes: Vec<u8>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn run_lever1_config(
     device: &XeDevice,
     dispatcher: &mut XeDispatcher,
@@ -652,6 +656,10 @@ fn l0_q8_lin<S: ComputeSink + ?Sized>(
     .expect("l0 q8");
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn emit_l0_24l_step<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     b: &mut L0Lever2Bufs,
@@ -811,6 +819,10 @@ fn l0_read_norm(list: &mut ImmediateList, b: &mut L0Lever2Bufs) -> Vec<u8> {
     b.h_stage.as_bytes()[..512].to_vec()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn run_lever2_l0_baselines(
     pack_path: &Path,
     data: &Lever2SharedData,
@@ -1018,6 +1030,10 @@ fn rec_res_inplace(builder: &mut XePrebakedBuilder, k: &LoadedKernel, acc: u64, 
         .expect("rec res");
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn record_xe_24l_prebaked(
     heap: &InstructionHeap,
     private_va: u64,
@@ -1144,6 +1160,10 @@ fn record_xe_24l_prebaked(
     (builder, patch_fields)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn run_lever2_prebaked_and_selfdrive() {
     const WARMUP: usize = 2;
     const MEAS: usize = 5;
@@ -1316,6 +1336,10 @@ fn run_lever2_prebaked_and_selfdrive() {
 // Lever 3 — VRAM-to-VRAM CCS <-> BCS Hardware Timeline Interlock (0 PCIe polling!)
 // ============================================================================
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn run_lever3_l0_modes(
     pack_path: &Path,
     waves_data: &[Vec<u8>],
@@ -1492,6 +1516,10 @@ fn run_lever3_l0_modes(
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn run_lever3_vram_ccs_bcs_interlock() {
     const N_WAVES: usize = 16;
     const TILE_BYTES: usize = 1024 * 1024;
@@ -1735,6 +1763,10 @@ impl Drop for TempFileGuard {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn run_lever4_io_uring_userptr_zerocopy() {
     const TRANSFER_BYTES: usize = 16 * 1024 * 1024;
     const CHUNK_BYTES: usize = 1024 * 1024;

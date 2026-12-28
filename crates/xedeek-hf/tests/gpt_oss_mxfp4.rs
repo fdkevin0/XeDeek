@@ -18,6 +18,10 @@ fn bf16_det(rows: usize, cols: usize, scale: f32) -> Vec<u8> {
     f32_to_bf16_bytes(&det_mat(rows, cols, scale))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn write_synth_gpt_oss_dir() -> TempDir {
     let dir = TempDir::new().expect("tempdir");
     let cfg_json = r#"{

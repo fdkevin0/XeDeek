@@ -55,6 +55,10 @@ fn prefix_cache_checkpoint_planning_unit() {
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU / local model weights"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn prefix_cache_synthetic_2l_bit_exact_l1_l2_l3_parity() {
     let _gpu_guard = GPU_TEST_LOCK
         .lock()

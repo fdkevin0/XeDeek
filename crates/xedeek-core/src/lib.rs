@@ -2,13 +2,6 @@
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
-#![warn(
-    missing_docs,
-    clippy::too_many_lines,
-    clippy::too_many_arguments,
-    clippy::struct_excessive_bools,
-    clippy::fn_params_excessive_bools
-)]
 
 // --- v2 Daemon & XDG Configuration API ---
 #[path = "env/calibration.rs"]

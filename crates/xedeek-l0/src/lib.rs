@@ -20,12 +20,6 @@
     reason = "Quarantined Level Zero C FFI boundary wrapping ze_* driver calls"
 )]
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
-#![warn(
-    clippy::too_many_lines,
-    clippy::too_many_arguments,
-    clippy::struct_excessive_bools,
-    clippy::fn_params_excessive_bools
-)]
 
 #[path = "ops/attn.rs"]
 pub mod attn_ops;

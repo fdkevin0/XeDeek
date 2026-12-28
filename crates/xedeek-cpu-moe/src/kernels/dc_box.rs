@@ -11,6 +11,8 @@
 
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 
+use crate::error::CpuMoeError;
+
 /// Number of KV tokens summarized by a single DC-Box sub-box block.
 pub const DC_BOX_BLOCK_TOKENS: usize = 16;
 
@@ -400,23 +402,31 @@ define_dc_box_simd_isa!(
 );
 
 fn validate_flat_box_slices(
-    label: &str,
+    min_what: &'static str,
+    max_what: &'static str,
     n_boxes: usize,
     dim: usize,
     min_len: usize,
     max_len: usize,
-) {
-    let Some(required) = n_boxes.checked_mul(dim) else {
-        panic!("{label} batch element count overflow: n_boxes={n_boxes}, dim={dim}");
-    };
-    assert!(
-        min_len >= required,
-        "{label}_min_flat too short: {min_len} < {required} (n_boxes={n_boxes}, dim={dim})"
-    );
-    assert!(
-        max_len >= required,
-        "{label}_max_flat too short: {max_len} < {required} (n_boxes={n_boxes}, dim={dim})"
-    );
+) -> Result<(), CpuMoeError> {
+    let required = n_boxes.checked_mul(dim).ok_or(CpuMoeError::InvalidShape(
+        "DC-Box batch element count overflow",
+    ))?;
+    if min_len < required {
+        return Err(CpuMoeError::BufferLengthMismatch {
+            what: min_what,
+            expected: required,
+            actual: min_len,
+        });
+    }
+    if max_len < required {
+        return Err(CpuMoeError::BufferLengthMismatch {
+            what: max_what,
+            expected: required,
+            actual: max_len,
+        });
+    }
+    Ok(())
 }
 
 /// Scores a flat batch of `b_scales_f16.len()` DC-Boxes against query `q` using runtime-dispatched
@@ -430,18 +440,27 @@ pub fn score_dc_boxes_batch(
     b_max_flat: &[i8],
     b_scales_f16: &[u16],
     out_scores: &mut [DcBoxScores],
-) {
+) -> Result<(), CpuMoeError> {
     let n_boxes = b_scales_f16.len();
-    assert!(
-        out_scores.len() >= n_boxes,
-        "out_scores too short: {} < {n_boxes}",
-        out_scores.len()
-    );
+    if out_scores.len() < n_boxes {
+        return Err(CpuMoeError::BufferLengthMismatch {
+            what: "out_scores",
+            expected: n_boxes,
+            actual: out_scores.len(),
+        });
+    }
     if n_boxes == 0 {
-        return;
+        return Ok(());
     }
     let dim = q.len();
-    validate_flat_box_slices("b", n_boxes, dim, b_min_flat.len(), b_max_flat.len());
+    validate_flat_box_slices(
+        "b_min_flat",
+        "b_max_flat",
+        n_boxes,
+        dim,
+        b_min_flat.len(),
+        b_max_flat.len(),
+    )?;
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -451,7 +470,7 @@ pub fn score_dc_boxes_batch(
             unsafe {
                 score_dc_boxes_batch_avx512(q, b_min_flat, b_max_flat, b_scales_f16, out_scores);
             }
-            return;
+            return Ok(());
         }
         if host_supports_dc_box_avx2() {
             // SAFETY: `host_supports_dc_box_avx2()` verified `avx2` + `fma`, and all flat/output
@@ -459,7 +478,7 @@ pub fn score_dc_boxes_batch(
             unsafe {
                 score_dc_boxes_batch_avx2(q, b_min_flat, b_max_flat, b_scales_f16, out_scores);
             }
-            return;
+            return Ok(());
         }
     }
 
@@ -472,6 +491,7 @@ pub fn score_dc_boxes_batch(
             scale_f16,
         );
     }
+    Ok(())
 }
 
 /// Scores a flat batch of absorbed MLA `(c_KV[512], k_pe[64])` DC-Boxes with independent FP16
@@ -492,26 +512,43 @@ pub fn score_dc_boxes_mla_batch(
     pe_max_flat: &[i8],
     pe_scales_f16: &[u16],
     out_scores: &mut [DcBoxScores],
-) {
+) -> Result<(), CpuMoeError> {
     let n_boxes = c_scales_f16.len();
-    assert_eq!(
-        pe_scales_f16.len(),
-        n_boxes,
-        "pe_scales_f16 length ({}) must match c_scales_f16 length ({n_boxes})",
-        pe_scales_f16.len()
-    );
-    assert!(
-        out_scores.len() >= n_boxes,
-        "out_scores too short: {} < {n_boxes}",
-        out_scores.len()
-    );
+    if pe_scales_f16.len() != n_boxes {
+        return Err(CpuMoeError::BufferLengthMismatch {
+            what: "pe_scales_f16",
+            expected: n_boxes,
+            actual: pe_scales_f16.len(),
+        });
+    }
+    if out_scores.len() < n_boxes {
+        return Err(CpuMoeError::BufferLengthMismatch {
+            what: "out_scores",
+            expected: n_boxes,
+            actual: out_scores.len(),
+        });
+    }
     if n_boxes == 0 {
-        return;
+        return Ok(());
     }
     let c_dim = q_nope_abs.len();
     let pe_dim = q_pe.len();
-    validate_flat_box_slices("c", n_boxes, c_dim, c_min_flat.len(), c_max_flat.len());
-    validate_flat_box_slices("pe", n_boxes, pe_dim, pe_min_flat.len(), pe_max_flat.len());
+    validate_flat_box_slices(
+        "c_min_flat",
+        "c_max_flat",
+        n_boxes,
+        c_dim,
+        c_min_flat.len(),
+        c_max_flat.len(),
+    )?;
+    validate_flat_box_slices(
+        "pe_min_flat",
+        "pe_max_flat",
+        n_boxes,
+        pe_dim,
+        pe_min_flat.len(),
+        pe_max_flat.len(),
+    )?;
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -531,7 +568,7 @@ pub fn score_dc_boxes_mla_batch(
                     out_scores,
                 );
             }
-            return;
+            return Ok(());
         }
         if host_supports_dc_box_avx2() {
             // SAFETY: `host_supports_dc_box_avx2()` verified `avx2` + `fma`, and all c_KV/k_pe/output
@@ -549,7 +586,7 @@ pub fn score_dc_boxes_mla_batch(
                     out_scores,
                 );
             }
-            return;
+            return Ok(());
         }
     }
 
@@ -578,6 +615,7 @@ pub fn score_dc_boxes_mla_batch(
             midpoint: c_score.midpoint + pe_score.midpoint,
         };
     }
+    Ok(())
 }
 
 /// Directly invokes the AVX2 + FMA single-box DC-Box kernel for ISA parity testing.
@@ -718,7 +756,8 @@ mod tests {
         }
 
         let mut batch_out = vec![DcBoxScores::default(); n_boxes];
-        score_dc_boxes_batch(&q, &b_min_flat, &b_max_flat, &scales, &mut batch_out);
+        score_dc_boxes_batch(&q, &b_min_flat, &b_max_flat, &scales, &mut batch_out)
+            .expect("valid batch slices");
 
         for b in 0..n_boxes {
             let off = b * dim;
@@ -788,7 +827,8 @@ mod tests {
         let mut out = vec![DcBoxScores::default(); n_boxes];
         score_dc_boxes_mla_batch(
             &q_c, &q_pe, &c_min, &c_max, &c_sc, &pe_min, &pe_max, &pe_sc, &mut out,
-        );
+        )
+        .expect("valid MLA batch slices");
 
         for b in 0..n_boxes {
             let c_off = b * DC_BOX_MLA_KV_LORA_DIM;
@@ -866,7 +906,8 @@ mod tests {
         }
 
         let mut scores = vec![DcBoxScores::default(); n_blocks];
-        score_dc_boxes_batch(&q, &b_min_flat, &b_max_flat, &scales, &mut scores);
+        score_dc_boxes_batch(&q, &b_min_flat, &b_max_flat, &scales, &mut scores)
+            .expect("valid post-RoPE slices");
 
         let mut violations = 0usize;
         for (blk, score) in scores.iter().enumerate() {
@@ -946,7 +987,8 @@ mod tests {
             &pe_max,
             &pe_sc,
             &mut scores,
-        );
+        )
+        .expect("valid MLA slices");
 
         let mut violations = 0usize;
         for (blk, score) in scores.iter().enumerate() {
@@ -1010,7 +1052,8 @@ mod tests {
         }
 
         let mut scores = vec![DcBoxScores::default(); n_blocks];
-        score_dc_boxes_batch(&q, &b_min_flat, &b_max_flat, &scales, &mut scores);
+        score_dc_boxes_batch(&q, &b_min_flat, &b_max_flat, &scales, &mut scores)
+            .expect("valid post-RoPE slices");
 
         assert!(
             scores[needle_blk].ub >= exact_needle,
@@ -1085,8 +1128,86 @@ mod tests {
             ub: 9.0,
             midpoint: 9.0,
         }; 1];
-        score_dc_boxes_batch(&q, &b_min, &b_max, &[0], &mut out);
+        score_dc_boxes_batch(&q, &b_min, &b_max, &[0], &mut out).expect("valid zero-scale batch");
         assert_eq!(out[0], zero_score);
+    }
+
+    #[test]
+    fn batch_scoring_rejects_short_slices_and_overflow_with_typed_errors() {
+        let q = [1.0f32; 8];
+        let b_min = [0i8; 16];
+        let b_max = [0i8; 16];
+        let scales = [0u16; 2];
+        let mut short_out = [DcBoxScores::default(); 1];
+        let mut ok_out = [DcBoxScores::default(); 2];
+
+        assert!(matches!(
+            score_dc_boxes_batch(&q, &b_min, &b_max, &scales, &mut short_out),
+            Err(CpuMoeError::BufferLengthMismatch {
+                what: "out_scores",
+                expected: 2,
+                actual: 1
+            })
+        ));
+        assert!(matches!(
+            score_dc_boxes_batch(&q, &b_min[..8], &b_max, &scales, &mut ok_out),
+            Err(CpuMoeError::BufferLengthMismatch {
+                what: "b_min_flat",
+                expected: 16,
+                actual: 8
+            })
+        ));
+        assert!(matches!(
+            score_dc_boxes_batch(&q, &b_min, &b_max[..12], &scales, &mut ok_out),
+            Err(CpuMoeError::BufferLengthMismatch {
+                what: "b_max_flat",
+                expected: 16,
+                actual: 12
+            })
+        ));
+        assert!(matches!(
+            validate_flat_box_slices("b_min_flat", "b_max_flat", usize::MAX, 2, 0, 0),
+            Err(CpuMoeError::InvalidShape(_))
+        ));
+
+        let q_pe = [1.0f32; 4];
+        let pe = [0i8; 8];
+        assert!(matches!(
+            score_dc_boxes_mla_batch(
+                &q,
+                &q_pe,
+                &b_min,
+                &b_max,
+                &scales,
+                &pe,
+                &pe,
+                &scales[..1],
+                &mut ok_out,
+            ),
+            Err(CpuMoeError::BufferLengthMismatch {
+                what: "pe_scales_f16",
+                expected: 2,
+                actual: 1
+            })
+        ));
+        assert!(matches!(
+            score_dc_boxes_mla_batch(
+                &q,
+                &q_pe,
+                &b_min,
+                &b_max,
+                &scales,
+                &pe,
+                &pe[..4],
+                &scales,
+                &mut ok_out,
+            ),
+            Err(CpuMoeError::BufferLengthMismatch {
+                what: "pe_max_flat",
+                expected: 8,
+                actual: 4
+            })
+        ));
     }
 
     #[test]

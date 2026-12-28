@@ -662,6 +662,10 @@ fn validate_rejects_broken_invariants() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn from_config_populates_tier1_families_and_extended_fields() {
     let freqs = RopeFreqs::new(&[1.0; 64], 128).unwrap();
     let llama3 = RopeLlama3Params {

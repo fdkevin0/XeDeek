@@ -202,6 +202,18 @@ fn after_colon(s: &str) -> &str {
     s.split_once(": ").map_or(s, |(_, x)| x)
 }
 
+fn compact_gpu_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let no_driver = trimmed.strip_suffix(" (xe.ko)").unwrap_or(trimmed);
+    let cleaned = no_driver.replace("(R)", "").replace("(TM)", "");
+    cleaned
+        .strip_suffix(" Graphics")
+        .unwrap_or(&cleaned)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn gpu_row(r: &DoctorReport, tune: bool) -> Row {
     let (st, culprit) = worst(r, &GPU_CHECKS);
     let fix = fix_of(culprit);
@@ -213,29 +225,35 @@ fn gpu_row(r: &DoctorReport, tune: bool) -> Row {
     let mut p: Vec<String> = Vec::with_capacity(5);
     if let Some(ref prof) = r.profile {
         let g = &prof.gpu;
-        let eu = format!("{} ({} EU @ {}MHz)", g.name, g.total_eus, g.core_clock_mhz);
-        p.push(if tune { eu } else { g.name.clone() });
+        let name = compact_gpu_name(&g.name);
+        let eu = format!("{name} ({} EU @ {}MHz)", g.total_eus, g.core_clock_mhz);
+        p.push(if tune { eu } else { name });
     } else if let Some(ref cal) = r.calibration {
-        p.push(cal.device.clone());
+        p.push(compact_gpu_name(&cal.device));
     } else if let Some((_, x)) = drv.and_then(|s| s.split_once('(')) {
         p.extend(x.split(')').next().map(str::to_owned));
     }
+    let backend = find(r, "gpu_backend").map(|b| {
+        let d = b.detail.as_str();
+        if d.starts_with("Direct-xe") {
+            "Direct-xe"
+        } else if d.starts_with("Level Zero") {
+            "L0"
+        } else {
+            d
+        }
+    });
     if let Some(b) = drv {
         let k = if b.contains("i915") {
             "i915"
         } else {
             b.split_whitespace().next().unwrap_or(b)
         };
-        p.push(k.into());
+        if !(k == "xe" && backend == Some("Direct-xe")) {
+            p.push(k.into());
+        }
     }
-    if let Some(d) = find(r, "gpu_backend").map(|b| b.detail.as_str()) {
-        let s = if d.starts_with("Direct-xe") {
-            "Direct-xe"
-        } else if d.starts_with("Level Zero") {
-            "L0"
-        } else {
-            d
-        };
+    if let Some(s) = backend {
         p.push(s.into());
     }
     if tune {
@@ -833,6 +851,36 @@ mod tests {
                 && plain.contains("→ xe.ko: i915.force_probe=!56a0 xe.force_probe=56a0")
         );
         assert!(plain.contains("▲ service") && plain.contains("stopped → run xedeek daemon start"));
+    }
+
+    #[test]
+    fn check_mode_does_not_truncate_rebar_for_real_arc_names_or_unprobed_fallback() {
+        let mut with_long_name = sample_report("check");
+        with_long_name.profile.as_mut().unwrap().gpu.name =
+            "Intel(R) Arc(TM) A770 Graphics (xe.ko)".into();
+        let plain_long = format_doctor_report_with_mode(&with_long_name, RenderMode::Plain);
+        assert!(
+            max_visible_width(&plain_long) <= CHECK_MAX_COLS,
+            "{plain_long}"
+        );
+        assert!(
+            plain_long.contains("Intel Arc A770 · Direct-xe · PCIe 16GT/s x16 · ReBAR 16.0 GiB")
+        );
+        assert!(!plain_long.contains('…'), "{plain_long}");
+
+        let mut unprobed = sample_report("check");
+        unprobed.profile = None;
+        unprobed.calibration = None;
+        let plain_unprobed = format_doctor_report_with_mode(&unprobed, RenderMode::Plain);
+        assert!(
+            max_visible_width(&plain_unprobed) <= CHECK_MAX_COLS,
+            "{plain_unprobed}"
+        );
+        assert!(
+            plain_unprobed.contains("ReBAR 16.0 GiB"),
+            "{plain_unprobed}"
+        );
+        assert!(!plain_unprobed.contains('…'), "{plain_unprobed}");
     }
 
     #[test]

@@ -375,7 +375,7 @@ impl DcBoxIndex {
             let kvh = qh / gqa_ratio;
             let (b_min, b_max, b_scales) = planes[layer * *num_kv_heads + kvh].slices(num_subs);
             let q = &q_heads[qh * *head_dim..(qh + 1) * *head_dim];
-            score_dc_boxes_batch(q, b_min, b_max, b_scales, &mut sub_scores);
+            score_dc_boxes_batch(q, b_min, b_max, b_scales, &mut sub_scores)?;
             reduce_sub_scores_max(&sub_scores, &mut page_scores);
         }
         Ok(page_scores)
@@ -449,7 +449,7 @@ impl DcBoxIndex {
                 pe_max,
                 pe_sc,
                 &mut sub_scores,
-            );
+            )?;
             reduce_sub_scores_max(&sub_scores, &mut page_scores);
         }
         Ok(page_scores)

@@ -833,6 +833,10 @@ fn verify_d2h_sizes(ctx: &L0Context, rt: &mut L0Runtime) -> Vec<Vec<u8>> {
     results
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn measure_prefill_gemm_and_d2h(
     selection: GpuBackendSelection,
 ) -> (f64, f64, Vec<u16>, Vec<Vec<u8>>) {

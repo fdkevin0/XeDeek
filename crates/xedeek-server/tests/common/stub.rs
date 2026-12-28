@@ -13,9 +13,10 @@ use xedeek_core::{DaemonConfig, ModelRegistry, ModelSpec};
 use xedeek_hf::tokenizer::ModelTokenizer;
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 use xedeek_server::{
-    serve_daemon_tcp, DaemonState, GenMetrics, GenerateRequest, InferenceEngine, InferenceError,
-    LifecycleProgressEvent, ResponseFormatMode, RunnerBackend, RunnerControl, RunnerExit,
-    RunnerSpawnRequest, SessionConfig, SpawnedRunner, TokenBatch, VisionBackend,
+    build_daemon_router_with_auth, CorsPolicy, DaemonState, GenMetrics, GenerateRequest,
+    InferenceEngine, InferenceError, LifecycleProgressEvent, ResponseFormatMode, RunnerBackend,
+    RunnerControl, RunnerExit, RunnerSpawnRequest, SessionConfig, SpawnedRunner, TokenBatch,
+    VisionBackend,
 };
 
 use super::{http_tcp, load_req, start_daemon, HttpReply, ParsedSse};
@@ -539,6 +540,27 @@ impl LoadedTestServer {
         cfg: SessionConfig,
         vision: Option<Arc<dyn VisionBackend>>,
     ) -> Self {
+        Self::start_with_options(model_id, engine, tok, cfg, vision, None).await
+    }
+
+    pub async fn start_with_api_key(
+        model_id: &str,
+        engine: Arc<dyn InferenceEngine>,
+        tok: Arc<ModelTokenizer>,
+        cfg: SessionConfig,
+        api_key: Option<&str>,
+    ) -> Self {
+        Self::start_with_options(model_id, engine, tok, cfg, None, api_key).await
+    }
+
+    async fn start_with_options(
+        model_id: &str,
+        engine: Arc<dyn InferenceEngine>,
+        tok: Arc<ModelTokenizer>,
+        cfg: SessionConfig,
+        vision: Option<Arc<dyn VisionBackend>>,
+        api_key: Option<&str>,
+    ) -> Self {
         let daemon_cfg = DaemonConfig {
             host: "127.0.0.1".into(),
             port: 0,
@@ -567,7 +589,16 @@ impl LoadedTestServer {
             .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve_daemon_tcp(listener, Arc::clone(&state)));
+        let srv_state = Arc::clone(&state);
+        let app = build_daemon_router_with_auth(Arc::clone(&state), CorsPolicy::AllowAll, api_key)
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    srv_state.wait_for_shutdown().await;
+                })
+                .await
+        });
         Self {
             addr,
             state,

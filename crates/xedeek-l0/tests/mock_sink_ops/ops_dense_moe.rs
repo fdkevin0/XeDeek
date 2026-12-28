@@ -13,6 +13,10 @@ use xedeek_l0::{
     W4a16Kernels, W4a16LinearSplitArgs,
 };
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn run_w4a16_and_g32_asym(cat: &KernelCatalog, fx: &mut Fixture) {
     let (w4, g32) = (W4a16Kernels::new(cat), W4a16G32AsymKernels::new(cat));
     let (rx, rqw, rsc, rres, rbias) = (
@@ -180,6 +184,10 @@ fn run_w4a16_and_g32_asym(cat: &KernelCatalog, fx: &mut Fixture) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn run_mxfp4_and_nvfp4(cat: &KernelCatalog, fx: &mut Fixture) {
     let (mx, nv) = (Mxfp4Kernels::new(cat), Nvfp4Kernels::new(cat));
     let (b, g) = (fx.b, fx.grp);
@@ -292,6 +300,10 @@ fn run_mxfp4_and_nvfp4(cat: &KernelCatalog, fx: &mut Fixture) {
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn run_moe_w4_w3_and_g32(cat: &KernelCatalog, fx: &mut Fixture) {
     let moe = MoeKernels::new(cat);
     let (b, g) = (fx.b, fx.grp);
@@ -424,6 +436,10 @@ fn run_moe_w4_w3_and_g32(cat: &KernelCatalog, fx: &mut Fixture) {
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn run_moe_hc_meta_and_routers(cat: &KernelCatalog, fx: &mut Fixture) {
     let moe = MoeKernels::new(cat);
     let (b, g) = (fx.b, fx.grp);

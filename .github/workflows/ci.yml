@@ -25,6 +25,7 @@ jobs:
       rust: ${{ steps.resolve.outputs.rust }}
       python: ${{ steps.resolve.outputs.python }}
       kernels: ${{ steps.resolve.outputs.kernels }}
+      kernel_compile: ${{ steps.resolve.outputs.kernel_compile }}
       supply_chain: ${{ steps.resolve.outputs.supply_chain }}
     steps:
       - name: Filter pull request paths
@@ -76,6 +77,9 @@ jobs:
               - 'crates/xedeek-engine/**'
               - 'scripts/check.sh'
               - '.github/workflows/ci.yml'
+            kernel_compile:
+              - 'src/kernels/**'
+              - 'scripts/build_zebin_pack.sh'
 
       - name: Resolve job matrix flags
         id: resolve
@@ -84,6 +88,7 @@ jobs:
           F_RUST: ${{ steps.filter.outputs.rust }}
           F_PYTHON: ${{ steps.filter.outputs.python }}
           F_KERNELS: ${{ steps.filter.outputs.kernels }}
+          F_KERNEL_COMPILE: ${{ steps.filter.outputs.kernel_compile }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "schedule" ]; then
@@ -91,6 +96,7 @@ jobs:
               echo "rust=false"
               echo "python=false"
               echo "kernels=false"
+              echo "kernel_compile=false"
               echo "supply_chain=true"
             } >> "$GITHUB_OUTPUT"
           elif [ "$EVENT_NAME" != "pull_request" ]; then
@@ -98,6 +104,7 @@ jobs:
               echo "rust=true"
               echo "python=true"
               echo "kernels=true"
+              echo "kernel_compile=true"
               echo "supply_chain=true"
             } >> "$GITHUB_OUTPUT"
           else
@@ -105,6 +112,7 @@ jobs:
               echo "rust=${F_RUST:-false}"
               echo "python=${F_PYTHON:-false}"
               echo "kernels=${F_KERNELS:-false}"
+              echo "kernel_compile=${F_KERNEL_COMPILE:-false}"
               echo "supply_chain=${F_RUST:-false}"
             } >> "$GITHUB_OUTPUT"
           fi
@@ -156,6 +164,116 @@ jobs:
 
       - name: Run kernel format, ESIMD lint, and ABI checks
         run: ./scripts/check.sh --strict kernels
+
+      - name: Install Rust toolchain (for xedeek-pack-zebin)
+        if: needs.changes.outputs.kernel_compile == 'true'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Rust build artifacts (packer)
+        if: needs.changes.outputs.kernel_compile == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ci-kernel-packer
+
+      - name: Setup Intel oneAPI, GPU APT repositories, mold & zstd
+        if: needs.changes.outputs.kernel_compile == 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+            | gpg --dearmor \
+            | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
+            | sudo tee /etc/apt/sources.list.d/oneAPI.list >/dev/null
+
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends software-properties-common mold zstd
+          sudo add-apt-repository -y ppa:kobuk-team/intel-graphics
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            intel-oneapi-compiler-dpcpp-cpp \
+            intel-ocloc \
+            libigc2 \
+            libigdfcl2
+
+      - name: Build single-arch acm-g10 .zebin_pack & enforce 0 B spill gate
+        if: needs.changes.outputs.kernel_compile == 'true'
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: |
+          set -euo pipefail
+          set +u
+          # shellcheck source=/dev/null
+          source /opt/intel/oneapi/setvars.sh --force >/dev/null
+          set -u
+          mkdir -p dist
+          ./scripts/build_zebin_pack.sh --arch acm-g10 --jobs 2 --out dist/xedeek_acm_g10.zebin_pack
+          python3 - <<'PY'
+          import re
+          import struct
+          import subprocess
+          import sys
+
+          raw = open("dist/xedeek_acm_g10.zebin_pack", "rb").read()
+          if raw[:4] != b"XZBP":
+              sys.exit("error: invalid XZBP magic in dist/xedeek_acm_g10.zebin_pack")
+          payload = (
+              raw[104:]
+              if raw[28] == 0
+              else subprocess.run(
+                  ["zstd", "-dc"], input=raw[104:], check=True, capture_output=True
+              ).stdout
+          )
+
+          pos = 0
+          kernels = 0
+          spills = []
+          while True:
+              idx = payload.find(b"\x7fELF", pos)
+              if idx < 0 or idx + 64 > len(payload):
+                  break
+              if (
+                  payload[idx + 4] == 2
+                  and payload[idx + 5] == 1
+                  and struct.unpack_from("<H", payload, idx + 18)[0] == 0xCD
+              ):
+                  e_shoff = struct.unpack_from("<Q", payload, idx + 40)[0]
+                  e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+                      "<HHH", payload, idx + 58
+                  )
+                  elf_end = idx + e_shoff + e_shentsize * e_shnum
+                  if elf_end <= len(payload) and e_shstrndx < e_shnum:
+                      shstr_off, shstr_sz = struct.unpack_from(
+                          "<QQ", payload, idx + e_shoff + e_shstrndx * e_shentsize + 24
+                      )
+                      shstr = payload[idx + shstr_off : idx + shstr_off + shstr_sz]
+                      for s in range(e_shnum):
+                          sh = idx + e_shoff + s * e_shentsize
+                          sh_name = struct.unpack_from("<I", payload, sh)[0]
+                          end = shstr.find(b"\x00", sh_name)
+                          if shstr[sh_name:end] == b".ze_info":
+                              off, sz = struct.unpack_from("<QQ", payload, sh + 24)
+                              text = payload[idx + off : idx + off + sz].decode("utf-8")
+                              cur = "<unknown>"
+                              for line in text.splitlines():
+                                  m = re.match(r"\s*-\s+name:\s*(.+)$", line)
+                                  if m:
+                                      cur = m.group(1).strip().strip("'\"")
+                                      kernels += 1
+                                  ms = re.match(r"\s*spill_mem_size:\s*(\d+)\s*$", line)
+                                  if ms and int(ms.group(1)) > 0:
+                                      spills.append((cur, int(ms.group(1))))
+                      pos = elf_end
+                      continue
+              pos = idx + 4
+
+          print(f"acm-g10 spill gate: {kernels} kernels checked, {len(spills)} with spill > 0 B")
+          if kernels == 0:
+              sys.exit("error: parsed 0 kernels from dist/xedeek_acm_g10.zebin_pack")
+          if spills:
+              for name, sz in spills:
+                  print(f"  SPILL: {name}: spill_mem_size={sz} B", file=sys.stderr)
+              sys.exit(f"error: {len(spills)} kernel(s) violated 0 B spill gate")
+          PY
 
   python:
     name: Python Format, Lint & Unit Tests

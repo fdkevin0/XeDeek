@@ -32,6 +32,10 @@ fn det_matrix(len: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn build_synthetic_qwen3_gptq_files(work_dir: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let (hidden, inter, vocab, n_heads, n_kv, head_dim) = (128, 256, 64, 2, 2, 64);
 

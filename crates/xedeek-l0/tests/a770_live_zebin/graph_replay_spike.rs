@@ -118,6 +118,10 @@ fn print_driver_graph_extensions(ctx: &L0Context) {
 
 #[test]
 #[ignore = "requires Intel Arc A770 GPU and compiled .zebin kernels"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn a770_l0_command_list_graph_replay_spike() {
     let g = GpuTestCtx::new();
     let ctx = &g.ctx;

@@ -95,6 +95,10 @@ fn down_accum_hc_params(
 
 #[test]
 #[ignore = "requires live Intel Arc A770 and compiled kernel objects"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn live_a770_family2_moe_w3a16_gate_up_and_w4a16_down() {
     let mut g = GpuTestCtx::new();
     const HIDDEN: usize = 256;
@@ -398,6 +402,10 @@ fn live_a770_w4a16_linear_hc_inject_parity() {
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU and compiled .zebin_pack"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn live_a770_moe_w4a16_down_accum_hc_inject_parity() {
     let mut g = GpuTestCtx::new();
     let (hidden, inter, top_k, m2) = (2048usize, 512usize, 4usize, 2usize);
@@ -685,6 +693,10 @@ fn live_a770_rank6_dhc_and_moe_router_v2_parity_and_timing() {
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn live_a770_router_m1_512_and_m2_meta_parity() {
     let mut g = GpuTestCtx::new();
     let cat = Rc::clone(&g.catalog);

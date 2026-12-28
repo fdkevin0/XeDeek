@@ -128,6 +128,10 @@ fn sniffs_unseen_dense_gqa_and_hybrid_layers() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn sniffs_specialized_routes_flashnext_inkling_mla_gptoss() {
     // FlashNext (GDN + QSA-256 + DHC-4 + SparseMoE + PLE)
     let mut fn_t = base("model.language_model", 248_320, 2048, false);

@@ -86,6 +86,10 @@ fn kernels_ext_a770_smoke() {
     g.finish();
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn check_sparse_decode_zero_ulp(
     g: &mut GpuTestCtx,
     counts: &[i32],
@@ -861,6 +865,10 @@ enum SpikeDynKind {
     GqaDecode { swa_window: i32, swa_ring_cap: i32 },
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn emit_compiled_decode_step_tracked<S: ComputeSink + ?Sized>(
     catalog: &xedeek_l0::KernelCatalog,
     ops: &[FusedOp],
@@ -1057,6 +1065,10 @@ fn read_norm_u16(list: &mut xedeek_l0::ImmediateList, b: &mut GraphBenchBufs) ->
     bytemuck::cast_slice(&b.h_stage.as_bytes()[..256 * 2]).to_vec()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn run_compiled_graph_replay_benchmark() {
     let mut g = GpuTestCtx::new();
     let (cfg, plan, program) = build_graph_bench_program();

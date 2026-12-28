@@ -140,6 +140,10 @@ fn live_a770_catalog_loads_all_available_units() {
 
 #[test]
 #[ignore = "requires live Intel Arc A770 and compiled kernel objects"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn live_a770_device_arena_pinned_pool_recorded_graph_and_schema_guard() {
     let ctx = L0Context::new().expect("L0Context::new");
     let catalog = KernelCatalog::load_from_dir(&ctx, kernels_dir()).expect("KernelCatalog");
@@ -507,6 +511,10 @@ fn dequant_kv_slot128(
     out
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn check_fused_qknorm_rope_kvwrite_case(
     g: &mut GpuTestCtx,
     has_qk_norm: bool,
@@ -684,6 +692,10 @@ fn live_a770_fused_qknorm_rope_kvwrite_all_4_variants_preserve_page_table() {
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn live_a770_gqa128_k8v4_decode_and_prefill_parity() {
     let mut g = GpuTestCtx::new();
     const NH: usize = 8;

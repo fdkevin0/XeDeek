@@ -76,6 +76,10 @@ fn nvfp4_g16_dense_linear_parity_and_bandwidth_live() {
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn nvfp4_g16_moe_gate_up_and_down_parity_live() {
     let mut g = GpuTestCtx::new();
     const NUM_EXPERTS: usize = 6;

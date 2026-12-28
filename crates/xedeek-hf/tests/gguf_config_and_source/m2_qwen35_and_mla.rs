@@ -100,6 +100,10 @@ fn make_q8_0_rows(rows: usize, cols: usize, row_val_fn: impl Fn(usize) -> i8) ->
 /// Builds a miniature valid `qwen35` GGUF (`raw_block_count = 3, nextn_predict_layers = 1` ->
 /// `num_hidden_layers = 2`, `full_attention_interval = 2`: `blk.0` is GDN, `blk.1` is Full-Attn,
 /// `blk.2` is trailing MTP `nextn.*` ignored by the target loader).
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn base_qwen35_gguf(
     arch: &str,
     ssm_a_vals: [f32; 2],
@@ -681,6 +685,10 @@ fn deepseek2_glm47_metadata_yarn_mscale_and_sigmoid_inference() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn deepseek2_glm47_split_and_fused_kv_b_match_fp64_formula_and_moe_experts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("glm47_flash_m2.gguf");
@@ -1000,6 +1008,10 @@ fn make_gdn_conv1d_tiled_c_by_k() -> Vec<f32> {
     out
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn build_qwen35_vhead_untile_gguf() -> GgufBuilder {
     let mut beta_f16 = Vec::new();
     for v in [1.5f32, 3.5, 2.5, 4.5] {

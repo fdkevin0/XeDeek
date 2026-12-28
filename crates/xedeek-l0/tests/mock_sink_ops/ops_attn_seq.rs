@@ -25,6 +25,10 @@ use xedeek_l0::{
     WideResReadRmsNormArgs, WideResWriteArgs, INKLING_HIDDEN,
 };
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn run_attn_and_gqa64(cat: &KernelCatalog, fx: &mut Fixture) {
     let (attn, gqa64) = (AttnKernels::new(cat), Gqa64SinkKernels::new(cat));
     let (b, kv, kvh) = (fx.b, fx.kv, fx.kv_host);
@@ -218,6 +222,10 @@ fn run_attn_and_gqa64(cat: &KernelCatalog, fx: &mut Fixture) {
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn run_gdn_and_mla(cat: &KernelCatalog, fx: &mut Fixture) {
     let (gdn, mla) = (GdnKernels::new(cat), MlaKernels::new(cat));
     let b = fx.b;
@@ -391,6 +399,10 @@ fn run_gdn_and_mla(cat: &KernelCatalog, fx: &mut Fixture) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn run_nemochonk_and_misc(cat: &KernelCatalog, fx: &mut Fixture) {
     let (nc, misc) = (NemoChonkKernels::new(cat), MiscKernels::new(cat));
     let b = fx.b;

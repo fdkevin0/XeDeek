@@ -102,6 +102,10 @@ fn check_fused_gate_up_case(g: &mut GpuTestCtx, m: usize, inter: usize, hidden: 
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn run_moe_m1_and_grouped_suite(g: &mut GpuTestCtx) {
     const HIDDEN: usize = 256;
     const INTER: usize = 96; // exercises K % 64 == 32 padded stride on down_proj!

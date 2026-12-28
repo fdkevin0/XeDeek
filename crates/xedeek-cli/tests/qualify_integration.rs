@@ -120,6 +120,10 @@ fn reply_chat(
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 async fn handle_request(
     req: Request<hyper::body::Incoming>,
     behavior: ServerBehavior,

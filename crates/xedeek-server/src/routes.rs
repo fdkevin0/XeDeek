@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -116,15 +117,81 @@ fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Builds the daemon data-plane Axum [`Router`] with host/env-derived CORS policy and
-/// lifecycle-aware OpenAI/observability routes.
-pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
-    let cors = CorsPolicy::for_host_and_env(state.daemon_cfg().host());
-    build_daemon_router_with_cors(state, cors)
+/// Constant-time byte slice comparison without `unsafe` to prevent timing side channels.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
 }
 
-/// Builds the daemon data-plane Axum [`Router`] with an explicit [`CorsPolicy`].
+fn resolve_api_key(raw: Option<&str>) -> Option<Arc<str>> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Arc::<str>::from)
+}
+
+fn unauthorized_api_key_response() -> Response {
+    let body = json!({
+        "error": {
+            "message": "Invalid or missing API key. Provide `Authorization: Bearer <XEDEEK_API_KEY>`.",
+            "type": "authentication_error",
+            "param": Value::Null,
+            "code": "invalid_api_key",
+        }
+    });
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
+        Json(body),
+    )
+        .into_response()
+}
+
+async fn require_bearer_auth(
+    State(expected_key): State<Arc<str>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.uri().path() == "/health" {
+        return next.run(request).await;
+    }
+    let provided = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_key.as_bytes())) {
+        next.run(request).await
+    } else {
+        unauthorized_api_key_response()
+    }
+}
+
+/// Builds the daemon data-plane Axum [`Router`] with host/env-derived CORS policy,
+/// optional `XEDEEK_API_KEY` Bearer authentication, and lifecycle-aware OpenAI/observability routes.
+pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
+    let cors = CorsPolicy::for_host_and_env(state.daemon_cfg().host());
+    let api_key = std::env::var("XEDEEK_API_KEY").ok();
+    build_daemon_router_with_auth(state, cors, api_key.as_deref())
+}
+
+/// Builds the daemon data-plane Axum [`Router`] with an explicit [`CorsPolicy`] and no API key auth.
 pub fn build_daemon_router_with_cors(state: Arc<DaemonState>, cors: CorsPolicy) -> Router {
+    build_daemon_router_with_auth(state, cors, None)
+}
+
+/// Builds the daemon data-plane Axum [`Router`] with explicit [`CorsPolicy`] and optional Bearer
+/// `api_key` authentication (`None` or blank disables auth with zero middleware overhead).
+pub fn build_daemon_router_with_auth(
+    state: Arc<DaemonState>,
+    cors: CorsPolicy,
+    api_key: Option<&str>,
+) -> Router {
     let router = Router::new()
         .route("/health", get(handle_daemon_health))
         .route("/ready", get(handle_daemon_ready))
@@ -142,6 +209,14 @@ pub fn build_daemon_router_with_cors(state: Arc<DaemonState>, cors: CorsPolicy) 
             post(handle_daemon_completions).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .with_state(state);
+    let router = if let Some(expected_key) = resolve_api_key(api_key) {
+        router.layer(middleware::from_fn_with_state(
+            expected_key,
+            require_bearer_auth,
+        ))
+    } else {
+        router
+    };
     if let Some(layer) = cors.into_layer() {
         router.layer(layer)
     } else {
@@ -393,4 +468,30 @@ async fn handle_daemon_api_metrics(State(state): State<Arc<DaemonState>>) -> Res
 
 async fn handle_dashboard() -> Html<&'static str> {
     Html(DASHBOARD_HTML)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{constant_time_eq, resolve_api_key};
+
+    #[test]
+    fn constant_time_eq_compares_bytes_and_lengths() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"tok-alpha-123", b"tok-alpha-123"));
+        assert!(!constant_time_eq(b"tok-alpha-123", b"tok-alpha-124"));
+        assert!(!constant_time_eq(b"tok-alpha-123", b"tok-alpha-12"));
+        assert!(!constant_time_eq(b"tok-alpha-123", b"tok-alpha-123\0"));
+        assert!(!constant_time_eq(b"short", b"longer-value"));
+    }
+
+    #[test]
+    fn resolve_api_key_ignores_unset_or_blank_and_trims_valid_keys() {
+        assert!(resolve_api_key(None).is_none());
+        assert!(resolve_api_key(Some("")).is_none());
+        assert!(resolve_api_key(Some("   \t\n ")).is_none());
+        assert_eq!(
+            resolve_api_key(Some("  my-secret-key\n")).as_deref(),
+            Some("my-secret-key")
+        );
+    }
 }

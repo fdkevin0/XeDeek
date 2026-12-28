@@ -22,6 +22,10 @@ const PROMPT_IDS: [i32; 42] = [
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU / local model weights"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
     let Some((model_path, draft_path)) = require_hf_pair("qwen3-30b-a3b", "qwen3-30b-a3b-dflash2")
     else {
@@ -158,6 +162,10 @@ fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU and local NemoChonk checkpoint via XEDEEK_NEMOCHONK_DIR"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn nemochonk_nano_live_a770_golden_parity_and_mtp() {
     use std::path::PathBuf;
     use xedeek_engine::compiled::{CompiledEngine, CompiledLoadOptions};

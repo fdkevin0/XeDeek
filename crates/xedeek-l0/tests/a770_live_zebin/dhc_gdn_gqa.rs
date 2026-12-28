@@ -325,6 +325,10 @@ fn live_a770_gdn_ab_conv1d_silu_fused_parity() {
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn live_qwen38_qknorm_prope_kvwrite_with_idx_parity() {
     let mut g = GpuTestCtx::new();
     const NH: usize = 16;
@@ -446,6 +450,10 @@ fn live_qwen38_qknorm_prope_kvwrite_with_idx_parity() {
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn live_a770_gqa_sparse_split_parity() {
     let mut g = GpuTestCtx::new();
     const M: usize = 2;
@@ -572,6 +580,10 @@ fn live_a770_gqa_sparse_split_parity() {
 
 #[test]
 #[ignore = "requires live Intel Arc A770 and compiled kernel objects"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
     let mut g = GpuTestCtx::new();
     let fx = GdnFixture::new(&mut g, 4, 12, 4);
@@ -763,6 +775,10 @@ fn dequant_kv_slot256(
     out
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing long integration test function"
+)]
 fn check_gqa256_lowbit_mode(g: &mut GpuTestCtx, kv_quant: KvQuantMode) {
     const NH: usize = 16;
     const NKV: usize = 2;

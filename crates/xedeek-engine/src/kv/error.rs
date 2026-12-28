@@ -30,6 +30,9 @@ pub enum KvError {
     /// Level Zero device allocation or copy failure in paged KV.
     #[error(transparent)]
     L0(#[from] xedeek_l0::L0Error),
+    /// CPU MoE or DC-Box kernel validation error.
+    #[error(transparent)]
+    CpuMoe(#[from] xedeek_cpu_moe::CpuMoeError),
     /// Underlying filesystem I/O failure.
     #[error("NVMe I/O error: {0}")]
     Io(#[from] std::io::Error),

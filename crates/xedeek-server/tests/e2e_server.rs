@@ -17,7 +17,9 @@ use xedeek_server::{
 };
 
 use common::stub::{LoadedTestServer, StubEngine};
-use common::{assert_json_subset, http_tcp, load_req, qwen_tokenizer, ParsedSse};
+use common::{
+    assert_json_subset, http_tcp, http_tcp_with_headers, load_req, qwen_tokenizer, ParsedSse,
+};
 
 fn assert_contains_all(haystack: &str, needles: &[&str]) {
     for &n in needles {
@@ -405,6 +407,91 @@ async fn strict_openai_validation_sanitized_500_and_cors_policy() {
         CorsPolicy::RestrictOrigins(vec![origin])
     );
     srv.shutdown().await;
+}
+
+fn assert_unauthorized_openai_json(reply: &common::HttpReply) {
+    assert_eq!(reply.status, 401, "body: {}", reply.body);
+    assert_eq!(reply.header("www-authenticate"), Some("Bearer"));
+    let body = reply.json();
+    assert_eq!(body["error"]["type"], "authentication_error");
+    assert!(body["error"]["param"].is_null());
+    assert_eq!(body["error"]["code"], "invalid_api_key");
+    assert_ne!(body["error"]["message"].as_str().unwrap_or(""), "");
+}
+
+#[tokio::test]
+async fn bearer_auth_middleware_enforces_key_and_exempts_health() {
+    let chat_body = r#"{"messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+
+    let open_tok = qwen_tokenizer();
+    let open_engine = StubEngine::text(Arc::clone(&open_tok), "open-mock", "ok").build();
+    let open_srv = LoadedTestServer::start_with_api_key(
+        "open-mock",
+        open_engine,
+        open_tok,
+        SessionConfig::default(),
+        None,
+    )
+    .await;
+    assert_eq!(open_srv.get("/health").await.status, 200);
+    assert_eq!(open_srv.get("/v1/models").await.status, 200);
+    assert_eq!(open_srv.post_chat(chat_body).await.status, 200);
+    open_srv.shutdown().await;
+
+    let auth_tok = qwen_tokenizer();
+    let auth_engine = StubEngine::text(Arc::clone(&auth_tok), "auth-mock", "ok").build();
+    let auth_srv = LoadedTestServer::start_with_api_key(
+        "auth-mock",
+        auth_engine,
+        auth_tok,
+        SessionConfig::default(),
+        Some("xedeek-test-secret"),
+    )
+    .await;
+
+    assert_eq!(auth_srv.get("/health").await.status, 200);
+    assert_unauthorized_openai_json(&auth_srv.get("/v1/models").await);
+    assert_unauthorized_openai_json(&auth_srv.post_chat(chat_body).await);
+    assert_unauthorized_openai_json(
+        &http_tcp_with_headers(
+            auth_srv.addr,
+            "GET",
+            "/v1/models",
+            None,
+            &[("authorization", "Bearer wrong-secret")],
+        )
+        .await,
+    );
+    assert_unauthorized_openai_json(
+        &http_tcp_with_headers(
+            auth_srv.addr,
+            "GET",
+            "/v1/models",
+            None,
+            &[("authorization", "Basic xedeek-test-secret")],
+        )
+        .await,
+    );
+
+    let ok_models = http_tcp_with_headers(
+        auth_srv.addr,
+        "GET",
+        "/v1/models",
+        None,
+        &[("authorization", "Bearer xedeek-test-secret")],
+    )
+    .await;
+    assert_eq!(ok_models.status, 200, "body: {}", ok_models.body);
+    let ok_chat = http_tcp_with_headers(
+        auth_srv.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(chat_body),
+        &[("authorization", "Bearer xedeek-test-secret")],
+    )
+    .await;
+    assert_eq!(ok_chat.status, 200, "body: {}", ok_chat.body);
+    auth_srv.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
