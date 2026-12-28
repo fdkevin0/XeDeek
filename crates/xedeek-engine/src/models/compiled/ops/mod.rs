@@ -1,32 +1,39 @@
 //! Deep stateless primitive dispatcher module for [`super::CompiledEngine`].
-//!
-//! Exposes [`CompiledBackend`], [`dispatch_fused_op`], [`MutableDecodePatch`],
-//! [`dispatch_snapshot_gdn_slot0`], and [`dispatch_attnres_lm_row`] while encapsulating GQA,
-//! GDN, MLA, FFN, and `AttnRes` kernel-level dispatchers in private submodules.
 
 mod attn;
 mod attnres;
-mod ffn;
+pub(crate) mod dsa;
+pub(crate) mod ffn;
 mod gdn;
+mod gdp;
 mod mla;
+mod wide_res;
 
-use xedeek_l0::{ComputeSink, Gqa64SinkKernels, ImmediateList, L0Runtime, MiscKernels};
+use bytemuck::cast_slice;
+use xedeek_l0::{
+    ComputeSink, DeviceArena, Gqa64SinkKernels, ImmediateList, L0Runtime, MiscKernels,
+    PinnedHostBuffer,
+};
 
 use crate::causal_target::{AuxCaptureBuf, DevSlice};
 use crate::linear_dispatch::LinearWeight;
 use crate::models::causal::rmsnorm_f16_typed;
-use crate::moe::{MoeExecutor, MoeGpuCtx, RoutedStep};
+use crate::moe::{
+    MoeExecutor, MoeGpuCtx, RouteProbe, RoutedStep, SplitMoeScratch, SplitRoutedStep,
+};
 use crate::telemetry::op_profiler::{OP_TAG_ATTN_GQA, OP_TAG_NORM_RESIDUAL};
 use crate::EngineError;
 
 use super::{
     args, ws_slot, CompiledDispatchCtx, CompiledLmMode, CompiledMoeAct, FusedOp, MoeLayerWeights,
-    WsSlot,
+    NemoChonkBlockProbe, WsSlot,
 };
 
 pub(crate) use attn::MutableDecodePatch;
 pub(crate) use attnres::dispatch_attnres_lm_row;
 use ffn::dispatch_resident_compiled_moe;
+#[cfg(test)]
+use ffn::dispatch_resident_split_mxfp4;
 #[cfg(test)]
 pub(crate) use gdn::encode_gdn_replay_layer_ptrs;
 pub(crate) use gdn::{dispatch_snapshot_gdn_slot0, GdnSpecRollback};
@@ -34,14 +41,22 @@ pub(crate) use gdn::{dispatch_snapshot_gdn_slot0, GdnSpecRollback};
 pub(crate) type MockMoeHook<'a, S> =
     &'a dyn Fn(&CompiledDispatchCtx<'_>, &mut S, &RoutedStep<'_>) -> Result<(), EngineError>;
 
-/// Zero-cost backend separating GPU compute submission from hybrid CPU/GPU `MoeExecutor`
-/// and optional speculative `AuxCaptureBuf`.
+/// Optional block-probe capture state attached only during `CompiledEngine::forward_with_probes`.
+pub(crate) struct WideProbeCapture<'a> {
+    pub(crate) stage: &'a mut PinnedHostBuffer,
+    pub(crate) probes: &'a mut Vec<NemoChonkBlockProbe>,
+    pub(crate) last_moe_probe: Option<RouteProbe>,
+}
+
+/// Zero-cost backend separating GPU compute submission from hybrid CPU/GPU `MoeExecutor`,
+/// optional speculative `AuxCaptureBuf`, and optional WideResidual block probes.
 pub(crate) enum CompiledBackend<'a, S: ComputeSink + ?Sized = ImmediateList> {
     Live(
         &'a mut L0Runtime,
         Option<&'a mut MoeExecutor>,
         &'a mut AuxCaptureBuf,
         &'a mut u64,
+        Option<WideProbeCapture<'a>>,
     ),
     Sink(&'a mut S, Option<MockMoeHook<'a, S>>),
 }
@@ -52,11 +67,10 @@ impl<S: ComputeSink + ?Sized> CompiledBackend<'_, S> {
         ctx: &CompiledDispatchCtx<'_>,
         layer: usize,
     ) -> Result<(), EngineError> {
-        if let Self::Live(rt, _, aux, _) = self {
-            let list = rt.compute()?;
+        if let Self::Live(rt, _, aux, ..) = self {
             aux.capture_layer(
                 ctx.catalog,
-                list,
+                rt.compute()?,
                 layer,
                 ctx.ws.d_residual.addr(),
                 ctx.batch.m() as i32,
@@ -73,7 +87,7 @@ impl<S: ComputeSink + ?Sized> CompiledBackend<'_, S> {
         act: CompiledMoeAct,
     ) -> Result<(), EngineError> {
         match self {
-            Self::Live(rt, mx_opt, _, total_lt) => {
+            Self::Live(rt, mx_opt, _, total_lt, _) => {
                 **total_lt += step.m as u64;
                 let mx = mx_opt
                     .as_deref_mut()
@@ -97,6 +111,84 @@ impl<S: ComputeSink + ?Sized> CompiledBackend<'_, S> {
             }
         }
     }
+
+    pub(crate) fn begin_split_route(
+        &mut self,
+        ws_arena: &DeviceArena,
+        sc: &SplitMoeScratch,
+        m: usize,
+    ) -> Result<(), EngineError> {
+        if let Self::Live(rt, mx_opt, ..) = self {
+            let mx = mx_opt
+                .as_deref_mut()
+                .ok_or_else(|| EngineError::Runtime("missing MoeExecutor".into()))?;
+            mx.begin_split_route_d2h(ws_arena, rt.compute()?, sc, m)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_split_routed(
+        &mut self,
+        ctx: &mut CompiledDispatchCtx<'_>,
+        step: &SplitRoutedStep<'_>,
+    ) -> Result<(DevSlice, Option<RouteProbe>), EngineError> {
+        match self {
+            Self::Live(rt, mx_opt, _, total_lt, _) => {
+                **total_lt += step.m as u64;
+                let mx = mx_opt
+                    .as_deref_mut()
+                    .ok_or_else(|| EngineError::Runtime("missing MoeExecutor".into()))?;
+                let mut gpu = args!(MoeGpuCtx; weight_arena: ctx.weight_arena, ws_arena: ctx.ws_arena, runtime: rt, catalog: ctx.catalog);
+                mx.finish_split_routed(step, &mut gpu)
+            }
+            #[cfg(test)]
+            Self::Sink(s, _) => Ok((dispatch_resident_split_mxfp4(ctx, *s, step)?, None)),
+            #[cfg(not(test))]
+            Self::Sink(_, _) => Err(EngineError::Runtime(
+                "SplitPhase Latent MoE sink unsupported".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn set_last_moe_probe(&mut self, probe: Option<RouteProbe>) {
+        if let Self::Live(_, _, _, _, Some(cap)) = self {
+            cap.last_moe_probe = probe;
+        }
+    }
+
+    pub(crate) fn capture_wide_probe(
+        &mut self,
+        ctx: &CompiledDispatchCtx<'_>,
+        bid: usize,
+    ) -> Result<(), EngineError> {
+        let Self::Live(rt, _, _, _, Some(cap)) = self else {
+            return Ok(());
+        };
+        let (m, dim) = (ctx.batch.m(), ctx.cfg.hidden_size as usize);
+        let (bytes, list) = (3 * dim * 4, rt.compute()?);
+        ctx.ws.d_streams.offset_bytes((m - 1) * bytes).copy_d2h(
+            ctx.ws_arena,
+            list,
+            cap.stage,
+            0,
+            bytes,
+            None,
+            &[],
+        )?;
+        list.synchronize()?;
+        let s_f32: &[f32] = cast_slice(&cap.stage.as_bytes()[..bytes]);
+        let mut streams_l2 = [0.0f32; 3];
+        for (s, dst) in streams_l2.iter_mut().enumerate() {
+            *dst = s_f32[s * dim..(s + 1) * dim]
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                .sqrt() as f32;
+        }
+        let (moe_top_ids, moe_top_wts) = cap.last_moe_probe.take().unwrap_or_default();
+        cap.probes.push(args!(NemoChonkBlockProbe; block_idx: bid, moe_top_ids: moe_top_ids, moe_top_wts: moe_top_wts, streams_l2: streams_l2));
+        Ok(())
+    }
 }
 
 fn ctx_rmsnorm<S: ComputeSink + ?Sized>(
@@ -104,7 +196,6 @@ fn ctx_rmsnorm<S: ComputeSink + ?Sized>(
     sink: &mut S,
     (src, w, dst, m): (DevSlice, DevSlice, DevSlice, i32),
 ) -> Result<(), EngineError> {
-    let (h, eps) = (ctx.cfg.hidden_size as i32, ctx.cfg.rms_norm_eps);
     rmsnorm_f16_typed(
         ctx.catalog,
         sink,
@@ -114,8 +205,8 @@ fn ctx_rmsnorm<S: ComputeSink + ?Sized>(
         w,
         dst,
         m,
-        h,
-        eps,
+        ctx.cfg.hidden_size as i32,
+        ctx.cfg.rms_norm_eps,
     )
 }
 
@@ -160,8 +251,10 @@ fn res_add<S: ComputeSink + ?Sized>(
 ) -> Result<(), EngineError> {
     let (m, h) = (ctx.batch.m(), ctx.cfg.hidden_size as usize);
     let mut sc = ctx.ws_arena.disjoint_scope();
-    let a = ws_slot(ctx.ws, acc).borrow_mut::<u16>(&mut sc, m * h)?;
-    let b = ws_slot(ctx.ws, addend).borrow_ref::<u16>(&mut sc, m * h)?;
+    let (a, b) = (
+        ws_slot(ctx.ws, acc).borrow_mut::<u16>(&mut sc, m * h)?,
+        ws_slot(ctx.ws, addend).borrow_ref::<u16>(&mut sc, m * h)?,
+    );
     Ok(MiscKernels::new(ctx.catalog).residual_add_f16_inplace(
         sink,
         a,
@@ -236,24 +329,46 @@ pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
             }
         }
     }
-    if let FusedOp::MoeBlock {
-        layer,
-        moe_idx,
-        src,
-        acc,
-        router,
-        act,
-    } = op
-    {
-        return ffn::dispatch_moe(ctx, backend, (layer, moe_idx, src, acc, router, act));
+    match op {
+        FusedOp::MoeBlock {
+            layer,
+            moe_idx,
+            src,
+            acc,
+            router,
+            act,
+        } => {
+            return ffn::dispatch_moe(ctx, backend, (layer, moe_idx, src, acc, router, act));
+        }
+        FusedOp::LatentMoeRoute(l, _, s) => {
+            return ffn::dispatch_latent_moe_route(ctx, backend, l, s)
+        }
+        FusedOp::LatentMoeFinish(l, _, d) => {
+            let probe = ffn::dispatch_latent_moe_finish(
+                ctx,
+                backend,
+                l,
+                d,
+                ctx.probe_blocks.contains(&(l as usize)),
+            )?;
+            backend.set_last_moe_probe(probe);
+            return Ok(());
+        }
+        _ => {}
     }
     match backend {
-        CompiledBackend::Live(rt, _, _, _) => dispatch_non_moe(op, ctx, rt.compute()?),
-        CompiledBackend::Sink(s, _) => dispatch_non_moe(op, ctx, *s),
+        CompiledBackend::Live(rt, ..) => dispatch_non_moe(op, ctx, rt.compute()?)?,
+        CompiledBackend::Sink(s, _) => dispatch_non_moe(op, ctx, *s)?,
     }
+    if let FusedOp::WideResWrite(l, _, _, _, true) = op {
+        if ctx.probe_blocks.contains(&(l as usize)) {
+            backend.capture_wide_probe(ctx, l as usize)?;
+        }
+    }
+    Ok(())
 }
 
-#[expect(clippy::too_many_lines, reason = "flat static FusedOp dispatch table")]
+#[expect(clippy::too_many_lines, reason = "central FusedOp dispatch table")]
 fn dispatch_non_moe<S: ComputeSink + ?Sized>(
     op: FusedOp,
     ctx: &mut CompiledDispatchCtx<'_>,
@@ -264,11 +379,21 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
         FusedOp::EmbedLookup { .. }
         | FusedOp::LmHeadArgmax { .. }
         | FusedOp::Rope { .. }
-        | FusedOp::MoeBlock { .. } => Ok(()),
+        | FusedOp::MoeBlock { .. }
+        | FusedOp::LatentMoeRoute(..)
+        | FusedOp::LatentMoeFinish(..) => Ok(()),
         FusedOp::RmsNorm { src, norm, dst } => {
             sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
-            let nw = ctx.norm_weights[norm as usize];
-            ctx_rmsnorm(ctx, sink, (ws_slot(ws, src), nw, ws_slot(ws, dst), m))
+            ctx_rmsnorm(
+                ctx,
+                sink,
+                (
+                    ws_slot(ws, src),
+                    ctx.norm_weights[norm as usize],
+                    ws_slot(ws, dst),
+                    m,
+                ),
+            )
         }
         FusedOp::AddResidual { acc, addend } => {
             sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
@@ -282,8 +407,16 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
         } => {
             sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
             res_add(ctx, sink, acc, addend)?;
-            let nw = ctx.norm_weights[norm as usize];
-            ctx_rmsnorm(ctx, sink, (ws_slot(ws, acc), nw, ws_slot(ws, norm_dst), m))
+            ctx_rmsnorm(
+                ctx,
+                sink,
+                (
+                    ws_slot(ws, acc),
+                    ctx.norm_weights[norm as usize],
+                    ws_slot(ws, norm_dst),
+                    m,
+                ),
+            )
         }
         FusedOp::ZeroPadRows {
             src,
@@ -292,8 +425,16 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
             dst_cols,
         } => {
             sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
-            let (sc, dc) = (i32::from(src_cols), i32::from(dst_cols));
-            pad_rows(ctx, sink, (ws_slot(ws, src), ws_slot(ws, dst), sc, dc))
+            pad_rows(
+                ctx,
+                sink,
+                (
+                    ws_slot(ws, src),
+                    ws_slot(ws, dst),
+                    i32::from(src_cols),
+                    i32::from(dst_cols),
+                ),
+            )
         }
         FusedOp::QkvProj { layer, src, dst } => {
             sink.set_profile_tag(OP_TAG_ATTN_GQA);
@@ -338,16 +479,19 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
             ..
         } => {
             sink.set_profile_tag(OP_TAG_ATTN_GQA);
-            let a = (
-                layer,
-                kv_idx,
-                ws_slot(ws, q_rot),
-                ws_slot(ws, out),
-                head_dim,
-                swa_window,
-                swa_ring_cap,
-            );
-            attn::dispatch_gqa(ctx, sink, a)
+            attn::dispatch_gqa(
+                ctx,
+                sink,
+                (
+                    layer,
+                    kv_idx,
+                    ws_slot(ws, q_rot),
+                    ws_slot(ws, out),
+                    head_dim,
+                    swa_window,
+                    swa_ring_cap,
+                ),
+            )
         }
         FusedOp::GdnRecurrent {
             layer,
@@ -396,5 +540,19 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
         }
         FusedOp::MoeSconvBlock(l, v) => attnres::dispatch_moe_sconv_block(ctx, sink, l, v),
         FusedOp::FusedAttnResFinalLmHead(bc) => attnres::dispatch_attnres_final_lm(ctx, sink, bc),
+        FusedOp::WideResInit(s) => wide_res::dispatch_wide_res_init(ctx, sink, s),
+        FusedOp::WideResReadNorm(l, r, d) => {
+            wide_res::dispatch_wide_res_read_norm(ctx, sink, (l, r, d))
+        }
+        FusedOp::WideResWrite(l, r, s, e, _) => {
+            wide_res::dispatch_wide_res_write(ctx, sink, (l, r, s, e))
+        }
+        FusedOp::WideResReadout => wide_res::dispatch_wide_res_readout(ctx, sink),
+        FusedOp::GdpRecurrent(l, gi, s, d) => gdp::dispatch_gdp_recurrent(ctx, sink, (l, gi, s, d)),
+        FusedOp::DsaAttention(l, di, s, d) => dsa::dispatch_dsa_attention(ctx, sink, (l, di, s, d)),
+        FusedOp::DenseRelu2Mlp(l, s, d) => ffn::dispatch_dense_relu2(ctx, sink, (l, s, d)),
+        FusedOp::LatentSharedExpert(l, s, d) => {
+            ffn::dispatch_latent_shared_expert(ctx, sink, (l, s, d))
+        }
     }
 }

@@ -31,6 +31,24 @@ pub enum WsSlot {
     AttnOut = 6,
     /// Standalone linear/MLP output `[m, hidden]` FP16.
     MlpOut = 7,
+    /// WideResidual mixer/FFN normalized input `[m, hidden]` FP16 (distinct from `Norm`/`d_last_h`).
+    WideIn = 8,
+    /// Shortcut Latent MoE normalized input `[m, hidden]` FP16.
+    ShortcutIn = 9,
+    /// Latent MoE shared expert output `[m, hidden]` FP16.
+    SharedOut = 10,
+}
+
+/// Role selector for WideResidual 3-stream read/write instructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum WideResRole {
+    /// Mixer (GDP/DSA) sublayer connection & norm.
+    Attn = 0,
+    /// Pre-mixer Shortcut MoE reader & norm.
+    Shortcut = 1,
+    /// FFN (Dense Relu2 / Latent MoE) sublayer connection & norm.
+    Ffn = 2,
 }
 
 /// Static MoE activation variant carried inside [`FusedOp::MoeBlock`].
@@ -298,6 +316,26 @@ pub enum FusedOp {
     MoeSconvBlock(u16, u16),
     /// Peephole-fused final `AttnRes` depth norm + LM head + softcap argmax (`block_count`).
     FusedAttnResFinalLmHead(u8),
+    /// Initializes FP32 multi-stream Wide Residual state from `WsSlot::Residual` (`streams`).
+    WideResInit(u8),
+    /// Reads and RMS-normalizes one Wide Residual stream combination (`(layer, role, dst)`).
+    WideResReadNorm(u16, WideResRole, WsSlot),
+    /// Writes `src` (+ optional `extra`) back into Wide Residual streams (`(layer, role, src, extra, is_block_end)`).
+    WideResWrite(u16, WideResRole, WsSlot, Option<WsSlot>, bool),
+    /// Final Wide Residual readout + RMSNorm into `WsSlot::Norm` (skipped when `lm_mode == Skip`).
+    WideResReadout,
+    /// Gated DeltaProduct (`GDP`) Householder linear attention mixer (`(layer, gdp_idx, src, dst)`).
+    GdpRecurrent(u16, u16, WsSlot, WsSlot),
+    /// Dynamic Sparse Attention (`DSA` NoPE MQA-1 + Lightning Indexer + radix top-K) (`(layer, dsa_idx, src, dst)`).
+    DsaAttention(u16, u16, WsSlot, WsSlot),
+    /// Non-gated dense clamped squared-ReLU FFN (`(layer, src, dst)`).
+    DenseRelu2Mlp(u16, WsSlot, WsSlot),
+    /// Phase 1 of SplitPhase Latent MXFP4 MoE (`(layer, moe_idx, src)`).
+    LatentMoeRoute(u16, u16, WsSlot),
+    /// Always-active clamped squared-ReLU shared expert MLP (`(layer, src, dst)`).
+    LatentSharedExpert(u16, WsSlot, WsSlot),
+    /// Phase 2 of SplitPhase Latent MXFP4 MoE (`(layer, moe_idx, dst)`).
+    LatentMoeFinish(u16, u16, WsSlot),
 }
 
 /// Verifiable counters emitted by [`peephole_fuse`].
@@ -351,6 +389,7 @@ pub struct CompiledProgram {
     num_visits: usize,
     num_norm_weights: usize,
     is_attn_res: bool,
+    is_wide_res: bool,
     decode_ops: Vec<FusedOp>,
     decode_stats: FusionStats,
     prefill_ops: Vec<FusedOp>,
@@ -363,6 +402,7 @@ impl CompiledProgram {
         let unfused = lower_model_plan(plan, cfg)?;
         let (unfused_op_count, num_visits) = (unfused.len(), expand_plan_visits(plan).len());
         let is_attn_res = matches!(plan.residual, ResidualSpec::AttnRes { .. });
+        let is_wide_res = matches!(plan.residual, ResidualSpec::WideResidual { .. });
         let num_norm_weights = if is_attn_res {
             0
         } else {
@@ -372,7 +412,7 @@ impl CompiledProgram {
         let (prefill_ops, prefill_stats) = peephole_fuse(unfused, false);
         Ok(
             args!(Self; unfused_op_count: unfused_op_count, num_visits: num_visits, num_norm_weights: num_norm_weights,
-            is_attn_res: is_attn_res, decode_ops: decode_ops, decode_stats: decode_stats, prefill_ops: prefill_ops, prefill_stats: prefill_stats),
+            is_attn_res: is_attn_res, is_wide_res: is_wide_res, decode_ops: decode_ops, decode_stats: decode_stats, prefill_ops: prefill_ops, prefill_stats: prefill_stats),
         )
     }
 
@@ -381,6 +421,12 @@ impl CompiledProgram {
     #[must_use]
     pub const fn is_attn_res(&self) -> bool {
         self.is_attn_res
+    }
+    /// Returns `true` when lowered from a `ResidualSpec::WideResidual` plan (`NemoChonk`).
+    #[inline]
+    #[must_use]
+    pub const fn is_wide_res(&self) -> bool {
+        self.is_wide_res
     }
     /// Instruction count before peephole fusion.
     #[inline]
@@ -622,11 +668,104 @@ fn lower_attnres_plan(
     Ok(ops)
 }
 
+fn lower_wide_res_plan(plan: &ModelPlan, streams: u8) -> Result<Vec<FusedOp>, EngineError> {
+    let mut ops = Vec::with_capacity(plan.layers.len() * 8 + 4);
+    ops.extend_from_slice(&[
+        FusedOp::EmbedLookup {
+            dst: WsSlot::Residual,
+        },
+        FusedOp::WideResInit(streams),
+    ]);
+    let (mut gdp_idx, mut dsa_idx, mut moe_idx) = (0u16, 0u16, 0u16);
+    for lp in &plan.layers {
+        let l = u16::try_from(lp.layer_idx)
+            .map_err(|_| EngineError::Runtime(format!("layer {} exceeds u16", lp.layer_idx)))?;
+        let (is_moe, has_ffn) = (
+            matches!(lp.channel_mixer, ChannelMixerSpec::SparseMoe { .. }),
+            !matches!(lp.channel_mixer, ChannelMixerSpec::None),
+        );
+        ops.push(FusedOp::WideResReadNorm(
+            l,
+            WideResRole::Attn,
+            WsSlot::WideIn,
+        ));
+        if is_moe {
+            ops.extend_from_slice(&[
+                FusedOp::WideResReadNorm(l, WideResRole::Shortcut, WsSlot::ShortcutIn),
+                FusedOp::LatentMoeRoute(l, moe_idx, WsSlot::ShortcutIn),
+            ]);
+        }
+        match lp.token_mixer {
+            TokenMixerSpec::Gdp { .. } => {
+                ops.push(FusedOp::GdpRecurrent(
+                    l,
+                    gdp_idx,
+                    WsSlot::WideIn,
+                    WsSlot::MlpOut,
+                ));
+                gdp_idx += 1;
+            }
+            TokenMixerSpec::Gqa { .. } => {
+                ops.push(FusedOp::DsaAttention(
+                    l,
+                    dsa_idx,
+                    WsSlot::WideIn,
+                    WsSlot::MlpOut,
+                ));
+                dsa_idx += 1;
+            }
+            ref o => {
+                return Err(EngineError::Runtime(format!(
+                    "WideResidual layer {l} unsupported mixer {o:?}"
+                )))
+            }
+        }
+        ops.push(FusedOp::WideResWrite(
+            l,
+            WideResRole::Attn,
+            WsSlot::MlpOut,
+            None,
+            !has_ffn,
+        ));
+        match lp.channel_mixer {
+            ChannelMixerSpec::None => {}
+            ChannelMixerSpec::DenseMlp { .. } => ops.extend_from_slice(&[
+                FusedOp::WideResReadNorm(l, WideResRole::Ffn, WsSlot::WideIn),
+                FusedOp::DenseRelu2Mlp(l, WsSlot::WideIn, WsSlot::MlpOut),
+                FusedOp::WideResWrite(l, WideResRole::Ffn, WsSlot::MlpOut, None, true),
+            ]),
+            ChannelMixerSpec::SparseMoe { .. } => {
+                ops.extend_from_slice(&[
+                    FusedOp::WideResReadNorm(l, WideResRole::Ffn, WsSlot::WideIn),
+                    FusedOp::LatentSharedExpert(l, WsSlot::WideIn, WsSlot::SharedOut),
+                    FusedOp::LatentMoeFinish(l, moe_idx, WsSlot::MlpOut),
+                    FusedOp::WideResWrite(
+                        l,
+                        WideResRole::Ffn,
+                        WsSlot::MlpOut,
+                        Some(WsSlot::SharedOut),
+                        true,
+                    ),
+                ]);
+                moe_idx += 1;
+            }
+        }
+    }
+    ops.extend_from_slice(&[
+        FusedOp::WideResReadout,
+        FusedOp::LmHeadArgmax { src: WsSlot::Norm },
+    ]);
+    Ok(ops)
+}
+
 /// Lowers a validated [`ModelPlan`] into an unfused straight-line [`FusedOp`] sequence.
 pub fn lower_model_plan(plan: &ModelPlan, cfg: &LowerConfig) -> Result<Vec<FusedOp>, EngineError> {
     plan.validate()?;
     if let ResidualSpec::AttnRes { block_size } = plan.residual {
         return lower_attnres_plan(plan, cfg, (block_size as usize).max(1));
+    }
+    if let ResidualSpec::WideResidual { streams } = plan.residual {
+        return lower_wide_res_plan(plan, streams as u8);
     }
     let h = plan.dims.hidden_size as usize;
     let (pad_k, visits) = (cfg.pad_k.max(h), expand_plan_visits(plan));

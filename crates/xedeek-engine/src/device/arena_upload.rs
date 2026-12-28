@@ -805,14 +805,6 @@ impl MaterializedArena {
         L::resolve(plan, self)
     }
 
-    /// Resolves a `Vec` of Pass-1 plans (e.g. per-layer KV or recurrent states) into `Vec<L>`.
-    pub(crate) fn resolve_vec<L: ArenaLayout>(
-        &self,
-        plans: Vec<L::Plan>,
-    ) -> Result<Vec<L>, EngineError> {
-        plans.into_iter().map(|p| L::resolve(p, self)).collect()
-    }
-
     /// Consumes the wrapper and returns the owning materialized [`DeviceArena`].
     #[inline]
     pub(crate) fn into_arena(self) -> DeviceArena {
@@ -830,8 +822,7 @@ impl SliceResolver for MaterializedArena {
 /// Declarative two-pass arena layout binding named byte sizes (`Spec`), Pass-1 reservation
 /// tokens (`Plan`), and Pass-2 materialized [`DevSlice`] fields (`Self`).
 pub(crate) trait ArenaLayout: Sized {
-    /// Named byte-size specification consumed in Pass 1 (intentionally omits `Default` so
-    /// every field must be explicitly sized at compile time).
+    /// Named byte-size specification consumed in Pass 1 (unused slices default to `0` bytes).
     type Spec;
     /// Named Pass-1 [`SliceSlot`] reservation plan.
     type Plan: Copy;
@@ -904,7 +895,7 @@ macro_rules! define_arena_workspace {
             )+
         }
 
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
         $vis struct $spec {
             $(
                 $vis $field: usize,

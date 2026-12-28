@@ -199,11 +199,20 @@ fn assert_mxfp4_bf16_shape_and_cnt_parity(latent: usize, inter: usize, seed: u64
             "MXFP4 BF16 ({latent}x{inter}, CNT={cnt}) cos={cos:.6}"
         );
         for (t, expected_row) in single_bf16.iter().enumerate().take(cnt.min(4)) {
-            assert_eq!(
-                &y_bf16[t * latent..(t + 1) * latent],
-                expected_row.as_slice(),
-                "MXFP4 BF16 ({latent}x{inter}, CNT={cnt}) row {t} must match M=1 bit-exact"
-            );
+            let row = &y_bf16[t * latent..(t + 1) * latent];
+            if xedeek_cpu_moe::cpu_supports_avx512_bf16_moe() {
+                assert_eq!(
+                    row,
+                    expected_row.as_slice(),
+                    "MXFP4 BF16 ({latent}x{inter}, CNT={cnt}) row {t} must match M=1 bit-exact"
+                );
+            } else {
+                let ulp = max_ulp(row, expected_row.as_slice());
+                assert!(
+                    ulp <= 1,
+                    "MXFP4 BF16 fallback ({latent}x{inter}, CNT={cnt}) row {t} ulp={ulp}"
+                );
+            }
         }
     }
 }

@@ -701,10 +701,25 @@ impl StateArena {
         descriptor_idx: usize,
         slot: usize,
     ) -> Option<SegmentSrc<'_>> {
+        self.segment_src_slot_len(
+            descriptor_idx,
+            slot,
+            self.slot_reserved_bytes(descriptor_idx)?,
+        )
+    }
+
+    /// Builds a [`SegmentSrc`] referencing the leading `len` bytes of `(descriptor_idx, slot)`.
+    #[must_use]
+    pub(crate) fn segment_src_slot_len(
+        &self,
+        descriptor_idx: usize,
+        slot: usize,
+        len: usize,
+    ) -> Option<SegmentSrc<'_>> {
         Some(SegmentSrc::ArenaSlice {
             arena: &self.arena,
             slice: self.slice(descriptor_idx, slot)?,
-            len: self.slot_reserved_bytes(descriptor_idx)?,
+            len,
         })
     }
 
@@ -721,6 +736,62 @@ impl StateArena {
             EngineError::Runtime(format!("StateArena plane {descriptor_idx} slot {slot} OOB"))
         })?;
         crate::kv::nvme_cache::copy_dev_slice_h2d_chunked(&mut self.arena, list, sl, src, stage)
+    }
+
+    fn req_slice(&self, idx: usize, slot: usize) -> Result<DevSlice, EngineError> {
+        self.slice(idx, slot)
+            .ok_or_else(|| EngineError::Runtime(format!("StateArena plane {idx} slot {slot} OOB")))
+    }
+
+    pub(crate) fn copy_plane_slot_d2h(
+        &self,
+        list: &mut xedeek_l0::ImmediateList,
+        stage: &mut PinnedHostBuffer,
+        idx: usize,
+        slot: usize,
+        len: usize,
+    ) -> Result<(), EngineError> {
+        self.req_slice(idx, slot)?
+            .copy_d2h(&self.arena, list, stage, 0, len, None, &[])?;
+        Ok(list.synchronize()?)
+    }
+
+    pub(crate) fn copy_plane_to_arena(
+        &self,
+        (idx, slot): (usize, usize),
+        (dst_arena, dst): (&mut DeviceArena, DevSlice),
+        list: &mut xedeek_l0::ImmediateList,
+        len: usize,
+    ) -> Result<(), EngineError> {
+        Ok(self.req_slice(idx, slot)?.copy_d2d_to_slice(
+            &self.arena,
+            dst_arena,
+            dst,
+            list,
+            len,
+            None,
+            &[],
+        )?)
+    }
+
+    pub(crate) fn copy_from_arena_to_plane(
+        &mut self,
+        (idx, slot, off): (usize, usize, usize),
+        (src_arena, src): (&DeviceArena, DevSlice),
+        list: &mut xedeek_l0::ImmediateList,
+        len: usize,
+    ) -> Result<(), EngineError> {
+        let dst = self.req_slice(idx, slot)?.offset_bytes(off);
+        Ok(src.copy_d2d_to_slice(src_arena, &mut self.arena, dst, list, len, None, &[])?)
+    }
+
+    pub(crate) fn zero_all_slabs(
+        &mut self,
+        list: &mut xedeek_l0::ImmediateList,
+    ) -> Result<(), EngineError> {
+        self.arena
+            .for_each_slab_mut(|s| list.fill_zero(s, None, &[]))?;
+        Ok(list.synchronize()?)
     }
 
     /// Delegates to [`StateLayout::can_rewind_in_place`].

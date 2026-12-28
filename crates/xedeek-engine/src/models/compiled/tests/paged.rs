@@ -28,11 +28,11 @@ use crate::multimodal::{
 use crate::state::{SpecRollbackPlan, StateArena};
 use crate::EngineError;
 
-use super::exec::{execute_program, execute_program_with_moe};
-use super::loader::build_compiled_state_layout;
-use super::ops::encode_gdn_replay_layer_ptrs;
-use super::program::plan_to_compiled_config;
-use super::*;
+use super::super::exec::{execute_program, execute_program_with_moe};
+use super::super::loader::build_compiled_state_layout;
+use super::super::ops::encode_gdn_replay_layer_ptrs;
+use super::super::program::plan_to_compiled_config;
+use super::super::*;
 
 fn build_paged_layer(
     w: &mut Bump,
@@ -228,6 +228,8 @@ impl CompiledPagedHarness {
             state_arena: &self.state_arena,
             ws_arena: &mut self.ws_arena,
             norm_weights: &self.norm_weights,
+            wide_conns: &[],
+            wide_readout_w: DevSlice::null(),
             layers: &self.layers,
             kv: CompiledKvView::Paged(PagedKvView::from_parts(
                 &self.kv_layers,
@@ -235,6 +237,8 @@ impl CompiledPagedHarness {
                 self.kv_quant,
             )),
             gdn_planes: self.gdn_planes,
+            gdp_planes: &[],
+            dsa_planes: &[],
             ws: &self.ws,
             nvfp4_seq: None,
             addrs: CompiledStaticAddrs {
@@ -252,6 +256,8 @@ impl CompiledPagedHarness {
             moe_min_k: self.cfg.moe.num_experts_per_tok as i32,
             capture_aux: false,
             record_gdn_replay: false,
+            record_gdp_snaps: false,
+            probe_blocks: &[],
             spec_rollback: None,
             attn_res: None,
             mutable_patches: None,
@@ -970,7 +976,7 @@ fn budget_moe_cfg(vocab_size: u32) -> ModelConfig {
 
 #[test]
 fn resolve_hot_capacity_fits_128_pure_gpu_and_drops_with_350mib_reserve() {
-    use super::budget::{projection_bytes, resolve_vram_budget};
+    use super::super::budget::{projection_bytes, resolve_vram_budget};
     let cfg = budget_moe_cfg(151_936);
     let opts_full = CompiledLoadOptions {
         max_ctx: 2048,
@@ -1008,7 +1014,7 @@ fn resolve_hot_capacity_fits_128_pure_gpu_and_drops_with_350mib_reserve() {
 
 #[test]
 fn resolve_vram_budget_uses_shared_kv_pool_preserving_hot_residency() {
-    use super::budget::{projection_bytes, resolve_vram_budget};
+    use super::super::budget::{projection_bytes, resolve_vram_budget};
     let cfg = budget_moe_cfg(151_936);
     let opts_b1 = CompiledLoadOptions {
         max_ctx: 8192,
@@ -1035,7 +1041,7 @@ fn resolve_vram_budget_uses_shared_kv_pool_preserving_hot_residency() {
 
 #[test]
 fn resolve_vram_budget_accounts_for_gguf_w4a16_g32_asym_and_q8_non_expert_weights() {
-    use super::budget::{projection_bytes, resolve_vram_budget};
+    use super::super::budget::{projection_bytes, resolve_vram_budget};
     let cfg = budget_moe_cfg(151_901);
     let under_est = projection_bytes(
         &cfg,

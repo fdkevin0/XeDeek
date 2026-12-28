@@ -15,14 +15,15 @@ use crate::kv::nvme_cache::NvmeStateCache;
 use crate::kv::KV_PAGE_TOKENS;
 use crate::linear_dispatch::WeightQuant;
 use crate::models::offline_harness::*;
+use crate::prefix_cache::inkling_l1::LoopedL1RestorePlan;
 use crate::prefix_cache::RewindKeepConfig;
 use crate::state::{SnapshotMask, StateArena};
 use crate::telemetry::op_profiler::OpClass;
 use crate::EngineError;
 
-use super::exec::{execute_program, record_decode_step_into_sink};
-use super::loader::build_compiled_state_layout;
-use super::*;
+use super::super::exec::{execute_program, record_decode_step_into_sink};
+use super::super::loader::build_compiled_state_layout;
+use super::super::*;
 
 struct CompiledHarness {
     env: SyntheticModelHarness,
@@ -155,12 +156,14 @@ impl CompiledHarness {
         let mut ctx = args!(CompiledDispatchCtx;
             catalog: &self.env.catalog, cfg: &self.cfg, weight_arena: &mut self.weight_arena,
             state_arena: &self.state_arena, ws_arena: &mut self.ws_arena, norm_weights: &self.norm_weights,
+            wide_conns: &[], wide_readout_w: DevSlice::null(),
             layers: &self.layers, kv: CompiledKvView::Arena { kv_planes: &self.kv_planes, page_table: self.addrs.page_table, kv_quant: KvQuantMode::Q8_0 },
-            gdn_planes: None, ws: &self.ws, nvfp4_seq: None, addrs: self.addrs, sparse_overrides: sparse_overrides,
+            gdn_planes: None, gdp_planes: &[], dsa_planes: &[], ws: &self.ws, nvfp4_seq: None, addrs: self.addrs, sparse_overrides: sparse_overrides,
             pad_k: 384, prefill_chunk_m: 16, batch: batch, lm_mode: lm_mode,
             moe_pass: if batch.m() == 1 { MoePass::Decode } else { MoePass::Prefill },
             moe_top_p: 1.0, moe_min_k: self.cfg.moe.num_experts_per_tok as i32,
-            capture_aux: false, record_gdn_replay: false, spec_rollback: None, attn_res: None, mutable_patches: patches);
+            capture_aux: false, record_gdn_replay: false, record_gdp_snaps: false, probe_blocks: &[],
+            spec_rollback: None, attn_res: None, mutable_patches: patches);
         record_decode_step_into_sink(ops, &mut ctx, &mut self.env.sink)
     }
 
@@ -697,7 +700,17 @@ fn eval_compiled_op_step(
         | FusedOp::MoeSconvBlock(..)
         | FusedOp::MlaAttention { .. }
         | FusedOp::SharedExpert { .. }
-        | FusedOp::FusedAttnResFinalLmHead(..) => unreachable!(),
+        | FusedOp::FusedAttnResFinalLmHead(..)
+        | FusedOp::WideResInit(..)
+        | FusedOp::WideResReadNorm(..)
+        | FusedOp::WideResWrite(..)
+        | FusedOp::WideResReadout
+        | FusedOp::GdpRecurrent(..)
+        | FusedOp::DsaAttention(..)
+        | FusedOp::DenseRelu2Mlp(..)
+        | FusedOp::LatentMoeRoute(..)
+        | FusedOp::LatentSharedExpert(..)
+        | FusedOp::LatentMoeFinish(..) => unreachable!(),
     }
 }
 
@@ -1093,11 +1106,13 @@ impl AttnResHarness {
         let mut ctx = args!(CompiledDispatchCtx;
             catalog: &self.env.catalog, cfg: &self.cfg, weight_arena: &mut self.weight_arena,
             state_arena: &self.state_arena, ws_arena: &mut self.ws_arena, norm_weights: &[],
+            wide_conns: &[], wide_readout_w: DevSlice::null(),
             layers: &self.layers, kv: CompiledKvView::Arena { kv_planes: &self.kv_planes, page_table: 0, kv_quant: KvQuantMode::Q8_0 },
-            gdn_planes: None, ws: &self.ws, nvfp4_seq: None, addrs: self.addrs,
+            gdn_planes: None, gdp_planes: &[], dsa_planes: &[], ws: &self.ws, nvfp4_seq: None, addrs: self.addrs,
             sparse_overrides: SparseOverrideSource::None, pad_k: 0, prefill_chunk_m: 16, batch: batch,
             lm_mode: lm_mode, moe_pass: MoePass::Decode, moe_top_p: 0.9, moe_min_k: 1,
-            capture_aux: false, record_gdn_replay: false, spec_rollback: None, attn_res: Some(ar), mutable_patches: None);
+            capture_aux: false, record_gdn_replay: false, record_gdp_snaps: false, probe_blocks: &[],
+            spec_rollback: None, attn_res: Some(ar), mutable_patches: None);
         execute_program(ops, &mut ctx, &mut self.env.sink)
     }
 
@@ -1217,6 +1232,8 @@ fn verify_attnres_graph_bindings(h: &mut AttnResHarness) {
             state_arena: &h.state_arena,
             ws_arena: &mut h.ws_arena,
             norm_weights: &[],
+            wide_conns: &[],
+            wide_readout_w: DevSlice::null(),
             layers: &h.layers,
             kv: CompiledKvView::Arena {
                 kv_planes: &h.kv_planes,
@@ -1224,6 +1241,8 @@ fn verify_attnres_graph_bindings(h: &mut AttnResHarness) {
                 kv_quant: KvQuantMode::Q8_0,
             },
             gdn_planes: None,
+            gdp_planes: &[],
+            dsa_planes: &[],
             ws: &h.ws,
             nvfp4_seq: None,
             addrs: h.addrs,
@@ -1243,6 +1262,8 @@ fn verify_attnres_graph_bindings(h: &mut AttnResHarness) {
             moe_min_k: 1,
             capture_aux: false,
             record_gdn_replay: false,
+            record_gdp_snaps: false,
+            probe_blocks: &[],
             spec_rollback: None,
             attn_res: Some(ar),
             mutable_patches: None,
@@ -1886,10 +1907,11 @@ fn compiled_attnres_program_matches_independent_tiny_fp32_cpu_ref() {
         kv_quant: KvQuantMode::Q8_0,
         use_gpt_oss_swiglu: false,
     };
-    let unfused = lower_model_plan(&plan, &lower_cfg).unwrap();
-    let compiled = CompiledProgram::compile(&plan, &lower_cfg).unwrap();
-    let tokens = [2i32, 9, 4, 13, 6];
-
+    let (unfused, compiled, tokens) = (
+        lower_model_plan(&plan, &lower_cfg).unwrap(),
+        CompiledProgram::compile(&plan, &lower_cfg).unwrap(),
+        [2i32, 9, 4, 13, 6],
+    );
     let ref_logits = eval_independent_attnres_ref(&plan, &weights, &tokens);
     let unfused_logits = eval_attnres_ops_fp32(&unfused, compiled.num_visits(), &weights, &tokens);
     let decode_logits = eval_attnres_ops_fp32(
@@ -1904,7 +1926,6 @@ fn compiled_attnres_program_matches_independent_tiny_fp32_cpu_ref() {
         &weights,
         &tokens,
     );
-
     assert!(max_abs_diff(&ref_logits, &unfused_logits) < 1e-5);
     assert!(max_abs_diff(&ref_logits, &decode_logits) < 1e-5);
     assert!(max_abs_diff(&ref_logits, &prefill_logits) < 1e-5);
@@ -1920,6 +1941,9 @@ fn compiled_attnres_program_matches_independent_tiny_fp32_cpu_ref() {
 
 fn capture_mutable_patches(h: &mut CompiledHarness, pos: usize) -> Vec<MutableDecodePatch> {
     let mut patches = Vec::new();
+    let lm = CompiledLmMode::LastOnly {
+        write_logits_f32: false,
+    };
     let _ = h
         .run_with(
             ExecBatch::Single {
@@ -1927,9 +1951,7 @@ fn capture_mutable_patches(h: &mut CompiledHarness, pos: usize) -> Vec<MutableDe
                 m: 1,
                 pos_start: pos,
             },
-            CompiledLmMode::LastOnly {
-                write_logits_f32: false,
-            },
+            lm,
             false,
             Some(&mut patches),
         )
@@ -1953,7 +1975,6 @@ fn mutable_decode_patches_match_direct_pod_args_and_gate_split_k_transitions() {
     let mut h = CompiledHarness::open(1);
     let patches = capture_mutable_patches(&mut h, 0);
     assert_eq!(patches.len(), 4);
-
     let start_pos7 = h.env.sink.launches().len();
     h.run_single(0, 1, 7).unwrap();
     let direct_pos7 = extract_dynamic_pod_args(&h, start_pos7);
@@ -1962,22 +1983,17 @@ fn mutable_decode_patches_match_direct_pod_args_and_gate_split_k_transitions() {
         .map(|p| p.pod_bytes_if_compatible(7).unwrap().to_vec())
         .collect();
     assert_eq!(patched_pos7, direct_pos7);
-
-    // At pos=0..62 (win_len 1..63), split_k=1 remains compatible; at pos=63 (win_len=64), split_k flips to 4.
     assert!(patches
         .iter()
         .all(|p| p.pod_bytes_if_compatible(62).is_some()));
     assert!(!patches
         .iter()
         .all(|p| p.pod_bytes_if_compatible(63).is_some()));
-
     assert!(!GraphReplayPolicy::Auto.should_replay_live());
     assert!(!GraphReplayPolicy::Disabled.should_replay_live());
     assert!(GraphReplayPolicy::Force.should_replay_live());
     let mut gr = CompiledGraphReplay::with_policy(GraphReplayPolicy::Force);
-    gr.recorded_key = Some((0, 7));
-    gr.patches = patches;
+    (gr.recorded_key, gr.patches) = (Some((0, 7)), patches);
     gr.set_policy(GraphReplayPolicy::Auto);
-    assert_eq!(gr.recorded_key(), None);
-    assert_eq!(gr.patches.len(), 0);
+    assert_eq!((gr.recorded_key(), gr.patches.len()), (None, 0));
 }

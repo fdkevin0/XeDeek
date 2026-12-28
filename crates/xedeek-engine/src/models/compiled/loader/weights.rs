@@ -1,0 +1,602 @@
+//! Arena weight loaders for `GQA-64` (`gpt-oss`), `MLA` (`GLM-4.7-Flash`/`DeepSeek-V3`),
+//! and looped `AttnRes` (`Inkling`) inside [`super::super::CompiledEngine`].
+
+use std::collections::HashMap;
+
+use bytemuck::cast_slice;
+use xedeek_core::arch::{ChannelMixerSpec, LayerPlan, ModelPlan};
+use xedeek_core::{MemoryClass, ModelConfig, TensorDType};
+use xedeek_hf::{f32_slice_to_f16_bits, CheckpointSource, HfDirManifest, MoeQuantMode};
+use xedeek_l0::{
+    DeviceArena, HotKernel, ImmediateList, KernelCatalog, KernelUnit, PinnedHostBuffer,
+    DEFAULT_ARENA_ALIGNMENT, INKLING_SCONV_RING_SLOTS,
+};
+
+use crate::arena_upload::{probe_pass, run_two_pass, ArenaPlanner, WeightPass};
+use crate::causal_target::{upload_buf, DevSlice, ExpertByteLens, ExpertQuant};
+use crate::linear_dispatch::{upload_packed_linear_arena, LinearWeight, WeightQuant};
+use crate::lm_head::LmHeadDevice;
+use crate::model_loader::{load_embed_and_lm_head, plan_moe_vram_budget};
+use crate::moe::{
+    alloc_hot_experts, load_routed_experts_pass, upload_expert_planes, ExpertSeedPolicy,
+    LayerColdBank, MoeActivation, RoutedExpertPassSpec, SIZEOF_PREFILL_MOE_META,
+};
+use crate::prefix_cache::inkling_l1::{LoopedAttnResFingerprint, LoopedL1PrefixIndex};
+use crate::EngineError;
+
+use super::super::attnres::{load_attnres_embed_host, load_attnres_weights};
+use super::super::{
+    args, compiled_ws_spec_full, AttnResRuntime, ChannelMixerWeights, CompiledAttnWindow,
+    CompiledLayerWeights, CompiledWsSlices, DenseMlpWeights, GqaLayerWeights, MlaAttnWeights,
+    MoeLayerWeights, SeparateMlpWeights, TokenMixerWeights, COMPILED_HEAD_DIM_GQA64,
+    GPT_OSS_SWIGLU_ALPHA, MLA_ROPE_DIM,
+};
+use super::{arena_parts, init_moe_exec, lin_bytes, upload_rope_bufs, BackendParts, LoadCtx};
+
+pub(super) type MlaProbe = ((ExpertQuant, ExpertQuant), usize, Vec<KernelUnit>);
+
+fn load_layers_two_pass(
+    lc: &LoadCtx<'_>,
+    list: &mut ImmediateList,
+    fp8: (usize, usize),
+    mut load_one: impl FnMut(
+        &mut WeightPass<'_>,
+        usize,
+    ) -> Result<(DevSlice, DevSlice, CompiledLayerWeights), EngineError>,
+) -> Result<(DeviceArena, Vec<DevSlice>, Vec<CompiledLayerWeights>, bool), EngineError> {
+    let (h, nl) = (lc.cfg.hidden_size as usize, lc.plan.layers.len());
+    let mpfx = lc.layer_prefix.strip_suffix("layers.").unwrap_or("model.");
+    let weights = DeviceArena::new_with_class(MemoryClass::StreamingWeight);
+    let tp = run_two_pass(lc.ctx, list, weights, Some(lc.src), fp8, |p| {
+        let (mut nw, mut ls) = (Vec::with_capacity(nl * 2 + 1), Vec::with_capacity(nl));
+        for l in 0..nl {
+            let (in_ln, post_ln, lw) = load_one(p, l)?;
+            nw.extend_from_slice(&[in_ln, post_ln]);
+            ls.push(lw);
+        }
+        nw.push(p.norm(&format!("{mpfx}norm.weight"), false, h)?);
+        Ok((nw, ls))
+    })?;
+    Ok((tp.arena, tp.value.0, tp.value.1, tp.need_f16_dense))
+}
+
+fn load_std_layer(
+    p: &mut WeightPass<'_>,
+    lc: &LoadCtx<'_>,
+    (l, win, pad_k, lens): (usize, CompiledAttnWindow, usize, ExpertByteLens),
+) -> Result<(DevSlice, DevSlice, CompiledLayerWeights), EngineError> {
+    let (src, cfg, lpfx) = (lc.src, lc.cfg, lc.layer_prefix);
+    let (h, qd, qkvd, nh) = (
+        cfg.hidden_size as usize,
+        cfg.q_dim() as usize,
+        cfg.qkv_dim() as usize,
+        cfg.num_attention_heads as usize,
+    );
+    let (ne, inter, lp) = (
+        cfg.moe.num_experts as usize,
+        cfg.moe.moe_intermediate_size as usize,
+        format!("{lpfx}{l}"),
+    );
+    let (qp, kp, vp) = (
+        format!("{lp}.self_attn.q_proj"),
+        format!("{lp}.self_attn.k_proj"),
+        format!("{lp}.self_attn.v_proj"),
+    );
+    let has_qkv_b = [&qp, &kp, &vp]
+        .iter()
+        .any(|k| src.has(&format!("{k}.bias")));
+    let has = |r: &str| src.has(&format!("{lp}.{r}"));
+    p.with_prefix(&lp, |p| {
+        let (in_ln, post_ln) = (
+            p.norm("input_layernorm.weight", false, h)?,
+            p.norm("post_attention_layernorm.weight", false, h)?,
+        );
+        let qkv = p.custom_packed(WeightQuant::Q8G128, qkvd, pad_k, || {
+            Ok(src.load_fused_qkv_q8_padded_k(&qp, &kp, &vp, pad_k)?)
+        })?;
+        let qkv_bias = p.custom_bytes(usize::from(has_qkv_b) * qkvd * 2, || {
+            Ok(src
+                .load_fused_qkv_bias_f16(&qp, &kp, &vp)?
+                .unwrap_or_default())
+        })?;
+        let o_proj = p.custom_packed(WeightQuant::Q8G128, h, qd, || {
+            Ok(src.load_linear_q8_padded_k(&format!("{lp}.self_attn.o_proj"), qd)?)
+        })?;
+        let (o_bias, sinks) = (
+            p.f16_if(has("self_attn.o_proj.bias"), "self_attn.o_proj.bias", h)?,
+            p.f32_if(has("self_attn.sinks"), "self_attn.sinks", nh)?,
+        );
+        let (rw, rb) = (
+            p.f16("mlp.router.weight", ne * h)?,
+            p.f16_if(has("mlp.router.bias"), "mlp.router.bias", ne)?,
+        );
+        let ep = format!("{lp}.mlp.experts");
+        let hot = alloc_hot_experts(p, ne, lens, (ExpertQuant::Mxfp4G32, ExpertQuant::Mxfp4G32))?;
+        let (a_gu, a_dn) = (
+            p.step_alloc(
+                usize::from(src.has(&format!("{ep}.gate_up_proj_bias"))) * ne * inter * 4,
+            )?,
+            p.step_alloc(usize::from(src.has(&format!("{ep}.down_proj_bias"))) * ne * h * 2)?,
+        );
+        let (mut gu_b, mut dn_b) = (DevSlice::null(), DevSlice::null());
+        if p.is_upload() {
+            let ex = src.load_mxfp4_experts_layer(lpfx, l, ne, inter, h)?;
+            let planes = [cast_slice(&ex.gu_qw), ex.gu_sc.as_slice(), cast_slice(&ex.dn_qw), ex.dn_sc.as_slice()];
+            p.upload_with(|a, l, r| upload_expert_planes(a, l, r, &hot, planes, lens, None, ne))?;
+            gu_b = ex.gu_bias_f16.as_deref().map(|b| p.upload_alloc(a_gu, b)).transpose()?.unwrap_or_default();
+            dn_b = ex.dn_bias_f16.as_deref().map(|b| p.upload_alloc(a_dn, b)).transpose()?.unwrap_or_default();
+        }
+        Ok((in_ln, post_ln, CompiledLayerWeights {
+            token_mixer: TokenMixerWeights::Gqa(GqaLayerWeights::from_linear_qkv(qkv, qkv_bias, o_proj, o_bias, sinks, win)),
+            channel_mixer: ChannelMixerWeights::Moe(args!(MoeLayerWeights;
+                router_w: rw, router_bias: rb, quants: (ExpertQuant::Mxfp4G32, ExpertQuant::Mxfp4G32),
+                experts: hot, experts_gu_bias: gu_b, experts_dn_bias: dn_b, shared_mlp: None)),
+        }))
+    })
+}
+
+fn load_sep_mlp(
+    p: &mut WeightPass<'_>,
+    pfx: &str,
+    inter: usize,
+    h: usize,
+) -> Result<SeparateMlpWeights, EngineError> {
+    let (q8, k) = (TensorDType::Q8_0, |r| format!("{pfx}.{r}"));
+    Ok(args!(SeparateMlpWeights;
+        gate: p.linear_probed(&k("gate_proj"), q8, inter, h)?,
+        up: p.linear_probed(&k("up_proj"), q8, inter, h)?,
+        down: p.linear_probed(&k("down_proj"), q8, h, inter)?))
+}
+
+fn upload_packed_at(
+    p: &mut WeightPass<'_>,
+    a: [xedeek_l0::ArenaAlloc; 2],
+    pk: &xedeek_hf::PackedLinear,
+) -> Result<LinearWeight, EngineError> {
+    Ok(p.upload_with(|ar, l, r| {
+        upload_packed_linear_arena(
+            ar,
+            l,
+            r,
+            pk,
+            DevSlice::from_alloc(ar, a[0])?,
+            DevSlice::from_alloc(ar, a[1])?,
+        )
+    })?
+    .unwrap_or_default())
+}
+
+fn load_mla_attn_pass(
+    p: &mut WeightPass<'_>,
+    src: &CheckpointSource,
+    cfg: &ModelConfig,
+    fp8: (usize, usize),
+    lp: &str,
+) -> Result<(DevSlice, DevSlice, MlaAttnWeights), EngineError> {
+    let (q8, k, m) = (TensorDType::Q8_0, |r| format!("{lp}.{r}"), &cfg.mixer);
+    let (h, q_l, kv_l) = (
+        cfg.hidden_size as usize,
+        m.q_lora_rank as usize,
+        m.kv_lora_rank as usize,
+    );
+    let (nh, dn, dv) = (
+        cfg.num_attention_heads as usize,
+        m.qk_nope_head_dim as usize,
+        m.v_head_dim as usize,
+    );
+    let in_ln = p.norm(&k("input_layernorm.weight"), false, h)?;
+    let (qa_k, kva_k) = (k("self_attn.q_a_proj"), k("self_attn.kv_a_proj_with_mqa"));
+    let (qa_dt, kva_dt) = (
+        src.probe_linear_dtype(&qa_k, q8)?,
+        src.probe_linear_dtype(&kva_k, q8)?,
+    );
+    let ((qa_wb, qa_sb), (kva_wb, kva_sb)) = (
+        lin_bytes(qa_dt, q_l, h),
+        lin_bytes(kva_dt, kv_l + MLA_ROPE_DIM, h),
+    );
+    let can_fuse = qa_dt == TensorDType::W4A16G128
+        && kva_dt == TensorDType::W4A16G128
+        && qa_wb.is_multiple_of(DEFAULT_ARENA_ALIGNMENT)
+        && qa_sb.is_multiple_of(DEFAULT_ARENA_ALIGNMENT);
+    let (q_a_proj, kv_a_proj) = if can_fuse {
+        let a = [
+            p.step_alloc(qa_wb)?,
+            p.step_alloc(kva_wb)?,
+            p.step_alloc(qa_sb)?,
+            p.step_alloc(kva_sb)?,
+        ];
+        if p.is_upload() {
+            (
+                upload_packed_at(p, [a[0], a[2]], &src.load_linear(&qa_k, qa_dt, fp8)?)?,
+                upload_packed_at(p, [a[1], a[3]], &src.load_linear(&kva_k, kva_dt, fp8)?)?,
+            )
+        } else {
+            Default::default()
+        }
+    } else {
+        (
+            p.linear_probed(&qa_k, q8, q_l, h)?,
+            p.linear_probed(&kva_k, q8, kv_l + MLA_ROPE_DIM, h)?,
+        )
+    };
+    let qkv_a_fused = q_a_proj.quant == WeightQuant::W4A16G128
+        && kv_a_proj.quant == WeightQuant::W4A16G128
+        && q_a_proj.w.addr() + qa_wb as u64 == kv_a_proj.w.addr()
+        && q_a_proj.s.addr() + qa_sb as u64 == kv_a_proj.s.addr();
+    let q_a_norm = p.norm(&k("self_attn.q_a_layernorm.weight"), false, q_l)?;
+    let q_b_proj = p.linear_probed(&k("self_attn.q_b_proj"), q8, nh * (dn + MLA_ROPE_DIM), q_l)?;
+    let kv_a_norm = p.custom_bytes(kv_l * 2, || {
+        Ok(cast_slice::<u16, u8>(&f32_slice_to_f16_bits(
+            &src.load_norm_f32(&k("self_attn.kv_a_layernorm.weight"), false)?,
+        ))
+        .to_vec())
+    })?;
+    let kvb_k = k("self_attn.kv_b_proj");
+    let kvb_dt = src.probe_mla_kv_b_dtype(&kvb_k, q8)?;
+    let (kvb_w, kvb_s) = lin_bytes(kvb_dt, nh * (dn + dv), kv_l);
+    let a = [
+        p.step_alloc(kvb_w)?,
+        p.step_alloc(kvb_s)?,
+        p.step_alloc(nh * kv_l * dn)?,
+        p.step_alloc(nh * kv_l * (dn / 64) * 2)?,
+    ];
+    let (kv_b_proj, w_uk_t_q8, w_uk_t_sc) = if p.is_upload() {
+        let pk = src.load_mla_kv_b_proj(&kvb_k, kvb_dt, fp8, nh, dn, dv, kv_l)?;
+        (
+            upload_packed_at(p, [a[0], a[1]], &pk.kv_b)?,
+            p.upload_alloc(a[2], cast_slice(&pk.w_uk_t_q8))?,
+            p.upload_alloc(a[3], cast_slice(&pk.w_uk_t_sc))?,
+        )
+    } else {
+        (
+            super::super::pod!(LinearWeight; quant = WeightQuant::from_tensor_dtype(kvb_dt)?),
+            DevSlice::null(),
+            DevSlice::null(),
+        )
+    };
+    let o_proj = p.linear_probed(&k("self_attn.o_proj"), q8, h, nh * dv)?;
+    let post_ln = p.norm(&k("post_attention_layernorm.weight"), false, h)?;
+    Ok((
+        in_ln,
+        post_ln,
+        args!(MlaAttnWeights; q_a_proj: q_a_proj, q_a_norm: q_a_norm, q_b_proj: q_b_proj,
+        kv_a_proj: kv_a_proj, qkv_a_fused: qkv_a_fused, kv_a_norm: kv_a_norm, kv_b_proj: kv_b_proj,
+        w_uk_t_q8: w_uk_t_q8, w_uk_t_sc: w_uk_t_sc, o_proj: o_proj),
+    ))
+}
+
+fn load_mla_layer_pass(
+    p: &mut WeightPass<'_>,
+    src: &CheckpointSource,
+    (cfg, lpfx, fp8, mq): (&ModelConfig, &str, (usize, usize), MoeQuantMode),
+    layer: &LayerPlan,
+    (quants, lens, hot_cap): ((ExpertQuant, ExpertQuant), ExpertByteLens, usize),
+    host_layers: &mut Vec<LayerColdBank>,
+) -> Result<(DevSlice, DevSlice, CompiledLayerWeights), EngineError> {
+    let (l, h) = (layer.layer_idx as usize, cfg.hidden_size as usize);
+    let lp = format!("{lpfx}{l}");
+    let (in_ln, post_ln, mla_w) = load_mla_attn_pass(p, src, cfg, fp8, &lp)?;
+    let channel_mixer = match layer.channel_mixer {
+        ChannelMixerSpec::DenseMlp {
+            intermediate_size, ..
+        } => ChannelMixerWeights::Dense(DenseMlpWeights::Separate(load_sep_mlp(
+            p,
+            &format!("{lp}.mlp"),
+            intermediate_size as usize,
+            h,
+        )?)),
+        ChannelMixerSpec::SparseMoe { .. } => {
+            let sh_ok = cfg.moe.num_shared_experts > 0
+                && cfg.moe.shared_inter > 0
+                && ["weight", "qweight", "weight_packed"]
+                    .iter()
+                    .any(|s| src.has(&format!("{lp}.mlp.shared_experts.gate_proj.{s}")));
+            let shared_mlp = sh_ok
+                .then(|| {
+                    load_sep_mlp(
+                        p,
+                        &format!("{lp}.mlp.shared_experts"),
+                        cfg.moe.shared_inter as usize,
+                        h,
+                    )
+                })
+                .transpose()?;
+            let (ne, moe_i) = (
+                cfg.moe.num_experts as usize,
+                cfg.moe.moe_intermediate_size as usize,
+            );
+            let eb_k = format!("{lp}.mlp.gate.e_score_correction_bias");
+            let (rw, rb) = (
+                p.f16(&format!("{lp}.mlp.gate.weight"), ne * h)?,
+                p.norm_if(src.has(&eb_k), &eb_k, false, ne)?,
+            );
+            let spec = RoutedExpertPassSpec::new(ne, h, hot_cap, quants, lens);
+            let (experts, bank) =
+                load_routed_experts_pass(p, &spec, ExpertSeedPolicy::Identity, None, || {
+                    Ok(src.load_moe_experts_layer(lpfx, l, ne, moe_i, h, mq, fp8)?)
+                })?;
+            host_layers.extend(bank);
+            ChannelMixerWeights::Moe(
+                args!(MoeLayerWeights; router_w: rw, router_bias: rb, quants: quants,
+                experts: experts, experts_gu_bias: DevSlice::null(), experts_dn_bias: DevSlice::null(), shared_mlp: shared_mlp),
+            )
+        }
+        ChannelMixerSpec::None => {
+            return Err(EngineError::Runtime(format!("MLA layer {l} missing FFN")))
+        }
+    };
+    Ok((
+        in_ln,
+        post_ln,
+        CompiledLayerWeights {
+            token_mixer: TokenMixerWeights::Mla(mla_w),
+            channel_mixer,
+        },
+    ))
+}
+
+pub(super) fn load_std_parts(
+    lc: &LoadCtx<'_>,
+    list: &mut ImmediateList,
+    pad_k: usize,
+    full_pages: usize,
+    fps: (String, String),
+) -> Result<BackendParts, EngineError> {
+    let (cfg, h, inter) = (
+        lc.cfg,
+        lc.cfg.hidden_size as usize,
+        lc.cfg.moe.moe_intermediate_size as usize,
+    );
+    let (_, embed) = lc.src.load_embed_tokens_f16()?;
+    let lm_p = lc.src.load_lm_head(
+        cfg.tie_word_embeddings,
+        TensorDType::Q8_0,
+        (1, 1),
+        Some(pad_k),
+    )?;
+    let av = (cfg.active_lm_head_vocab as usize).min(lm_p.rows());
+    let lm_head =
+        LmHeadDevice::load_from_packed_with_active_vocab(lc.ctx, list, &lm_p, av, lc.max_slots)?;
+    let eq = (ExpertQuant::Mxfp4G32, ExpertQuant::Mxfp4G32);
+    let lens = ExpertByteLens::compute(eq.0, eq.1, h, inter);
+    let (arena, nw, ls, _) = load_layers_two_pass(lc, list, (1, 1), |p, l| {
+        load_std_layer(p, lc, (l, lc.sb.windows[l], pad_k, lens))
+    })?;
+    let mut sbufs = upload_rope_bufs(lc.ctx, list, cfg, lc.max_ctx, COMPILED_HEAD_DIM_GQA64)?;
+    let full_pt: Vec<i32> = (0..full_pages as i32).collect();
+    sbufs.push(upload_buf(lc.ctx, list, cast_slice(&full_pt))?);
+    let (nl, ne) = (cfg.num_hidden_layers as usize, cfg.moe.num_experts as usize);
+    let act = MoeActivation::GptOssSwiGlu {
+        alpha: GPT_OSS_SWIGLU_ALPHA,
+        limit: cfg.moe.swiglu_limit,
+    };
+    let mx = init_moe_exec(lc, list, (nl, ne, eq, act, 0, false), Vec::new())?;
+    Ok(arena_parts(
+        lc,
+        (arena, nw, ls, Some(lm_head), embed),
+        (sbufs, full_pt, cfg.qkv_dim() as usize, None, Some(mx), 0),
+        fps,
+    ))
+}
+
+pub(super) fn load_mla_parts(
+    lc: &LoadCtx<'_>,
+    list: &mut ImmediateList,
+    catalog: &KernelCatalog,
+    (quants, bb, kv_bytes): ((ExpertQuant, ExpertQuant), usize, usize),
+    fps: (String, String),
+) -> Result<BackendParts, EngineError> {
+    let (cfg, opts) = (lc.cfg, lc.opts);
+    let (h, ne, inter) = (
+        cfg.hidden_size as usize,
+        cfg.moe.num_experts as usize,
+        cfg.moe.moe_intermediate_size as usize,
+    );
+    let moe_ls = lc
+        .plan
+        .layers
+        .iter()
+        .filter(|l| matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. }))
+        .count();
+    let lens = ExpertByteLens::compute(quants.0, quants.1, h, inter);
+    let mut ws_p = ArenaPlanner::default_arena();
+    let _ = ws_p
+        .reserve_layout::<CompiledWsSlices>(compiled_ws_spec_full(cfg, 0, lc.chunk_m, 0, false))?;
+    let fixed =
+        (bb + kv_bytes + ws_p.total_reserved_bytes() + SIZEOF_PREFILL_MOE_META + 64 * 1024 * 1024)
+            as u64;
+    let slot_b: usize = [lens.gu_qw, lens.gu_sc, lens.dn_qw, lens.dn_sc]
+        .iter()
+        .map(|v| v.next_multiple_of(DEFAULT_ARENA_ALIGNMENT))
+        .sum();
+    let (vram_cap, hot_cap) = plan_moe_vram_budget(
+        lc.ctx,
+        fixed,
+        (moe_ls * slot_b) as u64,
+        ne,
+        opts.hot_experts_per_layer,
+        opts.vram_cap_bytes,
+        opts.vram_headroom_bytes,
+        opts.vram_extra_reserve_bytes,
+    );
+    let (embed, lm_head) = load_embed_and_lm_head(
+        lc.src,
+        lc.ctx,
+        list,
+        None,
+        lc.lm_head_dtype,
+        lc.fp8_block,
+        cfg,
+        lc.max_slots,
+    )?;
+    let mut hl = Vec::with_capacity(usize::from(hot_cap < ne) * moe_ls);
+    let mla_ctx = (cfg, lc.layer_prefix, lc.fp8_block, lc.moe_quant);
+    let (arena, nw, ls, need_f16) = load_layers_two_pass(lc, list, lc.fp8_block, |p, l| {
+        load_mla_layer_pass(
+            p,
+            lc.src,
+            mla_ctx,
+            &lc.plan.layers[l],
+            (quants, lens, hot_cap),
+            &mut hl,
+        )
+    })?;
+    if need_f16 || lm_head.dtype() == TensorDType::F16 {
+        catalog.hot_kernel(HotKernel::DenseF16)?;
+    }
+    let sbufs = upload_rope_bufs(lc.ctx, list, cfg, lc.max_ctx, MLA_ROPE_DIM)?;
+    let dn_sk = i32::from((inter / 128).is_multiple_of(4)) * 4;
+    let act = args!(MoeActivation::SwiGlu; gate_cap: 0.0, up_cap: 0.0);
+    let mx = init_moe_exec(
+        lc,
+        list,
+        (moe_ls, hot_cap, quants, act, dn_sk, opts.enable_eplb),
+        hl,
+    )?;
+    Ok(arena_parts(
+        lc,
+        (arena, nw, ls, Some(lm_head), embed),
+        (sbufs, Vec::new(), 0, None, Some(mx), vram_cap),
+        fps,
+    ))
+}
+
+pub(super) fn load_attnres_parts(
+    lc: &LoadCtx<'_>,
+    list: &mut ImmediateList,
+    (block_size, moe_top_p, moe_min_k): (usize, f32, usize),
+    fps: (String, String),
+) -> Result<BackendParts, EngineError> {
+    let ld = lc
+        .src
+        .as_safetensors()
+        .ok_or_else(|| EngineError::Runtime("AttnRes requires Safetensors".into()))?;
+    let llm = lc.layer_prefix.strip_suffix(".layers.").unwrap_or("model");
+    if !ld.has(&format!("{llm}.embed_norm.weight")) {
+        return Err(EngineError::Runtime(
+            "AttnRes requires embed_norm.weight".into(),
+        ));
+    }
+    let (ek, h_embed_tokens) = load_attnres_embed_host(lc.ctx, ld, llm)?;
+    let loaded = load_attnres_weights(
+        lc.ctx,
+        list,
+        lc.src,
+        ld,
+        lc.cfg,
+        (llm, lc.layer_prefix, ek),
+        &lc.sb.windows,
+    )?;
+    let dims = (
+        lc.max_ctx,
+        lc.sb.ring_planes.len(),
+        INKLING_SCONV_RING_SLOTS,
+    );
+    let l1_fp = LoopedAttnResFingerprint::from_plan(
+        lc.model_name,
+        lc.plan,
+        lc.cfg,
+        dims,
+        (moe_top_p, moe_min_k),
+    );
+    let l1_slots = (0..lc.max_slots)
+        .map(|_| (LoopedL1PrefixIndex::new(l1_fp), HashMap::new()))
+        .collect();
+    let h_logits_f32 =
+        PinnedHostBuffer::alloc_aligned(lc.ctx, (lc.cfg.active_lm_head_vocab as usize) * 4)?;
+    let ar = args!(AttnResRuntime; schedule: lc.plan.schedule, block_size: block_size, globals: loaded.globals, layers: loaded.ar_layers,
+        ring_planes: lc.sb.ring_planes.clone(), visit_kv_slots: lc.sb.visit_kv_slots.clone(), h_embed_tokens: h_embed_tokens, h_logits_f32: h_logits_f32,
+        h_l1_stage: None, moe_top_p: moe_top_p, moe_min_k: moe_min_k, moe_k_eff_calls: 0, l1_slots: l1_slots);
+    let (nl, ne) = (
+        lc.cfg.num_hidden_layers as usize,
+        lc.cfg.moe.num_experts as usize,
+    );
+    let mq = if loaded.layers.iter().any(|l| {
+        matches!(l.channel_mixer, ChannelMixerWeights::Moe(ref m) if m.quants.0 == ExpertQuant::Nvfp4G16)
+    }) {
+        ExpertQuant::Nvfp4G16
+    } else {
+        ExpertQuant::W4A16G128
+    };
+    let act = args!(MoeActivation::SwiGlu; gate_cap: lc.cfg.moe.swiglu_gate_cap, up_cap: lc.cfg.moe.swiglu_up_cap);
+    let mx = init_moe_exec(lc, list, (nl, ne, (mq, mq), act, 0, false), Vec::new())?;
+    Ok(arena_parts(
+        lc,
+        (loaded.arena, Vec::new(), loaded.layers, None, Vec::new()),
+        (
+            Vec::new(),
+            Vec::new(),
+            loaded.max_qrgs.max(6560),
+            Some(ar),
+            Some(mx),
+            0,
+        ),
+        fps,
+    ))
+}
+
+pub(super) fn probe_mla_units(
+    src: &CheckpointSource,
+    plan: &ModelPlan,
+    man: &HfDirManifest,
+) -> Result<MlaProbe, EngineError> {
+    let cfg = &man.config;
+    let q = (
+        ExpertQuant::from_tensor_dtype(man.gu_dtype)?,
+        ExpertQuant::from_tensor_dtype(man.dn_dtype)?,
+    );
+    let (h, mpfx) = (
+        cfg.hidden_size as usize,
+        man.layer_prefix.strip_suffix("layers.").unwrap_or("model."),
+    );
+    let lens = ExpertByteLens::compute(q.0, q.1, h, cfg.moe.moe_intermediate_size as usize);
+    let (mut dummy, mut w4) = (Vec::new(), man.lm_head_dtype == TensorDType::W4A16G32Asym);
+    let mla_ctx = (
+        cfg,
+        man.layer_prefix.as_str(),
+        man.fp8_block_size,
+        man.moe_quant,
+    );
+    let layer_b = probe_pass(Some(src), man.fp8_block_size, |p| {
+        for layer in &plan.layers {
+            w4 |= load_mla_layer_pass(p, src, mla_ctx, layer, (q, lens, 0), &mut dummy)?
+                .2
+                .uses_w4_g32();
+        }
+        let _ = p.norm(&format!("{mpfx}norm.weight"), false, h)?;
+        Ok(())
+    })?;
+    let v = cfg.vocab_size as usize;
+    let (lm_w, lm_s) = lin_bytes(
+        man.lm_head_dtype,
+        if src.is_gguf() {
+            v.next_multiple_of(64)
+        } else {
+            v
+        },
+        h,
+    );
+    let bb = layer_b
+        + lm_w.next_multiple_of(DEFAULT_ARENA_ALIGNMENT)
+        + lm_s.next_multiple_of(DEFAULT_ARENA_ALIGNMENT);
+    let mut u = vec![
+        KernelUnit::W4a16Gemv,
+        KernelUnit::MoeW4a16,
+        KernelUnit::MoeW3a16,
+        KernelUnit::NormsRope,
+        KernelUnit::EmbedSample,
+        KernelUnit::Mla,
+    ];
+    let g32_e = q.0 == ExpertQuant::W4A16G32Asym || q.1 == ExpertQuant::W4A16G32Asym;
+    let dflash = matches!(man.lm_head_dtype, TensorDType::F16 | TensorDType::Q8_0);
+    u.extend(
+        [
+            (w4, KernelUnit::W4a16G32Asym),
+            (g32_e, KernelUnit::MoeW4a16G32Asym),
+            (dflash, KernelUnit::Dflash2),
+        ]
+        .into_iter()
+        .filter_map(|(on, ku)| on.then_some(ku)),
+    );
+    Ok((q, bb, u))
+}
