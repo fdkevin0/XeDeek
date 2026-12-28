@@ -1259,10 +1259,12 @@ impl CompiledEngine {
             prefill_arith_tag(self.prefill_plan, ind),
             self.state_arena.descriptor_count(),
         );
-        format!(
-            "xedeek-compiled-sa2|dir={dir_fp}|moe={gu_dn:?}|kv={kv_q:?}|ple={ple_tag}|prec={prec:016x}{moe_p}{mf_tag}|ctx={}|vcap={vcap}|l={}|h={}|sd={sd}|arith={arith}",
-            self.max_ctx, self.cfg.num_hidden_layers, self.cfg.hidden_size
-        )
+        let (a, m, e) = (
+            self.max_ctx,
+            self.cfg.num_hidden_layers,
+            self.cfg.hidden_size,
+        );
+        format!("xedeek-compiled-sa2|dir={dir_fp}|moe={gu_dn:?}|kv={kv_q:?}|ple={ple_tag}|prec={prec:016x}{moe_p}{mf_tag}|ctx={a}|vcap={vcap}|l={m}|h={e}|sd={sd}|arith={arith}")
     }
 
     pub(crate) fn reset_internal_states(&mut self) -> Result<(), EngineError> {

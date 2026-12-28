@@ -166,9 +166,27 @@ pub fn aot_kernel_source_available(source: &KernelSource, arch: &str) -> bool {
     }
 }
 
+/// Minimum VRAM reserve subtracted from raw `DRM_XE_QUERY_MEM_REGIONS` totals (`384 MiB`)
+/// so `Direct-xe` matches Level Zero's conservative usable ceiling plus `InstructionHeap` /
+/// WC batch-ring overhead and avoids Xe TTM VRAM-to-GTT eviction thrashing.
+const XE_DIRECT_MIN_VRAM_RESERVE_BYTES: u64 = 384 * 1024 * 1024;
+
+const fn xe_usable_vram_bytes(raw: u64) -> u64 {
+    if raw <= 512 * 1024 * 1024 {
+        return raw;
+    }
+    let pct97 = ((raw as u128 * 97) / 100) as u64;
+    let sub384 = raw.saturating_sub(XE_DIRECT_MIN_VRAM_RESERVE_BYTES);
+    if pct97 < sub384 {
+        pct97
+    } else {
+        sub384
+    }
+}
+
 /// Map `DEVICE_QUERY` results to the backend-neutral [`DeviceInfo`].
 fn device_info_from_xe(info: &XeDeviceInfo, core_clock_mhz: u32) -> DeviceInfo {
-    let total_vram_bytes = info.total_vram_bytes();
+    let total_vram_bytes = xe_usable_vram_bytes(info.total_vram_bytes());
     let name = match info.device_id {
         0x56a0 => "Intel(R) Arc(TM) A770 Graphics (xe.ko)".to_owned(),
         0x56a1 => "Intel(R) Arc(TM) A750 Graphics (xe.ko)".to_owned(),
@@ -1114,7 +1132,14 @@ mod tests {
         assert_eq!(info.vendor_id, 0x8086);
         assert_eq!(info.device_id, 0x56a0);
         assert_eq!(info.expected_device_arch(), Some("acm-g10"));
-        assert_eq!(info.total_vram_bytes, 16 * 1024 * 1024 * 1024);
+        assert_eq!(
+            info.total_vram_bytes,
+            xe_usable_vram_bytes(16 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            xe_usable_vram_bytes(8 * 1024 * 1024 * 1024),
+            8 * 1024 * 1024 * 1024 - XE_DIRECT_MIN_VRAM_RESERVE_BYTES
+        );
         assert_eq!(info.total_eus, 512);
         assert_eq!(info.core_clock_mhz, 2400);
         assert_eq!(info.timer_resolution, 38_400_000);

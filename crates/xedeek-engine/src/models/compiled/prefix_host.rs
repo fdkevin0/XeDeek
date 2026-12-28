@@ -348,7 +348,7 @@ impl CompiledEngine {
         .ok_or_else(|| EngineError::Runtime("prefix_cache missing for Qwen4 MTP".into()))?
     }
 
-    pub(crate) fn prefill_dhc_checkpoints_slot0(
+    pub(crate) fn prefill_checkpoints_slot0(
         &mut self,
         prompt_ids: &[i32],
         mut off: usize,
@@ -363,7 +363,33 @@ impl CompiledEngine {
             .prefill_plan
             .checkpoints(prompt_ids.len(), off, prior_lcp, plan, allow_nvme)
         {
-            self.prefill_dhc_with_hc(&prompt_ids[off..cp], off, false, false, |_, _, _| Ok(()))?;
+            if self.is_dhc() {
+                self.prefill_dhc_with_hc(
+                    &prompt_ids[off..cp],
+                    off,
+                    false,
+                    false,
+                    |_, _, _| Ok(()),
+                )?;
+            } else {
+                crate::models::causal::run_prefill_chunks(
+                    "CompiledEngine",
+                    &prompt_ids[off..cp],
+                    off,
+                    (self.max_ctx, self.prefill_chunk_m),
+                    false,
+                    false,
+                    |c, p, cl, wl| {
+                        self.forward_chunk_slot(
+                            0,
+                            c,
+                            p,
+                            (cl, wl, false),
+                            crate::moe::MoePass::Prefill,
+                        )
+                    },
+                )?;
+            }
             self.with_prefix_cache(|e, pc| {
                 if plan.sys_prefix_len > 0 && cp == plan.sys_prefix_len {
                     pc.pin_root_prefix(&prompt_ids[..cp], &[]);
@@ -376,34 +402,28 @@ impl CompiledEngine {
         Ok(off)
     }
 
-    pub(crate) fn save_prefix_slot0(
-        &mut self,
-        prompt_ids: &[i32],
-        next: Option<i32>,
-        allow_nvme: bool,
-    ) {
+    pub(crate) fn save_prefix_slot0(&mut self, ids: &[i32], next: Option<i32>, allow_nvme: bool) {
         if !self.slot0_is_multimodal() {
-            let _ = self.with_prefix_cache(|e, pc| {
-                pc.save_checkpoint(e, prompt_ids, &[], next, allow_nvme)
-            });
+            let _ =
+                self.with_prefix_cache(|e, pc| pc.save_checkpoint(e, ids, &[], next, allow_nvme));
         }
     }
 
     pub(crate) fn stage_prefix_slot0(
         &mut self,
-        prompt_ids: &[i32],
+        ids: &[i32],
         next: i32,
         allow_nvme: bool,
     ) -> Option<StagedSnapshot> {
         (!self.slot0_is_multimodal())
             .then(|| {
                 self.with_prefix_cache(|e, pc| {
-                    pc.stage_prompt_checkpoint(e, prompt_ids, &[], Some(next), allow_nvme)
+                    pc.stage_prompt_checkpoint(e, ids, &[], Some(next), allow_nvme)
                         .ok()
                         .flatten()
                 })
+                .flatten()
             })
-            .flatten()
             .flatten()
     }
 
@@ -413,16 +433,11 @@ impl CompiledEngine {
         }
     }
 
-    pub(crate) fn finish_prefix_slot0(
-        &mut self,
-        prompt_ids: &[i32],
-        generated: &[i32],
-        next: Option<i32>,
-    ) {
+    pub(crate) fn finish_prefix_slot0(&mut self, ids: &[i32], gen: &[i32], next: Option<i32>) {
         if !self.slot0_is_multimodal() {
             if let Some(pc) = self.prefix_cache.as_mut() {
-                pc.record_l1_resident(prompt_ids, &[], generated, next);
-                pc.record_recent_prompt(prompt_ids, &[]);
+                pc.record_l1_resident(ids, &[], gen, next);
+                pc.record_recent_prompt(ids, &[]);
             }
         }
     }

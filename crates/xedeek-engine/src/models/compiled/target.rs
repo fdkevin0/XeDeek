@@ -389,71 +389,40 @@ impl CompiledEngine {
         cache_plan: &PromptCachePlan,
         gen_steps: usize,
     ) -> Result<CachedParityOutput, EngineError> {
-        let mut pc_opt = self.prefix_cache.take();
-        let res = (|| -> Result<CachedParityOutput, EngineError> {
-            let t_pre = Instant::now();
-            let (outcome, allow_nvme, off) = if let Some(pc) = pc_opt.as_mut() {
-                let allow = pc.effective_allow_nvme(cache_plan);
-                let lcp = pc.best_recent_lcp(prompt_ids, &[]);
-                let out = pc.lookup_and_restore(&mut *self, prompt_ids, &[], true)?;
-                let mut o = out.cached_tokens;
-                for cp in self
-                    .prefill_plan
-                    .checkpoints(prompt_ids.len(), o, lcp, cache_plan, allow)
-                {
-                    self.prefill(&prompt_ids[o..cp], o, false, false)?;
-                    pc.save_checkpoint(&mut *self, &prompt_ids[..cp], &[], None, allow)?;
-                    o = cp;
-                }
-                (out, allow, o)
-            } else {
-                self.reset_state()?;
-                (crate::prefix_cache::CacheLookupOutcome::default(), false, 0)
-            };
-            let (first_tok, logits_opt) = self.prefill(&prompt_ids[off..], off, true, true)?;
-            let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-            if let Some(pc) = pc_opt.as_mut() {
-                pc.save_checkpoint(&mut *self, prompt_ids, &[], Some(first_tok), allow_nvme)?;
-            }
-            let is_dhc = self.is_dhc();
-            let (generated_ids, decode_ms) =
-                run_greedy_decode_steps(prompt_ids.len(), first_tok, gen_steps, |tok, pos| {
-                    if is_dhc {
-                        Ok(self
-                            .forward_dhc_single_token_slot(
-                                0,
-                                tok,
-                                pos,
-                                SingleTokenDecodeOpts::decode_greedy(),
-                            )?
-                            .0)
-                    } else {
-                        Ok(self.decode_one(tok, pos, false)?.0)
-                    }
-                })?;
-            if let Some(pc) = pc_opt.as_mut() {
-                pc.record_l1_resident(
-                    prompt_ids,
-                    &[],
-                    &generated_ids,
-                    generated_ids.last().copied(),
-                );
-                pc.record_recent_prompt(prompt_ids, &[]);
-            }
-            Ok(CachedParityOutput {
-                parity: ParityOutput {
-                    prefill_last_logits: logits_opt.unwrap_or_default(),
-                    generated_ids,
-                    prefill_ms,
-                    decode_ms,
-                },
-                cache_tier: outcome.cache_tier,
-                cached_tokens: outcome.cached_tokens,
-                restore_ms: outcome.restore_ms,
-            })
-        })();
-        self.prefix_cache = pc_opt;
-        res
+        let t_pre = Instant::now();
+        let (outcome, allow_nvme, off) = if self.prefix_cache.is_some() {
+            let (out, allow, lcp) = self.prefix_begin_spec_slot0(prompt_ids, cache_plan, false)?;
+            let o = self.prefill_checkpoints_slot0(
+                prompt_ids,
+                out.cached_tokens,
+                lcp,
+                cache_plan,
+                allow,
+            )?;
+            (out, allow, o)
+        } else {
+            self.reset_state()?;
+            (crate::prefix_cache::CacheLookupOutcome::default(), false, 0)
+        };
+        let (first_tok, logits_opt) = self.prefill(&prompt_ids[off..], off, true, true)?;
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+        self.save_prefix_slot0(prompt_ids, Some(first_tok), allow_nvme);
+        let (generated_ids, decode_ms) =
+            run_greedy_decode_steps(prompt_ids.len(), first_tok, gen_steps, |tok, pos| {
+                Ok(self.decode_one(tok, pos, false)?.0)
+            })?;
+        self.finish_prefix_slot0(prompt_ids, &generated_ids, generated_ids.last().copied());
+        Ok(CachedParityOutput {
+            parity: ParityOutput {
+                prefill_last_logits: logits_opt.unwrap_or_default(),
+                generated_ids,
+                prefill_ms,
+                decode_ms,
+            },
+            cache_tier: outcome.cache_tier,
+            cached_tokens: outcome.cached_tokens,
+            restore_ms: outcome.restore_ms,
+        })
     }
 
     fn flush_moe_hot_order(&mut self) -> Result<(), EngineError> {
@@ -520,20 +489,66 @@ impl CausalTarget for CompiledEngine {
             dflash2_enabled: self.has_mtp())
     }
 
-    crate::models::causal_target_methods! {
-        load_ms(self => self.load_ms);
-        max_batch_size(self => self.max_slots);
-        decode_one(self, tok, pos, wl => {
-            if self.is_dhc() {
-                self.forward_dhc_single_token_slot(0, tok, pos, SingleTokenDecodeOpts::decode(wl))
-            } else {
-                self.forward_chunk_slot(0, &[tok], pos, (true, wl, false), MoePass::Decode)
-            }
-        });
-        verify_batch_topk64(self, t, p, a, c, v, i => self.forward_topk64(t, p, MoePass::Verify, a, c, v, i));
-        commit_verify(self, n => self.commit_verify(n));
-        slot0_prefix_forward;
-        profile_decode_ops(self => runtime, Self::compute_op_bytes_per_tok);
+    fn load_ms(&self) -> f64 {
+        self.load_ms
+    }
+    fn max_batch_size(&self) -> usize {
+        self.max_slots
+    }
+    fn decode_one(
+        &mut self,
+        tok: i32,
+        pos: usize,
+        wl: bool,
+    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
+        if self.is_dhc() {
+            self.forward_dhc_single_token_slot(0, tok, pos, SingleTokenDecodeOpts::decode(wl))
+        } else {
+            self.forward_chunk_slot(0, &[tok], pos, (true, wl, false), MoePass::Decode)
+        }
+    }
+    fn verify_batch_topk64(
+        &mut self,
+        t: &[i32],
+        p: usize,
+        a: &[u32],
+        c: bool,
+        v: &mut [f32],
+        i: &mut [i32],
+    ) -> Result<u64, EngineError> {
+        self.forward_topk64(t, p, MoePass::Verify, a, c, v, i)
+    }
+    fn commit_verify(&mut self, n: usize) -> Result<(), EngineError> {
+        CompiledEngine::commit_verify(self, n)
+    }
+    fn try_restore_prefix(
+        &mut self,
+        prompt_ids: &[i32],
+        max_restore_tokens: usize,
+        need_logits: bool,
+    ) -> Result<PrefixRestore, EngineError> {
+        self.try_restore_prefix_slot(0, prompt_ids, max_restore_tokens, need_logits)
+    }
+    fn save_prefix_checkpoint(&mut self, tokens: &[i32]) -> Result<(), EngineError> {
+        self.save_prefix_checkpoint_slot(0, tokens)
+    }
+    fn profile_decode_ops(
+        &mut self,
+        prompt_ids: &[i32],
+        warmup_steps: usize,
+        measure_steps: usize,
+        measured_d2d_bw_gb_s: f64,
+    ) -> Result<Option<crate::telemetry::op_profiler::OpProfileReport>, EngineError> {
+        crate::causal_target::profile_causal_target_ops(
+            self,
+            prompt_ids,
+            warmup_steps,
+            measure_steps,
+            measured_d2d_bw_gb_s,
+            |t| &mut t.runtime,
+            Self::compute_op_bytes_per_tok,
+        )
+        .map(Some)
     }
 
     fn prefill(

@@ -34,10 +34,7 @@ use crate::EngineError;
 pub(crate) type SpecRunOutput = crate::causal_target::CustomSpecOutput;
 
 /// Outcome of an interruptible `B == 1` speculative run.
-pub(crate) enum SpecRunOutcome {
-    Finished(SpecRunOutput),
-    Yielded(Box<SpecContinuation>),
-}
+pub(crate) type SpecRunOutcome = crate::causal_target::CustomSpecRunOutcome;
 
 /// Bundled per-request parameters for prefix-cached speculative generation.
 pub(crate) struct SpecCacheRunReq<'a> {
@@ -141,19 +138,23 @@ impl SpeculativeDecoder {
         self.mtp_ctrl.reset_for_request();
     }
 
-    /// Return both the emitted token and the target argmax retained for prefix checkpoints.
-    pub(crate) fn prefill_prompt(
+    /// Prefills `prompt[pos..]` for either `max_new_tokens == 1` (target-only) or MTP (`> 1`).
+    fn prefill_initial_token(
         &mut self,
         model: &mut CompiledEngine,
         prompt: &[i32],
         pos: usize,
+        max_new_tokens: usize,
         mut sampler: Option<&mut TokenSampler>,
         recent: &mut Vec<i32>,
     ) -> Result<(i32, i32), EngineError> {
-        let (argmax, logits) =
-            prefill_prompt_with_mtp(model, &mut self.mtp, prompt, pos, sampler.is_some())?;
+        let (argmax, logits) = if max_new_tokens == 1 {
+            model.prefill_dhc_with_hc(prompt, pos, true, sampler.is_some(), |_, _, _| Ok(()))?
+        } else {
+            prefill_prompt_with_mtp(model, &mut self.mtp, prompt, pos, sampler.is_some())?
+        };
         let token = sample_or_argmax(sampler.as_deref_mut(), argmax, logits, recent);
-        if sampler.is_some() {
+        if max_new_tokens > 1 && sampler.is_some() {
             recent.push(token);
         }
         Ok((token, argmax))
@@ -192,22 +193,19 @@ impl SpeculativeDecoder {
         self.reset_draft_context(0);
         self.reset_round_state();
 
-        let mut smp = new_sampler_from_params(sampling);
-        let mut recent = initial_recent(prompt_ids, sampling, max_new_tokens);
-        let tp0 = Instant::now();
-        let cur = if max_new_tokens == 1 {
-            let (argmax, l_opt) = model.prefill_dhc_with_hc(
-                prompt_ids,
-                0,
-                true,
-                !sampling.is_pure_greedy(),
-                |_, _, _| Ok(()),
-            )?;
-            sample_or_argmax(smp.as_mut(), argmax, l_opt, &recent)
-        } else {
-            self.prefill_prompt(model, prompt_ids, 0, smp.as_mut(), &mut recent)?
-                .0
-        };
+        let (mut smp, mut recent, tp0) = (
+            new_sampler_from_params(sampling),
+            initial_recent(prompt_ids, sampling, max_new_tokens),
+            Instant::now(),
+        );
+        let (cur, _) = self.prefill_initial_token(
+            model,
+            prompt_ids,
+            0,
+            max_new_tokens,
+            smp.as_mut(),
+            &mut recent,
+        )?;
         stats.prefill_ms = ms_since(tp0);
         let ok = on_batch(&[cur]);
         if !ok || max_new_tokens == 1 || stops.contains(cur) {
@@ -378,31 +376,21 @@ where
         (tok, None, outcome.restore_ms)
     } else {
         let tp0 = Instant::now();
-        let off = model.prefill_dhc_checkpoints_slot0(
+        let off = model.prefill_checkpoints_slot0(
             req.prompt_ids,
             restored,
             prior_lcp,
             req.cache_plan,
             allow_nvme,
         )?;
-        let (tok, argmax) = if req.max_new_tokens == 1 {
-            let (am, lo) = model.prefill_dhc_with_hc(
-                &req.prompt_ids[off..],
-                off,
-                true,
-                !pure_greedy,
-                |_, _, _| Ok(()),
-            )?;
-            (sample_or_argmax(sampler.as_mut(), am, lo, &recent), am)
-        } else {
-            spec.prefill_prompt(
-                model,
-                &req.prompt_ids[off..],
-                off,
-                sampler.as_mut(),
-                &mut recent,
-            )?
-        };
+        let (tok, argmax) = spec.prefill_initial_token(
+            model,
+            &req.prompt_ids[off..],
+            off,
+            req.max_new_tokens,
+            sampler.as_mut(),
+            &mut recent,
+        )?;
         (tok, Some(argmax), ms_since(tp0))
     };
     stats.prefill_ms = prefill_ms;
@@ -778,21 +766,7 @@ impl crate::causal_target::CustomSpecRunner<CompiledEngine> for SpeculativeDecod
             stops: req.stop_tokens(),
             sampling: &req.sampling,
         };
-        let res = run_speculative_with_cache_interruptible(
-            target,
-            self,
-            &spec_req,
-            on_batch,
-            should_yield,
-        );
-        res.map(|o| match o {
-            SpecRunOutcome::Finished(out) => {
-                crate::causal_target::CustomSpecRunOutcome::Finished(out)
-            }
-            SpecRunOutcome::Yielded(cont) => {
-                crate::causal_target::CustomSpecRunOutcome::Yielded(cont)
-            }
-        })
+        run_speculative_with_cache_interruptible(target, self, &spec_req, on_batch, should_yield)
     }
 
     fn resume_slot0(

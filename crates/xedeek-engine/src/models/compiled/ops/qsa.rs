@@ -484,23 +484,32 @@ impl CompiledEngine {
         Ok(())
     }
 
+    fn with_tiered_kv<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self, &mut TieredKvDevice) -> Result<R, EngineError>,
+    ) -> Result<Option<R>, EngineError> {
+        let CompiledKvStore::Tiered(mut tkv) =
+            std::mem::replace(&mut self.kv_store, CompiledKvStore::empty_arena())
+        else {
+            return Ok(None);
+        };
+        let res = f(self, &mut tkv);
+        self.kv_store = CompiledKvStore::Tiered(tkv);
+        res.map(Some)
+    }
+
     pub(crate) fn restore_vram_kv_prefix_from_host(
         &mut self,
         valid_end: usize,
     ) -> Result<(), EngineError> {
-        let CompiledKvStore::Tiered(mut tkv) =
-            std::mem::replace(&mut self.kv_store, CompiledKvStore::empty_arena())
-        else {
-            return Ok(());
-        };
-        let res = if tkv.host_sparse_kv[0].is_some() {
-            let max_pages = tkv.kv_alloc.max_pages();
-            tiered_restore_vram_kv(&mut tiered_env!(self, tkv, 0), max_pages, valid_end)
-        } else {
+        self.with_tiered_kv(|e, tkv| {
+            if tkv.host_sparse_kv[0].is_some() {
+                let max_pages = tkv.kv_alloc.max_pages();
+                tiered_restore_vram_kv(&mut tiered_env!(e, tkv, 0), max_pages, valid_end)?;
+            }
             Ok(())
-        };
-        self.kv_store = CompiledKvStore::Tiered(tkv);
-        res
+        })?;
+        Ok(())
     }
 
     fn run_sparse_qsa_inner(
@@ -610,16 +619,10 @@ impl CompiledEngine {
         flags: (bool, bool, bool, usize),
         fuse_hc: (bool, u64, i32),
     ) -> Result<(), EngineError> {
-        let CompiledKvStore::Tiered(mut tkv) =
-            std::mem::replace(&mut self.kv_store, CompiledKvStore::empty_arena())
-        else {
-            return Err(EngineError::Runtime(
-                "QsaAttention requires TieredKvDevice".into(),
-            ));
-        };
-        let res = self.run_live_qsa_with_tkv(&mut tkv, qsa, batch, replay_idx_qk, flags, fuse_hc);
-        self.kv_store = CompiledKvStore::Tiered(tkv);
-        res
+        self.with_tiered_kv(|e, tkv| {
+            e.run_live_qsa_with_tkv(tkv, qsa, batch, replay_idx_qk, flags, fuse_hc)
+        })?
+        .ok_or_else(|| EngineError::Runtime("QsaAttention requires TieredKvDevice".into()))
     }
 
     fn run_qsa_o_proj(

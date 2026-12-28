@@ -749,10 +749,10 @@ impl CompiledEngine {
                 self.run_dhc_final_collapse_rows(self.ws.d_xhc, m)?;
                 let lm_out = match &mut output {
                     BatchLmOut::Argmax(ids) => BatchLmOut::Argmax(&mut ids[row..]),
-                    BatchLmOut::TopK64(v, ids) => {
-                        let s = row * GPU_VERIFY_TOPK;
-                        BatchLmOut::TopK64(&mut v[s..], &mut ids[s..])
-                    }
+                    BatchLmOut::TopK64(v, ids) => BatchLmOut::TopK64(
+                        &mut v[row * GPU_VERIFY_TOPK..],
+                        &mut ids[row * GPU_VERIFY_TOPK..],
+                    ),
                 };
                 self.dhc_readout_batch_lm(&mut vws.gpu_mut()?.batch_moe, m, true, t_lm, lm_out)?;
             }

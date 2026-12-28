@@ -21,7 +21,7 @@ use super::dispatch::{
 use super::heap::LoadedKernel;
 use super::mem::{XeBuffer, XeBufferPlacement};
 use super::packets_gen::{MiBatchBufferStart, MiFlushDw, PipeControl};
-use super::prebaked::encode_zero_fill_ccs;
+use super::prebaked::{encode_inline_write_ccs, encode_zero_fill_ccs};
 use super::sync::{
     encode_flush_and_store, encode_signal, encode_signal_stores, encode_timestamp, encode_wait,
     XeEngine, XeSignal, XeWait, TS_END_DELTA, XE_HOST_WAIT_TIMEOUT_NS,
@@ -51,6 +51,8 @@ const BLITS_PER_CHUNK: usize = 3;
 const BLIT_DWORDS: usize = 22;
 /// Small 8B-aligned fills on CCS stay inline via `MI_STORE_DATA_IMM` (zero BCS engine switch).
 pub(crate) const INLINE_CCS_FILL_MAX_BYTES: usize = 4096;
+/// Small 8B-aligned H2D writes on CCS stay inline via `MI_STORE_DATA_IMM` (zero BCS switch).
+const INLINE_CCS_H2D_MAX_BYTES: usize = 8192;
 /// Bounded userspace spin before falling back to `DRM_IOCTL_XE_WAIT_USER_FENCE`.
 const STREAM_SPIN_BUDGET: Duration = Duration::from_micros(20);
 
@@ -113,6 +115,10 @@ impl EngineQueue {
         }
         self.fence
             .wait(&self.device, self.queue_id, seq, XE_HOST_WAIT_TIMEOUT_NS)
+    }
+
+    fn is_idle(&self) -> bool {
+        self.last_seq == 0 || self.fence.completed_seq() >= self.last_seq
     }
 
     fn wait_idle(&self) -> L0Result<()> {
@@ -281,11 +287,19 @@ impl XeStreamQueue {
         let mut cmd = std::mem::take(&mut self.cmd_scratch);
         cmd.clear();
         if self.last_submitted.is_some_and(|e| e != engine) {
-            let wait = XeWait {
-                vram_va: self.handoff.gpu_va(),
-                value: self.handoff_seq,
-            };
-            encode_wait(self.gen(), engine, &wait, &mut cmd);
+            if self.home == XeEngine::Ccs && engine == XeEngine::Bcs {
+                // Drain our CCS queue on CPU instead of parking the shared physical BCS0
+                // engine in a `MI_SEMAPHORE_WAIT(CCS)` spin that starves dedicated copy lists.
+                if let Some(ccs) = self.ccs.as_ref() {
+                    ccs.wait_idle()?;
+                }
+            } else {
+                let wait = XeWait {
+                    vram_va: self.handoff.gpu_va(),
+                    value: self.handoff_seq,
+                };
+                encode_wait(self.gen(), engine, &wait, &mut cmd);
+            }
         }
         let mut ioh = std::mem::take(&mut self.ioh_scratch);
         ioh.clear();
@@ -423,6 +437,39 @@ impl XeStreamQueue {
             );
         }
         Ok(())
+    }
+
+    /// Append an H2D copy, keeping small 8B-aligned uploads inline on CCS to avoid BCS0 handoffs.
+    pub(crate) fn copy_h2d(
+        &mut self,
+        dst: (u64, XeBufferPlacement),
+        src: (u64, XeBufferPlacement),
+        src_bytes: &[u8],
+        signal: Option<&XeSignal>,
+        wait: &[XeWait],
+    ) -> L0Result<()> {
+        let len = src_bytes.len();
+        let inline_ccs = len > 0
+            && len <= INLINE_CCS_H2D_MAX_BYTES
+            && wait.is_empty()
+            && dst.0.is_multiple_of(8)
+            && len.is_multiple_of(8)
+            && self.home == XeEngine::Ccs
+            && self.open.as_ref().is_none_or(|b| b.engine == XeEngine::Ccs)
+            && self.bcs.as_ref().is_none_or(EngineQueue::is_idle);
+        if inline_ccs {
+            let need = (len / 8) * 5 + 6 + SIGNAL_DWORDS + 8;
+            let b = self.begin(XeEngine::Ccs, need, 0)?;
+            if let Some(ts) = signal.and_then(|s| s.timestamp_va) {
+                encode_timestamp(XeEngine::Ccs, ts, &mut b.cmd);
+            }
+            encode_inline_write_ccs(dst.0, src_bytes, &mut b.cmd)?;
+            if let Some(sig) = signal {
+                encode_signal(XeEngine::Ccs, sig, &mut b.cmd);
+            }
+            return Ok(());
+        }
+        self.copy(dst, src, len, signal, wait)
     }
 
     /// Append a linear copy on BCS.

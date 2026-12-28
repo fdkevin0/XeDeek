@@ -147,12 +147,15 @@ fn locate_cross_thread(
     })
 }
 
-/// Encode inline GPU zero-fill of `[dst_gpu_va, dst_gpu_va + byte_len)` using QWord
-/// `MI_STORE_DATA_IMM` packets followed by a `PIPE_CONTROL` flush + CS stall.
-pub fn encode_zero_fill_ccs(dst_gpu_va: u64, byte_len: usize, out: &mut Vec<u32>) -> L0Result<()> {
+fn encode_qword_stores_ccs(
+    dst_gpu_va: u64,
+    byte_len: usize,
+    mut qword_at: impl FnMut(usize) -> u64,
+    out: &mut Vec<u32>,
+) -> L0Result<()> {
     if byte_len == 0 || !byte_len.is_multiple_of(8) || !dst_gpu_va.is_multiple_of(8) {
         return Err(L0Error::InvalidArgument(format!(
-            "encode_zero_fill_ccs requires non-zero 8-byte aligned va=0x{dst_gpu_va:x}, len={byte_len}"
+            "inline CCS store requires non-zero 8-byte aligned va=0x{dst_gpu_va:x}, len={byte_len}"
         )));
     }
     let qwords = byte_len / 8;
@@ -162,7 +165,7 @@ pub fn encode_zero_fill_ccs(dst_gpu_va: u64, byte_len: usize, out: &mut Vec<u32>
             force_write_completion_check: q + 1 == qwords,
             store_qword: 1,
             address: dst_gpu_va + (q as u64) * 8,
-            immediate_data: 0,
+            immediate_data: qword_at(q),
             ..Default::default()
         }
         .emit(out);
@@ -176,6 +179,27 @@ pub fn encode_zero_fill_ccs(dst_gpu_va: u64, byte_len: usize, out: &mut Vec<u32>
     }
     .emit(out);
     Ok(())
+}
+
+/// Encode inline GPU zero-fill of `[dst_gpu_va, dst_gpu_va + byte_len)` using QWord
+/// `MI_STORE_DATA_IMM` packets followed by a `PIPE_CONTROL` flush + CS stall.
+pub fn encode_zero_fill_ccs(dst_gpu_va: u64, byte_len: usize, out: &mut Vec<u32>) -> L0Result<()> {
+    encode_qword_stores_ccs(dst_gpu_va, byte_len, |_| 0, out)
+}
+
+/// Encode inline GPU H2D write of `data` into `[dst_gpu_va, dst_gpu_va + data.len())` on CCS
+/// using QWord `MI_STORE_DATA_IMM` packets followed by a `PIPE_CONTROL` flush + CS stall.
+pub(crate) fn encode_inline_write_ccs(
+    dst_gpu_va: u64,
+    data: &[u8],
+    out: &mut Vec<u32>,
+) -> L0Result<()> {
+    encode_qword_stores_ccs(
+        dst_gpu_va,
+        data.len(),
+        |q| u64::from_le_bytes(data[q * 8..q * 8 + 8].try_into().unwrap_or([0; 8])),
+        out,
+    )
 }
 
 /// Encode a `PIPE_CONTROL` barrier that stalls the command streamer and invalidates
@@ -650,12 +674,20 @@ kernels:
     }
 
     #[test]
-    fn encodes_zero_fill_ccs_dwords_cleanly() {
+    fn encodes_zero_fill_and_inline_write_ccs_dwords_cleanly() {
         let mut dw = Vec::new();
         encode_zero_fill_ccs(0x10_0020_0000, 32, &mut dw).expect("zero fill");
         // 4 QWords * 5 DW (`MI_STORE_DATA_IMM`) + 6 DW (`PIPE_CONTROL`) = 26 DW.
         assert_eq!(dw.len(), 26);
         assert!(encode_zero_fill_ccs(0x1004, 32, &mut dw).is_err());
+
+        let mut wdw = Vec::new();
+        let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        encode_inline_write_ccs(0x10_0020_0000, &payload, &mut wdw).expect("inline write");
+        assert_eq!(wdw.len(), 11);
+        assert_eq!(wdw[3], 0x4433_2211);
+        assert_eq!(wdw[4], 0x8877_6655);
+        assert!(encode_inline_write_ccs(0x10_0020_0000, &payload[..4], &mut wdw).is_err());
     }
 
     #[test]

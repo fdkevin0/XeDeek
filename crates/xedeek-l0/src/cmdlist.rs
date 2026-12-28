@@ -279,7 +279,7 @@ impl fmt::Debug for ImmediateList {
 macro_rules! impl_copy_pair {
     (
         $fn_full:ident, $fn_at:ident, $dir:expr,
-        $dst_ty:ty, $src_ty:ty,
+        $dst_ty:ty, $src_ty:ty, $src:ident => $inline:expr,
         $doc_full:literal, $doc_at:literal
     ) => {
         #[doc = $doc_full]
@@ -303,7 +303,7 @@ macro_rules! impl_copy_pair {
             &mut self,
             dst: &mut $dst_ty,
             dst_offset: usize,
-            src: &$src_ty,
+            $src: &$src_ty,
             src_offset: usize,
             len: usize,
             signal: Option<&Event>,
@@ -313,9 +313,10 @@ macro_rules! impl_copy_pair {
                 $dir,
                 dst.span(),
                 dst_offset,
-                src.span(),
+                $src.span(),
                 src_offset,
                 len,
+                $inline,
                 signal,
                 wait,
             )
@@ -513,6 +514,7 @@ impl ImmediateList {
         CopyDir::H2d,
         DeviceBuffer,
         PinnedHostBuffer,
+        src => Some(src.as_bytes()),
         "Enqueue an asynchronous host-to-device copy (`src[0..len]` -> `dst[0..len]`).",
         "Enqueue an asynchronous host-to-device copy (`src[src_offset..]` -> `dst[dst_offset..]`)."
     );
@@ -523,13 +525,18 @@ impl ImmediateList {
         CopyDir::D2h,
         PinnedHostBuffer,
         DeviceBuffer,
+        src => None,
         "Enqueue an asynchronous device-to-host copy (`src[0..len]` -> `dst[0..len]`).",
         "Enqueue an asynchronous device-to-host copy (`src[src_offset..]` -> `dst[dst_offset..]`)."
     );
 
     impl_copy_pair!(
-        copy_d2d, copy_d2d_at, CopyDir::D2d,
-        DeviceBuffer, DeviceBuffer,
+        copy_d2d,
+        copy_d2d_at,
+        CopyDir::D2d,
+        DeviceBuffer,
+        DeviceBuffer,
+        src => None,
         "Enqueue an asynchronous device-to-device copy (`src[0..len]` -> `dst[0..len]`).",
         "Enqueue an asynchronous device-to-device copy (`src[src_offset..]` -> `dst[dst_offset..]`)."
     );
@@ -600,11 +607,13 @@ impl ImmediateList {
         src: GpuSpan,
         src_offset: usize,
         len: usize,
+        src_host_bytes: Option<&[u8]>,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
         validate_copy_range(src_offset, dst_offset, len, src.len, dst.len)?;
         let (dst_addr, src_addr) = (dst.addr + dst_offset as u64, src.addr + src_offset as u64);
+        let inline_slice = src_host_bytes.map(|b| &b[src_offset..src_offset + len]);
         let (api_name, counter) = match dir {
             CopyDir::H2d => ("zeCommandListAppendMemoryCopy(H2D)", &mut self.h2d_bytes),
             CopyDir::D2h => ("zeCommandListAppendMemoryCopy(D2H)", &mut self.d2h_bytes),
@@ -632,14 +641,21 @@ impl ImmediateList {
                     )
                 }
             },
-            |stream, sig, waits| {
-                stream.copy(
+            |stream, sig, waits| match inline_slice {
+                Some(bytes) => stream.copy_h2d(
+                    (dst_addr, dst.placement),
+                    (src_addr, src.placement),
+                    bytes,
+                    sig,
+                    waits,
+                ),
+                None => stream.copy(
                     (dst_addr, dst.placement),
                     (src_addr, src.placement),
                     len,
                     sig,
                     waits,
-                )
+                ),
             },
         )?;
         *counter = counter.saturating_add(len as u64);

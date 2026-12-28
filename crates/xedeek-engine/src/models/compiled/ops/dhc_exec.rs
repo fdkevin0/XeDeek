@@ -603,14 +603,9 @@ impl CompiledEngine {
         {
             self.run_ple_stage(PleTarget::Slot(0, clamped, pos_start), PleStage::Full)?;
         }
-        let tm = self.layers[layer].token_mixer;
-        self.run_dhc_op_non_qsa(
-            args!(FusedOp::DhcInputMix; layer: l, is_mlp: false, src: WsSlot::Xhc, dst: WsSlot::Norm, post: WsSlot::HcPost),
-            batch,
-            MoePass::Prefill,
-            flags,
-        )?;
-        match tm {
+        let mix = |is_mlp| args!(FusedOp::DhcInputMix; layer: l, is_mlp: is_mlp, src: WsSlot::Xhc, dst: WsSlot::Norm, post: WsSlot::HcPost);
+        self.run_dhc_op_non_qsa(mix(false), batch, MoePass::Prefill, flags)?;
+        match self.layers[layer].token_mixer {
             TokenMixerWeights::Gdn(g) => self.run_dhc_op_non_qsa(
                 args!(FusedOp::GdnRecurrent; layer: l, gdn_idx: g.gdn_idx as u16, src: WsSlot::Norm, acc: WsSlot::Xhc),
                 batch,
@@ -622,7 +617,7 @@ impl CompiledEngine {
         }
         for op in [
             args!(FusedOp::DhcBlockInject; layer: l, block_out: WsSlot::MlpOut),
-            args!(FusedOp::DhcInputMix; layer: l, is_mlp: true, src: WsSlot::Xhc, dst: WsSlot::Norm, post: WsSlot::HcPost),
+            mix(true),
         ] {
             self.run_dhc_op_non_qsa(op, batch, MoePass::Prefill, flags)?;
         }
@@ -1026,20 +1021,17 @@ impl CompiledEngine {
             );
             self.transfer_lbl_chunk(lbl_ws, (co, cm, has_sh, mlp_dhc), true)?;
             let (a, cl) = (&mut self.ws_arena, self.runtime.compute()?);
-            if gw {
-                ws.d_moe_out
-                    .copy_h2d(a, cl, &lbl_ws.hot_out, co * 2 * h, cm * 2 * h, None, &[])?;
-            }
-            if has_cpu {
-                (if gw { ws.d_y_cpu } else { ws.d_moe_out }).copy_h2d(
-                    a,
-                    cl,
+            for (ok, dst, src) in [
+                (gw, ws.d_moe_out, &lbl_ws.hot_out),
+                (
+                    has_cpu,
+                    if gw { ws.d_y_cpu } else { ws.d_moe_out },
                     &lbl_ws.y_cpu,
-                    co * 2 * h,
-                    cm * 2 * h,
-                    None,
-                    &[],
-                )?;
+                ),
+            ] {
+                if ok {
+                    dst.copy_h2d(a, cl, src, co * 2 * h, cm * 2 * h, None, &[])?;
+                }
             }
             dispatch_inject_moe_residual(
                 (&self.catalog, h, &ws),

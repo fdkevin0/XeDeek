@@ -43,9 +43,7 @@ use crate::moe::{
 };
 use crate::ple::loader::load_ple_table_pass;
 use crate::policy::host_memory::{ColdExpertBacking, HostMemoryInput, HostMemoryPlan};
-use crate::policy::hot_order::{
-    hot_order_cache_path, try_load_persisted_hot_order, PersistedHotOrder,
-};
+use crate::policy::hot_order::{hot_order_cache_path, try_load_persisted_hot_order};
 use crate::policy::{
     device_vram_cap, plan_nonuniform_hot_caps, ExpertResidencyConfig, ExpertResidencyTracker,
 };
@@ -518,12 +516,10 @@ pub(super) fn load_dhc_parts(
         ExpertByteLens::compute(gu_q, dn_q, h, inter),
         summarize_manifest_dhc(&man)?,
     );
-    let (ple_mode, ple_q) = man
-        .ple_meta
-        .as_ref()
-        .map_or(Ok((false, WeightQuant::W4A16G128)), |pm| {
-            Ok::<_, EngineError>((true, WeightQuant::from_tensor_dtype(pm.proj_dtype)?))
-        })?;
+    let (ple_mode, ple_q) = match man.ple_meta.as_ref() {
+        Some(pm) => (true, WeightQuant::from_tensor_dtype(pm.proj_dtype)?),
+        None => (false, WeightQuant::W4A16G128),
+    };
     let vram_cap_bytes = device_vram_cap(
         lc.ctx.device_info().total_vram_bytes,
         crate::policy::DEFAULT_VRAM_HEADROOM_BYTES,
@@ -554,22 +550,21 @@ pub(super) fn load_dhc_parts(
         .kv_cache_dir
         .as_deref()
         .map(|d| hot_order_cache_path(d, &man.fingerprint));
-    let persisted: Option<PersistedHotOrder> = hot_order_path
+    let persisted = hot_order_path
         .as_deref()
         .and_then(|p| try_load_persisted_hot_order(p, nl, num_e));
     let persisted_counts = persisted.as_ref().and_then(|p| p.counts_by_eid.as_deref());
     let layer_hot_caps =
         plan_nonuniform_hot_caps(cfg, hot_cap, lc.opts.nonuniform_slots, persisted_counts)?;
-    let per_layer = if layer_hot_caps.iter().any(|&c| c as usize != hot_cap) {
-        layer_hot_caps.clone()
-    } else {
-        Vec::new()
-    };
     let mut residency = ExpertResidencyTracker::new(ExpertResidencyConfig {
         num_layers: nl as u32,
         num_experts: cfg.moe.num_experts,
         hot_capacity: hot_cap as u32,
-        per_layer_hot_capacity: per_layer,
+        per_layer_hot_capacity: if layer_hot_caps.iter().any(|&c| c as usize != hot_cap) {
+            layer_hot_caps.clone()
+        } else {
+            Vec::new()
+        },
         max_swaps_per_rebalance: 2,
         ..Default::default()
     })?;
