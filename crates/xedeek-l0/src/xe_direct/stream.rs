@@ -30,9 +30,9 @@ use super::ring::{
     RING_SLOT_CMD_DWORDS, RING_SLOT_IOH_BYTES, RING_SLOT_STAGE_BYTES, RING_TAIL_DWORDS,
 };
 use super::sync::{
-    encode_ccs_full_flush, encode_ccs_sysmem_read_invalidate, encode_ccs_vram_signal_store,
-    encode_signal, encode_signal_stores, encode_timestamp, encode_wait, XeEngine, XeSignal, XeWait,
-    TS_END_DELTA, XE_HOST_WAIT_TIMEOUT_NS,
+    encode_ccs_full_flush, encode_ccs_signal_stores_unstalled, encode_ccs_sysmem_read_invalidate,
+    encode_ccs_vram_signal_store, encode_signal, encode_signal_stores, encode_timestamp,
+    encode_wait, XeEngine, XeSignal, XeWait, TS_END_DELTA, XE_HOST_WAIT_TIMEOUT_NS,
 };
 use super::uapi::{DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT, DRM_XE_QUERY_CONFIG_FLAG_HAS_LOW_LATENCY};
 
@@ -63,11 +63,8 @@ const BLIT_DWORDS: usize = 22;
 pub(crate) const INLINE_CCS_FILL_MAX_BYTES: usize = 256;
 /// Tiny 4B-aligned H2D writes (`<= 256 B`) stay inline via `MI_STORE_DATA_IMM`.
 const INLINE_CCS_H2D_MAX_BYTES: usize = 256;
-/// Medium 4B-aligned H2D writes (`257..=4096 B`, baseline R2) stage into the current ring
-/// slot's WC VRAM slice and copy VRAM->VRAM via `CaptureAuxSlice`.
-const STAGED_CCS_H2D_MAX_BYTES: usize = 4096;
-/// Chunked staged H2D cap (`64 KiB`, in `<= 16 KiB` ring-slot pieces) eliminating per-token
-/// `16 KiB` embedding `ccs_sysmem_read_invalidate` (`flush_llc`) when `XEDEEK_AB_STAGE16K=1`.
+/// Chunked staged H2D cap (`64 KiB`, in `<= 16 KiB` ring-slot pieces) absorbing per-token
+/// `16 KiB` embedding and `<= 4 KiB` cold-MoE H2D writes with zero Host SYSMEM `flush_llc`.
 const STAGED_CCS_H2D_CHUNKED_MAX_BYTES: usize = 64 * 1024;
 /// IOH reservation for `CaptureAuxSlice` launch inside staged H2D (covers Gen12.5 320 B & Xe2 576 B).
 const STAGED_CCS_H2D_IOH_RESERVE: usize = 1024;
@@ -324,6 +321,10 @@ struct OpenBatch {
     ccs_state: Option<CcsMode>,
     host_write: HostWriteState,
     llc_flushed: bool,
+    /// `true` immediately after a CCS `COMPUTE_WALKER` whose post-dispatch `PIPE_CONTROL`
+    /// already flushed HDC/untyped data port and stalled CS, so a back-to-back `barrier()`
+    /// avoids emitting a redundant second `PIPE_CONTROL` stall.
+    post_walker_flushed: bool,
 }
 
 impl OpenBatch {
@@ -430,13 +431,6 @@ impl XeStreamQueue {
             last_submitted: None,
             ccs_lrc_state: None,
         })
-    }
-
-    /// Returns `true` when `barrier(Some(signal), _)` should stay batched inside the open CCS
-    /// persistent ring slot and flush lazily only if a host or cross-stream waiter observes it.
-    pub(crate) fn defer_barrier_signal_flush(&self) -> bool {
-        let engine = self.open.as_ref().map_or(self.home, |b| b.engine);
-        self.use_ccs_ring && engine == XeEngine::Ccs && super::backend::ab_defer_barrier_enabled()
     }
 
     fn gen(&self) -> XeGen {
@@ -567,7 +561,7 @@ impl XeStreamQueue {
                     ioh_base,
                     ring_slot_ioh_offset(slot),
                     ring_slot_stage_offset(slot),
-                    !super::backend::ab_ioh_wb_enabled(),
+                    false,
                 )
             } else {
                 // Prefer reusing the most recently used slot when already retired so consecutive
@@ -637,6 +631,7 @@ impl XeStreamQueue {
             ccs_state: inherited_ccs,
             host_write: HostWriteState::Clean,
             llc_flushed: false,
+            post_walker_flushed: false,
         });
         Ok(())
     }
@@ -864,6 +859,7 @@ impl XeStreamQueue {
         if let Some(sig) = signal {
             b.finish_walker_signal(sig, fold_host_fence);
         }
+        b.post_walker_flushed = true;
         Ok(())
     }
 
@@ -899,21 +895,17 @@ impl XeStreamQueue {
             }
             encode_inline_write_ccs(dst.0, src_bytes, &mut b.cmd)?;
             b.llc_flushed = false;
+            b.post_walker_flushed = false;
             if let Some(sig) = signal {
                 encode_signal(XeEngine::Ccs, sig, &mut b.cmd);
                 b.llc_flushed = sig.timestamp_va.is_none();
             }
             return Ok(());
         }
-        let max_staged = if super::backend::ab_stage16k_enabled() {
-            STAGED_CCS_H2D_CHUNKED_MAX_BYTES
-        } else {
-            STAGED_CCS_H2D_MAX_BYTES
-        };
         let staged_vram_h2d = on_ccs
             && self.use_ccs_ring
             && len > INLINE_CCS_H2D_MAX_BYTES
-            && len <= max_staged
+            && len <= STAGED_CCS_H2D_CHUNKED_MAX_BYTES
             && dst.0.is_multiple_of(64)
             && len.is_multiple_of(4)
             && self.ccs_copy_kernel().is_some();
@@ -1196,6 +1188,7 @@ impl XeStreamQueue {
             &mut b.cmd,
         )?;
         b.llc_flushed = false;
+        b.post_walker_flushed = false;
         if let Some(sig) = signal {
             let flush_mem = sig.timestamp_va.is_none() && b.host_write.needs_llc_flush();
             if let Some(ts) = sig.timestamp_va {
@@ -1248,6 +1241,7 @@ impl XeStreamQueue {
             }
             encode_zero_fill_ccs(dst_va, len, &mut b.cmd)?;
             b.llc_flushed = false;
+            b.post_walker_flushed = false;
             if let Some(sig) = signal {
                 encode_signal(XeEngine::Ccs, sig, &mut b.cmd);
                 b.llc_flushed = sig.timestamp_va.is_none();
@@ -1333,15 +1327,23 @@ impl XeStreamQueue {
         let b = self.begin(engine, need, 0)?;
         for w in wait {
             encode_wait(gen, engine, w, &mut b.cmd);
+            b.post_walker_flushed = false;
         }
+        let already_flushed = engine == XeEngine::Ccs && b.post_walker_flushed;
         match engine {
-            XeEngine::Ccs => PipeControl {
-                hdc_pipeline_flush_enable: true,
-                untyped_data_port_cache_flush_enable: true,
-                command_streamer_stall_enable: true,
-                ..Default::default()
+            XeEngine::Ccs if already_flushed => {
+                super::backend::record_stat(|s| &s.append_barrier_folded);
             }
-            .emit(&mut b.cmd),
+            XeEngine::Ccs => {
+                PipeControl {
+                    hdc_pipeline_flush_enable: true,
+                    untyped_data_port_cache_flush_enable: true,
+                    command_streamer_stall_enable: true,
+                    ..Default::default()
+                }
+                .emit(&mut b.cmd);
+                b.post_walker_flushed = true;
+            }
             XeEngine::Bcs => MiFlushDw::default().emit(&mut b.cmd),
         }
         if let Some(sig) = signal {
@@ -1351,14 +1353,18 @@ impl XeStreamQueue {
                         encode_timestamp(XeEngine::Ccs, ts + TS_END_DELTA, &mut b.cmd);
                     }
                     let flush_mem = sig.timestamp_va.is_none() && b.host_write.needs_llc_flush();
-                    encode_signal_stores(
-                        XeEngine::Ccs,
-                        sig.vram_va,
-                        Some(sig.host_va),
-                        sig.value,
-                        flush_mem,
-                        &mut b.cmd,
-                    );
+                    if already_flushed && !flush_mem && sig.timestamp_va.is_none() {
+                        encode_ccs_signal_stores_unstalled(sig, &mut b.cmd);
+                    } else {
+                        encode_signal_stores(
+                            XeEngine::Ccs,
+                            sig.vram_va,
+                            Some(sig.host_va),
+                            sig.value,
+                            flush_mem,
+                            &mut b.cmd,
+                        );
+                    }
                     if flush_mem {
                         b.host_write = HostWriteState::Clean;
                         b.llc_flushed = true;
@@ -1418,6 +1424,7 @@ impl XeStreamQueue {
         // The graph programs its own STATE_BASE_ADDRESS (its own IOH base); re-emit ours next.
         b.ccs_state = None;
         b.llc_flushed = false;
+        b.post_walker_flushed = false;
         if let Some(sig) = signal {
             encode_signal(XeEngine::Ccs, sig, &mut b.cmd);
             b.llc_flushed = sig.timestamp_va.is_none();

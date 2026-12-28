@@ -161,7 +161,9 @@ pub const fn encode_preferred_slm_size(gen: XeGen, slm_bytes: u32, threads_per_w
     use xe2::pref_slm_allocation_size as x2;
     if slm_bytes == 0 {
         return match gen {
-            XeGen::Gen125 => 0,
+            // DG2 `PREF_SLM_ALLOCATION_SIZE::SLM_ENCODES_0K = 8` explicitly reclaims all 128 KiB
+            // per Xe-core for L1 data cache after prior SLM-using kernels (matching Intel NEO).
+            XeGen::Gen125 => pref_slm_allocation_size::SLM_ENCODES_0K,
             XeGen::Xe2 => x2::SLM_ENCODES_0K,
         };
     }
@@ -1816,7 +1818,10 @@ kernels:
         assert_eq!(encode_slm_size(XeGen::Gen125, 0), 0);
         assert_eq!(encode_slm_size(XeGen::Gen125, 2048), 2);
         assert_eq!(encode_slm_size(XeGen::Gen125, 33792), 7);
-        assert_eq!(encode_preferred_slm_size(XeGen::Gen125, 0, 32), 0);
+        assert_eq!(
+            encode_preferred_slm_size(XeGen::Gen125, 0, 32),
+            pref_slm_allocation_size::SLM_ENCODES_0K
+        );
         assert_eq!(
             encode_preferred_slm_size(XeGen::Gen125, 33792, 128),
             pref_slm_allocation_size::SLM_ENCODES_64K

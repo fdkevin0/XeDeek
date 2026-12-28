@@ -246,6 +246,20 @@ impl<'a> WeightPass<'a> {
         res
     }
 
+    /// Runs `f` with a temporary Pass-1 [`xedeek_core::MemoryClass`] on the underlying arena
+    /// (restored on exit; no-op during Pass 2 upload).
+    pub(crate) fn with_memory_class<R>(
+        &mut self,
+        class: xedeek_core::MemoryClass,
+        f: impl FnOnce(&mut Self) -> Result<R, EngineError>,
+    ) -> Result<R, EngineError> {
+        let prev = self.arena.memory_class();
+        self.arena.set_memory_class(class);
+        let res = f(self);
+        self.arena.set_memory_class(prev);
+        res
+    }
+
     /// Reserves `bytes` in Pass 1 or pops the matching [`ArenaAlloc`] in Pass 2.
     pub(crate) fn step_alloc(&mut self, bytes: usize) -> Result<ArenaAlloc, EngineError> {
         if self.upload.is_none() {

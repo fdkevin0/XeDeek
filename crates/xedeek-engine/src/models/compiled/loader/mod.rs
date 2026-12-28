@@ -64,21 +64,38 @@ const STD_KERNEL_UNITS: &[KernelUnit] = &[
     KernelUnit::Gqa64Sink,
 ];
 
-pub(super) fn weight_arena_class() -> MemoryClass {
-    static STREAM_WEIGHT: OnceLock<bool> = OnceLock::new();
-    let stream = *STREAM_WEIGHT.get_or_init(|| {
-        std::env::var("XEDEEK_AB_STREAM_WEIGHT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1"
-                || v.eq_ignore_ascii_case("true")
-                || v.eq_ignore_ascii_case("on")
-                || v.eq_ignore_ascii_case("yes")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StreamWeightPolicy {
+    AllL3,
+    AllStream,
+    MoeOnly,
+}
+
+impl StreamWeightPolicy {
+    pub(super) fn from_env() -> Self {
+        static POLICY: OnceLock<StreamWeightPolicy> = OnceLock::new();
+        *POLICY.get_or_init(|| match std::env::var("XEDEEK_AB_STREAM_WEIGHT").ok() {
+            Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" | "all" => Self::AllStream,
+                "moe" => Self::MoeOnly,
+                _ => Self::AllL3,
+            },
+            None => Self::AllL3,
         })
-    });
-    if stream {
-        MemoryClass::StreamingWeight
-    } else {
-        MemoryClass::L3ResidentState
+    }
+
+    pub(super) const fn dense_class(self) -> MemoryClass {
+        match self {
+            Self::AllStream => MemoryClass::StreamingWeight,
+            Self::AllL3 | Self::MoeOnly => MemoryClass::L3ResidentState,
+        }
+    }
+
+    pub(super) const fn moe_class(self) -> MemoryClass {
+        match self {
+            Self::AllStream | Self::MoeOnly => MemoryClass::StreamingWeight,
+            Self::AllL3 => MemoryClass::L3ResidentState,
+        }
     }
 }
 

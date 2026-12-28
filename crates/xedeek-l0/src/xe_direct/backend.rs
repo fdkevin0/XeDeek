@@ -124,6 +124,7 @@ pub(crate) struct XeDirectStats {
     pub(crate) ccs_full_flush: AtomicU64,
     pub(crate) append_barrier: AtomicU64,
     pub(crate) append_barrier_signal: AtomicU64,
+    pub(crate) append_barrier_folded: AtomicU64,
     pub(crate) pipeline_select: AtomicU64,
     pub(crate) state_compute_mode: AtomicU64,
     pub(crate) cfe_state: AtomicU64,
@@ -149,6 +150,7 @@ impl XeDirectStats {
             ccs_full_flush: AtomicU64::new(0),
             append_barrier: AtomicU64::new(0),
             append_barrier_signal: AtomicU64::new(0),
+            append_barrier_folded: AtomicU64::new(0),
             pipeline_select: AtomicU64::new(0),
             state_compute_mode: AtomicU64::new(0),
             cfe_state: AtomicU64::new(0),
@@ -175,6 +177,7 @@ impl XeDirectStats {
         let full_flush = take(&self.ccs_full_flush);
         let bar = take(&self.append_barrier);
         let bar_sig = take(&self.append_barrier_signal);
+        let bar_fold = take(&self.append_barrier_folded);
         let pipe_sel = take(&self.pipeline_select);
         let scm = take(&self.state_compute_mode);
         let cfe = take(&self.cfe_state);
@@ -210,15 +213,14 @@ impl XeDirectStats {
             return None;
         }
         Some(format!(
-            "=== xe_direct hardware packet stats (XEDEEK_XE_DIRECT_STATS=1; A1_defer_barrier={} A2_ioh_wb={} A3_stage16k={}) ===\n\
+            "=== xe_direct hardware packet stats (XEDEEK_XE_DIRECT_STATS=1; ring_slots={} noop_dw={}) ===\n\
              ccs_sysmem_read_invalidate: total={sys_tot} (reads_host_svm={svm}, bcs_write_epoch={bcs_ep}, h2d_sysmem={h2d_sys})\n\
-             ccs_full_flush: {full_flush} | append_barrier: {bar} (with_signal={bar_sig}) | compute_walkers: {walkers}\n\
+             ccs_full_flush: {full_flush} | append_barrier: {bar} (with_signal={bar_sig}, folded={bar_fold}) | compute_walkers: {walkers}\n\
              ccs_mode_packets: preamble={pre}, pipeline_select={pipe_sel}, state_compute_mode={scm}, cfe_state={cfe}\n\
              ring: submits={r_sub}, wraps={r_wrap}, parks={r_park}, rearms={r_rearm}, dc_flush_tails={r_dc}\n\
              transfers: h2d_vram_staged={h2d_stg}, h2d_inline_sdi={h2d_sdi}, d2h_st_uc={d2h_uc}, bcs_submits={bcs_sub}",
-            u8::from(ab_defer_barrier_enabled()),
-            u8::from(ab_ioh_wb_enabled()),
-            u8::from(ab_stage16k_enabled()),
+            super::ring::RING_SLOTS,
+            ab_noop_dwords(),
         ))
     }
 }
@@ -236,38 +238,21 @@ pub(crate) fn parse_stats_enabled(raw: Option<&str>) -> bool {
     )
 }
 
-pub(crate) fn parse_flag_default_on(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(str::trim),
-        Some(v)
-            if v == "0"
-                || v.eq_ignore_ascii_case("false")
-                || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("no")
-    )
+pub(crate) fn parse_noop_dwords(raw: Option<&str>) -> usize {
+    let max = super::ring::RING_PREFETCH_NOOP_DWORDS;
+    match raw.map(str::trim) {
+        None | Some("") => max,
+        Some(v) => v
+            .parse::<usize>()
+            .map_or(max, |n| n.min(max).next_multiple_of(16).min(max)),
+    }
 }
 
 #[inline]
-pub(crate) fn ab_defer_barrier_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        parse_flag_default_on(std::env::var("XEDEEK_AB_DEFER_BARRIER").ok().as_deref())
-    })
-}
-
-#[inline]
-pub(crate) fn ab_ioh_wb_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        parse_flag_default_on(std::env::var("XEDEEK_AB_IOH_WB").ok().as_deref())
-    })
-}
-
-#[inline]
-pub(crate) fn ab_stage16k_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        parse_flag_default_on(std::env::var("XEDEEK_AB_STAGE16K").ok().as_deref())
+pub(crate) fn ab_noop_dwords() -> usize {
+    static NOOP_DW: OnceLock<usize> = OnceLock::new();
+    *NOOP_DW.get_or_init(|| {
+        parse_noop_dwords(std::env::var("XEDEEK_AB_NOOP_DW").ok().as_deref())
     })
 }
 
@@ -492,10 +477,16 @@ mod tests {
         assert!(!parse_stats_enabled(Some("false")));
         assert!(parse_stats_enabled(Some("1")));
         assert!(parse_stats_enabled(Some("TRUE")));
-        assert!(parse_flag_default_on(None));
-        assert!(parse_flag_default_on(Some("1")));
-        assert!(!parse_flag_default_on(Some("0")));
-        assert!(!parse_flag_default_on(Some("off")));
+        assert_eq!(
+            parse_noop_dwords(None),
+            super::super::ring::RING_PREFETCH_NOOP_DWORDS
+        );
+        assert_eq!(parse_noop_dwords(Some("256")), 256);
+        assert_eq!(parse_noop_dwords(Some("512")), 512);
+        assert_eq!(
+            parse_noop_dwords(Some("9999")),
+            super::super::ring::RING_PREFETCH_NOOP_DWORDS
+        );
 
         let stats = XeDirectStats::new();
         assert!(stats.take_summary().is_none());

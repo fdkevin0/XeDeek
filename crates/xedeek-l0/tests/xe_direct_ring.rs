@@ -186,13 +186,13 @@ fn ring_park_slot_encodes_cs_stall_batch_buffer_end_and_cacheline_pad() {
 }
 
 #[test]
-fn ring_slot_geometry_wraps_cleanly_within_8mib_bo() {
-    assert_eq!(RING_SLOTS, 64);
+fn ring_slot_geometry_wraps_cleanly_within_16mib_bo() {
+    assert_eq!(RING_SLOTS, 128);
     assert_eq!(
         RING_SLOT_BYTES,
         RING_SLOT_IOH_BYTES + RING_SLOT_STAGE_BYTES + RING_SLOT_CMD_BYTES
     );
-    assert_eq!(RING_BO_BYTES, 8 * 1024 * 1024);
+    assert_eq!(RING_BO_BYTES, 16 * 1024 * 1024);
     assert_eq!(ring_slot_ioh_offset(0), 0);
     assert_eq!(ring_slot_stage_offset(0), RING_SLOT_IOH_BYTES);
     assert_eq!(

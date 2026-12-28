@@ -33,8 +33,8 @@ use super::packets_gen::{MiBatchBufferEnd, MiBatchBufferStart, PipeControl};
 use super::sync::{encode_ccs_full_flush, encode_vram_semaphore_wait_va, XE_HOST_WAIT_TIMEOUT_NS};
 use super::uapi::{DrmXeSync, DRM_XE_UFENCE_WAIT_OP_GTE};
 
-/// Number of chained ring slots inside one contiguous `8 MiB` WC VRAM ring BO.
-pub const RING_SLOTS: usize = 64;
+/// Number of chained ring slots inside one contiguous `16 MiB` WC VRAM ring BO (`8 x 2 MiB`).
+pub const RING_SLOTS: usize = 128;
 /// Indirect Object Heap byte capacity per ring slot (`48 KiB`).
 pub const RING_SLOT_IOH_BYTES: usize = 48 * 1024;
 /// WC VRAM (`PAT = UC`) H2D staging byte capacity per ring slot (`16 KiB`, fits `4 x 4 KiB`
@@ -47,7 +47,7 @@ pub const RING_SLOT_CMD_DWORDS: usize = RING_SLOT_CMD_BYTES / 4;
 /// Total bytes per ring slot (`128 KiB`: `[IOH (48K) | H2D_STAGE (16K) | CMD (64K)]`).
 pub const RING_SLOT_BYTES: usize =
     RING_SLOT_IOH_BYTES + RING_SLOT_STAGE_BYTES + RING_SLOT_CMD_BYTES;
-/// Total contiguous ring BO size (`8 MiB`, exact `4 x 2 MiB` huge pages).
+/// Total contiguous ring BO size (`16 MiB`, exact `8 x 2 MiB` huge pages).
 pub const RING_BO_BYTES: usize = RING_SLOTS * RING_SLOT_BYTES;
 /// Reserved prefix at the start of every slot's IOH so `IndirectDataStartAddress` is non-zero.
 pub const RING_IOH_RESERVED: usize = 64;
@@ -215,7 +215,7 @@ pub fn encode_ring_ccs_preamble(
             disable_eu_fusion,
         },
         CcsCachePolicy::InvalidateAll,
-        !super::backend::ab_ioh_wb_enabled(),
+        false,
         out,
     );
 }
@@ -252,6 +252,36 @@ pub fn encode_ring_slot_tail(
     flush_l3_on_wrap: bool,
     out: &mut Vec<u32>,
 ) {
+    encode_ring_slot_tail_with_noop(
+        gen,
+        completed_mailbox_host_va,
+        seq,
+        doorbell_vram,
+        next_doorbell,
+        next_slot_cmd_va,
+        flush_dc,
+        flush_l3_on_wrap,
+        RING_PREFETCH_NOOP_DWORDS,
+        out,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Hardware packet encoder grouping generation, mailbox, doorbell, jump target, flush flags, and NOOP fence"
+)]
+fn encode_ring_slot_tail_with_noop(
+    gen: XeGen,
+    completed_mailbox_host_va: u64,
+    seq: u64,
+    doorbell_vram: VramDoorbellAddr,
+    next_doorbell: u32,
+    next_slot_cmd_va: u64,
+    flush_dc: bool,
+    flush_l3_on_wrap: bool,
+    noop_dwords: usize,
+    out: &mut Vec<u32>,
+) {
     PipeControl {
         hdc_pipeline_flush_enable: flush_dc,
         untyped_data_port_cache_flush_enable: flush_dc,
@@ -266,7 +296,7 @@ pub fn encode_ring_slot_tail(
     }
     .emit(out);
     encode_vram_semaphore_wait_va(gen, doorbell_vram.gpu_va(), next_doorbell, out);
-    out.resize(out.len() + RING_PREFETCH_NOOP_DWORDS, 0);
+    out.resize(out.len() + noop_dwords, 0);
     if flush_l3_on_wrap {
         PipeControl {
             hdc_pipeline_flush_enable: true,
@@ -526,7 +556,7 @@ impl RingInner {
         };
 
         let flush_l3_on_wrap = next_slot == 0;
-        encode_ring_slot_tail(
+        encode_ring_slot_tail_with_noop(
             self.gen,
             self.completed_mailbox_va(),
             seq,
@@ -535,6 +565,7 @@ impl RingInner {
             self.slot_cmd_va(next_slot),
             flush_dc,
             flush_l3_on_wrap,
+            super::backend::ab_noop_dwords(),
             cmd,
         );
         super::backend::record_ring_submit(flush_l3_on_wrap, flush_dc);
@@ -775,16 +806,12 @@ impl XePersistentRing {
             ));
         }
         let gen = device.info().gen;
+        let pat_wb = device.info().pat().wb;
         let pat_uc = device.info().pat().uc;
-        let ring_pat = if super::backend::ab_ioh_wb_enabled() {
-            device.info().pat().wb
-        } else {
-            pat_uc
-        };
         let ring_bo = XeBuffer::alloc_vram_with_options(
             device,
             RING_BO_BYTES,
-            ring_pat,
+            pat_wb,
             VRAM_ALIGN_2MIB,
             true,
             true,

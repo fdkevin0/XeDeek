@@ -618,8 +618,9 @@ pub(super) fn load_dhc_parts(
     };
     let (embed_key, lm_key) = embed_and_lm_keys(loader, cfg)?;
     let lm_prefix = lm_key.unwrap_or(embed_key).trim_end_matches(".weight");
-    // Default `L3ResidentState` (`PAT=0 WB + 2 MiB`); `XEDEEK_AB_STREAM_WEIGHT=1` tests `StreamingWeight`.
-    let arena_init = DeviceArena::for_device_with_class(lc.ctx, super::weight_arena_class());
+    // Default `L3ResidentState` (`PAT=0 WB + 2 MiB`); `XEDEEK_AB_STREAM_WEIGHT=0|1|moe` selects PAT policy.
+    let sw_policy = super::StreamWeightPolicy::from_env();
+    let arena_init = DeviceArena::for_device_with_class(lc.ctx, sw_policy.dense_class());
     let tp = run_two_pass(
         lc.ctx,
         list,
@@ -716,7 +717,7 @@ pub(super) fn load_dhc_parts(
                 };
                 let seed = args!(ExpertSeedPolicy::Residency; residency: &mut residency, moe_layer_idx: l,
                 router_w_f16: &rw_b, router_bias: rb_v.as_deref(), persisted: persisted.as_ref(), identity_if_full: false);
-                let (hot, bank) =
+                let (hot, bank) = p.with_memory_class(sw_policy.moe_class(), |p| {
                     load_routed_experts_pass(p, &spec, seed, Some(&mut slots), || {
                         Ok(load_moe_experts_layer(
                             loader,
@@ -728,7 +729,8 @@ pub(super) fn load_dhc_parts(
                             man.moe_quant,
                             man.fp8_block_size,
                         )?)
-                    })?;
+                    })
+                })?;
                 banks.extend(bank);
                 dhc_hc.push([ahc, mhc]);
                 layers.push(args!(CompiledLayerWeights; token_mixer: tm,

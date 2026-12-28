@@ -707,17 +707,13 @@ impl ImmediateList {
 
     /// Enqueue an execution/memory barrier on this immediate command list.
     pub fn barrier(&mut self, signal: Option<&Event>, wait: &[&Event]) -> L0Result<()> {
-        let defer_ring_flush = matches!(
-            &self.imp,
-            ListImpl::Xe(s) if s.lock().unwrap_or_else(PoisonError::into_inner).defer_barrier_signal_flush()
-        );
         submit_op(
             &self.ctx,
             &mut self.imp,
             &self.sync,
             signal,
             wait,
-            signal.is_some() && !defer_ring_flush,
+            signal.is_some(),
             |ctx, handle| append_barrier_raw(ctx, handle, signal, wait),
             XeStreamQueue::barrier,
         )
