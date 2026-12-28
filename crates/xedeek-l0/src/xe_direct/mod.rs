@@ -63,7 +63,7 @@ pub use prebaked::{RelativePatchField, XePatchSlot, XePrebakedBatch, XePrebakedB
 pub use ring::{
     encode_ring_ccs_preamble, encode_ring_park_slot, encode_ring_slot_tail, parse_idle_park_ms,
     parse_ring_enabled, ring_next_slot, ring_slot_cmd_offset, ring_slot_ioh_offset,
-    VramDoorbellAddr, XePersistentRing, RING_BO_BYTES, RING_IOH_RESERVED, RING_PARK_DWORDS,
-    RING_PREFETCH_NOOP_DWORDS, RING_SLOTS, RING_SLOT_BYTES, RING_SLOT_CMD_BYTES,
-    RING_SLOT_CMD_DWORDS, RING_SLOT_IOH_BYTES, RING_TAIL_DWORDS,
+    ring_slot_stage_offset, VramDoorbellAddr, XePersistentRing, RING_BO_BYTES, RING_IOH_RESERVED,
+    RING_PARK_DWORDS, RING_PREFETCH_NOOP_DWORDS, RING_SLOTS, RING_SLOT_BYTES, RING_SLOT_CMD_BYTES,
+    RING_SLOT_CMD_DWORDS, RING_SLOT_IOH_BYTES, RING_SLOT_STAGE_BYTES, RING_TAIL_DWORDS,
 };

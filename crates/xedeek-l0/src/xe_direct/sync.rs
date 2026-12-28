@@ -300,23 +300,9 @@ pub(crate) fn encode_wait(gen: XeGen, engine: XeEngine, wait: &XeWait, out: &mut
     }
 }
 
-/// Encode a CCS event signal whose host fence write is hardware-ordered after prior EU/LSC
-/// uncached (`st.uc`) PCIe stores via `PIPE_CONTROL` post-sync, without flushing the 16 MiB
-/// L3 cache out to GDDR6 (`flush_llc = false`).
-pub(crate) fn encode_ccs_host_ordered_signal(sig: &XeSignal, out: &mut Vec<u32>) {
-    PipeControl {
-        hdc_pipeline_flush_enable: true,
-        untyped_data_port_cache_flush_enable: true,
-        dc_flush_enable: true,
-        pipe_control_flush_enable: true,
-        command_streamer_stall_enable: true,
-        post_sync_operation: PipeControl::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA,
-        destination_address_type: PipeControl::DAT_PPGTT,
-        address: sig.host_va,
-        immediate_data: sig.value,
-        ..Default::default()
-    }
-    .emit(out);
+/// Emit only the VRAM timeline store for a CCS signal whose host fence write was already
+/// folded into the post-walker `PIPE_CONTROL`.
+pub(crate) fn encode_ccs_vram_signal_store(sig: &XeSignal, out: &mut Vec<u32>) {
     MiStoreDataImm {
         dword_length: 3,
         force_write_completion_check: false,

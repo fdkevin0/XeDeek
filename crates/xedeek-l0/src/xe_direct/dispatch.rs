@@ -930,6 +930,15 @@ pub fn encode_compute_walker(
     );
 }
 
+/// Optional post-sync write folded into the post-walker `PIPE_CONTROL` so timestamp brackets
+/// and host-ordered `ev_route` signals avoid a second pipeline stall.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WalkerPostSync {
+    None,
+    Timestamp(u64),
+    HostFence { host_va: u64, value: u64 },
+}
+
 /// Encode `COMPUTE_WALKER` + post-dispatch `PIPE_CONTROL`.
 ///
 /// When `flush_llc` is `false` (intra-batch in-order dependencies on the same CCS engine),
@@ -949,34 +958,34 @@ pub fn encode_compute_walker_with_sync(
     flush_llc: bool,
     out: &mut Vec<u32>,
 ) {
-    encode_compute_walker_with_timestamp(
+    encode_compute_walker_with_post_sync(
         gen,
         kernel,
         payload,
         ioh_offset,
         group_size,
         group_count,
-        None,
+        WalkerPostSync::None,
         flush_llc,
         out,
     );
 }
 
 /// Encode `COMPUTE_WALKER` + post-dispatch `PIPE_CONTROL`, optionally folding a hardware
-/// `WriteTimestamp` into the same post-walker `PIPE_CONTROL` (avoiding a second CS stall
-/// or LLC flush inside the timed bracket).
+/// `WriteTimestamp` or host-ordered `WriteImmediateData` fence into the same post-walker
+/// `PIPE_CONTROL` (avoiding a second CS stall or LLC flush).
 #[expect(
     clippy::too_many_arguments,
-    reason = "Hardware packet encoder grouping walker geometry, payload, and timestamp address"
+    reason = "Hardware packet encoder grouping walker geometry, payload, and post-sync target"
 )]
-pub(crate) fn encode_compute_walker_with_timestamp(
+pub(crate) fn encode_compute_walker_with_post_sync(
     gen: XeGen,
     kernel: &LoadedKernel,
     payload: &PackedDispatchPayload,
     ioh_offset: u32,
     group_size: [u32; 3],
     group_count: [u32; 3],
-    end_timestamp_va: Option<u64>,
+    post_sync: WalkerPostSync,
     flush_llc: bool,
     out: &mut Vec<u32>,
 ) {
@@ -1034,20 +1043,32 @@ pub(crate) fn encode_compute_walker_with_timestamp(
     }
     .emit(gen, out);
 
-    let (post_sync_operation, address) = match end_timestamp_va {
-        Some(va) => (PipeControl::POST_SYNC_OPERATION_WRITE_TIMESTAMP, va),
-        None => (PipeControl::POST_SYNC_OPERATION_NO_WRITE, 0),
+    let (post_sync_operation, address, immediate_data, flush_dc_and_pc) = match post_sync {
+        WalkerPostSync::None => (PipeControl::POST_SYNC_OPERATION_NO_WRITE, 0, 0, flush_llc),
+        WalkerPostSync::Timestamp(va) => (
+            PipeControl::POST_SYNC_OPERATION_WRITE_TIMESTAMP,
+            va,
+            0,
+            flush_llc,
+        ),
+        WalkerPostSync::HostFence { host_va, value } => (
+            PipeControl::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA,
+            host_va,
+            value,
+            true,
+        ),
     };
     PipeControl {
         hdc_pipeline_flush_enable: true,
         untyped_data_port_cache_flush_enable: true,
-        dc_flush_enable: flush_llc,
-        pipe_control_flush_enable: flush_llc,
+        dc_flush_enable: flush_dc_and_pc,
+        pipe_control_flush_enable: flush_dc_and_pc,
         command_streamer_stall_enable: true,
         flush_llc,
         post_sync_operation,
         destination_address_type: PipeControl::DAT_PPGTT,
         address,
+        immediate_data,
         ..Default::default()
     }
     .emit(out);

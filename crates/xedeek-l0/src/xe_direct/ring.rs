@@ -34,15 +34,19 @@ use super::sync::{encode_ccs_full_flush, encode_vram_semaphore_wait_va, XE_HOST_
 use super::uapi::{DrmXeSync, DRM_XE_UFENCE_WAIT_OP_GTE};
 
 /// Number of chained ring slots inside one contiguous `8 MiB` WC VRAM ring BO.
-pub const RING_SLOTS: usize = 32;
-/// Indirect Object Heap byte capacity per ring slot (`128 KiB`).
-pub const RING_SLOT_IOH_BYTES: usize = 128 * 1024;
-/// Command buffer byte capacity per ring slot (`128 KiB` = `32,768` DWords).
-pub const RING_SLOT_CMD_BYTES: usize = 128 * 1024;
+pub const RING_SLOTS: usize = 64;
+/// Indirect Object Heap byte capacity per ring slot (`48 KiB`).
+pub const RING_SLOT_IOH_BYTES: usize = 48 * 1024;
+/// WC VRAM (`PAT = UC`) H2D staging byte capacity per ring slot (`16 KiB`, fits `4 x 4 KiB`
+/// per-layer MoE cold uploads per slot with zero Host SYSMEM reads or L3 flushes).
+pub const RING_SLOT_STAGE_BYTES: usize = 16 * 1024;
+/// Command buffer byte capacity per ring slot (`64 KiB` = `16,384` DWords).
+pub const RING_SLOT_CMD_BYTES: usize = 64 * 1024;
 /// Command buffer capacity per ring slot in 32-bit DWords.
 pub const RING_SLOT_CMD_DWORDS: usize = RING_SLOT_CMD_BYTES / 4;
-/// Total bytes per ring slot (`256 KiB`: `[IOH | CMD]`).
-pub const RING_SLOT_BYTES: usize = RING_SLOT_IOH_BYTES + RING_SLOT_CMD_BYTES;
+/// Total bytes per ring slot (`128 KiB`: `[IOH (48K) | H2D_STAGE (16K) | CMD (64K)]`).
+pub const RING_SLOT_BYTES: usize =
+    RING_SLOT_IOH_BYTES + RING_SLOT_STAGE_BYTES + RING_SLOT_CMD_BYTES;
 /// Total contiguous ring BO size (`8 MiB`, exact `4 x 2 MiB` huge pages).
 pub const RING_BO_BYTES: usize = RING_SLOTS * RING_SLOT_BYTES;
 /// Reserved prefix at the start of every slot's IOH so `IndirectDataStartAddress` is non-zero.
@@ -118,11 +122,18 @@ pub const fn ring_slot_ioh_offset(slot: usize) -> usize {
     slot * RING_SLOT_BYTES
 }
 
+/// Byte offset of `slot`'s `16 KiB` WC VRAM H2D staging region relative to the ring BO base.
+#[inline]
+#[must_use]
+pub const fn ring_slot_stage_offset(slot: usize) -> usize {
+    slot * RING_SLOT_BYTES + RING_SLOT_IOH_BYTES
+}
+
 /// Byte offset of `slot`'s command region relative to the ring BO base.
 #[inline]
 #[must_use]
 pub const fn ring_slot_cmd_offset(slot: usize) -> usize {
-    slot * RING_SLOT_BYTES + RING_SLOT_IOH_BYTES
+    slot * RING_SLOT_BYTES + RING_SLOT_IOH_BYTES + RING_SLOT_STAGE_BYTES
 }
 
 /// Wrap-safe successor slot index `(slot + 1) % RING_SLOTS`.
@@ -210,25 +221,25 @@ pub fn encode_ring_ccs_preamble(
 }
 
 /// Encode the persistent ring slot tail:
-/// 1. Completion `PIPE_CONTROL` (`hdc + untyped_dp + dc_flush + pipe_control_flush + cs_stall`,
-///    `flush_llc = false`, `POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA`) writing 64-bit `seq` into
-///    the Host SYSMEM completion mailbox strictly after all prior EU/LSC `st.uc` PCIe stores and
-///    second-level batch commands reach global observation.
+/// 1. Completion `PIPE_CONTROL` (`POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA`, `flush_llc = false`)
+///    writing 64-bit `seq` into the Host SYSMEM completion mailbox; sets `hdc + untyped_dp +
+///    dc_flush` when `flush_dc = true` (slots with un-ordered `st.uc` D2H stores) and stays
+///    lightweight (`cs_stall + pipe_control_flush`) on pure compute or pre-flushed `ev_route` slots.
 /// 2. `MI_SEMAPHORE_WAIT` (`POLLING_MODE`, `>=`, PPGTT) strictly on `doorbell_vram` waiting
 ///    for `next_doorbell`.
 /// 3. `4 KiB` (`1024` DWords, one PPGTT page) of `MI_NOOP` prefetch fence so DG2's CS command
 ///    prefetcher cannot speculatively follow `MI_BATCH_BUFFER_START` into a recycled slot before
 ///    doorbell wake.
-/// 4. `PIPE_CONTROL` (`cs_stall` + command/state/constant/texture/VF/L3-RO invalidate +
-///    `pipe_control_flush` + `QW_WRITE` post-sync to `doorbell_vram.scratch_gpu_va()`; on ring
-///    wraparound (`flush_l3_on_wrap = true`, once per `RING_SLOTS` submits) also flushes HDC /
-///    untyped-data-port / DC / L3 so recycled slots never hit stale L3 lines from the prior lap,
-///    while all other 31/32 submits stay 100% L3-hot and I-cache stays hot across every submit).
+/// 4. Post-wake `PIPE_CONTROL`: lightweight `cs_stall + command_cache_invalidate` on 63/64
+///    non-wrap submits (keeping L3-RO, Constant, Texture, State, and VF caches hot and avoiding
+///    a per-submit VRAM post-sync round-trip); on ring wraparound (`flush_l3_on_wrap = true`,
+///    once per `RING_SLOTS` submits) emits the full HDC/DC/L3 flush + cache invalidation +
+///    VRAM scratch post-sync so recycled slots never hit stale lines from the prior lap.
 /// 5. First-level chained `MI_BATCH_BUFFER_START` (`ASI_PPGTT`, `FIRST_LEVEL_BATCH`) jumping
 ///    to `next_slot_cmd_va`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Hardware packet encoder grouping generation, mailbox, doorbell, jump target, and wrap flag"
+    reason = "Hardware packet encoder grouping generation, mailbox, doorbell, jump target, and flush flags"
 )]
 pub fn encode_ring_slot_tail(
     gen: XeGen,
@@ -237,13 +248,14 @@ pub fn encode_ring_slot_tail(
     doorbell_vram: VramDoorbellAddr,
     next_doorbell: u32,
     next_slot_cmd_va: u64,
+    flush_dc: bool,
     flush_l3_on_wrap: bool,
     out: &mut Vec<u32>,
 ) {
     PipeControl {
-        hdc_pipeline_flush_enable: true,
-        untyped_data_port_cache_flush_enable: true,
-        dc_flush_enable: true,
+        hdc_pipeline_flush_enable: flush_dc,
+        untyped_data_port_cache_flush_enable: flush_dc,
+        dc_flush_enable: flush_dc,
         pipe_control_flush_enable: true,
         command_streamer_stall_enable: true,
         post_sync_operation: PipeControl::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA,
@@ -255,26 +267,35 @@ pub fn encode_ring_slot_tail(
     .emit(out);
     encode_vram_semaphore_wait_va(gen, doorbell_vram.gpu_va(), next_doorbell, out);
     out.resize(out.len() + RING_PREFETCH_NOOP_DWORDS, 0);
-    PipeControl {
-        hdc_pipeline_flush_enable: flush_l3_on_wrap,
-        untyped_data_port_cache_flush_enable: flush_l3_on_wrap,
-        dc_flush_enable: flush_l3_on_wrap,
-        flush_llc: flush_l3_on_wrap,
-        command_streamer_stall_enable: true,
-        command_cache_invalidate_enable: true,
-        state_cache_invalidation_enable: true,
-        constant_cache_invalidation_enable: true,
-        texture_cache_invalidation_enable: true,
-        vf_cache_invalidation_enable: true,
-        l3_read_only_cache_invalidation_enable: true,
-        pipe_control_flush_enable: true,
-        post_sync_operation: PipeControl::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA,
-        destination_address_type: PipeControl::DAT_PPGTT,
-        address: doorbell_vram.scratch_gpu_va(),
-        immediate_data: seq,
-        ..Default::default()
+    if flush_l3_on_wrap {
+        PipeControl {
+            hdc_pipeline_flush_enable: true,
+            untyped_data_port_cache_flush_enable: true,
+            dc_flush_enable: true,
+            flush_llc: true,
+            command_streamer_stall_enable: true,
+            command_cache_invalidate_enable: true,
+            state_cache_invalidation_enable: true,
+            constant_cache_invalidation_enable: true,
+            texture_cache_invalidation_enable: true,
+            vf_cache_invalidation_enable: true,
+            l3_read_only_cache_invalidation_enable: true,
+            pipe_control_flush_enable: true,
+            post_sync_operation: PipeControl::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA,
+            destination_address_type: PipeControl::DAT_PPGTT,
+            address: doorbell_vram.scratch_gpu_va(),
+            immediate_data: seq,
+            ..Default::default()
+        }
+        .emit(out);
+    } else {
+        PipeControl {
+            command_streamer_stall_enable: true,
+            command_cache_invalidate_enable: true,
+            ..Default::default()
+        }
+        .emit(out);
     }
-    .emit(out);
     MiBatchBufferStart {
         address_space_indicator: MiBatchBufferStart::ASI_PPGTT,
         second_level_batch_buffer: MiBatchBufferStart::SECOND_LEVEL_BATCH_BUFFER_FIRST_LEVEL_BATCH,
@@ -450,7 +471,9 @@ impl RingInner {
         &mut self,
         slot: usize,
         ioh: &[u8],
+        h2d_stage: &[u8],
         cmd: &mut Vec<u32>,
+        flush_dc: bool,
     ) -> L0Result<(u64, bool)> {
         self.batch_open = false;
         if slot >= RING_SLOTS {
@@ -462,6 +485,12 @@ impl RingInner {
             return Err(L0Error::InvalidArgument(format!(
                 "ring slot IOH {} B exceeds {RING_SLOT_IOH_BYTES} B",
                 ioh.len()
+            )));
+        }
+        if h2d_stage.len() > RING_SLOT_STAGE_BYTES {
+            return Err(L0Error::InvalidArgument(format!(
+                "ring slot H2D stage {} B exceeds {RING_SLOT_STAGE_BYTES} B",
+                h2d_stage.len()
             )));
         }
         if cmd.len() + RING_TAIL_DWORDS > RING_SLOT_CMD_DWORDS {
@@ -502,6 +531,7 @@ impl RingInner {
             self.doorbell_va,
             next_doorbell,
             self.slot_cmd_va(next_slot),
+            flush_dc,
             next_slot == 0,
             cmd,
         );
@@ -511,6 +541,10 @@ impl RingInner {
                 ring_slot_ioh_offset(slot) + RING_IOH_RESERVED,
                 &ioh[RING_IOH_RESERVED..],
             )?;
+        }
+        if !h2d_stage.is_empty() {
+            self.ring_bo
+                .write_bytes(ring_slot_stage_offset(slot), h2d_stage)?;
         }
         self.ring_bo.write_dwords(ring_slot_cmd_offset(slot), cmd)?;
         cpu_wc_store_fence();
@@ -863,9 +897,23 @@ impl XePersistentRing {
     /// Submit `ioh` and `cmd` into `slot`, arming via one `DRM_IOCTL_XE_EXEC` if parked or
     /// waking via VRAM Doorbell write (zero ioctls!) if already armed. Returns the batch sequence.
     pub fn submit_slot(&self, slot: usize, ioh: &[u8], cmd: &mut Vec<u32>) -> L0Result<u64> {
+        self.submit_slot_with_options(slot, ioh, &[], cmd, true)
+    }
+
+    /// Submit `ioh`, optional WC VRAM `h2d_stage` bytes, and `cmd` into `slot`, gating the
+    /// completion `PIPE_CONTROL` HDC/DC flush on `flush_dc`.
+    pub(crate) fn submit_slot_with_options(
+        &self,
+        slot: usize,
+        ioh: &[u8],
+        h2d_stage: &[u8],
+        cmd: &mut Vec<u32>,
+        flush_dc: bool,
+    ) -> L0Result<u64> {
         let (seq, newly_armed, has_idle_timer) = {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let (seq, newly_armed) = inner.submit_slot_locked(slot, ioh, cmd)?;
+            let (seq, newly_armed) =
+                inner.submit_slot_locked(slot, ioh, h2d_stage, cmd, flush_dc)?;
             (seq, newly_armed, inner.idle_timeout.is_some())
         };
         if newly_armed && has_idle_timer {

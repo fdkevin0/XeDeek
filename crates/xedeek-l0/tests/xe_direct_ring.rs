@@ -20,10 +20,11 @@ use xedeek_l0::xe_direct::uapi::{
 use xedeek_l0::xe_direct::{
     encode_ring_ccs_preamble, encode_ring_park_slot, encode_ring_slot_tail, parse_idle_park_ms,
     parse_ring_enabled, ring_next_slot, ring_slot_cmd_offset, ring_slot_ioh_offset,
-    InstructionHeap, LoadedKernel, VramDoorbellAddr, XeBuffer, XeBufferPlacement, XeDevice,
-    XeDispatcher, XeGen, XeKernelArg, XePersistentRing, DEFAULT_VRAM_BUDGET_BYTES, RING_BO_BYTES,
-    RING_IOH_RESERVED, RING_PARK_DWORDS, RING_PREFETCH_NOOP_DWORDS, RING_SLOTS, RING_SLOT_BYTES,
-    RING_SLOT_CMD_BYTES, RING_SLOT_IOH_BYTES, RING_TAIL_DWORDS,
+    ring_slot_stage_offset, InstructionHeap, LoadedKernel, VramDoorbellAddr, XeBuffer,
+    XeBufferPlacement, XeDevice, XeDispatcher, XeGen, XeKernelArg, XePersistentRing,
+    DEFAULT_VRAM_BUDGET_BYTES, RING_BO_BYTES, RING_IOH_RESERVED, RING_PARK_DWORDS,
+    RING_PREFETCH_NOOP_DWORDS, RING_SLOTS, RING_SLOT_BYTES, RING_SLOT_CMD_BYTES,
+    RING_SLOT_IOH_BYTES, RING_SLOT_STAGE_BYTES, RING_TAIL_DWORDS,
 };
 use xedeek_l0::{
     f16_bits_to_f32, f32_to_f16_bits, resolve_kernels_path, resolve_pack_path, splitmix64,
@@ -54,6 +55,7 @@ fn ring_tail_encodes_vram_semaphore_wait_cc_invalidate_and_first_level_jump_gen1
         43,
         next_cmd_va,
         false,
+        false,
         &mut out,
     );
 
@@ -63,11 +65,8 @@ fn ring_tail_encodes_vram_semaphore_wait_cc_invalidate_and_first_level_jump_gen1
     assert_eq!(out.len(), bbs_off + 3);
     assert!(out.len() <= RING_TAIL_DWORDS);
 
-    // 1. Completion PIPE_CONTROL writing 64-bit seq to Host mailbox (keeps L3 hot: flush_llc=0).
+    // 1. Lightweight completion PIPE_CONTROL (flush_dc=false, flush_llc=false) writing 64-bit seq.
     let expected_comp_pc = PipeControl {
-        hdc_pipeline_flush_enable: true,
-        untyped_data_port_cache_flush_enable: true,
-        dc_flush_enable: true,
         pipe_control_flush_enable: true,
         command_streamer_stall_enable: true,
         post_sync_operation: PipeControl::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA,
@@ -97,20 +96,10 @@ fn ring_tail_encodes_vram_semaphore_wait_cc_invalidate_and_first_level_jump_gen1
     // 3. 4 KiB (1 page) MI_NOOP prefetch fence.
     assert_eq!(&out[10..pc_off], &[0u32; RING_PREFETCH_NOOP_DWORDS]);
 
-    // 4. PIPE_CONTROL: CS stall + CC/State/Const/Tex/VF/L3-RO invalidate + QW post-sync, NO flush_llc.
+    // 4. Lightweight non-wrap PIPE_CONTROL: CS stall + CC invalidate only (L3-RO/Const/Tex stay hot).
     let expected_pc = PipeControl {
         command_streamer_stall_enable: true,
         command_cache_invalidate_enable: true,
-        state_cache_invalidation_enable: true,
-        constant_cache_invalidation_enable: true,
-        texture_cache_invalidation_enable: true,
-        vf_cache_invalidation_enable: true,
-        l3_read_only_cache_invalidation_enable: true,
-        pipe_control_flush_enable: true,
-        post_sync_operation: PipeControl::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA,
-        destination_address_type: PipeControl::DAT_PPGTT,
-        address: doorbell.scratch_gpu_va(),
-        immediate_data: 42,
         ..Default::default()
     }
     .encode();
@@ -144,6 +133,7 @@ fn ring_tail_encodes_five_dword_semaphore_wait_on_xe2() {
         8,
         next_cmd_va,
         true,
+        true,
         &mut out,
     );
 
@@ -152,6 +142,11 @@ fn ring_tail_encodes_five_dword_semaphore_wait_on_xe2() {
     let bbs_off = pc_off + 6;
     assert_eq!(out.len(), bbs_off + 3);
     assert!(out.len() <= RING_TAIL_DWORDS);
+    // Completion PIPE_CONTROL with flush_dc=true sets HDC (DW0 bit 9), untyped DP (DW0 bit 11), DC (DW1 bit 5).
+    assert_ne!(out[0] & (1 << 9), 0);
+    assert_ne!(out[0] & (1 << 11), 0);
+    assert_ne!(out[1] & (1 << 5), 0);
+    assert_eq!(out[1] & (1 << 26), 0);
     assert_eq!(out[6], (28 << 23) | (1 << 15) | (1 << 12) | 3);
     assert_eq!(out[7], 8);
     assert_eq!(
@@ -192,18 +187,25 @@ fn ring_park_slot_encodes_cs_stall_batch_buffer_end_and_cacheline_pad() {
 
 #[test]
 fn ring_slot_geometry_wraps_cleanly_within_8mib_bo() {
-    assert_eq!(RING_SLOTS, 32);
-    assert_eq!(RING_SLOT_BYTES, RING_SLOT_IOH_BYTES + RING_SLOT_CMD_BYTES);
+    assert_eq!(RING_SLOTS, 64);
+    assert_eq!(
+        RING_SLOT_BYTES,
+        RING_SLOT_IOH_BYTES + RING_SLOT_STAGE_BYTES + RING_SLOT_CMD_BYTES
+    );
     assert_eq!(RING_BO_BYTES, 8 * 1024 * 1024);
     assert_eq!(ring_slot_ioh_offset(0), 0);
-    assert_eq!(ring_slot_cmd_offset(0), RING_SLOT_IOH_BYTES);
+    assert_eq!(ring_slot_stage_offset(0), RING_SLOT_IOH_BYTES);
+    assert_eq!(
+        ring_slot_cmd_offset(0),
+        RING_SLOT_IOH_BYTES + RING_SLOT_STAGE_BYTES
+    );
     assert_eq!(ring_slot_ioh_offset(1), RING_SLOT_BYTES);
     assert_eq!(
         ring_slot_cmd_offset(RING_SLOTS - 1) + RING_SLOT_CMD_BYTES,
         RING_BO_BYTES
     );
     assert_eq!(ring_next_slot(0), 1);
-    assert_eq!(ring_next_slot(15), 16);
+    assert_eq!(ring_next_slot(31), 32);
     assert_eq!(ring_next_slot(RING_SLOTS - 1), 0);
     assert_eq!(RING_IOH_RESERVED, 64);
     assert_eq!(MiStoreDataImm::MAX_LENGTH_DWORDS, 5);
