@@ -64,6 +64,9 @@ pub use kv::cold_store::{
     ColdBlockKey, ColdBlockRequest, ColdBlockStore, ColdPageGeometry, ColdStoreStats,
     PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource,
 };
+pub use kv::cpu_flash::{
+    eval_cold_block_store_attention, merge_hot_and_cold_attention, HostPagedKvLayer,
+};
 pub use kv::dc_box::{
     compact_sparse_page_table, expand_and_coalesce_spans, select_pages_dual_channel, BankId,
     CoalescedPageRun, CoalescedSpanPlan, CompactedSparsePageTable, DcBoxColdArchive, DcBoxConfig,
@@ -78,6 +81,9 @@ pub use kv::tiered::{
     QsaLookaheadStats, SparseSlotCacheStats, HOST_SPARSE_KV_VRAM_CAP_TOKENS,
 };
 pub use kv::{build_checkpoints, KV_PAGE_TOKENS};
+pub use linear_dispatch::cpu_dense::{
+    CpuDenseOffload, HostDenseMlpBlock, HostGateUpWeight, HostLinearWeight,
+};
 pub use linear_dispatch::{LinearWeight, WeightQuant};
 pub use model_loader::flash_budget::{
     dhc_block_weight_bytes, estimate_vram_budget, summarize_manifest_dhc, ManifestDhcSummary,

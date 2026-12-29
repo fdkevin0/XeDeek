@@ -1,11 +1,6 @@
 //! Pure-safe (`#![forbid(unsafe_code)]`) host-RAM Dense offload bridge wrapping
 //! [`xedeek_cpu::CpuMoeEngine`] for hybrid GPU+CPU and pure-CPU Dense execution.
 
-#![allow(
-    dead_code,
-    reason = "public API re-exported from xedeek_engine::lib after PR 2 integration"
-)]
-
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 use xedeek_cpu::{
     rms_norm_rows_f16 as cpu_rms_norm_rows_f16, CpuMoeEngine, DenseGateUpView, DenseMatrixView,

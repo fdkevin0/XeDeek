@@ -340,10 +340,6 @@ impl CpuMoeEngine {
     }
 
     /// Evaluates a single-matrix quantized Dense linear projection `Y_f32[m, n] = X_f16[m, k] * W^T`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "public zero-allocation single-matrix dense linear ABI"
-    )]
     pub fn dense_linear_f32(
         &self,
         w: DenseMatrixView<'_>,
@@ -367,10 +363,6 @@ impl CpuMoeEngine {
     }
 
     /// Evaluates a single-matrix quantized Dense linear projection into IEEE-754 FP16 bits.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "public zero-allocation single-matrix dense FP16 linear ABI"
-    )]
     pub fn dense_linear_f16(
         &self,
         w: DenseMatrixView<'_>,

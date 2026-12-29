@@ -1,6 +1,6 @@
 //! General single-matrix Dense CPU offload primitives (`linear`, `gate_up_swiglu`, `rms_norm`).
 //!
-//! Decoupled from routed MoE wrappers in [`crate::grouped`], directly reusing the underlying
+//! Decoupled from routed MoE wrappers in `grouped`, directly reusing the underlying
 //! quantized tile micro-kernels (`W4A16_G128`, `W4A16_G32_ASYM`, `W3A16_G64`, `Q8_0_G128`,
 //! `MXFP4_G32`, `NVFP4_G16`) across `SpinPool` with zero kernel duplication.
 
@@ -344,6 +344,7 @@ fn eval_u16_linear_f32(
     });
 }
 
+#[derive(Clone, Copy)]
 enum Fp4LinearKind<'a> {
     Mxfp4 {
         qw: &'a [u32],
@@ -471,10 +472,6 @@ fn eval_fp4_linear_f32(
 }
 
 /// Executes a single-matrix quantized Dense linear projection `Y_f32[m, n] = X_f16[m, k] * W^T`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal zero-allocation single-matrix dense dispatcher"
-)]
 pub(crate) fn eval_dense_linear_f32_core(
     pool: &mut SpinPool,
     sc: &mut ScratchBuffers,
@@ -561,10 +558,6 @@ pub(crate) fn eval_dense_linear_f32_core(
 }
 
 /// Executes a single-matrix quantized Dense linear projection into IEEE-754 FP16 bits.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal zero-allocation single-matrix dense FP16 dispatcher"
-)]
 pub(crate) fn eval_dense_linear_f16_core(
     pool: &mut SpinPool,
     sc: &mut ScratchBuffers,
@@ -585,12 +578,107 @@ pub(crate) fn eval_dense_linear_f16_core(
     Ok(())
 }
 
+fn eval_u16_gate_up_swiglu_f32(
+    pool: &mut SpinPool,
+    sc: &mut ScratchBuffers,
+    isa: CpuMoeIsa,
+    (fmt, qweight, scales): (MoeWeightFormat, &[u32], &[u16]),
+    x_f16: &[u16],
+    (m, inter, hidden, gate_cap, up_cap): (usize, usize, usize, f32, f32),
+    y_out: &mut [f32],
+) {
+    let two_inter = 2 * inter;
+    if gate_cap > 0.0 || up_cap > 0.0 {
+        let mut gu = vec![0.0f32; m * two_inter];
+        eval_u16_linear_f32(
+            pool,
+            sc,
+            isa,
+            (fmt, qweight, scales),
+            x_f16,
+            (m, two_inter, hidden),
+            &mut gu,
+        );
+        apply_interleaved_swiglu(&gu, y_out, m, inter, gate_cap, up_cap);
+        return;
+    }
+    let _guard = InferenceActiveGuard::acquire();
+    let grp = fmt.group_size();
+    let x_grps = hidden / grp;
+    ensure_zeroed(&mut sc.x_f32, m * hidden);
+    ensure_zeroed(&mut sc.x_bias, m * x_grps);
+    for t in 0..m {
+        prepare_x_f32(
+            isa,
+            fmt,
+            &x_f16[t * hidden..(t + 1) * hidden],
+            &mut sc.x_f32[t * hidden..(t + 1) * hidden],
+            &mut sc.x_bias[t * x_grps..(t + 1) * x_grps],
+            hidden,
+        );
+    }
+    let total_tiles = inter / 16;
+    let qw_s = fmt.qweight_tile_u32_stride(hidden);
+    let sc_s = fmt.scale_tile_f16_stride(hidden);
+    let proj = if m > 1 {
+        Projection::Prefill(fmt)
+    } else {
+        Projection::Decode(fmt)
+    };
+    let x_f32 = &sc.x_f32[..m * hidden];
+    let x_bias = &sc.x_bias[..m * x_grps];
+    let y_ptr = SyncMutPtr::new(y_out.as_mut_ptr());
+    pool.run(|tid, nt| {
+        let tb = (total_tiles * tid) / nt;
+        let te = (total_tiles * (tid + 1)) / nt;
+        if tb >= te {
+            return;
+        }
+        let tn = te - tb;
+        let (elem_off, elem_len) = (tb * 16, tn * 16);
+        let mut x_rows = [&[][..]; 8];
+        let mut xb_rows = [&[][..]; 8];
+        let mut base = 0usize;
+        while base < m {
+            let bn = 8.min(m - base);
+            let mut out_slices: [&mut [f32]; 8] = Default::default();
+            for j in 0..bn {
+                let tok = base + j;
+                x_rows[j] = &x_f32[tok * hidden..(tok + 1) * hidden];
+                xb_rows[j] = &x_bias[tok * x_grps..(tok + 1) * x_grps];
+                // SAFETY: `(tok, tb..te)` owns strictly disjoint `elem_len` floats in `y_out`.
+                out_slices[j] = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        y_ptr.ptr().add(tok * inter + elem_off),
+                        elem_len,
+                    )
+                };
+            }
+            run_gu_batch_slices(
+                isa,
+                proj,
+                BatchX {
+                    rows: &x_rows[..bn],
+                    bias: &xb_rows[..bn],
+                },
+                TileWeights {
+                    qw: &qweight[2 * tb * qw_s..],
+                    sc: &scales[2 * tb * sc_s..],
+                },
+                &mut out_slices[..bn],
+                TileRange {
+                    begin: 0,
+                    end: tn,
+                    k: hidden,
+                },
+            );
+            base += bn;
+        }
+    });
+}
+
 /// Executes a fused Dense tile-interleaved `gate_up` + (optional softcap) SwiGLU projection
 /// `Y_f32[m, inter] = SwiGLU(X_f16[m, hidden] * W_gate^T, X_f16[m, hidden] * W_up^T)`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal zero-allocation dense gate_up_swiglu dispatcher"
-)]
 pub(crate) fn eval_dense_gate_up_swiglu_f32_core(
     pool: &mut SpinPool,
     sc: &mut ScratchBuffers,
@@ -617,96 +705,17 @@ pub(crate) fn eval_dense_gate_up_swiglu_f32_core(
             scales,
         } => {
             validate_u16_matrix(fmt, qweight, scales, two_inter, hidden)?;
-            if m == 0 {
-                return Ok(());
-            }
-            if gate_cap > 0.0 || up_cap > 0.0 {
-                let mut gu = vec![0.0f32; m * two_inter];
-                eval_u16_linear_f32(
+            if m > 0 {
+                eval_u16_gate_up_swiglu_f32(
                     pool,
                     sc,
                     isa,
                     (fmt, qweight, scales),
                     x_f16,
-                    (m, two_inter, hidden),
-                    &mut gu,
-                );
-                apply_interleaved_swiglu(&gu, y_out, m, inter, gate_cap, up_cap);
-                return Ok(());
-            }
-            let _guard = InferenceActiveGuard::acquire();
-            let grp = fmt.group_size();
-            let x_grps = hidden / grp;
-            ensure_zeroed(&mut sc.x_f32, m * hidden);
-            ensure_zeroed(&mut sc.x_bias, m * x_grps);
-            for t in 0..m {
-                prepare_x_f32(
-                    isa,
-                    fmt,
-                    &x_f16[t * hidden..(t + 1) * hidden],
-                    &mut sc.x_f32[t * hidden..(t + 1) * hidden],
-                    &mut sc.x_bias[t * x_grps..(t + 1) * x_grps],
-                    hidden,
+                    (m, inter, hidden, gate_cap, up_cap),
+                    y_out,
                 );
             }
-            let total_tiles = inter / 16;
-            let qw_s = fmt.qweight_tile_u32_stride(hidden);
-            let sc_s = fmt.scale_tile_f16_stride(hidden);
-            let proj = if m > 1 {
-                Projection::Prefill(fmt)
-            } else {
-                Projection::Decode(fmt)
-            };
-            let x_f32 = &sc.x_f32[..m * hidden];
-            let x_bias = &sc.x_bias[..m * x_grps];
-            let y_ptr = SyncMutPtr::new(y_out.as_mut_ptr());
-            pool.run(|tid, nt| {
-                let tb = (total_tiles * tid) / nt;
-                let te = (total_tiles * (tid + 1)) / nt;
-                if tb >= te {
-                    return;
-                }
-                let tn = te - tb;
-                let (elem_off, elem_len) = (tb * 16, tn * 16);
-                let mut x_rows = [&[][..]; 8];
-                let mut xb_rows = [&[][..]; 8];
-                let mut base = 0usize;
-                while base < m {
-                    let bn = 8.min(m - base);
-                    let mut out_slices: [&mut [f32]; 8] = Default::default();
-                    for j in 0..bn {
-                        let tok = base + j;
-                        x_rows[j] = &x_f32[tok * hidden..(tok + 1) * hidden];
-                        xb_rows[j] = &x_bias[tok * x_grps..(tok + 1) * x_grps];
-                        // SAFETY: `(tok, tb..te)` owns strictly disjoint `elem_len` floats in `y_out`.
-                        out_slices[j] = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                y_ptr.ptr().add(tok * inter + elem_off),
-                                elem_len,
-                            )
-                        };
-                    }
-                    run_gu_batch_slices(
-                        isa,
-                        proj,
-                        BatchX {
-                            rows: &x_rows[..bn],
-                            bias: &xb_rows[..bn],
-                        },
-                        TileWeights {
-                            qw: &qweight[2 * tb * qw_s..],
-                            sc: &scales[2 * tb * sc_s..],
-                        },
-                        &mut out_slices[..bn],
-                        TileRange {
-                            begin: 0,
-                            end: tn,
-                            k: hidden,
-                        },
-                    );
-                    base += bn;
-                }
-            });
             Ok(())
         }
         DenseGateUpView::Mxfp4G32 { qweight, scales } => {
@@ -781,10 +790,6 @@ fn apply_interleaved_swiglu(
 }
 
 /// Executes a fused Dense `gate_up_swiglu` projection into IEEE-754 FP16 bits.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal zero-allocation dense gate_up_swiglu FP16 dispatcher"
-)]
 pub(crate) fn eval_dense_gate_up_swiglu_f16_core(
     pool: &mut SpinPool,
     sc: &mut ScratchBuffers,

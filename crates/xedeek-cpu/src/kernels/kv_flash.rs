@@ -519,6 +519,216 @@ unsafe fn scale_f32_avx2(dst: *mut f32, alpha: f32, head_dim: usize) {
     }
 }
 
+/// Pass 1: single sequential K sweep over `valid` tokens in a page, shared by all `gqa_ratio`
+/// query heads.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "register-focused K-page FlashDecoding sweep"
+)]
+fn score_kv_page(
+    isa: CpuMoeIsa,
+    q_group: &[f32],
+    gqa_ratio: usize,
+    scale: f32,
+    kv: &PagedKvPagesView<'_>,
+    base_slot: usize,
+    valid: usize,
+    scores: &mut [[f32; KV_FLASH_PAGE_TOKENS]],
+    kv_tmp: &mut [f32; KV_FLASH_MAX_HEAD_DIM],
+) {
+    let head_dim = kv.head_dim;
+    let k_is_q4 = kv.kv_quant.k_is_q4();
+    let k_d_ht = KvQ4G32Spec::k_data_bytes_per_head_token(kv.kv_quant, head_dim);
+    let k_s_ht = KvQ4G32Spec::k_scale_halves_per_head_token(kv.kv_quant, head_dim);
+
+    for slot in 0..valid {
+        let ht = base_slot + slot;
+        let k_d = &kv.k_data[ht * k_d_ht..(ht + 1) * k_d_ht];
+        let k_s = &kv.k_scales[ht * k_s_ht..(ht + 1) * k_s_ht];
+        #[cfg(target_arch = "x86_64")]
+        match isa {
+            CpuMoeIsa::Avx512Bf16 | CpuMoeIsa::Avx512 => {
+                // SAFETY: `isa` clamped to host support; `head_dim` in `{64,128,256}` and slices validated.
+                unsafe {
+                    decode_kv_head_token_avx512(
+                        k_is_q4,
+                        head_dim,
+                        k_d.as_ptr(),
+                        k_s.as_ptr(),
+                        kv_tmp.as_mut_ptr(),
+                    );
+                    for (r, s_row) in scores.iter_mut().enumerate().take(gqa_ratio) {
+                        let dot = dot_f32_avx512(
+                            q_group.as_ptr().add(r * head_dim),
+                            kv_tmp.as_ptr(),
+                            head_dim,
+                        );
+                        s_row[slot] = dot * scale;
+                    }
+                }
+                continue;
+            }
+            CpuMoeIsa::Avx2 => {
+                // SAFETY: `isa` clamped to host support; `head_dim` in `{64,128,256}` and slices validated.
+                unsafe {
+                    decode_kv_head_token_avx2(
+                        k_is_q4,
+                        head_dim,
+                        k_d.as_ptr(),
+                        k_s.as_ptr(),
+                        kv_tmp.as_mut_ptr(),
+                    );
+                    for (r, s_row) in scores.iter_mut().enumerate().take(gqa_ratio) {
+                        let dot = dot_f32_avx2(
+                            q_group.as_ptr().add(r * head_dim),
+                            kv_tmp.as_ptr(),
+                            head_dim,
+                        );
+                        s_row[slot] = dot * scale;
+                    }
+                }
+                continue;
+            }
+            CpuMoeIsa::Scalar => {}
+        }
+        decode_kv_head_token_scalar(k_is_q4, head_dim, k_d, k_s, &mut kv_tmp[..head_dim]);
+        for (r, s_row) in scores.iter_mut().enumerate().take(gqa_ratio) {
+            let qr = &q_group[r * head_dim..(r + 1) * head_dim];
+            let dot: f32 = qr
+                .iter()
+                .zip(kv_tmp[..head_dim].iter())
+                .map(|(&a, &b)| a * b)
+                .sum();
+            s_row[slot] = dot * scale;
+        }
+    }
+}
+
+/// Page-block Online Softmax update (at most one `o_acc` rescale per 64 tokens).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "page-block online softmax state update"
+)]
+fn update_page_online_softmax(
+    isa: CpuMoeIsa,
+    gqa_ratio: usize,
+    head_dim: usize,
+    valid: usize,
+    scores: &[[f32; KV_FLASH_PAGE_TOKENS]],
+    probs: &mut [[f32; KV_FLASH_PAGE_TOKENS]],
+    m_acc: &mut [f32],
+    l_acc: &mut [f32],
+    o_group_out: &mut [f32],
+) {
+    for r in 0..gqa_ratio {
+        let p_max = scores[r][..valid]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        let m_prev = m_acc[r];
+        let m_new = m_prev.max(p_max);
+        let alpha = if m_prev.is_finite() {
+            (m_prev - m_new).exp()
+        } else {
+            0.0
+        };
+        if m_prev.is_finite() && m_new > m_prev {
+            let o_row = &mut o_group_out[r * head_dim..(r + 1) * head_dim];
+            scale_slice(isa, o_row, alpha, head_dim);
+        }
+        let mut sum_p = 0.0f32;
+        for (p_dst, &s) in probs[r][..valid].iter_mut().zip(scores[r][..valid].iter()) {
+            let p = (s - m_new).exp();
+            *p_dst = p;
+            sum_p += p;
+        }
+        l_acc[r] = l_acc[r] * alpha + sum_p;
+        m_acc[r] = m_new;
+    }
+}
+
+/// Pass 2: single sequential V sweep over `valid` tokens in a page, shared by all `gqa_ratio`
+/// query heads.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "register-focused V-page FlashDecoding accumulation"
+)]
+fn accum_v_page(
+    isa: CpuMoeIsa,
+    gqa_ratio: usize,
+    kv: &PagedKvPagesView<'_>,
+    base_slot: usize,
+    valid: usize,
+    probs: &[[f32; KV_FLASH_PAGE_TOKENS]],
+    o_group_out: &mut [f32],
+    kv_tmp: &mut [f32; KV_FLASH_MAX_HEAD_DIM],
+) {
+    let head_dim = kv.head_dim;
+    let v_is_q4 = kv.kv_quant.v_is_q4();
+    let v_d_ht = KvQ4G32Spec::v_data_bytes_per_head_token(kv.kv_quant, head_dim);
+    let v_s_ht = KvQ4G32Spec::v_scale_halves_per_head_token(kv.kv_quant, head_dim);
+
+    for slot in 0..valid {
+        let ht = base_slot + slot;
+        let v_d = &kv.v_data[ht * v_d_ht..(ht + 1) * v_d_ht];
+        let v_s = &kv.v_scales[ht * v_s_ht..(ht + 1) * v_s_ht];
+        #[cfg(target_arch = "x86_64")]
+        match isa {
+            CpuMoeIsa::Avx512Bf16 | CpuMoeIsa::Avx512 => {
+                // SAFETY: `isa` clamped to host support; `head_dim` and slices validated.
+                unsafe {
+                    decode_kv_head_token_avx512(
+                        v_is_q4,
+                        head_dim,
+                        v_d.as_ptr(),
+                        v_s.as_ptr(),
+                        kv_tmp.as_mut_ptr(),
+                    );
+                    for (r, p_row) in probs.iter().enumerate().take(gqa_ratio) {
+                        axpy_f32_avx512(
+                            o_group_out.as_mut_ptr().add(r * head_dim),
+                            kv_tmp.as_ptr(),
+                            p_row[slot],
+                            head_dim,
+                        );
+                    }
+                }
+                continue;
+            }
+            CpuMoeIsa::Avx2 => {
+                // SAFETY: `isa` clamped to host support; `head_dim` and slices validated.
+                unsafe {
+                    decode_kv_head_token_avx2(
+                        v_is_q4,
+                        head_dim,
+                        v_d.as_ptr(),
+                        v_s.as_ptr(),
+                        kv_tmp.as_mut_ptr(),
+                    );
+                    for (r, p_row) in probs.iter().enumerate().take(gqa_ratio) {
+                        axpy_f32_avx2(
+                            o_group_out.as_mut_ptr().add(r * head_dim),
+                            kv_tmp.as_ptr(),
+                            p_row[slot],
+                            head_dim,
+                        );
+                    }
+                }
+                continue;
+            }
+            CpuMoeIsa::Scalar => {}
+        }
+        decode_kv_head_token_scalar(v_is_q4, head_dim, v_d, v_s, &mut kv_tmp[..head_dim]);
+        for (r, p_row) in probs.iter().enumerate().take(gqa_ratio) {
+            let p = p_row[slot];
+            let o_row = &mut o_group_out[r * head_dim..(r + 1) * head_dim];
+            for (dst, &v) in o_row.iter_mut().zip(kv_tmp[..head_dim].iter()) {
+                *dst = v.mul_add(p, *dst);
+            }
+        }
+    }
+}
+
 /// Evaluates one contiguous slice of `selected_pages` for a single KV head group (`gqa_ratio`
 /// query heads) using 64-token page-block Online Softmax, reading each cold K/V byte from DRAM
 /// exactly once across all shared GQA query heads.
@@ -538,13 +748,6 @@ fn run_kv_head_pages(
     lse_group_out: &mut [f32],
 ) {
     let head_dim = kv.head_dim;
-    let k_is_q4 = kv.kv_quant.k_is_q4();
-    let v_is_q4 = kv.kv_quant.v_is_q4();
-    let k_d_ht = KvQ4G32Spec::k_data_bytes_per_head_token(kv.kv_quant, head_dim);
-    let k_s_ht = KvQ4G32Spec::k_scale_halves_per_head_token(kv.kv_quant, head_dim);
-    let v_d_ht = KvQ4G32Spec::v_data_bytes_per_head_token(kv.kv_quant, head_dim);
-    let v_s_ht = KvQ4G32Spec::v_scale_halves_per_head_token(kv.kv_quant, head_dim);
-
     let mut m_acc = vec![f32::NEG_INFINITY; gqa_ratio];
     let mut l_acc = vec![0.0f32; gqa_ratio];
     o_group_out.fill(0.0);
@@ -559,157 +762,38 @@ fn run_kv_head_pages(
             continue;
         }
         let base_slot = kv.head_token_index(sel.page_id, kv_head, 0);
-
-        // Pass 1: single sequential K sweep shared by all `gqa_ratio` query heads.
-        for slot in 0..valid {
-            let ht = base_slot + slot;
-            let k_d = &kv.k_data[ht * k_d_ht..(ht + 1) * k_d_ht];
-            let k_s = &kv.k_scales[ht * k_s_ht..(ht + 1) * k_s_ht];
-            #[cfg(target_arch = "x86_64")]
-            match isa {
-                CpuMoeIsa::Avx512Bf16 | CpuMoeIsa::Avx512 => {
-                    // SAFETY: `isa` clamped to host support; `head_dim` in `{64,128,256}` and slices validated.
-                    unsafe {
-                        decode_kv_head_token_avx512(
-                            k_is_q4,
-                            head_dim,
-                            k_d.as_ptr(),
-                            k_s.as_ptr(),
-                            kv_tmp.as_mut_ptr(),
-                        );
-                        for r in 0..gqa_ratio {
-                            let dot = dot_f32_avx512(
-                                q_group.as_ptr().add(r * head_dim),
-                                kv_tmp.as_ptr(),
-                                head_dim,
-                            );
-                            scores[r][slot] = dot * scale;
-                        }
-                    }
-                    continue;
-                }
-                CpuMoeIsa::Avx2 => {
-                    // SAFETY: `isa` clamped to host support; `head_dim` in `{64,128,256}` and slices validated.
-                    unsafe {
-                        decode_kv_head_token_avx2(
-                            k_is_q4,
-                            head_dim,
-                            k_d.as_ptr(),
-                            k_s.as_ptr(),
-                            kv_tmp.as_mut_ptr(),
-                        );
-                        for r in 0..gqa_ratio {
-                            let dot = dot_f32_avx2(
-                                q_group.as_ptr().add(r * head_dim),
-                                kv_tmp.as_ptr(),
-                                head_dim,
-                            );
-                            scores[r][slot] = dot * scale;
-                        }
-                    }
-                    continue;
-                }
-                CpuMoeIsa::Scalar => {}
-            }
-            decode_kv_head_token_scalar(k_is_q4, head_dim, k_d, k_s, &mut kv_tmp[..head_dim]);
-            for r in 0..gqa_ratio {
-                let qr = &q_group[r * head_dim..(r + 1) * head_dim];
-                let dot: f32 = qr
-                    .iter()
-                    .zip(kv_tmp[..head_dim].iter())
-                    .map(|(&a, &b)| a * b)
-                    .sum();
-                scores[r][slot] = dot * scale;
-            }
-        }
-
-        // Page-block Online Softmax update (1 `o_acc` rescale per 64 tokens).
-        for r in 0..gqa_ratio {
-            let p_max = scores[r][..valid]
-                .iter()
-                .copied()
-                .fold(f32::NEG_INFINITY, f32::max);
-            let m_prev = m_acc[r];
-            let m_new = m_prev.max(p_max);
-            let alpha = if m_prev.is_finite() {
-                (m_prev - m_new).exp()
-            } else {
-                0.0
-            };
-            if alpha != 1.0 && m_prev.is_finite() {
-                let o_row = &mut o_group_out[r * head_dim..(r + 1) * head_dim];
-                scale_slice(isa, o_row, alpha, head_dim);
-            }
-            let mut sum_p = 0.0f32;
-            for slot in 0..valid {
-                let p = (scores[r][slot] - m_new).exp();
-                probs[r][slot] = p;
-                sum_p += p;
-            }
-            l_acc[r] = l_acc[r] * alpha + sum_p;
-            m_acc[r] = m_new;
-        }
-
-        // Pass 2: single sequential V sweep shared by all `gqa_ratio` query heads.
-        for slot in 0..valid {
-            let ht = base_slot + slot;
-            let v_d = &kv.v_data[ht * v_d_ht..(ht + 1) * v_d_ht];
-            let v_s = &kv.v_scales[ht * v_s_ht..(ht + 1) * v_s_ht];
-            #[cfg(target_arch = "x86_64")]
-            match isa {
-                CpuMoeIsa::Avx512Bf16 | CpuMoeIsa::Avx512 => {
-                    // SAFETY: `isa` clamped to host support; `head_dim` and slices validated.
-                    unsafe {
-                        decode_kv_head_token_avx512(
-                            v_is_q4,
-                            head_dim,
-                            v_d.as_ptr(),
-                            v_s.as_ptr(),
-                            kv_tmp.as_mut_ptr(),
-                        );
-                        for r in 0..gqa_ratio {
-                            axpy_f32_avx512(
-                                o_group_out.as_mut_ptr().add(r * head_dim),
-                                kv_tmp.as_ptr(),
-                                probs[r][slot],
-                                head_dim,
-                            );
-                        }
-                    }
-                    continue;
-                }
-                CpuMoeIsa::Avx2 => {
-                    // SAFETY: `isa` clamped to host support; `head_dim` and slices validated.
-                    unsafe {
-                        decode_kv_head_token_avx2(
-                            v_is_q4,
-                            head_dim,
-                            v_d.as_ptr(),
-                            v_s.as_ptr(),
-                            kv_tmp.as_mut_ptr(),
-                        );
-                        for r in 0..gqa_ratio {
-                            axpy_f32_avx2(
-                                o_group_out.as_mut_ptr().add(r * head_dim),
-                                kv_tmp.as_ptr(),
-                                probs[r][slot],
-                                head_dim,
-                            );
-                        }
-                    }
-                    continue;
-                }
-                CpuMoeIsa::Scalar => {}
-            }
-            decode_kv_head_token_scalar(v_is_q4, head_dim, v_d, v_s, &mut kv_tmp[..head_dim]);
-            for r in 0..gqa_ratio {
-                let p = probs[r][slot];
-                let o_row = &mut o_group_out[r * head_dim..(r + 1) * head_dim];
-                for d in 0..head_dim {
-                    o_row[d] = kv_tmp[d].mul_add(p, o_row[d]);
-                }
-            }
-        }
+        score_kv_page(
+            isa,
+            q_group,
+            gqa_ratio,
+            scale,
+            kv,
+            base_slot,
+            valid,
+            &mut scores,
+            &mut kv_tmp,
+        );
+        update_page_online_softmax(
+            isa,
+            gqa_ratio,
+            head_dim,
+            valid,
+            &scores,
+            &mut probs,
+            &mut m_acc,
+            &mut l_acc,
+            o_group_out,
+        );
+        accum_v_page(
+            isa,
+            gqa_ratio,
+            kv,
+            base_slot,
+            valid,
+            &probs,
+            o_group_out,
+            &mut kv_tmp,
+        );
     }
 
     for r in 0..gqa_ratio {
@@ -742,29 +826,20 @@ fn scale_slice(isa: CpuMoeIsa, dst: &mut [f32], alpha: f32, head_dim: usize) {
         CpuMoeIsa::Scalar => {}
     }
     let _ = isa;
-    for v in dst[..head_dim].iter_mut() {
+    for v in &mut dst[..head_dim] {
         *v *= alpha;
     }
 }
 
-/// Runs split-KV parallel Online Softmax FlashDecoding over `selected_pages` on `pool`,
-/// writing normalized partial outputs into `o_out[num_q_heads * head_dim]` and natural
-/// log-sum-exp into `lse_out[num_q_heads]`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "zero-allocation split-KV FlashDecoding entrypoint"
-)]
-pub(crate) fn eval_cold_kv_flash_decode_core(
-    pool: &mut SpinPool,
-    isa: CpuMoeIsa,
+fn validate_flash_decode_args(
     q_f32: &[f32],
     num_q_heads: usize,
     scale: f32,
     kv: &PagedKvPagesView<'_>,
     selected_pages: &[KvPageSelection],
-    o_out: &mut [f32],
-    lse_out: &mut [f32],
-) -> Result<(), CpuMoeError> {
+    o_out_len: usize,
+    lse_out_len: usize,
+) -> Result<usize, CpuMoeError> {
     kv.validate()?;
     if num_q_heads == 0 || !num_q_heads.is_multiple_of(kv.num_kv_heads) {
         return Err(CpuMoeError::InvalidShape(
@@ -788,18 +863,18 @@ pub(crate) fn eval_cold_kv_flash_decode_core(
             actual: q_f32.len(),
         });
     }
-    if o_out.len() < q_elems {
+    if o_out_len < q_elems {
         return Err(CpuMoeError::BufferLengthMismatch {
             what: "o_out",
             expected: q_elems,
-            actual: o_out.len(),
+            actual: o_out_len,
         });
     }
-    if lse_out.len() < num_q_heads {
+    if lse_out_len < num_q_heads {
         return Err(CpuMoeError::BufferLengthMismatch {
             what: "lse_out",
             expected: num_q_heads,
-            actual: lse_out.len(),
+            actual: lse_out_len,
         });
     }
     for sel in selected_pages {
@@ -814,6 +889,36 @@ pub(crate) fn eval_cold_kv_flash_decode_core(
             ));
         }
     }
+    Ok(q_elems)
+}
+
+/// Runs split-KV parallel Online Softmax FlashDecoding over `selected_pages` on `pool`,
+/// writing normalized partial outputs into `o_out[num_q_heads * head_dim]` and natural
+/// log-sum-exp into `lse_out[num_q_heads]`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "zero-allocation split-KV FlashDecoding entrypoint"
+)]
+pub(crate) fn eval_cold_kv_flash_decode_core(
+    pool: &mut SpinPool,
+    isa: CpuMoeIsa,
+    q_f32: &[f32],
+    num_q_heads: usize,
+    scale: f32,
+    kv: &PagedKvPagesView<'_>,
+    selected_pages: &[KvPageSelection],
+    o_out: &mut [f32],
+    lse_out: &mut [f32],
+) -> Result<(), CpuMoeError> {
+    let q_elems = validate_flash_decode_args(
+        q_f32,
+        num_q_heads,
+        scale,
+        kv,
+        selected_pages,
+        o_out.len(),
+        lse_out.len(),
+    )?;
 
     if selected_pages.is_empty() || selected_pages.iter().all(|s| s.valid_tokens == 0) {
         o_out[..q_elems].fill(0.0);

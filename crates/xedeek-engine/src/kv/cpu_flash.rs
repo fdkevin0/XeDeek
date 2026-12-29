@@ -12,7 +12,7 @@ pub use xedeek_cpu::{ColdKvFlashResult, KvPageSelection, PagedKvPagesView};
 
 use crate::kv::cold_store::{
     unpack_quad_payload, ColdBlockKey, ColdBlockRequest, ColdBlockStore, ColdPageGeometry,
-    PreIoReadPlan, ResolvedBlockSource,
+    PreIoReadPlan,
 };
 use crate::kv::paged::{kv_page_plane_byte_strides, KvPageLayout};
 use crate::kv::KV_PAGE_TOKENS;
@@ -223,13 +223,15 @@ pub fn eval_cold_block_store_attention(
         }
     }
 
+    let slot_indices: Vec<usize> = (0..unique_pages).collect();
+    let resolved = plan.resolve_for_requester(0, &slot_indices);
     let selections: Vec<KvPageSelection> = pages
         .iter()
         .filter(|&&(_, valid)| valid > 0)
-        .zip(&plan.resolutions)
-        .map(|(&(_, valid), &(_, src))| match src {
-            ResolvedBlockSource::NvmeFetched(slot) => KvPageSelection::partial(slot, valid),
-            ResolvedBlockSource::VramResident(_) => KvPageSelection::partial(0, 0),
+        .zip(&resolved)
+        .map(|(&(_, valid), &(_, slot))| match slot {
+            Some(&s) => KvPageSelection::partial(s, valid),
+            None => KvPageSelection::partial(0, 0),
         })
         .collect();
     let view = PagedKvPagesView {
