@@ -20,6 +20,7 @@ use std::path::Path;
 
 pub(crate) mod cold_pool;
 pub mod cold_store;
+pub mod cpu_flash;
 pub mod dc_box;
 pub mod error;
 pub mod mflashkv;
@@ -32,6 +33,10 @@ pub mod working_set;
 pub use cold_store::{
     ColdBlockKey, ColdBlockRequest, ColdBlockStore, ColdPageGeometry, ColdStoreStats,
     PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource, COLD_BLOCK_HEADER_BYTES,
+};
+pub use cpu_flash::{
+    eval_cold_block_store_attention, merge_hot_and_cold_attention, ColdKvFlashResult,
+    HostPagedKvLayer, KvPageSelection, PagedKvPagesView,
 };
 pub use dc_box::{
     compact_sparse_page_table, select_pages_dual_channel, CompactedSparsePageTable,
