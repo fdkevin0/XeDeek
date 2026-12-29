@@ -689,10 +689,18 @@ pub struct XeDevice {
 }
 
 impl XeDevice {
-    /// Open the default Linux DRM render node (`/dev/dri/renderD128`) with the
-    /// default `96 MiB` VRAM cap.
+    /// Open the selected Intel `xe.ko` DRM render node (from `--device` / `XEDEEK_GPU_DEVICE`,
+    /// preferring discrete Intel Arc GPUs in `Auto` mode) with the default `96 MiB` VRAM cap.
     pub fn open_default() -> L0Result<Self> {
-        Self::open_with_vram_budget(DEFAULT_RENDER_NODE, DEFAULT_VRAM_BUDGET_BYTES)
+        let sel = crate::device_select::GpuDeviceSelection::effective()?;
+        let path = match crate::device_select::find_xe_render_node_for(&sel) {
+            Ok(p) => p,
+            Err((_, err)) if sel != crate::device_select::GpuDeviceSelection::Auto => {
+                return Err(err);
+            }
+            Err(_) => std::path::PathBuf::from(DEFAULT_RENDER_NODE),
+        };
+        Self::open_with_vram_budget(path, DEFAULT_VRAM_BUDGET_BYTES)
     }
 
     /// Open a specific DRM render node with the default `96 MiB` VRAM cap.

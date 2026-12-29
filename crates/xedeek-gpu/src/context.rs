@@ -8,6 +8,10 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use crate::device_select::{
+    enumerate_intel_drm_devices, find_xe_render_node_for, select_level_zero_index,
+    GpuDeviceSelection,
+};
 use crate::discovery::{resolve_kernel_source_for_arch, KernelSource};
 use crate::error::{ze_check, L0Error, L0Result};
 use crate::fat_binary::inspect_trailer;
@@ -23,9 +27,7 @@ use crate::ffi::{
     ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES, ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2,
     ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES,
 };
-use crate::xe_direct::backend::{
-    find_xe_render_node, sysfs_device_id, sysfs_max_freq_mhz, XeBackend,
-};
+use crate::xe_direct::backend::{sysfs_device_id, sysfs_max_freq_mhz, XeBackend};
 use crate::xe_direct::{XeDevice, XeDeviceInfo};
 use crate::zebin_pack::{intel_gpu_arch, resolve_pack_path_for_arch, PackPayloadKind, ZebinPack};
 
@@ -433,39 +435,58 @@ fn ze_query_vec<T: Clone>(
 }
 
 impl L0Context {
-    /// Open the first GPU with the backend selected by `XEDEEK_GPU_BACKEND` (default `Auto`).
+    /// Open the selected GPU with the backend from `XEDEEK_GPU_BACKEND` (default `Auto`) and
+    /// device from `--device` / `XEDEEK_GPU_DEVICE` (default `Auto`, preferring discrete Arc GPUs).
     pub fn new() -> L0Result<Self> {
-        Self::new_with_backend(GpuBackendSelection::from_env()?)
+        Self::new_with_selection(
+            GpuBackendSelection::from_env()?,
+            &GpuDeviceSelection::effective()?,
+        )
     }
 
-    /// Open the first GPU with an explicit backend selection.
-    ///
-    /// `Auto` uses `XeDirect` (zero `dlopen` of `libze_loader.so.1`) when an `xe.ko` render node
-    /// exposes a supported arch with AOT kernels available, and otherwise falls back to Level
-    /// Zero, recording [`Self::backend_fallback_reason`]. `XeDirect` never falls back.
+    /// Open the effective GPU device with an explicit backend selection.
     pub fn new_with_backend(selection: GpuBackendSelection) -> L0Result<Self> {
+        Self::new_with_selection(selection, &GpuDeviceSelection::effective()?)
+    }
+
+    /// Open a GPU with explicit backend and device selections.
+    ///
+    /// `Auto` backend uses `XeDirect` (zero `dlopen` of `libze_loader.so.1`) when the selected
+    /// `xe.ko` render node exposes a supported arch with AOT kernels available, and otherwise
+    /// falls back to Level Zero for that same device selection, recording
+    /// [`Self::backend_fallback_reason`]. `XeDirect` never falls back, and explicit invalid
+    /// device selections (`Index`/`RenderNode`) fail immediately instead of falling back to GPU 0.
+    pub fn new_with_selection(
+        selection: GpuBackendSelection,
+        device_selection: &GpuDeviceSelection,
+    ) -> L0Result<Self> {
         match selection {
-            GpuBackendSelection::LevelZero => Self::with_device_index(0),
+            GpuBackendSelection::LevelZero => {
+                Self::from_lib(ZeLib::load_default()?, device_selection, None)
+            }
             GpuBackendSelection::XeDirect => {
-                Self::open_xe_direct(false).map_err(|(reason, err)| {
+                Self::open_xe_direct(false, device_selection).map_err(|(reason, err)| {
                     L0Error::InvalidArgument(format!(
                         "{GPU_BACKEND_ENV_VAR}=xe_direct unavailable ({reason}): {err}"
                     ))
                 })
             }
-            GpuBackendSelection::Auto => Self::open_xe_direct(true)
-                .or_else(|(reason, _)| Self::from_lib(ZeLib::load_default()?, 0, Some(reason))),
+            GpuBackendSelection::Auto => match Self::open_xe_direct(true, device_selection) {
+                Ok(ctx) => Ok(ctx),
+                Err(("invalid_device", err)) => Err(err),
+                Err((reason, _)) => {
+                    Self::from_lib(ZeLib::load_default()?, device_selection, Some(reason))
+                }
+            },
         }
     }
 
     /// `auto` additionally requires a hardware-validated arch and AOT kernels.
-    fn open_xe_direct(auto: bool) -> Result<Self, (&'static str, L0Error)> {
-        let node = find_xe_render_node().map_err(|reason| {
-            (
-                reason,
-                L0Error::InvalidArgument("no Intel render node bound to xe.ko".into()),
-            )
-        })?;
+    fn open_xe_direct(
+        auto: bool,
+        device_selection: &GpuDeviceSelection,
+    ) -> Result<Self, (&'static str, L0Error)> {
+        let node = find_xe_render_node_for(device_selection)?;
         if let Some(dev_id) = sysfs_device_id(&node) {
             Self::validate_xe_direct_arch(dev_id, auto)?;
         }
@@ -543,11 +564,6 @@ impl L0Context {
         }
     }
 
-    /// Initialize Level Zero via `libze_loader.so.1` and open the GPU at `device_index`.
-    pub(crate) fn with_device_index(device_index: usize) -> L0Result<Self> {
-        Self::from_lib(ZeLib::load_default()?, device_index, None)
-    }
-
     /// Backend driving this context.
     #[must_use]
     pub fn active_backend(&self) -> ActiveGpuBackend {
@@ -584,7 +600,7 @@ impl L0Context {
 
     fn from_lib(
         lib: ZeLib,
-        device_index: usize,
+        device_selection: &GpuDeviceSelection,
         fallback_reason: Option<&'static str>,
     ) -> L0Result<Self> {
         // SAFETY: `zeInit` initializes the Level Zero loader/drivers for GPU devices.
@@ -615,10 +631,13 @@ impl L0Context {
             }
         }
 
-        let (driver, device, info) = gpu_devices
-            .into_iter()
-            .nth(device_index)
-            .ok_or(L0Error::NoGpuDevice)?;
+        let device_keys: Vec<(u32, u32, u64)> = gpu_devices
+            .iter()
+            .map(|(_, _, info)| (info.vendor_id, info.device_id, info.total_vram_bytes))
+            .collect();
+        let drm_candidates = enumerate_intel_drm_devices();
+        let chosen_idx = select_level_zero_index(&device_keys, device_selection, &drm_candidates)?;
+        let (driver, device, info) = gpu_devices.swap_remove(chosen_idx);
         let ordinals = discover_queue_ordinals(&lib, device)?;
         let desc = ze_context_desc_t {
             stype: ZE_STRUCTURE_TYPE_CONTEXT_DESC,

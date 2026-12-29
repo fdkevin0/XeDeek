@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -229,38 +229,6 @@ impl XeModuleImage {
     pub(crate) fn kernel(&self, name: &str) -> Option<&Arc<LoadedKernel>> {
         self.kernels.get(name)
     }
-}
-
-/// Short diagnostic reason recorded when `Auto` backend selection falls back to Level Zero.
-pub(crate) type FallbackReason = &'static str;
-
-/// Find the first Intel render node bound to `xe.ko` via sysfs (`/sys/class/drm/renderD*`).
-pub(crate) fn find_xe_render_node() -> Result<PathBuf, FallbackReason> {
-    let mut nodes: Vec<String> = fs::read_dir("/dev/dri")
-        .map_err(|_| "no_render_node")?
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|name| name.starts_with("renderD"))
-        .collect();
-    nodes.sort();
-    let mut reason = "no_render_node";
-    for name in nodes {
-        let sys = Path::new("/sys/class/drm").join(&name).join("device");
-        let vendor = fs::read_to_string(sys.join("vendor")).unwrap_or_default();
-        if vendor.trim() != "0x8086" {
-            continue;
-        }
-        let driver = fs::read_link(sys.join("driver")).ok();
-        match driver
-            .as_deref()
-            .and_then(Path::file_name)
-            .and_then(|n| n.to_str())
-        {
-            Some("xe") => return Ok(Path::new("/dev/dri").join(name)),
-            Some("i915") => reason = "i915",
-            _ => {}
-        }
-    }
-    Err(reason)
 }
 
 /// Best-effort PCI device ID from `xe.ko` sysfs (`None` if unreadable).

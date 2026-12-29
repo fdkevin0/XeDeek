@@ -253,6 +253,9 @@ pub struct DaemonRunArgs {
     /// Enable zero-Host-USM direct-to-NVMe cold KV spilling by default (`0 B` Host-USM KV cache).
     #[arg(long)]
     pub zero_host_kv: bool,
+    /// Target Intel GPU device (`auto`, numeric index like `0`/`1`, or render node like `/dev/dri/renderD129`; overrides `XEDEEK_GPU_DEVICE`).
+    #[arg(long, value_name = "INDEX|PATH")]
+    pub device: Option<String>,
     /// Optional default `DC-Box` sparse KV flags (`--dc-box`, `--dc-box-min-ctx`, `--dc-box-top-k`).
     #[command(flatten)]
     pub dc_box: DcBoxCliArgs,
@@ -459,6 +462,9 @@ pub struct BenchArgs {
     /// Enable zero-Host-USM direct-to-NVMe cold KV spilling (`0 B` Host-USM KV cache).
     #[arg(long)]
     pub zero_host_kv: bool,
+    /// Target Intel GPU device (`auto`, numeric index like `0`/`1`, or render node like `/dev/dri/renderD129`; overrides `XEDEEK_GPU_DEVICE`).
+    #[arg(long, value_name = "INDEX|PATH")]
+    pub device: Option<String>,
     /// Optional `DC-Box` sparse KV overrides (`--dc-box`, `--dc-box-min-ctx`, `--dc-box-top-k`).
     #[command(flatten)]
     pub dc_box: DcBoxCliArgs,
@@ -605,6 +611,9 @@ pub struct DoctorArgs {
     /// Run `--tune` even when the daemon currently has a model loaded on GPU.
     #[arg(long)]
     pub force: bool,
+    /// Target Intel GPU device (`auto`, numeric index like `0`/`1`, or render node like `/dev/dri/renderD129`; overrides `XEDEEK_GPU_DEVICE`).
+    #[arg(long, value_name = "INDEX|PATH")]
+    pub device: Option<String>,
 }
 
 /// Arguments for `xedeek qualify`.
@@ -645,6 +654,25 @@ pub struct RunnerArgs {
     /// Use the deterministic mock engine instead of Level Zero GPU hardware.
     #[arg(long)]
     pub mock_engine: bool,
+    /// Target Intel GPU device (`auto`, numeric index like `0`/`1`, or render node like `/dev/dri/renderD129`; overrides `XEDEEK_GPU_DEVICE`).
+    #[arg(long, value_name = "INDEX|PATH")]
+    pub device: Option<String>,
+}
+
+/// Validates an optional `--device` CLI flag (or `XEDEEK_GPU_DEVICE` env var) and registers it
+/// as the process-wide default [`xedeek_gpu::GpuDeviceSelection`].
+pub fn apply_cli_gpu_device(raw: Option<&str>) -> Result<Option<String>> {
+    let parsed = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(val) => xedeek_gpu::GpuDeviceSelection::parse(val)
+            .map_err(|e| anyhow::anyhow!("invalid --device `{val}`: {e}"))?,
+        None => xedeek_gpu::GpuDeviceSelection::from_env()
+            .map_err(|e| anyhow::anyhow!("invalid {}: {e}", xedeek_gpu::GPU_DEVICE_ENV_VAR))?,
+    };
+    let forwarded = parsed.as_cli_arg();
+    if forwarded.is_some() {
+        xedeek_gpu::set_default_gpu_device_selection(Some(parsed));
+    }
+    Ok(forwarded)
 }
 
 /// Parses a human duration string (`"30m"`, `"1h"`, `"1h 30m"`, `"1m30s"`, `"90s"`, `"45"`, `"0"`)
@@ -936,5 +964,53 @@ mod tests {
             "invalid"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn parses_gpu_device_flag_across_daemon_bench_doctor_and_runner() {
+        let Command::Daemon {
+            action: DaemonAction::Run(run_args),
+        } = Cli::try_parse_from(["xedeek", "daemon", "run", "--device", "/dev/dri/renderD129"])
+            .expect("daemon run --device")
+            .command
+        else {
+            panic!("expected Daemon::Run");
+        };
+        assert_eq!(run_args.device.as_deref(), Some("/dev/dri/renderD129"));
+
+        let Command::Bench(bench_args) =
+            Cli::try_parse_from(["xedeek", "bench", "qwen4", "--device", "1"])
+                .expect("bench --device")
+                .command
+        else {
+            panic!("expected Bench");
+        };
+        assert_eq!(bench_args.device.as_deref(), Some("1"));
+
+        let Command::Doctor(doc_args) =
+            Cli::try_parse_from(["xedeek", "doctor", "--device", "renderD128"])
+                .expect("doctor --device")
+                .command
+        else {
+            panic!("expected Doctor");
+        };
+        assert_eq!(doc_args.device.as_deref(), Some("renderD128"));
+
+        let Command::Runner(runner_args) = Cli::try_parse_from([
+            "xedeek",
+            "__runner",
+            "--socket",
+            "/tmp/r.sock",
+            "--model-id",
+            "m",
+            "--device",
+            "0",
+        ])
+        .expect("__runner --device")
+        .command
+        else {
+            panic!("expected Runner");
+        };
+        assert_eq!(runner_args.device.as_deref(), Some("0"));
     }
 }

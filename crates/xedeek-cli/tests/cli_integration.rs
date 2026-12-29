@@ -205,7 +205,8 @@ fn cli_parses_v2_subcommands_and_rejects_legacy_flat_flags() {
         doctor.command,
         Command::Doctor(DoctorArgs {
             tune: true,
-            force: true
+            force: true,
+            device: None,
         })
     ));
     assert!(matches!(

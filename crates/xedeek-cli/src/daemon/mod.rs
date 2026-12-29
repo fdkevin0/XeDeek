@@ -21,7 +21,7 @@ use xedeek_server::{
 };
 use xedeek_sys::XdgPaths;
 
-use crate::cli::{DaemonRunArgs, DcBoxCliArgs};
+use crate::cli::{apply_cli_gpu_device, DaemonRunArgs, DcBoxCliArgs};
 use crate::runner::{ensure_runtime_dir_0700, ProcessRunnerBackend};
 
 /// Handle to a running daemon supervisor instance (used by CLI and Tier 1 integration tests).
@@ -63,11 +63,32 @@ impl DaemonHandle {
 /// Starts the daemon supervisor with explicit [`DaemonConfig`], [`ModelRegistry`],
 /// [`XdgPaths`], runner executable path, and [`ConfigLoader`].
 pub async fn start_daemon_supervisor(
+    daemon_cfg: DaemonConfig,
+    registry: ModelRegistry,
+    xdg: XdgPaths,
+    exe_path: PathBuf,
+    mock_engine: bool,
+    config_loader: ConfigLoader,
+) -> Result<DaemonHandle> {
+    start_daemon_supervisor_with_device(
+        daemon_cfg,
+        registry,
+        xdg,
+        exe_path,
+        mock_engine,
+        None,
+        config_loader,
+    )
+    .await
+}
+
+async fn start_daemon_supervisor_with_device(
     mut daemon_cfg: DaemonConfig,
     registry: ModelRegistry,
     xdg: XdgPaths,
     exe_path: PathBuf,
     mock_engine: bool,
+    device: Option<String>,
     config_loader: ConfigLoader,
 ) -> Result<DaemonHandle> {
     ensure_runtime_dir_0700(&xdg.runtime_dir).with_context(|| {
@@ -94,11 +115,8 @@ pub async fn start_daemon_supervisor(
         )
     })?;
 
-    let backend = Arc::new(ProcessRunnerBackend::new(
-        exe_path,
-        xdg.clone(),
-        mock_engine,
-    ));
+    let backend =
+        Arc::new(ProcessRunnerBackend::new(exe_path, xdg.clone(), mock_engine).with_device(device));
     let (state, actor_task) =
         DaemonState::start_with_xdg(daemon_cfg, registry, xdg, backend, config_loader);
 
@@ -158,6 +176,7 @@ fn config_loader_for(
 
 /// Runs `xedeek daemon run` in the foreground until `SIGINT` or `SIGTERM`.
 pub async fn run_daemon_foreground(args: &DaemonRunArgs) -> Result<()> {
+    let forwarded_device = apply_cli_gpu_device(args.device.as_deref())?;
     let _ = args.dc_box.override_config()?;
     let xdg = XdgPaths::from_env();
     let config_loader =
@@ -168,12 +187,13 @@ pub async fn run_daemon_foreground(args: &DaemonRunArgs) -> Result<()> {
     let default_model = daemon_cfg.default_model.clone();
     let exe_path = std::env::current_exe().context("failed to locate current xedeek executable")?;
 
-    let handle = start_daemon_supervisor(
+    let handle = start_daemon_supervisor_with_device(
         daemon_cfg,
         registry,
         xdg,
         exe_path,
         args.mock_engine,
+        forwarded_device,
         config_loader,
     )
     .await?;

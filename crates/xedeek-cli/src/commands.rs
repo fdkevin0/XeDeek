@@ -19,8 +19,8 @@ use crate::bench::{
     run_bench_serve, BenchConfig, BenchOutputFormat, BenchServeConfig,
 };
 use crate::cli::{
-    parse_duration_secs, BenchArgs, BenchServeArgs, BenchSubcommand, ChatArgs, DoctorArgs,
-    QualifyArgs, UnloadArgs, UseArgs,
+    apply_cli_gpu_device, parse_duration_secs, BenchArgs, BenchServeArgs, BenchSubcommand,
+    ChatArgs, DoctorArgs, QualifyArgs, UnloadArgs, UseArgs,
 };
 use crate::client::{send_chat_completion, ChatOutcome, DaemonControlClient, HttpDaemonClient};
 use crate::doctor::{format_doctor_report, run_doctor};
@@ -481,6 +481,7 @@ pub async fn cmd_bench(args: &BenchArgs, json: bool, xdg: &XdgPaths) -> Result<(
     let Some(ref model_arg) = args.model else {
         bail!("missing <MODEL> argument (or run `xedeek bench serve --model <MODEL>` for online serving benchmarks)");
     };
+    let _ = apply_cli_gpu_device(args.device.as_deref())?;
     if args.repetitions == 0 {
         bail!("--repetitions must be >= 1");
     }
@@ -601,8 +602,9 @@ pub async fn cmd_bench_serve(args: &BenchServeArgs, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Executes `xedeek doctor [--tune] [--force]`.
+/// Executes `xedeek doctor [--tune] [--force] [--device <INDEX|PATH>]`.
 pub async fn cmd_doctor(args: &DoctorArgs, json: bool, xdg: &XdgPaths) -> Result<()> {
+    let _ = apply_cli_gpu_device(args.device.as_deref())?;
     let report = run_doctor(args, xdg).await?;
     emit_json_or_text(&report, json, format_doctor_report)
 }

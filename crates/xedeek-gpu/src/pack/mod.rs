@@ -3,6 +3,7 @@
 //!
 //! Strict internal DAG (zero cycles): `unit` <- `zebin_pack` <- `fat_binary` <- `discovery`.
 
+pub(crate) mod device_select;
 pub(crate) mod discovery;
 pub(crate) mod fat_binary;
 pub(crate) mod hazard;

@@ -66,7 +66,7 @@ pub(crate) use catalog::hot_kernels;
 pub(crate) use catalog::spirv_cache;
 pub(crate) use module::launch_args;
 pub(crate) use ops_common::{dispatch_kernel, dispatch_pod};
-pub(crate) use pack::{discovery, fat_binary, hazard, unit, zebin, zebin_pack};
+pub(crate) use pack::{device_select, discovery, fat_binary, hazard, unit, zebin, zebin_pack};
 
 pub use attn_ops::{AttnGateType, AttnKernels, KvQuantMode, PagedKvBufs};
 pub use catalog::mock::{MockMemoryRange, RecordedLaunch, RecordingComputeSink};
@@ -79,6 +79,10 @@ pub use context::{
     aot_kernel_source_available, xe_direct_supports_arch, xe_direct_supports_arch_auto,
     ActiveGpuBackend, DeviceInfo, DriverExtension, DriverGraphCaps, GpuBackendSelection, L0Context,
     QueueOrdinals,
+};
+pub use device_select::{
+    enumerate_intel_drm_devices, enumerate_intel_drm_devices_in, select_intel_drm_device,
+    set_default_gpu_device_selection, DrmGpuCandidate, GpuDeviceSelection, GPU_DEVICE_ENV_VAR,
 };
 pub use dflash2_ops::{
     Dflash2FusedConvProjPrepArgs, Dflash2Kernels, Dflash2SelectorGatesArgs,

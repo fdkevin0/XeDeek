@@ -25,7 +25,7 @@ use xedeek_server::{
 };
 use xedeek_sys::XdgPaths;
 
-use crate::cli::RunnerArgs;
+use crate::cli::{apply_cli_gpu_device, RunnerArgs};
 use crate::engine::{
     apply_spec_override, load_tokenizer_for_spec, session_config_from_spec, DefaultEngineBuilder,
 };
@@ -60,6 +60,7 @@ pub struct ProcessRunnerBackend {
     exe_path: PathBuf,
     xdg: XdgPaths,
     mock_engine: bool,
+    device: Option<String>,
     startup_timeout: Duration,
 }
 
@@ -71,8 +72,16 @@ impl ProcessRunnerBackend {
             exe_path: exe_path.into(),
             xdg,
             mock_engine,
+            device: None,
             startup_timeout: DEFAULT_RUNNER_STARTUP_TIMEOUT,
         }
+    }
+
+    /// Configures an explicit GPU device selector forwarded to `xedeek __runner --device`.
+    #[must_use]
+    pub fn with_device(mut self, device: Option<String>) -> Self {
+        self.device = device;
+        self
     }
 
     /// Overrides the maximum duration to wait for `/internal/ready` before killing the runner.
@@ -118,6 +127,9 @@ impl ProcessRunnerBackend {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
+        if let Some(ref dev) = self.device {
+            cmd.arg("--device").arg(dev);
+        }
         if self.mock_engine {
             cmd.arg("--mock-engine")
                 .env_clear()
@@ -326,6 +338,7 @@ impl RunnerBackend for ProcessRunnerBackend {
 /// then hands `stdin` to a dedicated EOF orphan-guard thread so if the parent supervisor
 /// dies (even via `SIGKILL`), this runner exits immediately and releases GPU VRAM.
 pub async fn run_runner_subprocess(args: &RunnerArgs) -> Result<()> {
+    let _ = apply_cli_gpu_device(args.device.as_deref())?;
     let mut launch_line = String::new();
     let read_bytes = std::io::stdin()
         .lock()
