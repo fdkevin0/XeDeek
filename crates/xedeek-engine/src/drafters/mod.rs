@@ -1,7 +1,6 @@
-//! Standalone speculative drafter runtimes (`DFlash2` and `EAGLE-3`).
+//! Speculative drafter runtimes (`DFlash2`, `EAGLE-3`, and embedded `MTP`).
 
 pub(crate) mod dflash2;
 pub(crate) mod eagle3;
-pub(crate) mod eagle3_spec {
-    pub(crate) use super::eagle3::{Eagle3PrefillResult, Eagle3Target};
-}
+pub(crate) mod eagle3_compiled;
+pub(crate) mod mtp;

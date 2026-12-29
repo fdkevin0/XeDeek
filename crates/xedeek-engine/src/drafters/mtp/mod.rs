@@ -15,8 +15,8 @@ use self::runner::{
     EmbeddedMtpRunner, MtpDraftOutput, MtpReadoutMode, MtpTargetHcSrc, MTP_MAX_DRAFT_K,
 };
 use crate::causal_target::{
-    AdaptiveKMode, CausalTarget, CustomSpecRunOutcome, CustomSpecRunner, SpecContinuation,
-    SpecDecodeConfig, SpeculativeStats,
+    AdaptiveKMode, CausalTarget, CustomSpecRunOutcome, CustomSpecRunner, SpecDecodeConfig,
+    SpeculativeStats,
 };
 use crate::lm_head::BatchLmOut;
 use crate::models::compiled::ops::dhc_exec::SingleTokenDecodeOpts;
@@ -25,11 +25,10 @@ use crate::models::compiled::CompiledEngine;
 use crate::prefix_cache::store::StagedSnapshot;
 use crate::spec_driver::{
     copy_recent_window, ms_since, prefill_tail_len, run_draft_backend,
-    run_draft_backend_interruptible, run_spec_loop_auto, sample_mtp_topk_draft, sample_or_argmax,
-    CommitAccounting, CoupledSampler, CoupledSamplingMode, DraftBackend, DraftPrefillOutcome,
-    DraftRoundCtx, DraftRunReq, DraftStepDecision, DraftedBurst, MtpAdaptiveKController,
-    MtpDraftSession, RoundReport, SpecIndexes, SpecLoopOutcome, SpecLoopState, SpecSession,
-    VerifyCommit,
+    run_draft_backend_interruptible, sample_mtp_topk_draft, sample_or_argmax, CommitAccounting,
+    CoupledSampler, DraftBackend, DraftPrefillOutcome, DraftRoundCtx, DraftRunReq,
+    DraftStepDecision, DraftedBurst, MtpAdaptiveKController, MtpDraftSession, RoundReport,
+    SpecIndexes, SpecSession, VerifyCommit,
 };
 use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
@@ -647,56 +646,6 @@ impl CustomSpecRunner<CompiledEngine> for SpeculativeDecoder {
             on_batch,
             should_yield,
         )
-    }
-
-    fn resume_slot0(
-        &mut self,
-        target: &mut CompiledEngine,
-        cont: &mut SpecContinuation,
-        req: &GenerateRequest,
-        max_gen: usize,
-        on_batch: &mut dyn FnMut(&[i32]) -> bool,
-        should_yield: &mut dyn FnMut() -> bool,
-    ) -> Result<bool, EngineError> {
-        self.mtp.reset_context(false);
-        self.mtp_ctrl.reset_for_request();
-        self.vws.ensure_allocated(target)?;
-        let mut backend = self.make_backend(target, &req.sampling, true);
-        let mut coupled = cont.sampler.is_some().then(|| {
-            CoupledSampler::new(
-                req.sampling.clone(),
-                CoupledSamplingMode::GumbelMax,
-                &cont.recent,
-            )
-        });
-        let t_dec = Instant::now();
-        let loop_state = SpecLoopState {
-            cur_tok: cont.cur_tok,
-            cur_pos: cont.cur_pos,
-            max_gen,
-            stops: req.stop_tokens(),
-            sampler: None,
-            recent: &mut cont.recent,
-            generated: &mut cont.generated,
-            stats: &mut cont.stats,
-        };
-        let (out, y_tok, y_pos) = run_spec_loop_auto(
-            &mut backend,
-            &mut SpecIndexes::disabled(),
-            loop_state,
-            coupled.as_mut(),
-            on_batch,
-            should_yield,
-        )?;
-        backend.model.wait_pending_moe_promo()?;
-        cont.stats.decode_ms += ms_since(t_dec);
-        if out == SpecLoopOutcome::Yielded {
-            (cont.cur_tok, cont.cur_pos, cont.t_dec) = (y_tok, y_pos, Instant::now());
-            Ok(true)
-        } else {
-            target.record_recent_prompt(&req.prompt_ids, &[]);
-            Ok(false)
-        }
     }
 }
 

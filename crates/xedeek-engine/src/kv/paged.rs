@@ -252,6 +252,7 @@ struct SlotKvMeta {
     synced_pages: usize,
 }
 
+/// Shared multi-slot physical KV page allocator (`0..max_slots`) backing paged L1 KV caches.
 #[derive(Debug, Clone)]
 pub struct MultiSlotPagePool {
     per_slot_max_pages: usize,
@@ -260,6 +261,7 @@ pub struct MultiSlotPagePool {
 }
 
 impl MultiSlotPagePool {
+    /// Creates a physical page pool with `max_pages` shared pages and `per_slot_max_pages` cap per slot.
     pub fn new(
         max_pages: usize,
         per_slot_max_pages: usize,
@@ -279,19 +281,29 @@ impl MultiSlotPagePool {
         })
     }
 
+    /// Maximum number of concurrent slots managed by this pool.
+    #[must_use]
     pub fn max_slots(&self) -> usize {
         self.slots.len()
     }
+    /// Number of currently unallocated physical pages.
+    #[must_use]
     pub fn free_pages(&self) -> usize {
         self.free_pages.len()
     }
+    /// Logical token count currently allocated on `slot`.
+    #[must_use]
     pub fn allocated_tokens(&self, slot: usize) -> usize {
         self.slots.get(slot).map_or(0, |m| m.allocated_tokens)
     }
+    /// Active logical-to-physical page mapping slice for `slot`.
+    #[must_use]
     pub fn page_table(&self, slot: usize) -> &[i32] {
         self.slots.get(slot).map_or(&[], |m| &m.page_table)
     }
 
+    /// Returns `true` when `slot` can fit `n` total logical tokens within remaining free pages.
+    #[must_use]
     pub fn can_fit_tokens(&self, slot: usize, n: usize) -> bool {
         self.slots.get(slot).is_some_and(|m| {
             let need = n.div_ceil(KV_PAGE_TOKENS);
@@ -300,6 +312,7 @@ impl MultiSlotPagePool {
         })
     }
 
+    /// Ensures physical pages exist on `slot` for at least `n` logical tokens.
     pub fn ensure_tokens(&mut self, slot: usize, n: usize) -> Result<usize, KvError> {
         let meta = self
             .slots
@@ -325,6 +338,7 @@ impl MultiSlotPagePool {
         Ok(meta.page_table.len())
     }
 
+    /// Truncates `slot` to `valid_tokens`, returning freed tail pages to the shared free list.
     pub fn truncate_to_tokens(&mut self, slot: usize, valid_tokens: usize) {
         if let Some(m) = self.slots.get_mut(slot) {
             let keep = valid_tokens.div_ceil(KV_PAGE_TOKENS);
@@ -336,6 +350,7 @@ impl MultiSlotPagePool {
         }
     }
 
+    /// Reclaims all physical pages held by `slot` and resets its logical length to `0`.
     pub fn reset_slot(&mut self, slot: usize) {
         if let Some(m) = self.slots.get_mut(slot) {
             self.free_pages.append(&mut m.page_table);

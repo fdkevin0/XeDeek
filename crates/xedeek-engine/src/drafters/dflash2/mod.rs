@@ -10,4 +10,4 @@ pub mod runner;
 pub(crate) mod spec;
 
 pub use runner::DFlash2Runner;
-pub(crate) use spec::DFlash2SpecRunner;
+pub(crate) use spec::{load_compiled_with_dflash2, DFlash2SpecRunner};

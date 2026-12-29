@@ -674,7 +674,7 @@ impl CompiledEngine {
                 slots: vec![CompiledSlotState::default(); max_slots], last_slot_argmax: vec![None; max_slots],
                 gdp_ckpt_len: 0, gdp_ckpt_bytes: Vec::new(), mtp_ckpt_len: 0, mtp_ckpt_h_last: Vec::new()),
             prefix_cache: None,
-            spec: args!(CompiledSpecState; eagle3: None, mtp: parts.mtp, aux: AuxCaptureBuf::new(),
+            spec: args!(CompiledSpecState; mtp: parts.mtp, aux: AuxCaptureBuf::new(),
                 gdn_rollback: None, last_verify_pos_start: 0, last_verify_m: 0),
             slot_multimodal: (0..max_slots).map(|_| None).collect(),
             step_bytes: parts.step_bytes, step_tracker: EngineStepTracker::default(),

@@ -1,26 +1,25 @@
-//! Speculative decoding hooks (`DFlash2`, `EAGLE-3`, and embedded Depth-3 MoE `MTP`)
+//! Speculative decoding hooks (`DFlash2` target ref and embedded Depth-3 MoE `MTP`)
 //! for [`super::CompiledEngine`].
 
-use std::path::Path;
 use std::time::Instant;
 
-use xedeek_gpu::MiscKernels;
+use xedeek_core::quant::kv_q4::KvQuantMode;
+use xedeek_core::{ModelConfig, TensorDType};
+use xedeek_gpu::{
+    DevBufRef, ImmediateList, KernelCatalog, L0Context, MiscKernels, PinnedHostBuffer,
+};
 use xedeek_runtime::api::GenerateRequest;
 use xedeek_runtime::sampler::TokenSampler;
 
 use crate::causal_target::{
-    CustomSpecOutput, DFlashTargetRef, DevSlice, PrefixRestore, SpecDecodeConfig, SpeculativeStats,
-    MAX_VERIFY_M,
+    CustomSpecOutput, DFlashTargetRef, DevSlice, PrefixRestore, SpeculativeStats, MAX_VERIFY_M,
 };
-use crate::drafters::dflash2::DFlash2Runner;
-use crate::drafters::eagle3::{Eagle3Drafter, Eagle3Exec, EAGLE_CHUNK_M};
-use crate::drafters::eagle3_spec::{Eagle3PrefillResult, Eagle3Target};
 use crate::kv::nvme_cache::{save_device_segments, SegmentSrc};
 use crate::kv::KV_PAGE_TOKENS;
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::model_loader::stage_embed_to_dev;
 use crate::models::causal::rmsnorm_f16_typed;
-use crate::moe::{MoeGpuCtx, MoePass, SplitRoutedStep};
+use crate::moe::{MoeGpuCtx, SplitRoutedStep};
 use crate::policy::PromptLookupIndex;
 use crate::spec_driver::{
     copy_recent_window, initial_recent, ms_since, run_spec_loop_auto, sample_mtp_topk_draft,
@@ -35,8 +34,8 @@ use super::ops::ffn::{
     dispatch_latent_finish_post, dispatch_latent_route_kernels, dispatch_latent_shared_raw,
 };
 use super::{
-    args, compiled_split_moe_scratch, CompiledEngine, CompiledKvStore, CompiledLoadOptions,
-    EmbeddedMtpState, MtpDeviceWeights, NemoChonkMtpOutput, NEMOCHONK_MTP_MAX_K,
+    args, compiled_split_moe_scratch, CompiledEngine, EmbeddedMtpState, MtpDeviceWeights,
+    NemoChonkMtpOutput, NEMOCHONK_MTP_MAX_K,
 };
 
 macro_rules! dsa_env {
@@ -45,72 +44,16 @@ macro_rules! dsa_env {
     };
 }
 
-// --- External DFlash2 & EAGLE-3 drafters ---
+// --- External DFlash2 & EAGLE-3 target hooks (zero drafters imports) ---
+
+pub(crate) type Eagle3AuxExec<'a> = (
+    DevBufRef<'a, u16>,
+    &'a [u8],
+    &'a KernelCatalog,
+    &'a mut ImmediateList,
+);
 
 impl CompiledEngine {
-    pub(crate) fn load_with_dflash2(
-        model_path: &Path,
-        draft_path: &Path,
-        opts: &CompiledLoadOptions,
-    ) -> Result<(Self, DFlash2Runner), EngineError> {
-        xedeek_model_io::precision::require_w4_draft(opts.weight_precision)?;
-        let mut t = Self::load(model_path, opts)?;
-        let lm_dt = t.lm_head_mut()?.dtype();
-        let ctx = t.runtime.context().clone();
-        let d2 = DFlash2Runner::load_with_ctx_and_target(
-            &ctx,
-            t.runtime.compute()?,
-            draft_path,
-            Some((model_path, lm_dt)),
-            t.max_ctx,
-        )?;
-        if d2.config().hidden_size != t.cfg.hidden_size {
-            return Err(EngineError::Runtime("DFlash2 hidden_size mismatch".into()));
-        }
-        Ok((t, d2))
-    }
-
-    pub(crate) fn load_with_eagle3(
-        model_path: &Path,
-        draft_path: &Path,
-        opts: &CompiledLoadOptions,
-        spec_cfg: SpecDecodeConfig,
-    ) -> Result<Self, EngineError> {
-        if !(1..=7).contains(&spec_cfg.draft_k) {
-            return Err(EngineError::InvalidInput(format!(
-                "EAGLE-3 draft_k must be in 1..=7 (got {})",
-                spec_cfg.draft_k
-            )));
-        }
-        xedeek_model_io::precision::require_w4_draft(opts.weight_precision)?;
-        let mut t = Self::load(model_path, opts)?;
-        let ctx = t.runtime.context().clone();
-        let e = Eagle3Drafter::load(
-            &ctx,
-            t.runtime.compute()?,
-            draft_path,
-            &t.cfg,
-            t.max_ctx,
-            opts.kv_quant,
-        )?;
-        let fp = format!(
-            "qwen3-eagle3|target={}|draft={}|kv={:?}|ctx={}",
-            t.hf_fingerprint,
-            e.fingerprint(),
-            opts.kv_quant,
-            e.max_ctx
-        );
-        let eagle_nvme = t.prefix_cache.as_ref().map_or_else(
-            || t.cache.nvme_cache.with_fingerprint(fp.clone()),
-            |pc| pc.with_nvme_fingerprint(fp.clone()),
-        );
-        if eagle_nvme.enabled() && t.cache.h_nvme_stage.is_none() {
-            t.cache.h_nvme_stage = Some(t.runtime.alloc_pinned_aligned(16 * 1024 * 1024)?);
-        }
-        (t.cache.eagle3_nvme, t.spec.eagle3) = (Some(eagle_nvme), Some(Box::new((e, spec_cfg))));
-        Ok(t)
-    }
-
     pub(crate) fn dflash_target_ref(&mut self) -> Option<DFlashTargetRef<'_>> {
         let lm = self.lm_head.as_ref()?;
         Some(args!(DFlashTargetRef;
@@ -119,29 +62,135 @@ impl CompiledEngine {
             logits_f32_scratch: Some(lm.logits_f32_addr()), aux_hidden: self.spec.aux.as_f16_ref().ok()))
     }
 
-    fn restore_eagle_nvme(
+    pub(crate) fn drafter_load_ctx(
         &mut self,
-        eagle: &mut Eagle3Drafter,
+        want_lm_dtype: bool,
+    ) -> Result<
+        (
+            L0Context,
+            &mut ImmediateList,
+            ModelConfig,
+            usize,
+            Option<TensorDType>,
+        ),
+        EngineError,
+    > {
+        let lm_dt = if want_lm_dtype {
+            Some(self.lm_head_mut()?.dtype())
+        } else {
+            None
+        };
+        let (ctx, cfg, max_ctx) = (self.runtime.context().clone(), self.cfg, self.max_ctx);
+        Ok((ctx, self.runtime.compute()?, cfg, max_ctx, lm_dt))
+    }
+
+    pub(crate) fn init_eagle3_nvme_cache(
+        &mut self,
+        draft_fp: &str,
+        kv_quant: KvQuantMode,
+        draft_max_ctx: usize,
+    ) -> Result<(), EngineError> {
+        let fp = format!(
+            "qwen3-eagle3|target={}|draft={}|kv={kv_quant:?}|ctx={draft_max_ctx}",
+            self.hf_fingerprint, draft_fp
+        );
+        let eagle_nvme = self.prefix_cache.as_ref().map_or_else(
+            || self.cache.nvme_cache.with_fingerprint(fp.clone()),
+            |pc| pc.with_nvme_fingerprint(fp.clone()),
+        );
+        if eagle_nvme.enabled() && self.cache.h_nvme_stage.is_none() {
+            self.cache.h_nvme_stage = Some(self.runtime.alloc_pinned_aligned(16 * 1024 * 1024)?);
+        }
+        self.cache.eagle3_nvme = Some(eagle_nvme);
+        Ok(())
+    }
+
+    pub(crate) fn eagle3_exec_parts(
+        &mut self,
+    ) -> Result<(&[u8], &KernelCatalog, &mut ImmediateList), EngineError> {
+        Ok((
+            &self.embed_tokens_f16,
+            &self.catalog,
+            self.runtime.compute()?,
+        ))
+    }
+
+    pub(crate) fn eagle3_prefill_chunk_cap(&self, max_cap: usize) -> usize {
+        self.prefill_chunk_m.min(max_cap)
+    }
+
+    pub(crate) fn ensure_eagle3_aux(
+        &mut self,
+        cap: usize,
+        aux_layers: &[u32],
+    ) -> Result<(), EngineError> {
+        let ctx = self.runtime.context().clone();
+        self.spec.aux.ensure_allocated(
+            &ctx,
+            cap,
+            aux_layers,
+            self.cfg.hidden_size as usize,
+            self.cfg.num_hidden_layers as usize + 1,
+        )
+    }
+
+    pub(crate) fn eagle3_aux_addr(&self) -> u64 {
+        self.spec.aux.addr()
+    }
+
+    pub(crate) fn eagle3_aux_and_exec(&mut self) -> Result<Eagle3AuxExec<'_>, EngineError> {
+        let aux_ref = self.spec.aux.as_f16_ref()?;
+        Ok((
+            aux_ref,
+            &self.embed_tokens_f16,
+            &self.catalog,
+            self.runtime.compute()?,
+        ))
+    }
+
+    pub(crate) fn eagle3_truncate_paged_kv(&mut self, pos: usize) {
+        if let super::CompiledKvStore::Paged(kv) = &mut self.kv_store {
+            kv.truncate_to_tokens(pos);
+        }
+    }
+
+    pub(crate) fn eagle3_set_dc_box_frozen(&mut self, frozen: bool) {
+        if let Some(dc) = self.cache.dc_box.as_mut() {
+            dc.set_working_set_frozen(frozen);
+        }
+    }
+
+    pub(crate) fn restore_eagle3_nvme_with<F>(
+        &mut self,
         prompt_ids: &[i32],
-    ) -> Result<(usize, usize, f64), EngineError> {
-        let CompiledKvStore::Paged(kv) = &mut self.kv_store else {
+        eagle_kv_bpp: usize,
+        aux_row_bytes: usize,
+        restore_eagle: F,
+    ) -> Result<Option<(usize, usize, f64)>, EngineError>
+    where
+        F: FnOnce(
+            &[u8],
+            &KernelCatalog,
+            &mut ImmediateList,
+            &mut PinnedHostBuffer,
+            (usize, i32),
+            (&[u8], &[u8]),
+        ) -> Result<bool, EngineError>,
+    {
+        let super::CompiledKvStore::Paged(kv) = &mut self.kv_store else {
             return Err(EngineError::Runtime(
                 "EAGLE-3 requires PagedKvDevice".into(),
             ));
         };
-        let (t_bpp, e_bpp, b_aux) = (
-            kv.bytes_per_page(),
-            eagle.kv_bytes_per_page(),
-            eagle.aux_row_bytes(),
-        );
+        let t_bpp = kv.bytes_per_page();
         let loaded = self.cache.eagle3_nvme.as_ref().and_then(|c| {
             self.cache.h_nvme_stage.as_ref()?;
             c.find_and_load_segments(prompt_ids, prompt_ids.len().saturating_sub(1), true, |n| {
                 (n > 0 && n.is_multiple_of(KV_PAGE_TOKENS)).then(|| {
                     vec![
                         (n / KV_PAGE_TOKENS) * t_bpp,
-                        (n / KV_PAGE_TOKENS) * e_bpp,
-                        b_aux,
+                        (n / KV_PAGE_TOKENS) * eagle_kv_bpp,
+                        aux_row_bytes,
                     ]
                 })
             })
@@ -150,31 +199,35 @@ impl CompiledEngine {
             if let Some(segs) = loaded.segments() {
                 let (ct, list) = (loaded.token_count(), self.runtime.compute()?);
                 kv.restore_slot_pages_h2d(0, list, stage, ct, segs[0])?;
-                let mut exec = args!(Eagle3Exec; embed_mmap: &self.embed_tokens_f16, catalog: &self.catalog, list: list);
-                if eagle.restore_nvme_with_boundary(
-                    &mut exec,
+                if restore_eagle(
+                    &self.embed_tokens_f16,
+                    &self.catalog,
+                    list,
                     stage,
                     (ct, prompt_ids[ct]),
                     (segs[1], segs[2]),
                 )? {
-                    return Ok((ct, ct / KV_PAGE_TOKENS, loaded.elapsed_ms()));
+                    return Ok(Some((ct, ct / KV_PAGE_TOKENS, loaded.elapsed_ms())));
                 }
             }
         }
         kv.reset();
-        eagle.reset_kv();
-        Ok((0, 0, 0.0))
+        Ok(None)
     }
 
-    fn save_eagle_nvme(
+    pub(crate) fn save_eagle3_nvme_with<F>(
         &mut self,
-        eagle: &Eagle3Drafter,
         prompt_ids: &[i32],
         cached_blocks: usize,
         full_blocks: usize,
+        aux_row_bytes: usize,
         b_aux: &[u8],
-    ) -> Result<(), EngineError> {
-        let (Some(cache), Some(stage), CompiledKvStore::Paged(kv)) = (
+        capture_eagle_kv: F,
+    ) -> Result<(), EngineError>
+    where
+        F: FnOnce(&mut ImmediateList, &mut PinnedHostBuffer, usize) -> Result<Vec<u8>, EngineError>,
+    {
+        let (Some(cache), Some(stage), super::CompiledKvStore::Paged(kv)) = (
             self.cache.eagle3_nvme.as_ref(),
             self.cache.h_nvme_stage.as_mut(),
             &self.kv_store,
@@ -183,12 +236,12 @@ impl CompiledEngine {
         };
         let prefix = &prompt_ids[..full_blocks * KV_PAGE_TOKENS];
         if full_blocks <= cached_blocks
-            || b_aux.len() != eagle.aux_row_bytes()
+            || b_aux.len() != aux_row_bytes
             || !cache.can_store_exact(prefix, false)
         {
             return Ok(());
         }
-        let ekv = eagle.capture_kv_pages_d2h(self.runtime.compute()?, stage, prefix.len())?;
+        let ekv = capture_eagle_kv(self.runtime.compute()?, stage, prefix.len())?;
         let segs = [
             SegmentSrc::PagedKv {
                 kv,
@@ -199,131 +252,6 @@ impl CompiledEngine {
             SegmentSrc::HostBytes(b_aux),
         ];
         save_device_segments(cache, &mut self.runtime, stage, prefix, None, &segs)
-    }
-}
-
-impl Eagle3Target for CompiledEngine {
-    fn eagle3_max_ctx(&self) -> usize {
-        self.max_ctx
-    }
-    fn eagle3_exec(&mut self) -> Result<Eagle3Exec<'_>, EngineError> {
-        Ok(
-            args!(Eagle3Exec; embed_mmap: &self.embed_tokens_f16, catalog: &self.catalog, list: self.runtime.compute()?),
-        )
-    }
-    fn eagle3_truncate_kv(&mut self, pos: usize) {
-        if let CompiledKvStore::Paged(kv) = &mut self.kv_store {
-            kv.truncate_to_tokens(pos);
-        }
-    }
-    fn eagle3_prefill(
-        &mut self,
-        eagle: &mut Eagle3Drafter,
-        prompt_ids: &[i32],
-        aux_layers: &[u32],
-        greedy: bool,
-    ) -> Result<Eagle3PrefillResult, EngineError> {
-        let (aux_row_bytes, tp0) = (eagle.aux_row_bytes(), Instant::now());
-        let (cached_tokens, cached_blocks, restore_ms) =
-            self.restore_eagle_nvme(eagle, prompt_ids)?;
-        let (ctx, cap) = (
-            self.runtime.context().clone(),
-            self.prefill_chunk_m.min(EAGLE_CHUNK_M),
-        );
-        self.spec.aux.ensure_allocated(
-            &ctx,
-            cap,
-            aux_layers,
-            self.cfg.hidden_size as usize,
-            self.cfg.num_hidden_layers as usize + 1,
-        )?;
-        let full_blocks = prompt_ids.len().saturating_sub(1) / KV_PAGE_TOKENS;
-        let b_end = full_blocks
-            .checked_sub(1)
-            .filter(|_| full_blocks > cached_blocks)
-            .map(|b| b * KV_PAGE_TOKENS + KV_PAGE_TOKENS - 1);
-        let (mut final_b_aux, mut off, mut cur_tok, mut logits_opt) =
-            (Vec::new(), cached_tokens, 0i32, None);
-        while off < prompt_ids.len() {
-            let m = (prompt_ids.len() - off).min(cap);
-            let is_last = off + m == prompt_ids.len();
-            let pass = if m == 1 {
-                MoePass::Decode
-            } else {
-                MoePass::Prefill
-            };
-            let (tok, lopt) = self.forward_chunk_slot(
-                0,
-                &prompt_ids[off..off + m],
-                off,
-                (is_last, is_last && !greedy, true),
-                pass,
-            )?;
-            let aux_addr = self.spec.aux.addr();
-            if let Some(e) = b_end.filter(|&e| e >= off && e < off + m) {
-                final_b_aux = eagle.capture_boundary_aux(
-                    &self.catalog,
-                    self.runtime.compute()?,
-                    aux_addr + ((e - off) * aux_row_bytes) as u64,
-                )?;
-            }
-            let aux_ref = self.spec.aux.as_f16_ref()?;
-            let mut exec = args!(Eagle3Exec; embed_mmap: &self.embed_tokens_f16, catalog: &self.catalog, list: self.runtime.compute()?);
-            let kv_m = m - usize::from(is_last);
-            if kv_m > 0 {
-                eagle.prefill_kv_chunk(
-                    &mut exec,
-                    &prompt_ids[off + 1..off + 1 + kv_m],
-                    aux_ref,
-                    off,
-                )?;
-            }
-            if is_last {
-                eagle.push_aux_to_queue(
-                    exec.catalog,
-                    exec.list,
-                    aux_addr + ((m - 1) * aux_row_bytes) as u64,
-                    1,
-                    0,
-                )?;
-                (cur_tok, logits_opt) = (tok, lopt);
-            }
-            off += m;
-        }
-        self.save_eagle_nvme(eagle, prompt_ids, cached_blocks, full_blocks, &final_b_aux)?;
-        Ok(
-            args!(Eagle3PrefillResult; cur_tok: cur_tok, logits_opt: logits_opt, cached_tokens: cached_tokens,
-            restore_ms: restore_ms, prefill_ms: tp0.elapsed().as_secs_f64() * 1000.0),
-        )
-    }
-    fn eagle3_verify_batch_topk64(
-        &mut self,
-        batch: &[i32],
-        pos: usize,
-        aux_layers: &[u32],
-        vvals: &mut [f32],
-        vids: &mut [i32],
-    ) -> Result<u64, EngineError> {
-        self.forward_topk64(batch, pos, MoePass::Verify, aux_layers, true, vvals, vids)
-    }
-    fn eagle3_decode_one(
-        &mut self,
-        cur_tok: i32,
-        pos: usize,
-        want_logits: bool,
-    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.forward_chunk_slot(
-            0,
-            &[cur_tok],
-            pos,
-            (true, want_logits, false),
-            MoePass::Decode,
-        )
-    }
-    fn eagle3_set_working_set_frozen(&mut self, frozen: bool) {
-        if let Some(dc) = self.cache.dc_box.as_mut() {
-            dc.set_working_set_frozen(frozen);
-        }
     }
 }
 

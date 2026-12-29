@@ -1,7 +1,9 @@
 use super::*;
 use crate::models::compiled::CompiledLoadOptions;
 use crate::policy::{SpecGateState, SpecRuntimeGateConfig};
-use crate::spec_driver::initial_recent;
+use crate::spec_driver::{
+    initial_recent, run_spec_loop_auto, CoupledSamplingMode, SpecLoopOutcome, SpecLoopState,
+};
 use std::path::PathBuf;
 
 struct OfflineMtpHarness {

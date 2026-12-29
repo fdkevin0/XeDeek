@@ -1,10 +1,9 @@
-//! Generic causal GPU actor (`ManagedCausalEngine`), [`CompiledRunner`], and embedded MTP decoder.
+//! Generic causal GPU actor (`ManagedCausalEngine`) and [`CompiledRunner`].
 
 #[cfg(test)]
 #[path = "tests.rs"]
 mod actor_tests;
 pub mod causal_engine;
-pub(crate) mod mtp;
 pub(crate) mod slot_pool;
 
 use std::path::Path;
@@ -13,14 +12,15 @@ use xedeek_core::arch::ModelPlan;
 use xedeek_runtime::api::PromptCachePlan;
 
 use crate::causal_target::{CachedParityOutput, CausalTarget, SpecDecodeConfig};
-use crate::drafters::dflash2::DFlash2SpecRunner;
+use crate::drafters::dflash2::{load_compiled_with_dflash2, DFlash2SpecRunner};
+use crate::drafters::eagle3_compiled::load_compiled_with_eagle3;
+use crate::drafters::mtp::SpeculativeDecoder;
 use crate::models::compiled::{CompiledEngine, CompiledLoadOptions};
 use crate::prefix_cache::PrefixCacheStats;
 use crate::EngineError;
 
 use causal_engine::AttachedSpec;
 pub use causal_engine::ManagedCausalEngine;
-use mtp::SpeculativeDecoder;
 
 /// High-level Safe Rust runner for compiled static fused-opcode models (`CompiledEngine`).
 pub type CompiledRunner = ManagedCausalEngine<CompiledEngine>;
@@ -101,7 +101,7 @@ impl CompiledRunner {
         );
         Self::spawn_with_init(move || {
             let (mut target, dflash2) =
-                CompiledEngine::load_with_dflash2(&model_buf, &draft_buf, &opts_owned)?;
+                load_compiled_with_dflash2(&model_buf, &draft_buf, &opts_owned)?;
             let runner = DFlash2SpecRunner::new_for_target(&mut target, dflash2, spec_cfg)?;
             target.pin_caller_thread();
             Ok((target, Some(AttachedSpec::external(Box::new(runner)))))
@@ -121,10 +121,10 @@ impl CompiledRunner {
             opts.clone(),
         );
         Self::spawn_with_init(move || {
-            let engine =
-                CompiledEngine::load_with_eagle3(&model_buf, &draft_buf, &opts_owned, spec_cfg)?;
+            let (engine, runner) =
+                load_compiled_with_eagle3(&model_buf, &draft_buf, &opts_owned, spec_cfg)?;
             engine.pin_caller_thread();
-            Ok((engine, None))
+            Ok((engine, Some(AttachedSpec::eagle3(Box::new(runner)))))
         })
     }
 

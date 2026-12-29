@@ -466,8 +466,7 @@ impl CausalTarget for CompiledEngine {
             .spec
             .gdn_rollback
             .as_ref()
-            .map_or(0, GdnSpecRollback::vram_bytes)
-            + self.spec.eagle3.as_ref().map_or(0, |e| e.0.vram_bytes);
+            .map_or(0, GdnSpecRollback::vram_bytes);
         let tot = self.vram_used_bytes
             + moe_vram
             + self.spec.aux.vram_bytes()
@@ -680,7 +679,7 @@ impl CausalTarget for CompiledEngine {
     }
 
     fn has_custom_speculative(&self) -> bool {
-        self.spec.eagle3.is_some() || self.spec.mtp.is_some()
+        self.spec.mtp.is_some()
     }
 
     fn generate_custom_speculative(
@@ -689,18 +688,6 @@ impl CausalTarget for CompiledEngine {
         max_gen: usize,
         on_batch: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<Option<CustomSpecOutput>, EngineError> {
-        if let Some(mut eagle) = self.spec.eagle3.take() {
-            let res = crate::drafters::eagle3::run_eagle3_speculative(
-                self,
-                &mut eagle.0,
-                eagle.1,
-                req,
-                max_gen,
-                on_batch,
-            );
-            self.spec.eagle3 = Some(eagle);
-            return res.map(Some);
-        }
         if !self.has_mtp() || max_gen <= 1 {
             return Ok(None);
         }
@@ -1002,37 +989,6 @@ impl CausalTarget for CompiledEngine {
             if let Some(e) = self.slot_trackers.get_mut(slot) {
                 *e = Some(EngineStepTracker::default());
             }
-        }
-    }
-    fn adopt_slot_metrics(&mut self, slot: usize, prompt_new_tokens: usize) {
-        let Some(sb) = self.step_bytes.as_ref() else {
-            return;
-        };
-        let (res, l0, ple) = self.step_counters();
-        let end_proc = self
-            .step_tracker
-            .flush_live_window(sb, res, l0, ple, 0, prompt_new_tokens);
-        self.batch_proc_cursor.get_or_insert_with(|| {
-            (
-                Instant::now(),
-                end_proc.unwrap_or_else(|| {
-                    global_host_prober().snapshot_request_cached(Duration::ZERO)
-                }),
-            )
-        });
-        if let Some(e) = self.slot_trackers.get_mut(slot) {
-            *e = Some(std::mem::take(&mut self.step_tracker));
-        }
-    }
-    fn restore_slot0_metrics(&mut self) {
-        if self.slot_trackers.first().is_some_and(Option::is_some) {
-            let proc_now = self.flush_batch_proc_across_active();
-            if let Some(mut tracker) = self.slot_trackers[0].take() {
-                let (res, l0, ple) = self.step_counters();
-                tracker.start_live_window(res, l0, ple, Some(proc_now));
-                self.step_tracker = tracker;
-            }
-            self.clear_proc_cursor_if_idle();
         }
     }
     fn mark_slot_first_token(&mut self, slot: usize, cached: usize, new_toks: usize) {

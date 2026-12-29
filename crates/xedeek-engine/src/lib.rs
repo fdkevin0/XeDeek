@@ -106,12 +106,21 @@ pub use spec_driver::{
     CoupledSampler, CoupledSamplingMode, PenaltyHistoryRing, Philox4x32, SpecContinuation,
 };
 
+/// Unified token-budget continuous-batching scheduler (`SlotPool`, `StepBatch`, `DraftPolicy`).
+pub mod scheduler {
+    pub use crate::causal_actor::slot_pool::{
+        finish_pending, BatchSlotBackend, DecodeBatchItem, DraftPolicy, DraftProposal,
+        PendingRequest, PromptLookupSlotDrafter, SlotDrafter, SlotPool, StepBatch, StepItem,
+        StepItemKind, TokenBudget, CB_PREFILL_CHUNK_M,
+    };
+}
+
 /// Public speculative decoding configuration and embedded MTP decoder exports.
 pub mod spec_decode {
-    pub use crate::causal_actor::mtp::SpeculativeDecoder;
     pub use crate::causal_target::{
         parse_adaptive_k_mode, AdaptiveKMode, SpecDecodeConfig, SpeculativeStats,
     };
+    pub use crate::drafters::mtp::SpeculativeDecoder;
 }
 pub use telemetry::{OpClass, OpProfileEntry, OpProfileReport, PleCacheStats};
 pub use xedeek_model_io::PleRamQuant;

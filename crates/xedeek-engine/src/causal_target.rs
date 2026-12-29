@@ -892,16 +892,26 @@ pub trait PrefixMatchProbe: Send + Sync {
 /// State at a committed speculative boundary. The sampler owns the RNG cursor, which
 /// cannot be reconstructed from token counts after draft and rejection sampling.
 pub struct SpecContinuation {
-    pub(crate) cur_tok: i32,
-    pub(crate) cur_pos: usize,
-    pub(crate) generated: Vec<i32>,
-    pub(crate) recent: Vec<i32>,
-    pub(crate) sampler: Option<xedeek_runtime::sampler::TokenSampler>,
-    pub(crate) t_dec: std::time::Instant,
-    pub(crate) stats: SpeculativeStats,
-    pub(crate) cache_tier: i32,
-    pub(crate) cached_tokens: usize,
-    pub(crate) restore_ms: f64,
+    /// Last committed token ID at the yield boundary.
+    pub cur_tok: i32,
+    /// Logical token position immediately following `cur_tok`.
+    pub cur_pos: usize,
+    /// Tokens generated so far prior to yielding.
+    pub generated: Vec<i32>,
+    /// Recent token penalty window carried across the boundary.
+    pub recent: Vec<i32>,
+    /// Optional stochastic sampler retaining its PRNG cursor.
+    pub sampler: Option<xedeek_runtime::sampler::TokenSampler>,
+    /// Decode timing cursor captured at yield.
+    pub t_dec: std::time::Instant,
+    /// Accumulated speculative decoding telemetry prior to yield.
+    pub stats: SpeculativeStats,
+    /// Prefix cache hit tier (`0`=miss, `1`=L1, `2`=L2, `3`=L3).
+    pub cache_tier: i32,
+    /// Prompt tokens restored from prefix cache.
+    pub cached_tokens: usize,
+    /// Prefix restoration latency in milliseconds.
+    pub restore_ms: f64,
 }
 
 /// Outcome of an interruptible `B == 1` custom speculative decode run.
@@ -925,16 +935,6 @@ pub trait CustomSpecRunner<T>: Send + 'static {
         on_batch: &mut dyn FnMut(&[i32]) -> bool,
         should_yield: &mut dyn FnMut() -> bool,
     ) -> Result<CustomSpecRunOutcome, EngineError>;
-    /// Resumes a lone decoding Slot `0` in speculative mode (`Ok(true)` if yielded again).
-    fn resume_slot0(
-        &mut self,
-        target: &mut T,
-        cont: &mut SpecContinuation,
-        req: &GenerateRequest,
-        max_gen: usize,
-        on_batch: &mut dyn FnMut(&[i32]) -> bool,
-        should_yield: &mut dyn FnMut() -> bool,
-    ) -> Result<bool, EngineError>;
 }
 
 /// Hardware-backed causal language model target managed by `ManagedCausalEngine`.
@@ -1240,10 +1240,6 @@ pub trait CausalTarget: Send + 'static {
     fn on_step_emitted(&mut self) {}
     /// Allocates per-slot telemetry tracker.
     fn begin_slot_metrics(&mut self, _slot: usize) {}
-    /// Adopts yielded `B == 1` telemetry tracker into `slot`.
-    fn adopt_slot_metrics(&mut self, _slot: usize, _prompt_new_tokens: usize) {}
-    /// Restores Slot `0` telemetry tracker for speculative resume.
-    fn restore_slot0_metrics(&mut self) {}
     /// Marks first token emitted on `slot`.
     fn mark_slot_first_token(&mut self, _slot: usize, _cached_tokens: usize, _new_tokens: usize) {}
     /// Marks decode step emitted on `slot`.

@@ -1327,11 +1327,7 @@ impl CompiledEngine {
         if let Some(dc) = self.cache.dc_box.as_mut() {
             dc.clear_slot(slot);
         }
-        if slot == 0 {
-            if let Some(e) = self.spec.eagle3.as_mut() {
-                e.0.reset_kv();
-            }
-        }
+        self.state_arena.clear_slot_draft_policy(slot);
         Ok(())
     }
 

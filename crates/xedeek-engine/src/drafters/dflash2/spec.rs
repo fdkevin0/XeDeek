@@ -1,5 +1,6 @@
 //! [`DraftBackend`] + [`CustomSpecRunner`] integration for [`DFlash2Runner`].
 
+use std::path::Path;
 use std::time::Instant;
 
 use xedeek_runtime::api::GenerateRequest;
@@ -8,10 +9,11 @@ use xedeek_runtime::sampler::{DraftDist, TokenSampler};
 use super::loader::DFLASH2_TOPK;
 use super::DFlash2Runner;
 use crate::causal_target::{
-    CausalTarget, CustomSpecRunOutcome, CustomSpecRunner, SpecContinuation, SpecDecodeConfig,
-    SpeculativeStats, MAX_VERIFY_M,
+    CausalTarget, CustomSpecRunOutcome, CustomSpecRunner, SpecDecodeConfig, SpeculativeStats,
+    MAX_VERIFY_M,
 };
 use crate::lm_head::LM_VERIFY_TOPK;
+use crate::models::compiled::{CompiledEngine, CompiledLoadOptions};
 use crate::policy::{
     sample_dflash2_stochastic_draft, truncate_draft_by_confidence, AdaptiveKConfig,
     AdaptiveKController, ChainLookupIndex, DraftStepSampler, PromptLookupIndex,
@@ -23,6 +25,29 @@ use crate::spec_driver::{
     VerifyCommit,
 };
 use crate::EngineError;
+
+/// Loads a [`CompiledEngine`] target paired with a [`DFlash2Runner`] block-diffusion drafter.
+pub(crate) fn load_compiled_with_dflash2(
+    model_path: &Path,
+    draft_path: &Path,
+    opts: &CompiledLoadOptions,
+) -> Result<(CompiledEngine, DFlash2Runner), EngineError> {
+    xedeek_model_io::precision::require_w4_draft(opts.weight_precision)?;
+    let mut target = CompiledEngine::load(model_path, opts)?;
+    let (ctx, list, cfg, max_ctx, lm_dt) = target.drafter_load_ctx(true)?;
+    let lm_dt = lm_dt.ok_or_else(|| EngineError::Runtime("missing target LM head".into()))?;
+    let dflash2 = DFlash2Runner::load_with_ctx_and_target(
+        &ctx,
+        list,
+        draft_path,
+        Some((model_path, lm_dt)),
+        max_ctx,
+    )?;
+    if dflash2.config().hidden_size != cfg.hidden_size {
+        return Err(EngineError::Runtime("DFlash2 hidden_size mismatch".into()));
+    }
+    Ok((target, dflash2))
+}
 
 /// Reusable `DFlash2` speculative runner implementing [`CustomSpecRunner`] for any [`CausalTarget`].
 pub(crate) struct DFlash2SpecRunner {
@@ -112,18 +137,6 @@ impl<T: CausalTarget> CustomSpecRunner<T> for DFlash2SpecRunner {
             on_batch,
             should_yield,
         )
-    }
-
-    fn resume_slot0(
-        &mut self,
-        _target: &mut T,
-        _cont: &mut SpecContinuation,
-        _req: &GenerateRequest,
-        _max_gen: usize,
-        _on_batch: &mut dyn FnMut(&[i32]) -> bool,
-        _should_yield: &mut dyn FnMut() -> bool,
-    ) -> Result<bool, EngineError> {
-        Ok(false)
     }
 }
 

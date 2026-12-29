@@ -34,10 +34,8 @@ use xedeek_runtime::api::MultimodalEmbedding;
 use xedeek_runtime::telemetry::RequestResourceSnapshot;
 
 use crate::causal_target::{
-    AdaptiveKMode, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, ExpertQuant, SpecDecodeConfig,
-    MAX_VERIFY_M,
+    AdaptiveKMode, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, ExpertQuant, MAX_VERIFY_M,
 };
-use crate::drafters::eagle3::Eagle3Drafter;
 use crate::gdn::GdnLayerWeights;
 use crate::kv::dc_box::{DcBoxConfig, L4WorkingSetConfig};
 use crate::kv::nvme_cache::{
@@ -1015,7 +1013,6 @@ pub(crate) struct CompiledCacheState {
 }
 
 pub(crate) struct CompiledSpecState {
-    pub(crate) eagle3: Option<Box<(Eagle3Drafter, SpecDecodeConfig)>>,
     pub(crate) mtp: Option<Box<EmbeddedMtpState>>,
     pub(crate) aux: AuxCaptureBuf,
     pub(crate) gdn_rollback: Option<GdnSpecRollback>,

@@ -211,6 +211,41 @@ pub enum SnapshotMask {
     WrappingOnly,
 }
 
+/// Per-slot speculative drafting strategy attached to a [`StateArena`] / scheduler slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DraftPolicy {
+    /// Standard single-token autoregressive decode (`k = 1`).
+    #[default]
+    None,
+    /// Zero-VRAM prompt-lookup n-gram drafting (`k = 1 + draft_k`).
+    PromptLookup {
+        /// Maximum candidate draft tokens proposed per verification burst (`1..=7`).
+        max_draft_k: usize,
+    },
+    /// Neural speculative drafter (`MTP` / `DFlash2` / `EAGLE-3`) proposing up to `max_draft_k`.
+    Neural {
+        /// Maximum candidate draft tokens proposed per verification burst (`1..=7`).
+        max_draft_k: usize,
+    },
+}
+
+impl DraftPolicy {
+    /// Maximum candidate draft tokens proposed per verify step (`0` when disabled).
+    #[must_use]
+    pub const fn max_draft_k(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::PromptLookup { max_draft_k } | Self::Neural { max_draft_k } => max_draft_k,
+        }
+    }
+
+    /// Returns `true` when speculative drafting is enabled on this slot.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        self.max_draft_k() > 0
+    }
+}
+
 /// Model-wide speculative verification rollback plan derived algebraically from all descriptors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpecRollbackPlan {
@@ -555,11 +590,13 @@ impl StateLayout {
     }
 }
 
-/// Materialized [`DeviceArena`] paired with its algebraic [`StateLayout`] and per-slot [`DevSlice`]s.
+/// Materialized [`DeviceArena`] paired with its algebraic [`StateLayout`], per-slot [`DevSlice`]s,
+/// and per-slot speculative [`DraftPolicy`] attachments.
 pub struct StateArena {
     arena: DeviceArena,
     layout: StateLayout,
     slices: Vec<Vec<DevSlice>>,
+    slot_draft_policies: Vec<DraftPolicy>,
 }
 
 impl StateArena {
@@ -567,6 +604,50 @@ impl StateArena {
     #[must_use]
     pub const fn max_ctx(&self) -> usize {
         self.layout.max_ctx()
+    }
+
+    /// Maximum concurrent batch slots configured for this arena.
+    #[must_use]
+    pub const fn max_slots(&self) -> usize {
+        self.layout.max_slots()
+    }
+
+    /// Returns the attached [`DraftPolicy`] for `slot` (`DraftPolicy::None` if out of bounds).
+    #[must_use]
+    pub fn slot_draft_policy(&self, slot: usize) -> DraftPolicy {
+        self.slot_draft_policies
+            .get(slot)
+            .copied()
+            .unwrap_or(DraftPolicy::None)
+    }
+
+    /// Attaches a per-slot speculative [`DraftPolicy`] to `slot`.
+    pub fn set_slot_draft_policy(
+        &mut self,
+        slot: usize,
+        policy: DraftPolicy,
+    ) -> Result<(), EngineError> {
+        let entry = self
+            .slot_draft_policies
+            .get_mut(slot)
+            .ok_or_else(|| EngineError::Runtime(format!("StateArena slot {slot} out of bounds")))?;
+        *entry = policy;
+        Ok(())
+    }
+
+    /// Resets `slot`'s attached speculative policy back to [`DraftPolicy::None`].
+    pub fn clear_slot_draft_policy(&mut self, slot: usize) {
+        if let Some(entry) = self.slot_draft_policies.get_mut(slot) {
+            *entry = DraftPolicy::None;
+        }
+    }
+
+    /// Returns `true` when `slot` has an active [`DraftPolicy`] and the arena's algebraic
+    /// rollback plan supports speculative verification rollback.
+    #[must_use]
+    pub fn can_speculate_slot(&self, slot: usize) -> bool {
+        self.slot_draft_policy(slot).is_enabled()
+            && self.speculative_rollback_plan() != SpecRollbackPlan::Unsupported
     }
 
     /// Number of persistent state descriptors tracked by this arena.
@@ -874,10 +955,12 @@ fn resolve_state_arena(
         }
         slices.push(resolved);
     }
+    let max_slots = layout.max_slots();
     Ok(StateArena {
         arena,
         layout,
         slices,
+        slot_draft_policies: vec![DraftPolicy::None; max_slots],
     })
 }
 

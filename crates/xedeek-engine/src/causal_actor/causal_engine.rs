@@ -17,8 +17,7 @@ use xedeek_runtime::api::{
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use super::slot_pool::{
-    finish_pending, BatchSlotBackend, DecodeBatchItem, LoneSlot0SpecResume, PendingRequest,
-    SlotPool,
+    finish_pending, BatchSlotBackend, DecodeBatchItem, PendingRequest, SlotPool,
 };
 use crate::causal_target::{
     fill_custom_spec, requires_full_logits, run_greedy_decode_steps, send_stream_event,
@@ -29,7 +28,6 @@ use crate::causal_target::{
 use crate::drafters::dflash2::{DFlash2Runner, DFlash2SpecRunner};
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::multimodal::required_cached_prefix_len;
-use crate::spec_driver::SpecContinuation;
 use crate::telemetry::op_profiler::OpProfileReport;
 use crate::EngineError;
 
@@ -90,33 +88,35 @@ enum ActorCmd<T: CausalTarget> {
     Shutdown,
 }
 
-enum B1SpecOutcome {
-    Finished(Box<GenMetrics>),
-    Yielded(Box<SpecContinuation>),
-    FallbackToPool,
-}
-
 /// Speculative runner attached to [`EngineState`] with its serving capabilities.
 pub(crate) struct AttachedSpec<T> {
     pub(crate) runner: Box<dyn CustomSpecRunner<T>>,
-    pub(crate) can_resume: bool,
     pub(crate) external_only_multi_tok: bool,
+    pub(crate) sets_dflash2_flag: bool,
 }
 
 impl<T> AttachedSpec<T> {
     pub(crate) fn resumable(runner: Box<dyn CustomSpecRunner<T>>) -> Self {
         Self {
             runner,
-            can_resume: true,
             external_only_multi_tok: false,
+            sets_dflash2_flag: true,
         }
     }
 
     pub(crate) fn external(runner: Box<dyn CustomSpecRunner<T>>) -> Self {
         Self {
             runner,
-            can_resume: false,
             external_only_multi_tok: true,
+            sets_dflash2_flag: true,
+        }
+    }
+
+    pub(crate) fn eagle3(runner: Box<dyn CustomSpecRunner<T>>) -> Self {
+        Self {
+            runner,
+            external_only_multi_tok: false,
+            sets_dflash2_flag: false,
         }
     }
 }
@@ -303,78 +303,6 @@ impl<T: CausalTarget> MultiSlotLoop<'_, T> {
             }
         }
     }
-
-    fn try_b1_spec(&mut self) -> bool {
-        let Some(item) = self.pending.pop_front() else {
-            return true;
-        };
-        let max_gen = item
-            .req
-            .max_tokens
-            .min(self.st.max_ctx().saturating_sub(item.req.prompt_ids.len()));
-        if max_gen == 0 || item.cancel.is_cancelled() || item.tx.is_closed() {
-            let cancelled = item.cancel.is_cancelled() || item.tx.is_closed();
-            finish_pending(
-                item,
-                Ok(GenMetrics {
-                    cancelled,
-                    ..Default::default()
-                }),
-            );
-            return true;
-        }
-        let (rx, pending, deferred, shutdown) = (
-            self.rx,
-            &mut self.pending,
-            &mut self.deferred,
-            &mut self.shutdown,
-        );
-        let res = self.st.run_b1_spec_interruptible(&item, max_gen, &mut || {
-            *shutdown |= drain_actor_cmds(rx, pending, deferred);
-            *shutdown || !pending.is_empty()
-        });
-        match res {
-            Ok(B1SpecOutcome::Finished(metrics)) => {
-                finish_pending(item, Ok(*metrics));
-                true
-            }
-            Ok(B1SpecOutcome::Yielded(cont)) => {
-                self.pool
-                    .adopt_spec_continuation(&mut self.st, 0, item, max_gen, *cont);
-                true
-            }
-            Ok(B1SpecOutcome::FallbackToPool) => {
-                self.pending.push_front(item);
-                false
-            }
-            Err(err) => {
-                let _ = self.st.reset_slot(0);
-                finish_pending(item, Err(err.into_server_error()));
-                true
-            }
-        }
-    }
-
-    fn try_resume_slot0_spec(&mut self) -> bool {
-        let Some(resume) = self.pool.take_lone_slot0_for_spec(&mut self.st) else {
-            return false;
-        };
-        let (rx, pending, deferred, shutdown) = (
-            self.rx,
-            &mut self.pending,
-            &mut self.deferred,
-            &mut self.shutdown,
-        );
-        let res = self.st.resume_lone_slot0_spec(resume, &mut || {
-            *shutdown |= drain_actor_cmds(rx, pending, deferred);
-            *shutdown || !pending.is_empty()
-        });
-        if let Some((item, max_gen, cont)) = res {
-            self.pool
-                .adopt_spec_continuation(&mut self.st, 0, item, max_gen, cont);
-        }
-        true
-    }
 }
 
 fn run_serving_loop<T: CausalTarget>(mut st: EngineState<T>, rx: &std_mpsc::Receiver<ActorCmd<T>>) {
@@ -408,34 +336,15 @@ fn run_serving_loop<T: CausalTarget>(mut st: EngineState<T>, rx: &std_mpsc::Rece
         }
 
         lp.pool.reap_cancelled(&mut lp.st);
-        if lp.pool.active_count() == 0
-            && lp.pending.len() == 1
-            && !lp.pending[0].requires_exclusive_slot()
-            && lp.st.supports_b1_spec()
-        {
-            if lp.try_b1_spec() {
-                continue;
-            }
-            if lp.shutdown {
-                break;
-            }
-        }
-
         lp.pool.admit_from_pending(&mut lp.st, &mut lp.pending);
 
-        if lp.pool.active_count() == 1
-            && lp.pending.is_empty()
-            && lp.st.supports_slot0_spec_resume()
-            && lp.try_resume_slot0_spec()
-        {
-            continue;
-        }
-
         if lp.pool.active_count() > 0 {
-            lp.pool.step_once(&mut lp.st);
+            let _batch = lp.pool.step_once(&mut lp.st);
             lp.st.target.on_batch_step_done();
         } else if let Some(item) = lp.pending.pop_front() {
-            let res = if item.requires_exclusive_slot() {
+            let res = if item.requires_exclusive_slot()
+                || lp.st.prefers_exclusive_single_request(&item.req, 1)
+            {
                 lp.st
                     .execute_single_generate(&item.req, &item.tx, &item.cancel)
             } else {
@@ -661,6 +570,11 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
     fn save_mid_prefill_checkpoints(&self) -> bool {
         self.target.save_mid_prefill_checkpoints()
     }
+    fn prefers_exclusive_single_request(&self, req: &GenerateRequest, queue_len: usize) -> bool {
+        queue_len == 1
+            && req.multimodal_inputs.is_empty()
+            && (self.spec.is_some() || self.target.has_custom_speculative())
+    }
     fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool {
         self.target.can_fit_slot(slot, total_tokens)
     }
@@ -766,12 +680,6 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
     fn begin_slot_metrics(&mut self, slot: usize) {
         self.target.begin_slot_metrics(slot);
     }
-    fn adopt_slot_metrics(&mut self, slot: usize, prompt_new_tokens: usize) {
-        self.target.adopt_slot_metrics(slot, prompt_new_tokens);
-    }
-    fn restore_slot0_metrics(&mut self) {
-        self.target.restore_slot0_metrics();
-    }
     fn mark_slot_first_token(&mut self, slot: usize, cached_tokens: usize, new_tokens: usize) {
         self.target
             .mark_slot_first_token(slot, cached_tokens, new_tokens);
@@ -794,14 +702,6 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
 }
 
 impl<T: CausalTarget> EngineState<T> {
-    fn supports_b1_spec(&self) -> bool {
-        self.spec.is_some() || self.target.has_custom_speculative()
-    }
-
-    fn supports_slot0_spec_resume(&self) -> bool {
-        self.spec.as_ref().is_some_and(|s| s.can_resume)
-    }
-
     fn handle_parity(
         &mut self,
         prompt_ids: &[i32],
@@ -901,121 +801,6 @@ impl<T: CausalTarget> EngineState<T> {
             .finish_request_metrics(&mut metrics, req.prompt_ids.len());
         Ok(metrics)
     }
-
-    fn run_b1_spec_interruptible(
-        &mut self,
-        item: &PendingRequest<InFlightGuard>,
-        max_gen: usize,
-        should_yield: &mut dyn FnMut() -> bool,
-    ) -> Result<B1SpecOutcome, EngineError> {
-        if !item.req.multimodal_inputs.is_empty() {
-            return Ok(B1SpecOutcome::FallbackToPool);
-        }
-        let mut cb = |batch: &[i32]| {
-            send_stream_event(
-                &item.tx,
-                TokenBatch::from_tokens(batch.to_vec()),
-                &item.cancel,
-            )
-        };
-        if let Some(spec) = self
-            .spec
-            .as_mut()
-            .filter(|s| !s.external_only_multi_tok || max_gen > 1)
-        {
-            self.target.begin_request_metrics();
-            return match spec.runner.run_interruptible(
-                &mut self.target,
-                &item.req,
-                max_gen,
-                &mut cb,
-                should_yield,
-            )? {
-                CustomSpecRunOutcome::Finished(out) => Ok(B1SpecOutcome::Finished(Box::new(
-                    self.finish_spec_metrics(out, item.req.prompt_ids.len()),
-                ))),
-                CustomSpecRunOutcome::Yielded(cont) => Ok(B1SpecOutcome::Yielded(cont)),
-            };
-        }
-        if self.target.has_custom_speculative() {
-            self.target.begin_request_metrics();
-            return match self
-                .target
-                .generate_custom_speculative(&item.req, max_gen, &mut cb)?
-            {
-                Some(out) => Ok(B1SpecOutcome::Finished(Box::new(
-                    self.finish_spec_metrics(out, item.req.prompt_ids.len()),
-                ))),
-                None => Ok(B1SpecOutcome::FallbackToPool),
-            };
-        }
-        Ok(B1SpecOutcome::FallbackToPool)
-    }
-
-    fn resume_lone_slot0_spec(
-        &mut self,
-        r: LoneSlot0SpecResume<InFlightGuard>,
-        should_yield: &mut dyn FnMut() -> bool,
-    ) -> Option<(PendingRequest<InFlightGuard>, usize, SpecContinuation)> {
-        let mut cont = SpecContinuation {
-            cur_tok: r.cur_tok,
-            cur_pos: r.cur_pos,
-            generated: r.generated,
-            recent: r.recent,
-            sampler: r.sampler,
-            t_dec: Instant::now(),
-            stats: r.stats,
-            cache_tier: r.cache_tier,
-            cached_tokens: r.cached_tokens,
-            restore_ms: r.restore_ms,
-        };
-        let mut cb = |batch: &[i32]| {
-            send_stream_event(&r.tx, TokenBatch::from_tokens(batch.to_vec()), &r.cancel)
-        };
-        let spec = self.spec.as_mut().filter(|s| s.can_resume)?;
-        match spec.runner.resume_slot0(
-            &mut self.target,
-            &mut cont,
-            &r.req,
-            r.max_gen,
-            &mut cb,
-            should_yield,
-        ) {
-            Ok(true) => Some((
-                PendingRequest {
-                    req: r.req,
-                    tx: r.tx,
-                    cancel: r.cancel,
-                    reply: r.reply,
-                    guard: r.guard,
-                },
-                r.max_gen,
-                cont,
-            )),
-            Ok(false) => {
-                let metrics = self.finish_spec_metrics(
-                    CustomSpecOutput {
-                        generated: cont.generated,
-                        stats: cont.stats,
-                        cache_tier: cont.cache_tier,
-                        cached_tokens: cont.cached_tokens,
-                        restore_ms: cont.restore_ms,
-                    },
-                    r.req.prompt_ids.len(),
-                );
-                let _ = self.reset_slot(0);
-                drop(r.guard);
-                let _ = r.reply.send(Ok(metrics));
-                None
-            }
-            Err(err) => {
-                let _ = self.reset_slot(0);
-                drop(r.guard);
-                let _ = r.reply.send(Err(err.into_server_error()));
-                None
-            }
-        }
-    }
 }
 
 /// Generic thread-safe wrapper implementing [`InferenceEngine`] and idle control for any [`CausalTarget`].
@@ -1060,7 +845,9 @@ impl<T: CausalTarget> ManagedCausalEngine<T> {
                     let probe = target.prefix_cache_probe();
                     let (mut info, load_ms) = (target.runtime_info(), target.load_ms());
                     if let Some(sp) = spec.as_ref() {
-                        info.dflash2_enabled = true;
+                        if sp.sets_dflash2_flag {
+                            info.dflash2_enabled = true;
+                        }
                         info.vram_used_bytes =
                             info.vram_used_bytes.saturating_add(sp.runner.vram_bytes());
                     }
