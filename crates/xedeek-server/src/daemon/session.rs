@@ -42,10 +42,11 @@ use crate::lock_unpoison;
 use crate::openai::{
     build_prefill_checkpoints, expand_vision_placeholders_from_headers,
     extract_multimodal_images_in_place, format_turns_summary, openai_error_response,
-    resolve_vision_token_ids, ExpandedVisionPrompt, RequestForensics, ValidatedChatRequest,
-    ValidatedCommonParams, ValidatedCompletionRequest, VisionTokenIds,
+    resolve_vision_token_ids, ExpandedVisionPrompt, RequestForensics, ToolChoice, ToolDef,
+    ValidatedChatRequest, ValidatedCommonParams, ValidatedCompletionRequest, VisionTokenIds,
 };
 use crate::timings::is_eos_token_id;
+use crate::tool_grammar::build_tool_choice_grammar;
 
 fn tok_err_resp(metrics: &ServerMetrics, err: impl std::fmt::Display) -> Response {
     reject_bad_request(
@@ -122,18 +123,25 @@ fn summarize_chat_prefix_and_forensics(
     (sys_tokens, turn_prefix_len, explicit_breakpoints, forensics)
 }
 
-fn attach_chat_think_fence(
+fn attach_chat_constraints(
     tokenizer: &ModelTokenizer,
     mode: &mut xedeek_runtime::sampler::ResponseFormatMode,
-    format: ResponseFormat,
-    initially_in_think: bool,
-    enable_thinking: bool,
+    extras: &PreparedExtras,
+    max_tokens: usize,
     effective_eos_id: i32,
 ) {
-    let ResponseFormat::Chat(style) = format else {
+    let ResponseFormat::Chat(style) = extras.format else {
         return;
     };
-    if !mode.is_constrained() {
+    if let Some(tool_mode) =
+        build_tool_choice_grammar(style, tokenizer, &extras.tool_defs, &extras.tool_choice)
+    {
+        *mode = tool_mode;
+    }
+    let clamped_budget = extras
+        .thinking_budget
+        .map(|b| b.min(max_tokens.saturating_sub(2)));
+    if !mode.is_constrained() && clamped_budget.is_none() {
         return;
     }
     let (open_str, close_str) = match style {
@@ -154,13 +162,16 @@ fn attach_chat_think_fence(
         return;
     };
     let open_id = resolve(open_str).filter(|&id| id != close_id);
-    let fence = if initially_in_think {
+    let mut fence = if extras.initially_in_think {
         Some(ThinkFence::inside(open_id, close_id))
-    } else if enable_thinking {
+    } else if extras.forensics.enable_thinking {
         open_id.map(|open| ThinkFence::optional(open, close_id))
     } else {
         None
     };
+    if let Some(budget) = clamped_budget {
+        fence = fence.map(|f| f.with_budget(budget));
+    }
     if let Some(fence) = fence {
         let taken = std::mem::take(mode);
         *mode = taken.with_think_fence(fence);
@@ -195,6 +206,10 @@ pub struct SessionConfig {
     pub max_batch_size: usize,
     /// Maximum concurrent queued requests before HTTP 503 rejection (`0` = unlimited).
     pub max_queued_requests: usize,
+    /// Maximum milliseconds a queued request waits for a batch slot before HTTP 503 rejection
+    /// (`0` = wait indefinitely).
+    #[serde(default)]
+    pub queue_wait_timeout_ms: u64,
     /// When `true`, reject immediately with HTTP 503 (`Retry-After: 1`) if all batch slots are busy.
     pub fail_fast_on_full: bool,
 }
@@ -207,6 +222,7 @@ impl Default for SessionConfig {
             eos_id: -1,
             max_batch_size: 1,
             max_queued_requests: 4,
+            queue_wait_timeout_ms: 0,
             fail_fast_on_full: false,
         }
     }
@@ -436,6 +452,9 @@ struct PreparedExtras {
     initially_in_think: bool,
     prev_turn_fnv1a: u64,
     has_tools: bool,
+    tool_defs: Vec<ToolDef>,
+    tool_choice: ToolChoice,
+    thinking_budget: Option<usize>,
     forensics: RequestForensics,
 }
 
@@ -758,6 +777,45 @@ impl ModelSession {
         ))
     }
 
+    /// Awaits a batch slot for a queued request when `queue_wait_timeout_ms > 0`, rejecting with
+    /// HTTP 503 (`Retry-After: 1`) if the timeout elapses before a slot frees up.
+    pub(crate) async fn wait_for_slot(
+        &self,
+        services: &DaemonServices,
+        admitted: AdmittedSlot,
+    ) -> Result<AdmittedSlot, Box<Response>> {
+        let timeout_ms = self.session_cfg.queue_wait_timeout_ms;
+        if timeout_ms == 0 {
+            return Ok(admitted);
+        }
+        let AdmittedSlot::Queued(sem, _ticket) = admitted else {
+            return Ok(admitted);
+        };
+        tokio::select! {
+            biased;
+            () = self.cancelled() => Err(Box::new(reject_unavailable(
+                &services.metrics,
+                "Server shutting down",
+                "server_shutting_down",
+            ))),
+            res = tokio::time::timeout(Duration::from_millis(timeout_ms), sem.acquire_owned()) => {
+                match res {
+                    Ok(Ok(permit)) => Ok(AdmittedSlot::Acquired(permit)),
+                    Ok(Err(_closed)) => Err(Box::new(reject_unavailable(
+                        &services.metrics,
+                        "Server shutting down",
+                        "server_shutting_down",
+                    ))),
+                    Err(_elapsed) => Err(Box::new(reject_unavailable(
+                        &services.metrics,
+                        "Server busy; queue wait timeout exceeded",
+                        "queue_wait_timeout",
+                    ))),
+                }
+            }
+        }
+    }
+
     async fn inspect_vision_headers(
         &self,
         metrics: &ServerMetrics,
@@ -918,12 +976,11 @@ impl ModelSession {
             common.ignore_eos,
             matches!(extras.format, ResponseFormat::Chat(_)),
         );
-        attach_chat_think_fence(
+        attach_chat_constraints(
             &self.tokenizer,
             &mut common.sampling.response_format,
-            extras.format,
-            extras.initially_in_think,
-            extras.forensics.enable_thinking,
+            &extras,
+            max_tokens,
             effective_eos_id,
         );
 
@@ -1132,6 +1189,9 @@ impl ModelSession {
                 initially_in_think: encoded.initially_in_think,
                 prev_turn_fnv1a,
                 has_tools: req.has_tools,
+                tool_defs: req.tool_defs,
+                tool_choice: req.tool_choice,
+                thinking_budget: req.thinking_budget,
                 forensics,
             },
         ))
@@ -1178,6 +1238,9 @@ impl ModelSession {
                         initially_in_think: false,
                         prev_turn_fnv1a: 0,
                         has_tools: false,
+                        tool_defs: Vec::new(),
+                        tool_choice: ToolChoice::Auto,
+                        thinking_budget: None,
                         forensics: RequestForensics {
                             turns: "RAW".into(),
                             ..RequestForensics::default()

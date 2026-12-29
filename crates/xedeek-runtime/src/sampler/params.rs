@@ -1,11 +1,13 @@
 //! Sampling hyperparameters, speculative verification results, and draft proposal distributions.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::sampler::logprobs::MAX_TOP_LOGPROBS;
-use crate::sampler::structured_output::validate_json_schema;
 pub use crate::sampler::structured_output::ResponseFormatMode;
+use crate::sampler::structured_output::{validate_json_schema, validate_lark_grammar};
 
 /// Validation error returned by [`SamplingParams::validate`].
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -17,6 +19,9 @@ pub enum SamplingParamsError {
     /// `top_p` must be finite and in `(0.0, 1.0]`.
     #[error("invalid top_p {0}: must be finite and in (0.0, 1.0]")]
     InvalidTopP(f32),
+    /// `min_p` must be finite and in `[0.0, 1.0]`.
+    #[error("invalid min_p {0}: must be finite and in [0.0, 1.0]")]
+    InvalidMinP(f32),
     /// `repetition_penalty` must be finite and `> 0.0`.
     #[error("invalid repetition_penalty {0}: must be finite and > 0.0")]
     InvalidRepetitionPenalty(f32),
@@ -26,12 +31,23 @@ pub enum SamplingParamsError {
     /// `frequency_penalty` must be finite.
     #[error("invalid frequency_penalty {0}: must be finite")]
     InvalidFrequencyPenalty(f32),
+    /// `logit_bias` values must be finite.
+    #[error("invalid logit_bias for token {token_id} ({bias}): must be finite")]
+    InvalidLogitBias {
+        /// Vocabulary token ID with an invalid bias.
+        token_id: u32,
+        /// Non-finite bias value.
+        bias: f32,
+    },
     /// `logprobs` top-K count must be in `0..=20`.
     #[error("invalid logprobs {0}: must be in 0..={MAX_TOP_LOGPROBS}")]
     InvalidLogprobs(u8),
     /// `response_format` JSON Schema is invalid or unsupported.
     #[error("invalid response_format json_schema: {0}")]
     InvalidJsonSchema(String),
+    /// `response_format` Lark grammar is invalid or unsupported.
+    #[error("invalid response_format lark_grammar: {0}")]
+    InvalidLarkGrammar(String),
 }
 
 /// Hyperparameters governing penalty application, temperature scaling, and truncation.
@@ -43,6 +59,9 @@ pub struct SamplingParams {
     pub top_p: f32,
     /// Top-K candidate truncation (`0` disables top-K).
     pub top_k: usize,
+    /// Minimum probability threshold relative to the top token (`[0.0, 1.0]`; `0.0` disables).
+    #[serde(default)]
+    pub min_p: f32,
     /// HuggingFace / llama.cpp repetition penalty (`1.0` disables).
     pub repetition_penalty: f32,
     /// OpenAI presence penalty subtracted once for tokens in the recent window.
@@ -51,6 +70,9 @@ pub struct SamplingParams {
     pub frequency_penalty: f32,
     /// Number of trailing history tokens considered for penalties.
     pub penalty_window: usize,
+    /// Additive per-token-ID logit biases applied before sampling.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub logit_bias: BTreeMap<u32, f32>,
     /// Deterministic PRNG seed (`0` seeds from OS entropy).
     pub seed: u64,
     /// Optional OpenAI logprobs request (`Some(k)` enables per-token logprobs with `k` in `0..=20` top alternatives).
@@ -67,10 +89,12 @@ impl Default for SamplingParams {
             temperature: 0.6,
             top_p: 0.95,
             top_k: 20,
+            min_p: 0.0,
             repetition_penalty: 1.05,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             penalty_window: 256,
+            logit_bias: BTreeMap::new(),
             seed: 0,
             logprobs: None,
             response_format: ResponseFormatMode::Text,
@@ -95,10 +119,12 @@ impl SamplingParams {
             temperature: 0.0,
             top_p: 1.0,
             top_k: 0,
+            min_p: 0.0,
             repetition_penalty: 1.0,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             penalty_window: 256,
+            logit_bias: BTreeMap::new(),
             seed: 0,
             logprobs: None,
             response_format: ResponseFormatMode::Text,
@@ -117,6 +143,9 @@ impl SamplingParams {
         if !self.top_p.is_finite() || self.top_p <= 0.0 || self.top_p > 1.0 {
             return Err(SamplingParamsError::InvalidTopP(self.top_p));
         }
+        if !self.min_p.is_finite() || !(0.0..=1.0).contains(&self.min_p) {
+            return Err(SamplingParamsError::InvalidMinP(self.min_p));
+        }
         if !self.repetition_penalty.is_finite() || self.repetition_penalty <= 0.0 {
             return Err(SamplingParamsError::InvalidRepetitionPenalty(
                 self.repetition_penalty,
@@ -132,12 +161,21 @@ impl SamplingParams {
                 self.frequency_penalty,
             ));
         }
+        for (&token_id, &bias) in &self.logit_bias {
+            if !bias.is_finite() {
+                return Err(SamplingParamsError::InvalidLogitBias { token_id, bias });
+            }
+        }
         if let Some(k) = self.logprobs.filter(|&k| k > MAX_TOP_LOGPROBS) {
             return Err(SamplingParamsError::InvalidLogprobs(k));
         }
         if let Some(schema) = self.response_format.json_schema() {
             validate_json_schema(schema)
                 .map_err(|err| SamplingParamsError::InvalidJsonSchema(err.to_string()))?;
+        }
+        if let Some(lark) = self.response_format.lark_grammar() {
+            validate_lark_grammar(lark)
+                .map_err(|err| SamplingParamsError::InvalidLarkGrammar(err.to_string()))?;
         }
         Ok(())
     }
@@ -149,11 +187,12 @@ impl SamplingParams {
     }
 
     /// Returns `true` if sampling is pure greedy argmax with no active penalties,
-    /// logprobs extraction, or structured grammar constraints.
+    /// logit biases, logprobs extraction, or structured grammar constraints.
     #[must_use]
     pub fn is_pure_greedy(&self) -> bool {
         self.is_greedy_temperature()
             && self.logprobs.is_none()
+            && self.logit_bias.is_empty()
             && !self.response_format.is_constrained()
             && (!self.repetition_penalty.is_finite()
                 || self.repetition_penalty <= 0.0

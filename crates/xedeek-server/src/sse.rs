@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use xedeek_frontend::tokenizer::{trim_ws, ChatStreamOutput, ChatStreamParser};
 
-struct EventStream {
+pub(crate) struct EventStream {
     batches: mpsc::Receiver<Vec<Event>>,
     current: std::vec::IntoIter<Event>,
 }
@@ -360,10 +360,46 @@ impl<'a> SseEmitter<'a> {
     }
 }
 
-enum DrainSink<'a, 'b> {
+pub(crate) trait SseBatchEmitter: Send {
+    fn decode_batch(
+        &mut self,
+        detok: &mut xedeek_frontend::tokenizer::IncrementalDetokenizer<'_>,
+        ids: &[i32],
+    ) -> Result<String, xedeek_frontend::tokenizer::TokenizerError>;
+
+    fn emit_batch(
+        &mut self,
+        text: &str,
+        batch_logprobs: &[TokenLogprob],
+        decode_token: &mut dyn FnMut(u32) -> String,
+        out: &mut Vec<Event>,
+    );
+}
+
+impl SseBatchEmitter for SseEmitter<'_> {
+    fn decode_batch(
+        &mut self,
+        detok: &mut xedeek_frontend::tokenizer::IncrementalDetokenizer<'_>,
+        ids: &[i32],
+    ) -> Result<String, xedeek_frontend::tokenizer::TokenizerError> {
+        SseEmitter::decode_batch(self, detok, ids)
+    }
+
+    fn emit_batch(
+        &mut self,
+        text: &str,
+        batch_logprobs: &[TokenLogprob],
+        decode_token: &mut dyn FnMut(u32) -> String,
+        out: &mut Vec<Event>,
+    ) {
+        SseEmitter::emit_batch(self, text, batch_logprobs, decode_token, out);
+    }
+}
+
+enum DrainSink<'a> {
     Sse {
         tx: &'a SseQueue,
-        emitter: &'a mut SseEmitter<'b>,
+        emitter: &'a mut (dyn SseBatchEmitter + Send),
     },
     Buffered {
         logprobs: Vec<TokenLogprob>,
@@ -371,27 +407,27 @@ enum DrainSink<'a, 'b> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DrainEnd {
+pub(crate) enum DrainEnd {
     Finished,
     MatchedStop,
     Closed,
     Overflow,
 }
 
-struct DrainOutcome {
-    t_first: Option<Instant>,
-    end: DrainEnd,
-    tail: String,
-    logprobs: Vec<TokenLogprob>,
+pub(crate) struct DrainOutcome {
+    pub(crate) t_first: Option<Instant>,
+    pub(crate) end: DrainEnd,
+    pub(crate) tail: String,
+    pub(crate) logprobs: Vec<TokenLogprob>,
 }
 
-struct SseQueue {
+pub(crate) struct SseQueue {
     batches: mpsc::Sender<Vec<Event>>,
     terminal: mpsc::OwnedPermit<Vec<Event>>,
 }
 
 impl SseQueue {
-    fn channel(capacity: usize) -> (Self, EventStream) {
+    pub(crate) fn channel(capacity: usize) -> (Self, EventStream) {
         // One token batch can emit several chat deltas. Keep them together and reserve
         // a separate slot for the entire finish/usage or error sequence and [DONE].
         let (batches, rx) = mpsc::channel(capacity + 1);
@@ -410,7 +446,11 @@ impl SseQueue {
         self.batches.closed().await;
     }
 
-    fn try_batch(&self, events: Vec<Event>, cancel: &CancellationToken) -> Result<(), DrainEnd> {
+    pub(crate) fn try_batch(
+        &self,
+        events: Vec<Event>,
+        cancel: &CancellationToken,
+    ) -> Result<(), DrainEnd> {
         if events.is_empty() {
             return Ok(());
         }
@@ -423,7 +463,7 @@ impl SseQueue {
         })
     }
 
-    fn finish(self, events: Vec<Event>) {
+    pub(crate) fn finish(self, events: Vec<Event>) {
         self.terminal.send(events);
     }
 
@@ -436,13 +476,53 @@ impl SseQueue {
     }
 }
 
+pub(crate) async fn drain_stream_to_sse(
+    services: &DaemonServices,
+    session: &ModelSession,
+    req: &PreparedRequest,
+    token_rx: mpsc::Receiver<TokenBatch>,
+    cancel: &CancellationToken,
+    tx: &SseQueue,
+    emitter: &mut (dyn SseBatchEmitter + Send),
+) -> DrainOutcome {
+    drain_token_stream(
+        services,
+        session,
+        req,
+        token_rx,
+        cancel,
+        DrainSink::Sse { tx, emitter },
+    )
+    .await
+}
+
+pub(crate) async fn drain_stream_buffered(
+    services: &DaemonServices,
+    session: &ModelSession,
+    req: &PreparedRequest,
+    token_rx: mpsc::Receiver<TokenBatch>,
+    cancel: &CancellationToken,
+) -> DrainOutcome {
+    drain_token_stream(
+        services,
+        session,
+        req,
+        token_rx,
+        cancel,
+        DrainSink::Buffered {
+            logprobs: Vec::new(),
+        },
+    )
+    .await
+}
+
 async fn drain_token_stream(
     services: &DaemonServices,
     session: &ModelSession,
     req: &PreparedRequest,
     mut token_rx: mpsc::Receiver<TokenBatch>,
     cancel: &CancellationToken,
-    mut sink: DrainSink<'_, '_>,
+    mut sink: DrainSink<'_>,
 ) -> DrainOutcome {
     let mut detok = session.new_detokenizer(matches!(req.format, ResponseFormat::Chat(_)));
     let mut holdback = StopHoldback::new(req.stop_sequences.clone());
@@ -495,7 +575,8 @@ async fn drain_token_stream(
                         &filtered_lp
                     };
                     let mut events = Vec::new();
-                    emitter.emit_batch(&safe, lp, |id| session.decode_token(id), &mut events);
+                    let mut decode_tok = |id| session.decode_token(id);
+                    emitter.emit_batch(&safe, lp, &mut decode_tok, &mut events);
                     if holdback.hit_stop() {
                         cancel.cancel();
                     }
@@ -756,7 +837,7 @@ struct NonStreamingChoice {
     logged_tc: Value,
 }
 
-fn decode_non_streaming_text(
+pub(crate) fn decode_non_streaming_text(
     session: &ModelSession,
     req: &PreparedRequest,
     generated: &[i32],

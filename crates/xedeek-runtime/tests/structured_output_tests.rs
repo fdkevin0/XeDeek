@@ -729,3 +729,83 @@ fn think_fence_inside_mode_and_invalid_fence_validation() {
     assert!(factory.create_mask(&eos_close).is_err());
     assert!(factory.create_mask(&same_id).is_err());
 }
+
+#[test]
+fn think_budget_forces_close_tag_and_resumes_unconstrained_answer() {
+    let vocab: Vec<Vec<u8>> = [
+        b"thought" as &[u8],
+        b"answer",
+        b"!",
+        b"", // 3: <think>
+        b"", // 4: </think>
+        b"", // 5: EOS
+    ]
+    .into_iter()
+    .map(<[u8]>::to_vec)
+    .collect();
+    let factory = StructuredOutputFactory::new(&vocab, Some(5)).expect("factory");
+    let fence = ThinkFence::inside(Some(3), 4).with_budget(2);
+    let mode = ResponseFormatMode::Text.with_think_fence(fence);
+    assert!(mode.is_constrained());
+    let mut mask = factory.create_mask(&mode).expect("mask").expect("some");
+
+    // First 2 thinking tokens allowed; EOS and nested <think> blocked.
+    check_logits_membership(&mask, 6, &[0, 1, 2, 4], &[3, 5]);
+    assert!(mask.advance_token(0));
+    assert!(mask.advance_token(0));
+
+    // Budget (2) exhausted: ONLY </think> (token 4) is allowed.
+    assert_masked_state(&mask, 6, &[4]);
+    assert!(!mask.advance_token(0));
+    assert!(mask.advance_token(4));
+
+    // After </think>, unconstrained answer generation resumes (including EOS!).
+    check_logits_membership(&mask, 6, &[0, 1, 2, 3, 4, 5], &[]);
+    assert!(!mask.is_complete());
+    assert!(mask.advance_token(1));
+    assert!(mask.advance_token(5));
+}
+
+#[test]
+fn lark_grammar_constrains_protocol_tool_calls_with_optional_think_budget() {
+    let vocab: Vec<Vec<u8>> = [
+        b"[TOOL_CALLS]" as &[u8],
+        b"get_weather",
+        b"[ARGS]",
+        b"{",
+        b"\"city\"",
+        b":",
+        b"\"Paris\"",
+        b"}",
+        b"bad_text",
+        b"think",
+        b"", // 10: [THINK]
+        b"", // 11: [/THINK]
+        b"", // 12: EOS
+    ]
+    .into_iter()
+    .map(<[u8]>::to_vec)
+    .collect();
+    let factory = StructuredOutputFactory::new(&vocab, Some(12)).expect("factory");
+    let lark = r#"
+start: "[TOOL_CALLS]" "get_weather" "[ARGS]" args
+args: %json {"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}
+"#;
+    let fence = ThinkFence::optional(10, 11).with_budget(1);
+    let mode = ResponseFormatMode::LarkGrammar(lark.to_owned()).with_think_fence(fence);
+    let mut mask = factory.create_mask(&mode).expect("mask").expect("some");
+
+    // Step 0: only [THINK] (10) or [TOOL_CALLS] (0) allowed; prose (8) blocked.
+    check_logits_membership(&mask, 13, &[0, 10], &[1, 8, 11, 12]);
+    // Enter thinking, spend budget=1 token, then [/THINK] is forced.
+    assert!(mask.advance_token(10));
+    assert!(mask.advance_token(9));
+    assert_masked_state(&mask, 13, &[11]);
+    assert!(mask.advance_token(11));
+
+    // Now Lark tool call grammar is enforced token-by-token.
+    assert_masked_state(&mask, 13, &[0]);
+    advance_all(&mut mask, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    assert!(mask.is_complete());
+    assert!(mask.advance_token(12));
+}

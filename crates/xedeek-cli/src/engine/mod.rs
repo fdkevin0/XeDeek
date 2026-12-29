@@ -71,6 +71,7 @@ pub fn session_config_from_spec(spec: &ModelSpec, daemon_cfg: &DaemonConfig) -> 
             .unwrap_or(daemon_cfg.max_batch_size)
             .clamp(1, 8),
         max_queued_requests: daemon_cfg.max_queued_requests,
+        queue_wait_timeout_ms: daemon_cfg.queue_wait_timeout_ms,
         fail_fast_on_full: daemon_cfg.fail_fast_on_full,
     }
 }

@@ -97,6 +97,7 @@ async fn uds_runner_round_trip_ready_generate_idle_and_shutdown() {
         eos_id: 302,
         max_batch_size: 2,
         max_queued_requests: 8,
+        queue_wait_timeout_ms: 0,
         fail_fast_on_full: false,
     };
     let state = Arc::new(

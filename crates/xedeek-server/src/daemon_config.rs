@@ -79,6 +79,8 @@ define_config_with_defaults! {
         pub max_batch_size: usize = DEFAULT_MAX_BATCH_SIZE,
         /// Maximum queued inference requests awaiting a batch slot (default `4`).
         pub max_queued_requests: usize = DEFAULT_MAX_QUEUED_REQUESTS,
+        /// Maximum milliseconds a queued request waits for a batch slot before HTTP 503 rejection (`0` = wait indefinitely).
+        pub queue_wait_timeout_ms: u64,
         /// Whether to reject new requests immediately with HTTP 503 when the queue is full.
         pub fail_fast_on_full: bool,
         /// CPU thread count for hybrid MoE expert execution (`0` = auto-detect).

@@ -17,6 +17,10 @@ use tokio::net::TcpListener;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use xedeek_runtime::telemetry::{DaemonStateKind, DASHBOARD_HTML, REDACTED_DAEMON_ERROR};
 
+use crate::anthropic::{
+    anthropic_error_response, anthropic_unavailable_response, finish_anthropic_non_streaming,
+    parse_anthropic_request, spawn_anthropic_sse_response,
+};
 use crate::control_routes::json_err;
 use crate::lifecycle::DaemonState;
 use crate::openai::{
@@ -27,6 +31,7 @@ use crate::sse::{finish_non_streaming, spawn_sse_response};
 
 static COMPLETION_SEQ: AtomicU64 = AtomicU64::new(0);
 static TEXT_COMPLETION_SEQ: AtomicU64 = AtomicU64::new(0);
+static ANTHROPIC_MSG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Cross-Origin Resource Sharing policy for the HTTP data plane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,10 +140,17 @@ fn resolve_api_key(raw: Option<&str>) -> Option<Arc<str>> {
         .map(Arc::<str>::from)
 }
 
-fn unauthorized_api_key_response() -> Response {
+fn unauthorized_api_key_response(is_anthropic: bool) -> Response {
+    if is_anthropic {
+        return anthropic_error_response(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "Invalid or missing API key. Provide `x-api-key: <XEDEEK_API_KEY>` or `Authorization: Bearer <XEDEEK_API_KEY>`.",
+        );
+    }
     let body = json!({
         "error": {
-            "message": "Invalid or missing API key. Provide `Authorization: Bearer <XEDEEK_API_KEY>`.",
+            "message": "Invalid or missing API key. Provide `Authorization: Bearer <XEDEEK_API_KEY>` or `x-api-key: <XEDEEK_API_KEY>`.",
             "type": "authentication_error",
             "param": Value::Null,
             "code": "invalid_api_key",
@@ -152,23 +164,31 @@ fn unauthorized_api_key_response() -> Response {
         .into_response()
 }
 
-async fn require_bearer_auth(
+async fn require_api_key_auth(
     State(expected_key): State<Arc<str>>,
     request: Request,
     next: Next,
 ) -> Response {
-    if request.uri().path() == "/health" {
+    let path = request.uri().path();
+    if path == "/health" {
         return next.run(request).await;
     }
-    let provided = request
+    let bearer = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
-    if provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_key.as_bytes())) {
+    let x_api_key = request
+        .headers()
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok());
+    let authorized = bearer
+        .or(x_api_key)
+        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_key.as_bytes()));
+    if authorized {
         next.run(request).await
     } else {
-        unauthorized_api_key_response()
+        unauthorized_api_key_response(path == "/v1/messages")
     }
 }
 
@@ -208,11 +228,15 @@ pub fn build_daemon_router_with_auth(
             "/v1/completions",
             post(handle_daemon_completions).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
+        .route(
+            "/v1/messages",
+            post(handle_daemon_anthropic_messages).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .with_state(state);
     let router = if let Some(expected_key) = resolve_api_key(api_key) {
         router.layer(middleware::from_fn_with_state(
             expected_key,
-            require_bearer_auth,
+            require_api_key_auth,
         ))
     } else {
         router
@@ -330,11 +354,74 @@ fn active_session_or_unavailable(state: &DaemonState) -> Result<Arc<ModelSession
     Err(Box::new(resp))
 }
 
+#[derive(Clone, Copy)]
+enum InferenceEndpoint {
+    OpenAiChat,
+    OpenAiCompletion,
+    AnthropicMessages,
+}
+
+impl InferenceEndpoint {
+    fn parse_input(
+        self,
+        raw_body: &[u8],
+        metrics: &xedeek_runtime::telemetry::ServerMetrics,
+    ) -> Result<PrepareInput, Box<Response>> {
+        let parsed = match self {
+            Self::OpenAiChat => ValidatedChatRequest::parse(raw_body).map(PrepareInput::Chat),
+            Self::OpenAiCompletion => {
+                ValidatedCompletionRequest::parse(raw_body).map(PrepareInput::Completion)
+            }
+            Self::AnthropicMessages => parse_anthropic_request(raw_body).map(PrepareInput::Chat),
+        };
+        parsed.map_err(|e| {
+            Box::new(match self {
+                Self::AnthropicMessages => {
+                    metrics.record_http_rejection(400);
+                    anthropic_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        e.message,
+                    )
+                }
+                Self::OpenAiChat | Self::OpenAiCompletion => {
+                    reject_bad_request(metrics, e.message, Some(e.code))
+                }
+            })
+        })
+    }
+
+    fn next_id(self) -> String {
+        let (seq, prefix) = match self {
+            Self::OpenAiChat => (&COMPLETION_SEQ, "chatcmpl"),
+            Self::OpenAiCompletion => (&TEXT_COMPLETION_SEQ, "cmpl"),
+            Self::AnthropicMessages => (&ANTHROPIC_MSG_SEQ, "msg"),
+        };
+        format!(
+            "{prefix}-{}-{}",
+            unix_epoch_ms(),
+            seq.fetch_add(1, Ordering::Relaxed) + 1
+        )
+    }
+
+    fn shutdown_response(self, metrics: &xedeek_runtime::telemetry::ServerMetrics) -> Response {
+        match self {
+            Self::AnthropicMessages => {
+                metrics.record_http_rejection(503);
+                anthropic_unavailable_response("Server shutting down")
+            }
+            Self::OpenAiChat | Self::OpenAiCompletion => {
+                reject_unavailable(metrics, "Server shutting down", "server_shutting_down")
+            }
+        }
+    }
+}
+
 async fn dispatch_inference(
     state: &DaemonState,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     raw_body: Bytes,
-    is_chat: bool,
+    endpoint: InferenceEndpoint,
 ) -> Response {
     let session = match active_session_or_unavailable(state) {
         Ok(s) => s,
@@ -342,37 +429,21 @@ async fn dispatch_inference(
     };
     let services = state.services();
     let t_arrival = Instant::now();
-    let input = if is_chat {
-        ValidatedChatRequest::parse(&raw_body).map(PrepareInput::Chat)
-    } else {
-        ValidatedCompletionRequest::parse(&raw_body).map(PrepareInput::Completion)
-    };
-    let input = match input {
+    let input = match endpoint.parse_input(&raw_body, &services.metrics) {
         Ok(v) => v,
-        Err(e) => return reject_bad_request(&services.metrics, e.message, Some(e.code)),
+        Err(resp) => return *resp,
     };
     let stream = input.stream();
     if let Err(resp) = session.check_admission_capacity(&services) {
         return *resp;
     }
-    let (seq, prefix) = if is_chat {
-        (&COMPLETION_SEQ, "chatcmpl")
-    } else {
-        (&TEXT_COMPLETION_SEQ, "cmpl")
-    };
-    let cmpl_id = format!(
-        "{prefix}-{}-{}",
-        unix_epoch_ms(),
-        seq.fetch_add(1, Ordering::Relaxed) + 1
-    );
+    let cmpl_id = endpoint.next_id();
     let client_ip = connect_info.map_or_else(String::new, |Extension(ConnectInfo(addr))| {
         addr.ip().to_string()
     });
     let prepared = tokio::select! {
         biased;
-        () = session.cancelled() => return reject_unavailable(
-            &services.metrics, "Server shutting down", "server_shutting_down",
-        ),
+        () = session.cancelled() => return endpoint.shutdown_response(&services.metrics),
         result = session.prepare_request(&services, input, cmpl_id, client_ip, t_arrival) => result,
     };
     let prepared = match prepared {
@@ -380,6 +451,10 @@ async fn dispatch_inference(
         Err(resp) => return *resp,
     };
     let admitted = match session.admit_request(&services) {
+        Ok(slot) => slot,
+        Err(resp) => return *resp,
+    };
+    let admitted = match session.wait_for_slot(&services, admitted).await {
         Ok(slot) => slot,
         Err(resp) => return *resp,
     };
@@ -391,25 +466,45 @@ async fn dispatch_inference(
         prepared.skipped_images,
         admitted,
     );
-    if stream {
-        spawn_sse_response(
+    match (endpoint, stream) {
+        (InferenceEndpoint::AnthropicMessages, true) => spawn_anthropic_sse_response(
             services,
             session,
             prepared.req,
             token_rx,
             engine_task,
             child_cancel,
-        )
-    } else {
-        finish_non_streaming(
+        ),
+        (InferenceEndpoint::AnthropicMessages, false) => {
+            finish_anthropic_non_streaming(
+                services,
+                session,
+                prepared.req,
+                token_rx,
+                engine_task,
+                child_cancel,
+            )
+            .await
+        }
+        (_, true) => spawn_sse_response(
             services,
             session,
             prepared.req,
             token_rx,
             engine_task,
             child_cancel,
-        )
-        .await
+        ),
+        (_, false) => {
+            finish_non_streaming(
+                services,
+                session,
+                prepared.req,
+                token_rx,
+                engine_task,
+                child_cancel,
+            )
+            .await
+        }
     }
 }
 
@@ -418,7 +513,13 @@ async fn handle_daemon_chat_completions(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     raw_body: Bytes,
 ) -> Response {
-    dispatch_inference(&state, connect_info, raw_body, true).await
+    dispatch_inference(
+        &state,
+        connect_info,
+        raw_body,
+        InferenceEndpoint::OpenAiChat,
+    )
+    .await
 }
 
 async fn handle_daemon_completions(
@@ -426,7 +527,27 @@ async fn handle_daemon_completions(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     raw_body: Bytes,
 ) -> Response {
-    dispatch_inference(&state, connect_info, raw_body, false).await
+    dispatch_inference(
+        &state,
+        connect_info,
+        raw_body,
+        InferenceEndpoint::OpenAiCompletion,
+    )
+    .await
+}
+
+async fn handle_daemon_anthropic_messages(
+    State(state): State<Arc<DaemonState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    raw_body: Bytes,
+) -> Response {
+    dispatch_inference(
+        &state,
+        connect_info,
+        raw_body,
+        InferenceEndpoint::AnthropicMessages,
+    )
+    .await
 }
 
 async fn handle_daemon_metrics(State(state): State<Arc<DaemonState>>) -> Response {

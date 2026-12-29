@@ -273,7 +273,9 @@ impl InferenceEngine for StubEngine {
                 let reply = match req.sampling.response_format.inner_format() {
                     ResponseFormatMode::JsonObject => r#"{"ok":true}"#,
                     ResponseFormatMode::JsonSchema(_) => r#"{"answer":42,"ok":true}"#,
-                    ResponseFormatMode::Text | ResponseFormatMode::AfterThink { .. } => "Hi",
+                    ResponseFormatMode::LarkGrammar(_)
+                    | ResponseFormatMode::Text
+                    | ResponseFormatMode::AfterThink { .. } => "Hi",
                 };
                 let ids = tok
                     .bpe()
@@ -566,6 +568,7 @@ impl LoadedTestServer {
             host: "127.0.0.1".into(),
             port: 0,
             max_batch_size: cfg.max_batch_size,
+            queue_wait_timeout_ms: cfg.queue_wait_timeout_ms,
             fail_fast_on_full: cfg.fail_fast_on_full,
             ..DaemonConfig::default()
         };

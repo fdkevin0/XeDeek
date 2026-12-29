@@ -108,6 +108,13 @@
       "minimum": 0,
       "default": 4
     },
+    "queue_wait_timeout_ms": {
+      "description": "Maximum milliseconds a queued request waits for a batch slot before HTTP 503 rejection (`0` = wait indefinitely).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 0
+    },
     "fail_fast_on_full": {
       "description": "Whether to reject new requests immediately with HTTP 503 when the queue is full.",
       "type": "boolean",

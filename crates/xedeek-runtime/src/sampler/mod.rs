@@ -30,12 +30,15 @@ pub use params::{
     DraftDist, ResponseFormatMode, SamplingParams, SamplingParamsError, SpecVerifyResult,
 };
 pub use structured_output::{
-    validate_json_schema, StructuredOutputError, StructuredOutputFactory, StructuredOutputMask,
-    ThinkFence,
+    validate_json_schema, validate_lark_grammar, StructuredOutputError, StructuredOutputFactory,
+    StructuredOutputMask, ThinkFence,
 };
 
 use crate::sampler::leviathan::verify_from_distribution;
-use crate::sampler::penalties::{apply_penalties_candidates, apply_penalties_slice};
+use crate::sampler::penalties::{
+    apply_logit_bias_candidates, apply_logit_bias_slice, apply_penalties_candidates,
+    apply_penalties_slice,
+};
 use crate::sampler::top_kp::{
     argmax, build_target_distribution, desc_cmp, finalize_candidates_distribution, Candidate,
 };
@@ -124,12 +127,18 @@ impl TokenSampler {
         );
     }
 
-    /// Samples a single token ID from `logits` (mutating `logits` in place for penalties).
+    /// Applies configured per-token-ID logit biases in place to `logits`.
+    pub fn apply_logit_bias(&self, logits: &mut [f32]) {
+        apply_logit_bias_slice(&self.params, logits);
+    }
+
+    /// Samples a single token ID from `logits` (mutating `logits` in place for penalties and bias).
     pub fn sample(&mut self, logits: &mut [f32], recent_tokens: &[i32]) -> i32 {
         if logits.is_empty() {
             return 0;
         }
         self.apply_penalties(logits, recent_tokens);
+        self.apply_logit_bias(logits);
         if self.params.is_greedy_temperature() {
             return argmax(logits);
         }
@@ -162,6 +171,7 @@ impl TokenSampler {
             recent_tokens,
             &mut self.penalty_scratch,
         );
+        apply_logit_bias_candidates(&self.params, &mut self.candidates);
         self.candidates.sort_unstable_by(desc_cmp);
         if self.params.is_greedy_temperature() {
             return TopKPrep::Greedy(self.candidates[0].id);

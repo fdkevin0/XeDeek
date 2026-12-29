@@ -104,3 +104,33 @@ pub fn apply_penalties_candidates(
         }
     }
 }
+
+/// Adds finite per-token-ID logit biases in place to `logits`, ignoring out-of-range IDs.
+pub fn apply_logit_bias_slice(params: &SamplingParams, logits: &mut [f32]) {
+    if params.logit_bias.is_empty() || logits.is_empty() {
+        return;
+    }
+    for (&token_id, &bias) in &params.logit_bias {
+        if bias.is_finite() {
+            if let Some(slot) = logits.get_mut(token_id as usize) {
+                *slot += bias;
+            }
+        }
+    }
+}
+
+/// Adds finite per-token-ID logit biases in place to pre-extracted candidates.
+pub fn apply_logit_bias_candidates(params: &SamplingParams, candidates: &mut [Candidate]) {
+    if params.logit_bias.is_empty() || candidates.is_empty() {
+        return;
+    }
+    for cand in candidates.iter_mut() {
+        if let Ok(token_id) = u32::try_from(cand.id) {
+            if let Some(&bias) = params.logit_bias.get(&token_id) {
+                if bias.is_finite() {
+                    cand.val += bias;
+                }
+            }
+        }
+    }
+}

@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
+pub mod anthropic;
 pub mod assistant_cache;
 pub mod daemon;
 pub mod daemon_config;
@@ -31,6 +32,7 @@ pub mod openai;
 pub mod routes;
 pub mod sse;
 pub mod timings;
+mod tool_grammar;
 
 pub use daemon::{control_routes, lifecycle, runner_proto, session};
 pub use daemon_config::DaemonConfig;

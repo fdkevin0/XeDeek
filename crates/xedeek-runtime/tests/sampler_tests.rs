@@ -297,6 +297,28 @@ fn sampling_params_validate_rejects_nan_and_out_of_range() {
         |p| p.logprobs = Some(21),
         SamplingParamsError::InvalidLogprobs(21),
     );
+    assert_invalid(|p| p.min_p = -0.05, SamplingParamsError::InvalidMinP(-0.05));
+    assert_invalid(|p| p.min_p = 1.05, SamplingParamsError::InvalidMinP(1.05));
+    assert!(matches!(
+        params_with(|p| p.min_p = f32::NAN).validate(),
+        Err(SamplingParamsError::InvalidMinP(_))
+    ));
+    assert_invalid(
+        |p| {
+            p.logit_bias.insert(7, f32::INFINITY);
+        },
+        SamplingParamsError::InvalidLogitBias {
+            token_id: 7,
+            bias: f32::INFINITY,
+        },
+    );
+    assert!(matches!(
+        params_with(|p| {
+            p.logit_bias.insert(3, f32::NAN);
+        })
+        .validate(),
+        Err(SamplingParamsError::InvalidLogitBias { token_id: 3, .. })
+    ));
 
     assert!(!SamplingParams {
         logprobs: Some(2),
@@ -308,6 +330,81 @@ fn sampling_params_validate_rejects_nan_and_out_of_range() {
         ..SamplingParams::greedy()
     }
     .is_pure_greedy());
+    assert!(!params_with(|p| {
+        *p = SamplingParams::greedy();
+        p.logit_bias.insert(1, 2.0);
+    })
+    .is_pure_greedy());
+}
+
+#[test]
+fn min_p_truncates_low_probability_tail_and_preserves_top_token() {
+    // Softmax at T=1.0 over [2.0, 1.5, -2.0, -4.0]:
+    // weights ~ [1.0, 0.6065, 0.0183, 0.0025] -> relative to p_max: [1.0, 0.6065, 0.0183, 0.0025].
+    // With min_p = 0.5, only tokens 0 and 1 survive.
+    let base = [2.0f32, 1.5, -2.0, -4.0];
+    let p_half = params_with(|p| {
+        p.temperature = 1.0;
+        p.top_k = 0;
+        p.top_p = 1.0;
+        p.min_p = 0.5;
+        p.repetition_penalty = 1.0;
+        p.seed = 77;
+    });
+    assert_samples_within(p_half.clone(), &base, 400, &[0, 1]);
+    let counts = sample_histogram(p_half, &base, 400);
+    assert!(counts[0] > 0 && counts[1] > 0 && counts[2] == 0 && counts[3] == 0);
+
+    // min_p = 1.0 keeps only the highest-probability token (and never empties the support).
+    let p_one = params_with(|p| {
+        p.temperature = 1.0;
+        p.top_k = 0;
+        p.top_p = 1.0;
+        p.min_p = 1.0;
+        p.repetition_penalty = 1.0;
+        p.seed = 78;
+    });
+    assert_samples_within(p_one, &base, 64, &[0]);
+
+    // min_p = 0.5 also applies cleanly on the top-K pre-extracted path.
+    let mut topk_sampler = TokenSampler::new(params_with(|p| {
+        p.temperature = 1.0;
+        p.top_k = 0;
+        p.top_p = 1.0;
+        p.min_p = 0.5;
+        p.repetition_penalty = 1.0;
+        p.seed = 79;
+    }));
+    let tok = topk_sampler.sample_from_topk(&[2.0, -2.0, -4.0], &[10, 20, 30], &[]);
+    assert_eq!(tok, 10);
+}
+
+#[test]
+fn logit_bias_shifts_greedy_stochastic_and_topk_sampling() {
+    // Positive bias promotes token 2 above token 0 in greedy decoding; out-of-range ID 999 ignored.
+    let greedy_bias = params_with(|p| {
+        *p = SamplingParams::greedy();
+        p.logit_bias.insert(2, 5.0);
+        p.logit_bias.insert(999, 100.0);
+    });
+    assert!(greedy_bias.validate().is_ok());
+    let mut sampler = TokenSampler::new(greedy_bias);
+    assert_eq!(sampler.sample(&mut [3.0, 2.0, 0.0, 1.0], &[]), 2);
+    assert_eq!(
+        sampler.sample_from_topk(&[3.0, 2.0, 0.0], &[0, 1, 2], &[]),
+        2
+    );
+
+    // Strong negative bias suppresses token 0 in stochastic sampling.
+    let suppress_zero = params_with(|p| {
+        p.temperature = 0.8;
+        p.top_k = 0;
+        p.top_p = 1.0;
+        p.repetition_penalty = 1.0;
+        p.seed = 99;
+        p.logit_bias.insert(0, -100.0);
+    });
+    assert_samples_within(suppress_zero, &[5.0, 1.0, 1.0], 200, &[1, 2]);
 }
 
 #[test]

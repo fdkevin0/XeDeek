@@ -98,8 +98,8 @@ fn softmax_candidates(
     true
 }
 
-/// Converts sorted `candidates` into a normalized, top-p truncated probability distribution in
-/// `probs[0..keep]`, returning `keep`.
+/// Converts sorted `candidates` into a normalized, `min_p`- and `top_p`-truncated probability
+/// distribution in `probs[0..keep]`, returning `keep`.
 pub fn finalize_candidates_distribution(
     params: &SamplingParams,
     candidates: &[Candidate],
@@ -114,24 +114,40 @@ pub fn finalize_candidates_distribution(
         probs[0] = 1.0;
         return 1;
     }
+    let mut keep = count;
+    if params.min_p.is_finite() && params.min_p > 0.0 {
+        let min_prob = probs[0] * f64::from(params.min_p);
+        let min_keep = probs[..keep]
+            .iter()
+            .take_while(|&&p| p >= min_prob)
+            .count()
+            .max(1);
+        if min_keep < keep {
+            keep = min_keep;
+            let sum: f64 = probs[..keep].iter().sum();
+            if sum > 0.0 && sum.is_finite() {
+                renorm(&mut probs[..keep], sum);
+            }
+        }
+    }
     if params.top_p >= 1.0 - 1e-7 {
-        return count;
+        return keep;
     }
 
     let threshold = f64::from(params.top_p);
     let mut cum = 0.0f64;
-    let keep = probs
+    let top_p_keep = probs[..keep]
         .iter()
         .enumerate()
         .find_map(|(i, &p)| {
             cum += p;
             (cum >= threshold).then_some(i + 1)
         })
-        .unwrap_or(count);
-    if keep < count {
-        renorm(&mut probs[..keep], cum);
+        .unwrap_or(keep);
+    if top_p_keep < keep {
+        renorm(&mut probs[..top_p_keep], cum);
     }
-    keep
+    top_p_keep
 }
 
 fn try_fast_top_p_prefix(
@@ -241,8 +257,9 @@ pub fn build_target_distribution(
     }
     let use_top_k = params.top_k > 0 && params.top_k < vocab;
     let use_top_p = params.top_p < 1.0 - 1e-7;
+    let use_min_p = params.min_p.is_finite() && params.min_p > 0.0;
 
-    if !use_top_k && use_top_p && vocab > 256 {
+    if !use_top_k && use_top_p && !use_min_p && vocab > 256 {
         if let Some(keep) = try_fast_top_p_prefix(params, logits, candidates, probs) {
             return keep;
         }
@@ -280,7 +297,7 @@ pub fn build_target_distribution(
             (max_logit, best_idx) = (val, i);
         }
     }
-    if use_top_p {
+    if use_top_p || use_min_p {
         candidates.sort_unstable_by(desc_cmp);
         return finalize_candidates_distribution(params, candidates, probs);
     }

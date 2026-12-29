@@ -1289,11 +1289,13 @@ pub(crate) fn profile_causal_target_ops<T: CausalTarget>(
 }
 
 /// Returns `true` when `sampling` requires full-vocabulary CPU logits on every decode step
-/// (log-probability extraction or grammar-constrained decoding), bypassing Top-64 / speculative
-/// fast paths.
+/// (log-probability extraction, logit bias, or grammar/think-budget decoding), bypassing Top-64 /
+/// speculative fast paths.
 #[must_use]
 pub fn requires_full_logits(sampling: &SamplingParams) -> bool {
-    sampling.logprobs.is_some() || sampling.response_format != ResponseFormatMode::Text
+    sampling.logprobs.is_some()
+        || sampling.response_format.is_constrained()
+        || !sampling.logit_bias.is_empty()
 }
 
 /// Per-engine cache holding vocabulary byte pieces and a lazily built [`StructuredOutputFactory`]
@@ -1323,7 +1325,7 @@ impl StructuredOutputCache {
         mode: &ResponseFormatMode,
         eos_id: i32,
     ) -> Result<Option<StructuredOutputMask>, EngineError> {
-        if matches!(mode, ResponseFormatMode::Text) {
+        if !mode.is_constrained() {
             return Ok(None);
         }
         let Some(ref vocab) = self.vocab_pieces else {

@@ -12,42 +12,55 @@ use thiserror::Error;
 use toktrie::{ApproximateTokEnv, SimpleVob, TokEnv, TokRxInfo, TokTrie};
 
 /// Token-ID boundaries allowing unconstrained reasoning (e.g. `[THINK]...[/THINK]` or
-/// `<think>...</think>`) before activating a structured-output JSON grammar mask.
+/// `<think>...</think>`) before activating a structured-output grammar mask, with an optional
+/// token budget that forces `close_id` once reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThinkFence {
     /// Opening delimiter token ID (e.g. `[THINK]` on Mistral 5) when generation starts outside
     /// a reasoning block, or `Some(id)` to suppress nested openings while inside thinking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_id: Option<u32>,
-    /// Closing delimiter token ID (e.g. `[/THINK]` or `</think>`) that activates the JSON
-    /// grammar mask on the very next token.
+    /// Closing delimiter token ID (e.g. `[/THINK]` or `</think>`) that terminates reasoning
+    /// and activates the downstream grammar mask (or unconstrained answer generation).
     pub close_id: u32,
     /// `true` when the prompt already opened the reasoning block (e.g. ends with `<think>`).
     #[serde(default)]
     pub initially_in_think: bool,
+    /// Optional maximum number of tokens allowed inside thinking before forcing `close_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<usize>,
 }
 
 impl ThinkFence {
     /// Optional reasoning prefix starting outside think mode: step 0 accepts either `open_id`
-    /// (entering unconstrained thinking until `close_id`) or any initial JSON token directly.
+    /// (entering unconstrained thinking until `close_id`) or any initial constrained/text token.
     #[must_use]
     pub const fn optional(open_id: u32, close_id: u32) -> Self {
         Self {
             open_id: Some(open_id),
             close_id,
             initially_in_think: false,
+            budget_tokens: None,
         }
     }
 
     /// Reasoning already opened by the prompt: generation stays unconstrained (with EOS masked)
-    /// until `close_id` is sampled, then activates the JSON grammar mask.
+    /// until `close_id` is sampled (or `budget_tokens` forces it), then transitions to answer/grammar.
     #[must_use]
     pub const fn inside(open_id: Option<u32>, close_id: u32) -> Self {
         Self {
             open_id,
             close_id,
             initially_in_think: true,
+            budget_tokens: None,
         }
+    }
+
+    /// Sets a maximum token budget inside the thinking block before forcing `close_id`.
+    #[must_use]
+    pub const fn with_budget(mut self, budget_tokens: usize) -> Self {
+        self.budget_tokens = Some(budget_tokens);
+        self
     }
 }
 
@@ -62,9 +75,12 @@ pub enum ResponseFormatMode {
     JsonObject,
     /// Constrain generation to JSON matching the pre-validated JSON Schema Draft 2020-12 object.
     JsonSchema(Value),
-    /// Allow unconstrained reasoning delimited by [`ThinkFence`] before enforcing `format`.
+    /// Constrain generation to an `llguidance` Lark grammar (e.g. protocol-native tool calls).
+    LarkGrammar(String),
+    /// Allow reasoning delimited by [`ThinkFence`] (optionally bounded by `budget_tokens`)
+    /// before enforcing `format`.
     AfterThink {
-        /// Token-ID fence controlling when JSON masking activates.
+        /// Token-ID fence controlling when thinking ends and downstream masking activates.
         fence: ThinkFence,
         /// Underlying structured-output constraint enforced once reasoning closes or is skipped.
         format: Box<Self>,
@@ -82,10 +98,16 @@ impl ResponseFormatMode {
         cur
     }
 
-    /// Returns `true` when this mode enforces a JSON grammar constraint.
+    /// Returns `true` when this mode enforces a grammar constraint or a thinking token budget.
     #[must_use]
     pub fn is_constrained(&self) -> bool {
-        !matches!(self.inner_format(), Self::Text)
+        match self {
+            Self::Text => false,
+            Self::AfterThink { fence, format } => {
+                fence.budget_tokens.is_some() || format.is_constrained()
+            }
+            Self::JsonObject | Self::JsonSchema(_) | Self::LarkGrammar(_) => true,
+        }
     }
 
     /// Returns the JSON Schema payload if this mode constrains output against a schema.
@@ -97,15 +119,24 @@ impl ResponseFormatMode {
         }
     }
 
-    /// Wraps a constrained format in [`Self::AfterThink`] (leaving [`Self::Text`] unchanged and
-    /// replacing any existing fence without nesting).
+    /// Returns the Lark grammar source if this mode constrains output with a Lark grammar.
+    #[must_use]
+    pub fn lark_grammar(&self) -> Option<&str> {
+        match self.inner_format() {
+            Self::LarkGrammar(lark) => Some(lark.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Wraps a format in [`Self::AfterThink`] (leaving unconstrained [`Self::Text`] without a
+    /// `budget_tokens` cap unchanged and replacing any existing fence without nesting).
     #[must_use]
     pub fn with_think_fence(self, fence: ThinkFence) -> Self {
         let mut inner = self;
         while let Self::AfterThink { format, .. } = inner {
             inner = *format;
         }
-        if matches!(inner, Self::Text) {
+        if matches!(inner, Self::Text) && fence.budget_tokens.is_none() {
             return Self::Text;
         }
         Self::AfterThink {
@@ -127,6 +158,9 @@ pub enum StructuredOutputError {
     /// The supplied JSON Schema is malformed, non-object, unsatisfiable, or exceeds parser limits.
     #[error("invalid JSON schema: {0}")]
     InvalidSchema(String),
+    /// The supplied Lark grammar is malformed, unsatisfiable, or exceeds parser limits.
+    #[error("invalid Lark grammar: {0}")]
+    InvalidGrammar(String),
     /// Vocabulary or `llguidance` parser initialization failed.
     #[error("structured output initialization failed: {0}")]
     InitFailed(String),
@@ -151,6 +185,17 @@ fn build_json_schema_init(schema: &Value) -> Result<GrammarInit, StructuredOutpu
     )))
 }
 
+fn build_lark_init(lark: &str) -> Result<GrammarInit, StructuredOutputError> {
+    if lark.trim().is_empty() {
+        return Err(StructuredOutputError::InvalidGrammar(
+            "Lark grammar must not be empty".into(),
+        ));
+    }
+    Ok(GrammarInit::Serialized(TopLevelGrammar::from_lark(
+        lark.to_owned(),
+    )))
+}
+
 /// Validates a JSON Schema upfront without requiring a loaded tokenizer.
 ///
 /// # Errors
@@ -163,6 +208,20 @@ pub fn validate_json_schema(schema: &Value) -> Result<(), StructuredOutputError>
     init.to_cgrammar(None, &mut logger, ParserLimits::default(), Vec::new())
         .map(|_| ())
         .map_err(|err| StructuredOutputError::InvalidSchema(err.to_string()))
+}
+
+/// Validates an `llguidance` Lark grammar upfront without requiring a loaded tokenizer.
+///
+/// # Errors
+///
+/// Returns [`StructuredOutputError::InvalidGrammar`] if `lark` is empty or cannot be compiled
+/// into a valid `llguidance` grammar within default limits.
+pub fn validate_lark_grammar(lark: &str) -> Result<(), StructuredOutputError> {
+    let init = build_lark_init(lark)?;
+    let mut logger = Logger::new(0, 0);
+    init.to_cgrammar(None, &mut logger, ParserLimits::default(), Vec::new())
+        .map(|_| ())
+        .map_err(|err| StructuredOutputError::InvalidGrammar(err.to_string()))
 }
 
 /// Reusable per-model [`llguidance::ParserFactory`] holding the precomputed [`TokTrie`] over a
@@ -247,12 +306,12 @@ impl StructuredOutputFactory {
         })
     }
 
-    /// Creates a [`StructuredOutputMask`] for `mode`, returning `Ok(None)` for
+    /// Creates a [`StructuredOutputMask`] for `mode`, returning `Ok(None)` for unconstrained
     /// [`ResponseFormatMode::Text`].
     ///
     /// # Errors
     ///
-    /// Returns [`StructuredOutputError`] if a `JsonSchema` is invalid, a [`ThinkFence`] references
+    /// Returns [`StructuredOutputError`] if a schema/grammar is invalid, a [`ThinkFence`] references
     /// out-of-range/conflicting token IDs, or parser initialization fails.
     pub fn create_mask(
         &self,
@@ -262,14 +321,60 @@ impl StructuredOutputFactory {
             ResponseFormatMode::Text => Ok(None),
             ResponseFormatMode::JsonObject => self.json_object_mask().map(Some),
             ResponseFormatMode::JsonSchema(schema) => self.json_schema_mask(schema).map(Some),
+            ResponseFormatMode::LarkGrammar(lark) => self.lark_grammar_mask(lark).map(Some),
             ResponseFormatMode::AfterThink { fence, format } => {
-                let Some(mask) = self.create_mask(format.inner_format())? else {
-                    return Ok(None);
+                let inner = format.inner_format();
+                let mask = match self.create_mask(inner)? {
+                    Some(mask) => mask,
+                    None if fence.budget_tokens.is_some() => self.unconstrained_mask(),
+                    None => return Ok(None),
                 };
                 mask.with_think_fence(*fence, Arc::clone(&self.think_allowed))
                     .map(Some)
             }
         }
+    }
+
+    fn unconstrained_mask(&self) -> StructuredOutputMask {
+        StructuredOutputMask {
+            matcher: None,
+            next_mask: None,
+            think_allowed: None,
+            phase: MaskPhase::Constrained,
+            vocab_len: self.vocab_len,
+            real_eos: self.real_eos,
+            tok_eos: self.tok_eos,
+            complete: false,
+        }
+    }
+
+    fn build_mask_from_init(
+        &self,
+        init: GrammarInit,
+        compile_err: fn(String) -> StructuredOutputError,
+    ) -> Result<StructuredOutputMask, StructuredOutputError> {
+        let parser = self
+            .factory
+            .create_parser_from_init_default(init)
+            .map_err(|err| compile_err(err.to_string()))?;
+        let mut matcher = Matcher::new(Ok(parser));
+        if let Some(err) = matcher.get_error() {
+            return Err(StructuredOutputError::InitFailed(err));
+        }
+        let next_mask = matcher
+            .compute_mask_or_eos()
+            .map_err(|err| StructuredOutputError::InitFailed(err.to_string()))?;
+        let complete = StructuredOutputMask::compute_complete(&matcher, &next_mask, self.tok_eos);
+        Ok(StructuredOutputMask {
+            matcher: Some(matcher),
+            next_mask: Some(next_mask),
+            think_allowed: None,
+            phase: MaskPhase::Constrained,
+            vocab_len: self.vocab_len,
+            real_eos: self.real_eos,
+            tok_eos: self.tok_eos,
+            complete,
+        })
     }
 
     /// Creates a [`StructuredOutputMask`] constraining output to a valid RFC 8259 JSON object.
@@ -291,44 +396,45 @@ impl StructuredOutputFactory {
         schema: &Value,
     ) -> Result<StructuredOutputMask, StructuredOutputError> {
         let init = build_json_schema_init(schema)?;
-        let parser = self
-            .factory
-            .create_parser_from_init_default(init)
-            .map_err(|err| StructuredOutputError::InvalidSchema(err.to_string()))?;
-        let mut matcher = Matcher::new(Ok(parser));
-        if let Some(err) = matcher.get_error() {
-            return Err(StructuredOutputError::InitFailed(err));
-        }
-        let next_mask = matcher
-            .compute_mask_or_eos()
-            .map_err(|err| StructuredOutputError::InitFailed(err.to_string()))?;
-        let complete = StructuredOutputMask::compute_complete(&matcher, &next_mask, self.tok_eos);
-        Ok(StructuredOutputMask {
-            matcher,
-            next_mask,
-            think_allowed: None,
-            phase: MaskPhase::Constrained,
-            vocab_len: self.vocab_len,
-            real_eos: self.real_eos,
-            tok_eos: self.tok_eos,
-            complete,
-        })
+        self.build_mask_from_init(init, StructuredOutputError::InvalidSchema)
+    }
+
+    /// Creates a [`StructuredOutputMask`] constraining output to an `llguidance` Lark grammar.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructuredOutputError::InvalidGrammar`] if `lark` is invalid or cannot be compiled.
+    pub fn lark_grammar_mask(
+        &self,
+        lark: &str,
+    ) -> Result<StructuredOutputMask, StructuredOutputError> {
+        let init = build_lark_init(lark)?;
+        self.build_mask_from_init(init, StructuredOutputError::InvalidGrammar)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MaskPhase {
-    AwaitingOptionalThink { open_id: u32, close_id: u32 },
-    InThinking { open_id: Option<u32>, close_id: u32 },
+    AwaitingOptionalThink {
+        open_id: u32,
+        close_id: u32,
+        budget_tokens: Option<usize>,
+    },
+    InThinking {
+        open_id: Option<u32>,
+        close_id: u32,
+        budget_tokens: Option<usize>,
+        think_tokens: usize,
+    },
     Constrained,
 }
 
-/// Vocabulary-aware logit masker enforcing RFC 8259 `json_object` or JSON Schema Draft 2020-12
-/// structured outputs via [`llguidance`], optionally preceded by a `[THINK]...[/THINK]` or
-/// `<think>...</think>` reasoning span.
+/// Vocabulary-aware logit masker enforcing RFC 8259 `json_object`, JSON Schema Draft 2020-12,
+/// or Lark grammar structured outputs via [`llguidance`], optionally preceded by a `[THINK]...[/THINK]`
+/// or `<think>...</think>` reasoning span with an optional token budget.
 pub struct StructuredOutputMask {
-    matcher: Matcher,
-    next_mask: SimpleVob,
+    matcher: Option<Matcher>,
+    next_mask: Option<SimpleVob>,
     think_allowed: Option<Arc<SimpleVob>>,
     phase: MaskPhase,
     vocab_len: usize,
@@ -378,6 +484,8 @@ impl StructuredOutputMask {
             MaskPhase::InThinking {
                 open_id: fence.open_id,
                 close_id: fence.close_id,
+                budget_tokens: fence.budget_tokens,
+                think_tokens: 0,
             }
         } else {
             let Some(open_id) = fence.open_id else {
@@ -388,18 +496,19 @@ impl StructuredOutputMask {
             MaskPhase::AwaitingOptionalThink {
                 open_id,
                 close_id: fence.close_id,
+                budget_tokens: fence.budget_tokens,
             }
         };
         self.think_allowed = Some(think_allowed);
         Ok(self)
     }
 
-    /// Creates a [`StructuredOutputMask`] for `mode`, returning `Ok(None)` for
+    /// Creates a [`StructuredOutputMask`] for `mode`, returning `Ok(None)` for unconstrained
     /// [`ResponseFormatMode::Text`].
     ///
     /// # Errors
     ///
-    /// Returns [`StructuredOutputError`] if vocabulary setup or schema compilation fails.
+    /// Returns [`StructuredOutputError`] if vocabulary setup or grammar compilation fails.
     pub fn from_mode(
         mode: &ResponseFormatMode,
         vocab_pieces: &[Vec<u8>],
@@ -446,21 +555,43 @@ impl StructuredOutputMask {
     pub fn mask_logits(&self, logits: &mut [f32]) {
         match self.phase {
             MaskPhase::Constrained => {
+                let Some(next_mask) = self.next_mask.as_ref() else {
+                    return;
+                };
                 for (idx, slot) in logits.iter_mut().enumerate() {
-                    if idx >= self.vocab_len || !self.next_mask.is_allowed(idx as u32) {
+                    if idx >= self.vocab_len || !next_mask.is_allowed(idx as u32) {
                         *slot = f32::NEG_INFINITY;
                     }
                 }
             }
             MaskPhase::AwaitingOptionalThink { open_id, .. } => {
+                let Some(next_mask) = self.next_mask.as_ref() else {
+                    return;
+                };
                 for (idx, slot) in logits.iter_mut().enumerate() {
                     let id = idx as u32;
-                    if idx >= self.vocab_len || (id != open_id && !self.next_mask.is_allowed(id)) {
+                    if idx >= self.vocab_len || (id != open_id && !next_mask.is_allowed(id)) {
                         *slot = f32::NEG_INFINITY;
                     }
                 }
             }
-            MaskPhase::InThinking { open_id, close_id } => {
+            MaskPhase::InThinking {
+                open_id,
+                close_id,
+                budget_tokens,
+                think_tokens,
+            } => {
+                if budget_tokens.is_some_and(|limit| think_tokens >= limit) {
+                    let close_idx = close_id as usize;
+                    for (idx, slot) in logits.iter_mut().enumerate() {
+                        if idx != close_idx {
+                            *slot = f32::NEG_INFINITY;
+                        } else if !slot.is_finite() {
+                            *slot = 0.0;
+                        }
+                    }
+                    return;
+                }
                 let allowed = self.think_allowed.as_deref();
                 for (idx, slot) in logits.iter_mut().enumerate() {
                     let id = idx as u32;
@@ -482,46 +613,69 @@ impl StructuredOutputMask {
             return false;
         }
         match self.phase {
-            MaskPhase::AwaitingOptionalThink { open_id, close_id } => {
+            MaskPhase::AwaitingOptionalThink {
+                open_id,
+                close_id,
+                budget_tokens,
+            } => {
                 if token_id == open_id {
                     self.phase = MaskPhase::InThinking {
                         open_id: Some(open_id),
                         close_id,
+                        budget_tokens,
+                        think_tokens: 0,
                     };
                     return true;
                 }
-                if !self.next_mask.is_allowed(token_id) {
-                    return false;
+                if let Some(next_mask) = self.next_mask.as_ref() {
+                    if !next_mask.is_allowed(token_id) {
+                        return false;
+                    }
                 }
                 self.phase = MaskPhase::Constrained;
             }
-            MaskPhase::InThinking { open_id, close_id } => {
+            MaskPhase::InThinking {
+                open_id,
+                close_id,
+                budget_tokens,
+                ref mut think_tokens,
+            } => {
                 if token_id == close_id {
                     self.phase = MaskPhase::Constrained;
                     return true;
                 }
-                return open_id != Some(token_id)
+                if budget_tokens.is_some_and(|limit| *think_tokens >= limit) {
+                    return false;
+                }
+                let allowed = open_id != Some(token_id)
                     && self
                         .think_allowed
                         .as_deref()
                         .is_some_and(|vob| vob.is_allowed(token_id));
+                if allowed {
+                    *think_tokens += 1;
+                }
+                return allowed;
             }
             MaskPhase::Constrained => {
-                if !self.next_mask.is_allowed(token_id) {
-                    return false;
+                if let Some(next_mask) = self.next_mask.as_ref() {
+                    if !next_mask.is_allowed(token_id) {
+                        return false;
+                    }
                 }
             }
         }
+        let Some(matcher) = self.matcher.as_mut() else {
+            return true;
+        };
         let is_eos = self.real_eos == Some(token_id);
-        if (!is_eos || !self.matcher.is_stopped()) && self.matcher.consume_token(token_id).is_err()
-        {
+        if (!is_eos || !matcher.is_stopped()) && matcher.consume_token(token_id).is_err() {
             return false;
         }
-        match self.matcher.compute_mask_or_eos() {
+        match matcher.compute_mask_or_eos() {
             Ok(mask) => {
-                self.complete =
-                    is_eos || Self::compute_complete(&self.matcher, &mask, self.tok_eos);
-                self.next_mask = mask;
+                self.complete = is_eos || Self::compute_complete(matcher, &mask, self.tok_eos);
+                self.next_mask = Some(mask);
                 true
             }
             Err(_) if is_eos => {

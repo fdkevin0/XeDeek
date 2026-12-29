@@ -1,6 +1,7 @@
 //! OpenAI `/v1/chat/completions` and `/v1/completions` typed request DTOs, strict validation,
 //! multimodal image extraction, and request cache-forensics helpers.
 
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
@@ -97,9 +98,68 @@ pub struct StreamOptionsDto {
 /// Typed `chat_template_kwargs` object for `/v1/chat/completions`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ChatTemplateKwargsDto {
-    /// Whether to enable model thinking/reasoning mode.
+    /// Whether to enable model thinking/reasoning mode (`None` lets `thinking_budget`/`reasoning_effort` decide).
     #[serde(default)]
-    pub enable_thinking: bool,
+    pub enable_thinking: Option<bool>,
+}
+
+/// Reasoning effort tier mapping to a default thinking token budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningEffort {
+    /// Short reasoning budget (`256` tokens).
+    Low,
+    /// Moderate reasoning budget (`1024` tokens).
+    Medium,
+    /// Deep reasoning budget (`4096` tokens).
+    High,
+}
+
+impl ReasoningEffort {
+    /// Parses `"low"`, `"medium"`, or `"high"` (case-insensitive, trimmed).
+    pub fn parse(raw: &str) -> Result<Self, RequestValidationError> {
+        match trim_ws(raw).to_ascii_lowercase().as_str() {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            other => Err(RequestValidationError::new(
+                "invalid_reasoning_effort",
+                format!("Invalid `reasoning_effort` `{other}`: expected \"low\", \"medium\", or \"high\""),
+            )),
+        }
+    }
+
+    /// Default thinking token budget for this effort tier.
+    #[must_use]
+    pub const fn default_thinking_budget(self) -> usize {
+        match self {
+            Self::Low => 256,
+            Self::Medium => 1024,
+            Self::High => 4096,
+        }
+    }
+}
+
+/// Parsed function tool declaration extracted from request `tools`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolDef {
+    /// Function tool name.
+    pub name: String,
+    /// Optional JSON Schema object describing function arguments.
+    pub parameters: Option<Value>,
+}
+
+/// Validated `tool_choice` policy controlling tool-call generation constraints.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ToolChoice {
+    /// Model decides freely whether to call a tool or reply with text (default).
+    #[default]
+    Auto,
+    /// Suppress tool calling.
+    None,
+    /// Require the model to invoke at least one declared tool (grammar-constrained).
+    Required,
+    /// Require the model to invoke the named tool (grammar-constrained).
+    Function(String),
 }
 
 /// Typed OpenAI `stop` field (either a single string or an array of strings).
@@ -166,6 +226,9 @@ pub struct CommonGenParamsDto {
     /// Top-K candidate truncation (`>= 0`; `0` disables).
     #[serde(default)]
     pub top_k: Option<i64>,
+    /// Minimum probability threshold in `[0.0, 1.0]` (`0.0` disables).
+    #[serde(default)]
+    pub min_p: Option<f64>,
     /// HuggingFace repetition penalty (`> 0.0`).
     #[serde(default)]
     pub repetition_penalty: Option<f64>,
@@ -175,6 +238,9 @@ pub struct CommonGenParamsDto {
     /// OpenAI frequency penalty.
     #[serde(default)]
     pub frequency_penalty: Option<f64>,
+    /// Per-token-ID finite additive logit biases (`{"<token_id>": <bias>}`).
+    #[serde(default)]
+    pub logit_bias: Option<BTreeMap<String, f64>>,
     /// Stop sequences (`string` or `string[]`).
     #[serde(default)]
     pub stop: Option<StopSequencesDto>,
@@ -212,9 +278,6 @@ pub struct CompletionRequest {
     /// Shared generation, sampling, streaming, and cache parameters.
     #[serde(flatten)]
     pub common: CommonGenParamsDto,
-    /// Minimum probability threshold in `[0.0, 1.0]` (`0.0` disables).
-    #[serde(default)]
-    pub min_p: Option<f64>,
     /// When `true`, requests echoing the prompt back (rejected with HTTP 400).
     #[serde(default)]
     pub echo: bool,
@@ -235,12 +298,21 @@ pub struct ChatCompletionRequest {
     /// Optional OpenAI function tool definitions.
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
+    /// Optional OpenAI `tool_choice` (`"auto"`, `"none"`, `"required"`, or `{"type":"function","function":{"name":"..."}}`).
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
     /// Shared generation, sampling, streaming, and cache parameters.
     #[serde(flatten)]
     pub common: CommonGenParamsDto,
     /// Optional chat template flags.
     #[serde(default)]
     pub chat_template_kwargs: Option<ChatTemplateKwargsDto>,
+    /// Optional explicit maximum thinking tokens before forcing the closing think tag.
+    #[serde(default)]
+    pub thinking_budget: Option<i64>,
+    /// Optional reasoning effort (`"low"`, `"medium"`, `"high"`) mapped to a default thinking budget.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     /// Optional OpenAI v2 alias for `max_tokens`.
     #[serde(default)]
     pub max_completion_tokens: Option<i64>,
@@ -293,17 +365,23 @@ pub struct ValidatedCommonParams {
     pub ignore_eos: bool,
 }
 
-/// Validated `/v1/chat/completions` payload produced once at the HTTP boundary.
+/// Validated `/v1/chat/completions` (or translated `/v1/messages`) payload produced once at the HTTP boundary.
 #[derive(Debug, Clone)]
 pub struct ValidatedChatRequest {
     /// Validated shared generation, sampling, streaming, and cache parameters.
     pub common: ValidatedCommonParams,
-    /// Whether `tools` is present and non-empty.
+    /// Whether `tools` is present and non-empty (and `tool_choice != ToolChoice::None`).
     pub has_tools: bool,
     /// Number of tool definitions attached.
     pub tool_count: usize,
-    /// Whether `chat_template_kwargs.enable_thinking` is enabled.
+    /// Extracted tool declarations for grammar-constrained `tool_choice`.
+    pub tool_defs: Vec<ToolDef>,
+    /// Validated `tool_choice` policy.
+    pub tool_choice: ToolChoice,
+    /// Whether thinking/reasoning mode is enabled.
     pub enable_thinking: bool,
+    /// Optional effective thinking token budget (`thinking_budget` or mapped `reasoning_effort`).
+    pub thinking_budget: Option<usize>,
 }
 
 /// Validated `/v1/completions` payload produced once at the HTTP boundary.
@@ -316,7 +394,7 @@ pub struct ValidatedCompletionRequest {
 }
 
 impl RequestValidationError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             code,
@@ -325,11 +403,10 @@ impl RequestValidationError {
 }
 
 impl ValidatedCommonParams {
-    fn parse(
+    pub(crate) fn parse(
         body: Value,
         dto: CommonGenParamsDto,
         max_completion_tokens: Option<i64>,
-        min_p: Option<f64>,
         logprobs: Option<u8>,
         response_format: ResponseFormatMode,
     ) -> Result<Self, RequestValidationError> {
@@ -349,14 +426,11 @@ impl ValidatedCommonParams {
             sampling.top_k = usize::try_from(top_k)
                 .map_err(|_| err("`top_k` must be a non-negative integer"))?;
         }
-        if let Some(min_p) = min_p {
+        if let Some(min_p) = dto.min_p {
             if !min_p.is_finite() || !(0.0..=1.0).contains(&min_p) {
                 return Err(err("`min_p` must be finite and in [0.0, 1.0]"));
             }
-            if min_p > 0.0 {
-                // `SamplingParams` does not yet implement min_p truncation; range-validated for OpenAI/vLLM parity.
-                tracing::debug!(min_p, "min_p validated; sampler currently ignores min_p");
-            }
+            sampling.min_p = min_p as f32;
         }
         if let Some(rp) = dto.repetition_penalty {
             sampling.repetition_penalty = rp as f32;
@@ -366,6 +440,26 @@ impl ValidatedCommonParams {
         }
         if let Some(fp) = dto.frequency_penalty {
             sampling.frequency_penalty = fp as f32;
+        }
+        if let Some(bias_map) = dto.logit_bias {
+            for (raw_id, raw_bias) in bias_map {
+                let token_id = raw_id.parse::<u32>().map_err(|_| {
+                    RequestValidationError::new(
+                        "invalid_sampling_params",
+                        format!(
+                            "`logit_bias` key `{raw_id}` must be a non-negative integer token ID"
+                        ),
+                    )
+                })?;
+                let bias_f32 = raw_bias as f32;
+                if !raw_bias.is_finite() || !bias_f32.is_finite() {
+                    return Err(RequestValidationError::new(
+                        "invalid_sampling_params",
+                        format!("`logit_bias` value for token `{token_id}` must be finite"),
+                    ));
+                }
+                sampling.logit_bias.insert(token_id, bias_f32);
+            }
         }
         if let Some(seed_val) = dto.seed.as_ref().filter(|v| !v.is_null()) {
             sampling.seed = seed_val
@@ -459,7 +553,6 @@ impl ValidatedCompletionRequest {
             body,
             dto.common,
             None,
-            dto.min_p,
             logprobs,
             ResponseFormatMode::Text,
         )?;
@@ -485,25 +578,155 @@ impl ValidatedChatRequest {
         }
         let logprobs = validate_chat_logprobs(dto.logprobs, dto.top_logprobs)?;
         let response_format = validate_response_format(dto.response_format)?;
+        let tool_defs = extract_tool_defs(dto.tools.as_deref().unwrap_or(&[]));
         let tool_count = dto.tools.as_ref().map_or(0, Vec::len);
+        let tool_choice = validate_openai_tool_choice(dto.tool_choice.as_ref(), &tool_defs)?;
+        let thinking_budget =
+            validate_thinking_budget(dto.thinking_budget, dto.reasoning_effort.as_deref())?;
+        let enable_thinking = dto
+            .chat_template_kwargs
+            .and_then(|k| k.enable_thinking)
+            .unwrap_or(thinking_budget.is_some());
         let common = ValidatedCommonParams::parse(
             body,
             dto.common,
             dto.max_completion_tokens,
-            None,
             logprobs,
             response_format,
         )?;
         Ok(Self {
             common,
-            has_tools: tool_count > 0,
+            has_tools: tool_count > 0 && tool_choice != ToolChoice::None,
             tool_count,
-            enable_thinking: dto.chat_template_kwargs.is_some_and(|k| k.enable_thinking),
+            tool_defs,
+            tool_choice,
+            enable_thinking,
+            thinking_budget,
         })
     }
 }
 
-fn parse_request_dto<T: serde::de::DeserializeOwned>(
+pub(crate) fn extract_tool_defs(tools: &[Value]) -> Vec<ToolDef> {
+    tools
+        .iter()
+        .filter_map(|tool| {
+            let fn_obj = tool.get("function").unwrap_or(tool);
+            let name = fn_obj.get("name")?.as_str()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let parameters = fn_obj
+                .get("parameters")
+                .or_else(|| fn_obj.get("input_schema"))
+                .filter(|v| v.is_object())
+                .cloned();
+            Some(ToolDef {
+                name: name.to_owned(),
+                parameters,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn validate_tool_choice_against_defs(
+    choice: ToolChoice,
+    tool_defs: &[ToolDef],
+) -> Result<ToolChoice, RequestValidationError> {
+    match &choice {
+        ToolChoice::Auto | ToolChoice::None => Ok(choice),
+        ToolChoice::Required => {
+            if tool_defs.is_empty() {
+                return Err(RequestValidationError::new(
+                    "invalid_tool_choice",
+                    "`tool_choice: \"required\"` requires a non-empty `tools` array",
+                ));
+            }
+            Ok(choice)
+        }
+        ToolChoice::Function(name) => {
+            if !tool_defs.iter().any(|t| t.name == *name) {
+                return Err(RequestValidationError::new(
+                    "invalid_tool_choice",
+                    format!("`tool_choice` function `{name}` is not declared in `tools`"),
+                ));
+            }
+            Ok(choice)
+        }
+    }
+}
+
+fn validate_openai_tool_choice(
+    raw: Option<&Value>,
+    tool_defs: &[ToolDef],
+) -> Result<ToolChoice, RequestValidationError> {
+    let err = |msg: String| RequestValidationError::new("invalid_tool_choice", msg);
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(ToolChoice::Auto);
+    };
+    let parsed = match val {
+        Value::String(s) => match s.as_str() {
+            "auto" => ToolChoice::Auto,
+            "none" => ToolChoice::None,
+            "required" => ToolChoice::Required,
+            other => {
+                return Err(err(format!(
+                    "Invalid `tool_choice` `{other}`: expected \"auto\", \"none\", \"required\", or a function object"
+                )));
+            }
+        },
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) != Some("function") {
+                return Err(err(
+                    "`tool_choice.type` must be \"function\" when an object is provided".into(),
+                ));
+            }
+            let name = map
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .map(trim_ws)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    err("`tool_choice.function.name` must be a non-empty string".into())
+                })?;
+            ToolChoice::Function(name.to_owned())
+        }
+        _ => {
+            return Err(err(
+                "`tool_choice` must be a string or {\"type\":\"function\",\"function\":{\"name\":...}}".into(),
+            ));
+        }
+    };
+    validate_tool_choice_against_defs(parsed, tool_defs)
+}
+
+fn validate_thinking_budget(
+    thinking_budget: Option<i64>,
+    reasoning_effort: Option<&str>,
+) -> Result<Option<usize>, RequestValidationError> {
+    let effort_budget = reasoning_effort
+        .map(ReasoningEffort::parse)
+        .transpose()?
+        .map(ReasoningEffort::default_thinking_budget);
+    let Some(raw) = thinking_budget else {
+        return Ok(effort_budget);
+    };
+    if raw <= 0 {
+        return Err(RequestValidationError::new(
+            "invalid_thinking_budget",
+            "`thinking_budget` must be a positive integer",
+        ));
+    }
+    let budget = usize::try_from(raw).map_err(|_| {
+        RequestValidationError::new(
+            "invalid_thinking_budget",
+            "`thinking_budget` is out of range",
+        )
+    })?;
+    Ok(Some(budget))
+}
+
+pub(crate) fn parse_request_dto<T: serde::de::DeserializeOwned>(
     raw_body: &[u8],
     kind: &str,
 ) -> Result<(Value, T), RequestValidationError> {
@@ -1116,6 +1339,51 @@ mod tests {
         cmpl_code(
             &cmpl_with(r#""stop":["a","b","c","d","e"]"#),
             "invalid_stop_sequences",
+        );
+
+        let full = chat_with(
+            r#""min_p":0.08,"logit_bias":{"42":1.5,"7":-10.0},"reasoning_effort":"medium","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"tool_choice":{"type":"function","function":{"name":"lookup"}}"#,
+        );
+        let parsed = ValidatedChatRequest::parse(full.as_bytes()).expect("valid agent params");
+        assert!((parsed.common.sampling.min_p - 0.08).abs() < 1e-6);
+        assert_eq!(parsed.common.sampling.logit_bias.get(&42), Some(&1.5));
+        assert_eq!(parsed.common.sampling.logit_bias.get(&7), Some(&-10.0));
+        assert_eq!(parsed.thinking_budget, Some(1024));
+        assert!(parsed.enable_thinking);
+        assert_eq!(parsed.tool_choice, ToolChoice::Function("lookup".into()));
+
+        let override_budget = chat_with(r#""reasoning_effort":"high","thinking_budget":64"#);
+        let parsed_override =
+            ValidatedChatRequest::parse(override_budget.as_bytes()).expect("override budget");
+        assert_eq!(parsed_override.thinking_budget, Some(64));
+
+        chat_code(&chat_with(r#""min_p":-0.1"#), "invalid_sampling_params");
+        chat_code(&chat_with(r#""min_p":1.2"#), "invalid_sampling_params");
+        chat_code(
+            &chat_with(r#""logit_bias":{"not_an_id":1.0}"#),
+            "invalid_sampling_params",
+        );
+        chat_code(
+            &chat_with(r#""logit_bias":{"1":1e300}"#),
+            "invalid_sampling_params",
+        );
+        chat_code(
+            &chat_with(r#""thinking_budget":0"#),
+            "invalid_thinking_budget",
+        );
+        chat_code(
+            &chat_with(r#""reasoning_effort":"turbo""#),
+            "invalid_reasoning_effort",
+        );
+        chat_code(
+            &chat_with(r#""tool_choice":"required""#),
+            "invalid_tool_choice",
+        );
+        chat_code(
+            &chat_with(
+                r#""tools":[{"type":"function","function":{"name":"a"}}],"tool_choice":{"type":"function","function":{"name":"b"}}"#,
+            ),
+            "invalid_tool_choice",
         );
     }
 

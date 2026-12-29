@@ -1168,3 +1168,178 @@ async fn prepare_request_attaches_think_fence_for_qwen4_structured_outputs() {
         ResponseFormatMode::JsonObject
     );
 }
+
+#[tokio::test]
+async fn prepare_request_builds_protocol_tool_choice_grammar_and_clamps_thinking_budget() {
+    use xedeek_frontend::tokenizer::ChatStreamParser;
+    use xedeek_runtime::sampler::{ResponseFormatMode, StructuredOutputFactory};
+
+    let services = test_services();
+    let m5_tok = mistral5_session_tokenizer();
+    let m5_session = build_text_session(Arc::clone(&m5_tok));
+    let m5_req = json!({
+        "model": "nemochonk",
+        "messages": [{"role": "user", "content": "Check weather"}],
+        "max_tokens": 12,
+        "thinking_budget": 100,
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                    "additionalProperties": false
+                }
+            }
+        }],
+        "tool_choice": {"type": "function", "function": {"name": "weather"}}
+    });
+    let m5_prep = prepare_chat_ok(&m5_session, &services, m5_req).await;
+    let ResponseFormatMode::AfterThink { fence, format } =
+        &m5_prep.gen_req.sampling.response_format
+    else {
+        panic!("expected AfterThink wrapping LarkGrammar");
+    };
+    // Budget 100 is clamped to max_tokens - 2 (= 10) so [/THINK] + output fit inside max_tokens.
+    assert_eq!(fence.budget_tokens, Some(10));
+    assert!(matches!(
+        format.as_ref(),
+        ResponseFormatMode::LarkGrammar(_)
+    ));
+
+    let factory = StructuredOutputFactory::new(&m5_tok.vocab_pieces(), Some(2)).expect("factory");
+    let mut mask = factory
+        .create_mask(&m5_prep.gen_req.sampling.response_format)
+        .expect("tool mask")
+        .expect("constrained");
+    // Emit [THINK], 1 token, [/THINK], then [TOOL_CALLS]weather[ARGS]{"city":"NYC"}.
+    let mut seq = vec![34u32];
+    seq.extend(
+        m5_tok
+            .bpe()
+            .encode("ok")
+            .unwrap()
+            .into_iter()
+            .map(|i| i as u32),
+    );
+    seq.push(35);
+    seq.push(9); // [TOOL_CALLS]
+    seq.extend(
+        m5_tok
+            .bpe()
+            .encode("weather")
+            .unwrap()
+            .into_iter()
+            .map(|i| i as u32),
+    );
+    seq.push(10); // [ARGS]
+    seq.extend(
+        m5_tok
+            .bpe()
+            .encode("{\"city\":\"NYC\"}")
+            .unwrap()
+            .into_iter()
+            .map(|i| i as u32),
+    );
+    assert!(seq.iter().all(|&id| mask.advance_token(id)));
+    assert!(mask.is_complete() && mask.advance_token(2));
+
+    let decoded = m5_tok
+        .decode_output(&seq.iter().map(|&id| id as i32).collect::<Vec<_>>(), true)
+        .unwrap();
+    let mut parser = ChatStreamParser::new(ChatProtocol::Mistral5, false, true);
+    let (a, b) = (parser.push(&decoded), parser.flush());
+    assert_eq!(format!("{}{}", a.reasoning, b.reasoning), "ok");
+    let mut calls = a.tool_calls;
+    calls.extend(b.tool_calls);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "weather");
+    assert_eq!(calls[0].arguments, "{\"city\":\"NYC\"}");
+}
+
+#[tokio::test]
+async fn prepare_request_attaches_budget_only_think_fence_for_unconstrained_chat() {
+    use xedeek_runtime::sampler::ResponseFormatMode;
+
+    let services = test_services();
+    let q4_session = build_text_session(session_vision_tokenizer());
+    let req = json!({
+        "model": "qwen4",
+        "messages": [{"role": "user", "content": "Explain rust"}],
+        "max_tokens": 50,
+        "thinking_budget": 12
+    });
+    let prep = prepare_chat_ok(&q4_session, &services, req).await;
+    assert_eq!(
+        prep.gen_req.sampling.response_format,
+        ResponseFormatMode::Text
+            .with_think_fence(ThinkFence::inside(Some(303), 304).with_budget(12))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_wait_timeout_rejects_with_503_retry_after_and_releases_queue_counter() {
+    let services = test_services();
+    let cfg = SessionConfig {
+        max_batch_size: 1,
+        max_queued_requests: 4,
+        queue_wait_timeout_ms: 50,
+        fail_fast_on_full: false,
+        ..SessionConfig::default()
+    };
+    let session = Arc::new(ModelSession::new(
+        1,
+        "test-qwait",
+        cfg,
+        Arc::new(PrefixTrackingEngine::new(false)),
+        session_vision_tokenizer(),
+        CancellationToken::new(),
+        ModelRuntimeInfo::default(),
+    ));
+
+    // Occupy the single GPU batch slot.
+    let slot1 = session.admit_request(&services).expect("admit 1");
+    let acquired1 = session
+        .wait_for_slot(&services, slot1)
+        .await
+        .expect("slot 1 acquires immediately");
+    assert_eq!(services.metrics.queued_requests(), 0);
+
+    // Queue a second request; advance paused virtual time past 50 ms timeout.
+    let slot2 = session.admit_request(&services).expect("admit 2");
+    assert_eq!(services.metrics.queued_requests(), 1);
+    let wait_task = {
+        let s = Arc::clone(&session);
+        let svc = services.clone();
+        tokio::spawn(async move { s.wait_for_slot(&svc, slot2).await })
+    };
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(60)).await;
+    let resp = *wait_task
+        .await
+        .unwrap()
+        .err()
+        .expect("queued request must time out");
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        resp.headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(services.metrics.queued_requests(), 0);
+
+    // Releasing slot 1 lets a third queued request succeed before timeout.
+    let slot3 = session.admit_request(&services).expect("admit 3");
+    let wait_task3 = {
+        let s = Arc::clone(&session);
+        let svc = services.clone();
+        tokio::spawn(async move { s.wait_for_slot(&svc, slot3).await })
+    };
+    tokio::task::yield_now().await;
+    drop(acquired1);
+    assert!(wait_task3.await.unwrap().is_ok());
+    assert_eq!(services.metrics.queued_requests(), 0);
+}
