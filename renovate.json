@@ -80,7 +80,7 @@
       "automerge": false
     },
     {
-      "description": "Pin ubuntu-24.04 runners for actionlint compatibility and glibc 2.39 release portability",
+      "description": "Pin Ubuntu runners (ubuntu-24.04 CI and ubuntu-22.04 glibc 2.35 release builds)",
       "matchManagers": [
         "github-actions"
       ],

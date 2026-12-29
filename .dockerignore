@@ -1,0 +1,10 @@
+*
+!xedeek
+!docker/
+docker/*
+!docker/daemon.json
+!target/
+target/*
+!target/release/
+target/release/*
+!target/release/xedeek

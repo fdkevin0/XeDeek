@@ -10,6 +10,9 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/build_zebin_pack.sh"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "docker/**"
   workflow_dispatch:
     inputs:
       mode:
@@ -156,8 +159,8 @@ jobs:
           lookup-only: true
 
   build-linux-x86_64:
-    name: Build xedeek & Packer (linux-x86_64)
-    runs-on: ubuntu-24.04
+    name: Build xedeek & Packer (linux-x86_64, glibc 2.35)
+    runs-on: ubuntu-22.04
     needs: [resolve]
     if: needs.resolve.outputs.should_run == 'true'
     steps:
@@ -165,8 +168,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install mold linker
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -174,11 +177,11 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-linux-x86_64
+          key: release-linux-x86_64-ubuntu2204
 
-      - name: Build portable release binary & embedder (x86-64-v3)
+      - name: Build portable release binary & embedder (x86-64-v3, glibc 2.35)
         env:
-          RUSTFLAGS: "-Ctarget-cpu=x86-64-v3 -C link-arg=-fuse-ld=mold"
+          RUSTFLAGS: "-Ctarget-cpu=x86-64-v3 -C link-arg=-fuse-ld=lld"
           RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
           XEDEEK_GIT_SHA: ${{ github.sha }}
         run: |
@@ -189,6 +192,13 @@ jobs:
           ldd target/release/xedeek
           if ldd target/release/xedeek | grep -E 'libsycl|libur_loader|libzstd'; then
             echo "error: xedeek release binary must not link libsycl, libur_loader, or libzstd" >&2
+            exit 1
+          fi
+          GLIBC_VERSIONS="$(objdump -T target/release/xedeek | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu || true)"
+          echo "Required GLIBC symbol versions:"
+          printf '%s\n' "$GLIBC_VERSIONS"
+          if printf '%s\n' "$GLIBC_VERSIONS" | grep -Eq '^GLIBC_(2\.(3[6-9]|[4-9][0-9])|[3-9]\.)'; then
+            echo "error: xedeek release binary requires glibc > 2.35 (incompatible with Ubuntu 22.04 / Debian 12 / distroless cc-debian12)" >&2
             exit 1
           fi
 
@@ -323,7 +333,7 @@ jobs:
 
   embed:
     name: Embed Kernels & Package Fat Binary
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     needs: [resolve, build-linux-x86_64, build-kernels-aot, build-kernels-spirv]
     if: >-
       always() &&
@@ -479,7 +489,13 @@ jobs:
           \`\`\`bash
           sha256sum -c SHA256SUMS.txt
           tar -xzf xedeek-${RELEASE_TAG}-linux-x86_64.tar.gz
-          ./xedeek-${RELEASE_TAG}-linux-x86_64/xedeek daemon install --install-bin
+          ./xedeek-${RELEASE_TAG}-linux-x86_64/xedeek self install --with-daemon
+          \`\`\`
+
+          ### Container (Zero-UMD \`Direct-xe\`)
+
+          \`\`\`bash
+          docker run --device=/dev/dri -p 8080:8080 ghcr.io/fdkevin0/xedeek:${RELEASE_TAG}
           \`\`\`
           EOF
           } > "$BODY_FILE"
@@ -513,3 +529,170 @@ jobs:
             --draft=false \
             --latest \
             --repo "$GH_REPO"
+
+  publish-oci:
+    name: Build, Verify & Publish OCI Container
+    runs-on: ubuntu-24.04
+    needs: [resolve, embed]
+    if: >-
+      !cancelled() &&
+      needs.resolve.result == 'success' &&
+      needs.embed.result == 'success'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download packaged release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-bundle
+          path: release-assets
+
+      - name: Extract verified fat binary & build OCI image
+        id: build
+        env:
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+          PKG_NAME="xedeek-${RELEASE_TAG}-linux-x86_64"
+          tar -xzf "release-assets/${PKG_NAME}.tar.gz" -O "${PKG_NAME}/xedeek" > xedeek
+          chmod 755 xedeek
+
+          IMAGE_NAME="ghcr.io/$(printf '%s' "$GH_REPO" | tr '[:upper:]' '[:lower:]')"
+          CREATED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          docker build \
+            --label "org.opencontainers.image.version=${RELEASE_TAG}" \
+            --label "org.opencontainers.image.revision=${TARGET_SHA}" \
+            --label "org.opencontainers.image.created=${CREATED_UTC}" \
+            -t "${IMAGE_NAME}:${RELEASE_TAG}" \
+            -t "${IMAGE_NAME}:latest" \
+            .
+
+          UNCOMPRESSED_BYTES="$(docker image inspect --format '{{.Size}}' "${IMAGE_NAME}:${RELEASE_TAG}")"
+          UNCOMPRESSED_HUMAN="$(docker image ls --format '{{.Size}}' "${IMAGE_NAME}:${RELEASE_TAG}" | head -n 1)"
+          echo "Built ${IMAGE_NAME}:${RELEASE_TAG} (${UNCOMPRESSED_HUMAN}, ${UNCOMPRESSED_BYTES} bytes)"
+          {
+            echo "image_name=${IMAGE_NAME}"
+            echo "uncompressed_bytes=${UNCOMPRESSED_BYTES}"
+            echo "uncompressed_human=${UNCOMPRESSED_HUMAN}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Smoke-test OCI container (--version & /health)
+        env:
+          IMAGE_NAME: ${{ steps.build.outputs.image_name }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          EXPECTED_VER="${RELEASE_TAG#v}"
+          ACTUAL_VER="$(docker run --rm "${IMAGE_NAME}:${RELEASE_TAG}" --version)"
+          echo "Container binary version: $ACTUAL_VER"
+          if [[ "$ACTUAL_VER" != *"$EXPECTED_VER"* ]]; then
+            echo "error: expected container '--version' to contain '$EXPECTED_VER', got '$ACTUAL_VER'" >&2
+            exit 1
+          fi
+
+          CONTAINER_NAME="xedeek-oci-smoke"
+          trap 'docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$CONTAINER_NAME" -p 127.0.0.1:18080:8080 \
+            "${IMAGE_NAME}:${RELEASE_TAG}" daemon run --mock-engine
+          HEALTH_OK=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/health >/dev/null 2>&1; then
+              HEALTH_OK=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$HEALTH_OK" -ne 1 ]; then
+            echo "error: container /health probe failed" >&2
+            docker logs "$CONTAINER_NAME" >&2 || true
+            exit 1
+          fi
+          echo "Container /health probe passed on 0.0.0.0:8080."
+
+      - name: Log in to GitHub Container Registry
+        if: needs.resolve.outputs.should_publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push OCI image & emit summary
+        id: push
+        if: needs.resolve.outputs.should_publish == 'true'
+        env:
+          IMAGE_NAME: ${{ steps.build.outputs.image_name }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          UNCOMPRESSED_BYTES: ${{ steps.build.outputs.uncompressed_bytes }}
+          UNCOMPRESSED_HUMAN: ${{ steps.build.outputs.uncompressed_human }}
+        run: |
+          set -euo pipefail
+          docker push "${IMAGE_NAME}:${RELEASE_TAG}"
+          docker push "${IMAGE_NAME}:latest"
+
+          REPO_DIGEST="$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE_NAME}:${RELEASE_TAG}")"
+          DIGEST="${REPO_DIGEST##*@}"
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "error: unexpected pushed OCI digest '$REPO_DIGEST'" >&2
+            exit 1
+          fi
+
+          COMPRESSED_BYTES="$(
+            docker buildx imagetools inspect --raw "${IMAGE_NAME}@${DIGEST}" \
+              | jq -r '([.layers[]?.size] | add) // "N/A"' 2>/dev/null || echo "N/A"
+          )"
+          if [[ "$COMPRESSED_BYTES" =~ ^[0-9]+$ ]]; then
+            COMPRESSED_HUMAN="$(awk -v b="$COMPRESSED_BYTES" 'BEGIN { printf "%.2f MiB (%d B)", b / 1048576, b }')"
+          else
+            COMPRESSED_HUMAN="N/A"
+          fi
+
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Published OCI Container Image"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Image | \`${IMAGE_NAME}\` |"
+            echo "| Tags | \`${RELEASE_TAG}\`, \`latest\` |"
+            echo "| Digest | \`${DIGEST}\` |"
+            echo "| Uncompressed Size | ${UNCOMPRESSED_HUMAN} (${UNCOMPRESSED_BYTES} B) |"
+            echo "| Compressed Size | ${COMPRESSED_HUMAN} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest OCI image SLSA build provenance
+        if: needs.resolve.outputs.should_publish == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: ${{ steps.build.outputs.image_name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Emit dry-run OCI summary
+        if: needs.resolve.outputs.should_publish != 'true'
+        env:
+          IMAGE_NAME: ${{ steps.build.outputs.image_name }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          UNCOMPRESSED_BYTES: ${{ steps.build.outputs.uncompressed_bytes }}
+          UNCOMPRESSED_HUMAN: ${{ steps.build.outputs.uncompressed_human }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### OCI Container Dry-Run Verification"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Image | \`${IMAGE_NAME}:${RELEASE_TAG}\` (not pushed) |"
+            echo "| Uncompressed Size | ${UNCOMPRESSED_HUMAN} (${UNCOMPRESSED_BYTES} B) |"
+            echo "| Smoke Tests | \`--version\` + \`/health\` PASS |"
+          } >> "$GITHUB_STEP_SUMMARY"

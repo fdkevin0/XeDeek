@@ -78,6 +78,23 @@ curl -fsSL https://raw.githubusercontent.com/fdkevin0/XeDeek/main/scripts/instal
 just upgrade-service   # installs latest release and restarts xedeek.service
 ```
 
+### OCI Container (Zero-UMD Direct-xe)
+
+Each CalVer release also publishes a minimal distroless Debian 12 OCI image (`ghcr.io/fdkevin0/xedeek:<tag>` and `:latest`) containing only the self-contained glibc 2.35 fat binary and default `0.0.0.0:8080` daemon config — zero Intel userspace GPU drivers (`libze_loader.so.1` / `intel-level-zero-gpu`), zero Python, and zero shell:
+
+```bash
+docker run --device=/dev/dri -p 8080:8080 ghcr.io/fdkevin0/xedeek
+```
+
+Persist models and config across restarts by mounting XDG paths (and set `XEDEEK_API_KEY` when exposing non-loopback ports). The image defaults to UID 0 so `/dev/dri/renderD*` works across distros without host-specific `render` GIDs; for non-root execution pass `--user "$(id -u):$(id -g)" --group-add "$(stat -c %g /dev/dri/renderD128)"`.
+
+```bash
+docker run --rm --device=/dev/dri -p 8080:8080 \
+  -e XEDEEK_API_KEY="change-me" \
+  -v "$HOME/.local/share/xedeek/models:/root/.local/share/xedeek/models" \
+  ghcr.io/fdkevin0/xedeek
+```
+
 To build and verify a fat binary from source:
 
 ```bash

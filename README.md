@@ -16,6 +16,12 @@ xedeek run qwen4-35b          # auto-pulls, starts daemon, loads model, opens ch
 xedeek doctor                 # verify Direct-xe, VRAM, and optional --tune
 ```
 
+Or run the zero-UMD distroless container directly (`ghcr.io/fdkevin0/xedeek`, no Intel userspace GPU drivers or Python; see [OCI Container](docs/WORKFLOWS.md#oci-container-zero-umd-direct-xe)):
+
+```bash
+docker run --device=/dev/dri -p 8080:8080 ghcr.io/fdkevin0/xedeek
+```
+
 Need a recommendation for your GPU VRAM and host RAM? Run `xedeek models --recommend`, or inspect curated aliases (`qwen4-35b`, `nemochonk-nano`, `glm-4.7-flash`, `gpt-oss-20b`, `qwen3-8b`).
 
 ## Headline Benchmarks (Intel Arc A770 16GB)
