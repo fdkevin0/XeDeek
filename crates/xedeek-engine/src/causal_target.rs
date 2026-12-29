@@ -7,8 +7,7 @@ pub use crate::policy::AdaptiveKMode;
 use bytemuck::cast_slice;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use xedeek_core::quant::nvfp4::{dequantize_unpack_nvfp4_g16, Nvfp4G16Spec};
-use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
+use xedeek_core::quant::nvfp4::Nvfp4G16Spec;
 pub(crate) use xedeek_core::ExpertQuant;
 use xedeek_core::TensorDType;
 use xedeek_cpu::MoeWeightFormat;
@@ -1591,14 +1590,16 @@ pub(crate) const fn expert_quant_cpu_moe_fmt(quant: ExpertQuant) -> Option<MoeWe
     }
 }
 
-/// Converts a `xedeek-cpu` [`MoeWeightFormat`] back to [`ExpertQuant`].
+/// Converts a `xedeek-cpu` [`MoeWeightFormat`] back to [`ExpertQuant`] when supported on GPU.
 #[inline]
 #[must_use]
-pub(crate) const fn cpu_moe_fmt_to_expert_quant(fmt: MoeWeightFormat) -> ExpertQuant {
+pub(crate) const fn cpu_moe_fmt_to_expert_quant(fmt: MoeWeightFormat) -> Option<ExpertQuant> {
     match fmt {
-        MoeWeightFormat::W3A16G64 => ExpertQuant::W3A16G64,
-        MoeWeightFormat::W4A16G128 => ExpertQuant::W4A16G128,
-        MoeWeightFormat::W4A16G32Asym => ExpertQuant::W4A16G32Asym,
+        MoeWeightFormat::W3A16G64 => Some(ExpertQuant::W3A16G64),
+        MoeWeightFormat::W4A16G128 => Some(ExpertQuant::W4A16G128),
+        MoeWeightFormat::W4A16G32Asym => Some(ExpertQuant::W4A16G32Asym),
+        MoeWeightFormat::Nvfp4G16 => Some(ExpertQuant::Nvfp4G16),
+        MoeWeightFormat::Q8G128 => None,
     }
 }
 
@@ -1707,138 +1708,6 @@ pub(crate) const fn nvfp4_qkv_part_byte_offsets(
     let q_sc = Nvfp4G16Spec::scale_u8_count(q_dim, hidden) as u64;
     let k_sc = Nvfp4G16Spec::scale_u8_count(kv_dim, hidden) as u64;
     (q_qw, q_qw + k_qw, q_sc, q_sc + k_sc)
-}
-
-/// Borrowed zero-copy host view of one cold `NVFP4_G16` routed expert.
-#[derive(Clone, Copy)]
-pub(crate) struct Nvfp4ColdExpertView<'a> {
-    pub(crate) gate_up_qw: &'a [u32],
-    pub(crate) gate_up_sc: &'a [u8],
-    pub(crate) gate_s2: f32,
-    pub(crate) up_s2: f32,
-    pub(crate) down_qw: &'a [u32],
-    pub(crate) down_sc: &'a [u8],
-    pub(crate) down_s2: f32,
-}
-
-/// Grouped multi-token cold-expert evaluation request for [`eval_cold_nvfp4_experts_f16`].
-pub(crate) struct Nvfp4ColdExpertGroup<'a> {
-    pub(crate) expert: Nvfp4ColdExpertView<'a>,
-    pub(crate) token_indices: &'a [usize],
-    pub(crate) route_weights: &'a [f32],
-}
-
-/// Pure-Rust CPU fallback for cold `NVFP4_G16` routed MoE experts (`M >= 1`), matching GPU
-/// tiled interleaved Gate+Up+(softcapped)SwiGLU -> FP16 intermediate -> weighted Down accumulate.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors CPU cold-expert batch evaluation contract with optional SwiGLU softcaps"
-)]
-pub(crate) fn eval_cold_nvfp4_experts_f16(
-    x_f16: &[u16],
-    m: usize,
-    groups: &[Nvfp4ColdExpertGroup<'_>],
-    hidden: usize,
-    inter: usize,
-    gate_cap: f32,
-    up_cap: f32,
-    y_out_f16: &mut [u16],
-) -> Result<(), EngineError> {
-    if x_f16.len() < m * hidden || y_out_f16.len() < m * hidden {
-        return Err(EngineError::Runtime(
-            "eval_cold_nvfp4_experts_f16 buffer too small".into(),
-        ));
-    }
-    let mut y_acc = vec![0.0f32; m * hidden];
-    if groups.is_empty() {
-        y_out_f16[..m * hidden].fill(0);
-        return Ok(());
-    }
-
-    let num_tiles = inter / Nvfp4G16Spec::TILE_N;
-    let num_k_blocks = hidden / Nvfp4G16Spec::K_BLOCK;
-    let tile_qw = num_k_blocks * Nvfp4G16Spec::SUBS_PER_KBLOCK * Nvfp4G16Spec::TILE_N;
-    let tile_sc = num_k_blocks * Nvfp4G16Spec::GROUPS_PER_KBLOCK * Nvfp4G16Spec::TILE_N;
-
-    let mut x_f32 = vec![0.0f32; m * hidden];
-    for (dst, &bits) in x_f32.iter_mut().zip(x_f16[..m * hidden].iter()) {
-        *dst = f16_bits_to_f32(bits);
-    }
-
-    for grp in groups {
-        let n_tok = grp.token_indices.len();
-        if n_tok == 0 {
-            continue;
-        }
-        let e = grp.expert;
-        let mut mid = vec![0.0f32; n_tok * inter];
-        for t in 0..num_tiles {
-            let g_qw_off = (2 * t) * tile_qw;
-            let u_qw_off = (2 * t + 1) * tile_qw;
-            let g_sc_off = (2 * t) * tile_sc;
-            let u_sc_off = (2 * t + 1) * tile_sc;
-            let w_gate = dequantize_unpack_nvfp4_g16(
-                &e.gate_up_qw[g_qw_off..g_qw_off + tile_qw],
-                &e.gate_up_sc[g_sc_off..g_sc_off + tile_sc],
-                e.gate_s2,
-                Nvfp4G16Spec::TILE_N,
-                hidden,
-            )?;
-            let w_up = dequantize_unpack_nvfp4_g16(
-                &e.gate_up_qw[u_qw_off..u_qw_off + tile_qw],
-                &e.gate_up_sc[u_sc_off..u_sc_off + tile_sc],
-                e.up_s2,
-                Nvfp4G16Spec::TILE_N,
-                hidden,
-            )?;
-            for (li, &tok) in grp.token_indices.iter().enumerate() {
-                let x_row = &x_f32[tok * hidden..(tok + 1) * hidden];
-                for r in 0..Nvfp4G16Spec::TILE_N {
-                    let wg_row = &w_gate[r * hidden..(r + 1) * hidden];
-                    let wu_row = &w_up[r * hidden..(r + 1) * hidden];
-                    let (mut g_acc, mut u_acc) = (0.0f32, 0.0f32);
-                    for k in 0..hidden {
-                        let xv = x_row[k];
-                        g_acc += xv * wg_row[k];
-                        u_acc += xv * wu_row[k];
-                    }
-                    if gate_cap > 0.0 {
-                        g_acc = (g_acc / gate_cap).tanh() * gate_cap;
-                    }
-                    if up_cap > 0.0 {
-                        u_acc = (u_acc / up_cap).tanh() * up_cap;
-                    }
-                    let silu = g_acc / (1.0 + (-g_acc).exp());
-                    let h_val = f16_bits_to_f32(f32_to_f16_bits(silu * u_acc));
-                    mid[li * inter + t * Nvfp4G16Spec::TILE_N + r] = h_val;
-                }
-            }
-        }
-
-        let w_down = dequantize_unpack_nvfp4_g16(e.down_qw, e.down_sc, e.down_s2, hidden, inter)?;
-        for (li, (&tok, &wt)) in grp
-            .token_indices
-            .iter()
-            .zip(grp.route_weights.iter())
-            .enumerate()
-        {
-            let m_row = &mid[li * inter..(li + 1) * inter];
-            let y_row = &mut y_acc[tok * hidden..(tok + 1) * hidden];
-            for h in 0..hidden {
-                let wd_row = &w_down[h * inter..(h + 1) * inter];
-                let mut acc = 0.0f32;
-                for k in 0..inter {
-                    acc += m_row[k] * wd_row[k];
-                }
-                y_row[h] += acc * wt;
-            }
-        }
-    }
-
-    for (dst, &val) in y_out_f16[..m * hidden].iter_mut().zip(y_acc.iter()) {
-        *dst = f32_to_f16_bits(val);
-    }
-    Ok(())
 }
 
 /// Shared greedy parity decode loop returning `(generated_ids, decode_ms)`.

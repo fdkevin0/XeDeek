@@ -1568,6 +1568,7 @@ mod tests {
                     avx512vl: true,
                     avx512vnni: true,
                     avx512bf16: true,
+                    avx512vbmi: true,
                     avx2: true,
                     fma: true,
                     f16c: true,

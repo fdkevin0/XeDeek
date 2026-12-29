@@ -365,8 +365,12 @@ pub(crate) fn load_mtp_hf_dir(
     let ld = SafetensorsLoader::open(mtp_dir)?;
     let (gu_dt, dn_dt) = probe_expert_dtypes(&ld, "mtp.layers.", 0, MoeQuantMode::W3GuW4Dn);
     let moe_quants = [
-        cpu_moe_fmt_to_expert_quant(tensor_dtype_cpu_moe_fmt(gu_dt)?),
-        cpu_moe_fmt_to_expert_quant(tensor_dtype_cpu_moe_fmt(dn_dt)?),
+        cpu_moe_fmt_to_expert_quant(tensor_dtype_cpu_moe_fmt(gu_dt)?).ok_or_else(|| {
+            EngineError::Runtime(format!("unsupported MTP gate_up expert dtype {gu_dt:?}"))
+        })?,
+        cpu_moe_fmt_to_expert_quant(tensor_dtype_cpu_moe_fmt(dn_dt)?).ok_or_else(|| {
+            EngineError::Runtime(format!("unsupported MTP down expert dtype {dn_dt:?}"))
+        })?,
     ];
     let has_lm = mtp_dir.join("model.safetensors.index.json").is_file()
         || ld.has("lm_head.weight")

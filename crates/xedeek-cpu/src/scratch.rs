@@ -55,6 +55,101 @@ pub(crate) fn check_y_out_f16(y_out_f16: &[u16], expected: usize) -> Result<(), 
     Ok(())
 }
 
+pub(crate) fn check_route_weights_len(actual: usize, expected: usize) -> Result<(), CpuMoeError> {
+    if actual < expected {
+        return Err(CpuMoeError::BufferLengthMismatch {
+            what: "route_weights",
+            expected,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+/// Validates FP16 input/output slice lengths for `num_tokens * hidden` and returns `total_elems`.
+pub(crate) fn check_fp4_io_f16(
+    x_f16: &[u16],
+    y_out_f16: &[u16],
+    num_tokens: usize,
+    hidden: usize,
+) -> Result<usize, CpuMoeError> {
+    let total = num_tokens
+        .checked_mul(hidden)
+        .ok_or(CpuMoeError::InvalidArgument("num_tokens * hidden overflow"))?;
+    check_y_out_f16(y_out_f16, total)?;
+    if x_f16.len() < total {
+        return Err(CpuMoeError::BufferLengthMismatch {
+            what: "x_f16",
+            expected: total,
+            actual: x_f16.len(),
+        });
+    }
+    Ok(total)
+}
+
+/// Collects non-empty FP4 expert groups into `sc.active_groups` / `sc.group_slot_off`,
+/// validating token indices, route weights, and per-expert backing slices.
+pub(crate) fn collect_fp4_active_groups<G>(
+    sc: &mut ScratchBuffers,
+    groups: &[G],
+    num_tokens: usize,
+    mut inspect: impl FnMut(&G) -> (&[usize], &[f32], Result<(), CpuMoeError>),
+) -> Result<usize, CpuMoeError> {
+    sc.active_groups.clear();
+    sc.group_slot_off.clear();
+    let mut total_slots = 0usize;
+    for (idx, g) in groups.iter().enumerate() {
+        let (toks, wts, valid) = inspect(g);
+        if toks.is_empty() {
+            continue;
+        }
+        check_route_weights_len(wts.len(), toks.len())?;
+        if toks.iter().any(|&tok| tok >= num_tokens) {
+            return Err(CpuMoeError::InvalidArgument("token index out of bounds"));
+        }
+        valid?;
+        sc.active_groups.push(idx);
+        sc.group_slot_off.push(total_slots);
+        total_slots = total_slots
+            .checked_add(toks.len())
+            .ok_or(CpuMoeError::InvalidArgument("total_slots overflow"))?;
+    }
+    Ok(total_slots)
+}
+
+/// Prepares `tls_y_tile` for `nt` worker threads, runs `exec`, and deterministically reduces
+/// across threads into slot 0, invoking `finish(acc)` with the reduced `f32` slice.
+pub(crate) fn run_and_reduce_fp4_tls(
+    sc: &mut ScratchBuffers,
+    nt: usize,
+    total_slots: usize,
+    inter: usize,
+    total_elems: usize,
+    exec: impl FnOnce(&mut ScratchBuffers, usize),
+    finish: impl FnOnce(&[f32]),
+) -> Result<(), CpuMoeError> {
+    let mid_elems = total_slots
+        .checked_mul(inter)
+        .ok_or(CpuMoeError::InvalidArgument("mid_f32 size overflow"))?;
+    let tls_elems = nt
+        .checked_mul(total_elems)
+        .ok_or(CpuMoeError::InvalidArgument("tls_y_tile size overflow"))?;
+    ensure_zeroed(&mut sc.tls_y_tile, tls_elems);
+    sc.tls_y_tile[..tls_elems].fill(0.0);
+    exec(sc, mid_elems);
+
+    let tls = &mut sc.tls_y_tile[..tls_elems];
+    let (acc, rest) = tls.split_at_mut(total_elems);
+    for t in 1..nt {
+        let src = &rest[(t - 1) * total_elems..t * total_elems];
+        for (dst, &v) in acc.iter_mut().zip(src.iter()) {
+            *dst += v;
+        }
+    }
+    finish(acc);
+    Ok(())
+}
+
 pub(crate) fn ensure_zeroed<T: Copy + Default>(buf: &mut Vec<T>, len: usize) {
     if buf.len() < len {
         buf.resize(len, T::default());
@@ -75,6 +170,11 @@ pub(crate) fn validate_common(
     hidden: usize,
     inter: usize,
 ) -> Result<(), CpuMoeError> {
+    if gu_fmt == MoeWeightFormat::Nvfp4G16 || dn_fmt == MoeWeightFormat::Nvfp4G16 {
+        return Err(CpuMoeError::InvalidArgument(
+            "use eval_nvfp4_* entrypoints for NVFP4_G16 experts",
+        ));
+    }
     let two_inter = inter
         .checked_mul(2)
         .ok_or(CpuMoeError::InvalidArgument("2 * inter overflow"))?;

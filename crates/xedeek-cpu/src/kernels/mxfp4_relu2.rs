@@ -9,33 +9,18 @@ use xedeek_core::quant::{f16_bits_to_f32, E2M1_LUT};
 use xedeek_sys::{InferenceActiveGuard, SpinPool, SyncMutPtr};
 
 use crate::error::CpuMoeError;
-use crate::scratch::{ensure_zeroed, ScratchBuffers};
-use crate::simd_util::convert_f32_to_f16;
+use crate::scratch::{
+    check_fp4_io_f16, check_route_weights_len, collect_fp4_active_groups, ensure_zeroed,
+    run_and_reduce_fp4_tls, ScratchBuffers,
+};
 #[cfg(target_arch = "x86_64")]
 use crate::simd_util::{
-    accum_4bit_sub_avx512bf16, pack_bf16_pairs_from_f16_avx512bf16, BF16_PERM_STRIDE4,
+    accum_4bit_sub_avx512bf16, accum_e2m1_sub_avx2, accum_e2m1_sub_avx512,
+    pack_bf16_pairs_from_f16_avx512bf16, prefetch_fp4_next_kblk,
+    store_16_f32_as_bf16_stride4_pairs, BF16_PERM_STRIDE4, E2M1_BF16_LUT32,
 };
+use crate::simd_util::{accum_e2m1_sub_scalar, convert_f32_to_f16};
 use crate::types::{CpuMoeIsa, Mxfp4Relu2ExpertView, Mxfp4Relu2Group};
-
-/// Exact BF16 encodings of all 16 E2M1 values, duplicated across `[0..16]` and `[16..32]` so
-/// AVX-512BW `vpermw` ignores bit 4 and decodes `(nibble_lo16, nibble_hi16)` with zero masking.
-#[cfg(target_arch = "x86_64")]
-const E2M1_BF16_LUT32: [u16; 32] = {
-    let mut lut = [0u16; 32];
-    let mut i = 0;
-    while i < 16 {
-        let bits = E2M1_LUT[i].to_bits();
-        assert!(
-            bits.trailing_zeros() >= 16,
-            "E2M1 value must be bit-exact in BF16"
-        );
-        let bf16 = (bits >> 16) as u16;
-        lut[i] = bf16;
-        lut[i + 16] = bf16;
-        i += 1;
-    }
-    lut
-};
 
 const K_BLK: usize = Mxfp4G32Spec::K_BLOCK;
 const U32_PER_KBLK: usize = Mxfp4G32Spec::SUBS_PER_KBLOCK * Mxfp4G32Spec::TILE_N; // 128
@@ -66,14 +51,11 @@ fn gemv_mxfp4_tile_scalar(
             let mut acc = [0.0f32; 16];
             for sub_in_g in 0..4 {
                 let sub = g * 4 + sub_in_g;
-                let x_sub = &x_f32[kb * K_BLK + sub * 8..];
-                for n_in in 0..16 {
-                    let word = qw_blk[sub * 16 + n_in];
-                    for (j, &xv) in x_sub.iter().enumerate().take(8) {
-                        let nib = ((word >> (4 * j)) & 0x0F) as usize;
-                        acc[n_in] += E2M1_LUT[nib] * xv;
-                    }
-                }
+                accum_e2m1_sub_scalar(
+                    &x_f32[kb * K_BLK + sub * 8..],
+                    &qw_blk[sub * 16..sub * 16 + 16],
+                    &mut acc,
+                );
             }
             for n_in in 0..16 {
                 out[n_in] += acc[n_in] * decode_ue8m0_to_f32(sc_blk[g * 16 + n_in]);
@@ -128,9 +110,8 @@ unsafe fn gemv_mxfp4_tile_avx512<const CNT: usize>(
     num_kblk: usize,
 ) -> [[f32; 16]; CNT] {
     use core::arch::x86_64::{
-        __m512i, _mm512_add_ps, _mm512_and_si512, _mm512_fmadd_ps, _mm512_loadu_ps,
-        _mm512_loadu_si512, _mm512_permutexvar_ps, _mm512_set1_epi32, _mm512_set1_ps,
-        _mm512_setzero_ps, _mm512_srli_epi32, _mm512_storeu_ps, _mm_prefetch, _MM_HINT_T0,
+        __m512i, _mm512_add_ps, _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_loadu_si512,
+        _mm512_set1_epi32, _mm512_setzero_ps, _mm512_storeu_ps,
     };
 
     let lut = _mm512_loadu_ps(E2M1_LUT.as_ptr());
@@ -143,41 +124,22 @@ unsafe fn gemv_mxfp4_tile_avx512<const CNT: usize>(
     for kb in 0..num_kblk {
         let qw_blk = qw_tile.add(kb * U32_PER_KBLK);
         let sc_blk = sc_tile.add(kb * SC_PER_KBLK);
-        if kb + 1 < num_kblk {
-            _mm_prefetch::<_MM_HINT_T0>(qw_blk.add(U32_PER_KBLK).cast::<i8>());
-            _mm_prefetch::<_MM_HINT_T0>(sc_blk.add(SC_PER_KBLK).cast::<i8>());
-        }
+        prefetch_fp4_next_kblk(qw_blk, sc_blk, kb, num_kblk, U32_PER_KBLK, SC_PER_KBLK);
         for g in 0..2 {
             let mut acc = [_mm512_setzero_ps(); CNT];
             let mut acc1 = _mm512_setzero_ps();
             for sub_in_g in 0..4 {
                 let sub = g * 4 + sub_in_g;
-                let mut p = _mm512_loadu_si512(qw_blk.add(sub * 16).cast::<__m512i>());
-                let k_off = kb * K_BLK + sub * 8;
-                for nib in 0..8 {
-                    let idx = if nib < 7 {
-                        _mm512_and_si512(p, mask_0f)
-                    } else {
-                        p
-                    };
-                    let w = _mm512_permutexvar_ps(idx, lut);
-                    if CNT == 1 {
-                        let xv = _mm512_set1_ps(*x_ptrs[0].add(k_off + nib));
-                        if (nib & 1) == 0 {
-                            acc[0] = _mm512_fmadd_ps(w, xv, acc[0]);
-                        } else {
-                            acc1 = _mm512_fmadd_ps(w, xv, acc1);
-                        }
-                    } else {
-                        for j in 0..CNT {
-                            let xv = _mm512_set1_ps(*x_ptrs[j].add(k_off + nib));
-                            acc[j] = _mm512_fmadd_ps(w, xv, acc[j]);
-                        }
-                    }
-                    if nib < 7 {
-                        p = _mm512_srli_epi32(p, 4);
-                    }
-                }
+                let p = _mm512_loadu_si512(qw_blk.add(sub * 16).cast::<__m512i>());
+                accum_e2m1_sub_avx512(
+                    p,
+                    lut,
+                    mask_0f,
+                    x_ptrs,
+                    kb * K_BLK + sub * 8,
+                    &mut acc,
+                    &mut acc1,
+                );
             }
             if CNT == 1 {
                 acc[0] = _mm512_add_ps(acc[0], acc1);
@@ -218,7 +180,7 @@ unsafe fn gemv_mxfp4_tile_avx512bf16<const CNT: usize>(
 ) -> [[f32; 16]; CNT] {
     use core::arch::x86_64::{
         __m512i, _mm512_add_ps, _mm512_fmadd_ps, _mm512_loadu_si512, _mm512_set1_epi32,
-        _mm512_setzero_ps, _mm512_storeu_ps, _mm_prefetch, _MM_HINT_T0,
+        _mm512_setzero_ps, _mm512_storeu_ps,
     };
 
     let lut_bf16 = _mm512_loadu_si512(E2M1_BF16_LUT32.as_ptr().cast::<__m512i>());
@@ -230,10 +192,7 @@ unsafe fn gemv_mxfp4_tile_avx512bf16<const CNT: usize>(
     for kb in 0..num_kblk {
         let qw_blk = qw_tile.add(kb * U32_PER_KBLK);
         let sc_blk = sc_tile.add(kb * SC_PER_KBLK);
-        if kb + 1 < num_kblk {
-            _mm_prefetch::<_MM_HINT_T0>(qw_blk.add(U32_PER_KBLK).cast::<i8>());
-            _mm_prefetch::<_MM_HINT_T0>(sc_blk.add(SC_PER_KBLK).cast::<i8>());
-        }
+        prefetch_fp4_next_kblk(qw_blk, sc_blk, kb, num_kblk, U32_PER_KBLK, SC_PER_KBLK);
         for g in 0..2 {
             let mut acc0 = [_mm512_setzero_ps(); CNT];
             let mut acc1 = [_mm512_setzero_ps(); CNT];
@@ -261,33 +220,6 @@ unsafe fn gemv_mxfp4_tile_avx512bf16<const CNT: usize>(
         _mm512_storeu_ps(out[j].as_mut_ptr(), totals[j]);
     }
     out
-}
-
-/// Converts 16 `f32` outputs of one Phase-1 tile into 8 stride-4 packed BF16 `u32` pairs
-/// (`[0,4,1,5,2,6,3,7 | 8,12,9,13,10,14,11,15]`) and stores directly to `dst`.
-///
-/// # Safety
-///
-/// Caller must ensure host supports `avx512f,avx512bw,avx512vl,avx512bf16` and `dst` covers 8 `u32`s.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
-#[inline]
-unsafe fn store_16_f32_as_bf16_stride4_pairs(vals: &[f32; 16], dst: *mut u32) {
-    use core::arch::x86_64::{
-        __m256bh, __m256i, _mm256_setr_epi8, _mm256_shuffle_epi8, _mm256_storeu_si256,
-        _mm512_cvtneps_pbh, _mm512_loadu_ps,
-    };
-    let f = _mm512_loadu_ps(vals.as_ptr());
-    let bh: __m256bh = _mm512_cvtneps_pbh(f);
-    // SAFETY: `__m256bh` and `__m256i` share identical 256-bit layout for `vpshufb`.
-    let bits: __m256i = core::mem::transmute(bh);
-    let shuf = _mm256_setr_epi8(
-        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14,
-        15, // lane 0: (0,4),(1,5),(2,6),(3,7)
-        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14,
-        15, // lane 1: (8,12),(9,13),(10,14),(11,15)
-    );
-    _mm256_storeu_si256(dst.cast::<__m256i>(), _mm256_shuffle_epi8(bits, shuf));
 }
 
 /// Decodes 8 consecutive `UE8M0` scale bytes into 8 FP32 scale factors using AVX2.
@@ -332,10 +264,8 @@ unsafe fn gemv_mxfp4_tile_avx2<const CNT: usize>(
     num_kblk: usize,
 ) -> [[f32; 16]; CNT] {
     use core::arch::x86_64::{
-        __m256i, _mm256_and_si256, _mm256_castsi256_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
-        _mm256_loadu_si256, _mm256_permutevar8x32_ps, _mm256_set1_epi32, _mm256_set1_ps,
-        _mm256_setzero_ps, _mm256_slli_epi32, _mm256_srli_epi32, _mm256_storeu_ps, _mm256_xor_ps,
-        _mm_prefetch, _MM_HINT_T0,
+        __m256i, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_loadu_si256, _mm256_set1_epi32,
+        _mm256_setzero_ps, _mm256_storeu_ps, _mm_prefetch, _MM_HINT_T0,
     };
 
     let lut_mag = _mm256_loadu_ps(E2M1_LUT.as_ptr()); // [0, 0.5, 1, 1.5, 2, 3, 4, 6]
@@ -358,30 +288,19 @@ unsafe fn gemv_mxfp4_tile_avx2<const CNT: usize>(
             let mut acc_hi = [_mm256_setzero_ps(); CNT];
             for sub_in_g in 0..4 {
                 let sub = g * 4 + sub_in_g;
-                let mut p_lo = _mm256_loadu_si256(qw_blk.add(sub * 16).cast::<__m256i>());
-                let mut p_hi = _mm256_loadu_si256(qw_blk.add(sub * 16 + 8).cast::<__m256i>());
-                let k_off = kb * K_BLK + sub * 8;
-                for nib in 0..8 {
-                    let mag_lo = _mm256_permutevar8x32_ps(lut_mag, _mm256_and_si256(p_lo, mask_07));
-                    let sgn_lo =
-                        _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(p_lo, mask_08), 28));
-                    let w_lo = _mm256_xor_ps(mag_lo, sgn_lo);
-
-                    let mag_hi = _mm256_permutevar8x32_ps(lut_mag, _mm256_and_si256(p_hi, mask_07));
-                    let sgn_hi =
-                        _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(p_hi, mask_08), 28));
-                    let w_hi = _mm256_xor_ps(mag_hi, sgn_hi);
-
-                    for j in 0..CNT {
-                        let xv = _mm256_set1_ps(*x_ptrs[j].add(k_off + nib));
-                        acc_lo[j] = _mm256_fmadd_ps(w_lo, xv, acc_lo[j]);
-                        acc_hi[j] = _mm256_fmadd_ps(w_hi, xv, acc_hi[j]);
-                    }
-                    if nib < 7 {
-                        p_lo = _mm256_srli_epi32(p_lo, 4);
-                        p_hi = _mm256_srli_epi32(p_hi, 4);
-                    }
-                }
+                let p_lo = _mm256_loadu_si256(qw_blk.add(sub * 16).cast::<__m256i>());
+                let p_hi = _mm256_loadu_si256(qw_blk.add(sub * 16 + 8).cast::<__m256i>());
+                accum_e2m1_sub_avx2(
+                    p_lo,
+                    p_hi,
+                    lut_mag,
+                    mask_07,
+                    mask_08,
+                    x_ptrs,
+                    kb * K_BLK + sub * 8,
+                    &mut acc_lo,
+                    &mut acc_hi,
+                );
             }
             let sc_lo = decode_ue8m0_8_avx2(sc_blk.add(g * 16), zero_i, ff_i, subnorm_bits);
             let sc_hi = decode_ue8m0_8_avx2(sc_blk.add(g * 16 + 8), zero_i, ff_i, subnorm_bits);
@@ -527,31 +446,13 @@ fn validate_and_collect_mxfp4_groups(
         ));
     }
 
-    sc.active_groups.clear();
-    sc.group_slot_off.clear();
-    let mut total_slots = 0usize;
-    for (idx, g) in req.groups.iter().enumerate() {
-        if g.token_indices.is_empty() {
-            continue;
-        }
-        if g.route_weights.len() < g.token_indices.len() {
-            return Err(CpuMoeError::BufferLengthMismatch {
-                what: "route_weights",
-                expected: g.token_indices.len(),
-                actual: g.route_weights.len(),
-            });
-        }
-        if g.token_indices.iter().any(|&tok| tok >= req.num_tokens) {
-            return Err(CpuMoeError::InvalidArgument("token index out of bounds"));
-        }
-        g.expert.validate(req.latent, req.inter)?;
-        sc.active_groups.push(idx);
-        sc.group_slot_off.push(total_slots);
-        total_slots = total_slots
-            .checked_add(g.token_indices.len())
-            .ok_or(CpuMoeError::InvalidArgument("total_slots overflow"))?;
-    }
-    Ok(total_slots)
+    collect_fp4_active_groups(sc, req.groups, req.num_tokens, |g| {
+        (
+            g.token_indices,
+            g.route_weights,
+            g.expert.validate(req.latent, req.inter),
+        )
+    })
 }
 
 fn run_mxfp4_phase<const IS_W2: bool>(
@@ -738,24 +639,7 @@ pub(crate) fn eval_mxfp4_relu2_core(
     req: Mxfp4EvalReq<'_>,
     y_out_f16: &mut [u16],
 ) -> Result<(), CpuMoeError> {
-    let total_elems = req
-        .num_tokens
-        .checked_mul(req.latent)
-        .ok_or(CpuMoeError::InvalidArgument("num_tokens * latent overflow"))?;
-    if y_out_f16.len() < total_elems {
-        return Err(CpuMoeError::BufferLengthMismatch {
-            what: "y_out_f16",
-            expected: total_elems,
-            actual: y_out_f16.len(),
-        });
-    }
-    if req.x_f16.len() < total_elems {
-        return Err(CpuMoeError::BufferLengthMismatch {
-            what: "x_f16",
-            expected: total_elems,
-            actual: req.x_f16.len(),
-        });
-    }
+    let total_elems = check_fp4_io_f16(req.x_f16, y_out_f16, req.num_tokens, req.latent)?;
     if req.groups.is_empty() || req.num_tokens == 0 {
         y_out_f16[..total_elems].fill(0);
         return Ok(());
@@ -765,32 +649,21 @@ pub(crate) fn eval_mxfp4_relu2_core(
         y_out_f16[..total_elems].fill(0);
         return Ok(());
     }
-
     let _guard = InferenceActiveGuard::acquire();
     let isa = isa.clamp_to_supported();
     let nt = pool.num_threads();
-    let mid_elems = total_slots
-        .checked_mul(req.inter)
-        .ok_or(CpuMoeError::InvalidArgument("mid_f32 size overflow"))?;
-    let tls_elems = nt
-        .checked_mul(total_elems)
-        .ok_or(CpuMoeError::InvalidArgument("tls_y_tile size overflow"))?;
-    ensure_zeroed(&mut sc.tls_y_tile, tls_elems);
-    sc.tls_y_tile[..tls_elems].fill(0.0);
-    let tls_ptr = Mxfp4PhaseOut::F32(SyncMutPtr::new(sc.tls_y_tile.as_mut_ptr()));
-    eval_mxfp4_two_phase(pool, sc, isa, &req, total_elems, mid_elems, tls_ptr);
-
-    // Deterministic reduction across threads -> FP16 output
-    let tls = &mut sc.tls_y_tile[..nt * total_elems];
-    let (acc, rest) = tls.split_at_mut(total_elems);
-    for t in 1..nt {
-        let src = &rest[(t - 1) * total_elems..t * total_elems];
-        for (dst, &v) in acc.iter_mut().zip(src.iter()) {
-            *dst += v;
-        }
-    }
-    convert_f32_to_f16(acc, &mut y_out_f16[..total_elems]);
-    Ok(())
+    run_and_reduce_fp4_tls(
+        sc,
+        nt,
+        total_slots,
+        req.inter,
+        total_elems,
+        |sc, mid_elems| {
+            let tls_ptr = Mxfp4PhaseOut::F32(SyncMutPtr::new(sc.tls_y_tile.as_mut_ptr()));
+            eval_mxfp4_two_phase(pool, sc, isa, &req, total_elems, mid_elems, tls_ptr);
+        },
+        |acc| convert_f32_to_f16(acc, &mut y_out_f16[..total_elems]),
+    )
 }
 
 /// Convenience wrapper validating single-token (`M=1`) expert list and delegating to [`eval_mxfp4_relu2_core`].
@@ -803,13 +676,7 @@ pub(crate) fn eval_mxfp4_relu2_single(
     (latent, inter, clamp_scale): (usize, usize, f32),
     y_out_f16: &mut [u16],
 ) -> Result<(), CpuMoeError> {
-    if route_weights.len() < experts.len() {
-        return Err(CpuMoeError::BufferLengthMismatch {
-            what: "route_weights",
-            expected: experts.len(),
-            actual: route_weights.len(),
-        });
-    }
+    check_route_weights_len(route_weights.len(), experts.len())?;
     const TOK0: [usize; 1] = [0];
     let groups: Vec<Mxfp4Relu2Group<'_>> = experts
         .iter()

@@ -2,7 +2,7 @@
 
 use crate::quant::{
     dequantize_unpack_tiled_g128, impl_g128_spec, quantize_g128_group_into_tile,
-    quantize_pack_tiled_g128, ref_gemm_tiled_g128,
+    quantize_pack_tiled_g128, ref_gemm_tiled_g128, validate_tiled_shape,
 };
 use crate::CoreError;
 
@@ -19,6 +19,17 @@ impl Q8G128Spec {
 }
 
 impl_g128_spec!(Q8G128Spec);
+
+/// Validates that `n > 0`, `k > 0`, `n % 16 == 0`, and `k % 128 == 0`.
+pub fn validate_q8_g128_shape(n: usize, k: usize) -> Result<(), CoreError> {
+    validate_tiled_shape(
+        n,
+        k,
+        Q8G128Spec::TILE_N,
+        Q8G128Spec::GROUP_SIZE,
+        "Q8_0_G128 requires N % 16 == 0, K % 128 == 0, and N,K > 0",
+    )
+}
 
 /// Quantizes one 128-element `Q8_0` group directly into a `TILE_N = 16` tile slice.
 #[inline]

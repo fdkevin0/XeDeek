@@ -7,6 +7,7 @@ use std::sync::RwLock;
 
 static BENCH_GATE: RwLock<()> = RwLock::new(());
 
+use xedeek_core::quant::q8::{quantize_pack_q8_g128, ref_gemm_q8_g128};
 use xedeek_core::quant::w3a16::{quantize_pack_w3a16_g64, ref_gemv_w3a16_g64_f16, W3A16G64Spec};
 use xedeek_core::quant::w4a16::{quantize_pack_w4a16_g128, ref_gemm_w4a16_g128};
 use xedeek_core::quant::w4a16_g32_asym::{quantize_pack_w4a16_g32_asym, ref_gemm_w4a16_g32_asym};
@@ -85,6 +86,8 @@ fn quantize_matrix(fmt: MoeWeightFormat, w: &[f32], n: usize, k: usize) -> (Vec<
         }
         MoeWeightFormat::W4A16G128 => quantize_pack_w4a16_g128(w, n, k).unwrap(),
         MoeWeightFormat::W4A16G32Asym => quantize_pack_w4a16_g32_asym(w, n, k).unwrap(),
+        MoeWeightFormat::Q8G128 => quantize_pack_q8_g128(w, n, k).unwrap(),
+        MoeWeightFormat::Nvfp4G16 => unreachable!("NVFP4 uses u8 scales"),
     }
 }
 
@@ -127,6 +130,8 @@ fn ref_linear_m1(
         }
         MoeWeightFormat::W4A16G128 => ref_gemm_w4a16_g128(x, qw, sc, 1, n, k).unwrap(),
         MoeWeightFormat::W4A16G32Asym => ref_gemm_w4a16_g32_asym(x, qw, sc, 1, n, k).unwrap(),
+        MoeWeightFormat::Q8G128 => ref_gemm_q8_g128(x, qw, sc, 1, n, k).unwrap(),
+        MoeWeightFormat::Nvfp4G16 => unreachable!("NVFP4 uses u8 scales"),
     }
 }
 

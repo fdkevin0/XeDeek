@@ -6,6 +6,7 @@
 
 use xedeek_core::quant::f16_bits_to_f32;
 
+use crate::q8_avx512::Q8G128Kernel;
 use crate::simd_util::swiglu_f16_round_scalar;
 use crate::types::{CpuMoeIsa, MoeWeightFormat};
 use crate::w3a16_avx512::W3A16Kernel;
@@ -165,6 +166,12 @@ macro_rules! by_fmt {
             Projection::Prefill(MoeWeightFormat::W4A16G128) => $f::<W4A16G128Kernel<true>>($($arg),+),
             Projection::Decode(MoeWeightFormat::W4A16G32Asym) => $f::<W4A16G32AsymKernel<false>>($($arg),+),
             Projection::Prefill(MoeWeightFormat::W4A16G32Asym) => $f::<W4A16G32AsymKernel<true>>($($arg),+),
+            Projection::Decode(MoeWeightFormat::Q8G128) => $f::<Q8G128Kernel<false>>($($arg),+),
+            Projection::Prefill(MoeWeightFormat::Q8G128) => $f::<Q8G128Kernel<true>>($($arg),+),
+            Projection::Decode(MoeWeightFormat::Nvfp4G16)
+            | Projection::Prefill(MoeWeightFormat::Nvfp4G16) => {
+                unreachable!("Nvfp4G16 uses dedicated u8-scale nvfp4_avx512 backend")
+            }
         }
     };
 }

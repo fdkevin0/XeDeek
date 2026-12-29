@@ -1,6 +1,6 @@
 //! Shared AVX-512, AVX2, and scalar activation prep, SwiGLU rounding, and FP16 conversion helpers.
 
-use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
+use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits, E2M1_LUT};
 
 use crate::types::{resolve_cpu_moe_isa, CpuMoeIsa, MoeWeightFormat};
 
@@ -398,6 +398,33 @@ define_simd_util_width!(
     ]
 );
 
+/// Exact BF16 encodings of all 16 E2M1 values, duplicated across `[0..16]` and `[16..32]` so
+/// AVX-512BW `vpermw` ignores bit 4 and decodes `(nibble_lo16, nibble_hi16)` with zero masking.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const E2M1_BF16_LUT32: [u16; 32] = {
+    let mut lut = [0u16; 32];
+    let mut i = 0;
+    while i < 16 {
+        let bits = E2M1_LUT[i].to_bits();
+        assert!(
+            bits.trailing_zeros() >= 16,
+            "E2M1 value must be bit-exact in BF16"
+        );
+        let bf16 = (bits >> 16) as u16;
+        lut[i] = bf16;
+        lut[i + 16] = bf16;
+        i += 1;
+    }
+    lut
+};
+
+/// Identity permutation preserving contiguous BF16 pairs `(0,1), (2,3), ..., (30,31)` for `Q8_0`.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const BF16_PERM_IDENTITY: [i16; 32] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31,
+];
+
 /// Permutation table grouping 32 BF16 lanes into 4x8 stride-4 pairs `(0,4), (1,5), (2,6), (3,7)`
 /// so each `u32` matches the `(lo16, hi16)` nibbles `(n0, n4), ..., (n3, n7)` extracted by `vpermw`.
 #[cfg(target_arch = "x86_64")]
@@ -523,6 +550,158 @@ pub(crate) unsafe fn accum_4bit_sub_avx512bf16<const CNT: usize>(
             let x_bh: __m512bh = core::mem::transmute(_mm512_set1_epi32(x_pair));
             acc[j] = _mm512_dpbf16_ps(acc[j], w_bh, x_bh);
         }
+    }
+}
+
+/// Converts 16 `f32` outputs of one Phase-1 tile into 8 stride-4 packed BF16 `u32` pairs
+/// (`[0,4,1,5,2,6,3,7 | 8,12,9,13,10,14,11,15]`) and stores directly to `dst`.
+///
+/// # Safety
+///
+/// Caller must ensure host supports `avx512f,avx512bw,avx512vl,avx512bf16` and `dst` covers 8 `u32`s.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+#[inline]
+pub(crate) unsafe fn store_16_f32_as_bf16_stride4_pairs(vals: &[f32; 16], dst: *mut u32) {
+    use core::arch::x86_64::{
+        __m256bh, __m256i, _mm256_setr_epi8, _mm256_shuffle_epi8, _mm256_storeu_si256,
+        _mm512_cvtneps_pbh, _mm512_loadu_ps,
+    };
+    let f = _mm512_loadu_ps(vals.as_ptr());
+    let bh: __m256bh = _mm512_cvtneps_pbh(f);
+    // SAFETY: `__m256bh` and `__m256i` share identical 256-bit layout for `vpshufb`.
+    let bits: __m256i = core::mem::transmute(bh);
+    let shuf = _mm256_setr_epi8(
+        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14,
+        15, // lane 0: (0,4),(1,5),(2,6),(3,7)
+        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14,
+        15, // lane 1: (8,12),(9,13),(10,14),(11,15)
+    );
+    _mm256_storeu_si256(dst.cast::<__m256i>(), _mm256_shuffle_epi8(bits, shuf));
+}
+
+/// Scalar E2M1 sub-block accumulation (`16` N-rows x `8` K-cols) shared by `MXFP4_G32` and `NVFP4_G16`.
+#[inline]
+pub(crate) fn accum_e2m1_sub_scalar(x_sub: &[f32], qw_sub: &[u32], acc: &mut [f32; 16]) {
+    for n_in in 0..16 {
+        let word = qw_sub[n_in];
+        for (j, &xv) in x_sub.iter().enumerate().take(8) {
+            let nib = ((word >> (4 * j)) & 0x0F) as usize;
+            acc[n_in] += E2M1_LUT[nib] * xv;
+        }
+    }
+}
+
+/// AVX-512F `vpermps` E2M1 sub-block accumulation (`16` N-rows x `8` K-cols) across `CNT` tokens.
+///
+/// # Safety
+///
+/// Caller must ensure host supports `avx512f,fma` and pointers in `x_ptrs` cover `k_off..k_off + 8`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[inline]
+pub(crate) unsafe fn accum_e2m1_sub_avx512<const CNT: usize>(
+    mut p: core::arch::x86_64::__m512i,
+    lut: core::arch::x86_64::__m512,
+    mask_0f: core::arch::x86_64::__m512i,
+    x_ptrs: &[*const f32; CNT],
+    k_off: usize,
+    acc: &mut [core::arch::x86_64::__m512; CNT],
+    acc1: &mut core::arch::x86_64::__m512,
+) {
+    use core::arch::x86_64::{
+        _mm512_and_si512, _mm512_fmadd_ps, _mm512_permutexvar_ps, _mm512_set1_ps, _mm512_srli_epi32,
+    };
+    for nib in 0..8 {
+        let idx = if nib < 7 {
+            _mm512_and_si512(p, mask_0f)
+        } else {
+            p
+        };
+        let w = _mm512_permutexvar_ps(idx, lut);
+        if CNT == 1 {
+            let xv = _mm512_set1_ps(*x_ptrs[0].add(k_off + nib));
+            if (nib & 1) == 0 {
+                acc[0] = _mm512_fmadd_ps(w, xv, acc[0]);
+            } else {
+                *acc1 = _mm512_fmadd_ps(w, xv, *acc1);
+            }
+        } else {
+            for j in 0..CNT {
+                let xv = _mm512_set1_ps(*x_ptrs[j].add(k_off + nib));
+                acc[j] = _mm512_fmadd_ps(w, xv, acc[j]);
+            }
+        }
+        if nib < 7 {
+            p = _mm512_srli_epi32(p, 4);
+        }
+    }
+}
+
+/// AVX2 sign-magnitude `vpermps` E2M1 sub-block accumulation (`16` N-rows x `8` K-cols) across `CNT` tokens.
+///
+/// # Safety
+///
+/// Caller must ensure host supports `avx2,fma` and pointers in `x_ptrs` cover `k_off..k_off + 8`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "register-resident AVX2 inner-loop masks and accumulators"
+)]
+pub(crate) unsafe fn accum_e2m1_sub_avx2<const CNT: usize>(
+    mut p_lo: core::arch::x86_64::__m256i,
+    mut p_hi: core::arch::x86_64::__m256i,
+    lut_mag: core::arch::x86_64::__m256,
+    mask_07: core::arch::x86_64::__m256i,
+    mask_08: core::arch::x86_64::__m256i,
+    x_ptrs: &[*const f32; CNT],
+    k_off: usize,
+    acc_lo: &mut [core::arch::x86_64::__m256; CNT],
+    acc_hi: &mut [core::arch::x86_64::__m256; CNT],
+) {
+    use core::arch::x86_64::{
+        _mm256_and_si256, _mm256_castsi256_ps, _mm256_fmadd_ps, _mm256_permutevar8x32_ps,
+        _mm256_set1_ps, _mm256_slli_epi32, _mm256_srli_epi32, _mm256_xor_ps,
+    };
+    for nib in 0..8 {
+        let mag_lo = _mm256_permutevar8x32_ps(lut_mag, _mm256_and_si256(p_lo, mask_07));
+        let sgn_lo = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(p_lo, mask_08), 28));
+        let w_lo = _mm256_xor_ps(mag_lo, sgn_lo);
+
+        let mag_hi = _mm256_permutevar8x32_ps(lut_mag, _mm256_and_si256(p_hi, mask_07));
+        let sgn_hi = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(p_hi, mask_08), 28));
+        let w_hi = _mm256_xor_ps(mag_hi, sgn_hi);
+
+        for j in 0..CNT {
+            let xv = _mm256_set1_ps(*x_ptrs[j].add(k_off + nib));
+            acc_lo[j] = _mm256_fmadd_ps(w_lo, xv, acc_lo[j]);
+            acc_hi[j] = _mm256_fmadd_ps(w_hi, xv, acc_hi[j]);
+        }
+        if nib < 7 {
+            p_lo = _mm256_srli_epi32(p_lo, 4);
+            p_hi = _mm256_srli_epi32(p_hi, 4);
+        }
+    }
+}
+
+/// Prefetches the next FP4 `K_BLOCK` weight + scale slices when `kb + 1 < num_kblk`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+pub(crate) unsafe fn prefetch_fp4_next_kblk(
+    qw_blk: *const u32,
+    sc_blk: *const u8,
+    kb: usize,
+    num_kblk: usize,
+    qw_stride: usize,
+    sc_stride: usize,
+) {
+    use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+    if kb + 1 < num_kblk {
+        _mm_prefetch::<_MM_HINT_T0>(qw_blk.add(qw_stride).cast::<i8>());
+        _mm_prefetch::<_MM_HINT_T0>(sc_blk.add(sc_stride).cast::<i8>());
     }
 }
 

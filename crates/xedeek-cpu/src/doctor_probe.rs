@@ -94,6 +94,8 @@ pub struct CpuIsaFlags {
     pub avx512vnni: bool,
     /// AVX-512 BF16 (`avx512bf16`).
     pub avx512bf16: bool,
+    /// AVX-512 VBMI (`avx512vbmi`).
+    pub avx512vbmi: bool,
     /// AVX2 (`avx2`).
     pub avx2: bool,
     /// Fused Multiply-Add (`fma`).
@@ -114,6 +116,7 @@ impl CpuIsaFlags {
                 avx512vl: std::is_x86_feature_detected!("avx512vl"),
                 avx512vnni: std::is_x86_feature_detected!("avx512vnni"),
                 avx512bf16: std::is_x86_feature_detected!("avx512bf16"),
+                avx512vbmi: std::is_x86_feature_detected!("avx512vbmi"),
                 avx2: std::is_x86_feature_detected!("avx2"),
                 fma: std::is_x86_feature_detected!("fma"),
                 f16c: std::is_x86_feature_detected!("f16c"),
@@ -134,6 +137,7 @@ impl CpuIsaFlags {
             ("avx512vl", self.avx512vl),
             ("avx512vnni", self.avx512vnni),
             ("avx512bf16", self.avx512bf16),
+            ("avx512vbmi", self.avx512vbmi),
             ("avx2", self.avx2),
             ("fma", self.fma),
             ("f16c", self.f16c),
@@ -343,6 +347,7 @@ impl CpuDoctorReport {
             MoeWeightFormat::W4A16G128 | MoeWeightFormat::W4A16G32Asym => {
                 self.recommended_w4a16_isa
             }
+            MoeWeightFormat::Q8G128 | MoeWeightFormat::Nvfp4G16 => CpuIsaChoice::Auto,
         };
         let f = self.host.isa_flags;
         let base_avx512 = f.avx512f && f.avx512bw && f.avx512vl && f.f16c && f.fma;

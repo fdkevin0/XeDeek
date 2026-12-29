@@ -9,14 +9,13 @@ use std::time::{Duration, Instant};
 use bytemuck::{cast_slice, cast_slice_mut};
 use xedeek_cpu::{
     CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuMoeEngine, MoeWeightFormat,
-    Mxfp4Relu2ExpertView, Mxfp4Relu2Group,
+    Mxfp4Relu2ExpertView, Mxfp4Relu2Group, Nvfp4ExpertGroup, Nvfp4ExpertView,
 };
 use xedeek_gpu::{DeviceArena, DeviceBuffer, Event, ImmediateList, PinnedHostBuffer};
 use xedeek_sys::{TempFileMmap, TempFileMmapWriter};
 
 use crate::causal_target::{
-    align64, eval_cold_nvfp4_experts_f16, expert_quant_cpu_moe_fmt, DevSlice, ExpertByteLens,
-    ExpertQuant, Nvfp4ColdExpertGroup, Nvfp4ColdExpertView, MAX_VERIFY_M,
+    align64, expert_quant_cpu_moe_fmt, DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M,
 };
 use crate::policy::residency::{ExpertResidencyTracker, PreparedSwap, MAX_EXPERTS};
 use crate::EngineError;
@@ -479,7 +478,7 @@ pub(crate) trait ColdExpertSource<'a> {
     fn cpu_view(&self, _eid: usize) -> Result<CpuExpertView<'a>, EngineError> {
         Err(EngineError::Runtime("cpu_view unsupported".into()))
     }
-    fn nvfp4_view(&self, _eid: usize) -> Result<Nvfp4ColdExpertView<'a>, EngineError> {
+    fn nvfp4_view(&self, _eid: usize) -> Result<Nvfp4ExpertView<'a>, EngineError> {
         Err(EngineError::Runtime("nvfp4_view unsupported".into()))
     }
     fn mxfp4_relu2_view(&self, _eid: usize) -> Result<Mxfp4Relu2ExpertView<'a>, EngineError> {
@@ -527,16 +526,21 @@ pub(crate) fn eval_cold_experts_m1<'a, S: ColdExpertSource<'a>>(
                 y_u16,
             )?)
         }
-        ColdMoeBackend::Nvfp4 { .. } => {
-            static TOK0: [usize; 1] = [0];
-            let it = eids
+        ColdMoeBackend::Nvfp4 { gate_cap, up_cap } => {
+            let views: Vec<_> = eids
                 .iter()
-                .enumerate()
-                .map(|(i, &e)| (e, &TOK0[..], &wts[i..=i]));
-            if let Some(p) = PreparedColdPrefill::build(source, spec, it)? {
-                p.eval(cpu, spec, 1, x_u16, y_u16)?;
-            }
-            Ok(())
+                .map(|&e| source.nvfp4_view(e))
+                .collect::<Result<_, _>>()?;
+            Ok(cpu.eval_nvfp4_experts_f16(
+                x_u16,
+                &views,
+                wts,
+                spec.hidden,
+                spec.inter,
+                gate_cap,
+                up_cap,
+                y_u16,
+            )?)
         }
         ColdMoeBackend::Mxfp4Relu2 { clamp_scale } => {
             let views: Vec<_> = eids
@@ -634,7 +638,7 @@ pub(crate) fn eval_cold_experts_batch<'a, S: ColdExpertSource<'a>>(
 
 /// Prepared CPU (`W3A16`/`W4A16`/`MXFP4`) or `NVFP4` cold-expert groups for prefill (`M >= 2`).
 pub(crate) enum PreparedColdPrefill<'a> {
-    Nvfp4(f32, f32, Vec<Nvfp4ColdExpertGroup<'a>>),
+    Nvfp4(f32, f32, Vec<Nvfp4ExpertGroup<'a>>),
     Cpu(
         MoeWeightFormat,
         MoeWeightFormat,
@@ -663,7 +667,7 @@ impl<'a> PreparedColdPrefill<'a> {
                 gate_cap,
                 up_cap,
                 collect_cold_groups(iter, |eid, token_indices, route_weights| {
-                    Ok(Nvfp4ColdExpertGroup {
+                    Ok(Nvfp4ExpertGroup {
                         expert: source.nvfp4_view(eid)?,
                         token_indices,
                         route_weights,
@@ -705,9 +709,16 @@ impl<'a> PreparedColdPrefill<'a> {
         y_u16: &mut [u16],
     ) -> Result<(), EngineError> {
         match self {
-            Self::Nvfp4(gc, uc, g) => {
-                eval_cold_nvfp4_experts_f16(x_u16, m, g, spec.hidden, spec.inter, *gc, *uc, y_u16)
-            }
+            Self::Nvfp4(gc, uc, g) => Ok(cpu.eval_nvfp4_grouped_f16(
+                x_u16,
+                m,
+                g,
+                spec.hidden,
+                spec.inter,
+                *gc,
+                *uc,
+                y_u16,
+            )?),
             Self::Cpu(gf, df, g) => Ok(cpu.eval_cold_experts_prefill_f16(
                 *gf,
                 *df,
@@ -1205,9 +1216,9 @@ impl HostLayerColdExperts {
         expert_id: usize,
         lens: ExpertByteLens,
         (gate_s2, up_s2, down_s2): (f32, f32, f32),
-    ) -> Result<Nvfp4ColdExpertView<'_>, EngineError> {
+    ) -> Result<Nvfp4ExpertView<'_>, EngineError> {
         let (gate_up_qw, gate_up_sc, down_qw, down_sc) = self.view_u8_planes(expert_id, lens)?;
-        Ok(Nvfp4ColdExpertView {
+        Ok(Nvfp4ExpertView {
             gate_up_qw,
             gate_up_sc,
             gate_s2,
@@ -1274,7 +1285,7 @@ impl<'a> ColdExpertSource<'a> for HostColdLayerSource<'a> {
         )
     }
 
-    fn nvfp4_view(&self, eid: usize) -> Result<Nvfp4ColdExpertView<'a>, EngineError> {
+    fn nvfp4_view(&self, eid: usize) -> Result<Nvfp4ExpertView<'a>, EngineError> {
         let [g, u] = self
             .gu_gs
             .get(eid * 2..eid * 2 + 2)
@@ -1750,5 +1761,79 @@ mod tests {
 
         drop(cold);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cold_offload_runs_w4a16_g32_asym_and_nvfp4_end_to_end_zero_transpose() {
+        use super::{eval_cold_experts_m1, HostColdLayerSource};
+        use xedeek_core::quant::nvfp4::{interleave_nvfp4_gate_up, quantize_pack_nvfp4_g16};
+        use xedeek_core::quant::w4a16_g32_asym::quantize_pack_w4a16_g32_asym;
+        use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
+
+        let engine = CpuMoeEngine::new(2);
+        let (h, i) = (64usize, 64usize);
+        let x = vec![f32_to_f16_bits(0.25); h];
+
+        // 1) W4A16_G32_ASYM (GGUF asymmetric zero-transpose cold expert path)
+        let gu_src: Vec<f32> = (0..(2 * i * h))
+            .map(|k| ((k % 17) as f32 - 8.0) * 0.02)
+            .collect();
+        let dn_src: Vec<f32> = (0..(h * i))
+            .map(|k| ((k % 13) as f32 - 6.0) * 0.02)
+            .collect();
+        let (gu_qw, gu_sc) = quantize_pack_w4a16_g32_asym(&gu_src, 2 * i, h).unwrap();
+        let (dn_qw, dn_sc) = quantize_pack_w4a16_g32_asym(&dn_src, h, i).unwrap();
+        let g32_cold =
+            HostLayerColdExperts::from_heap(gu_qw, gu_sc, Vec::new(), dn_qw, dn_sc, Vec::new());
+        let g32_lens =
+            ExpertByteLens::compute(ExpertQuant::W4A16G32Asym, ExpertQuant::W4A16G32Asym, h, i);
+        let g32_src = HostColdLayerSource::new(&g32_cold, g32_lens, &[], &[]);
+        let g32_spec = ColdMoeSpec {
+            gu_quant: ExpertQuant::W4A16G32Asym,
+            dn_quant: ExpertQuant::W4A16G32Asym,
+            hidden: h,
+            inter: i,
+            activation: crate::moe::MoeActivation::SwiGlu {
+                gate_cap: 0.0,
+                up_cap: 0.0,
+            },
+        };
+        let mut y_g32 = vec![0u16; h];
+        eval_cold_experts_m1(&engine, &g32_src, g32_spec, &[0], &[1.0], &x, &mut y_g32).unwrap();
+        assert!(y_g32.iter().all(|&b| f16_bits_to_f32(b).is_finite()));
+        assert!(y_g32.iter().any(|&b| f16_bits_to_f32(b).abs() > 1e-4));
+
+        // 2) NVFP4_G16 routed through CpuMoeEngine SIMD backend (zero-transpose)
+        let (g_qw, g_sc, g_s2) = quantize_pack_nvfp4_g16(&gu_src[..i * h], i, h).unwrap();
+        let (u_qw, u_sc, u_s2) = quantize_pack_nvfp4_g16(&gu_src[i * h..], i, h).unwrap();
+        let (nv_gu_qw, nv_gu_sc) =
+            interleave_nvfp4_gate_up(&g_qw, &g_sc, &u_qw, &u_sc, i, h).unwrap();
+        let (nv_dn_qw, nv_dn_sc, d_s2) = quantize_pack_nvfp4_g16(&dn_src, h, i).unwrap();
+        let nv_cold = HostLayerColdExperts::from_heap(
+            nv_gu_qw,
+            Vec::new(),
+            nv_gu_sc,
+            nv_dn_qw,
+            Vec::new(),
+            nv_dn_sc,
+        );
+        let nv_lens = ExpertByteLens::compute(ExpertQuant::Nvfp4G16, ExpertQuant::Nvfp4G16, h, i);
+        let gu_gs = [g_s2, u_s2];
+        let dn_gs = [d_s2];
+        let nv_src = HostColdLayerSource::new(&nv_cold, nv_lens, &gu_gs, &dn_gs);
+        let nv_spec = ColdMoeSpec {
+            gu_quant: ExpertQuant::Nvfp4G16,
+            dn_quant: ExpertQuant::Nvfp4G16,
+            hidden: h,
+            inter: i,
+            activation: crate::moe::MoeActivation::SwiGlu {
+                gate_cap: 7.0,
+                up_cap: 7.0,
+            },
+        };
+        let mut y_nv = vec![0u16; h];
+        eval_cold_experts_m1(&engine, &nv_src, nv_spec, &[0], &[1.0], &x, &mut y_nv).unwrap();
+        assert!(y_nv.iter().all(|&b| f16_bits_to_f32(b).is_finite()));
+        assert!(y_nv.iter().any(|&b| f16_bits_to_f32(b).abs() > 1e-4));
     }
 }

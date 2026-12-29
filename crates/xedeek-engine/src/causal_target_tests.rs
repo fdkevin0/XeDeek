@@ -1,5 +1,7 @@
 use super::*;
 use xedeek_core::quant::nvfp4::{interleave_nvfp4_gate_up, quantize_pack_nvfp4_g16};
+use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
+use xedeek_cpu::{CpuMoeEngine, Nvfp4ExpertGroup, Nvfp4ExpertView};
 
 #[test]
 fn expert_quant_conversions_and_sizing() {
@@ -81,8 +83,8 @@ fn eval_cold_nvfp4_experts_matches_exact_analytical_swiglu_with_distinct_scales(
     let mut x_f16 = vec![f32_to_f16_bits(0.25f32); 2 * hidden];
     x_f16[hidden..].fill(f32_to_f16_bits(0.5f32));
     let mut y_f16 = vec![0u16; 2 * hidden];
-    let group = Nvfp4ColdExpertGroup {
-        expert: Nvfp4ColdExpertView {
+    let group = Nvfp4ExpertGroup {
+        expert: Nvfp4ExpertView {
             gate_up_qw: &gu_qw,
             gate_up_sc: &gu_sc,
             gate_s2,
@@ -94,7 +96,9 @@ fn eval_cold_nvfp4_experts_matches_exact_analytical_swiglu_with_distinct_scales(
         token_indices: &[0, 1],
         route_weights: &[0.5, 0.25],
     };
-    eval_cold_nvfp4_experts_f16(&x_f16, 2, &[group], hidden, inter, 0.0, 0.0, &mut y_f16).unwrap();
+    CpuMoeEngine::new(2)
+        .eval_nvfp4_grouped_f16(&x_f16, 2, &[group], hidden, inter, 0.0, 0.0, &mut y_f16)
+        .unwrap();
 
     let g0 = 4.0f32;
     let h0 = (g0 / (1.0 + (-g0).exp())) * 2.0;
