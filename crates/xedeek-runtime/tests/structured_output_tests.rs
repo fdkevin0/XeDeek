@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 use xedeek_runtime::sampler::{
     validate_json_schema, ResponseFormatMode, SamplingParams, SamplingParamsError,
-    StructuredOutputFactory, StructuredOutputMask, TokenSampler,
+    StructuredOutputFactory, StructuredOutputMask, ThinkFence, TokenSampler,
 };
 
 fn test_vocab() -> (Vec<Vec<u8>>, u32) {
@@ -425,4 +425,307 @@ fn structured_output_mask_handles_missing_eos_and_oversized_pieces() {
     assert_masked_state(&mask, 2, &[0]);
     assert!(mask.advance_token(0));
     assert!(mask.is_complete());
+}
+
+const TEKKEN_VOCAB_LEN: usize = 262_144;
+const TEKKEN_EOS_ID: u32 = 2;
+const TEKKEN_THINK_OPEN_ID: u32 = 34;
+const TEKKEN_THINK_CLOSE_ID: u32 = 35;
+const TEKKEN_TOOL_CALLS_ID: u32 = 9;
+const TEKKEN_ARGS_ID: u32 = 10;
+const TEKKEN_NUM_SPECIAL: usize = 1000;
+const TEKKEN_HIGH_TOKEN_ID: u32 = 262_143;
+
+fn build_tekken_262k_vocab() -> Vec<Vec<u8>> {
+    let mut vocab = vec![Vec::new(); TEKKEN_VOCAB_LEN];
+    // Raw single-byte BPE tokens occupy IDs 1000..=1255 (including 0xFF at ID 1255).
+    for b in 0u8..=255 {
+        vocab[TEKKEN_NUM_SPECIAL + usize::from(b)] = vec![b];
+    }
+    // High-ID multi-byte tokens across the 262,144-vocab range, including the final ID 262,143.
+    let multi: &[(usize, &[u8])] = &[
+        (200_000, b"\"action\""),
+        (200_001, b"\"deploy\""),
+        (200_002, b"\"rollback\""),
+        (200_003, b"\"targets\""),
+        (200_004, b"\"meta\""),
+        (200_005, b"\"env\""),
+        (200_006, b"\"prod\""),
+        (200_007, b"\"staging\""),
+        (200_008, b"\xFF<|eos|>"),
+        (200_009, b"\xFF\xFE"),
+        (250_000, b"thinking "),
+        (262_142, b"\"canary\""),
+        (TEKKEN_HIGH_TOKEN_ID as usize, b"\"v1.0\""),
+    ];
+    for &(id, bytes) in multi {
+        vocab[id] = bytes.to_vec();
+    }
+    vocab
+}
+
+fn tekken_nested_deploy_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["deploy", "rollback"]},
+            "targets": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 3},
+            "meta": {
+                "type": "object",
+                "properties": {
+                    "env": {"type": "string", "enum": ["prod", "staging"]},
+                    "version": {"type": "string", "minLength": 1}
+                },
+                "required": ["env", "version"],
+                "additionalProperties": false
+            }
+        },
+        "required": ["action", "targets", "meta"],
+        "additionalProperties": false
+    })
+}
+
+fn tok_byte(b: u8) -> u32 {
+    (TEKKEN_NUM_SPECIAL + usize::from(b)) as u32
+}
+
+fn push_ascii_tokens(out: &mut Vec<u32>, text: &str) {
+    out.extend(text.bytes().map(tok_byte));
+}
+
+fn check_logits_membership(
+    mask: &StructuredOutputMask,
+    vocab_len: usize,
+    allowed: &[u32],
+    forbidden: &[u32],
+) {
+    let mut logits = vec![1.0f32; vocab_len];
+    mask.mask_logits(&mut logits);
+    for &id in allowed {
+        assert!(
+            logits[id as usize].is_finite(),
+            "token {id} must be allowed"
+        );
+    }
+    for &id in forbidden {
+        assert_eq!(
+            logits[id as usize],
+            f32::NEG_INFINITY,
+            "token {id} must be masked"
+        );
+    }
+}
+
+fn decode_tekken_tokens(vocab: &[Vec<u8>], ids: &[u32]) -> String {
+    let bytes: Vec<u8> = ids
+        .iter()
+        .flat_map(|&id| vocab[id as usize].iter().copied())
+        .collect();
+    String::from_utf8(bytes).expect("valid UTF-8 JSON")
+}
+
+#[test]
+fn tekken_262k_vocab_llguidance_enforces_nested_schema_and_sanitizes_0xff_and_specials() {
+    let vocab = build_tekken_262k_vocab();
+    let factory =
+        StructuredOutputFactory::new(&vocab, Some(TEKKEN_EOS_ID)).expect("262K factory init");
+    let mut mask = factory
+        .json_schema_mask(&tekken_nested_deploy_schema())
+        .expect("nested schema mask");
+
+    check_logits_membership(
+        &mask,
+        TEKKEN_VOCAB_LEN,
+        &[tok_byte(b'{')],
+        &[
+            TEKKEN_EOS_ID,
+            TEKKEN_TOOL_CALLS_ID,
+            TEKKEN_ARGS_ID,
+            TEKKEN_THINK_OPEN_ID,
+            TEKKEN_THINK_CLOSE_ID,
+            tok_byte(0xFF),
+            200_008,
+            200_009,
+            250_000,
+            TEKKEN_HIGH_TOKEN_ID,
+        ],
+    );
+
+    let mut seq = vec![
+        tok_byte(b'{'),
+        tok_byte(b'\n'),
+        tok_byte(b' '),
+        200_000,
+        tok_byte(b':'),
+        200_001,
+        tok_byte(b','),
+        200_003,
+    ];
+    push_ascii_tokens(&mut seq, ":[");
+    seq.extend([
+        262_142,
+        tok_byte(b']'),
+        tok_byte(b','),
+        200_004,
+        tok_byte(b':'),
+        tok_byte(b'{'),
+        200_005,
+        tok_byte(b':'),
+        200_006,
+    ]);
+    push_ascii_tokens(&mut seq, ",\"version\":");
+    seq.extend([TEKKEN_HIGH_TOKEN_ID, tok_byte(b'}'), tok_byte(b'}')]);
+
+    advance_all(&mut mask, &seq);
+    assert!(mask.is_complete());
+    check_logits_membership(
+        &mask,
+        TEKKEN_VOCAB_LEN,
+        &[TEKKEN_EOS_ID],
+        &[
+            tok_byte(b'{'),
+            tok_byte(b'}'),
+            tok_byte(0xFF),
+            200_008,
+            TEKKEN_HIGH_TOKEN_ID,
+        ],
+    );
+    assert!(mask.advance_token(TEKKEN_EOS_ID));
+
+    let parsed: Value = serde_json::from_str(&decode_tekken_tokens(&vocab, &seq)).expect("JSON");
+    assert_eq!(
+        parsed,
+        json!({
+            "action": "deploy",
+            "targets": ["canary"],
+            "meta": {"env": "prod", "version": "v1.0"}
+        })
+    );
+}
+
+#[test]
+fn tekken_think_fence_transitions_reasoning_to_json_schema_and_supports_direct_skip() {
+    let vocab = build_tekken_262k_vocab();
+    let factory =
+        StructuredOutputFactory::new(&vocab, Some(TEKKEN_EOS_ID)).expect("262K factory init");
+    let schema = json!({
+        "type": "object",
+        "properties": {"env": {"type": "string", "enum": ["prod", "staging"]}},
+        "required": ["env"],
+        "additionalProperties": false
+    });
+    let fence = ThinkFence::optional(TEKKEN_THINK_OPEN_ID, TEKKEN_THINK_CLOSE_ID);
+    let mode = ResponseFormatMode::JsonSchema(schema).with_think_fence(fence);
+
+    // Path 1: Model opens [THINK], reasons freely (EOS/specials/nested-[THINK] masked), closes [/THINK], emits schema JSON.
+    let mut mask = factory
+        .create_mask(&mode)
+        .expect("create fenced mask")
+        .expect("non-text");
+    assert!(!mask.is_complete());
+    check_logits_membership(
+        &mask,
+        TEKKEN_VOCAB_LEN,
+        &[TEKKEN_THINK_OPEN_ID, tok_byte(b'{')],
+        &[
+            TEKKEN_EOS_ID,
+            TEKKEN_THINK_CLOSE_ID,
+            TEKKEN_TOOL_CALLS_ID,
+            250_000,
+        ],
+    );
+    assert!(mask.advance_token(TEKKEN_THINK_OPEN_ID));
+    assert!(!mask.is_complete());
+    check_logits_membership(
+        &mask,
+        TEKKEN_VOCAB_LEN,
+        &[250_000, TEKKEN_HIGH_TOKEN_ID, TEKKEN_THINK_CLOSE_ID],
+        &[
+            TEKKEN_EOS_ID,
+            TEKKEN_THINK_OPEN_ID,
+            TEKKEN_TOOL_CALLS_ID,
+            tok_byte(0xFF),
+            200_008,
+        ],
+    );
+    assert!(!mask.advance_token(TEKKEN_EOS_ID));
+    assert!(!mask.advance_token(TEKKEN_THINK_OPEN_ID));
+    advance_all(&mut mask, &[250_000, TEKKEN_THINK_CLOSE_ID]);
+
+    // Immediately after [/THINK], strict JSON schema mask is active and [THINK]/prose are blocked.
+    check_logits_membership(
+        &mask,
+        TEKKEN_VOCAB_LEN,
+        &[tok_byte(b'{')],
+        &[
+            TEKKEN_THINK_OPEN_ID,
+            TEKKEN_THINK_CLOSE_ID,
+            TEKKEN_EOS_ID,
+            250_000,
+        ],
+    );
+    let json_toks = [
+        tok_byte(b'{'),
+        200_005,
+        tok_byte(b':'),
+        200_006,
+        tok_byte(b'}'),
+    ];
+    advance_all(&mut mask, &json_toks);
+    assert!(mask.is_complete());
+    assert!(mask.advance_token(TEKKEN_EOS_ID));
+
+    // Path 2: Model skips [THINK] and emits '{' directly at step 0.
+    let mut skip_mask = factory.create_mask(&mode).expect("mask").expect("non-text");
+    advance_all(&mut skip_mask, &json_toks);
+    assert!(skip_mask.is_complete());
+    assert!(skip_mask.advance_token(TEKKEN_EOS_ID));
+}
+
+#[test]
+fn think_fence_inside_mode_and_invalid_fence_validation() {
+    let vocab: Vec<Vec<u8>> = [
+        b"{" as &[u8],
+        b"}",
+        b"\"ok\"",
+        b":",
+        b"true",
+        b"reason",
+        b"", // 6: <think>
+        b"", // 7: </think>
+        b"", // 8: EOS
+    ]
+    .into_iter()
+    .map(<[u8]>::to_vec)
+    .collect();
+    let factory = StructuredOutputFactory::new(&vocab, Some(8)).expect("factory");
+    let inside = ResponseFormatMode::JsonObject.with_think_fence(ThinkFence::inside(Some(6), 7));
+    let mut mask = factory
+        .create_mask(&inside)
+        .expect("inside mask")
+        .expect("mask");
+    check_logits_membership(&mask, 9, &[5, 7], &[6, 8]);
+    advance_all(&mut mask, &[5, 7]);
+    assert_masked_state(&mask, 9, &[0]);
+    advance_all(&mut mask, &[0, 2, 3, 4, 1]);
+    assert!(mask.is_complete());
+    assert!(mask.advance_token(8));
+
+    // Serde round-trip and validation on AfterThink.
+    let params = SamplingParams {
+        response_format: inside.clone(),
+        ..SamplingParams::greedy()
+    };
+    assert!(!params.is_pure_greedy() && params.validate().is_ok());
+    let roundtrip: SamplingParams =
+        serde_json::from_str(&serde_json::to_string(&params).expect("ser")).expect("de");
+    assert_eq!(roundtrip.response_format, inside);
+
+    // Reject out-of-range / conflicting ThinkFence IDs cleanly without panicking.
+    let bad_close = ResponseFormatMode::JsonObject.with_think_fence(ThinkFence::optional(6, 99));
+    let eos_close = ResponseFormatMode::JsonObject.with_think_fence(ThinkFence::optional(6, 8));
+    let same_id = ResponseFormatMode::JsonObject.with_think_fence(ThinkFence::optional(7, 7));
+    assert!(factory.create_mask(&bad_close).is_err());
+    assert!(factory.create_mask(&eos_close).is_err());
+    assert!(factory.create_mask(&same_id).is_err());
 }

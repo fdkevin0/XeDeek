@@ -135,7 +135,7 @@ impl SamplingParams {
         if let Some(k) = self.logprobs.filter(|&k| k > MAX_TOP_LOGPROBS) {
             return Err(SamplingParamsError::InvalidLogprobs(k));
         }
-        if let ResponseFormatMode::JsonSchema(ref schema) = self.response_format {
+        if let Some(schema) = self.response_format.json_schema() {
             validate_json_schema(schema)
                 .map_err(|err| SamplingParamsError::InvalidJsonSchema(err.to_string()))?;
         }
@@ -154,7 +154,7 @@ impl SamplingParams {
     pub fn is_pure_greedy(&self) -> bool {
         self.is_greedy_temperature()
             && self.logprobs.is_none()
-            && self.response_format == ResponseFormatMode::Text
+            && !self.response_format.is_constrained()
             && (!self.repetition_penalty.is_finite()
                 || self.repetition_penalty <= 0.0
                 || (self.repetition_penalty - 1.0).abs() <= 1e-6)

@@ -80,13 +80,26 @@ impl ChatStreamParser {
             return state.finish();
         }
         let mut out = self.drain(true);
-        if matches!(*self.stream, StreamKind::Framed(FramedKind::Harmony)) {
-            if let StreamMode::ToolCall(name) = std::mem::replace(&mut self.mode, StreamMode::Idle)
-            {
-                if !name.is_empty() {
-                    out.tool_calls.push(self.calls.named_call(&name, ""));
+        match *self.stream {
+            StreamKind::Framed(FramedKind::Harmony) => {
+                if let StreamMode::ToolCall(name) =
+                    std::mem::replace(&mut self.mode, StreamMode::Idle)
+                {
+                    if !name.is_empty() {
+                        out.tool_calls.push(self.calls.named_call(&name, ""));
+                    }
                 }
             }
+            StreamKind::Delimited(d) if matches!(self.mode, StreamMode::ToolCall(_)) => {
+                self.mode = StreamMode::Content;
+                out.inline_call(None, &[d.tool.0]);
+            }
+            StreamKind::Framed(FramedKind::Inkling)
+                if matches!(self.mode, StreamMode::ToolCall(_)) =>
+            {
+                self.mode = StreamMode::Idle;
+            }
+            _ => {}
         }
         out
     }
@@ -250,12 +263,11 @@ impl ChatStreamParser {
             unreachable!()
         };
         match (*self.stream, end.is_some()) {
-            (StreamKind::Delimited(d), _) if d.args_sep.is_some() => {
-                let call = body
-                    .split_once(d.args_sep.unwrap_or_default())
-                    .map(|(n, args)| (n.trim(), args))
-                    .filter(|(n, _)| !n.is_empty())
-                    .map(|(n, args)| self.calls.named_call(n, args));
+            (StreamKind::Delimited(d), closed) if d.args_sep.is_some() => {
+                let call = (closed || flush)
+                    .then(|| body.split_once(d.args_sep.unwrap_or_default()))
+                    .flatten()
+                    .and_then(|(n, args)| self.calls.mistral_call(n, args));
                 out.inline_call(call, &[d.tool.0, &body]);
             }
             (StreamKind::Delimited(d), true) => {

@@ -59,7 +59,7 @@ fn reconstruct_tekken_vocab_and_merges(
     let mut bytes_to_rank: HashMap<&[u8], usize> = HashMap::with_capacity(n_bpe);
     for (rank, bytes) in rank_bytes.iter().enumerate() {
         if !bytes.is_empty() {
-            bytes_to_rank.insert(bytes.as_slice(), rank);
+            bytes_to_rank.entry(bytes.as_slice()).or_insert(rank);
         }
     }
 
@@ -124,12 +124,18 @@ pub(crate) fn tekken_to_hf_tokenizer_json(val: Value) -> Result<Value, String> {
         .default_num_special_tokens
         .max(root.special_tokens.len())
         .max(max_special_rank);
+    let max_vocab_rank = root
+        .vocab
+        .iter()
+        .map(|e| e.rank.saturating_add(1))
+        .max()
+        .unwrap_or(0);
     let max_bpe_tokens = if root.config.default_vocab_size > num_special {
         root.config.default_vocab_size - num_special
     } else {
-        root.vocab.len()
+        max_vocab_rank
     };
-    let n_bpe = root.vocab.len().min(max_bpe_tokens);
+    let n_bpe = max_vocab_rank.min(max_bpe_tokens);
 
     let mut rank_bytes: Vec<Vec<u8>> = vec![Vec::new(); n_bpe];
     for entry in root.vocab {

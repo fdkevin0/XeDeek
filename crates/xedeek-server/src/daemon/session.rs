@@ -12,11 +12,13 @@ use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use xedeek_frontend::tokenizer::{
-    hash_chat_turn_fnv1a, ChatMessage, EncodedPrompt, IncrementalDetokenizer, ModelTokenizer,
+    hash_chat_turn_fnv1a, ChatMessage, ChatProtocol, EncodedPrompt, IncrementalDetokenizer,
+    ModelTokenizer,
 };
 use xedeek_frontend::vision::{
     inspect_image_header, ImageHeaderMeta, VisionEmbeddingCache, VisionError,
 };
+use xedeek_runtime::sampler::ThinkFence;
 use xedeek_runtime::telemetry::{
     fnv1a_32, LcpResult, ModelRuntimeInfo, RecentPromptTracker, ServerMetrics, SessionLogger,
 };
@@ -118,6 +120,51 @@ fn summarize_chat_prefix_and_forensics(
         ..RequestForensics::default()
     };
     (sys_tokens, turn_prefix_len, explicit_breakpoints, forensics)
+}
+
+fn attach_chat_think_fence(
+    tokenizer: &ModelTokenizer,
+    mode: &mut xedeek_runtime::sampler::ResponseFormatMode,
+    format: ResponseFormat,
+    initially_in_think: bool,
+    enable_thinking: bool,
+    effective_eos_id: i32,
+) {
+    let ResponseFormat::Chat(style) = format else {
+        return;
+    };
+    if !mode.is_constrained() {
+        return;
+    }
+    let (open_str, close_str) = match style {
+        ChatProtocol::Mistral5 => ("[THINK]", "[/THINK]"),
+        ChatProtocol::Qwen4
+        | ChatProtocol::Jinja
+        | ChatProtocol::JinjaParts
+        | ChatProtocol::DeepseekV3 => ("<think>", "</think>"),
+        ChatProtocol::Inkling | ChatProtocol::Harmony => return,
+    };
+    let resolve = |marker: &str| {
+        tokenizer
+            .token_to_id(marker)
+            .filter(|&id| id >= 0 && id != effective_eos_id)
+            .and_then(|id| u32::try_from(id).ok())
+    };
+    let Some(close_id) = resolve(close_str) else {
+        return;
+    };
+    let open_id = resolve(open_str).filter(|&id| id != close_id);
+    let fence = if initially_in_think {
+        Some(ThinkFence::inside(open_id, close_id))
+    } else if enable_thinking {
+        open_id.map(|open| ThinkFence::optional(open, close_id))
+    } else {
+        None
+    };
+    if let Some(fence) = fence {
+        let taken = std::mem::take(mode);
+        *mode = taken.with_think_fence(fence);
+    }
 }
 
 /// Long-lived daemon telemetry, logging, and activity handles passed into session execution.
@@ -835,7 +882,7 @@ impl ModelSession {
     fn build_prepared(
         &self,
         services: &DaemonServices,
-        common: ValidatedCommonParams,
+        mut common: ValidatedCommonParams,
         empty_prompt_msg: &str,
         mut extras: PreparedExtras,
     ) -> Result<PreparedGeneration, Box<Response>> {
@@ -870,6 +917,14 @@ impl ModelSession {
             self.session_cfg.eos_id,
             common.ignore_eos,
             matches!(extras.format, ResponseFormat::Chat(_)),
+        );
+        attach_chat_think_fence(
+            &self.tokenizer,
+            &mut common.sampling.response_format,
+            extras.format,
+            extras.initially_in_think,
+            extras.forensics.enable_thinking,
+            effective_eos_id,
         );
 
         let cache_key_hash = common

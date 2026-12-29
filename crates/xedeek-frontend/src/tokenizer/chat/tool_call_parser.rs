@@ -147,4 +147,25 @@ impl ToolCallParser {
         };
         self.call(name, arguments)
     }
+
+    /// Strict parser for delimited `[TOOL_CALLS]name[ARGS]{...}` payloads: requires a
+    /// whitespace-free function name and either empty arguments or a complete RFC 8259 JSON
+    /// object, returning `None` on truncated, malformed, or non-object payloads.
+    pub(super) fn mistral_call(&mut self, name: &str, raw: &str) -> Option<ParsedToolCall> {
+        let name = trim_ws(name);
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let text = trim_ws(raw);
+        let arguments = if text.is_empty() {
+            "{}".to_owned()
+        } else {
+            let val: Value = serde_json::from_str(text).ok()?;
+            if !val.is_object() {
+                return None;
+            }
+            val.to_string()
+        };
+        Some(self.call(name, arguments))
+    }
 }

@@ -167,6 +167,7 @@ const MISTRAL5_SPEC: ChatProtocolSpec = ChatProtocolSpec {
     ],
     stop_tokens: &["</s>"],
     preserved_tokens: &["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"],
+    reorder_tool_results: true,
     encoding: EncodingSpec::Native(NativeEncoder::Mistral5, "low", "high"),
     stream: StreamKind::Delimited(DelimitedStream {
         think: ("[THINK]", "[/THINK]"),

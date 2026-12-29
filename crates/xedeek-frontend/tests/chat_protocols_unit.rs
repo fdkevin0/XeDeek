@@ -173,6 +173,203 @@ fn tekken_json_loads_and_matches_mistral5_template_and_stream_parser() {
     assert!(rendered_tools.contains("[TOOL_CALLS]get_vault_passcode[ARGS]{\"vault_id\": \"A770\"}</s>[TOOL_RESULTS]SECRET-42[/TOOL_RESULTS]"));
 }
 
+fn synthetic_tekken_v15(
+    default_vocab_size: usize,
+    extra_entries: &[(usize, &[u8])],
+) -> serde_json::Value {
+    let mut vocab: Vec<serde_json::Value> = (0u8..=255)
+        .map(|b| json!({"rank": b, "token_bytes": STANDARD.encode([b])}))
+        .collect();
+    for &(rank, bytes) in extra_entries {
+        vocab.push(json!({"rank": rank, "token_bytes": STANDARD.encode(bytes)}));
+    }
+    json!({
+        "config": {
+            "version": "v15",
+            "pattern": "\\S+|\\s+",
+            "default_vocab_size": default_vocab_size,
+            "default_num_special_tokens": 1000
+        },
+        "vocab": vocab,
+        "special_tokens": [
+            {"rank": 0, "token_str": "<unk>", "is_control": true},
+            {"rank": 1, "token_str": "<s>", "is_control": true},
+            {"rank": 2, "token_str": "</s>", "is_control": true},
+            {"rank": 3, "token_str": "[INST]", "is_control": true},
+            {"rank": 4, "token_str": "[/INST]", "is_control": true},
+            {"rank": 5, "token_str": "[AVAILABLE_TOOLS]", "is_control": true},
+            {"rank": 6, "token_str": "[/AVAILABLE_TOOLS]", "is_control": true},
+            {"rank": 7, "token_str": "[TOOL_RESULTS]", "is_control": true},
+            {"rank": 8, "token_str": "[/TOOL_RESULTS]", "is_control": true},
+            {"rank": 9, "token_str": "[TOOL_CALLS]", "is_control": true},
+            {"rank": 10, "token_str": "[ARGS]", "is_control": true},
+            {"rank": 17, "token_str": "[SYSTEM_PROMPT]", "is_control": true},
+            {"rank": 18, "token_str": "[/SYSTEM_PROMPT]", "is_control": true},
+            {"rank": 34, "token_str": "[THINK]", "is_control": true},
+            {"rank": 35, "token_str": "[/THINK]", "is_control": true},
+            {"rank": 36, "token_str": "[MODEL_SETTINGS]", "is_control": true},
+            {"rank": 37, "token_str": "[/MODEL_SETTINGS]", "is_control": true}
+        ]
+    })
+}
+
+fn assert_all_256_tekken_bytes(pieces: &[Vec<u8>]) {
+    for b in 0u8..=255 {
+        assert_eq!(pieces[1000 + usize::from(b)], vec![b], "byte 0x{b:02X}");
+    }
+}
+
+#[test]
+fn tekken_262k_vocab_preserves_high_ranks_all_bytes_and_clears_specials() {
+    let tekken = synthetic_tekken_v15(
+        262_144,
+        &[
+            (256, b"hello"),
+            (261_143, b"\"canary\""),
+            (261_144, b"out_of_cap"),
+        ],
+    );
+    let tok = ModelTokenizer::from_json_value(tekken).expect("load 262K tekken");
+    assert_eq!(tok.vocab_size(), 262_144);
+    let pieces = tok.vocab_pieces();
+    assert_eq!(pieces.len(), 262_144);
+    assert_all_256_tekken_bytes(&pieces);
+    assert_eq!(pieces[2], Vec::<u8>::new());
+    assert_eq!(pieces[9], Vec::<u8>::new());
+    assert_eq!(pieces[10], Vec::<u8>::new());
+    assert_eq!(pieces[34], Vec::<u8>::new());
+    assert_eq!(pieces[35], Vec::<u8>::new());
+    assert_eq!(pieces[500], Vec::<u8>::new());
+    assert_eq!(pieces[1256], b"hello");
+    assert_eq!(pieces[262_143], b"\"canary\"");
+    assert_eq!(tok.token_to_id("[THINK]"), Some(34));
+    assert_eq!(tok.token_to_id("[/THINK]"), Some(35));
+    assert_eq!(tok.token_to_id("[TOOL_CALLS]"), Some(9));
+    assert_eq!(tok.token_to_id("[ARGS]"), Some(10));
+}
+
+#[test]
+fn mistral5_multi_turn_parallel_tool_calls_reorder_and_stream_nested_json() {
+    let tok = ModelTokenizer::from_json_value(synthetic_tekken_v15(1257, &[(256, b"hi")]))
+        .expect("load tekken");
+    let multi_turn = json!({
+        "tools": [
+            {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "units": {"type": "string", "enum": ["c", "f"]}}, "required": ["city"]}}},
+            {"type": "function", "function": {"name": "query_metrics", "parameters": {"type": "object", "properties": {"hosts": {"type": "array", "items": {"type": "string"}}, "filter": {"type": "object"}}}}}
+        ],
+        "messages": [
+            {"role": "system", "content": "Call tools in parallel."},
+            {"role": "user", "content": "Check Tokyo weather and cluster metrics."},
+            {
+                "role": "assistant",
+                "reasoning_content": "Need both weather and metrics.",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Tokyo\",\"units\":\"c\"}"}},
+                    {"id": "call_2", "type": "function", "function": {"name": "query_metrics", "arguments": "{\"hosts\":[\"n1\",\"n2\"],\"filter\":{\"tier\":\"prod\"}}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_2", "content": "{\"ok\":true,\"load\":[0.2,0.4]}"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "{\"temp_c\":21}"}
+        ]
+    });
+    let rendered = common::render(&tok, multi_turn, true);
+    assert!(rendered.contains("[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"));
+    assert!(rendered.contains("[THINK]Need both weather and metrics.[/THINK]"));
+    assert!(rendered.contains(
+        "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Tokyo\", \"units\": \"c\"}[TOOL_CALLS]query_metrics[ARGS]{\"hosts\": [\"n1\", \"n2\"], \"filter\": {\"tier\": \"prod\"}}</s>"
+    ));
+    let weather_pos = rendered
+        .find("[TOOL_RESULTS]{\"temp_c\":21}[/TOOL_RESULTS]")
+        .expect("call_1 result");
+    let metrics_pos = rendered
+        .find("[TOOL_RESULTS]{\"ok\":true,\"load\":[0.2,0.4]}[/TOOL_RESULTS]")
+        .expect("call_2 result");
+    assert!(
+        weather_pos < metrics_pos,
+        "tool results must reorder to match call_1 then call_2"
+    );
+
+    // Stream parallel nested JSON calls split across arbitrary tag/JSON boundaries (including literal [ARGS] in value).
+    let (stream, flush_calls) = common::run_chat_stream(
+        ChatStreamParser::new(ChatProtocol::Mistral5, false, true).with_id_prefix("m5p"),
+        &[
+            "[TH",
+            "INK]Plan ",
+            "calls.[/TH",
+            "INK][TOOL_",
+            "CALLS]get_weather[AR",
+            "GS]{\"city\":\"Tokyo\",\"note\":\"keep [ARGS] raw\",\"units\":\"c\"}[TOOL",
+            "_CALLS]query_metrics[ARGS]{\"hosts\":[\"n1\",\"n2\"],\"filter\":{\"tier\":\"prod\",\"tags\":[\"a\",\"b\"]}}",
+        ],
+    );
+    assert_eq!(stream.reasoning, "Plan calls.");
+    assert_eq!(stream.content, "");
+    assert_eq!(flush_calls.len(), 1);
+    assert_eq!(stream.tool_calls.len(), 2);
+    assert_eq!(stream.tool_calls[0].id, "m5p_1");
+    assert_eq!(stream.tool_calls[0].name, "get_weather");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stream.tool_calls[0].arguments).unwrap(),
+        json!({"city": "Tokyo", "note": "keep [ARGS] raw", "units": "c"})
+    );
+    assert_eq!(stream.tool_calls[1].id, "m5p_2");
+    assert_eq!(stream.tool_calls[1].name, "query_metrics");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stream.tool_calls[1].arguments).unwrap(),
+        json!({"hosts": ["n1", "n2"], "filter": {"tier": "prod", "tags": ["a", "b"]}})
+    );
+}
+
+#[test]
+fn mistral5_recovers_gracefully_from_truncated_malformed_and_dangling_tool_calls() {
+    // 1. Valid call followed by truncated JSON call -> preserves call 1, degrades call 2 to literal content.
+    let (mixed, _) = common::run_chat_stream(
+        ChatStreamParser::new(ChatProtocol::Mistral5, false, true).with_id_prefix("rec"),
+        &[
+            "[TOOL_CALLS]ping[ARGS]{\"host\":\"a770\"}",
+            "[TOOL_CALLS]deploy[ARGS]{\"env\":\"prod\",\"nodes\":[\"n1\"",
+        ],
+    );
+    assert_eq!(mixed.tool_calls.len(), 1);
+    assert_eq!(mixed.tool_calls[0].name, "ping");
+    assert_eq!(mixed.tool_calls[0].arguments, "{\"host\":\"a770\"}");
+    assert_eq!(
+        mixed.content,
+        "[TOOL_CALLS]deploy[ARGS]{\"env\":\"prod\",\"nodes\":[\"n1\""
+    );
+
+    // 2. Malformed JSON, non-object JSON array, missing [ARGS], and whitespace in name all degrade without panicking.
+    let (bad, _) = common::run_chat_stream(
+        ChatStreamParser::new(ChatProtocol::Mistral5, false, true).with_id_prefix("bad"),
+        &[
+            "[TOOL_CALLS]fn_a[ARGS]{bad json}",
+            "[TOOL_CALLS]fn_b[ARGS][1,2,3]",
+            "[TOOL_CALLS]fn_no_args",
+            "[TOOL_CALLS]bad name[ARGS]{}",
+            "[TOOL_CALLS]valid_empty[ARGS]   ",
+            "[TOOL_CALLS]",
+        ],
+    );
+    assert_eq!(bad.tool_calls.len(), 1);
+    assert_eq!(bad.tool_calls[0].name, "valid_empty");
+    assert_eq!(bad.tool_calls[0].arguments, "{}");
+    assert!(bad.content.contains("[TOOL_CALLS]fn_a[ARGS]{bad json}"));
+    assert!(bad.content.contains("[TOOL_CALLS]fn_b[ARGS][1,2,3]"));
+    assert!(bad.content.contains("[TOOL_CALLS]fn_no_args"));
+    assert!(bad.content.contains("[TOOL_CALLS]bad name[ARGS]{}"));
+    assert!(bad.content.ends_with("[TOOL_CALLS]"));
+
+    // 3. Trailing dangling [TOOL_CALLS] followed by flush must not leave the parser stuck in ToolCall mode.
+    let mut parser = ChatStreamParser::new(ChatProtocol::Mistral5, false, true);
+    let _ = parser.push("[TOOL_CALLS]ok[ARGS]{\"k\":1}[TOOL_CALLS]");
+    let flushed = parser.flush();
+    assert_eq!(flushed.content, "[TOOL_CALLS]");
+    let after = parser.push("plain text after recovery");
+    assert_eq!(after.content, "plain text after recovery");
+    assert_eq!(after.tool_calls, []);
+}
+
 #[test]
 #[ignore = "requires local NemoChonk checkpoint via XEDEEK_NEMOCHONK_DIR"]
 fn live_nemochonk_tekken_and_manifest_parity() {

@@ -983,3 +983,188 @@ async fn vision_bounded_queue_rejects_overflow_503_and_completes_valid_jobs_with
     assert_eq!(vision.invocations(), 3);
     assert_eq!(coord.available_admission_permits(), 2);
 }
+
+fn mistral5_session_tokenizer() -> Arc<ModelTokenizer> {
+    let mut vocab: Vec<Value> = (0u8..=255)
+        .map(|b| json!({"rank": b, "token_bytes": base64::engine::general_purpose::STANDARD.encode([b])}))
+        .collect();
+    vocab.push(json!({"rank": 256, "token_bytes": base64::engine::general_purpose::STANDARD.encode(b"\"ok\"") }));
+    let tekken = json!({
+        "config": {
+            "version": "v15",
+            "pattern": "\\S+|\\s+",
+            "default_vocab_size": 1257,
+            "default_num_special_tokens": 1000
+        },
+        "vocab": vocab,
+        "special_tokens": [
+            {"rank": 0, "token_str": "<unk>", "is_control": true},
+            {"rank": 1, "token_str": "<s>", "is_control": true},
+            {"rank": 2, "token_str": "</s>", "is_control": true},
+            {"rank": 3, "token_str": "[INST]", "is_control": true},
+            {"rank": 4, "token_str": "[/INST]", "is_control": true},
+            {"rank": 9, "token_str": "[TOOL_CALLS]", "is_control": true},
+            {"rank": 10, "token_str": "[ARGS]", "is_control": true},
+            {"rank": 34, "token_str": "[THINK]", "is_control": true},
+            {"rank": 35, "token_str": "[/THINK]", "is_control": true},
+            {"rank": 36, "token_str": "[MODEL_SETTINGS]", "is_control": true},
+            {"rank": 37, "token_str": "[/MODEL_SETTINGS]", "is_control": true}
+        ]
+    });
+    Arc::new(ModelTokenizer::from_json_value(tekken).expect("mistral5 tokenizer"))
+}
+
+fn build_text_session(tok: Arc<ModelTokenizer>) -> Arc<ModelSession> {
+    let engine = Arc::new(PrefixTrackingEngine::new(false));
+    Arc::new(ModelSession::new(
+        1,
+        "test-structured",
+        SessionConfig {
+            max_ctx: 4096,
+            ..SessionConfig::default()
+        },
+        engine,
+        tok,
+        CancellationToken::new(),
+        ModelRuntimeInfo::default(),
+    ))
+}
+
+fn mistral5_schema_req(schema: &Value, enable_thinking: Option<bool>) -> Value {
+    let mut body = json!({
+        "model": "nemochonk",
+        "messages": [{"role": "user", "content": "Return status ok"}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "status_out", "strict": true, "schema": schema}
+        }
+    });
+    if let Some(flag) = enable_thinking {
+        body["chat_template_kwargs"] = json!({"enable_thinking": flag});
+    }
+    body
+}
+
+#[tokio::test]
+async fn prepare_request_attaches_think_fence_for_mistral5_and_qwen4_structured_outputs() {
+    use xedeek_frontend::tokenizer::ChatStreamParser;
+    use xedeek_runtime::sampler::{ResponseFormatMode, StructuredOutputFactory};
+
+    let services = test_services();
+    let schema = json!({
+        "type": "object",
+        "properties": {"status": {"type": "string", "enum": ["ok"]}},
+        "required": ["status"],
+        "additionalProperties": false
+    });
+
+    // 1a. Mistral 5 keeps immediate JsonSchema (masking [THINK]) unless enable_thinking=true.
+    let m5_tok = mistral5_session_tokenizer();
+    let m5_session = build_text_session(Arc::clone(&m5_tok));
+    let default_prep =
+        prepare_chat_ok(&m5_session, &services, mistral5_schema_req(&schema, None)).await;
+    let disabled_prep = prepare_chat_ok(
+        &m5_session,
+        &services,
+        mistral5_schema_req(&schema, Some(false)),
+    )
+    .await;
+    assert_eq!(
+        default_prep.gen_req.sampling.response_format,
+        ResponseFormatMode::JsonSchema(schema.clone())
+    );
+    assert_eq!(
+        disabled_prep.gen_req.sampling.response_format,
+        ResponseFormatMode::JsonSchema(schema.clone())
+    );
+    let factory = StructuredOutputFactory::new(&m5_tok.vocab_pieces(), Some(2)).expect("factory");
+    let mut immediate_mask = factory
+        .create_mask(&disabled_prep.gen_req.sampling.response_format)
+        .expect("immediate mask")
+        .expect("non-text");
+    assert!(!immediate_mask.advance_token(34));
+
+    // 1b. Mistral 5 with enable_thinking=true attaches optional [THINK](34)/[/THINK](35) fence.
+    let prep = prepare_chat_ok(
+        &m5_session,
+        &services,
+        mistral5_schema_req(&schema, Some(true)),
+    )
+    .await;
+    assert_eq!(
+        prep.gen_req.sampling.response_format,
+        ResponseFormatMode::JsonSchema(schema.clone())
+            .with_think_fence(ThinkFence::optional(34, 35))
+    );
+    let mut mask = factory
+        .create_mask(&prep.gen_req.sampling.response_format)
+        .expect("mask")
+        .expect("non-text");
+    let mut gen_ids = vec![34u32];
+    gen_ids.extend(
+        m5_tok
+            .bpe()
+            .encode("plan")
+            .unwrap()
+            .into_iter()
+            .map(|i| i as u32),
+    );
+    gen_ids.push(35);
+    gen_ids.extend(
+        m5_tok
+            .bpe()
+            .encode("{\"status\":\"ok\"}")
+            .unwrap()
+            .into_iter()
+            .map(|i| i as u32),
+    );
+    assert!(gen_ids.iter().all(|&id| mask.advance_token(id)));
+    assert!(mask.is_complete());
+    assert!(mask.advance_token(2));
+
+    let decoded = m5_tok
+        .decode_output(
+            &gen_ids.iter().map(|&id| id as i32).collect::<Vec<_>>(),
+            true,
+        )
+        .unwrap();
+    let mut parser = ChatStreamParser::new(ChatProtocol::Mistral5, false, false);
+    let out = parser.push(&decoded);
+    let tail = parser.flush();
+    assert_eq!(format!("{}{}", out.reasoning, tail.reasoning), "plan");
+    assert_eq!(
+        format!("{}{}", out.content, tail.content),
+        "{\"status\":\"ok\"}"
+    );
+}
+
+#[tokio::test]
+async fn prepare_request_attaches_think_fence_for_qwen4_structured_outputs() {
+    use xedeek_runtime::sampler::ResponseFormatMode;
+
+    let services = test_services();
+    let q4_session = build_text_session(session_vision_tokenizer());
+    let q4_think = json!({
+        "model": "qwen4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "chat_template_kwargs": {"enable_thinking": true},
+        "response_format": {"type": "json_object"}
+    });
+    let q4_think_prep = prepare_chat_ok(&q4_session, &services, q4_think).await;
+    assert_eq!(
+        q4_think_prep.gen_req.sampling.response_format,
+        ResponseFormatMode::JsonObject.with_think_fence(ThinkFence::inside(Some(303), 304))
+    );
+
+    let q4_plain = json!({
+        "model": "qwen4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "chat_template_kwargs": {"enable_thinking": false},
+        "response_format": {"type": "json_object"}
+    });
+    let q4_plain_prep = prepare_chat_ok(&q4_session, &services, q4_plain).await;
+    assert_eq!(
+        q4_plain_prep.gen_req.sampling.response_format,
+        ResponseFormatMode::JsonObject
+    );
+}

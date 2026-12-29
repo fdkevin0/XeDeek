@@ -270,10 +270,10 @@ impl InferenceEngine for StubEngine {
                 }
             }
             StubMode::FormatLogprobs(tok) => {
-                let reply = match req.sampling.response_format {
+                let reply = match req.sampling.response_format.inner_format() {
                     ResponseFormatMode::JsonObject => r#"{"ok":true}"#,
                     ResponseFormatMode::JsonSchema(_) => r#"{"answer":42,"ok":true}"#,
-                    ResponseFormatMode::Text => "Hi",
+                    ResponseFormatMode::Text | ResponseFormatMode::AfterThink { .. } => "Hi",
                 };
                 let ids = tok
                     .bpe()

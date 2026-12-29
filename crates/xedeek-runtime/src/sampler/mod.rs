@@ -31,6 +31,7 @@ pub use params::{
 };
 pub use structured_output::{
     validate_json_schema, StructuredOutputError, StructuredOutputFactory, StructuredOutputMask,
+    ThinkFence,
 };
 
 use crate::sampler::leviathan::verify_from_distribution;
