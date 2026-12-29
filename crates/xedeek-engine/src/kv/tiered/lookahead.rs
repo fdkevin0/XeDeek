@@ -1,22 +1,21 @@
 //! Qwen4 QSA 3-layer lookahead (`N-3 -> N`) async `io_uring` prefetch scheduler.
 //!
-//! Couples optional [`MFlashKvOverlay`] prediction with [`StaggeredL4WorkingSet`] double-buffered
-//! banks and `[-1..+4]` [`expand_and_coalesce_spans`] coalescing over [`QsaColdBlockPool`].
+//! Couples optional [`MFlashKvOverlay`] prediction with [`SparseWorkingSet`] double-buffered
+//! banks and `[-1..+4]` [`expand_and_coalesce_spans`] coalescing over [`ColdBlockPool`].
 
 use std::cmp::Ordering;
 use std::sync::Arc;
 
 use half::f16;
 use xedeek_core::ModelConfig;
-use xedeek_hf::mflashkv::{MFlashKvOverlay, MFlashKvOverlayLayer, MFLASHKV_LOOKAHEAD_LAYERS};
 
-use crate::kv::dc_box::{
-    expand_and_coalesce_spans, BankId, L4WorkingSetConfig, StaggeredL4WorkingSet, TokenSpan,
+use crate::kv::cold_pool::ColdBlockPool;
+use crate::kv::mflashkv::{MFlashKvOverlay, MFlashKvOverlayLayer, MFLASHKV_LOOKAHEAD_LAYERS};
+use crate::kv::working_set::{
+    expand_and_coalesce_spans, BankId, L4WorkingSetConfig, SparseWorkingSet, TokenSpan,
 };
 use crate::kv::KV_PAGE_TOKENS;
 use crate::EngineError;
-
-use super::qsa_cold_pool::QsaColdBlockPool;
 
 /// Cumulative telemetry for [`QsaLookaheadScheduler`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -90,13 +89,13 @@ struct InFlightLookahead {
 
 /// Qwen4 QSA 3-layer lookahead (`N-3 -> N`) asynchronous `io_uring` prefetch scheduler.
 ///
-/// Couples optional [`MFlashKvOverlay`] prediction with [`StaggeredL4WorkingSet`] double-buffered
-/// banks and `[-1..+4]` [`expand_and_coalesce_spans`] coalescing over `QsaColdBlockPool`.
+/// Couples optional [`MFlashKvOverlay`] prediction with [`SparseWorkingSet`] double-buffered
+/// banks and `[-1..+4]` [`expand_and_coalesce_spans`] coalescing over `ColdBlockPool`.
 /// When `overlay` is `None` (and no fallback spans are supplied), all trigger/reap hooks return
 /// immediately with zero overhead.
 pub struct QsaLookaheadScheduler {
     overlay: Option<Arc<MFlashKvOverlay>>,
-    working_set: StaggeredL4WorkingSet,
+    working_set: SparseWorkingSet,
     /// Pairs of `(target_transformer_layer, qsa_idx)`.
     qsa_targets: Vec<(usize, usize)>,
     in_flight: Option<InFlightLookahead>,
@@ -111,7 +110,7 @@ impl QsaLookaheadScheduler {
         overlay: Option<Arc<MFlashKvOverlay>>,
     ) -> Result<Self, EngineError> {
         let num_qsa = qsa_target_layers.len();
-        let working_set = StaggeredL4WorkingSet::new(num_qsa, cfg)?;
+        let working_set = SparseWorkingSet::new(num_qsa, cfg)?;
         let qsa_targets = qsa_target_layers
             .into_iter()
             .enumerate()
@@ -143,13 +142,6 @@ impl QsaLookaheadScheduler {
     pub const fn is_overlay_active(&self) -> bool {
         self.overlay.is_some()
     }
-
-    /// Attached optional [`MFlashKvOverlay`].
-    #[must_use]
-    pub fn overlay(&self) -> Option<&MFlashKvOverlay> {
-        self.overlay.as_deref()
-    }
-
     /// Configured lookahead distance in layers (default [`MFLASHKV_LOOKAHEAD_LAYERS`] = `3`).
     #[must_use]
     pub fn lookahead_layers(&self) -> usize {
@@ -157,30 +149,25 @@ impl QsaLookaheadScheduler {
             .as_ref()
             .map_or(MFLASHKV_LOOKAHEAD_LAYERS, |o| o.lookahead_layers)
     }
-
     /// Borrowed staggered double-buffered `L4` working-set state.
     #[must_use]
-    pub const fn working_set(&self) -> &StaggeredL4WorkingSet {
+    pub const fn working_set(&self) -> &SparseWorkingSet {
         &self.working_set
     }
-
     /// Mutable staggered double-buffered `L4` working-set state.
     #[cfg(test)]
-    pub fn working_set_mut(&mut self) -> &mut StaggeredL4WorkingSet {
+    pub fn working_set_mut(&mut self) -> &mut SparseWorkingSet {
         &mut self.working_set
     }
-
     /// Re-entrantly freezes (`true`) or unfreezes (`false`) the `L4` working set.
     pub(crate) fn set_working_set_frozen(&mut self, frozen: bool) {
         self.working_set.set_working_set_frozen(frozen);
     }
-
     /// Cumulative lookahead scheduler statistics.
     #[must_use]
     pub const fn stats(&self) -> QsaLookaheadStats {
         self.stats
     }
-
     /// Target transformer layer index of any currently in-flight async prefetch.
     #[must_use]
     pub fn in_flight_target_layer(&self) -> Option<usize> {
@@ -218,7 +205,7 @@ impl QsaLookaheadScheduler {
         hidden_f32: Option<&[f32]>,
         top_k_pages: usize,
         fallback_spans: Option<&[TokenSpan]>,
-        pool: &mut QsaColdBlockPool,
+        pool: &mut ColdBlockPool,
     ) -> Result<LookaheadTriggerOutcome, EngineError> {
         if self.overlay.is_none() && fallback_spans.is_none() {
             return Ok(LookaheadTriggerOutcome::Disabled);
@@ -282,7 +269,7 @@ impl QsaLookaheadScheduler {
         &mut self,
         target_layer: usize,
         decode_step: u64,
-        pool: &mut QsaColdBlockPool,
+        pool: &mut ColdBlockPool,
         host: &mut [&mut [u8]; 4],
     ) -> Result<LookaheadReapOutcome, EngineError> {
         let Some(qi) = self
@@ -302,7 +289,7 @@ impl QsaLookaheadScheduler {
         &mut self,
         qi: usize,
         decode_step: u64,
-        pool: &mut QsaColdBlockPool,
+        pool: &mut ColdBlockPool,
         host: &mut [&mut [u8]; 4],
     ) -> Result<LookaheadReapOutcome, EngineError> {
         if self.working_set.is_frozen() {
@@ -333,7 +320,7 @@ impl QsaLookaheadScheduler {
     }
 
     /// Cancels and drains any in-flight async `io_uring` prefetch cleanly on error, reset, or drop.
-    pub(crate) fn cancel_and_drain(&mut self, pool: &mut QsaColdBlockPool) {
+    pub(crate) fn cancel_and_drain(&mut self, pool: &mut ColdBlockPool) {
         if let Some(inf) = self.in_flight.take() {
             pool.cancel_pending_prefetch();
             self.working_set.cancel_staging(inf.qsa_idx);
@@ -342,11 +329,7 @@ impl QsaLookaheadScheduler {
     }
 
     /// Truncates working-set state on speculative rollback and drains any in-flight prefetch.
-    pub(crate) fn invalidate_from(
-        &mut self,
-        valid_end: usize,
-        pool: Option<&mut QsaColdBlockPool>,
-    ) {
+    pub(crate) fn invalidate_from(&mut self, valid_end: usize, pool: Option<&mut ColdBlockPool>) {
         if let Some(p) = pool {
             self.cancel_and_drain(p);
         } else if let Some(inf) = self.in_flight.take() {
@@ -357,7 +340,7 @@ impl QsaLookaheadScheduler {
     }
 
     /// Resets scheduler and working-set state for a fresh sequence, draining any pending reads.
-    pub(crate) fn reset(&mut self, pool: Option<&mut QsaColdBlockPool>) {
+    pub(crate) fn reset(&mut self, pool: Option<&mut ColdBlockPool>) {
         if let Some(p) = pool {
             self.cancel_and_drain(p);
         } else {
@@ -379,39 +362,34 @@ pub(crate) fn predict_overlay_candidate_spans(
     if total_tokens == 0 || top_k_pages == 0 || layer.rows == 0 || layer.cols == 0 {
         return Vec::new();
     }
-    let total_pages = total_tokens.div_ceil(KV_PAGE_TOKENS);
     let cols = layer.cols.min(hidden_f32.len());
-    let mut row_scores = vec![0.0f32; layer.rows];
-    for (r, dst) in row_scores.iter_mut().enumerate() {
-        let base = r * layer.cols;
-        let mut acc = 0.0f32;
-        if cols > 0 {
-            for (c, &h) in hidden_f32.iter().enumerate().take(cols) {
-                let w = f16::from_bits(layer.weights_f16[base + c]).to_f32();
-                acc += w * h;
+    let row_scores: Vec<f32> = (0..layer.rows)
+        .map(|r| {
+            let row = &layer.weights_f16[r * layer.cols..(r + 1) * layer.cols];
+            if cols > 0 {
+                row.iter()
+                    .zip(&hidden_f32[..cols])
+                    .map(|(&w, &h)| f16::from_bits(w).to_f32() * h)
+                    .sum()
+            } else {
+                row.iter().map(|&w| f16::from_bits(w).to_f32()).sum()
             }
-        } else {
-            for &bits in &layer.weights_f16[base..base + layer.cols] {
-                acc += f16::from_bits(bits).to_f32();
-            }
-        }
-        *dst = acc;
-    }
-
-    let mut candidates: Vec<(usize, f32)> = (0..total_pages)
+        })
+        .collect();
+    let mut cands: Vec<_> = (0..total_tokens.div_ceil(KV_PAGE_TOKENS))
         .filter(|&p| !ws_cfg.is_hot_page(p, total_tokens))
         .map(|p| (p, row_scores[p % layer.rows]))
         .collect();
-    let take = top_k_pages.min(candidates.len());
+    let take = top_k_pages.min(cands.len());
     if take == 0 {
         return Vec::new();
     }
-    candidates.sort_unstable_by(|a, b| {
+    cands.sort_unstable_by(|a, b| {
         b.1.total_cmp(&a.1)
             .then_with(|| a.0.cmp(&b.0))
             .then(Ordering::Equal)
     });
-    candidates[..take]
+    cands[..take]
         .iter()
         .map(|&(p, _)| TokenSpan::page(p))
         .collect()
@@ -419,10 +397,10 @@ pub(crate) fn predict_overlay_candidate_spans(
 
 #[cfg(test)]
 mod tests {
-    use super::super::qsa_cold_pool::test_support::{make_pool, SimHost};
     use super::*;
+    use crate::kv::cold_pool::test_support::{make_pool, SimHost};
 
-    fn build_spilled_pool(n_pages: usize) -> (QsaColdBlockPool, SimHost) {
+    fn build_spilled_pool(n_pages: usize) -> (ColdBlockPool, SimHost) {
         let mut pool = make_pool(1, n_pages.max(64), 4);
         let wpt = pool.build_write_page_table();
         let mut host = SimHost::new(1, pool.window_pages());
@@ -456,7 +434,7 @@ mod tests {
 
     fn run_lookahead_layer_loop(
         sched: &mut QsaLookaheadScheduler,
-        pool: &mut QsaColdBlockPool,
+        pool: &mut ColdBlockPool,
         host: &mut SimHost,
         num_layers: usize,
         decode_step: u64,
@@ -481,7 +459,7 @@ mod tests {
             if matches!(trig, LookaheadTriggerOutcome::Submitted { .. }) {
                 submitted_at.push(layer);
             }
-            pending_at_layer.push(pool.pending_async_reads());
+            pending_at_layer.push(pool.store().pending_async_reads());
             if sched.in_flight_target_layer() == Some(layer) {
                 let mut h = host.planes_mut(0);
                 reaped = Some(
@@ -537,7 +515,7 @@ mod tests {
         assert!(pending_at_layer[0] >= 2);
         assert_eq!(pending_at_layer[1], pending_at_layer[0]);
         assert_eq!(pending_at_layer[2], pending_at_layer[0]);
-        assert_eq!(pool.pending_async_reads(), 0);
+        assert_eq!(pool.store().pending_async_reads(), 0);
 
         let (qsa_idx, new_active_bank, pages_loaded) = expect_reaped_swap(reaped);
         assert_eq!(qsa_idx, 0);
@@ -583,7 +561,7 @@ mod tests {
             .on_trigger_layer(0, 0, total_tokens, Some(&[1.0; 4]), 2, None, &mut pool)
             .unwrap();
         assert_eq!(out, LookaheadTriggerOutcome::Disabled);
-        assert_eq!(pool.pending_async_reads(), 0);
+        assert_eq!(pool.store().pending_async_reads(), 0);
         assert_eq!(disabled.stats(), QsaLookaheadStats::default());
 
         // Submit async prefetch at layer 0, then cancel/drain on reset without reaping -> 0 leaks.
@@ -595,15 +573,16 @@ mod tests {
             .on_trigger_layer(0, 0, total_tokens, Some(&[1.0; 4]), 1, None, &mut pool)
             .unwrap();
         assert!(matches!(trig, LookaheadTriggerOutcome::Submitted { .. }));
-        assert!(pool.pending_async_reads() > 0);
+        assert!(pool.store().pending_async_reads() > 0);
         sched.reset(Some(&mut pool));
-        assert_eq!(pool.pending_async_reads(), 0);
+        assert_eq!(pool.store().pending_async_reads(), 0);
         assert_eq!(sched.in_flight_target_layer(), None);
         assert_eq!(sched.stats().cancellations, 1);
 
         // Pool APST keepalive activity tracker records I/O and spawns/drops cleanly.
         assert!(
-            pool.io_activity_tracker()
+            pool.store()
+                .io_activity_tracker()
                 .load(std::sync::atomic::Ordering::Relaxed)
                 > 0
         );
@@ -649,7 +628,7 @@ mod tests {
             trig_frozen,
             LookaheadTriggerOutcome::ReusedActiveBank { qsa_idx: 0 }
         );
-        assert_eq!(pool.pending_async_reads(), 0);
+        assert_eq!(pool.store().pending_async_reads(), 0);
         assert_eq!(sched.stats().triggers_fired, 0);
 
         // Speculative rollback (`invalidate_from`) must preserve freeze nesting depth.

@@ -9,10 +9,8 @@ use xedeek_l0::DEFAULT_ARENA_ALIGNMENT;
 use crate::arena_upload::{define_arena_workspace, ArenaPlanner};
 use crate::causal_target::{align64, ExpertByteLens, ExpertQuant, MAX_VERIFY_M};
 use crate::gdn::gdn_layer_state_bytes;
+use crate::kv::cold_pool::{DEFAULT_COLD_NVME_THRESHOLD_TOKENS, DEFAULT_COLD_WINDOW_PAGES};
 use crate::kv::tiered::host_sparse::host_sparse_kv_vram_cap_for_layers;
-use crate::kv::tiered::qsa_cold_pool::{
-    DEFAULT_QSA_COLD_WINDOW_PAGES, DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
-};
 use crate::kv::KV_PAGE_TOKENS;
 use crate::linear_dispatch::WeightQuant;
 use crate::moe::{
@@ -412,8 +410,8 @@ fn estimate_kv_bytes(
         };
         let vcap = qsa_b.max(host_sparse_kv_vram_cap_for_layers(n_qsa));
         let vp = max_ctx.min(vcap).div_ceil(KV_PAGE_TOKENS);
-        if max_ctx > DEFAULT_QSA_NVME_THRESHOLD_TOKENS {
-            let win = DEFAULT_QSA_COLD_WINDOW_PAGES.min(full_p);
+        if max_ctx > DEFAULT_COLD_NVME_THRESHOLD_TOKENS {
+            let win = DEFAULT_COLD_WINDOW_PAGES.min(full_p);
             (vp * bpp + (vp * 2 + full_p + win) * 4, win * bpp)
         } else {
             (vp * bpp + (vp + full_p) * 4, full_p * bpp)
@@ -609,7 +607,7 @@ mod tests {
             ..*base
         };
         let e1m = est(cfg, &p, 1);
-        p.max_ctx = DEFAULT_QSA_NVME_THRESHOLD_TOKENS;
+        p.max_ctx = DEFAULT_COLD_NVME_THRESHOLD_TOKENS;
         let e128k = est(cfg, &p, 1);
         assert!(e1m.kv_host_bytes < max_mib * VRAM_MIB && e1m.kv_host_bytes < e128k.kv_host_bytes);
         assert!(e1m.fixed_vram_bytes < cap && e1m.recommended_hot_cap >= min_hot);

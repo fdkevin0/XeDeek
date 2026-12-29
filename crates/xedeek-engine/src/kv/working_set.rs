@@ -1,21 +1,14 @@
-//! Generic `DC-Box` `L0`/`L1_hot`/`L4` staggered double-buffered working-set manager,
-//! `[-1..+4]` cross-boundary span expansion & NVMe coalescing, and NVMe APST keepalive helper.
-
-use std::fs::{self, OpenOptions};
-use std::io;
-use std::path::Path;
-use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+//! Shared sparse KV working-set management: double-buffered `L4` staggered banks,
+//! `[-1..+4]` cross-boundary span expansion & coalescing, Pinned-Clock VRAM slot cache,
+//! Host-USM LRU slot allocator, and paged host KV gather routines.
 
 use xedeek_cpu_moe::dc_box::DC_BOX_BLOCK_TOKENS;
-use xedeek_cpu_moe::{
-    new_io_activity_tracker, ApstKeepaliveConfig, CpuMoeError, DirectBlockIo, NvmeApstKeepalive,
-    DIRECT_BLOCK_ALIGN,
-};
+use xedeek_cpu_moe::ApstKeepaliveConfig;
 
+use crate::kv::cold_store::{ColdBlockKey, ColdBlockRequest, PreIoReadPlan};
 use crate::kv::{KvError, KV_PAGE_TOKENS};
-
-use super::{ColdBlockKey, ColdBlockRequest, PreIoReadPlan};
+use crate::EngineError;
+use EngineError::SparseSlotCache as CacheErr;
 
 /// Default `L0` initial sink token count always retained hot (`16`).
 pub const DEFAULT_L4_SINK_TOKENS: usize = 16;
@@ -31,8 +24,6 @@ pub const DEFAULT_L4_REFRESH_INTERVAL: usize = 16;
 pub const DEFAULT_L4_EXPAND_BEFORE: usize = 1;
 /// Default right token expansion (`+4`) across `B=16` sub-box and `64`-token page boundaries.
 pub const DEFAULT_L4_EXPAND_AFTER: usize = 4;
-
-const APST_PROBE_FILENAME: &str = ".xedeek_apst_probe";
 
 /// Configuration for the generic `L0`/`L1_hot`/`L4` staggered double-buffered working set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,11 +86,7 @@ impl L4WorkingSetConfig {
     /// Returns `true` if logical `page_id` overlaps `L0` sink or `L1_hot` local window.
     #[must_use]
     pub const fn is_hot_page(&self, page_id: usize, total_tokens: usize) -> bool {
-        if total_tokens == 0 {
-            return false;
-        }
-        let total_pages = total_tokens.div_ceil(KV_PAGE_TOKENS);
-        if page_id >= total_pages {
+        if total_tokens == 0 || page_id >= total_tokens.div_ceil(KV_PAGE_TOKENS) {
             return false;
         }
         page_id < self.sink_pages() || page_id >= self.local_window_start_page(total_tokens)
@@ -116,12 +103,6 @@ pub struct TokenSpan {
 }
 
 impl TokenSpan {
-    /// Constructs a half-open token span `[start, end)`.
-    #[must_use]
-    pub const fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
-    }
-
     /// Constructs a single-token span `[pos, pos + 1)`.
     #[must_use]
     pub const fn token(pos: usize) -> Self {
@@ -161,14 +142,6 @@ pub struct CoalescedPageRun {
     pub page_count: usize,
 }
 
-impl CoalescedPageRun {
-    /// Exclusive end page index (`start_page + page_count`).
-    #[must_use]
-    pub const fn end_page(&self) -> usize {
-        self.start_page + self.page_count
-    }
-}
-
 /// Result of [`expand_and_coalesce_spans`]: expanded sub-boxes, filtered cold pages, and merged runs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CoalescedSpanPlan {
@@ -194,7 +167,7 @@ impl CoalescedSpanPlan {
         requester_id: usize,
         offset_for: impl Fn(ColdBlockKey) -> u64,
     ) -> PreIoReadPlan {
-        let requests: Vec<ColdBlockRequest> = self
+        let reqs: Vec<ColdBlockRequest> = self
             .cold_pages
             .iter()
             .map(|&page_id| {
@@ -206,13 +179,13 @@ impl CoalescedSpanPlan {
                 }
             })
             .collect();
-        PreIoReadPlan::build(&requests, |_| false)
+        PreIoReadPlan::build(&reqs, |_| false)
     }
 }
 
 /// Expands `spans` by `[-cfg.expand_before .. +cfg.expand_after]` tokens across `B=16` sub-box
-/// and `64`-token page boundaries, filters out `L0` sink, `L1_hot` local window, and pages where
-/// `is_l4_resident(page_id)` is `true`, and merges adjacent pages into coalesced read runs.
+/// and `64`-token page boundaries, filters out `L0` sink, `L1_hot` local window, and resident `L4`
+/// pages, and merges adjacent pages into coalesced read runs.
 #[must_use]
 pub fn expand_and_coalesce_spans(
     spans: &[TokenSpan],
@@ -223,8 +196,7 @@ pub fn expand_and_coalesce_spans(
     if spans.is_empty() || total_tokens == 0 {
         return CoalescedSpanPlan::default();
     }
-    let mut sub_boxes = Vec::new();
-    let mut expanded_pages = Vec::new();
+    let (mut sub_boxes, mut expanded_pages) = (Vec::new(), Vec::new());
     for &span in spans {
         if span.start >= span.end || span.start >= total_tokens {
             continue;
@@ -235,21 +207,19 @@ pub fn expand_and_coalesce_spans(
             .min(total_tokens)
             .saturating_add(cfg.expand_after)
             .min(total_tokens);
-        if exp_start >= exp_end {
-            continue;
+        if exp_start < exp_end {
+            let last = exp_end - 1;
+            sub_boxes.extend(exp_start / DC_BOX_BLOCK_TOKENS..=last / DC_BOX_BLOCK_TOKENS);
+            expanded_pages.extend(exp_start / KV_PAGE_TOKENS..=last / KV_PAGE_TOKENS);
         }
-        let last_tok = exp_end - 1;
-        sub_boxes.extend(exp_start / DC_BOX_BLOCK_TOKENS..=last_tok / DC_BOX_BLOCK_TOKENS);
-        expanded_pages.extend(exp_start / KV_PAGE_TOKENS..=last_tok / KV_PAGE_TOKENS);
     }
     sub_boxes.sort_unstable();
     sub_boxes.dedup();
     expanded_pages.sort_unstable();
     expanded_pages.dedup();
 
-    let mut cold_pages = Vec::with_capacity(expanded_pages.len());
-    let mut skipped_hot_pages = 0usize;
-    let mut skipped_resident_pages = 0usize;
+    let (mut cold_pages, mut skipped_hot_pages, mut skipped_resident_pages) =
+        (Vec::with_capacity(expanded_pages.len()), 0, 0);
     for page_id in expanded_pages {
         if cfg.is_hot_page(page_id, total_tokens) {
             skipped_hot_pages += 1;
@@ -259,8 +229,19 @@ pub fn expand_and_coalesce_spans(
             cold_pages.push(page_id);
         }
     }
-
-    let page_runs = merge_contiguous_pages(&cold_pages);
+    let mut page_runs = Vec::new();
+    for &p in &cold_pages {
+        match page_runs.last_mut() {
+            Some(CoalescedPageRun {
+                start_page,
+                page_count,
+            }) if p == *start_page + *page_count => *page_count += 1,
+            _ => page_runs.push(CoalescedPageRun {
+                start_page: p,
+                page_count: 1,
+            }),
+        }
+    }
     CoalescedSpanPlan {
         expanded_sub_boxes: sub_boxes,
         cold_pages,
@@ -268,32 +249,6 @@ pub fn expand_and_coalesce_spans(
         skipped_hot_pages,
         skipped_resident_pages,
     }
-}
-
-fn merge_contiguous_pages(sorted_pages: &[usize]) -> Vec<CoalescedPageRun> {
-    if sorted_pages.is_empty() {
-        return Vec::new();
-    }
-    let mut runs = Vec::new();
-    let mut start = sorted_pages[0];
-    let mut len = 1usize;
-    for &p in &sorted_pages[1..] {
-        if p == start + len {
-            len += 1;
-        } else {
-            runs.push(CoalescedPageRun {
-                start_page: start,
-                page_count: len,
-            });
-            start = p;
-            len = 1;
-        }
-    }
-    runs.push(CoalescedPageRun {
-        start_page: start,
-        page_count: len,
-    });
-    runs
 }
 
 /// Re-entrant counter step helper for `L4` working-set freeze depth (`true` increments,
@@ -333,7 +288,7 @@ impl BankId {
     }
 }
 
-/// Per-layer residency and refresh statistics from [`StaggeredL4WorkingSet`].
+/// Per-layer residency and refresh statistics from [`SparseWorkingSet`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkingSetLayerStats {
     /// Currently active bank serving GPU reads.
@@ -378,18 +333,21 @@ impl Default for LayerWorkingSet {
 /// Layer `l` refreshes on `(decode_step + l) % refresh_interval == 0` into its inactive staging
 /// bank while GPU attention reads uninterrupted from the active bank, then atomically swaps banks.
 #[derive(Debug, Clone)]
-pub struct StaggeredL4WorkingSet {
+pub struct SparseWorkingSet {
     cfg: L4WorkingSetConfig,
     layers: Vec<LayerWorkingSet>,
     working_set_freeze_depth: u32,
 }
 
-impl StaggeredL4WorkingSet {
+/// Backward-compatible alias for [`SparseWorkingSet`].
+pub type StaggeredL4WorkingSet = SparseWorkingSet;
+
+impl SparseWorkingSet {
     /// Creates a new double-buffered staggered working set for `num_layers` KV layers.
     pub fn new(num_layers: usize, cfg: L4WorkingSetConfig) -> Result<Self, KvError> {
         if num_layers == 0 {
             return Err(KvError::InvalidPlan(
-                "StaggeredL4WorkingSet requires num_layers > 0",
+                "SparseWorkingSet requires num_layers > 0",
             ));
         }
         cfg.validate()?;
@@ -405,75 +363,44 @@ impl StaggeredL4WorkingSet {
     pub const fn config(&self) -> L4WorkingSetConfig {
         self.cfg
     }
-
-    /// Number of tracked KV layers.
-    #[must_use]
-    pub fn num_layers(&self) -> usize {
-        self.layers.len()
-    }
-
     /// Re-entrantly increments (`true`) or saturating-decrements (`false`) the freeze depth.
-    ///
-    /// While `working_set_freeze_depth() > 0`, all `L4` working-set refreshes and double-buffer
-    /// bank swaps are suppressed.
     pub fn set_working_set_frozen(&mut self, frozen: bool) {
         step_freeze_depth(&mut self.working_set_freeze_depth, frozen);
     }
-
     /// Freezes or unfreezes working-set refreshes and bank swaps (alias for [`Self::set_working_set_frozen`]).
     pub fn set_frozen(&mut self, frozen: bool) {
         self.set_working_set_frozen(frozen);
     }
-
     /// Current re-entrant working-set freeze depth (`0` = unfrozen).
     #[must_use]
     pub const fn working_set_freeze_depth(&self) -> u32 {
         self.working_set_freeze_depth
     }
-
     /// Returns `true` when refreshes and bank swaps are currently frozen (`depth > 0`).
     #[must_use]
     pub const fn is_frozen(&self) -> bool {
         self.working_set_freeze_depth > 0
     }
-
-    /// Returns `true` when `layer_idx` is scheduled to refresh at `decode_step`:
-    /// `!is_frozen() && (decode_step + layer_idx) % refresh_interval == 0`.
+    /// Returns `true` when `layer_idx` is scheduled to refresh at `decode_step`.
     #[must_use]
     pub fn should_refresh(&self, layer_idx: usize, decode_step: u64) -> bool {
-        if self.is_frozen() || layer_idx >= self.layers.len() {
-            return false;
-        }
-        let phase = decode_step.wrapping_add(layer_idx as u64);
-        phase.is_multiple_of(self.cfg.refresh_interval as u64)
+        !self.is_frozen()
+            && layer_idx < self.layers.len()
+            && decode_step
+                .wrapping_add(layer_idx as u64)
+                .is_multiple_of(self.cfg.refresh_interval as u64)
     }
-
     /// Active bank currently serving GPU attention reads for `layer_idx`.
     #[must_use]
     pub fn active_bank_id(&self, layer_idx: usize) -> BankId {
         self.layers[layer_idx].active
     }
-
-    /// Inactive staging bank receiving async prefetches for `layer_idx`.
-    #[must_use]
-    pub fn staging_bank_id(&self, layer_idx: usize) -> BankId {
-        self.layers[layer_idx].active.other()
-    }
-
     /// Sorted cold page IDs currently resident in `layer_idx`'s active bank.
     #[must_use]
     pub fn active_pages(&self, layer_idx: usize) -> &[usize] {
         let l = &self.layers[layer_idx];
         &l.banks[l.active.idx()]
     }
-
-    /// Sorted cold page IDs currently staged in `layer_idx`'s staging bank.
-    #[must_use]
-    pub fn staging_pages(&self, layer_idx: usize) -> &[usize] {
-        let l = &self.layers[layer_idx];
-        &l.banks[l.active.other().idx()]
-    }
-
     /// Returns `true` if `page_id` is already resident in `layer_idx`'s active `L4` bank.
     #[must_use]
     pub fn is_active_resident(&self, layer_idx: usize, page_id: usize) -> bool {
@@ -481,7 +408,6 @@ impl StaggeredL4WorkingSet {
             .get(layer_idx)
             .is_some_and(|l| l.banks[l.active.idx()].binary_search(&page_id).is_ok())
     }
-
     /// Records a non-refresh decode step that reused `layer_idx`'s active bank without I/O.
     pub fn record_reuse(&mut self, layer_idx: usize) {
         if let Some(l) = self.layers.get_mut(layer_idx) {
@@ -490,8 +416,6 @@ impl StaggeredL4WorkingSet {
     }
 
     /// Populates `layer_idx`'s staging bank with `pages` without disturbing the active bank.
-    ///
-    /// Returns the staging [`BankId`] ready for async NVMe/H2D population.
     pub fn begin_stage_refresh(
         &mut self,
         layer_idx: usize,
@@ -542,8 +466,7 @@ impl StaggeredL4WorkingSet {
     /// Discards any pending staging bank contents for `layer_idx`, preserving the active bank.
     pub fn cancel_staging(&mut self, layer_idx: usize) {
         if let Some(l) = self.layers.get_mut(layer_idx) {
-            let staging = l.active.other();
-            l.banks[staging.idx()].clear();
+            l.banks[l.active.other().idx()].clear();
             l.staging_pending = false;
         }
     }
@@ -578,44 +501,338 @@ impl StaggeredL4WorkingSet {
     /// Resets all layer banks, freeze depth, and statistics for a fresh sequence.
     pub fn reset(&mut self) {
         self.working_set_freeze_depth = 0;
-        for l in &mut self.layers {
-            *l = LayerWorkingSet::default();
+        self.layers.fill_with(LayerWorkingSet::default);
+    }
+}
+
+/// Lifetime hit/miss/eviction/invalidation counters for [`HostSparseKvSlotCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SparseSlotCacheStats {
+    /// Total slot cache hits.
+    pub hits: u64,
+    /// Total slot cache misses (inserts).
+    pub misses: u64,
+    /// Total clock evictions of previously occupied slots.
+    pub evictions: u64,
+    /// Total positions invalidated by `invalidate_from`.
+    pub invalidations: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClockSlot {
+    pos: i32,
+    pinned_gen: u32,
+    ref_bit: u8,
+}
+
+impl ClockSlot {
+    const EMPTY: Self = Self {
+        pos: -1,
+        pinned_gen: 0,
+        ref_bit: 0,
+    };
+}
+
+/// Per-layer Pinned-Clock VRAM KV slot cache over `[slot_begin .. slot_begin + slot_cap)`.
+#[derive(Debug, Clone, Default)]
+pub struct HostSparseKvSlotCache {
+    slot_begin: usize,
+    slot_cap: usize,
+    cursor: usize,
+    batch_gen: u32,
+    max_cached_pos: i32,
+    stats: SparseSlotCacheStats,
+    pos_to_slot: Vec<i32>,
+    slots: Vec<ClockSlot>,
+}
+
+impl HostSparseKvSlotCache {
+    /// Initializes or reconfigures storage for `max_positions` and `[slot_begin .. slot_begin + slot_cap)`.
+    pub fn ensure_initialized(&mut self, max_positions: usize, slot_begin: usize, slot_cap: usize) {
+        if max_positions == 0 || slot_cap == 0 {
+            self.pos_to_slot.clear();
+            self.slots.clear();
+            (self.slot_begin, self.slot_cap) = (0, 0);
+            return self.reset_cursors();
+        }
+        if self.pos_to_slot.len() == max_positions
+            && self.slot_begin == slot_begin
+            && self.slots.len() == slot_cap
+        {
+            return;
+        }
+        (self.slot_begin, self.slot_cap) = (slot_begin, slot_cap);
+        self.pos_to_slot = vec![-1; max_positions];
+        self.slots = vec![ClockSlot::EMPTY; slot_cap];
+        self.reset_cursors();
+    }
+
+    /// Returns `true` when the cache has a non-empty slot ring.
+    #[must_use]
+    pub fn initialized(&self) -> bool {
+        self.slot_cap > 0 && !self.slots.is_empty()
+    }
+    /// Base VRAM slot index managed by this cache.
+    #[must_use]
+    pub const fn slot_begin(&self) -> usize {
+        self.slot_begin
+    }
+    /// Number of VRAM slots managed by this cache.
+    #[must_use]
+    pub const fn slot_cap(&self) -> usize {
+        self.slot_cap
+    }
+    /// Highest cached logical position (`-1` when empty).
+    #[must_use]
+    pub const fn max_cached_pos(&self) -> i32 {
+        self.max_cached_pos
+    }
+    /// Returns cumulative cache counters.
+    #[must_use]
+    pub const fn stats(&self) -> SparseSlotCacheStats {
+        self.stats
+    }
+
+    /// Clears all cached mappings while preserving allocated capacity.
+    pub fn reset(&mut self) {
+        if self.max_cached_pos >= 0 && !self.pos_to_slot.is_empty() {
+            let n = self.pos_to_slot.len().min(self.max_cached_pos as usize + 1);
+            self.pos_to_slot[..n].fill(-1);
+            self.slots.fill(ClockSlot::EMPTY);
+        }
+        self.reset_cursors();
+    }
+
+    /// Pre-warms `[slot_begin .. min(n_tok, slot_begin + slot_cap))` as identity-mapped VRAM slots.
+    pub fn seed_identity_prefix(&mut self, n_tok: usize) {
+        self.reset();
+        let end = n_tok.min(self.slot_begin + self.slot_cap);
+        if self.slot_cap == 0 || end <= self.slot_begin {
+            return;
+        }
+        if end > self.pos_to_slot.len() {
+            self.pos_to_slot.resize(end, -1);
+        }
+        for pos in self.slot_begin..end {
+            self.pos_to_slot[pos] = pos as i32;
+            self.slots[pos - self.slot_begin] = ClockSlot {
+                pos: pos as i32,
+                pinned_gen: 0,
+                ref_bit: 1,
+            };
+        }
+        let filled = end - self.slot_begin;
+        self.cursor = if filled < self.slot_cap { filled } else { 0 };
+        self.max_cached_pos = (end - 1) as i32;
+    }
+
+    /// Starts a new intra-batch pinning epoch so earlier rows in the batch cannot be evicted.
+    pub fn begin_batch(&mut self) {
+        self.batch_gen = self.batch_gen.wrapping_add(1);
+        if self.batch_gen == 0 {
+            for s in &mut self.slots {
+                s.pinned_gen = 0;
+            }
+            self.batch_gen = 1;
         }
     }
+
+    /// Returns `true` if `pos` is currently resident and pinned in the active batch epoch.
+    #[must_use]
+    pub fn is_pinned_in_batch(&self, pos: i32) -> bool {
+        let s = self.slot_of(pos);
+        s >= self.slot_begin as i32
+            && self.slots[(s as usize) - self.slot_begin].pinned_gen == self.batch_gen
+    }
+
+    /// Returns the mapped VRAM slot for `pos`, or `-1` if absent.
+    #[must_use]
+    pub fn slot_of(&self, pos: i32) -> i32 {
+        usize::try_from(pos)
+            .ok()
+            .and_then(|u| self.pos_to_slot.get(u).copied())
+            .unwrap_or(-1)
+    }
+
+    /// Looks up `pos` or inserts it using second-chance Clock eviction, returning `(vram_slot, is_miss)`.
+    pub fn lookup_or_insert(&mut self, pos: i32) -> Result<(i32, bool), EngineError> {
+        if pos < 0 || self.slot_cap == 0 {
+            return Err(CacheErr(
+                "lookup_or_insert requires pos >= 0 and initialized cache",
+            ));
+        }
+        let upos = pos as usize;
+        if upos >= self.pos_to_slot.len() {
+            self.pos_to_slot.resize(upos + 1, -1);
+        }
+        let existing = self.pos_to_slot[upos];
+        if existing >= self.slot_begin as i32 {
+            let s = &mut self.slots[(existing as usize) - self.slot_begin];
+            (s.pinned_gen, s.ref_bit) = (self.batch_gen, 1);
+            self.stats.hits += 1;
+            return Ok((existing, false));
+        }
+        let mut victim = None;
+        for _ in 0..(2 * self.slot_cap) {
+            let idx = self.cursor;
+            self.cursor = (idx + 1) % self.slot_cap;
+            let s = &mut self.slots[idx];
+            if s.pinned_gen == self.batch_gen {
+                continue;
+            }
+            if s.pos >= 0 && s.ref_bit != 0 {
+                s.ref_bit = 0;
+                continue;
+            }
+            victim = Some(idx);
+            break;
+        }
+        let uv = victim.ok_or(CacheErr("all slots are pinned in the current batch"))?;
+        if self.slots[uv].pos >= 0 {
+            self.pos_to_slot[self.slots[uv].pos as usize] = -1;
+            self.stats.evictions += 1;
+        }
+        let vram_slot = (self.slot_begin + uv) as i32;
+        self.slots[uv] = ClockSlot {
+            pos,
+            pinned_gen: self.batch_gen,
+            ref_bit: 1,
+        };
+        self.pos_to_slot[upos] = vram_slot;
+        self.max_cached_pos = self.max_cached_pos.max(pos);
+        self.stats.misses += 1;
+        Ok((vram_slot, true))
+    }
+
+    /// Invalidates all cached positions `>= first_pos` (used on speculative verify rollback).
+    pub fn invalidate_from(&mut self, first_pos: i32) {
+        if self.max_cached_pos < 0 || first_pos > self.max_cached_pos {
+            return;
+        }
+        let first = first_pos.max(0);
+        let mut new_max = -1;
+        for idx in 0..self.slot_cap {
+            let p = self.slots[idx].pos;
+            if p >= first {
+                if let Some(entry) = self.pos_to_slot.get_mut(p as usize) {
+                    *entry = -1;
+                }
+                self.slots[idx] = ClockSlot::EMPTY;
+                self.stats.invalidations += 1;
+            } else {
+                new_max = new_max.max(p);
+            }
+        }
+        self.max_cached_pos = new_max;
+    }
+
+    #[inline]
+    fn reset_cursors(&mut self) {
+        (self.cursor, self.batch_gen, self.max_cached_pos) = (0, 1, -1);
+    }
 }
 
-/// Ensures a `>= 4096 B` probe file exists in `dir` and spawns an optional [`NvmeApstKeepalive`]
-/// wired to `activity`. Returns `Ok(None)` when disabled (`!cfg.enabled || cfg.interval_ms == 0`).
-pub(crate) fn spawn_apst_keepalive_in_dir(
-    dir: &Path,
-    cfg: ApstKeepaliveConfig,
-    activity: Arc<AtomicU64>,
-) -> Result<Option<NvmeApstKeepalive>, io::Error> {
-    if !cfg.enabled || cfg.interval_ms == 0 {
-        return Ok(None);
+type KvSrc<'a> = (&'a [u8], &'a [u16], &'a [u8], &'a [u16]);
+type KvDst<'a> = (&'a mut [u8], &'a mut [u16], &'a mut [u8], &'a mut [u16]);
+
+fn gather_kv_pairs_core(
+    (sk, sks, sv, svs): KvSrc<'_>,
+    (dk, dks, dv, dvs): &mut KvDst<'_>,
+    pairs: impl Iterator<Item = (usize, usize)>,
+    bounds: Option<(usize, usize)>,
+    (n_kvh, hd): (usize, usize),
+) -> Result<(), EngineError> {
+    if n_kvh == 0 || hd == 0 {
+        return Err(CacheErr("n_kv_heads and head_dim must be > 0"));
     }
-    fs::create_dir_all(dir)?;
-    let probe_path = dir.join(APST_PROBE_FILENAME);
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&probe_path)?;
-    if file.metadata()?.len() < DIRECT_BLOCK_ALIGN as u64 {
-        file.set_len(DIRECT_BLOCK_ALIGN as u64)?;
+    let Some((max_src, max_dst)) = bounds else {
+        return Ok(());
+    };
+    let min_s = (max_src / KV_PAGE_TOKENS + 1) * n_kvh * KV_PAGE_TOKENS;
+    let min_d = (max_dst / KV_PAGE_TOKENS + 1) * n_kvh * KV_PAGE_TOKENS;
+    if sks.len() < min_s || svs.len() < min_s || sk.len() < min_s * hd || sv.len() < min_s * hd {
+        return Err(CacheErr("source KV page/scale slices too small"));
     }
-    drop(file);
-    NvmeApstKeepalive::spawn(&probe_path, cfg, activity)
-        .map_err(|e| io::Error::other(e.to_string()))
+    if dks.len() < min_d || dvs.len() < min_d || dk.len() < min_d * hd || dv.len() < min_d * hd {
+        return Err(CacheErr(
+            "destination staging KV page/scale slices too small",
+        ));
+    }
+    for (src_pos, dst_i) in pairs {
+        let (sp, ss) = (src_pos / KV_PAGE_TOKENS, src_pos % KV_PAGE_TOKENS);
+        let (dp, ds) = (dst_i / KV_PAGE_TOKENS, dst_i % KV_PAGE_TOKENS);
+        for kvh in 0..n_kvh {
+            let so = (sp * n_kvh + kvh) * KV_PAGE_TOKENS + ss;
+            let doff = (dp * n_kvh + kvh) * KV_PAGE_TOKENS + ds;
+            (dks[doff], dvs[doff]) = (sks[so], svs[so]);
+            dk[doff * hd..(doff + 1) * hd].copy_from_slice(&sk[so * hd..(so + 1) * hd]);
+            dv[doff * hd..(doff + 1) * hd].copy_from_slice(&sv[so * hd..(so + 1) * hd]);
+        }
+    }
+    Ok(())
 }
 
-/// Opens a [`DirectBlockIo`] pre-wired with a shared I/O activity tracker for APST keepalive.
-pub(crate) fn open_tracked_block_io(
-    queue_depth: usize,
-    block_bytes: usize,
-) -> Result<(DirectBlockIo, Arc<AtomicU64>), CpuMoeError> {
-    let activity = new_io_activity_tracker();
-    let io =
-        DirectBlockIo::new_with_activity_tracker(queue_depth, block_bytes, Arc::clone(&activity))?;
-    Ok((io, activity))
+/// Raw-byte `[k, v, ks, vs]` scatter helper used by host/NVMe sparse KV staging.
+pub(crate) fn gather_kv_byte_pairs(
+    src: [&[u8]; 4],
+    dst: &mut [&mut [u8]; 4],
+    pairs: &[(usize, usize)],
+    dims: (usize, usize),
+) -> Result<(), EngineError> {
+    let [dk, dv, dks, dvs] = dst;
+    let sks = bytemuck::try_cast_slice(src[2]).map_err(|_| CacheErr("unaligned KV scale slice"))?;
+    let svs = bytemuck::try_cast_slice(src[3]).map_err(|_| CacheErr("unaligned KV scale slice"))?;
+    let dks = bytemuck::try_cast_slice_mut(dks)
+        .map_err(|_| CacheErr("unaligned mutable KV scale slice"))?;
+    let dvs = bytemuck::try_cast_slice_mut(dvs)
+        .map_err(|_| CacheErr("unaligned mutable KV scale slice"))?;
+    let bounds = (!pairs.is_empty()).then(|| {
+        pairs
+            .iter()
+            .fold((0, 0), |(ms, md), &(s, d)| (ms.max(s), md.max(d)))
+    });
+    gather_kv_pairs_core(
+        (src[0], sks, src[1], svs),
+        &mut (&mut **dk, dks, &mut **dv, dvs),
+        pairs.iter().copied(),
+        bounds,
+        dims,
+    )
+}
+
+/// Gathers `selected_positions` from paged Q8_0 host KV storage into contiguous staging pages.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public K/V data and scale gather helper re-exported at crate root"
+)]
+pub fn gather_host_kv_tokens(
+    src_k_pages: &[u8],
+    src_k_scales: &[u16],
+    src_v_pages: &[u8],
+    src_v_scales: &[u16],
+    dst_k_pages: &mut [u8],
+    dst_k_scales: &mut [u16],
+    dst_v_pages: &mut [u8],
+    dst_v_scales: &mut [u16],
+    selected_positions: &[i32],
+    n_kv_heads: usize,
+    head_dim: usize,
+) -> Result<(), EngineError> {
+    let max_src = selected_positions.iter().try_fold(0usize, |m, &p| {
+        usize::try_from(p)
+            .map(|u| m.max(u))
+            .map_err(|_| CacheErr("selected_positions contains negative token index"))
+    })?;
+    let pairs = selected_positions
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| (p as usize, i));
+    let bounds = (!selected_positions.is_empty()).then(|| (max_src, selected_positions.len() - 1));
+    gather_kv_pairs_core(
+        (src_k_pages, src_k_scales, src_v_pages, src_v_scales),
+        &mut (dst_k_pages, dst_k_scales, dst_v_pages, dst_v_scales),
+        pairs,
+        bounds,
+        (n_kv_heads, head_dim),
+    )
 }

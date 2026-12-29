@@ -1,9 +1,9 @@
 //! Cross-request 2-tier (L1 VRAM in-place + L2 NVMe `DirectBlockIo`) prefix cache manager
 //! (`PrefixCacheManager`), backed by [`crate::kv::NvmePrefixStore`] and [`store::PrefixCacheHost`].
 
-pub(crate) mod inkling_l1;
 pub(crate) mod probe;
 pub(crate) mod rewind;
+pub(crate) mod state_l1;
 pub(crate) mod store;
 mod transfer;
 

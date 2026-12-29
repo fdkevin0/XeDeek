@@ -55,7 +55,7 @@ use crate::multimodal::{ActiveMultimodalState, MropeShape, MultimodalGeometry};
 use crate::ple::table::PleTableState;
 use crate::policy::host_memory::ColdExpertBackingOverride;
 use crate::policy::DEFAULT_VRAM_HEADROOM_BYTES;
-use crate::prefix_cache::inkling_l1::{LoopedAttnResFingerprint, LoopedL1PrefixIndex};
+use crate::prefix_cache::state_l1::{StateArenaFingerprint, StateArenaL1Cache};
 use crate::prefix_cache::{
     PrefixCacheManager, PrefixCacheProbe, PrefixCacheStats, RewindKeepConfig,
 };
@@ -633,7 +633,7 @@ pub(crate) struct AttnResLayerWeights {
     pub(crate) ctrl: [DevSlice; 3],
 }
 
-pub(crate) type LoopedL1Slot = (LoopedL1PrefixIndex, HashMap<u64, Vec<u8>>);
+pub(crate) type StateArenaL1Slot = (StateArenaL1Cache, HashMap<u64, Vec<u8>>);
 
 pub(crate) struct AttnResRuntime {
     pub(crate) schedule: ScheduleSpec,
@@ -648,7 +648,7 @@ pub(crate) struct AttnResRuntime {
     pub(crate) moe_top_p: f32,
     pub(crate) moe_min_k: usize,
     pub(crate) moe_k_eff_calls: u64,
-    pub(crate) l1_slots: Vec<LoopedL1Slot>,
+    pub(crate) l1_slots: Vec<StateArenaL1Slot>,
 }
 
 impl AttnResRuntime {
@@ -662,12 +662,12 @@ impl AttnResRuntime {
         name: &str,
         cfg: &ModelConfig,
         max_ctx: usize,
-    ) -> LoopedAttnResFingerprint {
+    ) -> StateArenaFingerprint {
         let res = ResidualSpec::AttnRes {
             block_size: self.block_size as u32,
         };
         let dims = (max_ctx, self.ring_planes.len(), INKLING_SCONV_RING_SLOTS);
-        LoopedAttnResFingerprint::new(
+        StateArenaFingerprint::new(
             name,
             self.schedule,
             res,
@@ -675,12 +675,6 @@ impl AttnResRuntime {
             dims,
             (self.moe_top_p, self.moe_min_k),
         )
-    }
-}
-
-pub(crate) fn evict_snaps(snaps: &mut HashMap<u64, Vec<u8>>, ids: Vec<u64>) {
-    for id in ids {
-        snaps.remove(&id);
     }
 }
 
@@ -1130,7 +1124,7 @@ impl CompiledEngine {
     }
     /// Returns the attached optional `Qwen4` 3-layer MFlashKV lookahead overlay, if loaded.
     #[must_use]
-    pub fn mflashkv_overlay(&self) -> Option<&xedeek_hf::mflashkv::MFlashKvOverlay> {
+    pub fn mflashkv_overlay(&self) -> Option<&crate::kv::mflashkv::MFlashKvOverlay> {
         match &self.kv_store {
             CompiledKvStore::Tiered(tkv) => tkv.mflashkv_overlay.as_deref(),
             _ => None,
@@ -1376,7 +1370,7 @@ impl CompiledEngine {
             (ar.moe_top_p, ar.moe_min_k) = (self.moe.top_p, self.moe.min_k as usize);
             let fp = ar.fingerprint(&self.model_name, &self.cfg, self.max_ctx);
             for (idx, snaps) in &mut ar.l1_slots {
-                evict_snaps(snaps, idx.sync_fingerprint(fp));
+                StateArenaL1Cache::evict_payloads(snaps, idx.sync_fingerprint(fp));
             }
         }
     }

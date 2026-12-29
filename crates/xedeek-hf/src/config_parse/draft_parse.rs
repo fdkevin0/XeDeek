@@ -1,4 +1,4 @@
-//! Speculative draft-model manifest inspection (`DFlash2`, `EAGLE-3`, and `Qwen4` native MTP).
+//! Speculative draft-model manifest inspection (`DFlash2`, `EAGLE-3`, and embedded MTP).
 
 use std::path::Path;
 
@@ -18,7 +18,7 @@ use crate::error::HfError;
 use crate::load::load_pruned_vocab_from_dirs;
 use crate::safetensors::SafetensorsLoader;
 
-const DEFAULT_QWEN4_MTP_PRUNED_VOCAB: u32 = 32_768;
+const DEFAULT_EMBEDDED_MTP_PRUNED_VOCAB: u32 = 32_768;
 const DEFAULT_DFLASH2_PRUNED_VOCAB: u32 = 32_768;
 
 fn first_in<T>(scopes: &[&RawHfConfig], f: impl Fn(&RawHfConfig) -> Option<T>) -> Option<T> {
@@ -289,8 +289,8 @@ fn single_layer_mtp_expert_bytes(cfg: &ModelConfig) -> u64 {
         + W4A16G128Spec::total_weight_bytes(h, inter))) as u64
 }
 
-/// Returns `true` when Qwen4-style MTP's 1-layer routed expert bank should remain in host DDR5 RAM.
-pub fn should_offload_qwen4_mtp_experts(cfg: &ModelConfig) -> bool {
+/// Returns `true` when an embedded 1-layer MTP routed expert bank should remain in host DDR5 RAM.
+pub fn should_offload_embedded_mtp_experts(cfg: &ModelConfig) -> bool {
     const SINGLE_LAYER_THRESHOLD_BYTES: u64 = 768 * 1024 * 1024;
     const TARGET_TOTAL_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
     let single_layer = single_layer_mtp_expert_bytes(cfg);
@@ -299,12 +299,12 @@ pub fn should_offload_qwen4_mtp_experts(cfg: &ModelConfig) -> bool {
             > TARGET_TOTAL_THRESHOLD_BYTES
 }
 
-pub(crate) fn estimate_qwen4_mtp_vram(cfg: &ModelConfig) -> u64 {
+pub(crate) fn estimate_embedded_mtp_vram(cfg: &ModelConfig) -> u64 {
     let (e, h) = (cfg.moe.num_experts as usize, cfg.hidden_size as usize);
     let v = (cfg.vocab_size.max(cfg.active_lm_head_vocab) as usize)
-        .min(DEFAULT_QWEN4_MTP_PRUNED_VOCAB as usize)
+        .min(DEFAULT_EMBEDDED_MTP_PRUNED_VOCAB as usize)
         .max(64);
-    let experts = if should_offload_qwen4_mtp_experts(cfg) {
+    let experts = if should_offload_embedded_mtp_experts(cfg) {
         0
     } else {
         single_layer_mtp_expert_bytes(cfg) as usize
@@ -372,15 +372,15 @@ pub(crate) fn has_eagle3_config_markers(cfg: &RawHfConfig) -> bool {
         || has_arch_substr(cfg, "eagle")
 }
 
-/// Parses a 1-layer Qwen4 Native MTP [`ModelConfig`] from `config.json`.
-pub fn parse_qwen4_mtp_config(
+/// Parses a 1-layer embedded MTP [`ModelConfig`] from `config.json`.
+pub fn parse_embedded_mtp_config(
     hf_cfg: &Value,
     active_lm_head_vocab: u32,
 ) -> Result<ModelConfig, HfError> {
-    parse_qwen4_mtp_config_raw(&parse_raw_hf_config(hf_cfg)?, active_lm_head_vocab)
+    parse_embedded_mtp_config_raw(&parse_raw_hf_config(hf_cfg)?, active_lm_head_vocab)
 }
 
-fn parse_qwen4_mtp_config_raw(
+fn parse_embedded_mtp_config_raw(
     raw: &RawHfConfig,
     active_lm_head_vocab: u32,
 ) -> Result<ModelConfig, HfError> {
@@ -447,10 +447,10 @@ fn parse_qwen4_mtp_config_raw(
     Ok(cfg)
 }
 
-/// Parsed Qwen4 Native MTP configuration, FP8 scale block size, and optional pruned vocabulary map.
+/// Parsed embedded 1-layer MTP configuration, FP8 scale block size, and optional pruned vocabulary map.
 #[derive(Debug, Clone)]
-pub struct Qwen4MtpManifest {
-    /// Validated 1-layer Qwen4 MTP model configuration.
+pub struct EmbeddedMtpManifest {
+    /// Validated 1-layer embedded MTP model configuration.
     pub config: ModelConfig,
     /// Blockwise FP8 scale granularity `(block_rows, block_cols)`.
     pub fp8_block: (usize, usize),
@@ -458,14 +458,14 @@ pub struct Qwen4MtpManifest {
     pub vocab_map: Vec<u32>,
 }
 
-/// Loads Qwen4 Native MTP [`Qwen4MtpManifest`] directly from HF `config.json` and `tokenizer.json`.
-pub fn load_qwen4_mtp_manifest_and_vocab(
+/// Loads an embedded 1-layer MTP [`EmbeddedMtpManifest`] directly from HF `config.json` and `tokenizer.json`.
+pub fn load_embedded_mtp_manifest_and_vocab(
     mtp_dir: &Path,
     target_dir: &Path,
     full_vocab: usize,
     default_pruned_vocab: usize,
     cjk_ratio: f64,
-) -> Result<Qwen4MtpManifest, HfError> {
+) -> Result<EmbeddedMtpManifest, HfError> {
     let cfg_dir = if mtp_dir.join("config.json").is_file() {
         mtp_dir
     } else {
@@ -491,8 +491,8 @@ pub fn load_qwen4_mtp_manifest_and_vocab(
     } else {
         vocab_map.len()
     };
-    Ok(Qwen4MtpManifest {
-        config: parse_qwen4_mtp_config_raw(&raw, active_vocab as u32)?,
+    Ok(EmbeddedMtpManifest {
+        config: parse_embedded_mtp_config_raw(&raw, active_vocab as u32)?,
         fp8_block,
         vocab_map,
     })
@@ -500,17 +500,17 @@ pub fn load_qwen4_mtp_manifest_and_vocab(
 
 #[cfg(test)]
 mod tests {
-    use super::{estimate_qwen4_mtp_vram, should_offload_qwen4_mtp_experts};
+    use super::{estimate_embedded_mtp_vram, should_offload_embedded_mtp_experts};
     use xedeek_core::ModelConfig;
 
     #[test]
-    fn estimate_qwen4_mtp_vram_uses_pruned_vocab_and_exact_quant_specs() {
+    fn estimate_embedded_mtp_vram_uses_pruned_vocab_and_exact_quant_specs() {
         const MIB: u64 = 1024 * 1024;
         let mut cfg = ModelConfig::qwen4_35b_a3b();
         cfg.normalize_active_vocab();
         assert_eq!(cfg.active_lm_head_vocab, 248_320);
-        assert!(!should_offload_qwen4_mtp_experts(&cfg));
-        let reserve = estimate_qwen4_mtp_vram(&cfg);
+        assert!(!should_offload_embedded_mtp_experts(&cfg));
+        let reserve = estimate_embedded_mtp_vram(&cfg);
         assert!(
             (415 * MIB..=440 * MIB).contains(&reserve),
             "expected tight MTP reserve in 415..=440 MiB, got {} MiB",
@@ -529,8 +529,8 @@ mod tests {
         cfg.moe.num_experts = 512;
         cfg.moe.moe_intermediate_size = 640;
         cfg.moe.shared_inter = 640;
-        assert!(should_offload_qwen4_mtp_experts(&cfg));
-        let reserve = estimate_qwen4_mtp_vram(&cfg);
+        assert!(should_offload_embedded_mtp_experts(&cfg));
+        let reserve = estimate_embedded_mtp_vram(&cfg);
         assert!(
             (95 * MIB..=140 * MIB).contains(&reserve),
             "expected CPU-offloaded 180B MTP reserve in 95..=140 MiB, got {} MiB",

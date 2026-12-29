@@ -36,11 +36,11 @@ use crate::quant_ext::align_up_u64;
 use crate::safetensors::SafetensorsLoader;
 use crate::HfError;
 use draft_parse::{
-    estimate_qwen4_mtp_vram, has_dflash2_config_markers, has_eagle3_config_markers,
+    estimate_embedded_mtp_vram, has_dflash2_config_markers, has_eagle3_config_markers,
     inspect_dflash2_dir, inspect_eagle3_dir,
 };
 pub use draft_parse::{
-    load_qwen4_mtp_manifest_and_vocab, parse_qwen4_mtp_config, Qwen4MtpManifest,
+    load_embedded_mtp_manifest_and_vocab, parse_embedded_mtp_config, EmbeddedMtpManifest,
 };
 pub use family::detect_model_family;
 use family::{detect_model_family_raw, is_nemochonk_params};
@@ -50,7 +50,7 @@ pub fn detect_draft_family(hf_dir: &Path) -> Result<HfDraftFamily, HfError> {
     if dir_matches_st(hf_dir, loader_has_nemochonk_mtp) {
         return Ok(HfDraftFamily::NemoChonkMtp);
     }
-    if dir_matches_st(hf_dir, loader_has_qwen4_mtp) {
+    if dir_matches_st(hf_dir, loader_has_dhc_embedded_mtp) {
         return Ok(HfDraftFamily::Qwen4Mtp);
     }
     let hf_cfg = read_config_json(hf_dir)?;
@@ -112,7 +112,7 @@ fn loader_has_nemochonk_mtp(loader: &SafetensorsLoader) -> bool {
     loader.has("mtp_layers.0.gate.weight")
 }
 
-fn loader_has_qwen4_mtp(loader: &SafetensorsLoader) -> bool {
+fn loader_has_dhc_embedded_mtp(loader: &SafetensorsLoader) -> bool {
     let core_ok = EXPECTED_MTP_TENSORS
         .iter()
         .filter(|&&n| {
@@ -139,7 +139,7 @@ fn dir_matches_st(hf_dir: &Path, pred: fn(&SafetensorsLoader) -> bool) -> bool {
 #[must_use]
 pub fn dir_has_embedded_mtp(hf_dir: &Path) -> bool {
     dir_matches_st(hf_dir, |l| {
-        loader_has_nemochonk_mtp(l) || loader_has_qwen4_mtp(l)
+        loader_has_nemochonk_mtp(l) || loader_has_dhc_embedded_mtp(l)
     })
 }
 
@@ -212,7 +212,7 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
         k.starts_with(VISUAL_PREFIX) || k.starts_with("visual.") || k.starts_with("vision_encoder.")
     });
     let has_nemochonk_mtp = is_nc && loader_has_nemochonk_mtp(&loader);
-    let has_embedded_mtp = loader_has_qwen4_mtp(&loader) || has_nemochonk_mtp;
+    let has_embedded_mtp = loader_has_dhc_embedded_mtp(&loader) || has_nemochonk_mtp;
 
     let parsed = match family {
         ModelFamily::FlashNextMoe => parse_flash_next_manifest(&raw, &hf_cfg, &loader, prequant)?,
@@ -235,7 +235,7 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
         None
     };
     let draft_reserve_bytes = match draft_family {
-        Some(HfDraftFamily::Qwen4Mtp) => estimate_qwen4_mtp_vram(&parsed.config),
+        Some(HfDraftFamily::Qwen4Mtp) => estimate_embedded_mtp_vram(&parsed.config),
         Some(HfDraftFamily::NemoChonkMtp) => 128 * 1024 * 1024,
         _ => 0,
     };
@@ -271,8 +271,8 @@ pub fn inspect_hf_draft_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
     match detect_draft_family(hf_dir)? {
         HfDraftFamily::Qwen4Mtp => {
             let hf_cfg = read_config_json(hf_dir)?;
-            let config = parse_qwen4_mtp_config(&hf_cfg, 32_768)?;
-            let reserve = estimate_qwen4_mtp_vram(&config);
+            let config = parse_embedded_mtp_config(&hf_cfg, 32_768)?;
+            let reserve = estimate_embedded_mtp_vram(&config);
             let mut m = HfDirManifest::draft_base(
                 hf_dir,
                 &config,

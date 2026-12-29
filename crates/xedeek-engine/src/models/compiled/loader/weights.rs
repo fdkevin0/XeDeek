@@ -21,7 +21,7 @@ use crate::moe::{
     alloc_hot_experts, load_routed_experts_pass, upload_expert_planes, ExpertSeedPolicy,
     LayerColdBank, MoeActivation, RoutedExpertPassSpec, SIZEOF_PREFILL_MOE_META,
 };
-use crate::prefix_cache::inkling_l1::{LoopedAttnResFingerprint, LoopedL1PrefixIndex};
+use crate::prefix_cache::state_l1::{StateArenaFingerprint, StateArenaL1Cache};
 use crate::EngineError;
 
 use super::super::attnres::{load_attnres_embed_host, load_attnres_weights};
@@ -493,7 +493,7 @@ pub(super) fn load_attnres_parts(
         lc.sb.ring_planes.len(),
         INKLING_SCONV_RING_SLOTS,
     );
-    let l1_fp = LoopedAttnResFingerprint::from_plan(
+    let l1_fp = StateArenaFingerprint::from_plan(
         lc.model_name,
         lc.plan,
         lc.cfg,
@@ -501,7 +501,7 @@ pub(super) fn load_attnres_parts(
         (moe_top_p, moe_min_k),
     );
     let l1_slots = (0..lc.max_slots)
-        .map(|_| (LoopedL1PrefixIndex::new(l1_fp), HashMap::new()))
+        .map(|_| (StateArenaL1Cache::new(l1_fp), HashMap::new()))
         .collect();
     let h_logits_f32 =
         PinnedHostBuffer::alloc_aligned(lc.ctx, (lc.cfg.active_lm_head_vocab as usize) * 4)?;

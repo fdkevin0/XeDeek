@@ -23,6 +23,8 @@
 
 #[path = "device/arena_upload.rs"]
 pub(crate) mod arena_upload;
+#[path = "models/builder.rs"]
+pub mod builder;
 pub(crate) mod causal_actor;
 pub(crate) mod causal_target;
 pub(crate) mod drafters;
@@ -42,7 +44,6 @@ pub(crate) mod multimodal;
 pub(crate) mod ple;
 pub mod policy;
 pub(crate) mod prefix_cache;
-pub(crate) mod qwen4_mtp;
 pub(crate) mod spec_driver;
 #[path = "device/state/mod.rs"]
 pub mod state;
@@ -50,18 +51,26 @@ pub(crate) mod telemetry;
 
 pub use models::{compiled, cpu_ref};
 
+pub use builder::{
+    apply_spec_override, effective_spec_enabled, normalize_optional_path,
+    resolve_effective_draft_path, EngineBuildConfig, EngineBuilder,
+};
 pub use causal_actor::{CompiledRunner, ManagedCausalEngine};
 pub use causal_target::{
     CachedParityOutput, CausalTarget, CustomSpecOutput, CustomSpecRunOutcome, DevSlice,
     ParityOutput, PrefixRestore, SpeculativeStats, MAX_VERIFY_M,
 };
+pub use kv::cold_store::{
+    ColdBlockKey, ColdBlockRequest, ColdBlockStore, ColdPageGeometry, ColdStoreStats,
+    PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource,
+};
 pub use kv::dc_box::{
     compact_sparse_page_table, expand_and_coalesce_spans, select_pages_dual_channel, BankId,
-    CoalescedPageRun, CoalescedSpanPlan, ColdBlockKey, ColdBlockRequest, CompactedSparsePageTable,
-    DcBoxColdArchive, DcBoxConfig, DcBoxIndex, DcBoxPageGeometry, DcBoxSelectionStats,
-    L4WorkingSetConfig, PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource, StaggeredL4WorkingSet,
-    TokenSpan, WorkingSetLayerStats,
+    CoalescedPageRun, CoalescedSpanPlan, CompactedSparsePageTable, DcBoxColdArchive, DcBoxConfig,
+    DcBoxIndex, DcBoxPageGeometry, DcBoxSelectionStats, L4WorkingSetConfig, SparseWorkingSet,
+    StaggeredL4WorkingSet, TokenSpan, WorkingSetLayerStats,
 };
+pub use kv::mflashkv::{MFlashKvOverlay, MFlashKvOverlayLayer, MFLASHKV_LOOKAHEAD_LAYERS};
 pub use kv::paged::{KvPageLayout, KvSlotAllocator};
 pub use kv::tiered::{
     gather_host_kv_tokens, host_sparse_kv_vram_cap_for_layers, HostSparseKvPlan,
@@ -87,10 +96,17 @@ pub use policy::{
     DEFAULT_VRAM_HEADROOM_BYTES, MIN_VRAM_DRIVER_RESERVE_BYTES, QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS,
 };
 pub use prefix_cache::{PrefixCacheProbe, PrefixCacheStats, RewindKeepConfig};
-pub use qwen4_mtp::spec_decode;
 pub use spec_driver::{
     CoupledSampler, CoupledSamplingMode, PenaltyHistoryRing, Philox4x32, SpecContinuation,
 };
+
+/// Public speculative decoding configuration and embedded MTP decoder exports.
+pub mod spec_decode {
+    pub use crate::causal_actor::mtp::SpeculativeDecoder;
+    pub use crate::causal_target::{
+        parse_adaptive_k_mode, AdaptiveKMode, SpecDecodeConfig, SpeculativeStats,
+    };
+}
 pub use telemetry::{OpClass, OpProfileEntry, OpProfileReport, PleCacheStats};
 pub use xedeek_hf::PleRamQuant;
 
@@ -208,9 +224,8 @@ pub fn compute_decode_tok_s(gen_tokens: usize, decode_ms: f64) -> f64 {
 mod decode_tok_s_tests {
     use xedeek_runtime::api::GenMetrics;
 
-    use crate::causal_target::{fill_custom_spec, CustomSpecOutput};
+    use crate::causal_target::{fill_custom_spec, CustomSpecOutput, SpeculativeStats};
     use crate::compute_decode_tok_s;
-    use crate::qwen4_mtp::spec_decode::SpeculativeStats;
 
     #[test]
     fn compute_decode_tok_s_uses_gen_minus_one_denominator() {

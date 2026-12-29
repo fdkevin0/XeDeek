@@ -4,26 +4,25 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_core::ModelConfig;
-use xedeek_hf::mflashkv::MFlashKvOverlay;
-use xedeek_l0::{DeviceBuffer, ImmediateList, L0Context, L0Runtime, PagedKvBufs, PinnedHostBuffer};
-
 use crate::causal_target::{upload_buf, MAX_VERIFY_M};
-use crate::kv::dc_box::L4WorkingSetConfig;
+use crate::kv::cold_pool::{
+    ColdBlockPool, ColdPoolConfig, DEFAULT_COLD_NVME_THRESHOLD_TOKENS, DEFAULT_COLD_WINDOW_PAGES,
+    DEFAULT_COLD_WRITE_RING_PAGES,
+};
+use crate::kv::cold_store::unpack_quad_payload;
+use crate::kv::mflashkv::MFlashKvOverlay;
 use crate::kv::nvme::{ColdBoxDirectory, ColdExtentPayload, MountedCheckpointGuard, PrefixHash};
 use crate::kv::paged::{
     kv_page_byte_strides, KvPageLayout, KvSlotAllocator, MultiSlotPagePool, QsaLayerKvBuffers,
 };
+use crate::kv::working_set::{HostSparseKvSlotCache, L4WorkingSetConfig};
 use crate::kv::KV_PAGE_TOKENS;
 use crate::EngineError;
+use xedeek_core::quant::kv_q4::KvQuantMode;
+use xedeek_core::ModelConfig;
+use xedeek_l0::{DeviceBuffer, ImmediateList, L0Context, L0Runtime, PagedKvBufs, PinnedHostBuffer};
 
 use super::lookahead::QsaLookaheadScheduler;
-use super::qsa_cold_pool::{
-    QsaColdBlockPool, QsaColdPoolConfig, DEFAULT_QSA_COLD_WINDOW_PAGES,
-    DEFAULT_QSA_COLD_WRITE_RING_PAGES, DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
-};
-use super::sparse_slot_cache::HostSparseKvSlotCache;
 
 /// Maximum KV tokens retained in VRAM when `host_sparse_kv` is enabled (`16,384`).
 pub const HOST_SPARSE_KV_VRAM_CAP_TOKENS: usize = 16_384;
@@ -314,11 +313,7 @@ impl MountedColdSession {
                 "mounted cold KV block payload length mismatch",
             ));
         }
-        let mut off = 0usize;
-        for (p, st) in [pk, pk, ps, ps].into_iter().enumerate() {
-            dst[p][dst_page_idx * st..(dst_page_idx + 1) * st].copy_from_slice(&raw[off..off + st]);
-            off += st;
-        }
+        unpack_quad_payload(&raw, [pk, pk, ps, ps], dst_page_idx, dst);
         Ok(true)
     }
 
@@ -339,7 +334,7 @@ pub struct QsaHostSparseKv {
     pub(crate) host_v_scales: Vec<PinnedHostBuffer>,
     pub(crate) d_host_page_table: DeviceBuffer,
     pub(crate) d_read_page_table: Option<DeviceBuffer>,
-    pub(crate) cold_pool: Option<QsaColdBlockPool>,
+    pub(crate) cold_pool: Option<ColdBlockPool>,
     pub(crate) mounted_cold: Option<MountedColdSession>,
     pub(crate) stage_k_pages: PinnedHostBuffer,
     pub(crate) stage_v_pages: PinnedHostBuffer,
@@ -438,21 +433,17 @@ impl QsaHostSparseKv {
         );
         let page_bytes = 2 * (pk + ps);
         let n_kv = self.host_layout.num_kv_layers;
-        let cold_range = sink_pages..tail_start;
-        let cold_total = n_kv * cold_range.len();
-        let mut existing_entries = Vec::new();
-        let mut existing_hashes = Vec::new();
-        let mut new_entries = Vec::new();
-        let mut new_pages = Vec::new();
+        let (mut existing_entries, mut existing_hashes, mut new_entries, mut new_pages) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut dk, mut dv, mut dks, mut dvs) =
             (vec![0u8; pk], vec![0u8; pk], vec![0u8; ps], vec![0u8; ps]);
         for qi in 0..n_kv {
-            for lp in cold_range.clone() {
-                let in_live_pool = self
+            for lp in sink_pages..tail_start {
+                if self
                     .cold_pool
                     .as_ref()
-                    .is_some_and(|p| p.resident_slot_of(qi, lp).is_some());
-                if !in_live_pool {
+                    .is_none_or(|p| p.resident_slot_of(qi, lp).is_none())
+                {
                     if let Some(bh) = self
                         .mounted_cold
                         .as_ref()
@@ -465,30 +456,27 @@ impl QsaHostSparseKv {
                 }
                 self.read_logical_kv_pages(qi, lp, 1, &mut [&mut dk, &mut dv, &mut dks, &mut dvs])?;
                 let mut packed = Vec::with_capacity(page_bytes);
-                packed.extend_from_slice(&dk);
-                packed.extend_from_slice(&dv);
-                packed.extend_from_slice(&dks);
-                packed.extend_from_slice(&dvs);
+                for plane in [&dk, &dv, &dks, &dvs] {
+                    packed.extend_from_slice(plane);
+                }
                 new_entries.push((qi as u16, lp as u32));
                 new_pages.push(packed);
             }
         }
-        let mut cold_entries = Vec::with_capacity(cold_total);
-        cold_entries.extend(existing_entries);
-        cold_entries.extend(new_entries);
+        existing_entries.extend(new_entries);
         let dir = ColdBoxDirectory {
             num_kv_layers: n_kv as u32,
             total_pages: total_pages as u32,
             hot_sink_pages: sink_pages as u32,
             hot_tail_start_page: tail_start as u32,
             hot_tail_pages: tail_pages as u32,
-            cold_entries,
+            cold_entries: existing_entries,
             dc_box_summary: Vec::new(),
         };
         let payload = ColdExtentPayload {
             box_payload: dir.encode(),
             cold_kv_page_bytes: page_bytes as u32,
-            cold_kv_page_count: cold_total as u32,
+            cold_kv_page_count: (n_kv * (tail_start - sink_pages)) as u32,
             existing_cold_kv_hashes: existing_hashes,
             cold_kv_pages: new_pages,
         };
@@ -575,32 +563,33 @@ impl QsaHostSparseKv {
             if self.host_k_pages.len() == n_kv && needed_tokens <= self.host_cap_tokens {
                 return Ok(());
             }
-            let target_tokens =
-                Self::target_host_backing_tokens(needed_tokens, self.host_layout.max_tokens);
-            let pages = target_tokens
-                .div_ceil(KV_PAGE_TOKENS)
-                .min(self.host_layout.max_pages)
-                .max(1);
+            let pages =
+                Self::target_host_backing_tokens(needed_tokens, self.host_layout.max_tokens)
+                    .div_ceil(KV_PAGE_TOKENS)
+                    .min(self.host_layout.max_pages)
+                    .max(1);
             (pages, pages * KV_PAGE_TOKENS)
         };
         let page_stride = target_pages * self.host_layout.num_kv_heads * KV_PAGE_TOKENS;
-        let data_bytes = page_stride * self.host_layout.data_bytes_per_ht;
-        let scale_bytes = page_stride * self.host_layout.scale_halves_per_ht * 2;
-        for (vec, new_bytes) in [
-            (&mut self.host_k_pages, data_bytes),
-            (&mut self.host_v_pages, data_bytes),
-            (&mut self.host_k_scales, scale_bytes),
-            (&mut self.host_v_scales, scale_bytes),
+        let (data_b, scale_b) = (
+            page_stride * self.host_layout.data_bytes_per_ht,
+            page_stride * self.host_layout.scale_halves_per_ht * 2,
+        );
+        for (vec, bytes) in [
+            (&mut self.host_k_pages, data_b),
+            (&mut self.host_v_pages, data_b),
+            (&mut self.host_k_scales, scale_b),
+            (&mut self.host_v_scales, scale_b),
         ] {
             if vec.is_empty() {
                 *vec = (0..n_kv)
-                    .map(|_| Ok(PinnedHostBuffer::alloc_aligned(ctx, new_bytes)?))
-                    .collect::<Result<Vec<_>, EngineError>>()?;
+                    .map(|_| Ok(PinnedHostBuffer::alloc_aligned(ctx, bytes)?))
+                    .collect::<Result<_, EngineError>>()?;
             } else {
                 for slot in vec.iter_mut() {
-                    let mut next = PinnedHostBuffer::alloc_aligned(ctx, new_bytes)?;
-                    let copy_len = slot.len().min(new_bytes);
-                    next.as_bytes_mut()[..copy_len].copy_from_slice(&slot.as_bytes()[..copy_len]);
+                    let mut next = PinnedHostBuffer::alloc_aligned(ctx, bytes)?;
+                    let n = slot.len().min(bytes);
+                    next.as_bytes_mut()[..n].copy_from_slice(&slot.as_bytes()[..n]);
                     *slot = next;
                 }
             }
@@ -638,12 +627,11 @@ impl QsaHostSparseKv {
             return Ok(());
         }
         let host = [
-            &self.host_k_pages[qi],
-            &self.host_v_pages[qi],
-            &self.host_k_scales[qi],
-            &self.host_v_scales[qi],
-        ]
-        .map(PinnedHostBuffer::as_bytes);
+            self.host_k_pages[qi].as_bytes(),
+            self.host_v_pages[qi].as_bytes(),
+            self.host_k_scales[qi].as_bytes(),
+            self.host_v_scales[qi].as_bytes(),
+        ];
         if let Some(ref mut pool) = self.cold_pool {
             pool.read_logical_planes(qi, start_page, num_pages, host, dst)?;
             if let Some(ref mounted) = self.mounted_cold {
@@ -733,7 +721,7 @@ pub(crate) fn alloc_host_sparse_kv_slot(
             "missing host/stage KV layout for sparse mode".into(),
         ));
     };
-    let nvme_th = nvme_threshold_tokens.unwrap_or(DEFAULT_QSA_NVME_THRESHOLD_TOKENS);
+    let nvme_th = nvme_threshold_tokens.unwrap_or(DEFAULT_COLD_NVME_THRESHOLD_TOKENS);
     let qsa_b = sparse_budget(cfg, plan.vram_cap_tokens);
     let pin = |n| PinnedHostBuffer::alloc_aligned(ctx, n);
     let up_i32 = |l: &mut ImmediateList, v: &[i32]| upload_buf(ctx, l, bytemuck::cast_slice(v));
@@ -745,18 +733,21 @@ pub(crate) fn alloc_host_sparse_kv_slot(
             hl.num_kv_heads * KV_PAGE_TOKENS * hl.scale_halves_per_ht * 2,
         );
         let window_pages = cold_window_pages
-            .unwrap_or(DEFAULT_QSA_COLD_WINDOW_PAGES)
+            .unwrap_or(DEFAULT_COLD_WINDOW_PAGES)
             .max(sl.max_pages);
-        let mut pool = QsaColdBlockPool::new(&QsaColdPoolConfig {
-            spill_root: spill_root.to_path_buf(),
-            num_kv_layers: hl.num_kv_layers,
-            max_pages: hl.max_pages,
-            page_k_b: pkb,
-            page_s_b: psb,
-            vram_cap_pages: plan.vram_cap_tokens.div_ceil(KV_PAGE_TOKENS),
-            write_ring_pages: DEFAULT_QSA_COLD_WRITE_RING_PAGES,
-            window_pages,
-        })?;
+        let mut pool = ColdBlockPool::new(
+            &ColdPoolConfig {
+                spill_root: spill_root.to_path_buf(),
+                num_kv_layers: hl.num_kv_layers,
+                max_pages: hl.max_pages,
+                page_k_b: pkb,
+                page_s_b: psb,
+                vram_cap_pages: plan.vram_cap_tokens.div_ceil(KV_PAGE_TOKENS),
+                write_ring_pages: DEFAULT_COLD_WRITE_RING_PAGES,
+                window_pages,
+            },
+            false,
+        )?;
         if let Some(ws_cfg) = l4_working_set {
             let _ = pool.enable_apst_keepalive(ws_cfg.apst_keepalive)?;
         }
@@ -778,15 +769,15 @@ pub(crate) fn alloc_host_sparse_kv_slot(
         let pt: Vec<i32> = (0..hl.max_pages as i32).collect();
         (None, up_i32(list, &pt)?, None)
     };
-    let lookahead = if l4_working_set.is_some() || mflashkv_overlay.is_some() {
-        Some(QsaLookaheadScheduler::from_model_config(
-            cfg,
-            l4_working_set.unwrap_or_default(),
-            mflashkv_overlay,
-        )?)
-    } else {
-        None
-    };
+    let lookahead = (l4_working_set.is_some() || mflashkv_overlay.is_some())
+        .then(|| {
+            QsaLookaheadScheduler::from_model_config(
+                cfg,
+                l4_working_set.unwrap_or_default(),
+                mflashkv_overlay,
+            )
+        })
+        .transpose()?;
     let slot_caches = (0..hl.num_kv_layers)
         .map(|_| {
             let mut sc = HostSparseKvSlotCache::default();
@@ -843,7 +834,7 @@ fn migrate_vram_kv_to_host(
         let win = hsk
             .cold_pool
             .as_ref()
-            .map_or(n_pages, QsaColdBlockPool::window_pages);
+            .map_or(n_pages, ColdBlockPool::window_pages);
         let list = runtime.compute()?;
         for (qi, kv) in kv_layers.iter().enumerate() {
             for p_off in (0..n_pages).step_by(win) {

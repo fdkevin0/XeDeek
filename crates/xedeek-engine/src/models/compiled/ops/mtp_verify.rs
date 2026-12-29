@@ -1,6 +1,6 @@
 //! Lazy `VerifyWorkspace` (`0 B` VRAM when unused), `GdnVerifyMode::{PingPongM2, PingPongBatched}`,
 //! `M=1..=8` speculative verification (`MAX_FUSED_VERIFY_M = 4` chunking), and 1-launch GDN/QSA/PLE
-//! rollback for DHC-4 [`CompiledEngine`] targets paired with `Qwen4MtpRunner`.
+//! rollback for DHC-4 [`CompiledEngine`] targets paired with embedded 1-layer MTP.
 
 use std::time::Instant;
 
@@ -54,7 +54,7 @@ struct VerifyQsaSnap {
     straddled_migration: bool,
 }
 
-/// Standalone lazy workspace for Qwen4 MTP speculative batch verification and rollback (`0 B` VRAM until enabled).
+/// Standalone lazy workspace for embedded MTP speculative batch verification and rollback (`0 B` VRAM until enabled).
 pub struct VerifyWorkspace {
     gpu: Option<VerifyGpuBuffers>,
     tok_hist_snap: [i32; 2],

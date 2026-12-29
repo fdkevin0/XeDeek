@@ -1,4 +1,5 @@
 use super::*;
+use crate::policy::AdaptiveKConfig;
 
 /// Deterministic offline mock [`SpecTarget`] with an explicit KV token log so rollback
 /// and exact greedy/stochastic parity can be verified without a GPU.
@@ -379,7 +380,7 @@ fn run_greedy_spec_pair(
         (Vec::new(), Vec::new(), SpeculativeStats::default());
     idx.begin(prompt, &mut generated, first_tok);
     let mut streamed = vec![first_tok];
-    let mut state = SpecLoopState {
+    let state = SpecLoopState {
         cur_tok: first_tok,
         cur_pos: prompt.len(),
         max_gen,
@@ -389,10 +390,11 @@ fn run_greedy_spec_pair(
         generated: &mut generated,
         stats: &mut stats,
     };
-    let outcome = run_spec_loop(
+    let (outcome, _, _) = run_spec_loop_auto(
         &mut pair,
         &mut idx,
-        &mut state,
+        state,
+        None,
         |c| {
             streamed.extend_from_slice(c);
             true
@@ -533,7 +535,7 @@ fn drive_mock_cont(
     on_batch: impl FnMut(&[i32]) -> bool,
     should_yield: impl FnMut() -> bool,
 ) -> SpecLoopOutcome {
-    let mut state = SpecLoopState {
+    let state = SpecLoopState {
         cur_tok: cont.cur_tok,
         cur_pos: cont.cur_pos,
         max_gen,
@@ -543,8 +545,9 @@ fn drive_mock_cont(
         generated: &mut cont.generated,
         stats: &mut cont.stats,
     };
-    let out = run_spec_loop(pair, idx, &mut state, on_batch, should_yield).unwrap();
-    (cont.cur_tok, cont.cur_pos) = (state.cur_tok, state.cur_pos);
+    let (out, next_tok, next_pos) =
+        run_spec_loop_auto(pair, idx, state, None, on_batch, should_yield).unwrap();
+    (cont.cur_tok, cont.cur_pos) = (next_tok, next_pos);
     out
 }
 
@@ -863,18 +866,25 @@ fn coupled_gumbel_max_spec_loop_matches_target_only_trajectory_with_penalties() 
     let (mut generated, mut recent, mut stats) =
         (Vec::new(), Vec::new(), SpeculativeStats::default());
     idx.begin(&prompt, &mut generated, first_tok);
-    let mut state = CoupledSpecLoopState {
+    let state = SpecLoopState {
         cur_tok: first_tok,
         cur_pos: prompt.len(),
         max_gen,
         stops: StopTokens::new(-1, &[]),
-        coupled: &mut coupled,
+        sampler: None,
         recent: &mut recent,
         generated: &mut generated,
         stats: &mut stats,
     };
-    let outcome =
-        run_coupled_spec_loop(&mut pair, &mut idx, &mut state, |_| true, || false).unwrap();
+    let (outcome, _, _) = run_spec_loop_auto(
+        &mut pair,
+        &mut idx,
+        state,
+        Some(&mut coupled),
+        |_| true,
+        || false,
+    )
+    .unwrap();
     assert_eq!(outcome, SpecLoopOutcome::Finished);
     assert_eq!(generated, expected);
     assert!(
@@ -996,7 +1006,7 @@ fn round_policy_runtime_gate_circuit_breaks_zero_accept_spec_loop_to_ordinary_de
     let (mut generated, mut recent, mut stats) =
         (Vec::new(), Vec::new(), SpeculativeStats::default());
     idx.begin(&prompt, &mut generated, 42);
-    let mut state = SpecLoopState {
+    let state = SpecLoopState {
         cur_tok: 42,
         cur_pos: prompt.len(),
         max_gen: expected.len(),
@@ -1006,7 +1016,8 @@ fn round_policy_runtime_gate_circuit_breaks_zero_accept_spec_loop_to_ordinary_de
         generated: &mut generated,
         stats: &mut stats,
     };
-    let out = run_spec_loop(&mut session, &mut idx, &mut state, |_| true, || false).unwrap();
+    let (out, _, _) =
+        run_spec_loop_auto(&mut session, &mut idx, state, None, |_| true, || false).unwrap();
     assert_eq!(out, SpecLoopOutcome::Finished);
     assert_eq!(generated, expected);
     assert_eq!(session.draft_rounds, 3);
@@ -1158,7 +1169,7 @@ fn run_freeze_audit_case(
     let (mut generated, mut recent, mut stats) =
         (Vec::new(), Vec::new(), SpeculativeStats::default());
     idx.begin(prompt, &mut generated, 42);
-    let mut state = SpecLoopState {
+    let state = SpecLoopState {
         cur_tok: 42,
         cur_pos: prompt.len(),
         max_gen,
@@ -1168,7 +1179,8 @@ fn run_freeze_audit_case(
         generated: &mut generated,
         stats: &mut stats,
     };
-    let res = run_spec_loop(&mut session, &mut idx, &mut state, |_| true, || false);
+    let res = run_spec_loop_auto(&mut session, &mut idx, state, None, |_| true, || false)
+        .map(|(out, _, _)| out);
     (session, res, generated)
 }
 
@@ -1211,4 +1223,211 @@ fn l4_working_set_freeze_guard_spans_full_spec_round_nesting_fallback_and_errors
     let (err_commit, r3, _) = run_freeze_audit_case(&prompt, 6, FreezeFault::FailCommit);
     assert!(r3.is_err());
     assert_eq!(err_commit.ws.working_set_freeze_depth(), 0);
+}
+
+struct MockDraftBackend<'a> {
+    target: MockTarget,
+    ctrl: ExternalDraftControl<'a>,
+    first_tok: i32,
+    before_calls: usize,
+    after_calls: usize,
+    complete_early: Option<bool>,
+}
+
+impl SpecSession for MockDraftBackend<'_> {
+    fn max_ctx(&self) -> usize {
+        self.target.max_ctx()
+    }
+    fn draft_round(
+        &mut self,
+        ctx: &mut DraftRoundCtx<'_, '_, '_>,
+    ) -> Result<Option<DraftedBurst>, EngineError> {
+        let max_k = 3.min(self.target.max_ctx().saturating_sub(ctx.cur_pos + 1));
+        let (k, _) = match self.ctrl.plan_or_lookup(ctx, max_k, false) {
+            None => return Ok(None),
+            Some(Ok(hit)) => return Ok(Some(hit)),
+            Some(Err(plan)) => plan,
+        };
+        let mut prev = ctx.cur_tok;
+        for step in 0..k {
+            let (mut vals, mut ids) = ([0.0f32; LM_VERIFY_TOPK], [0i32; LM_VERIFY_TOPK]);
+            self.target
+                .fill_topk_row(prev, ctx.cur_pos + step, &mut vals, &mut ids);
+            let (tok, _) = self.ctrl.sample_topk_step(ctx, step, &vals, &ids);
+            ctx.batch[step + 1] = tok;
+            prev = tok;
+        }
+        Ok(Some(DraftedBurst {
+            k,
+            planned_k: k,
+            used_lookup: false,
+        }))
+    }
+    fn verify_batch(
+        &mut self,
+        batch: &[i32],
+        pos: usize,
+        greedy: bool,
+        vvals: &mut [f32],
+        vids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        self.target
+            .verify_batch_topk(batch, pos, greedy, vvals, vids)
+    }
+    fn commit_or_rollback(
+        &mut self,
+        commit: &VerifyCommit<'_>,
+    ) -> Result<CommitAccounting, EngineError> {
+        self.target
+            .commit_or_rollback(commit.pos_before, commit.emitted_tokens.len(), commit.k)?;
+        Ok(CommitAccounting::VerifyAll)
+    }
+    fn decode_target_only_step(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        sampler: Option<&mut TokenSampler>,
+        recent: &[i32],
+    ) -> Result<i32, EngineError> {
+        decode_target_only(sampler, recent, |w| self.target.decode_one(cur_tok, pos, w))
+    }
+    fn on_spec_round_complete(&mut self, report: &RoundReport, stats: &mut SpeculativeStats) {
+        self.ctrl.observe_round(report, stats);
+    }
+    fn on_target_only_step(&mut self, ms: f64, _: i32, _: usize, _: &mut SpeculativeStats) {
+        self.ctrl.observe_ordinary(ms);
+    }
+}
+
+impl DraftBackend for MockDraftBackend<'_> {
+    fn prefill(
+        &mut self,
+        _req: &DraftRunReq<'_>,
+        _max_gen: usize,
+        _coupled: Option<&mut CoupledSampler>,
+        _sampler: Option<&mut TokenSampler>,
+        _recent: &mut Vec<i32>,
+    ) -> Result<DraftPrefillOutcome, EngineError> {
+        Ok(DraftPrefillOutcome {
+            cur_tok: self.first_tok,
+            cache_tier: 1,
+            cached_tokens: 2,
+            restore_ms: 0.25,
+            prefill_ms: 1.5,
+        })
+    }
+    fn before_decode_loop(&mut self, _req: &DraftRunReq<'_>) -> Result<(), EngineError> {
+        self.before_calls += 1;
+        Ok(())
+    }
+    fn after_decode_loop(&mut self) -> Result<(), EngineError> {
+        self.after_calls += 1;
+        Ok(())
+    }
+    fn on_complete(
+        &mut self,
+        _req: &DraftRunReq<'_>,
+        _gen: &[i32],
+        stats: &mut SpeculativeStats,
+        early: bool,
+    ) {
+        self.complete_early = Some(early);
+        self.ctrl.finish_stats(stats, early);
+    }
+}
+
+fn yielded_cursor(outcome: CustomSpecRunOutcome) -> Option<(i32, usize)> {
+    match outcome {
+        CustomSpecRunOutcome::Yielded(c) => Some((c.cur_tok, c.cur_pos)),
+        CustomSpecRunOutcome::Finished(_) => None,
+    }
+}
+
+#[test]
+fn draft_backend_orchestrates_early_exit_yield_and_completion_hooks() {
+    let prompt = [3, 11, 19, 27];
+    let expected = greedy_baseline_tokens(&prompt, 42, 8);
+    let plan = PromptCachePlan::default();
+    let cfg = SpecDecodeConfig {
+        draft_k: 3,
+        adaptive_k: AdaptiveKMode::Off,
+        ..SpecDecodeConfig::default()
+    };
+    let req = DraftRunReq {
+        prompt_ids: &prompt,
+        cache_plan: &plan,
+        stops: StopTokens::new(-1, &[]),
+        sampling: &SamplingParams::greedy(),
+    };
+
+    // 1. Early exit on `max_gen == 1` skips decode loop and invokes `on_complete(early = true)`.
+    let mut ak1 = AdaptiveKController::new(AdaptiveKConfig::for_draft_k(cfg.adaptive_k, 3, 4));
+    let mut b1 = MockDraftBackend {
+        target: MockTarget::new(128, 64, &prompt),
+        ctrl: ExternalDraftControl::new(&mut ak1, &cfg, 3, 0),
+        first_tok: 42,
+        before_calls: 0,
+        after_calls: 0,
+        complete_early: None,
+    };
+    let out1 = run_draft_backend(&mut b1, &mut SpecIndexes::disabled(), &req, 1, &mut |_| {
+        true
+    })
+    .unwrap();
+    assert_eq!(out1.generated, vec![42]);
+    assert_eq!((out1.cache_tier, out1.cached_tokens), (1, 2));
+    assert_eq!(
+        (b1.before_calls, b1.after_calls, b1.complete_early),
+        (0, 0, Some(true))
+    );
+
+    // 2. Yield on first loop check returns `Yielded` continuation without calling `on_complete`.
+    let mut ak2 = AdaptiveKController::new(AdaptiveKConfig::for_draft_k(cfg.adaptive_k, 3, 4));
+    let mut b2 = MockDraftBackend {
+        target: MockTarget::new(128, 64, &prompt),
+        ctrl: ExternalDraftControl::new(&mut ak2, &cfg, 3, 0),
+        first_tok: 42,
+        before_calls: 0,
+        after_calls: 0,
+        complete_early: None,
+    };
+    let res2 = run_draft_backend_interruptible(
+        &mut b2,
+        &mut SpecIndexes::disabled(),
+        &req,
+        expected.len(),
+        &mut |_| true,
+        &mut || true,
+    )
+    .unwrap();
+    assert_eq!(yielded_cursor(res2), Some((42, prompt.len())));
+    assert_eq!(
+        (b2.before_calls, b2.after_calls, b2.complete_early),
+        (1, 1, None)
+    );
+
+    // 3. Full run matches greedy baseline and populates adaptive `k_choice_counts`.
+    let mut ak3 = AdaptiveKController::new(AdaptiveKConfig::for_draft_k(cfg.adaptive_k, 3, 4));
+    let mut b3 = MockDraftBackend {
+        target: MockTarget::new(128, 64, &prompt),
+        ctrl: ExternalDraftControl::new(&mut ak3, &cfg, 3, 0),
+        first_tok: 42,
+        before_calls: 0,
+        after_calls: 0,
+        complete_early: None,
+    };
+    let out3 = run_draft_backend(
+        &mut b3,
+        &mut SpecIndexes::disabled(),
+        &req,
+        expected.len(),
+        &mut |_| true,
+    )
+    .unwrap();
+    assert_eq!(out3.generated, expected);
+    assert!(out3.stats.k_choice_counts[3] > 0);
+    assert_eq!(
+        (b3.before_calls, b3.after_calls, b3.complete_early),
+        (1, 1, Some(false))
+    );
 }

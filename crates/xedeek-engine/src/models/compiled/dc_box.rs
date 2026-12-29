@@ -7,13 +7,14 @@ use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_cpu_moe::dc_box::DcBoxScores;
 use xedeek_l0::{DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 
-use crate::kv::dc_box::working_set::step_freeze_depth;
-use crate::kv::dc_box::{
-    compact_sparse_page_table, select_pages_dual_channel, ColdBlockKey, ColdBlockRequest,
-    DcBoxColdArchive, DcBoxConfig, DcBoxIndex, DcBoxPageGeometry, PreIoReadPlan,
+use crate::kv::cold_store::{
+    ColdBlockKey, ColdBlockRequest, ColdBlockStore, ColdPageGeometry, PreIoReadPlan,
 };
-use crate::kv::tiered::qsa_cold_pool::validate_zero_host_spill_dir;
-use crate::kv::KV_PAGE_TOKENS;
+use crate::kv::dc_box::{
+    compact_sparse_page_table, select_pages_dual_channel, DcBoxConfig, DcBoxIndex,
+};
+use crate::kv::working_set::step_freeze_depth;
+use crate::kv::{validate_zero_host_spill_dir, KV_PAGE_TOKENS};
 use crate::EngineError;
 
 use super::{args, CompiledLoadOptions};
@@ -79,7 +80,7 @@ pub struct CompiledDcBoxState {
     zero_host_kv: bool,
     vram_hot_pages: usize,
     pub(crate) index: DcBoxIndex,
-    pub(crate) cold_archive: Option<DcBoxColdArchive>,
+    pub(crate) cold_archive: Option<ColdBlockStore>,
     num_visits: usize,
     max_slots: usize,
     sparse_pts: Vec<(DeviceBuffer, PinnedHostBuffer)>,
@@ -112,17 +113,17 @@ impl CompiledDcBoxState {
                     ))
                 })
                 .collect::<Result<_, _>>()?;
-            let g = args!(DcBoxPageGeometry::Gqa; kv_quant: kv_q, num_kv_heads: n_kv, head_dim: hd);
+            let g = args!(ColdPageGeometry::Gqa; kv_quant: kv_q, num_kv_heads: n_kv, head_dim: hd);
             (DcBoxIndex::new_gqa(nv, n_kv, hd, mp)?, g, pts)
         } else {
             (
                 DcBoxIndex::new_mla(nv, mp)?,
-                DcBoxPageGeometry::MlaAbsorbed,
+                ColdPageGeometry::MlaAbsorbed,
                 Vec::new(),
             )
         };
         let cold_archive = spill_root
-            .map(|r| DcBoxColdArchive::new_temp(r, geom, mp))
+            .map(|r| ColdBlockStore::new_temp(r, geom, mp))
             .transpose()?;
         let hot_p = if zero_host_kv {
             cfg.max_selected_pages().min(mp).max(1)
@@ -177,7 +178,6 @@ impl CompiledDcBoxState {
 
     pub(crate) fn truncate_and_clear(&mut self, valid_tokens: usize) {
         let keep_pages = valid_tokens.div_ceil(KV_PAGE_TOKENS);
-        self.index.truncate_to_tokens(valid_tokens);
         self.active.fill(None);
         for sel in &mut self.frozen_selected {
             sel.retain(|&p| p < keep_pages);

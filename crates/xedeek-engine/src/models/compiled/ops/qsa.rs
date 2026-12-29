@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use crate::kv::mflashkv::MFlashKvOverlay;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{AttnGateType, ModelConfig};
-use xedeek_hf::mflashkv::MFlashKvOverlay;
 use xedeek_l0::{
     AttnKernels, ComputeSink, DevBufMut, DeviceArena, DeviceBuffer, Event, ImmediateList,
     KernelCatalog, L0Result, PagedKvBufs, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams,

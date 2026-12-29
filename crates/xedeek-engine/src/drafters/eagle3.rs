@@ -11,12 +11,26 @@ use xedeek_l0::{
     PinnedHostBuffer, TypedResidual, TypedW4a16LinearArgs, W4a16Kernels,
 };
 
+use xedeek_runtime::api::GenerateRequest;
+use xedeek_runtime::sampler::TokenSampler;
+
 use crate::arena_upload::{define_arena_workspace, run_two_pass, ArenaLayout};
-use crate::causal_target::{rmsnorm_f16_typed, DevSlice};
+use crate::causal_target::{
+    rmsnorm_f16_typed, CustomSpecOutput, DevSlice, SpecDecodeConfig, SpeculativeStats,
+};
 use crate::kv::paged::{PagedKvConfig, PagedKvDevice};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::lm_head::{LmHeadDevice, LM_VERIFY_TOPK};
 use crate::model_loader::{stage_embed_to_dev, upload_rope_tables_buf, DenseMlpWeights, QkvWeight};
+use crate::policy::{
+    dflash2_step_concentration, topk_softmax_prob, topk_token_unary_prob, AdaptiveKConfig,
+    AdaptiveKController, ChainLookupIndex, PromptLookupIndex,
+};
+use crate::spec_driver::{
+    run_draft_backend, sample_or_argmax, CommitAccounting, CoupledSampler, DraftBackend,
+    DraftPrefillOutcome, DraftRoundCtx, DraftRunReq, DraftedBurst, ExternalDraftControl,
+    RoundReport, SpecIndexes, SpecSession, VerifyCommit,
+};
 use crate::EngineError;
 
 pub(crate) const EAGLE_CHUNK_M: usize = 256;
@@ -950,5 +964,341 @@ fn allocate_eagle3_workspace(
             d_attn_out: EAGLE_CHUNK_M * q_dim * 2,
             d_mlp_mid: EAGLE_CHUNK_M * inter * 2,
         },
+    )
+}
+
+/// Prefill output returned by [`Eagle3Target::eagle3_prefill`].
+pub(crate) struct Eagle3PrefillResult {
+    pub(crate) cur_tok: i32,
+    pub(crate) logits_opt: Option<Vec<f32>>,
+    pub(crate) cached_tokens: usize,
+    pub(crate) restore_ms: f64,
+    pub(crate) prefill_ms: f64,
+}
+
+/// Target verifier interface decoupled from concrete model runners for [`run_eagle3_speculative`].
+pub(crate) trait Eagle3Target {
+    fn eagle3_max_ctx(&self) -> usize;
+    fn eagle3_exec(&mut self) -> Result<Eagle3Exec<'_>, EngineError>;
+    fn eagle3_truncate_kv(&mut self, pos: usize);
+    fn eagle3_prefill(
+        &mut self,
+        eagle: &mut Eagle3Drafter,
+        prompt_ids: &[i32],
+        aux_layers: &[u32],
+        greedy: bool,
+    ) -> Result<Eagle3PrefillResult, EngineError>;
+    fn eagle3_verify_batch_topk64(
+        &mut self,
+        batch: &[i32],
+        pos: usize,
+        aux_layers: &[u32],
+        vvals: &mut [f32],
+        vids: &mut [i32],
+    ) -> Result<u64, EngineError>;
+    fn eagle3_decode_one(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        want_logits: bool,
+    ) -> Result<(i32, Option<Vec<f32>>), EngineError>;
+    fn eagle3_set_working_set_frozen(&mut self, _frozen: bool) {}
+}
+
+struct Eagle3Backend<'a, T: Eagle3Target> {
+    target: &'a mut T,
+    eagle: &'a mut Eagle3Drafter,
+    aux_layers: &'a [u32],
+    max_ctx: usize,
+    ctrl: ExternalDraftControl<'a>,
+    eagle_kv_pos: usize,
+    aux_in_queue: usize,
+    history: Vec<i32>,
+    dvals: [f32; LM_VERIFY_TOPK],
+    dids: [i32; LM_VERIFY_TOPK],
+    last_aux_addr: u64,
+}
+
+impl<T: Eagle3Target> Eagle3Backend<'_, T> {
+    fn pick_draft_token(
+        &mut self,
+        ctx: &mut DraftRoundCtx<'_, '_, '_>,
+        step: usize,
+        survival: &mut f32,
+    ) -> bool {
+        let cutoff = self.ctrl.cutoff();
+        if ctx.is_greedy() {
+            if cutoff > 0.0 {
+                *survival *= topk_softmax_prob(&self.dvals, 0);
+                if step >= 1 && *survival < cutoff {
+                    return false;
+                }
+            }
+            ctx.batch[step + 1] = self.dids[0];
+            return true;
+        }
+        let (d_tok, _) = self
+            .ctrl
+            .sample_topk_step(ctx, step, &self.dvals, &self.dids);
+        if step >= 1
+            && cutoff > 0.0
+            && *survival * dflash2_step_concentration(&self.dvals, &self.dids, &ctx.ddists[step])
+                < cutoff
+        {
+            return false;
+        }
+        ctx.batch[step + 1] = d_tok;
+        if cutoff > 0.0 {
+            *survival *= topk_token_unary_prob(&self.dvals, &self.dids, d_tok).clamp(0.0, 1.0);
+        }
+        true
+    }
+}
+
+impl<T: Eagle3Target> SpecSession for Eagle3Backend<'_, T> {
+    #[inline]
+    fn max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+
+    fn draft_round(
+        &mut self,
+        ctx: &mut DraftRoundCtx<'_, '_, '_>,
+    ) -> Result<Option<DraftedBurst>, EngineError> {
+        let max_k = 7.min(self.max_ctx.saturating_sub(ctx.cur_pos + 1));
+        let (k_plan, max_rem) = match self.ctrl.plan_or_lookup(ctx, max_k, true) {
+            None => return Ok(None),
+            Some(Ok(hit)) => return Ok(Some(hit)),
+            Some(Err(plan)) => plan,
+        };
+        if self.aux_in_queue > 8 {
+            let flush_n = self.aux_in_queue - 1;
+            let mut exec = self.target.eagle3_exec()?;
+            self.eagle.flush_aux_queue(
+                &mut exec,
+                &self.history[self.eagle_kv_pos + 1..self.eagle_kv_pos + 1 + flush_n],
+                self.eagle_kv_pos,
+                true,
+            )?;
+            (self.eagle_kv_pos, self.aux_in_queue) = (self.eagle_kv_pos + flush_n, 1);
+        }
+        let n_pending = ctx.cur_pos - self.eagle_kv_pos;
+        self.ctrl.copy_recent(ctx.recent);
+        let (mut survival, mut actual_k) = (1.0f32, 0usize);
+        for s in 0..k_plan {
+            let mut exec = self.target.eagle3_exec()?;
+            let out = (&mut self.dvals, &mut self.dids);
+            if s == 0 {
+                self.eagle.draft_step_from_queue(
+                    &mut exec,
+                    &self.history[self.eagle_kv_pos + 1..self.eagle_kv_pos + 1 + n_pending],
+                    self.eagle_kv_pos,
+                    k_plan > 1,
+                    out,
+                )?;
+                (self.eagle_kv_pos, self.aux_in_queue) = (self.eagle_kv_pos + n_pending, 0);
+            } else {
+                self.eagle.draft_step_next(
+                    &mut exec,
+                    ctx.batch[s],
+                    ctx.cur_pos + s - 1,
+                    s + 1 < k_plan,
+                    out,
+                )?;
+            }
+            if !self.pick_draft_token(ctx, s, &mut survival) {
+                break;
+            }
+            actual_k = s + 1;
+        }
+        let k = ctx
+            .idx
+            .extend_chain(actual_k, max_rem, ctx.batch, ctx.ddists, ctx.is_greedy());
+        Ok(Some(DraftedBurst {
+            k,
+            planned_k: k,
+            used_lookup: false,
+        }))
+    }
+
+    fn verify_batch(
+        &mut self,
+        batch: &[i32],
+        pos: usize,
+        _greedy: bool,
+        vvals: &mut [f32],
+        vids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        self.last_aux_addr =
+            self.target
+                .eagle3_verify_batch_topk64(batch, pos, self.aux_layers, vvals, vids)?;
+        Ok(())
+    }
+
+    fn commit_or_rollback(
+        &mut self,
+        commit: &VerifyCommit<'_>,
+    ) -> Result<CommitAccounting, EngineError> {
+        self.history.extend_from_slice(commit.emitted_tokens);
+        let emitted = commit.emitted_tokens.len();
+        if emitted > 0 {
+            self.target.eagle3_truncate_kv(commit.pos_before + emitted);
+            if !commit.used_lookup {
+                self.eagle.truncate_kv(commit.pos_before);
+                (self.eagle_kv_pos, self.aux_in_queue) = (commit.pos_before, 0);
+            }
+            if self.aux_in_queue + emitted > EAGLE_AUX_QUEUE_CAP {
+                let mut exec = self.target.eagle3_exec()?;
+                self.eagle.flush_aux_queue(
+                    &mut exec,
+                    &self.history[self.eagle_kv_pos + 1..self.eagle_kv_pos + 1 + self.aux_in_queue],
+                    self.eagle_kv_pos,
+                    false,
+                )?;
+                (self.eagle_kv_pos, self.aux_in_queue) = (self.eagle_kv_pos + self.aux_in_queue, 0);
+            }
+            let exec = self.target.eagle3_exec()?;
+            self.eagle.push_aux_to_queue(
+                exec.catalog,
+                exec.list,
+                self.last_aux_addr,
+                emitted,
+                self.aux_in_queue,
+            )?;
+            self.aux_in_queue += emitted;
+        }
+        Ok(CommitAccounting::VerifyAll)
+    }
+
+    fn decode_target_only_step(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        sampler: Option<&mut TokenSampler>,
+        recent: &[i32],
+    ) -> Result<i32, EngineError> {
+        let (nt, nl) = self
+            .target
+            .eagle3_decode_one(cur_tok, pos, sampler.is_some())?;
+        Ok(sample_or_argmax(sampler, nt, nl, recent))
+    }
+
+    fn decode_target_only_coupled(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        coupled: &mut CoupledSampler,
+    ) -> Result<i32, EngineError> {
+        let (nt, nl) = self.target.eagle3_decode_one(cur_tok, pos, true)?;
+        Ok(nl.map_or(nt, |mut l| coupled.sample_full_logits(pos, &mut l)))
+    }
+
+    fn on_spec_round_complete(&mut self, report: &RoundReport, stats: &mut SpeculativeStats) {
+        self.ctrl.observe_round(report, stats);
+    }
+
+    fn on_target_only_step(
+        &mut self,
+        step_ms: f64,
+        emitted_tok: i32,
+        _pos_after: usize,
+        _stats: &mut SpeculativeStats,
+    ) {
+        self.ctrl.observe_ordinary(step_ms);
+        self.history.push(emitted_tok);
+    }
+
+    fn set_working_set_frozen(&mut self, frozen: bool) {
+        self.target.eagle3_set_working_set_frozen(frozen);
+    }
+}
+
+impl<T: Eagle3Target> DraftBackend for Eagle3Backend<'_, T> {
+    fn prefill(
+        &mut self,
+        req: &DraftRunReq<'_>,
+        _max_gen: usize,
+        coupled: Option<&mut CoupledSampler>,
+        _sampler: Option<&mut TokenSampler>,
+        recent: &mut Vec<i32>,
+    ) -> Result<DraftPrefillOutcome, EngineError> {
+        let prompt_ids = req.prompt_ids;
+        let pf = self.target.eagle3_prefill(
+            self.eagle,
+            prompt_ids,
+            self.aux_layers,
+            req.sampling.is_pure_greedy(),
+        )?;
+        let cur_tok = match (coupled, pf.logits_opt) {
+            (Some(c), Some(mut l)) => {
+                let t = c.sample_full_logits(prompt_ids.len().saturating_sub(1), &mut l);
+                recent.push(t);
+                t
+            }
+            _ => pf.cur_tok,
+        };
+        self.history.clear();
+        self.history.reserve(prompt_ids.len() + 1);
+        self.history.extend_from_slice(prompt_ids);
+        self.history.push(cur_tok);
+        (self.eagle_kv_pos, self.aux_in_queue) = (prompt_ids.len() - 1, 1);
+        Ok(DraftPrefillOutcome {
+            cur_tok,
+            cache_tier: if pf.cached_tokens > 0 { 2 } else { 0 },
+            cached_tokens: pf.cached_tokens,
+            restore_ms: pf.restore_ms,
+            prefill_ms: pf.prefill_ms,
+        })
+    }
+
+    fn on_complete(
+        &mut self,
+        _req: &DraftRunReq<'_>,
+        _generated: &[i32],
+        stats: &mut SpeculativeStats,
+        early_exit: bool,
+    ) {
+        self.ctrl.finish_stats(stats, early_exit);
+    }
+}
+
+pub(crate) fn run_eagle3_speculative<T: Eagle3Target>(
+    target: &mut T,
+    eagle: &mut Eagle3Drafter,
+    cfg: SpecDecodeConfig,
+    req: &GenerateRequest,
+    max_gen: usize,
+    on_batch: &mut dyn FnMut(&[i32]) -> bool,
+) -> Result<CustomSpecOutput, EngineError> {
+    let aux_layers = eagle.aux_layer_ids();
+    let max_ctx = target.eagle3_max_ctx().min(eagle.max_ctx);
+    let mut adaptive =
+        AdaptiveKController::new(AdaptiveKConfig::for_draft_k(cfg.adaptive_k, cfg.draft_k, 8));
+    let mut backend = Eagle3Backend {
+        target,
+        eagle,
+        aux_layers: &aux_layers,
+        max_ctx,
+        ctrl: ExternalDraftControl::new(
+            &mut adaptive,
+            &cfg,
+            cfg.draft_k.min(7),
+            req.sampling.penalty_window,
+        ),
+        eagle_kv_pos: 0,
+        aux_in_queue: 1,
+        history: Vec::new(),
+        dvals: [0.0f32; LM_VERIFY_TOPK],
+        dids: [0i32; LM_VERIFY_TOPK],
+        last_aux_addr: 0,
+    };
+    let (mut lookup, mut chain) = (PromptLookupIndex::new(), ChainLookupIndex::new());
+    let mut idx = SpecIndexes::new(&mut lookup, &mut chain, &cfg);
+    run_draft_backend(
+        &mut backend,
+        &mut idx,
+        &DraftRunReq::from_generate(req),
+        max_gen,
+        on_batch,
     )
 }

@@ -1,4 +1,4 @@
-//! Runtime execution for native Qwen4 MTP (`NEXTN`) speculative drafting (`k=1..=3`).
+//! Runtime execution for embedded 1-layer DHC-4 MTP (`NEXTN`) speculative drafting (`k=1..=3`).
 
 use std::path::Path;
 
@@ -30,7 +30,7 @@ pub(crate) enum MtpTargetHcSrc {
     SelfRow,
 }
 
-/// Maximum autoregressive speculative draft steps per round for native Qwen4 MTP (`M = k + 1 <= 4`).
+/// Maximum autoregressive speculative draft steps per round for embedded MTP (`M = k + 1 <= 4`).
 pub(crate) const MTP_MAX_DRAFT_K: usize = 3;
 /// Number of rounds to keep using Target's resident full-vocab LM head after observing an OOV token.
 pub(crate) const MTP_OOV_FALLBACK_ROUNDS: u8 = 4;
@@ -90,11 +90,8 @@ impl MtpVocabFallback {
 /// LM-head readout mode for a single MTP draft step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MtpReadoutMode {
-    /// Fast GPU argmax only (no top-1 probability needed; fixed-`k` greedy).
     GreedyArgmax,
-    /// Greedy argmax plus top-1 softmax probability via 32-WG 2-stage GPU Top-16 (dynamic MTP K).
     GreedyWithProb,
-    /// Full Top-64 logits + token IDs for stochastic Leviathan sampling.
     TopK64,
 }
 
@@ -103,8 +100,8 @@ pub(crate) enum MtpDraftOutput {
     TopK64(Box<([f32; GPU_VERIFY_TOPK], [i32; GPU_VERIFY_TOPK])>),
 }
 
-/// Native Qwen4 MTP (`NEXTN`) drafter running 100% resident on Target's `L0Runtime`.
-pub struct Qwen4MtpRunner {
+/// Embedded 1-layer DHC-4 MTP (`NEXTN`) drafter running 100% resident on Target's `L0Runtime`.
+pub(crate) struct EmbeddedMtpRunner {
     cfg: ModelConfig,
     w: MtpDeviceWeights,
     s: MtpScratch,
@@ -116,9 +113,9 @@ pub struct Qwen4MtpRunner {
     vocab_fallback: MtpVocabFallback,
 }
 
-impl Qwen4MtpRunner {
-    /// Loads Qwen4 Native MTP weights directly from `mtp_dir` into `model`'s `L0Context`.
-    pub fn load_for_model(
+impl EmbeddedMtpRunner {
+    /// Loads embedded MTP weights directly from `mtp_dir` into `model`'s `L0Context`.
+    pub(crate) fn load_for_model(
         model: &mut CompiledEngine,
         mtp_dir: impl AsRef<Path>,
         max_ctx: usize,
@@ -151,60 +148,43 @@ impl Qwen4MtpRunner {
         })
     }
 
-    /// Current number of tokens written into MTP's 1-layer QSA KV cache.
-    #[must_use]
-    pub const fn kv_len(&self) -> usize {
+    pub(super) const fn kv_len(&self) -> usize {
         self.kv_len
     }
 
-    /// Rolls back MTP's local QSA KV cache length to `new_len`.
-    pub fn truncate_kv(&mut self, new_len: usize) {
+    pub(super) fn truncate_kv(&mut self, new_len: usize) {
         self.kv_len = self.kv_len.min(new_len);
     }
 
-    /// Returns `true` if `tok` is within Target vocabulary bounds.
-    #[must_use]
-    pub fn is_valid_draft_token(&self, tok: i32) -> bool {
+    pub(super) const fn vram_bytes(&self) -> u64 {
+        self.vram_bytes
+    }
+
+    pub(super) const fn has_pending_hc(&self) -> bool {
+        self.has_pending_hc
+    }
+
+    pub(super) fn is_valid_draft_token(&self, tok: i32) -> bool {
         tok >= 0 && (tok as usize) < (self.cfg.vocab_size as usize)
     }
 
-    /// Updates OOV fallback state after Target commits `committed_toks`.
-    pub fn observe_target_tokens(&mut self, committed_toks: &[i32]) {
+    pub(super) fn observe_target_tokens(&mut self, committed_toks: &[i32]) {
         self.vocab_fallback
             .observe_target_tokens(&self.w.vocab_map, committed_toks);
     }
 
-    /// Remaining local KV token slots before MTP's 1-layer QSA cache reaches capacity.
-    #[must_use]
-    pub const fn remaining_ctx(&self) -> usize {
+    pub(super) const fn remaining_ctx(&self) -> usize {
         self.max_ctx.saturating_sub(self.kv_len)
     }
 
-    /// Total GPU VRAM bytes allocated by MTP (weights + 1L KV + scratch).
-    #[must_use]
-    pub const fn vram_bytes(&self) -> u64 {
-        self.vram_bytes
-    }
-
-    /// Returns `true` if `s.d.last_target_hc` holds a pending target hidden state.
-    #[must_use]
-    pub const fn has_pending_hc(&self) -> bool {
-        self.has_pending_hc
-    }
-
-    /// Resets MTP KV state for a fresh sequence starting at global position `kv_base_pos`.
-    pub fn reset_context(&mut self, kv_base_pos: usize) {
-        self.reset_kv_for_bypass(kv_base_pos);
-        self.vocab_fallback.reset();
-    }
-
-    /// Resets MTP's local QSA KV cache after a `k = 0` bypass step while preserving OOV fallback state.
-    pub(crate) fn reset_kv_for_bypass(&mut self, _kv_base_pos: usize) {
+    pub(super) fn reset_context(&mut self, keep_oov: bool) {
         (self.kv_len, self.last_out_row, self.has_pending_hc) = (0, 0, false);
+        if !keep_oov {
+            self.vocab_fallback.reset();
+        }
     }
 
-    /// Saves a single `[1, 8192]` FP16 `target_hc_hidden` slice from `model.ws.d_xhc` at `row_idx`.
-    pub fn save_last_target_hc(
+    pub(crate) fn save_last_target_hc(
         &mut self,
         model: &mut CompiledEngine,
         row_idx: usize,
@@ -225,8 +205,7 @@ impl Qwen4MtpRunner {
         Ok(())
     }
 
-    /// Feeds `toks` paired with `hc` (from `model.ws_arena`) into MTP's 1-layer QSA KV cache (no LM head).
-    pub fn prefill_context(
+    pub(crate) fn prefill_context(
         &mut self,
         model: &mut CompiledEngine,
         toks: &[i32],
@@ -240,8 +219,7 @@ impl Qwen4MtpRunner {
         Ok(())
     }
 
-    /// Feeds the previously saved `last_target_hc` paired with `next_tok` into MTP KV (no LM head).
-    pub fn feed_pending_hc(
+    pub(crate) fn feed_pending_hc(
         &mut self,
         model: &mut CompiledEngine,
         next_tok: i32,
@@ -252,7 +230,6 @@ impl Qwen4MtpRunner {
         Ok(())
     }
 
-    /// Runs one MTP draft chunk from `ModelWs`, `Pending`, or `SelfRow` and returns LM-head output.
     pub(crate) fn draft(
         &mut self,
         model: &mut CompiledEngine,
@@ -273,7 +250,6 @@ impl Qwen4MtpRunner {
                 }
             }
             MtpTargetHcSrc::ModelWs(_) => self.has_pending_hc = false,
-            // Safe to alias `x_hc`: `embed_and_fuse_chunk_input` writes `hc_norm8k` before `x_hc`.
             MtpTargetHcSrc::SelfRow => {}
         }
         self.forward_chunk(model, toks, src, Some(readout))?
@@ -315,7 +291,6 @@ impl Qwen4MtpRunner {
                 &[],
             )?;
         }
-        // Safe to reuse `d.embed` for `fc_embed` output once RMSNorm has written `d.embed_norm`.
         w.fc[0].linear_f16(cat, list, wa, sa, (d.embed_norm, d.embed), mi)?;
         let hc_n = m * 4 * h;
         {
@@ -452,7 +427,6 @@ impl Qwen4MtpRunner {
         self.run_mtp_moe(model, m)?;
         self.last_out_row = m - 1;
         let Some(readout) = readout else {
-            // Ensure async H2D from `h_embed_stage` / `h_y_cpu` completes before the next prefill subchunk rewrites them.
             model.mtp_host().runtime.compute()?.synchronize()?;
             return Ok(None);
         };
@@ -525,7 +499,6 @@ impl Qwen4MtpRunner {
         let (cat, ws, list, d) = (h.catalog, h.ws, h.runtime.compute()?, self.s.d);
         match readout {
             MtpReadoutMode::GreedyWithProb => {
-                // 32-WG 2-stage Top-16 kernel (with on-GPU vocab mapping) avoids 1-WG Top-64 tail latency on `m = 1`.
                 let a = Dflash2TopkCandidatesArgs {
                     is_f16: true,
                     logits,
@@ -618,7 +591,6 @@ impl Qwen4MtpRunner {
                 self.s.d.batch_routed_pack.addr(),
                 self.s.d.batch_meta.addr(),
             );
-            // MTP writes directly into `ws.d_moe_out` (`residual_add: None`, `fuse_hc: false`) before HC inject.
             return dispatch_resident_dhc_moe(
                 (h.catalog, &self.cfg, &self.w.weight_arena, h.ws_arena, &ws),
                 h.runtime.compute()?,

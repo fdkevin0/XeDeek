@@ -1,9 +1,10 @@
 use super::*;
 use crate::models::compiled::CompiledLoadOptions;
 use crate::policy::{SpecGateState, SpecRuntimeGateConfig};
+use crate::spec_driver::initial_recent;
 use std::path::PathBuf;
 
-struct OfflineQwen4MtpHarness {
+struct OfflineMtpHarness {
     vocab: usize,
     max_ctx: usize,
     draft_bias: f32,
@@ -15,7 +16,7 @@ struct OfflineQwen4MtpHarness {
     bypass_calls: usize,
 }
 
-impl OfflineQwen4MtpHarness {
+impl OfflineMtpHarness {
     fn new(
         vocab: usize,
         draft_bias: f32,
@@ -75,7 +76,7 @@ impl OfflineQwen4MtpHarness {
     }
 }
 
-impl SpecSession for OfflineQwen4MtpHarness {
+impl SpecSession for OfflineMtpHarness {
     fn max_ctx(&self) -> usize {
         self.max_ctx
     }
@@ -218,7 +219,7 @@ fn target_only_coupled_seq(
     max_gen: usize,
     sampling: &SamplingParams,
 ) -> Vec<i32> {
-    let probe = OfflineQwen4MtpHarness::new(
+    let probe = OfflineMtpHarness::new(
         vocab,
         0.0,
         MtpAdaptiveKController::new(AdaptiveKMode::Off, 1),
@@ -240,8 +241,8 @@ fn target_only_coupled_seq(
     out
 }
 
-fn run_qwen4_harness_split(
-    harness: &mut OfflineQwen4MtpHarness,
+fn run_mtp_harness_split(
+    harness: &mut OfflineMtpHarness,
     prompt: &[i32],
     first_tok: i32,
     max_gen: usize,
@@ -294,7 +295,7 @@ fn run_qwen4_harness_split(
 }
 
 #[test]
-fn qwen4_mtp_coupled_sampling_parity_across_yield_resume_and_gate_circuit_break() {
+fn embedded_mtp_coupled_sampling_parity_across_yield_resume_and_gate_circuit_break() {
     let (vocab, prompt, first_tok, max_gen) = (128, [4, 9, 15, 22, 31], 17, 26);
     let sampling = SamplingParams {
         temperature: 1.15,
@@ -307,14 +308,14 @@ fn qwen4_mtp_coupled_sampling_parity_across_yield_resume_and_gate_circuit_break(
     };
     let baseline = target_only_coupled_seq(vocab, &prompt, first_tok, max_gen, &sampling);
 
-    let mut h_yield = OfflineQwen4MtpHarness::new(
+    let mut h_yield = OfflineMtpHarness::new(
         vocab,
         0.35,
         MtpAdaptiveKController::new(AdaptiveKMode::Off, 3),
         (0.85, 9.35, 7.65),
     );
     let (gen_yield, stats_yield) =
-        run_qwen4_harness_split(&mut h_yield, &prompt, first_tok, max_gen, &sampling, 2);
+        run_mtp_harness_split(&mut h_yield, &prompt, first_tok, max_gen, &sampling, 2);
     assert_eq!(gen_yield, baseline);
     assert!(stats_yield.total_draft_accepted > 0);
 
@@ -330,9 +331,9 @@ fn qwen4_mtp_coupled_sampling_parity_across_yield_resume_and_gate_circuit_break(
             ..SpecRuntimeGateConfig::default()
         },
     );
-    let mut h_trip = OfflineQwen4MtpHarness::new(vocab, 8.0, gate_ctrl, (1.5, 16.0, 7.65));
+    let mut h_trip = OfflineMtpHarness::new(vocab, 8.0, gate_ctrl, (1.5, 16.0, 7.65));
     let (gen_trip, stats_trip) =
-        run_qwen4_harness_split(&mut h_trip, &prompt, first_tok, max_gen, &sampling, 0);
+        run_mtp_harness_split(&mut h_trip, &prompt, first_tok, max_gen, &sampling, 0);
     assert_eq!(gen_trip, baseline);
     assert!(h_trip.bypass_calls >= 4);
     assert!(stats_trip.k_choice_counts[0] >= 4);
@@ -342,26 +343,26 @@ fn qwen4_mtp_coupled_sampling_parity_across_yield_resume_and_gate_circuit_break(
     ));
 
     let greedy = SamplingParams::greedy();
-    let mut h_greedy_off = OfflineQwen4MtpHarness::new(
+    let mut h_greedy_off = OfflineMtpHarness::new(
         vocab,
         0.0,
         MtpAdaptiveKController::new(AdaptiveKMode::Off, 3),
         (0.85, 9.35, 7.65),
     );
-    let mut h_greedy_div = OfflineQwen4MtpHarness::new(
+    let mut h_greedy_div = OfflineMtpHarness::new(
         vocab,
         6.0,
         MtpAdaptiveKController::new(AdaptiveKMode::Off, 2),
         (0.85, 9.35, 7.65),
     );
-    let (g_a, s_a) = run_qwen4_harness_split(&mut h_greedy_off, &prompt, first_tok, 16, &greedy, 0);
-    let (g_b, _) = run_qwen4_harness_split(&mut h_greedy_div, &prompt, first_tok, 16, &greedy, 0);
+    let (g_a, s_a) = run_mtp_harness_split(&mut h_greedy_off, &prompt, first_tok, 16, &greedy, 0);
+    let (g_b, _) = run_mtp_harness_split(&mut h_greedy_div, &prompt, first_tok, 16, &greedy, 0);
     assert_eq!(g_a, g_b);
     assert_eq!(s_a.total_draft_accepted, s_a.total_draft_proposed);
 }
 
 #[test]
-#[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
+#[ignore = "requires live Arc A770 GPU and embedded MTP model"]
 fn mtp_resumes_after_local_kv_exhaustion() -> Result<(), EngineError> {
     let root = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"));
     let path = root.join("qwen4-35b-a3b");
@@ -373,12 +374,11 @@ fn mtp_resumes_after_local_kv_exhaustion() -> Result<(), EngineError> {
     };
     let mut model = CompiledEngine::load(&path, &opts)?;
     let prompt = [100; crate::kv::KV_PAGE_TOKENS];
-    let mtp = Qwen4MtpRunner::load_for_model(&mut model, &path, prompt.len())?;
+    let mtp = EmbeddedMtpRunner::load_for_model(&mut model, &path, prompt.len())?;
     assert_eq!(mtp.remaining_ctx(), prompt.len());
-    let mode = AdaptiveKMode::Off;
     let mut decoder = SpeculativeDecoder {
         mtp: Box::new(mtp),
-        mtp_ctrl: Box::new(MtpAdaptiveKController::new(mode, 1)),
+        mtp_ctrl: Box::new(MtpAdaptiveKController::new(AdaptiveKMode::Off, 1)),
         vws: VerifyWorkspace::new(),
     };
     let (ids, stats) = decoder.generate(&mut model, &prompt, 16, -1, &SamplingParams::greedy())?;
@@ -393,7 +393,7 @@ fn mtp_resumes_after_local_kv_exhaustion() -> Result<(), EngineError> {
 }
 
 #[test]
-#[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model with embedded MTP"]
+#[ignore = "requires live Arc A770 GPU and embedded MTP model"]
 fn mtp_streams_the_full_vocab_first_draw_but_caches_the_target_argmax() -> Result<(), EngineError> {
     let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"))
         .join("qwen4-35b-a3b");
@@ -427,17 +427,28 @@ fn mtp_streams_the_full_vocab_first_draw_but_caches_the_target_argmax() -> Resul
     assert_eq!(stats.verify_rounds, 0);
     let mut streamed = Vec::new();
     let cache_plan = PromptCachePlan::default();
-    let req = SpecCacheRunReq {
-        prompt_ids: &prompt,
-        cache_plan: &cache_plan,
-        max_new_tokens: 4,
-        stops: StopTokens::new(-1, &first),
-        sampling: &sampling,
+    let req = GenerateRequest {
+        prompt_ids: prompt.to_vec(),
+        cache_plan: cache_plan.clone(),
+        max_tokens: 4,
+        eos_id: -1,
+        stop_token_ids: first.clone(),
+        sampling: sampling.clone(),
+        multimodal_inputs: Vec::new(),
     };
-    let out = run_speculative_with_cache(&mut model, &mut spec, &req, |batch| {
-        streamed.extend_from_slice(batch);
-        true
-    })?;
+    let CustomSpecRunOutcome::Finished(out) = spec.run_interruptible(
+        &mut model,
+        &req,
+        4,
+        &mut |batch| {
+            streamed.extend_from_slice(batch);
+            true
+        },
+        &mut || false,
+    )?
+    else {
+        unreachable!("non-interruptible run never yields");
+    };
     let (hit, _, _) = model.prefix_begin_spec_slot0(&prompt, &cache_plan, true)?;
     assert_eq!(streamed, first);
     assert_eq!(out.generated, first);

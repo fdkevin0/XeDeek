@@ -15,7 +15,6 @@ pub mod gguf;
 #[cfg(feature = "hub")]
 pub mod hf;
 pub mod load;
-pub mod mflashkv;
 #[path = "quant/mxfp4.rs"]
 pub mod mxfp4;
 pub use config_parse::precision;
@@ -31,14 +30,14 @@ pub mod tokenizer;
 pub mod vision;
 pub mod vocab;
 
-pub use config_parse::draft_parse::should_offload_qwen4_mtp_experts;
+pub use config_parse::draft_parse::should_offload_embedded_mtp_experts;
 pub use config_parse::sniffer;
 pub use config_parse::{
     compute_hf_dir_fingerprint, detect_draft_family, detect_model_family, dir_has_embedded_mtp,
     dir_has_vision_weights, estimate_draft_vram_reserve_bytes, has_available_draft, inspect_hf_dir,
-    inspect_hf_draft_dir, load_qwen4_mtp_manifest_and_vocab, resolve_tokenizer_path, HfDirManifest,
-    HfDraftFamily, HfDynamicHcMeta, HfPleDtype, HfPleMeta, HfPleShardSpan, PleRamQuant,
-    EXPECTED_MTP_TENSORS,
+    inspect_hf_draft_dir, load_embedded_mtp_manifest_and_vocab, resolve_tokenizer_path,
+    EmbeddedMtpManifest, HfDirManifest, HfDraftFamily, HfDynamicHcMeta, HfPleDtype, HfPleMeta,
+    HfPleShardSpan, PleRamQuant, EXPECTED_MTP_TENSORS,
 };
 pub use error::HfError;
 pub use fused_w13::{load_fused_w13_experts_layer, load_quantized_f32, load_quantized_linear};
@@ -62,7 +61,6 @@ pub use load::{
     require_packed_experts, DynamicHcPacked, MlaKvBProjPacked, PackedExpertBank, PackedLinear,
     PleMetaPacked, PrunedDraftLmHead,
 };
-pub use mflashkv::{MFlashKvOverlay, MFlashKvOverlayLayer, MFLASHKV_LOOKAHEAD_LAYERS};
 pub use mxfp4::{
     load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,
     load_mxfp4_experts_layer, load_nemochonk_mxfp4_experts_layer, PackedNemoChonkMxfp4Experts,

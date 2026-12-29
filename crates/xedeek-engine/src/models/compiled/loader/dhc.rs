@@ -4,12 +4,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::kv::mflashkv::MFlashKvOverlay;
 use bytemuck::cast_slice;
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{MemoryClass, ModelConfig, TensorDType};
 use xedeek_cpu_moe::{fs_available_bytes, host_mem_available_bytes};
-use xedeek_hf::mflashkv::MFlashKvOverlay;
 use xedeek_hf::{
     concat_packed_linears, load_deinterleaved_q_gate, load_dynamic_hc, load_fused_qkv, load_linear,
     load_moe_experts_layer, load_tensor_f16_bytes, precision::dense_targets, probe_linear_dtype,

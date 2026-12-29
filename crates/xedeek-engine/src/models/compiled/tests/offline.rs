@@ -15,7 +15,7 @@ use crate::kv::nvme_cache::NvmeStateCache;
 use crate::kv::KV_PAGE_TOKENS;
 use crate::linear_dispatch::WeightQuant;
 use crate::models::offline_harness::*;
-use crate::prefix_cache::inkling_l1::LoopedL1RestorePlan;
+use crate::prefix_cache::state_l1::StateL1RestorePlan;
 use crate::prefix_cache::RewindKeepConfig;
 use crate::state::{SnapshotMask, StateArena};
 use crate::telemetry::op_profiler::OpClass;
@@ -1118,21 +1118,21 @@ fn verify_attnres_l1_and_nvme(h: &AttnResHarness) {
         .find_and_load_segments(&query, prompt.len(), true, |_| Some(lens.clone()))
         .is_none());
 
-    let fp1 = LoopedAttnResFingerprint::from_plan(
-        "inkling-test",
+    let fp1 = StateArenaFingerprint::from_plan(
+        "looped-test",
         &h.plan,
         &h.cfg,
         (128, h.ring_planes.len(), INKLING_SCONV_RING_SLOTS),
         (1.0, 2),
     );
-    let fp2 = LoopedAttnResFingerprint::from_plan(
-        "inkling-test",
+    let fp2 = StateArenaFingerprint::from_plan(
+        "looped-test",
         &h.plan,
         &h.cfg,
         (128, h.ring_planes.len(), INKLING_SCONV_RING_SLOTS),
         (0.85, 1),
     );
-    let mut l1 = LoopedL1PrefixIndex::new(fp1);
+    let mut l1 = StateArenaL1Cache::new(fp1);
     l1.record_prefill(0, &prompt[..16], None);
     let (snap_id, _) = l1
         .reserve_snapshot(&prompt[..16], true)
@@ -1142,13 +1142,13 @@ fn verify_attnres_l1_and_nvme(h: &AttnResHarness) {
     ext.push(555);
     assert!(matches!(
         l1.plan_restore(&ext, ext.len(), false, fp1),
-        LoopedL1RestorePlan::LiveAppend { cached_tokens: 32 }
+        StateL1RestorePlan::LiveAppend { cached_tokens: 32 }
     ));
     let mut rewind_q = prompt[..24].to_vec();
     rewind_q.push(888);
     assert!(matches!(
         l1.plan_restore(&rewind_q, rewind_q.len(), false, fp1),
-        LoopedL1RestorePlan::LiveRewind {
+        StateL1RestorePlan::LiveRewind {
             keep_tokens: 24,
             ..
         }
@@ -1158,7 +1158,7 @@ fn verify_attnres_l1_and_nvme(h: &AttnResHarness) {
     let p_snap = l1.plan_restore(&diverge, diverge.len(), false, fp1);
     assert!(matches!(
         p_snap,
-        LoopedL1RestorePlan::SnapshotRestore { id, cached_tokens: 16 } if id == snap_id
+        StateL1RestorePlan::SnapshotRestore { id, cached_tokens: 16 } if id == snap_id
     ));
     let evicted = l1.sync_fingerprint(fp2);
     assert!(evicted.contains(&snap_id));

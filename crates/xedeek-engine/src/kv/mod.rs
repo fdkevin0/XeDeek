@@ -18,24 +18,35 @@
 
 use std::path::Path;
 
+pub(crate) mod cold_pool;
+pub mod cold_store;
 pub mod dc_box;
 pub mod error;
+pub mod mflashkv;
 pub mod nvme;
 pub(crate) mod nvme_cache;
 pub(crate) mod paged;
 pub(crate) mod tiered;
+pub mod working_set;
 
+pub use cold_store::{
+    ColdBlockKey, ColdBlockRequest, ColdBlockStore, ColdPageGeometry, ColdStoreStats,
+    PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource, COLD_BLOCK_HEADER_BYTES,
+};
 pub use dc_box::{
-    compact_sparse_page_table, expand_and_coalesce_spans, select_pages_dual_channel, BankId,
-    CoalescedPageRun, CoalescedSpanPlan, ColdBlockKey, ColdBlockRequest, CompactedSparsePageTable,
+    compact_sparse_page_table, select_pages_dual_channel, CompactedSparsePageTable,
     DcBoxColdArchive, DcBoxConfig, DcBoxIndex, DcBoxPageGeometry, DcBoxSelectionStats,
-    L4WorkingSetConfig, PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource, StaggeredL4WorkingSet,
-    TokenSpan, WorkingSetLayerStats,
 };
 pub use error::KvError;
+pub use mflashkv::{MFlashKvOverlay, MFlashKvOverlayLayer, MFLASHKV_LOOKAHEAD_LAYERS};
 pub use nvme::{
     ColdBoxDirectory, ColdExtentPayload, DiskCheckpointMeta, MountedCheckpointGuard,
     NvmePrefixStore, NvmePrefixStoreConfig, PoolBlockKind, PrefixHash, DIRECT_IO_ALIGN,
+};
+pub use working_set::{
+    expand_and_coalesce_spans, gather_host_kv_tokens, BankId, CoalescedPageRun, CoalescedSpanPlan,
+    HostSparseKvSlotCache, L4WorkingSetConfig, SparseSlotCacheStats, SparseWorkingSet,
+    StaggeredL4WorkingSet, TokenSpan, WorkingSetLayerStats,
 };
 
 /// Tokens per paged KV cache page (`64` tokens, aligned with ESIMD attention tiles).

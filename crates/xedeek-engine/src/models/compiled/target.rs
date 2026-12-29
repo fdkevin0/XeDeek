@@ -20,7 +20,7 @@ use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
 use crate::models::causal::run_prefill_chunks;
 use crate::moe::{MoePass, PREFILL_CHUNK_M};
-use crate::prefix_cache::inkling_l1::LoopedL1RestorePlan;
+use crate::prefix_cache::state_l1::{StateArenaL1Cache, StateL1RestorePlan};
 use crate::state::SnapshotMask;
 use crate::telemetry::op_profiler::{OpClass, NUM_OP_CLASSES};
 use crate::telemetry::step_metrics::{EngineStepTracker, StepEvent};
@@ -28,10 +28,10 @@ use crate::EngineError;
 
 use super::ops::dhc_exec::SingleTokenDecodeOpts;
 use super::{
-    args, evict_snaps, AttnResGlobals, AttnResLayerWeights, ChannelMixerWeights,
-    CompiledAttnWindow, CompiledDcBoxState, CompiledEngine, CompiledKvStore, CompiledLayerWeights,
-    CompiledProgram, DenseMlpWeights, DynamicHcDeviceWeights, GdnSpecRollback, MoeLayerWeights,
-    TokenMixerWeights, MLA_KV_BYTES_PER_TOK_LAYER,
+    args, AttnResGlobals, AttnResLayerWeights, ChannelMixerWeights, CompiledAttnWindow,
+    CompiledDcBoxState, CompiledEngine, CompiledKvStore, CompiledLayerWeights, CompiledProgram,
+    DenseMlpWeights, DynamicHcDeviceWeights, GdnSpecRollback, MoeLayerWeights, TokenMixerWeights,
+    MLA_KV_BYTES_PER_TOK_LAYER,
 };
 
 const L1_STAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -338,13 +338,11 @@ impl CompiledEngine {
             .0
             .plan_restore(prompt_ids, max_t, need_logits, fp);
         let snap = match plan {
-            LoopedL1RestorePlan::SnapshotRestore { id, .. } => {
-                ar.l1_slots[slot].1.get(&id).cloned()
-            }
+            StateL1RestorePlan::SnapshotRestore { id, .. } => ar.l1_slots[slot].1.get(&id).cloned(),
             _ => None,
         };
         let restore_ms = match (plan, snap.as_deref()) {
-            (LoopedL1RestorePlan::SnapshotRestore { cached_tokens, .. }, Some(bytes)) => {
+            (StateL1RestorePlan::SnapshotRestore { cached_tokens, .. }, Some(bytes)) => {
                 let t0 = Instant::now();
                 let _ = self.l1_transfer_wrapping(slot, cached_tokens, Some(bytes))?;
                 Some(t0.elapsed().as_secs_f64() * 1000.0)
@@ -352,19 +350,19 @@ impl CompiledEngine {
             _ => None,
         };
         let matched = match plan {
-            LoopedL1RestorePlan::ExactGreedy {
+            StateL1RestorePlan::ExactGreedy {
                 cached_tokens,
                 next_token,
             } => Some((cached_tokens, Some(next_token), 0.0)),
-            LoopedL1RestorePlan::LiveAppend { cached_tokens }
-            | LoopedL1RestorePlan::LiveRewind {
+            StateL1RestorePlan::LiveAppend { cached_tokens }
+            | StateL1RestorePlan::LiveRewind {
                 keep_tokens: cached_tokens,
                 ..
             } => {
                 self.cache.slots[slot].cached_tokens.truncate(cached_tokens);
                 Some((cached_tokens, None, 0.0))
             }
-            LoopedL1RestorePlan::SnapshotRestore { cached_tokens, .. } if restore_ms.is_some() => {
+            StateL1RestorePlan::SnapshotRestore { cached_tokens, .. } if restore_ms.is_some() => {
                 self.cache.slots[slot].cached_tokens = prompt_ids[..cached_tokens].to_vec();
                 Some((cached_tokens, None, restore_ms.unwrap_or(0.0)))
             }
@@ -373,7 +371,7 @@ impl CompiledEngine {
         if let Some((n, tok, ms)) = matched {
             if let Some(ar) = self.attn_res.as_mut() {
                 let ev = ar.l1_slots[slot].0.commit_restore(plan);
-                evict_snaps(&mut ar.l1_slots[slot].1, ev);
+                StateArenaL1Cache::evict_payloads(&mut ar.l1_slots[slot].1, ev);
             }
             return Ok(Some(
                 args!(PrefixRestore; cache_tier: 1, cached_tokens: n, restore_ms: ms, exact_next_token: tok),
@@ -692,7 +690,7 @@ impl CausalTarget for CompiledEngine {
         on_batch: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<Option<CustomSpecOutput>, EngineError> {
         if let Some(mut eagle) = self.spec.eagle3.take() {
-            let res = crate::drafters::eagle3_spec::run_eagle3_speculative(
+            let res = crate::drafters::eagle3::run_eagle3_speculative(
                 self,
                 &mut eagle.0,
                 eagle.1,
@@ -896,9 +894,9 @@ impl CausalTarget for CompiledEngine {
         if let Some(ar) = self.attn_res.as_mut() {
             let fp = ar.fingerprint(&self.model_name, &self.cfg, self.max_ctx);
             let ev = ar.l1_slots[slot].0.sync_fingerprint(fp);
-            evict_snaps(&mut ar.l1_slots[slot].1, ev);
+            StateArenaL1Cache::evict_payloads(&mut ar.l1_slots[slot].1, ev);
             if let Some((new_id, ev)) = ar.l1_slots[slot].0.reserve_snapshot(tokens, false) {
-                evict_snaps(&mut ar.l1_slots[slot].1, ev);
+                StateArenaL1Cache::evict_payloads(&mut ar.l1_slots[slot].1, ev);
                 let payload = self.l1_transfer_wrapping(slot, tokens.len(), None)?;
                 if let Some(ar) = self.attn_res.as_mut() {
                     ar.l1_slots[slot].1.insert(new_id, payload);

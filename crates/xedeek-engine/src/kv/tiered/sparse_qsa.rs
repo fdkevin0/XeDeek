@@ -13,14 +13,14 @@ use crate::kv::KV_PAGE_TOKENS;
 use crate::EngineError;
 
 use super::host_sparse::{copy_kv_quad_d2h, sparse_budget, sync_pool_page_table};
-use super::qsa_cold_pool::QsaColdBlockPool;
 use super::sparse_qsa_nvme::{
     copy_kv_h2d_pages, dispatch_nvme_sparse_decode, dispatch_usm_sparse_decode,
     ensure_qsa_upload_buf, env_kv_strides, env_vram_bufs, gather_host_kv_for_layer,
     split_upload_i32_mut, sync_qsa_indexer_d2h, upload_and_dispatch_usm, upload_vram_prefix_layer,
     SparseAttnRow, TieredKvEnv, ROW_COUNTS_ALIGNED_BYTES,
 };
-use super::sparse_slot_cache::HostSparseKvSlotCache;
+use crate::kv::cold_pool::ColdBlockPool;
+use crate::kv::working_set::HostSparseKvSlotCache;
 
 /// Slot page-table backing for [`stage_host_sparse_kv_layer`].
 pub(crate) enum SlotPageTable<'a> {
@@ -66,7 +66,7 @@ pub(crate) fn mirror_vram_kv_pages_to_host(
         .hsk
         .cold_pool
         .as_ref()
-        .map(QsaColdBlockPool::write_ring_pages)
+        .map(ColdBlockPool::write_ring_pages)
     {
         for p in p0..=p1 {
             copy_kv_quad_d2h(

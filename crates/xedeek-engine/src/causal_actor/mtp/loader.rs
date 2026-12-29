@@ -1,4 +1,5 @@
-//! Direct HuggingFace Safetensors weight, 1-layer QSA KV cache, and scratch loader for [`Qwen4MtpRunner`].
+//! Direct HuggingFace Safetensors weight, 1-layer QSA KV cache, and scratch loader for
+//! [`super::runner::EmbeddedMtpRunner`].
 
 use std::path::Path;
 
@@ -6,8 +7,8 @@ use bytemuck::cast_slice;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_hf::{
-    dir_has_embedded_mtp, extract_pruned_lm_head_from_hf, load_moe_experts_layer,
-    load_qwen4_mtp_manifest_and_vocab, probe_expert_dtypes, should_offload_qwen4_mtp_experts,
+    dir_has_embedded_mtp, extract_pruned_lm_head_from_hf, load_embedded_mtp_manifest_and_vocab,
+    load_moe_experts_layer, probe_expert_dtypes, should_offload_embedded_mtp_experts,
     CheckpointSource, HfDynamicHcMeta, MoeQuantMode, SafetensorsLoader,
 };
 use xedeek_l0::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
@@ -50,7 +51,7 @@ pub(crate) const fn effective_mtp_kv_ctx(model_max_ctx: usize) -> usize {
     }
 }
 
-/// 1-layer QSA + DHC + Packed MoE weights owned by [`Qwen4MtpRunner`].
+/// 1-layer QSA + DHC + Packed MoE weights owned by [`super::runner::EmbeddedMtpRunner`].
 pub(crate) struct MtpLayerWeights {
     pub(crate) attn_hc: HcLayerWeights,
     pub(crate) mlp_hc: HcLayerWeights,
@@ -58,7 +59,7 @@ pub(crate) struct MtpLayerWeights {
     pub(crate) moe: PackedMoeLayerWeights,
 }
 
-/// All GPU weights and host vocab map loaded directly from Qwen4 Native MTP HF weights.
+/// All GPU weights and host vocab map loaded directly from embedded MTP HF weights.
 pub(crate) struct MtpDeviceWeights {
     pub(crate) weight_arena: DeviceArena,
     /// `[pre_fc_norm_embed, pre_fc_norm_hidden]`.
@@ -92,7 +93,7 @@ define_arena_workspace! {
     }
 }
 
-/// Compact arena-backed scratch & 1-layer QSA KV cache owned by [`Qwen4MtpRunner`].
+/// Compact arena-backed scratch & 1-layer QSA KV cache owned by [`super::runner::EmbeddedMtpRunner`].
 pub(crate) struct MtpScratch {
     pub(crate) arena: DeviceArena,
     pub(crate) d: MtpScratchSlices,
@@ -325,7 +326,7 @@ fn load_mtp_weights_pass(
     })
 }
 
-/// Loads Qwen4 Native MTP (`mtp.*`) weights directly from `mtp_dir` into `ctx`.
+/// Loads embedded 1-layer MTP (`mtp.*`) weights directly from `mtp_dir` into `ctx`.
 pub(crate) fn load_mtp_hf_dir(
     ctx: &L0Context,
     list: &mut ImmediateList,
@@ -341,7 +342,7 @@ pub(crate) fn load_mtp_hf_dir(
         )));
     }
     let full_vocab = target_cfg.vocab_size as usize;
-    let mf = load_qwen4_mtp_manifest_and_vocab(
+    let mf = load_embedded_mtp_manifest_and_vocab(
         mtp_dir,
         target_dir,
         full_vocab,
@@ -357,7 +358,7 @@ pub(crate) fn load_mtp_hf_dir(
     cfg.validate()?;
     if cfg.hidden_size != target_cfg.hidden_size || cfg.residual.hc_count != 4 {
         return Err(EngineError::Runtime(format!(
-            "Qwen4 MTP shape mismatch: hidden={} (target {}), hc_count={}",
+            "embedded MTP shape mismatch: hidden={} (target {}), hc_count={}",
             cfg.hidden_size, target_cfg.hidden_size, cfg.residual.hc_count
         )));
     }
@@ -371,7 +372,7 @@ pub(crate) fn load_mtp_hf_dir(
         || ld.has("lm_head.weight")
         || ld.has("lm_head.qweight");
     let lm_dir = if has_lm { mtp_dir } else { target_dir };
-    let gpu_experts = !should_offload_qwen4_mtp_experts(target_cfg);
+    let gpu_experts = !should_offload_embedded_mtp_experts(target_cfg);
     let source = CheckpointSource::Safetensors(ld);
     let mut tp = run_two_pass(ctx, list, DeviceArena::new(), Some(&source), fp8, |p| {
         load_mtp_weights_pass(

@@ -10,14 +10,14 @@ use xedeek_l0::{
 };
 
 use crate::causal_target::DevSlice;
+use crate::kv::cold_pool::ColdBlockPool;
 use crate::kv::paged::QsaLayerKvBuffers;
+use crate::kv::working_set::gather_kv_byte_pairs;
 use crate::kv::KV_PAGE_TOKENS;
 use crate::EngineError;
 use EngineError::SparseSlotCache as CacheErr;
 
 use super::host_sparse::QsaHostSparseKv;
-use super::qsa_cold_pool::QsaColdBlockPool;
-use super::sparse_slot_cache::gather_kv_byte_pairs;
 
 pub(super) const ROW_COUNTS_ALIGNED_BYTES: usize = 64;
 
@@ -252,22 +252,22 @@ pub(super) fn upload_and_dispatch_usm(
     )
 }
 
-fn gather_cold_positions_chunked(
-    pool: &mut QsaColdBlockPool,
+fn gather_cold_positions(
+    pool: &mut ColdBlockPool,
     qi: usize,
     positions: &[i32],
     host: &mut [&mut [u8]; 4],
     stage: &mut [&mut [u8]; 4],
     dims: (usize, usize),
+    frozen_strides: Option<(usize, usize)>,
 ) -> Result<(), EngineError> {
     if positions.is_empty() {
         return Ok(());
     }
-    let lru_cap = pool.lru_cap().max(1);
     let (mut resident, mut missing) = (Vec::new(), BTreeMap::<usize, Vec<(usize, usize)>>::new());
     for (dst_idx, &p_i32) in positions.iter().enumerate() {
         let pos = usize::try_from(p_i32)
-            .map_err(|_| CacheErr("negative token position in chunked cold gather"))?;
+            .map_err(|_| CacheErr("negative token position in cold gather"))?;
         let (lp, toff) = (pos / KV_PAGE_TOKENS, pos % KV_PAGE_TOKENS);
         if let Some(phys) = pool.resident_slot_of(qi, lp) {
             resident.push((phys * KV_PAGE_TOKENS + toff, dst_idx));
@@ -278,6 +278,26 @@ fn gather_cold_positions_chunked(
     if !resident.is_empty() {
         gather_kv_byte_pairs([host[0], host[1], host[2], host[3]], stage, &resident, dims)?;
     }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    if let Some((pk, ps)) = frozen_strides {
+        let host_ro = [&*host[0], &*host[1], &*host[2], &*host[3]];
+        let (mut dk, mut dv, mut dks, mut dvs) =
+            (vec![0u8; pk], vec![0u8; pk], vec![0u8; ps], vec![0u8; ps]);
+        for (lp, entries) in missing {
+            pool.read_logical_planes(
+                qi,
+                lp,
+                1,
+                host_ro,
+                &mut [&mut dk, &mut dv, &mut dks, &mut dvs],
+            )?;
+            gather_kv_byte_pairs([&dk, &dv, &dks, &dvs], stage, &entries, dims)?;
+        }
+        return Ok(());
+    }
+    let lru_cap = pool.lru_cap().max(1);
     let missing_pages: Vec<usize> = missing.keys().copied().collect();
     let mut pairs = Vec::new();
     for chunk in missing_pages.chunks(lru_cap) {
@@ -286,7 +306,7 @@ fn gather_cold_positions_chunked(
         for &lp in chunk {
             let phys = pool
                 .resident_slot_of(qi, lp)
-                .ok_or(CacheErr("cold QSA page missing after chunked load"))?;
+                .ok_or(CacheErr("cold KV page missing after chunked load"))?;
             if let Some(entries) = missing.get(&lp) {
                 pairs.extend(
                     entries
@@ -301,8 +321,9 @@ fn gather_cold_positions_chunked(
 }
 
 fn pack_and_remap_decode_row_via_stage(
-    pool: &mut QsaColdBlockPool,
+    pool: &mut ColdBlockPool,
     (qi, vram_cap, dims): (usize, usize, (usize, usize)),
+    frozen_strides: Option<(usize, usize)>,
     raw_row: &[i32],
     host: &mut [&mut [u8]; 4],
     stage: &mut [&mut [u8]; 4],
@@ -323,7 +344,7 @@ fn pack_and_remap_decode_row_via_stage(
     if unique_cold.len().div_ceil(KV_PAGE_TOKENS) > pool.window_pages() {
         return Err(CacheErr("stage-packed cold tokens exceed window_pages"));
     }
-    gather_cold_positions_chunked(pool, qi, &unique_cold, host, stage, dims)?;
+    gather_cold_positions(pool, qi, &unique_cold, host, stage, dims, frozen_strides)?;
     let vram_base = pool.vram_cap_pages() * KV_PAGE_TOKENS;
     for (&p, dst) in raw_row.iter().zip(out.iter_mut()) {
         *dst = if p < 0 || (p as usize) < vram_cap {
@@ -344,13 +365,14 @@ pub(super) fn gather_host_kv_for_layer(
     let mut stage = kv4!(stage hsk);
     if let Some(ref mut pool) = hsk.cold_pool {
         let mut host = kv4!(hsk, qi, as_bytes_mut);
-        return gather_cold_positions_chunked(
+        return gather_cold_positions(
             pool,
             qi,
             &hsk.qsa_sel_scratch,
             &mut host,
             &mut stage,
             dims,
+            None,
         );
     }
     let pairs: Vec<_> = hsk
@@ -395,7 +417,7 @@ pub(super) fn upload_vram_prefix_layer(
             let pool = h
                 .cold_pool
                 .as_mut()
-                .ok_or_else(|| EngineError::Runtime("missing QsaColdBlockPool".into()))?;
+                .ok_or_else(|| EngineError::Runtime("missing ColdBlockPool".into()))?;
             let mut st = [
                 &mut h.stage_k_pages.as_bytes_mut()[..chunk * pk],
                 &mut h.stage_v_pages.as_bytes_mut()[..chunk * pk],
@@ -463,79 +485,6 @@ fn collect_cold_pages(rows: &[Vec<i32>], vram_cap: usize) -> Vec<usize> {
     pages
 }
 
-fn gather_cold_positions_frozen_no_evict(
-    pool: &mut QsaColdBlockPool,
-    qi: usize,
-    positions: &[i32],
-    host: [&[u8]; 4],
-    stage: &mut [&mut [u8]; 4],
-    dims: (usize, usize),
-    (pk, ps): (usize, usize),
-) -> Result<(), EngineError> {
-    if positions.is_empty() {
-        return Ok(());
-    }
-    let (mut resident, mut missing) = (Vec::new(), BTreeMap::<usize, Vec<(usize, usize)>>::new());
-    for (dst_idx, &p_i32) in positions.iter().enumerate() {
-        let pos = usize::try_from(p_i32)
-            .map_err(|_| CacheErr("negative token position in frozen cold gather"))?;
-        let (lp, toff) = (pos / KV_PAGE_TOKENS, pos % KV_PAGE_TOKENS);
-        if let Some(phys) = pool.resident_slot_of(qi, lp) {
-            resident.push((phys * KV_PAGE_TOKENS + toff, dst_idx));
-        } else {
-            missing.entry(lp).or_default().push((toff, dst_idx));
-        }
-    }
-    if !resident.is_empty() {
-        gather_kv_byte_pairs(host, stage, &resident, dims)?;
-    }
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let (mut dk, mut dv, mut dks, mut dvs) =
-        (vec![0u8; pk], vec![0u8; pk], vec![0u8; ps], vec![0u8; ps]);
-    for (lp, entries) in missing {
-        pool.read_logical_planes(qi, lp, 1, host, &mut [&mut dk, &mut dv, &mut dks, &mut dvs])?;
-        gather_kv_byte_pairs([&dk, &dv, &dks, &dvs], stage, &entries, dims)?;
-    }
-    Ok(())
-}
-
-fn pack_and_remap_decode_row_via_stage_frozen(
-    pool: &mut QsaColdBlockPool,
-    (qi, vram_cap, dims, strides): (usize, usize, (usize, usize), (usize, usize)),
-    raw_row: &[i32],
-    host: [&[u8]; 4],
-    stage: &mut [&mut [u8]; 4],
-    out: &mut [i32],
-) -> Result<(), EngineError> {
-    if out.len() < raw_row.len() {
-        return Err(CacheErr("stage decode remap output slice too small"));
-    }
-    let (mut cold_to_packed, mut unique_cold) = (HashMap::new(), Vec::new());
-    for &p in raw_row {
-        if p >= 0 && (p as usize) >= vram_cap {
-            cold_to_packed.entry(p).or_insert_with(|| {
-                unique_cold.push(p);
-                unique_cold.len() - 1
-            });
-        }
-    }
-    if unique_cold.len().div_ceil(KV_PAGE_TOKENS) > pool.window_pages() {
-        return Err(CacheErr("stage-packed cold tokens exceed window_pages"));
-    }
-    gather_cold_positions_frozen_no_evict(pool, qi, &unique_cold, host, stage, dims, strides)?;
-    let vram_base = pool.vram_cap_pages() * KV_PAGE_TOKENS;
-    for (&p, dst) in raw_row.iter().zip(out.iter_mut()) {
-        *dst = if p < 0 || (p as usize) < vram_cap {
-            p
-        } else {
-            (vram_base + cold_to_packed[&p]) as i32
-        };
-    }
-    Ok(())
-}
-
 fn prepare_nvme_decode_chunk(
     h: &mut QsaHostSparseKv,
     (qi, vram_cap, dims, strides): (usize, usize, (usize, usize), (usize, usize)),
@@ -548,7 +497,7 @@ fn prepare_nvme_decode_chunk(
     let pool = h
         .cold_pool
         .as_mut()
-        .ok_or_else(|| EngineError::Runtime("missing QsaColdBlockPool".into()))?;
+        .ok_or_else(|| EngineError::Runtime("missing ColdBlockPool".into()))?;
     let h_up = h
         .h_qsa_upload_buf
         .as_mut()
@@ -560,27 +509,14 @@ fn prepare_nvme_decode_chunk(
             let _ = la.reap_for_qsa_layer(qi, h.decode_step, pool, &mut host_b)?;
         }
     }
-    if frozen && !frozen_all_resident {
-        let r = &raw_rows[range.start];
-        h_counts[0] = r.len() as i32;
-        let mut st_b = kv4!(stage h);
-        pack_and_remap_decode_row_via_stage_frozen(
-            pool,
-            (qi, vram_cap, dims, strides),
-            r,
-            [host_b[0], host_b[1], host_b[2], host_b[3]],
-            &mut st_b,
-            &mut h_slots[..r.len()],
-        )?;
-        return Ok((h.kv_bufs(None, true)?, true));
-    }
-    if pages.len() > lru_cap && !frozen {
+    if (frozen && !frozen_all_resident) || (!frozen && pages.len() > lru_cap) {
         let r = &raw_rows[range.start];
         h_counts[0] = r.len() as i32;
         let mut st_b = kv4!(stage h);
         pack_and_remap_decode_row_via_stage(
             pool,
             (qi, vram_cap, dims),
+            frozen.then_some(strides),
             r,
             &mut host_b,
             &mut st_b,
@@ -623,11 +559,7 @@ pub(super) fn dispatch_nvme_sparse_decode(
     );
     ensure_qsa_upload_buf(env, row.m * stride * 4 + ROW_COUNTS_ALIGNED_BYTES, false)?;
     let frozen = env.hsk.is_working_set_frozen();
-    let lru_cap = env
-        .hsk
-        .cold_pool
-        .as_ref()
-        .map_or(0, QsaColdBlockPool::lru_cap);
+    let lru_cap = env.hsk.cold_pool.as_ref().map_or(0, ColdBlockPool::lru_cap);
     let all_pages = collect_cold_pages(&raw_rows, vram_cap);
     let frozen_all_resident = frozen
         && env.hsk.cold_pool.as_ref().is_some_and(|pool| {
@@ -679,16 +611,16 @@ pub(super) fn dispatch_nvme_sparse_decode(
 
 #[cfg(test)]
 mod tests {
-    use super::super::qsa_cold_pool::test_support::{
+    use super::*;
+    use crate::kv::cold_pool::test_support::{
         assert_plane_tok, make_pool, SimHost, HD, N_KVH, STRIDES,
     };
-    use super::*;
 
     fn build_fx(
         n_pages: usize,
         vp: usize,
         st_pages: usize,
-    ) -> (QsaColdBlockPool, SimHost, [Vec<u8>; 4]) {
+    ) -> (ColdBlockPool, SimHost, [Vec<u8>; 4]) {
         let mut pool = make_pool(1, n_pages.max(64), vp);
         let wpt = pool.build_write_page_table();
         let mut host = SimHost::new(1, pool.window_pages());
@@ -728,7 +660,7 @@ mod tests {
         assert_eq!(pool.lru_cap(), 16);
         host.ensure(&mut pool, 0, &[1, 5]);
         let (mut h, mut st) = (host.planes_mut(0), st_mut(&mut stage));
-        gather_cold_positions_chunked(&mut pool, 0, &pos, &mut h, &mut st, (N_KVH, HD)).unwrap();
+        gather_cold_positions(&mut pool, 0, &pos, &mut h, &mut st, (N_KVH, HD), None).unwrap();
         assert_stage_eq(&stage, &pos);
     }
 
@@ -748,6 +680,7 @@ mod tests {
         pack_and_remap_decode_row_via_stage(
             &mut pool,
             (0, vtok, (N_KVH, HD)),
+            None,
             &raw,
             &mut h,
             &mut st,

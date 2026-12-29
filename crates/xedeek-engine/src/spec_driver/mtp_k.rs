@@ -36,29 +36,14 @@ const CAL_LR: f64 = 0.04;
 pub(crate) fn sample_mtp_topk_draft(
     ctx: &mut DraftRoundCtx<'_, '_, '_>,
     step: usize,
-    topk: (&[f32], &[i32]),
+    (vals, ids): (&[f32], &[i32]),
     draft_rec: &mut Vec<i32>,
     penalty_window: usize,
 ) -> Result<(i32, f32), EngineError> {
-    let (vals, ids) = topk;
-    if let Some(coupled) = ctx.coupled.as_deref_mut() {
-        let (tok, dist) = coupled.draft_from_topk(ctx.cur_pos + step, vals, ids);
-        let prob = dist.prob_of(tok) as f32;
-        ctx.ddists[step] = dist;
-        return Ok((tok, prob));
+    if ctx.is_greedy() {
+        return Err(EngineError::Runtime("TopK64 draft without sampler".into()));
     }
-    let smp = ctx
-        .sampler
-        .as_deref_mut()
-        .ok_or_else(|| EngineError::Runtime("TopK64 draft without sampler".into()))?;
-    let dist = smp.build_draft_dist_from_topk(vals, ids, draft_rec);
-    let tok = smp.sample_from_draft_dist(&dist);
-    let prob = dist.prob_of(tok) as f32;
-    ctx.ddists[step] = dist;
-    if penalty_window > 0 {
-        draft_rec.push(tok);
-    }
-    Ok((tok, prob))
+    Ok(ctx.sample_topk_step(step, vals, ids, draft_rec, penalty_window))
 }
 
 /// Fast-loop per-draft-step optimal stopping decision.
