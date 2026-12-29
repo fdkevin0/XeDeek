@@ -4,7 +4,7 @@ use xedeek_core::quant::nvfp4::Nvfp4G16Spec;
 use xedeek_core::{
     AttnBias, AttnGateType, DFlash2Config, ExpertQuant, ModelConfig, ModelFamily, MoeConfig,
     MtpConfig, ResidualConfig, RopeLlama3Params, RopeYarnParams, TensorDType, TokenMixerConfig,
-    WeightQuant, XdgPaths,
+    WeightQuant,
 };
 
 fn assert_invalid(mut cfg: ModelConfig, mutate: impl FnOnce(&mut ModelConfig)) {
@@ -234,10 +234,6 @@ fn quant_dtype_sizing_attn_bias_and_xdg_serde() {
         ..RopeLlama3Params::default()
     };
     assert!(l3.is_active());
-
-    let paths = XdgPaths::resolve_with(|_| None, Some(1000));
-    let decoded: XdgPaths = serde_json::from_str(&serde_json::to_string(&paths).unwrap()).unwrap();
-    assert_eq!(decoded, paths);
 }
 
 #[test]

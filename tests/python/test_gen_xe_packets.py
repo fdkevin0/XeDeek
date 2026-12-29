@@ -12,7 +12,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "gen_xe_packets.py"
-GENXML_DIR = REPO_ROOT / "crates" / "xedeek-l0" / "genxml"
+GENXML_DIR = REPO_ROOT / "crates" / "xedeek-gpu" / "genxml"
 
 SHARED_INSTRUCTIONS = {
     "PIPELINE_SELECT",

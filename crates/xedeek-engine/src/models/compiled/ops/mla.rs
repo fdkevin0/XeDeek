@@ -1,7 +1,7 @@
 //! Stateless Multi-Head Latent Attention (`MLA`), `noaux_tc` router, and separate-`gate`/`up`
 //! SwiGLU MLP dispatchers for [`super::super::CompiledEngine`].
 
-use xedeek_l0::{
+use xedeek_gpu::{
     ComputeSink, MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams,
     MlaRouterNoAuxTcParams, Q8GateUpSiluParams, W4a16Kernels, W4a16LinearSplitArgs,
 };

@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use xedeek_l0::L0Runtime;
+use xedeek_gpu::L0Runtime;
 use xedeek_runtime::api::GenMetrics;
 use xedeek_runtime::telemetry::{global_host_prober, RequestResourceSnapshot};
 
@@ -442,7 +442,7 @@ impl CompiledEngine {
         }
     }
 
-    pub(crate) fn step_counters(&self) -> ([u64; 10], xedeek_l0::L0Counters, PleCacheStats) {
+    pub(crate) fn step_counters(&self) -> ([u64; 10], xedeek_gpu::L0Counters, PleCacheStats) {
         (
             self.moe
                 .exec

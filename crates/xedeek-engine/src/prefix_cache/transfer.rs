@@ -1,7 +1,7 @@
 //! Generic GPU/host prefix state D2H snapshot capture and H2D restoration over
 //! [`crate::state::StateArena`] segments plus optional external `Paged`/`Tiered` KV caches.
 
-use xedeek_l0::{DeviceBuffer, ImmediateList, L0Result, L0Runtime, PinnedHostBuffer};
+use xedeek_gpu::{DeviceBuffer, ImmediateList, L0Result, L0Runtime, PinnedHostBuffer};
 use xedeek_runtime::api::MultimodalSpanKey;
 
 use super::store::{

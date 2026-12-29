@@ -6,10 +6,12 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
-use xedeek_core::{DaemonConfig, ModelRegistry, ModelSpec, XdgPaths};
-use xedeek_hf::{has_available_draft, inspect_model_path};
+use xedeek_core::{ModelRegistry, ModelSpec};
+use xedeek_model_io::{has_available_draft, inspect_model_path};
 use xedeek_runtime::telemetry::DaemonStateKind;
+use xedeek_server::DaemonConfig;
 use xedeek_server::{DaemonStatusResponse, LoadRequest, UnloadRequest};
+use xedeek_sys::XdgPaths;
 
 use crate::bench::{
     collect_bench_provenance, format_bench_markdown, format_bench_serve_markdown,
@@ -509,10 +511,10 @@ pub async fn cmd_bench(args: &BenchArgs, json: bool, xdg: &XdgPaths) -> Result<(
 
     let d2d_bandwidth = if args.profile_ops && !args.mock_engine {
         Some(
-            tokio::task::spawn_blocking(|| -> Result<xedeek_l0::D2dBandwidthReport> {
-                let l0 = xedeek_l0::L0Context::new()
+            tokio::task::spawn_blocking(|| -> Result<xedeek_gpu::D2dBandwidthReport> {
+                let l0 = xedeek_gpu::L0Context::new()
                     .context("failed to initialize Level Zero context for D2D bandwidth check")?;
-                xedeek_l0::measure_d2d_copy_bandwidth_gb_s(&l0, 256 * 1024 * 1024, 10)
+                xedeek_gpu::measure_d2d_copy_bandwidth_gb_s(&l0, 256 * 1024 * 1024, 10)
                     .context("D2D bandwidth microbenchmark failed")
             })
             .await
@@ -658,7 +660,8 @@ pub async fn cmd_qualify(args: &QualifyArgs, json: bool) -> Result<()> {
 mod tests {
     use std::fs;
     use tempfile::tempdir;
-    use xedeek_core::{ModelRegistry, ModelSpec, XdgPaths};
+    use xedeek_core::{ModelRegistry, ModelSpec};
+    use xedeek_sys::XdgPaths;
 
     use super::persist_use_overrides;
     use crate::cli::{DcBoxCliArgs, UseArgs};

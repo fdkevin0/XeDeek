@@ -265,14 +265,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn io_err(path: &Path, source: std::io::Error) -> CoreError {
+/// Wraps an I/O error with its target path as [`CoreError::Io`].
+pub fn io_err(path: &Path, source: std::io::Error) -> CoreError {
     CoreError::Io {
         path: path.display().to_string(),
         source,
     }
 }
 
-pub(crate) fn load_json<T>(
+/// Reads UTF-8 text from `path` and parses it via `parse`.
+pub fn load_json<T>(
     path: &Path,
     parse: impl FnOnce(&str) -> Result<T, CoreError>,
 ) -> Result<T, CoreError> {
@@ -280,7 +282,8 @@ pub(crate) fn load_json<T>(
     parse(&text)
 }
 
-pub(crate) fn load_json_or<T>(
+/// Reads UTF-8 text from `path` and parses via `parse`, or returns `default()` when missing.
+pub fn load_json_or<T>(
     path: &Path,
     default: impl FnOnce() -> T,
     parse: impl FnOnce(&str) -> Result<T, CoreError>,
@@ -292,13 +295,15 @@ pub(crate) fn load_json_or<T>(
     }
 }
 
-pub(crate) fn save_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), CoreError> {
+/// Serializes `value` as pretty-printed JSON with a trailing newline and writes atomically to `path`.
+pub fn save_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), CoreError> {
     let mut formatted = serde_json::to_string_pretty(value)?;
     formatted.push('\n');
     write_atomic(path, formatted.as_bytes()).map_err(|source| io_err(path, source))
 }
 
-pub(crate) fn ensure_valid(cond: bool, msg: &str) -> Result<(), CoreError> {
+/// Returns `Ok(())` when `cond` holds, or [`CoreError::Validation`] with `msg`.
+pub fn ensure_valid(cond: bool, msg: &str) -> Result<(), CoreError> {
     if cond {
         Ok(())
     } else {
@@ -306,6 +311,8 @@ pub(crate) fn ensure_valid(cond: bool, msg: &str) -> Result<(), CoreError> {
     }
 }
 
+/// Defines a `pub struct` alongside a `Default` impl supporting inline field default expressions.
+#[macro_export]
 macro_rules! define_config_with_defaults {
     (
         $(#[$struct_meta:meta])*
@@ -327,7 +334,7 @@ macro_rules! define_config_with_defaults {
         impl Default for $name {
             fn default() -> Self {
                 Self {
-                    $($field: define_config_with_defaults!(@val $($default)?),)*
+                    $($field: $crate::define_config_with_defaults!(@val $($default)?),)*
                 }
             }
         }
@@ -338,6 +345,8 @@ macro_rules! define_config_with_defaults {
 
 pub(crate) use define_config_with_defaults;
 
+/// Implements JSON load/save/CRUD helpers for a `BTreeMap`-backed persistent store.
+#[macro_export]
 macro_rules! impl_btree_store {
     (@core $store:ident, $field:ident, $doc_name:literal) => {
         impl $store {
@@ -348,12 +357,12 @@ macro_rules! impl_btree_store {
             }
 
             #[doc = concat!("Loads and validates a [`", $doc_name, "`] from `path`.")]
-            pub fn load(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+            pub fn load(path: impl AsRef<::std::path::Path>) -> Result<Self, $crate::CoreError> {
                 $crate::util::load_json(path.as_ref(), Self::from_json_str)
             }
 
             #[doc = concat!("Loads `path`, returning an empty [`", $doc_name, "`] if missing.")]
-            pub fn load_or_empty(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+            pub fn load_or_empty(path: impl AsRef<::std::path::Path>) -> Result<Self, $crate::CoreError> {
                 $crate::util::load_json_or(path.as_ref(), Self::new, Self::from_json_str)
             }
 
@@ -378,18 +387,18 @@ macro_rules! impl_btree_store {
         to_file: $to_file:expr,
         from_file: $from_file:expr $(,)?
     ) => {
-        $crate::util::impl_btree_store!(@core $store, $field, $doc_name);
+        $crate::impl_btree_store!(@core $store, $field, $doc_name);
 
         impl $store {
             /// Atomically writes this store as pretty-printed JSON to `path`.
-            pub fn save(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
+            pub fn save(&self, path: impl AsRef<::std::path::Path>) -> Result<(), $crate::CoreError> {
                 let to_file = $to_file;
                 let file = to_file(self.$field.values().cloned().collect());
                 $crate::util::save_json_atomic(path.as_ref(), &file)
             }
 
             /// Validates and inserts or replaces an entry.
-            pub fn upsert(&mut self, item: $val) -> Result<(), CoreError> {
+            pub fn upsert(&mut self, item: $val) -> Result<(), $crate::CoreError> {
                 let is_valid: fn(&$val) -> bool = $valid_fn;
                 $crate::util::ensure_valid(is_valid(&item), $invalid_msg)?;
                 let key_of = $key_fn;
@@ -403,8 +412,8 @@ macro_rules! impl_btree_store {
                 self.$field.values()
             }
 
-            fn from_json_str(text: &str) -> Result<Self, CoreError> {
-                let parse: fn(&str) -> Result<Vec<$val>, CoreError> = $from_file;
+            fn from_json_str(text: &str) -> Result<Self, $crate::CoreError> {
+                let parse: fn(&str) -> Result<Vec<$val>, $crate::CoreError> = $from_file;
                 let mut store = Self::new();
                 for item in parse(text)? {
                     store.upsert(item)?;
@@ -414,17 +423,17 @@ macro_rules! impl_btree_store {
         }
     };
     (@map $store:ident, $field:ident, $val:ty, $doc_name:literal) => {
-        $crate::util::impl_btree_store!(@core $store, $field, $doc_name);
+        $crate::impl_btree_store!(@core $store, $field, $doc_name);
 
         impl $store {
-            fn from_json_str(text: &str) -> Result<Self, CoreError> {
+            fn from_json_str(text: &str) -> Result<Self, $crate::CoreError> {
                 let store: Self = serde_json::from_str(text)?;
                 store.validate()?;
                 Ok(store)
             }
 
             /// Validates and atomically persists this store as pretty-printed JSON to `path`.
-            pub fn save(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
+            pub fn save(&self, path: impl AsRef<::std::path::Path>) -> Result<(), $crate::CoreError> {
                 self.validate()?;
                 $crate::util::save_json_atomic(path.as_ref(), self)
             }
@@ -459,16 +468,6 @@ pub(crate) use impl_btree_store;
 #[cfg(test)]
 pub(crate) fn eq_path(got: impl AsRef<Path>, want: &str) {
     assert_eq!(got.as_ref(), Path::new(want));
-}
-
-#[cfg(test)]
-pub(crate) fn env_from<'a>(
-    vars: &'a [(&'a str, &'a str)],
-) -> impl FnMut(&str) -> Option<std::ffi::OsString> + 'a {
-    move |key| {
-        vars.iter()
-            .find_map(|&(k, v)| (k == key).then(|| std::ffi::OsString::from(v)))
-    }
 }
 
 #[cfg(test)]

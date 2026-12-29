@@ -1,7 +1,7 @@
 //! Shared offline [`RecordingComputeSink`] harness for model-family forward dispatch tests.
 
 use xedeek_core::{ModelConfig, ModelFamily};
-use xedeek_l0::{
+use xedeek_gpu::{
     resolve_kernels_path, resolve_pack_path, ComputeSink, DeviceArena, KernelCatalog,
     RecordingComputeSink, DEFAULT_ARENA_ALIGNMENT, DEFAULT_MAX_SLAB_BYTES,
 };
@@ -196,7 +196,7 @@ pub(crate) struct SyntheticModelHarness {
 impl SyntheticModelHarness {
     pub(crate) fn open() -> Self {
         if let Some(p) = resolve_pack_path(&resolve_kernels_path()).filter(|p| p.is_file()) {
-            let pack = xedeek_l0::ZebinPack::from_file(&p).expect("load .zebin_pack");
+            let pack = xedeek_gpu::ZebinPack::from_file(&p).expect("load .zebin_pack");
             let catalog = KernelCatalog::from_zebin_pack_offline(&pack).expect("catalog");
             Self {
                 catalog,

@@ -5,11 +5,11 @@ use std::path::Path;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, TensorDType};
-use xedeek_hf::{inspect_hf_draft_dir, CheckpointSource, HfDraftFamily, SafetensorsLoader};
-use xedeek_l0::{
+use xedeek_gpu::{
     AttnKernels, DevBufRef, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context,
     PinnedHostBuffer, TypedResidual, TypedW4a16LinearArgs, W4a16Kernels,
 };
+use xedeek_model_io::{inspect_hf_draft_dir, CheckpointSource, HfDraftFamily, SafetensorsLoader};
 
 use xedeek_runtime::api::GenerateRequest;
 use xedeek_runtime::sampler::TokenSampler;
@@ -311,9 +311,9 @@ impl Eagle3Drafter {
             exec.list,
             self.d_eagle_emb,
         )?;
-        xedeek_l0::MiscKernels::new(exec.catalog).eagle3_dual_rmsnorm_concat(
+        xedeek_gpu::MiscKernels::new(exec.catalog).eagle3_dual_rmsnorm_concat(
             exec.list,
-            &xedeek_l0::Eagle3DualRmsnormConcatParams {
+            &xedeek_gpu::Eagle3DualRmsnormConcatParams {
                 embed: self.d_eagle_emb.addr(),
                 h_state: self.d_eagle_h_state.addr(),
                 input_ln_w: self.w.attn_norm.addr(),
@@ -388,7 +388,7 @@ impl Eagle3Drafter {
         let attn = AttnKernels::new(exec.catalog);
         attn.fused_qknorm_rope_kvwrite(
             exec.list,
-            &xedeek_l0::FusedQknormRopeKvwriteParams {
+            &xedeek_gpu::FusedQknormRopeKvwriteParams {
                 qkv: self.d_qkv.addr(),
                 q_norm: self.w.q_norm.opt_addr().unwrap_or(0),
                 k_norm: self.w.k_norm.opt_addr().unwrap_or(0),
@@ -412,7 +412,7 @@ impl Eagle3Drafter {
         if m_i32 <= 8 {
             attn.gqa_flash_decoding(
                 exec.list,
-                &xedeek_l0::GqaFlashDecodeParams {
+                &xedeek_gpu::GqaFlashDecodeParams {
                     q_rot: self.d_q_rot.addr(),
                     k_pages: kp,
                     k_scales: ks,
@@ -433,7 +433,7 @@ impl Eagle3Drafter {
         } else {
             attn.gqa_xmx_prefill_128(
                 exec.list,
-                &xedeek_l0::GqaXmxPrefill128Params {
+                &xedeek_gpu::GqaXmxPrefill128Params {
                     q_rot: self.d_q_rot.addr(),
                     k_pages: kp,
                     k_scales: ks,
@@ -507,7 +507,7 @@ impl Eagle3Drafter {
                 .d_residual
                 .offset_bytes((m - 1) * (hidden as usize) * 2);
             if save_h_state {
-                xedeek_l0::MiscKernels::new(exec.catalog).capture_aux_slice(
+                xedeek_gpu::MiscKernels::new(exec.catalog).capture_aux_slice(
                     exec.list,
                     last_row.addr(),
                     self.d_eagle_h_state.addr(),
@@ -595,7 +595,7 @@ impl Eagle3Drafter {
     ) -> Result<Vec<u8>, EngineError> {
         let fc_in = self.cfg.eagle_fc_in_dim() as usize;
         let aux_row_bytes = fc_in * 2;
-        xedeek_l0::MiscKernels::new(catalog).capture_aux_slice(
+        xedeek_gpu::MiscKernels::new(catalog).capture_aux_slice(
             list,
             src_row,
             self.d_boundary_aux.device_addr(),
@@ -627,7 +627,7 @@ impl Eagle3Drafter {
     ) -> Result<(), EngineError> {
         let fc_in = self.cfg.eagle_fc_in_dim() as usize;
         let dst_q = self.d_aux_queue.device_addr() + (queue_slot * fc_in * 2) as u64;
-        xedeek_l0::MiscKernels::new(catalog)
+        xedeek_gpu::MiscKernels::new(catalog)
             .capture_aux_slice(
                 list,
                 src_addr,
@@ -654,7 +654,7 @@ impl Eagle3Drafter {
             let fc_in = self.cfg.eagle_fc_in_dim() as usize;
             let q_addr = self.d_aux_queue.device_addr();
             let tail_aux = q_addr + (tokens.len() * fc_in * 2) as u64;
-            xedeek_l0::MiscKernels::new(exec.catalog).capture_aux_slice(
+            xedeek_gpu::MiscKernels::new(exec.catalog).capture_aux_slice(
                 exec.list,
                 tail_aux,
                 q_addr,

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use bytemuck::cast_slice;
 use xedeek_core::ModelConfig;
-use xedeek_l0::{
+use xedeek_gpu::{
     Dflash2Kernels, Dflash2TopkCandidatesArgs, ImmediateList, MiscKernels, PagedKvBufs,
     TypedResidual,
 };
@@ -121,7 +121,7 @@ impl EmbeddedMtpRunner {
         max_ctx: usize,
     ) -> Result<Self, EngineError> {
         let h = model.mtp_host();
-        xedeek_hf::precision::require_w4_draft(h.weight_precision)?;
+        xedeek_model_io::precision::require_w4_draft(h.weight_precision)?;
         let (ctx, target_cfg, target_dir) = (
             h.runtime.context().clone(),
             h.cfg,

@@ -4,12 +4,12 @@ use bytemuck::cast_slice;
 use half::f16;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{MemoryClass, ModelConfig, TensorDType};
-use xedeek_hf::quant_ext::quantize_pack_w4a16_g128_bf16;
-use xedeek_hf::{
+use xedeek_gpu::{DeviceArena, ImmediateList, KernelUnit, L0Context, PinnedHostBuffer};
+use xedeek_model_io::quant_ext::quantize_pack_w4a16_g128_bf16;
+use xedeek_model_io::{
     f32_slice_to_f16_bits, load_fused_w13_experts_layer, load_quantized_f32, load_quantized_linear,
     loader_has_nvfp4, pack_f32_linear, CheckpointSource, PackedLinear, SafetensorsLoader,
 };
-use xedeek_l0::{DeviceArena, ImmediateList, KernelUnit, L0Context, PinnedHostBuffer};
 
 use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant};

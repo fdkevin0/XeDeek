@@ -3,7 +3,7 @@
 //! `compiled`.
 
 use xedeek_core::{AttnGateType, ModelConfig, TensorDType};
-use xedeek_l0::{
+use xedeek_gpu::{
     ComputeSink, DevBufMut, DeviceArena, GdnAbConv1dSiluParams, GdnChunkedPrefillParams,
     GdnConv1dArgs, GdnKernels, GdnRecurrentBatchedParams, GdnRestoreReplay36lParams, KernelCatalog,
 };

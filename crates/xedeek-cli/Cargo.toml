@@ -14,7 +14,7 @@ path = "src/main.rs"
 [features]
 default = ["tui", "hub"]
 tui = ["dep:crossterm", "dep:futures-util", "dep:ratatui", "dep:unicode-width"]
-hub = ["xedeek-hf/hub"]
+hub = ["xedeek-model-io/hub"]
 
 [dependencies]
 anyhow = "1"
@@ -56,12 +56,16 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 ] }
 unicode-width = { workspace = true, optional = true }
 xedeek-core.workspace = true
-xedeek-cpu-moe.workspace = true
+xedeek-cpu.workspace = true
 xedeek-engine.workspace = true
-xedeek-hf = { workspace = true, features = ["tokenizer"] }
-xedeek-l0.workspace = true
+xedeek-frontend = { workspace = true, default-features = false, features = [
+  "tokenizer",
+] }
+xedeek-gpu.workspace = true
+xedeek-model-io.workspace = true
 xedeek-runtime.workspace = true
 xedeek-server.workspace = true
+xedeek-sys.workspace = true
 
 [dev-dependencies]
 hyper = { workspace = true, features = ["server"] }
@@ -69,6 +73,7 @@ schemars.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }
 xedeek-core = { workspace = true, features = ["schema"] }
+xedeek-server = { workspace = true, features = ["schema"] }
 
 [[test]]
 name = "pull_integration"

@@ -36,10 +36,10 @@ The optional model registry field `chat_protocol` accepts `jinja`, `jinja_parts`
 
 Use `reasoning_effort` for native encoding. With thinking disabled/enabled and no explicit effort, Qwen4 uses off/high, Mistral5 low/high and Harmony low/medium. Only native encoders reuse verified assistant segments.
 
-For tokenizer parity, put each checkpoint's tokenizer and metadata under `$XEDEEK_TEST_MODEL_DIR/<model key>` using keys from `benchmarks/matrix.json`. The fixtures in `crates/xedeek-hf/tests/fixtures/chat` record IDs from Jinja2 with Hugging Face tokenizers 0.22.2, Qwen4's encoding script with tiktoken, mistral-common 2.0.0rc1 and openai-harmony 0.0.8. Place the DeepSeek-V3 tokenizer files under `deepseek/` for the additional tool history check. No weights are required.
+For tokenizer parity, put each checkpoint's tokenizer and metadata under `$XEDEEK_TEST_MODEL_DIR/<model key>` using keys from `benchmarks/matrix.json`. The fixtures in `crates/xedeek-frontend/tests/fixtures/chat` record IDs from Jinja2 with Hugging Face tokenizers 0.22.2, Qwen4's encoding script with tiktoken, mistral-common 2.0.0rc1 and openai-harmony 0.0.8. Place the DeepSeek-V3 tokenizer files under `deepseek/` for the additional tool history check. No weights are required.
 
 ```bash
-cargo test --locked -p xedeek-hf --features tokenizer --test chat_live -- --ignored --test-threads=3
+cargo test --locked -p xedeek-frontend --features tokenizer --test chat_live -- --ignored --test-threads=3
 cargo test --locked -p xedeek-server --test chat_protocols_e2e -- --include-ignored
 ```
 
@@ -83,7 +83,7 @@ To build and verify a fat binary from source:
 stage=$(mktemp -d)
 git rev-parse HEAD > "$stage/revision"
 RUSTFLAGS="-Ctarget-cpu=x86-64-v3" cargo build --release --locked -p xedeek-cli --bin xedeek
-cargo build --release --locked -p xedeek-l0 --features pack-zstd --bin xedeek-pack-zebin
+cargo build --release --locked -p xedeek-gpu --features pack-zstd --bin xedeek-pack-zebin
 cp "${CARGO_TARGET_DIR:-target}/release/xedeek" "$stage/xedeek"
 strip "$stage/xedeek"
 ./scripts/build_zebin_pack.sh --arch acm-g10 --out "$stage/xedeek_acm_g10.zebin_pack"
@@ -94,7 +94,7 @@ strip "$stage/xedeek"
   --pack "$stage/xedeek_spir64.zebin_pack"
 "${CARGO_TARGET_DIR:-target}/release/xedeek-pack-zebin" verify "$stage/xedeek"
 (cd "$stage" && sha256sum xedeek revision > SHA256SUMS)
-XEDEEK_KERNELS_DIR="$stage/xedeek" cargo test --locked --release -p xedeek-l0 --test zebin_pack_tests --test a770_live_zebin -- --include-ignored --test-threads=1
+XEDEEK_KERNELS_DIR="$stage/xedeek" cargo test --locked --release -p xedeek-gpu --test zebin_pack_tests --test a770_live_zebin -- --include-ignored --test-threads=1
 XEDEEK_KERNELS_DIR="$stage/xedeek" cargo test --locked --release -p xedeek-engine --test kernels_ext_smoke -- --include-ignored --test-threads=1
 (cd "$stage" && sha256sum --check SHA256SUMS)
 ```

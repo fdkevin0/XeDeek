@@ -8,9 +8,9 @@ use std::time::Instant;
 
 use bytemuck::cast_slice;
 use xedeek_core::ModelConfig;
-use xedeek_cpu_moe::CpuMoeEngine;
-use xedeek_l0::event::ROUTE_SPIN_BUDGET_US;
-use xedeek_l0::{
+use xedeek_cpu::CpuMoeEngine;
+use xedeek_gpu::ROUTE_SPIN_BUDGET_US;
+use xedeek_gpu::{
     DeviceArena, DeviceBuffer, Event, EventPool, ImmediateList, KernelCatalog, L0Context,
     L0Runtime, MiscKernels, MoeKernels, PinnedHostBuffer,
 };

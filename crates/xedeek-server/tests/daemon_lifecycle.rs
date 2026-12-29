@@ -14,13 +14,15 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Notify};
-use xedeek_core::{DaemonConfig, ModelRegistry, ModelSpec, XdgPaths};
+use xedeek_core::{ModelRegistry, ModelSpec};
 use xedeek_runtime::telemetry::{DaemonStateKind, REDACTED_DAEMON_ERROR};
+use xedeek_server::DaemonConfig;
 use xedeek_server::{
     bind_control_uds, serve_control_uds_listener, serve_daemon_tcp, DaemonModelsResponse,
     DaemonState, DaemonStatusResponse, LifecycleProgressEvent, ReloadConfigResponse, RunnerBackend,
     RunnerExit, SessionConfig, UnloadResponse,
 };
+use xedeek_sys::XdgPaths;
 
 use common::stub::{ScriptedBackend, SpawnPlan, StubControl, StubEngine};
 use common::{
@@ -716,7 +718,7 @@ async fn spec_enabled_toggle_propagates_to_runner_and_status() {
     let sock = tmp.path().join("daemon-spec.sock");
     let backend = dynamic_text_backend(|req| {
         let has_draft =
-            xedeek_hf::has_available_draft(&req.spec.model, req.spec.draft_model.as_deref());
+            xedeek_model_io::has_available_draft(&req.spec.model, req.spec.draft_model.as_deref());
         req.spec.spec_enabled.unwrap_or(has_draft)
     });
 

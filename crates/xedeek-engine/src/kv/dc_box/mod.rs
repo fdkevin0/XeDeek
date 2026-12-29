@@ -7,7 +7,7 @@ mod tests;
 
 use std::cmp::Ordering;
 
-use xedeek_cpu_moe::dc_box::{
+use xedeek_cpu::dc_box::{
     build_dc_box_f32, score_dc_boxes_batch, score_dc_boxes_mla_batch, DcBoxScores,
     DC_BOX_BLOCK_TOKENS, DC_BOX_MLA_KV_LORA_DIM, DC_BOX_MLA_K_PE_DIM, DC_BOX_SUB_BOXES_PER_PAGE,
 };

@@ -50,7 +50,7 @@ pub(crate) fn run_prefill_chunks(
 mod tests {
     use super::*;
     use crate::causal_target::DevSlice;
-    use xedeek_l0::{DeviceArena, KernelCatalog, RecordingComputeSink};
+    use xedeek_gpu::{DeviceArena, KernelCatalog, RecordingComputeSink};
 
     #[test]
     fn rmsnorm_f16_typed_enforces_arena_id_and_disjoint_workspace_borrows() {

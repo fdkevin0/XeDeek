@@ -1,6 +1,6 @@
-//! Live Intel Arc A770 schema, launch smoke, and bit-exact parity tests for `xedeek-l0` kernels.
+//! Live Intel Arc A770 schema, launch smoke, and bit-exact parity tests for `xedeek-gpu` kernels.
 
-#[path = "../../xedeek-l0/tests/a770_live_zebin/harness.rs"]
+#[path = "../../xedeek-gpu/tests/a770_live_zebin/harness.rs"]
 mod harness;
 
 use std::time::Instant;
@@ -17,7 +17,7 @@ use xedeek_core::rope::build_rope_cos_sin_f16;
 use xedeek_core::{ModelConfig, ModelFamily};
 use xedeek_engine::compiled::{CompiledProgram, FusedOp, LowerConfig, WsSlot};
 use xedeek_engine::state::StateLayout;
-use xedeek_l0::{
+use xedeek_gpu::{
     AttnGateType, AttnKernels, CommandListGraph, CommandQueue, ComputeSink, DeviceBuffer,
     GdnChunkedPrefillParams, GdnKernels, Gqa256Params, Gqa64SinkKernels, Gqa64SinkParams,
     KvQuantMode, MiscKernels, MoeKernels, MutableKernelArgUpdate, PinnedHostBuffer,
@@ -758,8 +758,8 @@ struct GraphBenchBufs {
 }
 
 fn upload_dev_bytes(
-    ctx: &xedeek_l0::L0Context,
-    list: &mut xedeek_l0::ImmediateList,
+    ctx: &xedeek_gpu::L0Context,
+    list: &mut xedeek_gpu::ImmediateList,
     bytes: &[u8],
 ) -> DeviceBuffer {
     let mut d = DeviceBuffer::alloc_aligned(ctx, bytes.len().max(64)).unwrap();
@@ -870,7 +870,7 @@ enum SpikeDynKind {
     reason = "existing long integration test function"
 )]
 fn emit_compiled_decode_step_tracked<S: ComputeSink + ?Sized>(
-    catalog: &xedeek_l0::KernelCatalog,
+    catalog: &xedeek_gpu::KernelCatalog,
     ops: &[FusedOp],
     b: &mut GraphBenchBufs,
     use_b_input: bool,
@@ -1048,7 +1048,7 @@ fn emit_compiled_decode_step_tracked<S: ComputeSink + ?Sized>(
 }
 
 fn emit_compiled_decode_step<S: ComputeSink + ?Sized>(
-    catalog: &xedeek_l0::KernelCatalog,
+    catalog: &xedeek_gpu::KernelCatalog,
     ops: &[FusedOp],
     b: &mut GraphBenchBufs,
     use_b_input: bool,
@@ -1058,7 +1058,7 @@ fn emit_compiled_decode_step<S: ComputeSink + ?Sized>(
     emit_compiled_decode_step_tracked(catalog, ops, b, use_b_input, pos, sink, None);
 }
 
-fn read_norm_u16(list: &mut xedeek_l0::ImmediateList, b: &mut GraphBenchBufs) -> Vec<u16> {
+fn read_norm_u16(list: &mut xedeek_gpu::ImmediateList, b: &mut GraphBenchBufs) -> Vec<u16> {
     list.copy_d2h(&mut b.h_stage, &b.d_norm, 256 * 2, None, &[])
         .unwrap();
     list.synchronize().unwrap();
@@ -1214,7 +1214,7 @@ fn compiled_engine_l0_graph_replay_latency_live() {
     run_compiled_graph_replay_benchmark();
 }
 
-fn spike_reset_kv(list: &mut xedeek_l0::ImmediateList, b: &mut GraphBenchBufs) {
+fn spike_reset_kv(list: &mut xedeek_gpu::ImmediateList, b: &mut GraphBenchBufs) {
     for kv in [
         &mut b.d_k_pages,
         &mut b.d_k_scales,
@@ -1226,7 +1226,7 @@ fn spike_reset_kv(list: &mut xedeek_l0::ImmediateList, b: &mut GraphBenchBufs) {
     list.synchronize().unwrap();
 }
 
-fn spike_stage_input(list: &mut xedeek_l0::ImmediateList, b: &mut GraphBenchBufs, vals: &[u16]) {
+fn spike_stage_input(list: &mut xedeek_gpu::ImmediateList, b: &mut GraphBenchBufs, vals: &[u16]) {
     let bytes = bytemuck::cast_slice(vals);
     b.h_stage.as_bytes_mut()[..bytes.len()].copy_from_slice(bytes);
     list.copy_h2d(&mut b.d_in_a, &b.h_stage, bytes.len(), None, &[])

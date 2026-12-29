@@ -10,7 +10,7 @@ use xedeek_engine::{
     estimate_vram_budget, plan_nonuniform_hot_caps, summarize_manifest_dhc, VramBudgetParams,
     WeightQuant,
 };
-use xedeek_hf::inspect_hf_dir;
+use xedeek_model_io::inspect_hf_dir;
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU / local model weights"]

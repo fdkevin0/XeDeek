@@ -1,12 +1,13 @@
 //! Rust-side single-source-of-truth parity gate verifying `schemas/{daemon,models}.schema.json`
 //! and `examples/{daemon,models}.json.example` against `schemars::schema_for!` on
-//! `xedeek_core::{DaemonConfig, ModelRegistry}`.
+//! `xedeek_server::DaemonConfig` and `xedeek_core::ModelRegistry`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use xedeek_core::{DaemonConfig, ModelRegistry};
+use xedeek_core::ModelRegistry;
+use xedeek_server::DaemonConfig;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

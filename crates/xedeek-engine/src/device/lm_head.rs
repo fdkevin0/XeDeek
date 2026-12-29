@@ -2,12 +2,12 @@
 //! single-token decode and `M<=16` Top-64 verify, with `-inf` masking for 64-padded vocabularies.
 
 use xedeek_core::TensorDType;
-use xedeek_hf::PackedLinear;
-use xedeek_l0::{
+use xedeek_gpu::{
     ArgmaxTop1ProbResult, ComputeSink, DevBufMut, DevBufRef, DeviceArena, DeviceBuffer,
     GpuArgmaxTop1ProbParams, ImmediateList, KernelCatalog, L0Context, L0Result, MiscKernels,
     PinnedHostBuffer, TypedResidual, W4a16Kernels,
 };
+use xedeek_model_io::PackedLinear;
 
 use crate::causal_target::{argmax_tie_smallest, upload_buf, with_upload_ring, DevSlice};
 use crate::linear_dispatch::{LinearWeight, LinearWeightRef, WeightQuant};
@@ -554,14 +554,14 @@ pub(crate) fn dispatch_lm_head_f32<S: ComputeSink + ?Sized>(
 ) -> L0Result<()> {
     let w4 = W4a16Kernels::new(catalog);
     if quant == WeightQuant::F16 {
-        let args = xedeek_l0::F16LinearArgs {
+        let args = xedeek_gpu::F16LinearArgs {
             x,
             weight,
             out,
             m,
             n,
             k,
-            epilogue: xedeek_l0::F16Epilogue::Logits,
+            epilogue: xedeek_gpu::F16Epilogue::Logits,
         };
         w4.f16_linear(sink, &args, None, &[])
     } else {

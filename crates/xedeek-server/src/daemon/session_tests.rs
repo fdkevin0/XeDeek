@@ -6,8 +6,8 @@ use std::task::{Context, Poll, Waker};
 use async_trait::async_trait;
 use base64::Engine as _;
 use serde_json::json;
-use xedeek_hf::build_byte_level_vocab;
-use xedeek_hf::vision::{VisionConfig, VisionEmbedding};
+use xedeek_frontend::vision::{VisionConfig, VisionEmbedding};
+use xedeek_model_io::build_byte_level_vocab;
 use xedeek_runtime::telemetry::TelemetryProbePaths;
 
 use super::*;
@@ -123,7 +123,7 @@ struct CountingVisionBackend {
 
 impl CountingVisionBackend {
     fn new() -> Self {
-        let mut cfg = VisionConfig::qwen4_35b_a3b();
+        let mut cfg = VisionConfig::default_standard_vit();
         cfg.min_pixels = 32 * 32;
         Self::with_config(cfg)
     }
@@ -711,7 +711,7 @@ async fn vision_cache_isolates_config_fingerprint_and_model_id() {
     let shared_cache = Arc::new(VisionEmbeddingCache::default());
     let img = synthetic_png_data_url(64, 64, b"iso-img");
 
-    let mut cfg_a = VisionConfig::qwen4_35b_a3b();
+    let mut cfg_a = VisionConfig::default_standard_vit();
     cfg_a.min_pixels = 32 * 32;
     cfg_a.max_pixels = 512 * 512;
     let mut cfg_b = cfg_a.clone();
@@ -769,7 +769,7 @@ struct GatedVisionBackend {
 
 impl GatedVisionBackend {
     fn new(entered: mpsc::Sender<usize>, release: Arc<Notify>) -> Self {
-        let mut cfg = VisionConfig::qwen4_35b_a3b();
+        let mut cfg = VisionConfig::default_standard_vit();
         cfg.min_pixels = 32 * 32;
         Self {
             cfg,
@@ -821,10 +821,10 @@ impl VisionBackend for GatedVisionBackend {
 }
 
 fn test_vit_coordinator(max_concurrent: usize, max_queued: usize) -> Arc<VisionEncodeCoordinator> {
-    let plan = xedeek_cpu_moe::VitCorePlan {
+    let plan = xedeek_sys::VitCorePlan {
         cpus: vec![0],
         num_threads: 1,
-        tier: xedeek_cpu_moe::VitCoreIsolationTier::SharedFallback,
+        tier: xedeek_sys::VitCoreIsolationTier::SharedFallback,
     };
     Arc::new(VisionEncodeCoordinator::with_plan_and_limits(
         plan,

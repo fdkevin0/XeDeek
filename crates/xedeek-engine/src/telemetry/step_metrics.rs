@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crate::policy::ExpertResidencyTracker;
 use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
 use xedeek_core::ModelConfig;
-use xedeek_l0::L0Counters;
+use xedeek_gpu::L0Counters;
 use xedeek_runtime::api::GenMetrics;
 use xedeek_runtime::telemetry::{
     compute_submit_gap_ms, global_host_prober, HardwareCostMetrics, RequestResourceSnapshot,

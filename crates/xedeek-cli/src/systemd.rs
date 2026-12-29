@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
-use xedeek_core::{write_atomic, DaemonConfig, ModelRegistry, XdgPaths};
+use xedeek_core::{write_atomic, ModelRegistry};
+use xedeek_server::DaemonConfig;
+use xedeek_sys::XdgPaths;
 
 use crate::cli::{DaemonInstallArgs, DaemonLogsArgs, DaemonUninstallArgs};
 
@@ -138,7 +140,7 @@ pub fn install_daemon_with(
     } else {
         fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf())
     };
-    let has_kernel_pack = xedeek_l0::has_embedded_trailer(&target_exe);
+    let has_kernel_pack = xedeek_gpu::has_embedded_trailer(&target_exe);
 
     let daemon_cfg_path = xdg.daemon_config_path();
     let created_daemon_config = if daemon_cfg_path.exists() {

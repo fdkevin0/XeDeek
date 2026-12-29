@@ -26,11 +26,13 @@ use xedeek_cli::{
     ChatArgs, ChatOutcome, Cli, Command, DaemonAction, DaemonControlClient, DaemonInstallArgs,
     DaemonUninstallArgs, DoctorArgs, ProcessRunnerBackend, SystemCommandRunner, UseArgs,
 };
-use xedeek_core::{DaemonConfig, ModelRegistry, ModelSpec, XdgPaths};
+use xedeek_core::{ModelRegistry, ModelSpec};
 use xedeek_runtime::telemetry::DaemonStateKind;
+use xedeek_server::DaemonConfig;
 use xedeek_server::{
     xdg_config_loader, LoadRequest, RunnerBackend, RunnerSpawnRequest, UnloadRequest,
 };
+use xedeek_sys::XdgPaths;
 
 #[derive(Default)]
 struct RecordingRunner(Mutex<Vec<(String, Vec<String>)>>);
@@ -309,9 +311,9 @@ fn systemd_install_recognizes_embedded_xzfb_trailer_without_sidecar_copy() {
     let fat_exe = tmp.path().join("bin/xedeek");
     fs::create_dir_all(fat_exe.parent().unwrap()).unwrap();
 
-    let mut fat_bytes = vec![0u8; 16 + xedeek_l0::FAT_BINARY_FOOTER_LEN];
+    let mut fat_bytes = vec![0u8; 16 + xedeek_gpu::FAT_BINARY_FOOTER_LEN];
     fat_bytes[0..4].copy_from_slice(b"\x7fELF");
-    fat_bytes[16..20].copy_from_slice(&xedeek_l0::FAT_BINARY_MAGIC);
+    fat_bytes[16..20].copy_from_slice(&xedeek_gpu::FAT_BINARY_MAGIC);
     fs::write(&fat_exe, &fat_bytes).unwrap();
     fs::write(
         fat_exe.parent().unwrap().join("xedeek_acm_g10.zebin_pack"),
@@ -330,7 +332,7 @@ fn systemd_install_recognizes_embedded_xzfb_trailer_without_sidecar_copy() {
     let rep = install_daemon_with(&args, &xdg, &fat_exe, Some(&home), &runner).unwrap();
     assert!(rep.has_kernel_pack);
     assert!(!xdg.data_dir.join("kernels").exists());
-    assert!(xedeek_l0::has_embedded_trailer(&rep.exe_path));
+    assert!(xedeek_gpu::has_embedded_trailer(&rep.exe_path));
 }
 
 #[tokio::test]

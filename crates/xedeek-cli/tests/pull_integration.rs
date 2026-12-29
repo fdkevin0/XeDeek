@@ -14,7 +14,7 @@ use hyper::StatusCode;
 use serde_json::{json, Value};
 use tempfile::tempdir;
 use xedeek_core::ModelRegistry;
-use xedeek_hf::{
+use xedeek_model_io::{
     inspect_hf_dir, inspect_model_path, write_safetensors, GgmlType, SafetensorsOutputTensor,
 };
 

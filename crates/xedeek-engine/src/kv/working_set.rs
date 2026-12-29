@@ -2,8 +2,8 @@
 //! `[-1..+4]` cross-boundary span expansion & coalescing, Pinned-Clock VRAM slot cache,
 //! Host-USM LRU slot allocator, and paged host KV gather routines.
 
-use xedeek_cpu_moe::dc_box::DC_BOX_BLOCK_TOKENS;
-use xedeek_cpu_moe::ApstKeepaliveConfig;
+use xedeek_cpu::dc_box::DC_BOX_BLOCK_TOKENS;
+use xedeek_sys::ApstKeepaliveConfig;
 
 use crate::kv::cold_store::{ColdBlockKey, ColdBlockRequest, PreIoReadPlan};
 use crate::kv::{KvError, KV_PAGE_TOKENS};

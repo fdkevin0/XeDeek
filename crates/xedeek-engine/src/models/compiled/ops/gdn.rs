@@ -2,7 +2,7 @@
 //! snapshot/replay + ping-pong rollback buffers backed by [`crate::state::StateArena`].
 
 use xedeek_core::{AttnGateType, ModelConfig};
-use xedeek_l0::{
+use xedeek_gpu::{
     ComputeSink, DeviceBuffer, GdnKernels, GdnReplayLayerPtrs, ImmediateList, KernelCatalog,
     L0Context,
 };

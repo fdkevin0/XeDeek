@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use xedeek_cpu_moe::ApstKeepaliveConfig;
+use xedeek_sys::ApstKeepaliveConfig;
 
 use crate::kv::cold_store::{unpack_quad_payload, ColdBlockKey, ColdBlockStore, ColdPageGeometry};
 use crate::kv::{validate_zero_host_spill_dir, KV_PAGE_TOKENS};
@@ -828,7 +828,7 @@ mod tests {
     use std::path::Path;
 
     use crate::kv::cold_store::COLD_BLOCK_HEADER_BYTES;
-    use xedeek_cpu_moe::DIRECT_BLOCK_ALIGN;
+    use xedeek_sys::DIRECT_BLOCK_ALIGN;
 
     fn concat_pages(qi: usize, pages: &[usize]) -> [Vec<u8>; 4] {
         let pats: Vec<[Vec<u8>; 4]> = pages.iter().map(|&lp| page_bytes(qi, lp)).collect();

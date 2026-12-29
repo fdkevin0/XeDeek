@@ -8,18 +8,20 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use xedeek_core::{DaemonConfig, ModelSpec, XdgPaths};
+use xedeek_core::ModelSpec;
 pub use xedeek_engine::apply_spec_override;
 use xedeek_engine::{
     normalize_optional_path, resolve_effective_draft_path, CausalTarget, EngineBuilder,
     ManagedCausalEngine,
 };
-pub use xedeek_hf::is_supported_model_path;
-use xedeek_hf::tokenizer::ModelTokenizer;
-use xedeek_hf::{
+use xedeek_frontend::tokenizer::ModelTokenizer;
+pub use xedeek_model_io::is_supported_model_path;
+use xedeek_model_io::{
     build_byte_level_vocab, is_gguf_model_path, resolve_tokenizer_path, GgufLoader, HfDirManifest,
 };
+use xedeek_server::DaemonConfig;
 use xedeek_server::{InferenceEngine, InferenceError, SessionConfig};
+use xedeek_sys::XdgPaths;
 
 use crate::calibrate::probe_sysfs_vram_and_driver;
 pub use crate::mock::{MockEngine, MockEngineConfig};
@@ -76,7 +78,7 @@ pub fn session_config_from_spec(spec: &ModelSpec, daemon_cfg: &DaemonConfig) -> 
 }
 
 fn probe_active_gpu_fingerprint() -> Option<(String, String)> {
-    let ctx = xedeek_l0::L0Context::new().ok()?;
+    let ctx = xedeek_gpu::L0Context::new().ok()?;
     let info = ctx.device_info();
     let (_, driver) = probe_sysfs_vram_and_driver(
         Path::new("/sys/class/drm"),
@@ -127,7 +129,18 @@ impl DefaultEngineBuilder {
                 ..MockEngineConfig::default()
             })));
         }
-        let runner = EngineBuilder::new(model_id, spec, daemon_cfg, xdg)
+        let kv_cache_dir = (daemon_cfg.kv_cache_disk_gb > 0.0)
+            .then(|| daemon_cfg.effective_kv_cache_dir(xdg, model_id));
+        let runtime = xedeek_engine::EngineRuntimeDefaults {
+            moe_cpu_threads: daemon_cfg.moe_cpu_threads,
+            kv_cache_dir: kv_cache_dir.as_deref(),
+            kv_cache_disk_gb: daemon_cfg.kv_cache_disk_gb,
+            kv_cache_ttl_hours: daemon_cfg.kv_cache_ttl_hours,
+            max_batch_size: daemon_cfg.max_batch_size,
+            zero_host_kv: daemon_cfg.zero_host_kv,
+            dc_box: daemon_cfg.dc_box,
+        };
+        let runner = EngineBuilder::new(model_id, spec, runtime, xdg)
             .with_gpu_fingerprint_probe(probe_active_gpu_fingerprint)
             .build()?;
         Ok(finalize_loaded_engine(
@@ -160,7 +173,7 @@ fn extract_vocab_pieces_for_spec(model_id: &str, spec: &ModelSpec) -> Option<Vec
     } else {
         let p = resolve_tokenizer_path(&spec.model, explicit)?;
         (
-            xedeek_hf::tokenizer::BpeTokenizer::from_file(&p)
+            xedeek_frontend::tokenizer::BpeTokenizer::from_file(&p)
                 .map(|t| t.vocab_pieces())
                 .map_err(anyhow::Error::new),
             "tokenizer.json",

@@ -5,7 +5,7 @@ use xedeek_core::{
     build_rope_cos_sin_f32, AttnGateType, MemoryClass, ModelConfig, NemoChonkFfnKind,
     NemoChonkMixerKind,
 };
-use xedeek_l0::{
+use xedeek_gpu::{
     DeviceArena, ImmediateList, L0Context, INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK,
 };
 

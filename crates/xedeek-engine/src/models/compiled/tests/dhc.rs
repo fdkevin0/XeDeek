@@ -5,8 +5,8 @@ use std::path::Path;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, TensorDType};
-use xedeek_hf::SafetensorsLoader;
-use xedeek_l0::{DeviceArena, PagedKvBufs};
+use xedeek_gpu::{DeviceArena, PagedKvBufs};
+use xedeek_model_io::SafetensorsLoader;
 
 use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant};
 use crate::gdn::{dispatch_gdn_core, GdnDispatchEnv, GdnRecurrentMode, GdnStepArgs};

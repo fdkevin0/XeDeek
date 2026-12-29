@@ -10,11 +10,11 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use xedeek_core::{EnvCheckStatus, EnvDiagnostic};
-use xedeek_l0::zebin_pack::intel_gpu_arch;
-use xedeek_l0::{
+use xedeek_gpu::intel_gpu_arch;
+use xedeek_gpu::{
     xe_direct_supports_arch, xe_direct_supports_arch_auto, GpuBackendSelection, L0Error,
 };
+use xedeek_sys::{EnvCheckStatus, EnvDiagnostic};
 
 const INTEL_VENDOR_ID: u32 = 0x8086;
 const PCI_CLASS_BRIDGE: u64 = 0x060400;

@@ -6,11 +6,11 @@ use common::stub::{LoadedTestServer, StubEngine};
 use common::{assert_json_subset, harmony_tokenizer, inkling_tokenizer};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use xedeek_hf::tokenizer::ModelTokenizer;
+use xedeek_frontend::tokenizer::ModelTokenizer;
 use xedeek_server::SessionConfig;
 
 struct ProtocolCase<'a> {
-    tokenizer: std::sync::Arc<xedeek_hf::tokenizer::ModelTokenizer>,
+    tokenizer: std::sync::Arc<xedeek_frontend::tokenizer::ModelTokenizer>,
     model: &'a str,
     ctx: usize,
     reply: &'a str,

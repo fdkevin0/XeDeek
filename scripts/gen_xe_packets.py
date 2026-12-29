@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Deterministic Rust packet encoder generator from MIT Mesa GenXML subsets.
 
-Reads each `crates/xedeek-l0/genxml/*_min.xml` in `TARGETS` using Python's standard
+Reads each `crates/xedeek-gpu/genxml/*_min.xml` in `TARGETS` using Python's standard
 library only (`xml.etree.ElementTree`) and emits strongly typed, zero-`unsafe` Rust
-packet structs and bit-masked encoders into `crates/xedeek-l0/src/xe_direct/`.
+packet structs and bit-masked encoders into `crates/xedeek-gpu/src/xe_direct/`.
 
 Use `--check` in CI to verify every checked-in generated file is strictly up to date.
 """
@@ -30,14 +30,14 @@ class Target:
 
 TARGETS = (
     Target(
-        xml=Path("crates/xedeek-l0/genxml/gen125_min.xml"),
-        out=Path("crates/xedeek-l0/src/xe_direct/packets_gen.rs"),
+        xml=Path("crates/xedeek-gpu/genxml/gen125_min.xml"),
+        out=Path("crates/xedeek-gpu/src/xe_direct/packets_gen.rs"),
         mesa_file="gen125.xml",
         platform="GFX125 / DG2 / Arc Alchemist",
     ),
     Target(
-        xml=Path("crates/xedeek-l0/genxml/gen20_min.xml"),
-        out=Path("crates/xedeek-l0/src/xe_direct/packets_gen20.rs"),
+        xml=Path("crates/xedeek-gpu/genxml/gen20_min.xml"),
+        out=Path("crates/xedeek-gpu/src/xe_direct/packets_gen20.rs"),
         mesa_file="xe2.xml",
         platform="XE2 / BMG / Arc Battlemage",
     ),
@@ -344,11 +344,11 @@ def _emit_container(
         lines.append("#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]")
     else:
         lines.append("#[derive(Debug, Clone, Copy, PartialEq, Eq)]")
-    lines.append(f"pub struct {c.rust_name} {{")
+    lines.append(f"pub(crate) struct {c.rust_name} {{")
 
     for f in c.fields:
         rty = _rust_type_for_field(f, struct_names)
-        lines.append(f"    pub {f.rust_name}: {rty},")
+        lines.append(f"    pub(crate) {f.rust_name}: {rty},")
 
     for g in fixed_groups:
         if len(g.fields) != 1 or g.size_bits != 32:
@@ -356,7 +356,7 @@ def _emit_container(
             raise ValueError(msg)
         gf = g.fields[0]
         rty = _rust_type_for_field(gf, struct_names)
-        lines.append(f"    pub {gf.rust_name}: [{rty}; {g.count}],")
+        lines.append(f"    pub(crate) {gf.rust_name}: [{rty}; {g.count}],")
 
     lines.append("}")
     lines.append("")
@@ -382,18 +382,18 @@ def _emit_container(
     lines.append(f"impl {c.rust_name} {{")
     if c.length is not None:
         lines.append(f"    /// Nominal packet length in 32-bit DWords (`{c.xml_name}`).")
-        lines.append(f"    pub const LENGTH_DWORDS: usize = {nominal_dw};")
+        lines.append(f"    pub(crate) const LENGTH_DWORDS: usize = {nominal_dw};")
     else:
         lines.append(f"    /// Fixed header length in 32-bit DWords (`{c.xml_name}`).")
-        lines.append(f"    pub const HEADER_DWORDS: usize = {max_dw};")
+        lines.append(f"    pub(crate) const HEADER_DWORDS: usize = {max_dw};")
     if max_dw > nominal_dw:
         lines.append(
             "    /// Maximum packet length in 32-bit DWords (including 64-bit tail field)."
         )
-        lines.append(f"    pub const MAX_LENGTH_DWORDS: usize = {max_dw};")
+        lines.append(f"    pub(crate) const MAX_LENGTH_DWORDS: usize = {max_dw};")
     if c.bias is not None:
         lines.append("    /// Hardware `DWord Length` bias (`total_dwords - LENGTH_BIAS`).")
-        lines.append(f"    pub const LENGTH_BIAS: u32 = {c.bias};")
+        lines.append(f"    pub(crate) const LENGTH_BIAS: u32 = {c.bias};")
 
     # Emit named field value constants (deduplicated)
     seen_consts: dict[str, int] = {}
@@ -406,7 +406,7 @@ def _emit_container(
                     raise ValueError(msg)
                 continue
             seen_consts[cname] = val.value
-            lines.append(f"    pub const {cname}: u32 = {val.value};")
+            lines.append(f"    pub(crate) const {cname}: u32 = {val.value};")
 
     # Fixed / header encode method
     if c.length is None and var_groups:
@@ -421,7 +421,7 @@ def _emit_container(
         lines.append("")
         lines.append("    /// Encode the header DWord for `trailing_count` trailing group entries.")
         lines.append("    #[must_use]")
-        lines.append("    pub fn encode_header(&self, trailing_count: usize) -> u32 {")
+        lines.append("    pub(crate) fn encode_header(&self, trailing_count: usize) -> u32 {")
         lines.append("        let mut cmd = *self;")
         lines.append("        let total_dw = Self::HEADER_DWORDS + trailing_count;")
         lines.append(f"        cmd.dword_length = (total_dw as u32).saturating_sub({bias});")
@@ -434,7 +434,9 @@ def _emit_container(
         lines.append("    }")
         lines.append("")
         lines.append("    /// Append the header and all trailing entries into `out`.")
-        lines.append(f"    pub fn emit(&self, trailing: &[{elem_ty}], out: &mut Vec<u32>) {{")
+        lines.append(
+            f"    pub(crate) fn emit(&self, trailing: &[{elem_ty}], out: &mut Vec<u32>) {{"
+        )
         lines.append("        out.push(self.encode_header(trailing.len()));")
         lines.append("        for item in trailing {")
         if vf.field_type in struct_lengths:
@@ -447,7 +449,7 @@ def _emit_container(
         lines.append("")
         lines.append(f"    /// Encode `{c.xml_name}` into `{max_dw}` little-endian 32-bit DWords.")
         lines.append("    #[must_use]")
-        lines.append(f"    pub fn encode(&self) -> [u32; {max_dw}] {{")
+        lines.append(f"    pub(crate) fn encode(&self) -> [u32; {max_dw}] {{")
         lines.append(f"        let mut dw = [0u32; {max_dw}];")
         for f in c.fields:
             lines.extend(
@@ -462,7 +464,7 @@ def _emit_container(
         lines.append("    }")
         lines.append("")
         lines.append(f"    /// Append the encoded `{c.xml_name}` DWords into `out`.")
-        lines.append("    pub fn emit(&self, out: &mut Vec<u32>) {")
+        lines.append("    pub(crate) fn emit(&self, out: &mut Vec<u32>) {")
         if (
             max_dw > nominal_dw
             and c.bias is not None
@@ -491,7 +493,7 @@ def _emit_container(
                     "    /// Append this command followed by `extra_pairs` trailing `(offset, data)` entries."
                 )
                 lines.append(
-                    f"    pub fn emit_with_extra_pairs(&self, extra_pairs: &[({t0}, {t1})], out: &mut Vec<u32>) {{"
+                    f"    pub(crate) fn emit_with_extra_pairs(&self, extra_pairs: &[({t0}, {t1})], out: &mut Vec<u32>) {{"
                 )
                 lines.append("        let mut cmd = *self;")
                 lines.append("        let total_dw = Self::LENGTH_DWORDS + extra_pairs.len() * 2;")
@@ -608,14 +610,14 @@ def generate_rust(target: Target) -> str:
     for en in enums:
         mod_name = to_snake_case(en.name)
         out.append(f"/// Hardware enum `{en.name}` from Mesa `{target.mesa_file}`.")
-        out.append(f"pub mod {mod_name} {{")
+        out.append(f"pub(crate) mod {mod_name} {{")
         for val in en.values:
             cname = (
                 f"{to_upper_ident(en.prefix)}_{to_upper_ident(val.name)}"
                 if en.prefix
                 else to_upper_ident(val.name)
             )
-            out.append(f"    pub const {cname}: u32 = {val.value};")
+            out.append(f"    pub(crate) const {cname}: u32 = {val.value};")
         out.append("}")
         out.append("")
 

@@ -11,8 +11,8 @@ use xedeek_core::quant::nvfp4::{dequantize_unpack_nvfp4_g16, Nvfp4G16Spec};
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 pub(crate) use xedeek_core::ExpertQuant;
 use xedeek_core::TensorDType;
-use xedeek_cpu_moe::MoeWeightFormat;
-use xedeek_l0::{
+use xedeek_cpu::MoeWeightFormat;
+use xedeek_gpu::{
     ArenaAccess, ArenaAlloc, ArenaId, ComputeSink, DevBufMut, DevBufRef, DeviceArena, DeviceBuffer,
     Event, EventPool, ImmediateList, KernelCatalog, L0Context, L0Error, L0Result, L0Runtime,
     PinnedHostBuffer,
@@ -833,7 +833,7 @@ impl AuxCaptureBuf {
         if aux_addr == 0 {
             return Err(EngineError::Runtime("AuxCaptureBuf not allocated".into()));
         }
-        xedeek_l0::MiscKernels::new(catalog).capture_aux_slice(
+        xedeek_gpu::MiscKernels::new(catalog).capture_aux_slice(
             sink,
             residual_dev,
             aux_addr,
@@ -1573,12 +1573,12 @@ pub(crate) fn rmsnorm_f16_typed<S: ComputeSink + ?Sized>(
     let x_buf = x.borrow_ref::<u16>(&mut scope, elems)?;
     let out_buf = out.borrow_mut::<u16>(&mut scope, elems)?;
     let w_buf = w.as_typed_ref::<f32>(weight_arena, hidden as usize)?;
-    xedeek_l0::MiscKernels::new(catalog)
+    xedeek_gpu::MiscKernels::new(catalog)
         .rmsnorm(sink, x_buf, w_buf, out_buf, m, hidden, eps, None, &[])
         .map_err(EngineError::from)
 }
 
-/// Returns the matching `xedeek-cpu-moe` [`MoeWeightFormat`] for `W3A16G64`/`W4A16G128`/`W4A16G32Asym`
+/// Returns the matching `xedeek-cpu` [`MoeWeightFormat`] for `W3A16G64`/`W4A16G128`/`W4A16G32Asym`
 /// (`None` for `Nvfp4G16`/`Mxfp4G32`, which use dedicated FP4 CPU backends).
 #[inline]
 #[must_use]
@@ -1591,7 +1591,7 @@ pub(crate) const fn expert_quant_cpu_moe_fmt(quant: ExpertQuant) -> Option<MoeWe
     }
 }
 
-/// Converts a `xedeek-cpu-moe` [`MoeWeightFormat`] back to [`ExpertQuant`].
+/// Converts a `xedeek-cpu` [`MoeWeightFormat`] back to [`ExpertQuant`].
 #[inline]
 #[must_use]
 pub(crate) const fn cpu_moe_fmt_to_expert_quant(fmt: MoeWeightFormat) -> ExpertQuant {
@@ -1610,15 +1610,17 @@ pub(crate) fn tensor_dtype_cpu_moe_fmt(dt: TensorDType) -> Result<MoeWeightForma
         .ok_or_else(|| EngineError::Runtime(format!("unsupported MoE weight dtype {dt:?}")))
 }
 
-/// Unpacks a [`xedeek_hf::PackedExpertBank`] into `(qw, f16_sc, nvfp4_sc, nvfp4_global_scales)`.
+/// Unpacks a [`xedeek_model_io::PackedExpertBank`] into `(qw, f16_sc, nvfp4_sc, nvfp4_global_scales)`.
 pub(crate) fn split_expert_bank(
-    bank: xedeek_hf::PackedExpertBank,
+    bank: xedeek_model_io::PackedExpertBank,
 ) -> (Vec<u32>, Vec<u16>, Vec<u8>, Vec<f32>) {
     match bank {
-        xedeek_hf::PackedExpertBank::W4a16 { qw, sc, .. }
-        | xedeek_hf::PackedExpertBank::W4a16G32Asym { qw, sc, .. }
-        | xedeek_hf::PackedExpertBank::W3a16 { qw, sc, .. } => (qw, sc, Vec::new(), Vec::new()),
-        xedeek_hf::PackedExpertBank::Nvfp4 {
+        xedeek_model_io::PackedExpertBank::W4a16 { qw, sc, .. }
+        | xedeek_model_io::PackedExpertBank::W4a16G32Asym { qw, sc, .. }
+        | xedeek_model_io::PackedExpertBank::W3a16 { qw, sc, .. } => {
+            (qw, sc, Vec::new(), Vec::new())
+        }
+        xedeek_model_io::PackedExpertBank::Nvfp4 {
             qw,
             sc,
             global_scales,

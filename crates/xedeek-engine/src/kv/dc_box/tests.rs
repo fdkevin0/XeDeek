@@ -10,8 +10,8 @@ use rand::Rng as _;
 use rand::SeedableRng as _;
 use rand_chacha::ChaCha8Rng;
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_cpu_moe::dc_box::{DC_BOX_MLA_KV_LORA_DIM, DC_BOX_MLA_K_PE_DIM};
-use xedeek_cpu_moe::{ApstKeepaliveConfig, NvmeApstKeepalive, DIRECT_BLOCK_ALIGN};
+use xedeek_cpu::dc_box::{DC_BOX_MLA_KV_LORA_DIM, DC_BOX_MLA_K_PE_DIM};
+use xedeek_sys::{ApstKeepaliveConfig, NvmeApstKeepalive, DIRECT_BLOCK_ALIGN};
 
 use super::*;
 use crate::kv::KV_PAGE_TOKENS;

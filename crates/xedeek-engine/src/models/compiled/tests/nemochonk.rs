@@ -1,4 +1,4 @@
-//! Offline [`xedeek_l0::RecordingComputeSink`] tests for WideResidual (`NemoChonk`: GDP + DSA +
+//! Offline [`xedeek_gpu::RecordingComputeSink`] tests for WideResidual (`NemoChonk`: GDP + DSA +
 //! Latent MXFP4 MoE), parallel `BF16 -> Q8_0` packing, L2 NVMe `XDNCPFX1` prefix cache roundtrips,
 //! dense VRAM sizing, and embedded Depth-3 MTP coupled sampling inside [`super::super::CompiledEngine`].
 
@@ -11,7 +11,7 @@ use xedeek_core::quant::q8::quantize_pack_q8_g128;
 use xedeek_core::{
     ModelConfig, ModelFamily, NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind,
 };
-use xedeek_l0::DeviceArena;
+use xedeek_gpu::DeviceArena;
 use xedeek_runtime::api::StopTokens;
 use xedeek_runtime::sampler::SamplingParams;
 

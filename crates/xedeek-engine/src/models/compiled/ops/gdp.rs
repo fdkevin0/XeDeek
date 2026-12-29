@@ -1,7 +1,9 @@
 //! Stateless Gated DeltaProduct (`GDP`) Householder linear attention dispatcher for
 //! [`super::super::CompiledEngine`].
 
-use xedeek_l0::{ComputeSink, GdnConv1dArgs, GdnKernels, NemoChonkGdpStepParams, NemoChonkKernels};
+use xedeek_gpu::{
+    ComputeSink, GdnConv1dArgs, GdnKernels, NemoChonkGdpStepParams, NemoChonkKernels,
+};
 
 use crate::telemetry::op_profiler::OP_TAG_GDP_RECURRENT;
 use crate::EngineError;

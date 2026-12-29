@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use xedeek_l0::{AttnKernels, DeviceBuffer, Event, EventPool};
+use xedeek_gpu::{AttnKernels, DeviceBuffer, Event, EventPool};
 
 use crate::causal_target::MAX_VERIFY_M;
 use crate::gdn::{
@@ -335,7 +335,7 @@ impl CompiledEngine {
             self.state_arena
                 .copy_slice_d2d_from_buf(sl, list, ks, off, cb)?;
             if let (true, Some(rqk)) = (n_valid > 0 && replayed, rqk_addr) {
-                let p = super::super::pod!(xedeek_l0::QsaIndexerPrepQkParams;
+                let p = super::super::pod!(xedeek_gpu::QsaIndexerPrepQkParams;
                     qk_f16 = rqk + (qsa.qsa_idx * MAX_VERIFY_M * qkd * 2) as u64,
                     q_norm = qsa.idx_q_norm.opt_addr().unwrap_or(0), k_norm = qsa.idx_k_norm.opt_addr().unwrap_or(0),
                     k_idx_cache = k_idx.opt_addr().unwrap_or(0), m = n_valid as i32,

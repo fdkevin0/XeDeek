@@ -3,7 +3,7 @@ use xedeek_core::arch::{
     RopeSpec, ScheduleSpec, TensorNamingSpec, TokenMixerSpec,
 };
 use xedeek_core::{AttnGateType, ModelConfig, MtpConfig, TensorDType};
-use xedeek_l0::RecordingComputeSink;
+use xedeek_gpu::RecordingComputeSink;
 
 use super::{
     RingGeom, RollbackKind, SnapshotMask, SpecRollbackPlan, StateKind, StateLayout,

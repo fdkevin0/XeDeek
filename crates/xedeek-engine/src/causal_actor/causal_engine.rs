@@ -1300,7 +1300,7 @@ impl<T: CausalTarget> InferenceEngine for ManagedCausalEngine<T> {
     }
 
     fn is_prewarm_complete(&self) -> bool {
-        xedeek_cpu_moe::is_prewarm_complete()
+        xedeek_sys::is_prewarm_complete()
     }
 
     async fn prefix_cache_match_len(

@@ -17,7 +17,7 @@ use xedeek_engine::{
     PleTableBacking, VramBudgetEstimate, VramBudgetParams, WeightQuant, KV_PAGE_TOKENS,
     PLE_CACHE_SETS,
 };
-use xedeek_hf::{
+use xedeek_model_io::{
     write_safetensors, HfPleDtype, HfPleMeta, HfPleShardSpan, SafetensorsLoader,
     SafetensorsOutputTensor,
 };

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{DFlash2Config, ModelConfig, TensorDType};
-use xedeek_l0::{
+use xedeek_gpu::{
     DevBufRef, Dflash2FusedConvFinishRmsnormParams, Dflash2FusedConvProjPrepArgs,
     Dflash2FusedQkvBidirAttnParams, Dflash2FusedRmsnormConvPrepParams, Dflash2Kernels,
     Dflash2KvAppendParams, Dflash2RmsnormF32ToF16Params, Dflash2SelectorGatesArgs,

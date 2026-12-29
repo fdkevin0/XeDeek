@@ -73,7 +73,7 @@ jobs:
               - 'scripts/lint_esimd_kernels.py'
               - 'scripts/check_kernel_abi.py'
               - 'crates/xedeek-core/**'
-              - 'crates/xedeek-l0/**'
+              - 'crates/xedeek-gpu/**'
               - 'crates/xedeek-engine/**'
               - 'scripts/check.sh'
               - '.github/workflows/ci.yml'

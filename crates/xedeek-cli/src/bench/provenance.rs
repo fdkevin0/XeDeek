@@ -4,13 +4,15 @@ use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use xedeek_core::{CalibrationStore, HardwareProfileStore, ModelSpec, XdgPaths};
-use xedeek_cpu_moe::{detect_cpu_topology, read_cpu_model, CpuIsaFlags};
-use xedeek_hf::{has_available_draft, inspect_model_path};
-use xedeek_l0::resolve_kernels_path;
+use xedeek_core::ModelSpec;
+use xedeek_cpu::{read_cpu_model, CpuIsaFlags};
+use xedeek_gpu::resolve_kernels_path;
+use xedeek_model_io::{has_available_draft, inspect_model_path};
 use xedeek_runtime::telemetry::{
     round_metric, timestamp_iso8601_utc, HostProber, TelemetryProbePaths,
 };
+use xedeek_sys::detect_cpu_topology;
+use xedeek_sys::{CalibrationStore, HardwareProfileStore, XdgPaths};
 
 use crate::bench::stats::CacheMode;
 use crate::calibrate::probe_sysfs_vram_and_driver;
@@ -223,7 +225,8 @@ pub fn collect_bench_provenance(
 mod tests {
     use std::fs;
     use tempfile::tempdir;
-    use xedeek_core::{ModelSpec, XdgPaths};
+    use xedeek_core::ModelSpec;
+    use xedeek_sys::XdgPaths;
 
     use super::collect_bench_provenance;
     use crate::bench::stats::CacheMode;

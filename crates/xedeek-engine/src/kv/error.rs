@@ -27,12 +27,15 @@ pub enum KvError {
     /// Core model configuration error during paged KV setup.
     #[error(transparent)]
     Core(#[from] xedeek_core::CoreError),
-    /// Level Zero device allocation or copy failure in paged KV.
+    /// OS primitive error (`O_DIRECT`, `mmap`, `SpinPool`).
     #[error(transparent)]
-    L0(#[from] xedeek_l0::L0Error),
+    Sys(#[from] xedeek_sys::SysError),
+    /// GPU device allocation or copy failure in paged KV.
+    #[error(transparent)]
+    L0(#[from] xedeek_gpu::L0Error),
     /// CPU MoE or DC-Box kernel validation error.
     #[error(transparent)]
-    CpuMoe(#[from] xedeek_cpu_moe::CpuMoeError),
+    CpuMoe(#[from] xedeek_cpu::CpuMoeError),
     /// Underlying filesystem I/O failure.
     #[error("NVMe I/O error: {0}")]
     Io(#[from] std::io::Error),

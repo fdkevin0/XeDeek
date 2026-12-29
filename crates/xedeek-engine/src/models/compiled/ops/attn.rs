@@ -3,7 +3,7 @@
 //! page tables, and mutable `M == 1` decode patch descriptors.
 
 use xedeek_core::AttnGateType;
-use xedeek_l0::{
+use xedeek_gpu::{
     AttnKernels, ComputeSink, FusedQknormRopeKvwriteParams, Gqa64SinkKernels, Gqa64SinkParams,
     GqaFlashDecodeParams, GqaXmxPrefill128Params, PagedKvBufs, QkvBiasRopeKvwrite64Params,
 };

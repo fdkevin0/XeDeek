@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use xedeek_hf::load::f32_slice_to_f16_bits;
-use xedeek_hf::safetensors::{read_safetensors_header, SafetensorsLoader};
-use xedeek_hf::HfError;
+use xedeek_model_io::load::f32_slice_to_f16_bits;
+use xedeek_model_io::safetensors::{read_safetensors_header, SafetensorsLoader};
+use xedeek_model_io::HfError;
 
 /// Default lookahead lead distance (`N - 3 -> N`) for Qwen4 QSA prefetch scheduling.
 pub const MFLASHKV_LOOKAHEAD_LAYERS: usize = 3;
@@ -213,7 +213,7 @@ fn load_overlay_matrix_f16(
 mod tests {
     use super::*;
     use half::f16;
-    use xedeek_hf::safetensors::{write_safetensors, SafetensorsOutputTensor};
+    use xedeek_model_io::safetensors::{write_safetensors, SafetensorsOutputTensor};
 
     fn write_overlay_file(
         path: &Path,

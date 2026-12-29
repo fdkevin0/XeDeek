@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, WeightQuant};
-use xedeek_l0::{L0Runtime, PinnedHostBuffer};
+use xedeek_gpu::{L0Runtime, PinnedHostBuffer};
 use xedeek_runtime::api::MultimodalSpanKey;
 
 use crate::causal_target::align64;

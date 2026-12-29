@@ -105,9 +105,9 @@ def is_live_test_file(rel: Path) -> bool:
     crate, entry = parts[1], parts[3]
     if crate == "xedeek-engine":
         return entry not in ("prep_unit", "kv_unit", "policy_unit", "common")
-    if crate == "xedeek-l0":
+    if crate == "xedeek-gpu":
         return entry == "a770_live_zebin"
-    if crate == "xedeek-hf":
+    if crate == "xedeek-frontend":
         return entry in ("vision_golden_parity.rs", "chat_live.rs")
     return False
 

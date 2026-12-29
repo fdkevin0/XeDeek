@@ -5,11 +5,11 @@ use std::path::Path;
 
 use bytemuck::cast_slice;
 use xedeek_core::{DFlash2Config, ModelConfig, TensorDType, EAGLE3_MAX_AUX_LAYERS};
-use xedeek_hf::{
+use xedeek_gpu::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
+use xedeek_model_io::{
     f32_slice_to_f16_bits, inspect_hf_draft_dir, load_fused_gate_up, load_fused_qkv,
     load_pruned_draft_lm_head_for_dirs, CheckpointSource, HfDraftFamily, SafetensorsLoader,
 };
-use xedeek_l0::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
 
 use crate::arena_upload::{define_arena_workspace, ArenaLayout, ArenaPlanner, SliceResolver};
 use crate::arena_upload::{run_two_pass, WeightPass};
@@ -68,7 +68,7 @@ pub const fn should_prune_dflash2_lm_head(target_lm_dtype: TensorDType) -> bool 
     matches!(target_lm_dtype, TensorDType::Q8_0)
 }
 
-pub use xedeek_hf::PrunedDraftLmHead;
+pub use xedeek_model_io::PrunedDraftLmHead;
 
 /// Extracts a pruned `W4A16_G128` draft LM head directly from `target_dir`'s `lm_head` /
 /// `embed_tokens` Safetensors when a DFlash / DFlash2 checkpoint omits its own `lm_head`.
@@ -808,7 +808,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use xedeek_core::quant::w4a16::W4A16G128Spec;
-    use xedeek_hf::{load_pruned_draft_vocab_map, write_safetensors, SafetensorsOutputTensor};
+    use xedeek_model_io::{
+        load_pruned_draft_vocab_map, write_safetensors, SafetensorsOutputTensor,
+    };
 
     #[test]
     fn load_dflash2_pruned_lm_head_extracts_mapped_w4a16_rows() {

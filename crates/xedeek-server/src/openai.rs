@@ -9,8 +9,8 @@ use axum::Json;
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use xedeek_hf::tokenizer::{trim_ws, ChatMessage, ModelTokenizer, ParsedToolCall};
-use xedeek_hf::vision::ImageHeaderMeta;
+use xedeek_frontend::tokenizer::{trim_ws, ChatMessage, ModelTokenizer, ParsedToolCall};
+use xedeek_frontend::vision::ImageHeaderMeta;
 use xedeek_runtime::sampler::{
     validate_json_schema, ResponseFormatMode, SamplingParams, TokenLogprob, MAX_TOP_LOGPROBS,
 };
@@ -1201,7 +1201,7 @@ mod tests {
             "model": {
                 "type": "BPE",
                 "byte_level": true,
-                "vocab": xedeek_hf::build_byte_level_vocab(),
+                "vocab": xedeek_model_io::build_byte_level_vocab(),
                 "merges": []
             },
             "added_tokens": added

@@ -67,7 +67,7 @@ pub enum PleQuantArg {
 }
 
 impl PleQuantArg {
-    /// Canonical lowercase configuration string accepted by [`xedeek_hf::PleRamQuant::parse`].
+    /// Canonical lowercase configuration string accepted by [`xedeek_model_io::PleRamQuant::parse`].
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {

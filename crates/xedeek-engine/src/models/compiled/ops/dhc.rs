@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use xedeek_core::ModelConfig;
-use xedeek_l0::{ComputeSink, DeviceArena, KernelCatalog, MiscKernels};
+use xedeek_gpu::{ComputeSink, DeviceArena, KernelCatalog, MiscKernels};
 
 use crate::causal_target::{DenseNvfp4SeqBuf, DevSlice, ExpertQuant, MAX_VERIFY_M};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
@@ -164,11 +164,11 @@ pub(crate) fn dispatch_dynamic_hc_input<S: ComputeSink + ?Sized>(
     sink.set_profile_tag(OP_TAG_DHC);
     if dhc.supports_fused_2k(h, m) {
         let format = if dhc.quant == WeightQuant::Q8G128 {
-            xedeek_l0::DhcWeightFormat::Q8_0
+            xedeek_gpu::DhcWeightFormat::Q8_0
         } else {
-            xedeek_l0::DhcWeightFormat::W4A16
+            xedeek_gpu::DhcWeightFormat::W4A16
         };
-        let a = super::super::args!(xedeek_l0::DhcFused2kArgs; format: format, x_hc: x_hc.addr(),
+        let a = super::super::args!(xedeek_gpu::DhcFused2kArgs; format: format, x_hc: x_hc.addr(),
             hc_norm_w: dhc.hc_norm.addr(), inject_w_f16: dhc.inject_w.opt_addr(),
             down_w: dhc.down.w.addr(), down_s: dhc.down.s.addr(), up_w: dhc.up.w.addr(), up_s: dhc.up.s.addr(),
             hc_normed_scratch: normed.addr(), hc_mid_pad_scratch: mid_pad.addr(), out_mixed: out_mixed.addr(),
@@ -274,10 +274,10 @@ pub(crate) fn dispatch_linear_or_hc_inject<S: ComputeSink + ?Sized>(
     (fuse_hc, hc_post, hc_post_stride): (bool, u64, i32),
 ) -> Result<(), EngineError> {
     if fuse_hc {
-        let a = super::super::args!(xedeek_l0::W4a16HcInjectArgs; x: x.addr(), qweight: w.w.addr(),
+        let a = super::super::args!(xedeek_gpu::W4a16HcInjectArgs; x: x.addr(), qweight: w.w.addr(),
             scales: w.s.addr(), x_hc: ws.d_xhc.addr(), hc_post: hc_post, hc_post_stride: hc_post_stride,
             m: m, n: w.out_features, k: w.in_features);
-        Ok(xedeek_l0::W4a16Kernels::new(cat).w4a16_linear_hc_inject(sink, &a, None, &[])?)
+        Ok(xedeek_gpu::W4a16Kernels::new(cat).w4a16_linear_hc_inject(sink, &a, None, &[])?)
     } else {
         Ok(w.linear_f16(cat, sink, w_arena, ws_arena, (x, ws.d_mlp_out), m)?)
     }
@@ -544,7 +544,7 @@ pub(crate) fn dispatch_dhc_final_collapse<S: ComputeSink + ?Sized>(
 /// Runs a live DHC-4 packed MoE step (`M=1`, `M=2..=8` batch/verify, or `M>1` prefill waves).
 pub(crate) fn run_live_dhc_moe(
     ctx: &mut CompiledDispatchCtx<'_>,
-    rt: &mut xedeek_l0::L0Runtime,
+    rt: &mut xedeek_gpu::L0Runtime,
     moe: &mut MoeExecutor,
     tracker: Option<(&mut EngineStepTracker, u64)>,
     layer: usize,

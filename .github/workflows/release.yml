@@ -140,7 +140,7 @@ jobs:
         id: kernel-key
         if: steps.meta.outputs.should_run == 'true'
         env:
-          KEY: xedeek-kernel-slices-v1-${{ hashFiles('src/kernels/pod_abi.toml', 'src/kernels/*.cpp', 'src/kernels/*.hpp', 'crates/xedeek-l0/build.rs', 'crates/xedeek-l0/src/pack/unit.rs', 'crates/xedeek-l0/src/pack/zebin.rs', 'crates/xedeek-l0/src/pack/zebin_pack.rs', 'crates/xedeek-l0/src/bin/xedeek-pack-zebin.rs', 'scripts/build_zebin_pack.sh') }}
+          KEY: xedeek-kernel-slices-v1-${{ hashFiles('src/kernels/pod_abi.toml', 'src/kernels/*.cpp', 'src/kernels/*.hpp', 'crates/xedeek-gpu/build.rs', 'crates/xedeek-gpu/src/pack/unit.rs', 'crates/xedeek-gpu/src/pack/zebin.rs', 'crates/xedeek-gpu/src/pack/zebin_pack.rs', 'crates/xedeek-gpu/src/bin/xedeek-pack-zebin.rs', 'scripts/build_zebin_pack.sh') }}
         run: |
           set -euo pipefail
           echo "Kernel cache key: $KEY"
@@ -185,7 +185,7 @@ jobs:
           set -euo pipefail
           export XEDEEK_VERSION="${RELEASE_TAG#v}"
           cargo build --release --locked -p xedeek-cli --bin xedeek
-          cargo build --release --locked -p xedeek-l0 --features pack-zstd --bin xedeek-pack-zebin
+          cargo build --release --locked -p xedeek-gpu --features pack-zstd --bin xedeek-pack-zebin
           ldd target/release/xedeek
           if ldd target/release/xedeek | grep -E 'libsycl|libur_loader|libzstd'; then
             echo "error: xedeek release binary must not link libsycl, libur_loader, or libzstd" >&2

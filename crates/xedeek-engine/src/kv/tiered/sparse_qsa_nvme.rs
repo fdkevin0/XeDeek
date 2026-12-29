@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::ModelConfig;
-use xedeek_l0::event::ROUTE_SPIN_BUDGET_US;
-use xedeek_l0::{
+use xedeek_gpu::ROUTE_SPIN_BUDGET_US;
+use xedeek_gpu::{
     DeviceArena, Event, ImmediateList, KernelCatalog, L0Runtime, PagedKvBufs, PinnedHostBuffer,
 };
 
@@ -181,9 +181,9 @@ pub(super) fn dispatch_usm_sparse_decode(
 ) -> Result<(), EngineError> {
     let (cfg, list) = (env.cfg, env.runtime.compute()?);
     Ok(
-        xedeek_l0::AttnKernels::new(env.catalog).gqa_usm_sparse_decode_256_split(
+        xedeek_gpu::AttnKernels::new(env.catalog).gqa_usm_sparse_decode_256_split(
             list,
-            &xedeek_l0::GqaUsmSparseDecode256Params {
+            &xedeek_gpu::GqaUsmSparseDecode256Params {
                 q_rot: row.q_rot + row_off,
                 attn_gate: row.gate.map_or(0, |a| a + row_off),
                 k_pages_v: vram.k_pages,

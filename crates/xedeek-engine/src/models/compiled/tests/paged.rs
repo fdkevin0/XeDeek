@@ -1,4 +1,4 @@
-//! Offline [`xedeek_l0::RecordingComputeSink`] contract tests for paged GQA-128 (`Qwen3Dense`),
+//! Offline [`xedeek_gpu::RecordingComputeSink`] contract tests for paged GQA-128 (`Qwen3Dense`),
 //! hybrid GDN + PRoPE GQA-256 (`Qwen38Dense` / `Qwen3.5-VL`), `HybridMoE` (`Router512`), `DC-Box`
 //! sparse decode (`K8V4`), and multi-slot 1-stream multimodal + per-slot M-RoPE inside
 //! [`super::CompiledEngine`].
@@ -9,7 +9,7 @@ use xedeek_core::arch::{
 };
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{AttnGateType, ModelConfig, ModelFamily, MoeConfig, TensorDType};
-use xedeek_l0::{DeviceArena, GdnReplayLayerPtrs};
+use xedeek_gpu::{DeviceArena, GdnReplayLayerPtrs};
 
 use crate::causal_target::{DevSlice, ExpertQuant, MAX_VERIFY_M};
 use crate::gdn::{gdn_slot_state_bytes, GdnLayerWeights};
@@ -270,7 +270,7 @@ impl CompiledPagedHarness {
         };
         if let Some(moe) = self.moe.as_ref() {
             let f = |c: &CompiledDispatchCtx<'_>,
-                     s: &mut xedeek_l0::RecordingComputeSink,
+                     s: &mut xedeek_gpu::RecordingComputeSink,
                      step: &crate::moe::RoutedStep<'_>| {
                 moe.dispatch(c.catalog, s, step)
             };
@@ -756,13 +756,13 @@ fn compiled_dc_box_sparse_decode_gqa128_strict() {
     let sparse_pt128 = h128.env.alloc("sparse_pt", 64 * 4);
     let w128 = (
         "qknorm_rope_kvwrite",
-        core::mem::offset_of!(xedeek_l0::FusedQknormRopeKvwriteParams, page_table),
-        core::mem::offset_of!(xedeek_l0::FusedQknormRopeKvwriteParams, pos_start_imm),
+        core::mem::offset_of!(xedeek_gpu::FusedQknormRopeKvwriteParams, page_table),
+        core::mem::offset_of!(xedeek_gpu::FusedQknormRopeKvwriteParams, pos_start_imm),
     );
     let r128 = (
         "gqa_flash_decoding",
-        core::mem::offset_of!(xedeek_l0::GqaFlashDecodeParams, page_table),
-        core::mem::offset_of!(xedeek_l0::GqaFlashDecodeParams, pos_start_imm),
+        core::mem::offset_of!(xedeek_gpu::GqaFlashDecodeParams, page_table),
+        core::mem::offset_of!(xedeek_gpu::GqaFlashDecodeParams, pos_start_imm),
     );
     let s0 = h128.env.sink.launch_count();
     h128.sgl(1, pos_long, MoePass::Decode).unwrap();
@@ -855,13 +855,13 @@ fn compiled_dc_box_sparse_decode_gqa256_strict() {
         s3,
         (
             "qknorm_prope_kvwrite",
-            core::mem::offset_of!(xedeek_l0::QknormPropeKvwriteParams, page_table),
-            core::mem::offset_of!(xedeek_l0::QknormPropeKvwriteParams, pos_start_imm),
+            core::mem::offset_of!(xedeek_gpu::QknormPropeKvwriteParams, page_table),
+            core::mem::offset_of!(xedeek_gpu::QknormPropeKvwriteParams, pos_start_imm),
         ),
         (
             "gqa_decode_256",
-            core::mem::offset_of!(xedeek_l0::Gqa256Params, page_table),
-            core::mem::offset_of!(xedeek_l0::Gqa256Params, pos_start_imm),
+            core::mem::offset_of!(xedeek_gpu::Gqa256Params, page_table),
+            core::mem::offset_of!(xedeek_gpu::Gqa256Params, pos_start_imm),
         ),
         (h256.pt_addrs[0], pos_long as i32, sparse_pt256, exp_sp256),
     );
@@ -926,8 +926,8 @@ fn compiled_multimodal_1stream_and_per_slot_mrope_strict() {
         &h128.env,
         s0,
         "qknorm_rope_kvwrite",
-        core::mem::offset_of!(xedeek_l0::FusedQknormRopeKvwriteParams, rope_cos),
-        core::mem::offset_of!(xedeek_l0::FusedQknormRopeKvwriteParams, rope_sin),
+        core::mem::offset_of!(xedeek_gpu::FusedQknormRopeKvwriteParams, rope_cos),
+        core::mem::offset_of!(xedeek_gpu::FusedQknormRopeKvwriteParams, rope_sin),
     );
     assert_eq!(got128, vec![mm_rope0, base_rope1]);
 
@@ -949,8 +949,8 @@ fn compiled_multimodal_1stream_and_per_slot_mrope_strict() {
         &h256.env,
         s1,
         "qknorm_prope_kvwrite",
-        core::mem::offset_of!(xedeek_l0::QknormPropeKvwriteParams, rope_cos),
-        core::mem::offset_of!(xedeek_l0::QknormPropeKvwriteParams, rope_sin),
+        core::mem::offset_of!(xedeek_gpu::QknormPropeKvwriteParams, rope_cos),
+        core::mem::offset_of!(xedeek_gpu::QknormPropeKvwriteParams, rope_sin),
     );
     assert_eq!(got256, vec![mm_rope256, base_rope256]);
 }

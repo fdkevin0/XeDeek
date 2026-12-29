@@ -11,17 +11,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use xedeek_core::{
-    evaluate_op_health, BaselineHealth, CalibrationStore, CpuProfile, DaemonConfig, DispatchPolicy,
-    EnvCheckStatus, EnvDiagnostic, GpuProfile, HardwareFingerprint, HardwareProfile,
-    HardwareProfileStore, ModelRegistry, OpCorrectnessResult, OpDiagnostic, OpHealthInput,
-    OpHealthStatus, OpRegime, VramCalibrationRecord, XdgPaths,
+use xedeek_core::{ModelRegistry, OpCorrectnessResult};
+use xedeek_cpu::{
+    read_cpu_model, resolve_cpu_moe_isa, run_cpu_doctor_probe, CpuDoctorReport, CpuIsaFlags,
 };
-use xedeek_cpu_moe::{
-    detect_cpu_topology, read_cpu_model, resolve_cpu_moe_isa, run_cpu_doctor_probe,
-    CpuDoctorReport, CpuIsaFlags,
-};
-use xedeek_l0::{
+use xedeek_gpu::{
     aot_kernel_source_available, inspect_trailer, resolve_kernel_source,
     resolve_kernel_source_for_arch, resolve_pack_path_for_arch, run_gpu_doctor_probe_with_catalog,
     ActiveGpuBackend, FatBinaryTrailer, GpuBackendSelection, GpuDoctorReport, KernelCatalog,
@@ -29,7 +23,13 @@ use xedeek_l0::{
     EXPECTED_KERNEL_ABI_SHA256, EXPECTED_KERNEL_ABI_SHA256_HEX,
 };
 use xedeek_runtime::telemetry::{timestamp_iso8601_utc, DaemonStateKind};
-use xedeek_server::DaemonStatusResponse;
+use xedeek_server::{DaemonConfig, DaemonStatusResponse};
+use xedeek_sys::{
+    detect_cpu_topology, evaluate_op_health, BaselineHealth, CalibrationStore, CpuProfile,
+    DispatchPolicy, EnvCheckStatus, EnvDiagnostic, GpuProfile, HardwareFingerprint,
+    HardwareProfile, HardwareProfileStore, OpDiagnostic, OpHealthInput, OpHealthStatus, OpRegime,
+    VramCalibrationRecord, XdgPaths,
+};
 
 use crate::calibrate::{calibrate_vram_limit, probe_sysfs_vram_and_driver};
 use crate::cli::DoctorArgs;
@@ -1190,11 +1190,9 @@ mod tests {
 
     #[test]
     fn correctness_failure_forces_op_health_fault_with_diagnostic_note() {
-        use xedeek_core::CpuIsaChoice;
-        use xedeek_cpu_moe::{
-            CpuHostInfo, CpuIsaFlags, CpuMoeIsa, CpuOpBenchSample, MoeWeightFormat,
-        };
-        use xedeek_l0::GpuOpProbeSample;
+        use xedeek_cpu::{CpuHostInfo, CpuIsaFlags, CpuMoeIsa, CpuOpBenchSample, MoeWeightFormat};
+        use xedeek_gpu::GpuOpProbeSample;
+        use xedeek_sys::CpuIsaChoice;
 
         let cpu = CpuDoctorReport {
             host: CpuHostInfo {
@@ -1384,7 +1382,7 @@ mod tests {
     }
 
     fn write_test_fat_binary(dir: &Path) -> (PathBuf, PathBuf) {
-        use xedeek_l0::{
+        use xedeek_gpu::{
             embed_packs, PackCompression, SpirvBlob, SpirvBundle, SpirvPack, SpirvPackEntry,
             ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZebinBlob, ZebinBundle, ZebinPackEntry,
             SPIRV_MAGIC,
@@ -1488,7 +1486,7 @@ mod tests {
         assert_eq!(info_env.abi_sha256.as_deref(), Some(short_abi));
 
         let mut drifted = fs::read(&elf_path).expect("read fat binary");
-        let abi_byte_idx = drifted.len() - xedeek_l0::FAT_BINARY_FOOTER_LEN + 24;
+        let abi_byte_idx = drifted.len() - xedeek_gpu::FAT_BINARY_FOOTER_LEN + 24;
         drifted[abi_byte_idx] ^= 0xff;
         let drifted_path = tmp.path().join("xedeek-drifted");
         fs::write(&drifted_path, drifted).expect("write drifted");
@@ -1543,10 +1541,8 @@ mod tests {
 
     #[test]
     fn op_health_grades_only_selected_cpu_isa_per_weight_format() {
-        use xedeek_core::CpuIsaChoice;
-        use xedeek_cpu_moe::{
-            CpuHostInfo, CpuIsaFlags, CpuMoeIsa, CpuOpBenchSample, MoeWeightFormat,
-        };
+        use xedeek_cpu::{CpuHostInfo, CpuIsaFlags, CpuMoeIsa, CpuOpBenchSample, MoeWeightFormat};
+        use xedeek_sys::CpuIsaChoice;
 
         let mk_cpu_op = |op: &str, fmt, isa, median_us| CpuOpBenchSample {
             op: op.into(),

@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, L0Runtime, PinnedHostBuffer};
+use xedeek_gpu::{
+    DeviceArena, DeviceBuffer, ImmediateList, L0Context, L0Runtime, PinnedHostBuffer,
+};
 use xedeek_runtime::api::MultimodalSpanKey;
 
 use crate::causal_target::DevSlice;

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use crate::DaemonConfig;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
-use xedeek_core::{DaemonConfig, ModelSpec};
+use xedeek_core::ModelSpec;
 use xedeek_runtime::telemetry::DaemonLifecycleSnapshot;
 
 use crate::engine_trait::InferenceError;

@@ -14,11 +14,11 @@ use xedeek_core::arch::{EngineRoute, ModelPlan, ResidualSpec};
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::rope::build_rope_cos_sin_f16_with_freqs;
 use xedeek_core::{MemoryClass, ModelConfig, TensorDType};
-use xedeek_hf::{inspect_model_path, CheckpointSource, HfDirManifest, MoeQuantMode};
-use xedeek_l0::{
+use xedeek_gpu::{
     DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, KernelUnit, L0Context, L0Runtime,
     PinnedHostBuffer,
 };
+use xedeek_model_io::{inspect_model_path, CheckpointSource, HfDirManifest, MoeQuantMode};
 
 use crate::arena_upload::ArenaLayout;
 use crate::causal_target::{upload_buf, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, ExpertQuant};
@@ -345,10 +345,10 @@ impl CompiledEngine {
             paged_meta.is_some(),
         );
         if let Some(m) = paged_meta {
-            xedeek_hf::precision::validate_precision(cfg.family, opts.weight_precision)?;
+            xedeek_model_io::precision::validate_precision(cfg.family, opts.weight_precision)?;
             if m.num_moe_layers > 0 && opts.weight_precision == WeightPrecision::Native {
                 if let Some(ld) = src.as_safetensors() {
-                    xedeek_hf::require_packed_experts(
+                    xedeek_model_io::require_packed_experts(
                         ld,
                         &plan.tensor_map.layer_prefix,
                         cfg.num_hidden_layers as usize,

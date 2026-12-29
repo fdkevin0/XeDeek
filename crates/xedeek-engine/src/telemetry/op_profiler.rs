@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use xedeek_l0::{L0Runtime, StepGpuTimestamps};
+use xedeek_gpu::{L0Runtime, StepGpuTimestamps};
 
 use crate::EngineError;
 
@@ -358,7 +358,7 @@ pub(crate) fn run_op_profile_loop<T, S>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xedeek_l0::KernelTimestampRecord;
+    use xedeek_gpu::KernelTimestampRecord;
 
     #[test]
     fn classifies_dhc_down_and_up_and_aggregates_waterfall_conservation() {

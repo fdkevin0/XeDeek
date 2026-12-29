@@ -14,7 +14,7 @@ use futures_core::Stream;
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::{CancellationToken, DropGuard};
-use xedeek_hf::tokenizer::{trim_ws, ChatStreamOutput, ChatStreamParser};
+use xedeek_frontend::tokenizer::{trim_ws, ChatStreamOutput, ChatStreamParser};
 
 struct EventStream {
     batches: mpsc::Receiver<Vec<Event>>,
@@ -106,9 +106,9 @@ impl<'a> SseEmitter<'a> {
 
     fn decode_batch(
         &mut self,
-        detok: &mut xedeek_hf::tokenizer::IncrementalDetokenizer<'_>,
+        detok: &mut xedeek_frontend::tokenizer::IncrementalDetokenizer<'_>,
         ids: &[i32],
-    ) -> Result<String, xedeek_hf::tokenizer::TokenizerError> {
+    ) -> Result<String, xedeek_frontend::tokenizer::TokenizerError> {
         match &mut self.mode {
             EmitterMode::Chat(c) => c.parser.decode(detok, ids),
             EmitterMode::Text { .. } => detok.push(ids),

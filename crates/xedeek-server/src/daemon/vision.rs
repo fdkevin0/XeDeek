@@ -9,14 +9,14 @@ use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::{OnceCell, Semaphore};
 use tokio_util::sync::CancellationToken;
-use xedeek_cpu_moe::{
-    detect_cpu_topology, pin_current_thread, plan_vit_core_isolation, spin_pool_cpus, VitCorePlan,
-};
-use xedeek_hf::vision::{
+use xedeek_frontend::vision::{
     CpuVisionEncoder, VisionCacheKey, VisionConfig, VisionEmbedding, VisionEmbeddingCache,
     VisionError, VisionThreadPool,
 };
 use xedeek_runtime::telemetry::ServerMetrics;
+use xedeek_sys::{
+    detect_cpu_topology, pin_current_thread, plan_vit_core_isolation, spin_pool_cpus, VitCorePlan,
+};
 
 /// Default maximum concurrent CPU ViT encodes executing on [`VisionThreadPool`].
 pub const DEFAULT_VIT_MAX_CONCURRENT: usize = 1;
@@ -240,7 +240,7 @@ impl VisionBackend for LazyCpuVisionBackend {
                     if p.is_dir() {
                         VisionConfig::from_hf_dir(&p)
                     } else {
-                        Ok(VisionConfig::qwen4_35b_a3b())
+                        Ok(VisionConfig::default_standard_vit())
                     }
                 })
                 .await

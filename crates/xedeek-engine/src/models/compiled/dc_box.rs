@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_cpu_moe::dc_box::DcBoxScores;
-use xedeek_l0::{DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
+use xedeek_cpu::dc_box::DcBoxScores;
+use xedeek_gpu::{DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 
 use crate::kv::cold_store::{
     ColdBlockKey, ColdBlockRequest, ColdBlockStore, ColdPageGeometry, PreIoReadPlan,

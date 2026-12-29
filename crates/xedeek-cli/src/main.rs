@@ -12,7 +12,7 @@ use xedeek_cli::{
     commands, daemon, install_daemon_with, journalctl_logs, runner, systemctl_action,
     uninstall_daemon_with, Cli, Command, DaemonAction, OsCommandRunner,
 };
-use xedeek_core::XdgPaths;
+use xedeek_sys::XdgPaths;
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env()

@@ -9,7 +9,7 @@ use std::borrow::Cow;
 
 use xedeek_core::arch::{AttnWindow, ModelPlan, ResidualSpec, ScheduleSpec, TokenMixerSpec};
 use xedeek_core::MemoryClass;
-use xedeek_l0::{ArenaAlloc, ArenaId, ComputeSink, DeviceArena, L0Context, PinnedHostBuffer};
+use xedeek_gpu::{ArenaAlloc, ArenaId, ComputeSink, DeviceArena, L0Context, PinnedHostBuffer};
 
 use crate::causal_target::DevSlice;
 use crate::kv::nvme_cache::{copy_dev_slice_d2h_chunked, copy_dev_slice_h2d_chunked, SegmentSrc};
@@ -505,7 +505,7 @@ impl StateLayout {
     }
 
     /// Offline materialization backed by synthetic virtual addresses starting at `base_addr`,
-    /// compatible with [`xedeek_l0::RecordingComputeSink`].
+    /// compatible with [`xedeek_gpu::RecordingComputeSink`].
     pub fn materialize_synthetic(&self, base_addr: u64) -> Result<StateArena, EngineError> {
         let (mut arena, allocs) = self.reserve_into_arena(DeviceArena::new())?;
         arena.materialize_synthetic(base_addr)?;
@@ -578,39 +578,39 @@ impl StateArena {
     pub(crate) fn copy_slice_d2d_to_buf(
         &self,
         sl: DevSlice,
-        list: &mut xedeek_l0::ImmediateList,
-        dst: &mut xedeek_l0::DeviceBuffer,
+        list: &mut xedeek_gpu::ImmediateList,
+        dst: &mut xedeek_gpu::DeviceBuffer,
         (dst_off, len): (usize, usize),
-        (sig, wait): (Option<&xedeek_l0::Event>, &[&xedeek_l0::Event]),
-    ) -> xedeek_l0::L0Result<()> {
+        (sig, wait): (Option<&xedeek_gpu::Event>, &[&xedeek_gpu::Event]),
+    ) -> xedeek_gpu::L0Result<()> {
         sl.copy_d2d_to_buf(&self.arena, list, dst, dst_off, len, sig, wait)
     }
 
     pub(crate) fn copy_slice_d2d_from_buf(
         &mut self,
         sl: DevSlice,
-        list: &mut xedeek_l0::ImmediateList,
-        src: &xedeek_l0::DeviceBuffer,
+        list: &mut xedeek_gpu::ImmediateList,
+        src: &xedeek_gpu::DeviceBuffer,
         src_off: usize,
         len: usize,
-    ) -> xedeek_l0::L0Result<()> {
+    ) -> xedeek_gpu::L0Result<()> {
         sl.copy_d2d_from_buf(&mut self.arena, list, src, src_off, len, None, &[])
     }
 
     pub(crate) fn copy_slice_d2h(
         &self,
         sl: DevSlice,
-        list: &mut xedeek_l0::ImmediateList,
+        list: &mut xedeek_gpu::ImmediateList,
         stage: &mut PinnedHostBuffer,
         stage_off: usize,
         len: usize,
-    ) -> xedeek_l0::L0Result<()> {
+    ) -> xedeek_gpu::L0Result<()> {
         sl.copy_d2h(&self.arena, list, stage, stage_off, len, None, &[])
     }
 
     pub(crate) fn copy_slice_h2d_chunked(
         &mut self,
-        list: &mut xedeek_l0::ImmediateList,
+        list: &mut xedeek_gpu::ImmediateList,
         sl: DevSlice,
         src: &[u8],
         stage: &mut PinnedHostBuffer,
@@ -621,9 +621,9 @@ impl StateArena {
     pub(crate) fn fill_slice_zero(
         &mut self,
         sl: DevSlice,
-        list: &mut xedeek_l0::ImmediateList,
+        list: &mut xedeek_gpu::ImmediateList,
         len: usize,
-    ) -> xedeek_l0::L0Result<()> {
+    ) -> xedeek_gpu::L0Result<()> {
         sl.fill_zero(&mut self.arena, list, len)
     }
 
@@ -682,7 +682,7 @@ impl StateArena {
     /// Uploads raw host bytes into `(descriptor_idx, slot)` via a chunked H2D staging buffer.
     pub(crate) fn copy_plane_slot_h2d(
         &mut self,
-        list: &mut xedeek_l0::ImmediateList,
+        list: &mut xedeek_gpu::ImmediateList,
         stage: &mut PinnedHostBuffer,
         descriptor_idx: usize,
         slot: usize,
@@ -701,7 +701,7 @@ impl StateArena {
 
     pub(crate) fn copy_plane_slot_d2h(
         &self,
-        list: &mut xedeek_l0::ImmediateList,
+        list: &mut xedeek_gpu::ImmediateList,
         stage: &mut PinnedHostBuffer,
         idx: usize,
         slot: usize,
@@ -716,7 +716,7 @@ impl StateArena {
         &self,
         (idx, slot): (usize, usize),
         (dst_arena, dst): (&mut DeviceArena, DevSlice),
-        list: &mut xedeek_l0::ImmediateList,
+        list: &mut xedeek_gpu::ImmediateList,
         len: usize,
     ) -> Result<(), EngineError> {
         Ok(self.req_slice(idx, slot)?.copy_d2d_to_slice(
@@ -734,7 +734,7 @@ impl StateArena {
         &mut self,
         (idx, slot, off): (usize, usize, usize),
         (src_arena, src): (&DeviceArena, DevSlice),
-        list: &mut xedeek_l0::ImmediateList,
+        list: &mut xedeek_gpu::ImmediateList,
         len: usize,
     ) -> Result<(), EngineError> {
         let dst = self.req_slice(idx, slot)?.offset_bytes(off);
@@ -743,7 +743,7 @@ impl StateArena {
 
     pub(crate) fn zero_all_slabs(
         &mut self,
-        list: &mut xedeek_l0::ImmediateList,
+        list: &mut xedeek_gpu::ImmediateList,
     ) -> Result<(), EngineError> {
         self.arena
             .for_each_slab_mut(|s| list.fill_zero(s, None, &[]))?;
@@ -789,7 +789,7 @@ impl StateArena {
     /// Zeroes every [`StateKind::RecurrentFixed`] descriptor belonging to `slot` and synchronizes.
     pub(crate) fn zero_slot_recurrent(
         &mut self,
-        list: &mut xedeek_l0::ImmediateList,
+        list: &mut xedeek_gpu::ImmediateList,
         slot: usize,
     ) -> Result<(), EngineError> {
         for (i, d) in self.layout.descriptors.iter().enumerate() {
@@ -806,7 +806,7 @@ impl StateArena {
     /// Captures (`src = None`) or restores (`src = Some`) snapshot segments for `(slot, prefix_len, mask)`.
     pub(crate) fn transfer_snapshot_segments(
         &mut self,
-        list: &mut xedeek_l0::ImmediateList,
+        list: &mut xedeek_gpu::ImmediateList,
         stage: &mut PinnedHostBuffer,
         (slot, len, mask): (usize, usize, SnapshotMask),
         src: Option<&[u8]>,

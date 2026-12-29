@@ -3,11 +3,11 @@
 
 pub use xedeek_core::WeightQuant;
 
-use xedeek_hf::PackedLinear;
-use xedeek_l0::{
+use xedeek_gpu::{
     ComputeSink, DevBufMut, DevBufRef, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog,
     L0Error, L0Result, TypedQ8LinearArgs, TypedResidual, TypedW4a16LinearArgs,
 };
+use xedeek_model_io::PackedLinear;
 
 use crate::causal_target::{
     nvfp4_qkv_part_byte_offsets, qkv_scales_equal, upload_bytes_arena, DenseNvfp4SeqBuf, DevSlice,
@@ -216,7 +216,7 @@ impl<'a> LinearWeightRef<'a> {
         let (n, k) = (self.out_features, self.in_features);
         match self.data {
             LinearWeightData::W4A16G128 { qweight, scales } => {
-                xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear(
+                xedeek_gpu::W4a16Kernels::new(catalog).w4a16_linear(
                     sink,
                     TypedW4a16LinearArgs {
                         x,
@@ -232,7 +232,7 @@ impl<'a> LinearWeightRef<'a> {
                     &[],
                 )
             }
-            LinearWeightData::Q8G128 { qweight, scales } => xedeek_l0::W4a16Kernels::new(catalog)
+            LinearWeightData::Q8G128 { qweight, scales } => xedeek_gpu::W4a16Kernels::new(catalog)
                 .q8_g128_linear_f16(
                     sink,
                     TypedQ8LinearArgs {
@@ -251,16 +251,16 @@ impl<'a> LinearWeightRef<'a> {
                 ),
             LinearWeightData::F16 { weight } => {
                 let res_addr = validate_linear_io(x, &out, residual, m, n, k)?;
-                xedeek_l0::W4a16Kernels::new(catalog).f16_linear(
+                xedeek_gpu::W4a16Kernels::new(catalog).f16_linear(
                     sink,
-                    &xedeek_l0::F16LinearArgs {
+                    &xedeek_gpu::F16LinearArgs {
                         x: x.device_addr(),
                         weight: weight.device_addr(),
                         out: out.device_addr(),
                         m,
                         n,
                         k,
-                        epilogue: xedeek_l0::F16Epilogue::Linear { residual: res_addr },
+                        epilogue: xedeek_gpu::F16Epilogue::Linear { residual: res_addr },
                     },
                     None,
                     &[],
@@ -268,7 +268,7 @@ impl<'a> LinearWeightRef<'a> {
             }
             LinearWeightData::W4A16G32Asym { qweight, scales } => {
                 let res_addr = validate_linear_io(x, &out, residual, m, n, k)?;
-                xedeek_l0::W4a16G32AsymKernels::new(catalog).w4a16_g32_asym_linear(
+                xedeek_gpu::W4a16G32AsymKernels::new(catalog).w4a16_g32_asym_linear(
                     sink,
                     x.device_addr(),
                     qweight.device_addr(),
@@ -288,7 +288,7 @@ impl<'a> LinearWeightRef<'a> {
                 global_scale,
             } => {
                 let res_addr = validate_linear_io(x, &out, residual, m, n, k)?;
-                xedeek_l0::Nvfp4Kernels::new(catalog).nvfp4_linear(
+                xedeek_gpu::Nvfp4Kernels::new(catalog).nvfp4_linear(
                     sink,
                     x.device_addr(),
                     qweight.device_addr(),
@@ -455,7 +455,7 @@ impl LinearWeight {
                 TypedResidual::None
             },
         };
-        xedeek_l0::W4a16Kernels::new(catalog).q8_g128_linear_f16(sink, args, None, &[])
+        xedeek_gpu::W4a16Kernels::new(catalog).q8_g128_linear_f16(sink, args, None, &[])
     }
 }
 
@@ -482,9 +482,9 @@ pub(crate) fn dispatch_gdn_qkv_z<S: ComputeSink + ?Sized>(
             (Some(zw), Some(yb)) => (yb.device_addr(), zw.out_features),
             _ => (0, 0),
         };
-        return xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear_split(
+        return xedeek_gpu::W4a16Kernels::new(catalog).w4a16_linear_split(
             sink,
-            &xedeek_l0::W4a16LinearSplitArgs {
+            &xedeek_gpu::W4a16LinearSplitArgs {
                 x: x.device_addr(),
                 qweight: qkv.w.addr(),
                 scales: qkv.s.addr(),
@@ -530,7 +530,7 @@ pub(crate) fn dispatch_qkv_nvfp4<S: ComputeSink + ?Sized>(
     hidden: i32,
 ) -> L0Result<()> {
     let qkv_dim = q_dim + 2 * kv_dim;
-    let nv = xedeek_l0::Nvfp4Kernels::new(catalog);
+    let nv = xedeek_gpu::Nvfp4Kernels::new(catalog);
     if qkv_scales_equal(qkv_gs) {
         return nv.nvfp4_linear(
             sink,
@@ -627,7 +627,7 @@ pub(crate) fn dispatch_qkv_nvfp4_arena<S: ComputeSink + ?Sized>(
     let (k_qw_off, v_qw_off, k_sc_off, v_sc_off) =
         nvfp4_qkv_part_byte_offsets(q_u, kv_u, hidden as usize);
 
-    let nv = xedeek_l0::Nvfp4Kernels::new(catalog);
+    let nv = xedeek_gpu::Nvfp4Kernels::new(catalog);
     let planes = [
         (scratch, 0u64, 0u64, qkv_gs[0], q_dim, q_row_b, 0usize),
         (
@@ -699,11 +699,11 @@ pub(crate) fn dispatch_dense_gate_up_swiglu_nvfp4<S: ComputeSink + ?Sized>(
             "dispatch_dense_gate_up_swiglu_nvfp4 requires m > 0 (got {m})"
         )));
     }
-    let nv = xedeek_l0::Nvfp4Kernels::new(catalog);
+    let nv = xedeek_gpu::Nvfp4Kernels::new(catalog);
     if m == 1 {
         return nv.moe_nvfp4_gate_up_swiglu(
             sink,
-            &xedeek_l0::MoeM1GateUpParams {
+            &xedeek_gpu::MoeM1GateUpParams {
                 x,
                 experts_qw: gu_w,
                 experts_sc: gu_s,
@@ -722,7 +722,7 @@ pub(crate) fn dispatch_dense_gate_up_swiglu_nvfp4<S: ComputeSink + ?Sized>(
     let cnt_addr = seq_buf.count_addr(m as usize)?;
     nv.moe_nvfp4_gate_up_swiglu_grouped(
         sink,
-        &xedeek_l0::MoeGroupedGateUpParams {
+        &xedeek_gpu::MoeGroupedGateUpParams {
             x,
             experts_qw: gu_w,
             experts_sc: gu_s,
@@ -770,16 +770,16 @@ pub(crate) fn dispatch_shared_gu_silu<S: ComputeSink + ?Sized>(
                 catalog, sink, x, w, s, gs_pair, seq, out_mid, m, inter, hidden,
             )?;
         }
-        WeightQuant::F16 => xedeek_l0::W4a16Kernels::new(catalog).f16_linear(
+        WeightQuant::F16 => xedeek_gpu::W4a16Kernels::new(catalog).f16_linear(
             sink,
-            &xedeek_l0::F16LinearArgs {
+            &xedeek_gpu::F16LinearArgs {
                 x,
                 weight: w,
                 out: out_mid,
                 m,
                 n: inter,
                 k: hidden,
-                epilogue: xedeek_l0::F16Epilogue::GateUpSilu,
+                epilogue: xedeek_gpu::F16Epilogue::GateUpSilu,
             },
             None,
             &[],
@@ -787,9 +787,9 @@ pub(crate) fn dispatch_shared_gu_silu<S: ComputeSink + ?Sized>(
         WeightQuant::Q8G128 => {
             // Q8 and FP16 store complete gate rows followed by complete up rows.
             let (n, k) = (inter as usize, hidden as usize);
-            xedeek_l0::W4a16Kernels::new(catalog).q8_g128_gate_up_silu_f16(
+            xedeek_gpu::W4a16Kernels::new(catalog).q8_g128_gate_up_silu_f16(
                 sink,
-                &xedeek_l0::Q8GateUpSiluParams {
+                &xedeek_gpu::Q8GateUpSiluParams {
                     x,
                     gate_qw: w,
                     gate_sc: s,
@@ -806,7 +806,7 @@ pub(crate) fn dispatch_shared_gu_silu<S: ComputeSink + ?Sized>(
             )?;
         }
         WeightQuant::W4A16G32Asym => {
-            xedeek_l0::W4a16G32AsymKernels::new(catalog).w4a16_g32_asym_fused_gate_up_silu(
+            xedeek_gpu::W4a16G32AsymKernels::new(catalog).w4a16_g32_asym_fused_gate_up_silu(
                 sink,
                 x,
                 w,
@@ -820,7 +820,7 @@ pub(crate) fn dispatch_shared_gu_silu<S: ComputeSink + ?Sized>(
             )?;
         }
         WeightQuant::W4A16G128 => {
-            xedeek_l0::W4a16Kernels::new(catalog)
+            xedeek_gpu::W4a16Kernels::new(catalog)
                 .fused_w4a16_gate_up_silu(sink, x, w, s, out_mid, m, inter, hidden)?;
         }
     }

@@ -125,7 +125,7 @@ def test_rule2_no_env_mutation_catches_in_all_tests_including_live_and_ignored()
         "}\n"
     )
 
-    assert _rules_and_lines("crates/xedeek-l0/tests/a770_live_zebin/core_ops.rs", source) == [
+    assert _rules_and_lines("crates/xedeek-gpu/tests/a770_live_zebin/core_ops.rs", source) == [
         ("no-env-mutation", 4),
         ("no-env-mutation", 5),
         ("no-env-mutation", 6),
@@ -210,7 +210,7 @@ def test_rule3_no_test_control_flow_exempts_helpers_ignored_and_live_files() -> 
 
     assert _rules_and_lines("crates/xedeek-core/tests/unit.rs", source) == []
     assert _rules_and_lines("crates/xedeek-engine/tests/hybrid_moe_live.rs", live_source) == []
-    assert _rules_and_lines("crates/xedeek-hf/tests/chat_live.rs", live_source) == []
+    assert _rules_and_lines("crates/xedeek-frontend/tests/chat_live.rs", live_source) == []
 
 
 def test_rule4_max_test_lines_catches_120_and_allows_119_and_helpers() -> None:

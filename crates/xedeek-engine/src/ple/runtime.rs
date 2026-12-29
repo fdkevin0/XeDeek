@@ -1,7 +1,7 @@
 //! Layer-1 PLE N-gram host prefetch/staging and GPU projection + causal conv-add execution.
 
 use xedeek_core::ModelConfig;
-use xedeek_l0::{
+use xedeek_gpu::{
     ComputeSink, DeviceArena, Event, KernelCatalog, L0Runtime, MiscKernels, PinnedHostBuffer,
 };
 
@@ -126,7 +126,7 @@ pub(crate) fn dispatch_ple_gpu_kernels<S: ComputeSink + ?Sized>(
     )?;
     let misc = MiscKernels::new(cat);
     for i in 0..count {
-        let p = xedeek_l0::RealPleGateConvAddParams {
+        let p = xedeek_gpu::RealPleGateConvAddParams {
             ple_key: ws.ple_key.offset_bytes(i * 8 * h).addr(),
             ple_val: ws.ple_val.offset_bytes(i * 2 * h).addr(),
             x_hc_inout: ws.x_hc.offset_bytes(i * 8 * h).addr(),

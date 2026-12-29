@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use xedeek_hf::tokenizer::{trim_ws, AssistantTokenEntry};
+use xedeek_frontend::tokenizer::{trim_ws, AssistantTokenEntry};
 
 #[derive(Debug, Clone)]
 struct CacheEntry {

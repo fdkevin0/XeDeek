@@ -20,7 +20,9 @@ use crate::kv::KV_PAGE_TOKENS;
 use crate::EngineError;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::ModelConfig;
-use xedeek_l0::{DeviceBuffer, ImmediateList, L0Context, L0Runtime, PagedKvBufs, PinnedHostBuffer};
+use xedeek_gpu::{
+    DeviceBuffer, ImmediateList, L0Context, L0Runtime, PagedKvBufs, PinnedHostBuffer,
+};
 
 use super::lookahead::QsaLookaheadScheduler;
 

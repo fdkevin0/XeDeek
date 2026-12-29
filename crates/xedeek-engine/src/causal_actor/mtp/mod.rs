@@ -7,7 +7,7 @@ pub(crate) mod runner;
 use std::path::Path;
 use std::time::Instant;
 
-use xedeek_hf::dir_has_embedded_mtp;
+use xedeek_model_io::dir_has_embedded_mtp;
 use xedeek_runtime::api::{GenerateRequest, PromptCachePlan, StopTokens};
 use xedeek_runtime::sampler::{SamplingParams, TokenSampler};
 

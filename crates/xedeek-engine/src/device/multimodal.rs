@@ -2,10 +2,10 @@
 //! supporting both multi-stream HC models (e.g. Qwen4 `[11, 11, 10]` interleaved, 4 streams)
 //! and 1-stream standard models (e.g. Qwen3-VL / Qwen3.5-VL contiguous or interleaved).
 
+use xedeek_core::mrope::{build_mrope_position_ids, mrope_axis_map, MropeAxis, MropeSegment};
 use xedeek_core::rope::compute_rope_inv_freq;
 use xedeek_core::ModelConfig;
-use xedeek_hf::vision::{build_mrope_position_ids, mrope_axis_map, MropeAxis, MropeSegment};
-use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
+use xedeek_gpu::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 use xedeek_runtime::api::{MultimodalEmbedding, MultimodalPayload};
 
 use crate::causal_target::{upload_buf, DevSlice};
@@ -367,7 +367,7 @@ impl ActiveMultimodalState {
 mod tests {
     use std::sync::Arc;
 
-    use xedeek_hf::vision::QWEN4_MROPE_SECTION;
+    use xedeek_core::mrope::QWEN4_MROPE_SECTION;
 
     use super::*;
 

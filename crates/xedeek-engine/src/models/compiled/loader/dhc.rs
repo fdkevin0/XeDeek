@@ -9,16 +9,16 @@ use bytemuck::cast_slice;
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{MemoryClass, ModelConfig, TensorDType};
-use xedeek_cpu_moe::{fs_available_bytes, host_mem_available_bytes};
-use xedeek_hf::{
+use xedeek_gpu::{
+    DeviceArena, DeviceBuffer, EventPool, ImmediateList, KernelCatalog, KernelUnit, L0Context,
+    PinnedHostBuffer,
+};
+use xedeek_model_io::{
     concat_packed_linears, load_deinterleaved_q_gate, load_dynamic_hc, load_fused_qkv, load_linear,
     load_moe_experts_layer, load_tensor_f16_bytes, precision::dense_targets, probe_linear_dtype,
     probe_qkv_dtype, require_packed_experts, HfDirManifest, HfDynamicHcMeta, SafetensorsLoader,
 };
-use xedeek_l0::{
-    DeviceArena, DeviceBuffer, EventPool, ImmediateList, KernelCatalog, KernelUnit, L0Context,
-    PinnedHostBuffer,
-};
+use xedeek_sys::{fs_available_bytes, host_mem_available_bytes};
 
 use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::{
@@ -450,7 +450,7 @@ fn prepare_native_manifest(
     loader: &SafetensorsLoader,
     opts: &CompiledLoadOptions,
 ) -> Result<TensorDType, EngineError> {
-    xedeek_hf::precision::validate_precision(man.family, opts.weight_precision)?;
+    xedeek_model_io::precision::validate_precision(man.family, opts.weight_precision)?;
     let (fallback, head) = dense_targets(opts.weight_precision);
     if opts.weight_precision == WeightPrecision::Native {
         let (nl, num_e) = (
@@ -740,7 +740,7 @@ pub(super) fn load_dhc_parts(
         },
     )?;
     if tp.need_f16_dense || lm_q == WeightQuant::F16 {
-        catalog.hot_kernel(xedeek_l0::HotKernel::DenseF16)?;
+        catalog.hot_kernel(xedeek_gpu::HotKernel::DenseF16)?;
     }
     let (fn_s, lm_w, mh_s, fdhc, ple_st) = tp.value;
     let embed_tokens_f16 = load_tensor_f16_bytes(loader, embed_key)?.1;

@@ -3,7 +3,7 @@
 //!
 //! Enforces `#![forbid(unsafe_code)]`, decouples HTTP/SSE I/O from GPU execution
 //! via bounded [`tokio::sync::mpsc`] token streams, and integrates
-//! `xedeek-hf` (`tokenizer` + `vision`) and `xedeek-runtime` (`api`, `sampler`, `telemetry`).
+//! `xedeek-frontend` (`tokenizer` + `vision`) and `xedeek-runtime` (`api`, `sampler`, `telemetry`).
 //!
 //! # Example
 //!
@@ -24,6 +24,7 @@
 
 pub mod assistant_cache;
 pub mod daemon;
+pub mod daemon_config;
 pub mod engine_trait;
 mod forensics;
 pub mod openai;
@@ -32,6 +33,7 @@ pub mod sse;
 pub mod timings;
 
 pub use daemon::{control_routes, lifecycle, runner_proto, session};
+pub use daemon_config::DaemonConfig;
 
 pub use assistant_cache::{find_earliest_stop, AssistantTokenCache, StopHoldback};
 pub use control_routes::{

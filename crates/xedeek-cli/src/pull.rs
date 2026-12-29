@@ -10,12 +10,14 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use xedeek_core::{DaemonConfig, ModelRegistry, ModelSpec, XdgPaths};
-use xedeek_hf::{
+use xedeek_core::{ModelRegistry, ModelSpec};
+use xedeek_model_io::{
     has_gguf_extension, is_mmproj_filename, parse_split_gguf_name, resolve_tokenizer_path,
     select_gguf_repo_files, HfClient, RepoDownloadOptions, RepoDownloadProgress, RepoFileEntry,
     SplitGgufName,
 };
+use xedeek_server::DaemonConfig;
+use xedeek_sys::XdgPaths;
 
 use crate::cli::PullArgs;
 
@@ -328,7 +330,7 @@ pub fn run_pull(args: &PullArgs, xdg: &XdgPaths) -> Result<PullReport> {
 pub(crate) fn run_pull_with_progress(
     args: &PullArgs,
     xdg: &XdgPaths,
-    progress_cb: Option<xedeek_hf::RepoProgressCallback>,
+    progress_cb: Option<xedeek_model_io::RepoProgressCallback>,
 ) -> Result<PullReport> {
     let (base_repo_id, selector) =
         split_pull_repo_and_selector(&args.repo_id, args.quant.as_deref(), args.file.as_deref())?;

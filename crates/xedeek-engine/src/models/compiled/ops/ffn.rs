@@ -1,7 +1,7 @@
 //! Stateless FFN primitive dispatchers (Sparse MoE, Dense SwiGLU & Relu2 MLP, Shared Expert,
 //! and SplitPhase Latent MXFP4 MoE).
 
-use xedeek_l0::{
+use xedeek_gpu::{
     ComputeSink, GptOssRouterArgs, Mxfp4Kernels, NemoChonkKernels, NemoChonkRouterParams,
 };
 

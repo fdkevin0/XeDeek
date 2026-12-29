@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use serde_json::{json, Value};
-use xedeek_hf::tokenizer::ChatProtocol;
+use xedeek_frontend::tokenizer::ChatProtocol;
 use xedeek_runtime::telemetry::{
     cache_tier_name, format_telemetry_diag, round_metric, timestamp_iso8601_utc,
     CompletedRequestRecord, ServerMetrics, SessionLogger, SessionRecord,

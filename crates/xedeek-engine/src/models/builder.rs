@@ -8,15 +8,16 @@ use xedeek_core::arch::{EngineRoute, ModelPlan};
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{
-    CalibrationStore, DaemonConfig, DispatchPolicy, DraftSupport, EffectiveCapabilities,
-    HardwareProfileStore, ModelConfig, ModelSpec, TensorDType, VramCalibrationLookupStatus,
-    XdgPaths,
+    DcBoxConfig, DraftSupport, EffectiveCapabilities, ModelConfig, ModelSpec, TensorDType,
 };
-use xedeek_hf::sniffer::ModelSniffer;
-use xedeek_hf::{
+use xedeek_model_io::sniffer::ModelSniffer;
+use xedeek_model_io::{
     detect_draft_family, dir_has_embedded_mtp, estimate_draft_vram_reserve_bytes,
     has_available_draft, inspect_model_path, is_gguf_model_path, HfDirManifest, HfDraftFamily,
     PleRamQuant,
+};
+use xedeek_sys::{
+    CalibrationStore, DispatchPolicy, HardwareProfileStore, VramCalibrationLookupStatus, XdgPaths,
 };
 
 use crate::causal_actor::CompiledRunner;
@@ -28,38 +29,57 @@ use crate::EngineError;
 
 type GpuFingerprintProbe<'a> = Box<dyn FnOnce() -> Option<(String, String)> + 'a>;
 
-/// Inputs required to assemble a [`CompiledRunner`] from a [`ModelSpec`] and [`DaemonConfig`].
+/// Runtime default overrides supplied by the host daemon/CLI to [`EngineBuilder`].
+#[derive(Debug, Clone, Copy)]
+pub struct EngineRuntimeDefaults<'a> {
+    /// CPU thread count for hybrid MoE expert execution (`0` = auto-detect).
+    pub moe_cpu_threads: usize,
+    /// Pre-resolved per-model NVMe KV prefix cache directory (when disk caching is enabled).
+    pub kv_cache_dir: Option<&'a Path>,
+    /// Maximum NVMe KV prefix cache disk budget in GiB (`0.0` disables disk cache).
+    pub kv_cache_disk_gb: f64,
+    /// NVMe KV prefix cache entry time-to-live in hours.
+    pub kv_cache_ttl_hours: f64,
+    /// Default maximum continuous-batching concurrency.
+    pub max_batch_size: usize,
+    /// Default toggle enabling zero-Host-USM direct-to-NVMe cold KV spilling.
+    pub zero_host_kv: bool,
+    /// Optional default `DC-Box` dual-channel sparse KV page selection configuration.
+    pub dc_box: Option<DcBoxConfig>,
+}
+
+/// Inputs required to assemble a [`CompiledRunner`] from a [`ModelSpec`] and [`EngineRuntimeDefaults`].
 #[derive(Debug, Clone, Copy)]
 pub struct EngineBuildConfig<'a> {
     /// Logical model identifier (used for diagnostics and cache subdirectories).
     pub model_id: &'a str,
     /// Resolved model specification from `models.json` or CLI flags.
     pub spec: &'a ModelSpec,
-    /// Active daemon runtime settings.
-    pub daemon_cfg: &'a DaemonConfig,
+    /// Active runtime default settings.
+    pub runtime: EngineRuntimeDefaults<'a>,
     /// XDG cache/state directory layout.
     pub xdg: &'a XdgPaths,
 }
 
-/// High-level builder assembling [`CompiledRunner`] from [`ModelSpec`] + [`DaemonConfig`].
+/// High-level builder assembling [`CompiledRunner`] from [`ModelSpec`] + [`EngineRuntimeDefaults`].
 pub struct EngineBuilder<'a> {
     cfg: EngineBuildConfig<'a>,
     gpu_probe: Option<GpuFingerprintProbe<'a>>,
 }
 
 impl<'a> EngineBuilder<'a> {
-    /// Creates an [`EngineBuilder`] from individual configuration references.
+    /// Creates an [`EngineBuilder`] from individual configuration inputs.
     #[must_use]
     pub fn new(
         model_id: &'a str,
         spec: &'a ModelSpec,
-        daemon_cfg: &'a DaemonConfig,
+        runtime: EngineRuntimeDefaults<'a>,
         xdg: &'a XdgPaths,
     ) -> Self {
         Self::from_config(EngineBuildConfig {
             model_id,
             spec,
-            daemon_cfg,
+            runtime,
             xdg,
         })
     }
@@ -94,13 +114,15 @@ impl<'a> EngineBuilder<'a> {
             )));
         }
         let (ple_quant, kv_quant) = parse_quant_modes(cfg.spec)?;
-        let cpu_threads = effective_moe_cpu_threads(
-            cfg.daemon_cfg.moe_cpu_threads,
-            apply_dispatch_policy(cfg.xdg),
-        );
-        let kv_cache_dir = (cfg.daemon_cfg.kv_cache_disk_gb > 0.0)
-            .then(|| cfg.daemon_cfg.effective_kv_cache_dir(cfg.xdg, cfg.model_id));
-        let zero_host_kv = cfg.spec.zero_host_kv.unwrap_or(cfg.daemon_cfg.zero_host_kv);
+        let cpu_threads =
+            effective_moe_cpu_threads(cfg.runtime.moe_cpu_threads, apply_dispatch_policy(cfg.xdg));
+        let kv_cache_dir = (cfg.runtime.kv_cache_disk_gb > 0.0).then(|| {
+            cfg.runtime.kv_cache_dir.map_or_else(
+                || cfg.xdg.kv_cache_dir_for_model(cfg.model_id),
+                Path::to_path_buf,
+            )
+        });
+        let zero_host_kv = cfg.spec.zero_host_kv.unwrap_or(cfg.runtime.zero_host_kv);
         let is_gguf = is_gguf_model_path(model_path);
 
         let manifest = match inspect_model_path(model_path) {
@@ -157,7 +179,7 @@ impl<'a> EngineBuilder<'a> {
         );
         warn_ignored_spec_options(cfg.model_id, family.as_str(), caps, cfg.spec);
         let wp = effective_weight_precision(cfg.spec, &plan, is_gguf);
-        xedeek_hf::precision::validate_precision(family, wp)?;
+        xedeek_model_io::precision::validate_precision(family, wp)?;
         let opts = build_compiled_options(
             cfg,
             caps,
@@ -500,8 +522,8 @@ fn resolve_dispatch_policy(xdg: &XdgPaths) -> Option<DispatchPolicy> {
         .ok()
         .filter(|s| !s.is_empty())?;
     let (cpu_model, cpuset_cores) = (
-        xedeek_cpu_moe::read_cpu_model(),
-        xedeek_cpu_moe::detect_cpu_topology().cpu_order.len().max(1),
+        xedeek_cpu::read_cpu_model(),
+        xedeek_sys::detect_cpu_topology().cpu_order.len().max(1),
     );
     let policy = select_dispatch_policy_for(&store, &cpu_model, cpuset_cores);
     if policy.is_none() {
@@ -512,7 +534,7 @@ fn resolve_dispatch_policy(xdg: &XdgPaths) -> Option<DispatchPolicy> {
 
 fn apply_dispatch_policy(xdg: &XdgPaths) -> Option<DispatchPolicy> {
     let policy = resolve_dispatch_policy(xdg)?;
-    xedeek_cpu_moe::set_cpu_moe_isa_policy(policy.cpu_moe_w4a16_isa, policy.cpu_moe_w3a16_isa);
+    xedeek_cpu::set_cpu_moe_isa_policy(policy.cpu_moe_w4a16_isa, policy.cpu_moe_w3a16_isa);
     tracing::info!(
         optimal_moe_cpu_threads = policy.optimal_moe_cpu_threads,
         w4a16_isa = %policy.cpu_moe_w4a16_isa,
@@ -535,7 +557,7 @@ const fn effective_moe_cpu_threads(configured: usize, policy: Option<DispatchPol
 fn effective_single_ccd_cpu_threads(
     configured: usize,
     base_threads: usize,
-    topo: &xedeek_cpu_moe::CpuTopology,
+    topo: &xedeek_sys::CpuTopology,
 ) -> usize {
     if configured > 0 {
         configured
@@ -582,33 +604,33 @@ fn build_compiled_options(
 ) -> CompiledLoadOptions {
     let cpu_threads = if caps.prefer_all_physical_cores_single_ccd {
         effective_single_ccd_cpu_threads(
-            cfg.daemon_cfg.moe_cpu_threads,
+            cfg.runtime.moe_cpu_threads,
             base_threads,
-            &xedeek_cpu_moe::detect_cpu_topology(),
+            &xedeek_sys::detect_cpu_topology(),
         )
     } else {
         base_threads
     };
     CompiledLoadOptions {
-        kernels_dir: xedeek_l0::resolve_kernels_path(),
+        kernels_dir: xedeek_gpu::resolve_kernels_path(),
         max_ctx: cfg.spec.max_ctx.unwrap_or(4096),
         prefill_chunk_m: caps.default_prefill_chunk_m,
         weight_precision,
         max_batch_size: cfg
             .spec
             .max_batch_size
-            .unwrap_or(cfg.daemon_cfg.max_batch_size)
+            .unwrap_or(cfg.runtime.max_batch_size)
             .clamp(1, caps.max_batch_size),
         kv_quant,
         kv_cache_dir,
-        kv_cache_disk_gb: cfg.daemon_cfg.kv_cache_disk_gb,
-        kv_cache_ttl_hours: cfg.daemon_cfg.kv_cache_ttl_hours,
+        kv_cache_disk_gb: cfg.runtime.kv_cache_disk_gb,
+        kv_cache_ttl_hours: cfg.runtime.kv_cache_ttl_hours,
         hot_order_cache_dir: Some(cfg.xdg.cache_dir.clone()),
         vram_cap_bytes,
         vram_headroom_bytes: cfg.spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024,
         vram_extra_reserve_bytes: draft_reserve,
         cpu_threads,
-        dc_box: cfg.spec.dc_box.or(cfg.daemon_cfg.dc_box),
+        dc_box: cfg.spec.dc_box.or(cfg.runtime.dc_box),
         zero_host_kv,
         moe_top_p: cfg.spec.moe_top_p.unwrap_or(1.0),
         moe_min_k: cfg
@@ -631,7 +653,7 @@ fn build_compiled_options(
 
 fn load_sniffed_fallback(
     cfg: EngineBuildConfig<'_>,
-    legacy_err: &xedeek_hf::HfError,
+    legacy_err: &xedeek_model_io::HfError,
     (ple, kv, kv_dir, zero_host, threads): (PleRamQuant, KvQuantMode, Option<PathBuf>, bool, usize),
     gpu_probe: Option<GpuFingerprintProbe<'_>>,
 ) -> Result<CompiledRunner, EngineError> {
@@ -712,7 +734,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::Path;
 
-    use xedeek_core::{
+    use xedeek_sys::{
         CpuIsaChoice, DispatchPolicy, HardwareFingerprint, HardwareProfile, HardwareProfileStore,
         XdgPaths,
     };
@@ -800,8 +822,8 @@ mod tests {
                     gpu_vendor_id: 0x8086,
                     gpu_device_id: 0x56a0,
                     gpu_driver: "l0-xe".into(),
-                    cpu_model: xedeek_cpu_moe::read_cpu_model(),
-                    cpuset_cores: xedeek_cpu_moe::detect_cpu_topology().cpu_order.len().max(1),
+                    cpu_model: xedeek_cpu::read_cpu_model(),
+                    cpuset_cores: xedeek_sys::detect_cpu_topology().cpu_order.len().max(1),
                 },
                 dispatch_policy: policy,
                 updated_at_utc: "2026-12-04T17:55:00Z".into(),
@@ -822,17 +844,17 @@ mod tests {
 
     #[test]
     fn single_ccd_threads_uses_all_physical_cores_on_single_ccd_only() {
-        let single_ccd = xedeek_cpu_moe::CpuTopology {
+        let single_ccd = xedeek_sys::CpuTopology {
             physical_cores: 6,
             l3_domain_sizes: vec![6],
             cpu_order: vec![0, 1, 2, 3, 4, 5],
         };
-        let multi_ccd = xedeek_cpu_moe::CpuTopology {
+        let multi_ccd = xedeek_sys::CpuTopology {
             physical_cores: 32,
             l3_domain_sizes: vec![4; 8],
             cpu_order: (0..32).collect(),
         };
-        let unknown_l3 = xedeek_cpu_moe::CpuTopology {
+        let unknown_l3 = xedeek_sys::CpuTopology {
             physical_cores: 8,
             l3_domain_sizes: Vec::new(),
             cpu_order: (0..8).collect(),
@@ -878,7 +900,7 @@ mod tests {
     fn vram_cap_lookup_matches_device_and_driver_and_rejects_mismatch() {
         let mut store = CalibrationStore::new();
         store
-            .upsert(xedeek_core::VramCalibrationRecord {
+            .upsert(xedeek_sys::VramCalibrationRecord {
                 device: "Intel(R) Arc(TM) A770 Graphics".into(),
                 driver: "l0-xe-7.0.0".into(),
                 peak_no_evict_mb: 16_000,

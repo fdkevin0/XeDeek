@@ -1,0 +1,38 @@
+//! Quarantined pure-Rust AVX-512/AVX2/Scalar cold-expert execution engine (`xedeek-cpu`).
+//!
+//! Provides `W3A16_G64`, `W4A16_G128`, `W4A16_G32_ASYM`, `MXFP4_G32`, and mixed
+//! `W3_GU`+`W4_DN` CPU MoE kernels matching Intel Arc ESIMD layouts, built on `xedeek-sys`
+//! OS primitives (`SpinPool`, `ReadOnlyMmap`).
+
+// Quarantined Zen 4 AVX-512 / AVX2 SIMD boundary.
+#![allow(
+    unsafe_code,
+    reason = "Quarantined AVX2/AVX-512 SIMD intrinsic boundary"
+)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used))]
+
+pub mod doctor_probe;
+pub mod engine;
+pub mod error;
+mod grouped;
+mod kernels;
+mod scratch;
+pub mod types;
+
+pub use kernels::{dc_box, simd_util};
+pub(crate) use kernels::{kernel_skeleton, mxfp4_relu2, w3a16_avx512, w4a16_avx512};
+
+pub use doctor_probe::{
+    read_cpu_model, run_cpu_doctor_probe, CpuDoctorReport, CpuHostInfo, CpuIsaFlags,
+    CpuOpBenchSample, OpCorrectnessResult, PleMmapBenchSample, ThreadScaleSample,
+};
+pub use engine::CpuMoeEngine;
+pub use error::CpuMoeError;
+pub use simd_util::{convert_f32_to_f16, prepare_x_bias_from_f32, prepare_x_f32, sum_u64_stream};
+pub use types::{
+    cpu_moe_isa_policy, cpu_supports_avx2_moe, cpu_supports_avx512_bf16_moe,
+    cpu_supports_avx512_moe, resolve_cpu_moe_isa, resolve_cpu_moe_isa_for, resolve_isa_choice,
+    resolve_isa_choice_with_bf16, set_cpu_moe_isa_policy, CpuExpertBatchGroup,
+    CpuExpertPrefillGroup, CpuExpertView, CpuIsaChoice, CpuMoeIsa, CpuMoeIsaPolicy,
+    MoeWeightFormat, Mxfp4Relu2ExpertView, Mxfp4Relu2Group,
+};

@@ -98,14 +98,14 @@ def test_is_excluded_file_uses_generated_header_without_legacy_suffix() -> None:
     assert _MOD.is_excluded_file(Path("crates/foo/src/tests.rs"), []) is True
     assert (
         _MOD.is_excluded_file(
-            Path("crates/xedeek-l0/src/pack/pod_abi.rs"),
+            Path("crates/xedeek-gpu/src/pack/pod_abi.rs"),
             ["//! `@generated` by script"],
         )
         is True
     )
     assert (
         _MOD.is_excluded_file(
-            Path("crates/xedeek-l0/src/pack/pod_abi_gen.rs"),
+            Path("crates/xedeek-gpu/src/pack/pod_abi_gen.rs"),
             ["//! Hand-written module without generated marker"],
         )
         is False

@@ -176,7 +176,7 @@ fn nemochonk_nano_live_a770_golden_parity_and_mtp() {
             .expect("set XEDEEK_NEMOCHONK_DIR to local NemoChonk checkpoint directory"),
     );
     let kernels_dir = std::env::var("XEDEEK_KERNELS_DIR")
-        .map_or_else(|_| xedeek_l0::resolve_kernels_path(), PathBuf::from);
+        .map_or_else(|_| xedeek_gpu::resolve_kernels_path(), PathBuf::from);
 
     let tmp_cache = tempfile::tempdir().expect("create temp hot_order dir");
 

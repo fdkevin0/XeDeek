@@ -3,7 +3,7 @@
 //! (`SwiGlu`, `GptOssSwiGlu`, `ClampedRelu2`).
 
 use xedeek_core::ModelConfig;
-use xedeek_l0::{
+use xedeek_gpu::{
     ComputeSink, DeviceArena, Event, KernelCatalog, L0Error, L0Result, MoeDownReduceArgs,
     MoeDownReduceHcInjectParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels,
     MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512PrefillParams,
@@ -969,7 +969,7 @@ mod tests {
     use crate::causal_target::ExpertQuant;
     use crate::linear_dispatch::WeightQuant;
     use crate::moe::meta::GroupedHotMeta;
-    use xedeek_l0::{KernelCatalog, RecordingComputeSink};
+    use xedeek_gpu::{KernelCatalog, RecordingComputeSink};
 
     #[test]
     fn supports_fused_router_shared_gu_accepts_qwen4_512_and_qwen38_640() {

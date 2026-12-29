@@ -9,9 +9,10 @@ use async_trait::async_trait;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
-use xedeek_core::{DaemonConfig, ModelRegistry, ModelSpec};
-use xedeek_hf::tokenizer::ModelTokenizer;
+use xedeek_core::{ModelRegistry, ModelSpec};
+use xedeek_frontend::tokenizer::ModelTokenizer;
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
+use xedeek_server::DaemonConfig;
 use xedeek_server::{
     build_daemon_router_with_auth, CorsPolicy, DaemonState, GenMetrics, GenerateRequest,
     InferenceEngine, InferenceError, LifecycleProgressEvent, ResponseFormatMode, RunnerBackend,

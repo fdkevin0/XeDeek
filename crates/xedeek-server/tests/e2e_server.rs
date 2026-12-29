@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
-use xedeek_hf::vision::{inspect_image_header, VisionConfig, VisionEmbedding};
+use xedeek_frontend::vision::{inspect_image_header, VisionConfig, VisionEmbedding};
 use xedeek_runtime::telemetry::{HardwareCostMetrics, ModelRuntimeInfo};
 use xedeek_server::{
     CorsPolicy, GenMetrics, InferenceEngine, ResponseFormatMode, SessionConfig, VisionBackend,
@@ -72,7 +72,10 @@ fn rich_mock_metrics() -> GenMetrics {
 fn recording_engine(
     model: &str,
     reply: &str,
-) -> (Arc<xedeek_hf::tokenizer::ModelTokenizer>, Arc<StubEngine>) {
+) -> (
+    Arc<xedeek_frontend::tokenizer::ModelTokenizer>,
+    Arc<StubEngine>,
+) {
     let tok = qwen_tokenizer();
     let engine = StubEngine::text(Arc::clone(&tok), model, reply)
         .text_opts(Some(302), 2)
@@ -1008,7 +1011,7 @@ async fn cpu_vit_encode_holds_zero_gpu_slots_allowing_concurrent_text_and_ready(
 
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let mut cfg = VisionConfig::qwen4_35b_a3b();
+    let mut cfg = VisionConfig::default_standard_vit();
     cfg.min_pixels = 32 * 32;
     let vision: Arc<dyn VisionBackend> = Arc::new(GateVisionBackend {
         cfg,

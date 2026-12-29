@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use xedeek_l0::{DeviceBuffer, L0Context, PinnedHostBuffer};
+use xedeek_gpu::{DeviceBuffer, L0Context, PinnedHostBuffer};
 
 use crate::causal_target::{DevSlice, ExpertQuant};
 use crate::gdn::gdn_layer_state_bytes;
@@ -33,10 +33,10 @@ pub(crate) struct MtpHostRef<'a> {
     pub(crate) cfg: xedeek_core::ModelConfig,
     pub(crate) weight_precision: xedeek_core::model_registry::WeightPrecision,
     pub(crate) model_dir: &'a std::path::Path,
-    pub(crate) catalog: &'a xedeek_l0::KernelCatalog,
-    pub(crate) runtime: &'a mut xedeek_l0::L0Runtime,
-    pub(crate) weight_arena: &'a xedeek_l0::DeviceArena,
-    pub(crate) ws_arena: &'a mut xedeek_l0::DeviceArena,
+    pub(crate) catalog: &'a xedeek_gpu::KernelCatalog,
+    pub(crate) runtime: &'a mut xedeek_gpu::L0Runtime,
+    pub(crate) weight_arena: &'a xedeek_gpu::DeviceArena,
+    pub(crate) ws_arena: &'a mut xedeek_gpu::DeviceArena,
     pub(crate) ws: super::super::CompiledWsSlices,
     pub(crate) lm_head: crate::linear_dispatch::LinearWeight,
     pub(crate) embed_tokens_f16: &'a [u8],

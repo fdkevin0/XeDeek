@@ -16,12 +16,14 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use xedeek_core::{DaemonConfig, ModelSpec, XdgPaths};
+use xedeek_core::ModelSpec;
+use xedeek_server::DaemonConfig;
 use xedeek_server::{
     serve_internal_runner_uds, InferenceError, InternalRunnerState, LifecycleProgressEvent,
     RunnerBackend, RunnerControl, RunnerExit, RunnerReadyInfo, RunnerSpawnRequest, SpawnedRunner,
     UdsRunnerClient,
 };
+use xedeek_sys::XdgPaths;
 
 use crate::cli::RunnerArgs;
 use crate::engine::{

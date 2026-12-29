@@ -8,11 +8,11 @@ use xedeek_core::arch::TensorNamingSpec;
 use xedeek_core::{
     build_rope_cos_sin_f32_with_freqs, ModelConfig, RopeLlama3Params, RopeYarnParams, TensorDType,
 };
-use xedeek_hf::{loader_has_nvfp4, loader_has_prequant, CheckpointSource, SafetensorsLoader};
-use xedeek_l0::{
+use xedeek_gpu::{
     ComputeSink, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context, MlaKernels,
     PinnedHostBuffer, TypedResidual,
 };
+use xedeek_model_io::{loader_has_nvfp4, loader_has_prequant, CheckpointSource, SafetensorsLoader};
 
 use crate::arena_upload::{check_packed_shape, WeightPass};
 use crate::causal_target::{qkv_scales_equal, upload_buf, DenseNvfp4SeqBuf, DevSlice};
@@ -177,7 +177,7 @@ fn load_lm_head_packed(
     head_dtype: TensorDType,
     fp8_block: (usize, usize),
     cfg: &ModelConfig,
-) -> Result<xedeek_hf::PackedLinear, EngineError> {
+) -> Result<xedeek_model_io::PackedLinear, EngineError> {
     let (name, packed, rows) = match naming {
         Some(n) if !source.is_gguf() => {
             let prefix = n

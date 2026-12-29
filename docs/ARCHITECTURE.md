@@ -1,17 +1,19 @@
 # Architecture
 
-## Crates (`6/8` `#![forbid(unsafe_code)]`, zero `libsycl`/Python)
+## Crates (`7/10` `#![forbid(unsafe_code)]`, zero `libsycl`/Python)
 
 - **Safe**:
-  - `xedeek-core`: configs, `ModelPlan`, `MemoryClass`, `DcBoxConfig`, XDG, and quant codecs.
+  - `xedeek-core`: stateless 0-I/O contracts — `ModelConfig`, `ModelPlan`, `MemoryClass`, `DcBoxConfig`, `ModelRegistry`, quant codecs (`E2M1_LUT`, `decode_ue8m0_to_f32`), M-RoPE, and `VisionEmbedding` POD.
   - `xedeek-runtime`: runtime trait, `llguidance`, `/metrics`, and `/dashboard`.
-  - `xedeek-hf`: Safetensors & GGUF v2/v3 repacker, `pull` `<repo>[:<quant>]`, table-driven `config_parse`, embedded GGUF & multi-EOS/ChatML/Inkling/Harmony/GLM-4/DS-V3/Tekken tokenizers, 0-VRAM ViT.
-  - `xedeek-server`: Axum OpenAI/SSE server and UDS daemon.
-  - `xedeek-engine`: single `xedeek-gpu` thread, unified **`CompiledEngine` + `CompiledProgram` + algebraic `StateArena`** (replacing all legacy per-family runners), unified `PrefixCacheHost` (L1 VRAM + L2 NVMe `DirectBlockIo` + `rewind_keep` + root pinning), HorizonKV `DC-Box` dual-channel sparse KV (`--dc-box`, `--zero-host-kv`), unified `spec_driver` (`CoupledSampler` + `SpecRuntimeGate` + static `spec_roofline`), `TinyLFU`, and offline `CpuRefCausalTarget` + `RecordingComputeSink`.
-  - `xedeek-cli`: CLI and `tui`.
+  - `xedeek-model-io`: Safetensors & GGUF v2/v3 streaming loader/repacker, `pull` `<repo>[:<quant>]`, table-driven `config_parse`, and checkpoint sniffer.
+  - `xedeek-frontend`: embedded GGUF & multi-EOS/ChatML/Inkling/Harmony/GLM-4/DS-V3/Tekken tokenizers, chat protocol templates/parsers, and 0-VRAM CPU ViT encoder.
+  - `xedeek-server`: Axum OpenAI/SSE server, `DaemonConfig`, and UDS daemon control plane (zero dependency on `xedeek-cpu` or `xedeek-gpu`).
+  - `xedeek-engine`: single `xedeek-gpu` thread, unified **`CompiledEngine` + `CompiledProgram` + algebraic `StateArena`** (replacing all legacy per-family runners), unified `PrefixCacheHost` (L1 VRAM + L2 NVMe `DirectBlockIo` + `rewind_keep` + root pinning), HorizonKV `DC-Box` dual-channel sparse KV (`--dc-box`, `--zero-host-kv`), unified `spec_driver` (`CoupledSampler` + `SpecRuntimeGate` + static `spec_roofline`), `TinyLFU`, and offline `CpuRefCausalTarget` + `RecordingComputeSink` (zero normal dependency on `xedeek-frontend`).
+  - `xedeek-cli`: CLI, `bench`, `qualify`, `doctor`, and `tui`.
 - **Quarantined `unsafe`**:
-  - `xedeek-l0`: internal `XeDirect | LevelZero` dual backend (`XEDEEK_GPU_BACKEND=auto|xe|l0`; `Direct-xe` with its bounded-safe WC-VRAM persistent CCS ring is the primary default zero-UMD GPU backend on DG2 `acm-g10` / Xe2 `bmg-g21` `xe.ko` with matching AOT `.zebin_pack`, speaking directly to `/dev/dri/renderD*` via Mesa `gen125`/`gen20` generated command packets, `MemoryClass` PAT/2 MiB huge-page policy, `XeVramTimeline` CCS/BCS interlock, and `L1:streaming / L2:uncached` `st.uc` small-D2H ESIMD kernel; `LevelZero` is the frozen compatibility fallback for `i915.ko`, unsupported GPUs, and `spir64` JIT with negative-ROI L0 `MutableCmdListExp` removed), `CommandListGraph` (`XePrebakedBatch` mutable replay on `XeDirect`), `DeviceArena`, typed `DevBufRef`/`DevBufMut` with `ArenaId` generation & synthetic-buffer guards, offline `RecordingComputeSink`, and `ZebinPack`.
-  - `xedeek-cpu-moe`: AVX-512/AVX2 cold MoE, CCX `SpinPool`, `O_DIRECT`+`io_uring` `DirectBlockIo`/`DirectPleReader`.
+  - `xedeek-sys`: OS primitives — zero-copy `ReadOnlyMmap`, unlinked `TempFileMmap`, `O_DIRECT`+`io_uring` `DirectBlockIo`/`DirectPleReader`, CCX-aware `SpinPool`, CPU topology & core pinning (`VitCorePlan`), XDG paths, calibration & hardware profile stores.
+  - `xedeek-gpu`: internal `XeDirect | LevelZero` dual backend (`XEDEEK_GPU_BACKEND=auto|xe|l0`; `Direct-xe` with its bounded-safe WC-VRAM persistent CCS ring is the primary default zero-UMD GPU backend on DG2 `acm-g10` / Xe2 `bmg-g21` `xe.ko` with matching AOT `.zebin_pack`, speaking directly to `/dev/dri/renderD*` via Mesa `gen125`/`gen20` generated command packets, `MemoryClass` PAT/2 MiB huge-page policy, `XeVramTimeline` CCS/BCS interlock, and `L1:streaming / L2:uncached` `st.uc` small-D2H ESIMD kernel; `LevelZero` is the frozen compatibility fallback for `i915.ko`, unsupported GPUs, and `spir64` JIT with negative-ROI L0 `MutableCmdListExp` removed), `CommandListGraph` (`XePrebakedBatch` mutable replay on `XeDirect`), `DeviceArena`, typed `DevBufRef`/`DevBufMut` with `ArenaId` generation & synthetic-buffer guards, offline `RecordingComputeSink`, and `ZebinPack`.
+  - `xedeek-cpu`: pure AVX-512/AVX2/Scalar cold MoE and DC-Box SIMD kernels.
 - **Kernels & Fat Binary (`src/kernels/`)**: Operator-modular ESIMD TUs + single-source `pod_abi.toml` (`#[repr(C)]` C++/Rust ABI codegen & compile-time `EXPECTED_KERNEL_ABI_SHA256`) → zstd-compressed SHA-256 `XZBP` v2 packs (`128-GRF`, `0 B` spill AOT on `acm-g10`/`bmg-g21` [B580 untested] + portable `spir64` SPIR-V IL) embedded in a post-link `XZFB` ELF trailer (`pread` + pure-Rust `ruzstd`, zero `libzstd` linkage). Runtime 3-tier discovery resolves `XEDEEK_KERNELS_DIR` → embedded `XZFB` trailer → `./kernels/`; unrecognized Intel Xe GPUs JIT the `spir64` slice via Level Zero and cache derived native packs in `$XDG_CACHE_HOME/xedeek/kernels/`.
 
 ## Invariants

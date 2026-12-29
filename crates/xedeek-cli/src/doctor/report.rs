@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 use std::io::IsTerminal as _;
 
 use serde::Serialize;
-use xedeek_core::EnvCheckStatus::{Fail, Ok as OkS, Warn};
-use xedeek_core::{
+use xedeek_sys::EnvCheckStatus::{Fail, Ok as OkS, Warn};
+use xedeek_sys::{
     EnvCheckStatus, EnvDiagnostic, HardwareProfile, OpDiagnostic, OpHealthStatus, OpRegime,
     VramCalibrationRecord,
 };
@@ -524,7 +524,7 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
 
 #[cfg(test)]
 mod tests {
-    use xedeek_core::{
+    use xedeek_sys::{
         evaluate_op_health, BaselineHealth, CpuIsaChoice, CpuProfile, DispatchPolicy, GpuProfile,
         HardwareFingerprint, OpHealthInput,
     };

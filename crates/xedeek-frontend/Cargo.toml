@@ -1,0 +1,80 @@
+[package]
+name = "xedeek-frontend"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure safe-Rust multimodal frontend for XeDeek: BPE/Tekken/GGUF tokenizers, Jinja/protocol chat templates, and 0-VRAM CPU Vision Encoder."
+
+[features]
+default = ["tokenizer", "vision"]
+vision = ["dep:image", "dep:rayon", "dep:sha2", "dep:xxhash-rust"]
+tokenizer = [
+  "dep:base64",
+  "dep:minijinja",
+  "dep:minijinja-contrib",
+  "dep:tk-convert",
+  "dep:tokenizers",
+  "serde_json/preserve_order",
+]
+
+[dependencies]
+base64 = { workspace = true, optional = true }
+image = { version = "0.25", default-features = false, features = [
+  "png",
+  "jpeg",
+  "webp",
+], optional = true }
+minijinja = { version = "3.1", default-features = false, features = [
+  "builtins",
+  "macros",
+  "loop_controls",
+  "json",
+  "serde",
+  "preserve_order",
+  "unstable_machinery",
+  "adjacent_loop_items",
+  "std_collections",
+], optional = true }
+minijinja-contrib = { version = "3.1", default-features = false, features = [
+  "pycompat",
+], optional = true }
+rayon = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
+thiserror.workspace = true
+tk-convert = { version = "0.1", default-features = false, optional = true }
+tokenizers = { version = "1.0", default-features = false, features = [
+  "bpe",
+  "normalizers",
+  "regex",
+], optional = true }
+xedeek-core.workspace = true
+xedeek-model-io.workspace = true
+xxhash-rust = { workspace = true, optional = true }
+
+[dev-dependencies]
+half.workspace = true
+tempfile.workspace = true
+xedeek-model-io = { workspace = true, features = ["hub"] }
+
+[[test]]
+name = "vision_golden_parity"
+required-features = ["vision"]
+
+[[test]]
+name = "tokenizer_unit"
+required-features = ["tokenizer"]
+
+[[test]]
+name = "gguf_tokenizer_and_hub"
+required-features = ["tokenizer"]
+
+[[test]]
+name = "chat_protocols_unit"
+required-features = ["tokenizer"]
+
+[lints]
+workspace = true

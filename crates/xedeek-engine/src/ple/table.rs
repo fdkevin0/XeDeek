@@ -13,9 +13,9 @@ use crate::telemetry::PleCacheStats;
 use crate::EngineError;
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 use xedeek_core::IMAGE_PAD_TOKEN_ID;
-use xedeek_cpu_moe::{DirectPleReader, DirectReadReq, ReadOnlyMmap, DIRECT_PLE_MAX_BATCH};
-pub use xedeek_hf::PleMetaPacked as PleMetaBlob;
-use xedeek_hf::{fp8_e4m3fn_lut, pack_ple_ram_table, HfPleDtype, HfPleMeta, PleRamQuant};
+pub use xedeek_model_io::PleMetaPacked as PleMetaBlob;
+use xedeek_model_io::{fp8_e4m3fn_lut, pack_ple_ram_table, HfPleDtype, HfPleMeta, PleRamQuant};
+use xedeek_sys::{DirectPleReader, DirectReadReq, ReadOnlyMmap, DIRECT_PLE_MAX_BATCH};
 use EngineError::InvalidPle as PleErr;
 
 /// Default lookahead distance in tokens for `MADV_WILLNEED` shard prefetching.
@@ -700,7 +700,7 @@ impl PleCache {
         &mut self,
         raw_stride: usize,
         weight_scale: f32,
-        read_fn: impl FnOnce(&[DirectReadReq], &mut [u8]) -> Result<(), xedeek_cpu_moe::CpuMoeError>,
+        read_fn: impl FnOnce(&[DirectReadReq], &mut [u8]) -> Result<(), xedeek_sys::SysError>,
     ) -> Result<(), EngineError> {
         let total_raw = self.pending_direct.len() * raw_stride;
         if self.direct_raw_buf.len() < total_raw {
@@ -1018,7 +1018,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     use xedeek_core::TensorDType;
-    use xedeek_hf::HfPleShardSpan;
+    use xedeek_model_io::HfPleShardSpan;
 
     fn test_meta(vocab_sizes: Vec<i64>, offsets: Vec<i64>) -> PleMetaBlob {
         PleMetaBlob {

@@ -5,7 +5,7 @@
 use xedeek_core::arch::{EngineRoute, ModelPlan};
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, ModelFamily};
-use xedeek_l0::DeviceArena;
+use xedeek_gpu::DeviceArena;
 
 use crate::causal_target::{argmax_tie_smallest, ExpertQuant};
 use crate::kv::dc_box::{
@@ -146,7 +146,7 @@ impl CompiledHarness {
         lm_mode: CompiledLmMode,
         use_sparse: bool,
         patches: Option<&mut Vec<MutableDecodePatch>>,
-    ) -> Result<xedeek_l0::GraphArenaBindings, EngineError> {
+    ) -> Result<xedeek_gpu::GraphArenaBindings, EngineError> {
         let ops = self.program.ops_for_m(batch.m());
         let sparse_overrides = if use_sparse {
             SparseOverrideSource::Slice(&self.sparse_overrides, self.max_slots)
@@ -920,7 +920,7 @@ fn compiled_program_matches_independent_tiny_fp32_cpu_ref() {
 fn attnres_cfg() -> ModelConfig {
     let mut cfg = base_cfg(
         ModelFamily::InklingLoopedMoe,
-        [4, xedeek_l0::INKLING_HIDDEN as u32, 256, 4, 2, 128, 512],
+        [4, xedeek_gpu::INKLING_HIDDEN as u32, 256, 4, 2, 128, 512],
     );
     cfg.active_lm_head_vocab = 512;
     cfg.mixer.swa_window_size = 64;
@@ -969,7 +969,7 @@ impl AttnResHarness {
         let program = CompiledProgram::compile(
             &plan,
             &LowerConfig {
-                pad_k: xedeek_l0::INKLING_HIDDEN as usize,
+                pad_k: xedeek_gpu::INKLING_HIDDEN as usize,
                 swa_ring_cap: sb.swa_ring_cap,
                 kv_quant,
                 use_gpt_oss_swiglu: false,

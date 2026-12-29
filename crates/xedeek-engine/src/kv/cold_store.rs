@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use xedeek_core::fnv1a_64;
 use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
-use xedeek_cpu_moe::dc_box::{DC_BOX_MLA_KV_LORA_DIM, DC_BOX_MLA_K_PE_DIM};
-use xedeek_cpu_moe::{
+use xedeek_cpu::dc_box::{DC_BOX_MLA_KV_LORA_DIM, DC_BOX_MLA_K_PE_DIM};
+use xedeek_sys::{
     new_io_activity_tracker, ApstKeepaliveConfig, DirectBlockIo, DirectBlockRead, DirectBlockWrite,
     NvmeApstKeepalive, DIRECT_BLOCK_ALIGN, DIRECT_BLOCK_DEFAULT_QD,
 };
@@ -359,7 +359,7 @@ pub(crate) fn unpack_quad_payload(
     }
 }
 
-fn io_err(e: xedeek_cpu_moe::CpuMoeError) -> KvError {
+fn io_err(e: xedeek_sys::SysError) -> KvError {
     KvError::Io(io::Error::other(e))
 }
 

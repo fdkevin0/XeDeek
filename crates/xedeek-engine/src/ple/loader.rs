@@ -1,7 +1,7 @@
 //! Declarative two-pass arena builder and host backing initializer for Real Layer-1 PLE weights.
 
 use xedeek_core::ModelConfig;
-use xedeek_hf::{load_ple_meta, HfPleMeta, PleRamQuant};
+use xedeek_model_io::{load_ple_meta, HfPleMeta, PleRamQuant};
 
 use super::table::{open_direct_io_uring_with_cache, PleCache, PleTableBacking, PleTableState};
 use crate::arena_upload::WeightPass;

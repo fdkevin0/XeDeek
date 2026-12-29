@@ -1,9 +1,9 @@
-//! Hardware VRAM no-eviction probe (invoked via `xedeek doctor --tune`) using pure Safe Rust + `xedeek-l0`.
+//! Hardware VRAM no-eviction probe (invoked via `xedeek doctor --tune`) using pure Safe Rust + `xedeek-gpu`.
 //!
 //! Steps Level Zero `DeviceBuffer` allocations and measures
 //! `ImmediateList::copy_d2d` bandwidth alongside Linux `/proc/self/fdinfo`
 //! `drm-resident-gtt` counters to pinpoint the onset of Intel `xe` TTM eviction,
-//! persisting the calibrated cap into [`xedeek_core::CalibrationStore`] at `$XDG_STATE_HOME/xedeek/calibration.json`.
+//! persisting the calibrated cap into [`xedeek_sys::CalibrationStore`] at `$XDG_STATE_HOME/xedeek/calibration.json`.
 
 #![forbid(unsafe_code)]
 
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use xedeek_l0::{DeviceBuffer, ImmediateList, L0Context, L0Runtime};
+use xedeek_gpu::{DeviceBuffer, ImmediateList, L0Context, L0Runtime};
 use xedeek_runtime::telemetry::probe_drm_fdinfo;
 
 /// 1 MiB in bytes (`1024 * 1024`).

@@ -5,6 +5,7 @@ use std::future;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use crate::DaemonConfig;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -12,13 +13,14 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
-use xedeek_core::{CoreError, DaemonConfig, ModelRegistry, ModelSpec, XdgPaths};
-use xedeek_hf::tokenizer::ModelTokenizer;
-use xedeek_hf::vision::VisionEmbeddingCache;
+use xedeek_core::{CoreError, ModelRegistry, ModelSpec};
+use xedeek_frontend::tokenizer::ModelTokenizer;
+use xedeek_frontend::vision::VisionEmbeddingCache;
 use xedeek_runtime::telemetry::{
     DaemonLifecycleSnapshot, DaemonStateKind, ModelRuntimeInfo, RuntimeStatus, ServerMetrics,
     SessionLogger, TelemetryProbePaths,
 };
+use xedeek_sys::XdgPaths;
 
 use crate::engine_trait::{InferenceEngine, InferenceError};
 use crate::session::{
@@ -1054,7 +1056,7 @@ impl LifecycleActor {
             .await;
 
         let vision_model_path =
-            xedeek_hf::vision::CpuVisionEncoder::dir_has_vision_weights(&resolved_spec.model)
+            xedeek_frontend::vision::CpuVisionEncoder::dir_has_vision_weights(&resolved_spec.model)
                 .then(|| resolved_spec.model.clone());
         let spawn_req = RunnerSpawnRequest {
             model_id: req.model_id.clone(),
@@ -1401,8 +1403,10 @@ fn apply_load_overrides(
         }
         resolved_spec.max_batch_size = Some(bs);
     }
-    let has_available_draft =
-        xedeek_hf::has_available_draft(&resolved_spec.model, resolved_spec.draft_model.as_deref());
+    let has_available_draft = xedeek_model_io::has_available_draft(
+        &resolved_spec.model,
+        resolved_spec.draft_model.as_deref(),
+    );
     let effective_spec_override = req.spec_enabled.or(resolved_spec.spec_enabled);
     if effective_spec_override == Some(true) && !has_available_draft {
         return Err(format!(

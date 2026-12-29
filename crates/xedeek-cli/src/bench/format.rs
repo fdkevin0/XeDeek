@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 
 use xedeek_engine::OpProfileReport;
-use xedeek_l0::D2dBandwidthReport;
+use xedeek_gpu::D2dBandwidthReport;
 
 use crate::bench::engine_bench::BenchReport;
 use crate::bench::serve::BenchServeReport;

@@ -12,10 +12,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 WORKSPACE_CRATES: tuple[tuple[str, str], ...] = (
     ("xedeek-core", "xedeek_core"),
-    ("xedeek-l0", "xedeek_l0"),
-    ("xedeek-cpu-moe", "xedeek_cpu_moe"),
-    ("xedeek-hf", "xedeek_hf"),
+    ("xedeek-sys", "xedeek_sys"),
     ("xedeek-runtime", "xedeek_runtime"),
+    ("xedeek-model-io", "xedeek_model_io"),
+    ("xedeek-frontend", "xedeek_frontend"),
+    ("xedeek-gpu", "xedeek_gpu"),
+    ("xedeek-cpu", "xedeek_cpu"),
     ("xedeek-engine", "xedeek_engine"),
     ("xedeek-server", "xedeek_server"),
     ("xedeek-cli", "xedeek_cli"),

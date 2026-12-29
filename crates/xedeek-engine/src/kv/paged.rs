@@ -6,7 +6,7 @@ use crate::kv::{KvError, KV_PAGE_TOKENS};
 use crate::EngineError;
 use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
 use xedeek_core::ModelConfig;
-use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
+use xedeek_gpu::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 
 macro_rules! ensure_plan {
     ($c:expr, $m:expr) => {
@@ -437,8 +437,8 @@ pub struct QsaLayerKvBuffers {
 }
 
 impl QsaLayerKvBuffers {
-    pub(crate) fn paged_bufs(&self, page_table: u64) -> xedeek_l0::PagedKvBufs {
-        xedeek_l0::PagedKvBufs {
+    pub(crate) fn paged_bufs(&self, page_table: u64) -> xedeek_gpu::PagedKvBufs {
+        xedeek_gpu::PagedKvBufs {
             k_pages: self.k_pages.device_addr(),
             k_scales: self.k_scales.device_addr(),
             v_pages: self.v_pages.device_addr(),
@@ -748,18 +748,18 @@ impl PagedKvDevice {
     clippy::too_many_arguments,
     reason = "shared QKNorm + RoPE + paged KV-write helper across FlashNext and PagedCausal"
 )]
-pub(crate) fn dispatch_qknorm_prope_kvwrite<S: xedeek_l0::ComputeSink + ?Sized>(
-    cat: &xedeek_l0::KernelCatalog,
+pub(crate) fn dispatch_qknorm_prope_kvwrite<S: xedeek_gpu::ComputeSink + ?Sized>(
+    cat: &xedeek_gpu::KernelCatalog,
     sink: &mut S,
     w: &DeviceArena,
     cfg: &xedeek_core::ModelConfig,
     (q_norm, k_norm): (DevSlice, DevSlice),
     (rope_cos, rope_sin): (u64, u64),
     (qkv, q_out): (u64, u64),
-    (kv, kv_quant): (xedeek_l0::PagedKvBufs, KvQuantMode),
+    (kv, kv_quant): (xedeek_gpu::PagedKvBufs, KvQuantMode),
     idx: Option<(u64, DevSlice, DevSlice, DevSlice)>,
     (m, pos_start): (i32, i32),
-) -> xedeek_l0::L0Result<()> {
+) -> xedeek_gpu::L0Result<()> {
     let (n_heads, n_kv_heads, eps) = (
         cfg.num_attention_heads as i32,
         cfg.num_key_value_heads as i32,
@@ -773,11 +773,11 @@ pub(crate) fn dispatch_qknorm_prope_kvwrite<S: xedeek_l0::ComputeSink + ?Sized>(
     let (qn, kn, attn) = (
         chk(q_norm, 1024)?,
         chk(k_norm, 1024)?,
-        xedeek_l0::AttnKernels::new(cat),
+        xedeek_gpu::AttnKernels::new(cat),
     );
     macro_rules! kv_p {
         ($ty:ident { $($tt:tt)* }) => {
-            xedeek_l0::$ty {
+            xedeek_gpu::$ty {
                 qkv,
                 q_norm: qn,
                 k_norm: kn,
@@ -821,18 +821,18 @@ pub(crate) fn dispatch_qknorm_prope_kvwrite<S: xedeek_l0::ComputeSink + ?Sized>(
     clippy::too_many_arguments,
     reason = "shared GQA-256 prefill/decode dispatch helper across FlashNext and PagedCausal"
 )]
-pub(crate) fn dispatch_gqa_256<S: xedeek_l0::ComputeSink + ?Sized>(
-    cat: &xedeek_l0::KernelCatalog,
+pub(crate) fn dispatch_gqa_256<S: xedeek_gpu::ComputeSink + ?Sized>(
+    cat: &xedeek_gpu::KernelCatalog,
     sink: &mut S,
     cfg: &xedeek_core::ModelConfig,
-    (kv, kv_quant): (xedeek_l0::PagedKvBufs, KvQuantMode),
+    (kv, kv_quant): (xedeek_gpu::PagedKvBufs, KvQuantMode),
     (q_rot, attn_gate, attn_out, split_scratch): (u64, Option<u64>, u64, u64),
     (m, pos_start): (i32, i32),
     gate_type: xedeek_core::AttnGateType,
     use_split: bool,
-) -> xedeek_l0::L0Result<()> {
-    let attn = xedeek_l0::AttnKernels::new(cat);
-    let params = xedeek_l0::Gqa256Params {
+) -> xedeek_gpu::L0Result<()> {
+    let attn = xedeek_gpu::AttnKernels::new(cat);
+    let params = xedeek_gpu::Gqa256Params {
         q_rot,
         attn_gate: attn_gate.unwrap_or(0),
         k_pages: kv.k_pages,
@@ -875,11 +875,11 @@ mod tests {
         use crate::causal_target::upload_buf;
         use crate::model_loader::upload_rope_tables_buf;
         use half::f16;
-        use xedeek_l0::KernelCatalog;
+        use xedeek_gpu::KernelCatalog;
 
         let ctx = L0Context::new()?;
-        let catalog = KernelCatalog::load_from_dir(&ctx, xedeek_l0::resolve_kernels_path())?;
-        let mut rt = xedeek_l0::L0Runtime::new(ctx.clone());
+        let catalog = KernelCatalog::load_from_dir(&ctx, xedeek_gpu::resolve_kernels_path())?;
+        let mut rt = xedeek_gpu::L0Runtime::new(ctx.clone());
         let list = rt.compute()?;
         let mut kv = PagedKvDevice::new(
             &ctx,
@@ -898,9 +898,9 @@ mod tests {
         let norm = upload_buf(&ctx, list, bytemuck::cast_slice(&[127.0f32; 128]))?;
         let (cos, sin) = upload_rope_tables_buf(&ctx, list, 1, 128, 1e6, None, None, None)?;
         let out = DeviceBuffer::alloc_aligned(&ctx, 256)?;
-        xedeek_l0::AttnKernels::new(&catalog).fused_qknorm_rope_kvwrite(
+        xedeek_gpu::AttnKernels::new(&catalog).fused_qknorm_rope_kvwrite(
             list,
-            &xedeek_l0::FusedQknormRopeKvwriteParams {
+            &xedeek_gpu::FusedQknormRopeKvwriteParams {
                 qkv: qkv.device_addr(),
                 q_norm: norm.device_addr(),
                 k_norm: norm.device_addr(),

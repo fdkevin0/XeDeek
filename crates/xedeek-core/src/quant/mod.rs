@@ -12,7 +12,8 @@ use half::f16;
 
 use crate::CoreError;
 
-pub(crate) const E2M1_LUT: [f32; 16] = [
+/// Standard 16-entry OCP MX FP4 E2M1 lookup table (`0..=15`).
+pub const E2M1_LUT: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
 

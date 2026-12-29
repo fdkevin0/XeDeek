@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "OpenAI-compatible Axum HTTP/SSE inference server and daemon control plane for XeDeek."
 
+[features]
+default = []
+schema = ["dep:schemars", "xedeek-core/schema"]
+
 [dependencies]
 async-trait.workspace = true
 axum = { version = "0.8", default-features = false, features = [
@@ -20,6 +24,7 @@ futures-core.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -35,9 +40,10 @@ tokio-util.workspace = true
 tower-http = { version = "0.6", features = ["cors"] }
 tracing.workspace = true
 xedeek-core.workspace = true
-xedeek-cpu-moe.workspace = true
-xedeek-hf = { workspace = true, features = ["vision", "tokenizer"] }
+xedeek-frontend = { workspace = true, features = ["vision", "tokenizer"] }
+xedeek-model-io.workspace = true
 xedeek-runtime.workspace = true
+xedeek-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

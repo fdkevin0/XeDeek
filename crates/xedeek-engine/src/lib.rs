@@ -53,7 +53,7 @@ pub use models::{compiled, cpu_ref};
 
 pub use builder::{
     apply_spec_override, effective_spec_enabled, normalize_optional_path,
-    resolve_effective_draft_path, EngineBuildConfig, EngineBuilder,
+    resolve_effective_draft_path, EngineBuildConfig, EngineBuilder, EngineRuntimeDefaults,
 };
 pub use causal_actor::{CompiledRunner, ManagedCausalEngine};
 pub use causal_target::{
@@ -108,15 +108,16 @@ pub mod spec_decode {
     };
 }
 pub use telemetry::{OpClass, OpProfileEntry, OpProfileReport, PleCacheStats};
-pub use xedeek_hf::PleRamQuant;
+pub use xedeek_model_io::PleRamQuant;
 
 use crate::kv::KvError;
 use crate::policy::PolicyError;
 use thiserror::Error;
 use xedeek_core::CoreError;
-use xedeek_cpu_moe::CpuMoeError;
-use xedeek_hf::HfError;
-use xedeek_l0::L0Error;
+use xedeek_cpu::CpuMoeError;
+use xedeek_gpu::L0Error;
+use xedeek_model_io::HfError;
+use xedeek_sys::SysError;
 
 /// Unified error returned by `xedeek-engine` routines.
 #[derive(Debug, Error)]
@@ -125,15 +126,19 @@ pub enum EngineError {
     #[error(transparent)]
     Core(#[from] CoreError),
 
+    /// OS primitive error (`mmap`, `O_DIRECT`, `SpinPool`, `XdgPaths`).
+    #[error(transparent)]
+    Sys(#[from] SysError),
+
     /// HuggingFace Safetensors loading, parsing, or weight packing error.
     #[error(transparent)]
     Hf(#[from] HfError),
 
-    /// Level Zero runtime, memory, or kernel dispatch error.
+    /// GPU runtime, memory, or kernel dispatch error.
     #[error(transparent)]
     L0(#[from] L0Error),
 
-    /// CPU AVX-512 cold MoE execution or mmap error.
+    /// CPU AVX-512 cold MoE execution error.
     #[error(transparent)]
     CpuMoe(#[from] CpuMoeError),
 

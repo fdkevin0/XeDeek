@@ -1,7 +1,7 @@
 //! Stateless looped `AttnRes` + `SConv4` + SWA/Global GQA + SparseMoE primitive dispatchers.
 
 use xedeek_core::ModelConfig;
-use xedeek_l0::{
+use xedeek_gpu::{
     ComputeSink, DeviceArena, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
     InklingDepthNormParams, InklingF16SoftcapArgmaxArgs, InklingMoeRouterTopkParams,
     InklingOProjSconvResParams, InklingQrgsKvW4a16Params, InklingSconvResBatchedArgs,

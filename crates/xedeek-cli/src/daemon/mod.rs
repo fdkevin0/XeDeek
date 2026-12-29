@@ -13,11 +13,13 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use xedeek_core::{DaemonConfig, ModelRegistry, XdgPaths};
+use xedeek_core::ModelRegistry;
+use xedeek_server::DaemonConfig;
 use xedeek_server::{
     bind_control_uds, serve_control_uds_listener, serve_daemon_tcp, xdg_config_loader,
     ConfigLoader, DaemonState, LifecycleProgressEvent, LoadRequest,
 };
+use xedeek_sys::XdgPaths;
 
 use crate::cli::{DaemonRunArgs, DcBoxCliArgs};
 use crate::runner::{ensure_runtime_dir_0700, ProcessRunnerBackend};

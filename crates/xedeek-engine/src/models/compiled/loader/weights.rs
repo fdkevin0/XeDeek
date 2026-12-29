@@ -6,11 +6,11 @@ use std::collections::HashMap;
 use bytemuck::cast_slice;
 use xedeek_core::arch::{ChannelMixerSpec, LayerPlan, ModelPlan};
 use xedeek_core::{MemoryClass, ModelConfig, TensorDType};
-use xedeek_hf::{f32_slice_to_f16_bits, CheckpointSource, HfDirManifest, MoeQuantMode};
-use xedeek_l0::{
+use xedeek_gpu::{
     DeviceArena, HotKernel, ImmediateList, KernelCatalog, KernelUnit, PinnedHostBuffer,
     DEFAULT_ARENA_ALIGNMENT, INKLING_SCONV_RING_SLOTS,
 };
+use xedeek_model_io::{f32_slice_to_f16_bits, CheckpointSource, HfDirManifest, MoeQuantMode};
 
 use crate::arena_upload::{probe_pass, run_two_pass, ArenaPlanner, WeightPass};
 use crate::causal_target::{upload_buf, DevSlice, ExpertByteLens, ExpertQuant};
@@ -151,8 +151,8 @@ fn load_sep_mlp(
 
 fn upload_packed_at(
     p: &mut WeightPass<'_>,
-    a: [xedeek_l0::ArenaAlloc; 2],
-    pk: &xedeek_hf::PackedLinear,
+    a: [xedeek_gpu::ArenaAlloc; 2],
+    pk: &xedeek_model_io::PackedLinear,
 ) -> Result<LinearWeight, EngineError> {
     Ok(p.upload_with(|ar, l, r| {
         upload_packed_linear_arena(

@@ -2,7 +2,7 @@
 //! dispatchers shared by trunk `FusedOp::DsaAttention` and embedded Depth-3 MTP.
 
 use xedeek_core::ModelConfig;
-use xedeek_l0::{
+use xedeek_gpu::{
     ComputeSink, DeviceArena, DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdParams,
     KernelCatalog, LayerNormF16Args, NemoChonkKernels,
 };

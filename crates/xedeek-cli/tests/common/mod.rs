@@ -15,7 +15,7 @@ use std::process::{Command as StdCommand, Output, Stdio};
 
 use serde_json::Value;
 use xedeek_cli::ProcMemorySample;
-use xedeek_core::XdgPaths;
+use xedeek_sys::XdgPaths;
 
 pub fn isolated_xdg(root: &Path) -> XdgPaths {
     let vars = BTreeMap::from([

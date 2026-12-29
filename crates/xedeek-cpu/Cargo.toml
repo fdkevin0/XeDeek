@@ -1,0 +1,18 @@
+[package]
+name = "xedeek-cpu"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Quarantined pure-Rust AVX-512 / AVX2 CPU MoE execution engine (W3A16_G64, W4A16_G128, W4A16_G32_ASYM, MXFP4_G32, mixed) and SIMD kernels."
+
+[dependencies]
+half.workspace = true
+thiserror.workspace = true
+xedeek-core.workspace = true
+xedeek-sys.workspace = true
+
+# Quarantined SIMD intrinsic boundary; `src/lib.rs` opts in with `#![allow(unsafe_code)]`.
+[lints]
+workspace = true

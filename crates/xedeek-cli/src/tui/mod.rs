@@ -27,7 +27,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::EnvFilter;
-use xedeek_core::XdgPaths;
+use xedeek_sys::XdgPaths;
 
 use crate::cli::TuiArgs;
 

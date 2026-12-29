@@ -1,7 +1,7 @@
 //! Hardware-independent FP32 CPU reference [`CausalTarget`] and miniature synthetic
 //! HuggingFace Safetensors fixture generator for offline engine verification.
 //!
-//! Exercises the real `xedeek-hf` inspection/Safetensors loader, [`crate::ManagedCausalEngine`],
+//! Exercises the real `xedeek-model-io` inspection/Safetensors loader, [`crate::ManagedCausalEngine`],
 //! `SlotPool`, prefix-cache restore/checkpoint flow, and `spec_driver` verification
 //! without requiring a physical Intel Arc GPU.
 
@@ -12,7 +12,9 @@ use std::time::Instant;
 
 use half::f16;
 use xedeek_core::ModelConfig;
-use xedeek_hf::{inspect_hf_dir, write_safetensors, SafetensorsLoader, SafetensorsOutputTensor};
+use xedeek_model_io::{
+    inspect_hf_dir, write_safetensors, SafetensorsLoader, SafetensorsOutputTensor,
+};
 use xedeek_runtime::api::GenerateRequest;
 use xedeek_runtime::sampler::DraftDist;
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
@@ -149,7 +151,7 @@ fn format_synthetic_config_json(cfg: &TinyRefConfig) -> String {
 }
 
 /// Writes a self-contained miniature HuggingFace checkpoint (`config.json` + `model.safetensors`)
-/// readable by [`xedeek_hf::inspect_hf_dir`] and [`CpuRefCausalTarget::from_hf_dir`].
+/// readable by [`xedeek_model_io::inspect_hf_dir`] and [`CpuRefCausalTarget::from_hf_dir`].
 pub fn write_synthetic_hf_dir(
     dir: &Path,
     cfg: &TinyRefConfig,

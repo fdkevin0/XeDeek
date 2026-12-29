@@ -1,6 +1,6 @@
 //! Stateless Wide Residual (3-stream FP32) primitive dispatchers for [`super::super::CompiledEngine`].
 
-use xedeek_l0::{ComputeSink, NemoChonkKernels, WideResReadRmsNormArgs, WideResWriteArgs};
+use xedeek_gpu::{ComputeSink, NemoChonkKernels, WideResReadRmsNormArgs, WideResWriteArgs};
 
 use crate::causal_target::DevSlice;
 use crate::telemetry::op_profiler::OP_TAG_NORM_RESIDUAL;

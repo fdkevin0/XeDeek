@@ -7,11 +7,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bytemuck::{cast_slice, cast_slice_mut};
-use xedeek_cpu_moe::{
+use xedeek_cpu::{
     CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuMoeEngine, MoeWeightFormat,
-    Mxfp4Relu2ExpertView, Mxfp4Relu2Group, TempFileMmap, TempFileMmapWriter,
+    Mxfp4Relu2ExpertView, Mxfp4Relu2Group,
 };
-use xedeek_l0::{DeviceArena, DeviceBuffer, Event, ImmediateList, PinnedHostBuffer};
+use xedeek_gpu::{DeviceArena, DeviceBuffer, Event, ImmediateList, PinnedHostBuffer};
+use xedeek_sys::{TempFileMmap, TempFileMmapWriter};
 
 use crate::causal_target::{
     align64, eval_cold_nvfp4_experts_f16, expert_quant_cpu_moe_fmt, DevSlice, ExpertByteLens,
@@ -1326,7 +1327,7 @@ mod tests {
     };
     use crate::causal_target::{ExpertByteLens, ExpertQuant};
     use crate::EngineError;
-    use xedeek_cpu_moe::{CpuExpertView, CpuMoeEngine, CpuMoeIsa, MoeWeightFormat};
+    use xedeek_cpu::{CpuExpertView, CpuMoeEngine, CpuMoeIsa, MoeWeightFormat};
 
     struct TestCpuSource {
         gu_qw: Vec<u32>,

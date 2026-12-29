@@ -25,11 +25,11 @@ use xedeek_core::arch::{AttnWindow, LayerPlan, ResidualSpec, ScheduleSpec, Token
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{AttnGateType, ModelConfig};
-use xedeek_hf::PleRamQuant;
-use xedeek_l0::{
+use xedeek_gpu::{
     DeviceArena, DeviceBuffer, KernelCatalog, L0Runtime, PagedKvBufs, PinnedHostBuffer,
     INKLING_SCONV_RING_SLOTS,
 };
+use xedeek_model_io::PleRamQuant;
 use xedeek_runtime::api::MultimodalEmbedding;
 use xedeek_runtime::telemetry::RequestResourceSnapshot;
 
@@ -266,7 +266,7 @@ pub struct CompiledLoadOptions {
 
 impl Default for CompiledLoadOptions {
     fn default() -> Self {
-        args!(Self; kernels_dir: xedeek_l0::resolve_kernels_path(), max_ctx: 16_384, prefill_chunk_m: COMPILED_PREFILL_CHUNK_M,
+        args!(Self; kernels_dir: xedeek_gpu::resolve_kernels_path(), max_ctx: 16_384, prefill_chunk_m: COMPILED_PREFILL_CHUNK_M,
             weight_precision: WeightPrecision::Native, max_batch_size: 1, kv_quant: KvQuantMode::Q8_0, kv_cache_dir: None,
             kv_cache_disk_gb: DEFAULT_NVME_CACHE_DISK_GB, kv_cache_ttl_hours: DEFAULT_NVME_CACHE_TTL_HOURS, hot_order_cache_dir: None,
             hot_experts_per_layer: None, vram_cap_bytes: None, vram_headroom_bytes: DEFAULT_VRAM_HEADROOM_BYTES,

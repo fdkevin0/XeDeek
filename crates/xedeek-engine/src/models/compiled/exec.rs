@@ -3,7 +3,7 @@
 //! mutable [`CommandListGraph`] recording/replay for [`CompiledEngine`].
 
 use bytemuck::{cast_slice, from_bytes};
-use xedeek_l0::{
+use xedeek_gpu::{
     CommandListGraph, CommandQueue, ComputeSink, DeviceBuffer, GraphArenaBindings, MiscKernels,
     MutableKernelArgUpdate,
 };
@@ -173,7 +173,7 @@ impl CompiledEngine {
             slot_table: self.moe.exec.as_ref().map_or(0, crate::moe::MoeExecutor::d_slot_table_addr))
     }
 
-    fn live_arena_ids(&self) -> [xedeek_l0::ArenaId; 3] {
+    fn live_arena_ids(&self) -> [xedeek_gpu::ArenaId; 3] {
         [
             self.weight_arena.arena_id(),
             self.state_arena.arena_id(),
@@ -1207,7 +1207,7 @@ impl CompiledEngine {
             compute_precision_digest, format_moe_pruning_fingerprint, prefill_arith_tag,
         };
         let dir_fp = if self.hf_fingerprint.is_empty() {
-            xedeek_hf::compute_hf_dir_fingerprint(hf_dir)
+            xedeek_model_io::compute_hf_dir_fingerprint(hf_dir)
                 .unwrap_or_else(|_| hf_dir.to_string_lossy().into_owned())
         } else {
             self.hf_fingerprint.clone()

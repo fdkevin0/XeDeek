@@ -5,11 +5,11 @@ use std::path::Path;
 
 use bytemuck::cast_slice;
 use xedeek_core::ModelConfig;
-use xedeek_hf::PackedExpertBank;
-use xedeek_l0::{
+use xedeek_gpu::{
     ComputeSink, DeviceArena, DeviceBuffer, Event, EventPool, ImmediateList, KernelCatalog,
     L0Context, L0Runtime, PinnedHostBuffer,
 };
+use xedeek_model_io::PackedExpertBank;
 
 use crate::arena_upload::WeightPass;
 use crate::causal_target::{

@@ -587,7 +587,7 @@ mod tests {
                 > 0
         );
         let enabled = pool
-            .enable_apst_keepalive(xedeek_cpu_moe::ApstKeepaliveConfig {
+            .enable_apst_keepalive(xedeek_sys::ApstKeepaliveConfig {
                 enabled: true,
                 interval_ms: 500,
             })

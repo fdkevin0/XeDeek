@@ -2,10 +2,12 @@
 resolver = "2"
 members = [
   "crates/xedeek-core",
+  "crates/xedeek-sys",
   "crates/xedeek-runtime",
-  "crates/xedeek-hf",
-  "crates/xedeek-l0",
-  "crates/xedeek-cpu-moe",
+  "crates/xedeek-model-io",
+  "crates/xedeek-frontend",
+  "crates/xedeek-gpu",
+  "crates/xedeek-cpu",
   "crates/xedeek-engine",
   "crates/xedeek-server",
   "crates/xedeek-cli",
@@ -82,12 +84,14 @@ ureq = { version = "3", default-features = false, features = [
 ] }
 
 xedeek-core = { path = "crates/xedeek-core" }
-xedeek-cpu-moe = { path = "crates/xedeek-cpu-moe" }
+xedeek-cpu = { path = "crates/xedeek-cpu" }
 xedeek-engine = { path = "crates/xedeek-engine" }
-xedeek-hf = { path = "crates/xedeek-hf" }
-xedeek-l0 = { path = "crates/xedeek-l0" }
+xedeek-frontend = { path = "crates/xedeek-frontend", default-features = false }
+xedeek-gpu = { path = "crates/xedeek-gpu" }
+xedeek-model-io = { path = "crates/xedeek-model-io" }
 xedeek-runtime = { path = "crates/xedeek-runtime" }
 xedeek-server = { path = "crates/xedeek-server" }
+xedeek-sys = { path = "crates/xedeek-sys" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

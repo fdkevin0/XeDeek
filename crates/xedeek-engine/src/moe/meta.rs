@@ -1,7 +1,7 @@
 //! Unified grouped hot-MoE dispatch metadata, pigeonhole group bounds, device meta builders,
 //! and host prefill hot/cold CSR packing shared across all MoE runners.
 
-use xedeek_l0::{ComputeSink, KernelCatalog, MoeBuildPrefillHotMetaParams, MoeKernels};
+use xedeek_gpu::{ComputeSink, KernelCatalog, MoeBuildPrefillHotMetaParams, MoeKernels};
 
 use crate::causal_target::MAX_VERIFY_M;
 use crate::policy::eplb::EplbRounds;
@@ -435,7 +435,7 @@ mod tests {
     };
     use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker, PolicyError};
     use crate::EngineError;
-    use xedeek_l0::{KernelCatalog, RecordingComputeSink};
+    use xedeek_gpu::{KernelCatalog, RecordingComputeSink};
 
     fn tracker() -> Result<ExpertResidencyTracker, PolicyError> {
         ExpertResidencyTracker::new(ExpertResidencyConfig {

@@ -1,5 +1,5 @@
 //! Offline hardware-independent integration tests exercising the tiny FP32 CPU reference
-//! [`CpuRefCausalTarget`], real `xedeek-hf` Safetensors inspection/loading, [`ManagedCausalEngine`],
+//! [`CpuRefCausalTarget`], real `xedeek-model-io` Safetensors inspection/loading, [`ManagedCausalEngine`],
 //! prefix caching, multi-slot batching, and speculative verification/rollback.
 
 use tempfile::tempdir;
@@ -10,7 +10,7 @@ use xedeek_engine::cpu_ref::{
     write_synthetic_hf_dir, CpuRefCausalTarget, CpuRefSpecMode, TinyRefConfig,
 };
 use xedeek_engine::ManagedCausalEngine;
-use xedeek_hf::inspect_hf_dir;
+use xedeek_model_io::inspect_hf_dir;
 use xedeek_runtime::api::{
     GenMetrics, GenerateRequest, InferenceEngine, PromptCachePlan, TokenBatch,
 };

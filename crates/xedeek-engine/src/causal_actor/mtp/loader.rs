@@ -6,12 +6,12 @@ use std::path::Path;
 use bytemuck::cast_slice;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, TensorDType};
-use xedeek_hf::{
+use xedeek_gpu::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
+use xedeek_model_io::{
     dir_has_embedded_mtp, extract_pruned_lm_head_from_hf, load_embedded_mtp_manifest_and_vocab,
     load_moe_experts_layer, probe_expert_dtypes, should_offload_embedded_mtp_experts,
     CheckpointSource, HfDynamicHcMeta, MoeQuantMode, SafetensorsLoader,
 };
-use xedeek_l0::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
 
 use crate::arena_upload::{define_arena_workspace, run_two_pass, ArenaLayout, WeightPass};
 use crate::causal_target::{

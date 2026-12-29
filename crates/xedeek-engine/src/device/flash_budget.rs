@@ -3,8 +3,8 @@
 
 use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
 use xedeek_core::{ModelConfig, TensorDType};
-use xedeek_hf::{HfDirManifest, HfDynamicHcMeta};
-use xedeek_l0::DEFAULT_ARENA_ALIGNMENT;
+use xedeek_gpu::DEFAULT_ARENA_ALIGNMENT;
+use xedeek_model_io::{HfDirManifest, HfDynamicHcMeta};
 
 use crate::arena_upload::{define_arena_workspace, ArenaPlanner};
 use crate::causal_target::{align64, ExpertByteLens, ExpertQuant, MAX_VERIFY_M};
@@ -32,7 +32,7 @@ const fn align_arena(n: usize) -> usize {
     n.div_ceil(VRAM_ARENA_ALIGN) * VRAM_ARENA_ALIGN
 }
 
-const STANDALONE_WS_BYTES: usize = align_arena(xedeek_l0::QsaStepBuffer::BYTE_SIZE)
+const STANDALONE_WS_BYTES: usize = align_arena(xedeek_gpu::QsaStepBuffer::BYTE_SIZE)
     + align_arena(SIZEOF_PREFILL_MOE_META)
     + align_arena(SIZEOF_MOE_BATCH_META)
     + align_arena(SIZEOF_PREFILL_ROUTED_PACK)
@@ -160,7 +160,7 @@ impl WorkspaceAllocConfig {
             norm: h_b,
             hc_post: m * 16,
             moe_pair_out: phase_b,
-            gqa_split_scratch: xedeek_l0::AttnKernels::gqa_decode_256_split_scratch_bytes(
+            gqa_split_scratch: xedeek_gpu::AttnKernels::gqa_decode_256_split_scratch_bytes(
                 MAX_VERIFY_M,
                 cfg.num_attention_heads as usize,
             ),
@@ -789,8 +789,8 @@ mod tests {
             family: xedeek_core::ModelFamily::FlashNextMoe,
             draft_family: None,
             dflash2: None,
-            prequant: xedeek_hf::prequant::PreQuantFormat::AutoRound,
-            moe_quant: xedeek_hf::MoeQuantMode::W3GuW4Dn,
+            prequant: xedeek_model_io::prequant::PreQuantFormat::AutoRound,
+            moe_quant: xedeek_model_io::MoeQuantMode::W3GuW4Dn,
             lm_head_dtype: TensorDType::Q8_0,
             gu_dtype: TensorDType::W3A16G64,
             dn_dtype: TensorDType::W4A16G128,

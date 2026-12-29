@@ -8,7 +8,8 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use xedeek_core::{DaemonConfig, XdgPaths};
+use xedeek_server::DaemonConfig;
+use xedeek_sys::XdgPaths;
 
 use crate::client::{DaemonControlClient, HttpDaemonClient, SseDelta};
 

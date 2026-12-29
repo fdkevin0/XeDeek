@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use xedeek_l0::MiscKernels;
+use xedeek_gpu::MiscKernels;
 use xedeek_runtime::api::GenerateRequest;
 use xedeek_runtime::sampler::TokenSampler;
 
@@ -53,7 +53,7 @@ impl CompiledEngine {
         draft_path: &Path,
         opts: &CompiledLoadOptions,
     ) -> Result<(Self, DFlash2Runner), EngineError> {
-        xedeek_hf::precision::require_w4_draft(opts.weight_precision)?;
+        xedeek_model_io::precision::require_w4_draft(opts.weight_precision)?;
         let mut t = Self::load(model_path, opts)?;
         let lm_dt = t.lm_head_mut()?.dtype();
         let ctx = t.runtime.context().clone();
@@ -82,7 +82,7 @@ impl CompiledEngine {
                 spec_cfg.draft_k
             )));
         }
-        xedeek_hf::precision::require_w4_draft(opts.weight_precision)?;
+        xedeek_model_io::precision::require_w4_draft(opts.weight_precision)?;
         let mut t = Self::load(model_path, opts)?;
         let ctx = t.runtime.context().clone();
         let e = Eagle3Drafter::load(

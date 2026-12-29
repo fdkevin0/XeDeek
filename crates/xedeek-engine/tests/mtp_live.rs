@@ -13,8 +13,8 @@ use xedeek_engine::{
     CausalTarget, CompiledEngine, CompiledLoadOptions, CompiledRunner, PrefillParityMode,
     SingleTokenDecodeOpts,
 };
-use xedeek_hf::resolve_tokenizer_path;
-use xedeek_hf::tokenizer::ModelTokenizer;
+use xedeek_frontend::tokenizer::ModelTokenizer;
+use xedeek_model_io::resolve_tokenizer_path;
 use xedeek_runtime::sampler::SamplingParams;
 
 // The former prose_en and code_rs inputs decode to garbled text. Keep their exact IDs for regression.

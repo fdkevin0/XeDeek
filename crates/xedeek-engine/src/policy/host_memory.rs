@@ -1,6 +1,6 @@
 //! Deterministic host memory placement policy for cold MoE experts and Layer-1 PLE tables.
 
-use xedeek_hf::PleRamQuant;
+use xedeek_model_io::PleRamQuant;
 
 /// Default number of cache sets in `PleCache` (`16384`, ~45 MiB for `ple_dim = 160`).
 pub const PLE_CACHE_SETS: usize = 16384;

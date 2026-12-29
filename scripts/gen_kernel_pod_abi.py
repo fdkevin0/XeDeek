@@ -152,6 +152,12 @@ def render_rust(layouts: list[StructLayout]) -> str:
         "//! `@generated` by `scripts/gen_kernel_pod_abi.py` from `src/kernels/pod_abi.toml`.",
         "//! Do not edit by hand; run `python3 scripts/gen_kernel_pod_abi.py`.",
         "",
+        "#![allow(",
+        "    dead_code,",
+        "    clippy::wrong_self_convention,",
+        '    reason = "Generated host-device kernel POD ABI structs from src/kernels/pod_abi.toml"',
+        ")]",
+        "",
         "/// Crate-internal reflection metadata for generated POD kernel parameter structs.",
         "pub(crate) trait PodAbi {",
         "    /// `(field_name, byte_offset)` pairs for every device-pointer field in this struct.",
@@ -264,7 +270,7 @@ def main() -> int:
     root = Path(__file__).resolve().parent.parent
     schema = root / "src/kernels/pod_abi.toml"
     cpp_path = root / "src/kernels/esimd_pod_abi_gen.hpp"
-    rs_path = root / "crates/xedeek-l0/src/pack/pod_abi.rs"
+    rs_path = root / "crates/xedeek-gpu/src/pack/pod_abi.rs"
 
     layouts = compute_layouts(schema)
     want_cpp = render_cpp(layouts)

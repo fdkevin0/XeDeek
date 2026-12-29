@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use xedeek_engine::OpProfileReport;
-use xedeek_l0::D2dBandwidthReport;
+use xedeek_gpu::D2dBandwidthReport;
 use xedeek_runtime::sampler::SamplingParams;
 use xedeek_runtime::telemetry::{round_metric, HardwareCostMetrics};
 use xedeek_server::{GenMetrics, GenerateRequest, PromptCachePlan};

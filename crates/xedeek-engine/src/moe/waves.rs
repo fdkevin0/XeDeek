@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use bytemuck::{cast_slice, cast_slice_mut};
-use xedeek_cpu_moe::CpuMoeEngine;
-use xedeek_l0::{
+use xedeek_cpu::CpuMoeEngine;
+use xedeek_gpu::{
     DeviceBuffer, Event, EventPool, L0Context, L0Runtime, MiscKernels, PinnedHostBuffer,
     DEFAULT_ARENA_ALIGNMENT,
 };
@@ -1220,8 +1220,8 @@ mod tests {
 
     use bytemuck::cast_slice;
     use half::f16;
-    use xedeek_cpu_moe::{CpuMoeEngine, CpuMoeIsa, Mxfp4Relu2ExpertView, Mxfp4Relu2Group};
-    use xedeek_l0::{
+    use xedeek_cpu::{CpuMoeEngine, CpuMoeIsa, Mxfp4Relu2ExpertView, Mxfp4Relu2Group};
+    use xedeek_gpu::{
         resolve_kernels_path, resolve_pack_path, KernelCatalog, RecordingComputeSink, ZebinPack,
     };
 

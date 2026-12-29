@@ -24,10 +24,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use xedeek_cpu_moe::{
-    CpuMoeError, DirectBlockIo, DirectBlockRead, DirectBlockWrite, DIRECT_BLOCK_DEFAULT_QD,
-};
 use xedeek_runtime::api::MultimodalSpanKey;
+use xedeek_sys::{
+    DirectBlockIo, DirectBlockRead, DirectBlockWrite, SysError, DIRECT_BLOCK_DEFAULT_QD,
+};
 
 const INDEX_DEBOUNCE: Duration = Duration::from_millis(1500);
 const INDEX_PERSIST_BATCH: usize = 8;
@@ -82,13 +82,13 @@ fn walk_files(dir: &Path, f: &mut impl FnMut(&Path)) {
     }
 }
 
-fn map_io_err(err: CpuMoeError) -> KvError {
+fn map_io_err(err: SysError) -> KvError {
     match err {
-        CpuMoeError::Io(e) if e.kind() == ErrorKind::UnexpectedEof => {
+        SysError::Io(e) if e.kind() == ErrorKind::UnexpectedEof => {
             KvError::NvmeCorruptBlob("truncated block file")
         }
-        CpuMoeError::Io(e) => KvError::Io(e),
-        CpuMoeError::InvalidArgument(msg) => KvError::NvmeCorruptBlob(msg),
+        SysError::Io(e) => KvError::Io(e),
+        SysError::InvalidArgument(msg) => KvError::NvmeCorruptBlob(msg),
         other => KvError::Io(std::io::Error::other(other.to_string())),
     }
 }

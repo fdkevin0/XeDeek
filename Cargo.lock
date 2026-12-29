@@ -3018,12 +3018,14 @@ dependencies = [
  "tracing-subscriber",
  "unicode-width",
  "xedeek-core",
- "xedeek-cpu-moe",
+ "xedeek-cpu",
  "xedeek-engine",
- "xedeek-hf",
- "xedeek-l0",
+ "xedeek-frontend",
+ "xedeek-gpu",
+ "xedeek-model-io",
  "xedeek-runtime",
  "xedeek-server",
+ "xedeek-sys",
 ]
 
 [[package]]
@@ -3040,15 +3042,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "xedeek-cpu-moe"
+name = "xedeek-cpu"
 version = "0.0.0-dev"
 dependencies = [
  "half",
- "io-uring",
- "libc",
- "memmap2",
  "thiserror",
  "xedeek-core",
+ "xedeek-sys",
 ]
 
 [[package]]
@@ -3070,25 +3070,24 @@ dependencies = [
  "tokio-util",
  "tracing",
  "xedeek-core",
- "xedeek-cpu-moe",
- "xedeek-hf",
- "xedeek-l0",
+ "xedeek-cpu",
+ "xedeek-frontend",
+ "xedeek-gpu",
+ "xedeek-model-io",
  "xedeek-runtime",
+ "xedeek-sys",
 ]
 
 [[package]]
-name = "xedeek-hf"
+name = "xedeek-frontend"
 version = "0.0.0-dev"
 dependencies = [
  "base64 0.23.1",
- "bytemuck",
  "half",
  "image",
  "minijinja",
  "minijinja-contrib",
  "rayon",
- "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2",
@@ -3096,13 +3095,13 @@ dependencies = [
  "thiserror",
  "tk-convert",
  "tokenizers",
- "ureq",
  "xedeek-core",
+ "xedeek-model-io",
  "xxhash-rust",
 ]
 
 [[package]]
-name = "xedeek-l0"
+name = "xedeek-gpu"
 version = "0.0.0-dev"
 dependencies = [
  "half",
@@ -3115,7 +3114,26 @@ dependencies = [
  "sha2",
  "thiserror",
  "xedeek-core",
+ "xedeek-sys",
  "zstd",
+]
+
+[[package]]
+name = "xedeek-model-io"
+version = "0.0.0-dev"
+dependencies = [
+ "bytemuck",
+ "half",
+ "rayon",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "ureq",
+ "xedeek-core",
 ]
 
 [[package]]
@@ -3151,6 +3169,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "schemars",
  "serde",
  "serde_json",
  "tempfile",
@@ -3160,9 +3179,24 @@ dependencies = [
  "tower-http",
  "tracing",
  "xedeek-core",
- "xedeek-cpu-moe",
- "xedeek-hf",
+ "xedeek-frontend",
+ "xedeek-model-io",
  "xedeek-runtime",
+ "xedeek-sys",
+]
+
+[[package]]
+name = "xedeek-sys"
+version = "0.0.0-dev"
+dependencies = [
+ "io-uring",
+ "libc",
+ "memmap2",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "xedeek-core",
 ]
 
 [[package]]

@@ -11,10 +11,12 @@ use serde_json::Value;
 use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
-use xedeek_hf::tokenizer::{
+use xedeek_frontend::tokenizer::{
     hash_chat_turn_fnv1a, ChatMessage, EncodedPrompt, IncrementalDetokenizer, ModelTokenizer,
 };
-use xedeek_hf::vision::{inspect_image_header, ImageHeaderMeta, VisionEmbeddingCache, VisionError};
+use xedeek_frontend::vision::{
+    inspect_image_header, ImageHeaderMeta, VisionEmbeddingCache, VisionError,
+};
 use xedeek_runtime::telemetry::{
     fnv1a_32, LcpResult, ModelRuntimeInfo, RecentPromptTracker, ServerMetrics, SessionLogger,
 };

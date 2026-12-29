@@ -15,7 +15,7 @@ pub(crate) mod qsa;
 mod wide_res;
 
 use bytemuck::cast_slice;
-use xedeek_l0::{
+use xedeek_gpu::{
     ComputeSink, DeviceArena, Gqa64SinkKernels, ImmediateList, L0Runtime, MiscKernels,
     PinnedHostBuffer,
 };

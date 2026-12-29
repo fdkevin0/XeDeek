@@ -62,7 +62,7 @@ pub fn require_hf_pair(model_rel: &str, draft_rel: &str) -> Option<(PathBuf, Pat
 }
 
 pub fn kernels_dir() -> PathBuf {
-    xedeek_l0::resolve_kernels_path()
+    xedeek_gpu::resolve_kernels_path()
 }
 
 pub fn tok_s(tokens: usize, ms: f64) -> f64 {

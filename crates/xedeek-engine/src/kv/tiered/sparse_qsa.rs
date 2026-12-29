@@ -2,7 +2,7 @@
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::ModelConfig;
-use xedeek_l0::{
+use xedeek_gpu::{
     AttnKernels, DeviceBuffer, Gqa256Params, GqaSparseDecode256Params, ImmediateList,
     KernelCatalog, PagedKvBufs, PinnedHostBuffer,
 };

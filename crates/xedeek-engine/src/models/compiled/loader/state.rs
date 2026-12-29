@@ -3,7 +3,7 @@
 
 use xedeek_core::arch::{ModelPlan, ResidualSpec, TokenMixerSpec};
 use xedeek_core::ModelConfig;
-use xedeek_l0::INKLING_SCONV_RING_SLOTS;
+use xedeek_gpu::INKLING_SCONV_RING_SLOTS;
 
 use crate::gdn::gdn_layer_state_bytes;
 use crate::kv::KV_PAGE_TOKENS;

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::kv::mflashkv::MFlashKvOverlay;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{AttnGateType, ModelConfig};
-use xedeek_l0::{
+use xedeek_gpu::{
     AttnKernels, ComputeSink, DevBufMut, DeviceArena, DeviceBuffer, Event, ImmediateList,
     KernelCatalog, L0Result, PagedKvBufs, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams,
     TypedResidual, W4a16Kernels,
@@ -219,7 +219,7 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
                 .as_ref()
                 .filter(|_| qsa.idx_concat)
                 .map_or((0, 0), |i| (i.device_addr(), idx_dim));
-            let a = super::super::args!(xedeek_l0::W4a16LinearSplitArgs; x: x.device_addr(),
+            let a = super::super::args!(xedeek_gpu::W4a16LinearSplitArgs; x: x.device_addr(),
                 qweight: qsa.qkv_w.addr(), scales: qsa.qkv_s.addr(), y0: y_qkv.device_addr(), n0: qkv_dim,
                 y1: y1, n1: n1, y2: y2, n2: n2, m: m, k: h);
             W4a16Kernels::new(cat).w4a16_linear_split(sink, &a, None, &[])?;

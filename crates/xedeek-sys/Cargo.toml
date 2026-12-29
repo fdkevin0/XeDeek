@@ -1,0 +1,26 @@
+[package]
+name = "xedeek-sys"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Quarantined OS primitives for XeDeek: mmap, O_DIRECT/io_uring, CCX-aware SpinPool, CPU pinning, XDG paths, and hardware calibration stores."
+
+[dependencies]
+libc = "0.2"
+memmap2 = "0.9"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+xedeek-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# Quarantined OS/syscall/mmap boundary; `src/lib.rs` opts in with `#![allow(unsafe_code)]`.
+[lints]
+workspace = true

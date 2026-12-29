@@ -4,8 +4,8 @@
 use xedeek_core::arch::{ChannelMixerSpec, LayerPlan, ModelPlan, TokenMixerSpec};
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::{AttnGateType, MemoryClass, ModelConfig, TensorDType};
-use xedeek_hf::{concat_packed_linears, CheckpointSource, HfDirManifest, MoeQuantMode};
-use xedeek_l0::{DeviceArena, HotKernel, ImmediateList, KernelCatalog, KernelUnit};
+use xedeek_gpu::{DeviceArena, HotKernel, ImmediateList, KernelCatalog, KernelUnit};
+use xedeek_model_io::{concat_packed_linears, CheckpointSource, HfDirManifest, MoeQuantMode};
 
 use crate::arena_upload::{check_packed_shape, run_two_pass, WeightPass};
 use crate::causal_target::{
@@ -90,7 +90,7 @@ pub(super) fn probe_paged_layout(
         };
         (fb, fb)
     } else {
-        xedeek_hf::precision::dense_targets(opts.weight_precision)
+        xedeek_model_io::precision::dense_targets(opts.weight_precision)
     };
     let lm_pfx = plan
         .tensor_map

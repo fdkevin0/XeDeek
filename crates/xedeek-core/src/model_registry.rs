@@ -1,7 +1,7 @@
 //! Model registry (`models.json`) and per-model specifications for XeDeek v2.
 //!
 //! Maps logical `model_id` names to [`ModelSpec`] definitions, resolves relative asset paths
-//! against [`DaemonConfig::models_dir`](crate::DaemonConfig::models_dir), and persists atomically.
+//! against a base models directory, and persists atomically.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

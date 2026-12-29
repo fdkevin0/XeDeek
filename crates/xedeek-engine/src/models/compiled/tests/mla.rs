@@ -1,9 +1,9 @@
-//! Offline [`xedeek_l0::RecordingComputeSink`] contract tests for MLA + Hybrid MoE inside [`super::CompiledEngine`].
+//! Offline [`xedeek_gpu::RecordingComputeSink`] contract tests for MLA + Hybrid MoE inside [`super::CompiledEngine`].
 
 use xedeek_core::arch::{ChannelMixerSpec, EngineRoute, ModelPlan};
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, ModelFamily};
-use xedeek_l0::DeviceArena;
+use xedeek_gpu::DeviceArena;
 
 use crate::causal_target::{DevSlice, ExpertQuant};
 use crate::kv::dc_box::DcBoxConfig;
@@ -300,7 +300,7 @@ fn assert_compiled_mla_decode_positions(
             assert_eq!(
                 read_i32(
                     b,
-                    core::mem::offset_of!(xedeek_l0::MlaRopeKvWriteParams, pos_start)
+                    core::mem::offset_of!(xedeek_gpu::MlaRopeKvWriteParams, pos_start)
                 ),
                 exp_write_pos
             );
@@ -310,7 +310,7 @@ fn assert_compiled_mla_decode_positions(
             assert_eq!(
                 read_i32(
                     b,
-                    core::mem::offset_of!(xedeek_l0::MlaAbsorbedDecodeParams, pos_start)
+                    core::mem::offset_of!(xedeek_gpu::MlaAbsorbedDecodeParams, pos_start)
                 ),
                 exp_decode_pos
             );
@@ -512,7 +512,7 @@ fn compiled_mla_zero_host_kv_validation_and_direct_nvme_spill() {
     let archive = state.cold_archive.as_ref().unwrap();
     let block_path = archive.block_path(crate::ColdBlockKey::new(0, 0, 6));
     let on_disk_len = std::fs::metadata(&block_path).unwrap().len() as usize;
-    assert_eq!(on_disk_len % xedeek_cpu_moe::DIRECT_BLOCK_ALIGN, 0);
+    assert_eq!(on_disk_len % xedeek_sys::DIRECT_BLOCK_ALIGN, 0);
 
     let pos_long = 15 * KV_PAGE_TOKENS + 9;
     let sel = state

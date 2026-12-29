@@ -5,10 +5,10 @@ use std::borrow::Cow;
 
 use bytemuck::Pod;
 use xedeek_core::TensorDType;
-use xedeek_hf::{CheckpointSource, PackedLinear, SafetensorsLoader};
-use xedeek_l0::{
+use xedeek_gpu::{
     ArenaAlloc, DeviceArena, ImmediateList, L0Context, L0Error, DEFAULT_ARENA_ALIGNMENT,
 };
+use xedeek_model_io::{CheckpointSource, PackedLinear, SafetensorsLoader};
 
 use crate::causal_target::{
     upload_bytes_arena, upload_f32_arena, with_upload_ring, DevSlice, UploadStagingRing, ZERO_ALLOC,
@@ -957,7 +957,7 @@ pub(crate) use define_arena_workspace;
 pub(crate) mod test_support {
     use std::collections::BTreeMap;
 
-    use xedeek_l0::{L0Error, DEFAULT_ARENA_ALIGNMENT};
+    use xedeek_gpu::{L0Error, DEFAULT_ARENA_ALIGNMENT};
 
     use super::{ArenaPlanner, InspectPlan, SliceResolver, SliceSlot};
     use crate::causal_target::DevSlice;
@@ -1068,7 +1068,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use xedeek_l0::{DeviceArena, DEFAULT_ARENA_ALIGNMENT, DEFAULT_MAX_SLAB_BYTES};
+    use xedeek_gpu::{DeviceArena, DEFAULT_ARENA_ALIGNMENT, DEFAULT_MAX_SLAB_BYTES};
 
     use super::test_support::{
         assert_plan_well_formed, assert_slots_well_formed, SyntheticResolver,

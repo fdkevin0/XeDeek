@@ -151,13 +151,13 @@ fn dev_slice_resolves_typed_views_and_dispatches_offline_kernel() {
     let y_slice = DevSlice::from_alloc(&y_arena, y_alloc).unwrap();
 
     let cat = KernelCatalog::mock_all();
-    let mut sink = xedeek_l0::RecordingComputeSink::strict();
+    let mut sink = xedeek_gpu::RecordingComputeSink::strict();
     sink.register_range("x_slab", 0x2000_0000, x_arena.total_reserved_bytes() as u64)
         .unwrap();
     sink.register_range("y_slab", 0x3000_0000, y_arena.total_reserved_bytes() as u64)
         .unwrap();
 
-    xedeek_l0::MiscKernels::new(&cat)
+    xedeek_gpu::MiscKernels::new(&cat)
         .rmsnorm(
             &mut sink,
             x_slice.as_typed_ref::<u16>(&x_arena, 2 * 256).unwrap(),

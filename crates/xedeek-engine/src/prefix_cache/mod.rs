@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use xedeek_l0::PinnedHostBuffer;
+use xedeek_gpu::PinnedHostBuffer;
 use xedeek_runtime::api::{MultimodalSpanKey, PromptCachePlan};
 
 use crate::kv::nvme::spans_for_prefix;
@@ -83,7 +83,7 @@ impl PrefixCacheManager {
         meta: store::HostCacheMeta,
         fingerprint: String,
         arena_segs: &[crate::state::SnapshotSegment],
-        rt: &mut xedeek_l0::L0Runtime,
+        rt: &mut xedeek_gpu::L0Runtime,
         nvme_dir: Option<&Path>,
         (nvme_disk_gb, nvme_ttl_hours): (f64, f64),
         rewind_cfg: RewindKeepConfig,
@@ -819,7 +819,7 @@ mod tests {
         fn state_transfer_mut(
             &mut self,
         ) -> (
-            &mut xedeek_l0::L0Runtime,
+            &mut xedeek_gpu::L0Runtime,
             Option<&mut crate::state::StateArena>,
             store::ExternalKvTransfer<'_>,
         ) {
@@ -1026,7 +1026,7 @@ mod tests {
         fn state_transfer_mut(
             &mut self,
         ) -> (
-            &mut xedeek_l0::L0Runtime,
+            &mut xedeek_gpu::L0Runtime,
             Option<&mut crate::state::StateArena>,
             store::ExternalKvTransfer<'_>,
         ) {

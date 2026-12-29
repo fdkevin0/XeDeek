@@ -1,42 +1,21 @@
-//! Pure Safe Rust core types for XeDeek: model configs, XDG registry, calibration, and quant layouts.
+//! Pure Safe Rust stateless core contracts for XeDeek: model configs, quantization layouts, RoPE/M-RoPE, and multimodal PODs.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
-// --- v2 Daemon & XDG Configuration API ---
-#[path = "env/calibration.rs"]
-pub mod calibration;
-pub mod daemon_config;
-pub mod dc_box_config;
-#[path = "env/hardware_profile.rs"]
-pub mod hardware_profile;
-pub mod model_registry;
-#[path = "env/xdg.rs"]
-pub mod xdg;
-
-// --- Core Model, Quantization & Utility Modules ---
+// --- Core Model, Quantization, Multimodal & Utility Modules ---
 pub mod arch;
 pub mod config;
+pub mod dc_box_config;
 pub mod error;
+pub mod model_registry;
+pub mod mrope;
 pub mod presets_model;
-#[path = "env/probe.rs"]
 pub mod probe;
 pub mod quant;
 pub mod roles;
 pub mod rope;
 pub mod util;
-
-// v2 API re-exports
-pub use calibration::{CalibrationStore, VramCalibrationLookupStatus, VramCalibrationRecord};
-pub use daemon_config::DaemonConfig;
-pub use dc_box_config::DcBoxConfig;
-pub use hardware_profile::{
-    evaluate_op_health, BaselineHealth, CpuIsaChoice, CpuProfile, DispatchPolicy, EnvCheckStatus,
-    EnvDiagnostic, GpuProfile, HardwareFingerprint, HardwareProfile, HardwareProfileStore,
-    OpDiagnostic, OpHealthInput, OpHealthStatus, OpRegime,
-};
-pub use model_registry::{ModelRegistry, ModelSpec};
-pub use xdg::{XdgPaths, ENV_MODELS_DIR, KERNEL_PACK_FILENAME};
 
 // Core re-exports
 pub use arch::{BackendCapabilities, DraftSupport, EffectiveCapabilities, StructuralCapabilities};
@@ -45,7 +24,14 @@ pub use config::{
     NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind, ResidualConfig, TokenMixerConfig,
     EAGLE3_MAX_AUX_LAYERS, IMAGE_PAD_TOKEN_ID, NEMOCHONK_MAX_BLOCKS,
 };
+pub use dc_box_config::DcBoxConfig;
 pub use error::CoreError;
+pub use model_registry::{ModelRegistry, ModelSpec};
+pub use mrope::{
+    build_mrope_position_ids, contiguous_mrope_axis_map, interleaved_mrope_axis_map,
+    mrope_axis_map, MropeAxis, MropePositionIds, MropeSegment, VisionEmbedding,
+    QWEN4_MROPE_SECTION,
+};
 pub use probe::{
     evaluate_f32_differential, next_range_f32, parse_meminfo_kb_field, percentile_stats,
     splitmix64, OpCorrectnessResult,

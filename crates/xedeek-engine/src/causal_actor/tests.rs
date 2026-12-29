@@ -211,8 +211,8 @@ impl CausalTarget for MockTarget {
         self.record("profile_decode_ops");
         let mut bytes = [0u64; crate::telemetry::op_profiler::NUM_OP_CLASSES];
         bytes[crate::telemetry::op_profiler::OpClass::AttnGqa as usize] = 64_000_000;
-        let ts = xedeek_l0::StepGpuTimestamps {
-            records: vec![xedeek_l0::KernelTimestampRecord {
+        let ts = xedeek_gpu::StepGpuTimestamps {
+            records: vec![xedeek_gpu::KernelTimestampRecord {
                 tag: crate::telemetry::op_profiler::OP_TAG_ATTN_GQA,
                 kernel_name: "gqa_flash_decoding".into(),
                 start_tick: 10,
@@ -613,7 +613,7 @@ mod step_metrics_slot_pool_tests {
     use std::time::Duration;
 
     use xedeek_core::{quant::kv_q4::KvQuantMode, ModelConfig};
-    use xedeek_l0::L0Counters;
+    use xedeek_gpu::L0Counters;
     use xedeek_runtime::api::{GenMetrics, MultimodalSpanKey, PromptCachePlan};
     use xedeek_runtime::telemetry::RequestResourceSnapshot;
 

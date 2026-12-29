@@ -6,12 +6,12 @@ use bytemuck::cast_slice;
 use xedeek_core::arch::{ChannelMixerSpec, LayerPlan, TensorNamingSpec, TokenMixerSpec};
 use xedeek_core::quant::q8::{quantize_q8_group_into_tile, Q8G128Spec};
 use xedeek_core::{MemoryClass, ModelConfig, NemoChonkFfnKind, NemoChonkMixerKind, TensorDType};
-use xedeek_hf::{
+use xedeek_gpu::{DeviceArena, ImmediateList, KernelUnit, DEFAULT_ARENA_ALIGNMENT};
+use xedeek_model_io::{
     load_conv1d_tap_major_f32, load_fused_qkv_q8_padded_k, load_nemochonk_mxfp4_experts_layer,
     pack_f32_linear, CheckpointSource, PackedLinear, PackedNemoChonkMxfp4Experts,
     SafetensorsLoader,
 };
-use xedeek_l0::{DeviceArena, ImmediateList, KernelUnit, DEFAULT_ARENA_ALIGNMENT};
 
 use crate::arena_upload::{check_packed_shape, run_two_pass, ArenaPlanner, WeightPass};
 use crate::causal_target::{DevSlice, ExpertQuant};
@@ -49,7 +49,7 @@ const COLD_LOAD_PIPELINE_DEPTH: usize = 2;
 
 #[must_use]
 pub(crate) fn cold_load_worker_count() -> usize {
-    let t = xedeek_cpu_moe::detect_cpu_topology();
+    let t = xedeek_sys::detect_cpu_topology();
     t.physical_cores.min(t.cpu_order.len().max(1)).max(1)
 }
 
