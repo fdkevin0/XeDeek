@@ -24,7 +24,7 @@ Cold salted prompts (`--pp 512,2048 --tg 128 --depth 0,4096 --warmup 1 --repetit
 | [`Qwen4-35B-A3B`](https://huggingface.co/fdkevin/Qwen4-35B-A3B-W3GuW4Dn-AutoRound) | `W3_GU_W4_DN` | `a770-16g-zen4` | `10.6 s` | `1,974.3 tok/s` | `1,977.5 tok/s` | `125.9 tok/s` | `109.8 tok/s` | `15.17 GiB` |
 | [`Qwen3.8-Flash-Next (180B)`](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `45.1 s` | `446.0 tok/s` | `697.0 tok/s` | `54.0 tok/s` | `42.8 tok/s` | `15.21 GiB` |
 | [`Qwen3.8-Flash-Next (180B W3/W4)`](https://huggingface.co/fdkevin/Qwen3.8-Flash-Next-W3GuW4Dn-AutoRound) | `W3_GU_W4_DN` | `a770-16g-zen4` | `40.0 s` | `468.3 tok/s` | `695.3 tok/s` | `53.8 tok/s` | `51.0 tok/s` | `15.26 GiB` |
-| [`NemoChonk-Nano-95B`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | `MXFP4_G32` | `a770-16g-zen4` | `34.4 s` | `462.6 tok/s` | `471.9 tok/s` | `25.9 tok/s` | `24.6 tok/s` | `15.29 GiB` |
+| [`NemoChonk-Nano-95B`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | `MXFP4_G32` | `a770-16g-zen4` | `41.3 s` | `292.7 tok/s` | `362.0 tok/s` | `22.5 tok/s` | `24.4 tok/s` | `15.42 GiB` |
 | [`Qwen3.5-35B-A3B`](https://huggingface.co/Intel/Qwen3.5-35B-A3B-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `12.5 s` | `1,199.8 tok/s` | `1,179.0 tok/s` | `143.2 tok/s` | `114.3 tok/s` | `15.32 GiB` |
 | [`Qwen3-Coder-30B-A3B`](https://huggingface.co/Intel/Qwen3-Coder-30B-A3B-Instruct-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `8.3 s` | `1,493.4 tok/s` | `1,417.0 tok/s` | `142.5 tok/s` | `90.0 tok/s` | `15.28 GiB` |
 | [`Llama-3.1-8B-Instruct`](https://huggingface.co/OPEA/Meta-Llama-3.1-8B-Instruct-int4-sym-inc) | `W4A16_G128` | `a770-16g-zen4` | `5.3 s` | `3,715.7 tok/s` | `3,362.1 tok/s` | `86.5 tok/s` | `71.2 tok/s` | `4.93 GiB` |
@@ -83,7 +83,7 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 | `Qwen4-35B-A3B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.40 GiB` |
 | `Qwen3.8-Flash-Next (180B)` | `a770-16g-zen4` | `PASS` | `6/6` | `15.31 GiB` |
 | `Qwen3.8-Flash-Next (180B W3/W4)` | `a770-16g-zen4` | `PASS` | `6/6` | `15.96 GiB` |
-| `NemoChonk-Nano-95B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.28 GiB` |
+| `NemoChonk-Nano-95B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.30 GiB` |
 | `Qwen3.5-35B-A3B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.71 GiB` |
 | `Qwen3-Coder-30B-A3B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.29 GiB` |
 | `Llama-3.1-8B-Instruct` | `a770-16g-zen4` | `PASS` | `6/6` | `4.93 GiB` |
