@@ -265,16 +265,17 @@ fn nemochonk_mtp_token_bias_and_gdp_pre_step_snapshots() {
     assert_eq!(nc.descriptors()[2].id.as_ref(), "mtp.dsa");
 
     // prefix_len = 0 -> 0 segments; prefix_len = 1 -> GDP + trunk DSA only (MTP DSA len = 0 -> omitted).
+    // Q8_0 DSA KV (2*(256+2)=516 B) + FP16 IK (128*2=256 B) = 772 B/tok/layer.
     assert_eq!(nc.snapshot_segments(0, 0, SnapshotMask::Full).len(), 0);
     let segs_p1 = nc.snapshot_segments(0, 1, SnapshotMask::Full);
     assert_eq!(segs_p1.len(), 2);
-    assert_eq!(segs_p1[1].byte_len, 1280);
+    assert_eq!(segs_p1[1].byte_len, 772);
 
-    // prefix_len = 100 -> trunk DSA = 100 * 1280, MTP DSA = 99 * 1280.
+    // prefix_len = 100 -> trunk DSA = 100 * 772, MTP DSA = 99 * 772.
     let segs_p100 = nc.snapshot_segments(0, 100, SnapshotMask::Full);
     assert_eq!(segs_p100.len(), 3);
-    assert_eq!(segs_p100[1].byte_len, 100 * 1280);
-    assert_eq!(segs_p100[2].byte_len, 99 * 1280);
+    assert_eq!(segs_p100[1].byte_len, 100 * 772);
+    assert_eq!(segs_p100[2].byte_len, 99 * 772);
 }
 
 #[test]

@@ -299,6 +299,10 @@ impl NemoChonkKernels<'_> {
     }
 
     /// Compute exact causal DSA Lightning Indexer scores (`n_heads=4, head_dim=128`).
+    ///
+    /// Supports tiled KV windows `[tile_start .. tile_start + kv_len)` by offsetting `ik_cache`
+    /// by `tile_start * 128` FP16 elements and passing `start_pos = global_start_pos - tile_start`
+    /// (which may be negative on trailing prefill tiles or `>= kv_len` on earlier full tiles).
     pub fn dsa_indexer_scores<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -308,8 +312,7 @@ impl NemoChonkKernels<'_> {
     ) -> L0Result<()> {
         ensure_l0_arg!(
             p.q_len > 0
-                && p.kv_len >= p.start_pos + p.q_len
-                && p.start_pos >= 0
+                && p.kv_len > 0
                 && p.score_stride >= p.kv_len
                 && p.iw_stride >= 4
                 && (p.iw_stride % 4) == 0,

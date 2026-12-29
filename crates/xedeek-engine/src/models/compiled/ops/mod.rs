@@ -31,7 +31,7 @@ use crate::EngineError;
 
 use super::{
     args, ws_slot, CompiledDispatchCtx, CompiledLmMode, CompiledMoeAct, FusedOp, MoeLayerWeights,
-    NemoChonkBlockProbe, WsSlot,
+    NemoChonkBlockProbe, TieredKvDevice, WsSlot,
 };
 
 pub(crate) use attn::MutableDecodePatch;
@@ -62,6 +62,7 @@ pub(crate) enum CompiledBackend<'a, S: ComputeSink + ?Sized = ImmediateList> {
         &'a mut AuxCaptureBuf,
         &'a mut u64,
         Option<WideProbeCapture<'a>>,
+        Option<&'a mut TieredKvDevice>,
     ),
     Sink(&'a mut S, Option<MockMoeHook<'a, S>>),
 }
@@ -92,7 +93,7 @@ impl<S: ComputeSink + ?Sized> CompiledBackend<'_, S> {
         act: CompiledMoeAct,
     ) -> Result<(), EngineError> {
         match self {
-            Self::Live(rt, mx_opt, _, total_lt, _) => {
+            Self::Live(rt, mx_opt, _, total_lt, _, _) => {
                 **total_lt += step.m as u64;
                 let mx = mx_opt
                     .as_deref_mut()
@@ -138,7 +139,7 @@ impl<S: ComputeSink + ?Sized> CompiledBackend<'_, S> {
         step: &SplitRoutedStep<'_>,
     ) -> Result<(DevSlice, Option<RouteProbe>), EngineError> {
         match self {
-            Self::Live(rt, mx_opt, _, total_lt, _) => {
+            Self::Live(rt, mx_opt, _, total_lt, _, _) => {
                 **total_lt += step.m as u64;
                 let mx = mx_opt
                     .as_deref_mut()
@@ -156,7 +157,7 @@ impl<S: ComputeSink + ?Sized> CompiledBackend<'_, S> {
     }
 
     pub(crate) fn set_last_moe_probe(&mut self, probe: Option<RouteProbe>) {
-        if let Self::Live(_, _, _, _, Some(cap)) = self {
+        if let Self::Live(_, _, _, _, Some(cap), _) = self {
             cap.last_moe_probe = probe;
         }
     }
@@ -166,7 +167,7 @@ impl<S: ComputeSink + ?Sized> CompiledBackend<'_, S> {
         ctx: &CompiledDispatchCtx<'_>,
         bid: usize,
     ) -> Result<(), EngineError> {
-        let Self::Live(rt, _, _, _, Some(cap)) = self else {
+        let Self::Live(rt, _, _, _, Some(cap), _) = self else {
             return Ok(());
         };
         let (m, dim) = (ctx.batch.m(), ctx.cfg.hidden_size as usize);
@@ -362,7 +363,7 @@ pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
         }
         FusedOp::DhcMoeBlock { layer, .. } => {
             return match backend {
-                CompiledBackend::Live(rt, mx_opt, _, total_lt, _) => {
+                CompiledBackend::Live(rt, mx_opt, _, total_lt, _, _) => {
                     **total_lt += ctx.batch.m() as u64;
                     let mx = mx_opt
                         .as_deref_mut()
@@ -395,6 +396,19 @@ pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
                 }
             };
         }
+        FusedOp::DsaAttention(l, di, s, d) => {
+            return match backend {
+                CompiledBackend::Live(rt, _, _, _, _, Some(tkv)) => {
+                    dsa::dispatch_dsa_attention_live(ctx, rt, tkv, (l, di, s, d))
+                }
+                CompiledBackend::Live(rt, ..) => {
+                    dsa::dispatch_dsa_attention_sink(ctx, rt.compute()?, (l, di, s, d))
+                }
+                CompiledBackend::Sink(sink, _) => {
+                    dsa::dispatch_dsa_attention_sink(ctx, *sink, (l, di, s, d))
+                }
+            };
+        }
         _ => {}
     }
     match backend {
@@ -424,7 +438,8 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
         | FusedOp::LatentMoeRoute(..)
         | FusedOp::LatentMoeFinish(..)
         | FusedOp::PleInject { .. }
-        | FusedOp::DhcMoeBlock { .. } => Ok(()),
+        | FusedOp::DhcMoeBlock { .. }
+        | FusedOp::DsaAttention(..) => Ok(()),
         FusedOp::DhcInputMix {
             layer,
             is_mlp,
@@ -672,7 +687,6 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
         }
         FusedOp::WideResReadout => wide_res::dispatch_wide_res_readout(ctx, sink),
         FusedOp::GdpRecurrent(l, gi, s, d) => gdp::dispatch_gdp_recurrent(ctx, sink, (l, gi, s, d)),
-        FusedOp::DsaAttention(l, di, s, d) => dsa::dispatch_dsa_attention(ctx, sink, (l, di, s, d)),
         FusedOp::DenseRelu2Mlp(l, s, d) => ffn::dispatch_dense_relu2(ctx, sink, (l, s, d)),
         FusedOp::LatentSharedExpert(l, s, d) => {
             ffn::dispatch_latent_shared_expert(ctx, sink, (l, s, d))

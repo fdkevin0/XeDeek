@@ -269,33 +269,52 @@ impl CompiledEngine {
         probe_blocks: &[usize],
         probes_out: Option<&mut Vec<NemoChonkBlockProbe>>,
     ) -> Result<(), EngineError> {
-        let (addrs, ops, is_wide) = (
-            self.static_addrs(),
-            self.program.ops_for_m(batch.m()),
-            self.program.is_wide_res(),
-        );
-        let mut dctx = dispatch_ctx!(
-            self,
-            addrs,
-            batch,
-            lm,
-            pass,
-            capture_aux,
-            record_replay,
-            record_gdp_snaps,
-            probe_blocks,
+        let is_wide = self.program.is_wide_res();
+        if is_wide {
+            let (slot, pos_start) = batch.slot_pos_at(0);
+            self.ensure_tiered_kv_backing_slot(slot, pos_start, batch.m())?;
+        }
+        let mut wide_tkv = if is_wide && matches!(self.kv_store, CompiledKvStore::Tiered(_)) {
+            match std::mem::replace(&mut self.kv_store, CompiledKvStore::empty_arena()) {
+                CompiledKvStore::Tiered(tkv) => Some(tkv),
+                other => {
+                    self.kv_store = other;
+                    None
+                }
+            }
+        } else {
             None
-        );
-        let probe_cap = probes_out.map(|probes| args!(WideProbeCapture; stage: &mut self.h_embed_stage, probes: probes, last_moe_probe: None));
-        let mut backend: CompiledBackend<'_> = CompiledBackend::Live(
-            &mut self.runtime,
-            self.moe.exec.as_mut(),
-            &mut self.spec.aux,
-            &mut self.moe.total_layer_tokens,
-            probe_cap,
-        );
-        ops.iter()
-            .try_for_each(|&op| dispatch_fused_op(op, &mut dctx, &mut backend))?;
+        };
+        let (addrs, ops) = (self.static_addrs(), self.program.ops_for_m(batch.m()));
+        let res = {
+            let mut dctx = dispatch_ctx!(
+                self,
+                addrs,
+                batch,
+                lm,
+                pass,
+                capture_aux,
+                record_replay,
+                record_gdp_snaps,
+                probe_blocks,
+                None
+            );
+            let probe_cap = probes_out.map(|probes| args!(WideProbeCapture; stage: &mut self.h_embed_stage, probes: probes, last_moe_probe: None));
+            let mut backend: CompiledBackend<'_> = CompiledBackend::Live(
+                &mut self.runtime,
+                self.moe.exec.as_mut(),
+                &mut self.spec.aux,
+                &mut self.moe.total_layer_tokens,
+                probe_cap,
+                wide_tkv.as_deref_mut(),
+            );
+            ops.iter()
+                .try_for_each(|&op| dispatch_fused_op(op, &mut dctx, &mut backend))
+        };
+        if let Some(tkv) = wide_tkv {
+            self.kv_store = CompiledKvStore::Tiered(tkv);
+        }
+        res?;
         if let Some(mx) = self.moe.exec.as_mut() {
             if !is_wide && !matches!(self.kv_store, CompiledKvStore::Paged(_)) {
                 mx.flush_and_save(None)?;
@@ -822,6 +841,12 @@ impl CompiledEngine {
             mx.wait_pending_promo()?;
         }
         self.state_arena.zero_all_slabs(self.runtime.compute()?)?;
+        if let CompiledKvStore::Tiered(tkv) = &mut self.kv_store {
+            tkv.kv_alloc.reset();
+            if let Some(hsk) = tkv.host_sparse_kv.first_mut().and_then(Option::as_mut) {
+                hsk.reset(self.max_ctx, false);
+            }
+        }
         if let Some(mtp) = self.spec.mtp.as_mut() {
             mtp.seq_pos = 0;
         }

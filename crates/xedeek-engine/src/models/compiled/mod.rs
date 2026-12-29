@@ -93,7 +93,6 @@ pub(crate) const GPT_OSS_SWIGLU_ALPHA: f32 = 1.702;
 /// Maximum tokens per WideResidual (`NemoChonk`) prefill chunk.
 pub(crate) const NEMOCHONK_PREFILL_CHUNK_M: usize = 128;
 pub(crate) const NEMOCHONK_MAX_TOPK: usize = 16;
-pub(crate) const NEMOCHONK_DSA_MAX_SPLITS: usize = 32;
 pub(crate) const NEMOCHONK_MTP_MAX_K: usize = 3;
 /// Compressed MLA KV latent rank (`512`).
 pub const MLA_KV_LORA_RANK: usize = 512;
@@ -594,7 +593,7 @@ pub(crate) struct CompiledDispatchCtx<'a> {
     pub(crate) gdn_planes: Option<[usize; 2]>,
     pub(crate) qsa_k_idx_planes: &'a [usize],
     pub(crate) gdp_planes: &'a [[usize; 2]],
-    pub(crate) dsa_planes: &'a [[usize; 3]],
+    pub(crate) dsa_planes: &'a [usize],
     pub(crate) ws: &'a CompiledWsSlices,
     pub(crate) nvfp4_seq: Option<&'a DenseNvfp4SeqBuf>,
     pub(crate) addrs: CompiledStaticAddrs,
@@ -987,8 +986,8 @@ pub(crate) struct CompiledStatePlanes {
     pub(crate) ple: Option<usize>,
     pub(crate) qsa_k_idx: Vec<usize>,
     pub(crate) gdp: Vec<[usize; 2]>,
-    pub(crate) dsa: Vec<[usize; 3]>,
-    pub(crate) mtp_dsa: Option<[usize; 3]>,
+    pub(crate) dsa: Vec<usize>,
+    pub(crate) mtp_dsa: Option<usize>,
 }
 
 pub(crate) struct CompiledMoeState {

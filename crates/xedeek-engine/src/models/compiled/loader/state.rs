@@ -2,10 +2,12 @@
 //! GQA-64/128/256, MLA, GDN, `AttnRes`, and WideResidual (`GDP` + `DSA` + embedded MTP).
 
 use xedeek_core::arch::{ModelPlan, ResidualSpec, TokenMixerSpec};
+use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
 use xedeek_core::ModelConfig;
 use xedeek_gpu::INKLING_SCONV_RING_SLOTS;
 
 use crate::gdn::gdn_layer_state_bytes;
+use crate::kv::tiered::host_sparse::host_sparse_kv_vram_cap_for_layers;
 use crate::kv::KV_PAGE_TOKENS;
 use crate::state::{RingGeom, RollbackKind, StateKind, StateLayout};
 use crate::EngineError;
@@ -23,8 +25,8 @@ pub(crate) struct CompiledStateBuild {
     pub(crate) ple_plane: Option<usize>,
     pub(crate) qsa_k_idx_planes: Vec<usize>,
     pub(crate) gdp_planes: Vec<[usize; 2]>,
-    pub(crate) dsa_planes: Vec<[usize; 3]>,
-    pub(crate) mtp_dsa_planes: Option<[usize; 3]>,
+    pub(crate) dsa_planes: Vec<usize>,
+    pub(crate) mtp_dsa_plane: Option<usize>,
     pub(crate) visit_kv_slots: Vec<usize>,
     pub(crate) windows: Vec<CompiledAttnWindow>,
     pub(crate) swa_ring_cap: i32,
@@ -74,7 +76,7 @@ fn build_dhc_state_layout(
     Ok(args!(CompiledStateBuild;
         layout: layout, kv_planes: Vec::new(), ring_planes: Vec::new(), gdn_planes: gdn_planes,
         ple_plane: ple_plane, qsa_k_idx_planes: qsa_k_idx_planes,
-        gdp_planes: Vec::new(), dsa_planes: Vec::new(), mtp_dsa_planes: None,
+        gdp_planes: Vec::new(), dsa_planes: Vec::new(), mtp_dsa_plane: None,
         visit_kv_slots: Vec::new(), windows: windows, swa_ring_cap: 0))
 }
 
@@ -83,29 +85,53 @@ fn build_wide_res_state_layout(
     cfg: &ModelConfig,
     max_ctx: usize,
     has_mtp: bool,
+    live_tiered_kv: bool,
     windows: Vec<CompiledAttnWindow>,
 ) -> Result<CompiledStateBuild, EngineError> {
     let mut layout = StateLayout::new(max_ctx, 1)?;
-    let (mut gdp_planes, mut dsa_planes) = (Vec::new(), Vec::new());
+    let (mut gdp_planes, mut dsa_planes, mut kv_planes) = (Vec::new(), Vec::new(), Vec::new());
     let (gh, hd, idim) = (
         cfg.nemochonk.gdp_num_heads as usize,
         cfg.head_dim as usize,
         cfg.nemochonk.dsa_idx_head_dim as usize,
     );
+    let num_dsa = plan
+        .layers
+        .iter()
+        .filter(|l| matches!(l.token_mixer, TokenMixerSpec::Gqa { .. }))
+        .count();
+    let total_dsa = num_dsa + usize::from(has_mtp);
+    let vram_cap = max_ctx
+        .min((cfg.nemochonk.dsa_topk as usize).max(host_sparse_kv_vram_cap_for_layers(total_dsa)));
+    let kv_rc = (vram_cap < max_ctx).then_some(vram_cap);
     let (conv_b, rec_b) = (4 * gh * 704 * 2, gh * 64 * 128 * 4);
     let mk_rec = |b| args!(StateKind::RecurrentFixed; byte_len: b, ring: None, rollback: RollbackKind::PreStepSnapshots);
-    let mk_dsa = |b, bias| args!(StateKind::AppendOnlyPaged; page_tokens: 1, bytes_per_tok: b, ring_cap: None, window: None, token_bias: bias);
+    let mk_ik = |b, bias| args!(StateKind::AppendOnlyPaged; page_tokens: 1, bytes_per_tok: b, ring_cap: None, window: None, token_bias: bias);
+    let mk_kv = |b, bias| args!(StateKind::AppendOnlyPaged; page_tokens: KV_PAGE_TOKENS, bytes_per_tok: b, ring_cap: kv_rc, window: None, token_bias: bias);
+    let q8_kd = KvQ4G32Spec::k_data_bytes_per_head_token(KvQuantMode::Q8_0, hd);
+    let q8_ks = KvQ4G32Spec::k_scale_halves_per_head_token(KvQuantMode::Q8_0, hd) * 2;
     for (vi, lp) in plan.layers.iter().enumerate() {
         match lp.token_mixer {
             TokenMixerSpec::Gdp { .. } => gdp_planes.push([
                 layout.push(format!("gdp.v{vi}.conv"), mk_rec(conv_b), true, Some(vi)),
                 layout.push(format!("gdp.v{vi}.rec"), mk_rec(rec_b), true, Some(vi)),
             ]),
-            TokenMixerSpec::Gqa { .. } => dsa_planes.push([
-                layout.push(format!("dsa.v{vi}.k"), mk_dsa(hd * 2, 0), true, Some(vi)),
-                layout.push(format!("dsa.v{vi}.v"), mk_dsa(hd * 2, 0), true, Some(vi)),
-                layout.push(format!("dsa.v{vi}.ik"), mk_dsa(idim * 2, 0), true, Some(vi)),
-            ]),
+            TokenMixerSpec::Gqa { .. } => {
+                if !live_tiered_kv {
+                    kv_planes.push(CompiledQuadIds([
+                        layout.push(format!("dsa.v{vi}.kp"), mk_kv(q8_kd, 0), true, Some(vi)),
+                        layout.push(format!("dsa.v{vi}.ks"), mk_kv(q8_ks, 0), true, Some(vi)),
+                        layout.push(format!("dsa.v{vi}.vp"), mk_kv(q8_kd, 0), true, Some(vi)),
+                        layout.push(format!("dsa.v{vi}.vs"), mk_kv(q8_ks, 0), true, Some(vi)),
+                    ]));
+                }
+                dsa_planes.push(layout.push(
+                    format!("dsa.v{vi}.ik"),
+                    mk_ik(idim * 2, 0),
+                    true,
+                    Some(vi),
+                ));
+            }
             ref o => {
                 return Err(EngineError::Runtime(format!(
                     "WideResidual layer {vi} unsupported mixer {o:?}"
@@ -113,17 +139,21 @@ fn build_wide_res_state_layout(
             }
         }
     }
-    let mtp_dsa_planes = has_mtp.then(|| {
-        [
-            layout.push("mtp.dsa.k", mk_dsa(hd * 2, -1), true, None),
-            layout.push("mtp.dsa.v", mk_dsa(hd * 2, -1), true, None),
-            layout.push("mtp.dsa.ik", mk_dsa(idim * 2, -1), true, None),
-        ]
+    let mtp_dsa_plane = has_mtp.then(|| {
+        if !live_tiered_kv {
+            kv_planes.push(CompiledQuadIds([
+                layout.push("mtp.dsa.kp", mk_kv(q8_kd, -1), true, None),
+                layout.push("mtp.dsa.ks", mk_kv(q8_ks, -1), true, None),
+                layout.push("mtp.dsa.vp", mk_kv(q8_kd, -1), true, None),
+                layout.push("mtp.dsa.vs", mk_kv(q8_ks, -1), true, None),
+            ]));
+        }
+        layout.push("mtp.dsa.ik", mk_ik(idim * 2, -1), true, None)
     });
     Ok(args!(CompiledStateBuild;
-        layout: layout, kv_planes: Vec::new(), ring_planes: Vec::new(), gdn_planes: None,
+        layout: layout, kv_planes: kv_planes, ring_planes: Vec::new(), gdn_planes: None,
         ple_plane: None, qsa_k_idx_planes: Vec::new(),
-        gdp_planes: gdp_planes, dsa_planes: dsa_planes, mtp_dsa_planes: mtp_dsa_planes,
+        gdp_planes: gdp_planes, dsa_planes: dsa_planes, mtp_dsa_plane: mtp_dsa_plane,
         visit_kv_slots: Vec::new(), windows: windows, swa_ring_cap: 0))
 }
 
@@ -158,7 +188,7 @@ pub(crate) fn build_compiled_state_layout_with_mtp(
         .map(|lp| compiled_layer_window(lp, swa_ring_cap))
         .collect();
     if is_wide {
-        return build_wide_res_state_layout(plan, cfg, max_ctx, has_mtp, windows);
+        return build_wide_res_state_layout(plan, cfg, max_ctx, has_mtp, true, windows);
     }
     if is_dhc {
         return build_dhc_state_layout(plan, cfg, max_ctx, max_slots, windows);
@@ -205,7 +235,7 @@ pub(crate) fn build_compiled_state_layout_with_mtp(
         return Ok(args!(CompiledStateBuild;
             layout: layout, kv_planes: kv_planes, ring_planes: ring_planes, gdn_planes: gdn_planes,
             ple_plane: None, qsa_k_idx_planes: Vec::new(),
-            gdp_planes: Vec::new(), dsa_planes: Vec::new(), mtp_dsa_planes: None,
+            gdp_planes: Vec::new(), dsa_planes: Vec::new(), mtp_dsa_plane: None,
             visit_kv_slots: visit_kv_slots, windows: windows, swa_ring_cap: swa_ring_cap));
     }
     let (pt, sc_bpt) = if is_ar {
@@ -264,7 +294,7 @@ pub(crate) fn build_compiled_state_layout_with_mtp(
     Ok(args!(CompiledStateBuild;
         layout: layout, kv_planes: kv_planes, ring_planes: ring_planes, gdn_planes: None,
         ple_plane: None, qsa_k_idx_planes: Vec::new(),
-        gdp_planes: Vec::new(), dsa_planes: Vec::new(), mtp_dsa_planes: None,
+        gdp_planes: Vec::new(), dsa_planes: Vec::new(), mtp_dsa_plane: None,
         visit_kv_slots: visit_kv_slots, windows: windows, swa_ring_cap: swa_ring_cap))
 }
 
@@ -276,5 +306,13 @@ pub(crate) fn build_compiled_state_layout(
     prefill_chunk_m: usize,
     max_slots: usize,
 ) -> Result<CompiledStateBuild, EngineError> {
+    if matches!(plan.residual, ResidualSpec::WideResidual { .. }) {
+        let windows = plan
+            .layers
+            .iter()
+            .map(|lp| compiled_layer_window(lp, 0))
+            .collect();
+        return build_wide_res_state_layout(plan, cfg, max_ctx, false, false, windows);
+    }
     build_compiled_state_layout_with_mtp(plan, cfg, max_ctx, prefill_chunk_m, max_slots, false)
 }

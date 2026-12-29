@@ -109,7 +109,7 @@ pub(crate) fn compute_compiled_op_bytes(
     let kv_pt = 2 * nkv * (u64::from(cfg.head_dim) + 2);
     let mla_kv = (pos + 1).min(vram_kv_tokens.max(1)) as u64 * MLA_KV_BYTES_PER_TOK_LAYER as u64;
     let dsa_kv = ((pos + 1).min(cfg.nemochonk.dsa_topk.max(1) as usize)) as u64
-        * (4 * u64::from(cfg.head_dim) + 2 * u64::from(cfg.nemochonk.dsa_idx_head_dim));
+        * (2 * (u64::from(cfg.head_dim) + 2) + 2 * u64::from(cfg.nemochonk.dsa_idx_head_dim));
     let gdp_st = 2 * u64::from(cfg.nemochonk.gdp_num_heads) * (4 * 704 * 2 + 64 * 128 * 4);
     let nc = ExpertByteLens::compute_non_gated(
         ExpertQuant::Mxfp4G32,

@@ -39,12 +39,14 @@ pub const fn host_sparse_kv_vram_cap_for_layers(num_kv_layers: usize) -> usize {
     }
 }
 
-/// Computes the effective sparse QSA token budget clamped to `cap_tokens`.
+/// Computes the effective sparse QSA/DSA token budget clamped to `cap_tokens`.
 #[inline]
 #[must_use]
 pub(crate) fn sparse_budget(cfg: &ModelConfig, cap_tokens: usize) -> usize {
     let b = if cfg.mixer.qsa_budget > 0 {
         cfg.mixer.qsa_budget as usize
+    } else if cfg.nemochonk.dsa_topk > 0 {
+        cfg.nemochonk.dsa_topk as usize
     } else {
         2048
     };
@@ -92,15 +94,31 @@ impl HostSparseKvPlan {
         max_ctx: usize,
         host_sparse_kv: bool,
     ) -> Result<Self, EngineError> {
+        Self::plan_with_layers_quant(
+            cfg,
+            num_kv_layers,
+            max_ctx,
+            host_sparse_kv,
+            KvQuantMode::Q8_0,
+        )
+    }
+
+    /// Computes the VRAM, host, staging, and sparse-slot window plan with explicit [`KvQuantMode`].
+    pub fn plan_with_layers_quant(
+        cfg: &ModelConfig,
+        num_kv_layers: usize,
+        max_ctx: usize,
+        host_sparse_kv: bool,
+        kv_quant: KvQuantMode,
+    ) -> Result<Self, EngineError> {
         cfg.validate()?;
         let (max_ctx, qsa_budget) = (max_ctx.max(1), sparse_budget(cfg, usize::MAX));
-        let plan_q8 =
-            |tokens| KvPageLayout::plan_with_layers(cfg, num_kv_layers, tokens, KvQuantMode::Q8_0);
+        let plan_kv = |tokens| KvPageLayout::plan_with_layers(cfg, num_kv_layers, tokens, kv_quant);
         if !host_sparse_kv {
             return Ok(Self {
                 host_sparse_kv: false,
                 vram_cap_tokens: max_ctx,
-                vram_layout: plan_q8(max_ctx)?,
+                vram_layout: plan_kv(max_ctx)?,
                 host_layout: None,
                 stage_layout: None,
                 slot_cache_begin: 0,
@@ -113,9 +131,9 @@ impl HostSparseKvPlan {
         Ok(Self {
             host_sparse_kv: true,
             vram_cap_tokens,
-            vram_layout: plan_q8(vram_cap_tokens)?,
-            host_layout: Some(plan_q8(max_ctx)?),
-            stage_layout: Some(plan_q8(vram_cap_tokens.min(qsa_budget))?),
+            vram_layout: plan_kv(vram_cap_tokens)?,
+            host_layout: Some(plan_kv(max_ctx)?),
+            stage_layout: Some(plan_kv(vram_cap_tokens.min(qsa_budget))?),
             slot_cache_begin,
             slot_cache_cap: vram_cap_tokens.saturating_sub(slot_cache_begin),
         })

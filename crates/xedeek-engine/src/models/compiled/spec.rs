@@ -29,7 +29,9 @@ use crate::spec_driver::{
 };
 use crate::EngineError;
 
-use super::ops::dsa::{resolve_dsa_state, run_dsa_kv_and_indexer_k, run_dsa_mixer, DsaExecEnv};
+use super::ops::dsa::{
+    resolve_dsa_ik_state, run_dsa_kv_and_indexer_k, run_dsa_mixer_live, DsaExecEnv,
+};
 use super::ops::ffn::{
     dispatch_latent_finish_post, dispatch_latent_route_kernels, dispatch_latent_shared_raw,
 };
@@ -295,7 +297,7 @@ impl CompiledEngine {
         op: &str,
         m: usize,
         pos: usize,
-    ) -> Result<(MtpDeviceWeights, [DevSlice; 3]), EngineError> {
+    ) -> Result<(MtpDeviceWeights, usize, DevSlice), EngineError> {
         if m == 0 || m > self.prefill_chunk_m || pos + m > self.max_ctx {
             return Err(EngineError::Runtime(format!(
                 "{op} invalid m={m} pos={pos}"
@@ -310,8 +312,12 @@ impl CompiledEngine {
         let p = self
             .planes
             .mtp_dsa
-            .ok_or_else(|| EngineError::Runtime("missing MTP DSA planes".into()))?;
-        Ok((w, resolve_dsa_state(&self.state_arena, p, 0)?))
+            .ok_or_else(|| EngineError::Runtime("missing MTP DSA plane".into()))?;
+        Ok((
+            w,
+            self.planes.dsa.len(),
+            resolve_dsa_ik_state(&self.state_arena, p, 0)?,
+        ))
     }
 
     fn mtp_rmsnorm(
@@ -423,15 +429,35 @@ impl CompiledEngine {
         pos_start: usize,
     ) -> Result<(), EngineError> {
         let m = tokens.len();
-        let ((w, caches), ws) = (self.mtp_ctx("prefill_mtp_kv_only", m, pos_start)?, self.ws);
+        let ((w, mtp_idx, ik_cache), ws) =
+            (self.mtp_ctx("prefill_mtp_kv_only", m, pos_start)?, self.ws);
+        self.ensure_tiered_kv_backing_slot(0, pos_start, m)?;
         self.run_mtp_input_mix(&w, tokens, h_prev)?;
         self.mtp_rmsnorm(ws.d_mtp_x, w.attn_norm, ws.d_wide_in, m as i32)?;
+        let (dst_kv, kv_quant) = match &self.kv_store {
+            super::CompiledKvStore::Tiered(tkv) => {
+                let dst = if tkv.is_host_migrated(0) {
+                    tkv.host_sparse_kv[0]
+                        .as_ref()
+                        .ok_or_else(|| EngineError::Runtime("missing DSA host_sparse_kv".into()))?
+                        .kv_bufs(Some(mtp_idx), false)?
+                } else {
+                    tkv.paged_bufs(mtp_idx, 0)
+                };
+                (dst, tkv.kv_quant)
+            }
+            _ => {
+                return Err(EngineError::Runtime(
+                    "MTP DSA requires TieredKvDevice".into(),
+                ))
+            }
+        };
         let list = self.runtime.compute()?;
         run_dsa_kv_and_indexer_k(
             &mut dsa_env!(self, &ws),
             list,
             &w.dsa,
-            caches,
+            (dst_kv, kv_quant, ik_cache),
             (ws.d_wide_in, m as i32, pos_start as i32),
         )?;
         list.synchronize()?;
@@ -450,11 +476,12 @@ impl CompiledEngine {
         readout: MtpReadout<'_>,
     ) -> Result<i32, EngineError> {
         let m = tokens.len();
-        let ((w, caches), ws, m_i32) = (
+        let ((w, mtp_idx, ik_cache), ws, m_i32) = (
             self.mtp_ctx("forward_mtp_device", m, pos_start)?,
             self.ws,
             m as i32,
         );
+        self.ensure_tiered_kv_backing_slot(0, pos_start, m)?;
         self.run_mtp_input_mix(&w, tokens, h_prev)?;
         let mut mtp = self
             .spec
@@ -477,14 +504,22 @@ impl CompiledEngine {
                 .ok_or_else(|| EngineError::Runtime("missing MoeExecutor".into()))?
                 .begin_split_route_d2h(&self.ws_arena, list, &sc, m)?;
             self.mtp_rmsnorm(ws.d_mtp_x, w.attn_norm, ws.d_wide_in, m_i32)?;
-            let list = self.runtime.compute()?;
-            run_dsa_mixer(
+            let super::CompiledKvStore::Tiered(mut tkv) =
+                std::mem::replace(&mut self.kv_store, super::CompiledKvStore::empty_arena())
+            else {
+                return Err(EngineError::Runtime(
+                    "MTP DSA requires TieredKvDevice".into(),
+                ));
+            };
+            let dsa_res = run_dsa_mixer_live(
                 &mut dsa_env!(self, &ws),
-                list,
-                &w.dsa,
-                caches,
+                &mut self.runtime,
+                &mut tkv,
+                (&w.dsa, mtp_idx, ik_cache, false),
                 (ws.d_wide_in, ws.d_mlp_out, m_i32, pos_start as i32),
-            )?;
+            );
+            self.kv_store = super::CompiledKvStore::Tiered(tkv);
+            dsa_res?;
             self.mtp_res_add(ws.d_mtp_x, ws.d_mlp_out, ws.d_mtp_res, m, false)?;
             self.mtp_rmsnorm(ws.d_mtp_res, w.ffn_norm, ws.d_wide_in, m_i32)?;
             let list = self.runtime.compute()?;

@@ -994,9 +994,12 @@ const fn q8_kv_bytes_per_tok(n_kv_heads: u32, head_dim: u32) -> usize {
     kv * (2 * hd + 4 * groups)
 }
 
-const fn dsa_bytes_per_tok(head_dim: u32, idx_dim: u32) -> usize {
-    // FP16 K + FP16 V + FP16 Lightning Indexer K.
-    (2 * (head_dim as usize) + (idx_dim as usize)) * 2
+/// Bytes per token per DSA layer under `Q8_0` paged MQA-1 KV (`head_dim` int8 + FP16 scale per K/V)
+/// plus FP16 Lightning Indexer keys (`idx_dim * 2`). For `head_dim=256, idx_dim=128`: `516 + 256 = 772 B`.
+#[must_use]
+pub const fn dsa_bytes_per_tok(head_dim: u32, idx_dim: u32) -> usize {
+    // Q8_0 K (head_dim + 2 B FP16 scale) + Q8_0 V (head_dim + 2 B FP16 scale) + FP16 IK (idx_dim * 2).
+    2 * ((head_dim as usize) + 2) + (idx_dim as usize) * 2
 }
 
 const fn mla_bytes_per_tok(kv_lora_rank: u32, qk_rope_head_dim: u32) -> usize {

@@ -311,6 +311,8 @@ pub(crate) enum SegmentSrc<'a> {
         slice: DevSlice,
         len: usize,
     },
+    /// Leading bytes of a standalone [`DeviceBuffer`] (e.g. tiered DSA KV plane).
+    DeviceBuf { buf: &'a DeviceBuffer, len: usize },
     /// Pre-captured host bytes (e.g. EAGLE-3 boundary aux row).
     HostBytes(&'a [u8]),
 }
@@ -322,7 +324,7 @@ impl SegmentSrc<'_> {
             Self::PagedKv { kv, n_tokens, .. } => {
                 n_tokens.div_ceil(KV_PAGE_TOKENS) * kv.bytes_per_page()
             }
-            Self::ArenaSlice { len, .. } => len,
+            Self::ArenaSlice { len, .. } | Self::DeviceBuf { len, .. } => len,
             Self::HostBytes(bytes) => bytes.len(),
         }
     }
@@ -363,6 +365,17 @@ pub(crate) fn save_device_segments(
             }
             SegmentSrc::ArenaSlice { arena, slice, len } => {
                 copy_dev_slice_d2h_chunked(arena, list, slice, len, stage, &mut blob)?;
+            }
+            SegmentSrc::DeviceBuf { buf, len } => {
+                let cap = stage.as_bytes().len().max(1);
+                let mut off = 0usize;
+                while off < len {
+                    let n = (len - off).min(cap);
+                    list.copy_d2h_at(stage, 0, buf, off, n, None, &[])?;
+                    list.synchronize()?;
+                    blob.extend_from_slice(&stage.as_bytes()[..n]);
+                    off += n;
+                }
             }
             SegmentSrc::HostBytes(bytes) => {
                 blob.extend_from_slice(bytes);

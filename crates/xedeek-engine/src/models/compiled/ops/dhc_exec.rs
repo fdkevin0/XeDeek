@@ -440,6 +440,7 @@ impl CompiledEngine {
             &mut self.spec.aux,
             &mut self.moe.total_layer_tokens,
             None,
+            None,
         );
         dispatch_fused_op(op, &mut dctx, &mut backend)
     }

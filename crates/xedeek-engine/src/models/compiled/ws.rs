@@ -1,19 +1,25 @@
 //! Named GPU scratch workspace layout (`CompiledWsSlices`), per-family spec builders,
 //! and WideResidual (`NemoChonk`) dimension helpers for [`super::CompiledEngine`].
 
+use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{
     build_rope_cos_sin_f32, AttnGateType, MemoryClass, ModelConfig, NemoChonkFfnKind,
     NemoChonkMixerKind,
 };
 use xedeek_gpu::{
-    DeviceArena, ImmediateList, L0Context, INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK,
+    AttnKernels, DeviceArena, ImmediateList, L0Context, INKLING_ATTNRES_MAX_BLOCKS,
+    INKLING_CROSS_PASS_RANK,
 };
 
 use crate::arena_upload::{define_arena_workspace, ArenaLayout};
 use crate::causal_target::{
     align64, upload_bytes_arena, with_upload_ring, DevSlice, ExpertByteLens, ExpertQuant,
+    MAX_VERIFY_M,
 };
 use crate::kv::nvme_cache::checked_segment_total;
+use crate::kv::paged::kv_page_plane_byte_strides;
+use crate::kv::tiered::host_sparse::host_sparse_kv_vram_cap_for_layers;
+use crate::kv::KV_PAGE_TOKENS;
 use crate::model_loader::flash_budget::{BaseWsSlices, WorkspaceAllocConfig};
 use crate::moe::{
     moe_meta_bytes, resident_prefill_max_groups, MoeDeviceScratch, PackedMoeIo, SplitMoeScratch,
@@ -22,11 +28,20 @@ use crate::moe::{
 use crate::EngineError;
 
 use super::{
-    args, pod, WsSlot, MLA_MAX_SPLITS, MLA_ROPE_DIM, NEMOCHONK_DSA_MAX_SPLITS, NEMOCHONK_MAX_TOPK,
-    NEMOCHONK_MTP_MAX_K, NEMOCHONK_PREFILL_CHUNK_M,
+    args, pod, WsSlot, MLA_MAX_SPLITS, MLA_ROPE_DIM, NEMOCHONK_MAX_TOPK, NEMOCHONK_MTP_MAX_K,
+    NEMOCHONK_PREFILL_CHUNK_M,
 };
 
 pub(crate) const NEMOCHONK_PFX_HEADER_BYTES: usize = 48;
+/// Fixed per-query KV tile width for `d_idx_scores` at max prefill chunk (`128 * 8192 * 4 = 4 MiB`).
+///
+/// Keeps `d_idx_scores` strictly `O(1)` across all `max_ctx` (`16K`..`1M+`), while `m == 1` decode
+/// reuses the full `1,048,576`-float buffer as a single GPU tile up to `1M` tokens.
+pub(crate) const DSA_SCORE_TILE_TOKENS: usize = 8_192;
+/// Identity NoPE `(cos=1, sin=0)` table positions for `qknorm_prope_kvwrite` (`64 + 128 < 256`).
+pub(crate) const DSA_IDENTITY_ROPE_POSITIONS: usize = 256;
+/// Half-rotary width of `head_dim=256` 25% partial RoPE (`64 / 2 = 32` floats per position).
+pub(crate) const DSA_IDENTITY_ROPE_HALF_ROT: usize = 32;
 
 define_arena_workspace! {
     /// Named GPU scratch slices for [`super::CompiledEngine`] (unused family slices reserve `0 B`).
@@ -239,7 +254,7 @@ pub(crate) fn compiled_max_groups(cfg: &ModelConfig, prefill_chunk_m: usize) -> 
 }
 
 /// Derived architectural dimensions for WideResidual (`NemoChonk`) loading, workspace, and prefix state.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct NemoChonkDims {
     pub(crate) dim: usize,
     pub(crate) dense_inter: usize,
@@ -261,6 +276,35 @@ pub(crate) struct NemoChonkDims {
     pub(crate) prefill_chunk_m: usize,
     pub(crate) has_mtp: bool,
     pub(crate) wide_residual_max_forget: f32,
+    pub(crate) kv_quant: KvQuantMode,
+}
+
+impl Default for NemoChonkDims {
+    fn default() -> Self {
+        Self {
+            dim: 0,
+            dense_inter: 0,
+            moe_inter: 0,
+            latent: 0,
+            n_heads: 0,
+            head_dim: 0,
+            gdp_heads: 0,
+            idx_heads: 0,
+            idx_dim: 0,
+            dsa_topk: 0,
+            num_experts: 0,
+            top_k: 0,
+            num_blocks: 0,
+            num_dsa: 0,
+            num_gdp: 0,
+            num_moe: 0,
+            max_ctx: 0,
+            prefill_chunk_m: 0,
+            has_mtp: false,
+            wide_residual_max_forget: 0.0,
+            kv_quant: KvQuantMode::Q8_0,
+        }
+    }
 }
 
 impl NemoChonkDims {
@@ -269,6 +313,16 @@ impl NemoChonkDims {
         max_ctx: usize,
         prefill_chunk_m: usize,
         has_mtp: bool,
+    ) -> Self {
+        Self::from_config_with_kv(cfg, max_ctx, prefill_chunk_m, has_mtp, KvQuantMode::Q8_0)
+    }
+
+    pub(crate) fn from_config_with_kv(
+        cfg: &ModelConfig,
+        max_ctx: usize,
+        prefill_chunk_m: usize,
+        has_mtp: bool,
+        kv_quant: KvQuantMode,
     ) -> Self {
         let (nc, nb) = (cfg.nemochonk, cfg.nemochonk.num_blocks as usize);
         let active = &nc.blocks[..nb];
@@ -289,7 +343,36 @@ impl NemoChonkDims {
             num_blocks: nb, num_dsa: num_dsa, num_gdp: nb.saturating_sub(num_dsa), num_moe: num_moe,
             max_ctx: max_ctx.clamp(16, cfg.max_position_embeddings as usize),
             prefill_chunk_m: prefill_chunk_m.clamp(1, NEMOCHONK_PREFILL_CHUNK_M),
-            has_mtp: has_mtp, wide_residual_max_forget: nc.wide_residual_max_forget)
+            has_mtp: has_mtp, wide_residual_max_forget: nc.wide_residual_max_forget,
+            kv_quant: kv_quant)
+    }
+
+    pub(crate) const fn total_dsa_layers(&self) -> usize {
+        self.num_dsa + if self.has_mtp { 1 } else { 0 }
+    }
+
+    pub(crate) const fn dsa_vram_cap_tokens(&self) -> usize {
+        let floor = host_sparse_kv_vram_cap_for_layers(self.total_dsa_layers());
+        let cap = if self.dsa_topk > floor {
+            self.dsa_topk
+        } else {
+            floor
+        };
+        if self.max_ctx < cap {
+            self.max_ctx
+        } else {
+            cap
+        }
+    }
+
+    pub(crate) const fn dsa_page_plane_strides(&self) -> [usize; 4] {
+        kv_page_plane_byte_strides(self.kv_quant, 1, self.head_dim)
+    }
+
+    pub(crate) const fn dsa_kv_plane_bytes_n(&self, n: usize) -> [usize; 4] {
+        let pages = n.div_ceil(KV_PAGE_TOKENS);
+        let [kd, ks, vd, vs] = self.dsa_page_plane_strides();
+        [pages * kd, pages * ks, pages * vd, pages * vs]
     }
 
     pub(crate) const fn gdp_conv_bytes(&self) -> usize {
@@ -302,13 +385,15 @@ impl NemoChonkDims {
         self.num_gdp * (self.gdp_conv_bytes() + self.gdp_rec_bytes())
     }
     pub(crate) const fn dsa_kv_bytes(&self) -> usize {
-        self.dsa_kv_bytes_n(self.max_ctx)
+        let [kd, _, vd, _] = self.dsa_kv_plane_bytes_n(self.max_ctx);
+        if kd >= vd {
+            kd
+        } else {
+            vd
+        }
     }
     pub(crate) const fn dsa_ik_bytes(&self) -> usize {
         self.dsa_ik_bytes_n(self.max_ctx)
-    }
-    pub(crate) const fn dsa_kv_bytes_n(&self, n: usize) -> usize {
-        n * self.head_dim * 2
     }
     pub(crate) const fn dsa_ik_bytes_n(&self, n: usize) -> usize {
         n * self.idx_dim * 2
@@ -332,7 +417,8 @@ impl NemoChonkDims {
             return 0;
         }
         let m = self.mtp_kv_len(p);
-        2 * self.dsa_kv_bytes_n(m) + self.dsa_ik_bytes_n(m) + self.mtp_h_last_bytes()
+        let [kd, ks, vd, vs] = self.dsa_kv_plane_bytes_n(m);
+        kd + ks + vd + vs + self.dsa_ik_bytes_n(m) + self.mtp_h_last_bytes()
     }
     pub(crate) fn prefix_dims_u32(&self) -> [u32; 6] {
         [
@@ -349,17 +435,20 @@ impl NemoChonkDims {
         if p == 0 {
             return None;
         }
-        let mut lens = Vec::with_capacity(2 + self.num_dsa * 3 + usize::from(self.has_mtp) * 4);
+        let mut lens = Vec::with_capacity(2 + self.num_dsa * 5 + usize::from(self.has_mtp) * 6);
         lens.extend_from_slice(&[NEMOCHONK_PFX_HEADER_BYTES, self.gdp_total_bytes()]);
-        let (kv_b, ik_b) = (self.dsa_kv_bytes_n(p), self.dsa_ik_bytes_n(p));
+        let ([kd, ks, vd, vs], ik_b) = (self.dsa_kv_plane_bytes_n(p), self.dsa_ik_bytes_n(p));
         for _ in 0..self.num_dsa {
-            lens.extend_from_slice(&[kv_b, kv_b, ik_b]);
+            lens.extend_from_slice(&[kd, ks, vd, vs, ik_b]);
         }
         if self.has_mtp {
             let m = self.mtp_kv_len(p);
+            let [mkd, mks, mvd, mvs] = self.dsa_kv_plane_bytes_n(m);
             lens.extend_from_slice(&[
-                self.dsa_kv_bytes_n(m),
-                self.dsa_kv_bytes_n(m),
+                mkd,
+                mks,
+                mvd,
+                mvs,
                 self.dsa_ik_bytes_n(m),
                 self.mtp_h_last_bytes(),
             ]);
@@ -399,21 +488,26 @@ pub(crate) fn compiled_ws_spec_wide_res(
         usize::from(has_mtp && d.num_gdp > 0),
         usize::from(has_mtp),
     );
+    let rope_b = DSA_IDENTITY_ROPE_POSITIONS * DSA_IDENTITY_ROPE_HALF_ROT * 4;
+    let gqa_split_b =
+        AttnKernels::gqa_decode_256_split_scratch_bytes(m.min(MAX_VERIFY_M), d.n_heads);
     pod!(CompiledWsSpec;
         d_residual = m * dim * 2, d_norm = m * dim * 2, d_qkv = m * d.max_qkv_dim() * 2,
+        d_q_rot = m * d.n_heads * d.head_dim * 2,
         d_attn_out = m * d.max_mixer_mid() * 2, d_mlp_out = m * dim * 2,
         d_gdn_qkv_conv = m * d.gdp_heads * 704 * 2, d_gdn_z = m * d.gdp_heads * 68 * 2,
         d_router_ids = m * d.top_k * 4, d_router_wts = m * d.top_k * 4,
         d_hot_slots = d.top_k.max(NEMOCHONK_MAX_TOPK) * 4, d_hot_wts = d.top_k.max(NEMOCHONK_MAX_TOPK) * 4,
         d_moe_mid = (m * d.top_k * d.moe_inter).max(m * d.dense_inter) * 2,
         d_pair_out = m * d.top_k * d.latent * 2, d_y_cpu = m * d.latent * 2, d_moe_meta = meta_b,
-        d_mla_part_o = NEMOCHONK_DSA_MAX_SPLITS * d.n_heads * d.head_dim * 4,
-        d_mla_part_m = NEMOCHONK_DSA_MAX_SPLITS * d.n_heads * 2 * 4,
+        d_gqa_split_scratch = gqa_split_b,
+        d_rope_cos = rope_b, d_rope_sin = rope_b,
+        d_qsa_count = m * 4, d_misc = m * 4,
         d_streams = m * 3 * dim * 4, d_wide_in = m * dim * 2, d_shortcut_in = m * dim * 2,
         d_shared_out = m * dim * 2, d_latent_in = m * d.latent * 2, d_latent_out = m * d.latent * 2,
         d_idx_q_norm = m * dim * 2, d_idx_q = m * d.idx_heads * d.idx_dim * 2,
         d_idx_k_raw = m * d.idx_dim * 2, d_idx_w = m * d.idx_heads.next_multiple_of(16) * 2,
-        d_idx_scores = m * d.max_ctx * 4, d_idx_topk = m * d.dsa_topk * 4,
+        d_idx_scores = m * DSA_SCORE_TILE_TOKENS * 4, d_idx_topk = m * d.dsa_topk * 4,
         d_mtp_x = mtp_m * m * dim * 2, d_mtp_res = mtp_m * m * dim * 2,
         d_mtp_h_a = mtp_m * m * dim * 2, d_mtp_h_b = mtp_m * dim * 2,
         d_gdp_snap_conv = snap_m * d.num_gdp * d.gdp_conv_bytes(),

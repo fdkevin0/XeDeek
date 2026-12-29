@@ -21,6 +21,7 @@ use xedeek_runtime::sampler::SamplingParams;
 
 use crate::causal_target::{AdaptiveKMode, DevSlice, ExpertQuant, SpeculativeStats, MAX_VERIFY_M};
 use crate::kv::nvme_cache::{checked_segment_total, split_segments, NvmeStateCache};
+use crate::kv::KV_PAGE_TOKENS;
 use crate::linear_dispatch::WeightQuant;
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::models::causal::rmsnorm_f16_typed;
@@ -42,7 +43,7 @@ use super::super::loader::wide_res::{
     cold_load_worker_count, dense_proj_quant, estimate_dense_bytes, pack_bf16_parts_q8_parallel,
     pack_bf16_parts_w4a16_parallel, run_bounded_pipeline, WideDenseRole,
 };
-use super::super::ops::dsa::{run_dsa_mixer, DsaExecEnv};
+use super::super::ops::dsa::{resolve_dsa_ik_state, run_dsa_mixer_sink, DsaExecEnv};
 use super::super::ops::ffn::{
     dispatch_latent_finish_post, dispatch_latent_route_kernels, dispatch_latent_shared_raw,
     dispatch_resident_split_mxfp4,
@@ -202,34 +203,71 @@ fn build_wide_blocks(
     (nw, conns, layers)
 }
 
-struct CompiledWideResHarness {
-    env: SyntheticModelHarness,
+pub(super) struct CompiledWideResHarness {
+    pub(super) env: SyntheticModelHarness,
     cfg: ModelConfig,
     program: CompiledProgram,
     weight_arena: DeviceArena,
     state_arena: StateArena,
-    ws_arena: DeviceArena,
-    ws: CompiledWsSlices,
+    pub(super) ws_arena: DeviceArena,
+    pub(super) ws: CompiledWsSlices,
     norm_weights: Vec<DevSlice>,
     wide_conns: Vec<[WideResConn; 2]>,
     wide_readout_w: DevSlice,
     layers: Vec<CompiledLayerWeights>,
     mtp_weights: Option<MtpDeviceWeights>,
     gdp_planes: Vec<[usize; 2]>,
-    dsa_planes: Vec<[usize; 3]>,
+    dsa_planes: Vec<usize>,
+    kv_planes: Vec<CompiledQuadIds>,
+    page_table_addr: u64,
     prefill_chunk_m: usize,
 }
 
 impl CompiledWideResHarness {
     fn open() -> Self {
-        Self::open_with(16, 16, 4, false)
+        Self::open_with_ctx(256, 16, 16, 4, false)
     }
 
     fn open_with(chunk_m: usize, num_experts: u32, top_k: u32, has_mtp: bool) -> Self {
-        Self::open_with_dense_quant(chunk_m, num_experts, top_k, has_mtp, DenseQuantMode::Q8_0)
+        Self::open_with_ctx_and_dense_quant(
+            256,
+            chunk_m,
+            num_experts,
+            top_k,
+            has_mtp,
+            DenseQuantMode::Q8_0,
+        )
+    }
+
+    pub(super) fn open_with_ctx(
+        max_ctx: usize,
+        chunk_m: usize,
+        num_experts: u32,
+        top_k: u32,
+        has_mtp: bool,
+    ) -> Self {
+        Self::open_with_ctx_and_dense_quant(
+            max_ctx,
+            chunk_m,
+            num_experts,
+            top_k,
+            has_mtp,
+            DenseQuantMode::Q8_0,
+        )
     }
 
     fn open_with_dense_quant(
+        chunk_m: usize,
+        num_experts: u32,
+        top_k: u32,
+        has_mtp: bool,
+        dense_quant: DenseQuantMode,
+    ) -> Self {
+        Self::open_with_ctx_and_dense_quant(256, chunk_m, num_experts, top_k, has_mtp, dense_quant)
+    }
+
+    fn open_with_ctx_and_dense_quant(
+        max_ctx: usize,
         chunk_m: usize,
         num_experts: u32,
         top_k: u32,
@@ -261,6 +299,7 @@ impl CompiledWideResHarness {
         nc.blocks[1] = b(NemoChonkMixerKind::Gdp, NemoChonkFfnKind::Moe, 2, 3);
         nc.blocks[2] = b(NemoChonkMixerKind::Dsa, NemoChonkFfnKind::None, 4, 0);
         let mut cfg = base_cfg(ModelFamily::NemoChonk, [3, 512, 512, 4, 1, 256, 256]);
+        cfg.max_position_embeddings = max_ctx.max(256) as u32;
         cfg.moe.moe_intermediate_size = 256;
         cfg.moe.num_experts = num_experts;
         cfg.moe.num_experts_per_tok = top_k;
@@ -268,8 +307,8 @@ impl CompiledWideResHarness {
         cfg.nemochonk = nc;
         let plan = ModelPlan::from_config(&cfg).unwrap();
         assert_eq!(plan.route(), EngineRoute::Compiled);
-        let dims = NemoChonkDims::from_config(&cfg, 256, chunk_m, has_mtp);
-        let sb = build_compiled_state_layout(&plan, &cfg, 256, chunk_m, 1).unwrap();
+        let dims = NemoChonkDims::from_config(&cfg, max_ctx, chunk_m, has_mtp);
+        let sb = build_compiled_state_layout(&plan, &cfg, max_ctx, chunk_m, 1).unwrap();
         let lcfg = LowerConfig {
             pad_k: 512,
             swa_ring_cap: 0,
@@ -281,9 +320,11 @@ impl CompiledWideResHarness {
 
         let state_base = env.alloc("st", (sb.layout.total_reserved_bytes() + 65_536) as u64);
         let state_arena = sb.layout.materialize_synthetic(state_base).unwrap();
+        let page_table_addr =
+            env.alloc("pt", (max_ctx.div_ceil(KV_PAGE_TOKENS) * 4).max(256) as u64);
         let (ws_arena, ws) = env.layout::<CompiledWsSlices>(
             "ws",
-            compiled_ws_spec_wide_res(&cfg, 256, chunk_m, has_mtp),
+            compiled_ws_spec_wide_res(&cfg, max_ctx, chunk_m, has_mtp),
         );
         let mut w = env.weights();
         let wide_readout_w = w.s();
@@ -323,6 +364,8 @@ impl CompiledWideResHarness {
             mtp_weights,
             gdp_planes: sb.gdp_planes,
             dsa_planes: sb.dsa_planes,
+            kv_planes: sb.kv_planes,
+            page_table_addr,
             prefill_chunk_m: chunk_m,
         }
     }
@@ -354,8 +397,8 @@ impl CompiledWideResHarness {
             gdn_rec_swapped: false,
             layers: &self.layers,
             kv: CompiledKvView::Arena {
-                kv_planes: &[],
-                page_table: 0,
+                kv_planes: &self.kv_planes,
+                page_table: self.page_table_addr,
                 kv_quant: KvQuantMode::Q8_0,
             },
             gdn_planes: None,
@@ -364,7 +407,7 @@ impl CompiledWideResHarness {
             dsa_planes: &self.dsa_planes,
             ws: &self.ws,
             nvfp4_seq: None,
-            addrs: CompiledStaticAddrs::uniform(0, 0, 0, 0),
+            addrs: CompiledStaticAddrs::uniform(0, 0, self.page_table_addr, 0),
             sparse_overrides: SparseOverrideSource::None,
             pad_k: 0,
             prefill_chunk_m: self.prefill_chunk_m,
@@ -446,8 +489,7 @@ impl CompiledWideResHarness {
             .mtp_weights
             .ok_or_else(|| EngineError::Runtime("MTP weights absent".into()))?;
         let (m_i32, ws) = (m as i32, self.ws);
-        let caches =
-            super::super::ops::dsa::resolve_dsa_state(&self.state_arena, self.dsa_planes[0], 0)?;
+        let ik_cache = resolve_dsa_ik_state(&self.state_arena, self.dsa_planes[0], 0)?;
         self.run_mtp_input_mix(&w, m_i32)?;
         let sc = compiled_split_moe_scratch(&ws, &self.cfg, self.prefill_chunk_m);
         self.with_ctx(m, pos, false, |ctx, _, sink| {
@@ -458,11 +500,13 @@ impl CompiledWideResHarness {
                 (ws.d_mtp_x, sc.d_x, m),
             )?;
             sink.append_barrier()?;
-            run_dsa_mixer(
+            let kv_bufs = ctx.kv.resolve(ctx.state_arena, 0, 0)?;
+            let kv_quant = ctx.kv.kv_quant();
+            run_dsa_mixer_sink(
                 &mut DsaExecEnv::from_ctx(ctx),
                 sink,
                 &w.dsa,
-                caches,
+                (kv_bufs, kv_quant, ik_cache),
                 (ws.d_mtp_x, ws.d_mlp_out, m_i32, pos as i32),
             )?;
             sink.append_barrier()?;
@@ -503,7 +547,7 @@ impl CompiledWideResHarness {
         })
     }
 
-    fn run(&mut self, m: usize, pos: usize) -> Result<(), EngineError> {
+    pub(super) fn run(&mut self, m: usize, pos: usize) -> Result<(), EngineError> {
         self.run_opts(m, pos, false)
     }
 }
@@ -558,20 +602,20 @@ fn nemochonk_modes_and_strict_boundaries() {
     check_run!(
         h.env,
         h.run(1, 0),
-        "wide_res_init gdp_step dsa_mqa256_fwd moe_mxfp4_up_relu2",
+        "wide_res_init gdp_step qknorm_prope_kvwrite gqa_decode_256_split_s1 moe_mxfp4_up_relu2",
         "dsa_indexer_scores"
     );
     check_run!(
         h.env,
         h.run(1, 140),
-        "dsa_indexer_scores dsa_radix_topk dsa_mqa256_split_reduce",
+        "qknorm_prope_kvwrite dsa_indexer_scores dsa_radix_topk gqa_sparse_decode_256_split_s1",
         ""
     );
     check_run!(
         h.env,
         h.run(16, 0),
-        "gdp_step moe_mxfp4_up_relu2_grouped moe_w4a16_down_reduce_stage2",
-        "dsa_mqa256_split_reduce"
+        "gdp_step qknorm_prope_kvwrite gqa_prefill_256 moe_mxfp4_up_relu2_grouped moe_w4a16_down_reduce_stage2",
+        "dsa_indexer_scores"
     );
     assert_strict_boundaries!(h.env, h.ws_arena, h.ws.d_streams, h.run(1, 0), "");
 }
@@ -583,19 +627,19 @@ fn nemochonk_95b_prefill_m64_decode_m1_mtp_verify_bounds_and_strict_sink() {
     check_run!(
         h.env,
         h.run(64, 0),
-        "wide_res_init gdp_step dsa_mqa256_fwd moe_mxfp4_up_relu2_grouped moe_w4a16_down_reduce_stage2",
-        "dsa_mqa256_split_reduce"
+        "wide_res_init gdp_step qknorm_prope_kvwrite gqa_prefill_256 moe_mxfp4_up_relu2_grouped moe_w4a16_down_reduce_stage2",
+        "dsa_indexer_scores"
     );
     check_run!(
         h.env,
         h.run(1, 64),
-        "wide_res_init gdp_step dsa_mqa256_fwd moe_mxfp4_up_relu2",
+        "wide_res_init gdp_step qknorm_prope_kvwrite gqa_decode_256_split_s1 moe_mxfp4_up_relu2",
         "dsa_indexer_scores"
     );
     check_run!(
         h.env,
         h.run_opts(4, 65, true),
-        "wide_res_init gdp_step dsa_mqa256_fwd moe_mxfp4_up_relu2_grouped",
+        "wide_res_init gdp_step qknorm_prope_kvwrite gqa_decode_256_split_s1 moe_mxfp4_up_relu2_grouped",
         ""
     );
     assert_strict_boundaries!(h.env, h.ws_arena, h.ws.d_streams, h.run(64, 0), "");
@@ -613,37 +657,37 @@ fn nemochonk_w4a16_dense_modes_mtp_and_strict_boundaries() {
     check_run!(
         h_full.env,
         h_full.run(64, 0),
-        "wide_res_init w4a16_dpas_prefill_slm q8_g128_dpas_prefill_slm gdp_step dsa_mqa256_fwd moe_mxfp4_up_relu2_grouped",
-        "dsa_mqa256_split_reduce"
+        "wide_res_init w4a16_dpas_prefill_slm q8_g128_dpas_prefill_slm gdp_step qknorm_prope_kvwrite gqa_prefill_256 moe_mxfp4_up_relu2_grouped",
+        "dsa_indexer_scores"
     );
     check_run!(
         h_full.env,
         h_full.run(16, 0),
-        "w4a16_dpas_prefill gdp_step dsa_mqa256_fwd",
+        "w4a16_dpas_prefill gdp_step qknorm_prope_kvwrite gqa_prefill_256",
         "w4a16_dpas_prefill_slm"
     );
     check_run!(
         h_full.env,
         h_full.run_opts(4, 64, true),
-        "w4a16_dpas_verify_slm q8_g128_linear_f16_verify gdp_step dsa_mqa256_fwd",
+        "w4a16_dpas_verify_slm q8_g128_linear_f16_verify gdp_step qknorm_prope_kvwrite gqa_decode_256_split_s1",
         ""
     );
     check_run!(
         h_full.env,
         h_full.run(1, 140),
-        "w4a16_gemv_slm q8_g128_linear_f16 dsa_indexer_scores dsa_radix_topk dsa_mqa256_split_reduce",
+        "w4a16_gemv_slm q8_g128_linear_f16 qknorm_prope_kvwrite dsa_indexer_scores dsa_radix_topk gqa_sparse_decode_256_split_s1",
         ""
     );
     check_run!(
         h_full.env,
         h_full.run_mtp_forward(1, 140),
-        "w4a16_gemv_slm q8_g128_linear_f16 dsa_indexer_scores moe_mxfp4_up_relu2",
+        "w4a16_gemv_slm q8_g128_linear_f16 qknorm_prope_kvwrite dsa_indexer_scores gqa_sparse_decode_256_split_s1 moe_mxfp4_up_relu2",
         ""
     );
     check_run!(
         h_full.env,
         h_full.run_mtp_forward(4, 141),
-        "w4a16_dpas_verify_slm q8_g128_linear_f16_verify moe_mxfp4_up_relu2_grouped",
+        "w4a16_dpas_verify_slm q8_g128_linear_f16_verify qknorm_prope_kvwrite gqa_sparse_decode_256_split_s1 moe_mxfp4_up_relu2_grouped",
         ""
     );
     assert_strict_boundaries!(
@@ -664,13 +708,13 @@ fn nemochonk_w4a16_dense_modes_mtp_and_strict_boundaries() {
     check_run!(
         h_cons.env,
         h_cons.run(1, 0),
-        "w4a16_gemv_slm q8_g128_linear_f16 gdp_step dsa_mqa256_fwd",
+        "w4a16_gemv_slm q8_g128_linear_f16 gdp_step qknorm_prope_kvwrite gqa_decode_256_split_s1",
         "dsa_indexer_scores"
     );
     check_run!(
         h_cons.env,
         h_cons.run_mtp_forward(1, 0),
-        "w4a16_gemv_slm q8_g128_linear_f16 dsa_mqa256_fwd moe_mxfp4_up_relu2",
+        "w4a16_gemv_slm q8_g128_linear_f16 qknorm_prope_kvwrite gqa_decode_256_split_s1 moe_mxfp4_up_relu2",
         ""
     );
 }
@@ -973,27 +1017,34 @@ fn bounded_pipeline_preserves_order_bounds_depth_and_propagates_errors() {
 
 // --- L2 NVMe multi-session prefix cache roundtrip helpers ---
 
-fn pattern_bytes(len: usize, tag: u8) -> Vec<u8> {
+pub(super) fn pattern_bytes(len: usize, tag: u8) -> Vec<u8> {
     (0..len)
         .map(|i| tag.wrapping_add((i.wrapping_mul(31) ^ (i >> 7)) as u8))
         .collect()
 }
 
-type MtpOwnedBufs = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
-type MtpHostSlices<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8]);
+type DsaOwnedSegs = [Vec<u8>; 5];
+type DsaSliceSegs<'a> = [&'a [u8]; 5];
+type MtpOwnedBufs = (DsaOwnedSegs, Vec<u8>);
+type MtpHostSlices<'a> = (DsaSliceSegs<'a>, &'a [u8]);
 
 #[derive(Clone, Copy)]
 struct HostPrefixStateRef<'a> {
     gdp_bytes: &'a [u8],
-    trunk_dsa: &'a [(&'a [u8], &'a [u8], &'a [u8])],
+    trunk_dsa: &'a [DsaSliceSegs<'a>],
     mtp: Option<MtpHostSlices<'a>>,
 }
 
 struct DecodedHostPrefix<'a> {
     header: NemoChonkPrefixHeader,
     gdp_bytes: &'a [u8],
-    trunk_dsa: Vec<(&'a [u8], &'a [u8], &'a [u8])>,
+    trunk_dsa: Vec<DsaSliceSegs<'a>>,
     mtp: Option<MtpHostSlices<'a>>,
+}
+
+fn dsa_seg_lens(d: &NemoChonkDims, n: usize) -> [usize; 5] {
+    let [kd, ks, vd, vs] = d.dsa_kv_plane_bytes_n(n);
+    [kd, ks, vd, vs, d.dsa_ik_bytes_n(n)]
 }
 
 fn encode_host_prefix_blob(
@@ -1005,32 +1056,31 @@ fn encode_host_prefix_blob(
     if st.gdp_bytes.len() != d.gdp_total_bytes() || st.trunk_dsa.len() != d.num_dsa {
         return None;
     }
-    let (kv_b, ik_b) = (d.dsa_kv_bytes_n(prefix_len), d.dsa_ik_bytes_n(prefix_len));
+    let exp = dsa_seg_lens(d, prefix_len);
     let mut out = Vec::with_capacity(checked_segment_total(&lens)?);
     out.extend_from_slice(&NemoChonkPrefixHeader::new(d, prefix_len, st.mtp.is_some()).encode());
     out.extend_from_slice(st.gdp_bytes);
-    for &(k, v, ik) in st.trunk_dsa {
-        if k.len() != kv_b || v.len() != kv_b || ik.len() != ik_b {
-            return None;
+    for segs in st.trunk_dsa {
+        for (s, l) in segs.iter().zip(exp) {
+            if s.len() != l {
+                return None;
+            }
+            out.extend_from_slice(s);
         }
-        out.extend_from_slice(k);
-        out.extend_from_slice(v);
-        out.extend_from_slice(ik);
     }
     if d.has_mtp {
         match st.mtp {
-            Some((mk, mv, mik, mh)) => {
-                let m = d.mtp_kv_len(prefix_len);
-                if mk.len() != d.dsa_kv_bytes_n(m)
-                    || mv.len() != d.dsa_kv_bytes_n(m)
-                    || mik.len() != d.dsa_ik_bytes_n(m)
-                    || mh.len() != d.mtp_h_last_bytes()
-                {
+            Some((msegs, mh)) => {
+                let mexp = dsa_seg_lens(d, d.mtp_kv_len(prefix_len));
+                if mh.len() != d.mtp_h_last_bytes() {
                     return None;
                 }
-                out.extend_from_slice(mk);
-                out.extend_from_slice(mv);
-                out.extend_from_slice(mik);
+                for (s, l) in msegs.iter().zip(mexp) {
+                    if s.len() != l {
+                        return None;
+                    }
+                    out.extend_from_slice(s);
+                }
                 out.extend_from_slice(mh);
             }
             None => out.resize(out.len() + d.mtp_total_bytes(prefix_len), 0),
@@ -1049,11 +1099,17 @@ fn decode_host_prefix_blob<'a>(
     let segs = split_segments(blob, &lens)?;
     let header = NemoChonkPrefixHeader::decode_checked(segs[0], d, expected_len, require_mtp)?;
     let trunk_dsa = (0..d.num_dsa)
-        .map(|i| (segs[2 + i * 3], segs[3 + i * 3], segs[4 + i * 3]))
+        .map(|i| {
+            let b = 2 + i * 5;
+            [segs[b], segs[b + 1], segs[b + 2], segs[b + 3], segs[b + 4]]
+        })
         .collect();
     let mtp = header.has_mtp_state().then(|| {
-        let b = 2 + d.num_dsa * 3;
-        (segs[b], segs[b + 1], segs[b + 2], segs[b + 3])
+        let b = 2 + d.num_dsa * 5;
+        (
+            [segs[b], segs[b + 1], segs[b + 2], segs[b + 3], segs[b + 4]],
+            segs[b + 5],
+        )
     });
     Some(DecodedHostPrefix {
         header,
@@ -1065,34 +1121,24 @@ fn decode_host_prefix_blob<'a>(
 
 struct SynthPrefixBundle {
     gdp: Vec<u8>,
-    trunk_dsa: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    trunk_dsa: Vec<DsaOwnedSegs>,
     mtp: Option<MtpOwnedBufs>,
 }
 
 impl SynthPrefixBundle {
     fn generate(dims: &NemoChonkDims, prefix_len: usize, include_mtp: bool, tag: u8) -> Self {
-        let (kv_b, ik_b) = (
-            dims.dsa_kv_bytes_n(prefix_len),
-            dims.dsa_ik_bytes_n(prefix_len),
-        );
+        let exp = dsa_seg_lens(dims, prefix_len);
         let trunk_dsa = (0..dims.num_dsa)
             .map(|i| {
-                let t = tag.wrapping_add((i as u8) * 3 + 1);
-                (
-                    pattern_bytes(kv_b, t),
-                    pattern_bytes(kv_b, t.wrapping_add(1)),
-                    pattern_bytes(ik_b, t.wrapping_add(2)),
-                )
+                let t = tag.wrapping_add((i as u8) * 5 + 1);
+                std::array::from_fn(|j| pattern_bytes(exp[j], t.wrapping_add(j as u8)))
             })
             .collect();
         let mtp = (dims.has_mtp && include_mtp).then(|| {
-            let mlen = dims.mtp_kv_len(prefix_len);
-            let (mkv, mik) = (dims.dsa_kv_bytes_n(mlen), dims.dsa_ik_bytes_n(mlen));
+            let mexp = dsa_seg_lens(dims, dims.mtp_kv_len(prefix_len));
             (
-                pattern_bytes(mkv, tag.wrapping_add(90)),
-                pattern_bytes(mkv, tag.wrapping_add(91)),
-                pattern_bytes(mik, tag.wrapping_add(92)),
-                pattern_bytes(dims.mtp_h_last_bytes(), tag.wrapping_add(93)),
+                std::array::from_fn(|j| pattern_bytes(mexp[j], tag.wrapping_add(90 + j as u8))),
+                pattern_bytes(dims.mtp_h_last_bytes(), tag.wrapping_add(96)),
             )
         });
         Self {
@@ -1103,15 +1149,15 @@ impl SynthPrefixBundle {
     }
 
     fn encode(&self, dims: &NemoChonkDims, prefix_len: usize) -> Vec<u8> {
-        let dsa_refs: Vec<_> = self
+        let dsa_refs: Vec<DsaSliceSegs<'_>> = self
             .trunk_dsa
             .iter()
-            .map(|(k, v, ik)| (k.as_slice(), v.as_slice(), ik.as_slice()))
+            .map(|a| std::array::from_fn(|j| a[j].as_slice()))
             .collect();
         let mtp_ref = self
             .mtp
             .as_ref()
-            .map(|(k, v, ik, h)| (k.as_slice(), v.as_slice(), ik.as_slice(), h.as_slice()));
+            .map(|(a, h)| (std::array::from_fn(|j| a[j].as_slice()), h.as_slice()));
         encode_host_prefix_blob(
             dims,
             prefix_len,
@@ -1148,21 +1194,14 @@ fn check_restore_bundle(
     assert_eq!(decoded.header.prefix_len as usize, expected_len);
     assert_eq!(decoded.gdp_bytes, expected.gdp.as_slice());
     for (got, exp) in decoded.trunk_dsa.iter().zip(&expected.trunk_dsa) {
-        assert_eq!(
-            (got.0, got.1, got.2),
-            (exp.0.as_slice(), exp.1.as_slice(), exp.2.as_slice())
-        );
+        let exp_s: DsaSliceSegs<'_> = std::array::from_fn(|j| exp[j].as_slice());
+        assert_eq!(*got, exp_s);
     }
     match (&decoded.mtp, &expected.mtp) {
-        (Some(got), Some(exp)) => assert_eq!(
-            (got.0, got.1, got.2, got.3),
-            (
-                exp.0.as_slice(),
-                exp.1.as_slice(),
-                exp.2.as_slice(),
-                exp.3.as_slice()
-            )
-        ),
+        (Some((ga, gh)), Some((ea, eh))) => {
+            let exp_s: DsaSliceSegs<'_> = std::array::from_fn(|j| ea[j].as_slice());
+            assert_eq!((*ga, *gh), (exp_s, eh.as_slice()));
+        }
         (None, None) => {}
         other => panic!("unexpected MTP decode state: {other:?}"),
     }
@@ -1176,7 +1215,7 @@ fn check_nvme_prefix_roundtrip_and_rejection() {
         moe_inter: 64,
         latent: 32,
         n_heads: 4,
-        head_dim: 16,
+        head_dim: 256,
         gdp_heads: 1,
         idx_heads: 4,
         idx_dim: 8,
@@ -1191,6 +1230,7 @@ fn check_nvme_prefix_roundtrip_and_rejection() {
         prefill_chunk_m: 16,
         has_mtp: true,
         wide_residual_max_forget: 0.9,
+        kv_quant: KvQuantMode::Q8_0,
     };
     let (fp, fp_other, fp_w4, fp_cons) = (
         nemochonk_nvme_fingerprint("sha256-model-a", &dims, DenseQuantMode::Q8_0),
@@ -1205,9 +1245,21 @@ fn check_nvme_prefix_roundtrip_and_rejection() {
     assert_ne!(fp, fp_w4);
     assert_ne!(fp, fp_cons);
     assert_ne!(fp_w4, fp_cons);
+    assert!(fp.starts_with("nemochonk-v2|"));
+    assert_ne!(
+        fp,
+        nemochonk_nvme_fingerprint(
+            "sha256-model-a",
+            &NemoChonkDims {
+                kv_quant: KvQuantMode::K8V4,
+                ..dims
+            },
+            DenseQuantMode::Q8_0,
+        )
+    );
     let (sess_a, sess_b, sess_t): (Vec<i32>, Vec<i32>, Vec<i32>) = (
         (1000..1032).collect(),
-        (2000..2048).collect(),
+        (2000..2096).collect(),
         (3000..3024).collect(),
     );
     let (ba, bb, bt) = (
@@ -1266,6 +1318,20 @@ fn check_nvme_prefix_corruption_and_95b_scaling(
     let mut bad_magic = blob_a.to_vec();
     bad_magic[0] ^= 0xFF;
     assert!(decode_host_prefix_blob(&bad_magic, dims, sess_a_len, true).is_none());
+    // Stale v1 header version must be rejected cleanly so legacy FP16 caches never corrupt Q8_0.
+    let mut stale_v1 = blob_a.to_vec();
+    stale_v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert!(decode_host_prefix_blob(&stale_v1, dims, sess_a_len, true).is_none());
+    assert!(decode_host_prefix_blob(
+        blob_a,
+        &NemoChonkDims {
+            kv_quant: KvQuantMode::K8V4,
+            ..*dims
+        },
+        sess_a_len,
+        true
+    )
+    .is_none());
     assert!(decode_host_prefix_blob(
         blob_a,
         &NemoChonkDims {
@@ -1285,13 +1351,15 @@ fn check_nvme_prefix_corruption_and_95b_scaling(
         idx_dim: 128,
         dim: 3072,
         has_mtp: true,
+        kv_quant: KvQuantMode::Q8_0,
         ..NemoChonkDims::default()
     };
-    let s100: usize = prod.segment_lens(100).unwrap().iter().sum();
-    let s200: usize = prod.segment_lens(200).unwrap().iter().sum();
-    assert_eq!(s200 - s100, 100 * 9 * (2 * 256 * 2 + 128 * 2));
+    let s128: usize = prod.segment_lens(128).unwrap().iter().sum();
+    let s256: usize = prod.segment_lens(256).unwrap().iter().sum();
+    // 128 tokens = 2 pages across 9 DSA layers: 9 * 128 * (2*(256+2) + 128*2) = 9 * 128 * 772 B.
+    assert_eq!(s256 - s128, 128 * 9 * (2 * (256 + 2) + 128 * 2));
     assert_eq!(
-        prod.segment_lens(100).unwrap()[0],
+        prod.segment_lens(128).unwrap()[0],
         NEMOCHONK_PFX_HEADER_BYTES
     );
 }
@@ -1351,7 +1419,7 @@ fn test_wide_dims(has_mtp: bool) -> (ModelConfig, NemoChonkDims) {
     (cfg, dims)
 }
 
-fn test_nano_scale_dims() -> (ModelConfig, NemoChonkDims) {
+pub(super) fn test_nano_scale_dims() -> (ModelConfig, NemoChonkDims) {
     let mut nc = NemoChonkConfig {
         num_blocks: 40,
         num_sublayers: 72,

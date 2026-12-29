@@ -575,6 +575,16 @@ impl CompiledEngine {
         } else {
             (None, None, None)
         };
+        if is_wide {
+            super::ops::dsa::init_dsa_ws_constants(
+                &ctx,
+                runtime.compute()?,
+                &mut ws_arena,
+                &ws,
+                cfg.nemochonk.dsa_topk as usize,
+                chunk_m,
+            )?;
+        }
         if pad_k > 0 {
             h_embed_stage.as_bytes_mut()[..pad_k * 2].fill(0);
             let list = runtime.compute()?;
@@ -666,7 +676,7 @@ impl CompiledEngine {
             norm_weights: parts.norm_weights, wide_conns: parts.wide_conns, wide_readout_w: parts.wide_readout_w,
             dhc_hc: parts.dhc_hc, dhc_final: parts.dhc_final, ple: parts.ple,
             lm_head: parts.lm_head, layers: parts.layers, kv_store: parts.kv_store,
-            planes: args!(CompiledStatePlanes; gdn: sb.gdn_planes, ple: sb.ple_plane, qsa_k_idx: sb.qsa_k_idx_planes, gdp: sb.gdp_planes, dsa: sb.dsa_planes, mtp_dsa: sb.mtp_dsa_planes),
+            planes: args!(CompiledStatePlanes; gdn: sb.gdn_planes, ple: sb.ple_plane, qsa_k_idx: sb.qsa_k_idx_planes, gdp: sb.gdp_planes, dsa: sb.dsa_planes, mtp_dsa: sb.mtp_dsa_plane),
             ws: ws, nvfp4_seq: parts.nvfp4_seq, static_bufs: parts.static_bufs, h_embed_stage: h_embed_stage,
             h_ple_emb: h_ple_emb, h_out_tok: h_out_tok, h_logits: h_logits, lbl_ws: None,
             batch_scratch: parts.batch_scratch, gdn_rec_alt: None, gdn_rec_swapped: false,

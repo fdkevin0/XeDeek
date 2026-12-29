@@ -1,21 +1,33 @@
-//! L1/L2 NVMe `DirectBlockIo` prefix state codec (`XDNCPFX1`) and multi-session save/restore
-//! for WideResidual (`NemoChonk`) models inside [`CompiledEngine`].
+//! L1/L2 NVMe `DirectBlockIo` prefix state codec (`XDNCPFX1` v2: `Q8_0`/`K8V4`/`Q4_0` paged DSA
+//! KV + FP16 IK) and multi-session save/restore for WideResidual (`NemoChonk`) inside [`CompiledEngine`].
 
 use std::time::Instant;
 
+use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::DenseQuantMode;
 
 use crate::causal_target::PrefixRestore;
-use crate::kv::nvme_cache::{l1_lcp_prefix_len, save_device_segments, SegmentSrc};
-use crate::kv::MIN_EXACT_PREFIX_LEN;
+use crate::kv::nvme_cache::{
+    copy_host_to_dev_at_chunked, l1_lcp_prefix_len, save_device_segments, SegmentSrc,
+};
+use crate::kv::{KV_PAGE_TOKENS, MIN_EXACT_PREFIX_LEN};
 use crate::EngineError;
 
 pub(crate) use super::NEMOCHONK_PFX_HEADER_BYTES;
-use super::{args, CompiledEngine, NemoChonkDims};
+use super::{args, CompiledEngine, CompiledKvStore, NemoChonkDims};
 
 pub(crate) const NEMOCHONK_PFX_MAGIC: [u8; 8] = *b"XDNCPFX1";
-pub(crate) const NEMOCHONK_PFX_VERSION: u32 = 1;
-pub(crate) const FLAG_HAS_MTP_STATE: u32 = 1;
+/// Bumped from `1` (legacy FP16 planar DSA KV) to `2` (quantized paged DSA KV + FP16 IK)
+/// so stale v1 NVMe prefix caches are cleanly rejected without corruption.
+pub(crate) const NEMOCHONK_PFX_VERSION: u32 = 2;
+pub(crate) const FLAG_HAS_MTP_STATE: u32 = 1 << 0;
+const FLAG_KV_QUANT_SHIFT: u32 = 1;
+const FLAG_KV_QUANT_MASK: u32 = 0b11 << FLAG_KV_QUANT_SHIFT;
+
+#[inline]
+const fn encode_kv_quant_flag(q: KvQuantMode) -> u32 {
+    (q.index() as u32) << FLAG_KV_QUANT_SHIFT
+}
 
 #[must_use]
 pub(crate) fn nemochonk_nvme_fingerprint(
@@ -24,7 +36,8 @@ pub(crate) fn nemochonk_nvme_fingerprint(
     dense_quant: DenseQuantMode,
 ) -> String {
     format!(
-        "nemochonk-v1|fp={fp}|dq={dense_quant}|b={}|gdp={}|dsa={}|gh={}|hd={}|ih={}|id={}|dim={}|mtp={}",
+        "nemochonk-v2|fp={fp}|kvq={:?}|dq={dense_quant}|b={}|gdp={}|dsa={}|gh={}|hd={}|ih={}|id={}|dim={}|mtp={}",
+        d.kv_quant,
         d.num_blocks,
         d.num_gdp,
         d.num_dsa,
@@ -49,7 +62,8 @@ impl NemoChonkPrefixHeader {
     #[must_use]
     pub(crate) fn new(d: &NemoChonkDims, prefix_len: usize, has_mtp: bool) -> Self {
         let vm = d.has_mtp && has_mtp;
-        args!(Self; flags: u32::from(vm) * FLAG_HAS_MTP_STATE, prefix_len: prefix_len as u32,
+        let flags = (u32::from(vm) * FLAG_HAS_MTP_STATE) | encode_kv_quant_flag(d.kv_quant);
+        args!(Self; flags: flags, prefix_len: prefix_len as u32,
             mtp_kv_len: if vm { d.mtp_kv_len(prefix_len) as u32 } else { 0 }, dims: d.prefix_dims_u32())
     }
 
@@ -91,7 +105,11 @@ impl NemoChonkPrefixHeader {
             *dst = u32::from_le_bytes(b[8 + i * 4..12 + i * 4].try_into().ok()?);
         }
         let exp_dims = d.prefix_dims_u32();
-        if w[0] != NEMOCHONK_PFX_VERSION || w[2] as usize != exp_len || w[4..10] != exp_dims {
+        if w[0] != NEMOCHONK_PFX_VERSION
+            || (w[1] & FLAG_KV_QUANT_MASK) != encode_kv_quant_flag(d.kv_quant)
+            || w[2] as usize != exp_len
+            || w[4..10] != exp_dims
+        {
             return None;
         }
         let h = args!(Self; flags: w[1], prefix_len: w[2], mtp_kv_len: w[3], dims: exp_dims);
@@ -106,11 +124,17 @@ impl NemoChonkPrefixHeader {
 impl CompiledEngine {
     #[inline]
     fn wide_prefix_dims(&self) -> NemoChonkDims {
-        NemoChonkDims::from_config(
+        let kv_quant = match &self.kv_store {
+            CompiledKvStore::Tiered(tkv) => tkv.kv_quant,
+            CompiledKvStore::Arena { kv_quant, .. } => *kv_quant,
+            CompiledKvStore::Paged(kv) => kv.view().kv_quant(),
+        };
+        NemoChonkDims::from_config_with_kv(
             &self.cfg,
             self.max_ctx,
             self.prefill_chunk_m,
             self.spec.mtp.is_some(),
+            kv_quant,
         )
     }
 
@@ -161,6 +185,11 @@ impl CompiledEngine {
         }
         let t0 = Instant::now();
         self.transfer_gdp_checkpoint(false)?;
+        if let CompiledKvStore::Tiered(tkv) = &mut self.kv_store {
+            if let Some(hsk) = tkv.host_sparse_kv.first_mut().and_then(Option::as_mut) {
+                hsk.invalidate_from(len);
+            }
+        }
         self.cache.slots[0].cached_tokens.truncate(len);
         self.cache.slots[0].kv_high_water = len;
         Ok(
@@ -181,6 +210,39 @@ impl CompiledEngine {
         Ok(())
     }
 
+    fn capture_dsa_kv_host_if_migrated(
+        &mut self,
+        d: &NemoChonkDims,
+        p: usize,
+        valid_mtp: bool,
+    ) -> Result<Vec<[Vec<u8>; 4]>, EngineError> {
+        let CompiledKvStore::Tiered(tkv) = &mut self.kv_store else {
+            return Ok(Vec::new());
+        };
+        if !tkv.is_host_migrated(0) {
+            return Ok(Vec::new());
+        }
+        let hsk = tkv.host_sparse_kv[0]
+            .as_mut()
+            .ok_or_else(|| EngineError::Runtime("missing DSA host_sparse_kv".into()))?;
+        let n_layers = d.num_dsa + usize::from(valid_mtp);
+        let mut out = Vec::with_capacity(n_layers);
+        for qi in 0..n_layers {
+            let n = if qi < d.num_dsa { p } else { d.mtp_kv_len(p) };
+            let n_pages = n.div_ceil(KV_PAGE_TOKENS);
+            let [kd, ks, vd, vs] = d.dsa_kv_plane_bytes_n(n);
+            let mut bufs = [vec![0u8; kd], vec![0u8; vd], vec![0u8; ks], vec![0u8; vs]];
+            if n_pages > 0 {
+                let [bk, bv, bks, bvs] = &mut bufs;
+                hsk.read_logical_kv_pages(qi, 0, n_pages, &mut [bk, bv, bks, bvs])?;
+            }
+            // Reorder from [k, v, ks, vs] into segment order [k, ks, v, vs].
+            let [k, v, ks_b, vs_b] = bufs;
+            out.push([k, ks_b, v, vs_b]);
+        }
+        Ok(out)
+    }
+
     pub(crate) fn save_wide_nvme_prefix(
         &mut self,
         tokens: &[i32],
@@ -199,7 +261,11 @@ impl CompiledEngine {
             && self.spec.mtp.is_some()
             && self.cache.mtp_ckpt_len == p
             && self.cache.mtp_ckpt_h_last.len() == d.mtp_h_last_bytes();
+        let host_kv_owned = self.capture_dsa_kv_host_if_migrated(&d, p, valid_mtp)?;
         let Some(stage) = self.cache.h_nvme_stage.as_mut() else {
+            return Ok(());
+        };
+        let CompiledKvStore::Tiered(tkv) = &self.kv_store else {
             return Ok(());
         };
         let hdr = NemoChonkPrefixHeader::new(&d, p, valid_mtp).encode();
@@ -208,29 +274,55 @@ impl CompiledEngine {
         } else {
             Vec::new()
         };
-        let mut segs = Vec::with_capacity(2 + d.num_dsa * 3 + 4);
+        let mut segs = Vec::with_capacity(2 + d.num_dsa * 5 + 6);
         segs.extend([
             SegmentSrc::HostBytes(&hdr),
             SegmentSrc::HostBytes(&self.cache.gdp_ckpt_bytes),
         ]);
-        let mut push_dsa = |[k, v, ik]: [usize; 3], n: usize| -> Result<(), EngineError> {
-            let (kv_b, ik_b) = (d.dsa_kv_bytes_n(n), d.dsa_ik_bytes_n(n));
-            for (id, len) in [(k, kv_b), (v, kv_b), (ik, ik_b)] {
-                segs.push(
-                    self.state_arena
-                        .segment_src_slot_len(id, 0, len)
-                        .ok_or_else(|| EngineError::Runtime(format!("missing DSA plane {id}")))?,
-                );
+        let mut push_dsa = |qi: usize, ik_id: usize, n: usize| -> Result<(), EngineError> {
+            let [kd, ks, vd, vs] = d.dsa_kv_plane_bytes_n(n);
+            if let Some(owned) = host_kv_owned.get(qi) {
+                for b in owned {
+                    segs.push(SegmentSrc::HostBytes(b));
+                }
+            } else {
+                let kv = tkv
+                    .kv_layers
+                    .get(qi)
+                    .ok_or_else(|| EngineError::Runtime(format!("missing DSA KV layer {qi}")))?;
+                segs.extend([
+                    SegmentSrc::DeviceBuf {
+                        buf: &kv.k_pages,
+                        len: kd,
+                    },
+                    SegmentSrc::DeviceBuf {
+                        buf: &kv.k_scales,
+                        len: ks,
+                    },
+                    SegmentSrc::DeviceBuf {
+                        buf: &kv.v_pages,
+                        len: vd,
+                    },
+                    SegmentSrc::DeviceBuf {
+                        buf: &kv.v_scales,
+                        len: vs,
+                    },
+                ]);
             }
+            segs.push(
+                self.state_arena
+                    .segment_src_slot_len(ik_id, 0, d.dsa_ik_bytes_n(n))
+                    .ok_or_else(|| EngineError::Runtime(format!("missing DSA IK plane {ik_id}")))?,
+            );
             Ok(())
         };
-        for &plane in &self.planes.dsa {
-            push_dsa(plane, p)?;
+        for (qi, &ik_id) in self.planes.dsa.iter().enumerate() {
+            push_dsa(qi, ik_id, p)?;
         }
         if d.has_mtp {
             if valid_mtp {
-                if let Some(plane) = self.planes.mtp_dsa {
-                    push_dsa(plane, d.mtp_kv_len(p))?;
+                if let Some(ik_id) = self.planes.mtp_dsa {
+                    push_dsa(self.planes.dsa.len(), ik_id, d.mtp_kv_len(p))?;
                     segs.push(SegmentSrc::HostBytes(&self.cache.mtp_ckpt_h_last));
                 }
             } else {
@@ -278,7 +370,7 @@ impl CompiledEngine {
         else {
             return Ok(PrefixRestore::default());
         };
-        if !self.upload_wide_restored_h2d(&d, hdr.has_mtp_state(), &segs)? {
+        if !self.upload_wide_restored_h2d(&d, n_tok, hdr.has_mtp_state(), &segs)? {
             return Ok(PrefixRestore::default());
         }
         self.cache.gdp_ckpt_bytes.clear();
@@ -288,7 +380,7 @@ impl CompiledEngine {
         let (mtp_len, mtp_pos) = if hdr.has_mtp_state() && self.spec.mtp.is_some() {
             self.cache
                 .mtp_ckpt_h_last
-                .extend_from_slice(segs[2 + d.num_dsa * 3 + 3]);
+                .extend_from_slice(segs[2 + d.num_dsa * 5 + 5]);
             (n_tok, hdr.mtp_kv_len as usize)
         } else {
             (0, 0)
@@ -309,15 +401,30 @@ impl CompiledEngine {
     fn upload_wide_restored_h2d(
         &mut self,
         d: &NemoChonkDims,
+        n_tok: usize,
         restore_mtp: bool,
         segs: &[&[u8]],
     ) -> Result<bool, EngineError> {
         let Some(stage) = self.cache.h_nvme_stage.as_mut() else {
             return Ok(false);
         };
+        let CompiledKvStore::Tiered(tkv) = &mut self.kv_store else {
+            return Ok(false);
+        };
         if self.planes.gdp.len() != d.num_gdp || self.planes.dsa.len() != d.num_dsa {
             return Ok(false);
         }
+        let vram_cap = tkv.qsa_vram_cap_tokens;
+        let restore_to_host = n_tok > vram_cap;
+        if let Some(hsk) = tkv.host_sparse_kv[0].as_mut() {
+            if restore_to_host {
+                self.runtime.synchronize_active()?;
+                hsk.ensure_host_backing_capacity(&self.runtime.context().clone(), n_tok)?;
+            }
+            hsk.reset(self.max_ctx, restore_to_host);
+        }
+        tkv.kv_alloc.reset();
+        tkv.kv_alloc.ensure_tokens(n_tok.min(vram_cap))?;
         let (conv_b, rec_b, list) = (
             d.gdp_conv_bytes(),
             d.gdp_rec_bytes(),
@@ -342,11 +449,60 @@ impl CompiledEngine {
             .iter()
             .copied()
             .chain(restore_mtp.then_some(self.planes.mtp_dsa).flatten());
-        for (i, triple) in dsa_iter.enumerate() {
-            for (j, id) in triple.into_iter().enumerate() {
-                self.state_arena
-                    .copy_plane_slot_h2d(list, stage, id, 0, segs[2 + i * 3 + j])?;
+        for (qi, ik_id) in dsa_iter.enumerate() {
+            let base = 2 + qi * 5;
+            let (kp_s, ks_s, vp_s, vs_s, ik_s) = (
+                segs[base],
+                segs[base + 1],
+                segs[base + 2],
+                segs[base + 3],
+                segs[base + 4],
+            );
+            let layer_toks = if qi < d.num_dsa {
+                n_tok
+            } else {
+                d.mtp_kv_len(n_tok)
+            };
+            let vram_pages = layer_toks.min(vram_cap).div_ceil(KV_PAGE_TOKENS);
+            let [pkd, pks, pvd, pvs] = d.dsa_page_plane_strides();
+            let kv = &mut tkv.kv_layers[qi];
+            for (buf, src, n) in [
+                (&mut kv.k_pages, kp_s, (vram_pages * pkd).min(kp_s.len())),
+                (&mut kv.k_scales, ks_s, (vram_pages * pks).min(ks_s.len())),
+                (&mut kv.v_pages, vp_s, (vram_pages * pvd).min(vp_s.len())),
+                (&mut kv.v_scales, vs_s, (vram_pages * pvs).min(vs_s.len())),
+            ] {
+                if n > 0 {
+                    copy_host_to_dev_at_chunked(list, buf, 0, stage, &src[..n])?;
+                }
             }
+            if restore_to_host {
+                let hsk = tkv.host_sparse_kv[0]
+                    .as_mut()
+                    .ok_or_else(|| EngineError::Runtime("missing DSA host_sparse_kv".into()))?;
+                let total_pages = layer_toks.div_ceil(KV_PAGE_TOKENS);
+                if let Some(ref mut pool) = hsk.cold_pool {
+                    if total_pages > 0 {
+                        pool.spill_layer_contiguous_pages(
+                            qi,
+                            0,
+                            total_pages,
+                            [kp_s, vp_s, ks_s, vs_s],
+                        )?;
+                    }
+                } else {
+                    for (dst, src) in [
+                        (&mut hsk.host_k_pages[qi], kp_s),
+                        (&mut hsk.host_v_pages[qi], vp_s),
+                        (&mut hsk.host_k_scales[qi], ks_s),
+                        (&mut hsk.host_v_scales[qi], vs_s),
+                    ] {
+                        dst.as_bytes_mut()[..src.len()].copy_from_slice(src);
+                    }
+                }
+            }
+            self.state_arena
+                .copy_plane_slot_h2d(list, stage, ik_id, 0, ik_s)?;
         }
         Ok(true)
     }

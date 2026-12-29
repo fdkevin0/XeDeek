@@ -43,6 +43,7 @@ use super::{BackendParts, LoadCtx};
 
 pub(super) const WIDE_RES_KERNEL_UNITS: &[KernelUnit] = &[
     KernelUnit::GatedDeltanet,
+    KernelUnit::GqaRope,
     KernelUnit::NormsRope,
     KernelUnit::EmbedSample,
     KernelUnit::MoeW4a16,
@@ -52,6 +53,7 @@ pub(super) const WIDE_RES_KERNEL_UNITS: &[KernelUnit] = &[
 
 pub(super) const WIDE_RES_W4A16_KERNEL_UNITS: &[KernelUnit] = &[
     KernelUnit::GatedDeltanet,
+    KernelUnit::GqaRope,
     KernelUnit::NormsRope,
     KernelUnit::EmbedSample,
     KernelUnit::W4a16Gemv,
@@ -1141,7 +1143,25 @@ pub(super) fn load_wide_res_parts(
         .src
         .as_safetensors()
         .ok_or_else(|| EngineError::Runtime("WideResidual requires Safetensors".into()))?;
-    let dims = NemoChonkDims::from_config(lc.cfg, lc.max_ctx, lc.chunk_m, has_mtp);
+    let dims = NemoChonkDims::from_config_with_kv(
+        lc.cfg,
+        lc.max_ctx,
+        lc.chunk_m,
+        has_mtp,
+        lc.opts.kv_quant,
+    );
+    let spill_root = lc
+        .opts
+        .kv_cache_dir
+        .clone()
+        .unwrap_or_else(std::env::temp_dir);
+    let dsa_kv = super::super::ops::dsa::alloc_dsa_tiered_kv_device(
+        lc.cfg,
+        dims.total_dsa_layers(),
+        (lc.ctx, list),
+        (lc.max_ctx, &spill_root),
+        lc.opts,
+    )?;
     let naming = TensorNamingSpec {
         embed_key: "tok_embeddings.weight".into(),
         lm_head_key: Some("output.weight".into()),
@@ -1165,7 +1185,29 @@ pub(super) fn load_wide_res_parts(
     let dense_quant = lc.opts.dense_quant;
     let dense_bytes = estimate_dense_bytes(lc.cfg, &dims, dense_quant);
     let fixed_vram = lm_head.vram_bytes()
+        + dsa_kv.vram_bytes()
         + (state_bytes + ws_p.total_reserved_bytes() + dense_bytes + 128 * 1024 * 1024) as u64;
+    if let Ok(b) = super::super::budget::plan_nemochonk_memory_budget(
+        lc.cfg,
+        lc.max_ctx,
+        lc.chunk_m,
+        has_mtp,
+        lc.opts.kv_quant,
+        lc.opts.qsa_nvme_threshold_tokens,
+        lc.opts.qsa_cold_window_pages,
+    ) {
+        tracing::info!(
+            max_ctx = b.max_ctx,
+            dsa_layers = b.total_dsa_layers,
+            vram_cap_tokens = b.vram_kv_cap_tokens,
+            dsa_vram_mib = format_args!("{:.1}", b.vram_dsa_total_bytes() as f64 / 1_048_576.0),
+            state_ws_vram_mib =
+                format_args!("{:.1}", b.vram_state_and_ws_bytes() as f64 / 1_048_576.0),
+            host_usm_kv_mib = format_args!("{:.1}", b.host_usm_kv_bytes as f64 / 1_048_576.0),
+            nvme_cold_kv_mib = format_args!("{:.1}", b.nvme_cold_kv_bytes as f64 / 1_048_576.0),
+            "WideResidual DSA tiered Q8_0 KV budget planned"
+        );
+    }
     let (vram_cap_bytes, hot_cap) = plan_wide_res_vram_budget(
         lc.ctx.device_info().total_vram_bytes,
         fixed_vram,
@@ -1322,7 +1364,7 @@ pub(super) fn load_wide_res_parts(
     Ok(args!(BackendParts;
         weight_arena: tp.arena, norm_weights: norm_weights, layers: layers, lm_head: Some(lm_head),
         embed_tokens_f16: embed,
-        kv_store: CompiledKvStore::Arena { kv_planes: Vec::new(), full_page_table_host: Vec::new(), kv_quant: lc.opts.kv_quant },
+        kv_store: CompiledKvStore::Tiered(Box::new(dsa_kv)),
         static_bufs: Vec::new(), nvfp4_seq: None, qkv_rows: dims.max_qkv_dim(), ws_flags: None,
         attn_res: None, wide_conns: wide_conns, wide_readout_w: wide_readout_w,
         dhc_hc: Vec::new(), dhc_final: super::super::DhcFinalWeights::default(),
