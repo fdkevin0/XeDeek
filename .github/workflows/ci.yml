@@ -175,38 +175,39 @@ jobs:
         with:
           key: ci-kernel-packer
 
-      - name: Setup Intel oneAPI, GPU APT repositories, mold & zstd
-        if: needs.changes.outputs.kernel_compile == 'true'
-        run: |
-          set -euo pipefail
-          curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
-            | gpg --dearmor \
-            | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null
-          echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
-            | sudo tee /etc/apt/sources.list.d/oneAPI.list >/dev/null
-
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends software-properties-common mold zstd
-          sudo add-apt-repository -y ppa:kobuk-team/intel-graphics
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            intel-oneapi-compiler-dpcpp-cpp \
-            intel-ocloc \
-            libigc2 \
-            libigdfcl2
-
-      - name: Build single-arch acm-g10 .zebin_pack & enforce 0 B spill gate
+      - name: Build xedeek-pack-zebin & install mold/zstd
         if: needs.changes.outputs.kernel_compile == 'true'
         env:
           RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: |
           set -euo pipefail
-          set +u
-          # shellcheck source=/dev/null
-          source /opt/intel/oneapi/setvars.sh --force >/dev/null
-          set -u
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold zstd
+          cargo build --release --locked -p xedeek-gpu --features pack-zstd --bin xedeek-pack-zebin
+
+      - name: Build single-arch acm-g10 .zebin_pack & enforce 0 B spill gate
+        if: needs.changes.outputs.kernel_compile == 'true'
+        env:
+          ONEAPI_IMAGE: "docker.io/intel/deep-learning-essentials@sha256:4b7ea1d2a1f9a786baaf8c6b11fda72fa2dc72da589d5cfc197b27db7641e358" # 2026.2.0-devel-ubuntu24.04
+        run: |
+          set -euo pipefail
           mkdir -p dist
-          ./scripts/build_zebin_pack.sh --arch acm-g10 --jobs 2 --out dist/xedeek_acm_g10.zebin_pack
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            -e HOST_UID="$HOST_UID" \
+            -e HOST_GID="$HOST_GID" \
+            "$ONEAPI_IMAGE" \
+            bash -euo pipefail -c '
+              rm -f /etc/apt/sources.list.d/*oneapi* /etc/apt/sources.list.d/*oneAPI*
+              apt-get update
+              apt-get install -y --no-install-recommends intel-ocloc
+              XEDEEK_PACK_ZEBIN_BIN=/work/target/release/xedeek-pack-zebin \
+                ./scripts/build_zebin_pack.sh --arch acm-g10 --jobs 2 --out dist/xedeek_acm_g10.zebin_pack
+              chown "$HOST_UID:$HOST_GID" dist/xedeek_acm_g10.zebin_pack
+            '
           python3 - <<'PY'
           import re
           import struct

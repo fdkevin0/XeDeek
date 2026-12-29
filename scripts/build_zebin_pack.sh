@@ -118,6 +118,10 @@ ACTIVE_PIDS=()
 (( FAILED == 0 )) || { echo "error: one or more GPU kernel compilations failed" >&2; exit 1; }
 
 mkdir -p "$(dirname "$OUT_PACK")"
-cargo run --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked -p xedeek-gpu --features pack-zstd --bin xedeek-pack-zebin -- \
-  --kernels-dir "$TMP_DIR" --arch "$AOT_TARGET" --out "$OUT_PACK"
+if [[ -n "${XEDEEK_PACK_ZEBIN_BIN:-}" ]]; then
+  "$XEDEEK_PACK_ZEBIN_BIN" --kernels-dir "$TMP_DIR" --arch "$AOT_TARGET" --out "$OUT_PACK"
+else
+  cargo run --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked -p xedeek-gpu --features pack-zstd --bin xedeek-pack-zebin -- \
+    --kernels-dir "$TMP_DIR" --arch "$AOT_TARGET" --out "$OUT_PACK"
+fi
 sha256sum "$OUT_PACK"
