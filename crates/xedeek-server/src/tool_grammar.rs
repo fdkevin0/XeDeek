@@ -37,34 +37,32 @@ fn json_tool_call_schema(name: &str, params: Option<&Value>) -> String {
     schema.to_string()
 }
 
-fn qwen4_param_value_rule(prop: &Value) -> String {
-    let ty = prop.get("type").and_then(Value::as_str);
-    match ty {
-        Some("integer" | "number" | "boolean" | "array" | "object") => {
-            if validate_json_schema(prop).is_ok() {
-                format!("%json {prop}")
-            } else {
-                r"/(?:[^<]|<[^\/])*/".to_owned()
-            }
+// Lazy `suffix` keeps `</parameter>\n` visible in one DFA so a framing `\n` never
+// deadlocks greedy lexing against `</parameter>\n` across split or merged BPE tokens.
+const QWEN4_STR_RULE: &str = r#"qwen4_str[suffix="</parameter>\n"]: /(?s:.*)/"#;
+
+fn qwen4_structured_param_rule(prop: &Value) -> Option<String> {
+    match prop.get("type").and_then(Value::as_str) {
+        Some("integer" | "number" | "boolean" | "array" | "object")
+            if validate_json_schema(prop).is_ok() =>
+        {
+            Some(format!("%json {prop}"))
         }
         Some("string") => {
-            if let Some(vals) = prop.get("enum").and_then(Value::as_array) {
-                let literals: Vec<String> = vals
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(lark_lit)
-                    .collect();
-                if !literals.is_empty() {
-                    return format!("({})", literals.join(" | "));
-                }
-            }
-            r"/(?:[^<]|<[^\/])*/".to_owned()
+            let literals: Vec<String> = prop
+                .get("enum")
+                .and_then(Value::as_array)?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(lark_lit)
+                .collect();
+            (!literals.is_empty()).then(|| format!("({})", literals.join(" | ")))
         }
-        _ => r"/(?:[^<]|<[^\/])*/".to_owned(),
+        _ => None,
     }
 }
 
-fn qwen4_tool_rule(tool: &ToolDef) -> String {
+fn qwen4_tool_rule(tool: &ToolDef) -> (String, bool) {
     let mut out = format!("\"\\n<function={}>\\n\"", escape_lit_inner(&tool.name));
     let Some(props) = tool
         .parameters
@@ -73,9 +71,9 @@ fn qwen4_tool_rule(tool: &ToolDef) -> String {
         .and_then(Value::as_object)
     else {
         out.push_str(
-            r#" ("<parameter=" /[A-Za-z_][A-Za-z0-9_-]*/ ">\n" /(?:[^<]|<[^\/])*/ "\n</parameter>\n")* "</function>\n""#,
+            r#" ("<parameter=" /[A-Za-z_][A-Za-z0-9_-]*/ ">\n" qwen4_str)* "</function>\n""#,
         );
-        return out;
+        return (out, true);
     };
     let required: Vec<&str> = tool
         .parameters
@@ -83,12 +81,15 @@ fn qwen4_tool_rule(tool: &ToolDef) -> String {
         .and_then(|p| p.get("required"))
         .and_then(Value::as_array)
         .map_or_default(|arr| arr.iter().filter_map(Value::as_str).collect());
+    let mut uses_str = false;
     for (k, prop) in props {
-        let val = qwen4_param_value_rule(prop);
-        let clause = format!(
-            "\"<parameter={}>\\n\" {val} \"\\n</parameter>\\n\"",
-            escape_lit_inner(k)
-        );
+        let key = escape_lit_inner(k);
+        let clause = if let Some(val) = qwen4_structured_param_rule(prop) {
+            format!("\"<parameter={key}>\\n\" {val} /\\n?/ \"</parameter>\\n\"")
+        } else {
+            uses_str = true;
+            format!("\"<parameter={key}>\\n\" qwen4_str")
+        };
         if required.contains(&k.as_str()) {
             let _ = write!(out, " {clause}");
         } else {
@@ -96,7 +97,7 @@ fn qwen4_tool_rule(tool: &ToolDef) -> String {
         }
     }
     out.push_str(r#" "</function>\n""#);
-    out
+    (out, uses_str)
 }
 
 fn escape_lit_inner(s: &str) -> String {
@@ -175,8 +176,14 @@ pub(crate) fn build_tool_choice_grammar(
                 lark.push_str("start: call\n");
             }
             let _ = writeln!(lark, "call: {open} ({alt_expr}) {close}");
+            let mut uses_str = false;
             for (i, tool) in selected.iter().enumerate() {
-                let _ = writeln!(lark, "fn_{i}: {}", qwen4_tool_rule(tool));
+                let (rule, tool_uses_str) = qwen4_tool_rule(tool);
+                uses_str |= tool_uses_str;
+                let _ = writeln!(lark, "fn_{i}: {rule}");
+            }
+            if uses_str {
+                let _ = writeln!(lark, "{QWEN4_STR_RULE}");
             }
         }
         ChatProtocol::Inkling => {
@@ -214,4 +221,313 @@ pub(crate) fn build_tool_choice_grammar(
         }
     }
     Some(ResponseFormatMode::LarkGrammar(lark))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xedeek_frontend::tokenizer::{build_byte_level_vocab, ChatStreamParser};
+    use xedeek_runtime::sampler::{StructuredOutputFactory, StructuredOutputMask};
+
+    const QWEN4_EOS: u32 = 302;
+
+    fn qwen4_bpe_tokenizer() -> ModelTokenizer {
+        let specs: &[(&str, u32, bool)] = &[
+            ("<|im_start|>", 301, true),
+            ("<|im_end|>", QWEN4_EOS, true),
+            ("<think>", 303, true),
+            ("</think>", 304, true),
+            ("<tool_call>", 305, true),
+            ("</tool_call>", 306, true),
+            ("<function=get_weather>\n", 310, false),
+            ("<parameter=city>\n", 311, false),
+            ("Tokyo", 312, false),
+            ("</", 313, false),
+            ("parameter>\n", 314, false),
+            ("<parameter=unit>\n", 315, false),
+            ("celsius", 316, false),
+            ("</function>\n", 317, false),
+            ("\n</", 318, false),
+            ("Japan", 319, false),
+            ("<b>", 320, false),
+            ("</b>", 321, false),
+            ("<parameter=count>\n", 322, false),
+            ("42", 323, false),
+            ("<parameter=meta>\n", 324, false),
+            ("{\"a\":1}", 325, false),
+        ];
+        let added: Vec<Value> = specs
+            .iter()
+            .map(|&(c, id, sp)| json!({"id": id, "content": c, "special": sp}))
+            .collect();
+        ModelTokenizer::with_metadata(
+            json!({
+                "version": "2.0",
+                "model": {
+                    "type": "BPE",
+                    "byte_level": true,
+                    "vocab": build_byte_level_vocab(),
+                    "merges": []
+                },
+                "added_tokens": added
+            }),
+            &json!({"tokenizer_class": "Qwen4Tokenizer", "eos_token": "<|im_end|>"}),
+            None,
+        )
+        .expect("qwen4 test tokenizer")
+    }
+
+    fn tok_id(tok: &ModelTokenizer, piece: &str) -> u32 {
+        if let Some(id) = tok.token_to_id(piece) {
+            return u32::try_from(id).expect("non-negative token id");
+        }
+        let ids = tok.bpe().encode(piece).expect("encode single-byte piece");
+        assert_eq!(
+            ids.len(),
+            1,
+            "expected single token for {piece:?}, got {ids:?}"
+        );
+        u32::try_from(ids[0]).expect("non-negative token id")
+    }
+
+    fn is_token_allowed(mask: &StructuredOutputMask, vocab_len: usize, id: u32) -> bool {
+        let mut logits = vec![0.0f32; vocab_len];
+        mask.mask_logits(&mut logits);
+        logits[id as usize].is_finite()
+    }
+
+    fn build_qwen4_mask(
+        tok: &ModelTokenizer,
+        tools: &[ToolDef],
+        choice: &ToolChoice,
+    ) -> StructuredOutputMask {
+        let mode =
+            build_tool_choice_grammar(ChatProtocol::Qwen4, tok, tools, choice).expect("grammar");
+        let factory =
+            StructuredOutputFactory::new(&tok.vocab_pieces(), Some(QWEN4_EOS)).expect("factory");
+        factory
+            .create_mask(&mode)
+            .expect("compile qwen4 grammar")
+            .expect("constrained")
+    }
+
+    fn advance_pieces(
+        tok: &ModelTokenizer,
+        mask: &mut StructuredOutputMask,
+        pieces: &[&str],
+    ) -> Vec<i32> {
+        let mut ids = Vec::with_capacity(pieces.len());
+        for &piece in pieces {
+            let id = tok_id(tok, piece);
+            assert!(
+                mask.advance_token(id),
+                "grammar rejected piece {piece:?} (id={id})"
+            );
+            ids.push(i32::try_from(id).expect("i32 token id"));
+        }
+        ids
+    }
+
+    fn parse_single_qwen4_call(tok: &ModelTokenizer, ids: &[i32]) -> (String, Value) {
+        let mut detok = tok.detokenizer(true);
+        let mut parser = ChatStreamParser::new(ChatProtocol::Qwen4, false, true);
+        let text = parser.decode(&mut detok, ids).expect("decode qwen4 tokens");
+        let mut calls = parser.push(&text).tool_calls;
+        let tail = detok.flush().expect("flush detok");
+        calls.extend(parser.push(&tail).tool_calls);
+        calls.extend(parser.flush().tool_calls);
+        assert_eq!(calls.len(), 1, "decoded text:\n{text}{tail}");
+        let args: Value = serde_json::from_str(&calls[0].arguments).expect("valid args json");
+        (calls[0].name.clone(), args)
+    }
+
+    fn weather_tool(extra_json_props: bool) -> ToolDef {
+        let parameters = if extra_json_props {
+            json!({
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                    "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                    "count": {"type": "integer"},
+                    "meta": {"type": "object", "properties": {"a": {"type": "integer"}}}
+                },
+                "required": ["city", "unit", "count", "meta"]
+            })
+        } else {
+            json!({
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                    "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                },
+                "required": ["city", "unit"]
+            })
+        };
+        ToolDef {
+            name: "get_weather".to_owned(),
+            parameters: Some(parameters),
+        }
+    }
+
+    #[test]
+    fn qwen4_tool_grammar_allows_closing_tag_after_framing_newline() {
+        let tok = qwen4_bpe_tokenizer();
+        let vocab_len = tok.vocab_pieces().len();
+        let tools = [weather_tool(false)];
+        let choice = ToolChoice::Function("get_weather".to_owned());
+        let mut mask = build_qwen4_mask(&tok, &tools, &choice);
+
+        let mut ids = advance_pieces(
+            &tok,
+            &mut mask,
+            &[
+                "<tool_call>",
+                "\n",
+                "<function=get_weather>\n",
+                "<parameter=city>\n",
+                "Tokyo",
+                "\n",
+            ],
+        );
+        // Right after `Tokyo` + `\n`, `</` must be permitted immediately (no second `\n` required),
+        // while prematurely closing `</tool_call>` must remain masked out.
+        assert!(is_token_allowed(&mask, vocab_len, tok_id(&tok, "</")));
+        assert!(!is_token_allowed(
+            &mask,
+            vocab_len,
+            tok_id(&tok, "</tool_call>")
+        ));
+
+        ids.extend(advance_pieces(
+            &tok,
+            &mut mask,
+            &[
+                "</",
+                "parameter>\n",
+                "<parameter=unit>\n",
+                "celsius",
+                "\n",
+                "</",
+                "parameter>\n",
+                "</function>\n",
+                "</tool_call>",
+            ],
+        ));
+        assert!(mask.is_complete());
+        assert!(mask.advance_token(QWEN4_EOS));
+
+        let (name, args) = parse_single_qwen4_call(&tok, &ids);
+        assert_eq!(name, "get_weather");
+        assert_eq!(args, json!({"city": "Tokyo", "unit": "celsius"}));
+    }
+
+    fn assert_qwen4_sequence_parses(
+        tok: &ModelTokenizer,
+        tools: &[ToolDef],
+        choice: &ToolChoice,
+        pieces: &[&str],
+        expected_args: &Value,
+    ) {
+        let mut mask = build_qwen4_mask(tok, tools, choice);
+        let ids = advance_pieces(tok, &mut mask, pieces);
+        assert!(
+            mask.is_complete(),
+            "grammar did not complete for {pieces:?}"
+        );
+        assert!(mask.advance_token(QWEN4_EOS));
+        let (_, args) = parse_single_qwen4_call(tok, &ids);
+        assert_eq!(&args, expected_args);
+    }
+
+    #[test]
+    fn qwen4_tool_grammar_handles_merged_split_multiline_json_and_untyped() {
+        let tok = qwen4_bpe_tokenizer();
+        let choice = ToolChoice::Function("get_weather".to_owned());
+
+        // Merged `\n</` and split `\n` + `</` across string, enum, `%json` integer, and `%json` object.
+        assert_qwen4_sequence_parses(
+            &tok,
+            &[weather_tool(true)],
+            &choice,
+            &[
+                "<tool_call>",
+                "\n",
+                "<function=get_weather>\n",
+                "<parameter=city>\n",
+                "Tokyo",
+                "\n</",
+                "parameter>\n",
+                "<parameter=unit>\n",
+                "celsius",
+                "\n</",
+                "parameter>\n",
+                "<parameter=count>\n",
+                "42",
+                "\n</",
+                "parameter>\n",
+                "<parameter=meta>\n",
+                "{\"a\":1}",
+                "\n",
+                "</",
+                "parameter>\n",
+                "</function>\n",
+                "</tool_call>",
+            ],
+            &json!({"city": "Tokyo", "unit": "celsius", "count": 42, "meta": {"a": 1}}),
+        );
+
+        // Multi-line string with embedded `<b>...</b>` and split `<` + `/` closing tokens.
+        assert_qwen4_sequence_parses(
+            &tok,
+            &[weather_tool(false)],
+            &choice,
+            &[
+                "<tool_call>",
+                "\n",
+                "<function=get_weather>\n",
+                "<parameter=city>\n",
+                "<b>",
+                "Tokyo",
+                "</b>",
+                "\n",
+                "Japan",
+                "\n",
+                "<",
+                "/",
+                "parameter>\n",
+                "<parameter=unit>\n",
+                "celsius",
+                "\n",
+                "<",
+                "/",
+                "parameter>\n",
+                "</function>\n",
+                "</tool_call>",
+            ],
+            &json!({"city": "<b>Tokyo</b>\nJapan", "unit": "celsius"}),
+        );
+
+        // Untyped fallback tool (no `properties` schema).
+        assert_qwen4_sequence_parses(
+            &tok,
+            &[ToolDef {
+                name: "get_weather".to_owned(),
+                parameters: None,
+            }],
+            &choice,
+            &[
+                "<tool_call>",
+                "\n",
+                "<function=get_weather>\n",
+                "<parameter=city>\n",
+                "Tokyo",
+                "\n",
+                "</",
+                "parameter>\n",
+                "</function>\n",
+                "</tool_call>",
+            ],
+            &json!({"city": "Tokyo"}),
+        );
+    }
 }
