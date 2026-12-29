@@ -1,6 +1,9 @@
 //! Cross-quantization (`W4A16G128`, `W4A16G32Asym`, `Q8G128`, `NVFP4_G16`, `F16`) dense linear,
 //! QKV, and Gate+Up+SiLU kernel dispatch helpers and [`LinearWeight`] arena upload.
 
+#[path = "cpu_dense.rs"]
+pub mod cpu_dense;
+
 pub use xedeek_core::WeightQuant;
 
 use xedeek_gpu::{
