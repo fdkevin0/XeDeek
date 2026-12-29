@@ -5,6 +5,7 @@
 
 pub(crate) mod discovery;
 pub(crate) mod fat_binary;
+pub(crate) mod hazard;
 pub(crate) mod pod_abi;
 pub(crate) mod unit;
 pub(crate) mod zebin;

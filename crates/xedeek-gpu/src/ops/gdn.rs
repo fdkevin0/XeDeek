@@ -4,13 +4,14 @@ use crate::attn_ops::AttnGateType;
 use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
+use crate::hazard::{bytes_2d_i32, bytes_i32};
 use crate::hot_kernels::HotKernel;
 use crate::ops_common::{ceil_div, check_gqa_dims, check_grid_u32, resolve_gate};
 use crate::pack::pod_abi::{
     GdnAbConv1dSiluParams, GdnChunkedPrefillParams, GdnRecurrentBatchedParams,
     GdnRestoreReplay36lParams,
 };
-use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
+use crate::{define_args, define_kernel_facade, dispatch_kernel, dispatch_pod, ensure_l0_arg};
 
 define_args! {
     /// Typed arguments for [`GdnKernels::gdn_conv1d_silu`].
@@ -82,13 +83,15 @@ impl GdnKernels<'_> {
             p.channels
         );
         let (has_bias, num_chunks) = (p.conv_bias.is_some(), p.channels / 64);
+        let qkv_bytes = bytes_2d_i32(p.m, p.channels, 2);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnConv1dSilu { has_bias },
             1d(16, ceil_div(num_chunks, 16) as u32),
             [
-                i32: num_chunks, i32: p.channels, opt: p.ring_pos_dev, i32: p.ring_pos_imm,
-                ptr: p.conv_w, if has_bias => { opt: p.conv_bias },
-                ptr: p.conv_state, i32: p.m, ptr: p.qkv_in, ptr: p.qkv_out,
+                i32: num_chunks, i32: p.channels, r_opt: (p.ring_pos_dev, 4), i32: p.ring_pos_imm,
+                r_ptr: p.conv_w, if has_bias => { r_opt: p.conv_bias },
+                rw_ptr: (p.conv_state, bytes_i32(p.channels, 8)), i32: p.m,
+                r_ptr: (p.qkv_in, qkv_bytes), w_ptr: (p.qkv_out, qkv_bytes),
             ],
             signal, wait
         )
@@ -117,14 +120,14 @@ impl GdnKernels<'_> {
         );
         let (has_bias, num_chunks) = (p.conv_bias != 0, p.channels / 64);
         let conv_wgs = ceil_div(num_chunks, 16);
-        let mut params = *p;
-        params.num_chunks = num_chunks;
-        params.pad = 0;
-        dispatch_kernel!(
+        let params = GdnAbConv1dSiluParams {
+            num_chunks,
+            pad: 0,
+            ..*p
+        };
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::GdnAbConv1dSiluFused { m_idx: (m - 1) as usize, has_bias },
-            1d(16, (p.num_v_heads + conv_wgs) as u32),
-            [pod_struct: &params],
-            signal, wait
+            1d(16, (p.num_v_heads + conv_wgs) as u32), &params, signal, wait
         )
     }
 
@@ -152,12 +155,7 @@ impl GdnKernels<'_> {
         } else {
             (HotKernel::GdnRecurrentBatched { gate_idx }, 32u32)
         };
-        dispatch_kernel!(
-            self.0, sink, hot: key,
-            2d((local_x, 1), (1, p.num_v_heads as u32)),
-            [pod_struct: &params],
-            signal, wait
-        )
+        dispatch_pod!(self.0, sink, hot: key, 2d((local_x, 1), (1, p.num_v_heads as u32)), &params, signal, wait)
     }
 
     /// Launch fused `M=2` zero-copy ping-pong GDN recurrent step (`p.rec_src` -> `S_1`, `p.rec_dst` -> `S_2`).
@@ -174,11 +172,9 @@ impl GdnKernels<'_> {
             gdn_dims("gdn_recurrent_m2_pingpong", 1, p.num_v_heads, num_k_heads)?;
         let (has_gate, gate_idx) = resolve_gate((p.z != 0).then_some(p.z), gate_type);
         let params = finalize_recurrent_params(p, p.rec_dst, 2, has_gate, kv_ratio, q_dim, v_dim);
-        dispatch_kernel!(
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::GdnRecurrentM2PingPong { gate_idx },
-            2d((32, 1), (1, p.num_v_heads as u32)),
-            [pod_struct: &params],
-            signal, wait
+            2d((32, 1), (1, p.num_v_heads as u32)), &params, signal, wait
         )
     }
 
@@ -205,11 +201,9 @@ impl GdnKernels<'_> {
         )?;
         let (has_gate, gate_idx) = resolve_gate((p.z != 0).then_some(p.z), gate_type);
         let params = finalize_recurrent_params(p, p.rec_dst, p.m, has_gate, kv_ratio, q_dim, v_dim);
-        dispatch_kernel!(
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::GdnRecurrentBatchedPingPong { gate_idx },
-            2d((32, 1), (1, p.num_v_heads as u32)),
-            [pod_struct: &params],
-            signal, wait
+            2d((32, 1), (1, p.num_v_heads as u32)), &params, signal, wait
         )
     }
 
@@ -246,9 +240,12 @@ impl GdnKernels<'_> {
             return Ok(());
         }
         let num_wgs = check_grid_u32("gdn_state_copy", total_chunks.div_ceil(32))?;
+        let (conv_b, rec_b) = (conv_chunks * 256, rec_chunks * 256);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnStateCopy, 1d(32, num_wgs),
-            [u64: total_chunks, u64: conv_chunks, opt: src_conv, opt: dst_conv, opt: src_rec, opt: dst_rec],
+            [u64: total_chunks, u64: conv_chunks,
+             r_opt: (src_conv, conv_b), w_opt: (dst_conv, conv_b),
+             r_opt: (src_rec, rec_b), w_opt: (dst_rec, rec_b)],
             signal, wait
         )
     }
@@ -308,11 +305,9 @@ impl GdnKernels<'_> {
         params.slot_src2 = slot_src[2];
         params.slot_src3 = slot_src[3];
         params.pad = 0;
-        dispatch_kernel!(
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::GdnRestoreAndReplay36l,
-            2d((16, 1), (1, (num_layers * p.num_v_heads) as u32)),
-            [pod_struct: &params],
-            signal, wait
+            2d((16, 1), (1, (num_layers * p.num_v_heads) as u32)), &params, signal, wait
         )
     }
 
@@ -338,16 +333,33 @@ impl GdnKernels<'_> {
         params.total_heads = total_heads;
         params.kv_ratio = kv_ratio;
         params.pad = 0;
+        let v_bytes = (p.m as u64).saturating_mul(v_dim).saturating_mul(2);
+        let qkv_bytes = (p.m as u64)
+            .saturating_mul(params.qkv_stride)
+            .saturating_mul(2);
+        let rec_bytes = bytes_i32(p.num_v_heads, 128 * 128 * 4);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnChunkedPrefillStageA { gate_idx },
             2d((32, 1), (1, (p.num_v_heads * 2) as u32)),
-            [pod_struct: &params]
+            [pod_struct_raw: &params,
+             acc_r: (params.qkv_conv, qkv_bytes, "qkv_conv"),
+             acc_r: (params.a, bytes_2d_i32(p.m, p.num_v_heads, 2), "a"),
+             acc_r: (params.b, bytes_2d_i32(p.m, p.num_v_heads, 2), "b"),
+             acc_r: (params.a_log, bytes_i32(p.num_v_heads, 4), "a_log"),
+             acc_r: (params.dt_bias, bytes_i32(p.num_v_heads, 4), "dt_bias"),
+             acc_rw: (params.rec_state, rec_bytes, "rec_state"),
+             acc_w: (params.out, v_bytes, "out")]
         )?;
+        sink.append_barrier()?;
         let num_wgs = check_grid_u32("gdn_chunked_prefill", total_heads.div_ceil(16))?;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnChunkedPrefillStageB { gate_idx },
             1d(16, num_wgs),
-            [pod_struct: &params]
+            [pod_struct_raw: &params,
+             acc_r: (params.qkv_conv, qkv_bytes, "qkv_conv"),
+             acc_r: (params.z, v_bytes, "z"),
+             acc_r: (params.norm_w, 512, "norm_w"),
+             acc_rw: (params.out, v_bytes, "out")]
         )
     }
 
@@ -376,16 +388,17 @@ impl GdnKernels<'_> {
         let mut off = 0i32;
         while off < m {
             let cm = (m - off).min(8);
+            let ab = bytes_2d_i32(cm, num_v_heads, 2);
             dispatch_kernel!(
                 self.0, sink,
                 hot: HotKernel::GdnAbProjF16 { cm_idx: (cm - 1) as usize, k40: k_local == 40 },
                 2d((k_local as u32, 1), (1, num_v_heads as u32)),
-                [i32: hidden, ptr: wa, ptr: wb,
+                [i32: hidden, r_ptr: wa, r_ptr: wb,
                  if k_local == 40 => { i32: hidden / 32 },
-                 ptr: x + (off as u64) * (hidden as u64) * 2,
+                 r_ptr: (x + (off as u64) * (hidden as u64) * 2, bytes_2d_i32(cm, hidden, 2)),
                  if cm > 1 => { i32: num_v_heads },
-                 ptr: out_a + (off as u64) * (num_v_heads as u64) * 2,
-                 ptr: out_b + (off as u64) * (num_v_heads as u64) * 2]
+                 w_ptr: (out_a + (off as u64) * (num_v_heads as u64) * 2, ab),
+                 w_ptr: (out_b + (off as u64) * (num_v_heads as u64) * 2, ab)]
             )?;
             off += cm;
         }

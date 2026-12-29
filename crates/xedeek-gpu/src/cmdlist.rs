@@ -1145,6 +1145,11 @@ fn with_sync_events<F>(
 where
     F: FnOnce(ze_event_handle_t, u32, *mut ze_event_handle_t) -> ze_result_t,
 {
+    if signal.is_some_and(Event::is_synthetic) || wait.iter().any(|e| e.is_synthetic()) {
+        return Err(L0Error::InvalidArgument(format!(
+            "{api_name}: synthetic Event cannot be submitted to a live GPU command list"
+        )));
+    }
     let mut wait_raw: Vec<ze_event_handle_t> = wait.iter().map(|e| e.raw()).collect();
     let (n_wait, p_wait) = if wait_raw.is_empty() {
         (0, ptr::null_mut())

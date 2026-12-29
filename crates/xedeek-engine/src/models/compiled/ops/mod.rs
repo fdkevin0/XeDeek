@@ -312,6 +312,7 @@ fn dispatch_final_norm<S: ComputeSink + ?Sized>(
         (r_src, ctx.norm_weights[norm as usize], r_dst, r_m),
     )?;
     if all && ctx.pad_k > h && m > 1 {
+        sink.append_barrier()?;
         pad_rows(
             ctx,
             sink,
@@ -454,10 +455,14 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
                 m,
                 ctx.dhc_exec.use_planar_qkv,
             )?;
+            sink.append_barrier()?;
             let st = qsa::qsa_row_strides(ctx.cfg);
             let (iters, rows) = ctx.batch.iters_per_m();
             let kv_q = ctx.kv.kv_quant();
             for bi in 0..iters {
+                if bi > 0 {
+                    sink.append_barrier()?;
+                }
                 let (slot, pos) = ctx.batch.slot_pos_at(bi);
                 let addrs = qsa::qsa_row_addrs(st, ctx.ws, has_gate, None, bi);
                 let kv = ctx.kv.resolve(ctx.state_arena, qsa_idx as usize, slot)?;
@@ -482,6 +487,7 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
                     (has_idx, ctx.dhc_exec.use_split_gqa || iters > 1),
                 )?;
             }
+            sink.append_barrier()?;
             let attn_hc = ctx.dhc_hc[l][0];
             let fuse = dhc::dhc_mixer_fuses_hc(ctx.cfg, &ctx.layers[l], ctx.dhc_exec.allow_fuse_hc);
             dhc::dispatch_linear_or_hc_inject(
@@ -522,6 +528,7 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
         } => {
             sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
             res_add(ctx, sink, acc, addend)?;
+            sink.append_barrier()?;
             ctx_rmsnorm(
                 ctx,
                 sink,
@@ -581,6 +588,7 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
             sink.set_profile_tag(OP_TAG_ATTN_GQA);
             let (dq, dr) = (ws_slot(ws, qkv), ws_slot(ws, q_rot));
             attn::dispatch_qkv_proj(ctx, sink, (layer, ws_slot(ws, src), dq))?;
+            sink.append_barrier()?;
             attn::dispatch_kv_write(ctx, sink, (layer, kv_idx, dq, dr, swa_ring_cap))
         }
         FusedOp::GqaAttention {

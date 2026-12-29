@@ -87,6 +87,7 @@ pub(crate) fn dispatch_resident_split_mxfp4<S: ComputeSink + ?Sized>(
             active_ids: sc.d_hot_ids.addr(), active_wts: sc.d_hot_wts.addr(), num_active: tk,
             hidden: latent, inter: inter, residual_add: None, w4_split_k: 0);
         dispatch_moe_gu_m1(ctx.catalog, sink, &m1)?;
+        sink.append_barrier()?;
         dispatch_moe_dn_m1(ctx.catalog, sink, &m1, None)?;
     } else {
         let (g, mg) = (
@@ -155,7 +156,10 @@ pub(crate) fn dispatch_moe<S: ComputeSink + ?Sized>(
     let (d_norm, d_res) = (ws_slot(ctx.ws, src), ws_slot(ctx.ws, acc));
     match backend {
         CompiledBackend::Live(rt, ..) => dispatch_router(ctx, rt.compute()?, &mw, d_norm, router)?,
-        CompiledBackend::Sink(s, _) => dispatch_router(ctx, *s, &mw, d_norm, router)?,
+        CompiledBackend::Sink(s, _) => {
+            dispatch_router(ctx, *s, &mw, d_norm, router)?;
+            s.append_barrier()?;
+        }
     }
     let sc = compiled_moe_scratch(ctx.ws);
     let step = args!(RoutedStep; moe_idx: moe_idx as usize, m: m, hot: &mw.experts, sc: &sc, d_norm: d_norm, d_res: d_res, pass: ctx.moe_pass);
@@ -233,6 +237,7 @@ pub(crate) fn dispatch_dense_relu2<S: ComputeSink + ?Sized>(
     let (x_in, y_out) = (ws_slot(&ws, src), ws_slot(&ws, dst));
     sink.set_profile_tag(OP_TAG_DENSE_MLP);
     ctx_linear(ctx, sink, &w1, (x_in, ws.d_moe_mid))?;
+    sink.append_barrier()?;
     NemoChonkKernels::new(ctx.catalog).clamped_relu2_inplace(
         sink,
         ws.d_moe_mid.addr(),
@@ -241,6 +246,7 @@ pub(crate) fn dispatch_dense_relu2<S: ComputeSink + ?Sized>(
         None,
         &[],
     )?;
+    sink.append_barrier()?;
     ctx_linear(ctx, sink, &w2, (ws.d_moe_mid, y_out))
 }
 
@@ -273,6 +279,7 @@ pub(crate) fn dispatch_latent_shared_raw<S: ComputeSink + ?Sized>(
     let (ws, m_i32) = (*env.ws, m as i32);
     sink.set_profile_tag(OP_TAG_SHARED_EXPERT);
     env.lin(sink, &moe.shared_w1, (x_in, ws.d_moe_mid), m_i32)?;
+    sink.append_barrier()?;
     NemoChonkKernels::new(env.catalog).clamped_relu2_inplace(
         sink,
         ws.d_moe_mid.addr(),
@@ -281,6 +288,7 @@ pub(crate) fn dispatch_latent_shared_raw<S: ComputeSink + ?Sized>(
         None,
         &[],
     )?;
+    sink.append_barrier()?;
     env.lin(sink, &moe.shared_w2, (ws.d_moe_mid, y_out), m_i32)
 }
 
@@ -305,6 +313,7 @@ pub(crate) fn dispatch_latent_finish_post<S: ComputeSink + ?Sized>(
         latent,
         env.cfg.rms_norm_eps,
     )?;
+    sink.append_barrier()?;
     sink.set_profile_tag(OP_TAG_MOE_W4_DN);
     env.lin(sink, &moe.up_proj, (ws.d_wide_in, y_out), m_i32)
 }
@@ -358,6 +367,7 @@ pub(crate) fn dispatch_latent_moe_finish<S: ComputeSink + ?Sized>(
             dispatch_latent_finish_post(&mut env, rt.compute()?, &moe, (latent_src, y_out, m))?;
         }
         CompiledBackend::Sink(s, _) => {
+            s.append_barrier()?;
             dispatch_latent_finish_post(&mut env, *s, &moe, (latent_src, y_out, m))?;
         }
     }

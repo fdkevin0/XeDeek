@@ -2,12 +2,13 @@
 
 use crate::catalog::ComputeSink;
 use crate::error::L0Result;
+use crate::hazard::bytes_2d_i32;
 use crate::hot_kernels::HotKernel;
 use crate::pack::pod_abi::{
     Dflash2FusedConvFinishRmsnormParams, Dflash2FusedQkvBidirAttnParams,
     Dflash2FusedRmsnormConvPrepParams, Dflash2KvAppendParams, Dflash2RmsnormF32ToF16Params,
 };
-use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
+use crate::{define_args, define_kernel_facade, dispatch_kernel, dispatch_pod, ensure_l0_arg};
 
 const DFLASH2_HEAD_DIM: i32 = 128;
 const DFLASH2_CONV_GROUP: i32 = 16;
@@ -97,14 +98,13 @@ impl Dflash2Kernels<'_> {
             p.m,
             p.n_kv_heads
         );
-        let mut params = *p;
-        params.kv_dim = p.n_kv_heads * DFLASH2_HEAD_DIM;
-        params.ring_mask = power_of_two_mask(p.kv_ring_cap);
-        params.pad = 0;
-        dispatch_kernel!(
-            self.0, sink, hot: HotKernel::Dflash2KvAppend, 2d((1, 1), (p.n_kv_heads as u32, p.m as u32)),
-            [pod_struct: &params]
-        )
+        let params = Dflash2KvAppendParams {
+            kv_dim: p.n_kv_heads * DFLASH2_HEAD_DIM,
+            ring_mask: power_of_two_mask(p.kv_ring_cap),
+            pad: 0,
+            ..*p
+        };
+        dispatch_pod!(self.0, sink, hot: HotKernel::Dflash2KvAppend, 2d((1, 1), (p.n_kv_heads as u32, p.m as u32)), &params)
     }
 
     /// FP32 residual -> FP16 RMSNorm (`launch_dflash2_rmsnorm_f32_to_f16_fast`).
@@ -120,13 +120,12 @@ impl Dflash2Kernels<'_> {
             p.hidden
         );
         let (idx, threads) = dflash2_rms_tier(p.hidden);
-        let mut params = *p;
-        params.chunks = p.hidden / 64;
-        params.inv_hidden = 1.0 / (p.hidden as f32);
-        dispatch_kernel!(
-            self.0, sink, hot: HotKernel::Dflash2RmsnormF32ToF16 { idx }, 2d((threads, 1), (1, m as u32)),
-            [pod_struct: &params]
-        )
+        let params = Dflash2RmsnormF32ToF16Params {
+            chunks: p.hidden / 64,
+            inv_hidden: 1.0 / (p.hidden as f32),
+            ..*p
+        };
+        dispatch_pod!(self.0, sink, hot: HotKernel::Dflash2RmsnormF32ToF16 { idx }, 2d((threads, 1), (1, m as u32)), &params)
     }
 
     /// Fused dynamic conv kernel projection + causal 2-tap conv prepare (`side=0`, `block_size <= 8`).
@@ -137,12 +136,14 @@ impl Dflash2Kernels<'_> {
     ) -> L0Result<()> {
         let (num_groups, ng_tiles) =
             conv_grid(p.block_size, p.hidden, "dflash2_fused_conv_proj_prep")?;
+        let act = bytes_2d_i32(p.block_size, p.hidden, 2);
         dispatch_kernel!(
             self.0, sink,
             hot: HotKernel::Dflash2FusedConvProjPrep { b_idx: (p.block_size - 1) as usize },
             1d(32, 3 * ng_tiles),
-            [i32: ng_tiles, i32: p.hidden, i32: p.hidden / 128, ptr: p.conv_proj_w, ptr: p.norm_x,
-             ptr: p.conv_proj_s, i32: num_groups, ptr: p.out_delta_kernels, ptr: p.conv_base, ptr: p.out_conv_f16]
+            [i32: ng_tiles, i32: p.hidden, i32: p.hidden / 128, r_ptr: p.conv_proj_w,
+             r_ptr: (p.norm_x, act), r_ptr: p.conv_proj_s, i32: num_groups,
+             w_ptr: p.out_delta_kernels, r_ptr: p.conv_base, w_ptr: (p.out_conv_f16, act)]
         )
     }
 
@@ -180,6 +181,7 @@ impl Dflash2Kernels<'_> {
                 },
                 block_size,
             )?;
+            sink.append_barrier()?;
             return self.dflash2_fused_conv_proj_prep(
                 sink,
                 &Dflash2FusedConvProjPrepArgs {
@@ -203,11 +205,9 @@ impl Dflash2Kernels<'_> {
         params.num_groups = num_groups;
         params.write_norm = u32::from(p.out_norm_f16 != 0);
         params.inv_hidden = 1.0 / (p.hidden as f32);
-        dispatch_kernel!(
-            self.0, sink,
-            hot: HotKernel::Dflash2FusedRmsnormConvPrep { b_idx: (block_size - 1) as usize },
-            1d(32, 3 * ng_tiles),
-            [pod_struct: &params]
+        dispatch_pod!(
+            self.0, sink, hot: HotKernel::Dflash2FusedRmsnormConvPrep { b_idx: (block_size - 1) as usize },
+            1d(32, 3 * ng_tiles), &params
         )
     }
 
@@ -244,10 +244,9 @@ impl Dflash2Kernels<'_> {
         params.causal_block = u32::from(p.causal_block != 0);
         params.inv_sqrt_d = 1.0f32 / (DFLASH2_HEAD_DIM as f32).sqrt();
         params.pad = 0;
-        dispatch_kernel!(
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::Dflash2FusedQkvBidirAttnDev,
-            2d((16, 1), (p.block_size as u32, p.n_heads as u32)),
-            [pod_struct: &params]
+            2d((16, 1), (p.block_size as u32, p.n_heads as u32)), &params
         )
     }
 
@@ -281,10 +280,9 @@ impl Dflash2Kernels<'_> {
         params.chunks64 = p.hidden / 64;
         params.norm_rows = eff_norm_rows;
         params.inv_hidden = 1.0 / (p.hidden as f32);
-        dispatch_kernel!(
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::Dflash2FusedConvFinishRmsnorm { idx, has_conv },
-            2d((threads, 1), (1, p.block_size as u32)),
-            [pod_struct: &params]
+            2d((threads, 1), (1, p.block_size as u32)), &params
         )
     }
 
@@ -300,15 +298,21 @@ impl Dflash2Kernels<'_> {
             p.block_size,
             p.vocab
         );
+        let logit_eb = if p.is_f16 { 2 } else { 4 };
+        let sc_bytes = bytes_2d_i32(p.block_size, DFLASH2_TOPK_BLOCKS as i32 * DFLASH2_TOPK, 4);
+        let out_bytes = bytes_2d_i32(p.block_size, DFLASH2_TOPK, 4);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Dflash2TopkCandidatesStage1 { is_f16: p.is_f16 },
             2d((16, 1), (DFLASH2_TOPK_BLOCKS, p.block_size as u32)),
-            [ptr: p.logits, i32: p.vocab, ptr: p.scratch_vals, ptr: p.scratch_ids]
+            [r_ptr: (p.logits, bytes_2d_i32(p.block_size, p.vocab, logit_eb)), i32: p.vocab,
+             w_ptr: (p.scratch_vals, sc_bytes), w_ptr: (p.scratch_ids, sc_bytes)]
         )?;
+        sink.append_barrier()?;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Dflash2TopkCandidatesStage2 { is_f16: p.is_f16 },
             2d((16, 1), (1, p.block_size as u32)),
-            [ptr: p.scratch_vals, ptr: p.scratch_ids, opt: p.draft_vocab_map, ptr: p.out_vals, ptr: p.out_ids]
+            [r_ptr: (p.scratch_vals, sc_bytes), r_ptr: (p.scratch_ids, sc_bytes),
+             r_opt: p.draft_vocab_map, w_ptr: (p.out_vals, out_bytes), w_ptr: (p.out_ids, out_bytes)]
         )
     }
 
@@ -326,7 +330,9 @@ impl Dflash2Kernels<'_> {
         );
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Dflash2SelectorGates, 1d(16, (p.rank + 15) / 16),
-            [i32: p.rank, ptr: p.h_proj, i32: p.hidden, i32: p.steps, ptr: p.final_hidden, ptr: p.out_gates]
+            [i32: p.rank, r_ptr: p.h_proj, i32: p.hidden, i32: p.steps,
+             r_ptr: (p.final_hidden, bytes_2d_i32(p.steps, p.hidden, 2)),
+             w_ptr: (p.out_gates, bytes_2d_i32(p.steps, p.rank, 4))]
         )
     }
 }

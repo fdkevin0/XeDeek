@@ -3,16 +3,18 @@
 use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
+use crate::hazard::bytes_2d_i32;
 use crate::hot_kernels::HotKernel;
 use crate::moe_ops::{MoeDownReduceArgs, MoeKernels};
 use crate::ops_common::{
-    ceil_div, check_moe_dims, check_moe_grouped_dims, wg_tiles_slm, SplitKPolicy,
+    ceil_div, check_moe_dims, check_moe_grouped_dims, finalize_moe_grp_dn, finalize_moe_grp_gu,
+    finalize_moe_m1_dn, finalize_moe_m1_gu, wg_tiles_slm, SplitKPolicy,
 };
 use crate::pack::pod_abi::{
     MoeDownSconvResParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
     MoeM1DownAccumParams, MoeM1GateUpParams, Nvfp4DpasPrefillParams,
 };
-use crate::{define_kernel_facade, dispatch_kernel, ensure_l0_arg};
+use crate::{define_kernel_facade, dispatch_kernel, dispatch_pod, ensure_l0_arg};
 
 define_kernel_facade!(
     /// Zero-cost borrowed facade for native `NVFP4_G16` dense linear and MoE expert kernels.
@@ -43,6 +45,7 @@ impl Nvfp4Kernels<'_> {
             "NVFP4_G16 requires m>0, n>0 (n%16==0), k>0 (k%64==0); got m={m}, n={n}, k={k}"
         );
         let (num_n_tiles, num_k_blocks) = (n / 16, k / 64);
+        let (xb, yb) = (bytes_2d_i32(m, k, 2), bytes_2d_i32(m, n, 2));
         if m == 1 {
             let sk = SplitKPolicy::linear_nvfp4(n, k, 16);
             let sk_idx = HotKernel::w4a16_sk_idx(sk).unwrap_or(0);
@@ -51,8 +54,8 @@ impl Nvfp4Kernels<'_> {
                 self.0, sink, hot: HotKernel::Nvfp4GemvSlm { sk_idx },
                 1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
                 [
-                    i32: num_k_blocks, i32: num_n_tiles, ptr: x, ptr: qweight, ptr: scales,
-                    f32: global_scale, opt: residual_add, ptr: y,
+                    i32: num_k_blocks, i32: num_n_tiles, r_ptr: (x, xb), r_ptr: qweight, r_ptr: scales,
+                    f32: global_scale, r_opt: (residual_add, yb), w_ptr: (y, yb),
                 ],
                 signal, wait
             );
@@ -65,8 +68,8 @@ impl Nvfp4Kernels<'_> {
                 self.0, sink, hot: HotKernel::Nvfp4DpasVerify { m_idx: (m - 2) as usize, sk_idx },
                 1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
                 [
-                    i32: num_k_blocks, i32: num_n_tiles, ptr: scales, ptr: qweight, ptr: x,
-                    i32: k, f32: global_scale, opt: residual_add, i32: n, ptr: y,
+                    i32: num_k_blocks, i32: num_n_tiles, r_ptr: scales, r_ptr: qweight, r_ptr: (x, xb),
+                    i32: k, f32: global_scale, r_opt: (residual_add, yb), i32: n, w_ptr: (y, yb),
                 ],
                 signal, wait
             );
@@ -84,11 +87,9 @@ impl Nvfp4Kernels<'_> {
             num_k_blocks,
             global_scale,
         };
-        dispatch_kernel!(
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::Nvfp4DpasPrefill,
-            2d((16, 1), (ceil_div(num_n_tiles, 16) as u32, ceil_div(m, 8) as u32)),
-            [pod_struct: &params],
-            signal, wait
+            2d((16, 1), (ceil_div(num_n_tiles, 16) as u32, ceil_div(m, 8) as u32)), &params, signal, wait
         )
     }
 
@@ -107,28 +108,24 @@ impl Nvfp4Kernels<'_> {
         let num_kb = hidden / 64;
         let sk = SplitKPolicy::moe_gu_nvfp4(num_kb, split_k);
         let softcap = p.act_p0 > 0.0 || p.act_p1 > 0.0;
-        let sk_idx = HotKernel::moe_gu_sk_idx(sk).unwrap_or(0);
-        let wg_tiles = if sk == 1 { 32 } else { 16 / sk };
-        let (num_tiles, total_tiles) = (p.inter / 16, num_active * (p.inter / 16));
-        let mut params = *p;
-        params.experts_bias = 0;
-        params.expert_bias_stride = 0;
-        params.expert_qw_stride = ((2 * p.inter) as u64) * (hidden as u64) / 8;
-        params.expert_sc_stride = ((2 * p.inter) as u64) * ((hidden / 16) as u64);
-        params.num_tiles = num_tiles;
-        params.total_tiles = total_tiles;
-        params.num_k_groups = num_kb;
-        params.padded_k_groups = 0;
-        if !softcap {
-            params.act_p0 = 0.0;
-            params.act_p1 = 0.0;
-        }
-        params.pad = 0;
-        dispatch_kernel!(
+        let (sk_idx, wg_tiles) = (
+            HotKernel::moe_gu_sk_idx(sk).unwrap_or(0),
+            if sk == 1 { 32 } else { 16 / sk },
+        );
+        let params = finalize_moe_m1_gu(
+            p,
+            num_active,
+            ((2 * p.inter) as u64) * (hidden as u64) / 8,
+            ((2 * p.inter) as u64) * ((hidden / 16) as u64),
+            num_kb,
+            0,
+            false,
+            true,
+            Some(softcap),
+        );
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::MoeNvfp4GateUpSwiglu { sk_idx, softcap },
-            1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
-            [pod_struct: &params],
-            signal, wait
+            1d((wg_tiles * sk) as u32, ceil_div(params.total_tiles, wg_tiles) as u32), &params, signal, wait
         )
     }
 
@@ -144,18 +141,18 @@ impl Nvfp4Kernels<'_> {
         check_moe_dims("moe_nvfp4_down_accum", p.num_active, p.hidden, p.inter, 64)?;
         let (num_kb, sk, sk_idx, wg_tiles, num_n_tiles) =
             nvfp4_down_geometry(p.hidden, p.inter, split_k);
-        let mut params = *p;
-        params.experts_bias = 0;
-        params.expert_qw_stride = (p.hidden as u64) * (p.inter as u64) / 8;
-        params.expert_sc_stride = (p.hidden as u64) * ((p.inter / 16) as u64);
-        params.num_k_groups = num_kb;
-        params.padded_k_groups = 0;
-        params.num_n_tiles = num_n_tiles;
-        dispatch_kernel!(
+        let params = finalize_moe_m1_dn(
+            p,
+            (p.hidden as u64) * (p.inter as u64) / 8,
+            (p.hidden as u64) * ((p.inter / 16) as u64),
+            num_kb,
+            0,
+            false,
+            true,
+        );
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::MoeNvfp4DownAccum { sk_idx },
-            1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [pod_struct: &params],
-            signal, wait
+            1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32), &params, signal, wait
         )
     }
 
@@ -177,16 +174,16 @@ impl Nvfp4Kernels<'_> {
         )?;
         let (num_kb, sk, sk_idx, wg_tiles, num_n_tiles) =
             nvfp4_down_geometry(p.hidden, p.inter, split_k);
-        let mut params = *p;
-        params.expert_qw_stride = (p.hidden as u64) * (p.inter as u64) / 8;
-        params.expert_sc_stride = (p.hidden as u64) * ((p.inter / 16) as u64);
-        params.num_k_groups = num_kb;
-        params.num_n_tiles = num_n_tiles;
-        dispatch_kernel!(
+        let params = MoeDownSconvResParams {
+            expert_qw_stride: (p.hidden as u64) * (p.inter as u64) / 8,
+            expert_sc_stride: (p.hidden as u64) * ((p.inter / 16) as u64),
+            num_k_groups: num_kb,
+            num_n_tiles,
+            ..*p
+        };
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::MoeNvfp4DownSconvRes { sk_idx },
-            1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [pod_struct: &params],
-            signal, wait
+            1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32), &params, signal, wait
         )
     }
 
@@ -206,29 +203,23 @@ impl Nvfp4Kernels<'_> {
             p.hidden,
             64,
         )?;
-        let softcap = p.act_p0 > 0.0 || p.act_p1 > 0.0;
-        let num_tiles = p.inter / 16;
-        let wgs_per_group = ceil_div(num_tiles, 16);
-        let mut params = *p;
-        params.experts_bias = 0;
-        params.expert_bias_stride = 0;
-        params.expert_qw_stride = ((2 * p.inter) as u64) * (p.hidden as u64) / 8;
-        params.expert_sc_stride = ((2 * p.inter) as u64) * ((p.hidden / 16) as u64);
-        params.wgs_per_group = wgs_per_group;
-        params.m_chunks = 1;
-        params.k_merge = 0;
-        params.num_tiles = num_tiles;
-        params.num_k_groups = p.hidden / 64;
-        params.padded_k_groups = 0;
-        if !softcap {
-            params.act_p0 = 0.0;
-            params.act_p1 = 0.0;
-        }
-        dispatch_kernel!(
+        let (softcap, wgs_per_group) =
+            (p.act_p0 > 0.0 || p.act_p1 > 0.0, ceil_div(p.inter / 16, 16));
+        let params = finalize_moe_grp_gu(
+            p,
+            ((2 * p.inter) as u64) * (p.hidden as u64) / 8,
+            ((2 * p.inter) as u64) * ((p.hidden / 16) as u64),
+            wgs_per_group,
+            0,
+            p.hidden / 64,
+            0,
+            false,
+            true,
+            Some(softcap),
+        );
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::MoeNvfp4GateUpSwigluGrouped { softcap },
-            1d(16, (p.num_groups * wgs_per_group) as u32),
-            [pod_struct: &params],
-            signal, wait
+            1d(16, (p.num_groups * wgs_per_group) as u32), &params, signal, wait
         )
     }
 
@@ -248,23 +239,21 @@ impl Nvfp4Kernels<'_> {
             p.inter,
             64,
         )?;
-        let num_n_tiles = p.hidden / 16;
-        let wgs_per_group = ceil_div(num_n_tiles, 16);
-        let mut params = *p;
-        params.experts_bias = 0;
-        params.expert_qw_stride = (p.hidden as u64) * (p.inter as u64) / 8;
-        params.expert_sc_stride = (p.hidden as u64) * ((p.inter / 16) as u64);
-        params.wgs_per_group = wgs_per_group;
-        params.m_chunks = 1;
-        params.k_merge = 0;
-        params.num_n_tiles = num_n_tiles;
-        params.num_k_groups = p.inter / 64;
-        params.padded_k_groups = 0;
-        dispatch_kernel!(
+        let wgs_per_group = ceil_div(p.hidden / 16, 16);
+        let params = finalize_moe_grp_dn(
+            p,
+            (p.hidden as u64) * (p.inter as u64) / 8,
+            (p.hidden as u64) * ((p.inter / 16) as u64),
+            wgs_per_group,
+            0,
+            p.inter / 64,
+            0,
+            false,
+            true,
+        );
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::MoeNvfp4DownGroupedStage1,
-            1d(16, (p.num_groups * wgs_per_group) as u32),
-            [pod_struct: &params],
-            signal, wait
+            1d(16, (p.num_groups * wgs_per_group) as u32), &params, signal, wait
         )
     }
 
@@ -284,6 +273,7 @@ impl Nvfp4Kernels<'_> {
             s2.top_k
         );
         self.moe_nvfp4_down_grouped_stage1(sink, s1, None, wait)?;
+        sink.append_barrier()?;
         MoeKernels::new(self.0).moe_w4a16_down_reduce_stage2(sink, s2, signal, &[])
     }
 }

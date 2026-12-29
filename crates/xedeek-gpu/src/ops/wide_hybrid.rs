@@ -5,10 +5,11 @@
 use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
+use crate::hazard::{bytes_2d_i32, bytes_i32};
 use crate::hot_kernels::HotKernel;
 use crate::ops_common::ceil_div;
 use crate::pack::pod_abi::{DsaMqa256FwdParams, NemoChonkGdpStepParams, NemoChonkRouterParams};
-use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
+use crate::{define_args, define_kernel_facade, dispatch_kernel, dispatch_pod, ensure_l0_arg};
 
 define_args! {
     /// Typed arguments for [`NemoChonkKernels::wide_res_read_rmsnorm`].
@@ -95,7 +96,7 @@ impl NemoChonkKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::NemoChonkClampedRelu2Inplace,
             1d(16, ceil_div(n_chunks, 16) as u32),
-            [i32: n_chunks, ptr: x, f32: clamp_scale],
+            [i32: n_chunks, rw_ptr: (x, bytes_i32(n, 2)), f32: clamp_scale],
             signal, wait
         )
     }
@@ -124,7 +125,9 @@ impl NemoChonkKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::NemoChonkWideResInit,
             2d((16, 1), (ceil_div(dim_chunks, 16) as u32, m as u32)),
-            [i32: dim_chunks, i32: dim, i32: num_streams, ptr: emb, ptr: streams],
+            [i32: dim_chunks, i32: dim, i32: num_streams,
+             r_ptr: (emb, bytes_2d_i32(m, dim, 2)),
+             w_ptr: (streams, bytes_2d_i32(m, num_streams * dim, 4))],
             signal, wait
         )
     }
@@ -148,7 +151,8 @@ impl NemoChonkKernels<'_> {
             self.0, sink, hot: HotKernel::NemoChonkWideResReadRmsnorm,
             1d(64, p.m as u32),
             [
-                ptr: p.streams, ptr: p.read_w, ptr: p.norm_w, ptr: p.out,
+                r_ptr: (p.streams, bytes_2d_i32(p.m, 3 * p.dim, 4)), r_ptr: (p.read_w, 12),
+                r_ptr: (p.norm_w, bytes_i32(p.dim, 4)), w_ptr: (p.out, bytes_2d_i32(p.m, p.dim, 2)),
                 i32: p.dim, i32: chunks, f32: 1.0f32 / (p.dim as f32), f32: p.eps,
             ],
             signal, wait
@@ -170,12 +174,13 @@ impl NemoChonkKernels<'_> {
             p.dim
         );
         let dim_chunks = p.dim / 64;
+        let ub = bytes_2d_i32(p.m, p.dim, 2);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::NemoChonkWideResWrite,
             2d((16, 1), (ceil_div(dim_chunks, 16) as u32, p.m as u32)),
             [
-                i32: dim_chunks, i32: p.dim, ptr: p.streams, ptr: p.u, opt: p.extra,
-                ptr: p.ret_w, ptr: p.write_w,
+                i32: dim_chunks, i32: p.dim, rw_ptr: (p.streams, bytes_2d_i32(p.m, 3 * p.dim, 4)),
+                r_ptr: (p.u, ub), r_opt: (p.extra, ub), r_ptr: (p.ret_w, 12), r_ptr: (p.write_w, 12),
             ],
             signal, wait
         )
@@ -202,16 +207,13 @@ impl NemoChonkKernels<'_> {
             p.top_k,
             p.hidden
         );
-        let mut params = *p;
-        params.num_c32 = p.hidden / 32;
-        params.bias_in_score_space = u32::from(p.bias_in_score_space != 0);
-        params.pad = 0;
-        dispatch_kernel!(
-            self.0, sink, hot: HotKernel::NemoChonkRouterTopk,
-            1d(32, p.m as u32),
-            [pod_struct: &params],
-            signal, wait
-        )
+        let params = NemoChonkRouterParams {
+            num_c32: p.hidden / 32,
+            bias_in_score_space: u32::from(p.bias_in_score_space != 0),
+            pad: 0,
+            ..*p
+        };
+        dispatch_pod!(self.0, sink, hot: HotKernel::NemoChonkRouterTopk, 1d(32, p.m as u32), &params, signal, wait)
     }
 
     /// NemoChonk GDP Householder=3 recurrence (`d_k=128, d_v=64, R=3`) + gated per-head RMSNorm.
@@ -228,15 +230,12 @@ impl NemoChonkKernels<'_> {
             p.m,
             p.n_heads
         );
-        let mut params = *p;
-        params.qkv_stride = p.n_heads * 704;
-        params.dbg_stride = p.n_heads * 68;
-        dispatch_kernel!(
-            self.0, sink, hot: HotKernel::NemoChonkGdpStep,
-            1d(32, p.n_heads as u32),
-            [pod_struct: &params],
-            signal, wait
-        )
+        let params = NemoChonkGdpStepParams {
+            qkv_stride: p.n_heads * 704,
+            dbg_stride: p.n_heads * 68,
+            ..*p
+        };
+        dispatch_pod!(self.0, sink, hot: HotKernel::NemoChonkGdpStep, 1d(32, p.n_heads as u32), &params, signal, wait)
     }
 
     /// Exact FP32-accum LayerNorm with weight + bias (`dim % 64 == 0`, `dim <= 4096`).
@@ -253,12 +252,12 @@ impl NemoChonkKernels<'_> {
             p.m,
             p.dim
         );
-        let chunks = p.dim / 64;
+        let (chunks, ab, wb) = (p.dim / 64, bytes_2d_i32(p.m, p.dim, 2), bytes_i32(p.dim, 4));
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::NemoChonkLayerNormF16,
             1d(64, p.m as u32),
             [
-                ptr: p.x, ptr: p.w, ptr: p.b, ptr: p.out,
+                r_ptr: (p.x, ab), r_ptr: (p.w, wb), r_ptr: (p.b, wb), w_ptr: (p.out, ab),
                 i32: p.dim, i32: chunks, f32: 1.0f32 / (p.dim as f32), f32: p.eps,
             ],
             signal, wait
@@ -292,7 +291,7 @@ impl NemoChonkKernels<'_> {
             self.0, sink, hot: HotKernel::NemoChonkDsaKvScatter,
             1d(16, p.m as u32),
             [
-                ptr: p.qkv_in, ptr: p.k_cache, ptr: p.v_cache,
+                r_ptr: (p.qkv_in, bytes_2d_i32(p.m, p.qkv_stride, 2)), w_ptr: p.k_cache, w_ptr: p.v_cache,
                 i32: p.q_dim, i32: p.head_dim, i32: p.qkv_stride, i32: p.start_pos,
             ],
             signal, wait
@@ -325,7 +324,9 @@ impl NemoChonkKernels<'_> {
             self.0, sink, hot: HotKernel::NemoChonkDsaIndexerScores,
             2d((16, 1), (ceil_div(p.kv_len, 16) as u32, p.q_len as u32)),
             [
-                ptr: p.iq, ptr: p.ik_cache, ptr: p.iw, ptr: p.scores_out,
+                r_ptr: (p.iq, bytes_2d_i32(p.q_len, 512, 2)), r_ptr: p.ik_cache,
+                r_ptr: (p.iw, bytes_2d_i32(p.q_len, p.iw_stride, 2)),
+                w_ptr: (p.scores_out, bytes_2d_i32(p.q_len, p.score_stride, 4)),
                 i32: p.kv_len, i32: p.start_pos, i32: p.score_stride,
                 i32: p.iw_stride, f32: p.inv_sqrt_hd,
             ],
@@ -357,7 +358,9 @@ impl NemoChonkKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::NemoChonkDsaRadixTopk,
             1d(32, q_len as u32),
-            [ptr: scores, ptr: out_ids, i32: start_pos, i32: score_stride, i32: topk],
+            [r_ptr: (scores, bytes_2d_i32(q_len, score_stride, 4)),
+             w_ptr: (out_ids, bytes_2d_i32(q_len, topk, 4)),
+             i32: start_pos, i32: score_stride, i32: topk],
             signal, wait
         )
     }
@@ -385,13 +388,10 @@ impl NemoChonkKernels<'_> {
             p.n_heads,
             p.num_splits
         );
-        let mut params = *p;
-        params.pad = 0;
-        dispatch_kernel!(
+        let params = DsaMqa256FwdParams { pad: 0, ..*p };
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::NemoChonkDsaMqa256Fwd,
-            2d((16, 1), (p.num_splits as u32, p.q_len as u32)),
-            [pod_struct: &params],
-            signal, wait
+            2d((16, 1), (p.num_splits as u32, p.q_len as u32)), &params, signal, wait
         )
     }
 
@@ -419,7 +419,8 @@ impl NemoChonkKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::NemoChonkDsaMqa256SplitReduce,
             2d((16, 1), (n_heads as u32, q_len as u32)),
-            [ptr: partial_o, ptr: partial_ml, ptr: out, i32: n_heads, i32: num_splits],
+            [r_ptr: partial_o, r_ptr: partial_ml, w_ptr: (out, bytes_2d_i32(q_len, n_heads * 256, 2)),
+             i32: n_heads, i32: num_splits],
             signal, wait
         )
     }

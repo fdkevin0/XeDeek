@@ -3,10 +3,11 @@
 use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
+use crate::hazard::bytes_2d_i32;
 use crate::hot_kernels::HotKernel;
 use crate::ops_common::{ceil_div, clamp_split_k_pow2, wg_tiles_slm, SplitKPolicy};
 use crate::pack::pod_abi::{FusedGateUpSiluPrefillSlmParams, W4a16G32AsymLinearParams};
-use crate::{define_kernel_facade, dispatch_kernel, ensure_l0_arg};
+use crate::{define_kernel_facade, dispatch_kernel, dispatch_pod, ensure_l0_arg};
 
 define_kernel_facade!(
     /// Zero-cost borrowed facade for `W4A16_G32_ASYM` dense linear and fused gate+up SwiGLU kernels.
@@ -37,6 +38,7 @@ impl W4a16G32AsymKernels<'_> {
     ) -> L0Result<()> {
         validate_w4a16_g32_asym_dims("w4a16_g32_asym_linear", m, n, k)?;
         let (num_n_tiles, active_kg, padded_kg) = (n / 16, k / 32, padded_k_groups(k));
+        let (xb, yb) = (bytes_2d_i32(m, k, 2), bytes_2d_i32(m, n, 2));
         if m == 1 {
             let sk = SplitKPolicy::linear_w4a16_g32_asym(n, k, 16);
             let sk_idx = HotKernel::w4a16_sk_idx(sk).unwrap_or(0);
@@ -45,8 +47,8 @@ impl W4a16G32AsymKernels<'_> {
                 self.0, sink, hot: HotKernel::W4a16G32AsymGemvSlm { sk_idx },
                 1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
                 [
-                    i32: active_kg, i32: padded_kg, i32: num_n_tiles, ptr: x, ptr: qweight,
-                    ptr: scale_min, opt: residual_add, ptr: y,
+                    i32: active_kg, i32: padded_kg, i32: num_n_tiles, r_ptr: (x, xb), r_ptr: qweight,
+                    r_ptr: scale_min, r_opt: (residual_add, yb), w_ptr: (y, yb),
                 ],
                 signal, wait
             );
@@ -59,8 +61,8 @@ impl W4a16G32AsymKernels<'_> {
                 self.0, sink, hot: HotKernel::W4a16G32AsymDpasVerify { m_idx: (m - 2) as usize, sk_idx },
                 1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
                 [
-                    i32: active_kg, i32: padded_kg, i32: num_n_tiles, ptr: x, i32: k,
-                    ptr: qweight, ptr: scale_min, opt: residual_add, i32: n, ptr: y,
+                    i32: active_kg, i32: padded_kg, i32: num_n_tiles, r_ptr: (x, xb), i32: k,
+                    r_ptr: qweight, r_ptr: scale_min, r_opt: (residual_add, yb), i32: n, w_ptr: (y, yb),
                 ],
                 signal, wait
             );
@@ -84,18 +86,14 @@ impl W4a16G32AsymKernels<'_> {
             let (num_m_wgs, num_n_wgs) = (ceil_div(m, 128), ceil_div(num_n_tiles, 8));
             params.num_m_wgs = num_m_wgs;
             params.num_n_wgs = num_n_wgs;
-            return dispatch_kernel!(
+            return dispatch_pod!(
                 self.0, sink, hot: HotKernel::W4a16G32AsymDpasPrefillSlm,
-                1d(32, (num_m_wgs * num_n_wgs) as u32),
-                [pod_struct: &params],
-                signal, wait
+                1d(32, (num_m_wgs * num_n_wgs) as u32), &params, signal, wait
             );
         }
-        dispatch_kernel!(
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::W4a16G32AsymDpasPrefillSmall,
-            2d((16, 1), (ceil_div(num_n_tiles, 16) as u32, ceil_div(m, 8) as u32)),
-            [pod_struct: &params],
-            signal, wait
+            2d((16, 1), (ceil_div(num_n_tiles, 16) as u32, ceil_div(m, 8) as u32)), &params, signal, wait
         )
     }
 
@@ -116,6 +114,7 @@ impl W4a16G32AsymKernels<'_> {
     ) -> L0Result<()> {
         validate_w4a16_g32_asym_dims("w4a16_g32_asym_fused_gate_up_silu", m, inter, hidden)?;
         let (num_tiles, active_kg, padded_kg) = (inter / 16, hidden / 32, padded_k_groups(hidden));
+        let (xb, ob) = (bytes_2d_i32(m, hidden, 2), bytes_2d_i32(m, inter, 2));
         if m == 1 {
             let desired = if inter <= 512 && active_kg >= 16 {
                 16
@@ -129,8 +128,8 @@ impl W4a16G32AsymKernels<'_> {
                 self.0, sink, hot: HotKernel::W4a16G32AsymGateUpSiluM1 { sk_idx },
                 1d((wg_tiles * sk) as u32, ceil_div(num_tiles, wg_tiles) as u32),
                 [
-                    i32: active_kg, i32: padded_kg, i32: num_tiles, ptr: x,
-                    ptr: qw_interleaved, ptr: sm_interleaved, ptr: out_mid,
+                    i32: active_kg, i32: padded_kg, i32: num_tiles, r_ptr: (x, xb),
+                    r_ptr: qw_interleaved, r_ptr: sm_interleaved, w_ptr: (out_mid, ob),
                 ],
                 signal, wait
             );
@@ -143,8 +142,8 @@ impl W4a16G32AsymKernels<'_> {
                 self.0, sink, hot: HotKernel::W4a16G32AsymGateUpSiluVerify { m_idx: (m - 2) as usize, sk_idx },
                 1d((wg_tiles * sk) as u32, ceil_div(num_tiles, wg_tiles) as u32),
                 [
-                    i32: active_kg, i32: padded_kg, i32: num_tiles, ptr: x, i32: hidden,
-                    ptr: qw_interleaved, ptr: sm_interleaved, i32: inter, ptr: out_mid,
+                    i32: active_kg, i32: padded_kg, i32: num_tiles, r_ptr: (x, xb), i32: hidden,
+                    r_ptr: qw_interleaved, r_ptr: sm_interleaved, i32: inter, w_ptr: (out_mid, ob),
                 ],
                 signal, wait
             );
@@ -165,19 +164,17 @@ impl W4a16G32AsymKernels<'_> {
                 num_m_wgs,
                 num_n_wgs,
             };
-            return dispatch_kernel!(
+            return dispatch_pod!(
                 self.0, sink, hot: HotKernel::W4a16G32AsymGateUpSiluPrefillSlm,
-                1d(16, (num_m_wgs * num_n_wgs) as u32),
-                [pod_struct: &params],
-                signal, wait
+                1d(16, (num_m_wgs * num_n_wgs) as u32), &params, signal, wait
             );
         }
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::W4a16G32AsymGateUpSiluPrefillSmall,
             2d((16, 1), (ceil_div(num_tiles, 16) as u32, ceil_div(m, 8) as u32)),
             [
-                i32: num_tiles, i32: m, i32: active_kg, i32: padded_kg, i32: hidden, ptr: x,
-                ptr: qw_interleaved, ptr: sm_interleaved, i32: inter, ptr: out_mid,
+                i32: num_tiles, i32: m, i32: active_kg, i32: padded_kg, i32: hidden, r_ptr: (x, xb),
+                r_ptr: qw_interleaved, r_ptr: sm_interleaved, i32: inter, w_ptr: (out_mid, ob),
             ],
             signal, wait
         )

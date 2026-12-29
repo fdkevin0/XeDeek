@@ -74,11 +74,13 @@ pub(crate) fn run_dsa_kv_and_indexer_k<S: ComputeSink + ?Sized>(
     );
     let (qd, ws) = (nh * hd, *env.ws);
     env.lin(sink, &dsa.wqkv, (x_in, ws.d_qkv), m)?;
+    sink.append_barrier()?;
     let nc = NemoChonkKernels::new(env.catalog);
     let scatter = args!(DsaKvScatterArgs; qkv_in: ws.d_qkv.addr(), k_cache: k_cache.addr(),
         v_cache: v_cache.addr(), m: m, q_dim: qd, head_dim: hd, qkv_stride: qd + 2 * hd, start_pos: pos_start);
     nc.dsa_kv_scatter(sink, &scatter, None, &[])?;
     env.lin(sink, &dsa.idx_wk, (x_in, ws.d_idx_k_raw), m)?;
+    sink.append_barrier()?;
     let ik_dst = ik_cache
         .offset_bytes((pos_start as usize) * (id as usize) * 2)
         .addr();
@@ -109,13 +111,16 @@ fn run_dsa_indexer_topk<S: ComputeSink + ?Sized>(
     let ln = args!(LayerNormF16Args; x: x_in.addr(), w: dsa.idx_q_norm_w.addr(),
         b: dsa.idx_q_norm_b.addr(), out: ws.d_idx_q_norm.addr(), m: m, dim: dim, eps: nc_cfg.dsa_idx_norm_eps);
     nc.layernorm_f16(sink, &ln, None, &[])?;
+    sink.append_barrier()?;
     env.lin(sink, &dsa.idx_wq_b, (ws.d_idx_q_norm, ws.d_idx_q), m)?;
     env.lin(sink, &dsa.idx_weights_proj, (x_in, ws.d_idx_w), m)?;
+    sink.append_barrier()?;
     let sc = args!(DsaIndexerScoresArgs; iq: ws.d_idx_q.addr(), ik_cache: ik_cache.addr(),
         iw: ws.d_idx_w.addr(), scores_out: ws.d_idx_scores.addr(), q_len: m, kv_len: total_len,
         start_pos: pos_start, score_stride: total_len, iw_stride: (ih as usize).next_multiple_of(16) as i32,
         inv_sqrt_hd: ((ih * id) as f32).sqrt().recip());
     nc.dsa_indexer_scores(sink, &sc, None, &[])?;
+    sink.append_barrier()?;
     nc.dsa_radix_topk(
         sink,
         ws.d_idx_scores.addr(),
@@ -139,7 +144,11 @@ pub(crate) fn run_dsa_mixer<S: ComputeSink + ?Sized>(
     (x_in, y_out, m, pos_start): (DevSlice, DevSlice, i32, i32),
 ) -> Result<(), EngineError> {
     run_dsa_kv_and_indexer_k(env, sink, dsa, caches, (x_in, m, pos_start))?;
+    sink.append_barrier()?;
     let topk_ptr = run_dsa_indexer_topk(env, sink, dsa, caches[2], (x_in, m, pos_start))?;
+    if topk_ptr != 0 {
+        sink.append_barrier()?;
+    }
     let (nh, hd, dsa_topk, ws) = (
         env.cfg.num_attention_heads as i32,
         env.cfg.head_dim as i32,
@@ -161,6 +170,7 @@ pub(crate) fn run_dsa_mixer<S: ComputeSink + ?Sized>(
         n_heads = nh, num_splits = splits, scale = (hd as f32).sqrt().recip());
     nc.dsa_mqa256_fwd(sink, &p, None, &[])?;
     if splits > 1 {
+        sink.append_barrier()?;
         nc.dsa_mqa256_split_reduce(
             sink,
             ws.d_mla_part_o.addr(),
@@ -173,6 +183,7 @@ pub(crate) fn run_dsa_mixer<S: ComputeSink + ?Sized>(
             &[],
         )?;
     }
+    sink.append_barrier()?;
     env.lin(sink, &dsa.wo, (ws.d_attn_out, y_out), m)
 }
 

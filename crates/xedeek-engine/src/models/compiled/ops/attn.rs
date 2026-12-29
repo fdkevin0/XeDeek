@@ -124,6 +124,9 @@ pub(crate) fn dispatch_kv_write<S: ComputeSink + ?Sized>(
         q_rot.checked_addr(ctx.ws_arena, m * qd * 2)?,
     );
     for i in 0..iters {
+        if i > 0 {
+            sink.append_barrier()?;
+        }
         let (slot, pos) = ctx.batch.slot_pos_at(i);
         let kv = ctx.kv.resolve(ctx.state_arena, kv_idx as usize, slot)?;
         let (cos_a, sin_a) = ctx.addrs.rope_addrs_for_slot(slot);
@@ -198,6 +201,9 @@ pub(crate) fn dispatch_gqa<S: ComputeSink + ?Sized>(
         AttnGateType::None
     };
     for i in 0..iters {
+        if i > 0 {
+            sink.append_barrier()?;
+        }
         let (slot, pos) = ctx.batch.slot_pos_at(i);
         let kv = ctx.kv.resolve(ctx.state_arena, kv_idx as usize, slot)?;
         let sp = w == 0

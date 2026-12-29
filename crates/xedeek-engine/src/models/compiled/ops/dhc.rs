@@ -187,8 +187,10 @@ pub(crate) fn dispatch_dynamic_hc_input<S: ComputeSink + ?Sized>(
         eps,
         m,
     )?;
+    sink.append_barrier()?;
     dhc.down
         .linear_f16(cat, sink, w_arena, ws_arena, (normed, mid), m)?;
+    sink.append_barrier()?;
     misc.dhc_silu_pad(
         sink,
         mid.addr(),
@@ -197,8 +199,10 @@ pub(crate) fn dispatch_dynamic_hc_input<S: ComputeSink + ?Sized>(
         dhc.up_k_pad,
         m,
     )?;
+    sink.append_barrier()?;
     dhc.up
         .linear_f16(cat, sink, w_arena, ws_arena, (mid_pad, gate), m)?;
+    sink.append_barrier()?;
     Ok(misc.dhc_gated_mix(sink, gate.addr(), normed.addr(), out_mixed.addr(), h, m)?)
 }
 
@@ -245,6 +249,7 @@ pub(crate) fn dispatch_hc_input_norm<S: ComputeSink + ?Sized>(
             res.map(|_| xhc_t),
         )?;
     }
+    sink.append_barrier()?;
     crate::causal_target::rmsnorm_f16_typed(
         cat,
         sink,
@@ -425,6 +430,7 @@ pub(crate) fn dispatch_resident_dhc_moe<S: ComputeSink + ?Sized>(
         allow_fused,
     )?;
     if ok && step.hc_plan.is_none() {
+        sink.append_barrier()?;
         dispatch_inject_moe_residual(
             (cat, cfg.hidden_size as usize, ws),
             sink,

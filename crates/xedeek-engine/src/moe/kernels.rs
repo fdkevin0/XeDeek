@@ -93,6 +93,9 @@ impl SharedExpertWeights {
             )?;
         }
         if !skip_dn {
+            if !skip_gu {
+                sink.append_barrier()?;
+            }
             let io = (s.io.shared_mid, s.io.shared_out);
             self.dn.linear_f16(cat, sink, w_arena, ws_arena, io, m)?;
         }
@@ -839,6 +842,7 @@ pub(crate) fn dispatch_shared_and_hot_packed<S: ComputeSink + ?Sized>(
         };
         sink.set_profile_tag(OP_TAG_MOE_W3_GU);
         dispatch_moe_gu_m1(cat, sink, &d)?;
+        sink.append_barrier()?;
         sink.set_profile_tag(OP_TAG_MOE_W4_DN);
         let Some(p) = s.hc_plan else {
             return Ok(dispatch_moe_dn_m1(cat, sink, &d, None)?);
@@ -864,11 +868,14 @@ pub(crate) fn dispatch_shared_and_hot_packed<S: ComputeSink + ?Sized>(
             pa + BATCH_ROUTED_WTS_OFF as u64,
             Some(pa + BATCH_ROUTED_KEFF_OFF as u64),
         );
-        build_batch_hot_meta_dev(cat, sink, r, d_slot_row, dm, (s.m, tk))?
+        let m = build_batch_hot_meta_dev(cat, sink, r, d_slot_row, dm, (s.m, tk))?;
+        sink.append_barrier()?;
+        m
     };
     let d = make_grouped_moe_dispatch(s.cfg, s.quants, s.hot_addrs, meta, s.io.grouped_io(), s.m);
     sink.set_profile_tag(OP_TAG_MOE_W3_GU);
     dispatch_moe_gu_grouped(cat, sink, &d)?;
+    sink.append_barrier()?;
     sink.set_profile_tag(OP_TAG_MOE_W4_DN);
     let Some(p) = s.hc_plan else {
         return Ok(dispatch_moe_dn_grouped(cat, sink, &d, None)?);
@@ -907,6 +914,7 @@ pub(crate) fn dispatch_resident_packed_moe<S: ComputeSink + ?Sized>(
         RouterTarget::M1(s.io.routed_pack, s.io.hot_pack, true, allow_fused)
     };
     let (fused_gu, fm) = Router512Dispatch::dispatch_routed(ctx.0, sink, s, d_slot_row, target)?;
+    sink.append_barrier()?;
     if is_small {
         let bm = ba.map(|(p, d)| (p, d, fm));
         dispatch_shared_and_hot_packed(ctx, sink, s, d_slot_row, (true, fused_gu), bm)?;
@@ -932,6 +940,7 @@ pub(crate) fn dispatch_resident_packed_moe<S: ComputeSink + ?Sized>(
     let Some(meta) = meta else {
         return Ok(false);
     };
+    sink.append_barrier()?;
     let d = make_grouped_moe_dispatch(s.cfg, s.quants, s.hot_addrs, meta, s.io.grouped_io(), s.m);
     dispatch_grouped_moe_pair(cat, sink, &d, None)?;
     Ok(true)
@@ -945,6 +954,7 @@ pub(crate) fn dispatch_m1_moe_pair<S: ComputeSink + ?Sized>(
     signal: Option<&Event>,
 ) -> L0Result<()> {
     dispatch_moe_gu_m1(cat, sink, d)?;
+    sink.append_barrier()?;
     dispatch_moe_dn_m1(cat, sink, d, signal)
 }
 
@@ -956,6 +966,7 @@ pub(crate) fn dispatch_grouped_moe_pair<S: ComputeSink + ?Sized>(
     signal: Option<&Event>,
 ) -> L0Result<()> {
     dispatch_moe_gu_grouped(cat, sink, d)?;
+    sink.append_barrier()?;
     dispatch_moe_dn_grouped(cat, sink, d, signal)
 }
 

@@ -792,6 +792,7 @@ fn gpu_argmax_top1_prob_f32_validates_two_stage_launch_and_schema() {
 
     misc.gpu_argmax_top1_prob_f32(&mut fx.sink, &p1, None, &[])
         .unwrap();
+    xedeek_gpu::ComputeSink::append_barrier(&mut fx.sink).unwrap();
     misc.gpu_argmax_top1_prob_f32(&mut fx.sink, &p4, None, &[])
         .unwrap();
 

@@ -124,8 +124,12 @@ pub(crate) fn dispatch_ple_gpu_kernels<S: ComputeSink + ?Sized>(
         (ws.ple_emb, ws.ple_val),
         count as i32,
     )?;
+    sink.append_barrier()?;
     let misc = MiscKernels::new(cat);
     for i in 0..count {
+        if i > 0 {
+            sink.append_barrier()?;
+        }
         let p = xedeek_gpu::RealPleGateConvAddParams {
             ple_key: ws.ple_key.offset_bytes(i * 8 * h).addr(),
             ple_val: ws.ple_val.offset_bytes(i * 2 * h).addr(),

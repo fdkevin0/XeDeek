@@ -3,15 +3,16 @@
 use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
+use crate::hazard::{bytes_2d_i32, bytes_i32};
 use crate::hot_kernels::HotKernel;
 use crate::memory::typed_buf::{DevBufMut, DevBufRef};
 use crate::module::{GroupCount, GroupSize};
 use crate::ops_common::{ceil_div, check_grid_u32};
 use crate::pack::pod_abi::{
-    Dhc4NormDownSiluParams, Eagle3DualRmsnormConcatParams, GpuArgmaxTop1ProbParams,
-    RealPleGateConvAddParams,
+    ArgmaxTop1ProbResult, Dhc4NormDownSiluParams, Eagle3DualRmsnormConcatParams,
+    GpuArgmaxTop1ProbParams, RealPleGateConvAddParams,
 };
-use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
+use crate::{define_args, define_kernel_facade, dispatch_kernel, dispatch_pod, ensure_l0_arg};
 
 /// Weight quantization format for Dynamic Hyper-Connections (`dhc4_fused_*`) projections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,10 +123,9 @@ impl MiscKernels<'_> {
         params.do_inject = u32::from(do_inject);
         params.inv_h = 1.0f32 / (hidden as f32);
         params.pad = 0;
-        dispatch_kernel!(
+        dispatch_pod!(
             self.0, sink, hot: key, 1d((4 * st) as u32, (num_down_tiles + role2_wgs) as u32),
-            [pod_struct: &params],
-            signal, wait
+            &params, signal, wait
         )
     }
 
@@ -166,13 +166,18 @@ impl MiscKernels<'_> {
             1
         };
         let num_h_tiles = hidden / 16;
+        let (mid_b, hc_b, out_b) = (
+            bytes_2d_i32(m, up_k_pad, 2),
+            bytes_2d_i32(m, 4 * hidden, 2),
+            bytes_2d_i32(m, hidden, 2),
+        );
         dispatch_kernel!(
             self.0, sink, hot: key, 1d((wg_h_tiles * 4 * split_k) as u32, (num_h_tiles / wg_h_tiles) as u32),
             [
                 i32: num_h_tiles, i32: num_k_groups, i32: hidden,
-                if m == 1 => { ptr: p.mid_pad, ptr: p.up_w },
-                if m != 1 => { ptr: p.up_w, ptr: p.mid_pad, i32: up_k_pad },
-                ptr: p.up_s, ptr: p.hc_normed, ptr: p.out_mixed,
+                if m == 1 => { r_ptr: (p.mid_pad, mid_b), r_ptr: p.up_w },
+                if m != 1 => { r_ptr: p.up_w, r_ptr: (p.mid_pad, mid_b), i32: up_k_pad },
+                r_ptr: p.up_s, r_ptr: (p.hc_normed, hc_b), w_ptr: (p.out_mixed, out_b),
             ],
             signal, wait
         )
@@ -216,6 +221,7 @@ impl MiscKernels<'_> {
             m: p.m,
         };
         self.dhc4_fused_norm_down_silu(sink, p.format, &k1, p.m, None, wait)?;
+        sink.append_barrier()?;
         self.dhc4_fused_up_gated_mix(sink, &k2, signal, &[])
     }
 
@@ -454,14 +460,21 @@ impl MiscKernels<'_> {
             (1..=16).contains(&m) && vocab >= 32_768 && (vocab % 64) == 0 && logits.is_multiple_of(64),
             "gpu_argmax_f16_2stage requires 1<=m<=16, vocab>=32768 && %64==0, 64B logits (got m={m}, vocab={vocab})"
         );
+        let (log_b, sc_b, out_b) = (
+            bytes_2d_i32(m, vocab, 2),
+            bytes_2d_i32(m, 32, 4),
+            bytes_i32(m, 4),
+        );
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GpuArgmaxF16Stage1, 2d((16, 1), (32, m as u32)),
-            [ptr: logits, i32: vocab, ptr: scratch_vals, ptr: scratch_idxs],
+            [r_ptr: (logits, log_b), i32: vocab, w_ptr: (scratch_vals, sc_b), w_ptr: (scratch_idxs, sc_b)],
             None, wait
         )?;
+        sink.append_barrier()?;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GpuArgmaxF16Stage2, 1d(16, 1),
-            [i32: m, ptr: scratch_vals, ptr: scratch_idxs, i32: vocab, ptr: out_token_ids, opt: draft_vocab_map],
+            [i32: m, r_ptr: (scratch_vals, sc_b), r_ptr: (scratch_idxs, sc_b), i32: vocab,
+             w_ptr: (out_token_ids, out_b), r_opt: draft_vocab_map],
             signal, &[]
         )
     }
@@ -488,7 +501,8 @@ impl MiscKernels<'_> {
         );
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GpuArgmaxF32Single, 2d((64, 1), (1, m as u32)),
-            [ptr: logits, i32: vocab, ptr: out_token_ids, opt: draft_vocab_map],
+            [r_ptr: (logits, bytes_2d_i32(m, vocab, 4)), i32: vocab,
+             w_ptr: (out_token_ids, bytes_i32(m, 4)), r_opt: draft_vocab_map],
             signal, wait
         )
     }
@@ -519,14 +533,21 @@ impl MiscKernels<'_> {
                 && (m == 1 || (vocab % 16) == 0),
             "gpu_argmax_f32_2stage requires 1<=m<=16, vocab>=32768, 64B logits (and vocab%16==0 for m>1) (got m={m}, vocab={vocab})"
         );
+        let (log_b, sc_b, out_b) = (
+            bytes_2d_i32(m, vocab, 4),
+            bytes_2d_i32(m, 32, 4),
+            bytes_i32(m, 4),
+        );
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GpuArgmaxF32Stage1, 2d((16, 1), (32, m as u32)),
-            [ptr: logits, i32: vocab, ptr: scratch_vals, ptr: scratch_idxs],
+            [r_ptr: (logits, log_b), i32: vocab, w_ptr: (scratch_vals, sc_b), w_ptr: (scratch_idxs, sc_b)],
             None, wait
         )?;
+        sink.append_barrier()?;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GpuArgmaxF32Stage2, 1d(16, 1),
-            [i32: m, ptr: scratch_vals, ptr: scratch_idxs, i32: vocab, ptr: out_token_ids, opt: draft_vocab_map],
+            [i32: m, r_ptr: (scratch_vals, sc_b), r_ptr: (scratch_idxs, sc_b), i32: vocab,
+             w_ptr: (out_token_ids, out_b), r_opt: draft_vocab_map],
             signal, &[]
         )
     }
@@ -561,16 +582,26 @@ impl MiscKernels<'_> {
             p.m,
             p.vocab
         );
+        let sc_b = bytes_2d_i32(p.m, 32, 4);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GpuArgmaxTop1ProbF32Stage1,
             2d((32, 1), (32, p.m as u32)),
-            [pod_struct: p],
+            [pod_struct_raw: p,
+             acc_r: (p.logits, bytes_2d_i32(p.m, p.vocab, 4), "logits"),
+             acc_w: (p.scratch_vals, sc_b, "scratch_vals"),
+             acc_w: (p.scratch_idxs, sc_b, "scratch_idxs"),
+             acc_w: (p.scratch_sums, sc_b, "scratch_sums")],
             None, wait
         )?;
+        sink.append_barrier()?;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GpuArgmaxTop1ProbF32Stage2,
             1d(16, 1),
-            [pod_struct: p],
+            [pod_struct_raw: p,
+             acc_r: (p.scratch_vals, sc_b, "scratch_vals"),
+             acc_r: (p.scratch_idxs, sc_b, "scratch_idxs"),
+             acc_r: (p.scratch_sums, sc_b, "scratch_sums"),
+             acc_w: (p.out_results, bytes_i32(p.m, ArgmaxTop1ProbResult::BYTE_SIZE as u64), "out_results")],
             signal, &[]
         )
     }
@@ -595,9 +626,11 @@ impl MiscKernels<'_> {
             (1..=16).contains(&m) && vocab >= 64 && (vocab % 64) == 0,
             "gpu_topk64_logits_f16 requires 1<=m<=16, vocab>=64 && %64==0 (got m={m}, vocab={vocab})"
         );
+        let tk_b = bytes_2d_i32(m, 64, 4);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GpuTopk64LogitsF16, 2d((64, 1), (1, m as u32)),
-            [ptr: d_logits_f16, i32: vocab, ptr: d_topk_vals, ptr: d_topk_ids],
+            [r_ptr: (d_logits_f16, bytes_2d_i32(m, vocab, 2)), i32: vocab,
+             w_ptr: (d_topk_vals, tk_b), w_ptr: (d_topk_ids, tk_b)],
             signal, wait
         )
     }
@@ -622,9 +655,11 @@ impl MiscKernels<'_> {
             (1..=16).contains(&m) && vocab >= 64,
             "gpu_topk64_logits_f32 requires 1<=m<=16, vocab>=64 (got m={m}, vocab={vocab})"
         );
+        let tk_b = bytes_2d_i32(m, 64, 4);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GpuTopk64LogitsF32, 2d((64, 1), (1, m as u32)),
-            [ptr: d_logits_f32, i32: vocab, ptr: d_topk_vals, ptr: d_topk_ids],
+            [r_ptr: (d_logits_f32, bytes_2d_i32(m, vocab, 4)), i32: vocab,
+             w_ptr: (d_topk_vals, tk_b), w_ptr: (d_topk_ids, tk_b)],
             signal, wait
         )
     }
@@ -642,19 +677,20 @@ impl MiscKernels<'_> {
         if n_elems == 0 {
             return Ok(());
         }
+        let (src_b, dst_b) = (n_elems.saturating_mul(2), n_elems.saturating_mul(4));
         if n_elems.is_multiple_of(8) {
             let n_vec = n_elems / 8;
             let num_wgs = check_grid_u32("f16_to_f32", n_vec.div_ceil(256))?;
             return dispatch_kernel!(
                 self.0, sink, hot: HotKernel::F16ToF32Vec8, 1d(256, num_wgs),
-                [u64: n_vec, ptr: dst, ptr: src],
+                [u64: n_vec, w_ptr: (dst, dst_b), r_ptr: (src, src_b)],
                 signal, wait
             );
         }
         let num_wgs = check_grid_u32("f16_to_f32", n_elems)?;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::F16ToF32Scalar, 1d(1, num_wgs),
-            [ptr: dst, ptr: src],
+            [w_ptr: (dst, dst_b), r_ptr: (src, src_b)],
             signal, wait
         )
     }
@@ -684,7 +720,8 @@ impl MiscKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::CaptureAuxSlice,
             2d((8, 1), (ceil_div(chunks, 8) as u32, m as u32)),
-            [i32: chunks, i32: hidden, i32: num_aux, i32: aux_slot, ptr: residual, ptr: aux_hidden],
+            [i32: chunks, i32: hidden, i32: num_aux, i32: aux_slot,
+             r_ptr: (residual, bytes_2d_i32(m, hidden, 2)), w_ptr: aux_hidden],
             signal, wait
         )
     }
@@ -718,16 +755,16 @@ impl MiscKernels<'_> {
         } else {
             (32, hidden / 32, HotKernel::Eagle3DualRmsnormConcatGeneric)
         };
-        let mut params = *p;
-        params.chunks = chunks;
-        params.inv_hidden = 1.0f32 / (hidden as f32);
-        params.norm_before_residual = u32::from(p.norm_before_residual != 0);
-        params.pad = 0;
-        dispatch_kernel!(
+        let params = Eagle3DualRmsnormConcatParams {
+            chunks,
+            inv_hidden: 1.0f32 / (hidden as f32),
+            norm_before_residual: u32::from(p.norm_before_residual != 0),
+            pad: 0,
+            ..*p
+        };
+        dispatch_pod!(
             self.0, sink, hot: hot,
-            3d(GroupSize::d1(threads), GroupCount::new(1, 2, m as u32)),
-            [pod_struct: &params],
-            signal, wait
+            3d(GroupSize::d1(threads), GroupCount::new(1, 2, m as u32)), &params, signal, wait
         )
     }
 
@@ -750,9 +787,11 @@ impl MiscKernels<'_> {
         check_hc_dims("hc_input_mix", hidden, m)?;
         let (nc, hr) = (hidden / 32, h_res.is_some() && x_hc_out.is_some());
         let (l, g) = chunk_grid(nc, 16, m);
+        let (hc_b, h_b) = (bytes_2d_i32(m, 4 * hidden, 2), bytes_2d_i32(m, hidden, 2));
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::HcInputMix, 2d(l, g),
-            [i32: nc, i32: hidden, ptr: x_hc, ptr: h_pre, ptr: x_in, bool: hr, opt: h_res, opt: x_hc_out]
+            [i32: nc, i32: hidden, r_ptr: (x_hc, hc_b), r_ptr: h_pre, w_ptr: (x_in, h_b),
+             bool: hr, r_opt: h_res, w_opt: (x_hc_out, hc_b)]
         )
     }
 
@@ -775,10 +814,11 @@ impl MiscKernels<'_> {
         check_hc_dims("hc_block_inject", hidden, m)?;
         let nc = hidden / 32;
         let (l, g) = chunk_grid(nc, 16, m);
+        let (hc_b, h_b) = (bytes_2d_i32(m, 4 * hidden, 2), bytes_2d_i32(m, hidden, 2));
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::HcBlockInject, 2d(l, g),
-            [i32: nc, i32: hidden, ptr: block_out, ptr: h_post, ptr: x_hc, ptr: x_hc_out,
-             bool: h_res.is_some(), opt: h_res]
+            [i32: nc, i32: hidden, r_ptr: (block_out, h_b), r_ptr: h_post,
+             r_ptr: (x_hc, hc_b), w_ptr: (x_hc_out, hc_b), bool: h_res.is_some(), r_opt: h_res]
         )
     }
 
@@ -809,12 +849,13 @@ impl MiscKernels<'_> {
         let (chunk, local) = if chunk64 { (64, 8) } else { (32, 16) };
         let nc = hidden / chunk;
         let (l, g) = chunk_grid(nc, local, m);
+        let (hc_b, h_b) = (bytes_2d_i32(m, 4 * hidden, 2), bytes_2d_i32(m, hidden, 2));
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::HcDualBlockInject { chunk64, has_res, has_b }, 2d(l, g),
-            [i32: nc, i32: hidden, ptr: out_a,
-             if has_res => { opt: y_cpu },
-             ptr: h_post_a, ptr: x_hc, ptr: x_hc_out,
-             if has_b => { opt: out_b, opt: h_post_b }]
+            [i32: nc, i32: hidden, r_ptr: (out_a, h_b),
+             if has_res => { r_opt: (y_cpu, h_b) },
+             r_ptr: h_post_a, r_ptr: (x_hc, hc_b), w_ptr: (x_hc_out, hc_b),
+             if has_b => { r_opt: (out_b, h_b), r_opt: h_post_b }]
         )
     }
 
@@ -837,10 +878,12 @@ impl MiscKernels<'_> {
     ) -> L0Result<()> {
         check_hc_dims("dhc_4stream_rmsnorm_inject_post", hidden, m)?;
         let hp = inject_w_f16.is_some() && out_post.is_some();
+        let hc_b = bytes_2d_i32(m, 4 * hidden, 2);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Dhc4StreamRmsnormInjectPost, 2d((32, 1), (1, m as u32)),
-            [i32: hidden, ptr: x_hc, ptr: hc_norm_w, ptr: out_normed, f32: 1.0 / (hidden as f32),
-             f32: eps, i32: 4 * hidden, bool: hp, opt: inject_w_f16, opt: out_post]
+            [i32: hidden, r_ptr: (x_hc, hc_b), r_ptr: (hc_norm_w, bytes_i32(4 * hidden, 4)),
+             w_ptr: (out_normed, hc_b), f32: 1.0 / (hidden as f32),
+             f32: eps, i32: 4 * hidden, bool: hp, r_opt: inject_w_f16, w_opt: (out_post, bytes_i32(m, 16))]
         )
     }
 
@@ -862,7 +905,8 @@ impl MiscKernels<'_> {
         let (l, g) = chunk_grid(nc, nc.min(16), m);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::DhcSiluPad, 2d(l, g),
-            [i32: nc, ptr: hc_mid, i32: lowrank, ptr: hc_mid_pad, i32: up_k_pad]
+            [i32: nc, r_ptr: (hc_mid, bytes_2d_i32(m, lowrank.max(1), 2)), i32: lowrank,
+             w_ptr: (hc_mid_pad, bytes_2d_i32(m, up_k_pad, 2)), i32: up_k_pad]
         )
     }
 
@@ -879,9 +923,11 @@ impl MiscKernels<'_> {
         check_hc_dims("dhc_gated_mix", hidden, m)?;
         let nc = hidden / 32;
         let (l, g) = chunk_grid(nc, 16, m);
+        let hc_b = bytes_2d_i32(m, 4 * hidden, 2);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::DhcGatedMix, 2d(l, g),
-            [i32: nc, i32: hidden, ptr: hc_gate, ptr: hc_normed, ptr: out_mixed]
+            [i32: nc, i32: hidden, r_ptr: (hc_gate, hc_b), r_ptr: (hc_normed, hc_b),
+             w_ptr: (out_mixed, bytes_2d_i32(m, hidden, 2))]
         )
     }
 
@@ -898,17 +944,16 @@ impl MiscKernels<'_> {
             p.hidden
         );
         let sl = |d: i32| if pos >= d { (pos - d) % 10 } else { -1 };
-        let mut params = *p;
-        params.hc_h = 4u64 * (p.hidden as u64);
-        params.slot_cur = pos % 10;
-        params.slot_m3 = sl(3);
-        params.slot_m6 = sl(6);
-        params.slot_m9 = sl(9);
-        params.inv_h = 1.0 / (p.hidden as f32);
-        params.pad = 0;
-        dispatch_kernel!(
-            self.0, sink, hot: HotKernel::RealPleGateConvAdd, 2d((16, 1), (1, 4)),
-            [pod_struct: &params]
-        )
+        let params = RealPleGateConvAddParams {
+            hc_h: 4u64 * (p.hidden as u64),
+            slot_cur: pos % 10,
+            slot_m3: sl(3),
+            slot_m6: sl(6),
+            slot_m9: sl(9),
+            inv_h: 1.0 / (p.hidden as f32),
+            pad: 0,
+            ..*p
+        };
+        dispatch_pod!(self.0, sink, hot: HotKernel::RealPleGateConvAdd, 2d((16, 1), (1, 4)), &params)
     }
 }

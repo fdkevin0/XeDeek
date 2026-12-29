@@ -117,9 +117,13 @@ pub(crate) fn execute_program<S: ComputeSink + ?Sized>(
     ctx: &mut CompiledDispatchCtx<'_>,
     sink: &mut S,
 ) -> Result<(), EngineError> {
-    let mut b = CompiledBackend::Sink(sink, None);
-    ops.iter()
-        .try_for_each(|&op| dispatch_fused_op(op, ctx, &mut b))
+    for (i, &op) in ops.iter().enumerate() {
+        if i > 0 {
+            sink.append_barrier()?;
+        }
+        dispatch_fused_op(op, ctx, &mut CompiledBackend::Sink(sink, None))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -133,9 +137,13 @@ pub(crate) fn execute_program_with_moe<S: ComputeSink + ?Sized>(
         &crate::moe::RoutedStep<'_>,
     ) -> Result<(), EngineError>,
 ) -> Result<(), EngineError> {
-    let mut b = CompiledBackend::Sink(sink, Some(moe_fn));
-    ops.iter()
-        .try_for_each(|&op| dispatch_fused_op(op, ctx, &mut b))
+    for (i, &op) in ops.iter().enumerate() {
+        if i > 0 {
+            sink.append_barrier()?;
+        }
+        dispatch_fused_op(op, ctx, &mut CompiledBackend::Sink(sink, Some(moe_fn)))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn record_decode_step_into_sink<S: ComputeSink + ?Sized>(

@@ -5,6 +5,9 @@ use xedeek_core::AttnGateType;
 use crate::catalog::ComputeSink;
 use crate::ensure_l0_arg;
 use crate::error::{L0Error, L0Result};
+use crate::pack::pod_abi::{
+    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeM1DownAccumParams, MoeM1GateUpParams,
+};
 
 /// Reject synthetic offline device buffer views when targeting a live hardware [`ComputeSink`].
 #[inline]
@@ -229,6 +232,133 @@ pub(crate) fn check_gqa_dims(name: &str, m: i32, n_heads: i32, n_kv: i32) -> L0R
     Ok(())
 }
 
+/// Finalize derived stride/tile fields on [`MoeM1GateUpParams`].
+#[expect(clippy::too_many_arguments, reason = "internal MoE POD builder")]
+#[inline]
+pub(crate) fn finalize_moe_m1_gu(
+    p: &MoeM1GateUpParams,
+    num_active: i32,
+    qw_stride: u64,
+    sc_stride: u64,
+    num_kg: i32,
+    padded_kg: i32,
+    zero_gs: bool,
+    zero_bias: bool,
+    softcap: Option<bool>,
+) -> MoeM1GateUpParams {
+    let num_tiles = p.inter / 16;
+    let (act_p0, act_p1) = if softcap == Some(false) {
+        (0.0, 0.0)
+    } else {
+        (p.act_p0, p.act_p1)
+    };
+    MoeM1GateUpParams {
+        experts_global_scales: if zero_gs { 0 } else { p.experts_global_scales },
+        experts_bias: if zero_bias { 0 } else { p.experts_bias },
+        expert_bias_stride: if zero_bias { 0 } else { p.expert_bias_stride },
+        expert_qw_stride: qw_stride,
+        expert_sc_stride: sc_stride,
+        num_tiles,
+        total_tiles: num_active * num_tiles,
+        num_k_groups: num_kg,
+        padded_k_groups: padded_kg,
+        act_p0,
+        act_p1,
+        pad: 0,
+        ..*p
+    }
+}
+
+/// Finalize derived stride/tile fields on [`MoeM1DownAccumParams`].
+#[inline]
+pub(crate) fn finalize_moe_m1_dn(
+    p: &MoeM1DownAccumParams,
+    qw_stride: u64,
+    sc_stride: u64,
+    num_kg: i32,
+    padded_kg: i32,
+    zero_gs: bool,
+    zero_bias: bool,
+) -> MoeM1DownAccumParams {
+    MoeM1DownAccumParams {
+        experts_global_scales: if zero_gs { 0 } else { p.experts_global_scales },
+        experts_bias: if zero_bias { 0 } else { p.experts_bias },
+        expert_qw_stride: qw_stride,
+        expert_sc_stride: sc_stride,
+        num_k_groups: num_kg,
+        padded_k_groups: padded_kg,
+        num_n_tiles: p.hidden / 16,
+        ..*p
+    }
+}
+
+/// Finalize derived stride/tile fields on [`MoeGroupedGateUpParams`].
+#[expect(clippy::too_many_arguments, reason = "internal MoE POD builder")]
+#[inline]
+pub(crate) fn finalize_moe_grp_gu(
+    p: &MoeGroupedGateUpParams,
+    qw_stride: u64,
+    sc_stride: u64,
+    wgs_per_group: i32,
+    k_merge: i32,
+    num_kg: i32,
+    padded_kg: i32,
+    zero_gs: bool,
+    zero_bias: bool,
+    softcap: Option<bool>,
+) -> MoeGroupedGateUpParams {
+    let (act_p0, act_p1) = if softcap == Some(false) {
+        (0.0, 0.0)
+    } else {
+        (p.act_p0, p.act_p1)
+    };
+    MoeGroupedGateUpParams {
+        experts_global_scales: if zero_gs { 0 } else { p.experts_global_scales },
+        experts_bias: if zero_bias { 0 } else { p.experts_bias },
+        expert_bias_stride: if zero_bias { 0 } else { p.expert_bias_stride },
+        expert_qw_stride: qw_stride,
+        expert_sc_stride: sc_stride,
+        wgs_per_group,
+        m_chunks: 1,
+        k_merge,
+        num_tiles: p.inter / 16,
+        num_k_groups: num_kg,
+        padded_k_groups: padded_kg,
+        act_p0,
+        act_p1,
+        ..*p
+    }
+}
+
+/// Finalize derived stride/tile fields on [`MoeGroupedDownStage1Params`].
+#[expect(clippy::too_many_arguments, reason = "internal MoE POD builder")]
+#[inline]
+pub(crate) fn finalize_moe_grp_dn(
+    p: &MoeGroupedDownStage1Params,
+    qw_stride: u64,
+    sc_stride: u64,
+    wgs_per_group: i32,
+    k_merge: i32,
+    num_kg: i32,
+    padded_kg: i32,
+    zero_gs: bool,
+    zero_bias: bool,
+) -> MoeGroupedDownStage1Params {
+    MoeGroupedDownStage1Params {
+        experts_global_scales: if zero_gs { 0 } else { p.experts_global_scales },
+        experts_bias: if zero_bias { 0 } else { p.experts_bias },
+        expert_qw_stride: qw_stride,
+        expert_sc_stride: sc_stride,
+        wgs_per_group,
+        m_chunks: 1,
+        k_merge,
+        num_n_tiles: p.hidden / 16,
+        num_k_groups: num_kg,
+        padded_k_groups: padded_kg,
+        ..*p
+    }
+}
+
 #[macro_export]
 #[doc(hidden)]
 macro_rules! define_kernel_facade {
@@ -310,3 +440,21 @@ macro_rules! dispatch_kernel {
     }};
 }
 pub(crate) use dispatch_kernel;
+
+/// Concise single-kernel POD parameter dispatch macro with optional non-null pointer guard.
+///
+/// Wraps `check_non_null_ptrs` + `dispatch_kernel!(..., [pod_struct: $pod], ...)` so simple
+/// POD launchers avoid repetitive boilerplate while retaining full `PodAccess` hazard tracking.
+macro_rules! dispatch_pod {
+    ($cat:expr, $sink:expr, non_null($op:expr): [$($ptr:expr),* $(,)?], $($rest:tt)+) => {{
+        $crate::ops_common::check_non_null_ptrs($op, &[$($ptr),*])?;
+        $crate::dispatch_pod!($cat, $sink, $($rest)+)
+    }};
+    ($cat:expr, $sink:expr, hot: $key:expr, $dim:tt($l:expr, $g:expr), $pod:expr $(, $sig:expr, $wait:expr)?) => {
+        $crate::dispatch_kernel!($cat, $sink, hot: $key, $dim($l, $g), [pod_struct: $pod] $(, $sig, $wait)?)
+    };
+    ($cat:expr, $sink:expr, esimd($unit:expr, $pats:expr), $dim:tt($l:expr, $g:expr), $pod:expr $(, $sig:expr, $wait:expr)?) => {
+        $crate::dispatch_kernel!($cat, $sink, esimd($unit, $pats), $dim($l, $g), [pod_struct: $pod] $(, $sig, $wait)?)
+    };
+}
+pub(crate) use dispatch_pod;

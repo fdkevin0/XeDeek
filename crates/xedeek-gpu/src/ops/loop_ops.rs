@@ -6,14 +6,16 @@ use xedeek_core::quant::w4a16::W4A16G128Spec;
 use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
+use crate::hazard::{bytes_2d_i32, bytes_i32};
 use crate::hot_kernels::HotKernel;
+use crate::ops_common::finalize_moe_m1_gu;
 use crate::pack::pod_abi::{
     InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
     InklingMoeRouterTopkParams, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
     MoeDownSconvResParams, MoeM1GateUpParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
 };
 use crate::unit::KernelUnit;
-use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
+use crate::{define_args, define_kernel_facade, dispatch_kernel, dispatch_pod, ensure_l0_arg};
 
 /// Fixed hidden dimension for Inkling-2-Mini target depth-norm and controller kernels.
 pub const INKLING_HIDDEN: i32 = 2304;
@@ -254,11 +256,7 @@ impl LoopKernels<'_> {
         params.is_global = u32::from(is_global);
         params.attn_scale_imm = plan.attn_scale;
         params.inv_sqrt_d = plan.inv_sqrt_d;
-        dispatch_kernel!(
-            self.0, sink, hot: key, 2d((plan.sk as u32, 1), (1, num_heads as u32)),
-            [pod_struct: &params],
-            signal, wait
-        )
+        dispatch_pod!(self.0, sink, hot: key, 2d((plan.sk as u32, 1), (1, num_heads as u32)), &params, signal, wait)
     }
 
     /// Launch batched causal sliding-window / relative-bias attention (FP16 or `Q8_0` KV).
@@ -316,10 +314,9 @@ impl LoopKernels<'_> {
         params.is_local = u32::from(plan.is_local);
         params.is_global = u32::from(is_global);
         params.inv_sqrt_d = plan.inv_sqrt_d;
-        dispatch_kernel!(
+        dispatch_pod!(
             self.0, sink, hot: key, 2d((plan.sk as u32, 1), (1, (m as u32) * (p.num_heads as u32))),
-            [pod_struct: &params],
-            signal, wait
+            &params, signal, wait
         )
     }
 
@@ -342,10 +339,12 @@ impl LoopKernels<'_> {
         params.inv_hidden = 1.0f32 / (p.hidden as f32);
         params.inv_sqrt_hidden = 1.0f32 / (p.hidden as f32).sqrt();
         params.pad = 0;
-        dispatch_kernel!(
-            self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_depth_norm", tag]),
+        dispatch_pod!(
+            self.0,
+            sink,
+            esimd(KernelUnit::LoopOps, &["launch_inkling_depth_norm", tag]),
             2d((36, 1), (1, groups)),
-            [pod_struct: &params]
+            &params
         )
     }
 
@@ -358,37 +357,52 @@ impl LoopKernels<'_> {
     ) -> L0Result<()> {
         let total_groups = controller_v2_groups(p, batch_m)?;
         let cat_dim = 2 * p.hidden;
-        let mut params = *p;
-        params.cat_dim = cat_dim;
-        params.k_slice = cat_dim / 8;
-        params.chunks = p.hidden / 32;
-        params.inv_hidden = 1.0f32 / (p.hidden as f32);
-        params.inv_sqrt_hidden = 1.0f32 / (p.hidden as f32).sqrt();
-        dispatch_kernel!(
-            self.0, sink,
-            esimd(KernelUnit::LoopOps, &["launch_inkling_controller_v2", "nd_itemILi2EEEE_"]),
-            2d((36, 1), (1, total_groups)),
-            [pod_struct: &params]
-        )?;
+        let params = InklingControllerV2Params {
+            cat_dim,
+            k_slice: cat_dim / 8,
+            chunks: p.hidden / 32,
+            inv_hidden: 1.0f32 / (p.hidden as f32),
+            inv_sqrt_hidden: 1.0f32 / (p.hidden as f32).sqrt(),
+            ..*p
+        };
         let tail = if batch_m > 1 {
             "launch_controller_v2_tail_2304ILb1EE"
         } else {
             "launch_controller_v2_tail_2304ILb0EE"
         };
-        dispatch_kernel!(
-            self.0, sink, esimd(KernelUnit::LoopOps, &[tail, "nd_itemILi2EEEE_"]),
-            2d((16, 1), (32, total_groups)),
-            [pod_struct: &params]
-        )?;
-        dispatch_kernel!(
-            self.0, sink, esimd(KernelUnit::LoopOps, &[tail, "nd_itemILi2EEEE0_"]),
-            2d((4, 1), ((p.hidden / 32) as u32, total_groups)),
-            [pod_struct: &params]
-        )?;
-        dispatch_kernel!(
-            self.0, sink, esimd(KernelUnit::LoopOps, &[tail, "nd_itemILi2EEEE1_"]),
+        dispatch_pod!(
+            self.0,
+            sink,
+            esimd(
+                KernelUnit::LoopOps,
+                &["launch_inkling_controller_v2", "nd_itemILi2EEEE_"]
+            ),
             2d((36, 1), (1, total_groups)),
-            [pod_struct: &params]
+            &params
+        )?;
+        sink.append_barrier()?;
+        dispatch_pod!(
+            self.0,
+            sink,
+            esimd(KernelUnit::LoopOps, &[tail, "nd_itemILi2EEEE_"]),
+            2d((16, 1), (32, total_groups)),
+            &params
+        )?;
+        sink.append_barrier()?;
+        dispatch_pod!(
+            self.0,
+            sink,
+            esimd(KernelUnit::LoopOps, &[tail, "nd_itemILi2EEEE0_"]),
+            2d((4, 1), ((p.hidden / 32) as u32, total_groups)),
+            &params
+        )?;
+        sink.append_barrier()?;
+        dispatch_pod!(
+            self.0,
+            sink,
+            esimd(KernelUnit::LoopOps, &[tail, "nd_itemILi2EEEE1_"]),
+            2d((36, 1), (1, total_groups)),
+            &params
         )
     }
 
@@ -403,15 +417,19 @@ impl LoopKernels<'_> {
     ) -> L0Result<()> {
         let (qrgs_tiles, kv_tiles) = (qrgs_rows / 16, kv_dim / 16);
         let total_tiles = qrgs_tiles + 2 * kv_tiles;
-        let mut params = *p;
-        params.qrgs_tiles = qrgs_tiles;
-        params.kv_tiles = kv_tiles;
-        params.total_tiles = total_tiles;
-        params.num_k_groups = hidden / 128;
-        dispatch_kernel!(
-            self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_qrgs_kv_w4a16"]),
+        let params = InklingQrgsKvW4a16Params {
+            qrgs_tiles,
+            kv_tiles,
+            total_tiles,
+            num_k_groups: hidden / 128,
+            ..*p
+        };
+        dispatch_pod!(
+            self.0,
+            sink,
+            esimd(KernelUnit::LoopOps, &["launch_inkling_qrgs_kv_w4a16"]),
             1d(12, (total_tiles + 3) / 4),
-            [pod_struct: &params]
+            &params
         )
     }
 
@@ -429,14 +447,19 @@ impl LoopKernels<'_> {
         };
         let r_wgs = (p.num_heads + 3) / 4;
         let total_wgs = (p.num_heads + r_wgs + 2 * p.num_kv_heads) as u32;
-        let mut params = *p;
-        params.r_wgs = r_wgs;
-        params.q_dim = p.num_heads * p.head_dim;
-        params.kv_dim = p.num_kv_heads * p.head_dim;
-        params.pad = 0;
-        dispatch_kernel!(
-            self.0, sink, esimd(KernelUnit::LoopOps, &[tag]), 2d((4, 1), (1, total_wgs)),
-            [pod_struct: &params]
+        let params = InklingAttnPrepStoreQ8Params {
+            r_wgs,
+            q_dim: p.num_heads * p.head_dim,
+            kv_dim: p.num_kv_heads * p.head_dim,
+            pad: 0,
+            ..*p
+        };
+        dispatch_pod!(
+            self.0,
+            sink,
+            esimd(KernelUnit::LoopOps, &[tag]),
+            2d((4, 1), (1, total_wgs)),
+            &params
         )
     }
 
@@ -447,14 +470,18 @@ impl LoopKernels<'_> {
         p: &InklingOProjSconvResParams,
     ) -> L0Result<()> {
         let num_n_tiles = p.hidden / 16;
-        let mut params = *p;
-        params.num_n_tiles = num_n_tiles;
-        params.num_k_groups = p.q_dim / 128;
-        params.pad = 0;
-        dispatch_kernel!(
-            self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_o_proj_sconv_res"]),
+        let params = InklingOProjSconvResParams {
+            num_n_tiles,
+            num_k_groups: p.q_dim / 128,
+            pad: 0,
+            ..*p
+        };
+        dispatch_pod!(
+            self.0,
+            sink,
+            esimd(KernelUnit::LoopOps, &["launch_inkling_o_proj_sconv_res"]),
             1d(12, (num_n_tiles + 1) / 2),
-            [pod_struct: &params]
+            &params
         )
     }
 
@@ -478,19 +505,31 @@ impl LoopKernels<'_> {
         } else {
             "integral_constantIbLb0EEE"
         };
-        let mut params = *p;
-        params.num_wgs = num_wgs;
-        params.k_slice = p.hidden / 4;
+        let params = InklingMoeRouterTopkParams {
+            num_wgs,
+            k_slice: p.hidden / 4,
+            ..*p
+        };
+        let log_b = bytes_2d_i32(batch_m, p.num_experts, 4);
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_moe_router_topk", k1_tag]),
             1d(16, batch_m * num_wgs),
-            [pod_struct: &params]
+            [pod_struct_raw: &params,
+             acc_r: (params.x, bytes_2d_i32(batch_m, p.hidden, 2), "x"),
+             acc_r: (params.router_weight, 1, "router_weight"),
+             acc_r: (params.router_bias, 1, "router_bias"),
+             acc_w: (params.logits_scratch, log_b, "logits_scratch")]
         )?;
+        sink.append_barrier()?;
         dispatch_kernel!(
             self.0, sink,
             esimd(KernelUnit::LoopOps, &["launch_inkling_moe_router_topk", "nd_itemILi1EEEE0_"]),
             1d(1, batch_m),
-            [pod_struct: &params]
+            [pod_struct_raw: &params,
+             acc_r: (params.logits_scratch, log_b, "logits_scratch"),
+             acc_w: (params.out_expert_ids, bytes_2d_i32(batch_m, p.top_k, 4), "out_expert_ids"),
+             acc_w: (params.out_expert_weights, bytes_2d_i32(batch_m, p.top_k, 4), "out_expert_weights"),
+             acc_rw: (params.k_eff_accum, 4, "k_eff_accum")]
         )
     }
 
@@ -510,23 +549,23 @@ impl LoopKernels<'_> {
             1
         };
         let sym = format!("launch_inkling_moe_gate_up_swiglu_implILi{split_k}EE");
-        let mut params = *p;
-        params.experts_global_scales = 0;
-        params.experts_bias = 0;
-        params.expert_qw_stride =
-            W4A16G128Spec::qweight_u32_count((2 * p.inter) as usize, hidden as usize) as u64;
-        params.expert_sc_stride =
-            W4A16G128Spec::scale_f16_count((2 * p.inter) as usize, hidden as usize) as u64;
-        params.expert_bias_stride = 0;
-        params.num_tiles = num_tiles;
-        params.total_tiles = total_tiles;
-        params.num_k_groups = num_k_groups;
-        params.padded_k_groups = 0;
-        params.pad = 0;
-        dispatch_kernel!(
-            self.0, sink, esimd(KernelUnit::LoopOps, &[&sym]),
+        let params = finalize_moe_m1_gu(
+            p,
+            num_active,
+            W4A16G128Spec::qweight_u32_count((2 * p.inter) as usize, hidden as usize) as u64,
+            W4A16G128Spec::scale_f16_count((2 * p.inter) as usize, hidden as usize) as u64,
+            num_k_groups,
+            0,
+            true,
+            true,
+            None,
+        );
+        dispatch_pod!(
+            self.0,
+            sink,
+            esimd(KernelUnit::LoopOps, &[&sym]),
             1d(8 * split_k, (total_tiles + 7) / 8),
-            [pod_struct: &params]
+            &params
         )
     }
 
@@ -537,18 +576,22 @@ impl LoopKernels<'_> {
         p: &MoeDownSconvResParams,
     ) -> L0Result<()> {
         let num_n_tiles = p.hidden / 16;
-        let mut params = *p;
-        params.experts_global_scales = 0;
-        params.expert_qw_stride =
-            W4A16G128Spec::qweight_u32_count(p.hidden as usize, p.inter as usize) as u64;
-        params.expert_sc_stride =
-            W4A16G128Spec::scale_f16_count(p.hidden as usize, p.inter as usize) as u64;
-        params.num_k_groups = p.inter / 128;
-        params.num_n_tiles = num_n_tiles;
-        dispatch_kernel!(
-            self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_moe_down_sconv_res"]),
+        let params = MoeDownSconvResParams {
+            experts_global_scales: 0,
+            expert_qw_stride: W4A16G128Spec::qweight_u32_count(p.hidden as usize, p.inter as usize)
+                as u64,
+            expert_sc_stride: W4A16G128Spec::scale_f16_count(p.hidden as usize, p.inter as usize)
+                as u64,
+            num_k_groups: p.inter / 128,
+            num_n_tiles,
+            ..*p
+        };
+        dispatch_pod!(
+            self.0,
+            sink,
+            esimd(KernelUnit::LoopOps, &["launch_inkling_moe_down_sconv_res"]),
             1d(16, (num_n_tiles + 1) / 2),
-            [pod_struct: &params]
+            &params
         )
     }
 
@@ -559,19 +602,24 @@ impl LoopKernels<'_> {
         p: &InklingF16SoftcapArgmaxArgs,
     ) -> L0Result<()> {
         let (do_softcap, write_f32) = (p.softcap > 0.0, p.logits_f32_out.is_some());
+        let sc_b = 64 * 4;
         dispatch_kernel!(
             self.0, sink,
             esimd(KernelUnit::LoopOps, &["launch_inkling_f16_softcap_argmax", "nd_itemILi1EEEE_"]),
             1d(16, 64),
-            [i32: if write_f32 { p.active_vocab } else { p.argmax_vocab }, ptr: p.logits_f16, bool: do_softcap,
+            [i32: if write_f32 { p.active_vocab } else { p.argmax_vocab },
+             r_ptr: (p.logits_f16, bytes_i32(p.active_vocab.max(p.argmax_vocab), 2)), bool: do_softcap,
              f32: if do_softcap { 1.0f32 / p.softcap } else { 0.0f32 }, f32: p.softcap, bool: write_f32,
-             opt: p.logits_f32_out, i32: p.argmax_vocab, ptr: p.argmax_vals, ptr: p.argmax_idxs]
+             w_opt: (p.logits_f32_out, bytes_i32(p.active_vocab, 4)), i32: p.argmax_vocab,
+             w_ptr: (p.argmax_vals, sc_b), w_ptr: (p.argmax_idxs, sc_b)]
         )?;
+        sink.append_barrier()?;
         dispatch_kernel!(
             self.0, sink,
             esimd(KernelUnit::LoopOps, &["launch_inkling_f16_softcap_argmax", "nd_itemILi1EEEE0_"]),
             1d(1, 1),
-            [ptr: p.argmax_vals, ptr: p.argmax_idxs, ptr: p.out_token, opt: p.draft_vocab_map]
+            [r_ptr: (p.argmax_vals, sc_b), r_ptr: (p.argmax_idxs, sc_b),
+             w_ptr: (p.out_token, 4), r_opt: p.draft_vocab_map]
         )
     }
 
@@ -587,12 +635,12 @@ impl LoopKernels<'_> {
             p.hidden,
             p.batch_m
         );
-        let num_tiles = p.hidden / 16;
+        let (num_tiles, act) = (p.hidden / 16, bytes_2d_i32(p.batch_m, p.hidden, 2));
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_sconv_res_batched"]),
             1d(16, (num_tiles + 15) / 16),
-            [i32: num_tiles, opt: p.pos_dev, i32: p.pos_imm, ptr: p.w_static, i32: p.hidden, ptr: p.ring,
-             i32: p.batch_m, ptr: p.cur_in, opt: p.res_in, ptr: p.out]
+            [i32: num_tiles, r_opt: (p.pos_dev, 4), i32: p.pos_imm, r_ptr: p.w_static, i32: p.hidden,
+             rw_ptr: p.ring, i32: p.batch_m, r_ptr: (p.cur_in, act), r_opt: (p.res_in, act), w_ptr: (p.out, act)]
         )
     }
 }

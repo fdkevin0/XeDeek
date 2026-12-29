@@ -9,6 +9,7 @@ use std::fmt;
 use crate::catalog::ComputeSink;
 use crate::error::{L0Error, L0Result};
 use crate::event::Event;
+use crate::hazard::{HazardTracker, MemoryAccess};
 use crate::memory::typed_buf::SyntheticDeviceRegion;
 use crate::memory::{ArenaAlloc, DeviceArena};
 use crate::module::{validate_launch_args, GroupCount, GroupSize, Kernel, KernelArg, LaunchArgs};
@@ -113,6 +114,10 @@ pub struct RecordedLaunch {
     pub group_count: GroupCount,
     /// Ordered arguments passed to the kernel.
     pub args: Vec<KernelArg>,
+    /// Declared read/write VRAM intervals touched by this launch.
+    pub accesses: Vec<MemoryAccess>,
+    /// Barrier epoch in which this launch was recorded.
+    pub barrier_epoch: u64,
     /// Whether a signal [`Event`] was supplied.
     pub has_signal_event: bool,
     /// Number of wait [`Event`] dependencies supplied.
@@ -175,6 +180,12 @@ struct NonNullRule {
     arg_indices: Vec<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HazardCheck {
+    Disabled,
+    Enabled,
+}
+
 /// CPU-only recording & bounds-checking [`ComputeSink`] for offline kernel dispatch tests.
 ///
 /// # Validation
@@ -197,6 +208,8 @@ pub struct RecordingComputeSink {
     strict_bounds: bool,
     reject_null_ptrs: bool,
     require_schema: bool,
+    hazard_check: HazardCheck,
+    hazards: HazardTracker,
     min_ptr_align: u64,
     next_alloc_addr: u64,
 }
@@ -230,6 +243,8 @@ impl RecordingComputeSink {
             strict_bounds: false,
             reject_null_ptrs: false,
             require_schema: false,
+            hazard_check: HazardCheck::Disabled,
+            hazards: HazardTracker::default(),
             min_ptr_align: 1,
             next_alloc_addr: DEFAULT_MOCK_BASE_ADDR,
         }
@@ -252,6 +267,22 @@ impl RecordingComputeSink {
     pub fn with_require_schema(mut self, require: bool) -> Self {
         self.require_schema = require;
         self
+    }
+
+    /// Enable or disable offline intra-epoch RAW/WAW/WAR GPU memory hazard verification.
+    pub fn with_hazard_check(mut self, enabled: bool) -> Self {
+        self.hazard_check = if enabled {
+            HazardCheck::Enabled
+        } else {
+            HazardCheck::Disabled
+        };
+        self
+    }
+
+    /// Current barrier epoch counter incremented by [`ComputeSink::append_barrier`].
+    #[inline]
+    pub const fn barrier_epoch(&self) -> u64 {
+        self.hazards.barrier_epoch()
     }
 
     /// Enforce a global minimum power-of-two byte alignment on all non-null device pointers.
@@ -427,10 +458,12 @@ impl RecordingComputeSink {
     /// Clear all recorded launches (retaining registered memory ranges and validation config).
     pub fn clear_launches(&mut self) {
         self.launches.clear();
+        self.hazards.reset_epoch();
     }
 
     /// Drain and return all recorded launches in submission order.
     pub fn take_launches(&mut self) -> Vec<RecordedLaunch> {
+        self.hazards.reset_epoch();
         std::mem::take(&mut self.launches)
     }
 
@@ -537,6 +570,11 @@ impl ComputeSink for RecordingComputeSink {
         Ok(Some((self.launches.len() + 1) as u64))
     }
 
+    fn append_barrier(&mut self) -> L0Result<()> {
+        self.hazards.append_barrier();
+        Ok(())
+    }
+
     fn launch_kernel(
         &mut self,
         kernel: &Kernel,
@@ -547,11 +585,22 @@ impl ComputeSink for RecordingComputeSink {
         wait: &[&Event],
     ) -> L0Result<()> {
         self.validate_launch(kernel, group_size, group_count, args)?;
+        if self.hazard_check == HazardCheck::Enabled {
+            let wait_tokens: Vec<u64> = wait.iter().map(|ev| ev.sync_token()).collect();
+            self.hazards.check_and_record(
+                kernel.name(),
+                args.accesses(),
+                signal.map(Event::sync_token),
+                &wait_tokens,
+            )?;
+        }
         self.launches.push(RecordedLaunch {
             kernel_name: kernel.name().to_owned(),
             group_size,
             group_count,
             args: args.args().to_vec(),
+            accesses: args.accesses().to_vec(),
+            barrier_epoch: self.hazards.barrier_epoch(),
             has_signal_event: signal.is_some(),
             wait_event_count: wait.len(),
         });
@@ -566,8 +615,8 @@ impl ComputeSink for RecordingComputeSink {
         src: ArenaAlloc,
         src_offset: usize,
         len: usize,
-        _signal: Option<&Event>,
-        _wait: &[&Event],
+        signal: Option<&Event>,
+        wait: &[&Event],
     ) -> L0Result<()> {
         let dst_end = dst_offset
             .checked_add(len)
@@ -606,6 +655,19 @@ impl ComputeSink for RecordingComputeSink {
                     )));
                 }
             }
+        }
+        if self.hazard_check == HazardCheck::Enabled && len > 0 {
+            let accesses = [
+                MemoryAccess::read(src_addr, len as u64, "src"),
+                MemoryAccess::write(dst_addr, len as u64, "dst"),
+            ];
+            let wait_tokens: Vec<u64> = wait.iter().map(|ev| ev.sync_token()).collect();
+            self.hazards.check_and_record(
+                "copy_d2d_arena",
+                &accesses,
+                signal.map(Event::sync_token),
+                &wait_tokens,
+            )?;
         }
         Ok(())
     }
@@ -787,5 +849,142 @@ mod tests {
         assert_eq!(rec.device_ptr(0), Some(0x2020));
         assert_eq!(rec.device_ptr(1), Some(0));
         assert_eq!(rec.scalar_i32(2), Some(7));
+    }
+
+    #[test]
+    fn hazard_detector_catches_raw_waw_war_and_clears_on_barrier() {
+        let k_a = Kernel::synthetic_esimd("kernel_write_a");
+        let k_b = Kernel::synthetic_esimd("kernel_read_b");
+        let k_c = Kernel::synthetic_esimd("kernel_write_c");
+        let mut sink = RecordingComputeSink::strict().with_hazard_check(true);
+        let mut reg_a = sink.alloc_region("a", 512).unwrap();
+        let mut reg_b = sink.alloc_region("b", 512).unwrap();
+
+        // RAW: k_a writes reg_a, k_b reads overlapping subslice of reg_a without barrier.
+        let a_full = LaunchArgs::new().buf_mut(reg_a.as_typed_mut::<u16>().unwrap());
+        let a_mid = LaunchArgs::new()
+            .buf_ref(
+                reg_a
+                    .as_typed_ref::<u16>()
+                    .unwrap()
+                    .subslice(128, 64)
+                    .unwrap(),
+            )
+            .buf_mut(reg_b.as_typed_mut::<u16>().unwrap());
+        sink.exec_1d(&k_a, 16, 1, &a_full).unwrap();
+        let raw_err = sink.exec_1d(&k_b, 16, 1, &a_mid).unwrap_err().to_string();
+        assert!(raw_err.contains("RAW"), "expected RAW, got: {raw_err}");
+        assert!(raw_err.contains("kernel_write_a"));
+        assert!(raw_err.contains("kernel_read_b"));
+        assert_eq!(sink.launch_count(), 1);
+
+        // WAW: k_c writes reg_a in the same epoch.
+        let c_write = LaunchArgs::new().buf_mut(reg_a.as_typed_mut::<u16>().unwrap());
+        let waw_err = sink.exec_1d(&k_c, 16, 1, &c_write).unwrap_err().to_string();
+        assert!(waw_err.contains("WAW"), "expected WAW, got: {waw_err}");
+        assert_eq!(sink.launch_count(), 1);
+
+        // Barrier advances epoch and clears RAW.
+        sink.append_barrier().unwrap();
+        assert_eq!(sink.barrier_epoch(), 1);
+        sink.exec_1d(&k_b, 16, 1, &a_mid).unwrap();
+        assert_eq!(sink.last_launch().unwrap().barrier_epoch, 1);
+
+        // WAR: k_c overwrites reg_a read by k_b in epoch 1 without a barrier.
+        let war_err = sink.exec_1d(&k_c, 16, 1, &c_write).unwrap_err().to_string();
+        assert!(war_err.contains("WAR"), "expected WAR, got: {war_err}");
+        assert!(war_err.contains("kernel_read_b"));
+        assert!(war_err.contains("kernel_write_c"));
+
+        // Barrier clears WAR.
+        sink.append_barrier().unwrap();
+        sink.exec_1d(&k_c, 16, 1, &c_write).unwrap();
+        assert_eq!(sink.launch_count(), 3);
+    }
+
+    #[test]
+    fn hazard_detector_honors_event_sync_and_allows_disjoint_slices() {
+        let k_prod = Kernel::synthetic_esimd("producer");
+        let k_conc = Kernel::synthetic_esimd("concurrent_writer");
+        let k_cons = Kernel::synthetic_esimd("consumer");
+        let mut sink = RecordingComputeSink::strict().with_hazard_check(true);
+        let mut arena_reg = sink.alloc_region("shared_arena", 1024).unwrap();
+        let ev_prod = Event::synthetic();
+        let ev_other = Event::synthetic();
+
+        // Disjoint halves of the same region can be written concurrently in epoch 0.
+        let (left_addr, left_len, right_addr, right_len) = {
+            let mut full = arena_reg.as_typed_mut::<u16>().unwrap();
+            let (l, r) = full.split_at_mut(256).unwrap();
+            (
+                l.device_addr(),
+                l.byte_len() as u64,
+                r.device_addr(),
+                r.byte_len() as u64,
+            )
+        };
+        let args_prod = LaunchArgs::new().with_write(left_addr, left_len, "left");
+        let args_conc = LaunchArgs::new().with_write(right_addr, right_len, "right");
+        sink.launch_1d(&k_prod, 16, 1, &args_prod, Some(&ev_prod), &[])
+            .unwrap();
+        sink.launch_1d(&k_conc, 16, 1, &args_conc, None, &[])
+            .unwrap();
+
+        // Waiting on an unrelated event does NOT clear RAW against producer.
+        let args_cons_left = LaunchArgs::new().with_read(left_addr, left_len, "left");
+        let err = sink
+            .launch_1d(&k_cons, 16, 1, &args_cons_left, None, &[&ev_other])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("RAW"));
+
+        // Waiting on ev_prod clears RAW against producer, while STILL catching RAW against k_conc.
+        sink.launch_1d(&k_cons, 16, 1, &args_cons_left, None, &[&ev_prod])
+            .unwrap();
+        let args_cons_right = LaunchArgs::new().with_read(right_addr, right_len, "right");
+        let err2 = sink
+            .launch_1d(&k_cons, 16, 1, &args_cons_right, None, &[&ev_prod])
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("RAW"));
+        assert!(err2.contains("concurrent_writer"));
+    }
+
+    #[test]
+    fn hazard_detector_checks_intra_launch_waw_inplace_rw_and_empty_null_accesses() {
+        let k_split = Kernel::synthetic_esimd("planar_split");
+        let k_inplace = Kernel::synthetic_esimd("inplace_add");
+        let mut sink = RecordingComputeSink::strict().with_hazard_check(true);
+        let base = sink.alloc("buf", 512).unwrap();
+
+        // Overlapping intra-launch writes via PlanarSplit3 fail with WAW.
+        let bad_split = crate::PlanarSplit3::new(base, 64, base + 64, 64, 0, 0);
+        let bad_args = LaunchArgs::new().pod_struct(&bad_split);
+        let waw_err = sink
+            .exec_1d(&k_split, 16, 1, &bad_args)
+            .unwrap_err()
+            .to_string();
+        assert!(waw_err.contains("WAW"));
+        assert!(waw_err.contains("intra-launch"));
+
+        // Disjoint PlanarSplit3 + null/zero-length accesses succeed.
+        let ok_split = crate::PlanarSplit3::new(base, 64, base + 128, 64, 0, 0);
+        let ok_args = LaunchArgs::new()
+            .pod_struct(&ok_split)
+            .with_write(0, 64, "null_ptr")
+            .with_write(base, 0, "zero_len");
+        sink.exec_1d(&k_split, 16, 1, &ok_args).unwrap();
+
+        // Explicit in-place ReadWrite does not self-conflict, but triggers cross-launch RAW without barrier.
+        sink.append_barrier().unwrap();
+        let rw_args = LaunchArgs::new().with_rw(base, 128, "acc");
+        sink.exec_1d(&k_inplace, 16, 1, &rw_args).unwrap();
+        let raw_err = sink
+            .exec_1d(&k_inplace, 16, 1, &rw_args)
+            .unwrap_err()
+            .to_string();
+        assert!(raw_err.contains("RAW"));
+        sink.append_barrier().unwrap();
+        sink.exec_1d(&k_inplace, 16, 1, &rw_args).unwrap();
     }
 }

@@ -128,6 +128,7 @@ pub(crate) fn dispatch_loop_pass_prep<S: ComputeSink + ?Sized>(
     d2d_ws(ctx, sink, h_slot(ctx, H_BLOCKS + 2), h_slot(ctx, H_SAVED))?;
     let p = pod!(InklingDepthNormParams; x = ctx.ws.d_residual.addr(), out0 = h_slot(ctx, H_PRIOR_LAST).addr(), n_out = 1);
     depth_norm(ctx, sink, p)?;
+    sink.append_barrier()?;
     d2d_ws(ctx, sink, prelude, ctx.ws.d_residual)
 }
 
@@ -160,6 +161,7 @@ pub(crate) fn dispatch_attnres_depth_norm<S: ComputeSink + ?Sized>(
                 partial_out = opt(is_bnd, h_slot(ctx, H_BLOCKS + usize::from(bc)).addr()), n_out = if is_g { 3 } else { 1 });
             depth_norm(ctx, sink, p)?;
             if up {
+                sink.append_barrier()?;
                 let loc = pl - (ctx.cfg.residual.loop_start_layer as usize);
                 let x = if is_g { ins } else { [ws.d_mlp_out.addr(); 3] };
                 let (q2, q3) = (ar.globals.w[2], ar.globals.w[3]);
@@ -186,6 +188,7 @@ pub(crate) fn dispatch_attnres_depth_norm<S: ComputeSink + ?Sized>(
                 out0 = if up { ws.d_mlp_out.addr() } else { ws.d_norm.addr() }, n_out = 1);
             depth_norm(ctx, sink, p)?;
             if up {
+                sink.append_barrier()?;
                 let (loc, rk) = (
                     l as usize - ctx.cfg.residual.loop_start_layer as usize,
                     INKLING_CROSS_PASS_RANK as usize,
@@ -266,6 +269,7 @@ pub(crate) fn dispatch_swa_rel_attn<S: ComputeSink + ?Sized>(
             ctx_linear(ctx, sink, &w, io)?;
         }
     }
+    sink.append_barrier()?;
     let d_rel = if alw.rel_dims[1] > 0 {
         alw.rel_dims[1]
     } else {
@@ -273,6 +277,9 @@ pub(crate) fn dispatch_swa_rel_attn<S: ComputeSink + ?Sized>(
     };
     let max_kv = ar.visit_kv_slots[v as usize] as i32;
     for i in 0..m {
+        if i > 0 {
+            sink.append_barrier()?;
+        }
         let (slot, pos) = ctx.batch.slot_pos_at(i);
         let kv = ctx.kv.resolve(ctx.state_arena, v as usize, slot)?;
         let rings = ar.ring_planes[v as usize].resolve(ctx.state_arena, slot)?;
@@ -287,6 +294,7 @@ pub(crate) fn dispatch_swa_rel_attn<S: ComputeSink + ?Sized>(
             max_kv_slots = max_kv, pos_imm = pos as i32, qk_clip = cfg.mixer.qk_clip, rel_clip = cfg.mixer.rel_pos_clip, eps = cfg.rms_norm_eps);
         lk.inkling_attn_prep_store_q8(sink, &p, is_g)?;
     }
+    sink.append_barrier()?;
     let (r_dim, eff_swa) = (nh * d_rel, if is_g { 0 } else { swa_w });
     if let ExecBatch::Single {
         slot,
@@ -355,6 +363,7 @@ pub(crate) fn dispatch_oproj_sconv_res<S: ComputeSink + ?Sized>(
         &gqa_w.o_proj,
         (ctx.ws.d_attn_out, ctx.ws.d_mlp_out),
     )?;
+    sink.append_barrier()?;
     sconv_batch(
         ctx,
         sink,
@@ -391,6 +400,7 @@ pub(crate) fn dispatch_moe_sconv_block<S: ComputeSink + ?Sized>(
         num_experts = ne as i32, hidden = h as i32, top_k = tk as i32, min_k = ar.moe_min_k as i32,
         top_p = ar.moe_top_p, route_scale = cfg.moe.route_scale);
     LoopKernels::new(ctx.catalog).inkling_moe_router_topk(sink, &rp, m as i32)?;
+    sink.append_barrier()?;
     if let ExecBatch::Single {
         slot,
         m: 1,
@@ -411,11 +421,13 @@ pub(crate) fn dispatch_moe_sconv_block<S: ComputeSink + ?Sized>(
         if moe_w.quants.0 == ExpertQuant::Nvfp4G16 {
             let nv = Nvfp4Kernels::new(ctx.catalog);
             nv.moe_nvfp4_gate_up_swiglu(sink, &gu, (tk as i32, h as i32), 0, None, &[])?;
+            sink.append_barrier()?;
             sink.set_profile_tag(OP_TAG_MOE_W4_DN);
             return Ok(nv.moe_nvfp4_down_sconv_res(sink, &dn, 0, None, &[])?);
         }
         let lk = LoopKernels::new(ctx.catalog);
         lk.inkling_moe_gate_up_swiglu(sink, &gu, tk as i32, h as i32)?;
+        sink.append_barrier()?;
         sink.set_profile_tag(OP_TAG_MOE_W4_DN);
         return Ok(lk.inkling_moe_down_sconv_res(sink, &dn)?);
     }
@@ -432,6 +444,7 @@ pub(crate) fn dispatch_moe_sconv_block<S: ComputeSink + ?Sized>(
         let tgt = args!(MoeMetaTarget::Flat; base: ctx.ws.d_moe_meta.addr(), max_groups: INKLING_MAX_MOE_GROUPS, max_m: ctx.prefill_chunk_m);
         build_prefill_hot_meta_dev(cat, sink, ids, st, tgt, (m, ne, tk, mg))?
     };
+    sink.append_barrier()?;
     let disp = pod!(GroupedMoeDispatch;
         quants = moe_w.quants,
         activation = MoeActivation::SwiGlu { gate_cap: cfg.moe.swiglu_gate_cap, up_cap: cfg.moe.swiglu_up_cap },
@@ -439,6 +452,7 @@ pub(crate) fn dispatch_moe_sconv_block<S: ComputeSink + ?Sized>(
         io = pod!(GroupedMoeIo; x = ctx.ws.d_norm.addr(), mid = ctx.ws.d_moe_mid.addr(), pair_out = ctx.ws.d_pair_out.addr(), y = ctx.ws.d_mlp_out.addr()),
         m = m as i32, hidden = h as i32, inter = inter as i32);
     dispatch_grouped_moe_pair(cat, sink, &disp, None)?;
+    sink.append_barrier()?;
     let io = (ctx.ws.d_mlp_out, Some(post), ctx.ws.d_residual);
     sconv_batch(ctx, sink, (v, 1, alw.sconv[5].addr()), io)
 }
@@ -462,6 +476,7 @@ pub(crate) fn dispatch_attnres_lm_row<S: ComputeSink + ?Sized>(
         (row_in, ws.d_logits_f16),
         1,
     )?;
+    sink.append_barrier()?;
     let a = args!(InklingF16SoftcapArgmaxArgs; logits_f16: ws.d_logits_f16.addr(), logits_f32_out: write_f32.then_some(ws.d_logits.addr()),
         out_token: ws.d_misc.addr(), draft_vocab_map: None, argmax_vals: ws.d_misc.offset_bytes(MISC_ARGMAX_V).addr(),
         argmax_idxs: ws.d_misc.offset_bytes(MISC_ARGMAX_I).addr(), active_vocab: av, argmax_vocab: av.min(INKLING_UNPADDED_VOCAB as i32),
@@ -487,6 +502,7 @@ pub(crate) fn dispatch_attnres_final_lm<S: ComputeSink + ?Sized>(
         queries = ar.globals.w[1].addr(), norm0 = ar.globals.w[4].addr(), out0 = ctx.ws.d_norm.addr(), n_out = 1),
     )?;
     if let CompiledLmMode::LastOnly { write_logits_f32 } = ctx.lm_mode {
+        sink.append_barrier()?;
         let row = ctx.ws.d_norm.offset_bytes((m - 1) * h * 2);
         dispatch_attnres_lm_row(
             ctx.catalog,

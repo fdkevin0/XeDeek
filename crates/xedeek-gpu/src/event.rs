@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -145,7 +145,7 @@ impl EventPool {
             PoolImpl::Ze(pool) => EventImpl::Ze(ze_create_event(&self.inner.ctx, *pool, index)?),
         };
         Ok(Event {
-            pool: Arc::clone(&self.inner),
+            pool: Some(Arc::clone(&self.inner)),
             imp,
             bound_sync: RefCell::new(None),
             xe_producer: RefCell::new(None),
@@ -201,6 +201,8 @@ fn ze_create_event(
     Ok(handle)
 }
 
+static NEXT_SYNTHETIC_EVENT_ID: AtomicU64 = AtomicU64::new(1);
+
 enum EventImpl {
     Ze(ze_event_handle_t),
     /// Slot `index` of the pool's [`XeEventSlots`]; signaled once its fence reaches `target`.
@@ -209,11 +211,13 @@ enum EventImpl {
         index: u32,
         target: Cell<u64>,
     },
+    /// Offline synthetic event token for [`crate::RecordingComputeSink`] hazard synchronization tests.
+    Synthetic(u64),
 }
 
 /// RAII handle for a single host-visible event.
 pub struct Event {
-    pool: Arc<EventPoolInner>,
+    pool: Option<Arc<EventPoolInner>>,
     imp: EventImpl,
     bound_sync: RefCell<Option<(Weak<ListSync>, u64)>>,
     xe_producer: RefCell<Option<Weak<Mutex<XeStreamQueue>>>>,
@@ -230,6 +234,40 @@ impl fmt::Debug for Event {
 }
 
 impl Event {
+    /// Construct an offline synthetic [`Event`] for [`crate::RecordingComputeSink`] tests.
+    ///
+    /// Rejected with [`L0Error::InvalidArgument`] if passed to live GPU command lists.
+    pub fn synthetic() -> Self {
+        let id = NEXT_SYNTHETIC_EVENT_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            pool: None,
+            imp: EventImpl::Synthetic(id),
+            bound_sync: RefCell::new(None),
+            xe_producer: RefCell::new(None),
+        }
+    }
+
+    /// Returns `true` if this event was created via [`Self::synthetic`] without GPU backing.
+    #[inline]
+    pub const fn is_synthetic(&self) -> bool {
+        matches!(self.imp, EventImpl::Synthetic(_))
+    }
+
+    /// Stable synchronization identity token for offline hazard tracking.
+    #[inline]
+    pub(crate) fn sync_token(&self) -> u64 {
+        match self.imp {
+            EventImpl::Synthetic(id) => (1u64 << 63) | id,
+            EventImpl::Ze(_) | EventImpl::Xe { .. } => std::ptr::from_ref::<Self>(self) as u64,
+        }
+    }
+
+    fn require_pool(&self) -> L0Result<&Arc<EventPoolInner>> {
+        self.pool.as_ref().ok_or_else(|| {
+            L0Error::InvalidArgument("synthetic Event cannot be used on a live GPU backend".into())
+        })
+    }
+
     pub(crate) fn bind_list_sync(&self, sync: &Arc<ListSync>, seq: u64) {
         *self.bound_sync.borrow_mut() = Some((Arc::downgrade(sync), seq));
     }
@@ -271,7 +309,10 @@ impl Event {
     }
 
     fn xe_parts(&self) -> Option<(&XeEventSlots, u32, u64)> {
-        match (&self.imp, self.pool.xe_slots()) {
+        match (
+            &self.imp,
+            self.pool.as_deref().and_then(EventPoolInner::xe_slots),
+        ) {
             (EventImpl::Xe { index, target }, Some(slots)) => Some((slots, *index, target.get())),
             _ => None,
         }
@@ -299,7 +340,7 @@ impl Event {
             }
             return Ok(done);
         }
-        let ze = self.pool.ctx.ze()?;
+        let ze = self.require_pool()?.ctx.ze()?;
         // SAFETY: `self.raw()` is a live event handle kept alive by `self.pool`.
         let rc = unsafe { (ze.lib.ze_event_query_status)(self.raw()) };
         match rc {
@@ -322,14 +363,18 @@ impl Event {
         if let EventImpl::Xe { index, target } = &self.imp {
             if self
                 .pool
-                .xe_slots()
+                .as_deref()
+                .and_then(EventPoolInner::xe_slots)
                 .is_some_and(|slots| slots.host_value(*index) >= target.get())
             {
                 target.set(target.get() + 1);
             }
             return Ok(());
         }
-        let ze = self.pool.ctx.ze()?;
+        if self.is_synthetic() {
+            return Ok(());
+        }
+        let ze = self.require_pool()?.ctx.ze()?;
         // SAFETY: `self.raw()` is a live event handle kept alive by `self.pool`.
         let rc = unsafe { (ze.lib.ze_event_host_reset)(self.raw()) };
         ze_check("zeEventHostReset", rc)
@@ -350,16 +395,12 @@ impl Event {
     /// Spin-poll `zeEventQueryStatus` with `std::hint::spin_loop()` for up to
     /// `spin_budget`, then fall back to blocking `zeEventHostSynchronize(u64::MAX)`.
     pub(crate) fn wait_bounded_spin(&self, spin_budget: Duration) -> L0Result<()> {
-        self.pool
-            .ctx
-            .inner
-            .event_waits
-            .fetch_add(1, Ordering::Relaxed);
+        let pool = self.require_pool()?;
+        pool.ctx.inner.event_waits.fetch_add(1, Ordering::Relaxed);
         let start = Instant::now();
         loop {
             if self.is_complete()? {
-                self.pool
-                    .ctx
+                pool.ctx
                     .inner
                     .spin_wait_hits
                     .fetch_add(1, Ordering::Relaxed);
@@ -370,15 +411,14 @@ impl Event {
             }
             std::hint::spin_loop();
         }
-        self.pool
-            .ctx
+        pool.ctx
             .inner
             .event_futex_fallbacks
             .fetch_add(1, Ordering::Relaxed);
         if let Some((slots, index, target)) = self.xe_parts() {
             slots.wait_host(index, target)?;
         } else {
-            let ze = self.pool.ctx.ze()?;
+            let ze = pool.ctx.ze()?;
             // SAFETY: `self.raw()` is a live event handle kept alive by `self.pool`.
             let rc = unsafe { (ze.lib.ze_event_host_synchronize)(self.raw(), u64::MAX) };
             ze_check("zeEventHostSynchronize", rc)?;
@@ -393,12 +433,13 @@ impl Event {
     /// Caller must ensure this event was created from a `ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP` pool
     /// and has already been signaled by a completed GPU command.
     pub(crate) fn query_kernel_timestamp_ticks(&self) -> L0Result<(u64, u64)> {
-        let mask = valid_bits_mask(self.pool.ctx.device_info().kernel_timestamp_valid_bits);
+        let pool = self.require_pool()?;
+        let mask = valid_bits_mask(pool.ctx.device_info().kernel_timestamp_valid_bits);
         if let Some((slots, index, _)) = self.xe_parts() {
             let (start, end) = slots.timestamps(index)?;
             return Ok((start & mask, end & mask));
         }
-        let ze = self.pool.ctx.ze()?;
+        let ze = pool.ctx.ze()?;
         let mut res = ze_kernel_timestamp_result_t::default();
         // SAFETY: `self.raw()` is a live event handle kept alive by `self.pool` and `res` is valid.
         let rc = unsafe { (ze.lib.ze_event_query_kernel_timestamp)(self.raw(), &raw mut res) };
@@ -406,12 +447,12 @@ impl Event {
         Ok((res.global.kernel_start & mask, res.global.kernel_end & mask))
     }
 
-    /// Level Zero event handle (null for `XeDirect` events).
+    /// Level Zero event handle (null for `XeDirect` and synthetic events).
     #[inline]
     pub(crate) fn raw(&self) -> ze_event_handle_t {
         match self.imp {
             EventImpl::Ze(handle) => handle,
-            EventImpl::Xe { .. } => ptr::null_mut(),
+            EventImpl::Xe { .. } | EventImpl::Synthetic(_) => ptr::null_mut(),
         }
     }
 }
@@ -517,10 +558,12 @@ impl TimestampEventPool {
 
 impl Drop for Event {
     fn drop(&mut self) {
-        if let (EventImpl::Ze(handle), Ok(ze)) = (&self.imp, self.pool.ctx.ze()) {
-            // SAFETY: `self.pool` keeps the parent `EventPool` alive until after destroy.
-            unsafe {
-                let _ = (ze.lib.ze_event_destroy)(*handle);
+        if let (EventImpl::Ze(handle), Some(pool)) = (&self.imp, &self.pool) {
+            if let Ok(ze) = pool.ctx.ze() {
+                // SAFETY: `self.pool` keeps the parent `EventPool` alive until after destroy.
+                unsafe {
+                    let _ = (ze.lib.ze_event_destroy)(*handle);
+                }
             }
         }
     }

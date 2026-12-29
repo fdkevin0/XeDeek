@@ -3,10 +3,11 @@
 use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
+use crate::hazard::bytes_2d_i32;
 use crate::hot_kernels::HotKernel;
 use crate::ops_common::{ceil_div, check_gqa_dims, SplitKPolicy};
 use crate::pack::pod_abi::{Gqa64SinkParams, QkvBiasRopeKvwrite64Params};
-use crate::{define_kernel_facade, dispatch_kernel, ensure_l0_arg};
+use crate::{define_kernel_facade, dispatch_kernel, dispatch_pod, ensure_l0_arg};
 
 define_kernel_facade!(
     /// Zero-cost borrowed facade for head-dim=64 GQA+sink attention and FP16 padding helpers.
@@ -74,11 +75,10 @@ impl Gqa64SinkKernels<'_> {
             p.pos_start
         );
         let params = p.finalized_at_pos(p.pos_start);
-        dispatch_kernel!(
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::QkvBiasRopeKvwrite64,
             2d((16, 1), (ceil_div(params.total_heads, 16) as u32, m as u32)),
-            [pod_struct: &params],
-            signal, wait
+            &params, signal, wait
         )
     }
 
@@ -98,11 +98,9 @@ impl Gqa64SinkKernels<'_> {
         );
         let (params, sk) = p.finalized_decode_at_pos(p.pos_start);
         let sk_idx = HotKernel::inkling_sk_idx(sk).unwrap_or(0);
-        dispatch_kernel!(
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::Gqa64SinkDecode { sk_idx },
-            2d((sk as u32, 1), (1, p.n_heads as u32)),
-            [pod_struct: &params],
-            signal, wait
+            2d((sk as u32, 1), (1, p.n_heads as u32)), &params, signal, wait
         )
     }
 
@@ -121,18 +119,18 @@ impl Gqa64SinkKernels<'_> {
             p.pos_start
         );
         let q_wg_tiles = ceil_div(p.m, 64);
-        let mut params = *p;
-        params.gqa_ratio = p.n_heads / p.n_kv;
-        params.q_dim = p.n_heads * 64;
-        params.q_wg_tiles = q_wg_tiles;
-        params.kv_start = 0;
-        params.kv_len = 0;
-        params.win_len = 0;
-        dispatch_kernel!(
+        let params = Gqa64SinkParams {
+            gqa_ratio: p.n_heads / p.n_kv,
+            q_dim: p.n_heads * 64,
+            q_wg_tiles,
+            kv_start: 0,
+            kv_len: 0,
+            win_len: 0,
+            ..*p
+        };
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::Gqa64SinkPrefill,
-            1d(16, (p.n_heads * q_wg_tiles) as u32),
-            [pod_struct: &params],
-            signal, wait
+            1d(16, (p.n_heads * q_wg_tiles) as u32), &params, signal, wait
         )
     }
 
@@ -161,7 +159,8 @@ impl Gqa64SinkKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::ZeroPadRowsF16,
             2d((16, 1), (ceil_div(num_chunks, 16) as u32, m as u32)),
-            [i32: num_chunks, i32: src_cols, ptr: src, ptr: dst, i32: dst_cols],
+            [i32: num_chunks, i32: src_cols, r_ptr: (src, bytes_2d_i32(m, src_cols, 2)),
+             w_ptr: (dst, bytes_2d_i32(m, dst_cols, 2)), i32: dst_cols],
             signal, wait
         )
     }

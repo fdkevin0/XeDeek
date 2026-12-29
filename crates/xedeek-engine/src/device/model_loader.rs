@@ -523,6 +523,7 @@ impl DenseMlpWeights {
                 (qw, sc),
                 (m, inter, hidden),
             )?;
+            sink.append_barrier()?;
             MlaKernels::new(catalog).silu_mul_f16(
                 sink,
                 d_mlp_mid.addr(),
@@ -549,6 +550,7 @@ impl DenseMlpWeights {
                 hidden,
             )?;
         }
+        sink.append_barrier()?;
         self.down.linear_f16_residual(
             catalog,
             sink,

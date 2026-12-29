@@ -200,13 +200,15 @@ impl SyntheticModelHarness {
             let catalog = KernelCatalog::from_zebin_pack_offline(&pack).expect("catalog");
             Self {
                 catalog,
-                sink: RecordingComputeSink::strict().with_require_schema(true),
+                sink: RecordingComputeSink::strict()
+                    .with_require_schema(true)
+                    .with_hazard_check(true),
                 has_real_pack: true,
             }
         } else {
             Self {
                 catalog: KernelCatalog::mock_all(),
-                sink: RecordingComputeSink::strict(),
+                sink: RecordingComputeSink::strict().with_hazard_check(true),
                 has_real_pack: false,
             }
         }

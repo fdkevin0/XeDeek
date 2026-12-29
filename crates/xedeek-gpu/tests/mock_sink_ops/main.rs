@@ -35,6 +35,7 @@ macro_rules! args {
 /// Assert that an op call succeeds and records at least one launch on `fx.sink`.
 macro_rules! dispatched {
     ($fx:expr, $call:expr) => {{
+        xedeek_gpu::ComputeSink::append_barrier(&mut $fx.sink).unwrap();
         let before = $fx.sink.launch_count();
         $call.unwrap_or_else(|e| panic!("{} failed: {e}", stringify!($call)));
         assert!(
@@ -89,7 +90,9 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) fn new(require_schema: bool) -> Self {
-        let mut sink = RecordingComputeSink::strict().with_require_schema(require_schema);
+        let mut sink = RecordingComputeSink::strict()
+            .with_require_schema(require_schema)
+            .with_hazard_check(true);
         let b = core::array::from_fn(|i| sink.alloc_aligned(format!("b{i}"), BUF_SZ, 64).unwrap());
         let kv = alloc_paged_kv(&mut sink, "kv");
         let kv_host = alloc_paged_kv(&mut sink, "kv_host");

@@ -778,6 +778,7 @@ pub(crate) fn dispatch_resident_moe_step<S: ComputeSink + ?Sized>(
     } else {
         return Ok(false);
     };
+    sink.append_barrier()?;
     let d = cfg.grouped_dispatch(s.hot, bufs.biases, (meta, s.grouped_io(), s.m));
     dispatch_grouped_moe_pair(cat, sink, &d, None)?;
     Ok(true)

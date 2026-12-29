@@ -668,6 +668,7 @@ pub(crate) fn dispatch_qkv_nvfp4_arena<S: ComputeSink + ?Sized>(
             &[],
         )?;
     }
+    sink.append_barrier()?;
     for t in 0..m_u {
         let dst_row = d_qkv.offset_bytes(t * qkv_row_b);
         for (plane, _, _, _, _, row_b, dst_off) in planes {

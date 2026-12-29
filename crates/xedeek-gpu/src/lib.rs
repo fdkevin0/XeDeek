@@ -65,8 +65,8 @@ mod xe_direct;
 pub(crate) use catalog::hot_kernels;
 pub(crate) use catalog::spirv_cache;
 pub(crate) use module::launch_args;
-pub(crate) use ops_common::dispatch_kernel;
-pub(crate) use pack::{discovery, fat_binary, unit, zebin, zebin_pack};
+pub(crate) use ops_common::{dispatch_kernel, dispatch_pod};
+pub(crate) use pack::{discovery, fat_binary, hazard, unit, zebin, zebin_pack};
 
 pub use attn_ops::{AttnGateType, AttnKernels, KvQuantMode, PagedKvBufs};
 pub use catalog::mock::{MockMemoryRange, RecordedLaunch, RecordingComputeSink};
@@ -103,6 +103,7 @@ pub use gqa64_sink_ops::Gqa64SinkKernels;
 pub use graph::{
     CommandListGraph, CommandQueue, GraphArenaBindings, GraphState, MutableKernelArgUpdate,
 };
+pub use hazard::{AccessMode, HazardKind, MemoryAccess};
 pub use hot_kernels::HotKernel;
 pub use loop_ops::{
     InklingF16SoftcapArgmaxArgs, InklingSconvResBatchedArgs, LoopKernels,

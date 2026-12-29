@@ -51,11 +51,16 @@ fn dispatch_unabsorbed_prefill<S: ComputeSink + ?Sized>(
     let (state_l, scale) = (state_m + ml_b as u64, ctx.cfg.mla_softmax_scale());
     let (mla, mut ks) = (MlaKernels::new(ctx.catalog), 0usize);
     while ks < kv_tot {
+        if ks > 0 {
+            sink.append_barrier()?;
+        }
         let sl = (kv_tot - ks).min(slab_kv);
         let (c0, c1, po) = (kv[0].addr(), kv[1].addr(), ws.d_mla_part_o.addr());
         mla.dequant_c_kv(sink, c0, c1, po, ks as i32, sl as i32, None, &[])?;
+        sink.append_barrier()?;
         let io = (ws.d_mla_part_o, ws.d_mla_q_abs, false);
         lin(ctx, sink, &mw.kv_b_proj, io, sl as i32)?;
+        sink.append_barrier()?;
         let p = pod!(MlaFlashPrefillParams; q_b = ws.d_mla_q_b.addr(), kv_b = ws.d_mla_q_abs.addr(), k_pe_f16 = kv[2].addr(),
             state_o = ws.d_mla_o_latent.addr(), state_m = state_m, state_l = state_l, out = ws.d_attn_out.addr(),
             m = m as i32, pos_start = pos as i32, n_heads = nh, d_nope = dn, kv_slab_start = ks as i32,
@@ -91,11 +96,15 @@ fn dispatch_absorbed_attn<S: ComputeSink + ?Sized>(
         ws.d_mla_q_abs.addr(),
     );
     mla.absorb_q(sink, qb, uq, us, qa, m as i32, nh, dn, None, &[])?;
+    sink.append_barrier()?;
     if m <= 8 {
         let (iters, per_m) = ctx.batch.iters_per_m();
         let qb_r = (nh as usize) * (dn as usize + MLA_ROPE_DIM) * 2;
         let qa_r = (nh as usize) * MLA_KV_LORA_RANK * 2;
         for i in 0..iters {
+            if i > 0 {
+                sink.append_barrier()?;
+            }
             let (slot, pos) = ctx.batch.slot_pos_at(i);
             let kv = ctx.kv.resolve_mla3(ctx.state_arena, visit as usize, slot)?;
             let eff = ctx
@@ -118,6 +127,7 @@ fn dispatch_absorbed_attn<S: ComputeSink + ?Sized>(
             n_heads = nh, d_nope = dn, softmax_scale = scale);
         mla.flash_prefill(sink, &p, None, &[])?;
     }
+    sink.append_barrier()?;
     let (ol, kw, ks, oh) = (
         ws.d_mla_o_latent.addr(),
         mw.kv_b_proj.w.addr(),
@@ -156,6 +166,7 @@ pub(crate) fn dispatch_mla_attention<S: ComputeSink + ?Sized>(
         lin(ctx, sink, &mw.q_a_proj, (d_src, ws.d_mla_q_a, false), mi)?;
         lin(ctx, sink, &mw.kv_a_proj, (d_src, ws.d_mla_kv_a, false), mi)?;
     }
+    sink.append_barrier()?;
     sink.set_profile_tag(OP_TAG_NORM_RESIDUAL);
     let (cat, wsa, wa, eps) = (
         ctx.catalog,
@@ -175,6 +186,7 @@ pub(crate) fn dispatch_mla_attention<S: ComputeSink + ?Sized>(
         q_l,
         eps,
     )?;
+    sink.append_barrier()?;
     sink.set_profile_tag(OP_TAG_MLA_ATTN);
     lin(
         ctx,
@@ -183,6 +195,7 @@ pub(crate) fn dispatch_mla_attention<S: ComputeSink + ?Sized>(
         (ws.d_mla_q_a_norm, ws.d_mla_q_b, false),
         mi,
     )?;
+    sink.append_barrier()?;
     let (iters, per_m) = ctx.batch.iters_per_m();
     let kva_r = (MLA_KV_LORA_RANK + MLA_ROPE_DIM) * 2;
     let qb_r = (nh as usize) * (dn as usize + MLA_ROPE_DIM) * 2;
@@ -196,12 +209,14 @@ pub(crate) fn dispatch_mla_attention<S: ComputeSink + ?Sized>(
             n_heads = nh, d_nope = dn, rope_interleave = i32::from(ctx.cfg.mixer.rope_interleave), eps = ctx.cfg.rms_norm_eps);
         MlaKernels::new(ctx.catalog).rope_kv_write(sink, &p, per_m, None, &[])?;
     }
+    sink.append_barrier()?;
     if m > 8 && ((dn == 192 && dv == 256) || (dn == 128 && dv == 128)) {
         let (slot, pos) = ctx.batch.slot_pos_at(0);
         dispatch_unabsorbed_prefill(ctx, sink, &mw, (visit, slot, pos, m))?;
     } else {
         dispatch_absorbed_attn(ctx, sink, &mw, visit)?;
     }
+    sink.append_barrier()?;
     lin(ctx, sink, &mw.o_proj, (ws.d_attn_out, d_acc, true), mi)
 }
 
@@ -220,9 +235,11 @@ pub(crate) fn dispatch_separate_mlp_accum<S: ComputeSink + ?Sized>(
     } else {
         lin(ctx, sink, &mlp.gate, (d_src, ws.d_moe_mid, false), m)?;
         lin(ctx, sink, &mlp.up, (d_src, ws.d_mla_mlp_up, false), m)?;
+        sink.append_barrier()?;
         let (g, u) = (ws.d_moe_mid.addr(), ws.d_mla_mlp_up.addr());
         MlaKernels::new(ctx.catalog).silu_mul_f16(sink, g, u, g, m, inter, None, &[])?;
     }
+    sink.append_barrier()?;
     lin(ctx, sink, &mlp.down, (ws.d_moe_mid, d_acc, true), m)
 }
 

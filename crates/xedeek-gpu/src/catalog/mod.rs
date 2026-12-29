@@ -72,6 +72,16 @@ pub trait ComputeSink {
         Ok(None)
     }
 
+    /// Mark an execution/memory barrier boundary on this compute sink.
+    ///
+    /// Hardware sinks ([`ImmediateList`], [`crate::CommandListGraph`]) are strictly `IN_ORDER`,
+    /// so an intra-queue barrier is a zero-overhead no-op; [`crate::RecordingComputeSink`]
+    /// advances its barrier epoch to clear prior-epoch RAW/WAW/WAR hazard tracking.
+    #[inline]
+    fn append_barrier(&mut self) -> L0Result<()> {
+        Ok(())
+    }
+
     /// Enqueue a kernel launch on this compute command list.
     fn launch_kernel(
         &mut self,

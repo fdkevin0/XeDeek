@@ -3,13 +3,14 @@
 use crate::catalog::ComputeSink;
 use crate::error::{L0Error, L0Result};
 use crate::event::Event;
+use crate::hazard::bytes_2d_i32;
 use crate::hot_kernels::HotKernel;
 use crate::module::{GroupCount, GroupSize};
-use crate::ops_common::{ceil_div, check_non_null_ptrs};
+use crate::ops_common::ceil_div;
 use crate::pack::pod_abi::{
     MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
 };
-use crate::{define_kernel_facade, dispatch_kernel, ensure_l0_arg};
+use crate::{define_kernel_facade, dispatch_kernel, dispatch_pod, ensure_l0_arg};
 
 const MLA_KV_LORA_RANK: i32 = 512;
 const MLA_ROPE_DIM: i32 = 64;
@@ -58,16 +59,15 @@ impl MlaKernels<'_> {
             p.n_heads,
             p.d_nope
         );
-        let op = "mla_rope_kv_write";
-        check_non_null_ptrs(op, &[p.kv_a, p.kv_a_norm_w, p.q_b, p.rope_cos])?;
-        check_non_null_ptrs(op, &[p.rope_sin, p.c_kv_i8, p.c_kv_sc, p.k_pe_f16])?;
-        let mut params = *p;
-        params.d_qk = p.d_nope + MLA_ROPE_DIM;
-        params.rope_interleave = i32::from(p.rope_interleave != 0);
-        dispatch_kernel!(
-            self.0, sink, hot: HotKernel::MlaRopeKvWrite, 2d((16, 1), (1, m as u32)),
-            [pod_struct: &params],
-            signal, wait
+        let params = MlaRopeKvWriteParams {
+            d_qk: p.d_nope + MLA_ROPE_DIM,
+            rope_interleave: i32::from(p.rope_interleave != 0),
+            ..*p
+        };
+        dispatch_pod!(
+            self.0, sink,
+            non_null("mla_rope_kv_write"): [p.kv_a, p.kv_a_norm_w, p.q_b, p.rope_cos, p.rope_sin, p.c_kv_i8, p.c_kv_sc, p.k_pe_f16],
+            hot: HotKernel::MlaRopeKvWrite, 2d((16, 1), (1, m as u32)), &params, signal, wait
         )
     }
 
@@ -93,12 +93,15 @@ impl MlaKernels<'_> {
             m > 0 && n_heads > 0 && d_nope > 0 && (d_nope % 64) == 0,
             "mla_absorb_q invalid dims: m={m}, heads={n_heads}, d_nope={d_nope}"
         );
+        let d_qk = d_nope + MLA_ROPE_DIM;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaAbsorbQ,
             3d(GroupSize::d1(16), GroupCount::new(8, n_heads as u32, ceil_div(m, 4) as u32)),
             [
-                i32: m, i32: d_nope / 64, i32: n_heads, i32: d_nope + MLA_ROPE_DIM,
-                ptr: q_b, i32: d_nope, ptr: w_uk_t_q8, ptr: w_uk_t_sc, ptr: q_abs,
+                i32: m, i32: d_nope / 64, i32: n_heads, i32: d_qk,
+                r_ptr: (q_b, bytes_2d_i32(m * n_heads, d_qk, 2)), i32: d_nope,
+                r_ptr: w_uk_t_q8, r_ptr: w_uk_t_sc,
+                w_ptr: (q_abs, bytes_2d_i32(m * n_heads, MLA_KV_LORA_RANK, 2)),
             ],
             signal, wait
         )
@@ -147,13 +150,13 @@ impl MlaKernels<'_> {
         params.num_h_wgs = num_h_wgs;
         params.wg_h = wg_h;
         params.d_qk = p.d_nope + MLA_ROPE_DIM;
-        dispatch_kernel!(
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::MlaAbsorbedDecode { single_split },
             3d(GroupSize::d1((wg_h * 2) as u32), GroupCount::new(1, p.num_splits as u32, (m * num_h_wgs) as u32)),
-            [pod_struct: &params],
-            if single_split { signal } else { None }, wait
+            &params, if single_split { signal } else { None }, wait
         )?;
         if !single_split {
+            sink.append_barrier()?;
             self.split_reduce(
                 sink,
                 p.part_o,
@@ -195,7 +198,8 @@ impl MlaKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaSplitReduce,
             3d(GroupSize::d1(8), GroupCount::new(1, 4, (m * n_heads) as u32)),
-            [i32: num_splits, ptr: part_l, ptr: part_m, ptr: part_o, ptr: o_latent],
+            [i32: num_splits, r_ptr: part_l, r_ptr: part_m, r_ptr: part_o,
+             w_ptr: (o_latent, bytes_2d_i32(m * n_heads, MLA_KV_LORA_RANK, 2))],
             signal, wait
         )
     }
@@ -230,7 +234,8 @@ impl MlaKernels<'_> {
             3d(GroupSize::d1(16), GroupCount::new(ceil_div(num_v_tiles, 4) as u32, n_heads as u32, ceil_div(m, 4) as u32)),
             [
                 i32: m, i32: num_v_tiles, i32: (d_nope + d_v) / 16, i32: d_nope / 16,
-                ptr: kv_b_sc, i32: n_heads, ptr: o_latent, ptr: kv_b_qw, i32: d_v, ptr: o_h,
+                r_ptr: kv_b_sc, i32: n_heads, r_ptr: (o_latent, bytes_2d_i32(m * n_heads, MLA_KV_LORA_RANK, 2)),
+                r_ptr: kv_b_qw, i32: d_v, w_ptr: (o_h, bytes_2d_i32(m * n_heads, d_v, 2)),
             ],
             signal, wait
         )
@@ -262,11 +267,10 @@ impl MlaKernels<'_> {
         params.slab_len = 0;
         params.is_last_slab = 0;
         params.pad = 0;
-        dispatch_kernel!(
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::MlaFlashPrefill,
             3d(GroupSize::d1(16), GroupCount::new(1, ceil_div(p.m, 16) as u32, p.n_heads as u32)),
-            [pod_struct: &params],
-            signal, wait
+            &params, signal, wait
         )
     }
 
@@ -279,14 +283,12 @@ impl MlaKernels<'_> {
         wait: &[&Event],
     ) -> L0Result<()> {
         validate_router_args(p, "mla_router_noaux_tc", false)?;
-        let mut params = *p;
-        params.logits = 0;
-        params.norm_topk_prob = u32::from(p.norm_topk_prob != 0);
-        dispatch_kernel!(
-            self.0, sink, hot: HotKernel::MlaRouterNoAuxTc, 2d((64, 1), (1, p.m as u32)),
-            [pod_struct: &params],
-            signal, wait
-        )
+        let params = MlaRouterNoAuxTcParams {
+            logits: 0,
+            norm_topk_prob: u32::from(p.norm_topk_prob != 0),
+            ..*p
+        };
+        dispatch_pod!(self.0, sink, hot: HotKernel::MlaRouterNoAuxTc, 2d((64, 1), (1, p.m as u32)), &params, signal, wait)
     }
 
     /// Launch 2-stage multi-WG `M = 1` MLA `noaux_tc` MoE router across all Xe-cores.
@@ -302,19 +304,20 @@ impl MlaKernels<'_> {
         let k_chunks = p.hidden / 64;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaRouterLogitsM1, 2d((16, 1), (1, p.num_experts as u32)),
-            [i32: ceil_div(k_chunks, 16), i32: k_chunks, ptr: p.gate_w, i32: p.hidden, ptr: p.x, ptr: logits_scratch],
+            [i32: ceil_div(k_chunks, 16), i32: k_chunks, r_ptr: p.gate_w, i32: p.hidden,
+             r_ptr: (p.x, bytes_2d_i32(1, p.hidden, 2)),
+             w_ptr: (logits_scratch, bytes_2d_i32(1, p.num_experts, 4))],
             None, wait
         )?;
-        let mut params = *p;
-        params.x = 0;
-        params.gate_w = 0;
-        params.logits = logits_scratch;
-        params.norm_topk_prob = u32::from(p.norm_topk_prob != 0);
-        dispatch_kernel!(
-            self.0, sink, hot: HotKernel::MlaRouterSelectM1, 1d(1, 1),
-            [pod_struct: &params],
-            signal, &[]
-        )
+        sink.append_barrier()?;
+        let params = MlaRouterNoAuxTcParams {
+            x: 0,
+            gate_w: 0,
+            logits: logits_scratch,
+            norm_topk_prob: u32::from(p.norm_topk_prob != 0),
+            ..*p
+        };
+        dispatch_pod!(self.0, sink, hot: HotKernel::MlaRouterSelectM1, 1d(1, 1), &params, signal, &[])
     }
 
     /// Launch elementwise FP16 SwiGLU (`out = silu(gate) * up`) for Q8 dense/shared MLPs.
@@ -337,11 +340,11 @@ impl MlaKernels<'_> {
             m > 0 && inter > 0 && (inter % 32) == 0,
             "mla_silu_mul_f16 invalid dims: m={m}, inter={inter}"
         );
-        let num_chunks = inter / 32;
+        let (num_chunks, bytes) = (inter / 32, bytes_2d_i32(m, inter, 2));
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaSiluMulF16,
             2d((16, 1), (ceil_div(num_chunks, 16) as u32, m as u32)),
-            [i32: num_chunks, i32: inter, ptr: gate, ptr: up, ptr: out],
+            [i32: num_chunks, i32: inter, r_ptr: (gate, bytes), r_ptr: (up, bytes), w_ptr: (out, bytes)],
             signal, wait
         )
     }
@@ -368,7 +371,8 @@ impl MlaKernels<'_> {
         );
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaDequantCKv, 2d((16, 1), (1, n_tokens as u32)),
-            [i32: kv_start, ptr: c_kv_i8, ptr: c_kv_sc, ptr: out_f16],
+            [i32: kv_start, r_ptr: c_kv_i8, r_ptr: c_kv_sc,
+             w_ptr: (out_f16, bytes_2d_i32(n_tokens, MLA_KV_LORA_RANK, 2))],
             signal, wait
         )
     }
@@ -406,11 +410,10 @@ impl MlaKernels<'_> {
         params.d_nope = 0;
         params.is_last_slab = i32::from(p.is_last_slab != 0);
         params.pad = 0;
-        dispatch_kernel!(
+        dispatch_pod!(
             self.0, sink, hot: HotKernel::MlaUnabsorbedFlashPrefillSlab { is_d128 },
             3d(GroupSize::d1(if is_d128 { 16 } else { 32 }), GroupCount::new(1, ceil_div(p.m, 64) as u32, p.n_heads as u32)),
-            [pod_struct: &params],
-            signal, wait
+            &params, signal, wait
         )
     }
 

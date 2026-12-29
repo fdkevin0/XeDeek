@@ -287,6 +287,7 @@ pub(crate) fn dispatch_qsa_indexer<S: ComputeSink + ?Sized>(
     if batched {
         prep.k_idx_causal_out = ws.d_qsa_k_idx_causal.addr();
         attn.qsa_indexer_prep_qk_batched(sink, &prep)?;
+        sink.append_barrier()?;
         (
             sp.k_idx_causal,
             sp.m,
@@ -297,6 +298,7 @@ pub(crate) fn dispatch_qsa_indexer<S: ComputeSink + ?Sized>(
         attn.qsa_indexer_score_topk_batched(sink, &sp, 0)
     } else {
         attn.qsa_indexer_prep_qk(sink, &prep)?;
+        sink.append_barrier()?;
         sp.kv_len_imm = pos + m;
         attn.qsa_indexer_score_topk(sink, &sp, 0)
     }
@@ -339,6 +341,7 @@ pub(crate) fn dispatch_dense_qsa_attn<S: ComputeSink + ?Sized>(
         idx,
         (m, pos_start),
     )?;
+    sink.append_barrier()?;
     Ok(dispatch_gqa_256(
         cat,
         sink,

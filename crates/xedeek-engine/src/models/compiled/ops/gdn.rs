@@ -226,6 +226,7 @@ pub(crate) fn dispatch_gdn_recurrent<S: ComputeSink + ?Sized>(
     let sa = args!(GdnStepArgs; replay_qkv: replay_qkv, a_dst: a_dst, b_dst: b_dst, conv_states: &cs[..n], rec_states: &rs[..n],
         positions: &pos[..n], step_m: step_m, use_fused_ab_conv: is_dhc && ctx.dhc_exec.use_fused_ab_conv, rec_mode: rec_mode);
     let m_i32 = dispatch_gdn_core(&mut env, sink, &gdn_w, sa)?;
+    sink.append_barrier()?;
     sink.set_profile_tag(OP_TAG_GDN_OUT);
     if is_dhc {
         let l = layer as usize;

@@ -225,6 +225,7 @@ pub(crate) fn dispatch_gdn_core<S: ComputeSink + ?Sized>(
         sink.set_profile_tag(tags[1]);
     }
     if args.use_fused_ab_conv {
+        sink.append_barrier()?;
         let p = GdnAbConv1dSiluParams {
             x: norm.addr(),
             wa: gdn.a_w.addr(),
@@ -255,6 +256,7 @@ pub(crate) fn dispatch_gdn_core<S: ComputeSink + ?Sized>(
             m,
         )?;
     }
+    sink.append_barrier()?;
     dispatch_gdn_steps(
         gdn_k,
         sink,
@@ -335,6 +337,7 @@ fn dispatch_gdn_steps<S: ComputeSink + ?Sized>(
                 ring_pos_dev: None,
             };
             gdn_k.gdn_conv1d_silu(sink, &c, None, &[])?;
+            sink.append_barrier()?;
         }
         let (rec_src, rec_dst) = match args.rec_mode {
             GdnRecurrentMode::PingPongM2(s, d) | GdnRecurrentMode::PingPongBatched(s, d) => (s, d),

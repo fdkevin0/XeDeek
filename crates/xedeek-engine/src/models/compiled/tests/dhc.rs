@@ -5,7 +5,7 @@ use std::path::Path;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, TensorDType};
-use xedeek_gpu::{DeviceArena, PagedKvBufs};
+use xedeek_gpu::{ComputeSink, DeviceArena, PagedKvBufs};
 use xedeek_model_io::SafetensorsLoader;
 
 use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant};
@@ -252,6 +252,7 @@ impl DhcHarness {
                 m,
                 true,
             )?;
+            self.env.sink.append_barrier()?;
             let fuse = dhc_mixer_fuses_hc(&self.cfg, lw, allow_fuse);
             match &lw.token_mixer {
                 TokenMixerWeights::Gdn(gdn) => {
@@ -299,6 +300,7 @@ impl DhcHarness {
                         rec_mode,
                     };
                     let mi = dispatch_gdn_core(&mut env, &mut self.env.sink, gdn, sa)?;
+                    self.env.sink.append_barrier()?;
                     dispatch_linear_or_hc_inject(
                         (&self.env.catalog, w_arena, ws_arena, &self.ws),
                         &mut self.env.sink,
@@ -321,9 +323,13 @@ impl DhcHarness {
                         m as i32,
                         false,
                     )?;
+                    self.env.sink.append_barrier()?;
                     let strides = crate::models::compiled::ops::qsa::qsa_row_strides(&self.cfg);
                     if let Some(sl) = slots {
                         for (ri, s) in sl.iter().enumerate() {
+                            if ri > 0 {
+                                self.env.sink.append_barrier()?;
+                            }
                             let addrs = crate::models::compiled::ops::qsa::qsa_row_addrs(
                                 strides, &self.ws, has_g, None, ri,
                             );
@@ -372,6 +378,7 @@ impl DhcHarness {
                             (has_idx, !prefill),
                         )?;
                     }
+                    self.env.sink.append_barrier()?;
                     dispatch_linear_or_hc_inject(
                         (&self.env.catalog, w_arena, ws_arena, &self.ws),
                         &mut self.env.sink,
@@ -384,6 +391,7 @@ impl DhcHarness {
                 _ => {}
             }
             if !fuse {
+                self.env.sink.append_barrier()?;
                 dispatch_inject_hc_block(
                     (&self.env.catalog, self.cfg.hidden_size as usize, &self.ws),
                     &mut self.env.sink,
@@ -393,6 +401,7 @@ impl DhcHarness {
                     m,
                 )?;
             }
+            self.env.sink.append_barrier()?;
             dispatch_hc_input_norm(
                 (&self.env.catalog, &self.cfg, w_arena, &self.ws),
                 &mut self.env.sink,
@@ -408,6 +417,7 @@ impl DhcHarness {
                 m,
                 true,
             )?;
+            self.env.sink.append_barrier()?;
             let ChannelMixerWeights::PackedMoe(ref pm) = lw.channel_mixer else {
                 unreachable!()
             };
@@ -427,6 +437,7 @@ impl DhcHarness {
                 self.moe.2,
                 self.flags,
             )?);
+            self.env.sink.append_barrier()?;
         }
         Ok(())
     }

@@ -16,6 +16,7 @@ use crate::ffi::{
     ZE_MODULE_FORMAT_IL_SPIRV, ZE_MODULE_FORMAT_NATIVE, ZE_RESULT_SUCCESS,
     ZE_STRUCTURE_TYPE_KERNEL_DESC, ZE_STRUCTURE_TYPE_MODULE_DESC,
 };
+use crate::hazard::{AccessMode, MemoryAccess, PodAccess};
 use crate::memory::typed_buf::{DevBufMut, DevBufRef};
 use crate::memory::DeviceBuffer;
 use crate::xe_direct::backend::XeModuleImage;
@@ -166,6 +167,7 @@ impl KernelArg {
 #[derive(Debug, Default, Clone)]
 pub struct LaunchArgs {
     args: Vec<KernelArg>,
+    accesses: Vec<MemoryAccess>,
     has_synthetic: bool,
     pod_ptr_fields: [Option<(usize, PodPtrFields)>; 2],
 }
@@ -191,9 +193,43 @@ impl LaunchArgs {
     pub fn new() -> Self {
         Self {
             args: Vec::new(),
+            accesses: Vec::new(),
             has_synthetic: false,
             pod_ptr_fields: [None, None],
         }
+    }
+
+    /// Declared VRAM read/write intervals touched by this launch (for offline hazard verification).
+    #[inline]
+    pub fn accesses(&self) -> &[MemoryAccess] {
+        &self.accesses
+    }
+
+    /// Record an explicit VRAM memory access interval without pushing a new kernel argument.
+    #[inline]
+    pub fn with_access(mut self, access: MemoryAccess) -> Self {
+        if access.is_active() {
+            self.accesses.push(access);
+        }
+        self
+    }
+
+    /// Record an explicit read-only VRAM interval `[addr, addr + byte_len)`.
+    #[inline]
+    pub fn with_read(self, addr: u64, byte_len: u64, label: &'static str) -> Self {
+        self.with_access(MemoryAccess::read(addr, byte_len, label))
+    }
+
+    /// Record an explicit write-only VRAM interval `[addr, addr + byte_len)`.
+    #[inline]
+    pub fn with_write(self, addr: u64, byte_len: u64, label: &'static str) -> Self {
+        self.with_access(MemoryAccess::write(addr, byte_len, label))
+    }
+
+    /// Record an explicit in-place read-modify-write VRAM interval `[addr, addr + byte_len)`.
+    #[inline]
+    pub fn with_rw(self, addr: u64, byte_len: u64, label: &'static str) -> Self {
+        self.with_access(MemoryAccess::read_write(addr, byte_len, label))
     }
 
     /// Returns `true` if any typed argument in this list came from a synthetic offline buffer.
@@ -226,6 +262,7 @@ impl LaunchArgs {
     #[inline]
     pub fn buf_ref<T>(mut self, buf: DevBufRef<'_, T>) -> Self {
         self.has_synthetic |= buf.is_synthetic();
+        self = self.with_read(buf.device_addr(), buf.byte_len() as u64, "buf_ref");
         self.device_addr(buf.device_addr())
     }
 
@@ -237,6 +274,7 @@ impl LaunchArgs {
     )]
     pub fn buf_mut<T>(mut self, buf: DevBufMut<'_, T>) -> Self {
         self.has_synthetic |= buf.is_synthetic();
+        self = self.with_write(buf.device_addr(), buf.byte_len() as u64, "buf_mut");
         self.device_addr(buf.device_addr())
     }
 
@@ -245,6 +283,7 @@ impl LaunchArgs {
     pub fn opt_buf_ref<T>(mut self, buf: Option<DevBufRef<'_, T>>) -> Self {
         if let Some(b) = buf {
             self.has_synthetic |= b.is_synthetic();
+            self = self.with_read(b.device_addr(), b.byte_len() as u64, "opt_buf_ref");
         }
         self.device_addr(buf.map_or(0, |b| b.device_addr()))
     }
@@ -255,11 +294,31 @@ impl LaunchArgs {
         let addr = match buf {
             Some(b) => {
                 self.has_synthetic |= b.is_synthetic();
-                b.device_addr()
+                let a = b.device_addr();
+                self = self.with_write(a, b.byte_len() as u64, "opt_buf_mut");
+                a
             }
             None => 0,
         };
         self.device_addr(addr)
+    }
+
+    /// Append a raw device address together with an explicit VRAM access declaration.
+    #[inline]
+    pub(crate) fn ptr_access(
+        self,
+        addr: u64,
+        byte_len: u64,
+        mode: AccessMode,
+        label: &'static str,
+    ) -> Self {
+        self.with_access(MemoryAccess {
+            addr,
+            byte_len,
+            mode,
+            label,
+        })
+        .device_addr(addr)
     }
 
     /// Append a null device pointer (`nullptr`, `0u64`) for optional pointer arguments.
@@ -275,7 +334,7 @@ impl LaunchArgs {
         self
     }
 
-    pub(crate) fn pod_struct<P: crate::pack::pod_abi::PodAbi>(mut self, params: &P) -> Self {
+    pub(crate) fn pod_struct_raw<P: crate::pack::pod_abi::PodAbi>(mut self, params: &P) -> Self {
         let mut bytes = Vec::new();
         params.write_le_bytes(&mut bytes);
         if let Some(s) = (!P::PTR_FIELDS.is_empty())
@@ -286,6 +345,14 @@ impl LaunchArgs {
         }
         self.args.push(KernelArg::Scalar(bytes));
         self
+    }
+
+    pub(crate) fn pod_struct<P: crate::pack::pod_abi::PodAbi + PodAccess>(
+        mut self,
+        params: &P,
+    ) -> Self {
+        params.push_accesses(&mut self.accesses);
+        self.pod_struct_raw(params)
     }
     pub(crate) fn pod_ptr_fields(&self) -> [Option<(usize, PodPtrFields)>; 2] {
         self.pod_ptr_fields
@@ -363,6 +430,21 @@ macro_rules! launch_args {
     (@push $args:ident, f32: $v:expr $(, $($rest:tt)*)?) => { $args = $args.scalar_f32($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, bool: $v:expr $(, $($rest:tt)*)?) => { $args = $args.scalar_bool($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, ptr: $v:expr $(, $($rest:tt)*)?) => { $args = $args.device_addr($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, r_ptr: ($v:expr, $len:expr) $(, $($rest:tt)*)?) => { $args = $args.ptr_access($v, $len, $crate::AccessMode::Read, stringify!($v)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, r_ptr: $v:expr $(, $($rest:tt)*)?) => { $args = $args.ptr_access($v, 1, $crate::AccessMode::Read, stringify!($v)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, w_ptr: ($v:expr, $len:expr) $(, $($rest:tt)*)?) => { $args = $args.ptr_access($v, $len, $crate::AccessMode::Write, stringify!($v)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, w_ptr: $v:expr $(, $($rest:tt)*)?) => { $args = $args.ptr_access($v, 1, $crate::AccessMode::Write, stringify!($v)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, rw_ptr: ($v:expr, $len:expr) $(, $($rest:tt)*)?) => { $args = $args.ptr_access($v, $len, $crate::AccessMode::ReadWrite, stringify!($v)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, rw_ptr: $v:expr $(, $($rest:tt)*)?) => { $args = $args.ptr_access($v, 1, $crate::AccessMode::ReadWrite, stringify!($v)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, r_opt: ($v:expr, $len:expr) $(, $($rest:tt)*)?) => { $args = $args.ptr_access($v.unwrap_or(0), $len, $crate::AccessMode::Read, stringify!($v)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, r_opt: $v:expr $(, $($rest:tt)*)?) => { $args = $args.ptr_access($v.unwrap_or(0), 1, $crate::AccessMode::Read, stringify!($v)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, w_opt: ($v:expr, $len:expr) $(, $($rest:tt)*)?) => { $args = $args.ptr_access($v.unwrap_or(0), $len, $crate::AccessMode::Write, stringify!($v)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, w_opt: $v:expr $(, $($rest:tt)*)?) => { $args = $args.ptr_access($v.unwrap_or(0), 1, $crate::AccessMode::Write, stringify!($v)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, rw_opt: ($v:expr, $len:expr) $(, $($rest:tt)*)?) => { $args = $args.ptr_access($v.unwrap_or(0), $len, $crate::AccessMode::ReadWrite, stringify!($v)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, rw_opt: $v:expr $(, $($rest:tt)*)?) => { $args = $args.ptr_access($v.unwrap_or(0), 1, $crate::AccessMode::ReadWrite, stringify!($v)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, acc_r: ($v:expr, $len:expr, $lbl:expr) $(, $($rest:tt)*)?) => { $args = $args.with_read($v, $len, $lbl); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, acc_w: ($v:expr, $len:expr, $lbl:expr) $(, $($rest:tt)*)?) => { $args = $args.with_write($v, $len, $lbl); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, acc_rw: ($v:expr, $len:expr, $lbl:expr) $(, $($rest:tt)*)?) => { $args = $args.with_rw($v, $len, $lbl); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, buf_ref: $v:expr $(, $($rest:tt)*)?) => { $args = $args.buf_ref($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, buf_mut: $v:expr $(, $($rest:tt)*)?) => { $args = $args.buf_mut($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, opt_buf_ref: $v:expr $(, $($rest:tt)*)?) => { $args = $args.opt_buf_ref($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
@@ -370,6 +452,7 @@ macro_rules! launch_args {
     (@push $args:ident, opt: $v:expr $(, $($rest:tt)*)?) => { $args = $args.device_addr($v.unwrap_or(0)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, pod: $v:expr $(, $($rest:tt)*)?) => { $args = $args.pod_bytes($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, pod_struct: $v:expr $(, $($rest:tt)*)?) => { $args = $args.pod_struct($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, pod_struct_raw: $v:expr $(, $($rest:tt)*)?) => { $args = $args.pod_struct_raw($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, slm: $v:expr $(, $($rest:tt)*)?) => { $args = $args.local_mem($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, synthetic: $v:expr $(, $($rest:tt)*)?) => { $args = $args.with_synthetic($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, if $cond:expr => { $($inner:tt)* } $(, $($rest:tt)*)?) => {
