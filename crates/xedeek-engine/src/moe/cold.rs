@@ -1,7 +1,6 @@
-//! Shared MoE expert-swap H2D staging, host cold-expert storage, route partitioning, and
+//! Shared MoE expert-swap H2D staging, host cold-expert storage, and
 //! CPU/NVFP4/MXFP4 cold-expert evaluation helpers shared across all MoE runners.
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -15,7 +14,7 @@ use xedeek_gpu::{DeviceArena, DeviceBuffer, Event, ImmediateList, PinnedHostBuff
 use xedeek_sys::{TempFileMmap, TempFileMmapWriter};
 
 use crate::causal_target::{
-    align64, expert_quant_cpu_moe_fmt, DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M,
+    align64, expert_quant_cpu_moe_fmt, DevSlice, ExpertByteLens, ExpertQuant,
 };
 use crate::policy::residency::{ExpertResidencyTracker, PreparedSwap, MAX_EXPERTS};
 use crate::EngineError;
@@ -25,117 +24,7 @@ use super::kernels::{
 };
 use super::meta::GroupedHotMeta;
 use super::packs::MAX_ROUTED_EXPERTS_CAP;
-
-/// Maximum cold expert groups in a batched decode/verify step (`MAX_VERIFY_M * MAX_ROUTED_EXPERTS_CAP`).
-const MAX_COLD_GROUPS: usize = MAX_VERIFY_M * MAX_ROUTED_EXPERTS_CAP;
-
-#[derive(Clone, Copy, Default)]
-struct ColdGroup {
-    expert: usize,
-    tokens: [usize; MAX_VERIFY_M],
-    weights: [f32; MAX_VERIFY_M],
-    len: usize,
-}
-
-/// A common supersequence of the rows' cold routes, plus distinct hot-expert tracking.
-/// At most one group is needed per visit, and each group contains at most one visit per row.
-pub(crate) struct ColdBatchRoutes {
-    groups: [ColdGroup; MAX_COLD_GROUPS],
-    order: [usize; MAX_COLD_GROUPS],
-    count: usize,
-    token: usize,
-    next: usize,
-    unique: u64,
-    visits: u64,
-    hot_seen: HotExpertBitset,
-}
-
-impl ColdBatchRoutes {
-    pub(crate) fn new() -> Self {
-        Self {
-            groups: [ColdGroup::default(); MAX_COLD_GROUPS],
-            order: [0; MAX_COLD_GROUPS],
-            count: 0,
-            token: 0,
-            next: 0,
-            unique: 0,
-            visits: 0,
-            hot_seen: HotExpertBitset::new(),
-        }
-    }
-
-    /// Receive row-major visits in their original router order.
-    pub(crate) fn push(&mut self, token: usize, expert: usize, weight: f32) {
-        if self.token != token {
-            self.token = token;
-            self.next = 0;
-        }
-        // Only reuse groups after this row's previous visit. Insert before
-        // the untouched suffix so a new leading expert need not break reuse.
-        let pending = &self.order[self.next..self.count];
-        if let Some(offset) = pending
-            .iter()
-            .position(|&i| self.groups[i].expert == expert)
-        {
-            self.next += offset;
-        } else {
-            if !self.order[..self.next]
-                .iter()
-                .any(|&i| self.groups[i].expert == expert)
-            {
-                self.unique += 1;
-            }
-            self.groups[self.count].expert = expert;
-            self.order.copy_within(self.next..self.count, self.next + 1);
-            self.order[self.next] = self.count;
-            self.count += 1;
-        }
-        let index = self.order[self.next];
-        self.next += 1;
-        let group = &mut self.groups[index];
-        group.tokens[group.len] = token;
-        group.weights[group.len] = weight;
-        group.len += 1;
-        self.visits += 1;
-    }
-
-    /// Partitions one token's routed `(ids, wts)` into cold groups and hot-expert bitset tracking.
-    pub(crate) fn push_row(
-        &mut self,
-        residency: Option<&ExpertResidencyTracker>,
-        layer: usize,
-        num_experts: usize,
-        token_idx: usize,
-        ids: &[i32],
-        wts: &[f32],
-    ) -> Result<(), EngineError> {
-        for (&eid, &wt) in ids
-            .iter()
-            .zip(wts)
-            .filter(|(&e, _)| e >= 0 && (e as usize) < num_experts)
-        {
-            let eu = eid as usize;
-            if residency.map_or(Ok(-1), |r| r.slot_of(layer as u32, eid as u32))? < 0 {
-                self.push(token_idx, eu, wt);
-            } else {
-                self.hot_seen.mark(eu);
-            }
-        }
-        Ok(())
-    }
-
-    /// Returns `(hot_unique, cold_unique, cold_visits)`.
-    pub(crate) fn stats(&self) -> (u64, u64, u64) {
-        (self.hot_seen.unique(), self.unique, self.visits)
-    }
-
-    pub(crate) fn groups(&self) -> impl ExactSizeIterator<Item = (usize, &[usize], &[f32])> {
-        self.order[..self.count].iter().map(|&i| {
-            let g = &self.groups[i];
-            (g.expert, &g.tokens[..g.len], &g.weights[..g.len])
-        })
-    }
-}
+use super::plan::{ColdCpuWorkItem, MAX_COLD_GROUPS};
 
 /// Empty [`CpuExpertBatchGroup`] template for stack-allocated batched CPU MoE dispatch.
 const EMPTY_BATCH_GROUP: CpuExpertBatchGroup<'static> = CpuExpertBatchGroup {
@@ -492,7 +381,7 @@ pub(crate) fn eval_cold_experts_m1<'a, S: ColdExpertSource<'a>>(
     source: &S,
     spec: ColdMoeSpec,
     eids: &[usize],
-    wts: &'a [f32],
+    wts: &[f32],
     x_u16: &[u16],
     y_u16: &mut [u16],
 ) -> Result<(), EngineError> {
@@ -743,18 +632,16 @@ impl<'a> PreparedColdPrefill<'a> {
 }
 
 /// Work descriptor for unified cold-expert CPU evaluation and H2D upload.
+#[derive(Clone, Copy)]
 pub(crate) enum ColdEvalWork<'a> {
-    M1 {
-        eids: &'a [usize],
-        wts: &'a [f32],
-    },
+    M1(&'a [ColdCpuWorkItem]),
     Batch {
         m: usize,
-        cold: &'a ColdBatchRoutes,
+        items: &'a [ColdCpuWorkItem],
     },
     Prefill {
         m: usize,
-        prepared: PreparedColdPrefill<'a>,
+        items: &'a [ColdCpuWorkItem],
     },
 }
 
@@ -774,7 +661,7 @@ pub(crate) fn run_cold_eval_upload<'a, S: ColdExpertSource<'a>>(
     work: ColdEvalWork<'a>,
 ) -> Result<(Duration, bool), EngineError> {
     let m = match &work {
-        ColdEvalWork::M1 { .. } => 1,
+        ColdEvalWork::M1(_) => 1,
         ColdEvalWork::Batch { m, .. } | ColdEvalWork::Prefill { m, .. } => *m,
     };
     let bytes = m * spec.hidden * 2;
@@ -784,11 +671,53 @@ pub(crate) fn run_cold_eval_upload<'a, S: ColdExpertSource<'a>>(
     );
     let t0 = Instant::now();
     match work {
-        ColdEvalWork::M1 { eids, wts } => eval_cold_experts_m1(cpu, src, spec, eids, wts, x, y)?,
-        ColdEvalWork::Batch { m, cold } => {
-            eval_cold_experts_batch(cpu, src, spec, m, cold.groups(), x, y)?;
+        ColdEvalWork::M1(items) => {
+            if items.len() <= MAX_ROUTED_EXPERTS_CAP {
+                let (mut eids, mut wts) = (
+                    [0usize; MAX_ROUTED_EXPERTS_CAP],
+                    [0.0f32; MAX_ROUTED_EXPERTS_CAP],
+                );
+                for (i, it) in items.iter().enumerate() {
+                    eids[i] = it.expert_id;
+                    wts[i] = it.route_weights[0];
+                }
+                eval_cold_experts_m1(
+                    cpu,
+                    src,
+                    spec,
+                    &eids[..items.len()],
+                    &wts[..items.len()],
+                    x,
+                    y,
+                )?;
+            } else {
+                let eids: Vec<usize> = items.iter().map(|it| it.expert_id).collect();
+                let wts: Vec<f32> = items.iter().map(|it| it.route_weights[0]).collect();
+                eval_cold_experts_m1(cpu, src, spec, &eids, &wts, x, y)?;
+            }
         }
-        ColdEvalWork::Prefill { m, prepared } => prepared.eval(cpu, spec, m, x, y)?,
+        ColdEvalWork::Batch { m, items } => {
+            let routes = items.iter().map(|it| {
+                (
+                    it.expert_id,
+                    it.token_indices.as_slice(),
+                    it.route_weights.as_slice(),
+                )
+            });
+            eval_cold_experts_batch(cpu, src, spec, m, routes, x, y)?;
+        }
+        ColdEvalWork::Prefill { m, items } => {
+            let routes = items.iter().map(|it| {
+                (
+                    it.expert_id,
+                    it.token_indices.as_slice(),
+                    it.route_weights.as_slice(),
+                )
+            });
+            if let Some(prepared) = PreparedColdPrefill::build(src, spec, routes)? {
+                prepared.eval(cpu, spec, m, x, y)?;
+            }
+        }
     }
     let elapsed = t0.elapsed();
     let cpu_dom = check_hot
@@ -797,231 +726,6 @@ pub(crate) fn run_cold_eval_upload<'a, S: ColdExpertSource<'a>>(
         .unwrap_or(false);
     d_dst.copy_h2d(ws, list, h_y, 0, bytes, None, &[])?;
     Ok((elapsed, cpu_dom))
-}
-
-/// Stack-allocated hot/cold partition of a single token's routed expert assignments.
-///
-/// Shared across `flash_next`, `MoeExecutor`, and `NemoChonkTarget` so every MoE runner applies
-/// identical slot lookup, bounds checking, and hot/cold splitting semantics.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct M1RouteSplit {
-    hot_slots: [i32; MAX_ROUTED_EXPERTS_CAP],
-    hot_wts: [f32; MAX_ROUTED_EXPERTS_CAP],
-    hot_cnt: usize,
-    cold_eids: [usize; MAX_ROUTED_EXPERTS_CAP],
-    cold_wts: [f32; MAX_ROUTED_EXPERTS_CAP],
-    cold_cnt: usize,
-}
-
-impl M1RouteSplit {
-    /// Returns `(hot_slots, hot_weights)` for GPU-resident routed experts.
-    #[inline]
-    #[must_use]
-    pub(crate) fn hot(&self) -> (&[i32], &[f32]) {
-        (
-            &self.hot_slots[..self.hot_cnt],
-            &self.hot_wts[..self.hot_cnt],
-        )
-    }
-
-    /// Returns `(cold_eids, cold_weights)` for CPU-evaluated routed experts.
-    #[inline]
-    #[must_use]
-    pub(crate) fn cold(&self) -> (&[usize], &[f32]) {
-        (
-            &self.cold_eids[..self.cold_cnt],
-            &self.cold_wts[..self.cold_cnt],
-        )
-    }
-}
-
-/// Partitions a single token's `(ids, wts)` into GPU-hot slot assignments and CPU-cold expert IDs.
-///
-/// When `strict_bounds` is `true`, an expert ID `>= num_experts` returns an error; otherwise
-/// out-of-range and negative sentinel IDs are skipped.
-pub(crate) fn partition_m1_routes(
-    residency: &ExpertResidencyTracker,
-    layer: usize,
-    num_experts: usize,
-    has_hot_pool: bool,
-    ids: &[i32],
-    wts: &[f32],
-    strict_bounds: bool,
-) -> Result<M1RouteSplit, EngineError> {
-    let mut split = M1RouteSplit {
-        hot_slots: [0; MAX_ROUTED_EXPERTS_CAP],
-        hot_wts: [0.0; MAX_ROUTED_EXPERTS_CAP],
-        hot_cnt: 0,
-        cold_eids: [0; MAX_ROUTED_EXPERTS_CAP],
-        cold_wts: [0.0; MAX_ROUTED_EXPERTS_CAP],
-        cold_cnt: 0,
-    };
-    let n = ids.len().min(wts.len()).min(MAX_ROUTED_EXPERTS_CAP);
-    for (&eid, &wt) in ids[..n].iter().zip(&wts[..n]) {
-        if eid < 0 {
-            continue;
-        }
-        if (eid as usize) >= num_experts {
-            if strict_bounds {
-                return Err(EngineError::Runtime(format!(
-                    "router returned out-of-range expert id {eid} (num_e={num_experts}) at layer={layer} k_eff={n} ids={:?} wts={:?}",
-                    &ids[..n],
-                    &wts[..n]
-                )));
-            }
-            continue;
-        }
-        let slot = if has_hot_pool {
-            residency.slot_of(layer as u32, eid as u32)?
-        } else {
-            -1
-        };
-        if slot >= 0 {
-            split.hot_slots[split.hot_cnt] = i32::from(slot);
-            split.hot_wts[split.hot_cnt] = wt;
-            split.hot_cnt += 1;
-        } else {
-            split.cold_eids[split.cold_cnt] = eid as usize;
-            split.cold_wts[split.cold_cnt] = wt;
-            split.cold_cnt += 1;
-        }
-    }
-    Ok(split)
-}
-
-/// Bitset tracker for counting distinct GPU-hot expert IDs across a batched (`M=2..=8`) decode step.
-struct HotExpertBitset {
-    stack: [u64; 8],
-    heap: Vec<u64>,
-    unique: u64,
-}
-
-impl HotExpertBitset {
-    const fn new() -> Self {
-        Self {
-            stack: [0u64; 8],
-            heap: Vec::new(),
-            unique: 0,
-        }
-    }
-
-    #[inline]
-    fn mark(&mut self, eid: usize) {
-        let word_idx = eid >> 6;
-        let bits: &mut [u64] = if word_idx < 8 && self.heap.is_empty() {
-            &mut self.stack
-        } else {
-            if self.heap.is_empty() {
-                self.heap = self.stack.to_vec();
-            }
-            if word_idx >= self.heap.len() {
-                self.heap.resize(word_idx + 1, 0);
-            }
-            &mut self.heap
-        };
-        let mask = 1u64 << (eid & 63);
-        let word = &mut bits[word_idx];
-        if (*word & mask) == 0 {
-            *word |= mask;
-            self.unique += 1;
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    const fn unique(&self) -> u64 {
-        self.unique
-    }
-}
-
-/// Dense grouped-expert CSR metadata ready to upload for multi-token (`M >= 2`) GPU MoE kernels.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct GroupedHotCsr {
-    pub(crate) slots: Vec<i32>,
-    pub(crate) cnts: Vec<i32>,
-    pub(crate) tids: Vec<i32>,
-    pub(crate) pids: Vec<i32>,
-    pub(crate) wts: Vec<f32>,
-    pub(crate) tok_cnt: Vec<i32>,
-    pub(crate) tok_pair_ids: Vec<i32>,
-}
-
-/// Partitioned multi-token (`M >= 2`) MoE routes split into GPU-hot CSR metadata and CPU-cold
-/// expert groups.
-pub(crate) struct GroupedMoeRoutes {
-    pub(crate) hot_csr: Option<GroupedHotCsr>,
-    pub(crate) cold_by_eid: BTreeMap<usize, (Vec<usize>, Vec<f32>)>,
-}
-
-impl GroupedMoeRoutes {
-    /// Partitions `m * top_k` row-major `(ids_all, wts_all)` into deterministic hot-slot CSR
-    /// tables (stride `m`) and cold-expert `(token_indices, route_weights)` groups.
-    pub(crate) fn partition(
-        residency: &ExpertResidencyTracker,
-        layer: usize,
-        has_hot_pool: bool,
-        m: usize,
-        top_k: usize,
-        ids_all: &[i32],
-        wts_all: &[f32],
-    ) -> Self {
-        let mut hot_by_slot: BTreeMap<i32, Vec<(i32, f32)>> = BTreeMap::new();
-        let mut cold_by_eid: BTreeMap<usize, (Vec<usize>, Vec<f32>)> = BTreeMap::new();
-        for tok in 0..m {
-            for (&eid, &wt) in ids_all[tok * top_k..(tok + 1) * top_k]
-                .iter()
-                .zip(&wts_all[tok * top_k..(tok + 1) * top_k])
-                .filter(|(&e, _)| e >= 0)
-            {
-                let slot = if has_hot_pool {
-                    residency.slot_of(layer as u32, eid as u32).unwrap_or(-1)
-                } else {
-                    -1
-                };
-                if slot >= 0 {
-                    hot_by_slot
-                        .entry(i32::from(slot))
-                        .or_default()
-                        .push((tok as i32, wt));
-                } else {
-                    let e = cold_by_eid.entry(eid as usize).or_default();
-                    e.0.push(tok);
-                    e.1.push(wt);
-                }
-            }
-        }
-        let hot_csr = (!hot_by_slot.is_empty()).then(|| {
-            let ng = hot_by_slot.len();
-            let (mut slots, mut cnts) = (vec![0i32; ng], vec![0i32; ng]);
-            let (mut tids, mut pids, mut wts) =
-                (vec![0i32; ng * m], vec![0i32; ng * m], vec![0.0f32; ng * m]);
-            let (mut tok_cnt, mut tok_pair_ids, mut pid) =
-                (vec![0i32; m], vec![0i32; m * top_k], 0i32);
-            for (g, (&slot, pairs)) in hot_by_slot.iter().enumerate() {
-                (slots[g], cnts[g]) = (slot, pairs.len() as i32);
-                for (j, &(tok, wt)) in pairs.iter().enumerate() {
-                    (tids[g * m + j], pids[g * m + j], wts[g * m + j]) = (tok, pid, wt);
-                    let tu = tok as usize;
-                    tok_pair_ids[tu * top_k + tok_cnt[tu] as usize] = pid;
-                    tok_cnt[tu] += 1;
-                    pid += 1;
-                }
-            }
-            GroupedHotCsr {
-                slots,
-                cnts,
-                tids,
-                pids,
-                wts,
-                tok_cnt,
-                tok_pair_ids,
-            }
-        });
-        Self {
-            hot_csr,
-            cold_by_eid,
-        }
-    }
 }
 
 /// Populates a flat `[num_layers * num_experts]` host slot table from `residency`.
@@ -1332,9 +1036,9 @@ fn slice_owned_expert<'a, T>(
 #[cfg(test)]
 mod tests {
     use super::{
-        eval_cold_experts_batch, slot_row_stage_offset, stage_expert_swap_payload, ColdBatchRoutes,
-        ColdExpertSource, ColdMoeBackend, ColdMoeSpec, HostLayerColdExperts, SlotRowStage,
-        SwapStageLayout, EMPTY_BATCH_GROUP, MAX_COLD_GROUPS,
+        eval_cold_experts_batch, populate_slot_table, slot_row_stage_offset,
+        stage_expert_swap_payload, ColdExpertSource, ColdMoeBackend, ColdMoeSpec,
+        HostLayerColdExperts, SlotRowStage, SwapStageLayout, EMPTY_BATCH_GROUP, MAX_COLD_GROUPS,
     };
     use crate::causal_target::{ExpertByteLens, ExpertQuant};
     use crate::EngineError;
@@ -1363,30 +1067,6 @@ mod tests {
                 down_sc: &self.dn_sc[eid * ds..(eid + 1) * ds],
             })
         }
-    }
-
-    #[test]
-    fn cold_batch_preserves_route_order_for_every_row() {
-        let mut routes = ColdBatchRoutes::new();
-        routes.push(0, 5, 0.6);
-        routes.push(0, 7, 0.4);
-        routes.push(1, 3, 0.5);
-        routes.push(1, 5, 0.3);
-        routes.push(1, 7, 0.2);
-        routes.push(2, 7, 0.9);
-        routes.push(2, 5, 0.1);
-
-        assert_eq!(routes.stats(), (0, 3, 7));
-        let groups: Vec<_> = routes.groups().collect();
-        assert_eq!(
-            groups,
-            [
-                (3, &[1][..], &[0.5][..]),
-                (5, &[0, 1][..], &[0.6, 0.3][..]),
-                (7, &[0, 1, 2][..], &[0.4, 0.2, 0.9][..]),
-                (5, &[2][..], &[0.1][..]),
-            ]
-        );
     }
 
     #[test]
@@ -1633,8 +1313,7 @@ mod tests {
     }
 
     #[test]
-    fn unified_route_partitioning_and_slot_table_cover_m1_batch_and_grouped() {
-        use super::{partition_m1_routes, populate_slot_table, GroupedMoeRoutes};
+    fn populate_slot_table_matches_tracker_across_layers() {
         use crate::policy::residency::{ExpertResidencyConfig, ExpertResidencyTracker};
 
         let mut tracker = ExpertResidencyTracker::new(ExpertResidencyConfig {
@@ -1647,53 +1326,8 @@ mod tests {
         tracker.init_hot_order(0, &[1, 4, 0, 2, 3, 5]).unwrap();
         tracker.init_hot_order(1, &[2, 5, 0, 1, 3, 4]).unwrap();
 
-        // Slot table matches tracker across all layers.
         let table = populate_slot_table(&tracker, 2, 6).unwrap();
         assert_eq!(table, [-1, 0, -1, -1, 1, -1, -1, -1, 0, -1, -1, 1]);
-
-        // M=1 partition splits hot slots and cold expert IDs cleanly, skipping negative sentinels.
-        let split = partition_m1_routes(
-            &tracker,
-            0,
-            6,
-            true,
-            &[4, 2, -1, 1],
-            &[0.4, 0.3, 0.1, 0.2],
-            true,
-        )
-        .unwrap();
-        assert_eq!(split.hot(), (&[1, 0][..], &[0.4, 0.2][..]));
-        assert_eq!(split.cold(), (&[2][..], &[0.3][..]));
-
-        // Strict bounds check rejects out-of-range expert ID.
-        assert!(partition_m1_routes(&tracker, 0, 6, true, &[6], &[1.0], true).is_err());
-
-        // Batched row collector counts unique hot experts and groups cold routes.
-        let mut cold = ColdBatchRoutes::new();
-        cold.push_row(Some(&tracker), 0, 6, 0, &[1, 3], &[0.6, 0.4])
-            .unwrap();
-        cold.push_row(Some(&tracker), 0, 6, 1, &[1, 4, 3], &[0.5, 0.3, 0.2])
-            .unwrap();
-        assert_eq!(cold.stats(), (2, 1, 2));
-
-        // Grouped M>=2 partition builds sorted CSR tables and cold groups.
-        let grouped = GroupedMoeRoutes::partition(
-            &tracker,
-            0,
-            true,
-            2,
-            2,
-            &[4, 2, 1, 4],
-            &[0.6, 0.4, 0.7, 0.3],
-        );
-        let csr = grouped.hot_csr.expect("hot CSR present");
-        assert_eq!(csr.slots, [0, 1]);
-        assert_eq!(csr.cnts, [1, 2]);
-        assert_eq!(csr.tids, [1, 0, 0, 1]);
-        assert_eq!(csr.pids, [0, 0, 1, 2]);
-        assert_eq!(csr.tok_cnt, [1, 2]);
-        assert_eq!(csr.tok_pair_ids, [1, 0, 0, 2]);
-        assert_eq!(grouped.cold_by_eid.get(&2), Some(&(vec![0], vec![0.4])));
     }
 
     #[test]

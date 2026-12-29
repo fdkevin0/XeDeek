@@ -9,11 +9,10 @@ use crate::policy::{ExpertResidencyTracker, PolicyError, SwapDecision};
 use crate::EngineError;
 
 use super::packs::{
-    moe_meta_addrs, MoeMetaAddrs, MoeMetaMut, PrefillMoeScratch, VerifyRouteEntry,
-    DEV_HOT_META_GROUP_CNT_OFF, DEV_HOT_META_GROUP_PAIRS_OFF, DEV_HOT_META_GROUP_SLOTS_OFF,
-    DEV_HOT_META_GROUP_TOKS_OFF, DEV_HOT_META_GROUP_WTS_OFF, DEV_HOT_META_TOK_CNT_OFF,
-    DEV_HOT_META_TOK_PAIRS_OFF, MAX_ROUTED_EXPERTS_CAP, PREFILL_CHUNK_M, PREFILL_META_GROUP_STRIDE,
-    PREFILL_META_MAX_GROUPS, SIZEOF_PREFILL_MOE_META,
+    moe_meta_addrs, MoeMetaAddrs, VerifyRouteEntry, DEV_HOT_META_GROUP_CNT_OFF,
+    DEV_HOT_META_GROUP_PAIRS_OFF, DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF,
+    DEV_HOT_META_GROUP_WTS_OFF, DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF,
+    MAX_ROUTED_EXPERTS_CAP, PREFILL_CHUNK_M, PREFILL_META_GROUP_STRIDE, PREFILL_META_MAX_GROUPS,
 };
 
 /// Target buffer layout for [`build_prefill_hot_meta_dev`].
@@ -213,91 +212,24 @@ pub(crate) fn try_build_resident_prefill_meta_dev<S: ComputeSink + ?Sized>(
     )?))
 }
 
-/// Packs routed prefill tokens for one chunk (`tok_base..tok_base + cm`) into optional
-/// `MoeMetaMut` hot groups (8 tokens/group) while appending cold hits into `sc.cold_{cnt,pairs}`.
-pub(crate) fn pack_prefill_chunk_hot_and_cold(
+/// Records routed prefill tokens for `[0..m]` into `residency`'s trailing 4-token block window.
+pub(crate) fn record_prefill_rows(
     residency: &mut ExpertResidencyTracker,
-    sc: &mut PrefillMoeScratch,
-    meta_bytes: Option<&mut [u8]>,
-    slot_row: &[i16],
-    (layer, tok_base, cm, num_e, top_k): (usize, usize, usize, usize, usize),
-    (can_hot, record_residency): (bool, bool),
-    (ids, wts, keff): (&[i32], &[f32], Option<&[i32]>),
-) -> Result<usize, EngineError> {
-    let mut meta = meta_bytes.map(|b| {
-        MoeMetaMut::from_bytes_mut(
-            &mut b[..SIZEOF_PREFILL_MOE_META],
-            PREFILL_META_MAX_GROUPS,
-            PREFILL_CHUNK_M,
-            cm,
-        )
-    });
-    let hot_on = can_hot && meta.is_some();
-    if hot_on {
-        sc.hot_eid_to_grp[..num_e].fill(-1);
-    }
-    let (mut ng, mut pair_cur) = (0usize, 0i32);
-    for tl in 0..cm {
-        let (t, row) = (tok_base + tl, (tok_base + tl) * top_k);
+    layer: usize,
+    m: usize,
+    top_k: usize,
+    ids: &[i32],
+    keff: Option<&[i32]>,
+) -> Result<(), PolicyError> {
+    for t in 0..m {
+        let row = t * top_k;
         let k_eff = keff
             .map_or(top_k, |ks| ks[t].max(0) as usize)
             .min(top_k)
             .min(MAX_ROUTED_EXPERTS_CAP);
-        if record_residency {
-            residency.record_prefill_token(layer as u32, &ids[row..row + k_eff], top_k as u32)?;
-        }
-        for (&eid, &wt) in ids[row..row + k_eff]
-            .iter()
-            .zip(&wts[row..row + k_eff])
-            .filter(|(&e, _)| e >= 0 && (e as usize) < num_e)
-        {
-            let eu = eid as usize;
-            let slot = if hot_on { slot_row[eu] } else { -1 };
-            if slot < 0 {
-                sc.cold_cnt[eu] += 1;
-                sc.cold_pairs.push((t, eid, wt));
-            } else if let Some(ref mut meta) = meta {
-                let mut g = sc.hot_eid_to_grp[eu];
-                if g < 0 || meta.group_is_full(g as usize) {
-                    if ng >= PREFILL_META_MAX_GROUPS {
-                        continue;
-                    }
-                    (g, ng) = (ng as i16, ng + 1);
-                    sc.hot_eid_to_grp[eu] = g;
-                    meta.init_group(g as usize, i32::from(slot), 0);
-                }
-                meta.push_group_pair(g as usize, tl, pair_cur, wt);
-                pair_cur += 1;
-            }
-        }
+        residency.record_prefill_token(layer as u32, &ids[row..row + k_eff], top_k as u32)?;
     }
-    Ok(ng)
-}
-
-/// Packs routed prefill tokens into `MoeMetaMut` hot groups (8 tokens/group) and builds
-/// flat CSR cold-expert arrays in `sc`. Shared by `flash_next` and `MoeExecutor`.
-pub(crate) fn pack_prefill_hot_and_cold_groups(
-    residency: &mut ExpertResidencyTracker,
-    sc: &mut PrefillMoeScratch,
-    meta_bytes: &mut [u8],
-    slot_row: &[i16],
-    (layer, m, num_e, top_k): (usize, usize, usize, usize),
-    (can_hot, record_residency): (bool, bool),
-    pack: (&[i32], &[f32], Option<&[i32]>),
-) -> Result<usize, EngineError> {
-    sc.cold_cnt[..num_e].fill(0);
-    sc.cold_pairs.clear();
-    let ng = pack_prefill_chunk_hot_and_cold(
-        residency,
-        sc,
-        Some(meta_bytes),
-        slot_row,
-        (layer, 0, m, num_e, top_k),
-        (can_hot, record_residency),
-        pack,
-    )?;
-    sc.build_csr_cold(num_e);
-    Ok(ng)
+    Ok(())
 }
 
 /// Distinguishes prefill, online decode, and speculative verify passes sharing MoE kernels.

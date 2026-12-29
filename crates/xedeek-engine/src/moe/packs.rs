@@ -1,7 +1,6 @@
 //! POD MoE routing/dispatch packs and host-device layout encoders matching C++ kernels.
 
 use crate::causal_target::MAX_VERIFY_M;
-use crate::policy::{ExpertWork, Placement};
 use bytemuck::{Pod, Zeroable};
 use core::mem::{align_of, offset_of, size_of};
 
@@ -225,24 +224,11 @@ impl<'a> MoeMetaMut<'a> {
     }
 
     #[inline]
-    pub(super) fn group_is_full(&self, g: usize) -> bool {
-        self.group_tok_cnt[g] >= PREFILL_META_GROUP_STRIDE as i32
-    }
-
-    #[inline]
     pub(super) fn push_group_pair(&mut self, g: usize, tok: usize, pid: i32, wt: f32) {
         let pos = self.group_tok_cnt[g] as usize;
         self.group_tok_cnt[g] = (pos + 1) as i32;
         self.record_pair(g * PREFILL_META_GROUP_STRIDE + pos, tok, pid, wt);
     }
-}
-
-/// Cold expert CSR slice scheduled for PCIe streaming onto A770.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct GpuColdEntry {
-    pub(crate) eid: usize,
-    pub(crate) off: usize,
-    pub(crate) cnt: usize,
 }
 
 /// Decodes `(ids, wts, keff)` slices from a raw `SIZEOF_BATCH_ROUTED_PACK` buffer.
@@ -254,73 +240,4 @@ pub(crate) fn batch_routed_slices(b: &[u8]) -> (&[i32], &[f32], &[i32]) {
         bytemuck::cast_slice(&b[BATCH_ROUTED_WTS_OFF..BATCH_ROUTED_KEFF_OFF]),
         bytemuck::cast_slice(&b[BATCH_ROUTED_KEFF_OFF..SIZEOF_BATCH_ROUTED_PACK]),
     )
-}
-
-/// Reusable zero-alloc flat CSR routing and makespan scratch buffers for prefill MoE execution.
-pub(crate) struct PrefillMoeScratch {
-    pub(crate) hot_eid_to_grp: Vec<i16>,
-    pub(crate) cold_cnt: Vec<i32>,
-    pub(crate) cold_off: Vec<i32>,
-    pub(crate) cold_pairs: Vec<(usize, i32, f32)>,
-    pub(crate) cold_tok_ids: Vec<usize>,
-    pub(crate) cold_wts: Vec<f32>,
-    pub(crate) gpu_cold_mask: Vec<u8>,
-    pub(crate) gpu_cold_list: Vec<GpuColdEntry>,
-    pub(crate) works: Vec<ExpertWork>,
-    pub(crate) placements: Vec<Placement>,
-}
-
-impl PrefillMoeScratch {
-    pub(crate) fn new(num_experts: usize) -> Self {
-        let cap = PREFILL_CHUNK_M * MAX_ROUTED_EXPERTS_CAP;
-        Self {
-            hot_eid_to_grp: vec![-1; num_experts],
-            cold_cnt: vec![0; num_experts],
-            cold_off: vec![0; num_experts],
-            cold_pairs: Vec::with_capacity(cap),
-            cold_tok_ids: Vec::with_capacity(cap),
-            cold_wts: Vec::with_capacity(cap),
-            gpu_cold_mask: vec![0; num_experts],
-            gpu_cold_list: Vec::with_capacity(num_experts),
-            works: Vec::with_capacity(num_experts),
-            placements: Vec::with_capacity(num_experts),
-        }
-    }
-
-    /// Builds flat CSR cold-expert token/weight arrays from `cold_cnt` and `cold_pairs`.
-    pub(crate) fn build_csr_cold(&mut self, num_e: usize) {
-        let mut total = 0i32;
-        for e in 0..num_e {
-            let c = self.cold_cnt[e];
-            if c > 0 {
-                (self.cold_off[e], total) = (total, total + c);
-            }
-        }
-        self.cold_tok_ids.resize(total as usize, 0);
-        self.cold_wts.resize(total as usize, 0.0);
-        for &(tok, eid, wt) in &self.cold_pairs {
-            let idx = self.cold_off[eid as usize] as usize;
-            self.cold_off[eid as usize] += 1;
-            (self.cold_tok_ids[idx], self.cold_wts[idx]) = (tok, wt);
-        }
-        for e in 0..num_e {
-            self.cold_off[e] -= self.cold_cnt[e];
-        }
-    }
-
-    /// Iterates non-empty CSR cold-expert `(eid, tok_ids, wts)` groups, optionally skipping GPU-masked experts.
-    pub(crate) fn cold_csr_groups(
-        &self,
-        num_e: usize,
-        skip_gpu_masked: bool,
-    ) -> impl Iterator<Item = (usize, &[usize], &[f32])> {
-        (0..num_e)
-            .filter(move |&e| {
-                self.cold_cnt[e] > 0 && (!skip_gpu_masked || self.gpu_cold_mask[e] == 0)
-            })
-            .map(|e| {
-                let (o, c) = (self.cold_off[e] as usize, self.cold_cnt[e] as usize);
-                (e, &self.cold_tok_ids[o..o + c], &self.cold_wts[o..o + c])
-            })
-    }
 }

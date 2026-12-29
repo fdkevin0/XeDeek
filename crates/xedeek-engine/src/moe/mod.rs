@@ -10,6 +10,7 @@ mod kernels;
 mod loader;
 mod meta;
 mod packs;
+mod plan;
 mod waves;
 
 pub(crate) use cold::{populate_slot_table, HotExpertSlices};

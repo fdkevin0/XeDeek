@@ -1,5 +1,6 @@
-//! Heterogeneous 2-bank ping-pong PCIe cold-expert streaming (`HeterogeneousMakespanPlanner`)
-//! overlapped concurrently with Zen 4 AVX-512 sparse tail execution for both `M <= 512` and `LBL`.
+//! Thin 2-bank ping-pong PCIe cold-expert wave executor overlapped concurrently with
+//! Zen 4 AVX-512 sparse tail execution for both `M <= 512` and `LBL`, driven by
+//! [`super::plan::PcieWaveSchedule`].
 
 use std::collections::BTreeMap;
 
@@ -11,10 +12,7 @@ use xedeek_gpu::{
 };
 
 use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M};
-use crate::policy::{
-    BranchReadyUs, CostCurve, DeviceTopologyProfile, ExpertResidencyTracker, ExpertStorage,
-    ExpertWork, HeterogeneousMakespanPlanner, Placement,
-};
+use crate::policy::ExpertResidencyTracker;
 use crate::EngineError;
 
 use super::cold::{
@@ -24,11 +22,15 @@ use super::kernels::{
     dispatch_grouped_moe_pair, GroupedMoeDispatch, GroupedMoeIo, HotExpertAddrs, PackedMoeIo,
 };
 use super::loader::{MoeGpuCtx, OwnedLayerExperts, PackedWaveStaging, SplitMoeScratch};
-use super::meta::{pack_prefill_chunk_hot_and_cold, GroupedHotMeta};
+use super::meta::{record_prefill_rows, GroupedHotMeta};
 use super::packs::{
-    moe_meta_bytes, GpuColdEntry, MoeMetaMut, PrefillMoeScratch, LBL_META_MAX_GROUPS,
-    LBL_WINDOW_TOKENS, PREFILL_CHUNK_M, PREFILL_META_GROUP_STRIDE, PREFILL_META_MAX_GROUPS,
-    SIZEOF_LBL_MOE_WAVE_META, SIZEOF_PREFILL_MOE_META,
+    moe_meta_bytes, MoeMetaMut, LBL_META_MAX_GROUPS, LBL_WINDOW_TOKENS, PREFILL_CHUNK_M,
+    PREFILL_META_GROUP_STRIDE, PREFILL_META_MAX_GROUPS, SIZEOF_LBL_MOE_WAVE_META,
+    SIZEOF_PREFILL_MOE_META,
+};
+use super::plan::{
+    plan_moe_step, plan_pcie_waves, ColdCpuWorkItem, ColdPlanMode, HotPlanMode, MoeRoutes,
+    MoeStepConfig, PcieWaveSchedule, ResidencySnapshot, WaveExpertPlan, WavePlanConfig,
 };
 
 const NO_WAIT: &[&Event] = &[];
@@ -304,6 +306,33 @@ impl SplitWaveStaging {
         Ok(())
     }
 
+    pub(super) fn can_stream(&self, lens: ExpertByteLens) -> bool {
+        let exp_b = lens.total_bytes();
+        let pb = lens.as_bytes_array();
+        let eb = [
+            pb[0],
+            pb[1],
+            usize::from(self.d_pcie_dsts[2].is_some()) * 8,
+            pb[2],
+            usize::from(self.d_pcie_dsts[4].is_some()) * 4,
+            pb[3],
+        ];
+        let stride: usize = eb.iter().sum();
+        let has_cap = (0..6).filter(|&p| eb[p] > 0).all(|p| {
+            self.d_pcie_dsts[p]
+                .as_ref()
+                .is_some_and(|b| b.len() >= self.pcie_miss_cap.saturating_mul(eb[p]))
+        });
+        self.pcie_miss_cap >= 2
+            && exp_b > 0
+            && has_cap
+            && self.h_pcie_stage.len() >= self.pcie_miss_cap.saturating_mul(stride)
+    }
+
+    pub(super) const fn pcie_miss_cap(&self) -> usize {
+        self.pcie_miss_cap
+    }
+
     pub(super) fn staging_and_dsts(&mut self) -> (WaveStagingRef<'_>, PcieDsts<'_>) {
         (
             WaveStagingRef {
@@ -320,24 +349,20 @@ impl SplitWaveStaging {
     }
 }
 
-/// Populates [`PrefillMoeScratch`] flat CSR arrays from `GroupedMoeRoutes::cold_by_eid`.
-pub(super) fn populate_cold_csr_from_map(
-    sc: &mut PrefillMoeScratch,
-    num_e: usize,
-    cold_by_eid: &BTreeMap<usize, (Vec<usize>, Vec<f32>)>,
-) {
-    sc.cold_cnt[..num_e].fill(0);
-    sc.cold_off[..num_e].fill(0);
-    sc.cold_tok_ids.clear();
-    sc.cold_wts.clear();
-    for (&eid, (toks, wts)) in cold_by_eid {
-        if eid < num_e && !toks.is_empty() {
-            sc.cold_off[eid] = sc.cold_tok_ids.len() as i32;
-            sc.cold_cnt[eid] = toks.len() as i32;
-            sc.cold_tok_ids.extend_from_slice(toks);
-            sc.cold_wts.extend_from_slice(wts);
-        }
-    }
+/// Checks whether a `PackedWaveStaging` and arena `pcie_dsts` can stream 2-bank PCIe cold waves.
+pub(super) fn packed_can_stream(
+    pk: &PackedWaveStaging,
+    dsts: &[DevSlice; 6],
+    lens: ExpertByteLens,
+) -> bool {
+    let exp_b = lens.total_bytes();
+    let d = PcieDsts::Arena(dsts);
+    let eb = d.plane_bytes(lens);
+    let stride: usize = eb.iter().sum();
+    pk.pcie_miss_cap >= 2
+        && exp_b > 0
+        && d.has_capacity(pk.pcie_miss_cap, eb)
+        && pk.h_pcie_stage.len() >= pk.pcie_miss_cap.saturating_mul(stride)
 }
 
 /// Concrete borrowed GPU/DMA environment for [`run_cold_waves`] (0 `dyn`, 0 extra allocs).
@@ -352,12 +377,22 @@ pub(crate) struct ColdWaveEnv<'a, 'b> {
     pub(crate) io: PackedMoeIo,
 }
 
+impl ColdWaveEnv<'_, '_> {
+    fn can_stream_waves(&self) -> bool {
+        let (exp_b, cap) = (self.lens.total_bytes(), self.pk.pcie_miss_cap);
+        let eb = self.dsts.plane_bytes(self.lens);
+        let stride: usize = eb.iter().sum();
+        cap >= 2
+            && exp_b > 0
+            && self.dsts.has_capacity(cap, eb)
+            && self.pk.h_pcie_stage.len() >= cap.saturating_mul(stride)
+    }
+}
+
 pub(crate) enum ColdWaveMode<'a> {
     Chunk {
         m: usize,
         prior_init: bool,
-        ready_gpu_us: f64,
-        max_pairs: usize,
         mcfg: (usize, usize, usize),
         d_meta: &'a mut DeviceBuffer,
         h_x_norm: &'a PinnedHostBuffer,
@@ -373,124 +408,16 @@ pub(crate) enum ColdWaveMode<'a> {
 }
 
 #[inline]
-fn read_prefill_gpu_min_toks_env() -> i32 {
+pub(super) fn read_prefill_gpu_min_toks_env() -> i32 {
     std::env::var("XEDEEK_PREFILL_GPU_MIN_TOKS")
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
         .unwrap_or(-1)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pure cold-expert CPU/GPU partitioner shared by live waves and deterministic tests"
-)]
-fn plan_cold_gpu_partition(
-    sc: &mut PrefillMoeScratch,
-    num_e: usize,
-    exp_b: usize,
-    cap: usize,
-    can_stream: bool,
-    ready_gpu_us: f64,
-    min_gpu: usize,
-    override_min_toks: i32,
-) -> Result<(), EngineError> {
-    sc.gpu_cold_mask[..num_e].fill(0);
-    sc.gpu_cold_list.clear();
-    if can_stream && override_min_toks != 0 && num_e > 0 {
-        if override_min_toks > 0 {
-            for e in 0..num_e {
-                sc.gpu_cold_mask[e] = u8::from(sc.cold_cnt[e] >= override_min_toks);
-            }
-        } else {
-            sc.works.clear();
-            sc.works.extend(
-                (0..num_e)
-                    .filter(|&e| sc.cold_cnt[e] > 0)
-                    .map(|e| ExpertWork {
-                        expert_id: e as u32,
-                        routed_tokens: sc.cold_cnt[e],
-                        packed_bytes: exp_b,
-                        storage: ExpertStorage::PinnedHost,
-                    }),
-            );
-            if !sc.works.is_empty() {
-                sc.placements.resize(sc.works.len(), Placement::Cpu);
-                let mut prof = DeviceTopologyProfile::a770_7500f_prefill(exp_b, (cap / 2).max(1));
-                prof.costs.cpu_kernel = CostCurve {
-                    intercept: 35.0,
-                    slope: 9.0,
-                    knee: 16.0,
-                    tail_slope: 11.0,
-                };
-                prof.costs.mmap_stage = CostCurve::linear(110.0);
-                prof.costs.h2d = CostCurve::linear(125.0);
-                prof.costs.cpu_dma_overlap = CostCurve::linear(0.15);
-                let ready = BranchReadyUs {
-                    cpu: 0.0,
-                    gpu: ready_gpu_us.max(0.0),
-                    copy: 0.0,
-                };
-                HeterogeneousMakespanPlanner::plan(&prof, &sc.works, ready, &mut sc.placements)?;
-                if sc
-                    .placements
-                    .iter()
-                    .filter(|&&p| p == Placement::Gpu)
-                    .count()
-                    >= min_gpu.max(1)
-                {
-                    for (w, &p) in sc.works.iter().zip(&sc.placements) {
-                        sc.gpu_cold_mask[w.expert_id as usize] = u8::from(p == Placement::Gpu);
-                    }
-                }
-            }
-        }
-    }
-    sc.gpu_cold_list.extend(
-        (0..num_e)
-            .filter(|&e| sc.cold_cnt[e] > 0 && sc.gpu_cold_mask[e] != 0)
-            .map(|e| GpuColdEntry {
-                eid: e,
-                off: sc.cold_off[e] as usize,
-                cnt: sc.cold_cnt[e] as usize,
-            }),
-    );
-    Ok(())
-}
-
-fn partition_and_list_cold(
-    env: &ColdWaveEnv<'_, '_>,
-    sc: &mut PrefillMoeScratch,
-    ready_gpu_us: f64,
-    min_gpu: usize,
-) -> Result<(), EngineError> {
-    let (num_e, exp_b, cap) = (
-        env.num_experts,
-        env.lens.total_bytes(),
-        env.pk.pcie_miss_cap,
-    );
-    let eb = env.dsts.plane_bytes(env.lens);
-    let stride: usize = eb.iter().sum();
-    let can = cap >= 2
-        && exp_b > 0
-        && env.dsts.has_capacity(cap, eb)
-        && env.pk.h_pcie_stage.len() >= cap.saturating_mul(stride);
-    plan_cold_gpu_partition(
-        sc,
-        num_e,
-        exp_b,
-        cap,
-        can,
-        ready_gpu_us,
-        min_gpu,
-        read_prefill_gpu_min_toks_env(),
-    )
-}
-
 struct ColdWaveGeom {
     total_m: usize,
-    tok_step: usize,
     prior_init: bool,
-    max_pairs: usize,
     mcfg: (usize, usize, usize),
     io_addrs: [u64; 3],
     moe_mid_addr: u64,
@@ -502,7 +429,7 @@ fn stage_wave_bytes(
     host: &HostLayerColdExperts,
     lens: ExpertByteLens,
     lgs: (&[f32], &[f32]),
-    wave: &[GpuColdEntry],
+    wave: &[WaveExpertPlan],
     (bank_exp, eb, pbk): (usize, [usize; 6], usize),
 ) -> Result<[usize; 6], EngineError> {
     let sbase = pbk * bank_exp;
@@ -511,13 +438,18 @@ fn stage_wave_bytes(
         offs[i] = offs[i - 1] + bank_exp * eb[i - 1];
     }
     for (i, ge) in wave.iter().enumerate() {
-        let raws = host.view_raw_bytes(ge.eid, lens)?;
+        let raws = host.view_raw_bytes(ge.expert_id, lens)?;
         let gg: &[u8] = if eb[2] > 0 {
-            cast_slice(&lgs.0[2 * ge.eid..2 * ge.eid + 2])
+            cast_slice(&lgs.0[2 * ge.expert_id..2 * ge.expert_id + 2])
         } else {
             &[]
         };
-        let dg_b = lgs.1.get(ge.eid).copied().unwrap_or(0.0).to_le_bytes();
+        let dg_b = lgs
+            .1
+            .get(ge.expert_id)
+            .copied()
+            .unwrap_or(0.0)
+            .to_le_bytes();
         let dg = if eb[4] > 0 { &dg_b[..] } else { &[] };
         for (p, src) in [raws[0], raws[1], gg, raws[2], dg, raws[3]]
             .into_iter()
@@ -528,45 +460,6 @@ fn stage_wave_bytes(
         }
     }
     Ok(offs)
-}
-
-fn find_wave_tok_hi(
-    sc: &PrefillMoeScratch,
-    wave: &[GpuColdEntry],
-    cur: &[usize],
-    (tok_lo, geom): (usize, &ColdWaveGeom),
-    next_cur: &mut [usize],
-    cand: &mut [usize],
-) -> usize {
-    let measure = |hi: usize, ends: &mut [usize]| {
-        let (mut p, mut g) = (0, 0);
-        for (i, ge) in wave.iter().enumerate() {
-            let tk = sc.cold_tok_ids[ge.off + cur[i]..ge.off + ge.cnt].partition_point(|&t| t < hi);
-            (ends[i], p, g) = (
-                cur[i] + tk,
-                p + tk,
-                g + tk.div_ceil(PREFILL_META_GROUP_STRIDE),
-            );
-        }
-        p <= geom.max_pairs && g <= geom.mcfg.0
-    };
-    if measure(geom.total_m, next_cur) {
-        return geom.total_m;
-    }
-    let mut tok_hi = (tok_lo + geom.tok_step).min(geom.total_m);
-    if !measure(tok_hi, cand) {
-        tok_hi = tok_lo + 1;
-        let _ = measure(tok_hi, cand);
-    }
-    loop {
-        next_cur.copy_from_slice(cand);
-        let try_hi = (tok_hi + geom.tok_step).min(geom.total_m);
-        if tok_hi >= geom.total_m || !measure(try_hi, cand) {
-            break;
-        }
-        tok_hi = try_hi;
-    }
-    tok_hi
 }
 
 /// Monomorphized backend decoupling the 2-bank PCIe wave loop from live Level Zero queues.
@@ -783,19 +676,20 @@ impl ColdWaveOps for LiveWaveOps<'_, '_, '_> {
 
 fn execute_gpu_cold_waves<O: ColdWaveOps>(
     ops: &mut O,
-    (host, lgs, sc): (&HostLayerColdExperts, (&[f32], &[f32]), &PrefillMoeScratch),
+    (host, lgs): (&HostLayerColdExperts, (&[f32], &[f32])),
+    schedule: &PcieWaveSchedule,
     (lens, spec, geom): (ExpertByteLens, ColdMoeSpec, &ColdWaveGeom),
 ) -> Result<(), EngineError> {
     let (h, bank_exp, eb, weights, m_addr) = (
         spec.hidden,
-        ops.bank_exp(),
+        schedule.bank_capacity.max(ops.bank_exp()),
         ops.plane_bytes(),
         ops.weights(),
         ops.meta_base_addr(),
     );
-    let (mut pcie_used, mut meta_used, mut meta_cur) = (ops.initial_bank_busy(), [false, false], 0);
-    for (wi, wave) in sc.gpu_cold_list.chunks(bank_exp).enumerate() {
-        let (pbk, sbase) = (wi & 1, (wi & 1) * bank_exp);
+    let (mut pcie_used, mut meta_used) = (ops.initial_bank_busy(), [false, false]);
+    for wave in &schedule.waves {
+        let (pbk, sbase) = (wave.bank, wave.slot_base);
         if pcie_used[pbk] {
             ops.wait_bank_compute(pbk)?;
         }
@@ -804,20 +698,12 @@ fn execute_gpu_cold_waves<O: ColdWaveOps>(
             host,
             lens,
             lgs,
-            wave,
+            &wave.experts,
             (bank_exp, eb, pbk),
         )?;
-        ops.dma_wave_planes(pbk, sbase, wave.len(), eb, offs)?;
-        let (mut cur, mut next_cur, mut cand) = (
-            vec![0; wave.len()],
-            vec![0; wave.len()],
-            vec![0; wave.len()],
-        );
-        let (prior_w, mut need_dep, mut tok_lo) = (wi > 0 || geom.prior_init, true, 0usize);
-        while tok_lo < geom.total_m {
-            let tok_hi = find_wave_tok_hi(sc, wave, &cur, (tok_lo, geom), &mut next_cur, &mut cand);
-            let (sub_m, mbk) = (tok_hi - tok_lo, meta_cur & 1);
-            meta_cur += 1;
+        ops.dma_wave_planes(pbk, sbase, wave.experts.len(), eb, offs)?;
+        for sub in &wave.subchunks {
+            let (sub_m, mbk) = (sub.tok_hi - sub.tok_lo, sub.meta_bank);
             if meta_used[mbk] {
                 ops.wait_meta_copy(mbk)?;
             }
@@ -828,28 +714,26 @@ fn execute_gpu_cold_waves<O: ColdWaveOps>(
                 sub_m,
             );
             let (mut wg, mut wp) = (0usize, 0i32);
-            for (i, ge) in wave.iter().enumerate() {
-                for p in (cur[i]..next_cur[i]).step_by(PREFILL_META_GROUP_STRIDE) {
-                    let gc = (next_cur[i] - p).min(PREFILL_META_GROUP_STRIDE);
-                    meta.init_group(wg, (sbase + i) as i32, gc as i32);
+            for (ge, &(lo, hi)) in wave.experts.iter().zip(&sub.expert_ranges) {
+                for p in (lo..hi).step_by(PREFILL_META_GROUP_STRIDE) {
+                    let gc = (hi - p).min(PREFILL_META_GROUP_STRIDE);
+                    meta.init_group(wg, ge.wave_slot as i32, gc as i32);
                     for r in 0..gc {
-                        let idx = ge.off + p + r;
                         meta.record_pair(
                             wg * PREFILL_META_GROUP_STRIDE + r,
-                            sc.cold_tok_ids[idx] - tok_lo,
+                            ge.token_indices[p + r] - sub.tok_lo,
                             wp,
-                            sc.cold_wts[idx],
+                            ge.route_weights[p + r],
                         );
                         wp += 1;
                     }
                     wg += 1;
                 }
-                cur[i] = next_cur[i];
             }
-            let byte_off = tok_lo * h * 2;
-            let wait_dma = need_dep.then_some(pbk);
+            let byte_off = sub.tok_lo * h * 2;
+            let wait_dma = sub.wait_dma.then_some(pbk);
             if wg == 0 {
-                let zero = (!prior_w).then_some((byte_off, sub_m * h * 2));
+                let zero = (!sub.accumulate_residual).then_some((byte_off, sub_m * h * 2));
                 ops.empty_subchunk_sync(wait_dma, zero)?;
             } else {
                 meta_used[mbk] = true;
@@ -859,13 +743,12 @@ fn execute_gpu_cold_waves<O: ColdWaveOps>(
                     mid: geom.moe_mid_addr,
                     pair_out: geom.io_addrs[1],
                     y: y_addr,
-                    residual_add: prior_w.then_some(y_addr),
+                    residual_add: sub.accumulate_residual.then_some(y_addr),
                 };
                 let gmeta = GroupedHotMeta::from_prefill_base(m_addr, geom.mcfg.0, geom.mcfg.1, wg);
                 let d = spec.grouped_dispatch(weights, gmeta, io, sub_m);
                 ops.upload_meta_and_dispatch(mbk, geom.mcfg.2, wait_dma, &d)?;
             }
-            (need_dep, tok_lo) = (false, tok_hi);
         }
         ops.signal_bank_compute(pbk)?;
         pcie_used[pbk] = true;
@@ -877,7 +760,8 @@ fn run_gpu_cold_waves(
     env: &mut ColdWaveEnv<'_, '_>,
     d_meta: Result<&mut DeviceBuffer, DevSlice>,
     lbl_meta: Option<&mut [PinnedHostBuffer; 2]>,
-    (host, lgs, sc): (&HostLayerColdExperts, (&[f32], &[f32]), &PrefillMoeScratch),
+    (host, lgs): (&HostLayerColdExperts, (&[f32], &[f32])),
+    schedule: &PcieWaveSchedule,
     (bank_exp, geom, x_buf, hot_buf): (
         usize,
         &ColdWaveGeom,
@@ -902,45 +786,71 @@ fn run_gpu_cold_waves(
         bank_exp,
         hot_buf,
     };
-    execute_gpu_cold_waves(&mut ops, (host, lgs, sc), (lens, spec, geom))
+    execute_gpu_cold_waves(&mut ops, (host, lgs), schedule, (lens, spec, geom))
 }
 
-/// Partitions cold experts and executes concurrent CPU sparse-tail + 2-bank PCIe wave streaming.
-#[expect(
-    clippy::too_many_lines,
-    reason = "partitions chunk vs LBL cold waves and spawns overlapped CPU tail + PCIe wave execution"
-)]
+fn build_lbl_wave_geom(
+    env: &ColdWaveEnv<'_, '_>,
+    lbl_ws: &mut LblHostWorkspace,
+    (win_m, cap, chunks, any_hot, has_waves): (usize, usize, usize, bool, bool),
+) -> (ColdWaveGeom, DevSlice) {
+    let h = env.spec.hidden;
+    if any_hot && has_waves {
+        let hb = lbl_ws.hot_out.as_bytes_mut();
+        for (c, &has) in lbl_ws.chunk_has_hot[..chunks].iter().enumerate() {
+            if !has {
+                let (co, cm) = (c * cap, (win_m - c * cap).min(cap));
+                hb[co * 2 * h..(co + cm) * 2 * h].fill(0);
+            }
+        }
+    }
+    let (io_b, base) = (align256(win_m * h * 2), env.io.moe_pair_out);
+    let in_xhc = env.io.x_hc.alloc_bytes() >= SIZEOF_LBL_MOE_WAVE_META;
+    let off_p = 2 * io_b + usize::from(!in_xhc) * align256(SIZEOF_LBL_MOE_WAVE_META);
+    let dm = if in_xhc {
+        env.io.x_hc
+    } else {
+        base.offset_bytes(2 * io_b)
+    };
+    let io = [base, base.offset_bytes(off_p), base.offset_bytes(io_b)];
+    let geom = ColdWaveGeom {
+        total_m: win_m,
+        prior_init: any_hot,
+        mcfg: (
+            LBL_META_MAX_GROUPS,
+            LBL_WINDOW_TOKENS,
+            SIZEOF_LBL_MOE_WAVE_META,
+        ),
+        io_addrs: io.map(DevSlice::addr),
+        moe_mid_addr: env.io.moe_mid.addr(),
+        io,
+    };
+    (geom, dm)
+}
+
+/// Executes a pre-planned [`PcieWaveSchedule`] concurrently with CPU sparse-tail work items.
 pub(crate) fn run_cold_waves(
     env: &mut ColdWaveEnv<'_, '_>,
     cpu_engine: &CpuMoeEngine,
-    sc: &mut PrefillMoeScratch,
     owned: Option<&OwnedLayerExperts>,
+    schedule: &PcieWaveSchedule,
+    cpu_tail: &[ColdCpuWorkItem],
     mode: ColdWaveMode<'_>,
 ) -> Result<(bool, bool), EngineError> {
-    let (h, num_e, tk, bank_exp) = (
-        env.spec.hidden,
-        env.num_experts,
-        env.top_k,
-        (env.pk.pcie_miss_cap / 2).max(1),
-    );
+    let (h, bank_exp) = (env.spec.hidden, (env.pk.pcie_miss_cap / 2).max(1));
     let (geom, d_meta, x_buf, y_buf, hot_buf, lbl_meta) = match mode {
         ColdWaveMode::Chunk {
             m,
             prior_init,
-            ready_gpu_us,
-            max_pairs,
             mcfg,
             d_meta,
             h_x_norm,
             h_y_cpu,
         } => {
-            partition_and_list_cold(env, sc, ready_gpu_us, 1)?;
             let io = [env.io.norm, env.io.moe_pair_out, env.io.moe_out];
             let geom = ColdWaveGeom {
                 total_m: m,
-                tok_step: mcfg.1,
                 prior_init,
-                max_pairs,
                 mcfg,
                 io_addrs: io.map(DevSlice::addr),
                 moe_mid_addr: env.io.moe_mid.addr(),
@@ -955,46 +865,11 @@ pub(crate) fn run_cold_waves(
             chunks,
             any_hot,
         } => {
-            let io_us = (2.0 + f64::from(u8::from(any_hot))) * ((win_m * h * 2) as f64) / 22950.0;
-            partition_and_list_cold(env, sc, io_us, bank_exp)?;
-            if any_hot && !sc.gpu_cold_list.is_empty() {
-                let hb = lbl_ws.hot_out.as_bytes_mut();
-                for (c, &has) in lbl_ws.chunk_has_hot[..chunks].iter().enumerate() {
-                    if !has {
-                        let (co, cm) = (c * cap, (win_m - c * cap).min(cap));
-                        hb[co * 2 * h..(co + cm) * 2 * h].fill(0);
-                    }
-                }
-            }
-            let (io_b, base) = (align256(win_m * h * 2), env.io.moe_pair_out);
-            let in_xhc = env.io.x_hc.alloc_bytes() >= SIZEOF_LBL_MOE_WAVE_META;
-            let off_p = 2 * io_b + usize::from(!in_xhc) * align256(SIZEOF_LBL_MOE_WAVE_META);
-            let mut mwp = (cap * tk)
-                .min((base.alloc_bytes() - off_p) / (h * 2))
-                .min(LBL_META_MAX_GROUPS * PREFILL_META_GROUP_STRIDE);
-            if mwp >= 16 {
-                mwp &= !7;
-            }
-            let dm = if in_xhc {
-                env.io.x_hc
-            } else {
-                base.offset_bytes(2 * io_b)
-            };
-            let io = [base, base.offset_bytes(off_p), base.offset_bytes(io_b)];
-            let geom = ColdWaveGeom {
-                total_m: win_m,
-                tok_step: (mwp / tk.max(1)).clamp(1, cap),
-                prior_init: any_hot,
-                max_pairs: mwp,
-                mcfg: (
-                    LBL_META_MAX_GROUPS,
-                    LBL_WINDOW_TOKENS,
-                    SIZEOF_LBL_MOE_WAVE_META,
-                ),
-                io_addrs: io.map(DevSlice::addr),
-                moe_mid_addr: env.io.moe_mid.addr(),
-                io,
-            };
+            let (geom, dm) = build_lbl_wave_geom(
+                env,
+                lbl_ws,
+                (win_m, cap, chunks, any_hot, !schedule.is_empty()),
+            );
             (
                 geom,
                 Err(dm),
@@ -1010,13 +885,23 @@ pub(crate) fn run_cold_waves(
     };
     let (host, lgs, spec) = (owned.host(), owned.nvfp4_scales(), env.spec);
     let source = HostColdLayerSource::new(host, env.lens, lgs.0, lgs.1);
-    let cpu_g = PreparedColdPrefill::build(&source, spec, sc.cold_csr_groups(num_e, true))?;
+    let cpu_g = PreparedColdPrefill::build(
+        &source,
+        spec,
+        cpu_tail.iter().map(|it| {
+            (
+                it.expert_id,
+                it.token_indices.as_slice(),
+                it.route_weights.as_slice(),
+            )
+        }),
+    )?;
     let (has_cpu, row_b) = (cpu_g.is_some(), geom.total_m * h * 2);
     let (x_u16, y_u16): (&[u16], &mut [u16]) = (
         cast_slice(&x_buf.as_bytes()[..row_b]),
         cast_slice_mut(&mut y_buf.as_bytes_mut()[..row_b]),
     );
-    if sc.gpu_cold_list.is_empty() {
+    if schedule.is_empty() {
         if let Some(ref g) = cpu_g {
             g.eval(cpu_engine, spec, geom.total_m, x_u16, y_u16)?;
         }
@@ -1031,7 +916,8 @@ pub(crate) fn run_cold_waves(
             env,
             d_meta,
             lbl_meta,
-            (host, lgs, sc),
+            (host, lgs),
+            schedule,
             (bank_exp, &geom, x_buf, hot_buf),
         );
         if let Some(ch) = cpu_h {
@@ -1045,8 +931,71 @@ pub(crate) fn run_cold_waves(
     Ok((true, has_cpu))
 }
 
-/// Phase B of Layer-by-Layer prefill: executes hot GPU experts chunk-by-chunk across the window
-/// and overlaps 2-bank PCIe cold waves with Zen 4 CPU sparse tail execution.
+fn lbl_wave_plan_config(
+    env: &ColdWaveEnv<'_, '_>,
+    win_m: usize,
+    cap: usize,
+    any_hot: bool,
+) -> WavePlanConfig {
+    let (h, tk) = (env.spec.hidden, env.top_k);
+    let (io_b, base) = (align256(win_m * h * 2), env.io.moe_pair_out);
+    let in_xhc = env.io.x_hc.alloc_bytes() >= SIZEOF_LBL_MOE_WAVE_META;
+    let off_p = 2 * io_b + usize::from(!in_xhc) * align256(SIZEOF_LBL_MOE_WAVE_META);
+    let mut mwp = (cap * tk)
+        .min((base.alloc_bytes() - off_p) / (h * 2))
+        .min(LBL_META_MAX_GROUPS * PREFILL_META_GROUP_STRIDE);
+    if mwp >= 16 {
+        mwp &= !7;
+    }
+    let io_us = (2.0 + f64::from(u8::from(any_hot))) * ((win_m * h * 2) as f64) / 22950.0;
+    WavePlanConfig {
+        expert_bytes: env.lens.total_bytes(),
+        pcie_miss_cap: env.pk.pcie_miss_cap,
+        can_stream: env.can_stream_waves(),
+        ready_gpu_us: Some(io_us),
+        min_gpu_experts: (env.pk.pcie_miss_cap / 2).max(1),
+        override_min_toks: read_prefill_gpu_min_toks_env(),
+        wave_max_pairs: mwp,
+        wave_max_groups: LBL_META_MAX_GROUPS,
+        wave_tok_step: (mwp / tk.max(1)).clamp(1, cap),
+    }
+}
+
+fn submit_lbl_hot_chunk(
+    env: &mut ColdWaveEnv<'_, '_>,
+    hot: &HotExpertSlices,
+    d_pref_meta: &mut DeviceBuffer,
+    lbl_ws: &mut LblHostWorkspace,
+    (co, cm, hbank, ng): (usize, usize, usize, usize),
+) -> Result<(), EngineError> {
+    let h = env.spec.hidden;
+    let (xoff, xlen) = (co * 2 * h, cm * 2 * h);
+    lbl_ws.hot_meta_ev[hbank].reset()?;
+    env.gpu.h2d(env.io.norm, &lbl_ws.x_norm, xoff, xlen)?;
+    let cl = env.gpu.runtime.compute()?;
+    cl.copy_h2d(
+        d_pref_meta,
+        &lbl_ws.h_hot_meta[hbank],
+        SIZEOF_PREFILL_MOE_META,
+        Some(&lbl_ws.hot_meta_ev[hbank]),
+        NO_WAIT,
+    )?;
+    let meta = GroupedHotMeta::from_prefill_base(
+        d_pref_meta.device_addr(),
+        PREFILL_META_MAX_GROUPS,
+        PREFILL_CHUNK_M,
+        ng,
+    );
+    let d = env
+        .spec
+        .grouped_dispatch(hot.addrs(), meta, env.io.grouped_io(), cm);
+    dispatch_grouped_moe_pair(env.gpu.catalog, cl, &d, None)?;
+    env.gpu
+        .d2h(env.io.moe_out, &mut lbl_ws.hot_out, xoff, xlen, None)
+}
+
+/// Phase B of Layer-by-Layer prefill: plans and executes hot GPU experts chunk-by-chunk across the
+/// window, then plans and overlaps 2-bank PCIe cold waves with Zen 4 CPU sparse tail execution.
 #[expect(
     clippy::too_many_arguments,
     reason = "runs hot GPU grouped MoE per LBL chunk followed by concurrent PCIe/CPU cold waves"
@@ -1054,7 +1003,6 @@ pub(crate) fn run_cold_waves(
 pub(crate) fn lbl_phase_b(
     env: &mut ColdWaveEnv<'_, '_>,
     cpu_engine: &CpuMoeEngine,
-    sc: &mut PrefillMoeScratch,
     residency: &mut ExpertResidencyTracker,
     slot_row: &[i16],
     d_pref_meta: &mut DeviceBuffer,
@@ -1062,12 +1010,22 @@ pub(crate) fn lbl_phase_b(
     lbl_ws: &mut LblHostWorkspace,
     (layer, lcap, win_m, cap, chunks): (usize, usize, usize, usize, usize),
 ) -> Result<(bool, bool), EngineError> {
-    let (h, tk, num_e) = (env.spec.hidden, env.top_k, env.num_experts);
+    let (tk, num_e) = (env.top_k, env.num_experts);
     let can_hot = lcap > 0 && hot.gu_qw.addr() != 0;
     let (mut any_hot, mut hm_used, mut hm_cur) = (false, [false, false], 0usize);
-    sc.cold_cnt[..num_e].fill(0);
-    sc.cold_pairs.clear();
-    let io = env.io.grouped_io();
+    let mut window_cold: BTreeMap<usize, (Vec<usize>, Vec<f32>)> = BTreeMap::new();
+    let snap = ResidencySnapshot::new(layer, num_e, if can_hot { lcap } else { 0 }, slot_row);
+    let chunk_cfg = MoeStepConfig {
+        hot_mode: if can_hot {
+            HotPlanMode::PrefillStride8 {
+                max_groups: PREFILL_META_MAX_GROUPS,
+            }
+        } else {
+            HotPlanMode::DeviceBuilt
+        },
+        cold_mode: ColdPlanMode::MultiTokenCsr(None),
+        strict_bounds: false,
+    };
     for c in 0..chunks {
         lbl_ws.chunk_has_hot[c] = false;
         let (co, cm, hbank) = (c * cap, (win_m - c * cap).min(cap), hm_cur & 1);
@@ -1075,49 +1033,61 @@ pub(crate) fn lbl_phase_b(
             lbl_ws.hot_meta_ev[hbank].wait()?;
             hm_used[hbank] = false;
         }
-        let ids: &[i32] = cast_slice(&lbl_ws.routed_ids.as_bytes()[..win_m * tk * 4]);
-        let wts: &[f32] = cast_slice(&lbl_ws.routed_wts.as_bytes()[..win_m * tk * 4]);
-        let keff: &[i32] = cast_slice(&lbl_ws.routed_keff.as_bytes()[..win_m * 4]);
-        let ng = pack_prefill_chunk_hot_and_cold(
-            residency,
-            sc,
-            can_hot.then(|| lbl_ws.h_hot_meta[hbank].as_bytes_mut()),
-            slot_row,
-            (layer, co, cm, num_e, tk),
-            (can_hot, true),
-            (ids, wts, Some(keff)),
+        let ids_all: &[i32] = cast_slice(&lbl_ws.routed_ids.as_bytes()[..win_m * tk * 4]);
+        let wts_all: &[f32] = cast_slice(&lbl_ws.routed_wts.as_bytes()[..win_m * tk * 4]);
+        let keff_all: &[i32] = cast_slice(&lbl_ws.routed_keff.as_bytes()[..win_m * 4]);
+        let (c_ids, c_wts, c_keff) = (
+            &ids_all[co * tk..(co + cm) * tk],
+            &wts_all[co * tk..(co + cm) * tk],
+            &keff_all[co..co + cm],
+        );
+        record_prefill_rows(residency, layer, cm, tk, c_ids, Some(c_keff))?;
+        let plan = plan_moe_step(
+            MoeRoutes {
+                m: cm,
+                top_k: tk,
+                ids: c_ids,
+                wts: c_wts,
+                k_eff: Some(c_keff),
+            },
+            snap,
+            0,
+            chunk_cfg,
         )?;
+        for item in plan.cold_cpu {
+            let entry = window_cold.entry(item.expert_id).or_default();
+            entry
+                .0
+                .extend(item.token_indices.into_iter().map(|t| co + t));
+            entry.1.extend(item.route_weights);
+        }
+        let ng = if can_hot {
+            plan.hot_gpu
+                .encode_prefill_meta(lbl_ws.h_hot_meta[hbank].as_bytes_mut(), cm)
+        } else {
+            0
+        };
         if ng == 0 {
             continue;
         }
         hm_cur += 1;
-        let (xoff, xlen) = (co * 2 * h, cm * 2 * h);
-        lbl_ws.hot_meta_ev[hbank].reset()?;
-        env.gpu.h2d(env.io.norm, &lbl_ws.x_norm, xoff, xlen)?;
-        let cl = env.gpu.runtime.compute()?;
-        let sig = Some(&lbl_ws.hot_meta_ev[hbank]);
-        cl.copy_h2d(
-            d_pref_meta,
-            &lbl_ws.h_hot_meta[hbank],
-            SIZEOF_PREFILL_MOE_META,
-            sig,
-            NO_WAIT,
-        )?;
+        submit_lbl_hot_chunk(env, &hot, d_pref_meta, lbl_ws, (co, cm, hbank, ng))?;
         hm_used[hbank] = true;
-        let meta = GroupedHotMeta::from_prefill_base(
-            d_pref_meta.device_addr(),
-            PREFILL_META_MAX_GROUPS,
-            PREFILL_CHUNK_M,
-            ng,
-        );
-        let d = env.spec.grouped_dispatch(hot.addrs(), meta, io, cm);
-        dispatch_grouped_moe_pair(env.gpu.catalog, cl, &d, None)?;
-        env.gpu
-            .d2h(env.io.moe_out, &mut lbl_ws.hot_out, xoff, xlen, None)?;
         lbl_ws.chunk_has_hot[c] = true;
         any_hot = true;
     }
-    sc.build_csr_cold(num_e);
+    let window_items: Vec<ColdCpuWorkItem> = window_cold
+        .into_iter()
+        .map(
+            |(expert_id, (token_indices, route_weights))| ColdCpuWorkItem {
+                expert_id,
+                token_indices,
+                route_weights,
+            },
+        )
+        .collect();
+    let wave_cfg = lbl_wave_plan_config(env, win_m, cap, any_hot);
+    let (schedule, cpu_tail) = plan_pcie_waves(window_items, win_m, any_hot, wave_cfg)?;
     let mode = ColdWaveMode::Lbl {
         lbl_ws,
         win_m,
@@ -1125,7 +1095,7 @@ pub(crate) fn lbl_phase_b(
         chunks,
         any_hot,
     };
-    let res = run_cold_waves(env, cpu_engine, sc, owned, mode)?;
+    let res = run_cold_waves(env, cpu_engine, owned, &schedule, &cpu_tail, mode)?;
     for (u, ev) in hm_used.into_iter().zip(&lbl_ws.hot_meta_ev) {
         if u {
             ev.wait()?;
@@ -1135,29 +1105,28 @@ pub(crate) fn lbl_phase_b(
 }
 
 type SplitWaveBufs<'a> = (
-    &'a BTreeMap<usize, (Vec<usize>, Vec<f32>)>,
     &'a SplitMoeScratch,
     &'a mut DeviceBuffer,
     &'a PinnedHostBuffer,
     &'a mut PinnedHostBuffer,
 );
 
-/// Executes SplitPhase (`NemoChonk`) prefill cold experts via 2-bank PCIe GPU waves + CPU sparse tail.
+/// Executes pre-planned SplitPhase (`NemoChonk`) cold waves + CPU sparse tail.
 #[expect(
     clippy::too_many_arguments,
-    reason = "dispatches SplitPhase cold waves over disjoint MoeExecutor fields"
+    reason = "dispatches pre-planned SplitPhase cold waves over disjoint MoeExecutor fields"
 )]
 pub(super) fn run_split_cold_waves(
     gpu: &mut MoeGpuCtx<'_>,
     sw: &mut SplitWaveStaging,
     cpu_engine: &CpuMoeEngine,
-    sc: &mut PrefillMoeScratch,
     owned: Option<&OwnedLayerExperts>,
-    (cold_by_eid, scratch, d_meta, h_x_norm, h_y_cpu): SplitWaveBufs<'_>,
+    schedule: &PcieWaveSchedule,
+    cpu_tail: &[ColdCpuWorkItem],
+    (scratch, d_meta, h_x_norm, h_y_cpu): SplitWaveBufs<'_>,
     (num_experts, top_k, m, lens, spec): (usize, usize, usize, ExpertByteLens, ColdMoeSpec),
-    (has_hot, hot_groups): (bool, usize),
+    has_hot: bool,
 ) -> Result<DevSlice, EngineError> {
-    populate_cold_csr_from_map(sc, num_experts, cold_by_eid);
     let mcfg = sw.wave_meta_cfg();
     let (pk, dsts) = sw.staging_and_dsts();
     let io = PackedMoeIo {
@@ -1181,14 +1150,13 @@ pub(super) fn run_split_cold_waves(
     let mode = ColdWaveMode::Chunk {
         m,
         prior_init: has_hot,
-        ready_gpu_us: (hot_groups as f64) * 1.5,
-        max_pairs: m * top_k,
         mcfg,
         d_meta,
         h_x_norm,
         h_y_cpu,
     };
-    let (gpu_cold, has_cpu) = run_cold_waves(&mut env, cpu_engine, sc, owned, mode)?;
+    let (gpu_cold, has_cpu) =
+        run_cold_waves(&mut env, cpu_engine, owned, schedule, cpu_tail, mode)?;
     let gpu_wrote = has_hot || gpu_cold;
     if has_cpu {
         gpu.h2d(scratch.d_y_cpu, h_y_cpu, 0, m * spec.hidden * 2)?;
@@ -1226,8 +1194,8 @@ mod tests {
     };
 
     use super::{
-        execute_gpu_cold_waves, plan_cold_gpu_partition, populate_cold_csr_from_map,
-        split_prefill_uses_waves, ColdWaveGeom, ColdWaveOps, SPLIT_WAVE_MIN_M,
+        execute_gpu_cold_waves, split_prefill_uses_waves, ColdWaveGeom, ColdWaveOps,
+        SPLIT_WAVE_MIN_M,
     };
     use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M};
     use crate::moe::cold::{
@@ -1236,9 +1204,8 @@ mod tests {
     use crate::moe::kernels::{
         dispatch_grouped_moe_pair, GroupedMoeDispatch, HotExpertAddrs, MoeActivation,
     };
-    use crate::moe::packs::{
-        moe_meta_bytes, PrefillMoeScratch, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE,
-    };
+    use crate::moe::packs::{moe_meta_bytes, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE};
+    use crate::moe::plan::{plan_pcie_waves, ColdCpuWorkItem, WavePlanConfig};
     use crate::EngineError;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1353,12 +1320,10 @@ mod tests {
             }
         }
 
-        fn geom(&self, m: usize, max_pairs: usize, prior_init: bool) -> ColdWaveGeom {
+        fn geom(&self, m: usize, prior_init: bool) -> ColdWaveGeom {
             ColdWaveGeom {
                 total_m: m,
-                tok_step: m,
                 prior_init,
-                max_pairs,
                 mcfg: self.mcfg,
                 io_addrs: [self.d_x, self.d_pair, self.d_y],
                 moe_mid_addr: self.d_mid,
@@ -1655,6 +1620,19 @@ mod tests {
         max_err: f32,
     }
 
+    fn cold_map_to_items(
+        cold_map: &BTreeMap<usize, (Vec<usize>, Vec<f32>)>,
+    ) -> Vec<ColdCpuWorkItem> {
+        cold_map
+            .iter()
+            .map(|(&expert_id, (t, w))| ColdCpuWorkItem {
+                expert_id,
+                token_indices: t.clone(),
+                route_weights: w.clone(),
+            })
+            .collect()
+    }
+
     fn run_mxfp4_wave_case(
         (num_e, m, pcie_cap, wave_max_groups): (usize, usize, usize, usize),
         cold_eids: &[usize],
@@ -1668,20 +1646,24 @@ mod tests {
             vec![0x7E00u16; m * spec.hidden] // NaN poison ensures wave 0 overwrites cleanly
         };
         let cold_map = build_cold_routes(m, cold_eids, hits_per_tok);
-        let mut sc = PrefillMoeScratch::new(num_e);
-        populate_cold_csr_from_map(&mut sc, num_e, &cold_map);
-        plan_cold_gpu_partition(
-            &mut sc,
-            num_e,
-            lens.total_bytes(),
-            pcie_cap,
-            true,
-            0.0,
-            1,
-            override_min_toks,
+        let max_pairs = (m * hits_per_tok.max(1)).min(m * MAX_ROUTED_EXPERTS_CAP);
+        let (schedule, cpu_tail) = plan_pcie_waves(
+            cold_map_to_items(&cold_map),
+            m,
+            prior_init,
+            WavePlanConfig {
+                expert_bytes: lens.total_bytes(),
+                pcie_miss_cap: pcie_cap,
+                can_stream: true,
+                ready_gpu_us: Some(0.0),
+                min_gpu_experts: 1,
+                override_min_toks,
+                wave_max_pairs: max_pairs,
+                wave_max_groups,
+                wave_tok_step: m,
+            },
         )
         .unwrap();
-        let max_pairs = (m * hits_per_tok.max(1)).min(m * MAX_ROUTED_EXPERTS_CAP);
         let mut ops = MockMxfp4WaveOps::open(
             spec,
             lens,
@@ -1689,16 +1671,30 @@ mod tests {
             x_f16.clone(),
             init_y.clone(),
         );
-        let geom = ops.geom(m, max_pairs, prior_init);
-        if !sc.gpu_cold_list.is_empty() {
-            execute_gpu_cold_waves(&mut ops, (&host, (&[], &[]), &sc), (lens, spec, &geom))
-                .unwrap();
+        let geom = ops.geom(m, prior_init);
+        if !schedule.is_empty() {
+            execute_gpu_cold_waves(
+                &mut ops,
+                (&host, (&[], &[])),
+                &schedule,
+                (lens, spec, &geom),
+            )
+            .unwrap();
         }
         let cpu = CpuMoeEngine::with_isa(1, CpuMoeIsa::Scalar);
         let src = HostColdLayerSource::new(&host, lens, &[], &[]);
-        let cpu_groups: Vec<_> = sc.cold_csr_groups(num_e, true).collect();
+        let cpu_groups: Vec<_> = cpu_tail
+            .iter()
+            .map(|it| {
+                (
+                    it.expert_id,
+                    it.token_indices.as_slice(),
+                    it.route_weights.as_slice(),
+                )
+            })
+            .collect();
         let cpu_experts = cpu_groups.len();
-        let mut final_y = if sc.gpu_cold_list.is_empty() && !prior_init {
+        let mut final_y = if schedule.is_empty() && !prior_init {
             vec![0u16; m * spec.hidden]
         } else {
             ops.vram_y.clone()
@@ -1729,7 +1725,7 @@ mod tests {
                 .map(|l| l.kernel_name.clone())
                 .collect(),
             has_real_pack: ops.has_real_pack,
-            gpu_experts: sc.gpu_cold_list.len(),
+            gpu_experts: schedule.total_gpu_experts(),
             cpu_experts,
             max_err: max_abs_diff_f16(&final_y, &ref_y),
         }
@@ -1740,17 +1736,21 @@ mod tests {
         let (spec, lens, host) = make_mxfp4_fixture(num_e, 128, 128);
         let x_f16 = make_x_f16(m, spec.hidden);
         let cold_map = build_cold_routes(m, &[0, 1, 2, 3], 4);
-        let mut sc = PrefillMoeScratch::new(num_e);
-        populate_cold_csr_from_map(&mut sc, num_e, &cold_map);
-        plan_cold_gpu_partition(
-            &mut sc,
-            num_e,
-            lens.total_bytes(),
-            pcie_cap,
-            true,
-            0.0,
-            1,
-            1,
+        let (schedule, _) = plan_pcie_waves(
+            cold_map_to_items(&cold_map),
+            m,
+            false,
+            WavePlanConfig {
+                expert_bytes: lens.total_bytes(),
+                pcie_miss_cap: pcie_cap,
+                can_stream: true,
+                ready_gpu_us: Some(0.0),
+                min_gpu_experts: 1,
+                override_min_toks: 1,
+                wave_max_pairs: m * 4,
+                wave_max_groups,
+                wave_tok_step: m,
+            },
         )
         .unwrap();
         let mut ops = MockMxfp4WaveOps::open(
@@ -1760,10 +1760,22 @@ mod tests {
             x_f16.clone(),
             vec![0x7E00u16; m * spec.hidden],
         );
-        let geom = ops.geom(m, m * 4, false);
-        execute_gpu_cold_waves(&mut ops, (&host, (&[], &[]), &sc), (lens, spec, &geom)).unwrap();
+        let geom = ops.geom(m, false);
+        execute_gpu_cold_waves(
+            &mut ops,
+            (&host, (&[], &[])),
+            &schedule,
+            (lens, spec, &geom),
+        )
+        .unwrap();
         let second_start = ops.trace.len();
-        execute_gpu_cold_waves(&mut ops, (&host, (&[], &[]), &sc), (lens, spec, &geom)).unwrap();
+        execute_gpu_cold_waves(
+            &mut ops,
+            (&host, (&[], &[])),
+            &schedule,
+            (lens, spec, &geom),
+        )
+        .unwrap();
         let ref_y = eval_cpu_reference(&host, lens, spec, m, &cold_map, &x_f16, None);
         (
             ops.trace[second_start..].to_vec(),
@@ -1905,11 +1917,25 @@ mod tests {
         assert!(split.max_err <= 2e-2, "subchunk max_err={}", split.max_err);
 
         // Missing staging capability (`can_stream = false`) falls back cleanly to CPU.
-        let mut sc = PrefillMoeScratch::new(16);
-        populate_cold_csr_from_map(&mut sc, 16, &build_cold_routes(16, &[0, 1, 2, 3], 4));
-        plan_cold_gpu_partition(&mut sc, 16, 1_671_168, 16, false, 0.0, 1, -1).unwrap();
-        assert!(sc.gpu_cold_list.is_empty());
-        assert_eq!(sc.cold_csr_groups(16, true).count(), 4);
+        let (no_stream_sched, no_stream_cpu) = plan_pcie_waves(
+            cold_map_to_items(&build_cold_routes(16, &[0, 1, 2, 3], 4)),
+            16,
+            false,
+            WavePlanConfig {
+                expert_bytes: 1_671_168,
+                pcie_miss_cap: 16,
+                can_stream: false,
+                ready_gpu_us: Some(0.0),
+                min_gpu_experts: 1,
+                override_min_toks: -1,
+                wave_max_pairs: 64,
+                wave_max_groups: 16,
+                wave_tok_step: 16,
+            },
+        )
+        .unwrap();
+        assert!(no_stream_sched.is_empty());
+        assert_eq!(no_stream_cpu.len(), 4);
 
         // Cross-call bank_busy persistence waits on bank 0 and bank 1 before reuse.
         let (second_trace, second_err) = run_back_to_back_bank_busy_case();
