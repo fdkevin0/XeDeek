@@ -8,8 +8,8 @@ use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{AttnGateType, ModelConfig};
 use xedeek_gpu::{
     AttnKernels, ComputeSink, DevBufMut, DeviceArena, DeviceBuffer, Event, ImmediateList,
-    KernelCatalog, L0Result, PagedKvBufs, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams,
-    TypedResidual, W4a16Kernels,
+    KernelCatalog, L0Result, PagedKvBufs, PinnedHostBuffer, QsaIndexerPrepQkParams,
+    QsaIndexerScoreTopkParams, TypedResidual, W4a16Kernels,
 };
 
 use crate::causal_target::DevSlice;
@@ -72,6 +72,8 @@ pub(crate) struct TieredKvDevice {
     pub(crate) host_sparse_kv: Vec<Option<QsaHostSparseKv>>,
     pub(crate) mflashkv_overlay: Option<Arc<MFlashKvOverlay>>,
     pub(crate) ev_qsa_sync: Event,
+    /// Reusable pinned host staging buffer for tiled DSA score D2H / top-K H2D transfers.
+    pub(crate) h_dsa_stage: Option<PinnedHostBuffer>,
 }
 
 impl TieredKvDevice {

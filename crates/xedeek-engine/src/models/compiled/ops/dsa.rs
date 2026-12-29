@@ -191,6 +191,7 @@ pub(crate) fn alloc_dsa_tiered_kv_device(
     pt_stage.write_bytes(pt_b)?;
     let mut d_pt = dev(vl.page_table_bytes.max(64))?;
     list.copy_h2d(&mut d_pt, &pt_stage, pt_b.len(), None, &[])?;
+    list.synchronize()?;
     let host_sparse_kv = vec![plan
         .host_sparse_kv
         .then(|| {
@@ -208,9 +209,6 @@ pub(crate) fn alloc_dsa_tiered_kv_device(
             )
         })
         .transpose()?];
-    if !plan.host_sparse_kv {
-        list.synchronize()?;
-    }
     Ok(args!(TieredKvDevice;
         kv_layers: kv_layers,
         kv_quant: opts.kv_quant,
@@ -220,7 +218,8 @@ pub(crate) fn alloc_dsa_tiered_kv_device(
         d_kv_page_tables: vec![d_pt],
         host_sparse_kv: host_sparse_kv,
         mflashkv_overlay: None,
-        ev_qsa_sync: EventPool::new(ctx, 1)?.create_event()?))
+        ev_qsa_sync: EventPool::new(ctx, 1)?.create_event()?,
+        h_dsa_stage: None))
 }
 
 /// Uploads `O(1)` static DSA constants (`d_rope_cos = 1.0f`, `d_rope_sin = 0.0f`, and
@@ -441,28 +440,47 @@ fn run_dsa_indexer_topk_sink<S: ComputeSink + ?Sized>(
     Ok(true)
 }
 
+fn ensure_dsa_stage<'a>(
+    slot: &'a mut Option<PinnedHostBuffer>,
+    runtime: &mut L0Runtime,
+    min_bytes: usize,
+) -> Result<&'a mut PinnedHostBuffer, EngineError> {
+    let need = min_bytes.max(64);
+    if slot.as_ref().is_none_or(|b| b.len() < need) {
+        runtime.synchronize_active()?;
+        *slot = Some(runtime.alloc_pinned_aligned(need)?);
+    }
+    slot.as_mut()
+        .ok_or_else(|| EngineError::Runtime("missing DSA staging buffer".into()))
+}
+
 /// Runs tiled DSA Lightning Indexer + exact running top-K on a live `L0Runtime`.
 fn run_dsa_indexer_topk_live(
     env: &mut DsaExecEnv<'_>,
     runtime: &mut L0Runtime,
+    h_stage: &mut Option<PinnedHostBuffer>,
     dsa: &DsaLayerWeights,
     ik_cache: DevSlice,
-    (x_in, m, pos_start): (DevSlice, i32, i32),
+    (x_in, m, pos_start, force_topk): (DevSlice, i32, i32, bool),
 ) -> Result<IndexerTopKResult, EngineError> {
     let (total_len, dsa_topk) = (
         (pos_start + m) as usize,
         env.cfg.nemochonk.dsa_topk as usize,
     );
-    if total_len <= dsa_topk {
+    if !force_topk && total_len <= dsa_topk {
         return Ok(IndexerTopKResult::Dense);
     }
     let tile_cap = dsa_score_tile_tokens(dsa_score_buf_bytes(env.ws), m as usize);
     {
         let list = runtime.compute()?;
-        dispatch_dsa_indexer_prep(env, list, dsa, x_in, m)?;
+        if total_len > dsa_topk {
+            dispatch_dsa_indexer_prep(env, list, dsa, x_in, m)?;
+        }
         if total_len <= tile_cap {
-            dispatch_dsa_indexer_tile(env, list, ik_cache, (m, pos_start), (0, total_len))?;
-            list.append_barrier()?;
+            if total_len > dsa_topk {
+                dispatch_dsa_indexer_tile(env, list, ik_cache, (m, pos_start), (0, total_len))?;
+                list.append_barrier()?;
+            }
             NemoChonkKernels::new(env.catalog).dsa_radix_topk(
                 list,
                 env.ws.d_idx_scores.addr(),
@@ -480,7 +498,7 @@ fn run_dsa_indexer_topk_live(
     let m_u = m as usize;
     let score_bytes = m_u * tile_cap * 4;
     let topk_bytes = m_u * dsa_topk * 4;
-    let mut stage = runtime.alloc_pinned_aligned(score_bytes.max(topk_bytes))?;
+    let stage = ensure_dsa_stage(h_stage, runtime, score_bytes.max(topk_bytes))?;
     let mut merger = TiledTopKMerger::new(m_u, pos_start as usize, dsa_topk);
     let mut tile_start = 0usize;
     while tile_start < total_len {
@@ -490,15 +508,9 @@ fn run_dsa_indexer_topk_live(
             let list = runtime.compute()?;
             dispatch_dsa_indexer_tile(env, list, ik_cache, (m, pos_start), (tile_start, tile_len))?;
             list.append_barrier()?;
-            env.ws.d_idx_scores.copy_d2h(
-                env.ws_arena,
-                list,
-                &mut stage,
-                0,
-                tile_bytes,
-                None,
-                &[],
-            )?;
+            env.ws
+                .d_idx_scores
+                .copy_d2h(env.ws_arena, list, stage, 0, tile_bytes, None, &[])?;
             list.synchronize()?;
         }
         let scores: &[f32] = cast_slice(&stage.as_bytes()[..tile_bytes]);
@@ -512,7 +524,9 @@ fn run_dsa_indexer_topk_live(
         let list = runtime.compute()?;
         env.ws
             .d_idx_topk
-            .copy_h2d(env.ws_arena, list, &stage, 0, topk_bytes, None, &[])?;
+            .copy_h2d(env.ws_arena, list, stage, 0, topk_bytes, None, &[])?;
+        // Sync before returning so the CCS/BCS H2D copy completes before `stage` can be reused.
+        list.synchronize()?;
     }
     Ok(IndexerTopKResult::HostTopK(host_ids))
 }
@@ -655,6 +669,7 @@ fn dispatch_dsa_usm_attn(
 fn prepare_transition_row_counts_live(
     env: &mut DsaExecEnv<'_>,
     runtime: &mut L0Runtime,
+    h_stage: &mut Option<PinnedHostBuffer>,
     (m, pos_start, dsa_topk): (usize, usize, usize),
 ) -> Result<u64, EngineError> {
     if pos_start + 1 >= dsa_topk {
@@ -664,29 +679,30 @@ fn prepare_transition_row_counts_live(
         .map(|t| (pos_start + t + 1).min(dsa_topk) as i32)
         .collect();
     let bytes = m * 4;
-    let mut stage = runtime.alloc_pinned_aligned(bytes.max(64))?;
+    let stage = ensure_dsa_stage(h_stage, runtime, bytes)?;
     stage.as_bytes_mut()[..bytes].copy_from_slice(cast_slice(&counts));
     let list = runtime.compute()?;
     env.ws
         .d_qsa_count
-        .copy_h2d(env.ws_arena, list, &stage, 0, bytes, None, &[])?;
-    list.append_barrier()?;
+        .copy_h2d(env.ws_arena, list, stage, 0, bytes, None, &[])?;
+    list.synchronize()?;
     Ok(env.ws.d_qsa_count.addr())
 }
 
 fn read_dsa_topk_d2h(
     env: &DsaExecEnv<'_>,
     runtime: &mut L0Runtime,
+    h_stage: &mut Option<PinnedHostBuffer>,
     m: usize,
     dsa_topk: usize,
 ) -> Result<Vec<i32>, EngineError> {
     let bytes = m * dsa_topk * 4;
-    let mut stage = runtime.alloc_pinned_aligned(bytes.max(64))?;
+    let stage = ensure_dsa_stage(h_stage, runtime, bytes)?;
     {
         let list = runtime.compute()?;
         env.ws
             .d_idx_topk
-            .copy_d2h(env.ws_arena, list, &mut stage, 0, bytes, None, &[])?;
+            .copy_d2h(env.ws_arena, list, stage, 0, bytes, None, &[])?;
         list.synchronize()?;
     }
     Ok(cast_slice::<u8, i32>(&stage.as_bytes()[..bytes]).to_vec())
@@ -815,7 +831,7 @@ fn run_dsa_nvme_sparse_attn(
     let dsa_topk = env.cfg.nemochonk.dsa_topk as usize;
     let raw_ids = match host_ids_opt {
         Some(v) => v,
-        None => read_dsa_topk_d2h(env, runtime, m, dsa_topk)?,
+        None => read_dsa_topk_d2h(env, runtime, &mut tkv.h_dsa_stage, m, dsa_topk)?,
     };
     let (vram, kv_quant, q_row_bytes) = (
         tkv.paged_bufs(dsa_idx, 0),
@@ -824,13 +840,18 @@ fn run_dsa_nvme_sparse_attn(
     );
     let dims = (1usize, env.cfg.head_dim as usize);
     let strides = kv_page_byte_strides(kv_quant, 1, env.cfg.head_dim as usize);
-    let hsk = tkv.host_sparse_kv[0]
-        .as_mut()
-        .ok_or_else(|| EngineError::Runtime("missing DSA host_sparse_kv".into()))?;
+    let _ = ensure_dsa_stage(&mut tkv.h_dsa_stage, runtime, m * dsa_topk * 4 + m * 4)?;
+    let (hsk, up_stage) = (
+        tkv.host_sparse_kv[0]
+            .as_mut()
+            .ok_or_else(|| EngineError::Runtime("missing DSA host_sparse_kv".into()))?,
+        tkv.h_dsa_stage
+            .as_mut()
+            .ok_or_else(|| EngineError::Runtime("missing DSA staging buffer".into()))?,
+    );
     let lru_cap = hsk.cold_pool.as_ref().map_or(0, ColdBlockPool::lru_cap);
     let all_pages = collect_unique_cold_pages(&raw_ids, vram_cap);
     let single_batch = all_pages.len() <= lru_cap;
-    let mut up_stage = runtime.alloc_pinned_aligned((m * dsa_topk * 4 + m * 4).max(64))?;
 
     for ci in 0..if single_batch { 1 } else { m } {
         if ci > 0 {
@@ -862,11 +883,11 @@ fn run_dsa_nvme_sparse_attn(
         let list = runtime.compute()?;
         env.ws
             .d_idx_topk
-            .copy_h2d(env.ws_arena, list, &up_stage, 0, idx_b, None, &[])?;
+            .copy_h2d(env.ws_arena, list, up_stage, 0, idx_b, None, &[])?;
         env.ws
             .d_qsa_count
-            .copy_h2d(env.ws_arena, list, &up_stage, idx_b, cnt_b, None, &[])?;
-        list.append_barrier()?;
+            .copy_h2d(env.ws_arena, list, up_stage, idx_b, cnt_b, None, &[])?;
+        list.synchronize()?;
         let row_off = (range.start * q_row_bytes) as u64;
         dispatch_dsa_usm_attn(
             env,
@@ -954,7 +975,14 @@ pub(crate) fn run_dsa_mixer_live(
         )?;
         list.append_barrier()?;
     }
-    let sparse_res = run_dsa_indexer_topk_live(env, runtime, dsa, ik_cache, (x_in, m, pos_start))?;
+    let sparse_res = run_dsa_indexer_topk_live(
+        env,
+        runtime,
+        &mut tkv.h_dsa_stage,
+        dsa,
+        ik_cache,
+        (x_in, m, pos_start, migrated),
+    )?;
     let (m_u, pos_u, dsa_topk) = (
         m as usize,
         pos_start as usize,
@@ -980,8 +1008,12 @@ pub(crate) fn run_dsa_mixer_live(
             };
             run_dsa_nvme_sparse_attn(env, runtime, tkv, (dsa_idx, m_u, pos_u, vram_cap), host_ids)?;
         } else {
-            let row_counts_addr =
-                prepare_transition_row_counts_live(env, runtime, (m_u, pos_u, dsa_topk))?;
+            let row_counts_addr = prepare_transition_row_counts_live(
+                env,
+                runtime,
+                &mut tkv.h_dsa_stage,
+                (m_u, pos_u, dsa_topk),
+            )?;
             let vram = tkv.paged_bufs(dsa_idx, 0);
             let list = runtime.compute()?;
             list.append_barrier()?;
@@ -999,7 +1031,12 @@ pub(crate) fn run_dsa_mixer_live(
             IndexerTopKResult::Dense => (false, env.ws.d_misc.addr()),
             IndexerTopKResult::DeviceTopK | IndexerTopKResult::HostTopK(_) => (
                 true,
-                prepare_transition_row_counts_live(env, runtime, (m_u, pos_u, dsa_topk))?,
+                prepare_transition_row_counts_live(
+                    env,
+                    runtime,
+                    &mut tkv.h_dsa_stage,
+                    (m_u, pos_u, dsa_topk),
+                )?,
             ),
         };
         let list = runtime.compute()?;

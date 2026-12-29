@@ -440,7 +440,8 @@ fn alloc_tiered_kv_device(
         args!(TieredKvDevice; kv_layers: kv_layers, kv_quant: KvQuantMode::Q8_0,
             qsa_vram_cap_tokens: plan.vram_cap_tokens, kv_alloc: KvSlotAllocator::new(vl.max_pages)?,
             kv_pool: kv_pool, d_kv_page_tables: d_kv_page_tables, host_sparse_kv: host_sparse_kv,
-            mflashkv_overlay: mflashkv_overlay, ev_qsa_sync: EventPool::new(ctx, 1)?.create_event()?),
+            mflashkv_overlay: mflashkv_overlay, ev_qsa_sync: EventPool::new(ctx, 1)?.create_event()?,
+            h_dsa_stage: None),
         batch_scratch,
     ))
 }
