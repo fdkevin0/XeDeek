@@ -15,12 +15,18 @@ pub mod doctor_probe;
 pub mod engine;
 pub mod error;
 mod grouped;
-mod kernels;
+pub mod kernels;
 mod scratch;
 pub mod types;
 
-pub use kernels::{dc_box, simd_util};
+pub use kernels::{dc_box, sgemm_avx512, simd_util};
 pub(crate) use kernels::{kernel_skeleton, mxfp4_relu2, w3a16_avx512, w4a16_avx512};
+
+pub use sgemm_avx512::{
+    sgemm_nn_rowmajor, sgemm_nn_scalar, sgemm_nt_packed, sgemm_nt_rowmajor,
+    sgemm_nt_rowmajor_scalar, sgemm_nt_scalar, PackedSgemmWeights, SgemmAccum, SgemmEpilogue,
+    SgemmIsa, SGEMM_MC, SGEMM_PANEL_NR,
+};
 
 pub use doctor_probe::{
     read_cpu_model, run_cpu_doctor_probe, CpuDoctorReport, CpuHostInfo, CpuIsaFlags,

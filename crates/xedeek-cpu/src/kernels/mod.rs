@@ -3,6 +3,7 @@
 pub mod dc_box;
 pub(crate) mod kernel_skeleton;
 pub(crate) mod mxfp4_relu2;
+pub mod sgemm_avx512;
 pub mod simd_util;
 pub(crate) mod w3a16_avx512;
 pub(crate) mod w4a16_avx512;

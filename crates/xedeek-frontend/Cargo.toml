@@ -9,7 +9,13 @@ description = "Pure safe-Rust multimodal frontend for XeDeek: BPE/Tekken/GGUF to
 
 [features]
 default = ["tokenizer", "vision"]
-vision = ["dep:image", "dep:rayon", "dep:sha2", "dep:xxhash-rust"]
+vision = [
+  "dep:image",
+  "dep:rayon",
+  "dep:sha2",
+  "dep:xedeek-cpu",
+  "dep:xxhash-rust",
+]
 tokenizer = [
   "dep:base64",
   "dep:minijinja",
@@ -52,6 +58,7 @@ tokenizers = { version = "1.0", default-features = false, features = [
   "regex",
 ], optional = true }
 xedeek-core.workspace = true
+xedeek-cpu = { workspace = true, optional = true }
 xedeek-model-io.workspace = true
 xxhash-rust = { workspace = true, optional = true }
 

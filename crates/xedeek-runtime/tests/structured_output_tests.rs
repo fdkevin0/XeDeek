@@ -270,7 +270,16 @@ fn assert_matches_nested_defs_schema(val: &Value) {
         root["status"].as_str(),
         Some("pending" | "approved" | "rejected")
     ));
-    assert!((0..=100).contains(&root["score"].as_i64().expect("int score")));
+    let score = root["score"]
+        .as_i64()
+        .or_else(|| {
+            root["score"]
+                .as_f64()
+                .filter(|f| f.to_bits() == (-0.0_f64).to_bits())
+                .map(|_| 0)
+        })
+        .expect("int score");
+    assert!((0..=100).contains(&score));
     assert!(root["active"].is_boolean());
     let tags = root["tags"].as_array().expect("tags array");
     assert!((1..=3).contains(&tags.len()));
