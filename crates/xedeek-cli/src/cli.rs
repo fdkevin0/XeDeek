@@ -105,10 +105,10 @@ pub enum Command {
     /// Show unified daemon, active model, VRAM, slots, spec, context, TTL, and endpoint status.
     #[command(visible_alias = "ps")]
     Status,
-    /// List registered models (via daemon UDS or offline `models.json`).
+    /// List registered models (via daemon UDS or offline `models.json`) or recommend models for this machine.
     #[command(visible_alias = "models")]
-    Ls,
-    /// Download a standard HuggingFace (or ModelScope) model repository into `models_dir` and register it.
+    Ls(LsArgs),
+    /// Download a standard HuggingFace (or ModelScope) model repository or curated alias into `models_dir` and register it.
     Pull(PullArgs),
     /// Load, hot-switch, or modify the active model in-place.
     #[command(visible_aliases = ["load", "switch"])]
@@ -116,8 +116,9 @@ pub enum Command {
     /// Unload the currently active model from GPU VRAM.
     #[command(visible_alias = "stop")]
     Unload(UnloadArgs),
+    /// Resolve, pull if needed, start the daemon if needed, load `<model>`, and start chatting.
+    Run(RunArgs),
     /// Send a chat prompt to the currently loaded model via the daemon HTTP API.
-    #[command(visible_alias = "run")]
     Chat(ChatArgs),
     /// Launch the interactive terminal workbench (streaming chat, live telemetry, parameters, models).
     Tui(TuiArgs),
@@ -127,6 +128,15 @@ pub enum Command {
     Bench(BenchArgs),
     /// Run the 5-gate OpenAI correctness & memory qualification harness against a live server.
     Qualify(QualifyArgs),
+    /// Install, update, or uninstall the `xedeek` binary and local environment.
+    #[command(name = "self")]
+    SelfManage {
+        /// Self-management action.
+        #[command(subcommand)]
+        action: SelfAction,
+    },
+    /// Print shell completion script (`bash`, `zsh`, or `fish`) to stdout.
+    Completions(CompletionsArgs),
     /// Manage or run the XeDeek background daemon service.
     Daemon {
         /// Daemon management action.
@@ -365,6 +375,86 @@ pub struct UnloadArgs {
     /// Immediately cancel in-flight requests instead of waiting for graceful drain.
     #[arg(long)]
     pub force: bool,
+}
+
+/// Arguments for `xedeek ls` (alias `models`).
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct LsArgs {
+    /// Recommend curated models, quantization tiers, and context ceilings for this machine's GPU VRAM and host RAM.
+    #[arg(long)]
+    pub recommend: bool,
+}
+
+/// Arguments for `xedeek run <model> [prompt]`.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct RunArgs {
+    /// Registered model ID, curated short alias (e.g. `qwen4-35b`, `gpt-oss-20b`), or HuggingFace `<org>/<repo>[:<quant>]`.
+    pub model: String,
+    /// Optional single-shot prompt (if omitted on a TTY, enters interactive chat).
+    pub prompt: Option<String>,
+}
+
+/// Subcommands under `xedeek self`.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum SelfAction {
+    /// Atomically install `xedeek` into `~/.local/bin` (or `--dir`), check PATH & GPU groups, and optionally install `xedeek.service`.
+    Install(SelfInstallArgs),
+    /// Check for or atomically install the latest verified GitHub release binary (with `.prev` backup and health-checked rollback).
+    Update(SelfUpdateArgs),
+    /// Remove the installed `xedeek` binary, `.prev` backup, `xedeek.service`, and optionally purge XDG directories.
+    Uninstall(SelfUninstallArgs),
+}
+
+/// Arguments for `xedeek self install`.
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelfInstallArgs {
+    /// Target directory for the `xedeek` binary (defaults to `~/.local/bin`).
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    /// Also install and enable the `xedeek.service` systemd user unit.
+    #[arg(long)]
+    pub with_daemon: bool,
+    /// Append a clean `PATH` export snippet to your shell profile if `<dir>` is not on `PATH`.
+    #[arg(long)]
+    pub modify_path: bool,
+}
+
+/// Arguments for `xedeek self update`.
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelfUpdateArgs {
+    /// Install a specific CalVer release tag (e.g. `v0.20261229.8`; defaults to latest GitHub release).
+    #[arg(long)]
+    pub tag: Option<String>,
+    /// Report current vs latest release version without modifying the installed binary.
+    #[arg(long)]
+    pub check: bool,
+}
+
+/// Arguments for `xedeek self uninstall`.
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelfUninstallArgs {
+    /// Also remove XeDeek XDG config, state, cache, and runtime directories.
+    #[arg(long)]
+    pub purge: bool,
+}
+
+/// Target shell for `xedeek completions <shell>`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionShell {
+    /// GNU Bash completions.
+    Bash,
+    /// Zsh completions.
+    Zsh,
+    /// Fish completions.
+    Fish,
+}
+
+/// Arguments for `xedeek completions <bash|zsh|fish>`.
+#[derive(Args, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompletionsArgs {
+    /// Target shell (`bash`, `zsh`, or `fish`).
+    #[arg(value_enum)]
+    pub shell: CompletionShell,
 }
 
 /// Arguments for `xedeek chat [prompt]`.

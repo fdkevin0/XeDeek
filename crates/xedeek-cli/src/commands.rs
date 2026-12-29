@@ -1,11 +1,14 @@
 //! User-facing CLI command handlers (`status`, `ls`, `use`, `unload`, `chat`, `doctor`, `bench`, `qualify`).
 
-use std::io::{self, IsTerminal, Read, Write};
-use std::path::Path;
-use std::time::Duration;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
+use serde_json::json;
 use xedeek_core::{ModelRegistry, ModelSpec};
 use xedeek_model_io::{has_available_draft, inspect_model_path};
 use xedeek_runtime::telemetry::DaemonStateKind;
@@ -18,11 +21,19 @@ use crate::bench::{
     format_bench_serve_table, format_bench_table, format_op_profile_summary, run_bench,
     run_bench_serve, BenchConfig, BenchOutputFormat, BenchServeConfig,
 };
+use crate::catalog::{
+    find_registered_for_curated, format_recommendations, probe_hardware_capacity, recommend_models,
+    resolve_curated_alias,
+};
 use crate::cli::{
     apply_cli_gpu_device, parse_duration_secs, BenchArgs, BenchServeArgs, BenchSubcommand,
-    ChatArgs, DoctorArgs, QualifyArgs, UnloadArgs, UseArgs,
+    ChatArgs, CompletionsArgs, DoctorArgs, LsArgs, QualifyArgs, RunArgs, SelfAction, UnloadArgs,
+    UseArgs,
 };
-use crate::client::{send_chat_completion, ChatOutcome, DaemonControlClient, HttpDaemonClient};
+use crate::client::{send_chat_messages, ChatOutcome, DaemonControlClient, HttpDaemonClient};
+use crate::daemon::systemd::{
+    query_systemd_active_state, systemctl_action, systemd_unit_path, OsCommandRunner,
+};
 use crate::doctor::{format_doctor_report, run_doctor};
 use crate::engine::{apply_spec_override, is_supported_model_path, DefaultEngineBuilder};
 #[cfg(feature = "hub")]
@@ -30,7 +41,12 @@ pub use crate::pull::cmd_pull;
 use crate::qualify::{
     format_qualify_summary, run_qualify, MemoryGatePolicy, PromptPanel, QualifyConfig, ResponseMode,
 };
-use crate::systemd::query_systemd_active_state;
+use crate::self_manage::{
+    daemon_health_url, detect_missing_gpu_groups, format_self_install_report,
+    format_self_uninstall_report, format_self_update_report, install_self_with,
+    is_systemd_service_active, uninstall_self_with, update_self_with, write_completions,
+    SelfInstallEnv, SelfUpdateEnv, GITHUB_REPO_URL,
+};
 
 #[derive(Debug, Serialize)]
 struct ModelListRow {
@@ -248,13 +264,19 @@ pub async fn cmd_status(json: bool, xdg: &XdgPaths) -> Result<()> {
     }
 }
 
-/// Executes `xedeek ls` (alias `models`).
+/// Executes `xedeek ls [--recommend]` (alias `models`).
 #[expect(
     clippy::print_stdout,
-    reason = "CLI command writes model list to stdout"
+    reason = "CLI command writes model list or recommendations to stdout"
 )]
-pub async fn cmd_ls(json: bool, xdg: &XdgPaths) -> Result<()> {
+pub async fn cmd_ls(args: &LsArgs, json: bool, xdg: &XdgPaths) -> Result<()> {
     let ctx = CliContext(xdg);
+    if args.recommend {
+        let hw = probe_hardware_capacity(xdg);
+        let reg = ctx.registry()?;
+        let report = recommend_models(&hw, &reg);
+        return emit_json_or_text(&report, json, format_recommendations);
+    }
     let daemon_cfg = ctx.daemon_config()?;
     let models_dir = daemon_cfg.effective_models_dir(xdg);
     let client = DaemonControlClient::new(daemon_cfg.effective_socket_path(xdg));
@@ -421,11 +443,339 @@ pub async fn cmd_unload(args: &UnloadArgs, xdg: &XdgPaths) -> Result<()> {
     Ok(())
 }
 
-/// Executes `xedeek chat [prompt]` (alias `run`).
+/// Resolution outcome for `xedeek run <model>` against `models.json` and the curated catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunModelTarget {
+    /// Model is already registered in `models.json` under this ID.
+    Registered(String),
+    /// Model is not yet installed locally and should be auto-pulled from HuggingFace.
+    Pull {
+        /// HuggingFace `<org>/<repo>[:<quant>]` to pull.
+        repo_id: String,
+        /// Optional logical alias to register under (curated short alias when matched).
+        alias: Option<String>,
+    },
+}
+
+/// Resolves `<model>` for `xedeek run`: checks registered models first, then curated short
+/// aliases (reusing any already-registered sibling alias), then raw `<org>/<repo>` identifiers.
+pub fn resolve_run_model(raw: &str, registry: &ModelRegistry) -> Result<RunModelTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("model argument must not be empty");
+    }
+    if registry.get(trimmed).is_some() {
+        return Ok(RunModelTarget::Registered(trimmed.to_owned()));
+    }
+    if let Some(entry) = resolve_curated_alias(trimmed) {
+        if let Some(existing) = find_registered_for_curated(entry, registry) {
+            return Ok(RunModelTarget::Registered(existing.to_owned()));
+        }
+        return Ok(RunModelTarget::Pull {
+            repo_id: entry.hf_repo.to_owned(),
+            alias: Some(entry.alias.to_owned()),
+        });
+    }
+    if trimmed.contains('/') && !trimmed.contains("://") {
+        return Ok(RunModelTarget::Pull {
+            repo_id: trimmed.to_owned(),
+            alias: None,
+        });
+    }
+    bail!(
+        "unknown model '{trimmed}': pass a registered model, a curated alias (e.g. `qwen4-35b`, `gpt-oss-20b`, `glm-4.7-flash`, `nemochonk-nano`), or `<org>/<repo>`. Run `xedeek models --recommend` to see recommended models."
+    )
+}
+
+async fn poll_daemon_ready(
+    client: &DaemonControlClient,
+    mut child: Option<std::process::Child>,
+    log_path: Option<&Path>,
+    deadline: Duration,
+) -> Result<DaemonStatusResponse> {
+    let started = Instant::now();
+    while started.elapsed() < deadline {
+        if let Ok(status) = client.status().await {
+            return Ok(status);
+        }
+        if let Some(ref mut proc) = child {
+            if let Some(exit) = proc.try_wait().context("failed to poll spawned daemon")? {
+                let hint = log_path.map_or_default(|p| format!(" (see {})", p.display()));
+                bail!("xedeek daemon exited prematurely with status {exit}{hint}");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!("timed out waiting for XeDeek daemon to start")
+}
+
+async fn ensure_daemon_running(
+    xdg: &XdgPaths,
+    client: &DaemonControlClient,
+) -> Result<DaemonStatusResponse> {
+    if let Ok(status) = client.status().await {
+        return Ok(status);
+    }
+
+    eprintln!("Starting XeDeek daemon...");
+    if systemd_unit_path(xdg).exists() && systemctl_action("start", &OsCommandRunner).is_ok() {
+        if let Ok(status) = poll_daemon_ready(client, None, None, Duration::from_secs(15)).await {
+            return Ok(status);
+        }
+    }
+
+    let exe = std::env::current_exe().context("failed to locate current xedeek executable")?;
+    let log_path = xdg.state_dir.join("daemon.log");
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("failed to open daemon log {}", log_path.display()))?;
+    let err_file = log_file
+        .try_clone()
+        .context("failed to clone daemon log file descriptor")?;
+
+    let child = StdCommand::new(&exe)
+        .args(["daemon", "run"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(err_file))
+        .spawn()
+        .with_context(|| format!("failed to spawn `{} daemon run`", exe.display()))?;
+
+    poll_daemon_ready(
+        client,
+        Some(child),
+        Some(&log_path),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
 #[expect(
     clippy::print_stdout,
-    reason = "CLI command streams chat response to stdout"
+    reason = "CLI chat/run streams model response to stdout"
 )]
+async fn stream_chat_turn(
+    host: &str,
+    port: u16,
+    model: &str,
+    messages: &[serde_json::Value],
+) -> Result<String> {
+    let mut stdout = io::stdout();
+    match send_chat_messages(host, port, model, messages, |chunk| {
+        let _ = stdout.write_all(chunk.as_bytes());
+        let _ = stdout.flush();
+    })
+    .await?
+    {
+        ChatOutcome::Completed(reply) => {
+            println!();
+            Ok(reply)
+        }
+        ChatOutcome::NotReady { code, message } => {
+            if code.as_deref() == Some("no_model_loaded") {
+                bail!("model '{model}' is not loaded. Run `xedeek use {model}` first.");
+            }
+            bail!("daemon not ready: {message}");
+        }
+    }
+}
+
+#[expect(
+    clippy::print_stdout,
+    reason = "Interactive REPL writes user prompt marker to stdout"
+)]
+async fn run_interactive_chat(host: &str, port: u16, model: &str) -> Result<()> {
+    eprintln!("Chatting with {model} (type /exit to quit, /clear to reset history).");
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut history: Vec<serde_json::Value> = Vec::new();
+    let mut line = String::new();
+    let mut reader = stdin.lock();
+
+    loop {
+        line.clear();
+        print!(">>> ");
+        stdout.flush()?;
+        let read = reader
+            .read_line(&mut line)
+            .context("failed to read interactive prompt")?;
+        if read == 0 {
+            println!();
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, "/exit" | "/quit" | "/bye") {
+            break;
+        }
+        if trimmed == "/clear" {
+            history.clear();
+            eprintln!("Cleared conversation history.");
+            continue;
+        }
+        history.push(json!({"role": "user", "content": trimmed}));
+        match stream_chat_turn(host, port, model, &history).await {
+            Ok(reply) => history.push(json!({"role": "assistant", "content": reply})),
+            Err(err) => {
+                history.pop();
+                eprintln!("Error: {err}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Executes zero-friction `xedeek run <model> [prompt]`: resolves curated aliases or registered
+/// models, auto-pulls if unregistered, starts or reuses the daemon, loads the model with safe
+/// built-in defaults (without requiring `doctor --tune`), and chats interactively or single-shot.
+pub async fn cmd_run(args: &RunArgs, xdg: &XdgPaths) -> Result<()> {
+    let ctx = CliContext(xdg);
+    let registry = ctx.registry()?;
+    let target = resolve_run_model(&args.model, &registry)?;
+
+    let (model_id, newly_pulled) = match target {
+        RunModelTarget::Registered(id) => (id, false),
+        RunModelTarget::Pull { repo_id, alias } => {
+            #[cfg(feature = "hub")]
+            {
+                eprintln!(
+                    "Model '{}' is not installed locally; pulling {repo_id}...",
+                    args.model
+                );
+                let pull_args = crate::cli::PullArgs {
+                    repo_id,
+                    quant: None,
+                    file: None,
+                    name: alias,
+                    hf_endpoint: None,
+                    modelscope: false,
+                    no_register: false,
+                    force: false,
+                    timeout: 1800,
+                };
+                let xdg_owned = xdg.clone();
+                let report = tokio::task::spawn_blocking(move || {
+                    crate::pull::run_pull(&pull_args, &xdg_owned)
+                })
+                .await
+                .context("auto-pull task panicked")??;
+                (report.model_name, true)
+            }
+            #[cfg(not(feature = "hub"))]
+            {
+                let _ = (repo_id, alias);
+                bail!(
+                    "model '{}' is not registered and xedeek was built without the 'hub' feature",
+                    args.model
+                );
+            }
+        }
+    };
+
+    let client = ctx.control_client();
+    let mut status = ensure_daemon_running(xdg, &client).await?;
+    if newly_pulled {
+        let _ = client.reload_config().await;
+    }
+
+    let already_ready = status.lifecycle.state == DaemonStateKind::Ready
+        && status.lifecycle.active_model.as_deref() == Some(model_id.as_str());
+    if !already_ready {
+        eprintln!("Loading '{model_id}'...");
+        let req = LoadRequest {
+            model_id: model_id.clone(),
+            ..LoadRequest::default()
+        };
+        client
+            .load_stream(&req, |ev| {
+                let msg = ev.message.as_deref().unwrap_or("");
+                match ev.load_ms {
+                    Some(ms) => eprintln!("[{}] {msg} ({ms:.0} ms)", ev.stage),
+                    None => eprintln!("[{}] {msg}", ev.stage),
+                }
+            })
+            .await?;
+        status = client.status().await?;
+    }
+
+    if args.prompt.is_some() || !io::stdin().is_terminal() {
+        let prompt = read_cli_prompt(args.prompt.as_deref())?;
+        let messages = [json!({"role": "user", "content": prompt})];
+        let _ = stream_chat_turn(&status.host, status.port, &model_id, &messages).await?;
+    } else {
+        run_interactive_chat(&status.host, status.port, &model_id).await?;
+    }
+    Ok(())
+}
+
+/// Executes `xedeek self <install|update|uninstall>`.
+pub async fn cmd_self(action: SelfAction, json: bool, xdg: &XdgPaths) -> Result<()> {
+    match action {
+        SelfAction::Install(args) => {
+            let exe = std::env::current_exe()
+                .context("failed to determine current xedeek executable path")?;
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .context("HOME environment variable is not set")?;
+            let path_env = std::env::var_os("PATH");
+            let shell = std::env::var("SHELL").ok();
+            let env = SelfInstallEnv {
+                current_exe: &exe,
+                home_dir: &home,
+                path_env: path_env.as_deref(),
+                shell: shell.as_deref(),
+                missing_gpu_groups: detect_missing_gpu_groups(),
+            };
+            let report = install_self_with(&args, xdg, &env, &OsCommandRunner)?;
+            emit_json_or_text(&report, json, format_self_install_report)
+        }
+        SelfAction::Update(args) => {
+            let exe = std::env::current_exe()
+                .context("failed to determine current xedeek executable path")?;
+            let service_active = is_systemd_service_active();
+            let health_url = daemon_health_url(xdg);
+            let report = tokio::task::spawn_blocking(move || {
+                let env = SelfUpdateEnv {
+                    release_base_url: GITHUB_REPO_URL,
+                    current_version: crate::XEDEEK_VERSION,
+                    target_exe: &exe,
+                    service_active,
+                    health_url: Some(&health_url),
+                    health_retries: 30,
+                    health_retry_delay: Duration::from_millis(500),
+                };
+                update_self_with(&args, &env, &OsCommandRunner)
+            })
+            .await
+            .context("self update task panicked")??;
+            emit_json_or_text(&report, json, format_self_update_report)
+        }
+        SelfAction::Uninstall(args) => {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .context("HOME environment variable is not set")?;
+            let install_dir = home.join(".local").join("bin");
+            let report = uninstall_self_with(&args, xdg, &install_dir, &OsCommandRunner)?;
+            emit_json_or_text(&report, json, format_self_uninstall_report)
+        }
+    }
+}
+
+/// Executes `xedeek completions <bash|zsh|fish>`.
+pub fn cmd_completions(args: &CompletionsArgs) {
+    let mut stdout = io::stdout();
+    write_completions(args.shell, &mut stdout);
+}
+
+/// Executes `xedeek chat [prompt]`.
 pub async fn cmd_chat(args: &ChatArgs, xdg: &XdgPaths) -> Result<()> {
     let status = CliContext(xdg).control_client().status().await?;
     if status.lifecycle.state != DaemonStateKind::Ready {
@@ -437,9 +787,17 @@ pub async fn cmd_chat(args: &ChatArgs, xdg: &XdgPaths) -> Result<()> {
     let Some(model) = status.lifecycle.active_model else {
         bail!("no active model loaded; run `xedeek use <model>` first");
     };
-    let prompt = if let Some(p) = args.prompt.as_deref() {
-        p.to_owned()
-    } else if !io::stdin().is_terminal() {
+    let prompt = read_cli_prompt(args.prompt.as_deref())?;
+    let messages = [json!({"role": "user", "content": prompt})];
+    let _ = stream_chat_turn(&status.host, status.port, &model, &messages).await?;
+    Ok(())
+}
+
+fn read_cli_prompt(explicit: Option<&str>) -> Result<String> {
+    if let Some(p) = explicit {
+        return Ok(p.to_owned());
+    }
+    if !io::stdin().is_terminal() {
         let mut buf = String::new();
         io::stdin()
             .read_to_string(&mut buf)
@@ -448,29 +806,9 @@ pub async fn cmd_chat(args: &ChatArgs, xdg: &XdgPaths) -> Result<()> {
         if trimmed.is_empty() {
             bail!("prompt must not be empty");
         }
-        trimmed
-    } else {
-        bail!("no prompt provided; pass a prompt argument or pipe text via stdin");
-    };
-
-    let mut stdout = io::stdout();
-    match send_chat_completion(&status.host, status.port, &model, &prompt, |chunk| {
-        let _ = stdout.write_all(chunk.as_bytes());
-        let _ = stdout.flush();
-    })
-    .await?
-    {
-        ChatOutcome::Completed(_) => {
-            println!();
-            Ok(())
-        }
-        ChatOutcome::NotReady { code, message } => {
-            if code.as_deref() == Some("no_model_loaded") {
-                bail!("model '{model}' is not loaded. Run `xedeek use {model}` first.");
-            }
-            bail!("daemon not ready: {message}");
-        }
+        return Ok(trimmed);
     }
+    bail!("no prompt provided; pass a prompt argument or pipe text via stdin")
 }
 
 /// Executes `xedeek bench <model> ...` or dispatches `xedeek bench serve ...`.

@@ -89,7 +89,7 @@ pub struct InstallReport {
     pub created_models_registry: bool,
 }
 
-fn stage_atomic_copy(src: &Path, dest: &Path, mode: u32) -> Result<()> {
+pub(crate) fn stage_atomic_copy(src: &Path, dest: &Path, mode: u32) -> Result<()> {
     let dest_dir = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

@@ -27,7 +27,9 @@ clap = { version = "4", default-features = false, features = [
   "usage",
   "error-context",
 ] }
+clap_complete.workspace = true
 crossterm = { workspace = true, optional = true }
+flate2.workspace = true
 futures-util = { workspace = true, optional = true }
 http-body-util.workspace = true
 hyper.workspace = true
@@ -37,6 +39,8 @@ rand_chacha.workspace = true
 ratatui = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
 tokio = { workspace = true, features = [
   "rt-multi-thread",
   "macros",
@@ -55,6 +59,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
   "std",
 ] }
 unicode-width = { workspace = true, optional = true }
+ureq.workspace = true
 xedeek-core.workspace = true
 xedeek-cpu.workspace = true
 xedeek-engine.workspace = true
@@ -62,7 +67,7 @@ xedeek-frontend = { workspace = true, default-features = false, features = [
   "tokenizer",
 ] }
 xedeek-gpu.workspace = true
-xedeek-model-io.workspace = true
+xedeek-model-io = { workspace = true, features = ["hub"] }
 xedeek-runtime.workspace = true
 xedeek-server.workspace = true
 xedeek-sys.workspace = true

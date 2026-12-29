@@ -3,6 +3,7 @@
 
 pub mod notify;
 pub mod runner;
+pub(crate) mod systemd;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

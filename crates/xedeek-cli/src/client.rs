@@ -851,13 +851,29 @@ pub(crate) async fn read_sse_stream(
     Ok(summary)
 }
 
-/// Sends a streaming `/v1/chat/completions` request over TCP to `host:port`, invoking
-/// `on_chunk` for each reasoning/content delta as SSE frames arrive.
+/// Sends a streaming `/v1/chat/completions` request over TCP to `host:port` with a single user
+/// prompt, invoking `on_chunk` for each reasoning/content delta as SSE frames arrive.
 pub async fn send_chat_completion<F>(
     host: &str,
     port: u16,
     model: &str,
     prompt: &str,
+    on_chunk: F,
+) -> Result<ChatOutcome>
+where
+    F: FnMut(&str),
+{
+    let messages = [json!({"role": "user", "content": prompt})];
+    send_chat_messages(host, port, model, &messages, on_chunk).await
+}
+
+/// Sends a streaming `/v1/chat/completions` request over TCP to `host:port` with explicit
+/// OpenAI `messages`, invoking `on_chunk` for each reasoning/content delta as SSE frames arrive.
+pub async fn send_chat_messages<F>(
+    host: &str,
+    port: u16,
+    model: &str,
+    messages: &[Value],
     mut on_chunk: F,
 ) -> Result<ChatOutcome>
 where
@@ -867,10 +883,7 @@ where
     let http = HttpDaemonClient::new(&format!("http://{addr}"), Duration::from_secs(3600), None)?;
     let payload = Map::from_iter([
         ("model".into(), json!(model)),
-        (
-            "messages".into(),
-            json!([{"role": "user", "content": prompt}]),
-        ),
+        ("messages".into(), Value::Array(messages.to_vec())),
         ("stream".into(), Value::Bool(true)),
     ]);
 

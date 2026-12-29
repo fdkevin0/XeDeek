@@ -195,6 +195,21 @@ pub fn is_modelscope_url(url: &str) -> bool {
     host == "modelscope.cn" || host.ends_with(".modelscope.cn")
 }
 
+/// Builds a `ureq` Rustls [`TlsConfig`] backed by the host OS native root certificates.
+#[must_use]
+pub fn build_native_tls_config() -> TlsConfig {
+    let native_certs: Vec<Certificate<'static>> = rustls_native_certs::load_native_certs()
+        .certs
+        .into_iter()
+        .map(|c| Certificate::from_der(c.as_ref()).to_owned())
+        .collect();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(RootCerts::new_with_certs(&native_certs))
+        .build()
+}
+
 /// Blocking HTTP/HTTPS client for HuggingFace Hub shard downloads.
 #[derive(Clone)]
 pub struct HfClient {
@@ -232,19 +247,9 @@ impl HfClient {
         auth_token: Option<String>,
         retries: usize,
     ) -> Self {
-        let native_certs: Vec<Certificate<'static>> = rustls_native_certs::load_native_certs()
-            .certs
-            .into_iter()
-            .map(|c| Certificate::from_der(c.as_ref()).to_owned())
-            .collect();
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .root_certs(RootCerts::new_with_certs(&native_certs))
-            .build();
         let config = Agent::config_builder()
             .timeout_global(Some(timeout))
-            .tls_config(tls)
+            .tls_config(build_native_tls_config())
             .build();
         Self {
             agent: Agent::new_with_config(config),

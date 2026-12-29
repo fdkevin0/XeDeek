@@ -44,8 +44,8 @@ pub use gguf::{
 };
 #[cfg(feature = "hub")]
 pub use hf::{
-    select_gguf_repo_files, HfClient, RepoDownloadOptions, RepoDownloadProgress, RepoFileEntry,
-    RepoProgressCallback,
+    build_native_tls_config, select_gguf_repo_files, HfClient, RepoDownloadOptions,
+    RepoDownloadProgress, RepoFileEntry, RepoProgressCallback,
 };
 pub use load::{
     concat_packed_linears, extract_pruned_lm_head_from_hf, f32_slice_to_f16_bits,

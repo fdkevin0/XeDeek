@@ -24,7 +24,8 @@ use tokio_util::sync::CancellationToken;
 use xedeek_cli::{
     install_daemon_with, send_chat_completion, start_daemon_supervisor, uninstall_daemon_with,
     ChatArgs, ChatOutcome, Cli, Command, DaemonAction, DaemonControlClient, DaemonInstallArgs,
-    DaemonUninstallArgs, DoctorArgs, ProcessRunnerBackend, SystemCommandRunner, UseArgs,
+    DaemonUninstallArgs, DoctorArgs, LsArgs, ProcessRunnerBackend, RunArgs, SystemCommandRunner,
+    UseArgs,
 };
 use xedeek_core::{ModelRegistry, ModelSpec};
 use xedeek_runtime::telemetry::DaemonStateKind;
@@ -158,7 +159,9 @@ fn cli_parses_v2_subcommands_and_rejects_legacy_flat_flags() {
     let s2 = parse_cli("xedeek ps --json");
     assert!(s2.json && matches!(s2.command, Command::Status));
     let ls = parse_cli("xedeek models --json");
-    assert!(ls.json && matches!(ls.command, Command::Ls));
+    assert!(ls.json && matches!(ls.command, Command::Ls(LsArgs { recommend: false })));
+    let ls_rec = parse_cli("xedeek models --recommend --json");
+    assert!(ls_rec.json && matches!(ls_rec.command, Command::Ls(LsArgs { recommend: true })));
 
     assert!(matches!(
         parse_cli("xedeek use qwen3.8-flash-next --max-ctx 65536 --max-batch-size 4 --keep-alive 30m --no-spec --force --save").command,
@@ -194,10 +197,13 @@ fn cli_parses_v2_subcommands_and_rejects_legacy_flat_flags() {
         parse_cli("xedeek chat hello").command,
         Command::Chat(ChatArgs { prompt: Some(_) })
     ));
-    assert!(matches!(
-        parse_cli("xedeek run").command,
-        Command::Chat(ChatArgs { prompt: None })
-    ));
+    assert_eq!(
+        parse_cli("xedeek run qwen4-35b").command,
+        Command::Run(RunArgs {
+            model: "qwen4-35b".into(),
+            prompt: None
+        })
+    );
 
     let doctor = parse_cli("xedeek doctor --tune --json --force");
     assert!(doctor.json);

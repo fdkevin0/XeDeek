@@ -19,6 +19,7 @@ use xedeek_model_io::{
 use xedeek_server::DaemonConfig;
 use xedeek_sys::XdgPaths;
 
+use crate::catalog::{resolve_curated_alias, CuratedModel};
 use crate::cli::PullArgs;
 
 /// Structured report emitted by `xedeek --json pull <repo_id>`.
@@ -326,15 +327,69 @@ pub fn run_pull(args: &PullArgs, xdg: &XdgPaths) -> Result<PullReport> {
     run_pull_with_progress(args, xdg, Some(progress_cb))
 }
 
+/// Resolves a `pull` target argument, expanding curated short aliases (e.g. `qwen4-35b`) to
+/// their canonical HuggingFace repository ID while leaving `<org>/<repo>[:<quant>]` unchanged.
+#[must_use]
+pub fn expand_pull_curated_alias(repo_arg: &str) -> (&str, Option<&'static CuratedModel>) {
+    let trimmed = repo_arg.trim();
+    if !trimmed.contains('/') && !trimmed.contains(':') {
+        if let Some(entry) = resolve_curated_alias(trimmed) {
+            return (entry.hf_repo, Some(entry));
+        }
+    }
+    (trimmed, None)
+}
+
+fn register_pulled_model(
+    xdg: &XdgPaths,
+    models_dir: &Path,
+    dest_dir: &Path,
+    model_name: &str,
+    gguf_entry_rel: Option<&str>,
+    curated: Option<&CuratedModel>,
+) -> Result<PathBuf> {
+    let reg_path = xdg.models_registry_path();
+    let mut reg = ModelRegistry::load_or_empty(&reg_path)
+        .with_context(|| format!("failed to load {}", reg_path.display()))?;
+    let mut spec = reg
+        .get(model_name)
+        .cloned()
+        .unwrap_or_else(|| ModelSpec::new(model_name));
+    if let Some(entry_rel) = gguf_entry_rel {
+        spec.model = PathBuf::from(model_name).join(entry_rel);
+        spec.tokenizer = None;
+    } else {
+        spec.model = PathBuf::from(model_name);
+        if let Some(tok_abs) = resolve_tokenizer_path(dest_dir, None) {
+            if let Ok(rel) = tok_abs.strip_prefix(models_dir) {
+                spec.tokenizer = Some(rel.to_path_buf());
+            }
+        }
+    }
+    if spec.weight_precision.is_none() {
+        spec.weight_precision = curated.and_then(|entry| entry.default_weight_precision);
+    }
+    reg.insert(model_name.to_owned(), spec)
+        .with_context(|| format!("invalid model spec for '{model_name}'"))?;
+    reg.save(&reg_path)
+        .with_context(|| format!("failed to save {}", reg_path.display()))?;
+    Ok(reg_path)
+}
+
 /// Executes the `xedeek pull` workflow with a caller-supplied progress callback (e.g. for TUI).
 pub(crate) fn run_pull_with_progress(
     args: &PullArgs,
     xdg: &XdgPaths,
     progress_cb: Option<xedeek_model_io::RepoProgressCallback>,
 ) -> Result<PullReport> {
+    let (expanded_repo, curated) = expand_pull_curated_alias(&args.repo_id);
     let (base_repo_id, selector) =
-        split_pull_repo_and_selector(&args.repo_id, args.quant.as_deref(), args.file.as_deref())?;
-    let model_name = resolve_pull_model_name(base_repo_id, selector, args.name.as_deref())?;
+        split_pull_repo_and_selector(expanded_repo, args.quant.as_deref(), args.file.as_deref())?;
+    let default_name = args
+        .name
+        .as_deref()
+        .or_else(|| curated.map(|entry| entry.alias));
+    let model_name = resolve_pull_model_name(base_repo_id, selector, default_name)?;
     let daemon_cfg_path = xdg.daemon_config_path();
     let daemon_cfg = DaemonConfig::load_or_default(&daemon_cfg_path)
         .with_context(|| format!("failed to load {}", daemon_cfg_path.display()))?;
@@ -399,28 +454,14 @@ pub(crate) fn run_pull_with_progress(
     let (registered, registry_path) = if args.no_register {
         (false, None)
     } else {
-        let reg_path = xdg.models_registry_path();
-        let mut reg = ModelRegistry::load_or_empty(&reg_path)
-            .with_context(|| format!("failed to load {}", reg_path.display()))?;
-        let mut spec = reg
-            .get(&model_name)
-            .cloned()
-            .unwrap_or_else(|| ModelSpec::new(&model_name));
-        if let Some(ref entry_rel) = gguf_entry_rel {
-            spec.model = PathBuf::from(&model_name).join(entry_rel);
-            spec.tokenizer = None;
-        } else {
-            spec.model = PathBuf::from(&model_name);
-            if let Some(tok_abs) = resolve_tokenizer_path(&dest_dir, None) {
-                if let Ok(rel) = tok_abs.strip_prefix(&models_dir) {
-                    spec.tokenizer = Some(rel.to_path_buf());
-                }
-            }
-        }
-        reg.insert(model_name.clone(), spec)
-            .with_context(|| format!("invalid model spec for '{model_name}'"))?;
-        reg.save(&reg_path)
-            .with_context(|| format!("failed to save {}", reg_path.display()))?;
+        let reg_path = register_pulled_model(
+            xdg,
+            &models_dir,
+            &dest_dir,
+            &model_name,
+            gguf_entry_rel.as_deref(),
+            curated,
+        )?;
         (true, Some(reg_path))
     };
 

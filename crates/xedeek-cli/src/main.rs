@@ -33,7 +33,7 @@ async fn run() -> Result<()> {
 
     match cli.command {
         Command::Status => commands::cmd_status(cli.json, &xdg).await?,
-        Command::Ls => commands::cmd_ls(cli.json, &xdg).await?,
+        Command::Ls(args) => commands::cmd_ls(&args, cli.json, &xdg).await?,
         Command::Pull(args) => {
             #[cfg(feature = "hub")]
             {
@@ -50,6 +50,7 @@ async fn run() -> Result<()> {
         }
         Command::Use(args) => commands::cmd_use(&args, &xdg).await?,
         Command::Unload(args) => commands::cmd_unload(&args, &xdg).await?,
+        Command::Run(args) => commands::cmd_run(&args, &xdg).await?,
         Command::Chat(args) => commands::cmd_chat(&args, &xdg).await?,
         Command::Tui(args) => {
             #[cfg(feature = "tui")]
@@ -63,6 +64,8 @@ async fn run() -> Result<()> {
         Command::Doctor(args) => commands::cmd_doctor(&args, cli.json, &xdg).await?,
         Command::Bench(args) => commands::cmd_bench(&args, cli.json, &xdg).await?,
         Command::Qualify(args) => commands::cmd_qualify(&args, cli.json).await?,
+        Command::SelfManage { action } => commands::cmd_self(action, cli.json, &xdg).await?,
+        Command::Completions(args) => commands::cmd_completions(&args),
         Command::Daemon { action } => match action {
             DaemonAction::Install(args) => {
                 let exe = std::env::current_exe()
