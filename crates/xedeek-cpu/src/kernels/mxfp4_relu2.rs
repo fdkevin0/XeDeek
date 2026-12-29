@@ -320,7 +320,7 @@ unsafe fn gemv_mxfp4_tile_avx2<const CNT: usize>(
 }
 
 #[derive(Clone, Copy)]
-enum Mxfp4TileInput<'a> {
+pub(crate) enum Mxfp4TileInput<'a> {
     F32(&'a [f32]),
     #[cfg(target_arch = "x86_64")]
     Bf16Pairs(&'a [u32]),
@@ -334,7 +334,7 @@ enum Mxfp4PhaseOut {
 }
 
 #[inline]
-fn dispatch_mxfp4_tile(
+pub(crate) fn dispatch_mxfp4_tile(
     isa: CpuMoeIsa,
     input: Mxfp4TileInput<'_>,
     x_offsets: &[usize],

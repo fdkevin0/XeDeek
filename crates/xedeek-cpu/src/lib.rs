@@ -11,6 +11,7 @@
 )]
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
+pub mod dense;
 pub mod doctor_probe;
 pub mod engine;
 pub mod error;
@@ -19,9 +20,15 @@ pub mod kernels;
 mod scratch;
 pub mod types;
 
-pub use kernels::{dc_box, sgemm_avx512, simd_util};
+pub use kernels::{dc_box, kv_flash, sgemm_avx512, simd_util};
 pub(crate) use kernels::{
     kernel_skeleton, mxfp4_relu2, nvfp4_avx512, q8_avx512, w3a16_avx512, w4a16_avx512,
+};
+
+pub use dense::{rms_norm_f32, rms_norm_rows_f16, DenseGateUpView, DenseMatrixView};
+pub use kv_flash::{
+    merge_flash_lse, quantize_kv_head_token, ColdKvFlashResult, KvPageSelection, PagedKvPagesView,
+    KV_FLASH_MAX_HEAD_DIM, KV_FLASH_PAGE_TOKENS,
 };
 
 pub use sgemm_avx512::{

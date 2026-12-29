@@ -2,8 +2,15 @@
 
 use std::sync::{Mutex, PoisonError};
 
+use crate::dense::{
+    eval_dense_gate_up_swiglu_f16_core, eval_dense_gate_up_swiglu_f32_core,
+    eval_dense_linear_f16_core, eval_dense_linear_f32_core, DenseGateUpView, DenseMatrixView,
+};
 use crate::error::CpuMoeError;
 use crate::grouped::{eval_grouped_core, GroupList, GroupedEvalReq};
+use crate::kv_flash::{
+    eval_cold_kv_flash_decode_core, ColdKvFlashResult, KvPageSelection, PagedKvPagesView,
+};
 use crate::mxfp4_relu2::{eval_mxfp4_relu2_core, eval_mxfp4_relu2_single, Mxfp4EvalReq};
 use crate::nvfp4_avx512::{eval_nvfp4_core, eval_nvfp4_single, Nvfp4EvalReq};
 use crate::scratch::{check_y_out_f16, ScratchBuffers};
@@ -330,6 +337,170 @@ impl CpuMoeEngine {
             },
             y_out_f16,
         )
+    }
+
+    /// Evaluates a single-matrix quantized Dense linear projection `Y_f32[m, n] = X_f16[m, k] * W^T`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public zero-allocation single-matrix dense linear ABI"
+    )]
+    pub fn dense_linear_f32(
+        &self,
+        w: DenseMatrixView<'_>,
+        x_f16: &[u16],
+        m: usize,
+        n: usize,
+        k: usize,
+        y_out_f32: &mut [f32],
+    ) -> Result<(), CpuMoeError> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let EngineState { pool, scratch } = &mut *st;
+        eval_dense_linear_f32_core(
+            pool,
+            scratch,
+            self.active_isa(),
+            w,
+            x_f16,
+            (m, n, k),
+            y_out_f32,
+        )
+    }
+
+    /// Evaluates a single-matrix quantized Dense linear projection into IEEE-754 FP16 bits.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public zero-allocation single-matrix dense FP16 linear ABI"
+    )]
+    pub fn dense_linear_f16(
+        &self,
+        w: DenseMatrixView<'_>,
+        x_f16: &[u16],
+        m: usize,
+        n: usize,
+        k: usize,
+        y_out_f16: &mut [u16],
+    ) -> Result<(), CpuMoeError> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let EngineState { pool, scratch } = &mut *st;
+        eval_dense_linear_f16_core(
+            pool,
+            scratch,
+            self.active_isa(),
+            w,
+            x_f16,
+            (m, n, k),
+            y_out_f16,
+        )
+    }
+
+    /// Evaluates a fused single-matrix Dense tile-interleaved `gate_up` + SwiGLU into FP32.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public zero-allocation dense gate_up_swiglu ABI"
+    )]
+    pub fn dense_gate_up_swiglu_f32(
+        &self,
+        w: DenseGateUpView<'_>,
+        x_f16: &[u16],
+        m: usize,
+        inter: usize,
+        hidden: usize,
+        gate_cap: f32,
+        up_cap: f32,
+        y_out_f32: &mut [f32],
+    ) -> Result<(), CpuMoeError> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let EngineState { pool, scratch } = &mut *st;
+        eval_dense_gate_up_swiglu_f32_core(
+            pool,
+            scratch,
+            self.active_isa(),
+            w,
+            x_f16,
+            (m, inter, hidden, gate_cap, up_cap),
+            y_out_f32,
+        )
+    }
+
+    /// Evaluates a fused single-matrix Dense tile-interleaved `gate_up` + SwiGLU into FP16 bits.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public zero-allocation dense gate_up_swiglu FP16 ABI"
+    )]
+    pub fn dense_gate_up_swiglu_f16(
+        &self,
+        w: DenseGateUpView<'_>,
+        x_f16: &[u16],
+        m: usize,
+        inter: usize,
+        hidden: usize,
+        gate_cap: f32,
+        up_cap: f32,
+        y_out_f16: &mut [u16],
+    ) -> Result<(), CpuMoeError> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let EngineState { pool, scratch } = &mut *st;
+        eval_dense_gate_up_swiglu_f16_core(
+            pool,
+            scratch,
+            self.active_isa(),
+            w,
+            x_f16,
+            (m, inter, hidden, gate_cap, up_cap),
+            y_out_f16,
+        )
+    }
+
+    /// Evaluates CPU-side paged cold-KV FlashDecoding into caller-provided `(o_out, lse_out)` buffers.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public zero-allocation split-KV FlashDecoding ABI"
+    )]
+    pub fn eval_cold_kv_flash_decode_into(
+        &self,
+        q_f32: &[f32],
+        num_q_heads: usize,
+        scale: f32,
+        kv: &PagedKvPagesView<'_>,
+        selected_pages: &[KvPageSelection],
+        o_out: &mut [f32],
+        lse_out: &mut [f32],
+    ) -> Result<(), CpuMoeError> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        eval_cold_kv_flash_decode_core(
+            &mut st.pool,
+            self.active_isa(),
+            q_f32,
+            num_q_heads,
+            scale,
+            kv,
+            selected_pages,
+            o_out,
+            lse_out,
+        )
+    }
+
+    /// Convenience wrapper allocating and returning [`ColdKvFlashResult`] for `selected_pages`.
+    pub fn eval_cold_kv_flash_decode(
+        &self,
+        q_f32: &[f32],
+        num_q_heads: usize,
+        scale: f32,
+        kv: &PagedKvPagesView<'_>,
+        selected_pages: &[KvPageSelection],
+    ) -> Result<ColdKvFlashResult, CpuMoeError> {
+        let mut o_partial = vec![0.0f32; num_q_heads.saturating_mul(kv.head_dim)];
+        let mut lse = vec![f32::NEG_INFINITY; num_q_heads];
+        self.eval_cold_kv_flash_decode_into(
+            q_f32,
+            num_q_heads,
+            scale,
+            kv,
+            selected_pages,
+            &mut o_partial,
+            &mut lse,
+        )?;
+        Ok(ColdKvFlashResult { o_partial, lse })
     }
 
     fn eval_grouped_checked(
