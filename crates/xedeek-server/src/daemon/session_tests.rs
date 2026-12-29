@@ -6,8 +6,8 @@ use std::task::{Context, Poll, Waker};
 use async_trait::async_trait;
 use base64::Engine as _;
 use serde_json::json;
+use xedeek_frontend::tokenizer::build_byte_level_vocab;
 use xedeek_frontend::vision::{VisionConfig, VisionEmbedding};
-use xedeek_model_io::build_byte_level_vocab;
 use xedeek_runtime::telemetry::TelemetryProbePaths;
 
 use super::*;

@@ -54,6 +54,7 @@ xedeek daemon logs -f | status | ls | use <name> [--no-spec --max-ctx 65536 --sa
 
 - `POST /v1/chat/completions`, `POST /v1/completions`, `GET /v1/models` (SSE, tools, `image_url`, `logprobs<=20`, `json_schema`, `include_usage`, `ignore_eos`)
 - `GET /health`, `GET /ready` (`503` on `fail_fast_on_full`), `GET /metrics`, `GET /api/metrics`, `GET /dashboard`
+- Optional auth: set `XEDEEK_API_KEY` to require `Authorization: Bearer <XEDEEK_API_KEY>` when binding non-loopback HTTP addresses.
 
 A full SSE output queue cancels only the slow request. Clients receive `stream_capacity_exceeded` followed by `[DONE]`. Unloading a model cancels unfinished streams with `server_shutting_down`.
 
@@ -67,7 +68,7 @@ xedeek qualify --base-url http://127.0.0.1:8080 --model qwen4-35b-a3b --needle-c
 
 ### Build & verify a self-contained fat binary
 
-XeDeek cuts Zero-PR Continuous CalVer releases (`v0.YYYYMMDD.N`) automatically on `feat`/`fix`/`perf` commits landing on `main`, shipping a single `xedeek-<tag>-linux-x86_64.tar.gz` archive with `SHA256SUMS.txt` and SLSA build provenance. Release builds embed zstd-compressed `XZBP` v2 packs (`acm-g10`, `bmg-g21` AOT + `spir64` SPIR-V JIT fallback) as a post-link `XZFB` ELF trailer stamped with compile-time `EXPECTED_KERNEL_ABI_SHA256`. At runtime, discovery checks `XEDEEK_KERNELS_DIR`, then the embedded `XZFB` trailer in `/proc/self/exe`, then `./kernels/`; GPUs without a matching AOT slice JIT the `spir64` slice via Level Zero and persist derived native packs under `$XDG_CACHE_HOME/xedeek/kernels/`.
+XeDeek cuts Zero-PR Continuous CalVer releases (`v0.YYYYMMDD.N`) automatically on `feat`/`fix`/`perf` commits landing on `main`, shipping a single `xedeek-<tag>-linux-x86_64.tar.gz` archive with `SHA256SUMS.txt` and SLSA build provenance. Release builds embed zstd-compressed `XZBP` v2 packs (`acm-g10`, `bmg-g21` AOT + `spir64` SPIR-V JIT fallback) as a post-link `XZFB` ELF trailer stamped with compile-time `EXPECTED_KERNEL_ABI_SHA256`. On Linux `xe.ko` (`acm-g10`/`bmg-g21`), `Direct-xe` is the default zero-UMD GPU backend (`XEDEEK_GPU_BACKEND=auto|xe|l0`, requiring no `libze_loader.so.1` or `intel-level-zero-gpu`); Level Zero is only required for `i915` or `spir64` JIT fallback. At runtime, discovery checks `XEDEEK_KERNELS_DIR`, then the embedded `XZFB` trailer in `/proc/self/exe`, then `./kernels/`; GPUs without a matching AOT slice JIT the `spir64` slice via Level Zero and persist derived native packs under `$XDG_CACHE_HOME/xedeek/kernels/`.
 
 Install or atomically upgrade a prebuilt release binary (safe against `ETXTBSY` while `xedeek.service` is running):
 

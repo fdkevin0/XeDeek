@@ -1201,7 +1201,7 @@ mod tests {
             "model": {
                 "type": "BPE",
                 "byte_level": true,
-                "vocab": xedeek_model_io::build_byte_level_vocab(),
+                "vocab": xedeek_frontend::tokenizer::build_byte_level_vocab(),
                 "merges": []
             },
             "added_tokens": added

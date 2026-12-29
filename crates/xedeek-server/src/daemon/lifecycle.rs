@@ -270,6 +270,13 @@ pub trait RunnerBackend: Send + Sync + 'static {
     fn vision_backend(&self, _model_id: &str) -> Option<Arc<dyn VisionBackend>> {
         None
     }
+
+    /// Returns `true` if `spec` has a standalone `draft_model` or embedded MTP weights.
+    fn has_available_draft(&self, spec: &ModelSpec) -> bool {
+        spec.draft_model
+            .as_deref()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+    }
 }
 
 /// Result returned by [`LifecycleHandle::reload_config`].
@@ -856,14 +863,14 @@ impl LifecycleActor {
             return Err(err);
         };
 
-        let has_available_draft = match apply_load_overrides(req, &daemon_cfg, &mut resolved_spec) {
-            Ok(has_draft) => has_draft,
-            Err(reason) => {
-                return Self::fail_load(progress_tx, req.model_id.clone(), reason)
-                    .await
-                    .map(|_| unreachable!());
-            }
-        };
+        let has_available_draft = self.backend.has_available_draft(&resolved_spec);
+        if let Err(reason) =
+            apply_load_overrides(req, &daemon_cfg, &mut resolved_spec, has_available_draft)
+        {
+            return Self::fail_load(progress_tx, req.model_id.clone(), reason)
+                .await
+                .map(|_| unreachable!());
+        }
         let effective_spec_override = resolved_spec.spec_enabled;
         let desired_spec = resolved_spec.speculation_enabled(has_available_draft);
         let desired_ctx = resolved_spec.max_ctx.unwrap_or(4096);
@@ -1377,7 +1384,8 @@ fn apply_load_overrides(
     req: &LoadRequest,
     daemon_cfg: &DaemonConfig,
     resolved_spec: &mut ModelSpec,
-) -> Result<bool, String> {
+    has_available_draft: bool,
+) -> Result<(), String> {
     resolved_spec.weight_precision = req.weight_precision.or(resolved_spec.weight_precision);
     resolved_spec.zero_host_kv = req.zero_host_kv.or(resolved_spec.zero_host_kv);
     resolved_spec.dc_box = req.dc_box.or(resolved_spec.dc_box);
@@ -1403,10 +1411,6 @@ fn apply_load_overrides(
         }
         resolved_spec.max_batch_size = Some(bs);
     }
-    let has_available_draft = xedeek_model_io::has_available_draft(
-        &resolved_spec.model,
-        resolved_spec.draft_model.as_deref(),
-    );
     let effective_spec_override = req.spec_enabled.or(resolved_spec.spec_enabled);
     if effective_spec_override == Some(true) && !has_available_draft {
         return Err(format!(
@@ -1415,5 +1419,5 @@ fn apply_load_overrides(
         ));
     }
     resolved_spec.spec_enabled = effective_spec_override;
-    Ok(has_available_draft)
+    Ok(())
 }

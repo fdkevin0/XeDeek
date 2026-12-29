@@ -65,4 +65,4 @@ pub use prequant::{loader_has_nvfp4, loader_has_prequant, MoeQuantMode};
 pub use quant_ext::{dequantize_ple_q8_row, fp8_e4m3fn_lut};
 pub use safetensors::{write_safetensors, SafetensorsLoader, SafetensorsOutputTensor};
 pub use source::{inspect_gguf, inspect_model_path, is_supported_model_path, CheckpointSource};
-pub use vocab::{build_byte_level_vocab, byte_level_char, load_split_bpe_pruned_vocab_map};
+pub use vocab::{byte_level_char, load_split_bpe_pruned_vocab_map};

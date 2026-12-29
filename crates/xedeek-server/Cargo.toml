@@ -41,7 +41,6 @@ tower-http = { version = "0.6", features = ["cors"] }
 tracing.workspace = true
 xedeek-core.workspace = true
 xedeek-frontend = { workspace = true, features = ["vision", "tokenizer"] }
-xedeek-model-io.workspace = true
 xedeek-runtime.workspace = true
 xedeek-sys.workspace = true
 

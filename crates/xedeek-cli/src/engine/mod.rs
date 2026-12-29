@@ -14,11 +14,9 @@ use xedeek_engine::{
     normalize_optional_path, resolve_effective_draft_path, CausalTarget, EngineBuilder,
     ManagedCausalEngine,
 };
-use xedeek_frontend::tokenizer::ModelTokenizer;
+use xedeek_frontend::tokenizer::{build_byte_level_vocab, ModelTokenizer};
 pub use xedeek_model_io::is_supported_model_path;
-use xedeek_model_io::{
-    build_byte_level_vocab, is_gguf_model_path, resolve_tokenizer_path, GgufLoader, HfDirManifest,
-};
+use xedeek_model_io::{is_gguf_model_path, resolve_tokenizer_path, GgufLoader, HfDirManifest};
 use xedeek_server::DaemonConfig;
 use xedeek_server::{InferenceEngine, InferenceError, SessionConfig};
 use xedeek_sys::XdgPaths;

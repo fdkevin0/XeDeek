@@ -21,8 +21,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::mpsc;
 use xedeek_core::ModelRegistry;
-use xedeek_frontend::tokenizer::ModelTokenizer;
-use xedeek_model_io::build_byte_level_vocab;
+use xedeek_frontend::tokenizer::{build_byte_level_vocab, ModelTokenizer};
 use xedeek_runtime::telemetry::{DaemonLifecycleSnapshot, DaemonStateKind};
 use xedeek_server::DaemonConfig;
 use xedeek_server::{

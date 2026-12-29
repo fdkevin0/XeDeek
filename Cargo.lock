@@ -3331,7 +3331,6 @@ dependencies = [
  "tracing",
  "xedeek-core",
  "xedeek-frontend",
- "xedeek-model-io",
  "xedeek-runtime",
  "xedeek-sys",
 ]

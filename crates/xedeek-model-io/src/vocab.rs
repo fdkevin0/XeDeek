@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 
 use crate::HfError;
@@ -40,14 +40,6 @@ pub const fn byte_level_char(b: u8) -> char {
         Some(ch) => ch,
         None => '\u{FFFD}',
     }
-}
-
-/// Builds the 256-entry GPT-2 / Qwen byte-level BPE base vocabulary JSON map (`char -> byte_id`).
-#[must_use]
-pub fn build_byte_level_vocab() -> Map<String, Value> {
-    (0..=255u8)
-        .map(|b| (byte_level_char(b).to_string(), Value::from(b)))
-        .collect()
 }
 
 /// Builds the GPT-2 / Qwen byte-level BPE Unicode character -> raw byte lookup table.
@@ -472,11 +464,5 @@ mod tests {
         assert_eq!(c2b.len(), 256);
         assert_eq!(c2b.get(&'\u{0142}'), Some(&0xA0));
         assert_eq!(c2b.get(&'¡'), Some(&0xA1));
-
-        let vocab = build_byte_level_vocab();
-        assert_eq!(vocab.len(), 256);
-        assert_eq!(vocab["¬"], 0xAC);
-        assert_eq!(vocab["Ń"], 0xAD);
-        assert_eq!(vocab["®"], 0xAE);
     }
 }

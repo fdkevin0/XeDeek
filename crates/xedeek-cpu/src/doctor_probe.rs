@@ -45,11 +45,28 @@ pub const MOE_THREAD_SWEEP_SPEC: MoeOpSpec = MoeOpSpec::new(
 );
 /// Default maximum absolute difference threshold for FP32-activation CPU differential checks.
 pub const CPU_DIFF_MAX_ABS_TOL: f32 = 1e-3;
-/// Maximum absolute difference threshold for BF16-activation (`AVX512-BF16`) differential checks
-/// (7-bit BF16 mantissa `2^-8 ≈ 3.9e-3` relative rounding on `O(1..10)` dot products).
+/// Base maximum absolute difference threshold for BF16-activation (`AVX512-BF16`) differential checks
+/// (7-bit BF16 mantissa `2^-7 ≈ 7.81e-3` ULP on `O(1)` outputs).
 pub const CPU_DIFF_BF16_MAX_ABS_TOL: f32 = 2.5e-2;
+/// Peak-output relative tolerance for BF16-activation (`AVX512-BF16`) differential checks
+/// (accommodates quadratic `silu(gate) * up` scaling on large `H=2048` dot products).
+pub const CPU_DIFF_BF16_REL_TOL: f32 = 8e-3;
 /// Default minimum cosine similarity threshold for CPU differential correctness checks.
 pub const CPU_DIFF_MIN_COS_SIM: f32 = 0.9999;
+
+fn diff_max_abs_tol(isa: CpuMoeIsa, reference: &[f32]) -> f32 {
+    if isa == CpuMoeIsa::Avx512Bf16 {
+        let ref_max_abs = reference
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        CPU_DIFF_BF16_MAX_ABS_TOL.max(ref_max_abs * CPU_DIFF_BF16_REL_TOL)
+    } else {
+        CPU_DIFF_MAX_ABS_TOL
+    }
+}
 
 #[inline]
 fn gb_per_sec(bytes: usize, us: f64) -> f64 {
@@ -651,28 +668,26 @@ impl ColdL3MoeFixture {
         if matches!(isa, CpuMoeIsa::Avx512 | CpuMoeIsa::Avx512Bf16) && cpu_supports_avx2_moe() {
             refs.push((CpuMoeIsa::Avx2, "avx2"));
         }
-        let max_abs_tol = if isa == CpuMoeIsa::Avx512Bf16 {
-            CPU_DIFF_BF16_MAX_ABS_TOL
-        } else {
-            CPU_DIFF_MAX_ABS_TOL
-        };
-        let (mut nan_count, mut max_abs_diff, mut cos_sim) = (0usize, 0.0f32, 1.0f32);
+        let (mut nan_count, mut max_abs_diff, mut cos_sim, mut all_passed) =
+            (0usize, 0.0f32, 1.0f32, true);
         let mut labels = Vec::with_capacity(refs.len());
         for (ref_isa, label) in refs {
+            let reference = self.run_slot0(pool, ref_isa);
+            let max_abs_tol = diff_max_abs_tol(isa, &reference);
             let r = evaluate_f32_differential(
                 &actual,
-                &self.run_slot0(pool, ref_isa),
+                &reference,
                 max_abs_tol,
                 CPU_DIFF_MIN_COS_SIM,
                 label,
             );
+            all_passed &= r.passed;
             nan_count += r.nan_count;
             max_abs_diff = max_abs_diff.max(r.max_abs_diff);
             cos_sim = cos_sim.min(r.cos_sim);
             labels.push(label);
         }
-        let passed =
-            nan_count == 0 && max_abs_diff <= max_abs_tol && cos_sim >= CPU_DIFF_MIN_COS_SIM;
+        let passed = all_passed && nan_count == 0 && cos_sim >= CPU_DIFF_MIN_COS_SIM;
         let vs = labels.join("+");
         OpCorrectnessResult {
             passed,
@@ -1037,14 +1052,8 @@ mod tests {
     fn assert_oracle_passes(pool: &mut SpinPool, isa: CpuMoeIsa, spec: MoeOpSpec) {
         let fix = ColdL3MoeFixture::new(spec, isa, pool, 1);
         let res = fix.verify_slot0(pool, isa);
-        let max_abs_tol = if isa == CpuMoeIsa::Avx512Bf16 {
-            CPU_DIFF_BF16_MAX_ABS_TOL
-        } else {
-            CPU_DIFF_MAX_ABS_TOL
-        };
         assert!(res.passed, "{}: {:?}", spec.name, res.note);
         assert_eq!(res.nan_count, 0, "{}", spec.name);
-        assert!(res.max_abs_diff <= max_abs_tol, "{}", spec.name);
         assert!(res.cos_sim >= CPU_DIFF_MIN_COS_SIM, "{}", spec.name);
     }
 
@@ -1244,5 +1253,25 @@ mod tests {
                 64,
             ),
         );
+    }
+
+    #[test]
+    fn bf16_differential_tol_scales_with_output_amplitude_and_passes_doctor_swiglu_spec() {
+        assert_eq!(
+            diff_max_abs_tol(CpuMoeIsa::Avx512, &[100.0]),
+            CPU_DIFF_MAX_ABS_TOL
+        );
+        assert_eq!(
+            diff_max_abs_tol(CpuMoeIsa::Avx512Bf16, &[1.0]),
+            CPU_DIFF_BF16_MAX_ABS_TOL
+        );
+        assert!(
+            (diff_max_abs_tol(CpuMoeIsa::Avx512Bf16, &[-30.0, 2.0]) - 30.0 * CPU_DIFF_BF16_REL_TOL)
+                .abs()
+                < 1e-6
+        );
+        let topo = detect_cpu_topology();
+        let mut pool = SpinPool::with_topology(2.min(topo.cpu_order.len().max(1)), &topo);
+        assert_oracle_passes(&mut pool, resolve_cpu_moe_isa(), MOE_THREAD_SWEEP_SPEC);
     }
 }

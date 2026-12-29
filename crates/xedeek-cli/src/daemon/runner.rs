@@ -235,6 +235,10 @@ fn spawn_runner_exit_watcher(
 
 #[async_trait]
 impl RunnerBackend for ProcessRunnerBackend {
+    fn has_available_draft(&self, spec: &ModelSpec) -> bool {
+        xedeek_model_io::has_available_draft(&spec.model, spec.draft_model.as_deref())
+    }
+
     async fn spawn_runner(
         &self,
         req: RunnerSpawnRequest,

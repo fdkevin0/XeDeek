@@ -717,8 +717,11 @@ async fn spec_enabled_toggle_propagates_to_runner_and_status() {
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("daemon-spec.sock");
     let backend = dynamic_text_backend(|req| {
-        let has_draft =
-            xedeek_model_io::has_available_draft(&req.spec.model, req.spec.draft_model.as_deref());
+        let has_draft = req
+            .spec
+            .draft_model
+            .as_deref()
+            .is_some_and(|p| !p.as_os_str().is_empty());
         req.spec.spec_enabled.unwrap_or(has_draft)
     });
 

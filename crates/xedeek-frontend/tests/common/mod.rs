@@ -7,9 +7,9 @@
 use serde_json::{json, Value};
 #[cfg(feature = "tokenizer")]
 use xedeek_frontend::tokenizer::{
-    ChatStreamOutput, ChatStreamParser, EncodedPrompt, ModelTokenizer, ParsedToolCall,
+    build_byte_level_vocab, byte_level_char, ChatStreamOutput, ChatStreamParser, EncodedPrompt,
+    ModelTokenizer, ParsedToolCall,
 };
-use xedeek_model_io::{build_byte_level_vocab, byte_level_char};
 
 pub fn added_tok(id: i64, content: &str, special: bool) -> Value {
     json!({"id": id, "content": content, "special": special})
