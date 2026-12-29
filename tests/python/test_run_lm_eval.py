@@ -32,24 +32,65 @@ SAMPLE_RESULTS_PAYLOAD = {
 
 
 @pytest.mark.parametrize(
-    ("suite", "tasks", "limit", "exp_tasks", "exp_tail"),
+    ("suite", "tasks", "limit", "exp_tasks", "exp_pkg", "exp_tail"),
     [
-        ("quick", None, None, "gsm8k", ["--apply_chat_template", "--limit", "20"]),
-        ("standard", None, None, "gsm8k,ifeval", ["--apply_chat_template", "--limit", "100"]),
-        ("zh", None, None, "ceval-valid", ["--apply_chat_template", "--limit", "50"]),
-        ("full", None, None, "gsm8k,ifeval,ceval-valid", ["--apply_chat_template"]),
-        ("full", None, 42, "gsm8k,ifeval,ceval-valid", ["--apply_chat_template", "--limit", "42"]),
-        ("quick", "hellaswag", None, "hellaswag", ["--apply_chat_template"]),
+        ("quick", None, None, "gsm8k", "lm-eval[api]", ["--apply_chat_template", "--limit", "20"]),
+        (
+            "standard",
+            None,
+            None,
+            "gsm8k,ifeval",
+            "lm-eval[api,ifeval]",
+            ["--apply_chat_template", "--limit", "100"],
+        ),
+        (
+            "zh",
+            None,
+            None,
+            "ceval-valid",
+            "lm-eval[api]",
+            ["--apply_chat_template", "--limit", "50"],
+        ),
+        (
+            "full",
+            None,
+            None,
+            "gsm8k,ifeval,ceval-valid",
+            "lm-eval[api,ifeval]",
+            ["--apply_chat_template"],
+        ),
+        (
+            "full",
+            None,
+            42,
+            "gsm8k,ifeval,ceval-valid",
+            "lm-eval[api,ifeval]",
+            ["--apply_chat_template", "--limit", "42"],
+        ),
+        ("quick", "hellaswag", None, "hellaswag", "lm-eval[api]", ["--apply_chat_template"]),
+        (
+            "quick",
+            "gsm8k, ifeval",
+            None,
+            "gsm8k, ifeval",
+            "lm-eval[api,ifeval]",
+            ["--apply_chat_template"],
+        ),
     ],
 )
 def test_build_command_suites_and_overrides(
-    suite: str, tasks: str | None, limit: int | None, exp_tasks: str, exp_tail: list[str]
+    suite: str,
+    tasks: str | None,
+    limit: int | None,
+    exp_tasks: str,
+    exp_pkg: str,
+    exp_tail: list[str],
 ) -> None:
     cmd = run_lm_eval.build_command(suite=suite, tasks=tasks, limit=limit)
     assert cmd[:6] == [
         "uvx",
         "--from",
-        "lm-eval[api]",
+        exp_pkg,
         "lm_eval",
         "--model",
         "local-chat-completions",

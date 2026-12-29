@@ -91,11 +91,13 @@ def build_command(
         eff_tasks, def_lim = SUITES[suite]
         eff_limit = limit if limit is not None else def_lim
 
+    task_names = [t.strip() for t in eff_tasks.split(",") if t.strip()]
+    pkg_spec = "lm-eval[api,ifeval]" if "ifeval" in task_names else "lm-eval[api]"
     margs = f"model={model_name},base_url={base_url},num_concurrent={num_concurrent},tokenized_requests=False"
     cmd = [
         "uvx",
         "--from",
-        "lm-eval[api]",
+        pkg_spec,
         "lm_eval",
         "--model",
         "local-chat-completions",
