@@ -57,16 +57,16 @@ impl Mxfp4Kernels<'_> {
         };
         let sk_idx = HotKernel::moe_dn_sk_idx(sk).unwrap_or(0);
         let wg_tiles = 16 / sk;
+        let strides = (
+            ((2 * p.inter) as u64) * (hidden as u64) / 8,
+            ((2 * p.inter) as u64) * ((hidden / 32) as u64),
+        );
         let mut params = finalize_moe_m1_gu(
             p,
             num_active,
-            ((2 * p.inter) as u64) * (hidden as u64) / 8,
-            ((2 * p.inter) as u64) * ((hidden / 32) as u64),
-            num_k_blocks,
-            0,
-            true,
-            false,
-            None,
+            strides,
+            (num_k_blocks, 0),
+            (true, false, None),
         );
         params.expert_bias_stride = (2 * p.inter) as u64;
         dispatch_pod!(
@@ -94,15 +94,11 @@ impl Mxfp4Kernels<'_> {
         };
         let sk_idx = HotKernel::moe_dn_sk_idx(sk).unwrap_or(0);
         let (wg_tiles, num_n_tiles) = (if sk <= 2 { 2 } else { 1 }, p.hidden / 16);
-        let params = finalize_moe_m1_dn(
-            p,
+        let strides = (
             (p.hidden as u64) * (p.inter as u64) / 8,
             (p.hidden as u64) * ((p.inter / 32) as u64),
-            num_k_blocks,
-            0,
-            true,
-            false,
         );
+        let params = finalize_moe_m1_dn(p, strides, (num_k_blocks, 0), (true, false));
         dispatch_pod!(
             self.0, sink, hot: HotKernel::MoeMxfp4DownAccum { sk_idx },
             1d((wg_tiles * 4 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32), &params, signal, wait
@@ -126,17 +122,16 @@ impl Mxfp4Kernels<'_> {
             64,
         )?;
         let wgs_per_group = ceil_div(p.inter / 16, 16);
-        let mut params = finalize_moe_grp_gu(
-            p,
+        let strides = (
             ((2 * p.inter) as u64) * (p.hidden as u64) / 8,
             ((2 * p.inter) as u64) * ((p.hidden / 32) as u64),
-            wgs_per_group,
-            0,
-            p.hidden / 64,
-            0,
-            true,
-            false,
-            None,
+        );
+        let mut params = finalize_moe_grp_gu(
+            p,
+            strides,
+            (wgs_per_group, 0),
+            (p.hidden / 64, 0),
+            (true, false, None),
         );
         params.expert_bias_stride = (2 * p.inter) as u64;
         dispatch_pod!(
@@ -162,16 +157,16 @@ impl Mxfp4Kernels<'_> {
             64,
         )?;
         let wgs_per_group = ceil_div(p.hidden / 16, 16);
-        let params = finalize_moe_grp_dn(
-            p,
+        let strides = (
             (p.hidden as u64) * (p.inter as u64) / 8,
             (p.hidden as u64) * ((p.inter / 32) as u64),
-            wgs_per_group,
-            0,
-            p.inter / 64,
-            0,
-            true,
-            false,
+        );
+        let params = finalize_moe_grp_dn(
+            p,
+            strides,
+            (wgs_per_group, 0),
+            (p.inter / 64, 0),
+            (true, false),
         );
         dispatch_pod!(
             self.0, sink, hot: HotKernel::MoeMxfp4DownGroupedStage1,
@@ -252,16 +247,16 @@ impl Mxfp4Kernels<'_> {
             1
         };
         let (sk_idx, wg_tiles) = (HotKernel::moe_dn_sk_idx(sk).unwrap_or(0), 16 / sk);
+        let strides = (
+            (p.inter as u64) * (hidden as u64) / 8,
+            (p.inter as u64) * ((hidden / 32) as u64),
+        );
         let mut params = finalize_moe_m1_gu(
             p,
             num_active,
-            (p.inter as u64) * (hidden as u64) / 8,
-            (p.inter as u64) * ((hidden / 32) as u64),
-            num_k_blocks,
-            0,
-            true,
-            true,
-            None,
+            strides,
+            (num_k_blocks, 0),
+            (true, true, None),
         );
         params.act_p1 = 0.0;
         dispatch_pod!(
@@ -287,17 +282,16 @@ impl Mxfp4Kernels<'_> {
             64,
         )?;
         let wgs_per_group = ceil_div(p.inter / 16, 16);
-        let mut params = finalize_moe_grp_gu(
-            p,
+        let strides = (
             (p.inter as u64) * (p.hidden as u64) / 8,
             (p.inter as u64) * ((p.hidden / 32) as u64),
-            wgs_per_group,
-            0,
-            p.hidden / 64,
-            0,
-            true,
-            true,
-            None,
+        );
+        let mut params = finalize_moe_grp_gu(
+            p,
+            strides,
+            (wgs_per_group, 0),
+            (p.hidden / 64, 0),
+            (true, true, None),
         );
         params.act_p1 = 0.0;
         dispatch_pod!(

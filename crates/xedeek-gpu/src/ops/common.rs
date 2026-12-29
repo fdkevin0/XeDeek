@@ -233,18 +233,13 @@ pub(crate) fn check_gqa_dims(name: &str, m: i32, n_heads: i32, n_kv: i32) -> L0R
 }
 
 /// Finalize derived stride/tile fields on [`MoeM1GateUpParams`].
-#[expect(clippy::too_many_arguments, reason = "internal MoE POD builder")]
 #[inline]
 pub(crate) fn finalize_moe_m1_gu(
     p: &MoeM1GateUpParams,
     num_active: i32,
-    qw_stride: u64,
-    sc_stride: u64,
-    num_kg: i32,
-    padded_kg: i32,
-    zero_gs: bool,
-    zero_bias: bool,
-    softcap: Option<bool>,
+    (qw_stride, sc_stride): (u64, u64),
+    (num_kg, padded_kg): (i32, i32),
+    (zero_gs, zero_bias, softcap): (bool, bool, Option<bool>),
 ) -> MoeM1GateUpParams {
     let num_tiles = p.inter / 16;
     let (act_p0, act_p1) = if softcap == Some(false) {
@@ -273,12 +268,9 @@ pub(crate) fn finalize_moe_m1_gu(
 #[inline]
 pub(crate) fn finalize_moe_m1_dn(
     p: &MoeM1DownAccumParams,
-    qw_stride: u64,
-    sc_stride: u64,
-    num_kg: i32,
-    padded_kg: i32,
-    zero_gs: bool,
-    zero_bias: bool,
+    (qw_stride, sc_stride): (u64, u64),
+    (num_kg, padded_kg): (i32, i32),
+    (zero_gs, zero_bias): (bool, bool),
 ) -> MoeM1DownAccumParams {
     MoeM1DownAccumParams {
         experts_global_scales: if zero_gs { 0 } else { p.experts_global_scales },
@@ -293,19 +285,13 @@ pub(crate) fn finalize_moe_m1_dn(
 }
 
 /// Finalize derived stride/tile fields on [`MoeGroupedGateUpParams`].
-#[expect(clippy::too_many_arguments, reason = "internal MoE POD builder")]
 #[inline]
 pub(crate) fn finalize_moe_grp_gu(
     p: &MoeGroupedGateUpParams,
-    qw_stride: u64,
-    sc_stride: u64,
-    wgs_per_group: i32,
-    k_merge: i32,
-    num_kg: i32,
-    padded_kg: i32,
-    zero_gs: bool,
-    zero_bias: bool,
-    softcap: Option<bool>,
+    (qw_stride, sc_stride): (u64, u64),
+    (wgs_per_group, k_merge): (i32, i32),
+    (num_kg, padded_kg): (i32, i32),
+    (zero_gs, zero_bias, softcap): (bool, bool, Option<bool>),
 ) -> MoeGroupedGateUpParams {
     let (act_p0, act_p1) = if softcap == Some(false) {
         (0.0, 0.0)
@@ -331,18 +317,13 @@ pub(crate) fn finalize_moe_grp_gu(
 }
 
 /// Finalize derived stride/tile fields on [`MoeGroupedDownStage1Params`].
-#[expect(clippy::too_many_arguments, reason = "internal MoE POD builder")]
 #[inline]
 pub(crate) fn finalize_moe_grp_dn(
     p: &MoeGroupedDownStage1Params,
-    qw_stride: u64,
-    sc_stride: u64,
-    wgs_per_group: i32,
-    k_merge: i32,
-    num_kg: i32,
-    padded_kg: i32,
-    zero_gs: bool,
-    zero_bias: bool,
+    (qw_stride, sc_stride): (u64, u64),
+    (wgs_per_group, k_merge): (i32, i32),
+    (num_kg, padded_kg): (i32, i32),
+    (zero_gs, zero_bias): (bool, bool),
 ) -> MoeGroupedDownStage1Params {
     MoeGroupedDownStage1Params {
         experts_global_scales: if zero_gs { 0 } else { p.experts_global_scales },

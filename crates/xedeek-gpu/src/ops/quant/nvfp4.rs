@@ -112,16 +112,16 @@ impl Nvfp4Kernels<'_> {
             HotKernel::moe_gu_sk_idx(sk).unwrap_or(0),
             if sk == 1 { 32 } else { 16 / sk },
         );
+        let strides = (
+            ((2 * p.inter) as u64) * (hidden as u64) / 8,
+            ((2 * p.inter) as u64) * ((hidden / 16) as u64),
+        );
         let params = finalize_moe_m1_gu(
             p,
             num_active,
-            ((2 * p.inter) as u64) * (hidden as u64) / 8,
-            ((2 * p.inter) as u64) * ((hidden / 16) as u64),
-            num_kb,
-            0,
-            false,
-            true,
-            Some(softcap),
+            strides,
+            (num_kb, 0),
+            (false, true, Some(softcap)),
         );
         dispatch_pod!(
             self.0, sink, hot: HotKernel::MoeNvfp4GateUpSwiglu { sk_idx, softcap },
@@ -141,15 +141,11 @@ impl Nvfp4Kernels<'_> {
         check_moe_dims("moe_nvfp4_down_accum", p.num_active, p.hidden, p.inter, 64)?;
         let (num_kb, sk, sk_idx, wg_tiles, num_n_tiles) =
             nvfp4_down_geometry(p.hidden, p.inter, split_k);
-        let params = finalize_moe_m1_dn(
-            p,
+        let strides = (
             (p.hidden as u64) * (p.inter as u64) / 8,
             (p.hidden as u64) * ((p.inter / 16) as u64),
-            num_kb,
-            0,
-            false,
-            true,
         );
+        let params = finalize_moe_m1_dn(p, strides, (num_kb, 0), (false, true));
         dispatch_pod!(
             self.0, sink, hot: HotKernel::MoeNvfp4DownAccum { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32), &params, signal, wait
@@ -205,17 +201,16 @@ impl Nvfp4Kernels<'_> {
         )?;
         let (softcap, wgs_per_group) =
             (p.act_p0 > 0.0 || p.act_p1 > 0.0, ceil_div(p.inter / 16, 16));
-        let params = finalize_moe_grp_gu(
-            p,
+        let strides = (
             ((2 * p.inter) as u64) * (p.hidden as u64) / 8,
             ((2 * p.inter) as u64) * ((p.hidden / 16) as u64),
-            wgs_per_group,
-            0,
-            p.hidden / 64,
-            0,
-            false,
-            true,
-            Some(softcap),
+        );
+        let params = finalize_moe_grp_gu(
+            p,
+            strides,
+            (wgs_per_group, 0),
+            (p.hidden / 64, 0),
+            (false, true, Some(softcap)),
         );
         dispatch_pod!(
             self.0, sink, hot: HotKernel::MoeNvfp4GateUpSwigluGrouped { softcap },
@@ -240,16 +235,16 @@ impl Nvfp4Kernels<'_> {
             64,
         )?;
         let wgs_per_group = ceil_div(p.hidden / 16, 16);
-        let params = finalize_moe_grp_dn(
-            p,
+        let strides = (
             (p.hidden as u64) * (p.inter as u64) / 8,
             (p.hidden as u64) * ((p.inter / 16) as u64),
-            wgs_per_group,
-            0,
-            p.inter / 64,
-            0,
-            false,
-            true,
+        );
+        let params = finalize_moe_grp_dn(
+            p,
+            strides,
+            (wgs_per_group, 0),
+            (p.inter / 64, 0),
+            (false, true),
         );
         dispatch_pod!(
             self.0, sink, hot: HotKernel::MoeNvfp4DownGroupedStage1,

@@ -549,16 +549,16 @@ impl LoopKernels<'_> {
             1
         };
         let sym = format!("launch_inkling_moe_gate_up_swiglu_implILi{split_k}EE");
+        let strides = (
+            W4A16G128Spec::qweight_u32_count((2 * p.inter) as usize, hidden as usize) as u64,
+            W4A16G128Spec::scale_f16_count((2 * p.inter) as usize, hidden as usize) as u64,
+        );
         let params = finalize_moe_m1_gu(
             p,
             num_active,
-            W4A16G128Spec::qweight_u32_count((2 * p.inter) as usize, hidden as usize) as u64,
-            W4A16G128Spec::scale_f16_count((2 * p.inter) as usize, hidden as usize) as u64,
-            num_k_groups,
-            0,
-            true,
-            true,
-            None,
+            strides,
+            (num_k_groups, 0),
+            (true, true, None),
         );
         dispatch_pod!(
             self.0,
