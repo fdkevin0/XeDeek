@@ -4,14 +4,18 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use half::bf16;
+use half::{bf16, f16};
 use xedeek_core::arch::{ChannelMixerSpec, EngineRoute, ModelPlan, TokenMixerSpec};
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::quant::q8::quantize_pack_q8_g128;
-use xedeek_core::{
-    ModelConfig, ModelFamily, NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind,
+use xedeek_core::quant::w4a16::{
+    dequantize_unpack_w4a16_g128, quantize_pack_w4a16_g128, ref_gemm_w4a16_g128,
 };
-use xedeek_gpu::DeviceArena;
+use xedeek_core::{
+    DenseQuantMode, ModelConfig, ModelFamily, NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind,
+    NemoChonkMixerKind,
+};
+use xedeek_gpu::{ComputeSink, DeviceArena};
 use xedeek_runtime::api::StopTokens;
 use xedeek_runtime::sampler::SamplingParams;
 
@@ -19,8 +23,9 @@ use crate::causal_target::{AdaptiveKMode, DevSlice, ExpertQuant, SpeculativeStat
 use crate::kv::nvme_cache::{checked_segment_total, split_segments, NvmeStateCache};
 use crate::linear_dispatch::WeightQuant;
 use crate::lm_head::LM_VERIFY_TOPK;
+use crate::models::causal::rmsnorm_f16_typed;
 use crate::models::offline_harness::*;
-use crate::moe::MoePass;
+use crate::moe::{MoePass, SplitRoutedStep};
 use crate::policy::{PromptLookupIndex, SpecGateState, SpecRuntimeGateConfig};
 use crate::spec_driver::{
     initial_recent, run_spec_loop_auto, sample_mtp_topk_draft, CommitAccounting, CoupledSampler,
@@ -30,10 +35,17 @@ use crate::spec_driver::{
 use crate::state::StateArena;
 use crate::EngineError;
 
+use super::super::budget::plan_wide_res_vram_budget;
 use super::super::exec::execute_program;
 use super::super::loader::build_compiled_state_layout;
 use super::super::loader::wide_res::{
-    cold_load_worker_count, estimate_dense_bytes, pack_bf16_parts_q8_parallel, run_bounded_pipeline,
+    cold_load_worker_count, dense_proj_quant, estimate_dense_bytes, pack_bf16_parts_q8_parallel,
+    pack_bf16_parts_w4a16_parallel, run_bounded_pipeline, WideDenseRole,
+};
+use super::super::ops::dsa::{run_dsa_mixer, DsaExecEnv};
+use super::super::ops::ffn::{
+    dispatch_latent_finish_post, dispatch_latent_route_kernels, dispatch_latent_shared_raw,
+    dispatch_resident_split_mxfp4,
 };
 use super::super::spec::PendingMtpSync;
 use super::super::wide_prefix::{
@@ -49,19 +61,70 @@ fn conn(w: &mut Bump) -> WideResConn {
     }
 }
 
+fn build_dsa_weights(w: &mut Bump, d: &NemoChonkDims, dq: DenseQuantMode) -> DsaLayerWeights {
+    use WideDenseRole::{Indexer, LargeMatmul};
+    let qd = d.n_heads * d.head_dim;
+    let q = |role, r, c| dense_proj_quant(dq, role, r, c);
+    DsaLayerWeights {
+        wqkv: w.lin(
+            q(LargeMatmul, qd + 2 * d.head_dim, d.dim),
+            qd + 2 * d.head_dim,
+            d.dim,
+        ),
+        wo: w.lin(q(LargeMatmul, d.dim, qd), d.dim, qd),
+        idx_q_norm_w: w.s(),
+        idx_q_norm_b: w.s(),
+        idx_k_norm_w: w.s(),
+        idx_k_norm_b: w.s(),
+        idx_wq_b: w.lin(
+            q(Indexer, d.idx_heads * d.idx_dim, d.dim),
+            d.idx_heads * d.idx_dim,
+            d.dim,
+        ),
+        idx_wk: w.lin(q(Indexer, d.idx_dim, d.dim), d.idx_dim, d.dim),
+        idx_weights_proj: w.lin(
+            q(Indexer, d.idx_heads.next_multiple_of(16), d.dim),
+            d.idx_heads.next_multiple_of(16),
+            d.dim,
+        ),
+    }
+}
+
+fn build_latent_moe_weights(
+    w: &mut Bump,
+    d: &NemoChonkDims,
+    dq: DenseQuantMode,
+    moe_layer_idx: Option<usize>,
+) -> LatentMoeWeights {
+    use WideDenseRole::{LargeMatmul, SensitiveGating};
+    let eq = (ExpertQuant::Mxfp4G32, ExpertQuant::Mxfp4G32);
+    let q = |role, r, c| dense_proj_quant(dq, role, r, c);
+    LatentMoeWeights {
+        moe_layer_idx,
+        shortcut_read_w: w.s(),
+        shortcut_norm: w.s(),
+        router_w: w.s(),
+        router_bias: w.s(),
+        down_proj: w.lin(q(SensitiveGating, d.latent, d.dim), d.latent, d.dim),
+        expert_norm: w.s(),
+        up_proj: w.lin(q(SensitiveGating, d.dim, d.latent), d.dim, d.latent),
+        shared_w1: w.lin(q(LargeMatmul, d.moe_inter, d.dim), d.moe_inter, d.dim),
+        shared_w2: w.lin(q(LargeMatmul, d.dim, d.moe_inter), d.dim, d.moe_inter),
+        hot: w.exp(eq, [d.num_experts, d.latent, d.moe_inter], false),
+    }
+}
+
 fn build_wide_blocks(
     w: &mut Bump,
     plan: &ModelPlan,
     d: &NemoChonkDims,
+    dq: DenseQuantMode,
 ) -> (
     Vec<DevSlice>,
     Vec<[WideResConn; 2]>,
     Vec<CompiledLayerWeights>,
 ) {
-    let (q, eq) = (
-        WeightQuant::Q8G128,
-        (ExpertQuant::Mxfp4G32, ExpertQuant::Mxfp4G32),
-    );
+    use WideDenseRole::{LargeMatmul, SensitiveGating};
     let (mut nw, mut conns, mut layers, mut mi) = (
         Vec::with_capacity(plan.layers.len() * 2 + 1),
         Vec::with_capacity(plan.layers.len()),
@@ -73,28 +136,27 @@ fn build_wide_blocks(
         let attn_norm = w.s();
         let token_mixer = match lp.token_mixer {
             TokenMixerSpec::Gdp { .. } => TokenMixerWeights::Gdp(GdpLayerWeights {
-                wqkv: w.lin(q, d.gdp_heads * 704, d.dim),
-                w_dbg: w.lin(q, d.gdp_heads * 68, d.dim),
+                wqkv: w.lin(
+                    dense_proj_quant(dq, LargeMatmul, d.gdp_heads * 704, d.dim),
+                    d.gdp_heads * 704,
+                    d.dim,
+                ),
+                w_dbg: w.lin(
+                    dense_proj_quant(dq, SensitiveGating, d.gdp_heads * 68, d.dim),
+                    d.gdp_heads * 68,
+                    d.dim,
+                ),
                 qkv_conv_w: w.s(),
                 a_log: w.s(),
                 dt_bias: w.s(),
                 o_norm: w.s(),
-                wo: w.lin(q, d.dim, d.gdp_heads * 64),
+                wo: w.lin(
+                    dense_proj_quant(dq, LargeMatmul, d.dim, d.gdp_heads * 64),
+                    d.dim,
+                    d.gdp_heads * 64,
+                ),
             }),
-            TokenMixerSpec::Gqa { .. } => {
-                let qd = d.n_heads * d.head_dim;
-                TokenMixerWeights::Dsa(DsaLayerWeights {
-                    wqkv: w.lin(q, qd + 2 * d.head_dim, d.dim),
-                    wo: w.lin(q, d.dim, qd),
-                    idx_q_norm_w: w.s(),
-                    idx_q_norm_b: w.s(),
-                    idx_k_norm_w: w.s(),
-                    idx_k_norm_b: w.s(),
-                    idx_wq_b: w.lin(q, d.idx_heads * d.idx_dim, d.dim),
-                    idx_wk: w.lin(q, d.idx_dim, d.dim),
-                    idx_weights_proj: w.lin(q, d.idx_heads.next_multiple_of(16), d.dim),
-                })
-            }
+            TokenMixerSpec::Gqa { .. } => TokenMixerWeights::Dsa(build_dsa_weights(w, d, dq)),
             ref other => panic!("unexpected mixer {other:?}"),
         };
         let (ffn_conn, ffn_norm, channel_mixer) = match lp.channel_mixer {
@@ -107,8 +169,16 @@ fn build_wide_blocks(
                 conn(w),
                 w.s(),
                 ChannelMixerWeights::Dense(DenseMlpWeights::Relu2 {
-                    w1: w.lin(q, d.dense_inter, d.dim),
-                    w2: w.lin(q, d.dim, d.dense_inter),
+                    w1: w.lin(
+                        dense_proj_quant(dq, LargeMatmul, d.dense_inter, d.dim),
+                        d.dense_inter,
+                        d.dim,
+                    ),
+                    w2: w.lin(
+                        dense_proj_quant(dq, LargeMatmul, d.dim, d.dense_inter),
+                        d.dim,
+                        d.dense_inter,
+                    ),
                 }),
             ),
             ChannelMixerSpec::SparseMoe { .. } => {
@@ -117,19 +187,7 @@ fn build_wide_blocks(
                 (
                     conn(w),
                     w.s(),
-                    ChannelMixerWeights::LatentMoe(LatentMoeWeights {
-                        moe_layer_idx: Some(cur),
-                        shortcut_read_w: w.s(),
-                        shortcut_norm: w.s(),
-                        router_w: w.s(),
-                        router_bias: w.s(),
-                        down_proj: w.lin(q, d.latent, d.dim),
-                        expert_norm: w.s(),
-                        up_proj: w.lin(q, d.dim, d.latent),
-                        shared_w1: w.lin(q, d.moe_inter, d.dim),
-                        shared_w2: w.lin(q, d.dim, d.moe_inter),
-                        hot: w.exp(eq, [d.num_experts, d.latent, d.moe_inter], false),
-                    }),
+                    ChannelMixerWeights::LatentMoe(build_latent_moe_weights(w, d, dq, Some(cur))),
                 )
             }
         };
@@ -156,6 +214,7 @@ struct CompiledWideResHarness {
     wide_conns: Vec<[WideResConn; 2]>,
     wide_readout_w: DevSlice,
     layers: Vec<CompiledLayerWeights>,
+    mtp_weights: Option<MtpDeviceWeights>,
     gdp_planes: Vec<[usize; 2]>,
     dsa_planes: Vec<[usize; 3]>,
     prefill_chunk_m: usize,
@@ -167,6 +226,16 @@ impl CompiledWideResHarness {
     }
 
     fn open_with(chunk_m: usize, num_experts: u32, top_k: u32, has_mtp: bool) -> Self {
+        Self::open_with_dense_quant(chunk_m, num_experts, top_k, has_mtp, DenseQuantMode::Q8_0)
+    }
+
+    fn open_with_dense_quant(
+        chunk_m: usize,
+        num_experts: u32,
+        top_k: u32,
+        has_mtp: bool,
+        dense_quant: DenseQuantMode,
+    ) -> Self {
         let mut env = SyntheticModelHarness::open();
         let mut nc = NemoChonkConfig {
             num_blocks: 3,
@@ -218,7 +287,27 @@ impl CompiledWideResHarness {
         );
         let mut w = env.weights();
         let wide_readout_w = w.s();
-        let (norm_weights, wide_conns, layers) = build_wide_blocks(&mut w, &plan, &dims);
+        let (norm_weights, wide_conns, layers) =
+            build_wide_blocks(&mut w, &plan, &dims, dense_quant);
+        let mtp_weights = has_mtp.then(|| {
+            let lq = dense_proj_quant(
+                dense_quant,
+                WideDenseRole::SensitiveGating,
+                dims.dim,
+                dims.dim,
+            );
+            MtpDeviceWeights {
+                norm_e: w.s(),
+                norm_h: w.s(),
+                linear_e: w.lin(lq, dims.dim, dims.dim),
+                linear_h: w.lin(lq, dims.dim, dims.dim),
+                out_norm: w.s(),
+                attn_norm: w.s(),
+                dsa: build_dsa_weights(&mut w, &dims, dense_quant),
+                ffn_norm: w.s(),
+                moe: build_latent_moe_weights(&mut w, &dims, dense_quant, None),
+            }
+        });
         Self {
             env,
             cfg,
@@ -231,17 +320,23 @@ impl CompiledWideResHarness {
             wide_conns,
             wide_readout_w,
             layers,
+            mtp_weights,
             gdp_planes: sb.gdp_planes,
             dsa_planes: sb.dsa_planes,
             prefill_chunk_m: chunk_m,
         }
     }
 
-    fn run_opts(
+    fn with_ctx(
         &mut self,
         m: usize,
         pos: usize,
         record_gdp_snaps: bool,
+        f: impl FnOnce(
+            &mut CompiledDispatchCtx<'_>,
+            &CompiledProgram,
+            &mut xedeek_gpu::RecordingComputeSink,
+        ) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         let mut ctx = CompiledDispatchCtx {
             catalog: &self.env.catalog,
@@ -294,7 +389,118 @@ impl CompiledWideResHarness {
             attn_res: None,
             mutable_patches: None,
         };
-        execute_program(self.program.ops_for_m(m), &mut ctx, &mut self.env.sink)
+        f(&mut ctx, &self.program, &mut self.env.sink)
+    }
+
+    fn run_mtp_input_mix(&mut self, w: &MtpDeviceWeights, m_i32: i32) -> Result<(), EngineError> {
+        let (dim, ws) = (self.cfg.hidden_size as i32, self.ws);
+        self.env.sink.append_barrier()?;
+        rmsnorm_f16_typed(
+            &self.env.catalog,
+            &mut self.env.sink,
+            &mut self.ws_arena,
+            &self.weight_arena,
+            ws.d_residual,
+            w.norm_e,
+            ws.d_wide_in,
+            m_i32,
+            dim,
+            self.cfg.rms_norm_eps,
+        )?;
+        self.env.sink.append_barrier()?;
+        w.linear_e.linear_f16(
+            &self.env.catalog,
+            &mut self.env.sink,
+            &self.weight_arena,
+            &mut self.ws_arena,
+            (ws.d_wide_in, ws.d_mtp_x),
+            m_i32,
+        )?;
+        self.env.sink.append_barrier()?;
+        rmsnorm_f16_typed(
+            &self.env.catalog,
+            &mut self.env.sink,
+            &mut self.ws_arena,
+            &self.weight_arena,
+            ws.d_mtp_h_a,
+            w.norm_h,
+            ws.d_wide_in,
+            m_i32,
+            dim,
+            self.cfg.rms_norm_eps,
+        )?;
+        self.env.sink.append_barrier()?;
+        w.linear_h.linear_f16_residual(
+            &self.env.catalog,
+            &mut self.env.sink,
+            &self.weight_arena,
+            &mut self.ws_arena,
+            (ws.d_wide_in, ws.d_mtp_x, Some(ws.d_mtp_x)),
+            m_i32,
+        )?;
+        Ok(self.env.sink.append_barrier()?)
+    }
+
+    fn run_mtp_forward(&mut self, m: usize, pos: usize) -> Result<(), EngineError> {
+        let w = self
+            .mtp_weights
+            .ok_or_else(|| EngineError::Runtime("MTP weights absent".into()))?;
+        let (m_i32, ws) = (m as i32, self.ws);
+        let caches =
+            super::super::ops::dsa::resolve_dsa_state(&self.state_arena, self.dsa_planes[0], 0)?;
+        self.run_mtp_input_mix(&w, m_i32)?;
+        let sc = compiled_split_moe_scratch(&ws, &self.cfg, self.prefill_chunk_m);
+        self.with_ctx(m, pos, false, |ctx, _, sink| {
+            dispatch_latent_route_kernels(
+                &mut DsaExecEnv::from_ctx(ctx),
+                sink,
+                &w.moe,
+                (ws.d_mtp_x, sc.d_x, m),
+            )?;
+            sink.append_barrier()?;
+            run_dsa_mixer(
+                &mut DsaExecEnv::from_ctx(ctx),
+                sink,
+                &w.dsa,
+                caches,
+                (ws.d_mtp_x, ws.d_mlp_out, m_i32, pos as i32),
+            )?;
+            sink.append_barrier()?;
+            dispatch_latent_shared_raw(
+                &mut DsaExecEnv::from_ctx(ctx),
+                sink,
+                &w.moe,
+                (ws.d_mtp_x, ws.d_shared_out, m),
+            )?;
+            sink.append_barrier()?;
+            let step = SplitRoutedStep {
+                moe_layer_idx: None,
+                hot: &w.moe.hot,
+                cold_override: None,
+                sc: &sc,
+                m,
+                want_probe: false,
+            };
+            let latent_src = dispatch_resident_split_mxfp4(ctx, sink, &step)?;
+            sink.append_barrier()?;
+            dispatch_latent_finish_post(
+                &mut DsaExecEnv::from_ctx(ctx),
+                sink,
+                &w.moe,
+                (latent_src, ws.d_mlp_out, m),
+            )
+        })
+    }
+
+    fn run_opts(
+        &mut self,
+        m: usize,
+        pos: usize,
+        record_gdp_snaps: bool,
+    ) -> Result<(), EngineError> {
+        self.with_ctx(m, pos, record_gdp_snaps, |ctx, prog, sink| {
+            execute_program(prog.ops_for_m(m), ctx, sink)
+        })
     }
 
     fn run(&mut self, m: usize, pos: usize) -> Result<(), EngineError> {
@@ -395,7 +601,93 @@ fn nemochonk_95b_prefill_m64_decode_m1_mtp_verify_bounds_and_strict_sink() {
     assert_strict_boundaries!(h.env, h.ws_arena, h.ws.d_streams, h.run(64, 0), "");
 }
 
-// --- Parallel BF16 -> Q8_0 packer + bounded pipeline offline parity helpers ---
+#[test]
+fn nemochonk_w4a16_dense_modes_mtp_and_strict_boundaries() {
+    let mut h_full = CompiledWideResHarness::open_with_dense_quant(
+        128,
+        512,
+        16,
+        true,
+        DenseQuantMode::W4A16G128,
+    );
+    check_run!(
+        h_full.env,
+        h_full.run(64, 0),
+        "wide_res_init w4a16_dpas_prefill_slm q8_g128_dpas_prefill_slm gdp_step dsa_mqa256_fwd moe_mxfp4_up_relu2_grouped",
+        "dsa_mqa256_split_reduce"
+    );
+    check_run!(
+        h_full.env,
+        h_full.run(16, 0),
+        "w4a16_dpas_prefill gdp_step dsa_mqa256_fwd",
+        "w4a16_dpas_prefill_slm"
+    );
+    check_run!(
+        h_full.env,
+        h_full.run_opts(4, 64, true),
+        "w4a16_dpas_verify_slm q8_g128_linear_f16_verify gdp_step dsa_mqa256_fwd",
+        ""
+    );
+    check_run!(
+        h_full.env,
+        h_full.run(1, 140),
+        "w4a16_gemv_slm q8_g128_linear_f16 dsa_indexer_scores dsa_radix_topk dsa_mqa256_split_reduce",
+        ""
+    );
+    check_run!(
+        h_full.env,
+        h_full.run_mtp_forward(1, 140),
+        "w4a16_gemv_slm q8_g128_linear_f16 dsa_indexer_scores moe_mxfp4_up_relu2",
+        ""
+    );
+    check_run!(
+        h_full.env,
+        h_full.run_mtp_forward(4, 141),
+        "w4a16_dpas_verify_slm q8_g128_linear_f16_verify moe_mxfp4_up_relu2_grouped",
+        ""
+    );
+    assert_strict_boundaries!(
+        h_full.env,
+        h_full.ws_arena,
+        h_full.ws.d_streams,
+        h_full.run(1, 0),
+        ""
+    );
+
+    let mut h_cons = CompiledWideResHarness::open_with_dense_quant(
+        64,
+        16,
+        4,
+        true,
+        DenseQuantMode::W4A16G128Conservative,
+    );
+    check_run!(
+        h_cons.env,
+        h_cons.run(1, 0),
+        "w4a16_gemv_slm q8_g128_linear_f16 gdp_step dsa_mqa256_fwd",
+        "dsa_indexer_scores"
+    );
+    check_run!(
+        h_cons.env,
+        h_cons.run_mtp_forward(1, 0),
+        "w4a16_gemv_slm q8_g128_linear_f16 dsa_mqa256_fwd moe_mxfp4_up_relu2",
+        ""
+    );
+}
+
+// --- Parallel BF16 -> Q8_0 / W4A16_G128 packer + bounded pipeline offline parity helpers ---
+
+type PackBf16Fn = fn(
+    &[(&[u8], usize)],
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+) -> Result<(Vec<u32>, Vec<u16>), EngineError>;
+type PackF32RefFn =
+    fn(&[f32], usize, usize) -> Result<(Vec<u32>, Vec<u16>), xedeek_core::CoreError>;
 
 fn synth_bf16_matrix(rows: usize, cols: usize, seed: u32) -> (Vec<u8>, Vec<f32>) {
     let n = rows * cols;
@@ -418,18 +710,22 @@ fn synth_bf16_matrix(rows: usize, cols: usize, seed: u32) -> (Vec<u8>, Vec<f32>)
     (raw, f32_ref)
 }
 
-fn check_bf16_single_parity(rows: usize, cols: usize, seed: u32) {
+fn check_bf16_single_parity_for(
+    pack_bf16: PackBf16Fn,
+    pack_ref: PackF32RefFn,
+    rows: usize,
+    cols: usize,
+    seed: u32,
+) {
     let (raw, f32_ref) = synth_bf16_matrix(rows, cols, seed);
-    let (ref_qw, ref_sc) = quantize_pack_q8_g128(&f32_ref, rows, cols).unwrap();
+    let (ref_qw, ref_sc) = pack_ref(&f32_ref, rows, cols).unwrap();
     for workers in [1usize, 2, 4, 8] {
-        let (qw, sc) =
-            pack_bf16_parts_q8_parallel(&[(&raw, rows)], cols, 0, cols, rows, cols, workers)
-                .unwrap();
+        let (qw, sc) = pack_bf16(&[(&raw, rows)], cols, 0, cols, rows, cols, workers).unwrap();
         assert_eq!((qw, sc), (ref_qw.clone(), ref_sc.clone()));
     }
 }
 
-fn check_bf16_fused_padded_and_split_parity() {
+fn check_bf16_fused_padded_and_split_parity_for(pack_bf16: PackBf16Fn, pack_ref: PackF32RefFn) {
     let ((r0, f0), (r1, f1), (r2, f2)) = (
         synth_bf16_matrix(24, 256, 11),
         synth_bf16_matrix(72, 256, 12),
@@ -439,10 +735,10 @@ fn check_bf16_fused_padded_and_split_parity() {
     fused_f32.extend_from_slice(&f0);
     fused_f32.extend_from_slice(&f1);
     fused_f32.extend_from_slice(&f2);
-    let ref_fused = quantize_pack_q8_g128(&fused_f32, 112, 256).unwrap();
+    let ref_fused = pack_ref(&fused_f32, 112, 256).unwrap();
     for workers in [1usize, 4, 8] {
         assert_eq!(
-            pack_bf16_parts_q8_parallel(
+            pack_bf16(
                 &[(&r0, 24), (&r1, 72), (&r2, 16)],
                 256,
                 0,
@@ -459,8 +755,8 @@ fn check_bf16_fused_padded_and_split_parity() {
     let mut row_padded = vec![0.0f32; 16 * 256];
     row_padded[..4 * 256].copy_from_slice(&fp);
     assert_eq!(
-        pack_bf16_parts_q8_parallel(&[(&rp, 4)], 256, 0, 256, 16, 256, 4).unwrap(),
-        quantize_pack_q8_g128(&row_padded, 16, 256).unwrap()
+        pack_bf16(&[(&rp, 4)], 256, 0, 256, 16, 256, 4).unwrap(),
+        pack_ref(&row_padded, 16, 256).unwrap()
     );
     let (rk, fk) = synth_bf16_matrix(32, 200, 31);
     let mut k_padded = vec![0.0f32; 32 * 256];
@@ -468,8 +764,8 @@ fn check_bf16_fused_padded_and_split_parity() {
         k_padded[row * 256..row * 256 + 200].copy_from_slice(&fk[row * 200..(row + 1) * 200]);
     }
     assert_eq!(
-        pack_bf16_parts_q8_parallel(&[(&rk, 32)], 200, 0, 200, 32, 256, 4).unwrap(),
-        quantize_pack_q8_g128(&k_padded, 32, 256).unwrap()
+        pack_bf16(&[(&rk, 32)], 200, 0, 200, 32, 256, 4).unwrap(),
+        pack_ref(&k_padded, 32, 256).unwrap()
     );
     let (rm, fm) = synth_bf16_matrix(64, 512, 41);
     let (mut lf, mut rf) = (vec![0.0f32; 64 * 256], vec![0.0f32; 64 * 256]);
@@ -478,16 +774,16 @@ fn check_bf16_fused_padded_and_split_parity() {
         rf[row * 256..(row + 1) * 256].copy_from_slice(&fm[row * 512 + 256..(row + 1) * 512]);
     }
     assert_eq!(
-        pack_bf16_parts_q8_parallel(&[(&rm, 64)], 512, 0, 256, 64, 256, 4).unwrap(),
-        quantize_pack_q8_g128(&lf, 64, 256).unwrap()
+        pack_bf16(&[(&rm, 64)], 512, 0, 256, 64, 256, 4).unwrap(),
+        pack_ref(&lf, 64, 256).unwrap()
     );
     assert_eq!(
-        pack_bf16_parts_q8_parallel(&[(&rm, 64)], 512, 256, 256, 64, 256, 4).unwrap(),
-        quantize_pack_q8_g128(&rf, 64, 256).unwrap()
+        pack_bf16(&[(&rm, 64)], 512, 256, 256, 64, 256, 4).unwrap(),
+        pack_ref(&rf, 64, 256).unwrap()
     );
 }
 
-fn check_pipeline_q8_chunked_parity() {
+fn check_pipeline_chunked_parity_for(pack_bf16: PackBf16Fn, pack_ref: PackF32RefFn) {
     let inputs: Vec<_> = [
         (16, 128, 101),
         (64, 256, 102),
@@ -500,14 +796,14 @@ fn check_pipeline_q8_chunked_parity() {
     .collect();
     let expected: Vec<_> = inputs
         .iter()
-        .map(|(r, c, (_, f))| quantize_pack_q8_g128(f, *r, *c).unwrap())
+        .map(|(r, c, (_, f))| pack_ref(f, *r, *c).unwrap())
         .collect();
     let mut got = Vec::with_capacity(inputs.len());
     run_bounded_pipeline(
         inputs.iter().enumerate(),
         2,
         |(idx, (r, c, (raw, _)))| -> Result<(usize, Vec<u32>, Vec<u16>), EngineError> {
-            let (qw, sc) = pack_bf16_parts_q8_parallel(&[(raw, *r)], *c, 0, *c, *r, *c, 4)?;
+            let (qw, sc) = pack_bf16(&[(raw, *r)], *c, 0, *c, *r, *c, 4)?;
             Ok((idx, qw, sc))
         },
         |(idx, qw, sc)| {
@@ -520,6 +816,51 @@ fn check_pipeline_q8_chunked_parity() {
     for (i, ((idx, qw, sc), (rqw, rsc))) in got.into_iter().zip(expected).enumerate() {
         assert_eq!((idx, qw, sc), (i, rqw, rsc));
     }
+}
+
+fn check_w4a16_numerical_accuracy(rows: usize, cols: usize, m: usize) {
+    let (raw, w_f32) = synth_bf16_matrix(rows, cols, 77);
+    let (qw_par, sc_par) =
+        pack_bf16_parts_w4a16_parallel(&[(&raw, rows)], cols, 0, cols, rows, cols, 4).unwrap();
+    let (qw_ser, sc_ser) =
+        pack_bf16_parts_w4a16_parallel(&[(&raw, rows)], cols, 0, cols, rows, cols, 1).unwrap();
+    assert_eq!((&qw_par, &sc_par), (&qw_ser, &sc_ser));
+    let w_deq = dequantize_unpack_w4a16_g128(&qw_par, &sc_par, rows, cols).unwrap();
+    let mut dot_w = 0.0f64;
+    let mut n_ref = 0.0f64;
+    let mut n_deq = 0.0f64;
+    for (&a, &b) in w_f32.iter().zip(&w_deq) {
+        dot_w += f64::from(a) * f64::from(b);
+        n_ref += f64::from(a) * f64::from(a);
+        n_deq += f64::from(b) * f64::from(b);
+    }
+    let w_cos = dot_w / (n_ref.sqrt() * n_deq.sqrt());
+    assert!(w_cos > 0.985, "W4A16 weight cosine {w_cos:.5} too low");
+
+    let (_, x_f32) = synth_bf16_matrix(m, cols, 88);
+    let x_f16: Vec<u16> = x_f32.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+    let y_w4 = ref_gemm_w4a16_g128(&x_f16, &qw_par, &sc_par, m, rows, cols).unwrap();
+    let mut y_ref = vec![0.0f32; m * rows];
+    for rm in 0..m {
+        for rn in 0..rows {
+            let acc: f64 = x_f16[rm * cols..(rm + 1) * cols]
+                .iter()
+                .zip(&w_f32[rn * cols..(rn + 1) * cols])
+                .map(|(&xh, &wv)| f64::from(f16::from_bits(xh).to_f32()) * f64::from(wv))
+                .sum();
+            y_ref[rm * rows + rn] = acc as f32;
+        }
+    }
+    let mut dot_y = 0.0f64;
+    let mut ny_r = 0.0f64;
+    let mut ny_q = 0.0f64;
+    for (&a, &b) in y_ref.iter().zip(&y_w4) {
+        dot_y += f64::from(a) * f64::from(b);
+        ny_r += f64::from(a) * f64::from(a);
+        ny_q += f64::from(b) * f64::from(b);
+    }
+    let y_cos = dot_y / (ny_r.sqrt() * ny_q.sqrt());
+    assert!(y_cos > 0.985, "W4A16 GEMM cosine {y_cos:.5} too low");
 }
 
 fn check_pipeline_depth_and_errors() {
@@ -564,12 +905,65 @@ fn check_pipeline_depth_and_errors() {
 #[test]
 fn bf16_q8_parallel_and_pipeline_match_sequential_reference() {
     assert!(cold_load_worker_count() >= 1);
-    check_bf16_single_parity(16, 128, 1);
-    check_bf16_single_parity(48, 256, 2);
-    check_bf16_single_parity(160, 384, 3);
-    check_bf16_fused_padded_and_split_parity();
-    check_pipeline_q8_chunked_parity();
+    check_bf16_single_parity_for(
+        pack_bf16_parts_q8_parallel,
+        quantize_pack_q8_g128,
+        16,
+        128,
+        1,
+    );
+    check_bf16_single_parity_for(
+        pack_bf16_parts_q8_parallel,
+        quantize_pack_q8_g128,
+        48,
+        256,
+        2,
+    );
+    check_bf16_single_parity_for(
+        pack_bf16_parts_q8_parallel,
+        quantize_pack_q8_g128,
+        160,
+        384,
+        3,
+    );
+    check_bf16_fused_padded_and_split_parity_for(
+        pack_bf16_parts_q8_parallel,
+        quantize_pack_q8_g128,
+    );
+    check_pipeline_chunked_parity_for(pack_bf16_parts_q8_parallel, quantize_pack_q8_g128);
     assert!(pack_bf16_parts_q8_parallel(&[(&[0u8; 32], 1)], 16, 0, 16, 15, 128, 2).is_err());
+}
+
+#[test]
+fn bf16_w4a16_parallel_pipeline_and_numerical_accuracy_match_reference() {
+    check_bf16_single_parity_for(
+        pack_bf16_parts_w4a16_parallel,
+        quantize_pack_w4a16_g128,
+        16,
+        128,
+        1,
+    );
+    check_bf16_single_parity_for(
+        pack_bf16_parts_w4a16_parallel,
+        quantize_pack_w4a16_g128,
+        48,
+        256,
+        2,
+    );
+    check_bf16_single_parity_for(
+        pack_bf16_parts_w4a16_parallel,
+        quantize_pack_w4a16_g128,
+        160,
+        384,
+        3,
+    );
+    check_bf16_fused_padded_and_split_parity_for(
+        pack_bf16_parts_w4a16_parallel,
+        quantize_pack_w4a16_g128,
+    );
+    check_pipeline_chunked_parity_for(pack_bf16_parts_w4a16_parallel, quantize_pack_w4a16_g128);
+    check_w4a16_numerical_accuracy(64, 256, 4);
+    assert!(pack_bf16_parts_w4a16_parallel(&[(&[0u8; 32], 1)], 16, 0, 16, 15, 128, 2).is_err());
 }
 
 #[test]
@@ -798,10 +1192,19 @@ fn check_nvme_prefix_roundtrip_and_rejection() {
         has_mtp: true,
         wide_residual_max_forget: 0.9,
     };
-    let (fp, fp_other) = (
-        nemochonk_nvme_fingerprint("sha256-model-a", &dims),
-        nemochonk_nvme_fingerprint("sha256-model-b", &dims),
+    let (fp, fp_other, fp_w4, fp_cons) = (
+        nemochonk_nvme_fingerprint("sha256-model-a", &dims, DenseQuantMode::Q8_0),
+        nemochonk_nvme_fingerprint("sha256-model-b", &dims, DenseQuantMode::Q8_0),
+        nemochonk_nvme_fingerprint("sha256-model-a", &dims, DenseQuantMode::W4A16G128),
+        nemochonk_nvme_fingerprint(
+            "sha256-model-a",
+            &dims,
+            DenseQuantMode::W4A16G128Conservative,
+        ),
     );
+    assert_ne!(fp, fp_w4);
+    assert_ne!(fp, fp_cons);
+    assert_ne!(fp_w4, fp_cons);
     let (sess_a, sess_b, sess_t): (Vec<i32>, Vec<i32>, Vec<i32>) = (
         (1000..1032).collect(),
         (2000..2048).collect(),
@@ -845,6 +1248,10 @@ fn check_nvme_prefix_roundtrip_and_rejection() {
     .is_none());
     let wrong_fp = NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, fp_other).unwrap();
     assert!(wrong_fp
+        .find_and_load_segments(&qa, qa.len() - 1, true, |n| dims.segment_lens(n))
+        .is_none());
+    let wrong_dq = NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, fp_w4).unwrap();
+    assert!(wrong_dq
         .find_and_load_segments(&qa, qa.len() - 1, true, |n| dims.segment_lens(n))
         .is_none());
 
@@ -944,16 +1351,148 @@ fn test_wide_dims(has_mtp: bool) -> (ModelConfig, NemoChonkDims) {
     (cfg, dims)
 }
 
+fn test_nano_scale_dims() -> (ModelConfig, NemoChonkDims) {
+    let mut nc = NemoChonkConfig {
+        num_blocks: 40,
+        num_sublayers: 72,
+        gdp_num_heads: 24,
+        gdp_qk_head_dim: 128,
+        gdp_v_head_dim: 64,
+        dsa_topk: 2048,
+        dsa_idx_heads: 4,
+        dsa_idx_head_dim: 128,
+        moe_latent_dim: 768,
+        ..NemoChonkConfig::default()
+    };
+    let pat = b"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+    let mut nb = 0usize;
+    for (sub, &ch) in pat.iter().enumerate() {
+        match ch {
+            b'M' | b'*' => {
+                nc.blocks[nb] = NemoChonkBlock {
+                    mixer: if ch == b'M' {
+                        NemoChonkMixerKind::Gdp
+                    } else {
+                        NemoChonkMixerKind::Dsa
+                    },
+                    ffn: NemoChonkFfnKind::None,
+                    mixer_sublayer: sub as u8,
+                    ffn_sublayer: sub as u8,
+                };
+                nb += 1;
+            }
+            b'-' => {
+                nc.blocks[nb - 1].ffn = NemoChonkFfnKind::Dense;
+                nc.blocks[nb - 1].ffn_sublayer = sub as u8;
+            }
+            b'E' => nc.blocks[nb - 1].ffn = NemoChonkFfnKind::Moe,
+            _ => unreachable!(),
+        }
+    }
+    (nc.num_blocks, nc.num_sublayers) = (nb as u32, pat.len() as u32);
+    let mut cfg = ModelConfig::qwen38_flash_next();
+    cfg.family = ModelFamily::NemoChonk;
+    cfg.num_hidden_layers = 40;
+    cfg.hidden_size = 3072;
+    cfg.intermediate_size = 12_288;
+    cfg.moe.moe_intermediate_size = 4096;
+    cfg.num_attention_heads = 16;
+    cfg.num_key_value_heads = 1;
+    cfg.head_dim = 256;
+    cfg.moe.num_experts = 512;
+    cfg.moe.num_experts_per_tok = 10;
+    cfg.mtp.depth = 3;
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.nemochonk = nc;
+    cfg.validate().unwrap();
+    let dims = NemoChonkDims::from_config(&cfg, 16_384, 64, true);
+    (cfg, dims)
+}
+
 #[test]
 fn estimate_dense_bytes_increases_with_mtp() {
     let (cfg_no, dims_no) = test_wide_dims(false);
     let (cfg_yes, dims_yes) = test_wide_dims(true);
     let (b_no, b_yes) = (
-        estimate_dense_bytes(&cfg_no, &dims_no),
-        estimate_dense_bytes(&cfg_yes, &dims_yes),
+        estimate_dense_bytes(&cfg_no, &dims_no, DenseQuantMode::Q8_0),
+        estimate_dense_bytes(&cfg_yes, &dims_yes, DenseQuantMode::Q8_0),
     );
     assert!(b_no > 0);
     assert!(b_yes > b_no);
+}
+
+#[test]
+fn nemochonk_w4a16_dense_budget_expands_hot_cap_and_respects_alignment() {
+    assert_eq!(
+        dense_proj_quant(
+            DenseQuantMode::W4A16G128,
+            WideDenseRole::LargeMatmul,
+            3072,
+            64
+        ),
+        WeightQuant::Q8G128
+    );
+    assert_eq!(
+        dense_proj_quant(DenseQuantMode::W4A16G128, WideDenseRole::Indexer, 512, 3072),
+        WeightQuant::Q8G128
+    );
+    assert_eq!(
+        dense_proj_quant(
+            DenseQuantMode::W4A16G128Conservative,
+            WideDenseRole::SensitiveGating,
+            768,
+            3072
+        ),
+        WeightQuant::Q8G128
+    );
+    assert_eq!(
+        dense_proj_quant(
+            DenseQuantMode::W4A16G128,
+            WideDenseRole::SensitiveGating,
+            768,
+            3072
+        ),
+        WeightQuant::W4A16G128
+    );
+
+    let (cfg, dims) = test_nano_scale_dims();
+    let b_q8 = estimate_dense_bytes(&cfg, &dims, DenseQuantMode::Q8_0);
+    let b_cons = estimate_dense_bytes(&cfg, &dims, DenseQuantMode::W4A16G128Conservative);
+    let b_w4 = estimate_dense_bytes(&cfg, &dims, DenseQuantMode::W4A16G128);
+    assert!(b_w4 < b_cons);
+    assert!(b_cons < b_q8);
+    assert!(b_q8 - b_w4 > 1_500 * 1024 * 1024);
+
+    let opts = CompiledLoadOptions {
+        vram_cap_bytes: Some(15_744 * 1024 * 1024),
+        ..CompiledLoadOptions::default()
+    };
+    let non_dense_fixed = 1_237 * 1024 * 1024u64;
+    let slot_bytes = (dims.num_moe * dims.expert_lens().total_bytes()) as u64;
+    let (_, hot_q8) = plan_wide_res_vram_budget(
+        16 * 1024 * 1024 * 1024,
+        non_dense_fixed + b_q8 as u64,
+        slot_bytes,
+        dims.num_experts,
+        &opts,
+    );
+    let (_, hot_cons) = plan_wide_res_vram_budget(
+        16 * 1024 * 1024 * 1024,
+        non_dense_fixed + b_cons as u64,
+        slot_bytes,
+        dims.num_experts,
+        &opts,
+    );
+    let (_, hot_w4) = plan_wide_res_vram_budget(
+        16 * 1024 * 1024 * 1024,
+        non_dense_fixed + b_w4 as u64,
+        slot_bytes,
+        dims.num_experts,
+        &opts,
+    );
+    assert!(hot_cons > hot_q8);
+    assert!(hot_w4 > hot_cons);
+    assert!(hot_w4 - hot_q8 >= 15);
 }
 
 struct MtpOfflineSpecSim {

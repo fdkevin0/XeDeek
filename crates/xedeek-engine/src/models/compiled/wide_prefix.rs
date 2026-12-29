@@ -3,6 +3,8 @@
 
 use std::time::Instant;
 
+use xedeek_core::DenseQuantMode;
+
 use crate::causal_target::PrefixRestore;
 use crate::kv::nvme_cache::{l1_lcp_prefix_len, save_device_segments, SegmentSrc};
 use crate::kv::MIN_EXACT_PREFIX_LEN;
@@ -16,9 +18,13 @@ pub(crate) const NEMOCHONK_PFX_VERSION: u32 = 1;
 pub(crate) const FLAG_HAS_MTP_STATE: u32 = 1;
 
 #[must_use]
-pub(crate) fn nemochonk_nvme_fingerprint(fp: &str, d: &NemoChonkDims) -> String {
+pub(crate) fn nemochonk_nvme_fingerprint(
+    fp: &str,
+    d: &NemoChonkDims,
+    dense_quant: DenseQuantMode,
+) -> String {
     format!(
-        "nemochonk-v1|fp={fp}|b={}|gdp={}|dsa={}|gh={}|hd={}|ih={}|id={}|dim={}|mtp={}",
+        "nemochonk-v1|fp={fp}|dq={dense_quant}|b={}|gdp={}|dsa={}|gh={}|hd={}|ih={}|id={}|dim={}|mtp={}",
         d.num_blocks,
         d.num_gdp,
         d.num_dsa,

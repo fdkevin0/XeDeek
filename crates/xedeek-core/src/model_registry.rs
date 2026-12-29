@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::util::{ensure_valid, impl_btree_store};
-use crate::{lexically_normalize, CoreError, DcBoxConfig};
+use crate::{lexically_normalize, CoreError, DcBoxConfig, DenseQuantMode};
 
 /// Explicit chat encoder and output protocol selected for a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +104,9 @@ pub struct ModelSpec {
     /// Weight conversion policy. Defaults to native. Quantized targets require explicit selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight_precision: Option<WeightPrecision>,
+    /// Optional online dense-projection quantization mode (`q8_0`, `w4a16_g128`, or `w4a16_g128_conservative`) for WideResidual (`NemoChonk`) models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dense_quant: Option<DenseQuantMode>,
     /// Optional KV cache quantization mode (`"q8"` or `"q4"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_quant: Option<String>,

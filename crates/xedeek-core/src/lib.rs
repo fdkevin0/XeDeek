@@ -20,9 +20,9 @@ pub mod util;
 // Core re-exports
 pub use arch::{BackendCapabilities, DraftSupport, EffectiveCapabilities, StructuralCapabilities};
 pub use config::{
-    AttnBias, DFlash2Config, ModelConfig, ModelFamily, MoeConfig, MtpConfig, NemoChonkBlock,
-    NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind, ResidualConfig, TokenMixerConfig,
-    EAGLE3_MAX_AUX_LAYERS, IMAGE_PAD_TOKEN_ID, NEMOCHONK_MAX_BLOCKS,
+    AttnBias, DFlash2Config, DenseQuantMode, ModelConfig, ModelFamily, MoeConfig, MtpConfig,
+    NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind, ResidualConfig,
+    TokenMixerConfig, EAGLE3_MAX_AUX_LAYERS, IMAGE_PAD_TOKEN_ID, NEMOCHONK_MAX_BLOCKS,
 };
 pub use dc_box_config::DcBoxConfig;
 pub use error::CoreError;

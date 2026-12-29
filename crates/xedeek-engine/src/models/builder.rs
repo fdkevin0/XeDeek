@@ -8,7 +8,8 @@ use xedeek_core::arch::{EngineRoute, ModelPlan};
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{
-    DcBoxConfig, DraftSupport, EffectiveCapabilities, ModelConfig, ModelSpec, TensorDType,
+    DcBoxConfig, DenseQuantMode, DraftSupport, EffectiveCapabilities, ModelConfig, ModelSpec,
+    TensorDType,
 };
 use xedeek_model_io::sniffer::ModelSniffer;
 use xedeek_model_io::{
@@ -113,7 +114,7 @@ impl<'a> EngineBuilder<'a> {
                 cfg.model_id
             )));
         }
-        let (ple_quant, kv_quant) = parse_quant_modes(cfg.spec)?;
+        let (ple_quant, kv_quant, dense_quant) = parse_quant_modes(cfg.spec)?;
         let cpu_threads =
             effective_moe_cpu_threads(cfg.runtime.moe_cpu_threads, apply_dispatch_policy(cfg.xdg));
         let kv_cache_dir = (cfg.runtime.kv_cache_disk_gb > 0.0).then(|| {
@@ -137,7 +138,14 @@ impl<'a> EngineBuilder<'a> {
                 return load_sniffed_fallback(
                     cfg,
                     &legacy_err,
-                    (ple_quant, kv_quant, kv_cache_dir, zero_host_kv, cpu_threads),
+                    (
+                        ple_quant,
+                        kv_quant,
+                        dense_quant,
+                        kv_cache_dir,
+                        zero_host_kv,
+                        cpu_threads,
+                    ),
                     self.gpu_probe,
                 );
             }
@@ -183,7 +191,7 @@ impl<'a> EngineBuilder<'a> {
         let opts = build_compiled_options(
             cfg,
             caps,
-            (ple_quant, kv_quant, wp),
+            (ple_quant, kv_quant, wp, dense_quant),
             (kv_cache_dir, zero_host_kv, cpu_threads),
             (vram_cap, draft_reserve, draft.is_some()),
             spec_cfg,
@@ -582,7 +590,9 @@ fn effective_weight_precision(
     })
 }
 
-fn parse_quant_modes(spec: &ModelSpec) -> Result<(PleRamQuant, KvQuantMode), EngineError> {
+fn parse_quant_modes(
+    spec: &ModelSpec,
+) -> Result<(PleRamQuant, KvQuantMode, DenseQuantMode), EngineError> {
     let ple = match spec.ple_quant.as_deref() {
         Some(raw) => PleRamQuant::parse(raw)
             .map_err(|e| EngineError::InvalidInput(format!("invalid ple_quant `{raw}`: {e}")))?,
@@ -591,13 +601,27 @@ fn parse_quant_modes(spec: &ModelSpec) -> Result<(PleRamQuant, KvQuantMode), Eng
     let kv_str = spec.kv_quant.as_deref().unwrap_or("q8");
     let kv = KvQuantMode::from_str(kv_str)
         .map_err(|e| EngineError::InvalidInput(format!("invalid kv_quant `{kv_str}`: {e}")))?;
-    Ok((ple, kv))
+    let env_dq = std::env::var("XEDEEK_DENSE_QUANT")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(DenseQuantMode::from_str)
+        .transpose()
+        .map_err(|e| EngineError::InvalidInput(format!("XEDEEK_DENSE_QUANT: {e}")))?;
+    let dq = spec.dense_quant.or(env_dq).unwrap_or_default();
+    Ok((ple, kv, dq))
 }
 
 fn build_compiled_options(
     cfg: EngineBuildConfig<'_>,
     caps: EffectiveCapabilities,
-    (ple_quant, kv_quant, weight_precision): (PleRamQuant, KvQuantMode, WeightPrecision),
+    (ple_quant, kv_quant, weight_precision, dense_quant): (
+        PleRamQuant,
+        KvQuantMode,
+        WeightPrecision,
+        DenseQuantMode,
+    ),
     (kv_cache_dir, zero_host_kv, base_threads): (Option<PathBuf>, bool, usize),
     (vram_cap_bytes, draft_reserve, load_mtp): (Option<u64>, u64, bool),
     spec_cfg: SpecDecodeConfig,
@@ -616,6 +640,7 @@ fn build_compiled_options(
         max_ctx: cfg.spec.max_ctx.unwrap_or(4096),
         prefill_chunk_m: caps.default_prefill_chunk_m,
         weight_precision,
+        dense_quant,
         max_batch_size: cfg
             .spec
             .max_batch_size
@@ -654,7 +679,14 @@ fn build_compiled_options(
 fn load_sniffed_fallback(
     cfg: EngineBuildConfig<'_>,
     legacy_err: &xedeek_model_io::HfError,
-    (ple, kv, kv_dir, zero_host, threads): (PleRamQuant, KvQuantMode, Option<PathBuf>, bool, usize),
+    (ple, kv, dq, kv_dir, zero_host, threads): (
+        PleRamQuant,
+        KvQuantMode,
+        DenseQuantMode,
+        Option<PathBuf>,
+        bool,
+        usize,
+    ),
     gpu_probe: Option<GpuFingerprintProbe<'_>>,
 ) -> Result<CompiledRunner, EngineError> {
     let mp = &cfg.spec.model;
@@ -682,7 +714,7 @@ fn load_sniffed_fallback(
     let opts = build_compiled_options(
         cfg,
         caps,
-        (ple, kv, cfg.spec.weight_precision.unwrap_or_default()),
+        (ple, kv, cfg.spec.weight_precision.unwrap_or_default(), dq),
         (kv_dir, zero_host, threads),
         (
             resolve_vram_cap_bytes(cfg.spec, cfg.xdg, gpu_probe),

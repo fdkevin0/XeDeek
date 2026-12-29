@@ -89,3 +89,29 @@ pub(crate) fn resolve_vram_budget(
         shared_kv_pages,
     })
 }
+
+/// Computes `(vram_cap_bytes, hot_cap)` for WideResidual (`NemoChonk`) hybrid hot/cold MoE.
+#[must_use]
+pub(crate) fn plan_wide_res_vram_budget(
+    device_total_vram_bytes: u64,
+    fixed_vram_bytes: u64,
+    per_slot_vram_bytes: u64,
+    num_experts: usize,
+    opts: &CompiledLoadOptions,
+) -> (u64, usize) {
+    let vram_cap = device_vram_cap(
+        device_total_vram_bytes,
+        opts.vram_headroom_bytes,
+        opts.vram_cap_bytes,
+        opts.vram_extra_reserve_bytes,
+    );
+    let auto_hot = vram_cap
+        .saturating_sub(fixed_vram_bytes)
+        .checked_div(per_slot_vram_bytes)
+        .map_or(num_experts, |n| (n as usize).min(num_experts));
+    (
+        vram_cap,
+        opts.hot_experts_per_layer
+            .map_or(auto_hot, |r| r.min(num_experts)),
+    )
+}

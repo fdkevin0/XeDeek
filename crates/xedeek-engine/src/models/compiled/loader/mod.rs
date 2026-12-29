@@ -422,7 +422,11 @@ impl CompiledEngine {
             .map(|m| weights::probe_mla_units(src, plan, m))
             .transpose()?;
         let def_units = if is_wide {
-            wide_res::WIDE_RES_KERNEL_UNITS
+            if opts.dense_quant == xedeek_core::DenseQuantMode::Q8_0 {
+                wide_res::WIDE_RES_KERNEL_UNITS
+            } else {
+                wide_res::WIDE_RES_W4A16_KERNEL_UNITS
+            }
         } else if is_dhc {
             dhc::DHC_KERNEL_UNITS
         } else if is_ar {

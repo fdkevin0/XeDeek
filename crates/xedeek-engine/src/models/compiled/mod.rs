@@ -24,7 +24,7 @@ use std::time::Instant;
 use xedeek_core::arch::{AttnWindow, LayerPlan, ResidualSpec, ScheduleSpec, TokenMixerSpec};
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_core::{AttnGateType, ModelConfig};
+use xedeek_core::{AttnGateType, DenseQuantMode, ModelConfig};
 use xedeek_gpu::{
     DeviceArena, DeviceBuffer, KernelCatalog, L0Runtime, PagedKvBufs, PinnedHostBuffer,
     INKLING_SCONV_RING_SLOTS,
@@ -198,6 +198,8 @@ pub struct CompiledLoadOptions {
     pub prefill_chunk_m: usize,
     /// Weight precision policy (`native`, `w4`, or `q8`).
     pub weight_precision: WeightPrecision,
+    /// Online dense-projection quantization mode for WideResidual (`NemoChonk`) models (`Q8_0` default).
+    pub dense_quant: DenseQuantMode,
     /// Maximum concurrent continuous-batching slots (`1..=8`, clamped to `4` for GDN, `1` for WideResidual).
     pub max_batch_size: usize,
     /// KV cache quantization format (`Q8_0`, `Q4_0`, or `K8V4`).
@@ -265,7 +267,7 @@ pub struct CompiledLoadOptions {
 impl Default for CompiledLoadOptions {
     fn default() -> Self {
         args!(Self; kernels_dir: xedeek_gpu::resolve_kernels_path(), max_ctx: 16_384, prefill_chunk_m: COMPILED_PREFILL_CHUNK_M,
-            weight_precision: WeightPrecision::Native, max_batch_size: 1, kv_quant: KvQuantMode::Q8_0, kv_cache_dir: None,
+            weight_precision: WeightPrecision::Native, dense_quant: DenseQuantMode::Q8_0, max_batch_size: 1, kv_quant: KvQuantMode::Q8_0, kv_cache_dir: None,
             kv_cache_disk_gb: DEFAULT_NVME_CACHE_DISK_GB, kv_cache_ttl_hours: DEFAULT_NVME_CACHE_TTL_HOURS, hot_order_cache_dir: None,
             hot_experts_per_layer: None, vram_cap_bytes: None, vram_headroom_bytes: DEFAULT_VRAM_HEADROOM_BYTES,
             vram_extra_reserve_bytes: 0, enable_eplb: true, cpu_threads: 0, rewind_keep: RewindKeepConfig::default(), dc_box: None,

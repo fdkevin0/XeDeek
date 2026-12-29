@@ -215,6 +215,17 @@
               "type": "null"
             }
           ]
+        },
+        "dense_quant": {
+          "description": "Optional online dense-projection quantization mode (`q8_0`, `w4a16_g128`, or `w4a16_g128_conservative`) for WideResidual (`NemoChonk`) models.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DenseQuantMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -279,6 +290,26 @@
           "description": "Q8 attention, MLP and output head.",
           "type": "string",
           "const": "q8"
+        }
+      ]
+    },
+    "DenseQuantMode": {
+      "description": "Online dense-projection quantization mode for WideResidual (`NemoChonk`) models.",
+      "oneOf": [
+        {
+          "description": "Quantize all dense linear projections to `Q8_0` (`g128`).",
+          "type": "string",
+          "const": "q8_0"
+        },
+        {
+          "description": "Quantize eligible large dense linear projections (`N % 16 == 0`, `K % 128 == 0`) to\n`W4A16_G128`, keeping `lm_head`, norms, routers, WideResidual scalars, and DSA\nLightning Indexer projections in higher precision.",
+          "type": "string",
+          "const": "w4a16_g128"
+        },
+        {
+          "description": "Conservative mixed-precision `W4A16_G128`: compresses large attention/GDP/FFN/shared-expert\nmatmuls (`wqkv`, `wo`, dense FFN, `shared_w1/w2`) while keeping GDP decay/beta/gate\n(`w_dbg`), MoE latent bottleneck (`down_proj`/`up_proj`), MTP input mix (`linear_e/h`),\nand DSA Lightning Indexer projections in `Q8_0`.",
+          "type": "string",
+          "const": "w4a16_g128_conservative"
         }
       ]
     },
