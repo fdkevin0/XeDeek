@@ -1,57 +1,24 @@
 {
-  "git_sha": "e2dbb1d4a534",
+  "git_sha": "655ed86",
   "hardware": {
     "backend_layer1_layer3": "direct-xe (0 UMD, Auto default)",
     "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
-    "release": "v0.20261228.4",
-    "weight_precision": "w4"
+    "hot_cap": "190/256",
+    "release": "v0.20261230.2",
+    "weight_precision": "native (NVFP4_G16+MXFP8)"
   },
   "host": "a770-16g-zen4",
   "layer1": {
     "decode_tok_s": {
-      "tg128@d0": 125.86,
-      "tg128@d4096": 109.79
+      "tg128@d0": 47.48,
+      "tg128@d4096": 46.9
     },
-    "load_s": 10.58,
-    "peak_rss_gib": 53.26,
-    "peak_vram_gib": 15.17,
+    "load_s": 18.5,
+    "peak_rss_gib": 29.63,
+    "peak_vram_gib": 15.45,
     "prefill_tok_s": {
-      "pp2048": 1977.51,
-      "pp512": 1974.28
-    }
-  },
-  "layer2": {
-    "dflash2": {
-      "completed_requests": 24,
-      "error_rate_pct": 0.0,
-      "itl_p50_ms": 9.19,
-      "tok_s_per_user_mean": 113.42,
-      "tok_s_per_user_p50": 108.8,
-      "tok_s_total": 96.18,
-      "ttft_p50_ms": 231.1,
-      "vram_gib": 15.16
-    },
-    "mtp": {
-      "accept_rate": 0.581,
-      "completed_requests": 24,
-      "error_rate_pct": 0.0,
-      "itl_p50_ms": 6.53,
-      "tok_s_per_user_mean": 156.34,
-      "tok_s_per_user_p50": 153.13,
-      "tok_s_total": 133.49,
-      "tokens_per_step": 1.58,
-      "ttft_p50_ms": 178.8,
-      "vram_gib": 15.47
-    },
-    "pure": {
-      "completed_requests": 24,
-      "error_rate_pct": 0.0,
-      "itl_p50_ms": 7.57,
-      "tok_s_per_user_mean": 131.14,
-      "tok_s_per_user_p50": 132.09,
-      "tok_s_total": 124.63,
-      "ttft_p50_ms": 99.6,
-      "vram_gib": 15.0
+      "pp2048": 820.57,
+      "pp512": 790.35
     }
   },
   "layer3": {
@@ -65,11 +32,11 @@
       "tools": true
     },
     "ok": true,
-    "peak_rss_gib": 40.57,
-    "peak_vram_gib": 15.4
+    "peak_rss_gib": 30.25,
+    "peak_vram_gib": 15.45
   },
   "model": "qwen4-35b-a3b",
   "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
   "schema_version": 1,
-  "timestamp_utc": "2026-12-28T19:55:23Z"
+  "timestamp_utc": "2026-12-30T05:28:57Z"
 }

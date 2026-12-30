@@ -42,12 +42,28 @@
   },
   "models": {
     "qwen4-35b-a3b": {
-      "display_name": "Qwen4-35B-A3B",
-      "quant": "W3_GU_W4_DN",
-      "hf_repo": "fdkevin/Qwen4-35B-A3B-W3GuW4Dn-AutoRound",
+      "display_name": "Qwen4-35B-A3B (ModelOpt FP4)",
+      "quant": "NVFP4_G16+MXFP8",
+      "hf_repo": "nvidia/Qwen4-35B-A3B-FP4-Local",
       "max_ctx": 16384,
       "vram_cap_gb": 15.375,
       "strategies": ["pure", "mtp", "dflash2"]
+    },
+    "qwen4-35b-a3b-gguf-q3kxxs": {
+      "display_name": "Qwen4-35B-A3B (ISTA Q3_K_XXS)",
+      "quant": "GGUF_Q3_K_XXS",
+      "hf_repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+      "max_ctx": 16384,
+      "vram_cap_gb": 15.375,
+      "strategies": ["pure"]
+    },
+    "minicpm5-15b-a2.5b": {
+      "display_name": "MiniCPM5-15B-A2.5B (Q4_K_M)",
+      "quant": "GGUF_Q4_K_M",
+      "hf_repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+      "max_ctx": 16384,
+      "vram_cap_gb": 15.375,
+      "strategies": ["pure"]
     },
     "qwen3.8-flash-next": {
       "display_name": "Qwen3.8-Flash-Next (180B)",

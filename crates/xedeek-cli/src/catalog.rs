@@ -52,16 +52,17 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         alias: "qwen4-35b",
         extra_aliases: &["qwen4-35b-a3b"],
         display_name: "Qwen4-35B-A3B",
-        hf_repo: "fdkevin/Qwen4-35B-A3B-W3GuW4Dn-AutoRound",
-        quant: "W3_GU_W4_DN",
+        hf_repo: "nvidia/Qwen4-35B-A3B-FP4-Local",
+        quant: "NVFP4_G16+MXFP8",
         default_weight_precision: None,
         min_vram_gib: 16,
-        min_ram_gib: 24,
-        peak_vram_gib: 15.2,
+        min_ram_gib: 32,
+        peak_vram_gib: 15.45,
         ctx_8g: 0,
         ctx_16g: 16_384,
         ctx_high: 32_768,
-        summary: "Flagship 35B MoE (126 tok/s pure, 153 tok/s MTP on A770)",
+        summary:
+            "Official NVIDIA ModelOpt QAD 35B MoE (47.5 tok/s Native, 790 pp512, 0 online RTN)",
     },
     CuratedModel {
         alias: "nemochonk-nano",
@@ -536,8 +537,8 @@ mod tests {
     #[test]
     fn curated_aliases_resolve_canonical_repos_case_insensitively() {
         let qwen4 = resolve_curated_alias("qwen4-35b").expect("qwen4-35b");
-        assert_eq!(qwen4.hf_repo, "fdkevin/Qwen4-35B-A3B-W3GuW4Dn-AutoRound");
-        assert_eq!(qwen4.quant, "W3_GU_W4_DN");
+        assert_eq!(qwen4.hf_repo, "nvidia/Qwen4-35B-A3B-FP4-Local");
+        assert_eq!(qwen4.quant, "NVFP4_G16+MXFP8");
         assert_eq!(
             resolve_curated_alias("QWEN4-35B-A3B").map(|m| m.hf_repo),
             Some(qwen4.hf_repo)

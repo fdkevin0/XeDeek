@@ -1,0 +1,42 @@
+{
+  "git_sha": "655ed86",
+  "hardware": {
+    "backend_layer1_layer3": "direct-xe (0 UMD, Auto default)",
+    "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
+    "hot_cap": "256/256",
+    "release": "v0.20261230.2",
+    "weight_precision": "native (GGUF W3A16_G64 + ngram Q8_0)"
+  },
+  "host": "a770-16g-zen4",
+  "layer1": {
+    "decode_tok_s": {
+      "tg128@d0": 87.18,
+      "tg128@d4096": 79.11
+    },
+    "load_s": 240.59,
+    "peak_rss_gib": 34.33,
+    "peak_vram_gib": 14.88,
+    "prefill_tok_s": {
+      "pp2048": 1343.92,
+      "pp512": 1352.35
+    }
+  },
+  "layer3": {
+    "flags": [],
+    "gates": {
+      "chat": true,
+      "load": true,
+      "memory": true,
+      "needle": true,
+      "reasoning": true,
+      "tools": true
+    },
+    "ok": true,
+    "peak_rss_gib": 26.68,
+    "peak_vram_gib": 14.88
+  },
+  "model": "qwen4-35b-a3b-gguf-q3kxxs",
+  "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-30T05:33:41Z"
+}
