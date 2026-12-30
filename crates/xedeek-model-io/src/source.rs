@@ -258,16 +258,20 @@ impl CheckpointSource {
                 let has_b = l.has(&format!("{q_prefix}.bias"))
                     || l.has(&format!("{k_prefix}.bias"))
                     || l.has(&format!("{v_prefix}.bias"));
-                if has_b {
+                let dt = probe_qkv_dtype(l, q_prefix, k_prefix, v_prefix, fallback_dtype);
+                if has_b
+                    && !matches!(
+                        dt,
+                        TensorDType::F16
+                            | TensorDType::Q8_0
+                            | TensorDType::Mxfp8G32
+                            | TensorDType::Q6K
+                            | TensorDType::Q5K
+                    )
+                {
                     Ok(TensorDType::Q8_0)
                 } else {
-                    Ok(probe_qkv_dtype(
-                        l,
-                        q_prefix,
-                        k_prefix,
-                        v_prefix,
-                        fallback_dtype,
-                    ))
+                    Ok(dt)
                 }
             }
             Self::Gguf(g, meta) => probe_gguf_qkv_dtype(g, meta, q_prefix, k_prefix, v_prefix),
@@ -355,10 +359,10 @@ impl CheckpointSource {
     ) -> Result<PackedLinear, HfError> {
         match self {
             Self::Safetensors(l) => {
-                let eff_fb = if l.has(&format!("{q_prefix}.bias"))
+                let has_b = l.has(&format!("{q_prefix}.bias"))
                     || l.has(&format!("{k_prefix}.bias"))
-                    || l.has(&format!("{v_prefix}.bias"))
-                {
+                    || l.has(&format!("{v_prefix}.bias"));
+                let eff_fb = if has_b && fallback_dtype != TensorDType::F16 {
                     TensorDType::Q8_0
                 } else {
                     fallback_dtype

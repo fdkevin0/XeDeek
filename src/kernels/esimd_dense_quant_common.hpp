@@ -502,15 +502,64 @@ ESIMD_INLINE void dense_dpas_verify_slm_body(sycl::nd_item<1> item,
         p.qweight + static_cast<size_t>(tr.nt) * p.num_k_groups * Policy::kU32PerBlk;
     const uint8_t* s_tile = static_cast<const uint8_t*>(p.scales) +
                             static_cast<size_t>(tr.nt) * p.num_k_groups * Policy::kScalesPerBlk;
-    for (int kg = tr.kg_begin; kg < tr.kg_end; ++kg) {
-      const size_t kg_k = static_cast<size_t>(kg) * Policy::kGroupSize;
-      auto load_a = [&](int step) XEDEEK_ESIMD_LAMBDA {
-        return moe_detail::dpas_load_a_1ks<MB>(x_p, p.k, kg_k + static_cast<size_t>(step) * 16u,
-                                               active_m);
-      };
-      Policy::template dpas_kgroup_accum<MB>(
-          w_tile + static_cast<size_t>(kg) * Policy::kU32PerBlk,
-          s_tile + static_cast<size_t>(kg) * Policy::kScalesPerBlk, load_a, C0, C1);
+    if constexpr (std::is_same_v<Policy, MxFp8G32Policy> && MB == 4) {
+      esimd::simd<float, 16> acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      for (int kg = tr.kg_begin; kg < tr.kg_end; ++kg) {
+        const size_t kg_k = static_cast<size_t>(kg) * 32u;
+        const uint32_t* w_ptr = w_tile + static_cast<size_t>(kg) * Policy::kU32PerBlk;
+        auto w64_0 = esimd::block_load<uint32_t, 64>(w_ptr, kWeightProps);
+        auto w64_1 = esimd::block_load<uint32_t, 64>(w_ptr + 64, kWeightProps);
+        esimd::simd<float, 32> xf[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const int rc = (r < active_m) ? r : 0;
+          xf[r] = esimd::block_load<sycl::half, 32>(x_p + static_cast<size_t>(rc) * p.k + kg_k,
+                                                    kActProps);
+        }
+        const auto sf = fp4::decode_ue8m0_to_f32(esimd::block_load<uint8_t, 16>(
+            s_tile + static_cast<size_t>(kg) * Policy::kScalesPerBlk, kScale16Props));
+        esimd::simd<float, 16> grp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int hb = 0; hb < 2; ++hb) {
+          auto& w64 = (hb == 0) ? w64_0 : w64_1;
+#pragma unroll
+          for (int sub = 0; sub < 4; ++sub) {
+            const esimd::simd<uint32_t, 16> w16 = w64.select<16, 1>(sub * 16);
+            const int xb = hb * 16 + sub * 4;
+            auto h01 = decode_fp8_e4m3_32(extract_fp8_pair(w16, 0, 1));
+            const esimd::simd<float, 16> wf0 = h01.select<16, 1>(0);
+            const esimd::simd<float, 16> wf1 = h01.select<16, 1>(16);
+            auto h23 = decode_fp8_e4m3_32(extract_fp8_pair(w16, 2, 3));
+            const esimd::simd<float, 16> wf2 = h23.select<16, 1>(0);
+            const esimd::simd<float, 16> wf3 = h23.select<16, 1>(16);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+              grp[r] += wf0 * static_cast<float>(xf[r][xb + 0]) +
+                        wf1 * static_cast<float>(xf[r][xb + 1]) +
+                        wf2 * static_cast<float>(xf[r][xb + 2]) +
+                        wf3 * static_cast<float>(xf[r][xb + 3]);
+            }
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) acc[r] += grp[r] * sf;
+      }
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        C0.template select<8, 1>(r * 8) = acc[r].select<8, 1>(0);
+        C1.template select<8, 1>(r * 8) = acc[r].select<8, 1>(8);
+      }
+    } else {
+      for (int kg = tr.kg_begin; kg < tr.kg_end; ++kg) {
+        const size_t kg_k = static_cast<size_t>(kg) * Policy::kGroupSize;
+        auto load_a = [&](int step) XEDEEK_ESIMD_LAMBDA {
+          return moe_detail::dpas_load_a_1ks<MB>(x_p, p.k, kg_k + static_cast<size_t>(step) * 16u,
+                                                 active_m);
+        };
+        Policy::template dpas_kgroup_accum<MB>(
+            w_tile + static_cast<size_t>(kg) * Policy::kU32PerBlk,
+            s_tile + static_cast<size_t>(kg) * Policy::kScalesPerBlk, load_a, C0, C1);
+      }
     }
   }
 

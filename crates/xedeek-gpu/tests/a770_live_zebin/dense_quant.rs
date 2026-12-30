@@ -55,8 +55,8 @@ fn make_q5_k_weights(n: usize, k: usize, seed: usize) -> (Vec<u32>, Vec<u8>) {
     let mut raw = vec![0u8; nb * 176];
     for b in 0..nb {
         let blk = &mut raw[b * 176..(b + 1) * 176];
-        let d = f32_to_f16_bits(0.003 * (1.0 + ((b + seed) % 4) as f32));
-        let dmin = f32_to_f16_bits(0.002 * (1.0 + ((b + seed) % 3) as f32));
+        let d = f32_to_f16_bits(0.00075 * (1.0 + ((b + seed) % 4) as f32));
+        let dmin = f32_to_f16_bits(0.0005 * (1.0 + ((b + seed) % 3) as f32));
         blk[0..2].copy_from_slice(&d.to_le_bytes());
         blk[2..4].copy_from_slice(&dmin.to_le_bytes());
         for (i, byte) in blk[4..176].iter_mut().enumerate() {

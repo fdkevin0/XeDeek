@@ -213,4 +213,29 @@ fn load_gpt_oss_mxfp4_experts_fused_qkv_and_padded_lm_head() {
 
     let lm = load_linear_q8_padded_k(&loader, "lm_head", 256).expect("load_linear_q8_padded_k");
     assert_eq!((lm.rows(), lm.cols()), (256, 256));
+
+    // Biased BF16 QKV with F16 fallback keeps native F16 even when K=192 is not a multiple of 128.
+    let src = xedeek_model_io::CheckpointSource::Safetensors(loader);
+    let qkv_dt = src
+        .probe_qkv_dtype(
+            "model.layers.0.self_attn.q_proj",
+            "model.layers.0.self_attn.k_proj",
+            "model.layers.0.self_attn.v_proj",
+            TensorDType::F16,
+        )
+        .expect("probe_qkv_dtype f16");
+    assert_eq!(qkv_dt, TensorDType::F16);
+    let qkv_f16 = src
+        .load_fused_qkv(
+            "model.layers.0.self_attn.q_proj",
+            "model.layers.0.self_attn.k_proj",
+            "model.layers.0.self_attn.v_proj",
+            TensorDType::F16,
+            (1, 1),
+        )
+        .expect("load_fused_qkv f16");
+    assert_eq!(
+        (qkv_f16.rows(), qkv_f16.cols(), qkv_f16.dtype()),
+        (512, 192, TensorDType::F16)
+    );
 }
