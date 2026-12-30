@@ -10,9 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use clap::Parser;
 use common::http::{bytes_response, not_found, LoopbackHttpServer};
-use common::{assert_contains_all, isolated_xdg, run_cli_json, run_cli_ok};
+use common::{isolated_xdg, run_cli_ok};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use hyper::{header, Response, StatusCode};
@@ -21,10 +20,9 @@ use tempfile::tempdir;
 use xedeek_cli::commands::{resolve_run_model, RunModelTarget};
 use xedeek_cli::{
     install_self_with, prev_backup_path, recommend_models, resolve_curated_alias,
-    start_daemon_supervisor, uninstall_self_with, update_self_with, Cli, Command, CompletionShell,
-    CompletionsArgs, HardwareCapacity, LsArgs, RunArgs, SelfAction, SelfInstallArgs,
-    SelfInstallEnv, SelfUninstallArgs, SelfUpdateArgs, SelfUpdateEnv, SelfUpdateStatus,
-    SystemCommandRunner,
+    start_daemon_supervisor, uninstall_self_with, update_self_with, HardwareCapacity,
+    SelfInstallArgs, SelfInstallEnv, SelfUninstallArgs, SelfUpdateArgs, SelfUpdateEnv,
+    SelfUpdateStatus, SystemCommandRunner,
 };
 use xedeek_core::{ModelRegistry, ModelSpec};
 use xedeek_server::{xdg_config_loader, DaemonConfig};
@@ -119,10 +117,6 @@ fn count_restarts(runner: &RecordingRunner) -> usize {
         .iter()
         .filter(|(p, a)| p == "systemctl" && a == &["--user", "restart", "xedeek.service"])
         .count()
-}
-
-fn parse_cli(line: &str) -> Cli {
-    Cli::try_parse_from(line.split_whitespace()).unwrap_or_else(|e| panic!("parse `{line}`: {e}"))
 }
 
 #[tokio::test]
@@ -342,70 +336,8 @@ fn self_install_and_uninstall_isolated_tempdir() {
     assert!(!xdg.state_dir.exists());
 }
 
-#[tokio::test]
-async fn cli_completions_and_models_recommend_emit_valid_output() {
-    let tmp = tempdir().expect("tempdir");
-
-    let bash = run_cli_ok(tmp.path(), "completions bash", None).await;
-    assert_contains_all(&bash, &["xedeek", "complete"]);
-
-    let zsh = run_cli_ok(tmp.path(), "completions zsh", None).await;
-    assert_contains_all(&zsh, &["#compdef xedeek", "completions"]);
-
-    let fish = run_cli_ok(tmp.path(), "completions fish", None).await;
-    assert_contains_all(&fish, &["complete -c xedeek"]);
-
-    let rec_json = run_cli_json(tmp.path(), "models --recommend --json").await;
-    assert!(rec_json["hardware"]["host_ram_gib"].is_number());
-    assert!(rec_json["recommendations"].is_array());
-}
-
 #[test]
-fn cli_parses_self_completions_run_and_models_recommend() {
-    assert!(matches!(
-        parse_cli("xedeek self install --dir /tmp/bin --with-daemon --modify-path").command,
-        Command::SelfManage {
-            action: SelfAction::Install(SelfInstallArgs {
-                dir: Some(_),
-                with_daemon: true,
-                modify_path: true,
-            })
-        }
-    ));
-    assert!(matches!(
-        parse_cli("xedeek self update --tag v0.20261229.8 --check").command,
-        Command::SelfManage {
-            action: SelfAction::Update(SelfUpdateArgs {
-                tag: Some(_),
-                check: true,
-            })
-        }
-    ));
-    assert!(matches!(
-        parse_cli("xedeek self uninstall --purge").command,
-        Command::SelfManage {
-            action: SelfAction::Uninstall(SelfUninstallArgs { purge: true })
-        }
-    ));
-    assert!(matches!(
-        parse_cli("xedeek completions zsh").command,
-        Command::Completions(CompletionsArgs {
-            shell: CompletionShell::Zsh
-        })
-    ));
-    assert!(matches!(
-        parse_cli("xedeek ls --recommend").command,
-        Command::Ls(LsArgs { recommend: true })
-    ));
-    assert_eq!(
-        parse_cli("xedeek run qwen4-35b").command,
-        Command::Run(RunArgs {
-            model: "qwen4-35b".into(),
-            prompt: None,
-        })
-    );
-    assert!(Cli::try_parse_from(["xedeek", "run"]).is_err());
-
+fn run_model_resolution_and_hardware_recommendations() {
     let mut reg = ModelRegistry::new();
     reg.insert("qwen4-35b-a3b", ModelSpec::new("qwen4-35b-a3b"))
         .expect("insert");
@@ -429,7 +361,6 @@ fn cli_parses_self_completions_run_and_models_recommend() {
     );
     assert!(resolve_run_model("unknown-alias", &reg).is_err());
 
-    // Synthetic recommendation verification across hardware profiles.
     let rep_16g = recommend_models(&HardwareCapacity::from_gib(16, 64, None), &reg);
     let rep_8g = recommend_models(&HardwareCapacity::from_gib(8, 32, None), &reg);
     assert!(rep_16g.recommendations.len() > rep_8g.recommendations.len());

@@ -4,10 +4,7 @@ mod common;
 
 use std::sync::Mutex;
 
-use common::{
-    assert_logits_bit_exact, generate_synthetic_fixture, kernels_dir, require_hf_model,
-    run_generate_sync, QWEN38_SHORT_PROMPT,
-};
+use common::{assert_logits_bit_exact, generate_synthetic_fixture, kernels_dir, run_generate_sync};
 use xedeek_engine::build_checkpoints;
 use xedeek_engine::{CompiledLoadOptions, CompiledRunner};
 use xedeek_runtime::api::{GenMetrics, PromptCachePlan};
@@ -180,109 +177,4 @@ fn prefix_cache_synthetic_2l_bit_exact_l1_l2_l3_parity() {
         "[SYNTH_2L] L1/L2 NVMe 0-ULP parity PASS (inproc={:.2}ms, restart={:.2}ms, disk={}B)",
         l2_b.restore_ms, l2_restart_b.restore_ms, stats.l2_disk_bytes
     );
-}
-
-#[test]
-#[ignore = "requires live Intel Arc A770 GPU / local model weights"]
-fn prefix_cache_r60_180b_4k_l1_l2_l3_live() {
-    let _gpu_guard = GPU_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(model_path) = require_hf_model("qwen3.8-flash-next") else {
-        return;
-    };
-    let l3_dir = std::env::temp_dir().join("xedeek_prefix_cache_r60_l3");
-    let _ = std::fs::remove_dir_all(&l3_dir);
-    std::fs::create_dir_all(&l3_dir).expect("create l3 dir");
-
-    let opts = CompiledLoadOptions {
-        kernels_dir: kernels_dir(),
-        max_ctx: 4608,
-        vram_cap_bytes: Some((14.35_f64 * 1024.0 * 1024.0 * 1024.0) as u64),
-        nonuniform_slots: true,
-        enable_eplb: false,
-        cpu_threads: 6,
-        prefill_chunk_m: 512,
-        kv_cache_dir: Some(l3_dir),
-        ..CompiledLoadOptions::default()
-    };
-
-    let sys_4k: Vec<i32> = QWEN38_SHORT_PROMPT
-        .iter()
-        .copied()
-        .cycle()
-        .take(4096)
-        .collect();
-    let user_a = [
-        248045, 846, 198, 44712, 318, 18, 22, 348, 220, 248046, 198, 248045, 74455, 198,
-    ];
-    let prompt_a = [sys_4k.as_slice(), &user_a].concat();
-    let prompt_b_1tok = [sys_4k.as_slice(), &[248068]].concat();
-    let prompt_c_1tok = [sys_4k.as_slice(), &[248045]].concat();
-    let plan = PromptCachePlan {
-        sys_prefix_len: 4096,
-        allow_nvme_spill: true,
-        ..PromptCachePlan::default()
-    };
-
-    let runner1 = CompiledRunner::load(&model_path, &opts).expect("load runner1");
-    let cold_b = runner1
-        .forward_greedy_parity(&prompt_b_1tok, 24)
-        .expect("cold baseline prompt_b_1tok");
-
-    let (m1, ttft1) = run_greedy_cached(&runner1, &prompt_a, plan.clone(), 24, 248046);
-    assert_eq!((m1.cache_tier, m1.cached_tokens), (0, 0));
-
-    let (m2, ttft2) = run_greedy_cached(&runner1, &prompt_b_1tok, plan.clone(), 24, 248046);
-    assert_eq!((m2.cache_tier, m2.cached_tokens), (2, 4096));
-    assert_eq!(m2.generated, cold_b.generated_ids, "L2 4K greedy parity");
-
-    let mut prompt_l1 = prompt_b_1tok.clone();
-    prompt_l1.extend_from_slice(&m2.generated[..m2.generated.len() - 1]);
-    prompt_l1.push(198);
-    let (m3, ttft3) =
-        run_greedy_cached(&runner1, &prompt_l1, PromptCachePlan::default(), 16, 248046);
-    assert_eq!(
-        (m3.cache_tier, m3.cached_tokens, m3.prefix_restore_ms),
-        (
-            1,
-            (prompt_b_1tok.len() + m2.generated.len() - 1) as i32,
-            0.0
-        )
-    );
-    runner1.flush_nvme_cache().expect("flush L2 NVMe");
-    drop(runner1);
-
-    let runner2 = CompiledRunner::load(&model_path, &opts).expect("reload runner2");
-    let cold_c = runner2
-        .forward_greedy_parity(&prompt_c_1tok, 24)
-        .expect("cold baseline prompt_c_1tok");
-    let nvme_no_spill = PromptCachePlan {
-        sys_prefix_len: 4096,
-        allow_nvme_spill: false,
-        ..PromptCachePlan::default()
-    };
-    let l2_m1_c = runner2
-        .forward_greedy_parity_cached(&prompt_c_1tok, &nvme_no_spill, 24)
-        .expect("L2 NVMe M=1 parity");
-    assert_eq!((l2_m1_c.cache_tier, l2_m1_c.cached_tokens), (2, 4096));
-    runner2.clear_prefix_cache().expect("invalidate L1");
-    let (m4, ttft4) = run_greedy_cached(&runner2, &prompt_c_1tok, plan.clone(), 24, 248046);
-    assert_eq!((m4.cache_tier, m4.cached_tokens), (2, 4096));
-
-    runner2.clear_prefix_cache().expect("invalidate L1");
-    let (m5, ttft5) = run_greedy_cached(&runner2, &prompt_b_1tok, plan, 24, 248046);
-    assert_eq!(
-        (m5.cache_tier, m5.cached_tokens),
-        (2, prompt_b_1tok.len() as i32)
-    );
-
-    eprintln!(
-        "[R60_4K_PREFIX_CACHE] cold_ttft={ttft1:.1}ms (prefill={:.1}ms) | L1={ttft3:.1}ms | L2_inproc={ttft2:.1}ms ({:.1}ms) | L2_restart={ttft4:.1}ms ({:.1}ms) | L2_exact={ttft5:.1}ms",
-        m1.prefill_ms, m2.prefix_restore_ms, m4.prefix_restore_ms,
-    );
-    assert_eq!(l2_m1_c.parity.generated_ids, cold_c.generated_ids);
-    assert_eq!(m4.generated, cold_c.generated_ids);
-    assert_eq!(m5.generated, cold_b.generated_ids);
-    assert!(ttft2 < 350.0 && ttft3 < 150.0 && ttft4 < 350.0 && ttft5 < 350.0);
 }

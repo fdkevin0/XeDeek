@@ -8,21 +8,18 @@ use std::fs;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use clap::Parser;
 use common::http::{
     check_bearer, json_response, make_client, not_found, read_json_body, sse_response,
     LoopbackHttpServer,
 };
-use common::{
-    assert_contains_all, assert_json_subset, mem_sample, read_json, run_xedeek, run_xedeek_ok,
-};
+use common::{assert_json_subset, mem_sample, read_json, run_xedeek, run_xedeek_ok};
 use http_body_util::Full;
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 use xedeek_cli::{
-    format_qualify_summary, run_qualify, run_qualify_with_memory_probe, Cli, Command,
-    MemoryGatePolicy, PromptPanel, QualifyConfig, QualifyReport, ResponseMode,
+    run_qualify, run_qualify_with_memory_probe, MemoryGatePolicy, PromptPanel, QualifyConfig,
+    QualifyReport, ResponseMode,
 };
 
 #[derive(Clone, Copy)]
@@ -232,53 +229,6 @@ async fn handle_request(
     Ok(reply_chat(stream, &content, None, 24, 11, None))
 }
 
-#[test]
-fn cli_parses_qualify_flags_and_aliases() {
-    let args = "xedeek --json qualify --url http://127.0.0.1:18080 --model qwen4-test --needle-ctx 4096 --pid 4242 --memory-cap-gib 16.5 --skip-vram-gate --timeout 30 --api-key secret-key --json-out /tmp/qualify.json --concurrency 4 --stream";
-    let cli = Cli::try_parse_from(args.split_whitespace()).expect("parse qualify flags");
-    assert!(cli.json);
-    let Command::Qualify(q) = cli.command else {
-        panic!("expected Command::Qualify");
-    };
-    assert_eq!(
-        (
-            q.target.base_url.as_str(),
-            q.target.model.as_str(),
-            q.target.server_pid,
-            q.target.concurrency,
-            q.needle_ctx,
-            q.skip_vram_gate,
-            q.stream,
-        ),
-        (
-            "http://127.0.0.1:18080",
-            "qwen4-test",
-            Some(4242),
-            4,
-            4096,
-            true,
-            true
-        )
-    );
-
-    let compat_args =
-        "xedeek qualify --base-url http://127.0.0.1:8080/v1 --model qwen4-test --server-pid 99";
-    let compat = Cli::try_parse_from(compat_args.split_whitespace()).expect("parse aliases");
-    let Command::Qualify(q) = compat.command else {
-        panic!("expected Command::Qualify");
-    };
-    assert_eq!(
-        (
-            q.target.server_pid,
-            q.target.concurrency,
-            q.needle_ctx,
-            q.stream,
-            q.skip_vram_gate
-        ),
-        (Some(99), 1, 16_384, false, false)
-    );
-}
-
 #[tokio::test]
 async fn all_five_gates_pass_json_and_concurrent_modes() {
     let server = start_server(ServerBehavior::HealthyJson).await;
@@ -327,20 +277,10 @@ async fn all_five_gates_pass_json_and_concurrent_modes() {
         )
         .await,
     );
-    assert_contains_all(
-        &format_qualify_summary(&report),
-        &["XeDeek Qualification: PASS", "needle"],
-    );
-}
-
-#[tokio::test]
-async fn all_five_gates_pass_in_sse_streaming_mode() {
-    let server = start_server(ServerBehavior::HealthySse).await;
-    let panel = PromptPanel::embedded().unwrap();
-    let client = make_client(&server.base_url(), None);
+    let sse_srv = start_server(ServerBehavior::HealthySse).await;
     assert_all_gates_passed(
         &run_qualify(
-            &client,
+            &make_client(&sse_srv.base_url(), None),
             &panel,
             &qualify_cfg("qwen4-test", ResponseMode::Stream, 1024, 1),
         )

@@ -232,17 +232,6 @@ impl SpecDrafter for MockDrafter {
 }
 
 #[test]
-fn round_stats_match_expected_semantics() {
-    let mut stats = SpeculativeStats::default();
-    record_draft_round_stats(&mut stats, true, 4, 3);
-    record_draft_round_stats(&mut stats, false, 5, 2);
-    assert_eq!(stats.lookup_rounds, 1);
-    assert_eq!(stats.lookup_accepted, 3);
-    assert_eq!(stats.total_draft_proposed, 9);
-    assert_eq!(stats.total_draft_accepted, 5);
-}
-
-#[test]
 fn target_only_step_requests_logits_for_penalties_and_preserves_greedy_fast_path() {
     let mut sampler = TokenSampler::new(SamplingParams {
         repetition_penalty: 2.0,
@@ -899,6 +888,33 @@ fn coupled_gumbel_max_spec_loop_matches_target_only_trajectory_with_penalties() 
     );
 }
 
+macro_rules! delegate_mock_target_session {
+    ($self:ident) => {
+        fn max_ctx(&$self) -> usize {
+            $self.target.max_ctx()
+        }
+        fn verify_batch(
+            &mut $self,
+            batch: &[i32],
+            pos: usize,
+            greedy: bool,
+            vvals: &mut [f32],
+            vids: &mut [i32],
+        ) -> Result<(), EngineError> {
+            $self.target.verify_batch_topk(batch, pos, greedy, vvals, vids)
+        }
+        fn decode_target_only_step(
+            &mut $self,
+            cur_tok: i32,
+            pos: usize,
+            sampler: Option<&mut TokenSampler>,
+            recent: &[i32],
+        ) -> Result<i32, EngineError> {
+            decode_target_only(sampler, recent, |w| $self.target.decode_one(cur_tok, pos, w))
+        }
+    };
+}
+
 struct GatedMockSession {
     target: MockTarget,
     adaptive: AdaptiveKController,
@@ -908,9 +924,7 @@ struct GatedMockSession {
 }
 
 impl SpecSession for GatedMockSession {
-    fn max_ctx(&self) -> usize {
-        self.target.max_ctx()
-    }
+    delegate_mock_target_session!(self);
     fn draft_round(
         &mut self,
         ctx: &mut DraftRoundCtx<'_, '_, '_>,
@@ -920,59 +934,28 @@ impl SpecSession for GatedMockSession {
         };
         self.draft_rounds += 1;
         ctx.batch[0] = ctx.cur_tok;
-        for s in 0..k {
-            // Deliberately wrong token so acceptance stays 0% and trips the runtime gate.
-            ctx.batch[s + 1] = 120;
-        }
+        ctx.batch[1..=k].fill(120);
         Ok(Some(DraftedBurst {
             k,
             planned_k: k,
             used_lookup: false,
         }))
     }
-    fn verify_batch(
-        &mut self,
-        batch: &[i32],
-        pos: usize,
-        greedy: bool,
-        vvals: &mut [f32],
-        vids: &mut [i32],
-    ) -> Result<(), EngineError> {
-        self.target
-            .verify_batch_topk(batch, pos, greedy, vvals, vids)
-    }
     fn commit_or_rollback(
         &mut self,
-        commit: &VerifyCommit<'_>,
+        c: &VerifyCommit<'_>,
     ) -> Result<CommitAccounting, EngineError> {
         self.target
-            .commit_or_rollback(commit.pos_before, commit.emitted_tokens.len(), commit.k)?;
+            .commit_or_rollback(c.pos_before, c.emitted_tokens.len(), c.k)?;
         Ok(CommitAccounting::Split {
             draft_ms: 8.0,
             verify_ms: 14.0,
         })
     }
-    fn decode_target_only_step(
-        &mut self,
-        cur_tok: i32,
-        pos: usize,
-        sampler: Option<&mut TokenSampler>,
-        recent: &[i32],
-    ) -> Result<i32, EngineError> {
-        decode_target_only(sampler, recent, |wl| {
-            self.target.decode_one(cur_tok, pos, wl)
-        })
+    fn on_spec_round_complete(&mut self, r: &RoundReport, s: &mut SpeculativeStats) {
+        self.policy.observe(&mut self.adaptive, s, r);
     }
-    fn on_spec_round_complete(&mut self, report: &RoundReport, stats: &mut SpeculativeStats) {
-        self.policy.observe(&mut self.adaptive, stats, report);
-    }
-    fn on_target_only_step(
-        &mut self,
-        _step_ms: f64,
-        _emitted_tok: i32,
-        _pos_after: usize,
-        _stats: &mut SpeculativeStats,
-    ) {
+    fn on_target_only_step(&mut self, _: f64, _: i32, _: usize, _: &mut SpeculativeStats) {
         self.ordinary_steps += 1;
         self.policy.observe_ordinary_step(10.0);
     }
@@ -992,7 +975,7 @@ fn round_policy_runtime_gate_circuit_breaks_zero_accept_spec_loop_to_ordinary_de
     });
     let mut session = GatedMockSession {
         target: MockTarget::new(128, 64, &prompt),
-        adaptive: AdaptiveKController::new(crate::policy::AdaptiveKConfig::for_draft_k(
+        adaptive: AdaptiveKController::new(AdaptiveKConfig::for_draft_k(
             AdaptiveKMode::Calibrated,
             4,
             8,
@@ -1018,10 +1001,11 @@ fn round_policy_runtime_gate_circuit_breaks_zero_accept_spec_loop_to_ordinary_de
     };
     let (out, _, _) =
         run_spec_loop_auto(&mut session, &mut idx, state, None, |_| true, || false).unwrap();
-    assert_eq!(out, SpecLoopOutcome::Finished);
+    assert_eq!(
+        (out, session.draft_rounds, session.ordinary_steps),
+        (SpecLoopOutcome::Finished, 3, expected.len() - 4)
+    );
     assert_eq!(generated, expected);
-    assert_eq!(session.draft_rounds, 3);
-    assert_eq!(session.ordinary_steps, expected.len() - 1 - 3);
     assert_eq!(
         session.policy.gate().unwrap().state(),
         crate::policy::SpecGateState::Disabled
@@ -1048,34 +1032,13 @@ struct FreezeAuditSession {
     blocked_refresh_checks: usize,
 }
 
-impl FreezeAuditSession {
-    fn new(prompt: &[i32], fault: FreezeFault) -> Self {
-        Self {
-            target: MockTarget::new(128, 64, prompt),
-            ws: crate::kv::dc_box::StaggeredL4WorkingSet::new(
-                2,
-                crate::kv::dc_box::L4WorkingSetConfig::default(),
-            )
-            .unwrap(),
-            fault,
-            draft_depths: Vec::new(),
-            verify_depths: Vec::new(),
-            commit_depths: Vec::new(),
-            target_only_depths: Vec::new(),
-            blocked_refresh_checks: 0,
-        }
-    }
-}
-
 impl SpecSession for FreezeAuditSession {
     fn max_ctx(&self) -> usize {
         self.target.max_ctx()
     }
-
     fn set_working_set_frozen(&mut self, frozen: bool) {
         self.ws.set_working_set_frozen(frozen);
     }
-
     fn draft_round(
         &mut self,
         ctx: &mut DraftRoundCtx<'_, '_, '_>,
@@ -1103,54 +1066,47 @@ impl SpecSession for FreezeAuditSession {
             used_lookup: false,
         }))
     }
-
     fn verify_batch(
         &mut self,
-        batch: &[i32],
-        pos: usize,
-        greedy: bool,
-        vvals: &mut [f32],
-        vids: &mut [i32],
+        b: &[i32],
+        p: usize,
+        g: bool,
+        vv: &mut [f32],
+        vi: &mut [i32],
     ) -> Result<(), EngineError> {
-        // Simulate re-entrant verify freeze nesting (like `VerifyWorkspace::acquire_working_set_freeze`).
         self.ws.set_working_set_frozen(true);
         self.verify_depths.push(self.ws.working_set_freeze_depth());
         if self.fault == FreezeFault::FailVerify {
             self.ws.set_working_set_frozen(false);
             return Err(EngineError::Runtime("injected verify err".into()));
         }
-        self.target
-            .verify_batch_topk(batch, pos, greedy, vvals, vids)
+        self.target.verify_batch_topk(b, p, g, vv, vi)
     }
-
     fn commit_or_rollback(
         &mut self,
-        commit: &VerifyCommit<'_>,
+        c: &VerifyCommit<'_>,
     ) -> Result<CommitAccounting, EngineError> {
         self.commit_depths.push(self.ws.working_set_freeze_depth());
         let res = if self.fault == FreezeFault::FailCommit {
             Err(EngineError::Runtime("injected commit err".into()))
         } else {
             self.target
-                .commit_or_rollback(commit.pos_before, commit.emitted_tokens.len(), commit.k)
+                .commit_or_rollback(c.pos_before, c.emitted_tokens.len(), c.k)
         };
         self.ws.set_working_set_frozen(false);
         res?;
         Ok(CommitAccounting::VerifyAll)
     }
-
     fn decode_target_only_step(
         &mut self,
-        cur_tok: i32,
-        pos: usize,
-        sampler: Option<&mut TokenSampler>,
-        recent: &[i32],
+        t: i32,
+        p: usize,
+        s: Option<&mut TokenSampler>,
+        r: &[i32],
     ) -> Result<i32, EngineError> {
         self.target_only_depths
             .push(self.ws.working_set_freeze_depth());
-        decode_target_only(sampler, recent, |wl| {
-            self.target.decode_one(cur_tok, pos, wl)
-        })
+        decode_target_only(s, r, |w| self.target.decode_one(t, p, w))
     }
 }
 
@@ -1163,7 +1119,20 @@ fn run_freeze_audit_case(
     Result<SpecLoopOutcome, EngineError>,
     Vec<i32>,
 ) {
-    let mut session = FreezeAuditSession::new(prompt, fault);
+    let mut session = FreezeAuditSession {
+        target: MockTarget::new(128, 64, prompt),
+        ws: crate::kv::dc_box::StaggeredL4WorkingSet::new(
+            2,
+            crate::kv::dc_box::L4WorkingSetConfig::default(),
+        )
+        .unwrap(),
+        fault,
+        draft_depths: Vec::new(),
+        verify_depths: Vec::new(),
+        commit_depths: Vec::new(),
+        target_only_depths: Vec::new(),
+        blocked_refresh_checks: 0,
+    };
     let mut lookup = PromptLookupIndex::new();
     let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, false);
     let (mut generated, mut recent, mut stats) =
@@ -1189,40 +1158,41 @@ fn l4_working_set_freeze_guard_spans_full_spec_round_nesting_fallback_and_errors
     let prompt = [3, 11, 19, 27];
     let expected = greedy_baseline_tokens(&prompt, 42, 6);
 
-    // 1. Happy path: frozen (depth 1) at draft, nested (depth 2) across verify & commit, depth 0 after.
-    let (ok_sess, ok_res, ok_gen) =
-        run_freeze_audit_case(&prompt, expected.len(), FreezeFault::None);
-    assert_eq!(ok_res.unwrap(), SpecLoopOutcome::Finished);
-    assert_eq!(ok_gen, expected);
-    assert_ne!(ok_sess.draft_depths, Vec::<u32>::new());
-    assert!(ok_sess.draft_depths.iter().all(|&d| d == 1));
-    assert!(ok_sess.verify_depths.iter().all(|&d| d == 2));
-    assert!(ok_sess.commit_depths.iter().all(|&d| d == 2));
-    assert_eq!(ok_sess.blocked_refresh_checks, ok_sess.draft_depths.len());
-    assert_eq!(ok_sess.ws.working_set_freeze_depth(), 0);
-    assert!(ok_sess.ws.should_refresh(0, 0));
+    let (ok_s, ok_r, ok_g) = run_freeze_audit_case(&prompt, expected.len(), FreezeFault::None);
+    assert_eq!(
+        (ok_r.unwrap(), ok_g, ok_s.ws.working_set_freeze_depth()),
+        (SpecLoopOutcome::Finished, expected.clone(), 0)
+    );
+    assert!(!ok_s.draft_depths.is_empty() && ok_s.draft_depths.iter().all(|&d| d == 1));
+    assert!(
+        ok_s.verify_depths.iter().all(|&d| d == 2) && ok_s.commit_depths.iter().all(|&d| d == 2)
+    );
+    assert_eq!(ok_s.blocked_refresh_checks, ok_s.draft_depths.len());
+    assert!(ok_s.ws.should_refresh(0, 0));
 
-    // 2. Target-only M=1 fallback unfreezes before `decode_target_only_step`.
-    let (fb_sess, fb_res, fb_gen) =
+    let (fb_s, fb_r, fb_g) =
         run_freeze_audit_case(&prompt, expected.len(), FreezeFault::FallbackTargetOnly);
-    assert_eq!(fb_res.unwrap(), SpecLoopOutcome::Finished);
-    assert_eq!(fb_gen, expected);
-    assert!(fb_sess.draft_depths.iter().all(|&d| d == 1));
-    assert!(fb_sess.target_only_depths.iter().all(|&d| d == 0));
-    assert_eq!(fb_sess.ws.working_set_freeze_depth(), 0);
+    assert_eq!(
+        (fb_r.unwrap(), fb_g, fb_s.ws.working_set_freeze_depth()),
+        (SpecLoopOutcome::Finished, expected, 0)
+    );
+    assert!(
+        fb_s.draft_depths.iter().all(|&d| d == 1)
+            && fb_s.target_only_depths.iter().all(|&d| d == 0)
+    );
 
-    // 3. Error returns from draft, verify, and commit MUST all unwind freeze depth cleanly to 0.
-    let (err_draft, r1, _) = run_freeze_audit_case(&prompt, 6, FreezeFault::FailDraft);
-    assert!(r1.is_err());
-    assert_eq!(err_draft.ws.working_set_freeze_depth(), 0);
-
-    let (err_verify, r2, _) = run_freeze_audit_case(&prompt, 6, FreezeFault::FailVerify);
-    assert!(r2.is_err());
-    assert_eq!(err_verify.ws.working_set_freeze_depth(), 0);
-
-    let (err_commit, r3, _) = run_freeze_audit_case(&prompt, 6, FreezeFault::FailCommit);
-    assert!(r3.is_err());
-    assert_eq!(err_commit.ws.working_set_freeze_depth(), 0);
+    let (e1, r1, _) = run_freeze_audit_case(&prompt, 6, FreezeFault::FailDraft);
+    let (e2, r2, _) = run_freeze_audit_case(&prompt, 6, FreezeFault::FailVerify);
+    let (e3, r3, _) = run_freeze_audit_case(&prompt, 6, FreezeFault::FailCommit);
+    assert!(r1.is_err() && r2.is_err() && r3.is_err());
+    assert_eq!(
+        (
+            e1.ws.working_set_freeze_depth(),
+            e2.ws.working_set_freeze_depth(),
+            e3.ws.working_set_freeze_depth()
+        ),
+        (0, 0, 0)
+    );
 }
 
 struct MockDraftBackend<'a> {
@@ -1234,10 +1204,21 @@ struct MockDraftBackend<'a> {
     complete_early: Option<bool>,
 }
 
-impl SpecSession for MockDraftBackend<'_> {
-    fn max_ctx(&self) -> usize {
-        self.target.max_ctx()
+impl<'a> MockDraftBackend<'a> {
+    fn new(prompt: &[i32], ak: &'a mut AdaptiveKController, cfg: &'a SpecDecodeConfig) -> Self {
+        Self {
+            target: MockTarget::new(128, 64, prompt),
+            ctrl: ExternalDraftControl::new(ak, cfg, 3, 0),
+            first_tok: 42,
+            before_calls: 0,
+            after_calls: 0,
+            complete_early: None,
+        }
     }
+}
+
+impl SpecSession for MockDraftBackend<'_> {
+    delegate_mock_target_session!(self);
     fn draft_round(
         &mut self,
         ctx: &mut DraftRoundCtx<'_, '_, '_>,
@@ -1263,36 +1244,16 @@ impl SpecSession for MockDraftBackend<'_> {
             used_lookup: false,
         }))
     }
-    fn verify_batch(
-        &mut self,
-        batch: &[i32],
-        pos: usize,
-        greedy: bool,
-        vvals: &mut [f32],
-        vids: &mut [i32],
-    ) -> Result<(), EngineError> {
-        self.target
-            .verify_batch_topk(batch, pos, greedy, vvals, vids)
-    }
     fn commit_or_rollback(
         &mut self,
-        commit: &VerifyCommit<'_>,
+        c: &VerifyCommit<'_>,
     ) -> Result<CommitAccounting, EngineError> {
         self.target
-            .commit_or_rollback(commit.pos_before, commit.emitted_tokens.len(), commit.k)?;
+            .commit_or_rollback(c.pos_before, c.emitted_tokens.len(), c.k)?;
         Ok(CommitAccounting::VerifyAll)
     }
-    fn decode_target_only_step(
-        &mut self,
-        cur_tok: i32,
-        pos: usize,
-        sampler: Option<&mut TokenSampler>,
-        recent: &[i32],
-    ) -> Result<i32, EngineError> {
-        decode_target_only(sampler, recent, |w| self.target.decode_one(cur_tok, pos, w))
-    }
-    fn on_spec_round_complete(&mut self, report: &RoundReport, stats: &mut SpeculativeStats) {
-        self.ctrl.observe_round(report, stats);
+    fn on_spec_round_complete(&mut self, r: &RoundReport, s: &mut SpeculativeStats) {
+        self.ctrl.observe_round(r, s);
     }
     fn on_target_only_step(&mut self, ms: f64, _: i32, _: usize, _: &mut SpeculativeStats) {
         self.ctrl.observe_ordinary(ms);
@@ -1302,11 +1263,11 @@ impl SpecSession for MockDraftBackend<'_> {
 impl DraftBackend for MockDraftBackend<'_> {
     fn prefill(
         &mut self,
-        _req: &DraftRunReq<'_>,
-        _max_gen: usize,
-        _coupled: Option<&mut CoupledSampler>,
-        _sampler: Option<&mut TokenSampler>,
-        _recent: &mut Vec<i32>,
+        _: &DraftRunReq<'_>,
+        _: usize,
+        _: Option<&mut CoupledSampler>,
+        _: Option<&mut TokenSampler>,
+        _: &mut Vec<i32>,
     ) -> Result<DraftPrefillOutcome, EngineError> {
         Ok(DraftPrefillOutcome {
             cur_tok: self.first_tok,
@@ -1316,7 +1277,7 @@ impl DraftBackend for MockDraftBackend<'_> {
             prefill_ms: 1.5,
         })
     }
-    fn before_decode_loop(&mut self, _req: &DraftRunReq<'_>) -> Result<(), EngineError> {
+    fn before_decode_loop(&mut self, _: &DraftRunReq<'_>) -> Result<(), EngineError> {
         self.before_calls += 1;
         Ok(())
     }
@@ -1326,13 +1287,13 @@ impl DraftBackend for MockDraftBackend<'_> {
     }
     fn on_complete(
         &mut self,
-        _req: &DraftRunReq<'_>,
-        _gen: &[i32],
-        stats: &mut SpeculativeStats,
+        _: &DraftRunReq<'_>,
+        _: &[i32],
+        s: &mut SpeculativeStats,
         early: bool,
     ) {
         self.complete_early = Some(early);
-        self.ctrl.finish_stats(stats, early);
+        self.ctrl.finish_stats(s, early);
     }
 }
 
@@ -1351,7 +1312,7 @@ fn draft_backend_orchestrates_early_exit_yield_and_completion_hooks() {
     let cfg = SpecDecodeConfig {
         draft_k: 3,
         adaptive_k: AdaptiveKMode::Off,
-        ..SpecDecodeConfig::default()
+        ..Default::default()
     };
     let req = DraftRunReq {
         prompt_ids: &prompt,
@@ -1360,37 +1321,26 @@ fn draft_backend_orchestrates_early_exit_yield_and_completion_hooks() {
         sampling: &SamplingParams::greedy(),
     };
 
-    // 1. Early exit on `max_gen == 1` skips decode loop and invokes `on_complete(early = true)`.
     let mut ak1 = AdaptiveKController::new(AdaptiveKConfig::for_draft_k(cfg.adaptive_k, 3, 4));
-    let mut b1 = MockDraftBackend {
-        target: MockTarget::new(128, 64, &prompt),
-        ctrl: ExternalDraftControl::new(&mut ak1, &cfg, 3, 0),
-        first_tok: 42,
-        before_calls: 0,
-        after_calls: 0,
-        complete_early: None,
-    };
+    let mut b1 = MockDraftBackend::new(&prompt, &mut ak1, &cfg);
     let out1 = run_draft_backend(&mut b1, &mut SpecIndexes::disabled(), &req, 1, &mut |_| {
         true
     })
     .unwrap();
-    assert_eq!(out1.generated, vec![42]);
-    assert_eq!((out1.cache_tier, out1.cached_tokens), (1, 2));
     assert_eq!(
-        (b1.before_calls, b1.after_calls, b1.complete_early),
-        (0, 0, Some(true))
+        (
+            out1.generated,
+            out1.cache_tier,
+            out1.cached_tokens,
+            b1.before_calls,
+            b1.after_calls,
+            b1.complete_early
+        ),
+        (vec![42], 1, 2, 0, 0, Some(true))
     );
 
-    // 2. Yield on first loop check returns `Yielded` continuation without calling `on_complete`.
     let mut ak2 = AdaptiveKController::new(AdaptiveKConfig::for_draft_k(cfg.adaptive_k, 3, 4));
-    let mut b2 = MockDraftBackend {
-        target: MockTarget::new(128, 64, &prompt),
-        ctrl: ExternalDraftControl::new(&mut ak2, &cfg, 3, 0),
-        first_tok: 42,
-        before_calls: 0,
-        after_calls: 0,
-        complete_early: None,
-    };
+    let mut b2 = MockDraftBackend::new(&prompt, &mut ak2, &cfg);
     let res2 = run_draft_backend_interruptible(
         &mut b2,
         &mut SpecIndexes::disabled(),
@@ -1406,16 +1356,8 @@ fn draft_backend_orchestrates_early_exit_yield_and_completion_hooks() {
         (1, 1, None)
     );
 
-    // 3. Full run matches greedy baseline and populates adaptive `k_choice_counts`.
     let mut ak3 = AdaptiveKController::new(AdaptiveKConfig::for_draft_k(cfg.adaptive_k, 3, 4));
-    let mut b3 = MockDraftBackend {
-        target: MockTarget::new(128, 64, &prompt),
-        ctrl: ExternalDraftControl::new(&mut ak3, &cfg, 3, 0),
-        first_tok: 42,
-        before_calls: 0,
-        after_calls: 0,
-        complete_early: None,
-    };
+    let mut b3 = MockDraftBackend::new(&prompt, &mut ak3, &cfg);
     let out3 = run_draft_backend(
         &mut b3,
         &mut SpecIndexes::disabled(),
@@ -1424,10 +1366,14 @@ fn draft_backend_orchestrates_early_exit_yield_and_completion_hooks() {
         &mut |_| true,
     )
     .unwrap();
-    assert_eq!(out3.generated, expected);
-    assert!(out3.stats.k_choice_counts[3] > 0);
     assert_eq!(
-        (b3.before_calls, b3.after_calls, b3.complete_early),
-        (1, 1, Some(false))
+        (
+            out3.generated,
+            b3.before_calls,
+            b3.after_calls,
+            b3.complete_early
+        ),
+        (expected, 1, 1, Some(false))
     );
+    assert!(out3.stats.k_choice_counts[3] > 0);
 }

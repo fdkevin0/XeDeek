@@ -73,41 +73,8 @@ fn glm4_multi_eos_token_ids_loaded_from_config_and_added_tokens() {
 
 #[test]
 fn tekken_json_loads_and_matches_mistral5_template_and_stream_parser() {
-    let mut vocab: Vec<serde_json::Value> = (0u8..=255)
-        .map(|b| json!({"rank": b, "token_bytes": STANDARD.encode([b])}))
-        .collect();
-    vocab.push(json!({"rank": 256, "token_bytes": "aGk="})); // "hi"
-
-    let tekken = json!({
-        "config": {
-            "version":"v15",
-            "pattern": "\\S+|\\s+",
-            "default_vocab_size": 1257,
-            "default_num_special_tokens": 1000
-        },
-        "vocab": vocab,
-        "special_tokens": [
-            {"rank": 0, "token_str": "<unk>", "is_control": true},
-            {"rank": 1, "token_str": "<s>", "is_control": true},
-            {"rank": 2, "token_str": "</s>", "is_control": true},
-            {"rank": 3, "token_str": "[INST]", "is_control": true},
-            {"rank": 4, "token_str": "[/INST]", "is_control": true},
-            {"rank": 5, "token_str": "[AVAILABLE_TOOLS]", "is_control": true},
-            {"rank": 6, "token_str": "[/AVAILABLE_TOOLS]", "is_control": true},
-            {"rank": 7, "token_str": "[TOOL_RESULTS]", "is_control": true},
-            {"rank": 8, "token_str": "[/TOOL_RESULTS]", "is_control": true},
-            {"rank": 9, "token_str": "[TOOL_CALLS]", "is_control": true},
-            {"rank": 10, "token_str": "[ARGS]", "is_control": true},
-            {"rank": 17, "token_str": "[SYSTEM_PROMPT]", "is_control": true},
-            {"rank": 18, "token_str": "[/SYSTEM_PROMPT]", "is_control": true},
-            {"rank": 34, "token_str": "[THINK]", "is_control": true},
-            {"rank": 35, "token_str": "[/THINK]", "is_control": true},
-            {"rank": 36, "token_str": "[MODEL_SETTINGS]", "is_control": true},
-            {"rank": 37, "token_str": "[/MODEL_SETTINGS]", "is_control": true}
-        ]
-    });
-
-    let tok = ModelTokenizer::from_json_value(tekken).expect("load tekken.json");
+    let tok = ModelTokenizer::from_json_value(synthetic_tekken_v15(1257, &[(256, b"hi")]))
+        .expect("load tekken.json");
     assert_eq!(tok.chat().unwrap().protocol(), ChatProtocol::Mistral5);
     assert_eq!(tok.generation().primary(), 2);
     assert_eq!(

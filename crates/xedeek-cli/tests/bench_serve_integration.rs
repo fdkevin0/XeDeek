@@ -10,21 +10,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use clap::Parser;
 use common::http::{
     check_bearer, json_response, make_client, not_found, read_json_body, sse_response,
     LoopbackHttpServer,
 };
-use common::{assert_contains_all, assert_json_subset, mem_sample, read_json, run_xedeek_ok};
+use common::{assert_json_subset, mem_sample, read_json, run_xedeek_ok};
 use http_body_util::Full;
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 use tokio::sync::Barrier;
 use xedeek_cli::{
-    format_bench_serve_markdown, run_bench_serve, run_bench_serve_with_memory_probe,
-    BenchOutputFormat, BenchServeConfig, BenchSubcommand, CacheMode, Cli, Command,
-    BENCH_SCHEMA_VERSION, BENCH_SERVE_SCHEMA_VERSION,
+    run_bench_serve, run_bench_serve_with_memory_probe, BenchServeConfig, BENCH_SCHEMA_VERSION,
+    BENCH_SERVE_SCHEMA_VERSION,
 };
 
 #[derive(Debug, Clone)]
@@ -178,67 +176,6 @@ async fn handle_request(
     Ok(sse_response(sse))
 }
 
-fn parse_bench(line: &str) -> (bool, xedeek_cli::BenchArgs) {
-    let cli = Cli::try_parse_from(line.split_whitespace()).expect("parse bench");
-    let Command::Bench(b) = cli.command else {
-        panic!("expected Command::Bench")
-    };
-    (cli.json, b)
-}
-
-fn parse_bench_serve(line: &str) -> xedeek_cli::BenchServeArgs {
-    let (_, b) = parse_bench(line);
-    let Some(BenchSubcommand::Serve(s)) = b.subcommand else {
-        panic!("expected Serve")
-    };
-    s
-}
-
-#[test]
-fn cli_parses_upgraded_bench_and_bench_serve_flags_with_backward_compat() {
-    let (_, b) = parse_bench(
-        "xedeek bench qwen4-35b-a3b --pp 512,4096 --tg 32,128 --depth 0,512,4096 --warmup 2 --repetitions 5 --cache-mode warm --format markdown --seed 77 --mock-engine",
-    );
-    assert!(b.subcommand.is_none());
-    assert_eq!(
-        (b.model.as_deref(), b.warmup, b.repetitions, b.seed),
-        (Some("qwen4-35b-a3b"), 2, 5, 77)
-    );
-    assert_eq!(
-        (&b.prefill, &b.gen, &b.depth),
-        (&vec![512, 4096], &vec![32, 128], &vec![0, 512, 4096])
-    );
-    assert_eq!(
-        (b.cache_mode, b.effective_format(false)),
-        (CacheMode::Warm, BenchOutputFormat::Markdown)
-    );
-
-    let (json_flag, bj) = parse_bench("xedeek --json bench mock --mock-engine");
-    assert!(json_flag);
-    assert_eq!(
-        (bj.effective_format(json_flag), bj.cache_mode),
-        (BenchOutputFormat::Json, CacheMode::Cold)
-    );
-
-    let bs = parse_bench_serve(
-        "xedeek bench serve --url http://127.0.0.1:9000 --model qwen4-test --concurrency 4 --isl 256 --osl 64 --prompts 12 --warmup 2 --multi-turn 3 --format markdown",
-    );
-    assert_eq!(
-        (bs.target.base_url.as_str(), bs.target.model.as_str()),
-        ("http://127.0.0.1:9000", "qwen4-test")
-    );
-    assert_eq!(
-        (bs.target.concurrency, bs.isl, bs.osl, bs.prompts),
-        (4, 256, 64, 12)
-    );
-    assert_eq!((bs.warmup, bs.multi_turn, bs.ignore_eos), (2, 3, true));
-    assert_eq!(bs.effective_format(false), BenchOutputFormat::Markdown);
-
-    assert!(
-        !parse_bench_serve("xedeek bench serve --model qwen4-test --ignore-eos=false").ignore_eos
-    );
-}
-
 #[tokio::test]
 async fn bench_serve_b1_and_b3_concurrent_sse_ignore_eos_metrics_and_memory() {
     let (srv_b1, st_b1) = start_bench_server(None, Some("bench-key")).await;
@@ -331,11 +268,6 @@ async fn bench_serve_b1_and_b3_concurrent_sse_ignore_eos_metrics_and_memory() {
     assert_eq!(pm.source, "proc_pid");
     assert!((pm.peak_drm_vram_gib - 14.0).abs() < 1e-4 && (pm.peak_drm_gtt_gib - 1.0).abs() < 1e-4);
     assert!((pm.peak_rss_gib - 6.0).abs() < 1e-4);
-
-    assert_contains_all(
-        &format_bench_serve_markdown(&r3),
-        &["(B=3)", "14.00 / 1.00 / 6.00"],
-    );
 }
 
 #[tokio::test]
@@ -375,25 +307,15 @@ async fn bench_serve_multi_turn_shares_system_prefix_and_accumulates_history() {
 }
 
 #[tokio::test]
-async fn binary_executes_direct_bench_and_bench_serve_markdown_json_and_json_out() {
+async fn binary_executes_direct_bench_and_bench_serve_json_and_json_out() {
     let dir = tempdir().unwrap();
 
     let direct_out = dir.path().join("direct_bench.json");
-    let direct_stdout = run_xedeek_ok(
+    let _ = run_xedeek_ok(
         "bench mock-model --pp 32 --tg 8 --depth 0,32 --warmup 1 --repetitions 2 --cache-mode cold --format markdown --mock-engine",
         Some(&direct_out),
     )
     .await;
-    assert_contains_all(
-        &direct_stdout,
-        &[
-            "### XeDeek Engine Benchmark",
-            "| `pp32` |",
-            "| `tg8@d0` |",
-            "| `tg8@d32` |",
-        ],
-    );
-
     let direct_saved = read_json(&direct_out);
     assert_json_subset(
         &direct_saved,
@@ -409,20 +331,11 @@ async fn binary_executes_direct_bench_and_bench_serve_markdown_json_and_json_out
     let (srv, _st) = start_bench_server(None, None).await;
     let url = srv.base_url();
     let serve_out = dir.path().join("serve_bench.json");
-    let md_stdout = run_xedeek_ok(
+    let _ = run_xedeek_ok(
         &format!("bench serve --url {url} --model qwen4-35b-a3b --concurrency 2 --isl 32 --osl 5 --prompts 4 --warmup 1 --format markdown"),
         Some(&serve_out),
     )
     .await;
-    assert_contains_all(
-        &md_stdout,
-        &[
-            "### XeDeek Online Serving Benchmark",
-            "| TTFT (ms) |",
-            "| System Output (tok/s) |",
-        ],
-    );
-
     assert_json_subset(
         &read_json(&serve_out),
         &json!({

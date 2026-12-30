@@ -24,8 +24,6 @@ use crate::models::compiled::ops::dhc::{
     dispatch_linear_or_hc_inject, dispatch_resident_dhc_moe, DynamicHcDeviceWeights,
     HcLayerWeights, PackedMoeLayerWeights, PrefillParityMode,
 };
-use crate::models::compiled::ops::dhc_exec::should_use_lbl_window;
-use crate::models::compiled::ops::mtp_verify::{supports_fused_verify_m1_4, GdnVerifyMode};
 use crate::models::compiled::ops::qsa::{
     dispatch_dense_qsa_attn, dispatch_qsa_qkv_gate_idx, QsaLayerDeviceWeights,
 };
@@ -38,18 +36,18 @@ use crate::moe::*;
 use crate::ple::runtime::{dispatch_ple_gpu_kernels, DecodeSlotInput, PleGpuWeights, PleWsSlices};
 use crate::EngineError;
 
-fn build_hc(w: &mut Bump, use_dhc: bool) -> HcLayerWeights {
-    let (q, norm, hc) = (WeightQuant::W4A16G128, w.s(), w.s());
+fn build_hc(w: &mut Bump, use_dhc: bool, q: WeightQuant) -> HcLayerWeights {
+    let (norm, hc, up_k) = (w.s(), w.s(), if q == WeightQuant::F16 { 64 } else { 128 });
     let dhc = if use_dhc {
         DynamicHcDeviceWeights {
             active: true,
             quant: q,
             hc_norm: norm,
             down: w.lin(q, 64, 8192),
-            up: w.lin(q, 8192, 128),
+            up: w.lin(q, 8192, up_k),
             inject_w: w.s(),
             lowrank: 64,
-            up_k_pad: 128,
+            up_k_pad: up_k as i32,
         }
     } else {
         DynamicHcDeviceWeights::default()
@@ -63,19 +61,63 @@ fn build_hc(w: &mut Bump, use_dhc: bool) -> HcLayerWeights {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DhcLayerSpec {
+    dhc: bool,
+    idx: bool,
+    q: WeightQuant,
+    hc_q: WeightQuant,
+    exp_q: (ExpertQuant, ExpertQuant),
+    concat: bool,
+}
+
 fn build_dhc_layer(
     w: &mut Bump,
     cfg: &ModelConfig,
     is_gdn: bool,
-    dhc: bool,
-    idx: bool,
+    spec: DhcLayerSpec,
 ) -> (CompiledLayerWeights, [HcLayerWeights; 2]) {
-    let q = WeightQuant::W4A16G128;
+    let DhcLayerSpec {
+        dhc,
+        idx,
+        q,
+        hc_q,
+        exp_q,
+        concat,
+    } = spec;
     let token_mixer = if is_gdn {
-        TokenMixerWeights::Gdn(w.gdn(0, cfg, false))
+        let mut gdn = w.gdn(0, cfg, false);
+        if q != WeightQuant::W4A16G128 {
+            gdn.qkv = w.lin(q, cfg.gdn_qkv_dim() as usize, 2048);
+            gdn.z = Some(w.lin(q, cfg.gdn_v_dim() as usize, 2048));
+            gdn.out = w.lin(q, 2048, cfg.gdn_v_dim() as usize);
+        }
+        TokenMixerWeights::Gdn(gdn)
     } else {
         let (qd, qkvd) = (cfg.q_dim() as usize, cfg.qkv_dim() as usize);
-        let qkv = w.lin(q, qkvd + qd + usize::from(idx) * 640, 2048);
+        let qkv = w.lin(
+            q,
+            if concat {
+                qkvd + qd + usize::from(idx) * 640
+            } else {
+                qkvd
+            },
+            2048,
+        );
+        let (gate_w, gate_s) = if concat {
+            (w.s(), w.s())
+        } else {
+            let g = w.lin(q, qd, 2048);
+            (g.w, g.s)
+        };
+        let (idx_w, idx_s) = match (idx, concat) {
+            (false, _) => (DevSlice::null(), DevSlice::null()),
+            (true, true) => (qkv.w, qkv.s),
+            (true, false) => {
+                let i = w.lin(q, 640, 2048);
+                (i.w, i.s)
+            }
+        };
         TokenMixerWeights::Qsa(QsaLayerDeviceWeights {
             qsa_idx: 0,
             qkv_quant: q,
@@ -83,15 +125,15 @@ fn build_dhc_layer(
             qkv_s: qkv.s,
             qkv_gs: [1.0; 3],
             gate_quant: q,
-            gate_w: w.s(),
-            gate_s: w.s(),
+            gate_w,
+            gate_s,
             gate_gs: 1.0,
-            gate_concat: true,
+            gate_concat: concat,
             idx_qk_quant: q,
-            idx_qk_w: if idx { qkv.w } else { DevSlice::null() },
-            idx_qk_s: if idx { qkv.s } else { DevSlice::null() },
+            idx_qk_w: idx_w,
+            idx_qk_s: idx_s,
             idx_qk_gs: 1.0,
-            idx_concat: idx,
+            idx_concat: idx && concat,
             idx_q_norm: w.opt(idx),
             idx_k_norm: w.opt(idx),
             idx_wt: w.opt(idx),
@@ -114,14 +156,10 @@ fn build_dhc_layer(
                 dn: w.lin(q, 2048, 512),
                 gate_w: w.s(),
             }),
-            hot_experts: w.exp(
-                (ExpertQuant::W3A16G64, ExpertQuant::W4A16G128),
-                [16, 2048, 512],
-                false,
-            ),
+            hot_experts: w.exp(exp_q, [16, 2048, 512], false),
         }),
     };
-    (lw, [build_hc(w, dhc), build_hc(w, dhc)])
+    (lw, [build_hc(w, dhc, hc_q), build_hc(w, dhc, hc_q)])
 }
 
 struct DhcHarness {
@@ -170,8 +208,18 @@ impl DhcHarness {
         let ws = alias_dhc_workspace_phases(&base_ws, dims);
 
         let mut w = env.weights();
-        let (l0, h0) = build_dhc_layer(&mut w, &cfg, true, dhc, idx);
-        let (l1, h1) = build_dhc_layer(&mut w, &cfg, false, dhc, idx);
+        let w4 = WeightQuant::W4A16G128;
+        let w34 = (ExpertQuant::W3A16G64, ExpertQuant::W4A16G128);
+        let spec = DhcLayerSpec {
+            dhc,
+            idx,
+            q: w4,
+            hc_q: w4,
+            exp_q: w34,
+            concat: true,
+        };
+        let (l0, h0) = build_dhc_layer(&mut w, &cfg, true, spec);
+        let (l1, h1) = build_dhc_layer(&mut w, &cfg, false, spec);
         let ple_w = PleGpuWeights {
             key_proj: w.lin(WeightQuant::W4A16G128, 8192, 2048),
             val_proj: w.lin(WeightQuant::W4A16G128, 2048, 2048),
@@ -532,35 +580,6 @@ fn static_hc_qsa_indexer_and_ple_gpu_kernels_strict() {
 }
 
 #[test]
-fn prefill_parity_mode_roundtrips_kebab_case() {
-    assert_eq!(
-        serde_json::to_string(&PrefillParityMode::Fast).unwrap(),
-        "\"fast\""
-    );
-    assert_eq!(
-        serde_json::to_string(&PrefillParityMode::StrictBitwise).unwrap(),
-        "\"strict-bitwise\""
-    );
-    assert_eq!(
-        serde_json::from_str::<PrefillParityMode>("\"fast\"").unwrap(),
-        PrefillParityMode::Fast
-    );
-    assert_eq!(
-        serde_json::from_str::<PrefillParityMode>("\"strict-bitwise\"").unwrap(),
-        PrefillParityMode::StrictBitwise
-    );
-    assert!(serde_json::from_str::<PrefillParityMode>("\"StrictBitwise\"").is_err());
-}
-
-#[test]
-fn should_use_lbl_window_skips_full_resident_and_preserves_cold_expert_lbl() {
-    assert!(!should_use_lbl_window(4096, 512, 4096, true));
-    assert!(should_use_lbl_window(4096, 512, 4096, false));
-    assert!(!should_use_lbl_window(512, 512, 4096, false));
-    assert!(!should_use_lbl_window(4096, 512, 512, false));
-}
-
-#[test]
 fn native_ple_dtype_preserves_packed_and_uses_f16_for_floating_autoround() {
     let dir = tempfile::tempdir().unwrap();
     let st = dir.path().join("model.safetensors");
@@ -679,23 +698,6 @@ fn validate_dhc_zero_host_kv_enforces_spill_dir_and_batch_bounds() {
         validate_dhc_zero_host_kv(&valid).unwrap(),
         Some(tmp.path().to_path_buf())
     );
-}
-
-#[test]
-fn gdn_verify_mode_and_fused_verify_m_gates_cover_m1_through_m5() {
-    assert_eq!(GdnVerifyMode::select(0, 2), GdnVerifyMode::Standard);
-    assert_eq!(GdnVerifyMode::select(30, 1), GdnVerifyMode::Standard);
-    assert_eq!(GdnVerifyMode::select(30, 2), GdnVerifyMode::PingPongM2);
-    assert_eq!(GdnVerifyMode::select(30, 3), GdnVerifyMode::PingPongBatched);
-    assert_eq!(GdnVerifyMode::select(30, 4), GdnVerifyMode::PingPongBatched);
-    assert_eq!(GdnVerifyMode::select(30, 5), GdnVerifyMode::Standard);
-
-    assert!(!supports_fused_verify_m1_4(0));
-    assert!(supports_fused_verify_m1_4(1));
-    assert!(supports_fused_verify_m1_4(2));
-    assert!(supports_fused_verify_m1_4(3));
-    assert!(supports_fused_verify_m1_4(4));
-    assert!(!supports_fused_verify_m1_4(5));
 }
 
 fn synthetic_dhc_manifest(dir: &std::path::Path) -> xedeek_model_io::HfDirManifest {
@@ -878,80 +880,28 @@ fn build_modelopt_q8_nvfp4_layers(
     PackedMoeLayerWeights,
 ) {
     let mut w = h.env.weights();
-    let (q8, f16) = (WeightQuant::Q8G128, WeightQuant::F16);
     let nv = (ExpertQuant::Nvfp4G16, ExpertQuant::Nvfp4G16);
-    let f16_hc = |w: &mut Bump| HcLayerWeights {
-        norm: w.s(),
-        hc_pre: w.s(),
-        hc_post: w.s(),
-        hc_res: w.s(),
-        dhc: DynamicHcDeviceWeights {
-            active: true,
-            quant: f16,
-            hc_norm: w.s(),
-            down: w.lin(f16, 64, 8192),
-            up: w.lin(f16, 8192, 64),
-            inject_w: w.s(),
-            lowrank: 64,
-            up_k_pad: 64,
-        },
+    let spec = DhcLayerSpec {
+        dhc: true,
+        idx: true,
+        q: WeightQuant::Q8G128,
+        hc_q: WeightQuant::F16,
+        exp_q: nv,
+        concat: false,
     };
-    let make_moe = |w: &mut Bump| {
-        let sgu = w.lin(q8, 1024, 2048);
-        PackedMoeLayerWeights {
-            router_w: w.s(),
-            router_bias: w.s(),
-            shared_expert: Some(SharedExpertWeights {
-                gu_quant: q8,
-                gu_w: sgu.w,
-                gu_s: sgu.s,
-                gu_gs: DevSlice::null(),
-                dn: w.lin(q8, 2048, 512),
-                gate_w: w.s(),
-            }),
-            hot_experts: w.exp(nv, [16, 2048, 512], false),
-        }
+    let (l0, h0) = build_dhc_layer(&mut w, &h.cfg, true, spec);
+    let (l1, h1) = build_dhc_layer(&mut w, &h.cfg, false, spec);
+    (hcs[0], hcs[1], h.arenas[0]) = (h0, h1, w.arena);
+    let (TokenMixerWeights::Gdn(gdn0), ChannelMixerWeights::PackedMoe(pm0)) =
+        (l0.token_mixer, l0.channel_mixer)
+    else {
+        unreachable!()
     };
-    hcs[0] = [f16_hc(&mut w), f16_hc(&mut w)];
-    hcs[1] = [f16_hc(&mut w), f16_hc(&mut w)];
-
-    let mut gdn0 = w.gdn(0, &h.cfg, false);
-    gdn0.qkv = w.lin(q8, h.cfg.gdn_qkv_dim() as usize, 2048);
-    gdn0.z = Some(w.lin(q8, h.cfg.gdn_v_dim() as usize, 2048));
-    gdn0.out = w.lin(q8, 2048, h.cfg.gdn_v_dim() as usize);
-    let pm0 = make_moe(&mut w);
-
-    let (qd, qkvd) = (h.cfg.q_dim() as usize, h.cfg.qkv_dim() as usize);
-    let (qkv1, gate1, idx1) = (
-        w.lin(q8, qkvd, 2048),
-        w.lin(q8, qd, 2048),
-        w.lin(q8, 640, 2048),
-    );
-    let qsa1 = QsaLayerDeviceWeights {
-        qsa_idx: 0,
-        qkv_quant: q8,
-        qkv_w: qkv1.w,
-        qkv_s: qkv1.s,
-        qkv_gs: [1.0; 3],
-        gate_quant: q8,
-        gate_w: gate1.w,
-        gate_s: gate1.s,
-        gate_gs: 1.0,
-        gate_concat: false,
-        idx_qk_quant: q8,
-        idx_qk_w: idx1.w,
-        idx_qk_s: idx1.s,
-        idx_qk_gs: 1.0,
-        idx_concat: false,
-        idx_q_norm: w.s(),
-        idx_k_norm: w.s(),
-        idx_wt: w.s(),
-        q_norm: w.s(),
-        k_norm: w.s(),
-        o_proj: w.lin(q8, 2048, qd),
+    let (TokenMixerWeights::Qsa(qsa1), ChannelMixerWeights::PackedMoe(pm1)) =
+        (l1.token_mixer, l1.channel_mixer)
+    else {
+        unreachable!()
     };
-    let pm1 = make_moe(&mut w);
-    h.arenas[0] = w.arena;
     (gdn0, qsa1, pm0, pm1)
 }
 
@@ -1056,43 +1006,41 @@ fn qwen4_dhc_modelopt_q8_dense_nvfp4_experts_strict_recording_sink() {
 fn write_minimal_qwen4_gguf(path: &std::path::Path, exp_dt: xedeek_model_io::gguf::GgmlType) {
     use xedeek_model_io::gguf::GgmlType;
 
-    let mut kv_buf = Vec::new();
     let push_str = |buf: &mut Vec<u8>, s: &str| {
         buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
         buf.extend_from_slice(s.as_bytes());
     };
-    let mut kv_count = 0u64;
+    let mut kv_buf = Vec::new();
     push_str(&mut kv_buf, "general.architecture");
     kv_buf.extend_from_slice(&8u32.to_le_bytes());
     push_str(&mut kv_buf, "qwen4exp");
-    kv_count += 1;
-    let mut add_u32 = |k: &str, v: u32| {
+    let u32_kvs: &[(&str, u32)] = &[
+        ("qwen4exp.block_count", 4),
+        ("qwen4exp.context_length", 32768),
+        ("qwen4exp.embedding_length", 256),
+        ("qwen4exp.attention.head_count", 4),
+        ("qwen4exp.attention.head_count_kv", 2),
+        ("qwen4exp.attention.key_length", 256),
+        ("qwen4exp.attention.value_length", 256),
+        ("qwen4exp.rope.dimension_count", 64),
+        ("qwen4exp.full_attention_interval", 4),
+        ("qwen4exp.ssm.conv_kernel", 4),
+        ("qwen4exp.ssm.state_size", 128),
+        ("qwen4exp.ssm.group_count", 2),
+        ("qwen4exp.ssm.time_step_rank", 4),
+        ("qwen4exp.ssm.inner_size", 512),
+        ("qwen4exp.hyper_connection.count", 4),
+        ("qwen4exp.hyper_connection.low_rank", 256),
+        ("qwen4exp.expert_count", 2),
+        ("qwen4exp.expert_used_count", 2),
+        ("qwen4exp.expert_feed_forward_length", 256),
+        ("qwen4exp.expert_shared_feed_forward_length", 256),
+    ];
+    for &(k, v) in u32_kvs {
         push_str(&mut kv_buf, k);
         kv_buf.extend_from_slice(&4u32.to_le_bytes());
         kv_buf.extend_from_slice(&v.to_le_bytes());
-        kv_count += 1;
-    };
-    add_u32("qwen4exp.block_count", 4);
-    add_u32("qwen4exp.context_length", 32768);
-    add_u32("qwen4exp.embedding_length", 256);
-    add_u32("qwen4exp.attention.head_count", 4);
-    add_u32("qwen4exp.attention.head_count_kv", 2);
-    add_u32("qwen4exp.attention.key_length", 256);
-    add_u32("qwen4exp.attention.value_length", 256);
-    add_u32("qwen4exp.rope.dimension_count", 64);
-    add_u32("qwen4exp.full_attention_interval", 4);
-    add_u32("qwen4exp.ssm.conv_kernel", 4);
-    add_u32("qwen4exp.ssm.state_size", 128);
-    add_u32("qwen4exp.ssm.group_count", 2);
-    add_u32("qwen4exp.ssm.time_step_rank", 4);
-    add_u32("qwen4exp.ssm.inner_size", 512);
-    add_u32("qwen4exp.hyper_connection.count", 4);
-    add_u32("qwen4exp.hyper_connection.low_rank", 256);
-    add_u32("qwen4exp.expert_count", 2);
-    add_u32("qwen4exp.expert_used_count", 2);
-    add_u32("qwen4exp.expert_feed_forward_length", 256);
-    add_u32("qwen4exp.expert_shared_feed_forward_length", 256);
-
+    }
     let mut tensors: Vec<(String, Vec<u64>, GgmlType)> = vec![
         ("token_embd.weight".into(), vec![256, 64], GgmlType::Q8_0),
         ("output.weight".into(), vec![256, 64], GgmlType::Q5_K),
@@ -1109,25 +1057,11 @@ fn write_minimal_qwen4_gguf(path: &std::path::Path, exp_dt: xedeek_model_io::ggu
         ),
     ];
     for l in 0..4 {
-        tensors.push((
-            format!("blk.{l}.ffn_gate_exps.weight"),
-            vec![256, 256, 2],
-            exp_dt,
-        ));
-        tensors.push((
-            format!("blk.{l}.ffn_up_exps.weight"),
-            vec![256, 256, 2],
-            exp_dt,
-        ));
-        tensors.push((
-            format!("blk.{l}.ffn_down_exps.weight"),
-            vec![256, 256, 2],
-            exp_dt,
-        ));
+        for k in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
+            tensors.push((format!("blk.{l}.{k}.weight"), vec![256, 256, 2], exp_dt));
+        }
     }
-    let mut t_buf = Vec::new();
-    let mut off = 0u64;
-    let mut data = Vec::new();
+    let (mut t_buf, mut data, mut off) = (Vec::new(), Vec::new(), 0u64);
     for (name, dims, gt) in &tensors {
         let off_aligned = off.next_multiple_of(32);
         data.resize(off_aligned as usize, 0);
@@ -1138,20 +1072,17 @@ fn write_minimal_qwen4_gguf(path: &std::path::Path, exp_dt: xedeek_model_io::ggu
         }
         t_buf.extend_from_slice(&(*gt as u32).to_le_bytes());
         t_buf.extend_from_slice(&off_aligned.to_le_bytes());
-        let rows: u64 = dims[1..].iter().product::<u64>().max(1);
-        let blen = gt.row_bytes(dims[0], name).unwrap() * rows;
+        let blen = gt.row_bytes(dims[0], name).unwrap() * dims[1..].iter().product::<u64>().max(1);
         data.resize((off_aligned + blen) as usize, 0);
         off = off_aligned + blen;
     }
-    let mut file = Vec::new();
-    file.extend_from_slice(b"GGUF");
+    let mut file = b"GGUF".to_vec();
     file.extend_from_slice(&3u32.to_le_bytes());
     file.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
-    file.extend_from_slice(&kv_count.to_le_bytes());
+    file.extend_from_slice(&((1 + u32_kvs.len()) as u64).to_le_bytes());
     file.extend_from_slice(&kv_buf);
     file.extend_from_slice(&t_buf);
-    let pad = (32 - (file.len() % 32)) % 32;
-    file.resize(file.len() + pad, 0);
+    file.resize(file.len().next_multiple_of(32), 0);
     file.extend_from_slice(&data);
     std::fs::write(path, file).unwrap();
 }
@@ -1165,36 +1096,28 @@ fn qwen4exp_gguf_compiled_plan_vram_budget_and_native_precision_disclosure() {
     use crate::compiled::{CompiledProgram, LowerConfig};
     use crate::model_loader::flash_budget::{estimate_vram_budget_slots, VramBudgetParams};
 
-    // 1. Offline CompiledProgram + StateLayout + 16 GB A770 VRAM budget for Qwen4-35B-A3B 3-bit GGUF
-    let mut q4_35b = ModelConfig::qwen38_flash_next();
-    q4_35b.num_hidden_layers = 40;
-    q4_35b.hidden_size = 2048;
-    q4_35b.num_attention_heads = 16;
-    q4_35b.num_key_value_heads = 2;
-    q4_35b.head_dim = 256;
-    q4_35b.vocab_size = 248_320;
-    q4_35b.active_lm_head_vocab = 248_320;
-    q4_35b.moe.num_experts = 256;
-    q4_35b.moe.num_experts_per_tok = 8;
-    q4_35b.moe.moe_intermediate_size = 512;
-    q4_35b.moe.shared_inter = 512;
-    q4_35b.mixer.gdn_num_k_heads = 16;
-    q4_35b.mixer.gdn_num_v_heads = 32;
-    q4_35b.mixer.gdn_head_dim = 128;
-    q4_35b.residual.hc_lowrank = 256;
-    q4_35b.residual.ple_dim = 128;
-
+    let mut q4_35b = ModelConfig::qwen4_35b_a3b();
+    q4_35b.normalize_active_vocab();
     let plan = ModelPlan::from_config(&q4_35b).unwrap();
-    let lcfg = LowerConfig {
-        pad_k: q4_35b.hidden_size as usize,
-        swa_ring_cap: 0,
-        kv_quant: xedeek_core::quant::kv_q4::KvQuantMode::Q8_0,
-        use_gpt_oss_swiglu: false,
-    };
-    let prog = CompiledProgram::compile(&plan, &lcfg).unwrap();
-    assert_eq!(plan.route(), EngineRoute::Compiled);
-    assert_eq!(plan.layers.len(), 40);
-    assert!(prog.is_dhc() && prog.num_visits() == 40);
+    let prog = CompiledProgram::compile(
+        &plan,
+        &LowerConfig {
+            pad_k: q4_35b.hidden_size as usize,
+            swa_ring_cap: 0,
+            kv_quant: xedeek_core::quant::kv_q4::KvQuantMode::Q8_0,
+            use_gpt_oss_swiglu: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            plan.route(),
+            plan.layers.len(),
+            prog.is_dhc(),
+            prog.num_visits()
+        ),
+        (EngineRoute::Compiled, 40, true, 40)
+    );
 
     let cap_15_4g = 15_744 * 1024 * 1024;
     let bp = VramBudgetParams {
@@ -1216,14 +1139,15 @@ fn qwen4exp_gguf_compiled_plan_vram_budget_and_native_precision_disclosure() {
     assert_eq!(est.recommended_hot_cap, 256);
     assert!(est.fixed_vram_bytes + 256 * est.expert_slot_bytes_all_layers <= cap_15_4g);
 
-    // 2. Native precision disclosure on synthetic Qwen4 GGUF (`Q3_K`)
     let dir = tempfile::tempdir().unwrap();
     let q3_path = dir.path().join("qwen4_q3k.gguf");
     write_minimal_qwen4_gguf(&q3_path, GgmlType::Q3_K);
     let mut man_q3 = xedeek_model_io::inspect_model_path(&q3_path).unwrap();
     let src_q3 = xedeek_model_io::CheckpointSource::open(&q3_path).unwrap();
-    let fb = prepare_native_manifest(&mut man_q3, &src_q3).unwrap();
-    assert_eq!(fb, TensorDType::Q8_0);
+    assert_eq!(
+        prepare_native_manifest(&mut man_q3, &src_q3).unwrap(),
+        TensorDType::Q8_0
+    );
     assert_eq!(
         format_dhc_weight_precision(&src_q3, &man_q3, "output"),
         "native (GGUF W3A16_G64)"

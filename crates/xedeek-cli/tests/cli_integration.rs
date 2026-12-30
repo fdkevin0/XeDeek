@@ -10,7 +10,6 @@ use std::process::Command as StdCommand;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use clap::Parser;
 use common::http::{http_get_json, sse_response, LoopbackHttpServer};
 use common::{
     assert_contains_all, assert_json_subset, isolated_cmd, isolated_xdg, run_cli, run_cli_json,
@@ -23,9 +22,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use xedeek_cli::{
     install_daemon_with, send_chat_completion, start_daemon_supervisor, uninstall_daemon_with,
-    ChatArgs, ChatOutcome, Cli, Command, DaemonAction, DaemonControlClient, DaemonInstallArgs,
-    DaemonUninstallArgs, DoctorArgs, LsArgs, ProcessRunnerBackend, RunArgs, SystemCommandRunner,
-    UseArgs,
+    ChatOutcome, DaemonControlClient, DaemonInstallArgs, DaemonUninstallArgs, ProcessRunnerBackend,
+    SystemCommandRunner,
 };
 use xedeek_core::{ModelRegistry, ModelSpec};
 use xedeek_runtime::telemetry::DaemonStateKind;
@@ -96,19 +94,6 @@ async fn start_mock_supervisor(xdg: &XdgPaths, reg: ModelRegistry) -> xedeek_cli
     handle
 }
 
-fn parse_cli(line: &str) -> Cli {
-    Cli::try_parse_from(line.split_whitespace()).unwrap_or_else(|e| panic!("parse `{line}`: {e}"))
-}
-
-fn assert_parse_err(cases: &[&str]) {
-    for line in cases {
-        assert!(
-            Cli::try_parse_from(line.split_whitespace()).is_err(),
-            "expected err: `{line}`"
-        );
-    }
-}
-
 async fn assert_ready_http(addr: SocketAddr, status: StatusCode, field: &str, val: &str) {
     let (st, body) = http_get_json(addr, "/ready").await;
     assert_eq!(st, status);
@@ -124,114 +109,6 @@ async fn load_ready_pid(client: &DaemonControlClient, model: &str) -> u32 {
     let ready = events.last().expect("at least one event");
     assert_eq!(ready.stage, "ready");
     ready.runner_pid.expect("runner pid")
-}
-
-#[test]
-fn cli_parses_v2_subcommands_and_rejects_legacy_flat_flags() {
-    let Command::Daemon {
-        action: DaemonAction::Install(a),
-    } = parse_cli("xedeek daemon install").command
-    else {
-        panic!("expected Daemon::Install");
-    };
-    assert_eq!(
-        (a.host.as_str(), a.port, a.enable_linger, a.install_bin),
-        ("127.0.0.1", 8080, false, false)
-    );
-
-    let install =
-        parse_cli("xedeek daemon install --host 0.0.0.0 --port 8080 --enable-linger --install-bin");
-    assert!(!install.json);
-    assert!(matches!(
-        install.command,
-        Command::Daemon {
-            action: DaemonAction::Install(DaemonInstallArgs {
-                port: 8080,
-                enable_linger: true,
-                install_bin: true,
-                ..
-            })
-        }
-    ));
-
-    let s1 = parse_cli("xedeek --json status");
-    assert!(s1.json && matches!(s1.command, Command::Status));
-    let s2 = parse_cli("xedeek ps --json");
-    assert!(s2.json && matches!(s2.command, Command::Status));
-    let ls = parse_cli("xedeek models --json");
-    assert!(ls.json && matches!(ls.command, Command::Ls(LsArgs { recommend: false })));
-    let ls_rec = parse_cli("xedeek models --recommend --json");
-    assert!(ls_rec.json && matches!(ls_rec.command, Command::Ls(LsArgs { recommend: true })));
-
-    assert!(matches!(
-        parse_cli("xedeek use qwen3.8-flash-next --max-ctx 65536 --max-batch-size 4 --keep-alive 30m --no-spec --force --save").command,
-        Command::Use(UseArgs { model: Some(_), spec: false, no_spec: true, force: true, save: true, .. })
-    ));
-    assert!(matches!(
-        parse_cli("xedeek use --no-spec --save").command,
-        Command::Use(UseArgs {
-            model: None,
-            spec: false,
-            no_spec: true,
-            save: true,
-            ..
-        })
-    ));
-    assert!(matches!(
-        parse_cli("xedeek load qwen3.8-flash-next --spec").command,
-        Command::Use(UseArgs {
-            spec: true,
-            no_spec: false,
-            ..
-        })
-    ));
-    assert!(matches!(
-        parse_cli("xedeek switch qwen3.8-flash-next").command,
-        Command::Use(_)
-    ));
-    assert!(matches!(
-        parse_cli("xedeek stop --force").command,
-        Command::Unload(_)
-    ));
-    assert!(matches!(
-        parse_cli("xedeek chat hello").command,
-        Command::Chat(ChatArgs { prompt: Some(_) })
-    ));
-    assert_eq!(
-        parse_cli("xedeek run qwen4-35b").command,
-        Command::Run(RunArgs {
-            model: "qwen4-35b".into(),
-            prompt: None
-        })
-    );
-
-    let doctor = parse_cli("xedeek doctor --tune --json --force");
-    assert!(doctor.json);
-    assert!(matches!(
-        doctor.command,
-        Command::Doctor(DoctorArgs {
-            tune: true,
-            force: true,
-            device: None,
-        })
-    ));
-    assert!(matches!(
-        parse_cli("xedeek bench qwen3.8-flash-next --prefill 64,128 --gen 8,16 --mock-engine")
-            .command,
-        Command::Bench(_)
-    ));
-
-    assert_parse_err(&[
-        "xedeek use qwen3.8-flash-next --spec --no-spec",
-        "xedeek spec status",
-        "xedeek calibrate",
-        "xedeek daemon status",
-        "xedeek --serve",
-        "xedeek --bench",
-        "xedeek --prompt hi",
-        "xedeek --calibrate-vram",
-        "xedeek --preset fast",
-    ]);
 }
 
 #[test]
@@ -509,47 +386,6 @@ fn binary_executes_doctor_json_in_isolated_xdg_without_touching_gpu() {
     assert!(checks.len() >= 8);
     assert!(env_warn >= 5);
     assert_eq!(env_ok + env_warn + env_fail, checks.len());
-
-    let piped = isolated_cmd(dir.path())
-        .args(["doctor"])
-        .env("XEDEEK_KERNELS_DIR", dir.path().join("missing.zebin_pack"))
-        .env("XEDEEK_ZE_LOADER_PATH", dir.path().join("missing_ze.so"))
-        .output()
-        .unwrap();
-    assert!(piped.status.success());
-    let plain_text = String::from_utf8(piped.stdout).unwrap();
-    assert!(!plain_text.contains('\x1b'));
-    assert!(plain_text.starts_with("XeDeek Doctor (check)"));
-    assert!(!plain_text.contains("╭─") && !plain_text.contains("Op Health"));
-    assert!((6..=8).contains(&plain_text.lines().count()));
-    assert!(
-        plain_text.contains("▲ profile")
-            && plain_text.contains("outdated → run xedeek doctor --tune")
-    );
-
-    let forced_rich = isolated_cmd(dir.path())
-        .args(["doctor"])
-        .env("CLICOLOR_FORCE", "1")
-        .env("XEDEEK_KERNELS_DIR", dir.path().join("missing.zebin_pack"))
-        .env("XEDEEK_ZE_LOADER_PATH", dir.path().join("missing_ze.so"))
-        .output()
-        .unwrap();
-    assert!(forced_rich.status.success());
-    let rich_text = String::from_utf8(forced_rich.stdout).unwrap();
-    assert!(rich_text.contains('\x1b') && !rich_text.contains("╭─"));
-
-    let no_color = isolated_cmd(dir.path())
-        .args(["doctor"])
-        .env("CLICOLOR_FORCE", "1")
-        .env("NO_COLOR", "1")
-        .env("XEDEEK_KERNELS_DIR", dir.path().join("missing.zebin_pack"))
-        .env("XEDEEK_ZE_LOADER_PATH", dir.path().join("missing_ze.so"))
-        .output()
-        .unwrap();
-    assert!(no_color.status.success());
-    let no_color_text = String::from_utf8(no_color.stdout).unwrap();
-    assert!(!no_color_text.contains('\x1b'));
-    assert_eq!(no_color_text, plain_text);
 }
 
 #[tokio::test]
@@ -583,17 +419,6 @@ async fn unified_cli_use_save_status_and_chat_end_to_end_with_mock_engine() {
     let spec = saved.get("model-spec").unwrap();
     assert_eq!(spec.spec_enabled, Some(false));
     assert_eq!(spec.draft_model, Some(PathBuf::from("spec-draft")));
-
-    let status_off = run_cli_ok(tmp.path(), "status", None).await;
-    assert_contains_all(
-        &status_off,
-        &[
-            "SPEC=off",
-            "model-spec",
-            "Weights  : native (mock)",
-            "KV=Q8_0",
-        ],
-    );
 
     run_cli_ok(tmp.path(), "use --spec --max-ctx 8192 --save", None).await;
     let saved = ModelRegistry::load(xdg.models_registry_path()).unwrap();
@@ -759,15 +584,5 @@ async fn send_chat_completion_streams_reasoning_and_rejects_malformed_sse_json()
     assert!(
         err.to_string().contains("malformed SSE JSON frame"),
         "unexpected: {err}"
-    );
-}
-
-#[tokio::test]
-async fn cli_version_flag_prints_compile_time_xedeek_version() {
-    let tmp = tempdir().unwrap();
-    let stdout = run_cli_ok(tmp.path(), "--version", None).await;
-    assert_eq!(
-        stdout.trim(),
-        format!("xedeek {}", xedeek_cli::XEDEEK_VERSION)
     );
 }

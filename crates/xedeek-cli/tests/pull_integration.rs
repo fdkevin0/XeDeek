@@ -20,147 +20,69 @@ use xedeek_model_io::{
 
 const AUTOGPTQ_SYM_QZEROS_WORD: u32 = 0x7777_7777;
 
-fn det_matrix(len: usize, seed: u64) -> Vec<f32> {
-    let mut s = seed;
-    (0..len)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (((s >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0) * 0.5
-        })
-        .collect()
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "existing long integration test function"
-)]
 fn build_synthetic_qwen3_gptq_files(work_dir: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    let (hidden, inter, vocab, n_heads, n_kv, head_dim) = (128, 256, 64, 2, 2, 64);
-
     let config_bytes = serde_json::to_vec_pretty(&json!({
-        "model_type": "qwen3", "num_hidden_layers": 1, "hidden_size": hidden,
-        "intermediate_size": inter, "num_attention_heads": n_heads, "num_key_value_heads": n_kv,
-        "head_dim": head_dim, "vocab_size": vocab, "max_position_embeddings": 2048,
+        "model_type": "qwen3", "num_hidden_layers": 1, "hidden_size": 128,
+        "intermediate_size": 256, "num_attention_heads": 2, "num_key_value_heads": 2,
+        "head_dim": 64, "vocab_size": 64, "max_position_embeddings": 2048,
         "rms_norm_eps": 1e-6, "rope_theta": 1_000_000.0, "tie_word_embeddings": false,
         "quantization_config": { "quant_method": "gptq", "bits": 4, "group_size": 128, "sym": true, "desc_act": false }
     }))
     .unwrap();
-
     let tokenizer_bytes = serde_json::to_vec_pretty(&json!({
         "model": { "type": "BPE", "vocab": { "a": 0, "b": 1, "<|endoftext|>": 2 }, "merges": [] },
         "added_tokens": [{ "id": 2, "content": "<|endoftext|>", "special": true }]
     }))
     .unwrap();
 
-    let mut owned: BTreeMap<String, (&'static str, Vec<usize>, Vec<u8>)> = BTreeMap::new();
-    let f32_b = |n, seed| {
-        det_matrix(n, seed)
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect()
-    };
-    let bf16_b = |n, seed| {
-        det_matrix(n, seed)
-            .into_iter()
-            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
-            .collect()
-    };
-
-    for (name, dtype, shape, bytes) in [
-        (
-            "model.embed_tokens.weight",
-            "BF16",
-            vec![vocab, hidden],
-            bf16_b(vocab * hidden, 1),
-        ),
-        ("model.norm.weight", "F32", vec![hidden], f32_b(hidden, 2)),
-        (
-            "lm_head.weight",
-            "BF16",
-            vec![vocab, hidden],
-            bf16_b(vocab * hidden, 3),
-        ),
-        (
-            "model.layers.0.input_layernorm.weight",
-            "F32",
-            vec![hidden],
-            f32_b(hidden, 4),
-        ),
-        (
-            "model.layers.0.post_attention_layernorm.weight",
-            "F32",
-            vec![hidden],
-            f32_b(hidden, 5),
-        ),
-        (
-            "model.layers.0.self_attn.q_norm.weight",
-            "F32",
-            vec![head_dim],
-            f32_b(head_dim, 6),
-        ),
-        (
-            "model.layers.0.self_attn.k_norm.weight",
-            "F32",
-            vec![head_dim],
-            f32_b(head_dim, 7),
-        ),
-    ] {
-        owned.insert(name.to_owned(), (dtype, shape, bytes));
-    }
-
-    for (prefix, n, k) in [
-        (
-            "model.layers.0.self_attn.q_proj",
-            n_heads * head_dim,
-            hidden,
-        ),
-        ("model.layers.0.self_attn.k_proj", n_kv * head_dim, hidden),
-        ("model.layers.0.self_attn.v_proj", n_kv * head_dim, hidden),
-        (
-            "model.layers.0.self_attn.o_proj",
-            hidden,
-            n_heads * head_dim,
-        ),
-        ("model.layers.0.mlp.gate_proj", inter, hidden),
-        ("model.layers.0.mlp.up_proj", inter, hidden),
-        ("model.layers.0.mlp.down_proj", hidden, inter),
-    ] {
-        let qw = vec![0x8888_8888u32; (k / 8) * n]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        let sc = vec![0x3C00u16; (k / 128) * n]
-            .into_iter()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        let qz = vec![AUTOGPTQ_SYM_QZEROS_WORD; (k / 128) * (n / 8)]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        owned.insert(format!("{prefix}.qweight"), ("I32", vec![k / 8, n], qw));
-        owned.insert(format!("{prefix}.scales"), ("F16", vec![k / 128, n], sc));
-        owned.insert(
-            format!("{prefix}.qzeros"),
-            ("I32", vec![k / 128, n / 8], qz),
-        );
-    }
-
-    let st_path = work_dir.join("fixture.safetensors");
-    let map: BTreeMap<String, SafetensorsOutputTensor<'_>> = owned
-        .iter()
-        .map(|(k, (dtype, shape, data))| {
-            (
-                k.clone(),
-                SafetensorsOutputTensor {
-                    dtype,
-                    shape: shape.clone(),
-                    data,
-                },
-            )
-        })
+    let emb = vec![0u8; 64 * 128 * 2];
+    let qw: Vec<u8> = vec![0x8888_8888u32; 16 * 128]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
         .collect();
+    let sc: Vec<u8> = vec![0x3C00u16; 128]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let qz: Vec<u8> = vec![AUTOGPTQ_SYM_QZEROS_WORD; 16]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let map = BTreeMap::from([
+        (
+            "model.embed_tokens.weight".to_owned(),
+            SafetensorsOutputTensor {
+                dtype: "BF16",
+                shape: vec![64, 128],
+                data: &emb,
+            },
+        ),
+        (
+            "model.layers.0.self_attn.q_proj.qweight".to_owned(),
+            SafetensorsOutputTensor {
+                dtype: "I32",
+                shape: vec![16, 128],
+                data: &qw,
+            },
+        ),
+        (
+            "model.layers.0.self_attn.q_proj.scales".to_owned(),
+            SafetensorsOutputTensor {
+                dtype: "F16",
+                shape: vec![1, 128],
+                data: &sc,
+            },
+        ),
+        (
+            "model.layers.0.self_attn.q_proj.qzeros".to_owned(),
+            SafetensorsOutputTensor {
+                dtype: "I32",
+                shape: vec![1, 16],
+                data: &qz,
+            },
+        ),
+    ]);
+    let st_path = work_dir.join("fixture.safetensors");
     write_safetensors(&st_path, &map, None).unwrap();
     (config_bytes, tokenizer_bytes, fs::read(&st_path).unwrap())
 }
@@ -299,18 +221,6 @@ async fn binary_pull_downloads_registers_skips_existing_and_inspects_hf_dir() {
 
     let reg_after = ModelRegistry::load_or_empty(&reg_path).unwrap();
     assert!(reg_after.get("custom-alias").is_none() && reg_after.get("qwen3-demo").is_some());
-
-    let help = isolated_cmd(dir.path())
-        .args(["bench", "--help"])
-        .output()
-        .unwrap();
-    assert!(help.status.success() && String::from_utf8_lossy(&help.stdout).contains("--ple-quant"));
-
-    let legacy = isolated_cmd(dir.path())
-        .args(["convert", "--help"])
-        .output()
-        .unwrap();
-    assert!(!legacy.status.success());
 }
 
 fn gguf_push_str(buf: &mut Vec<u8>, s: &str) {

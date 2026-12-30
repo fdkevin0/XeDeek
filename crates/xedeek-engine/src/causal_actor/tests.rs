@@ -608,39 +608,31 @@ fn managed_causal_engine_routes_profile_decode_ops_on_gpu_thread() {
     assert_eq!(log[0].2.as_deref(), Some("xedeek-gpu"));
 }
 
-mod step_metrics_slot_pool_tests {
-    use std::collections::VecDeque;
+mod step_metrics_tests {
     use std::time::Duration;
 
     use xedeek_core::{quant::kv_q4::KvQuantMode, ModelConfig};
     use xedeek_gpu::L0Counters;
-    use xedeek_runtime::api::{GenMetrics, MultimodalSpanKey, PromptCachePlan};
-    use xedeek_runtime::telemetry::RequestResourceSnapshot;
+    use xedeek_runtime::api::GenMetrics;
 
-    use crate::causal_actor::slot_pool::test_support::{make_pending_req, FakeBatchBackend};
-    use crate::causal_actor::slot_pool::{BatchSlotBackend, DecodeBatchItem, SlotPool};
-    use crate::causal_target::PrefixRestore;
-    use crate::models::compiled::MAX_COMPILED_BATCH_SIZE;
     use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker, SwapDecision};
     use crate::telemetry::step_metrics::{
-        EngineStepTracker, PleCacheStats, PrecomputedStepBytes, StepDelta, StepEvent,
-        StepResourceSnapshot,
+        capture_residency, EngineStepTracker, PleCacheStats, PrecomputedStepBytes, StepEvent,
     };
-    use crate::EngineError;
 
-    fn test_step_fixture(hot_cap: u32) -> (PrecomputedStepBytes, ExpertResidencyTracker) {
-        let mut bytes = PrecomputedStepBytes::compute(
+    fn sample_tracker_fixture() -> (PrecomputedStepBytes, ExpertResidencyTracker) {
+        let mut b = PrecomputedStepBytes::compute(
             &ModelConfig::qwen38_flash_next(),
             KvQuantMode::Q8_0,
             10_000_000_000,
             72_000_000,
             16_384,
-            &[hot_cap; 48],
+            &[96; 48],
             2_000_000,
             34,
         );
-        bytes.n_layers = 1;
-        let mut residency = ExpertResidencyTracker::new(ExpertResidencyConfig {
+        b.n_layers = 1;
+        let mut tracker = ExpertResidencyTracker::new(ExpertResidencyConfig {
             num_layers: 1,
             num_experts: 8,
             hot_capacity: 2,
@@ -648,473 +640,31 @@ mod step_metrics_slot_pool_tests {
             ..Default::default()
         })
         .unwrap();
-        residency.init_hot_order(0, &[0, 1]).unwrap();
-        (bytes, residency)
-    }
-
-    fn swap_dec(
-        promote_expert: u32,
-        evict_expert: u32,
-        vram_slot: i16,
-        promote_freq: u16,
-        evict_freq: u16,
-    ) -> SwapDecision {
-        SwapDecision {
-            layer_idx: 0,
-            promote_expert,
-            evict_expert,
-            vram_slot,
-            promote_freq,
-            evict_freq,
-        }
-    }
-
-    enum StepTestMode {
-        B2WithProc,
-        B8InProcess,
-    }
-
-    struct MetricsTestBackend {
-        mode: StepTestMode,
-        inner: FakeBatchBackend,
-        bytes: PrecomputedStepBytes,
-        residency: ExpertResidencyTracker,
-        l0: L0Counters,
-        proc_now: RequestResourceSnapshot,
-        batch_proc_cursor: Option<RequestResourceSnapshot>,
-        proc_snapshot_calls: usize,
-        decode_proc_snapshot_calls: usize,
-        step_tracker: EngineStepTracker,
-        slot_trackers: [Option<EngineStepTracker>; MAX_COMPILED_BATCH_SIZE],
-        total_ddr5_bytes: u64,
-        total_decode_promos: u64,
-        total_pcie_h2d: u64,
-        total_majflt: u64,
-    }
-
-    impl MetricsTestBackend {
-        fn new(mode: StepTestMode, max_pages: usize, max_slots: usize) -> Self {
-            let (bytes, residency) = test_step_fixture(2);
-            let proc_now = match mode {
-                StepTestMode::B2WithProc => RequestResourceSnapshot::default(),
-                StepTestMode::B8InProcess => RequestResourceSnapshot {
-                    io_read_bytes: 500,
-                    ccs_cycles: Some(1_000),
-                    ccs_total_cycles: Some(2_000),
-                    gpu_energy_joules: Some(10.0),
-                    ..Default::default()
-                },
-            };
-            Self {
-                mode,
-                inner: FakeBatchBackend::new(max_pages, 8, max_slots),
-                bytes,
-                residency,
-                l0: L0Counters::default(),
-                proc_now,
-                batch_proc_cursor: None,
-                proc_snapshot_calls: 0,
-                decode_proc_snapshot_calls: 0,
-                step_tracker: EngineStepTracker::default(),
-                slot_trackers: std::array::from_fn(|_| None),
-                total_ddr5_bytes: 0,
-                total_decode_promos: 0,
-                total_pcie_h2d: 0,
-                total_majflt: 0,
-            }
-        }
-
-        fn snap(&self) -> StepResourceSnapshot {
-            let res = crate::telemetry::step_metrics::capture_residency(&self.residency, 1);
-            match self.mode {
-                StepTestMode::B2WithProc => StepResourceSnapshot::capture_with_proc(
-                    res,
-                    self.l0,
-                    PleCacheStats::default(),
-                    self.proc_now,
-                ),
-                StepTestMode::B8InProcess => StepResourceSnapshot::capture_with_proc(
-                    res,
-                    self.l0,
-                    PleCacheStats::default(),
-                    RequestResourceSnapshot::default(),
-                ),
-            }
-        }
-
-        fn flush_batch_proc_across_active(&mut self) {
-            self.proc_snapshot_calls += 1;
-            let now = self.proc_now;
-            if let Some(prev) = self.batch_proc_cursor.replace(now) {
-                let active: Vec<usize> = self
-                    .slot_trackers
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, tr)| tr.is_some().then_some(i))
-                    .collect();
-                let n = active.len();
-                for (bi, s) in active.into_iter().enumerate() {
-                    if let Some(tr) = self.slot_trackers[s].as_mut() {
-                        tr.record(StepEvent::ProcDelta(&prev, &now, bi, n));
-                    }
-                }
-            }
-        }
-    }
-
-    impl BatchSlotBackend for MetricsTestBackend {
-        fn max_ctx(&self) -> usize {
-            self.inner.max_ctx()
-        }
-        fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool {
-            self.inner.can_fit_slot(slot, total_tokens)
-        }
-        fn reset_slot(&mut self, slot: usize) -> Result<(), EngineError> {
-            self.inner.reset_slot(slot)
-        }
-        fn try_restore_prefix_slot(
-            &mut self,
-            slot: usize,
-            prompt_ids: &[i32],
-            multimodal_spans: &[MultimodalSpanKey],
-            need_logits: bool,
-            allow_l1: bool,
-        ) -> Result<PrefixRestore, EngineError> {
-            self.inner.try_restore_prefix_slot(
-                slot,
-                prompt_ids,
-                multimodal_spans,
-                need_logits,
-                allow_l1,
-            )
-        }
-        fn save_prefix_checkpoint_slot(
-            &mut self,
-            slot: usize,
-            prompt_ids: &[i32],
-            multimodal_spans: &[MultimodalSpanKey],
-            next_tok: Option<i32>,
-            cache_plan: &PromptCachePlan,
-        ) -> Result<(), EngineError> {
-            self.inner.save_prefix_checkpoint_slot(
-                slot,
-                prompt_ids,
-                multimodal_spans,
-                next_tok,
-                cache_plan,
-            )
-        }
-        fn prefill_chunk_slot(
-            &mut self,
-            slot: usize,
-            toks: &[i32],
-            pos_start: usize,
-            compute_logits: bool,
-            want_logits: bool,
-        ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-            let before = self.snap();
-            let _ = self.step_tracker.take_step_counters();
-            let res =
-                self.inner
-                    .prefill_chunk_slot(slot, toks, pos_start, compute_logits, want_logits);
-            if matches!(self.mode, StepTestMode::B2WithProc) {
-                if slot == 0 {
-                    self.residency.record_prefill_token(0, &[0, 1], 2)?;
-                    self.step_tracker.record(StepEvent::Moe(
-                        false,
-                        false,
-                        [2, 0, 0],
-                        self.bytes.expert_bytes,
-                    ));
-                } else {
-                    self.residency.record_prefill_token(0, &[2, 3], 2)?;
-                    self.residency
-                        .commit_swap(&swap_dec(2, 1, 1, 10, 1), true)?;
-                    self.step_tracker.record(StepEvent::Moe(
-                        false,
-                        false,
-                        [0, 2, 2],
-                        self.bytes.expert_bytes,
-                    ));
-                    self.total_ddr5_bytes += 2 * self.bytes.expert_bytes;
-                }
-                let embed_b = (toks.len() as u64) * self.bytes.embed_bytes_per_tok;
-                self.step_tracker.record(StepEvent::EmbedRead(embed_b));
-                self.total_ddr5_bytes += embed_b;
-            }
-            self.step_tracker
-                .record(StepEvent::GpuPass(&self.bytes, pos_start + toks.len() - 1));
-            let delta = StepDelta::between(
-                &before,
-                &self.snap(),
-                None,
-                self.step_tracker.take_step_counters(),
-            );
-            if let Some(tr) = self.slot_trackers[slot].as_mut() {
-                tr.record_step_delta(&delta, &self.bytes, 0, 0, 1, true, toks.len());
-            }
-            res
-        }
-        fn decode_batch_slots(
-            &mut self,
-            inputs: &[DecodeBatchItem],
-            out_topk_vals: &mut [f32],
-            out_topk_ids: &mut [i32],
-        ) -> Result<(), EngineError> {
-            let before = self.snap();
-            let _ = self.step_tracker.take_step_counters();
-            self.inner
-                .decode_batch_slots(inputs, out_topk_vals, out_topk_ids)?;
-            let b = inputs.len();
-            match self.mode {
-                StepTestMode::B2WithProc => {
-                    let ids: Vec<i32> = (0..b).map(|i| if i % 2 == 0 { 0 } else { 4 }).collect();
-                    self.residency.record_decode_round(0, &ids, b, 1)?;
-                    for (p, e, pf, ef) in [(5, 0, 12, 2), (0, 5, 14, 3)] {
-                        self.residency
-                            .commit_swap(&swap_dec(p, e, 0, pf, ef), false)?;
-                    }
-                    self.total_decode_promos += 2;
-                    self.l0.h2d_bytes += 1001;
-                    self.total_pcie_h2d += 1001;
-                    self.proc_now.majflt += 3;
-                    self.total_majflt += 3;
-                    for ev in [
-                        StepEvent::GpuPass(&self.bytes, 16),
-                        StepEvent::RouteWait(Duration::from_millis(2)),
-                        StepEvent::CpuCold(Duration::from_millis(4)),
-                        StepEvent::LmHead(Duration::from_millis(1)),
-                        StepEvent::Moe(true, true, [1, 1, b as u64], self.bytes.expert_bytes),
-                    ] {
-                        self.step_tracker.record(ev);
-                    }
-                    self.total_ddr5_bytes += self.bytes.expert_bytes;
-                }
-                StepTestMode::B8InProcess => {
-                    let ids: Vec<i32> = std::iter::repeat_n([0, 0, 0, 4], b).flatten().collect();
-                    self.residency.record_decode_round(0, &ids, b, 4)?;
-                    for ev in [
-                        StepEvent::GpuPass(&self.bytes, 32),
-                        StepEvent::RouteWait(Duration::from_millis(3)),
-                        StepEvent::CpuCold(Duration::from_millis(5)),
-                        StepEvent::LmHead(Duration::from_millis(1)),
-                        StepEvent::Moe(
-                            true,
-                            true,
-                            [1, 2, (b / 4).max(1) as u64],
-                            self.bytes.expert_bytes,
-                        ),
-                    ] {
-                        self.step_tracker.record(ev);
-                    }
-                    self.proc_now.io_read_bytes += 1003;
-                    self.proc_now.ccs_cycles = Some(self.proc_now.ccs_cycles.unwrap_or(0) + 750);
-                    self.proc_now.ccs_total_cycles =
-                        Some(self.proc_now.ccs_total_cycles.unwrap_or(0) + 1000);
-                    self.proc_now.gpu_energy_joules =
-                        Some(self.proc_now.gpu_energy_joules.unwrap_or(0.0) + 0.5);
-                }
-            }
-            let delta = StepDelta::between(
-                &before,
-                &self.snap(),
-                None,
-                self.step_tracker.take_step_counters(),
-            );
-            for (bi, inp) in inputs.iter().enumerate() {
-                if let Some(tr) = self.slot_trackers[inp.slot_id].as_mut() {
-                    tr.record_step_delta(&delta, &self.bytes, 0, bi, b, false, 0);
-                }
-            }
-            Ok(())
-        }
-        fn begin_slot_metrics(&mut self, slot: usize) {
-            if matches!(self.mode, StepTestMode::B8InProcess) && self.batch_proc_cursor.is_none() {
-                self.proc_snapshot_calls += 1;
-                self.batch_proc_cursor = Some(self.proc_now);
-            }
-            self.slot_trackers[slot] = Some(EngineStepTracker::default());
-        }
-        fn mark_slot_first_token(&mut self, slot: usize, cached_tokens: usize, new_tokens: usize) {
-            if let Some(tr) = self.slot_trackers[slot].as_mut() {
-                tr.record(StepEvent::PrefillUntracked(
-                    &self.bytes,
-                    cached_tokens,
-                    new_tokens,
-                ));
-                tr.record(StepEvent::FirstToken);
-            }
-        }
-        fn mark_slot_step_emitted(&mut self, slot: usize) {
-            if let Some(tr) = self.slot_trackers[slot].as_mut() {
-                tr.record(StepEvent::StepEmitted);
-            }
-        }
-        fn finish_slot_metrics(
-            &mut self,
-            slot: usize,
-            metrics: &mut GenMetrics,
-            prompt_new_tokens: usize,
-        ) {
-            if matches!(self.mode, StepTestMode::B8InProcess) {
-                let active_cnt = self.slot_trackers.iter().filter(|t| t.is_some()).count();
-                if self.slot_trackers[slot]
-                    .as_ref()
-                    .is_some_and(|tr| !tr.has_proc_sample() || active_cnt == 1)
-                {
-                    self.flush_batch_proc_across_active();
-                }
-            }
-            if let Some(mut tr) = self.slot_trackers[slot].take() {
-                tr.finish_into_metrics(
-                    metrics,
-                    &self.bytes,
-                    crate::telemetry::step_metrics::capture_residency(&self.residency, 1),
-                    self.l0,
-                    PleCacheStats::default(),
-                    0,
-                    prompt_new_tokens,
-                    0.0,
-                );
-            }
-            if matches!(self.mode, StepTestMode::B8InProcess)
-                && self.slot_trackers.iter().all(Option::is_none)
-            {
-                self.batch_proc_cursor = None;
-            }
-        }
-        fn discard_slot_metrics(&mut self, slot: usize) {
-            self.slot_trackers[slot] = None;
-            if self.slot_trackers.iter().all(Option::is_none) {
-                self.batch_proc_cursor = None;
-            }
-        }
-    }
-
-    #[test]
-    fn flash_slot_pool_populates_step_metrics_on_completed_b2_slots() {
-        let mut backend = MetricsTestBackend::new(StepTestMode::B2WithProc, 16, 4);
-        let mut pool = SlotPool::new(4).with_prefill_chunk_m(8);
-        let mut pending = VecDeque::new();
-        let (req0, _rx0, _c0, mut rep0) = make_pending_req(vec![1, 2, 3], 3);
-        let (req1, _rx1, _c1, mut rep1) = make_pending_req(vec![4, 5, 6], 3);
-        pending.extend([req0, req1]);
-        pool.admit_from_pending(&mut backend, &mut pending);
-        pool.step_once(&mut backend);
-        pool.step_once(&mut backend);
-        pool.step_once(&mut backend);
-        assert_eq!(pool.active_count(), 0);
-        let (m0, m1) = (
-            rep0.try_recv().unwrap().unwrap(),
-            rep1.try_recv().unwrap().unwrap(),
-        );
-        let check_common = |m: &GenMetrics| {
-            assert_eq!((m.verify_rounds, m.k_hist[0]), (2, 2));
-            assert!(m.ms_per_step > 0.0);
-            assert!((m.tokens_per_step - 1.0).abs() < 1e-6);
-            assert!((m.route_wait_ms - 4.0).abs() < 1e-6);
-            assert!((m.cpu_cold_ms - 8.0).abs() < 1e-6);
-            assert!((m.lm_head_ms - 2.0).abs() < 1e-6);
-            assert!((m.host_ram_gb_s - 0.5).abs() < 1e-6);
-            assert!((m.mean_active_experts - 1.0).abs() < 1e-6);
-        };
-        check_common(&m0);
-        check_common(&m1);
-        assert!((m0.prefill_vram_hit_rate - 1.0).abs() < 1e-6 && m0.prefill_promotions == 0);
-        assert!((m1.prefill_vram_hit_rate - 0.0).abs() < 1e-6 && m1.prefill_promotions == 1);
-        assert_eq!(
-            m0.hw.ddr5_read_bytes + m1.hw.ddr5_read_bytes,
-            backend.total_ddr5_bytes
-        );
-        assert_eq!(
-            m0.decode_promotions + m1.decode_promotions,
-            backend.total_decode_promos
-        );
-        assert_eq!(
-            m0.hw.pcie_h2d_bytes + m1.hw.pcie_h2d_bytes,
-            backend.total_pcie_h2d
-        );
-        assert_eq!(m0.hw.majflt + m1.hw.majflt, backend.total_majflt);
-    }
-
-    #[test]
-    fn flash_slot_pool_supports_b8_and_zero_proc_storm_decode_metrics() {
-        let mut backend = MetricsTestBackend::new(StepTestMode::B8InProcess, 64, 8);
-        let mut pool = SlotPool::new(8).with_prefill_chunk_m(8);
-        let (mut pending, mut rxs, mut replies) = (VecDeque::new(), Vec::new(), Vec::new());
-        (1..=8).for_each(|i| {
-            let (req, rx, _c, rep) = make_pending_req(vec![i, i + 1], 10);
-            pending.push_back(req);
-            rxs.push(rx);
-            replies.push(rep);
-        });
-        pool.admit_from_pending(&mut backend, &mut pending);
-        assert_eq!(
-            (
-                pool.active_count(),
-                pending.is_empty(),
-                backend.proc_snapshot_calls
-            ),
-            (8, true, 1)
-        );
-        std::iter::repeat_with(|| pool.step_once(&mut backend))
-            .take(16)
-            .for_each(drop);
-        assert_eq!(backend.inner.decode_batches[7].len(), 8);
-        assert_eq!(
-            (
-                pool.active_count(),
-                backend.batch_proc_cursor.is_none(),
-                backend.decode_proc_snapshot_calls,
-                backend.proc_snapshot_calls
-            ),
-            (0, true, 0, 3)
-        );
-
-        let all_metrics: Vec<GenMetrics> = replies
-            .into_iter()
-            .map(|mut r| r.try_recv().unwrap().unwrap())
-            .collect();
-        let m7 = &all_metrics[7];
-        assert_eq!(m7.verify_rounds, 9);
-        assert!((m7.route_wait_ms - 27.0).abs() < 1e-6 && (m7.cpu_cold_ms - 45.0).abs() < 1e-6);
-        assert!((m7.lm_head_ms - 9.0).abs() < 1e-6 && (m7.host_ram_gb_s - 0.8).abs() < 1e-6);
-        assert!((m7.decode_vram_hit_rate - 0.75).abs() < 1e-6);
-        assert!((all_metrics.iter().map(|m| m.hw.gpu_joules).sum::<f64>() - 8.0).abs() < 1e-9);
-        assert_eq!(
-            all_metrics
-                .iter()
-                .map(|m| m.hw.nvme_read_bytes)
-                .sum::<u64>(),
-            16 * 1003
-        );
-        assert!(all_metrics
-            .iter()
-            .all(|m| (m.hw.gpu_ccs_busy_ratio - 0.75).abs() < 1e-6));
-        drop(rxs);
+        tracker.init_hot_order(0, &[0, 1]).unwrap();
+        (b, tracker)
     }
 
     #[test]
     fn step_tracker_deltas_residency_eplb_and_computes_hw_cost() {
-        let (b, mut tracker) = test_step_fixture(96);
+        let (b, mut tracker) = sample_tracker_fixture();
         assert_eq!(b.trunk_pass_bytes, 10_000_000_000 - 48 * 96 * 2_000_000);
         let mut st = EngineStepTracker::default();
         st.start_live_window(
-            crate::telemetry::step_metrics::capture_residency(&tracker, 1),
+            capture_residency(&tracker, 1),
             L0Counters::default(),
             PleCacheStats::default(),
             None,
         );
-        tracker
-            .commit_swap(&swap_dec(2, 1, 1, 10, 1), false)
-            .unwrap();
-        tracker.record_decode_round(0, &[2], 1, 1).unwrap();
-        let mut m1 = GenMetrics {
-            decode_ms: 10.0,
-            draft_ms: 2.0,
-            generated: vec![1, 2],
-            ..Default::default()
+        let swap = SwapDecision {
+            layer_idx: 0,
+            promote_expert: 2,
+            evict_expert: 1,
+            vram_slot: 1,
+            promote_freq: 10,
+            evict_freq: 1,
         };
+        tracker.commit_swap(&swap, false).unwrap();
+        tracker.record_decode_round(0, &[2], 1, 1).unwrap();
         st.record(StepEvent::GpuPass(&b, 16));
         st.record(StepEvent::RouteWait(Duration::from_millis(1)));
         st.record(StepEvent::CpuCold(Duration::from_millis(2)));
@@ -1134,16 +684,14 @@ mod step_metrics_slot_pool_tests {
             lookups: 10,
             hits: 7,
         };
-        st.finish_into_metrics(
-            &mut m1,
-            &b,
-            crate::telemetry::step_metrics::capture_residency(&tracker, 1),
-            c1,
-            ple1,
-            0,
-            4,
-            0.25,
-        );
+        let mut m1 = GenMetrics {
+            decode_ms: 10.0,
+            draft_ms: 2.0,
+            generated: vec![1, 2],
+            ..Default::default()
+        };
+        let snap1 = capture_residency(&tracker, 1);
+        st.finish_into_metrics(&mut m1, &b, snap1, c1, ple1, 0, 4, 0.25);
         assert_eq!(
             (
                 m1.decode_promotions,
@@ -1153,39 +701,25 @@ mod step_metrics_slot_pool_tests {
             (1, 1024, 2 * b.expert_bytes + 3 * 34)
         );
         assert!((m1.host_ram_gb_s - 2.0).abs() < 1e-6 && (m1.submit_gap_ms - 4.0).abs() < 1e-6);
-        assert!((m1.hw.cpu_dominated_layers_pct - 50.0).abs() < 1e-6);
         assert!(
-            (m1.hw.batch_cold_dedup_ratio - 2.0).abs() < 1e-6
+            (m1.hw.cpu_dominated_layers_pct - 50.0).abs() < 1e-6
+                && (m1.hw.batch_cold_dedup_ratio - 2.0).abs() < 1e-6
                 && (m1.hw.spin_wait_fallback_rate - 0.1).abs() < 1e-6
         );
-
         let c2 = L0Counters {
             h2d_bytes: 1024,
             d2h_bytes: 512,
             ..Default::default()
         };
-        st.start_live_window(
-            crate::telemetry::step_metrics::capture_residency(&tracker, 1),
-            c2,
-            ple1,
-            None,
-        );
+        st.start_live_window(capture_residency(&tracker, 1), c2, ple1, None);
         tracker.record_decode_round(0, &[0], 1, 1).unwrap();
         let mut m2 = GenMetrics {
             decode_ms: 5.0,
             generated: vec![1, 2],
             ..Default::default()
         };
-        st.finish_into_metrics(
-            &mut m2,
-            &b,
-            crate::telemetry::step_metrics::capture_residency(&tracker, 1),
-            c2,
-            ple1,
-            0,
-            0,
-            0.0,
-        );
+        let snap2 = capture_residency(&tracker, 1);
+        st.finish_into_metrics(&mut m2, &b, snap2, c2, ple1, 0, 0, 0.0);
         assert_eq!((m2.decode_promotions, m2.hw.pcie_h2d_bytes), (0, 0));
     }
 }

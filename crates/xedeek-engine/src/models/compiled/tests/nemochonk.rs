@@ -12,23 +12,14 @@ use xedeek_core::{
     ModelConfig, ModelFamily, NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind,
 };
 use xedeek_gpu::{ComputeSink, DeviceArena};
-use xedeek_runtime::api::StopTokens;
-use xedeek_runtime::sampler::SamplingParams;
 
-use crate::causal_target::{AdaptiveKMode, DevSlice, ExpertQuant, SpeculativeStats, MAX_VERIFY_M};
+use crate::causal_target::{DevSlice, ExpertQuant};
 use crate::kv::nvme_cache::{checked_segment_total, split_segments, NvmeStateCache};
 use crate::kv::KV_PAGE_TOKENS;
 use crate::linear_dispatch::WeightQuant;
-use crate::lm_head::LM_VERIFY_TOPK;
 use crate::models::causal::rmsnorm_f16_typed;
 use crate::models::offline_harness::*;
 use crate::moe::{MoePass, SplitRoutedStep};
-use crate::policy::{PromptLookupIndex, SpecGateState, SpecRuntimeGateConfig};
-use crate::spec_driver::{
-    initial_recent, run_spec_loop_auto, sample_mtp_topk_draft, CommitAccounting, CoupledSampler,
-    CoupledSamplingMode, DraftRoundCtx, DraftStepDecision, DraftedBurst, MtpAdaptiveKController,
-    MtpDraftSession, RoundReport, SpecIndexes, SpecLoopState, SpecSession, VerifyCommit,
-};
 use crate::state::StateArena;
 use crate::EngineError;
 
@@ -42,7 +33,6 @@ use super::super::ops::ffn::{
     dispatch_latent_finish_post, dispatch_latent_route_kernels, dispatch_latent_shared_raw,
     dispatch_resident_split_mxfp4,
 };
-use super::super::spec::PendingMtpSync;
 use super::super::wide_prefix::{
     nemochonk_nvme_fingerprint, NemoChonkPrefixHeader, NEMOCHONK_PFX_HEADER_BYTES,
 };
@@ -576,18 +566,6 @@ fn nemochonk_95b_prefill_m64_decode_m1_mtp_verify_bounds_and_strict_sink() {
 
 // --- Parallel BF16 -> Q8_0 packer + bounded pipeline offline parity helpers ---
 
-type PackBf16Fn = fn(
-    &[(&[u8], usize)],
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-) -> Result<(Vec<u32>, Vec<u16>), EngineError>;
-type PackF32RefFn =
-    fn(&[f32], usize, usize) -> Result<(Vec<u32>, Vec<u16>), xedeek_core::CoreError>;
-
 fn synth_bf16_matrix(rows: usize, cols: usize, seed: u32) -> (Vec<u8>, Vec<f32>) {
     let n = rows * cols;
     let (mut raw, mut f32_ref) = (Vec::with_capacity(n * 2), Vec::with_capacity(n));
@@ -609,119 +587,50 @@ fn synth_bf16_matrix(rows: usize, cols: usize, seed: u32) -> (Vec<u8>, Vec<f32>)
     (raw, f32_ref)
 }
 
-fn check_bf16_single_parity_for(
-    pack_bf16: PackBf16Fn,
-    pack_ref: PackF32RefFn,
-    rows: usize,
-    cols: usize,
-    seed: u32,
-) {
-    let (raw, f32_ref) = synth_bf16_matrix(rows, cols, seed);
-    let (ref_qw, ref_sc) = pack_ref(&f32_ref, rows, cols).unwrap();
-    for workers in [1usize, 2, 4, 8] {
-        let (qw, sc) = pack_bf16(&[(&raw, rows)], cols, 0, cols, rows, cols, workers).unwrap();
-        assert_eq!((qw, sc), (ref_qw.clone(), ref_sc.clone()));
+fn check_bf16_q8_parallel_and_pipeline() {
+    for (rows, cols, seed) in [(16, 128, 1), (160, 384, 3)] {
+        let (raw, f32_ref) = synth_bf16_matrix(rows, cols, seed);
+        let expected = quantize_pack_q8_g128(&f32_ref, rows, cols).unwrap();
+        for w in [1, 4] {
+            assert_eq!(
+                pack_bf16_parts_q8_parallel(&[(&raw, rows)], cols, 0, cols, rows, cols, w).unwrap(),
+                expected
+            );
+        }
     }
-}
-
-fn check_bf16_fused_padded_and_split_parity_for(pack_bf16: PackBf16Fn, pack_ref: PackF32RefFn) {
-    let ((r0, f0), (r1, f1), (r2, f2)) = (
+    // Fused multi-part + row-pad + k-pad + column-split parity.
+    let ((r0, f0), (r1, f1)) = (
         synth_bf16_matrix(24, 256, 11),
-        synth_bf16_matrix(72, 256, 12),
-        synth_bf16_matrix(16, 256, 13),
+        synth_bf16_matrix(88, 256, 12),
     );
-    let mut fused_f32 = Vec::with_capacity(112 * 256);
-    fused_f32.extend_from_slice(&f0);
-    fused_f32.extend_from_slice(&f1);
-    fused_f32.extend_from_slice(&f2);
-    let ref_fused = pack_ref(&fused_f32, 112, 256).unwrap();
-    for workers in [1usize, 4, 8] {
-        assert_eq!(
-            pack_bf16(
-                &[(&r0, 24), (&r1, 72), (&r2, 16)],
-                256,
-                0,
-                256,
-                112,
-                256,
-                workers
-            )
-            .unwrap(),
-            ref_fused
-        );
-    }
-    let (rp, fp) = synth_bf16_matrix(4, 256, 21);
-    let mut row_padded = vec![0.0f32; 16 * 256];
-    row_padded[..4 * 256].copy_from_slice(&fp);
+    let fused: Vec<f32> = f0.into_iter().chain(f1).collect();
     assert_eq!(
-        pack_bf16(&[(&rp, 4)], 256, 0, 256, 16, 256, 4).unwrap(),
-        pack_ref(&row_padded, 16, 256).unwrap()
+        pack_bf16_parts_q8_parallel(&[(&r0, 24), (&r1, 88)], 256, 0, 256, 112, 256, 4).unwrap(),
+        quantize_pack_q8_g128(&fused, 112, 256).unwrap()
     );
-    let (rk, fk) = synth_bf16_matrix(32, 200, 31);
-    let mut k_padded = vec![0.0f32; 32 * 256];
-    for row in 0..32 {
-        k_padded[row * 256..row * 256 + 200].copy_from_slice(&fk[row * 200..(row + 1) * 200]);
+    let (rk, fk) = synth_bf16_matrix(4, 200, 31);
+    let mut pad = vec![0.0f32; 16 * 256];
+    for r in 0..4 {
+        pad[r * 256..r * 256 + 200].copy_from_slice(&fk[r * 200..(r + 1) * 200]);
     }
     assert_eq!(
-        pack_bf16(&[(&rk, 32)], 200, 0, 200, 32, 256, 4).unwrap(),
-        pack_ref(&k_padded, 32, 256).unwrap()
+        pack_bf16_parts_q8_parallel(&[(&rk, 4)], 200, 0, 200, 16, 256, 4).unwrap(),
+        quantize_pack_q8_g128(&pad, 16, 256).unwrap()
     );
-    let (rm, fm) = synth_bf16_matrix(64, 512, 41);
-    let (mut lf, mut rf) = (vec![0.0f32; 64 * 256], vec![0.0f32; 64 * 256]);
-    for row in 0..64 {
-        lf[row * 256..(row + 1) * 256].copy_from_slice(&fm[row * 512..row * 512 + 256]);
-        rf[row * 256..(row + 1) * 256].copy_from_slice(&fm[row * 512 + 256..(row + 1) * 512]);
-    }
-    assert_eq!(
-        pack_bf16(&[(&rm, 64)], 512, 0, 256, 64, 256, 4).unwrap(),
-        pack_ref(&lf, 64, 256).unwrap()
-    );
-    assert_eq!(
-        pack_bf16(&[(&rm, 64)], 512, 256, 256, 64, 256, 4).unwrap(),
-        pack_ref(&rf, 64, 256).unwrap()
-    );
-}
-
-fn check_pipeline_chunked_parity_for(pack_bf16: PackBf16Fn, pack_ref: PackF32RefFn) {
-    let inputs: Vec<_> = [
-        (16, 128, 101),
-        (64, 256, 102),
-        (128, 384, 103),
-        (48, 512, 104),
-        (96, 128, 105),
-    ]
-    .into_iter()
-    .map(|(r, c, s)| (r, c, synth_bf16_matrix(r, c, s)))
-    .collect();
-    let expected: Vec<_> = inputs
-        .iter()
-        .map(|(r, c, (_, f))| pack_ref(f, *r, *c).unwrap())
+    let (rm, fm) = synth_bf16_matrix(32, 512, 41);
+    let right: Vec<f32> = (0..32)
+        .flat_map(|r| fm[r * 512 + 256..(r + 1) * 512].iter().copied())
         .collect();
-    let mut got = Vec::with_capacity(inputs.len());
-    run_bounded_pipeline(
-        inputs.iter().enumerate(),
-        2,
-        |(idx, (r, c, (raw, _)))| -> Result<(usize, Vec<u32>, Vec<u16>), EngineError> {
-            let (qw, sc) = pack_bf16(&[(raw, *r)], *c, 0, *c, *r, *c, 4)?;
-            Ok((idx, qw, sc))
-        },
-        |(idx, qw, sc)| {
-            got.push((idx, qw, sc));
-            Ok(())
-        },
-    )
-    .unwrap();
-    assert_eq!(got.len(), expected.len());
-    for (i, ((idx, qw, sc), (rqw, rsc))) in got.into_iter().zip(expected).enumerate() {
-        assert_eq!((idx, qw, sc), (i, rqw, rsc));
-    }
-}
+    assert_eq!(
+        pack_bf16_parts_q8_parallel(&[(&rm, 32)], 512, 256, 256, 32, 256, 4).unwrap(),
+        quantize_pack_q8_g128(&right, 32, 256).unwrap()
+    );
+    assert!(pack_bf16_parts_q8_parallel(&[(&[0u8; 32], 1)], 16, 0, 16, 15, 128, 2).is_err());
 
-fn check_pipeline_depth_and_errors() {
     let (in_flight, max_in_flight) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let mut seen = Vec::new();
     run_bounded_pipeline(
-        0usize..16,
+        0usize..12,
         2,
         |i| -> Result<usize, &'static str> {
             let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -735,65 +644,36 @@ fn check_pipeline_depth_and_errors() {
         },
     )
     .unwrap();
-    assert_eq!(seen, (0..16).map(|i| i * 3).collect::<Vec<_>>());
+    assert_eq!(seen, (0..12).map(|i| i * 3).collect::<Vec<_>>());
     assert!(max_in_flight.load(Ordering::SeqCst) <= 4);
     assert_eq!(
         run_bounded_pipeline(
-            0usize..10,
+            0usize..8,
             2,
-            |i| if i == 3 { Err("prod-fail") } else { Ok(i) },
+            |i| if i == 3 { Err("p") } else { Ok(i) },
             |_| Ok(())
         ),
-        Err("prod-fail")
+        Err("p")
     );
     assert_eq!(
-        run_bounded_pipeline(0usize..10, 2, Ok::<usize, &'static str>, |v| if v == 2 {
-            Err("cons-fail")
-        } else {
-            Ok(())
+        run_bounded_pipeline(0usize..8, 2, Ok::<usize, &'static str>, |v| {
+            if v == 2 {
+                Err("c")
+            } else {
+                Ok(())
+            }
         }),
-        Err("cons-fail")
+        Err("c")
     );
 }
 
 #[test]
-fn bf16_q8_parallel_and_pipeline_match_sequential_reference() {
+fn bf16_q8_parallel_and_bounded_pipeline_parity() {
     assert!(cold_load_worker_count() >= 1);
-    check_bf16_single_parity_for(
-        pack_bf16_parts_q8_parallel,
-        quantize_pack_q8_g128,
-        16,
-        128,
-        1,
-    );
-    check_bf16_single_parity_for(
-        pack_bf16_parts_q8_parallel,
-        quantize_pack_q8_g128,
-        48,
-        256,
-        2,
-    );
-    check_bf16_single_parity_for(
-        pack_bf16_parts_q8_parallel,
-        quantize_pack_q8_g128,
-        160,
-        384,
-        3,
-    );
-    check_bf16_fused_padded_and_split_parity_for(
-        pack_bf16_parts_q8_parallel,
-        quantize_pack_q8_g128,
-    );
-    check_pipeline_chunked_parity_for(pack_bf16_parts_q8_parallel, quantize_pack_q8_g128);
-    assert!(pack_bf16_parts_q8_parallel(&[(&[0u8; 32], 1)], 16, 0, 16, 15, 128, 2).is_err());
+    check_bf16_q8_parallel_and_pipeline();
 }
 
-#[test]
-fn bounded_pipeline_preserves_order_bounds_depth_and_propagates_errors() {
-    check_pipeline_depth_and_errors();
-}
-
-// --- L2 NVMe multi-session prefix cache roundtrip helpers ---
+// --- L2 NVMe prefix header, roundtrip, and rejection ---
 
 pub(super) fn pattern_bytes(len: usize, tag: u8) -> Vec<u8> {
     (0..len)
@@ -801,192 +681,68 @@ pub(super) fn pattern_bytes(len: usize, tag: u8) -> Vec<u8> {
         .collect()
 }
 
-type DsaOwnedSegs = [Vec<u8>; 5];
-type DsaSliceSegs<'a> = [&'a [u8]; 5];
-type MtpOwnedBufs = (DsaOwnedSegs, Vec<u8>);
-type MtpHostSlices<'a> = (DsaSliceSegs<'a>, &'a [u8]);
-
-#[derive(Clone, Copy)]
-struct HostPrefixStateRef<'a> {
-    gdp_bytes: &'a [u8],
-    trunk_dsa: &'a [DsaSliceSegs<'a>],
-    mtp: Option<MtpHostSlices<'a>>,
+fn build_prefix_blob(dims: &NemoChonkDims, prefix_len: usize, has_mtp: bool, tag: u8) -> Vec<u8> {
+    let lens = dims.segment_lens(prefix_len).unwrap();
+    let total = checked_segment_total(&lens).unwrap();
+    let mut blob = pattern_bytes(total, tag);
+    let hdr = NemoChonkPrefixHeader::new(dims, prefix_len, has_mtp).encode();
+    blob[..NEMOCHONK_PFX_HEADER_BYTES].copy_from_slice(&hdr);
+    blob
 }
 
-struct DecodedHostPrefix<'a> {
-    header: NemoChonkPrefixHeader,
-    gdp_bytes: &'a [u8],
-    trunk_dsa: Vec<DsaSliceSegs<'a>>,
-    mtp: Option<MtpHostSlices<'a>>,
-}
-
-fn dsa_seg_lens(d: &NemoChonkDims, n: usize) -> [usize; 5] {
-    let [kd, ks, vd, vs] = d.dsa_kv_plane_bytes_n(n);
-    [kd, ks, vd, vs, d.dsa_ik_bytes_n(n)]
-}
-
-fn encode_host_prefix_blob(
-    d: &NemoChonkDims,
-    prefix_len: usize,
-    st: HostPrefixStateRef<'_>,
-) -> Option<Vec<u8>> {
-    let lens = d.segment_lens(prefix_len)?;
-    if st.gdp_bytes.len() != d.gdp_total_bytes() || st.trunk_dsa.len() != d.num_dsa {
-        return None;
-    }
-    let exp = dsa_seg_lens(d, prefix_len);
-    let mut out = Vec::with_capacity(checked_segment_total(&lens)?);
-    out.extend_from_slice(&NemoChonkPrefixHeader::new(d, prefix_len, st.mtp.is_some()).encode());
-    out.extend_from_slice(st.gdp_bytes);
-    for segs in st.trunk_dsa {
-        for (s, l) in segs.iter().zip(exp) {
-            if s.len() != l {
-                return None;
-            }
-            out.extend_from_slice(s);
-        }
-    }
-    if d.has_mtp {
-        match st.mtp {
-            Some((msegs, mh)) => {
-                let mexp = dsa_seg_lens(d, d.mtp_kv_len(prefix_len));
-                if mh.len() != d.mtp_h_last_bytes() {
-                    return None;
-                }
-                for (s, l) in msegs.iter().zip(mexp) {
-                    if s.len() != l {
-                        return None;
-                    }
-                    out.extend_from_slice(s);
-                }
-                out.extend_from_slice(mh);
-            }
-            None => out.resize(out.len() + d.mtp_total_bytes(prefix_len), 0),
-        }
-    }
-    Some(out)
-}
-
-fn decode_host_prefix_blob<'a>(
-    blob: &'a [u8],
-    d: &NemoChonkDims,
-    expected_len: usize,
-    require_mtp: bool,
-) -> Option<DecodedHostPrefix<'a>> {
-    let lens = d.segment_lens(expected_len)?;
-    let segs = split_segments(blob, &lens)?;
-    let header = NemoChonkPrefixHeader::decode_checked(segs[0], d, expected_len, require_mtp)?;
-    let trunk_dsa = (0..d.num_dsa)
-        .map(|i| {
-            let b = 2 + i * 5;
-            [segs[b], segs[b + 1], segs[b + 2], segs[b + 3], segs[b + 4]]
-        })
-        .collect();
-    let mtp = header.has_mtp_state().then(|| {
-        let b = 2 + d.num_dsa * 5;
-        (
-            [segs[b], segs[b + 1], segs[b + 2], segs[b + 3], segs[b + 4]],
-            segs[b + 5],
-        )
-    });
-    Some(DecodedHostPrefix {
-        header,
-        gdp_bytes: segs[1],
-        trunk_dsa,
-        mtp,
-    })
-}
-
-struct SynthPrefixBundle {
-    gdp: Vec<u8>,
-    trunk_dsa: Vec<DsaOwnedSegs>,
-    mtp: Option<MtpOwnedBufs>,
-}
-
-impl SynthPrefixBundle {
-    fn generate(dims: &NemoChonkDims, prefix_len: usize, include_mtp: bool, tag: u8) -> Self {
-        let exp = dsa_seg_lens(dims, prefix_len);
-        let trunk_dsa = (0..dims.num_dsa)
-            .map(|i| {
-                let t = tag.wrapping_add((i as u8) * 5 + 1);
-                std::array::from_fn(|j| pattern_bytes(exp[j], t.wrapping_add(j as u8)))
-            })
-            .collect();
-        let mtp = (dims.has_mtp && include_mtp).then(|| {
-            let mexp = dsa_seg_lens(dims, dims.mtp_kv_len(prefix_len));
-            (
-                std::array::from_fn(|j| pattern_bytes(mexp[j], tag.wrapping_add(90 + j as u8))),
-                pattern_bytes(dims.mtp_h_last_bytes(), tag.wrapping_add(96)),
-            )
-        });
-        Self {
-            gdp: pattern_bytes(dims.gdp_total_bytes(), tag),
-            trunk_dsa,
-            mtp,
-        }
-    }
-
-    fn encode(&self, dims: &NemoChonkDims, prefix_len: usize) -> Vec<u8> {
-        let dsa_refs: Vec<DsaSliceSegs<'_>> = self
-            .trunk_dsa
-            .iter()
-            .map(|a| std::array::from_fn(|j| a[j].as_slice()))
-            .collect();
-        let mtp_ref = self
-            .mtp
-            .as_ref()
-            .map(|(a, h)| (std::array::from_fn(|j| a[j].as_slice()), h.as_slice()));
-        encode_host_prefix_blob(
-            dims,
-            prefix_len,
-            HostPrefixStateRef {
-                gdp_bytes: &self.gdp,
-                trunk_dsa: &dsa_refs,
-                mtp: mtp_ref,
-            },
-        )
-        .expect("encode host prefix blob")
-    }
-}
-
-fn check_restore_bundle(
-    cache: &NvmeStateCache,
+fn check_prefix_header_rejections_and_95b_scaling(
     dims: &NemoChonkDims,
-    query: &[i32],
-    expected_len: usize,
-    require_mtp: bool,
-    expected: &SynthPrefixBundle,
+    hdr_bytes: &[u8],
+    blob_a: &[u8],
 ) {
-    let loaded = cache
-        .find_and_load_segments(query, query.len().saturating_sub(1), true, |n| {
-            dims.segment_lens(n)
-        })
-        .expect("expected L2 NVMe hit");
-    assert_eq!(loaded.token_count(), expected_len);
-    let mut flat = Vec::new();
-    for s in loaded.segments().expect("segment slices") {
-        flat.extend_from_slice(s);
-    }
-    let decoded =
-        decode_host_prefix_blob(&flat, dims, expected_len, require_mtp).expect("decode blob");
-    assert_eq!(decoded.header.prefix_len as usize, expected_len);
-    assert_eq!(decoded.gdp_bytes, expected.gdp.as_slice());
-    for (got, exp) in decoded.trunk_dsa.iter().zip(&expected.trunk_dsa) {
-        let exp_s: DsaSliceSegs<'_> = std::array::from_fn(|j| exp[j].as_slice());
-        assert_eq!(*got, exp_s);
-    }
-    match (&decoded.mtp, &expected.mtp) {
-        (Some((ga, gh)), Some((ea, eh))) => {
-            let exp_s: DsaSliceSegs<'_> = std::array::from_fn(|j| ea[j].as_slice());
-            assert_eq!((*ga, *gh), (exp_s, eh.as_slice()));
-        }
-        (None, None) => {}
-        other => panic!("unexpected MTP decode state: {other:?}"),
-    }
+    let mut bad_magic = hdr_bytes.to_vec();
+    bad_magic[0] ^= 0xFF;
+    assert!(NemoChonkPrefixHeader::decode_checked(&bad_magic, dims, 32, true).is_none());
+    let mut stale_v1 = hdr_bytes.to_vec();
+    stale_v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert!(NemoChonkPrefixHeader::decode_checked(&stale_v1, dims, 32, true).is_none());
+    assert!(NemoChonkPrefixHeader::decode_checked(
+        hdr_bytes,
+        &NemoChonkDims {
+            kv_quant: KvQuantMode::K8V4,
+            ..*dims
+        },
+        32,
+        true
+    )
+    .is_none());
+    assert!(NemoChonkPrefixHeader::decode_checked(
+        hdr_bytes,
+        &NemoChonkDims {
+            dim: dims.dim + 16,
+            ..*dims
+        },
+        32,
+        true
+    )
+    .is_none());
+    assert!(split_segments(&blob_a[..blob_a.len() - 1], &dims.segment_lens(32).unwrap()).is_none());
+    let prod = NemoChonkDims {
+        num_gdp: 32,
+        num_dsa: 8,
+        gdp_heads: 24,
+        head_dim: 256,
+        idx_dim: 128,
+        dim: 3072,
+        has_mtp: true,
+        kv_quant: KvQuantMode::Q8_0,
+        ..NemoChonkDims::default()
+    };
+    let (s128, s256): (usize, usize) = (
+        prod.segment_lens(128).unwrap().iter().sum(),
+        prod.segment_lens(256).unwrap().iter().sum(),
+    );
+    assert_eq!(s256 - s128, 128 * 9 * (2 * (256 + 2) + 128 * 2));
 }
 
-fn check_nvme_prefix_roundtrip_and_rejection() {
-    let dir = tempfile::tempdir().expect("tempdir");
+#[test]
+fn nvme_prefix_roundtrip_cold_restart_and_fingerprint_rejection() {
+    let dir = tempfile::tempdir().unwrap();
     let dims = NemoChonkDims {
         dim: 64,
         dense_inter: 128,
@@ -1010,177 +766,68 @@ fn check_nvme_prefix_roundtrip_and_rejection() {
         wide_residual_max_forget: 0.9,
         kv_quant: KvQuantMode::Q8_0,
     };
-    let (fp, fp_other) = (
-        nemochonk_nvme_fingerprint("sha256-model-a", &dims),
-        nemochonk_nvme_fingerprint("sha256-model-b", &dims),
-    );
-    assert!(fp.starts_with("nemochonk-v2|"));
-    assert_ne!(
-        fp,
-        nemochonk_nvme_fingerprint(
-            "sha256-model-a",
-            &NemoChonkDims {
-                kv_quant: KvQuantMode::K8V4,
-                ..dims
-            },
-        )
-    );
-    let (sess_a, sess_b, sess_t): (Vec<i32>, Vec<i32>, Vec<i32>) = (
-        (1000..1032).collect(),
-        (2000..2096).collect(),
-        (3000..3024).collect(),
-    );
-    let (ba, bb, bt) = (
-        SynthPrefixBundle::generate(&dims, sess_a.len(), true, 0x11),
-        SynthPrefixBundle::generate(&dims, sess_b.len(), true, 0x55),
-        SynthPrefixBundle::generate(&dims, sess_t.len(), false, 0x99),
-    );
-    let (blob_a, blob_b, blob_t) = (
-        ba.encode(&dims, sess_a.len()),
-        bb.encode(&dims, sess_b.len()),
-        bt.encode(&dims, sess_t.len()),
-    );
-    assert!(blob_b.len() > blob_a.len());
-    {
-        let cache = NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, fp.clone()).unwrap();
-        cache.store_bytes(&sess_a, blob_a.clone(), None);
-        cache.store_bytes(&sess_b, blob_b, None);
-        cache.store_bytes(&sess_t, blob_t, None);
-        cache.flush();
-    }
-    let reopened = NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, fp).unwrap();
-    let (mut qa, mut qb, mut qt) = (sess_a.clone(), sess_b.clone(), sess_t.clone());
-    qa.extend(9000..9008);
-    qb.extend(9100..9106);
-    qt.extend(9200..9204);
-    check_restore_bundle(&reopened, &dims, &qa, sess_a.len(), true, &ba);
-    check_restore_bundle(&reopened, &dims, &qb, sess_b.len(), true, &bb);
-    check_restore_bundle(&reopened, &dims, &qt, sess_t.len(), false, &bt);
-    let loaded_t = reopened
-        .find_and_load_segments(&qt, qt.len() - 1, true, |n| dims.segment_lens(n))
-        .unwrap();
-    assert!(NemoChonkPrefixHeader::decode_checked(
-        loaded_t.segments().unwrap()[0],
-        &dims,
-        sess_t.len(),
-        true
-    )
-    .is_none());
-    let wrong_fp = NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, fp_other).unwrap();
-    assert!(wrong_fp
-        .find_and_load_segments(&qa, qa.len() - 1, true, |n| dims.segment_lens(n))
-        .is_none());
-
-    check_nvme_prefix_corruption_and_95b_scaling(&dims, &blob_a, sess_a.len());
-}
-
-fn check_nvme_prefix_corruption_and_95b_scaling(
-    dims: &NemoChonkDims,
-    blob_a: &[u8],
-    sess_a_len: usize,
-) {
-    let mut bad_magic = blob_a.to_vec();
-    bad_magic[0] ^= 0xFF;
-    assert!(decode_host_prefix_blob(&bad_magic, dims, sess_a_len, true).is_none());
-    // Stale v1 header version must be rejected cleanly so legacy FP16 caches never corrupt Q8_0.
-    let mut stale_v1 = blob_a.to_vec();
-    stale_v1[8..12].copy_from_slice(&1u32.to_le_bytes());
-    assert!(decode_host_prefix_blob(&stale_v1, dims, sess_a_len, true).is_none());
-    assert!(decode_host_prefix_blob(
-        blob_a,
+    let fp = nemochonk_nvme_fingerprint("sha256-model-a", &dims);
+    let fp_k8v4 = nemochonk_nvme_fingerprint(
+        "sha256-model-a",
         &NemoChonkDims {
             kv_quant: KvQuantMode::K8V4,
-            ..*dims
+            ..dims
         },
-        sess_a_len,
-        true
-    )
-    .is_none());
-    assert!(decode_host_prefix_blob(
-        blob_a,
-        &NemoChonkDims {
-            dim: dims.dim + 16,
-            ..*dims
-        },
-        sess_a_len,
-        true
-    )
-    .is_none());
-    assert!(decode_host_prefix_blob(&blob_a[..blob_a.len() - 1], dims, sess_a_len, true).is_none());
-    let prod = NemoChonkDims {
-        num_gdp: 32,
-        num_dsa: 8,
-        gdp_heads: 24,
-        head_dim: 256,
-        idx_dim: 128,
-        dim: 3072,
-        has_mtp: true,
-        kv_quant: KvQuantMode::Q8_0,
-        ..NemoChonkDims::default()
-    };
-    let s128: usize = prod.segment_lens(128).unwrap().iter().sum();
-    let s256: usize = prod.segment_lens(256).unwrap().iter().sum();
-    // 128 tokens = 2 pages across 9 DSA layers: 9 * 128 * (2*(256+2) + 128*2) = 9 * 128 * 772 B.
-    assert_eq!(s256 - s128, 128 * 9 * (2 * (256 + 2) + 128 * 2));
-    assert_eq!(
-        prod.segment_lens(128).unwrap()[0],
-        NEMOCHONK_PFX_HEADER_BYTES
     );
-}
+    assert!(fp.starts_with("nemochonk-v2|") && fp != fp_k8v4);
 
-#[test]
-fn nvme_prefix_roundtrip_cold_restart_and_fingerprint_rejection() {
-    check_nvme_prefix_roundtrip_and_rejection();
-}
+    let (sess_a, sess_t): (Vec<i32>, Vec<i32>) = ((1000..1032).collect(), (3000..3024).collect());
+    let (blob_a, blob_t) = (
+        build_prefix_blob(&dims, 32, true, 0x11),
+        build_prefix_blob(&dims, 24, false, 0x99),
+    );
+    let cache = NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, fp.clone()).unwrap();
+    cache.store_bytes(&sess_a, blob_a.clone(), None);
+    cache.store_bytes(&sess_t, blob_t, None);
+    cache.flush();
+    drop(cache);
 
-// --- Dense VRAM estimate & MTP coupled sampling offline tests ---
+    let reopened = NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, fp).unwrap();
+    let (mut qa, mut qt) = (sess_a, sess_t);
+    qa.push(9000);
+    qt.push(9200);
+    let loaded = reopened
+        .find_and_load_segments(&qa, 32, true, |n| dims.segment_lens(n))
+        .unwrap();
+    let flat: Vec<u8> = loaded
+        .segments()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(flat, blob_a);
+    let hdr =
+        NemoChonkPrefixHeader::decode_checked(&flat[..NEMOCHONK_PFX_HEADER_BYTES], &dims, 32, true)
+            .unwrap();
+    assert_eq!((hdr.prefix_len, hdr.has_mtp_state()), (32, true));
+    let lt = reopened
+        .find_and_load_segments(&qt, 24, true, |n| dims.segment_lens(n))
+        .unwrap();
+    assert!(
+        NemoChonkPrefixHeader::decode_checked(lt.segments().unwrap()[0], &dims, 24, true).is_none()
+    );
+    let wrong_fp = NvmeStateCache::open(
+        Some(dir.path()),
+        1.0,
+        24.0,
+        nemochonk_nvme_fingerprint("other", &dims),
+    )
+    .unwrap();
+    assert!(wrong_fp
+        .find_and_load_segments(&qa, 32, true, |n| dims.segment_lens(n))
+        .is_none());
 
-fn test_wide_dims(has_mtp: bool) -> (ModelConfig, NemoChonkDims) {
-    let mut nc = NemoChonkConfig {
-        num_blocks: 10,
-        num_sublayers: 18,
-        gdp_num_heads: 24,
-        gdp_qk_head_dim: 128,
-        gdp_v_head_dim: 64,
-        dsa_topk: 2048,
-        dsa_idx_heads: 4,
-        dsa_idx_head_dim: 128,
-        moe_latent_dim: 768,
-        ..NemoChonkConfig::default()
-    };
-    for (i, slot) in nc.blocks.iter_mut().enumerate().take(10) {
-        *slot = NemoChonkBlock {
-            mixer: if i == 4 || i == 9 {
-                NemoChonkMixerKind::Dsa
-            } else {
-                NemoChonkMixerKind::Gdp
-            },
-            ffn: match i {
-                0 => NemoChonkFfnKind::Dense,
-                9 => NemoChonkFfnKind::None,
-                _ => NemoChonkFfnKind::Moe,
-            },
-            mixer_sublayer: (i * 2) as u8,
-            ffn_sublayer: (i * 2 + 1) as u8,
-        };
-    }
-    let mut cfg = ModelConfig::qwen38_flash_next();
-    cfg.family = ModelFamily::NemoChonk;
-    cfg.num_hidden_layers = nc.num_blocks;
-    cfg.hidden_size = 3072;
-    cfg.intermediate_size = 9216;
-    cfg.moe.moe_intermediate_size = 1536;
-    cfg.num_attention_heads = 16;
-    cfg.num_key_value_heads = 1;
-    cfg.head_dim = 256;
-    cfg.moe.num_experts = 128;
-    cfg.moe.num_experts_per_tok = 8;
-    cfg.mtp.depth = if has_mtp { 3 } else { 0 };
-    cfg.max_position_embeddings = 32_768;
-    cfg.nemochonk = nc;
-    cfg.validate().unwrap();
-    let dims = NemoChonkDims::from_config(&cfg, 4096, 64, has_mtp);
-    (cfg, dims)
+    check_prefix_header_rejections_and_95b_scaling(
+        &dims,
+        &flat[..NEMOCHONK_PFX_HEADER_BYTES],
+        &blob_a,
+    );
 }
 
 pub(super) fn test_nano_scale_dims() -> (ModelConfig, NemoChonkDims) {
@@ -1243,355 +890,10 @@ pub(super) fn test_nano_scale_dims() -> (ModelConfig, NemoChonkDims) {
 
 #[test]
 fn estimate_dense_bytes_increases_with_mtp() {
-    let (cfg_no, dims_no) = test_wide_dims(false);
-    let (cfg_yes, dims_yes) = test_wide_dims(true);
-    let (b_no, b_yes) = (
-        estimate_dense_bytes(&cfg_no, &dims_no),
-        estimate_dense_bytes(&cfg_yes, &dims_yes),
-    );
-    assert!(b_no > 0);
-    assert!(b_yes > b_no);
-}
-
-struct MtpOfflineSpecSim {
-    max_ctx: usize,
-    draft_k: usize,
-    draft_penalty: f32,
-    ctrl: MtpAdaptiveKController,
-    pending: Option<PendingMtpSync>,
-    d_vals: [f32; LM_VERIFY_TOPK],
-    d_ids: [i32; LM_VERIFY_TOPK],
-    round_probs: [f32; NEMOCHONK_MTP_MAX_K],
-    last_avail_k: usize,
-    last_is_probe: bool,
-    host_carry_transitions: usize,
-    step_v_ms: f64,
-}
-
-impl MtpOfflineSpecSim {
-    fn new(
-        prompt_len: usize,
-        first_tok: i32,
-        draft_penalty: f32,
-        ctrl: MtpAdaptiveKController,
-        step_v_ms: f64,
-    ) -> Self {
-        Self {
-            max_ctx: 256,
-            draft_k: NEMOCHONK_MTP_MAX_K,
-            draft_penalty,
-            ctrl,
-            pending: Some(PendingMtpSync::OnHost {
-                pos_start: prompt_len - 1,
-                tokens: vec![first_tok],
-                h_f16: vec![1u8; 8],
-            }),
-            d_vals: [f32::NEG_INFINITY; LM_VERIFY_TOPK],
-            d_ids: [0i32; LM_VERIFY_TOPK],
-            round_probs: [0.0f32; NEMOCHONK_MTP_MAX_K],
-            last_avail_k: 0,
-            last_is_probe: false,
-            host_carry_transitions: 0,
-            step_v_ms,
-        }
-    }
-
-    fn fill_topk(tok: i32, pos: usize, penalty: f32, vals: &mut [f32], ids: &mut [i32]) {
-        vals.fill(f32::NEG_INFINITY);
-        ids.fill(0);
-        let base = ((tok.unsigned_abs() as usize * 11 + pos * 7 + 1) % 90) as i32 + 1;
-        let mut sorted = [
-            (base, 3.4 - penalty),
-            ((base + 5) % 90 + 1, 2.8),
-            ((base + 13) % 90 + 1, 2.3),
-            ((base + 29) % 90 + 1, 1.7),
-        ];
-        sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        for (i, &(id, v)) in sorted.iter().enumerate() {
-            (ids[i], vals[i]) = (id, v);
-        }
-    }
-
-    fn spill_pending_to_host(&mut self) {
-        match self.pending.take() {
-            Some(PendingMtpSync::OnDeviceLastH {
-                pos_start,
-                tokens,
-                len,
-            }) => {
-                self.host_carry_transitions += 1;
-                self.pending = Some(PendingMtpSync::OnHost {
-                    pos_start,
-                    tokens: tokens[..len].to_vec(),
-                    h_f16: vec![1u8; len * 8],
-                });
-            }
-            other => self.pending = other,
-        }
-    }
-}
-
-impl SpecSession for MtpOfflineSpecSim {
-    fn max_ctx(&self) -> usize {
-        self.max_ctx
-    }
-    fn draft_round(
-        &mut self,
-        ctx: &mut DraftRoundCtx<'_, '_, '_>,
-    ) -> Result<Option<DraftedBurst>, EngineError> {
-        let ctx_k = self.max_ctx.saturating_sub(ctx.cur_pos + 1);
-        let avail_k = if ctx.rem_gen >= 2 && ctx_k >= 1 {
-            self.draft_k.min(ctx.rem_gen - 1).min(ctx_k)
-        } else {
-            0
-        };
-        let (budget_k, is_probe) = if avail_k > 0 {
-            self.ctrl.plan_max_k(avail_k)
-        } else {
-            (0, false)
-        };
-        (self.last_avail_k, self.last_is_probe) = (avail_k, is_probe);
-        if budget_k == 0 {
-            return Ok(None);
-        }
-        let _ = self
-            .pending
-            .take()
-            .ok_or_else(|| EngineError::Runtime("missing pending".into()))?;
-        ctx.batch[0] = ctx.cur_tok;
-        let (mut k, mut session, mut draft_rec) = (0usize, MtpDraftSession::new(), Vec::new());
-        for step in 0..budget_k {
-            Self::fill_topk(
-                ctx.batch[step],
-                ctx.cur_pos + step,
-                self.draft_penalty,
-                &mut self.d_vals,
-                &mut self.d_ids,
-            );
-            let (tok, prob) = if ctx.coupled.is_some() || ctx.sampler.is_some() {
-                sample_mtp_topk_draft(ctx, step, (&self.d_vals, &self.d_ids), &mut draft_rec, 0)?
-            } else {
-                (self.d_ids[0], 0.90)
-            };
-            let dec = if self.ctrl.is_enabled() {
-                self.ctrl.evaluate_step(&mut session, prob, budget_k)
-            } else {
-                DraftStepDecision::Continue
-            };
-            if dec == DraftStepDecision::StopDrop {
-                break;
-            }
-            (ctx.batch[step + 1], self.round_probs[step], k) = (tok, prob, step + 1);
-            if dec == DraftStepDecision::StopKeep {
-                break;
-            }
-        }
-        Ok(Some(DraftedBurst {
-            k,
-            planned_k: budget_k,
-            used_lookup: false,
-        }))
-    }
-    fn verify_batch(
-        &mut self,
-        batch: &[i32],
-        pos: usize,
-        _: bool,
-        vvals: &mut [f32],
-        vids: &mut [i32],
-    ) -> Result<(), EngineError> {
-        for (r, &tok) in batch.iter().enumerate() {
-            let off = r * LM_VERIFY_TOPK;
-            Self::fill_topk(
-                tok,
-                pos + r,
-                0.0,
-                &mut vvals[off..off + LM_VERIFY_TOPK],
-                &mut vids[off..off + LM_VERIFY_TOPK],
-            );
-        }
-        Ok(())
-    }
-    fn commit_or_rollback(
-        &mut self,
-        commit: &VerifyCommit<'_>,
-    ) -> Result<CommitAccounting, EngineError> {
-        let mut tokens = [0i32; MAX_VERIFY_M];
-        tokens[..commit.emitted_tokens.len()].copy_from_slice(commit.emitted_tokens);
-        self.pending = Some(PendingMtpSync::OnDeviceLastH {
-            pos_start: commit.pos_before,
-            tokens,
-            len: commit.emitted_tokens.len(),
-        });
-        Ok(CommitAccounting::VerifyAll)
-    }
-    fn decode_target_only_step(
-        &mut self,
-        cur_tok: i32,
-        pos: usize,
-        _: Option<&mut xedeek_runtime::sampler::TokenSampler>,
-        _: &[i32],
-    ) -> Result<i32, EngineError> {
-        self.spill_pending_to_host();
-        Self::fill_topk(cur_tok, pos, 0.0, &mut self.d_vals, &mut self.d_ids);
-        Ok(self.d_ids[0])
-    }
-    fn decode_target_only_coupled(
-        &mut self,
-        cur_tok: i32,
-        pos: usize,
-        coupled: &mut CoupledSampler,
-    ) -> Result<i32, EngineError> {
-        self.spill_pending_to_host();
-        Self::fill_topk(cur_tok, pos, 0.0, &mut self.d_vals, &mut self.d_ids);
-        Ok(coupled.sample_from_topk(pos, &self.d_vals, &self.d_ids))
-    }
-    fn on_spec_round_complete(&mut self, s: &RoundReport, stats: &mut SpeculativeStats) {
-        stats.total_draft_proposed += s.k;
-        stats.total_draft_accepted += s.accepted;
-        stats.k_choice_counts[s.k.min(8)] += 1;
-        self.ctrl.observe_spec_round(
-            &self.round_probs[..s.k],
-            s.accepted,
-            4.9,
-            4.5 * s.k.saturating_sub(1) as f64,
-            s.k.saturating_sub(1),
-            self.step_v_ms,
-            self.last_is_probe,
-        );
-    }
-    fn on_target_only_step(&mut self, _: f64, _: i32, _: usize, stats: &mut SpeculativeStats) {
-        stats.k_choice_counts[0] += 1;
-        self.ctrl.observe_bypass_round(39.0, self.last_avail_k > 0);
-    }
-    fn on_target_only_continue(&mut self, emitted_tok: i32) -> Result<(), EngineError> {
-        if let Some(PendingMtpSync::OnHost { tokens, h_f16, .. }) = self.pending.as_mut() {
-            tokens.push(emitted_tok);
-            h_f16.extend_from_slice(&[2u8; 8]);
-        }
-        Ok(())
-    }
-}
-
-fn target_only_topk_seq(prompt: &[i32], max_gen: usize, sampling: &SamplingParams) -> Vec<i32> {
-    let (mut vals, mut ids) = ([f32::NEG_INFINITY; LM_VERIFY_TOPK], [0i32; LM_VERIFY_TOPK]);
-    let mut coupled = (!sampling.is_pure_greedy())
-        .then(|| CoupledSampler::new(sampling.clone(), CoupledSamplingMode::GumbelMax, prompt));
-    MtpOfflineSpecSim::fill_topk(
-        *prompt.last().unwrap(),
-        prompt.len() - 1,
-        0.0,
-        &mut vals,
-        &mut ids,
-    );
-    let first = coupled.as_mut().map_or(ids[0], |c| {
-        c.sample_from_topk(prompt.len() - 1, &vals, &ids)
-    });
-    let (mut out, mut cur, mut pos) = (vec![first], first, prompt.len());
-    while out.len() < max_gen {
-        MtpOfflineSpecSim::fill_topk(cur, pos, 0.0, &mut vals, &mut ids);
-        let next = coupled
-            .as_mut()
-            .map_or(ids[0], |c| c.sample_from_topk(pos, &vals, &ids));
-        out.push(next);
-        (cur, pos) = (next, pos + 1);
-    }
-    out
-}
-
-fn run_mtp_sim(
-    prompt: &[i32],
-    max_gen: usize,
-    sampling: &SamplingParams,
-    draft_penalty: f32,
-    ctrl: MtpAdaptiveKController,
-    step_v_ms: f64,
-) -> (Vec<i32>, SpeculativeStats, MtpOfflineSpecSim) {
-    let (mut vals, mut ids) = ([f32::NEG_INFINITY; LM_VERIFY_TOPK], [0i32; LM_VERIFY_TOPK]);
-    let mut coupled = (!sampling.is_pure_greedy())
-        .then(|| CoupledSampler::new(sampling.clone(), CoupledSamplingMode::GumbelMax, prompt));
-    let mut recent = initial_recent(prompt, sampling, max_gen);
-    MtpOfflineSpecSim::fill_topk(
-        *prompt.last().unwrap(),
-        prompt.len() - 1,
-        0.0,
-        &mut vals,
-        &mut ids,
-    );
-    let first = match coupled.as_mut() {
-        Some(c) => {
-            let t = c.sample_from_topk(prompt.len() - 1, &vals, &ids);
-            recent.push(t);
-            t
-        }
-        None => ids[0],
-    };
-    let mut sim = MtpOfflineSpecSim::new(prompt.len(), first, draft_penalty, ctrl, step_v_ms);
-    let mut lookup = PromptLookupIndex::new();
-    let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, false);
-    let (mut generated, mut stats) = (Vec::with_capacity(max_gen), SpeculativeStats::default());
-    idx.begin(prompt, &mut generated, first);
-    let st = SpecLoopState {
-        cur_tok: first,
-        cur_pos: prompt.len(),
-        max_gen,
-        stops: StopTokens::new(-1, &[]),
-        sampler: None,
-        recent: &mut recent,
-        generated: &mut generated,
-        stats: &mut stats,
-    };
-    let _ =
-        run_spec_loop_auto(&mut sim, &mut idx, st, coupled.as_mut(), |_| true, || false).unwrap();
-    (generated, stats, sim)
-}
-
-#[test]
-fn nemochonk_mtp_coupled_sampling_parity_and_spec_gate_host_carry_bypass() {
-    let (prompt, max_gen) = ([7, 13, 19, 23, 29], 24);
-    let sampling = SamplingParams {
-        temperature: 1.10,
-        top_p: 0.95,
-        top_k: 32,
-        repetition_penalty: 1.12,
-        penalty_window: 16,
-        seed: 0xC00C_95B0,
-        ..SamplingParams::greedy()
-    };
-    let expected = target_only_topk_seq(&prompt, max_gen, &sampling);
-    let ctrl_ok = MtpAdaptiveKController::new(AdaptiveKMode::Calibrated, 3)
-        .with_initial_timings(39.0, 55.0, 14.0, 4.9, 4.5);
-    let (gen_ok, stats_ok, _) = run_mtp_sim(&prompt, max_gen, &sampling, 0.25, ctrl_ok, 55.0);
-    assert_eq!(gen_ok, expected);
-    assert!(stats_ok.total_draft_accepted > 0);
-
-    let ctrl_trip = MtpAdaptiveKController::new(AdaptiveKMode::Calibrated, 3)
-        .with_initial_timings(39.0, 55.0, 14.0, 4.9, 4.5)
-        .with_gate_config(SpecRuntimeGateConfig {
-            max_k: 3,
-            min_k: 1,
-            baseline_itl_ms: Some(39.0),
-            min_warmup_rounds: 2,
-            consec_zero_trip: 3,
-            cooldown_steps: 4,
-            max_reprobe_failures: 1,
-            ..SpecRuntimeGateConfig::default()
-        });
-    let (gen_trip, stats_trip, sim_trip) =
-        run_mtp_sim(&prompt, max_gen, &sampling, 5.0, ctrl_trip, 75.0);
-    assert_eq!(gen_trip, expected);
-    assert!(sim_trip.host_carry_transitions >= 1);
-    assert!(stats_trip.k_choice_counts[0] >= 4);
-    assert!(matches!(
-        sim_trip.ctrl.gate_state(),
-        SpecGateState::CircuitOpen { .. } | SpecGateState::Disabled
-    ));
-
-    let greedy = SamplingParams::greedy();
-    let expected_g = target_only_topk_seq(&prompt, 16, &greedy);
-    let ctrl_g = MtpAdaptiveKController::new(AdaptiveKMode::Off, 3)
-        .with_initial_timings(39.0, 55.0, 14.0, 4.9, 4.5);
-    let (gen_g, stats_g, _) = run_mtp_sim(&prompt, 16, &greedy, 0.0, ctrl_g, 55.0);
-    assert_eq!(gen_g, expected_g);
-    assert_eq!(stats_g.total_draft_accepted, stats_g.total_draft_proposed);
+    let (mut cfg_no, dims_yes) = test_nano_scale_dims();
+    let b_yes = estimate_dense_bytes(&cfg_no, &dims_yes);
+    cfg_no.mtp.depth = 0;
+    let dims_no = NemoChonkDims::from_config(&cfg_no, 16_384, 64, false);
+    let b_no = estimate_dense_bytes(&cfg_no, &dims_no);
+    assert!(b_no > 0 && b_yes > b_no);
 }

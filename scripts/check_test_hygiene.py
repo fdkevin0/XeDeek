@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline anti-regression guard for Rust test hygiene across XeDeek crates.
 
-Enforces seven rules using lexical Rust stripping (comments, normal/byte/c
+Enforces nine rules using lexical Rust stripping (comments, normal/byte/c
 strings, raw strings, and char literals) while preserving exact 1-based line
 numbers:
 1. No `thread::sleep` / `tokio::time::sleep` in offline tests (helpers & bodies,
@@ -17,6 +17,9 @@ numbers:
 7. No assertion-free offline `#[test]` / `#[tokio::test]` (exempting
    `#[should_panic]`, value-returning `->` tests, and `never_panic` proptest
    fuzzers; checking direct assertions and transitive same-file helper calls).
+8. No `*_spike*` or `*_levers*` test files under `tests/`.
+9. Hard upper bound of <= 150 lines on every `#[test]` / `#[tokio::test]`
+   function across the entire repo (including live and `#[ignore]` tests).
 """
 
 from __future__ import annotations
@@ -29,6 +32,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MAX_TEST_LINES = 120
+MAX_ANY_TEST_LINES = 150
+SPIKE_OR_LEVERS_RE = re.compile(r"_(?:spike|levers)")
 
 CFG_TEST_ATTR_RE = re.compile(r"#\[\s*cfg\(\s*(?:test|all\([^)]*\btest\b[^)]*\))\s*\)\s*\]")
 TEST_ATTR_RE = re.compile(r"#\[\s*(?:test|tokio::test(?:\s*\([^]]*\))?)\s*\]")
@@ -587,6 +592,16 @@ def check_source(rel: Path, source: str) -> list[Violation]:
     violations: list[Violation] = []
 
     if file_is_test:
+        # Rule 8: No `*_spike*` or `*_levers*` files under `tests/`.
+        if "tests" in rel.parts and SPIKE_OR_LEVERS_RE.search(rel.stem):
+            violations.append(
+                Violation(
+                    rule="no-spike-or-levers-test",
+                    path=rel_str,
+                    line=1,
+                    message=f"one-off spike/levers test file `{rel.name}` is not allowed under `tests/`",
+                )
+            )
         test_text = stripped
         # Rule 5: top-level `#![allow(clippy::too_many_lines)]` in test files.
         for m in INNER_TOO_MANY_LINES_RE.finditer(test_text):
@@ -646,10 +661,27 @@ def check_source(rel: Path, source: str) -> list[Violation]:
             )
         )
 
+    funcs = parse_functions(test_text)
+
+    # Rule 9: Hard upper bound of <= 150 lines on EVERY `#[test]` / `#[tokio::test]` (including live & `#[ignore]`).
+    for fn in funcs:
+        if not fn.is_test:
+            continue
+        fn_lines = fn.end_line - fn.start_line + 1
+        if fn_lines > MAX_ANY_TEST_LINES and (file_is_live or fn.is_ignored):
+            violations.append(
+                Violation(
+                    rule="max-any-test-lines",
+                    path=rel_str,
+                    line=fn.start_line,
+                    message=(
+                        f"test `{fn.name}` is {fn_lines} lines (must be <= {MAX_ANY_TEST_LINES})"
+                    ),
+                )
+            )
+
     if file_is_live:
         return violations
-
-    funcs = parse_functions(test_text)
 
     # Rule 1: No `sleep` in offline tests (skipping `#[ignore]` bodies).
     ignored_spans = [(fn.fn_pos, fn.body_end + 1) for fn in funcs if fn.is_test and fn.is_ignored]

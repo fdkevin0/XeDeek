@@ -993,101 +993,82 @@ fn budget_moe_cfg(vocab_size: u32) -> ModelConfig {
 }
 
 #[test]
-fn resolve_hot_capacity_fits_128_pure_gpu_and_drops_with_350mib_reserve() {
-    use super::super::budget::{projection_bytes, resolve_vram_budget};
+fn resolve_vram_budget_accounts_for_reserves_shared_kv_and_exact_projection_dtypes() {
+    use super::super::budget::{projection_bytes, resolve_vram_budget, MoeBudgetPlan};
+    fn bud(
+        c: &ModelConfig,
+        opts: &CompiledLoadOptions,
+        p: usize,
+        eb: usize,
+        ctx: usize,
+    ) -> MoeBudgetPlan {
+        resolve_vram_budget(c, opts, p, eb, ctx, DEV_16G).unwrap()
+    }
     let cfg = budget_moe_cfg(151_936);
+    let proj = |c: &ModelConfig, v, lm, qkv, o| projection_bytes(c, v, lm, [(qkv, o); 48]).unwrap();
+    let (q8, w4, f16, asym) = (
+        TensorDType::Q8_0,
+        TensorDType::W4A16G128,
+        TensorDType::F16,
+        TensorDType::W4A16G32Asym,
+    );
+
     let opts_full = CompiledLoadOptions {
         max_ctx: 2048,
         vram_cap_bytes: Some(15_930_000_000),
         ..Default::default()
     };
-    let proj =
-        |lm, qkv, o| projection_bytes(&cfg, cfg.vocab_size as usize, lm, [(qkv, o); 48]).unwrap();
-    let projections = proj(
-        TensorDType::Q8_0,
-        TensorDType::W4A16G128,
-        TensorDType::W4A16G128,
-    );
-    let full =
-        resolve_vram_budget(&cfg, &opts_full, projections, 2_433_024, 2048, DEV_16G).unwrap();
+    let projections = proj(&cfg, 151_936, q8, w4, w4);
+    let full = bud(&cfg, &opts_full, projections, 2_433_024, 2048);
     assert_eq!((full.hot_cap, full.shared_kv_pages), (128, 32));
 
-    let mixed = proj(TensorDType::F16, TensorDType::F16, TensorDType::W4A16G128);
+    let mixed = proj(&cfg, 151_936, f16, f16, w4);
     assert_eq!(mixed, 1_836_580_864);
-    assert!(
-        resolve_vram_budget(&cfg, &opts_full, mixed, 2_433_024, 2048, DEV_16G)
-            .unwrap()
-            .hot_cap
-            < full.hot_cap
-    );
-
-    let opts_draft = CompiledLoadOptions {
-        vram_extra_reserve_bytes: 350 * 1024 * 1024,
+    assert!(bud(&cfg, &opts_full, mixed, 2_433_024, 2048).hot_cap < full.hot_cap);
+    let draft_opts = CompiledLoadOptions {
+        vram_extra_reserve_bytes: 350 << 20,
         ..opts_full
     };
-    let draft =
-        resolve_vram_budget(&cfg, &opts_draft, projections, 2_433_024, 2048, DEV_16G).unwrap();
-    assert!((120..128).contains(&draft.hot_cap));
-}
+    assert!((120..128).contains(&bud(&cfg, &draft_opts, projections, 2_433_024, 2048).hot_cap));
 
-#[test]
-fn resolve_vram_budget_uses_shared_kv_pool_preserving_hot_residency() {
-    use super::super::budget::{projection_bytes, resolve_vram_budget};
-    let cfg = budget_moe_cfg(151_936);
+    // Shared KV pool preserves hot residency across max_batch_size=1..4.
     let opts_b1 = CompiledLoadOptions {
         max_ctx: 8192,
         max_batch_size: 1,
         vram_cap_bytes: Some(16_514_146_304),
         ..Default::default()
     };
-    let opts_b4 = CompiledLoadOptions {
-        max_batch_size: 4,
-        ..opts_b1.clone()
-    };
-    let projections = projection_bytes(
+    let w4_proj = proj(&cfg, 151_936, w4, w4, w4);
+    let b1 = bud(&cfg, &opts_b1, w4_proj, 2_433_024, 8192);
+    let b4 = bud(
         &cfg,
-        cfg.vocab_size as usize,
-        TensorDType::W4A16G128,
-        [(TensorDType::W4A16G128, TensorDType::W4A16G128); 48],
-    )
-    .unwrap();
-    let b1 = resolve_vram_budget(&cfg, &opts_b1, projections, 2_433_024, 8192, DEV_16G).unwrap();
-    let b4 = resolve_vram_budget(&cfg, &opts_b4, projections, 2_433_024, 8192, DEV_16G).unwrap();
+        &CompiledLoadOptions {
+            max_batch_size: 4,
+            ..opts_b1
+        },
+        w4_proj,
+        2_433_024,
+        8192,
+    );
     assert_eq!((b1.hot_cap, b4.hot_cap), (128, 128));
     assert!((128..=512).contains(&b4.shared_kv_pages));
-}
 
-#[test]
-fn resolve_vram_budget_accounts_for_gguf_w4a16_g32_asym_and_q8_non_expert_weights() {
-    use super::super::budget::{projection_bytes, resolve_vram_budget};
-    let cfg = budget_moe_cfg(151_901);
-    let under_est = projection_bytes(
-        &cfg,
-        cfg.vocab_size as usize,
-        TensorDType::W4A16G32Asym,
-        [(TensorDType::W4A16G128, TensorDType::W4A16G128); 48],
-    )
-    .unwrap();
-    let exact_q8 = projection_bytes(
-        &cfg,
-        (cfg.vocab_size as usize).next_multiple_of(64),
-        TensorDType::Q8_0,
-        [(TensorDType::Q8_0, TensorDType::Q8_0); 48],
-    )
-    .unwrap();
-    assert!(exact_q8 > under_est + 300 * 1024 * 1024);
-
-    let opts = CompiledLoadOptions {
+    // GGUF W4A16_G32_ASYM + Q8 non-expert weights stay within vram_cap_bytes.
+    let cfg_g = budget_moe_cfg(151_901);
+    let under_est = proj(&cfg_g, 151_901, asym, w4, w4);
+    let exact_q8 = proj(&cfg_g, 151_901usize.next_multiple_of(64), q8, q8, q8);
+    assert!(exact_q8 > under_est + (300 << 20));
+    let opts_g = CompiledLoadOptions {
         max_ctx: 4096,
         vram_cap_bytes: Some(15_932_313_600),
         ..Default::default()
     };
-    let old = resolve_vram_budget(&cfg, &opts, under_est, 2_949_120, 4096, DEV_16G).unwrap();
-    let exact = resolve_vram_budget(&cfg, &opts, exact_q8, 2_949_120, 4096, DEV_16G).unwrap();
+    let old = bud(&cfg_g, &opts_g, under_est, 2_949_120, 4096);
+    let exact = bud(&cfg_g, &opts_g, exact_q8, 2_949_120, 4096);
     assert!(exact.hot_cap < old.hot_cap);
     let kv_bytes = exact.shared_kv_pages * 48 * 2 * (4 * 64 * 128 + 4 * 64 * 2);
     assert!(
-        ((exact_q8 + exact.hot_cap * 48 * 2_949_120 + kv_bytes + 32 * 1024 * 1024) as u64)
+        ((exact_q8 + exact.hot_cap * 48 * 2_949_120 + kv_bytes + (32 << 20)) as u64)
             <= exact.vram_cap_bytes
     );
 }

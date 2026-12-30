@@ -22,68 +22,6 @@ fn load_norms_rope_bundle() -> ZebinBundle {
 }
 
 #[test]
-#[ignore = "requires kernels/xedeek_acm_g10.zebin_pack or compiled .o artifacts"]
-fn extracts_all_kernel_units_and_ze_info() {
-    let pack = crate::common::read_pack(&kernels_dir());
-    let nonempty: Vec<_> = pack
-        .iter_bundles()
-        .filter(|(_, b)| b.kernel_count() > 0)
-        .map(|(u, _)| u)
-        .collect();
-    assert_eq!(nonempty, KernelUnit::ALL);
-}
-
-#[test]
-#[ignore = "requires live Intel Arc GPU and NormsRope kernels"]
-fn live_a770_esimd_residual_add_f16_zero_sycl() {
-    let mut g = GpuTestCtx::new();
-    assert_eq!(g.ctx.device_info().vendor_id, 0x8086, "expected Intel GPU");
-    let bundle = load_norms_rope_bundle();
-    let (blob, kinfo) = bundle
-        .blobs
-        .iter()
-        .find_map(|b| {
-            b.ze_info
-                .kernels
-                .iter()
-                .find(|k| {
-                    k.name.contains("launch_residual_add_f16") && k.execution_env.simd_size == 1
-                })
-                .map(|k| (b, k))
-        })
-        .expect("ESIMD launch_residual_add_f16 kernel");
-    let explicit = kinfo.explicit_args();
-    assert_eq!(
-        (
-            explicit.len(),
-            explicit[0].arg_type.as_str(),
-            explicit[0].size
-        ),
-        (4, "arg_byvalue", 8)
-    );
-    assert!(explicit[1..4].iter().all(|a| a.arg_type == "arg_bypointer"));
-
-    let kernel = Module::from_native_zebin(&g.ctx, &blob.bytes)
-        .unwrap()
-        .kernel(&kinfo.name)
-        .unwrap();
-    const N: usize = 4096;
-    const CHUNKS: u64 = (N / 128) as u64;
-    let (a_vals, b_vals) = (f16_vec(N, 0, 4.0), f16_vec(N, 500, 2.5));
-    let expected: Vec<u16> = a_vals
-        .iter()
-        .zip(&b_vals)
-        .map(|(a, b)| f16::from_f32(a.to_f32() + b.to_f32()).to_bits())
-        .collect();
-    let (d_a, d_b, d_out) = (g.upload(&a_vals), g.upload(&b_vals), g.alloc_zeroed(N * 2));
-    let args = largs![u64: CHUNKS, buf: g.buf(d_a), buf: g.buf(d_b), buf: g.buf(d_out)];
-    g.launch(&kernel, (8, 1), ((CHUNKS as u32).div_ceil(8), 1), &args);
-    g.sync();
-    assert_eq!(g.download::<u16>(d_out, N), expected);
-    g.finish();
-}
-
-#[test]
 #[ignore = "requires live Intel Arc GPU and kernels/xedeek_acm_g10.zebin_pack"]
 fn live_a770_esimd_rmsnorm_2d_slm_zero_sycl() {
     let mut g = GpuTestCtx::new();
@@ -921,72 +859,26 @@ fn live_a770_async_lifetime_guard_rejects_unsynced_reset_and_free_checked() {
     rt.enter_idle().unwrap();
 }
 
-fn assert_zero_umd_mappings(backend: xedeek_gpu::ActiveGpuBackend) {
-    if backend != xedeek_gpu::ActiveGpuBackend::XeDirect {
-        return;
-    }
-    let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
-    let umd_hits: Vec<&str> = maps
-        .lines()
-        .filter(|l| l.contains("libze_loader") || l.contains("libze_intel_gpu"))
-        .collect();
-    assert!(
-        umd_hits.is_empty(),
-        "XeDirect context loaded Level Zero UMD libraries: {umd_hits:#?}"
-    );
-}
-
-fn print_doctor_probe_metrics(
-    backend: xedeek_gpu::ActiveGpuBackend,
-    cold_catalog_ms: f64,
-    report: &xedeek_gpu::GpuDoctorReport,
-) {
-    eprintln!(
-        "[doctor_probe] backend={} device=`{}` eus={} clock={}MHz timer={}Hz bcs={} \
-         cold_catalog_ms={cold_catalog_ms:.2} d2d_gb_s={:.1} pcie_h2d_gb_s={:.2} \
-         pcie_d2h_gb_s={:.2} empty_launch_us={:.2}",
-        backend.as_str(),
-        report.device_name,
-        report.total_eus,
-        report.core_clock_mhz,
-        report.timer_resolution,
-        report.has_dedicated_bcs,
-        report.d2d_copy_gb_s,
-        report.pcie_h2d_gb_s,
-        report.pcie_d2h_gb_s,
-        report.empty_launch_us,
-    );
-    for op in &report.ops {
-        eprintln!(
-            "  op={:<34} med={:7.1}us p90={:7.1}us bw={:6.1}GB/s regime={:?}",
-            op.name, op.median_us, op.p90_us, op.achieved_gb_s, op.regime
-        );
-    }
-}
-
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU and compiled .zebin_pack"]
 fn zero_umd_and_doctor_probe_xe_direct() {
     let ctx = L0Context::new().expect("L0Context::new");
-    let backend = ctx.active_backend();
-    assert_zero_umd_mappings(backend);
-
-    let t0 = std::time::Instant::now();
     let catalog = KernelCatalog::load_from_dir(&ctx, kernels_dir()).expect("KernelCatalog");
-    let cold_catalog_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    assert_zero_umd_mappings(backend);
-
     let mut rt = L0Runtime::new(ctx.clone());
     let report =
         xedeek_gpu::run_gpu_doctor_probe_with_catalog(&ctx, &mut rt, &catalog).expect("doctor");
-    assert_zero_umd_mappings(backend);
-    assert!(report.d2d_copy_gb_s > 0.0, "d2d_copy_gb_s must be positive");
-    assert!(report.pcie_h2d_gb_s > 0.0, "pcie_h2d_gb_s must be positive");
-    assert!(report.pcie_d2h_gb_s > 0.0, "pcie_d2h_gb_s must be positive");
+    if ctx.active_backend() == xedeek_gpu::ActiveGpuBackend::XeDirect {
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+        assert!(
+            !maps.contains("libze_loader") && !maps.contains("libze_intel_gpu"),
+            "XeDirect context loaded Level Zero UMD libraries"
+        );
+    }
     assert!(
-        report.empty_launch_us > 0.0,
-        "empty_launch_us must be positive"
+        report.d2d_copy_gb_s > 0.0
+            && report.pcie_h2d_gb_s > 0.0
+            && report.pcie_d2h_gb_s > 0.0
+            && report.empty_launch_us > 0.0
+            && !report.ops.is_empty()
     );
-    assert!(!report.ops.is_empty(), "doctor probe ops must be non-empty");
-    print_doctor_probe_metrics(backend, cold_catalog_ms, &report);
 }

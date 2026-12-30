@@ -8,7 +8,7 @@ use xedeek_gpu::{
 
 use crate::harness::{
     cosine_sim_f32, f16_bits, f16_vec, f32_vec, make_nvfp4_matrix, moe_down_reduce_args, pod,
-    GpuTestCtx, MoeBank,
+    DevHandle, GpuTestCtx, MoeBank,
 };
 use crate::refs::{quant_i8_row, softmax_attn_f16, GroupedMoeMeta, Nvfp4MoeBank};
 
@@ -74,39 +74,22 @@ fn nvfp4_g16_dense_linear_parity_and_bandwidth_live() {
     g.finish();
 }
 
-#[test]
-#[ignore = "requires live Intel Arc A770 GPU"]
 #[expect(
     clippy::too_many_lines,
-    reason = "existing long integration test function"
+    reason = "shared live NVFP4 MoE M=1 + sconv parity helper"
 )]
-fn nvfp4_g16_moe_gate_up_and_down_parity_live() {
-    let mut g = GpuTestCtx::new();
-    const NUM_EXPERTS: usize = 6;
+fn check_nvfp4_moe_m1_and_sconv(
+    g: &mut GpuTestCtx,
+    bank: &Nvfp4MoeBank,
+    (gu_w, dn_w): (MoeBank, MoeBank),
+    (x_f16, res_f16): (&[f16], &[f16]),
+    (d_x, d_res, d_mid, d_y): (u64, u64, DevHandle, DevHandle),
+) {
     const TOP_K: usize = 2;
     const HIDDEN: usize = 256;
     const INTER: usize = 128;
-    const MAX_M: usize = 16;
-
-    let bank = Nvfp4MoeBank::build(NUM_EXPERTS, INTER, HIDDEN);
-    let (x_f16, res_f16) = (
-        f16_vec(MAX_M * HIDDEN, 41, 0.7),
-        f16_vec(MAX_M * HIDDEN, 911, 0.2),
-    );
     let (active_ids, active_wts) = ([4i32, 1], [0.63f32, 0.37]);
-    let gu_w = MoeBank(g.up(&bank.gu_qw), g.up(&bank.gu_sc), g.up(&bank.gu_gs));
-    let dn_w = MoeBank(g.up(&bank.dn_qw), g.up(&bank.dn_sc), g.up(&bank.dn_gs));
-    let (d_x, d_res, d_act_ids, d_act_wts) = (
-        g.up(&x_f16),
-        g.up(&res_f16),
-        g.up(&active_ids),
-        g.up(&active_wts),
-    );
-    let (d_mid, d_pair_out, d_y) = (
-        g.alloc(MAX_M * TOP_K * INTER * 2),
-        g.alloc(MAX_M * TOP_K * HIDDEN * 2).addr,
-        g.alloc(MAX_M * HIDDEN * 2),
-    );
+    let (d_act_ids, d_act_wts) = (g.up(&active_ids), g.up(&active_wts));
 
     // 1. M = 1 Active-Expert Decode (standard & softcapped SwiGLU + DownAccum)
     for caps in [(0.0f32, 0.0f32), (4.0, 25.0)] {
@@ -224,6 +207,38 @@ fn nvfp4_g16_moe_gate_up_and_down_parity_live() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn nvfp4_g16_moe_gate_up_and_down_parity_live() {
+    let mut g = GpuTestCtx::new();
+    const NUM_EXPERTS: usize = 6;
+    const TOP_K: usize = 2;
+    const HIDDEN: usize = 256;
+    const INTER: usize = 128;
+    const MAX_M: usize = 16;
+
+    let bank = Nvfp4MoeBank::build(NUM_EXPERTS, INTER, HIDDEN);
+    let (x_f16, res_f16) = (
+        f16_vec(MAX_M * HIDDEN, 41, 0.7),
+        f16_vec(MAX_M * HIDDEN, 911, 0.2),
+    );
+    let gu_w = MoeBank(g.up(&bank.gu_qw), g.up(&bank.gu_sc), g.up(&bank.gu_gs));
+    let dn_w = MoeBank(g.up(&bank.dn_qw), g.up(&bank.dn_sc), g.up(&bank.dn_gs));
+    let (d_x, d_res) = (g.up(&x_f16), g.up(&res_f16));
+    let (d_mid, d_pair_out, d_y) = (
+        g.alloc(MAX_M * TOP_K * INTER * 2),
+        g.alloc(MAX_M * TOP_K * HIDDEN * 2).addr,
+        g.alloc(MAX_M * HIDDEN * 2),
+    );
+    check_nvfp4_moe_m1_and_sconv(
+        &mut g,
+        &bank,
+        (gu_w, dn_w),
+        (&x_f16, &res_f16),
+        (d_x, d_res, d_mid, d_y),
+    );
 
     // 2. Grouped Multi-Token Verify (M = 4, stride = 8) AND Prefill (M = 16, stride = 16)
     for (m, stride, caps) in [(4usize, 8usize, (4.0f32, 25.0f32)), (16, 16, (0.0, 0.0))] {

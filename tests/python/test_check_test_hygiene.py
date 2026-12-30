@@ -367,3 +367,40 @@ def test_rule7_no_assertion_free_test_accepts_direct_transitive_turbofish_and_ex
     )
 
     assert _rules_and_lines("crates/xedeek-core/tests/unit.rs", source) == []
+
+
+def test_rule8_no_spike_or_levers_test_rejects_under_tests_only() -> None:
+    ok_test = "#[test]\nfn ok() {\n    assert!(true);\n}\n"
+
+    assert _rules_and_lines("crates/xedeek-gpu/tests/a770_live_zebin/foo_spike.rs", ok_test) == [
+        ("no-spike-or-levers-test", 1),
+    ]
+    assert _rules_and_lines("crates/xedeek-gpu/tests/xe_direct_levers.rs", ok_test) == [
+        ("no-spike-or-levers-test", 1),
+    ]
+    assert _rules_and_lines("crates/xedeek-gpu/tests/foo_spike_extra.rs", ok_test) == [
+        ("no-spike-or-levers-test", 1),
+    ]
+    assert _rules_and_lines("crates/xedeek-gpu/tests/xe_direct_live.rs", ok_test) == []
+
+
+def test_rule9_max_any_test_lines_enforces_150_on_live_and_ignored_tests() -> None:
+    body_149 = "    let _ = 1;\n" * 148 + "    assert!(true);\n"
+    fn_151_ignored = '#[test]\n#[ignore = "gpu"]\nfn too_long_ignored() {\n' + body_149 + "}\n"
+
+    body_148 = "    let _ = 1;\n" * 147 + "    assert!(true);\n"
+    fn_150_ignored = '#[test]\n#[ignore = "gpu"]\nfn exact_150_ignored() {\n' + body_148 + "}\n"
+
+    fn_151_live = "#[test]\nfn too_long_live() {\n" + body_149 + "}\n"
+    fn_150_live = "#[test]\nfn exact_150_live() {\n" + body_148 + "}\n"
+
+    assert _rules_and_lines("crates/xedeek-core/tests/unit.rs", fn_151_ignored) == [
+        ("max-any-test-lines", 3),
+    ]
+    assert _rules_and_lines("crates/xedeek-core/tests/unit.rs", fn_150_ignored) == []
+    assert _rules_and_lines("crates/xedeek-gpu/tests/a770_live_zebin/core_ops.rs", fn_151_live) == [
+        ("max-any-test-lines", 2),
+    ]
+    assert (
+        _rules_and_lines("crates/xedeek-gpu/tests/a770_live_zebin/core_ops.rs", fn_150_live) == []
+    )

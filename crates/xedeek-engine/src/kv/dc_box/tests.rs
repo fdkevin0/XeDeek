@@ -19,13 +19,9 @@ use crate::kv::KV_PAGE_TOKENS;
 fn apply_rope_half_split(vec: &mut [f32], pos: usize, rot_dim: usize, theta: f32) {
     let half = rot_dim / 2;
     for i in 0..half {
-        let freq = 1.0f32 / theta.powf((2 * i) as f32 / (rot_dim as f32));
-        let angle = (pos as f32) * freq;
-        let (s, c) = angle.sin_cos();
-        let x0 = vec[i];
-        let x1 = vec[i + half];
-        vec[i] = x0 * c - x1 * s;
-        vec[i + half] = x1 * c + x0 * s;
+        let (s, c) = ((pos as f32) / theta.powf((2 * i) as f32 / (rot_dim as f32))).sin_cos();
+        let (x0, x1) = (vec[i], vec[i + half]);
+        (vec[i], vec[i + half]) = (x0 * c - x1 * s, x1 * c + x0 * s);
     }
 }
 
@@ -33,31 +29,8 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn gen_rotated_gqa_pages(
-    seed: u64,
-    num_kv_heads: usize,
-    head_dim: usize,
-    rot_dim: usize,
-    num_pages: usize,
-) -> Vec<Vec<Vec<f32>>> {
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let mut pages = Vec::with_capacity(num_pages);
-    for p in 0..num_pages {
-        let mut heads = Vec::with_capacity(num_kv_heads);
-        for _ in 0..num_kv_heads {
-            let mut buf = vec![0.0f32; KV_PAGE_TOKENS * head_dim];
-            for t in 0..KV_PAGE_TOKENS {
-                let row = &mut buf[t * head_dim..(t + 1) * head_dim];
-                for v in row.iter_mut() {
-                    *v = rng.random_range(-1.5f32..1.5f32);
-                }
-                apply_rope_half_split(row, p * KV_PAGE_TOKENS + t, rot_dim, 1_000_000.0);
-            }
-            heads.push(buf);
-        }
-        pages.push(heads);
-    }
-    pages
+fn rand_f32s(rng: &mut ChaCha8Rng, n: usize, amp: f32) -> Vec<f32> {
+    (0..n).map(|_| rng.random_range(-amp..amp)).collect()
 }
 
 fn verify_gqa_zero_ub_underestimation(
@@ -68,139 +41,105 @@ fn verify_gqa_zero_ub_underestimation(
     rot_dim: usize,
     num_pages: usize,
 ) {
-    let pages = gen_rotated_gqa_pages(seed, num_kv_heads, head_dim, rot_dim, num_pages);
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut index = DcBoxIndex::new_gqa(1, num_kv_heads, head_dim, num_pages).unwrap();
-    for (p, heads) in pages.iter().enumerate() {
-        for (kvh, keys) in heads.iter().enumerate() {
-            index.update_gqa_page(0, kvh, p, keys).unwrap();
-        }
-    }
-    let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0xA5A5_5A5A);
-    let mut q_heads = vec![0.0f32; n_q_heads * head_dim];
+    let pages: Vec<Vec<Vec<f32>>> = (0..num_pages)
+        .map(|p| {
+            (0..num_kv_heads)
+                .map(|kvh| {
+                    let mut buf = rand_f32s(&mut rng, KV_PAGE_TOKENS * head_dim, 1.5);
+                    for t in 0..KV_PAGE_TOKENS {
+                        apply_rope_half_split(
+                            &mut buf[t * head_dim..(t + 1) * head_dim],
+                            p * KV_PAGE_TOKENS + t,
+                            rot_dim,
+                            1_000_000.0,
+                        );
+                    }
+                    index.update_gqa_page(0, kvh, p, &buf).unwrap();
+                    buf
+                })
+                .collect()
+        })
+        .collect();
+    let mut q_rng = ChaCha8Rng::seed_from_u64(seed ^ 0xA5A5_5A5A);
+    let mut q_heads = rand_f32s(&mut q_rng, n_q_heads * head_dim, 1.2);
     for qh in 0..n_q_heads {
-        let row = &mut q_heads[qh * head_dim..(qh + 1) * head_dim];
-        for v in row.iter_mut() {
-            *v = rng.random_range(-1.2f32..1.2f32);
-        }
-        apply_rope_half_split(row, num_pages * KV_PAGE_TOKENS + 5, rot_dim, 1_000_000.0);
+        apply_rope_half_split(
+            &mut q_heads[qh * head_dim..(qh + 1) * head_dim],
+            num_pages * KV_PAGE_TOKENS + 5,
+            rot_dim,
+            1_000_000.0,
+        );
     }
     let scores = index.score_gqa_pages(0, &q_heads, num_pages).unwrap();
     let gqa_ratio = n_q_heads / num_kv_heads;
-    let mut violations = 0usize;
     for (p, heads) in pages.iter().enumerate() {
-        let mut exact_max = f32::NEG_INFINITY;
-        for qh in 0..n_q_heads {
-            let kvh = qh / gqa_ratio;
-            let q = &q_heads[qh * head_dim..(qh + 1) * head_dim];
-            let k_page = &heads[kvh];
-            for t in 0..KV_PAGE_TOKENS {
-                let d = dot_f32(q, &k_page[t * head_dim..(t + 1) * head_dim]);
-                if d > exact_max {
-                    exact_max = d;
-                }
-            }
-        }
-        if scores[p].ub + 1e-4 < exact_max {
-            violations += 1;
-        }
+        let exact_max = (0..n_q_heads)
+            .flat_map(|qh| {
+                let (q, kp) = (
+                    &q_heads[qh * head_dim..(qh + 1) * head_dim],
+                    &heads[qh / gqa_ratio],
+                );
+                (0..KV_PAGE_TOKENS).map(move |t| dot_f32(q, &kp[t * head_dim..(t + 1) * head_dim]))
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            scores[p].ub + 1e-4 >= exact_max,
+            "GQA UB underestimated at page {p}"
+        );
     }
-    assert_eq!(violations, 0, "GQA UB underestimated true dot product");
 }
 
 fn verify_mla_zero_ub_underestimation(seed: u64, n_heads: usize, num_pages: usize) {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut index = DcBoxIndex::new_mla(1, num_pages).unwrap();
-    let mut all_c = Vec::with_capacity(num_pages);
-    let mut all_pe = Vec::with_capacity(num_pages);
-    for p in 0..num_pages {
-        let mut c_buf = vec![0.0f32; KV_PAGE_TOKENS * DC_BOX_MLA_KV_LORA_DIM];
-        let mut pe_buf = vec![0.0f32; KV_PAGE_TOKENS * DC_BOX_MLA_K_PE_DIM];
-        for v in &mut c_buf {
-            *v = rng.random_range(-1.0f32..1.0f32);
-        }
-        for t in 0..KV_PAGE_TOKENS {
-            let pe_row = &mut pe_buf[t * DC_BOX_MLA_K_PE_DIM..(t + 1) * DC_BOX_MLA_K_PE_DIM];
-            for v in pe_row.iter_mut() {
-                *v = rng.random_range(-1.0f32..1.0f32);
+    let (cd, pd) = (DC_BOX_MLA_KV_LORA_DIM, DC_BOX_MLA_K_PE_DIM);
+    let pages: Vec<(Vec<f32>, Vec<f32>)> = (0..num_pages)
+        .map(|p| {
+            let c_buf = rand_f32s(&mut rng, KV_PAGE_TOKENS * cd, 1.0);
+            let mut pe_buf = rand_f32s(&mut rng, KV_PAGE_TOKENS * pd, 1.0);
+            for t in 0..KV_PAGE_TOKENS {
+                apply_rope_half_split(
+                    &mut pe_buf[t * pd..(t + 1) * pd],
+                    p * KV_PAGE_TOKENS + t,
+                    pd,
+                    10_000.0,
+                );
             }
-            apply_rope_half_split(
-                pe_row,
-                p * KV_PAGE_TOKENS + t,
-                DC_BOX_MLA_K_PE_DIM,
-                10_000.0,
-            );
-        }
-        index.update_mla_page(0, p, &c_buf, &pe_buf).unwrap();
-        all_c.push(c_buf);
-        all_pe.push(pe_buf);
-    }
-    let mut q_nope = vec![0.0f32; n_heads * DC_BOX_MLA_KV_LORA_DIM];
-    let mut q_pe = vec![0.0f32; n_heads * DC_BOX_MLA_K_PE_DIM];
-    for v in &mut q_nope {
-        *v = rng.random_range(-0.8f32..0.8f32);
-    }
+            index.update_mla_page(0, p, &c_buf, &pe_buf).unwrap();
+            (c_buf, pe_buf)
+        })
+        .collect();
+    let q_nope = rand_f32s(&mut rng, n_heads * cd, 0.8);
+    let mut q_pe = rand_f32s(&mut rng, n_heads * pd, 0.8);
     for h in 0..n_heads {
-        let row = &mut q_pe[h * DC_BOX_MLA_K_PE_DIM..(h + 1) * DC_BOX_MLA_K_PE_DIM];
-        for v in row.iter_mut() {
-            *v = rng.random_range(-0.8f32..0.8f32);
-        }
         apply_rope_half_split(
-            row,
+            &mut q_pe[h * pd..(h + 1) * pd],
             num_pages * KV_PAGE_TOKENS + 3,
-            DC_BOX_MLA_K_PE_DIM,
+            pd,
             10_000.0,
         );
     }
     let scores = index.score_mla_pages(0, &q_nope, &q_pe, num_pages).unwrap();
-    let mut violations = 0usize;
-    for p in 0..num_pages {
-        let mut exact_max = f32::NEG_INFINITY;
-        for h in 0..n_heads {
-            let qn = &q_nope[h * DC_BOX_MLA_KV_LORA_DIM..(h + 1) * DC_BOX_MLA_KV_LORA_DIM];
-            let qp = &q_pe[h * DC_BOX_MLA_K_PE_DIM..(h + 1) * DC_BOX_MLA_K_PE_DIM];
-            for t in 0..KV_PAGE_TOKENS {
-                let c_row = &all_c[p][t * DC_BOX_MLA_KV_LORA_DIM..(t + 1) * DC_BOX_MLA_KV_LORA_DIM];
-                let pe_row = &all_pe[p][t * DC_BOX_MLA_K_PE_DIM..(t + 1) * DC_BOX_MLA_K_PE_DIM];
-                let d = dot_f32(qn, c_row) + dot_f32(qp, pe_row);
-                if d > exact_max {
-                    exact_max = d;
-                }
-            }
-        }
-        if scores[p].ub + 1e-4 < exact_max {
-            violations += 1;
-        }
+    for (p, (c_buf, pe_buf)) in pages.iter().enumerate() {
+        let exact_max = (0..n_heads)
+            .flat_map(|h| {
+                let (qn, qp) = (&q_nope[h * cd..(h + 1) * cd], &q_pe[h * pd..(h + 1) * pd]);
+                (0..KV_PAGE_TOKENS).map(move |t| {
+                    dot_f32(qn, &c_buf[t * cd..(t + 1) * cd])
+                        + dot_f32(qp, &pe_buf[t * pd..(t + 1) * pd])
+                })
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            scores[p].ub + 1e-4 >= exact_max,
+            "MLA UB underestimated at page {p}"
+        );
     }
-    assert_eq!(violations, 0, "MLA UB underestimated true dot product");
 }
 
-fn verify_gqa_pruning_and_needle_recall(head_dim: usize, needle_pages: &[usize]) {
-    let num_pages = 128usize;
-    let num_kv_heads = 2usize;
-    let n_q_heads = 4usize;
-    let mut rng = ChaCha8Rng::seed_from_u64(0x1650_0001 + head_dim as u64);
-    let mut index = DcBoxIndex::new_gqa(1, num_kv_heads, head_dim, num_pages).unwrap();
-
-    let mut q_heads = vec![0.0f32; n_q_heads * head_dim];
-    for (i, v) in q_heads.iter_mut().enumerate() {
-        *v = if (i % 2) == 0 { 0.75 } else { -0.75 };
-    }
-    for p in 0..num_pages {
-        let is_needle = needle_pages.contains(&p);
-        for kvh in 0..num_kv_heads {
-            let mut keys = vec![0.0f32; KV_PAGE_TOKENS * head_dim];
-            for v in &mut keys {
-                *v = rng.random_range(-0.15f32..0.15f32);
-            }
-            if is_needle && kvh == 0 {
-                let slot = 19usize;
-                for d in 0..head_dim {
-                    keys[slot * head_dim + d] = q_heads[d] * 3.0;
-                }
-            }
-            index.update_gqa_page(0, kvh, p, &keys).unwrap();
-        }
-    }
+fn assert_pruned_and_recalled(scores: &[DcBoxScores], num_pages: usize, needle_pages: &[usize]) {
     let cfg = DcBoxConfig {
         min_context_tokens: 4096,
         sink_pages: 1,
@@ -209,69 +148,76 @@ fn verify_gqa_pruning_and_needle_recall(head_dim: usize, needle_pages: &[usize])
         top_k_mid: 4,
     };
     assert!(cfg.is_active(num_pages * KV_PAGE_TOKENS));
-    let scores = index.score_gqa_pages(0, &q_heads, num_pages).unwrap();
-    let selected = select_pages_dual_channel(&scores, num_pages, &cfg);
-    let stats = DcBoxSelectionStats::new(num_pages, selected.len());
+    let selected = select_pages_dual_channel(scores, num_pages, &cfg);
+    assert!(DcBoxSelectionStats::new(num_pages, selected.len()).pruning_ratio() >= 0.90);
     assert!(
-        stats.pruning_ratio() >= 0.90,
-        "expected >= 90% pruning, got {:.2}%",
-        stats.pruning_ratio() * 100.0
+        selected.contains(&0)
+            && selected.contains(&(num_pages - 2))
+            && selected.contains(&(num_pages - 1))
     );
-    assert!(selected.contains(&0));
-    assert!(selected.contains(&(num_pages - 2)));
-    assert!(selected.contains(&(num_pages - 1)));
     for &np in needle_pages {
         assert!(selected.contains(&np), "missed needle page {np}");
     }
 }
 
-fn verify_mla_pruning_and_needle_recall(needle_pages: &[usize]) {
-    let num_pages = 128usize;
-    let n_heads = 4usize;
-    let mut rng = ChaCha8Rng::seed_from_u64(0x1650_00AA);
-    let mut index = DcBoxIndex::new_mla(1, num_pages).unwrap();
-    let q_nope: Vec<f32> = (0..n_heads * DC_BOX_MLA_KV_LORA_DIM)
-        .map(|i| if (i % 3) == 0 { 0.6 } else { -0.4 })
-        .collect();
-    let q_pe: Vec<f32> = (0..n_heads * DC_BOX_MLA_K_PE_DIM)
-        .map(|i| if (i % 2) == 0 { 0.5 } else { -0.5 })
+fn verify_gqa_pruning_and_needle_recall(head_dim: usize, needle_pages: &[usize]) {
+    let (num_pages, num_kv_heads, n_q_heads) = (128usize, 2usize, 4usize);
+    let mut rng = ChaCha8Rng::seed_from_u64(0x1650_0001 + head_dim as u64);
+    let mut index = DcBoxIndex::new_gqa(1, num_kv_heads, head_dim, num_pages).unwrap();
+    let q_heads: Vec<f32> = (0..n_q_heads * head_dim)
+        .map(|i| if i % 2 == 0 { 0.75 } else { -0.75 })
         .collect();
     for p in 0..num_pages {
-        let mut c_buf: Vec<f32> = (0..KV_PAGE_TOKENS * DC_BOX_MLA_KV_LORA_DIM)
-            .map(|_| rng.random_range(-0.1f32..0.1f32))
-            .collect();
-        let mut pe_buf: Vec<f32> = (0..KV_PAGE_TOKENS * DC_BOX_MLA_K_PE_DIM)
-            .map(|_| rng.random_range(-0.1f32..0.1f32))
-            .collect();
-        if needle_pages.contains(&p) {
-            let slot = 33usize;
-            for d in 0..DC_BOX_MLA_KV_LORA_DIM {
-                c_buf[slot * DC_BOX_MLA_KV_LORA_DIM + d] = q_nope[d] * 2.5;
+        for kvh in 0..num_kv_heads {
+            let mut keys = rand_f32s(&mut rng, KV_PAGE_TOKENS * head_dim, 0.15);
+            if needle_pages.contains(&p) && kvh == 0 {
+                for d in 0..head_dim {
+                    keys[19 * head_dim + d] = q_heads[d] * 3.0;
+                }
             }
-            for d in 0..DC_BOX_MLA_K_PE_DIM {
-                pe_buf[slot * DC_BOX_MLA_K_PE_DIM + d] = q_pe[d] * 2.5;
+            index.update_gqa_page(0, kvh, p, &keys).unwrap();
+        }
+    }
+    assert_pruned_and_recalled(
+        &index.score_gqa_pages(0, &q_heads, num_pages).unwrap(),
+        num_pages,
+        needle_pages,
+    );
+}
+
+fn verify_mla_pruning_and_needle_recall(needle_pages: &[usize]) {
+    let (num_pages, n_heads, cd, pd) = (
+        128usize,
+        4usize,
+        DC_BOX_MLA_KV_LORA_DIM,
+        DC_BOX_MLA_K_PE_DIM,
+    );
+    let mut rng = ChaCha8Rng::seed_from_u64(0x1650_00AA);
+    let mut index = DcBoxIndex::new_mla(1, num_pages).unwrap();
+    let q_nope: Vec<f32> = (0..n_heads * cd)
+        .map(|i| if i % 3 == 0 { 0.6 } else { -0.4 })
+        .collect();
+    let q_pe: Vec<f32> = (0..n_heads * pd)
+        .map(|i| if i % 2 == 0 { 0.5 } else { -0.5 })
+        .collect();
+    for p in 0..num_pages {
+        let mut c_buf = rand_f32s(&mut rng, KV_PAGE_TOKENS * cd, 0.1);
+        let mut pe_buf = rand_f32s(&mut rng, KV_PAGE_TOKENS * pd, 0.1);
+        if needle_pages.contains(&p) {
+            for d in 0..cd {
+                c_buf[33 * cd + d] = q_nope[d] * 2.5;
+            }
+            for d in 0..pd {
+                pe_buf[33 * pd + d] = q_pe[d] * 2.5;
             }
         }
         index.update_mla_page(0, p, &c_buf, &pe_buf).unwrap();
     }
-    let cfg = DcBoxConfig {
-        min_context_tokens: 4096,
-        sink_pages: 1,
-        local_window_pages: 2,
-        top_k_ub: 4,
-        top_k_mid: 4,
-    };
-    let scores = index.score_mla_pages(0, &q_nope, &q_pe, num_pages).unwrap();
-    let selected = select_pages_dual_channel(&scores, num_pages, &cfg);
-    let stats = DcBoxSelectionStats::new(num_pages, selected.len());
-    assert!(
-        stats.pruning_ratio() >= 0.90,
-        "expected >= 90% MLA pruning, got {:.2}%",
-        stats.pruning_ratio() * 100.0
+    assert_pruned_and_recalled(
+        &index.score_mla_pages(0, &q_nope, &q_pe, num_pages).unwrap(),
+        num_pages,
+        needle_pages,
     );
-    for &np in needle_pages {
-        assert!(selected.contains(&np), "missed MLA needle page {np}");
-    }
 }
 
 fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
@@ -296,8 +242,7 @@ fn verify_gqa_archive_roundtrip(kv_quant: KvQuantMode, head_dim: usize) {
     assert_eq!(archive.disk_block_bytes() % DIRECT_BLOCK_ALIGN, 0);
     let [b0, b1, b2, b3] = geom.gqa_plane_bytes().unwrap();
 
-    let k0 = ColdBlockKey::new(0, 0, 5);
-    let k1 = ColdBlockKey::new(1, 0, 2);
+    let (k0, k1) = (ColdBlockKey::new(0, 0, 5), ColdBlockKey::new(1, 0, 2));
     let p0 = [
         deterministic_bytes(b0, 11),
         deterministic_bytes(b1, 12),
@@ -316,27 +261,38 @@ fn verify_gqa_archive_roundtrip(kv_quant: KvQuantMode, head_dim: usize) {
     archive
         .write_gqa_page(k1, [&p1[0], &p1[1], &p1[2], &p1[3]])
         .unwrap();
-
     let on_disk_len = std::fs::metadata(archive.block_path(k0)).unwrap().len() as usize;
-    assert_eq!(on_disk_len, archive.disk_block_bytes());
-    assert_eq!(on_disk_len % DIRECT_BLOCK_ALIGN, 0);
+    assert_eq!(
+        (on_disk_len, on_disk_len % DIRECT_BLOCK_ALIGN),
+        (archive.disk_block_bytes(), 0)
+    );
 
-    let reqs = vec![
-        archive.make_request(0, k1),
-        archive.make_request(1, k0),
-        archive.make_request(2, k1),
-    ];
-    let plan = PreIoReadPlan::build(&reqs, |_| false);
-    assert_eq!(plan.io_blocks.len(), 2);
-    assert_eq!(plan.dedup_saved, 1);
-    assert_eq!(plan.io_blocks[0].key, k0);
-    assert_eq!(plan.io_blocks[1].key, k1);
-
+    let plan = PreIoReadPlan::build(
+        &[
+            archive.make_request(0, k1),
+            archive.make_request(1, k0),
+            archive.make_request(2, k1),
+        ],
+        |_| false,
+    );
+    assert_eq!(
+        (
+            plan.io_blocks.len(),
+            plan.dedup_saved,
+            plan.io_blocks[0].key,
+            plan.io_blocks[1].key
+        ),
+        (2, 1, k0, k1)
+    );
     let fetched = archive.fetch_plan(&plan).unwrap();
-    let rec0 = archive.unpack_gqa_planes(&fetched[0]).unwrap();
-    let rec1 = archive.unpack_gqa_planes(&fetched[1]).unwrap();
-    assert_eq!(rec0, [&p0[0][..], &p0[1][..], &p0[2][..], &p0[3][..]]);
-    assert_eq!(rec1, [&p1[0][..], &p1[1][..], &p1[2][..], &p1[3][..]]);
+    assert_eq!(
+        archive.unpack_gqa_planes(&fetched[0]).unwrap(),
+        [&p0[0][..], &p0[1][..], &p0[2][..], &p0[3][..]]
+    );
+    assert_eq!(
+        archive.unpack_gqa_planes(&fetched[1]).unwrap(),
+        [&p1[0][..], &p1[1][..], &p1[2][..], &p1[3][..]]
+    );
 }
 
 fn verify_mla_archive_roundtrip_and_corruption() {
@@ -346,25 +302,30 @@ fn verify_mla_archive_roundtrip_and_corruption() {
     assert_eq!(archive.disk_block_bytes() % DIRECT_BLOCK_ALIGN, 0);
     let [c_b, sc_b, pe_b] = DcBoxPageGeometry::mla_plane_bytes();
     let key = ColdBlockKey::new(2, 0, 9);
-    let c_kv = deterministic_bytes(c_b, 101);
-    let c_sc = deterministic_bytes(sc_b, 102);
-    let k_pe = deterministic_bytes(pe_b, 103);
+    let (c_kv, c_sc, k_pe) = (
+        deterministic_bytes(c_b, 101),
+        deterministic_bytes(sc_b, 102),
+        deterministic_bytes(pe_b, 103),
+    );
     archive.write_mla_page(key, [&c_kv, &c_sc, &k_pe]).unwrap();
     let on_disk_len = std::fs::metadata(archive.block_path(key)).unwrap().len() as usize;
-    assert_eq!(on_disk_len, archive.disk_block_bytes());
-    assert_eq!(on_disk_len % DIRECT_BLOCK_ALIGN, 0);
+    assert_eq!(
+        (on_disk_len, on_disk_len % DIRECT_BLOCK_ALIGN),
+        (archive.disk_block_bytes(), 0)
+    );
 
     let plan = PreIoReadPlan::build(&[archive.make_request(0, key)], |_| false);
     let fetched = archive.fetch_plan(&plan).unwrap();
-    let planes = archive.unpack_mla_planes(&fetched[0]).unwrap();
-    assert_eq!(planes, [&c_kv[..], &c_sc[..], &k_pe[..]]);
+    assert_eq!(
+        archive.unpack_mla_planes(&fetched[0]).unwrap(),
+        [&c_kv[..], &c_sc[..], &k_pe[..]]
+    );
 
     // Flip one payload byte on disk to verify FNV-1a corruption detection.
-    let path = archive.block_path(key);
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(&path)
+        .open(archive.block_path(key))
         .unwrap();
     file.seek(SeekFrom::Start(DC_BOX_COLD_HEADER_BYTES as u64))
         .unwrap();
@@ -398,47 +359,30 @@ fn dc_box_achieves_90pct_cold_pruning_with_full_needle_recall() {
 #[test]
 fn pre_io_read_plan_deduplicates_filters_vram_and_coalesces_offsets() {
     let blk = 4096u64 * 4;
-    let k_vram = ColdBlockKey::new(0, 0, 1);
-    let k_c2 = ColdBlockKey::new(0, 0, 2);
-    let k_c3 = ColdBlockKey::new(0, 0, 3);
-    let k_c9 = ColdBlockKey::new(0, 0, 9);
+    let (k_vram, k_c2, k_c3, k_c9) = (
+        ColdBlockKey::new(0, 0, 1),
+        ColdBlockKey::new(0, 0, 2),
+        ColdBlockKey::new(0, 0, 3),
+        ColdBlockKey::new(0, 0, 9),
+    );
     let resident: HashSet<ColdBlockKey> = [k_vram].into_iter().collect();
-
-    let reqs = vec![
-        ColdBlockRequest {
-            requester_id: 0,
-            key: k_c9,
-            file_offset: 9 * blk,
-        },
-        ColdBlockRequest {
-            requester_id: 0,
-            key: k_vram,
-            file_offset: blk,
-        },
-        ColdBlockRequest {
-            requester_id: 1,
-            key: k_c3,
-            file_offset: 3 * blk,
-        },
-        ColdBlockRequest {
-            requester_id: 1,
-            key: k_c9,
-            file_offset: 9 * blk,
-        },
-        ColdBlockRequest {
-            requester_id: 2,
-            key: k_c2,
-            file_offset: 2 * blk,
-        },
-        ColdBlockRequest {
-            requester_id: 2,
-            key: k_c3,
-            file_offset: 3 * blk,
-        },
-    ];
-    let plan = PreIoReadPlan::build(&reqs, |k| resident.contains(&k));
-    assert_eq!(plan.vram_hits, 1);
-    assert_eq!(plan.dedup_saved, 2);
+    let req = |r, k, p| ColdBlockRequest {
+        requester_id: r,
+        key: k,
+        file_offset: p * blk,
+    };
+    let plan = PreIoReadPlan::build(
+        &[
+            req(0, k_c9, 9),
+            req(0, k_vram, 1),
+            req(1, k_c3, 3),
+            req(1, k_c9, 9),
+            req(2, k_c2, 2),
+            req(2, k_c3, 3),
+        ],
+        |k| resident.contains(&k),
+    );
+    assert_eq!((plan.vram_hits, plan.dedup_saved), (1, 2));
     assert_eq!(
         plan.io_blocks,
         vec![
@@ -453,7 +397,7 @@ fn pre_io_read_plan_deduplicates_filters_vram_and_coalesces_offsets() {
             PlannedIoBlock {
                 key: k_c9,
                 file_offset: 9 * blk
-            },
+            }
         ]
     );
     assert_eq!(
@@ -491,15 +435,25 @@ fn direct_block_io_cold_archive_roundtrip_all_modes_and_mla() {
 fn compact_sparse_page_table_maps_decode_and_cross_page_verify_exact() {
     let full_pt: Vec<i32> = (0..20).map(|i| 100 + i).collect();
     let decode = compact_sparse_page_table(&full_pt, &[0, 5, 11, 15], 15 * 64 + 17, 1).unwrap();
-    assert_eq!(decode.logical_pages, vec![0, 5, 11, 15]);
-    assert_eq!(decode.physical_page_table, vec![100, 105, 111, 115]);
-    assert_eq!(decode.sparse_pos_start, 3 * 64 + 17);
+    assert_eq!(
+        (
+            decode.logical_pages,
+            decode.physical_page_table,
+            decode.sparse_pos_start
+        ),
+        (vec![0, 5, 11, 15], vec![100, 105, 111, 115], 3 * 64 + 17)
+    );
 
     // Cross-page verify spanning pages 15 and 16 preserves both tail pages contiguously.
     let verify = compact_sparse_page_table(&full_pt, &[0, 7, 15], 15 * 64 + 62, 4).unwrap();
-    assert_eq!(verify.logical_pages, vec![0, 7, 15, 16]);
-    assert_eq!(verify.physical_page_table, vec![100, 107, 115, 116]);
-    assert_eq!(verify.sparse_pos_start, 2 * 64 + 62);
+    assert_eq!(
+        (
+            verify.logical_pages,
+            verify.physical_page_table,
+            verify.sparse_pos_start
+        ),
+        (vec![0, 7, 15, 16], vec![100, 107, 115, 116], 2 * 64 + 62)
+    );
 }
 
 fn simulate_staggered_schedule(
@@ -507,25 +461,27 @@ fn simulate_staggered_schedule(
     interval: usize,
     steps: u64,
 ) -> (StaggeredL4WorkingSet, Vec<Vec<u64>>) {
-    let cfg = L4WorkingSetConfig {
-        refresh_interval: interval,
-        ..Default::default()
-    };
-    let mut ws = StaggeredL4WorkingSet::new(num_layers, cfg).unwrap();
+    let mut ws = StaggeredL4WorkingSet::new(
+        num_layers,
+        L4WorkingSetConfig {
+            refresh_interval: interval,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let mut refreshed_at = vec![Vec::new(); num_layers];
     for step in 0..steps {
         for (layer, hits) in refreshed_at.iter_mut().enumerate() {
             if ws.should_refresh(layer, step) {
-                let prev_bank = ws.active_bank_id(layer);
-                let prev_pages = ws.active_pages(layer).to_vec();
+                let (prev_bank, prev_pages) =
+                    (ws.active_bank_id(layer), ws.active_pages(layer).to_vec());
                 let new_pages = vec![layer + 10, (step as usize) + 100];
                 let staged = ws.begin_stage_refresh(layer, new_pages.clone()).unwrap();
-                assert_eq!(staged, prev_bank.other());
-                // Active bank remains readable and unmodified until atomic swap commits.
-                assert_eq!(ws.active_bank_id(layer), prev_bank);
-                assert_eq!(ws.active_pages(layer), prev_pages.as_slice());
-                let swapped = ws.commit_staging_swap(layer, step).unwrap();
-                assert_eq!(swapped, staged);
+                assert_eq!(
+                    (staged, ws.active_bank_id(layer), ws.active_pages(layer)),
+                    (prev_bank.other(), prev_bank, prev_pages.as_slice())
+                );
+                assert_eq!(ws.commit_staging_swap(layer, step).unwrap(), staged);
                 assert_eq!(ws.active_pages(layer), new_pages.as_slice());
                 hits.push(step);
             } else {
@@ -538,39 +494,47 @@ fn simulate_staggered_schedule(
 
 #[test]
 fn staggered_l4_working_set_staggers_layers_reuses_active_bank_and_swaps_double_buffers() {
-    let invalid_lo = L4WorkingSetConfig {
-        refresh_interval: 8,
-        ..Default::default()
-    };
-    let invalid_hi = L4WorkingSetConfig {
-        refresh_interval: 64,
-        ..Default::default()
-    };
-    assert!(StaggeredL4WorkingSet::new(4, invalid_lo).is_err());
-    assert!(StaggeredL4WorkingSet::new(4, invalid_hi).is_err());
+    assert!(StaggeredL4WorkingSet::new(
+        4,
+        L4WorkingSetConfig {
+            refresh_interval: 8,
+            ..Default::default()
+        }
+    )
+    .is_err());
+    assert!(StaggeredL4WorkingSet::new(
+        4,
+        L4WorkingSetConfig {
+            refresh_interval: 64,
+            ..Default::default()
+        }
+    )
+    .is_err());
 
     let (mut ws, refreshed_at) = simulate_staggered_schedule(4, 16, 32);
-    assert_eq!(refreshed_at[0], vec![0, 16]);
-    assert_eq!(refreshed_at[1], vec![15, 31]);
-    assert_eq!(refreshed_at[2], vec![14, 30]);
-    assert_eq!(refreshed_at[3], vec![13, 29]);
+    assert_eq!(
+        refreshed_at,
+        vec![vec![0, 16], vec![15, 31], vec![14, 30], vec![13, 29]]
+    );
 
-    let s0 = ws.layer_stats(0);
-    assert_eq!(s0.refresh_count, 2);
-    assert_eq!(s0.reuse_count, 30);
-    assert_eq!(s0.active_bank, BankId::BankA);
-    assert_eq!(s0.last_refresh_step, Some(16));
-    assert!(!s0.staging_pending);
+    let (s0, s1) = (ws.layer_stats(0), ws.layer_stats(1));
+    assert_eq!(
+        (
+            s0.refresh_count,
+            s0.reuse_count,
+            s0.active_bank,
+            s0.last_refresh_step,
+            s0.staging_pending
+        ),
+        (2, 30, BankId::BankA, Some(16), false)
+    );
+    assert_eq!(
+        (s1.refresh_count, s1.reuse_count, s1.last_refresh_step),
+        (2, 30, Some(31))
+    );
 
-    let s1 = ws.layer_stats(1);
-    assert_eq!(s1.refresh_count, 2);
-    assert_eq!(s1.reuse_count, 30);
-    assert_eq!(s1.last_refresh_step, Some(31));
-
-    // Frozen working set suppresses refreshes and swaps without mutating active bank.
     ws.set_frozen(true);
-    assert!(!ws.should_refresh(0, 32));
-    assert!(ws.begin_stage_refresh(0, vec![5, 6]).is_err());
+    assert!(!ws.should_refresh(0, 32) && ws.begin_stage_refresh(0, vec![5, 6]).is_err());
     ws.set_frozen(false);
     assert!(ws.should_refresh(0, 32));
 }
@@ -579,55 +543,50 @@ fn staggered_l4_working_set_staggers_layers_reuses_active_bank_and_swaps_double_
 fn expand_and_coalesce_spans_handles_sub_box_page_boundaries_dedup_and_filtering() {
     let cfg = L4WorkingSetConfig::default();
     let total_tokens = 2048; // 32 pages: L0 sink = [0], L1_hot = [24..32]
-    assert_eq!(cfg.sink_pages(), 1);
-    assert_eq!(cfg.local_window_start_page(total_tokens), 24);
+    assert_eq!(
+        (cfg.sink_pages(), cfg.local_window_start_page(total_tokens)),
+        (1, 24)
+    );
 
-    // Sub-box 7 is tokens [112..128) (last sub-box of page 1): [-1..+4] -> [111..132)
-    // crosses B=16 into sub-box 6 (tok 111) AND crosses 64-token boundary into page 2 (sub-box 8).
-    // Sub-box 12 is tokens [192..208) (first sub-box of page 3): [-1..+4] -> [191..212)
-    // crosses 64-token boundary left into page 2 (sub-box 11) and right into sub-box 13.
-    // Token 10 is in L0 sink (page 0), token 1540 is in L1_hot (page 24), page 9 is L4 resident.
     let spans = [
         TokenSpan::token(10),
         TokenSpan::sub_box(7),
         TokenSpan::sub_box(12),
-        TokenSpan::sub_box(12), // duplicate span
+        TokenSpan::sub_box(12),
         TokenSpan::page(9),
         TokenSpan::token(1540),
     ];
     let resident: HashSet<usize> = [9usize].into_iter().collect();
     let plan = expand_and_coalesce_spans(&spans, total_tokens, &cfg, |p| resident.contains(&p));
 
-    // Sub-box 7 expanded -> [6, 7, 8]; sub-box 12 expanded -> [11, 12, 13].
-    assert!(plan.expanded_sub_boxes.contains(&6));
-    assert!(plan.expanded_sub_boxes.contains(&7));
-    assert!(plan.expanded_sub_boxes.contains(&8));
-    assert!(plan.expanded_sub_boxes.contains(&11));
-    assert!(plan.expanded_sub_boxes.contains(&12));
-    assert!(plan.expanded_sub_boxes.contains(&13));
-
-    // Page 0 (L0) and page 24 (L1_hot) filtered out; page 9 (L4 resident) filtered out.
-    // Page 9's [-1..+4] expansion touches page 8 (tok 575) and page 10 (tok 640..644)!
-    assert_eq!(plan.cold_pages, vec![1, 2, 3, 8, 10]);
+    assert!([6, 7, 8, 11, 12, 13]
+        .iter()
+        .all(|s| plan.expanded_sub_boxes.contains(s)));
+    assert_eq!(
+        (
+            plan.cold_pages.as_slice(),
+            plan.skipped_hot_pages,
+            plan.skipped_resident_pages
+        ),
+        ([1, 2, 3, 8, 10].as_slice(), 2, 1)
+    );
     assert_eq!(
         plan.page_runs,
         vec![
             CoalescedPageRun {
                 start_page: 1,
-                page_count: 3,
+                page_count: 3
             },
             CoalescedPageRun {
                 start_page: 8,
-                page_count: 1,
+                page_count: 1
             },
             CoalescedPageRun {
                 start_page: 10,
-                page_count: 1,
-            },
+                page_count: 1
+            }
         ]
     );
-    assert_eq!(plan.skipped_hot_pages, 2);
-    assert_eq!(plan.skipped_resident_pages, 1);
 
     let pre_io = plan.to_pre_io_plan(0, 0, 7, |k| u64::from(k.page_id) * 4096);
     assert_eq!(
@@ -639,27 +598,23 @@ fn expand_and_coalesce_spans_handles_sub_box_page_boundaries_dedup_and_filtering
 #[test]
 fn dc_box_archive_apst_keepalive_wires_activity_tracker_deterministically() {
     let tmp = tempfile::tempdir().unwrap();
-    let geom = DcBoxPageGeometry::MlaAbsorbed;
-    let mut archive = DcBoxColdArchive::new_temp(tmp.path(), geom, 16).unwrap();
-
-    // Disabled by default -> returns Ok(false) and spawns no keepalive thread.
-    assert!(!archive
-        .enable_apst_keepalive(ApstKeepaliveConfig::default())
-        .unwrap());
-    assert_eq!(archive.apst_ping_count(), 0);
-
-    // Performing a DirectBlockIo write updates the shared activity tracker.
-    let key = ColdBlockKey::new(0, 0, 2);
-    let payload = vec![0x5Au8; archive.payload_bytes()];
-    archive.write_pages(&[(key, payload.as_slice())]).unwrap();
-    let tracker = archive.io_activity_tracker();
-    let last_io = tracker.load(Ordering::Relaxed);
+    let mut archive =
+        DcBoxColdArchive::new_temp(tmp.path(), DcBoxPageGeometry::MlaAbsorbed, 16).unwrap();
     assert!(
-        last_io > 0,
-        "DirectBlockIo write must record I/O activity timestamp"
+        !archive
+            .enable_apst_keepalive(ApstKeepaliveConfig::default())
+            .unwrap()
+            && archive.apst_ping_count() == 0
     );
 
-    // Deterministic suppression while streaming vs firing when idle (zero sleep!).
+    let key = ColdBlockKey::new(0, 0, 2);
+    archive
+        .write_pages(&[(key, vec![0x5Au8; archive.payload_bytes()].as_slice())])
+        .unwrap();
+    let tracker = archive.io_activity_tracker();
+    let last_io = tracker.load(Ordering::Relaxed);
+    assert!(last_io > 0);
+
     let mut last_ping = 0u64;
     assert!(!NvmeApstKeepalive::tick_if_due_at(
         last_io + 100,
@@ -686,16 +641,18 @@ fn dc_box_archive_apst_keepalive_wires_activity_tracker_deterministically() {
         500
     ));
 
-    // Enabling live keepalive creates the >= 4096 B probe file and shuts down cleanly on Drop.
-    let active = archive
+    assert!(archive
         .enable_apst_keepalive(ApstKeepaliveConfig {
             enabled: true,
-            interval_ms: 500,
+            interval_ms: 500
         })
-        .unwrap();
-    assert!(active);
-    let probe_meta = std::fs::metadata(archive.root_dir().join(".xedeek_apst_probe")).unwrap();
-    assert!(probe_meta.len() >= DIRECT_BLOCK_ALIGN as u64);
+        .unwrap());
+    assert!(
+        std::fs::metadata(archive.root_dir().join(".xedeek_apst_probe"))
+            .unwrap()
+            .len()
+            >= DIRECT_BLOCK_ALIGN as u64
+    );
     let root = archive.root_dir().to_path_buf();
     drop(archive);
     assert!(!root.exists());

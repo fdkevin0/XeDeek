@@ -1,8 +1,6 @@
 //! Live Intel Arc A770 differential parity tests for Mistral 5 (`NemoChonk`) ESIMD kernels
 //! and non-gated `MXFP4_G32` `clamped_relu2` MoE kernels.
 
-use std::time::Instant;
-
 use half::f16;
 use xedeek_core::quant::mxfp4::{dequantize_unpack_mxfp4_g32, pack_mxfp4_from_hf_blocks};
 use xedeek_gpu::{
@@ -122,18 +120,7 @@ fn ref_gdp_step(
     out
 }
 
-#[test]
-#[ignore = "requires live Intel Arc A770 GPU"]
-#[expect(
-    clippy::too_many_lines,
-    reason = "existing long integration test function"
-)]
-fn nemochonk_wide_res_layernorm_relu2_router_live() {
-    let mut g = GpuTestCtx::new();
-    let cat = g.catalog.clone();
-    assert!(cat.has_unit(KernelUnit::NemoChonk));
-    let nc = NemoChonkKernels::new(&cat);
-
+fn check_wide_res_and_relu2(g: &mut GpuTestCtx, nc: NemoChonkKernels<'_>) {
     // 1. Clamped squared-ReLU in-place
     let x_relu = f16_vec(256, 11, 20.0);
     let d_relu = g.upload(&x_relu);
@@ -200,7 +187,9 @@ fn nemochonk_wide_res_layernorm_relu2_router_live() {
         })
         .collect();
     g.sync_assert_f16("wide_res_pipeline", d_out, &ref_out, 5e-3, 0.99999);
+}
 
+fn check_layernorm_and_router(g: &mut GpuTestCtx, nc: NemoChonkKernels<'_>) {
     // 3. LayerNorm FP16
     let (ln_x, ln_w, ln_b) = (
         f16_vec(2 * 128, 41, 2.0),
@@ -277,20 +266,21 @@ fn nemochonk_wide_res_layernorm_relu2_router_live() {
         1e-4,
         0.999999,
     );
-    g.finish();
 }
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU"]
-#[expect(
-    clippy::too_many_lines,
-    reason = "existing long integration test function"
-)]
-fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
+fn nemochonk_wide_res_layernorm_relu2_router_live() {
     let mut g = GpuTestCtx::new();
     let cat = g.catalog.clone();
-    let (nc, mxfp4) = (NemoChonkKernels::new(&cat), Mxfp4Kernels::new(&cat));
+    assert!(cat.has_unit(KernelUnit::NemoChonk));
+    let nc = NemoChonkKernels::new(&cat);
+    check_wide_res_and_relu2(&mut g, nc);
+    check_layernorm_and_router(&mut g, nc);
+    g.finish();
+}
 
+fn check_gdp_step(g: &mut GpuTestCtx, nc: NemoChonkKernels<'_>) {
     // 1. GDP Householder=3 recurrence (M=4 prefill + M=1 decode continuity)
     let (h, m_pre) = (4usize, 4usize);
     let ((qkv_pre, dbg_pre), (qkv_dec, dbg_dec)) = (
@@ -341,7 +331,9 @@ fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
     );
     g.sync_assert_f16("gdp_prefill", d_gdp_pre, &ref_pre, 5e-3, 0.99999);
     g.sync_assert_f16("gdp_decode", d_gdp_dec, &ref_dec, 5e-3, 0.99999);
+}
 
+fn check_dsa_sparse_mqa(g: &mut GpuTestCtx, nc: NemoChonkKernels<'_>) {
     // 2. DSA KV scatter + Indexer scores + Radix Top-K + MQA-1 (sparse single + split-KV)
     let (nh, kv_len, topk) = (16usize, 40usize, 12usize);
     let qkv_stride = nh * 256 + 512;
@@ -434,6 +426,16 @@ fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
     }
     g.sync_assert_f16("dsa_mqa256_sparse_s1", d_mqa1, &ref_mqa, 5e-3, 0.99999);
     g.sync_assert_f16("dsa_mqa256_sparse_s4", d_mqa4, &ref_mqa, 5e-3, 0.99999);
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
+    let mut g = GpuTestCtx::new();
+    let cat = g.catalog.clone();
+    let (nc, mxfp4) = (NemoChonkKernels::new(&cat), Mxfp4Kernels::new(&cat));
+    check_gdp_step(&mut g, nc);
+    check_dsa_sparse_mqa(&mut g, nc);
 
     // 3. Non-gated MXFP4_G32 up_relu2 (M=1 and grouped M=3 XMX)
     let (e_cnt, inter, latent) = (2usize, 128usize, 256usize);
@@ -571,22 +573,6 @@ fn decode_argmax_top1_records(words: &[u32]) -> Vec<(u32, f32, f32)> {
         .collect()
 }
 
-fn bench_single_step_us(mut step: impl FnMut()) -> (f64, f64) {
-    for _ in 0..5 {
-        step();
-    }
-    let mut samples = Vec::with_capacity(50);
-    for _ in 0..50 {
-        let t0 = Instant::now();
-        step();
-        samples.push(t0.elapsed().as_secs_f64() * 1e6);
-    }
-    samples.sort_by(f64::total_cmp);
-    let median = samples[samples.len() / 2];
-    let mean = samples.iter().sum::<f64>() / (samples.len() as f64);
-    (median, mean)
-}
-
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU"]
 fn nemochonk_argmax_top1_prob_262k_live() {
@@ -659,34 +645,5 @@ fn nemochonk_argmax_top1_prob_262k_live() {
         );
         assert_eq!(got_max, ref_max, "m4[{r}:{name}]: max_logit mismatch");
     }
-
-    // Single-step GPU latency benchmark on 262,144 FP32 logits: 1-WG topk64 vs 32-WG 2-stage.
-    g.write(d_logits, &cases[0].1);
-    let (topk_med_us, topk_mean_us) = bench_single_step_us(|| {
-        let list = g.rt.compute().unwrap();
-        misc.gpu_topk64_logits_f32(
-            list,
-            d_logits.addr,
-            d_tk_v.addr,
-            d_tk_i.addr,
-            1,
-            VOCAB as i32,
-            None,
-            &[],
-        )
-        .unwrap();
-        list.synchronize().unwrap();
-    });
-    let (fast_med_us, fast_mean_us) = bench_single_step_us(|| {
-        let list = g.rt.compute().unwrap();
-        misc.gpu_argmax_top1_prob_f32(list, &p1, None, &[]).unwrap();
-        list.synchronize().unwrap();
-    });
-    println!(
-        "[262k_readout_bench] 1-WG gpu_topk64_logits_f32: median={topk_med_us:.1} us (mean={topk_mean_us:.1} us) | \
-         32-WG gpu_argmax_top1_prob_f32: median={fast_med_us:.1} us (mean={fast_mean_us:.1} us) | \
-         speedup={:.2}x",
-        topk_med_us / fast_med_us
-    );
     g.finish();
 }

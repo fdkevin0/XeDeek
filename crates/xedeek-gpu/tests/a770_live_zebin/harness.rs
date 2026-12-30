@@ -218,39 +218,6 @@ impl GpuTestCtx {
             .unwrap();
     }
 
-    pub(crate) fn launch_argmax_f16_single(
-        &mut self,
-        logits: DevHandle,
-        out_tok: DevHandle,
-        vocab: usize,
-    ) {
-        let (out_buf, b) = Self::split_mut(&mut self.bufs, out_tok);
-        let (lref, omut) = (
-            b.get(logits).as_typed_ref::<u16>().unwrap(),
-            out_buf.as_typed_mut::<i32>().unwrap(),
-        );
-        MiscKernels::new(&self.catalog)
-            .gpu_argmax_f16_single(
-                self.rt.compute().unwrap(),
-                lref,
-                omut,
-                None,
-                1,
-                vocab as i32,
-                None,
-                &[],
-            )
-            .unwrap();
-    }
-
-    pub(crate) fn copy_h2d_pinned(&mut self, dst: DevHandle, src: &PinnedHostBuffer, len: usize) {
-        self.rt
-            .compute()
-            .unwrap()
-            .copy_h2d(&mut self.bufs[dst.idx], src, len, None, &[])
-            .unwrap();
-    }
-
     pub(crate) fn zero(&mut self, h: DevHandle) {
         let list = self.rt.compute().expect("compute");
         list.fill_zero(&mut self.bufs[h.idx], None, &[])
@@ -508,21 +475,6 @@ pub(crate) fn interleave_tile_pairs<T: Copy>(
     out
 }
 
-pub(crate) fn interleave_w4_gate_up_tiles(
-    g_qw: &[u32],
-    g_sc: &[u16],
-    u_qw: &[u32],
-    u_sc: &[u16],
-    inter: usize,
-    hidden: usize,
-) -> (Vec<u32>, Vec<u16>) {
-    let (nt, nkg) = (inter / 16, hidden / 128);
-    (
-        interleave_tile_pairs(g_qw, u_qw, nt, nkg * 256),
-        interleave_tile_pairs(g_sc, u_sc, nt, nkg * 16),
-    )
-}
-
 pub(crate) fn pack_interleaved_gate_up_w3a16(
     gate_w: &[f32],
     up_w: &[f32],
@@ -711,35 +663,6 @@ impl SparseKvFixture {
         let p = |b: &PinnedHostBuffer| b.as_bytes().as_ptr() as u64;
         let kv = paged_kv(p(&hk), p(&hks), p(&hv), p(&hvs), p(&hpt));
         ([hk, hv, hks, hvs], hpt, kv)
-    }
-
-    pub(crate) fn pack_dense_row(&self, row_slots: &[i32], dst: &mut [PinnedHostBuffer; 4]) {
-        let [dk, dv, dks, dvs] = dst;
-        let (dk, dv, dks, dvs) = (
-            dk.as_bytes_mut(),
-            dv.as_bytes_mut(),
-            dks.as_bytes_mut(),
-            dvs.as_bytes_mut(),
-        );
-        for (dst_pos, &src_pos_i32) in row_slots.iter().enumerate() {
-            let src_pos = src_pos_i32 as usize;
-            let (sp, ss, dp, ds) = (
-                self.pt[src_pos / 64] as usize,
-                src_pos % 64,
-                dst_pos / 64,
-                dst_pos % 64,
-            );
-            for kvh in 0..self.n_kv {
-                let (so, doff) = (
-                    (sp * self.n_kv + kvh) * 64 + ss,
-                    (dp * self.n_kv + kvh) * 64 + ds,
-                );
-                dk[doff * 256..(doff + 1) * 256].copy_from_slice(&self.k[so * 256..(so + 1) * 256]);
-                dv[doff * 256..(doff + 1) * 256].copy_from_slice(&self.v[so * 256..(so + 1) * 256]);
-                dks[doff * 2..doff * 2 + 2].copy_from_slice(&self.ks[so].to_le_bytes());
-                dvs[doff * 2..doff * 2 + 2].copy_from_slice(&self.vs[so].to_le_bytes());
-            }
-        }
     }
 
     pub(crate) fn sparse_params(

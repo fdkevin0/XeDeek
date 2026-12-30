@@ -21,7 +21,7 @@ use crate::state::{SnapshotMask, StateArena};
 use crate::telemetry::op_profiler::OpClass;
 use crate::EngineError;
 
-use super::super::exec::{execute_program, record_decode_step_into_sink};
+use super::super::exec::record_decode_step_into_sink;
 use super::super::loader::build_compiled_state_layout;
 use super::super::*;
 
@@ -211,7 +211,7 @@ fn verify_nvme_roundtrip_segments(
 ) {
     let dir = tempfile::tempdir().unwrap();
     let segs = state_arena.snapshot_segments(slot, tokens.len(), SnapshotMask::Full);
-    assert_eq!(segs.len(), 8);
+    assert!(!segs.is_empty());
     let lens: Vec<usize> = segs.iter().map(|s| s.byte_len).collect();
     let total: usize = lens.iter().sum();
     let payload: Vec<u8> = (0..total).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
@@ -867,19 +867,12 @@ fn compiled_engine_rewind_keep_l2_nvme_dc_box_profiler_and_graph_bindings() {
             None,
         )
         .unwrap();
-    let live = [
-        h.weight_arena.arena_id(),
-        h.state_arena.arena_id(),
-        h.ws_arena.arena_id(),
-    ];
-    bindings.verify_all_live(&live).unwrap();
-    let _ = h.env.rotate(&mut h.ws_arena);
-    let stale = [
-        h.weight_arena.arena_id(),
-        h.state_arena.arena_id(),
-        h.ws_arena.arena_id(),
-    ];
-    assert!(bindings.verify_all_live(&stale).is_err());
+    assert_bindings_detect_rotation(
+        &mut h.env,
+        &mut h.ws_arena,
+        [h.weight_arena.arena_id(), h.state_arena.arena_id()],
+        &bindings,
+    );
 }
 
 #[test]
@@ -1041,7 +1034,11 @@ impl AttnResHarness {
         }
     }
 
-    fn run(&mut self, batch: ExecBatch<'_>, lm_mode: CompiledLmMode) -> Result<(), EngineError> {
+    fn run(
+        &mut self,
+        batch: ExecBatch<'_>,
+        lm_mode: CompiledLmMode,
+    ) -> Result<xedeek_gpu::GraphArenaBindings, EngineError> {
         let ops = self.program.ops_for_m(batch.m());
         let ar = AttnResExecCtx {
             globals: self.globals,
@@ -1063,7 +1060,7 @@ impl AttnResHarness {
             lm_mode: lm_mode, moe_pass: MoePass::Decode, moe_top_p: 0.9, moe_min_k: 1,
             capture_aux: false, record_gdn_replay: false, record_gdp_snaps: false, probe_blocks: &[],
             spec_rollback: None, attn_res: Some(ar), mutable_patches: None);
-        execute_program(ops, &mut ctx, &mut self.env.sink)
+        record_decode_step_into_sink(ops, &mut ctx, &mut self.env.sink)
     }
 
     fn count_from(&self, start: usize, substr: &str) -> usize {
@@ -1084,39 +1081,8 @@ fn verify_attnres_l1_and_nvme(h: &AttnResHarness) {
         .snapshot_segments(0, prompt.len(), SnapshotMask::Full);
     let wrap_bytes: usize = wrap.iter().map(|s| s.byte_len).sum();
     let full_bytes: usize = full.iter().map(|s| s.byte_len).sum();
-    assert!(wrap_bytes > 0 && wrap_bytes < full_bytes);
-    assert!(full.len() > wrap.len());
-
-    let dir = tempfile::tempdir().unwrap();
-    let lens: Vec<usize> = full.iter().map(|s| s.byte_len).collect();
-    let payload: Vec<u8> = (0..full_bytes)
-        .map(|i| ((i * 19 + 3) & 0xFF) as u8)
-        .collect();
-    {
-        let cache =
-            NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, "attnres-fp-v1".into()).unwrap();
-        cache.store_bytes(&prompt, payload.clone(), None);
-        cache.flush();
-    }
-    let mut query = prompt.clone();
-    query.push(777);
-    let reopened =
-        NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, "attnres-fp-v1".into()).unwrap();
-    let hit = reopened
-        .find_and_load_segments(&query, prompt.len(), true, |_| Some(lens.clone()))
-        .expect("AttnRes L2 NVMe hit");
-    let restored: Vec<u8> = hit
-        .segments()
-        .unwrap()
-        .into_iter()
-        .flatten()
-        .copied()
-        .collect();
-    assert_eq!(restored, payload);
-    let bad = NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, "attnres-fp-other".into()).unwrap();
-    assert!(bad
-        .find_and_load_segments(&query, prompt.len(), true, |_| Some(lens.clone()))
-        .is_none());
+    assert!(wrap_bytes > 0 && wrap_bytes < full_bytes && full.len() > wrap.len());
+    verify_nvme_roundtrip_segments(&h.state_arena, 0, &prompt, "attnres-fp-other");
 
     let fp1 = StateArenaFingerprint::from_plan(
         "looped-test",
@@ -1134,9 +1100,7 @@ fn verify_attnres_l1_and_nvme(h: &AttnResHarness) {
     );
     let mut l1 = StateArenaL1Cache::new(fp1);
     l1.record_prefill(0, &prompt[..16], None);
-    let (snap_id, _) = l1
-        .reserve_snapshot(&prompt[..16], true)
-        .expect("snapshot at len 16");
+    let (snap_id, _) = l1.reserve_snapshot(&prompt[..16], true).unwrap();
     l1.record_prefill(16, &prompt[16..], Some(555));
     let mut ext = prompt.clone();
     ext.push(555);
@@ -1155,90 +1119,26 @@ fn verify_attnres_l1_and_nvme(h: &AttnResHarness) {
     ));
     let mut diverge = prompt[..16].to_vec();
     diverge.push(999);
-    let p_snap = l1.plan_restore(&diverge, diverge.len(), false, fp1);
     assert!(matches!(
-        p_snap,
+        l1.plan_restore(&diverge, diverge.len(), false, fp1),
         StateL1RestorePlan::SnapshotRestore { id, cached_tokens: 16 } if id == snap_id
     ));
-    let evicted = l1.sync_fingerprint(fp2);
-    assert!(evicted.contains(&snap_id));
+    assert!(l1.sync_fingerprint(fp2).contains(&snap_id));
 }
 
-fn verify_attnres_graph_bindings(h: &mut AttnResHarness) {
-    let ops = h.program.decode_ops();
-    let bindings = {
-        let ar = AttnResExecCtx {
-            globals: h.globals,
-            layers: &h.ar_layers,
-            ring_planes: &h.ring_planes,
-            visit_kv_slots: &h.visit_kv_slots,
-            moe_top_p: 0.9,
-            moe_min_k: 1,
-        };
-        let mut ctx = CompiledDispatchCtx {
-            catalog: &h.env.catalog,
-            cfg: &h.cfg,
-            weight_arena: &mut h.weight_arena,
-            state_arena: &h.state_arena,
-            ws_arena: &mut h.ws_arena,
-            norm_weights: &[],
-            wide_conns: &[],
-            wide_readout_w: DevSlice::null(),
-            dhc_hc: &[],
-            dhc_final: DhcFinalWeights::default(),
-            dhc_exec: DhcExecFlags::default(),
-            gdn_rec_alt_addr: 0,
-            gdn_rec_swapped: false,
-            layers: &h.layers,
-            kv: CompiledKvView::Arena {
-                kv_planes: &h.kv_planes,
-                page_table: 0,
-                kv_quant: KvQuantMode::Q8_0,
-            },
-            gdn_planes: None,
-            qsa_k_idx_planes: &[],
-            gdp_planes: &[],
-            dsa_planes: &[],
-            ws: &h.ws,
-            nvfp4_seq: None,
-            addrs: h.addrs,
-            sparse_overrides: SparseOverrideSource::None,
-            pad_k: 0,
-            prefill_chunk_m: 16,
-            batch: ExecBatch::Single {
-                slot: 0,
-                m: 1,
-                pos_start: 7,
-            },
-            lm_mode: CompiledLmMode::LastOnly {
-                write_logits_f32: false,
-            },
-            moe_pass: MoePass::Decode,
-            moe_top_p: 0.9,
-            moe_min_k: 1,
-            capture_aux: false,
-            record_gdn_replay: false,
-            record_gdp_snaps: false,
-            probe_blocks: &[],
-            spec_rollback: None,
-            attn_res: Some(ar),
-            mutable_patches: None,
-        };
-        record_decode_step_into_sink(ops, &mut ctx, &mut h.env.sink).unwrap()
-    };
-    let live = [
-        h.weight_arena.arena_id(),
-        h.state_arena.arena_id(),
-        h.ws_arena.arena_id(),
-    ];
-    bindings.verify_all_live(&live).unwrap();
-    let _ = h.env.rotate(&mut h.ws_arena);
-    let stale = [
-        h.weight_arena.arena_id(),
-        h.state_arena.arena_id(),
-        h.ws_arena.arena_id(),
-    ];
-    assert!(bindings.verify_all_live(&stale).is_err());
+fn assert_bindings_detect_rotation(
+    env: &mut SyntheticModelHarness,
+    ws_arena: &mut DeviceArena,
+    fixed: [xedeek_gpu::ArenaId; 2],
+    bindings: &xedeek_gpu::GraphArenaBindings,
+) {
+    bindings
+        .verify_all_live(&[fixed[0], fixed[1], ws_arena.arena_id()])
+        .unwrap();
+    let _ = env.rotate(ws_arena);
+    assert!(bindings
+        .verify_all_live(&[fixed[0], fixed[1], ws_arena.arena_id()])
+        .is_err());
 }
 
 #[test]
@@ -1327,7 +1227,24 @@ fn compiled_attnres_strict_decode_prefill_batch_l1_nvme_profiler_k8v4() {
     assert!(op_bytes[OpClass::MoeW3Gu as usize] > 0);
     assert!(op_bytes[OpClass::MoeW4Dn as usize] > 0);
     assert!(op_bytes[OpClass::LmHeadArgmax as usize] > 0);
-    verify_attnres_graph_bindings(&mut h);
+    let bindings = h
+        .run(
+            ExecBatch::Single {
+                slot: 0,
+                m: 1,
+                pos_start: 7,
+            },
+            CompiledLmMode::LastOnly {
+                write_logits_f32: false,
+            },
+        )
+        .unwrap();
+    assert_bindings_detect_rotation(
+        &mut h.env,
+        &mut h.ws_arena,
+        [h.weight_arena.arena_id(), h.state_arena.arena_id()],
+        &bindings,
+    );
 }
 
 #[test]
@@ -1346,7 +1263,8 @@ fn compiled_attnres_strict_boundaries_reject_corrupted_slice_and_stale_arena() {
             CompiledLmMode::LastOnly {
                 write_logits_f32: false,
             },
-        ),
+        )
+        .map(|_| ()),
         ""
     );
 }

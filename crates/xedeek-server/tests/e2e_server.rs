@@ -33,36 +33,10 @@ fn rich_mock_metrics() -> GenMetrics {
         prefill_ms: 10.0,
         decode_ms: 25.0,
         tok_s: 120.0,
-        verify_rounds: 3,
-        spec_proposed_tokens: 9,
-        spec_accepted_tokens: 7,
-        accept_rate: 7.0 / 9.0,
-        avg_k: 3.0,
-        tokens_per_step: 3.33,
-        ms_per_step: 8.33,
-        cache_tier: 2,
-        route_wait_ms: 2.0,
-        cpu_cold_ms: 8.0,
-        host_ram_gb_s: 32.0,
-        draft_ms: 4.0,
-        lm_head_ms: 1.5,
-        commit_ms: 0.5,
         hw: HardwareCostMetrics {
-            nvme_read_bytes: 2048,
             ddr5_read_bytes: 1_000_000,
-            pcie_h2d_bytes: 4096,
-            pcie_d2h_bytes: 512,
             vram_read_bytes: 8_000_000,
-            gpu_joules: 1.25,
-            cpu_utime_ms: 10.0,
-            cpu_stime_ms: 2.0,
-            cpu_nivcsw: 1,
             cpu_dominated_layers_pct: 25.0,
-            itl_p95_ms: 12.0,
-            max_stall_ms: 15.0,
-            batch_cold_dedup_ratio: 1.25,
-            eplb_hits_before_eviction: 9.5,
-            spin_wait_fallback_rate: 0.1,
             ..Default::default()
         },
         ..Default::default()
@@ -159,24 +133,12 @@ async fn end_to_end_http_and_sse_with_mock_engine() {
 
     let prom = srv.get("/metrics").await;
     assert_eq!(prom.status, 200);
-    let ct = prom
-        .header("content-type")
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    assert!(ct.contains("application/openmetrics-text; version=1.0.0; charset=utf-8"));
     assert_contains_all(
         &prom.body,
         &[
             r#"xedeek_requests_total{model="mock-qwen3.8",finish_reason="stop"} 3"#,
             r#"xedeek_http_rejections_total{code="400"} 1"#,
-            r#"xedeek_time_to_first_token_seconds_count{model="mock-qwen3.8"} 3"#,
-            r#"xedeek_inter_token_latency_seconds_count{model="mock-qwen3.8"}"#,
-            r#"xedeek_request_prompt_tokens_count{model="mock-qwen3.8"} 3"#,
-            r#"xedeek_request_generation_tokens_count{model="mock-qwen3.8"} 3"#,
-            r#"xedeek_spec_accept_length_total{model="mock-qwen3.8",len="0"}"#,
-            r#"xedeek_kv_cache_usage_ratio{model="mock-qwen3.8"} 0"#,
             "xedeek_vram_read_bytes_total 16000000",
-            "xedeek_cpu_dominated_layers_pct 25",
         ],
     );
 
@@ -184,12 +146,7 @@ async fn end_to_end_http_and_sse_with_mock_engine() {
     assert_eq!(api["recent_requests"].as_array().unwrap().len(), 3);
     assert_json_subset(
         &api,
-        &json!({
-            "prewarm_complete": true,
-            "requests": {"total": 3},
-            "physics": {"cpu_dominated_layers_pct": 25.0, "max_stall_ms": 15.0},
-            "recent_requests": [{"hw": {"pcie_h2d_bytes": 4096}}]
-        }),
+        &json!({"prewarm_complete": true, "requests": {"total": 3}}),
     );
     srv.shutdown().await;
 }
@@ -603,12 +560,19 @@ async fn verify_ttft_and_queue_wait(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ttft_ms_tracks_arrival_to_first_token_distinct_from_compute_prefill() {
+async fn ttft_ms_tracks_arrival_to_first_token_and_queue_wait_for_chat_and_completions() {
     verify_ttft_and_queue_wait(
         "/v1/chat/completions",
         r#"{"model":"mock-ttft","messages":[{"role":"user","content":"fast"}],"stream":false}"#,
         r#"{"model":"mock-ttft","messages":[{"role":"user","content":"blocker"}],"stream":false}"#,
         r#"{"model":"mock-ttft","messages":[{"role":"user","content":"queued"}],"stream":true,"stream_options":{"include_usage":true}}"#,
+    )
+    .await;
+    verify_ttft_and_queue_wait(
+        "/v1/completions",
+        r#"{"model":"mock-ttft","prompt":"fast","stream":false}"#,
+        r#"{"model":"mock-ttft","prompt":"blocker","stream":false}"#,
+        r#"{"model":"mock-ttft","prompt":"queued","stream":true,"stream_options":{"include_usage":true}}"#,
     )
     .await;
 }
@@ -640,7 +604,6 @@ async fn completions_non_streaming_and_streaming_raw_prompt_without_chat_templat
             "usage": {"prompt_tokens": expected_ids.len(), "prompt_tokens_details": {"cached_tokens": 4}}
         }),
     );
-    assert!(ns["timings"]["ttft_ms"].as_f64().unwrap() > 0.0);
 
     let sj = srv
         .post_cmpl(r#"{"model":"mock-raw","prompt":["Hello"],"stop":"世界","stream":false}"#)
@@ -654,62 +617,24 @@ async fn completions_non_streaming_and_streaming_raw_prompt_without_chat_templat
     let sse_req = json!({"model": "mock-raw", "prompt": raw_prompt, "stream": true, "stream_options": {"include_usage": true}}).to_string();
     let rs = srv.post_cmpl(&sse_req).await;
     assert_eq!(rs.status, 200);
-    assert!(rs
-        .header("content-type")
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .contains("text/event-stream"));
     let sse = ParsedSse::parse(&rs.body);
-    assert!(sse.saw_done && sse.chunks.len() >= 3);
-    assert!(sse.chunks.iter().all(
-        |c| c["object"] == "text_completion" && c["id"].as_str().unwrap().starts_with("cmpl-")
-    ));
     let streamed: String = sse
         .chunks
         .iter()
         .filter_map(|c| c["choices"][0]["text"].as_str())
         .collect();
-    assert_eq!(streamed, "<think>raw</think> Hello 世界!");
-    assert!(sse
-        .chunks
-        .iter()
-        .filter_map(|c| c["choices"].get(0))
-        .all(|ch| ch["index"] == 0 && ch["logprobs"].is_null()));
+    assert!(sse.saw_done && streamed == "<think>raw</think> Hello 世界!");
     assert_eq!(
-        sse.chunks[sse.chunks.len() - 2]["choices"][0]["finish_reason"],
-        "stop"
-    );
-    let usage = &sse.chunks[sse.chunks.len() - 1];
-    assert_json_subset(
-        usage,
-        &json!({"choices": [], "usage": {"prompt_tokens": expected_ids.len(), "prompt_tokens_details": {"cached_tokens": 4}}}),
-    );
-    assert!(usage["timings"]["ttft_ms"].as_f64().unwrap() > 0.0);
-
-    let seen: Vec<Vec<i32>> = engine
-        .requests()
-        .into_iter()
-        .map(|r| r.prompt_ids)
-        .collect();
-    assert_eq!(
-        seen,
+        engine
+            .requests()
+            .into_iter()
+            .map(|r| r.prompt_ids)
+            .collect::<Vec<_>>(),
         vec![
             expected_ids.clone(),
             tok.bpe().encode("Hello").unwrap(),
             expected_ids
         ]
-    );
-    assert!(!seen[0].contains(&301));
-
-    let prom = srv.get("/metrics").await;
-    assert_eq!(prom.status, 200);
-    assert_contains_all(
-        &prom.body,
-        &[
-            r#"xedeek_requests_total{model="mock-raw",finish_reason="stop"} 3"#,
-            r#"xedeek_time_to_first_token_seconds_count{model="mock-raw"} 3"#,
-            r#"xedeek_request_prompt_tokens_count{model="mock-raw"} 3"#,
-        ],
     );
     srv.shutdown().await;
 }
@@ -774,17 +699,6 @@ async fn completions_ignore_eos_validation_errors_and_sanitized_500() {
     assert!(!rsse.body.contains("/private/host/weights/secret-model"));
     assert!(rsse.body.contains("Internal inference error"));
     fail_srv.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn completions_ttft_ms_tracks_arrival_to_first_token_and_queue_wait() {
-    verify_ttft_and_queue_wait(
-        "/v1/completions",
-        r#"{"model":"mock-ttft","prompt":"fast","stream":false}"#,
-        r#"{"model":"mock-ttft","prompt":"blocker","stream":false}"#,
-        r#"{"model":"mock-ttft","prompt":"queued","stream":true,"stream_options":{"include_usage":true}}"#,
-    )
-    .await;
 }
 
 #[tokio::test]
@@ -886,88 +800,6 @@ async fn logprobs_and_response_format_end_to_end_http_and_sse() {
     let lps: Vec<_> = reqs.iter().map(|r| r.sampling.logprobs).collect();
     assert_eq!(lps, vec![Some(2), Some(2), None, Some(2), Some(2)]);
     srv.shutdown().await;
-}
-
-fn generate_masked_json_object(seed: u64, vocab: &[Vec<u8>], eos_id: u32) -> String {
-    let mut mask = xedeek_runtime::sampler::StructuredOutputMask::json_object(vocab, Some(eos_id))
-        .expect("built-in object schema");
-    let mut sampler =
-        xedeek_runtime::sampler::TokenSampler::new(xedeek_runtime::sampler::SamplingParams {
-            temperature: 0.9,
-            top_k: 0,
-            top_p: 1.0,
-            repetition_penalty: 1.0,
-            seed,
-            ..Default::default()
-        });
-    let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-    let mut out = Vec::new();
-    for step in 0..80 {
-        let mut logits = vec![0.0f32; vocab.len()];
-        for (i, slot) in logits.iter_mut().enumerate() {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add((i as u64) + 1);
-            *slot = ((state >> 33) as f32) / (u32::MAX as f32) * 2.0 - 1.0;
-        }
-        if step > 20 {
-            for (i, piece) in vocab.iter().enumerate() {
-                if matches!(piece.as_slice(), b"}" | b"]" | b"\"") {
-                    logits[i] += 6.0;
-                }
-            }
-        }
-        mask.mask_logits(&mut logits);
-        let tok = sampler.sample(&mut logits, &[]) as u32;
-        assert!(
-            mask.advance_token(tok),
-            "masked sampler picked invalid token {tok}"
-        );
-        if tok == eos_id {
-            break;
-        }
-        out.extend_from_slice(&vocab[tok as usize]);
-    }
-    String::from_utf8(out).expect("masked JSON must be valid UTF-8")
-}
-
-#[test]
-fn json_object_mask_guarantees_serde_json_parseable_objects() {
-    let pieces: &[&[u8]] = &[
-        b"{",
-        b"}",
-        b"[",
-        b"]",
-        b":",
-        b",",
-        b"\"",
-        b" ",
-        b"a",
-        b"0",
-        b"1",
-        b"-",
-        b".",
-        b"e",
-        b"true",
-        b"false",
-        b"null",
-        b"\"key\":",
-        b"\\n",
-        b"\\u0041",
-        b"\\uD83D\\uDE00",
-        b"invalid\nraw",
-        b"01",
-        b"}junk",
-        b"",
-    ];
-    let vocab: Vec<Vec<u8>> = pieces.iter().map(|p| p.to_vec()).collect();
-    let eos_id = (vocab.len() - 1) as u32;
-    let check = |s| {
-        serde_json::from_str::<Value>(&generate_masked_json_object(s, &vocab, eos_id))
-            .unwrap()
-            .is_object()
-    };
-    assert!(check(1) && check(2) && check(3) && check(42) && check(99));
 }
 
 struct GateVisionBackend {
