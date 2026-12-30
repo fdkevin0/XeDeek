@@ -241,3 +241,16 @@ pub(crate) fn batch_routed_slices(b: &[u8]) -> (&[i32], &[f32], &[i32]) {
         bytemuck::cast_slice(&b[BATCH_ROUTED_KEFF_OFF..SIZEOF_BATCH_ROUTED_PACK]),
     )
 }
+
+/// Decodes `(ids, wts, keff)` slices from a raw `SIZEOF_PREFILL_ROUTED_PACK` buffer.
+#[inline]
+pub(crate) fn prefill_routed_slices(b: &[u8]) -> (&[i32], &[f32], &[i32]) {
+    let part = PREFILL_CHUNK_M * MAX_ROUTED_EXPERTS_CAP * 4;
+    let kb = PREFILL_CHUNK_M * 4;
+    let b = &b[..SIZEOF_PREFILL_ROUTED_PACK];
+    (
+        bytemuck::cast_slice(&b[..part]),
+        bytemuck::cast_slice(&b[part..part * 2]),
+        bytemuck::cast_slice(&b[part * 2..part * 2 + kb]),
+    )
+}

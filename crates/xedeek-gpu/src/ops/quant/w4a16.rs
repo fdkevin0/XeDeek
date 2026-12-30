@@ -287,6 +287,22 @@ impl W4a16Kernels<'_> {
             bytes_2d_i32(m, n, 2),
             bytes_2d_i32(m, n, 4),
         );
+        if m > 8 && logits.is_none() {
+            return dispatch_kernel!(
+                self.0, sink, hot: HotKernel::DenseF16DpasPrefill,
+                2d((16, 1), (ceil_div(n, 32) as u32, ceil_div(m, 32) as u32)),
+                [r_ptr: (p.x, xb), r_ptr: p.weight, r_opt: up, r_opt: (bias, bb), r_opt: (res, yb), w_opt: (out, yb), i32: m, i32: n, i32: k],
+                signal, wait
+            );
+        }
+        if m <= 8 && n <= 16_384 && k >= 512 {
+            return dispatch_kernel!(
+                self.0, sink, hot: HotKernel::DenseF16SplitK,
+                2d((32, 1), ((n / 4) as u32, m as u32)),
+                [r_ptr: (p.x, xb), r_ptr: p.weight, r_opt: up, r_opt: (bias, bb), r_opt: (res, yb), w_opt: (out, yb), w_opt: (logits, lb), i32: m, i32: n, i32: k],
+                signal, wait
+            );
+        }
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::DenseF16,
             2d((16, 1), ((n / 16) as u32, ceil_div(m, 8) as u32)),

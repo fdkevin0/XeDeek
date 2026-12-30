@@ -706,3 +706,91 @@ fn jinja_preserves_reasoning_alias_and_converts_content_at_the_protocol_boundary
     let body = json!({"messages":[{"role":"user","content":[{"type":"text","text":"he"},{"type":"text","text":"llo"}]},{"role":"assistant","reasoning":"why","content":null}]});
     assert_eq!(render(&model, body, false), "[hello]why[]");
 }
+
+#[test]
+fn non_thinking_instruct_strips_untrained_think_tokens_while_thinking_preserves_them() {
+    // Non-thinking Instruct template (including legacy history stripping of `</think>`):
+    // must strip untrained `<think>`/`</think>` added_tokens while preserving vocab_size.
+    let inst = jinja_model(concat!(
+        "{%- for m in messages %}",
+        "{%- if '</think>' in m.content %}{{ m.content.split('</think>')[-1] }}{%- else %}{{ m.content }}{%- endif %}",
+        "{%- endfor %}",
+        "{%- if add_generation_prompt %}<|im_start|>assistant\n{%- endif %}"
+    ));
+    assert_eq!(inst.vocab_size(), 305);
+    let inst_ids = inst.encode_text("<think>hello</think>").unwrap();
+    assert!(!inst_ids.contains(&303));
+    assert!(!inst_ids.contains(&304));
+    assert_eq!(
+        inst.bpe().decode(&inst_ids, true).unwrap(),
+        "<think>hello</think>"
+    );
+
+    // Thinking template with `enable_thinking` preserves atomic `<think>`/`</think>` IDs.
+    let think = jinja_model(concat!(
+        "{%- for m in messages %}{{ m.content }}{%- endfor %}",
+        "{%- if add_generation_prompt %}<|im_start|>assistant\n",
+        "{%- if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n{%- else %}<think>\n{%- endif %}",
+        "{%- endif %}"
+    ));
+    let think_ids = think.encode_text("<think>hello</think>").unwrap();
+    assert!(think_ids.contains(&303));
+    assert!(think_ids.contains(&304));
+
+    // Always-thinking template (no `enable_thinking`, `<think>` emitted in generation prompt)
+    // also preserves atomic `<think>`/`</think>` IDs.
+    let always = jinja_model(
+        "{%- for m in messages %}{{ m.content }}{%- endfor %}{%- if add_generation_prompt %}<|im_start|>assistant\n<think>\n{%- endif %}",
+    );
+    let always_ids = always.encode_text("<think>hello</think>").unwrap();
+    assert!(always_ids.contains(&303));
+    assert!(always_ids.contains(&304));
+}
+
+#[test]
+fn thinking_generation_prompt_emits_turn1_pre_gen_cache_breakpoint() {
+    let think = jinja_model(concat!(
+        "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor %}",
+        "{%- if add_generation_prompt %}<|im_start|>assistant\n",
+        "{%- if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n{%- else %}<think>\n{%- endif %}",
+        "{%- endif %}"
+    ));
+    let turn1 = encode_chat(
+        &think,
+        json!({"messages":[
+            {"role":"system","content":"hello"},
+            {"role":"user","content":"hello"}
+        ]}),
+        false,
+    );
+    let turn2 = encode_chat(
+        &think,
+        json!({"messages":[
+            {"role":"system","content":"hello"},
+            {"role":"user","content":"hello"},
+            {"role":"assistant","content":"hello"},
+            {"role":"user","content":"hello"}
+        ]}),
+        false,
+    );
+    assert_eq!(turn1.cache_breakpoints.len(), 1);
+    let bp = turn1.cache_breakpoints[0];
+    assert!(bp > turn1.system_end && bp < turn1.token_ids.len());
+    assert_eq!(&turn1.token_ids[..bp], &turn2.token_ids[..bp]);
+    assert_ne!(
+        &turn1.token_ids[..],
+        &turn2.token_ids[..turn1.token_ids.len()]
+    );
+
+    // Non-thinking template emits no automatic pre-generation breakpoint.
+    let plain = jinja_model(concat!(
+        "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor %}",
+        "{%- if add_generation_prompt %}<|im_start|>assistant\n{%- endif %}"
+    ));
+    let plain_t1 = encode_chat(
+        &plain,
+        json!({"messages":[{"role":"user","content":"hello"}]}),
+        false,
+    );
+    assert_eq!(plain_t1.cache_breakpoints, Vec::<usize>::new());
+}

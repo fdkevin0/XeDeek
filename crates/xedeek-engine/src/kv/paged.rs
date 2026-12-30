@@ -524,16 +524,93 @@ impl<'a> PagedKvView<'a> {
     }
 }
 
-fn iter_page_slices(
+/// Visits each coalesced `(layer_plane_slice, stage_offset, byte_len)` across contiguous runs
+/// of physical page IDs inside `chunk`.
+fn try_for_each_run_plane(
     layers: &[PagedKvLayer],
-    phys: usize,
     plane_bytes: [usize; 4],
-) -> impl Iterator<Item = (DevSlice, usize)> + '_ {
-    layers.iter().flat_map(move |l| {
-        l.0.into_iter()
-            .zip(plane_bytes)
-            .map(move |(s, n)| (s.offset_bytes(phys * n), n))
-    })
+    chunk: &[i32],
+    mut f: impl FnMut(DevSlice, usize, usize) -> Result<(), KvError>,
+) -> Result<usize, KvError> {
+    let mut cur = 0;
+    let mut idx = 0;
+    while idx < chunk.len() {
+        let start_phys = chunk[idx];
+        let mut run = 1;
+        while idx + run < chunk.len() && chunk[idx + run] == start_phys + run as i32 {
+            run += 1;
+        }
+        for l in layers {
+            for (slice, n) in l.0.into_iter().zip(plane_bytes) {
+                let len = run * n;
+                f(slice.offset_bytes(start_phys as usize * n), cur, len)?;
+                cur += len;
+            }
+        }
+        idx += run;
+    }
+    Ok(cur)
+}
+
+/// Maps every `(stage_off, snap_off, plane_len)` pair between `(run, layer, plane, page_in_run)`
+/// coalesced DMA layout and canonical `[page][layer][kd, ks, vd, vs]` snapshot layout.
+fn for_each_run_plane_page(
+    chunk: &[i32],
+    num_layers: usize,
+    plane_bytes: [usize; 4],
+    mut f: impl FnMut(usize, usize, usize),
+) {
+    let layer_bytes: usize = plane_bytes.iter().sum();
+    let page_bytes = num_layers * layer_bytes;
+    let mut cur = 0;
+    let mut idx = 0;
+    while idx < chunk.len() {
+        let start_phys = chunk[idx];
+        let mut run = 1;
+        while idx + run < chunk.len() && chunk[idx + run] == start_phys + run as i32 {
+            run += 1;
+        }
+        for layer_idx in 0..num_layers {
+            let mut plane_off = 0;
+            for n in plane_bytes {
+                for r in 0..run {
+                    let snap = (idx + r) * page_bytes + layer_idx * layer_bytes + plane_off;
+                    f(cur, snap, n);
+                    cur += n;
+                }
+                plane_off += n;
+            }
+        }
+        idx += run;
+    }
+}
+
+/// De-interleaves `(run, layer, plane, page_in_run)` staged D2H bytes into the canonical
+/// `[page][layer][kd, ks, vd, vs]` KV snapshot layout.
+fn deinterleave_page_runs(
+    chunk: &[i32],
+    num_layers: usize,
+    plane_bytes: [usize; 4],
+    stage: &[u8],
+    out: &mut [u8],
+) {
+    for_each_run_plane_page(chunk, num_layers, plane_bytes, |st, sn, n| {
+        out[sn..sn + n].copy_from_slice(&stage[st..st + n]);
+    });
+}
+
+/// Interleaves canonical `[page][layer][kd, ks, vd, vs]` KV snapshot bytes into
+/// `(run, layer, plane, page_in_run)` order for coalesced H2D DMA uploads.
+fn interleave_page_runs(
+    chunk: &[i32],
+    num_layers: usize,
+    plane_bytes: [usize; 4],
+    src: &[u8],
+    stage: &mut [u8],
+) {
+    for_each_run_plane_page(chunk, num_layers, plane_bytes, |st, sn, n| {
+        stage[st..st + n].copy_from_slice(&src[sn..sn + n]);
+    });
 }
 
 fn batch_pages_for_stage(stage: &PinnedHostBuffer, page_bytes: usize) -> Result<usize, KvError> {
@@ -705,16 +782,24 @@ impl PagedKvDevice {
         let batch_pages = batch_pages_for_stage(stage, page_bytes)?;
         let mut out = vec![0u8; num_pages * page_bytes];
         for (bi, chunk) in pt[..num_pages].chunks(batch_pages).enumerate() {
-            let mut cur = 0;
-            for &phys in chunk {
-                for (src, len) in iter_page_slices(&self.layers, phys as usize, self.plane_bytes) {
-                    src.copy_d2h(&self.kv_arena, list, stage, cur, len, None, &[])?;
-                    cur += len;
-                }
-            }
+            let cur = try_for_each_run_plane(
+                &self.layers,
+                self.plane_bytes,
+                chunk,
+                |slice, off, len| {
+                    slice.copy_d2h(&self.kv_arena, list, stage, off, len, None, &[])?;
+                    Ok(())
+                },
+            )?;
             list.synchronize()?;
             let dst_off = bi * batch_pages * page_bytes;
-            out[dst_off..dst_off + cur].copy_from_slice(&stage.as_bytes()[..cur]);
+            deinterleave_page_runs(
+                chunk,
+                self.layers.len(),
+                self.plane_bytes,
+                &stage.as_bytes()[..cur],
+                &mut out[dst_off..dst_off + cur],
+            );
         }
         Ok(out)
     }
@@ -743,15 +828,20 @@ impl PagedKvDevice {
         }
         self.ensure_tokens_slot(slot, list, num_tokens)?;
         for (bi, src_chunk) in src_bytes.chunks(batch_pages * page_bytes).enumerate() {
-            stage.as_bytes_mut()[..src_chunk.len()].copy_from_slice(src_chunk);
             let p_off = bi * batch_pages;
-            let mut cur = 0;
-            for &phys in &self.pool.page_table(slot)[p_off..p_off + src_chunk.len() / page_bytes] {
-                for (dst, len) in iter_page_slices(&self.layers, phys as usize, self.plane_bytes) {
-                    dst.copy_h2d(&mut self.kv_arena, list, stage, cur, len, None, &[])?;
-                    cur += len;
-                }
-            }
+            let chunk_pages = src_chunk.len() / page_bytes;
+            let chunk = &self.pool.page_table(slot)[p_off..p_off + chunk_pages];
+            interleave_page_runs(
+                chunk,
+                self.layers.len(),
+                self.plane_bytes,
+                src_chunk,
+                &mut stage.as_bytes_mut()[..src_chunk.len()],
+            );
+            try_for_each_run_plane(&self.layers, self.plane_bytes, chunk, |slice, off, len| {
+                slice.copy_h2d(&mut self.kv_arena, list, stage, off, len, None, &[])?;
+                Ok(())
+            })?;
             list.synchronize()?;
         }
         Ok(())
@@ -1016,5 +1106,28 @@ mod tests {
         p.reset_slot(0);
         assert_eq!((p.allocated_tokens(0), p.free_pages()), (0, 3));
         assert_eq!((p.page_table(0), p.page_table(1)), (&[][..], &[2][..]));
+    }
+
+    #[test]
+    fn coalesced_page_runs_interleave_and_deinterleave_roundtrip() {
+        let plane_bytes = [4, 2, 4, 2];
+        let num_layers = 2;
+        let page_bytes = num_layers * plane_bytes.iter().sum::<usize>();
+        let pages = [5i32, 6, 2, 9, 10];
+        let canonical: Vec<u8> = (0..(pages.len() * page_bytes) as u8).collect();
+        let mut staged = vec![0u8; canonical.len()];
+        let mut restored = vec![0u8; canonical.len()];
+
+        interleave_page_runs(&pages, num_layers, plane_bytes, &canonical, &mut staged);
+        // First contiguous run [5, 6] groups layer 0 plane 0 of pages 0 and 1 back-to-back.
+        assert_eq!(&staged[0..4], &canonical[0..4]);
+        assert_eq!(&staged[4..8], &canonical[page_bytes..page_bytes + 4]);
+        // Second contiguous run [2] starts immediately after run 0 (2 pages * 24 B = 48 B).
+        assert_eq!(
+            &staged[2 * page_bytes..2 * page_bytes + 4],
+            &canonical[2 * page_bytes..2 * page_bytes + 4]
+        );
+        deinterleave_page_runs(&pages, num_layers, plane_bytes, &staged, &mut restored);
+        assert_eq!(restored, canonical);
     }
 }

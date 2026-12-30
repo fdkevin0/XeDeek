@@ -28,6 +28,28 @@ fn read(path: &Path) -> Result<Option<String>, TokenizerError> {
     }
 }
 
+fn template_emits_think_in_generation_prompt(template: &str) -> bool {
+    match template.rfind("add_generation_prompt") {
+        Some(pos) => template[pos..].contains("<think>"),
+        None => template.contains("<think>"),
+    }
+}
+
+fn should_strip_unused_think(tekken: bool, cfg: &Value) -> bool {
+    if tekken || cfg["tokenizer_class"] == "Qwen4Tokenizer" {
+        return false;
+    }
+    let Some(template) = cfg["chat_template"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return false;
+    };
+    template.contains("add_generation_prompt")
+        && !template.contains("enable_thinking")
+        && !template_emits_think_in_generation_prompt(template)
+}
+
 impl ModelTokenizer {
     /// The checkpoint's vocabulary and tokenizer pipeline.
     #[must_use]
@@ -124,7 +146,10 @@ impl ModelTokenizer {
         protocol: Option<ChatProtocol>,
     ) -> Result<Self, TokenizerError> {
         let tekken = super::tekken::is_tekken_json(&spec) && spec["config"]["version"] == "v15";
-        let tokenizer = BpeTokenizer::from_json_value(spec)?;
+        let tokenizer = BpeTokenizer::from_json_value_with_policy(
+            spec,
+            should_strip_unused_think(tekken, cfg),
+        )?;
         let eos = token_text(&cfg["eos_token"]);
         let generation = GenerationPolicy::load(
             &tokenizer,

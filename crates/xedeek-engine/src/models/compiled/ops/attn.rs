@@ -180,6 +180,36 @@ pub(crate) fn dispatch_kv_write<S: ComputeSink + ?Sized>(
     Ok(())
 }
 
+fn dispatch_gqa_128<S: ComputeSink + ?Sized>(
+    ctx: &CompiledDispatchCtx<'_>,
+    sink: &mut S,
+    kv: PagedKvBufs,
+    (pt, qrot_a, out_a): (u64, u64, u64),
+    (per_m, pos, eff, nh, nkv): (i32, i32, i32, i32, i32),
+) -> Result<(), EngineError> {
+    let (attn, kv_q) = (AttnKernels::new(ctx.catalog), ctx.kv.kv_quant());
+    if per_m > 8 {
+        let p = pod!(GqaXmxPrefill128Params; q_rot = qrot_a, k_pages = kv.k_pages, k_scales = kv.k_scales,
+            v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = kv.page_table, attn_out = out_a,
+            m = per_m, pos_start = pos, n_heads = nh, n_kv_heads = nkv);
+        return Ok(attn.gqa_xmx_prefill_128(sink, &p, kv_q, None, &[])?);
+    }
+    let p = pod!(GqaFlashDecodeParams; q_rot = qrot_a, k_pages = kv.k_pages, k_scales = kv.k_scales,
+        v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = pt, attn_out = out_a, m = per_m,
+        pos_start_imm = eff, n_heads = nh, n_kv_heads = nkv);
+    let split_scratch = (per_m == 1 && eff >= 256 && (4..=16).contains(&(nh / nkv)))
+        .then(|| {
+            let need = AttnKernels::gqa_decode_128_split_scratch_bytes(1, nh as usize);
+            ctx.ws.d_moe_mid.checked_addr(ctx.ws_arena, need).ok()
+        })
+        .flatten();
+    if let Some(scratch_a) = split_scratch {
+        Ok(attn.gqa_decode_128_split(sink, &p, scratch_a, kv_q, None, &[])?)
+    } else {
+        Ok(attn.gqa_flash_decoding(sink, &p, kv_q, None, &[])?)
+    }
+}
+
 pub(crate) fn dispatch_gqa<S: ComputeSink + ?Sized>(
     ctx: &mut CompiledDispatchCtx<'_>,
     sink: &mut S,
@@ -230,20 +260,13 @@ pub(crate) fn dispatch_gqa<S: ComputeSink + ?Sized>(
                     gqa.gqa64_sink_prefill(sink, &p, None, &[])?;
                 }
             }
-            128 => {
-                let attn = AttnKernels::new(ctx.catalog);
-                if per_m <= 8 {
-                    let p = pod!(GqaFlashDecodeParams; q_rot = qrot_a, k_pages = kv.k_pages, k_scales = kv.k_scales,
-                        v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = pt, attn_out = out_a, m = per_m,
-                        pos_start_imm = eff, n_heads = nh, n_kv_heads = nkv);
-                    attn.gqa_flash_decoding(sink, &p, kv_q, None, &[])?;
-                } else {
-                    let p = pod!(GqaXmxPrefill128Params; q_rot = qrot_a, k_pages = kv.k_pages, k_scales = kv.k_scales,
-                        v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = kv.page_table, attn_out = out_a,
-                        m = per_m, pos_start = pos as i32, n_heads = nh, n_kv_heads = nkv);
-                    attn.gqa_xmx_prefill_128(sink, &p, kv_q, None, &[])?;
-                }
-            }
+            128 => dispatch_gqa_128(
+                ctx,
+                sink,
+                kv,
+                (pt, qrot_a, out_a),
+                (per_m, pos as i32, eff, nh, nkv),
+            )?,
             256 => dispatch_gqa_256(
                 ctx.catalog,
                 sink,

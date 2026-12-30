@@ -40,7 +40,7 @@ impl TokenizerMeta<'_> {
     }
 }
 
-pub(crate) fn prepare_vocab(val: &mut Value) {
+pub(crate) fn prepare_vocab(val: &mut Value, strip_unused_think: bool) {
     let Some(root) = val.as_object_mut() else {
         return;
     };
@@ -52,6 +52,17 @@ pub(crate) fn prepare_vocab(val: &mut Value) {
     let Some(Value::Array(mut added)) = root.remove("added_tokens") else {
         return;
     };
+    if strip_unused_think {
+        // Non-thinking Instruct checkpoints (e.g. Qwen3-Coder / Qwen3-Instruct-2507) ship
+        // untrained `<think>`/`</think>` placeholder IDs in `added_tokens`. Removing them lets
+        // literal `<think>` text tokenize into trained BPE subwords instead of untrained IDs.
+        added.retain(|token| {
+            !matches!(
+                token.get("content").and_then(Value::as_str),
+                Some("<think>" | "</think>")
+            )
+        });
+    }
     // The backend assigns new IDs in insertion order for tokens outside the model.
     // Pin the declared IDs first, including gaps and Tekken's low reserved IDs.
     let vocab = &mut root["model"]["vocab"];

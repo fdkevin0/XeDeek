@@ -145,13 +145,14 @@ impl Template {
         };
         // A loop may render its last turn differently. Only accept token-exact prefixes.
         ctx["add_generation_prompt"] = json!(false);
-        // Only replay the newest explicit checkpoint, system and history. Replaying
-        // every marked prefix makes rendering quadratic in the number of turns.
+        // Only replay the newest explicit checkpoint, system, history, and pre-generation boundary.
+        // Replaying every marked prefix makes rendering quadratic in the number of turns.
         let latest = messages.iter().rposition(|m| m.cache_breakpoint);
         for (i, m) in messages.iter().enumerate().rev() {
             let system = i == 0 && m.role == "system";
             let history = messages.len() >= 4 && i + 2 == messages.len();
-            if !(latest == Some(i) || system || history) {
+            let gen_tail = i + 1 == messages.len();
+            if !(latest == Some(i) || system || history || gen_tail) {
                 continue;
             }
             ctx["messages"]
@@ -160,9 +161,24 @@ impl Template {
                 .truncate(i + 1);
             if let Ok(prefix) = tmpl.render(minijinja::value::Serde(&ctx)) {
                 if text.starts_with(&prefix) {
-                    let tokens = tok.encode(&prefix)?;
-                    if prompt.token_ids.starts_with(&tokens) {
-                        prompt.mark(i, m, messages.len(), tokens.len());
+                    // Thinking templates (e.g. Qwen3.5 with `enable_thinking=false`) append
+                    // `<think>\n\n</think>\n\n` in `add_generation_prompt` and strip it from
+                    // historical turns on the next request. Mark the pre-generation boundary so
+                    // recurrent/GDN models checkpoint the exact reusable prefix on Turn 1.
+                    let tail = &text[prefix.len()..];
+                    let think_gen_tail =
+                        gen_tail && (tail.contains("<think>") || tail.contains("</think>"));
+                    if latest == Some(i) || system || history || think_gen_tail {
+                        let tokens = tok.encode(&prefix)?;
+                        if prompt.token_ids.starts_with(&tokens) {
+                            prompt.mark(i, m, messages.len(), tokens.len());
+                            if think_gen_tail
+                                && !m.cache_breakpoint
+                                && tokens.len() < prompt.token_ids.len()
+                            {
+                                prompt.cache_breakpoints.push(tokens.len());
+                            }
+                        }
                     }
                 }
             }

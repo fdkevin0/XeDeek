@@ -872,7 +872,13 @@ pub async fn cmd_bench(args: &BenchArgs, json: bool, xdg: &XdgPaths) -> Result<(
     let (model_id, spec_c, daemon_c, xdg_c, mock) = (
         model_arg.clone(),
         spec.clone(),
-        daemon_cfg.clone(),
+        if args.cache_mode == crate::CacheMode::Cold {
+            // Cold sweeps salt every prompt uniquely, so NVMe checkpoint spills would never be hit
+            // and only add D2H/SSD contention inside decode ITL.
+            daemon_cfg.clone().without_disk_kv_cache()
+        } else {
+            daemon_cfg.clone()
+        },
         xdg.clone(),
         args.mock_engine,
     );

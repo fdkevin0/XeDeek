@@ -27,7 +27,8 @@ use super::cold::{
 };
 use super::kernels::{
     dispatch_grouped_moe_pair, dispatch_m1_moe_pair, GroupedMoeDispatch, GroupedMoeIo,
-    HotExpertBiases, M1MoeDispatch, MoeActivation,
+    HotExpertBiases, M1MoeDispatch, MoeActivation, PackedLayerStep, Router512Dispatch,
+    RouterTarget,
 };
 use super::meta::{
     build_batch_hot_meta_dev, try_build_resident_prefill_meta_dev, GroupedHotMeta, MoeMetaTarget,
@@ -806,6 +807,72 @@ pub(crate) fn route_slices<'a>(
 pub(crate) fn dev_addr(opt: Option<&DeviceBuffer>, name: &str) -> Result<u64, EngineError> {
     opt.map(DeviceBuffer::device_addr)
         .ok_or_else(|| EngineError::Runtime(format!("missing {name}")))
+}
+
+pub(crate) fn dispatch_prefill_route_and_shared(
+    s: &PackedLayerStep<'_>,
+    gpu: &mut MoeGpuCtx<'_>,
+    d_slot_row: u64,
+    d_pref_pack_addr: u64,
+) -> Result<(), EngineError> {
+    let l = gpu.runtime.compute()?;
+    let t = RouterTarget::Prefill(d_pref_pack_addr);
+    Router512Dispatch::dispatch_routed(gpu.catalog, l, s, d_slot_row, t)?;
+    if let Some(sh) = s.shared {
+        let g = (gpu.catalog, &*gpu.weight_arena, &mut *gpu.ws_arena);
+        sh.dispatch(g, l, s, (false, false))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn copy_prefill_pack_d2h(
+    list: &mut ImmediateList,
+    d_pref_pack: &DeviceBuffer,
+    dsts: (
+        &mut PinnedHostBuffer,
+        &mut PinnedHostBuffer,
+        &mut PinnedHostBuffer,
+    ),
+    (co, m, tk): (usize, usize, usize),
+    sig: Option<&Event>,
+) -> Result<(), EngineError> {
+    let woff = super::packs::PREFILL_CHUNK_M * super::packs::MAX_ROUTED_EXPERTS_CAP * 4;
+    for (dst, doff, soff, len, ev) in [
+        (dsts.0, co * tk * 4, 0, m * tk * 4, None),
+        (dsts.1, co * tk * 4, woff, m * tk * 4, None),
+        (dsts.2, co * 4, 2 * woff, m * 4, sig),
+    ] {
+        list.copy_d2h_at(dst, doff, d_pref_pack, soff, len, ev, &[])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn try_build_prefill_hot_on_dev(
+    gpu: &mut MoeGpuCtx<'_>,
+    s: &RoutedStep<'_>,
+    d_slot_row: u64,
+    pref_base: u64,
+    (num_e, tk): (usize, usize),
+) -> Result<Option<GroupedHotMeta>, EngineError> {
+    let list = gpu.runtime.compute()?;
+    let r = (
+        s.sc.d_router_ids.addr(),
+        s.sc.d_router_wts.addr(),
+        Some(s.sc.d_router_keff.addr()),
+    );
+    let Some(meta) = try_build_resident_prefill_meta_dev(
+        gpu.catalog,
+        list,
+        r,
+        d_slot_row,
+        MoeMetaTarget::flat_prefill(pref_base),
+        (s.m, num_e, tk),
+    )?
+    else {
+        return Ok(None);
+    };
+    list.barrier(None, &[])?;
+    Ok(Some(meta))
 }
 
 pub(crate) fn run_cold_work(

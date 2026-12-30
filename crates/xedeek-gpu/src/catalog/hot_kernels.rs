@@ -266,8 +266,10 @@ hot_kernels! {
         |t, u| t.for_pairs(u, &RMS_FAST, |idx| H::Eagle3DualRmsnormConcatFast { idx }, |th, mc| format!("launch_eagle3_dual_rmsnorm_concat_fastILi{th}ELi{mc}EE")),
     Eagle3DualRmsnormConcatGeneric @ NormsRope ; sub1!(H::Eagle3DualRmsnormConcatGeneric, "launch_eagle3_dual_rmsnorm_concatERN"),
 
-    // EmbedSample (25)
+    // EmbedSample (27)
     DenseF16 @ EmbedSample ; sub1!(H::DenseF16, "launch_dense_f16ERN"),
+    DenseF16SplitK @ EmbedSample ; sub1!(H::DenseF16SplitK, "launch_dense_f16_splitkERN"),
+    DenseF16DpasPrefill @ EmbedSample ; sub1!(H::DenseF16DpasPrefill, "launch_dense_f16_dpas_prefillERN"),
     EmbedLookup @ EmbedSample ; pred1!(H::EmbedLookup, env("_ZTSZN6xedeek7kernels19launch_embed_lookupERN4sycl3_V15queueEPKNS2_6detail9half_impl4halfEPKiPS7_iiEUlNS2_7nd_itemILi1EEEE_", 16, 0), |k| k.name == "_ZTSZN6xedeek7kernels19launch_embed_lookupERN4sycl3_V15queueEPKNS2_6detail9half_impl4halfEPKiPS7_iiEUlNS2_7nd_itemILi1EEEE_"),
     GpuArgmaxF16Single @ EmbedSample ; pred1!(H::GpuArgmaxF16Single, "_ZTS_mock_launch_gpu_argmax_f16_nd_itemILi2EEEE0_", |k| is_esimd_sub(k, "launch_gpu_argmax_f16") && k.name.contains("nd_itemILi2EEEE0_")),
     GpuArgmaxF16Stage1 @ EmbedSample ; pred1!(H::GpuArgmaxF16Stage1, "_ZTS_mock_launch_gpu_argmax_f16_nd_itemILi2EEEE_", |k| is_esimd_sub(k, "launch_gpu_argmax_f16") && k.name.ends_with("nd_itemILi2EEEE_")),
@@ -318,11 +320,14 @@ hot_kernels! {
     },
     Dflash2SelectorGates @ Dflash2 ; sub1!(H::Dflash2SelectorGates, "launch_dflash2_selector_gatesERN"),
 
-    // FlashAttn (18)
+    // FlashAttn (22)
     GqaFlashDecodingSlm { sk16: bool, kv_idx: usize } @ FlashAttn [6] => (sk16 as usize) * 3 + kv_idx ;
         |t, u| t.for_sk_kv(u, &SK_1_16, |i, kv_idx| H::GqaFlashDecodingSlm { sk16: i == 1, kv_idx }, |sk, kv| format!("launch_gqa_flash_decoding_slmILi{sk}ELNS_11KvQuantModeE{kv}EE")),
     GqaGroupFlashDecoding { gqa_idx: usize, kv_idx: usize } @ FlashAttn [9] => gqa_idx * 3 + kv_idx ;
         |t, u| t.for_sk_kv(u, &GQA_FLASH, |gqa_idx, kv_idx| H::GqaGroupFlashDecoding { gqa_idx, kv_idx }, |gqa, kv| format!("launch_gqa_group_flash_decodingILi{gqa}ELi8ELNS_11KvQuantModeE{kv}EE")),
+    Gqa128DecodeSplitS1 { kv_idx: usize } @ FlashAttn [3] => kv_idx ;
+        |t, u| t.for_kv(u, |kv_idx| H::Gqa128DecodeSplitS1 { kv_idx }, |kv| format!("launch_gqa_decode_128_split_s1ILNS_11KvQuantModeE{kv}EE")),
+    Gqa128DecodeSplitS2 @ FlashAttn ; sub1!(H::Gqa128DecodeSplitS2, "launch_gqa_decode_128_split_s2ERN"),
     GqaXmxPrefill128 { kv_idx: usize } @ FlashAttn [3] => kv_idx ;
         |t, u| t.for_kv(u, |kv_idx| H::GqaXmxPrefill128 { kv_idx }, |kv| format!("xmx_prefill_forward_implILNS_11KvQuantModeE{kv}EE")),
 

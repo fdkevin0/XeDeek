@@ -116,7 +116,14 @@ impl BpeTokenizer {
         Self::from_json_value(serde_json::from_slice(&bytes)?)
     }
     /// Load the tokenizer independently of any generation or chat metadata.
-    pub fn from_json_value(mut val: Value) -> Result<Self, TokenizerError> {
+    pub fn from_json_value(val: Value) -> Result<Self, TokenizerError> {
+        Self::from_json_value_with_policy(val, false)
+    }
+
+    pub(super) fn from_json_value_with_policy(
+        mut val: Value,
+        strip_unused_think: bool,
+    ) -> Result<Self, TokenizerError> {
         if crate::tokenizer::tekken::is_tekken_json(&val) {
             val = crate::tokenizer::tekken::tekken_to_hf_tokenizer_json(val)
                 .map_err(|e| TokenizerError::Backend(e.into()))?;
@@ -128,7 +135,7 @@ impl BpeTokenizer {
         let vocab_size = meta.max_vocab_len();
         drop(meta);
         tk_convert::canonicalize_value(&mut val).map_err(|e| TokenizerError::Backend(e.into()))?;
-        prepare_vocab(&mut val);
+        prepare_vocab(&mut val, strip_unused_think);
         let serialized = serde_json::to_string(&val)?;
         drop(val);
         let inner = tokenizers::from_json(&serialized).map_err(TokenizerError::Backend)?;

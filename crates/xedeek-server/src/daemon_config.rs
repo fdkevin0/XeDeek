@@ -173,6 +173,13 @@ impl DaemonConfig {
             .unwrap_or_else(|| xdg.daemon_socket_path())
     }
 
+    /// Returns a copy with disk NVMe prefix-cache spilling disabled.
+    #[must_use]
+    pub fn without_disk_kv_cache(mut self) -> Self {
+        self.kv_cache_disk_gb = 0.0;
+        self
+    }
+
     /// Returns the effective KV cache directory for `model_id`.
     #[must_use]
     pub fn effective_kv_cache_dir(&self, xdg: &XdgPaths, model_id: &str) -> PathBuf {

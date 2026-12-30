@@ -417,6 +417,88 @@ inline sycl::event launch_gqa_group_flash_decoding(
                         });
 }
 
+// 2-stage GQA-grouped Split-KV (kSplitKv=32) FlashDecoding for M=1 long-context decode.
+// All `gqa_ratio` query heads sharing one KV head execute in the same WG (same Xe-core L1),
+// slashing GDDR6 KV bandwidth by `gqa_ratio`x (e.g. 8x on Qwen3-Coder 32Q/4KV) with 0 SLM.
+template <KvQuantMode kKvQuant = KvQuantMode::kQ8_0>
+inline sycl::event launch_gqa_decode_128_split_s1(sycl::queue& q,
+                                                  ::xedeek::GqaFlashDecodeParams p) {
+  constexpr int kSplitKv = 32;
+  constexpr int kHeadDim = 128;
+  constexpr int kHalfDim = 64;
+  const size_t num_wgs = static_cast<size_t>(p.m) * p.n_kv_heads * kSplitKv;
+  const size_t local = static_cast<size_t>(p.gqa_ratio);
+
+  return q.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(num_wgs * local), sycl::range<1>(local)),
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        const int wg = static_cast<int>(item.get_group(0));
+        const int q_local = static_cast<int>(item.get_local_id(0));
+        const int sp = wg % kSplitKv;
+        const int wg_kv = wg / kSplitKv;
+        const int tok = wg_kv / p.n_kv_heads;
+        const int kvh = wg_kv % p.n_kv_heads;
+        const int head = kvh * p.gqa_ratio + q_local;
+
+        const int pos_base = (p.pos_start_dev != nullptr) ? p.pos_start_dev[0] : p.pos_start_imm;
+        const int raw_seq = pos_base + tok + 1;
+        const int seq_len = (p.kv_cap > 0 && raw_seq > p.kv_cap) ? p.kv_cap : raw_seq;
+        int kv_begin = 0, kv_end = 0;
+        ad::compute_split_range(seq_len, sp, kSplitKv, kv_begin, kv_end);
+
+        float m_max = -1e30f;
+        float l_sum = 0.0f;
+        esimd::simd<float, kHalfDim> o0 = 0.0f;
+        esimd::simd<float, kHalfDim> o1 = 0.0f;
+        if (kv_begin < kv_end) {
+          detail::load_q_and_accum_range<kKvQuant>(
+              static_cast<const sycl::half*>(p.q_rot), tok, head, p.q_dim, p.inv_sqrt_d, p.k_pages,
+              static_cast<const sycl::half*>(p.k_scales), p.v_pages,
+              static_cast<const sycl::half*>(p.v_scales), p.page_table, p.n_kv_heads, kvh, kv_begin,
+              kv_end, m_max, l_sum, o0, o1);
+        }
+
+        auto* scratch = static_cast<float*>(p.attn_out);
+        const size_t ml_stride =
+            static_cast<size_t>(p.m) * static_cast<size_t>(p.n_heads) * kSplitKv;
+        const size_t base_ml = (static_cast<size_t>(tok) * p.n_heads + head) * kSplitKv + sp;
+        scratch[base_ml] = m_max;
+        scratch[ml_stride + base_ml] = l_sum;
+        float* o_dst = scratch + 2u * ml_stride + base_ml * kHeadDim;
+        esimd::block_store<float, kHalfDim>(o_dst, o0, xedeek::esimd_lsc::kStoreStream64);
+        esimd::block_store<float, kHalfDim>(o_dst + kHalfDim, o1,
+                                            xedeek::esimd_lsc::kStoreStream64);
+      });
+}
+
+inline sycl::event launch_gqa_decode_128_split_s2(sycl::queue& q, const float* split_scratch,
+                                                  sycl::half* attn_out, int m, int n_heads) {
+  constexpr int kSplitKv = 32;
+  constexpr int kHeadDim = 128;
+  constexpr int kLocal = 8;
+  constexpr int kChunkD = 8;
+  const size_t num_wgs = static_cast<size_t>(m) * static_cast<size_t>(n_heads) * 2u;
+
+  return q.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(num_wgs * kLocal), sycl::range<1>(kLocal)),
+      [split_scratch, attn_out, m, n_heads](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        const int wg = static_cast<int>(item.get_group(0));
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const int half_id = wg & 1;
+        const int th = wg >> 1;
+        const int tok = th / n_heads;
+        const int head = th % n_heads;
+        const int d_off = half_id * 64 + lid * kChunkD;
+        const esimd::simd<float, kChunkD> acc =
+            ad::gqa_split_s2_reduce<kSplitKv, kHeadDim, kChunkD>(split_scratch, tok, head, m,
+                                                                 n_heads, d_off);
+        const size_t dst = (static_cast<size_t>(tok) * n_heads + head) * kHeadDim + d_off;
+        esimd::block_store<sycl::half, kChunkD>(attn_out + dst,
+                                                esimd::simd<sycl::half, kChunkD>(acc),
+                                                xedeek::esimd_lsc::kStoreStream16);
+      });
+}
+
 // Pluggable FlashAttention-2 Cooperative SLM-Tiled XMX DPAS Prefill backend
 // reading Q8_0, Q4_0, or K8V4 Paged KV directly (0 extra VRAM scratch, 0 GRF spills):
 namespace detail {
@@ -650,12 +732,14 @@ static sycl::event xmx_prefill_forward_impl(sycl::queue& q, ::xedeek::GqaXmxPref
 }  // namespace detail
 
 void anchor_flash_attn_kernels(void (**out)()) {
+  anchor_fns(out, &launch_gqa_decode_128_split_s2);
   auto anchor_q = [&](auto kv_tag) {
     constexpr KvQuantMode kKv = decltype(kv_tag)::value;
     anchor_fns(out, &launch_gqa_flash_decoding_slm<1, kKv>, &launch_gqa_flash_decoding_slm<16, kKv>,
                &launch_gqa_group_flash_decoding<2, 8, kKv>,
                &launch_gqa_group_flash_decoding<4, 8, kKv>,
-               &launch_gqa_group_flash_decoding<5, 8, kKv>, &detail::xmx_prefill_forward_impl<kKv>);
+               &launch_gqa_group_flash_decoding<5, 8, kKv>, &launch_gqa_decode_128_split_s1<kKv>,
+               &detail::xmx_prefill_forward_impl<kKv>);
   };
   anchor_q(std::integral_constant<KvQuantMode, KvQuantMode::kQ8_0>{});
   anchor_q(std::integral_constant<KvQuantMode, KvQuantMode::kQ4_0>{});

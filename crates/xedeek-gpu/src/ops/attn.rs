@@ -453,6 +453,49 @@ impl AttnKernels<'_> {
         )
     }
 
+    /// Scratch bytes required by [`AttnKernels::gqa_decode_128_split`] (`32` splits × `(2 + 128) * 4 B`).
+    #[must_use]
+    pub const fn gqa_decode_128_split_scratch_bytes(m: usize, n_heads: usize) -> usize {
+        m * n_heads * 32 * (2 + 128) * 4
+    }
+
+    /// Launch 2-stage GQA-grouped 32-split `head_dim=128` FlashDecoding (`M == 1` long-context).
+    pub fn gqa_decode_128_split<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        p: &GqaFlashDecodeParams,
+        split_scratch: u64,
+        kv_quant: KvQuantMode,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        check_gqa_dims("gqa_decode_128_split", p.m, p.n_heads, p.n_kv_heads)?;
+        let gqa_ratio = p.n_heads / p.n_kv_heads;
+        ensure_l0_arg!(
+            split_scratch != 0 && (1..=32).contains(&gqa_ratio),
+            "gqa_decode_128_split invalid scratch or gqa_ratio={gqa_ratio}"
+        );
+        let mut s1 = *p;
+        s1.attn_out = split_scratch;
+        s1.total_items = (p.m as u64) * (p.n_heads as u64);
+        s1.gqa_ratio = gqa_ratio;
+        s1.q_dim = p.n_heads * 128;
+        s1.inv_sqrt_d = 1.0f32 / (128.0f32).sqrt();
+        dispatch_pod!(
+            self.0, sink, hot: HotKernel::Gqa128DecodeSplitS1 { kv_idx: kv_quant.index() },
+            1d(gqa_ratio as u32, (p.m * p.n_kv_heads * 32) as u32), &s1, None, wait
+        )?;
+        sink.append_barrier()?;
+        let sb = Self::gqa_decode_128_split_scratch_bytes(p.m as usize, p.n_heads as usize) as u64;
+        let ob = bytes_2d_i32(p.m, p.n_heads * 128, 2);
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::Gqa128DecodeSplitS2,
+            1d(8, (p.m * p.n_heads * 2) as u32),
+            [r_ptr: (split_scratch, sb), w_ptr: (p.attn_out, ob), i32: p.m, i32: p.n_heads],
+            signal, &[]
+        )
+    }
+
     /// Launch `head_dim=128` GQA FlashDecoding over `Q8_0`, `Q4_0`, or `K8V4` paged KV.
     pub fn gqa_flash_decoding<S: ComputeSink + ?Sized>(
         &self,
