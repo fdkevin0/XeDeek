@@ -15,8 +15,7 @@ use xedeek_model_io::{
 
 use crate::arena_upload::{define_arena_workspace, run_two_pass, ArenaLayout, WeightPass};
 use crate::causal_target::{
-    cpu_moe_fmt_to_expert_quant, tensor_dtype_cpu_moe_fmt, upload_bytes_arena, with_upload_ring,
-    DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M,
+    upload_bytes_arena, with_upload_ring, DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M,
 };
 use crate::drafters::dflash2::loader::{DFLASH2_TOPK, DFLASH2_TOPK_BLOCKS};
 use crate::kv::paged::KvPageLayout;
@@ -365,12 +364,8 @@ pub(crate) fn load_mtp_hf_dir(
     let ld = SafetensorsLoader::open(mtp_dir)?;
     let (gu_dt, dn_dt) = probe_expert_dtypes(&ld, "mtp.layers.", 0, MoeQuantMode::W3GuW4Dn);
     let moe_quants = [
-        cpu_moe_fmt_to_expert_quant(tensor_dtype_cpu_moe_fmt(gu_dt)?).ok_or_else(|| {
-            EngineError::Runtime(format!("unsupported MTP gate_up expert dtype {gu_dt:?}"))
-        })?,
-        cpu_moe_fmt_to_expert_quant(tensor_dtype_cpu_moe_fmt(dn_dt)?).ok_or_else(|| {
-            EngineError::Runtime(format!("unsupported MTP down expert dtype {dn_dt:?}"))
-        })?,
+        ExpertQuant::from_tensor_dtype(gu_dt)?,
+        ExpertQuant::from_tensor_dtype(dn_dt)?,
     ];
     let has_lm = mtp_dir.join("model.safetensors.index.json").is_file()
         || ld.has("lm_head.weight")

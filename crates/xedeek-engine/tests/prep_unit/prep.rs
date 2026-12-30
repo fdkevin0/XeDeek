@@ -79,6 +79,7 @@ fn write_shard(
         row_start,
         row_count: 4,
         dtype,
+        scale_span: None,
     }
 }
 

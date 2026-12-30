@@ -138,6 +138,16 @@ struct RawQuantConfig {
     extra_config: BTreeMap<String, Value>,
     #[serde(default)]
     config_groups: BTreeMap<String, Value>,
+    #[serde(default)]
+    quantized_layers: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawModelOptLayerConfig {
+    #[serde(default)]
+    quant_algo: String,
+    #[serde(default)]
+    group_size: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -195,14 +205,8 @@ pub fn detect_prequant_format(hf_cfg: &Value) -> Result<PreQuantFormat, HfError>
             Ok(PreQuantFormat::None)
         }
         "modelopt" => {
-            let algo = qcfg.quant_algo.to_ascii_uppercase();
-            if matches!(algo.as_str(), "NVFP4" | "MXFP8" | "FP8") {
-                Ok(PreQuantFormat::None)
-            } else {
-                Err(HfError::InvalidInput(format!(
-                    "unsupported modelopt quant_algo {algo:?}; supported: NVFP4, MXFP8, FP8"
-                )))
-            }
+            validate_modelopt_cfg(&qcfg)?;
+            Ok(PreQuantFormat::None)
         }
         "auto-round" => {
             validate_autoround_cfg(&qcfg)?;
@@ -220,6 +224,59 @@ pub fn detect_prequant_format(hf_cfg: &Value) -> Result<PreQuantFormat, HfError>
             "unsupported quantization_config.quant_method {other:?}; supported: auto-round, gptq, compressed-tensors"
         ))),
     }
+}
+
+fn validate_modelopt_algo(scope: &str, algo: &str, group_size: Option<u64>) -> Result<(), HfError> {
+    let upper = algo.to_ascii_uppercase();
+    match upper.as_str() {
+        "NVFP4" | "W4A16_NVFP4" => {
+            if group_size.is_some_and(|g| g != Nvfp4G16Spec::GROUP_SIZE as u64) {
+                return Err(HfError::InvalidInput(format!(
+                    "unsupported modelopt {scope} {upper} group_size={group_size:?} (expected 16)"
+                )));
+            }
+            Ok(())
+        }
+        "MXFP8" => {
+            if group_size.is_some_and(|g| g != 32) {
+                return Err(HfError::InvalidInput(format!(
+                    "unsupported modelopt {scope} MXFP8 group_size={group_size:?} (expected 32)"
+                )));
+            }
+            Ok(())
+        }
+        "FP8" => Ok(()),
+        _ => Err(HfError::InvalidInput(format!(
+            "unsupported modelopt {scope} quant_algo {upper:?}; supported: NVFP4, W4A16_NVFP4, MXFP8, FP8"
+        ))),
+    }
+}
+
+fn validate_modelopt_cfg(qcfg: &RawQuantConfig) -> Result<(), HfError> {
+    let algo = qcfg.quant_algo.to_ascii_uppercase();
+    if algo == "MIXED_PRECISION" {
+        if qcfg.quantized_layers.is_empty() {
+            return Err(HfError::InvalidInput(
+                "modelopt MIXED_PRECISION requires non-empty quantized_layers".into(),
+            ));
+        }
+        for (layer_name, entry) in &qcfg.quantized_layers {
+            let layer: RawModelOptLayerConfig =
+                serde_json::from_value(entry.clone()).map_err(|e| {
+                    HfError::InvalidInput(format!(
+                        "invalid modelopt quantized_layers[{layer_name:?}]: {e}"
+                    ))
+                })?;
+            validate_modelopt_algo(layer_name, &layer.quant_algo, layer.group_size)?;
+        }
+        return Ok(());
+    }
+    if matches!(algo.as_str(), "NVFP4" | "W4A16_NVFP4" | "MXFP8" | "FP8") {
+        return validate_modelopt_algo("quantization_config", &algo, qcfg.group_size);
+    }
+    Err(HfError::InvalidInput(format!(
+        "unsupported modelopt quant_algo {algo:?}; supported: NVFP4, W4A16_NVFP4, MXFP8, FP8, MIXED_PRECISION"
+    )))
 }
 
 /// Validates an AutoRound `quantization_config` object (W4A16-G128, W3A16-G64, or mixed `W3GuW4Dn`).
@@ -659,6 +716,28 @@ pub fn loader_has_nvfp4(loader: &SafetensorsLoader, prefix: &str) -> bool {
     loader.has(&format!("{prefix}.weight"))
         && loader.has(&format!("{prefix}.weight_scale"))
         && loader.has(&format!("{prefix}.weight_scale_2"))
+}
+
+/// Returns `true` if `loader` contains an OCP `MXFP8` pair (`F8_E4M3` 2D weight + `U8` UE8M0
+/// block-32 `weight_scale`, without `weight_scale_2`) for `prefix`.
+#[must_use]
+pub fn loader_has_mxfp8(loader: &SafetensorsLoader, prefix: &str) -> bool {
+    let (w_key, s_key) = (format!("{prefix}.weight"), format!("{prefix}.weight_scale"));
+    if !loader.has(&w_key) || !loader.has(&s_key) || loader.has(&format!("{prefix}.weight_scale_2"))
+    {
+        return false;
+    }
+    let (Ok((_, _, wi)), Ok((_, _, si))) = (loader.tensor_info(&w_key), loader.tensor_info(&s_key))
+    else {
+        return false;
+    };
+    wi.dtype == "F8_E4M3"
+        && si.dtype == "U8"
+        && wi.shape.len() == 2
+        && si.shape.len() == 2
+        && wi.shape[0] == si.shape[0]
+        && wi.shape[1] > 0
+        && wi.shape[1] == si.shape[1].saturating_mul(32)
 }
 
 /// Loads one NVIDIA ModelOpt NVFP4 projection from [`SafetensorsLoader`] into tiled `NVFP4_G16`.

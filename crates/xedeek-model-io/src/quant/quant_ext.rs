@@ -82,16 +82,35 @@ pub enum HfPleDtype {
     F16,
     /// OCP FP8 E4M3FN (`ple_dim` bytes/row, scaled by scalar `weight_scale`).
     Fp8E4M3,
+    /// NVIDIA ModelOpt NVFP4 (`ple_dim / 2` packed E2M1 nibble bytes/row + separate
+    /// `ple_dim / 16` FP8 E4M3FN `weight_scale` bytes/row × scalar `weight_scale_2`).
+    Nvfp4E2M1,
 }
 
 impl HfPleDtype {
-    /// Byte length of one raw row for `ple_dim`.
+    /// Byte length of one raw weight row for `ple_dim`.
     #[must_use]
     pub const fn row_bytes(self, ple_dim: usize) -> usize {
         match self {
             Self::Bf16 | Self::F16 => ple_dim * 2,
             Self::Fp8E4M3 => ple_dim,
+            Self::Nvfp4E2M1 => ple_dim / 2,
         }
+    }
+
+    /// Byte length of one companion per-row block-scale entry (`ple_dim / 16` for `Nvfp4E2M1`, `0` otherwise).
+    #[must_use]
+    pub const fn scale_row_bytes(self, ple_dim: usize) -> usize {
+        match self {
+            Self::Nvfp4E2M1 => ple_dim / 16,
+            Self::Bf16 | Self::F16 | Self::Fp8E4M3 => 0,
+        }
+    }
+
+    /// Combined weight + companion scale bytes per row for `ple_dim`.
+    #[must_use]
+    pub const fn total_row_bytes(self, ple_dim: usize) -> usize {
+        self.row_bytes(ple_dim) + self.scale_row_bytes(ple_dim)
     }
 }
 
@@ -121,6 +140,17 @@ impl PleRamQuant {
     }
 }
 
+/// Companion per-row block-scale byte span for block-quantized PLE shards (`shard_<i>.weight_scale`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HfPleScaleSpan {
+    /// Local `.safetensors` file path containing this shard's `weight_scale` tensor.
+    pub path: PathBuf,
+    /// Absolute byte offset where row 0 of `weight_scale` begins inside `path`.
+    pub byte_offset: u64,
+    /// Exact payload byte length of `weight_scale`.
+    pub byte_len: u64,
+}
+
 /// Exact file byte span for one HuggingFace PLE N-gram shard (`ngram_embedding.shard_<i>.weight`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HfPleShardSpan {
@@ -138,6 +168,8 @@ pub struct HfPleShardSpan {
     pub row_count: u64,
     /// Raw safetensors element dtype.
     pub dtype: HfPleDtype,
+    /// Companion scale tensor span (`Some` for [`HfPleDtype::Nvfp4E2M1`], `None` otherwise).
+    pub scale_span: Option<HfPleScaleSpan>,
 }
 
 /// Metadata for real Layer-1 PLE weights and zero-copy N-gram shards discovered in an HF directory.
@@ -376,7 +408,7 @@ fn pack_tiled_bf16<S: QuantSpec>(
     })
 }
 
-fn pack_mxfp8_w4(
+fn pack_mxfp8<S: QuantSpec>(
     label: &str,
     w_u8: &[u8],
     s_u8: &[u8],
@@ -389,7 +421,7 @@ fn pack_mxfp8_w4(
     check_len(&format!("{label} weight"), n * k, w_u8.len())?;
     check_len(&format!("{label} scale"), n * scale_k, s_u8.len())?;
     let (fp8_lut, ue8_lut) = (fp8_e4m3fn_lut(), ue8m0_lut());
-    pack_tiled::<W4A16G128Spec>(n, k, parallel, |nt, lane, kg, grp| {
+    pack_tiled::<S>(n, k, parallel, |nt, lane, kg, grp| {
         let row = row_map(nt, lane);
         let (w_row, s_row) = (
             &w_u8[row * k..(row + 1) * k],
@@ -397,7 +429,7 @@ fn pack_mxfp8_w4(
         );
         for sub_blk in 0..4 {
             let s_val = ue8_lut[usize::from(s_row[kg * 4 + sub_blk])];
-            let w_base = kg * W4A16G128Spec::GROUP_SIZE + sub_blk * 32;
+            let w_base = kg * S::GROUP_SIZE + sub_blk * 32;
             for j in 0..32 {
                 grp[sub_blk * 32 + j] = fp8_lut[usize::from(w_row[w_base + j])] * s_val;
             }
@@ -608,7 +640,7 @@ pub fn quantize_pack_w4a16_g128_mxfp8(
     k: usize,
 ) -> Result<(Vec<u32>, Vec<u16>), HfError> {
     validate_w4a16_shape(n, k)?;
-    pack_mxfp8_w4(
+    pack_mxfp8::<W4A16G128Spec>(
         "MXFP8->W4A16",
         weights_fp8_u8,
         scales_ue8m0_u8,
@@ -616,6 +648,25 @@ pub fn quantize_pack_w4a16_g128_mxfp8(
         k,
         true,
         |nt, lane| nt * W4A16G128Spec::TILE_N + lane,
+    )
+}
+
+/// Quantizes row-major MXFP8 (`F8_E4M3` weights + `UE8M0` block-32 scales) `[n, k]` into tiled `Q8_0` group-128.
+pub fn quantize_pack_q8_g128_mxfp8(
+    weights_fp8_u8: &[u8],
+    scales_ue8m0_u8: &[u8],
+    n: usize,
+    k: usize,
+) -> Result<(Vec<u32>, Vec<u16>), HfError> {
+    validate_w4a16_shape(n, k)?;
+    pack_mxfp8::<Q8G128Spec>(
+        "MXFP8->Q8_0",
+        weights_fp8_u8,
+        scales_ue8m0_u8,
+        n,
+        k,
+        true,
+        |nt, lane| nt * Q8G128Spec::TILE_N + lane,
     )
 }
 
@@ -628,7 +679,7 @@ pub fn quantize_pack_w4a16_g128_mxfp8_w13(
     k: usize,
 ) -> Result<(Vec<u32>, Vec<u16>), HfError> {
     validate_w4a16_shape(inter, k)?;
-    pack_mxfp8_w4(
+    pack_mxfp8::<W4A16G128Spec>(
         "MXFP8 w13->W4A16",
         w13_fp8_u8,
         s13_ue8m0_u8,

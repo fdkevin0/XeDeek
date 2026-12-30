@@ -2,7 +2,7 @@
 //! N-gram row index math, and 8-way set-associative (`16384 * 8`) FP16 dequantization cache.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::causal_target::DevSlice;
@@ -11,6 +11,7 @@ use crate::policy::dequantize_ple_w4a16_row;
 use crate::policy::host_memory::{PLE_CACHE_SETS, PLE_CACHE_WAYS};
 use crate::telemetry::PleCacheStats;
 use crate::EngineError;
+use xedeek_core::quant::nvfp4::NVFP4_E2M1_LUT;
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 use xedeek_core::IMAGE_PAD_TOKEN_ID;
 pub use xedeek_model_io::PleMetaPacked as PleMetaBlob;
@@ -108,16 +109,27 @@ pub struct PleMmapSpan {
     pub row_start: u64,
     /// Number of rows stored in this shard.
     pub row_count: u64,
-    /// Byte stride per row (`2 * ple_dim` for BF16/F16, `ple_dim` for FP8).
+    /// Byte stride per row (`2 * ple_dim` for BF16/F16, `ple_dim` for FP8, `ple_dim / 2` for NVFP4).
     pub row_bytes: usize,
     /// Raw safetensors element dtype.
     pub dtype: HfPleDtype,
+    /// Index into `DirectHfMmap::mmaps` for companion `weight_scale` (`0` when `scale_row_bytes == 0`).
+    pub scale_mmap_idx: usize,
+    /// Byte offset inside `scale_mmap_idx` where `row_start`'s scales begin.
+    pub scale_byte_offset: usize,
+    /// Companion scale byte stride per row (`ple_dim / 16` for NVFP4, `0` otherwise).
+    pub scale_row_bytes: usize,
 }
 
 impl PleMmapSpan {
     #[inline]
     const fn row_offset(&self, global_row: u64) -> u64 {
         (self.byte_offset as u64) + (global_row - self.row_start) * (self.row_bytes as u64)
+    }
+    #[inline]
+    const fn scale_row_offset(&self, global_row: u64) -> u64 {
+        (self.scale_byte_offset as u64)
+            + (global_row - self.row_start) * (self.scale_row_bytes as u64)
     }
     #[inline]
     const fn read_req(&self, global_row: u64) -> DirectReadReq {
@@ -127,6 +139,29 @@ impl PleMmapSpan {
             byte_len: self.row_bytes,
         }
     }
+    #[inline]
+    const fn scale_read_req(&self, global_row: u64) -> Option<DirectReadReq> {
+        if self.scale_row_bytes > 0 {
+            Some(DirectReadReq {
+                file_idx: self.scale_mmap_idx,
+                byte_offset: self.scale_row_offset(global_row),
+                byte_len: self.scale_row_bytes,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+fn register_shard_path(
+    idx_map: &mut HashMap<PathBuf, usize>,
+    paths: &mut Vec<PathBuf>,
+    path: &Path,
+) -> usize {
+    *idx_map.entry(path.to_path_buf()).or_insert_with(|| {
+        paths.push(path.to_path_buf());
+        paths.len() - 1
+    })
 }
 
 fn build_ple_spans(
@@ -140,14 +175,12 @@ fn build_ple_spans(
     let mut spans = Vec::with_capacity(ple.shards.len());
     let mut max_rb = 0usize;
     for s in &ple.shards {
-        let mmap_idx = *idx_map.entry(s.path.clone()).or_insert_with(|| {
-            paths.push(s.path.clone());
-            paths.len() - 1
-        });
+        let mmap_idx = register_shard_path(&mut idx_map, &mut paths, &s.path);
         let off = usize::try_from(s.byte_offset).map_err(|_| PleErr("shard offset overflow"))?;
         let len = usize::try_from(s.byte_len).map_err(|_| PleErr("shard len overflow"))?;
         let rb = s.dtype.row_bytes(ple.ple_dim);
-        max_rb = max_rb.max(rb);
+        let srb = s.dtype.scale_row_bytes(ple.ple_dim);
+        max_rb = max_rb.max(rb).max(srb);
         let exp = (s.row_count as usize)
             .checked_mul(rb)
             .ok_or(PleErr("shard size overflow"))?;
@@ -155,6 +188,31 @@ fn build_ple_spans(
         if len != exp {
             return Err(PleErr("PLE shard byte span mismatch"));
         }
+        let (scale_mmap_idx, scale_byte_offset) = if srb > 0 {
+            if !ple.ple_dim.is_multiple_of(16) {
+                return Err(PleErr("NVFP4 PLE requires ple_dim divisible by 16"));
+            }
+            let sc = s
+                .scale_span
+                .as_ref()
+                .ok_or(PleErr("NVFP4 PLE shard missing scale_span"))?;
+            let sc_idx = register_shard_path(&mut idx_map, &mut paths, &sc.path);
+            let sc_off =
+                usize::try_from(sc.byte_offset).map_err(|_| PleErr("scale offset overflow"))?;
+            let sc_len = usize::try_from(sc.byte_len).map_err(|_| PleErr("scale len overflow"))?;
+            let sc_exp = (s.row_count as usize)
+                .checked_mul(srb)
+                .ok_or(PleErr("scale size overflow"))?;
+            sc_off
+                .checked_add(sc_len)
+                .ok_or(PleErr("scale end overflow"))?;
+            if sc_len != sc_exp {
+                return Err(PleErr("PLE scale shard byte span mismatch"));
+            }
+            (sc_idx, sc_off)
+        } else {
+            (0, 0)
+        };
         spans.push(PleMmapSpan {
             mmap_idx,
             byte_offset: off,
@@ -162,6 +220,9 @@ fn build_ple_spans(
             row_count: s.row_count,
             row_bytes: rb,
             dtype: s.dtype,
+            scale_mmap_idx,
+            scale_byte_offset,
+            scale_row_bytes: srb,
         });
     }
     spans.sort_unstable_by_key(|s| s.row_start);
@@ -172,16 +233,27 @@ fn validate_span_bounds(
     spans: &[PleMmapSpan],
     file_len: impl Fn(usize) -> Option<u64>,
 ) -> Result<(), EngineError> {
-    for s in spans {
-        let bytes = s
-            .row_count
-            .checked_mul(s.row_bytes as u64)
+    let check = |idx: usize, off: usize, rows: u64, rb: usize| -> Result<(), EngineError> {
+        let bytes = rows
+            .checked_mul(rb as u64)
             .ok_or(PleErr("shard size overflow"))?;
-        let end = (s.byte_offset as u64)
+        let end = (off as u64)
             .checked_add(bytes)
             .ok_or(PleErr("shard offset overflow"))?;
-        if end > file_len(s.mmap_idx).ok_or(PleErr("shard index out of bounds"))? {
+        if end > file_len(idx).ok_or(PleErr("shard index out of bounds"))? {
             return Err(PleErr("PLE shard exceeds safetensors file bounds"));
+        }
+        Ok(())
+    };
+    for s in spans {
+        check(s.mmap_idx, s.byte_offset, s.row_count, s.row_bytes)?;
+        if s.scale_row_bytes > 0 {
+            check(
+                s.scale_mmap_idx,
+                s.scale_byte_offset,
+                s.row_count,
+                s.scale_row_bytes,
+            )?;
         }
     }
     Ok(())
@@ -300,12 +372,30 @@ impl PleTableBacking {
         }
     }
 
-    /// Short human-readable mode tag (`"bf16-mmap"`, `"bf16-io-uring"`, `"q8-ram"`, `"w4-ram"`).
+    /// Short human-readable mode tag (`"bf16-mmap"`, `"nvfp4-mmap"`, `"bf16-io-uring"`, `"nvfp4-io-uring"`, `"q8-ram"`, `"w4-ram"`).
     #[must_use]
-    pub const fn mode_name(&self) -> &'static str {
+    pub fn mode_name(&self) -> &'static str {
         match self {
-            Self::DirectHfMmap { .. } => "bf16-mmap",
-            Self::DirectIoUring { .. } => "bf16-io-uring",
+            Self::DirectHfMmap { spans, .. } => {
+                if spans
+                    .first()
+                    .is_some_and(|s| s.dtype == HfPleDtype::Nvfp4E2M1)
+                {
+                    "nvfp4-mmap"
+                } else {
+                    "bf16-mmap"
+                }
+            }
+            Self::DirectIoUring { spans, .. } => {
+                if spans
+                    .first()
+                    .is_some_and(|s| s.dtype == HfPleDtype::Nvfp4E2M1)
+                {
+                    "nvfp4-io-uring"
+                } else {
+                    "bf16-io-uring"
+                }
+            }
             Self::InRamCompressed {
                 format: PleCompressedFormat::Q8_0,
                 ..
@@ -334,11 +424,20 @@ impl PleTableBacking {
         let Some(s) = find_span(spans, global_row) else {
             return;
         };
-        let off = s.row_offset(global_row) as usize;
-        let (page, mmap) = (off & !4095usize, &mmaps[s.mmap_idx]);
-        let end = mmap.len().min(off + s.row_bytes);
-        if end > page {
-            let _ = mmap.advise_willneed(page, end - page);
+        let advise = |idx: usize, off: usize, len: usize| {
+            let (page, mmap) = (off & !4095usize, &mmaps[idx]);
+            let end = mmap.len().min(off + len);
+            if end > page {
+                let _ = mmap.advise_willneed(page, end - page);
+            }
+        };
+        advise(s.mmap_idx, s.row_offset(global_row) as usize, s.row_bytes);
+        if s.scale_row_bytes > 0 {
+            advise(
+                s.scale_mmap_idx,
+                s.scale_row_offset(global_row) as usize,
+                s.scale_row_bytes,
+            );
         }
     }
 
@@ -368,7 +467,16 @@ impl PleTableBacking {
                     .as_bytes()
                     .get(off..off + s.row_bytes)
                     .ok_or(PleErr("PLE shard row out of bounds"))?;
-                decode_raw_ple_row_f16(src, s.dtype, *weight_scale, dst);
+                let scales = if s.scale_row_bytes > 0 {
+                    let soff = s.scale_row_offset(global_row) as usize;
+                    mmaps[s.scale_mmap_idx]
+                        .as_bytes()
+                        .get(soff..soff + s.scale_row_bytes)
+                        .ok_or(PleErr("PLE scale row out of bounds"))?
+                } else {
+                    &[]
+                };
+                decode_raw_ple_row_f16(src, scales, s.dtype, *weight_scale, dst);
             }
             Self::DirectIoUring {
                 reader,
@@ -380,13 +488,31 @@ impl PleTableBacking {
                     dst.fill(0);
                     return Ok(());
                 };
-                let mut raw = SmallBuf::<u8, 512>::new(s.row_bytes, 0);
-                lock_reader(reader).read_batch(
-                    &[s.read_req(global_row)],
-                    s.row_bytes,
-                    raw.as_mut_slice(),
-                )?;
-                decode_raw_ple_row_f16(raw.as_slice(), s.dtype, *weight_scale, dst);
+                if let Some(sc_req) = s.scale_read_req(global_row) {
+                    let stride = s.row_bytes.max(s.scale_row_bytes);
+                    let mut raw = SmallBuf::<u8, 512>::new(2 * stride, 0);
+                    lock_reader(reader).read_batch(
+                        &[s.read_req(global_row), sc_req],
+                        stride,
+                        raw.as_mut_slice(),
+                    )?;
+                    let buf = raw.as_slice();
+                    decode_raw_ple_row_f16(
+                        &buf[..s.row_bytes],
+                        &buf[stride..stride + s.scale_row_bytes],
+                        s.dtype,
+                        *weight_scale,
+                        dst,
+                    );
+                } else {
+                    let mut raw = SmallBuf::<u8, 512>::new(s.row_bytes, 0);
+                    lock_reader(reader).read_batch(
+                        &[s.read_req(global_row)],
+                        s.row_bytes,
+                        raw.as_mut_slice(),
+                    )?;
+                    decode_raw_ple_row_f16(raw.as_slice(), &[], s.dtype, *weight_scale, dst);
+                }
             }
             Self::InRamCompressed {
                 format,
@@ -441,7 +567,13 @@ fn find_span(spans: &[PleMmapSpan], global_row: u64) -> Option<&PleMmapSpan> {
 }
 
 #[inline]
-fn decode_raw_ple_row_f16(src: &[u8], dtype: HfPleDtype, weight_scale: f32, dst: &mut [u16]) {
+fn decode_raw_ple_row_f16(
+    src: &[u8],
+    scales: &[u8],
+    dtype: HfPleDtype,
+    weight_scale: f32,
+    dst: &mut [u16],
+) {
     match dtype {
         HfPleDtype::Bf16 => {
             for (d, c) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
@@ -457,6 +589,21 @@ fn decode_raw_ple_row_f16(src: &[u8], dtype: HfPleDtype, weight_scale: f32, dst:
             let lut = fp8_e4m3fn_lut();
             for (d, &b) in dst.iter_mut().zip(src.iter()) {
                 *d = f32_to_f16_bits(lut[b as usize] * weight_scale);
+            }
+        }
+        HfPleDtype::Nvfp4E2M1 => {
+            let fp8_lut = fp8_e4m3fn_lut();
+            for (blk, &s_bits) in scales.iter().enumerate() {
+                let scale = fp8_lut[usize::from(s_bits)] * weight_scale;
+                let w_blk = &src[blk * 8..blk * 8 + 8];
+                let d_blk = &mut dst[blk * 16..blk * 16 + 16];
+                for j in 0..8 {
+                    let byte = w_blk[j];
+                    d_blk[2 * j] =
+                        f32_to_f16_bits(NVFP4_E2M1_LUT[usize::from(byte & 0x0F)] * scale);
+                    d_blk[2 * j + 1] =
+                        f32_to_f16_bits(NVFP4_E2M1_LUT[usize::from((byte >> 4) & 0x0F)] * scale);
+                }
             }
         }
     }
@@ -541,6 +688,15 @@ pub fn compute_ple_global_rows(
 
 const PREFETCH_UNREAD_BIT: u64 = 1u64 << 63;
 
+#[derive(Clone, Copy, Debug)]
+struct PendingDirectRow {
+    global_row: u64,
+    dtype: HfPleDtype,
+    w_req_idx: usize,
+    w_bytes: usize,
+    sc_req: Option<(usize, usize)>,
+}
+
 /// 8-way set-associative FP16 cache for Layer-1 PLE N-gram tables.
 #[derive(Clone, Debug)]
 pub struct PleCache {
@@ -552,7 +708,7 @@ pub struct PleCache {
     values: Vec<u16>,
     lru_clock: u64,
     stats: PleCacheStats,
-    pending_direct: Vec<(u64, HfPleDtype, usize)>,
+    pending_direct: Vec<PendingDirectRow>,
     direct_reqs: Vec<DirectReadReq>,
     direct_raw_buf: Vec<u8>,
 }
@@ -678,18 +834,31 @@ impl PleCache {
             }
             compute_ple_global_rows(meta, win, rows.as_mut_slice())?;
             for &gr in rows.as_slice() {
-                if self.pending_direct.len() >= DIRECT_PLE_MAX_BATCH {
-                    return Ok(());
-                }
                 if gr >= self.total_rows
                     || self.contains_row(gr)
-                    || self.pending_direct.iter().any(|&(r, _, _)| r == gr)
+                    || self.pending_direct.iter().any(|p| p.global_row == gr)
                 {
                     continue;
                 }
                 if let Some(s) = find_span(spans, gr) {
+                    let needed = if s.scale_row_bytes > 0 { 2 } else { 1 };
+                    if self.direct_reqs.len() + needed > DIRECT_PLE_MAX_BATCH {
+                        return Ok(());
+                    }
+                    let w_req_idx = self.direct_reqs.len();
                     self.direct_reqs.push(s.read_req(gr));
-                    self.pending_direct.push((gr, s.dtype, s.row_bytes));
+                    let sc_req = s.scale_read_req(gr).map(|req| {
+                        let idx = self.direct_reqs.len();
+                        self.direct_reqs.push(req);
+                        (idx, s.scale_row_bytes)
+                    });
+                    self.pending_direct.push(PendingDirectRow {
+                        global_row: gr,
+                        dtype: s.dtype,
+                        w_req_idx,
+                        w_bytes: s.row_bytes,
+                        sc_req,
+                    });
                 }
             }
         }
@@ -702,7 +871,7 @@ impl PleCache {
         weight_scale: f32,
         read_fn: impl FnOnce(&[DirectReadReq], &mut [u8]) -> Result<(), xedeek_sys::SysError>,
     ) -> Result<(), EngineError> {
-        let total_raw = self.pending_direct.len() * raw_stride;
+        let total_raw = self.direct_reqs.len() * raw_stride;
         if self.direct_raw_buf.len() < total_raw {
             self.direct_raw_buf.resize(total_raw, 0);
         }
@@ -712,11 +881,14 @@ impl PleCache {
         }
         let mut dec = SmallBuf::<u16, 256>::new(self.ple_dim, 0);
         for i in 0..self.pending_direct.len() {
-            let (gr, dtype, rb) = self.pending_direct[i];
-            let raw = &self.direct_raw_buf[i * raw_stride..][..rb];
-            decode_raw_ple_row_f16(raw, dtype, weight_scale, dec.as_mut_slice());
-            if let Some(tk) = gr.checked_add(1) {
-                if let Err(line) = self.probe_set(gr, tk, true) {
+            let p = self.pending_direct[i];
+            let raw = &self.direct_raw_buf[p.w_req_idx * raw_stride..][..p.w_bytes];
+            let scales = p.sc_req.map_or(&[][..], |(si, sl)| {
+                &self.direct_raw_buf[si * raw_stride..][..sl]
+            });
+            decode_raw_ple_row_f16(raw, scales, p.dtype, weight_scale, dec.as_mut_slice());
+            if let Some(tk) = p.global_row.checked_add(1) {
+                if let Err(line) = self.probe_set(p.global_row, tk, true) {
                     let off = line * self.ple_dim;
                     self.values[off..off + self.ple_dim].copy_from_slice(dec.as_slice());
                     self.lru_clock += 1;
@@ -830,9 +1002,14 @@ impl PleCache {
         if toks.is_empty() || matches!(backing, PleTableBacking::InRamCompressed { .. }) {
             return Ok(());
         }
-        let count = if matches!(backing, PleTableBacking::DirectIoUring { .. }) {
+        let count = if let PleTableBacking::DirectIoUring { spans, .. } = backing {
+            let reqs_per_head = if spans.iter().any(|s| s.scale_row_bytes > 0) {
+                2
+            } else {
+                1
+            };
             toks.len()
-                .min((DIRECT_PLE_MAX_BATCH / meta.n_heads.max(1)).max(1))
+                .min((DIRECT_PLE_MAX_BATCH / (meta.n_heads * reqs_per_head).max(1)).max(1))
         } else {
             toks.len()
         };
@@ -909,9 +1086,14 @@ impl PleCache {
         } = backing
         {
             self.complete_direct_prefetch(reader, *max_row_bytes, *weight_scale)?;
+            let reqs_per_head = if spans.iter().any(|s| s.scale_row_bytes > 0) {
+                2
+            } else {
+                1
+            };
             let (rs, chunk_toks) = (
                 (*max_row_bytes).max(2),
-                (DIRECT_PLE_MAX_BATCH / nh.max(1)).max(1),
+                (DIRECT_PLE_MAX_BATCH / (nh * reqs_per_head).max(1)).max(1),
             );
             for (cidx, chunk) in windows.chunks(chunk_toks).enumerate() {
                 self.enqueue_direct_windows(spans, meta, chunk)?;
@@ -1160,6 +1342,7 @@ mod tests {
             row_start,
             row_count: 24,
             dtype: HfPleDtype::Bf16,
+            scale_span: None,
         };
         let hf_ple = HfPleMeta {
             ple_dim: dim,
@@ -1200,5 +1383,90 @@ mod tests {
         fetch_expect(&mut tiny, &db, 0, Some(&r0), 11, 2);
         fetch_expect(&mut tiny, &db, 1, None, 12, 2);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn nvfp4_ple_direct_io_uring_and_mmap_decode_exact_zero_vram() {
+        use xedeek_model_io::HfPleScaleSpan;
+
+        let dir = tempfile::tempdir().unwrap();
+        let w_path = dir.path().join("ple_nvfp4_w.bin");
+        let s_path = dir.path().join("ple_nvfp4_s.bin");
+        let (dim, rows) = (16usize, 8u64);
+        // Row 0..4: low nibble 0x2 (+1.0), high nibble 0xC (-2.0) -> byte 0xC2.
+        // Scale byte: 0x40 (+2.0 in FP8 E4M3FN) for rows 0..4, 0x38 (+1.0) for rows 4..8; global = 0.25.
+        let mut w_payload = vec![0xAAu8; 64];
+        w_payload.extend_from_slice(&[0xC2u8; 32]);
+        w_payload.extend_from_slice(&[0x22u8; 32]);
+        let mut s_payload = vec![0x55u8; 16];
+        s_payload.extend_from_slice(&[0x40u8; 4]);
+        s_payload.extend_from_slice(&[0x38u8; 4]);
+        std::fs::write(&w_path, &w_payload).unwrap();
+        std::fs::write(&s_path, &s_payload).unwrap();
+
+        let hf_ple = HfPleMeta {
+            ple_dim: dim,
+            total_rows: rows,
+            conv_k: 4,
+            proj_dtype: TensorDType::F16,
+            eos_token_id: 2,
+            weight_scale: Some(0.25),
+            shards: vec![
+                HfPleShardSpan {
+                    shard_index: 0,
+                    path: w_path.clone(),
+                    byte_offset: 64,
+                    byte_len: 32,
+                    row_start: 0,
+                    row_count: 4,
+                    dtype: HfPleDtype::Nvfp4E2M1,
+                    scale_span: Some(HfPleScaleSpan {
+                        path: s_path.clone(),
+                        byte_offset: 16,
+                        byte_len: 4,
+                    }),
+                },
+                HfPleShardSpan {
+                    shard_index: 1,
+                    path: w_path,
+                    byte_offset: 96,
+                    byte_len: 32,
+                    row_start: 4,
+                    row_count: 4,
+                    dtype: HfPleDtype::Nvfp4E2M1,
+                    scale_span: Some(HfPleScaleSpan {
+                        path: s_path,
+                        byte_offset: 20,
+                        byte_len: 4,
+                    }),
+                },
+            ],
+        };
+
+        let mb = PleTableBacking::open_direct_hf_mmap(&hf_ple).unwrap();
+        let db = PleTableBacking::open_direct_io_uring(&hf_ple).unwrap();
+        assert_eq!(mb.mode_name(), "nvfp4-mmap");
+        assert_eq!(db.mode_name(), "nvfp4-io-uring");
+
+        let mut mc = PleCache::with_sets(4, dim, rows).unwrap();
+        let mut dc = PleCache::with_sets(4, dim, rows).unwrap();
+        let r0_m = mc.fetch_row_f16(&mb, 0).unwrap().to_vec();
+        let r0_d = dc.fetch_row_f16(&db, 0).unwrap().to_vec();
+        assert_eq!(r0_m, r0_d);
+        // Expected: +1.0 * 2.0 * 0.25 = +0.5, -2.0 * 2.0 * 0.25 = -1.0.
+        assert!((f16_bits_to_f32(r0_d[0]) - 0.5).abs() < 1e-4);
+        assert!((f16_bits_to_f32(r0_d[1]) + 1.0).abs() < 1e-4);
+
+        let r5_d = dc.fetch_row_f16(&db, 5).unwrap().to_vec();
+        // Expected: +1.0 * 1.0 * 0.25 = +0.25.
+        assert!((f16_bits_to_f32(r5_d[0]) - 0.25).abs() < 1e-4);
+
+        let (mut mc2, mut dc2) = (
+            PleCache::with_sets(4, dim, rows).unwrap(),
+            PleCache::with_sets(4, dim, rows).unwrap(),
+        );
+        let meta = test_meta(vec![4, 4], vec![0, 4]);
+        let (toks, stride) = ([10i32, 20, IMAGE_PAD_TOKEN_ID, 33], meta.n_heads * dim);
+        run_parity(&mut mc2, &mut dc2, (&mb, &db), &meta, &toks, stride);
     }
 }

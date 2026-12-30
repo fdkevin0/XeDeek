@@ -15,9 +15,9 @@ use xedeek_gpu::{
 };
 use xedeek_model_io::{
     concat_packed_linears, load_deinterleaved_q_gate, load_dynamic_hc, load_fused_qkv, load_linear,
-    load_moe_experts_layer, load_tensor_f16_bytes, loader_has_nvfp4, loader_has_prequant,
-    precision::dense_targets, probe_linear_dtype, probe_qkv_dtype, require_packed_experts,
-    HfDirManifest, HfDynamicHcMeta, SafetensorsLoader,
+    load_moe_experts_layer, load_tensor_f16_bytes, loader_has_mxfp8, loader_has_nvfp4,
+    loader_has_prequant, precision::dense_targets, probe_linear_dtype, probe_qkv_dtype,
+    require_packed_experts, HfDirManifest, HfDynamicHcMeta, SafetensorsLoader,
 };
 use xedeek_sys::{fs_available_bytes, host_mem_available_bytes};
 
@@ -447,10 +447,38 @@ fn alloc_tiered_kv_device(
     ))
 }
 
-fn is_floating_safetensors_proj(loader: &SafetensorsLoader, prefix: &str) -> bool {
+fn needs_online_proj_quant(loader: &SafetensorsLoader, prefix: &str, target: TensorDType) -> bool {
+    if target == TensorDType::F16
+        || loader_has_nvfp4(loader, prefix)
+        || loader_has_prequant(loader, prefix)
+    {
+        return false;
+    }
+    if loader_has_mxfp8(loader, prefix) {
+        return target != TensorDType::Q8_0;
+    }
     loader.has(&format!("{prefix}.weight"))
-        && !loader_has_nvfp4(loader, prefix)
-        && !loader_has_prequant(loader, prefix)
+}
+
+pub(crate) fn probe_dhc_dense_proj_dtype(
+    loader: &SafetensorsLoader,
+    layer_prefix: &str,
+    fallback: TensorDType,
+) -> TensorDType {
+    for suffix in [
+        "0.linear_attn.in_proj_qkv",
+        "0.self_attn.o_proj",
+        "0.mlp.shared_expert.gate_proj",
+    ] {
+        let key = format!("{layer_prefix}{suffix}");
+        if loader.has(&format!("{key}.weight"))
+            || loader_has_nvfp4(loader, &key)
+            || loader_has_prequant(loader, &key)
+        {
+            return probe_linear_dtype(loader, &key, fallback);
+        }
+    }
+    fallback
 }
 
 pub(crate) fn format_dhc_weight_precision(
@@ -490,10 +518,9 @@ pub(crate) fn format_dhc_weight_precision(
             };
             projs
                 .iter()
-                .any(|s| is_floating_safetensors_proj(loader, &format!("{lp}.{s}")))
+                .any(|s| needs_online_proj_quant(loader, &format!("{lp}.{s}"), fallback))
         });
-    let online_head =
-        man.lm_head_dtype != TensorDType::F16 && is_floating_safetensors_proj(loader, lm_prefix);
+    let online_head = needs_online_proj_quant(loader, lm_prefix, man.lm_head_dtype);
     let online_dhc = man
         .layer_dhc
         .iter()
@@ -502,19 +529,29 @@ pub(crate) fn format_dhc_weight_precision(
         .chain(&man.final_dhc)
         .any(|m| m.dtype == TensorDType::Q8_0);
     let online_ple = man.ple_meta.as_ref().is_some_and(|pm| {
-        pm.proj_dtype != TensorDType::F16
-            && is_floating_safetensors_proj(
-                loader,
-                &format!(
-                    "{}{}.ple.key_proj",
-                    man.layer_prefix, man.config.residual.ple_layer
-                ),
-            )
+        needs_online_proj_quant(
+            loader,
+            &format!(
+                "{}{}.ple.key_proj",
+                man.layer_prefix, man.config.residual.ple_layer
+            ),
+            pm.proj_dtype,
+        )
     });
     if !online_experts && !online_dense && !online_head && !online_dhc && !online_ple {
+        let has_mxfp8 = loader_has_mxfp8(loader, lm_prefix)
+            || loader_has_mxfp8(
+                loader,
+                &format!("{}0.mlp.shared_expert.gate_proj", man.layer_prefix),
+            )
+            || loader_has_mxfp8(
+                loader,
+                &format!("{}0.linear_attn.in_proj_qkv", man.layer_prefix),
+            );
         let tag = match (man.gu_dtype, man.dn_dtype) {
             (TensorDType::W3A16G64, TensorDType::W4A16G128) => "W3A16/W4A16",
             (TensorDType::W3A16G64, TensorDType::W3A16G64) => "W3A16_G64",
+            (TensorDType::Nvfp4G16, _) if has_mxfp8 => "NVFP4_G16+MXFP8",
             (TensorDType::Nvfp4G16, _) => "NVFP4_G16",
             _ => "W4A16_G128",
         };
@@ -551,7 +588,7 @@ pub(crate) fn prepare_native_manifest(
             );
             require_packed_experts(loader, &man.layer_prefix, nl, num_e)?;
         }
-        if man.lm_head_dtype == TensorDType::Q8_0 {
+        if man.lm_head_dtype == TensorDType::Q8_0 && !loader_has_mxfp8(loader, "lm_head") {
             man.lm_head_dtype = head;
         }
         for m in man
@@ -630,11 +667,12 @@ pub(super) fn load_dhc_parts(
             host_sparse_kv: lc.max_ctx > host_sparse_kv_vram_cap_for_layers(num_qsa),
             effective_vram_cap_bytes: vram_cap_bytes as usize,
             dhc_weights_bytes_override: Some(dhc_sum.total_weight_bytes));
+        let dense_proj_dt = probe_dhc_dense_proj_dtype(loader, &man.layer_prefix, fallback);
         estimate_vram_budget_slots(
             cfg,
             &bp,
             lc.max_slots,
-            WeightQuant::from_tensor_dtype(fallback)?,
+            WeightQuant::from_tensor_dtype(dense_proj_dt)?,
         )?
         .recommended_hot_cap
     };
@@ -674,7 +712,10 @@ pub(super) fn load_dhc_parts(
         .saturating_mul(lens.total_bytes() as u64);
     let (ple_b, ple_dim, ple_rows) = man.ple_meta.as_ref().map_or((0, 0, 0), |pm| {
         (
-            pm.shards.iter().map(|s| s.byte_len).sum(),
+            pm.shards
+                .iter()
+                .map(|s| s.byte_len + s.scale_span.as_ref().map_or(0, |sc| sc.byte_len))
+                .sum(),
             pm.ple_dim,
             pm.shards.iter().map(|s| s.row_count).sum(),
         )
@@ -888,7 +929,7 @@ pub(super) fn load_dhc_parts(
         .and_then(|pm| {
             pm.shards
                 .first()
-                .map(|s| s.dtype.row_bytes(pm.ple_dim) as u64)
+                .map(|s| s.dtype.total_row_bytes(pm.ple_dim) as u64)
         })
         .unwrap_or(0);
     let step_bytes = PrecomputedStepBytes::compute(

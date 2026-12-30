@@ -20,8 +20,8 @@ use xedeek_core::{
 
 pub use self::manifest::{
     compute_hf_dir_fingerprint, parse_fp8_block_size, HfDirManifest, HfDraftFamily,
-    HfDynamicHcMeta, HfPleDtype, HfPleMeta, HfPleShardSpan, PleRamQuant, EXPECTED_MTP_TENSORS,
-    VISUAL_PREFIX,
+    HfDynamicHcMeta, HfPleDtype, HfPleMeta, HfPleScaleSpan, HfPleShardSpan, PleRamQuant,
+    EXPECTED_MTP_TENSORS, VISUAL_PREFIX,
 };
 use self::manifest::{
     parse_raw_hf_config, raw_fp8_block_size, raw_model_type, raw_partial_rotary_dim,
@@ -29,8 +29,8 @@ use self::manifest::{
     BoolOrU32, EosTokenId, RawHfConfig,
 };
 use crate::prequant::{
-    detect_prequant_format, infer_prequant_moe_mode, loader_has_nvfp4, loader_has_prequant,
-    MoeQuantMode, PreQuantFormat,
+    detect_prequant_format, infer_prequant_moe_mode, loader_has_mxfp8, loader_has_nvfp4,
+    loader_has_prequant, MoeQuantMode, PreQuantFormat,
 };
 use crate::quant_ext::align_up_u64;
 use crate::safetensors::SafetensorsLoader;
@@ -446,6 +446,8 @@ fn probe_lm_head_dtype(
         TensorDType::Nvfp4G16
     } else if allow_prequant && loader_has_prequant(loader, "lm_head") {
         TensorDType::W4A16G128
+    } else if loader_has_mxfp8(loader, "lm_head") {
+        TensorDType::Q8_0
     } else {
         fallback
     }
@@ -684,6 +686,87 @@ fn resolve_full_attn_stride(tcfg: &RawHfConfig, n_layers: u32) -> Result<u32, Hf
     Ok(4)
 }
 
+fn parse_ple_shard_span(
+    loader: &SafetensorsLoader,
+    shard_prefix: &str,
+    idx: usize,
+    name: &str,
+    ple_dim: usize,
+    row_start: u64,
+) -> Result<HfPleShardSpan, HfError> {
+    let span = loader.tensor_file_span(name)?;
+    if span.info.shape.len() != 2 {
+        return Err(HfError::InvalidShape(format!(
+            "PLE shard {name} expected 2D shape, got {:?}",
+            span.info.shape
+        )));
+    }
+    let (dtype, scale_span) = match span.info.dtype.as_str() {
+        "BF16" => (HfPleDtype::Bf16, None),
+        "F16" => (HfPleDtype::F16, None),
+        "F8_E4M3" => (HfPleDtype::Fp8E4M3, None),
+        "U8" | "F4" | "E2M1" => {
+            if !ple_dim.is_multiple_of(16) {
+                return Err(HfError::InvalidShape(format!(
+                    "NVFP4 PLE shard {name} requires ple_dim ({ple_dim}) divisible by 16"
+                )));
+            }
+            let sc_name = format!("{shard_prefix}{idx}.weight_scale");
+            let sc_span = loader.tensor_file_span(&sc_name)?;
+            if !matches!(sc_span.info.dtype.as_str(), "F8_E4M3" | "U8") {
+                return Err(HfError::UnsupportedDtype(format!(
+                    "NVFP4 PLE scale {sc_name} expected F8_E4M3/U8, got {:?}",
+                    sc_span.info.dtype
+                )));
+            }
+            if sc_span.info.shape.len() != 2
+                || sc_span.info.shape[0] != span.info.shape[0]
+                || sc_span.info.shape[1] != ple_dim / 16
+            {
+                return Err(HfError::InvalidShape(format!(
+                    "NVFP4 PLE scale {sc_name} shape {:?} != [{}, {}]",
+                    sc_span.info.shape,
+                    span.info.shape[0],
+                    ple_dim / 16
+                )));
+            }
+            (
+                HfPleDtype::Nvfp4E2M1,
+                Some(HfPleScaleSpan {
+                    path: sc_span.path,
+                    byte_offset: sc_span.byte_offset,
+                    byte_len: sc_span.byte_len,
+                }),
+            )
+        }
+        other => {
+            return Err(HfError::UnsupportedDtype(format!(
+                "unsupported PLE shard dtype {other:?} for {name}"
+            )));
+        }
+    };
+    let expected_cols = match dtype {
+        HfPleDtype::Nvfp4E2M1 => ple_dim / 2,
+        _ => ple_dim,
+    };
+    if span.info.shape[1] != expected_cols {
+        return Err(HfError::InvalidShape(format!(
+            "PLE shard {name} shape {:?} does not match expected cols={expected_cols} (ple_dim={ple_dim})",
+            span.info.shape
+        )));
+    }
+    Ok(HfPleShardSpan {
+        shard_index: idx,
+        path: span.path,
+        byte_offset: span.byte_offset,
+        byte_len: span.byte_len,
+        row_start,
+        row_count: span.info.shape[0] as u64,
+        dtype,
+        scale_span,
+    })
+}
+
 fn discover_ple_meta(
     loader: &SafetensorsLoader,
     layer_prefix: &str,
@@ -716,8 +799,7 @@ fn discover_ple_meta(
         .filter_map(|name| {
             let idx = name
                 .strip_prefix(&shard_prefix)?
-                .split('.')
-                .next()?
+                .strip_suffix(".weight")?
                 .parse()
                 .ok()?;
             Some((idx, name))
@@ -728,42 +810,35 @@ fn discover_ple_meta(
     let mut shards = Vec::with_capacity(raw_shards.len());
     let mut running_row = 0u64;
     for (idx, name) in raw_shards {
-        let span = loader.tensor_file_span(&name)?;
-        let dtype = match span.info.dtype.as_str() {
-            "BF16" => HfPleDtype::Bf16,
-            "F16" => HfPleDtype::F16,
-            "F8_E4M3" => HfPleDtype::Fp8E4M3,
-            other => {
-                return Err(HfError::UnsupportedDtype(format!(
-                    "unsupported PLE shard dtype {other:?} for {name}"
-                )));
-            }
-        };
-        if span.info.shape.len() != 2 || span.info.shape[1] != ple_dim {
-            return Err(HfError::InvalidShape(format!(
-                "PLE shard {name} shape {:?} does not match ple_dim={ple_dim}",
-                span.info.shape
-            )));
-        }
-        let row_count = span.info.shape[0] as u64;
-        shards.push(HfPleShardSpan {
-            shard_index: idx,
-            path: span.path,
-            byte_offset: span.byte_offset,
-            byte_len: span.byte_len,
-            row_start: running_row,
-            row_count,
-            dtype,
-        });
-        running_row += row_count;
+        let shard = parse_ple_shard_span(loader, &shard_prefix, idx, &name, ple_dim, running_row)?;
+        running_row += shard.row_count;
+        shards.push(shard);
     }
+    let has_nvfp4_shards = shards.iter().any(|s| s.dtype == HfPleDtype::Nvfp4E2M1);
     let scale_key =
         format!("{layer_prefix}{ple_layer}.ple.ple_embedding.ngram_embedding.weight_scale");
-    let weight_scale = loader
-        .has(&scale_key)
-        .then(|| loader.load_f32(&scale_key).map(|(_, v)| v.first().copied()))
-        .transpose()?
-        .flatten();
+    let scale2_key =
+        format!("{layer_prefix}{ple_layer}.ple.ple_embedding.ngram_embedding.weight_scale_2");
+    let weight_scale = if has_nvfp4_shards {
+        let gs = loader
+            .load_f32(&scale2_key)?
+            .1
+            .first()
+            .copied()
+            .ok_or_else(|| HfError::InvalidShape(format!("empty NVFP4 PLE scale {scale2_key}")))?;
+        if !gs.is_finite() {
+            return Err(HfError::InvalidInput(format!(
+                "non-finite NVFP4 PLE weight_scale_2 ({gs}) for {scale2_key}"
+            )));
+        }
+        Some(gs)
+    } else {
+        loader
+            .has(&scale_key)
+            .then(|| loader.load_f32(&scale_key).map(|(_, v)| v.first().copied()))
+            .transpose()?
+            .flatten()
+    };
     let proj_dtype = if is_autoround || loader_has_prequant(loader, &key_proj_prefix) {
         TensorDType::W4A16G128
     } else {

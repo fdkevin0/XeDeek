@@ -65,6 +65,13 @@ pub(crate) fn load_ple_table_pass(
                     if len > 0 {
                         per[s.mmap_idx].push((s.byte_offset, s.byte_offset.saturating_add(len)));
                     }
+                    let sc_len = (s.row_count as usize).saturating_mul(s.scale_row_bytes);
+                    if sc_len > 0 {
+                        per[s.scale_mmap_idx].push((
+                            s.scale_byte_offset,
+                            s.scale_byte_offset.saturating_add(sc_len),
+                        ));
+                    }
                 }
                 for (m, r) in mmaps.iter().zip(per) {
                     let _ = m.advise_hugepage();

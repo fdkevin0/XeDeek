@@ -17,15 +17,16 @@ use xedeek_core::TensorDType;
 
 use crate::prequant::{
     deinterleave_nvfp4_q_gate, deinterleave_w4a16_q_gate, load_linear_as_w4a16, load_nvfp4_matrix,
-    load_prequant_matrix, loader_has_nvfp4, loader_has_prequant, MoeQuantMode, PackedMatrix,
-    PackedNvfp4Matrix,
+    load_prequant_matrix, loader_has_mxfp8, loader_has_nvfp4, loader_has_prequant, MoeQuantMode,
+    PackedMatrix, PackedNvfp4Matrix,
 };
 use crate::quant_ext::{
     align_up_u64, bf16_bytes_to_f16_bytes, bf16_bytes_to_f32, dequant_fp8_block_generic,
-    fp8_e4m3fn_lut, gather_w4a16_rows, interleave_gate_up, interleave_w3a16_gate_up,
-    interleave_w4a16_gate_up, pack_ple_q8_table, pack_ple_w4a16_table, pack_real_ple_meta,
-    parse_fp8_block_size, quantize_pack_q8_g128, quantize_pack_q8_g128_bf16,
-    quantize_pack_w3a16_g64_mse15, quantize_pack_w4a16_g128, quantize_pack_w4a16_g128_bf16,
+    dequantize_mxfp8_e4m3_ue8m0, dequantize_nvfp4_e2m1, fp8_e4m3fn_lut, gather_w4a16_rows,
+    interleave_gate_up, interleave_w3a16_gate_up, interleave_w4a16_gate_up, pack_ple_q8_table,
+    pack_ple_w4a16_table, pack_real_ple_meta, parse_fp8_block_size, quantize_pack_q8_g128,
+    quantize_pack_q8_g128_bf16, quantize_pack_q8_g128_mxfp8, quantize_pack_w3a16_g64_mse15,
+    quantize_pack_w4a16_g128, quantize_pack_w4a16_g128_bf16, quantize_pack_w4a16_g128_mxfp8,
     unpack_q8_g128, HfPleDtype, HfPleMeta, PleRamQuant,
 };
 use crate::safetensors::{read_exact_at_file, SafetensorsLoader};
@@ -319,6 +320,14 @@ impl PackedExpertBank {
     }
 }
 
+fn resolve_mxfp8_target(fallback_dtype: TensorDType) -> TensorDType {
+    if fallback_dtype == TensorDType::F16 {
+        TensorDType::Q8_0
+    } else {
+        fallback_dtype
+    }
+}
+
 fn probe_prefixes_dtype(
     loader: &SafetensorsLoader,
     prefixes: &[&str],
@@ -328,6 +337,10 @@ fn probe_prefixes_dtype(
         TensorDType::Nvfp4G16
     } else if prefixes.iter().any(|p| loader_has_prequant(loader, p)) {
         TensorDType::W4A16G128
+    } else if fallback_dtype == TensorDType::F16
+        && prefixes.iter().any(|p| loader_has_mxfp8(loader, p))
+    {
+        TensorDType::Q8_0
     } else {
         fallback_dtype
     }
@@ -466,6 +479,12 @@ fn load_f32_or_fp8(
     prefix: &str,
     explicit_block: Option<(usize, usize)>,
 ) -> Result<(Vec<usize>, Vec<f32>), HfError> {
+    if loader_has_mxfp8(loader, prefix) {
+        let (w_sh, w_raw) = loader.load_u8(&format!("{prefix}.weight"))?;
+        let (_, s_raw) = loader.load_u8(&format!("{prefix}.weight_scale"))?;
+        let vals = dequantize_mxfp8_e4m3_ue8m0(&w_raw, &s_raw, w_sh[0], w_sh[1])?;
+        return Ok((w_sh, vals));
+    }
     let w_key = format!("{prefix}.weight");
     let s_key = match explicit_block {
         Some(_) => {
@@ -525,6 +544,22 @@ where
     }
     if allow_prequant && loader_has_prequant(loader, prefix) {
         return Ok(PackedLinear::from_w4(load_linear_as_w4a16(loader, prefix)?));
+    }
+    if loader_has_mxfp8(loader, prefix) {
+        let target = resolve_mxfp8_target(fallback_dtype);
+        let (w_sh, w_raw) = loader.load_u8(&format!("{prefix}.weight"))?;
+        let (_, s_raw) = loader.load_u8(&format!("{prefix}.weight_scale"))?;
+        if matches!(target, TensorDType::W4A16G128 | TensorDType::Q8_0) {
+            return pack_linear_pair(
+                w_sh[0],
+                w_sh[1],
+                target,
+                || quantize_pack_w4a16_g128_mxfp8(&w_raw, &s_raw, w_sh[0], w_sh[1]),
+                || quantize_pack_q8_g128_mxfp8(&w_raw, &s_raw, w_sh[0], w_sh[1]),
+            );
+        }
+        let w_f32 = dequantize_mxfp8_e4m3_ue8m0(&w_raw, &s_raw, w_sh[0], w_sh[1])?;
+        return pack_f32_linear(&w_f32, w_sh[0], w_sh[1], target);
     }
     let w_key = format!("{prefix}.weight");
     if fallback_dtype == TensorDType::F16 && !has_fp8_scale {
@@ -824,6 +859,14 @@ pub(crate) fn load_deinterleaved_q_gate_inner(
         let (q, g) = deinterleave_w4a16_q_gate(&m, n_heads, head_dim)?;
         return Ok((PackedLinear::from_w4(q), PackedLinear::from_w4(g)));
     }
+    let (eff_q, eff_gate) = if loader_has_mxfp8(loader, prefix) {
+        (
+            resolve_mxfp8_target(target_q),
+            resolve_mxfp8_target(target_gate),
+        )
+    } else {
+        (target_q, target_gate)
+    };
     let (shape, q_f32) = load_f32_or_fp8(loader, prefix, explicit_fp8_block)?;
     let q_dim = n_heads * head_dim;
     if shape.len() != 2 || shape[0] != 2 * q_dim || expected_hidden.is_some_and(|h| shape[1] != h) {
@@ -844,8 +887,8 @@ pub(crate) fn load_deinterleaved_q_gate_inner(
         w_g.extend_from_slice(&q_f32[base + head_elems..base + 2 * head_elems]);
     }
     let (qp, gp) = rayon::join(
-        || pack_f32_linear(&w_q, q_dim, hidden, target_q),
-        || pack_f32_linear(&w_g, q_dim, hidden, target_gate),
+        || pack_f32_linear(&w_q, q_dim, hidden, eff_q),
+        || pack_f32_linear(&w_g, q_dim, hidden, eff_gate),
     );
     Ok((qp?, gp?))
 }
@@ -964,7 +1007,14 @@ pub fn load_tensor_f16_bytes(
         }
         "F8_E4M3" => {
             check_bytes(1)?;
-            if let Some(s_key) = key
+            if let Some(pfx) = key
+                .strip_suffix(".weight")
+                .filter(|p| loader_has_mxfp8(loader, p))
+            {
+                let (_, raw_s) = loader.load_u8(&format!("{pfx}.weight_scale"))?;
+                let vals = dequantize_mxfp8_e4m3_ue8m0(&raw, &raw_s, info.shape[0], info.shape[1])?;
+                cast_slice::<u16, u8>(&f32_slice_to_f16_bits(&vals)).to_vec()
+            } else if let Some(s_key) = key
                 .strip_suffix(".weight")
                 .and_then(|pfx| find_fp8_scale_key(loader, pfx))
             {
@@ -1399,6 +1449,20 @@ pub fn pack_ple_ram_table(ple: &HfPleMeta, target: PleRamQuant) -> Result<Vec<u8
                 .map(|&b| f16::from_bits(u16::from_le_bytes(b)).to_f32())
                 .collect(),
             HfPleDtype::Fp8E4M3 => raw.iter().map(|&b| lut[usize::from(b)] * scale).collect(),
+            HfPleDtype::Nvfp4E2M1 => {
+                let sc = shard.scale_span.as_ref().ok_or_else(|| {
+                    HfError::MissingAsset(format!(
+                        "NVFP4 PLE shard {} missing companion scale_span",
+                        shard.shard_index
+                    ))
+                })?;
+                let sc_len = usize::try_from(sc.byte_len).map_err(|_| {
+                    HfError::InvalidShape("PLE scale shard byte_len exceeds usize".into())
+                })?;
+                let mut raw_sc = vec![0u8; sc_len];
+                read_exact_at_file(&sc.path, sc.byte_offset, &mut raw_sc)?;
+                dequantize_nvfp4_e2m1(&raw, &raw_sc, rows, ple.ple_dim, scale)?
+            }
         };
         let packed = match target {
             PleRamQuant::W4a16 => pack_ple_w4a16_table(&f32_rows, rows, ple.ple_dim)?,
@@ -1445,6 +1509,31 @@ where
     if loader_has_prequant(loader, prefix) {
         let m = load_linear_as_w4a16(loader, prefix)?;
         return gather_w4a16_rows(&m.qw, &m.sc, row_ids, m.rows, m.cols);
+    }
+    if loader_has_mxfp8(loader, prefix) {
+        let (_, _, info) = loader.tensor_info(w_key)?;
+        let (total_rows, cols) = (info.shape[0], info.shape[1]);
+        let scale_cols = cols / 32;
+        let s_key = format!("{prefix}.weight_scale");
+        let (mut gathered_w, mut gathered_s) = (
+            vec![0u8; row_ids.len() * cols],
+            vec![0u8; row_ids.len() * scale_cols],
+        );
+        gathered_w
+            .par_chunks_mut(cols)
+            .zip(gathered_s.par_chunks_mut(scale_cols))
+            .zip(row_ids.par_iter())
+            .try_for_each(|((dw, ds), &rid)| {
+                let r = rid as usize;
+                if r >= total_rows {
+                    return Err(HfError::InvalidInput(format!(
+                        "row_id {rid} out of bounds for {w_key} total_rows={total_rows}"
+                    )));
+                }
+                loader.read_tensor_range(w_key, (r * cols) as u64, dw)?;
+                loader.read_tensor_range(&s_key, (r * scale_cols) as u64, ds)
+            })?;
+        return quantize_pack_w4a16_g128_mxfp8(&gathered_w, &gathered_s, row_ids.len(), cols);
     }
     let has_scale_inv = check_fp8_scale_inv && loader.has(&format!("{prefix}.weight_scale_inv"));
     if !has_scale_inv {

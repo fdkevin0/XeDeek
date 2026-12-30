@@ -9,7 +9,9 @@ use xedeek_gpu::{ComputeSink, DeviceArena, PagedKvBufs};
 use xedeek_model_io::SafetensorsLoader;
 
 use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant};
-use crate::gdn::{dispatch_gdn_core, GdnDispatchEnv, GdnRecurrentMode, GdnStepArgs};
+use crate::gdn::{
+    dispatch_gdn_core, GdnDispatchEnv, GdnLayerWeights, GdnRecurrentMode, GdnStepArgs,
+};
 use crate::kv::paged::KvPageLayout;
 use crate::kv::PrefillPlan;
 use crate::linear_dispatch::WeightQuant;
@@ -814,4 +816,301 @@ fn prepare_native_manifest_keeps_float_under_auto_and_gates_native_experts() {
         prepare_native_manifest(&mut auto_float, &ld_float, &opts(WeightPrecision::Auto)).unwrap();
     let auto_float_label = fmt_wp(&ld_float, &auto_float, afb, WeightPrecision::Auto);
     assert!(auto_float_label.contains("[online RTN:") && auto_float_label.contains("experts"));
+}
+
+#[test]
+fn modelopt_mixed_precision_auto_native_budget_and_disclosure() {
+    use xedeek_core::model_registry::WeightPrecision;
+
+    use crate::model_loader::flash_budget::{estimate_vram_budget_slots, VramBudgetParams};
+    use crate::models::compiled::loader::dhc::{
+        format_dhc_weight_precision, prepare_native_manifest, probe_dhc_dense_proj_dtype,
+    };
+    use crate::policy::VRAM_MIB;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_st(
+        &dir.path().join("model.safetensors"),
+        &serde_json::json!({
+            "lm_head.weight": {"dtype": "F8_E4M3", "shape": [16, 128], "data_offsets": [0, 2048]},
+            "lm_head.weight_scale": {"dtype": "U8", "shape": [16, 4], "data_offsets": [2048, 2112]},
+            "model.layers.0.linear_attn.in_proj_qkv.weight": {"dtype": "F8_E4M3", "shape": [16, 128], "data_offsets": [2112, 4160]},
+            "model.layers.0.linear_attn.in_proj_qkv.weight_scale": {"dtype": "U8", "shape": [16, 4], "data_offsets": [4160, 4224]},
+            "model.layers.0.mlp.shared_expert.gate_proj.weight": {"dtype": "F8_E4M3", "shape": [16, 128], "data_offsets": [4224, 6272]},
+            "model.layers.0.mlp.shared_expert.gate_proj.weight_scale": {"dtype": "U8", "shape": [16, 4], "data_offsets": [6272, 6336]},
+            "model.layers.0.mlp.experts.0.gate_proj.weight": {"dtype": "U8", "shape": [16, 64], "data_offsets": [6336, 7360]},
+            "model.layers.0.mlp.experts.0.gate_proj.weight_scale": {"dtype": "F8_E4M3", "shape": [16, 8], "data_offsets": [7360, 7488]},
+            "model.layers.0.mlp.experts.0.gate_proj.weight_scale_2": {"dtype": "F32", "shape": [], "data_offsets": [7488, 7492]},
+            "model.layers.0.mlp.experts.0.up_proj.weight": {"dtype": "U8", "shape": [16, 64], "data_offsets": [7492, 8516]},
+            "model.layers.0.mlp.experts.0.up_proj.weight_scale": {"dtype": "F8_E4M3", "shape": [16, 8], "data_offsets": [8516, 8644]},
+            "model.layers.0.mlp.experts.0.up_proj.weight_scale_2": {"dtype": "F32", "shape": [], "data_offsets": [8644, 8648]},
+            "model.layers.0.mlp.experts.0.down_proj.weight": {"dtype": "U8", "shape": [16, 64], "data_offsets": [8648, 9672]},
+            "model.layers.0.mlp.experts.0.down_proj.weight_scale": {"dtype": "F8_E4M3", "shape": [16, 8], "data_offsets": [9672, 9800]},
+            "model.layers.0.mlp.experts.0.down_proj.weight_scale_2": {"dtype": "F32", "shape": [], "data_offsets": [9800, 9804]}
+        }),
+        9804,
+    );
+    let ld = SafetensorsLoader::open(dir.path()).unwrap();
+    let mut base_man = synthetic_dhc_manifest(dir.path());
+    base_man.gu_dtype = TensorDType::Nvfp4G16;
+    base_man.dn_dtype = TensorDType::Nvfp4G16;
+
+    let opts = |weight_precision| CompiledLoadOptions {
+        weight_precision,
+        ..Default::default()
+    };
+
+    let mut auto_man = base_man.clone();
+    let auto_fb =
+        prepare_native_manifest(&mut auto_man, &ld, &opts(WeightPrecision::Auto)).unwrap();
+    assert_eq!(
+        (
+            auto_fb,
+            auto_man.lm_head_dtype,
+            auto_man.layer_dhc[0].unwrap().dtype
+        ),
+        (TensorDType::F16, TensorDType::Q8_0, TensorDType::F16)
+    );
+    assert_eq!(
+        probe_dhc_dense_proj_dtype(&ld, &auto_man.layer_prefix, auto_fb),
+        TensorDType::Q8_0
+    );
+    assert_eq!(
+        format_dhc_weight_precision(&ld, &auto_man, "lm_head", auto_fb, WeightPrecision::Auto),
+        "native (NVFP4_G16+MXFP8)"
+    );
+
+    let mut native_man = base_man.clone();
+    let native_fb =
+        prepare_native_manifest(&mut native_man, &ld, &opts(WeightPrecision::Native)).unwrap();
+    assert_eq!(
+        format_dhc_weight_precision(
+            &ld,
+            &native_man,
+            "lm_head",
+            native_fb,
+            WeightPrecision::Native
+        ),
+        "native (NVFP4_G16+MXFP8)"
+    );
+
+    let mut w4_man = base_man;
+    let w4_fb = prepare_native_manifest(&mut w4_man, &ld, &opts(WeightPrecision::W4)).unwrap();
+    let w4_label = format_dhc_weight_precision(&ld, &w4_man, "lm_head", w4_fb, WeightPrecision::W4);
+    assert!(w4_label.contains("[online RTN:"));
+
+    // Qwen4-35B-A3B ModelOpt MIXED_PRECISION VRAM budget on 16 GiB Arc A770:
+    // ~75-85% hot NVFP4_G16 experts resident in VRAM, ~15-25% cold offloaded to CPU NVFP4_G16.
+    let mut cfg = ModelConfig::qwen4_35b_a3b();
+    cfg.normalize_active_vocab();
+    let cap = 15_744 * VRAM_MIB;
+    let bp = VramBudgetParams {
+        max_ctx: 8_192,
+        lm_head_quant: WeightQuant::Q8G128,
+        has_dynamic_hc: true,
+        dhc_quant: WeightQuant::F16,
+        dhc_lowrank: 256,
+        dhc_up_k_pad: 256,
+        ple_mode: true,
+        ple_proj_quant: WeightQuant::F16,
+        host_sparse_kv: false,
+        effective_vram_cap_bytes: cap,
+        dhc_weights_bytes_override: None,
+        gu_dtype: TensorDType::Nvfp4G16,
+        dn_dtype: TensorDType::Nvfp4G16,
+    };
+    let est = estimate_vram_budget_slots(&cfg, &bp, 1, WeightQuant::Q8G128).unwrap();
+    assert!(
+        (175..=220).contains(&est.recommended_hot_cap),
+        "expected ~75-85% hot NVFP4 experts (175..=220 of 256), got {}",
+        est.recommended_hot_cap
+    );
+    assert!(
+        est.fixed_vram_bytes + est.recommended_hot_cap * est.expert_slot_bytes_all_layers <= cap
+    );
+}
+
+fn build_modelopt_q8_nvfp4_layers(
+    h: &mut DhcHarness,
+    hcs: &mut [[HcLayerWeights; 2]],
+) -> (
+    GdnLayerWeights,
+    QsaLayerDeviceWeights,
+    PackedMoeLayerWeights,
+    PackedMoeLayerWeights,
+) {
+    let mut w = h.env.weights();
+    let (q8, f16) = (WeightQuant::Q8G128, WeightQuant::F16);
+    let nv = (ExpertQuant::Nvfp4G16, ExpertQuant::Nvfp4G16);
+    let f16_hc = |w: &mut Bump| HcLayerWeights {
+        norm: w.s(),
+        hc_pre: w.s(),
+        hc_post: w.s(),
+        hc_res: w.s(),
+        dhc: DynamicHcDeviceWeights {
+            active: true,
+            quant: f16,
+            hc_norm: w.s(),
+            down: w.lin(f16, 64, 8192),
+            up: w.lin(f16, 8192, 64),
+            inject_w: w.s(),
+            lowrank: 64,
+            up_k_pad: 64,
+        },
+    };
+    let make_moe = |w: &mut Bump| {
+        let sgu = w.lin(q8, 1024, 2048);
+        PackedMoeLayerWeights {
+            router_w: w.s(),
+            router_bias: w.s(),
+            shared_expert: Some(SharedExpertWeights {
+                gu_quant: q8,
+                gu_w: sgu.w,
+                gu_s: sgu.s,
+                gu_gs: DevSlice::null(),
+                dn: w.lin(q8, 2048, 512),
+                gate_w: w.s(),
+            }),
+            hot_experts: w.exp(nv, [16, 2048, 512], false),
+        }
+    };
+    hcs[0] = [f16_hc(&mut w), f16_hc(&mut w)];
+    hcs[1] = [f16_hc(&mut w), f16_hc(&mut w)];
+
+    let mut gdn0 = w.gdn(0, &h.cfg, false);
+    gdn0.qkv = w.lin(q8, h.cfg.gdn_qkv_dim() as usize, 2048);
+    gdn0.z = Some(w.lin(q8, h.cfg.gdn_v_dim() as usize, 2048));
+    gdn0.out = w.lin(q8, 2048, h.cfg.gdn_v_dim() as usize);
+    let pm0 = make_moe(&mut w);
+
+    let (qd, qkvd) = (h.cfg.q_dim() as usize, h.cfg.qkv_dim() as usize);
+    let (qkv1, gate1, idx1) = (
+        w.lin(q8, qkvd, 2048),
+        w.lin(q8, qd, 2048),
+        w.lin(q8, 640, 2048),
+    );
+    let qsa1 = QsaLayerDeviceWeights {
+        qsa_idx: 0,
+        qkv_quant: q8,
+        qkv_w: qkv1.w,
+        qkv_s: qkv1.s,
+        qkv_gs: [1.0; 3],
+        gate_quant: q8,
+        gate_w: gate1.w,
+        gate_s: gate1.s,
+        gate_gs: 1.0,
+        gate_concat: false,
+        idx_qk_quant: q8,
+        idx_qk_w: idx1.w,
+        idx_qk_s: idx1.s,
+        idx_qk_gs: 1.0,
+        idx_concat: false,
+        idx_q_norm: w.s(),
+        idx_k_norm: w.s(),
+        idx_wt: w.s(),
+        q_norm: w.s(),
+        k_norm: w.s(),
+        o_proj: w.lin(q8, 2048, qd),
+    };
+    let pm1 = make_moe(&mut w);
+    h.arenas[0] = w.arena;
+    (gdn0, qsa1, pm0, pm1)
+}
+
+#[test]
+fn qwen4_dhc_modelopt_q8_dense_nvfp4_experts_strict_recording_sink() {
+    let (mut h, _ls, mut hcs) = DhcHarness::open(true, true);
+    let (gdn_w, qsa_w, pm0, pm1) = build_modelopt_q8_nvfp4_layers(&mut h, &mut hcs);
+    let nv = (ExpertQuant::Nvfp4G16, ExpertQuant::Nvfp4G16);
+    let [w_arena, _, ws_arena] = &mut h.arenas;
+
+    dispatch_hc_input_norm(
+        (&h.env.catalog, &h.cfg, w_arena, &h.ws),
+        &mut h.env.sink,
+        ws_arena,
+        &hcs[0][0].dhc,
+        (
+            hcs[0][0].hc_pre,
+            Some(hcs[0][0].hc_res),
+            hcs[0][0].norm,
+            h.ws.d_xhc,
+            h.ws.d_norm,
+        ),
+        1,
+        true,
+    )
+    .unwrap();
+    h.env.sink.append_barrier().unwrap();
+    let mut gdn_env = GdnDispatchEnv {
+        catalog: &h.env.catalog,
+        cfg: &h.cfg,
+        weight_arena: w_arena,
+        ws_arena,
+        ws: [
+            h.ws.d_norm,
+            h.ws.d_gdn_qkv,
+            h.ws.d_gdn_qkv_conv,
+            h.ws.d_gdn_z,
+            h.ws.d_gdn_out,
+        ],
+        gate_type: h.cfg.effective_gdn_gate_type(),
+        profile_tags: None,
+    };
+    let gdn_sa = GdnStepArgs {
+        replay_qkv: None,
+        a_dst: h.ws.d_gdn_a.addr(),
+        b_dst: h.ws.d_gdn_b.addr(),
+        conv_states: &[h.gdn.0[0]],
+        rec_states: &[h.gdn.1[0]],
+        positions: &[4],
+        step_m: 1,
+        use_fused_ab_conv: true,
+        rec_mode: GdnRecurrentMode::Standard,
+    };
+    dispatch_gdn_core(&mut gdn_env, &mut h.env.sink, &gdn_w, gdn_sa).unwrap();
+    h.env.sink.append_barrier().unwrap();
+    assert!(dispatch_resident_dhc_moe(
+        (&h.env.catalog, &h.cfg, w_arena, ws_arena, &h.ws),
+        &mut h.env.sink,
+        &hcs[0][1],
+        &pm0,
+        (nv, None, 0.0, 0),
+        (0, 1, h.moe.0),
+        Some(h.moe.1),
+        h.moe.2,
+        (true, false),
+    )
+    .unwrap());
+    h.env.sink.append_barrier().unwrap();
+    dispatch_qsa_qkv_gate_idx(
+        &h.env.catalog,
+        &mut h.env.sink,
+        &h.cfg,
+        w_arena,
+        ws_arena,
+        &h.ws,
+        &qsa_w,
+        None,
+        4,
+        false,
+    )
+    .unwrap();
+    h.env.sink.append_barrier().unwrap();
+    assert!(dispatch_resident_dhc_moe(
+        (&h.env.catalog, &h.cfg, w_arena, ws_arena, &h.ws),
+        &mut h.env.sink,
+        &hcs[1][1],
+        &pm1,
+        (nv, None, 0.0, 0),
+        (1, 4, h.moe.0),
+        Some(h.moe.1),
+        h.moe.2,
+        (true, false),
+    )
+    .unwrap());
+    h.env.assert_branches(
+        0,
+        "dhc_4stream_rmsnorm_inject_post q8_g128_linear_f16 q8_g128_gate_up_silu_f16 moe_nvfp4_gate_up_swiglu moe_nvfp4_down_accum moe_nvfp4_gate_up_swiglu_grouped moe_nvfp4_down_grouped_xmx_stage1 hc_dual_block_inject",
+        "w4a16_linear_split dhc4_fused",
+    );
 }

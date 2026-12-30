@@ -33,7 +33,7 @@ pub use config_parse::{
     dir_has_vision_weights, estimate_draft_vram_reserve_bytes, has_available_draft, inspect_hf_dir,
     inspect_hf_draft_dir, load_embedded_mtp_manifest_and_vocab, resolve_tokenizer_path,
     EmbeddedMtpManifest, HfDirManifest, HfDraftFamily, HfDynamicHcMeta, HfPleDtype, HfPleMeta,
-    HfPleShardSpan, PleRamQuant, EXPECTED_MTP_TENSORS,
+    HfPleScaleSpan, HfPleShardSpan, PleRamQuant, EXPECTED_MTP_TENSORS,
 };
 pub use error::HfError;
 pub use fused_w13::{load_fused_w13_experts_layer, load_quantized_f32, load_quantized_linear};
@@ -61,7 +61,7 @@ pub use mxfp4::{
     load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,
     load_mxfp4_experts_layer, load_nemochonk_mxfp4_experts_layer, PackedNemoChonkMxfp4Experts,
 };
-pub use prequant::{loader_has_nvfp4, loader_has_prequant, MoeQuantMode};
+pub use prequant::{loader_has_mxfp8, loader_has_nvfp4, loader_has_prequant, MoeQuantMode};
 pub use quant_ext::{dequantize_ple_q8_row, fp8_e4m3fn_lut};
 pub use safetensors::{write_safetensors, SafetensorsLoader, SafetensorsOutputTensor};
 pub use source::{inspect_gguf, inspect_model_path, is_supported_model_path, CheckpointSource};

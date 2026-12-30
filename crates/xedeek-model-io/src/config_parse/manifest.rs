@@ -11,7 +11,7 @@ use xedeek_core::{DFlash2Config, ModelConfig, ModelFamily, RopeYarnParams, Tenso
 
 use crate::prequant::{MoeQuantMode, PreQuantFormat};
 pub use crate::quant_ext::{
-    parse_fp8_block_size, HfPleDtype, HfPleMeta, HfPleShardSpan, PleRamQuant,
+    parse_fp8_block_size, HfPleDtype, HfPleMeta, HfPleScaleSpan, HfPleShardSpan, PleRamQuant,
 };
 use crate::HfError;
 

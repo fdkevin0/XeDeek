@@ -1,6 +1,7 @@
 use super::*;
 use xedeek_core::quant::nvfp4::{interleave_nvfp4_gate_up, quantize_pack_nvfp4_g16};
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
+use xedeek_core::TensorDType;
 use xedeek_cpu::{CpuMoeEngine, Nvfp4ExpertGroup, Nvfp4ExpertView};
 
 #[test]

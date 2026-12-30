@@ -9,7 +9,6 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use xedeek_core::quant::nvfp4::Nvfp4G16Spec;
 pub(crate) use xedeek_core::ExpertQuant;
-use xedeek_core::TensorDType;
 use xedeek_cpu::MoeWeightFormat;
 use xedeek_gpu::{
     ArenaAccess, ArenaAlloc, ArenaId, ComputeSink, DevBufMut, DevBufRef, DeviceArena, DeviceBuffer,
@@ -1586,27 +1585,6 @@ pub(crate) const fn expert_quant_cpu_moe_fmt(quant: ExpertQuant) -> Option<MoeWe
         ExpertQuant::W4A16G32Asym => Some(MoeWeightFormat::W4A16G32Asym),
         ExpertQuant::Nvfp4G16 | ExpertQuant::Mxfp4G32 => None,
     }
-}
-
-/// Converts a `xedeek-cpu` [`MoeWeightFormat`] back to [`ExpertQuant`] when supported on GPU.
-#[inline]
-#[must_use]
-pub(crate) const fn cpu_moe_fmt_to_expert_quant(fmt: MoeWeightFormat) -> Option<ExpertQuant> {
-    match fmt {
-        MoeWeightFormat::W3A16G64 => Some(ExpertQuant::W3A16G64),
-        MoeWeightFormat::W4A16G128 => Some(ExpertQuant::W4A16G128),
-        MoeWeightFormat::W4A16G32Asym => Some(ExpertQuant::W4A16G32Asym),
-        MoeWeightFormat::Nvfp4G16 => Some(ExpertQuant::Nvfp4G16),
-        MoeWeightFormat::Q8G128 => None,
-    }
-}
-
-/// Converts a `W3A16G64`/`W4A16G128`/`W4A16G32Asym` [`TensorDType`] into [`MoeWeightFormat`].
-pub(crate) fn tensor_dtype_cpu_moe_fmt(dt: TensorDType) -> Result<MoeWeightFormat, EngineError> {
-    ExpertQuant::from_tensor_dtype(dt)
-        .ok()
-        .and_then(expert_quant_cpu_moe_fmt)
-        .ok_or_else(|| EngineError::Runtime(format!("unsupported MoE weight dtype {dt:?}")))
 }
 
 /// Unpacks a [`xedeek_model_io::PackedExpertBank`] into `(qw, f16_sc, nvfp4_sc, nvfp4_global_scales)`.
