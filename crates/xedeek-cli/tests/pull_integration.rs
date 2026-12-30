@@ -13,9 +13,11 @@ use common::{assert_json_subset, isolated_cmd};
 use hyper::StatusCode;
 use serde_json::{json, Value};
 use tempfile::tempdir;
-use xedeek_core::ModelRegistry;
+use xedeek_core::{ModelRegistry, ModelSpec};
 use xedeek_model_io::{
-    inspect_hf_dir, inspect_model_path, write_safetensors, GgmlType, SafetensorsOutputTensor,
+    hf_repo_cache_dir, inspect_hf_dir, inspect_model_path, link_snapshot_file, read_hf_ref,
+    sha256_file, write_hf_ref, write_safetensors, GgmlType, SafetensorsOutputTensor,
+    DEFAULT_HF_REVISION,
 };
 
 const AUTOGPTQ_SYM_QZEROS_WORD: u32 = 0x7777_7777;
@@ -155,6 +157,16 @@ fn run_pull_json_ok(
     }
 }
 
+fn assert_relative_blob_symlink(path: &Path, expected_prefix: &str) {
+    let target = fs::read_link(path).expect("snapshot entry must be a symlink");
+    let target_s = target.to_string_lossy();
+    assert!(
+        target_s.starts_with(expected_prefix),
+        "expected symlink {} to start with {expected_prefix:?}, got {target_s:?}",
+        path.display()
+    );
+}
+
 #[tokio::test]
 async fn binary_pull_downloads_registers_skips_existing_and_inspects_hf_dir() {
     let dir = tempdir().unwrap();
@@ -170,6 +182,7 @@ async fn binary_pull_downloads_registers_skips_existing_and_inspects_hf_dir() {
     let server = start_mock_hf("TestOrg/Qwen3-Demo", files).await;
     let url = server.base_url();
     let models_root = dir.path().join("custom-models");
+    let hf_cache_root = dir.path().join("cache/huggingface/hub");
 
     let pull_cmd = format!("--json pull TestOrg/Qwen3-Demo --hf-endpoint {url}");
     let rep1 = run_pull_json_ok(dir.path(), &models_root, &pull_cmd).await;
@@ -181,18 +194,22 @@ async fn binary_pull_downloads_registers_skips_existing_and_inspects_hf_dir() {
     assert_eq!(rep1["files_skipped"].as_array().map(Vec::len), Some(0));
     assert!(rep1.get("compiled").is_none());
 
-    let dest = models_root.join("qwen3-demo");
+    let repo_dir = hf_repo_cache_dir(&hf_cache_root, "TestOrg/Qwen3-Demo").unwrap();
+    let commit = read_hf_ref(&repo_dir, DEFAULT_HF_REVISION)
+        .unwrap()
+        .expect("refs/main written");
+    let dest = repo_dir.join("snapshots").join(&commit);
+    assert_eq!(PathBuf::from(rep1["dest_dir"].as_str().unwrap()), dest);
     assert!(dest.join("config.json").is_file() && dest.join("tokenizer.json").is_file());
     assert!(dest.join("model.safetensors").is_file() && !dest.join("notes.txt").exists());
+    assert_relative_blob_symlink(&dest.join("config.json"), "../../blobs/");
+    assert_relative_blob_symlink(&dest.join("model.safetensors"), "../../blobs/");
 
     let reg_path = dir.path().join("config/xedeek/models.json");
     let reg = ModelRegistry::load_or_empty(&reg_path).unwrap();
     let entry = reg.get("qwen3-demo").expect("qwen3-demo registered");
-    assert_eq!(entry.model, PathBuf::from("qwen3-demo"));
-    assert_eq!(
-        entry.tokenizer,
-        Some(PathBuf::from("qwen3-demo/tokenizer.json"))
-    );
+    assert_eq!(entry.model, dest);
+    assert_eq!(entry.tokenizer, Some(dest.join("tokenizer.json")));
 
     let rep2 = run_pull_json_ok(dir.path(), &models_root, &pull_cmd).await;
     assert_eq!(rep2["files_downloaded"].as_array().map(Vec::len), Some(0));
@@ -217,7 +234,7 @@ async fn binary_pull_downloads_registers_skips_existing_and_inspects_hf_dir() {
         &json!({"model_name": "custom-alias", "registered": false}),
     );
     assert_eq!(rep3["files_downloaded"].as_array().map(Vec::len), Some(3));
-    assert!(models_root.join("custom-alias/model.safetensors").is_file());
+    assert_eq!(PathBuf::from(rep3["dest_dir"].as_str().unwrap()), dest);
 
     let reg_after = ModelRegistry::load_or_empty(&reg_path).unwrap();
     assert!(reg_after.get("custom-alias").is_none() && reg_after.get("qwen3-demo").is_some());
@@ -344,10 +361,17 @@ async fn setup_mock_gguf_hub() -> (tempfile::TempDir, PathBuf, LoopbackHttpServe
         ],
     );
 
+    let ngram_bytes = build_synthetic_gguf_shard(
+        GgmlType::Q8_0,
+        None,
+        &[("per_layer_token_embd.weight", &[256, 4], GgmlType::Q8_0)],
+    );
+
     let files = HashMap::from([
         ("Qwen3-0.6B-Q4_K_M.gguf".to_owned(), q4_bytes),
         ("Qwen3-0.6B-Q8_0.gguf".to_owned(), q8_bytes),
         ("mmproj-F16.gguf".to_owned(), vec![0u8; 64]),
+        ("ngram/Qwen3-0.6B-ngram-Q8_0.gguf".to_owned(), ngram_bytes),
         ("split/Qwen3-0.6B-IQ4_XS-00001-of-00003.gguf".to_owned(), s1),
         ("split/Qwen3-0.6B-IQ4_XS-00002-of-00003.gguf".to_owned(), s2),
         ("split/Qwen3-0.6B-IQ4_XS-00003-of-00003.gguf".to_owned(), s3),
@@ -360,6 +384,7 @@ async fn setup_mock_gguf_hub() -> (tempfile::TempDir, PathBuf, LoopbackHttpServe
 async fn binary_pull_gguf_rejects_ambiguous_multi_quant_and_isolates_aliases() {
     let (dir, models_root, server) = setup_mock_gguf_hub().await;
     let url = server.base_url();
+    let hf_cache_root = dir.path().join("cache/huggingface/hub");
 
     let root_c = dir.path().to_path_buf();
     let models_c = models_root.clone();
@@ -399,7 +424,7 @@ async fn binary_pull_gguf_rejects_ambiguous_multi_quant_and_isolates_aliases() {
     );
     assert_eq!(
         rep_q4["files_downloaded"],
-        json!(["Qwen3-0.6B-Q4_K_M.gguf"])
+        json!(["Qwen3-0.6B-Q4_K_M.gguf", "ngram/Qwen3-0.6B-ngram-Q8_0.gguf"])
     );
 
     let rep_q8 = run_pull_json_ok(
@@ -413,19 +438,30 @@ async fn binary_pull_gguf_rejects_ambiguous_multi_quant_and_isolates_aliases() {
         &json!({"model_name": "qwen3-0.6b-gguf-q8-0", "registered": true}),
     );
     assert_eq!(rep_q8["files_downloaded"], json!(["Qwen3-0.6B-Q8_0.gguf"]));
+    assert_eq!(
+        rep_q8["files_skipped"],
+        json!(["ngram/Qwen3-0.6B-ngram-Q8_0.gguf"])
+    );
+
+    let repo_dir = hf_repo_cache_dir(&hf_cache_root, "TestOrg/Qwen3-0.6B-GGUF").unwrap();
+    let commit = read_hf_ref(&repo_dir, DEFAULT_HF_REVISION)
+        .unwrap()
+        .expect("refs/main present");
+    let snap = repo_dir.join("snapshots").join(&commit);
+    assert_eq!(PathBuf::from(rep_q4["dest_dir"].as_str().unwrap()), snap);
+    assert_eq!(PathBuf::from(rep_q8["dest_dir"].as_str().unwrap()), snap);
+    assert_relative_blob_symlink(&snap.join("Qwen3-0.6B-Q4_K_M.gguf"), "../../blobs/");
+    assert_relative_blob_symlink(
+        &snap.join("ngram/Qwen3-0.6B-ngram-Q8_0.gguf"),
+        "../../../blobs/",
+    );
 
     let reg = ModelRegistry::load_or_empty(dir.path().join("config/xedeek/models.json")).unwrap();
     let e_q4 = reg.get("qwen3-0.6b-gguf-q4-k-m").unwrap();
     let e_q8 = reg.get("qwen3-0.6b-gguf-q8-0").unwrap();
-    assert_eq!(
-        e_q4.model,
-        PathBuf::from("qwen3-0.6b-gguf-q4-k-m/Qwen3-0.6B-Q4_K_M.gguf")
-    );
+    assert_eq!(e_q4.model, snap.join("Qwen3-0.6B-Q4_K_M.gguf"));
     assert_eq!(e_q4.tokenizer, None);
-    assert_eq!(
-        e_q8.model,
-        PathBuf::from("qwen3-0.6b-gguf-q8-0/Qwen3-0.6B-Q8_0.gguf")
-    );
+    assert_eq!(e_q8.model, snap.join("Qwen3-0.6B-Q8_0.gguf"));
     assert_eq!(e_q8.tokenizer, None);
 }
 
@@ -433,6 +469,7 @@ async fn binary_pull_gguf_rejects_ambiguous_multi_quant_and_isolates_aliases() {
 async fn binary_pull_gguf_downloads_three_shard_split_and_lists_models() {
     let (dir, models_root, server) = setup_mock_gguf_hub().await;
     let url = server.base_url();
+    let hf_cache_root = dir.path().join("cache/huggingface/hub");
 
     run_pull_json_ok(
         dir.path(),
@@ -461,15 +498,29 @@ async fn binary_pull_gguf_downloads_three_shard_split_and_lists_models() {
         rep_split["files_downloaded"].as_array().map(Vec::len),
         Some(3)
     );
+    assert_eq!(
+        rep_split["files_skipped"],
+        json!(["ngram/Qwen3-0.6B-ngram-Q8_0.gguf"])
+    );
+
+    let repo_dir = hf_repo_cache_dir(&hf_cache_root, "TestOrg/Qwen3-0.6B-GGUF").unwrap();
+    let commit = read_hf_ref(&repo_dir, DEFAULT_HF_REVISION)
+        .unwrap()
+        .expect("refs/main present");
+    let snap = repo_dir.join("snapshots").join(&commit);
+    assert_relative_blob_symlink(
+        &snap.join("split/Qwen3-0.6B-IQ4_XS-00001-of-00003.gguf"),
+        "../../../blobs/",
+    );
 
     let reg = ModelRegistry::load_or_empty(dir.path().join("config/xedeek/models.json")).unwrap();
     let e_sp = reg.get("qwen3-0.6b-gguf-iq4-xs").unwrap();
     assert_eq!(
         e_sp.model,
-        PathBuf::from("qwen3-0.6b-gguf-iq4-xs/split/Qwen3-0.6B-IQ4_XS-00001-of-00003.gguf")
+        snap.join("split/Qwen3-0.6B-IQ4_XS-00001-of-00003.gguf")
     );
     assert_eq!(
-        inspect_model_path(&models_root.join(&e_sp.model))
+        inspect_model_path(&e_sp.model)
             .unwrap()
             .config
             .num_hidden_layers,
@@ -487,6 +538,103 @@ async fn binary_pull_gguf_downloads_three_shard_split_and_lists_models() {
         ]),
     );
     assert!(ls_rows[0]["size_gib"].as_f64().is_some_and(|s| s > 0.0));
+}
+
+fn seed_preexisting_hf_snapshot(
+    hf_cache_root: &Path,
+    repo_id: &str,
+    commit: &str,
+    files: &[(&str, &[u8])],
+) -> PathBuf {
+    let repo_dir = hf_repo_cache_dir(hf_cache_root, repo_id).unwrap();
+    let blobs = repo_dir.join("blobs");
+    fs::create_dir_all(&blobs).unwrap();
+    for (idx, (rfilename, bytes)) in files.iter().enumerate() {
+        let tmp_blob = blobs.join(format!("seed-{idx}"));
+        fs::write(&tmp_blob, bytes).unwrap();
+        let digest = sha256_file(&tmp_blob).unwrap();
+        fs::rename(&tmp_blob, blobs.join(&digest)).unwrap();
+        link_snapshot_file(&repo_dir, commit, rfilename, &digest).unwrap();
+    }
+    write_hf_ref(&repo_dir, DEFAULT_HF_REVISION, commit).unwrap();
+    repo_dir.join("snapshots").join(commit)
+}
+
+#[tokio::test]
+async fn binary_read_through_preexisting_hf_cache_and_legacy_models_compat() {
+    let dir = tempdir().unwrap();
+    let fixture_dir = dir.path().join("fixture");
+    fs::create_dir_all(&fixture_dir).unwrap();
+    let (cfg_bytes, tok_bytes, st_bytes) = build_synthetic_qwen3_gptq_files(&fixture_dir);
+
+    let custom_hub = dir.path().join("shared-hf-hub");
+    let commit = "fedcba9876543210fedcba9876543210fedcba98";
+    let expected_snap = seed_preexisting_hf_snapshot(
+        &custom_hub,
+        "PreCached/Qwen3-Demo",
+        commit,
+        &[
+            ("config.json", &cfg_bytes),
+            ("tokenizer.json", &tok_bytes),
+            ("model.safetensors", &st_bytes),
+        ],
+    );
+
+    let legacy_dir = dir.path().join("data/xedeek/models/legacy-qwen3");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(legacy_dir.join("config.json"), &cfg_bytes).unwrap();
+    fs::write(legacy_dir.join("tokenizer.json"), &tok_bytes).unwrap();
+    fs::write(legacy_dir.join("model.safetensors"), &st_bytes).unwrap();
+    let reg_path = dir.path().join("config/xedeek/models.json");
+    let mut reg = ModelRegistry::new();
+    reg.insert("legacy-qwen3", ModelSpec::new("legacy-qwen3"))
+        .unwrap();
+    reg.save(&reg_path).unwrap();
+
+    let root_c = dir.path().to_path_buf();
+    let hub_c = custom_hub.clone();
+    let pull_out = tokio::task::spawn_blocking(move || {
+        isolated_cmd(&root_c)
+            .env("HUGGINGFACE_HUB_CACHE", &hub_c)
+            .args(["--json", "pull", "PreCached/Qwen3-Demo"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        pull_out.status.success(),
+        "offline read-through pull must succeed without network; stderr: {}",
+        String::from_utf8_lossy(&pull_out.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&pull_out.stdout).unwrap();
+    assert_eq!(rep["files_downloaded"].as_array().map(Vec::len), Some(0));
+    assert_eq!(rep["files_skipped"].as_array().map(Vec::len), Some(3));
+    assert_eq!(
+        PathBuf::from(rep["dest_dir"].as_str().unwrap()),
+        expected_snap
+    );
+
+    let root_ls = dir.path().to_path_buf();
+    let ls_out = tokio::task::spawn_blocking(move || {
+        isolated_cmd(&root_ls)
+            .args(["--json", "ls"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(ls_out.status.success());
+    let rows: Value = serde_json::from_slice(&ls_out.stdout).unwrap();
+    assert_json_subset(
+        &rows,
+        &json!([
+            {"id": "legacy-qwen3", "arch": "qwen3-dense (1L)"},
+            {"id": "qwen3-demo", "arch": "qwen3-dense (1L)"}
+        ]),
+    );
+    assert!(rows[0]["size_gib"].as_f64().is_some_and(|s| s > 0.0));
+    assert!(rows[1]["size_gib"].as_f64().is_some_and(|s| s > 0.0));
 }
 
 #[tokio::test]

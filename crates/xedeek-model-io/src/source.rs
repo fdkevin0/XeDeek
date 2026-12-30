@@ -13,13 +13,13 @@ use crate::gguf::config::{
     parse_gguf_arch_meta, probe_gguf_mtp_dhc, GgufArchMeta, GgufMtpDhcTriple,
 };
 use crate::gguf::dequant::{
-    dequantize_ggml_rows_to_f32, stream_gguf_moe_experts_per_layer,
-    stream_gguf_mxfp4_experts_layer, stream_gguf_tensor_to_f16_bytes,
+    dequantize_ggml_rows_to_f32, stream_gguf_mxfp4_experts_layer, stream_gguf_tensor_to_f16_bytes,
 };
 use crate::gguf::mla_gdn::{
     load_gguf_conv1d_tap_major_f32, load_gguf_deinterleaved_q_gate, load_gguf_gdn_a_log_f32,
     load_gguf_mla_kv_b_proj, load_gguf_ple_meta, probe_gguf_mla_kv_b_dtype,
 };
+use crate::gguf::repack_lowbit::stream_gguf_moe_experts_per_layer;
 use crate::gguf::resolve::{
     gguf_has_virtual_key, load_gguf_dynamic_hc, load_gguf_f32, load_gguf_fused_gate_up,
     load_gguf_fused_qkv, load_gguf_fused_qkv_bias_f16, load_gguf_linear,

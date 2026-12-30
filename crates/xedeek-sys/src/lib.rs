@@ -47,7 +47,10 @@ pub use spin_pool::{
     VitCoreIsolationTier, VitCorePlan,
 };
 pub use sync_ptr::SyncMutPtr;
-pub use xdg::{sanitize_model_id, XdgPaths, ENV_MODELS_DIR, KERNEL_PACK_FILENAME, XDG_APP_DIR};
+pub use xdg::{
+    resolve_hf_hub_cache_dir, resolve_hf_hub_cache_dir_with, sanitize_model_id, XdgPaths,
+    ENV_HF_HOME, ENV_HUGGINGFACE_HUB_CACHE, ENV_MODELS_DIR, KERNEL_PACK_FILENAME, XDG_APP_DIR,
+};
 
 #[cfg(test)]
 pub(crate) fn eq_path(got: impl AsRef<std::path::Path>, want: &str) {

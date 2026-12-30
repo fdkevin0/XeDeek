@@ -1,10 +1,13 @@
 # CLI Workflows
 
-## Pull & XDG Precedence
+## Pull & Cache Precedence
 
-`xedeek pull <hf-repo>[:<quant>] [--quant <tag> | --file <glob>] [--name <alias> | --no-register]` honors `HF_ENDPOINT`, `HF_TOKEN`/`HUGGING_FACE_HUB_TOKEN`, `--modelscope`, selects single or split-shard GGUF quantizations (listing available quant tags on multi-quant GGUF repos when omitted), and registers `$XDG_CONFIG_HOME/xedeek/models.json` ([example](../examples/models.json.example), [schema](../schemas/models.schema.json); global `--json` on all subcommands; Safetensors or embedded GGUF tokenizer, CPU ViT, and compatible embedded MTP auto-detect, `--no-spec` disables).
+`xedeek pull <hf-repo>[:<quant>] [--quant <tag> | --file <glob>] [--name <alias> | --no-register]` honors `HF_ENDPOINT`, `HF_TOKEN`/`HUGGING_FACE_HUB_TOKEN`, `--modelscope` / `ms:<org>/<repo>`, selects single or split-shard GGUF quantizations (listing available quant tags on multi-quant GGUF repos when omitted), and registers `$XDG_CONFIG_HOME/xedeek/models.json` ([example](../examples/models.json.example), [schema](../schemas/models.schema.json); global `--json` on all subcommands; Safetensors or embedded GGUF tokenizer, CPU ViT, and compatible embedded MTP auto-detect, `--no-spec` disables).
 
-Relative path order: `XEDEEK_MODELS_DIR` → `daemon.json.models_dir` → `$XDG_DATA_HOME/xedeek/models` (`~/.local/share/xedeek/models`).
+HuggingFace pulls write and zero-copy reuse the standard HuggingFace Hub cache layout (`models--<org>--<repo>/{blobs,refs,snapshots}/` with atomic `.incomplete` HTTP Range resume and relative symlinks), sharing snapshots seamlessly with `hf`, `transformers`, and `vLLM`:
+
+- **HF Hub cache order**: `HUGGINGFACE_HUB_CACHE` → `$HF_HOME/hub` → `$XDG_CACHE_HOME/huggingface/hub` → `~/.cache/huggingface/hub`.
+- **Legacy & ModelScope relative path order**: `XEDEEK_MODELS_DIR` → `daemon.json.models_dir` → `$XDG_DATA_HOME/xedeek/models` (`~/.local/share/xedeek/models`). Existing `models.json` records, explicit local paths, and legacy `$XDG_DATA_HOME/xedeek/models/` directories remain supported read-through.
 
 ## Weight precision ("What You Pull Is What You Run")
 

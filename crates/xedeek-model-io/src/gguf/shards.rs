@@ -49,7 +49,7 @@ pub fn is_external_ple_filename(name_or_rel: &str) -> bool {
     })
 }
 
-fn ple_filename_precision_rank(name: &str) -> u8 {
+pub(crate) fn ple_filename_precision_rank(name: &str) -> u8 {
     let lower = name.to_ascii_lowercase();
     if lower.contains("bf16") {
         0

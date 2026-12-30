@@ -16,6 +16,12 @@ pub const KERNEL_PACK_FILENAME: &str = "xedeek_acm_g10.zebin_pack";
 /// Environment variable overriding the base directory for resolving relative model asset paths.
 pub const ENV_MODELS_DIR: &str = "XEDEEK_MODELS_DIR";
 
+/// Standard HuggingFace Hub cache directory override (`HUGGINGFACE_HUB_CACHE`).
+pub const ENV_HUGGINGFACE_HUB_CACHE: &str = "HUGGINGFACE_HUB_CACHE";
+
+/// Standard HuggingFace home directory override (`HF_HOME`; hub cache lives at `$HF_HOME/hub`).
+pub const ENV_HF_HOME: &str = "HF_HOME";
+
 /// Maximum unhashed sanitized model ID length before truncating and appending a hash suffix.
 const MAX_SANITIZED_MODEL_ID_LEN: usize = 96;
 
@@ -138,6 +144,40 @@ impl XdgPaths {
         self.resolve_models_dir_with(|key| std::env::var_os(key), daemon_models_dir)
     }
 
+    /// Resolves the standard HuggingFace Hub cache root using an explicit env lookup closure
+    /// (`HUGGINGFACE_HUB_CACHE` -> `$HF_HOME/hub` -> `$XDG_CACHE_HOME/huggingface/hub` ->
+    /// `~/.cache/huggingface/hub`), falling back to this `XdgPaths`' cache parent when all
+    /// environment variables are absent.
+    #[must_use]
+    pub fn resolve_hf_hub_cache_dir_with<F>(&self, mut env: F) -> PathBuf
+    where
+        F: FnMut(&str) -> Option<OsString>,
+    {
+        if let Some(dir) = non_empty_path(env(ENV_HUGGINGFACE_HUB_CACHE)) {
+            return dir;
+        }
+        if let Some(hf_home) = non_empty_path(env(ENV_HF_HOME)) {
+            return hf_home.join("hub");
+        }
+        if let Some(xdg_cache) = absolute_non_empty_path(env("XDG_CACHE_HOME")) {
+            return xdg_cache.join("huggingface").join("hub");
+        }
+        if let Some(home) = non_empty_path(env("HOME")) {
+            return home.join(".cache").join("huggingface").join("hub");
+        }
+        self.cache_dir
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("huggingface")
+            .join("hub")
+    }
+
+    /// Resolves the standard HuggingFace Hub cache root from the current process environment.
+    #[must_use]
+    pub fn hf_hub_cache_dir(&self) -> PathBuf {
+        self.resolve_hf_hub_cache_dir_with(|key| std::env::var_os(key))
+    }
+
     /// Path to the default offline kernel pack (`<data_dir>/kernels/xedeek_acm_g10.zebin_pack`).
     #[must_use]
     pub fn kernels_pack_path(&self) -> PathBuf {
@@ -150,6 +190,33 @@ impl XdgPaths {
         self.runtime_dir
             .join(format!("runner-{}-{generation}.sock", std::process::id()))
     }
+}
+
+/// Resolves the standard HuggingFace Hub cache root using an explicit environment lookup closure:
+/// `HUGGINGFACE_HUB_CACHE` -> `$HF_HOME/hub` -> `$XDG_CACHE_HOME/huggingface/hub` ->
+/// `~/.cache/huggingface/hub`.
+#[must_use]
+pub fn resolve_hf_hub_cache_dir_with<F>(mut env: F) -> PathBuf
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    if let Some(dir) = non_empty_path(env(ENV_HUGGINGFACE_HUB_CACHE)) {
+        return dir;
+    }
+    if let Some(hf_home) = non_empty_path(env(ENV_HF_HOME)) {
+        return hf_home.join("hub");
+    }
+    if let Some(xdg_cache) = absolute_non_empty_path(env("XDG_CACHE_HOME")) {
+        return xdg_cache.join("huggingface").join("hub");
+    }
+    let home = non_empty_path(env("HOME")).unwrap_or_else(|| PathBuf::from("."));
+    home.join(".cache").join("huggingface").join("hub")
+}
+
+/// Resolves the standard HuggingFace Hub cache root from the current process environment.
+#[must_use]
+pub fn resolve_hf_hub_cache_dir() -> PathBuf {
+    resolve_hf_hub_cache_dir_with(|key| std::env::var_os(key))
 }
 
 /// Sanitizes an arbitrary model identifier into a single safe `[A-Za-z0-9._-]` directory component.
@@ -325,5 +392,55 @@ mod tests {
 
         let decoded: XdgPaths = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(decoded, p);
+    }
+
+    #[test]
+    fn hf_hub_cache_dir_precedence_and_empty_fallbacks() {
+        eq_path(
+            resolve_hf_hub_cache_dir_with(env_from(&[
+                ("HUGGINGFACE_HUB_CACHE", "/nvme/hf-hub"),
+                ("HF_HOME", "/nvme/hf-home"),
+                ("XDG_CACHE_HOME", "/nvme/xdg-cache"),
+                ("HOME", "/home/alice"),
+            ])),
+            "/nvme/hf-hub",
+        );
+        eq_path(
+            resolve_hf_hub_cache_dir_with(env_from(&[
+                ("HUGGINGFACE_HUB_CACHE", ""),
+                ("HF_HOME", "/nvme/hf-home"),
+                ("XDG_CACHE_HOME", "/nvme/xdg-cache"),
+                ("HOME", "/home/alice"),
+            ])),
+            "/nvme/hf-home/hub",
+        );
+        eq_path(
+            resolve_hf_hub_cache_dir_with(env_from(&[
+                ("HF_HOME", ""),
+                ("XDG_CACHE_HOME", "/nvme/xdg-cache"),
+                ("HOME", "/home/alice"),
+            ])),
+            "/nvme/xdg-cache/huggingface/hub",
+        );
+        eq_path(
+            resolve_hf_hub_cache_dir_with(env_from(&[
+                ("XDG_CACHE_HOME", "relative/cache"),
+                ("HOME", "/home/alice"),
+            ])),
+            "/home/alice/.cache/huggingface/hub",
+        );
+
+        let xdg = resolve(
+            &[("HOME", "/home/bob"), ("XDG_CACHE_HOME", "/srv/cache")],
+            Some(1000),
+        );
+        eq_path(
+            xdg.resolve_hf_hub_cache_dir_with(env_from(&[])),
+            "/srv/cache/huggingface/hub",
+        );
+        eq_path(
+            xdg.resolve_hf_hub_cache_dir_with(env_from(&[("HF_HOME", "/mnt/hf")])),
+            "/mnt/hf/hub",
+        );
     }
 }

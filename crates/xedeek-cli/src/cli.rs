@@ -108,7 +108,7 @@ pub enum Command {
     /// List registered models (via daemon UDS or offline `models.json`) or recommend models for this machine.
     #[command(visible_alias = "models")]
     Ls(LsArgs),
-    /// Download a standard HuggingFace (or ModelScope) model repository or curated alias into `models_dir` and register it.
+    /// Download a HuggingFace (or ModelScope) model repository or curated alias into the standard HF Hub cache and register it.
     Pull(PullArgs),
     /// Load, hot-switch, or modify the active model in-place.
     #[command(visible_aliases = ["load", "switch"])]
@@ -283,7 +283,7 @@ pub struct PullArgs {
     /// Optional GGUF filename or glob selector (e.g. `*Q4_K_M*.gguf`).
     #[arg(long, conflicts_with = "quant")]
     pub file: Option<String>,
-    /// Optional logical model alias and subdirectory name under `models_dir` (defaults to lowercased repo basename, plus `-<quant>` for GGUF selectors).
+    /// Optional logical model alias registered in `models.json` (defaults to lowercased repo basename, plus `-<quant>` for GGUF selectors).
     #[arg(long)]
     pub name: Option<String>,
     /// Optional explicit HuggingFace Hub endpoint override (defaults to `HF_ENDPOINT` / `https://huggingface.co`).

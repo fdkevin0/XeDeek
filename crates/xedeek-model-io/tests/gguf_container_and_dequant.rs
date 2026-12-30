@@ -18,13 +18,14 @@ use xedeek_core::quant::w3a16::unpack_w3a16_g64;
 use xedeek_core::quant::w4a16_g32_asym::dequantize_unpack_w4a16_g32_asym;
 use xedeek_model_io::gguf::dequant::{
     dequantize_ggml_row_to_f32, repack_ggml_mxfp4_gate_up_to_mxfp4_g32,
-    repack_ggml_mxfp4_to_mxfp4_g32, stream_gguf_linear, stream_gguf_moe_experts,
-    stream_gguf_slice_to_f16_bytes, ColMap, GdnVHeadUntile, Q8G128Packer, RopeRowUnpermute, RowMap,
-    W3G64Packer, W4G32AsymPacker, KVALUES_IQ4NL,
+    repack_ggml_mxfp4_to_mxfp4_g32, stream_gguf_linear, stream_gguf_slice_to_f16_bytes, ColMap,
+    GdnVHeadUntile, Q8G128Packer, RopeRowUnpermute, RowMap, W3G64Packer, W4G32AsymPacker,
+    KVALUES_IQ4NL,
 };
 use xedeek_model_io::gguf::dequant_3bit::{
     decode_iq2xs_signs, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS,
 };
+use xedeek_model_io::gguf::repack_lowbit::stream_gguf_moe_experts;
 use xedeek_model_io::gguf::{MAX_ARRAY_LEN, MAX_KV_COUNT, MAX_STRING_LEN, MAX_TENSOR_COUNT};
 use xedeek_model_io::{
     compute_gguf_fingerprint, compute_hf_dir_fingerprint, resolve_gguf_shards, GgmlType, GgufArray,
@@ -923,9 +924,8 @@ fn build_q6k_and_q5k_gguf_rows(n: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
 fn zero_float_gguf_q6_k_and_q5_k_streaming_is_bit_exact() {
     use xedeek_core::quant::q5_k::dequantize_unpack_q5_k;
     use xedeek_core::quant::q6_k::dequantize_unpack_q6_k;
-    use xedeek_model_io::gguf::dequant::{
-        dequantize_ggml_rows_to_f32, stream_gguf_raw_kquant_linear, RopeRowUnpermute,
-    };
+    use xedeek_model_io::gguf::dequant::{dequantize_ggml_rows_to_f32, RopeRowUnpermute};
+    use xedeek_model_io::gguf::repack_lowbit::stream_gguf_raw_kquant_linear;
 
     let (n, k) = (32usize, 512usize);
     let (raw_q6, raw_q5) = build_q6k_and_q5k_gguf_rows(n, k);
@@ -998,9 +998,8 @@ fn assert_all_lowbit_formats_stream_bit_exact() {
         decode_q2_0_tile_blk, decode_q2_k_tile_blk, decode_q3_k_tile_blk, dequantize_unpack_lowbit,
     };
     use xedeek_core::{QuantSpec, TensorDType};
-    use xedeek_model_io::gguf::dequant::{
-        dequantize_ggml_rows_to_f32, stream_gguf_raw_k256_linear,
-    };
+    use xedeek_model_io::gguf::dequant::dequantize_ggml_rows_to_f32;
+    use xedeek_model_io::gguf::repack_lowbit::stream_gguf_raw_k256_linear;
 
     type DecFn = fn(&[u32], &[u8], usize, &mut [f32; 256]);
     type LowBitCase = (

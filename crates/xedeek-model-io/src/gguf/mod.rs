@@ -11,6 +11,7 @@ pub mod dtype_scan;
 pub mod extras;
 pub mod mla_gdn;
 pub mod mxfp4;
+pub mod repack_lowbit;
 pub mod resolve;
 pub mod shards;
 pub mod types;

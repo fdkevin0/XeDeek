@@ -459,4 +459,48 @@ mod tests {
         let oob = [req((file_size - 100) as u64, 320)];
         assert!(reader.read_batch(&oob, 320, &mut dst[..320]).is_err());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_ple_reader_and_readonly_mmap_follow_relative_hf_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = dir.path().join("models--org--ple/blobs");
+        let snap_ngram = dir
+            .path()
+            .join("models--org--ple/snapshots/0123456789abcdef/ngram");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::create_dir_all(&snap_ngram).unwrap();
+
+        let file_size: usize = 4096 * 2 + 256;
+        let payload: Vec<u8> = (0..file_size)
+            .map(|i| ((i.wrapping_mul(29) ^ (i >> 3) ^ 0x5A) & 0xFF) as u8)
+            .collect();
+        let blob_path = blobs.join("deadbeef01234567");
+        std::fs::write(&blob_path, &payload).unwrap();
+
+        let symlink_path = snap_ngram.join("ple-shard.bin");
+        std::os::unix::fs::symlink("../../../blobs/deadbeef01234567", &symlink_path).unwrap();
+
+        let mmap = crate::mmap::ReadOnlyMmap::open(&symlink_path).unwrap();
+        assert_eq!(mmap.as_bytes(), payload.as_slice());
+
+        let mut reader = DirectPleReader::open(&[symlink_path.as_path()], 320, 8).unwrap();
+        assert_eq!(reader.file_len(0), Some(file_size as u64));
+        let reqs = [
+            DirectReadReq {
+                file_idx: 0,
+                byte_offset: 0,
+                byte_len: 320,
+            },
+            DirectReadReq {
+                file_idx: 0,
+                byte_offset: 3968,
+                byte_len: 320,
+            },
+        ];
+        let mut dst = vec![0u8; 640];
+        reader.read_batch(&reqs, 320, &mut dst).unwrap();
+        assert_eq!(&dst[0..320], &payload[0..320]);
+        assert_eq!(&dst[320..640], &payload[3968..3968 + 320]);
+    }
 }

@@ -1,10 +1,12 @@
-//! HuggingFace Hub and opt-in ModelScope HTTP downloader and local cache resolver.
+//! HuggingFace Hub and opt-in ModelScope HTTP downloader and standard HF Hub cache writer.
 //!
 //! Defaults to official `https://huggingface.co`, honors `HF_ENDPOINT`, `HF_TOKEN`, and
-//! `HUGGING_FACE_HUB_TOKEN`, and validates that all URLs use `http://` or `https://`.
+//! `HUGGING_FACE_HUB_TOKEN`, validates that all URLs use `http://` or `https://`, and writes
+//! standard HuggingFace Hub cache layouts (`blobs/`, `refs/`, `snapshots/`) with HTTP Range
+//! resume and atomic `.incomplete -> rename` commits.
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,10 +14,20 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use ureq::http::Uri;
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 use ureq::Agent;
 
+use crate::hf_cache::glob_match;
+pub use crate::hf_cache::{
+    discover_cached_hf_model, hf_repo_cache_dir, is_complete_safetensors_snapshot,
+    link_snapshot_file, read_hf_ref, relative_blob_target, resolve_cached_snapshot_dir,
+    sanitize_blob_id, sanitize_commit_hash, select_companion_external_ple_file,
+    select_gguf_repo_files, sha256_file, validate_repo_id, write_hf_ref, CachedHfModel,
+    RepoFileEntry, DEFAULT_HF_REVISION,
+};
+pub use crate::safetensors::validate_safe_rel_path;
 use crate::HfError;
 
 /// Default official HuggingFace Hub base endpoint.
@@ -25,8 +37,8 @@ pub const MODELSCOPE_BASE_URL: &str = "https://modelscope.cn/models";
 /// Opt-in ModelScope API base URL for repository file listings.
 pub const MODELSCOPE_API_BASE_URL: &str = "https://modelscope.cn/api/v1/models";
 
-/// Default model artifact filename patterns downloaded by [`HfClient::download_repo`]
-/// when [`RepoDownloadOptions::include_patterns`] is empty.
+/// Default model artifact filename patterns downloaded by [`HfClient::download_repo`] and
+/// [`HfClient::download_repo_to_hf_cache`] when [`RepoDownloadOptions::include_patterns`] is empty.
 pub const DEFAULT_REPO_INCLUDE_PATTERNS: &[&str] = &[
     "config.json",
     "params.json",
@@ -52,13 +64,40 @@ pub const DEFAULT_REPO_INCLUDE_PATTERNS: &[&str] = &[
     "README-tokenizer.md",
 ];
 
-/// Single file entry returned by [`HfClient::list_repo_files`].
+/// Single file entry returned by HuggingFace Hub `/api/models/<repo>?blobs=true`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RepoFileEntry {
+pub struct HfRepoFile {
     /// Repository-relative POSIX path (validated against traversal).
     pub rfilename: String,
     /// Known remote byte size (LFS size when available), if reported by the Hub API.
     pub size: Option<u64>,
+    /// Content blob identifier (`lfs.sha256` for LFS files, else Git `blobId`) when reported.
+    pub blob_id: Option<String>,
+    /// `true` when [`Self::blob_id`] is an LFS SHA-256 hex digest.
+    pub is_lfs_sha256: bool,
+}
+
+/// Parsed HuggingFace Hub repository manifest (`sha` commit hash + file descriptors).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HfRepoManifest {
+    /// Resolved repository commit hash (`sha` field from Hub API), if present.
+    pub commit_sha: Option<String>,
+    /// Sorted file entries in the repository.
+    pub files: Vec<HfRepoFile>,
+}
+
+impl HfRepoManifest {
+    /// Converts all entries into lightweight [`RepoFileEntry`] values.
+    #[must_use]
+    pub fn to_repo_file_entries(&self) -> Vec<RepoFileEntry> {
+        self.files
+            .iter()
+            .map(|f| RepoFileEntry {
+                rfilename: f.rfilename.clone(),
+                size: f.size,
+            })
+            .collect()
+    }
 }
 
 /// Per-file progress update passed to [`RepoDownloadOptions::progress_cb`].
@@ -76,10 +115,11 @@ pub struct RepoDownloadProgress {
     pub bytes: u64,
 }
 
-/// Callback invoked after each file is skipped or downloaded by [`HfClient::download_repo`].
+/// Callback invoked after each file is skipped or downloaded by [`HfClient::download_repo`]
+/// or [`HfClient::download_repo_to_hf_cache`].
 pub type RepoProgressCallback = Arc<dyn Fn(&RepoDownloadProgress) + Send + Sync>;
 
-/// Options controlling [`HfClient::download_repo`].
+/// Options controlling [`HfClient::download_repo`] and [`HfClient::download_repo_to_hf_cache`].
 #[derive(Clone)]
 pub struct RepoDownloadOptions {
     /// Filename glob patterns to include (`*` / `?`). When empty, uses
@@ -119,12 +159,12 @@ impl fmt::Debug for RepoDownloadOptions {
     }
 }
 
-/// Summary returned by [`HfClient::download_repo`].
+/// Summary returned by [`HfClient::download_repo`] and [`HfClient::download_repo_to_hf_cache`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RepoDownloadReport {
     /// Source repository identifier (e.g. `"Qwen/Qwen3-30B-A3B"`).
     pub repo_id: String,
-    /// Local destination directory populated with downloaded files.
+    /// Local destination directory (flat directory or HF Hub `snapshots/<commit>` directory).
     pub dest_dir: PathBuf,
     /// Repository-relative filenames freshly downloaded into `dest_dir`.
     pub files_downloaded: Vec<String>,
@@ -208,6 +248,12 @@ pub fn build_native_tls_config() -> TlsConfig {
         .provider(TlsProvider::Rustls)
         .root_certs(RootCerts::new_with_certs(&native_certs))
         .build()
+}
+
+struct BlobDownloadOutcome {
+    blob_id: String,
+    bytes: u64,
+    repo_commit: Option<String>,
 }
 
 /// Blocking HTTP/HTTPS client for HuggingFace Hub shard downloads.
@@ -323,6 +369,20 @@ impl HfClient {
         })
     }
 
+    /// Fetches the HuggingFace Hub repository manifest (`sha` commit hash and file/blob entries).
+    pub fn fetch_hf_repo_manifest(
+        &self,
+        repo_id: &str,
+        hf_endpoint: Option<&str>,
+    ) -> Result<HfRepoManifest, HfError> {
+        validate_repo_id(repo_id)?;
+        let endpoint = resolve_hf_endpoint(hf_endpoint)?;
+        let api_url = format!("{endpoint}/api/models/{repo_id}?blobs=true");
+        let body = self.http_get(&api_url)?;
+        let json: Value = serde_json::from_slice(&body)?;
+        parse_hf_repo_manifest(&json)
+    }
+
     /// Lists all files in a HuggingFace (or opt-in ModelScope) model repository, rejecting path traversal.
     pub fn list_repo_files(
         &self,
@@ -331,24 +391,21 @@ impl HfClient {
         modelscope: bool,
     ) -> Result<Vec<RepoFileEntry>, HfError> {
         validate_repo_id(repo_id)?;
-        let api_url = if modelscope {
-            format!("{MODELSCOPE_API_BASE_URL}/{repo_id}/repo/files?Recursive=True")
-        } else {
-            let endpoint = resolve_hf_endpoint(hf_endpoint)?;
-            format!("{endpoint}/api/models/{repo_id}?blobs=true")
-        };
+        if !modelscope {
+            return Ok(self
+                .fetch_hf_repo_manifest(repo_id, hf_endpoint)?
+                .to_repo_file_entries());
+        }
+        let api_url = format!("{MODELSCOPE_API_BASE_URL}/{repo_id}/repo/files?Recursive=True");
         let body = self.http_get(&api_url)?;
         let json: Value = serde_json::from_slice(&body)?;
-        let mut entries = if modelscope {
-            parse_modelscope_repo_files(&json)?
-        } else {
-            parse_hf_repo_files(&json)?
-        };
+        let mut entries = parse_modelscope_repo_files(&json)?;
         entries.sort_by(|a, b| a.rfilename.cmp(&b.rfilename));
         Ok(entries)
     }
 
-    /// Downloads matching model artifacts into `dest_dir` using atomic `.tmp` writes and optional skip checks.
+    /// Downloads matching model artifacts into a flat `dest_dir` using atomic `.tmp` writes
+    /// (used for opt-in ModelScope pulls and explicit flat-directory downloads).
     pub fn download_repo(
         &self,
         repo_id: &str,
@@ -399,15 +456,14 @@ impl HfClient {
                 (false, bytes)
             };
             total_bytes = total_bytes.saturating_add(bytes);
-            if let Some(ref cb) = opts.progress_cb {
-                cb(&RepoDownloadProgress {
-                    file_index: idx + 1,
-                    total_files,
-                    filename: entry.rfilename,
-                    skipped,
-                    bytes,
-                });
-            }
+            emit_progress(
+                opts.progress_cb.as_ref(),
+                idx + 1,
+                total_files,
+                entry.rfilename,
+                skipped,
+                bytes,
+            );
         }
 
         Ok(RepoDownloadReport {
@@ -417,6 +473,231 @@ impl HfClient {
             files_skipped,
             total_bytes,
         })
+    }
+
+    /// Downloads matching HuggingFace model files into the standard HF Hub cache layout:
+    /// `<cache_root>/models--<org>--<repo>/{blobs,refs,snapshots}/`, preserving HTTP Range
+    /// resume via `.incomplete -> rename` and returning `dest_dir = snapshots/<commit_hash>`.
+    pub fn download_repo_to_hf_cache(
+        &self,
+        repo_id: &str,
+        revision: &str,
+        cache_root: impl AsRef<Path>,
+        opts: &RepoDownloadOptions,
+    ) -> Result<RepoDownloadReport, HfError> {
+        validate_repo_id(repo_id)?;
+        validate_safe_rel_path(revision)?;
+        let manifest = self.fetch_hf_repo_manifest(repo_id, opts.hf_endpoint.as_deref())?;
+        let matched: Vec<HfRepoFile> = manifest
+            .files
+            .iter()
+            .filter(|e| matches_include_patterns(&e.rfilename, &opts.include_patterns))
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            return Err(HfError::MissingAsset(format!(
+                "no matching model files found in repository {repo_id:?}"
+            )));
+        }
+
+        let repo_dir = hf_repo_cache_dir(cache_root.as_ref(), repo_id)?;
+        let blobs_dir = repo_dir.join("blobs");
+        fs::create_dir_all(&blobs_dir)?;
+        fs::create_dir_all(repo_dir.join("refs"))?;
+        fs::create_dir_all(repo_dir.join("snapshots"))?;
+
+        let endpoint = resolve_hf_endpoint(opts.hf_endpoint.as_deref())?;
+        let base_url = format!("{endpoint}/{repo_id}/resolve/{revision}");
+        validate_http_url(&base_url)?;
+
+        let fallback_commit = deterministic_commit_hash(repo_id, revision, &manifest.files);
+        let mut resolved_commit = manifest.commit_sha.clone();
+        let existing_ref_commit = read_hf_ref(&repo_dir, revision)?;
+
+        let total_files = matched.len();
+        let mut files_downloaded = Vec::new();
+        let mut files_skipped = Vec::new();
+        let mut total_bytes = 0u64;
+        let mut pending_links: Vec<(String, String)> = Vec::with_capacity(total_files);
+
+        for (idx, entry) in matched.into_iter().enumerate() {
+            validate_safe_rel_path(&entry.rfilename)?;
+            let reusable = if opts.skip_existing {
+                find_reusable_cached_blob(
+                    &repo_dir,
+                    &entry,
+                    resolved_commit
+                        .as_deref()
+                        .or(existing_ref_commit.as_deref())
+                        .or(Some(fallback_commit.as_str())),
+                )?
+            } else {
+                None
+            };
+
+            let (skipped, bytes, blob_id) = if let Some((blob_id, len)) = reusable {
+                files_skipped.push(entry.rfilename.clone());
+                (true, len, blob_id)
+            } else {
+                let url = format!("{base_url}/{}", entry.rfilename);
+                let out = self.download_blob_with_resume(
+                    &url,
+                    &blobs_dir,
+                    repo_id,
+                    revision,
+                    &entry,
+                    !opts.skip_existing,
+                )?;
+                if resolved_commit.is_none() {
+                    resolved_commit = out.repo_commit;
+                }
+                files_downloaded.push(entry.rfilename.clone());
+                (false, out.bytes, out.blob_id)
+            };
+
+            total_bytes = total_bytes.saturating_add(bytes);
+            if let Some(ref commit) = resolved_commit {
+                flush_pending_links(&repo_dir, commit, &mut pending_links)?;
+                link_snapshot_file(&repo_dir, commit, &entry.rfilename, &blob_id)?;
+            } else {
+                pending_links.push((entry.rfilename.clone(), blob_id));
+            }
+            emit_progress(
+                opts.progress_cb.as_ref(),
+                idx + 1,
+                total_files,
+                entry.rfilename,
+                skipped,
+                bytes,
+            );
+        }
+
+        let commit = resolved_commit
+            .or(existing_ref_commit)
+            .unwrap_or(fallback_commit);
+        flush_pending_links(&repo_dir, &commit, &mut pending_links)?;
+        write_hf_ref(&repo_dir, revision, &commit)?;
+
+        Ok(RepoDownloadReport {
+            repo_id: repo_id.to_owned(),
+            dest_dir: repo_dir.join("snapshots").join(commit),
+            files_downloaded,
+            files_skipped,
+            total_bytes,
+        })
+    }
+
+    fn download_blob_with_resume(
+        &self,
+        url: &str,
+        blobs_dir: &Path,
+        repo_id: &str,
+        revision: &str,
+        entry: &HfRepoFile,
+        force: bool,
+    ) -> Result<BlobDownloadOutcome, HfError> {
+        validate_http_url(url)?;
+        let pending_id = entry
+            .blob_id
+            .clone()
+            .unwrap_or_else(|| pending_incomplete_key(repo_id, revision, &entry.rfilename));
+        let incomplete_path = blobs_dir.join(format!("{pending_id}.incomplete"));
+        if force {
+            let _ = fs::remove_file(&incomplete_path);
+        }
+
+        let mut last_err = String::new();
+        let mut header_etag: Option<String> = None;
+        let mut header_commit: Option<String> = None;
+
+        for attempt in 1..=self.retries {
+            let mut offset = fs::metadata(&incomplete_path).map_or(0u64, |m| m.len());
+            if let Some(exp) = entry.size {
+                if offset > exp {
+                    let _ = fs::remove_file(&incomplete_path);
+                    offset = 0;
+                } else if offset == exp && offset > 0 {
+                    if !entry.is_lfs_sha256
+                        || entry.blob_id.as_deref() == sha256_file(&incomplete_path).ok().as_deref()
+                    {
+                        return finalize_blob(
+                            &incomplete_path,
+                            blobs_dir,
+                            entry.blob_id.clone().or(header_etag),
+                            header_commit,
+                            offset,
+                        );
+                    }
+                    let _ = fs::remove_file(&incomplete_path);
+                    offset = 0;
+                }
+            }
+
+            let mut req = self.build_get(url);
+            if offset > 0 {
+                req = req.header("Range", &format!("bytes={offset}-"));
+            }
+
+            match req.call() {
+                Ok(mut resp) => {
+                    let status = resp.status().as_u16();
+                    let resp_etag = extract_header_blob_id(resp.headers());
+                    let resp_commit = extract_header_commit(resp.headers());
+                    if header_etag.is_none() {
+                        header_etag = resp_etag;
+                    }
+                    if header_commit.is_none() {
+                        header_commit = resp_commit;
+                    }
+                    let append = status == 206
+                        && offset > 0
+                        && content_range_matches_offset(resp.headers(), offset);
+                    match write_response_to_incomplete(&incomplete_path, resp.body_mut(), append) {
+                        Ok(written) => {
+                            let final_len = if append { offset + written } else { written };
+                            if entry.size.is_some_and(|exp| final_len != exp) {
+                                last_err = format!(
+                                    "truncated transfer for {url}: got {final_len} B, expected {:?} B",
+                                    entry.size
+                                );
+                            } else {
+                                return finalize_blob(
+                                    &incomplete_path,
+                                    blobs_dir,
+                                    entry.blob_id.clone().or(header_etag),
+                                    header_commit,
+                                    final_len,
+                                );
+                            }
+                        }
+                        Err(e) => last_err = e.to_string(),
+                    }
+                }
+                Err(ureq::Error::StatusCode(416)) => {
+                    if offset > 0 && entry.size.is_none_or(|exp| exp == offset) {
+                        return finalize_blob(
+                            &incomplete_path,
+                            blobs_dir,
+                            entry.blob_id.clone().or(header_etag),
+                            header_commit,
+                            offset,
+                        );
+                    }
+                    let _ = fs::remove_file(&incomplete_path);
+                    last_err = format!("HTTP 416 Range Not Satisfiable for {url}; restarting");
+                }
+                Err(e) => last_err = format!("download failed for {url}: {e}"),
+            }
+
+            if attempt < self.retries {
+                std::thread::sleep(Duration::from_secs((2 * attempt as u64).min(15)));
+            }
+        }
+
+        Err(HfError::Http(format!(
+            "download failed after {} attempts for {url}: {last_err}",
+            self.retries
+        )))
     }
 
     /// Downloads `url` into a sibling temporary file and atomically persists it to `dst`.
@@ -439,59 +720,216 @@ impl HfClient {
     }
 }
 
-/// Validates a Hub repository ID (`"org/model"` or `"model"`) against path traversal or URL injection.
-fn validate_repo_id(repo_id: &str) -> Result<(), HfError> {
-    let trimmed = repo_id.trim();
-    if trimmed.is_empty()
-        || trimmed != repo_id
-        || trimmed.starts_with('/')
-        || trimmed.ends_with('/')
-        || trimmed.contains("..")
-        || trimmed.contains(['\\', '?', '#', '\0'])
-    {
-        return Err(HfError::InvalidInput(format!(
-            "invalid repository identifier: {repo_id:?}"
-        )));
+fn emit_progress(
+    cb: Option<&RepoProgressCallback>,
+    file_index: usize,
+    total_files: usize,
+    filename: String,
+    skipped: bool,
+    bytes: u64,
+) {
+    if let Some(callback) = cb {
+        callback(&RepoDownloadProgress {
+            file_index,
+            total_files,
+            filename,
+            skipped,
+            bytes,
+        });
+    }
+}
+
+fn flush_pending_links(
+    repo_dir: &Path,
+    commit: &str,
+    pending: &mut Vec<(String, String)>,
+) -> Result<(), HfError> {
+    for (rfilename, blob_id) in pending.drain(..) {
+        link_snapshot_file(repo_dir, commit, &rfilename, &blob_id)?;
     }
     Ok(())
 }
 
-pub use crate::safetensors::validate_safe_rel_path;
-
-fn parse_repo_entries(
-    items: &[Value],
-    mut extract: impl FnMut(&Value) -> Option<(&str, Option<u64>)>,
-) -> Result<Vec<RepoFileEntry>, HfError> {
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let Some((rfilename, size)) = extract(item) else {
-            continue;
-        };
-        validate_safe_rel_path(rfilename)?;
-        out.push(RepoFileEntry {
-            rfilename: rfilename.to_owned(),
-            size,
-        });
+fn find_reusable_cached_blob(
+    repo_dir: &Path,
+    entry: &HfRepoFile,
+    candidate_commit: Option<&str>,
+) -> Result<Option<(String, u64)>, HfError> {
+    let blobs_dir = repo_dir.join("blobs");
+    if let Some(ref blob_id) = entry.blob_id {
+        let blob_path = blobs_dir.join(blob_id);
+        if blob_path.is_file() {
+            let len = fs::metadata(&blob_path)?.len();
+            if entry.size.map_or(len > 0, |exp| len == exp) {
+                return Ok(Some((blob_id.clone(), len)));
+            }
+        }
+        return Ok(None);
     }
-    Ok(out)
+    let Some(commit) = candidate_commit else {
+        return Ok(None);
+    };
+    let snap_file = repo_dir
+        .join("snapshots")
+        .join(commit)
+        .join(&entry.rfilename);
+    if !snap_file.is_file() {
+        return Ok(None);
+    }
+    let len = fs::metadata(&snap_file)?.len();
+    if !entry.size.map_or(len > 0, |exp| len == exp) {
+        return Ok(None);
+    }
+    if let Ok(canon_blob) = fs::canonicalize(&snap_file) {
+        if let Ok(canon_blobs_dir) = fs::canonicalize(&blobs_dir) {
+            if canon_blob.parent() == Some(canon_blobs_dir.as_path()) {
+                if let Some(id) = canon_blob
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(sanitize_blob_id)
+                {
+                    return Ok(Some((id, len)));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
-fn parse_hf_repo_files(json: &Value) -> Result<Vec<RepoFileEntry>, HfError> {
+fn write_response_to_incomplete(
+    incomplete_path: &Path,
+    body: &mut ureq::Body,
+    append: bool,
+) -> Result<u64, HfError> {
+    let file = if append {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(incomplete_path)?
+    } else {
+        File::create(incomplete_path)?
+    };
+    let mut out = std::io::BufWriter::with_capacity(256 * 1024, file);
+    let written = std::io::copy(&mut body.as_reader(), &mut out)?;
+    out.flush()?;
+    Ok(written)
+}
+
+fn finalize_blob(
+    incomplete_path: &Path,
+    blobs_dir: &Path,
+    known_blob_id: Option<String>,
+    repo_commit: Option<String>,
+    bytes: u64,
+) -> Result<BlobDownloadOutcome, HfError> {
+    let blob_id = match known_blob_id {
+        Some(id) => id,
+        None => sha256_file(incomplete_path)?,
+    };
+    let final_path = blobs_dir.join(&blob_id);
+    fs::rename(incomplete_path, &final_path)?;
+    Ok(BlobDownloadOutcome {
+        blob_id,
+        bytes,
+        repo_commit,
+    })
+}
+
+fn extract_header_blob_id(headers: &ureq::http::HeaderMap) -> Option<String> {
+    ["x-linked-etag", "etag"].into_iter().find_map(|name| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(sanitize_blob_id)
+    })
+}
+
+fn extract_header_commit(headers: &ureq::http::HeaderMap) -> Option<String> {
+    headers
+        .get("x-repo-commit")
+        .and_then(|v| v.to_str().ok())
+        .and_then(sanitize_commit_hash)
+}
+
+fn content_range_matches_offset(headers: &ureq::http::HeaderMap, offset: u64) -> bool {
+    let Some(val) = headers.get("content-range").and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    val.trim().starts_with(&format!("bytes {offset}-"))
+}
+
+fn pending_incomplete_key(repo_id: &str, revision: &str, rfilename: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(repo_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(revision.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(rfilename.as_bytes());
+    xedeek_core::hex_encode(&hasher.finalize())
+}
+
+fn deterministic_commit_hash(repo_id: &str, revision: &str, files: &[HfRepoFile]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"xedeek-hf-commit-v1\0");
+    hasher.update(repo_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(revision.as_bytes());
+    hasher.update(b"\0");
+    for f in files {
+        hasher.update(f.rfilename.as_bytes());
+        hasher.update(b"\0");
+        if let Some(sz) = f.size {
+            hasher.update(sz.to_le_bytes());
+        }
+        if let Some(ref bid) = f.blob_id {
+            hasher.update(bid.as_bytes());
+        }
+        hasher.update(b"\n");
+    }
+    let hex = xedeek_core::hex_encode(&hasher.finalize());
+    hex[..40].to_owned()
+}
+
+fn parse_hf_repo_manifest(json: &Value) -> Result<HfRepoManifest, HfError> {
+    let commit_sha = json
+        .get("sha")
+        .and_then(Value::as_str)
+        .and_then(sanitize_commit_hash);
     let siblings = json
         .get("siblings")
         .and_then(Value::as_array)
         .ok_or_else(|| {
             HfError::InvalidInput("HuggingFace model API response missing siblings array".into())
         })?;
-    parse_repo_entries(siblings, |item| {
-        let rfilename = item.get("rfilename").and_then(Value::as_str)?;
-        let size = item
-            .get("lfs")
+    let mut files = Vec::with_capacity(siblings.len());
+    for item in siblings {
+        let Some(rfilename) = item.get("rfilename").and_then(Value::as_str) else {
+            continue;
+        };
+        validate_safe_rel_path(rfilename)?;
+        let lfs = item.get("lfs");
+        let size = lfs
             .and_then(|l| l.get("size"))
             .and_then(Value::as_u64)
             .or_else(|| item.get("size").and_then(Value::as_u64));
-        Some((rfilename, size))
-    })
+        let lfs_sha256 = lfs
+            .and_then(|l| l.get("sha256"))
+            .and_then(Value::as_str)
+            .and_then(sanitize_blob_id);
+        let git_blob = item
+            .get("blobId")
+            .and_then(Value::as_str)
+            .and_then(sanitize_blob_id);
+        let is_lfs_sha256 = lfs_sha256.is_some();
+        files.push(HfRepoFile {
+            rfilename: rfilename.to_owned(),
+            size,
+            blob_id: lfs_sha256.or(git_blob),
+            is_lfs_sha256,
+        });
+    }
+    files.sort_by(|a, b| a.rfilename.cmp(&b.rfilename));
+    Ok(HfRepoManifest { commit_sha, files })
 }
 
 fn parse_modelscope_repo_files(json: &Value) -> Result<Vec<RepoFileEntry>, HfError> {
@@ -502,16 +940,25 @@ fn parse_modelscope_repo_files(json: &Value) -> Result<Vec<RepoFileEntry>, HfErr
         .ok_or_else(|| {
             HfError::InvalidInput("ModelScope API response missing Data.Files array".into())
         })?;
-    parse_repo_entries(files, |item| {
+    let mut out = Vec::with_capacity(files.len());
+    for item in files {
         if item.get("Type").and_then(Value::as_str).unwrap_or("blob") != "blob" {
-            return None;
+            continue;
         }
-        let rfilename = item
+        let Some(rfilename) = item
             .get("Path")
             .or_else(|| item.get("Name"))
-            .and_then(Value::as_str)?;
-        Some((rfilename, item.get("Size").and_then(Value::as_u64)))
-    })
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        validate_safe_rel_path(rfilename)?;
+        out.push(RepoFileEntry {
+            rfilename: rfilename.to_owned(),
+            size: item.get("Size").and_then(Value::as_u64),
+        });
+    }
+    Ok(out)
 }
 
 fn matches_include_patterns(rfilename: &str, patterns: &[String]) -> bool {
@@ -522,274 +969,6 @@ fn matches_include_patterns(rfilename: &str, patterns: &[String]) -> bool {
     } else {
         patterns.iter().any(|pat| glob_match(pat, rfilename))
     }
-}
-
-/// Matches a simple `*`/`?` glob against `text` (matching `/` as ordinary characters only when
-/// explicitly present in `pattern` or matched by `*` for root-level files).
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let p = pattern.as_bytes();
-    let t = text.as_bytes();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-struct GgufRepoGroup {
-    /// Repository-relative logical group key (`"Q4_K_M/Model-Q4_K_M"` or `"Qwen3-8B-Q4_K_M"`).
-    key: String,
-    /// Display label used in multi-quant diagnostics.
-    label: String,
-    /// Ordered files belonging to this single-file or split-shard GGUF quantization.
-    files: Vec<RepoFileEntry>,
-}
-
-fn group_gguf_repo_files(
-    repo_files: &[RepoFileEntry],
-    allow_mmproj: bool,
-) -> Result<Vec<GgufRepoGroup>, HfError> {
-    let mut grouped: std::collections::BTreeMap<String, (String, Vec<(u32, RepoFileEntry)>)> =
-        std::collections::BTreeMap::new();
-    for entry in repo_files {
-        validate_safe_rel_path(&entry.rfilename)?;
-        let rfile = entry.rfilename.as_str();
-        if rfile.len() < 5 || !rfile[rfile.len() - 5..].eq_ignore_ascii_case(".gguf") {
-            continue;
-        }
-        if !allow_mmproj && crate::gguf::is_mmproj_filename(rfile) {
-            continue;
-        }
-        match crate::gguf::parse_split_gguf_name(rfile) {
-            Some(Ok(crate::gguf::SplitGgufName {
-                base,
-                index,
-                count,
-                ext,
-            })) => {
-                let label = format!("{base}-00001-of-{count:05}{ext} ({count} shards)");
-                grouped
-                    .entry(base.to_owned())
-                    .or_insert_with(|| (label, Vec::new()))
-                    .1
-                    .push((index, entry.clone()));
-            }
-            Some(Err(e)) => return Err(e),
-            None => {
-                let stem = &rfile[..rfile.len() - 5];
-                grouped
-                    .entry(stem.to_owned())
-                    .or_insert_with(|| (rfile.to_owned(), Vec::new()))
-                    .1
-                    .push((1, entry.clone()));
-            }
-        }
-    }
-
-    Ok(grouped
-        .into_iter()
-        .map(|(key, (label, mut items))| {
-            items.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.rfilename.cmp(&b.1.rfilename))
-            });
-            GgufRepoGroup {
-                key,
-                label,
-                files: items.into_iter().map(|(_, f)| f).collect(),
-            }
-        })
-        .collect())
-}
-
-fn gguf_group_labels(groups: &[GgufRepoGroup]) -> String {
-    groups
-        .iter()
-        .map(|g| g.label.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn pick_unique_gguf_group(
-    matches: &[usize],
-    groups: &mut Vec<GgufRepoGroup>,
-    sel: &str,
-) -> Option<Result<Vec<RepoFileEntry>, HfError>> {
-    match matches {
-        [] => None,
-        &[idx] => Some(Ok(groups.swap_remove(idx).files)),
-        many => {
-            let matched: Vec<_> = many.iter().map(|&i| groups[i].label.as_str()).collect();
-            Some(Err(HfError::InvalidInput(format!(
-                "ambiguous GGUF selector {sel:?} matched multiple quantizations: {}",
-                matched.join(", ")
-            ))))
-        }
-    }
-}
-
-fn gguf_group_has_suffix(group: &GgufRepoGroup, sel_lower: &str, require_non_ud: bool) -> bool {
-    let base = group
-        .key
-        .rsplit('/')
-        .next()
-        .unwrap_or(&group.key)
-        .to_ascii_lowercase();
-    for sep in ['-', '_', '.'] {
-        let pat = format!("{sep}{sel_lower}");
-        if let Some(prefix) = base.strip_suffix(&pat) {
-            if require_non_ud && (prefix.ends_with("-ud") || prefix.ends_with("_ud")) {
-                return false;
-            }
-            return true;
-        }
-    }
-    false
-}
-
-fn select_gguf_group_by_selector(
-    groups: &mut Vec<GgufRepoGroup>,
-    sel: &str,
-) -> Result<Vec<RepoFileEntry>, HfError> {
-    let sel_lower = sel.to_ascii_lowercase();
-    let sel_is_ud = sel_lower.starts_with("ud-") || sel_lower.starts_with("ud_");
-
-    // Tier 1: Exact rfilename, basename, group key, or immediate parent folder match.
-    let tier1: Vec<usize> = groups
-        .iter()
-        .enumerate()
-        .filter_map(|(i, g)| {
-            let key_lower = g.key.to_ascii_lowercase();
-            let folder_match = key_lower
-                .rsplit_once('/')
-                .is_some_and(|(dir, base)| dir == sel_lower || base == sel_lower);
-            let file_match = g.files.iter().any(|f| {
-                let rf = f.rfilename.to_ascii_lowercase();
-                let base = rf.rsplit('/').next().unwrap_or(&rf);
-                rf == sel_lower || base == sel_lower
-            });
-            (key_lower == sel_lower || folder_match || file_match).then_some(i)
-        })
-        .collect();
-    if let Some(res) = pick_unique_gguf_group(&tier1, groups, sel) {
-        return res;
-    }
-
-    // Tier 2: Glob pattern if `sel` contains `*` or `?`.
-    if sel_lower.contains(['*', '?']) {
-        let glob_hits: Vec<usize> = groups
-            .iter()
-            .enumerate()
-            .filter_map(|(i, g)| {
-                g.files
-                    .iter()
-                    .any(|f| {
-                        let rf = f.rfilename.to_ascii_lowercase();
-                        let base = rf.rsplit('/').next().unwrap_or(&rf);
-                        glob_match(&sel_lower, &rf) || glob_match(&sel_lower, base)
-                    })
-                    .then_some(i)
-            })
-            .collect();
-        if let Some(res) = pick_unique_gguf_group(&glob_hits, groups, sel) {
-            return res;
-        }
-    }
-
-    // Tier 3: Exact delimiter-bounded stem suffix (`<model>-<QUANT>`), preferring non-`UD-` when
-    // the user did not ask for `UD-*` so `:Q4_K_M` doesn't collide with `:UD-Q4_K_M`.
-    if !sel_is_ud {
-        let non_ud: Vec<usize> = groups
-            .iter()
-            .enumerate()
-            .filter_map(|(i, g)| gguf_group_has_suffix(g, &sel_lower, true).then_some(i))
-            .collect();
-        if let Some(res) = pick_unique_gguf_group(&non_ud, groups, sel) {
-            return res;
-        }
-    }
-    let any_suffix: Vec<usize> = groups
-        .iter()
-        .enumerate()
-        .filter_map(|(i, g)| gguf_group_has_suffix(g, &sel_lower, false).then_some(i))
-        .collect();
-    if let Some(res) = pick_unique_gguf_group(&any_suffix, groups, sel) {
-        return res;
-    }
-
-    // Tier 4: Delimiter-bounded token anywhere in key (e.g. `Model.Q4_K_M.v2` or `Q4_K_M-split/...`).
-    let token_hits: Vec<usize> = groups
-        .iter()
-        .enumerate()
-        .filter_map(|(i, g)| {
-            let kl = g.key.to_ascii_lowercase();
-            kl.split(['/', '-', '_', '.'])
-                .any(|tok| tok == sel_lower)
-                .then_some(i)
-        })
-        .collect();
-    if let Some(res) = pick_unique_gguf_group(&token_hits, groups, sel) {
-        return res;
-    }
-
-    Err(HfError::MissingAsset(format!(
-        "no GGUF quantization matching {sel:?} found (available: {})",
-        gguf_group_labels(groups)
-    )))
-}
-
-/// Selects all repository `.gguf` files (including multi-shard `*-XXXXX-of-YYYYY.gguf` and nested
-/// shard folders) matching an optional `:QUANT` / `--quant` / `--file` `selector`.
-///
-/// Excludes `mmproj*.gguf` vision projectors unless `selector` explicitly mentions `mmproj` or
-/// matches the projector filename directly.
-pub fn select_gguf_repo_files(
-    repo_files: &[RepoFileEntry],
-    selector: Option<&str>,
-) -> Result<Vec<RepoFileEntry>, HfError> {
-    let clean_sel = selector
-        .map(|s| s.trim().trim_start_matches(':').trim())
-        .filter(|s| !s.is_empty());
-    let allow_mmproj = clean_sel.is_some_and(|s| s.to_ascii_lowercase().contains("mmproj"));
-
-    let mut groups = group_gguf_repo_files(repo_files, allow_mmproj)?;
-    if groups.is_empty() {
-        return Err(HfError::MissingAsset(
-            "no LLM .gguf files found in repository".into(),
-        ));
-    }
-
-    let Some(sel) = clean_sel else {
-        if groups.len() == 1 {
-            return Ok(groups.remove(0).files);
-        }
-        return Err(HfError::InvalidInput(format!(
-            "repository contains {} GGUF quantizations; specify <repo>:<QUANT> or --quant (available: {})",
-            groups.len(),
-            gguf_group_labels(&groups)
-        )));
-    };
-
-    select_gguf_group_by_selector(&mut groups, sel)
 }
 
 #[cfg(test)]

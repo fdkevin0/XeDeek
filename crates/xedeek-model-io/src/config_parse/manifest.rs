@@ -172,7 +172,7 @@ fn list_safetensors_shards(hf_dir: &Path) -> Result<Vec<(String, u64, u128)>, Hf
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("safetensors") && path.is_file() {
-            let meta = entry.metadata()?;
+            let meta = fs::metadata(&path)?;
             let mtime_ns = meta
                 .modified()
                 .ok()

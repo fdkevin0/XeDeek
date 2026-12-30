@@ -10,7 +10,10 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::json;
 use xedeek_core::{ModelRegistry, ModelSpec};
-use xedeek_model_io::{has_available_draft, inspect_model_path};
+use xedeek_model_io::safetensors::validate_safe_rel_path;
+use xedeek_model_io::{
+    discover_cached_hf_model, has_available_draft, inspect_model_path, DEFAULT_HF_REVISION,
+};
 use xedeek_runtime::telemetry::DaemonStateKind;
 use xedeek_server::DaemonConfig;
 use xedeek_server::{DaemonStatusResponse, LoadRequest, UnloadRequest};
@@ -654,10 +657,7 @@ pub async fn cmd_run(args: &RunArgs, xdg: &XdgPaths) -> Result<()> {
         RunModelTarget::Pull { repo_id, alias } => {
             #[cfg(feature = "hub")]
             {
-                eprintln!(
-                    "Model '{}' is not installed locally; pulling {repo_id}...",
-                    args.model
-                );
+                eprintln!("Resolving '{}' ({repo_id})...", args.model);
                 let pull_args = crate::cli::PullArgs {
                     repo_id,
                     quant: None,
@@ -817,6 +817,56 @@ fn read_cli_prompt(explicit: Option<&str>) -> Result<String> {
     bail!("no prompt provided; pass a prompt argument or pipe text via stdin")
 }
 
+/// Resolves a local model specifier for offline/direct commands (`xedeek bench`) in priority order:
+/// 1. Registered model in `models.json` (resolving relative paths against `models_dir`),
+/// 2. Explicit local filesystem path (Safetensors directory or GGUF file/directory),
+/// 3. Pre-existing complete snapshot in standard HF Hub cache (by curated alias or `<org>/<repo>[:<quant>]`),
+/// 4. Legacy read-only `$XDG_DATA_HOME/xedeek/models/<name>` directory/file fallback.
+pub fn resolve_local_model_spec(
+    model_arg: &str,
+    registry: &ModelRegistry,
+    models_dir: &Path,
+    hf_cache_root: &Path,
+) -> Result<ModelSpec> {
+    if let Some(registered) = registry.get(model_arg) {
+        return Ok(registered.resolve_paths(models_dir));
+    }
+    if is_supported_model_path(Path::new(model_arg)) {
+        return Ok(ModelSpec::new(model_arg));
+    }
+    if let Some(entry) = resolve_curated_alias(model_arg) {
+        if let Ok(Some(cached)) =
+            discover_cached_hf_model(hf_cache_root, entry.hf_repo, None, DEFAULT_HF_REVISION)
+        {
+            return Ok(ModelSpec::new(cached.model_path));
+        }
+    }
+    if model_arg.contains('/') && !model_arg.contains("://") {
+        let (base_repo, selector) = model_arg
+            .trim()
+            .split_once(':')
+            .map_or((model_arg.trim(), None), |(b, s)| {
+                (b.trim(), (!s.trim().is_empty()).then_some(s.trim()))
+            });
+        if let Ok(Some(cached)) =
+            discover_cached_hf_model(hf_cache_root, base_repo, selector, DEFAULT_HF_REVISION)
+        {
+            return Ok(ModelSpec::new(cached.model_path));
+        }
+    }
+    if validate_safe_rel_path(model_arg).is_ok() {
+        let legacy_path = models_dir.join(model_arg);
+        if is_supported_model_path(&legacy_path) {
+            return Ok(ModelSpec::new(legacy_path));
+        }
+    }
+    bail!(
+        "model '{model_arg}' not found in registry, HuggingFace Hub cache ({}), legacy models dir ({}), or as a local checkpoint path",
+        hf_cache_root.display(),
+        models_dir.display()
+    )
+}
+
 /// Executes `xedeek bench <model> ...` or dispatches `xedeek bench serve ...`.
 pub async fn cmd_bench(args: &BenchArgs, json: bool, xdg: &XdgPaths) -> Result<()> {
     if let Some(BenchSubcommand::Serve(ref serve_args)) = args.subcommand {
@@ -837,16 +887,13 @@ pub async fn cmd_bench(args: &BenchArgs, json: bool, xdg: &XdgPaths) -> Result<(
     let daemon_cfg = ctx.daemon_config()?;
     let registry = ctx.registry()?;
     let models_dir = daemon_cfg.effective_models_dir(xdg);
+    let hf_cache_root = xdg.hf_hub_cache_dir();
 
-    let mut spec = if let Some(registered) = registry.get(model_arg) {
-        registered.resolve_paths(&models_dir)
-    } else if is_supported_model_path(Path::new(model_arg)) || args.mock_engine {
-        ModelSpec::new(model_arg)
-    } else {
-        bail!(
-            "model '{model_arg}' not found in {} and is not an existing HuggingFace Safetensors directory or GGUF checkpoint",
-            xdg.models_registry_path().display()
-        );
+    let mut spec = match resolve_local_model_spec(model_arg, &registry, &models_dir, &hf_cache_root)
+    {
+        Ok(spec) => spec,
+        Err(_) if args.mock_engine => ModelSpec::new(model_arg),
+        Err(err) => return Err(err),
     };
     apply_spec_override(model_arg, &mut spec, None)?;
     args.apply_model_overrides(&mut spec);
@@ -1095,5 +1142,78 @@ mod tests {
         let err = persist_use_overrides(&xdg, "plain", &spec_args, None)
             .expect_err("model without draft_model or embedded MTP must reject --spec --save");
         assert!(err.to_string().contains("embedded MTP"));
+    }
+
+    fn write_minimal_hf_checkpoint(dir: &std::path::Path) {
+        fs::create_dir_all(dir).expect("mkdir checkpoint");
+        fs::write(dir.join("config.json"), b"{\"model_type\":\"qwen3\"}").expect("write config");
+        write_minimal_embedded_mtp(dir);
+    }
+
+    #[test]
+    fn resolve_local_model_spec_checks_registry_explicit_hf_cache_and_legacy_dir() {
+        let tmp = tempdir().expect("tempdir");
+        let models_dir = tmp.path().join("legacy-models");
+        let hf_cache = tmp.path().join("hf-hub");
+        let explicit_dir = tmp.path().join("explicit-local");
+
+        let legacy_reg_dir = models_dir.join("legacy-reg");
+        let legacy_unreg_dir = models_dir.join("legacy-unreg");
+        write_minimal_hf_checkpoint(&legacy_reg_dir);
+        write_minimal_hf_checkpoint(&legacy_unreg_dir);
+        write_minimal_hf_checkpoint(&explicit_dir);
+
+        let repo_dir =
+            xedeek_model_io::hf_repo_cache_dir(&hf_cache, "Intel/Qwen3-8B-int4-AutoRound").unwrap();
+        let blobs = repo_dir.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::write(blobs.join("cfg1"), b"{\"model_type\":\"qwen3\"}").unwrap();
+        let hdr = br#"{"w":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}"#;
+        let mut st = Vec::with_capacity(8 + hdr.len() + 2);
+        st.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        st.extend_from_slice(hdr);
+        st.extend_from_slice(&[0u8; 2]);
+        fs::write(blobs.join("st1"), st).unwrap();
+        let commit = "11223344556677889900aabbccddeeff00112233";
+        xedeek_model_io::link_snapshot_file(&repo_dir, commit, "config.json", "cfg1").unwrap();
+        xedeek_model_io::link_snapshot_file(&repo_dir, commit, "model.safetensors", "st1").unwrap();
+        xedeek_model_io::write_hf_ref(&repo_dir, xedeek_model_io::DEFAULT_HF_REVISION, commit)
+            .unwrap();
+        let expected_snap = repo_dir.join("snapshots").join(commit);
+
+        let mut reg = ModelRegistry::new();
+        reg.insert("reg-alias", ModelSpec::new("legacy-reg"))
+            .unwrap();
+
+        let r1 =
+            super::resolve_local_model_spec("reg-alias", &reg, &models_dir, &hf_cache).unwrap();
+        assert_eq!(r1.model, legacy_reg_dir);
+
+        let r2 = super::resolve_local_model_spec(
+            explicit_dir.to_str().unwrap(),
+            &reg,
+            &models_dir,
+            &hf_cache,
+        )
+        .unwrap();
+        assert_eq!(r2.model, explicit_dir);
+
+        let r3 = super::resolve_local_model_spec("qwen3-8b", &reg, &models_dir, &hf_cache).unwrap();
+        assert_eq!(r3.model, expected_snap);
+
+        let r4 = super::resolve_local_model_spec(
+            "Intel/Qwen3-8B-int4-AutoRound",
+            &reg,
+            &models_dir,
+            &hf_cache,
+        )
+        .unwrap();
+        assert_eq!(r4.model, expected_snap);
+
+        let r5 =
+            super::resolve_local_model_spec("legacy-unreg", &reg, &models_dir, &hf_cache).unwrap();
+        assert_eq!(r5.model, legacy_unreg_dir);
+
+        assert!(super::resolve_local_model_spec("missing", &reg, &models_dir, &hf_cache).is_err());
     }
 }

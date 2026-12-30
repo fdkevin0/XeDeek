@@ -9,10 +9,11 @@ use xedeek_core::TensorDType;
 
 use super::config::{dense_ggml_target_dtype_for_family, join_dense_dtype, GgufArchMeta};
 use super::dequant::{
-    dequantize_ggml_rows_to_f32, stream_gguf_linear, stream_gguf_raw_k256_linear,
-    stream_gguf_slice_to_f16_bytes, stream_gguf_tensor_to_f16_bytes, unpermute_rope_1d, ColMap,
-    GdnVHeadUntile, Q8G128Packer, RowMap, W4G32AsymPacker,
+    dequantize_ggml_rows_to_f32, stream_gguf_linear, stream_gguf_slice_to_f16_bytes,
+    stream_gguf_tensor_to_f16_bytes, unpermute_rope_1d, ColMap, GdnVHeadUntile, Q8G128Packer,
+    RowMap, W4G32AsymPacker,
 };
+use super::repack_lowbit::stream_gguf_raw_k256_linear;
 use super::GgufLoader;
 use crate::load::{concat_packed_linears, PackedLinear};
 use crate::quant_ext::DynamicHcPacked;

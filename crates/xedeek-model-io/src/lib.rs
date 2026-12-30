@@ -14,6 +14,7 @@ mod fused_w13;
 pub mod gguf;
 #[cfg(feature = "hub")]
 pub mod hf;
+pub mod hf_cache;
 pub mod load;
 #[path = "quant/mxfp4.rs"]
 pub mod mxfp4;
@@ -39,14 +40,21 @@ pub use config_parse::{
 pub use error::HfError;
 pub use fused_w13::{load_fused_w13_experts_layer, load_quantized_f32, load_quantized_linear};
 pub use gguf::{
-    compute_gguf_fingerprint, has_gguf_extension, is_gguf_model_path, is_mmproj_filename,
-    parse_split_gguf_name, resolve_gguf_shards, GgmlType, GgufArray, GgufLoader, GgufTensorInfo,
-    GgufValue, SplitGgufName,
+    compute_gguf_fingerprint, has_gguf_extension, is_external_ple_filename, is_gguf_model_path,
+    is_mmproj_filename, parse_split_gguf_name, resolve_gguf_shards, GgmlType, GgufArray,
+    GgufLoader, GgufTensorInfo, GgufValue, SplitGgufName,
 };
 #[cfg(feature = "hub")]
 pub use hf::{
-    build_native_tls_config, select_gguf_repo_files, HfClient, RepoDownloadOptions,
-    RepoDownloadProgress, RepoFileEntry, RepoProgressCallback,
+    build_native_tls_config, HfClient, HfRepoFile, HfRepoManifest, RepoDownloadOptions,
+    RepoDownloadProgress, RepoDownloadReport, RepoProgressCallback,
+};
+pub use hf_cache::{
+    discover_cached_hf_model, hf_repo_cache_dir, is_complete_safetensors_snapshot,
+    link_snapshot_file, read_hf_ref, relative_blob_target, resolve_cached_snapshot_dir,
+    sanitize_blob_id, sanitize_commit_hash, select_companion_external_ple_file,
+    select_gguf_repo_files, sha256_file, validate_repo_id, write_hf_ref, CachedHfModel,
+    RepoFileEntry, DEFAULT_HF_REVISION,
 };
 pub use load::{
     concat_packed_linears, f32_slice_to_f16_bits, load_conv1d_tap_major_f32,

@@ -1,6 +1,8 @@
-//! CLI handler for `xedeek pull <repo_id[:quant]>`: downloads a HuggingFace (or opt-in
-//! ModelScope) Safetensors or GGUF repository into `<effective_models_dir>/<name>/` and registers
-//! a portable relative-path entry in `$XDG_CONFIG_HOME/xedeek/models.json`.
+//! CLI handler for `xedeek pull <repo_id[:quant]>`: downloads HuggingFace repositories into the
+//! standard HF Hub cache (`$HUGGINGFACE_HUB_CACHE` / `$HF_HOME/hub` /
+//! `$XDG_CACHE_HOME/huggingface/hub` / `~/.cache/huggingface/hub`), reuses complete cached
+//! snapshots zero-copy, supports opt-in ModelScope (`--modelscope` / `ms:`), and registers
+//! entries in `$XDG_CONFIG_HOME/xedeek/models.json`.
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
@@ -12,9 +14,10 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use xedeek_core::{ModelRegistry, ModelSpec};
 use xedeek_model_io::{
-    has_gguf_extension, is_mmproj_filename, parse_split_gguf_name, resolve_tokenizer_path,
-    select_gguf_repo_files, HfClient, RepoDownloadOptions, RepoDownloadProgress, RepoFileEntry,
-    SplitGgufName,
+    discover_cached_hf_model, has_gguf_extension, is_external_ple_filename, is_mmproj_filename,
+    parse_split_gguf_name, resolve_tokenizer_path, select_companion_external_ple_file,
+    select_gguf_repo_files, CachedHfModel, HfClient, RepoDownloadOptions, RepoDownloadProgress,
+    RepoFileEntry, SplitGgufName, DEFAULT_HF_REVISION,
 };
 use xedeek_server::DaemonConfig;
 use xedeek_sys::XdgPaths;
@@ -127,6 +130,19 @@ impl fmt::Display for MultipleGgufQuantsError {
 
 impl std::error::Error for MultipleGgufQuantsError {}
 
+/// Strips an optional `ms:` ModelScope prefix from `repo_arg`, returning `(clean_arg, is_modelscope)`.
+#[must_use]
+pub fn strip_modelscope_prefix(repo_arg: &str) -> (&str, bool) {
+    let trimmed = repo_arg.trim();
+    match trimmed
+        .strip_prefix("ms:")
+        .or_else(|| trimmed.strip_prefix("MS:"))
+    {
+        Some(rest) if !rest.starts_with("//") => (rest.trim(), true),
+        _ => (trimmed, false),
+    }
+}
+
 /// Splits `<org>/<repo>[:<QUANT>]` and `--quant` / `--file` into `(base_repo_id, optional_selector)`.
 pub fn split_pull_repo_and_selector<'a>(
     repo_arg: &'a str,
@@ -225,7 +241,10 @@ fn collect_gguf_quant_listings(repo_files: &[RepoFileEntry]) -> Vec<GgufQuantLis
     let mut grouped: BTreeMap<String, QuantGroupAcc<'_>> = BTreeMap::new();
     for entry in repo_files {
         let rfile = entry.rfilename.as_str();
-        if !has_gguf_extension(Path::new(rfile)) || is_mmproj_filename(rfile) {
+        if !has_gguf_extension(Path::new(rfile))
+            || is_mmproj_filename(rfile)
+            || is_external_ple_filename(rfile)
+        {
             continue;
         }
         let (key, label, idx) = match parse_split_gguf_name(rfile) {
@@ -346,6 +365,7 @@ fn register_pulled_model(
     dest_dir: &Path,
     model_name: &str,
     gguf_entry_rel: Option<&str>,
+    relative_to_models_dir: bool,
 ) -> Result<PathBuf> {
     let reg_path = xdg.models_registry_path();
     let mut reg = ModelRegistry::load_or_empty(&reg_path)
@@ -355,14 +375,24 @@ fn register_pulled_model(
         .cloned()
         .unwrap_or_else(|| ModelSpec::new(model_name));
     if let Some(entry_rel) = gguf_entry_rel {
-        spec.model = PathBuf::from(model_name).join(entry_rel);
+        spec.model = if relative_to_models_dir {
+            PathBuf::from(model_name).join(entry_rel)
+        } else {
+            dest_dir.join(entry_rel)
+        };
         spec.tokenizer = None;
     } else {
-        spec.model = PathBuf::from(model_name);
+        spec.model = if relative_to_models_dir {
+            PathBuf::from(model_name)
+        } else {
+            dest_dir.to_path_buf()
+        };
         if let Some(tok_abs) = resolve_tokenizer_path(dest_dir, None) {
-            if let Ok(rel) = tok_abs.strip_prefix(models_dir) {
-                spec.tokenizer = Some(rel.to_path_buf());
-            }
+            spec.tokenizer = if relative_to_models_dir {
+                tok_abs.strip_prefix(models_dir).ok().map(Path::to_path_buf)
+            } else {
+                Some(tok_abs)
+            };
         }
     }
     reg.insert(model_name.to_owned(), spec)
@@ -372,61 +402,150 @@ fn register_pulled_model(
     Ok(reg_path)
 }
 
-/// Executes the `xedeek pull` workflow with a caller-supplied progress callback (e.g. for TUI).
-pub(crate) fn run_pull_with_progress(
+fn finish_cached_pull(
     args: &PullArgs,
     xdg: &XdgPaths,
+    models_dir: &Path,
+    base_repo_id: &str,
+    model_name: String,
+    cached: CachedHfModel,
+    progress_cb: Option<&xedeek_model_io::RepoProgressCallback>,
+) -> Result<PullReport> {
+    let total_files = cached.files.len();
+    let mut files_skipped = Vec::with_capacity(total_files);
+    let mut total_bytes = 0u64;
+    for (idx, (filename, bytes)) in cached.files.into_iter().enumerate() {
+        total_bytes = total_bytes.saturating_add(bytes);
+        if let Some(cb) = progress_cb {
+            cb(&RepoDownloadProgress {
+                file_index: idx + 1,
+                total_files,
+                filename: filename.clone(),
+                skipped: true,
+                bytes,
+            });
+        }
+        files_skipped.push(filename);
+    }
+
+    let gguf_entry_rel = if cached.is_gguf {
+        cached
+            .model_path
+            .strip_prefix(&cached.snapshot_dir)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+    } else {
+        None
+    };
+
+    let (registered, registry_path) = if args.no_register {
+        (false, None)
+    } else {
+        let reg_path = register_pulled_model(
+            xdg,
+            models_dir,
+            &cached.snapshot_dir,
+            &model_name,
+            gguf_entry_rel.as_deref(),
+            false,
+        )?;
+        (true, Some(reg_path))
+    };
+
+    Ok(PullReport {
+        repo_id: base_repo_id.to_owned(),
+        model_name,
+        dest_dir: cached.snapshot_dir,
+        registered,
+        registry_path,
+        files_downloaded: Vec::new(),
+        files_skipped,
+        total_bytes,
+    })
+}
+
+fn plan_gguf_download(
+    base_repo_id: &str,
+    repo_files: &[RepoFileEntry],
+    selector: Option<&str>,
+) -> Result<(Vec<String>, Option<String>)> {
+    let listings = collect_gguf_quant_listings(repo_files);
+    if selector.is_none() && listings.len() > 1 {
+        return Err(anyhow::Error::new(MultipleGgufQuantsError {
+            error: "multiple_gguf_quantizations".to_owned(),
+            repo_id: base_repo_id.to_owned(),
+            message: format!(
+                "repository '{base_repo_id}' contains {} GGUF quantizations; specify <repo>:<QUANT> or --quant:",
+                listings.len()
+            ),
+            available_quants: listings,
+        }));
+    }
+    let selected = select_gguf_repo_files(repo_files, selector)
+        .with_context(|| format!("failed to select GGUF files in repository '{base_repo_id}'"))?;
+    let entry_rel = selected[0].rfilename.clone();
+    let mut patterns: Vec<String> = selected.into_iter().map(|e| e.rfilename).collect();
+    let explicit_aux = selector.is_some_and(|s| {
+        let l = s.to_ascii_lowercase();
+        l.contains("mmproj") || l.contains("ngram") || l.contains("engram")
+    });
+    if !explicit_aux {
+        if let Some(ple) = select_companion_external_ple_file(repo_files) {
+            if !patterns.contains(&ple.rfilename) {
+                patterns.push(ple.rfilename);
+            }
+        }
+    }
+    Ok((patterns, Some(entry_rel)))
+}
+
+struct PullPlan<'a> {
+    models_dir: &'a Path,
+    hf_cache_root: &'a Path,
+    base_repo_id: &'a str,
+    selector: Option<&'a str>,
+    model_name: String,
+    effective_modelscope: bool,
+}
+
+fn execute_remote_pull(
+    args: &PullArgs,
+    xdg: &XdgPaths,
+    plan: PullPlan<'_>,
     progress_cb: Option<xedeek_model_io::RepoProgressCallback>,
 ) -> Result<PullReport> {
-    let (expanded_repo, curated) = expand_pull_curated_alias(&args.repo_id);
-    let (base_repo_id, selector) =
-        split_pull_repo_and_selector(expanded_repo, args.quant.as_deref(), args.file.as_deref())?;
-    let default_name = args
-        .name
-        .as_deref()
-        .or_else(|| curated.map(|entry| entry.alias));
-    let model_name = resolve_pull_model_name(base_repo_id, selector, default_name)?;
-    let daemon_cfg_path = xdg.daemon_config_path();
-    let daemon_cfg = DaemonConfig::load_or_default(&daemon_cfg_path)
-        .with_context(|| format!("failed to load {}", daemon_cfg_path.display()))?;
-    let models_dir = daemon_cfg.effective_models_dir(xdg);
-    let dest_dir = models_dir.join(&model_name);
-
+    let PullPlan {
+        models_dir,
+        hf_cache_root,
+        base_repo_id,
+        selector,
+        model_name,
+        effective_modelscope,
+    } = plan;
     let client = HfClient::new(
         format!("xedeek/{}", crate::XEDEEK_VERSION),
         Duration::from_secs(args.timeout.max(1)),
     );
     let repo_files = client
-        .list_repo_files(base_repo_id, args.hf_endpoint.as_deref(), args.modelscope)
+        .list_repo_files(
+            base_repo_id,
+            args.hf_endpoint.as_deref(),
+            effective_modelscope,
+        )
         .with_context(|| format!("failed to list files in repository '{base_repo_id}'"))?;
 
     let has_safetensors = repo_files
         .iter()
         .any(|f| f.rfilename.ends_with(".safetensors"));
-    let has_gguf = repo_files
-        .iter()
-        .any(|f| has_gguf_extension(Path::new(&f.rfilename)) && !is_mmproj_filename(&f.rfilename));
+    let has_gguf = repo_files.iter().any(|f| {
+        has_gguf_extension(Path::new(&f.rfilename))
+            && !is_mmproj_filename(&f.rfilename)
+            && !is_external_ple_filename(&f.rfilename)
+    });
     let is_gguf_pull = selector.is_some() || (!has_safetensors && has_gguf);
 
     let (include_patterns, gguf_entry_rel) = if is_gguf_pull {
-        let listings = collect_gguf_quant_listings(&repo_files);
-        if selector.is_none() && listings.len() > 1 {
-            return Err(anyhow::Error::new(MultipleGgufQuantsError {
-                error: "multiple_gguf_quantizations".to_owned(),
-                repo_id: base_repo_id.to_owned(),
-                message: format!(
-                    "repository '{base_repo_id}' contains {} GGUF quantizations; specify <repo>:<QUANT> or --quant:",
-                    listings.len()
-                ),
-                available_quants: listings,
-            }));
-        }
-        let selected = select_gguf_repo_files(&repo_files, selector).with_context(|| {
-            format!("failed to select GGUF files in repository '{base_repo_id}'")
-        })?;
-        let entry_rel = selected[0].rfilename.clone();
-        let patterns = selected.into_iter().map(|e| e.rfilename).collect();
-        (patterns, Some(entry_rel))
+        plan_gguf_download(base_repo_id, &repo_files, selector)?
     } else {
         (Vec::new(), None)
     };
@@ -435,27 +554,45 @@ pub(crate) fn run_pull_with_progress(
         include_patterns,
         skip_existing: !args.force,
         hf_endpoint: args.hf_endpoint.clone(),
-        modelscope: args.modelscope,
+        modelscope: effective_modelscope,
         progress_cb,
     };
-    let dl = client
-        .download_repo(base_repo_id, &dest_dir, &download_opts)
-        .with_context(|| {
-            format!(
-                "failed to pull repository '{base_repo_id}' into {}",
-                dest_dir.display()
+    let dl = if effective_modelscope {
+        let dest_dir = models_dir.join(&model_name);
+        client
+            .download_repo(base_repo_id, &dest_dir, &download_opts)
+            .with_context(|| {
+                format!(
+                    "failed to pull ModelScope repository '{base_repo_id}' into {}",
+                    dest_dir.display()
+                )
+            })?
+    } else {
+        client
+            .download_repo_to_hf_cache(
+                base_repo_id,
+                DEFAULT_HF_REVISION,
+                hf_cache_root,
+                &download_opts,
             )
-        })?;
+            .with_context(|| {
+                format!(
+                    "failed to pull repository '{base_repo_id}' into HF Hub cache {}",
+                    hf_cache_root.display()
+                )
+            })?
+    };
 
     let (registered, registry_path) = if args.no_register {
         (false, None)
     } else {
         let reg_path = register_pulled_model(
             xdg,
-            &models_dir,
-            &dest_dir,
+            models_dir,
+            &dl.dest_dir,
             &model_name,
             gguf_entry_rel.as_deref(),
+            effective_modelscope,
         )?;
         (true, Some(reg_path))
     };
@@ -470,6 +607,59 @@ pub(crate) fn run_pull_with_progress(
         files_skipped: dl.files_skipped,
         total_bytes: dl.total_bytes,
     })
+}
+
+/// Executes the `xedeek pull` workflow with a caller-supplied progress callback (e.g. for TUI).
+pub(crate) fn run_pull_with_progress(
+    args: &PullArgs,
+    xdg: &XdgPaths,
+    progress_cb: Option<xedeek_model_io::RepoProgressCallback>,
+) -> Result<PullReport> {
+    let (repo_without_ms, ms_prefix) = strip_modelscope_prefix(&args.repo_id);
+    let effective_modelscope = args.modelscope || ms_prefix;
+    let (expanded_repo, curated) = expand_pull_curated_alias(repo_without_ms);
+    let (base_repo_id, selector) =
+        split_pull_repo_and_selector(expanded_repo, args.quant.as_deref(), args.file.as_deref())?;
+    let default_name = args
+        .name
+        .as_deref()
+        .or_else(|| curated.map(|entry| entry.alias));
+    let model_name = resolve_pull_model_name(base_repo_id, selector, default_name)?;
+    let daemon_cfg_path = xdg.daemon_config_path();
+    let daemon_cfg = DaemonConfig::load_or_default(&daemon_cfg_path)
+        .with_context(|| format!("failed to load {}", daemon_cfg_path.display()))?;
+    let models_dir = daemon_cfg.effective_models_dir(xdg);
+    let hf_cache_root = xdg.hf_hub_cache_dir();
+
+    if !effective_modelscope && !args.force {
+        if let Ok(Some(cached)) =
+            discover_cached_hf_model(&hf_cache_root, base_repo_id, selector, DEFAULT_HF_REVISION)
+        {
+            return finish_cached_pull(
+                args,
+                xdg,
+                &models_dir,
+                base_repo_id,
+                model_name,
+                cached,
+                progress_cb.as_ref(),
+            );
+        }
+    }
+
+    execute_remote_pull(
+        args,
+        xdg,
+        PullPlan {
+            models_dir: &models_dir,
+            hf_cache_root: &hf_cache_root,
+            base_repo_id,
+            selector,
+            model_name,
+            effective_modelscope,
+        },
+        progress_cb,
+    )
 }
 
 /// CLI entrypoint for `xedeek pull <repo_id[:quant]>`.
@@ -585,6 +775,22 @@ mod tests {
             )
             .unwrap(),
             "qwen3-custom"
+        );
+    }
+
+    #[test]
+    fn strip_modelscope_prefix_handles_ms_prefix_and_standard_hf_ids() {
+        assert_eq!(
+            strip_modelscope_prefix("ms:Qwen/Qwen3-8B"),
+            ("Qwen/Qwen3-8B", true)
+        );
+        assert_eq!(
+            strip_modelscope_prefix("MS:Qwen/Qwen3-8B-GGUF:Q4_K_M"),
+            ("Qwen/Qwen3-8B-GGUF:Q4_K_M", true)
+        );
+        assert_eq!(
+            strip_modelscope_prefix("Qwen/Qwen3-8B:Q4_K_M"),
+            ("Qwen/Qwen3-8B:Q4_K_M", false)
         );
     }
 }
