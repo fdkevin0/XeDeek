@@ -132,7 +132,7 @@ pub struct ModelRuntimeInfo {
     pub num_experts: i32,
     /// MoE quantization label (e.g., `"w3a16_g64+w4a16_g128"`).
     pub moe_quant: String,
-    /// Effective weight precision summary (e.g., `"native (FP16)"` or `"auto [online RTN: BF16 -> Q8_0]"`).
+    /// Effective weight precision summary (e.g., `"native (FP16)"` or `"native (NVFP4_G16+Q8_0)"`).
     #[serde(default)]
     pub weight_precision: String,
     /// Effective KV cache precision (e.g., `"Q8_0"`, `"Q4_0"`, `"K8V4"`).

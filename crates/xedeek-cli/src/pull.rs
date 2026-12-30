@@ -346,7 +346,6 @@ fn register_pulled_model(
     dest_dir: &Path,
     model_name: &str,
     gguf_entry_rel: Option<&str>,
-    curated: Option<&CuratedModel>,
 ) -> Result<PathBuf> {
     let reg_path = xdg.models_registry_path();
     let mut reg = ModelRegistry::load_or_empty(&reg_path)
@@ -365,9 +364,6 @@ fn register_pulled_model(
                 spec.tokenizer = Some(rel.to_path_buf());
             }
         }
-    }
-    if spec.weight_precision.is_none() {
-        spec.weight_precision = curated.and_then(|entry| entry.default_weight_precision);
     }
     reg.insert(model_name.to_owned(), spec)
         .with_context(|| format!("invalid model spec for '{model_name}'"))?;
@@ -460,7 +456,6 @@ pub(crate) fn run_pull_with_progress(
             &dest_dir,
             &model_name,
             gguf_entry_rel.as_deref(),
-            curated,
         )?;
         (true, Some(reg_path))
     };

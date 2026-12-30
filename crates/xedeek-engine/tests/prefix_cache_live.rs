@@ -80,7 +80,6 @@ fn prefix_cache_synthetic_2l_bit_exact_l1_l2_l3_parity() {
     let prompt_b = [shared_64.as_slice(), &suffix_b].concat();
 
     let cold_opts = CompiledLoadOptions {
-        weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         kernels_dir: kernels_dir(),
         max_ctx: 256,
         hot_experts_per_layer: Some(8),
@@ -197,7 +196,6 @@ fn prefix_cache_r60_180b_4k_l1_l2_l3_live() {
     std::fs::create_dir_all(&l3_dir).expect("create l3 dir");
 
     let opts = CompiledLoadOptions {
-        weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         kernels_dir: kernels_dir(),
         max_ctx: 4608,
         vram_cap_bytes: Some((14.35_f64 * 1024.0 * 1024.0 * 1024.0) as u64),

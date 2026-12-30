@@ -32,7 +32,6 @@ pub(crate) fn load_compiled_with_dflash2(
     draft_path: &Path,
     opts: &CompiledLoadOptions,
 ) -> Result<(CompiledEngine, DFlash2Runner), EngineError> {
-    xedeek_model_io::precision::require_w4_draft(opts.weight_precision)?;
     let mut target = CompiledEngine::load(model_path, opts)?;
     let (ctx, list, cfg, max_ctx, lm_dt) = target.drafter_load_ctx(true)?;
     let lm_dt = lm_dt.ok_or_else(|| EngineError::Runtime("missing target LM head".into()))?;

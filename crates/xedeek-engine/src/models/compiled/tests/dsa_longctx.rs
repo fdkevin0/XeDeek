@@ -2,7 +2,6 @@
 //! tiled `d_idx_scores` + running top-K exactness, `O(1)` workspace/VRAM budgeting
 //! (`64K`/`128K`/`256K` composed with `W4A16_G128`), and 9-layer `Q8_0` `ColdBlockPool` paging.
 
-use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 
 use crate::kv::cold_pool::{ColdBlockPool, ColdPoolConfig};
@@ -228,9 +227,8 @@ fn dsa_idx_scores_workspace_strictly_o1_and_budget_fits_64k_128k_256k() {
     assert_eq!(b16.vram_workspace_bytes, b256.vram_workspace_bytes);
     assert!(b256.host_usm_kv_bytes < b128.host_usm_kv_bytes);
     assert!(b256.nvme_cold_kv_bytes > 0);
-    // Verify exact 95B VRAM totals + W4A16_G128 composition stay within Arc A770 16 GiB (0 B GTT).
-    let dense_q8 = estimate_dense_bytes(&cfg, &dims, WeightPrecision::Q8);
-    let dense_w4 = estimate_dense_bytes(&cfg, &dims, WeightPrecision::W4);
+    // Verify exact 95B VRAM totals stay within Arc A770 16 GiB (0 B GTT).
+    let dense_q8 = estimate_dense_bytes(&cfg, &dims);
     let lm_head_b = 131_072usize * 3072 + 131_072 * (3072 / 128) * 2;
     let a770_total = 16u64 * 1024 * 1024 * 1024;
     let opts = CompiledLoadOptions {
@@ -246,31 +244,23 @@ fn dsa_idx_scores_workspace_strictly_o1_and_budget_fits_64k_128k_256k() {
         dims.num_experts,
         &opts,
     );
-    let (_, hot_w4_64k) = plan_wide_res_vram_budget(
+    let (_, hot_q8_128k) = plan_wide_res_vram_budget(
         a770_total,
-        (lm_head_b + dense_w4 + b64.vram_state_and_ws_bytes()) as u64 + margin,
+        (lm_head_b + dense_q8 + b128.vram_state_and_ws_bytes()) as u64 + margin,
         slot_bytes,
         dims.num_experts,
         &opts,
     );
-    let (_, hot_w4_128k) = plan_wide_res_vram_budget(
+    let (_, hot_q8_256k) = plan_wide_res_vram_budget(
         a770_total,
-        (lm_head_b + dense_w4 + b128.vram_state_and_ws_bytes()) as u64 + margin,
+        (lm_head_b + dense_q8 + b256.vram_state_and_ws_bytes()) as u64 + margin,
         slot_bytes,
         dims.num_experts,
         &opts,
     );
-    let (_, hot_w4_256k) = plan_wide_res_vram_budget(
-        a770_total,
-        (lm_head_b + dense_w4 + b256.vram_state_and_ws_bytes()) as u64 + margin,
-        slot_bytes,
-        dims.num_experts,
-        &opts,
-    );
-    assert!(hot_w4_64k > hot_q8_64k);
-    assert!(hot_w4_64k >= 35);
-    assert!(hot_w4_128k >= 34);
-    assert!(hot_w4_256k >= 31);
+    assert!(hot_q8_64k >= 16);
+    assert!(hot_q8_128k >= 15);
+    assert!(hot_q8_256k >= 12);
     assert!(b64.vram_dsa_total_bytes() < 230 * 1024 * 1024);
     assert!(b128.vram_dsa_total_bytes() < 370 * 1024 * 1024);
     assert!(b256.vram_dsa_total_bytes() < 660 * 1024 * 1024);

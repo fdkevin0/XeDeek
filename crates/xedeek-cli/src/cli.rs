@@ -318,9 +318,6 @@ pub struct UseArgs {
     /// Disable speculative decoding even if `draft_model` or embedded MTP is present.
     #[arg(long, conflicts_with = "spec")]
     pub no_spec: bool,
-    /// Override the weight precision policy (`auto`, `native`, `q8`, `w4`, `w4-conservative`).
-    #[arg(long)]
-    pub weight_precision: Option<xedeek_core::model_registry::WeightPrecision>,
     /// Optional context length override.
     #[arg(long)]
     pub max_ctx: Option<usize>,
@@ -333,7 +330,7 @@ pub struct UseArgs {
     /// Immediately cancel in-flight requests instead of waiting for graceful drain.
     #[arg(long)]
     pub force: bool,
-    /// Persist overrides (`--weight-precision`, `--spec`/`--no-spec`, `--max-ctx`, `--max-batch-size`, `--keep-alive`, `--zero-host-kv`, `--dc-box*`)
+    /// Persist overrides (`--spec`/`--no-spec`, `--max-ctx`, `--max-batch-size`, `--keep-alive`, `--zero-host-kv`, `--dc-box*`)
     /// into `models.json` (and `daemon.json` for `--keep-alive`).
     #[arg(long)]
     pub save: bool,
@@ -495,9 +492,6 @@ pub struct BenchArgs {
     pub subcommand: Option<BenchSubcommand>,
     /// Registered model ID from `models.json` or direct path to a HuggingFace Safetensors directory / `.gguf` checkpoint.
     pub model: Option<String>,
-    /// Model weight precision policy (`auto`, `native`, `q8`, `w4`, `w4-conservative`).
-    #[arg(long)]
-    pub weight_precision: Option<xedeek_core::model_registry::WeightPrecision>,
     /// Comma-separated prefill prompt lengths (default: `512,4096`).
     #[arg(long = "pp", visible_alias = "prefill", value_delimiter = ',')]
     pub prefill: Vec<usize>,
@@ -576,7 +570,6 @@ impl BenchArgs {
             let max_tg = self.effective_gen().into_iter().max().unwrap_or(128);
             Some((max_pp + 256).max(max_depth + max_tg + 64).max(4096))
         });
-        spec.weight_precision = self.weight_precision.or(spec.weight_precision);
         if let Some(q) = self.ple_quant {
             spec.ple_quant = Some(q.as_str().to_owned());
         }
@@ -1000,46 +993,23 @@ mod tests {
     }
 
     #[test]
-    fn parses_unified_weight_precision_and_rejects_retired_dense_quant() {
-        let Command::Bench(bench_w4) = Cli::try_parse_from([
+    fn rejects_retired_weight_precision_and_dense_quant_flags() {
+        assert!(Cli::try_parse_from([
             "xedeek",
             "bench",
             "nemochonk-nano",
             "--weight-precision",
             "w4",
         ])
-        .expect("parse bench --weight-precision w4")
-        .command
-        else {
-            panic!("expected Bench command");
-        };
-        assert_eq!(
-            bench_w4.weight_precision,
-            Some(xedeek_core::model_registry::WeightPrecision::W4)
-        );
-        let mut spec = xedeek_core::ModelSpec::new("nemochonk-nano");
-        bench_w4.apply_model_overrides(&mut spec);
-        assert_eq!(
-            spec.weight_precision,
-            Some(xedeek_core::model_registry::WeightPrecision::W4)
-        );
-
-        let Command::Bench(bench_cons) = Cli::try_parse_from([
+        .is_err());
+        assert!(Cli::try_parse_from([
             "xedeek",
-            "bench",
+            "use",
             "nemochonk-nano",
             "--weight-precision",
             "w4-conservative",
         ])
-        .expect("parse bench --weight-precision w4-conservative")
-        .command
-        else {
-            panic!("expected Bench command");
-        };
-        assert_eq!(
-            bench_cons.weight_precision,
-            Some(xedeek_core::model_registry::WeightPrecision::W4Conservative)
-        );
+        .is_err());
         assert!(Cli::try_parse_from([
             "xedeek",
             "bench",

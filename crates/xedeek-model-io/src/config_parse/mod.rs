@@ -5,7 +5,6 @@
 pub(crate) mod draft_parse;
 mod family;
 mod manifest;
-pub mod precision;
 pub mod sniffer;
 
 use std::path::{Path, PathBuf};

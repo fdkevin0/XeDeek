@@ -6,7 +6,6 @@ use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::ModelRegistry;
 use xedeek_sys::{CalibrationStore, XdgPaths};
 
@@ -28,8 +27,6 @@ pub struct CuratedModel {
     pub hf_repo: &'static str,
     /// Checkpoint quantization tier (e.g. `W3_GU_W4_DN`, `W4A16_G128`, `MXFP4_G32`).
     pub quant: &'static str,
-    /// Explicit `weight_precision` required in `models.json` for zero-config Day-0 loading, if any.
-    pub default_weight_precision: Option<WeightPrecision>,
     /// Minimum GPU VRAM (GiB) required to run this model smoothly.
     pub min_vram_gib: u32,
     /// Minimum host RAM (GiB) required (including cold MoE expert offload where applicable).
@@ -54,7 +51,6 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "Qwen4-35B-A3B",
         hf_repo: "nvidia/Qwen4-35B-A3B-FP4-Local",
         quant: "NVFP4_G16+MXFP8",
-        default_weight_precision: None,
         min_vram_gib: 16,
         min_ram_gib: 32,
         peak_vram_gib: 15.45,
@@ -70,7 +66,6 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "NemoChonk-Nano-95B",
         hf_repo: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
         quant: "MXFP4_G32",
-        default_weight_precision: None,
         min_vram_gib: 16,
         min_ram_gib: 64,
         peak_vram_gib: 15.0,
@@ -85,7 +80,6 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "GLM-4.7-Flash",
         hf_repo: "Intel/GLM-4.7-Flash-int4-AutoRound",
         quant: "W4A16_G128",
-        default_weight_precision: None,
         min_vram_gib: 16,
         min_ram_gib: 32,
         peak_vram_gib: 14.9,
@@ -100,7 +94,6 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "gpt-oss-20b",
         hf_repo: "openai/gpt-oss-20b",
         quant: "MXFP4_G32",
-        default_weight_precision: None,
         min_vram_gib: 12,
         min_ram_gib: 24,
         peak_vram_gib: 11.1,
@@ -115,7 +108,6 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "Qwen3.8-Flash-Next (180B W3/W4)",
         hf_repo: "fdkevin/Qwen3.8-Flash-Next-W3GuW4Dn-AutoRound",
         quant: "W3_GU_W4_DN",
-        default_weight_precision: None,
         min_vram_gib: 16,
         min_ram_gib: 80,
         peak_vram_gib: 15.3,
@@ -130,7 +122,6 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "Qwen3-Coder-30B-A3B",
         hf_repo: "Intel/Qwen3-Coder-30B-A3B-Instruct-int4-AutoRound",
         quant: "W4A16_G128",
-        default_weight_precision: None,
         min_vram_gib: 16,
         min_ram_gib: 24,
         peak_vram_gib: 15.3,
@@ -145,7 +136,6 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "Qwen3.5-35B-A3B",
         hf_repo: "Intel/Qwen3.5-35B-A3B-int4-AutoRound",
         quant: "W4A16_G128",
-        default_weight_precision: None,
         min_vram_gib: 16,
         min_ram_gib: 24,
         peak_vram_gib: 15.3,
@@ -160,7 +150,6 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "Qwen3-30B-A3B",
         hf_repo: "Intel/Qwen3-30B-A3B-Instruct-2507-int4-AutoRound",
         quant: "W4A16_G128",
-        default_weight_precision: None,
         min_vram_gib: 16,
         min_ram_gib: 24,
         peak_vram_gib: 15.3,
@@ -175,7 +164,6 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "Qwen3.5-27B",
         hf_repo: "Intel/Qwen3.5-27B-int4-AutoRound",
         quant: "W4A16_G128",
-        default_weight_precision: None,
         min_vram_gib: 16,
         min_ram_gib: 24,
         peak_vram_gib: 13.6,
@@ -190,7 +178,6 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "Inkling-2-Mini",
         hf_repo: "thinkingmachines/Inkling-2-Mini",
         quant: "NVFP4_G16",
-        default_weight_precision: None,
         min_vram_gib: 16,
         min_ram_gib: 24,
         peak_vram_gib: 13.7,
@@ -205,7 +192,6 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "Qwen3-8B",
         hf_repo: "Intel/Qwen3-8B-int4-AutoRound",
         quant: "W4A16_G128",
-        default_weight_precision: None,
         min_vram_gib: 8,
         min_ram_gib: 16,
         peak_vram_gib: 5.1,
@@ -220,7 +206,6 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "Llama-3.1-8B-Instruct",
         hf_repo: "OPEA/Meta-Llama-3.1-8B-Instruct-int4-sym-inc",
         quant: "W4A16_G128",
-        default_weight_precision: None,
         min_vram_gib: 8,
         min_ram_gib: 16,
         peak_vram_gib: 4.9,
@@ -546,7 +531,6 @@ mod tests {
 
         let nemo = resolve_curated_alias("nemochonk-nano").expect("nemochonk-nano");
         assert_eq!(nemo.hf_repo, "mistralai/NemoChonk-Nano-95B-A7B-Preview");
-        assert_eq!(nemo.default_weight_precision, None);
 
         let glm = resolve_curated_alias("glm-4.7-flash").expect("glm-4.7-flash");
         assert_eq!(glm.hf_repo, "Intel/GLM-4.7-Flash-int4-AutoRound");

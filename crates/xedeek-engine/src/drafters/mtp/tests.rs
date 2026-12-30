@@ -369,7 +369,6 @@ fn mtp_resumes_after_local_kv_exhaustion() -> Result<(), EngineError> {
     let root = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"));
     let path = root.join("qwen4-35b-a3b");
     let opts = CompiledLoadOptions {
-        weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         hot_experts_per_layer: Some(128),
         enable_eplb: false,
         ..CompiledLoadOptions::default()
@@ -400,7 +399,6 @@ fn mtp_streams_the_full_vocab_first_draw_but_caches_the_target_argmax() -> Resul
     let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"))
         .join("qwen4-35b-a3b");
     let opts = CompiledLoadOptions {
-        weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         hot_experts_per_layer: Some(128),
         enable_eplb: false,
         ..CompiledLoadOptions::default()

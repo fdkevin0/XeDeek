@@ -32,7 +32,6 @@ fn gate2_r60_180b_greedy_32_token_parity_live() {
         return;
     };
     let opts = CompiledLoadOptions {
-        weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         kernels_dir: kernels_dir(),
         max_ctx: 512,
         hot_experts_per_layer: Some(123),

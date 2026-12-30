@@ -1,10 +1,9 @@
 //! Stage 6 PR 2 tests: `qwen4exp`/`qwen4moe` GGUF metadata, DHC-4 + QSA-256 + GDN + PLE tensor
-//! resolution, 3-bit `W3A16_G64` MoE expert selection, external `ngram`/`engram` PLE shard
-//! discovery, and `WeightPrecision::Native` enforcement.
+//! resolution, 3-bit `W3A16_G64` MoE expert selection, and external `ngram`/`engram` PLE shard
+//! discovery.
 
 use half::f16;
 use xedeek_core::{AttnGateType, ModelFamily, TensorDType};
-use xedeek_model_io::gguf::config::{audit_gguf_online_quant, require_native_gguf};
 use xedeek_model_io::gguf::{GgmlType, GgufArray, GgufValue};
 use xedeek_model_io::{
     inspect_model_path, CheckpointSource, HfPleDtype, MoeQuantMode, PackedExpertBank, PackedLinear,
@@ -421,7 +420,7 @@ fn qwen4exp_gguf_metadata_merged_tensors_and_w3_moe() {
 }
 
 #[test]
-fn qwen4exp_gguf_engram_discovery_and_native_precision_gate() {
+fn qwen4exp_gguf_engram_discovery() {
     let dir = tempfile::tempdir().unwrap();
     let u_path = dir.path().join("Qwen4-35B-A3B-UD-IQ3_XXS.gguf");
     build_synthetic_qwen4_gguf(GgmlType::IQ3_XXS).write_to(&u_path);
@@ -443,18 +442,4 @@ fn qwen4exp_gguf_engram_discovery_and_native_precision_gate() {
         u_man.ple_meta.unwrap().shards[0].dtype,
         ggml_ple(GgmlType::IQ4_NL)
     );
-    let src = CheckpointSource::open(&u_path).unwrap();
-    let audit = audit_gguf_online_quant(src.as_gguf().unwrap(), src.gguf_arch_meta().unwrap());
-    assert!(!audit.has_online_rtn());
-    require_native_gguf(src.as_gguf().unwrap(), src.gguf_arch_meta().unwrap()).unwrap();
-
-    let dir_bf = tempfile::tempdir().unwrap();
-    let bf16_path = dir_bf.path().join("Qwen4-bf16-exp.gguf");
-    build_synthetic_qwen4_gguf(GgmlType::BF16).write_to(&bf16_path);
-    let bf16_src = CheckpointSource::open(&bf16_path).unwrap();
-    assert!(require_native_gguf(
-        bf16_src.as_gguf().unwrap(),
-        bf16_src.gguf_arch_meta().unwrap()
-    )
-    .is_err());
 }

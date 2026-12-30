@@ -4,14 +4,10 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use half::{bf16, f16};
+use half::bf16;
 use xedeek_core::arch::{ChannelMixerSpec, EngineRoute, ModelPlan, TokenMixerSpec};
-use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::quant::q8::quantize_pack_q8_g128;
-use xedeek_core::quant::w4a16::{
-    dequantize_unpack_w4a16_g128, quantize_pack_w4a16_g128, ref_gemm_w4a16_g128,
-};
 use xedeek_core::{
     ModelConfig, ModelFamily, NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind,
 };
@@ -36,13 +32,10 @@ use crate::spec_driver::{
 use crate::state::StateArena;
 use crate::EngineError;
 
-use super::super::budget::plan_wide_res_vram_budget;
 use super::super::exec::execute_program;
 use super::super::loader::build_compiled_state_layout;
 use super::super::loader::wide_res::{
-    cold_load_worker_count, dense_proj_quant, estimate_dense_bytes,
-    format_wide_res_weight_precision, pack_bf16_parts_q8_parallel, pack_bf16_parts_w4a16_parallel,
-    run_bounded_pipeline, ProjectionSensitivityRole,
+    cold_load_worker_count, estimate_dense_bytes, pack_bf16_parts_q8_parallel, run_bounded_pipeline,
 };
 use super::super::ops::dsa::{resolve_dsa_ik_state, run_dsa_mixer_sink, DsaExecEnv};
 use super::super::ops::ffn::{
@@ -63,55 +56,40 @@ fn conn(w: &mut Bump) -> WideResConn {
     }
 }
 
-fn build_dsa_weights(w: &mut Bump, d: &NemoChonkDims, wp: WeightPrecision) -> DsaLayerWeights {
-    use ProjectionSensitivityRole::{Indexer, LargeMatmul};
+fn build_dsa_weights(w: &mut Bump, d: &NemoChonkDims) -> DsaLayerWeights {
     let qd = d.n_heads * d.head_dim;
-    let q = |role, r, c| dense_proj_quant(wp, role, r, c);
+    let q = WeightQuant::Q8G128;
     DsaLayerWeights {
-        wqkv: w.lin(
-            q(LargeMatmul, qd + 2 * d.head_dim, d.dim),
-            qd + 2 * d.head_dim,
-            d.dim,
-        ),
-        wo: w.lin(q(LargeMatmul, d.dim, qd), d.dim, qd),
+        wqkv: w.lin(q, qd + 2 * d.head_dim, d.dim),
+        wo: w.lin(q, d.dim, qd),
         idx_q_norm_w: w.s(),
         idx_q_norm_b: w.s(),
         idx_k_norm_w: w.s(),
         idx_k_norm_b: w.s(),
-        idx_wq_b: w.lin(
-            q(Indexer, d.idx_heads * d.idx_dim, d.dim),
-            d.idx_heads * d.idx_dim,
-            d.dim,
-        ),
-        idx_wk: w.lin(q(Indexer, d.idx_dim, d.dim), d.idx_dim, d.dim),
-        idx_weights_proj: w.lin(
-            q(Indexer, d.idx_heads.next_multiple_of(16), d.dim),
-            d.idx_heads.next_multiple_of(16),
-            d.dim,
-        ),
+        idx_wq_b: w.lin(q, d.idx_heads * d.idx_dim, d.dim),
+        idx_wk: w.lin(q, d.idx_dim, d.dim),
+        idx_weights_proj: w.lin(q, d.idx_heads.next_multiple_of(16), d.dim),
     }
 }
 
 fn build_latent_moe_weights(
     w: &mut Bump,
     d: &NemoChonkDims,
-    wp: WeightPrecision,
     moe_layer_idx: Option<usize>,
 ) -> LatentMoeWeights {
-    use ProjectionSensitivityRole::{LargeMatmul, SensitiveGating};
     let eq = (ExpertQuant::Mxfp4G32, ExpertQuant::Mxfp4G32);
-    let q = |role, r, c| dense_proj_quant(wp, role, r, c);
+    let q = WeightQuant::Q8G128;
     LatentMoeWeights {
         moe_layer_idx,
         shortcut_read_w: w.s(),
         shortcut_norm: w.s(),
         router_w: w.s(),
         router_bias: w.s(),
-        down_proj: w.lin(q(SensitiveGating, d.latent, d.dim), d.latent, d.dim),
+        down_proj: w.lin(q, d.latent, d.dim),
         expert_norm: w.s(),
-        up_proj: w.lin(q(SensitiveGating, d.dim, d.latent), d.dim, d.latent),
-        shared_w1: w.lin(q(LargeMatmul, d.moe_inter, d.dim), d.moe_inter, d.dim),
-        shared_w2: w.lin(q(LargeMatmul, d.dim, d.moe_inter), d.dim, d.moe_inter),
+        up_proj: w.lin(q, d.dim, d.latent),
+        shared_w1: w.lin(q, d.moe_inter, d.dim),
+        shared_w2: w.lin(q, d.dim, d.moe_inter),
         hot: w.exp(eq, [d.num_experts, d.latent, d.moe_inter], false),
     }
 }
@@ -120,13 +98,12 @@ fn build_wide_blocks(
     w: &mut Bump,
     plan: &ModelPlan,
     d: &NemoChonkDims,
-    dq: WeightPrecision,
 ) -> (
     Vec<DevSlice>,
     Vec<[WideResConn; 2]>,
     Vec<CompiledLayerWeights>,
 ) {
-    use ProjectionSensitivityRole::{LargeMatmul, SensitiveGating};
+    let q = WeightQuant::Q8G128;
     let (mut nw, mut conns, mut layers, mut mi) = (
         Vec::with_capacity(plan.layers.len() * 2 + 1),
         Vec::with_capacity(plan.layers.len()),
@@ -138,27 +115,15 @@ fn build_wide_blocks(
         let attn_norm = w.s();
         let token_mixer = match lp.token_mixer {
             TokenMixerSpec::Gdp { .. } => TokenMixerWeights::Gdp(GdpLayerWeights {
-                wqkv: w.lin(
-                    dense_proj_quant(dq, LargeMatmul, d.gdp_heads * 704, d.dim),
-                    d.gdp_heads * 704,
-                    d.dim,
-                ),
-                w_dbg: w.lin(
-                    dense_proj_quant(dq, SensitiveGating, d.gdp_heads * 68, d.dim),
-                    d.gdp_heads * 68,
-                    d.dim,
-                ),
+                wqkv: w.lin(q, d.gdp_heads * 704, d.dim),
+                w_dbg: w.lin(q, d.gdp_heads * 68, d.dim),
                 qkv_conv_w: w.s(),
                 a_log: w.s(),
                 dt_bias: w.s(),
                 o_norm: w.s(),
-                wo: w.lin(
-                    dense_proj_quant(dq, LargeMatmul, d.dim, d.gdp_heads * 64),
-                    d.dim,
-                    d.gdp_heads * 64,
-                ),
+                wo: w.lin(q, d.dim, d.gdp_heads * 64),
             }),
-            TokenMixerSpec::Gqa { .. } => TokenMixerWeights::Dsa(build_dsa_weights(w, d, dq)),
+            TokenMixerSpec::Gqa { .. } => TokenMixerWeights::Dsa(build_dsa_weights(w, d)),
             ref other => panic!("unexpected mixer {other:?}"),
         };
         let (ffn_conn, ffn_norm, channel_mixer) = match lp.channel_mixer {
@@ -171,16 +136,8 @@ fn build_wide_blocks(
                 conn(w),
                 w.s(),
                 ChannelMixerWeights::Dense(DenseMlpWeights::Relu2 {
-                    w1: w.lin(
-                        dense_proj_quant(dq, LargeMatmul, d.dense_inter, d.dim),
-                        d.dense_inter,
-                        d.dim,
-                    ),
-                    w2: w.lin(
-                        dense_proj_quant(dq, LargeMatmul, d.dim, d.dense_inter),
-                        d.dim,
-                        d.dense_inter,
-                    ),
+                    w1: w.lin(q, d.dense_inter, d.dim),
+                    w2: w.lin(q, d.dim, d.dense_inter),
                 }),
             ),
             ChannelMixerSpec::SparseMoe { .. } => {
@@ -189,7 +146,7 @@ fn build_wide_blocks(
                 (
                     conn(w),
                     w.s(),
-                    ChannelMixerWeights::LatentMoe(build_latent_moe_weights(w, d, dq, Some(cur))),
+                    ChannelMixerWeights::LatentMoe(build_latent_moe_weights(w, d, Some(cur))),
                 )
             }
         };
@@ -230,14 +187,7 @@ impl CompiledWideResHarness {
     }
 
     fn open_with(chunk_m: usize, num_experts: u32, top_k: u32, has_mtp: bool) -> Self {
-        Self::open_with_ctx_and_precision(
-            256,
-            chunk_m,
-            num_experts,
-            top_k,
-            has_mtp,
-            WeightPrecision::Q8,
-        )
+        Self::open_with_ctx(256, chunk_m, num_experts, top_k, has_mtp)
     }
 
     pub(super) fn open_with_ctx(
@@ -246,41 +196,6 @@ impl CompiledWideResHarness {
         num_experts: u32,
         top_k: u32,
         has_mtp: bool,
-    ) -> Self {
-        Self::open_with_ctx_and_precision(
-            max_ctx,
-            chunk_m,
-            num_experts,
-            top_k,
-            has_mtp,
-            WeightPrecision::Q8,
-        )
-    }
-
-    fn open_with_precision(
-        chunk_m: usize,
-        num_experts: u32,
-        top_k: u32,
-        has_mtp: bool,
-        weight_precision: WeightPrecision,
-    ) -> Self {
-        Self::open_with_ctx_and_precision(
-            256,
-            chunk_m,
-            num_experts,
-            top_k,
-            has_mtp,
-            weight_precision,
-        )
-    }
-
-    fn open_with_ctx_and_precision(
-        max_ctx: usize,
-        chunk_m: usize,
-        num_experts: u32,
-        top_k: u32,
-        has_mtp: bool,
-        weight_precision: WeightPrecision,
     ) -> Self {
         let mut env = SyntheticModelHarness::open();
         let mut nc = NemoChonkConfig {
@@ -336,15 +251,9 @@ impl CompiledWideResHarness {
         );
         let mut w = env.weights();
         let wide_readout_w = w.s();
-        let (norm_weights, wide_conns, layers) =
-            build_wide_blocks(&mut w, &plan, &dims, weight_precision);
+        let (norm_weights, wide_conns, layers) = build_wide_blocks(&mut w, &plan, &dims);
         let mtp_weights = has_mtp.then(|| {
-            let lq = dense_proj_quant(
-                weight_precision,
-                ProjectionSensitivityRole::SensitiveGating,
-                dims.dim,
-                dims.dim,
-            );
+            let lq = WeightQuant::Q8G128;
             MtpDeviceWeights {
                 norm_e: w.s(),
                 norm_h: w.s(),
@@ -352,9 +261,9 @@ impl CompiledWideResHarness {
                 linear_h: w.lin(lq, dims.dim, dims.dim),
                 out_norm: w.s(),
                 attn_norm: w.s(),
-                dsa: build_dsa_weights(&mut w, &dims, weight_precision),
+                dsa: build_dsa_weights(&mut w, &dims),
                 ffn_norm: w.s(),
-                moe: build_latent_moe_weights(&mut w, &dims, weight_precision, None),
+                moe: build_latent_moe_weights(&mut w, &dims, None),
             }
         });
         Self {
@@ -650,79 +559,22 @@ fn nemochonk_95b_prefill_m64_decode_m1_mtp_verify_bounds_and_strict_sink() {
         "wide_res_init gdp_step qknorm_prope_kvwrite gqa_decode_256_split_s1 moe_mxfp4_up_relu2_grouped",
         ""
     );
+    check_run!(
+        h.env,
+        h.run_mtp_forward(1, 140),
+        "q8_g128_linear_f16 qknorm_prope_kvwrite dsa_indexer_scores gqa_sparse_decode_256_split_s1 moe_mxfp4_up_relu2",
+        ""
+    );
+    check_run!(
+        h.env,
+        h.run_mtp_forward(4, 141),
+        "q8_g128_linear_f16_verify qknorm_prope_kvwrite gqa_sparse_decode_256_split_s1 moe_mxfp4_up_relu2_grouped",
+        ""
+    );
     assert_strict_boundaries!(h.env, h.ws_arena, h.ws.d_streams, h.run(64, 0), "");
 }
 
-#[test]
-fn nemochonk_w4a16_dense_modes_mtp_and_strict_boundaries() {
-    let mut h_full =
-        CompiledWideResHarness::open_with_precision(128, 512, 16, true, WeightPrecision::W4);
-    check_run!(
-        h_full.env,
-        h_full.run(64, 0),
-        "wide_res_init w4a16_dpas_prefill_slm q8_g128_dpas_prefill_slm gdp_step qknorm_prope_kvwrite gqa_prefill_256 moe_mxfp4_up_relu2_grouped",
-        "dsa_indexer_scores"
-    );
-    check_run!(
-        h_full.env,
-        h_full.run(16, 0),
-        "w4a16_dpas_prefill gdp_step qknorm_prope_kvwrite gqa_prefill_256",
-        "w4a16_dpas_prefill_slm"
-    );
-    check_run!(
-        h_full.env,
-        h_full.run_opts(4, 64, true),
-        "w4a16_dpas_verify_slm q8_g128_linear_f16_verify gdp_step qknorm_prope_kvwrite gqa_decode_256_split_s1",
-        ""
-    );
-    check_run!(
-        h_full.env,
-        h_full.run(1, 140),
-        "w4a16_gemv_slm q8_g128_linear_f16 qknorm_prope_kvwrite dsa_indexer_scores dsa_radix_topk gqa_sparse_decode_256_split_s1",
-        ""
-    );
-    check_run!(
-        h_full.env,
-        h_full.run_mtp_forward(1, 140),
-        "w4a16_gemv_slm q8_g128_linear_f16 qknorm_prope_kvwrite dsa_indexer_scores gqa_sparse_decode_256_split_s1 moe_mxfp4_up_relu2",
-        ""
-    );
-    check_run!(
-        h_full.env,
-        h_full.run_mtp_forward(4, 141),
-        "w4a16_dpas_verify_slm q8_g128_linear_f16_verify qknorm_prope_kvwrite gqa_sparse_decode_256_split_s1 moe_mxfp4_up_relu2_grouped",
-        ""
-    );
-    assert_strict_boundaries!(
-        h_full.env,
-        h_full.ws_arena,
-        h_full.ws.d_streams,
-        h_full.run(1, 0),
-        ""
-    );
-
-    let mut h_cons = CompiledWideResHarness::open_with_precision(
-        64,
-        16,
-        4,
-        true,
-        WeightPrecision::W4Conservative,
-    );
-    check_run!(
-        h_cons.env,
-        h_cons.run(1, 0),
-        "w4a16_gemv_slm q8_g128_linear_f16 gdp_step qknorm_prope_kvwrite gqa_decode_256_split_s1",
-        "dsa_indexer_scores"
-    );
-    check_run!(
-        h_cons.env,
-        h_cons.run_mtp_forward(1, 0),
-        "w4a16_gemv_slm q8_g128_linear_f16 qknorm_prope_kvwrite gqa_decode_256_split_s1 moe_mxfp4_up_relu2",
-        ""
-    );
-}
-
-// --- Parallel BF16 -> Q8_0 / W4A16_G128 packer + bounded pipeline offline parity helpers ---
+// --- Parallel BF16 -> Q8_0 packer + bounded pipeline offline parity helpers ---
 
 type PackBf16Fn = fn(
     &[(&[u8], usize)],
@@ -865,51 +717,6 @@ fn check_pipeline_chunked_parity_for(pack_bf16: PackBf16Fn, pack_ref: PackF32Ref
     }
 }
 
-fn check_w4a16_numerical_accuracy(rows: usize, cols: usize, m: usize) {
-    let (raw, w_f32) = synth_bf16_matrix(rows, cols, 77);
-    let (qw_par, sc_par) =
-        pack_bf16_parts_w4a16_parallel(&[(&raw, rows)], cols, 0, cols, rows, cols, 4).unwrap();
-    let (qw_ser, sc_ser) =
-        pack_bf16_parts_w4a16_parallel(&[(&raw, rows)], cols, 0, cols, rows, cols, 1).unwrap();
-    assert_eq!((&qw_par, &sc_par), (&qw_ser, &sc_ser));
-    let w_deq = dequantize_unpack_w4a16_g128(&qw_par, &sc_par, rows, cols).unwrap();
-    let mut dot_w = 0.0f64;
-    let mut n_ref = 0.0f64;
-    let mut n_deq = 0.0f64;
-    for (&a, &b) in w_f32.iter().zip(&w_deq) {
-        dot_w += f64::from(a) * f64::from(b);
-        n_ref += f64::from(a) * f64::from(a);
-        n_deq += f64::from(b) * f64::from(b);
-    }
-    let w_cos = dot_w / (n_ref.sqrt() * n_deq.sqrt());
-    assert!(w_cos > 0.985, "W4A16 weight cosine {w_cos:.5} too low");
-
-    let (_, x_f32) = synth_bf16_matrix(m, cols, 88);
-    let x_f16: Vec<u16> = x_f32.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
-    let y_w4 = ref_gemm_w4a16_g128(&x_f16, &qw_par, &sc_par, m, rows, cols).unwrap();
-    let mut y_ref = vec![0.0f32; m * rows];
-    for rm in 0..m {
-        for rn in 0..rows {
-            let acc: f64 = x_f16[rm * cols..(rm + 1) * cols]
-                .iter()
-                .zip(&w_f32[rn * cols..(rn + 1) * cols])
-                .map(|(&xh, &wv)| f64::from(f16::from_bits(xh).to_f32()) * f64::from(wv))
-                .sum();
-            y_ref[rm * rows + rn] = acc as f32;
-        }
-    }
-    let mut dot_y = 0.0f64;
-    let mut ny_r = 0.0f64;
-    let mut ny_q = 0.0f64;
-    for (&a, &b) in y_ref.iter().zip(&y_w4) {
-        dot_y += f64::from(a) * f64::from(b);
-        ny_r += f64::from(a) * f64::from(a);
-        ny_q += f64::from(b) * f64::from(b);
-    }
-    let y_cos = dot_y / (ny_r.sqrt() * ny_q.sqrt());
-    assert!(y_cos > 0.985, "W4A16 GEMM cosine {y_cos:.5} too low");
-}
-
 fn check_pipeline_depth_and_errors() {
     let (in_flight, max_in_flight) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let mut seen = Vec::new();
@@ -979,38 +786,6 @@ fn bf16_q8_parallel_and_pipeline_match_sequential_reference() {
     );
     check_pipeline_chunked_parity_for(pack_bf16_parts_q8_parallel, quantize_pack_q8_g128);
     assert!(pack_bf16_parts_q8_parallel(&[(&[0u8; 32], 1)], 16, 0, 16, 15, 128, 2).is_err());
-}
-
-#[test]
-fn bf16_w4a16_parallel_pipeline_and_numerical_accuracy_match_reference() {
-    check_bf16_single_parity_for(
-        pack_bf16_parts_w4a16_parallel,
-        quantize_pack_w4a16_g128,
-        16,
-        128,
-        1,
-    );
-    check_bf16_single_parity_for(
-        pack_bf16_parts_w4a16_parallel,
-        quantize_pack_w4a16_g128,
-        48,
-        256,
-        2,
-    );
-    check_bf16_single_parity_for(
-        pack_bf16_parts_w4a16_parallel,
-        quantize_pack_w4a16_g128,
-        160,
-        384,
-        3,
-    );
-    check_bf16_fused_padded_and_split_parity_for(
-        pack_bf16_parts_w4a16_parallel,
-        quantize_pack_w4a16_g128,
-    );
-    check_pipeline_chunked_parity_for(pack_bf16_parts_w4a16_parallel, quantize_pack_w4a16_g128);
-    check_w4a16_numerical_accuracy(64, 256, 4);
-    assert!(pack_bf16_parts_w4a16_parallel(&[(&[0u8; 32], 1)], 16, 0, 16, 15, 128, 2).is_err());
 }
 
 #[test]
@@ -1235,19 +1010,10 @@ fn check_nvme_prefix_roundtrip_and_rejection() {
         wide_residual_max_forget: 0.9,
         kv_quant: KvQuantMode::Q8_0,
     };
-    let (fp, fp_other, fp_w4, fp_cons) = (
-        nemochonk_nvme_fingerprint("sha256-model-a", &dims, WeightPrecision::Q8),
-        nemochonk_nvme_fingerprint("sha256-model-b", &dims, WeightPrecision::Q8),
-        nemochonk_nvme_fingerprint("sha256-model-a", &dims, WeightPrecision::W4),
-        nemochonk_nvme_fingerprint("sha256-model-a", &dims, WeightPrecision::W4Conservative),
+    let (fp, fp_other) = (
+        nemochonk_nvme_fingerprint("sha256-model-a", &dims),
+        nemochonk_nvme_fingerprint("sha256-model-b", &dims),
     );
-    assert_eq!(
-        fp,
-        nemochonk_nvme_fingerprint("sha256-model-a", &dims, WeightPrecision::Auto)
-    );
-    assert_ne!(fp, fp_w4);
-    assert_ne!(fp, fp_cons);
-    assert_ne!(fp_w4, fp_cons);
     assert!(fp.starts_with("nemochonk-v2|"));
     assert_ne!(
         fp,
@@ -1257,7 +1023,6 @@ fn check_nvme_prefix_roundtrip_and_rejection() {
                 kv_quant: KvQuantMode::K8V4,
                 ..dims
             },
-            WeightPrecision::Q8,
         )
     );
     let (sess_a, sess_b, sess_t): (Vec<i32>, Vec<i32>, Vec<i32>) = (
@@ -1303,10 +1068,6 @@ fn check_nvme_prefix_roundtrip_and_rejection() {
     .is_none());
     let wrong_fp = NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, fp_other).unwrap();
     assert!(wrong_fp
-        .find_and_load_segments(&qa, qa.len() - 1, true, |n| dims.segment_lens(n))
-        .is_none());
-    let wrong_dq = NvmeStateCache::open(Some(dir.path()), 1.0, 24.0, fp_w4).unwrap();
-    assert!(wrong_dq
         .find_and_load_segments(&qa, qa.len() - 1, true, |n| dims.segment_lens(n))
         .is_none());
 
@@ -1485,104 +1246,11 @@ fn estimate_dense_bytes_increases_with_mtp() {
     let (cfg_no, dims_no) = test_wide_dims(false);
     let (cfg_yes, dims_yes) = test_wide_dims(true);
     let (b_no, b_yes) = (
-        estimate_dense_bytes(&cfg_no, &dims_no, WeightPrecision::Q8),
-        estimate_dense_bytes(&cfg_yes, &dims_yes, WeightPrecision::Q8),
+        estimate_dense_bytes(&cfg_no, &dims_no),
+        estimate_dense_bytes(&cfg_yes, &dims_yes),
     );
     assert!(b_no > 0);
     assert!(b_yes > b_no);
-}
-
-#[test]
-fn nemochonk_w4a16_dense_budget_expands_hot_cap_and_respects_alignment() {
-    assert_eq!(
-        dense_proj_quant(
-            WeightPrecision::W4,
-            ProjectionSensitivityRole::LargeMatmul,
-            3072,
-            64
-        ),
-        WeightQuant::Q8G128
-    );
-    assert_eq!(
-        dense_proj_quant(
-            WeightPrecision::W4,
-            ProjectionSensitivityRole::Indexer,
-            512,
-            3072
-        ),
-        WeightQuant::Q8G128
-    );
-    assert_eq!(
-        dense_proj_quant(
-            WeightPrecision::W4Conservative,
-            ProjectionSensitivityRole::SensitiveGating,
-            768,
-            3072
-        ),
-        WeightQuant::Q8G128
-    );
-    assert_eq!(
-        dense_proj_quant(
-            WeightPrecision::W4,
-            ProjectionSensitivityRole::SensitiveGating,
-            768,
-            3072
-        ),
-        WeightQuant::W4A16G128
-    );
-    assert_eq!(
-        dense_proj_quant(
-            WeightPrecision::Auto,
-            ProjectionSensitivityRole::LargeMatmul,
-            3072,
-            3072
-        ),
-        WeightQuant::Q8G128
-    );
-    assert!(format_wide_res_weight_precision(WeightPrecision::Auto).contains("[online RTN:"));
-    assert!(format_wide_res_weight_precision(WeightPrecision::W4).contains("W4A16_G128"));
-    assert!(
-        format_wide_res_weight_precision(WeightPrecision::W4Conservative).contains("conservative")
-    );
-
-    let (cfg, dims) = test_nano_scale_dims();
-    let b_q8 = estimate_dense_bytes(&cfg, &dims, WeightPrecision::Q8);
-    let b_cons = estimate_dense_bytes(&cfg, &dims, WeightPrecision::W4Conservative);
-    let b_w4 = estimate_dense_bytes(&cfg, &dims, WeightPrecision::W4);
-    assert!(b_w4 < b_cons);
-    assert!(b_cons < b_q8);
-    assert!(b_q8 - b_w4 > 1_500 * 1024 * 1024);
-
-    let opts = CompiledLoadOptions {
-        vram_cap_bytes: Some(15_744 * 1024 * 1024),
-        ..CompiledLoadOptions::default()
-    };
-    let non_dense_fixed = 1_237 * 1024 * 1024u64;
-    let slot_bytes = (dims.num_moe * dims.expert_lens().total_bytes()) as u64;
-    let (_, hot_q8) = plan_wide_res_vram_budget(
-        16 * 1024 * 1024 * 1024,
-        non_dense_fixed + b_q8 as u64,
-        slot_bytes,
-        dims.num_experts,
-        &opts,
-    );
-    let (_, hot_cons) = plan_wide_res_vram_budget(
-        16 * 1024 * 1024 * 1024,
-        non_dense_fixed + b_cons as u64,
-        slot_bytes,
-        dims.num_experts,
-        &opts,
-    );
-    let (_, hot_w4) = plan_wide_res_vram_budget(
-        16 * 1024 * 1024 * 1024,
-        non_dense_fixed + b_w4 as u64,
-        slot_bytes,
-        dims.num_experts,
-        &opts,
-    );
-    assert!(hot_cons > hot_q8);
-    assert!(hot_w4 > hot_cons);
-    assert!(hot_w4 - hot_q8 >= 15);
 }
 
 struct MtpOfflineSpecSim {

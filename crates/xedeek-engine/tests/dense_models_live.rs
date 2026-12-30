@@ -6,7 +6,6 @@ use common::{
     has_hf_dir, require_hf_pair, run_generate_greedy, run_generate_sync, temp07_sampling,
     test_model_path, tok_s, QWEN38_REASONING_PROMPT as QWEN38_PROMPT,
 };
-use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_engine::compiled::CompiledLoadOptions;
 use xedeek_engine::policy::AdaptiveKMode;
@@ -29,7 +28,6 @@ fn qwen3_8b_dflash2_64tok_parity_and_temp07_live() {
         return;
     };
     let opts = CompiledLoadOptions {
-        weight_precision: WeightPrecision::W4,
         max_ctx: 2048,
         prefill_chunk_m: 512,
         kv_cache_dir: None,
@@ -82,7 +80,6 @@ fn verify_14b_eagle3_kv_mode(kv_quant: KvQuantMode, label: &str) {
     ));
     let _ = std::fs::remove_dir_all(&cache_dir);
     let opts = CompiledLoadOptions {
-        weight_precision: WeightPrecision::W4,
         max_ctx: 2048,
         prefill_chunk_m: 512,
         kv_quant,
@@ -181,7 +178,6 @@ fn qwen38_27b_dflash2_64tok_parity_and_pp512_live() {
     };
     let draft_32k_path = test_model_path("qwen3.8-27b-dflash2-32k");
     let opts = CompiledLoadOptions {
-        weight_precision: WeightPrecision::W4,
         max_ctx: 2048,
         prefill_chunk_m: 256,
         ..Default::default()
@@ -237,7 +233,7 @@ fn qwen38_27b_dflash2_64tok_parity_and_pp512_live() {
 
 #[test]
 #[ignore = "requires Qwen3-0.6B BF16 and an Intel GPU with the FP16 kernel pack"]
-fn qwen3_0_6b_q8_matches_f16_live() {
+fn qwen3_0_6b_native_f16_parity_live() {
     // Official Qwen3 template with thinking disabled. "What is the capital of France?"
     let prompt = [
         151644, 872, 198, 3838, 374, 279, 6722, 315, 9625, 30, 151645, 198, 151644, 77091, 198,
@@ -245,28 +241,13 @@ fn qwen3_0_6b_q8_matches_f16_live() {
     ];
     // "The capital of France is **Paris**.<|im_end|>"
     let expected = [785, 6722, 315, 9625, 374, 3070, 59604, 334, 13, 151645];
-    let run = |weight_precision| {
-        let opts = CompiledLoadOptions {
-            weight_precision,
-            max_ctx: 128,
-            ..Default::default()
-        };
-        CompiledRunner::load(test_model_path("qwen3-0.6b"), &opts)
-            .unwrap()
-            .forward_greedy_parity(&prompt, expected.len())
-            .unwrap()
+    let opts = CompiledLoadOptions {
+        max_ctx: 128,
+        ..Default::default()
     };
-    let native = run(WeightPrecision::Native);
-    let q8 = run(WeightPrecision::Q8);
-    let dot = |a: &[f32], b: &[f32]| {
-        a.iter()
-            .zip(b)
-            .map(|(x, y)| f64::from(*x) * f64::from(*y))
-            .sum::<f64>()
-    };
-    let (a, b) = (&native.prefill_last_logits, &q8.prefill_last_logits);
-    let cosine = dot(a, b) / (dot(a, a) * dot(b, b)).sqrt();
+    let native = CompiledRunner::load(test_model_path("qwen3-0.6b"), &opts)
+        .unwrap()
+        .forward_greedy_parity(&prompt, expected.len())
+        .unwrap();
     assert_eq!(native.generated_ids, expected);
-    assert_eq!(q8.generated_ids, expected);
-    assert!(cosine > 0.98, "Q8 vs native FP16 prefill cosine {cosine}");
 }

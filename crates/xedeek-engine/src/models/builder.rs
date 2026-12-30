@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use xedeek_core::arch::{EngineRoute, ModelPlan};
-use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{
     DcBoxConfig, DraftSupport, EffectiveCapabilities, ModelConfig, ModelSpec, TensorDType,
@@ -153,7 +152,7 @@ impl<'a> EngineBuilder<'a> {
             )));
         };
         let caps = plan.effective_capabilities(route);
-        let raw_draft = resolve_effective_draft_path_for_caps(cfg.spec, caps.draft_support);
+        let raw_draft = resolve_effective_draft_path(cfg.spec);
         validate_draft(
             cfg.model_id,
             family.display_name(),
@@ -178,12 +177,10 @@ impl<'a> EngineBuilder<'a> {
             vram_cap,
         );
         warn_ignored_spec_options(cfg.model_id, family.as_str(), caps, cfg.spec);
-        let wp = effective_weight_precision(cfg.spec);
-        xedeek_model_io::precision::validate_precision(family, wp)?;
         let opts = build_compiled_options(
             cfg,
             caps,
-            (ple_quant, kv_quant, wp),
+            (ple_quant, kv_quant),
             (kv_cache_dir, zero_host_kv, cpu_threads),
             (vram_cap, draft_reserve, draft.is_some()),
             spec_cfg,
@@ -233,27 +230,6 @@ pub fn resolve_effective_draft_path(spec: &ModelSpec) -> Option<&Path> {
         .then(|| normalize_optional_path(spec.draft_model.as_deref()).unwrap_or(&spec.model))
 }
 
-/// Resolves the effective draft path given model-plan `draft_support`.
-///
-/// Families with [`DraftSupport::EmbeddedMtp`] (such as NemoChonk) run their embedded MTP
-/// drafter by default under `weight_precision=auto` unless explicitly disabled or forced to
-/// `native`, whereas [`DraftSupport::EmbeddedMtpOnly`] (Qwen4) remains gated behind explicit
-/// `w4`/`w4-conservative` or `spec_enabled=true`.
-fn resolve_effective_draft_path_for_caps(
-    spec: &ModelSpec,
-    draft_support: DraftSupport,
-) -> Option<&Path> {
-    if let Some(dp) = resolve_effective_draft_path(spec) {
-        return Some(dp);
-    }
-    (draft_support == DraftSupport::EmbeddedMtp
-        && spec.spec_enabled.is_none()
-        && spec.draft_model.is_none()
-        && spec.weight_precision != Some(WeightPrecision::Native)
-        && has_available_draft(&spec.model, None))
-    .then_some(spec.model.as_path())
-}
-
 /// Resolves whether speculative decoding will be active after applying the static roofline gate.
 #[must_use]
 pub fn effective_spec_enabled(
@@ -263,17 +239,10 @@ pub fn effective_spec_enabled(
     manifest: Option<&HfDirManifest>,
     gpu_fingerprint_probe: impl FnOnce() -> Option<(String, String)>,
 ) -> bool {
+    let raw_draft = resolve_effective_draft_path(spec);
     let Some(m) = manifest else {
-        return resolve_effective_draft_path(spec).is_some();
+        return raw_draft.is_some();
     };
-    let draft_support = ModelPlan::from_config(&m.config)
-        .ok()
-        .and_then(|plan| {
-            let route = EngineRoute::from_plan(&plan)?;
-            Some(plan.effective_capabilities(route).draft_support)
-        })
-        .unwrap_or(DraftSupport::None);
-    let raw_draft = resolve_effective_draft_path_for_caps(spec, draft_support);
     let vram_cap = resolve_vram_cap_bytes(spec, xdg, Some(Box::new(gpu_fingerprint_probe)));
     resolve_gated_draft(
         model_id,
@@ -499,15 +468,10 @@ fn resolve_gated_draft<'a>(
             normalize_optional_path(spec.draft_model.as_deref()),
         )
     });
-    let weight_dtype = match spec.weight_precision {
-        Some(WeightPrecision::Q8) => Some(TensorDType::Q8_0),
-        Some(WeightPrecision::W4 | WeightPrecision::W4Conservative) => Some(TensorDType::W4A16G128),
-        Some(WeightPrecision::Auto | WeightPrecision::Native) | None => manifest_gu_dtype,
-    };
     let gated = gate_draft_by_roofline(
         model_id,
         cfg,
-        weight_dtype,
+        manifest_gu_dtype,
         spec,
         effective_draft,
         raw_reserve,
@@ -596,13 +560,6 @@ fn effective_single_ccd_cpu_threads(
     }
 }
 
-const fn effective_weight_precision(spec: &ModelSpec) -> WeightPrecision {
-    match spec.weight_precision {
-        Some(wp) => wp,
-        None => WeightPrecision::Auto,
-    }
-}
-
 fn parse_quant_modes(spec: &ModelSpec) -> Result<(PleRamQuant, KvQuantMode), EngineError> {
     let ple = match spec.ple_quant.as_deref() {
         Some(raw) => PleRamQuant::parse(raw)
@@ -618,7 +575,7 @@ fn parse_quant_modes(spec: &ModelSpec) -> Result<(PleRamQuant, KvQuantMode), Eng
 fn build_compiled_options(
     cfg: EngineBuildConfig<'_>,
     caps: EffectiveCapabilities,
-    (ple_quant, kv_quant, weight_precision): (PleRamQuant, KvQuantMode, WeightPrecision),
+    (ple_quant, kv_quant): (PleRamQuant, KvQuantMode),
     (kv_cache_dir, zero_host_kv, base_threads): (Option<PathBuf>, bool, usize),
     (vram_cap_bytes, draft_reserve, load_mtp): (Option<u64>, u64, bool),
     spec_cfg: SpecDecodeConfig,
@@ -636,7 +593,6 @@ fn build_compiled_options(
         kernels_dir: xedeek_gpu::resolve_kernels_path(),
         max_ctx: cfg.spec.max_ctx.unwrap_or(4096),
         prefill_chunk_m: caps.default_prefill_chunk_m,
-        weight_precision,
         max_batch_size: cfg
             .spec
             .max_batch_size
@@ -703,7 +659,7 @@ fn load_sniffed_fallback(
     let opts = build_compiled_options(
         cfg,
         caps,
-        (ple, kv, effective_weight_precision(cfg.spec)),
+        (ple, kv),
         (kv_dir, zero_host, threads),
         (
             resolve_vram_cap_bytes(cfg.spec, cfg.xdg, gpu_probe),
@@ -1063,25 +1019,10 @@ mod tests {
         assert!(validate_zero_host_kv("m", "NemoChonk", nc_caps, true, Some(dir)).is_err());
         assert!(validate_zero_host_kv("m", "FlashNext", fn_caps, true, None).is_err());
         assert!(validate_zero_host_kv("m", "NemoChonk", nc_caps, false, None).is_ok());
-
-        let unset = ModelSpec::new("/models/m.gguf");
-        assert_eq!(effective_weight_precision(&unset), WeightPrecision::Auto);
-        let mut explicit_w4 = unset.clone();
-        explicit_w4.weight_precision = Some(WeightPrecision::W4);
-        assert_eq!(
-            effective_weight_precision(&explicit_w4),
-            WeightPrecision::W4
-        );
-        let mut explicit_native = unset;
-        explicit_native.weight_precision = Some(WeightPrecision::Native);
-        assert_eq!(
-            effective_weight_precision(&explicit_native),
-            WeightPrecision::Native
-        );
     }
 
     #[test]
-    fn embedded_mtp_activates_under_auto_for_nemochonk_only() {
+    fn embedded_mtp_activates_natively_by_default_and_respects_spec_enabled_false() {
         let dir = tempfile::tempdir().unwrap();
         let hdr =
             br#"{"mtp_layers.0.gate.weight":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}}"#;
@@ -1091,27 +1032,10 @@ mod tests {
         std::fs::write(dir.path().join("model.safetensors"), bytes).unwrap();
 
         let auto_spec = ModelSpec::new(dir.path());
-        assert_eq!(
-            resolve_effective_draft_path_for_caps(&auto_spec, DraftSupport::EmbeddedMtp),
-            Some(dir.path())
-        );
-        assert_eq!(
-            resolve_effective_draft_path_for_caps(&auto_spec, DraftSupport::EmbeddedMtpOnly),
-            None
-        );
+        assert_eq!(resolve_effective_draft_path(&auto_spec), Some(dir.path()));
 
-        let mut explicit_off = auto_spec.clone();
+        let mut explicit_off = auto_spec;
         explicit_off.spec_enabled = Some(false);
-        assert_eq!(
-            resolve_effective_draft_path_for_caps(&explicit_off, DraftSupport::EmbeddedMtp),
-            None
-        );
-
-        let mut native_spec = auto_spec;
-        native_spec.weight_precision = Some(WeightPrecision::Native);
-        assert_eq!(
-            resolve_effective_draft_path_for_caps(&native_spec, DraftSupport::EmbeddedMtp),
-            None
-        );
+        assert_eq!(resolve_effective_draft_path(&explicit_off), None);
     }
 }

@@ -22,7 +22,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use xedeek_core::arch::{AttnWindow, LayerPlan, ResidualSpec, ScheduleSpec, TokenMixerSpec};
-use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{AttnGateType, ModelConfig};
 use xedeek_gpu::{
@@ -195,8 +194,6 @@ pub struct CompiledLoadOptions {
     pub max_ctx: usize,
     /// Maximum prompt tokens processed per prefill chunk (`1..=512`).
     pub prefill_chunk_m: usize,
-    /// Weight precision policy (`auto`, `native`, `q8`, `w4`, or `w4-conservative`).
-    pub weight_precision: WeightPrecision,
     /// Maximum concurrent continuous-batching slots (`1..=8`, clamped to `4` for GDN, `1` for WideResidual).
     pub max_batch_size: usize,
     /// KV cache quantization format (`Q8_0`, `Q4_0`, or `K8V4`).
@@ -264,7 +261,7 @@ pub struct CompiledLoadOptions {
 impl Default for CompiledLoadOptions {
     fn default() -> Self {
         args!(Self; kernels_dir: xedeek_gpu::resolve_kernels_path(), max_ctx: 16_384, prefill_chunk_m: COMPILED_PREFILL_CHUNK_M,
-            weight_precision: WeightPrecision::Auto, max_batch_size: 1, kv_quant: KvQuantMode::Q8_0, kv_cache_dir: None,
+            max_batch_size: 1, kv_quant: KvQuantMode::Q8_0, kv_cache_dir: None,
             kv_cache_disk_gb: DEFAULT_NVME_CACHE_DISK_GB, kv_cache_ttl_hours: DEFAULT_NVME_CACHE_TTL_HOURS, hot_order_cache_dir: None,
             hot_experts_per_layer: None, vram_cap_bytes: None, vram_headroom_bytes: DEFAULT_VRAM_HEADROOM_BYTES,
             vram_extra_reserve_bytes: 0, enable_eplb: true, cpu_threads: 0, rewind_keep: RewindKeepConfig::default(), dc_box: None,
@@ -1023,7 +1020,6 @@ pub(crate) struct CompiledSpecState {
 pub struct CompiledEngine {
     pub(crate) model_name: String,
     pub(crate) model_dir: PathBuf,
-    pub(crate) weight_precision: WeightPrecision,
     pub(crate) effective_weight_precision: String,
     pub(crate) weight_label: &'static str,
     pub(crate) hf_fingerprint: String,

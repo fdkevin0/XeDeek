@@ -728,7 +728,6 @@ async fn spec_enabled_toggle_propagates_to_runner_and_status() {
     let mut reg = ModelRegistry::new();
     let mut with_draft = ModelSpec::new("a");
     with_draft.draft_model = Some("a-draft".into());
-    with_draft.weight_precision = Some(xedeek_core::model_registry::WeightPrecision::W4);
     reg.insert("model-with-draft", with_draft).unwrap();
     let mut spec_disabled = ModelSpec::new("c");
     spec_disabled.draft_model = Some("c-draft".into());
@@ -803,22 +802,8 @@ async fn spec_enabled_toggle_propagates_to_runner_and_status() {
     );
 
     let g0 = uds_load_gen(&sock, r#"{"model_id":"model-no-draft"}"#).await;
-    let g1 = uds_load_gen(
-        &sock,
-        r#"{"model_id":"model-no-draft","weight_precision":"auto"}"#,
-    )
-    .await;
-    let g2 = uds_load_gen(
-        &sock,
-        r#"{"model_id":"model-no-draft","weight_precision":"native"}"#,
-    )
-    .await;
-    let g3 = uds_load_gen(
-        &sock,
-        r#"{"model_id":"model-no-draft","weight_precision":"w4"}"#,
-    )
-    .await;
-    assert_eq!((g0, g1, g2, g3), (6, 6, 7, 8));
+    let g1 = uds_load_gen(&sock, r#"{"model_id":"model-no-draft"}"#).await;
+    assert_eq!((g0, g1), (6, 6));
 
     daemon.trigger_shutdown();
     actor.await.unwrap();

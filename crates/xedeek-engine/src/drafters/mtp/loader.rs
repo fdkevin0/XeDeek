@@ -3,14 +3,14 @@
 
 use std::path::Path;
 
-use bytemuck::cast_slice;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_gpu::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
 use xedeek_model_io::{
     dir_has_embedded_mtp, extract_pruned_lm_head_from_hf, load_embedded_mtp_manifest_and_vocab,
-    load_moe_experts_layer, probe_expert_dtypes, should_offload_embedded_mtp_experts,
-    CheckpointSource, HfDynamicHcMeta, MoeQuantMode, SafetensorsLoader,
+    load_moe_experts_layer, loader_has_prequant, probe_expert_dtypes,
+    should_offload_embedded_mtp_experts, CheckpointSource, HfDynamicHcMeta, MoeQuantMode,
+    SafetensorsLoader,
 };
 
 use crate::arena_upload::{define_arena_workspace, run_two_pass, ArenaLayout, WeightPass};
@@ -37,7 +37,7 @@ pub(crate) const MTP_MAX_M: usize = MAX_VERIFY_M;
 pub(crate) const MTP_MAX_LOCAL_KV_CTX: usize = 16_384;
 const DEFAULT_MTP_PRUNED_VOCAB: usize = 32_768;
 const DEFAULT_MTP_CJK_RATIO: f64 = 1.0 / 3.0;
-const W4_DT: TensorDType = TensorDType::W4A16G128;
+const DENSE_FB_DT: TensorDType = TensorDType::Q8_0;
 
 #[inline]
 pub(crate) const fn effective_mtp_kv_ctx(model_max_ctx: usize) -> usize {
@@ -176,8 +176,13 @@ fn load_mtp_dhc_pass(
                 .and_then(|(_, _, i)| (i.shape.len() == 2).then(|| i.shape[ax]))
         })
         .ok_or_else(|| EngineError::Runtime(format!("missing 2D DHC down weight for {pfx}")))?;
+    let dhc_dt = if loader_has_prequant(ld, &format!("{pfx}.input_mix_weight_down")) {
+        TensorDType::W4A16G128
+    } else {
+        DENSE_FB_DT
+    };
     let meta = HfDynamicHcMeta {
-        dtype: W4_DT,
+        dtype: dhc_dt,
         lowrank: lr,
         up_k_pad: lr.next_multiple_of(128),
         has_inject,
@@ -198,7 +203,7 @@ fn load_mtp_layer_pass(
         p.loader()?,
         p.fp8_block(),
     );
-    let shared_expert = load_shared_expert_pass(p, cfg, W4_DT)?;
+    let shared_expert = load_shared_expert_pass(p, cfg, DENSE_FB_DT)?;
     let attn_hc = HcLayerWeights {
         dhc: load_mtp_dhc_pass(p, "attn_hyper_connection", true, h)?,
         ..Default::default()
@@ -207,7 +212,7 @@ fn load_mtp_layer_pass(
         dhc: load_mtp_dhc_pass(p, "mlp_hyper_connection", true, h)?,
         ..Default::default()
     };
-    let qsa = load_qsa_layer_pass(p, cfg, (W4_DT, fp8), 0, false)?;
+    let qsa = load_qsa_layer_pass(p, cfg, (DENSE_FB_DT, fp8), 0, false)?;
     let rb = "mlp.gate.e_score_correction_bias";
     let (router_w, router_bias) = (
         p.f16("mlp.gate.weight", ne * h)?,
@@ -265,7 +270,7 @@ fn load_mtp_weights_pass(
     cfg: &ModelConfig,
     moe_quants: [ExpertQuant; 2],
     gpu_experts: bool,
-    (lm_dir, active_vocab, vmap_u32): (&Path, usize, &[u32]),
+    (lm_dir, lm_q, active_vocab, vmap_u32): (&Path, WeightQuant, usize, &[u32]),
 ) -> Result<MtpDeviceWeights, EngineError> {
     let (h, fp8) = (cfg.hidden_size as usize, p.fp8_block());
     let pre_fc_norm = [
@@ -273,14 +278,13 @@ fn load_mtp_weights_pass(
         p.norm("mtp.pre_fc_norm_hidden.weight", true, 4 * h)?,
     ];
     let fc = [
-        p.linear_probed("mtp.fc_embedding", W4_DT, h, h)?,
-        p.linear_probed("mtp.fc_hidden", W4_DT, h, h)?,
+        p.linear_probed("mtp.fc_embedding", DENSE_FB_DT, h, h)?,
+        p.linear_probed("mtp.fc_hidden", DENSE_FB_DT, h, h)?,
     ];
     let final_dhc = load_mtp_dhc_pass(p, "mtp.hyper_connection_mixer", false, h)?;
-    let w4_q = WeightQuant::W4A16G128;
     let (aw, as_) = (
-        p.step_alloc(w4_q.qweight_bytes(active_vocab, h))?,
-        p.step_alloc(w4_q.scale_bytes(active_vocab, h))?,
+        p.step_alloc(lm_q.qweight_bytes(active_vocab, h))?,
+        p.step_alloc(lm_q.scale_bytes(active_vocab, h))?,
     );
     let (w, s) = if p.is_upload() {
         let rows: Vec<u32> = if vmap_u32.is_empty() {
@@ -288,16 +292,16 @@ fn load_mtp_weights_pass(
         } else {
             vmap_u32.to_vec()
         };
-        let (qw, sc) = extract_pruned_lm_head_from_hf(lm_dir, &rows, fp8)?;
+        let pk = extract_pruned_lm_head_from_hf(lm_dir, &rows, fp8)?;
         (
-            p.upload_alloc(aw, cast_slice(&qw))?,
-            p.upload_alloc(as_, cast_slice(&sc))?,
+            p.upload_alloc(aw, pk.qweight_bytes())?,
+            p.upload_alloc(as_, pk.scale_bytes())?,
         )
     } else {
         (DevSlice::null(), DevSlice::null())
     };
     let lm_head = LinearWeight {
-        quant: w4_q,
+        quant: lm_q,
         w,
         s,
         global_scale: 1.0,
@@ -371,6 +375,12 @@ pub(crate) fn load_mtp_hf_dir(
         || ld.has("lm_head.weight")
         || ld.has("lm_head.qweight");
     let lm_dir = if has_lm { mtp_dir } else { target_dir };
+    let lm_q = if SafetensorsLoader::open(lm_dir).is_ok_and(|l| loader_has_prequant(&l, "lm_head"))
+    {
+        WeightQuant::W4A16G128
+    } else {
+        WeightQuant::Q8G128
+    };
     let gpu_experts = !should_offload_embedded_mtp_experts(target_cfg);
     let source = CheckpointSource::Safetensors(ld);
     let mut tp = run_two_pass(ctx, list, DeviceArena::new(), Some(&source), fp8, |p| {
@@ -379,7 +389,7 @@ pub(crate) fn load_mtp_hf_dir(
             &cfg,
             moe_quants,
             gpu_experts,
-            (lm_dir, active_vocab, &vmap_u32),
+            (lm_dir, lm_q, active_vocab, &vmap_u32),
         )
     })?;
     let w_vram = tp.arena.total_reserved_bytes() as u64;

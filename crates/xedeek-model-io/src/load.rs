@@ -16,17 +16,15 @@ use xedeek_core::quant::w4a16_g32_asym::dequantize_unpack_w4a16_g32_asym;
 use xedeek_core::TensorDType;
 
 use crate::prequant::{
-    deinterleave_nvfp4_q_gate, deinterleave_w4a16_q_gate, load_linear_as_w4a16, load_nvfp4_matrix,
-    load_prequant_matrix, loader_has_mxfp8, loader_has_nvfp4, loader_has_prequant, MoeQuantMode,
-    PackedMatrix, PackedNvfp4Matrix,
+    deinterleave_nvfp4_q_gate, deinterleave_w4a16_q_gate, load_nvfp4_matrix, load_prequant_matrix,
+    loader_has_mxfp8, loader_has_nvfp4, loader_has_prequant, MoeQuantMode, PackedMatrix,
+    PackedNvfp4Matrix,
 };
 use crate::quant_ext::{
     align_up_u64, bf16_bytes_to_f16_bytes, dequant_fp8_block_generic, dequantize_mxfp8_e4m3_ue8m0,
-    fp8_e4m3fn_lut, gather_w4a16_rows, interleave_gate_up, interleave_w3a16_gate_up,
-    interleave_w4a16_gate_up, pack_real_ple_meta, parse_fp8_block_size, quantize_pack_q8_g128,
-    quantize_pack_q8_g128_bf16, quantize_pack_q8_g128_mxfp8, quantize_pack_w3a16_g64_mse15,
-    quantize_pack_w4a16_g128, quantize_pack_w4a16_g128_bf16, quantize_pack_w4a16_g128_mxfp8,
-    unpack_q8_g128,
+    fp8_e4m3fn_lut, gather_w4a16_rows, interleave_w3a16_gate_up, interleave_w4a16_gate_up,
+    pack_real_ple_meta, parse_fp8_block_size, quantize_pack_q8_g128, quantize_pack_q8_g128_bf16,
+    quantize_pack_q8_g128_mxfp8, unpack_q8_g128,
 };
 use crate::safetensors::SafetensorsLoader;
 use crate::HfError;
@@ -519,7 +517,7 @@ fn load_linear_or_fp8_f32(
     prefix: &str,
 ) -> Result<(Vec<usize>, Vec<f32>), HfError> {
     if loader_has_prequant(loader, prefix) {
-        let m = load_linear_as_w4a16(loader, prefix)?;
+        let m = load_prequant_matrix(loader, prefix, TensorDType::W4A16G128)?;
         let vals = dequantize_unpack_w4a16_g128(&m.qw, &m.sc, m.rows, m.cols)?;
         return Ok((vec![m.rows, m.cols], vals));
     }
@@ -542,20 +540,24 @@ where
         return Ok(PackedLinear::from_nvfp4(load_nvfp4_matrix(loader, prefix)?));
     }
     if allow_prequant && loader_has_prequant(loader, prefix) {
-        return Ok(PackedLinear::from_w4(load_linear_as_w4a16(loader, prefix)?));
+        return Ok(PackedLinear::from_w4(load_prequant_matrix(
+            loader,
+            prefix,
+            TensorDType::W4A16G128,
+        )?));
     }
     if loader_has_mxfp8(loader, prefix) {
         let target = resolve_mxfp8_target(fallback_dtype);
         let (w_sh, w_raw) = loader.load_u8(&format!("{prefix}.weight"))?;
         let (_, s_raw) = loader.load_u8(&format!("{prefix}.weight_scale"))?;
-        if matches!(target, TensorDType::W4A16G128 | TensorDType::Q8_0) {
-            return pack_linear_pair(
-                w_sh[0],
-                w_sh[1],
-                target,
-                || quantize_pack_w4a16_g128_mxfp8(&w_raw, &s_raw, w_sh[0], w_sh[1]),
-                || quantize_pack_q8_g128_mxfp8(&w_raw, &s_raw, w_sh[0], w_sh[1]),
-            );
+        if target == TensorDType::Q8_0 {
+            let (qw, sc) = quantize_pack_q8_g128_mxfp8(&w_raw, &s_raw, w_sh[0], w_sh[1])?;
+            return Ok(PackedLinear::Q8 {
+                rows: w_sh[0],
+                cols: w_sh[1],
+                qw,
+                sc,
+            });
         }
         let w_f32 = dequantize_mxfp8_e4m3_ue8m0(&w_raw, &s_raw, w_sh[0], w_sh[1])?;
         return pack_f32_linear(&w_f32, w_sh[0], w_sh[1], target);
@@ -576,17 +578,11 @@ where
     }
     if !has_fp8_scale && loader.has(&w_key) {
         let (_, _, info) = loader.tensor_info(&w_key)?;
-        if info.dtype == "BF16"
-            && info.shape.len() == 2
-            && matches!(fallback_dtype, TensorDType::W4A16G128 | TensorDType::Q8_0)
-        {
+        if info.dtype == "BF16" && info.shape.len() == 2 && fallback_dtype == TensorDType::Q8_0 {
             let (raw_info, raw_bf16) = loader.load_raw_bytes(&w_key)?;
-            return pack_bf16_linear(
-                &raw_bf16,
-                raw_info.shape[0],
-                raw_info.shape[1],
-                fallback_dtype,
-            );
+            let (rows, cols) = (raw_info.shape[0], raw_info.shape[1]);
+            let (qw, sc) = quantize_pack_q8_g128_bf16(&raw_bf16, rows, cols)?;
+            return Ok(PackedLinear::Q8 { rows, cols, qw, sc });
         }
     }
     let (shape, w_f32) = load_fallback(loader, prefix)?;
@@ -632,70 +628,35 @@ pub fn load_linear(
     })
 }
 
-fn pack_linear_pair(
-    rows: usize,
-    cols: usize,
-    dtype: TensorDType,
-    pack_w4: impl FnOnce() -> Result<(Vec<u32>, Vec<u16>), HfError>,
-    pack_q8: impl FnOnce() -> Result<(Vec<u32>, Vec<u16>), HfError>,
-) -> Result<PackedLinear, HfError> {
-    match dtype {
-        TensorDType::W4A16G128 => {
-            let (qw, sc) = pack_w4()?;
-            Ok(PackedLinear::W4a16 { rows, cols, qw, sc })
-        }
-        TensorDType::Q8_0 => {
-            let (qw, sc) = pack_q8()?;
-            Ok(PackedLinear::Q8 { rows, cols, qw, sc })
-        }
-        other => Err(HfError::UnsupportedDtype(format!(
-            "unsupported dense linear target dtype {other:?}"
-        ))),
-    }
-}
-
-pub(crate) fn pack_bf16_linear(
-    raw_bf16: &[u8],
-    rows: usize,
-    cols: usize,
-    dtype: TensorDType,
-) -> Result<PackedLinear, HfError> {
-    pack_linear_pair(
-        rows,
-        cols,
-        dtype,
-        || quantize_pack_w4a16_g128_bf16(raw_bf16, rows, cols),
-        || quantize_pack_q8_g128_bf16(raw_bf16, rows, cols),
-    )
-}
-
-/// Packs a row-major FP32 matrix into `F16`, `W4A16G128` or `Q8_0`.
+/// Packs a row-major FP32 matrix into `F16` or `Q8_0`.
 pub fn pack_f32_linear(
     w_f32: &[f32],
     rows: usize,
     cols: usize,
     dtype: TensorDType,
 ) -> Result<PackedLinear, HfError> {
-    if dtype == TensorDType::F16 {
-        if rows == 0 || cols == 0 || rows.checked_mul(cols) != Some(w_f32.len()) {
-            return Err(HfError::InvalidShape(format!(
-                "invalid FP16 matrix [{rows}, {cols}] for {} elements",
-                w_f32.len()
-            )));
+    match dtype {
+        TensorDType::F16 => {
+            if rows == 0 || cols == 0 || rows.checked_mul(cols) != Some(w_f32.len()) {
+                return Err(HfError::InvalidShape(format!(
+                    "invalid FP16 matrix [{rows}, {cols}] for {} elements",
+                    w_f32.len()
+                )));
+            }
+            Ok(PackedLinear::F16 {
+                rows,
+                cols,
+                weights: par_map_to_f16_bytes(w_f32, |&v| v),
+            })
         }
-        return Ok(PackedLinear::F16 {
-            rows,
-            cols,
-            weights: par_map_to_f16_bytes(w_f32, |&v| v),
-        });
+        TensorDType::Q8_0 => {
+            let (qw, sc) = quantize_pack_q8_g128(w_f32, rows, cols)?;
+            Ok(PackedLinear::Q8 { rows, cols, qw, sc })
+        }
+        other => Err(HfError::UnsupportedDtype(format!(
+            "unsupported dense linear target dtype {other:?} (online lossy W4/W3 quantization is not supported)"
+        ))),
     }
-    pack_linear_pair(
-        rows,
-        cols,
-        dtype,
-        || quantize_pack_w4a16_g128(w_f32, rows, cols),
-        || quantize_pack_q8_g128(w_f32, rows, cols),
-    )
 }
 
 /// Loads and fuses three projections (`q_prefix`, `k_prefix`, `v_prefix`) along output rows.
@@ -848,7 +809,7 @@ pub(crate) fn load_deinterleaved_q_gate_inner(
         return Ok((PackedLinear::from_nvfp4(q), PackedLinear::from_nvfp4(g)));
     }
     if loader_has_prequant(loader, prefix) {
-        let m = load_linear_as_w4a16(loader, prefix)?;
+        let m = load_prequant_matrix(loader, prefix, TensorDType::W4A16G128)?;
         if let Some(exp_h) = expected_hidden.filter(|&h| h != m.cols) {
             return Err(HfError::InvalidShape(format!(
                 "q_proj {prefix} cols {} != expected hidden {exp_h}",
@@ -1065,7 +1026,7 @@ pub(crate) fn par_collect_experts<T: Send>(
     (0..num_experts).into_par_iter().map(f).collect()
 }
 
-/// Loads and packs all `num_experts` routed MoE experts for one layer in parallel via `rayon`.
+/// Loads and repacks all `num_experts` pre-quantized routed MoE experts for one layer in parallel via `rayon`.
 #[expect(
     clippy::too_many_arguments,
     reason = "public MoE expert loader signature used by downstream engine loaders"
@@ -1078,41 +1039,14 @@ pub fn load_moe_experts_layer(
     moe_inter: usize,
     hidden: usize,
     moe_quant: MoeQuantMode,
-    fp8_block: (usize, usize),
+    _fp8_block: (usize, usize),
 ) -> Result<(PackedExpertBank, PackedExpertBank), HfError> {
     let base = format!("{layer_prefix}{layer}.mlp.experts");
-    let (fused_gu_key, fused_dn_key) =
-        (format!("{base}.gate_up_proj"), format!("{base}.down_proj"));
-
-    if loader.has(&fused_gu_key) && loader.has(&fused_dn_key) {
-        let ((_, gu_all), (_, dn_all)) = (
-            loader.load_f32(&fused_gu_key)?,
-            loader.load_f32(&fused_dn_key)?,
-        );
-        let (gu_dt, dn_dt) = (moe_quant.gate_up_dtype(), moe_quant.down_dtype());
-        let (gu_elems, dn_elems, half) = (
-            2 * moe_inter * hidden,
-            hidden * moe_inter,
-            moe_inter * hidden,
-        );
-        let gu_parts = par_collect_experts(num_experts, |e| {
-            let s = &gu_all[e * gu_elems..(e + 1) * gu_elems];
-            let wgu = interleave_gate_up(&s[..half], &s[half..], moe_inter, hidden)?;
-            quantize_moe_f32(&wgu, 2 * moe_inter, hidden, gu_dt)
-        })?;
-        let dn_parts = par_collect_experts(num_experts, |e| {
-            quantize_moe_f32(
-                &dn_all[e * dn_elems..(e + 1) * dn_elems],
-                hidden,
-                moe_inter,
-                dn_dt,
-            )
-        })?;
-        return Ok((
-            assemble_expert_bank_w4_or_w3(gu_parts, num_experts, 2 * moe_inter, hidden, gu_dt),
-            assemble_expert_bank_w4_or_w3(dn_parts, num_experts, hidden, moe_inter, dn_dt),
-        ));
-    }
+    let unsupported = |prefix: &str| {
+        HfError::UnsupportedDtype(format!(
+            "Safetensors MoE expert {prefix} requires pre-quantized NVFP4, AutoRound, or compressed-tensors weights; online lossy W4/W3 quantization is not supported"
+        ))
+    };
 
     let gu_bank = if loader_has_nvfp4(loader, &format!("{base}.0.gate_proj")) {
         let parts = par_collect_experts(num_experts, |e| {
@@ -1129,27 +1063,23 @@ pub fn load_moe_experts_layer(
                 format!("{base}.{e}.gate_proj"),
                 format!("{base}.{e}.up_proj"),
             );
-            if loader_has_prequant(loader, &gp) && loader_has_prequant(loader, &up) {
-                let (gm, um) = (
-                    load_prequant_matrix(loader, &gp, gu_dt)?,
-                    load_prequant_matrix(loader, &up, gu_dt)?,
-                );
-                match gu_dt {
-                    TensorDType::W4A16G128 => {
-                        interleave_w4a16_gate_up(&gm.qw, &gm.sc, &um.qw, &um.sc, moe_inter, hidden)
-                    }
-                    TensorDType::W3A16G64 => {
-                        interleave_w3a16_gate_up(&gm.qw, &gm.sc, &um.qw, &um.sc, moe_inter, hidden)
-                    }
-                    other => Err(HfError::UnsupportedDtype(format!(
-                        "unsupported MoE gate_up dtype {other:?}"
-                    ))),
+            if !loader_has_prequant(loader, &gp) || !loader_has_prequant(loader, &up) {
+                return Err(unsupported(&gp));
+            }
+            let (gm, um) = (
+                load_prequant_matrix(loader, &gp, gu_dt)?,
+                load_prequant_matrix(loader, &up, gu_dt)?,
+            );
+            match gu_dt {
+                TensorDType::W4A16G128 => {
+                    interleave_w4a16_gate_up(&gm.qw, &gm.sc, &um.qw, &um.sc, moe_inter, hidden)
                 }
-            } else {
-                let (_, gw) = load_f32_or_fp8(loader, &gp, Some(fp8_block))?;
-                let (_, uw) = load_f32_or_fp8(loader, &up, Some(fp8_block))?;
-                let wgu = interleave_gate_up(&gw, &uw, moe_inter, hidden)?;
-                quantize_moe_f32(&wgu, 2 * moe_inter, hidden, gu_dt)
+                TensorDType::W3A16G64 => {
+                    interleave_w3a16_gate_up(&gm.qw, &gm.sc, &um.qw, &um.sc, moe_inter, hidden)
+                }
+                other => Err(HfError::UnsupportedDtype(format!(
+                    "unsupported MoE gate_up dtype {other:?}"
+                ))),
             }
         })?;
         assemble_expert_bank_w4_or_w3(parts, num_experts, 2 * moe_inter, hidden, gu_dt)
@@ -1165,33 +1095,16 @@ pub fn load_moe_experts_layer(
         let dn_dt = moe_quant.down_dtype();
         let parts = par_collect_experts(num_experts, |e| {
             let dp = format!("{base}.{e}.down_proj");
-            if loader_has_prequant(loader, &dp) {
-                let dm = load_prequant_matrix(loader, &dp, dn_dt)?;
-                Ok((dm.qw, dm.sc))
-            } else {
-                let (_, dw) = load_f32_or_fp8(loader, &dp, Some(fp8_block))?;
-                quantize_moe_f32(&dw, hidden, moe_inter, dn_dt)
+            if !loader_has_prequant(loader, &dp) {
+                return Err(unsupported(&dp));
             }
+            let dm = load_prequant_matrix(loader, &dp, dn_dt)?;
+            Ok((dm.qw, dm.sc))
         })?;
         assemble_expert_bank_w4_or_w3(parts, num_experts, hidden, moe_inter, dn_dt)
     };
 
     Ok((gu_bank, dn_bank))
-}
-
-fn quantize_moe_f32(
-    w_f32: &[f32],
-    rows: usize,
-    cols: usize,
-    dtype: TensorDType,
-) -> Result<(Vec<u32>, Vec<u16>), HfError> {
-    match dtype {
-        TensorDType::W4A16G128 => quantize_pack_w4a16_g128(w_f32, rows, cols),
-        TensorDType::W3A16G64 => quantize_pack_w3a16_g64_mse15(w_f32, rows, cols),
-        other => Err(HfError::UnsupportedDtype(format!(
-            "unsupported MoE quantization dtype {other:?}"
-        ))),
-    }
 }
 
 pub(crate) fn assemble_expert_bank_nvfp4(
@@ -1420,13 +1333,13 @@ pub fn load_ple_meta(
     )
 }
 
-fn gather_f32_rows_and_pack_w4(
+fn gather_f32_rows_and_pack_q8(
     w_f32: &[f32],
     total_rows: usize,
     cols: usize,
     row_ids: &[u32],
     label: &str,
-) -> Result<(Vec<u32>, Vec<u16>), HfError> {
+) -> Result<PackedLinear, HfError> {
     let mut gathered = Vec::with_capacity(row_ids.len() * cols);
     for &rid in row_ids {
         let r = rid as usize;
@@ -1437,7 +1350,13 @@ fn gather_f32_rows_and_pack_w4(
         }
         gathered.extend_from_slice(&w_f32[r * cols..(r + 1) * cols]);
     }
-    quantize_pack_w4a16_g128(&gathered, row_ids.len(), cols)
+    let (qw, sc) = quantize_pack_q8_g128(&gathered, row_ids.len(), cols)?;
+    Ok(PackedLinear::Q8 {
+        rows: row_ids.len(),
+        cols,
+        qw,
+        sc,
+    })
 }
 
 pub(crate) fn extract_pruned_lm_head_for_key<F>(
@@ -1446,14 +1365,20 @@ pub(crate) fn extract_pruned_lm_head_for_key<F>(
     row_ids: &[u32],
     check_fp8_scale_inv: bool,
     load_f32_fallback: F,
-) -> Result<(Vec<u32>, Vec<u16>), HfError>
+) -> Result<PackedLinear, HfError>
 where
     F: FnOnce(&SafetensorsLoader, &str) -> Result<(Vec<usize>, Vec<f32>), HfError>,
 {
     let prefix = w_key.strip_suffix(".weight").unwrap_or(w_key);
     if loader_has_prequant(loader, prefix) {
-        let m = load_linear_as_w4a16(loader, prefix)?;
-        return gather_w4a16_rows(&m.qw, &m.sc, row_ids, m.rows, m.cols);
+        let m = load_prequant_matrix(loader, prefix, TensorDType::W4A16G128)?;
+        let (qw, sc) = gather_w4a16_rows(&m.qw, &m.sc, row_ids, m.rows, m.cols)?;
+        return Ok(PackedLinear::W4a16 {
+            rows: row_ids.len(),
+            cols: m.cols,
+            qw,
+            sc,
+        });
     }
     if loader_has_mxfp8(loader, prefix) {
         let (_, _, info) = loader.tensor_info(w_key)?;
@@ -1478,7 +1403,13 @@ where
                 loader.read_tensor_range(w_key, (r * cols) as u64, dw)?;
                 loader.read_tensor_range(&s_key, (r * scale_cols) as u64, ds)
             })?;
-        return quantize_pack_w4a16_g128_mxfp8(&gathered_w, &gathered_s, row_ids.len(), cols);
+        let (qw, sc) = quantize_pack_q8_g128_mxfp8(&gathered_w, &gathered_s, row_ids.len(), cols)?;
+        return Ok(PackedLinear::Q8 {
+            rows: row_ids.len(),
+            cols,
+            qw,
+            sc,
+        });
     }
     let has_scale_inv = check_fp8_scale_inv && loader.has(&format!("{prefix}.weight_scale_inv"));
     if !has_scale_inv {
@@ -1499,7 +1430,13 @@ where
                     }
                     loader.read_tensor_range(w_key, (r * row_bytes) as u64, dst)
                 })?;
-            return quantize_pack_w4a16_g128_bf16(&gathered_bf16, row_ids.len(), cols);
+            let (qw, sc) = quantize_pack_q8_g128_bf16(&gathered_bf16, row_ids.len(), cols)?;
+            return Ok(PackedLinear::Q8 {
+                rows: row_ids.len(),
+                cols,
+                qw,
+                sc,
+            });
         }
     }
     let (shape, w_f32) = load_f32_fallback(loader, prefix)?;
@@ -1508,25 +1445,31 @@ where
             "expected 2D lm_head for {w_key}, got {shape:?}"
         )));
     }
-    gather_f32_rows_and_pack_w4(&w_f32, shape[0], shape[1], row_ids, w_key)
+    gather_f32_rows_and_pack_q8(&w_f32, shape[0], shape[1], row_ids, w_key)
 }
 
-/// Extracts pruned `W4A16_G128` `lm_head` `(qweight, scales)` rows directly from a local target
-/// HuggingFace checkpoint directory (zero disk output).
+/// Extracts pruned `lm_head` rows directly from a local target HuggingFace checkpoint directory
+/// (lossless `W4A16_G128` for pre-quantized checkpoints, `Q8_0` for MXFP8/BF16/F16/NVFP4).
 pub fn extract_pruned_lm_head_from_hf(
     target_hf_dir: impl AsRef<Path>,
     row_ids: &[u32],
     fp8_block: (usize, usize),
-) -> Result<(Vec<u32>, Vec<u16>), HfError> {
+) -> Result<PackedLinear, HfError> {
     let loader = SafetensorsLoader::open(target_hf_dir.as_ref())?;
     if loader_has_nvfp4(&loader, "lm_head") {
         let nv = load_nvfp4_matrix(&loader, "lm_head")?;
         let w_f32 = dequantize_unpack_nvfp4_g16(&nv.qw, &nv.sc, nv.global_scale, nv.rows, nv.cols)?;
-        return gather_f32_rows_and_pack_w4(&w_f32, nv.rows, nv.cols, row_ids, "target lm_head");
+        return gather_f32_rows_and_pack_q8(&w_f32, nv.rows, nv.cols, row_ids, "target lm_head");
     }
     if loader_has_prequant(&loader, "lm_head") {
-        let m = load_linear_as_w4a16(&loader, "lm_head")?;
-        return gather_w4a16_rows(&m.qw, &m.sc, row_ids, m.rows, m.cols);
+        let m = load_prequant_matrix(&loader, "lm_head", TensorDType::W4A16G128)?;
+        let (qw, sc) = gather_w4a16_rows(&m.qw, &m.sc, row_ids, m.rows, m.cols)?;
+        return Ok(PackedLinear::W4a16 {
+            rows: row_ids.len(),
+            cols: m.cols,
+            qw,
+            sc,
+        });
     }
     let w_key = loader
         .find_first(&[
@@ -1596,19 +1539,17 @@ pub fn load_pruned_draft_vocab_map(
     )?))
 }
 
-/// Pruned `W4A16_G128` draft LM head weights and `draft_id -> target_id` mapping table.
+/// Pruned draft LM head weights (`Q8_0` or lossless pre-quantized `W4A16_G128`) and `draft_id -> target_id` mapping table.
 #[derive(Debug, Clone)]
 pub struct PrunedDraftLmHead {
-    /// Packed `W4A16_G128` qweight words (`[draft_vocab, hidden]`).
-    pub qw: Vec<u32>,
-    /// Packed `FP16` group scale words (`[draft_vocab, hidden / 128]`).
-    pub sc: Vec<u16>,
+    /// Packed pruned LM head linear weights (`[draft_vocab, hidden]`).
+    pub linear: PackedLinear,
     /// Strictly increasing target vocabulary IDs (`len == draft_vocab`).
     pub draft_to_target: Vec<u32>,
 }
 
-/// Extracts a pruned `W4A16_G128` draft LM head directly from `target_dir`'s `lm_head` /
-/// `embed_tokens` Safetensors when a drafter checkpoint omits its own `lm_head`.
+/// Extracts a pruned draft LM head directly from `target_dir`'s `lm_head` / `embed_tokens`
+/// Safetensors when a drafter checkpoint omits its own `lm_head`.
 pub fn load_pruned_draft_lm_head_for_dirs(
     draft_dir: &Path,
     target_dir: &Path,
@@ -1624,10 +1565,9 @@ pub fn load_pruned_draft_lm_head_for_dirs(
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .map_or((128, 128), |v| parse_fp8_block_size(&v));
-    let (qw, sc) = extract_pruned_lm_head_from_hf(target_dir, &draft_to_target, fp8_block)?;
+    let linear = extract_pruned_lm_head_from_hf(target_dir, &draft_to_target, fp8_block)?;
     Ok(Some(PrunedDraftLmHead {
-        qw,
-        sc,
+        linear,
         draft_to_target,
     }))
 }

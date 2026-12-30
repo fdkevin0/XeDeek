@@ -3,7 +3,6 @@
 
 use std::path::Path;
 
-use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{DFlash2Config, ModelConfig, TensorDType};
 use xedeek_gpu::{
     DevBufRef, Dflash2FusedConvFinishRmsnormParams, Dflash2FusedConvProjPrepArgs,
@@ -18,7 +17,7 @@ use super::loader::{
 };
 pub use crate::causal_target::DFlashTargetRef;
 use crate::causal_target::DevSlice;
-use crate::linear_dispatch::{LinearWeightRef, WeightQuant};
+use crate::linear_dispatch::{dispatch_shared_gu_silu, LinearWeightRef, WeightQuant};
 use crate::policy::{topk_softmax_prob, DFlash2PathSelector};
 use crate::EngineError;
 
@@ -76,7 +75,7 @@ pub struct DFlash2Runner {
 
 impl DFlash2Runner {
     /// Loads a DFlash2 HuggingFace Safetensors directory using an explicit `L0Context` and
-    /// `ImmediateList`, optionally synthesizing a pruned `32K` `W4A16_G128` draft LM head from
+    /// `ImmediateList`, optionally synthesizing a pruned `32K` draft LM head from
     /// `target_lm_source` when the drafter omits its own `lm_head.weight` and Target uses `Q8_0`.
     pub(crate) fn load_with_ctx_and_target(
         ctx: &L0Context,
@@ -285,9 +284,9 @@ impl DFlash2Runner {
             st.cfg.q_dim() as usize,
             st.cfg.kv_dim() as usize,
         );
-        let kv_w_off = W4A16G128Spec::qweight_u32_count(q_dim, h) * 4;
-        let kv_s_off = W4A16G128Spec::scale_f16_count(q_dim, h) * 2;
         for (l, &lw) in st.layers.iter().enumerate() {
+            let kv_w_off = lw.qkv.quant.qweight_bytes(q_dim, h);
+            let kv_s_off = lw.qkv.quant.scale_bytes(q_dim, h);
             {
                 let mut scope = st.workspace_arena.disjoint_scope();
                 let x = fc_out.borrow_ref::<u16>(&mut scope, cm * h)?;
@@ -296,7 +295,7 @@ impl DFlash2Runner {
                     .ctx_kv_tmp
                     .borrow_mut::<u16>(&mut scope, cm * 2 * kv_dim)?;
                 LinearWeightRef::from_slices(
-                    WeightQuant::W4A16G128,
+                    lw.qkv.quant,
                     &st.weight_arena,
                     lw.qkv.w.offset_bytes(kv_w_off),
                     lw.qkv.s.offset_bytes(kv_s_off),
@@ -444,6 +443,21 @@ impl DFlash2Runner {
         };
         match lm.weights.quant() {
             WeightQuant::F16 | WeightQuant::W4A16G128 | WeightQuant::Nvfp4G16 => {
+                let mut scope = st.workspace_arena.disjoint_scope();
+                let x = ws.norm.borrow_ref::<u16>(&mut scope, steps * h)?;
+                let out = ws
+                    .logits_f16
+                    .borrow_mut::<u16>(&mut scope, steps * (lm.vocab as usize))?;
+                lm.weights
+                    .dispatch(cat, list, x, out, TypedResidual::None, steps as i32)?;
+                Ok(DraftLogitsOut {
+                    is_f16: true,
+                    addr: ws.logits_f16.addr(),
+                    vocab_map: lm.vocab_map,
+                    vocab: lm.vocab,
+                })
+            }
+            WeightQuant::Q8G128 if st.has_own_lm_head => {
                 let mut scope = st.workspace_arena.disjoint_scope();
                 let x = ws.norm.borrow_ref::<u16>(&mut scope, steps * h)?;
                 let out = ws
@@ -832,11 +846,15 @@ impl DFlash2Runner {
 
         let mc = (gated_conv && lw.mlp_conv.is_active()).then_some(lw.mlp_conv);
         let mlp_in = self.conv_prep(cat, list, mc, true)?;
-        W4a16Kernels::new(cat).fused_w4a16_gate_up_silu(
+        dispatch_shared_gu_silu(
+            cat,
             list,
+            lw.gate_up.quant,
             mlp_in.addr(),
             lw.gate_up.w.addr(),
             lw.gate_up.s.addr(),
+            0,
+            None,
             ws.mlp_mid.addr(),
             b_i32,
             inter,

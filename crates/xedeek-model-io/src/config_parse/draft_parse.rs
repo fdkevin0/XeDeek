@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use serde_json::Value;
-use xedeek_core::quant::w3a16::W3A16G64Spec;
-use xedeek_core::quant::w4a16::W4A16G128Spec;
+use xedeek_core::quant::nvfp4::Nvfp4G16Spec;
+use xedeek_core::quant::q8::Q8G128Spec;
 use xedeek_core::{
     AttnGateType, DFlash2Config, ModelConfig, ModelFamily, MoeConfig, MtpConfig, ResidualConfig,
     TokenMixerConfig, EAGLE3_MAX_AUX_LAYERS,
@@ -284,15 +284,17 @@ fn single_layer_mtp_expert_bytes(cfg: &ModelConfig) -> u64 {
     if e == 0 || h == 0 || inter == 0 {
         return 0;
     }
-    (e * (W3A16G64Spec::qweights_bytes(2 * inter, h)
-        + W3A16G64Spec::scales_bytes(2 * inter, h)
-        + W4A16G128Spec::total_weight_bytes(h, inter))) as u64
+    let expert_bytes = Nvfp4G16Spec::qweight_u32_count(2 * inter, h) * 4
+        + Nvfp4G16Spec::scale_u8_count(2 * inter, h)
+        + Nvfp4G16Spec::qweight_u32_count(h, inter) * 4
+        + Nvfp4G16Spec::scale_u8_count(h, inter);
+    (e * expert_bytes) as u64
 }
 
 /// Returns `true` when an embedded 1-layer MTP routed expert bank should remain in host DDR5 RAM.
 pub fn should_offload_embedded_mtp_experts(cfg: &ModelConfig) -> bool {
     const SINGLE_LAYER_THRESHOLD_BYTES: u64 = 768 * 1024 * 1024;
-    const TARGET_TOTAL_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+    const TARGET_TOTAL_THRESHOLD_BYTES: u64 = 24 * 1024 * 1024 * 1024;
     let single_layer = single_layer_mtp_expert_bytes(cfg);
     single_layer > SINGLE_LAYER_THRESHOLD_BYTES
         || u64::from(cfg.num_hidden_layers).saturating_mul(single_layer)
@@ -309,24 +311,28 @@ pub(crate) fn estimate_embedded_mtp_vram(cfg: &ModelConfig) -> u64 {
     } else {
         single_layer_mtp_expert_bytes(cfg) as usize
     };
+    let q8_bytes = |n: usize, k: usize| {
+        Q8G128Spec::qweight_u32_count(n, k) * 4 + Q8G128Spec::scale_f16_count(n, k) * 2
+    };
     let (q_dim, qkv_dim, shared_inter) = (
         cfg.q_dim() as usize,
         cfg.qkv_dim() as usize,
         cfg.moe.shared_inter as usize,
     );
-    let lm_fc_qsa = W4A16G128Spec::total_weight_bytes(v, h)
-        + 2 * W4A16G128Spec::total_weight_bytes(h, h)
-        + W4A16G128Spec::total_weight_bytes(qkv_dim, h)
-        + W4A16G128Spec::total_weight_bytes(q_dim, h)
-        + W4A16G128Spec::total_weight_bytes(h, q_dim);
+    let lowrank = (cfg.residual.hc_lowrank as usize).max(16);
+    let up_k_pad = lowrank.next_multiple_of(128);
+    let dhc = 3 * (q8_bytes(lowrank, 4 * h) + q8_bytes(4 * h, up_k_pad));
+    let lm_fc_qsa = q8_bytes(v, h)
+        + 2 * q8_bytes(h, h)
+        + q8_bytes(qkv_dim, h)
+        + q8_bytes(q_dim, h)
+        + q8_bytes(h, q_dim);
     let shared = if shared_inter > 0 {
-        W4A16G128Spec::total_weight_bytes(2 * shared_inter, h)
-            + W4A16G128Spec::total_weight_bytes(h, shared_inter)
-            + h * 2
+        q8_bytes(2 * shared_inter, h) + q8_bytes(h, shared_inter) + h * 2
     } else {
         0
     };
-    (experts + lm_fc_qsa + shared + e * (h * 2 + 4) + 32 * 1024 * 1024) as u64
+    (experts + lm_fc_qsa + dhc + shared + e * (h * 2 + 4) + 32 * 1024 * 1024) as u64
 }
 
 fn estimate_dflash2_vram(cfg: &ModelConfig, has_own_lm_head: bool) -> u64 {
@@ -512,8 +518,8 @@ mod tests {
         assert!(!should_offload_embedded_mtp_experts(&cfg));
         let reserve = estimate_embedded_mtp_vram(&cfg);
         assert!(
-            (415 * MIB..=440 * MIB).contains(&reserve),
-            "expected tight MTP reserve in 415..=440 MiB, got {} MiB",
+            (560 * MIB..=610 * MIB).contains(&reserve),
+            "expected tight native MTP reserve in 560..=610 MiB, got {} MiB",
             reserve / MIB
         );
     }
@@ -532,8 +538,8 @@ mod tests {
         assert!(should_offload_embedded_mtp_experts(&cfg));
         let reserve = estimate_embedded_mtp_vram(&cfg);
         assert!(
-            (95 * MIB..=140 * MIB).contains(&reserve),
-            "expected CPU-offloaded 180B MTP reserve in 95..=140 MiB, got {} MiB",
+            (170 * MIB..=230 * MIB).contains(&reserve),
+            "expected CPU-offloaded 180B native MTP reserve in 170..=230 MiB, got {} MiB",
             reserve / MIB
         );
     }

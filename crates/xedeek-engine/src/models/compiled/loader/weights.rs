@@ -382,19 +382,10 @@ pub(super) fn load_std_parts(
         limit: cfg.moe.swiglu_limit,
     };
     let mx = init_moe_exec(lc, list, (nl, ne, eq, act, 0, false), Vec::new())?;
-    let effective_wp = match (lc.src.as_gguf(), lc.src.gguf_arch_meta()) {
-        (Some(gguf), Some(gmeta)) => {
-            let audit = xedeek_model_io::gguf::config::audit_gguf_online_quant(gguf, gmeta);
-            if audit.float_dense_to_q8 {
-                format!(
-                    "{} [online RTN: F16/BF16 -> Q8_0]",
-                    lc.opts.weight_precision
-                )
-            } else {
-                "native (GGUF MXFP4_G32 + Q8_0)".into()
-            }
-        }
-        _ => format!("{} [online RTN: BF16 -> Q8_0]", lc.opts.weight_precision),
+    let effective_wp = if lc.src.is_gguf() {
+        "native (GGUF MXFP4_G32+Q8_0)".into()
+    } else {
+        "native (MXFP4_G32+Q8_0)".into()
     };
     Ok(arena_parts(
         lc,
@@ -485,51 +476,17 @@ pub(super) fn load_mla_parts(
         (moe_ls, hot_cap, quants, act, dn_sk, opts.enable_eplb),
         hl,
     )?;
-    let effective_wp = format_mla_weight_precision(lc, lm_head.dtype(), &ls);
+    let effective_wp = if lc.src.is_gguf() {
+        "native (GGUF MLA)".into()
+    } else {
+        "native (MLA)".into()
+    };
     Ok(arena_parts(
         lc,
         (arena, nw, ls, Some(lm_head), embed),
         (sbufs, Vec::new(), 0, None, Some(mx), vram_cap),
         (fps.0, fps.1, effective_wp),
     ))
-}
-
-fn format_mla_weight_precision(
-    lc: &LoadCtx<'_>,
-    lm_head_dtype: TensorDType,
-    layers: &[CompiledLayerWeights],
-) -> String {
-    if let (Some(gguf), Some(gmeta)) = (lc.src.as_gguf(), lc.src.gguf_arch_meta()) {
-        let audit = xedeek_model_io::gguf::config::audit_gguf_online_quant(gguf, gmeta);
-        let mut notes = Vec::new();
-        if audit.float_dense_to_q8 {
-            notes.push("F16/BF16 -> Q8_0");
-        }
-        if audit.high_prec_moe_to_w4 {
-            notes.push("MoE -> W4A16_G32_ASYM");
-        }
-        notes.push("W_uk_T -> Q8_0_G64");
-        return format!(
-            "{} [online RTN: {}]",
-            lc.opts.weight_precision,
-            notes.join(", ")
-        );
-    }
-    let mut qs = Vec::new();
-    for layer in layers {
-        layer.push_projection_quants(&mut qs);
-    }
-    if lm_head_dtype == TensorDType::Q8_0 || qs.contains(&WeightQuant::Q8G128) {
-        format!(
-            "{} [online RTN: BF16/F16 -> Q8_0, W_uk_T -> Q8_0_G64]",
-            lc.opts.weight_precision
-        )
-    } else {
-        format!(
-            "{} [online RTN: W_uk_T -> Q8_0_G64]",
-            lc.opts.weight_precision
-        )
-    }
 }
 
 pub(super) fn load_attnres_parts(
@@ -591,10 +548,10 @@ pub(super) fn load_attnres_parts(
     };
     let act = args!(MoeActivation::SwiGlu; gate_cap: lc.cfg.moe.swiglu_gate_cap, up_cap: lc.cfg.moe.swiglu_up_cap);
     let mx = init_moe_exec(lc, list, (nl, ne, (mq, mq), act, 0, false), Vec::new())?;
-    let effective_wp = format!(
-        "{} [online RTN: BF16 -> W4A16_G128]",
-        lc.opts.weight_precision
-    );
+    let effective_wp = match mq {
+        ExpertQuant::Nvfp4G16 => "native (NVFP4_G16)".into(),
+        _ => "native (W4A16_G128)".into(),
+    };
     Ok(arena_parts(
         lc,
         (loaded.arena, Vec::new(), loaded.layers, None, Vec::new()),

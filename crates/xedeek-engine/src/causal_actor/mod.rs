@@ -46,9 +46,6 @@ impl CompiledRunner {
         let opts_owned = opts.clone();
         let draft_buf = draft_path.map(Path::to_path_buf);
         Self::spawn_with_init(move || {
-            if draft_buf.is_some() {
-                xedeek_model_io::precision::require_w4_draft(opts_owned.weight_precision)?;
-            }
             let mut engine = CompiledEngine::load(&model_buf, &opts_owned)?;
             let spec = if let Some(dp) = draft_buf.as_deref() {
                 Some(AttachedSpec::resumable(Box::new(SpeculativeDecoder::new(

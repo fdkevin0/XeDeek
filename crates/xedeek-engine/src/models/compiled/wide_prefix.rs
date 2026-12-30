@@ -3,7 +3,6 @@
 
 use std::time::Instant;
 
-use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 
 use crate::causal_target::PrefixRestore;
@@ -29,25 +28,10 @@ const fn encode_kv_quant_flag(q: KvQuantMode) -> u32 {
     (q.index() as u32) << FLAG_KV_QUANT_SHIFT
 }
 
-#[inline]
-const fn wide_res_quant_cache_tag(precision: WeightPrecision) -> &'static str {
-    match precision {
-        WeightPrecision::Auto | WeightPrecision::Q8 => "q8_0",
-        WeightPrecision::W4 => "w4a16_g128",
-        WeightPrecision::W4Conservative => "w4a16_g128_conservative",
-        WeightPrecision::Native => "native",
-    }
-}
-
 #[must_use]
-pub(crate) fn nemochonk_nvme_fingerprint(
-    fp: &str,
-    d: &NemoChonkDims,
-    weight_precision: WeightPrecision,
-) -> String {
-    let dq = wide_res_quant_cache_tag(weight_precision);
+pub(crate) fn nemochonk_nvme_fingerprint(fp: &str, d: &NemoChonkDims) -> String {
     format!(
-        "nemochonk-v2|fp={fp}|kvq={:?}|dq={dq}|b={}|gdp={}|dsa={}|gh={}|hd={}|ih={}|id={}|dim={}|mtp={}",
+        "nemochonk-v2|fp={fp}|kvq={:?}|dq=q8_0|b={}|gdp={}|dsa={}|gh={}|hd={}|ih={}|id={}|dim={}|mtp={}",
         d.kv_quant,
         d.num_blocks,
         d.num_gdp,

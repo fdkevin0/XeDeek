@@ -120,9 +120,6 @@ fn write_bench_header(out: &mut String, r: &BenchReport, md: bool) {
         p.gpu_driver.as_deref().unwrap_or("-"),
         p.model_family.as_deref().unwrap_or("-"),
     );
-    let precision = p
-        .weight_precision
-        .map_or_else(String::new, |q| format!(" | weight_precision={q}"));
     if md {
         let kv = p.kv_quant.as_deref().unwrap_or("default");
         let spec = if p.spec_enabled {
@@ -140,7 +137,7 @@ fn write_bench_header(out: &mut String, r: &BenchReport, md: bool) {
             "### XeDeek Engine Benchmark — `{}`\n\n\
              - **XeDeek**: `v{}`{git} | **Timestamp**: `{}` | **Cache Mode**: `{}` | **Warmup/Reps**: `{}/{}`\n\
              - **Hardware**: GPU `{gpu}` (driver `{drv}`) | CPU `{}` (`{}P/{}L`, `{}`) | RAM `{:.1} GiB`\n\
-             - **Model**: family `{fam}`{precision} | `max_ctx={}` | `kv_quant={kv}` | `spec={spec}` | `load={:.1} ms`",
+             - **Model**: family `{fam}` | `max_ctx={}` | `kv_quant={kv}` | `spec={spec}` | `load={:.1} ms`",
             r.model, p.xedeek_version, p.timestamp_utc, r.cache_mode, r.warmup, r.repetitions,
             p.cpu_model, p.cpu_physical_cores, p.cpu_logical_cores, p.cpu_isa, p.host_ram_total_gib,
             p.max_ctx, r.load_ms,
@@ -149,7 +146,7 @@ fn write_bench_header(out: &mut String, r: &BenchReport, md: bool) {
         let _ = writeln!(
             out,
             "XeDeek Bench (schema v{}) | model={} | cache={} | warmup={} | reps={} | load={:.1} ms\n\
-             Host: CPU={} ({}P/{}L, {}) | RAM={:.1} GiB | GPU={} ({}) | family={}{precision} | max_ctx={}",
+             Host: CPU={} ({}P/{}L, {}) | RAM={:.1} GiB | GPU={} ({}) | family={} | max_ctx={}",
             r.schema_version, r.model, r.cache_mode, r.warmup, r.repetitions, r.load_ms,
             p.cpu_model, p.cpu_physical_cores, p.cpu_logical_cores, p.cpu_isa,
             p.host_ram_total_gib, gpu, drv, fam, p.max_ctx,

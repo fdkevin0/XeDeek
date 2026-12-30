@@ -17,7 +17,6 @@ pub mod hf;
 pub mod load;
 #[path = "quant/mxfp4.rs"]
 pub mod mxfp4;
-pub use config_parse::precision;
 #[path = "quant/prequant.rs"]
 pub mod prequant;
 #[path = "quant/quant_ext.rs"]

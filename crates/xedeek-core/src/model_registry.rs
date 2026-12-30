@@ -33,82 +33,6 @@ pub enum ChatProtocol {
     Mistral5,
 }
 
-/// Model weight precision policy. Supported targets depend on the engine family. KV precision is configured separately.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "kebab-case")]
-pub enum WeightPrecision {
-    /// Automatic Day-0 policy: prequantized weights run native straight-through; floating
-    /// projections stay FP16 where supported or use visibly disclosed `[online RTN]`
-    /// quantization when required to execute/fit.
-    #[default]
-    Auto,
-    /// Strict "What You Load Is What You Run" policy: zero silent lossy integer quantization.
-    #[serde(alias = "f16")]
-    Native,
-    /// `Q8_0` (`g128`) attention, MLP and output head.
-    #[serde(alias = "q8_0", alias = "q8-0")]
-    Q8,
-    /// `W4A16_G128` projections with a `Q8_0` output head (and `Q8_0` indexer on WideResidual).
-    #[serde(alias = "w4a16", alias = "w4a16_g128", alias = "w4a16-g128")]
-    W4,
-    /// Conservative mixed-precision `W4A16_G128`: compresses large matmuls while keeping
-    /// sensitive gating/bottleneck/draft/indexer projections in `Q8_0`.
-    #[serde(
-        alias = "w4a16_g128_conservative",
-        alias = "w4a16-g128-conservative",
-        alias = "w4a16_conservative",
-        alias = "w4a16-conservative",
-        alias = "conservative"
-    )]
-    W4Conservative,
-}
-
-impl WeightPrecision {
-    /// Stable registry spelling used by reports and cache keys.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Native => "native",
-            Self::Q8 => "q8",
-            Self::W4 => "w4",
-            Self::W4Conservative => "w4-conservative",
-        }
-    }
-
-    /// Parses legacy persisted `models.json` `"dense_quant"` values into [`WeightPrecision`].
-    pub fn parse_legacy_dense_quant(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "q8_0" | "q8" | "q8-0" => Ok(Self::Q8),
-            "w4a16_g128" | "w4a16-g128" | "w4a16" | "w4" => Ok(Self::W4),
-            "w4a16_g128_conservative"
-            | "w4a16-g128-conservative"
-            | "w4a16_conservative"
-            | "w4a16-conservative"
-            | "conservative" => Ok(Self::W4Conservative),
-            other => Err(format!(
-                "invalid legacy dense_quant mode `{other}` (expected q8_0, w4a16_g128, or w4a16_g128_conservative)"
-            )),
-        }
-    }
-}
-
-impl std::str::FromStr for WeightPrecision {
-    type Err = serde::de::value::Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let norm = s.trim().to_ascii_lowercase();
-        Self::deserialize(serde::de::value::StrDeserializer::new(&norm))
-    }
-}
-
-impl std::fmt::Display for WeightPrecision {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Per-model configuration entry stored in `models.json`.
 ///
 /// Optional fields override daemon defaults when present.
@@ -124,7 +48,7 @@ pub struct ModelSpec {
     /// Optional standalone HuggingFace speculative draft model directory (`DFlash2` / `EAGLE-3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_model: Option<PathBuf>,
-    /// Optional default speculative decoding toggle (automatic activation requires a compatible explicit quantization profile).
+    /// Optional default speculative decoding toggle (defaults to auto-enabling available draft/MTP weights).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_enabled: Option<bool>,
     /// Optional PLE N-gram table mode (`"bf16"` default zero-copy mmap, or `"q8"` / `"w4"` in-RAM compression).
@@ -140,9 +64,6 @@ pub struct ModelSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
     pub max_ctx: Option<usize>,
-    /// Weight conversion policy (`auto`, `native`, `q8`, `w4`, or `w4-conservative`; defaults to `auto`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub weight_precision: Option<WeightPrecision>,
     /// Optional KV cache quantization mode (`"q8"` or `"q4"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_quant: Option<String>,
@@ -240,7 +161,6 @@ impl<'de> Visitor<'de> for ModelSpecVisitor {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ModelSpec, A::Error> {
         let mut seen = [false; 25];
         let mut spec = ModelSpec::default();
-        let mut legacy_dq: Option<String> = None;
 
         macro_rules! set_field {
             ($idx:expr, $name:expr, $slot:expr) => {{
@@ -261,8 +181,10 @@ impl<'de> Visitor<'de> for ModelSpecVisitor {
                 "tokenizer" => set_field!(4, "tokenizer", spec.tokenizer),
                 "chat_protocol" => set_field!(5, "chat_protocol", spec.chat_protocol),
                 "max_ctx" => set_field!(6, "max_ctx", spec.max_ctx),
-                "weight_precision" => set_field!(7, "weight_precision", spec.weight_precision),
-                "dense_quant" => set_field!(8, "dense_quant", legacy_dq),
+                // Silently ignore retired precision knobs from existing local `models.json` files.
+                "weight_precision" | "dense_quant" => {
+                    let _: de::IgnoredAny = map.next_value()?;
+                }
                 "kv_quant" => set_field!(9, "kv_quant", spec.kv_quant),
                 "draft_k" => set_field!(10, "draft_k", spec.draft_k),
                 "adaptive_k" => set_field!(11, "adaptive_k", spec.adaptive_k),
@@ -287,13 +209,6 @@ impl<'de> Visitor<'de> for ModelSpecVisitor {
         if !seen[0] {
             return Err(de::Error::missing_field("model"));
         }
-        if let Some(raw_dq) = legacy_dq {
-            let mapped =
-                WeightPrecision::parse_legacy_dense_quant(&raw_dq).map_err(de::Error::custom)?;
-            if spec.weight_precision.is_none() {
-                spec.weight_precision = Some(mapped);
-            }
-        }
         Ok(spec)
     }
 }
@@ -305,18 +220,10 @@ impl<'de> Deserialize<'de> for ModelSpec {
 }
 
 impl ModelSpec {
-    /// Draft loaders require an explicit conversion profile before automatic activation.
-    /// Explicit requests are validated against the actual draft by its loader.
+    /// Returns whether speculative decoding is enabled given draft/MTP availability.
     #[must_use]
     pub fn speculation_enabled(&self, available: bool) -> bool {
-        self.spec_enabled.unwrap_or(
-            available
-                && (matches!(
-                    self.weight_precision,
-                    Some(WeightPrecision::W4 | WeightPrecision::W4Conservative)
-                ) || (self.weight_precision == Some(WeightPrecision::Q8)
-                    && self.draft_model.is_none())),
-        )
+        self.spec_enabled.unwrap_or(available)
     }
 
     /// Creates a minimal [`ModelSpec`] pointing at `model`.
@@ -563,76 +470,23 @@ mod tests {
     }
 
     #[test]
-    fn weight_precision_variants_and_legacy_dense_quant_migration() {
-        assert_eq!(WeightPrecision::default(), WeightPrecision::Auto);
-        assert_eq!(WeightPrecision::Auto.as_str(), "auto");
-        assert_eq!(WeightPrecision::Native.as_str(), "native");
-        assert_eq!(WeightPrecision::Q8.as_str(), "q8");
-        assert_eq!(WeightPrecision::W4.as_str(), "w4");
-        assert_eq!(WeightPrecision::W4Conservative.as_str(), "w4-conservative");
-        assert_eq!(
-            "f16".parse::<WeightPrecision>().unwrap(),
-            WeightPrecision::Native
-        );
-        assert_eq!(
-            "auto".parse::<WeightPrecision>().unwrap(),
-            WeightPrecision::Auto
-        );
-        assert_eq!(
-            "q8_0".parse::<WeightPrecision>().unwrap(),
-            WeightPrecision::Q8
-        );
-        assert_eq!(
-            "w4a16_g128".parse::<WeightPrecision>().unwrap(),
-            WeightPrecision::W4
-        );
-        assert_eq!(
-            "w4-conservative".parse::<WeightPrecision>().unwrap(),
-            WeightPrecision::W4Conservative
-        );
-        assert_eq!(
-            "w4a16_g128_conservative"
-                .parse::<WeightPrecision>()
-                .unwrap(),
-            WeightPrecision::W4Conservative
-        );
-        assert!("fp8".parse::<WeightPrecision>().is_err());
-
-        let q8: ModelSpec = serde_json::from_str(r#"{"model":"m","dense_quant":"q8_0"}"#).unwrap();
-        assert_eq!(q8.weight_precision, Some(WeightPrecision::Q8));
-        assert!(!serde_json::to_string(&q8).unwrap().contains("dense_quant"));
-
-        let w4: ModelSpec =
-            serde_json::from_str(r#"{"model":"m","dense_quant":"w4a16_g128"}"#).unwrap();
-        assert_eq!(w4.weight_precision, Some(WeightPrecision::W4));
-
-        let w4c: ModelSpec =
-            serde_json::from_str(r#"{"model":"m","dense_quant":"w4a16-conservative"}"#).unwrap();
-        assert_eq!(w4c.weight_precision, Some(WeightPrecision::W4Conservative));
-
-        let explicit_wins: ModelSpec = serde_json::from_str(
-            r#"{"model":"m","weight_precision":"native","dense_quant":"w4a16_g128"}"#,
+    fn legacy_weight_precision_and_dense_quant_fields_are_silently_ignored() {
+        let from_legacy: ModelSpec = serde_json::from_str(
+            r#"{"model":"m","weight_precision":"w4-conservative","dense_quant":"w4a16_g128","max_ctx":16384}"#,
         )
         .unwrap();
-        assert_eq!(
-            explicit_wins.weight_precision,
-            Some(WeightPrecision::Native)
-        );
-        assert!(!serde_json::to_string(&explicit_wins)
-            .unwrap()
-            .contains("dense_quant"));
+        assert_eq!(from_legacy.model, PathBuf::from("m"));
+        assert_eq!(from_legacy.max_ctx, Some(16384));
+        let saved = serde_json::to_string(&from_legacy).unwrap();
+        assert!(!saved.contains("weight_precision") && !saved.contains("dense_quant"));
 
-        assert!(serde_json::from_str::<ModelSpec>(r#"{"model":"m","dense_quant":"fp8"}"#).is_err());
         assert!(serde_json::from_str::<ModelSpec>(r#"{"model":"m","unknown_key":1}"#).is_err());
-        assert!(serde_json::from_str::<ModelSpec>(r#"{"dense_quant":"q8"}"#).is_err());
+        assert!(serde_json::from_str::<ModelSpec>(r#"{"weight_precision":"native"}"#).is_err());
 
-        let mut spec_auto = ModelSpec::new("m");
-        assert!(!spec_auto.speculation_enabled(true));
-        spec_auto.weight_precision = Some(WeightPrecision::W4Conservative);
-        assert!(spec_auto.speculation_enabled(true));
-        spec_auto.weight_precision = Some(WeightPrecision::Native);
-        assert!(!spec_auto.speculation_enabled(true));
-        spec_auto.spec_enabled = Some(true);
-        assert!(spec_auto.speculation_enabled(true));
+        let mut spec = ModelSpec::new("m");
+        assert!(spec.speculation_enabled(true));
+        assert!(!spec.speculation_enabled(false));
+        spec.spec_enabled = Some(false);
+        assert!(!spec.speculation_enabled(true));
     }
 }

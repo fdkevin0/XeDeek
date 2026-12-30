@@ -31,7 +31,6 @@ use super::{dispatch_fused_op, CompiledBackend};
 /// Borrowed view of host [`CompiledEngine`] resources needed by `Qwen4MtpRunner`.
 pub(crate) struct MtpHostRef<'a> {
     pub(crate) cfg: xedeek_core::ModelConfig,
-    pub(crate) weight_precision: xedeek_core::model_registry::WeightPrecision,
     pub(crate) model_dir: &'a std::path::Path,
     pub(crate) catalog: &'a xedeek_gpu::KernelCatalog,
     pub(crate) runtime: &'a mut xedeek_gpu::L0Runtime,
@@ -171,7 +170,7 @@ macro_rules! lbl_moe_step {
 
 impl CompiledEngine {
     pub(crate) fn mtp_host(&mut self) -> MtpHostRef<'_> {
-        args!(MtpHostRef; cfg: self.cfg, weight_precision: self.weight_precision, model_dir: &self.model_dir,
+        args!(MtpHostRef; cfg: self.cfg, model_dir: &self.model_dir,
             catalog: &self.catalog, runtime: &mut self.runtime, weight_arena: &self.weight_arena,
             ws_arena: &mut self.ws_arena, ws: self.ws, lm_head: self.dhc_final.lm_head,
             embed_tokens_f16: &self.embed_tokens_f16, moe: self.moe.exec.as_mut())

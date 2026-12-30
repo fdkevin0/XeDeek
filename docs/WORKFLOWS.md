@@ -6,24 +6,13 @@
 
 Relative path order: `XEDEEK_MODELS_DIR` → `daemon.json.models_dir` → `$XDG_DATA_HOME/xedeek/models` (`~/.local/share/xedeek/models`).
 
-## Weight precision
+## Weight precision ("What You Pull Is What You Run")
 
-Omitting `weight_precision` selects `auto`. Under `auto`, prequantized weights run native straight-through, floating projections stay FP16 where supported natively, and families or checkpoints requiring online quantization (e.g., `NemoChonk`, `gpt-oss`, `MLA`, `Inkling`, or floating GGUF projections) visibly disclose `[online RTN: ...]` in startup logs and `xedeek status`. Selecting `native` (`f16` alias) enforces strict "What You Load Is What You Run" with zero silent lossy integer quantization, rejecting checkpoints that would require online RTN. Pass `--weight-precision` (`auto`, `native`, `q8`, `w4`, `w4-conservative`) to `use` (with optional `--save` to persist in [models.json](../examples/models.json.example)) or `bench`. Legacy `dense_quant` entries in `models.json` are migrated to `weight_precision` on load and stripped on save. KV cache (`kv_quant`: `q8`/`q4`/`k8v4`) and PLE table storage (`ple_quant`) are independent; prefix caches distinguish weight policies.
-
-| Backend | Supported policies | Notes |
-| --- | --- | --- |
-| Qwen3 dense and compatible GQA-128 | `auto`, `native`, `q8`, `w4` | Integer profiles use a Q8 output head; `native` rejects floating QKV-bias and float GGUF RTN. |
-| Qwen3.5 dense GDN | `auto`, `native`, `w4` | `w4` includes the output head. |
-| Qwen3 hybrid MoE, Qwen4 and Flash-Next | `auto`, `native`, `w4` | `auto`/`native` keep floating DHC/PLE/head in FP16; `native` requires packed routed experts. |
-| NemoChonk (WideResidual) | `auto`, `q8`, `w4`, `w4-conservative` | `auto`/`q8` quantize BF16 dense to Q8 (`[online RTN]`); `w4-conservative` keeps gating/bottleneck/indexer in Q8. |
-| GPT-OSS and MLA | `auto`, `q8` | Discloses `[online RTN]` when floating projections or MLA `W_uk_T` are quantized. |
-| Inkling | `auto`, `w4` | Discloses `[online RTN: BF16 -> W4A16_G128]`. |
-
-Unsupported policies are rejected at load time. DFlash2, EAGLE-3 and Qwen4 MTP require explicit `weight_precision: w4` (or `w4-conservative`); automatic draft activation is disabled under `auto` and `native` (remove `spec_enabled: true` or pass `--no-spec` to run the target alone).
+XeDeek runs checkpoints in their native precision without online lossy 4-bit or 3-bit RTN downgrade. Pre-quantized checkpoints (ModelOpt `NVFP4_G16+MXFP8`, AutoRound `W4A16_G128` / `W3_GU_W4_DN`, `MXFP4_G32`, GPTQ / `compressed-tensors`, and GGUF `Q3_K_XXS`/`Q4_K_M`/`Q8_0`) run natively straight-through; floating attention/dense projections run in native `FP16` (or lossless 8-bit `Q8_0` for `MXFP8` and architectures that require 8-bit dense kernels). Built-in official MTP and draft heads (`DFlash2`, `EAGLE-3`, Qwen4 native MTP) activate automatically without requiring W4 re-quantization (pass `--no-spec` or `"spec_enabled": false` to disable). Legacy `weight_precision` and `dense_quant` fields in existing `models.json` files are silently ignored on load and stripped on save. KV cache (`kv_quant`: `q8`/`q4`/`k8v4`) and PLE table storage (`ple_quant`) remain independently configurable.
 
 ```bash
-xedeek use qwen4-35b-a3b --weight-precision w4 --spec --save
-xedeek bench qwen3-0.6b --weight-precision q8 --pp 512 --tg 64 --depth 0 --repetitions 6
+xedeek use qwen4-35b-a3b --spec --save
+xedeek bench qwen3-0.6b --pp 512 --tg 64 --depth 0 --repetitions 6
 xedeek qualify --model qwen3-0.6b --needle-ctx 16384 --json-out result.json
 ```
 

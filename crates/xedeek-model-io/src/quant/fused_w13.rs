@@ -6,15 +6,11 @@ use xedeek_core::quant::nvfp4::{
 use xedeek_core::TensorDType;
 
 use crate::load::{
-    assemble_expert_bank_nvfp4, assemble_expert_bank_w4_or_w3, load_linear_with_fallback,
-    load_moe_experts_layer, par_collect_experts, PackedExpertBank, PackedLinear,
+    assemble_expert_bank_nvfp4, load_linear_with_fallback, load_moe_experts_layer,
+    par_collect_experts, PackedExpertBank, PackedLinear,
 };
 use crate::prequant::MoeQuantMode;
-use crate::quant_ext::{
-    deinterleave_w13_gate_up, dequantize_mxfp8_e4m3_ue8m0, dequantize_nvfp4_e2m1,
-    interleave_gate_up, quantize_pack_w4a16_g128, quantize_pack_w4a16_g128_mxfp8,
-    quantize_pack_w4a16_g128_mxfp8_w13,
-};
+use crate::quant_ext::{dequantize_mxfp8_e4m3_ue8m0, dequantize_nvfp4_e2m1};
 use crate::safetensors::SafetensorsLoader;
 use crate::HfError;
 
@@ -147,45 +143,8 @@ fn load_nvfp4_experts(
     ))
 }
 
-type W4ExpertPair = (Vec<(Vec<u32>, Vec<u16>)>, Vec<(Vec<u32>, Vec<u16>)>);
-
-fn try_load_mxfp8_experts(
-    loader: &SafetensorsLoader,
-    (w13_k, w2_k): (&str, &str),
-    (num_experts, moe_inter, hidden): (usize, usize, usize),
-) -> Result<Option<W4ExpertPair>, HfError> {
-    let (s13_k, s2_k) = (format!("{w13_k}_scale"), format!("{w2_k}_scale"));
-    if !loader.has(&s13_k) || !loader.has(&s2_k) {
-        return Ok(None);
-    }
-    let is_mxfp8 = |wk: &str, sk: &str| -> Result<bool, HfError> {
-        let ((_, _, wi), (_, _, si)) = (loader.tensor_info(wk)?, loader.tensor_info(sk)?);
-        Ok(wi.dtype == "F8_E4M3" && wi.shape.last().copied() == si.shape.last().map(|s| s * 32))
-    };
-    if !is_mxfp8(w13_k, &s13_k)? || !is_mxfp8(w2_k, &s2_k)? {
-        return Ok(None);
-    }
-    let (w13, s13) = load_u8_pair(loader, w13_k, &s13_k)?;
-    let (gu_w, gu_s) = (2 * moe_inter * hidden, 2 * moe_inter * (hidden / 32));
-    let gu = par_collect_experts(num_experts, |e| {
-        quantize_pack_w4a16_g128_mxfp8_w13(
-            chunk(&w13, e, gu_w),
-            chunk(&s13, e, gu_s),
-            moe_inter,
-            hidden,
-        )
-    })?;
-    drop((w13, s13));
-    let (w2, s2) = load_u8_pair(loader, w2_k, &s2_k)?;
-    let (dn_w, dn_s) = (hidden * moe_inter, hidden * (moe_inter / 32));
-    let dn = par_collect_experts(num_experts, |e| {
-        quantize_pack_w4a16_g128_mxfp8(chunk(&w2, e, dn_w), chunk(&s2, e, dn_s), hidden, moe_inter)
-    })?;
-    Ok(Some((gu, dn)))
-}
-
-/// Loads one fused MoE expert layer (`w13_weight` + `w2_weight` in `NVFP4`, `MXFP8`,
-/// or `BF16`, or standard per-expert HF layout) into `(gate_up_bank, down_bank)`.
+/// Loads one fused MoE expert layer (`w13_weight` + `w2_weight` in native `NVFP4`,
+/// or standard pre-quantized per-expert HF layout) into `(gate_up_bank, down_bank)`.
 pub fn load_fused_w13_experts_layer(
     loader: &SafetensorsLoader,
     layer_prefix: &str,
@@ -215,36 +174,9 @@ pub fn load_fused_w13_experts_layer(
     {
         return load_nvfp4_experts(loader, (&w13_k, &w2_k), dims);
     }
-
-    // Direct zero-Vec<f32> MXFP8 fused w13 / w2 -> W4A16_G128 fast path.
-    let (gu_parts, dn_parts) = if let Some(pair) =
-        try_load_mxfp8_experts(loader, (&w13_k, &w2_k), dims)?
-    {
-        pair
-    } else {
-        let ((_, w13), (_, w2)) = (
-            load_quantized_f32(loader, &w13_k)?,
-            load_quantized_f32(loader, &w2_k)?,
-        );
-        let (gu_e, dn_e) = (2 * moe_inter * hidden, hidden * moe_inter);
-        let gu = par_collect_experts(num_experts, |e| {
-            let (g, u) = deinterleave_w13_gate_up(chunk(&w13, e, gu_e), 1, 2 * moe_inter, hidden)?;
-            quantize_pack_w4a16_g128(
-                &interleave_gate_up(&g, &u, moe_inter, hidden)?,
-                2 * moe_inter,
-                hidden,
-            )
-        })?;
-        let dn = par_collect_experts(num_experts, |e| {
-            quantize_pack_w4a16_g128(chunk(&w2, e, dn_e), hidden, moe_inter)
-        })?;
-        (gu, dn)
-    };
-    let dt = TensorDType::W4A16G128;
-    Ok((
-        assemble_expert_bank_w4_or_w3(gu_parts, num_experts, 2 * moe_inter, hidden, dt),
-        assemble_expert_bank_w4_or_w3(dn_parts, num_experts, hidden, moe_inter, dt),
-    ))
+    Err(HfError::UnsupportedDtype(format!(
+        "fused MoE expert weights {w13_k} require native NVFP4 scales; online lossy W4 quantization is not supported"
+    )))
 }
 
 fn load_nvfp4_global_scales(

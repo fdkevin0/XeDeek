@@ -69,7 +69,6 @@ pub(crate) fn load_compiled_with_eagle3(
             spec_cfg.draft_k
         )));
     }
-    xedeek_model_io::precision::require_w4_draft(opts.weight_precision)?;
     let mut target = CompiledEngine::load(model_path, opts)?;
     let (ctx, list, cfg, max_ctx, _) = target.drafter_load_ctx(false)?;
     let eagle = Eagle3Drafter::load(&ctx, list, draft_path, &cfg, max_ctx, opts.kv_quant)?;

@@ -737,15 +737,9 @@ fn synthetic_dhc_manifest(dir: &std::path::Path) -> xedeek_model_io::HfDirManife
 }
 
 #[test]
-fn prepare_native_manifest_keeps_float_under_auto_and_gates_native_experts() {
-    use xedeek_core::model_registry::WeightPrecision;
-
+fn prepare_native_manifest_keeps_float_and_rejects_unquantized_experts() {
     use super::super::loader::dhc::{format_dhc_weight_precision, prepare_native_manifest};
 
-    let opts = |weight_precision| CompiledLoadOptions {
-        weight_precision,
-        ..Default::default()
-    };
     let dir = tempfile::tempdir().unwrap();
     write_st(
         &dir.path().join("model.safetensors"),
@@ -765,36 +759,17 @@ fn prepare_native_manifest_keeps_float_under_auto_and_gates_native_experts() {
     );
     let base_man = synthetic_dhc_manifest(dir.path());
 
-    let fmt_wp = |ld, man, fb, wp| format_dhc_weight_precision(ld, man, "lm_head", fb, wp);
-
-    let mut auto_man = base_man.clone();
-    let auto_fb =
-        prepare_native_manifest(&mut auto_man, &ld_packed, &opts(WeightPrecision::Auto)).unwrap();
+    let mut man = base_man.clone();
+    let fb = prepare_native_manifest(&mut man, &ld_packed).unwrap();
     assert_eq!(
-        (auto_fb, auto_man.lm_head_dtype),
+        (fb, man.lm_head_dtype),
         (TensorDType::F16, TensorDType::F16)
     );
-    assert_eq!(auto_man.layer_dhc[0].unwrap().dtype, TensorDType::F16);
+    assert_eq!(man.layer_dhc[0].unwrap().dtype, TensorDType::F16);
     assert_eq!(
-        fmt_wp(&ld_packed, &auto_man, auto_fb, WeightPrecision::Auto),
+        format_dhc_weight_precision(&ld_packed, &man, "lm_head"),
         "native (W3A16/W4A16)"
     );
-
-    let mut w4_dhc_man = auto_man.clone();
-    w4_dhc_man.layer_dhc[0].as_mut().unwrap().dtype = TensorDType::W4A16G128;
-    assert_eq!(
-        fmt_wp(&ld_packed, &w4_dhc_man, auto_fb, WeightPrecision::Auto),
-        "native (W3A16/W4A16)"
-    );
-
-    let mut w4_man = base_man.clone();
-    let w4_fb =
-        prepare_native_manifest(&mut w4_man, &ld_packed, &opts(WeightPrecision::W4)).unwrap();
-    assert_eq!(
-        (w4_fb, w4_man.lm_head_dtype),
-        (TensorDType::W4A16G128, TensorDType::Q8_0)
-    );
-    assert!(fmt_wp(&ld_packed, &w4_man, w4_fb, WeightPrecision::W4).contains("[online RTN:"));
 
     let float_dir = tempfile::tempdir().unwrap();
     write_st(
@@ -808,24 +783,11 @@ fn prepare_native_manifest_keeps_float_under_auto_and_gates_native_experts() {
     let ld_float = xedeek_model_io::CheckpointSource::Safetensors(
         SafetensorsLoader::open(float_dir.path()).unwrap(),
     );
-    assert!(prepare_native_manifest(
-        &mut base_man.clone(),
-        &ld_float,
-        &opts(WeightPrecision::Native),
-    )
-    .is_err());
-
-    let mut auto_float = base_man;
-    let afb =
-        prepare_native_manifest(&mut auto_float, &ld_float, &opts(WeightPrecision::Auto)).unwrap();
-    let auto_float_label = fmt_wp(&ld_float, &auto_float, afb, WeightPrecision::Auto);
-    assert!(auto_float_label.contains("[online RTN:") && auto_float_label.contains("experts"));
+    assert!(prepare_native_manifest(&mut base_man.clone(), &ld_float).is_err());
 }
 
 #[test]
-fn modelopt_mixed_precision_auto_native_budget_and_disclosure() {
-    use xedeek_core::model_registry::WeightPrecision;
-
+fn modelopt_mixed_precision_native_budget_and_disclosure() {
     use crate::model_loader::flash_budget::{estimate_vram_budget_slots, VramBudgetParams};
     use crate::models::compiled::loader::dhc::{
         format_dhc_weight_precision, prepare_native_manifest, probe_dhc_dense_proj_dtype,
@@ -857,47 +819,23 @@ fn modelopt_mixed_precision_auto_native_budget_and_disclosure() {
     let src = xedeek_model_io::CheckpointSource::Safetensors(
         SafetensorsLoader::open(dir.path()).unwrap(),
     );
-    let mut base_man = synthetic_dhc_manifest(dir.path());
-    (base_man.gu_dtype, base_man.dn_dtype) = (TensorDType::Nvfp4G16, TensorDType::Nvfp4G16);
+    let mut man = synthetic_dhc_manifest(dir.path());
+    (man.gu_dtype, man.dn_dtype) = (TensorDType::Nvfp4G16, TensorDType::Nvfp4G16);
 
-    let opts = |weight_precision| CompiledLoadOptions {
-        weight_precision,
-        ..Default::default()
-    };
-
-    let fmt_wp = |m: &_, fb, wp| format_dhc_weight_precision(&src, m, "lm_head", fb, wp);
-    let mut auto_man = base_man.clone();
-    let auto_fb =
-        prepare_native_manifest(&mut auto_man, &src, &opts(WeightPrecision::Auto)).unwrap();
+    let fb = prepare_native_manifest(&mut man, &src).unwrap();
     assert_eq!(
-        (
-            auto_fb,
-            auto_man.lm_head_dtype,
-            auto_man.layer_dhc[0].unwrap().dtype
-        ),
+        (fb, man.lm_head_dtype, man.layer_dhc[0].unwrap().dtype),
         (TensorDType::F16, TensorDType::Q8_0, TensorDType::F16)
     );
     let st = src.as_safetensors().unwrap();
     assert_eq!(
-        probe_dhc_dense_proj_dtype(st, &auto_man.layer_prefix, auto_fb),
+        probe_dhc_dense_proj_dtype(st, &man.layer_prefix, fb),
         TensorDType::Q8_0
     );
     assert_eq!(
-        fmt_wp(&auto_man, auto_fb, WeightPrecision::Auto),
+        format_dhc_weight_precision(&src, &man, "lm_head"),
         "native (NVFP4_G16+MXFP8)"
     );
-
-    let mut native_man = base_man.clone();
-    let native_fb =
-        prepare_native_manifest(&mut native_man, &src, &opts(WeightPrecision::Native)).unwrap();
-    assert_eq!(
-        fmt_wp(&native_man, native_fb, WeightPrecision::Native),
-        "native (NVFP4_G16+MXFP8)"
-    );
-
-    let mut w4_man = base_man;
-    let w4_fb = prepare_native_manifest(&mut w4_man, &src, &opts(WeightPrecision::W4)).unwrap();
-    assert!(fmt_wp(&w4_man, w4_fb, WeightPrecision::W4).contains("[online RTN:"));
 
     // Qwen4-35B-A3B ModelOpt MIXED_PRECISION VRAM budget on 16 GiB Arc A770:
     // ~75-85% hot NVFP4_G16 experts resident in VRAM, ~15-25% cold offloaded to CPU NVFP4_G16.
@@ -1221,7 +1159,6 @@ fn write_minimal_qwen4_gguf(path: &std::path::Path, exp_dt: xedeek_model_io::ggu
 #[test]
 fn qwen4exp_gguf_compiled_plan_vram_budget_and_native_precision_disclosure() {
     use xedeek_core::arch::{EngineRoute, ModelPlan};
-    use xedeek_core::model_registry::WeightPrecision;
     use xedeek_model_io::gguf::GgmlType;
 
     use super::super::loader::dhc::{format_dhc_weight_precision, prepare_native_manifest};
@@ -1279,31 +1216,16 @@ fn qwen4exp_gguf_compiled_plan_vram_budget_and_native_precision_disclosure() {
     assert_eq!(est.recommended_hot_cap, 256);
     assert!(est.fixed_vram_bytes + 256 * est.expert_slot_bytes_all_layers <= cap_15_4g);
 
-    // 2. Native precision disclosure & gate on synthetic Qwen4 GGUF (`Q3_K` vs unquantized `BF16`)
+    // 2. Native precision disclosure on synthetic Qwen4 GGUF (`Q3_K`)
     let dir = tempfile::tempdir().unwrap();
     let q3_path = dir.path().join("qwen4_q3k.gguf");
     write_minimal_qwen4_gguf(&q3_path, GgmlType::Q3_K);
     let mut man_q3 = xedeek_model_io::inspect_model_path(&q3_path).unwrap();
     let src_q3 = xedeek_model_io::CheckpointSource::open(&q3_path).unwrap();
-    let opts_native = CompiledLoadOptions {
-        weight_precision: WeightPrecision::Native,
-        ..Default::default()
-    };
-    let fb = prepare_native_manifest(&mut man_q3, &src_q3, &opts_native).unwrap();
+    let fb = prepare_native_manifest(&mut man_q3, &src_q3).unwrap();
     assert_eq!(fb, TensorDType::Q8_0);
     assert_eq!(
-        format_dhc_weight_precision(&src_q3, &man_q3, "output", fb, WeightPrecision::Auto),
+        format_dhc_weight_precision(&src_q3, &man_q3, "output"),
         "native (GGUF W3A16_G64)"
     );
-
-    let bf16_path = dir.path().join("qwen4_bf16.gguf");
-    write_minimal_qwen4_gguf(&bf16_path, GgmlType::BF16);
-    let mut man_bf = xedeek_model_io::inspect_model_path(&bf16_path).unwrap();
-    let src_bf = xedeek_model_io::CheckpointSource::open(&bf16_path).unwrap();
-    assert!(prepare_native_manifest(&mut man_bf.clone(), &src_bf, &opts_native).is_err());
-    let fb_bf =
-        prepare_native_manifest(&mut man_bf, &src_bf, &CompiledLoadOptions::default()).unwrap();
-    let label_bf =
-        format_dhc_weight_precision(&src_bf, &man_bf, "output", fb_bf, WeightPrecision::Auto);
-    assert!(label_bf.contains("[online RTN:") && label_bf.contains("MoE ->"));
 }

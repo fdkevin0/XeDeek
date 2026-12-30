@@ -88,9 +88,6 @@ pub struct LoadRequest {
     /// Optional speculative decoding override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_enabled: Option<bool>,
-    /// Optional weight conversion policy for this load.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub weight_precision: Option<xedeek_core::model_registry::WeightPrecision>,
     /// Optional context length override for this load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ctx: Option<usize>,
@@ -882,7 +879,6 @@ impl LifecycleActor {
 
         let mut canonical_spec = resolved_spec.clone();
         canonical_spec.spec_enabled = effective_spec_override;
-        canonical_spec.weight_precision = Some(resolved_spec.weight_precision.unwrap_or_default());
         canonical_spec.max_ctx = Some(desired_ctx);
         canonical_spec.max_batch_size = Some(desired_batch);
         canonical_spec.zero_host_kv = Some(
@@ -1386,7 +1382,6 @@ fn apply_load_overrides(
     resolved_spec: &mut ModelSpec,
     has_available_draft: bool,
 ) -> Result<(), String> {
-    resolved_spec.weight_precision = req.weight_precision.or(resolved_spec.weight_precision);
     resolved_spec.zero_host_kv = req.zero_host_kv.or(resolved_spec.zero_host_kv);
     resolved_spec.dc_box = req.dc_box.or(resolved_spec.dc_box);
     if let Some(dc_box) = resolved_spec.dc_box.or(daemon_cfg.dc_box) {

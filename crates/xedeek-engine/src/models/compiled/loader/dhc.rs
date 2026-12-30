@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use crate::kv::mflashkv::MFlashKvOverlay;
 use bytemuck::cast_slice;
-use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{MemoryClass, ModelConfig, TensorDType};
 use xedeek_gpu::{
@@ -16,8 +15,8 @@ use xedeek_gpu::{
 };
 use xedeek_model_io::{
     concat_packed_linears, load_deinterleaved_q_gate, load_linear, loader_has_mxfp8,
-    loader_has_nvfp4, loader_has_prequant, precision::dense_targets, probe_linear_dtype,
-    require_packed_experts, CheckpointSource, HfDirManifest, HfDynamicHcMeta, SafetensorsLoader,
+    loader_has_nvfp4, loader_has_prequant, probe_linear_dtype, require_packed_experts,
+    CheckpointSource, HfDirManifest, HfDynamicHcMeta, SafetensorsLoader,
 };
 use xedeek_sys::{fs_available_bytes, host_mem_available_bytes};
 
@@ -478,19 +477,6 @@ fn alloc_tiered_kv_device(
     ))
 }
 
-fn needs_online_proj_quant(loader: &SafetensorsLoader, prefix: &str, target: TensorDType) -> bool {
-    if target == TensorDType::F16
-        || loader_has_nvfp4(loader, prefix)
-        || loader_has_prequant(loader, prefix)
-    {
-        return false;
-    }
-    if loader_has_mxfp8(loader, prefix) {
-        return target != TensorDType::Q8_0;
-    }
-    loader.has(&format!("{prefix}.weight"))
-}
-
 pub(crate) fn probe_dhc_dense_proj_dtype(
     loader: &SafetensorsLoader,
     layer_prefix: &str,
@@ -512,14 +498,12 @@ pub(crate) fn probe_dhc_dense_proj_dtype(
     fallback
 }
 
-fn format_dhc_gguf_weight_precision(
-    gguf: &xedeek_model_io::GgufLoader,
-    gmeta: &xedeek_model_io::gguf::config::GgufArchMeta,
+pub(crate) fn format_dhc_weight_precision(
+    src: &CheckpointSource,
     man: &HfDirManifest,
-    requested: WeightPrecision,
+    lm_prefix: &str,
 ) -> String {
-    let audit = xedeek_model_io::gguf::config::audit_gguf_online_quant(gguf, gmeta);
-    if !audit.has_online_rtn() {
+    if src.is_gguf() {
         let tag = match (man.gu_dtype, man.dn_dtype) {
             (TensorDType::W3A16G64, TensorDType::W3A16G64) => "W3A16_G64",
             (TensorDType::W4A16G32Asym, TensorDType::W4A16G32Asym) => "W4A16_G32_ASYM",
@@ -527,85 +511,8 @@ fn format_dhc_gguf_weight_precision(
         };
         return format!("native (GGUF {tag})");
     }
-    let mut notes = Vec::new();
-    if audit.float_dense_to_q8 {
-        notes.push("F32 -> Q8_0");
-    }
-    if audit.high_prec_moe_to_w4 {
-        notes.push(if man.gu_dtype == TensorDType::W3A16G64 {
-            "MoE -> W3A16_G64"
-        } else {
-            "MoE -> W4A16_G32_ASYM"
-        });
-    }
-    format!("{requested} [online RTN: {}]", notes.join(", "))
-}
-
-pub(crate) fn format_dhc_weight_precision(
-    src: &CheckpointSource,
-    man: &HfDirManifest,
-    lm_prefix: &str,
-    fallback: TensorDType,
-    requested: WeightPrecision,
-) -> String {
-    if let (Some(gguf), Some(gmeta)) = (src.as_gguf(), src.gguf_arch_meta()) {
-        return format_dhc_gguf_weight_precision(gguf, gmeta, man, requested);
-    }
-    let Some(loader) = src.as_safetensors() else {
-        return format!("{requested}");
-    };
-    let (nl, num_e) = (
-        man.config.num_hidden_layers as usize,
-        man.config.moe.num_experts as usize,
-    );
-    let online_experts = require_packed_experts(loader, &man.layer_prefix, nl, num_e).is_err();
-    let online_dense = fallback != TensorDType::F16
-        && (0..nl).any(|l| {
-            let lp = format!("{}{l}", man.layer_prefix);
-            let projs: &[&str] = if man.config.is_gdn_layer(l as u32) {
-                &[
-                    "linear_attn.in_proj_qkv",
-                    "linear_attn.in_proj_z",
-                    "linear_attn.out_proj",
-                    "mlp.shared_expert.gate_proj",
-                    "mlp.shared_expert.up_proj",
-                    "mlp.shared_expert.down_proj",
-                ]
-            } else {
-                &[
-                    "self_attn.q_proj",
-                    "self_attn.k_proj",
-                    "self_attn.v_proj",
-                    "self_attn.o_proj",
-                    "mlp.shared_expert.gate_proj",
-                    "mlp.shared_expert.up_proj",
-                    "mlp.shared_expert.down_proj",
-                ]
-            };
-            projs
-                .iter()
-                .any(|s| needs_online_proj_quant(loader, &format!("{lp}.{s}"), fallback))
-        });
-    let online_head = needs_online_proj_quant(loader, lm_prefix, man.lm_head_dtype);
-    let online_dhc = man
-        .layer_dhc
-        .iter()
-        .chain(&man.layer_mlp_dhc)
-        .flatten()
-        .chain(&man.final_dhc)
-        .any(|m| m.dtype == TensorDType::Q8_0);
-    let online_ple = man.ple_meta.as_ref().is_some_and(|pm| {
-        needs_online_proj_quant(
-            loader,
-            &format!(
-                "{}{}.ple.key_proj",
-                man.layer_prefix, man.config.residual.ple_layer
-            ),
-            pm.proj_dtype,
-        )
-    });
-    if !online_experts && !online_dense && !online_head && !online_dhc && !online_ple {
-        let has_mxfp8 = loader_has_mxfp8(loader, lm_prefix)
+    let has_mxfp8 = src.as_safetensors().is_some_and(|loader| {
+        loader_has_mxfp8(loader, lm_prefix)
             || loader_has_mxfp8(
                 loader,
                 &format!("{}0.mlp.shared_expert.gate_proj", man.layer_prefix),
@@ -613,39 +520,23 @@ pub(crate) fn format_dhc_weight_precision(
             || loader_has_mxfp8(
                 loader,
                 &format!("{}0.linear_attn.in_proj_qkv", man.layer_prefix),
-            );
-        let tag = match (man.gu_dtype, man.dn_dtype) {
-            (TensorDType::W3A16G64, TensorDType::W4A16G128) => "W3A16/W4A16",
-            (TensorDType::W3A16G64, TensorDType::W3A16G64) => "W3A16_G64",
-            (TensorDType::Nvfp4G16, _) if has_mxfp8 => "NVFP4_G16+MXFP8",
-            (TensorDType::Nvfp4G16, _) => "NVFP4_G16",
-            _ => "W4A16_G128",
-        };
-        return format!("native ({tag})");
-    }
-    let mut notes = Vec::new();
-    if online_dense {
-        notes.push(format!("FP16/BF16 -> {fallback:?}"));
-    }
-    if online_head || online_dhc || online_ple {
-        notes.push("head/DHC Q8_0".into());
-    }
-    if online_experts {
-        notes.push("experts -> W4A16_G128".into());
-    }
-    format!("{requested} [online RTN: {}]", notes.join(", "))
+            )
+    });
+    let tag = match (man.gu_dtype, man.dn_dtype) {
+        (TensorDType::W3A16G64, TensorDType::W4A16G128) => "W3A16/W4A16",
+        (TensorDType::W3A16G64, TensorDType::W3A16G64) => "W3A16_G64",
+        (TensorDType::Nvfp4G16, _) if has_mxfp8 => "NVFP4_G16+MXFP8",
+        (TensorDType::Nvfp4G16, _) => "NVFP4_G16",
+        _ => "W4A16_G128",
+    };
+    format!("native ({tag})")
 }
 
 pub(crate) fn prepare_native_manifest(
     man: &mut HfDirManifest,
     src: &CheckpointSource,
-    opts: &CompiledLoadOptions,
 ) -> Result<TensorDType, EngineError> {
-    xedeek_model_io::precision::validate_precision(man.family, opts.weight_precision)?;
-    if let (Some(gguf), Some(gmeta)) = (src.as_gguf(), src.gguf_arch_meta()) {
-        if opts.weight_precision == WeightPrecision::Native {
-            xedeek_model_io::gguf::config::require_native_gguf(gguf, gmeta)?;
-        }
+    if src.is_gguf() {
         // GGUF dense projections probe per-tensor directly from GGUF headers; Q8_0 is the
         // representative dense budget estimate for GGUF Qwen4 checkpoints.
         return Ok(TensorDType::Q8_0);
@@ -653,41 +544,33 @@ pub(crate) fn prepare_native_manifest(
     let loader = src.as_safetensors().ok_or_else(|| {
         EngineError::Runtime("DynamicHc loading requires a Safetensors or GGUF checkpoint".into())
     })?;
-    let (fallback, head) = dense_targets(opts.weight_precision);
-    if matches!(
-        opts.weight_precision,
-        WeightPrecision::Auto | WeightPrecision::Native
-    ) {
-        if opts.weight_precision == WeightPrecision::Native {
-            let (nl, num_e) = (
-                man.config.num_hidden_layers as usize,
-                man.config.moe.num_experts as usize,
-            );
-            require_packed_experts(loader, &man.layer_prefix, nl, num_e)?;
-        }
-        if man.lm_head_dtype == TensorDType::Q8_0 && !loader_has_mxfp8(loader, "lm_head") {
-            man.lm_head_dtype = head;
-        }
-        for m in man
-            .layer_dhc
-            .iter_mut()
-            .chain(&mut man.layer_mlp_dhc)
-            .flatten()
-            .chain(&mut man.final_dhc)
-            .filter(|m| m.dtype == TensorDType::Q8_0)
-        {
-            (m.dtype, m.up_k_pad) = (TensorDType::F16, m.lowrank);
-        }
-        if let Some(ple) = man.ple_meta.as_mut() {
-            ple.proj_dtype = resolve_native_ple_proj_dtype(
-                loader,
-                &man.layer_prefix,
-                man.config.residual.ple_layer,
-                fallback,
-            );
-        }
+    let (nl, num_e) = (
+        man.config.num_hidden_layers as usize,
+        man.config.moe.num_experts as usize,
+    );
+    require_packed_experts(loader, &man.layer_prefix, nl, num_e)?;
+    if man.lm_head_dtype == TensorDType::Q8_0 && !loader_has_mxfp8(loader, "lm_head") {
+        man.lm_head_dtype = TensorDType::F16;
     }
-    Ok(fallback)
+    for m in man
+        .layer_dhc
+        .iter_mut()
+        .chain(&mut man.layer_mlp_dhc)
+        .flatten()
+        .chain(&mut man.final_dhc)
+        .filter(|m| m.dtype == TensorDType::Q8_0)
+    {
+        (m.dtype, m.up_k_pad) = (TensorDType::F16, m.lowrank);
+    }
+    if let Some(ple) = man.ple_meta.as_mut() {
+        ple.proj_dtype = resolve_native_ple_proj_dtype(
+            loader,
+            &man.layer_prefix,
+            man.config.residual.ple_layer,
+            TensorDType::F16,
+        );
+    }
+    Ok(TensorDType::F16)
 }
 
 #[expect(
@@ -703,7 +586,7 @@ pub(super) fn load_dhc_parts(
 ) -> Result<BackendParts, EngineError> {
     let _ = validate_dhc_zero_host_kv(lc.opts)?;
     let mut man = man_in.clone();
-    let fallback = prepare_native_manifest(&mut man, lc.src, lc.opts)?;
+    let fallback = prepare_native_manifest(&mut man, lc.src)?;
     let cfg = lc.cfg;
     let (nl, h, inter, num_e) = (
         cfg.num_hidden_layers as usize,
@@ -1023,9 +906,8 @@ pub(super) fn load_dhc_parts(
         lens.total_bytes() as u64,
         ple_row_b,
     );
-    let fp = format!("{}|weights={}", man.fingerprint, lc.opts.weight_precision);
-    let effective_weight_precision =
-        format_dhc_weight_precision(lc.src, &man, &lm_prefix, fallback, lc.opts.weight_precision);
+    let fp = man.fingerprint.clone();
+    let effective_weight_precision = format_dhc_weight_precision(lc.src, &man, &lm_prefix);
     Ok(args!(BackendParts;
         weight_arena: tp.arena, norm_weights: Vec::new(), layers: layers, lm_head: None,
         embed_tokens_f16: embed_tokens_f16, kv_store: CompiledKvStore::Tiered(Box::new(tkv)),

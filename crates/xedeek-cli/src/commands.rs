@@ -358,7 +358,6 @@ fn persist_use_overrides(
         }
     }
     spec.spec_enabled = args.spec_enabled_override().or(spec.spec_enabled);
-    spec.weight_precision = args.weight_precision.or(spec.weight_precision);
     spec.max_ctx = args.max_ctx.or(spec.max_ctx);
     spec.max_batch_size = args.max_batch_size.map(usize::from).or(spec.max_batch_size);
     spec.zero_host_kv = args.zero_host_kv_override().or(spec.zero_host_kv);
@@ -417,7 +416,6 @@ pub async fn cmd_use(args: &UseArgs, xdg: &XdgPaths) -> Result<()> {
         force: args.force,
         drain_timeout_secs: None,
         spec_enabled: args.spec_enabled_override(),
-        weight_precision: args.weight_precision,
         max_ctx: args.max_ctx,
         max_batch_size: args.max_batch_size.map(usize::from),
         keep_alive_secs,
@@ -1056,7 +1054,6 @@ mod tests {
             force: false,
             spec: true,
             no_spec: false,
-            weight_precision: None,
             max_ctx: None,
             max_batch_size: None,
             keep_alive: None,

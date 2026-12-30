@@ -121,7 +121,6 @@ impl EmbeddedMtpRunner {
         max_ctx: usize,
     ) -> Result<Self, EngineError> {
         let h = model.mtp_host();
-        xedeek_model_io::precision::require_w4_draft(h.weight_precision)?;
         let (ctx, target_cfg, target_dir) = (
             h.runtime.context().clone(),
             h.cfg,

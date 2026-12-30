@@ -51,16 +51,16 @@ define_arena_workspace! {
     }
 }
 
-/// Default pruned `W4A16_G128` draft LM head row count (`32,768`, 64-aligned) synthesized from
+/// Default pruned draft LM head row count (`32,768`, 64-aligned) synthesized from
 /// Target's `lm_head` when a DFlash / DFlash2 checkpoint omits its own `lm_head.weight` and
 /// Target's shared `lm_head` is wider than 4-bit (`Q8_0`).
 pub const DFLASH2_PRUNED_DRAFT_VOCAB: usize = 32_768;
 
-/// Returns `true` when synthesizing a pruned `32K` `W4A16_G128` draft LM head is beneficial over
+/// Returns `true` when synthesizing a pruned `32K` draft LM head is beneficial over
 /// sharing Target's full-vocab `lm_head`.
 ///
-/// Targets with `Q8_0` LM heads pay 2× weight traffic and FP32 `q8_lm_head` launch overhead across
-/// `M = 7..15` draft tokens (`+12%..+16%` speedup with pruned `32K` W4). Targets already using
+/// Targets with `Q8_0` LM heads pay full-vocab traffic across `M = 7..15` draft tokens; pruning to
+/// `32K` rows avoids full-vocab projection without lossy W4 re-quantization. Targets already using
 /// 4-bit FP16 LM heads (`W4A16G128` / `Nvfp4G16`, e.g. `Qwen3.5-27B`) run fast 4-bit drafting
 /// with zero vocabulary truncation and zero extra VRAM.
 #[must_use]
@@ -70,7 +70,7 @@ pub const fn should_prune_dflash2_lm_head(target_lm_dtype: TensorDType) -> bool 
 
 pub use xedeek_model_io::PrunedDraftLmHead;
 
-/// Extracts a pruned `W4A16_G128` draft LM head directly from `target_dir`'s `lm_head` /
+/// Extracts a pruned draft LM head directly from `target_dir`'s `lm_head` /
 /// `embed_tokens` Safetensors when a DFlash / DFlash2 checkpoint omits its own `lm_head`.
 pub fn load_dflash2_pruned_lm_head(
     draft_dir: &Path,
@@ -144,7 +144,7 @@ pub(crate) struct DFlash2LoadedState {
     pub(crate) selector: Option<DFlash2PathSelector<'static>>,
 }
 
-const W4: WeightQuant = WeightQuant::W4A16G128;
+const DENSE_FB: TensorDType = TensorDType::Q8_0;
 
 fn find_pfx(ld: &SafetensorsLoader, sfx: &str) -> Option<String> {
     [
@@ -193,7 +193,13 @@ fn load_conv_pass(
     let proj = match proj_k {
         Some(k) => {
             let (r, c) = expect_2d(&ld.tensor_info(&k)?.2.shape, &k)?;
-            p.linear_fixed(strip_w(&k), W4, TensorDType::W4A16G128, r, c)?
+            p.linear_fixed(
+                strip_w(&k),
+                WeightQuant::W4A16G128,
+                TensorDType::W4A16G128,
+                r,
+                c,
+            )?
         }
         None => LinearWeight::default(),
     };
@@ -217,8 +223,8 @@ fn load_dflash2_layer_pass(
         None => DevSlice::null(),
     };
     let fp8 = p.fp8_block();
-    let qkv = p.custom_packed(W4, qkv_dim, hidden, || {
-        let qk = req_layer(ld, l, "self_attn.q_proj.weight")?;
+    let qk = req_layer(ld, l, "self_attn.q_proj.weight")?;
+    let qkv = p.custom_packed_probed(strip_w(&qk), DENSE_FB, qkv_dim, hidden, || {
         let kk = req_layer(ld, l, "self_attn.k_proj.weight")?;
         let vk = req_layer(ld, l, "self_attn.v_proj.weight")?;
         Ok(load_fused_qkv(
@@ -226,14 +232,13 @@ fn load_dflash2_layer_pass(
             strip_w(&qk),
             strip_w(&kk),
             strip_w(&vk),
-            TensorDType::W4A16G128,
+            DENSE_FB,
             fp8,
         )?)
     })?;
-    let o = p.linear_fixed(
+    let o = p.linear_probed(
         strip_w(&req_layer(ld, l, "self_attn.o_proj.weight")?),
-        W4,
-        TensorDType::W4A16G128,
+        DENSE_FB,
         hidden,
         q_dim,
     )?;
@@ -243,21 +248,20 @@ fn load_dflash2_layer_pass(
         false,
         hidden,
     )?;
-    let gate_up = p.custom_packed(W4, 2 * inter, hidden, || {
-        let gk = req_layer(ld, l, "mlp.gate_proj.weight")?;
+    let gk = req_layer(ld, l, "mlp.gate_proj.weight")?;
+    let gate_up = p.custom_packed_probed(strip_w(&gk), DENSE_FB, 2 * inter, hidden, || {
         let uk = req_layer(ld, l, "mlp.up_proj.weight")?;
         Ok(load_fused_gate_up(
             ld,
             strip_w(&gk),
             strip_w(&uk),
-            TensorDType::W4A16G128,
+            DENSE_FB,
             fp8,
         )?)
     })?;
-    let down = p.linear_fixed(
+    let down = p.linear_probed(
         strip_w(&req_layer(ld, l, "mlp.down_proj.weight")?),
-        W4,
-        TensorDType::W4A16G128,
+        DENSE_FB,
         hidden,
         inter,
     )?;
@@ -521,13 +525,7 @@ fn upload_dflash2_weights(
         Some(source),
         fp8_block,
         |p| {
-            let d_fc = p.linear_fixed(
-                strip_w(&keys.fc_key),
-                W4,
-                TensorDType::W4A16G128,
-                fc_r,
-                fc_c,
-            )?;
+            let d_fc = p.linear_probed(strip_w(&keys.fc_key), DENSE_FB, fc_r, fc_c)?;
             let d_hidden_norm = match keys.hnorm_key.as_deref() {
                 Some(k) => p.norm(k, false, hidden)?,
                 None => DevSlice::null(),
@@ -535,14 +533,15 @@ fn upload_dflash2_weights(
             let d_final_norm = p.norm(&keys.fnorm_key, false, hidden)?;
             let d_lm_head = if let (Some(lk), Some((r, c))) = (keys.lm_key.as_deref(), keys.lm_dims)
             {
-                p.linear_fixed(strip_w(lk), W4, TensorDType::W4A16G128, r, c)?
+                p.linear_probed(strip_w(lk), DENSE_FB, r, c)?
             } else if let Some(ref plm) = keys.pruned_lm {
+                let q = WeightQuant::from_tensor_dtype(plm.linear.dtype())?;
                 p.raw_linear(
-                    W4,
-                    plm.draft_to_target.len(),
-                    hidden,
-                    cast_slice(&plm.qw),
-                    cast_slice(&plm.sc),
+                    q,
+                    plm.linear.rows(),
+                    plm.linear.cols(),
+                    plm.linear.qweight_bytes(),
+                    plm.linear.scale_bytes(),
                 )?
             } else {
                 LinearWeight::default()
@@ -807,13 +806,13 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::fs;
-    use xedeek_core::quant::w4a16::W4A16G128Spec;
+    use xedeek_core::quant::q8::Q8G128Spec;
     use xedeek_model_io::{
         load_pruned_draft_vocab_map, write_safetensors, SafetensorsOutputTensor,
     };
 
     #[test]
-    fn load_dflash2_pruned_lm_head_extracts_mapped_w4a16_rows() {
+    fn load_dflash2_pruned_lm_head_extracts_mapped_q8_rows() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (target_dir, draft_dir) = (tmp.path().join("target"), tmp.path().join("draft"));
         fs::create_dir_all(&target_dir).expect("mkdir target");
@@ -853,13 +852,14 @@ mod tests {
         assert!(pruned.draft_to_target.contains(&255));
         assert!(pruned.draft_to_target.contains(&500));
         assert!(pruned.draft_to_target.contains(&511));
+        assert_eq!(pruned.linear.dtype(), TensorDType::Q8_0);
         assert_eq!(
-            pruned.qw.len(),
-            W4A16G128Spec::qweight_u32_count(pruned_vocab, hidden)
+            pruned.linear.qweight_bytes().len(),
+            Q8G128Spec::qweight_u32_count(pruned_vocab, hidden) * 4
         );
         assert_eq!(
-            pruned.sc.len(),
-            W4A16G128Spec::scale_f16_count(pruned_vocab, hidden)
+            pruned.linear.scale_bytes().len(),
+            Q8G128Spec::scale_f16_count(pruned_vocab, hidden) * 2
         );
         assert!(
             load_pruned_draft_vocab_map(&draft_dir, &target_dir, 256, 32_768)

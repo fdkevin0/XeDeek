@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use xedeek_core::arch::{EngineRoute, ModelPlan, ResidualSpec};
-use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::rope::{build_rope_cos_sin_f16_with_freqs, build_rope_cos_sin_f32_with_freqs};
 use xedeek_core::{MemoryClass, ModelConfig, TensorDType};
 use xedeek_gpu::{
@@ -365,12 +364,6 @@ impl CompiledEngine {
         opts: &CompiledLoadOptions,
     ) -> Result<Self, EngineError> {
         let t0 = Instant::now();
-        xedeek_model_io::precision::validate_precision(cfg.family, opts.weight_precision)?;
-        if opts.weight_precision == WeightPrecision::Native {
-            if let (Some(gguf), Some(meta)) = (src.as_gguf(), src.gguf_arch_meta()) {
-                xedeek_model_io::gguf::config::require_native_gguf(gguf, meta)?;
-            }
-        }
         let ar_block = match plan.residual {
             ResidualSpec::AttnRes { block_size } => Some((block_size as usize).max(1)),
             _ => None,
@@ -383,7 +376,7 @@ impl CompiledEngine {
             paged_meta.is_some(),
         );
         if let Some(m) = paged_meta {
-            if m.num_moe_layers > 0 && opts.weight_precision == WeightPrecision::Native {
+            if m.num_moe_layers > 0 {
                 if let Some(ld) = src.as_safetensors() {
                     xedeek_model_io::require_packed_experts_from(
                         ld,
@@ -460,14 +453,7 @@ impl CompiledEngine {
             .map(|m| weights::probe_mla_units(src, plan, m))
             .transpose()?;
         let def_units = if is_wide {
-            if matches!(
-                opts.weight_precision,
-                WeightPrecision::W4 | WeightPrecision::W4Conservative
-            ) {
-                wide_res::WIDE_RES_W4A16_KERNEL_UNITS
-            } else {
-                wide_res::WIDE_RES_KERNEL_UNITS
-            }
+            wide_res::WIDE_RES_KERNEL_UNITS
         } else if is_dhc {
             if src.is_gguf() {
                 dhc::DHC_GGUF_KERNEL_UNITS
@@ -712,7 +698,7 @@ impl CompiledEngine {
             })
             .collect();
         let mut engine = args!(Self;
-            model_name: model_name, model_dir: model_path.to_path_buf(), weight_precision: opts.weight_precision,
+            model_name: model_name, model_dir: model_path.to_path_buf(),
             effective_weight_precision: parts.effective_weight_precision,
             weight_label: parts.weight_label, hf_fingerprint: parts.hf_fingerprint,
             cfg: *cfg, runtime: runtime, catalog: catalog, program: program, embed_tokens_f16: parts.embed_tokens_f16,
@@ -769,7 +755,6 @@ impl CompiledEngine {
         tracing::info!(
             model = %engine.model_name,
             family = %engine.cfg.family.as_str(),
-            requested_weight_precision = %engine.weight_precision,
             weight_precision = %engine.effective_weight_precision,
             kv_precision = %kv_precision,
             max_ctx = engine.max_ctx,

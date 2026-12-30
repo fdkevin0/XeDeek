@@ -5,7 +5,7 @@ Pure Safe Rust LLM inference engine (`7/10` `#![forbid(unsafe_code)]`) for Intel
 ## Highlights
 
 - **Zero-UMD `Direct-xe` default**: Speaks directly to Linux `xe.ko` (`acm-g10` / `bmg-g21`) with embedded `XZFB` AOT kernel packs — no `libsycl`, no Python runtime, and no `intel-level-zero-gpu` / `libze_loader.so.1` required (`spir64` Level Zero JIT fallback included).
-- **Direct HF Safetensors & GGUF v2/v3 (`0 B` cache)**: NVIDIA ModelOpt `MIXED_PRECISION` (`NVFP4_G16+MXFP8`), AutoRound (`W3_GU_W4_DN`, `W4A16_G128`), GGUF (`Q3_K_XXS`/`IQ3_*` → `W3A16_G64`, `Q4_K`/`Q4_0`/`IQ4_*` → `W4A16_G32_ASYM`, `Q5`/`Q6_K`/`Q8_0`/`F16`/`BF16` → `Q8_0`, `MXFP4`), `MXFP4_G32`, `NVFP4_G16`, GPTQ/`compressed-tensors`, FP8/BF16, and Embedded MTP / `DFlash` / `DFlash2` / `EAGLE-3`.
+- **Direct HF Safetensors & GGUF v2/v3 ("What You Pull Is What You Run", `0 B` cache)**: Pre-quantized checkpoints run natively without silent lossy W4/W3 downgrade — NVIDIA ModelOpt `MIXED_PRECISION` (`NVFP4_G16+MXFP8`), AutoRound (`W3_GU_W4_DN`, `W4A16_G128`), GGUF (`Q3_K_XXS`/`IQ3_*` → `W3A16_G64`, `Q4_K`/`Q4_0`/`IQ4_*` → `W4A16_G32_ASYM`, `Q5`/`Q6_K`/`Q8_0`/`F16`/`BF16` → `Q8_0`, `MXFP4`), `MXFP4_G32`, `NVFP4_G16`, GPTQ/`compressed-tensors`, FP8/BF16, and native Embedded MTP / `DFlash` / `DFlash2` / `EAGLE-3`.
 - **Single self-contained binary**: CalVer (`v0.YYYYMMDD.N`) release with `xedeek self update` (SHA-256 verified + automatic `.prev` rollback), `xedeek models --recommend`, and `xedeek run <alias>`.
 
 ## Quick Start

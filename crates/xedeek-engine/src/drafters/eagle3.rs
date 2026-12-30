@@ -7,7 +7,7 @@ use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_gpu::{
     AttnKernels, DevBufRef, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context,
-    PinnedHostBuffer, TypedResidual, TypedW4a16LinearArgs, W4a16Kernels,
+    PinnedHostBuffer, TypedResidual,
 };
 use xedeek_model_io::{inspect_hf_draft_dir, CheckpointSource, HfDraftFamily, SafetensorsLoader};
 
@@ -19,7 +19,7 @@ use crate::causal_target::{
     rmsnorm_f16_typed, CustomSpecOutput, DevSlice, SpecDecodeConfig, SpeculativeStats,
 };
 use crate::kv::paged::{PagedKvConfig, PagedKvDevice};
-use crate::linear_dispatch::{LinearWeight, WeightQuant};
+use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::{LmHeadDevice, LM_VERIFY_TOPK};
 use crate::model_loader::{stage_embed_to_dev, upload_rope_tables_buf, DenseMlpWeights, QkvWeight};
 use crate::policy::{
@@ -297,8 +297,9 @@ impl Eagle3Drafter {
     ) -> Result<(), EngineError> {
         let m_i32 = tokens.len() as i32;
         let hidden = self.cfg.hidden_size as i32;
-        let (qkv_dim, qkv_in) = (
-            self.cfg.qkv_dim() as i32,
+        let (q_dim, kv_dim, qkv_in) = (
+            self.cfg.q_dim() as i32,
+            self.cfg.kv_dim() as i32,
             self.cfg.effective_qkv_in_dim() as i32,
         );
         stage_embed_to_dev(
@@ -329,40 +330,19 @@ impl Eagle3Drafter {
             None,
             &[],
         )?;
-        {
-            let m_u = tokens.len();
-            let (qkv_dim_u, qkv_in_u) = (qkv_dim as usize, qkv_in as usize);
-            let mut ws = self.ws_arena.disjoint_scope();
-            let x = self
-                .d_eagle_qkv_in
-                .borrow_ref::<u16>(&mut ws, m_u * qkv_in_u)?;
-            let y = self.d_qkv.borrow_mut::<u16>(&mut ws, m_u * qkv_dim_u)?;
-            let qw = self
-                .w
-                .qkv
-                .w
-                .as_typed_ref::<u32>(&self.weight_arena, qkv_dim_u * (qkv_in_u / 8))?;
-            let sc = self
-                .w
-                .qkv
-                .s
-                .as_typed_ref::<u16>(&self.weight_arena, qkv_dim_u * (qkv_in_u / 128))?;
-            W4a16Kernels::new(exec.catalog).w4a16_linear(
-                exec.list,
-                TypedW4a16LinearArgs {
-                    x,
-                    qweight: qw,
-                    scales: sc,
-                    y,
-                    m: m_i32,
-                    n: qkv_dim,
-                    k: qkv_in,
-                    residual: TypedResidual::None,
-                },
-                None,
-                &[],
-            )?;
-        }
+        self.w.qkv.dispatch_arena(
+            exec.catalog,
+            &self.weight_arena,
+            &mut self.ws_arena,
+            exec.list,
+            self.d_eagle_qkv_in,
+            self.d_qkv,
+            DevSlice::null(),
+            m_i32,
+            q_dim,
+            kv_dim,
+            qkv_in,
+        )?;
         Ok(())
     }
 
@@ -808,7 +788,7 @@ fn load_eagle3_lm_head(
 ) -> Result<(LmHeadDevice, Vec<i32>), EngineError> {
     let lm_packed =
         meta.source
-            .load_linear(meta.keys.lm_prefix, TensorDType::W4A16G128, meta.fp8_block)?;
+            .load_linear(meta.keys.lm_prefix, TensorDType::Q8_0, meta.fp8_block)?;
     meta.cfg.active_lm_head_vocab = lm_packed.rows() as u32;
     meta.cfg.validate()?;
     if meta.cfg.family != xedeek_core::ModelFamily::Eagle3Draft
@@ -888,7 +868,7 @@ fn upload_eagle3_weights(
         cfg.effective_qkv_in_dim() as usize,
         cfg.eagle_fc_in_dim() as usize,
     );
-    let w4 = TensorDType::W4A16G128;
+    let fb = TensorDType::Q8_0;
     let res = run_two_pass(
         ctx,
         list,
@@ -896,11 +876,11 @@ fn upload_eagle3_weights(
         Some(&meta.source),
         meta.fp8_block,
         |p| {
-            let fc = p.linear_fixed(meta.keys.fc_prefix, WeightQuant::W4A16G128, w4, h, fc_in)?;
+            let fc = p.linear_probed(meta.keys.fc_prefix, fb, h, fc_in)?;
             let final_norm = p.norm(meta.keys.norm_key, false, h)?;
             let attn_norm = p.norm(&format!("{lp}.input_layernorm.weight"), false, h)?;
             let hidden_norm = p.norm(&format!("{lp}.hidden_norm.weight"), false, h)?;
-            let qkv = QkvWeight::load_pass(p, lp, qkv_dim, qkv_in, w4)?;
+            let qkv = QkvWeight::load_pass(p, lp, qkv_dim, qkv_in, fb)?;
             let q_norm = p.norm_if(
                 cfg.mixer.has_qk_norm,
                 &format!("{lp}.self_attn.q_norm.weight"),
@@ -913,15 +893,9 @@ fn upload_eagle3_weights(
                 false,
                 128,
             )?;
-            let o_proj = p.linear_fixed(
-                &format!("{lp}.self_attn.o_proj"),
-                WeightQuant::W4A16G128,
-                w4,
-                h,
-                q_dim,
-            )?;
+            let o_proj = p.linear_probed(&format!("{lp}.self_attn.o_proj"), fb, h, q_dim)?;
             let mlp_norm = p.norm(&format!("{lp}.post_attention_layernorm.weight"), false, h)?;
-            let mlp = DenseMlpWeights::load_pass(p, &format!("{lp}.mlp"), inter, h, w4)?;
+            let mlp = DenseMlpWeights::load_pass(p, &format!("{lp}.mlp"), inter, h, fb)?;
             Ok(Eagle3Weights {
                 fc,
                 final_norm,

@@ -15,8 +15,7 @@ use xedeek_core::quant::w4a16_g32_asym::W4A16G32AsymSpec;
 use xedeek_core::TensorDType;
 
 use crate::quant_ext::{
-    quantize_pack_w4a16_g128, repack_autoround_w3a16_g64, repack_autoround_w4a16_g128,
-    repack_compressed_tensors_w4a16_g128,
+    repack_autoround_w3a16_g64, repack_autoround_w4a16_g128, repack_compressed_tensors_w4a16_g128,
 };
 use crate::safetensors::{decode_safetensors_f32, SafetensorInfo, SafetensorsLoader};
 use crate::HfError;
@@ -603,30 +602,6 @@ fn load_scales_f16_direct(
             "unsupported pre-quantized scale dtype {other:?} for {name}"
         ))),
     }
-}
-
-/// Loads one linear projection from [`SafetensorsLoader`] as canonical `W4A16_G128`.
-pub fn load_linear_as_w4a16(
-    loader: &SafetensorsLoader,
-    prefix: &str,
-) -> Result<PackedMatrix, HfError> {
-    if loader_has_prequant(loader, prefix) {
-        return load_prequant_matrix(loader, prefix, TensorDType::W4A16G128);
-    }
-    let weight_name = format!("{prefix}.weight");
-    let (shape, w) = loader.load_f32(&weight_name)?;
-    if shape.len() != 2 {
-        return Err(HfError::InvalidShape(format!(
-            "expected 2D weight for {weight_name}, got {shape:?}"
-        )));
-    }
-    let (qw, sc) = quantize_pack_w4a16_g128(&w, shape[0], shape[1])?;
-    Ok(PackedMatrix {
-        rows: shape[0],
-        cols: shape[1],
-        qw,
-        sc,
-    })
 }
 
 type SplitTiled<S> = (Vec<u32>, Vec<S>, Vec<u32>, Vec<S>);

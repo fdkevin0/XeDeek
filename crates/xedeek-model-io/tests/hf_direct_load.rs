@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use common::{det_mat, f32_to_bf16_bytes, write_st, StEntry};
 use tempfile::TempDir;
 use xedeek_core::quant::nvfp4::quantize_pack_nvfp4_g16;
+use xedeek_core::quant::q8::dequantize_unpack_q8_g128;
 use xedeek_core::quant::w4a16::dequantize_unpack_w4a16_g128;
 use xedeek_core::{ModelFamily, TensorDType};
 use xedeek_model_io::{
@@ -17,7 +18,7 @@ use xedeek_model_io::{
     load_fused_w13_experts_layer, load_linear, load_moe_experts_layer, load_norm_f32,
     load_ple_meta, load_quantized_f32, load_tensor_f16_bytes, pack_ple_ram_table,
     resolve_tokenizer_path, HfDraftFamily, HfPleDtype, HfPleMeta, HfPleShardSpan, MoeQuantMode,
-    PackedExpertBank, PleRamQuant, SafetensorsLoader, EXPECTED_MTP_TENSORS,
+    PleRamQuant, SafetensorsLoader, EXPECTED_MTP_TENSORS,
 };
 
 fn write_hf_dir(cfg: Option<&str>, entries: &[StEntry]) -> TempDir {
@@ -113,19 +114,6 @@ fn unpack_w4(qw: &[u8], sc: &[u8], rows: usize, cols: usize) -> Vec<f32> {
         cols,
     )
     .unwrap()
-}
-
-fn expect_w4_bank(bank: PackedExpertBank) -> (usize, usize, usize, Vec<u32>, Vec<u16>) {
-    match bank {
-        PackedExpertBank::W4a16 {
-            num_experts,
-            rows_per_expert,
-            cols,
-            qw,
-            sc,
-        } => (num_experts, rows_per_expert, cols, qw, sc),
-        other => panic!("expected W4a16 expert bank, got {other:?}"),
-    }
 }
 
 fn assert_cfg_err(dir: &Path, cfg: &str, needle: &str) {
@@ -388,7 +376,7 @@ fn inspect_hf_draft_dir_detects_dflash2_and_qwen4_is_causal() {
 }
 
 #[test]
-fn dense_gate_up_uses_planar_q8_and_fp16_but_interleaved_w4_tiles() {
+fn dense_gate_up_uses_planar_q8_and_fp16_and_rejects_online_w4() {
     let dir = write_hf_dir(
         None,
         &[
@@ -397,22 +385,19 @@ fn dense_gate_up_uses_planar_q8_and_fp16_but_interleaved_w4_tiles() {
         ],
     );
     let loader = SafetensorsLoader::open(dir.path()).unwrap();
-    let load = |dt| load_fused_gate_up(&loader, "gate", "up", dt, (128, 128)).unwrap();
+    let load = |dt| load_fused_gate_up(&loader, "gate", "up", dt, (128, 128));
 
-    let q8 = load(TensorDType::Q8_0);
+    let q8 = load(TensorDType::Q8_0).unwrap();
     let (gate, up) = q8.qweight_bytes().split_at(32 * 128);
     assert_eq!((gate, up), (&[127u8; 32 * 128][..], &[129u8; 32 * 128][..]));
     assert_approx(f16_at(q8.scale_bytes(), 31), 1.0, 1e-6);
     assert_approx(f16_at(q8.scale_bytes(), 32), 2.0, 1e-6);
 
-    let fp16 = load(TensorDType::F16);
+    let fp16 = load(TensorDType::F16).unwrap();
     assert_approx(f16_at(fp16.qweight_bytes(), 32 * 128 - 1), 127.0, 1e-6);
     assert_approx(f16_at(fp16.qweight_bytes(), 32 * 128), -254.0, 1e-6);
 
-    let w4 = load(TensorDType::W4A16G128);
-    let vals = unpack_w4(w4.qweight_bytes(), w4.scale_bytes(), 64, 128);
-    assert_approx(vals[16 * 128], -254.0, 0.1);
-    assert_approx(vals[32 * 128], 127.0, 0.1);
+    assert!(load(TensorDType::W4A16G128).is_err());
 }
 
 #[test]
@@ -537,30 +522,30 @@ fn load_linear_fusions_and_moe_expert_banks_roundtrip() {
 
     let (dir, _) = write_fusions_and_ple_fixture();
     let loader = SafetensorsLoader::open(dir.path()).unwrap();
-    let w4 = TensorDType::W4A16G128;
+    let q8 = TensorDType::Q8_0;
 
     let qkv = load_fused_qkv(
         &loader,
         "l0.q_proj",
         "l0.k_proj",
         "l0.v_proj",
-        w4,
+        q8,
         (128, 128),
     )
     .unwrap();
-    assert_eq!((qkv.dtype(), qkv.rows(), qkv.cols()), (w4, 256, 128));
+    assert_eq!((qkv.dtype(), qkv.rows(), qkv.cols()), (q8, 256, 128));
     assert_eq!(
-        load_linear(&loader, "l0.q_proj", TensorDType::Q8_0, (128, 128))
+        load_linear(&loader, "l0.q_proj", q8, (128, 128))
             .unwrap()
             .dtype(),
-        TensorDType::Q8_0
+        q8
     );
-    let (qo, go) = load_deinterleaved_q_gate(&loader, "l0.q_gated", 2, 64, w4, (128, 128)).unwrap();
+    let (qo, go) = load_deinterleaved_q_gate(&loader, "l0.q_gated", 2, 64, q8, (128, 128)).unwrap();
     assert_eq!(
         (qo.rows(), qo.cols(), go.rows(), go.cols()),
         (128, 128, 128, 128)
     );
-    let gu = load_fused_gate_up(&loader, "l0.gate_proj", "l0.up_proj", w4, (128, 128)).unwrap();
+    let gu = load_fused_gate_up(&loader, "l0.gate_proj", "l0.up_proj", q8, (128, 128)).unwrap();
     assert_eq!((gu.rows(), gu.cols()), (256, 128));
     assert_approx(
         load_norm_f32(&loader, "l0.norm.weight", true).unwrap()[0],
@@ -568,7 +553,8 @@ fn load_linear_fusions_and_moe_expert_banks_roundtrip() {
         1e-3,
     );
 
-    let (gu_bank, dn_bank) = load_moe_experts_layer(
+    // Unquantized BF16 Safetensors MoE experts must be rejected cleanly (no online lossy W4/W3).
+    assert!(load_moe_experts_layer(
         &loader,
         "model.layers.",
         0,
@@ -578,16 +564,7 @@ fn load_linear_fusions_and_moe_expert_banks_roundtrip() {
         MoeQuantMode::W4a16G128,
         (128, 128),
     )
-    .unwrap();
-    assert_eq!((gu_bank.dtype(), dn_bank.dtype()), (w4, w4));
-    let (ne, rpe, cols, qw, sc) = expect_w4_bank(dn_bank);
-    assert_eq!((ne, rpe, cols), (2, 128, 128));
-    assert_eq!(
-        dequantize_unpack_w4a16_g128(&qw[..qw.len() / 2], &sc[..sc.len() / 2], 128, 128)
-            .unwrap()
-            .len(),
-        128 * 128
-    );
+    .is_err());
 }
 
 #[test]
@@ -595,10 +572,15 @@ fn load_dynamic_hc_and_ple_ram_tables_roundtrip() {
     let (dir, ple_shard) = write_fusions_and_ple_fixture();
     let loader = SafetensorsLoader::open(dir.path()).unwrap();
 
-    let dhc = load_dynamic_hc(&loader, "hc", false, true).unwrap();
+    let dhc = load_dynamic_hc(&loader, "hc", true, true).unwrap();
     assert_eq!(
-        (dhc.lowrank, dhc.up_k_pad, dhc.inject_f16.is_some()),
-        (32, 128, true)
+        (
+            dhc.dtype,
+            dhc.lowrank,
+            dhc.up_k_pad,
+            dhc.inject_f16.is_some()
+        ),
+        (TensorDType::Q8_0, 32, 128, true)
     );
     let ple_meta = load_ple_meta(&loader, "model.layers.", 1, 151645).unwrap();
     assert_eq!(
@@ -706,13 +688,8 @@ fn load_inkling_experts_mxfp8_applies_ue8m0_scales_and_rejects_missing_scale() {
     assert_eq!(sh13, vec![2, 256, 128]);
     assert!((vals13[0] - 0.125).abs() < 1e-6);
 
-    let (gu_bank, dn_bank) =
-        load_fused_w13_experts_layer(&loader, "model.llm.layers.", 20, 2, 128, 128).unwrap();
-    assert_eq!(gu_bank.dtype(), TensorDType::W4A16G128);
-    let (_, _, _, qw, sc) = expect_w4_bank(dn_bank);
-    let e0 =
-        dequantize_unpack_w4a16_g128(&qw[..qw.len() / 2], &sc[..sc.len() / 2], 128, 128).unwrap();
-    assert!((e0[0] - 0.0625).abs() < 0.01);
+    // MXFP8 fused MoE experts must be rejected cleanly instead of lossy online W4 downgrade.
+    assert!(load_fused_w13_experts_layer(&loader, "model.llm.layers.", 20, 2, 128, 128).is_err());
     assert!(load_quantized_f32(&loader, &format!("{l21}.w13_weight")).is_err());
 }
 
@@ -867,11 +844,17 @@ fn dhc_and_ple_support_blockwise_fp8_scales() {
     let fp8_dir = write_hf_dir(None, &fp8_entries);
 
     let fp8_loader = SafetensorsLoader::open(fp8_dir.path()).unwrap();
-    let dhc_fp8 = load_dynamic_hc(&fp8_loader, "hc", false, true).unwrap();
-    assert_eq!(dhc_fp8.dtype, TensorDType::W4A16G128);
+    let dhc_fp8 = load_dynamic_hc(&fp8_loader, "hc", true, true).unwrap();
+    assert_eq!(dhc_fp8.dtype, TensorDType::Q8_0);
     assert_eq!((dhc_fp8.lowrank, dhc_fp8.up_k_pad), (128, 128));
     assert_approx(
-        unpack_w4(&dhc_fp8.down_qw, &dhc_fp8.down_sc, 128, 512)[0],
+        dequantize_unpack_q8_g128(
+            bytemuck::cast_slice(&dhc_fp8.down_qw),
+            bytemuck::cast_slice(&dhc_fp8.down_sc),
+            128,
+            512,
+        )
+        .unwrap()[0],
         0.5,
         0.05,
     );
@@ -1120,7 +1103,7 @@ fn inspect_llama3_bf16_fp8_and_mistral_dense_manifests() {
         &format!("{a}.q_proj"),
         &format!("{a}.k_proj"),
         &format!("{a}.v_proj"),
-        TensorDType::W4A16G128,
+        TensorDType::Q8_0,
         (128, 128),
     )
     .unwrap();
@@ -1151,11 +1134,11 @@ fn inspect_llama3_bf16_fp8_and_mistral_dense_manifests() {
     let q_fp8 = load_linear(
         &fp8_loader,
         "model.layers.0.self_attn.q_proj",
-        TensorDType::W4A16G128,
+        TensorDType::Q8_0,
         (128, 128),
     )
     .unwrap();
-    assert_eq!(q_fp8.dtype(), TensorDType::W4A16G128);
+    assert_eq!(q_fp8.dtype(), TensorDType::Q8_0);
 
     let mistral_dir = write_hf_dir(
         Some(MISTRAL_CFG),
@@ -1623,12 +1606,19 @@ fn modelopt_mixed_precision_loads_mxfp8_q8_nvfp4_experts_and_nvfp4_ple() {
     assert_eq!(a_sh, vec![4, 128]);
     assert_approx(f16_at(&a_f16, 0), 0.5, 1e-3);
 
-    let (pqw, psc) =
+    let plm =
         extract_pruned_lm_head_from_hf(dir.path(), &(0..16u32).collect::<Vec<_>>(), pad).unwrap();
+    assert_eq!((plm.dtype(), plm.rows(), plm.cols()), (q8, 16, 128));
     assert_approx(
-        dequantize_unpack_w4a16_g128(&pqw, &psc, 16, 128).unwrap()[0],
+        dequantize_unpack_q8_g128(
+            bytemuck::cast_slice(plm.qweight_bytes()),
+            bytemuck::cast_slice(plm.scale_bytes()),
+            16,
+            128,
+        )
+        .unwrap()[0],
         2.0,
-        0.05,
+        0.02,
     );
 
     let (gu_b, dn_b) =

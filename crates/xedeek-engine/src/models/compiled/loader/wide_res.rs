@@ -1,13 +1,10 @@
 //! Streaming two-pass Safetensors loader for WideResidual (`NemoChonk`) models with parallel
-//! `BF16 -> Q8_0` / `W4A16_G128` repacking, bounded CPU/PCIe pipeline overlap,
-//! `MemoryClass::L3ResidentState` arena, auto-sized native `MXFP4_G32` hot VRAM pool, and
-//! zero-dequant host RAM cold store.
+//! `BF16 -> Q8_0` repacking, bounded CPU/PCIe pipeline overlap, `MemoryClass::L3ResidentState`
+//! arena, auto-sized native `MXFP4_G32` hot VRAM pool, and zero-dequant host RAM cold store.
 
 use bytemuck::cast_slice;
 use xedeek_core::arch::{ChannelMixerSpec, LayerPlan, TensorNamingSpec, TokenMixerSpec};
-use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::q8::{quantize_q8_group_into_tile, Q8G128Spec};
-use xedeek_core::quant::w4a16::{quantize_w4a16_group_into_tile, W4A16G128Spec};
 use xedeek_core::{MemoryClass, ModelConfig, NemoChonkFfnKind, NemoChonkMixerKind, TensorDType};
 use xedeek_gpu::{DeviceArena, ImmediateList, KernelUnit, DEFAULT_ARENA_ALIGNMENT};
 use xedeek_model_io::{
@@ -50,77 +47,7 @@ pub(super) const WIDE_RES_KERNEL_UNITS: &[KernelUnit] = &[
     KernelUnit::NemoChonk,
 ];
 
-pub(super) const WIDE_RES_W4A16_KERNEL_UNITS: &[KernelUnit] = &[
-    KernelUnit::GatedDeltanet,
-    KernelUnit::GqaRope,
-    KernelUnit::NormsRope,
-    KernelUnit::EmbedSample,
-    KernelUnit::W4a16Gemv,
-    KernelUnit::MoeW4a16,
-    KernelUnit::Mxfp4,
-    KernelUnit::NemoChonk,
-];
-
 const COLD_LOAD_PIPELINE_DEPTH: usize = 2;
-
-/// Model-agnostic semantic sensitivity role governing mixed-precision projection quantization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProjectionSensitivityRole {
-    /// Large feed-forward, attention QKV/O, GDP QKV/O, and shared-expert matmuls.
-    LargeMatmul,
-    /// Sensitive recurrent/bottleneck/draft projections (`gdp.w_dbg`, MoE `down_proj`/`up_proj`,
-    /// MTP `linear_e`/`linear_h`): compressed in `W4`, kept `Q8_0` in `W4Conservative` and `Q8`/`Auto`.
-    SensitiveGating,
-    /// Always kept `Q8_0` (DSA Lightning Indexer projections).
-    Indexer,
-}
-
-/// Single-source-of-truth quantization policy for every WideResidual dense projection.
-#[inline]
-pub(crate) const fn dense_proj_quant(
-    precision: WeightPrecision,
-    role: ProjectionSensitivityRole,
-    rows: usize,
-    cols: usize,
-) -> WeightQuant {
-    let want_w4 = matches!(
-        (precision, role),
-        (
-            WeightPrecision::W4,
-            ProjectionSensitivityRole::LargeMatmul | ProjectionSensitivityRole::SensitiveGating
-        ) | (
-            WeightPrecision::W4Conservative,
-            ProjectionSensitivityRole::LargeMatmul
-        )
-    );
-    if want_w4 && rows > 0 && cols > 0 && rows.is_multiple_of(16) && cols.is_multiple_of(128) {
-        WeightQuant::W4A16G128
-    } else {
-        WeightQuant::Q8G128
-    }
-}
-
-/// Formats the truthful effective weight precision label for WideResidual (`NemoChonk`) models.
-#[must_use]
-pub(crate) fn format_wide_res_weight_precision(precision: WeightPrecision) -> String {
-    match precision {
-        WeightPrecision::Auto => "auto [online RTN: BF16 -> Q8_0]".into(),
-        WeightPrecision::Q8 => "q8 [online RTN: BF16 -> Q8_0]".into(),
-        WeightPrecision::W4 => "w4 [online RTN: BF16 -> W4A16_G128]".into(),
-        WeightPrecision::W4Conservative => {
-            "w4-conservative [online RTN: BF16 -> W4A16_G128 (conservative)]".into()
-        }
-        WeightPrecision::Native => "native".into(),
-    }
-}
-
-#[inline]
-const fn quant_to_dtype(q: WeightQuant) -> TensorDType {
-    match q {
-        WeightQuant::W4A16G128 => TensorDType::W4A16G128,
-        _ => TensorDType::Q8_0,
-    }
-}
 
 #[must_use]
 pub(crate) fn cold_load_worker_count() -> usize {
@@ -134,8 +61,9 @@ const fn align_up(n: usize) -> usize {
 }
 
 #[inline]
-const fn lin_aligned_bytes(q: WeightQuant, r: usize, c: usize) -> usize {
-    align_up(q.qweight_bytes(r, c)) + align_up(q.scale_bytes(r, c))
+const fn q8_aligned_bytes(r: usize, c: usize) -> usize {
+    align_up(WeightQuant::Q8G128.qweight_bytes(r, c))
+        + align_up(WeightQuant::Q8G128.scale_bytes(r, c))
 }
 
 #[inline]
@@ -152,21 +80,20 @@ fn resolve_part_row<'a>(
     None
 }
 
-fn pack_bf16_parts_g128_parallel(
+/// Quantizes and packs vertically concatenated row-major BF16 slices into canonical `Q8_0`
+/// group-128 tiled `(qweight, scales)` bit-identically to `quantize_pack_q8_g128`.
+pub(crate) fn pack_bf16_parts_q8_parallel(
     parts: &[(&[u8], usize)],
-    (src_stride, col_off, cols, out_rows, pad_k, workers): (
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-    ),
-    pack_per_u32: usize,
-    quantize_group: fn(&[f32], &mut [u32], &mut [u16], usize, usize),
+    src_stride: usize,
+    col_off: usize,
+    cols: usize,
+    out_rows: usize,
+    pad_k: usize,
+    workers: usize,
 ) -> Result<(Vec<u32>, Vec<u16>), EngineError> {
-    const TILE_N: usize = 16;
-    const GROUP_SIZE: usize = 128;
+    const TILE_N: usize = Q8G128Spec::TILE_N;
+    const GROUP_SIZE: usize = Q8G128Spec::GROUP_SIZE;
+    const PACK_PER_U32: usize = Q8G128Spec::PACK_PER_U32;
     let bad = |m: &str| EngineError::InvalidInput(m.into());
     if out_rows == 0
         || !out_rows.is_multiple_of(TILE_N)
@@ -189,11 +116,11 @@ fn pack_bf16_parts_g128_parallel(
     if src_rows > out_rows {
         return Err(bad("G128 BF16 rows > out_rows"));
     }
-    let subs_per_group = GROUP_SIZE / pack_per_u32;
+    let subs_per_group = GROUP_SIZE / PACK_PER_U32;
     let (n_tiles, n_kg) = (out_rows / TILE_N, pad_k / GROUP_SIZE);
     let (qw_t, sc_t) = (n_kg * subs_per_group * TILE_N, n_kg * TILE_N);
     let (mut qw, mut sc) = (
-        vec![0u32; out_rows * pad_k / pack_per_u32],
+        vec![0u32; out_rows * pad_k / PACK_PER_U32],
         vec![0u16; out_rows * n_kg],
     );
     let pack = |t0: usize, qwc: &mut [u32], scc: &mut [u16]| {
@@ -220,7 +147,7 @@ fn pack_bf16_parts_g128_parallel(
                             *dst = half::bf16::from_le_bytes(b).to_f32();
                         }
                     }
-                    quantize_group(&grp, qt, st, kg, lane);
+                    quantize_q8_group_into_tile(&grp, qt, st, kg, lane);
                 }
             }
         }
@@ -245,44 +172,6 @@ fn pack_bf16_parts_g128_parallel(
         });
     }
     Ok((qw, sc))
-}
-
-/// Quantizes and packs vertically concatenated row-major BF16 slices into canonical `Q8_0`
-/// group-128 tiled `(qweight, scales)` bit-identically to `quantize_pack_q8_g128`.
-pub(crate) fn pack_bf16_parts_q8_parallel(
-    parts: &[(&[u8], usize)],
-    src_stride: usize,
-    col_off: usize,
-    cols: usize,
-    out_rows: usize,
-    pad_k: usize,
-    workers: usize,
-) -> Result<(Vec<u32>, Vec<u16>), EngineError> {
-    pack_bf16_parts_g128_parallel(
-        parts,
-        (src_stride, col_off, cols, out_rows, pad_k, workers),
-        Q8G128Spec::PACK_PER_U32,
-        quantize_q8_group_into_tile,
-    )
-}
-
-/// Quantizes and packs vertically concatenated row-major BF16 slices into canonical `W4A16_G128`
-/// tiled `(qweight, scales)` bit-identically to `quantize_pack_w4a16_g128`.
-pub(crate) fn pack_bf16_parts_w4a16_parallel(
-    parts: &[(&[u8], usize)],
-    src_stride: usize,
-    col_off: usize,
-    cols: usize,
-    out_rows: usize,
-    pad_k: usize,
-    workers: usize,
-) -> Result<(Vec<u32>, Vec<u16>), EngineError> {
-    pack_bf16_parts_g128_parallel(
-        parts,
-        (src_stride, col_off, cols, out_rows, pad_k, workers),
-        W4A16G128Spec::PACK_PER_U32,
-        quantize_w4a16_group_into_tile,
-    )
 }
 
 /// Bounded producer-consumer pipeline overlapping CPU packing with sequential PCIe H2D upload.
@@ -329,84 +218,44 @@ fn bf16_2d(ld: &SafetensorsLoader, key: &str) -> Result<Option<(usize, usize)>, 
     Ok((info.dtype == "BF16" && info.shape.len() == 2).then(|| (info.shape[0], info.shape[1])))
 }
 
-fn pack_bf16_lin(
-    dt: TensorDType,
+fn pack_bf16_q8(
     parts: &[(&[u8], usize)],
     (stride, col_off, cols, rows, pad_k, w): (usize, usize, usize, usize, usize, usize),
 ) -> Result<PackedLinear, EngineError> {
-    if dt == TensorDType::W4A16G128 {
-        let (qw, sc) =
-            pack_bf16_parts_w4a16_parallel(parts, stride, col_off, cols, rows, pad_k, w)?;
-        Ok(args!(PackedLinear::W4a16; rows: rows, cols: pad_k, qw: qw, sc: sc))
-    } else {
-        let (qw, sc) = pack_bf16_parts_q8_parallel(parts, stride, col_off, cols, rows, pad_k, w)?;
-        Ok(args!(PackedLinear::Q8; rows: rows, cols: pad_k, qw: qw, sc: sc))
-    }
+    let (qw, sc) = pack_bf16_parts_q8_parallel(parts, stride, col_off, cols, rows, pad_k, w)?;
+    Ok(args!(PackedLinear::Q8; rows: rows, cols: pad_k, qw: qw, sc: sc))
 }
 
 fn load_lin(
     src: &CheckpointSource,
     ld: &SafetensorsLoader,
     key: &str,
-    dt: TensorDType,
     (r, c, w): (usize, usize, usize),
 ) -> Result<PackedLinear, EngineError> {
     let wk = format!("{key}.weight");
     let side = ld.has(&format!("{key}.weight_scale_inv")) || ld.has(&format!("{key}.qweight"));
     if !side && bf16_2d(ld, &wk)? == Some((r, c)) {
         let (_, raw) = ld.load_raw_bytes(&wk)?;
-        return pack_bf16_lin(dt, &[(&raw, r)], (c, 0, c, r, c, w));
+        return pack_bf16_q8(&[(&raw, r)], (c, 0, c, r, c, w));
     }
-    let pk = src.load_linear(key, dt, (1, 1))?;
+    let pk = src.load_linear(key, TensorDType::Q8_0, (1, 1))?;
     check_packed_shape(key, &pk, r, c)?;
     Ok(pk)
-}
-
-fn load_fused_qkv_fallback(
-    ld: &SafetensorsLoader,
-    ks: [&str; 3],
-    pad_k: usize,
-    dt: TensorDType,
-) -> Result<PackedLinear, EngineError> {
-    if dt == TensorDType::Q8_0 {
-        return Ok(load_fused_qkv_q8_padded_k(ld, ks[0], ks[1], ks[2], pad_k)?);
-    }
-    let mut loaded = Vec::with_capacity(3);
-    let mut total_rows = 0usize;
-    for k in ks {
-        let (shape, data) = ld.load_f32(&format!("{k}.weight"))?;
-        if shape.len() != 2 || shape[1] > pad_k {
-            return Err(EngineError::InvalidInput(format!("{k}.weight bad shape")));
-        }
-        total_rows += shape[0];
-        loaded.push((shape[0], shape[1], data));
-    }
-    let mut buf = vec![0.0f32; total_rows * pad_k];
-    let mut row_off = 0usize;
-    for (rows, cols, data) in loaded {
-        for r in 0..rows {
-            buf[(row_off + r) * pad_k..(row_off + r) * pad_k + cols]
-                .copy_from_slice(&data[r * cols..(r + 1) * cols]);
-        }
-        row_off += rows;
-    }
-    Ok(pack_f32_linear(&buf, total_rows, pad_k, dt)?)
 }
 
 fn load_fused_qkv(
     ld: &SafetensorsLoader,
     ks: [&str; 3],
     pad_k: usize,
-    dt: TensorDType,
     w: usize,
 ) -> Result<PackedLinear, EngineError> {
     let [qk, kk, vk] = ks.map(|k| format!("{k}.weight"));
     let (q, k, v) = (bf16_2d(ld, &qk)?, bf16_2d(ld, &kk)?, bf16_2d(ld, &vk)?);
     let Some(((qr, qc), (kr, kc), (vr, vc))) = q.zip(k).zip(v).map(|((a, b), c)| (a, b, c)) else {
-        return load_fused_qkv_fallback(ld, ks, pad_k, dt);
+        return Ok(load_fused_qkv_q8_padded_k(ld, ks[0], ks[1], ks[2], pad_k)?);
     };
     if qc != kc || qc != vc {
-        return load_fused_qkv_fallback(ld, ks, pad_k, dt);
+        return Ok(load_fused_qkv_q8_padded_k(ld, ks[0], ks[1], ks[2], pad_k)?);
     }
     let (r0, r1, r2) = std::thread::scope(|s| {
         let jq = s.spawn(|| ld.load_raw_bytes(&qk));
@@ -419,8 +268,7 @@ fn load_fused_qkv(
         )
     });
     let ((_, qb), (_, kb), (_, vb)) = (r0?, r1?, r2?);
-    pack_bf16_lin(
-        dt,
+    pack_bf16_q8(
         &[(&qb, qr), (&kb, kr), (&vb, vr)],
         (qc, 0, qc, qr + kr + vr, pad_k, w),
     )
@@ -436,7 +284,7 @@ fn load_idx_w_proj(
     let key = format!("{pfx}.indexer.weights_proj.weight");
     if let Some((r, _)) = bf16_2d(ld, &key)?.filter(|&(r, c)| c == dim && r <= piw) {
         let (_, raw) = ld.load_raw_bytes(&key)?;
-        return pack_bf16_lin(TensorDType::Q8_0, &[(&raw, r)], (dim, 0, dim, piw, dim, w));
+        return pack_bf16_q8(&[(&raw, r)], (dim, 0, dim, piw, dim, w));
     }
     let (_, raw) = ld.load_f32(&key)?;
     let mut pad = vec![0.0f32; piw * dim];
@@ -450,15 +298,14 @@ fn load_idx_w_proj(
 fn load_mtp_pair(
     ld: &SafetensorsLoader,
     dim: usize,
-    dt: TensorDType,
     w: usize,
 ) -> Result<[PackedLinear; 2], EngineError> {
     let key = "mtp_linear.weight";
     if bf16_2d(ld, key)? == Some((dim, 2 * dim)) {
         let (_, raw) = ld.load_raw_bytes(key)?;
         return Ok([
-            pack_bf16_lin(dt, &[(&raw, dim)], (2 * dim, 0, dim, dim, dim, w))?,
-            pack_bf16_lin(dt, &[(&raw, dim)], (2 * dim, dim, dim, dim, dim, w))?,
+            pack_bf16_q8(&[(&raw, dim)], (2 * dim, 0, dim, dim, dim, w))?,
+            pack_bf16_q8(&[(&raw, dim)], (2 * dim, dim, dim, dim, dim, w))?,
         ]);
     }
     let (_, full) = ld.load_f32(key)?;
@@ -471,7 +318,7 @@ fn load_mtp_pair(
             half[r * dim..(r + 1) * dim]
                 .copy_from_slice(&full[r * 2 * dim + off..r * 2 * dim + off + dim]);
         }
-        Ok(pack_f32_linear(&half, dim, dim, dt)?)
+        Ok(pack_f32_linear(&half, dim, dim, TensorDType::Q8_0)?)
     };
     Ok([split(0)?, split(dim)?])
 }
@@ -524,29 +371,15 @@ enum StageIo<'a, 'b> {
         src: &'a CheckpointSource,
         ld: &'a SafetensorsLoader,
         w: usize,
-        weight_precision: WeightPrecision,
         out: StageData,
     },
     Pass {
         p: &'a mut WeightPass<'b>,
-        weight_precision: WeightPrecision,
         data: Option<(StageData, usize, usize)>,
     },
 }
 
 impl StageIo<'_, '_> {
-    #[inline]
-    const fn weight_precision(&self) -> WeightPrecision {
-        match *self {
-            Self::Prep {
-                weight_precision, ..
-            }
-            | Self::Pass {
-                weight_precision, ..
-            } => weight_precision,
-        }
-    }
-
     fn buf(
         &mut self,
         len: usize,
@@ -591,16 +424,15 @@ impl StageIo<'_, '_> {
         self.buf(12, |_, ld| load_wide_vec(ld, key, f))
     }
 
-    fn emit_lin(
+    fn emit_q8(
         p: &mut WeightPass<'_>,
-        quant: WeightQuant,
         r: usize,
         c: usize,
         pk: Option<&PackedLinear>,
     ) -> Result<LinearWeight, EngineError> {
         let (aw, as_) = (
-            p.step_alloc(quant.qweight_bytes(r, c))?,
-            p.step_alloc(quant.scale_bytes(r, c))?,
+            p.step_alloc(WeightQuant::Q8G128.qweight_bytes(r, c))?,
+            p.step_alloc(WeightQuant::Q8G128.scale_bytes(r, c))?,
         );
         let Some(pk) = pk else {
             return Ok(LinearWeight::default());
@@ -614,77 +446,53 @@ impl StageIo<'_, '_> {
 
     fn lin(
         &mut self,
-        role: ProjectionSensitivityRole,
         r: usize,
         c: usize,
         load: impl FnOnce(
             &CheckpointSource,
             &SafetensorsLoader,
-            TensorDType,
             usize,
         ) -> Result<PackedLinear, EngineError>,
     ) -> Result<LinearWeight, EngineError> {
-        let quant = dense_proj_quant(self.weight_precision(), role, r, c);
         match self {
             Self::Prep {
                 src, ld, w, out, ..
             } => {
-                out.packed.push(load(src, ld, quant_to_dtype(quant), *w)?);
+                out.packed.push(load(src, ld, *w)?);
                 Ok(LinearWeight::default())
             }
-            Self::Pass { p, data, .. } => {
+            Self::Pass { p, data } => {
                 let pk = data.as_mut().map(|(d, _, li)| {
                     let cur = *li;
                     *li += 1;
                     &d.packed[cur]
                 });
-                Self::emit_lin(p, quant, r, c, pk)
+                Self::emit_q8(p, r, c, pk)
             }
         }
     }
 
-    fn proj(
-        &mut self,
-        role: ProjectionSensitivityRole,
-        key: &str,
-        r: usize,
-        c: usize,
-    ) -> Result<LinearWeight, EngineError> {
-        self.lin(role, r, c, |src, ld, dt, w| {
-            load_lin(src, ld, key, dt, (r, c, w))
-        })
+    fn proj(&mut self, key: &str, r: usize, c: usize) -> Result<LinearWeight, EngineError> {
+        self.lin(r, c, |src, ld, w| load_lin(src, ld, key, (r, c, w)))
     }
 
-    fn qkv(
-        &mut self,
-        role: ProjectionSensitivityRole,
-        ks: [&str; 3],
-        r: usize,
-        c: usize,
-    ) -> Result<LinearWeight, EngineError> {
-        self.lin(role, r, c, |_, ld, dt, w| load_fused_qkv(ld, ks, c, dt, w))
+    fn qkv(&mut self, ks: [&str; 3], r: usize, c: usize) -> Result<LinearWeight, EngineError> {
+        self.lin(r, c, |_, ld, w| load_fused_qkv(ld, ks, c, w))
     }
 
     fn mtp_pair(&mut self, dim: usize) -> Result<[LinearWeight; 2], EngineError> {
-        let quant = dense_proj_quant(
-            self.weight_precision(),
-            ProjectionSensitivityRole::SensitiveGating,
-            dim,
-            dim,
-        );
         match self {
             Self::Prep { ld, w, out, .. } => {
-                out.packed
-                    .extend(load_mtp_pair(ld, dim, quant_to_dtype(quant), *w)?);
+                out.packed.extend(load_mtp_pair(ld, dim, *w)?);
                 Ok([LinearWeight::default(); 2])
             }
-            Self::Pass { p, data, .. } => {
+            Self::Pass { p, data } => {
                 let mut next = || {
                     let pk = data.as_mut().map(|(d, _, li)| {
                         *li += 1;
                         &d.packed[*li - 1]
                     });
-                    Self::emit_lin(p, quant, dim, dim, pk)
+                    Self::emit_q8(p, dim, dim, pk)
                 };
                 Ok([next()?, next()?])
             }
@@ -796,14 +604,8 @@ fn visit_gdp(
     d: &NemoChonkDims,
 ) -> Result<GdpLayerWeights, EngineError> {
     let k = |s| format!("{p}.{s}");
-    let wqkv = io.qkv(
-        ProjectionSensitivityRole::LargeMatmul,
-        [&k("wq"), &k("wk"), &k("wv")],
-        d.gdp_heads * 704,
-        d.dim,
-    )?;
+    let wqkv = io.qkv([&k("wq"), &k("wk"), &k("wv")], d.gdp_heads * 704, d.dim)?;
     let w_dbg = io.qkv(
-        ProjectionSensitivityRole::SensitiveGating,
         [&k("w_decay"), &k("w_beta"), &k("wo_gate")],
         d.gdp_heads * 68,
         d.dim,
@@ -818,12 +620,7 @@ fn visit_gdp(
         Ok(cast_slice(&src.load_f32(&k("decay.dt_bias"))?.1).to_vec())
     })?;
     let o_norm = io.norm(&k("o_norm.weight"), d.gdp_heads * 64)?;
-    let wo = io.proj(
-        ProjectionSensitivityRole::LargeMatmul,
-        &k("wo"),
-        d.dim,
-        d.gdp_heads * 64,
-    )?;
+    let wo = io.proj(&k("wo"), d.dim, d.gdp_heads * 64)?;
     Ok(
         args!(GdpLayerWeights; wqkv: wqkv, w_dbg: w_dbg, qkv_conv_w: qkv_conv_w, a_log: a_log, dt_bias: dt_bias, o_norm: o_norm, wo: wo),
     )
@@ -839,35 +636,15 @@ fn visit_dsa(
         d.idx_heads.next_multiple_of(16),
         |s| format!("{p}.{s}"),
     );
-    let wqkv = io.qkv(
-        ProjectionSensitivityRole::LargeMatmul,
-        [&k("wq"), &k("wk"), &k("wv")],
-        qd + 2 * d.head_dim,
-        d.dim,
-    )?;
-    let wo = io.proj(ProjectionSensitivityRole::LargeMatmul, &k("wo"), d.dim, qd)?;
+    let wqkv = io.qkv([&k("wq"), &k("wk"), &k("wv")], qd + 2 * d.head_dim, d.dim)?;
+    let wo = io.proj(&k("wo"), d.dim, qd)?;
     let idx_q_norm_w = io.norm(&k("indexer.q_input_norm.weight"), d.dim)?;
     let idx_q_norm_b = io.norm(&k("indexer.q_input_norm.bias"), d.dim)?;
     let idx_k_norm_w = io.norm(&k("indexer.k_norm.weight"), d.idx_dim)?;
     let idx_k_norm_b = io.norm(&k("indexer.k_norm.bias"), d.idx_dim)?;
-    let idx_wq_b = io.proj(
-        ProjectionSensitivityRole::Indexer,
-        &k("indexer.wq_b"),
-        d.idx_heads * d.idx_dim,
-        d.dim,
-    )?;
-    let idx_wk = io.proj(
-        ProjectionSensitivityRole::Indexer,
-        &k("indexer.wk"),
-        d.idx_dim,
-        d.dim,
-    )?;
-    let idx_weights_proj = io.lin(
-        ProjectionSensitivityRole::Indexer,
-        piw,
-        d.dim,
-        |_, ld, _, w| load_idx_w_proj(ld, p, piw, d.dim, w),
-    )?;
+    let idx_wq_b = io.proj(&k("indexer.wq_b"), d.idx_heads * d.idx_dim, d.dim)?;
+    let idx_wk = io.proj(&k("indexer.wk"), d.idx_dim, d.dim)?;
+    let idx_weights_proj = io.lin(piw, d.dim, |_, ld, w| load_idx_w_proj(ld, p, piw, d.dim, w))?;
     Ok(
         args!(DsaLayerWeights; wqkv: wqkv, wo: wo, idx_q_norm_w: idx_q_norm_w, idx_q_norm_b: idx_q_norm_b,
         idx_k_norm_w: idx_k_norm_w, idx_k_norm_b: idx_k_norm_b, idx_wq_b: idx_wq_b, idx_wk: idx_wk, idx_weights_proj: idx_weights_proj),
@@ -904,31 +681,11 @@ fn visit_moe(
         Ok(cast_slice(&src.load_f32(&bk)?.1).to_vec())
     })?;
     let rb_idx = has_b.then(|| io.last_buf_idx());
-    let down_proj = io.proj(
-        ProjectionSensitivityRole::SensitiveGating,
-        &k("routed_expert_down_proj"),
-        d.latent,
-        d.dim,
-    )?;
+    let down_proj = io.proj(&k("routed_expert_down_proj"), d.latent, d.dim)?;
     let expert_norm = io.norm(&k("routed_expert_norm.weight"), d.latent)?;
-    let up_proj = io.proj(
-        ProjectionSensitivityRole::SensitiveGating,
-        &k("routed_expert_up_proj"),
-        d.dim,
-        d.latent,
-    )?;
-    let shared_w1 = io.proj(
-        ProjectionSensitivityRole::LargeMatmul,
-        &k("shared_experts.w1"),
-        d.moe_inter,
-        d.dim,
-    )?;
-    let shared_w2 = io.proj(
-        ProjectionSensitivityRole::LargeMatmul,
-        &k("shared_experts.w2"),
-        d.dim,
-        d.moe_inter,
-    )?;
+    let up_proj = io.proj(&k("routed_expert_up_proj"), d.dim, d.latent)?;
+    let shared_w1 = io.proj(&k("shared_experts.w1"), d.moe_inter, d.dim)?;
+    let shared_w2 = io.proj(&k("shared_experts.w2"), d.dim, d.moe_inter)?;
     let hot = io.experts(
         p,
         d,
@@ -991,18 +748,8 @@ fn visit_block(
             let cm = match layer.channel_mixer {
                 ChannelMixerSpec::DenseMlp { .. } => {
                     ChannelMixerWeights::Dense(DenseMlpWeights::Relu2 {
-                        w1: io.proj(
-                            ProjectionSensitivityRole::LargeMatmul,
-                            &format!("{fp}.ffn.ffn.w1"),
-                            d.dense_inter,
-                            d.dim,
-                        )?,
-                        w2: io.proj(
-                            ProjectionSensitivityRole::LargeMatmul,
-                            &format!("{fp}.ffn.ffn.w2"),
-                            d.dim,
-                            d.dense_inter,
-                        )?,
+                        w1: io.proj(&format!("{fp}.ffn.ffn.w1"), d.dense_inter, d.dim)?,
+                        w2: io.proj(&format!("{fp}.ffn.ffn.w2"), d.dim, d.dense_inter)?,
                     })
                 }
                 ChannelMixerSpec::SparseMoe { .. } => ChannelMixerWeights::LatentMoe(visit_moe(
@@ -1058,36 +805,28 @@ fn visit_mtp(
 }
 
 /// Computes exact dense weight VRAM footprint for auto-sizing `hot_cap`.
-pub(crate) fn estimate_dense_bytes(
-    cfg: &ModelConfig,
-    d: &NemoChonkDims,
-    weight_precision: WeightPrecision,
-) -> usize {
-    use ProjectionSensitivityRole::{Indexer, LargeMatmul, SensitiveGating};
-    let (a, dim, qd) = (align_up, d.dim, d.n_heads * d.head_dim);
-    let q = |role: ProjectionSensitivityRole, r: usize, c: usize| {
-        lin_aligned_bytes(dense_proj_quant(weight_precision, role, r, c), r, c)
-    };
-    let dsa = q(LargeMatmul, qd + 2 * d.head_dim, dim)
-        + q(LargeMatmul, dim, qd)
+pub(crate) fn estimate_dense_bytes(cfg: &ModelConfig, d: &NemoChonkDims) -> usize {
+    let (a, q, dim, qd) = (align_up, q8_aligned_bytes, d.dim, d.n_heads * d.head_dim);
+    let dsa = q(qd + 2 * d.head_dim, dim)
+        + q(dim, qd)
         + 2 * a(dim * 4)
         + 2 * a(d.idx_dim * 4)
-        + q(Indexer, d.idx_heads * d.idx_dim, dim)
-        + q(Indexer, d.idx_dim, dim)
-        + q(Indexer, d.idx_heads.next_multiple_of(16), dim);
+        + q(d.idx_heads * d.idx_dim, dim)
+        + q(d.idx_dim, dim)
+        + q(d.idx_heads.next_multiple_of(16), dim);
     let moe = a(d.num_experts * dim * 2)
         + a(d.num_experts * 4)
-        + q(SensitiveGating, d.latent, dim)
+        + q(d.latent, dim)
         + a(d.latent * 4)
-        + q(SensitiveGating, dim, d.latent)
-        + q(LargeMatmul, d.moe_inter, dim)
-        + q(LargeMatmul, dim, d.moe_inter);
-    let gdp = q(LargeMatmul, d.gdp_heads * 704, dim)
-        + q(SensitiveGating, d.gdp_heads * 68, dim)
+        + q(dim, d.latent)
+        + q(d.moe_inter, dim)
+        + q(dim, d.moe_inter);
+    let gdp = q(d.gdp_heads * 704, dim)
+        + q(d.gdp_heads * 68, dim)
         + a(4 * d.gdp_heads * 704 * 4)
         + 2 * a(d.gdp_heads * 4)
         + a(d.gdp_heads * 64 * 4)
-        + q(LargeMatmul, dim, d.gdp_heads * 64);
+        + q(dim, d.gdp_heads * 64);
     let mut tot = a(12) + a(dim * 4);
     for &blk in cfg.nemochonk.blocks.iter().take(d.num_blocks) {
         tot += 3 * a(12)
@@ -1099,15 +838,12 @@ pub(crate) fn estimate_dense_bytes(
         tot += match blk.ffn {
             NemoChonkFfnKind::None => 0,
             NemoChonkFfnKind::Dense => {
-                3 * a(12)
-                    + a(dim * 4)
-                    + q(LargeMatmul, d.dense_inter, dim)
-                    + q(LargeMatmul, dim, d.dense_inter)
+                3 * a(12) + a(dim * 4) + q(d.dense_inter, dim) + q(dim, d.dense_inter)
             }
             NemoChonkFfnKind::Moe => 4 * a(12) + 2 * a(dim * 4) + moe,
         };
     }
-    tot + usize::from(d.has_mtp) * (6 * a(dim * 4) + 2 * q(SensitiveGating, dim, dim) + dsa + moe)
+    tot + usize::from(d.has_mtp) * (6 * a(dim * 4) + 2 * q(dim, dim) + dsa + moe)
 }
 
 #[derive(Clone, Copy)]
@@ -1212,8 +948,7 @@ pub(super) fn load_wide_res_parts(
     let _ = ws_p.reserve_layout::<CompiledWsSlices>(compiled_ws_spec_wide_res(
         lc.cfg, lc.max_ctx, lc.chunk_m, has_mtp,
     ))?;
-    let weight_precision = lc.opts.weight_precision;
-    let dense_bytes = estimate_dense_bytes(lc.cfg, &dims, weight_precision);
+    let dense_bytes = estimate_dense_bytes(lc.cfg, &dims);
     let fixed_vram = lm_head.vram_bytes()
         + dsa_kv.vram_bytes()
         + (state_bytes + ws_p.total_reserved_bytes() + dense_bytes + 128 * 1024 * 1024) as u64;
@@ -1245,14 +980,14 @@ pub(super) fn load_wide_res_parts(
         dims.num_experts,
         lc.opts,
     );
-    let effective_weight_precision = format_wide_res_weight_precision(weight_precision);
+    let effective_weight_precision = "native (MXFP4_G32+Q8_0)".to_owned();
     tracing::info!(
         weight_precision = %effective_weight_precision,
         dense_mib = dense_bytes / (1024 * 1024),
         hot_cap,
         num_experts = dims.num_experts,
         vram_cap_mib = vram_cap_bytes / (1024 * 1024),
-        "planned WideResidual dense mixed-precision VRAM budget"
+        "planned WideResidual VRAM budget"
     );
     let hot_dir = lc
         .opts
@@ -1300,7 +1035,6 @@ pub(super) fn load_wide_res_parts(
          -> Result<(), EngineError> {
             let mut io = StageIo::Pass {
                 p,
-                weight_precision,
                 data: data.map(|d| (d, 0, 0)),
             };
             match visit_stage(
@@ -1329,7 +1063,7 @@ pub(super) fn load_wide_res_parts(
                 tasks.iter().copied(),
                 COLD_LOAD_PIPELINE_DEPTH,
                 |st| -> Result<(StageKind, StageData), EngineError> {
-                    let mut io = args!(StageIo::Prep; src: lc.src, ld: ld, w: workers, weight_precision: weight_precision, out: StageData::default());
+                    let mut io = args!(StageIo::Prep; src: lc.src, ld: ld, w: workers, out: StageData::default());
                     let _ = visit_stage(
                         st,
                         &mut io,
@@ -1403,6 +1137,6 @@ pub(super) fn load_wide_res_parts(
         step_bytes: None, batch_scratch: None, mtp: mtp,
         moe_exec: Some(moe_exec), hot_order_path: hot_order_path, weight_label: "mxfp4_g32",
         effective_weight_precision: effective_weight_precision,
-        hf_fingerprint: fp_str.to_owned(), nvme_fp: nemochonk_nvme_fingerprint(fp_str, &dims, weight_precision),
+        hf_fingerprint: fp_str.to_owned(), nvme_fp: nemochonk_nvme_fingerprint(fp_str, &dims),
         nvme_stage_bytes: nvme_stage_bytes, vram_cap_bytes: vram_cap_bytes))
 }

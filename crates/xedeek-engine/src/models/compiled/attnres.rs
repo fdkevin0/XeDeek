@@ -5,7 +5,7 @@ use half::f16;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{MemoryClass, ModelConfig, TensorDType};
 use xedeek_gpu::{DeviceArena, ImmediateList, KernelUnit, L0Context, PinnedHostBuffer};
-use xedeek_model_io::quant_ext::quantize_pack_w4a16_g128_bf16;
+use xedeek_model_io::quant_ext::quantize_pack_q8_g128_bf16;
 use xedeek_model_io::{
     f32_slice_to_f16_bits, load_fused_w13_experts_layer, load_quantized_f32, load_quantized_linear,
     loader_has_nvfp4, pack_f32_linear, CheckpointSource, PackedLinear, SafetensorsLoader,
@@ -68,7 +68,7 @@ struct ArLoad<'a> {
 }
 
 impl ArLoad<'_> {
-    fn w4(
+    fn linear(
         &self,
         p: &mut WeightPass<'_>,
         lp: &str,
@@ -77,8 +77,8 @@ impl ArLoad<'_> {
         c: usize,
     ) -> Result<LinearWeight, EngineError> {
         let k = format!("{lp}.{sub}");
-        p.custom_packed_probed(sub, TensorDType::W4A16G128, r, c, || {
-            Ok(load_quantized_linear(self.ld, &k, TensorDType::W4A16G128)?)
+        p.custom_packed_probed(sub, TensorDType::Q8_0, r, c, || {
+            Ok(load_quantized_linear(self.ld, &k, TensorDType::Q8_0)?)
         })
     }
 
@@ -198,8 +198,8 @@ impl ArLoad<'_> {
         };
         p.with_prefix(&lp, |p| {
             let in_norms = if is_g { [p.f32("q_input_norm.weight", h)?, p.f32("k_input_norm.weight", h)?, p.f32("v_input_norm.weight", h)?] } else { [p.f32("attn_norm.weight", h)?, z, z] };
-            let qkv = p.custom_packed(WeightQuant::W4A16G128, qrgs, h, || load_fused_qrgs(self.ld, &lp, qrgs))?;
-            let (wk, wv) = (self.w4(p, &lp, "attn.wk_dv", kvd, h)?, self.w4(p, &lp, "attn.wv_dv", kvd, h)?);
+            let qkv = p.custom_packed(WeightQuant::Q8G128, qrgs, h, || load_fused_qrgs(self.ld, &lp, qrgs))?;
+            let (wk, wv) = (self.linear(p, &lp, "attn.wk_dv", kvd, h)?, self.linear(p, &lp, "attn.wv_dv", kvd, h)?);
             let rel = [self.f32a(p, "attn.q_l2_clip.scale")?, self.f32a(p, "attn.rel_l2_clip.scale")?, p.f16("attn.rel_logits_proj.proj", rr * rc)?];
             let (kw, vw, kp, vp) = if is_g {
                 (p.f32("attn.k_sconv.static_w", 4 * kvd)?, p.f32("attn.v_sconv.static_w", 4 * kvd)?, p.f16("attn.k_sconv.weight_proj", 32 * h)?, p.f16("attn.v_sconv.weight_proj", 32 * h)?)
@@ -207,7 +207,7 @@ impl ArLoad<'_> {
                 (self.sc4(p, &lp, "attn.k_sconv.weight", kvd)?, self.sc4(p, &lp, "attn.v_sconv.weight", kvd)?, z, z)
             };
             let sconv = [self.sc4(p, &lp, "attn_sconv.weight", h)?, kw, vw, kp, vp, self.sc4(p, &lp, "mlp_sconv.weight", h)?];
-            let o_proj = self.w4(p, &lp, "attn.wo_ud", h, self.cfg.q_dim() as usize)?;
+            let o_proj = self.linear(p, &lp, "attn.wo_ud", h, self.cfg.q_dim() as usize)?;
             let (mlp_n, rw, rb) = (p.f32("mlp_norm.weight", h)?, p.f16("mlp.gate.weight", ne * h)?, p.f32("mlp.gate.bias", ne)?);
             let eb = format!("{lp}.mlp.experts");
             let nv = self.ld.has(&format!("{eb}.w13_weight_scale_2"))
@@ -247,7 +247,7 @@ pub(crate) fn load_attnres_weights(
     let lm_q = if lm_nv {
         WeightQuant::Nvfp4G16
     } else {
-        WeightQuant::W4A16G128
+        WeightQuant::Q8G128
     };
     let loader = args!(ArLoad; ld: ld, cfg: cfg, llm: llm, lpfx: lpfx);
     let mut max_qrgs = 0usize;
@@ -288,9 +288,9 @@ pub(crate) fn load_attnres_weights(
     )
 }
 
-fn pack_bf16_w4(raw: &[u8], rows: usize, cols: usize) -> Result<PackedLinear, EngineError> {
-    let (qw, sc) = quantize_pack_w4a16_g128_bf16(raw, rows, cols)?;
-    Ok(PackedLinear::W4a16 { rows, cols, qw, sc })
+fn pack_bf16_q8(raw: &[u8], rows: usize, cols: usize) -> Result<PackedLinear, EngineError> {
+    let (qw, sc) = quantize_pack_q8_g128_bf16(raw, rows, cols)?;
+    Ok(PackedLinear::Q8 { rows, cols, qw, sc })
 }
 
 fn load_lm_head(
@@ -301,7 +301,7 @@ fn load_lm_head(
     av: usize,
 ) -> Result<PackedLinear, EngineError> {
     if nv {
-        return Ok(load_quantized_linear(ld, pfx, TensorDType::W4A16G128)?);
+        return Ok(load_quantized_linear(ld, pfx, TensorDType::Q8_0)?);
     }
     let info = &ld.tensor_info(key)?.2;
     if info.dtype == "BF16" && info.shape.len() == 2 {
@@ -313,7 +313,7 @@ fn load_lm_head(
         } else {
             (rd, ld.load_raw_bytes(key)?.1)
         };
-        return pack_bf16_w4(&raw, rows, cols);
+        return pack_bf16_q8(&raw, rows, cols);
     }
     let (sh, mut v) = load_quantized_f32(ld, key)?;
     let (mut rows, cols) = (sh[0], sh[1]);
@@ -322,7 +322,7 @@ fn load_lm_head(
         v.resize(av * cols, 0.0);
         rows = av;
     }
-    Ok(pack_f32_linear(&v, rows, cols, TensorDType::W4A16G128)?)
+    Ok(pack_f32_linear(&v, rows, cols, TensorDType::Q8_0)?)
 }
 
 fn load_fused_qrgs(
@@ -343,7 +343,7 @@ fn load_fused_qrgs(
             raw.extend_from_slice(&b);
         }
         raw.resize(rows * cols * 2, 0);
-        return pack_bf16_w4(&raw, rows, cols);
+        return pack_bf16_q8(&raw, rows, cols);
     }
     let (mut all, mut cols) = (Vec::new(), 0usize);
     for k in &ks {
@@ -352,5 +352,5 @@ fn load_fused_qrgs(
         all.extend_from_slice(&v);
     }
     all.resize(rows * cols, 0.0);
-    Ok(pack_f32_linear(&all, rows, cols, TensorDType::W4A16G128)?)
+    Ok(pack_f32_linear(&all, rows, cols, TensorDType::Q8_0)?)
 }
