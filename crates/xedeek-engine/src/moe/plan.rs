@@ -395,6 +395,16 @@ impl MoeStepConfig {
             strict_bounds: false,
         }
     }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn prefill_device_hot() -> Self {
+        Self {
+            hot_mode: HotPlanMode::DeviceBuilt,
+            cold_mode: ColdPlanMode::MultiTokenCsr(None),
+            strict_bounds: false,
+        }
+    }
 }
 
 /// Dense grouped-expert CSR metadata ready to upload for multi-token (`M >= 2`) GPU MoE kernels.

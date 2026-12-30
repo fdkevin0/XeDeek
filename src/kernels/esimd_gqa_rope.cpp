@@ -846,26 +846,27 @@ inline sycl::event launch_qwen38_gqa_decode_256_split_s2_impl(sycl::queue& q,
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(num_wgs * kLocal), sycl::range<1>(kLocal)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        const int wg = static_cast<int>(item.get_group(0));
-        const int lid = static_cast<int>(item.get_local_id(0));
-        const int qtr_id = wg & 3;
-        const int th = wg >> 2;
-        const int tok = th / n_heads;
-        const int head = th % n_heads;
-        const int d_off = qtr_id * 64 + lid * kChunkD;
+      [n_heads, m, split_scratch, q_dim, gate_flags, attn_gate, attn_out](sycl::nd_item<1> item)
+          SYCL_ESIMD_KERNEL {
+            const int wg = static_cast<int>(item.get_group(0));
+            const int lid = static_cast<int>(item.get_local_id(0));
+            const int qtr_id = wg & 3;
+            const int th = wg >> 2;
+            const int tok = th / n_heads;
+            const int head = th % n_heads;
+            const int d_off = qtr_id * 64 + lid * kChunkD;
 
-        constexpr auto kOutStoreProps = xedeek::esimd_lsc::kStoreStream16;
-        esimd::simd<float, kChunkD> acc = ad::gqa_split_s2_reduce<kSplitKv, kHeadDim, kChunkD>(
-            split_scratch, tok, head, m, n_heads, d_off);
+            constexpr auto kOutStoreProps = xedeek::esimd_lsc::kStoreStream16;
+            esimd::simd<float, kChunkD> acc = ad::gqa_split_s2_reduce<kSplitKv, kHeadDim, kChunkD>(
+                split_scratch, tok, head, m, n_heads, d_off);
 
-        const size_t head_off =
-            static_cast<size_t>(tok) * q_dim + static_cast<size_t>(head) * kHeadDim;
-        ad::apply_attn_gate_runtime<kChunkD>(
-            acc, gate_flags, (attn_gate != nullptr) ? (attn_gate + head_off + d_off) : nullptr);
-        esimd::block_store<sycl::half, kChunkD>(
-            attn_out + head_off + d_off, esimd::simd<sycl::half, kChunkD>(acc), kOutStoreProps);
-      });
+            const size_t head_off =
+                static_cast<size_t>(tok) * q_dim + static_cast<size_t>(head) * kHeadDim;
+            ad::apply_attn_gate_runtime<kChunkD>(
+                acc, gate_flags, (attn_gate != nullptr) ? (attn_gate + head_off + d_off) : nullptr);
+            esimd::block_store<sycl::half, kChunkD>(
+                attn_out + head_off + d_off, esimd::simd<sycl::half, kChunkD>(acc), kOutStoreProps);
+          });
 }
 
 ESIMD_INLINE size_t sparse_tok_scale_off(const int32_t* page_table, int pos, size_t kv_page_stride,

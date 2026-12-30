@@ -656,6 +656,19 @@ impl ImmediateList {
         Ok(())
     }
 
+    /// Flushes any buffered `Direct-xe` ring commands to the GPU doorbell without blocking.
+    ///
+    /// No-op on Level Zero immediate lists, which submit each appended command eagerly.
+    pub fn flush(&mut self) -> L0Result<()> {
+        if let ListImpl::Xe(stream) = &self.imp {
+            stream
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .flush()?;
+        }
+        Ok(())
+    }
+
     /// Asynchronously zero-fill an entire `DeviceBuffer` on the GPU, avoiding
     /// single-threaded CPU page zeroing (`UMLoad` 41%–96% allocation tax).
     pub fn fill_zero(

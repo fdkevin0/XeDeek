@@ -972,6 +972,7 @@ impl MoeExecutor {
                 .m1_dispatch(s.hot, HotExpertBiases::default(), io, act);
             d.quants = self.layer_quants(s.moe_idx);
             dispatch_m1_moe_pair(gpu.catalog, list, &d, None)?;
+            list.flush()?;
         }
         self.ev_route.wait_bounded_spin_us(ROUTE_SPIN_BUDGET_US)?;
         let (ke, (ids, wts)) = (
@@ -1047,6 +1048,7 @@ impl MoeExecutor {
                 (meta, s.grouped_io(), s.m),
                 None,
             )?;
+            list.flush()?;
         }
         self.ev_route.wait_bounded_spin_us(ROUTE_SPIN_BUDGET_US)?;
         let (ids_all, wts_all) = route_slices(&self.h_ids, &self.h_wts, s.m * tk);
@@ -1103,17 +1105,18 @@ impl MoeExecutor {
             self.cfg.top_k,
             self.cfg.hot_cap < self.cfg.num_experts,
         );
-        let pref_base = self
-            .d_prefill_moe_meta
-            .as_ref()
-            .map(DeviceBuffer::device_addr);
-        let can_dev_hot =
-            self.cfg.hot_cap > 0 && self.d_slot_table.is_some() && pref_base.is_some();
-        if hybrid || !can_dev_hot {
+        let pref_base = (self.cfg.hot_cap > 0 && self.d_slot_table.is_some())
+            .then(|| {
+                self.d_prefill_moe_meta
+                    .as_ref()
+                    .map(DeviceBuffer::device_addr)
+            })
+            .flatten();
+        if hybrid || pref_base.is_none() {
             self.enqueue_std_d2h(gpu, s, hybrid)?;
         }
         let mut gpu_hot = false;
-        if let (true, Some(base)) = (can_dev_hot, pref_base) {
+        if let Some(base) = pref_base {
             let sr = self.slot_row_addr(s.moe_idx)?;
             if let Some(meta) = try_build_prefill_hot_on_dev(gpu, s, sr, base, (num_e, tk))? {
                 let list = gpu.runtime.compute()?;
@@ -1125,6 +1128,9 @@ impl MoeExecutor {
                     (meta, s.grouped_io(), s.m),
                     None,
                 )?;
+                if hybrid {
+                    list.flush()?;
+                }
                 gpu_hot = true;
             }
         }
@@ -1142,11 +1148,7 @@ impl MoeExecutor {
         }
         let sr = &self.h_slot_table[s.moe_idx * num_e..(s.moe_idx + 1) * num_e];
         let step_cfg = if gpu_hot {
-            MoeStepConfig {
-                hot_mode: HotPlanMode::DeviceBuilt,
-                cold_mode: ColdPlanMode::MultiTokenCsr(None),
-                strict_bounds: false,
-            }
+            MoeStepConfig::prefill_device_hot()
         } else {
             MoeStepConfig::prefill(None)
         };
@@ -1161,13 +1163,8 @@ impl MoeExecutor {
                 .hot_gpu
                 .encode_prefill_meta(self.h_meta_stage.as_bytes_mut(), s.m);
             if ng > 0 {
-                self.upload_prefill_meta_and_launch(
-                    s.moe_idx,
-                    gpu,
-                    s.hot,
-                    s.grouped_io(),
-                    (ng, s.m),
-                )?;
+                let io = s.grouped_io();
+                self.upload_prefill_meta_and_launch(s.moe_idx, gpu, s.hot, io, (ng, s.m))?;
             }
         }
         if !plan.cold_cpu.is_empty() {

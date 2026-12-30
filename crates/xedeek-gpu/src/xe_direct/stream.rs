@@ -75,10 +75,6 @@ const INLINE_CCS_COPY_MAX_BYTES: usize = 256;
 /// LSC stores directly to coherent PCIe Host SYSMEM, avoiding both serial `MI_COPY_MEM_MEM`
 /// and 16 MiB L3 `flush_llc`). Fits within 1D grid limit (`16 MiB / 2 KiB = 8192 <= 65535`).
 pub(crate) const CCS_D2H_UC_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum cross-domain (`System <-> Vram`) transfer routed through CCS `CaptureAuxSlice`.
-/// Larger Host SYSMEM H2D copies (e.g. `2 MiB` cold-MoE / coalesced KV restores) fall through
-/// to BCS hardware PCIe DMA instead of slow CCS SYSMEM reads + L3 invalidation.
-pub(crate) const CCS_SYSMEM_COPY_MAX_BYTES: usize = 64 * 1024;
 /// DWords copied per hardware thread in `launch_xe_copy_d2h_uc` (`64 DW = 256 B`).
 const CCS_D2H_UC_DWORDS_PER_THREAD: usize = 64;
 /// Work-group size (`kLocal = 8`) for `launch_xe_copy_d2h_uc`.
@@ -1116,10 +1112,8 @@ impl XeStreamQueue {
         }
         let body = len & !(CCS_COPY_CHUNK_BYTES - 1);
         let tail = len - body;
-        let same_domain = src.1 == dst.1;
         if on_ccs
             && body > 0
-            && (same_domain || len <= CCS_SYSMEM_COPY_MAX_BYTES)
             && src.0.is_multiple_of(64)
             && dst.0.is_multiple_of(64)
             && (tail == 0 || tail.is_multiple_of(4))
