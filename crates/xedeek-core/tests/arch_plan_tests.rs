@@ -65,6 +65,11 @@ fn moe(dt: TensorDType) -> ChannelMixerSpec {
         dn_dtype: dt,
         norm_topk_prob: true,
         route_scale: 1.0,
+        router_use_sigmoid: false,
+        n_group: 1,
+        topk_group: 1,
+        routed_scaling_factor: 1.0,
+        shared_inter: 0,
         swiglu_gate_cap: 0.0,
         swiglu_up_cap: 0.0,
         tied_expert_layer: None,
@@ -639,6 +644,11 @@ fn validate_rejects_broken_invariants() {
                     dn_dtype: TensorDType::W4A16G128,
                     norm_topk_prob: true,
                     route_scale: 1.0,
+                    router_use_sigmoid: false,
+                    n_group: 1,
+                    topk_group: 1,
+                    routed_scaling_factor: 1.0,
+                    shared_inter: 0,
                     swiglu_gate_cap: 0.0,
                     swiglu_up_cap: 0.0,
                     tied_expert_layer: Some(0),
@@ -882,4 +892,92 @@ fn from_config_lowers_nemochonk_blocks_and_routes() {
         }
     ));
     assert_eq!(plan.layers[2].channel_mixer, ChannelMixerSpec::None);
+}
+
+#[test]
+fn minicpm5_moe_plan_derives_gated_gqa128_leading_dense_and_sigmoid_moe() {
+    let cfg = ModelConfig {
+        family: ModelFamily::HybridMoe,
+        num_hidden_layers: 28,
+        hidden_size: 2048,
+        intermediate_size: 8192,
+        num_attention_heads: 32,
+        num_key_value_heads: 2,
+        head_dim: 128,
+        vocab_size: 130_560,
+        active_lm_head_vocab: 130_560,
+        max_position_embeddings: 524_288,
+        rms_norm_eps: 1e-6,
+        rope_theta: 5_000_000.0,
+        tie_word_embeddings: false,
+        mixer: TokenMixerConfig {
+            has_qk_norm: false,
+            attn_gate_type: AttnGateType::Sigmoid,
+            ..TokenMixerConfig::default()
+        },
+        moe: MoeConfig {
+            num_experts: 160,
+            num_experts_per_tok: 16,
+            moe_intermediate_size: 512,
+            norm_topk_prob: true,
+            decoder_sparse_step: 1,
+            num_shared_experts: 1,
+            shared_inter: 512,
+            router_use_sigmoid: true,
+            first_k_dense_replace: 1,
+            n_group: 1,
+            topk_group: 1,
+            routed_scaling_factor: 3.66,
+            ..MoeConfig::default()
+        },
+        ..ModelConfig::default()
+    };
+    let plan = ModelPlan::from_config(&cfg).unwrap();
+    assert_eq!(plan.route(), EngineRoute::Compiled);
+    assert!(!plan.dims.norm_add_one);
+    assert_eq!(plan.rope.theta, 5_000_000.0);
+    assert_eq!(plan.rope.partial_rotary_dim, 0);
+    assert!(plan.structural_capabilities().supports_kv_quant);
+    assert!(plan.structural_capabilities().supports_moe);
+    assert!(plan.structural_capabilities().supports_inplace_rewind);
+    assert!(matches!(
+        plan.layers[0].token_mixer,
+        TokenMixerSpec::Gqa {
+            n_heads: 32,
+            n_kv_heads: 2,
+            head_dim: 128,
+            qk_norm: false,
+            output_gate: AttnGateType::Sigmoid,
+            interleaved_q_gate: true,
+            window: AttnWindow::Full,
+            ..
+        }
+    ));
+    assert_eq!(
+        plan.layers[0].channel_mixer,
+        ChannelMixerSpec::DenseMlp {
+            intermediate_size: 8192,
+            bias: false,
+        }
+    );
+    assert_eq!(
+        plan.layers[1].channel_mixer,
+        ChannelMixerSpec::SparseMoe {
+            num_experts: 160,
+            top_k: 16,
+            moe_intermediate_size: 512,
+            gu_dtype: TensorDType::W4A16G128,
+            dn_dtype: TensorDType::W4A16G128,
+            norm_topk_prob: true,
+            route_scale: 1.0,
+            router_use_sigmoid: true,
+            n_group: 1,
+            topk_group: 1,
+            routed_scaling_factor: 3.66,
+            shared_inter: 512,
+            swiglu_gate_cap: 0.0,
+            swiglu_up_cap: 0.0,
+            tied_expert_layer: None,
+        }
+    );
 }

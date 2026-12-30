@@ -38,12 +38,38 @@ pub fn load_gguf_deinterleaved_q_gate(
     let slice = resolve_gguf_tensor_slice(gguf, meta, name)?
         .ok_or_else(|| HfError::MissingAsset(format!("missing GGUF Q+Gate tensor for `{name}`")))?;
     let info = gguf.tensor_info(&slice.name)?;
-    let expected_rows = 2usize
-        .checked_mul(n_heads)
-        .and_then(|v| v.checked_mul(head_dim))
-        .ok_or_else(|| {
-            HfError::InvalidShape(format!("Q+Gate row count overflow for `{}`", slice.name))
-        })?;
+    let q_rows = n_heads.checked_mul(head_dim).ok_or_else(|| {
+        HfError::InvalidShape(format!("Q row count overflow for `{}`", slice.name))
+    })?;
+    let expected_rows = 2usize.checked_mul(q_rows).ok_or_else(|| {
+        HfError::InvalidShape(format!("Q+Gate row count overflow for `{}`", slice.name))
+    })?;
+    // `minicpm5_moe` GGUF pre-splits `attn_q.weight` [q_dim, hidden] and `attn_gate.weight` [q_dim, hidden].
+    if n_heads > 0 && head_dim > 0 && slice.rows == q_rows && info.cols == hidden {
+        if let Some((l, _)) = split_layer_key(name) {
+            let gate_name = format!("blk.{l}.attn_gate.weight");
+            if gguf.has_tensor(&gate_name) {
+                let ginfo = gguf.tensor_info(&gate_name)?;
+                if ginfo.total_rows != q_rows || ginfo.cols != hidden {
+                    return Err(HfError::InvalidShape(format!(
+                        "GGUF `{gate_name}` shape [{}, {}] incompatible with expected [{q_rows}, {hidden}]",
+                        ginfo.total_rows, ginfo.cols
+                    )));
+                }
+                let g_slice = ResolvedGgufSlice {
+                    name: gate_name,
+                    row_off: 0,
+                    rows: q_rows,
+                    is_qk: false,
+                };
+                let (q_res, g_res) = rayon::join(
+                    || stream_resolved_slice(gguf, meta, &slice, q_rows, None, target_q),
+                    || stream_resolved_slice(gguf, meta, &g_slice, q_rows, None, target_gate),
+                );
+                return Ok((q_res?, g_res?));
+            }
+        }
+    }
     if n_heads == 0
         || head_dim == 0
         || !head_dim.is_multiple_of(16)

@@ -355,9 +355,10 @@ impl CompiledEngine {
         if let Some(m) = paged_meta {
             if m.num_moe_layers > 0 && opts.weight_precision == WeightPrecision::Native {
                 if let Some(ld) = src.as_safetensors() {
-                    xedeek_model_io::require_packed_experts(
+                    xedeek_model_io::require_packed_experts_from(
                         ld,
                         &plan.tensor_map.layer_prefix,
+                        cfg.moe.first_k_dense_replace as usize,
                         cfg.num_hidden_layers as usize,
                         cfg.moe.num_experts as usize,
                     )?;

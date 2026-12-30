@@ -1761,14 +1761,35 @@ pub fn require_packed_experts(
     layers: usize,
     num_experts: usize,
 ) -> Result<(), HfError> {
-    let gu_nvfp4 = loader_has_nvfp4(loader, &format!("{layer_prefix}0.mlp.experts.0.gate_proj"));
-    let dn_nvfp4 = loader_has_nvfp4(loader, &format!("{layer_prefix}0.mlp.experts.0.down_proj"));
+    require_packed_experts_from(loader, layer_prefix, 0, layers, num_experts)
+}
+
+/// Rejects checkpoints whose MoE layers (`first_moe_layer..layers`) would trigger online expert
+/// quantization under `native`.
+pub fn require_packed_experts_from(
+    loader: &SafetensorsLoader,
+    layer_prefix: &str,
+    first_moe_layer: usize,
+    layers: usize,
+    num_experts: usize,
+) -> Result<(), HfError> {
+    if first_moe_layer >= layers {
+        return Ok(());
+    }
+    let gu_nvfp4 = loader_has_nvfp4(
+        loader,
+        &format!("{layer_prefix}{first_moe_layer}.mlp.experts.0.gate_proj"),
+    );
+    let dn_nvfp4 = loader_has_nvfp4(
+        loader,
+        &format!("{layer_prefix}{first_moe_layer}.mlp.experts.0.down_proj"),
+    );
     let unsupported = |prefix: &str| {
         HfError::UnsupportedDtype(format!(
             "native expert execution requires consistently packed gate/up and down weights ({prefix}). Use a packed checkpoint or explicitly select w4 for floating-point experts"
         ))
     };
-    for layer in 0..layers {
+    for layer in first_moe_layer..layers {
         let base = format!("{layer_prefix}{layer}.mlp.experts");
         // The expert loader prefers fused floating tensors over per-expert keys.
         if loader.has(&format!("{base}.gate_up_proj")) && loader.has(&format!("{base}.down_proj")) {

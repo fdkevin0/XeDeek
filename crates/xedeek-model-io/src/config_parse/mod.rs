@@ -873,19 +873,102 @@ fn parse_qwen38_dense_manifest(
     ))
 }
 
+fn resolve_leading_dense_layers(
+    tcfg: &RawHfConfig,
+    num_layers: u32,
+    default_dense: u32,
+) -> Result<u32, HfError> {
+    if let Some(types) = tcfg.mlp_layer_types.as_deref() {
+        if types.len() != num_layers as usize {
+            return Err(HfError::InvalidInput(format!(
+                "mlp_layer_types len {} != num_hidden_layers {num_layers}",
+                types.len()
+            )));
+        }
+        let first_sparse = types
+            .iter()
+            .position(|t| t != "dense")
+            .unwrap_or(types.len());
+        if types[first_sparse..].iter().any(|t| t != "sparse") {
+            return Err(HfError::InvalidInput(
+                "mlp_layer_types must be leading \"dense\" layers followed by \"sparse\" layers"
+                    .into(),
+            ));
+        }
+        return Ok(first_sparse as u32);
+    }
+    let first_dense = tcfg.first_k_dense_replace.unwrap_or(default_dense);
+    if first_dense > num_layers {
+        return Err(HfError::InvalidInput(format!(
+            "first_k_dense_replace ({first_dense}) > num_hidden_layers ({num_layers})"
+        )));
+    }
+    Ok(first_dense)
+}
+
 fn parse_hybrid_moe_manifest(
     raw: &RawHfConfig,
     loader: &SafetensorsLoader,
 ) -> Result<ParsedFamily, HfError> {
-    let mut cfg = parse_core_config(raw, ModelFamily::HybridMoe)?;
-    let moe_inter = req_u32(raw.moe_intermediate_size, "moe_intermediate_size")?;
-    cfg.intermediate_size = moe_inter;
+    let tcfg = raw_text(raw);
+    let is_minicpm5 =
+        raw_model_type(tcfg, raw).is_some_and(|m| m.eq_ignore_ascii_case("minicpm5_moe"));
+    if is_minicpm5 && tcfg.use_gated_attention == Some(false) {
+        return Err(HfError::InvalidInput(
+            "minicpm5_moe requires use_gated_attention=true".into(),
+        ));
+    }
+    let mut cfg = parse_core_config(tcfg, ModelFamily::HybridMoe)?;
+    if is_minicpm5 {
+        cfg.max_position_embeddings = tcfg.max_position_embeddings.unwrap_or(524_288);
+        cfg.rope_theta = raw_rope_theta(tcfg, None, 5_000_000.0);
+        cfg.mixer.has_qk_norm = loader.has("model.layers.0.self_attn.q_norm.weight")
+            && loader.has("model.layers.0.self_attn.k_norm.weight");
+        cfg.mixer.attn_gate_type = AttnGateType::Sigmoid;
+    } else if tcfg.use_gated_attention == Some(true) {
+        cfg.mixer.attn_gate_type = AttnGateType::Sigmoid;
+    }
+    let first_dense =
+        resolve_leading_dense_layers(tcfg, cfg.num_hidden_layers, u32::from(is_minicpm5))?;
+    let moe_inter = req_u32(tcfg.moe_intermediate_size, "moe_intermediate_size")?;
+    cfg.intermediate_size = if first_dense > 0 {
+        req_u32(tcfg.intermediate_size, "intermediate_size")?
+    } else {
+        moe_inter
+    };
+    let n_shared = tcfg.n_shared_experts.unwrap_or(u32::from(is_minicpm5));
+    let first_moe = first_dense as usize;
+    let has_eb = first_moe < cfg.num_hidden_layers as usize
+        && loader.has(&format!(
+            "model.layers.{first_moe}.mlp.gate.e_score_correction_bias"
+        ));
     let moe = &mut cfg.moe;
     moe.moe_intermediate_size = moe_inter;
-    moe.num_experts = req_u32(raw.num_experts, "num_experts")?;
-    moe.num_experts_per_tok = req_u32(raw.num_experts_per_tok, "num_experts_per_tok")?;
-    moe.norm_topk_prob = raw.norm_topk_prob.unwrap_or(true);
-    moe.decoder_sparse_step = raw.decoder_sparse_step.unwrap_or(1);
+    moe.num_experts = tcfg
+        .n_routed_experts
+        .or(tcfg.num_experts)
+        .or(tcfg.num_local_experts)
+        .ok_or_else(|| {
+            HfError::InvalidInput("config.json missing integer key `num_experts`".into())
+        })?;
+    moe.num_experts_per_tok = req_u32(tcfg.num_experts_per_tok, "num_experts_per_tok")?;
+    moe.norm_topk_prob = tcfg.norm_topk_prob.unwrap_or(true);
+    moe.decoder_sparse_step = tcfg.decoder_sparse_step.unwrap_or(1);
+    moe.first_k_dense_replace = first_dense;
+    moe.num_shared_experts = n_shared;
+    moe.shared_inter = if n_shared > 0 {
+        tcfg.shared_expert_intermediate_size
+            .unwrap_or(moe_inter.saturating_mul(n_shared))
+    } else {
+        0
+    };
+    moe.router_use_sigmoid =
+        is_minicpm5 || has_eb || tcfg.router_use_sigmoid.is_some_and(BoolOrU32::as_bool);
+    moe.n_group = tcfg.n_group.unwrap_or(1);
+    moe.topk_group = tcfg.topk_group.unwrap_or(1);
+    moe.routed_scaling_factor =
+        tcfg.routed_scaling_factor
+            .unwrap_or(if is_minicpm5 { 3.66 } else { 1.0 });
     cfg.validate()?;
 
     let mut out = ParsedFamily::basic(
@@ -898,8 +981,12 @@ fn parse_hybrid_moe_manifest(
             TensorDType::Q8_0,
         ),
     );
-    (out.gu_dtype, out.dn_dtype) =
-        crate::load::probe_expert_dtypes(loader, "model.layers.", 0, MoeQuantMode::W4a16G128);
+    (out.gu_dtype, out.dn_dtype) = crate::load::probe_expert_dtypes(
+        loader,
+        "model.layers.",
+        first_moe,
+        MoeQuantMode::W4a16G128,
+    );
     Ok(out)
 }
 

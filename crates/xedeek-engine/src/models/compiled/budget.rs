@@ -176,7 +176,10 @@ pub(crate) fn resolve_vram_budget(
         .saturating_add(n_layers * per_layer_non_exp)
         .saturating_add(max_slots * per_slot_pages * 4)
         .saturating_add(WORKSPACE_BUDGET_MARGIN_BYTES);
-    let slot_all = n_layers * expert_bytes;
+    let num_moe_layers = n_layers
+        .saturating_sub(cfg.moe.first_k_dense_replace as usize)
+        .max(1);
+    let slot_all = num_moe_layers * expert_bytes;
     let base_fixed = non_kv_fixed.saturating_add(min_shared_pages.saturating_mul(page_bytes));
     let hot_cap = opts.hot_experts_per_layer.map_or_else(
         || {

@@ -68,7 +68,8 @@ fn build_paged_layer(
                 qkv_bias: DevSlice::null(),
                 q_norm: w.opt(qk_norm),
                 k_norm: w.opt(qk_norm),
-                gate: (head_dim == 256 && interleaved_q_gate).then(|| w.lin(q, qd, h)),
+                gate: (matches!(head_dim, 128 | 256) && interleaved_q_gate)
+                    .then(|| w.lin(q, qd, h)),
                 gate_type: output_gate,
                 o_proj: w.lin(q, h, qd),
                 o_bias: DevSlice::null(),
@@ -99,10 +100,12 @@ fn build_paged_layer(
         ChannelMixerSpec::SparseMoe {
             num_experts,
             moe_intermediate_size,
+            router_use_sigmoid,
+            shared_inter,
             ..
         } => ChannelMixerWeights::Moe(MoeLayerWeights {
             router_w: w.s(),
-            router_bias: DevSlice::null(),
+            router_bias: w.opt(router_use_sigmoid),
             quants: (ExpertQuant::W4A16G128, ExpertQuant::W4A16G128),
             experts: w.exp(
                 (ExpertQuant::W4A16G128, ExpertQuant::W4A16G128),
@@ -111,7 +114,11 @@ fn build_paged_layer(
             ),
             experts_gu_bias: DevSlice::null(),
             experts_dn_bias: DevSlice::null(),
-            shared_mlp: None,
+            shared_mlp: (shared_inter > 0).then(|| SeparateMlpWeights {
+                gate: w.lin(q, shared_inter as usize, h),
+                up: w.lin(q, shared_inter as usize, h),
+                down: w.lin(q, h, shared_inter as usize),
+            }),
         }),
         ChannelMixerSpec::None => unreachable!(),
     };
@@ -507,6 +514,11 @@ fn compiled_plan_to_config_lowers_dense_gdn_moe_and_rejects_invalid() {
         dn_dtype: TensorDType::W4A16G128,
         norm_topk_prob: true,
         route_scale: 1.0,
+        router_use_sigmoid: false,
+        n_group: 1,
+        topk_group: 1,
+        routed_scaling_factor: 1.0,
+        shared_inter: 0,
         swiglu_gate_cap: 0.0,
         swiglu_up_cap: 0.0,
         tied_expert_layer: None,
@@ -1144,4 +1156,106 @@ fn peephole_fusion_reduces_ops_and_preserves_residual_norm_fusion() {
             norm_dst: WsSlot::Norm,
         }]
     );
+}
+
+#[test]
+fn compiled_minicpm5_gated_gqa128_noaux_tc_and_shared_expert_offline_abi() {
+    use super::super::budget::{projection_bytes, resolve_vram_budget};
+    use crate::causal_target::ExpertByteLens;
+    let mut cfg = base_cfg(ModelFamily::HybridMoe, [2, 512, 1024, 4, 2, 128, 256]);
+    cfg.mixer.has_qk_norm = false;
+    cfg.mixer.attn_gate_type = AttnGateType::Sigmoid;
+    cfg.moe = MoeConfig {
+        num_experts: 8,
+        num_experts_per_tok: 2,
+        moe_intermediate_size: 256,
+        norm_topk_prob: true,
+        decoder_sparse_step: 1,
+        num_shared_experts: 1,
+        shared_inter: 256,
+        router_use_sigmoid: true,
+        first_k_dense_replace: 1,
+        n_group: 1,
+        topk_group: 1,
+        routed_scaling_factor: 3.66,
+        ..MoeConfig::default()
+    };
+    let mut h = CompiledPagedHarness::open(&cfg);
+    assert!(h
+        .program
+        .decode_ops()
+        .iter()
+        .any(|op| matches!(op, FusedOp::DenseMlp { layer: 0, .. })));
+    assert!(h.program.decode_ops().iter().any(|op| matches!(
+        op,
+        FusedOp::MoeBlock {
+            layer: 1,
+            moe_idx: 0,
+            router: CompiledRouterKind::NoAuxTc,
+            ..
+        }
+    )));
+    assert!(h
+        .program
+        .decode_ops()
+        .iter()
+        .any(|op| matches!(op, FusedOp::SharedExpert { layer: 1, .. })));
+
+    check_run!(
+        h.env,
+        h.sgl(1, 0, MoePass::Decode),
+        "gqa_flash_decoding zero_pad_rows_f16 dhc_gated_mix residual_add_f16 mla_router_logits_m1 mla_router_select_m1 mla_silu_mul_f16",
+        ""
+    );
+    check_run!(
+        h.env,
+        h.sgl(16, 1, MoePass::Prefill),
+        "xmx_prefill_forward_impl zero_pad_rows_f16 dhc_gated_mix residual_add_f16 mla_router_noaux_tc mla_silu_mul_f16",
+        ""
+    );
+
+    // Full MiniCPM5-15B-A2.5B Q4_K_M (`W4A16_G32_ASYM`) fits all 160/160 experts in 16 GiB A770 VRAM.
+    let mut full = base_cfg(
+        ModelFamily::HybridMoe,
+        [28, 2048, 8192, 32, 2, 128, 524_288],
+    );
+    full.vocab_size = 130_560;
+    full.active_lm_head_vocab = 130_560;
+    full.mixer.has_qk_norm = false;
+    full.mixer.attn_gate_type = AttnGateType::Sigmoid;
+    full.moe.num_experts = 160;
+    full.moe.num_experts_per_tok = 16;
+    full.moe.moe_intermediate_size = 512;
+    full.moe.first_k_dense_replace = 1;
+    full.moe.num_shared_experts = 1;
+    full.moe.shared_inter = 512;
+    full.moe.router_use_sigmoid = true;
+    full.moe.routed_scaling_factor = 3.66;
+    let proj = projection_bytes(
+        &full,
+        130_560usize.next_multiple_of(64),
+        TensorDType::Q8_0,
+        [(TensorDType::Q8_0, TensorDType::W4A16G32Asym); 28],
+    )
+    .unwrap();
+    let exp_b = ExpertByteLens::compute(
+        ExpertQuant::W4A16G32Asym,
+        ExpertQuant::W4A16G32Asym,
+        2048,
+        512,
+    )
+    .total_bytes();
+    let b = resolve_vram_budget(
+        &full,
+        &CompiledLoadOptions {
+            max_ctx: 32_768,
+            ..Default::default()
+        },
+        proj,
+        exp_b,
+        32_768,
+        DEV_16G,
+    )
+    .unwrap();
+    assert_eq!(b.hot_cap, 160);
 }

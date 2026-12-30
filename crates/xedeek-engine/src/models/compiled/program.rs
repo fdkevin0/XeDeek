@@ -647,14 +647,19 @@ fn lower_layer_visit(
             args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: layer * 2 + 1, dst: WsSlot::Norm),
             args!(FusedOp::DenseMlp; layer: layer, src: WsSlot::Norm, acc: WsSlot::Residual),
         ]),
-        ChannelMixerSpec::SparseMoe { gu_dtype, .. } => {
+        ChannelMixerSpec::SparseMoe {
+            gu_dtype,
+            router_use_sigmoid,
+            shared_inter,
+            ..
+        } => {
             let is_oss = cfg.use_gpt_oss_swiglu || gu_dtype == TensorDType::Mxfp4G32;
             let act = if is_oss {
                 CompiledMoeAct::GptOssSwiGlu
             } else {
                 CompiledMoeAct::SwiGlu
             };
-            let router = if is_mla {
+            let router = if is_mla || router_use_sigmoid {
                 CompiledRouterKind::NoAuxTc
             } else if is_oss {
                 CompiledRouterKind::GptOss
@@ -665,7 +670,7 @@ fn lower_layer_visit(
                 args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: layer * 2 + 1, dst: WsSlot::Norm),
                 args!(FusedOp::MoeBlock; layer: layer, moe_idx: moe_idx, src: WsSlot::Norm, acc: WsSlot::Residual, router: router, act: act),
             ]);
-            if is_mla {
+            if is_mla || shared_inter > 0 {
                 ops.push(
                     args!(FusedOp::SharedExpert; layer: layer, src: WsSlot::Norm, acc: WsSlot::Residual),
                 );
@@ -1163,6 +1168,11 @@ fn apply_plan_layer(
             moe_intermediate_size,
             norm_topk_prob,
             route_scale,
+            router_use_sigmoid,
+            n_group,
+            topk_group,
+            routed_scaling_factor,
+            shared_inter,
             swiglu_gate_cap,
             swiglu_up_cap,
             tied_expert_layer: None,
@@ -1178,9 +1188,26 @@ fn apply_plan_layer(
                 (
                     mc.norm_topk_prob,
                     mc.route_scale,
+                    mc.router_use_sigmoid,
+                    mc.n_group,
+                    mc.topk_group,
+                    mc.routed_scaling_factor,
+                    mc.num_shared_experts,
+                    mc.shared_inter,
                     mc.swiglu_gate_cap,
                     mc.swiglu_up_cap,
-                ) = (norm_topk_prob, route_scale, swiglu_gate_cap, swiglu_up_cap);
+                ) = (
+                    norm_topk_prob,
+                    route_scale,
+                    router_use_sigmoid,
+                    n_group,
+                    topk_group,
+                    routed_scaling_factor,
+                    u32::from(shared_inter > 0),
+                    shared_inter,
+                    swiglu_gate_cap,
+                    swiglu_up_cap,
+                );
             } else if (num_experts, top_k, moe_intermediate_size)
                 != (
                     mc.num_experts,
@@ -1227,6 +1254,12 @@ pub(crate) fn plan_to_compiled_config(
     }
     if !meta.has_dense_mlp {
         cfg.intermediate_size = cfg.moe.moe_intermediate_size;
+    } else if meta.num_moe_layers > 0 {
+        cfg.moe.first_k_dense_replace = plan
+            .layers
+            .iter()
+            .take_while(|l| matches!(l.channel_mixer, ChannelMixerSpec::DenseMlp { .. }))
+            .count() as u32;
     }
     cfg.family = if meta.num_gdn_layers > 0 {
         cfg.mixer.full_attn_stride = (plan.layers.len() / meta.num_kv_layers).max(1) as u32;

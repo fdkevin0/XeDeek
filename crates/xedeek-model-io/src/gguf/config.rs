@@ -484,6 +484,7 @@ fn resolve_gguf_family_defaults(arch: &str) -> Result<(ModelFamily, bool, u32, f
         "qwen3" | "qwen2" => Ok((ModelFamily::Qwen3Dense, false, 40_960, 1e-6, 1_000_000.0)),
         "llama" => Ok((ModelFamily::Qwen3Dense, true, 131_072, 1e-5, 10_000.0)),
         "qwen3moe" => Ok((ModelFamily::HybridMoe, false, 40_960, 1e-6, 1_000_000.0)),
+        "minicpm5_moe" => Ok((ModelFamily::HybridMoe, false, 524_288, 1e-6, 5_000_000.0)),
         "gpt-oss" => Ok((ModelFamily::GptOssMoe, false, 131_072, 1e-5, 150_000.0)),
         "deepseek2" | "glm4moelite" => Ok((ModelFamily::MlaMoe, false, 163_840, 1e-5, 10_000.0)),
         "qwen35" | "qwen3next" => {
@@ -863,15 +864,17 @@ fn parse_gguf_core_dims(
     })
 }
 
-fn populate_gguf_mla_config(
+fn populate_gguf_sigmoid_moe_config(
     gguf: &GgufLoader,
     arch: &str,
-    mla: &GgufMlaDims,
+    family: ModelFamily,
+    default_first_dense: u32,
+    default_scale: f32,
     cfg: &mut ModelConfig,
 ) -> Result<(MoeQuantMode, TensorDType, TensorDType), HfError> {
     let first_dense = gguf
         .kv_u32(&format!("{arch}.leading_dense_block_count"))
-        .unwrap_or(1);
+        .unwrap_or(default_first_dense);
     if first_dense > cfg.num_hidden_layers {
         return Err(HfError::InvalidInput(format!(
             "GGUF `{arch}.leading_dense_block_count`={first_dense} > block_count={}",
@@ -909,7 +912,7 @@ fn populate_gguf_mla_config(
         .max(1);
     moe.routed_scaling_factor = gguf
         .kv_f32(&format!("{arch}.expert_weights_scale"))
-        .unwrap_or(1.0);
+        .unwrap_or(default_scale);
 
     let has_exp_bias = first_dense < cfg.num_hidden_layers
         && gguf.has_tensor(&format!("blk.{first_dense}.exp_probs_b.bias"));
@@ -944,6 +947,21 @@ fn populate_gguf_mla_config(
         };
     }
 
+    scan_all_moe_layers_expert_dtypes(
+        gguf,
+        family,
+        first_dense,
+        cfg.num_hidden_layers,
+        cfg.moe.num_experts,
+    )
+}
+
+fn populate_gguf_mla_config(
+    gguf: &GgufLoader,
+    arch: &str,
+    mla: &GgufMlaDims,
+    cfg: &mut ModelConfig,
+) -> Result<(MoeQuantMode, TensorDType, TensorDType), HfError> {
     let m = &mut cfg.mixer;
     m.q_lora_rank = mla.q_lora_rank;
     m.kv_lora_rank = mla.kv_lora_rank;
@@ -952,14 +970,7 @@ fn populate_gguf_mla_config(
     m.v_head_dim = mla.v_head_dim;
     m.rope_interleave = true;
     m.mscale_all_dim = m.rope_yarn.map_or(0.0, |y| y.mscale_all_dim);
-
-    scan_all_moe_layers_expert_dtypes(
-        gguf,
-        ModelFamily::MlaMoe,
-        first_dense,
-        cfg.num_hidden_layers,
-        cfg.moe.num_experts,
-    )
+    populate_gguf_sigmoid_moe_config(gguf, arch, ModelFamily::MlaMoe, 1, 1.0, cfg)
 }
 
 fn populate_gguf_gdn_ssm_fields(
@@ -1164,6 +1175,15 @@ fn populate_gguf_family_ffn_config(
                 TensorDType::W4A16G32Asym,
                 TensorDType::W4A16G32Asym,
             ))
+        }
+        ModelFamily::HybridMoe if arch == "minicpm5_moe" => {
+            if !gguf.has_tensor("blk.0.attn_gate.weight") {
+                return Err(HfError::InvalidInput(
+                    "GGUF `minicpm5_moe` missing required `blk.0.attn_gate.weight`".into(),
+                ));
+            }
+            cfg.mixer.attn_gate_type = AttnGateType::Sigmoid;
+            populate_gguf_sigmoid_moe_config(gguf, arch, family, 1, 3.66, cfg)
         }
         ModelFamily::HybridMoe => {
             let (moe_inter, num_experts) = req_gguf_moe_inter_and_count(gguf, arch, None)?;

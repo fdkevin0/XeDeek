@@ -77,6 +77,10 @@ const MODEL_TYPE_REGISTRY: &[ModelTypeRule] = &[
         action: ModelTypeAction::Direct(ModelFamily::MlaMoe),
     },
     ModelTypeRule {
+        matcher: ModelTypeMatch::Exact("minicpm5_moe"),
+        action: ModelTypeAction::Direct(ModelFamily::HybridMoe),
+    },
+    ModelTypeRule {
         matcher: ModelTypeMatch::Exact("llama"),
         action: ModelTypeAction::DenseOnly,
     },
@@ -432,6 +436,7 @@ mod tests {
             ("deepseek_v3", ModelFamily::MlaMoe),
             ("deepseek_v2", ModelFamily::MlaMoe),
             ("DeepSeek_V3", ModelFamily::MlaMoe),
+            ("minicpm5_moe", ModelFamily::HybridMoe),
         ]);
     }
 

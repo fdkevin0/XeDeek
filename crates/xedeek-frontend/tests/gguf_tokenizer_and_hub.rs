@@ -355,6 +355,27 @@ fn glm4_gguf_preset_and_gmask_sop_register_user_and_observation_eog_stops() {
     assert_eq!(non_glm_tok.generation().eos_token_ids, vec![256]);
 }
 
+#[test]
+fn gguf_minicpm5_pre_tokenizer_and_multi_eos_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("minicpm5_tok.gguf");
+    write_controls_gpt2_gguf(
+        &path,
+        "minicpm5_moe",
+        "minicpm5",
+        &["<s>", "</s>", "<|im_start|>", "<|im_end|>"],
+        Some(256),
+        257,
+        Some("{{ bos_token }}{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n"),
+    );
+    let tok = ModelTokenizer::from_gguf(&GgufLoader::open(&path).unwrap(), None).unwrap();
+    assert_eq!(tok.chat_protocol(), Some(ChatProtocol::Jinja));
+    assert_eq!(tok.generation().primary(), 257);
+    assert_eq!(tok.generation().eos_token_ids, vec![257, 259]);
+    let ids = tok.bpe().encode_ordinary("Hi 12345").unwrap();
+    assert_eq!(tok.bpe().decode(&ids, false).unwrap(), "Hi 12345");
+}
+
 fn write_synth_llama_spm_gguf(path: &Path) {
     let mut tokens = vec!["<unk>".to_owned(), "<s>".to_owned(), "</s>".to_owned()];
     let mut scores = vec![0.0f32, 0.0, 0.0];

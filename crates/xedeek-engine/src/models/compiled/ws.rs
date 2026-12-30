@@ -51,7 +51,7 @@ define_arena_workspace! {
         plan: CompiledWsPlan,
         fields: {
             d_residual, d_norm, d_norm_pad, d_norm_pad_m1,
-            d_qkv, d_qkv_planar, d_attn_gate, d_q_rot, d_attn_out, d_mlp_out,
+            d_qkv, d_qkv_planar, d_attn_gate, d_attn_gate_pad, d_attn_out_pad, d_q_rot, d_attn_out, d_mlp_out,
             d_gdn_qkv, d_gdn_qkv_conv, d_gdn_z, d_gdn_a, d_gdn_b, d_gdn_out,
             d_router_ids, d_router_wts, d_router_keff, d_hot_slots, d_hot_wts, d_hot_cnt,
             d_moe_mid, d_pair_out, d_y_cpu, d_moe_meta,
@@ -521,6 +521,7 @@ pub(crate) const WS_GDN: u8 = 1 << 3;
 pub(crate) const WS_MOE: u8 = 1 << 4;
 pub(crate) const WS_ROUTER512: u8 = 1 << 5;
 pub(crate) const WS_ATTNRES: u8 = 1 << 6;
+pub(crate) const WS_GQA128_GATE: u8 = 1 << 7;
 
 pub(crate) fn compiled_ws_spec_full(
     cfg: &ModelConfig,
@@ -531,10 +532,20 @@ pub(crate) fn compiled_ws_spec_full(
 ) -> CompiledWsSpec {
     let mut fl = (u8::from(is_ar) * WS_ATTNRES) | (u8::from(cfg.has_gdn()) * WS_GDN);
     if cfg.moe.num_experts > 0 {
-        fl |= WS_MOE | (u8::from(!cfg.has_mla() && !is_ar && cfg.head_dim != 64) * WS_ROUTER512);
+        fl |= WS_MOE
+            | (u8::from(
+                !cfg.has_mla() && !is_ar && cfg.head_dim != 64 && !cfg.moe.router_use_sigmoid,
+            ) * WS_ROUTER512);
     }
-    if cfg.head_dim == 256 && cfg.mixer.attn_gate_type != AttnGateType::None {
-        fl |= WS_GQA256_GATE;
+    if cfg.moe.shared_inter > 0 {
+        fl |= WS_MLP_UP;
+    }
+    if cfg.mixer.attn_gate_type != AttnGateType::None {
+        if cfg.head_dim == 256 {
+            fl |= WS_GQA256_GATE;
+        } else if cfg.head_dim == 128 {
+            fl |= WS_GQA128_GATE;
+        }
     }
     compiled_ws_spec_with_flags(cfg, pad_k, max_m, qkv_rows, fl)
 }
@@ -585,12 +596,17 @@ pub(crate) fn compiled_ws_spec_with_flags(
     );
     let (attn_c, need_hybrid) = (
         if mla > 0 { nh * d_v } else { q_dim },
-        usize::from(mla > 0 || fl & WS_ROUTER512 != 0),
+        usize::from(
+            mla > 0 || fl & WS_ROUTER512 != 0 || (moe > 0 && ar == 0 && cfg.head_dim != 64),
+        ),
     );
+    let has_gate = usize::from(fl & (WS_GQA256_GATE | WS_GQA128_GATE) != 0);
+    let gqa128_pad = has(WS_GQA128_GATE) * max_m * 4 * q_dim * 2;
     pod!(CompiledWsSpec;
         d_residual = mh2, d_norm = mh2, d_norm_pad = max_m * pad_b, d_norm_pad_m1 = pad_b,
         d_qkv = max_m * qkv_rows * 2, d_qkv_planar = has(WS_QKV_PLANAR) * max_m * qkv_rows * 2,
-        d_attn_gate = has(WS_GQA256_GATE) * max_m * q_dim * 2, d_q_rot = usize::from(mla == 0 && ar == 0) * max_m * q_dim * 2,
+        d_attn_gate = has_gate * max_m * q_dim * 2, d_attn_gate_pad = gqa128_pad,
+        d_attn_out_pad = gqa128_pad, d_q_rot = usize::from(mla == 0 && ar == 0) * max_m * q_dim * 2,
         d_attn_out = max_m * attn_c * 2, d_mlp_out = mh2, d_gdn_qkv = max_m * gq * 2,
         d_gdn_qkv_conv = max_m * gq * 2, d_gdn_z = max_m * gv * 2, d_gdn_a = max_m * gvh * 2,
         d_gdn_b = max_m * gvh * 2, d_gdn_out = max_m * gv * 2, d_router_ids = pairs * 4,

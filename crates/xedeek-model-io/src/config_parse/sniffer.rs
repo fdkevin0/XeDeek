@@ -521,7 +521,11 @@ fn probe_token_mixer(
     let output_gate = if catalog.linear_dims(&q_base).map(|(o, _)| o)
         == Some(n_heads.saturating_mul(head_dim).saturating_mul(2))
     {
-        if tcfg.hc_count.is_some() || tcfg.num_experts.unwrap_or(0) > 0 {
+        if tcfg.hc_count.is_some()
+            || tcfg.num_experts.unwrap_or(0) > 0
+            || tcfg.n_routed_experts.unwrap_or(0) > 0
+            || tcfg.use_gated_attention == Some(true)
+        {
             AttnGateType::Sigmoid
         } else {
             AttnGateType::Swish
@@ -579,6 +583,29 @@ fn probe_attn_window(layer_idx: u32, tcfg: &RawHfConfig) -> AttnWindow {
     } else {
         AttnWindow::Full
     }
+}
+
+fn probe_shared_inter(
+    catalog: &TensorCatalog,
+    lp: &str,
+    tcfg: &RawHfConfig,
+    moe_inter: u32,
+) -> u32 {
+    catalog
+        .linear_dims(&format!("{lp}mlp.shared_experts.down_proj"))
+        .map(|(_, i)| i)
+        .or_else(|| {
+            catalog
+                .linear_dims(&format!("{lp}mlp.shared_experts.gate_proj"))
+                .map(|(o, _)| o)
+        })
+        .or(tcfg.shared_expert_intermediate_size)
+        .or_else(|| {
+            tcfg.n_shared_experts
+                .filter(|&n| n > 0)
+                .map(|n| moe_inter.saturating_mul(n))
+        })
+        .unwrap_or(0)
 }
 
 fn probe_channel_mixer(
@@ -639,6 +666,8 @@ fn probe_channel_mixer(
         let dn_dtype = catalog
             .probe_quant(&dn_base)
             .map_or(gu_dtype, |q| q.resolve_dtype(TensorDType::W4A16G128));
+        let n_group = tcfg.n_group.unwrap_or(1).max(1);
+        let shared_inter = probe_shared_inter(catalog, lp, tcfg, moe_intermediate_size);
         return Ok(ChannelMixerSpec::SparseMoe {
             num_experts,
             top_k: tcfg.num_experts_per_tok.unwrap_or(2).min(num_experts),
@@ -647,6 +676,14 @@ fn probe_channel_mixer(
             dn_dtype,
             norm_topk_prob: tcfg.norm_topk_prob.unwrap_or(true),
             route_scale: tcfg.route_scale.unwrap_or(1.0),
+            router_use_sigmoid: catalog.has_key(&format!("{lp}mlp.gate.e_score_correction_bias"))
+                || tcfg
+                    .router_use_sigmoid
+                    .is_some_and(super::manifest::BoolOrU32::as_bool),
+            n_group,
+            topk_group: tcfg.topk_group.unwrap_or(1).clamp(1, n_group),
+            routed_scaling_factor: tcfg.routed_scaling_factor.unwrap_or(1.0),
+            shared_inter,
             swiglu_gate_cap: tcfg.mlp_gate_softcap.unwrap_or(0.0),
             swiglu_up_cap: tcfg.mlp_up_softcap.unwrap_or(0.0),
             tied_expert_layer: None,

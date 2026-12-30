@@ -372,6 +372,8 @@ pub(crate) struct RawHfConfig {
     pub(crate) rope_interleave: Option<bool>,
     pub(crate) tie_word_embeddings: Option<bool>,
     pub(crate) attention_bias: Option<bool>,
+    pub(crate) use_gated_attention: Option<bool>,
+    pub(crate) mlp_layer_types: Option<Vec<String>>,
     pub(crate) qkv_bias: Option<bool>,
     pub(crate) mlp_bias: Option<bool>,
     #[serde(alias = "sliding_window_size", alias = "local_window")]

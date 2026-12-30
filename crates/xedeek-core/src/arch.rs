@@ -476,6 +476,16 @@ pub enum ChannelMixerSpec {
         norm_topk_prob: bool,
         /// MoE routing scale factor (`> 0.0`).
         route_scale: f32,
+        /// Whether the MoE router uses sigmoid `noaux_tc` scoring instead of softmax.
+        router_use_sigmoid: bool,
+        /// `noaux_tc` expert group count (`>= 1`).
+        n_group: u32,
+        /// `noaux_tc` retained group count (`1..=n_group`).
+        topk_group: u32,
+        /// `noaux_tc` post-normalization routed weight scaling factor (`> 0.0`).
+        routed_scaling_factor: f32,
+        /// Always-active shared expert intermediate width (`0` when absent).
+        shared_inter: u32,
         /// Optional SwiGLU gate softcap (`0.0` = uncapped).
         swiglu_gate_cap: f32,
         /// Optional SwiGLU up softcap (`0.0` = uncapped).
@@ -930,6 +940,9 @@ impl ModelPlan {
                 gu_dtype,
                 dn_dtype,
                 route_scale,
+                n_group,
+                topk_group,
+                routed_scaling_factor,
                 swiglu_gate_cap,
                 swiglu_up_cap,
                 tied_expert_layer,
@@ -942,6 +955,11 @@ impl ModelPlan {
                         && *moe_intermediate_size > 0
                         && route_scale.is_finite()
                         && *route_scale > 0.0
+                        && *n_group > 0
+                        && *topk_group > 0
+                        && *topk_group <= *n_group
+                        && routed_scaling_factor.is_finite()
+                        && *routed_scaling_factor > 0.0
                         && swiglu_gate_cap.is_finite()
                         && *swiglu_gate_cap >= 0.0
                         && swiglu_up_cap.is_finite()
@@ -976,6 +994,7 @@ impl ModelPlan {
 
 fn sparse_moe_from_config(cfg: &ModelConfig, moe_dt: TensorDType) -> ChannelMixerSpec {
     let moe = &cfg.moe;
+    let n_group = moe.n_group.max(1);
     ChannelMixerSpec::SparseMoe {
         num_experts: moe.num_experts,
         top_k: moe.num_experts_per_tok,
@@ -984,6 +1003,15 @@ fn sparse_moe_from_config(cfg: &ModelConfig, moe_dt: TensorDType) -> ChannelMixe
         dn_dtype: moe_dt,
         norm_topk_prob: moe.norm_topk_prob,
         route_scale: moe.route_scale,
+        router_use_sigmoid: moe.router_use_sigmoid,
+        n_group,
+        topk_group: moe.topk_group.clamp(1, n_group),
+        routed_scaling_factor: moe.routed_scaling_factor,
+        shared_inter: if moe.num_shared_experts > 0 {
+            moe.shared_inter
+        } else {
+            0
+        },
         swiglu_gate_cap: moe.swiglu_gate_cap,
         swiglu_up_cap: moe.swiglu_up_cap,
         tied_expert_layer: None,
@@ -1061,7 +1089,8 @@ fn layer_plan_from_config(cfg: &ModelConfig, l: u32, moe_dt: TensorDType) -> Lay
             attn_bias: m.attn_bias.has_qkv(),
             has_o_bias: m.attn_bias.has_o(),
             output_gate: m.attn_gate_type,
-            interleaved_q_gate: m.attn_gate_type != AttnGateType::None && cfg.head_dim == 256,
+            interleaved_q_gate: m.attn_gate_type != AttnGateType::None
+                && matches!(cfg.head_dim, 128 | 256),
             window: if cfg.is_swa_layer(l) {
                 AttnWindow::Sliding(m.swa_window_size)
             } else {

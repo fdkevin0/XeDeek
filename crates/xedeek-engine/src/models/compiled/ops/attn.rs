@@ -5,7 +5,8 @@
 use xedeek_core::AttnGateType;
 use xedeek_gpu::{
     AttnKernels, ComputeSink, FusedQknormRopeKvwriteParams, Gqa64SinkKernels, Gqa64SinkParams,
-    GqaFlashDecodeParams, GqaXmxPrefill128Params, PagedKvBufs, QkvBiasRopeKvwrite64Params,
+    GqaFlashDecodeParams, GqaXmxPrefill128Params, MiscKernels, PagedKvBufs,
+    QkvBiasRopeKvwrite64Params,
 };
 
 use crate::causal_target::DevSlice;
@@ -195,23 +196,14 @@ pub(crate) fn dispatch_gqa<S: ComputeSink + ?Sized>(
         q_rot.checked_addr(ctx.ws_arena, m * qd * 2)?,
         out.checked_addr(ctx.ws_arena, m * qd * 2)?,
     );
-    let eff_gate = if gw.gate.is_some() {
-        gw.gate_type
-    } else {
-        AttnGateType::None
-    };
+    let eff_gate = gw.gate.map_or(AttnGateType::None, |_| gw.gate_type);
     for i in 0..iters {
         if i > 0 {
             sink.append_barrier()?;
         }
         let (slot, pos) = ctx.batch.slot_pos_at(i);
         let kv = ctx.kv.resolve(ctx.state_arena, kv_idx as usize, slot)?;
-        let sp = w == 0
-            && if head_dim == 64 {
-                per_m == 1
-            } else {
-                per_m <= 8
-            };
+        let sp = w == 0 && per_m <= if head_dim == 64 { 1 } else { 8 };
         let (pt, eff) = sp
             .then(|| ctx.sparse_overrides.get(kv_idx as usize, slot))
             .flatten()
@@ -280,6 +272,62 @@ pub(crate) fn dispatch_gqa<S: ComputeSink + ?Sized>(
                 )))
             }
         }
+    }
+    if head_dim == 128 && eff_gate != AttnGateType::None {
+        apply_gqa128_sigmoid_gate(ctx, sink, eff_gate, out, m, qd)?;
+    }
+    Ok(())
+}
+
+/// Applies elementwise `out = out * sigmoid(d_attn_gate)` for `head_dim == 128` gated attention
+/// (`minicpm5_moe`) using existing ESIMD primitives (`zero_pad_rows_f16` -> `dhc_gated_mix` ->
+/// two exact FP16 power-of-2 doublings via `residual_add_f16`), requiring zero new GPU kernels.
+fn apply_gqa128_sigmoid_gate<S: ComputeSink + ?Sized>(
+    ctx: &mut CompiledDispatchCtx<'_>,
+    sink: &mut S,
+    eff_gate: AttnGateType,
+    out: DevSlice,
+    m: usize,
+    qd: usize,
+) -> Result<(), EngineError> {
+    if eff_gate != AttnGateType::Sigmoid {
+        return Err(EngineError::Runtime(format!(
+            "unsupported GQA-128 attention output gate: {eff_gate:?}"
+        )));
+    }
+    let (m_i32, qd_i32, elems) = (m as i32, qd as i32, m * qd);
+    let pad_cols = qd_i32 * 4;
+    let (gate, out_pad, gate_pad) = (
+        ctx.ws.d_attn_gate,
+        ctx.ws.d_attn_out_pad,
+        ctx.ws.d_attn_gate_pad,
+    );
+    let out_a = out.checked_addr(ctx.ws_arena, elems * 2)?;
+    let gate_a = gate.checked_addr(ctx.ws_arena, elems * 2)?;
+    let out_pad_a = out_pad.checked_addr(ctx.ws_arena, elems * 8)?;
+    let gate_pad_a = gate_pad.checked_addr(ctx.ws_arena, elems * 8)?;
+    let (pad_k, misc) = (
+        Gqa64SinkKernels::new(ctx.catalog),
+        MiscKernels::new(ctx.catalog),
+    );
+    sink.append_barrier()?;
+    pad_k.zero_pad_rows_f16(sink, out_a, out_pad_a, m_i32, qd_i32, pad_cols, None, &[])?;
+    pad_k.zero_pad_rows_f16(sink, gate_a, gate_pad_a, m_i32, qd_i32, pad_cols, None, &[])?;
+    sink.append_barrier()?;
+    misc.dhc_gated_mix(sink, gate_pad_a, out_pad_a, out_a, qd_i32, m_i32)?;
+    sink.append_barrier()?;
+    {
+        let mut sc = ctx.ws_arena.disjoint_scope();
+        let r = out.borrow_ref::<u16>(&mut sc, elems)?;
+        let dst = gate.borrow_mut::<u16>(&mut sc, elems)?;
+        misc.residual_add_f16(sink, r, r, dst, m_i32, qd_i32, None, &[])?;
+    }
+    sink.append_barrier()?;
+    {
+        let mut sc = ctx.ws_arena.disjoint_scope();
+        let r = gate.borrow_ref::<u16>(&mut sc, elems)?;
+        let dst = out.borrow_mut::<u16>(&mut sc, elems)?;
+        misc.residual_add_f16(sink, r, r, dst, m_i32, qd_i32, None, &[])?;
     }
     Ok(())
 }

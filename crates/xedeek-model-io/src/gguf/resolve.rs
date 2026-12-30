@@ -188,6 +188,7 @@ fn resolve_gguf_ext_layer_tensor_slice(
         "linear_attn.in_proj_z" | "attn_gate" => {
             fused("attn_gate.weight", "attn_qkv_gate.weight", qkv_d, v_d)
         }
+        "self_attn.attn_gate" => Ok(whole("attn_gate.weight")),
         "linear_attn.in_proj_b" | "ssm_beta" => {
             fused("ssm_beta.weight", "ssm_beta_alpha.weight", 0, vh)
         }
