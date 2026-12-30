@@ -111,6 +111,10 @@ fn loader_has_nemochonk_mtp(loader: &SafetensorsLoader) -> bool {
     loader.has("mtp_layers.0.gate.weight")
 }
 
+fn loader_has_prequant_moe_expert(loader: &SafetensorsLoader, prefix: &str) -> bool {
+    loader_has_prequant(loader, prefix) || loader_has_nvfp4(loader, prefix)
+}
+
 fn loader_has_dhc_embedded_mtp(loader: &SafetensorsLoader) -> bool {
     let core_ok = EXPECTED_MTP_TENSORS
         .iter()
@@ -122,11 +126,11 @@ fn loader_has_dhc_embedded_mtp(loader: &SafetensorsLoader) -> bool {
     if !core_ok {
         return false;
     }
-    (loader.has("mtp.layers.0.mlp.experts.gate_up_proj")
-        && loader.has("mtp.layers.0.mlp.experts.down_proj"))
-        || (has_proj_tensor(loader, "mtp.layers.0.mlp.experts.0.gate_proj")
-            && has_proj_tensor(loader, "mtp.layers.0.mlp.experts.0.up_proj")
-            && has_proj_tensor(loader, "mtp.layers.0.mlp.experts.0.down_proj"))
+    // Online lossy W4/W3 quantization is unsupported, so only advertise embedded DHC MTP
+    // when its routed experts are already pre-quantized (AutoRound/compressed-tensors/NVFP4).
+    loader_has_prequant_moe_expert(loader, "mtp.layers.0.mlp.experts.0.gate_proj")
+        && loader_has_prequant_moe_expert(loader, "mtp.layers.0.mlp.experts.0.up_proj")
+        && loader_has_prequant_moe_expert(loader, "mtp.layers.0.mlp.experts.0.down_proj")
 }
 
 fn dir_matches_st(hf_dir: &Path, pred: fn(&SafetensorsLoader) -> bool) -> bool {

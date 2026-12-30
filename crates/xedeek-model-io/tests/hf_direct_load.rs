@@ -619,25 +619,101 @@ fn load_dynamic_hc_and_ple_ram_tables_roundtrip() {
 }
 
 #[test]
-fn embedded_mtp_detects_unfused_2d_autoround_experts() {
+fn embedded_mtp_requires_prequant_experts_and_ignores_raw_bf16() {
     let dir = write_hf_dir(
         Some(QWEN4_MOE_CFG),
         &[bf16_fill("lm_head.weight", &[1024, 256], 0.01)],
     );
-    let mut extra = build_mtp_core_entries();
-    write_st(&dir.path().join("model_extra_tensors.safetensors"), &extra);
+    let core = build_mtp_core_entries();
+    write_st(&dir.path().join("model_extra_tensors.safetensors"), &core);
     assert!(!dir_has_embedded_mtp(dir.path()));
 
+    // Raw unquantized BF16 MTP experts are not loadable without online lossy quantization.
     let p = "mtp.layers.0.mlp.experts.0";
-    extra.extend([
+    let mut raw_bf16 = core.clone();
+    raw_bf16.extend([
         bf16_fill(format!("{p}.gate_proj.weight"), &[4, 4], 0.25),
         bf16_fill(format!("{p}.up_proj.weight"), &[4, 4], 0.25),
         bf16_fill(format!("{p}.down_proj.weight"), &[4, 4], 0.25),
     ]);
-    write_st(&dir.path().join("model_extra_tensors.safetensors"), &extra);
+    write_st(
+        &dir.path().join("model_extra_tensors.safetensors"),
+        &raw_bf16,
+    );
+    assert!(!dir_has_embedded_mtp(dir.path()));
+    assert!(!inspect_hf_dir(dir.path()).unwrap().has_embedded_mtp);
+
+    // Pre-quantized AutoRound (`.qweight`) MTP experts are detected cleanly.
+    let mut prequant = core.clone();
+    prequant.extend([
+        st(
+            format!("{p}.gate_proj.qweight"),
+            "I32",
+            &[4, 1],
+            vec![0; 16],
+        ),
+        st(format!("{p}.up_proj.qweight"), "I32", &[4, 1], vec![0; 16]),
+        st(
+            format!("{p}.down_proj.qweight"),
+            "I32",
+            &[4, 1],
+            vec![0; 16],
+        ),
+    ]);
+    write_st(
+        &dir.path().join("model_extra_tensors.safetensors"),
+        &prequant,
+    );
     assert!(dir_has_embedded_mtp(dir.path()));
     let m = inspect_hf_dir(dir.path()).unwrap();
     assert!(m.has_embedded_mtp && m.draft_family == Some(HfDraftFamily::Qwen4Mtp));
+
+    // Pre-quantized NVFP4 triplet (`.weight` + `.weight_scale` + `.weight_scale_2`) also passes.
+    let one_f32 = 1.0f32.to_le_bytes().to_vec();
+    let mut nvfp4 = core;
+    nvfp4.extend([
+        st(format!("{p}.gate_proj.weight"), "U8", &[4, 2], vec![0; 8]),
+        st(
+            format!("{p}.gate_proj.weight_scale"),
+            "F8_E4M3",
+            &[4, 1],
+            vec![0x38; 4],
+        ),
+        st(
+            format!("{p}.gate_proj.weight_scale_2"),
+            "F32",
+            &[1],
+            one_f32.clone(),
+        ),
+        st(format!("{p}.up_proj.weight"), "U8", &[4, 2], vec![0; 8]),
+        st(
+            format!("{p}.up_proj.weight_scale"),
+            "F8_E4M3",
+            &[4, 1],
+            vec![0x38; 4],
+        ),
+        st(
+            format!("{p}.up_proj.weight_scale_2"),
+            "F32",
+            &[1],
+            one_f32.clone(),
+        ),
+        st(format!("{p}.down_proj.weight"), "U8", &[4, 2], vec![0; 8]),
+        st(
+            format!("{p}.down_proj.weight_scale"),
+            "F8_E4M3",
+            &[4, 1],
+            vec![0x38; 4],
+        ),
+        st(
+            format!("{p}.down_proj.weight_scale_2"),
+            "F32",
+            &[1],
+            one_f32,
+        ),
+    ]);
+    write_st(&dir.path().join("model_extra_tensors.safetensors"), &nvfp4);
+    assert!(dir_has_embedded_mtp(dir.path()));
 }
 
 #[test]
