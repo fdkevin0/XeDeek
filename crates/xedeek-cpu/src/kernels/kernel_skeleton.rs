@@ -179,9 +179,8 @@ macro_rules! by_fmt {
             Projection::Prefill(MoeWeightFormat::W4A16G32Asym) => $f::<W4A16G32AsymKernel<true>>($($arg),+),
             Projection::Decode(MoeWeightFormat::Q8G128) => $f::<Q8G128Kernel<false>>($($arg),+),
             Projection::Prefill(MoeWeightFormat::Q8G128) => $f::<Q8G128Kernel<true>>($($arg),+),
-            Projection::Decode(MoeWeightFormat::Mxfp4G32 | MoeWeightFormat::Nvfp4G16)
-            | Projection::Prefill(MoeWeightFormat::Mxfp4G32 | MoeWeightFormat::Nvfp4G16) => {
-                unreachable!("FP4 formats use TileDotKernel backend")
+            Projection::Decode(_) | Projection::Prefill(_) => {
+                unreachable!("FP4 and low-bit GGUF formats use TileDotKernel backend")
             }
         }
     };
@@ -779,18 +778,22 @@ pub(crate) const FP4_K_BLK: usize = 64;
 pub(crate) const FP4_TILE_N: usize = 16;
 pub(crate) const FP4_U32_PER_KBLK: usize = 128;
 
-/// Zero-cost per-format FP4 micro-kernel plugged into shared outer tiling, `SpinPool` scheduling,
-/// and SwiGLU / Clamped ReLU² activations (`MXFP4_G32`, `NVFP4_G16`).
+/// Zero-cost per-format tiled micro-kernel plugged into shared outer tiling, `SpinPool` scheduling,
+/// and SwiGLU / Clamped ReLU² activations (`MXFP4_G32`, `NVFP4_G16`, and `K_BLK=256` low-bit GGUF).
 #[expect(
     clippy::inline_always,
     reason = "zero-cost TileDotKernel hot-loop monomorphization"
 )]
 pub(crate) trait TileDotKernel: Sized {
+    const K_BLK: usize = FP4_K_BLK;
+    const U32_PER_KBLK: usize = FP4_U32_PER_KBLK;
     const GROUPS_PER_KBLK: usize;
     const SUBS_PER_GRP: usize;
     const SC_PER_KBLK: usize = Self::GROUPS_PER_KBLK * FP4_TILE_N;
+    const SC_BYTES_PER_KBLK: usize = Self::SC_PER_KBLK;
     const HAS_GLOBAL_SCALE: bool;
     const SUPPORTS_VBMI_BF16: bool = false;
+    const CUSTOM_KBLK: bool = false;
 
     fn decode_scale_scalar(raw: u8) -> f32;
 
@@ -805,6 +808,14 @@ pub(crate) trait TileDotKernel: Sized {
         }
     }
 
+    #[inline(always)]
+    fn dot_kblk_scalar(x: &[f32], qw: &[u32], sc: &[u8], out: &mut [f32; 16]) {
+        let (kg, ug) = (Self::SUBS_PER_GRP * 8, Self::SUBS_PER_GRP * 16);
+        for g in 0..Self::GROUPS_PER_KBLK {
+            Self::dot_group_scalar(&x[g * kg..], &qw[g * ug..], &sc[g * 16..], out);
+        }
+    }
+
     #[cfg(target_arch = "x86_64")]
     type Avx512ScaleState: Copy;
     #[cfg(target_arch = "x86_64")]
@@ -814,6 +825,18 @@ pub(crate) trait TileDotKernel: Sized {
         sc_ptr: *const u8,
         state: &Self::Avx512ScaleState,
     ) -> core::arch::x86_64::__m512;
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn dot_kblk_avx512<const CNT: usize>(
+        _xp: &[*const f32; CNT],
+        _k_off: usize,
+        _qw_blk: *const u32,
+        _sc_blk: *const u8,
+        _totals: &mut [core::arch::x86_64::__m512; CNT],
+    ) {
+        unreachable!("TileDotKernel::CUSTOM_KBLK is false")
+    }
 
     #[cfg(target_arch = "x86_64")]
     type VbmiScaleState: Copy;
@@ -839,6 +862,19 @@ pub(crate) trait TileDotKernel: Sized {
         sc_ptr: *const u8,
         state: &Self::Avx2ScaleState,
     ) -> core::arch::x86_64::__m256;
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn dot_kblk_avx2<const CNT: usize>(
+        _xp: &[*const f32; CNT],
+        _k_off: usize,
+        _qw_blk: *const u32,
+        _sc_blk: *const u8,
+        _tot_lo: &mut [core::arch::x86_64::__m256; CNT],
+        _tot_hi: &mut [core::arch::x86_64::__m256; CNT],
+    ) {
+        unreachable!("TileDotKernel::CUSTOM_KBLK is false")
+    }
 }
 
 /// Borrowed FP4 tile input activations (`F32` or pre-packed stride-4 `Bf16Pairs`).
@@ -921,17 +957,14 @@ pub(crate) fn fp4_input_view(sc: &ScratchBuffers, isa: CpuIsa, len: usize) -> Fp
 
 #[inline]
 fn fp4_gemv_tile_scalar<K: TileDotKernel>(x: &[f32], w: Fp4TileW<'_>) -> [f32; 16] {
-    let (mut out, kg, ug) = ([0.0f32; 16], K::SUBS_PER_GRP * 8, K::SUBS_PER_GRP * 16);
+    let mut out = [0.0f32; 16];
     for kb in 0..w.nk {
-        let (qb, sb) = (&w.qw[kb * FP4_U32_PER_KBLK..], &w.sc[kb * K::SC_PER_KBLK..]);
-        for g in 0..K::GROUPS_PER_KBLK {
-            K::dot_group_scalar(
-                &x[kb * 64 + g * kg..],
-                &qb[g * ug..],
-                &sb[g * 16..],
-                &mut out,
-            );
-        }
+        K::dot_kblk_scalar(
+            &x[kb * K::K_BLK..],
+            &w.qw[kb * K::U32_PER_KBLK..],
+            &w.sc[kb * K::SC_BYTES_PER_KBLK..],
+            &mut out,
+        );
     }
     if K::HAS_GLOBAL_SCALE {
         for v in &mut out {
@@ -967,10 +1000,10 @@ macro_rules! fp4_avx512_kblk_body {
         let mut $totals = [core::arch::x86_64::_mm512_setzero_ps(); CNT];
         for $kb in 0..$w.nk {
             let ($qb, $sb) = (
-                $w.qw.as_ptr().add($kb * FP4_U32_PER_KBLK),
-                $w.sc.as_ptr().add($kb * K::SC_PER_KBLK),
+                $w.qw.as_ptr().add($kb * K::U32_PER_KBLK),
+                $w.sc.as_ptr().add($kb * K::SC_BYTES_PER_KBLK),
             );
-            prefetch_fp4_next_kblk($qb, $sb, $kb, $w.nk, FP4_U32_PER_KBLK, K::SC_PER_KBLK);
+            prefetch_fp4_next_kblk($qb, $sb, $kb, $w.nk, K::U32_PER_KBLK, K::SC_BYTES_PER_KBLK);
             $body
         }
         store_fp4_avx512::<K, CNT>(&$totals, $w.gs)
@@ -988,6 +1021,11 @@ unsafe fn fp4_gemv_tile_avx512<K: TileDotKernel, const CNT: usize>(
         __m512i, _mm512_add_ps, _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_loadu_si512,
         _mm512_set1_epi32, _mm512_setzero_ps,
     };
+    if K::CUSTOM_KBLK {
+        return fp4_avx512_kblk_body!(w, totals, |kb, qb, sb| {
+            K::dot_kblk_avx512(xp, kb * K::K_BLK, qb, sb, &mut totals);
+        });
+    }
     let (lut, m0f, st) = (
         _mm512_loadu_ps(E2M1_LUT.as_ptr()),
         _mm512_set1_epi32(0x0F),
@@ -1083,11 +1121,15 @@ unsafe fn fp4_gemv_tile_avx2<K: TileDotKernel, const CNT: usize>(
     );
     for kb in 0..w.nk {
         let (qb, sb) = (
-            w.qw.as_ptr().add(kb * FP4_U32_PER_KBLK),
-            w.sc.as_ptr().add(kb * K::SC_PER_KBLK),
+            w.qw.as_ptr().add(kb * K::U32_PER_KBLK),
+            w.sc.as_ptr().add(kb * K::SC_BYTES_PER_KBLK),
         );
         if kb + 1 < w.nk {
-            _mm_prefetch::<_MM_HINT_T0>(qb.add(FP4_U32_PER_KBLK).cast::<i8>());
+            _mm_prefetch::<_MM_HINT_T0>(qb.add(K::U32_PER_KBLK).cast::<i8>());
+        }
+        if K::CUSTOM_KBLK {
+            K::dot_kblk_avx2(xp, kb * K::K_BLK, qb, sb, &mut tot_lo, &mut tot_hi);
+            continue;
         }
         for g in 0..K::GROUPS_PER_KBLK {
             let (mut acc_lo, mut acc_hi) = ([_mm256_setzero_ps(); CNT], [_mm256_setzero_ps(); CNT]);
@@ -1316,13 +1358,13 @@ fn eval_fp4_p1_chunk<K: TileDotKernel>(
     }
 }
 
-/// Shared two-phase FP4 MoE execution skeleton (`SpinPool` + BF16/F32 scratch + TLS reduction)
+/// Shared two-phase tiled MoE execution skeleton (`SpinPool` + BF16/F32 scratch + TLS reduction)
 /// unified across `MXFP4_G32` (Clamped ReLU²) and `NVFP4_G16` (SwiGLU).
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal zero-allocation unified FP4 MoE orchestrator"
+    reason = "internal zero-allocation unified tiled MoE orchestrator"
 )]
-pub(crate) fn eval_fp4_moe<'a, K: TileDotKernel>(
+pub(crate) fn eval_tiled_moe<'a, K: TileDotKernel>(
     pool: &mut SpinPool,
     sc: &mut ScratchBuffers,
     isa: CpuIsa,
@@ -1387,21 +1429,46 @@ pub(crate) fn eval_fp4_moe<'a, K: TileDotKernel>(
                     let mut rows = [[0.0f32; 16]; 4];
                     let tw = fp4_tile_slice::<K>(g.p2_qw, g.p2_sc, tile, p2_kb, g.p2_s2);
                     dispatch_fp4_tile::<K>(isa, mid_s, &offs[..cnt], tw, &mut rows[..cnt]);
-                    for (j, row) in rows.iter().enumerate().take(cnt) {
-                        let (tok, wt) = (g.token_indices[i + j], g.route_weights[i + j]);
-                        let dst = tid * tot + tok * hidden + tile * 16;
-                        for (lane, &val) in row.iter().enumerate() {
-                            // SAFETY: `tid` exclusively owns `tls_y[tid * tot..+tot]`.
-                            unsafe {
-                                *tls_y.ptr().add(dst + lane) += val * wt;
-                            }
-                        }
+                    // SAFETY: `tid` exclusively owns `tls_y[tid * tot..+tot]`.
+                    unsafe {
+                        accum_tls_tile_rows(
+                            tls_y,
+                            (tid, tot, hidden, tile),
+                            &g.token_indices[i..i + cnt],
+                            &g.route_weights[i..i + cnt],
+                            &rows[..cnt],
+                        );
                     }
                 },
             );
         },
         |acc| convert_f32_to_f16(acc, &mut y_out_f16[..tot]),
     )
+}
+
+/// Weighted accumulation of up to 4 decoded 16-lane output tile rows into worker `tid`'s TLS slab.
+///
+/// # Safety
+/// Caller must ensure `tid` exclusively owns `tls_y[tid * tot..(tid + 1) * tot]` and every
+/// `token_indices[j] * hidden + tile * 16 + 15 < tot`.
+#[inline]
+pub(super) unsafe fn accum_tls_tile_rows(
+    tls_y: SyncMutPtr<f32>,
+    (tid, tot, hidden, tile): (usize, usize, usize, usize),
+    toks: &[usize],
+    wts: &[f32],
+    rows: &[[f32; 16]],
+) {
+    for (j, row) in rows.iter().enumerate() {
+        let (tok, wt) = (toks[j], wts[j]);
+        let dst = tid * tot + tok * hidden + tile * 16;
+        for (lane, &val) in row.iter().enumerate() {
+            // SAFETY: guaranteed by caller's exclusive TLS slab ownership contract.
+            unsafe {
+                *tls_y.ptr().add(dst + lane) += val * wt;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

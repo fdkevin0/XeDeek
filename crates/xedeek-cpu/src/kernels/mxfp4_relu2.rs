@@ -5,7 +5,7 @@ use xedeek_core::quant::mxfp4::{decode_ue8m0_to_f32, Mxfp4G32Spec};
 use xedeek_sys::SpinPool;
 
 use crate::error::CpuMoeError;
-use crate::kernel_skeleton::{eval_fp4_moe, Fp4Activation, Fp4ExpertSlice, TileDotKernel};
+use crate::kernel_skeleton::{eval_tiled_moe, Fp4Activation, Fp4ExpertSlice, TileDotKernel};
 use crate::scratch::{
     check_fp4_io_f16, check_route_weights_len, collect_fp4_active_groups, ScratchBuffers,
 };
@@ -205,7 +205,7 @@ pub(crate) fn eval_mxfp4_relu2_core(
         y_out_f16[..total_elems].fill(0);
         return Ok(());
     }
-    eval_fp4_moe::<Mxfp4TileKernel>(
+    eval_tiled_moe::<Mxfp4TileKernel>(
         pool,
         sc,
         isa,

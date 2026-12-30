@@ -5,12 +5,14 @@ use xedeek_core::TensorDType;
 use xedeek_gpu::{
     ArgmaxTop1ProbResult, ComputeSink, DenseQuantKernels, DenseQuantLinearArgs, DevBufMut,
     DevBufRef, DeviceArena, DeviceBuffer, GpuArgmaxTop1ProbParams, ImmediateList, KernelCatalog,
-    L0Context, L0Result, MiscKernels, PinnedHostBuffer, TypedResidual, W4a16Kernels,
+    L0Context, L0Result, LowBitKernels, MiscKernels, PinnedHostBuffer, TypedResidual, W4a16Kernels,
 };
 use xedeek_model_io::PackedLinear;
 
 use crate::causal_target::{argmax_tie_smallest, upload_buf, with_upload_ring, DevSlice};
-use crate::linear_dispatch::{dense_quant_format, LinearWeight, LinearWeightRef, WeightQuant};
+use crate::linear_dispatch::{
+    dense_quant_format, lowbit_dense_format, LinearWeight, LinearWeightRef, WeightQuant,
+};
 use crate::telemetry::op_profiler::OP_TAG_LM_HEAD_ARGMAX;
 use crate::EngineError;
 
@@ -29,6 +31,10 @@ const fn is_supported_lm_head_dtype(dtype: TensorDType) -> bool {
             | TensorDType::Mxfp8G32
             | TensorDType::Q6K
             | TensorDType::Q5K
+            | TensorDType::Iq4Xs
+            | TensorDType::Q3K
+            | TensorDType::Iq3Xxs
+            | TensorDType::Iq3S
     )
 }
 
@@ -254,7 +260,11 @@ impl LmHeadDevice {
             | TensorDType::Q8_0
             | TensorDType::Mxfp8G32
             | TensorDType::Q6K
-            | TensorDType::Q5K => {
+            | TensorDType::Q5K
+            | TensorDType::Iq4Xs
+            | TensorDType::Q3K
+            | TensorDType::Iq3Xxs
+            | TensorDType::Iq3S => {
                 dispatch_lm_head_f32(
                     catalog,
                     list,
@@ -559,6 +569,26 @@ pub(crate) fn dispatch_lm_head_f32<S: ComputeSink + ?Sized>(
     out: u64,
     (m, n, k): (i32, i32, i32),
 ) -> L0Result<()> {
+    if let Some(format) = lowbit_dense_format(quant) {
+        return LowBitKernels::new(catalog).linear(
+            sink,
+            format,
+            &DenseQuantLinearArgs {
+                x,
+                qweight: weight,
+                scales,
+                bias: None,
+                residual_add: None,
+                y: out,
+                m,
+                n,
+                k,
+                fp32_out: true,
+            },
+            None,
+            &[],
+        );
+    }
     if let Some(format) = dense_quant_format(quant) {
         return DenseQuantKernels::new(catalog).linear(
             sink,
@@ -638,6 +668,10 @@ const fn is_f32_logits_quant(quant: WeightQuant) -> bool {
             | WeightQuant::Mxfp8G32
             | WeightQuant::Q6K
             | WeightQuant::Q5K
+            | WeightQuant::Iq4Xs
+            | WeightQuant::Q3K
+            | WeightQuant::Iq3Xxs
+            | WeightQuant::Iq3S
     )
 }
 

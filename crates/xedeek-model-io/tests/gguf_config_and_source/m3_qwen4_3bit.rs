@@ -6,7 +6,7 @@ use half::f16;
 use xedeek_core::{AttnGateType, ModelFamily, TensorDType};
 use xedeek_model_io::gguf::{GgmlType, GgufArray, GgufValue};
 use xedeek_model_io::{
-    inspect_model_path, CheckpointSource, HfPleDtype, MoeQuantMode, PackedExpertBank, PackedLinear,
+    inspect_model_path, CheckpointSource, HfPleDtype, PackedExpertBank, PackedLinear,
 };
 
 use super::GgufBuilder;
@@ -285,18 +285,36 @@ fn add_qwen4_layer(mut b: GgufBuilder, l: usize, is_gdn: bool, exp_dt: GgmlType)
     b
 }
 
-fn build_synthetic_qwen4_gguf(exp_dt: GgmlType) -> GgufBuilder {
+fn build_synthetic_qwen4_gguf_vocab(exp_dt: GgmlType, vocab: u64) -> GgufBuilder {
     let mut b = add_qwen4_base_kvs(GgufBuilder::v3(), 5)
-        .zero_tensor("token_embd.weight", vec![256, 64], GgmlType::Q8_0)
-        .zero_tensor("output.weight", vec![256, 64], GgmlType::Q5_K)
+        .zero_tensor("token_embd.weight", vec![256, vocab], GgmlType::Q8_0)
+        .zero_tensor("output.weight", vec![256, vocab], GgmlType::Q5_K)
         .zero_tensor("output_hc_norm.weight", vec![1024], GgmlType::F32)
         .zero_tensor("output_hc_down.weight", vec![1024, 256], GgmlType::BF16)
         .zero_tensor("output_hc_up.weight", vec![256, 1024], GgmlType::BF16)
-        .zero_tensor("blk.4.nextn.eh_proj.weight", vec![512, 256], GgmlType::BF16);
+        .zero_tensor("blk.4.nextn.eh_proj.weight", vec![512, 256], GgmlType::Q4_K)
+        .zero_tensor("blk.4.nextn.enorm.weight", vec![256], GgmlType::F32)
+        .zero_tensor("blk.4.nextn.hnorm.weight", vec![1024], GgmlType::F32)
+        .zero_tensor("blk.4.nextn.hc_head_norm.weight", vec![1024], GgmlType::F32)
+        .zero_tensor(
+            "blk.4.nextn.hc_head_down.weight",
+            vec![1024, 256],
+            GgmlType::Q4_K,
+        )
+        .zero_tensor(
+            "blk.4.nextn.hc_head_up.weight",
+            vec![256, 1024],
+            GgmlType::Q4_K,
+        );
     for l in 0..4 {
         b = add_qwen4_layer(b, l, l < 3, exp_dt);
     }
+    b = add_qwen4_layer(b, 4, false, exp_dt);
     b
+}
+
+fn build_synthetic_qwen4_gguf(exp_dt: GgmlType) -> GgufBuilder {
+    build_synthetic_qwen4_gguf_vocab(exp_dt, 64)
 }
 
 fn ggml_ple(gt: GgmlType) -> HfPleDtype {
@@ -323,6 +341,10 @@ fn write_ngram_shard(dir: &std::path::Path) {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Qwen4 GGUF metadata, DHC, PLE, and native low-bit MoE integration check"
+)]
 fn qwen4exp_gguf_metadata_merged_tensors_and_w3_moe() {
     let dir = tempfile::tempdir().unwrap();
     let main_path = dir.path().join("Qwen4-35B-A3B-Q3_K_XXS.gguf");
@@ -339,12 +361,18 @@ fn qwen4exp_gguf_metadata_merged_tensors_and_w3_moe() {
         (man.config.residual.ple_layer, man.config.residual.ple_dim),
         (1, 128)
     );
-    assert_eq!(man.moe_quant, MoeQuantMode::W3a16G64);
     assert_eq!(
         (man.gu_dtype, man.dn_dtype),
-        (TensorDType::W3A16G64, TensorDType::W3A16G64)
+        (TensorDType::Q3K, TensorDType::Q3K)
+    );
+    assert_eq!(
+        man.moe_layer_dtypes(0),
+        (TensorDType::Q3K, TensorDType::Q3K)
     );
     assert!(man.has_embedded_mtp);
+    assert!(xedeek_model_io::dir_has_embedded_mtp(&main_path));
+    assert!(xedeek_model_io::has_available_draft(&main_path, None));
+    assert!(man.draft_reserve_bytes > 0);
     assert_eq!(man.layer_dhc[0].unwrap().dtype, TensorDType::F16);
     assert_eq!(man.layer_mlp_dhc[0].unwrap().dtype, TensorDType::Q8_0);
     assert_eq!(man.final_dhc.unwrap().dtype, TensorDType::F16);
@@ -411,11 +439,19 @@ fn qwen4exp_gguf_metadata_merged_tensors_and_w3_moe() {
         .unwrap();
     assert!(matches!(
         gu_b,
-        PackedExpertBank::W3a16 { num_experts: 2, .. }
+        PackedExpertBank::LowBit {
+            dtype: TensorDType::Q3K,
+            num_experts: 2,
+            ..
+        }
     ));
     assert!(matches!(
         dn_b,
-        PackedExpertBank::W3a16 { num_experts: 2, .. }
+        PackedExpertBank::LowBit {
+            dtype: TensorDType::Q3K,
+            num_experts: 2,
+            ..
+        }
     ));
 }
 
@@ -441,5 +477,68 @@ fn qwen4exp_gguf_engram_discovery() {
     assert_eq!(
         u_man.ple_meta.unwrap().shards[0].dtype,
         ggml_ple(GgmlType::IQ4_NL)
+    );
+}
+
+#[test]
+fn qwen4exp_gguf_embedded_mtp_manifest_and_bilingual_vocab_pruning() {
+    let dir = tempfile::tempdir().unwrap();
+    let gguf_path = dir.path().join("qwen4_embedded_mtp.gguf");
+    let mut tokens: Vec<String> = (0..512).map(|i| format!("tok_{i}")).collect();
+    tokens[1] = "hello".into();
+    tokens[400] = "中文".into();
+    tokens[500] = "привет".into();
+    tokens[4] = "fn main()".into();
+    build_synthetic_qwen4_gguf_vocab(GgmlType::Q3_K, 512)
+        .kv(
+            "tokenizer.ggml.tokens",
+            GgufValue::Array(GgufArray::String(tokens)),
+        )
+        .write_to(&gguf_path);
+
+    let mtp_man = xedeek_model_io::load_embedded_mtp_manifest_and_vocab(
+        &gguf_path, &gguf_path, 512, 320, 0.25,
+    )
+    .unwrap();
+    assert_eq!(mtp_man.config.num_hidden_layers, 1);
+    assert_eq!(mtp_man.vocab_map.len(), 320);
+    assert_eq!(mtp_man.config.active_lm_head_vocab, 320);
+    assert_eq!(mtp_man.config.vocab_size, 512);
+    assert!(mtp_man.vocab_map.contains(&1));
+    assert!(mtp_man.vocab_map.contains(&400));
+    assert!(!mtp_man.vocab_map.contains(&500));
+
+    let src = CheckpointSource::open(&gguf_path).unwrap();
+    let man = inspect_model_path(&gguf_path).unwrap();
+    let fc_emb = src
+        .load_linear("mtp.fc_embedding", TensorDType::Q8_0, (128, 128))
+        .unwrap();
+    let fc_hid = src
+        .load_linear("mtp.fc_hidden", TensorDType::Q8_0, (128, 128))
+        .unwrap();
+    assert_eq!(
+        (fc_emb.rows(), fc_emb.cols(), fc_emb.dtype()),
+        (256, 256, TensorDType::W4A16G32Asym)
+    );
+    assert_eq!(
+        (fc_hid.rows(), fc_hid.cols(), fc_hid.dtype()),
+        (256, 256, TensorDType::W4A16G32Asym)
+    );
+    let (mtp_gu, mtp_dn) = src
+        .load_moe_experts_layer("mtp.layers.", 0, 2, 256, 256, man.moe_quant, (128, 128))
+        .unwrap();
+    assert_eq!(
+        (mtp_gu.dtype(), mtp_dn.dtype()),
+        (TensorDType::Q3K, TensorDType::Q3K)
+    );
+    let pruned_lm = xedeek_model_io::extract_pruned_lm_head_from_hf(
+        &gguf_path,
+        &mtp_man.vocab_map[..32],
+        (128, 128),
+    )
+    .unwrap();
+    assert_eq!(
+        (pruned_lm.rows(), pruned_lm.cols(), pruned_lm.dtype()),
+        (32, 256, TensorDType::Q5K)
     );
 }

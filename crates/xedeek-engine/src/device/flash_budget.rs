@@ -471,14 +471,9 @@ fn estimate_workspace_arena_bytes(
 
 fn budget_expert_quant(dt: TensorDType) -> Result<ExpertQuant, EngineError> {
     match ExpertQuant::from_tensor_dtype(dt) {
-        Ok(
-            q @ (ExpertQuant::W3A16G64
-            | ExpertQuant::W4A16G128
-            | ExpertQuant::W4A16G32Asym
-            | ExpertQuant::Nvfp4G16),
-        ) => Ok(q),
+        Ok(q) if q != ExpertQuant::Mxfp4G32 => Ok(q),
         _ => Err(EngineError::InvalidBudget(
-            "routed expert dtype must be W4A16G128, W4A16G32Asym, W3A16G64, or Nvfp4G16",
+            "routed expert dtype must be a supported non-MXFP4 ExpertQuant",
         )),
     }
 }
@@ -506,13 +501,14 @@ fn resolve_hot_cap_and_ws(
     ws: usize,
     lens: ExpertByteLens,
     (nl, num_e): (usize, usize),
+    per_slot_override: Option<usize>,
 ) -> (usize, usize, usize, usize) {
     let pcie: usize = lens
         .as_bytes_array()
         .into_iter()
         .map(|p| align_arena(MAX_PCIE_MISSES * p))
         .sum();
-    let per_slot = nl * lens.total_bytes();
+    let per_slot = per_slot_override.unwrap_or_else(|| nl * lens.total_bytes());
     let all_experts = num_e.saturating_mul(per_slot);
     if effective_vram_cap_bytes >= fixed_no_pcie.saturating_add(all_experts) {
         (ws, fixed_no_pcie, per_slot, num_e)
@@ -531,6 +527,18 @@ pub(crate) fn estimate_vram_budget_slots(
     max_batch_size: usize,
     projection: WeightQuant,
 ) -> Result<VramBudgetEstimate, EngineError> {
+    estimate_vram_budget_slots_with_expert_sum(cfg, params, max_batch_size, projection, None)
+}
+
+/// Like [`estimate_vram_budget_slots`], accepting an exact summed `(max_lens, per_slot_bytes)`
+/// across heterogeneous mixed-format RCO MoE layers.
+pub(crate) fn estimate_vram_budget_slots_with_expert_sum(
+    cfg: &ModelConfig,
+    params: &VramBudgetParams,
+    max_batch_size: usize,
+    projection: WeightQuant,
+    mixed_override: Option<(ExpertByteLens, usize)>,
+) -> Result<VramBudgetEstimate, EngineError> {
     cfg.validate()?;
     let (nl, num_e) = (cfg.num_hidden_layers as usize, cfg.moe.num_experts as usize);
     let slots = max_batch_size.clamp(1, MAX_FLASH_NEXT_BATCH_SIZE);
@@ -542,7 +550,10 @@ pub(crate) fn estimate_vram_budget_slots(
     } else {
         1
     };
-    let lens = resolve_budget_expert_lens(cfg, params)?;
+    let (lens, per_slot_override) = match mixed_override {
+        Some((max_l, sum_b)) => (max_l, Some(sum_b)),
+        None => (resolve_budget_expert_lens(cfg, params)?, None),
+    };
 
     let backbone_weights_bytes =
         estimate_backbone_weights_bytes(cfg, params, (n_gdn, n_qsa), projection);
@@ -566,6 +577,7 @@ pub(crate) fn estimate_vram_budget_slots(
             ws,
             lens,
             (nl, num_e),
+            per_slot_override,
         );
 
     Ok(VramBudgetEstimate {
@@ -799,6 +811,7 @@ mod tests {
             lm_head_dtype: TensorDType::Q8_0,
             gu_dtype: TensorDType::W3A16G64,
             dn_dtype: TensorDType::W4A16G128,
+            layer_moe_quants: Vec::new(),
             fp8_block_size: (128, 128),
             layer_prefix: "model.language_model.layers.".to_owned(),
             has_vision: false,

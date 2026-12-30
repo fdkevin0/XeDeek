@@ -2574,4 +2574,142 @@ static_assert(offsetof(DenseQuantLinearParams, num_n_tiles) == 76);
 static_assert(offsetof(DenseQuantLinearParams, num_k_groups) == 80);
 static_assert(offsetof(DenseQuantLinearParams, flags) == 84);
 
+// 96-byte unified by-value parameter block for native low-bit dense linear, gate_up_silu, & lm_head kernels (`IQ4_XS`, `Q3_K`, `IQ3_XXS`, `IQ3_S`).
+struct LowBitLinearParams {
+  const void* x = nullptr;
+  const uint32_t* qweight = nullptr;
+  const void* scales = nullptr;
+  const uint32_t* up_qweight = nullptr;
+  const void* up_scales = nullptr;
+  const uint32_t* lut = nullptr;
+  const void* bias = nullptr;
+  const void* residual_add = nullptr;
+  void* y = nullptr;
+  int32_t m = 0;
+  int32_t n = 0;
+  int32_t k = 0;
+  int32_t num_n_tiles = 0;
+  int32_t num_k_groups = 0;
+  uint32_t flags = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<LowBitLinearParams>);
+static_assert(sizeof(LowBitLinearParams) == 96);
+static_assert(alignof(LowBitLinearParams) == 8);
+static_assert(offsetof(LowBitLinearParams, x) == 0);
+static_assert(offsetof(LowBitLinearParams, qweight) == 8);
+static_assert(offsetof(LowBitLinearParams, scales) == 16);
+static_assert(offsetof(LowBitLinearParams, up_qweight) == 24);
+static_assert(offsetof(LowBitLinearParams, up_scales) == 32);
+static_assert(offsetof(LowBitLinearParams, lut) == 40);
+static_assert(offsetof(LowBitLinearParams, bias) == 48);
+static_assert(offsetof(LowBitLinearParams, residual_add) == 56);
+static_assert(offsetof(LowBitLinearParams, y) == 64);
+static_assert(offsetof(LowBitLinearParams, m) == 72);
+static_assert(offsetof(LowBitLinearParams, n) == 76);
+static_assert(offsetof(LowBitLinearParams, k) == 80);
+static_assert(offsetof(LowBitLinearParams, num_n_tiles) == 84);
+static_assert(offsetof(LowBitLinearParams, num_k_groups) == 88);
+static_assert(offsetof(LowBitLinearParams, flags) == 92);
+
+// 120-byte by-value parameter block shared by M=1 low-bit MoE Gate+Up+SwiGLU and Down+Accum kernels.
+struct MoeLowBitM1Params {
+  const void* x = nullptr;
+  const uint32_t* experts_qw = nullptr;
+  const void* experts_sc = nullptr;
+  const uint32_t* lut = nullptr;
+  const int32_t* active_expert_ids = nullptr;
+  const float* active_expert_weights = nullptr;
+  const void* residual_add = nullptr;
+  void* y = nullptr;
+  uint64_t expert_qw_stride = 0;
+  uint64_t expert_sc_stride = 0;
+  int32_t num_n_tiles = 0;
+  int32_t total_tiles = 0;
+  int32_t num_k_groups = 0;
+  int32_t num_active = 0;
+  int32_t n_dim = 0;
+  int32_t k_dim = 0;
+  float gate_cap = 0.0f;
+  float up_cap = 0.0f;
+  uint32_t flags = 0;
+  uint32_t pad = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<MoeLowBitM1Params>);
+static_assert(sizeof(MoeLowBitM1Params) == 120);
+static_assert(alignof(MoeLowBitM1Params) == 8);
+static_assert(offsetof(MoeLowBitM1Params, x) == 0);
+static_assert(offsetof(MoeLowBitM1Params, experts_qw) == 8);
+static_assert(offsetof(MoeLowBitM1Params, experts_sc) == 16);
+static_assert(offsetof(MoeLowBitM1Params, lut) == 24);
+static_assert(offsetof(MoeLowBitM1Params, active_expert_ids) == 32);
+static_assert(offsetof(MoeLowBitM1Params, active_expert_weights) == 40);
+static_assert(offsetof(MoeLowBitM1Params, residual_add) == 48);
+static_assert(offsetof(MoeLowBitM1Params, y) == 56);
+static_assert(offsetof(MoeLowBitM1Params, expert_qw_stride) == 64);
+static_assert(offsetof(MoeLowBitM1Params, expert_sc_stride) == 72);
+static_assert(offsetof(MoeLowBitM1Params, num_n_tiles) == 80);
+static_assert(offsetof(MoeLowBitM1Params, total_tiles) == 84);
+static_assert(offsetof(MoeLowBitM1Params, num_k_groups) == 88);
+static_assert(offsetof(MoeLowBitM1Params, num_active) == 92);
+static_assert(offsetof(MoeLowBitM1Params, n_dim) == 96);
+static_assert(offsetof(MoeLowBitM1Params, k_dim) == 100);
+static_assert(offsetof(MoeLowBitM1Params, gate_cap) == 104);
+static_assert(offsetof(MoeLowBitM1Params, up_cap) == 108);
+static_assert(offsetof(MoeLowBitM1Params, flags) == 112);
+static_assert(offsetof(MoeLowBitM1Params, pad) == 116);
+
+// 136-byte by-value parameter block shared by Grouped XMX low-bit MoE Gate+Up+SwiGLU and Down Stage-1 kernels.
+struct MoeLowBitGroupedParams {
+  const void* x = nullptr;
+  const uint32_t* experts_qw = nullptr;
+  const void* experts_sc = nullptr;
+  const uint32_t* lut = nullptr;
+  const int32_t* group_slots = nullptr;
+  const int32_t* group_tok_cnt = nullptr;
+  const int32_t* group_in_ids = nullptr;
+  const int32_t* group_pair_ids = nullptr;
+  const float* group_tok_wts = nullptr;
+  void* y = nullptr;
+  uint64_t expert_qw_stride = 0;
+  uint64_t expert_sc_stride = 0;
+  int32_t wgs_per_group = 0;
+  int32_t num_groups = 0;
+  int32_t group_stride = 0;
+  int32_t num_tiles = 0;
+  int32_t num_k_groups = 0;
+  int32_t out_dim = 0;
+  int32_t k_dim = 0;
+  float gate_cap = 0.0f;
+  float up_cap = 0.0f;
+  uint32_t flags = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<MoeLowBitGroupedParams>);
+static_assert(sizeof(MoeLowBitGroupedParams) == 136);
+static_assert(alignof(MoeLowBitGroupedParams) == 8);
+static_assert(offsetof(MoeLowBitGroupedParams, x) == 0);
+static_assert(offsetof(MoeLowBitGroupedParams, experts_qw) == 8);
+static_assert(offsetof(MoeLowBitGroupedParams, experts_sc) == 16);
+static_assert(offsetof(MoeLowBitGroupedParams, lut) == 24);
+static_assert(offsetof(MoeLowBitGroupedParams, group_slots) == 32);
+static_assert(offsetof(MoeLowBitGroupedParams, group_tok_cnt) == 40);
+static_assert(offsetof(MoeLowBitGroupedParams, group_in_ids) == 48);
+static_assert(offsetof(MoeLowBitGroupedParams, group_pair_ids) == 56);
+static_assert(offsetof(MoeLowBitGroupedParams, group_tok_wts) == 64);
+static_assert(offsetof(MoeLowBitGroupedParams, y) == 72);
+static_assert(offsetof(MoeLowBitGroupedParams, expert_qw_stride) == 80);
+static_assert(offsetof(MoeLowBitGroupedParams, expert_sc_stride) == 88);
+static_assert(offsetof(MoeLowBitGroupedParams, wgs_per_group) == 96);
+static_assert(offsetof(MoeLowBitGroupedParams, num_groups) == 100);
+static_assert(offsetof(MoeLowBitGroupedParams, group_stride) == 104);
+static_assert(offsetof(MoeLowBitGroupedParams, num_tiles) == 108);
+static_assert(offsetof(MoeLowBitGroupedParams, num_k_groups) == 112);
+static_assert(offsetof(MoeLowBitGroupedParams, out_dim) == 116);
+static_assert(offsetof(MoeLowBitGroupedParams, k_dim) == 120);
+static_assert(offsetof(MoeLowBitGroupedParams, gate_cap) == 124);
+static_assert(offsetof(MoeLowBitGroupedParams, up_cap) == 128);
+static_assert(offsetof(MoeLowBitGroupedParams, flags) == 132);
+
 }  // namespace xedeek

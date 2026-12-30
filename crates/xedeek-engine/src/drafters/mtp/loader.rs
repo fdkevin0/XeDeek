@@ -8,9 +8,8 @@ use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_gpu::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
 use xedeek_model_io::{
     dir_has_embedded_mtp, extract_pruned_lm_head_from_hf, load_embedded_mtp_manifest_and_vocab,
-    load_moe_experts_layer, loader_has_prequant, probe_expert_dtypes,
-    should_offload_embedded_mtp_experts, CheckpointSource, HfDynamicHcMeta, MoeQuantMode,
-    SafetensorsLoader,
+    loader_has_prequant, should_offload_embedded_mtp_experts, CheckpointSource, HfDynamicHcMeta,
+    MoeQuantMode, SafetensorsLoader,
 };
 
 use crate::arena_upload::{define_arena_workspace, run_two_pass, ArenaLayout, WeightPass};
@@ -163,29 +162,36 @@ fn load_mtp_dhc_pass(
     rel: &str,
     has_inject: bool,
     h: usize,
+    gguf_meta: Option<HfDynamicHcMeta>,
 ) -> Result<DynamicHcDeviceWeights, EngineError> {
-    let (ld, hc_h, pfx) = (p.loader()?, 4 * h, p.key(rel).into_owned());
+    let hc_h = 4 * h;
     let hc_norm = p.norm(&format!("{rel}.hc_norm.weight"), true, hc_h)?;
-    let lr = [("weight", 0), ("qweight", 1), ("weight_packed", 0)]
-        .into_iter()
-        .find_map(|(s, ax)| {
-            let k = format!("{pfx}.input_mix_weight_down.{s}");
-            ld.has(&k)
-                .then(|| ld.tensor_info(&k).ok())
-                .flatten()
-                .and_then(|(_, _, i)| (i.shape.len() == 2).then(|| i.shape[ax]))
-        })
-        .ok_or_else(|| EngineError::Runtime(format!("missing 2D DHC down weight for {pfx}")))?;
-    let dhc_dt = if loader_has_prequant(ld, &format!("{pfx}.input_mix_weight_down")) {
-        TensorDType::W4A16G128
+    let meta = if let Some(mut m) = gguf_meta {
+        m.has_inject = has_inject && m.has_inject;
+        m
     } else {
-        DENSE_FB_DT
-    };
-    let meta = HfDynamicHcMeta {
-        dtype: dhc_dt,
-        lowrank: lr,
-        up_k_pad: lr.next_multiple_of(128),
-        has_inject,
+        let (ld, pfx) = (p.loader()?, p.key(rel).into_owned());
+        let lr = [("weight", 0), ("qweight", 1), ("weight_packed", 0)]
+            .into_iter()
+            .find_map(|(s, ax)| {
+                let k = format!("{pfx}.input_mix_weight_down.{s}");
+                ld.has(&k)
+                    .then(|| ld.tensor_info(&k).ok())
+                    .flatten()
+                    .and_then(|(_, _, i)| (i.shape.len() == 2).then(|| i.shape[ax]))
+            })
+            .ok_or_else(|| EngineError::Runtime(format!("missing 2D DHC down weight for {pfx}")))?;
+        let dhc_dt = if loader_has_prequant(ld, &format!("{pfx}.input_mix_weight_down")) {
+            TensorDType::W4A16G128
+        } else {
+            DENSE_FB_DT
+        };
+        HfDynamicHcMeta {
+            dtype: dhc_dt,
+            lowrank: lr,
+            up_k_pad: lr.next_multiple_of(128),
+            has_inject,
+        }
     };
     load_dhc_pass(p, rel, meta, hc_norm, h)
 }
@@ -195,28 +201,29 @@ fn load_mtp_layer_pass(
     cfg: &ModelConfig,
     [gq, dq]: [ExpertQuant; 2],
     gpu_experts: bool,
+    (attn_dhc_meta, mlp_dhc_meta): (Option<HfDynamicHcMeta>, Option<HfDynamicHcMeta>),
 ) -> Result<(MtpLayerWeights, DevSlice, Option<OwnedLayerExperts>), EngineError> {
-    let (h, ne, mi, ld, fp8) = (
+    let (h, ne, mi, src, fp8) = (
         cfg.hidden_size as usize,
         cfg.moe.num_experts as usize,
         cfg.moe.moe_intermediate_size as usize,
-        p.loader()?,
+        p.source()?,
         p.fp8_block(),
     );
     let shared_expert = load_shared_expert_pass(p, cfg, DENSE_FB_DT)?;
     let attn_hc = HcLayerWeights {
-        dhc: load_mtp_dhc_pass(p, "attn_hyper_connection", true, h)?,
+        dhc: load_mtp_dhc_pass(p, "attn_hyper_connection", true, h, attn_dhc_meta)?,
         ..Default::default()
     };
     let mlp_hc = HcLayerWeights {
-        dhc: load_mtp_dhc_pass(p, "mlp_hyper_connection", true, h)?,
+        dhc: load_mtp_dhc_pass(p, "mlp_hyper_connection", true, h, mlp_dhc_meta)?,
         ..Default::default()
     };
     let qsa = load_qsa_layer_pass(p, cfg, (DENSE_FB_DT, fp8), 0, false)?;
     let rb = "mlp.gate.e_score_correction_bias";
     let (router_w, router_bias) = (
         p.f16("mlp.gate.weight", ne * h)?,
-        p.f32_if(ld.has(&p.key(rb)), rb, ne)?,
+        p.f32_if(src.has(&p.key(rb)), rb, ne)?,
     );
     let spec = RoutedExpertPassSpec::new(
         ne,
@@ -227,8 +234,7 @@ fn load_mtp_layer_pass(
     );
     let (hot_experts, bank) =
         load_routed_experts_pass(p, &spec, ExpertSeedPolicy::Identity, None, || {
-            Ok(load_moe_experts_layer(
-                ld,
+            Ok(src.load_moe_experts_layer(
                 "mtp.layers.",
                 0,
                 ne,
@@ -271,6 +277,11 @@ fn load_mtp_weights_pass(
     moe_quants: [ExpertQuant; 2],
     gpu_experts: bool,
     (lm_dir, lm_q, active_vocab, vmap_u32): (&Path, WeightQuant, usize, &[u32]),
+    gguf_dhc: (
+        Option<HfDynamicHcMeta>,
+        Option<HfDynamicHcMeta>,
+        Option<HfDynamicHcMeta>,
+    ),
 ) -> Result<MtpDeviceWeights, EngineError> {
     let (h, fp8) = (cfg.hidden_size as usize, p.fp8_block());
     let pre_fc_norm = [
@@ -281,7 +292,7 @@ fn load_mtp_weights_pass(
         p.linear_probed("mtp.fc_embedding", DENSE_FB_DT, h, h)?,
         p.linear_probed("mtp.fc_hidden", DENSE_FB_DT, h, h)?,
     ];
-    let final_dhc = load_mtp_dhc_pass(p, "mtp.hyper_connection_mixer", false, h)?;
+    let final_dhc = load_mtp_dhc_pass(p, "mtp.hyper_connection_mixer", false, h, gguf_dhc.2)?;
     let (aw, as_) = (
         p.step_alloc(lm_q.qweight_bytes(active_vocab, h))?,
         p.step_alloc(lm_q.scale_bytes(active_vocab, h))?,
@@ -311,7 +322,7 @@ fn load_mtp_weights_pass(
     let d_ones_post = p.slice(&[1.0f32; MTP_MAX_M * 4])?;
     let d_vocab_map = p.opt_slice((!vmap_u32.is_empty()).then_some(vmap_u32))?;
     let (layer, d_slot_table, host_experts) = p.with_prefix("mtp.layers.0", |p| {
-        load_mtp_layer_pass(p, cfg, moe_quants, gpu_experts)
+        load_mtp_layer_pass(p, cfg, moe_quants, gpu_experts, (gguf_dhc.0, gguf_dhc.1))
     })?;
     Ok(MtpDeviceWeights {
         weight_arena: DeviceArena::new(),
@@ -365,29 +376,40 @@ pub(crate) fn load_mtp_hf_dir(
             cfg.hidden_size, target_cfg.hidden_size, cfg.residual.hc_count
         )));
     }
-    let ld = SafetensorsLoader::open(mtp_dir)?;
-    let (gu_dt, dn_dt) = probe_expert_dtypes(&ld, "mtp.layers.", 0, MoeQuantMode::W3GuW4Dn);
+    let source = CheckpointSource::open(mtp_dir)?;
+    let (gu_dt, dn_dt) = source.probe_expert_dtypes("mtp.layers.", 0, MoeQuantMode::W3GuW4Dn)?;
     let moe_quants = [
         ExpertQuant::from_tensor_dtype(gu_dt)?,
         ExpertQuant::from_tensor_dtype(dn_dt)?,
     ];
-    let has_lm = mtp_dir.join("model.safetensors.index.json").is_file()
-        || ld.has("lm_head.weight")
-        || ld.has("lm_head.qweight");
-    let lm_dir = if has_lm { mtp_dir } else { target_dir };
-    let lm_q = SafetensorsLoader::open(lm_dir)
-        .ok()
-        .map_or(WeightQuant::Q8G128, |l| {
-            if loader_has_prequant(&l, "lm_head") {
-                WeightQuant::W4A16G128
-            } else if xedeek_model_io::loader_has_mxfp8(&l, "lm_head") {
-                WeightQuant::Mxfp8G32
-            } else {
-                WeightQuant::Q8G128
-            }
-        });
+    let gguf_dhc = source.probe_gguf_mtp_dhc()?.unwrap_or((None, None, None));
+    let (lm_dir, lm_q) = if source.is_gguf() {
+        let lm_pfx = if source.has("output.weight") {
+            "output"
+        } else {
+            "token_embd"
+        };
+        let lm_dt = source.probe_linear_dtype(lm_pfx, TensorDType::Q8_0)?;
+        (mtp_dir, WeightQuant::from_tensor_dtype(lm_dt)?)
+    } else {
+        let has_lm = mtp_dir.join("model.safetensors.index.json").is_file()
+            || source.has("lm_head.weight")
+            || source.has("lm_head.qweight");
+        let lm_dir = if has_lm { mtp_dir } else { target_dir };
+        let lm_q = SafetensorsLoader::open(lm_dir)
+            .ok()
+            .map_or(WeightQuant::Q8G128, |l| {
+                if loader_has_prequant(&l, "lm_head") {
+                    WeightQuant::W4A16G128
+                } else if xedeek_model_io::loader_has_mxfp8(&l, "lm_head") {
+                    WeightQuant::Mxfp8G32
+                } else {
+                    WeightQuant::Q8G128
+                }
+            });
+        (lm_dir, lm_q)
+    };
     let gpu_experts = !should_offload_embedded_mtp_experts(target_cfg);
-    let source = CheckpointSource::Safetensors(ld);
     let mut tp = run_two_pass(ctx, list, DeviceArena::new(), Some(&source), fp8, |p| {
         load_mtp_weights_pass(
             p,
@@ -395,6 +417,7 @@ pub(crate) fn load_mtp_hf_dir(
             moe_quants,
             gpu_experts,
             (lm_dir, lm_q, active_vocab, &vmap_u32),
+            gguf_dhc,
         )
     })?;
     let w_vram = tp.arena.total_reserved_bytes() as u64;

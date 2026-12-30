@@ -9,7 +9,7 @@ use xedeek_core::TensorDType;
 
 use super::config::{dense_ggml_target_dtype_for_family, join_dense_dtype, GgufArchMeta};
 use super::dequant::{
-    dequantize_ggml_rows_to_f32, stream_gguf_linear, stream_gguf_raw_kquant_linear,
+    dequantize_ggml_rows_to_f32, stream_gguf_linear, stream_gguf_raw_k256_linear,
     stream_gguf_slice_to_f16_bytes, stream_gguf_tensor_to_f16_bytes, unpermute_rope_1d, ColMap,
     GdnVHeadUntile, Q8G128Packer, RowMap, W4G32AsymPacker,
 };
@@ -35,12 +35,26 @@ pub(super) fn split_layer_key(key: &str) -> Option<(usize, &str)> {
     None
 }
 
-/// Resolved GGUF tensor row slice returned by [`resolve_gguf_tensor_slice`].
+/// Layer-key splitter that also maps embedded MTP `mtp.layers.<k>.*` to GGUF `blk.{nl + k}.*`.
+pub(super) fn split_layer_key_for_meta<'a>(
+    key: &'a str,
+    meta: &GgufArchMeta,
+) -> Option<(usize, &'a str)> {
+    if let Some(rest) = key.strip_prefix("mtp.layers.") {
+        let (idx_s, tail) = rest.split_once('.')?;
+        let idx = idx_s.parse::<usize>().ok()?;
+        return Some((meta.config.num_hidden_layers as usize + idx, tail));
+    }
+    split_layer_key(key)
+}
+
+/// Resolved GGUF tensor row/column slice returned by [`resolve_gguf_tensor_slice`].
 pub(super) struct ResolvedGgufSlice {
     pub(super) name: String,
     pub(super) row_off: usize,
     pub(super) rows: usize,
     pub(super) is_qk: bool,
+    pub(super) col_map: ColMap,
 }
 
 fn whole_gguf_slice(gguf: &GgufLoader, name: String, is_qk: bool) -> Option<ResolvedGgufSlice> {
@@ -51,6 +65,7 @@ fn whole_gguf_slice(gguf: &GgufLoader, name: String, is_qk: bool) -> Option<Reso
             row_off: 0,
             rows,
             is_qk,
+            col_map: ColMap::Identity,
         }
     })
 }
@@ -70,6 +85,7 @@ fn split_or_fused_gguf_slice(
             row_off: 0,
             rows: total_rows,
             is_qk,
+            col_map: ColMap::Identity,
         }));
     }
     if gguf.has_tensor(&fused) {
@@ -78,6 +94,7 @@ fn split_or_fused_gguf_slice(
             row_off,
             rows,
             is_qk,
+            col_map: ColMap::Identity,
         }));
     }
     Ok(None)
@@ -255,6 +272,10 @@ fn resolve_gguf_ext_layer_tensor_slice(
 }
 
 /// Translates a direct GGUF tensor name or canonical HF tensor name into a [`ResolvedGgufSlice`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "single authoritative HF->GGUF tensor name & slice routing table including embedded MTP"
+)]
 pub(super) fn resolve_gguf_tensor_slice(
     gguf: &GgufLoader,
     meta: &GgufArchMeta,
@@ -273,6 +294,7 @@ pub(super) fn resolve_gguf_tensor_slice(
             row_off: 0,
             rows: info.total_rows,
             is_qk,
+            col_map: ColMap::Identity,
         }));
     }
     if gguf.has_tensor(&direct_w) {
@@ -283,6 +305,7 @@ pub(super) fn resolve_gguf_tensor_slice(
             row_off: 0,
             rows: info.total_rows,
             is_qk,
+            col_map: ColMap::Identity,
         }));
     }
 
@@ -342,10 +365,75 @@ pub(super) fn resolve_gguf_tensor_slice(
                 false,
             ));
         }
+        // GGUF embedded Qwen4/FlashNext MTP (`blk.{num_hidden_layers}.nextn.*`)
+        "mtp.pre_fc_norm_embedding" => {
+            let nl = meta.config.num_hidden_layers as usize;
+            return Ok(whole_gguf_slice(
+                gguf,
+                format!("blk.{nl}.nextn.enorm.weight"),
+                false,
+            ));
+        }
+        "mtp.pre_fc_norm_hidden" => {
+            let nl = meta.config.num_hidden_layers as usize;
+            return Ok(whole_gguf_slice(
+                gguf,
+                format!("blk.{nl}.nextn.hnorm.weight"),
+                false,
+            ));
+        }
+        "mtp.fc_embedding" | "mtp.fc_hidden" => {
+            let nl = meta.config.num_hidden_layers as usize;
+            let name = format!("blk.{nl}.nextn.eh_proj.weight");
+            if !gguf.has_tensor(&name) {
+                return Ok(None);
+            }
+            let info = gguf.tensor_info(&name)?;
+            let h = meta.config.hidden_size as usize;
+            if info.cols != 2 * h {
+                return Err(HfError::InvalidShape(format!(
+                    "GGUF `{name}` cols={} != 2*hidden_size={}",
+                    info.cols,
+                    2 * h
+                )));
+            }
+            let col_off = if clean == "mtp.fc_embedding" { 0 } else { h };
+            return Ok(Some(ResolvedGgufSlice {
+                name,
+                row_off: 0,
+                rows: info.total_rows,
+                is_qk: false,
+                col_map: ColMap::Slice { col_off, cols: h },
+            }));
+        }
+        "mtp.hyper_connection_mixer.hc_norm" => {
+            let nl = meta.config.num_hidden_layers as usize;
+            return Ok(whole_gguf_slice(
+                gguf,
+                format!("blk.{nl}.nextn.hc_head_norm.weight"),
+                false,
+            ));
+        }
+        "mtp.hyper_connection_mixer.input_mix_weight_down" => {
+            let nl = meta.config.num_hidden_layers as usize;
+            return Ok(whole_gguf_slice(
+                gguf,
+                format!("blk.{nl}.nextn.hc_head_down.weight"),
+                false,
+            ));
+        }
+        "mtp.hyper_connection_mixer.input_mix_weight_up" => {
+            let nl = meta.config.num_hidden_layers as usize;
+            return Ok(whole_gguf_slice(
+                gguf,
+                format!("blk.{nl}.nextn.hc_head_up.weight"),
+                false,
+            ));
+        }
         _ => {}
     }
 
-    let Some((l, tail)) = split_layer_key(key_or_prefix) else {
+    let Some((l, tail)) = split_layer_key_for_meta(key_or_prefix, meta) else {
         return Ok(None);
     };
     let tail_clean = tail.strip_suffix(".weight").unwrap_or(tail);
@@ -358,7 +446,7 @@ pub fn gguf_has_virtual_key(gguf: &GgufLoader, meta: &GgufArchMeta, key: &str) -
     if gguf.has_tensor(key) {
         return true;
     }
-    if let Some((l, tail)) = split_layer_key(key) {
+    if let Some((l, tail)) = split_layer_key_for_meta(key, meta) {
         match tail {
             "self_attn.q_proj.bias" | "self_attn.k_proj.bias" | "self_attn.v_proj.bias" => {
                 return gguf.has_tensor(&format!("blk.{l}.attn_q.bias"))
@@ -392,10 +480,22 @@ pub fn gguf_has_virtual_key(gguf: &GgufLoader, meta: &GgufArchMeta, key: &str) -
         .is_some()
 }
 
-fn split_indexer_qk_layer(key: &str) -> Option<usize> {
-    let (l, tail) = split_layer_key(key)?;
+fn split_indexer_qk_layer(key: &str, meta: &GgufArchMeta) -> Option<usize> {
+    let (l, tail) = split_layer_key_for_meta(key, meta)?;
     let clean = tail.strip_suffix(".weight").unwrap_or(tail);
     (clean == "self_attn.indexer.index_qk_proj").then_some(l)
+}
+
+const fn is_native_k256_dense(dt: TensorDType) -> bool {
+    matches!(
+        dt,
+        TensorDType::Q6K
+            | TensorDType::Q5K
+            | TensorDType::Iq4Xs
+            | TensorDType::Q3K
+            | TensorDType::Iq3Xxs
+            | TensorDType::Iq3S
+    )
 }
 
 /// Probes the target [`TensorDType`] of a single dense linear projection in `gguf` (zero payload read).
@@ -404,7 +504,7 @@ pub fn probe_gguf_linear_dtype(
     meta: &GgufArchMeta,
     prefix: &str,
 ) -> Result<TensorDType, HfError> {
-    if let Some(l) = split_indexer_qk_layer(prefix) {
+    if let Some(l) = split_indexer_qk_layer(prefix, meta) {
         let qk = format!("blk.{l}.indexer.q_proj.weight");
         let kk = format!("blk.{l}.indexer.k_proj.weight");
         let dq = dense_ggml_target_dtype_for_family(
@@ -424,7 +524,7 @@ pub fn probe_gguf_linear_dtype(
     })?;
     let info = gguf.tensor_info(&slice.name)?;
     let dt = dense_ggml_target_dtype_for_family(meta.config.family, info.ggml_type, &slice.name)?;
-    if matches!(dt, TensorDType::Q6K | TensorDType::Q5K)
+    if is_native_k256_dense(dt)
         && matches!(
             classify_gdn_linear_role(meta, &slice),
             Some((_, GdnLinearRole::OutProj))
@@ -485,16 +585,38 @@ pub(super) fn stream_resolved_slice_with_col_map(
     col_map: ColMap,
     target_dtype: TensorDType,
 ) -> Result<PackedLinear, HfError> {
+    let eff_col_map = if col_map == ColMap::Identity {
+        slice.col_map
+    } else {
+        col_map
+    };
     let row_map = RowMap::from_rope(if slice.is_qk {
         meta.rope_unpermute()
     } else {
         None
     });
-    let row_slice = (slice.row_off, slice.rows);
+    stream_slice_with_maps(
+        gguf,
+        &slice.name,
+        (slice.row_off, slice.rows),
+        (pad_n, pad_k_opt),
+        (row_map, eff_col_map),
+        target_dtype,
+    )
+}
+
+fn stream_slice_with_maps(
+    gguf: &GgufLoader,
+    name: &str,
+    row_slice: (usize, usize),
+    (pad_n, pad_k_opt): (usize, Option<usize>),
+    (row_map, col_map): (RowMap<'_>, ColMap),
+    target_dtype: TensorDType,
+) -> Result<PackedLinear, HfError> {
     match target_dtype {
         TensorDType::W4A16G32Asym => stream_gguf_linear(
             gguf,
-            &slice.name,
+            name,
             row_slice,
             (pad_n, None),
             (row_map, col_map),
@@ -502,40 +624,28 @@ pub(super) fn stream_resolved_slice_with_col_map(
         ),
         TensorDType::Q8_0 => stream_gguf_linear(
             gguf,
-            &slice.name,
+            name,
             row_slice,
             (pad_n, pad_k_opt),
             (row_map, col_map),
             Q8G128Packer,
         ),
-        TensorDType::Q6K | TensorDType::Q5K => {
-            if !matches!(col_map, ColMap::Identity) || pad_k_opt.is_some() {
+        dt if is_native_k256_dense(dt) => {
+            if matches!(col_map, ColMap::GdnVUntile(_)) || pad_k_opt.is_some() {
                 return stream_gguf_linear(
                     gguf,
-                    &slice.name,
+                    name,
                     row_slice,
                     (pad_n, pad_k_opt),
                     (row_map, col_map),
                     Q8G128Packer,
                 );
             }
-            stream_gguf_raw_kquant_linear(
-                gguf,
-                &slice.name,
-                row_slice,
-                pad_n,
-                row_map,
-                target_dtype == TensorDType::Q6K,
-            )
+            stream_gguf_raw_k256_linear(gguf, name, row_slice, pad_n, (row_map, col_map), dt)
         }
         TensorDType::F16 => {
-            let (cols, weights) = stream_gguf_slice_to_f16_bytes(
-                gguf,
-                &slice.name,
-                row_slice,
-                pad_n,
-                (row_map, col_map),
-            )?;
+            let (cols, weights) =
+                stream_gguf_slice_to_f16_bytes(gguf, name, row_slice, pad_n, (row_map, col_map))?;
             Ok(PackedLinear::F16 {
                 rows: pad_n,
                 cols,
@@ -543,10 +653,34 @@ pub(super) fn stream_resolved_slice_with_col_map(
             })
         }
         other => Err(HfError::UnsupportedDtype(format!(
-            "unsupported GGUF dense target dtype {other:?} for `{}`",
-            slice.name
+            "unsupported GGUF dense target dtype {other:?} for `{name}`"
         ))),
     }
+}
+
+/// Zero-float (when `output.weight` is `Q5_K`/`Q6_K`/`IQ4_XS`/`Q3_K`/`IQ3_*`/`Q4_K`/`Q4_0`/`Q4_1`)
+/// pruned LM head extractor for GGUF embedded MTP speculative drafters.
+pub fn extract_pruned_gguf_lm_head(
+    gguf: &GgufLoader,
+    meta: &GgufArchMeta,
+    row_ids: &[u32],
+) -> Result<PackedLinear, HfError> {
+    let name = if gguf.has_tensor("output.weight") {
+        "output.weight"
+    } else {
+        "token_embd.weight"
+    };
+    let info = gguf.tensor_info(name)?;
+    let target = dense_ggml_target_dtype_for_family(meta.config.family, info.ggml_type, name)?;
+    let pad_n = row_ids.len().next_multiple_of(16);
+    stream_slice_with_maps(
+        gguf,
+        name,
+        (0, row_ids.len()),
+        (pad_n, None),
+        (RowMap::Gather(row_ids), ColMap::Identity),
+        target,
+    )
 }
 
 pub(super) fn stream_resolved_slice(
@@ -575,7 +709,7 @@ fn load_gguf_linear_inner(
     pad_k_opt: Option<usize>,
     explicit_target: Option<TensorDType>,
 ) -> Result<PackedLinear, HfError> {
-    if let Some(l) = split_indexer_qk_layer(prefix) {
+    if let Some(l) = split_indexer_qk_layer(prefix, meta) {
         let target_dtype = match (explicit_target, pad_k_opt) {
             (Some(dt), _) => dt,
             (None, Some(_)) => TensorDType::Q8_0,
@@ -588,12 +722,14 @@ fn load_gguf_linear_inner(
             name: qk,
             row_off: 0,
             is_qk: false,
+            col_map: ColMap::Identity,
         };
         let k_slice = ResolvedGgufSlice {
             rows: gguf.tensor_info(&kk)?.total_rows,
             name: kk,
             row_off: 0,
             is_qk: false,
+            col_map: ColMap::Identity,
         };
         let (q_res, k_res) = rayon::join(
             || stream_resolved_slice(gguf, meta, &q_slice, q_slice.rows, pad_k_opt, target_dtype),
@@ -629,9 +765,7 @@ fn load_gguf_linear_inner(
         )?,
     };
     if let Some((untile, role)) = classify_gdn_linear_role(meta, &slice) {
-        let target_dtype = if role == GdnLinearRole::OutProj
-            && matches!(raw_target, TensorDType::Q6K | TensorDType::Q5K)
-        {
+        let target_dtype = if role == GdnLinearRole::OutProj && is_native_k256_dense(raw_target) {
             TensorDType::Q8_0
         } else {
             raw_target
@@ -855,7 +989,10 @@ pub fn load_gguf_fused_gate_up(
         (PackedLinear::Q8 { .. }, PackedLinear::Q8 { .. })
         | (PackedLinear::F16 { .. }, PackedLinear::F16 { .. })
         | (PackedLinear::Q6k { .. }, PackedLinear::Q6k { .. })
-        | (PackedLinear::Q5k { .. }, PackedLinear::Q5k { .. }) => concat_packed_linears(&[g, u]),
+        | (PackedLinear::Q5k { .. }, PackedLinear::Q5k { .. })
+        | (PackedLinear::LowBit { .. }, PackedLinear::LowBit { .. }) => {
+            concat_packed_linears(&[g, u])
+        }
         _ => unreachable!(),
     }
 }
@@ -1022,6 +1159,7 @@ fn stream_gdn_v_head_parts(
                 row_off: base_off + untile.gguf_vh_for_hf(hf_vh) * hd,
                 rows: hd,
                 is_qk: false,
+                col_map: ColMap::Identity,
             };
             stream_resolved_slice(gguf, meta, &slice, hd, pad_k_opt, target_dtype)
         })
@@ -1052,6 +1190,7 @@ fn stream_gdn_untiled_linear(
                 row_off: slice.row_off,
                 rows: qk_r,
                 is_qk: false,
+                col_map: ColMap::Identity,
             };
             let qk_part =
                 stream_resolved_slice(gguf, meta, &qk_slice, qk_r, pad_k_opt, target_dtype)?;

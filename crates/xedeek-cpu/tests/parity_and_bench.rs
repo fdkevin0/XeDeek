@@ -87,8 +87,18 @@ fn quantize_matrix(fmt: MoeWeightFormat, w: &[f32], n: usize, k: usize) -> (Vec<
         MoeWeightFormat::W4A16G128 => quantize_pack_w4a16_g128(w, n, k).unwrap(),
         MoeWeightFormat::W4A16G32Asym => quantize_pack_w4a16_g32_asym(w, n, k).unwrap(),
         MoeWeightFormat::Q8G128 => quantize_pack_q8_g128(w, n, k).unwrap(),
-        MoeWeightFormat::Mxfp4G32 | MoeWeightFormat::Nvfp4G16 => {
-            unreachable!("FP4 uses u8 scales")
+        MoeWeightFormat::Mxfp4G32
+        | MoeWeightFormat::Nvfp4G16
+        | MoeWeightFormat::Iq4Xs
+        | MoeWeightFormat::Q3K
+        | MoeWeightFormat::Iq3Xxs
+        | MoeWeightFormat::Iq3S
+        | MoeWeightFormat::Q2K
+        | MoeWeightFormat::Q2_0
+        | MoeWeightFormat::Iq2Xxs
+        | MoeWeightFormat::Iq2Xs
+        | MoeWeightFormat::Iq2S => {
+            unreachable!("FP4 and low-bit GGUF formats use u8 scales")
         }
     }
 }
@@ -133,8 +143,18 @@ fn ref_linear_m1(
         MoeWeightFormat::W4A16G128 => ref_gemm_w4a16_g128(x, qw, sc, 1, n, k).unwrap(),
         MoeWeightFormat::W4A16G32Asym => ref_gemm_w4a16_g32_asym(x, qw, sc, 1, n, k).unwrap(),
         MoeWeightFormat::Q8G128 => ref_gemm_q8_g128(x, qw, sc, 1, n, k).unwrap(),
-        MoeWeightFormat::Mxfp4G32 | MoeWeightFormat::Nvfp4G16 => {
-            unreachable!("FP4 uses u8 scales")
+        MoeWeightFormat::Mxfp4G32
+        | MoeWeightFormat::Nvfp4G16
+        | MoeWeightFormat::Iq4Xs
+        | MoeWeightFormat::Q3K
+        | MoeWeightFormat::Iq3Xxs
+        | MoeWeightFormat::Iq3S
+        | MoeWeightFormat::Q2K
+        | MoeWeightFormat::Q2_0
+        | MoeWeightFormat::Iq2Xxs
+        | MoeWeightFormat::Iq2Xs
+        | MoeWeightFormat::Iq2S => {
+            unreachable!("FP4 and low-bit GGUF formats use u8 scales")
         }
     }
 }

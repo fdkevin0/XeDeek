@@ -431,6 +431,10 @@ fn llama_rope_unpermute_llama3_scaling_and_qk_norm_conflict_guard() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies per-layer mixed-format MoE expert probing across 3 GGUF layers"
+)]
 fn qwen3moe_scans_all_layers_for_expert_quant_and_unifies_mixed_experts_to_w4a16_g32_asym() {
     let dir = tempfile::tempdir().unwrap();
     let moe_path = dir.path().join("qwen3moe.gguf");
@@ -510,15 +514,31 @@ fn qwen3moe_scans_all_layers_for_expert_quant_and_unifies_mixed_experts_to_w4a16
         .unwrap();
     assert!(matches!(
         gu1,
-        PackedExpertBank::W4a16G32Asym { num_experts: 2, .. }
+        PackedExpertBank::LowBit {
+            dtype: TensorDType::Iq4Xs,
+            num_experts: 2,
+            ..
+        }
     ));
     assert!(matches!(
         dn1,
         PackedExpertBank::W4a16G32Asym { num_experts: 2, .. }
     ));
+    assert_eq!(
+        manifest.moe_layer_dtypes(1),
+        (TensorDType::Iq4Xs, TensorDType::W4A16G32Asym)
+    );
 
-    let bad_moe_path = dir.path().join("qwen3moe_layer1_iq1m.gguf");
-    build_moe(GgmlType::IQ1_M).write_to(&bad_moe_path);
+    let iq1m_path = dir.path().join("qwen3moe_layer1_iq1m.gguf");
+    build_moe(GgmlType::IQ1_M).write_to(&iq1m_path);
+    let iq1m_man = inspect_model_path(&iq1m_path).unwrap();
+    assert_eq!(
+        iq1m_man.moe_layer_dtypes(1),
+        (TensorDType::Iq4Xs, TensorDType::W3A16G64)
+    );
+
+    let bad_moe_path = dir.path().join("qwen3moe_layer1_iq1s.gguf");
+    build_moe(GgmlType::IQ1_S).write_to(&bad_moe_path);
     assert!(matches!(
         inspect_model_path(&bad_moe_path),
         Err(HfError::UnsupportedGgmlType { .. })

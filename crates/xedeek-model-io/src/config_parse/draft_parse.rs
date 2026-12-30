@@ -15,7 +15,6 @@ use super::manifest::{
     read_config_json, req_u32, HfDirManifest, HfDraftFamily, RawHfConfig,
 };
 use crate::error::HfError;
-use crate::load::load_pruned_vocab_from_dirs;
 use crate::safetensors::SafetensorsLoader;
 
 const DEFAULT_EMBEDDED_MTP_PRUNED_VOCAB: u32 = 32_768;
@@ -453,6 +452,89 @@ fn parse_embedded_mtp_config_raw(
     Ok(cfg)
 }
 
+/// Loads a pruned vocabulary map from `tokenizer.json` or embedded GGUF `tokenizer.ggml.tokens`.
+pub(crate) fn load_pruned_vocab_from_dirs(
+    primary_dir: &Path,
+    fallback_dir: &Path,
+    full_vocab: usize,
+    eff_pruned: usize,
+    bilingual_min: usize,
+    cjk_ratio: f64,
+) -> Result<Vec<u32>, HfError> {
+    let tok_path = [
+        primary_dir.join("tokenizer.json"),
+        fallback_dir.join("tokenizer.json"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+    if let Some(tp) = tok_path {
+        let tok_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&tp)?)?;
+        let strategy =
+            (eff_pruned >= bilingual_min).then_some(crate::vocab::VocabPruneStrategy::Bilingual);
+        Ok(crate::vocab::build_pruned_vocab_map(
+            &tok_json,
+            eff_pruned,
+            full_vocab,
+            strategy,
+            cjk_ratio,
+            true,
+            &[],
+        )?
+        .0)
+    } else if let Some(gguf_path) = [primary_dir, fallback_dir]
+        .into_iter()
+        .find(|p| crate::gguf::is_gguf_model_path(p))
+    {
+        let gguf = crate::gguf::GgufLoader::open(gguf_path)?;
+        if let Some(tokens) = gguf.kv_str_array("tokenizer.ggml.tokens") {
+            let mut extra_pinned = Vec::new();
+            if let Some(types) = gguf
+                .kv_val("tokenizer.ggml.token_type")
+                .and_then(crate::gguf::GgufValue::to_i32_vec)
+            {
+                for (i, &tt) in types.iter().enumerate() {
+                    if tt == 3 || tt == 4 {
+                        extra_pinned.push(i as u32);
+                    }
+                }
+            }
+            let ratio = if eff_pruned >= bilingual_min {
+                cjk_ratio
+            } else {
+                0.0
+            };
+            crate::vocab::build_pruned_vocab_map_from_gguf_tokens(
+                tokens,
+                eff_pruned,
+                full_vocab,
+                ratio,
+                &extra_pinned,
+            )
+        } else {
+            Ok((0..eff_pruned as u32).collect())
+        }
+    } else {
+        Ok((0..eff_pruned as u32).collect())
+    }
+}
+
+/// Builds a deterministic pruned `draft_id -> target_id` vocabulary map of up to `pruned_vocab`
+/// entries using `tokenizer.json` or GGUF tokens from `draft_dir` or `target_dir` (Bilingual 25% CJK).
+pub fn load_pruned_draft_vocab_map(
+    draft_dir: &Path,
+    target_dir: &Path,
+    full_vocab: usize,
+    pruned_vocab: usize,
+) -> Result<Option<Vec<u32>>, HfError> {
+    let eff_pruned = pruned_vocab.min(full_vocab) & !63;
+    if eff_pruned < 64 || eff_pruned >= full_vocab {
+        return Ok(None);
+    }
+    Ok(Some(load_pruned_vocab_from_dirs(
+        draft_dir, target_dir, full_vocab, eff_pruned, 32_768, 0.25,
+    )?))
+}
+
 /// Parsed embedded 1-layer MTP configuration, FP8 scale block size, and optional pruned vocabulary map.
 #[derive(Debug, Clone)]
 pub struct EmbeddedMtpManifest {
@@ -464,7 +546,8 @@ pub struct EmbeddedMtpManifest {
     pub vocab_map: Vec<u32>,
 }
 
-/// Loads an embedded 1-layer MTP [`EmbeddedMtpManifest`] directly from HF `config.json` and `tokenizer.json`.
+/// Loads an embedded 1-layer MTP [`EmbeddedMtpManifest`] directly from HF `config.json` +
+/// `tokenizer.json` or from a GGUF checkpoint header (`blk.{nl}.nextn.*`).
 pub fn load_embedded_mtp_manifest_and_vocab(
     mtp_dir: &Path,
     target_dir: &Path,
@@ -472,13 +555,6 @@ pub fn load_embedded_mtp_manifest_and_vocab(
     default_pruned_vocab: usize,
     cjk_ratio: f64,
 ) -> Result<EmbeddedMtpManifest, HfError> {
-    let cfg_dir = if mtp_dir.join("config.json").is_file() {
-        mtp_dir
-    } else {
-        target_dir
-    };
-    let raw = parse_raw_hf_config(&read_config_json(cfg_dir)?)?;
-    let fp8_block = raw_fp8_block_size(&raw);
     let pruned_vocab = default_pruned_vocab.min(full_vocab) & !63;
     let vocab_map = if pruned_vocab < full_vocab {
         load_pruned_vocab_from_dirs(
@@ -497,6 +573,38 @@ pub fn load_embedded_mtp_manifest_and_vocab(
     } else {
         vocab_map.len()
     };
+    if crate::gguf::is_gguf_model_path(mtp_dir) || crate::gguf::is_gguf_model_path(target_dir) {
+        let gguf_path = if crate::gguf::is_gguf_model_path(mtp_dir) {
+            mtp_dir
+        } else {
+            target_dir
+        };
+        let gguf = crate::gguf::GgufLoader::open(gguf_path)?;
+        let meta = crate::gguf::config::parse_gguf_arch_meta(&gguf)?;
+        let mut config = meta.config;
+        config.num_hidden_layers = 1;
+        config.active_lm_head_vocab = active_vocab as u32;
+        config.tie_word_embeddings = false;
+        config.mixer.full_attn_stride = 1;
+        config.mixer.has_qk_norm = true;
+        config.residual.ple_layer = 0;
+        config.residual.ple_ngram = 0;
+        config.residual.ple_heads = 0;
+        config.residual.ple_dim = 0;
+        config.validate()?;
+        return Ok(EmbeddedMtpManifest {
+            config,
+            fp8_block: (128, 128),
+            vocab_map,
+        });
+    }
+    let cfg_dir = if mtp_dir.join("config.json").is_file() {
+        mtp_dir
+    } else {
+        target_dir
+    };
+    let raw = parse_raw_hf_config(&read_config_json(cfg_dir)?)?;
+    let fp8_block = raw_fp8_block_size(&raw);
     Ok(EmbeddedMtpManifest {
         config: parse_embedded_mtp_config_raw(&raw, active_vocab as u32)?,
         fp8_block,

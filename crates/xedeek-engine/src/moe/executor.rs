@@ -11,7 +11,7 @@ use xedeek_cpu::CpuMoeEngine;
 use xedeek_gpu::ROUTE_SPIN_BUDGET_US;
 use xedeek_gpu::{
     DeviceArena, DeviceBuffer, Event, EventPool, ImmediateList, KernelCatalog, L0Context,
-    L0Runtime, MiscKernels, MoeKernels, PinnedHostBuffer,
+    L0Runtime, MoeKernels, PinnedHostBuffer,
 };
 
 use crate::causal_target::{upload_buf, DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M};
@@ -22,8 +22,7 @@ use crate::telemetry::step_metrics::{capture_residency, EngineStepTracker, StepE
 use crate::EngineError;
 
 use super::cold::{
-    run_cold_eval_upload, stage_and_copy_expert_swap, ColdEvalWork, ColdMoeSpec, ExpertSwapBuffers,
-    HotExpertSlices,
+    stage_and_copy_expert_swap, ColdEvalWork, ColdMoeSpec, ExpertSwapBuffers, HotExpertSlices,
 };
 use super::kernels::{
     dispatch_grouped_moe_pair, dispatch_m1_moe_pair, dispatch_resident_packed_moe,
@@ -31,9 +30,9 @@ use super::kernels::{
     Router512Dispatch, RouterTarget,
 };
 use super::loader::{
-    dispatch_resident_moe_step, LayerColdBank, MoeExecConfig, MoeExecMode, MoeGpuCtx,
-    OwnedLayerExperts, PackedWaveStaging, ResidentMoeBufs, RoutedStep, SplitMoeScratch,
-    SplitRoutedStep,
+    dev_addr, dispatch_resident_moe_step, route_slices, run_cold_work, LayerColdBank,
+    MoeExecConfig, MoeExecMode, MoeGpuCtx, OwnedLayerExperts, PackedWaveStaging, ResidentMoeBufs,
+    RoutedStep, SplitMoeScratch, SplitRoutedStep, SwapExecMode,
 };
 use super::meta::{
     build_batch_hot_meta_dev, record_prefill_rows, GroupedHotMeta, MoeMetaTarget, MoePass,
@@ -66,77 +65,12 @@ impl From<OwnedLayerExperts> for LayerColdBank {
     }
 }
 
-/// Queue and residency-commit policy for [`MoeExecutor::submit_swap`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SwapExecMode {
-    PromptFill,
-    DecodeCompute,
-    VerifyCopy,
-    DeferredCopy {
-        wait_hot_moe: bool,
-        emit_barrier: bool,
-    },
-}
-
-fn route_slices<'a>(
-    ids: &'a PinnedHostBuffer,
-    wts: &'a PinnedHostBuffer,
-    n: usize,
-) -> (&'a [i32], &'a [f32]) {
-    (
-        cast_slice(&ids.as_bytes()[..n * 4]),
-        cast_slice(&wts.as_bytes()[..n * 4]),
-    )
-}
-
-fn dev_addr(opt: Option<&DeviceBuffer>, name: &str) -> Result<u64, EngineError> {
-    opt.map(DeviceBuffer::device_addr)
-        .ok_or_else(|| EngineError::Runtime(format!("missing {name}")))
-}
-
-fn run_cold_work(
-    (cpu, h_x, h_y): (&CpuMoeEngine, &PinnedHostBuffer, &mut PinnedHostBuffer),
-    owned: &OwnedLayerExperts,
-    (lens, spec): (ExpertByteLens, ColdMoeSpec),
-    work: ColdEvalWork<'_>,
-    d_dst: DevSlice,
-    (check_hot, accum_res): (Option<&Event>, Option<DevSlice>),
-    gpu: &mut MoeGpuCtx<'_>,
-) -> Result<(std::time::Duration, bool), EngineError> {
-    let m = match &work {
-        ColdEvalWork::M1(_) => 1,
-        ColdEvalWork::Batch { m, .. } | ColdEvalWork::Prefill { m, .. } => *m,
-    };
-    let (src, list) = (owned.source(lens), gpu.runtime.compute()?);
-    let out = run_cold_eval_upload(
-        cpu,
-        h_x,
-        h_y,
-        check_hot,
-        (gpu.ws_arena, list, d_dst),
-        &src,
-        spec,
-        work,
-    )?;
-    if let Some(d_res) = accum_res {
-        let (mut scope, n) = (gpu.ws_arena.disjoint_scope(), m * spec.hidden);
-        MiscKernels::new(gpu.catalog).residual_add_f16_inplace(
-            list,
-            d_res.borrow_mut::<u16>(&mut scope, n)?,
-            d_dst.borrow_ref::<u16>(&mut scope, n)?,
-            m as i32,
-            spec.hidden as i32,
-            None,
-            &[],
-        )?;
-    }
-    Ok(out)
-}
-
 /// Unified hybrid GPU-hot + CPU-cold Sparse MoE residency & execution engine.
 pub(crate) struct MoeExecutor {
     cfg: MoeExecConfig,
     expert_lens: ExpertByteLens,
+    layer_quants: Vec<(ExpertQuant, ExpertQuant)>,
+    layer_lens: Vec<ExpertByteLens>,
     layer_hot_caps: Vec<u32>,
     residency: ExpertResidencyTracker,
     cold_layers: Vec<LayerColdBank>,
@@ -294,6 +228,8 @@ impl MoeExecutor {
         let last_hot_order_save_routed = residency.lifetime_total_routed();
         Ok(Self {
             expert_lens: cfg.expert_lens(),
+            layer_quants: Vec::new(),
+            layer_lens: Vec::new(),
             eplb_pacing: EplbPacing::new(cfg.num_moe_layers, cfg.num_experts),
             cfg,
             layer_hot_caps,
@@ -403,13 +339,57 @@ impl MoeExecutor {
         Ok(())
     }
 
+    /// Attaches per-layer mixed-format expert `(gate_up, down)` quants (e.g. GGUF RCO models),
+    /// updating `expert_lens` to the per-plane maximum across layers for safe staging bounds.
+    pub(crate) fn with_layer_quants(mut self, quants: Vec<(ExpertQuant, ExpertQuant)>) -> Self {
+        let mut max_l = self.expert_lens;
+        let lens: Vec<ExpertByteLens> = quants
+            .iter()
+            .map(|&(gq, dq)| {
+                let l = ExpertByteLens::compute(gq, dq, self.cfg.hidden, self.cfg.inter);
+                max_l.gu_qw = max_l.gu_qw.max(l.gu_qw);
+                max_l.gu_sc = max_l.gu_sc.max(l.gu_sc);
+                max_l.dn_qw = max_l.dn_qw.max(l.dn_qw);
+                max_l.dn_sc = max_l.dn_sc.max(l.dn_sc);
+                l
+            })
+            .collect();
+        self.expert_lens = max_l;
+        self.layer_quants = quants;
+        self.layer_lens = lens;
+        self
+    }
+
     #[inline]
     pub(crate) const fn quants(&self) -> (ExpertQuant, ExpertQuant) {
         (self.cfg.gu_quant, self.cfg.dn_quant)
     }
     #[inline]
+    pub(crate) fn layer_quants(&self, layer: usize) -> (ExpertQuant, ExpertQuant) {
+        self.layer_quants
+            .get(layer)
+            .copied()
+            .unwrap_or((self.cfg.gu_quant, self.cfg.dn_quant))
+    }
+    #[inline]
     pub(crate) const fn expert_lens(&self) -> ExpertByteLens {
         self.expert_lens
+    }
+    #[inline]
+    pub(crate) fn layer_lens(&self, layer: usize) -> ExpertByteLens {
+        self.layer_lens
+            .get(layer)
+            .copied()
+            .unwrap_or(self.expert_lens)
+    }
+    #[inline]
+    fn layer_cold_spec(&self, layer: usize) -> ColdMoeSpec {
+        let (gu_quant, dn_quant) = self.layer_quants(layer);
+        ColdMoeSpec {
+            gu_quant,
+            dn_quant,
+            ..self.cfg.cold_moe_spec()
+        }
     }
     #[inline]
     pub(crate) const fn enable_eplb(&self) -> bool {
@@ -914,6 +894,7 @@ impl MoeExecutor {
 
     fn upload_prefill_meta_and_launch(
         &mut self,
+        layer: usize,
         gpu: &mut MoeGpuCtx<'_>,
         hot: &HotExpertSlices,
         io: GroupedMoeIo,
@@ -937,7 +918,7 @@ impl MoeExecutor {
             None,
             &[],
         )?;
-        self.launch_grouped_hot(gpu.catalog, list, hot, (meta, io, m), None)
+        self.launch_grouped_hot(layer, gpu.catalog, list, hot, (meta, io, m), None)
     }
 
     fn enqueue_std_d2h(
@@ -984,9 +965,10 @@ impl MoeExecutor {
                 Some(s.d_res.addr()),
             );
             let act = (sc.d_hot_slots.addr(), sc.d_hot_wts.addr(), tk as i32);
-            let d = self
+            let mut d = self
                 .cfg
                 .m1_dispatch(s.hot, HotExpertBiases::default(), io, act);
+            d.quants = self.layer_quants(s.moe_idx);
             dispatch_m1_moe_pair(gpu.catalog, list, &d, None)?;
         }
         self.ev_route.wait_bounded_spin_us(ROUTE_SPIN_BUDGET_US)?;
@@ -1055,7 +1037,14 @@ impl MoeExecutor {
                 Some(s.sc.d_router_keff.addr()),
             );
             let meta = build_batch_hot_meta_dev(gpu.catalog, list, r, sr, dm, (s.m, tk))?;
-            self.launch_grouped_hot(gpu.catalog, list, s.hot, (meta, s.grouped_io(), s.m), None)?;
+            self.launch_grouped_hot(
+                s.moe_idx,
+                gpu.catalog,
+                list,
+                s.hot,
+                (meta, s.grouped_io(), s.m),
+                None,
+            )?;
         }
         self.ev_route.wait_bounded_spin_us(ROUTE_SPIN_BUDGET_US)?;
         let (ids_all, wts_all) = route_slices(&self.h_ids, &self.h_wts, s.m * tk);
@@ -1133,7 +1122,7 @@ impl MoeExecutor {
             .hot_gpu
             .encode_prefill_meta(self.h_meta_stage.as_bytes_mut(), s.m);
         if ng > 0 {
-            self.upload_prefill_meta_and_launch(gpu, s.hot, s.grouped_io(), (ng, s.m))?;
+            self.upload_prefill_meta_and_launch(s.moe_idx, gpu, s.hot, s.grouped_io(), (ng, s.m))?;
         }
         if !plan.cold_cpu.is_empty() {
             self.eval_cold(
@@ -1250,6 +1239,7 @@ impl MoeExecutor {
             residual_add,
         };
         self.launch_grouped_hot(
+            s.moe_layer_idx.unwrap_or(0),
             gpu.catalog,
             list,
             s.hot,
@@ -1343,10 +1333,14 @@ impl MoeExecutor {
         let owned = override_layer
             .or_else(|| layer.and_then(|i| self.cold_layers.get(i).and_then(LayerColdBank::owned)))
             .ok_or_else(|| EngineError::Runtime("cold layer missing or direct".into()))?;
+        let (lens, spec) = match layer {
+            Some(l) => (self.layer_lens(l), self.layer_cold_spec(l)),
+            None => (self.expert_lens, self.cfg.cold_moe_spec()),
+        };
         let _ = run_cold_work(
             (&self.cpu_engine, &self.h_x_norm, &mut self.h_y_cpu),
             owned,
-            (self.expert_lens, self.cfg.cold_moe_spec()),
+            (lens, spec),
             work,
             d_y_cpu,
             (None, accum_res),
@@ -1409,15 +1403,14 @@ impl MoeExecutor {
         self.wait_pending_promo()?;
         let (moe_idx, eid) = (dec.layer_idx as usize, dec.promote_expert as usize);
         let hot_slots = self.layer_hot_cap(moe_idx);
-        let nvfp4 = (
-            self.cfg.gu_quant == ExpertQuant::Nvfp4G16,
-            self.cfg.dn_quant == ExpertQuant::Nvfp4G16,
-        );
+        let (gq, dq) = self.layer_quants(moe_idx);
+        let nvfp4 = (gq == ExpertQuant::Nvfp4G16, dq == ExpertQuant::Nvfp4G16);
+        let layer_lens = self.layer_lens(moe_idx);
         let bank = self
             .cold_layers
             .get_mut(moe_idx)
             .ok_or_else(|| EngineError::Runtime(format!("cold layer {moe_idx} OOB")))?;
-        let (phys_hot, payload) = bank.swap_target(hot, eid, hot_slots, self.expert_lens, nvfp4)?;
+        let (phys_hot, payload) = bank.swap_target(hot, eid, hot_slots, layer_lens, nvfp4)?;
         let (use_copy, wait_hot_moe, emit_barrier) = match mode {
             SwapExecMode::PromptFill | SwapExecMode::DecodeCompute => (false, false, false),
             SwapExecMode::VerifyCopy => (true, false, false),
@@ -1474,15 +1467,17 @@ impl MoeExecutor {
 
     fn launch_grouped_hot(
         &self,
+        layer: usize,
         cat: &KernelCatalog,
         list: &mut ImmediateList,
         hot: &HotExpertSlices,
         args: (GroupedHotMeta, GroupedMoeIo, usize),
         signal: Option<&Event>,
     ) -> Result<(), EngineError> {
-        let d = self
+        let mut d = self
             .cfg
             .grouped_dispatch(hot, HotExpertBiases::default(), args);
+        d.quants = self.layer_quants(layer);
         Ok(dispatch_grouped_moe_pair(cat, list, &d, signal)?)
     }
 
@@ -1728,10 +1723,12 @@ impl MoeExecutor {
             } else {
                 ColdEvalWork::M1(&plan.cold_cpu)
             };
+            let (layer_lens, layer_spec) =
+                (self.layer_lens(s.layer), self.layer_cold_spec(s.layer));
             let (elapsed, cpu_dom) = run_cold_work(
                 (&self.cpu_engine, &self.h_x_norm, &mut self.h_y_cpu),
                 owned,
-                (self.expert_lens, self.cfg.cold_moe_spec()),
+                (layer_lens, layer_spec),
                 work,
                 d_dst,
                 (chk, None),
@@ -1827,11 +1824,13 @@ impl MoeExecutor {
         let wts: &[f32] = cast_slice(&b[part..part * 2]);
         let keff: &[i32] = cast_slice(&b[part * 2..part * 2 + kb]);
         record_prefill_rows(&mut self.residency, s.layer, s.m, tk, ids, Some(keff))?;
+        let layer_lens = self.layer_lens(s.layer);
+        let layer_spec = self.layer_cold_spec(s.layer);
         let pk_ref = self.packed()?;
         let wave_cfg = WavePlanConfig::chunk(
-            self.expert_lens.total_bytes(),
+            layer_lens.total_bytes(),
             pk_ref.pcie_miss_cap,
-            packed_can_stream(pk_ref, &s.io.pcie_dsts, self.expert_lens),
+            packed_can_stream(pk_ref, &s.io.pcie_dsts, layer_lens),
             read_prefill_gpu_min_toks_env(),
             (usize::MAX, PREFILL_META_MAX_GROUPS, PREFILL_CHUNK_M),
         );
@@ -1846,7 +1845,7 @@ impl MoeExecutor {
             .hot_gpu
             .encode_prefill_meta(self.h_meta_stage.as_bytes_mut(), s.m);
         if ng > 0 {
-            self.upload_prefill_meta_and_launch(gpu, hot, s.io.grouped_io(), (ng, s.m))?;
+            self.upload_prefill_meta_and_launch(s.layer, gpu, hot, s.io.grouped_io(), (ng, s.m))?;
         }
         let d_meta = self
             .d_prefill_moe_meta
@@ -1862,8 +1861,8 @@ impl MoeExecutor {
             dsts: PcieDsts::Arena(&s.io.pcie_dsts),
             num_experts: num_e,
             top_k: tk,
-            lens: self.expert_lens,
-            spec: self.cfg.cold_moe_spec(),
+            lens: layer_lens,
+            spec: layer_spec,
             io: s.io,
         };
         let mode = ColdWaveMode::Chunk {
@@ -1953,6 +1952,7 @@ impl MoeExecutor {
     ) -> Result<(bool, bool), EngineError> {
         self.ev_route.wait()?;
         let (lcap, num_e) = (self.layer_hot_cap(layer), self.cfg.num_experts);
+        let (layer_lens, layer_spec) = (self.layer_lens(layer), self.layer_cold_spec(layer));
         let d_pref_meta = self
             .d_prefill_moe_meta
             .as_mut()
@@ -1967,8 +1967,8 @@ impl MoeExecutor {
             dsts: PcieDsts::Arena(&io.pcie_dsts),
             num_experts: cfg.moe.num_experts as usize,
             top_k: cfg.moe.num_experts_per_tok as usize,
-            lens: self.expert_lens,
-            spec: self.cfg.cold_moe_spec(),
+            lens: layer_lens,
+            spec: layer_spec,
             io: *io,
         };
         lbl_phase_b(

@@ -1,9 +1,19 @@
 //! Typed enum definitions for packed tensor data types, quantization specs, and attention output gates (C++ ESIMD ABI).
 
 use crate::quant::{
-    mxfp4::Mxfp4G32Spec as Mxfp4, mxfp8::Mxfp8G32Spec as Mxfp8, nvfp4::Nvfp4G16Spec as Nvfp4,
-    q5_k::Q5KSpec as Q5K, q6_k::Q6KSpec as Q6K, q8::Q8G128Spec as Q8, w3a16::W3A16G64Spec as W3,
-    w4a16::W4A16G128Spec as W4, w4a16_g32_asym::W4A16G32AsymSpec as W4A,
+    lowbit::{
+        Iq2SSpec as Iq2S, Iq2XsSpec as Iq2Xs, Iq2XxsSpec as Iq2Xxs, Iq3SSpec as Iq3S,
+        Iq3XxsSpec as Iq3Xxs, Iq4XsSpec as Iq4Xs, Q2KSpec as Q2K, Q2_0Spec as Q2_0, Q3KSpec as Q3K,
+    },
+    mxfp4::Mxfp4G32Spec as Mxfp4,
+    mxfp8::Mxfp8G32Spec as Mxfp8,
+    nvfp4::Nvfp4G16Spec as Nvfp4,
+    q5_k::Q5KSpec as Q5K,
+    q6_k::Q6KSpec as Q6K,
+    q8::Q8G128Spec as Q8,
+    w3a16::W3A16G64Spec as W3,
+    w4a16::W4A16G128Spec as W4,
+    w4a16_g32_asym::W4A16G32AsymSpec as W4A,
 };
 use crate::CoreError;
 
@@ -37,6 +47,24 @@ pub enum TensorDType {
     Q6K = 11,
     /// Lossless GGUF `Q5_K` 5-bit asymmetric super-block-256 tiled layout (`5.625 bpw`).
     Q5K = 12,
+    /// Lossless GGUF `IQ4_XS` 4-bit non-linear super-block-256 tiled layout (`4.250 bpw`).
+    Iq4Xs = 13,
+    /// Lossless GGUF `Q3_K` 3-bit super-block-256 tiled layout (`3.4375 bpw`).
+    Q3K = 14,
+    /// Lossless GGUF `IQ3_XXS` 3-bit codebook super-block-256 tiled layout (`3.0625 bpw`).
+    Iq3Xxs = 15,
+    /// Lossless GGUF `IQ3_S` 3-bit codebook super-block-256 tiled layout (`3.4375 bpw`).
+    Iq3S = 16,
+    /// Lossless GGUF `Q2_K` 2-bit asymmetric super-block-256 tiled layout (`2.625 bpw`).
+    Q2K = 17,
+    /// Lossless GGUF `Q2_0` 2-bit symmetric super-block-256 tiled layout (`2.250 bpw`).
+    Q2_0 = 18,
+    /// Lossless GGUF `IQ2_XXS` 2-bit codebook super-block-256 tiled layout (`2.0625 bpw`).
+    Iq2Xxs = 19,
+    /// Lossless GGUF `IQ2_XS` 2-bit codebook super-block-256 tiled layout (`2.3125 bpw`).
+    Iq2Xs = 20,
+    /// Lossless GGUF `IQ2_S` 2-bit codebook super-block-256 tiled layout (`2.5625 bpw`).
+    Iq2S = 21,
 }
 
 impl TensorDType {
@@ -55,6 +83,15 @@ impl TensorDType {
             Self::Mxfp8G32 => Some(QuantSpec::MXFP8_G32),
             Self::Q6K => Some(QuantSpec::Q6_K),
             Self::Q5K => Some(QuantSpec::Q5_K),
+            Self::Iq4Xs => Some(QuantSpec::IQ4_XS),
+            Self::Q3K => Some(QuantSpec::Q3_K),
+            Self::Iq3Xxs => Some(QuantSpec::IQ3_XXS),
+            Self::Iq3S => Some(QuantSpec::IQ3_S),
+            Self::Q2K => Some(QuantSpec::Q2_K),
+            Self::Q2_0 => Some(QuantSpec::Q2_0),
+            Self::Iq2Xxs => Some(QuantSpec::IQ2_XXS),
+            Self::Iq2Xs => Some(QuantSpec::IQ2_XS),
+            Self::Iq2S => Some(QuantSpec::IQ2_S),
             Self::F32 | Self::U32 | Self::Fp8E4M3 => None,
         }
     }
@@ -137,6 +174,24 @@ define_quant_specs! {
     Q6_K => (Q6K, "q6_k", "Q6_K", Q6K::GROUP_SIZE, Q6K::K_BLOCK, Q6K::K_BLOCK, 16, Q6K::U32_PER_TILE_GROUP, U8, Q6K::SCALE_U8_PER_TILE_GROUP, 0.0, false);
     #[doc = "5-bit GGUF `Q5_K` asymmetric super-block-256 tiled layout (`Q5_K`)."]
     Q5_K => (Q5K, "q5_k", "Q5_K", Q5K::GROUP_SIZE, Q5K::K_BLOCK, Q5K::K_BLOCK, 16, Q5K::U32_PER_TILE_GROUP, U8, Q5K::SCALE_U8_PER_TILE_GROUP, 0.0, false);
+    #[doc = "4-bit non-linear GGUF `IQ4_XS` super-block-256 tiled layout (`IQ4_XS`)."]
+    IQ4_XS => (Iq4Xs, "iq4_xs", "IQ4_XS", Iq4Xs::GROUP_SIZE, Iq4Xs::K_BLOCK, Iq4Xs::K_BLOCK, 16, Iq4Xs::U32_PER_TILE_GROUP, U8, Iq4Xs::SCALE_U8_PER_TILE_GROUP, 0.0, false);
+    #[doc = "3-bit GGUF `Q3_K` super-block-256 tiled layout (`Q3_K`)."]
+    Q3_K => (Q3K, "q3_k", "Q3_K", Q3K::GROUP_SIZE, Q3K::K_BLOCK, Q3K::K_BLOCK, 16, Q3K::U32_PER_TILE_GROUP, U8, Q3K::SCALE_U8_PER_TILE_GROUP, 0.0, false);
+    #[doc = "3-bit codebook GGUF `IQ3_XXS` super-block-256 tiled layout (`IQ3_XXS`)."]
+    IQ3_XXS => (Iq3Xxs, "iq3_xxs", "IQ3_XXS", Iq3Xxs::GROUP_SIZE, Iq3Xxs::K_BLOCK, Iq3Xxs::K_BLOCK, 16, Iq3Xxs::U32_PER_TILE_GROUP, U8, Iq3Xxs::SCALE_U8_PER_TILE_GROUP, 0.0, false);
+    #[doc = "3-bit codebook GGUF `IQ3_S` super-block-256 tiled layout (`IQ3_S`)."]
+    IQ3_S => (Iq3S, "iq3_s", "IQ3_S", Iq3S::GROUP_SIZE, Iq3S::K_BLOCK, Iq3S::K_BLOCK, 16, Iq3S::U32_PER_TILE_GROUP, U8, Iq3S::SCALE_U8_PER_TILE_GROUP, 0.0, false);
+    #[doc = "2-bit asymmetric GGUF `Q2_K` super-block-256 tiled layout (`Q2_K`)."]
+    Q2_K => (Q2K, "q2_k", "Q2_K", Q2K::GROUP_SIZE, Q2K::K_BLOCK, Q2K::K_BLOCK, 16, Q2K::U32_PER_TILE_GROUP, U8, Q2K::SCALE_U8_PER_TILE_GROUP, 0.0, false);
+    #[doc = "2-bit symmetric GGUF `Q2_0` super-block-256 tiled layout (`Q2_0`)."]
+    Q2_0 => (Q2_0, "q2_0", "Q2_0", Q2_0::GROUP_SIZE, Q2_0::K_BLOCK, Q2_0::K_BLOCK, 16, Q2_0::U32_PER_TILE_GROUP, U8, Q2_0::SCALE_U8_PER_TILE_GROUP, 0.0, false);
+    #[doc = "2-bit codebook GGUF `IQ2_XXS` super-block-256 tiled layout (`IQ2_XXS`)."]
+    IQ2_XXS => (Iq2Xxs, "iq2_xxs", "IQ2_XXS", Iq2Xxs::GROUP_SIZE, Iq2Xxs::K_BLOCK, Iq2Xxs::K_BLOCK, 16, Iq2Xxs::U32_PER_TILE_GROUP, U8, Iq2Xxs::SCALE_U8_PER_TILE_GROUP, 0.0, false);
+    #[doc = "2-bit codebook GGUF `IQ2_XS` super-block-256 tiled layout (`IQ2_XS`)."]
+    IQ2_XS => (Iq2Xs, "iq2_xs", "IQ2_XS", Iq2Xs::GROUP_SIZE, Iq2Xs::K_BLOCK, Iq2Xs::K_BLOCK, 16, Iq2Xs::U32_PER_TILE_GROUP, U8, Iq2Xs::SCALE_U8_PER_TILE_GROUP, 0.0, false);
+    #[doc = "2-bit codebook GGUF `IQ2_S` super-block-256 tiled layout (`IQ2_S`)."]
+    IQ2_S => (Iq2S, "iq2_s", "IQ2_S", Iq2S::GROUP_SIZE, Iq2S::K_BLOCK, Iq2S::K_BLOCK, 16, Iq2S::U32_PER_TILE_GROUP, U8, Iq2S::SCALE_U8_PER_TILE_GROUP, 0.0, false);
 }
 
 impl QuantSpec {
@@ -289,6 +344,8 @@ impl_try_from_u32!(TensorDType, "TensorDType", {
     0 => F16, 1 => F32, 2 => W4A16G128, 3 => Q8_0, 4 => U32,
     5 => W3A16G64, 6 => Nvfp4G16, 7 => Fp8E4M3, 8 => Mxfp4G32, 9 => W4A16G32Asym,
     10 => Mxfp8G32, 11 => Q6K, 12 => Q5K,
+    13 => Iq4Xs, 14 => Q3K, 15 => Iq3Xxs, 16 => Iq3S,
+    17 => Q2K, 18 => Q2_0, 19 => Iq2Xxs, 20 => Iq2Xs, 21 => Iq2S,
 });
 
 /// Attention output gating activation used by Qwen3.8 models.
@@ -326,12 +383,21 @@ pub enum WeightQuant {
     Q6K,
     /// 5-bit GGUF `Q5_K` asymmetric super-block-256 tiled weights (`Q5_K`).
     Q5K,
+    /// 4-bit non-linear GGUF `IQ4_XS` super-block-256 tiled weights (`IQ4_XS`).
+    Iq4Xs,
+    /// 3-bit GGUF `Q3_K` super-block-256 tiled weights (`Q3_K`).
+    Q3K,
+    /// 3-bit codebook GGUF `IQ3_XXS` super-block-256 tiled weights (`IQ3_XXS`).
+    Iq3Xxs,
+    /// 3-bit codebook GGUF `IQ3_S` super-block-256 tiled weights (`IQ3_S`).
+    Iq3S,
 }
 
-impl_quant_spec_delegates!(WeightQuant, "linear weight", "F16, W4A16G128, W4A16G32Asym, Q8_0, Nvfp4G16, Mxfp8G32, Q6K, or Q5K", {
+impl_quant_spec_delegates!(WeightQuant, "linear weight", "F16, W4A16G128, W4A16G32Asym, Q8_0, Nvfp4G16, Mxfp8G32, Q6K, Q5K, Iq4Xs, Q3K, Iq3Xxs, or Iq3S", {
     F16 => (F16, F16), W4A16G128 => (W4A16G128, W4A16_G128), W4A16G32Asym => (W4A16G32Asym, W4A16_G32_ASYM),
     Q8G128 => (Q8_0, Q8_G128), Nvfp4G16 => (Nvfp4G16, NVFP4_G16),
     Mxfp8G32 => (Mxfp8G32, MXFP8_G32), Q6K => (Q6K, Q6_K), Q5K => (Q5K, Q5_K),
+    Iq4Xs => (Iq4Xs, IQ4_XS), Q3K => (Q3K, Q3_K), Iq3Xxs => (Iq3Xxs, IQ3_XXS), Iq3S => (Iq3S, IQ3_S),
 });
 
 /// Routed MoE expert quantization format across all engines.
@@ -348,6 +414,24 @@ pub enum ExpertQuant {
     Nvfp4G16,
     /// 4-bit E2M1 group-32 + UE8M0 scales (`MXFP4_G32`).
     Mxfp4G32,
+    /// 4-bit non-linear GGUF `IQ4_XS` (`4.250 bpw`).
+    Iq4Xs,
+    /// 3-bit GGUF `Q3_K` (`3.4375 bpw`).
+    Q3K,
+    /// 3-bit codebook GGUF `IQ3_XXS` (`3.0625 bpw`).
+    Iq3Xxs,
+    /// 3-bit codebook GGUF `IQ3_S` (`3.4375 bpw`).
+    Iq3S,
+    /// 2-bit asymmetric GGUF `Q2_K` (`2.625 bpw`).
+    Q2K,
+    /// 2-bit symmetric GGUF `Q2_0` (`2.250 bpw`).
+    Q2_0,
+    /// 2-bit codebook GGUF `IQ2_XXS` (`2.0625 bpw`).
+    Iq2Xxs,
+    /// 2-bit codebook GGUF `IQ2_XS` (`2.3125 bpw`).
+    Iq2Xs,
+    /// 2-bit codebook GGUF `IQ2_S` (`2.5625 bpw`).
+    Iq2S,
 }
 
 impl ExpertQuant {
@@ -359,10 +443,13 @@ impl ExpertQuant {
     }
 }
 
-impl_quant_spec_delegates!(ExpertQuant, "MoE expert", "W3A16G64, W4A16G128, W4A16G32Asym, Nvfp4G16, or Mxfp4G32", {
+impl_quant_spec_delegates!(ExpertQuant, "MoE expert", "W3A16G64, W4A16G128, W4A16G32Asym, Nvfp4G16, Mxfp4G32, Iq4Xs, Q3K, Iq3Xxs, Iq3S, Q2K, Q2_0, Iq2Xxs, Iq2Xs, or Iq2S", {
     W3A16G64 => (W3A16G64, W3A16_G64), W4A16G128 => (W4A16G128, W4A16_G128),
     W4A16G32Asym => (W4A16G32Asym, W4A16_G32_ASYM), Nvfp4G16 => (Nvfp4G16, NVFP4_G16),
     Mxfp4G32 => (Mxfp4G32, MXFP4_G32),
+    Iq4Xs => (Iq4Xs, IQ4_XS), Q3K => (Q3K, Q3_K), Iq3Xxs => (Iq3Xxs, IQ3_XXS), Iq3S => (Iq3S, IQ3_S),
+    Q2K => (Q2K, Q2_K), Q2_0 => (Q2_0, Q2_0),
+    Iq2Xxs => (Iq2Xxs, IQ2_XXS), Iq2Xs => (Iq2Xs, IQ2_XS), Iq2S => (Iq2S, IQ2_S),
 });
 
 /// Quantized tiled weight format supported by CPU dense and cold-MoE kernels.
@@ -380,6 +467,24 @@ pub enum MoeWeightFormat {
     Mxfp4G32,
     /// 4-bit E2M1 + per-16 `FP8_E4M3FN` scales + FP32 global scale tiled layout (`NVFP4_G16`).
     Nvfp4G16,
+    /// 4-bit non-linear GGUF `IQ4_XS` (`4.250 bpw`).
+    Iq4Xs,
+    /// 3-bit GGUF `Q3_K` (`3.4375 bpw`).
+    Q3K,
+    /// 3-bit codebook GGUF `IQ3_XXS` (`3.0625 bpw`).
+    Iq3Xxs,
+    /// 3-bit codebook GGUF `IQ3_S` (`3.4375 bpw`).
+    Iq3S,
+    /// 2-bit asymmetric GGUF `Q2_K` (`2.625 bpw`).
+    Q2K,
+    /// 2-bit symmetric GGUF `Q2_0` (`2.250 bpw`).
+    Q2_0,
+    /// 2-bit codebook GGUF `IQ2_XXS` (`2.0625 bpw`).
+    Iq2Xxs,
+    /// 2-bit codebook GGUF `IQ2_XS` (`2.3125 bpw`).
+    Iq2Xs,
+    /// 2-bit codebook GGUF `IQ2_S` (`2.5625 bpw`).
+    Iq2S,
 }
 
 macro_rules! delegate_moe_spec {
@@ -408,10 +513,13 @@ impl MoeWeightFormat {
     }
 }
 
-impl_quant_spec_delegates!(MoeWeightFormat, "quantized weight", "W4A16G128, W4A16G32Asym, W3A16G64, Q8_0, Mxfp4G32, or Nvfp4G16", {
+impl_quant_spec_delegates!(MoeWeightFormat, "quantized weight", "W4A16G128, W4A16G32Asym, W3A16G64, Q8_0, Mxfp4G32, Nvfp4G16, Iq4Xs, Q3K, Iq3Xxs, Iq3S, Q2K, Q2_0, Iq2Xxs, Iq2Xs, or Iq2S", {
     W4A16G128 => (W4A16G128, W4A16_G128), W4A16G32Asym => (W4A16G32Asym, W4A16_G32_ASYM),
     W3A16G64 => (W3A16G64, W3A16_G64), Q8G128 => (Q8_0, Q8_G128),
     Mxfp4G32 => (Mxfp4G32, MXFP4_G32), Nvfp4G16 => (Nvfp4G16, NVFP4_G16),
+    Iq4Xs => (Iq4Xs, IQ4_XS), Q3K => (Q3K, Q3_K), Iq3Xxs => (Iq3Xxs, IQ3_XXS), Iq3S => (Iq3S, IQ3_S),
+    Q2K => (Q2K, Q2_K), Q2_0 => (Q2_0, Q2_0),
+    Iq2Xxs => (Iq2Xxs, IQ2_XXS), Iq2Xs => (Iq2Xs, IQ2_XS), Iq2S => (Iq2S, IQ2_S),
 });
 
 /// Vendor-agnostic semantic memory access class for GPU buffer allocation and cache residency.

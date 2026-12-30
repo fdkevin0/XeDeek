@@ -91,6 +91,9 @@ pub struct HfDirManifest {
     pub gu_dtype: TensorDType,
     /// Effective routed MoE down packed dtype (or `W4A16G128` for dense models).
     pub dn_dtype: TensorDType,
+    /// Optional per-layer routed MoE `(gate_up_dtype, down_dtype)` overrides for mixed-format
+    /// GGUF RCO checkpoints (`empty` means uniform `(gu_dtype, dn_dtype)` across all layers).
+    pub layer_moe_quants: Vec<(TensorDType, TensorDType)>,
     /// Blockwise FP8 scale granularity (`(block_rows, block_cols)`), defaulting to `(128, 128)`.
     pub fp8_block_size: (usize, usize),
     /// Layer tensor prefix (`"model.language_model.layers."`, `"model.layers."`, or `"model.llm.layers."`).
@@ -118,6 +121,15 @@ pub struct HfDirManifest {
 }
 
 impl HfDirManifest {
+    /// Returns the effective `(gate_up_dtype, down_dtype)` for routed MoE `layer`.
+    #[must_use]
+    pub fn moe_layer_dtypes(&self, layer: usize) -> (TensorDType, TensorDType) {
+        self.layer_moe_quants
+            .get(layer)
+            .copied()
+            .unwrap_or((self.gu_dtype, self.dn_dtype))
+    }
+
     pub(crate) fn draft_base(
         hf_dir: &Path,
         config: &ModelConfig,
@@ -137,6 +149,7 @@ impl HfDirManifest {
             lm_head_dtype: TensorDType::W4A16G128,
             gu_dtype: TensorDType::W4A16G128,
             dn_dtype: TensorDType::W4A16G128,
+            layer_moe_quants: Vec::new(),
             fp8_block_size: (128, 128),
             layer_prefix,
             has_vision: false,

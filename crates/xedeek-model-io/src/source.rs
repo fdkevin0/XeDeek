@@ -6,13 +6,15 @@ use std::path::Path;
 use half::f16;
 use xedeek_core::TensorDType;
 
-use crate::config_parse::{inspect_hf_dir, HfDirManifest};
+use crate::config_parse::draft_parse::load_pruned_draft_vocab_map;
+use crate::config_parse::parse_fp8_block_size;
+pub use crate::config_parse::{inspect_gguf, inspect_model_path};
 use crate::gguf::config::{
-    parse_gguf_arch_meta, probe_gguf_flash_next_extras, GgufArchMeta, GGUF_VIRTUAL_LAYER_PREFIX,
+    parse_gguf_arch_meta, probe_gguf_mtp_dhc, GgufArchMeta, GgufMtpDhcTriple,
 };
 use crate::gguf::dequant::{
-    dequantize_ggml_rows_to_f32, stream_gguf_moe_experts, stream_gguf_mxfp4_experts_layer,
-    stream_gguf_tensor_to_f16_bytes, W3G64Packer, W4G32AsymPacker,
+    dequantize_ggml_rows_to_f32, stream_gguf_moe_experts_per_layer,
+    stream_gguf_mxfp4_experts_layer, stream_gguf_tensor_to_f16_bytes,
 };
 use crate::gguf::mla_gdn::{
     load_gguf_conv1d_tap_major_f32, load_gguf_deinterleaved_q_gate, load_gguf_gdn_a_log_f32,
@@ -24,20 +26,19 @@ use crate::gguf::resolve::{
     load_gguf_linear_with_target, load_gguf_norm_f32, load_gguf_tensor_f16_bytes,
     probe_gguf_gate_up_dtype, probe_gguf_linear_dtype, probe_gguf_qkv_dtype,
 };
-use crate::gguf::{
-    compute_gguf_fingerprint, is_gguf_model_path, resolve_gguf_shards, GgmlType, GgufLoader,
-};
+use crate::gguf::{is_gguf_model_path, resolve_gguf_shards, GgmlType, GgufLoader};
 use crate::load::{
-    load_conv1d_tap_major_f32, load_deinterleaved_q_gate_inner, load_dynamic_hc,
-    load_fused_gate_up, load_fused_qkv, load_linear, load_mla_kv_b_proj, load_moe_experts_layer,
-    load_norm_f32, load_ple_meta, load_tensor_f16_bytes, probe_expert_dtypes, probe_gate_up_dtype,
-    probe_linear_dtype, probe_qkv_dtype, MlaKvBProjPacked, PackedExpertBank, PackedLinear,
+    extract_pruned_lm_head_from_safetensors, load_conv1d_tap_major_f32,
+    load_deinterleaved_q_gate_inner, load_dynamic_hc, load_fused_gate_up, load_fused_qkv,
+    load_linear, load_mla_kv_b_proj, load_moe_experts_layer, load_norm_f32, load_ple_meta,
+    load_tensor_f16_bytes, probe_expert_dtypes, probe_gate_up_dtype, probe_linear_dtype,
+    probe_qkv_dtype, MlaKvBProjPacked, PackedExpertBank, PackedLinear,
 };
 use crate::mxfp4::{
     load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,
     load_mxfp4_experts_layer, PackedMxfp4Experts,
 };
-use crate::prequant::{loader_has_nvfp4, loader_has_prequant, MoeQuantMode, PreQuantFormat};
+use crate::prequant::{loader_has_nvfp4, loader_has_prequant, MoeQuantMode};
 use crate::quant_ext::{
     bf16_bytes_to_f32, dequantize_nvfp4_e2m1, fp8_e4m3fn_lut, pack_ple_q8_table,
     pack_ple_w4a16_table, DynamicHcPacked, HfPleDtype, HfPleMeta, PleMetaPacked, PleRamQuant,
@@ -121,47 +122,52 @@ pub fn is_supported_model_path(path: &Path) -> bool {
         && SafetensorsLoader::open(path).is_ok()
 }
 
-/// Builds a Pass-1 [`HfDirManifest`] for an open [`GgufLoader`] (`< 5 ms`, zero weight reads).
-pub fn inspect_gguf(gguf: &GgufLoader, model_path: &Path) -> Result<HfDirManifest, HfError> {
-    let meta = parse_gguf_arch_meta(gguf)?;
-    let extras = probe_gguf_flash_next_extras(gguf, &meta)?;
-    let fingerprint = compute_gguf_fingerprint(gguf.shard_paths())?;
-    let has_real_ple = extras.ple_meta.is_some();
-    Ok(HfDirManifest {
-        model_dir: model_path.to_path_buf(),
-        config: meta.config,
-        family: meta.config.family,
-        draft_family: None,
-        dflash2: None,
-        prequant: PreQuantFormat::None,
-        moe_quant: meta.moe_quant,
-        lm_head_dtype: meta.lm_head_dtype,
-        gu_dtype: meta.gu_dtype,
-        dn_dtype: meta.dn_dtype,
-        fp8_block_size: (128, 128),
-        layer_prefix: GGUF_VIRTUAL_LAYER_PREFIX.to_owned(),
-        has_vision: false,
-        has_embedded_mtp: extras.has_embedded_mtp,
-        has_real_ple,
-        ple_meta: extras.ple_meta,
-        layer_dhc: extras.layer_dhc,
-        layer_mlp_dhc: extras.layer_mlp_dhc,
-        final_dhc: extras.final_dhc,
-        total_safetensors_bytes: gguf.total_bytes(),
-        draft_reserve_bytes: 0,
-        fingerprint,
-    })
+/// Extracts pruned `lm_head` rows directly from a local Safetensors or GGUF target checkpoint.
+pub fn extract_pruned_lm_head_from_hf(
+    target_hf_dir: impl AsRef<Path>,
+    row_ids: &[u32],
+    fp8_block: (usize, usize),
+) -> Result<PackedLinear, HfError> {
+    let target_path = target_hf_dir.as_ref();
+    if is_gguf_model_path(target_path) {
+        let gguf = GgufLoader::open(target_path)?;
+        let meta = parse_gguf_arch_meta(&gguf)?;
+        return crate::gguf::resolve::extract_pruned_gguf_lm_head(&gguf, &meta, row_ids);
+    }
+    extract_pruned_lm_head_from_safetensors(target_path, row_ids, fp8_block)
 }
 
-/// Pass-1 metadata inspector (`< 5 ms`, zero weight payload reads) dispatching cleanly between
-/// single/split GGUF checkpoints and HuggingFace/Mistral Safetensors directories.
-pub fn inspect_model_path(path: &Path) -> Result<HfDirManifest, HfError> {
-    if is_gguf_model_path(path) {
-        let gguf = GgufLoader::open(path)?;
-        inspect_gguf(&gguf, path)
-    } else {
-        inspect_hf_dir(path)
-    }
+/// Pruned draft LM head weights and `draft_id -> target_id` mapping table.
+#[derive(Debug, Clone)]
+pub struct PrunedDraftLmHead {
+    /// Packed pruned LM head linear weights (`[draft_vocab, hidden]`).
+    pub linear: PackedLinear,
+    /// Strictly increasing target vocabulary IDs (`len == draft_vocab`).
+    pub draft_to_target: Vec<u32>,
+}
+
+/// Extracts a pruned draft LM head directly from `target_dir`'s `lm_head` / `embed_tokens`
+/// when a drafter checkpoint omits its own `lm_head`.
+pub fn load_pruned_draft_lm_head_for_dirs(
+    draft_dir: &Path,
+    target_dir: &Path,
+    full_vocab: usize,
+    pruned_vocab: usize,
+) -> Result<Option<PrunedDraftLmHead>, HfError> {
+    let Some(draft_to_target) =
+        load_pruned_draft_vocab_map(draft_dir, target_dir, full_vocab, pruned_vocab)?
+    else {
+        return Ok(None);
+    };
+    let fp8_block = std::fs::read_to_string(target_dir.join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .map_or((128, 128), |v| parse_fp8_block_size(&v));
+    let linear = extract_pruned_lm_head_from_hf(target_dir, &draft_to_target, fp8_block)?;
+    Ok(Some(PrunedDraftLmHead {
+        linear,
+        draft_to_target,
+    }))
 }
 
 /// Unified checkpoint weight source (`Safetensors(SafetensorsLoader)` | `Gguf(GgufLoader, Box<GgufArchMeta>)`).
@@ -296,7 +302,7 @@ impl CheckpointSource {
         }
     }
 
-    /// Pass-1 probe returning unified `(gate_up_dtype, down_dtype)` for MoE routed experts.
+    /// Pass-1 probe returning per-layer `(gate_up_dtype, down_dtype)` for MoE routed experts.
     pub fn probe_expert_dtypes(
         &self,
         layer_prefix: &str,
@@ -305,7 +311,27 @@ impl CheckpointSource {
     ) -> Result<(TensorDType, TensorDType), HfError> {
         match self {
             Self::Safetensors(l) => Ok(probe_expert_dtypes(l, layer_prefix, layer, moe_quant)),
-            Self::Gguf(_, meta) => Ok((meta.gu_dtype, meta.dn_dtype)),
+            Self::Gguf(_, meta) => {
+                if layer_prefix == "mtp.layers." {
+                    Ok(meta
+                        .mtp_moe_quants
+                        .unwrap_or((meta.gu_dtype, meta.dn_dtype)))
+                } else {
+                    Ok(meta
+                        .layer_moe_quants
+                        .get(layer)
+                        .copied()
+                        .unwrap_or((meta.gu_dtype, meta.dn_dtype)))
+                }
+            }
+        }
+    }
+
+    /// Pass-1 probe returning `(attn_dhc, mlp_dhc, head_dhc)` for embedded GGUF MTP (`None` on Safetensors).
+    pub fn probe_gguf_mtp_dhc(&self) -> Result<Option<GgufMtpDhcTriple>, HfError> {
+        match self {
+            Self::Safetensors(_) => Ok(None),
+            Self::Gguf(g, meta) => Ok(Some(probe_gguf_mtp_dhc(g, meta)?)),
         }
     }
 
@@ -533,19 +559,32 @@ impl CheckpointSource {
                 moe_quant,
                 fp8_block,
             ),
-            Self::Gguf(g, meta) => match meta.moe_quant {
-                MoeQuantMode::W3a16G64 => {
-                    stream_gguf_moe_experts(g, layer, num_experts, moe_inter, hidden, W3G64Packer)
-                }
-                _ => stream_gguf_moe_experts(
+            Self::Gguf(g, meta) => {
+                let (gguf_layer, (gu_dt, dn_dt)) = if layer_prefix == "mtp.layers." {
+                    (
+                        meta.config.num_hidden_layers as usize + layer,
+                        meta.mtp_moe_quants
+                            .unwrap_or((meta.gu_dtype, meta.dn_dtype)),
+                    )
+                } else {
+                    (
+                        layer,
+                        meta.layer_moe_quants
+                            .get(layer)
+                            .copied()
+                            .unwrap_or((meta.gu_dtype, meta.dn_dtype)),
+                    )
+                };
+                stream_gguf_moe_experts_per_layer(
                     g,
-                    layer,
+                    gguf_layer,
                     num_experts,
                     moe_inter,
                     hidden,
-                    W4G32AsymPacker,
-                ),
-            },
+                    gu_dt,
+                    dn_dt,
+                )
+            }
         }
     }
 

@@ -11,12 +11,14 @@ use crate::grouped::{eval_grouped_core, GroupList, GroupedEvalReq};
 use crate::kv_flash::{
     eval_cold_kv_flash_decode_core, ColdKvFlashResult, KvPageSelection, PagedKvPagesView,
 };
+use crate::lowbit_gguf::{eval_lowbit_moe_core, eval_lowbit_moe_single};
 use crate::mxfp4_relu2::{eval_mxfp4_relu2_core, eval_mxfp4_relu2_single, Mxfp4EvalReq};
 use crate::nvfp4_avx512::{eval_nvfp4_core, eval_nvfp4_single, Nvfp4EvalReq};
 use crate::scratch::{check_y_out_f16, ScratchBuffers};
 use crate::types::{
     resolve_cpu_moe_isa_for, CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuIsa,
-    MoeWeightFormat, Mxfp4Relu2ExpertView, Mxfp4Relu2Group, Nvfp4ExpertGroup, Nvfp4ExpertView,
+    LowBitExpertGroup, LowBitExpertView, MoeWeightFormat, Mxfp4Relu2ExpertView, Mxfp4Relu2Group,
+    Nvfp4ExpertGroup, Nvfp4ExpertView,
 };
 use xedeek_sys::{pin_current_thread, SpinPool};
 
@@ -209,6 +211,66 @@ impl CpuMoeEngine {
                 hidden,
                 inter,
             },
+            y_out_f16,
+        )
+    }
+
+    /// Evaluates `M=1` cold low-bit (or mixed-layer RCO) SwiGLU experts into FP16 `y_out_f16`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public zero-allocation slice ABI for M=1 low-bit cold experts"
+    )]
+    pub fn eval_lowbit_experts_f16(
+        &self,
+        gu_fmt: MoeWeightFormat,
+        dn_fmt: MoeWeightFormat,
+        x_f16: &[u16],
+        experts: &[LowBitExpertView<'_>],
+        route_weights: &[f32],
+        dims_and_caps: (usize, usize, f32, f32),
+        y_out_f16: &mut [u16],
+    ) -> Result<(), CpuMoeError> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let EngineState { pool, scratch } = &mut *st;
+        eval_lowbit_moe_single(
+            pool,
+            scratch,
+            self.active_isa(),
+            (gu_fmt, dn_fmt),
+            x_f16,
+            (experts, route_weights),
+            dims_and_caps,
+            y_out_f16,
+        )
+    }
+
+    /// Evaluates grouped arbitrary-`M` cold low-bit SwiGLU experts into FP16 `y_out_f16`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public zero-allocation slice ABI for grouped low-bit cold experts"
+    )]
+    pub fn eval_lowbit_experts_grouped_f16(
+        &self,
+        gu_fmt: MoeWeightFormat,
+        dn_fmt: MoeWeightFormat,
+        x_f16: &[u16],
+        num_tokens: usize,
+        groups: &[LowBitExpertGroup<'_>],
+        dims: (usize, usize),
+        caps: (f32, f32),
+        y_out_f16: &mut [u16],
+    ) -> Result<(), CpuMoeError> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let EngineState { pool, scratch } = &mut *st;
+        eval_lowbit_moe_core(
+            pool,
+            scratch,
+            self.active_isa(),
+            (gu_fmt, dn_fmt),
+            x_f16,
+            (num_tokens, dims.0, dims.1),
+            caps,
+            groups,
             y_out_f16,
         )
     }

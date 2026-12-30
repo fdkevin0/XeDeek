@@ -79,9 +79,18 @@ pub fn resolve_cpu_moe_isa_for(fmt: MoeWeightFormat) -> CpuIsa {
     let choice = match fmt {
         MoeWeightFormat::W4A16G128 | MoeWeightFormat::W4A16G32Asym => policy.w4a16,
         MoeWeightFormat::W3A16G64 => policy.w3a16,
-        MoeWeightFormat::Q8G128 | MoeWeightFormat::Mxfp4G32 | MoeWeightFormat::Nvfp4G16 => {
-            CpuIsaChoice::Auto
-        }
+        MoeWeightFormat::Q8G128
+        | MoeWeightFormat::Mxfp4G32
+        | MoeWeightFormat::Nvfp4G16
+        | MoeWeightFormat::Iq4Xs
+        | MoeWeightFormat::Q3K
+        | MoeWeightFormat::Iq3Xxs
+        | MoeWeightFormat::Iq3S
+        | MoeWeightFormat::Q2K
+        | MoeWeightFormat::Q2_0
+        | MoeWeightFormat::Iq2Xxs
+        | MoeWeightFormat::Iq2Xs
+        | MoeWeightFormat::Iq2S => CpuIsaChoice::Auto,
     };
     choice.resolve()
 }
@@ -286,6 +295,67 @@ impl Nvfp4ExpertView<'_> {
 pub struct Nvfp4ExpertGroup<'a> {
     /// Borrowed `NVFP4_G16` expert weights.
     pub expert: Nvfp4ExpertView<'a>,
+    /// Token indices into `x_f16[num_tokens, hidden]` and `y_out_f16[num_tokens, hidden]`.
+    pub token_indices: &'a [usize],
+    /// Routing weights aligned with `token_indices`.
+    pub route_weights: &'a [f32],
+}
+
+/// Non-owning borrowed view of one low-bit (or mixed-layer RCO) SwiGLU expert in host RAM.
+#[derive(Debug, Clone, Copy)]
+pub struct LowBitExpertView<'a> {
+    /// Tile-interleaved `[2 * inter, hidden]` `gate_up` quantized `u32` words.
+    pub gate_up_qw: &'a [u32],
+    /// Tile-interleaved `[2 * inter, hidden]` `gate_up` raw scale bytes.
+    pub gate_up_sc: &'a [u8],
+    /// Standard `[hidden, inter]` `down` quantized `u32` words.
+    pub down_qw: &'a [u32],
+    /// Standard `[hidden, inter]` `down` raw scale bytes.
+    pub down_sc: &'a [u8],
+}
+
+impl LowBitExpertView<'_> {
+    /// Validates all backing slice lengths against `(gu_fmt, dn_fmt, hidden, inter)`.
+    pub fn validate(
+        &self,
+        gu_fmt: MoeWeightFormat,
+        dn_fmt: MoeWeightFormat,
+        hidden: usize,
+        inter: usize,
+    ) -> Result<(), CpuMoeError> {
+        let two_inter = inter
+            .checked_mul(2)
+            .ok_or(CpuMoeError::InvalidArgument("2 * inter overflow"))?;
+        check_expert_slices([
+            (
+                "gate_up_qw",
+                gu_fmt.qweight_u32_count(two_inter, hidden),
+                self.gate_up_qw.len(),
+            ),
+            (
+                "gate_up_sc",
+                gu_fmt.scale_byte_count(two_inter, hidden),
+                self.gate_up_sc.len(),
+            ),
+            (
+                "down_qw",
+                dn_fmt.qweight_u32_count(hidden, inter),
+                self.down_qw.len(),
+            ),
+            (
+                "down_sc",
+                dn_fmt.scale_byte_count(hidden, inter),
+                self.down_sc.len(),
+            ),
+        ])
+    }
+}
+
+/// One unique cold low-bit SwiGLU expert grouped across arbitrary tokens (`M >= 1`).
+#[derive(Debug, Clone, Copy)]
+pub struct LowBitExpertGroup<'a> {
+    /// Borrowed expert weights.
+    pub expert: LowBitExpertView<'a>,
     /// Token indices into `x_f16[num_tokens, hidden]` and `y_out_f16[num_tokens, hidden]`.
     pub token_indices: &'a [usize],
     /// Routing weights aligned with `token_indices`.

@@ -5,10 +5,10 @@ use rayon::prelude::*;
 use xedeek_core::TensorDType;
 
 use super::config::GgufArchMeta;
-use super::dequant::dequantize_ggml_rows_to_f32;
+use super::dequant::{dequantize_ggml_rows_to_f32, ColMap};
 use super::resolve::{
-    load_gguf_norm_f32, resolve_gguf_tensor_slice, split_layer_key, stream_resolved_slice,
-    ResolvedGgufSlice,
+    load_gguf_norm_f32, resolve_gguf_tensor_slice, split_layer_key, split_layer_key_for_meta,
+    stream_resolved_slice, ResolvedGgufSlice,
 };
 use super::{GgufLoader, GgufValue};
 use crate::load::{
@@ -46,7 +46,7 @@ pub fn load_gguf_deinterleaved_q_gate(
     })?;
     // `minicpm5_moe` GGUF pre-splits `attn_q.weight` [q_dim, hidden] and `attn_gate.weight` [q_dim, hidden].
     if n_heads > 0 && head_dim > 0 && slice.rows == q_rows && info.cols == hidden {
-        if let Some((l, _)) = split_layer_key(name) {
+        if let Some((l, _)) = split_layer_key_for_meta(name, meta) {
             let gate_name = format!("blk.{l}.attn_gate.weight");
             if gguf.has_tensor(&gate_name) {
                 let ginfo = gguf.tensor_info(&gate_name)?;
@@ -61,6 +61,7 @@ pub fn load_gguf_deinterleaved_q_gate(
                     row_off: 0,
                     rows: q_rows,
                     is_qk: false,
+                    col_map: ColMap::Identity,
                 };
                 let (q_res, g_res) = rayon::join(
                     || stream_resolved_slice(gguf, meta, &slice, q_rows, None, target_q),
@@ -91,12 +92,14 @@ pub fn load_gguf_deinterleaved_q_gate(
                 row_off: q_off,
                 rows: head_dim,
                 is_qk: true,
+                col_map: ColMap::Identity,
             };
             let g_slice = ResolvedGgufSlice {
                 name: slice.name.clone(),
                 row_off: q_off + head_dim,
                 rows: head_dim,
                 is_qk: false,
+                col_map: ColMap::Identity,
             };
             let q_h = stream_resolved_slice(gguf, meta, &q_slice, head_dim, None, target_q)?;
             let g_h = stream_resolved_slice(gguf, meta, &g_slice, head_dim, None, target_gate)?;

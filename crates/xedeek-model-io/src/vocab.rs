@@ -160,6 +160,66 @@ enum PrunePlan {
     SplitBpe,
 }
 
+/// Builds a deterministic pruned vocabulary map directly from GGUF `tokenizer.ggml.tokens`.
+pub fn build_pruned_vocab_map_from_gguf_tokens(
+    tokens: &[String],
+    pruned_vocab_size: usize,
+    vocab_size: usize,
+    cjk_ratio: f64,
+    extra_pinned: &[u32],
+) -> Result<Vec<u32>, HfError> {
+    if pruned_vocab_size == 0
+        || pruned_vocab_size > vocab_size
+        || !pruned_vocab_size.is_multiple_of(W4A16G128Spec::TILE_N)
+    {
+        return Err(HfError::InvalidInput(format!(
+            "invalid GGUF pruned_vocab_size={pruned_vocab_size} for vocab_size={vocab_size}"
+        )));
+    }
+    if pruned_vocab_size == vocab_size {
+        return Ok((0..vocab_size as u32).collect());
+    }
+    let mut selected: BTreeSet<u32> = (0..vocab_size.min(256) as u32).collect();
+    selected.extend(
+        extra_pinned
+            .iter()
+            .copied()
+            .filter(|&tid| (tid as usize) < vocab_size),
+    );
+    let remaining = pruned_vocab_size.saturating_sub(selected.len());
+    let cjk_quota = ((remaining as f64) * cjk_ratio).round_ties_even() as usize;
+    let next_tid = fill_prefix_ids(
+        &mut selected,
+        remaining.saturating_sub(cjk_quota),
+        0,
+        vocab_size,
+        pruned_vocab_size,
+    )?;
+    if cjk_quota > 0 {
+        let entries: Vec<(u32, &str)> = tokens
+            .iter()
+            .take(vocab_size)
+            .enumerate()
+            .map(|(i, s)| (i as u32, s.as_str()))
+            .collect();
+        let c2b = build_bpe_char_to_byte();
+        let _ = select_matching(&mut selected, &entries, cjk_quota, |tok| {
+            is_cjk_text(&decode_bpe_token(tok, &c2b))
+        });
+    }
+    let shortfall = pruned_vocab_size.saturating_sub(selected.len());
+    if shortfall > 0 {
+        fill_prefix_ids(
+            &mut selected,
+            shortfall,
+            next_tid,
+            vocab_size,
+            pruned_vocab_size,
+        )?;
+    }
+    Ok(selected.into_iter().collect())
+}
+
 fn fill_prefix_ids(
     selected: &mut BTreeSet<u32>,
     count: usize,

@@ -9,6 +9,7 @@ mod core_ops;
 mod dense_quant;
 mod dhc_gdn_gqa;
 mod harness;
+mod lowbit;
 mod moe_hc_router;
 mod nvfp4_swa_mla;
 mod refs;

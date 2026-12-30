@@ -62,7 +62,8 @@ fn unpack_packed_linear(packed: PackedLinear, owner: &str) -> Result<UnpackedLin
         PackedLinear::F16 { .. }
         | PackedLinear::Mxfp8 { .. }
         | PackedLinear::Q6k { .. }
-        | PackedLinear::Q5k { .. } => {
+        | PackedLinear::Q5k { .. }
+        | PackedLinear::LowBit { .. } => {
             return Err(EngineError::InvalidInput(format!(
                 "{owner} does not support host-offloaded {:?}",
                 packed.dtype()

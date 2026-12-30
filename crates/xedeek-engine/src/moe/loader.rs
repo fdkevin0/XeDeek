@@ -5,9 +5,10 @@ use std::path::Path;
 
 use bytemuck::cast_slice;
 use xedeek_core::ModelConfig;
+use xedeek_cpu::CpuMoeEngine;
 use xedeek_gpu::{
     ComputeSink, DeviceArena, DeviceBuffer, Event, EventPool, ImmediateList, KernelCatalog,
-    L0Context, L0Runtime, PinnedHostBuffer,
+    L0Context, L0Runtime, MiscKernels, PinnedHostBuffer,
 };
 use xedeek_model_io::PackedExpertBank;
 
@@ -21,8 +22,8 @@ use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::EngineError;
 
 use super::cold::{
-    populate_slot_table, ExpertSwapPayload, HostColdLayerSource, HostLayerColdExperts,
-    HotExpertSlices, INDIRECT_SLOT,
+    populate_slot_table, run_cold_eval_upload, ColdEvalWork, ColdMoeSpec, ExpertSwapPayload,
+    HostColdLayerSource, HostLayerColdExperts, HotExpertSlices, INDIRECT_SLOT,
 };
 use super::kernels::{
     dispatch_grouped_moe_pair, dispatch_m1_moe_pair, GroupedMoeDispatch, GroupedMoeIo,
@@ -241,12 +242,7 @@ fn upload_initial_hot_experts(
     (gu_bank, dn_bank): (&PackedExpertBank, &PackedExpertBank),
     lens: ExpertByteLens,
 ) -> Result<(), EngineError> {
-    let bank_e = match gu_bank {
-        PackedExpertBank::W4a16 { num_experts, .. }
-        | PackedExpertBank::W4a16G32Asym { num_experts, .. }
-        | PackedExpertBank::W3a16 { num_experts, .. }
-        | PackedExpertBank::Nvfp4 { num_experts, .. } => *num_experts,
-    };
+    let bank_e = gu_bank.num_experts();
     let planes = [
         gu_bank.qweight_bytes(),
         gu_bank.scale_bytes(),
@@ -782,4 +778,71 @@ pub(crate) fn dispatch_resident_moe_step<S: ComputeSink + ?Sized>(
     let d = cfg.grouped_dispatch(s.hot, bufs.biases, (meta, s.grouped_io(), s.m));
     dispatch_grouped_moe_pair(cat, sink, &d, None)?;
     Ok(true)
+}
+
+/// Queue and residency-commit policy for [`super::MoeExecutor::submit_swap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwapExecMode {
+    PromptFill,
+    DecodeCompute,
+    VerifyCopy,
+    DeferredCopy {
+        wait_hot_moe: bool,
+        emit_barrier: bool,
+    },
+}
+
+pub(crate) fn route_slices<'a>(
+    ids: &'a PinnedHostBuffer,
+    wts: &'a PinnedHostBuffer,
+    n: usize,
+) -> (&'a [i32], &'a [f32]) {
+    (
+        cast_slice(&ids.as_bytes()[..n * 4]),
+        cast_slice(&wts.as_bytes()[..n * 4]),
+    )
+}
+
+pub(crate) fn dev_addr(opt: Option<&DeviceBuffer>, name: &str) -> Result<u64, EngineError> {
+    opt.map(DeviceBuffer::device_addr)
+        .ok_or_else(|| EngineError::Runtime(format!("missing {name}")))
+}
+
+pub(crate) fn run_cold_work(
+    (cpu, h_x, h_y): (&CpuMoeEngine, &PinnedHostBuffer, &mut PinnedHostBuffer),
+    owned: &OwnedLayerExperts,
+    (lens, spec): (ExpertByteLens, ColdMoeSpec),
+    work: ColdEvalWork<'_>,
+    d_dst: DevSlice,
+    (check_hot, accum_res): (Option<&Event>, Option<DevSlice>),
+    gpu: &mut MoeGpuCtx<'_>,
+) -> Result<(std::time::Duration, bool), EngineError> {
+    let m = match &work {
+        ColdEvalWork::M1(_) => 1,
+        ColdEvalWork::Batch { m, .. } | ColdEvalWork::Prefill { m, .. } => *m,
+    };
+    let (src, list) = (owned.source(lens), gpu.runtime.compute()?);
+    let out = run_cold_eval_upload(
+        cpu,
+        h_x,
+        h_y,
+        check_hot,
+        (gpu.ws_arena, list, d_dst),
+        &src,
+        spec,
+        work,
+    )?;
+    if let Some(d_res) = accum_res {
+        let (mut scope, n) = (gpu.ws_arena.disjoint_scope(), m * spec.hidden);
+        MiscKernels::new(gpu.catalog).residual_add_f16_inplace(
+            list,
+            d_res.borrow_mut::<u16>(&mut scope, n)?,
+            d_dst.borrow_ref::<u16>(&mut scope, n)?,
+            m as i32,
+            spec.hidden as i32,
+            None,
+            &[],
+        )?;
+    }
+    Ok(out)
 }

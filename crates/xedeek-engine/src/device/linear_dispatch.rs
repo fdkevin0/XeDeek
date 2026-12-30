@@ -10,7 +10,8 @@ pub use xedeek_core::WeightQuant;
 use xedeek_gpu::{
     ComputeSink, DenseQuantFormat, DenseQuantGateUpArgs, DenseQuantKernels, DenseQuantLinearArgs,
     DevBufMut, DevBufRef, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Error,
-    L0Result, TypedQ8LinearArgs, TypedResidual, TypedW4a16LinearArgs,
+    L0Result, LowBitDenseFormat, LowBitKernels, TypedQ8LinearArgs, TypedResidual,
+    TypedW4a16LinearArgs,
 };
 use xedeek_model_io::PackedLinear;
 
@@ -123,6 +124,13 @@ impl<'a> LinearWeightRef<'a> {
                 qweight: w.as_typed_ref::<u8>(weight_arena, quant.qweight_bytes(n, k))?,
                 scales: s.as_typed_ref::<u8>(weight_arena, quant.scale_bytes(n, k))?,
             },
+            WeightQuant::Iq4Xs | WeightQuant::Q3K | WeightQuant::Iq3Xxs | WeightQuant::Iq3S => {
+                LinearWeightData::LowBit {
+                    quant,
+                    qweight: w.as_typed_ref::<u8>(weight_arena, quant.qweight_bytes(n, k))?,
+                    scales: s.as_typed_ref::<u8>(weight_arena, quant.scale_bytes(n, k))?,
+                }
+            }
         };
         Ok(Self {
             data,
@@ -185,6 +193,13 @@ impl<'a> LinearWeightRef<'a> {
                 qweight: w.typed_subslice_ref::<u8>(0, quant.qweight_bytes(n, k))?,
                 scales: req_s()?.typed_subslice_ref::<u8>(0, quant.scale_bytes(n, k))?,
             },
+            WeightQuant::Iq4Xs | WeightQuant::Q3K | WeightQuant::Iq3Xxs | WeightQuant::Iq3S => {
+                LinearWeightData::LowBit {
+                    quant,
+                    qweight: w.typed_subslice_ref::<u8>(0, quant.qweight_bytes(n, k))?,
+                    scales: req_s()?.typed_subslice_ref::<u8>(0, quant.scale_bytes(n, k))?,
+                }
+            }
         };
         Ok(Self {
             data,
@@ -206,6 +221,7 @@ impl<'a> LinearWeightRef<'a> {
             LinearWeightData::Mxfp8G32 { .. } => WeightQuant::Mxfp8G32,
             LinearWeightData::Q6K { .. } => WeightQuant::Q6K,
             LinearWeightData::Q5K { .. } => WeightQuant::Q5K,
+            LinearWeightData::LowBit { quant, .. } => quant,
         }
     }
 
@@ -221,7 +237,8 @@ impl<'a> LinearWeightRef<'a> {
             | LinearWeightData::Nvfp4G16 { qweight, .. }
             | LinearWeightData::Mxfp8G32 { qweight, .. }
             | LinearWeightData::Q6K { qweight, .. }
-            | LinearWeightData::Q5K { qweight, .. } => qweight.device_addr(),
+            | LinearWeightData::Q5K { qweight, .. }
+            | LinearWeightData::LowBit { qweight, .. } => qweight.device_addr(),
         }
     }
 
@@ -237,7 +254,8 @@ impl<'a> LinearWeightRef<'a> {
             | LinearWeightData::Nvfp4G16 { scales, .. }
             | LinearWeightData::Mxfp8G32 { scales, .. }
             | LinearWeightData::Q6K { scales, .. }
-            | LinearWeightData::Q5K { scales, .. } => scales.device_addr(),
+            | LinearWeightData::Q5K { scales, .. }
+            | LinearWeightData::LowBit { scales, .. } => scales.device_addr(),
         }
     }
 
@@ -359,7 +377,10 @@ impl<'a> LinearWeightRef<'a> {
             ),
             LinearWeightData::Mxfp8G32 { qweight, scales }
             | LinearWeightData::Q6K { qweight, scales }
-            | LinearWeightData::Q5K { qweight, scales } => dispatch_dense_quant_linear(
+            | LinearWeightData::Q5K { qweight, scales }
+            | LinearWeightData::LowBit {
+                qweight, scales, ..
+            } => dispatch_dense_quant_linear(
                 catalog,
                 sink,
                 self.quant(),
@@ -383,25 +404,23 @@ fn dispatch_dense_quant_linear<S: ComputeSink + ?Sized>(
     (bias, residual_add): (Option<u64>, Option<u64>),
     (m, n, k): (i32, i32, i32),
 ) -> L0Result<()> {
+    let args = DenseQuantLinearArgs {
+        x,
+        qweight,
+        scales,
+        bias,
+        residual_add,
+        y,
+        m,
+        n,
+        k,
+        fp32_out: false,
+    };
+    if let Some(fmt) = lowbit_dense_format(quant) {
+        return LowBitKernels::new(catalog).linear(sink, fmt, &args, None, &[]);
+    }
     let fmt = dense_quant_format(quant).expect("dense quant format");
-    DenseQuantKernels::new(catalog).linear(
-        sink,
-        fmt,
-        &DenseQuantLinearArgs {
-            x,
-            qweight,
-            scales,
-            bias,
-            residual_add,
-            y,
-            m,
-            n,
-            k,
-            fp32_out: false,
-        },
-        None,
-        &[],
-    )
+    DenseQuantKernels::new(catalog).linear(sink, fmt, &args, None, &[])
 }
 
 /// Maps `Mxfp8G32` / `Q6K` / `Q5K` [`WeightQuant`] to its ESIMD [`DenseQuantFormat`].
@@ -411,6 +430,18 @@ pub(crate) const fn dense_quant_format(q: WeightQuant) -> Option<DenseQuantForma
         WeightQuant::Mxfp8G32 => Some(DenseQuantFormat::Mxfp8G32),
         WeightQuant::Q6K => Some(DenseQuantFormat::Q6K),
         WeightQuant::Q5K => Some(DenseQuantFormat::Q5K),
+        _ => None,
+    }
+}
+
+/// Maps `IQ4_XS` / `Q3_K` / `IQ3_XXS` / `IQ3_S` [`WeightQuant`] to its ESIMD [`LowBitDenseFormat`].
+#[inline]
+pub(crate) const fn lowbit_dense_format(q: WeightQuant) -> Option<LowBitDenseFormat> {
+    match q {
+        WeightQuant::Iq4Xs => Some(LowBitDenseFormat::Iq4Xs),
+        WeightQuant::Q3K => Some(LowBitDenseFormat::Q3K),
+        WeightQuant::Iq3Xxs => Some(LowBitDenseFormat::Iq3Xxs),
+        WeightQuant::Iq3S => Some(LowBitDenseFormat::Iq3S),
         _ => None,
     }
 }
@@ -598,7 +629,10 @@ impl LinearWeight {
             }
             LinearWeightData::Mxfp8G32 { qweight, scales }
             | LinearWeightData::Q6K { qweight, scales }
-            | LinearWeightData::Q5K { qweight, scales } => {
+            | LinearWeightData::Q5K { qweight, scales }
+            | LinearWeightData::LowBit {
+                qweight, scales, ..
+            } => {
                 let res_addr = validate_linear_io(
                     x_buf,
                     &out_buf,
@@ -994,26 +1028,31 @@ pub(crate) fn dispatch_shared_gu_silu<S: ComputeSink + ?Sized>(
             xedeek_gpu::W4a16Kernels::new(catalog)
                 .fused_w4a16_gate_up_silu(sink, x, w, s, out_mid, m, inter, hidden)?;
         }
-        WeightQuant::Mxfp8G32 | WeightQuant::Q6K | WeightQuant::Q5K => {
+        WeightQuant::Mxfp8G32
+        | WeightQuant::Q6K
+        | WeightQuant::Q5K
+        | WeightQuant::Iq4Xs
+        | WeightQuant::Q3K
+        | WeightQuant::Iq3Xxs
+        | WeightQuant::Iq3S => {
             let (n, k) = (inter as usize, hidden as usize);
-            let fmt = dense_quant_format(quant).expect("dense quant format");
-            DenseQuantKernels::new(catalog).gate_up_silu(
-                sink,
-                fmt,
-                &DenseQuantGateUpArgs {
-                    x,
-                    gate_qw: w,
-                    gate_sc: s,
-                    up_qw: w + quant.qweight_bytes(n, k) as u64,
-                    up_sc: s + quant.scale_bytes(n, k) as u64,
-                    y: out_mid,
-                    m,
-                    inter,
-                    hidden,
-                },
-                None,
-                &[],
-            )?;
+            let args = DenseQuantGateUpArgs {
+                x,
+                gate_qw: w,
+                gate_sc: s,
+                up_qw: w + quant.qweight_bytes(n, k) as u64,
+                up_sc: s + quant.scale_bytes(n, k) as u64,
+                y: out_mid,
+                m,
+                inter,
+                hidden,
+            };
+            if let Some(fmt) = lowbit_dense_format(quant) {
+                LowBitKernels::new(catalog).gate_up_silu(sink, fmt, &args, None, &[])?;
+            } else {
+                let fmt = dense_quant_format(quant).expect("dense quant format");
+                DenseQuantKernels::new(catalog).gate_up_silu(sink, fmt, &args, None, &[])?;
+            }
         }
     }
     Ok(())

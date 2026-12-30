@@ -15,7 +15,7 @@ use self::spirv_cache::{
     derived_cache_arch, derived_cache_path_in_dir, load_derived_cache, persist_derived_cache,
     resolve_derived_cache_path,
 };
-use crate::cmdlist::{ImmediateList, L0Runtime};
+use crate::cmdlist::{ImmediateList, L0Runtime, QueueKind};
 use crate::context::L0Context;
 use crate::discovery::KernelSource;
 use crate::error::{L0Error, L0Result};
@@ -24,7 +24,7 @@ use crate::fat_binary::read_embedded_kernel_pack;
 use crate::hot_kernels::{
     build_hot_kernel_table, synthesize_hot_mock_units, HotKernel, HOT_KERNEL_COUNT,
 };
-use crate::memory::{ArenaAlloc, DeviceArena};
+use crate::memory::{ArenaAlloc, DeviceArena, DeviceBuffer, PinnedHostBuffer};
 use crate::module::{GroupCount, GroupSize, Kernel, LaunchArgs, Module};
 use crate::unit::{KernelUnit, SPIRV_PACK_FILENAME};
 use crate::zebin::{SpirvBundle, ZebinBundle};
@@ -290,6 +290,8 @@ pub struct KernelCatalog {
     pub(crate) units: [OnceLock<UnitEntry>; KernelUnit::ALL.len()],
     unit_locks: [Mutex<()>; KernelUnit::ALL.len()],
     hot_kernels: Box<[AtomicU32]>,
+    lowbit_lut_buf: OnceLock<DeviceBuffer>,
+    lowbit_lut_lock: Mutex<()>,
 }
 
 impl fmt::Debug for KernelCatalog {
@@ -756,6 +758,8 @@ impl KernelCatalog {
             units: std::array::from_fn(|_| OnceLock::new()),
             unit_locks: std::array::from_fn(|_| Mutex::new(())),
             hot_kernels,
+            lowbit_lut_buf: OnceLock::new(),
+            lowbit_lut_lock: Mutex::new(()),
         }
     }
 
@@ -1106,6 +1110,42 @@ impl KernelCatalog {
         self.esimd_kernel(unit, &[&sym])
     }
 
+    /// Returns the device address of the static read-only low-bit codebook LUT buffer at
+    /// `byte_offset`, lazily allocating and uploading the 17.5 KiB blob once per catalog.
+    ///
+    /// On offline mock catalogs (no [`L0Context`]), returns a deterministic synthetic address.
+    pub fn lowbit_lut_addr(&self, byte_offset: usize) -> L0Result<u64> {
+        use xedeek_core::quant::lowbit_luts::{build_lowbit_lut_blob, LOWBIT_LUT_TOTAL_BYTES};
+        if byte_offset >= LOWBIT_LUT_TOTAL_BYTES {
+            return Err(L0Error::InvalidArgument(format!(
+                "lowbit_lut_addr offset {byte_offset} >= {LOWBIT_LUT_TOTAL_BYTES}"
+            )));
+        }
+        let Some(ctx) = self.ctx.as_ref() else {
+            return Ok(0x7FFF_0000_0000u64 + byte_offset as u64);
+        };
+        if let Some(buf) = self.lowbit_lut_buf.get() {
+            return Ok(buf.device_addr() + byte_offset as u64);
+        }
+        let _guard = self
+            .lowbit_lut_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(buf) = self.lowbit_lut_buf.get() {
+            return Ok(buf.device_addr() + byte_offset as u64);
+        }
+        let blob = build_lowbit_lut_blob();
+        let mut dev_buf = DeviceBuffer::alloc_aligned(ctx, blob.len())?;
+        let mut stage = PinnedHostBuffer::alloc_aligned(ctx, blob.len())?;
+        stage.write_bytes(&blob)?;
+        let mut list = ImmediateList::new(ctx, QueueKind::Compute)?;
+        list.copy_h2d(&mut dev_buf, &stage, blob.len(), None, &[])?;
+        list.synchronize()?;
+        let base = dev_buf.device_addr();
+        let _ = self.lowbit_lut_buf.set(dev_buf);
+        Ok(base + byte_offset as u64)
+    }
+
     /// Find the first ESIMD (`simd_size == 1`) [`Kernel`] in `unit` whose mangled name contains
     /// all `substrings`.
     pub(crate) fn esimd_kernel(&self, unit: KernelUnit, substrings: &[&str]) -> L0Result<&Kernel> {
@@ -1134,7 +1174,7 @@ mod tests {
     #[test]
     fn kernel_unit_all_covers_all_unique_ids_and_filenames() {
         use std::collections::HashSet;
-        assert_eq!(KernelUnit::ALL.len(), 20);
+        assert_eq!(KernelUnit::ALL.len(), 22);
         let mut names = HashSet::new();
         KernelUnit::ALL.iter().enumerate().for_each(|(idx, &unit)| {
             assert_eq!(unit.id() as usize, idx);

@@ -605,6 +605,10 @@ pub(super) fn load_attnres_parts(
     ))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "probes all MLA layer/head weight precisions and selects required kernel units"
+)]
 pub(super) fn probe_mla_units(
     src: &CheckpointSource,
     plan: &ModelPlan,
@@ -626,10 +630,17 @@ pub(super) fn probe_mla_units(
             TensorDType::Mxfp8G32 | TensorDType::Q6K | TensorDType::Q5K
         )
     };
-    let (mut dummy, mut w4, mut dq) = (
+    let is_lb = |dt| {
+        matches!(
+            dt,
+            TensorDType::Iq4Xs | TensorDType::Q3K | TensorDType::Iq3Xxs | TensorDType::Iq3S
+        )
+    };
+    let (mut dummy, mut w4, mut dq, mut lb) = (
         Vec::new(),
         man.lm_head_dtype == TensorDType::W4A16G32Asym,
         is_dq(man.lm_head_dtype),
+        is_lb(man.lm_head_dtype),
     );
     let mla_ctx = (
         cfg,
@@ -642,6 +653,7 @@ pub(super) fn probe_mla_units(
             let lw = load_mla_layer_pass(p, src, mla_ctx, layer, (q, lens, 0), &mut dummy)?.2;
             w4 |= lw.uses_w4_g32();
             dq |= lw.uses_dense_quant();
+            lb |= lw.uses_lowbit_dense();
         }
         let _ = p.norm(&format!("{mpfx}norm.weight"), false, h)?;
         Ok(())
@@ -668,6 +680,29 @@ pub(super) fn probe_mla_units(
         KernelUnit::Mla,
     ];
     let g32_e = q.0 == ExpertQuant::W4A16G32Asym || q.1 == ExpertQuant::W4A16G32Asym;
+    let lb_e = matches!(
+        q.0,
+        ExpertQuant::Iq4Xs
+            | ExpertQuant::Q3K
+            | ExpertQuant::Iq3Xxs
+            | ExpertQuant::Iq3S
+            | ExpertQuant::Q2K
+            | ExpertQuant::Q2_0
+            | ExpertQuant::Iq2Xxs
+            | ExpertQuant::Iq2Xs
+            | ExpertQuant::Iq2S
+    ) || matches!(
+        q.1,
+        ExpertQuant::Iq4Xs
+            | ExpertQuant::Q3K
+            | ExpertQuant::Iq3Xxs
+            | ExpertQuant::Iq3S
+            | ExpertQuant::Q2K
+            | ExpertQuant::Q2_0
+            | ExpertQuant::Iq2Xxs
+            | ExpertQuant::Iq2Xs
+            | ExpertQuant::Iq2S
+    );
     let dflash = matches!(
         man.lm_head_dtype,
         TensorDType::F16
@@ -675,12 +710,18 @@ pub(super) fn probe_mla_units(
             | TensorDType::Mxfp8G32
             | TensorDType::Q6K
             | TensorDType::Q5K
+            | TensorDType::Iq4Xs
+            | TensorDType::Q3K
+            | TensorDType::Iq3Xxs
+            | TensorDType::Iq3S
     );
     u.extend(
         [
             (w4, KernelUnit::W4a16G32Asym),
             (dq, KernelUnit::DenseQuant),
+            (lb, KernelUnit::LowBitDense),
             (g32_e, KernelUnit::MoeW4a16G32Asym),
+            (lb_e, KernelUnit::MoeLowBit),
             (dflash, KernelUnit::Dflash2),
         ]
         .into_iter()

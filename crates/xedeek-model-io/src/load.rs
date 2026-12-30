@@ -8,6 +8,10 @@ use std::path::Path;
 use bytemuck::cast_slice;
 use half::f16;
 use rayon::prelude::*;
+use xedeek_core::quant::lowbit::{
+    decode_iq3_s_tile_blk, decode_iq3_xxs_tile_blk, decode_iq4_xs_tile_blk, decode_q3_k_tile_blk,
+    dequantize_unpack_lowbit,
+};
 use xedeek_core::quant::mxfp8::{
     dequantize_unpack_mxfp8_g32, pack_mxfp8_g32_deinterleaved_q_gate, pack_mxfp8_g32_from_raw,
 };
@@ -28,8 +32,7 @@ use crate::prequant::{
 use crate::quant_ext::{
     align_up_u64, bf16_bytes_to_f16_bytes, dequant_fp8_block_generic, dequantize_mxfp8_e4m3_ue8m0,
     fp8_e4m3fn_lut, gather_w4a16_rows, interleave_w3a16_gate_up, interleave_w4a16_gate_up,
-    pack_real_ple_meta, parse_fp8_block_size, quantize_pack_q8_g128, quantize_pack_q8_g128_bf16,
-    unpack_q8_g128,
+    pack_real_ple_meta, quantize_pack_q8_g128, quantize_pack_q8_g128_bf16, unpack_q8_g128,
 };
 use crate::safetensors::SafetensorsLoader;
 use crate::HfError;
@@ -127,6 +130,19 @@ pub enum PackedLinear {
         /// Packed tiled `u8` `d_f16` + `dmin_f16` + `[sc6, m6]` bytes.
         sc: Vec<u8>,
     },
+    /// Lossless native low-bit GGUF dense weights (`IQ4_XS`, `Q3_K`, `IQ3_XXS`, `IQ3_S`) + byte scales.
+    LowBit {
+        /// Native low-bit [`TensorDType`] (`Iq4Xs`, `Q3K`, `Iq3Xxs`, `Iq3S`).
+        dtype: TensorDType,
+        /// Output rows (`N`).
+        rows: usize,
+        /// Input width (`K`).
+        cols: usize,
+        /// Packed tiled `u32` weight/grid words.
+        qw: Vec<u32>,
+        /// Packed tiled `u8` super-block scale bytes.
+        sc: Vec<u8>,
+    },
 }
 
 impl PackedLinear {
@@ -161,6 +177,7 @@ impl PackedLinear {
             Self::Mxfp8 { .. } => TensorDType::Mxfp8G32,
             Self::Q6k { .. } => TensorDType::Q6K,
             Self::Q5k { .. } => TensorDType::Q5K,
+            Self::LowBit { dtype, .. } => *dtype,
         }
     }
 
@@ -175,7 +192,8 @@ impl PackedLinear {
             | Self::Nvfp4 { rows, .. }
             | Self::Mxfp8 { rows, .. }
             | Self::Q6k { rows, .. }
-            | Self::Q5k { rows, .. } => *rows,
+            | Self::Q5k { rows, .. }
+            | Self::LowBit { rows, .. } => *rows,
         }
     }
 
@@ -190,7 +208,8 @@ impl PackedLinear {
             | Self::Nvfp4 { cols, .. }
             | Self::Mxfp8 { cols, .. }
             | Self::Q6k { cols, .. }
-            | Self::Q5k { cols, .. } => *cols,
+            | Self::Q5k { cols, .. }
+            | Self::LowBit { cols, .. } => *cols,
         }
     }
 
@@ -205,7 +224,8 @@ impl PackedLinear {
             | Self::Nvfp4 { qw, .. }
             | Self::Mxfp8 { qw, .. }
             | Self::Q6k { qw, .. }
-            | Self::Q5k { qw, .. } => cast_slice(qw),
+            | Self::Q5k { qw, .. }
+            | Self::LowBit { qw, .. } => cast_slice(qw),
         }
     }
 
@@ -220,7 +240,8 @@ impl PackedLinear {
             Self::Nvfp4 { sc, .. }
             | Self::Mxfp8 { sc, .. }
             | Self::Q6k { sc, .. }
-            | Self::Q5k { sc, .. } => sc,
+            | Self::Q5k { sc, .. }
+            | Self::LowBit { sc, .. } => sc,
         }
     }
 
@@ -313,6 +334,21 @@ pub enum PackedExpertBank {
         /// Per-expert FP32 global scales (`[E, 2]` for gate_up `[g, u]`, `[E]` for down).
         global_scales: Vec<f32>,
     },
+    /// Lossless native low-bit GGUF expert weights (`IQ4_XS`..`IQ2_S`, `[E, rows_per_expert, cols]`).
+    LowBit {
+        /// Native low-bit [`TensorDType`].
+        dtype: TensorDType,
+        /// Number of experts (`E`).
+        num_experts: usize,
+        /// Output rows per expert.
+        rows_per_expert: usize,
+        /// Input width.
+        cols: usize,
+        /// Packed tiled `u32` weight/grid words.
+        qw: Vec<u32>,
+        /// Packed tiled `u8` super-block scale bytes.
+        sc: Vec<u8>,
+    },
 }
 
 impl PackedExpertBank {
@@ -324,6 +360,7 @@ impl PackedExpertBank {
             Self::W4a16G32Asym { .. } => TensorDType::W4A16G32Asym,
             Self::W3a16 { .. } => TensorDType::W3A16G64,
             Self::Nvfp4 { .. } => TensorDType::Nvfp4G16,
+            Self::LowBit { dtype, .. } => *dtype,
         }
     }
 
@@ -334,7 +371,8 @@ impl PackedExpertBank {
             Self::W4a16 { num_experts, .. }
             | Self::W4a16G32Asym { num_experts, .. }
             | Self::W3a16 { num_experts, .. }
-            | Self::Nvfp4 { num_experts, .. } => *num_experts,
+            | Self::Nvfp4 { num_experts, .. }
+            | Self::LowBit { num_experts, .. } => *num_experts,
         }
     }
 
@@ -345,7 +383,8 @@ impl PackedExpertBank {
             Self::W4a16 { qw, .. }
             | Self::W4a16G32Asym { qw, .. }
             | Self::W3a16 { qw, .. }
-            | Self::Nvfp4 { qw, .. } => cast_slice(qw),
+            | Self::Nvfp4 { qw, .. }
+            | Self::LowBit { qw, .. } => cast_slice(qw),
         }
     }
 
@@ -356,7 +395,7 @@ impl PackedExpertBank {
             Self::W4a16 { sc, .. } | Self::W4a16G32Asym { sc, .. } | Self::W3a16 { sc, .. } => {
                 cast_slice(sc)
             }
-            Self::Nvfp4 { sc, .. } => sc,
+            Self::Nvfp4 { sc, .. } | Self::LowBit { sc, .. } => sc,
         }
     }
 
@@ -719,6 +758,10 @@ pub fn load_fused_qkv(
 }
 
 /// Concatenates matrices along output rows without repacking individual tiles.
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches row concatenation uniformly across all PackedLinear variants"
+)]
 pub fn concat_packed_linears(parts: &[PackedLinear]) -> Result<PackedLinear, HfError> {
     let first = parts.first().ok_or_else(|| {
         HfError::InvalidShape("concat_packed_linears requires at least one matrix".into())
@@ -777,12 +820,16 @@ pub fn concat_packed_linears(parts: &[PackedLinear]) -> Result<PackedLinear, HfE
                 _ => PackedLinear::W4a16 { rows, cols, qw, sc },
             })
         }
-        PackedLinear::Mxfp8 { .. } | PackedLinear::Q6k { .. } | PackedLinear::Q5k { .. } => {
+        PackedLinear::Mxfp8 { .. }
+        | PackedLinear::Q6k { .. }
+        | PackedLinear::Q5k { .. }
+        | PackedLinear::LowBit { .. } => {
             let (mut qw, mut sc) = (Vec::new(), Vec::new());
             for p in parts {
                 if let PackedLinear::Mxfp8 { qw: q, sc: s, .. }
                 | PackedLinear::Q6k { qw: q, sc: s, .. }
-                | PackedLinear::Q5k { qw: q, sc: s, .. } = p
+                | PackedLinear::Q5k { qw: q, sc: s, .. }
+                | PackedLinear::LowBit { qw: q, sc: s, .. } = p
                 {
                     qw.extend_from_slice(q);
                     sc.extend_from_slice(s);
@@ -791,7 +838,14 @@ pub fn concat_packed_linears(parts: &[PackedLinear]) -> Result<PackedLinear, HfE
             Ok(match dtype {
                 TensorDType::Mxfp8G32 => PackedLinear::Mxfp8 { rows, cols, qw, sc },
                 TensorDType::Q6K => PackedLinear::Q6k { rows, cols, qw, sc },
-                _ => PackedLinear::Q5k { rows, cols, qw, sc },
+                TensorDType::Q5K => PackedLinear::Q5k { rows, cols, qw, sc },
+                other => PackedLinear::LowBit {
+                    dtype: other,
+                    rows,
+                    cols,
+                    qw,
+                    sc,
+                },
             })
         }
         PackedLinear::Nvfp4 { .. } => {
@@ -1526,14 +1580,14 @@ where
     gather_f32_rows_and_pack_q8(&w_f32, shape[0], shape[1], row_ids, w_key)
 }
 
-/// Extracts pruned `lm_head` rows directly from a local target HuggingFace checkpoint directory
+/// Extracts pruned `lm_head` rows directly from a local Safetensors target directory
 /// (lossless `W4A16_G128` for pre-quantized checkpoints, `Q8_0` for MXFP8/BF16/F16/NVFP4).
-pub fn extract_pruned_lm_head_from_hf(
-    target_hf_dir: impl AsRef<Path>,
+pub(crate) fn extract_pruned_lm_head_from_safetensors(
+    target_path: &Path,
     row_ids: &[u32],
     fp8_block: (usize, usize),
 ) -> Result<PackedLinear, HfError> {
-    let loader = SafetensorsLoader::open(target_hf_dir.as_ref())?;
+    let loader = SafetensorsLoader::open(target_path)?;
     if loader_has_nvfp4(&loader, "lm_head") {
         let nv = load_nvfp4_matrix(&loader, "lm_head")?;
         let w_f32 = dequantize_unpack_nvfp4_g16(&nv.qw, &nv.sc, nv.global_scale, nv.rows, nv.cols)?;
@@ -1565,89 +1619,6 @@ pub fn extract_pruned_lm_head_from_hf(
     extract_pruned_lm_head_for_key(&loader, &w_key, row_ids, true, |l, p| {
         load_f32_or_fp8(l, p, Some(fp8_block))
     })
-}
-
-pub(crate) fn load_pruned_vocab_from_dirs(
-    primary_dir: &Path,
-    fallback_dir: &Path,
-    full_vocab: usize,
-    eff_pruned: usize,
-    bilingual_min: usize,
-    cjk_ratio: f64,
-) -> Result<Vec<u32>, HfError> {
-    let tok_path = [
-        primary_dir.join("tokenizer.json"),
-        fallback_dir.join("tokenizer.json"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file());
-    if let Some(tp) = tok_path {
-        let tok_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&tp)?)?;
-        let strategy =
-            (eff_pruned >= bilingual_min).then_some(crate::vocab::VocabPruneStrategy::Bilingual);
-        Ok(crate::vocab::build_pruned_vocab_map(
-            &tok_json,
-            eff_pruned,
-            full_vocab,
-            strategy,
-            cjk_ratio,
-            true,
-            &[],
-        )?
-        .0)
-    } else {
-        Ok((0..eff_pruned as u32).collect())
-    }
-}
-
-/// Builds a deterministic pruned `draft_id -> target_id` vocabulary map of up to `pruned_vocab`
-/// entries using `tokenizer.json` from `draft_dir` or `target_dir` (Bilingual 25% CJK strategy).
-pub fn load_pruned_draft_vocab_map(
-    draft_dir: &Path,
-    target_dir: &Path,
-    full_vocab: usize,
-    pruned_vocab: usize,
-) -> Result<Option<Vec<u32>>, HfError> {
-    let eff_pruned = pruned_vocab.min(full_vocab) & !63;
-    if eff_pruned < 64 || eff_pruned >= full_vocab {
-        return Ok(None);
-    }
-    Ok(Some(load_pruned_vocab_from_dirs(
-        draft_dir, target_dir, full_vocab, eff_pruned, 32_768, 0.25,
-    )?))
-}
-
-/// Pruned draft LM head weights (`Q8_0` or lossless pre-quantized `W4A16_G128`) and `draft_id -> target_id` mapping table.
-#[derive(Debug, Clone)]
-pub struct PrunedDraftLmHead {
-    /// Packed pruned LM head linear weights (`[draft_vocab, hidden]`).
-    pub linear: PackedLinear,
-    /// Strictly increasing target vocabulary IDs (`len == draft_vocab`).
-    pub draft_to_target: Vec<u32>,
-}
-
-/// Extracts a pruned draft LM head directly from `target_dir`'s `lm_head` / `embed_tokens`
-/// Safetensors when a drafter checkpoint omits its own `lm_head`.
-pub fn load_pruned_draft_lm_head_for_dirs(
-    draft_dir: &Path,
-    target_dir: &Path,
-    full_vocab: usize,
-    pruned_vocab: usize,
-) -> Result<Option<PrunedDraftLmHead>, HfError> {
-    let Some(draft_to_target) =
-        load_pruned_draft_vocab_map(draft_dir, target_dir, full_vocab, pruned_vocab)?
-    else {
-        return Ok(None);
-    };
-    let fp8_block = std::fs::read_to_string(target_dir.join("config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .map_or((128, 128), |v| parse_fp8_block_size(&v));
-    let linear = extract_pruned_lm_head_from_hf(target_dir, &draft_to_target, fp8_block)?;
-    Ok(Some(PrunedDraftLmHead {
-        linear,
-        draft_to_target,
-    }))
 }
 
 /// Packed MLA `kv_b_proj` (`W_uv` sliced in-place) + pre-transposed `W_uk_T` (`Q8_0_G64`).
@@ -1768,6 +1739,35 @@ pub fn load_mla_kv_b_proj(
         }
         PackedLinear::Q6k { qw, sc, rows, cols } => dequantize_unpack_q6_k(qw, sc, *rows, *cols)?,
         PackedLinear::Q5k { qw, sc, rows, cols } => dequantize_unpack_q5_k(qw, sc, *rows, *cols)?,
+        PackedLinear::LowBit {
+            dtype,
+            qw,
+            sc,
+            rows,
+            cols,
+        } => {
+            let dec = match dtype {
+                TensorDType::Iq4Xs => decode_iq4_xs_tile_blk,
+                TensorDType::Q3K => decode_q3_k_tile_blk,
+                TensorDType::Iq3Xxs => decode_iq3_xxs_tile_blk,
+                TensorDType::Iq3S => decode_iq3_s_tile_blk,
+                other => {
+                    return Err(HfError::UnsupportedDtype(format!(
+                        "unsupported LowBit MLA kv_b dtype {other:?}"
+                    )))
+                }
+            };
+            let spec = dtype.quant_spec().ok_or_else(|| {
+                HfError::UnsupportedDtype(format!("missing QuantSpec for {dtype:?}"))
+            })?;
+            dequantize_unpack_lowbit(
+                qw,
+                sc,
+                (*rows, *cols),
+                (spec.u32_per_tile_group, spec.scale_elems_per_tile_group),
+                dec,
+            )?
+        }
     };
     let (w_uk_t_q8, w_uk_t_sc) = pack_w_uk_t_q8_g64(&w_f32, n_heads, d_nope, d_v, kv_lora_rank)?;
     Ok(MlaKvBProjPacked {

@@ -7,9 +7,17 @@
 
 use half::{bf16, f16};
 use rayon::prelude::*;
+use xedeek_core::quant::lowbit::{
+    interleave_tiled_gate_up_u8, pack_iq2_s_block_into_tile, pack_iq2_xs_block_into_tile,
+    pack_iq2_xxs_block_into_tile, pack_iq3_s_block_into_tile, pack_iq3_xxs_block_into_tile,
+    pack_iq4_xs_block_into_tile, pack_q2_0_block_into_tile, pack_q2_k_block_into_tile,
+    pack_q3_k_block_into_tile, validate_lowbit_shape, Iq2SSpec, Iq2XsSpec, Iq2XxsSpec, Iq3SSpec,
+    Iq3XxsSpec, Iq4XsSpec, Q2KSpec, Q2_0Spec, Q3KSpec,
+};
+pub use xedeek_core::quant::lowbit_luts::KVALUES_IQ4NL;
 use xedeek_core::quant::mxfp4::decode_ue8m0_to_f32;
-use xedeek_core::quant::q5_k::{pack_q5_k_block_into_tile, validate_q5_k_shape, Q5KSpec};
-use xedeek_core::quant::q6_k::{pack_q6_k_block_into_tile, validate_q6_k_shape, Q6KSpec};
+use xedeek_core::quant::q5_k::{pack_q5_k_block_into_tile, Q5KSpec};
+use xedeek_core::quant::q6_k::{pack_q6_k_block_into_tile, Q6KSpec};
 use xedeek_core::quant::q8::{quantize_q8_group_into_tile, Q8G128Spec};
 use xedeek_core::quant::w3a16::{
     quantize_w3a16_group_into_tile, validate_w3a16_shape, W3A16G64Spec,
@@ -19,8 +27,10 @@ use xedeek_core::quant::w4a16_g32_asym::{
     quantize_w4a16_g32_asym_group_into_tile, validate_w4a16_g32_asym_shape, W4A16G32AsymSpec,
 };
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits, E2M1_LUT};
+use xedeek_core::TensorDType;
 
 use super::dequant_3bit::{
+    dequant_iq1_m_row, dequant_iq2_s_row, dequant_iq2_xs_row, dequant_iq2_xxs_row,
     dequant_iq3_s_row, dequant_iq3_xxs_row, dequant_q2_0_row, dequant_q2_k_row, dequant_q3_k_row,
 };
 pub use super::mxfp4::{
@@ -31,17 +41,6 @@ use super::{GgmlType, GgufLoader};
 use crate::load::{concat_u32_and, par_collect_experts, PackedExpertBank, PackedLinear};
 use crate::quant_ext::interleave_w3a16_gate_up;
 use crate::HfError;
-
-/// Exact 16-entry non-linear normal-quantile lookup table (`kvalues_iq4nl` in `ggml-common.h`).
-pub const KVALUES_IQ4NL: [i8; 16] = [
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-];
-
-/// Exact IEEE-754 f32 15-point MSE clip-ratio grid for `W3A16_G64` repacking.
-const W3_MSE15_CLIP_GRID: [f32; 15] = [
-    0.650, 0.675, 0.700, 0.725, 0.750, 0.775, 0.800, 0.825, 0.850, 0.875, 0.900, 0.925, 0.950,
-    0.975, 1.000,
-];
 
 /// Unpacks 6-bit `(scale, min)` for sub-block `j in 0..8` from `block_q4_K` / `block_q5_K` `scales[12]`.
 pub use xedeek_core::quant::q5_k::unpack_k4_scale_min as get_scale_min_k4;
@@ -175,15 +174,17 @@ impl GdnVHeadUntile {
 
 /// Axis 2: output-row permutation applied while streaming GGUF source rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RowMap {
+pub enum RowMap<'a> {
     /// Contiguous identity row order (`dst_row -> dst_row`).
     #[default]
     Identity,
     /// Interleaved -> NeoX half-split RoPE un-permutation.
     Rope(RopeRowUnpermute),
+    /// Arbitrary row gather table (`dst_row -> ids[dst_row]`, e.g. 32K pruned MTP `lm_head`).
+    Gather(&'a [u32]),
 }
 
-impl RowMap {
+impl RowMap<'_> {
     /// Constructs a [`RowMap`] from an optional [`RopeRowUnpermute`].
     #[must_use]
     #[inline]
@@ -208,11 +209,44 @@ impl RowMap {
         match self {
             Self::Identity => dst_row,
             Self::Rope(u) => u.src_row_for_dst(dst_row),
+            Self::Gather(ids) => ids[dst_row] as usize,
         }
+    }
+
+    /// Validates row indices against `[row_offset..total_rows)` when `Gather` is active.
+    pub fn validate(
+        self,
+        row_offset: usize,
+        rows: usize,
+        total_rows: usize,
+        name: &str,
+    ) -> Result<(), HfError> {
+        if let Self::Gather(ids) = self {
+            if ids.len() != rows {
+                return Err(HfError::InvalidShape(format!(
+                    "RowMap::Gather len {} != rows {rows} for `{name}`",
+                    ids.len()
+                )));
+            }
+            if let Some(&bad) = ids
+                .iter()
+                .find(|&&id| row_offset + (id as usize) >= total_rows)
+            {
+                return Err(HfError::InvalidInput(format!(
+                    "RowMap::Gather id {bad} out of bounds for `{name}` total_rows={total_rows}"
+                )));
+            }
+        } else if row_offset.saturating_add(rows) > total_rows {
+            return Err(HfError::InvalidShape(format!(
+                "GGUF `{name}` slice [{row_offset}..{}) exceeds total_rows={total_rows}",
+                row_offset + rows
+            )));
+        }
+        Ok(())
     }
 }
 
-/// Axis 3: input-column permutation applied to each decoded GGUF row before packing.
+/// Axis 3: input-column permutation or contiguous column slice applied before packing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColMap {
     /// Contiguous identity column order.
@@ -220,18 +254,49 @@ pub enum ColMap {
     Identity,
     /// Untiles `ssm_out` input columns from `[kv_ratio, num_k_heads, head_dim]` to grouped HF order.
     GdnVUntile(GdnVHeadUntile),
+    /// Contiguous input-column sub-slice `[col_off..col_off + cols]` (e.g. `eh_proj` halves).
+    Slice {
+        /// Starting input column offset (`% 32 == 0`, `% 256 == 0` for raw K-quants).
+        col_off: usize,
+        /// Sliced output column width.
+        cols: usize,
+    },
 }
 
 impl ColMap {
-    /// Validates `cols` against this column map.
-    pub fn validate(self, cols: usize, name: &str) -> Result<(), HfError> {
-        if let Self::GdnVUntile(u) = self {
-            if cols != u.v_rows() || !u.head_dim.is_multiple_of(32) {
-                return Err(HfError::InvalidShape(format!(
-                    "GDN `{name}` cols={cols} incompatible with v_dim={}, head_dim={}",
-                    u.v_rows(),
-                    u.head_dim
-                )));
+    /// Output column count produced after applying this column map to a `src_cols`-wide tensor.
+    #[must_use]
+    #[inline]
+    pub const fn dst_cols(self, src_cols: usize) -> usize {
+        match self {
+            Self::Identity | Self::GdnVUntile(_) => src_cols,
+            Self::Slice { cols, .. } => cols,
+        }
+    }
+
+    /// Validates `src_cols` against this column map.
+    pub fn validate(self, src_cols: usize, name: &str) -> Result<(), HfError> {
+        match self {
+            Self::Identity => {}
+            Self::GdnVUntile(u) => {
+                if src_cols != u.v_rows() || !u.head_dim.is_multiple_of(32) {
+                    return Err(HfError::InvalidShape(format!(
+                        "GDN `{name}` cols={src_cols} incompatible with v_dim={}, head_dim={}",
+                        u.v_rows(),
+                        u.head_dim
+                    )));
+                }
+            }
+            Self::Slice { col_off, cols } => {
+                if cols == 0
+                    || !col_off.is_multiple_of(32)
+                    || !cols.is_multiple_of(32)
+                    || col_off.saturating_add(cols) > src_cols
+                {
+                    return Err(HfError::InvalidShape(format!(
+                        "ColMap::Slice [{col_off}..+{cols}] invalid for `{name}` src_cols={src_cols}"
+                    )));
+                }
             }
         }
         Ok(())
@@ -249,10 +314,11 @@ impl ColMap {
                 let sub_g = dst_g32 % gpv;
                 u.gguf_vh_for_hf(hf_vh) * gpv + sub_g
             }
+            Self::Slice { col_off, .. } => col_off / 32 + dst_g32,
         }
     }
 
-    /// Copies/permutes `src[..cols]` into `dst[..cols]`.
+    /// Copies/permutes `src[..src_cols]` into `dst[..dst_cols]`.
     #[inline]
     pub fn map_f32_row(self, src: &[f32], dst: &mut [f32]) {
         match self {
@@ -264,6 +330,9 @@ impl ColMap {
                     dst[hf_vh * hd..(hf_vh + 1) * hd]
                         .copy_from_slice(&src[src_vh * hd..(src_vh + 1) * hd]);
                 }
+            }
+            Self::Slice { col_off, cols } => {
+                dst[..cols].copy_from_slice(&src[col_off..col_off + cols]);
             }
         }
     }
@@ -584,6 +653,10 @@ pub fn dequantize_ggml_row_to_f32(
         GgmlType::IQ3_S => dequant_iq3_s_row(raw_row, dst),
         GgmlType::Q2_K => dequant_q2_k_row(raw_row, dst),
         GgmlType::Q2_0 => dequant_q2_0_row(raw_row, dst),
+        GgmlType::IQ2_XXS => dequant_iq2_xxs_row(raw_row, dst),
+        GgmlType::IQ2_XS => dequant_iq2_xs_row(raw_row, dst),
+        GgmlType::IQ2_S => dequant_iq2_s_row(raw_row, dst),
+        GgmlType::IQ1_M => dequant_iq1_m_row(raw_row, dst),
         GgmlType::IQ4_NL => dequant_iq4_nl_row(raw_row, dst),
         GgmlType::IQ4_XS => dequant_iq4_xs_row(raw_row, dst),
         GgmlType::MXFP4 => dequant_mxfp4_row(raw_row, dst, tensor_name)?,
@@ -641,7 +714,7 @@ pub fn stream_gguf_slice_to_f16_bytes(
     name: &str,
     (row_offset, rows): (usize, usize),
     pad_n: usize,
-    (row_map, col_map): (RowMap, ColMap),
+    (row_map, col_map): (RowMap<'_>, ColMap),
 ) -> Result<(usize, Vec<u8>), HfError> {
     let info = gguf.tensor_info(name)?;
     if !info.ggml_type.is_supported_m1() {
@@ -650,15 +723,15 @@ pub fn stream_gguf_slice_to_f16_bytes(
             ggml_type: info.ggml_type.name().to_owned(),
         });
     }
-    let (cols, row_bytes, ggml_type) = (info.cols, info.row_bytes, info.ggml_type);
-    if row_offset.saturating_add(rows) > info.total_rows || pad_n < rows {
+    let (src_cols, row_bytes, ggml_type) = (info.cols, info.row_bytes, info.ggml_type);
+    row_map.validate(row_offset, rows, info.total_rows, name)?;
+    if pad_n < rows {
         return Err(HfError::InvalidShape(format!(
-            "GGUF F16 slice `{name}` [{row_offset}..{}) pad_n={pad_n} exceeds total_rows={}",
-            row_offset + rows,
-            info.total_rows
+            "GGUF F16 slice `{name}` pad_n={pad_n} < rows={rows}"
         )));
     }
-    col_map.validate(cols, name)?;
+    col_map.validate(src_cols, name)?;
+    let cols = col_map.dst_cols(src_cols);
     let dst_row_bytes = cols
         .checked_mul(2)
         .ok_or_else(|| HfError::InvalidShape(format!("FP16 byte overflow for `{name}`")))?;
@@ -694,7 +767,7 @@ pub fn stream_gguf_slice_to_f16_bytes(
             } else {
                 Vec::new()
             };
-            let mut row_src = vec![0.0f32; cols];
+            let mut row_src = vec![0.0f32; src_cols];
             let mut row_mapped = if col_map == ColMap::Identity {
                 Vec::new()
             } else {
@@ -708,7 +781,7 @@ pub fn stream_gguf_slice_to_f16_bytes(
                     gguf.read_tensor_rows_into(name, src_r, 1, &mut single_raw)?;
                     single_raw.as_slice()
                 };
-                dequantize_ggml_row_to_f32(ggml_type, raw_row, cols, &mut row_src, name)?;
+                dequantize_ggml_row_to_f32(ggml_type, raw_row, src_cols, &mut row_src, name)?;
                 let vals = if col_map == ColMap::Identity {
                     row_src.as_slice()
                 } else {
@@ -1093,7 +1166,7 @@ impl TilePacker for W4G32AsymPacker {
     }
 }
 
-/// Target packer for canonical 2+1 split-plane `W3A16_G64` (`3.250 bpw`, 15-pt MSE clip grid).
+/// Target packer for canonical 2+1 split-plane `W3A16_G64` (`3.250 bpw`, fast 1-pass absmax).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct W3G64Packer;
 
@@ -1139,7 +1212,7 @@ impl TilePacker for W3G64Packer {
                 sc,
                 kg,
                 lane,
-                &W3_MSE15_CLIP_GRID,
+                &[1.0],
             );
         }
     }
@@ -1176,67 +1249,157 @@ impl TilePacker for W3G64Packer {
     }
 }
 
-/// Zero-float pure bit-level `TILE_N = 16` streaming repack of GGUF `Q6_K` or `Q5_K` slices
-/// (supporting both [`RowMap::Identity`] and [`RowMap::Rope`], zero FP32 intermediates).
-pub fn stream_gguf_raw_kquant_linear(
+type RawK256PackFn = fn(&[u8], &mut [u32], &mut [u8], usize, usize);
+
+/// Returns `(expected_ggml_type, gguf_blk_bytes, u32_per_blk, sc_per_blk, pack_fn)` for any
+/// zero-float `K_BLK = 256` byte-scale format (`Q6_K`, `Q5_K`, `IQ4_XS`..`IQ2_S`).
+#[must_use]
+pub fn raw_k256_descriptor(
+    dtype: TensorDType,
+) -> Option<(GgmlType, usize, usize, usize, RawK256PackFn)> {
+    Some(match dtype {
+        TensorDType::Q6K => (
+            GgmlType::Q6_K,
+            Q6KSpec::GGUF_BLOCK_BYTES,
+            Q6KSpec::U32_PER_TILE_GROUP,
+            Q6KSpec::SCALE_U8_PER_TILE_GROUP,
+            pack_q6_k_block_into_tile,
+        ),
+        TensorDType::Q5K => (
+            GgmlType::Q5_K,
+            Q5KSpec::GGUF_BLOCK_BYTES,
+            Q5KSpec::U32_PER_TILE_GROUP,
+            Q5KSpec::SCALE_U8_PER_TILE_GROUP,
+            pack_q5_k_block_into_tile,
+        ),
+        TensorDType::Iq4Xs => (
+            GgmlType::IQ4_XS,
+            Iq4XsSpec::GGUF_BLOCK_BYTES,
+            Iq4XsSpec::U32_PER_TILE_GROUP,
+            Iq4XsSpec::SCALE_U8_PER_TILE_GROUP,
+            pack_iq4_xs_block_into_tile,
+        ),
+        TensorDType::Q3K => (
+            GgmlType::Q3_K,
+            Q3KSpec::GGUF_BLOCK_BYTES,
+            Q3KSpec::U32_PER_TILE_GROUP,
+            Q3KSpec::SCALE_U8_PER_TILE_GROUP,
+            pack_q3_k_block_into_tile,
+        ),
+        TensorDType::Iq3Xxs => (
+            GgmlType::IQ3_XXS,
+            Iq3XxsSpec::GGUF_BLOCK_BYTES,
+            Iq3XxsSpec::U32_PER_TILE_GROUP,
+            Iq3XxsSpec::SCALE_U8_PER_TILE_GROUP,
+            pack_iq3_xxs_block_into_tile,
+        ),
+        TensorDType::Iq3S => (
+            GgmlType::IQ3_S,
+            Iq3SSpec::GGUF_BLOCK_BYTES,
+            Iq3SSpec::U32_PER_TILE_GROUP,
+            Iq3SSpec::SCALE_U8_PER_TILE_GROUP,
+            pack_iq3_s_block_into_tile,
+        ),
+        TensorDType::Q2K => (
+            GgmlType::Q2_K,
+            Q2KSpec::GGUF_BLOCK_BYTES,
+            Q2KSpec::U32_PER_TILE_GROUP,
+            Q2KSpec::SCALE_U8_PER_TILE_GROUP,
+            pack_q2_k_block_into_tile,
+        ),
+        TensorDType::Q2_0 => (
+            GgmlType::Q2_0,
+            Q2_0Spec::GGUF_BLOCK_BYTES,
+            Q2_0Spec::U32_PER_TILE_GROUP,
+            Q2_0Spec::SCALE_U8_PER_TILE_GROUP,
+            pack_q2_0_block_into_tile,
+        ),
+        TensorDType::Iq2Xxs => (
+            GgmlType::IQ2_XXS,
+            Iq2XxsSpec::GGUF_BLOCK_BYTES,
+            Iq2XxsSpec::U32_PER_TILE_GROUP,
+            Iq2XxsSpec::SCALE_U8_PER_TILE_GROUP,
+            pack_iq2_xxs_block_into_tile,
+        ),
+        TensorDType::Iq2Xs => (
+            GgmlType::IQ2_XS,
+            Iq2XsSpec::GGUF_BLOCK_BYTES,
+            Iq2XsSpec::U32_PER_TILE_GROUP,
+            Iq2XsSpec::SCALE_U8_PER_TILE_GROUP,
+            pack_iq2_xs_block_into_tile,
+        ),
+        TensorDType::Iq2S => (
+            GgmlType::IQ2_S,
+            Iq2SSpec::GGUF_BLOCK_BYTES,
+            Iq2SSpec::U32_PER_TILE_GROUP,
+            Iq2SSpec::SCALE_U8_PER_TILE_GROUP,
+            pack_iq2_s_block_into_tile,
+        ),
+        _ => return None,
+    })
+}
+
+/// Zero-float `TILE_N = 16, K_BLK = 256` tile streamer shared across all 11 native K-quant / IQ
+/// formats (`Q6_K`, `Q5_K`, `IQ4_XS`..`IQ2_S`), supporting `RowMap::{Identity, Rope, Gather}` and
+/// `ColMap::{Identity, Slice}`.
+pub fn stream_gguf_raw_k256_tiles(
     gguf: &GgufLoader,
     name: &str,
     (row_offset, rows): (usize, usize),
     pad_n: usize,
-    row_map: RowMap,
-    is_q6_k: bool,
-) -> Result<PackedLinear, HfError> {
+    (row_map, col_map): (RowMap<'_>, ColMap),
+    dtype: TensorDType,
+    parallel: bool,
+) -> Result<(Vec<u32>, Vec<u8>, usize), HfError> {
+    let (expected_type, blk_bytes, u32_per_blk, sc_per_blk, pack_blk) = raw_k256_descriptor(dtype)
+        .ok_or_else(|| {
+            HfError::UnsupportedDtype(format!(
+                "unsupported raw K_BLK=256 target dtype {dtype:?} for `{name}`"
+            ))
+        })?;
     let info = gguf.tensor_info(name)?;
-    let expected_type = if is_q6_k {
-        GgmlType::Q6_K
-    } else {
-        GgmlType::Q5_K
-    };
     if info.ggml_type != expected_type {
         return Err(HfError::UnsupportedGgmlType {
             tensor: name.to_owned(),
             ggml_type: info.ggml_type.name().to_owned(),
         });
     }
-    let cols = info.cols;
-    if row_offset.saturating_add(rows) > info.total_rows || pad_n < rows {
+    row_map.validate(row_offset, rows, info.total_rows, name)?;
+    if pad_n < rows {
         return Err(HfError::InvalidShape(format!(
-            "GGUF `{name}` slice [{row_offset}..{}) / pad_n={pad_n} invalid for total_rows={}",
-            row_offset + rows,
-            info.total_rows
+            "GGUF `{name}` pad_n={pad_n} < rows={rows}"
         )));
     }
-    if is_q6_k {
-        validate_q6_k_shape(pad_n, cols)?;
-    } else {
-        validate_q5_k_shape(pad_n, cols)?;
-    }
-    let num_groups = cols / 256;
-    let blk_bytes = if is_q6_k {
-        Q6KSpec::GGUF_BLOCK_BYTES
-    } else {
-        Q5KSpec::GGUF_BLOCK_BYTES
+    col_map.validate(info.cols, name)?;
+    let (col_blk_off, cols) = match col_map {
+        ColMap::Identity => (0usize, info.cols),
+        ColMap::Slice { col_off, cols } => {
+            if !col_off.is_multiple_of(256) || !cols.is_multiple_of(256) {
+                return Err(HfError::InvalidShape(format!(
+                    "raw K_BLK=256 ColMap::Slice [{col_off}..+{cols}] on `{name}` must be 256-aligned"
+                )));
+            }
+            (col_off / 256, cols)
+        }
+        ColMap::GdnVUntile(_) => {
+            return Err(HfError::InvalidShape(format!(
+                "raw K_BLK=256 `{name}` does not support ColMap::GdnVUntile (promote to Q8_0)"
+            )));
+        }
     };
-    let qw_per_tile = num_groups
-        * if is_q6_k {
-            Q6KSpec::U32_PER_TILE_GROUP
-        } else {
-            Q5KSpec::U32_PER_TILE_GROUP
-        };
-    let sc_per_tile = num_groups
-        * if is_q6_k {
-            Q6KSpec::SCALE_U8_PER_TILE_GROUP
-        } else {
-            Q5KSpec::SCALE_U8_PER_TILE_GROUP
-        };
+    validate_lowbit_shape(pad_n, cols)?;
+
+    let num_groups = cols / 256;
+    let qw_per_tile = num_groups * u32_per_blk;
+    let sc_per_tile = num_groups * sc_per_blk;
     let mut qw = vec![0u32; (pad_n / 16) * qw_per_tile];
     let mut sc = vec![0u8; (pad_n / 16) * sc_per_tile];
     let row_bytes = info.row_bytes;
+    let byte_off = col_blk_off * blk_bytes;
+    let byte_len = num_groups * blk_bytes;
 
-    qw.par_chunks_exact_mut(qw_per_tile)
-        .zip(sc.par_chunks_exact_mut(sc_per_tile))
-        .enumerate()
-        .try_for_each(|(nt, (qw_tile, sc_tile))| -> Result<(), HfError> {
+    let fill_tile =
+        |(nt, (qw_tile, sc_tile)): (usize, (&mut [u32], &mut [u8]))| -> Result<(), HfError> {
             let tile_row0 = nt * 16;
             if tile_row0 >= rows {
                 return Ok(());
@@ -1260,32 +1423,88 @@ pub fn stream_gguf_raw_kquant_linear(
                     gguf.read_tensor_rows_into(name, src_row, 1, &mut single_raw)?;
                     &single_raw
                 };
-                for (kg, blk) in raw_row.chunks_exact(blk_bytes).enumerate() {
-                    if is_q6_k {
-                        pack_q6_k_block_into_tile(blk, qw_tile, sc_tile, kg, lane);
-                    } else {
-                        pack_q5_k_block_into_tile(blk, qw_tile, sc_tile, kg, lane);
-                    }
+                for (kg, blk) in raw_row[byte_off..byte_off + byte_len]
+                    .chunks_exact(blk_bytes)
+                    .enumerate()
+                {
+                    pack_blk(blk, qw_tile, sc_tile, kg, lane);
                 }
             }
             Ok(())
-        })?;
+        };
 
-    Ok(if is_q6_k {
-        PackedLinear::Q6k {
-            rows: pad_n,
-            cols,
-            qw,
-            sc,
-        }
+    if parallel {
+        qw.par_chunks_exact_mut(qw_per_tile)
+            .zip(sc.par_chunks_exact_mut(sc_per_tile))
+            .enumerate()
+            .try_for_each(fill_tile)?;
     } else {
-        PackedLinear::Q5k {
+        qw.chunks_exact_mut(qw_per_tile)
+            .zip(sc.chunks_exact_mut(sc_per_tile))
+            .enumerate()
+            .try_for_each(fill_tile)?;
+    }
+    Ok((qw, sc, cols))
+}
+
+/// Zero-float bit-level `TILE_N = 16` streaming repack of any native dense `K_BLK = 256` format
+/// (`Q6_K`, `Q5_K`, `IQ4_XS`, `Q3_K`, `IQ3_XXS`, `IQ3_S`).
+pub fn stream_gguf_raw_k256_linear(
+    gguf: &GgufLoader,
+    name: &str,
+    row_slice: (usize, usize),
+    pad_n: usize,
+    maps: (RowMap<'_>, ColMap),
+    dtype: TensorDType,
+) -> Result<PackedLinear, HfError> {
+    let (qw, sc, cols) =
+        stream_gguf_raw_k256_tiles(gguf, name, row_slice, pad_n, maps, dtype, true)?;
+    Ok(match dtype {
+        TensorDType::Q6K => PackedLinear::Q6k {
             rows: pad_n,
             cols,
             qw,
             sc,
-        }
+        },
+        TensorDType::Q5K => PackedLinear::Q5k {
+            rows: pad_n,
+            cols,
+            qw,
+            sc,
+        },
+        other => PackedLinear::LowBit {
+            dtype: other,
+            rows: pad_n,
+            cols,
+            qw,
+            sc,
+        },
     })
+}
+
+/// Zero-float pure bit-level `TILE_N = 16` streaming repack of GGUF `Q6_K` or `Q5_K` slices
+/// (supporting both [`RowMap::Identity`] and [`RowMap::Rope`], zero FP32 intermediates).
+pub fn stream_gguf_raw_kquant_linear(
+    gguf: &GgufLoader,
+    name: &str,
+    row_slice: (usize, usize),
+    pad_n: usize,
+    row_map: RowMap<'_>,
+    is_q6_k: bool,
+) -> Result<PackedLinear, HfError> {
+    let dtype = if is_q6_k {
+        TensorDType::Q6K
+    } else {
+        TensorDType::Q5K
+    };
+    stream_gguf_raw_k256_linear(
+        gguf,
+        name,
+        row_slice,
+        pad_n,
+        (row_map, ColMap::Identity),
+        dtype,
+    )
 }
 
 /// Unified 4-axis streaming tile engine (`< 4 MiB` per-worker scratch) composing any
@@ -1295,7 +1514,7 @@ pub fn stream_gguf_tiles<P: TilePacker>(
     name: &str,
     (row_offset, rows): (usize, usize),
     (pad_n, pad_k_opt): (usize, Option<usize>),
-    (row_map, col_map): (RowMap, ColMap),
+    (row_map, col_map): (RowMap<'_>, ColMap),
     packer: P,
     parallel: bool,
 ) -> Result<(Vec<u32>, Vec<u16>, usize), HfError> {
@@ -1306,16 +1525,11 @@ pub fn stream_gguf_tiles<P: TilePacker>(
             ggml_type: info.ggml_type.name().to_owned(),
         });
     }
-    let cols = info.cols;
+    let src_cols = info.cols;
+    row_map.validate(row_offset, rows, info.total_rows, name)?;
+    col_map.validate(src_cols, name)?;
+    let cols = col_map.dst_cols(src_cols);
     let pad_k = pad_k_opt.unwrap_or(cols);
-    if row_offset.saturating_add(rows) > info.total_rows {
-        return Err(HfError::InvalidShape(format!(
-            "GGUF tensor `{name}` slice [{row_offset}..{}) exceeds total_rows={}",
-            row_offset + rows,
-            info.total_rows
-        )));
-    }
-    col_map.validate(cols, name)?;
     let (mut qw, mut sc, qw_per_tile, sc_per_tile) =
         packer.prepare(rows, cols, pad_n, pad_k, name)?;
     let (row_bytes, ggml_type) = (info.row_bytes, info.ggml_type);
@@ -1341,7 +1555,7 @@ pub fn stream_gguf_tiles<P: TilePacker>(
             let mut f32_src = if use_raw {
                 Vec::new()
             } else {
-                vec![0.0f32; cols]
+                vec![0.0f32; src_cols]
             };
             let mut f32_dst = if use_raw || (col_map == ColMap::Identity && pad_k == cols) {
                 Vec::new()
@@ -1364,7 +1578,7 @@ pub fn stream_gguf_tiles<P: TilePacker>(
                 {
                     continue;
                 }
-                dequantize_ggml_row_to_f32(ggml_type, raw_row, cols, &mut f32_src, name)?;
+                dequantize_ggml_row_to_f32(ggml_type, raw_row, src_cols, &mut f32_src, name)?;
                 let pack_slice = if col_map == ColMap::Identity && pad_k == cols {
                     f32_src.as_slice()
                 } else {
@@ -1397,7 +1611,7 @@ pub fn stream_gguf_linear<P: TilePacker>(
     name: &str,
     slice: (usize, usize),
     padded: (usize, Option<usize>),
-    maps: (RowMap, ColMap),
+    maps: (RowMap<'_>, ColMap),
     packer: P,
 ) -> Result<PackedLinear, HfError> {
     let (qw, sc, pad_k) = stream_gguf_tiles(gguf, name, slice, padded, maps, packer, true)?;
@@ -1442,22 +1656,18 @@ fn pack_gguf_expert_gate_up<P: TilePacker>(
     packer.interleave_gate_up((&g_qw, &g_sc), (&u_qw, &u_sc), moe_inter, hidden)
 }
 
-/// Unified MoE routed-expert streamer for stacked 3D `ffn_{gate,up,down}_exps`, stacked fused
-/// `ffn_gate_up_exps`, and split 2D `ffn_{gate,up,down}.{e}` layouts using any [`TilePacker`].
-pub fn stream_gguf_moe_experts<P: TilePacker>(
+fn stream_gguf_moe_gate_up_u16<P: TilePacker>(
     gguf: &GgufLoader,
     layer: usize,
     num_experts: usize,
     moe_inter: usize,
     hidden: usize,
     packer: P,
-) -> Result<(PackedExpertBank, PackedExpertBank), HfError> {
+) -> Result<PackedExpertBank, HfError> {
     let pfx = format!("blk.{layer}");
     let gate_exps = format!("{pfx}.ffn_gate_exps.weight");
     let up_exps = format!("{pfx}.ffn_up_exps.weight");
     let gu_exps = format!("{pfx}.ffn_gate_up_exps.weight");
-    let dn_exps = format!("{pfx}.ffn_down_exps.weight");
-
     let gu_parts = if gguf.has_tensor(&gate_exps) && gguf.has_tensor(&up_exps) {
         par_collect_experts(num_experts, |e| {
             pack_gguf_expert_gate_up(
@@ -1498,7 +1708,20 @@ pub fn stream_gguf_moe_experts<P: TilePacker>(
             )
         })?
     };
+    let (gu_qw, gu_sc) = concat_u32_and(gu_parts);
+    Ok(packer.into_expert_bank(num_experts, 2 * moe_inter, hidden, gu_qw, gu_sc))
+}
 
+fn stream_gguf_moe_down_u16<P: TilePacker>(
+    gguf: &GgufLoader,
+    layer: usize,
+    num_experts: usize,
+    moe_inter: usize,
+    hidden: usize,
+    packer: P,
+) -> Result<PackedExpertBank, HfError> {
+    let pfx = format!("blk.{layer}");
+    let dn_exps = format!("{pfx}.ffn_down_exps.weight");
     let maps = (RowMap::Identity, ColMap::Identity);
     let dn_stacked = gguf.has_tensor(&dn_exps);
     let dn_parts = par_collect_experts(num_experts, |e| {
@@ -1523,11 +1746,169 @@ pub fn stream_gguf_moe_experts<P: TilePacker>(
         }
         Ok((qw, sc))
     })?;
-
-    let (gu_qw, gu_sc) = concat_u32_and(gu_parts);
     let (dn_qw, dn_sc) = concat_u32_and(dn_parts);
-    Ok((
-        packer.into_expert_bank(num_experts, 2 * moe_inter, hidden, gu_qw, gu_sc),
-        packer.into_expert_bank(num_experts, hidden, moe_inter, dn_qw, dn_sc),
-    ))
+    Ok(packer.into_expert_bank(num_experts, hidden, moe_inter, dn_qw, dn_sc))
+}
+
+fn stream_gguf_moe_gate_up_lowbit(
+    gguf: &GgufLoader,
+    layer: usize,
+    num_experts: usize,
+    moe_inter: usize,
+    hidden: usize,
+    dtype: TensorDType,
+) -> Result<PackedExpertBank, HfError> {
+    let spec = dtype
+        .quant_spec()
+        .ok_or_else(|| HfError::UnsupportedDtype(format!("missing QuantSpec for {dtype:?}")))?;
+    let pfx = format!("blk.{layer}");
+    let gate_exps = format!("{pfx}.ffn_gate_exps.weight");
+    let up_exps = format!("{pfx}.ffn_up_exps.weight");
+    let gu_exps = format!("{pfx}.ffn_gate_up_exps.weight");
+    let maps = (RowMap::Identity, ColMap::Identity);
+    let parts = par_collect_experts(num_experts, |e| {
+        let ((gk, go), (uk, uo)) = if gguf.has_tensor(&gate_exps) && gguf.has_tensor(&up_exps) {
+            (
+                (gate_exps.clone(), e * moe_inter),
+                (up_exps.clone(), e * moe_inter),
+            )
+        } else if gguf.has_tensor(&gu_exps) {
+            let base = e * 2 * moe_inter;
+            ((gu_exps.clone(), base), (gu_exps.clone(), base + moe_inter))
+        } else {
+            (
+                (format!("{pfx}.ffn_gate.{e}.weight"), 0),
+                (format!("{pfx}.ffn_up.{e}.weight"), 0),
+            )
+        };
+        let (g_qw, g_sc, g_k) =
+            stream_gguf_raw_k256_tiles(gguf, &gk, (go, moe_inter), moe_inter, maps, dtype, false)?;
+        let (u_qw, u_sc, u_k) =
+            stream_gguf_raw_k256_tiles(gguf, &uk, (uo, moe_inter), moe_inter, maps, dtype, false)?;
+        if g_k != hidden || u_k != hidden {
+            return Err(HfError::InvalidShape(format!(
+                "MoE layer {layer} expert {e} gate/up cols ({g_k}, {u_k}) != hidden={hidden}"
+            )));
+        }
+        Ok(interleave_tiled_gate_up_u8(
+            (&g_qw, &g_sc),
+            (&u_qw, &u_sc),
+            moe_inter,
+            hidden,
+            (spec.u32_per_tile_group, spec.scale_elems_per_tile_group),
+        )?)
+    })?;
+    let (qw, sc) = concat_u32_and(parts);
+    Ok(PackedExpertBank::LowBit {
+        dtype,
+        num_experts,
+        rows_per_expert: 2 * moe_inter,
+        cols: hidden,
+        qw,
+        sc,
+    })
+}
+
+fn stream_gguf_moe_down_lowbit(
+    gguf: &GgufLoader,
+    layer: usize,
+    num_experts: usize,
+    moe_inter: usize,
+    hidden: usize,
+    dtype: TensorDType,
+) -> Result<PackedExpertBank, HfError> {
+    let pfx = format!("blk.{layer}");
+    let dn_exps = format!("{pfx}.ffn_down_exps.weight");
+    let dn_stacked = gguf.has_tensor(&dn_exps);
+    let maps = (RowMap::Identity, ColMap::Identity);
+    let parts = par_collect_experts(num_experts, |e| {
+        let (key, row_off) = if dn_stacked {
+            (dn_exps.clone(), e * hidden)
+        } else {
+            (format!("{pfx}.ffn_down.{e}.weight"), 0)
+        };
+        let (qw, sc, k) =
+            stream_gguf_raw_k256_tiles(gguf, &key, (row_off, hidden), hidden, maps, dtype, false)?;
+        if k != moe_inter {
+            return Err(HfError::InvalidShape(format!(
+                "MoE layer {layer} expert {e} down cols {k} != moe_inter={moe_inter}"
+            )));
+        }
+        Ok((qw, sc))
+    })?;
+    let (qw, sc) = concat_u32_and(parts);
+    Ok(PackedExpertBank::LowBit {
+        dtype,
+        num_experts,
+        rows_per_expert: hidden,
+        cols: moe_inter,
+        qw,
+        sc,
+    })
+}
+
+/// Streams routed MoE experts for `layer` using per-layer `(gu_dtype, dn_dtype)` (supporting
+/// mixed-format RCO layers across `W4A16_G32_ASYM`, `W3A16_G64`, and all 9 native low-bit formats).
+pub fn stream_gguf_moe_experts_per_layer(
+    gguf: &GgufLoader,
+    layer: usize,
+    num_experts: usize,
+    moe_inter: usize,
+    hidden: usize,
+    gu_dtype: TensorDType,
+    dn_dtype: TensorDType,
+) -> Result<(PackedExpertBank, PackedExpertBank), HfError> {
+    let gu_bank = match gu_dtype {
+        TensorDType::W4A16G32Asym => stream_gguf_moe_gate_up_u16(
+            gguf,
+            layer,
+            num_experts,
+            moe_inter,
+            hidden,
+            W4G32AsymPacker,
+        )?,
+        TensorDType::W3A16G64 => {
+            stream_gguf_moe_gate_up_u16(gguf, layer, num_experts, moe_inter, hidden, W3G64Packer)?
+        }
+        dt if raw_k256_descriptor(dt).is_some() => {
+            stream_gguf_moe_gate_up_lowbit(gguf, layer, num_experts, moe_inter, hidden, dt)?
+        }
+        other => {
+            return Err(HfError::UnsupportedDtype(format!(
+                "unsupported GGUF MoE gate_up dtype {other:?} on layer {layer}"
+            )))
+        }
+    };
+    let dn_bank = match dn_dtype {
+        TensorDType::W4A16G32Asym => {
+            stream_gguf_moe_down_u16(gguf, layer, num_experts, moe_inter, hidden, W4G32AsymPacker)?
+        }
+        TensorDType::W3A16G64 => {
+            stream_gguf_moe_down_u16(gguf, layer, num_experts, moe_inter, hidden, W3G64Packer)?
+        }
+        dt if raw_k256_descriptor(dt).is_some() => {
+            stream_gguf_moe_down_lowbit(gguf, layer, num_experts, moe_inter, hidden, dt)?
+        }
+        other => {
+            return Err(HfError::UnsupportedDtype(format!(
+                "unsupported GGUF MoE down dtype {other:?} on layer {layer}"
+            )))
+        }
+    };
+    Ok((gu_bank, dn_bank))
+}
+
+/// Unified MoE routed-expert streamer for stacked 3D `ffn_{gate,up,down}_exps`, stacked fused
+/// `ffn_gate_up_exps`, and split 2D `ffn_{gate,up,down}.{e}` layouts using any [`TilePacker`].
+pub fn stream_gguf_moe_experts<P: TilePacker>(
+    gguf: &GgufLoader,
+    layer: usize,
+    num_experts: usize,
+    moe_inter: usize,
+    hidden: usize,
+    packer: P,
+) -> Result<(PackedExpertBank, PackedExpertBank), HfError> {
+    let gu = stream_gguf_moe_gate_up_u16(gguf, layer, num_experts, moe_inter, hidden, packer)?;
+    let dn = stream_gguf_moe_down_u16(gguf, layer, num_experts, moe_inter, hidden, packer)?;
+    Ok((gu, dn))
 }

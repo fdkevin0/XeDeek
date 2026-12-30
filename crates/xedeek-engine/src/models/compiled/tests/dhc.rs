@@ -718,6 +718,7 @@ fn synthetic_dhc_manifest(dir: &std::path::Path) -> xedeek_model_io::HfDirManife
         lm_head_dtype: TensorDType::Q8_0,
         gu_dtype: TensorDType::W3A16G64,
         dn_dtype: TensorDType::W4A16G128,
+        layer_moe_quants: Vec::new(),
         fp8_block_size: (128, 128),
         layer_prefix: "model.layers.".into(),
         has_vision: false,
@@ -1150,6 +1151,6 @@ fn qwen4exp_gguf_compiled_plan_vram_budget_and_native_precision_disclosure() {
     );
     assert_eq!(
         format_dhc_weight_precision(&src_q3, &man_q3, "output"),
-        "native (GGUF W3A16_G64)"
+        "native (GGUF q3_k)"
     );
 }

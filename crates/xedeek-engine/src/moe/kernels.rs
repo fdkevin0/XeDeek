@@ -4,10 +4,11 @@
 
 use xedeek_core::ModelConfig;
 use xedeek_gpu::{
-    ComputeSink, DeviceArena, Event, KernelCatalog, L0Error, L0Result, MoeDownReduceArgs,
-    MoeDownReduceHcInjectParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels,
-    MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512Stage2Params,
-    MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams, Mxfp4Kernels, Nvfp4Kernels,
+    ComputeSink, DeviceArena, Event, KernelCatalog, L0Error, L0Result, LowBitKernels,
+    MoeDownReduceArgs, MoeDownReduceHcInjectParams, MoeGroupedDownStage1Params,
+    MoeGroupedGateUpParams, MoeKernels, MoeM1DownAccumParams, MoeM1GateUpParams,
+    MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams,
+    Mxfp4Kernels, Nvfp4Kernels,
 };
 
 use crate::causal_target::{DenseNvfp4SeqBuf, DevSlice, ExpertQuant, MAX_VERIFY_M};
@@ -617,7 +618,23 @@ impl GroupedMoeDispatch {
     }
 }
 
-/// Dispatches `M=1` MoE Gate+Up/Up projection + activation across all 5 [`ExpertQuant`]s.
+#[inline]
+const fn is_moe_lowbit(q: ExpertQuant) -> bool {
+    matches!(
+        q,
+        ExpertQuant::Iq4Xs
+            | ExpertQuant::Q3K
+            | ExpertQuant::Iq3Xxs
+            | ExpertQuant::Iq3S
+            | ExpertQuant::Q2K
+            | ExpertQuant::Q2_0
+            | ExpertQuant::Iq2Xxs
+            | ExpertQuant::Iq2Xs
+            | ExpertQuant::Iq2S
+    )
+}
+
+/// Dispatches `M=1` MoE Gate+Up/Up projection + activation across all [`ExpertQuant`]s.
 pub(crate) fn dispatch_moe_gu_m1<S: ComputeSink + ?Sized>(
     cat: &KernelCatalog,
     sink: &mut S,
@@ -631,6 +648,16 @@ pub(crate) fn dispatch_moe_gu_m1<S: ComputeSink + ?Sized>(
         Mxfp4Kernels::new(cat),
     );
     use {ExpertQuant as Q, MoeActivation as A};
+    if is_moe_lowbit(d.quants.0) && matches!(d.activation, A::SwiGlu { .. }) {
+        return LowBitKernels::new(cat).moe_m1_gate_up_swiglu(
+            sink,
+            d.quants.0,
+            &p,
+            (na, h),
+            None,
+            &[],
+        );
+    }
     match (d.quants.0, d.activation) {
         (Q::W3A16G64, A::SwiGlu { .. }) => {
             mk.moe_w3a16_gate_up_swiglu(sink, &p, (na, h), 0, None, &[])
@@ -650,7 +677,7 @@ pub(crate) fn dispatch_moe_gu_m1<S: ComputeSink + ?Sized>(
     }
 }
 
-/// Dispatches `M=1` MoE Down+Accum across all 5 [`ExpertQuant`]s.
+/// Dispatches `M=1` MoE Down+Accum across all [`ExpertQuant`]s.
 pub(crate) fn dispatch_moe_dn_m1<S: ComputeSink + ?Sized>(
     cat: &KernelCatalog,
     sink: &mut S,
@@ -658,6 +685,9 @@ pub(crate) fn dispatch_moe_dn_m1<S: ComputeSink + ?Sized>(
     signal: Option<&Event>,
 ) -> L0Result<()> {
     let p = d.dn_params();
+    if is_moe_lowbit(d.quants.1) {
+        return LowBitKernels::new(cat).moe_m1_down_accum(sink, d.quants.1, &p, signal, &[]);
+    }
     use ExpertQuant as Q;
     match d.quants.1 {
         Q::W3A16G64 if signal.is_some() => Err(L0Error::InvalidArgument(
@@ -672,10 +702,11 @@ pub(crate) fn dispatch_moe_dn_m1<S: ComputeSink + ?Sized>(
         }
         Q::Nvfp4G16 => Nvfp4Kernels::new(cat).moe_nvfp4_down_accum(sink, &p, 0, signal, &[]),
         Q::Mxfp4G32 => Mxfp4Kernels::new(cat).moe_mxfp4_down_accum(sink, &p, signal, &[]),
+        _ => unreachable!("low-bit formats handled above"),
     }
 }
 
-/// Dispatches grouped MoE Gate+Up/Up + activation across all 5 [`ExpertQuant`]s.
+/// Dispatches grouped MoE Gate+Up/Up + activation across all [`ExpertQuant`]s.
 pub(crate) fn dispatch_moe_gu_grouped<S: ComputeSink + ?Sized>(
     cat: &KernelCatalog,
     sink: &mut S,
@@ -689,6 +720,9 @@ pub(crate) fn dispatch_moe_gu_grouped<S: ComputeSink + ?Sized>(
         Mxfp4Kernels::new(cat),
     );
     use {ExpertQuant as Q, MoeActivation as A};
+    if is_moe_lowbit(d.quants.0) && matches!(d.activation, A::SwiGlu { .. }) {
+        return LowBitKernels::new(cat).moe_grouped_gate_up_swiglu(sink, d.quants.0, &p, None, &[]);
+    }
     match (d.quants.0, d.activation) {
         (Q::Nvfp4G16, A::SwiGlu { .. }) => nk.moe_nvfp4_gate_up_swiglu_grouped(sink, &p, None, &[]),
         (Q::W4A16G32Asym, A::SwiGlu { .. }) => {
@@ -705,7 +739,7 @@ pub(crate) fn dispatch_moe_gu_grouped<S: ComputeSink + ?Sized>(
     }
 }
 
-/// Dispatches grouped MoE Down+Accum across all 5 [`ExpertQuant`]s.
+/// Dispatches grouped MoE Down+Accum across all [`ExpertQuant`]s.
 pub(crate) fn dispatch_moe_dn_grouped<S: ComputeSink + ?Sized>(
     cat: &KernelCatalog,
     sink: &mut S,
@@ -723,6 +757,16 @@ pub(crate) fn dispatch_moe_dn_grouped<S: ComputeSink + ?Sized>(
         hidden: d.hidden,
         residual_add: d.io.residual_add,
     };
+    if is_moe_lowbit(d.quants.1) {
+        return LowBitKernels::new(cat).moe_grouped_down_accum(
+            sink,
+            d.quants.1,
+            &s1,
+            &r,
+            signal,
+            &[],
+        );
+    }
     use ExpertQuant as Q;
     match d.quants.1 {
         Q::Nvfp4G16 => {
@@ -740,6 +784,7 @@ pub(crate) fn dispatch_moe_dn_grouped<S: ComputeSink + ?Sized>(
         Q::Mxfp4G32 => {
             Mxfp4Kernels::new(cat).moe_mxfp4_down_grouped_accum(sink, &s1, &r, signal, &[])
         }
+        _ => unreachable!("low-bit formats handled above"),
     }
 }
 

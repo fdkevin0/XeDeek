@@ -44,8 +44,17 @@ pub use draft_parse::{
 pub use family::detect_model_family;
 use family::{detect_model_family_raw, is_nemochonk_params};
 
-/// Auto-detects the speculative drafter family ([`HfDraftFamily`]) from a local HF directory.
+/// Auto-detects the speculative drafter family ([`HfDraftFamily`]) from a local HF directory or GGUF.
 pub fn detect_draft_family(hf_dir: &Path) -> Result<HfDraftFamily, HfError> {
+    if crate::gguf::is_gguf_model_path(hf_dir) {
+        if gguf_has_embedded_mtp(hf_dir) {
+            return Ok(HfDraftFamily::Qwen4Mtp);
+        }
+        return Err(HfError::InvalidInput(format!(
+            "GGUF checkpoint {} has no embedded MTP layer (blk.{{nl}}.nextn.*)",
+            hf_dir.display()
+        )));
+    }
     if dir_matches_st(hf_dir, loader_has_nemochonk_mtp) {
         return Ok(HfDraftFamily::NemoChonkMtp);
     }
@@ -138,9 +147,73 @@ fn dir_matches_st(hf_dir: &Path, pred: fn(&SafetensorsLoader) -> bool) -> bool {
         && SafetensorsLoader::open(hf_dir).is_ok_and(|l| pred(&l))
 }
 
-/// Returns `true` if `hf_dir` contains embedded MTP weights (`Qwen4` `mtp.*` or `NemoChonk` `mtp_layers.*`).
+fn gguf_has_embedded_mtp(path: &Path) -> bool {
+    crate::gguf::is_gguf_model_path(path)
+        && crate::gguf::GgufLoader::open(path)
+            .and_then(|g| inspect_gguf(&g, path))
+            .is_ok_and(|m| m.has_embedded_mtp)
+}
+
+/// Builds a Pass-1 [`HfDirManifest`] for an open [`crate::gguf::GgufLoader`] (`< 5 ms`, zero weight reads).
+pub fn inspect_gguf(
+    gguf: &crate::gguf::GgufLoader,
+    model_path: &Path,
+) -> Result<HfDirManifest, HfError> {
+    let meta = crate::gguf::config::parse_gguf_arch_meta(gguf)?;
+    let extras = crate::gguf::config::probe_gguf_flash_next_extras(gguf, &meta)?;
+    let fingerprint = crate::gguf::compute_gguf_fingerprint(gguf.shard_paths())?;
+    let has_real_ple = extras.ple_meta.is_some();
+    let draft_family = extras.has_embedded_mtp.then_some(HfDraftFamily::Qwen4Mtp);
+    let draft_reserve_bytes = if extras.has_embedded_mtp {
+        estimate_embedded_mtp_vram(&meta.config)
+    } else {
+        0
+    };
+    Ok(HfDirManifest {
+        model_dir: model_path.to_path_buf(),
+        config: meta.config,
+        family: meta.config.family,
+        draft_family,
+        dflash2: None,
+        prequant: PreQuantFormat::None,
+        moe_quant: meta.moe_quant,
+        lm_head_dtype: meta.lm_head_dtype,
+        gu_dtype: meta.gu_dtype,
+        dn_dtype: meta.dn_dtype,
+        layer_moe_quants: meta.layer_moe_quants,
+        fp8_block_size: (128, 128),
+        layer_prefix: crate::gguf::config::GGUF_VIRTUAL_LAYER_PREFIX.to_owned(),
+        has_vision: false,
+        has_embedded_mtp: extras.has_embedded_mtp,
+        has_real_ple,
+        ple_meta: extras.ple_meta,
+        layer_dhc: extras.layer_dhc,
+        layer_mlp_dhc: extras.layer_mlp_dhc,
+        final_dhc: extras.final_dhc,
+        total_safetensors_bytes: gguf.total_bytes(),
+        draft_reserve_bytes,
+        fingerprint,
+    })
+}
+
+/// Pass-1 metadata inspector (`< 5 ms`, zero weight payload reads) dispatching cleanly between
+/// single/split GGUF checkpoints and HuggingFace/Mistral Safetensors directories.
+pub fn inspect_model_path(path: &Path) -> Result<HfDirManifest, HfError> {
+    if crate::gguf::is_gguf_model_path(path) {
+        let gguf = crate::gguf::GgufLoader::open(path)?;
+        inspect_gguf(&gguf, path)
+    } else {
+        inspect_hf_dir(path)
+    }
+}
+
+/// Returns `true` if `hf_dir` contains embedded MTP weights (`Qwen4` `mtp.*`/GGUF `blk.{nl}.nextn.*`
+/// or `NemoChonk` `mtp_layers.*`).
 #[must_use]
 pub fn dir_has_embedded_mtp(hf_dir: &Path) -> bool {
+    if crate::gguf::is_gguf_model_path(hf_dir) {
+        return gguf_has_embedded_mtp(hf_dir);
+    }
     dir_matches_st(hf_dir, |l| {
         loader_has_nemochonk_mtp(l) || loader_has_dhc_embedded_mtp(l)
     })
@@ -149,12 +222,13 @@ pub fn dir_has_embedded_mtp(hf_dir: &Path) -> bool {
 /// Returns `true` if a standalone `draft_model` is configured or `model_dir` has embedded MTP.
 #[must_use]
 pub fn has_available_draft(model_dir: &Path, draft_model: Option<&Path>) -> bool {
-    if crate::gguf::is_gguf_model_path(model_dir)
-        || draft_model.is_some_and(crate::gguf::is_gguf_model_path)
-    {
-        return false;
+    if let Some(d) = draft_model.filter(|p| !p.as_os_str().is_empty()) {
+        if crate::gguf::is_gguf_model_path(d) {
+            return gguf_has_embedded_mtp(d);
+        }
+        return !crate::gguf::is_gguf_model_path(model_dir);
     }
-    draft_model.is_some_and(|p| !p.as_os_str().is_empty()) || dir_has_embedded_mtp(model_dir)
+    dir_has_embedded_mtp(model_dir)
 }
 
 /// Resolves the tokenizer JSON path for `model_dir`.
@@ -178,16 +252,20 @@ pub fn resolve_tokenizer_path(model_dir: &Path, override_path: Option<&Path>) ->
 /// Estimates the conservative GPU VRAM reserve (bytes) required for a speculative drafter.
 #[must_use]
 pub fn estimate_draft_vram_reserve_bytes(target_dir: &Path, draft_dir: Option<&Path>) -> u64 {
-    if crate::gguf::is_gguf_model_path(target_dir)
-        || draft_dir.is_some_and(crate::gguf::is_gguf_model_path)
-    {
-        return 0;
-    }
     let dir = match draft_dir {
         Some(d) => d,
         None if dir_has_embedded_mtp(target_dir) => target_dir,
         None => return 0,
     };
+    if crate::gguf::is_gguf_model_path(dir) {
+        return inspect_model_path(dir)
+            .ok()
+            .filter(|m| m.has_embedded_mtp)
+            .map_or(0, |m| m.draft_reserve_bytes);
+    }
+    if crate::gguf::is_gguf_model_path(target_dir) {
+        return 0;
+    }
     inspect_hf_draft_dir(dir).map_or(512 * 1024 * 1024, |m| m.draft_reserve_bytes)
 }
 
@@ -254,6 +332,7 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
         lm_head_dtype: parsed.lm_head_dtype,
         gu_dtype: parsed.gu_dtype,
         dn_dtype: parsed.dn_dtype,
+        layer_moe_quants: Vec::new(),
         fp8_block_size,
         layer_prefix: parsed.layer_prefix,
         has_vision,
@@ -271,6 +350,22 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
 
 /// Inspects a local HuggingFace speculative drafter directory in `< 5 ms`.
 pub fn inspect_hf_draft_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
+    if crate::gguf::is_gguf_model_path(hf_dir) {
+        let gguf = crate::gguf::GgufLoader::open(hf_dir)?;
+        let mut m = inspect_gguf(&gguf, hf_dir)?;
+        if !m.has_embedded_mtp {
+            return Err(HfError::InvalidInput(format!(
+                "GGUF checkpoint {} has no embedded MTP layer",
+                hf_dir.display()
+            )));
+        }
+        m.config.num_hidden_layers = 1;
+        m.config.mixer.full_attn_stride = 1;
+        m.config.active_lm_head_vocab = m.config.vocab_size.min(32_768) & !63;
+        "mtp.layers.".clone_into(&mut m.layer_prefix);
+        m.draft_family = Some(HfDraftFamily::Qwen4Mtp);
+        return Ok(m);
+    }
     match detect_draft_family(hf_dir)? {
         HfDraftFamily::Qwen4Mtp => {
             let hf_cfg = read_config_json(hf_dir)?;

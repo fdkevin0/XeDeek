@@ -294,15 +294,27 @@ impl GgmlType {
                 | Self::IQ3_S
                 | Self::Q2_K
                 | Self::Q2_0
+                | Self::IQ2_XXS
+                | Self::IQ2_XS
+                | Self::IQ2_S
+                | Self::IQ1_M
         )
     }
 
-    /// Returns `true` for supported low-bit (`<= 3.5 bpw`) formats (`Q3_K`, `IQ3_XXS`, `IQ3_S`, `Q2_K`, `Q2_0`).
+    /// Returns `true` for supported low-bit (`<= 3.5 bpw`) formats.
     #[must_use]
     pub const fn is_low_bit(self) -> bool {
         matches!(
             self,
-            Self::Q3_K | Self::IQ3_XXS | Self::IQ3_S | Self::Q2_K | Self::Q2_0
+            Self::Q3_K
+                | Self::IQ3_XXS
+                | Self::IQ3_S
+                | Self::Q2_K
+                | Self::Q2_0
+                | Self::IQ2_XXS
+                | Self::IQ2_XS
+                | Self::IQ2_S
+                | Self::IQ1_M
         )
     }
 

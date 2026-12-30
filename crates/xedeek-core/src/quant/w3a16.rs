@@ -117,6 +117,9 @@ fn select_w3_scale(grp: &[f32], clip_ratios: &[f32]) -> u16 {
     if base <= 0.0 {
         return f32_to_f16_bits(base);
     }
+    if let &[only] = clip_ratios {
+        return f32_to_f16_bits(base * only);
+    }
     let mut best_h = 0u16;
     let mut best_mse = f32::INFINITY;
     for &ratio in clip_ratios {

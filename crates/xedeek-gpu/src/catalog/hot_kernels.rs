@@ -459,6 +459,67 @@ hot_kernels! {
             t.sub(H::DenseQuantGateUpDpas { fmt }, u, &format!("launch_dense_quant_gate_up_dpasINS0_11dense_quant{pol}EE"));
         }
     },
+
+    // LowBitDense (28: 7 per format across Iq4Xs, Q3K, Iq3Xxs, Iq3S)
+    LowBitDenseGemv { fmt: usize, sk8: bool } @ LowBitDense [8] => fmt * 2 + sk8 as usize ; |t, u| {
+        for (fmt, pol) in ["11Iq4XsPolicy", "9Q3KPolicy", "12Iq3XxsPolicy", "10Iq3SPolicy"].into_iter().enumerate() {
+            for (i, sk) in SK_1_8.into_iter().enumerate() {
+                t.sub(H::LowBitDenseGemv { fmt, sk8: i == 1 }, u, &format!("launch_lowbit_dense_gemv_slmINS0_6lowbit{pol}ELi{sk}EE"));
+            }
+        }
+    },
+    LowBitDenseDpasVerify { fmt: usize, m8: bool, sk8: bool } @ LowBitDense [16] => fmt * 4 + (m8 as usize) * 2 + sk8 as usize ; |t, u| {
+        for (fmt, pol) in ["11Iq4XsPolicy", "9Q3KPolicy", "12Iq3XxsPolicy", "10Iq3SPolicy"].into_iter().enumerate() {
+            for (mi, mb) in M_48.into_iter().enumerate() {
+                for (si, sk) in SK_1_8.into_iter().enumerate() {
+                    t.sub(H::LowBitDenseDpasVerify { fmt, m8: mi == 1, sk8: si == 1 }, u, &format!("launch_lowbit_dense_dpas_verify_slmINS0_6lowbit{pol}ELi{mb}ELi{sk}EE"));
+                }
+            }
+        }
+    },
+    LowBitDenseDpasPrefill { fmt: usize } @ LowBitDense [4] => fmt ; |t, u| {
+        for (fmt, pol) in ["11Iq4XsPolicy", "9Q3KPolicy", "12Iq3XxsPolicy", "10Iq3SPolicy"].into_iter().enumerate() {
+            t.sub(H::LowBitDenseDpasPrefill { fmt }, u, &format!("launch_lowbit_dense_dpas_prefillINS0_6lowbit{pol}EE"));
+        }
+    },
+    LowBitDenseGateUpSilu { fmt: usize, sk8: bool } @ LowBitDense [8] => fmt * 2 + sk8 as usize ; |t, u| {
+        for (fmt, pol) in ["11Iq4XsPolicy", "9Q3KPolicy", "12Iq3XxsPolicy", "10Iq3SPolicy"].into_iter().enumerate() {
+            for (i, sk) in SK_1_8.into_iter().enumerate() {
+                t.sub(H::LowBitDenseGateUpSilu { fmt, sk8: i == 1 }, u, &format!("launch_lowbit_dense_gate_up_silu_slmINS0_6lowbit{pol}ELi{sk}EE"));
+            }
+        }
+    },
+    LowBitDenseGateUpDpas { fmt: usize } @ LowBitDense [4] => fmt ; |t, u| {
+        for (fmt, pol) in ["11Iq4XsPolicy", "9Q3KPolicy", "12Iq3XxsPolicy", "10Iq3SPolicy"].into_iter().enumerate() {
+            t.sub(H::LowBitDenseGateUpDpas { fmt }, u, &format!("launch_lowbit_dense_gate_up_dpasINS0_6lowbit{pol}EE"));
+        }
+    },
+
+    // MoeLowBit (36: 6 per family across Iq4Xs, Q3K, Iq3Xxs, Iq3S, Q2K[+Q2_0], Iq2[XXS/XS/S])
+    MoeLowBitGateUpSwiglu { fam: usize, sk8: bool } @ MoeLowBit [12] => fam * 2 + sk8 as usize ; |t, u| {
+        for (fam, pol) in ["11Iq4XsPolicy", "9Q3KPolicy", "12Iq3XxsPolicy", "10Iq3SPolicy", "9Q2KPolicy", "9Iq2Policy"].into_iter().enumerate() {
+            for (i, sk) in SK_1_8.into_iter().enumerate() {
+                t.sub(H::MoeLowBitGateUpSwiglu { fam, sk8: i == 1 }, u, &format!("launch_moe_lowbit_gate_up_swigluINS0_6lowbit{pol}ELi{sk}EE"));
+            }
+        }
+    },
+    MoeLowBitDownAccum { fam: usize, sk2: bool } @ MoeLowBit [12] => fam * 2 + sk2 as usize ; |t, u| {
+        for (fam, pol) in ["11Iq4XsPolicy", "9Q3KPolicy", "12Iq3XxsPolicy", "10Iq3SPolicy", "9Q2KPolicy", "9Iq2Policy"].into_iter().enumerate() {
+            for (i, sk) in SK_1_2.into_iter().enumerate() {
+                t.sub(H::MoeLowBitDownAccum { fam, sk2: i == 1 }, u, &format!("launch_moe_lowbit_down_accumINS0_6lowbit{pol}ELi{sk}EE"));
+            }
+        }
+    },
+    MoeLowBitGateUpGrouped { fam: usize } @ MoeLowBit [6] => fam ; |t, u| {
+        for (fam, pol) in ["11Iq4XsPolicy", "9Q3KPolicy", "12Iq3XxsPolicy", "10Iq3SPolicy", "9Q2KPolicy", "9Iq2Policy"].into_iter().enumerate() {
+            t.sub(H::MoeLowBitGateUpGrouped { fam }, u, &format!("launch_moe_lowbit_gate_up_grouped_xmxINS0_6lowbit{pol}EE"));
+        }
+    },
+    MoeLowBitDownGroupedStage1 { fam: usize } @ MoeLowBit [6] => fam ; |t, u| {
+        for (fam, pol) in ["11Iq4XsPolicy", "9Q3KPolicy", "12Iq3XxsPolicy", "10Iq3SPolicy", "9Q2KPolicy", "9Iq2Policy"].into_iter().enumerate() {
+            t.sub(H::MoeLowBitDownGroupedStage1 { fam }, u, &format!("launch_moe_lowbit_down_grouped_xmx_stage1INS0_6lowbit{pol}EE"));
+        }
+    },
 }
 
 impl HotKernel {
@@ -596,7 +657,7 @@ impl<'a> HotTable<'a> {
                 self.pred_env(key, unit, "", 1, 0, |k| is_esimd_sub(k, pat));
             }
             HotTableTarget::Synthesize { .. } => {
-                let prefix = if matches!(unit, U::MoeW3a16 | U::MoeW4a16) {
+                let prefix = if matches!(unit, U::MoeW3a16 | U::MoeW4a16 | U::MoeLowBit) {
                     "moe_slots_v1_abi_"
                 } else {
                     ""
@@ -861,8 +922,8 @@ mod tests {
         assert_eq!(table.len(), HOT_KERNEL_COUNT);
         const {
             assert!(
-                HOT_KERNEL_COUNT <= 350,
-                "HOT_KERNEL_COUNT exceeded Stage 8 PR 1 target (<= 350)"
+                HOT_KERNEL_COUNT <= 480,
+                "HOT_KERNEL_COUNT exceeded Stage 8 PR 2 hard ceiling (<= 480)"
             );
         }
 

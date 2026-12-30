@@ -81,6 +81,8 @@ TUS=(
   esimd_gqa_rope.cpp
   esimd_hc_qsa_ple.cpp
   esimd_dense_quant.cpp
+  esimd_lowbit_dense.cpp
+  esimd_moe_lowbit.cpp
   sycl_embed_sample.cpp
 )
 

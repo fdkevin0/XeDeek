@@ -560,7 +560,7 @@ pub(crate) fn run_live_dhc_moe(
         ctx.cfg.hidden_size as usize,
         *ctx.ws,
         ctx.dhc_hc[layer][1],
-        moe.quants(),
+        moe.layer_quants(layer),
     );
     let pm = *ctx.layers[layer].packed_moe(layer as u16)?;
     let is_wide_prefill =

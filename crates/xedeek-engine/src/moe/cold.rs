@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use bytemuck::{cast_slice, cast_slice_mut};
 use xedeek_cpu::{
-    CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuMoeEngine, MoeWeightFormat,
-    Mxfp4Relu2ExpertView, Mxfp4Relu2Group, Nvfp4ExpertGroup, Nvfp4ExpertView,
+    CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuMoeEngine, LowBitExpertGroup,
+    LowBitExpertView, MoeWeightFormat, Mxfp4Relu2ExpertView, Mxfp4Relu2Group, Nvfp4ExpertGroup,
+    Nvfp4ExpertView,
 };
 use xedeek_gpu::{DeviceArena, DeviceBuffer, Event, ImmediateList, PinnedHostBuffer};
 use xedeek_sys::{TempFileMmap, TempFileMmapWriter};
@@ -307,8 +308,34 @@ pub(crate) struct ColdMoeSpec {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ColdMoeBackend {
     Cpu(MoeWeightFormat, MoeWeightFormat),
-    Nvfp4 { gate_cap: f32, up_cap: f32 },
-    Mxfp4Relu2 { clamp_scale: f32 },
+    LowBit {
+        gu: MoeWeightFormat,
+        dn: MoeWeightFormat,
+        gate_cap: f32,
+        up_cap: f32,
+    },
+    Nvfp4 {
+        gate_cap: f32,
+        up_cap: f32,
+    },
+    Mxfp4Relu2 {
+        clamp_scale: f32,
+    },
+}
+
+const fn is_lowbit_cpu_fmt(f: MoeWeightFormat) -> bool {
+    matches!(
+        f,
+        MoeWeightFormat::Iq4Xs
+            | MoeWeightFormat::Q3K
+            | MoeWeightFormat::Iq3Xxs
+            | MoeWeightFormat::Iq3S
+            | MoeWeightFormat::Q2K
+            | MoeWeightFormat::Q2_0
+            | MoeWeightFormat::Iq2Xxs
+            | MoeWeightFormat::Iq2Xs
+            | MoeWeightFormat::Iq2S
+    )
 }
 
 impl ColdMoeSpec {
@@ -347,8 +374,16 @@ impl ColdMoeSpec {
                 ExpertQuant::Nvfp4G16,
                 MoeActivation::SwiGlu { gate_cap, up_cap },
             ) => Ok(ColdMoeBackend::Nvfp4 { gate_cap, up_cap }),
-            (gq, dq, MoeActivation::SwiGlu { .. }) => {
+            (gq, dq, MoeActivation::SwiGlu { gate_cap, up_cap }) => {
                 match (expert_quant_cpu_moe_fmt(gq), expert_quant_cpu_moe_fmt(dq)) {
+                    (Some(gf), Some(df)) if is_lowbit_cpu_fmt(gf) || is_lowbit_cpu_fmt(df) => {
+                        Ok(ColdMoeBackend::LowBit {
+                            gu: gf,
+                            dn: df,
+                            gate_cap,
+                            up_cap,
+                        })
+                    }
                     (Some(gf), Some(df)) => Ok(ColdMoeBackend::Cpu(gf, df)),
                     _ => Err(EngineError::Runtime(format!(
                         "unsupported mixed cold expert formats ({gq:?}, {dq:?})"
@@ -372,6 +407,9 @@ pub(crate) trait ColdExpertSource<'a> {
     }
     fn mxfp4_relu2_view(&self, _eid: usize) -> Result<Mxfp4Relu2ExpertView<'a>, EngineError> {
         Err(EngineError::Runtime("mxfp4_relu2_view unsupported".into()))
+    }
+    fn lowbit_view(&self, _eid: usize) -> Result<LowBitExpertView<'a>, EngineError> {
+        Err(EngineError::Runtime("lowbit_view unsupported".into()))
     }
 }
 
@@ -412,6 +450,26 @@ pub(crate) fn eval_cold_experts_m1<'a, S: ColdExpertSource<'a>>(
                 wts,
                 spec.hidden,
                 spec.inter,
+                y_u16,
+            )?)
+        }
+        ColdMoeBackend::LowBit {
+            gu,
+            dn,
+            gate_cap,
+            up_cap,
+        } => {
+            let views: Vec<_> = eids
+                .iter()
+                .map(|&e| source.lowbit_view(e))
+                .collect::<Result<_, _>>()?;
+            Ok(cpu.eval_lowbit_experts_f16(
+                gu,
+                dn,
+                x_u16,
+                &views,
+                wts,
+                (spec.hidden, spec.inter, gate_cap, up_cap),
                 y_u16,
             )?)
         }
@@ -516,7 +574,9 @@ pub(crate) fn eval_cold_experts_batch<'a, S: ColdExpertSource<'a>>(
             };
             run(cpu_engine, source, (gf, df), spec, m, routes, x_u16, y_u16)
         }
-        ColdMoeBackend::Nvfp4 { .. } | ColdMoeBackend::Mxfp4Relu2 { .. } => {
+        ColdMoeBackend::LowBit { .. }
+        | ColdMoeBackend::Nvfp4 { .. }
+        | ColdMoeBackend::Mxfp4Relu2 { .. } => {
             if let Some(p) = PreparedColdPrefill::build(source, spec, routes)? {
                 p.eval(cpu_engine, spec, m, x_u16, y_u16)?;
             }
@@ -525,13 +585,20 @@ pub(crate) fn eval_cold_experts_batch<'a, S: ColdExpertSource<'a>>(
     }
 }
 
-/// Prepared CPU (`W3A16`/`W4A16`/`MXFP4`) or `NVFP4` cold-expert groups for prefill (`M >= 2`).
+/// Prepared CPU (`W3A16`/`W4A16`/`MXFP4`), low-bit GGUF, or `NVFP4` cold-expert groups for prefill (`M >= 2`).
 pub(crate) enum PreparedColdPrefill<'a> {
     Nvfp4(f32, f32, Vec<Nvfp4ExpertGroup<'a>>),
     Cpu(
         MoeWeightFormat,
         MoeWeightFormat,
         Vec<CpuExpertPrefillGroup<'a>>,
+    ),
+    LowBit(
+        MoeWeightFormat,
+        MoeWeightFormat,
+        f32,
+        f32,
+        Vec<LowBitExpertGroup<'a>>,
     ),
     Mxfp4Relu2(f32, Vec<Mxfp4Relu2Group<'a>>),
 }
@@ -569,6 +636,24 @@ impl<'a> PreparedColdPrefill<'a> {
                 collect_cold_groups(iter, |eid, token_indices, route_weights| {
                     Ok(CpuExpertPrefillGroup {
                         expert: source.cpu_view(eid)?,
+                        token_indices,
+                        route_weights,
+                    })
+                })?,
+            ),
+            ColdMoeBackend::LowBit {
+                gu,
+                dn,
+                gate_cap,
+                up_cap,
+            } => Self::LowBit(
+                gu,
+                dn,
+                gate_cap,
+                up_cap,
+                collect_cold_groups(iter, |eid, token_indices, route_weights| {
+                    Ok(LowBitExpertGroup {
+                        expert: source.lowbit_view(eid)?,
                         token_indices,
                         route_weights,
                     })
@@ -616,6 +701,16 @@ impl<'a> PreparedColdPrefill<'a> {
                 g,
                 spec.hidden,
                 spec.inter,
+                y_u16,
+            )?),
+            Self::LowBit(gu, dn, gc, uc, g) => Ok(cpu.eval_lowbit_experts_grouped_f16(
+                *gu,
+                *dn,
+                x_u16,
+                m,
+                g,
+                (spec.hidden, spec.inter),
+                (*gc, *uc),
                 y_u16,
             )?),
             Self::Mxfp4Relu2(cs, g) => Ok(cpu.eval_mxfp4_relu2_grouped_f16(
@@ -1005,6 +1100,16 @@ impl<'a> ColdExpertSource<'a> for HostColdLayerSource<'a> {
             w1_sc,
             w2_qw,
             w2_sc,
+        })
+    }
+
+    fn lowbit_view(&self, eid: usize) -> Result<LowBitExpertView<'a>, EngineError> {
+        let [gu_qw, gu_sc, dn_qw, dn_sc] = self.host.view_raw_bytes(eid, self.lens)?;
+        Ok(LowBitExpertView {
+            gate_up_qw: cast_slice(gu_qw),
+            gate_up_sc: gu_sc,
+            down_qw: cast_slice(dn_qw),
+            down_sc: dn_sc,
         })
     }
 }

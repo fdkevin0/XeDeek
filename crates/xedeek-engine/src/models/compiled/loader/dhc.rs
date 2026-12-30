@@ -34,7 +34,8 @@ use crate::kv::validate_zero_host_spill_dir;
 use crate::kv::PrefillPlan;
 use crate::linear_dispatch::WeightQuant;
 use crate::model_loader::flash_budget::{
-    estimate_vram_budget_slots, summarize_manifest_dhc, VramBudgetParams, WorkspaceAllocConfig,
+    estimate_vram_budget_slots_with_expert_sum, summarize_manifest_dhc, VramBudgetParams,
+    WorkspaceAllocConfig,
 };
 use crate::model_loader::{embed_and_lm_keys, load_shared_expert_pass};
 use crate::moe::{
@@ -82,9 +83,11 @@ pub(super) const DHC_GGUF_KERNEL_UNITS: &[KernelUnit] = &[
     KernelUnit::W4a16Gemv,
     KernelUnit::W4a16G32Asym,
     KernelUnit::DenseQuant,
+    KernelUnit::LowBitDense,
     KernelUnit::MoeW3a16,
     KernelUnit::MoeW4a16,
     KernelUnit::MoeW4a16G32Asym,
+    KernelUnit::MoeLowBit,
     KernelUnit::NormsRope,
     KernelUnit::EmbedSample,
     KernelUnit::FlashAttn,
@@ -506,10 +509,20 @@ pub(crate) fn format_dhc_weight_precision(
     lm_prefix: &str,
 ) -> String {
     if src.is_gguf() {
+        let mixed = man
+            .layer_moe_quants
+            .iter()
+            .any(|&(g, d)| g != man.gu_dtype || d != man.dn_dtype);
+        if mixed {
+            return "native (GGUF RCO mixed)".to_owned();
+        }
         let tag = match (man.gu_dtype, man.dn_dtype) {
             (TensorDType::W3A16G64, TensorDType::W3A16G64) => "W3A16_G64",
             (TensorDType::W4A16G32Asym, TensorDType::W4A16G32Asym) => "W4A16_G32_ASYM",
-            _ => "W4A16_G128",
+            (g, d) if g == d => {
+                ExpertQuant::from_tensor_dtype(g).map_or("GGUF", ExpertQuant::label)
+            }
+            _ => "GGUF mixed",
         };
         return format!("native (GGUF {tag})");
     }
@@ -605,10 +618,28 @@ pub(super) fn load_dhc_parts(
         ExpertQuant::from_tensor_dtype(man.gu_dtype)?,
         ExpertQuant::from_tensor_dtype(man.dn_dtype)?,
     );
-    let (lens, dhc_sum) = (
-        ExpertByteLens::compute(gu_q, dn_q, h, inter),
-        summarize_manifest_dhc(&man)?,
-    );
+    let layer_moe_quants: Vec<(ExpertQuant, ExpertQuant)> = (0..nl)
+        .map(|l| {
+            let (gdt, ddt) = man.moe_layer_dtypes(l);
+            Ok((
+                ExpertQuant::from_tensor_dtype(gdt)?,
+                ExpertQuant::from_tensor_dtype(ddt)?,
+            ))
+        })
+        .collect::<Result<_, EngineError>>()?;
+    let layer_lens: Vec<ExpertByteLens> = layer_moe_quants
+        .iter()
+        .map(|&(gq, dq)| ExpertByteLens::compute(gq, dq, h, inter))
+        .collect();
+    let mut lens = ExpertByteLens::compute(gu_q, dn_q, h, inter);
+    for l in &layer_lens {
+        lens.gu_qw = lens.gu_qw.max(l.gu_qw);
+        lens.gu_sc = lens.gu_sc.max(l.gu_sc);
+        lens.dn_qw = lens.dn_qw.max(l.dn_qw);
+        lens.dn_sc = lens.dn_sc.max(l.dn_sc);
+    }
+    let per_slot_sum: usize = layer_lens.iter().map(|l| l.total_bytes()).sum();
+    let dhc_sum = summarize_manifest_dhc(&man)?;
     let (ple_mode, ple_q) = match man.ple_meta.as_ref() {
         Some(pm) => (true, WeightQuant::from_tensor_dtype(pm.proj_dtype)?),
         None => (false, WeightQuant::W4A16G128),
@@ -633,11 +664,12 @@ pub(super) fn load_dhc_parts(
         let dense_proj_dt = lc.src.as_safetensors().map_or(fallback, |ld| {
             probe_dhc_dense_proj_dtype(ld, &man.layer_prefix, fallback)
         });
-        estimate_vram_budget_slots(
+        estimate_vram_budget_slots_with_expert_sum(
             cfg,
             &bp,
             lc.max_slots,
             WeightQuant::from_tensor_dtype(dense_proj_dt)?,
+            (!man.layer_moe_quants.is_empty()).then_some((lens, per_slot_sum)),
         )?
         .recommended_hot_cap
     };
@@ -672,9 +704,7 @@ pub(super) fn load_dhc_parts(
         .cold_expert_spill_dir
         .clone()
         .unwrap_or_else(std::env::temp_dir);
-    let tot_cold = (nl as u64)
-        .saturating_mul(num_e as u64)
-        .saturating_mul(lens.total_bytes() as u64);
+    let tot_cold = (num_e as u64).saturating_mul(per_slot_sum as u64);
     let (ple_b, ple_dim, ple_rows) = man.ple_meta.as_ref().map_or((0, 0, 0), |pm| {
         (
             pm.shards
@@ -818,7 +848,13 @@ pub(super) fn load_dhc_parts(
                     spill_dir: cold_spill,
                     indirect_ctx: indirect.then_some(lc.ctx),
                     retain_cold_when_full: true,
-                    ..RoutedExpertPassSpec::new(num_e, h, cap as usize, (gu_q, dn_q), lens)
+                    ..RoutedExpertPassSpec::new(
+                        num_e,
+                        h,
+                        cap as usize,
+                        layer_moe_quants[l],
+                        layer_lens[l],
+                    )
                 };
                 let seed = args!(ExpertSeedPolicy::Residency; residency: &mut residency, moe_layer_idx: l,
                 router_w_f16: &rw_b, router_bias: rb_v.as_deref(), persisted: persisted.as_ref(), identity_if_full: false);
@@ -892,7 +928,8 @@ pub(super) fn load_dhc_parts(
         slots,
         (pcie_miss_cap, alloc_batch_moe, lc.opts.cpu_threads),
         hot_order_path.clone(),
-    )?;
+    )?
+    .with_layer_quants(layer_moe_quants);
     let ple_row_b = man
         .ple_meta
         .as_ref()

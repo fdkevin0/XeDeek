@@ -100,8 +100,20 @@ pub(super) fn probe_paged_layout(
             TensorDType::Mxfp8G32 | TensorDType::Q6K | TensorDType::Q5K
         )
     };
-    let (mut g32, mut dq, mut q8_mlp, mut attn_dts, mut extra_proj_b) =
-        (is_g32(lm_dt), is_dq(lm_dt), false, Vec::new(), 0usize);
+    let is_lb = |dt| {
+        matches!(
+            dt,
+            TensorDType::Iq4Xs | TensorDType::Q3K | TensorDType::Iq3Xxs | TensorDType::Iq3S
+        )
+    };
+    let (mut g32, mut dq, mut lb, mut q8_mlp, mut attn_dts, mut extra_proj_b) = (
+        is_g32(lm_dt),
+        is_dq(lm_dt),
+        is_lb(lm_dt),
+        false,
+        Vec::new(),
+        0usize,
+    );
     let (h, qd, qkvd, ne, pdt) = (
         cfg.hidden_size as usize,
         cfg.q_dim() as usize,
@@ -135,6 +147,7 @@ pub(super) fn probe_paged_layout(
                 let gdt = interleaved_q_gate.then(|| pdt(&gate_p)).transpose()?;
                 g32 |= is_g32(qdt) || is_g32(odt) || gdt.is_some_and(is_g32);
                 dq |= is_dq(qdt) || is_dq(odt) || gdt.is_some_and(is_dq);
+                lb |= is_lb(qdt) || is_lb(odt) || gdt.is_some_and(is_lb);
                 if meta.num_moe_layers > 0 {
                     extra_proj_b += usize::from(hb) * qkvd * 2
                         + usize::from(
@@ -162,6 +175,7 @@ pub(super) fn probe_paged_layout(
                     .transpose()?;
                 g32 |= is_g32(qdt) || is_g32(odt) || zdt.is_some_and(is_g32);
                 dq |= is_dq(qdt) || is_dq(odt) || zdt.is_some_and(is_dq);
+                lb |= is_lb(qdt) || is_lb(odt) || zdt.is_some_and(is_lb);
             }
             _ => {}
         }
@@ -177,7 +191,8 @@ pub(super) fn probe_paged_layout(
                 let ddt = pdt(&format!("{lp}.mlp.down_proj"))?;
                 g32 |= is_g32(gdt) || is_g32(ddt);
                 dq |= is_dq(gdt) || is_dq(ddt);
-                q8_mlp |= gdt == TensorDType::Q8_0 || is_dq(gdt);
+                lb |= is_lb(gdt) || is_lb(ddt);
+                q8_mlp |= gdt == TensorDType::Q8_0 || is_dq(gdt) || is_lb(gdt);
                 if meta.num_moe_layers > 0 {
                     let inter = intermediate_size as usize;
                     extra_proj_b += WeightQuant::from_tensor_dtype(gdt)?
@@ -198,6 +213,7 @@ pub(super) fn probe_paged_layout(
                     );
                     g32 |= is_g32(sg) || is_g32(su) || is_g32(sd);
                     dq |= is_dq(sg) || is_dq(su) || is_dq(sd);
+                    lb |= is_lb(sg) || is_lb(su) || is_lb(sd);
                     let si = shared_inter as usize;
                     extra_proj_b += WeightQuant::from_tensor_dtype(sg)?.total_weight_bytes(si, h)
                         + WeightQuant::from_tensor_dtype(su)?.total_weight_bytes(si, h)
@@ -245,8 +261,37 @@ pub(super) fn probe_paged_layout(
             KernelUnit::MoeW4a16G32Asym,
         ),
         (has_eq(ExpertQuant::W3A16G64), KernelUnit::MoeW3a16),
+        (
+            moe.as_ref().is_some_and(|m| {
+                matches!(
+                    m.quants.0,
+                    ExpertQuant::Iq4Xs
+                        | ExpertQuant::Q3K
+                        | ExpertQuant::Iq3Xxs
+                        | ExpertQuant::Iq3S
+                        | ExpertQuant::Q2K
+                        | ExpertQuant::Q2_0
+                        | ExpertQuant::Iq2Xxs
+                        | ExpertQuant::Iq2Xs
+                        | ExpertQuant::Iq2S
+                ) || matches!(
+                    m.quants.1,
+                    ExpertQuant::Iq4Xs
+                        | ExpertQuant::Q3K
+                        | ExpertQuant::Iq3Xxs
+                        | ExpertQuant::Iq3S
+                        | ExpertQuant::Q2K
+                        | ExpertQuant::Q2_0
+                        | ExpertQuant::Iq2Xxs
+                        | ExpertQuant::Iq2Xs
+                        | ExpertQuant::Iq2S
+                )
+            }),
+            KernelUnit::MoeLowBit,
+        ),
         (g32, KernelUnit::W4a16G32Asym),
         (dq, KernelUnit::DenseQuant),
+        (lb, KernelUnit::LowBitDense),
         (
             q8_mlp || has_noaux_tc_router || has_shared_expert,
             KernelUnit::Mla,
@@ -259,6 +304,10 @@ pub(super) fn probe_paged_layout(
                     | TensorDType::Mxfp8G32
                     | TensorDType::Q6K
                     | TensorDType::Q5K
+                    | TensorDType::Iq4Xs
+                    | TensorDType::Q3K
+                    | TensorDType::Iq3Xxs
+                    | TensorDType::Iq3S
             ) || opts.max_batch_size > 1,
             KernelUnit::Dflash2,
         ),

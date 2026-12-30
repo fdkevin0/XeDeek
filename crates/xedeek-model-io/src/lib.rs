@@ -25,7 +25,9 @@ pub mod safetensors;
 pub mod source;
 pub mod vocab;
 
-pub use config_parse::draft_parse::should_offload_embedded_mtp_experts;
+pub use config_parse::draft_parse::{
+    load_pruned_draft_vocab_map, should_offload_embedded_mtp_experts,
+};
 pub use config_parse::sniffer;
 pub use config_parse::{
     compute_hf_dir_fingerprint, detect_draft_family, detect_model_family, dir_has_embedded_mtp,
@@ -47,14 +49,13 @@ pub use hf::{
     RepoDownloadProgress, RepoFileEntry, RepoProgressCallback,
 };
 pub use load::{
-    concat_packed_linears, extract_pruned_lm_head_from_hf, f32_slice_to_f16_bits,
-    load_conv1d_tap_major_f32, load_deinterleaved_q_gate, load_dynamic_hc, load_fused_gate_up,
-    load_fused_qkv, load_linear, load_mla_kv_b_proj, load_moe_experts_layer, load_norm_f32,
-    load_ple_meta, load_pruned_draft_lm_head_for_dirs, load_pruned_draft_vocab_map,
+    concat_packed_linears, f32_slice_to_f16_bits, load_conv1d_tap_major_f32,
+    load_deinterleaved_q_gate, load_dynamic_hc, load_fused_gate_up, load_fused_qkv, load_linear,
+    load_mla_kv_b_proj, load_moe_experts_layer, load_norm_f32, load_ple_meta,
     load_tensor_f16_bytes, pack_f32_linear, pack_w_uk_t_q8_g64, probe_expert_dtypes,
     probe_gate_up_dtype, probe_linear_dtype, probe_qkv_dtype, require_packed_experts,
     require_packed_experts_from, DynamicHcPacked, MlaKvBProjPacked, PackedExpertBank, PackedLinear,
-    PleMetaPacked, PrunedDraftLmHead,
+    PleMetaPacked,
 };
 pub use mxfp4::{
     load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,
@@ -64,6 +65,7 @@ pub use prequant::{loader_has_mxfp8, loader_has_nvfp4, loader_has_prequant, MoeQ
 pub use quant_ext::{dequantize_ple_q8_row, fp8_e4m3fn_lut};
 pub use safetensors::{write_safetensors, SafetensorsLoader, SafetensorsOutputTensor};
 pub use source::{
-    inspect_gguf, inspect_model_path, is_supported_model_path, pack_ple_ram_table, CheckpointSource,
+    extract_pruned_lm_head_from_hf, inspect_gguf, inspect_model_path, is_supported_model_path,
+    load_pruned_draft_lm_head_for_dirs, pack_ple_ram_table, CheckpointSource, PrunedDraftLmHead,
 };
 pub use vocab::{byte_level_char, load_split_bpe_pruned_vocab_map};

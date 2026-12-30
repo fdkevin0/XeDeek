@@ -261,9 +261,9 @@ impl GpuTestCtx {
         self.upload(vals).addr
     }
 
-    pub(crate) fn upload_bank(&mut self, experts: &[(Vec<u32>, Vec<u16>)]) -> MoeBank {
+    pub(crate) fn upload_bank<S: TestPod>(&mut self, experts: &[(Vec<u32>, Vec<S>)]) -> MoeBank {
         let qw: Vec<u32> = experts.iter().flat_map(|v| &v.0).copied().collect();
-        let sc: Vec<u16> = experts.iter().flat_map(|v| &v.1).copied().collect();
+        let sc: Vec<S> = experts.iter().flat_map(|v| &v.1).copied().collect();
         MoeBank(self.up(&qw), self.up(&sc), 0)
     }
 

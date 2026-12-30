@@ -344,9 +344,18 @@ impl CpuDoctorReport {
             MoeWeightFormat::W4A16G128 | MoeWeightFormat::W4A16G32Asym => {
                 self.recommended_w4a16_isa
             }
-            MoeWeightFormat::Q8G128 | MoeWeightFormat::Mxfp4G32 | MoeWeightFormat::Nvfp4G16 => {
-                CpuIsaChoice::Auto
-            }
+            MoeWeightFormat::Q8G128
+            | MoeWeightFormat::Mxfp4G32
+            | MoeWeightFormat::Nvfp4G16
+            | MoeWeightFormat::Iq4Xs
+            | MoeWeightFormat::Q3K
+            | MoeWeightFormat::Iq3Xxs
+            | MoeWeightFormat::Iq3S
+            | MoeWeightFormat::Q2K
+            | MoeWeightFormat::Q2_0
+            | MoeWeightFormat::Iq2Xxs
+            | MoeWeightFormat::Iq2Xs
+            | MoeWeightFormat::Iq2S => CpuIsaChoice::Auto,
         };
         let f = self.host.isa_flags;
         let base_avx512 = f.avx512f && f.avx512bw && f.avx512vl && f.f16c && f.fma;

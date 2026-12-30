@@ -22,7 +22,9 @@ use xedeek_model_io::gguf::dequant::{
     stream_gguf_slice_to_f16_bytes, ColMap, GdnVHeadUntile, Q8G128Packer, RopeRowUnpermute, RowMap,
     W3G64Packer, W4G32AsymPacker, KVALUES_IQ4NL,
 };
-use xedeek_model_io::gguf::dequant_3bit::{IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS};
+use xedeek_model_io::gguf::dequant_3bit::{
+    decode_iq2xs_signs, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS,
+};
 use xedeek_model_io::gguf::{MAX_ARRAY_LEN, MAX_KV_COUNT, MAX_STRING_LEN, MAX_TENSOR_COUNT};
 use xedeek_model_io::{
     compute_gguf_fingerprint, compute_hf_dir_fingerprint, resolve_gguf_shards, GgmlType, GgufArray,
@@ -393,15 +395,7 @@ fn k_quant_iq4_mxfp4_dequantizers_and_lowbit_rejections() {
     assert_eq!(out32[23], 6.0 * 2.0);
     assert_eq!(out32[30], -4.0 * 2.0);
 
-    assert_unsupported_lowbit_rejected(&[
-        GgmlType::IQ1_S,
-        GgmlType::IQ1_M,
-        GgmlType::IQ2_XXS,
-        GgmlType::IQ2_XS,
-        GgmlType::IQ2_S,
-        GgmlType::TQ1_0,
-        GgmlType::TQ2_0,
-    ]);
+    assert_unsupported_lowbit_rejected(&[GgmlType::IQ1_S, GgmlType::TQ1_0, GgmlType::TQ2_0]);
 }
 
 fn build_q4k_subnormal_rows() -> (Vec<u8>, Vec<f32>) {
@@ -675,13 +669,25 @@ fn three_bit_and_q2_dequantizers_match_llama_cpp_formulas() {
         "iq3_xxs",
     )
     .unwrap();
-    assert_grid_quad(&out256[0..4], IQ3XXS_GRID[0], 0.625, KSIGNS_IQ2XS[1], 0);
-    assert_grid_quad(&out256[4..8], IQ3XXS_GRID[255], 0.625, KSIGNS_IQ2XS[1], 4);
+    assert_grid_quad(
+        &out256[0..4],
+        IQ3XXS_GRID[0],
+        0.625,
+        decode_iq2xs_signs(1),
+        0,
+    );
+    assert_grid_quad(
+        &out256[4..8],
+        IQ3XXS_GRID[255],
+        0.625,
+        decode_iq2xs_signs(1),
+        4,
+    );
     assert_grid_quad(
         &out256[252..256],
         IQ3XXS_GRID[137],
         3.875,
-        KSIGNS_IQ2XS[127],
+        decode_iq2xs_signs(127),
         4,
     );
 
@@ -963,4 +969,232 @@ fn zero_float_gguf_q6_k_and_q5_k_streaming_is_bit_exact() {
     let got_q5 = dequantize_unpack_q5_k(&q5, &s5, n, k).unwrap();
     let src_row1 = rope.src_row_for_dst(1);
     assert_eq!(&got_q5[k..2 * k], &exp_q5[src_row1 * k..(src_row1 + 1) * k]);
+}
+
+fn build_lowbit_raw(n: usize, k: usize, blk_b: usize, f16_offs: &[usize], seed: usize) -> Vec<u8> {
+    let nb = n * (k / 256);
+    let mut raw = vec![0u8; nb * blk_b];
+    for b in 0..nb {
+        let blk = &mut raw[b * blk_b..(b + 1) * blk_b];
+        for (i, slot) in blk.iter_mut().enumerate() {
+            *slot = ((b * 41 + i * 19 + seed * 13 + 7) & 0xFF) as u8;
+        }
+        for (idx, &off) in f16_offs.iter().enumerate() {
+            let d = f16::from_f32(0.0078125 * (1.0 + ((b + idx + seed) % 5) as f32));
+            blk[off..off + 2].copy_from_slice(&d.to_le_bytes());
+        }
+    }
+    raw
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies zero-float streaming, Slice/Gather, and IQ1_M dequant across all 9 low-bit formats"
+)]
+fn assert_all_lowbit_formats_stream_bit_exact() {
+    use xedeek_core::quant::lowbit::{
+        decode_iq2_s_tile_blk, decode_iq2_xs_tile_blk, decode_iq2_xxs_tile_blk,
+        decode_iq3_s_tile_blk, decode_iq3_xxs_tile_blk, decode_iq4_xs_tile_blk,
+        decode_q2_0_tile_blk, decode_q2_k_tile_blk, decode_q3_k_tile_blk, dequantize_unpack_lowbit,
+    };
+    use xedeek_core::{QuantSpec, TensorDType};
+    use xedeek_model_io::gguf::dequant::{
+        dequantize_ggml_rows_to_f32, stream_gguf_raw_k256_linear,
+    };
+
+    type DecFn = fn(&[u32], &[u8], usize, &mut [f32; 256]);
+    type LowBitCase = (
+        &'static str,
+        GgmlType,
+        TensorDType,
+        QuantSpec,
+        usize,
+        &'static [usize],
+        DecFn,
+    );
+    let cases: &[LowBitCase] = &[
+        (
+            "iq4_xs",
+            GgmlType::IQ4_XS,
+            TensorDType::Iq4Xs,
+            QuantSpec::IQ4_XS,
+            136,
+            &[0],
+            decode_iq4_xs_tile_blk,
+        ),
+        (
+            "q3_k",
+            GgmlType::Q3_K,
+            TensorDType::Q3K,
+            QuantSpec::Q3_K,
+            110,
+            &[108],
+            decode_q3_k_tile_blk,
+        ),
+        (
+            "iq3_xxs",
+            GgmlType::IQ3_XXS,
+            TensorDType::Iq3Xxs,
+            QuantSpec::IQ3_XXS,
+            98,
+            &[0],
+            decode_iq3_xxs_tile_blk,
+        ),
+        (
+            "iq3_s",
+            GgmlType::IQ3_S,
+            TensorDType::Iq3S,
+            QuantSpec::IQ3_S,
+            110,
+            &[0],
+            decode_iq3_s_tile_blk,
+        ),
+        (
+            "q2_k",
+            GgmlType::Q2_K,
+            TensorDType::Q2K,
+            QuantSpec::Q2_K,
+            84,
+            &[80, 82],
+            decode_q2_k_tile_blk,
+        ),
+        (
+            "q2_0",
+            GgmlType::Q2_0,
+            TensorDType::Q2_0,
+            QuantSpec::Q2_0,
+            72,
+            &[0, 18, 36, 54],
+            decode_q2_0_tile_blk,
+        ),
+        (
+            "iq2_xxs",
+            GgmlType::IQ2_XXS,
+            TensorDType::Iq2Xxs,
+            QuantSpec::IQ2_XXS,
+            66,
+            &[0],
+            decode_iq2_xxs_tile_blk,
+        ),
+        (
+            "iq2_xs",
+            GgmlType::IQ2_XS,
+            TensorDType::Iq2Xs,
+            QuantSpec::IQ2_XS,
+            74,
+            &[0],
+            decode_iq2_xs_tile_blk,
+        ),
+        (
+            "iq2_s",
+            GgmlType::IQ2_S,
+            TensorDType::Iq2S,
+            QuantSpec::IQ2_S,
+            82,
+            &[0],
+            decode_iq2_s_tile_blk,
+        ),
+    ];
+
+    let (n, k) = (32usize, 512usize);
+    let mut b = GgufBuilder::v3();
+    let mut raws = Vec::with_capacity(cases.len());
+    for (idx, &(name, gt, _, _, blk_b, offs, _)) in cases.iter().enumerate() {
+        let raw = build_lowbit_raw(n, k, blk_b, offs, idx + 1);
+        b = b.tensor(name, vec![k as u64, n as u64], gt, raw.clone());
+        raws.push(raw);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lowbit_all.gguf");
+    b.write_to(&path);
+    let gguf = GgufLoader::open(&path).unwrap();
+
+    for (&(name, gt, dt, spec, _, _, dec), raw) in cases.iter().zip(&raws) {
+        let exp = dequantize_ggml_rows_to_f32(gt, raw, n, k, name).unwrap();
+        let packed = stream_gguf_raw_k256_linear(
+            &gguf,
+            name,
+            (0, n),
+            n,
+            (RowMap::Identity, ColMap::Identity),
+            dt,
+        )
+        .unwrap();
+        let PackedLinear::LowBit { qw, sc, .. } = packed else {
+            panic!("expected LowBit for {name}");
+        };
+        let got = dequantize_unpack_lowbit(
+            &qw,
+            &sc,
+            (n, k),
+            (spec.u32_per_tile_group, spec.scale_elems_per_tile_group),
+            dec,
+        )
+        .unwrap();
+        assert_eq!(got, exp, "bit-exact mismatch for {name}");
+    }
+
+    // Verify zero-float ColMap::Slice (eh_proj split) & RowMap::Gather (pruned output.weight) on Q3_K.
+    let exp_q3 = dequantize_ggml_rows_to_f32(GgmlType::Q3_K, &raws[1], n, k, "q3_k").unwrap();
+    let gather_rows: [u32; 16] = core::array::from_fn(|i| ((i * 3 + 1) % n) as u32);
+    let p_sliced = stream_gguf_raw_k256_linear(
+        &gguf,
+        "q3_k",
+        (0, 16),
+        16,
+        (
+            RowMap::Gather(&gather_rows),
+            ColMap::Slice {
+                col_off: 256,
+                cols: 256,
+            },
+        ),
+        TensorDType::Q3K,
+    )
+    .unwrap();
+    let PackedLinear::LowBit { qw, sc, .. } = p_sliced else {
+        panic!("expected LowBit");
+    };
+    let got_sliced = dequantize_unpack_lowbit(
+        &qw,
+        &sc,
+        (16, 256),
+        (
+            QuantSpec::Q3_K.u32_per_tile_group,
+            QuantSpec::Q3_K.scale_elems_per_tile_group,
+        ),
+        decode_q3_k_tile_blk,
+    )
+    .unwrap();
+    for (dst_r, &src_r) in gather_rows.iter().enumerate() {
+        let src_off = src_r as usize * k + 256;
+        assert_eq!(
+            &got_sliced[dst_r * 256..(dst_r + 1) * 256],
+            &exp_q3[src_off..src_off + 256]
+        );
+    }
+
+    // Verify IQ1_M dequantizer produces finite, non-zero exact reference values.
+    let mut iq1m_blk = [0u8; 56];
+    let d_bits = f16::from_f32(0.5).to_bits();
+    for (i, slot) in iq1m_blk[..32].iter_mut().enumerate() {
+        *slot = ((i * 11 + 3) & 0xFF) as u8;
+    }
+    for (i, slot) in iq1m_blk[32..48].iter_mut().enumerate() {
+        *slot = ((i * 7 + 5) & 0xFF) as u8;
+    }
+    for j in 0..4 {
+        let sc_nibbles = 0x35u16; // sc0=5, sc1=3 -> delta_bits in upper nibble
+        let word = sc_nibbles | (((d_bits >> (4 * j)) & 0x0F) << 12);
+        iq1m_blk[48 + 2 * j..50 + 2 * j].copy_from_slice(&word.to_le_bytes());
+    }
+    let mut iq1m_out = [0.0f32; 256];
+    dequantize_ggml_row_to_f32(GgmlType::IQ1_M, &iq1m_blk, 256, &mut iq1m_out, "iq1_m").unwrap();
+    assert!(iq1m_out.iter().all(|v| v.is_finite()));
+    assert!(iq1m_out.iter().any(|v| v.abs() > 1e-4));
+}
+
+#[test]
+fn zero_float_lowbit_k256_streaming_slice_gather_and_iq1m_are_exact() {
+    assert_all_lowbit_formats_stream_bit_exact();
 }

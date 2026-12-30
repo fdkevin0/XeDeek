@@ -1455,3 +1455,78 @@ pod_abi_struct! {
         84..88 => #[doc = "Runtime epilogue flags: bit 0 (`0x1`) writes FP32 logits to `y` instead of FP16."] flags: u32,
     }
 }
+
+pod_abi_struct! {
+    /// 96-byte unified by-value parameter block for native low-bit dense linear, gate_up_silu, & lm_head kernels (`IQ4_XS`, `Q3_K`, `IQ3_XXS`, `IQ3_S`).
+    pub struct LowBitLinearParams (size = 96, align = 8, ptrs = [("x", 0), ("qweight", 8), ("scales", 16), ("up_qweight", 24), ("up_scales", 32), ("lut", 40), ("bias", 48), ("residual_add", 56), ("y", 64)]) {
+        0..8 => #[doc = "Input FP16 activations `[m, k]`."] x: u64,
+        8..16 => #[doc = "Packed `TILE_N = 16, K_BLK = 256` quantized weights (or gate weights)."] qweight: u64,
+        16..24 => #[doc = "Packed `TILE_N = 16` byte scales (or gate scales)."] scales: u64,
+        24..32 => #[doc = "Optional up-projection packed weights for `gate_up_silu` (0 otherwise)."] up_qweight: u64,
+        32..40 => #[doc = "Optional up-projection byte scales for `gate_up_silu` (0 otherwise)."] up_scales: u64,
+        40..48 => #[doc = "Read-only device codebook LUT sub-table (0 for LUT-free `Q3_K`)."] lut: u64,
+        48..56 => #[doc = "Optional FP16 per-output-channel bias `[n]` (0 if unused)."] bias: u64,
+        56..64 => #[doc = "Optional FP16 residual tensor `[m, n]` (0 if unused)."] residual_add: u64,
+        64..72 => #[doc = "Output buffer (`half[m, n]` when `flags & 1 == 0`, `float[m, n]` when `flags & 1 != 0`)."] y: u64,
+        72..76 => #[doc = "Batch token count (`>= 1`)."] m: i32,
+        76..80 => #[doc = "Output columns (`% 16 == 0`)."] n: i32,
+        80..84 => #[doc = "Reduction dimension (`% 256 == 0`)."] k: i32,
+        84..88 => #[doc = "`n / 16`."] num_n_tiles: i32,
+        88..92 => #[doc = "`k / 256`."] num_k_groups: i32,
+        92..96 => #[doc = "Runtime flags: bit 0 (`0x1`) writes FP32 logits to `y`."] flags: u32,
+    }
+}
+
+pod_abi_struct! {
+    /// 120-byte by-value parameter block shared by M=1 low-bit MoE Gate+Up+SwiGLU and Down+Accum kernels.
+    pub struct MoeLowBitM1Params (size = 120, align = 8, ptrs = [("x", 0), ("experts_qw", 8), ("experts_sc", 16), ("lut", 24), ("active_expert_ids", 32), ("active_expert_weights", 40), ("residual_add", 48), ("y", 56)]) {
+        0..8 => #[doc = "Input FP16 activations (`[hidden]` for GU, `[num_active, inter]` for Down)."] x: u64,
+        8..16 => #[doc = "Hot-bank packed `TILE_N = 16, K_BLK = 256` expert weights."] experts_qw: u64,
+        16..24 => #[doc = "Hot-bank packed byte scales."] experts_sc: u64,
+        24..32 => #[doc = "Read-only device codebook LUT sub-table (0 for LUT-free formats)."] lut: u64,
+        32..40 => #[doc = "Active hot-bank expert slot IDs `[num_active]`."] active_expert_ids: u64,
+        40..48 => #[doc = "Active FP32 routing weights `[num_active]` (Down only; 0 for GU)."] active_expert_weights: u64,
+        48..56 => #[doc = "Optional FP16 residual `[hidden]` (Down only; 0 otherwise)."] residual_add: u64,
+        56..64 => #[doc = "Output FP16 buffer (`[num_active, inter]` for GU, `[hidden]` for Down)."] y: u64,
+        64..72 => #[doc = "Per-expert `u32` word stride in `experts_qw`."] expert_qw_stride: u64,
+        72..80 => #[doc = "Per-expert byte stride in `experts_sc`."] expert_sc_stride: u64,
+        80..84 => #[doc = "`inter / 16` (GU) or `hidden / 16` (Down)."] num_n_tiles: i32,
+        84..88 => #[doc = "`num_active * num_n_tiles` (GU) or `0` (Down)."] total_tiles: i32,
+        88..92 => #[doc = "`k_dim / 256`."] num_k_groups: i32,
+        92..96 => #[doc = "Active routed expert count."] num_active: i32,
+        96..100 => #[doc = "`inter` (GU) or `hidden` (Down)."] n_dim: i32,
+        100..104 => #[doc = "`hidden` (GU) or `inter` (Down)."] k_dim: i32,
+        104..108 => #[doc = "Optional SwiGLU gate softcap (`0.0` disabled)."] gate_cap: f32,
+        108..112 => #[doc = "Optional SwiGLU up softcap (`0.0` disabled)."] up_cap: f32,
+        112..116 => #[doc = "Format sub-mode flags (`Q2`: bit 0 = `Q2_0`; `IQ2`: `0=XXS, 1=XS, 2=S`)."] flags: u32,
+        116..120 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
+    }
+}
+
+pod_abi_struct! {
+    /// 136-byte by-value parameter block shared by Grouped XMX low-bit MoE Gate+Up+SwiGLU and Down Stage-1 kernels.
+    pub struct MoeLowBitGroupedParams (size = 136, align = 8, ptrs = [("x", 0), ("experts_qw", 8), ("experts_sc", 16), ("lut", 24), ("group_slots", 32), ("group_tok_cnt", 40), ("group_in_ids", 48), ("group_pair_ids", 56), ("group_tok_wts", 64), ("y", 72)]) {
+        0..8 => #[doc = "Input FP16 activations (`[m, hidden]` for GU, `[pairs, inter]` for Down)."] x: u64,
+        8..16 => #[doc = "Hot-bank packed `TILE_N = 16, K_BLK = 256` expert weights."] experts_qw: u64,
+        16..24 => #[doc = "Hot-bank packed byte scales."] experts_sc: u64,
+        24..32 => #[doc = "Read-only device codebook LUT sub-table (0 for LUT-free formats)."] lut: u64,
+        32..40 => #[doc = "Hot-bank expert slot index per active group."] group_slots: u64,
+        40..48 => #[doc = "Active token count per group."] group_tok_cnt: u64,
+        48..56 => #[doc = "Flattened input row IDs (`group_tok_ids` for GU, `group_pair_ids` for Down)."] group_in_ids: u64,
+        56..64 => #[doc = "Flattened output `(token, topk)` pair IDs."] group_pair_ids: u64,
+        64..72 => #[doc = "Flattened FP32 routing weights (Down only; 0 for GU)."] group_tok_wts: u64,
+        72..80 => #[doc = "Output FP16 buffer (`out_mid` for GU, `pair_out_half` for Down S1)."] y: u64,
+        80..88 => #[doc = "Per-expert `u32` word stride in `experts_qw`."] expert_qw_stride: u64,
+        88..96 => #[doc = "Per-expert byte stride in `experts_sc`."] expert_sc_stride: u64,
+        96..100 => #[doc = "Workgroups per expert group (`ceil(num_tiles / 16)`)."] wgs_per_group: i32,
+        100..104 => #[doc = "Active expert group count."] num_groups: i32,
+        104..108 => #[doc = "Row stride in `group_in_ids`/`group_pair_ids`/`group_tok_wts`."] group_stride: i32,
+        108..112 => #[doc = "`out_dim / 16`."] num_tiles: i32,
+        112..116 => #[doc = "`k_dim / 256`."] num_k_groups: i32,
+        116..120 => #[doc = "`inter` (GU) or `hidden` (Down)."] out_dim: i32,
+        120..124 => #[doc = "`hidden` (GU) or `inter` (Down)."] k_dim: i32,
+        124..128 => #[doc = "Optional SwiGLU gate softcap (`0.0` disabled)."] gate_cap: f32,
+        128..132 => #[doc = "Optional SwiGLU up softcap (`0.0` disabled)."] up_cap: f32,
+        132..136 => #[doc = "Format sub-mode flags (`Q2`: bit 0 = `Q2_0`; `IQ2`: `0=XXS, 1=XS, 2=S`)."] flags: u32,
+    }
+}

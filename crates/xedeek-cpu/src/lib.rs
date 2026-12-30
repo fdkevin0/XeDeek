@@ -22,7 +22,7 @@ pub mod types;
 
 pub use kernels::{dc_box, kv_flash, sgemm_avx512, simd_util};
 pub(crate) use kernels::{
-    kernel_skeleton, mxfp4_relu2, nvfp4_avx512, q8_avx512, w3a16_avx512, w4a16_avx512,
+    kernel_skeleton, lowbit_gguf, mxfp4_relu2, nvfp4_avx512, q8_avx512, w3a16_avx512, w4a16_avx512,
 };
 
 pub use dense::{
@@ -49,6 +49,7 @@ pub use error::CpuMoeError;
 pub use simd_util::{convert_f32_to_f16, prepare_x_bias_from_f32, prepare_x_f32, sum_u64_stream};
 pub use types::{
     cpu_moe_isa_policy, resolve_cpu_moe_isa_for, set_cpu_moe_isa_policy, CpuExpertBatchGroup,
-    CpuExpertPrefillGroup, CpuExpertView, CpuIsa, CpuIsaChoice, CpuMoeIsaPolicy, MoeWeightFormat,
-    Mxfp4Relu2ExpertView, Mxfp4Relu2Group, Nvfp4ExpertGroup, Nvfp4ExpertView, QuantSpec, ScaleKind,
+    CpuExpertPrefillGroup, CpuExpertView, CpuIsa, CpuIsaChoice, CpuMoeIsaPolicy, LowBitExpertGroup,
+    LowBitExpertView, MoeWeightFormat, Mxfp4Relu2ExpertView, Mxfp4Relu2Group, Nvfp4ExpertGroup,
+    Nvfp4ExpertView, QuantSpec, ScaleKind,
 };

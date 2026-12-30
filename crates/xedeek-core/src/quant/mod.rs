@@ -1,6 +1,8 @@
-//! Quantization packing, unpacking, and reference GEMM/GEMV layouts (`w4a16`, `w4a16_g32_asym`, `w3a16`, `nvfp4`, `mxfp4`, `mxfp8`, `q5_k`, `q6_k`, `q8`, `kv_q4`).
+//! Quantization packing, unpacking, and reference GEMM/GEMV layouts (`w4a16`, `w4a16_g32_asym`, `w3a16`, `nvfp4`, `mxfp4`, `mxfp8`, `q5_k`, `q6_k`, `lowbit`, `q8`, `kv_q4`).
 
 pub mod kv_q4;
+pub mod lowbit;
+pub mod lowbit_luts;
 pub mod mxfp4;
 pub mod mxfp8;
 pub mod nvfp4;

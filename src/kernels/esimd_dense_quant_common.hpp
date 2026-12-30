@@ -86,6 +86,18 @@ ESIMD_INLINE void store_dense_tile16(esimd::simd<float, 16> sum, const sycl::hal
                                      esimd::simd<sycl::half, 16>(sum), kStoreProps);
 }
 
+ESIMD_INLINE void emit_dense_dpas8_rows(esimd::simd<float, 64>& C0, esimd::simd<float, 64>& C1,
+                                        int m, int m_base, int n, int nt, const void* bias,
+                                        const void* residual_add, void* y, uint32_t flags) {
+  const int valid_m = ((m - m_base) < 8) ? (m - m_base) : 8;
+  const auto* bias_p = static_cast<const sycl::half*>(bias);
+  const auto* res_p = static_cast<const sycl::half*>(residual_add);
+  for (int r = 0; r < valid_m; ++r) {
+    store_dense_tile16(moe_detail::join_dpas_row16(C0, C1, r), bias_p, res_p, y,
+                       static_cast<size_t>(m_base + r) * n, static_cast<size_t>(nt) * 16u, flags);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Policy 1: MXFP8_G32 (FP8 E4M3FN + UE8M0 group-32, 8.25 bpw)
 // ---------------------------------------------------------------------------
@@ -631,14 +643,7 @@ ESIMD_INLINE void dense_dpas_prefill_body(sycl::nd_item<2> item,
   }
 
   if (valid_nt) {
-    const int valid_m = ((p.m - m_base) < 8) ? (p.m - m_base) : 8;
-    const auto* bias_p = static_cast<const sycl::half*>(p.bias);
-    const auto* res_p = static_cast<const sycl::half*>(p.residual_add);
-    for (int r = 0; r < valid_m; ++r) {
-      store_dense_tile16(moe_detail::join_dpas_row16(C0, C1, r), bias_p, res_p, p.y,
-                         static_cast<size_t>(m_base + r) * p.n, static_cast<size_t>(nt) * kTileN,
-                         p.flags);
-    }
+    emit_dense_dpas8_rows(C0, C1, p.m, m_base, p.n, nt, p.bias, p.residual_add, p.y, p.flags);
   }
 }
 

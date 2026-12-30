@@ -41,6 +41,8 @@ mod gqa64_sink_ops;
 mod graph;
 #[path = "ops/loop_ops.rs"]
 mod loop_ops;
+#[path = "ops/quant/lowbit.rs"]
+mod lowbit_ops;
 mod memory;
 #[path = "ops/misc.rs"]
 mod misc_ops;
@@ -120,6 +122,7 @@ pub use loop_ops::{
     InklingF16SoftcapArgmaxArgs, InklingSconvResBatchedArgs, LoopKernels,
     INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK, INKLING_HIDDEN, INKLING_SCONV_RING_SLOTS,
 };
+pub use lowbit_ops::{LowBitDenseFormat, LowBitKernels};
 pub use memory::typed_buf::{
     ArenaAccess, ArenaId, DevBufMut, DevBufRef, SyntheticDeviceRegion, TypedArenaSlice,
 };
@@ -143,9 +146,10 @@ pub use pack::pod_abi::{
     GqaSparseDecode256Params, GqaUsmSparseDecode256Params, GqaXmxPrefill128Params,
     InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
     InklingMoeRouterTopkParams, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
-    MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
-    MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
-    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeM1DownAccumParams, MoeM1GateUpParams,
+    LowBitLinearParams, MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams,
+    MlaRouterNoAuxTcParams, MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams,
+    MoeDownSconvResParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
+    MoeLowBitGroupedParams, MoeLowBitM1Params, MoeM1DownAccumParams, MoeM1GateUpParams,
     MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams,
     MoeW4a16DownMbHcInjectParams, NemoChonkGdpStepParams, NemoChonkRouterParams,
     Q8G128LinearParams, Q8GateUpSiluParams, QknormPropeKvwriteWithIdxParams,

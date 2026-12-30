@@ -104,6 +104,10 @@ define_kernel_units! {
     MoeW4a16G32Asym = 18 => "esimd_moe_w4a16_g32_asym.cpp.o",
     /// Native lossless `MXFP8_G32`, `Q6_K`, and `Q5_K` dense linear, `lm_head`, and Gate+Up+SwiGLU kernels.
     DenseQuant = 19 => "esimd_dense_quant.cpp.o",
+    /// Native zero-float low-bit (`IQ4_XS`, `Q3_K`, `IQ3_XXS`, `IQ3_S`) dense linear & `lm_head` kernels.
+    LowBitDense = 20 => "esimd_lowbit_dense.cpp.o",
+    /// Native zero-float low-bit (`IQ4_XS`, `Q3_K`, `IQ3_XXS`, `IQ3_S`, `Q2_K`/`Q2_0`, `IQ2_XXS/XS/S`) MoE kernels.
+    MoeLowBit = 21 => "esimd_moe_lowbit.cpp.o",
 }
 
 impl KernelUnit {

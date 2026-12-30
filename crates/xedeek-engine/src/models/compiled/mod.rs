@@ -977,6 +977,16 @@ impl CompiledLayerWeights {
             )
         })
     }
+    pub(crate) fn uses_lowbit_dense(&self) -> bool {
+        let mut qs = Vec::with_capacity(8);
+        self.push_projection_quants(&mut qs);
+        qs.iter().any(|q| {
+            matches!(
+                q,
+                WeightQuant::Iq4Xs | WeightQuant::Q3K | WeightQuant::Iq3Xxs | WeightQuant::Iq3S
+            )
+        })
+    }
 }
 
 #[derive(Debug, Default, Clone)]

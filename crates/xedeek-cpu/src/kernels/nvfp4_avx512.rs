@@ -5,7 +5,7 @@ use xedeek_core::quant::nvfp4::{fp8_e4m3fn_lut, validate_nvfp4_shape, Nvfp4G16Sp
 use xedeek_sys::SpinPool;
 
 use crate::error::CpuMoeError;
-use crate::kernel_skeleton::{eval_fp4_moe, Fp4Activation, Fp4ExpertSlice, TileDotKernel};
+use crate::kernel_skeleton::{eval_tiled_moe, Fp4Activation, Fp4ExpertSlice, TileDotKernel};
 use crate::scratch::{
     check_fp4_io_f16, check_route_weights_len, collect_fp4_active_groups, ScratchBuffers,
 };
@@ -295,7 +295,7 @@ pub(crate) fn eval_nvfp4_core(
         y_out_f16[..total_elems].fill(0);
         return Ok(());
     }
-    eval_fp4_moe::<Nvfp4TileKernel>(
+    eval_tiled_moe::<Nvfp4TileKernel>(
         pool,
         sc,
         isa,

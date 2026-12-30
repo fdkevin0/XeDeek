@@ -701,6 +701,15 @@ pub enum LinearWeightData<'a> {
         /// Packed Q5_K `qh` + `scales` + `d`/`dmin` metadata (`scale_bytes(n, k)` bytes).
         scales: DevBufRef<'a, u8>,
     },
+    /// Packed native low-bit GGUF super-block weights (`IQ4_XS`, `Q3_K`, `IQ3_XXS`, `IQ3_S`).
+    LowBit {
+        /// Native low-bit [`xedeek_core::WeightQuant`].
+        quant: xedeek_core::WeightQuant,
+        /// Packed `u32` weight/grid bytes (`qweight_bytes(n, k)` bytes).
+        qweight: DevBufRef<'a, u8>,
+        /// Packed `u8` super-block scale bytes (`scale_bytes(n, k)` bytes).
+        scales: DevBufRef<'a, u8>,
+    },
 }
 
 /// Borrowed, typed, dimension-validated linear projection weight `[out_features, in_features]`.
@@ -1604,11 +1613,20 @@ pub(crate) const fn expert_quant_cpu_moe_fmt(quant: ExpertQuant) -> Option<MoeWe
         ExpertQuant::W3A16G64 => Some(MoeWeightFormat::W3A16G64),
         ExpertQuant::W4A16G128 => Some(MoeWeightFormat::W4A16G128),
         ExpertQuant::W4A16G32Asym => Some(MoeWeightFormat::W4A16G32Asym),
+        ExpertQuant::Iq4Xs => Some(MoeWeightFormat::Iq4Xs),
+        ExpertQuant::Q3K => Some(MoeWeightFormat::Q3K),
+        ExpertQuant::Iq3Xxs => Some(MoeWeightFormat::Iq3Xxs),
+        ExpertQuant::Iq3S => Some(MoeWeightFormat::Iq3S),
+        ExpertQuant::Q2K => Some(MoeWeightFormat::Q2K),
+        ExpertQuant::Q2_0 => Some(MoeWeightFormat::Q2_0),
+        ExpertQuant::Iq2Xxs => Some(MoeWeightFormat::Iq2Xxs),
+        ExpertQuant::Iq2Xs => Some(MoeWeightFormat::Iq2Xs),
+        ExpertQuant::Iq2S => Some(MoeWeightFormat::Iq2S),
         ExpertQuant::Nvfp4G16 | ExpertQuant::Mxfp4G32 => None,
     }
 }
 
-/// Unpacks a [`xedeek_model_io::PackedExpertBank`] into `(qw, f16_sc, nvfp4_sc, nvfp4_global_scales)`.
+/// Unpacks a [`xedeek_model_io::PackedExpertBank`] into `(qw, f16_sc, byte_sc, nvfp4_global_scales)`.
 pub(crate) fn split_expert_bank(
     bank: xedeek_model_io::PackedExpertBank,
 ) -> (Vec<u32>, Vec<u16>, Vec<u8>, Vec<f32>) {
@@ -1624,6 +1642,9 @@ pub(crate) fn split_expert_bank(
             global_scales,
             ..
         } => (qw, Vec::new(), sc, global_scales),
+        xedeek_model_io::PackedExpertBank::LowBit { qw, sc, .. } => {
+            (qw, Vec::new(), sc, Vec::new())
+        }
     }
 }
 

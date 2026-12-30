@@ -14,16 +14,17 @@ use crate::pack::pod_abi::{
     GqaFlashDecodeParams, GqaSparseDecode256Params, GqaUsmSparseDecode256Params,
     GqaXmxPrefill128Params, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
     InklingDepthNormParams, InklingMoeRouterTopkParams, InklingOProjSconvResParams,
-    InklingQrgsKvW4a16Params, MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams,
-    MlaRouterNoAuxTcParams, MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams,
-    MoeDownSconvResParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
-    MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512Stage2Params,
-    MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams, MoeW4a16DownMbHcInjectParams,
-    NemoChonkGdpStepParams, NemoChonkRouterParams, Nvfp4DpasPrefillParams, PlanarSplit3,
-    Q8G128LinearParams, Q8GateUpSiluParams, QknormPropeKvwriteWithIdxParams,
-    QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams, QsaStepBuffer,
-    RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams, W4a16DpasPrefillSlmParams,
-    W4a16G32AsymLinearParams, DEVICE_HOT_BATCH_META_BYTES,
+    InklingQrgsKvW4a16Params, LowBitLinearParams, MlaAbsorbedDecodeParams, MlaFlashPrefillParams,
+    MlaRopeKvWriteParams, MlaRouterNoAuxTcParams, MoeBuildPrefillHotMetaParams,
+    MoeDownReduceHcInjectParams, MoeDownSconvResParams, MoeGroupedDownStage1Params,
+    MoeGroupedGateUpParams, MoeLowBitGroupedParams, MoeLowBitM1Params, MoeM1DownAccumParams,
+    MoeM1GateUpParams, MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams,
+    MoeW4a16DownAccumHcInjectParams, MoeW4a16DownMbHcInjectParams, NemoChonkGdpStepParams,
+    NemoChonkRouterParams, Nvfp4DpasPrefillParams, PlanarSplit3, Q8G128LinearParams,
+    Q8GateUpSiluParams, QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params,
+    QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams, QsaStepBuffer, RealPleGateConvAddParams,
+    SwaAttnDecodeParams, SwaAttnVerifyParams, W4a16DpasPrefillSlmParams, W4a16G32AsymLinearParams,
+    DEVICE_HOT_BATCH_META_BYTES,
 };
 
 /// Memory access mode for a device pointer interval touched by a GPU command.
@@ -799,5 +800,34 @@ impl_pod_access! {
             up_qweight => 1, up_scales => 1, bias => bytes_i32(p.n, 2),
         );
         push_res_and_out(o, p.residual_add, p.y, bytes_2d_i32(p.m, p.n, out_elem), "residual_add", "y");
+    }
+    LowBitLinearParams => |p, o| {
+        let out_elem = if (p.flags & 1) != 0 { 4 } else { 2 };
+        push_pod_fields!(p, o, AccessMode::Read;
+            x => bytes_2d_i32(p.m, p.k, 2), qweight => 1, scales => 1, lut => 1, bias => bytes_i32(p.n, 2),
+        );
+        push_res_and_out(o, p.residual_add, p.y, bytes_2d_i32(p.m, p.n, out_elem), "residual_add", "y");
+    }
+    MoeLowBitM1Params => |p, o| {
+        let is_down = p.active_expert_weights != 0;
+        let x_b = if is_down { bytes_2d_i32(p.num_active, p.k_dim, 2) } else { bytes_i32(p.k_dim, 2) };
+        let y_b = if is_down { bytes_i32(p.n_dim, 2) } else { bytes_2d_i32(p.num_active, p.n_dim, 2) };
+        push_pod_fields!(p, o, AccessMode::Read;
+            x => x_b, experts_qw => 1, experts_sc => 1, lut => 1,
+            active_expert_ids => bytes_i32(p.num_active, 4),
+            active_expert_weights => bytes_i32(p.num_active, 4),
+        );
+        push_res_and_out(o, p.residual_add, p.y, y_b, "residual_add", "y");
+    }
+    MoeLowBitGroupedParams => |p, o| {
+        push_pod_fields!(p, o, AccessMode::Read;
+            x => 1, experts_qw => 1, experts_sc => 1, lut => 1,
+            group_slots => bytes_i32(p.num_groups, 4),
+            group_tok_cnt => bytes_i32(p.num_groups, 4),
+            group_in_ids => bytes_2d_i32(p.num_groups, p.group_stride, 4),
+            group_pair_ids => bytes_2d_i32(p.num_groups, p.group_stride, 4),
+            group_tok_wts => bytes_2d_i32(p.num_groups, p.group_stride, 4),
+        );
+        push_pod_fields!(p, o, AccessMode::Write; y => 1);
     }
 }

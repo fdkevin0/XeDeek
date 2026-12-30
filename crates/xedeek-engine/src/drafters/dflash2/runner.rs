@@ -457,7 +457,14 @@ impl DFlash2Runner {
                     vocab: lm.vocab,
                 })
             }
-            WeightQuant::Q8G128 | WeightQuant::Mxfp8G32 | WeightQuant::Q6K | WeightQuant::Q5K
+            WeightQuant::Q8G128
+            | WeightQuant::Mxfp8G32
+            | WeightQuant::Q6K
+            | WeightQuant::Q5K
+            | WeightQuant::Iq4Xs
+            | WeightQuant::Q3K
+            | WeightQuant::Iq3Xxs
+            | WeightQuant::Iq3S
                 if st.has_own_lm_head =>
             {
                 let mut scope = st.workspace_arena.disjoint_scope();
@@ -477,7 +484,11 @@ impl DFlash2Runner {
             q @ (WeightQuant::Q8G128
             | WeightQuant::Mxfp8G32
             | WeightQuant::Q6K
-            | WeightQuant::Q5K) => {
+            | WeightQuant::Q5K
+            | WeightQuant::Iq4Xs
+            | WeightQuant::Q3K
+            | WeightQuant::Iq3Xxs
+            | WeightQuant::Iq3S) => {
                 let out = lm
                     .f32_scratch
                     .or_else(|| (steps * 2 <= b).then_some(ws.logits_f16.addr()))
