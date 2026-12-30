@@ -36,7 +36,10 @@ pub use probe::{
     evaluate_f32_differential, next_range_f32, parse_meminfo_kb_field, percentile_stats,
     splitmix64, OpCorrectnessResult,
 };
-pub use roles::{AttnGateType, ExpertQuant, MemoryClass, TensorDType, WeightQuant};
+pub use roles::{
+    AttnGateType, ExpertQuant, MemoryClass, MoeWeightFormat, QuantSpec, ScaleKind, TensorDType,
+    WeightQuant,
+};
 pub use rope::{
     build_rope_cos_sin_f16, build_rope_cos_sin_f16_scaled, build_rope_cos_sin_f16_with_freqs,
     build_rope_cos_sin_f32, build_rope_cos_sin_f32_scaled, build_rope_cos_sin_f32_with_freqs,

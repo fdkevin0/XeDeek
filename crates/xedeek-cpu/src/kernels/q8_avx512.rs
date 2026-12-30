@@ -343,7 +343,7 @@ mod tests {
         assert_batch_len_1_and_9_parity, run_dn, DownAccum, TileRange, TileWeights,
     };
     use crate::simd_util::prepare_x_f32;
-    use crate::types::{CpuMoeIsa, MoeWeightFormat};
+    use crate::types::{CpuIsa, MoeWeightFormat};
     use xedeek_core::quant::f32_to_f16_bits;
     use xedeek_core::quant::q8::{quantize_pack_q8_g128, ref_gemm_q8_g128};
 
@@ -365,7 +365,7 @@ mod tests {
             .collect();
         let y_ref = ref_gemm_q8_g128(&x_f16, &qw, &sc, 1, n, k).unwrap();
 
-        let eval_isa = |isa: CpuMoeIsa| -> Vec<f32> {
+        let eval_isa = |isa: CpuIsa| -> Vec<f32> {
             let mut x_f32 = vec![0.0f32; k];
             let mut x_bias = vec![0.0f32; k / 128];
             prepare_x_f32(isa, fmt, &x_f16, &mut x_f32, &mut x_bias, k);
@@ -400,9 +400,9 @@ mod tests {
                 .sqrt()
                 / norm_ref
         };
-        assert!(rel_err(&eval_isa(CpuMoeIsa::Scalar)) < 1e-4);
-        assert!(rel_err(&eval_isa(CpuMoeIsa::Avx2)) < 1e-4);
-        assert!(rel_err(&eval_isa(CpuMoeIsa::Avx512)) < 1e-4);
-        assert!(rel_err(&eval_isa(CpuMoeIsa::Avx512Bf16)) < 1e-2);
+        assert!(rel_err(&eval_isa(CpuIsa::Scalar)) < 1e-4);
+        assert!(rel_err(&eval_isa(CpuIsa::Avx2)) < 1e-4);
+        assert!(rel_err(&eval_isa(CpuIsa::Avx512)) < 1e-4);
+        assert!(rel_err(&eval_isa(CpuIsa::Avx512Bf16)) < 1e-2);
     }
 }

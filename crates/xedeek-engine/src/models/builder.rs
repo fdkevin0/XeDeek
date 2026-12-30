@@ -756,8 +756,8 @@ mod tests {
     use std::path::Path;
 
     use xedeek_sys::{
-        CpuIsaChoice, DispatchPolicy, HardwareFingerprint, HardwareProfile, HardwareProfileStore,
-        XdgPaths,
+        CpuIsa, CpuIsaChoice, DispatchPolicy, HardwareFingerprint, HardwareProfile,
+        HardwareProfileStore, XdgPaths,
     };
 
     use super::*;
@@ -804,8 +804,8 @@ mod tests {
         );
         let policy = DispatchPolicy {
             optimal_moe_cpu_threads: 8,
-            cpu_moe_w4a16_isa: CpuIsaChoice::Avx2,
-            cpu_moe_w3a16_isa: CpuIsaChoice::Avx512,
+            cpu_moe_w4a16_isa: CpuIsaChoice::Fixed(CpuIsa::Avx2),
+            cpu_moe_w3a16_isa: CpuIsaChoice::Fixed(CpuIsa::Avx512),
         };
         let mut store = HardwareProfileStore::new();
         store

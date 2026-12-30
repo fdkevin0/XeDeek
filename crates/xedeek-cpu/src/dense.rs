@@ -1,209 +1,239 @@
-//! General single-matrix Dense CPU offload primitives (`linear`, `gate_up_swiglu`, `rms_norm`).
-//!
-//! Decoupled from routed MoE wrappers in `grouped`, directly reusing the underlying
-//! quantized tile micro-kernels (`W4A16_G128`, `W4A16_G32_ASYM`, `W3A16_G64`, `Q8_0_G128`,
-//! `MXFP4_G32`, `NVFP4_G16`) across `SpinPool` with zero kernel duplication.
+//! General single-matrix Dense CPU offload primitives (`linear`, `gate_up_swiglu`, `rms_norm`)
+//! and unified storage-generic quantized containers (`QuantMatrix<S>`, `QuantGateUp<S>`).
 
-use xedeek_core::quant::mxfp4::{validate_mxfp4_shape, Mxfp4G32Spec};
-use xedeek_core::quant::nvfp4::{validate_nvfp4_shape, Nvfp4G16Spec};
+use core::fmt;
+use core::marker::PhantomData;
+
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
+use xedeek_core::ScaleKind;
 use xedeek_sys::{InferenceActiveGuard, SpinPool, SyncMutPtr};
 
 use crate::error::CpuMoeError;
 use crate::kernel_skeleton::{
-    run_dn_batch, run_gu_batch_slices, BatchX, DownAccum, Projection, TileRange, TileWeights,
+    dispatch_fp4_tile, fp4_input_view, pack_fp4_input, run_dn_batch, run_gu_batch_slices, BatchX,
+    DownAccum, Fp4TileW, Projection, TileDotKernel, TileRange, TileWeights, FP4_K_BLK, FP4_TILE_N,
+    FP4_U32_PER_KBLK,
 };
-use crate::mxfp4_relu2::{dispatch_mxfp4_tile, Mxfp4TileInput};
-use crate::nvfp4_avx512::{dispatch_nvfp4_tile, Nvfp4TileInput};
+use crate::mxfp4_relu2::Mxfp4TileKernel;
+use crate::nvfp4_avx512::Nvfp4TileKernel;
 use crate::scratch::{ensure_zeroed, ScratchBuffers};
-use crate::simd_util::{convert_f32_to_f16, prepare_x_f32, swiglu_f16_round_scalar};
-#[cfg(target_arch = "x86_64")]
-use crate::simd_util::{pack_bf16_pairs_from_f16_avx512bf16, BF16_PERM_STRIDE4};
-use crate::types::{CpuMoeIsa, MoeWeightFormat};
+use crate::simd_util::{convert_f32_to_f16, prepare_x_f32, swiglu_softcap_f16_scalar};
+use crate::types::{CpuIsa, MoeWeightFormat};
 
-/// Non-owning view of a single quantized Dense weight matrix `[out_features, in_features]`
-/// in canonical XeDeek GPU-matching tiled layout.
-#[derive(Debug, Clone, Copy)]
-pub enum DenseMatrixView<'a> {
-    /// Symmetric 4-bit group-128 tiled layout (`W4A16_G128`).
-    W4A16G128 {
-        /// Packed 4-bit weight words (`[out_features, in_features / 8]`).
-        qweight: &'a [u32],
-        /// FP16 group scales (`[out_features, in_features / 128]`).
-        scales: &'a [u16],
-    },
-    /// Asymmetric 4-bit group-32 tiled layout (`W4A16_G32_ASYM`).
-    W4A16G32Asym {
-        /// Packed 4-bit weight words.
-        qweight: &'a [u32],
-        /// Interleaved FP16 `(scale, min)` metadata.
-        scales: &'a [u16],
-    },
-    /// 3-bit 2+1 split-plane group-64 tiled layout (`W3A16_G64`).
-    W3A16G64 {
-        /// Packed 3-bit split-plane words.
-        qweight: &'a [u32],
-        /// FP16 group scales.
-        scales: &'a [u16],
-    },
-    /// Symmetric 8-bit group-128 tiled layout (`Q8_0_G128`).
-    Q8G128 {
-        /// Packed 8-bit signed weight words (`[out_features, in_features / 4]`).
-        qweight: &'a [u32],
-        /// FP16 group scales (`[out_features, in_features / 128]`).
-        scales: &'a [u16],
-    },
-    /// OCP MX FP4 E2M1 + per-32 UE8M0 tiled layout (`MXFP4_G32`).
-    Mxfp4G32 {
-        /// Packed 4-bit E2M1 weight words.
-        qweight: &'a [u32],
-        /// Per-32 `UE8M0` scale bytes.
-        scales: &'a [u8],
-    },
-    /// NVIDIA FP4 E2M1 + per-16 OCP FP8 E4M3FN + FP32 global scale tiled layout (`NVFP4_G16`).
-    Nvfp4G16 {
-        /// Packed 4-bit E2M1 weight words.
-        qweight: &'a [u32],
-        /// Per-16 `FP8_E4M3FN` scale bytes.
-        scales: &'a [u8],
-        /// Per-tensor FP32 global scale (`weight_scale_2`).
-        global_scale: f32,
-    },
+/// Backing buffer family for [`QuantMatrix`] and [`QuantGateUp`] ([`Owned`] vs [`Borrowed`]).
+pub trait QuantStorage {
+    /// Packed quantized weight word storage (`Vec<u32>` or `&[u32]`).
+    type U32: AsRef<[u32]> + Clone + fmt::Debug;
+    /// FP16 (`u16`) group scale storage (`Vec<u16>` or `&[u16]`).
+    type U16: AsRef<[u16]> + Clone + fmt::Debug;
+    /// 8-bit (`u8`) group scale storage (`Vec<u8>` or `&[u8]`).
+    type U8: AsRef<[u8]> + Clone + fmt::Debug;
 }
 
-impl DenseMatrixView<'_> {
-    /// Human-readable quantization format name.
+/// Owned host-RAM `Vec`-backed storage marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Owned;
+impl QuantStorage for Owned {
+    type U32 = Vec<u32>;
+    type U16 = Vec<u16>;
+    type U8 = Vec<u8>;
+}
+
+/// Zero-copy borrowed slice storage marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Borrowed<'a>(PhantomData<&'a ()>);
+impl<'a> QuantStorage for Borrowed<'a> {
+    type U32 = &'a [u32];
+    type U16 = &'a [u16];
+    type U8 = &'a [u8];
+}
+
+/// Group-scale buffer typed by storage family (`F16` vs `U8`).
+#[derive(Debug, Clone)]
+pub enum QuantScales<S: QuantStorage> {
+    /// FP16 (`u16`) group scales (`W4A16_G128`, `W4A16_G32_ASYM`, `W3A16_G64`, `Q8_0_G128`).
+    F16(S::U16),
+    /// 8-bit (`u8`) group scales (`MXFP4_G32`, `NVFP4_G16`).
+    U8(S::U8),
+}
+impl Copy for QuantScales<Borrowed<'_>> {}
+
+impl<S: QuantStorage> QuantScales<S> {
+    /// Borrows this scale buffer as a zero-copy [`QuantScales<Borrowed<'_>>`].
     #[must_use]
-    pub const fn format_name(&self) -> &'static str {
+    pub fn as_borrowed(&self) -> QuantScales<Borrowed<'_>> {
         match self {
-            Self::W4A16G128 { .. } => "W4A16_G128",
-            Self::W4A16G32Asym { .. } => "W4A16_G32_ASYM",
-            Self::W3A16G64 { .. } => "W3A16_G64",
-            Self::Q8G128 { .. } => "Q8_0_G128",
-            Self::Mxfp4G32 { .. } => "MXFP4_G32",
-            Self::Nvfp4G16 { .. } => "NVFP4_G16",
+            Self::F16(sc) => QuantScales::F16(sc.as_ref()),
+            Self::U8(sc) => QuantScales::U8(sc.as_ref()),
         }
     }
+    /// Total scale payload size in bytes.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::F16(sc) => core::mem::size_of_val(sc.as_ref()),
+            Self::U8(sc) => sc.as_ref().len(),
+        }
+    }
+}
 
-    /// Validates matrix shape `(out_features, in_features)` and backing slice lengths.
+macro_rules! impl_quant_container_common {
+    ($($ty:ident),+) => {$(
+        impl Copy for $ty<Borrowed<'_>> {}
+        impl<S: QuantStorage> $ty<S> {
+            /// Human-readable quantization format name (e.g. `"W4A16_G128"`).
+            #[must_use]
+            pub const fn format_name(&self) -> &'static str { self.fmt.spec().format_name }
+            /// Total weight + scale payload bytes.
+            #[must_use]
+            pub fn byte_len(&self) -> usize {
+                core::mem::size_of_val(self.qweight.as_ref()) + self.scales.byte_len()
+            }
+        }
+    )+};
+}
+
+/// Storage-generic quantized Dense weight matrix `[out_features, in_features]` in canonical layout.
+#[derive(Debug, Clone)]
+pub struct QuantMatrix<S: QuantStorage> {
+    /// Quantization format.
+    pub fmt: MoeWeightFormat,
+    /// Packed quantized weight words.
+    pub qweight: S::U32,
+    /// Group scale buffer matching `fmt.spec().scale_kind`.
+    pub scales: QuantScales<S>,
+    /// Per-tensor FP32 global scale (used by `NVFP4_G16`; `1.0` otherwise).
+    pub global_scale: f32,
+}
+
+/// Storage-generic tile-interleaved `[2 * inter, hidden]` quantized Dense `gate_up` matrix.
+#[derive(Debug, Clone)]
+pub struct QuantGateUp<S: QuantStorage> {
+    /// Quantization format.
+    pub fmt: MoeWeightFormat,
+    /// Tile-interleaved `[2 * inter, hidden]` quantized weight words.
+    pub qweight: S::U32,
+    /// Tile-interleaved `[2 * inter, hidden]` group scales.
+    pub scales: QuantScales<S>,
+    /// Per-tensor FP32 global scale for `gate` tiles (`1.0` unless `NVFP4_G16`).
+    pub gate_s2: f32,
+    /// Per-tensor FP32 global scale for `up` tiles (`1.0` unless `NVFP4_G16`).
+    pub up_s2: f32,
+}
+
+impl_quant_container_common!(QuantMatrix, QuantGateUp);
+
+impl<S: QuantStorage> QuantMatrix<S> {
+    /// Constructs a quantized matrix container.
+    #[must_use]
+    pub const fn new(
+        fmt: MoeWeightFormat,
+        qweight: S::U32,
+        scales: QuantScales<S>,
+        global_scale: f32,
+    ) -> Self {
+        Self {
+            fmt,
+            qweight,
+            scales,
+            global_scale,
+        }
+    }
+    /// Zero-copy borrowed view of this matrix.
+    #[must_use]
+    pub fn as_borrowed(&self) -> QuantMatrix<Borrowed<'_>> {
+        let (qw, sc) = (self.qweight.as_ref(), self.scales.as_borrowed());
+        QuantMatrix::new(self.fmt, qw, sc, self.global_scale)
+    }
+    /// Validates matrix shape `(n, k)`, scale kind, finiteness, and buffer lengths.
     pub fn validate(&self, n: usize, k: usize) -> Result<(), CpuMoeError> {
         let check = |what, expected, actual| {
-            if actual < expected {
-                Err(CpuMoeError::BufferLengthMismatch {
+            (actual >= expected)
+                .then_some(())
+                .ok_or(CpuMoeError::BufferLengthMismatch {
                     what,
                     expected,
                     actual,
                 })
-            } else {
-                Ok(())
-            }
         };
-        match *self {
-            Self::W4A16G128 { qweight, scales } => {
-                validate_u16_matrix(MoeWeightFormat::W4A16G128, qweight, scales, n, k)
+        let spec = self.fmt.spec();
+        if spec.has_global_scale && !self.global_scale.is_finite() {
+            return Err(CpuMoeError::InvalidArgument(
+                "NVFP4 global_scale must be finite",
+            ));
+        }
+        spec.validate_shape(n, k)?;
+        check(
+            "qweight",
+            spec.qweight_u32_count(n, k),
+            self.qweight.as_ref().len(),
+        )?;
+        match (spec.scale_kind, &self.scales) {
+            (ScaleKind::F16, QuantScales::F16(s)) => {
+                check("scales", spec.scale_f16_count(n, k), s.as_ref().len())
             }
-            Self::W4A16G32Asym { qweight, scales } => {
-                validate_u16_matrix(MoeWeightFormat::W4A16G32Asym, qweight, scales, n, k)
+            (ScaleKind::U8, QuantScales::U8(s)) => {
+                check("scales", spec.scale_u8_count(n, k), s.as_ref().len())
             }
-            Self::W3A16G64 { qweight, scales } => {
-                validate_u16_matrix(MoeWeightFormat::W3A16G64, qweight, scales, n, k)
-            }
-            Self::Q8G128 { qweight, scales } => {
-                validate_u16_matrix(MoeWeightFormat::Q8G128, qweight, scales, n, k)
-            }
-            Self::Mxfp4G32 { qweight, scales } => {
-                validate_mxfp4_shape(n, k)?;
-                check(
-                    "qweight",
-                    Mxfp4G32Spec::qweight_u32_count(n, k),
-                    qweight.len(),
-                )?;
-                check("scales", Mxfp4G32Spec::scale_u8_count(n, k), scales.len())
-            }
-            Self::Nvfp4G16 {
-                qweight,
-                scales,
-                global_scale,
-            } => {
-                if !global_scale.is_finite() {
-                    return Err(CpuMoeError::InvalidArgument(
-                        "NVFP4 global_scale must be finite",
-                    ));
-                }
-                validate_nvfp4_shape(n, k)?;
-                check(
-                    "qweight",
-                    Nvfp4G16Spec::qweight_u32_count(n, k),
-                    qweight.len(),
-                )?;
-                check("scales", Nvfp4G16Spec::scale_u8_count(n, k), scales.len())
-            }
+            _ => Err(CpuMoeError::InvalidArgument(
+                "scale buffer type mismatches quantization format",
+            )),
         }
     }
 }
 
-/// Non-owning view of a tile-interleaved `[2 * inter, hidden]` Dense `gate_up` projection matrix.
-#[derive(Debug, Clone, Copy)]
-pub enum DenseGateUpView<'a> {
-    /// FP16-scale tile-interleaved `gate_up` (`W4A16_G128`, `W4A16_G32_ASYM`, `W3A16_G64`, `Q8_0_G128`).
-    Standard {
-        /// Underlying FP16-scale quantization format.
+impl<S: QuantStorage> QuantGateUp<S> {
+    /// Constructs a tile-interleaved `gate_up` container.
+    #[must_use]
+    pub const fn new(
         fmt: MoeWeightFormat,
-        /// Tile-interleaved `[2 * inter, hidden]` quantized words.
-        qweight: &'a [u32],
-        /// Tile-interleaved `[2 * inter, hidden]` FP16 scales.
-        scales: &'a [u16],
-    },
-    /// Tile-interleaved `MXFP4_G32` `[2 * inter, hidden]` `gate_up`.
-    Mxfp4G32 {
-        /// Tile-interleaved E2M1 weight words.
-        qweight: &'a [u32],
-        /// Tile-interleaved `UE8M0` scale bytes.
-        scales: &'a [u8],
-    },
-    /// Tile-interleaved `NVFP4_G16` `[2 * inter, hidden]` `gate_up` with distinct gate/up global scales.
-    Nvfp4G16 {
-        /// Tile-interleaved E2M1 weight words.
-        qweight: &'a [u32],
-        /// Tile-interleaved `FP8_E4M3FN` scale bytes.
-        scales: &'a [u8],
-        /// Per-tensor FP32 global scale for `gate` tiles.
+        qweight: S::U32,
+        scales: QuantScales<S>,
         gate_s2: f32,
-        /// Per-tensor FP32 global scale for `up` tiles.
         up_s2: f32,
-    },
-}
-
-fn validate_u16_matrix(
-    fmt: MoeWeightFormat,
-    qweight: &[u32],
-    scales: &[u16],
-    n: usize,
-    k: usize,
-) -> Result<(), CpuMoeError> {
-    if fmt == MoeWeightFormat::Nvfp4G16 {
-        return Err(CpuMoeError::InvalidArgument(
-            "use DenseMatrixView::Nvfp4G16 / DenseGateUpView::Nvfp4G16 for NVFP4_G16",
-        ));
+    ) -> Self {
+        Self {
+            fmt,
+            qweight,
+            scales,
+            gate_s2,
+            up_s2,
+        }
     }
-    fmt.validate_shape(n, k)?;
-    let exp_qw = fmt.qweight_u32_count(n, k);
-    let exp_sc = fmt.scale_f16_count(n, k);
-    if qweight.len() < exp_qw {
-        return Err(CpuMoeError::BufferLengthMismatch {
-            what: "qweight",
-            expected: exp_qw,
-            actual: qweight.len(),
-        });
+    /// Zero-copy borrowed view of this `gate_up` matrix.
+    #[must_use]
+    pub fn as_borrowed(&self) -> QuantGateUp<Borrowed<'_>> {
+        let (qw, sc) = (self.qweight.as_ref(), self.scales.as_borrowed());
+        QuantGateUp::new(self.fmt, qw, sc, self.gate_s2, self.up_s2)
     }
-    if scales.len() < exp_sc {
-        return Err(CpuMoeError::BufferLengthMismatch {
-            what: "scales",
-            expected: exp_sc,
-            actual: scales.len(),
-        });
+    /// Reinterprets this tile-interleaved `gate_up` matrix as a `[2 * inter, hidden]` [`QuantMatrix`] view.
+    #[must_use]
+    pub fn as_matrix(&self, global_scale: f32) -> QuantMatrix<Borrowed<'_>> {
+        QuantMatrix::new(
+            self.fmt,
+            self.qweight.as_ref(),
+            self.scales.as_borrowed(),
+            global_scale,
+        )
     }
-    Ok(())
+    /// Validates `inter` divisibility, `2 * inter` shape, global scale finiteness, and buffer lengths.
+    pub fn validate(&self, inter: usize, hidden: usize) -> Result<(), CpuMoeError> {
+        let spec = self.fmt.spec();
+        if spec.has_global_scale && (!self.gate_s2.is_finite() || !self.up_s2.is_finite()) {
+            return Err(CpuMoeError::InvalidArgument(
+                "NVFP4 gate/up global scales must be finite",
+            ));
+        }
+        if inter == 0 || !inter.is_multiple_of(spec.tile_n) {
+            return Err(CpuMoeError::InvalidShape(
+                "gate_up inter must be > 0 and a multiple of tile_n",
+            ));
+        }
+        let two_inter = inter
+            .checked_mul(2)
+            .ok_or(CpuMoeError::InvalidArgument("2 * inter overflow"))?;
+        self.as_matrix(1.0).validate(two_inter, hidden)
+    }
 }
 
 fn check_dense_io(
@@ -219,250 +249,157 @@ fn check_dense_io(
     let y_req = m
         .checked_mul(n)
         .ok_or(CpuMoeError::InvalidArgument("m * n overflow"))?;
-    if x_len < x_req {
-        return Err(CpuMoeError::BufferLengthMismatch {
-            what: "x_f16",
-            expected: x_req,
-            actual: x_len,
-        });
-    }
-    if y_len < y_req {
-        return Err(CpuMoeError::BufferLengthMismatch {
-            what: "y_out",
-            expected: y_req,
-            actual: y_len,
-        });
+    for (what, expected, actual) in [("x_f16", x_req, x_len), ("y_out", y_req, y_len)] {
+        if actual < expected {
+            return Err(CpuMoeError::BufferLengthMismatch {
+                what,
+                expected,
+                actual,
+            });
+        }
     }
     Ok((x_req, y_req))
 }
 
-#[inline]
-fn swiglu_softcap_f16(mut g: f32, mut u: f32, gate_cap: f32, up_cap: f32) -> f32 {
-    if gate_cap > 0.0 {
-        g = (g / gate_cap).tanh() * gate_cap;
-    }
-    if up_cap > 0.0 {
-        u = (u / up_cap).tanh() * up_cap;
-    }
-    swiglu_f16_round_scalar(g, u)
-}
-
-fn eval_u16_linear_f32(
-    pool: &mut SpinPool,
-    sc: &mut ScratchBuffers,
-    isa: CpuMoeIsa,
-    (fmt, qw, sc_w): (MoeWeightFormat, &[u32], &[u16]),
+fn prepare_u16_x<'a>(
+    sc: &'a mut ScratchBuffers,
+    isa: CpuIsa,
+    fmt: MoeWeightFormat,
     x_f16: &[u16],
-    (m, n, k): (usize, usize, usize),
-    y_out: &mut [f32],
-) {
-    let grp = fmt.group_size();
-    let x_grps = k / grp;
+    m: usize,
+    k: usize,
+) -> (&'a [f32], &'a [f32], usize, Projection) {
+    let xg = k / fmt.group_size();
     ensure_zeroed(&mut sc.x_f32, m * k);
-    ensure_zeroed(&mut sc.x_bias, m * x_grps);
+    ensure_zeroed(&mut sc.x_bias, m * xg);
     for t in 0..m {
-        prepare_x_f32(
-            isa,
-            fmt,
-            &x_f16[t * k..(t + 1) * k],
+        let (xr, xbr) = (
             &mut sc.x_f32[t * k..(t + 1) * k],
-            &mut sc.x_bias[t * x_grps..(t + 1) * x_grps],
-            k,
+            &mut sc.x_bias[t * xg..(t + 1) * xg],
         );
+        prepare_x_f32(isa, fmt, &x_f16[t * k..(t + 1) * k], xr, xbr, k);
     }
-    let total_tiles = n / 16;
-    let qw_s = fmt.qweight_tile_u32_stride(k);
-    let sc_s = fmt.scale_tile_f16_stride(k);
     let proj = if m > 1 {
         Projection::Prefill(fmt)
     } else {
         Projection::Decode(fmt)
     };
-    let x_f32 = &sc.x_f32[..m * k];
-    let x_bias = &sc.x_bias[..m * x_grps];
+    (&sc.x_f32[..m * k], &sc.x_bias[..m * xg], xg, proj)
+}
+
+fn eval_u16_linear_f32(
+    pool: &mut SpinPool,
+    sc: &mut ScratchBuffers,
+    isa: CpuIsa,
+    (fmt, qw, sc_w): (MoeWeightFormat, &[u32], &[u16]),
+    x_f16: &[u16],
+    (m, n, k): (usize, usize, usize),
+    y_out: &mut [f32],
+) {
+    let (xf, xb, xg, proj) = prepare_u16_x(sc, isa, fmt, x_f16, m, k);
+    let (tiles, qs, ss) = (
+        n / 16,
+        fmt.qweight_tile_u32_stride(k),
+        fmt.scale_tile_f16_stride(k),
+    );
     let y_ptr = SyncMutPtr::new(y_out.as_mut_ptr());
     pool.run(|tid, nt| {
-        let tb = (total_tiles * tid) / nt;
-        let te = (total_tiles * (tid + 1)) / nt;
+        let (tb, te) = ((tiles * tid) / nt, (tiles * (tid + 1)) / nt);
         if tb >= te {
             return;
         }
-        let chunk_tiles = te - tb;
-        let chunk_cols = chunk_tiles * 16;
-        let mut local_y = vec![0.0f32; m * chunk_cols];
-        let mut x_rows = [&[][..]; 8];
-        let mut xb_rows = [&[][..]; 8];
-        let mut toks = [0usize; 8];
-        let wts = [1.0f32; 8];
+        let (tn, cols) = (te - tb, (te - tb) * 16);
+        let mut local_y = vec![0.0f32; m * cols];
+        let (mut xr, mut xbr, mut toks, wts) =
+            ([&[][..]; 8], [&[][..]; 8], [0usize; 8], [1.0f32; 8]);
         let mut base = 0usize;
         while base < m {
             let bn = 8.min(m - base);
             for j in 0..bn {
                 let tok = base + j;
-                x_rows[j] = &x_f32[tok * k..(tok + 1) * k];
-                xb_rows[j] = &x_bias[tok * x_grps..(tok + 1) * x_grps];
-                toks[j] = tok;
+                (xr[j], xbr[j], toks[j]) = (
+                    &xf[tok * k..(tok + 1) * k],
+                    &xb[tok * xg..(tok + 1) * xg],
+                    tok,
+                );
             }
+            let bx = BatchX {
+                rows: &xr[..bn],
+                bias: &xbr[..bn],
+            };
+            let tw = TileWeights {
+                qw: &qw[tb * qs..],
+                sc: &sc_w[tb * ss..],
+            };
+            let dn = DownAccum {
+                token_indices: &toks[..bn],
+                route_weights: &wts[..bn],
+                y: &mut local_y,
+                hidden: cols,
+                acc: false,
+            };
             run_dn_batch(
                 isa,
                 proj,
-                BatchX {
-                    rows: &x_rows[..bn],
-                    bias: &xb_rows[..bn],
-                },
-                TileWeights {
-                    qw: &qw[tb * qw_s..],
-                    sc: &sc_w[tb * sc_s..],
-                },
-                DownAccum {
-                    token_indices: &toks[..bn],
-                    route_weights: &wts[..bn],
-                    y: &mut local_y,
-                    hidden: chunk_cols,
-                    acc: false,
-                },
+                bx,
+                tw,
+                dn,
                 TileRange {
                     begin: 0,
-                    end: chunk_tiles,
+                    end: tn,
                     k,
                 },
             );
             base += bn;
         }
-        let col_off = tb * 16;
         for t in 0..m {
-            let src = &local_y[t * chunk_cols..(t + 1) * chunk_cols];
-            // SAFETY: `[t * n + col_off .. t * n + col_off + chunk_cols]` is strictly disjoint across `tid`s.
+            let src = &local_y[t * cols..(t + 1) * cols];
+            // SAFETY: `[t * n + tb * 16 .. +cols]` is strictly disjoint across `tid`s.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr(),
-                    y_ptr.ptr().add(t * n + col_off),
-                    chunk_cols,
-                );
+                std::ptr::copy_nonoverlapping(src.as_ptr(), y_ptr.ptr().add(t * n + tb * 16), cols);
             }
         }
     });
 }
 
-#[derive(Clone, Copy)]
-enum Fp4LinearKind<'a> {
-    Mxfp4 {
-        qw: &'a [u32],
-        sc: &'a [u8],
-    },
-    Nvfp4 {
-        qw: &'a [u32],
-        sc: &'a [u8],
-        gs: f32,
-    },
-}
-
-fn eval_fp4_linear_f32(
+fn eval_fp4_linear_f32<K: TileDotKernel>(
     pool: &mut SpinPool,
     sc: &mut ScratchBuffers,
-    isa: CpuMoeIsa,
-    kind: Fp4LinearKind<'_>,
+    isa: CpuIsa,
+    (qw, sc_b, gs): (&[u32], &[u8], f32),
     x_f16: &[u16],
     (m, n, k): (usize, usize, usize),
     y_out: &mut [f32],
 ) {
-    let total_x = m * k;
     let isa = isa.clamp_to_supported();
-    #[cfg(target_arch = "x86_64")]
-    let use_bf16 = isa == CpuMoeIsa::Avx512Bf16;
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_bf16 = false;
-
-    if use_bf16 {
-        #[cfg(target_arch = "x86_64")]
-        {
-            ensure_zeroed(&mut sc.x_bf16_pairs, total_x / 2);
-            // SAFETY: `isa == Avx512Bf16` after `clamp_to_supported()`, `k % 64 == 0`.
-            unsafe {
-                pack_bf16_pairs_from_f16_avx512bf16(
-                    &x_f16[..total_x],
-                    &mut sc.x_bf16_pairs[..total_x / 2],
-                    &BF16_PERM_STRIDE4,
-                );
-            }
-        }
-    } else {
-        ensure_zeroed(&mut sc.x_f32, total_x);
-        for (dst, &bits) in sc.x_f32[..total_x].iter_mut().zip(x_f16[..total_x].iter()) {
-            *dst = f16_bits_to_f32(bits);
-        }
-    }
-
-    let kblks = k / 64;
-    let total_tiles = n / 16;
-    let tile_qw = kblks * 128;
-    let tile_sc = match kind {
-        Fp4LinearKind::Mxfp4 { .. } => kblks * 32,
-        Fp4LinearKind::Nvfp4 { .. } => kblks * 64,
-    };
-    let x_f32 = &sc.x_f32[..total_x.min(sc.x_f32.len())];
-    #[cfg(target_arch = "x86_64")]
-    let x_pairs = &sc.x_bf16_pairs[..(total_x / 2).min(sc.x_bf16_pairs.len())];
+    pack_fp4_input(sc, isa, x_f16, m * k);
+    let inp = fp4_input_view(sc, isa, m * k);
+    let (nk, tiles) = (k / FP4_K_BLK, n / FP4_TILE_N);
+    let (qs, ss) = (nk * FP4_U32_PER_KBLK, nk * K::SC_PER_KBLK);
     let y_ptr = SyncMutPtr::new(y_out.as_mut_ptr());
-
     pool.run(|tid, nt| {
-        let tb = (total_tiles * tid) / nt;
-        let te = (total_tiles * (tid + 1)) / nt;
-        let mut x_offs = [0usize; 4];
+        let (tb, te) = ((tiles * tid) / nt, (tiles * (tid + 1)) / nt);
         let mut out_rows = [[0.0f32; 16]; 4];
         for tile in tb..te {
+            let tw = Fp4TileW {
+                qw: &qw[tile * qs..(tile + 1) * qs],
+                sc: &sc_b[tile * ss..(tile + 1) * ss],
+                gs,
+                nk,
+            };
             let mut row = 0usize;
             while row < m {
                 let cnt = 4.min(m - row);
-                for (j, off) in x_offs.iter_mut().enumerate().take(cnt) {
-                    *off = (row + j) * k;
-                }
-                match kind {
-                    Fp4LinearKind::Mxfp4 { qw, sc: sc_b } => {
-                        #[cfg(target_arch = "x86_64")]
-                        let inp = if use_bf16 {
-                            Mxfp4TileInput::Bf16Pairs(x_pairs)
-                        } else {
-                            Mxfp4TileInput::F32(x_f32)
-                        };
-                        #[cfg(not(target_arch = "x86_64"))]
-                        let inp = Mxfp4TileInput::F32(x_f32);
-                        dispatch_mxfp4_tile(
-                            isa,
-                            inp,
-                            &x_offs[..cnt],
-                            &qw[tile * tile_qw..(tile + 1) * tile_qw],
-                            &sc_b[tile * tile_sc..(tile + 1) * tile_sc],
-                            kblks,
-                            &mut out_rows[..cnt],
-                        );
-                    }
-                    Fp4LinearKind::Nvfp4 { qw, sc: sc_b, gs } => {
-                        #[cfg(target_arch = "x86_64")]
-                        let inp = if use_bf16 {
-                            Nvfp4TileInput::Bf16Pairs(x_pairs)
-                        } else {
-                            Nvfp4TileInput::F32(x_f32)
-                        };
-                        #[cfg(not(target_arch = "x86_64"))]
-                        let inp = Nvfp4TileInput::F32(x_f32);
-                        dispatch_nvfp4_tile(
-                            isa,
-                            inp,
-                            &x_offs[..cnt],
-                            &qw[tile * tile_qw..(tile + 1) * tile_qw],
-                            &sc_b[tile * tile_sc..(tile + 1) * tile_sc],
-                            gs,
-                            kblks,
-                            &mut out_rows[..cnt],
-                        );
-                    }
-                }
+                let offs: [usize; 4] = std::array::from_fn(|j| (row + j) * k);
+                dispatch_fp4_tile::<K>(isa, inp, &offs[..cnt], tw, &mut out_rows[..cnt]);
                 for (j, vals) in out_rows.iter().enumerate().take(cnt) {
-                    let dst_off = (row + j) * n + tile * 16;
                     // SAFETY: `tile` owns strictly disjoint 16-float column slices per worker `tid`.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(vals.as_ptr(), y_ptr.ptr().add(dst_off), 16);
+                        std::ptr::copy_nonoverlapping(
+                            vals.as_ptr(),
+                            y_ptr.ptr().add((row + j) * n + tile * 16),
+                            16,
+                        );
                     }
                 }
                 row += cnt;
@@ -475,84 +412,53 @@ fn eval_fp4_linear_f32(
 pub(crate) fn eval_dense_linear_f32_core(
     pool: &mut SpinPool,
     sc: &mut ScratchBuffers,
-    isa: CpuMoeIsa,
-    w: DenseMatrixView<'_>,
-    x_f16: &[u16],
-    (m, n, k): (usize, usize, usize),
-    y_out: &mut [f32],
+    isa: CpuIsa,
+    w: QuantMatrix<Borrowed<'_>>,
+    x: &[u16],
+    dims: (usize, usize, usize),
+    y: &mut [f32],
 ) -> Result<(), CpuMoeError> {
+    let (m, n, k) = dims;
     w.validate(n, k)?;
-    check_dense_io(x_f16.len(), y_out.len(), m, n, k)?;
+    check_dense_io(x.len(), y.len(), m, n, k)?;
     if m == 0 {
         return Ok(());
     }
     let _guard = InferenceActiveGuard::acquire();
-    match w {
-        DenseMatrixView::W4A16G128 { qweight, scales } => eval_u16_linear_f32(
-            pool,
-            sc,
-            isa,
-            (MoeWeightFormat::W4A16G128, qweight, scales),
-            x_f16,
-            (m, n, k),
-            y_out,
-        ),
-        DenseMatrixView::W4A16G32Asym { qweight, scales } => eval_u16_linear_f32(
-            pool,
-            sc,
-            isa,
-            (MoeWeightFormat::W4A16G32Asym, qweight, scales),
-            x_f16,
-            (m, n, k),
-            y_out,
-        ),
-        DenseMatrixView::W3A16G64 { qweight, scales } => eval_u16_linear_f32(
-            pool,
-            sc,
-            isa,
-            (MoeWeightFormat::W3A16G64, qweight, scales),
-            x_f16,
-            (m, n, k),
-            y_out,
-        ),
-        DenseMatrixView::Q8G128 { qweight, scales } => eval_u16_linear_f32(
-            pool,
-            sc,
-            isa,
-            (MoeWeightFormat::Q8G128, qweight, scales),
-            x_f16,
-            (m, n, k),
-            y_out,
-        ),
-        DenseMatrixView::Mxfp4G32 { qweight, scales } => eval_fp4_linear_f32(
-            pool,
-            sc,
-            isa,
-            Fp4LinearKind::Mxfp4 {
-                qw: qweight,
-                sc: scales,
-            },
-            x_f16,
-            (m, n, k),
-            y_out,
-        ),
-        DenseMatrixView::Nvfp4G16 {
-            qweight,
-            scales,
-            global_scale,
-        } => eval_fp4_linear_f32(
-            pool,
-            sc,
-            isa,
-            Fp4LinearKind::Nvfp4 {
-                qw: qweight,
-                sc: scales,
-                gs: global_scale,
-            },
-            x_f16,
-            (m, n, k),
-            y_out,
-        ),
+    match (w.fmt, w.scales) {
+        (fmt, QuantScales::F16(s)) => {
+            eval_u16_linear_f32(pool, sc, isa, (fmt, w.qweight, s), x, dims, y);
+        }
+        (MoeWeightFormat::Mxfp4G32, QuantScales::U8(s)) => {
+            eval_fp4_linear_f32::<Mxfp4TileKernel>(pool, sc, isa, (w.qweight, s, 1.0), x, dims, y);
+        }
+        (MoeWeightFormat::Nvfp4G16, QuantScales::U8(s)) => {
+            eval_fp4_linear_f32::<Nvfp4TileKernel>(
+                pool,
+                sc,
+                isa,
+                (w.qweight, s, w.global_scale),
+                x,
+                dims,
+                y,
+            );
+        }
+        _ => unreachable!("QuantMatrix::validate ensures scale kind matches format"),
+    }
+    Ok(())
+}
+
+fn eval_f16_via_f32(
+    x_len: usize,
+    y_f16: &mut [u16],
+    (m, n, k): (usize, usize, usize),
+    run: impl FnOnce(&mut [f32]) -> Result<(), CpuMoeError>,
+) -> Result<(), CpuMoeError> {
+    let (_, y_req) = check_dense_io(x_len, y_f16.len(), m, n, k)?;
+    let mut y_f32 = vec![0.0f32; y_req];
+    run(&mut y_f32)?;
+    if m > 0 {
+        convert_f32_to_f16(&y_f32, &mut y_f16[..y_req]);
     }
     Ok(())
 }
@@ -561,110 +467,82 @@ pub(crate) fn eval_dense_linear_f32_core(
 pub(crate) fn eval_dense_linear_f16_core(
     pool: &mut SpinPool,
     sc: &mut ScratchBuffers,
-    isa: CpuMoeIsa,
-    w: DenseMatrixView<'_>,
-    x_f16: &[u16],
-    (m, n, k): (usize, usize, usize),
-    y_out_f16: &mut [u16],
+    isa: CpuIsa,
+    w: QuantMatrix<Borrowed<'_>>,
+    x: &[u16],
+    dims: (usize, usize, usize),
+    y: &mut [u16],
 ) -> Result<(), CpuMoeError> {
-    let (_, y_req) = check_dense_io(x_f16.len(), y_out_f16.len(), m, n, k)?;
-    if m == 0 {
-        w.validate(n, k)?;
-        return Ok(());
-    }
-    let mut y_f32 = vec![0.0f32; y_req];
-    eval_dense_linear_f32_core(pool, sc, isa, w, x_f16, (m, n, k), &mut y_f32)?;
-    convert_f32_to_f16(&y_f32, &mut y_out_f16[..y_req]);
-    Ok(())
+    eval_f16_via_f32(x.len(), y, dims, |yf| {
+        eval_dense_linear_f32_core(pool, sc, isa, w, x, dims, yf)
+    })
 }
 
 fn eval_u16_gate_up_swiglu_f32(
     pool: &mut SpinPool,
     sc: &mut ScratchBuffers,
-    isa: CpuMoeIsa,
-    (fmt, qweight, scales): (MoeWeightFormat, &[u32], &[u16]),
+    isa: CpuIsa,
+    (fmt, qw, scales): (MoeWeightFormat, &[u32], &[u16]),
     x_f16: &[u16],
-    (m, inter, hidden, gate_cap, up_cap): (usize, usize, usize, f32, f32),
+    (m, inter, hidden, gc, uc): (usize, usize, usize, f32, f32),
     y_out: &mut [f32],
 ) {
-    let two_inter = 2 * inter;
-    if gate_cap > 0.0 || up_cap > 0.0 {
-        let mut gu = vec![0.0f32; m * two_inter];
+    if gc > 0.0 || uc > 0.0 {
+        let mut gu = vec![0.0f32; m * 2 * inter];
         eval_u16_linear_f32(
             pool,
             sc,
             isa,
-            (fmt, qweight, scales),
+            (fmt, qw, scales),
             x_f16,
-            (m, two_inter, hidden),
+            (m, 2 * inter, hidden),
             &mut gu,
         );
-        apply_interleaved_swiglu(&gu, y_out, m, inter, gate_cap, up_cap);
+        apply_interleaved_swiglu(&gu, y_out, m, inter, (1.0, 1.0), (gc, uc));
         return;
     }
     let _guard = InferenceActiveGuard::acquire();
-    let grp = fmt.group_size();
-    let x_grps = hidden / grp;
-    ensure_zeroed(&mut sc.x_f32, m * hidden);
-    ensure_zeroed(&mut sc.x_bias, m * x_grps);
-    for t in 0..m {
-        prepare_x_f32(
-            isa,
-            fmt,
-            &x_f16[t * hidden..(t + 1) * hidden],
-            &mut sc.x_f32[t * hidden..(t + 1) * hidden],
-            &mut sc.x_bias[t * x_grps..(t + 1) * x_grps],
-            hidden,
-        );
-    }
-    let total_tiles = inter / 16;
-    let qw_s = fmt.qweight_tile_u32_stride(hidden);
-    let sc_s = fmt.scale_tile_f16_stride(hidden);
-    let proj = if m > 1 {
-        Projection::Prefill(fmt)
-    } else {
-        Projection::Decode(fmt)
-    };
-    let x_f32 = &sc.x_f32[..m * hidden];
-    let x_bias = &sc.x_bias[..m * x_grps];
+    let (xf, xb, xg, proj) = prepare_u16_x(sc, isa, fmt, x_f16, m, hidden);
+    let (tiles, qs, ss) = (
+        inter / 16,
+        fmt.qweight_tile_u32_stride(hidden),
+        fmt.scale_tile_f16_stride(hidden),
+    );
     let y_ptr = SyncMutPtr::new(y_out.as_mut_ptr());
     pool.run(|tid, nt| {
-        let tb = (total_tiles * tid) / nt;
-        let te = (total_tiles * (tid + 1)) / nt;
+        let (tb, te) = ((tiles * tid) / nt, (tiles * (tid + 1)) / nt);
         if tb >= te {
             return;
         }
-        let tn = te - tb;
-        let (elem_off, elem_len) = (tb * 16, tn * 16);
-        let mut x_rows = [&[][..]; 8];
-        let mut xb_rows = [&[][..]; 8];
-        let mut base = 0usize;
+        let (tn, off, len) = (te - tb, tb * 16, (te - tb) * 16);
+        let (mut xr, mut xbr, mut base) = ([&[][..]; 8], [&[][..]; 8], 0usize);
         while base < m {
             let bn = 8.min(m - base);
             let mut out_slices: [&mut [f32]; 8] = Default::default();
             for j in 0..bn {
                 let tok = base + j;
-                x_rows[j] = &x_f32[tok * hidden..(tok + 1) * hidden];
-                xb_rows[j] = &x_bias[tok * x_grps..(tok + 1) * x_grps];
-                // SAFETY: `(tok, tb..te)` owns strictly disjoint `elem_len` floats in `y_out`.
+                (xr[j], xbr[j]) = (
+                    &xf[tok * hidden..(tok + 1) * hidden],
+                    &xb[tok * xg..(tok + 1) * xg],
+                );
+                // SAFETY: `(tok, tb..te)` owns strictly disjoint `len` floats in `y_out`.
                 out_slices[j] = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        y_ptr.ptr().add(tok * inter + elem_off),
-                        elem_len,
-                    )
+                    std::slice::from_raw_parts_mut(y_ptr.ptr().add(tok * inter + off), len)
                 };
             }
+            let bx = BatchX {
+                rows: &xr[..bn],
+                bias: &xbr[..bn],
+            };
+            let tw = TileWeights {
+                qw: &qw[2 * tb * qs..],
+                sc: &scales[2 * tb * ss..],
+            };
             run_gu_batch_slices(
                 isa,
                 proj,
-                BatchX {
-                    rows: &x_rows[..bn],
-                    bias: &xb_rows[..bn],
-                },
-                TileWeights {
-                    qw: &qweight[2 * tb * qw_s..],
-                    sc: &scales[2 * tb * sc_s..],
-                },
+                bx,
+                tw,
                 &mut out_slices[..bn],
                 TileRange {
                     begin: 0,
@@ -677,94 +555,51 @@ fn eval_u16_gate_up_swiglu_f32(
     });
 }
 
-/// Executes a fused Dense tile-interleaved `gate_up` + (optional softcap) SwiGLU projection
-/// `Y_f32[m, inter] = SwiGLU(X_f16[m, hidden] * W_gate^T, X_f16[m, hidden] * W_up^T)`.
+/// Executes a fused Dense tile-interleaved `gate_up` + (optional softcap) SwiGLU projection.
 pub(crate) fn eval_dense_gate_up_swiglu_f32_core(
     pool: &mut SpinPool,
     sc: &mut ScratchBuffers,
-    isa: CpuMoeIsa,
-    w: DenseGateUpView<'_>,
+    isa: CpuIsa,
+    w: QuantGateUp<Borrowed<'_>>,
     x_f16: &[u16],
-    (m, inter, hidden, gate_cap, up_cap): (usize, usize, usize, f32, f32),
+    args: (usize, usize, usize, f32, f32),
     y_out: &mut [f32],
 ) -> Result<(), CpuMoeError> {
-    if !gate_cap.is_finite() || !up_cap.is_finite() {
+    let (m, inter, hidden, gc, uc) = args;
+    if !gc.is_finite() || !uc.is_finite() {
         return Err(CpuMoeError::InvalidArgument(
             "SwiGLU softcap bounds must be finite",
         ));
     }
-    let two_inter = inter
-        .checked_mul(2)
-        .ok_or(CpuMoeError::InvalidArgument("2 * inter overflow"))?;
+    w.validate(inter, hidden)?;
     check_dense_io(x_f16.len(), y_out.len(), m, inter, hidden)?;
-
-    match w {
-        DenseGateUpView::Standard {
-            fmt,
-            qweight,
-            scales,
-        } => {
-            validate_u16_matrix(fmt, qweight, scales, two_inter, hidden)?;
-            if m > 0 {
-                eval_u16_gate_up_swiglu_f32(
-                    pool,
-                    sc,
-                    isa,
-                    (fmt, qweight, scales),
-                    x_f16,
-                    (m, inter, hidden, gate_cap, up_cap),
-                    y_out,
-                );
-            }
-            Ok(())
+    if m == 0 {
+        return Ok(());
+    }
+    match w.scales {
+        QuantScales::F16(s) => {
+            eval_u16_gate_up_swiglu_f32(pool, sc, isa, (w.fmt, w.qweight, s), x_f16, args, y_out);
         }
-        DenseGateUpView::Mxfp4G32 { qweight, scales } => {
-            let mat = DenseMatrixView::Mxfp4G32 { qweight, scales };
-            mat.validate(two_inter, hidden)?;
-            if m == 0 {
-                return Ok(());
-            }
-            let mut gu = vec![0.0f32; m * two_inter];
-            eval_dense_linear_f32_core(pool, sc, isa, mat, x_f16, (m, two_inter, hidden), &mut gu)?;
-            apply_interleaved_swiglu(&gu, y_out, m, inter, gate_cap, up_cap);
-            Ok(())
-        }
-        DenseGateUpView::Nvfp4G16 {
-            qweight,
-            scales,
-            gate_s2,
-            up_s2,
-        } => {
-            if !gate_s2.is_finite() || !up_s2.is_finite() {
-                return Err(CpuMoeError::InvalidArgument(
-                    "NVFP4 gate/up global scales must be finite",
-                ));
-            }
-            let mat = DenseMatrixView::Nvfp4G16 {
-                qweight,
-                scales,
-                global_scale: 1.0,
+        QuantScales::U8(_) => {
+            let mut gu = vec![0.0f32; m * 2 * inter];
+            eval_dense_linear_f32_core(
+                pool,
+                sc,
+                isa,
+                w.as_matrix(1.0),
+                x_f16,
+                (m, 2 * inter, hidden),
+                &mut gu,
+            )?;
+            let gs = if w.fmt.spec().has_global_scale {
+                (w.gate_s2, w.up_s2)
+            } else {
+                (1.0, 1.0)
             };
-            mat.validate(two_inter, hidden)?;
-            if m == 0 {
-                return Ok(());
-            }
-            let mut gu = vec![0.0f32; m * two_inter];
-            eval_dense_linear_f32_core(pool, sc, isa, mat, x_f16, (m, two_inter, hidden), &mut gu)?;
-            for row in 0..m {
-                let src = &gu[row * two_inter..(row + 1) * two_inter];
-                let dst = &mut y_out[row * inter..(row + 1) * inter];
-                for t in 0..(inter / 16) {
-                    for r in 0..16 {
-                        let g = src[(2 * t) * 16 + r] * gate_s2;
-                        let u = src[(2 * t + 1) * 16 + r] * up_s2;
-                        dst[t * 16 + r] = swiglu_softcap_f16(g, u, gate_cap, up_cap);
-                    }
-                }
-            }
-            Ok(())
+            apply_interleaved_swiglu(&gu, y_out, m, inter, gs, (gc, uc));
         }
     }
+    Ok(())
 }
 
 fn apply_interleaved_swiglu(
@@ -772,18 +607,18 @@ fn apply_interleaved_swiglu(
     y_out: &mut [f32],
     m: usize,
     inter: usize,
-    gate_cap: f32,
-    up_cap: f32,
+    (gs, us): (f32, f32),
+    (gc, uc): (f32, f32),
 ) {
-    let two_inter = 2 * inter;
     for row in 0..m {
-        let src = &gu[row * two_inter..(row + 1) * two_inter];
-        let dst = &mut y_out[row * inter..(row + 1) * inter];
+        let (src, dst) = (
+            &gu[row * 2 * inter..(row + 1) * 2 * inter],
+            &mut y_out[row * inter..(row + 1) * inter],
+        );
         for t in 0..(inter / 16) {
             for r in 0..16 {
-                let g = src[(2 * t) * 16 + r];
-                let u = src[(2 * t + 1) * 16 + r];
-                dst[t * 16 + r] = swiglu_softcap_f16(g, u, gate_cap, up_cap);
+                let (g, u) = (src[(2 * t) * 16 + r] * gs, src[(2 * t + 1) * 16 + r] * us);
+                dst[t * 16 + r] = swiglu_softcap_f16_scalar(g, u, gc, uc);
             }
         }
     }
@@ -793,171 +628,75 @@ fn apply_interleaved_swiglu(
 pub(crate) fn eval_dense_gate_up_swiglu_f16_core(
     pool: &mut SpinPool,
     sc: &mut ScratchBuffers,
-    isa: CpuMoeIsa,
-    w: DenseGateUpView<'_>,
+    isa: CpuIsa,
+    w: QuantGateUp<Borrowed<'_>>,
     x_f16: &[u16],
-    (m, inter, hidden, gate_cap, up_cap): (usize, usize, usize, f32, f32),
-    y_out_f16: &mut [u16],
+    args: (usize, usize, usize, f32, f32),
+    y_f16: &mut [u16],
 ) -> Result<(), CpuMoeError> {
-    let (_, y_req) = check_dense_io(x_f16.len(), y_out_f16.len(), m, inter, hidden)?;
-    if m == 0 {
-        return eval_dense_gate_up_swiglu_f32_core(
-            pool,
-            sc,
-            isa,
-            w,
-            x_f16,
-            (0, inter, hidden, gate_cap, up_cap),
-            &mut [],
-        );
-    }
-    let mut y_f32 = vec![0.0f32; y_req];
-    eval_dense_gate_up_swiglu_f32_core(
-        pool,
-        sc,
-        isa,
-        w,
-        x_f16,
-        (m, inter, hidden, gate_cap, up_cap),
-        &mut y_f32,
-    )?;
-    convert_f32_to_f16(&y_f32, &mut y_out_f16[..y_req]);
-    Ok(())
+    eval_f16_via_f32(x_f16.len(), y_f16, (args.0, args.1, args.2), |y| {
+        eval_dense_gate_up_swiglu_f32_core(pool, sc, isa, w, x_f16, args, y)
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
-unsafe fn sum_squares_avx512(x: &[f32]) -> f32 {
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum_m256_rmsnorm(v: core::arch::x86_64::__m256) -> f32 {
     use core::arch::x86_64::{
-        _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_reduce_add_ps, _mm512_setzero_ps,
+        _mm256_castps256_ps128, _mm256_extractf128_ps, _mm_add_ps, _mm_add_ss, _mm_cvtss_f32,
+        _mm_movehdup_ps, _mm_movehl_ps,
     };
-    let (n, ptr) = (x.len(), x.as_ptr());
-    let (mut a0, mut a1) = (_mm512_setzero_ps(), _mm512_setzero_ps());
-    let mut i = 0usize;
-    while i + 32 <= n {
-        let v0 = _mm512_loadu_ps(ptr.add(i));
-        let v1 = _mm512_loadu_ps(ptr.add(i + 16));
-        a0 = _mm512_fmadd_ps(v0, v0, a0);
-        a1 = _mm512_fmadd_ps(v1, v1, a1);
-        i += 32;
-    }
-    while i + 16 <= n {
-        let v = _mm512_loadu_ps(ptr.add(i));
-        a0 = _mm512_fmadd_ps(v, v, a0);
-        i += 16;
-    }
-    let mut total = _mm512_reduce_add_ps(a0) + _mm512_reduce_add_ps(a1);
-    while i < n {
-        let v = *ptr.add(i);
-        total += v * v;
-        i += 1;
-    }
-    total
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
-unsafe fn scale_rmsnorm_avx512(
-    x: &[f32],
-    w: &[f32],
-    rsqrt: f32,
-    weight_offset: f32,
-    out: &mut [f32],
-) {
-    use core::arch::x86_64::{
-        _mm512_add_ps, _mm512_loadu_ps, _mm512_mul_ps, _mm512_set1_ps, _mm512_storeu_ps,
-    };
-    let n = x.len();
-    let r_v = _mm512_set1_ps(rsqrt);
-    let off_v = _mm512_set1_ps(weight_offset);
-    let mut i = 0usize;
-    while i + 16 <= n {
-        let xv = _mm512_loadu_ps(x.as_ptr().add(i));
-        let wv = _mm512_add_ps(_mm512_loadu_ps(w.as_ptr().add(i)), off_v);
-        _mm512_storeu_ps(
-            out.as_mut_ptr().add(i),
-            _mm512_mul_ps(_mm512_mul_ps(xv, r_v), wv),
-        );
-        i += 16;
-    }
-    while i < n {
-        out[i] = x[i] * rsqrt * (w[i] + weight_offset);
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn sum_squares_avx2(x: &[f32]) -> f32 {
-    use core::arch::x86_64::{
-        _mm256_add_ps, _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps,
-        _mm256_loadu_ps, _mm256_setzero_ps, _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehdup_ps,
-        _mm_movehl_ps,
-    };
-    let (n, ptr) = (x.len(), x.as_ptr());
-    let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-    let mut i = 0usize;
-    while i + 16 <= n {
-        let v0 = _mm256_loadu_ps(ptr.add(i));
-        let v1 = _mm256_loadu_ps(ptr.add(i + 8));
-        a0 = _mm256_fmadd_ps(v0, v0, a0);
-        a1 = _mm256_fmadd_ps(v1, v1, a1);
-        i += 16;
-    }
-    while i + 8 <= n {
-        let v = _mm256_loadu_ps(ptr.add(i));
-        a0 = _mm256_fmadd_ps(v, v, a0);
-        i += 8;
-    }
-    let s = _mm256_add_ps(a0, a1);
-    let s128 = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps::<1>(s));
+    let s128 = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
     let s2 = _mm_add_ps(s128, _mm_movehdup_ps(s128));
-    let mut total = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2)));
-    while i < n {
-        let v = *ptr.add(i);
-        total += v * v;
-        i += 1;
-    }
-    total
+    _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2)))
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn scale_rmsnorm_avx2(
-    x: &[f32],
-    w: &[f32],
-    rsqrt: f32,
-    weight_offset: f32,
-    out: &mut [f32],
-) {
-    use core::arch::x86_64::{
-        _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps,
-    };
-    let n = x.len();
-    let r_v = _mm256_set1_ps(rsqrt);
-    let off_v = _mm256_set1_ps(weight_offset);
-    let mut i = 0usize;
-    while i + 8 <= n {
-        let xv = _mm256_loadu_ps(x.as_ptr().add(i));
-        let wv = _mm256_add_ps(_mm256_loadu_ps(w.as_ptr().add(i)), off_v);
-        _mm256_storeu_ps(
-            out.as_mut_ptr().add(i),
-            _mm256_mul_ps(_mm256_mul_ps(xv, r_v), wv),
-        );
-        i += 8;
-    }
-    while i < n {
-        out[i] = x[i] * rsqrt * (w[i] + weight_offset);
-        i += 1;
-    }
+macro_rules! define_rmsnorm_simd {
+    ($($feat:literal, $w:literal, $fn_name:ident, $reduce:path => ($z:ident, $ld:ident, $st:ident, $set1:ident, $add:ident, $mul:ident, $fma:ident);)+) => {$(
+        #[target_feature(enable = $feat)]
+        unsafe fn $fn_name(x: &[f32], w: &[f32], eps: f32, off: f32, out: &mut [f32]) {
+            use core::arch::x86_64::{$add, $fma, $ld, $mul, $set1, $st, $z};
+            let (n, xp, mut a0, mut a1, mut i) = (x.len(), x.as_ptr(), $z(), $z(), 0usize);
+            while i + 2 * $w <= n {
+                let (v0, v1) = ($ld(xp.add(i)), $ld(xp.add(i + $w)));
+                (a0, a1, i) = ($fma(v0, v0, a0), $fma(v1, v1, a1), i + 2 * $w);
+            }
+            while i + $w <= n {
+                let v = $ld(xp.add(i));
+                (a0, i) = ($fma(v, v, a0), i + $w);
+            }
+            let mut sum = $reduce($add(a0, a1));
+            while i < n {
+                let v = *xp.add(i);
+                (sum, i) = (sum + v * v, i + 1);
+            }
+            let (rsqrt, mut j) = (1.0f32 / (sum / (n as f32) + eps).sqrt(), 0usize);
+            let (rv, ov) = ($set1(rsqrt), $set1(off));
+            while j + $w <= n {
+                let xv = $ld(xp.add(j));
+                let wv = $add($ld(w.as_ptr().add(j)), ov);
+                $st(out.as_mut_ptr().add(j), $mul($mul(xv, rv), wv));
+                j += $w;
+            }
+            while j < n {
+                out[j] = x[j] * rsqrt * (w[j] + off);
+                j += 1;
+            }
+        }
+    )+};
+}
+
+#[cfg(target_arch = "x86_64")]
+define_rmsnorm_simd! {
+    "avx512f,fma", 16, rms_norm_avx512, core::arch::x86_64::_mm512_reduce_add_ps => (_mm512_setzero_ps, _mm512_loadu_ps, _mm512_storeu_ps, _mm512_set1_ps, _mm512_add_ps, _mm512_mul_ps, _mm512_fmadd_ps);
+    "avx2,fma", 8, rms_norm_avx2, hsum_m256_rmsnorm => (_mm256_setzero_ps, _mm256_loadu_ps, _mm256_storeu_ps, _mm256_set1_ps, _mm256_add_ps, _mm256_mul_ps, _mm256_fmadd_ps);
 }
 
 /// Computes single-vector FP32 RMSNorm `out[i] = x[i] / sqrt(mean(x^2) + eps) * (weight[i] + weight_offset)`.
-///
-/// Pass `weight_offset = 0.0` for standard Llama/Mistral RMSNorm or `1.0` for centered `(1 + w)`
-/// Qwen3.5/Qwen4/Gemma RMSNorm.
 pub fn rms_norm_f32(
-    isa: CpuMoeIsa,
+    isa: CpuIsa,
     x: &[f32],
     weight: &[f32],
     eps: f32,
@@ -974,41 +713,28 @@ pub fn rms_norm_f32(
             "rms_norm requires finite eps >= 0 and weight_offset",
         ));
     }
-    if weight.len() < x.len() {
-        return Err(CpuMoeError::BufferLengthMismatch {
-            what: "weight",
-            expected: x.len(),
-            actual: weight.len(),
-        });
-    }
-    if out.len() < x.len() {
-        return Err(CpuMoeError::BufferLengthMismatch {
-            what: "out",
-            expected: x.len(),
-            actual: out.len(),
-        });
-    }
     let n = x.len();
+    for (what, actual) in [("weight", weight.len()), ("out", out.len())] {
+        if actual < n {
+            return Err(CpuMoeError::BufferLengthMismatch {
+                what,
+                expected: n,
+                actual,
+            });
+        }
+    }
     let isa = isa.clamp_to_supported();
     #[cfg(target_arch = "x86_64")]
-    match isa {
-        CpuMoeIsa::Avx512Bf16 | CpuMoeIsa::Avx512 => {
-            // SAFETY: `isa.clamp_to_supported()` verified `avx512f + fma`; slice lengths validated above.
-            let sum_sq = unsafe { sum_squares_avx512(x) };
-            let rsqrt = 1.0f32 / (sum_sq / (n as f32) + eps).sqrt();
-            // SAFETY: Same verified ISA and validated bounds (`weight.len() >= n`, `out.len() >= n`).
-            unsafe { scale_rmsnorm_avx512(x, &weight[..n], rsqrt, weight_offset, &mut out[..n]) };
-            return Ok(());
+    if isa != CpuIsa::Scalar {
+        // SAFETY: `clamp_to_supported()` verified the target SIMD ISA; slice lengths validated above.
+        unsafe {
+            if isa == CpuIsa::Avx2 {
+                rms_norm_avx2(x, &weight[..n], eps, weight_offset, &mut out[..n]);
+            } else {
+                rms_norm_avx512(x, &weight[..n], eps, weight_offset, &mut out[..n]);
+            }
         }
-        CpuMoeIsa::Avx2 => {
-            // SAFETY: `isa.clamp_to_supported()` verified `avx2 + fma`; slice lengths validated above.
-            let sum_sq = unsafe { sum_squares_avx2(x) };
-            let rsqrt = 1.0f32 / (sum_sq / (n as f32) + eps).sqrt();
-            // SAFETY: Same verified ISA and validated bounds.
-            unsafe { scale_rmsnorm_avx2(x, &weight[..n], rsqrt, weight_offset, &mut out[..n]) };
-            return Ok(());
-        }
-        CpuMoeIsa::Scalar => {}
+        return Ok(());
     }
     let _ = isa;
     let sum_sq: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
@@ -1025,7 +751,7 @@ pub fn rms_norm_f32(
     reason = "public zero-allocation batched FP16 RMSNorm slice ABI"
 )]
 pub fn rms_norm_rows_f16(
-    isa: CpuMoeIsa,
+    isa: CpuIsa,
     x_f16: &[u16],
     weight_f32: &[f32],
     m: usize,
@@ -1048,14 +774,11 @@ pub fn rms_norm_rows_f16(
     if m == 0 {
         return Ok(());
     }
-    let mut row_in = vec![0.0f32; hidden];
-    let mut row_out = vec![0.0f32; hidden];
+    let (mut row_in, mut row_out) = (vec![0.0f32; hidden], vec![0.0f32; hidden]);
     for t in 0..m {
-        for (dst, &bits) in row_in
-            .iter_mut()
-            .zip(x_f16[t * hidden..(t + 1) * hidden].iter())
-        {
-            *dst = f16_bits_to_f32(bits);
+        let r = t * hidden..(t + 1) * hidden;
+        for (d, &b) in row_in.iter_mut().zip(&x_f16[r.clone()]) {
+            *d = f16_bits_to_f32(b);
         }
         rms_norm_f32(
             isa,
@@ -1065,11 +788,8 @@ pub fn rms_norm_rows_f16(
             weight_offset,
             &mut row_out,
         )?;
-        for (dst, &v) in out_f16[t * hidden..(t + 1) * hidden]
-            .iter_mut()
-            .zip(row_out.iter())
-        {
-            *dst = f32_to_f16_bits(v);
+        for (d, &v) in out_f16[r].iter_mut().zip(&row_out) {
+            *d = f32_to_f16_bits(v);
         }
     }
     Ok(())

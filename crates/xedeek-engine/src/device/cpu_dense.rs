@@ -3,227 +3,124 @@
 
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 use xedeek_cpu::{
-    rms_norm_rows_f16 as cpu_rms_norm_rows_f16, CpuMoeEngine, DenseGateUpView, DenseMatrixView,
-    MoeWeightFormat,
+    rms_norm_rows_f16 as cpu_rms_norm_rows_f16, Borrowed, CpuMoeEngine, MoeWeightFormat, Owned,
+    QuantGateUp, QuantMatrix, QuantScales,
 };
 use xedeek_model_io::PackedLinear;
 
 use crate::EngineError;
 
-const TILE_N: usize = 16;
-
-#[derive(Debug, Clone)]
-enum HostLinearData {
-    W4A16G128 {
-        qweight: Vec<u32>,
-        scales: Vec<u16>,
-    },
-    W4A16G32Asym {
-        qweight: Vec<u32>,
-        scales: Vec<u16>,
-    },
-    W3A16G64 {
-        qweight: Vec<u32>,
-        scales: Vec<u16>,
-    },
-    Q8G128 {
-        qweight: Vec<u32>,
-        scales: Vec<u16>,
-    },
-    Mxfp4G32 {
-        qweight: Vec<u32>,
-        scales: Vec<u8>,
-    },
-    Nvfp4G16 {
-        qweight: Vec<u32>,
-        scales: Vec<u8>,
-        global_scale: f32,
-    },
+struct UnpackedLinear {
+    rows: usize,
+    cols: usize,
+    fmt: MoeWeightFormat,
+    qw: Vec<u32>,
+    scales: QuantScales<Owned>,
+    global_scales: Vec<f32>,
 }
 
-/// Owned host-RAM quantized Dense linear weight matrix `[out_features, in_features]`
-/// stored in canonical XeDeek tiled layout.
+fn unpack_packed_linear(packed: PackedLinear, owner: &str) -> Result<UnpackedLinear, EngineError> {
+    let (rows, cols, fmt, qw, scales, global_scales) = match packed {
+        PackedLinear::W4a16 { rows, cols, qw, sc } => (
+            rows,
+            cols,
+            MoeWeightFormat::W4A16G128,
+            qw,
+            QuantScales::F16(sc),
+            Vec::new(),
+        ),
+        PackedLinear::W4a16G32Asym { rows, cols, qw, sc } => (
+            rows,
+            cols,
+            MoeWeightFormat::W4A16G32Asym,
+            qw,
+            QuantScales::F16(sc),
+            Vec::new(),
+        ),
+        PackedLinear::Q8 { rows, cols, qw, sc } => (
+            rows,
+            cols,
+            MoeWeightFormat::Q8G128,
+            qw,
+            QuantScales::F16(sc),
+            Vec::new(),
+        ),
+        PackedLinear::Nvfp4 {
+            rows,
+            cols,
+            qw,
+            sc,
+            global_scales,
+        } => (
+            rows,
+            cols,
+            MoeWeightFormat::Nvfp4G16,
+            qw,
+            QuantScales::U8(sc),
+            global_scales,
+        ),
+        PackedLinear::F16 { .. } => {
+            return Err(EngineError::InvalidInput(format!(
+                "{owner} does not support unquantized PackedLinear::F16"
+            )));
+        }
+    };
+    Ok(UnpackedLinear {
+        rows,
+        cols,
+        fmt,
+        qw,
+        scales,
+        global_scales,
+    })
+}
+
+/// Owned host-RAM quantized Dense linear weight matrix `[out_features, in_features]`.
 #[derive(Debug, Clone)]
 pub struct HostLinearWeight {
     out_features: usize,
     in_features: usize,
-    data: HostLinearData,
+    data: QuantMatrix<Owned>,
 }
 
 impl HostLinearWeight {
-    fn from_validated(
+    /// Validates shape, scale kind, and buffer lengths, returning an owned host linear weight.
+    pub fn new(
         out_features: usize,
         in_features: usize,
-        data: HostLinearData,
+        data: QuantMatrix<Owned>,
     ) -> Result<Self, EngineError> {
-        let weight = Self {
+        data.validate(out_features, in_features)?;
+        Ok(Self {
             out_features,
             in_features,
             data,
-        };
-        weight.as_view().validate(out_features, in_features)?;
-        Ok(weight)
+        })
     }
-
-    /// Creates a `W4A16_G128` host linear weight after validating shape and buffer lengths.
-    pub fn from_w4a16_g128(
-        out_features: usize,
-        in_features: usize,
-        qweight: Vec<u32>,
-        scales: Vec<u16>,
-    ) -> Result<Self, EngineError> {
-        Self::from_validated(
-            out_features,
-            in_features,
-            HostLinearData::W4A16G128 { qweight, scales },
-        )
-    }
-
-    /// Creates a `W4A16_G32_ASYM` host linear weight after validating shape and buffer lengths.
-    pub fn from_w4a16_g32_asym(
-        out_features: usize,
-        in_features: usize,
-        qweight: Vec<u32>,
-        scales: Vec<u16>,
-    ) -> Result<Self, EngineError> {
-        Self::from_validated(
-            out_features,
-            in_features,
-            HostLinearData::W4A16G32Asym { qweight, scales },
-        )
-    }
-
-    /// Creates a `W3A16_G64` host linear weight after validating shape and buffer lengths.
-    pub fn from_w3a16_g64(
-        out_features: usize,
-        in_features: usize,
-        qweight: Vec<u32>,
-        scales: Vec<u16>,
-    ) -> Result<Self, EngineError> {
-        Self::from_validated(
-            out_features,
-            in_features,
-            HostLinearData::W3A16G64 { qweight, scales },
-        )
-    }
-
-    /// Creates a `Q8_0_G128` host linear weight after validating shape and buffer lengths.
-    pub fn from_q8_g128(
-        out_features: usize,
-        in_features: usize,
-        qweight: Vec<u32>,
-        scales: Vec<u16>,
-    ) -> Result<Self, EngineError> {
-        Self::from_validated(
-            out_features,
-            in_features,
-            HostLinearData::Q8G128 { qweight, scales },
-        )
-    }
-
-    /// Creates an `MXFP4_G32` host linear weight after validating shape and buffer lengths.
-    pub fn from_mxfp4_g32(
-        out_features: usize,
-        in_features: usize,
-        qweight: Vec<u32>,
-        scales: Vec<u8>,
-    ) -> Result<Self, EngineError> {
-        Self::from_validated(
-            out_features,
-            in_features,
-            HostLinearData::Mxfp4G32 { qweight, scales },
-        )
-    }
-
-    /// Creates an `NVFP4_G16` host linear weight after validating shape and buffer lengths.
-    pub fn from_nvfp4_g16(
-        out_features: usize,
-        in_features: usize,
-        qweight: Vec<u32>,
-        scales: Vec<u8>,
-        global_scale: f32,
-    ) -> Result<Self, EngineError> {
-        Self::from_validated(
-            out_features,
-            in_features,
-            HostLinearData::Nvfp4G16 {
-                qweight,
-                scales,
-                global_scale,
-            },
-        )
-    }
-
     /// Output feature width (`N`).
     #[must_use]
     pub const fn out_features(&self) -> usize {
         self.out_features
     }
-
     /// Input feature width (`K`).
     #[must_use]
     pub const fn in_features(&self) -> usize {
         self.in_features
     }
-
     /// Human-readable quantization format name.
     #[must_use]
     pub const fn format_name(&self) -> &'static str {
-        self.as_view().format_name()
+        self.data.format_name()
     }
-
     /// Total owned weight and scale bytes in host RAM.
     #[must_use]
     pub fn byte_len(&self) -> usize {
-        match &self.data {
-            HostLinearData::W4A16G128 { qweight, scales }
-            | HostLinearData::W4A16G32Asym { qweight, scales }
-            | HostLinearData::W3A16G64 { qweight, scales }
-            | HostLinearData::Q8G128 { qweight, scales } => {
-                qweight.len() * core::mem::size_of::<u32>()
-                    + scales.len() * core::mem::size_of::<u16>()
-            }
-            HostLinearData::Mxfp4G32 { qweight, scales }
-            | HostLinearData::Nvfp4G16 {
-                qweight, scales, ..
-            } => qweight.len() * core::mem::size_of::<u32>() + scales.len(),
-        }
+        self.data.byte_len()
     }
-
-    /// Borrows this owned matrix as a zero-copy [`DenseMatrixView`].
+    /// Borrows this owned matrix as a zero-copy [`QuantMatrix<Borrowed<'_>>`].
     #[must_use]
-    pub const fn as_view(&self) -> DenseMatrixView<'_> {
-        match &self.data {
-            HostLinearData::W4A16G128 { qweight, scales } => DenseMatrixView::W4A16G128 {
-                qweight: qweight.as_slice(),
-                scales: scales.as_slice(),
-            },
-            HostLinearData::W4A16G32Asym { qweight, scales } => DenseMatrixView::W4A16G32Asym {
-                qweight: qweight.as_slice(),
-                scales: scales.as_slice(),
-            },
-            HostLinearData::W3A16G64 { qweight, scales } => DenseMatrixView::W3A16G64 {
-                qweight: qweight.as_slice(),
-                scales: scales.as_slice(),
-            },
-            HostLinearData::Q8G128 { qweight, scales } => DenseMatrixView::Q8G128 {
-                qweight: qweight.as_slice(),
-                scales: scales.as_slice(),
-            },
-            HostLinearData::Mxfp4G32 { qweight, scales } => DenseMatrixView::Mxfp4G32 {
-                qweight: qweight.as_slice(),
-                scales: scales.as_slice(),
-            },
-            HostLinearData::Nvfp4G16 {
-                qweight,
-                scales,
-                global_scale,
-            } => DenseMatrixView::Nvfp4G16 {
-                qweight: qweight.as_slice(),
-                scales: scales.as_slice(),
-                global_scale: *global_scale,
-            },
-        }
+    pub fn as_view(&self) -> QuantMatrix<Borrowed<'_>> {
+        self.data.as_borrowed()
     }
 }
 
@@ -231,246 +128,58 @@ impl TryFrom<PackedLinear> for HostLinearWeight {
     type Error = EngineError;
 
     fn try_from(packed: PackedLinear) -> Result<Self, Self::Error> {
-        match packed {
-            PackedLinear::W4a16 { rows, cols, qw, sc } => Self::from_w4a16_g128(rows, cols, qw, sc),
-            PackedLinear::W4a16G32Asym { rows, cols, qw, sc } => {
-                Self::from_w4a16_g32_asym(rows, cols, qw, sc)
-            }
-            PackedLinear::Q8 { rows, cols, qw, sc } => Self::from_q8_g128(rows, cols, qw, sc),
-            PackedLinear::Nvfp4 {
-                rows,
-                cols,
-                qw,
-                sc,
-                global_scales,
-            } => {
-                let first = global_scales.first().copied().unwrap_or(1.0);
-                if global_scales
-                    .iter()
-                    .any(|&s| s.to_bits() != first.to_bits())
-                {
-                    return Err(EngineError::InvalidInput(
-                        "PackedLinear::Nvfp4 with multiple distinct global_scales requires a fused container such as HostGateUpWeight".into(),
-                    ));
-                }
-                Self::from_nvfp4_g16(rows, cols, qw, sc, first)
-            }
-            PackedLinear::F16 { .. } => Err(EngineError::InvalidInput(
-                "HostLinearWeight does not support unquantized PackedLinear::F16".into(),
-            )),
+        let u = unpack_packed_linear(packed, "HostLinearWeight")?;
+        let gs = u.global_scales.first().copied().unwrap_or(1.0);
+        if u.global_scales.iter().any(|&s| s.to_bits() != gs.to_bits()) {
+            return Err(EngineError::InvalidInput(
+                "PackedLinear::Nvfp4 with multiple distinct global_scales requires HostGateUpWeight".into(),
+            ));
         }
+        Self::new(u.rows, u.cols, QuantMatrix::new(u.fmt, u.qw, u.scales, gs))
     }
 }
 
-#[derive(Debug, Clone)]
-enum HostGateUpData {
-    Standard {
-        fmt: MoeWeightFormat,
-        qweight: Vec<u32>,
-        scales: Vec<u16>,
-    },
-    Mxfp4G32 {
-        qweight: Vec<u32>,
-        scales: Vec<u8>,
-    },
-    Nvfp4G16 {
-        qweight: Vec<u32>,
-        scales: Vec<u8>,
-        gate_s2: f32,
-        up_s2: f32,
-    },
-}
-
-/// Owned host-RAM tile-interleaved `[2 * inter_features, in_features]` quantized Dense
-/// `gate_up` projection weight.
+/// Owned host-RAM tile-interleaved `[2 * inter_features, in_features]` quantized Dense `gate_up` weight.
 #[derive(Debug, Clone)]
 pub struct HostGateUpWeight {
     inter_features: usize,
     in_features: usize,
-    data: HostGateUpData,
+    data: QuantGateUp<Owned>,
 }
 
 impl HostGateUpWeight {
-    fn validate_parts(
+    /// Validates tile-interleaved shape, scale kind, and buffer lengths.
+    pub fn new(
         inter_features: usize,
         in_features: usize,
-        data: &HostGateUpData,
-    ) -> Result<(), EngineError> {
-        if inter_features == 0 || !inter_features.is_multiple_of(TILE_N) {
-            return Err(EngineError::InvalidInput(format!(
-                "HostGateUpWeight inter_features ({inter_features}) must be > 0 and a multiple of {TILE_N}"
-            )));
-        }
-        let two_inter = inter_features
-            .checked_mul(2)
-            .ok_or_else(|| EngineError::InvalidInput("2 * inter_features overflow".into()))?;
-        let view = match data {
-            HostGateUpData::Standard {
-                fmt,
-                qweight,
-                scales,
-            } => match fmt {
-                MoeWeightFormat::W4A16G128 => DenseMatrixView::W4A16G128 { qweight, scales },
-                MoeWeightFormat::W4A16G32Asym => DenseMatrixView::W4A16G32Asym { qweight, scales },
-                MoeWeightFormat::W3A16G64 => DenseMatrixView::W3A16G64 { qweight, scales },
-                MoeWeightFormat::Q8G128 => DenseMatrixView::Q8G128 { qweight, scales },
-                MoeWeightFormat::Nvfp4G16 => {
-                    return Err(EngineError::InvalidInput(
-                        "use HostGateUpWeight::from_nvfp4_g16 for NVFP4_G16 gate_up weights".into(),
-                    ));
-                }
-            },
-            HostGateUpData::Mxfp4G32 { qweight, scales } => {
-                DenseMatrixView::Mxfp4G32 { qweight, scales }
-            }
-            HostGateUpData::Nvfp4G16 {
-                qweight,
-                scales,
-                gate_s2,
-                up_s2,
-            } => {
-                if !gate_s2.is_finite() || !up_s2.is_finite() {
-                    return Err(EngineError::InvalidInput(
-                        "NVFP4 gate_s2 and up_s2 global scales must be finite".into(),
-                    ));
-                }
-                DenseMatrixView::Nvfp4G16 {
-                    qweight,
-                    scales,
-                    global_scale: 1.0,
-                }
-            }
-        };
-        view.validate(two_inter, in_features)?;
-        Ok(())
-    }
-
-    fn from_validated(
-        inter_features: usize,
-        in_features: usize,
-        data: HostGateUpData,
+        data: QuantGateUp<Owned>,
     ) -> Result<Self, EngineError> {
-        Self::validate_parts(inter_features, in_features, &data)?;
+        data.validate(inter_features, in_features)?;
         Ok(Self {
             inter_features,
             in_features,
             data,
         })
     }
-
-    /// Creates an FP16-scale tile-interleaved `gate_up` weight (`W4A16_G128`, `W4A16_G32_ASYM`,
-    /// `W3A16_G64`, or `Q8_0_G128`).
-    pub fn from_standard(
-        fmt: MoeWeightFormat,
-        inter_features: usize,
-        in_features: usize,
-        qweight: Vec<u32>,
-        scales: Vec<u16>,
-    ) -> Result<Self, EngineError> {
-        Self::from_validated(
-            inter_features,
-            in_features,
-            HostGateUpData::Standard {
-                fmt,
-                qweight,
-                scales,
-            },
-        )
-    }
-
-    /// Creates a tile-interleaved `MXFP4_G32` `gate_up` weight.
-    pub fn from_mxfp4_g32(
-        inter_features: usize,
-        in_features: usize,
-        qweight: Vec<u32>,
-        scales: Vec<u8>,
-    ) -> Result<Self, EngineError> {
-        Self::from_validated(
-            inter_features,
-            in_features,
-            HostGateUpData::Mxfp4G32 { qweight, scales },
-        )
-    }
-
-    /// Creates a tile-interleaved `NVFP4_G16` `gate_up` weight with distinct `(gate_s2, up_s2)` scales.
-    pub fn from_nvfp4_g16(
-        inter_features: usize,
-        in_features: usize,
-        qweight: Vec<u32>,
-        scales: Vec<u8>,
-        gate_s2: f32,
-        up_s2: f32,
-    ) -> Result<Self, EngineError> {
-        Self::from_validated(
-            inter_features,
-            in_features,
-            HostGateUpData::Nvfp4G16 {
-                qweight,
-                scales,
-                gate_s2,
-                up_s2,
-            },
-        )
-    }
-
     /// Intermediate SwiGLU width (`inter`, half of the stored `2 * inter` rows).
     #[must_use]
     pub const fn inter_features(&self) -> usize {
         self.inter_features
     }
-
     /// Input hidden width (`K`).
     #[must_use]
     pub const fn in_features(&self) -> usize {
         self.in_features
     }
-
     /// Total owned weight and scale bytes in host RAM.
     #[must_use]
     pub fn byte_len(&self) -> usize {
-        match &self.data {
-            HostGateUpData::Standard {
-                qweight, scales, ..
-            } => {
-                qweight.len() * core::mem::size_of::<u32>()
-                    + scales.len() * core::mem::size_of::<u16>()
-            }
-            HostGateUpData::Mxfp4G32 { qweight, scales }
-            | HostGateUpData::Nvfp4G16 {
-                qweight, scales, ..
-            } => qweight.len() * core::mem::size_of::<u32>() + scales.len(),
-        }
+        self.data.byte_len()
     }
-
-    /// Borrows this owned tile-interleaved `gate_up` matrix as a zero-copy [`DenseGateUpView`].
+    /// Borrows this owned tile-interleaved `gate_up` matrix as a zero-copy [`QuantGateUp<Borrowed<'_>>`].
     #[must_use]
-    pub const fn as_view(&self) -> DenseGateUpView<'_> {
-        match &self.data {
-            HostGateUpData::Standard {
-                fmt,
-                qweight,
-                scales,
-            } => DenseGateUpView::Standard {
-                fmt: *fmt,
-                qweight: qweight.as_slice(),
-                scales: scales.as_slice(),
-            },
-            HostGateUpData::Mxfp4G32 { qweight, scales } => DenseGateUpView::Mxfp4G32 {
-                qweight: qweight.as_slice(),
-                scales: scales.as_slice(),
-            },
-            HostGateUpData::Nvfp4G16 {
-                qweight,
-                scales,
-                gate_s2,
-                up_s2,
-            } => DenseGateUpView::Nvfp4G16 {
-                qweight: qweight.as_slice(),
-                scales: scales.as_slice(),
-                gate_s2: *gate_s2,
-                up_s2: *up_s2,
-            },
-        }
+    pub fn as_view(&self) -> QuantGateUp<Borrowed<'_>> {
+        self.data.as_borrowed()
     }
 }
 
@@ -478,44 +187,26 @@ impl TryFrom<PackedLinear> for HostGateUpWeight {
     type Error = EngineError;
 
     fn try_from(packed: PackedLinear) -> Result<Self, Self::Error> {
-        let rows = packed.rows();
-        if rows == 0 || !rows.is_multiple_of(2) {
+        let u = unpack_packed_linear(packed, "HostGateUpWeight")?;
+        if u.rows == 0 || !u.rows.is_multiple_of(2) {
             return Err(EngineError::InvalidInput(format!(
-                "HostGateUpWeight requires even non-zero rows (2 * inter), got {rows}"
+                "HostGateUpWeight requires even non-zero rows (2 * inter), got {}",
+                u.rows
             )));
         }
-        let inter = rows / 2;
-        match packed {
-            PackedLinear::W4a16 { cols, qw, sc, .. } => {
-                Self::from_standard(MoeWeightFormat::W4A16G128, inter, cols, qw, sc)
-            }
-            PackedLinear::W4a16G32Asym { cols, qw, sc, .. } => {
-                Self::from_standard(MoeWeightFormat::W4A16G32Asym, inter, cols, qw, sc)
-            }
-            PackedLinear::Q8 { cols, qw, sc, .. } => {
-                Self::from_standard(MoeWeightFormat::Q8G128, inter, cols, qw, sc)
-            }
-            PackedLinear::Nvfp4 {
-                cols,
-                qw,
-                sc,
-                global_scales,
-                ..
-            } => {
-                if global_scales.len() > 2 {
-                    return Err(EngineError::InvalidInput(format!(
-                        "HostGateUpWeight expects at most 2 NVFP4 global_scales, got {}",
-                        global_scales.len()
-                    )));
-                }
-                let gate_s2 = global_scales.first().copied().unwrap_or(1.0);
-                let up_s2 = global_scales.get(1).copied().unwrap_or(gate_s2);
-                Self::from_nvfp4_g16(inter, cols, qw, sc, gate_s2, up_s2)
-            }
-            PackedLinear::F16 { .. } => Err(EngineError::InvalidInput(
-                "HostGateUpWeight does not support unquantized PackedLinear::F16".into(),
-            )),
+        if u.global_scales.len() > 2 {
+            return Err(EngineError::InvalidInput(format!(
+                "HostGateUpWeight expects at most 2 NVFP4 global_scales, got {}",
+                u.global_scales.len()
+            )));
         }
+        let g = u.global_scales.first().copied().unwrap_or(1.0);
+        let up = u.global_scales.get(1).copied().unwrap_or(g);
+        Self::new(
+            u.rows / 2,
+            u.cols,
+            QuantGateUp::new(u.fmt, u.qw, u.scales, g, up),
+        )
     }
 }
 
@@ -544,46 +235,35 @@ impl HostDenseMlpBlock {
     pub const fn hidden_size(&self) -> usize {
         self.gate_up.in_features()
     }
-
     /// Intermediate SwiGLU width (`I`).
     #[must_use]
     pub const fn inter_size(&self) -> usize {
         self.gate_up.inter_features()
     }
-
     /// Validates dimensional consistency and scalar hyperparameters across the MLP block.
     pub fn validate(&self) -> Result<(), EngineError> {
-        let hidden = self.hidden_size();
-        let inter = self.inter_size();
-        if self.norm_weight.len() != hidden {
+        let (h, i) = (self.hidden_size(), self.inter_size());
+        if self.norm_weight.len() != h {
             return Err(EngineError::InvalidInput(format!(
-                "HostDenseMlpBlock norm_weight len {} != hidden_size {}",
-                self.norm_weight.len(),
-                hidden
+                "HostDenseMlpBlock norm_weight len {} != hidden_size {h}",
+                self.norm_weight.len()
             )));
         }
-        if !self.eps.is_finite() || self.eps < 0.0 {
+        let params_ok = self.eps.is_finite()
+            && self.eps >= 0.0
+            && self.weight_offset.is_finite()
+            && self.gate_cap.is_finite()
+            && self.up_cap.is_finite();
+        if !params_ok {
             return Err(EngineError::InvalidInput(
-                "HostDenseMlpBlock eps must be finite and >= 0".into(),
+                "HostDenseMlpBlock hyperparameters must be finite with eps >= 0".into(),
             ));
         }
-        if !self.weight_offset.is_finite() {
-            return Err(EngineError::InvalidInput(
-                "HostDenseMlpBlock weight_offset must be finite".into(),
-            ));
-        }
-        if !self.gate_cap.is_finite() || !self.up_cap.is_finite() {
-            return Err(EngineError::InvalidInput(
-                "HostDenseMlpBlock gate_cap and up_cap must be finite".into(),
-            ));
-        }
-        if self.down.in_features() != inter || self.down.out_features() != hidden {
+        if self.down.in_features() != i || self.down.out_features() != h {
             return Err(EngineError::InvalidInput(format!(
-                "HostDenseMlpBlock down shape [{}, {}] does not match [hidden={}, inter={}]",
+                "HostDenseMlpBlock down shape [{}, {}] mismatches [hidden={h}, inter={i}]",
                 self.down.out_features(),
-                self.down.in_features(),
-                hidden,
-                inter
+                self.down.in_features()
             )));
         }
         Ok(())
@@ -602,179 +282,119 @@ impl<'a> CpuDenseOffload<'a> {
     pub const fn new(engine: &'a CpuMoeEngine) -> Self {
         Self { engine }
     }
-
     /// Underlying [`CpuMoeEngine`] reference.
     #[must_use]
     pub const fn engine(self) -> &'a CpuMoeEngine {
         self.engine
     }
-
     /// Executes a single-matrix Dense linear projection `Y_f32[M, N] = X_f16[M, K] * W^T`.
     pub fn linear_f32(
         self,
-        weight: &HostLinearWeight,
-        x_f16: &[u16],
-        num_tokens: usize,
-        y_out_f32: &mut [f32],
+        w: &HostLinearWeight,
+        x: &[u16],
+        m: usize,
+        y: &mut [f32],
     ) -> Result<(), EngineError> {
-        self.engine.dense_linear_f32(
-            weight.as_view(),
-            x_f16,
-            num_tokens,
-            weight.out_features(),
-            weight.in_features(),
-            y_out_f32,
-        )?;
-        Ok(())
+        let (n, k) = (w.out_features(), w.in_features());
+        Ok(self.engine.dense_linear_f32(w.as_view(), x, m, n, k, y)?)
     }
-
     /// Executes a single-matrix Dense linear projection `Y_f16[M, N] = X_f16[M, K] * W^T`.
     pub fn linear_f16(
         self,
-        weight: &HostLinearWeight,
-        x_f16: &[u16],
-        num_tokens: usize,
-        y_out_f16: &mut [u16],
+        w: &HostLinearWeight,
+        x: &[u16],
+        m: usize,
+        y: &mut [u16],
     ) -> Result<(), EngineError> {
-        self.engine.dense_linear_f16(
-            weight.as_view(),
-            x_f16,
-            num_tokens,
-            weight.out_features(),
-            weight.in_features(),
-            y_out_f16,
-        )?;
-        Ok(())
+        let (n, k) = (w.out_features(), w.in_features());
+        Ok(self.engine.dense_linear_f16(w.as_view(), x, m, n, k, y)?)
     }
-
     /// Executes a fused tile-interleaved `gate_up` + (optional softcap) SwiGLU projection into FP32.
     pub fn gate_up_swiglu_f32(
         self,
-        weight: &HostGateUpWeight,
-        x_f16: &[u16],
-        num_tokens: usize,
-        gate_cap: f32,
-        up_cap: f32,
-        y_out_f32: &mut [f32],
+        w: &HostGateUpWeight,
+        x: &[u16],
+        m: usize,
+        gc: f32,
+        uc: f32,
+        y: &mut [f32],
     ) -> Result<(), EngineError> {
-        self.engine.dense_gate_up_swiglu_f32(
-            weight.as_view(),
-            x_f16,
-            num_tokens,
-            weight.inter_features(),
-            weight.in_features(),
-            gate_cap,
-            up_cap,
-            y_out_f32,
-        )?;
-        Ok(())
+        let (i, k) = (w.inter_features(), w.in_features());
+        Ok(self
+            .engine
+            .dense_gate_up_swiglu_f32(w.as_view(), x, m, i, k, gc, uc, y)?)
     }
-
     /// Executes a fused tile-interleaved `gate_up` + (optional softcap) SwiGLU projection into FP16.
     pub fn gate_up_swiglu_f16(
         self,
-        weight: &HostGateUpWeight,
-        x_f16: &[u16],
-        num_tokens: usize,
-        gate_cap: f32,
-        up_cap: f32,
-        y_out_f16: &mut [u16],
+        w: &HostGateUpWeight,
+        x: &[u16],
+        m: usize,
+        gc: f32,
+        uc: f32,
+        y: &mut [u16],
     ) -> Result<(), EngineError> {
-        self.engine.dense_gate_up_swiglu_f16(
-            weight.as_view(),
-            x_f16,
-            num_tokens,
-            weight.inter_features(),
-            weight.in_features(),
-            gate_cap,
-            up_cap,
-            y_out_f16,
-        )?;
-        Ok(())
+        let (i, k) = (w.inter_features(), w.in_features());
+        Ok(self
+            .engine
+            .dense_gate_up_swiglu_f16(w.as_view(), x, m, i, k, gc, uc, y)?)
     }
-
-    /// Executes batched FP16 RMSNorm across `num_tokens` rows of width `hidden`.
+    /// Executes batched FP16 RMSNorm across `m` rows of width `h`.
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors xedeek_cpu::rms_norm_rows_f16 zero-allocation slice ABI"
     )]
     pub fn rms_norm_rows_f16(
         self,
-        x_f16: &[u16],
-        weight_f32: &[f32],
-        num_tokens: usize,
-        hidden: usize,
+        x: &[u16],
+        w: &[f32],
+        m: usize,
+        h: usize,
         eps: f32,
-        weight_offset: f32,
-        out_f16: &mut [u16],
+        off: f32,
+        out: &mut [u16],
     ) -> Result<(), EngineError> {
-        cpu_rms_norm_rows_f16(
-            self.engine.active_isa(),
-            x_f16,
-            weight_f32,
-            num_tokens,
-            hidden,
-            eps,
-            weight_offset,
-            out_f16,
-        )?;
-        Ok(())
+        let isa = self.engine.active_isa();
+        Ok(cpu_rms_norm_rows_f16(isa, x, w, m, h, eps, off, out)?)
     }
-
-    /// Executes a full Dense MLP residual block `h <- h + down(swiglu(gate_up(rms_norm(h))))`
-    /// completely on CPU for `num_tokens >= 1` tokens (no-op after validation when `num_tokens == 0`).
+    /// Executes a full Dense MLP residual block `h <- h + down(swiglu(gate_up(rms_norm(h))))` on CPU.
     pub fn eval_mlp_residual_f16(
         self,
-        block: &HostDenseMlpBlock,
-        residual_f16: &mut [u16],
-        num_tokens: usize,
+        b: &HostDenseMlpBlock,
+        res: &mut [u16],
+        m: usize,
     ) -> Result<(), EngineError> {
-        block.validate()?;
-        let hidden = block.hidden_size();
-        let inter = block.inter_size();
-        let total_hidden = num_tokens
-            .checked_mul(hidden)
-            .ok_or_else(|| EngineError::InvalidInput("num_tokens * hidden overflow".into()))?;
-        if residual_f16.len() < total_hidden {
+        b.validate()?;
+        let (h, i) = (b.hidden_size(), b.inter_size());
+        let th = m
+            .checked_mul(h)
+            .ok_or_else(|| EngineError::InvalidInput("m * hidden overflow".into()))?;
+        if res.len() < th {
             return Err(EngineError::InvalidInput(format!(
-                "residual_f16 len {} < expected {}",
-                residual_f16.len(),
-                total_hidden
+                "residual_f16 len {} < {th}",
+                res.len()
             )));
         }
-        if num_tokens == 0 {
+        if m == 0 {
             return Ok(());
         }
-        let total_inter = num_tokens
-            .checked_mul(inter)
-            .ok_or_else(|| EngineError::InvalidInput("num_tokens * inter overflow".into()))?;
-
-        let mut norm_f16 = vec![0u16; total_hidden];
+        let ti = m
+            .checked_mul(i)
+            .ok_or_else(|| EngineError::InvalidInput("m * inter overflow".into()))?;
+        let (mut norm, mut mid, mut dn) = (vec![0u16; th], vec![0u16; ti], vec![0.0f32; th]);
         self.rms_norm_rows_f16(
-            &residual_f16[..total_hidden],
-            &block.norm_weight,
-            num_tokens,
-            hidden,
-            block.eps,
-            block.weight_offset,
-            &mut norm_f16,
+            &res[..th],
+            &b.norm_weight,
+            m,
+            h,
+            b.eps,
+            b.weight_offset,
+            &mut norm,
         )?;
-
-        let mut mid_f16 = vec![0u16; total_inter];
-        self.gate_up_swiglu_f16(
-            &block.gate_up,
-            &norm_f16,
-            num_tokens,
-            block.gate_cap,
-            block.up_cap,
-            &mut mid_f16,
-        )?;
-
-        let mut down_f32 = vec![0.0f32; total_hidden];
-        self.linear_f32(&block.down, &mid_f16, num_tokens, &mut down_f32)?;
-
-        for (res_bits, &delta) in residual_f16[..total_hidden].iter_mut().zip(down_f32.iter()) {
-            *res_bits = f32_to_f16_bits(f16_bits_to_f32(*res_bits) + delta);
+        self.gate_up_swiglu_f16(&b.gate_up, &norm, m, b.gate_cap, b.up_cap, &mut mid)?;
+        self.linear_f32(&b.down, &mid, m, &mut dn)?;
+        for (dst, &delta) in res[..th].iter_mut().zip(&dn) {
+            *dst = f32_to_f16_bits(f16_bits_to_f32(*dst) + delta);
         }
         Ok(())
     }
@@ -796,469 +416,405 @@ mod tests {
     use xedeek_core::quant::w4a16_g32_asym::quantize_pack_w4a16_g32_asym;
 
     fn synth_f32(len: usize, seed: usize, scale: f32) -> Vec<f32> {
-        let mut out = Vec::with_capacity(len);
-        let mut state = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F;
-        for _ in 0..len {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
-            out.push((u * 2.0 - 1.0) * scale);
-        }
-        out
+        let mut s = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F;
+        (0..len)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (((s >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0) * scale
+            })
+            .collect()
     }
-
     fn synth_f16(len: usize, seed: usize, scale: f32) -> Vec<u16> {
         synth_f32(len, seed, scale)
             .into_iter()
             .map(f32_to_f16_bits)
             .collect()
     }
-
-    fn cosine_similarity_f64(a: &[f64], b: &[f64]) -> f64 {
-        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            dot += x * y;
-            na += x * x;
-            nb += y * y;
-        }
-        dot / (na.sqrt() * nb.sqrt())
+    fn cos(a: &[f64], b: &[f64]) -> f64 {
+        let (d, na, nb) = a
+            .iter()
+            .zip(b)
+            .fold((0.0, 0.0, 0.0), |(d, x, y), (&u, &v)| {
+                (d + u * v, x + u * u, y + v * v)
+            });
+        d / (na.sqrt() * nb.sqrt())
     }
-
-    fn f32_to_f64_vec(xs: &[f32]) -> Vec<f64> {
+    fn to_f64(xs: &[f32]) -> Vec<f64> {
         xs.iter().map(|&v| f64::from(v)).collect()
     }
-
-    fn f16_to_f64_vec(xs: &[u16]) -> Vec<f64> {
-        xs.iter()
-            .map(|&bits| f64::from(f16_bits_to_f32(bits)))
-            .collect()
+    fn f16_f64(xs: &[u16]) -> Vec<f64> {
+        xs.iter().map(|&b| f64::from(f16_bits_to_f32(b))).collect()
+    }
+    fn hlin(p: PackedLinear) -> HostLinearWeight {
+        HostLinearWeight::try_from(p).unwrap()
+    }
+    fn hgu(p: PackedLinear) -> HostGateUpWeight {
+        HostGateUpWeight::try_from(p).unwrap()
     }
 
-    fn interleave_w4a16_tiles(
+    fn interleave_w4(
         g_qw: &[u32],
         g_sc: &[u16],
         u_qw: &[u32],
         u_sc: &[u16],
-        inter: usize,
-        hidden: usize,
+        i: usize,
+        h: usize,
     ) -> (Vec<u32>, Vec<u16>) {
-        let num_tiles = inter / TILE_N;
-        let qw_stride = MoeWeightFormat::W4A16G128.qweight_tile_u32_stride(hidden);
-        let sc_stride = MoeWeightFormat::W4A16G128.scale_tile_f16_stride(hidden);
-        let mut qw = Vec::with_capacity(g_qw.len() + u_qw.len());
-        let mut sc = Vec::with_capacity(g_sc.len() + u_sc.len());
-        for t in 0..num_tiles {
-            qw.extend_from_slice(&g_qw[t * qw_stride..(t + 1) * qw_stride]);
-            qw.extend_from_slice(&u_qw[t * qw_stride..(t + 1) * qw_stride]);
-            sc.extend_from_slice(&g_sc[t * sc_stride..(t + 1) * sc_stride]);
-            sc.extend_from_slice(&u_sc[t * sc_stride..(t + 1) * sc_stride]);
+        let (qs, ss) = (
+            MoeWeightFormat::W4A16G128.qweight_tile_u32_stride(h),
+            MoeWeightFormat::W4A16G128.scale_tile_f16_stride(h),
+        );
+        let (mut qw, mut sc) = (
+            Vec::with_capacity(g_qw.len() * 2),
+            Vec::with_capacity(g_sc.len() * 2),
+        );
+        for t in 0..(i / 16) {
+            qw.extend_from_slice(&g_qw[t * qs..(t + 1) * qs]);
+            qw.extend_from_slice(&u_qw[t * qs..(t + 1) * qs]);
+            sc.extend_from_slice(&g_sc[t * ss..(t + 1) * ss]);
+            sc.extend_from_slice(&u_sc[t * ss..(t + 1) * ss]);
         }
         (qw, sc)
     }
 
-    fn ref_mlp_residual_fp64(
-        x_f16: &[u16],
-        norm_w: &[f32],
-        w_gate: &[f32],
-        w_up: &[f32],
-        w_down: &[f32],
-        (m, hidden, inter): (usize, usize, usize),
-        (eps, weight_offset, gate_cap, up_cap): (f32, f32, f32, f32),
+    fn ref_mlp_fp64(
+        x: &[u16],
+        nw: &[f32],
+        (wg, wu, wd): (&[f32], &[f32], &[f32]),
+        (m, h, i): (usize, usize, usize),
+        (eps, off, gc, uc): (f32, f32, f32, f32),
     ) -> Vec<f64> {
-        let mut out = vec![0.0f64; m * hidden];
-        for tok in 0..m {
-            let x_row: Vec<f64> = x_f16[tok * hidden..(tok + 1) * hidden]
-                .iter()
-                .map(|&b| f64::from(f16_bits_to_f32(b)))
-                .collect();
-            let mean_sq = x_row.iter().map(|v| v * v).sum::<f64>() / (hidden as f64);
-            let inv_rms = 1.0 / (mean_sq + f64::from(eps)).sqrt();
-            let norm_row: Vec<f64> = x_row
-                .iter()
-                .zip(norm_w.iter())
-                .map(|(&x, &w)| x * inv_rms * (f64::from(w) + f64::from(weight_offset)))
-                .collect();
-
-            let mut mid = vec![0.0f64; inter];
-            for i in 0..inter {
-                let mut g = 0.0f64;
-                let mut u = 0.0f64;
-                for k in 0..hidden {
-                    g += norm_row[k] * f64::from(w_gate[i * hidden + k]);
-                    u += norm_row[k] * f64::from(w_up[i * hidden + k]);
-                }
-                if gate_cap > 0.0 {
-                    let cap = f64::from(gate_cap);
-                    g = (g / cap).tanh() * cap;
-                }
-                if up_cap > 0.0 {
-                    let cap = f64::from(up_cap);
-                    u = (u / cap).tanh() * cap;
-                }
-                let silu_g = g / (1.0 + (-g).exp());
-                mid[i] = silu_g * u;
+        let cap = |v: f64, c: f32| {
+            if c > 0.0 {
+                (v / f64::from(c)).tanh() * f64::from(c)
+            } else {
+                v
             }
-
-            for h in 0..hidden {
-                let mut acc = 0.0f64;
-                for i in 0..inter {
-                    acc += mid[i] * f64::from(w_down[h * inter + i]);
-                }
-                out[tok * hidden + h] = x_row[h] + acc;
+        };
+        let mut out = vec![0.0f64; m * h];
+        for tok in 0..m {
+            let xr = f16_f64(&x[tok * h..(tok + 1) * h]);
+            let inv =
+                1.0 / (xr.iter().map(|v| v * v).sum::<f64>() / (h as f64) + f64::from(eps)).sqrt();
+            let norm: Vec<f64> = xr
+                .iter()
+                .zip(nw)
+                .map(|(&v, &w)| v * inv * (f64::from(w) + f64::from(off)))
+                .collect();
+            let mid: Vec<f64> = (0..i)
+                .map(|r| {
+                    let g = cap((0..h).map(|k| norm[k] * f64::from(wg[r * h + k])).sum(), gc);
+                    let u = cap((0..h).map(|k| norm[k] * f64::from(wu[r * h + k])).sum(), uc);
+                    (g / (1.0 + (-g).exp())) * u
+                })
+                .collect();
+            for r in 0..h {
+                out[tok * h + r] = xr[r]
+                    + (0..i)
+                        .map(|k| mid[k] * f64::from(wd[r * i + k]))
+                        .sum::<f64>();
             }
         }
         out
     }
 
-    fn verify_linear_parity(
-        offload: CpuDenseOffload<'_>,
-        weight: &HostLinearWeight,
-        x_f16: &[u16],
-        m: usize,
-        ref_f32: &[f32],
+    fn check_lin_pair(
+        off: CpuDenseOffload<'_>,
+        w: &HostLinearWeight,
+        x1: &[u16],
+        x3: &[u16],
+        r1: &[f32],
+        r3: &[f32],
     ) {
-        let n = weight.out_features();
-        let mut y_f32 = vec![0.0f32; m * n];
-        let mut y_f16 = vec![0u16; m * n];
-        offload
-            .linear_f32(weight, x_f16, m, &mut y_f32)
-            .expect("linear_f32");
-        offload
-            .linear_f16(weight, x_f16, m, &mut y_f16)
-            .expect("linear_f16");
-        let ref_f64 = f32_to_f64_vec(ref_f32);
-        let cos_f32 = cosine_similarity_f64(&f32_to_f64_vec(&y_f32), &ref_f64);
-        let cos_f16 = cosine_similarity_f64(&f16_to_f64_vec(&y_f16), &ref_f64);
-        assert!(
-            cos_f32 >= 0.9999,
-            "{} linear_f32 M={m} cos_sim={cos_f32}",
-            weight.format_name()
-        );
-        assert!(
-            cos_f16 >= 0.9999,
-            "{} linear_f16 M={m} cos_sim={cos_f16}",
-            weight.format_name()
-        );
+        for (x, m, rf) in [(x1, 1usize, r1), (x3, 3usize, r3)] {
+            let (mut y32, mut y16) = (
+                vec![0.0f32; m * w.out_features()],
+                vec![0u16; m * w.out_features()],
+            );
+            off.linear_f32(w, x, m, &mut y32).unwrap();
+            off.linear_f16(w, x, m, &mut y16).unwrap();
+            let r64 = to_f64(rf);
+            assert!(cos(&to_f64(&y32), &r64) >= 0.9999 && cos(&f16_f64(&y16), &r64) >= 0.9999);
+        }
     }
 
-    fn view_qweight_ptr(view: DenseMatrixView<'_>) -> *const u32 {
-        match view {
-            DenseMatrixView::W4A16G128 { qweight, .. }
-            | DenseMatrixView::W4A16G32Asym { qweight, .. }
-            | DenseMatrixView::W3A16G64 { qweight, .. }
-            | DenseMatrixView::Q8G128 { qweight, .. }
-            | DenseMatrixView::Mxfp4G32 { qweight, .. }
-            | DenseMatrixView::Nvfp4G16 { qweight, .. } => qweight.as_ptr(),
+    fn check_mlp(
+        off: CpuDenseOffload<'_>,
+        b: &HostDenseMlpBlock,
+        deq: (&[f32], &[f32], &[f32]),
+        x: &[u16],
+        m: usize,
+        split: bool,
+    ) {
+        let (h, i) = (b.hidden_size(), b.inter_size());
+        let rf = ref_mlp_fp64(
+            x,
+            &b.norm_weight,
+            deq,
+            (m, h, i),
+            (b.eps, b.weight_offset, b.gate_cap, b.up_cap),
+        );
+        let mut got = x.to_vec();
+        off.eval_mlp_residual_f16(b, &mut got, m).unwrap();
+        assert!(cos(&f16_f64(&got), &rf) >= 0.9999);
+        if split {
+            let (mut g32, mut g16) = (vec![0.0f32; m * i], vec![0u16; m * i]);
+            off.gate_up_swiglu_f32(&b.gate_up, x, m, b.gate_cap, b.up_cap, &mut g32)
+                .unwrap();
+            off.gate_up_swiglu_f16(&b.gate_up, x, m, b.gate_cap, b.up_cap, &mut g16)
+                .unwrap();
+            assert!(cos(&to_f64(&g32), &f16_f64(&g16)) >= 0.9999);
         }
     }
 
     #[test]
     fn packed_linear_conversion_and_format_constructors() {
-        let (n, k) = (32usize, 128usize);
-        let src = synth_f32(n * k, 11, 0.5);
-
-        let (w4_qw, w4_sc) = quantize_pack_w4a16_g128(&src, n, k).expect("w4 pack");
-        let w4_ptr = w4_qw.as_ptr();
-        let w4 = HostLinearWeight::try_from(PackedLinear::W4a16 {
+        let ((n, k), src) = ((32usize, 128usize), synth_f32(32 * 128, 11, 0.5));
+        let (qw, sc) = quantize_pack_w4a16_g128(&src, n, k).unwrap();
+        let w4_ptr = qw.as_ptr();
+        let w4 = hlin(PackedLinear::W4a16 {
             rows: n,
             cols: k,
-            qw: w4_qw,
-            sc: w4_sc,
-        })
-        .expect("w4 try_from");
-        assert_eq!(w4.out_features(), n);
-        assert_eq!(w4.in_features(), k);
-        assert_eq!(w4.format_name(), "W4A16_G128");
-        assert!(w4.byte_len() > 0);
-        assert_eq!(view_qweight_ptr(w4.as_view()), w4_ptr);
+            qw,
+            sc,
+        });
+        assert_eq!(
+            (w4.out_features(), w4.in_features(), w4.format_name()),
+            (n, k, "W4A16_G128")
+        );
+        assert!(w4.byte_len() > 0 && w4.as_view().qweight.as_ptr() == w4_ptr);
 
-        let (asym_qw, asym_sc) = quantize_pack_w4a16_g32_asym(&src, n, k).expect("asym pack");
-        let asym = HostLinearWeight::try_from(PackedLinear::W4a16G32Asym {
+        let (qw, sc) = quantize_pack_w4a16_g32_asym(&src, n, k).unwrap();
+        let wa = hlin(PackedLinear::W4a16G32Asym {
             rows: n,
             cols: k,
-            qw: asym_qw,
-            sc: asym_sc,
-        })
-        .expect("asym try_from");
-        assert_eq!(asym.format_name(), "W4A16_G32_ASYM");
-
-        let (q8_qw, q8_sc) = quantize_pack_q8_g128(&src, n, k).expect("q8 pack");
-        let q8 = HostLinearWeight::try_from(PackedLinear::Q8 {
+            qw,
+            sc,
+        });
+        assert_eq!(wa.format_name(), "W4A16_G32_ASYM");
+        let (qw, sc) = quantize_pack_q8_g128(&src, n, k).unwrap();
+        assert_eq!(
+            hlin(PackedLinear::Q8 {
+                rows: n,
+                cols: k,
+                qw,
+                sc
+            })
+            .format_name(),
+            "Q8_0_G128"
+        );
+        let (nqw, nsc, gs) = quantize_pack_nvfp4_g16(&src, n, k).unwrap();
+        let nv = hlin(PackedLinear::Nvfp4 {
             rows: n,
             cols: k,
-            qw: q8_qw,
-            sc: q8_sc,
-        })
-        .expect("q8 try_from");
-        assert_eq!(q8.format_name(), "Q8_0_G128");
-
-        let (nv_qw, nv_sc, nv_gs) = quantize_pack_nvfp4_g16(&src, n, k).expect("nvfp4 pack");
-        let nv = HostLinearWeight::try_from(PackedLinear::Nvfp4 {
-            rows: n,
-            cols: k,
-            qw: nv_qw.clone(),
-            sc: nv_sc.clone(),
-            global_scales: vec![nv_gs],
-        })
-        .expect("nvfp4 try_from");
+            qw: nqw.clone(),
+            sc: nsc.clone(),
+            global_scales: vec![gs],
+        });
         assert_eq!(nv.format_name(), "NVFP4_G16");
 
-        let mut w3_qw = vec![0u32; W3A16G64Spec::qweights_u32_count(n, k)];
-        let mut w3_sc = vec![0u16; W3A16G64Spec::scales_f16_count(n, k)];
-        quantize_pack_w3a16_g64(&src, n, k, &mut w3_qw, &mut w3_sc).expect("w3 pack");
-        let w3 = HostLinearWeight::from_w3a16_g64(n, k, w3_qw, w3_sc).expect("w3 ctor");
-        assert_eq!(w3.format_name(), "W3A16_G64");
+        let (mut w3q, mut w3s) = (
+            vec![0u32; W3A16G64Spec::qweights_u32_count(n, k)],
+            vec![0u16; W3A16G64Spec::scales_f16_count(n, k)],
+        );
+        quantize_pack_w3a16_g64(&src, n, k, &mut w3q, &mut w3s).unwrap();
+        let w3_m = QuantMatrix::new(MoeWeightFormat::W3A16G64, w3q, QuantScales::F16(w3s), 1.0);
+        assert_eq!(
+            HostLinearWeight::new(n, k, w3_m).unwrap().format_name(),
+            "W3A16_G64"
+        );
 
-        let hf_blocks = vec![0x21u8; n * (k / 2)];
-        let hf_scales = vec![127u8; n * (k / 32)];
-        let (mx_qw, mx_sc) = pack_mxfp4_from_hf_blocks(&hf_blocks, &hf_scales, n, k).expect("mx");
-        let mx = HostLinearWeight::from_mxfp4_g32(n, k, mx_qw, mx_sc).expect("mx ctor");
-        assert_eq!(mx.format_name(), "MXFP4_G32");
+        let (b, s) = (vec![0x21u8; n * (k / 2)], vec![127u8; n * (k / 32)]);
+        let (mqw, msc) = pack_mxfp4_from_hf_blocks(&b, &s, n, k).unwrap();
+        let mx_m = QuantMatrix::new(MoeWeightFormat::Mxfp4G32, mqw, QuantScales::U8(msc), 1.0);
+        assert_eq!(
+            HostLinearWeight::new(n, k, mx_m).unwrap().format_name(),
+            "MXFP4_G32"
+        );
 
-        let f16_err = HostLinearWeight::try_from(PackedLinear::F16 {
+        let bad_f16 = PackedLinear::F16 {
             rows: n,
             cols: k,
             weights: vec![0u8; n * k * 2],
-        });
-        assert!(f16_err.is_err());
-
-        let multi_scale_err = HostLinearWeight::try_from(PackedLinear::Nvfp4 {
+        };
+        let bad_nv = PackedLinear::Nvfp4 {
             rows: n,
             cols: k,
-            qw: nv_qw,
-            sc: nv_sc,
-            global_scales: vec![nv_gs, nv_gs * 2.0],
-        });
-        assert!(multi_scale_err.is_err());
+            qw: nqw,
+            sc: nsc,
+            global_scales: vec![gs, gs * 2.0],
+        };
+        assert!(
+            HostLinearWeight::try_from(bad_f16).is_err()
+                && HostLinearWeight::try_from(bad_nv).is_err()
+        );
     }
 
     #[test]
     fn linear_f32_and_f16_match_reference_across_formats() {
-        let engine = CpuMoeEngine::try_new(2).expect("cpu engine");
-        let offload = CpuDenseOffload::new(&engine);
-        let (n, k) = (32usize, 128usize);
-        let w_src = synth_f32(n * k, 23, 0.4);
-        let x_m1 = synth_f16(k, 31, 0.8);
-        let x_m3 = synth_f16(3 * k, 37, 0.8);
+        let eng = CpuMoeEngine::try_new(2).unwrap();
+        let (off, (n, k)) = (CpuDenseOffload::new(&eng), (32usize, 128usize));
+        let (w_src, x1, x3) = (
+            synth_f32(n * k, 23, 0.4),
+            synth_f16(k, 31, 0.8),
+            synth_f16(3 * k, 37, 0.8),
+        );
 
-        let (w4_qw, w4_sc) = quantize_pack_w4a16_g128(&w_src, n, k).expect("w4");
-        let ref_w4_m1 = ref_gemm_w4a16_g128(&x_m1, &w4_qw, &w4_sc, 1, n, k).expect("ref w4 m1");
-        let ref_w4_m3 = ref_gemm_w4a16_g128(&x_m3, &w4_qw, &w4_sc, 3, n, k).expect("ref w4 m3");
-        let w4 = HostLinearWeight::try_from(PackedLinear::W4a16 {
+        let (qw, sc) = quantize_pack_w4a16_g128(&w_src, n, k).unwrap();
+        let (r1, r3) = (
+            ref_gemm_w4a16_g128(&x1, &qw, &sc, 1, n, k).unwrap(),
+            ref_gemm_w4a16_g128(&x3, &qw, &sc, 3, n, k).unwrap(),
+        );
+        check_lin_pair(
+            off,
+            &hlin(PackedLinear::W4a16 {
+                rows: n,
+                cols: k,
+                qw,
+                sc,
+            }),
+            &x1,
+            &x3,
+            &r1,
+            &r3,
+        );
+
+        let (qw, sc) = quantize_pack_q8_g128(&w_src, n, k).unwrap();
+        let (r1, r3) = (
+            ref_gemm_q8_g128(&x1, &qw, &sc, 1, n, k).unwrap(),
+            ref_gemm_q8_g128(&x3, &qw, &sc, 3, n, k).unwrap(),
+        );
+        check_lin_pair(
+            off,
+            &hlin(PackedLinear::Q8 {
+                rows: n,
+                cols: k,
+                qw,
+                sc,
+            }),
+            &x1,
+            &x3,
+            &r1,
+            &r3,
+        );
+
+        let (qw, sc, gs) = quantize_pack_nvfp4_g16(&w_src, n, k).unwrap();
+        let (r1, r3) = (
+            ref_gemm_nvfp4_g16(&x1, &qw, &sc, gs, 1, n, k).unwrap(),
+            ref_gemm_nvfp4_g16(&x3, &qw, &sc, gs, 3, n, k).unwrap(),
+        );
+        let w = hlin(PackedLinear::Nvfp4 {
             rows: n,
             cols: k,
-            qw: w4_qw,
-            sc: w4_sc,
-        })
-        .expect("w4 host");
-        verify_linear_parity(offload, &w4, &x_m1, 1, &ref_w4_m1);
-        verify_linear_parity(offload, &w4, &x_m3, 3, &ref_w4_m3);
-
-        let (q8_qw, q8_sc) = quantize_pack_q8_g128(&w_src, n, k).expect("q8");
-        let ref_q8_m1 = ref_gemm_q8_g128(&x_m1, &q8_qw, &q8_sc, 1, n, k).expect("ref q8 m1");
-        let ref_q8_m3 = ref_gemm_q8_g128(&x_m3, &q8_qw, &q8_sc, 3, n, k).expect("ref q8 m3");
-        let q8 = HostLinearWeight::try_from(PackedLinear::Q8 {
-            rows: n,
-            cols: k,
-            qw: q8_qw,
-            sc: q8_sc,
-        })
-        .expect("q8 host");
-        verify_linear_parity(offload, &q8, &x_m1, 1, &ref_q8_m1);
-        verify_linear_parity(offload, &q8, &x_m3, 3, &ref_q8_m3);
-
-        let (nv_qw, nv_sc, nv_gs) = quantize_pack_nvfp4_g16(&w_src, n, k).expect("nv");
-        let ref_nv_m1 =
-            ref_gemm_nvfp4_g16(&x_m1, &nv_qw, &nv_sc, nv_gs, 1, n, k).expect("ref nv m1");
-        let ref_nv_m3 =
-            ref_gemm_nvfp4_g16(&x_m3, &nv_qw, &nv_sc, nv_gs, 3, n, k).expect("ref nv m3");
-        let nv = HostLinearWeight::try_from(PackedLinear::Nvfp4 {
-            rows: n,
-            cols: k,
-            qw: nv_qw,
-            sc: nv_sc,
-            global_scales: vec![nv_gs],
-        })
-        .expect("nv host");
-        verify_linear_parity(offload, &nv, &x_m1, 1, &ref_nv_m1);
-        verify_linear_parity(offload, &nv, &x_m3, 3, &ref_nv_m3);
+            qw,
+            sc,
+            global_scales: vec![gs],
+        });
+        check_lin_pair(off, &w, &x1, &x3, &r1, &r3);
     }
 
     #[test]
-    fn eval_mlp_residual_f16_w4a16_matches_fp64_reference() {
-        let engine = CpuMoeEngine::try_new(2).expect("cpu engine");
-        let offload = CpuDenseOffload::new(&engine);
-        let (hidden, inter, m) = (128usize, 128usize, 3usize);
-        let (eps, weight_offset, gate_cap, up_cap) = (1e-5f32, 0.0f32, 0.0f32, 0.0f32);
+    fn eval_mlp_residual_f16_w4a16_and_nvfp4_match_fp64_reference() {
+        let eng = CpuMoeEngine::try_new(2).unwrap();
+        let off = CpuDenseOffload::new(&eng);
 
-        let norm_weight = synth_f32(hidden, 41, 0.3)
-            .into_iter()
-            .map(|v| v + 1.0)
-            .collect::<Vec<_>>();
-        let g_src = synth_f32(inter * hidden, 43, 0.25);
-        let u_src = synth_f32(inter * hidden, 47, 0.25);
-        let d_src = synth_f32(hidden * inter, 53, 0.25);
-
-        let (g_qw, g_sc) = quantize_pack_w4a16_g128(&g_src, inter, hidden).expect("g pack");
-        let (u_qw, u_sc) = quantize_pack_w4a16_g128(&u_src, inter, hidden).expect("u pack");
-        let (d_qw, d_sc) = quantize_pack_w4a16_g128(&d_src, hidden, inter).expect("d pack");
-
-        let w_gate = dequantize_unpack_w4a16_g128(&g_qw, &g_sc, inter, hidden).expect("g deq");
-        let w_up = dequantize_unpack_w4a16_g128(&u_qw, &u_sc, inter, hidden).expect("u deq");
-        let w_down = dequantize_unpack_w4a16_g128(&d_qw, &d_sc, hidden, inter).expect("d deq");
-
-        let (gu_qw, gu_sc) = interleave_w4a16_tiles(&g_qw, &g_sc, &u_qw, &u_sc, inter, hidden);
-        let gate_up = HostGateUpWeight::try_from(PackedLinear::W4a16 {
-            rows: 2 * inter,
-            cols: hidden,
-            qw: gu_qw,
-            sc: gu_sc,
-        })
-        .expect("gu host");
-        let down = HostLinearWeight::try_from(PackedLinear::W4a16 {
-            rows: hidden,
-            cols: inter,
-            qw: d_qw,
-            sc: d_sc,
-        })
-        .expect("dn host");
-
-        let block = HostDenseMlpBlock {
-            norm_weight,
-            eps,
-            weight_offset,
-            gate_up,
-            down,
-            gate_cap,
-            up_cap,
+        let (h, i, m) = (128usize, 128usize, 3usize);
+        let (gq, gs) = quantize_pack_w4a16_g128(&synth_f32(i * h, 43, 0.25), i, h).unwrap();
+        let (uq, us) = quantize_pack_w4a16_g128(&synth_f32(i * h, 47, 0.25), i, h).unwrap();
+        let (dq, ds) = quantize_pack_w4a16_g128(&synth_f32(h * i, 53, 0.25), h, i).unwrap();
+        let dg = dequantize_unpack_w4a16_g128(&gq, &gs, i, h).unwrap();
+        let du = dequantize_unpack_w4a16_g128(&uq, &us, i, h).unwrap();
+        let dd = dequantize_unpack_w4a16_g128(&dq, &ds, h, i).unwrap();
+        let (guq, gus) = interleave_w4(&gq, &gs, &uq, &us, i, h);
+        let w4_blk = HostDenseMlpBlock {
+            norm_weight: synth_f32(h, 41, 0.3).into_iter().map(|v| v + 1.0).collect(),
+            eps: 1e-5,
+            weight_offset: 0.0,
+            gate_cap: 0.0,
+            up_cap: 0.0,
+            gate_up: hgu(PackedLinear::W4a16 {
+                rows: 2 * i,
+                cols: h,
+                qw: guq,
+                sc: gus,
+            }),
+            down: hlin(PackedLinear::W4a16 {
+                rows: h,
+                cols: i,
+                qw: dq,
+                sc: ds,
+            }),
         };
-        let x_init = synth_f16(m * hidden, 59, 0.6);
-        let ref_out = ref_mlp_residual_fp64(
-            &x_init,
-            &block.norm_weight,
-            &w_gate,
-            &w_up,
-            &w_down,
-            (m, hidden, inter),
-            (eps, weight_offset, gate_cap, up_cap),
+        check_mlp(
+            off,
+            &w4_blk,
+            (&dg, &du, &dd),
+            &synth_f16(m * h, 59, 0.6),
+            m,
+            true,
         );
 
-        let mut actual = x_init.clone();
-        offload
-            .eval_mlp_residual_f16(&block, &mut actual, m)
-            .expect("eval_mlp_residual_f16");
-        let cos = cosine_similarity_f64(&f16_to_f64_vec(&actual), &ref_out);
-        assert!(cos >= 0.9999, "W4A16 MLP residual cos_sim={cos}");
-
-        let mut gu_f32 = vec![0.0f32; m * inter];
-        let mut gu_f16 = vec![0u16; m * inter];
-        offload
-            .gate_up_swiglu_f32(&block.gate_up, &x_init, m, gate_cap, up_cap, &mut gu_f32)
-            .expect("gate_up_swiglu_f32");
-        offload
-            .gate_up_swiglu_f16(&block.gate_up, &x_init, m, gate_cap, up_cap, &mut gu_f16)
-            .expect("gate_up_swiglu_f16");
-        let gu_cos = cosine_similarity_f64(&f32_to_f64_vec(&gu_f32), &f16_to_f64_vec(&gu_f16));
-        assert!(
-            gu_cos >= 0.9999,
-            "gate_up_swiglu f32 vs f16 cos_sim={gu_cos}"
-        );
-    }
-
-    #[test]
-    fn eval_mlp_residual_f16_nvfp4_centered_softcap_matches_fp64_reference() {
-        let engine = CpuMoeEngine::try_new(2).expect("cpu engine");
-        let offload = CpuDenseOffload::new(&engine);
-        let (hidden, inter, m) = (128usize, 64usize, 2usize);
-        let (eps, weight_offset, gate_cap, up_cap) = (1e-6f32, 1.0f32, 7.0f32, 7.0f32);
-
-        let norm_weight = synth_f32(hidden, 61, 0.2);
-        let g_src = synth_f32(inter * hidden, 67, 0.25);
-        let u_src = synth_f32(inter * hidden, 71, 0.25);
-        let d_src = synth_f32(hidden * inter, 73, 0.25);
-
-        let (g_qw, g_sc, g_s2) = quantize_pack_nvfp4_g16(&g_src, inter, hidden).expect("g nv");
-        let (u_qw, u_sc, u_s2) = quantize_pack_nvfp4_g16(&u_src, inter, hidden).expect("u nv");
-        let (d_qw, d_sc, d_s2) = quantize_pack_nvfp4_g16(&d_src, hidden, inter).expect("d nv");
-
-        let w_gate =
-            dequantize_unpack_nvfp4_g16(&g_qw, &g_sc, g_s2, inter, hidden).expect("g nv deq");
-        let w_up =
-            dequantize_unpack_nvfp4_g16(&u_qw, &u_sc, u_s2, inter, hidden).expect("u nv deq");
-        let w_down =
-            dequantize_unpack_nvfp4_g16(&d_qw, &d_sc, d_s2, hidden, inter).expect("d nv deq");
-
-        let (gu_qw, gu_sc) =
-            interleave_nvfp4_gate_up(&g_qw, &g_sc, &u_qw, &u_sc, inter, hidden).expect("interl");
-        let gate_up = HostGateUpWeight::try_from(PackedLinear::Nvfp4 {
-            rows: 2 * inter,
-            cols: hidden,
-            qw: gu_qw,
-            sc: gu_sc,
-            global_scales: vec![g_s2, u_s2],
-        })
-        .expect("gu nv host");
-        let down = HostLinearWeight::try_from(PackedLinear::Nvfp4 {
-            rows: hidden,
-            cols: inter,
-            qw: d_qw,
-            sc: d_sc,
-            global_scales: vec![d_s2],
-        })
-        .expect("dn nv host");
-
-        let block = HostDenseMlpBlock {
-            norm_weight,
-            eps,
-            weight_offset,
-            gate_up,
-            down,
-            gate_cap,
-            up_cap,
+        let (h, i, m) = (128usize, 64usize, 2usize);
+        let (gq, gs, g2) = quantize_pack_nvfp4_g16(&synth_f32(i * h, 67, 0.25), i, h).unwrap();
+        let (uq, us, u2) = quantize_pack_nvfp4_g16(&synth_f32(i * h, 71, 0.25), i, h).unwrap();
+        let (dq, ds, d2) = quantize_pack_nvfp4_g16(&synth_f32(h * i, 73, 0.25), h, i).unwrap();
+        let dg = dequantize_unpack_nvfp4_g16(&gq, &gs, g2, i, h).unwrap();
+        let du = dequantize_unpack_nvfp4_g16(&uq, &us, u2, i, h).unwrap();
+        let dd = dequantize_unpack_nvfp4_g16(&dq, &ds, d2, h, i).unwrap();
+        let (guq, gus) = interleave_nvfp4_gate_up(&gq, &gs, &uq, &us, i, h).unwrap();
+        let nv_blk = HostDenseMlpBlock {
+            norm_weight: synth_f32(h, 61, 0.2),
+            eps: 1e-6,
+            weight_offset: 1.0,
+            gate_cap: 7.0,
+            up_cap: 7.0,
+            gate_up: hgu(PackedLinear::Nvfp4 {
+                rows: 2 * i,
+                cols: h,
+                qw: guq,
+                sc: gus,
+                global_scales: vec![g2, u2],
+            }),
+            down: hlin(PackedLinear::Nvfp4 {
+                rows: h,
+                cols: i,
+                qw: dq,
+                sc: ds,
+                global_scales: vec![d2],
+            }),
         };
-        let x_init = synth_f16(m * hidden, 79, 0.5);
-        let ref_out = ref_mlp_residual_fp64(
-            &x_init,
-            &block.norm_weight,
-            &w_gate,
-            &w_up,
-            &w_down,
-            (m, hidden, inter),
-            (eps, weight_offset, gate_cap, up_cap),
+        check_mlp(
+            off,
+            &nv_blk,
+            (&dg, &du, &dd),
+            &synth_f16(m * h, 79, 0.5),
+            m,
+            false,
         );
-
-        let mut actual = x_init;
-        offload
-            .eval_mlp_residual_f16(&block, &mut actual, m)
-            .expect("eval_mlp_residual_f16 nvfp4");
-        let cos = cosine_similarity_f64(&f16_to_f64_vec(&actual), &ref_out);
-        assert!(cos >= 0.9999, "NVFP4 MLP residual cos_sim={cos}");
     }
 
     #[test]
     fn mlp_block_validation_rejects_mismatched_shapes() {
-        let engine = CpuMoeEngine::try_new(1).expect("cpu engine");
-        let offload = CpuDenseOffload::new(&engine);
-        let (hidden, inter) = (128usize, 128usize);
-        let zeros_gu = vec![0.0f32; 2 * inter * hidden];
-        let zeros_dn = vec![0.0f32; hidden * inter];
-
-        let (gu_qw, gu_sc) = quantize_pack_w4a16_g128(&zeros_gu, 2 * inter, hidden).expect("gu");
-        let (d_qw, d_sc) = quantize_pack_w4a16_g128(&zeros_dn, hidden, inter).expect("dn");
-
-        let gate_up = HostGateUpWeight::from_standard(
-            MoeWeightFormat::W4A16G128,
-            inter,
-            hidden,
-            gu_qw,
-            gu_sc,
-        )
-        .expect("gu host");
-        let down = HostLinearWeight::from_w4a16_g128(hidden, inter, d_qw, d_sc).expect("dn host");
-
-        let bad_norm = HostDenseMlpBlock {
-            norm_weight: vec![1.0; hidden - 1],
+        let eng = CpuMoeEngine::try_new(1).unwrap();
+        let (off, h, i) = (CpuDenseOffload::new(&eng), 128usize, 128usize);
+        let (guq, gus) = quantize_pack_w4a16_g128(&vec![0.0f32; 2 * i * h], 2 * i, h).unwrap();
+        let (dq, ds) = quantize_pack_w4a16_g128(&vec![0.0f32; h * i], h, i).unwrap();
+        let gate_up = hgu(PackedLinear::W4a16 {
+            rows: 2 * i,
+            cols: h,
+            qw: guq,
+            sc: gus,
+        });
+        let down = hlin(PackedLinear::W4a16 {
+            rows: h,
+            cols: i,
+            qw: dq,
+            sc: ds,
+        });
+        let bad = HostDenseMlpBlock {
+            norm_weight: vec![1.0; h - 1],
             eps: 1e-5,
             weight_offset: 0.0,
             gate_up: gate_up.clone(),
@@ -1266,10 +822,9 @@ mod tests {
             gate_cap: 0.0,
             up_cap: 0.0,
         };
-        assert!(bad_norm.validate().is_err());
-
-        let valid = HostDenseMlpBlock {
-            norm_weight: vec![1.0; hidden],
+        assert!(bad.validate().is_err());
+        let ok = HostDenseMlpBlock {
+            norm_weight: vec![1.0; h],
             eps: 1e-5,
             weight_offset: 0.0,
             gate_up,
@@ -1277,9 +832,8 @@ mod tests {
             gate_cap: 0.0,
             up_cap: 0.0,
         };
-        let mut short_buf = vec![0u16; hidden - 1];
-        assert!(offload
-            .eval_mlp_residual_f16(&valid, &mut short_buf, 1)
+        assert!(off
+            .eval_mlp_residual_f16(&ok, &mut vec![0u16; h - 1], 1)
             .is_err());
     }
 }

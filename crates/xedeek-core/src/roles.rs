@@ -1,14 +1,12 @@
-//! Typed enum definitions for packed tensor data types and attention output gates (C++ ESIMD ABI).
+//! Typed enum definitions for packed tensor data types, quantization specs, and attention output gates (C++ ESIMD ABI).
 
-use crate::quant::mxfp4::Mxfp4G32Spec;
-use crate::quant::nvfp4::Nvfp4G16Spec;
-use crate::quant::q8::Q8G128Spec;
-use crate::quant::w3a16::W3A16G64Spec;
-use crate::quant::w4a16::W4A16G128Spec;
-use crate::quant::w4a16_g32_asym::W4A16G32AsymSpec;
+use crate::quant::{
+    mxfp4::Mxfp4G32Spec as Mxfp4, nvfp4::Nvfp4G16Spec as Nvfp4, q8::Q8G128Spec as Q8,
+    w3a16::W3A16G64Spec as W3, w4a16::W4A16G128Spec as W4, w4a16_g32_asym::W4A16G32AsymSpec as W4A,
+};
 use crate::CoreError;
 
-/// Packed tensor storage data type used by `xedeek-hf` and GPU/CPU kernels.
+/// Packed tensor storage data type used by `xedeek-model-io` and GPU/CPU kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum TensorDType {
@@ -30,8 +28,192 @@ pub enum TensorDType {
     Fp8E4M3 = 7,
     /// Lossless MXFP4 (`E2M1` 4-bit nibbles, `UE8M0` group-32 scales, `4.25 bpp`).
     Mxfp4G32 = 8,
-    /// Asymmetric unsigned INT4 (`0..=15`) per-group-32 tiled layout with FP16 `(scale, min)` (`5.00 bpw`).
+    /// Asymmetric unsigned INT4 (`0..=15`) per-group-32 tiled layout with FP16 `(scale, min)`.
     W4A16G32Asym = 9,
+}
+
+impl TensorDType {
+    /// Returns the authoritative [`QuantSpec`] for a weight storage dtype, if applicable.
+    #[inline]
+    #[must_use]
+    pub const fn quant_spec(self) -> Option<QuantSpec> {
+        match self {
+            Self::F16 => Some(QuantSpec::F16),
+            Self::W4A16G128 => Some(QuantSpec::W4A16_G128),
+            Self::W4A16G32Asym => Some(QuantSpec::W4A16_G32_ASYM),
+            Self::W3A16G64 => Some(QuantSpec::W3A16_G64),
+            Self::Q8_0 => Some(QuantSpec::Q8_G128),
+            Self::Mxfp4G32 => Some(QuantSpec::MXFP4_G32),
+            Self::Nvfp4G16 => Some(QuantSpec::NVFP4_G16),
+            Self::F32 | Self::U32 | Self::Fp8E4M3 => None,
+        }
+    }
+}
+
+/// Scale storage element kind for a [`QuantSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScaleKind {
+    /// No group scales (unquantized row-major `F16`).
+    None,
+    /// FP16 (`u16`) group scales (or `(scale, min)` pairs for `W4A16_G32_ASYM`).
+    F16,
+    /// 8-bit (`u8`) group scales (`UE8M0` for `MXFP4_G32`, `FP8_E4M3FN` for `NVFP4_G16`).
+    U8,
+}
+
+/// Authoritative layout, byte-sizing, and kernel metadata for a weight quantization format.
+///
+/// Single source of truth delegated to by [`WeightQuant`], [`ExpertQuant`], and [`MoeWeightFormat`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuantSpec {
+    /// Canonical [`TensorDType`] discriminant.
+    pub dtype: TensorDType,
+    /// Short lowercase telemetry label (e.g. `"w4a16_g128"`).
+    pub label: &'static str,
+    /// Uppercase human-readable format name (e.g. `"W4A16_G128"`).
+    pub format_name: &'static str,
+    /// `K` elements per scale group (`1` for `F16`).
+    pub group_size: usize,
+    /// Tiled `K` block width for stride padding (`64` for `W4A16_G32_ASYM`/`MXFP4_G32`/`NVFP4_G16`).
+    pub k_block: usize,
+    /// Required `K` divisibility for shape validation (`32` for `W4A16_G32_ASYM`, `k_block` otherwise).
+    pub k_align: usize,
+    /// Output-channel tile width (`16` for all tiled quantized formats, `1` for `F16`).
+    pub tile_n: usize,
+    /// Packed `u32` words per `(n_tile, k_group)` (`0` for unquantized `F16`).
+    pub u32_per_tile_group: usize,
+    /// Scale element storage kind (`None`, `F16`, or `U8`).
+    pub scale_kind: ScaleKind,
+    /// Scale elements per `(n_tile, k_group)` (`16` symmetric/FP4, `32` `W4A16_G32_ASYM`, `0` `F16`).
+    pub scale_elems_per_tile_group: usize,
+    /// Precomputed per-group activation sum multiplier (`-8.0`, `+1.0`, `-4.0`, or `0.0`).
+    pub bias_scale: f32,
+    /// True when the format carries a per-tensor FP32 global scale (`NVFP4_G16`).
+    pub has_global_scale: bool,
+}
+
+macro_rules! define_quant_specs {
+    ($(#[doc = $d:literal] $name:ident => ($dt:ident, $lbl:literal, $fmt:literal, $gs:expr, $kb:expr, $ka:expr, $tn:expr, $u32g:expr, $sk:ident, $seg:expr, $bs:expr, $hgs:expr);)+) => {
+        impl QuantSpec {$(
+            #[doc = $d]
+            pub const $name: Self = Self {
+                dtype: TensorDType::$dt, label: $lbl, format_name: $fmt, group_size: $gs,
+                k_block: $kb, k_align: $ka, tile_n: $tn, u32_per_tile_group: $u32g,
+                scale_kind: ScaleKind::$sk, scale_elems_per_tile_group: $seg,
+                bias_scale: $bs, has_global_scale: $hgs,
+            };
+        )+}
+    };
+}
+
+define_quant_specs! {
+    #[doc = "Row-major unquantized FP16 weights."]
+    F16 => (F16, "f16", "F16", 1, 1, 1, 1, 0, None, 0, 0.0, false);
+    #[doc = "4-bit symmetric group-128 tiled layout (`W4A16_G128`)."]
+    W4A16_G128 => (W4A16G128, "w4a16_g128", "W4A16_G128", W4::GROUP_SIZE, W4::GROUP_SIZE, W4::GROUP_SIZE, 16, W4::SUBS_PER_GROUP * 16, F16, 16, -8.0, false);
+    #[doc = "4-bit asymmetric unsigned group-32 tiled layout with FP16 `(scale, min)` (`W4A16_G32_ASYM`)."]
+    W4A16_G32_ASYM => (W4A16G32Asym, "w4a16_g32_asym", "W4A16_G32_ASYM", W4A::GROUP_SIZE, W4A::K_BLOCK, W4A::GROUP_SIZE, 16, W4A::U32_PER_TILE_GROUP, F16, W4A::SCALE_MIN_F16_PER_TILE_GROUP, 1.0, false);
+    #[doc = "3-bit 2+1 split-plane group-64 tiled layout (`W3A16_G64`)."]
+    W3A16_G64 => (W3A16G64, "w3a16_g64", "W3A16_G64", W3::GROUP_SIZE, W3::GROUP_SIZE, W3::GROUP_SIZE, 16, W3::U32_PER_TILE_GROUP, F16, 16, -4.0, false);
+    #[doc = "8-bit symmetric group-128 tiled layout (`Q8_0_G128`)."]
+    Q8_G128 => (Q8_0, "q8_g128", "Q8_0_G128", Q8::GROUP_SIZE, Q8::GROUP_SIZE, Q8::GROUP_SIZE, 16, Q8::SUBS_PER_GROUP * 16, F16, 16, 0.0, false);
+    #[doc = "4-bit E2M1 group-32 with `UE8M0` scales (`MXFP4_G32`)."]
+    MXFP4_G32 => (Mxfp4G32, "mxfp4_g32", "MXFP4_G32", Mxfp4::GROUP_SIZE, Mxfp4::K_BLOCK, Mxfp4::K_BLOCK, 16, Mxfp4::SUBS_PER_GROUP * 16, U8, 16, 0.0, false);
+    #[doc = "4-bit E2M1 group-16 with `FP8_E4M3FN` scales and FP32 global scale (`NVFP4_G16`)."]
+    NVFP4_G16 => (Nvfp4G16, "nvfp4_g16", "NVFP4_G16", Nvfp4::GROUP_SIZE, Nvfp4::K_BLOCK, Nvfp4::K_BLOCK, 16, Nvfp4::SUBS_PER_GROUP * 16, U8, 16, 0.0, true);
+}
+
+impl QuantSpec {
+    /// Padded group count along `K` (accounts for `K_BLOCK = 64` padding in `W4A16_G32_ASYM`).
+    #[inline]
+    #[must_use]
+    pub const fn padded_k_groups(&self, k: usize) -> usize {
+        if self.u32_per_tile_group == 0 {
+            return 0;
+        }
+        k.div_ceil(self.k_block) * (self.k_block / self.group_size)
+    }
+    /// Per-`N`-tile `u32` stride in `qweight` for reduction width `k`.
+    #[inline]
+    #[must_use]
+    pub const fn qweight_tile_u32_stride(&self, k: usize) -> usize {
+        self.padded_k_groups(k) * self.u32_per_tile_group
+    }
+    /// Per-`N`-tile `u16` (`f16`) stride in `scales`/`scale_min` for reduction width `k`.
+    #[inline]
+    #[must_use]
+    pub const fn scale_tile_f16_stride(&self, k: usize) -> usize {
+        match self.scale_kind {
+            ScaleKind::F16 => self.padded_k_groups(k) * self.scale_elems_per_tile_group,
+            ScaleKind::None | ScaleKind::U8 => 0,
+        }
+    }
+    /// Packed quantized weight `u32` word count for `[n, k]` (`0` for `F16`).
+    #[inline]
+    #[must_use]
+    pub const fn qweight_u32_count(&self, n: usize, k: usize) -> usize {
+        (n / self.tile_n) * self.qweight_tile_u32_stride(k)
+    }
+    /// Packed weight payload size in bytes for `[n, k]`.
+    #[inline]
+    #[must_use]
+    pub const fn qweight_bytes(&self, n: usize, k: usize) -> usize {
+        if self.u32_per_tile_group == 0 {
+            return n * k * 2;
+        }
+        self.qweight_u32_count(n, k) * 4
+    }
+    /// Scale element count (native `u16` or `u8` elements) for `[n, k]`.
+    #[inline]
+    #[must_use]
+    pub const fn scale_elem_count(&self, n: usize, k: usize) -> usize {
+        (n / self.tile_n) * self.padded_k_groups(k) * self.scale_elems_per_tile_group
+    }
+    /// Required `u16` FP16 scale count (`0` for `u8`-scale or `F16` formats).
+    #[inline]
+    #[must_use]
+    pub const fn scale_f16_count(&self, n: usize, k: usize) -> usize {
+        match self.scale_kind {
+            ScaleKind::F16 => self.scale_elem_count(n, k),
+            ScaleKind::None | ScaleKind::U8 => 0,
+        }
+    }
+    /// Required `u8` scale count (`0` for `f16`-scale or `F16` formats).
+    #[inline]
+    #[must_use]
+    pub const fn scale_u8_count(&self, n: usize, k: usize) -> usize {
+        match self.scale_kind {
+            ScaleKind::U8 => self.scale_elem_count(n, k),
+            ScaleKind::None | ScaleKind::F16 => 0,
+        }
+    }
+    /// Group scale payload size in bytes for `[n, k]`.
+    #[inline]
+    #[must_use]
+    pub const fn scale_bytes(&self, n: usize, k: usize) -> usize {
+        let eb = match self.scale_kind {
+            ScaleKind::None => 0,
+            ScaleKind::F16 => 2,
+            ScaleKind::U8 => 1,
+        };
+        self.scale_elem_count(n, k) * eb
+    }
+    /// Combined packed weight + group scale size in bytes for `[n, k]`.
+    #[inline]
+    #[must_use]
+    pub const fn total_weight_bytes(&self, n: usize, k: usize) -> usize {
+        self.qweight_bytes(n, k) + self.scale_bytes(n, k)
+    }
+    /// Validates `(n, k)` against this format's tiling and alignment requirements.
+    pub fn validate_shape(&self, n: usize, k: usize) -> Result<(), CoreError> {
+        if n == 0 || k == 0 || !n.is_multiple_of(self.tile_n) || !k.is_multiple_of(self.k_align) {
+            return Err(CoreError::Validation(format!(
+                "{} requires N % {} == 0, K % {} == 0, and N,K > 0 (got N={n}, K={k})",
+                self.format_name, self.tile_n, self.k_align
+            )));
+        }
+        Ok(())
+    }
 }
 
 macro_rules! impl_try_from_u32 {
@@ -48,58 +230,41 @@ macro_rules! impl_try_from_u32 {
     };
 }
 
-macro_rules! impl_quant_conversions {
-    ($ty:ty, $role:literal, $expected:literal, { $($var:ident => ($dtype:ident, $label:literal)),+ $(,)? }) => {
+macro_rules! impl_quant_spec_delegates {
+    ($ty:ty, $role:literal, $expected:literal, { $($var:ident => ($dtype:ident, $spec:ident)),+ $(,)? }) => {
         impl $ty {
+            /// Authoritative [`QuantSpec`] describing this format's layout and byte sizing.
+            #[inline] #[must_use]
+            pub const fn spec(self) -> QuantSpec { match self { $(Self::$var => QuantSpec::$spec,)+ } }
             /// Converts a [`TensorDType`] into this quantization format.
             pub fn from_tensor_dtype(dtype: TensorDType) -> Result<Self, CoreError> {
                 match dtype {
                     $(TensorDType::$dtype => Ok(Self::$var),)+
-                    other => Err(CoreError::Validation(format!(
-                        "unsupported {} dtype {other:?} (expected {})",
-                        $role, $expected
-                    ))),
+                    other => Err(CoreError::Validation(format!("unsupported {} dtype {other:?} (expected {})", $role, $expected))),
                 }
             }
-
             /// Converts this quantization format back to its [`TensorDType`] discriminant.
-            #[inline]
-            #[must_use]
-            pub const fn to_tensor_dtype(self) -> TensorDType {
-                match self {
-                    $(Self::$var => TensorDType::$dtype,)+
-                }
-            }
-
-            /// Combined packed weight + group scale size in bytes for `[out_features, in_features]`.
-            #[inline]
-            #[must_use]
-            pub const fn total_weight_bytes(self, out_features: usize, in_features: usize) -> usize {
-                self.qweight_bytes(out_features, in_features)
-                    + self.scale_bytes(out_features, in_features)
-            }
-
+            #[inline] #[must_use]
+            pub const fn to_tensor_dtype(self) -> TensorDType { self.spec().dtype }
+            /// Packed weight payload size in bytes for `[n, k]`.
+            #[inline] #[must_use]
+            pub const fn qweight_bytes(self, n: usize, k: usize) -> usize { self.spec().qweight_bytes(n, k) }
+            /// Group scale payload size in bytes for `[n, k]`.
+            #[inline] #[must_use]
+            pub const fn scale_bytes(self, n: usize, k: usize) -> usize { self.spec().scale_bytes(n, k) }
+            /// Combined packed weight + group scale size in bytes for `[n, k]`.
+            #[inline] #[must_use]
+            pub const fn total_weight_bytes(self, n: usize, k: usize) -> usize { self.spec().total_weight_bytes(n, k) }
             /// Short telemetry label for this quantization format.
-            #[inline]
-            #[must_use]
-            pub const fn label(self) -> &'static str {
-                match self {
-                    $(Self::$var => $label,)+
-                }
-            }
+            #[inline] #[must_use]
+            pub const fn label(self) -> &'static str { self.spec().label }
         }
-
         impl TryFrom<TensorDType> for $ty {
             type Error = CoreError;
-            fn try_from(dtype: TensorDType) -> Result<Self, Self::Error> {
-                Self::from_tensor_dtype(dtype)
-            }
+            fn try_from(dtype: TensorDType) -> Result<Self, Self::Error> { Self::from_tensor_dtype(dtype) }
         }
-
         impl From<$ty> for TensorDType {
-            fn from(quant: $ty) -> Self {
-                quant.to_tensor_dtype()
-            }
+            fn from(quant: $ty) -> Self { quant.to_tensor_dtype() }
         }
     };
 }
@@ -140,43 +305,12 @@ pub enum WeightQuant {
     Nvfp4G16,
 }
 
-impl WeightQuant {
-    /// Packed quantized weight payload size in bytes for `[out_features, in_features]`.
-    #[inline]
-    #[must_use]
-    pub const fn qweight_bytes(self, out_features: usize, in_features: usize) -> usize {
-        match self {
-            Self::F16 => out_features * in_features * 2,
-            Self::W4A16G128 => W4A16G128Spec::qweight_u32_count(out_features, in_features) * 4,
-            Self::W4A16G32Asym => W4A16G32AsymSpec::qweight_bytes(out_features, in_features),
-            Self::Q8G128 => Q8G128Spec::qweight_u32_count(out_features, in_features) * 4,
-            Self::Nvfp4G16 => Nvfp4G16Spec::qweight_u32_count(out_features, in_features) * 4,
-        }
-    }
-
-    /// Group scale payload size in bytes for `[out_features, in_features]`.
-    #[inline]
-    #[must_use]
-    pub const fn scale_bytes(self, out_features: usize, in_features: usize) -> usize {
-        match self {
-            Self::F16 => 0,
-            Self::W4A16G128 => W4A16G128Spec::scale_f16_count(out_features, in_features) * 2,
-            Self::W4A16G32Asym => W4A16G32AsymSpec::scale_min_bytes(out_features, in_features),
-            Self::Q8G128 => Q8G128Spec::scale_f16_count(out_features, in_features) * 2,
-            Self::Nvfp4G16 => Nvfp4G16Spec::scale_u8_count(out_features, in_features),
-        }
-    }
-}
-
-impl_quant_conversions!(WeightQuant, "linear weight", "F16, W4A16G128, W4A16G32Asym, Q8_0, or Nvfp4G16", {
-    F16 => (F16, "f16"),
-    W4A16G128 => (W4A16G128, "w4a16_g128"),
-    W4A16G32Asym => (W4A16G32Asym, "w4a16_g32_asym"),
-    Q8G128 => (Q8_0, "q8_g128"),
-    Nvfp4G16 => (Nvfp4G16, "nvfp4_g16"),
+impl_quant_spec_delegates!(WeightQuant, "linear weight", "F16, W4A16G128, W4A16G32Asym, Q8_0, or Nvfp4G16", {
+    F16 => (F16, F16), W4A16G128 => (W4A16G128, W4A16_G128), W4A16G32Asym => (W4A16G32Asym, W4A16_G32_ASYM),
+    Q8G128 => (Q8_0, Q8_G128), Nvfp4G16 => (Nvfp4G16, NVFP4_G16),
 });
 
-/// Routed MoE expert quantization format across all engines (`W3A16G64`, `W4A16G128`, `W4A16G32Asym`, `Nvfp4G16`, `Mxfp4G32`).
+/// Routed MoE expert quantization format across all engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ExpertQuant {
     /// 3-bit asymmetric group-64 (`W3A16_G64`).
@@ -193,83 +327,96 @@ pub enum ExpertQuant {
 }
 
 impl ExpertQuant {
-    /// Packed qweight size in `u32` words for `[out_features, in_features]`.
+    /// Packed qweight size in `u32` words for `[n, k]`.
     #[inline]
     #[must_use]
-    pub const fn qweight_u32_count(self, out_features: usize, in_features: usize) -> usize {
-        match self {
-            Self::W3A16G64 => W3A16G64Spec::qweights_bytes(out_features, in_features) / 4,
-            Self::W4A16G128 => W4A16G128Spec::qweight_u32_count(out_features, in_features),
-            Self::W4A16G32Asym => W4A16G32AsymSpec::qweight_u32_count(out_features, in_features),
-            Self::Nvfp4G16 => Nvfp4G16Spec::qweight_u32_count(out_features, in_features),
-            Self::Mxfp4G32 => Mxfp4G32Spec::qweight_u32_count(out_features, in_features),
-        }
-    }
-
-    /// Packed qweight payload size in bytes for `[out_features, in_features]`.
-    #[inline]
-    #[must_use]
-    pub const fn qweight_bytes(self, out_features: usize, in_features: usize) -> usize {
-        self.qweight_u32_count(out_features, in_features) * 4
-    }
-
-    /// Group scale payload size in bytes for `[out_features, in_features]`.
-    #[inline]
-    #[must_use]
-    pub const fn scale_bytes(self, out_features: usize, in_features: usize) -> usize {
-        match self {
-            Self::W3A16G64 => W3A16G64Spec::scales_bytes(out_features, in_features),
-            Self::W4A16G128 => W4A16G128Spec::scale_f16_count(out_features, in_features) * 2,
-            Self::W4A16G32Asym => W4A16G32AsymSpec::scale_min_bytes(out_features, in_features),
-            Self::Nvfp4G16 => Nvfp4G16Spec::scale_u8_count(out_features, in_features),
-            Self::Mxfp4G32 => Mxfp4G32Spec::scale_u8_count(out_features, in_features),
-        }
+    pub const fn qweight_u32_count(self, n: usize, k: usize) -> usize {
+        self.spec().qweight_u32_count(n, k)
     }
 }
 
-impl_quant_conversions!(ExpertQuant, "MoE expert", "W3A16G64, W4A16G128, W4A16G32Asym, Nvfp4G16, or Mxfp4G32", {
-    W3A16G64 => (W3A16G64, "w3a16_g64"),
-    W4A16G128 => (W4A16G128, "w4a16_g128"),
-    W4A16G32Asym => (W4A16G32Asym, "w4a16_g32_asym"),
-    Nvfp4G16 => (Nvfp4G16, "nvfp4_g16"),
-    Mxfp4G32 => (Mxfp4G32, "mxfp4_g32"),
+impl_quant_spec_delegates!(ExpertQuant, "MoE expert", "W3A16G64, W4A16G128, W4A16G32Asym, Nvfp4G16, or Mxfp4G32", {
+    W3A16G64 => (W3A16G64, W3A16_G64), W4A16G128 => (W4A16G128, W4A16_G128),
+    W4A16G32Asym => (W4A16G32Asym, W4A16_G32_ASYM), Nvfp4G16 => (Nvfp4G16, NVFP4_G16),
+    Mxfp4G32 => (Mxfp4G32, MXFP4_G32),
+});
+
+/// Quantized tiled weight format supported by CPU dense and cold-MoE kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MoeWeightFormat {
+    /// 4-bit symmetric per-group-128 tiled layout (`W4A16_G128`).
+    W4A16G128,
+    /// 4-bit asymmetric unsigned per-group-32 tiled layout (`W4A16_G32_ASYM`).
+    W4A16G32Asym,
+    /// 3-bit 2+1 split-plane per-group-64 tiled layout (`W3A16_G64`).
+    W3A16G64,
+    /// 8-bit symmetric per-group-128 tiled layout (`Q8_0_G128`).
+    Q8G128,
+    /// 4-bit E2M1 + per-32 `UE8M0` scales tiled layout (`MXFP4_G32`).
+    Mxfp4G32,
+    /// 4-bit E2M1 + per-16 `FP8_E4M3FN` scales + FP32 global scale tiled layout (`NVFP4_G16`).
+    Nvfp4G16,
+}
+
+macro_rules! delegate_moe_spec {
+    ($(#[doc = $d:literal] $m:ident($($a:ident : $t:ty),*) -> $r:ty => .$f:ident $(($($ca:ident),*))?;)+) => {
+        impl MoeWeightFormat {
+            $(#[doc = $d] #[inline] #[must_use] pub const fn $m(self, $($a: $t),*) -> $r { self.spec().$f $(($($ca),*))? })+
+        }
+    };
+}
+
+delegate_moe_spec! {
+    #[doc = "Group size along `K`."] group_size() -> usize => .group_size;
+    #[doc = "Precomputed per-group activation sum multiplier."] bias_scale() -> f32 => .bias_scale;
+    #[doc = "`u32` words per `(n_tile, k_group)`."] u32_per_tile_group() -> usize => .u32_per_tile_group;
+    #[doc = "Per-`N`-tile `u32` stride in `qweight`."] qweight_tile_u32_stride(k: usize) -> usize => .qweight_tile_u32_stride(k);
+    #[doc = "Per-`N`-tile `u16` (`f16`) stride in `scales`."] scale_tile_f16_stride(k: usize) -> usize => .scale_tile_f16_stride(k);
+    #[doc = "Required `u32` word count for `[n, k]` weights."] qweight_u32_count(n: usize, k: usize) -> usize => .qweight_u32_count(n, k);
+    #[doc = "Required `u16` FP16 scale count (`0` for `u8`-scale formats)."] scale_f16_count(n: usize, k: usize) -> usize => .scale_f16_count(n, k);
+    #[doc = "Required scale payload size in bytes for `[n, k]` weights."] scale_byte_count(n: usize, k: usize) -> usize => .scale_bytes(n, k);
+}
+
+impl MoeWeightFormat {
+    /// Validates `(n, k)` against the format's tiling and group-size constraints.
+    pub fn validate_shape(self, n: usize, k: usize) -> Result<(), CoreError> {
+        self.spec().validate_shape(n, k)
+    }
+}
+
+impl_quant_spec_delegates!(MoeWeightFormat, "quantized weight", "W4A16G128, W4A16G32Asym, W3A16G64, Q8_0, Mxfp4G32, or Nvfp4G16", {
+    W4A16G128 => (W4A16G128, W4A16_G128), W4A16G32Asym => (W4A16G32Asym, W4A16_G32_ASYM),
+    W3A16G64 => (W3A16G64, W3A16_G64), Q8G128 => (Q8_0, Q8_G128),
+    Mxfp4G32 => (Mxfp4G32, MXFP4_G32), Nvfp4G16 => (Nvfp4G16, NVFP4_G16),
 });
 
 /// Vendor-agnostic semantic memory access class for GPU buffer allocation and cache residency.
-///
-/// Backends translate each variant into platform-specific page attributes, cache policies,
-/// and virtual-address alignment (such as Intel DG2 `PAT_INDEX`/MOCS and 2 MiB huge pages)
-/// without exposing vendor constants in `xedeek-core`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MemoryClass {
-    /// Large read-mostly weight tensors streamed once per token (eligible for L3 bypass
-    /// and huge-page alignment so cold weights do not evict hot state from on-chip cache).
+    /// Large read-mostly weight tensors streamed once per token (L3 bypass / huge-page eligible).
     StreamingWeight,
     /// Persistent hot device state (KV cache, residual stream, recurrent state) kept L3-resident.
     #[default]
     L3ResidentState,
     /// Ephemeral per-step activation scratch reused across adjacent layers in L3.
     L3ResidentScratch,
-    /// Coherent host-visible system RAM shared between CPU and GPU (rings, fences, staging,
-    /// or zero-copy `USERPTR` buffers).
+    /// Coherent host-visible system RAM shared between CPU and GPU.
     HostShared,
 }
 
 impl MemoryClass {
-    /// Returns `true` when buffers of this class reside in discrete device memory rather than host RAM.
+    /// True when buffers reside in discrete device memory rather than host RAM.
     #[inline]
     #[must_use]
     pub const fn is_device_local(self) -> bool {
         !matches!(self, Self::HostShared)
     }
-
-    /// Returns `true` when buffers of this class are expected to stay resident in on-chip GPU L3 cache.
+    /// True when buffers should stay resident in on-chip GPU L3 cache.
     #[inline]
     #[must_use]
     pub const fn prefers_l3_residency(self) -> bool {
         matches!(self, Self::L3ResidentState | Self::L3ResidentScratch)
     }
-
     /// Short telemetry label for this semantic memory class.
     #[inline]
     #[must_use]
@@ -285,28 +432,83 @@ impl MemoryClass {
 
 #[cfg(test)]
 mod tests {
-    use super::MemoryClass;
+    use super::*;
+
+    fn check_mc(c: MemoryClass, dev: bool, l3: bool, lbl: &str) {
+        assert_eq!(
+            (c.is_device_local(), c.prefers_l3_residency(), c.label()),
+            (dev, l3, lbl)
+        );
+    }
 
     #[test]
     fn memory_class_semantics_are_vendor_agnostic_and_consistent() {
-        assert_eq!(MemoryClass::default(), MemoryClass::L3ResidentState);
-        assert!(MemoryClass::StreamingWeight.is_device_local());
-        assert!(!MemoryClass::StreamingWeight.prefers_l3_residency());
-        assert_eq!(MemoryClass::StreamingWeight.label(), "streaming_weight");
+        use MemoryClass::*;
+        assert_eq!(MemoryClass::default(), L3ResidentState);
+        check_mc(StreamingWeight, true, false, "streaming_weight");
+        check_mc(L3ResidentState, true, true, "l3_resident_state");
+        check_mc(L3ResidentScratch, true, true, "l3_resident_scratch");
+        check_mc(HostShared, false, false, "host_shared");
+    }
 
-        assert!(MemoryClass::L3ResidentState.is_device_local());
-        assert!(MemoryClass::L3ResidentState.prefers_l3_residency());
-        assert_eq!(MemoryClass::L3ResidentState.label(), "l3_resident_state");
-
-        assert!(MemoryClass::L3ResidentScratch.is_device_local());
-        assert!(MemoryClass::L3ResidentScratch.prefers_l3_residency());
+    #[test]
+    fn quant_spec_matches_all_canonical_layout_specs() {
+        use MoeWeightFormat as M;
+        let (n, k) = (64usize, 256usize);
+        assert_eq!(WeightQuant::F16.qweight_bytes(n, k), n * k * 2);
+        assert_eq!(WeightQuant::F16.scale_bytes(n, k), 0);
+        assert_eq!(WeightQuant::W4A16G128.spec(), ExpertQuant::W4A16G128.spec());
         assert_eq!(
-            MemoryClass::L3ResidentScratch.label(),
-            "l3_resident_scratch"
+            M::W4A16G128.qweight_u32_count(n, k),
+            W4::qweight_u32_count(n, k)
         );
-
-        assert!(!MemoryClass::HostShared.is_device_local());
-        assert!(!MemoryClass::HostShared.prefers_l3_residency());
-        assert_eq!(MemoryClass::HostShared.label(), "host_shared");
+        assert_eq!(
+            M::W4A16G128.scale_f16_count(n, k),
+            W4::scale_f16_count(n, k)
+        );
+        assert_eq!(
+            M::W4A16G32Asym.qweight_u32_count(32, 96),
+            W4A::qweight_u32_count(32, 96)
+        );
+        assert_eq!(
+            M::W4A16G32Asym.scale_bytes(32, 96),
+            W4A::scale_min_bytes(32, 96)
+        );
+        assert!(M::W4A16G32Asym.validate_shape(32, 96).is_ok());
+        assert_eq!(
+            M::W3A16G64.qweight_u32_count(n, k),
+            W3::qweights_u32_count(n, k)
+        );
+        assert_eq!(M::W3A16G64.scale_bytes(n, k), W3::scales_bytes(n, k));
+        assert_eq!(
+            M::Q8G128.qweight_u32_count(n, k),
+            Q8::qweight_u32_count(n, k)
+        );
+        assert_eq!(
+            M::Mxfp4G32.qweight_u32_count(n, k),
+            Mxfp4::qweight_u32_count(n, k)
+        );
+        assert_eq!(
+            M::Mxfp4G32.scale_byte_count(n, k),
+            Mxfp4::scale_u8_count(n, k)
+        );
+        assert_eq!(
+            M::Nvfp4G16.qweight_u32_count(n, k),
+            Nvfp4::qweight_u32_count(n, k)
+        );
+        assert_eq!(
+            M::Nvfp4G16.scale_byte_count(n, k),
+            Nvfp4::scale_u8_count(n, k)
+        );
+        const {
+            assert!(
+                QuantSpec::NVFP4_G16.has_global_scale && !QuantSpec::MXFP4_G32.has_global_scale
+            );
+        }
+        assert_eq!(
+            TensorDType::Mxfp4G32.quant_spec(),
+            Some(QuantSpec::MXFP4_G32)
+        );
+        assert_eq!(TensorDType::F32.quant_spec(), None);
     }
 }

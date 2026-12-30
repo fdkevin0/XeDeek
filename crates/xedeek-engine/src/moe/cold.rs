@@ -1042,7 +1042,7 @@ mod tests {
     };
     use crate::causal_target::{ExpertByteLens, ExpertQuant};
     use crate::EngineError;
-    use xedeek_cpu::{CpuExpertView, CpuMoeEngine, CpuMoeIsa, MoeWeightFormat};
+    use xedeek_cpu::{CpuExpertView, CpuIsa, CpuMoeEngine, MoeWeightFormat};
 
     struct TestCpuSource {
         gu_qw: Vec<u32>,
@@ -1071,7 +1071,7 @@ mod tests {
 
     #[test]
     fn last_of_128_cold_groups_contributes_to_the_last_token() {
-        let engine = CpuMoeEngine::with_isa(1, CpuMoeIsa::Scalar);
+        let engine = CpuMoeEngine::with_isa(1, CpuIsa::Scalar);
         let q = ExpertQuant::W4A16G128;
         let lens = ExpertByteLens::compute(q, q, 128, 128);
         let spec = ColdMoeSpec {

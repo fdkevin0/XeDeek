@@ -1188,7 +1188,7 @@ mod tests {
 
     use bytemuck::cast_slice;
     use half::f16;
-    use xedeek_cpu::{CpuMoeEngine, CpuMoeIsa, Mxfp4Relu2ExpertView, Mxfp4Relu2Group};
+    use xedeek_cpu::{CpuIsa, CpuMoeEngine, Mxfp4Relu2ExpertView, Mxfp4Relu2Group};
     use xedeek_gpu::{
         resolve_kernels_path, resolve_pack_path, KernelCatalog, RecordingComputeSink, ZebinPack,
     };
@@ -1316,7 +1316,7 @@ mod tests {
                 vram_y: init_y,
                 bank_busy: [false, false],
                 trace: Vec::new(),
-                cpu: CpuMoeEngine::with_isa(1, CpuMoeIsa::Scalar),
+                cpu: CpuMoeEngine::with_isa(1, CpuIsa::Scalar),
             }
         }
 
@@ -1581,7 +1581,7 @@ mod tests {
         x_f16: &[u16],
         prior_y: Option<&[u16]>,
     ) -> Vec<u16> {
-        let cpu = CpuMoeEngine::with_isa(1, CpuMoeIsa::Scalar);
+        let cpu = CpuMoeEngine::with_isa(1, CpuIsa::Scalar);
         let src = HostColdLayerSource::new(host, lens, &[], &[]);
         let mut y = vec![0u16; m * spec.hidden];
         if let Some(p) = PreparedColdPrefill::build(
@@ -1681,7 +1681,7 @@ mod tests {
             )
             .unwrap();
         }
-        let cpu = CpuMoeEngine::with_isa(1, CpuMoeIsa::Scalar);
+        let cpu = CpuMoeEngine::with_isa(1, CpuIsa::Scalar);
         let src = HostColdLayerSource::new(&host, lens, &[], &[]);
         let cpu_groups: Vec<_> = cpu_tail
             .iter()

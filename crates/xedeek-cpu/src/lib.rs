@@ -25,7 +25,10 @@ pub(crate) use kernels::{
     kernel_skeleton, mxfp4_relu2, nvfp4_avx512, q8_avx512, w3a16_avx512, w4a16_avx512,
 };
 
-pub use dense::{rms_norm_f32, rms_norm_rows_f16, DenseGateUpView, DenseMatrixView};
+pub use dense::{
+    rms_norm_f32, rms_norm_rows_f16, Borrowed, Owned, QuantGateUp, QuantMatrix, QuantScales,
+    QuantStorage,
+};
 pub use kv_flash::{
     merge_flash_lse, quantize_kv_head_token, ColdKvFlashResult, KvPageSelection, PagedKvPagesView,
     KV_FLASH_MAX_HEAD_DIM, KV_FLASH_PAGE_TOKENS,
@@ -34,7 +37,7 @@ pub use kv_flash::{
 pub use sgemm_avx512::{
     sgemm_nn_rowmajor, sgemm_nn_scalar, sgemm_nt_packed, sgemm_nt_rowmajor,
     sgemm_nt_rowmajor_scalar, sgemm_nt_scalar, PackedSgemmWeights, SgemmAccum, SgemmEpilogue,
-    SgemmIsa, SGEMM_MC, SGEMM_PANEL_NR,
+    SGEMM_MC, SGEMM_PANEL_NR,
 };
 
 pub use doctor_probe::{
@@ -45,10 +48,7 @@ pub use engine::CpuMoeEngine;
 pub use error::CpuMoeError;
 pub use simd_util::{convert_f32_to_f16, prepare_x_bias_from_f32, prepare_x_f32, sum_u64_stream};
 pub use types::{
-    cpu_moe_isa_policy, cpu_supports_avx2_moe, cpu_supports_avx512_bf16_moe,
-    cpu_supports_avx512_bf16_vbmi_moe, cpu_supports_avx512_moe, cpu_supports_avx512_vbmi_moe,
-    resolve_cpu_moe_isa, resolve_cpu_moe_isa_for, resolve_isa_choice, resolve_isa_choice_with_bf16,
-    set_cpu_moe_isa_policy, CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView,
-    CpuIsaChoice, CpuMoeIsa, CpuMoeIsaPolicy, MoeWeightFormat, Mxfp4Relu2ExpertView,
-    Mxfp4Relu2Group, Nvfp4ExpertGroup, Nvfp4ExpertView,
+    cpu_moe_isa_policy, resolve_cpu_moe_isa_for, set_cpu_moe_isa_policy, CpuExpertBatchGroup,
+    CpuExpertPrefillGroup, CpuExpertView, CpuIsa, CpuIsaChoice, CpuMoeIsaPolicy, MoeWeightFormat,
+    Mxfp4Relu2ExpertView, Mxfp4Relu2Group, Nvfp4ExpertGroup, Nvfp4ExpertView, QuantSpec, ScaleKind,
 };

@@ -1,4 +1,4 @@
-//! Shared scratch buffers, synchronization primitives, and argument validation for `xedeek-cpu-moe`.
+//! Shared scratch buffers, synchronization primitives, and argument validation for `xedeek-cpu`.
 
 use std::sync::atomic::AtomicUsize;
 
@@ -170,9 +170,15 @@ pub(crate) fn validate_common(
     hidden: usize,
     inter: usize,
 ) -> Result<(), CpuMoeError> {
-    if gu_fmt == MoeWeightFormat::Nvfp4G16 || dn_fmt == MoeWeightFormat::Nvfp4G16 {
+    if matches!(
+        gu_fmt,
+        MoeWeightFormat::Mxfp4G32 | MoeWeightFormat::Nvfp4G16
+    ) || matches!(
+        dn_fmt,
+        MoeWeightFormat::Mxfp4G32 | MoeWeightFormat::Nvfp4G16
+    ) {
         return Err(CpuMoeError::InvalidArgument(
-            "use eval_nvfp4_* entrypoints for NVFP4_G16 experts",
+            "use eval_mxfp4_relu2_* / eval_nvfp4_* entrypoints for FP4 experts",
         ));
     }
     let two_inter = inter

@@ -1,4 +1,4 @@
-//! Parity and unit tests for `xedeek-cpu-moe`.
+//! Parity and unit tests for `xedeek-cpu`.
 
 use std::fs::File;
 use std::io::Write;
@@ -13,8 +13,8 @@ use xedeek_core::quant::w4a16::{quantize_pack_w4a16_g128, ref_gemm_w4a16_g128};
 use xedeek_core::quant::w4a16_g32_asym::{quantize_pack_w4a16_g32_asym, ref_gemm_w4a16_g32_asym};
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 use xedeek_cpu::{
-    CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuMoeEngine, CpuMoeError,
-    CpuMoeIsa, MoeWeightFormat,
+    CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuIsa, CpuMoeEngine, CpuMoeError,
+    MoeWeightFormat,
 };
 use xedeek_sys::mmap::merge_page_ranges_with_len;
 use xedeek_sys::{
@@ -87,7 +87,9 @@ fn quantize_matrix(fmt: MoeWeightFormat, w: &[f32], n: usize, k: usize) -> (Vec<
         MoeWeightFormat::W4A16G128 => quantize_pack_w4a16_g128(w, n, k).unwrap(),
         MoeWeightFormat::W4A16G32Asym => quantize_pack_w4a16_g32_asym(w, n, k).unwrap(),
         MoeWeightFormat::Q8G128 => quantize_pack_q8_g128(w, n, k).unwrap(),
-        MoeWeightFormat::Nvfp4G16 => unreachable!("NVFP4 uses u8 scales"),
+        MoeWeightFormat::Mxfp4G32 | MoeWeightFormat::Nvfp4G16 => {
+            unreachable!("FP4 uses u8 scales")
+        }
     }
 }
 
@@ -131,7 +133,9 @@ fn ref_linear_m1(
         MoeWeightFormat::W4A16G128 => ref_gemm_w4a16_g128(x, qw, sc, 1, n, k).unwrap(),
         MoeWeightFormat::W4A16G32Asym => ref_gemm_w4a16_g32_asym(x, qw, sc, 1, n, k).unwrap(),
         MoeWeightFormat::Q8G128 => ref_gemm_q8_g128(x, qw, sc, 1, n, k).unwrap(),
-        MoeWeightFormat::Nvfp4G16 => unreachable!("NVFP4 uses u8 scales"),
+        MoeWeightFormat::Mxfp4G32 | MoeWeightFormat::Nvfp4G16 => {
+            unreachable!("FP4 uses u8 scales")
+        }
     }
 }
 
@@ -202,7 +206,7 @@ fn make_batch_groups<'a>(
         .collect()
 }
 
-fn assert_decode_rows(isa: CpuMoeIsa, gu: MoeWeightFormat, dn: MoeWeightFormat, seed: u64) {
+fn assert_decode_rows(isa: CpuIsa, gu: MoeWeightFormat, dn: MoeWeightFormat, seed: u64) {
     const H: usize = 256;
     const I: usize = 128;
     let mut rng = Rng(seed);
@@ -250,18 +254,18 @@ fn assert_decode_rows(isa: CpuMoeIsa, gu: MoeWeightFormat, dn: MoeWeightFormat, 
 fn verify_rows_match_decode_when_drafts_share_experts() {
     use MoeWeightFormat::{W4A16G32Asym as W4G32, W3A16G64 as W3, W4A16G128 as W4};
     let _gate = BENCH_GATE.read().unwrap();
-    assert_decode_rows(CpuMoeIsa::Avx512Bf16, W4, W4, 32);
-    assert_decode_rows(CpuMoeIsa::Avx512Bf16, W3, W3, 38);
-    assert_decode_rows(CpuMoeIsa::Avx512Bf16, W3, W4, 32);
-    assert_decode_rows(CpuMoeIsa::Avx512Bf16, W4G32, W4G32, 32);
-    assert_decode_rows(CpuMoeIsa::Avx512, W4, W4, 32);
-    assert_decode_rows(CpuMoeIsa::Avx512, W3, W3, 38);
-    assert_decode_rows(CpuMoeIsa::Avx512, W3, W4, 32);
-    assert_decode_rows(CpuMoeIsa::Avx2, W3, W4, 61);
-    assert_decode_rows(CpuMoeIsa::Scalar, W3, W4, 42);
-    assert_decode_rows(CpuMoeIsa::Avx512, W4G32, W4G32, 32);
-    assert_decode_rows(CpuMoeIsa::Avx2, W4G32, W4G32, 61);
-    assert_decode_rows(CpuMoeIsa::Scalar, W4G32, W4G32, 42);
+    assert_decode_rows(CpuIsa::Avx512Bf16, W4, W4, 32);
+    assert_decode_rows(CpuIsa::Avx512Bf16, W3, W3, 38);
+    assert_decode_rows(CpuIsa::Avx512Bf16, W3, W4, 32);
+    assert_decode_rows(CpuIsa::Avx512Bf16, W4G32, W4G32, 32);
+    assert_decode_rows(CpuIsa::Avx512, W4, W4, 32);
+    assert_decode_rows(CpuIsa::Avx512, W3, W3, 38);
+    assert_decode_rows(CpuIsa::Avx512, W3, W4, 32);
+    assert_decode_rows(CpuIsa::Avx2, W3, W4, 61);
+    assert_decode_rows(CpuIsa::Scalar, W3, W4, 42);
+    assert_decode_rows(CpuIsa::Avx512, W4G32, W4G32, 32);
+    assert_decode_rows(CpuIsa::Avx2, W4G32, W4G32, 61);
+    assert_decode_rows(CpuIsa::Scalar, W4G32, W4G32, 42);
 }
 
 #[test]
@@ -287,12 +291,12 @@ fn prefill_preserves_prompt_rounding_for_shared_experts() {
         // Using the decode reduction for AVX2 or AVX-512 yields 0x253c.
         y[2 * H + 16]
     };
-    assert_eq!(prefill(CpuMoeIsa::Avx512), 0x253d);
-    assert_eq!(prefill(CpuMoeIsa::Avx2), 0x253d);
+    assert_eq!(prefill(CpuIsa::Avx512), 0x253d);
+    assert_eq!(prefill(CpuIsa::Avx2), 0x253d);
 }
 
-fn min_cosine_sim_for(isa: CpuMoeIsa) -> f64 {
-    if isa == CpuMoeIsa::Avx512Bf16 {
+fn min_cosine_sim_for(isa: CpuIsa) -> f64 {
+    if isa == CpuIsa::Avx512Bf16 {
         0.99998
     } else {
         0.999999
@@ -467,18 +471,18 @@ fn run_w4a16_g32_asym_isa_equivalence() {
     ref_expert_accum((fmt, fmt), &x_m1, &experts[0], wts[0], (H, I), &mut ref_m1);
     ref_expert_accum((fmt, fmt), &x_m1, &experts[1], wts[1], (H, I), &mut ref_m1);
 
-    let eval_u16 = |isa: CpuMoeIsa, threads: usize| -> Vec<u16> {
+    let eval_u16 = |isa: CpuIsa, threads: usize| -> Vec<u16> {
         let mut y_f16 = vec![0u16; H];
         CpuMoeEngine::with_isa(threads, isa)
             .eval_cold_experts_f16(fmt, fmt, &x_m1, &views, &wts, H, I, &mut y_f16)
             .unwrap();
         y_f16
     };
-    let y_scalar = eval_u16(CpuMoeIsa::Scalar, 1);
-    let y_avx2_1t = eval_u16(CpuMoeIsa::Avx2, 1);
-    let y_avx2_4t = eval_u16(CpuMoeIsa::Avx2, 4);
-    let y_avx512_1t = eval_u16(CpuMoeIsa::Avx512, 1);
-    let y_avx512_6t = eval_u16(CpuMoeIsa::Avx512, 6);
+    let y_scalar = eval_u16(CpuIsa::Scalar, 1);
+    let y_avx2_1t = eval_u16(CpuIsa::Avx2, 1);
+    let y_avx2_4t = eval_u16(CpuIsa::Avx2, 4);
+    let y_avx512_1t = eval_u16(CpuIsa::Avx512, 1);
+    let y_avx512_6t = eval_u16(CpuIsa::Avx512, 6);
 
     assert_eq!(y_avx2_4t, y_avx2_1t);
     assert_eq!(y_avx512_6t, y_avx512_1t);
@@ -587,7 +591,7 @@ fn prewarm_readiness_and_inference_guard_yielding() {
     let _ = std::fs::remove_file(&path);
 }
 
-fn check_fused_parity_for_isa(isa: CpuMoeIsa) {
+fn check_fused_parity_for_isa(isa: CpuIsa) {
     const H: usize = 2560;
     const I: usize = 640;
     let (gu_fmt, dn_fmt) = (MoeWeightFormat::W3A16G64, MoeWeightFormat::W4A16G128);
@@ -663,15 +667,15 @@ fn check_fused_parity_for_isa(isa: CpuMoeIsa) {
 }
 
 fn check_fused_parity_all_supported_isas() {
-    check_fused_parity_for_isa(CpuMoeIsa::Scalar);
-    if xedeek_cpu::cpu_supports_avx512_bf16_moe() {
-        check_fused_parity_for_isa(CpuMoeIsa::Avx512Bf16);
+    check_fused_parity_for_isa(CpuIsa::Scalar);
+    if CpuIsa::supports_avx512_bf16() {
+        check_fused_parity_for_isa(CpuIsa::Avx512Bf16);
     }
-    if xedeek_cpu::cpu_supports_avx512_moe() {
-        check_fused_parity_for_isa(CpuMoeIsa::Avx512);
+    if CpuIsa::supports_avx512() {
+        check_fused_parity_for_isa(CpuIsa::Avx512);
     }
-    if xedeek_cpu::cpu_supports_avx2_moe() {
-        check_fused_parity_for_isa(CpuMoeIsa::Avx2);
+    if CpuIsa::supports_avx2() {
+        check_fused_parity_for_isa(CpuIsa::Avx2);
     }
 }
 
@@ -771,8 +775,8 @@ fn assert_bf16_cnt1_to_4_boundary(fmt: MoeWeightFormat, h: usize, inter: usize, 
     let views = [expert.view()];
     let x_all = rng.f16_vec(4 * h);
     let wts = [0.65, 0.45, 0.55, 0.35, 0.0, 0.0, 0.0, 0.0];
-    let eng_scalar = CpuMoeEngine::with_isa(2, CpuMoeIsa::Scalar);
-    let eng_bf16 = CpuMoeEngine::with_isa(2, CpuMoeIsa::Avx512Bf16);
+    let eng_scalar = CpuMoeEngine::with_isa(2, CpuIsa::Scalar);
+    let eng_bf16 = CpuMoeEngine::with_isa(2, CpuIsa::Avx512Bf16);
     for cnt in 1usize..=4 {
         let groups = make_batch_groups(&views, &[cnt], [0, 1, 2, 3, 0, 0, 0, 0], wts);
         let (mut y_scalar, mut y_bf16) = (vec![0u16; cnt * h], vec![0u16; cnt * h]);

@@ -19,9 +19,9 @@ use xedeek_core::quant::w4a16::{quantize_pack_w4a16_g128, ref_gemm_w4a16_g128, W
 use xedeek_core::quant::w4a16_g32_asym::{quantize_pack_w4a16_g32_asym, ref_gemm_w4a16_g32_asym};
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 use xedeek_cpu::{
-    merge_flash_lse, quantize_kv_head_token, rms_norm_f32, rms_norm_rows_f16, CpuMoeEngine,
-    CpuMoeError, CpuMoeIsa, DenseGateUpView, DenseMatrixView, KvPageSelection, MoeWeightFormat,
-    PagedKvPagesView, KV_FLASH_PAGE_TOKENS,
+    merge_flash_lse, quantize_kv_head_token, rms_norm_f32, rms_norm_rows_f16, Borrowed, CpuIsa,
+    CpuMoeEngine, CpuMoeError, KvPageSelection, MoeWeightFormat, PagedKvPagesView, QuantGateUp,
+    QuantMatrix, QuantScales, KV_FLASH_PAGE_TOKENS,
 };
 
 struct DetGen(u64);
@@ -138,33 +138,44 @@ enum DenseMatBuf {
 }
 
 impl DenseMatBuf {
-    fn view(&self) -> DenseMatrixView<'_> {
+    fn view(&self) -> QuantMatrix<Borrowed<'_>> {
         match self {
-            Self::W4A16G128(qw, sc) => DenseMatrixView::W4A16G128 {
-                qweight: qw,
-                scales: sc,
-            },
-            Self::W4A16G32Asym(qw, sc) => DenseMatrixView::W4A16G32Asym {
-                qweight: qw,
-                scales: sc,
-            },
-            Self::W3A16G64(qw, sc) => DenseMatrixView::W3A16G64 {
-                qweight: qw,
-                scales: sc,
-            },
-            Self::Q8G128(qw, sc) => DenseMatrixView::Q8G128 {
-                qweight: qw,
-                scales: sc,
-            },
-            Self::Mxfp4G32(qw, sc) => DenseMatrixView::Mxfp4G32 {
-                qweight: qw,
-                scales: sc,
-            },
-            Self::Nvfp4G16(qw, sc, gs) => DenseMatrixView::Nvfp4G16 {
-                qweight: qw,
-                scales: sc,
-                global_scale: *gs,
-            },
+            Self::W4A16G128(qw, sc) => QuantMatrix::new(
+                MoeWeightFormat::W4A16G128,
+                qw.as_slice(),
+                QuantScales::F16(sc.as_slice()),
+                1.0,
+            ),
+            Self::W4A16G32Asym(qw, sc) => QuantMatrix::new(
+                MoeWeightFormat::W4A16G32Asym,
+                qw.as_slice(),
+                QuantScales::F16(sc.as_slice()),
+                1.0,
+            ),
+            Self::W3A16G64(qw, sc) => QuantMatrix::new(
+                MoeWeightFormat::W3A16G64,
+                qw.as_slice(),
+                QuantScales::F16(sc.as_slice()),
+                1.0,
+            ),
+            Self::Q8G128(qw, sc) => QuantMatrix::new(
+                MoeWeightFormat::Q8G128,
+                qw.as_slice(),
+                QuantScales::F16(sc.as_slice()),
+                1.0,
+            ),
+            Self::Mxfp4G32(qw, sc) => QuantMatrix::new(
+                MoeWeightFormat::Mxfp4G32,
+                qw.as_slice(),
+                QuantScales::U8(sc.as_slice()),
+                1.0,
+            ),
+            Self::Nvfp4G16(qw, sc, gs) => QuantMatrix::new(
+                MoeWeightFormat::Nvfp4G16,
+                qw.as_slice(),
+                QuantScales::U8(sc.as_slice()),
+                *gs,
+            ),
         }
     }
 
@@ -262,10 +273,10 @@ fn verify_dense_linear_all_six(n: usize, k: usize) -> usize {
     let mats = build_all_six_dense_mats(&mut gen, n, k);
     let x_all = gen.vec_f16(4 * k, 0.35);
     let isas = [
-        CpuMoeIsa::Scalar,
-        CpuMoeIsa::Avx2,
-        CpuMoeIsa::Avx512,
-        CpuMoeIsa::Avx512Bf16,
+        CpuIsa::Scalar,
+        CpuIsa::Avx2,
+        CpuIsa::Avx512,
+        CpuIsa::Avx512Bf16,
     ];
     let mut checked = 0usize;
     for isa in isas {
@@ -349,23 +360,29 @@ enum GateUpBuf {
 }
 
 impl GateUpBuf {
-    fn view(&self) -> DenseGateUpView<'_> {
+    fn view(&self) -> QuantGateUp<Borrowed<'_>> {
         match self {
-            Self::Standard(fmt, qw, sc) => DenseGateUpView::Standard {
-                fmt: *fmt,
-                qweight: qw,
-                scales: sc,
-            },
-            Self::Mxfp4(qw, sc) => DenseGateUpView::Mxfp4G32 {
-                qweight: qw,
-                scales: sc,
-            },
-            Self::Nvfp4(qw, sc, gs, us) => DenseGateUpView::Nvfp4G16 {
-                qweight: qw,
-                scales: sc,
-                gate_s2: *gs,
-                up_s2: *us,
-            },
+            Self::Standard(fmt, qw, sc) => QuantGateUp::new(
+                *fmt,
+                qw.as_slice(),
+                QuantScales::F16(sc.as_slice()),
+                1.0,
+                1.0,
+            ),
+            Self::Mxfp4(qw, sc) => QuantGateUp::new(
+                MoeWeightFormat::Mxfp4G32,
+                qw.as_slice(),
+                QuantScales::U8(sc.as_slice()),
+                1.0,
+                1.0,
+            ),
+            Self::Nvfp4(qw, sc, gs, us) => QuantGateUp::new(
+                MoeWeightFormat::Nvfp4G16,
+                qw.as_slice(),
+                QuantScales::U8(sc.as_slice()),
+                *gs,
+                *us,
+            ),
         }
     }
 
@@ -466,7 +483,7 @@ fn verify_dense_gate_up_swiglu(inter: usize, hidden: usize) -> usize {
     let cases = build_gate_up_cases(&mut gen, inter, hidden);
     let x_all = gen.vec_f16(3 * hidden, 1.4);
     let mut checked = 0usize;
-    for isa in [CpuMoeIsa::Scalar, CpuMoeIsa::Avx2, CpuMoeIsa::Avx512] {
+    for isa in [CpuIsa::Scalar, CpuIsa::Avx2, CpuIsa::Avx512] {
         std::thread::scope(|s| {
             s.spawn(|| {
                 let eng = CpuMoeEngine::with_isa(2, isa);
@@ -536,7 +553,7 @@ fn verify_rms_norm_all_isas() -> usize {
                     offset,
                 ));
             }
-            for isa in [CpuMoeIsa::Scalar, CpuMoeIsa::Avx2, CpuMoeIsa::Avx512] {
+            for isa in [CpuIsa::Scalar, CpuIsa::Avx2, CpuIsa::Avx512] {
                 let mut out_f32 = vec![0.0f32; dim];
                 rms_norm_f32(isa, &x_rows[..dim], &w, eps, offset, &mut out_f32).unwrap();
                 assert_cos_and_abs(
@@ -748,7 +765,7 @@ fn verify_cold_kv_flash_case(
     let mut checked = 0usize;
 
     for threads in [1usize, 6] {
-        for isa in [CpuMoeIsa::Scalar, CpuMoeIsa::Avx2, CpuMoeIsa::Avx512] {
+        for isa in [CpuIsa::Scalar, CpuIsa::Avx2, CpuIsa::Avx512] {
             std::thread::scope(|s| {
                 s.spawn(|| {
                     let eng = CpuMoeEngine::with_isa(threads, isa);
@@ -862,7 +879,7 @@ fn cold_kv_flash_empty_selection_and_error_guards() {
     let view = kv.view();
     let q = gen.vec_f32(4 * 128, 1.0);
     let scale = 1.0f32 / 128.0f32.sqrt();
-    let eng = CpuMoeEngine::with_isa(1, CpuMoeIsa::Avx512);
+    let eng = CpuMoeEngine::with_isa(1, CpuIsa::Avx512);
 
     let empty = eng
         .eval_cold_kv_flash_decode(&q, 4, scale, &view, &[])
@@ -1054,7 +1071,7 @@ fn measure_kv_flash_6p_ms(
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                let eng = CpuMoeEngine::with_isa(6, CpuMoeIsa::Avx512);
+                let eng = CpuMoeEngine::with_isa(6, CpuIsa::Avx512);
                 let mut o_out = vec![0.0f32; num_q_heads * kv.head_dim];
                 let mut lse_out = vec![0.0f32; num_q_heads];
                 for w in 0..2 {
@@ -1142,7 +1159,7 @@ fn repeat_tiles<T: Copy>(src: &[T], reps: usize) -> Vec<T> {
 
 fn measure_dense_6p_ms(
     pool: &[DenseMatBuf],
-    isa: CpuMoeIsa,
+    isa: CpuIsa,
     x_f16: &[u16],
     m: usize,
     n: usize,
@@ -1182,7 +1199,7 @@ fn measure_dense_6p_ms(
 fn build_cold_l3_dense_pools(
     n: usize,
     k: usize,
-) -> Vec<(&'static str, CpuMoeIsa, usize, Vec<DenseMatBuf>)> {
+) -> Vec<(&'static str, CpuIsa, usize, Vec<DenseMatBuf>)> {
     const TARGET_BYTES: usize = 192 * 1024 * 1024;
     let tmpl_n = 64usize;
     let reps = n / tmpl_n;
@@ -1211,9 +1228,9 @@ fn build_cold_l3_dense_pools(
         .collect();
 
     vec![
-        ("W4A16_G128", CpuMoeIsa::Avx512Bf16, w4_bytes, w4_pool),
-        ("Q8_0_G128", CpuMoeIsa::Avx512, q8_bytes, q8_pool),
-        ("NVFP4_G16", CpuMoeIsa::Avx512Bf16, nv_bytes, nv_pool),
+        ("W4A16_G128", CpuIsa::Avx512Bf16, w4_bytes, w4_pool),
+        ("Q8_0_G128", CpuIsa::Avx512, q8_bytes, q8_pool),
+        ("NVFP4_G16", CpuIsa::Avx512Bf16, nv_bytes, nv_pool),
     ]
 }
 

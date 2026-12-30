@@ -4,7 +4,7 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::dense::{
     eval_dense_gate_up_swiglu_f16_core, eval_dense_gate_up_swiglu_f32_core,
-    eval_dense_linear_f16_core, eval_dense_linear_f32_core, DenseGateUpView, DenseMatrixView,
+    eval_dense_linear_f16_core, eval_dense_linear_f32_core, Borrowed, QuantGateUp, QuantMatrix,
 };
 use crate::error::CpuMoeError;
 use crate::grouped::{eval_grouped_core, GroupList, GroupedEvalReq};
@@ -15,9 +15,8 @@ use crate::mxfp4_relu2::{eval_mxfp4_relu2_core, eval_mxfp4_relu2_single, Mxfp4Ev
 use crate::nvfp4_avx512::{eval_nvfp4_core, eval_nvfp4_single, Nvfp4EvalReq};
 use crate::scratch::{check_y_out_f16, ScratchBuffers};
 use crate::types::{
-    resolve_cpu_moe_isa, resolve_cpu_moe_isa_for, CpuExpertBatchGroup, CpuExpertPrefillGroup,
-    CpuExpertView, CpuMoeIsa, MoeWeightFormat, Mxfp4Relu2ExpertView, Mxfp4Relu2Group,
-    Nvfp4ExpertGroup, Nvfp4ExpertView,
+    resolve_cpu_moe_isa_for, CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuIsa,
+    MoeWeightFormat, Mxfp4Relu2ExpertView, Mxfp4Relu2Group, Nvfp4ExpertGroup, Nvfp4ExpertView,
 };
 use xedeek_sys::{pin_current_thread, SpinPool};
 
@@ -31,7 +30,7 @@ pub struct CpuMoeEngine {
     state: Mutex<EngineState>,
     num_threads: usize,
     cpu0: Option<usize>,
-    isa_override: Option<CpuMoeIsa>,
+    isa_override: Option<CpuIsa>,
 }
 
 impl std::fmt::Debug for CpuMoeEngine {
@@ -69,20 +68,20 @@ impl CpuMoeEngine {
     ///
     /// Panics if the OS refuses to spawn a worker thread. Prefer [`Self::try_with_isa`].
     #[must_use]
-    pub fn with_isa(num_threads: usize, isa: CpuMoeIsa) -> Self {
+    pub fn with_isa(num_threads: usize, isa: CpuIsa) -> Self {
         Self::try_with_isa(num_threads, isa).expect("failed to initialize CpuMoeEngine")
     }
 
     /// Fallible constructor creating an engine pinned to an explicit SIMD ISA backend.
     ///
     /// Unsupported ISAs are safely clamped to the highest ISA supported by the host CPU.
-    pub fn try_with_isa(num_threads: usize, isa: CpuMoeIsa) -> Result<Self, CpuMoeError> {
+    pub fn try_with_isa(num_threads: usize, isa: CpuIsa) -> Result<Self, CpuMoeError> {
         Self::try_new_inner(num_threads, Some(isa.clamp_to_supported()))
     }
 
     fn try_new_inner(
         num_threads: usize,
-        isa_override: Option<CpuMoeIsa>,
+        isa_override: Option<CpuIsa>,
     ) -> Result<Self, CpuMoeError> {
         let pool = SpinPool::try_new(num_threads)?;
         let actual_threads = pool.num_threads();
@@ -113,13 +112,13 @@ impl CpuMoeEngine {
 
     /// Currently resolved SIMD ISA backend.
     #[must_use]
-    pub fn active_isa(&self) -> CpuMoeIsa {
-        self.isa_override.unwrap_or_else(resolve_cpu_moe_isa)
+    pub fn active_isa(&self) -> CpuIsa {
+        self.isa_override.unwrap_or_else(CpuIsa::resolve_from_env)
     }
 
     /// Resolved SIMD ISA backend for a specific weight format (`W4A16_G128` vs `W3A16_G64`).
     #[must_use]
-    pub fn active_isa_for(&self, fmt: MoeWeightFormat) -> CpuMoeIsa {
+    pub fn active_isa_for(&self, fmt: MoeWeightFormat) -> CpuIsa {
         self.isa_override
             .unwrap_or_else(|| resolve_cpu_moe_isa_for(fmt))
     }
@@ -342,7 +341,7 @@ impl CpuMoeEngine {
     /// Evaluates a single-matrix quantized Dense linear projection `Y_f32[m, n] = X_f16[m, k] * W^T`.
     pub fn dense_linear_f32(
         &self,
-        w: DenseMatrixView<'_>,
+        w: QuantMatrix<Borrowed<'_>>,
         x_f16: &[u16],
         m: usize,
         n: usize,
@@ -365,7 +364,7 @@ impl CpuMoeEngine {
     /// Evaluates a single-matrix quantized Dense linear projection into IEEE-754 FP16 bits.
     pub fn dense_linear_f16(
         &self,
-        w: DenseMatrixView<'_>,
+        w: QuantMatrix<Borrowed<'_>>,
         x_f16: &[u16],
         m: usize,
         n: usize,
@@ -392,7 +391,7 @@ impl CpuMoeEngine {
     )]
     pub fn dense_gate_up_swiglu_f32(
         &self,
-        w: DenseGateUpView<'_>,
+        w: QuantGateUp<Borrowed<'_>>,
         x_f16: &[u16],
         m: usize,
         inter: usize,
@@ -421,7 +420,7 @@ impl CpuMoeEngine {
     )]
     pub fn dense_gate_up_swiglu_f16(
         &self,
-        w: DenseGateUpView<'_>,
+        w: QuantGateUp<Borrowed<'_>>,
         x_f16: &[u16],
         m: usize,
         inter: usize,

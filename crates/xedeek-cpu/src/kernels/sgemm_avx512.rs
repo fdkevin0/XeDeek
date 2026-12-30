@@ -14,6 +14,8 @@
 use std::cell::RefCell;
 use std::fmt;
 
+use xedeek_sys::CpuIsa;
+
 /// Packed weight panel width (`32` columns = 2 AVX-512 ZMM vectors = 4 AVX2 YMM vectors).
 pub const SGEMM_PANEL_NR: usize = 32;
 /// Cache-blocking row tile (`MC = 48` = 4 x 12 AVX-512 micro-rows = 8 x 6 AVX2 micro-rows).
@@ -45,56 +47,6 @@ pub enum SgemmEpilogue {
     /// Fused PyTorch tanh-approximation GELU:
     /// `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
     GeluTanh,
-}
-
-/// Runtime-dispatched SIMD ISA for FP32 SGEMM kernels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SgemmIsa {
-    /// Portable scalar reference implementation.
-    Scalar,
-    /// x86-64 AVX2 + FMA (`6x16` micro-kernel).
-    Avx2,
-    /// x86-64 AVX-512F + FMA (`12x32` micro-kernel).
-    Avx512,
-}
-
-impl SgemmIsa {
-    /// Detects the highest FP32 SGEMM ISA supported by the current host CPU.
-    #[must_use]
-    pub fn detect() -> Self {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("fma") {
-                return Self::Avx512;
-            }
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-                return Self::Avx2;
-            }
-        }
-        Self::Scalar
-    }
-
-    /// Clamps `self` to what the host CPU actually supports so unsafe dispatch stays sound.
-    #[must_use]
-    pub fn clamp_to_supported(self) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        {
-            match self {
-                Self::Avx512
-                    if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("fma") =>
-                {
-                    return Self::Avx512;
-                }
-                Self::Avx512 | Self::Avx2
-                    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") =>
-                {
-                    return Self::Avx2;
-                }
-                _ => {}
-            }
-        }
-        Self::Scalar
-    }
 }
 
 /// Pre-packed FP32 weight matrix in `[num_panels, K, 32]` layout for [`sgemm_nt_packed`].
@@ -225,16 +177,7 @@ pub fn sgemm_nt_packed(
     epilogue: SgemmEpilogue,
     out: &mut [f32],
 ) {
-    sgemm_nt_packed_isa(
-        SgemmIsa::detect(),
-        a,
-        b_packed,
-        m,
-        bias,
-        accum,
-        epilogue,
-        out,
-    );
+    sgemm_nt_packed_isa(CpuIsa::detect(), a, b_packed, m, bias, accum, epilogue, out);
 }
 
 /// Computes `out[M, N] = [out +] epilogue(A[M, K] * B_packed^T + bias)` using an explicit ISA
@@ -244,7 +187,7 @@ pub fn sgemm_nt_packed(
     reason = "Explicit ISA dispatch hook for parity tests"
 )]
 pub fn sgemm_nt_packed_isa(
-    isa: SgemmIsa,
+    isa: CpuIsa,
     a: &[f32],
     b_packed: &PackedSgemmWeights,
     m: usize,
@@ -274,13 +217,15 @@ pub fn sgemm_nt_packed_isa(
         return;
     }
     match isa.clamp_to_supported() {
-        SgemmIsa::Scalar => sgemm_nt_packed_scalar_impl(a, b_packed, m, cfg, out),
+        CpuIsa::Scalar => sgemm_nt_packed_scalar_impl(a, b_packed, m, cfg, out),
         #[cfg(target_arch = "x86_64")]
-        SgemmIsa::Avx512 => sgemm_nt_packed_simd(a, b_packed, m, cfg, out, true),
+        CpuIsa::Avx512Bf16 | CpuIsa::Avx512 => sgemm_nt_packed_simd(a, b_packed, m, cfg, out, true),
         #[cfg(target_arch = "x86_64")]
-        SgemmIsa::Avx2 => sgemm_nt_packed_simd(a, b_packed, m, cfg, out, false),
+        CpuIsa::Avx2 => sgemm_nt_packed_simd(a, b_packed, m, cfg, out, false),
         #[cfg(not(target_arch = "x86_64"))]
-        SgemmIsa::Avx512 | SgemmIsa::Avx2 => sgemm_nt_packed_scalar_impl(a, b_packed, m, cfg, out),
+        CpuIsa::Avx512Bf16 | CpuIsa::Avx512 | CpuIsa::Avx2 => {
+            sgemm_nt_packed_scalar_impl(a, b_packed, m, cfg, out);
+        }
     }
 }
 
@@ -294,7 +239,7 @@ pub fn sgemm_nt_scalar(
     epilogue: SgemmEpilogue,
     out: &mut [f32],
 ) {
-    sgemm_nt_packed_isa(SgemmIsa::Scalar, a, b_packed, m, bias, accum, epilogue, out);
+    sgemm_nt_packed_isa(CpuIsa::Scalar, a, b_packed, m, bias, accum, epilogue, out);
 }
 
 /// Computes `out[M, N] = scale * A[M, K] * B_t[N, K]^T` from row-major inputs (used by ViT
@@ -308,7 +253,7 @@ pub fn sgemm_nt_rowmajor(
     scale: f32,
     out: &mut [f32],
 ) {
-    sgemm_nt_rowmajor_isa(SgemmIsa::detect(), a, b_t, m, n, k, scale, out);
+    sgemm_nt_rowmajor_isa(CpuIsa::detect(), a, b_t, m, n, k, scale, out);
 }
 
 /// Explicit-ISA variant of [`sgemm_nt_rowmajor`] for cross-ISA parity verification.
@@ -317,7 +262,7 @@ pub fn sgemm_nt_rowmajor(
     reason = "Explicit ISA dispatch hook for parity tests"
 )]
 pub fn sgemm_nt_rowmajor_isa(
-    isa: SgemmIsa,
+    isa: CpuIsa,
     a: &[f32],
     b_t: &[f32],
     m: usize,
@@ -337,13 +282,15 @@ pub fn sgemm_nt_rowmajor_isa(
         return;
     }
     match isa.clamp_to_supported() {
-        SgemmIsa::Scalar => sgemm_nt_rowmajor_scalar_impl(a, b_t, m, n, k, scale, out),
+        CpuIsa::Scalar => sgemm_nt_rowmajor_scalar_impl(a, b_t, m, n, k, scale, out),
         #[cfg(target_arch = "x86_64")]
-        SgemmIsa::Avx512 => sgemm_rowmajor_simd(a, b_t, (m, n, k), scale, true, true, out),
+        CpuIsa::Avx512Bf16 | CpuIsa::Avx512 => {
+            sgemm_rowmajor_simd(a, b_t, (m, n, k), scale, true, true, out);
+        }
         #[cfg(target_arch = "x86_64")]
-        SgemmIsa::Avx2 => sgemm_rowmajor_simd(a, b_t, (m, n, k), scale, true, false, out),
+        CpuIsa::Avx2 => sgemm_rowmajor_simd(a, b_t, (m, n, k), scale, true, false, out),
         #[cfg(not(target_arch = "x86_64"))]
-        SgemmIsa::Avx512 | SgemmIsa::Avx2 => {
+        CpuIsa::Avx512Bf16 | CpuIsa::Avx512 | CpuIsa::Avx2 => {
             sgemm_nt_rowmajor_scalar_impl(a, b_t, m, n, k, scale, out);
         }
     }
@@ -359,18 +306,18 @@ pub fn sgemm_nt_rowmajor_scalar(
     scale: f32,
     out: &mut [f32],
 ) {
-    sgemm_nt_rowmajor_isa(SgemmIsa::Scalar, a, b_t, m, n, k, scale, out);
+    sgemm_nt_rowmajor_isa(CpuIsa::Scalar, a, b_t, m, n, k, scale, out);
 }
 
 /// Computes `out[M, N] = A[M, K] * B[K, N]` from row-major inputs (used by ViT attention
 /// `probs @ V_h`).
 pub fn sgemm_nn_rowmajor(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, out: &mut [f32]) {
-    sgemm_nn_rowmajor_isa(SgemmIsa::detect(), a, b, m, n, k, out);
+    sgemm_nn_rowmajor_isa(CpuIsa::detect(), a, b, m, n, k, out);
 }
 
 /// Explicit-ISA variant of [`sgemm_nn_rowmajor`] for cross-ISA parity verification.
 pub fn sgemm_nn_rowmajor_isa(
-    isa: SgemmIsa,
+    isa: CpuIsa,
     a: &[f32],
     b: &[f32],
     m: usize,
@@ -389,19 +336,23 @@ pub fn sgemm_nn_rowmajor_isa(
         return;
     }
     match isa.clamp_to_supported() {
-        SgemmIsa::Scalar => sgemm_nn_scalar_impl(a, b, m, n, k, out),
+        CpuIsa::Scalar => sgemm_nn_scalar_impl(a, b, m, n, k, out),
         #[cfg(target_arch = "x86_64")]
-        SgemmIsa::Avx512 => sgemm_rowmajor_simd(a, b, (m, n, k), 1.0, false, true, out),
+        CpuIsa::Avx512Bf16 | CpuIsa::Avx512 => {
+            sgemm_rowmajor_simd(a, b, (m, n, k), 1.0, false, true, out);
+        }
         #[cfg(target_arch = "x86_64")]
-        SgemmIsa::Avx2 => sgemm_rowmajor_simd(a, b, (m, n, k), 1.0, false, false, out),
+        CpuIsa::Avx2 => sgemm_rowmajor_simd(a, b, (m, n, k), 1.0, false, false, out),
         #[cfg(not(target_arch = "x86_64"))]
-        SgemmIsa::Avx512 | SgemmIsa::Avx2 => sgemm_nn_scalar_impl(a, b, m, n, k, out),
+        CpuIsa::Avx512Bf16 | CpuIsa::Avx512 | CpuIsa::Avx2 => {
+            sgemm_nn_scalar_impl(a, b, m, n, k, out);
+        }
     }
 }
 
 /// Scalar reference implementation of [`sgemm_nn_rowmajor`] for direct SIMD-vs-scalar parity tests.
 pub fn sgemm_nn_scalar(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, out: &mut [f32]) {
-    sgemm_nn_rowmajor_isa(SgemmIsa::Scalar, a, b, m, n, k, out);
+    sgemm_nn_rowmajor_isa(CpuIsa::Scalar, a, b, m, n, k, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -578,11 +529,11 @@ struct PanelKernelArgs<'a> {
 #[cfg(target_arch = "x86_64")]
 fn run_panel_micro_kernels(args: &PanelKernelArgs<'_>) {
     if args.use_avx512 {
-        // SAFETY: Caller verified `avx512f` + `fma` via `SgemmIsa::clamp_to_supported`, and
+        // SAFETY: Caller verified `avx512f` + `fma` via `CpuIsa::clamp_to_supported`, and
         // `a_pack`/`b_panel`/`c_base` bounds cover `[mc, kc]`, `[kc, 32]`, and `[mc, lanes]`.
         unsafe { run_panel_avx512(args) };
     } else {
-        // SAFETY: Caller verified `avx2` + `fma` via `SgemmIsa::clamp_to_supported`, and
+        // SAFETY: Caller verified `avx2` + `fma` via `CpuIsa::clamp_to_supported`, and
         // `a_pack`/`b_panel`/`c_base` bounds cover `[mc, kc]`, `[kc, 32]`, and `[mc, lanes]`.
         unsafe { run_panel_avx2(args) };
     }

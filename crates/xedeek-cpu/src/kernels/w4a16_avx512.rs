@@ -485,7 +485,7 @@ mod tests {
         assert_batch_len_1_and_9_parity, run_dn, DownAccum, TileRange, TileWeights,
     };
     use crate::simd_util::prepare_x_f32;
-    use crate::types::{CpuMoeIsa, MoeWeightFormat};
+    use crate::types::{CpuIsa, MoeWeightFormat};
     use xedeek_core::quant::f32_to_f16_bits;
     use xedeek_core::quant::w4a16_g32_asym::{
         quantize_pack_w4a16_g32_asym, ref_gemm_w4a16_g32_asym,
@@ -514,7 +514,7 @@ mod tests {
             .collect();
         let y_ref = ref_gemm_w4a16_g32_asym(&x_f16, &qw, &sm, 1, n, k).unwrap();
 
-        let eval_isa = |isa: CpuMoeIsa| -> Vec<f32> {
+        let eval_isa = |isa: CpuIsa| -> Vec<f32> {
             let mut x_f32 = vec![0.0f32; k];
             let mut x_sum = vec![0.0f32; k / 32];
             prepare_x_f32(isa, fmt, &x_f16, &mut x_f32, &mut x_sum, k);
@@ -540,10 +540,10 @@ mod tests {
             );
             y
         };
-        let y_scalar = eval_isa(CpuMoeIsa::Scalar);
-        let y_avx2 = eval_isa(CpuMoeIsa::Avx2);
-        let y_avx512 = eval_isa(CpuMoeIsa::Avx512);
-        let y_bf16 = eval_isa(CpuMoeIsa::Avx512Bf16);
+        let y_scalar = eval_isa(CpuIsa::Scalar);
+        let y_avx2 = eval_isa(CpuIsa::Avx2);
+        let y_avx512 = eval_isa(CpuIsa::Avx512);
+        let y_bf16 = eval_isa(CpuIsa::Avx512Bf16);
 
         let max_rel_err = |got: &[f32]| -> f32 {
             let norm_ref: f32 = y_ref.iter().map(|&v| v * v).sum::<f32>().sqrt();
