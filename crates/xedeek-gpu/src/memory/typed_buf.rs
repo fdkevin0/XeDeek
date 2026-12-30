@@ -18,6 +18,7 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{ArenaAlloc, DeviceArena};
+use crate::ensure_l0_arg;
 use crate::error::{L0Error, L0Result};
 
 static NEXT_ARENA_ID: AtomicU64 = AtomicU64::new(1);
@@ -35,8 +36,7 @@ impl ArenaId {
     /// Allocate the next globally unique non-zero [`ArenaId`].
     pub(crate) fn next() -> Self {
         loop {
-            let raw = NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed);
-            if let Some(nz) = NonZeroU64::new(raw) {
+            if let Some(nz) = NonZeroU64::new(NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed)) {
                 return Self(nz);
             }
         }
@@ -55,89 +55,77 @@ impl fmt::Display for ArenaId {
     }
 }
 
-/// Validate element size, address non-nullness, alignment, and byte-span arithmetic for a typed
-/// device view of `len_elems` elements of `T` starting at `addr`.
-pub(crate) fn validate_typed_view<T>(addr: u64, len_elems: usize) -> L0Result<usize> {
+#[inline]
+fn checked_elem_bytes<T>(count: usize, kind: &str) -> L0Result<(usize, usize)> {
     let elem_size = std::mem::size_of::<T>();
-    if elem_size == 0 {
-        return Err(L0Error::InvalidArgument(
-            "typed device buffer views do not support zero-sized element types".into(),
-        ));
-    }
-    if addr == 0 {
-        return Err(L0Error::InvalidArgument(
-            "typed device buffer view base address must be non-zero".into(),
-        ));
-    }
-    let elem_align = std::mem::align_of::<T>() as u64;
-    if !addr.is_multiple_of(elem_align) {
-        return Err(L0Error::InvalidArgument(format!(
-            "typed device buffer address 0x{addr:x} is not aligned to {elem_align} bytes for `{}`",
-            std::any::type_name::<T>()
-        )));
-    }
-    let byte_len = len_elems.checked_mul(elem_size).ok_or_else(|| {
+    ensure_l0_arg!(
+        elem_size != 0,
+        "{kind} do not support zero-sized element types"
+    );
+    let bytes = count.checked_mul(elem_size).ok_or_else(|| {
         L0Error::InvalidArgument(format!(
-            "typed device buffer byte length overflow ({len_elems} * {elem_size})"
+            "{kind} byte length overflow ({count} * {elem_size})"
         ))
     })?;
-    let byte_len_u64 = u64::try_from(byte_len).map_err(|_| {
-        L0Error::InvalidArgument("typed device buffer byte length exceeds u64".into())
-    })?;
-    if addr.checked_add(byte_len_u64).is_none() {
-        return Err(L0Error::InvalidArgument(format!(
-            "typed device buffer address range overflow (0x{addr:x} + {byte_len})"
-        )));
-    }
-    Ok(byte_len)
+    Ok((elem_size, bytes))
 }
 
-/// Validate a sub-range `[offset..offset + len)` within `total_elems` and compute the shifted address.
-fn checked_subrange_addr<T>(
-    base_addr: u64,
-    total_elems: usize,
-    offset: usize,
-    len: usize,
-) -> L0Result<u64> {
-    let end = offset.checked_add(len).ok_or_else(|| {
+#[inline]
+fn checked_addr_add(base_addr: u64, byte_offset: usize, kind: &str) -> L0Result<u64> {
+    let off = u64::try_from(byte_offset)
+        .map_err(|_| L0Error::InvalidArgument(format!("{kind} byte offset exceeds u64")))?;
+    base_addr.checked_add(off).ok_or_else(|| {
         L0Error::InvalidArgument(format!(
-            "typed device buffer subslice overflow: offset={offset}, len={len}"
-        ))
-    })?;
-    if end > total_elems {
-        return Err(L0Error::InvalidArgument(format!(
-            "typed device buffer subslice [{offset}..{end}) exceeds length {total_elems}"
-        )));
-    }
-    let elem_size = std::mem::size_of::<T>();
-    let byte_offset = offset.checked_mul(elem_size).ok_or_else(|| {
-        L0Error::InvalidArgument(format!(
-            "typed device buffer offset overflow ({offset} * {elem_size})"
-        ))
-    })?;
-    let byte_offset_u64 = u64::try_from(byte_offset)
-        .map_err(|_| L0Error::InvalidArgument("typed device buffer offset exceeds u64".into()))?;
-    base_addr.checked_add(byte_offset_u64).ok_or_else(|| {
-        L0Error::InvalidArgument(format!(
-            "typed device buffer address overflow (0x{base_addr:x} + {byte_offset})"
+            "{kind} address overflow (0x{base_addr:x} + {byte_offset})"
         ))
     })
 }
 
+/// Validate `[offset..offset + len)` within `total_elems` and return `(byte_offset, byte_len)`.
+fn checked_subrange_bytes<T>(
+    total_elems: usize,
+    offset: usize,
+    len: usize,
+    kind: &str,
+) -> L0Result<(usize, usize)> {
+    let (_, byte_len) = checked_elem_bytes::<T>(len, kind)?;
+    let (_, byte_off) = checked_elem_bytes::<T>(offset, kind)?;
+    let end = offset.checked_add(len).ok_or_else(|| {
+        L0Error::InvalidArgument(format!("{kind} overflow: offset={offset}, len={len}"))
+    })?;
+    ensure_l0_arg!(
+        end <= total_elems,
+        "{kind} [{offset}..{end}) exceeds length {total_elems}"
+    );
+    Ok((byte_off, byte_len))
+}
+
+/// Validate element size, address non-nullness, alignment, and byte-span arithmetic for a typed
+/// device view of `len_elems` elements of `T` starting at `addr`.
+pub(crate) fn validate_typed_view<T>(addr: u64, len_elems: usize) -> L0Result<usize> {
+    let (_, byte_len) = checked_elem_bytes::<T>(len_elems, "typed device buffer views")?;
+    ensure_l0_arg!(
+        addr != 0,
+        "typed device buffer view base address must be non-zero"
+    );
+    let align = std::mem::align_of::<T>() as u64;
+    ensure_l0_arg!(
+        addr.is_multiple_of(align),
+        "typed device buffer address 0x{addr:x} is not aligned to {align} bytes for `{}`",
+        std::any::type_name::<T>()
+    );
+    let _ = checked_addr_add(addr, byte_len, "typed device buffer")?;
+    Ok(byte_len)
+}
+
 /// Validate framing an entire raw byte region `[base_addr, base_addr + total_bytes)` as `&[T]`.
 pub(crate) fn full_region_elem_count<T>(base_addr: u64, total_bytes: usize) -> L0Result<usize> {
-    let elem_size = std::mem::size_of::<T>();
-    if elem_size == 0 {
-        return Err(L0Error::InvalidArgument(
-            "typed device buffer views do not support zero-sized element types".into(),
-        ));
-    }
-    if !total_bytes.is_multiple_of(elem_size) {
-        return Err(L0Error::InvalidArgument(format!(
-            "buffer size {total_bytes} bytes is not a multiple of element size {elem_size} for `{}`",
-            std::any::type_name::<T>()
-        )));
-    }
+    let (elem_size, _) = checked_elem_bytes::<T>(0, "typed device buffer views")?;
+    ensure_l0_arg!(
+        total_bytes.is_multiple_of(elem_size),
+        "buffer size {total_bytes} bytes is not a multiple of element size {elem_size} for `{}`",
+        std::any::type_name::<T>()
+    );
     let len_elems = total_bytes / elem_size;
     let _ = validate_typed_view::<T>(base_addr, len_elems)?;
     Ok(len_elems)
@@ -150,36 +138,177 @@ pub(crate) fn sub_region_addr<T>(
     byte_offset: usize,
     len_elems: usize,
 ) -> L0Result<u64> {
-    let elem_size = std::mem::size_of::<T>();
-    if elem_size == 0 {
-        return Err(L0Error::InvalidArgument(
-            "typed device buffer views do not support zero-sized element types".into(),
-        ));
-    }
-    let byte_len = len_elems.checked_mul(elem_size).ok_or_else(|| {
-        L0Error::InvalidArgument(format!(
-            "typed device buffer byte length overflow ({len_elems} * {elem_size})"
-        ))
-    })?;
-    let end_bytes = byte_offset.checked_add(byte_len).ok_or_else(|| {
+    let (_, byte_len) = checked_elem_bytes::<T>(len_elems, "typed device buffer views")?;
+    let end = byte_offset.checked_add(byte_len).ok_or_else(|| {
         L0Error::InvalidArgument(format!(
             "typed device buffer byte range overflow ({byte_offset} + {byte_len})"
         ))
     })?;
-    if end_bytes > total_bytes {
-        return Err(L0Error::InvalidArgument(format!(
-            "typed device buffer byte range [{byte_offset}..{end_bytes}) exceeds region length {total_bytes}"
-        )));
-    }
-    let byte_offset_u64 = u64::try_from(byte_offset)
-        .map_err(|_| L0Error::InvalidArgument("byte offset exceeds u64".into()))?;
-    let addr = base_addr.checked_add(byte_offset_u64).ok_or_else(|| {
-        L0Error::InvalidArgument(format!(
-            "typed device buffer address overflow (0x{base_addr:x} + {byte_offset})"
-        ))
-    })?;
+    ensure_l0_arg!(
+        end <= total_bytes,
+        "typed device buffer byte range [{byte_offset}..{end}) exceeds region length {total_bytes}"
+    );
+    let addr = checked_addr_add(base_addr, byte_offset, "typed device buffer")?;
     let _ = validate_typed_view::<T>(addr, len_elems)?;
     Ok(addr)
+}
+
+/// Internal validated view metadata shared by [`DevBufRef`] and [`DevBufMut`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BufMeta {
+    addr: u64,
+    len_elems: usize,
+    arena_id: ArenaId,
+    synthetic: bool,
+}
+
+impl BufMeta {
+    fn new_checked<T>(
+        addr: u64,
+        len_elems: usize,
+        arena_id: ArenaId,
+        synthetic: bool,
+    ) -> L0Result<Self> {
+        let _ = validate_typed_view::<T>(addr, len_elems)?;
+        Ok(Self {
+            addr,
+            len_elems,
+            arena_id,
+            synthetic,
+        })
+    }
+
+    #[inline]
+    const fn byte_len<T>(self) -> usize {
+        self.len_elems * std::mem::size_of::<T>()
+    }
+
+    #[inline]
+    const fn end_addr<T>(self) -> u64 {
+        self.addr + (self.byte_len::<T>() as u64)
+    }
+
+    fn subslice<T>(self, offset: usize, len: usize) -> L0Result<Self> {
+        let (byte_off, _) = checked_subrange_bytes::<T>(
+            self.len_elems,
+            offset,
+            len,
+            "typed device buffer subslice",
+        )?;
+        let addr = checked_addr_add(self.addr, byte_off, "typed device buffer")?;
+        Ok(Self {
+            addr,
+            len_elems: len,
+            ..self
+        })
+    }
+
+    fn offset<T>(self, elems: usize) -> L0Result<Self> {
+        ensure_l0_arg!(
+            elems <= self.len_elems,
+            "typed device buffer offset {elems} exceeds length {}",
+            self.len_elems
+        );
+        self.subslice::<T>(elems, self.len_elems - elems)
+    }
+
+    fn split_at<T>(self, mid: usize, op: &str) -> L0Result<(Self, Self)> {
+        ensure_l0_arg!(
+            mid <= self.len_elems,
+            "typed device buffer {op}({mid}) exceeds length {}",
+            self.len_elems
+        );
+        let right = self.subslice::<T>(mid, self.len_elems - mid)?;
+        Ok((
+            Self {
+                len_elems: mid,
+                ..self
+            },
+            right,
+        ))
+    }
+
+    #[inline]
+    const fn cast_bytes<T>(self) -> Self {
+        Self {
+            len_elems: self.byte_len::<T>(),
+            ..self
+        }
+    }
+}
+
+macro_rules! impl_dev_buf_common {
+    ($ty:ident, $name:literal) => {
+        impl<T> PartialEq for $ty<'_, T> {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                self.meta == other.meta
+            }
+        }
+        impl<T> Eq for $ty<'_, T> {}
+        impl<T> fmt::Debug for $ty<'_, T> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct($name)
+                    .field("type", &std::any::type_name::<T>())
+                    .field("addr", &format_args!("0x{:x}", self.meta.addr))
+                    .field("len_elems", &self.meta.len_elems)
+                    .field("arena_id", &self.meta.arena_id)
+                    .finish()
+            }
+        }
+        impl<'a, T> $ty<'a, T> {
+            #[inline]
+            const fn from_meta(meta: BufMeta) -> Self {
+                Self {
+                    meta,
+                    _marker: PhantomData,
+                }
+            }
+            pub(crate) fn new_checked(
+                addr: u64,
+                len_elems: usize,
+                arena_id: ArenaId,
+                synthetic: bool,
+            ) -> L0Result<Self> {
+                BufMeta::new_checked::<T>(addr, len_elems, arena_id, synthetic).map(Self::from_meta)
+            }
+            /// Returns `true` if this view originates from an offline synthetic backing rather than live GPU USM memory.
+            #[inline]
+            pub const fn is_synthetic(&self) -> bool {
+                self.meta.synthetic
+            }
+            /// Number of `T` elements covered by this view.
+            #[inline]
+            pub const fn len(&self) -> usize {
+                self.meta.len_elems
+            }
+            /// Byte length (`self.len() * size_of::<T>()`) covered by this view.
+            #[inline]
+            pub const fn byte_len(&self) -> usize {
+                self.meta.byte_len::<T>()
+            }
+            /// Returns `true` if this view covers zero elements.
+            #[inline]
+            pub const fn is_empty(&self) -> bool {
+                self.meta.len_elems == 0
+            }
+            /// Ownership/generation identifier of the backing buffer or arena.
+            #[inline]
+            pub const fn arena_id(&self) -> ArenaId {
+                self.meta.arena_id
+            }
+            /// Raw 64-bit GPU USM virtual address for kernel `LaunchArgs`.
+            #[inline]
+            pub const fn device_addr(&self) -> u64 {
+                self.meta.addr
+            }
+            /// Exclusive end GPU virtual address (`device_addr() + byte_len() as u64`).
+            #[inline]
+            pub const fn end_addr(&self) -> u64 {
+                self.meta.end_addr::<T>()
+            }
+        }
+    };
 }
 
 /// Read-only, bounds-checked, typed view over a GPU device USM buffer (`Copy`).
@@ -200,10 +329,7 @@ pub(crate) fn sub_region_addr<T>(
 /// assert_eq!(tail.len(), 12);
 /// ```
 pub struct DevBufRef<'a, T> {
-    addr: u64,
-    len_elems: usize,
-    arena_id: ArenaId,
-    synthetic: bool,
+    meta: BufMeta,
     _marker: PhantomData<&'a T>,
 }
 
@@ -213,139 +339,30 @@ impl<T> Clone for DevBufRef<'_, T> {
         *self
     }
 }
-
 impl<T> Copy for DevBufRef<'_, T> {}
-
-impl<T> PartialEq for DevBufRef<'_, T> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.addr == other.addr
-            && self.len_elems == other.len_elems
-            && self.arena_id == other.arena_id
-            && self.synthetic == other.synthetic
-    }
-}
-
-impl<T> Eq for DevBufRef<'_, T> {}
-
-impl<T> fmt::Debug for DevBufRef<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DevBufRef")
-            .field("type", &std::any::type_name::<T>())
-            .field("addr", &format_args!("0x{:x}", self.addr))
-            .field("len_elems", &self.len_elems)
-            .field("arena_id", &self.arena_id)
-            .finish()
-    }
-}
+impl_dev_buf_common!(DevBufRef, "DevBufRef");
 
 impl<'a, T> DevBufRef<'a, T> {
-    pub(crate) fn new_checked(
-        addr: u64,
-        len_elems: usize,
-        arena_id: ArenaId,
-        synthetic: bool,
-    ) -> L0Result<Self> {
-        let _ = validate_typed_view::<T>(addr, len_elems)?;
-        Ok(Self {
-            addr,
-            len_elems,
-            arena_id,
-            synthetic,
-            _marker: PhantomData,
-        })
-    }
-
-    /// Returns `true` if this view originates from an offline synthetic backing rather than live
-    /// GPU USM memory.
-    #[inline]
-    pub const fn is_synthetic(&self) -> bool {
-        self.synthetic
-    }
-
-    /// Number of `T` elements covered by this view.
-    #[inline]
-    pub const fn len(&self) -> usize {
-        self.len_elems
-    }
-
-    /// Byte length (`self.len() * size_of::<T>()`) covered by this view.
-    #[inline]
-    pub const fn byte_len(&self) -> usize {
-        self.len_elems * std::mem::size_of::<T>()
-    }
-
-    /// Returns `true` if this view covers zero elements.
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.len_elems == 0
-    }
-
-    /// Ownership/generation identifier of the backing buffer or arena.
-    #[inline]
-    pub const fn arena_id(&self) -> ArenaId {
-        self.arena_id
-    }
-
-    /// Escape hatch returning the raw 64-bit GPU USM virtual address for kernel `LaunchArgs`
-    /// during incremental migration away from untyped `u64` pointers.
-    #[inline]
-    pub const fn device_addr(&self) -> u64 {
-        self.addr
-    }
-
-    /// Exclusive end GPU virtual address (`device_addr() + byte_len() as u64`).
-    #[inline]
-    pub const fn end_addr(&self) -> u64 {
-        self.addr + (self.byte_len() as u64)
-    }
-
     /// Return a bounds-checked sub-view covering `[offset..offset + len)`.
     pub fn subslice(&self, offset: usize, len: usize) -> L0Result<Self> {
-        let new_addr = checked_subrange_addr::<T>(self.addr, self.len_elems, offset, len)?;
-        Ok(Self {
-            addr: new_addr,
-            len_elems: len,
-            arena_id: self.arena_id,
-            synthetic: self.synthetic,
-            _marker: PhantomData,
-        })
+        self.meta.subslice::<T>(offset, len).map(Self::from_meta)
     }
 
     /// Return a bounds-checked tail sub-view starting `elems` elements from the beginning.
     pub fn offset(&self, elems: usize) -> L0Result<Self> {
-        if elems > self.len_elems {
-            return Err(L0Error::InvalidArgument(format!(
-                "typed device buffer offset {elems} exceeds length {}",
-                self.len_elems
-            )));
-        }
-        self.subslice(elems, self.len_elems - elems)
+        self.meta.offset::<T>(elems).map(Self::from_meta)
     }
 
     /// Split this read-only view into `[0..mid)` and `[mid..len())`.
     pub fn split_at(&self, mid: usize) -> L0Result<(Self, Self)> {
-        if mid > self.len_elems {
-            return Err(L0Error::InvalidArgument(format!(
-                "typed device buffer split_at({mid}) exceeds length {}",
-                self.len_elems
-            )));
-        }
-        let left = self.subslice(0, mid)?;
-        let right = self.subslice(mid, self.len_elems - mid)?;
-        Ok((left, right))
+        let (l, r) = self.meta.split_at::<T>(mid, "split_at")?;
+        Ok((Self::from_meta(l), Self::from_meta(r)))
     }
 
     /// Reinterpret this read-only typed view as a byte view (`DevBufRef<'a, u8>`).
     #[inline]
     pub const fn cast_bytes(&self) -> DevBufRef<'a, u8> {
-        DevBufRef {
-            addr: self.addr,
-            len_elems: self.byte_len(),
-            arena_id: self.arena_id,
-            synthetic: self.synthetic,
-            _marker: PhantomData,
-        }
+        DevBufRef::from_meta(self.meta.cast_bytes::<T>())
     }
 }
 
@@ -396,237 +413,63 @@ impl<'a, T> DevBufRef<'a, T> {
 /// assert_eq!(left.end_addr(), right.device_addr());
 /// ```
 pub struct DevBufMut<'a, T> {
-    addr: u64,
-    len_elems: usize,
-    arena_id: ArenaId,
-    synthetic: bool,
+    meta: BufMeta,
     _marker: PhantomData<&'a mut T>,
 }
 
-impl<T> PartialEq for DevBufMut<'_, T> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.addr == other.addr
-            && self.len_elems == other.len_elems
-            && self.arena_id == other.arena_id
-            && self.synthetic == other.synthetic
-    }
-}
-
-impl<T> Eq for DevBufMut<'_, T> {}
-
-impl<T> fmt::Debug for DevBufMut<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DevBufMut")
-            .field("type", &std::any::type_name::<T>())
-            .field("addr", &format_args!("0x{:x}", self.addr))
-            .field("len_elems", &self.len_elems)
-            .field("arena_id", &self.arena_id)
-            .finish()
-    }
-}
+impl_dev_buf_common!(DevBufMut, "DevBufMut");
 
 impl<'a, T> DevBufMut<'a, T> {
-    pub(crate) fn new_checked(
-        addr: u64,
-        len_elems: usize,
-        arena_id: ArenaId,
-        synthetic: bool,
-    ) -> L0Result<Self> {
-        let _ = validate_typed_view::<T>(addr, len_elems)?;
-        Ok(Self {
-            addr,
-            len_elems,
-            arena_id,
-            synthetic,
-            _marker: PhantomData,
-        })
-    }
-
-    /// Returns `true` if this view originates from an offline synthetic backing rather than live
-    /// GPU USM memory.
-    #[inline]
-    pub const fn is_synthetic(&self) -> bool {
-        self.synthetic
-    }
-
-    /// Number of `T` elements covered by this mutable view.
-    #[inline]
-    pub const fn len(&self) -> usize {
-        self.len_elems
-    }
-
-    /// Byte length (`self.len() * size_of::<T>()`) covered by this mutable view.
-    #[inline]
-    pub const fn byte_len(&self) -> usize {
-        self.len_elems * std::mem::size_of::<T>()
-    }
-
-    /// Returns `true` if this view covers zero elements.
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.len_elems == 0
-    }
-
-    /// Ownership/generation identifier of the backing buffer or arena.
-    #[inline]
-    pub const fn arena_id(&self) -> ArenaId {
-        self.arena_id
-    }
-
-    /// Escape hatch returning the raw 64-bit GPU USM virtual address for kernel `LaunchArgs`
-    /// during incremental migration away from untyped `u64` pointers.
-    #[inline]
-    pub const fn device_addr(&self) -> u64 {
-        self.addr
-    }
-
-    /// Exclusive end GPU virtual address (`device_addr() + byte_len() as u64`).
-    #[inline]
-    pub const fn end_addr(&self) -> u64 {
-        self.addr + (self.byte_len() as u64)
-    }
-
     /// Downgrade `&self` to a read-only [`DevBufRef`] tied to this borrow's lifetime.
     #[inline]
     pub const fn as_ref(&self) -> DevBufRef<'_, T> {
-        DevBufRef {
-            addr: self.addr,
-            len_elems: self.len_elems,
-            arena_id: self.arena_id,
-            synthetic: self.synthetic,
-            _marker: PhantomData,
-        }
+        DevBufRef::from_meta(self.meta)
     }
 
-    /// Consume `self` and convert into a read-only [`DevBufRef<'a, T>`](DevBufRef) with the
-    /// original lifetime `'a`.
+    /// Consume `self` and convert into a read-only [`DevBufRef<'a, T>`](DevBufRef) with lifetime `'a`.
     #[inline]
     pub const fn into_ref(self) -> DevBufRef<'a, T> {
-        DevBufRef {
-            addr: self.addr,
-            len_elems: self.len_elems,
-            arena_id: self.arena_id,
-            synthetic: self.synthetic,
-            _marker: PhantomData,
-        }
+        DevBufRef::from_meta(self.meta)
     }
 
-    /// Reborrow `&mut self` as a shorter-lived [`DevBufMut`] so sequential kernel launches can
-    /// accept `DevBufMut` by value without moving the caller's view.
+    /// Reborrow `&mut self` as a shorter-lived [`DevBufMut`] for sequential kernel launches.
     #[inline]
     pub fn reborrow(&mut self) -> DevBufMut<'_, T> {
-        DevBufMut {
-            addr: self.addr,
-            len_elems: self.len_elems,
-            arena_id: self.arena_id,
-            synthetic: self.synthetic,
-            _marker: PhantomData,
-        }
+        DevBufMut::from_meta(self.meta)
     }
 
     /// Reborrow a bounds-checked mutable sub-view covering `[offset..offset + len)`.
     pub fn subslice(&mut self, offset: usize, len: usize) -> L0Result<DevBufMut<'_, T>> {
-        let new_addr = checked_subrange_addr::<T>(self.addr, self.len_elems, offset, len)?;
-        Ok(DevBufMut {
-            addr: new_addr,
-            len_elems: len,
-            arena_id: self.arena_id,
-            synthetic: self.synthetic,
-            _marker: PhantomData,
-        })
+        self.meta
+            .subslice::<T>(offset, len)
+            .map(DevBufMut::from_meta)
     }
 
     /// Consume `self` and return a bounds-checked mutable sub-view preserving lifetime `'a`.
     pub fn into_subslice(self, offset: usize, len: usize) -> L0Result<Self> {
-        let new_addr = checked_subrange_addr::<T>(self.addr, self.len_elems, offset, len)?;
-        Ok(Self {
-            addr: new_addr,
-            len_elems: len,
-            arena_id: self.arena_id,
-            synthetic: self.synthetic,
-            _marker: PhantomData,
-        })
+        self.meta.subslice::<T>(offset, len).map(Self::from_meta)
     }
 
     /// Reborrow a bounds-checked mutable tail sub-view starting `elems` elements from the beginning.
     pub fn offset(&mut self, elems: usize) -> L0Result<DevBufMut<'_, T>> {
-        if elems > self.len_elems {
-            return Err(L0Error::InvalidArgument(format!(
-                "typed device buffer offset {elems} exceeds length {}",
-                self.len_elems
-            )));
-        }
-        let rem = self.len_elems - elems;
-        self.subslice(elems, rem)
+        self.meta.offset::<T>(elems).map(DevBufMut::from_meta)
     }
 
     /// Consume `self` and return a bounds-checked mutable tail sub-view preserving lifetime `'a`.
     pub fn into_offset(self, elems: usize) -> L0Result<Self> {
-        if elems > self.len_elems {
-            return Err(L0Error::InvalidArgument(format!(
-                "typed device buffer offset {elems} exceeds length {}",
-                self.len_elems
-            )));
-        }
-        let rem = self.len_elems - elems;
-        self.into_subslice(elems, rem)
+        self.meta.offset::<T>(elems).map(Self::from_meta)
     }
 
     /// Split `&mut self` into two strictly disjoint mutable views `[0..mid)` and `[mid..len())`.
-    ///
-    /// On error (`mid > self.len()`), `self` remains intact.
     pub fn split_at_mut(&mut self, mid: usize) -> L0Result<(DevBufMut<'_, T>, DevBufMut<'_, T>)> {
-        if mid > self.len_elems {
-            return Err(L0Error::InvalidArgument(format!(
-                "typed device buffer split_at_mut({mid}) exceeds length {}",
-                self.len_elems
-            )));
-        }
-        let right_addr =
-            checked_subrange_addr::<T>(self.addr, self.len_elems, mid, self.len_elems - mid)?;
-        let left = DevBufMut {
-            addr: self.addr,
-            len_elems: mid,
-            arena_id: self.arena_id,
-            synthetic: self.synthetic,
-            _marker: PhantomData,
-        };
-        let right = DevBufMut {
-            addr: right_addr,
-            len_elems: self.len_elems - mid,
-            arena_id: self.arena_id,
-            synthetic: self.synthetic,
-            _marker: PhantomData,
-        };
-        Ok((left, right))
+        let (l, r) = self.meta.split_at::<T>(mid, "split_at_mut")?;
+        Ok((DevBufMut::from_meta(l), DevBufMut::from_meta(r)))
     }
 
     /// Consume `self` and split into two strictly disjoint mutable views preserving lifetime `'a`.
     pub fn into_split_at_mut(self, mid: usize) -> L0Result<(Self, Self)> {
-        if mid > self.len_elems {
-            return Err(L0Error::InvalidArgument(format!(
-                "typed device buffer into_split_at_mut({mid}) exceeds length {}",
-                self.len_elems
-            )));
-        }
-        let right_addr =
-            checked_subrange_addr::<T>(self.addr, self.len_elems, mid, self.len_elems - mid)?;
-        let left = Self {
-            addr: self.addr,
-            len_elems: mid,
-            arena_id: self.arena_id,
-            synthetic: self.synthetic,
-            _marker: PhantomData,
-        };
-        let right = Self {
-            addr: right_addr,
-            len_elems: self.len_elems - mid,
-            arena_id: self.arena_id,
-            synthetic: self.synthetic,
-            _marker: PhantomData,
-        };
-        Ok((left, right))
+        let (l, r) = self.meta.split_at::<T>(mid, "into_split_at_mut")?;
+        Ok((Self::from_meta(l), Self::from_meta(r)))
     }
 }
 
@@ -635,8 +478,7 @@ impl<'a, T> DevBufMut<'a, T> {
 /// Created during Pass 1 via [`crate::DeviceArena::reserve_typed`] or
 /// [`crate::DeviceArena::reserve_typed_aligned`] and resolved into a borrowed
 /// [`DevBufRef`] or [`DevBufMut`] after materialization via [`crate::DeviceArena::resolve_ref`]
-/// or [`crate::DeviceArena::resolve_mut`]. Carries the arena's [`ArenaId`] generation so handles
-/// from a different arena or from before [`crate::DeviceArena::reset`] are rejected.
+/// or [`crate::DeviceArena::resolve_mut`].
 pub struct TypedArenaSlice<T> {
     alloc: ArenaAlloc,
     arena_id: ArenaId,
@@ -650,20 +492,15 @@ impl<T> Clone for TypedArenaSlice<T> {
         *self
     }
 }
-
 impl<T> Copy for TypedArenaSlice<T> {}
-
 impl<T> PartialEq for TypedArenaSlice<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.alloc == other.alloc
-            && self.arena_id == other.arena_id
-            && self.len_elems == other.len_elems
+        (self.alloc, self.arena_id, self.len_elems)
+            == (other.alloc, other.arena_id, other.len_elems)
     }
 }
-
 impl<T> Eq for TypedArenaSlice<T> {}
-
 impl<T> fmt::Debug for TypedArenaSlice<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TypedArenaSlice")
@@ -685,76 +522,48 @@ impl<T> TypedArenaSlice<T> {
             _marker: PhantomData,
         }
     }
-
     /// Underlying raw [`ArenaAlloc`] slab offset and byte length.
     #[inline]
     pub const fn alloc(&self) -> ArenaAlloc {
         self.alloc
     }
-
     /// [`ArenaId`] of the owning [`crate::DeviceArena`] generation at reservation time.
     #[inline]
     pub const fn arena_id(&self) -> ArenaId {
         self.arena_id
     }
-
     /// Number of `T` elements reserved by this slice.
     #[inline]
     pub const fn len(&self) -> usize {
         self.len_elems
     }
-
     /// Exact byte length (`len() * size_of::<T>()`) of the typed elements.
     #[inline]
     pub const fn byte_len(&self) -> usize {
         self.len_elems * std::mem::size_of::<T>()
     }
-
     /// Returns `true` if `len() == 0`.
     #[inline]
     pub const fn is_empty(&self) -> bool {
         self.len_elems == 0
     }
-
     /// Derive a bounds-checked sub-handle covering `[offset..offset + len)` inside the same slab.
     pub fn subslice(&self, offset: usize, len: usize) -> L0Result<Self> {
-        let elem_size = std::mem::size_of::<T>();
-        if elem_size == 0 {
-            return Err(L0Error::InvalidArgument(
-                "typed arena slices do not support zero-sized element types".into(),
-            ));
-        }
-        let end = offset.checked_add(len).ok_or_else(|| {
-            L0Error::InvalidArgument(format!(
-                "typed arena subslice overflow: offset={offset}, len={len}"
-            ))
-        })?;
-        if end > self.len_elems {
-            return Err(L0Error::InvalidArgument(format!(
-                "typed arena subslice [{offset}..{end}) exceeds length {}",
-                self.len_elems
-            )));
-        }
-        let byte_off = offset.checked_mul(elem_size).ok_or_else(|| {
-            L0Error::InvalidArgument("typed arena subslice byte offset overflow".into())
-        })?;
-        let byte_len = len.checked_mul(elem_size).ok_or_else(|| {
-            L0Error::InvalidArgument("typed arena subslice byte length overflow".into())
-        })?;
+        let (byte_off, byte_len) =
+            checked_subrange_bytes::<T>(self.len_elems, offset, len, "typed arena subslice")?;
         let new_offset =
             self.alloc.offset.checked_add(byte_off).ok_or_else(|| {
                 L0Error::InvalidArgument("typed arena slab offset overflow".into())
             })?;
-        Ok(Self {
-            alloc: ArenaAlloc {
+        Ok(Self::new(
+            ArenaAlloc {
                 slab_idx: self.alloc.slab_idx,
                 offset: new_offset,
                 size: byte_len,
             },
-            arena_id: self.arena_id,
-            len_elems: len,
-            _marker: PhantomData,
-        })
+            self.arena_id,
+            len,
+        ))
     }
 }
 
@@ -765,16 +574,7 @@ const ARENA_ACCESS_INLINE_CAP: usize = 16;
 ///
 /// Created via [`DeviceArena::disjoint_scope`], which borrows `&'a mut DeviceArena` exclusively.
 /// Every [`DevBufRef<'a, T>`](DevBufRef) and [`DevBufMut<'a, T>`](DevBufMut) handed out by this
-/// scope inherits lifetime `'a` from the underlying arena borrow, so Rust statically prevents
-/// calling [`DeviceArena::reset`] or opening another mutable borrow until all returned views are
-/// dropped — even if the `ArenaAccess` handle itself is dropped earlier.
-///
-/// Within one scope, `ArenaAccess` dynamically enforces Rust's aliasing rules per slab byte range:
-/// - Multiple read-only (`ref_*`) borrows of overlapping regions are permitted.
-/// - Any mutable (`mut_*`) borrow overlapping an already-borrowed read-only or mutable span in
-///   the same slab is rejected with [`L0Error::InvalidArgument`].
-/// - Any read-only (`ref_*`) borrow overlapping an already-borrowed mutable span in the same slab
-///   is rejected with [`L0Error::InvalidArgument`].
+/// scope inherits lifetime `'a` from the underlying arena borrow.
 ///
 /// ```compile_fail
 /// use xedeek_gpu::DeviceArena;
@@ -837,23 +637,14 @@ impl<'a> ArenaAccess<'a> {
         let end = start.checked_add(byte_len).ok_or_else(|| {
             L0Error::InvalidArgument(format!("arena borrow byte overflow ({start} + {byte_len})"))
         })?;
-        for span in self.inline[..self.inline_len]
-            .iter()
-            .chain(self.overflow.iter())
-        {
-            if span.slab_idx == slab_idx
-                && (is_mut || span.is_mut)
-                && span.start < end
-                && start < span.end
-            {
-                return Err(L0Error::InvalidArgument(format!(
-                    "overlapping arena borrow on slab {slab_idx}: requested {} [{start}..{end}) conflicts with active {} [{}..{})",
-                    if is_mut { "mutable" } else { "shared" },
-                    if span.is_mut { "mutable" } else { "shared" },
-                    span.start,
-                    span.end,
-                )));
-            }
+        for span in self.inline[..self.inline_len].iter().chain(&self.overflow) {
+            ensure_l0_arg!(
+                !(span.slab_idx == slab_idx && (is_mut || span.is_mut) && span.start < end && start < span.end),
+                "overlapping arena borrow on slab {slab_idx}: requested {} [{start}..{end}) conflicts with active {} [{}..{})",
+                if is_mut { "mutable" } else { "shared" },
+                if span.is_mut { "mutable" } else { "shared" },
+                span.start, span.end
+            );
         }
         let entry = BorrowSpan {
             slab_idx,
@@ -870,42 +661,59 @@ impl<'a> ArenaAccess<'a> {
         Ok(())
     }
 
+    fn borrow_meta<T>(
+        &mut self,
+        addr: u64,
+        len_elems: usize,
+        slab_idx: usize,
+        start: usize,
+        is_mut: bool,
+    ) -> L0Result<BufMeta> {
+        let meta = BufMeta::new_checked::<T>(
+            addr,
+            len_elems,
+            self.arena.arena_id(),
+            self.arena.is_synthetic(),
+        )?;
+        self.record_span(slab_idx, start, meta.byte_len::<T>(), is_mut)?;
+        Ok(meta)
+    }
+
+    fn borrow_slice<T>(&mut self, slice: TypedArenaSlice<T>, is_mut: bool) -> L0Result<BufMeta> {
+        let addr = self.arena.resolve_slice_addr(slice)?;
+        self.borrow_meta::<T>(
+            addr,
+            slice.len(),
+            slice.alloc().slab_idx,
+            slice.alloc().offset,
+            is_mut,
+        )
+    }
+
+    fn borrow_alloc<T>(
+        &mut self,
+        alloc: ArenaAlloc,
+        byte_offset: usize,
+        len_elems: usize,
+        is_mut: bool,
+    ) -> L0Result<BufMeta> {
+        let base_addr = self.arena.device_addr(alloc)?;
+        let addr = sub_region_addr::<T>(base_addr, alloc.size, byte_offset, len_elems)?;
+        let start = alloc
+            .offset
+            .checked_add(byte_offset)
+            .ok_or_else(|| L0Error::InvalidArgument("arena borrow offset overflow".into()))?;
+        self.borrow_meta::<T>(addr, len_elems, alloc.slab_idx, start, is_mut)
+    }
+
     /// Borrow a [`TypedArenaSlice<T>`] as a read-only [`DevBufRef<'a, T>`].
     pub fn ref_slice<T>(&mut self, slice: TypedArenaSlice<T>) -> L0Result<DevBufRef<'a, T>> {
-        let addr = self.arena.resolve_slice_addr(slice)?;
-        let view = DevBufRef::new_checked(
-            addr,
-            slice.len(),
-            self.arena.arena_id(),
-            self.arena.is_synthetic(),
-        )?;
-        self.record_span(
-            slice.alloc().slab_idx,
-            slice.alloc().offset,
-            view.byte_len(),
-            false,
-        )?;
-        Ok(view)
+        self.borrow_slice(slice, false).map(DevBufRef::from_meta)
     }
-
     /// Borrow a [`TypedArenaSlice<T>`] as an exclusive mutable [`DevBufMut<'a, T>`].
     pub fn mut_slice<T>(&mut self, slice: TypedArenaSlice<T>) -> L0Result<DevBufMut<'a, T>> {
-        let addr = self.arena.resolve_slice_addr(slice)?;
-        let view = DevBufMut::new_checked(
-            addr,
-            slice.len(),
-            self.arena.arena_id(),
-            self.arena.is_synthetic(),
-        )?;
-        self.record_span(
-            slice.alloc().slab_idx,
-            slice.alloc().offset,
-            view.byte_len(),
-            true,
-        )?;
-        Ok(view)
+        self.borrow_slice(slice, true).map(DevBufMut::from_meta)
     }
-
     /// Borrow a byte-offset sub-range of `alloc` as a read-only [`DevBufRef<'a, T>`].
     pub fn ref_alloc<T>(
         &mut self,
@@ -913,22 +721,9 @@ impl<'a> ArenaAccess<'a> {
         byte_offset: usize,
         len_elems: usize,
     ) -> L0Result<DevBufRef<'a, T>> {
-        let base_addr = self.arena.device_addr(alloc)?;
-        let addr = sub_region_addr::<T>(base_addr, alloc.size, byte_offset, len_elems)?;
-        let view = DevBufRef::new_checked(
-            addr,
-            len_elems,
-            self.arena.arena_id(),
-            self.arena.is_synthetic(),
-        )?;
-        let start = alloc
-            .offset
-            .checked_add(byte_offset)
-            .ok_or_else(|| L0Error::InvalidArgument("arena borrow offset overflow".into()))?;
-        self.record_span(alloc.slab_idx, start, view.byte_len(), false)?;
-        Ok(view)
+        self.borrow_alloc::<T>(alloc, byte_offset, len_elems, false)
+            .map(DevBufRef::from_meta)
     }
-
     /// Borrow a byte-offset sub-range of `alloc` as an exclusive mutable [`DevBufMut<'a, T>`].
     pub fn mut_alloc<T>(
         &mut self,
@@ -936,24 +731,10 @@ impl<'a> ArenaAccess<'a> {
         byte_offset: usize,
         len_elems: usize,
     ) -> L0Result<DevBufMut<'a, T>> {
-        let base_addr = self.arena.device_addr(alloc)?;
-        let addr = sub_region_addr::<T>(base_addr, alloc.size, byte_offset, len_elems)?;
-        let view = DevBufMut::new_checked(
-            addr,
-            len_elems,
-            self.arena.arena_id(),
-            self.arena.is_synthetic(),
-        )?;
-        let start = alloc
-            .offset
-            .checked_add(byte_offset)
-            .ok_or_else(|| L0Error::InvalidArgument("arena borrow offset overflow".into()))?;
-        self.record_span(alloc.slab_idx, start, view.byte_len(), true)?;
-        Ok(view)
+        self.borrow_alloc::<T>(alloc, byte_offset, len_elems, true)
+            .map(DevBufMut::from_meta)
     }
-
-    /// Borrow a byte-offset sub-range of `alloc` as a read-only [`DevBufRef<'a, T>`] after
-    /// verifying that `expected_arena` matches this arena's current [`ArenaId`].
+    /// Borrow a byte-offset sub-range of `alloc` as a read-only [`DevBufRef<'a, T>`] after checking `expected_arena`.
     pub fn ref_alloc_checked<T>(
         &mut self,
         expected_arena: ArenaId,
@@ -964,9 +745,7 @@ impl<'a> ArenaAccess<'a> {
         self.arena.check_arena_id(expected_arena)?;
         self.ref_alloc(alloc, byte_offset, len_elems)
     }
-
-    /// Borrow a byte-offset sub-range of `alloc` as an exclusive mutable [`DevBufMut<'a, T>`]
-    /// after verifying that `expected_arena` matches this arena's current [`ArenaId`].
+    /// Borrow a byte-offset sub-range of `alloc` as an exclusive mutable [`DevBufMut<'a, T>`] after checking `expected_arena`.
     pub fn mut_alloc_checked<T>(
         &mut self,
         expected_arena: ArenaId,
@@ -980,8 +759,6 @@ impl<'a> ArenaAccess<'a> {
 }
 
 /// Offline synthetic device memory backing for CPU-only tests of [`DevBufRef`] and [`DevBufMut`].
-///
-/// Carries no live Level Zero pointer and cannot be passed to GPU copy/command-list APIs.
 #[derive(Debug)]
 pub struct SyntheticDeviceRegion {
     arena_id: ArenaId,
@@ -992,90 +769,78 @@ pub struct SyntheticDeviceRegion {
 impl SyntheticDeviceRegion {
     /// Construct a validated synthetic device memory region `[base_addr, base_addr + byte_len)`.
     pub fn new(base_addr: u64, byte_len: usize) -> L0Result<Self> {
-        if base_addr == 0 {
-            return Err(L0Error::InvalidArgument(
-                "synthetic device region base address must be non-zero".into(),
-            ));
-        }
-        if byte_len == 0 {
-            return Err(L0Error::InvalidArgument(
-                "synthetic device region byte_len must be > 0".into(),
-            ));
-        }
-        let len_u64 = u64::try_from(byte_len).map_err(|_| {
-            L0Error::InvalidArgument("synthetic device region length exceeds u64".into())
-        })?;
-        if base_addr.checked_add(len_u64).is_none() {
-            return Err(L0Error::InvalidArgument(format!(
-                "synthetic device region address overflow (0x{base_addr:x} + {byte_len})"
-            )));
-        }
+        ensure_l0_arg!(
+            base_addr != 0,
+            "synthetic device region base address must be non-zero"
+        );
+        ensure_l0_arg!(
+            byte_len != 0,
+            "synthetic device region byte_len must be > 0"
+        );
+        let _ = checked_addr_add(base_addr, byte_len, "synthetic device region")?;
         Ok(Self {
             arena_id: ArenaId::next(),
             base_addr,
             byte_len,
         })
     }
-
     /// Current ownership/generation identifier of this synthetic region.
     #[inline]
     pub const fn arena_id(&self) -> ArenaId {
         self.arena_id
     }
-
     /// Base synthetic 64-bit GPU virtual address.
     #[inline]
     pub const fn device_addr(&self) -> u64 {
         self.base_addr
     }
-
     /// Total size of this region in bytes.
     #[inline]
     pub const fn len(&self) -> usize {
         self.byte_len
     }
-
     /// Returns `true` if `len() == 0`.
     #[inline]
     pub const fn is_empty(&self) -> bool {
         self.byte_len == 0
     }
-
     /// Advance the region's generation tag to a fresh [`ArenaId`].
     pub fn reset(&mut self) {
         self.arena_id = ArenaId::next();
     }
-
+    fn full_meta<T>(&self) -> L0Result<BufMeta> {
+        let len = full_region_elem_count::<T>(self.base_addr, self.byte_len)?;
+        BufMeta::new_checked::<T>(self.base_addr, len, self.arena_id, true)
+    }
+    fn subslice_meta<T>(&self, byte_offset: usize, len_elems: usize) -> L0Result<BufMeta> {
+        let addr = sub_region_addr::<T>(self.base_addr, self.byte_len, byte_offset, len_elems)?;
+        BufMeta::new_checked::<T>(addr, len_elems, self.arena_id, true)
+    }
     /// Borrow the entire region as a typed read-only [`DevBufRef`].
     pub fn as_typed_ref<T>(&self) -> L0Result<DevBufRef<'_, T>> {
-        let len_elems = full_region_elem_count::<T>(self.base_addr, self.byte_len)?;
-        DevBufRef::new_checked(self.base_addr, len_elems, self.arena_id, true)
+        self.full_meta::<T>().map(DevBufRef::from_meta)
     }
-
     /// Mutably borrow the entire region as an exclusive [`DevBufMut`].
     pub fn as_typed_mut<T>(&mut self) -> L0Result<DevBufMut<'_, T>> {
-        let len_elems = full_region_elem_count::<T>(self.base_addr, self.byte_len)?;
-        DevBufMut::new_checked(self.base_addr, len_elems, self.arena_id, true)
+        self.full_meta::<T>().map(DevBufMut::from_meta)
     }
-
     /// Borrow a byte-offset sub-region as a typed read-only [`DevBufRef`].
     pub fn typed_subslice_ref<T>(
         &self,
         byte_offset: usize,
         len_elems: usize,
     ) -> L0Result<DevBufRef<'_, T>> {
-        let addr = sub_region_addr::<T>(self.base_addr, self.byte_len, byte_offset, len_elems)?;
-        DevBufRef::new_checked(addr, len_elems, self.arena_id, true)
+        self.subslice_meta::<T>(byte_offset, len_elems)
+            .map(DevBufRef::from_meta)
     }
-
     /// Mutably borrow a byte-offset sub-region as an exclusive [`DevBufMut`].
     pub fn typed_subslice_mut<T>(
         &mut self,
         byte_offset: usize,
         len_elems: usize,
     ) -> L0Result<DevBufMut<'_, T>> {
-        let addr = sub_region_addr::<T>(self.base_addr, self.byte_len, byte_offset, len_elems)?;
-        DevBufMut::new_checked(addr, len_elems, self.arena_id, true)
+        self.subslice_meta::<T>(byte_offset, len_elems)
+            .map(DevBufMut::from_meta)
     }
 }
 
@@ -1085,11 +850,8 @@ mod tests {
 
     #[test]
     fn arena_ids_are_strictly_monotonic_and_unique() {
-        let a = ArenaId::next();
-        let b = ArenaId::next();
-        let c = ArenaId::next();
-        assert!(a.get() < b.get());
-        assert!(b.get() < c.get());
+        let (a, b, c) = (ArenaId::next(), ArenaId::next(), ArenaId::next());
+        assert!(a.get() < b.get() && b.get() < c.get());
         assert_eq!(a.to_string(), format!("arena#{}", a.get()));
     }
 
@@ -1102,20 +864,17 @@ mod tests {
         assert!(DevBufRef::<u64>::new_checked(0x1000, usize::MAX, id, true).is_err());
         assert!(DevBufRef::<u64>::new_checked(u64::MAX - 7, 2, id, true).is_err());
         let ok = DevBufRef::<u64>::new_checked(0x1008, 4, id, true).unwrap();
-        assert_eq!(ok.byte_len(), 32);
-        assert_eq!(ok.end_addr(), 0x1028);
+        assert_eq!((ok.byte_len(), ok.end_addr()), (32, 0x1028));
     }
 
     #[test]
     fn checked_subrange_rejects_overflow_and_oob() {
-        let id = ArenaId::next();
-        let v = DevBufRef::<u32>::new_checked(0x2000, 8, id, true).unwrap();
+        let v = DevBufRef::<u32>::new_checked(0x2000, 8, ArenaId::next(), true).unwrap();
         assert!(v.subslice(usize::MAX, 1).is_err());
         assert!(v.subslice(5, 4).is_err());
         assert!(v.offset(9).is_err());
         assert!(v.split_at(9).is_err());
         let empty = v.subslice(8, 0).unwrap();
-        assert!(empty.is_empty());
-        assert_eq!(empty.device_addr(), v.end_addr());
+        assert!(empty.is_empty() && empty.device_addr() == v.end_addr());
     }
 }

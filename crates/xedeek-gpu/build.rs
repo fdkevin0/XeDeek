@@ -1,4 +1,4 @@
-//! Offline compile-time `EXPECTED_KERNEL_ABI_SHA256` generator for `xedeek-l0`.
+//! Offline compile-time `EXPECTED_KERNEL_ABI_SHA256` generator for `xedeek-gpu`.
 //!
 //! Hashes `src/kernels/pod_abi.toml`, sorted `src/kernels/*.{cpp,hpp}`, and the canonical
 //! `(id, file_name)` pairs declared in `define_kernel_units!` (`src/pack/unit.rs`) without

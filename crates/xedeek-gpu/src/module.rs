@@ -422,7 +422,7 @@ impl LaunchArgs {
 
 /// Builds a [`LaunchArgs`] list from typed kernel ABI arguments in exact Clang capture order.
 ///
-/// Crate-internal so raw `ptr:`/`opt:` tags cannot escape `xedeek-l0`.
+/// Crate-internal so raw `ptr:`/`opt:` tags cannot escape `xedeek-gpu`.
 macro_rules! launch_args {
     (@push $args:ident $(,)?) => {};
     (@push $args:ident, i32: $v:expr $(, $($rest:tt)*)?) => { $args = $args.scalar_i32($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };

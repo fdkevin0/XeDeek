@@ -1,4 +1,4 @@
-//! Safe Cold-L2 GPU hardware probe for `xedeek doctor` (`xedeek-l0`).
+//! Safe Cold-L2 GPU hardware probe for `xedeek doctor` (`xedeek-gpu`).
 //!
 //! Measures 256 MiB D2D copy bandwidth, 64 MiB PCIe H2D/D2H bandwidth, empty-launch latency floor,
 //! and 10 representative Cold-L2 (`>= 48 MiB`) LLM decode operators via `TimestampEventPool`.

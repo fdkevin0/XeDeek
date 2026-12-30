@@ -32,7 +32,7 @@ use crate::pack::zebin::{
     ZePayloadArg, ZebinBlob, ZebinBundle,
 };
 
-/// Magic bytes identifying an `xedeek-l0` `.zebin_pack` archive.
+/// Magic bytes identifying an `xedeek-gpu` `.zebin_pack` archive.
 pub const ZEBIN_PACK_MAGIC: [u8; 4] = *b"XZBP";
 /// Current `.zebin_pack` binary format version (`XZBP` v2).
 pub const ZEBIN_PACK_VERSION: u32 = 2;

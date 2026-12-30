@@ -13,7 +13,7 @@
 //! - [`heap`]: Bulk `.zebin` `.text.<kernel>` resident VRAM Instruction Heap loader.
 //! - [`dispatch`]: Streaming batch buffer ring and synchronous CCS/BCS dispatcher.
 //! - `backend` / `stream` / `sync`: the `L0Context` `XeDirect` backend (instruction window,
-//!   in-order CCS/BCS command streams, and event slots) behind the public `xedeek-l0` handles.
+//!   in-order CCS/BCS command streams, and event slots) behind the public `xedeek-gpu` handles.
 
 pub(crate) mod backend;
 pub(crate) mod device;

@@ -2,7 +2,7 @@
 //!
 //! Isolates nested Rayon parallelism inside [`super::CpuVisionEncoder`] away from the global
 //! Rayon pool and `SpinPool` MoE cores, pinning each worker thread on startup via an injected
-//! affinity callback so `xedeek-hf` stays independent of OS/FFI crates.
+//! affinity callback so `xedeek-frontend` stays independent of OS/FFI crates.
 
 use std::sync::Arc;
 

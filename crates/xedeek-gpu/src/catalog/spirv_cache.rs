@@ -7,9 +7,10 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use xedeek_sys::XdgPaths;
 
 use crate::context::DeviceInfo;
 use crate::unit::{KernelUnit, EXPECTED_KERNEL_ABI_SHA256};
@@ -40,54 +41,21 @@ pub(crate) fn derived_cache_filename(
     )
 }
 
-/// Resolve the derived SPIR-V cache directory from injected `XDG_CACHE_HOME` and `HOME` values.
+/// Resolve the derived SPIR-V cache directory from a resolved [`XdgPaths`].
+///
+/// Returns `None` when neither `XDG_CACHE_HOME` nor `HOME` yielded an absolute cache directory.
 #[must_use]
-pub(crate) fn resolve_derived_cache_dir_with(
-    xdg_cache_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_cache_home.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("xedeek").join("kernels"));
-    }
-    home.filter(|v| !v.is_empty()).map(|h| {
-        PathBuf::from(h)
-            .join(".cache")
-            .join("xedeek")
-            .join("kernels")
-    })
+pub(crate) fn resolve_derived_cache_dir(xdg: &XdgPaths) -> Option<PathBuf> {
+    xdg.cache_dir
+        .is_absolute()
+        .then(|| xdg.cache_dir.join("kernels"))
 }
 
-/// Resolve the full derived native cache file path from injected environment inputs
-/// (testable seam with zero process-environment mutation).
-#[must_use]
-pub(crate) fn resolve_derived_cache_path_with(
-    xdg_cache_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-    abi_sha256: &[u8; 32],
-    device_id: u32,
-    driver_version: u32,
-) -> Option<PathBuf> {
-    resolve_derived_cache_dir_with(xdg_cache_home, home).map(|dir| {
-        dir.join(derived_cache_filename(
-            abi_sha256,
-            device_id,
-            driver_version,
-        ))
-    })
-}
-
-/// Resolve the default derived native cache file path for `info` using `XDG_CACHE_HOME` / `HOME`.
+/// Resolve the default derived native cache file path for `info` using [`XdgPaths::from_env`].
 #[must_use]
 pub(crate) fn resolve_derived_cache_path(info: &DeviceInfo) -> Option<PathBuf> {
-    let xdg = std::env::var_os("XDG_CACHE_HOME");
-    let home = std::env::var_os("HOME");
-    resolve_derived_cache_path_with(
-        xdg.as_deref(),
-        home.as_deref(),
-        &EXPECTED_KERNEL_ABI_SHA256,
-        info.device_id,
-        info.driver_version,
-    )
+    resolve_derived_cache_dir(&XdgPaths::from_env())
+        .map(|dir| derived_cache_path_in_dir(&dir, info))
 }
 
 /// Resolve the derived native cache file path inside an explicit cache directory override.
@@ -153,8 +121,34 @@ pub(crate) fn persist_derived_cache(
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::{OsStr, OsString};
+
     use super::*;
     use crate::zebin::{ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZebinBlob};
+
+    fn resolve_derived_cache_path_with(
+        xdg_cache_home: Option<&OsStr>,
+        home: Option<&OsStr>,
+        abi_sha256: &[u8; 32],
+        device_id: u32,
+        driver_version: u32,
+    ) -> Option<PathBuf> {
+        let xdg = XdgPaths::resolve_with(
+            |key| match key {
+                "XDG_CACHE_HOME" => xdg_cache_home.map(OsString::from),
+                "HOME" => home.map(OsString::from),
+                _ => None,
+            },
+            None,
+        );
+        resolve_derived_cache_dir(&xdg).map(|dir| {
+            dir.join(derived_cache_filename(
+                abi_sha256,
+                device_id,
+                driver_version,
+            ))
+        })
+    }
 
     fn sample_device_info(device_id: u32, driver_version: u32) -> DeviceInfo {
         DeviceInfo {

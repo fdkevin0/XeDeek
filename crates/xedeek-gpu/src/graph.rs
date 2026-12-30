@@ -634,7 +634,7 @@ enum GraphImpl {
 
 /// Safe RAII wrapper over a recordable, replayable `IN_ORDER` command-list graph.
 ///
-/// Implements [`ComputeSink`] while in [`GraphState::Open`] so existing `xedeek-l0` kernel
+/// Implements [`ComputeSink`] while in [`GraphState::Open`] so existing `xedeek-gpu` kernel
 /// facades (`W4a16Kernels`, `MiscKernels`, `AttnKernels`, `MoeKernels`, etc.) can record
 /// directly into a graph with zero kernel-launcher duplication.
 pub struct CommandListGraph {

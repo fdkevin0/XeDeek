@@ -22,7 +22,7 @@ pub mod penalties;
 pub mod structured_output;
 pub mod top_kp;
 
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 
 pub use logprobs::{compute_token_logprob, TokenLogprob, MAX_TOP_LOGPROBS};
@@ -91,7 +91,7 @@ impl TokenSampler {
         let rng = if params.seed != 0 {
             ChaCha20Rng::seed_from_u64(params.seed)
         } else {
-            ChaCha20Rng::from_os_rng()
+            rand::make_rng()
         };
         Self {
             params,

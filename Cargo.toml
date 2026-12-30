@@ -49,15 +49,12 @@ llguidance = { version = "1.9", default-features = false, features = [
   "lark",
 ] }
 proptest = { version = "1", default-features = false, features = ["std"] }
-rand = { version = "0.9", default-features = false, features = [
+rand = { version = "0.10", default-features = false, features = [
   "std",
   "std_rng",
-  "os_rng",
+  "sys_rng",
 ] }
-rand_chacha = { version = "0.9", default-features = false, features = [
-  "std",
-  "os_rng",
-] }
+rand_chacha = { version = "0.10", default-features = false, features = ["std"] }
 ratatui = { version = "0.30", default-features = false, features = [
   "crossterm",
 ] }
@@ -141,8 +138,20 @@ similar_names = "allow"
 struct_field_names = "allow"
 unreadable_literal = "allow"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package.xedeek-cpu]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+strip = false

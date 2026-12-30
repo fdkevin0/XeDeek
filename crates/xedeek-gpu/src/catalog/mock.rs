@@ -1,6 +1,6 @@
 //! CPU-only recording and bounds-checking [`ComputeSink`] for offline kernel dispatch verification.
 //!
-//! Enables exercising [`crate::KernelCatalog`] and every `xedeek-l0` ops facade
+//! Enables exercising [`crate::KernelCatalog`] and every `xedeek-gpu` ops facade
 //! (`W4a16Kernels`, `MoeKernels`, `AttnKernels`, `GdnKernels`, `MlaKernels`, `NemoChonkKernels`,
 //! `MiscKernels`, `LoopKernels`, etc.) without `libze_loader.so.1` or an Intel Arc GPU.
 

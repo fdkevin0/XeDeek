@@ -49,6 +49,7 @@ jobs:
               - 'scripts/check_duplication.py'
               - 'scripts/check_test_hygiene.py'
               - 'scripts/check_dsm_scc.py'
+              - 'scripts/check_isomorphic_enums.py'
               - '.github/workflows/ci.yml'
             python:
               - 'pyproject.toml'
@@ -64,6 +65,7 @@ jobs:
               - 'scripts/check_duplication.py'
               - 'scripts/check_test_hygiene.py'
               - 'scripts/check_dsm_scc.py'
+              - 'scripts/check_isomorphic_enums.py'
               - 'scripts/check.sh'
               - '.github/workflows/ci.yml'
             kernels:
@@ -385,8 +387,8 @@ jobs:
         with:
           key: rust-check
 
-      - name: Run Rust clippy, DSM, and rustdoc checks
-        run: ./scripts/check.sh --strict rust-lint rust-dsm rust-doc
+      - name: Run Rust clippy, DSM, isomorphic-enum, and rustdoc checks
+        run: ./scripts/check.sh --strict rust-lint rust-dsm rust-enums rust-doc
 
   rust-test:
     name: Rust Offline Tests (nextest + doctests)

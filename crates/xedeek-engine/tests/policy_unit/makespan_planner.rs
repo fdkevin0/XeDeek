@@ -1,7 +1,7 @@
 //! Unit and property tests for [`HeterogeneousMakespanPlanner`].
 
 use proptest::prelude::*;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use xedeek_engine::policy::{
     BranchReadyUs, CostCurve, DeviceTopologyProfile, ExpertStorage, ExpertWork,

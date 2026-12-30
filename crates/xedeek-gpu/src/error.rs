@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-/// Result alias for all `xedeek-l0` operations.
+/// Result alias for all `xedeek-gpu` operations.
 pub type L0Result<T> = Result<T, L0Error>;
 
 /// Returns `Err(L0Error::InvalidArgument(...))` if `$cond` is false.
@@ -15,7 +15,7 @@ macro_rules! ensure_l0_arg {
     };
 }
 
-/// Errors returned by `xedeek-l0`.
+/// Errors returned by `xedeek-gpu`.
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum L0Error {

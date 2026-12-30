@@ -32,7 +32,6 @@ pub mod openai;
 pub mod routes;
 pub mod sse;
 pub mod timings;
-mod tool_grammar;
 
 pub use daemon::{control_routes, lifecycle, runner_proto, session};
 pub use daemon_config::DaemonConfig;

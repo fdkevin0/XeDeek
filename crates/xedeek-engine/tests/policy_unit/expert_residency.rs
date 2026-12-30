@@ -1,7 +1,7 @@
 //! Unit and property tests for [`ExpertResidencyTracker`] and layer water-filling.
 
 use proptest::prelude::*;
-use rand::{seq::SliceRandom, Rng, SeedableRng};
+use rand::{seq::SliceRandom, RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use xedeek_engine::policy::residency::{
     adaptive_prompt_fill_swaps, prompt_fill_swap_budget, SwapDecision, COLD_START_DEEP_ROUND_SWAPS,

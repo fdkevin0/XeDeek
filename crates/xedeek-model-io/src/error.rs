@@ -1,4 +1,4 @@
-//! Error types for `xedeek-hf`.
+//! Error types for `xedeek-model-io`.
 
 use thiserror::Error;
 use xedeek_core::CoreError;

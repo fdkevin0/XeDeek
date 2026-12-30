@@ -5,19 +5,15 @@ use crate::error::L0Result;
 use crate::event::Event;
 use crate::hazard::bytes_2d_i32;
 use crate::hot_kernels::HotKernel;
-use crate::ops_common::{ceil_div, clamp_split_k_pow2, wg_tiles_slm, SplitKPolicy};
+use crate::ops_common::{ceil_div, clamp_split_k_pow2, SplitKPolicy};
 use crate::pack::pod_abi::{FusedGateUpSiluPrefillSlmParams, W4a16G32AsymLinearParams};
-use crate::{define_kernel_facade, dispatch_kernel, dispatch_pod, ensure_l0_arg};
+use crate::quant_common::{check_linear_dims, fused_gu_m1_geom, linear_slm_grid, QuantKind};
+use crate::{define_kernel_facade, dispatch_kernel, dispatch_pod};
 
 define_kernel_facade!(
     /// Zero-cost borrowed facade for `W4A16_G32_ASYM` dense linear and fused gate+up SwiGLU kernels.
     W4a16G32AsymKernels
 );
-
-#[inline]
-const fn padded_k_groups(k: i32) -> i32 {
-    ceil_div(k, 64) * 2
-}
 
 impl W4a16G32AsymKernels<'_> {
     /// Launch unified `W4A16_G32_ASYM` linear projection `Y[m, n] = X[m, k] * W^T + residual_add`.
@@ -36,34 +32,33 @@ impl W4a16G32AsymKernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        validate_w4a16_g32_asym_dims("w4a16_g32_asym_linear", m, n, k)?;
-        let (num_n_tiles, active_kg, padded_kg) = (n / 16, k / 32, padded_k_groups(k));
+        let q = QuantKind::W4a16G32Asym;
+        check_linear_dims("w4a16_g32_asym_linear", m, n, k, q.k_align())?;
+        let (num_n_tiles, (active_kg, padded_kg)) = (n / 16, q.moe_k_groups(k));
         let (xb, yb) = (bytes_2d_i32(m, k, 2), bytes_2d_i32(m, n, 2));
         if m == 1 {
-            let sk = SplitKPolicy::linear_w4a16_g32_asym(n, k, 16);
-            let sk_idx = HotKernel::w4a16_sk_idx(sk).unwrap_or(0);
-            let wg_tiles = wg_tiles_slm(sk);
+            let (sk_idx, lx, gx) = linear_slm_grid(
+                SplitKPolicy::linear_w4a16_g32_asym(n, k, 16),
+                true,
+                num_n_tiles,
+            );
             return dispatch_kernel!(
-                self.0, sink, hot: HotKernel::W4a16G32AsymGemvSlm { sk_idx },
-                1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-                [
-                    i32: active_kg, i32: padded_kg, i32: num_n_tiles, r_ptr: (x, xb), r_ptr: qweight,
-                    r_ptr: scale_min, r_opt: (residual_add, yb), w_ptr: (y, yb),
-                ],
+                self.0, sink, hot: HotKernel::W4a16G32AsymGemvSlm { sk_idx }, 1d(lx, gx),
+                [i32: active_kg, i32: padded_kg, i32: num_n_tiles, r_ptr: (x, xb), r_ptr: qweight,
+                 r_ptr: scale_min, r_opt: (residual_add, yb), w_ptr: (y, yb)],
                 signal, wait
             );
         }
         if m <= 8 {
-            let sk = SplitKPolicy::linear_w4a16_g32_asym(n, k, 8);
-            let sk_idx = HotKernel::q8_linear_sk_idx(sk).unwrap_or(0);
-            let wg_tiles = 16 / sk;
+            let (sk_idx, lx, gx) = linear_slm_grid(
+                SplitKPolicy::linear_w4a16_g32_asym(n, k, 8),
+                false,
+                num_n_tiles,
+            );
             return dispatch_kernel!(
-                self.0, sink, hot: HotKernel::W4a16G32AsymDpasVerify { m_idx: (m - 2) as usize, sk_idx },
-                1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-                [
-                    i32: active_kg, i32: padded_kg, i32: num_n_tiles, r_ptr: (x, xb), i32: k,
-                    r_ptr: qweight, r_ptr: scale_min, r_opt: (residual_add, yb), i32: n, w_ptr: (y, yb),
-                ],
+                self.0, sink, hot: HotKernel::W4a16G32AsymDpasVerify { m_idx: (m - 2) as usize, sk_idx }, 1d(lx, gx),
+                [i32: active_kg, i32: padded_kg, i32: num_n_tiles, r_ptr: (x, xb), i32: k,
+                 r_ptr: qweight, r_ptr: scale_min, r_opt: (residual_add, yb), i32: n, w_ptr: (y, yb)],
                 signal, wait
             );
         }
@@ -79,17 +74,11 @@ impl W4a16G32AsymKernels<'_> {
             num_n_tiles,
             active_kg,
             padded_kg,
-            num_m_wgs: 0,
-            num_n_wgs: 0,
+            ..Default::default()
         };
         if m >= 32 {
-            let (num_m_wgs, num_n_wgs) = (ceil_div(m, 128), ceil_div(num_n_tiles, 8));
-            params.num_m_wgs = num_m_wgs;
-            params.num_n_wgs = num_n_wgs;
-            return dispatch_pod!(
-                self.0, sink, hot: HotKernel::W4a16G32AsymDpasPrefillSlm,
-                1d(32, (num_m_wgs * num_n_wgs) as u32), &params, signal, wait
-            );
+            (params.num_m_wgs, params.num_n_wgs) = (ceil_div(m, 128), ceil_div(num_n_tiles, 8));
+            return dispatch_pod!(self.0, sink, hot: HotKernel::W4a16G32AsymDpasPrefillSlm, 1d(32, (params.num_m_wgs * params.num_n_wgs) as u32), &params, signal, wait);
         }
         dispatch_pod!(
             self.0, sink, hot: HotKernel::W4a16G32AsymDpasPrefillSmall,
@@ -112,39 +101,33 @@ impl W4a16G32AsymKernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        validate_w4a16_g32_asym_dims("w4a16_g32_asym_fused_gate_up_silu", m, inter, hidden)?;
-        let (num_tiles, active_kg, padded_kg) = (inter / 16, hidden / 32, padded_k_groups(hidden));
+        let q = QuantKind::W4a16G32Asym;
+        check_linear_dims(
+            "w4a16_g32_asym_fused_gate_up_silu",
+            m,
+            inter,
+            hidden,
+            q.k_align(),
+        )?;
+        let (num_tiles, (active_kg, padded_kg)) = (inter / 16, q.moe_k_groups(hidden));
         let (xb, ob) = (bytes_2d_i32(m, hidden, 2), bytes_2d_i32(m, inter, 2));
         if m == 1 {
-            let desired = if inter <= 512 && active_kg >= 16 {
-                16
-            } else {
-                8
-            };
-            let sk = clamp_split_k_pow2(desired, active_kg);
-            let sk_idx = HotKernel::silu_m1_sk_idx(sk).unwrap_or(0);
-            let wg_tiles = if sk <= 4 { 32 / sk } else { 16 / sk };
+            let (sk, sk_idx, wg) = fused_gu_m1_geom(m, inter, active_kg);
             return dispatch_kernel!(
                 self.0, sink, hot: HotKernel::W4a16G32AsymGateUpSiluM1 { sk_idx },
-                1d((wg_tiles * sk) as u32, ceil_div(num_tiles, wg_tiles) as u32),
-                [
-                    i32: active_kg, i32: padded_kg, i32: num_tiles, r_ptr: (x, xb),
-                    r_ptr: qw_interleaved, r_ptr: sm_interleaved, w_ptr: (out_mid, ob),
-                ],
+                1d((wg * sk) as u32, ceil_div(num_tiles, wg) as u32),
+                [i32: active_kg, i32: padded_kg, i32: num_tiles, r_ptr: (x, xb),
+                 r_ptr: qw_interleaved, r_ptr: sm_interleaved, w_ptr: (out_mid, ob)],
                 signal, wait
             );
         }
         if m <= 8 {
-            let sk = clamp_split_k_pow2(8, active_kg);
-            let sk_idx = HotKernel::q8_linear_sk_idx(sk).unwrap_or(0);
-            let wg_tiles = 16 / sk;
+            let (sk_idx, lx, gx) =
+                linear_slm_grid(clamp_split_k_pow2(8, active_kg), false, num_tiles);
             return dispatch_kernel!(
-                self.0, sink, hot: HotKernel::W4a16G32AsymGateUpSiluVerify { m_idx: (m - 2) as usize, sk_idx },
-                1d((wg_tiles * sk) as u32, ceil_div(num_tiles, wg_tiles) as u32),
-                [
-                    i32: active_kg, i32: padded_kg, i32: num_tiles, r_ptr: (x, xb), i32: hidden,
-                    r_ptr: qw_interleaved, r_ptr: sm_interleaved, i32: inter, w_ptr: (out_mid, ob),
-                ],
+                self.0, sink, hot: HotKernel::W4a16G32AsymGateUpSiluVerify { m_idx: (m - 2) as usize, sk_idx }, 1d(lx, gx),
+                [i32: active_kg, i32: padded_kg, i32: num_tiles, r_ptr: (x, xb), i32: hidden,
+                 r_ptr: qw_interleaved, r_ptr: sm_interleaved, i32: inter, w_ptr: (out_mid, ob)],
                 signal, wait
             );
         }
@@ -164,29 +147,16 @@ impl W4a16G32AsymKernels<'_> {
                 num_m_wgs,
                 num_n_wgs,
             };
-            return dispatch_pod!(
-                self.0, sink, hot: HotKernel::W4a16G32AsymGateUpSiluPrefillSlm,
-                1d(16, (num_m_wgs * num_n_wgs) as u32), &params, signal, wait
-            );
+            return dispatch_pod!(self.0, sink, hot: HotKernel::W4a16G32AsymGateUpSiluPrefillSlm, 1d(16, (num_m_wgs * num_n_wgs) as u32), &params, signal, wait);
         }
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::W4a16G32AsymGateUpSiluPrefillSmall,
             2d((16, 1), (ceil_div(num_tiles, 16) as u32, ceil_div(m, 8) as u32)),
-            [
-                i32: num_tiles, i32: m, i32: active_kg, i32: padded_kg, i32: hidden, r_ptr: (x, xb),
-                r_ptr: qw_interleaved, r_ptr: sm_interleaved, i32: inter, w_ptr: (out_mid, ob),
-            ],
+            [i32: num_tiles, i32: m, i32: active_kg, i32: padded_kg, i32: hidden, r_ptr: (x, xb),
+             r_ptr: qw_interleaved, r_ptr: sm_interleaved, i32: inter, w_ptr: (out_mid, ob)],
             signal, wait
         )
     }
-}
-
-fn validate_w4a16_g32_asym_dims(name: &str, m: i32, n: i32, k: i32) -> L0Result<()> {
-    ensure_l0_arg!(
-        m > 0 && n > 0 && (n % 16) == 0 && k > 0 && (k % 32) == 0,
-        "{name} requires m>0, n>0 (n%16==0), k>0 (k%32==0); got m={m}, n={n}, k={k}"
-    );
-    Ok(())
 }
 
 #[cfg(test)]
@@ -195,13 +165,14 @@ mod tests {
 
     #[test]
     fn padded_k_groups_and_dim_validation() {
-        assert_eq!(padded_k_groups(32), 2);
-        assert_eq!(padded_k_groups(64), 2);
-        assert_eq!(padded_k_groups(96), 4);
-        assert_eq!(padded_k_groups(2880), 90);
-        assert!(validate_w4a16_g32_asym_dims("test", 1, 16, 32).is_ok());
-        assert!(validate_w4a16_g32_asym_dims("test", 1, 16, 96).is_ok());
-        assert!(validate_w4a16_g32_asym_dims("test", 1, 15, 64).is_err());
-        assert!(validate_w4a16_g32_asym_dims("test", 1, 16, 48).is_err());
+        let q = QuantKind::W4a16G32Asym;
+        assert_eq!(q.moe_k_groups(32).1, 2);
+        assert_eq!(q.moe_k_groups(64).1, 2);
+        assert_eq!(q.moe_k_groups(96).1, 4);
+        assert_eq!(q.moe_k_groups(2880).1, 90);
+        assert!(check_linear_dims("test", 1, 16, 32, q.k_align()).is_ok());
+        assert!(check_linear_dims("test", 1, 16, 96, q.k_align()).is_ok());
+        assert!(check_linear_dims("test", 1, 15, 64, q.k_align()).is_err());
+        assert!(check_linear_dims("test", 1, 16, 48, q.k_align()).is_err());
     }
 }

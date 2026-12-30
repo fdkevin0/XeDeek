@@ -54,6 +54,8 @@ mod nvfp4_ops;
 #[path = "ops/common.rs"]
 mod ops_common;
 mod pack;
+#[path = "ops/quant/mod.rs"]
+mod quant_common;
 #[path = "ops/quant/w4a16_g32_asym.rs"]
 mod w4a16_g32_asym_ops;
 #[path = "ops/quant/w4a16.rs"]

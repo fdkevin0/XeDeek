@@ -2,7 +2,7 @@
 
 use half::f16;
 use proptest::prelude::*;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use xedeek_engine::policy::{
     dflash2_step_concentration, sample_dflash2_stochastic_draft, topk_softmax_prob,

@@ -35,10 +35,10 @@ pub struct HardwareCostMetrics {
     /// Host DDR5 DRAM bytes read (cold MoE experts, PLE misses, embed mmap, L2 KV restore).
     #[serde(default)]
     pub ddr5_read_bytes: u64,
-    /// PCIe Host-to-Device DMA bytes copied (`xedeek-l0` H2D delta).
+    /// PCIe Host-to-Device DMA bytes copied (`xedeek-gpu` H2D delta).
     #[serde(default)]
     pub pcie_h2d_bytes: u64,
-    /// PCIe Device-to-Host DMA bytes copied (`xedeek-l0` D2H delta).
+    /// PCIe Device-to-Host DMA bytes copied (`xedeek-gpu` D2H delta).
     #[serde(default)]
     pub pcie_d2h_bytes: u64,
     /// Intel `xe` Blitter/Copy-Engine busy ratio (`0.0..=1.0`, `-1.0` if N/A).
@@ -80,7 +80,7 @@ pub struct HardwareCostMetrics {
     /// Mean hot VRAM hits earned by EPLB-promoted slots prior to eviction (`-1.0` if 0 evictions).
     #[serde(default = "neg_one")]
     pub eplb_hits_before_eviction: f64,
-    /// Fraction of `xedeek-l0` event waits falling back from bounded spin to OS futex (`-1.0` if 0 waits).
+    /// Fraction of `xedeek-gpu` event waits falling back from bounded spin to OS futex (`-1.0` if 0 waits).
     #[serde(default = "neg_one")]
     pub spin_wait_fallback_rate: f64,
 }

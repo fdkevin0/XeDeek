@@ -2,7 +2,7 @@
 //!
 //! Extracts native Intel Arc AOT binaries directly from `icpx -fsycl-targets=spir64_gen`
 //! `.o` object files (`__CLANG_OFFLOAD_BUNDLE__sycl-spir64_gen_image-unknown-unknown`)
-//! so `xedeek-l0` can load them via `zeModuleCreate(ZE_MODULE_FORMAT_NATIVE)` with zero
+//! so `xedeek-gpu` can load them via `zeModuleCreate(ZE_MODULE_FORMAT_NATIVE)` with zero
 //! runtime dependency on `libsycl`.
 
 use std::collections::BTreeMap;

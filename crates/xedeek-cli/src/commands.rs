@@ -2,7 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
 
@@ -732,8 +732,7 @@ pub async fn cmd_self(action: SelfAction, json: bool, xdg: &XdgPaths) -> Result<
         SelfAction::Install(args) => {
             let exe = std::env::current_exe()
                 .context("failed to determine current xedeek executable path")?;
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
+            let home = crate::daemon::systemd::resolve_home_dir(xdg)
                 .context("HOME environment variable is not set")?;
             let path_env = std::env::var_os("PATH");
             let shell = std::env::var("SHELL").ok();
@@ -769,8 +768,7 @@ pub async fn cmd_self(action: SelfAction, json: bool, xdg: &XdgPaths) -> Result<
             emit_json_or_text(&report, json, format_self_update_report)
         }
         SelfAction::Uninstall(args) => {
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
+            let home = crate::daemon::systemd::resolve_home_dir(xdg)
                 .context("HOME environment variable is not set")?;
             let install_dir = home.join(".local").join("bin");
             let report = uninstall_self_with(&args, xdg, &install_dir, &OsCommandRunner)?;

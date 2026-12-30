@@ -14,7 +14,7 @@ Options:
   --strict   Fail if any optional tool is missing (CI mode).
 Subcommands (default: all):
   hygiene shell toml docs typos workflows xe-genxml rust-fmt rust-lint rust-arch
-  rust-cpd test-cpd test-hygiene rust-dsm rust-doc rust-test python-fmt
+  rust-cpd test-cpd test-hygiene rust-dsm rust-enums rust-doc rust-test python-fmt
   python-lint python-test kernels schema deps all
 EOF
 }
@@ -123,6 +123,8 @@ run_rust_dsm() {
   fi
 }
 
+run_rust_enums() { step "rust-enums"; python3 scripts/check_isomorphic_enums.py; }
+
 run_rust_doc() { step "rust-doc"; RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked; }
 
 collect_offline_integration_tests() {
@@ -185,7 +187,7 @@ run_deps() {
 
 ALL_CHECKS=(
   hygiene shell toml docs typos workflows xe-genxml
-  rust-fmt rust-lint rust-arch rust-cpd test-cpd test-hygiene rust-dsm rust-doc rust-test
+  rust-fmt rust-lint rust-arch rust-cpd test-cpd test-hygiene rust-dsm rust-enums rust-doc rust-test
   python-fmt python-lint python-test kernels schema deps
 )
 

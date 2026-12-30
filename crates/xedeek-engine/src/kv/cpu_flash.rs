@@ -373,7 +373,7 @@ fn cast_scales_u16<'a>(
 
 #[cfg(test)]
 mod tests {
-    use rand::Rng;
+    use rand::RngExt;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
     use tempfile::tempdir;

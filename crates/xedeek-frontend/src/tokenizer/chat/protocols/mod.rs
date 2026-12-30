@@ -5,6 +5,9 @@ pub(super) mod qwen4;
 pub(super) mod spec;
 mod stream;
 pub(super) mod template;
+mod tool_grammar;
+
+pub use tool_grammar::{build_tool_grammar, ToolSpec};
 
 use super::message::{
     hash_chat_turn_fnv1a, trim_ws, AssistantTokenLookup, ChatMessage, ChatRequest, EncodedPrompt,

@@ -387,7 +387,7 @@ macro_rules! define_args {
 /// packs [`crate::LaunchArgs`] via [`crate::launch_args!`], enforces synthetic-buffer safety once,
 /// and submits a 1D/2D/3D launch to a [`crate::ComputeSink`].
 ///
-/// Crate-internal so raw kernel dispatch remains encapsulated inside `xedeek-l0`.
+/// Crate-internal so raw kernel dispatch remains encapsulated inside `xedeek-gpu`.
 macro_rules! dispatch_kernel {
     (@submit $sink:expr, $k:expr, 1d($l:expr, $g:expr), $args:expr) => {{
         $crate::ops_common::check_sink_synthetic($sink, $args.has_synthetic())?;

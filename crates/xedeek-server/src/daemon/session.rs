@@ -12,13 +12,13 @@ use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use xedeek_frontend::tokenizer::{
-    hash_chat_turn_fnv1a, ChatMessage, ChatProtocol, EncodedPrompt, IncrementalDetokenizer,
-    ModelTokenizer,
+    build_tool_grammar, hash_chat_turn_fnv1a, ChatMessage, ChatProtocol, EncodedPrompt,
+    IncrementalDetokenizer, ModelTokenizer, ToolSpec,
 };
 use xedeek_frontend::vision::{
     inspect_image_header, ImageHeaderMeta, VisionEmbeddingCache, VisionError,
 };
-use xedeek_runtime::sampler::ThinkFence;
+use xedeek_runtime::sampler::{validate_json_schema, ResponseFormatMode, ThinkFence};
 use xedeek_runtime::telemetry::{
     fnv1a_32, LcpResult, ModelRuntimeInfo, RecentPromptTracker, ServerMetrics, SessionLogger,
 };
@@ -46,7 +46,6 @@ use crate::openai::{
     ValidatedChatRequest, ValidatedCommonParams, ValidatedCompletionRequest, VisionTokenIds,
 };
 use crate::timings::is_eos_token_id;
-use crate::tool_grammar::build_tool_choice_grammar;
 
 fn tok_err_resp(metrics: &ServerMetrics, err: impl std::fmt::Display) -> Response {
     reject_bad_request(
@@ -123,9 +122,44 @@ fn summarize_chat_prefix_and_forensics(
     (sys_tokens, turn_prefix_len, explicit_breakpoints, forensics)
 }
 
+fn build_tool_choice_grammar(
+    protocol: ChatProtocol,
+    tokenizer: &ModelTokenizer,
+    tools: &[ToolDef],
+    tool_choice: &ToolChoice,
+) -> Option<ResponseFormatMode> {
+    let selected: Vec<ToolSpec<'_>> = match tool_choice {
+        ToolChoice::Auto | ToolChoice::None => return None,
+        ToolChoice::Required => tools
+            .iter()
+            .map(|t| ToolSpec {
+                name: &t.name,
+                parameters: t.parameters.as_ref(),
+            })
+            .collect(),
+        ToolChoice::Function(name) => tools
+            .iter()
+            .filter(|t| t.name == *name)
+            .map(|t| ToolSpec {
+                name: &t.name,
+                parameters: t.parameters.as_ref(),
+            })
+            .collect(),
+    };
+    let allow_multiple = matches!(tool_choice, ToolChoice::Required);
+    build_tool_grammar(
+        protocol,
+        |marker| tokenizer.token_to_id(marker),
+        &selected,
+        allow_multiple,
+        |schema| validate_json_schema(schema).is_ok(),
+    )
+    .map(ResponseFormatMode::LarkGrammar)
+}
+
 fn attach_chat_constraints(
     tokenizer: &ModelTokenizer,
-    mode: &mut xedeek_runtime::sampler::ResponseFormatMode,
+    mode: &mut ResponseFormatMode,
     extras: &PreparedExtras,
     max_tokens: usize,
     effective_eos_id: i32,

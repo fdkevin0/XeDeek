@@ -7,7 +7,7 @@ mod tool_call_parser;
 
 use super::{BpeTokenizer, TokenizerError};
 pub use message::*;
-pub use protocols::{ChatStreamOutput, ChatStreamParser};
+pub use protocols::{build_tool_grammar, ChatStreamOutput, ChatStreamParser, ToolSpec};
 use serde::Deserialize;
 use serde_json::Value;
 pub use tool_call_parser::ParsedToolCall;

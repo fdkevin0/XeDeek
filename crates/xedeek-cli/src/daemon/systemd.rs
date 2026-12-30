@@ -118,6 +118,39 @@ pub(crate) fn stage_atomic_copy(src: &Path, dest: &Path, mode: u32) -> Result<()
     Ok(())
 }
 
+/// Derives the user's home directory from default XDG subdirectories when present.
+pub(crate) fn home_dir_from_xdg(xdg: &XdgPaths) -> Option<PathBuf> {
+    let strip = |p: &Path, tail: &[&str]| -> Option<PathBuf> {
+        let mut cur = p;
+        for &seg in tail.iter().rev() {
+            if cur.file_name()?.to_str()? != seg {
+                return None;
+            }
+            cur = cur.parent()?;
+        }
+        (!cur.as_os_str().is_empty() && cur != Path::new(".")).then(|| cur.to_path_buf())
+    };
+    strip(&xdg.data_dir, &[".local", "share", "xedeek"])
+        .or_else(|| strip(&xdg.state_dir, &[".local", "state", "xedeek"]))
+        .or_else(|| strip(&xdg.config_dir, &[".config", "xedeek"]))
+        .or_else(|| strip(&xdg.cache_dir, &[".cache", "xedeek"]))
+}
+
+/// Resolves the user's home directory via [`XdgPaths`] (avoiding direct `HOME` reads outside `xedeek-sys`).
+pub(crate) fn resolve_home_dir(xdg: &XdgPaths) -> Option<PathBuf> {
+    home_dir_from_xdg(xdg).or_else(|| {
+        let base = XdgPaths::resolve_with(
+            |key| {
+                (!key.starts_with("XDG_"))
+                    .then(|| std::env::var_os(key))
+                    .flatten()
+            },
+            None,
+        );
+        home_dir_from_xdg(&base)
+    })
+}
+
 /// Installs the systemd user service and initializes default XDG configs without
 /// overwriting existing user configurations.
 pub fn install_daemon_with(
@@ -130,7 +163,7 @@ pub fn install_daemon_with(
     let target_exe = if args.install_bin {
         let base_home = home_dir
             .map(Path::to_path_buf)
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(|| resolve_home_dir(xdg))
             .context("cannot determine HOME directory for --install-bin")?;
         let dest = base_home.join(".local").join("bin").join("xedeek");
         if current_exe != dest {
