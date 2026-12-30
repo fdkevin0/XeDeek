@@ -10,8 +10,8 @@ use xedeek_core::quant::nvfp4::{
 use xedeek_core::quant::q8::{quantize_pack_q8_g128, ref_gemm_q8_g128, Q8G128Spec};
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 use xedeek_cpu::{
-    cpu_supports_avx512_bf16_vbmi_moe, CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView,
-    CpuMoeEngine, CpuMoeIsa, MoeWeightFormat, Nvfp4ExpertGroup, Nvfp4ExpertView,
+    CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuIsa, CpuMoeEngine,
+    MoeWeightFormat, Nvfp4ExpertGroup, Nvfp4ExpertView,
 };
 
 fn splitmix(state: &mut u64) -> f32 {
@@ -195,10 +195,10 @@ fn verify_nvfp4_parity_all_isas(
         },
     ];
     for isa in [
-        CpuMoeIsa::Scalar,
-        CpuMoeIsa::Avx2,
-        CpuMoeIsa::Avx512,
-        CpuMoeIsa::Avx512Bf16,
+        CpuIsa::Scalar,
+        CpuIsa::Avx2,
+        CpuIsa::Avx512,
+        CpuIsa::Avx512Bf16,
     ] {
         let mut y_1t = vec![0u16; m * hidden];
         let mut y_4t = vec![0u16; m * hidden];
@@ -269,10 +269,10 @@ fn verify_nvfp4_extreme_scales_all_isas() {
     }];
 
     for isa in [
-        CpuMoeIsa::Scalar,
-        CpuMoeIsa::Avx2,
-        CpuMoeIsa::Avx512,
-        CpuMoeIsa::Avx512Bf16,
+        CpuIsa::Scalar,
+        CpuIsa::Avx2,
+        CpuIsa::Avx512,
+        CpuIsa::Avx512Bf16,
     ] {
         let eng = CpuMoeEngine::with_isa(2, isa);
         let mut y_zero = vec![0x3C00u16; 2 * h];
@@ -392,10 +392,10 @@ fn verify_q8_parity_all_isas(m: usize, hidden: usize, inter: usize, seed_val: u6
     }];
 
     for isa in [
-        CpuMoeIsa::Scalar,
-        CpuMoeIsa::Avx2,
-        CpuMoeIsa::Avx512,
-        CpuMoeIsa::Avx512Bf16,
+        CpuIsa::Scalar,
+        CpuIsa::Avx2,
+        CpuIsa::Avx512,
+        CpuIsa::Avx512Bf16,
     ] {
         let eng = CpuMoeEngine::with_isa(4, isa);
         let mut y_prefill = vec![0u16; m * hidden];
@@ -466,7 +466,7 @@ fn q8_g128_parity_across_m1_m2_m4_m8_and_non_power_of_two_tiles() {
 
 #[test]
 fn u16_scale_moe_api_rejects_nvfp4_cleanly() {
-    let eng = CpuMoeEngine::with_isa(1, CpuMoeIsa::Scalar);
+    let eng = CpuMoeEngine::with_isa(1, CpuIsa::Scalar);
     let x = vec![0u16; 128];
     let mut y = vec![0u16; 128];
     let dummy = [CpuExpertView {
@@ -501,13 +501,13 @@ fn measure_nvfp4_us(
     x_m4: &[u16],
     toks: &[usize],
     wts: &[f32],
-    (threads, isa, m, h, i): (usize, CpuMoeIsa, usize, usize, usize),
+    (threads, isa, m, h, i): (usize, CpuIsa, usize, usize, usize),
 ) -> f64 {
     std::thread::scope(|s| {
         s.spawn(|| {
             let eng = CpuMoeEngine::with_isa(threads, isa);
             let mut y_loc = vec![0u16; m * h];
-            let iters = if isa == CpuMoeIsa::Scalar { 6 } else { 40 };
+            let iters = if isa == CpuIsa::Scalar { 6 } else { 40 };
             for ex in pool.iter().take(2) {
                 let g = [Nvfp4ExpertGroup {
                     expert: ex.view(),
@@ -549,13 +549,13 @@ fn measure_q8_us(
     x_m4: &[u16],
     toks: &[usize],
     wts: &[f32],
-    (threads, isa, m, h, i): (usize, CpuMoeIsa, usize, usize, usize),
+    (threads, isa, m, h, i): (usize, CpuIsa, usize, usize, usize),
 ) -> f64 {
     std::thread::scope(|s| {
         s.spawn(|| {
             let eng = CpuMoeEngine::with_isa(threads, isa);
             let mut y_loc = vec![0u16; m * h];
-            let iters = if isa == CpuMoeIsa::Scalar { 6 } else { 40 };
+            let iters = if isa == CpuIsa::Scalar { 6 } else { 40 };
             let (mut ti, mut rw) = ([0usize; 8], [0.0f32; 8]);
             ti[..m].copy_from_slice(toks);
             rw[..m].copy_from_slice(wts);
@@ -651,7 +651,7 @@ fn bench_zen4_nvfp4_and_q8_cold_l3() {
     let (toks_m1, toks_m4, wts_m4) = ([0usize], [0usize, 1, 2, 3], [0.25f32; 4]);
     println!(
         "\n=== Zen 4 Cold-L3 Microbench (H={H}, I={I}, avx512_bf16_vbmi={}) ===",
-        cpu_supports_avx512_bf16_vbmi_moe()
+        CpuIsa::supports_avx512_bf16_vbmi()
     );
     println!(
         "{:<10} {:<14} {:>3} {:>3} {:>10} {:>10} {:>10}",
@@ -659,10 +659,10 @@ fn bench_zen4_nvfp4_and_q8_cold_l3() {
     );
 
     let isas = [
-        CpuMoeIsa::Scalar,
-        CpuMoeIsa::Avx2,
-        CpuMoeIsa::Avx512,
-        CpuMoeIsa::Avx512Bf16,
+        CpuIsa::Scalar,
+        CpuIsa::Avx2,
+        CpuIsa::Avx512,
+        CpuIsa::Avx512Bf16,
     ];
     for threads in [1usize, 6] {
         for m in [1usize, 4] {
@@ -671,7 +671,7 @@ fn bench_zen4_nvfp4_and_q8_cold_l3() {
             for &isa in &isas {
                 let us =
                     measure_nvfp4_us(&nv_pool, &x_m4, toks, &wts_m4[..m], (threads, isa, m, H, I));
-                let label = if isa == CpuMoeIsa::Avx512Bf16 {
+                let label = if isa == CpuIsa::Avx512Bf16 {
                     "AVX512-VBMI+BF"
                 } else {
                     isa.name()

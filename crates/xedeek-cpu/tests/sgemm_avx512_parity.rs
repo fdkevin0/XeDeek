@@ -7,8 +7,9 @@
 use xedeek_cpu::kernels::sgemm_avx512::{
     sgemm_nn_rowmajor, sgemm_nn_rowmajor_isa, sgemm_nn_scalar, sgemm_nt_packed,
     sgemm_nt_packed_isa, sgemm_nt_rowmajor, sgemm_nt_rowmajor_isa, sgemm_nt_rowmajor_scalar,
-    sgemm_nt_scalar, PackedSgemmWeights, SgemmAccum, SgemmEpilogue, SgemmIsa,
+    sgemm_nt_scalar, PackedSgemmWeights, SgemmAccum, SgemmEpilogue,
 };
+use xedeek_cpu::CpuIsa;
 
 fn deterministic_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut state = seed;
@@ -54,7 +55,7 @@ fn assert_nt_packed_parity(
     let mut expected = init.clone();
     sgemm_nt_scalar(&a, &packed, m, bias, accum, epilogue, &mut expected);
 
-    for isa in [SgemmIsa::Avx512, SgemmIsa::Avx2] {
+    for isa in [CpuIsa::Avx512, CpuIsa::Avx2] {
         let mut got = init.clone();
         sgemm_nt_packed_isa(isa, &a, &packed, m, bias, accum, epilogue, &mut got);
         let err = max_abs_diff(&got, &expected);
@@ -81,7 +82,7 @@ fn assert_nt_rowmajor_parity(m: usize, n: usize, k: usize, scale: f32) {
     let mut expected = vec![-99.0_f32; m * n];
     sgemm_nt_rowmajor_scalar(&a, &b_t, m, n, k, scale, &mut expected);
 
-    for isa in [SgemmIsa::Avx512, SgemmIsa::Avx2] {
+    for isa in [CpuIsa::Avx512, CpuIsa::Avx2] {
         let mut got = vec![99.0_f32; m * n];
         sgemm_nt_rowmajor_isa(isa, &a, &b_t, m, n, k, scale, &mut got);
         let err = max_abs_diff(&got, &expected);
@@ -108,7 +109,7 @@ fn assert_nn_rowmajor_parity(m: usize, n: usize, k: usize) {
     let mut expected = vec![-77.0_f32; m * n];
     sgemm_nn_scalar(&a, &b, m, n, k, &mut expected);
 
-    for isa in [SgemmIsa::Avx512, SgemmIsa::Avx2] {
+    for isa in [CpuIsa::Avx512, CpuIsa::Avx2] {
         let mut got = vec![77.0_f32; m * n];
         sgemm_nn_rowmajor_isa(isa, &a, &b, m, n, k, &mut got);
         let err = max_abs_diff(&got, &expected);

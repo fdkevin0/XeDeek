@@ -2,7 +2,7 @@
 
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits, E2M1_LUT};
 
-use crate::types::{resolve_cpu_moe_isa, CpuMoeIsa, MoeWeightFormat};
+use crate::types::{CpuIsa, MoeWeightFormat};
 
 fn assert_group_slices(k: usize, grp: usize, x_len: usize, bias_len: usize) {
     assert!(
@@ -21,22 +21,22 @@ fn assert_group_slices(k: usize, grp: usize, x_len: usize, bias_len: usize) {
 macro_rules! dispatch_simd_isa {
     ($isa:expr, $avx512:ident, $avx2:ident, ($($arg:expr),+ $(,)?)) => {
         match $isa {
-            CpuMoeIsa::Avx512Bf16 | CpuMoeIsa::Avx512 => {
+            CpuIsa::Avx512Bf16 | CpuIsa::Avx512 => {
                 // SAFETY: Caller verified `avx512f` (+ `f16c` where required) and slice bounds.
                 return unsafe { $avx512($($arg),+) };
             }
-            CpuMoeIsa::Avx2 => {
+            CpuIsa::Avx2 => {
                 // SAFETY: Caller verified `avx2` (+ `f16c` where required) and slice bounds.
                 return unsafe { $avx2($($arg),+) };
             }
-            CpuMoeIsa::Scalar => {}
+            CpuIsa::Scalar => {}
         }
     };
 }
 
 /// Converts FP16 `x_f16[k]` to FP32 and precomputes group bias sums for `fmt`.
 pub fn prepare_x_f32(
-    isa: CpuMoeIsa,
+    isa: CpuIsa,
     fmt: MoeWeightFormat,
     x_f16: &[u16],
     x_f32: &mut [f32],
@@ -69,7 +69,7 @@ pub fn prepare_x_f32(
 
 /// Precomputes group bias sums from FP32 `x_f32[k]` for `fmt`.
 pub fn prepare_x_bias_from_f32(
-    isa: CpuMoeIsa,
+    isa: CpuIsa,
     fmt: MoeWeightFormat,
     x_f32: &[f32],
     x_bias: &mut [f32],
@@ -96,7 +96,7 @@ pub fn convert_f32_to_f16(src: &[f32], dst: &mut [u16]) {
     let n = src.len().min(dst.len());
     #[cfg(target_arch = "x86_64")]
     dispatch_simd_isa!(
-        resolve_cpu_moe_isa(),
+        CpuIsa::resolve_from_env(),
         convert_f32_to_f16_avx512,
         convert_f32_to_f16_avx2,
         (&src[..n], &mut dst[..n])
@@ -110,7 +110,7 @@ pub fn convert_f32_to_f16(src: &[f32], dst: &mut [u16]) {
 ///
 /// Designed for host memory read roofline measurement without unsafe code in callers.
 #[must_use]
-pub fn sum_u64_stream(isa: CpuMoeIsa, data: &[u64]) -> u64 {
+pub fn sum_u64_stream(isa: CpuIsa, data: &[u64]) -> u64 {
     let isa = isa.clamp_to_supported();
     #[cfg(target_arch = "x86_64")]
     dispatch_simd_isa!(isa, sum_u64_stream_avx512, sum_u64_stream_avx2, (data));
@@ -133,6 +133,26 @@ pub fn sum_u64_stream(isa: CpuMoeIsa, data: &[u64]) -> u64 {
 pub(crate) fn swiglu_f16_round_scalar(g: f32, u: f32) -> f32 {
     let silu = g / (1.0f32 + (-g).exp());
     f16_bits_to_f32(f32_to_f16_bits(silu * u))
+}
+
+#[inline]
+pub(crate) fn swiglu_softcap_f16_scalar(mut g: f32, mut u: f32, gate_cap: f32, up_cap: f32) -> f32 {
+    if gate_cap > 0.0 {
+        g = (g / gate_cap).tanh() * gate_cap;
+    }
+    if up_cap > 0.0 {
+        u = (u / up_cap).tanh() * up_cap;
+    }
+    swiglu_f16_round_scalar(g, u)
+}
+
+#[inline]
+pub(crate) fn clamped_relu2_scalar(x: f32, clamp_scale: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let y = clamp_scale * (x / clamp_scale).tanh();
+    y * y
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -714,9 +734,9 @@ mod tests {
         let data: Vec<u64> = (0..137u64)
             .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x55aa_1234_5678_9abc)
             .collect();
-        let expected = sum_u64_stream(CpuMoeIsa::Scalar, &data);
-        assert_eq!(sum_u64_stream(CpuMoeIsa::Avx2, &data), expected);
-        assert_eq!(sum_u64_stream(CpuMoeIsa::Avx512, &data), expected);
-        assert_eq!(sum_u64_stream(CpuMoeIsa::Avx512Bf16, &data), expected);
+        let expected = sum_u64_stream(CpuIsa::Scalar, &data);
+        assert_eq!(sum_u64_stream(CpuIsa::Avx2, &data), expected);
+        assert_eq!(sum_u64_stream(CpuIsa::Avx512, &data), expected);
+        assert_eq!(sum_u64_stream(CpuIsa::Avx512Bf16, &data), expected);
     }
 }

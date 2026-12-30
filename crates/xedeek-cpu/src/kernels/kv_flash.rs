@@ -10,7 +10,7 @@ use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
 use xedeek_sys::{InferenceActiveGuard, SpinPool, SyncMutPtr};
 
 use crate::error::CpuMoeError;
-use crate::types::CpuMoeIsa;
+use crate::types::CpuIsa;
 
 /// Tokens per paged KV cache block (matches `xedeek_engine::kv::KV_PAGE_TOKENS`).
 pub const KV_FLASH_PAGE_TOKENS: usize = 64;
@@ -526,7 +526,7 @@ unsafe fn scale_f32_avx2(dst: *mut f32, alpha: f32, head_dim: usize) {
     reason = "register-focused K-page FlashDecoding sweep"
 )]
 fn score_kv_page(
-    isa: CpuMoeIsa,
+    isa: CpuIsa,
     q_group: &[f32],
     gqa_ratio: usize,
     scale: f32,
@@ -547,7 +547,7 @@ fn score_kv_page(
         let k_s = &kv.k_scales[ht * k_s_ht..(ht + 1) * k_s_ht];
         #[cfg(target_arch = "x86_64")]
         match isa {
-            CpuMoeIsa::Avx512Bf16 | CpuMoeIsa::Avx512 => {
+            CpuIsa::Avx512Bf16 | CpuIsa::Avx512 => {
                 // SAFETY: `isa` clamped to host support; `head_dim` in `{64,128,256}` and slices validated.
                 unsafe {
                     decode_kv_head_token_avx512(
@@ -568,7 +568,7 @@ fn score_kv_page(
                 }
                 continue;
             }
-            CpuMoeIsa::Avx2 => {
+            CpuIsa::Avx2 => {
                 // SAFETY: `isa` clamped to host support; `head_dim` in `{64,128,256}` and slices validated.
                 unsafe {
                     decode_kv_head_token_avx2(
@@ -589,7 +589,7 @@ fn score_kv_page(
                 }
                 continue;
             }
-            CpuMoeIsa::Scalar => {}
+            CpuIsa::Scalar => {}
         }
         decode_kv_head_token_scalar(k_is_q4, head_dim, k_d, k_s, &mut kv_tmp[..head_dim]);
         for (r, s_row) in scores.iter_mut().enumerate().take(gqa_ratio) {
@@ -610,7 +610,7 @@ fn score_kv_page(
     reason = "page-block online softmax state update"
 )]
 fn update_page_online_softmax(
-    isa: CpuMoeIsa,
+    isa: CpuIsa,
     gqa_ratio: usize,
     head_dim: usize,
     valid: usize,
@@ -654,7 +654,7 @@ fn update_page_online_softmax(
     reason = "register-focused V-page FlashDecoding accumulation"
 )]
 fn accum_v_page(
-    isa: CpuMoeIsa,
+    isa: CpuIsa,
     gqa_ratio: usize,
     kv: &PagedKvPagesView<'_>,
     base_slot: usize,
@@ -674,7 +674,7 @@ fn accum_v_page(
         let v_s = &kv.v_scales[ht * v_s_ht..(ht + 1) * v_s_ht];
         #[cfg(target_arch = "x86_64")]
         match isa {
-            CpuMoeIsa::Avx512Bf16 | CpuMoeIsa::Avx512 => {
+            CpuIsa::Avx512Bf16 | CpuIsa::Avx512 => {
                 // SAFETY: `isa` clamped to host support; `head_dim` and slices validated.
                 unsafe {
                     decode_kv_head_token_avx512(
@@ -695,7 +695,7 @@ fn accum_v_page(
                 }
                 continue;
             }
-            CpuMoeIsa::Avx2 => {
+            CpuIsa::Avx2 => {
                 // SAFETY: `isa` clamped to host support; `head_dim` and slices validated.
                 unsafe {
                     decode_kv_head_token_avx2(
@@ -716,7 +716,7 @@ fn accum_v_page(
                 }
                 continue;
             }
-            CpuMoeIsa::Scalar => {}
+            CpuIsa::Scalar => {}
         }
         decode_kv_head_token_scalar(v_is_q4, head_dim, v_d, v_s, &mut kv_tmp[..head_dim]);
         for (r, p_row) in probs.iter().enumerate().take(gqa_ratio) {
@@ -737,7 +737,7 @@ fn accum_v_page(
     reason = "register-focused FlashDecoding page-block loop"
 )]
 fn run_kv_head_pages(
-    isa: CpuMoeIsa,
+    isa: CpuIsa,
     q_group: &[f32],
     gqa_ratio: usize,
     scale: f32,
@@ -810,20 +810,20 @@ fn run_kv_head_pages(
 }
 
 #[inline]
-fn scale_slice(isa: CpuMoeIsa, dst: &mut [f32], alpha: f32, head_dim: usize) {
+fn scale_slice(isa: CpuIsa, dst: &mut [f32], alpha: f32, head_dim: usize) {
     #[cfg(target_arch = "x86_64")]
     match isa {
-        CpuMoeIsa::Avx512Bf16 | CpuMoeIsa::Avx512 => {
+        CpuIsa::Avx512Bf16 | CpuIsa::Avx512 => {
             // SAFETY: `isa` clamped to host support and `dst.len() >= head_dim`.
             unsafe { scale_f32_avx512(dst.as_mut_ptr(), alpha, head_dim) };
             return;
         }
-        CpuMoeIsa::Avx2 => {
+        CpuIsa::Avx2 => {
             // SAFETY: `isa` clamped to host support and `dst.len() >= head_dim`.
             unsafe { scale_f32_avx2(dst.as_mut_ptr(), alpha, head_dim) };
             return;
         }
-        CpuMoeIsa::Scalar => {}
+        CpuIsa::Scalar => {}
     }
     let _ = isa;
     for v in &mut dst[..head_dim] {
@@ -901,7 +901,7 @@ fn validate_flash_decode_args(
 )]
 pub(crate) fn eval_cold_kv_flash_decode_core(
     pool: &mut SpinPool,
-    isa: CpuMoeIsa,
+    isa: CpuIsa,
     q_f32: &[f32],
     num_q_heads: usize,
     scale: f32,

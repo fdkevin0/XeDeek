@@ -12,6 +12,7 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
 pub mod calibration;
+pub mod cpu_isa;
 pub mod error;
 pub mod hardware_profile;
 pub mod mmap;
@@ -23,11 +24,12 @@ pub use calibration::{
     lookup_vram_calibration, CalibrationStore, VramCalibrationLookupResult,
     VramCalibrationLookupStatus, VramCalibrationRecord,
 };
+pub use cpu_isa::{CpuIsa, CpuIsaChoice};
 pub use error::SysError;
 pub use hardware_profile::{
-    evaluate_op_health, BaselineHealth, CpuIsaChoice, CpuProfile, DispatchPolicy, EnvCheckStatus,
-    EnvDiagnostic, GpuProfile, HardwareFingerprint, HardwareProfile, HardwareProfileStore,
-    OpDiagnostic, OpHealthInput, OpHealthStatus, OpRegime, DEFAULT_OP_EFFICIENCY_THRESHOLD_PCT,
+    evaluate_op_health, BaselineHealth, CpuProfile, DispatchPolicy, EnvCheckStatus, EnvDiagnostic,
+    GpuProfile, HardwareFingerprint, HardwareProfile, HardwareProfileStore, OpDiagnostic,
+    OpHealthInput, OpHealthStatus, OpRegime, DEFAULT_OP_EFFICIENCY_THRESHOLD_PCT,
     HARDWARE_PROFILE_SCHEMA_VERSION, LATENCY_BOUND_EFFICIENCY_THRESHOLD_PCT,
     READ_WRITE_SYMMETRIC_BW_FACTOR,
 };

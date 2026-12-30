@@ -17,10 +17,7 @@ use xedeek_sys::{
 
 use crate::kernel_skeleton::{run_dn, run_gu, DownAccum, TileRange, TileWeights};
 use crate::simd_util::{prepare_x_bias_from_f32, prepare_x_f32, sum_u64_stream};
-use crate::types::{
-    cpu_supports_avx2_moe, cpu_supports_avx512_bf16_moe, cpu_supports_avx512_moe,
-    resolve_cpu_moe_isa, resolve_isa_choice_with_bf16, CpuIsaChoice, CpuMoeIsa, MoeWeightFormat,
-};
+use crate::types::{CpuIsa, CpuIsaChoice, MoeWeightFormat};
 pub use xedeek_core::{
     evaluate_f32_differential, next_range_f32, percentile_stats, splitmix64, OpCorrectnessResult,
 };
@@ -54,8 +51,8 @@ pub const CPU_DIFF_BF16_REL_TOL: f32 = 8e-3;
 /// Default minimum cosine similarity threshold for CPU differential correctness checks.
 pub const CPU_DIFF_MIN_COS_SIM: f32 = 0.9999;
 
-fn diff_max_abs_tol(isa: CpuMoeIsa, reference: &[f32]) -> f32 {
-    if isa == CpuMoeIsa::Avx512Bf16 {
+fn diff_max_abs_tol(isa: CpuIsa, reference: &[f32]) -> f32 {
+    if isa == CpuIsa::Avx512Bf16 {
         let ref_max_abs = reference
             .iter()
             .copied()
@@ -161,7 +158,7 @@ pub struct CpuHostInfo {
     /// Detected SIMD ISA flags.
     pub isa_flags: CpuIsaFlags,
     /// Default active ISA resolved for this host.
-    pub active_isa: CpuMoeIsa,
+    pub active_isa: CpuIsa,
     /// Logical cores visible in the process `cpuset` / `sched_getaffinity` mask.
     pub visible_logical_cores: usize,
     /// Distinct physical cores visible to the process.
@@ -269,7 +266,7 @@ pub struct CpuOpBenchSample {
     /// Weight quantization format.
     pub fmt: MoeWeightFormat,
     /// Concrete ISA executed for this measurement.
-    pub isa: CpuMoeIsa,
+    pub isa: CpuIsa,
     /// Number of `SpinPool` threads used.
     pub threads: usize,
     /// Number of Cold-L3 rotation slots allocated.
@@ -341,29 +338,28 @@ pub struct CpuDoctorReport {
 impl CpuDoctorReport {
     /// Resolves the concrete CPU ISA selected by the dispatch policy for `fmt`.
     #[must_use]
-    pub fn selected_isa_for(&self, fmt: MoeWeightFormat) -> CpuMoeIsa {
+    pub fn selected_isa_for(&self, fmt: MoeWeightFormat) -> CpuIsa {
         let choice = match fmt {
             MoeWeightFormat::W3A16G64 => self.recommended_w3a16_isa,
             MoeWeightFormat::W4A16G128 | MoeWeightFormat::W4A16G32Asym => {
                 self.recommended_w4a16_isa
             }
-            MoeWeightFormat::Q8G128 | MoeWeightFormat::Nvfp4G16 => CpuIsaChoice::Auto,
+            MoeWeightFormat::Q8G128 | MoeWeightFormat::Mxfp4G32 | MoeWeightFormat::Nvfp4G16 => {
+                CpuIsaChoice::Auto
+            }
         };
         let f = self.host.isa_flags;
         let base_avx512 = f.avx512f && f.avx512bw && f.avx512vl && f.f16c && f.fma;
         let supports_bf16 =
-            (base_avx512 && f.avx512bf16) || self.host.active_isa == CpuMoeIsa::Avx512Bf16;
-        let supports_avx512 = base_avx512
-            || matches!(
-                self.host.active_isa,
-                CpuMoeIsa::Avx512 | CpuMoeIsa::Avx512Bf16
-            );
+            (base_avx512 && f.avx512bf16) || self.host.active_isa == CpuIsa::Avx512Bf16;
+        let supports_avx512 =
+            base_avx512 || matches!(self.host.active_isa, CpuIsa::Avx512 | CpuIsa::Avx512Bf16);
         let supports_avx2 = (f.avx2 && f.f16c && f.fma)
             || matches!(
                 self.host.active_isa,
-                CpuMoeIsa::Avx2 | CpuMoeIsa::Avx512 | CpuMoeIsa::Avx512Bf16
+                CpuIsa::Avx2 | CpuIsa::Avx512 | CpuIsa::Avx512Bf16
             );
-        resolve_isa_choice_with_bf16(choice, supports_bf16, supports_avx512, supports_avx2)
+        choice.resolve_with_caps(supports_bf16, supports_avx512, supports_avx2)
     }
 }
 
@@ -410,7 +406,7 @@ pub fn detect_cpu_host_info(topo: &CpuTopology, spin_pool_threads: usize) -> Cpu
     CpuHostInfo {
         model: read_cpu_model(),
         isa_flags: CpuIsaFlags::detect(),
-        active_isa: resolve_cpu_moe_isa(),
+        active_isa: CpuIsa::resolve_from_env(),
         visible_logical_cores: topo.cpu_order.len(),
         physical_cores: topo.physical_cores,
         l3_domains,
@@ -493,10 +489,10 @@ pub fn select_optimal_moe_gemv_threads(
 #[must_use]
 pub fn select_faster_isa(samples: &[CpuOpBenchSample], fmt: MoeWeightFormat) -> CpuIsaChoice {
     [
-        CpuMoeIsa::Avx512Bf16,
-        CpuMoeIsa::Avx512,
-        CpuMoeIsa::Avx2,
-        CpuMoeIsa::Scalar,
+        CpuIsa::Avx512Bf16,
+        CpuIsa::Avx512,
+        CpuIsa::Avx2,
+        CpuIsa::Scalar,
     ]
     .into_iter()
     .filter_map(|isa| {
@@ -515,18 +511,18 @@ pub fn select_faster_isa(samples: &[CpuOpBenchSample], fmt: MoeWeightFormat) -> 
         Some((isa, sum / cnt as f64))
     })
     .max_by(|a, b| a.1.total_cmp(&b.1))
-    .map_or(CpuIsaChoice::Auto, |(isa, _)| isa.to_isa_choice())
+    .map_or(CpuIsaChoice::Auto, |(isa, _)| isa.to_choice())
 }
 
 /// Returns the candidate ISAs to compare on the current host CPU.
 #[must_use]
-pub fn candidate_benchmark_isas() -> Vec<CpuMoeIsa> {
-    if cpu_supports_avx512_bf16_moe() && cpu_supports_avx2_moe() {
-        vec![CpuMoeIsa::Avx512Bf16, CpuMoeIsa::Avx512, CpuMoeIsa::Avx2]
-    } else if cpu_supports_avx512_moe() && cpu_supports_avx2_moe() {
-        vec![CpuMoeIsa::Avx512, CpuMoeIsa::Avx2]
+pub fn candidate_benchmark_isas() -> Vec<CpuIsa> {
+    if CpuIsa::supports_avx512_bf16() && CpuIsa::supports_avx2() {
+        vec![CpuIsa::Avx512Bf16, CpuIsa::Avx512, CpuIsa::Avx2]
+    } else if CpuIsa::supports_avx512() && CpuIsa::supports_avx2() {
+        vec![CpuIsa::Avx512, CpuIsa::Avx2]
     } else {
-        vec![resolve_cpu_moe_isa()]
+        vec![CpuIsa::resolve_from_env()]
     }
 }
 
@@ -546,12 +542,7 @@ struct ColdL3MoeFixture {
 }
 
 impl ColdL3MoeFixture {
-    fn new(
-        spec: MoeOpSpec,
-        prep_isa: CpuMoeIsa,
-        init_pool: &mut SpinPool,
-        min_slots: usize,
-    ) -> Self {
+    fn new(spec: MoeOpSpec, prep_isa: CpuIsa, init_pool: &mut SpinPool, min_slots: usize) -> Self {
         let (n_rows, k_cols, out_len) = spec.dims();
         let qw_len = spec.fmt.qweight_u32_count(n_rows, k_cols);
         let sc_len = spec.fmt.scale_f16_count(n_rows, k_cols);
@@ -609,7 +600,7 @@ impl ColdL3MoeFixture {
         ((self.num_slots * self.slot_bytes) as f64) / (1024.0 * 1024.0)
     }
 
-    fn run_slot(&self, pool: &mut SpinPool, isa: CpuMoeIsa, slot: usize, out: &mut [f32]) {
+    fn run_slot(&self, pool: &mut SpinPool, isa: CpuIsa, slot: usize, out: &mut [f32]) {
         let slot_qw = &self.qw_pool[slot * self.qw_len..(slot + 1) * self.qw_len];
         let slot_sc = &self.sc_pool[slot * self.sc_len..(slot + 1) * self.sc_len];
         let (spec, qw_s, sc_s) = (self.spec, self.qw_tile_stride, self.sc_tile_stride);
@@ -661,17 +652,17 @@ impl ColdL3MoeFixture {
         });
     }
 
-    fn run_slot0(&self, pool: &mut SpinPool, isa: CpuMoeIsa) -> Vec<f32> {
+    fn run_slot0(&self, pool: &mut SpinPool, isa: CpuIsa) -> Vec<f32> {
         let mut out = vec![f32::NAN; self.out_len];
         self.run_slot(pool, isa, 0, &mut out);
         out
     }
 
-    fn verify_slot0(&self, pool: &mut SpinPool, isa: CpuMoeIsa) -> OpCorrectnessResult {
+    fn verify_slot0(&self, pool: &mut SpinPool, isa: CpuIsa) -> OpCorrectnessResult {
         let actual = self.run_slot0(pool, isa);
-        let mut refs = vec![(CpuMoeIsa::Scalar, "scalar")];
-        if matches!(isa, CpuMoeIsa::Avx512 | CpuMoeIsa::Avx512Bf16) && cpu_supports_avx2_moe() {
-            refs.push((CpuMoeIsa::Avx2, "avx2"));
+        let mut refs = vec![(CpuIsa::Scalar, "scalar")];
+        if matches!(isa, CpuIsa::Avx512 | CpuIsa::Avx512Bf16) && CpuIsa::supports_avx2() {
+            refs.push((CpuIsa::Avx2, "avx2"));
         }
         let (mut nan_count, mut max_abs_diff, mut cos_sim, mut all_passed) =
             (0usize, 0.0f32, 1.0f32, true);
@@ -776,7 +767,7 @@ fn sweep_thread_scale(
 /// Sweeps Cold-L3 MoE expert GEMV latency across CCX-aligned thread counts.
 #[must_use]
 pub fn run_moe_gemv_thread_sweep(
-    isa: CpuMoeIsa,
+    isa: CpuIsa,
     topo: &CpuTopology,
     iters: usize,
 ) -> Vec<ThreadScaleSample> {
@@ -806,7 +797,7 @@ pub fn run_moe_gemv_thread_sweep(
 /// Runs the Cold-L3 (`>= 256 MiB`) host DRAM sequential-read sweep across `SpinPool` thread counts.
 #[must_use]
 pub fn run_host_ram_sweep(
-    isa: CpuMoeIsa,
+    isa: CpuIsa,
     topo: &CpuTopology,
     selected_threads: usize,
     iters: usize,
@@ -857,13 +848,13 @@ pub fn measure_spin_pool_empty_launch_us(pool: &mut SpinPool, warmup: usize, ite
 pub fn bench_moe_spec(
     pool: &mut SpinPool,
     spec: &MoeOpSpec,
-    isas: &[CpuMoeIsa],
+    isas: &[CpuIsa],
     warmup: usize,
     iters: usize,
     host_ram_ceiling_gb_s: f64,
 ) -> Vec<CpuOpBenchSample> {
     let iters = iters.max(1);
-    let fix = ColdL3MoeFixture::new(*spec, resolve_cpu_moe_isa(), pool, 2);
+    let fix = ColdL3MoeFixture::new(*spec, CpuIsa::resolve_from_env(), pool, 2);
     let mut out = vec![f32::NAN; fix.out_len];
     let threads = pool.num_threads();
 
@@ -968,7 +959,7 @@ pub fn bench_ple_mmap_random_lookup(
 pub fn run_cpu_doctor_probe(threads_override: Option<usize>) -> CpuDoctorReport {
     let topo = detect_cpu_topology();
     let max_logical = topo.cpu_order.len().max(1);
-    let active_isa = resolve_cpu_moe_isa();
+    let active_isa = CpuIsa::resolve_from_env();
     let initial_threads = threads_override
         .unwrap_or_else(|| topo.physical_cores.max(1))
         .clamp(1, max_logical);
@@ -1022,7 +1013,7 @@ pub fn run_cpu_doctor_probe(threads_override: Option<usize>) -> CpuDoctorReport 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{cpu_moe_isa_policy, resolve_isa_choice, set_cpu_moe_isa_policy};
+    use crate::types::{cpu_moe_isa_policy, set_cpu_moe_isa_policy};
 
     fn scale_sample(threads: usize, achieved_gb_s: f64) -> ThreadScaleSample {
         ThreadScaleSample {
@@ -1036,7 +1027,7 @@ mod tests {
         }
     }
 
-    fn op_sample(fmt: MoeWeightFormat, isa: CpuMoeIsa, achieved_gb_s: f64) -> CpuOpBenchSample {
+    fn op_sample(fmt: MoeWeightFormat, isa: CpuIsa, achieved_gb_s: f64) -> CpuOpBenchSample {
         CpuOpBenchSample {
             op: "test_op".into(),
             fmt,
@@ -1054,7 +1045,7 @@ mod tests {
         }
     }
 
-    fn assert_oracle_passes(pool: &mut SpinPool, isa: CpuMoeIsa, spec: MoeOpSpec) {
+    fn assert_oracle_passes(pool: &mut SpinPool, isa: CpuIsa, spec: MoeOpSpec) {
         let fix = ColdL3MoeFixture::new(spec, isa, pool, 1);
         let res = fix.verify_slot0(pool, isa);
         assert!(res.passed, "{}: {:?}", spec.name, res.note);
@@ -1110,95 +1101,96 @@ mod tests {
     #[test]
     fn select_faster_isa_picks_per_format_winner() {
         let samples = [
-            op_sample(MoeWeightFormat::W4A16G128, CpuMoeIsa::Avx512, 42.0),
-            op_sample(MoeWeightFormat::W4A16G128, CpuMoeIsa::Avx2, 48.5),
-            op_sample(MoeWeightFormat::W3A16G64, CpuMoeIsa::Avx512, 51.2),
-            op_sample(MoeWeightFormat::W3A16G64, CpuMoeIsa::Avx2, 44.0),
+            op_sample(MoeWeightFormat::W4A16G128, CpuIsa::Avx512, 42.0),
+            op_sample(MoeWeightFormat::W4A16G128, CpuIsa::Avx2, 48.5),
+            op_sample(MoeWeightFormat::W3A16G64, CpuIsa::Avx512, 51.2),
+            op_sample(MoeWeightFormat::W3A16G64, CpuIsa::Avx2, 44.0),
         ];
         assert_eq!(
             select_faster_isa(&samples, MoeWeightFormat::W4A16G128),
-            CpuIsaChoice::Avx2
+            CpuIsaChoice::Fixed(CpuIsa::Avx2)
         );
         assert_eq!(
             select_faster_isa(&samples, MoeWeightFormat::W3A16G64),
-            CpuIsaChoice::Avx512
+            CpuIsaChoice::Fixed(CpuIsa::Avx512)
         );
     }
 
     #[test]
     fn isa_policy_round_trip_and_safe_host_fallback() {
         assert_eq!(
-            resolve_isa_choice(CpuIsaChoice::Avx512, true, true),
-            CpuMoeIsa::Avx512
+            CpuIsaChoice::Fixed(CpuIsa::Avx512).resolve_with_caps(false, true, true),
+            CpuIsa::Avx512
         );
         assert_eq!(
-            resolve_isa_choice(CpuIsaChoice::Avx512, false, true),
-            CpuMoeIsa::Avx2
+            CpuIsaChoice::Fixed(CpuIsa::Avx512).resolve_with_caps(false, false, true),
+            CpuIsa::Avx2
         );
         assert_eq!(
-            resolve_isa_choice(CpuIsaChoice::Avx512, false, false),
-            CpuMoeIsa::Scalar
+            CpuIsaChoice::Fixed(CpuIsa::Avx512).resolve_with_caps(false, false, false),
+            CpuIsa::Scalar
         );
         assert_eq!(
-            resolve_isa_choice(CpuIsaChoice::Avx2, true, true),
-            CpuMoeIsa::Avx2
+            CpuIsaChoice::Fixed(CpuIsa::Avx2).resolve_with_caps(false, true, true),
+            CpuIsa::Avx2
         );
         assert_eq!(
-            resolve_isa_choice(CpuIsaChoice::Avx2, false, false),
-            CpuMoeIsa::Scalar
+            CpuIsaChoice::Fixed(CpuIsa::Avx2).resolve_with_caps(false, false, false),
+            CpuIsa::Scalar
         );
         assert_eq!(
-            resolve_isa_choice(CpuIsaChoice::Scalar, true, true),
-            CpuMoeIsa::Scalar
+            CpuIsaChoice::Fixed(CpuIsa::Scalar).resolve_with_caps(false, true, true),
+            CpuIsa::Scalar
         );
         assert_eq!(
-            resolve_isa_choice(CpuIsaChoice::Auto, true, true),
-            CpuMoeIsa::Avx512
+            CpuIsaChoice::Auto.resolve_with_caps(false, true, true),
+            CpuIsa::Avx512
         );
         assert_eq!(
-            resolve_isa_choice(CpuIsaChoice::Auto, false, true),
-            CpuMoeIsa::Avx2
+            CpuIsaChoice::Auto.resolve_with_caps(false, false, true),
+            CpuIsa::Avx2
         );
         assert_eq!(
-            resolve_isa_choice_with_bf16(CpuIsaChoice::Auto, true, true, true),
-            CpuMoeIsa::Avx512Bf16
+            CpuIsaChoice::Auto.resolve_with_caps(true, true, true),
+            CpuIsa::Avx512Bf16
         );
         assert_eq!(
-            resolve_isa_choice_with_bf16(CpuIsaChoice::Avx512, true, true, true),
-            CpuMoeIsa::Avx512Bf16
+            CpuIsaChoice::Fixed(CpuIsa::Avx512).resolve_with_caps(true, true, true),
+            CpuIsa::Avx512Bf16
         );
         assert_eq!(
-            resolve_isa_choice_with_bf16(CpuIsaChoice::Auto, false, true, true),
-            CpuMoeIsa::Avx512
+            CpuIsaChoice::Auto.resolve_with_caps(false, false, false),
+            CpuIsa::Scalar
         );
         assert_eq!(
-            resolve_isa_choice_with_bf16(CpuIsaChoice::Auto, false, false, true),
-            CpuMoeIsa::Avx2
+            CpuIsaChoice::Fixed(CpuIsa::Avx2).resolve_with_caps(true, true, true),
+            CpuIsa::Avx2
         );
+        assert_eq!(CpuIsa::Avx512Bf16.name(), "AVX-512 BF16");
         assert_eq!(
-            resolve_isa_choice_with_bf16(CpuIsaChoice::Auto, false, false, false),
-            CpuMoeIsa::Scalar
+            CpuIsa::Avx512Bf16.to_choice(),
+            CpuIsaChoice::Fixed(CpuIsa::Avx512Bf16)
         );
-        assert_eq!(
-            resolve_isa_choice_with_bf16(CpuIsaChoice::Avx2, true, true, true),
-            CpuMoeIsa::Avx2
-        );
-        assert_eq!(CpuMoeIsa::Avx512Bf16.name(), "AVX-512 BF16");
-        assert_eq!(CpuMoeIsa::Avx512Bf16.to_isa_choice(), CpuIsaChoice::Avx512);
 
         let prev = cpu_moe_isa_policy();
-        set_cpu_moe_isa_policy(CpuIsaChoice::Avx2, CpuIsaChoice::Avx512);
+        set_cpu_moe_isa_policy(
+            CpuIsaChoice::Fixed(CpuIsa::Avx2),
+            CpuIsaChoice::Fixed(CpuIsa::Avx512),
+        );
         let cur = cpu_moe_isa_policy();
         assert_eq!(
             (cur.w4a16, cur.w3a16),
-            (CpuIsaChoice::Avx2, CpuIsaChoice::Avx512)
+            (
+                CpuIsaChoice::Fixed(CpuIsa::Avx2),
+                CpuIsaChoice::Fixed(CpuIsa::Avx512)
+            )
         );
         set_cpu_moe_isa_policy(prev.w4a16, prev.w3a16);
     }
 
     #[test]
     fn select_faster_isa_skips_failed_correctness_candidate() {
-        let mut fast_broken = op_sample(MoeWeightFormat::W4A16G128, CpuMoeIsa::Avx512, 99.0);
+        let mut fast_broken = op_sample(MoeWeightFormat::W4A16G128, CpuIsa::Avx512, 99.0);
         fast_broken.correctness = Some(OpCorrectnessResult {
             passed: false,
             nan_count: 1,
@@ -1206,7 +1198,7 @@ mod tests {
             cos_sim: 0.0,
             note: Some("canary nan".into()),
         });
-        let mut slower_ok = op_sample(MoeWeightFormat::W4A16G128, CpuMoeIsa::Avx2, 48.0);
+        let mut slower_ok = op_sample(MoeWeightFormat::W4A16G128, CpuIsa::Avx2, 48.0);
         slower_ok.correctness = Some(OpCorrectnessResult {
             passed: true,
             nan_count: 0,
@@ -1216,7 +1208,7 @@ mod tests {
         });
         assert_eq!(
             select_faster_isa(&[fast_broken, slower_ok], MoeWeightFormat::W4A16G128),
-            CpuIsaChoice::Avx2
+            CpuIsaChoice::Fixed(CpuIsa::Avx2)
         );
     }
 
@@ -1224,7 +1216,7 @@ mod tests {
     fn cpu_canary_and_differential_oracles_pass_w4a16_and_w3a16() {
         let topo = detect_cpu_topology();
         let mut pool = SpinPool::with_topology(2.min(topo.cpu_order.len().max(1)), &topo);
-        let isa = resolve_cpu_moe_isa();
+        let isa = CpuIsa::resolve_from_env();
         assert_oracle_passes(
             &mut pool,
             isa,
@@ -1263,20 +1255,20 @@ mod tests {
     #[test]
     fn bf16_differential_tol_scales_with_output_amplitude_and_passes_doctor_swiglu_spec() {
         assert_eq!(
-            diff_max_abs_tol(CpuMoeIsa::Avx512, &[100.0]),
+            diff_max_abs_tol(CpuIsa::Avx512, &[100.0]),
             CPU_DIFF_MAX_ABS_TOL
         );
         assert_eq!(
-            diff_max_abs_tol(CpuMoeIsa::Avx512Bf16, &[1.0]),
+            diff_max_abs_tol(CpuIsa::Avx512Bf16, &[1.0]),
             CPU_DIFF_BF16_MAX_ABS_TOL
         );
         assert!(
-            (diff_max_abs_tol(CpuMoeIsa::Avx512Bf16, &[-30.0, 2.0]) - 30.0 * CPU_DIFF_BF16_REL_TOL)
+            (diff_max_abs_tol(CpuIsa::Avx512Bf16, &[-30.0, 2.0]) - 30.0 * CPU_DIFF_BF16_REL_TOL)
                 .abs()
                 < 1e-6
         );
         let topo = detect_cpu_topology();
         let mut pool = SpinPool::with_topology(2.min(topo.cpu_order.len().max(1)), &topo);
-        assert_oracle_passes(&mut pool, resolve_cpu_moe_isa(), MOE_THREAD_SWEEP_SPEC);
+        assert_oracle_passes(&mut pool, CpuIsa::resolve_from_env(), MOE_THREAD_SWEEP_SPEC);
     }
 }

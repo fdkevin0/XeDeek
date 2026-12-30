@@ -12,9 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use xedeek_core::{ModelRegistry, OpCorrectnessResult};
-use xedeek_cpu::{
-    read_cpu_model, resolve_cpu_moe_isa, run_cpu_doctor_probe, CpuDoctorReport, CpuIsaFlags,
-};
+use xedeek_cpu::{read_cpu_model, run_cpu_doctor_probe, CpuDoctorReport, CpuIsa, CpuIsaFlags};
 use xedeek_gpu::{
     aot_kernel_source_available, inspect_trailer, resolve_kernel_source,
     resolve_kernel_source_for_arch, resolve_pack_path_for_arch, run_gpu_doctor_probe_with_catalog,
@@ -641,7 +639,7 @@ fn collect_live_profile_context(
     let topo = detect_cpu_topology();
     let cpu_model = read_cpu_model();
     let isa_flags = CpuIsaFlags::detect();
-    let active_isa = resolve_cpu_moe_isa();
+    let active_isa = CpuIsa::resolve_from_env();
     let cpuset_cores = topo.cpu_order.len().max(1);
     let osrelease = fs::read_to_string(osrelease_path).ok();
     let gpu_driver = drm_id
@@ -1190,7 +1188,7 @@ mod tests {
 
     #[test]
     fn correctness_failure_forces_op_health_fault_with_diagnostic_note() {
-        use xedeek_cpu::{CpuHostInfo, CpuIsaFlags, CpuMoeIsa, CpuOpBenchSample, MoeWeightFormat};
+        use xedeek_cpu::{CpuHostInfo, CpuIsa, CpuIsaFlags, CpuOpBenchSample, MoeWeightFormat};
         use xedeek_gpu::GpuOpProbeSample;
         use xedeek_sys::CpuIsaChoice;
 
@@ -1198,7 +1196,7 @@ mod tests {
             host: CpuHostInfo {
                 model: "Test CPU".into(),
                 isa_flags: CpuIsaFlags::default(),
-                active_isa: CpuMoeIsa::Avx512,
+                active_isa: CpuIsa::Avx512,
                 visible_logical_cores: 16,
                 physical_cores: 8,
                 l3_domains: 1,
@@ -1208,15 +1206,15 @@ mod tests {
             host_ram_peak_gb_s: 60.0,
             host_ram_optimal_gb_s: 58.0,
             optimal_moe_cpu_threads: 8,
-            recommended_w4a16_isa: CpuIsaChoice::Avx512,
-            recommended_w3a16_isa: CpuIsaChoice::Avx512,
+            recommended_w4a16_isa: CpuIsaChoice::Fixed(CpuIsa::Avx512),
+            recommended_w3a16_isa: CpuIsaChoice::Fixed(CpuIsa::Avx512),
             empty_launch_us: 2.0,
             thread_scaling: vec![],
             ple_result: None,
             op_results: vec![CpuOpBenchSample {
                 op: "moe_w4a16_g128_gate_up_swiglu_H2048_I512".into(),
                 fmt: MoeWeightFormat::W4A16G128,
-                isa: CpuMoeIsa::Avx512,
+                isa: CpuIsa::Avx512,
                 threads: 8,
                 num_slots: 64,
                 pool_mib: 256.0,
@@ -1541,7 +1539,7 @@ mod tests {
 
     #[test]
     fn op_health_grades_only_selected_cpu_isa_per_weight_format() {
-        use xedeek_cpu::{CpuHostInfo, CpuIsaFlags, CpuMoeIsa, CpuOpBenchSample, MoeWeightFormat};
+        use xedeek_cpu::{CpuHostInfo, CpuIsa, CpuIsaFlags, CpuOpBenchSample, MoeWeightFormat};
         use xedeek_sys::CpuIsaChoice;
 
         let mk_cpu_op = |op: &str, fmt, isa, median_us| CpuOpBenchSample {
@@ -1573,7 +1571,7 @@ mod tests {
                     fma: true,
                     f16c: true,
                 },
-                active_isa: CpuMoeIsa::Avx512Bf16,
+                active_isa: CpuIsa::Avx512Bf16,
                 visible_logical_cores: 16,
                 physical_cores: 8,
                 l3_domains: 1,
@@ -1583,8 +1581,8 @@ mod tests {
             host_ram_peak_gb_s: 60.0,
             host_ram_optimal_gb_s: 58.0,
             optimal_moe_cpu_threads: 8,
-            recommended_w4a16_isa: CpuIsaChoice::Avx512,
-            recommended_w3a16_isa: CpuIsaChoice::Avx2,
+            recommended_w4a16_isa: CpuIsaChoice::Fixed(CpuIsa::Avx512),
+            recommended_w3a16_isa: CpuIsaChoice::Fixed(CpuIsa::Avx2),
             empty_launch_us: 2.0,
             thread_scaling: vec![],
             ple_result: None,
@@ -1593,19 +1591,14 @@ mod tests {
                 mk_cpu_op(
                     "w4_gu",
                     MoeWeightFormat::W4A16G128,
-                    CpuMoeIsa::Avx512Bf16,
+                    CpuIsa::Avx512Bf16,
                     20.5,
                 ),
-                mk_cpu_op("w4_gu", MoeWeightFormat::W4A16G128, CpuMoeIsa::Avx512, 80.0),
-                mk_cpu_op("w4_gu", MoeWeightFormat::W4A16G128, CpuMoeIsa::Avx2, 95.0),
+                mk_cpu_op("w4_gu", MoeWeightFormat::W4A16G128, CpuIsa::Avx512, 80.0),
+                mk_cpu_op("w4_gu", MoeWeightFormat::W4A16G128, CpuIsa::Avx2, 95.0),
                 // W3A16: Avx2 is selected (fast -> Ok); Avx512Bf16 is discarded (slow).
-                mk_cpu_op(
-                    "w3_gu",
-                    MoeWeightFormat::W3A16G64,
-                    CpuMoeIsa::Avx512Bf16,
-                    90.0,
-                ),
-                mk_cpu_op("w3_gu", MoeWeightFormat::W3A16G64, CpuMoeIsa::Avx2, 21.0),
+                mk_cpu_op("w3_gu", MoeWeightFormat::W3A16G64, CpuIsa::Avx512Bf16, 90.0),
+                mk_cpu_op("w3_gu", MoeWeightFormat::W3A16G64, CpuIsa::Avx2, 21.0),
             ],
         };
         let gpu = GpuDoctorReport {

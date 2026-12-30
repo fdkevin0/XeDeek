@@ -12,7 +12,7 @@ use crate::kernel_skeleton::{
 use crate::scratch::{ensure_expert_rem, ensure_zeroed, validate_common, GuTask, ScratchBuffers};
 use crate::simd_util::{convert_f32_to_f16, prepare_x_bias_from_f32, prepare_x_f32};
 use crate::types::{
-    CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuMoeIsa, MoeWeightFormat,
+    CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuIsa, MoeWeightFormat,
 };
 
 /// A failed producer must release the other workers without publishing unfinished tiles.
@@ -109,8 +109,8 @@ pub(crate) struct GroupedEvalReq<'a> {
 
 struct GroupedWorkerCtx<'a> {
     req: GroupedEvalReq<'a>,
-    gu_isa: CpuMoeIsa,
-    dn_isa: CpuMoeIsa,
+    gu_isa: CpuIsa,
+    dn_isa: CpuIsa,
     gu: Projection,
     dn: Projection,
     nt: usize,
@@ -486,7 +486,7 @@ fn select_projections(
 pub(crate) fn eval_grouped_core(
     pool: &mut SpinPool,
     sc: &mut ScratchBuffers,
-    (gu_isa, dn_isa): (CpuMoeIsa, CpuMoeIsa),
+    (gu_isa, dn_isa): (CpuIsa, CpuIsa),
     req: GroupedEvalReq<'_>,
     y_out_f16: &mut [u16],
 ) -> Result<(), CpuMoeError> {
@@ -603,7 +603,7 @@ pub(crate) fn tile_range_for_tid(dn_tiles: usize, nt: usize, tid: usize) -> (usi
 mod tests {
     use super::{AtomicUsize, ExpertBarrier, Ordering, SpinPool};
     use crate::engine::CpuMoeEngine;
-    use crate::types::{CpuExpertBatchGroup, CpuExpertView, CpuMoeIsa, MoeWeightFormat};
+    use crate::types::{CpuExpertBatchGroup, CpuExpertView, CpuIsa, MoeWeightFormat};
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use xedeek_core::quant::f32_to_f16_bits;
 
@@ -659,8 +659,8 @@ mod tests {
             },
         ];
         // 2 cold experts x 2 mid_grps = 4 raw tasks < 6T -> triggers `sub_splits = 4` + deferred `mid_bias`.
-        let eng_1t = CpuMoeEngine::with_isa(1, CpuMoeIsa::Avx2);
-        let eng_6t = CpuMoeEngine::with_isa(6, CpuMoeIsa::Avx2);
+        let eng_1t = CpuMoeEngine::with_isa(1, CpuIsa::Avx2);
+        let eng_6t = CpuMoeEngine::with_isa(6, CpuIsa::Avx2);
         let mut y_1t = vec![0u16; 3 * H];
         let mut y_6t = vec![0u16; 3 * H];
         eng_1t

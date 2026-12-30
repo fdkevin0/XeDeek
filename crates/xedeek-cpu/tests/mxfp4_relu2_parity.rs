@@ -3,7 +3,7 @@
 
 use xedeek_core::quant::mxfp4::{dequantize_unpack_mxfp4_g32, pack_mxfp4_from_hf_blocks};
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
-use xedeek_cpu::{CpuMoeEngine, CpuMoeIsa, Mxfp4Relu2ExpertView, Mxfp4Relu2Group};
+use xedeek_cpu::{CpuIsa, CpuMoeEngine, Mxfp4Relu2ExpertView, Mxfp4Relu2Group};
 
 fn ref_gemm_mxfp4_f32_in(
     x_f32: &[f32],
@@ -83,7 +83,7 @@ fn make_test_inputs(m: usize, latent: usize) -> Vec<u16> {
 }
 
 fn eval_m1_isa(
-    isa: CpuMoeIsa,
+    isa: CpuIsa,
     x_f16: &[u16],
     experts: &[Mxfp4Relu2ExpertView<'_>],
     weights: &[f32],
@@ -97,7 +97,7 @@ fn eval_m1_isa(
 }
 
 fn eval_grouped_isa(
-    isa: CpuMoeIsa,
+    isa: CpuIsa,
     x_f16: &[u16],
     m: usize,
     groups: &[Mxfp4Relu2Group<'_>],
@@ -170,7 +170,7 @@ fn assert_mxfp4_bf16_shape_and_cnt_parity(latent: usize, inter: usize, seed: u64
     let single_bf16: Vec<Vec<u16>> = (0..4)
         .map(|t| {
             eval_m1_isa(
-                CpuMoeIsa::Avx512Bf16,
+                CpuIsa::Avx512Bf16,
                 &x_all[t * latent..(t + 1) * latent],
                 &[e0],
                 &[wts_all[t]],
@@ -186,8 +186,8 @@ fn assert_mxfp4_bf16_shape_and_cnt_parity(latent: usize, inter: usize, seed: u64
             route_weights: &wts_all[..cnt],
         }];
         let x_slice = &x_all[..cnt * latent];
-        let y_scalar = eval_grouped_isa(CpuMoeIsa::Scalar, x_slice, cnt, &groups, params);
-        let y_bf16 = eval_grouped_isa(CpuMoeIsa::Avx512Bf16, x_slice, cnt, &groups, params);
+        let y_scalar = eval_grouped_isa(CpuIsa::Scalar, x_slice, cnt, &groups, params);
+        let y_bf16 = eval_grouped_isa(CpuIsa::Avx512Bf16, x_slice, cnt, &groups, params);
         let l2 = l2_rel_err_f16(&y_bf16, &y_scalar);
         let cos = cosine_sim_f16(&y_bf16, &y_scalar);
         assert!(
@@ -200,7 +200,7 @@ fn assert_mxfp4_bf16_shape_and_cnt_parity(latent: usize, inter: usize, seed: u64
         );
         for (t, expected_row) in single_bf16.iter().enumerate().take(cnt.min(4)) {
             let row = &y_bf16[t * latent..(t + 1) * latent];
-            if xedeek_cpu::cpu_supports_avx512_bf16_moe() {
+            if CpuIsa::supports_avx512_bf16() {
                 assert_eq!(
                     row,
                     expected_row.as_slice(),
@@ -249,21 +249,21 @@ fn mxfp4_relu2_m1_and_grouped_match_reference_across_scalar_avx2_avx512() {
         .collect();
 
     let y_scalar = eval_m1_isa(
-        CpuMoeIsa::Scalar,
+        CpuIsa::Scalar,
         &x_f16[..latent],
         &[e0, e1],
         &[0.6, 0.4],
         params,
     );
     let y_avx2 = eval_m1_isa(
-        CpuMoeIsa::Avx2,
+        CpuIsa::Avx2,
         &x_f16[..latent],
         &[e0, e1],
         &[0.6, 0.4],
         params,
     );
     let y_avx512 = eval_m1_isa(
-        CpuMoeIsa::Avx512,
+        CpuIsa::Avx512,
         &x_f16[..latent],
         &[e0, e1],
         &[0.6, 0.4],
@@ -304,9 +304,9 @@ fn mxfp4_relu2_m1_and_grouped_match_reference_across_scalar_avx2_avx512() {
             route_weights: &[0.3, 0.1, 0.8],
         },
     ];
-    let yg_scalar = eval_grouped_isa(CpuMoeIsa::Scalar, &x_f16, m, &groups, params);
-    let yg_avx2 = eval_grouped_isa(CpuMoeIsa::Avx2, &x_f16, m, &groups, params);
-    let yg_avx512 = eval_grouped_isa(CpuMoeIsa::Avx512, &x_f16, m, &groups, params);
+    let yg_scalar = eval_grouped_isa(CpuIsa::Scalar, &x_f16, m, &groups, params);
+    let yg_avx2 = eval_grouped_isa(CpuIsa::Avx2, &x_f16, m, &groups, params);
+    let yg_avx512 = eval_grouped_isa(CpuIsa::Avx512, &x_f16, m, &groups, params);
 
     assert!(
         max_ulp(&yg_scalar, &yg_avx2) <= 1,

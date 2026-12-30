@@ -1,11 +1,11 @@
 //! Hardware profile persistence, ISA/thread dispatch policy, and operator health classification.
 
 use std::collections::BTreeMap;
-use std::fmt;
-use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use xedeek_core::{impl_btree_store, CoreError};
+
+pub use crate::cpu_isa::{CpuIsa, CpuIsaChoice};
 
 /// Current JSON schema version for [`HardwareProfileStore`].
 pub const HARDWARE_PROFILE_SCHEMA_VERSION: u32 = 1;
@@ -39,56 +39,6 @@ impl HardwareFingerprint {
     #[must_use]
     pub fn is_valid(&self) -> bool {
         !self.cpu_model.is_empty() && self.cpuset_cores > 0
-    }
-}
-
-/// Preferred CPU SIMD instruction set for cold-MoE kernel dispatch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CpuIsaChoice {
-    /// Select the highest ISA supported by the host CPU at runtime.
-    #[default]
-    Auto,
-    /// Prefer AVX-512 (`avx512f + avx512bw + avx512vl + f16c + fma`), with safe host fallback.
-    Avx512,
-    /// Prefer AVX2 (`avx2 + f16c + fma`), with safe host fallback.
-    Avx2,
-    /// Portable scalar fallback.
-    Scalar,
-}
-
-impl CpuIsaChoice {
-    /// Canonical lowercase snake_case label matching serde representation.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Avx512 => "avx512",
-            Self::Avx2 => "avx2",
-            Self::Scalar => "scalar",
-        }
-    }
-}
-
-impl fmt::Display for CpuIsaChoice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for CpuIsaChoice {
-    type Err = CoreError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(Self::Auto),
-            "avx512" | "avx-512" => Ok(Self::Avx512),
-            "avx2" => Ok(Self::Avx2),
-            "scalar" => Ok(Self::Scalar),
-            other => Err(CoreError::Validation(format!(
-                "unknown CPU ISA choice '{other}' (expected auto, avx512, avx2, or scalar)"
-            ))),
-        }
     }
 }
 
@@ -595,8 +545,8 @@ mod tests {
             },
             dispatch_policy: DispatchPolicy {
                 optimal_moe_cpu_threads: 8,
-                cpu_moe_w4a16_isa: CpuIsaChoice::Avx2,
-                cpu_moe_w3a16_isa: CpuIsaChoice::Avx512,
+                cpu_moe_w4a16_isa: CpuIsaChoice::Fixed(CpuIsa::Avx2),
+                cpu_moe_w3a16_isa: CpuIsaChoice::Fixed(CpuIsa::Avx512),
             },
             env_checks: vec![EnvDiagnostic {
                 name: "xe_driver".into(),
@@ -634,5 +584,26 @@ mod tests {
             HardwareProfileStore::from_json_str(r#"{"schema_version": 99, "profiles": []}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn hardware_profile_json_backward_compat_isa_strings() {
+        let legacy_policy_json = r#"{"optimal_moe_cpu_threads":8,"cpu_moe_w4a16_isa":"avx2","cpu_moe_w3a16_isa":"avx512"}"#;
+        let policy: DispatchPolicy = serde_json::from_str(legacy_policy_json).unwrap();
+        assert_eq!(policy.cpu_moe_w4a16_isa, CpuIsaChoice::Fixed(CpuIsa::Avx2));
+        assert_eq!(
+            policy.cpu_moe_w3a16_isa,
+            CpuIsaChoice::Fixed(CpuIsa::Avx512)
+        );
+        assert_eq!(serde_json::to_string(&policy).unwrap(), legacy_policy_json);
+
+        let auto_scalar_json = r#"{"optimal_moe_cpu_threads":4,"cpu_moe_w4a16_isa":"auto","cpu_moe_w3a16_isa":"scalar"}"#;
+        let policy2: DispatchPolicy = serde_json::from_str(auto_scalar_json).unwrap();
+        assert_eq!(policy2.cpu_moe_w4a16_isa, CpuIsaChoice::Auto);
+        assert_eq!(
+            policy2.cpu_moe_w3a16_isa,
+            CpuIsaChoice::Fixed(CpuIsa::Scalar)
+        );
+        assert_eq!(serde_json::to_string(&policy2).unwrap(), auto_scalar_json);
     }
 }

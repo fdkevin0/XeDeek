@@ -525,8 +525,8 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
 #[cfg(test)]
 mod tests {
     use xedeek_sys::{
-        evaluate_op_health, BaselineHealth, CpuIsaChoice, CpuProfile, DispatchPolicy, GpuProfile,
-        HardwareFingerprint, OpHealthInput,
+        evaluate_op_health, BaselineHealth, CpuIsa, CpuIsaChoice, CpuProfile, DispatchPolicy,
+        GpuProfile, HardwareFingerprint, OpHealthInput,
     };
 
     use super::*;
@@ -601,8 +601,8 @@ mod tests {
             },
             dispatch_policy: DispatchPolicy {
                 optimal_moe_cpu_threads: 8,
-                cpu_moe_w4a16_isa: CpuIsaChoice::Avx512,
-                cpu_moe_w3a16_isa: CpuIsaChoice::Avx512,
+                cpu_moe_w4a16_isa: CpuIsaChoice::Fixed(CpuIsa::Avx512),
+                cpu_moe_w3a16_isa: CpuIsaChoice::Fixed(CpuIsa::Avx512),
             },
             env_checks,
             op_health,
