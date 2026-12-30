@@ -149,7 +149,7 @@ fn inspect_gpt_oss_manifest_detects_mxfp4_swa_and_yarn() {
             ModelFamily::GptOssMoe,
             TensorDType::Mxfp4G32,
             TensorDType::Mxfp4G32,
-            TensorDType::Q8_0,
+            TensorDType::F16,
             2
         )
     );

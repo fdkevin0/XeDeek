@@ -9,7 +9,7 @@ use xedeek_gpu::{
     Dflash2FusedQkvBidirAttnParams, Dflash2FusedRmsnormConvPrepParams, Dflash2Kernels,
     Dflash2KvAppendParams, Dflash2RmsnormF32ToF16Params, Dflash2SelectorGatesArgs,
     Dflash2TopkCandidatesArgs, ImmediateList, KernelCatalog, L0Context, MiscKernels,
-    PinnedHostBuffer, TypedResidual, W4a16Kernels,
+    PinnedHostBuffer, TypedResidual,
 };
 
 use super::loader::{
@@ -457,7 +457,9 @@ impl DFlash2Runner {
                     vocab: lm.vocab,
                 })
             }
-            WeightQuant::Q8G128 if st.has_own_lm_head => {
+            WeightQuant::Q8G128 | WeightQuant::Mxfp8G32 | WeightQuant::Q6K | WeightQuant::Q5K
+                if st.has_own_lm_head =>
+            {
                 let mut scope = st.workspace_arena.disjoint_scope();
                 let x = ws.norm.borrow_ref::<u16>(&mut scope, steps * h)?;
                 let out = ws
@@ -472,24 +474,27 @@ impl DFlash2Runner {
                     vocab: lm.vocab,
                 })
             }
-            WeightQuant::Q8G128 => {
+            q @ (WeightQuant::Q8G128
+            | WeightQuant::Mxfp8G32
+            | WeightQuant::Q6K
+            | WeightQuant::Q5K) => {
                 let out = lm
                     .f32_scratch
                     .or_else(|| (steps * 2 <= b).then_some(ws.logits_f16.addr()))
                     .ok_or_else(|| {
-                        EngineError::Runtime(
-                            "DFlash2 shared Q8_0 LM head requires logits_f32_scratch".into(),
-                        )
+                        EngineError::Runtime(format!(
+                            "DFlash2 shared {q:?} LM head requires logits_f32_scratch"
+                        ))
                     })?;
-                W4a16Kernels::new(cat).q8_lm_head(
+                crate::lm_head::dispatch_lm_head_f32(
+                    cat,
                     list,
+                    q,
                     ws.norm.addr(),
                     lm.weights.weight_addr(),
                     lm.weights.scale_addr(),
                     out,
-                    steps as i32,
-                    lm.vocab,
-                    h as i32,
+                    (steps as i32, lm.vocab, h as i32),
                 )?;
                 Ok(DraftLogitsOut {
                     is_f16: false,

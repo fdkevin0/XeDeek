@@ -180,6 +180,9 @@ const fn bytes_per_param_ratio(dtype: Option<TensorDType>) -> (u64, u64) {
         Some(TensorDType::F32 | TensorDType::U32) => (4, 1),
         Some(TensorDType::F16) => (2, 1),
         Some(TensorDType::Q8_0 | TensorDType::Fp8E4M3) => (17, 16),
+        Some(TensorDType::Mxfp8G32) => (33, 32),
+        Some(TensorDType::Q6K) => (105, 128),
+        Some(TensorDType::Q5K) => (11, 16),
         Some(TensorDType::W3A16G64) => (7, 16),
         Some(
             TensorDType::W4A16G128

@@ -375,12 +375,17 @@ pub(crate) fn load_mtp_hf_dir(
         || ld.has("lm_head.weight")
         || ld.has("lm_head.qweight");
     let lm_dir = if has_lm { mtp_dir } else { target_dir };
-    let lm_q = if SafetensorsLoader::open(lm_dir).is_ok_and(|l| loader_has_prequant(&l, "lm_head"))
-    {
-        WeightQuant::W4A16G128
-    } else {
-        WeightQuant::Q8G128
-    };
+    let lm_q = SafetensorsLoader::open(lm_dir)
+        .ok()
+        .map_or(WeightQuant::Q8G128, |l| {
+            if loader_has_prequant(&l, "lm_head") {
+                WeightQuant::W4A16G128
+            } else if xedeek_model_io::loader_has_mxfp8(&l, "lm_head") {
+                WeightQuant::Mxfp8G32
+            } else {
+                WeightQuant::Q8G128
+            }
+        });
     let gpu_experts = !should_offload_embedded_mtp_experts(target_cfg);
     let source = CheckpointSource::Safetensors(ld);
     let mut tp = run_two_pass(ctx, list, DeviceArena::new(), Some(&source), fp8, |p| {

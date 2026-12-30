@@ -71,6 +71,35 @@ SPEC_CHECKS = (
             ("kScaleMinF16PerTileKBlock", "SCALE_MIN_F16_PER_TILE_KBLOCK"),
         ),
     ),
+    (
+        "Mxfp8G32Spec",
+        "crates/xedeek-core/src/quant/mxfp8.rs",
+        (*_FP4_PAIRS,),
+    ),
+    (
+        "Q6KSpec",
+        "crates/xedeek-core/src/quant/q6_k.rs",
+        (
+            ("kGroupSize", "GROUP_SIZE"),
+            ("kKBlock", "K_BLOCK"),
+            ("kTileN", "TILE_N"),
+            ("kSubgroupsPerBlock", "SUBGROUPS_PER_BLOCK"),
+            ("kU32PerSubgroup", "U32_PER_SUBGROUP"),
+            ("kScaleU8PerTileGroup", "SCALE_U8_PER_TILE_GROUP"),
+        ),
+    ),
+    (
+        "Q5KSpec",
+        "crates/xedeek-core/src/quant/q5_k.rs",
+        (
+            ("kGroupSize", "GROUP_SIZE"),
+            ("kKBlock", "K_BLOCK"),
+            ("kTileN", "TILE_N"),
+            ("kSubblocksPerBlock", "SUBBLOCKS_PER_BLOCK"),
+            ("kU32PerSubblock", "U32_PER_SUBBLOCK"),
+            ("kScaleU8PerTileGroup", "SCALE_U8_PER_TILE_GROUP"),
+        ),
+    ),
 )
 
 

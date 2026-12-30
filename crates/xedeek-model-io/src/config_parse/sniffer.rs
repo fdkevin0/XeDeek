@@ -242,7 +242,13 @@ impl TensorCatalog {
         let info = self
             .get(&format!("{base}.weight"))
             .or_else(|| self.get(base))?;
-        if info.dtype == "F8_E4M3" || self.has_key(&format!("{base}.weight_scale_inv")) {
+        if info.dtype == "F8_E4M3" {
+            if self.get(&ws).is_some_and(|s| s.dtype == "U8") {
+                return Some(ProbedQuant::PreQuant(TensorDType::Mxfp8G32));
+            }
+            return Some(ProbedQuant::Fp8Source);
+        }
+        if self.has_key(&format!("{base}.weight_scale_inv")) {
             return Some(ProbedQuant::Fp8Source);
         }
         if matches!(info.dtype.as_str(), "BF16" | "F16" | "F32") {
@@ -857,6 +863,7 @@ fn probe_model_quant(
             .map_or(TensorDType::Q8_0, |q| q.resolve_dtype(TensorDType::Q8_0)),
         default_linear: match linear_probe {
             Some(ProbedQuant::PreQuant(TensorDType::Nvfp4G16)) => WeightQuant::Nvfp4G16,
+            Some(ProbedQuant::PreQuant(TensorDType::Mxfp8G32)) => WeightQuant::Mxfp8G32,
             Some(ProbedQuant::PreQuant(TensorDType::Q8_0)) => WeightQuant::Q8G128,
             _ => WeightQuant::W4A16G128,
         },

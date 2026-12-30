@@ -424,6 +424,36 @@ hot_kernels! {
         |t, u| t.for_sk(u, &SK_1_2, |i| H::MoeW4a16G32AsymDownAccum { sk2: i == 1 }, |sk| format!("launch_moe_w4a16_g32_asym_down_accum_implILi{sk}EE")),
     MoeW4a16G32AsymGateUpSwigluGrouped @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymGateUpSwigluGrouped, "launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmxE"),
     MoeW4a16G32AsymDownGroupedStage1 @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymDownGroupedStage1, "launch_moe_w4a16_g32_asym_down_grouped_xmx_stage1E"),
+
+    // DenseQuant (27: 9 per format across MxFp8G32, Q6K, Q5K)
+    DenseQuantGemv { fmt: usize, sk_hi: bool } @ DenseQuant [6] => fmt * 2 + sk_hi as usize ; |t, u| {
+        for (fmt, (pol, hi)) in [("14MxFp8G32Policy", 8), ("9Q6KPolicy", 4), ("9Q5KPolicy", 4)].into_iter().enumerate() {
+            for (i, sk) in [1, hi].into_iter().enumerate() {
+                t.sub(H::DenseQuantGemv { fmt, sk_hi: i == 1 }, u, &format!("launch_dense_quant_gemv_slmINS0_11dense_quant{pol}ELi{sk}EE"));
+            }
+        }
+    },
+    DenseQuantDpasVerify { fmt: usize, m8: bool, sk_hi: bool } @ DenseQuant [12] => fmt * 4 + (m8 as usize) * 2 + sk_hi as usize ; |t, u| {
+        for (fmt, (pol, hi)) in [("14MxFp8G32Policy", 8), ("9Q6KPolicy", 4), ("9Q5KPolicy", 4)].into_iter().enumerate() {
+            for (mi, mb) in [4, 8].into_iter().enumerate() {
+                for (si, sk) in [1, hi].into_iter().enumerate() {
+                    t.sub(H::DenseQuantDpasVerify { fmt, m8: mi == 1, sk_hi: si == 1 }, u, &format!("launch_dense_quant_dpas_verify_slmINS0_11dense_quant{pol}ELi{mb}ELi{sk}EE"));
+                }
+            }
+        }
+    },
+    DenseQuantDpasPrefill { fmt: usize } @ DenseQuant [3] => fmt ; |t, u| {
+        for (fmt, pol) in ["14MxFp8G32Policy", "9Q6KPolicy", "9Q5KPolicy"].into_iter().enumerate() {
+            t.sub(H::DenseQuantDpasPrefill { fmt }, u, &format!("launch_dense_quant_dpas_prefillINS0_11dense_quant{pol}EE"));
+        }
+    },
+    DenseQuantGateUpSilu { fmt: usize, sk_hi: bool } @ DenseQuant [6] => fmt * 2 + sk_hi as usize ; |t, u| {
+        for (fmt, (pol, hi)) in [("14MxFp8G32Policy", 8), ("9Q6KPolicy", 4), ("9Q5KPolicy", 4)].into_iter().enumerate() {
+            for (i, sk) in [1, hi].into_iter().enumerate() {
+                t.sub(H::DenseQuantGateUpSilu { fmt, sk_hi: i == 1 }, u, &format!("launch_dense_quant_gate_up_silu_slmINS0_11dense_quant{pol}ELi{sk}EE"));
+            }
+        }
+    },
 }
 
 impl HotKernel {
@@ -826,8 +856,8 @@ mod tests {
         assert_eq!(table.len(), HOT_KERNEL_COUNT);
         const {
             assert!(
-                HOT_KERNEL_COUNT <= 320,
-                "HOT_KERNEL_COUNT exceeded Stage 7 target (<= 320)"
+                HOT_KERNEL_COUNT <= 350,
+                "HOT_KERNEL_COUNT exceeded Stage 8 PR 1 target (<= 350)"
             );
         }
 

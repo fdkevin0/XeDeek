@@ -141,6 +141,36 @@ struct W4A16G32AsymSpec {
   }
 };
 
+struct Mxfp8G32Spec {
+  static constexpr int kGroupSize = 32;
+  static constexpr int kKBlock = 32;
+  static constexpr int kPackPerU32 = 4;
+  static constexpr int kTileN = 16;
+  static constexpr int kSubsPerGroup = kGroupSize / kPackPerU32;
+  static constexpr int kU32PerTileGroup = 128;
+  static constexpr int kScaleU8PerTileGroup = 16;
+};
+
+struct Q6KSpec {
+  static constexpr int kGroupSize = 256;
+  static constexpr int kKBlock = 256;
+  static constexpr int kTileN = 16;
+  static constexpr int kSubgroupsPerBlock = 16;
+  static constexpr int kU32PerSubgroup = 48;
+  static constexpr int kU32PerTileGroup = 768;
+  static constexpr int kScaleU8PerTileGroup = 288;
+};
+
+struct Q5KSpec {
+  static constexpr int kGroupSize = 256;
+  static constexpr int kKBlock = 256;
+  static constexpr int kTileN = 16;
+  static constexpr int kSubblocksPerBlock = 8;
+  static constexpr int kU32PerSubblock = 80;
+  static constexpr int kU32PerTileGroup = 640;
+  static constexpr int kScaleU8PerTileGroup = 320;
+};
+
 // Anchor one or more kernel launcher functions without repeating cast boilerplate.
 template <typename... Fns>
 inline void anchor_fns(void (**&out)(), Fns... fns) noexcept {

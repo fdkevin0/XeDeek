@@ -95,17 +95,27 @@ fn load_std_layer(
             p.norm("input_layernorm.weight", false, h)?,
             p.norm("post_attention_layernorm.weight", false, h)?,
         );
-        let qkv = p.custom_packed(WeightQuant::Q8G128, qkvd, pad_k, || {
-            Ok(src.load_fused_qkv_q8_padded_k(&qp, &kp, &vp, pad_k)?)
-        })?;
+        let qkv = if pad_k == 0 {
+            p.custom_packed(WeightQuant::F16, qkvd, h, || {
+                Ok(src.load_fused_qkv(&qp, &kp, &vp, TensorDType::F16, (1, 1))?)
+            })?
+        } else {
+            p.custom_packed(WeightQuant::Q8G128, qkvd, pad_k, || {
+                Ok(src.load_fused_qkv_q8_padded_k(&qp, &kp, &vp, pad_k)?)
+            })?
+        };
         let qkv_bias = p.custom_bytes(usize::from(has_qkv_b) * qkvd * 2, || {
             Ok(src
                 .load_fused_qkv_bias_f16(&qp, &kp, &vp)?
                 .unwrap_or_default())
         })?;
-        let o_proj = p.custom_packed(WeightQuant::Q8G128, h, qd, || {
-            Ok(src.load_linear_q8_padded_k(&format!("{lp}.self_attn.o_proj"), qd)?)
-        })?;
+        let o_proj = if pad_k == 0 {
+            p.linear_fixed("self_attn.o_proj", WeightQuant::F16, TensorDType::F16, h, qd)?
+        } else {
+            p.custom_packed(WeightQuant::Q8G128, h, qd, || {
+                Ok(src.load_linear_q8_padded_k(&format!("{lp}.self_attn.o_proj"), qd)?)
+            })?
+        };
         let (o_bias, sinks) = (
             p.f16_if(has("self_attn.o_proj.bias"), "self_attn.o_proj.bias", h)?,
             p.f32_if(has("self_attn.sinks"), "self_attn.sinks", nh)?,
@@ -139,17 +149,31 @@ fn load_std_layer(
     })
 }
 
+#[inline]
+const fn mla_dense_fallback(is_gguf: bool, rows: usize, cols: usize) -> TensorDType {
+    if !is_gguf && rows.is_multiple_of(16) && cols.is_multiple_of(64) {
+        TensorDType::F16
+    } else {
+        TensorDType::Q8_0
+    }
+}
+
 fn load_sep_mlp(
     p: &mut WeightPass<'_>,
+    is_gguf: bool,
     pfx: &str,
     inter: usize,
     h: usize,
 ) -> Result<SeparateMlpWeights, EngineError> {
-    let (q8, k) = (TensorDType::Q8_0, |r| format!("{pfx}.{r}"));
+    let k = |r| format!("{pfx}.{r}");
+    let (fb_gu, fb_dn) = (
+        mla_dense_fallback(is_gguf, inter, h),
+        mla_dense_fallback(is_gguf, h, inter),
+    );
     Ok(args!(SeparateMlpWeights;
-        gate: p.linear_probed(&k("gate_proj"), q8, inter, h)?,
-        up: p.linear_probed(&k("up_proj"), q8, inter, h)?,
-        down: p.linear_probed(&k("down_proj"), q8, h, inter)?))
+        gate: p.linear_probed(&k("gate_proj"), fb_gu, inter, h)?,
+        up: p.linear_probed(&k("up_proj"), fb_gu, inter, h)?,
+        down: p.linear_probed(&k("down_proj"), fb_dn, h, inter)?))
 }
 
 fn upload_packed_at(
@@ -177,7 +201,12 @@ fn load_mla_attn_pass(
     fp8: (usize, usize),
     lp: &str,
 ) -> Result<(DevSlice, DevSlice, MlaAttnWeights), EngineError> {
-    let (q8, k, m) = (TensorDType::Q8_0, |r| format!("{lp}.{r}"), &cfg.mixer);
+    let (q8, k, m, fb) = (
+        TensorDType::Q8_0,
+        |r| format!("{lp}.{r}"),
+        &cfg.mixer,
+        |r, c| mla_dense_fallback(src.is_gguf(), r, c),
+    );
     let (h, q_l, kv_l) = (
         cfg.hidden_size as usize,
         m.q_lora_rank as usize,
@@ -188,11 +217,12 @@ fn load_mla_attn_pass(
         m.qk_nope_head_dim as usize,
         m.v_head_dim as usize,
     );
+    let (fb_qa, fb_kva) = (fb(q_l, h), fb(kv_l + MLA_ROPE_DIM, h));
     let in_ln = p.norm(&k("input_layernorm.weight"), false, h)?;
     let (qa_k, kva_k) = (k("self_attn.q_a_proj"), k("self_attn.kv_a_proj_with_mqa"));
     let (qa_dt, kva_dt) = (
-        src.probe_linear_dtype(&qa_k, q8)?,
-        src.probe_linear_dtype(&kva_k, q8)?,
+        src.probe_linear_dtype(&qa_k, fb_qa)?,
+        src.probe_linear_dtype(&kva_k, fb_kva)?,
     );
     let ((qa_wb, qa_sb), (kva_wb, kva_sb)) = (
         lin_bytes(qa_dt, q_l, h),
@@ -219,8 +249,8 @@ fn load_mla_attn_pass(
         }
     } else {
         (
-            p.linear_probed(&qa_k, q8, q_l, h)?,
-            p.linear_probed(&kva_k, q8, kv_l + MLA_ROPE_DIM, h)?,
+            p.linear_probed(&qa_k, fb_qa, q_l, h)?,
+            p.linear_probed(&kva_k, fb_kva, kv_l + MLA_ROPE_DIM, h)?,
         )
     };
     let qkv_a_fused = q_a_proj.quant == WeightQuant::W4A16G128
@@ -228,12 +258,11 @@ fn load_mla_attn_pass(
         && q_a_proj.w.addr() + qa_wb as u64 == kv_a_proj.w.addr()
         && q_a_proj.s.addr() + qa_sb as u64 == kv_a_proj.s.addr();
     let q_a_norm = p.norm(&k("self_attn.q_a_layernorm.weight"), false, q_l)?;
-    let q_b_proj = p.linear_probed(&k("self_attn.q_b_proj"), q8, nh * (dn + MLA_ROPE_DIM), q_l)?;
+    let qb_n = nh * (dn + MLA_ROPE_DIM);
+    let q_b_proj = p.linear_probed(&k("self_attn.q_b_proj"), fb(qb_n, q_l), qb_n, q_l)?;
     let kv_a_norm = p.custom_bytes(kv_l * 2, || {
-        Ok(cast_slice::<u16, u8>(&f32_slice_to_f16_bits(
-            &src.load_norm_f32(&k("self_attn.kv_a_layernorm.weight"), false)?,
-        ))
-        .to_vec())
+        let norm = src.load_norm_f32(&k("self_attn.kv_a_layernorm.weight"), false)?;
+        Ok(cast_slice::<u16, u8>(&f32_slice_to_f16_bits(&norm)).to_vec())
     })?;
     let kvb_k = k("self_attn.kv_b_proj");
     let kvb_dt = src.probe_mla_kv_b_dtype(&kvb_k, q8)?;
@@ -258,7 +287,7 @@ fn load_mla_attn_pass(
             DevSlice::null(),
         )
     };
-    let o_proj = p.linear_probed(&k("self_attn.o_proj"), q8, h, nh * dv)?;
+    let o_proj = p.linear_probed(&k("self_attn.o_proj"), fb(h, nh * dv), h, nh * dv)?;
     let post_ln = p.norm(&k("post_attention_layernorm.weight"), false, h)?;
     Ok((
         in_ln,
@@ -285,6 +314,7 @@ fn load_mla_layer_pass(
             intermediate_size, ..
         } => ChannelMixerWeights::Dense(DenseMlpWeights::Separate(load_sep_mlp(
             p,
+            src.is_gguf(),
             &format!("{lp}.mlp"),
             intermediate_size as usize,
             h,
@@ -299,6 +329,7 @@ fn load_mla_layer_pass(
                 .then(|| {
                     load_sep_mlp(
                         p,
+                        src.is_gguf(),
                         &format!("{lp}.mlp.shared_experts"),
                         cfg.moe.shared_inter as usize,
                         h,
@@ -352,12 +383,17 @@ pub(super) fn load_std_parts(
         lc.cfg.moe.moe_intermediate_size as usize,
     );
     let (_, embed) = lc.src.load_embed_tokens_f16()?;
-    let lm_p = lc.src.load_lm_head(
-        cfg.tie_word_embeddings,
-        TensorDType::Q8_0,
-        (1, 1),
-        Some(pad_k),
-    )?;
+    let lm_p = if pad_k == 0 {
+        lc.src
+            .load_lm_head(cfg.tie_word_embeddings, TensorDType::F16, (1, 1), None)?
+    } else {
+        lc.src.load_lm_head(
+            cfg.tie_word_embeddings,
+            TensorDType::Q8_0,
+            (1, 1),
+            Some(pad_k),
+        )?
+    };
     let av = (cfg.active_lm_head_vocab as usize).min(lm_p.rows());
     let lm_head =
         LmHeadDevice::load_from_packed_with_active_vocab(lc.ctx, list, &lm_p, av, lc.max_slots)?;
@@ -384,6 +420,8 @@ pub(super) fn load_std_parts(
     let mx = init_moe_exec(lc, list, (nl, ne, eq, act, 0, false), Vec::new())?;
     let effective_wp = if lc.src.is_gguf() {
         "native (GGUF MXFP4_G32+Q8_0)".into()
+    } else if pad_k == 0 {
+        "native (MXFP4_G32+F16)".into()
     } else {
         "native (MXFP4_G32+Q8_0)".into()
     };
@@ -582,7 +620,17 @@ pub(super) fn probe_mla_units(
         man.layer_prefix.strip_suffix("layers.").unwrap_or("model."),
     );
     let lens = ExpertByteLens::compute(q.0, q.1, h, cfg.moe.moe_intermediate_size as usize);
-    let (mut dummy, mut w4) = (Vec::new(), man.lm_head_dtype == TensorDType::W4A16G32Asym);
+    let is_dq = |dt| {
+        matches!(
+            dt,
+            TensorDType::Mxfp8G32 | TensorDType::Q6K | TensorDType::Q5K
+        )
+    };
+    let (mut dummy, mut w4, mut dq) = (
+        Vec::new(),
+        man.lm_head_dtype == TensorDType::W4A16G32Asym,
+        is_dq(man.lm_head_dtype),
+    );
     let mla_ctx = (
         cfg,
         man.layer_prefix.as_str(),
@@ -591,9 +639,9 @@ pub(super) fn probe_mla_units(
     );
     let layer_b = probe_pass(Some(src), man.fp8_block_size, |p| {
         for layer in &plan.layers {
-            w4 |= load_mla_layer_pass(p, src, mla_ctx, layer, (q, lens, 0), &mut dummy)?
-                .2
-                .uses_w4_g32();
+            let lw = load_mla_layer_pass(p, src, mla_ctx, layer, (q, lens, 0), &mut dummy)?.2;
+            w4 |= lw.uses_w4_g32();
+            dq |= lw.uses_dense_quant();
         }
         let _ = p.norm(&format!("{mpfx}norm.weight"), false, h)?;
         Ok(())
@@ -620,10 +668,18 @@ pub(super) fn probe_mla_units(
         KernelUnit::Mla,
     ];
     let g32_e = q.0 == ExpertQuant::W4A16G32Asym || q.1 == ExpertQuant::W4A16G32Asym;
-    let dflash = matches!(man.lm_head_dtype, TensorDType::F16 | TensorDType::Q8_0);
+    let dflash = matches!(
+        man.lm_head_dtype,
+        TensorDType::F16
+            | TensorDType::Q8_0
+            | TensorDType::Mxfp8G32
+            | TensorDType::Q6K
+            | TensorDType::Q5K
+    );
     u.extend(
         [
             (w4, KernelUnit::W4a16G32Asym),
+            (dq, KernelUnit::DenseQuant),
             (g32_e, KernelUnit::MoeW4a16G32Asym),
             (dflash, KernelUnit::Dflash2),
         ]

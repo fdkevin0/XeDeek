@@ -1,5 +1,6 @@
-//! Cross-quantization (`W4A16G128`, `W4A16G32Asym`, `Q8G128`, `NVFP4_G16`, `F16`) dense linear,
-//! QKV, and Gate+Up+SiLU kernel dispatch helpers and [`LinearWeight`] arena upload.
+//! Cross-quantization (`W4A16G128`, `W4A16G32Asym`, `Q8G128`, `NVFP4_G16`, `MXFP8_G32`, `Q6_K`,
+//! `Q5_K`, `F16`) dense linear, QKV, and Gate+Up+SiLU kernel dispatch helpers and [`LinearWeight`]
+//! arena upload.
 
 #[path = "cpu_dense.rs"]
 pub mod cpu_dense;
@@ -7,8 +8,9 @@ pub mod cpu_dense;
 pub use xedeek_core::WeightQuant;
 
 use xedeek_gpu::{
-    ComputeSink, DevBufMut, DevBufRef, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog,
-    L0Error, L0Result, TypedQ8LinearArgs, TypedResidual, TypedW4a16LinearArgs,
+    ComputeSink, DenseQuantFormat, DenseQuantGateUpArgs, DenseQuantKernels, DenseQuantLinearArgs,
+    DevBufMut, DevBufRef, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Error,
+    L0Result, TypedQ8LinearArgs, TypedResidual, TypedW4a16LinearArgs,
 };
 use xedeek_model_io::PackedLinear;
 
@@ -109,6 +111,18 @@ impl<'a> LinearWeightRef<'a> {
                 scales: s.as_typed_ref::<u8>(weight_arena, quant.scale_bytes(n, k))?,
                 global_scale,
             },
+            WeightQuant::Mxfp8G32 => LinearWeightData::Mxfp8G32 {
+                qweight: w.as_typed_ref::<u8>(weight_arena, quant.qweight_bytes(n, k))?,
+                scales: s.as_typed_ref::<u8>(weight_arena, quant.scale_bytes(n, k))?,
+            },
+            WeightQuant::Q6K => LinearWeightData::Q6K {
+                qweight: w.as_typed_ref::<u8>(weight_arena, quant.qweight_bytes(n, k))?,
+                scales: s.as_typed_ref::<u8>(weight_arena, quant.scale_bytes(n, k))?,
+            },
+            WeightQuant::Q5K => LinearWeightData::Q5K {
+                qweight: w.as_typed_ref::<u8>(weight_arena, quant.qweight_bytes(n, k))?,
+                scales: s.as_typed_ref::<u8>(weight_arena, quant.scale_bytes(n, k))?,
+            },
         };
         Ok(Self {
             data,
@@ -159,6 +173,18 @@ impl<'a> LinearWeightRef<'a> {
                 scales: req_s()?.typed_subslice_ref::<u8>(0, quant.scale_bytes(n, k))?,
                 global_scale,
             },
+            WeightQuant::Mxfp8G32 => LinearWeightData::Mxfp8G32 {
+                qweight: w.typed_subslice_ref::<u8>(0, quant.qweight_bytes(n, k))?,
+                scales: req_s()?.typed_subslice_ref::<u8>(0, quant.scale_bytes(n, k))?,
+            },
+            WeightQuant::Q6K => LinearWeightData::Q6K {
+                qweight: w.typed_subslice_ref::<u8>(0, quant.qweight_bytes(n, k))?,
+                scales: req_s()?.typed_subslice_ref::<u8>(0, quant.scale_bytes(n, k))?,
+            },
+            WeightQuant::Q5K => LinearWeightData::Q5K {
+                qweight: w.typed_subslice_ref::<u8>(0, quant.qweight_bytes(n, k))?,
+                scales: req_s()?.typed_subslice_ref::<u8>(0, quant.scale_bytes(n, k))?,
+            },
         };
         Ok(Self {
             data,
@@ -177,6 +203,9 @@ impl<'a> LinearWeightRef<'a> {
             LinearWeightData::W4A16G32Asym { .. } => WeightQuant::W4A16G32Asym,
             LinearWeightData::Q8G128 { .. } => WeightQuant::Q8G128,
             LinearWeightData::Nvfp4G16 { .. } => WeightQuant::Nvfp4G16,
+            LinearWeightData::Mxfp8G32 { .. } => WeightQuant::Mxfp8G32,
+            LinearWeightData::Q6K { .. } => WeightQuant::Q6K,
+            LinearWeightData::Q5K { .. } => WeightQuant::Q5K,
         }
     }
 
@@ -189,7 +218,10 @@ impl<'a> LinearWeightRef<'a> {
             LinearWeightData::W4A16G128 { qweight, .. }
             | LinearWeightData::Q8G128 { qweight, .. } => qweight.device_addr(),
             LinearWeightData::W4A16G32Asym { qweight, .. }
-            | LinearWeightData::Nvfp4G16 { qweight, .. } => qweight.device_addr(),
+            | LinearWeightData::Nvfp4G16 { qweight, .. }
+            | LinearWeightData::Mxfp8G32 { qweight, .. }
+            | LinearWeightData::Q6K { qweight, .. }
+            | LinearWeightData::Q5K { qweight, .. } => qweight.device_addr(),
         }
     }
 
@@ -202,7 +234,10 @@ impl<'a> LinearWeightRef<'a> {
             LinearWeightData::W4A16G128 { scales, .. }
             | LinearWeightData::Q8G128 { scales, .. } => scales.device_addr(),
             LinearWeightData::W4A16G32Asym { scales, .. }
-            | LinearWeightData::Nvfp4G16 { scales, .. } => scales.device_addr(),
+            | LinearWeightData::Nvfp4G16 { scales, .. }
+            | LinearWeightData::Mxfp8G32 { scales, .. }
+            | LinearWeightData::Q6K { scales, .. }
+            | LinearWeightData::Q5K { scales, .. } => scales.device_addr(),
         }
     }
 
@@ -252,35 +287,54 @@ impl<'a> LinearWeightRef<'a> {
                     None,
                     &[],
                 ),
-            LinearWeightData::F16 { weight } => {
-                let res_addr = validate_linear_io(x, &out, residual, m, n, k)?;
-                xedeek_gpu::W4a16Kernels::new(catalog).f16_linear(
+            _ => {
+                let res = validate_linear_io(x, &out, residual, m, n, k)?;
+                self.dispatch_addr_linear(
+                    catalog,
                     sink,
-                    &xedeek_gpu::F16LinearArgs {
-                        x: x.device_addr(),
-                        weight: weight.device_addr(),
-                        out: out.device_addr(),
-                        m,
-                        n,
-                        k,
-                        epilogue: xedeek_gpu::F16Epilogue::Linear { residual: res_addr },
-                    },
-                    None,
-                    &[],
+                    (x.device_addr(), out.device_addr(), res),
+                    (m, n, k),
                 )
             }
-            LinearWeightData::W4A16G32Asym { qweight, scales } => {
-                let res_addr = validate_linear_io(x, &out, residual, m, n, k)?;
-                xedeek_gpu::W4a16G32AsymKernels::new(catalog).w4a16_g32_asym_linear(
-                    sink,
-                    x.device_addr(),
-                    qweight.device_addr(),
-                    scales.device_addr(),
-                    out.device_addr(),
+        }
+    }
+
+    fn dispatch_addr_linear<S: ComputeSink + ?Sized>(
+        &self,
+        catalog: &KernelCatalog,
+        sink: &mut S,
+        (xa, ya, res): (u64, u64, Option<u64>),
+        (m, n, k): (i32, i32, i32),
+    ) -> L0Result<()> {
+        match self.data {
+            LinearWeightData::F16 { weight } => xedeek_gpu::W4a16Kernels::new(catalog).f16_linear(
+                sink,
+                &xedeek_gpu::F16LinearArgs {
+                    x: xa,
+                    weight: weight.device_addr(),
+                    out: ya,
                     m,
                     n,
                     k,
-                    res_addr,
+                    epilogue: xedeek_gpu::F16Epilogue::Linear {
+                        bias: None,
+                        residual: res,
+                    },
+                },
+                None,
+                &[],
+            ),
+            LinearWeightData::W4A16G32Asym { qweight, scales } => {
+                xedeek_gpu::W4a16G32AsymKernels::new(catalog).w4a16_g32_asym_linear(
+                    sink,
+                    xa,
+                    qweight.device_addr(),
+                    scales.device_addr(),
+                    ya,
+                    m,
+                    n,
+                    k,
+                    res,
                     None,
                     &[],
                 )
@@ -289,24 +343,75 @@ impl<'a> LinearWeightRef<'a> {
                 qweight,
                 scales,
                 global_scale,
-            } => {
-                let res_addr = validate_linear_io(x, &out, residual, m, n, k)?;
-                xedeek_gpu::Nvfp4Kernels::new(catalog).nvfp4_linear(
-                    sink,
-                    x.device_addr(),
-                    qweight.device_addr(),
-                    scales.device_addr(),
-                    global_scale,
-                    out.device_addr(),
-                    m,
-                    n,
-                    k,
-                    res_addr,
-                    None,
-                    &[],
-                )
+            } => xedeek_gpu::Nvfp4Kernels::new(catalog).nvfp4_linear(
+                sink,
+                xa,
+                qweight.device_addr(),
+                scales.device_addr(),
+                global_scale,
+                ya,
+                m,
+                n,
+                k,
+                res,
+                None,
+                &[],
+            ),
+            LinearWeightData::Mxfp8G32 { qweight, scales }
+            | LinearWeightData::Q6K { qweight, scales }
+            | LinearWeightData::Q5K { qweight, scales } => dispatch_dense_quant_linear(
+                catalog,
+                sink,
+                self.quant(),
+                (xa, qweight.device_addr(), scales.device_addr(), ya),
+                (None, res),
+                (m, n, k),
+            ),
+            LinearWeightData::W4A16G128 { .. } | LinearWeightData::Q8G128 { .. } => {
+                unreachable!("handled in LinearWeightRef::dispatch")
             }
         }
+    }
+}
+
+#[inline]
+fn dispatch_dense_quant_linear<S: ComputeSink + ?Sized>(
+    catalog: &KernelCatalog,
+    sink: &mut S,
+    quant: WeightQuant,
+    (x, qweight, scales, y): (u64, u64, u64, u64),
+    (bias, residual_add): (Option<u64>, Option<u64>),
+    (m, n, k): (i32, i32, i32),
+) -> L0Result<()> {
+    let fmt = dense_quant_format(quant).expect("dense quant format");
+    DenseQuantKernels::new(catalog).linear(
+        sink,
+        fmt,
+        &DenseQuantLinearArgs {
+            x,
+            qweight,
+            scales,
+            bias,
+            residual_add,
+            y,
+            m,
+            n,
+            k,
+            fp32_out: false,
+        },
+        None,
+        &[],
+    )
+}
+
+/// Maps `Mxfp8G32` / `Q6K` / `Q5K` [`WeightQuant`] to its ESIMD [`DenseQuantFormat`].
+#[inline]
+pub(crate) const fn dense_quant_format(q: WeightQuant) -> Option<DenseQuantFormat> {
+    match q {
+        WeightQuant::Mxfp8G32 => Some(DenseQuantFormat::Mxfp8G32),
+        WeightQuant::Q6K => Some(DenseQuantFormat::Q6K),
+        WeightQuant::Q5K => Some(DenseQuantFormat::Q5K),
+        _ => None,
     }
 }
 
@@ -419,8 +524,9 @@ impl LinearWeight {
             .dispatch(catalog, sink, x_buf, out_buf, res_mode, m)
     }
 
-    /// Launches `Q8G128` linear projection with optional FP16 bias and optional in-place residual.
-    pub(crate) fn linear_q8_bias_residual<S: ComputeSink + ?Sized>(
+    /// Launches `Q8G128`, `F16`, `Mxfp8G32`, `Q6K`, or `Q5K` linear projection with optional FP16
+    /// bias and optional in-place residual.
+    pub(crate) fn linear_bias_residual<S: ComputeSink + ?Sized>(
         &self,
         catalog: &KernelCatalog,
         sink: &mut S,
@@ -429,36 +535,97 @@ impl LinearWeight {
         (x, out, bias, in_place): (DevSlice, DevSlice, DevSlice, bool),
         m: i32,
     ) -> L0Result<()> {
-        let LinearWeightData::Q8G128 { qweight, scales } = self.borrow(weight_arena)?.data else {
-            return Err(L0Error::InvalidArgument(format!(
-                "linear_q8_bias_residual requires Q8G128 (got {:?})",
-                self.quant
-            )));
-        };
         let (m_u, n_u, k_u) = (
             m as usize,
             self.out_features as usize,
             self.in_features as usize,
         );
-        let mut scope = ws_arena.disjoint_scope();
-        let args = TypedQ8LinearArgs {
-            x: x.borrow_ref::<u16>(&mut scope, m_u * k_u)?,
-            qweight,
-            scales,
-            out: out.borrow_mut::<u16>(&mut scope, m_u * n_u)?,
-            m,
-            out_features: self.out_features,
-            in_features: self.in_features,
-            bias: (bias.addr() != 0)
-                .then(|| bias.as_typed_ref::<u16>(weight_arena, n_u))
-                .transpose()?,
-            residual: if in_place {
-                TypedResidual::InPlace
-            } else {
-                TypedResidual::None
-            },
+        let bias_ref = (bias.addr() != 0)
+            .then(|| bias.as_typed_ref::<u16>(weight_arena, n_u))
+            .transpose()?;
+        let residual = if in_place {
+            TypedResidual::InPlace
+        } else {
+            TypedResidual::None
         };
-        xedeek_gpu::W4a16Kernels::new(catalog).q8_g128_linear_f16(sink, args, None, &[])
+        let mut scope = ws_arena.disjoint_scope();
+        let x_buf = x.borrow_ref::<u16>(&mut scope, m_u * k_u)?;
+        let out_buf = out.borrow_mut::<u16>(&mut scope, m_u * n_u)?;
+        match self.borrow(weight_arena)?.data {
+            LinearWeightData::Q8G128 { qweight, scales } => xedeek_gpu::W4a16Kernels::new(catalog)
+                .q8_g128_linear_f16(
+                    sink,
+                    TypedQ8LinearArgs {
+                        x: x_buf,
+                        qweight,
+                        scales,
+                        out: out_buf,
+                        m,
+                        out_features: self.out_features,
+                        in_features: self.in_features,
+                        bias: bias_ref,
+                        residual,
+                    },
+                    None,
+                    &[],
+                ),
+            LinearWeightData::F16 { weight } => {
+                let res_addr = validate_linear_io(
+                    x_buf,
+                    &out_buf,
+                    residual,
+                    m,
+                    self.out_features,
+                    self.in_features,
+                )?;
+                xedeek_gpu::W4a16Kernels::new(catalog).f16_linear(
+                    sink,
+                    &xedeek_gpu::F16LinearArgs {
+                        x: x_buf.device_addr(),
+                        weight: weight.device_addr(),
+                        out: out_buf.device_addr(),
+                        m,
+                        n: self.out_features,
+                        k: self.in_features,
+                        epilogue: xedeek_gpu::F16Epilogue::Linear {
+                            bias: bias_ref.map(|b| b.device_addr()),
+                            residual: res_addr,
+                        },
+                    },
+                    None,
+                    &[],
+                )
+            }
+            LinearWeightData::Mxfp8G32 { qweight, scales }
+            | LinearWeightData::Q6K { qweight, scales }
+            | LinearWeightData::Q5K { qweight, scales } => {
+                let res_addr = validate_linear_io(
+                    x_buf,
+                    &out_buf,
+                    residual,
+                    m,
+                    self.out_features,
+                    self.in_features,
+                )?;
+                dispatch_dense_quant_linear(
+                    catalog,
+                    sink,
+                    self.quant,
+                    (
+                        x_buf.device_addr(),
+                        qweight.device_addr(),
+                        scales.device_addr(),
+                        out_buf.device_addr(),
+                    ),
+                    (bias_ref.map(|b| b.device_addr()), res_addr),
+                    (m, self.out_features, self.in_features),
+                )
+            }
+            _ => Err(L0Error::InvalidArgument(format!(
+                "linear_bias_residual unsupported quant {:?}",
+                self.quant
+            ))),
+        }
     }
 }
 
@@ -826,6 +993,27 @@ pub(crate) fn dispatch_shared_gu_silu<S: ComputeSink + ?Sized>(
         WeightQuant::W4A16G128 => {
             xedeek_gpu::W4a16Kernels::new(catalog)
                 .fused_w4a16_gate_up_silu(sink, x, w, s, out_mid, m, inter, hidden)?;
+        }
+        WeightQuant::Mxfp8G32 | WeightQuant::Q6K | WeightQuant::Q5K => {
+            let (n, k) = (inter as usize, hidden as usize);
+            let fmt = dense_quant_format(quant).expect("dense quant format");
+            DenseQuantKernels::new(catalog).gate_up_silu(
+                sink,
+                fmt,
+                &DenseQuantGateUpArgs {
+                    x,
+                    gate_qw: w,
+                    gate_sc: s,
+                    up_qw: w + quant.qweight_bytes(n, k) as u64,
+                    up_sc: s + quant.scale_bytes(n, k) as u64,
+                    y: out_mid,
+                    m,
+                    inter,
+                    hidden,
+                },
+                None,
+                &[],
+            )?;
         }
     }
     Ok(())

@@ -238,7 +238,7 @@ fn detect_and_inspect_glm4_moe_lite_and_deepseek_v3_manifests() {
     );
     assert_eq!(
         (m.config.moe.first_k_dense_replace, m.lm_head_dtype),
-        (1, TensorDType::Q8_0)
+        (1, TensorDType::F16)
     );
     assert!(
         m.config.mixer.rope_interleave && (m.config.moe.routed_scaling_factor - 1.8).abs() < 1e-6

@@ -399,8 +399,14 @@ impl CompiledEngine {
             cfg.num_key_value_heads as usize,
             cfg.head_dim as usize,
         );
-        let pad_k = usize::from(!(is_ar || is_mla || is_paged || is_wide || is_dhc))
-            * h.next_multiple_of(128);
+        let is_std = !(is_ar || is_mla || is_paged || is_wide || is_dhc);
+        let use_std_f16 = is_std
+            && !src.is_gguf()
+            && h.is_multiple_of(64)
+            && (cfg.q_dim() as usize).is_multiple_of(64)
+            && (cfg.qkv_dim() as usize).is_multiple_of(16)
+            && (cfg.vocab_size as usize).is_multiple_of(16);
+        let pad_k = usize::from(is_std && !use_std_f16) * h.next_multiple_of(128);
         let max_ctx = opts.max_ctx.clamp(
             if is_wide { 16 } else { 1 },
             cfg.max_position_embeddings as usize,

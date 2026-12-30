@@ -66,6 +66,7 @@ pub(super) const DHC_KERNEL_UNITS: &[KernelUnit] = &[
     KernelUnit::GatedDeltanet,
     KernelUnit::GqaRope,
     KernelUnit::W4a16Gemv,
+    KernelUnit::DenseQuant,
     KernelUnit::MoeW3a16,
     KernelUnit::MoeW4a16,
     KernelUnit::NormsRope,
@@ -80,6 +81,7 @@ pub(super) const DHC_GGUF_KERNEL_UNITS: &[KernelUnit] = &[
     KernelUnit::GqaRope,
     KernelUnit::W4a16Gemv,
     KernelUnit::W4a16G32Asym,
+    KernelUnit::DenseQuant,
     KernelUnit::MoeW3a16,
     KernelUnit::MoeW4a16,
     KernelUnit::MoeW4a16G32Asym,
@@ -549,8 +551,12 @@ pub(crate) fn prepare_native_manifest(
         man.config.moe.num_experts as usize,
     );
     require_packed_experts(loader, &man.layer_prefix, nl, num_e)?;
-    if man.lm_head_dtype == TensorDType::Q8_0 && !loader_has_mxfp8(loader, "lm_head") {
-        man.lm_head_dtype = TensorDType::F16;
+    if man.lm_head_dtype == TensorDType::Q8_0 {
+        man.lm_head_dtype = if loader_has_mxfp8(loader, "lm_head") {
+            TensorDType::Mxfp8G32
+        } else {
+            TensorDType::F16
+        };
     }
     for m in man
         .layer_dhc

@@ -3,14 +3,14 @@
 
 use xedeek_core::TensorDType;
 use xedeek_gpu::{
-    ArgmaxTop1ProbResult, ComputeSink, DevBufMut, DevBufRef, DeviceArena, DeviceBuffer,
-    GpuArgmaxTop1ProbParams, ImmediateList, KernelCatalog, L0Context, L0Result, MiscKernels,
-    PinnedHostBuffer, TypedResidual, W4a16Kernels,
+    ArgmaxTop1ProbResult, ComputeSink, DenseQuantKernels, DenseQuantLinearArgs, DevBufMut,
+    DevBufRef, DeviceArena, DeviceBuffer, GpuArgmaxTop1ProbParams, ImmediateList, KernelCatalog,
+    L0Context, L0Result, MiscKernels, PinnedHostBuffer, TypedResidual, W4a16Kernels,
 };
 use xedeek_model_io::PackedLinear;
 
 use crate::causal_target::{argmax_tie_smallest, upload_buf, with_upload_ring, DevSlice};
-use crate::linear_dispatch::{LinearWeight, LinearWeightRef, WeightQuant};
+use crate::linear_dispatch::{dense_quant_format, LinearWeight, LinearWeightRef, WeightQuant};
 use crate::telemetry::op_profiler::OP_TAG_LM_HEAD_ARGMAX;
 use crate::EngineError;
 
@@ -26,6 +26,9 @@ const fn is_supported_lm_head_dtype(dtype: TensorDType) -> bool {
             | TensorDType::W4A16G32Asym
             | TensorDType::Q8_0
             | TensorDType::Nvfp4G16
+            | TensorDType::Mxfp8G32
+            | TensorDType::Q6K
+            | TensorDType::Q5K
     )
 }
 
@@ -247,7 +250,11 @@ impl LmHeadDevice {
                 }
                 Ok(Some(f16_addr))
             }
-            TensorDType::F16 | TensorDType::Q8_0 => {
+            TensorDType::F16
+            | TensorDType::Q8_0
+            | TensorDType::Mxfp8G32
+            | TensorDType::Q6K
+            | TensorDType::Q5K => {
                 dispatch_lm_head_f32(
                     catalog,
                     list,
@@ -552,6 +559,26 @@ pub(crate) fn dispatch_lm_head_f32<S: ComputeSink + ?Sized>(
     out: u64,
     (m, n, k): (i32, i32, i32),
 ) -> L0Result<()> {
+    if let Some(format) = dense_quant_format(quant) {
+        return DenseQuantKernels::new(catalog).linear(
+            sink,
+            format,
+            &DenseQuantLinearArgs {
+                x,
+                qweight: weight,
+                scales,
+                bias: None,
+                residual_add: None,
+                y: out,
+                m,
+                n,
+                k,
+                fp32_out: true,
+            },
+            None,
+            &[],
+        );
+    }
     let w4 = W4a16Kernels::new(catalog);
     if quant == WeightQuant::F16 {
         let args = xedeek_gpu::F16LinearArgs {
@@ -603,9 +630,47 @@ pub(crate) struct TargetLmCtx<'a> {
     pub(crate) ws: LmHeadWsSlices,
 }
 
+const fn is_f32_logits_quant(quant: WeightQuant) -> bool {
+    matches!(
+        quant,
+        WeightQuant::F16
+            | WeightQuant::Q8G128
+            | WeightQuant::Mxfp8G32
+            | WeightQuant::Q6K
+            | WeightQuant::Q5K
+    )
+}
+
+fn dispatch_f32_readout(
+    misc: MiscKernels<'_>,
+    list: &mut ImmediateList,
+    ws: &LmHeadWsSlices,
+    (m, v): (i32, i32),
+    readout: TargetReadout,
+) -> L0Result<()> {
+    let (f32_out, out, vals, ids) = (
+        ws.logits_f32.addr(),
+        ws.out_token.addr(),
+        ws.argmax_vals.addr(),
+        ws.argmax_idxs.addr(),
+    );
+    match readout {
+        TargetReadout::Argmax if v >= 32_768 => {
+            misc.gpu_argmax_f32_2stage(list, f32_out, out, None, vals, ids, m, v, None, &[])
+        }
+        TargetReadout::Argmax => {
+            misc.gpu_argmax_f32_single(list, f32_out, out, None, m, v, None, &[])
+        }
+        TargetReadout::TopK64 => {
+            misc.gpu_topk64_logits_f32(list, f32_out, vals, ids, m, v, None, &[])
+        }
+        TargetReadout::Logits => Ok(()),
+    }
+}
+
 impl TargetLmCtx<'_> {
-    /// Dispatches arena-backed target LM head (`F16`/`Q8G128` FP32 path or `W4`/`NVFP4` FP16 path)
-    /// followed by argmax, Top-64 extraction, or FP32 logit conversion.
+    /// Dispatches arena-backed target LM head (`F16`/`Q8G128`/`MXFP8`/`Q6_K`/`Q5_K` FP32 path or
+    /// `W4`/`NVFP4` FP16 path) followed by argmax, Top-64 extraction, or FP32 logit conversion.
     pub(crate) fn dispatch(&mut self, m: i32, readout: TargetReadout) -> Result<(), EngineError> {
         let Self {
             cat,
@@ -616,16 +681,15 @@ impl TargetLmCtx<'_> {
             ws,
         } = self;
         let list: &mut ImmediateList = list;
-        let (v, f32_out, out, vals, ids) = (
+        let (v, f32_out, vals, ids) = (
             lm.out_features,
             ws.logits_f32.addr(),
-            ws.out_token.addr(),
             ws.argmax_vals.addr(),
             ws.argmax_idxs.addr(),
         );
         list.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
         let misc = MiscKernels::new(cat);
-        if matches!(lm.quant, WeightQuant::F16 | WeightQuant::Q8G128) {
+        if is_f32_logits_quant(lm.quant) {
             dispatch_lm_head_f32(
                 cat,
                 list,
@@ -636,29 +700,7 @@ impl TargetLmCtx<'_> {
                 f32_out,
                 (m, v, lm.in_features),
             )?;
-            match readout {
-                TargetReadout::Argmax if v >= 32_768 => {
-                    misc.gpu_argmax_f32_2stage(
-                        list,
-                        f32_out,
-                        out,
-                        None,
-                        vals,
-                        ids,
-                        m,
-                        v,
-                        None,
-                        &[],
-                    )?;
-                }
-                TargetReadout::Argmax => {
-                    misc.gpu_argmax_f32_single(list, f32_out, out, None, m, v, None, &[])?;
-                }
-                TargetReadout::TopK64 => {
-                    misc.gpu_topk64_logits_f32(list, f32_out, vals, ids, m, v, None, &[])?;
-                }
-                TargetReadout::Logits => {}
-            }
+            dispatch_f32_readout(misc, list, ws, (m, v), readout)?;
         } else {
             lm.linear_f16(
                 cat,

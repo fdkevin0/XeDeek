@@ -450,9 +450,18 @@ fn probe_lm_head_dtype(
     } else if allow_prequant && loader_has_prequant(loader, "lm_head") {
         TensorDType::W4A16G128
     } else if loader_has_mxfp8(loader, "lm_head") {
-        TensorDType::Q8_0
+        TensorDType::Mxfp8G32
     } else {
         fallback
+    }
+}
+
+#[inline]
+const fn f16_or_q8_for_dims(rows: u32, cols: u32) -> TensorDType {
+    if rows > 0 && rows.is_multiple_of(16) && cols > 0 && cols.is_multiple_of(64) {
+        TensorDType::F16
+    } else {
+        TensorDType::Q8_0
     }
 }
 
@@ -1150,7 +1159,7 @@ fn parse_gpt_oss_manifest(
     let mut out = ParsedFamily::basic(
         &cfg,
         detect_lang_layer_prefix(loader, &[]),
-        TensorDType::Q8_0,
+        f16_or_q8_for_dims(cfg.vocab_size, cfg.hidden_size),
     );
     (out.gu_dtype, out.dn_dtype) = (TensorDType::Mxfp4G32, TensorDType::Mxfp4G32);
     Ok(out)
@@ -1212,7 +1221,12 @@ fn parse_mla_moe_manifest(
     let mut out = ParsedFamily::basic(
         &cfg,
         detect_lang_layer_prefix(loader, &[]),
-        probe_lm_head_dtype(loader, false, true, TensorDType::Q8_0),
+        probe_lm_head_dtype(
+            loader,
+            false,
+            true,
+            f16_or_q8_for_dims(cfg.vocab_size, cfg.hidden_size),
+        ),
     );
     out.moe_quant = moe_quant;
     out.gu_dtype = moe_quant.gate_up_dtype();

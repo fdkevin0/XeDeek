@@ -8,6 +8,8 @@
 use half::{bf16, f16};
 use rayon::prelude::*;
 use xedeek_core::quant::mxfp4::decode_ue8m0_to_f32;
+use xedeek_core::quant::q5_k::{pack_q5_k_block_into_tile, validate_q5_k_shape, Q5KSpec};
+use xedeek_core::quant::q6_k::{pack_q6_k_block_into_tile, validate_q6_k_shape, Q6KSpec};
 use xedeek_core::quant::q8::{quantize_q8_group_into_tile, Q8G128Spec};
 use xedeek_core::quant::w3a16::{
     quantize_w3a16_group_into_tile, validate_w3a16_shape, W3A16G64Spec,
@@ -42,18 +44,7 @@ const W3_MSE15_CLIP_GRID: [f32; 15] = [
 ];
 
 /// Unpacks 6-bit `(scale, min)` for sub-block `j in 0..8` from `block_q4_K` / `block_q5_K` `scales[12]`.
-#[must_use]
-#[inline]
-pub const fn get_scale_min_k4(j: usize, q: &[u8; 12]) -> (u8, u8) {
-    if j < 4 {
-        (q[j] & 63, q[j + 4] & 63)
-    } else {
-        (
-            (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4),
-            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
-        )
-    }
-}
+pub use xedeek_core::quant::q5_k::unpack_k4_scale_min as get_scale_min_k4;
 
 /// Optional RoPE interleaved -> NeoX half-split row un-permutation applied before tile packing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1183,6 +1174,118 @@ impl TilePacker for W3G64Packer {
             sc,
         }
     }
+}
+
+/// Zero-float pure bit-level `TILE_N = 16` streaming repack of GGUF `Q6_K` or `Q5_K` slices
+/// (supporting both [`RowMap::Identity`] and [`RowMap::Rope`], zero FP32 intermediates).
+pub fn stream_gguf_raw_kquant_linear(
+    gguf: &GgufLoader,
+    name: &str,
+    (row_offset, rows): (usize, usize),
+    pad_n: usize,
+    row_map: RowMap,
+    is_q6_k: bool,
+) -> Result<PackedLinear, HfError> {
+    let info = gguf.tensor_info(name)?;
+    let expected_type = if is_q6_k {
+        GgmlType::Q6_K
+    } else {
+        GgmlType::Q5_K
+    };
+    if info.ggml_type != expected_type {
+        return Err(HfError::UnsupportedGgmlType {
+            tensor: name.to_owned(),
+            ggml_type: info.ggml_type.name().to_owned(),
+        });
+    }
+    let cols = info.cols;
+    if row_offset.saturating_add(rows) > info.total_rows || pad_n < rows {
+        return Err(HfError::InvalidShape(format!(
+            "GGUF `{name}` slice [{row_offset}..{}) / pad_n={pad_n} invalid for total_rows={}",
+            row_offset + rows,
+            info.total_rows
+        )));
+    }
+    if is_q6_k {
+        validate_q6_k_shape(pad_n, cols)?;
+    } else {
+        validate_q5_k_shape(pad_n, cols)?;
+    }
+    let num_groups = cols / 256;
+    let blk_bytes = if is_q6_k {
+        Q6KSpec::GGUF_BLOCK_BYTES
+    } else {
+        Q5KSpec::GGUF_BLOCK_BYTES
+    };
+    let qw_per_tile = num_groups
+        * if is_q6_k {
+            Q6KSpec::U32_PER_TILE_GROUP
+        } else {
+            Q5KSpec::U32_PER_TILE_GROUP
+        };
+    let sc_per_tile = num_groups
+        * if is_q6_k {
+            Q6KSpec::SCALE_U8_PER_TILE_GROUP
+        } else {
+            Q5KSpec::SCALE_U8_PER_TILE_GROUP
+        };
+    let mut qw = vec![0u32; (pad_n / 16) * qw_per_tile];
+    let mut sc = vec![0u8; (pad_n / 16) * sc_per_tile];
+    let row_bytes = info.row_bytes;
+
+    qw.par_chunks_exact_mut(qw_per_tile)
+        .zip(sc.par_chunks_exact_mut(sc_per_tile))
+        .enumerate()
+        .try_for_each(|(nt, (qw_tile, sc_tile))| -> Result<(), HfError> {
+            let tile_row0 = nt * 16;
+            if tile_row0 >= rows {
+                return Ok(());
+            }
+            let valid = (rows - tile_row0).min(16);
+            let mut single_raw = if row_map.is_identity() {
+                Vec::new()
+            } else {
+                vec![0u8; row_bytes]
+            };
+            let contig = if row_map.is_identity() {
+                gguf.read_tensor_rows_bytes(name, row_offset + tile_row0, valid)?
+            } else {
+                Vec::new()
+            };
+            for lane in 0..valid {
+                let raw_row: &[u8] = if row_map.is_identity() {
+                    &contig[lane * row_bytes..(lane + 1) * row_bytes]
+                } else {
+                    let src_row = row_offset + row_map.src_row(tile_row0 + lane);
+                    gguf.read_tensor_rows_into(name, src_row, 1, &mut single_raw)?;
+                    &single_raw
+                };
+                for (kg, blk) in raw_row.chunks_exact(blk_bytes).enumerate() {
+                    if is_q6_k {
+                        pack_q6_k_block_into_tile(blk, qw_tile, sc_tile, kg, lane);
+                    } else {
+                        pack_q5_k_block_into_tile(blk, qw_tile, sc_tile, kg, lane);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+    Ok(if is_q6_k {
+        PackedLinear::Q6k {
+            rows: pad_n,
+            cols,
+            qw,
+            sc,
+        }
+    } else {
+        PackedLinear::Q5k {
+            rows: pad_n,
+            cols,
+            qw,
+            sc,
+        }
+    })
 }
 
 /// Unified 4-axis streaming tile engine (`< 4 MiB` per-worker scratch) composing any

@@ -6,6 +6,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 mod core_ops;
+mod dense_quant;
 mod dhc_gdn_gqa;
 mod harness;
 mod moe_hc_router;

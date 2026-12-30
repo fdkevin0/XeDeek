@@ -361,9 +361,10 @@ fn dense_f16_epilogues_live() {
         g.alloc(16 * 4),
         g.alloc(9 * 16 * 2),
     );
+    let bias = g.upload(&[f16::from_f32(0.5); 16]);
     let args = pod!(exact F16LinearArgs;
         x = g.up(&x), weight = g.up(&w), m = 9, n = 16, k = 128, out = residual.addr,
-        epilogue = F16Epilogue::Linear { residual: Some(residual.addr) });
+        epilogue = F16Epilogue::Linear { bias: Some(bias.addr), residual: Some(residual.addr) });
     {
         let (k, list) = (W4a16Kernels::new(&g.catalog), g.rt.compute().unwrap());
         k.f16_linear(list, &args, None, &[]).unwrap();
@@ -390,7 +391,7 @@ fn dense_f16_epilogues_live() {
     );
     assert_eq!(
         (sum[0], sum[143], head[0], head[15]),
-        (2.0, 0.0, 1.0 + 1.0 / 4096.0, 1.0)
+        (2.5, 0.5, 1.0 + 1.0 / 4096.0, 1.0)
     );
     assert!((swiglu[15] - 1.462_117_2).abs() < 0.001 && (swiglu[143] - 0.537_882_86).abs() < 0.001);
     g.finish();

@@ -80,6 +80,7 @@ TUS=(
   esimd_gated_deltanet.cpp
   esimd_gqa_rope.cpp
   esimd_hc_qsa_ple.cpp
+  esimd_dense_quant.cpp
   sycl_embed_sample.cpp
 )
 

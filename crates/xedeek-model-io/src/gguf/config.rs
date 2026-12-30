@@ -107,6 +107,8 @@ pub fn dense_ggml_target_dtype_for_family(
         | GgmlType::IQ3_S
         | GgmlType::Q2_K
         | GgmlType::Q2_0 => Ok(TensorDType::W4A16G32Asym),
+        GgmlType::Q6_K => Ok(TensorDType::Q6K),
+        GgmlType::Q5_K => Ok(TensorDType::Q5K),
         GgmlType::F16 | GgmlType::BF16 if family == ModelFamily::FlashNextMoe => {
             Ok(TensorDType::F16)
         }
@@ -114,8 +116,6 @@ pub fn dense_ggml_target_dtype_for_family(
         | GgmlType::F16
         | GgmlType::BF16
         | GgmlType::Q8_0
-        | GgmlType::Q6_K
-        | GgmlType::Q5_K
         | GgmlType::Q5_0
         | GgmlType::Q5_1 => Ok(TensorDType::Q8_0),
         other => Err(HfError::UnsupportedGgmlType {
@@ -125,15 +125,16 @@ pub fn dense_ggml_target_dtype_for_family(
     }
 }
 
-/// Joins two dense target dtypes to their highest-precision upper bound (`F16 > Q8_0 > W4A16G32Asym`).
+/// Joins two dense target dtypes to their common kernel precision (`a == b` preserved;
+/// `F16` dominates; mixed quantized dtypes promote to `Q8_0`).
 #[must_use]
 pub const fn join_dense_dtype(a: TensorDType, b: TensorDType) -> TensorDType {
-    if matches!(a, TensorDType::F16) || matches!(b, TensorDType::F16) {
-        TensorDType::F16
-    } else if matches!(a, TensorDType::Q8_0) || matches!(b, TensorDType::Q8_0) {
-        TensorDType::Q8_0
-    } else {
+    if a as u32 == b as u32 {
         a
+    } else if matches!(a, TensorDType::F16) || matches!(b, TensorDType::F16) {
+        TensorDType::F16
+    } else {
+        TensorDType::Q8_0
     }
 }
 
@@ -1499,7 +1500,11 @@ fn probe_gguf_dhc_block(
         gguf.tensor_info(up_name)?.ggml_type,
         up_name,
     )?;
-    let dtype = join_dense_dtype(d_dt, u_dt);
+    let joined = join_dense_dtype(d_dt, u_dt);
+    let dtype = match joined {
+        TensorDType::Q6K | TensorDType::Q5K => TensorDType::Q8_0,
+        other => other,
+    };
     let up_k_pad = match dtype {
         TensorDType::Q8_0 => lowrank.next_multiple_of(128),
         _ => lowrank,

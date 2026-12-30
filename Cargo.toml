@@ -141,6 +141,9 @@ unreadable_literal = "allow"
 [profile.dev]
 debug = "line-tables-only"
 
+[profile.dev.package.xedeek-core]
+opt-level = 2
+
 [profile.dev.package.xedeek-cpu]
 opt-level = 2
 

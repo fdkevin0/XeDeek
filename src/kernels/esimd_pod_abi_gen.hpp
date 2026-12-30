@@ -2538,4 +2538,40 @@ static_assert(offsetof(GpuArgmaxTop1ProbParams, out_results) == 32);
 static_assert(offsetof(GpuArgmaxTop1ProbParams, m) == 40);
 static_assert(offsetof(GpuArgmaxTop1ProbParams, vocab) == 44);
 
+// 88-byte unified by-value parameter block for native MXFP8_G32, Q6_K, and Q5_K dense linear, lm_head, and fused Gate+Up+SwiGLU kernels.
+struct DenseQuantLinearParams {
+  const void* x = nullptr;
+  const uint32_t* qweight = nullptr;
+  const void* scales = nullptr;
+  const uint32_t* up_qweight = nullptr;
+  const void* up_scales = nullptr;
+  const void* bias = nullptr;
+  const void* residual_add = nullptr;
+  void* y = nullptr;
+  int32_t m = 0;
+  int32_t n = 0;
+  int32_t k = 0;
+  int32_t num_n_tiles = 0;
+  int32_t num_k_groups = 0;
+  uint32_t flags = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<DenseQuantLinearParams>);
+static_assert(sizeof(DenseQuantLinearParams) == 88);
+static_assert(alignof(DenseQuantLinearParams) == 8);
+static_assert(offsetof(DenseQuantLinearParams, x) == 0);
+static_assert(offsetof(DenseQuantLinearParams, qweight) == 8);
+static_assert(offsetof(DenseQuantLinearParams, scales) == 16);
+static_assert(offsetof(DenseQuantLinearParams, up_qweight) == 24);
+static_assert(offsetof(DenseQuantLinearParams, up_scales) == 32);
+static_assert(offsetof(DenseQuantLinearParams, bias) == 40);
+static_assert(offsetof(DenseQuantLinearParams, residual_add) == 48);
+static_assert(offsetof(DenseQuantLinearParams, y) == 56);
+static_assert(offsetof(DenseQuantLinearParams, m) == 64);
+static_assert(offsetof(DenseQuantLinearParams, n) == 68);
+static_assert(offsetof(DenseQuantLinearParams, k) == 72);
+static_assert(offsetof(DenseQuantLinearParams, num_n_tiles) == 76);
+static_assert(offsetof(DenseQuantLinearParams, num_k_groups) == 80);
+static_assert(offsetof(DenseQuantLinearParams, flags) == 84);
+
 }  // namespace xedeek

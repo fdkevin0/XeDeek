@@ -680,6 +680,27 @@ pub enum LinearWeightData<'a> {
         /// Per-tensor FP32 global scale (`weight_scale_2`).
         global_scale: f32,
     },
+    /// Packed `MXFP8_G32` weights (`FP8 E4M3FN` + `UE8M0` group-32 scales).
+    Mxfp8G32 {
+        /// Packed FP8 weights (`qweight_bytes(n, k)` bytes).
+        qweight: DevBufRef<'a, u8>,
+        /// Packed UE8M0 group-32 scales (`scale_bytes(n, k)` bytes).
+        scales: DevBufRef<'a, u8>,
+    },
+    /// Packed GGUF `Q6_K` super-block weights (`ql` + `qh` + `scales` + `d`).
+    Q6K {
+        /// Packed Q6_K `ql` bytes (`qweight_bytes(n, k)` bytes).
+        qweight: DevBufRef<'a, u8>,
+        /// Packed Q6_K `qh` + `scales` + `d` metadata (`scale_bytes(n, k)` bytes).
+        scales: DevBufRef<'a, u8>,
+    },
+    /// Packed GGUF `Q5_K` super-block weights (`qs` + `qh` + `scales` + `d`/`dmin`).
+    Q5K {
+        /// Packed Q5_K `qs` bytes (`qweight_bytes(n, k)` bytes).
+        qweight: DevBufRef<'a, u8>,
+        /// Packed Q5_K `qh` + `scales` + `d`/`dmin` metadata (`scale_bytes(n, k)` bytes).
+        scales: DevBufRef<'a, u8>,
+    },
 }
 
 /// Borrowed, typed, dimension-validated linear projection weight `[out_features, in_features]`.

@@ -2,12 +2,13 @@
 //! SwiGLU MLP dispatchers for [`super::super::CompiledEngine`].
 
 use xedeek_gpu::{
-    ComputeSink, MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams,
-    MlaRouterNoAuxTcParams, Q8GateUpSiluParams, W4a16Kernels, W4a16LinearSplitArgs,
+    ComputeSink, DenseQuantGateUpArgs, DenseQuantKernels, MlaAbsorbedDecodeParams,
+    MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
+    Q8GateUpSiluParams, W4a16Kernels, W4a16LinearSplitArgs,
 };
 
 use crate::causal_target::DevSlice;
-use crate::linear_dispatch::{LinearWeight, WeightQuant};
+use crate::linear_dispatch::{dense_quant_format, LinearWeight, WeightQuant};
 use crate::models::causal::rmsnorm_f16_typed;
 use crate::telemetry::op_profiler::{OP_TAG_MLA_ATTN, OP_TAG_NORM_RESIDUAL};
 use crate::EngineError;
@@ -232,6 +233,15 @@ pub(crate) fn dispatch_separate_mlp_accum<S: ComputeSink + ?Sized>(
         let a = pod!(Q8GateUpSiluParams; x = d_src.addr(), gate_qw = mlp.gate.w.addr(), gate_sc = mlp.gate.s.addr(),
             up_qw = mlp.up.w.addr(), up_sc = mlp.up.s.addr(), out = ws.d_moe_mid.addr(), m = m, inter_features = inter, in_features = mlp.gate.in_features);
         W4a16Kernels::new(ctx.catalog).q8_g128_gate_up_silu_f16(sink, &a, None, &[])?;
+    } else if let Some(format) = (m <= 8 && mlp.gate.quant == mlp.up.quant)
+        .then(|| dense_quant_format(mlp.gate.quant))
+        .flatten()
+    {
+        let a = args!(DenseQuantGateUpArgs; x: d_src.addr(),
+            gate_qw: mlp.gate.w.addr(), gate_sc: mlp.gate.s.addr(),
+            up_qw: mlp.up.w.addr(), up_sc: mlp.up.s.addr(),
+            y: ws.d_moe_mid.addr(), m: m, inter: inter, hidden: mlp.gate.in_features);
+        DenseQuantKernels::new(ctx.catalog).gate_up_silu(sink, format, &a, None, &[])?;
     } else {
         lin(ctx, sink, &mlp.gate, (d_src, ws.d_moe_mid, false), m)?;
         lin(ctx, sink, &mlp.up, (d_src, ws.d_mla_mlp_up, false), m)?;

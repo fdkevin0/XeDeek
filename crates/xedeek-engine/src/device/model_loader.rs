@@ -340,7 +340,7 @@ impl QkvWeight {
                 out_features: qkv_dim,
                 in_features: hidden,
             };
-            lw.linear_q8_bias_residual(
+            lw.linear_bias_residual(
                 catalog,
                 sink,
                 weight_arena,
@@ -408,11 +408,17 @@ impl DenseMlpWeights {
             format!("{prefix}.down_proj"),
         );
         let src = p.source()?;
+        let is_split_mlp = |q| {
+            matches!(
+                q,
+                WeightQuant::Q8G128 | WeightQuant::Mxfp8G32 | WeightQuant::Q6K | WeightQuant::Q5K
+            )
+        };
         let (aw, as_, alloc_gs) = if p.is_upload() {
             (p.step_alloc(0)?, p.step_alloc(0)?, p.step_alloc(0)?)
         } else {
             let q = WeightQuant::from_tensor_dtype(src.probe_gate_up_dtype(&gp, &up_p, fallback)?)?;
-            p.need_mlp_up |= q == WeightQuant::Q8G128;
+            p.need_mlp_up |= is_split_mlp(q);
             (
                 p.step_alloc(q.qweight_bytes(2 * inter, hidden))?,
                 p.step_alloc(q.scale_bytes(2 * inter, hidden))?,
@@ -428,7 +434,7 @@ impl DenseMlpWeights {
             let gs = p.upload_alloc(alloc_gs, bytemuck::cast_slice(&gu.gate_up_global_scales()))?;
             p.need_nvfp4_seq |= q == WeightQuant::Nvfp4G16;
             p.need_f16_dense |= q == WeightQuant::F16;
-            p.need_mlp_up |= q == WeightQuant::Q8G128;
+            p.need_mlp_up |= is_split_mlp(q);
             (q, w, s, gs)
         } else {
             (
@@ -448,7 +454,7 @@ impl DenseMlpWeights {
         })
     }
 
-    fn dispatch_q8_half<S: ComputeSink + ?Sized>(
+    fn dispatch_split_half<S: ComputeSink + ?Sized>(
         &self,
         (cat, weight_arena, ws_arena): (&KernelCatalog, &DeviceArena, &mut DeviceArena),
         sink: &mut S,
@@ -461,7 +467,7 @@ impl DenseMlpWeights {
         let x = d_norm.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
         let out = d_out.borrow_mut::<u16>(&mut scope, m_u * i_u)?;
         LinearWeightRef::from_slices(
-            WeightQuant::Q8G128,
+            self.gate_up_quant,
             weight_arena,
             self.gate_up_w.offset_bytes(w_off),
             self.gate_up_s.offset_bytes(s_off),
@@ -476,7 +482,7 @@ impl DenseMlpWeights {
     /// Runs `gate_up+SwiGLU -> down(d_mlp_mid) + d_res_add -> d_out` from pre-normalized `d_norm`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "dispatches dense MLP gate_up+SwiGLU and down projection across all 4 quant formats"
+        reason = "dispatches dense MLP gate_up+SwiGLU and down projection across all quant formats"
     )]
     pub(crate) fn dispatch_from_norm<S: ComputeSink + ?Sized>(
         &self,
@@ -494,22 +500,24 @@ impl DenseMlpWeights {
         hidden: i32,
         inter: i32,
     ) -> Result<(), EngineError> {
-        if let Some(up_slice) =
-            d_mlp_up.filter(|s| self.gate_up_quant == WeightQuant::Q8G128 && m > 8 && s.addr() != 0)
-        {
+        let split_prefill = matches!(
+            self.gate_up_quant,
+            WeightQuant::Q8G128 | WeightQuant::Mxfp8G32 | WeightQuant::Q6K | WeightQuant::Q5K
+        );
+        if let Some(up_slice) = d_mlp_up.filter(|s| split_prefill && m > 8 && s.addr() != 0) {
             let (iu, hu) = (inter as usize, hidden as usize);
             let (qw, sc) = (
-                WeightQuant::Q8G128.qweight_bytes(iu, hu),
-                WeightQuant::Q8G128.scale_bytes(iu, hu),
+                self.gate_up_quant.qweight_bytes(iu, hu),
+                self.gate_up_quant.scale_bytes(iu, hu),
             );
-            self.dispatch_q8_half(
+            self.dispatch_split_half(
                 (catalog, weight_arena, ws_arena),
                 sink,
                 (d_norm, d_mlp_mid),
                 (0, 0),
                 (m, inter, hidden),
             )?;
-            self.dispatch_q8_half(
+            self.dispatch_split_half(
                 (catalog, weight_arena, ws_arena),
                 sink,
                 (d_norm, up_slice),

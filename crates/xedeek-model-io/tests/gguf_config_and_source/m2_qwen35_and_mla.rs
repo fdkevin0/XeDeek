@@ -282,7 +282,7 @@ fn qwen35_gguf_nextn_kv_array_gdn_a_log_conv1d_and_norms() {
     assert!(cfg.mixer.has_qk_norm);
     assert!(cfg.tie_word_embeddings);
     assert_eq!((cfg.vocab_size, cfg.active_lm_head_vocab), (70, 70));
-    assert_eq!(manifest.lm_head_dtype, TensorDType::Q8_0);
+    assert_eq!(manifest.lm_head_dtype, TensorDType::Q6K);
     assert_eq!(cfg.mixer.attn_gate_type, AttnGateType::Sigmoid);
     assert_eq!(cfg.mixer.gdn_gate_type, AttnGateType::Swish);
 
@@ -661,7 +661,7 @@ fn deepseek2_glm47_metadata_yarn_mscale_and_sigmoid_inference() {
     assert_eq!(manifest.moe_quant, MoeQuantMode::W4a16G32Asym);
     assert_eq!(manifest.gu_dtype, TensorDType::W4A16G32Asym);
     assert_eq!(manifest.dn_dtype, TensorDType::W4A16G32Asym);
-    assert_eq!(manifest.lm_head_dtype, TensorDType::Q8_0);
+    assert_eq!(manifest.lm_head_dtype, TensorDType::Q6K);
     assert!(!cfg.tie_word_embeddings);
     assert!(!cfg.mixer.has_qk_norm);
     assert!(cfg.mixer.rope_interleave);

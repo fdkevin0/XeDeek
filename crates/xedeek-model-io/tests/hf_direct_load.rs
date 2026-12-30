@@ -1416,16 +1416,16 @@ fn modelopt_mixed_precision_validates_config_and_inspects_manifest() {
 
     let dir = build_synthetic_modelopt_mixed_dir();
     let man = inspect_hf_dir(dir.path()).unwrap();
-    let (f16, q8, lp) = (
+    let (f16, mx8, lp) = (
         TensorDType::F16,
-        TensorDType::Q8_0,
+        TensorDType::Mxfp8G32,
         "model.language_model.layers.",
     );
     assert_eq!(
         (man.family, man.lm_head_dtype, man.gu_dtype, man.dn_dtype),
         (
             ModelFamily::FlashNextMoe,
-            q8,
+            mx8,
             TensorDType::Nvfp4G16,
             TensorDType::Nvfp4G16
         )
@@ -1447,7 +1447,7 @@ fn modelopt_mixed_precision_validates_config_and_inspects_manifest() {
         loader_has_mxfp8(&loader, "lm_head")
             && !loader_has_mxfp8(&loader, &format!("{lp}0.mlp.experts.0.gate_proj"))
     );
-    assert_eq!(probe_linear_dtype(&loader, "lm_head", f16), q8);
+    assert_eq!(probe_linear_dtype(&loader, "lm_head", f16), mx8);
     assert_eq!(
         probe_qkv_dtype(
             &loader,
@@ -1456,7 +1456,7 @@ fn modelopt_mixed_precision_validates_config_and_inspects_manifest() {
             &format!("{lp}1.self_attn.v_proj"),
             f16
         ),
-        q8
+        mx8
     );
     assert_eq!(
         probe_gate_up_dtype(
@@ -1465,12 +1465,13 @@ fn modelopt_mixed_precision_validates_config_and_inspects_manifest() {
             &format!("{lp}0.mlp.shared_expert.up_proj"),
             f16
         ),
-        q8
+        mx8
     );
 }
 
 #[test]
 fn modelopt_mixed_precision_loads_mxfp8_nvfp4_and_ple() {
+    use xedeek_core::quant::mxfp8::dequantize_unpack_mxfp8_g32;
     use xedeek_core::quant::nvfp4::dequantize_unpack_nvfp4_g16;
     use xedeek_model_io::extract_pruned_lm_head_from_hf;
 
@@ -1478,25 +1479,24 @@ fn modelopt_mixed_precision_loads_mxfp8_nvfp4_and_ple() {
     let man = inspect_hf_dir(dir.path()).unwrap();
     let ple_meta = man.ple_meta.expect("NVFP4 PLE");
     let loader = SafetensorsLoader::open(dir.path()).unwrap();
-    let (f16, q8, pad, lp) = (
+    let (f16, mx8, pad, lp) = (
         TensorDType::F16,
-        TensorDType::Q8_0,
+        TensorDType::Mxfp8G32,
         (128, 128),
         "model.language_model.layers.",
     );
 
     let head = load_linear(&loader, "lm_head", f16, pad).unwrap();
-    assert_eq!(head.dtype(), q8);
-    assert_approx(
-        dequantize_unpack_q8_g128(
+    assert_eq!(head.dtype(), mx8);
+    assert_eq!(
+        dequantize_unpack_mxfp8_g32(
             bytemuck::cast_slice(head.qweight_bytes()),
-            bytemuck::cast_slice(head.scale_bytes()),
+            head.scale_bytes(),
             64,
             128,
         )
         .unwrap()[0],
         2.0,
-        0.02,
     );
 
     let qkv = load_fused_qkv(
@@ -1508,11 +1508,11 @@ fn modelopt_mixed_precision_loads_mxfp8_nvfp4_and_ple() {
         pad,
     )
     .unwrap();
-    assert_eq!((qkv.dtype(), qkv.rows(), qkv.cols()), (q8, 512, 128));
+    assert_eq!((qkv.dtype(), qkv.rows(), qkv.cols()), (mx8, 512, 128));
     let (qp, gp) =
         load_deinterleaved_q_gate(&loader, &format!("{lp}1.self_attn.q_proj"), 2, 64, f16, pad)
             .unwrap();
-    assert_eq!((qp.dtype(), gp.dtype()), (q8, q8));
+    assert_eq!((qp.dtype(), gp.dtype()), (mx8, mx8));
     let gu = load_fused_gate_up(
         &loader,
         &format!("{lp}0.mlp.shared_expert.gate_proj"),
@@ -1521,14 +1521,14 @@ fn modelopt_mixed_precision_loads_mxfp8_nvfp4_and_ple() {
         pad,
     )
     .unwrap();
-    assert_eq!((gu.dtype(), gu.rows(), gu.cols()), (q8, 256, 128));
+    assert_eq!((gu.dtype(), gu.rows(), gu.cols()), (mx8, 256, 128));
     let (a_sh, a_f16) =
         load_tensor_f16_bytes(&loader, &format!("{lp}0.linear_attn.in_proj_a.weight")).unwrap();
     assert_eq!(a_sh, vec![4, 128]);
     assert_approx(f16_at(&a_f16, 0), 0.5, 1e-3);
     let plm =
         extract_pruned_lm_head_from_hf(dir.path(), &(0..16u32).collect::<Vec<_>>(), pad).unwrap();
-    assert_eq!((plm.dtype(), plm.rows(), plm.cols()), (q8, 16, 128));
+    assert_eq!((plm.dtype(), plm.rows(), plm.cols()), (mx8, 16, 128));
 
     let (gu_b, dn_b) =
         load_moe_experts_layer(&loader, lp, 0, 1, 128, 128, MoeQuantMode::W4a16G128, pad).unwrap();

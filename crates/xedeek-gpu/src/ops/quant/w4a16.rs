@@ -3,7 +3,7 @@
 use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
-use crate::hazard::bytes_2d_i32;
+use crate::hazard::{bytes_2d_i32, bytes_i32};
 use crate::hot_kernels::HotKernel;
 use crate::launch_args;
 use crate::memory::typed_buf::{DevBufMut, DevBufRef};
@@ -19,8 +19,10 @@ use crate::{define_args, define_kernel_facade, dispatch_kernel, dispatch_pod, en
 /// FP16 dense projection output mode.
 #[derive(Debug, Clone, Copy)]
 pub enum F16Epilogue {
-    /// FP16 output with optional residual addition.
+    /// FP16 output with optional per-channel bias and residual addition.
     Linear {
+        /// Optional FP16 `[n]` per-output-channel bias.
+        bias: Option<u64>,
         /// FP16 `[m, n]` residual, which can alias the output.
         residual: Option<u64>,
     },
@@ -268,25 +270,27 @@ impl W4a16Kernels<'_> {
     ) -> L0Result<()> {
         let (m, n, k) = (p.m, p.n, p.k);
         check_linear_dims("FP16 linear", m, n, k, 64)?;
-        let (up, res, out, logits) = match p.epilogue {
-            F16Epilogue::Linear { residual } => (None, residual, Some(p.out), None),
+        let (up, bias, res, out, logits) = match p.epilogue {
+            F16Epilogue::Linear { bias, residual } => (None, bias, residual, Some(p.out), None),
             F16Epilogue::GateUpSilu => (
                 Some(p.weight + n as u64 * k as u64 * 2),
+                None,
                 None,
                 Some(p.out),
                 None,
             ),
-            F16Epilogue::Logits => (None, None, None, Some(p.out)),
+            F16Epilogue::Logits => (None, None, None, None, Some(p.out)),
         };
-        let (xb, yb, lb) = (
+        let (xb, bb, yb, lb) = (
             bytes_2d_i32(m, k, 2),
+            bytes_i32(n, 2),
             bytes_2d_i32(m, n, 2),
             bytes_2d_i32(m, n, 4),
         );
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::DenseF16,
             2d((16, 1), ((n / 16) as u32, ceil_div(m, 8) as u32)),
-            [r_ptr: (p.x, xb), r_ptr: p.weight, r_opt: up, r_opt: (res, yb), w_opt: (out, yb), w_opt: (logits, lb), i32: m, i32: n, i32: k],
+            [r_ptr: (p.x, xb), r_ptr: p.weight, r_opt: up, r_opt: (bias, bb), r_opt: (res, yb), w_opt: (out, yb), w_opt: (logits, lb), i32: m, i32: n, i32: k],
             signal, wait
         )
     }

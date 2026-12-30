@@ -102,6 +102,8 @@ define_kernel_units! {
     W4a16G32Asym = 17 => "esimd_w4a16_g32_asym.cpp.o",
     /// Native `W4A16_G32_ASYM` (`5.00 bpw`) MoE expert gate+up and down-projection kernels.
     MoeW4a16G32Asym = 18 => "esimd_moe_w4a16_g32_asym.cpp.o",
+    /// Native lossless `MXFP8_G32`, `Q6_K`, and `Q5_K` dense linear, `lm_head`, and Gate+Up+SwiGLU kernels.
+    DenseQuant = 19 => "esimd_dense_quant.cpp.o",
 }
 
 impl KernelUnit {

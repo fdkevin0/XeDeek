@@ -827,12 +827,12 @@ fn modelopt_mixed_precision_native_budget_and_disclosure() {
     let fb = prepare_native_manifest(&mut man, &src).unwrap();
     assert_eq!(
         (fb, man.lm_head_dtype, man.layer_dhc[0].unwrap().dtype),
-        (TensorDType::F16, TensorDType::Q8_0, TensorDType::F16)
+        (TensorDType::F16, TensorDType::Mxfp8G32, TensorDType::F16)
     );
     let st = src.as_safetensors().unwrap();
     assert_eq!(
         probe_dhc_dense_proj_dtype(st, &man.layer_prefix, fb),
-        TensorDType::Q8_0
+        TensorDType::Mxfp8G32
     );
     assert_eq!(
         format_dhc_weight_precision(&src, &man, "lm_head"),
@@ -846,7 +846,7 @@ fn modelopt_mixed_precision_native_budget_and_disclosure() {
     let cap = 15_744 * VRAM_MIB;
     let bp = VramBudgetParams {
         max_ctx: 8_192,
-        lm_head_quant: WeightQuant::Q8G128,
+        lm_head_quant: WeightQuant::Mxfp8G32,
         has_dynamic_hc: true,
         dhc_quant: WeightQuant::F16,
         dhc_lowrank: 256,
@@ -859,7 +859,7 @@ fn modelopt_mixed_precision_native_budget_and_disclosure() {
         gu_dtype: TensorDType::Nvfp4G16,
         dn_dtype: TensorDType::Nvfp4G16,
     };
-    let est = estimate_vram_budget_slots(&cfg, &bp, 1, WeightQuant::Q8G128).unwrap();
+    let est = estimate_vram_budget_slots(&cfg, &bp, 1, WeightQuant::Mxfp8G32).unwrap();
     assert!(
         (175..=220).contains(&est.recommended_hot_cap),
         "expected ~75-85% hot NVFP4 experts (175..=220 of 256), got {}",

@@ -5,25 +5,25 @@ use std::fmt;
 
 use crate::error::{L0Error, L0Result};
 use crate::pack::pod_abi::{
-    ArgmaxTop1ProbResult, Dflash2FusedConvFinishRmsnormParams, Dflash2FusedQkvBidirAttnParams,
-    Dflash2FusedRmsnormConvPrepParams, Dflash2KvAppendParams, Dflash2RmsnormF32ToF16Params,
-    Dhc4NormDownSiluParams, DsaMqa256FwdParams, Eagle3DualRmsnormConcatParams,
-    FusedGateUpSiluPrefillSlmParams, FusedQknormRopeKvwriteParams, GdnAbConv1dSiluParams,
-    GdnRecurrentBatchedParams, GdnReplayLayerPtrs, GdnRestoreReplay36lParams,
-    GpuArgmaxTop1ProbParams, Gqa256Params, Gqa64SinkParams, GqaFlashDecodeParams,
-    GqaSparseDecode256Params, GqaUsmSparseDecode256Params, GqaXmxPrefill128Params,
-    InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
-    InklingMoeRouterTopkParams, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
-    MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
-    MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
-    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeM1DownAccumParams, MoeM1GateUpParams,
-    MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams,
-    MoeW4a16DownMbHcInjectParams, NemoChonkGdpStepParams, NemoChonkRouterParams,
-    Nvfp4DpasPrefillParams, PlanarSplit3, Q8G128LinearParams, Q8GateUpSiluParams,
-    QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams,
-    QsaIndexerScoreTopkParams, QsaStepBuffer, RealPleGateConvAddParams, SwaAttnDecodeParams,
-    SwaAttnVerifyParams, W4a16DpasPrefillSlmParams, W4a16G32AsymLinearParams,
-    DEVICE_HOT_BATCH_META_BYTES,
+    ArgmaxTop1ProbResult, DenseQuantLinearParams, Dflash2FusedConvFinishRmsnormParams,
+    Dflash2FusedQkvBidirAttnParams, Dflash2FusedRmsnormConvPrepParams, Dflash2KvAppendParams,
+    Dflash2RmsnormF32ToF16Params, Dhc4NormDownSiluParams, DsaMqa256FwdParams,
+    Eagle3DualRmsnormConcatParams, FusedGateUpSiluPrefillSlmParams, FusedQknormRopeKvwriteParams,
+    GdnAbConv1dSiluParams, GdnRecurrentBatchedParams, GdnReplayLayerPtrs,
+    GdnRestoreReplay36lParams, GpuArgmaxTop1ProbParams, Gqa256Params, Gqa64SinkParams,
+    GqaFlashDecodeParams, GqaSparseDecode256Params, GqaUsmSparseDecode256Params,
+    GqaXmxPrefill128Params, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
+    InklingDepthNormParams, InklingMoeRouterTopkParams, InklingOProjSconvResParams,
+    InklingQrgsKvW4a16Params, MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams,
+    MlaRouterNoAuxTcParams, MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams,
+    MoeDownSconvResParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
+    MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512Stage2Params,
+    MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams, MoeW4a16DownMbHcInjectParams,
+    NemoChonkGdpStepParams, NemoChonkRouterParams, Nvfp4DpasPrefillParams, PlanarSplit3,
+    Q8G128LinearParams, Q8GateUpSiluParams, QknormPropeKvwriteWithIdxParams,
+    QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams, QsaStepBuffer,
+    RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams, W4a16DpasPrefillSlmParams,
+    W4a16G32AsymLinearParams, DEVICE_HOT_BATCH_META_BYTES,
 };
 
 /// Memory access mode for a device pointer interval touched by a GPU command.
@@ -791,5 +791,13 @@ impl_pod_access! {
         push_pod_fields!(p, o, AccessMode::Read; logits => bytes_2d_i32(p.m, p.vocab, 4));
         push_pod_fields!(p, o, AccessMode::ReadWrite; scratch_vals => sc, scratch_idxs => sc, scratch_sums => sc);
         push_pod_fields!(p, o, AccessMode::Write; out_results => bytes_i32(p.m, ArgmaxTop1ProbResult::BYTE_SIZE as u64));
+    }
+    DenseQuantLinearParams => |p, o| {
+        let out_elem = if (p.flags & 1) != 0 { 4 } else { 2 };
+        push_pod_fields!(p, o, AccessMode::Read;
+            x => bytes_2d_i32(p.m, p.k, 2), qweight => 1, scales => 1,
+            up_qweight => 1, up_scales => 1, bias => bytes_i32(p.n, 2),
+        );
+        push_res_and_out(o, p.residual_add, p.y, bytes_2d_i32(p.m, p.n, out_elem), "residual_add", "y");
     }
 }

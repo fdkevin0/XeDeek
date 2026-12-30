@@ -1435,3 +1435,23 @@ pod_abi_struct! {
         44..48 => #[doc = "Vocabulary size (`>= 1`)."] vocab: i32,
     }
 }
+
+pod_abi_struct! {
+    /// 88-byte unified by-value parameter block for native MXFP8_G32, Q6_K, and Q5_K dense linear, lm_head, and fused Gate+Up+SwiGLU kernels.
+    pub struct DenseQuantLinearParams (size = 88, align = 8, ptrs = [("x", 0), ("qweight", 8), ("scales", 16), ("up_qweight", 24), ("up_scales", 32), ("bias", 40), ("residual_add", 48), ("y", 56)]) {
+        0..8 => #[doc = "Input FP16 activations `[m, k]`."] x: u64,
+        8..16 => #[doc = "Packed `TILE_N = 16` primary/gate quantized weights."] qweight: u64,
+        16..24 => #[doc = "Packed `TILE_N = 16` primary/gate byte scales."] scales: u64,
+        24..32 => #[doc = "Optional packed `TILE_N = 16` up quantized weights (Gate+Up+SwiGLU; 0 otherwise)."] up_qweight: u64,
+        32..40 => #[doc = "Optional packed `TILE_N = 16` up byte scales (Gate+Up+SwiGLU; 0 otherwise)."] up_scales: u64,
+        40..48 => #[doc = "Optional FP16 per-output-channel bias `[n]` (0 if unused)."] bias: u64,
+        48..56 => #[doc = "Optional FP16 residual tensor `[m, n]` added before FP16 store (0 if unused)."] residual_add: u64,
+        56..64 => #[doc = "Output buffer (`half[m, n]` when `flags & 1 == 0`, `float[m, n]` when `flags & 1 != 0`)."] y: u64,
+        64..68 => #[doc = "Batch token count (`>= 1`)."] m: i32,
+        68..72 => #[doc = "Output columns (`inter` for Gate+Up+SwiGLU; multiple of 16)."] n: i32,
+        72..76 => #[doc = "Reduction dimension (`% 32 == 0` MXFP8, `% 256 == 0` Q6_K/Q5_K)."] k: i32,
+        76..80 => #[doc = "`n / 16`."] num_n_tiles: i32,
+        80..84 => #[doc = "`k / GROUP_SIZE`."] num_k_groups: i32,
+        84..88 => #[doc = "Runtime epilogue flags: bit 0 (`0x1`) writes FP32 logits to `y` instead of FP16."] flags: u32,
+    }
+}

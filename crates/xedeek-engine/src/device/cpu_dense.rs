@@ -59,9 +59,13 @@ fn unpack_packed_linear(packed: PackedLinear, owner: &str) -> Result<UnpackedLin
             QuantScales::U8(sc),
             global_scales,
         ),
-        PackedLinear::F16 { .. } => {
+        PackedLinear::F16 { .. }
+        | PackedLinear::Mxfp8 { .. }
+        | PackedLinear::Q6k { .. }
+        | PackedLinear::Q5k { .. } => {
             return Err(EngineError::InvalidInput(format!(
-                "{owner} does not support unquantized PackedLinear::F16"
+                "{owner} does not support host-offloaded {:?}",
+                packed.dtype()
             )));
         }
     };

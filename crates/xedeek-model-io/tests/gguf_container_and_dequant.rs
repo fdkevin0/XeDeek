@@ -887,3 +887,80 @@ fn four_axis_row_col_packer_composition_q8_w4_w3_and_f16() {
     .unwrap();
     assert!(unpacked_e0.iter().all(|v| v.is_finite()));
 }
+
+fn build_q6k_and_q5k_gguf_rows(n: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
+    let nb = n * (k / 256);
+    let mut q6 = vec![0u8; nb * 210];
+    let mut q5 = vec![0u8; nb * 176];
+    for b in 0..nb {
+        let q6b = &mut q6[b * 210..(b + 1) * 210];
+        for (i, byte) in q6b[0..192].iter_mut().enumerate() {
+            *byte = ((b * 17 + i * 29 + 3) & 0xFF) as u8;
+        }
+        for (i, byte) in q6b[192..208].iter_mut().enumerate() {
+            *byte = ((((b * 7 + i * 11) % 31) as i8) - 15) as u8;
+        }
+        q6b[208..210]
+            .copy_from_slice(&f16::from_f32(0.015625 * (1.0 + (b % 4) as f32)).to_le_bytes());
+
+        let q5b = &mut q5[b * 176..(b + 1) * 176];
+        q5b[0..2].copy_from_slice(&f16::from_f32(0.03125 * (1.0 + (b % 3) as f32)).to_le_bytes());
+        q5b[2..4].copy_from_slice(&f16::from_f32(0.015625 * (1.0 + (b % 5) as f32)).to_le_bytes());
+        for (i, byte) in q5b[4..176].iter_mut().enumerate() {
+            *byte = ((b * 13 + i * 23 + 7) & 0xFF) as u8;
+        }
+    }
+    (q6, q5)
+}
+
+#[test]
+fn zero_float_gguf_q6_k_and_q5_k_streaming_is_bit_exact() {
+    use xedeek_core::quant::q5_k::dequantize_unpack_q5_k;
+    use xedeek_core::quant::q6_k::dequantize_unpack_q6_k;
+    use xedeek_model_io::gguf::dequant::{
+        dequantize_ggml_rows_to_f32, stream_gguf_raw_kquant_linear, RopeRowUnpermute,
+    };
+
+    let (n, k) = (32usize, 512usize);
+    let (raw_q6, raw_q5) = build_q6k_and_q5k_gguf_rows(n, k);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kquant_stream.gguf");
+    let b = GgufBuilder::v3()
+        .tensor(
+            "w_q6",
+            vec![k as u64, n as u64],
+            GgmlType::Q6_K,
+            raw_q6.clone(),
+        )
+        .tensor(
+            "w_q5",
+            vec![k as u64, n as u64],
+            GgmlType::Q5_K,
+            raw_q5.clone(),
+        );
+    b.write_to(&path);
+
+    let gguf = GgufLoader::open(&path).unwrap();
+    let exp_q6 = dequantize_ggml_rows_to_f32(GgmlType::Q6_K, &raw_q6, n, k, "w_q6").unwrap();
+    let exp_q5 = dequantize_ggml_rows_to_f32(GgmlType::Q5_K, &raw_q5, n, k, "w_q5").unwrap();
+
+    let p6 =
+        stream_gguf_raw_kquant_linear(&gguf, "w_q6", (0, n), n, RowMap::Identity, true).unwrap();
+    let PackedLinear::Q6k { qw: q6, sc: s6, .. } = p6 else {
+        panic!("expected Q6k")
+    };
+    assert_eq!(dequantize_unpack_q6_k(&q6, &s6, n, k).unwrap(), exp_q6);
+
+    let rope = RopeRowUnpermute {
+        head_dim: 16,
+        rot_dim: 16,
+    };
+    let p5 =
+        stream_gguf_raw_kquant_linear(&gguf, "w_q5", (0, n), n, RowMap::Rope(rope), false).unwrap();
+    let PackedLinear::Q5k { qw: q5, sc: s5, .. } = p5 else {
+        panic!("expected Q5k")
+    };
+    let got_q5 = dequantize_unpack_q5_k(&q5, &s5, n, k).unwrap();
+    let src_row1 = rope.src_row_for_dst(1);
+    assert_eq!(&got_q5[k..2 * k], &exp_q5[src_row1 * k..(src_row1 + 1) * k]);
+}

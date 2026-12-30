@@ -559,12 +559,14 @@ inline sycl::event launch_q8_g128_gate_up_silu_f16_slm(sycl::queue& q,
 }
 
 sycl::event launch_dense_f16(sycl::queue& q, const sycl::half* x, const sycl::half* weight,
-                             const sycl::half* up, const sycl::half* residual, sycl::half* out,
-                             float* logits, int m, int n, int k) {
+                             const sycl::half* up, const sycl::half* bias,
+                             const sycl::half* residual, sycl::half* out, float* logits, int m,
+                             int n, int k) {
   constexpr int kRows = 8;
   return q.parallel_for(
       sycl::nd_range<2>(sycl::range<2>((m + kRows - 1) / kRows, n), sycl::range<2>(1, 16)),
-      [x, weight, up, residual, out, logits, m, n, k](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [x, weight, up, bias, residual, out, logits, m, n,
+       k](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         const size_t col = item.get_global_id(1);
         const int base = static_cast<int>(item.get_group(0)) * kRows;
         const int rows = (m - base < kRows) ? m - base : kRows;
@@ -585,9 +587,10 @@ sycl::event launch_dense_f16(sycl::queue& q, const sycl::half* x, const sycl::ha
           }
         }
         if (up != nullptr) acc = acc * up_acc / (1.0f + esimd::exp(-acc));
+        const float bias_val = (bias != nullptr) ? static_cast<float>(bias[col]) : 0.0f;
         for (int t = 0; t < rows; ++t) {
           const size_t dst = static_cast<size_t>(base + t) * n + col;
-          const float y = acc[t];
+          const float y = acc[t] + bias_val;
           if (logits != nullptr) {
             logits[dst] = y;
           } else {

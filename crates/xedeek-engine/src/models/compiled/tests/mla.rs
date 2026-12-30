@@ -537,3 +537,141 @@ fn compiled_mla_zero_host_kv_validation_and_direct_nvme_spill() {
         ]
     );
 }
+
+#[test]
+fn gpt_oss_20b_native_dense_f16_fits_a770_16g_and_elides_zero_pad() {
+    let mut cfg = base_cfg(ModelFamily::GptOssMoe, [24, 2880, 2880, 64, 8, 64, 201_088]);
+    cfg.mixer.swa_window_size = 128;
+    cfg.mixer.global_attn_stride = 2;
+    cfg.mixer.attn_sinks = true;
+    cfg.moe.moe_intermediate_size = 2880;
+    cfg.moe.num_experts = 32;
+    cfg.moe.num_experts_per_tok = 4;
+    cfg.moe.swiglu_limit = 7.0;
+    cfg.normalize_active_vocab();
+    let (h, q, kv, v, nl, ne, inter) = (
+        cfg.hidden_size as usize,
+        cfg.q_dim() as usize,
+        cfg.kv_dim() as usize,
+        cfg.vocab_size as usize,
+        cfg.num_hidden_layers as usize,
+        cfg.moe.num_experts as usize,
+        cfg.moe.moe_intermediate_size as usize,
+    );
+    let plan = ModelPlan::from_config(&cfg).unwrap();
+    let prog = CompiledProgram::compile(
+        &plan,
+        &LowerConfig {
+            pad_k: h,
+            swa_ring_cap: 128,
+            kv_quant: KvQuantMode::Q8_0,
+            use_gpt_oss_swiglu: true,
+        },
+    )
+    .unwrap();
+    let has_pad = |ops: &[FusedOp]| ops.iter().any(|o| matches!(o, FusedOp::ZeroPadRows { .. }));
+    assert!(!has_pad(prog.decode_ops()));
+    assert!(!has_pad(prog.prefill_ops()));
+
+    let lens = crate::causal_target::ExpertByteLens::compute(
+        ExpertQuant::Mxfp4G32,
+        ExpertQuant::Mxfp4G32,
+        h,
+        inter,
+    );
+    let expert_bytes = nl * ne * lens.total_bytes();
+    let f16 = WeightQuant::F16;
+    let dense_f16_bytes =
+        nl * (f16.total_weight_bytes(q + 2 * kv, h) + f16.total_weight_bytes(h, q));
+    let lm_head_f16_bytes = f16.total_weight_bytes(v, h);
+    let kv_and_ws_bytes = 256 * 1024 * 1024;
+    let total_vram = expert_bytes + dense_f16_bytes + lm_head_f16_bytes + kv_and_ws_bytes;
+    let a770_cap = 15_744usize * 1024 * 1024;
+    assert!(
+        total_vram < a770_cap,
+        "gpt-oss-20b native DenseF16 + MXFP4_G32 ({:.2} GiB) must fit 16 GiB Arc A770",
+        total_vram as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+}
+
+fn verify_dense_quant_sink_roundtrip(q: WeightQuant, expected_sub: &str) {
+    use xedeek_gpu::ComputeSink as _;
+    let mut env = SyntheticModelHarness::open();
+    let (n, k, m_vals) = (64usize, 256usize, [1i32, 4, 8, 16]);
+    let mut wb = env.weights();
+    let w_lin = wb.lin(q, n, k);
+    let w_gu = wb.lin(q, 2 * n, k);
+    let bias = wb.s();
+    let w_arena = wb.arena;
+
+    let mut wsb = env.weights();
+    let (x, y, logits) = (wsb.s(), wsb.s(), wsb.s());
+    let mut ws_arena = wsb.arena;
+
+    for m in m_vals {
+        w_lin
+            .linear_f16(
+                &env.catalog,
+                &mut env.sink,
+                &w_arena,
+                &mut ws_arena,
+                (x, y),
+                m,
+            )
+            .unwrap();
+        env.sink.append_barrier().unwrap();
+        w_lin
+            .linear_bias_residual(
+                &env.catalog,
+                &mut env.sink,
+                &w_arena,
+                &mut ws_arena,
+                (x, y, bias, true),
+                m,
+            )
+            .unwrap();
+        env.sink.append_barrier().unwrap();
+        crate::linear_dispatch::dispatch_shared_gu_silu(
+            &env.catalog,
+            &mut env.sink,
+            q,
+            x.addr(),
+            w_gu.w.addr(),
+            w_gu.s.addr(),
+            0,
+            None,
+            y.addr(),
+            m,
+            n as i32,
+            k as i32,
+        )
+        .unwrap();
+        env.sink.append_barrier().unwrap();
+        crate::lm_head::dispatch_lm_head_f32(
+            &env.catalog,
+            &mut env.sink,
+            q,
+            x.addr(),
+            w_lin.w.addr(),
+            w_lin.s.addr(),
+            logits.addr(),
+            (m, n as i32, k as i32),
+        )
+        .unwrap();
+        env.sink.append_barrier().unwrap();
+    }
+    assert!(env
+        .sink
+        .launches()
+        .iter()
+        .any(|l| l.kernel_name.contains(expected_sub)));
+    assert_eq!(env.sink.launches().len(), 16);
+}
+
+#[test]
+fn dense_quant_and_f16_bias_dispatch_pass_strict_sink() {
+    verify_dense_quant_sink_roundtrip(WeightQuant::Mxfp8G32, "MxFp8G32Policy");
+    verify_dense_quant_sink_roundtrip(WeightQuant::Q6K, "Q6KPolicy");
+    verify_dense_quant_sink_roundtrip(WeightQuant::Q5K, "Q5KPolicy");
+    verify_dense_quant_sink_roundtrip(WeightQuant::F16, "launch_dense_f16");
+}

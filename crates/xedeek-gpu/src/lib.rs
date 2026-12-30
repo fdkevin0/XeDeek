@@ -26,6 +26,8 @@ mod attn_ops;
 mod catalog;
 mod cmdlist;
 mod context;
+#[path = "ops/quant/dense_quant.rs"]
+mod dense_quant_ops;
 #[path = "ops/dflash2.rs"]
 mod dflash2_ops;
 mod doctor_probe;
@@ -82,6 +84,9 @@ pub use context::{
     ActiveGpuBackend, DeviceInfo, DriverExtension, DriverGraphCaps, GpuBackendSelection, L0Context,
     QueueOrdinals,
 };
+pub use dense_quant_ops::{
+    DenseQuantFormat, DenseQuantGateUpArgs, DenseQuantKernels, DenseQuantLinearArgs,
+};
 pub use device_select::{
     enumerate_intel_drm_devices, enumerate_intel_drm_devices_in, select_intel_drm_device,
     set_default_gpu_device_selection, DrmGpuCandidate, GpuDeviceSelection, GPU_DEVICE_ENV_VAR,
@@ -129,23 +134,23 @@ pub use moe_ops::{MoeDownReduceArgs, MoeKernels};
 pub use mxfp4_ops::{GptOssRouterArgs, Mxfp4Kernels};
 pub use nvfp4_ops::Nvfp4Kernels;
 pub use pack::pod_abi::{
-    ArgmaxTop1ProbResult, Dflash2FusedConvFinishRmsnormParams, Dflash2FusedQkvBidirAttnParams,
-    Dflash2FusedRmsnormConvPrepParams, Dflash2KvAppendParams, Dflash2RmsnormF32ToF16Params,
-    Dhc4NormDownSiluParams, DsaMqa256FwdParams, Eagle3DualRmsnormConcatParams,
-    FusedQknormRopeKvwriteParams, GdnAbConv1dSiluParams, GdnRecurrentBatchedParams,
-    GdnReplayLayerPtrs, GdnRestoreReplay36lParams, GpuArgmaxTop1ProbParams, Gqa256Params,
-    Gqa64SinkParams, GqaFlashDecodeParams, GqaSparseDecode256Params, GqaUsmSparseDecode256Params,
-    GqaXmxPrefill128Params, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
-    InklingDepthNormParams, InklingMoeRouterTopkParams, InklingOProjSconvResParams,
-    InklingQrgsKvW4a16Params, MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams,
-    MlaRouterNoAuxTcParams, MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams,
-    MoeDownSconvResParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
-    MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512Stage2Params,
-    MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams, MoeW4a16DownMbHcInjectParams,
-    NemoChonkGdpStepParams, NemoChonkRouterParams, Q8G128LinearParams, Q8GateUpSiluParams,
-    QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams,
-    QsaIndexerScoreTopkParams, QsaStepBuffer, RealPleGateConvAddParams, SwaAttnDecodeParams,
-    SwaAttnVerifyParams,
+    ArgmaxTop1ProbResult, DenseQuantLinearParams, Dflash2FusedConvFinishRmsnormParams,
+    Dflash2FusedQkvBidirAttnParams, Dflash2FusedRmsnormConvPrepParams, Dflash2KvAppendParams,
+    Dflash2RmsnormF32ToF16Params, Dhc4NormDownSiluParams, DsaMqa256FwdParams,
+    Eagle3DualRmsnormConcatParams, FusedQknormRopeKvwriteParams, GdnAbConv1dSiluParams,
+    GdnRecurrentBatchedParams, GdnReplayLayerPtrs, GdnRestoreReplay36lParams,
+    GpuArgmaxTop1ProbParams, Gqa256Params, Gqa64SinkParams, GqaFlashDecodeParams,
+    GqaSparseDecode256Params, GqaUsmSparseDecode256Params, GqaXmxPrefill128Params,
+    InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
+    InklingMoeRouterTopkParams, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
+    MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
+    MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
+    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeM1DownAccumParams, MoeM1GateUpParams,
+    MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams,
+    MoeW4a16DownMbHcInjectParams, NemoChonkGdpStepParams, NemoChonkRouterParams,
+    Q8G128LinearParams, Q8GateUpSiluParams, QknormPropeKvwriteWithIdxParams,
+    QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams, QsaStepBuffer,
+    RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
 };
 pub use unit::{
     KernelUnit, BMG_G21_PACK_FILENAME, DEFAULT_PACK_FILENAME, EXPECTED_KERNEL_ABI_SHA256,

@@ -94,8 +94,14 @@ pub(super) fn probe_paged_layout(
         src.probe_linear_dtype(lm_pfx, hfb)?
     };
     let is_g32 = |dt| dt == TensorDType::W4A16G32Asym;
-    let (mut g32, mut q8_mlp, mut attn_dts, mut extra_proj_b) =
-        (is_g32(lm_dt), false, Vec::new(), 0usize);
+    let is_dq = |dt| {
+        matches!(
+            dt,
+            TensorDType::Mxfp8G32 | TensorDType::Q6K | TensorDType::Q5K
+        )
+    };
+    let (mut g32, mut dq, mut q8_mlp, mut attn_dts, mut extra_proj_b) =
+        (is_g32(lm_dt), is_dq(lm_dt), false, Vec::new(), 0usize);
     let (h, qd, qkvd, ne, pdt) = (
         cfg.hidden_size as usize,
         cfg.q_dim() as usize,
@@ -128,6 +134,7 @@ pub(super) fn probe_paged_layout(
                 );
                 let gdt = interleaved_q_gate.then(|| pdt(&gate_p)).transpose()?;
                 g32 |= is_g32(qdt) || is_g32(odt) || gdt.is_some_and(is_g32);
+                dq |= is_dq(qdt) || is_dq(odt) || gdt.is_some_and(is_dq);
                 if meta.num_moe_layers > 0 {
                     extra_proj_b += usize::from(hb) * qkvd * 2
                         + usize::from(
@@ -144,12 +151,17 @@ pub(super) fn probe_paged_layout(
             }
             TokenMixerSpec::Gdn { .. } => {
                 let zp = format!("{lp}.linear_attn.in_proj_z");
-                g32 |= is_g32(pdt(&format!("{lp}.linear_attn.in_proj_qkv"))?)
-                    || is_g32(pdt(&format!("{lp}.linear_attn.out_proj"))?)
-                    || (["weight", "qweight", "weight_packed"]
-                        .iter()
-                        .any(|s| src.has(&format!("{zp}.{s}")))
-                        && is_g32(pdt(&zp)?));
+                let (qdt, odt) = (
+                    pdt(&format!("{lp}.linear_attn.in_proj_qkv"))?,
+                    pdt(&format!("{lp}.linear_attn.out_proj"))?,
+                );
+                let zdt = ["weight", "qweight", "weight_packed"]
+                    .iter()
+                    .any(|s| src.has(&format!("{zp}.{s}")))
+                    .then(|| pdt(&zp))
+                    .transpose()?;
+                g32 |= is_g32(qdt) || is_g32(odt) || zdt.is_some_and(is_g32);
+                dq |= is_dq(qdt) || is_dq(odt) || zdt.is_some_and(is_dq);
             }
             _ => {}
         }
@@ -164,7 +176,8 @@ pub(super) fn probe_paged_layout(
                 )?;
                 let ddt = pdt(&format!("{lp}.mlp.down_proj"))?;
                 g32 |= is_g32(gdt) || is_g32(ddt);
-                q8_mlp |= gdt == TensorDType::Q8_0;
+                dq |= is_dq(gdt) || is_dq(ddt);
+                q8_mlp |= gdt == TensorDType::Q8_0 || is_dq(gdt);
                 if meta.num_moe_layers > 0 {
                     let inter = intermediate_size as usize;
                     extra_proj_b += WeightQuant::from_tensor_dtype(gdt)?
@@ -184,6 +197,7 @@ pub(super) fn probe_paged_layout(
                         pdt(&format!("{sh_pfx}.down_proj"))?,
                     );
                     g32 |= is_g32(sg) || is_g32(su) || is_g32(sd);
+                    dq |= is_dq(sg) || is_dq(su) || is_dq(sd);
                     let si = shared_inter as usize;
                     extra_proj_b += WeightQuant::from_tensor_dtype(sg)?.total_weight_bytes(si, h)
                         + WeightQuant::from_tensor_dtype(su)?.total_weight_bytes(si, h)
@@ -232,12 +246,20 @@ pub(super) fn probe_paged_layout(
         ),
         (has_eq(ExpertQuant::W3A16G64), KernelUnit::MoeW3a16),
         (g32, KernelUnit::W4a16G32Asym),
+        (dq, KernelUnit::DenseQuant),
         (
             q8_mlp || has_noaux_tc_router || has_shared_expert,
             KernelUnit::Mla,
         ),
         (
-            matches!(lm_dt, TensorDType::F16 | TensorDType::Q8_0) || opts.max_batch_size > 1,
+            matches!(
+                lm_dt,
+                TensorDType::F16
+                    | TensorDType::Q8_0
+                    | TensorDType::Mxfp8G32
+                    | TensorDType::Q6K
+                    | TensorDType::Q5K
+            ) || opts.max_batch_size > 1,
             KernelUnit::Dflash2,
         ),
     ] {

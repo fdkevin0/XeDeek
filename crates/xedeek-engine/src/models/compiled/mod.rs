@@ -967,6 +967,16 @@ impl CompiledLayerWeights {
         self.push_projection_quants(&mut qs);
         qs.contains(&WeightQuant::W4A16G32Asym)
     }
+    pub(crate) fn uses_dense_quant(&self) -> bool {
+        let mut qs = Vec::with_capacity(8);
+        self.push_projection_quants(&mut qs);
+        qs.iter().any(|q| {
+            matches!(
+                q,
+                WeightQuant::Mxfp8G32 | WeightQuant::Q6K | WeightQuant::Q5K
+            )
+        })
+    }
 }
 
 #[derive(Debug, Default, Clone)]

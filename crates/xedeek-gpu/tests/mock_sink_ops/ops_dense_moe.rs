@@ -3,7 +3,8 @@
 
 use super::{load_catalog, Fixture};
 use xedeek_gpu::{
-    F16Epilogue, F16LinearArgs, GptOssRouterArgs, KernelCatalog, MoeBuildPrefillHotMetaParams,
+    DenseQuantFormat, DenseQuantGateUpArgs, DenseQuantKernels, DenseQuantLinearArgs, F16Epilogue,
+    F16LinearArgs, GptOssRouterArgs, KernelCatalog, MoeBuildPrefillHotMetaParams,
     MoeDownReduceArgs, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
     MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels, MoeM1DownAccumParams,
     MoeM1GateUpParams, MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams,
@@ -133,6 +134,7 @@ fn run_w4a16_and_g32_asym(cat: &KernelCatalog, fx: &mut Fixture) {
         (
             9,
             F16Epilogue::Linear {
+                bias: Some(b[5]),
                 residual: Some(b[4]),
             },
         ),
@@ -141,6 +143,19 @@ fn run_w4a16_and_g32_asym(cat: &KernelCatalog, fx: &mut Fixture) {
     ] {
         let a = args!(F16LinearArgs; x => b[0], weight => b[1], out => b[3], m => m, n => 256, k => 256, epilogue => epilogue);
         dispatched!(fx, w4.f16_linear(&mut fx.sink, &a, None, &[]));
+    }
+    let dq = DenseQuantKernels::new(cat);
+    for fmt in [
+        DenseQuantFormat::Mxfp8G32,
+        DenseQuantFormat::Q6K,
+        DenseQuantFormat::Q5K,
+    ] {
+        for (m, fp32_out) in [(1, false), (1, true), (4, false), (8, true), (16, false)] {
+            let a = args!(DenseQuantLinearArgs; x => b[0], qweight => b[1], scales => b[2], bias => Some(b[5]), residual_add => Some(b[4]), y => b[3], m => m, n => 256, k => 1024, fp32_out => fp32_out);
+            dispatched!(fx, dq.linear(&mut fx.sink, fmt, &a, None, &[]));
+        }
+        let gu = args!(DenseQuantGateUpArgs; x => b[0], gate_qw => b[1], gate_sc => b[2], up_qw => b[4], up_sc => b[5], y => b[3], m => 2, inter => 256, hidden => 1024);
+        dispatched!(fx, dq.gate_up_silu(&mut fx.sink, fmt, &gu, None, &[]));
     }
     for (m, n, res) in [
         (1, 1024, Some(b[4])),

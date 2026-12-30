@@ -1,8 +1,9 @@
 //! Typed enum definitions for packed tensor data types, quantization specs, and attention output gates (C++ ESIMD ABI).
 
 use crate::quant::{
-    mxfp4::Mxfp4G32Spec as Mxfp4, nvfp4::Nvfp4G16Spec as Nvfp4, q8::Q8G128Spec as Q8,
-    w3a16::W3A16G64Spec as W3, w4a16::W4A16G128Spec as W4, w4a16_g32_asym::W4A16G32AsymSpec as W4A,
+    mxfp4::Mxfp4G32Spec as Mxfp4, mxfp8::Mxfp8G32Spec as Mxfp8, nvfp4::Nvfp4G16Spec as Nvfp4,
+    q5_k::Q5KSpec as Q5K, q6_k::Q6KSpec as Q6K, q8::Q8G128Spec as Q8, w3a16::W3A16G64Spec as W3,
+    w4a16::W4A16G128Spec as W4, w4a16_g32_asym::W4A16G32AsymSpec as W4A,
 };
 use crate::CoreError;
 
@@ -30,6 +31,12 @@ pub enum TensorDType {
     Mxfp4G32 = 8,
     /// Asymmetric unsigned INT4 (`0..=15`) per-group-32 tiled layout with FP16 `(scale, min)`.
     W4A16G32Asym = 9,
+    /// Lossless MXFP8 (`FP8_E4M3FN` weights + `UE8M0` group-32 scales, `8.25 bpw`).
+    Mxfp8G32 = 10,
+    /// Lossless GGUF `Q6_K` 6-bit super-block-256 tiled layout (`6.5625 bpw`).
+    Q6K = 11,
+    /// Lossless GGUF `Q5_K` 5-bit asymmetric super-block-256 tiled layout (`5.625 bpw`).
+    Q5K = 12,
 }
 
 impl TensorDType {
@@ -45,6 +52,9 @@ impl TensorDType {
             Self::Q8_0 => Some(QuantSpec::Q8_G128),
             Self::Mxfp4G32 => Some(QuantSpec::MXFP4_G32),
             Self::Nvfp4G16 => Some(QuantSpec::NVFP4_G16),
+            Self::Mxfp8G32 => Some(QuantSpec::MXFP8_G32),
+            Self::Q6K => Some(QuantSpec::Q6_K),
+            Self::Q5K => Some(QuantSpec::Q5_K),
             Self::F32 | Self::U32 | Self::Fp8E4M3 => None,
         }
     }
@@ -121,6 +131,12 @@ define_quant_specs! {
     MXFP4_G32 => (Mxfp4G32, "mxfp4_g32", "MXFP4_G32", Mxfp4::GROUP_SIZE, Mxfp4::K_BLOCK, Mxfp4::K_BLOCK, 16, Mxfp4::SUBS_PER_GROUP * 16, U8, 16, 0.0, false);
     #[doc = "4-bit E2M1 group-16 with `FP8_E4M3FN` scales and FP32 global scale (`NVFP4_G16`)."]
     NVFP4_G16 => (Nvfp4G16, "nvfp4_g16", "NVFP4_G16", Nvfp4::GROUP_SIZE, Nvfp4::K_BLOCK, Nvfp4::K_BLOCK, 16, Nvfp4::SUBS_PER_GROUP * 16, U8, 16, 0.0, true);
+    #[doc = "8-bit FP8 E4M3FN group-32 with `UE8M0` scales (`MXFP8_G32`)."]
+    MXFP8_G32 => (Mxfp8G32, "mxfp8_g32", "MXFP8_G32", Mxfp8::GROUP_SIZE, Mxfp8::K_BLOCK, Mxfp8::K_BLOCK, 16, Mxfp8::U32_PER_TILE_GROUP, U8, Mxfp8::SCALE_U8_PER_TILE_GROUP, 0.0, false);
+    #[doc = "6-bit GGUF `Q6_K` super-block-256 tiled layout (`Q6_K`)."]
+    Q6_K => (Q6K, "q6_k", "Q6_K", Q6K::GROUP_SIZE, Q6K::K_BLOCK, Q6K::K_BLOCK, 16, Q6K::U32_PER_TILE_GROUP, U8, Q6K::SCALE_U8_PER_TILE_GROUP, 0.0, false);
+    #[doc = "5-bit GGUF `Q5_K` asymmetric super-block-256 tiled layout (`Q5_K`)."]
+    Q5_K => (Q5K, "q5_k", "Q5_K", Q5K::GROUP_SIZE, Q5K::K_BLOCK, Q5K::K_BLOCK, 16, Q5K::U32_PER_TILE_GROUP, U8, Q5K::SCALE_U8_PER_TILE_GROUP, 0.0, false);
 }
 
 impl QuantSpec {
@@ -272,6 +288,7 @@ macro_rules! impl_quant_spec_delegates {
 impl_try_from_u32!(TensorDType, "TensorDType", {
     0 => F16, 1 => F32, 2 => W4A16G128, 3 => Q8_0, 4 => U32,
     5 => W3A16G64, 6 => Nvfp4G16, 7 => Fp8E4M3, 8 => Mxfp4G32, 9 => W4A16G32Asym,
+    10 => Mxfp8G32, 11 => Q6K, 12 => Q5K,
 });
 
 /// Attention output gating activation used by Qwen3.8 models.
@@ -303,11 +320,18 @@ pub enum WeightQuant {
     Q8G128,
     /// 4-bit E2M1 group-16 weights with FP8 E4M3FN group scales and FP32 global scale (`NVFP4_G16`).
     Nvfp4G16,
+    /// 8-bit FP8 E4M3FN group-32 weights with UE8M0 group scales (`MXFP8_G32`).
+    Mxfp8G32,
+    /// 6-bit GGUF `Q6_K` super-block-256 tiled weights (`Q6_K`).
+    Q6K,
+    /// 5-bit GGUF `Q5_K` asymmetric super-block-256 tiled weights (`Q5_K`).
+    Q5K,
 }
 
-impl_quant_spec_delegates!(WeightQuant, "linear weight", "F16, W4A16G128, W4A16G32Asym, Q8_0, or Nvfp4G16", {
+impl_quant_spec_delegates!(WeightQuant, "linear weight", "F16, W4A16G128, W4A16G32Asym, Q8_0, Nvfp4G16, Mxfp8G32, Q6K, or Q5K", {
     F16 => (F16, F16), W4A16G128 => (W4A16G128, W4A16_G128), W4A16G32Asym => (W4A16G32Asym, W4A16_G32_ASYM),
     Q8G128 => (Q8_0, Q8_G128), Nvfp4G16 => (Nvfp4G16, NVFP4_G16),
+    Mxfp8G32 => (Mxfp8G32, MXFP8_G32), Q6K => (Q6K, Q6_K), Q5K => (Q5K, Q5_K),
 });
 
 /// Routed MoE expert quantization format across all engines.
@@ -508,6 +532,22 @@ mod tests {
         assert_eq!(
             TensorDType::Mxfp4G32.quant_spec(),
             Some(QuantSpec::MXFP4_G32)
+        );
+        assert_eq!(
+            WeightQuant::Mxfp8G32.qweight_bytes(n, k),
+            Mxfp8::qweight_u32_count(n, k) * 4
+        );
+        assert_eq!(
+            WeightQuant::Mxfp8G32.scale_bytes(n, k),
+            Mxfp8::scale_u8_count(n, k)
+        );
+        assert_eq!(
+            WeightQuant::Q6K.total_weight_bytes(n, k),
+            Q6K::total_weight_bytes(n, k)
+        );
+        assert_eq!(
+            WeightQuant::Q5K.total_weight_bytes(n, k),
+            Q5K::total_weight_bytes(n, k)
         );
         assert_eq!(TensorDType::F32.quant_spec(), None);
     }

@@ -1,8 +1,11 @@
-//! Quantization packing, unpacking, and reference GEMM/GEMV layouts (`w4a16`, `w4a16_g32_asym`, `w3a16`, `nvfp4`, `mxfp4`, `q8`, `kv_q4`).
+//! Quantization packing, unpacking, and reference GEMM/GEMV layouts (`w4a16`, `w4a16_g32_asym`, `w3a16`, `nvfp4`, `mxfp4`, `mxfp8`, `q5_k`, `q6_k`, `q8`, `kv_q4`).
 
 pub mod kv_q4;
 pub mod mxfp4;
+pub mod mxfp8;
 pub mod nvfp4;
+pub mod q5_k;
+pub mod q6_k;
 pub mod q8;
 pub mod w3a16;
 pub mod w4a16;
@@ -371,6 +374,53 @@ macro_rules! impl_tiled_spec_base {
     };
 }
 
+macro_rules! impl_kquant_byte_spec {
+    ($spec:ident, $sub_fn:ident, $sub_stride:ident) => {
+        impl $spec {
+            /// Total `u32` elements in `qweight` for an `[n, k]` matrix.
+            #[must_use]
+            pub const fn qweight_u32_count(n: usize, k: usize) -> usize {
+                (n / Self::TILE_N) * (k / Self::GROUP_SIZE) * Self::U32_PER_TILE_GROUP
+            }
+
+            /// Total `u8` scale bytes for an `[n, k]` matrix.
+            #[must_use]
+            pub const fn scale_u8_count(n: usize, k: usize) -> usize {
+                (n / Self::TILE_N) * (k / Self::GROUP_SIZE) * Self::SCALE_U8_PER_TILE_GROUP
+            }
+
+            /// Combined byte size of `qweight` and `scales`.
+            #[must_use]
+            pub const fn total_weight_bytes(n: usize, k: usize) -> usize {
+                Self::qweight_u32_count(n, k) * core::mem::size_of::<u32>()
+                    + Self::scale_u8_count(n, k)
+            }
+
+            /// Base `u32` offset in `qweight` for `(n_tile, k_group, sub)`.
+            #[must_use]
+            pub const fn $sub_fn(
+                n_tile: usize,
+                k_group: usize,
+                sub: usize,
+                num_k_groups: usize,
+            ) -> usize {
+                (n_tile * num_k_groups + k_group) * Self::U32_PER_TILE_GROUP
+                    + sub * Self::$sub_stride
+            }
+
+            /// Base `u8` offset in `scales` for `(n_tile, k_group)`.
+            #[must_use]
+            pub const fn block_scale_base(
+                n_tile: usize,
+                k_group: usize,
+                num_k_groups: usize,
+            ) -> usize {
+                (n_tile * num_k_groups + k_group) * Self::SCALE_U8_PER_TILE_GROUP
+            }
+        }
+    };
+}
+
 macro_rules! impl_g128_spec {
     ($spec:ident) => {
         crate::quant::impl_tiled_spec_base!($spec, scale_f16_count, u16, SUBS_PER_GROUP);
@@ -409,4 +459,4 @@ macro_rules! impl_fp4_spec {
     };
 }
 
-pub(crate) use {impl_fp4_spec, impl_g128_spec, impl_tiled_spec_base};
+pub(crate) use {impl_fp4_spec, impl_g128_spec, impl_kquant_byte_spec, impl_tiled_spec_base};

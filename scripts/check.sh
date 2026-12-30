@@ -194,15 +194,75 @@ run_deps() {
   if have_cargo_subcmd machete; then cargo machete; else warn_or_fail "cargo-machete not installed"; fi
 }
 
-ALL_CHECKS=(
-  hygiene shell toml docs typos workflows xe-genxml
-  rust-fmt rust-lint rust-arch rust-cpd test-cpd test-hygiene rust-dsm rust-enums rust-doc rust-test
-  python-fmt python-lint python-test kernels kernels-cpd schema deps
+ALL_GROUPS=(
+  "cargo:rust-lint rust-doc rust-test schema"
+  "cpd-prod:rust-cpd"
+  "cpd-other:test-cpd kernels-cpd"
+  "dsm-py-kernels:rust-dsm python-fmt python-lint python-test kernels"
+  "static-meta:hygiene shell toml docs typos workflows xe-genxml rust-fmt rust-arch rust-enums test-hygiene deps"
 )
+
+run_group_checks() {
+  local c
+  for c in "$@"; do
+    run_one "$c"
+  done
+}
+
+run_all_parallel() {
+  local log_dir
+  log_dir="$(mktemp -d)"
+  local pids=() names=() logs=()
+  local cleanup_done=0
+  cleanup_parallel() {
+    [ "$cleanup_done" -eq 0 ] || return 0
+    cleanup_done=1
+    local pid
+    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    rm -rf "$log_dir"
+  }
+  trap cleanup_parallel EXIT INT TERM
+
+  local spec name checks_str log_file
+  local -a checks
+  for spec in "${ALL_GROUPS[@]}"; do
+    name="${spec%%:*}"
+    checks_str="${spec#*:}"
+    read -r -a checks <<< "$checks_str"
+    log_file="$log_dir/${name}.log"
+    names+=("$name")
+    logs+=("$log_file")
+    (
+      set -euo pipefail
+      run_group_checks "${checks[@]}"
+    ) >"$log_file" 2>&1 &
+    pids+=("$!")
+  done
+
+  local i rc failed=()
+  for i in "${!pids[@]}"; do
+    rc=0
+    wait "${pids[$i]}" || rc=$?
+    cat "${logs[$i]}"
+    if [ "$rc" -ne 0 ]; then
+      failed+=("${names[$i]}(rc=$rc)")
+    fi
+  done
+  pids=()
+  rm -rf "$log_dir"
+  cleanup_done=1
+  trap - EXIT INT TERM
+
+  if [ "${#failed[@]}" -gt 0 ]; then
+    printf '\nFAIL [all]: %d check group(s) failed: %s\n' "${#failed[@]}" "${failed[*]}" >&2
+    return 1
+  fi
+}
 
 run_one() {
   if [ "$1" = "all" ]; then
-    local c; for c in "${ALL_CHECKS[@]}"; do run_one "$c"; done; return
+    run_all_parallel; return
   fi
   local fn="run_${1//-/_}"
   if declare -F "$fn" >/dev/null 2>&1; then "$fn"

@@ -9,9 +9,9 @@ use xedeek_core::TensorDType;
 
 use super::config::{dense_ggml_target_dtype_for_family, join_dense_dtype, GgufArchMeta};
 use super::dequant::{
-    dequantize_ggml_rows_to_f32, stream_gguf_linear, stream_gguf_slice_to_f16_bytes,
-    stream_gguf_tensor_to_f16_bytes, unpermute_rope_1d, ColMap, GdnVHeadUntile, Q8G128Packer,
-    RowMap, W4G32AsymPacker,
+    dequantize_ggml_rows_to_f32, stream_gguf_linear, stream_gguf_raw_kquant_linear,
+    stream_gguf_slice_to_f16_bytes, stream_gguf_tensor_to_f16_bytes, unpermute_rope_1d, ColMap,
+    GdnVHeadUntile, Q8G128Packer, RowMap, W4G32AsymPacker,
 };
 use super::GgufLoader;
 use crate::load::{concat_packed_linears, PackedLinear};
@@ -423,11 +423,21 @@ pub fn probe_gguf_linear_dtype(
         HfError::MissingAsset(format!("missing GGUF linear tensor for `{prefix}`"))
     })?;
     let info = gguf.tensor_info(&slice.name)?;
-    dense_ggml_target_dtype_for_family(meta.config.family, info.ggml_type, &slice.name)
+    let dt = dense_ggml_target_dtype_for_family(meta.config.family, info.ggml_type, &slice.name)?;
+    if matches!(dt, TensorDType::Q6K | TensorDType::Q5K)
+        && matches!(
+            classify_gdn_linear_role(meta, &slice),
+            Some((u, GdnLinearRole::OutProj)) if !u.head_dim.is_multiple_of(256)
+        )
+    {
+        return Ok(TensorDType::Q8_0);
+    }
+    Ok(dt)
 }
 
 /// Probes the target [`TensorDType`] of a fused `(Q, K, V)` projection in `gguf`, joining mixed
-/// dtypes (e.g. `Q4_K` Q/K + `Q6_K` V) to `Q8_0` and promoting layers with QKV bias to `Q8_0`.
+/// dtypes (e.g. `Q4_K` Q/K + `Q6_K` V) to `Q8_0` and promoting bias-carrying `W4A16G32Asym`
+/// layers to `Q8_0` (while keeping native `Q6K`/`Q5K`/`Q8_0`/`F16`, which support bias natively).
 pub fn probe_gguf_qkv_dtype(
     gguf: &GgufLoader,
     meta: &GgufArchMeta,
@@ -435,21 +445,22 @@ pub fn probe_gguf_qkv_dtype(
     k_prefix: &str,
     v_prefix: &str,
 ) -> Result<TensorDType, HfError> {
-    if let Some((l, _)) = split_layer_key(q_prefix) {
-        let has_b = gguf.has_tensor(&format!("blk.{l}.attn_q.bias"))
-            || gguf.has_tensor(&format!("blk.{l}.attn_k.bias"))
-            || gguf.has_tensor(&format!("blk.{l}.attn_v.bias"))
-            || gguf.has_tensor(&format!("blk.{l}.attn_qkv.bias"));
-        if has_b {
-            return Ok(TensorDType::Q8_0);
-        }
-    } else if meta.config.mixer.attn_bias.has_qkv() {
-        return Ok(TensorDType::Q8_0);
-    }
     let dq = probe_gguf_linear_dtype(gguf, meta, q_prefix)?;
     let dk = probe_gguf_linear_dtype(gguf, meta, k_prefix)?;
     let dv = probe_gguf_linear_dtype(gguf, meta, v_prefix)?;
-    Ok(join_dense_dtype(join_dense_dtype(dq, dk), dv))
+    let joined = join_dense_dtype(join_dense_dtype(dq, dk), dv);
+    let has_bias = if let Some((l, _)) = split_layer_key(q_prefix) {
+        gguf.has_tensor(&format!("blk.{l}.attn_q.bias"))
+            || gguf.has_tensor(&format!("blk.{l}.attn_k.bias"))
+            || gguf.has_tensor(&format!("blk.{l}.attn_v.bias"))
+            || gguf.has_tensor(&format!("blk.{l}.attn_qkv.bias"))
+    } else {
+        meta.config.mixer.attn_bias.has_qkv()
+    };
+    if has_bias && matches!(joined, TensorDType::W4A16G32Asym) {
+        return Ok(TensorDType::Q8_0);
+    }
+    Ok(joined)
 }
 
 /// Probes the target [`TensorDType`] of a fused `(gate, up)` projection in `gguf`, joining mixed
@@ -497,6 +508,26 @@ pub(super) fn stream_resolved_slice_with_col_map(
             (row_map, col_map),
             Q8G128Packer,
         ),
+        TensorDType::Q6K | TensorDType::Q5K => {
+            if !matches!(col_map, ColMap::Identity) || pad_k_opt.is_some() {
+                return stream_gguf_linear(
+                    gguf,
+                    &slice.name,
+                    row_slice,
+                    (pad_n, pad_k_opt),
+                    (row_map, col_map),
+                    Q8G128Packer,
+                );
+            }
+            stream_gguf_raw_kquant_linear(
+                gguf,
+                &slice.name,
+                row_slice,
+                pad_n,
+                row_map,
+                target_dtype == TensorDType::Q6K,
+            )
+        }
         TensorDType::F16 => {
             let (cols, weights) = stream_gguf_slice_to_f16_bytes(
                 gguf,
@@ -588,7 +619,7 @@ fn load_gguf_linear_inner(
     } else {
         slice.rows
     };
-    let target_dtype = match (explicit_target, pad_k_opt) {
+    let raw_target = match (explicit_target, pad_k_opt) {
         (Some(dt), _) => dt,
         (None, Some(_)) => TensorDType::Q8_0,
         (None, None) => dense_ggml_target_dtype_for_family(
@@ -598,6 +629,14 @@ fn load_gguf_linear_inner(
         )?,
     };
     if let Some((untile, role)) = classify_gdn_linear_role(meta, &slice) {
+        let target_dtype = if role == GdnLinearRole::OutProj
+            && matches!(raw_target, TensorDType::Q6K | TensorDType::Q5K)
+            && !untile.head_dim.is_multiple_of(256)
+        {
+            TensorDType::Q8_0
+        } else {
+            raw_target
+        };
         return stream_gdn_untiled_linear(
             gguf,
             meta,
@@ -607,7 +646,7 @@ fn load_gguf_linear_inner(
             role,
         );
     }
-    stream_resolved_slice(gguf, meta, &slice, pad_n, pad_k_opt, target_dtype)
+    stream_resolved_slice(gguf, meta, &slice, pad_n, pad_k_opt, raw_target)
 }
 
 /// Streams and packs a single dense linear projection from `gguf`.
@@ -815,7 +854,9 @@ pub fn load_gguf_fused_gate_up(
             })
         }
         (PackedLinear::Q8 { .. }, PackedLinear::Q8 { .. })
-        | (PackedLinear::F16 { .. }, PackedLinear::F16 { .. }) => concat_packed_linears(&[g, u]),
+        | (PackedLinear::F16 { .. }, PackedLinear::F16 { .. })
+        | (PackedLinear::Q6k { .. }, PackedLinear::Q6k { .. })
+        | (PackedLinear::Q5k { .. }, PackedLinear::Q5k { .. }) => concat_packed_linears(&[g, u]),
         _ => unreachable!(),
     }
 }

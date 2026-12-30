@@ -8,9 +8,14 @@ use std::path::Path;
 use bytemuck::cast_slice;
 use half::f16;
 use rayon::prelude::*;
+use xedeek_core::quant::mxfp8::{
+    dequantize_unpack_mxfp8_g32, pack_mxfp8_g32_deinterleaved_q_gate, pack_mxfp8_g32_from_raw,
+};
 use xedeek_core::quant::nvfp4::{
     dequantize_unpack_nvfp4_g16, interleave_nvfp4_gate_up, Nvfp4G16Spec,
 };
+use xedeek_core::quant::q5_k::dequantize_unpack_q5_k;
+use xedeek_core::quant::q6_k::dequantize_unpack_q6_k;
 use xedeek_core::quant::w4a16::{dequantize_unpack_w4a16_g128, W4A16G128Spec};
 use xedeek_core::quant::w4a16_g32_asym::dequantize_unpack_w4a16_g32_asym;
 use xedeek_core::TensorDType;
@@ -24,7 +29,7 @@ use crate::quant_ext::{
     align_up_u64, bf16_bytes_to_f16_bytes, dequant_fp8_block_generic, dequantize_mxfp8_e4m3_ue8m0,
     fp8_e4m3fn_lut, gather_w4a16_rows, interleave_w3a16_gate_up, interleave_w4a16_gate_up,
     pack_real_ple_meta, parse_fp8_block_size, quantize_pack_q8_g128, quantize_pack_q8_g128_bf16,
-    quantize_pack_q8_g128_mxfp8, unpack_q8_g128,
+    unpack_q8_g128,
 };
 use crate::safetensors::SafetensorsLoader;
 use crate::HfError;
@@ -89,6 +94,39 @@ pub enum PackedLinear {
         /// Per-part FP32 global scales (1 for single linear, 2 for gate+up, 3 for QKV).
         global_scales: Vec<f32>,
     },
+    /// Lossless `MXFP8_G32` tiled FP8 E4M3FN weights + UE8M0 group-32 byte scales (`8.25 bpw`).
+    Mxfp8 {
+        /// Output rows (`N`).
+        rows: usize,
+        /// Input width (`K`).
+        cols: usize,
+        /// Packed tiled `u32` FP8 E4M3FN words.
+        qw: Vec<u32>,
+        /// Packed tiled `u8` UE8M0 scales.
+        sc: Vec<u8>,
+    },
+    /// Lossless GGUF `Q6_K` tiled 6-bit super-block-256 weights + byte scales (`6.5625 bpw`).
+    Q6k {
+        /// Output rows (`N`).
+        rows: usize,
+        /// Input width (`K`).
+        cols: usize,
+        /// Packed tiled `u32` `lo4`/`hi2` planes.
+        qw: Vec<u32>,
+        /// Packed tiled `u8` `d_f16` + `sc[16]` bytes.
+        sc: Vec<u8>,
+    },
+    /// Lossless GGUF `Q5_K` tiled 5-bit asymmetric super-block-256 weights + byte scales (`5.625 bpw`).
+    Q5k {
+        /// Output rows (`N`).
+        rows: usize,
+        /// Input width (`K`).
+        cols: usize,
+        /// Packed tiled `u32` `lo4`/`hi1` planes.
+        qw: Vec<u32>,
+        /// Packed tiled `u8` `d_f16` + `dmin_f16` + `[sc6, m6]` bytes.
+        sc: Vec<u8>,
+    },
 }
 
 impl PackedLinear {
@@ -120,6 +158,9 @@ impl PackedLinear {
             Self::W4a16G32Asym { .. } => TensorDType::W4A16G32Asym,
             Self::Q8 { .. } => TensorDType::Q8_0,
             Self::Nvfp4 { .. } => TensorDType::Nvfp4G16,
+            Self::Mxfp8 { .. } => TensorDType::Mxfp8G32,
+            Self::Q6k { .. } => TensorDType::Q6K,
+            Self::Q5k { .. } => TensorDType::Q5K,
         }
     }
 
@@ -131,7 +172,10 @@ impl PackedLinear {
             | Self::W4a16 { rows, .. }
             | Self::W4a16G32Asym { rows, .. }
             | Self::Q8 { rows, .. }
-            | Self::Nvfp4 { rows, .. } => *rows,
+            | Self::Nvfp4 { rows, .. }
+            | Self::Mxfp8 { rows, .. }
+            | Self::Q6k { rows, .. }
+            | Self::Q5k { rows, .. } => *rows,
         }
     }
 
@@ -143,7 +187,10 @@ impl PackedLinear {
             | Self::W4a16 { cols, .. }
             | Self::W4a16G32Asym { cols, .. }
             | Self::Q8 { cols, .. }
-            | Self::Nvfp4 { cols, .. } => *cols,
+            | Self::Nvfp4 { cols, .. }
+            | Self::Mxfp8 { cols, .. }
+            | Self::Q6k { cols, .. }
+            | Self::Q5k { cols, .. } => *cols,
         }
     }
 
@@ -155,7 +202,10 @@ impl PackedLinear {
             Self::W4a16 { qw, .. }
             | Self::W4a16G32Asym { qw, .. }
             | Self::Q8 { qw, .. }
-            | Self::Nvfp4 { qw, .. } => cast_slice(qw),
+            | Self::Nvfp4 { qw, .. }
+            | Self::Mxfp8 { qw, .. }
+            | Self::Q6k { qw, .. }
+            | Self::Q5k { qw, .. } => cast_slice(qw),
         }
     }
 
@@ -167,7 +217,10 @@ impl PackedLinear {
             Self::W4a16 { sc, .. } | Self::W4a16G32Asym { sc, .. } | Self::Q8 { sc, .. } => {
                 cast_slice(sc)
             }
-            Self::Nvfp4 { sc, .. } => sc,
+            Self::Nvfp4 { sc, .. }
+            | Self::Mxfp8 { sc, .. }
+            | Self::Q6k { sc, .. }
+            | Self::Q5k { sc, .. } => sc,
         }
     }
 
@@ -317,14 +370,6 @@ impl PackedExpertBank {
     }
 }
 
-fn resolve_mxfp8_target(fallback_dtype: TensorDType) -> TensorDType {
-    if fallback_dtype == TensorDType::F16 {
-        TensorDType::Q8_0
-    } else {
-        fallback_dtype
-    }
-}
-
 fn probe_prefixes_dtype(
     loader: &SafetensorsLoader,
     prefixes: &[&str],
@@ -334,6 +379,8 @@ fn probe_prefixes_dtype(
         TensorDType::Nvfp4G16
     } else if prefixes.iter().any(|p| loader_has_prequant(loader, p)) {
         TensorDType::W4A16G128
+    } else if prefixes.iter().all(|p| loader_has_mxfp8(loader, p)) {
+        TensorDType::Mxfp8G32
     } else if fallback_dtype == TensorDType::F16
         && prefixes.iter().any(|p| loader_has_mxfp8(loader, p))
     {
@@ -547,20 +594,15 @@ where
         )?));
     }
     if loader_has_mxfp8(loader, prefix) {
-        let target = resolve_mxfp8_target(fallback_dtype);
         let (w_sh, w_raw) = loader.load_u8(&format!("{prefix}.weight"))?;
         let (_, s_raw) = loader.load_u8(&format!("{prefix}.weight_scale"))?;
-        if target == TensorDType::Q8_0 {
-            let (qw, sc) = quantize_pack_q8_g128_mxfp8(&w_raw, &s_raw, w_sh[0], w_sh[1])?;
-            return Ok(PackedLinear::Q8 {
-                rows: w_sh[0],
-                cols: w_sh[1],
-                qw,
-                sc,
-            });
-        }
-        let w_f32 = dequantize_mxfp8_e4m3_ue8m0(&w_raw, &s_raw, w_sh[0], w_sh[1])?;
-        return pack_f32_linear(&w_f32, w_sh[0], w_sh[1], target);
+        let (qw, sc) = pack_mxfp8_g32_from_raw(&w_raw, &s_raw, w_sh[0], w_sh[1])?;
+        return Ok(PackedLinear::Mxfp8 {
+            rows: w_sh[0],
+            cols: w_sh[1],
+            qw,
+            sc,
+        });
     }
     let w_key = format!("{prefix}.weight");
     if fallback_dtype == TensorDType::F16 && !has_fp8_scale {
@@ -739,6 +781,23 @@ pub fn concat_packed_linears(parts: &[PackedLinear]) -> Result<PackedLinear, HfE
                 _ => PackedLinear::W4a16 { rows, cols, qw, sc },
             })
         }
+        PackedLinear::Mxfp8 { .. } | PackedLinear::Q6k { .. } | PackedLinear::Q5k { .. } => {
+            let (mut qw, mut sc) = (Vec::new(), Vec::new());
+            for p in parts {
+                if let PackedLinear::Mxfp8 { qw: q, sc: s, .. }
+                | PackedLinear::Q6k { qw: q, sc: s, .. }
+                | PackedLinear::Q5k { qw: q, sc: s, .. } = p
+                {
+                    qw.extend_from_slice(q);
+                    sc.extend_from_slice(s);
+                }
+            }
+            Ok(match dtype {
+                TensorDType::Mxfp8G32 => PackedLinear::Mxfp8 { rows, cols, qw, sc },
+                TensorDType::Q6K => PackedLinear::Q6k { rows, cols, qw, sc },
+                _ => PackedLinear::Q5k { rows, cols, qw, sc },
+            })
+        }
         PackedLinear::Nvfp4 { .. } => {
             let (mut qw, mut sc, mut global_scales) =
                 (Vec::new(), Vec::new(), Vec::with_capacity(parts.len()));
@@ -819,14 +878,37 @@ pub(crate) fn load_deinterleaved_q_gate_inner(
         let (q, g) = deinterleave_w4a16_q_gate(&m, n_heads, head_dim)?;
         return Ok((PackedLinear::from_w4(q), PackedLinear::from_w4(g)));
     }
-    let (eff_q, eff_gate) = if loader_has_mxfp8(loader, prefix) {
-        (
-            resolve_mxfp8_target(target_q),
-            resolve_mxfp8_target(target_gate),
-        )
-    } else {
-        (target_q, target_gate)
-    };
+    if loader_has_mxfp8(loader, prefix) {
+        let (w_sh, w_raw) = loader.load_u8(&format!("{prefix}.weight"))?;
+        let (_, s_raw) = loader.load_u8(&format!("{prefix}.weight_scale"))?;
+        let q_dim = n_heads * head_dim;
+        if w_sh.len() != 2 || w_sh[0] != 2 * q_dim || expected_hidden.is_some_and(|h| w_sh[1] != h)
+        {
+            return Err(HfError::InvalidShape(format!(
+                "q_proj {prefix} shape {w_sh:?} expected [{}, {:?}]",
+                2 * q_dim,
+                expected_hidden
+            )));
+        }
+        let hidden = w_sh[1];
+        let ((q_qw, q_sc), (g_qw, g_sc)) =
+            pack_mxfp8_g32_deinterleaved_q_gate(&w_raw, &s_raw, n_heads, head_dim, hidden)?;
+        return Ok((
+            PackedLinear::Mxfp8 {
+                rows: q_dim,
+                cols: hidden,
+                qw: q_qw,
+                sc: q_sc,
+            },
+            PackedLinear::Mxfp8 {
+                rows: q_dim,
+                cols: hidden,
+                qw: g_qw,
+                sc: g_sc,
+            },
+        ));
+    }
+    let (eff_q, eff_gate) = (target_q, target_gate);
     let (shape, q_f32) = load_f32_or_fp8(loader, prefix, explicit_fp8_block)?;
     let q_dim = n_heads * head_dim;
     if shape.len() != 2 || shape[0] != 2 * q_dim || expected_hidden.is_some_and(|h| shape[1] != h) {
@@ -1403,8 +1485,8 @@ where
                 loader.read_tensor_range(w_key, (r * cols) as u64, dw)?;
                 loader.read_tensor_range(&s_key, (r * scale_cols) as u64, ds)
             })?;
-        let (qw, sc) = quantize_pack_q8_g128_mxfp8(&gathered_w, &gathered_s, row_ids.len(), cols)?;
-        return Ok(PackedLinear::Q8 {
+        let (qw, sc) = pack_mxfp8_g32_from_raw(&gathered_w, &gathered_s, row_ids.len(), cols)?;
+        return Ok(PackedLinear::Mxfp8 {
             rows: row_ids.len(),
             cols,
             qw,
@@ -1685,6 +1767,11 @@ pub fn load_mla_kv_b_proj(
         PackedLinear::Nvfp4 {
             qw, sc, rows, cols, ..
         } => dequantize_unpack_nvfp4_g16(qw, sc, kv_b.global_scale(), *rows, *cols)?,
+        PackedLinear::Mxfp8 { qw, sc, rows, cols } => {
+            dequantize_unpack_mxfp8_g32(qw, sc, *rows, *cols)?
+        }
+        PackedLinear::Q6k { qw, sc, rows, cols } => dequantize_unpack_q6_k(qw, sc, *rows, *cols)?,
+        PackedLinear::Q5k { qw, sc, rows, cols } => dequantize_unpack_q5_k(qw, sc, *rows, *cols)?,
     };
     let (w_uk_t_q8, w_uk_t_sc) = pack_w_uk_t_q8_g64(&w_f32, n_heads, d_nope, d_v, kv_lora_rank)?;
     Ok(MlaKvBProjPacked {

@@ -1451,3 +1451,24 @@ fields = [
   { name = "m", ty = "i32", doc = "Batch row count (`1..=16`)." },
   { name = "vocab", ty = "i32", doc = "Vocabulary size (`>= 1`)." },
 ]
+
+[[structs]]
+name = "DenseQuantLinearParams"
+doc = "88-byte unified by-value parameter block for native MXFP8_G32, Q6_K, and Q5_K dense linear, lm_head, and fused Gate+Up+SwiGLU kernels."
+by_value = true
+fields = [
+  { name = "x", ty = "const_ptr", doc = "Input FP16 activations `[m, k]`." },
+  { name = "qweight", ty = "const_u32_ptr", doc = "Packed `TILE_N = 16` primary/gate quantized weights." },
+  { name = "scales", ty = "const_ptr", doc = "Packed `TILE_N = 16` primary/gate byte scales." },
+  { name = "up_qweight", ty = "const_u32_ptr", doc = "Optional packed `TILE_N = 16` up quantized weights (Gate+Up+SwiGLU; 0 otherwise)." },
+  { name = "up_scales", ty = "const_ptr", doc = "Optional packed `TILE_N = 16` up byte scales (Gate+Up+SwiGLU; 0 otherwise)." },
+  { name = "bias", ty = "const_ptr", doc = "Optional FP16 per-output-channel bias `[n]` (0 if unused)." },
+  { name = "residual_add", ty = "const_ptr", doc = "Optional FP16 residual tensor `[m, n]` added before FP16 store (0 if unused)." },
+  { name = "y", ty = "ptr", doc = "Output buffer (`half[m, n]` when `flags & 1 == 0`, `float[m, n]` when `flags & 1 != 0`)." },
+  { name = "m", ty = "i32", doc = "Batch token count (`>= 1`)." },
+  { name = "n", ty = "i32", doc = "Output columns (`inter` for Gate+Up+SwiGLU; multiple of 16)." },
+  { name = "k", ty = "i32", doc = "Reduction dimension (`% 32 == 0` MXFP8, `% 256 == 0` Q6_K/Q5_K)." },
+  { name = "num_n_tiles", ty = "i32", doc = "`n / 16`." },
+  { name = "num_k_groups", ty = "i32", doc = "`k / GROUP_SIZE`." },
+  { name = "flags", ty = "u32", doc = "Runtime epilogue flags: bit 0 (`0x1`) writes FP32 logits to `y` instead of FP16." },
+]

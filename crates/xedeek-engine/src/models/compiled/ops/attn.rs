@@ -345,7 +345,7 @@ pub(crate) fn dispatch_oproj<S: ComputeSink + ?Sized>(
         ctx.batch.m() as i32,
     );
     if gw.o_bias.addr() != 0 || ctx.cfg.head_dim == 64 {
-        Ok(gw.o_proj.linear_q8_bias_residual(
+        Ok(gw.o_proj.linear_bias_residual(
             ctx.catalog,
             sink,
             ctx.weight_arena,
