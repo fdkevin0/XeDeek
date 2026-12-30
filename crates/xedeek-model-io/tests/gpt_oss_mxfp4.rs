@@ -10,8 +10,7 @@ use tempfile::TempDir;
 use xedeek_core::quant::mxfp4::dequantize_unpack_mxfp4_g32;
 use xedeek_core::{ModelFamily, TensorDType};
 use xedeek_model_io::{
-    inspect_hf_dir, load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,
-    load_mxfp4_experts_layer, SafetensorsLoader,
+    inspect_hf_dir, load_fused_qkv_bias_f16, load_mxfp4_experts_layer, SafetensorsLoader,
 };
 
 fn bf16_det(rows: usize, cols: usize, scale: f32) -> Vec<u8> {
@@ -188,19 +187,6 @@ fn load_gpt_oss_mxfp4_experts_fused_qkv_and_padded_lm_head() {
     .expect("dequant dn_e0");
     assert_eq!(dn_e0[0], 3.0);
 
-    let qkv = load_fused_qkv_q8_padded_k(
-        &loader,
-        "model.layers.0.self_attn.q_proj",
-        "model.layers.0.self_attn.k_proj",
-        "model.layers.0.self_attn.v_proj",
-        256,
-    )
-    .expect("load_fused_qkv_q8_padded_k");
-    assert_eq!(
-        (qkv.rows(), qkv.cols(), qkv.dtype()),
-        (512, 256, TensorDType::Q8_0)
-    );
-
     let qkv_bias = load_fused_qkv_bias_f16(
         &loader,
         "model.layers.0.self_attn.q_proj",
@@ -211,11 +197,15 @@ fn load_gpt_oss_mxfp4_experts_fused_qkv_and_padded_lm_head() {
     .expect("bias present");
     assert_eq!(qkv_bias.len(), 512 * 2);
 
-    let lm = load_linear_q8_padded_k(&loader, "lm_head", 256).expect("load_linear_q8_padded_k");
-    assert_eq!((lm.rows(), lm.cols()), (256, 256));
-
-    // Biased BF16 QKV with F16 fallback keeps native F16 even when K=192 is not a multiple of 128.
+    // Biased BF16 QKV and lm_head keep native F16 even when K=192 is not a multiple of 128.
     let src = xedeek_model_io::CheckpointSource::Safetensors(loader);
+    let lm = src
+        .load_lm_head(false, TensorDType::F16, (1, 1), None)
+        .expect("load_lm_head f16");
+    assert_eq!(
+        (lm.rows(), lm.cols(), lm.dtype()),
+        (256, 192, TensorDType::F16)
+    );
     let qkv_dt = src
         .probe_qkv_dtype(
             "model.layers.0.self_attn.q_proj",

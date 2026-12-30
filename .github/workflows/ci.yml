@@ -40,7 +40,6 @@ jobs:
               - 'clippy.toml'
               - 'rustfmt.toml'
               - 'deny.toml'
-              - '.deslop-allow'
               - 'crates/**'
               - 'schemas/**'
               - 'examples/**'

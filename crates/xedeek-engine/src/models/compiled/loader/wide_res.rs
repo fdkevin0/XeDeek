@@ -8,9 +8,9 @@ use xedeek_core::quant::q8::{quantize_q8_group_into_tile, Q8G128Spec};
 use xedeek_core::{MemoryClass, ModelConfig, NemoChonkFfnKind, NemoChonkMixerKind, TensorDType};
 use xedeek_gpu::{DeviceArena, ImmediateList, KernelUnit, DEFAULT_ARENA_ALIGNMENT};
 use xedeek_model_io::{
-    load_conv1d_tap_major_f32, load_fused_qkv_q8_padded_k, load_nemochonk_mxfp4_experts_layer,
-    pack_f32_linear, CheckpointSource, PackedLinear, PackedNemoChonkMxfp4Experts,
-    SafetensorsLoader,
+    load_conv1d_tap_major_f32, load_fused_qkv as load_fused_qkv_io,
+    load_nemochonk_mxfp4_experts_layer, pack_f32_linear, CheckpointSource, PackedLinear,
+    PackedNemoChonkMxfp4Experts, SafetensorsLoader,
 };
 
 use crate::arena_upload::{check_packed_shape, run_two_pass, ArenaPlanner, WeightPass};
@@ -252,10 +252,24 @@ fn load_fused_qkv(
     let [qk, kk, vk] = ks.map(|k| format!("{k}.weight"));
     let (q, k, v) = (bf16_2d(ld, &qk)?, bf16_2d(ld, &kk)?, bf16_2d(ld, &vk)?);
     let Some(((qr, qc), (kr, kc), (vr, vc))) = q.zip(k).zip(v).map(|((a, b), c)| (a, b, c)) else {
-        return Ok(load_fused_qkv_q8_padded_k(ld, ks[0], ks[1], ks[2], pad_k)?);
+        return Ok(load_fused_qkv_io(
+            ld,
+            ks[0],
+            ks[1],
+            ks[2],
+            TensorDType::Q8_0,
+            (1, 1),
+        )?);
     };
     if qc != kc || qc != vc {
-        return Ok(load_fused_qkv_q8_padded_k(ld, ks[0], ks[1], ks[2], pad_k)?);
+        return Ok(load_fused_qkv_io(
+            ld,
+            ks[0],
+            ks[1],
+            ks[2],
+            TensorDType::Q8_0,
+            (1, 1),
+        )?);
     }
     let (r0, r1, r2) = std::thread::scope(|s| {
         let jq = s.spawn(|| ld.load_raw_bytes(&qk));

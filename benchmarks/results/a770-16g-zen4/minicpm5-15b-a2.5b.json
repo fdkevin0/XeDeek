@@ -1,24 +1,24 @@
 {
-  "git_sha": "052905fab9c2",
+  "git_sha": "b1ee55c",
   "hardware": {
     "backend_layer1_layer3": "direct-xe (0 UMD, Auto default)",
     "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
     "hot_cap": "160/160",
-    "release": "v0.20261230.2",
-    "weight_precision": "auto [online RTN: MoE -> W4A16_G32_ASYM]"
+    "release": "v0.20261230.8",
+    "weight_precision": "native (GGUF Q4_K+Q6_K)"
   },
   "host": "a770-16g-zen4",
   "layer1": {
     "decode_tok_s": {
-      "tg128@d0": 93.96,
-      "tg128@d4096": 66.96
+      "tg128@d0": 91.52,
+      "tg128@d4096": 68.4
     },
-    "load_s": 8.46,
-    "peak_rss_gib": 1.24,
-    "peak_vram_gib": 9.07,
+    "load_s": 7.18,
+    "peak_rss_gib": 1.21,
+    "peak_vram_gib": 9.01,
     "prefill_tok_s": {
-      "pp2048": 1784.35,
-      "pp512": 1862.86
+      "pp2048": 1768.7,
+      "pp512": 1840.49
     }
   },
   "layer3": {
@@ -32,11 +32,11 @@
       "tools": true
     },
     "ok": true,
-    "peak_rss_gib": 1.82,
-    "peak_vram_gib": 9.07
+    "peak_rss_gib": 1.57,
+    "peak_vram_gib": 9.01
   },
   "model": "minicpm5-15b-a2.5b",
   "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
   "schema_version": 1,
-  "timestamp_utc": "2026-12-30T06:19:09Z"
+  "timestamp_utc": "2026-12-30T14:50:36Z"
 }

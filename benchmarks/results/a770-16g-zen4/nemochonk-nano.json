@@ -12,16 +12,6 @@
       "tg128@d0": 41.23,
       "tg128@d4096": 32.82
     },
-    "bench_16k_w4a16_mtp": {
-      "hot_cap": 143,
-      "load_s": 39.07,
-      "peak_rss_gib": 49.03,
-      "peak_vram_gib": 15.31,
-      "pp2048": 410.25,
-      "pp512": 399.45,
-      "tg128@d0": 54.57,
-      "tg128@d4096": 30.78
-    },
     "dsa_kv_quant": "q8_0",
     "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
     "hot_cap": 128,
@@ -34,14 +24,6 @@
         "ifeval_inst_strict": 0.7302,
         "ifeval_prompt_loose": 0.75,
         "ifeval_prompt_strict": 0.75
-      },
-      "w4a16_g128_mtp": {
-        "gsm8k_flex": 0.925,
-        "gsm8k_strict": 0.925,
-        "ifeval_inst_loose": 0.6349,
-        "ifeval_inst_strict": 0.6349,
-        "ifeval_prompt_loose": 0.7,
-        "ifeval_prompt_strict": 0.7
       }
     },
     "long_ctx_128k_qualify": {

@@ -43,7 +43,7 @@
   "models": {
     "qwen4-35b-a3b": {
       "display_name": "Qwen4-35B-A3B (ModelOpt FP4)",
-      "quant": "NVFP4_G16+MXFP8",
+      "quant": "NVFP4_G16+MXFP8_G32",
       "hf_repo": "nvidia/Qwen4-35B-A3B-FP4-Local",
       "max_ctx": 16384,
       "vram_cap_gb": 15.375,
@@ -55,7 +55,15 @@
       "hf_repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
       "max_ctx": 16384,
       "vram_cap_gb": 15.375,
-      "strategies": ["pure"]
+      "strategies": ["pure", "mtp"]
+    },
+    "qwen4-35b-a3b-gguf-iq3xxs": {
+      "display_name": "Qwen4-35B-A3B (ISTA IQ3_XXS)",
+      "quant": "GGUF_IQ3_XXS",
+      "hf_repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+      "max_ctx": 16384,
+      "vram_cap_gb": 15.375,
+      "strategies": ["pure", "mtp"]
     },
     "minicpm5-15b-a2.5b": {
       "display_name": "MiniCPM5-15B-A2.5B (Q4_K_M)",
@@ -147,7 +155,7 @@
     },
     "gpt-oss-20b": {
       "display_name": "gpt-oss-20b",
-      "quant": "MXFP4_G32",
+      "quant": "MXFP4_G32+F16",
       "hf_repo": "openai/gpt-oss-20b",
       "max_ctx": 32768,
       "vram_cap_gb": 15.375,
@@ -155,7 +163,7 @@
     },
     "glm-4.7-flash": {
       "display_name": "GLM-4.7-Flash",
-      "quant": "W4A16_G128",
+      "quant": "W4A16+F16",
       "hf_repo": "Intel/GLM-4.7-Flash-int4-AutoRound",
       "max_ctx": 32768,
       "vram_cap_gb": 15.375,

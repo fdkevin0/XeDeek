@@ -20,7 +20,7 @@ use xedeek_core::quant::q5_k::{pack_q5_k_block_into_tile, Q5KSpec};
 use xedeek_core::quant::q6_k::{pack_q6_k_block_into_tile, Q6KSpec};
 use xedeek_core::quant::q8::{quantize_q8_group_into_tile, Q8G128Spec};
 use xedeek_core::quant::w3a16::{
-    quantize_w3a16_group_into_tile, validate_w3a16_shape, W3A16G64Spec,
+    pack_w3_split_plane_into_tile, validate_w3a16_shape, W3A16G64Spec,
 };
 use xedeek_core::quant::w4a16_g32_asym::{
     interleave_w4a16_g32_asym_gate_up, pack_w4a16_g32_asym_words_into_tile,
@@ -1205,15 +1205,20 @@ impl TilePacker for W3G64Packer {
         lane: usize,
     ) {
         for kg in 0..(pad_k / W3A16G64Spec::GROUP_SIZE) {
-            let g0 = kg * W3A16G64Spec::GROUP_SIZE;
-            quantize_w3a16_group_into_tile(
-                &f32_row[g0..g0 + W3A16G64Spec::GROUP_SIZE],
-                qw,
-                sc,
-                kg,
-                lane,
-                &[1.0],
-            );
+            let grp = &f32_row[kg * W3A16G64Spec::GROUP_SIZE..(kg + 1) * W3A16G64Spec::GROUP_SIZE];
+            let (max_pos, max_neg) = grp
+                .iter()
+                .fold((0.0f32, 0.0f32), |(mp, mn), &v| (mp.max(v), mn.max(-v)));
+            let scale_h = f32_to_f16_bits((max_pos / 3.0).max(max_neg / 4.0));
+            let s = f16_bits_to_f32(scale_h);
+            let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
+            sc[kg * W3A16G64Spec::TILE_N + lane] = scale_h;
+            let u_vals: [u32; W3A16G64Spec::GROUP_SIZE] = core::array::from_fn(|i| {
+                let q = ((grp[i] * inv).round_ties_even() as i32)
+                    .clamp(W3A16G64Spec::Q_MIN, W3A16G64Spec::Q_MAX);
+                (q + W3A16G64Spec::ZERO_OFFSET) as u32
+            });
+            pack_w3_split_plane_into_tile(&u_vals, qw, kg, lane);
         }
     }
 

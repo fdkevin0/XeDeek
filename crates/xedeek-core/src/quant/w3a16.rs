@@ -117,9 +117,6 @@ fn select_w3_scale(grp: &[f32], clip_ratios: &[f32]) -> u16 {
     if base <= 0.0 {
         return f32_to_f16_bits(base);
     }
-    if let &[only] = clip_ratios {
-        return f32_to_f16_bits(base * only);
-    }
     let mut best_h = 0u16;
     let mut best_mse = f32::INFINITY;
     for &ratio in clip_ratios {
@@ -160,9 +157,8 @@ pub fn pack_w3_split_plane_into_tile(
     }
 }
 
-/// Quantizes one 64-element `W3A16_G64` group directly into a `TILE_N = 16` tile slice using `clip_ratios`.
 #[inline]
-pub fn quantize_w3a16_group_into_tile(
+fn quantize_w3a16_group_into_tile(
     grp: &[f32],
     qw_tile: &mut [u32],
     sc_tile: &mut [u16],
@@ -170,9 +166,9 @@ pub fn quantize_w3a16_group_into_tile(
     lane: usize,
     clip_ratios: &[f32],
 ) {
-    let best_scale_h = select_w3_scale(grp, clip_ratios);
-    let inv_scale = inv_pos(f16_bits_to_f32(best_scale_h));
-    sc_tile[kg * W3A16G64Spec::TILE_N + lane] = best_scale_h;
+    let scale_h = select_w3_scale(grp, clip_ratios);
+    let inv_scale = inv_pos(f16_bits_to_f32(scale_h));
+    sc_tile[kg * W3A16G64Spec::TILE_N + lane] = scale_h;
     let u_vals: [u32; W3A16G64Spec::GROUP_SIZE] = core::array::from_fn(|i| {
         (quantize_w3_code(grp[i], inv_scale) + W3A16G64Spec::ZERO_OFFSET) as u32
     });
@@ -191,7 +187,7 @@ fn extract_w3_code(lo2: &[u32; 4], hi1: [u32; 2], i: usize) -> u32 {
     lo | (hi << 2)
 }
 
-/// Quantizes and packs row-major FP32 `W[n, k]` into `W3A16_G64` split-plane buffers.
+/// Quantizes and packs row-major FP32 `W[n, k]` into `W3A16_G64` split-plane buffers (test/reference codec).
 pub fn quantize_pack_w3a16_g64(
     w_nk: &[f32],
     n: usize,

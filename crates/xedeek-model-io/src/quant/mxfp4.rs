@@ -1,16 +1,13 @@
-//! Streaming zero-dequant `MXFP4_G32` expert loader and `K`-padded `Q8_0` linear loader
+//! Streaming zero-dequant `MXFP4_G32` expert loader and FP16 bias loader
 //! for OpenAI `gpt-oss` checkpoints (`openai/gpt-oss-20b`, `openai/gpt-oss-120b`).
 
 use bytemuck::cast_slice;
-use rayon::prelude::*;
 use xedeek_core::quant::f32_to_f16_bits;
 use xedeek_core::quant::mxfp4::{
     pack_mxfp4_from_hf_blocks, pack_mxfp4_gate_up_from_hf_blocks, Mxfp4G32Spec,
 };
-use xedeek_core::quant::q8::Q8G128Spec;
 
-use crate::load::{concat_u32_and, par_collect_experts, PackedLinear};
-use crate::quant_ext::quantize_pack_q8_g128;
+use crate::load::{concat_u32_and, par_collect_experts};
 use crate::safetensors::SafetensorsLoader;
 use crate::HfError;
 
@@ -207,89 +204,6 @@ pub fn load_mxfp4_experts_layer(
         dn_sc,
         dn_bias_f16,
     })
-}
-
-fn pack_f32_q8_padded_k(
-    w_f32: &[f32],
-    rows: usize,
-    cols: usize,
-    pad_k: usize,
-) -> Result<PackedLinear, HfError> {
-    if pad_k < cols || !pad_k.is_multiple_of(Q8G128Spec::GROUP_SIZE) {
-        return Err(HfError::InvalidShape(format!(
-            "pack_f32_q8_padded_k invalid pad_k={pad_k} for cols={cols}"
-        )));
-    }
-    if pad_k == cols {
-        let (qw, sc) = quantize_pack_q8_g128(w_f32, rows, cols)?;
-        return Ok(PackedLinear::Q8 { rows, cols, qw, sc });
-    }
-    let mut padded = vec![0.0f32; rows * pad_k];
-    padded
-        .par_chunks_mut(pad_k)
-        .zip(w_f32.par_chunks(cols))
-        .for_each(|(dst, src)| dst[..cols].copy_from_slice(src));
-    let (qw, sc) = quantize_pack_q8_g128(&padded, rows, pad_k)?;
-    Ok(PackedLinear::Q8 {
-        rows,
-        cols: pad_k,
-        qw,
-        sc,
-    })
-}
-
-/// Loads a float 2D linear `<prefix>.weight`, zero-pads columns to `pad_k`, and packs to `Q8_0`.
-pub fn load_linear_q8_padded_k(
-    loader: &SafetensorsLoader,
-    prefix: &str,
-    pad_k: usize,
-) -> Result<PackedLinear, HfError> {
-    let w_key = format!("{prefix}.weight");
-    let (sh, w_f32) = loader.load_f32(&w_key)?;
-    if sh.len() != 2 {
-        return Err(HfError::InvalidShape(format!(
-            "expected 2D tensor for {w_key}, got {sh:?}"
-        )));
-    }
-    pack_f32_q8_padded_k(&w_f32, sh[0], sh[1], pad_k)
-}
-
-/// Loads and concatenates `(q_proj, k_proj, v_proj)` float weights along output rows, zero-pads
-/// input width to `pad_k` (multiple of 128), and packs into canonical `Q8_0`.
-pub fn load_fused_qkv_q8_padded_k(
-    loader: &SafetensorsLoader,
-    q_prefix: &str,
-    k_prefix: &str,
-    v_prefix: &str,
-    pad_k: usize,
-) -> Result<PackedLinear, HfError> {
-    let (q_res, (k_res, v_res)) = rayon::join(
-        || loader.load_f32(&format!("{q_prefix}.weight")),
-        || {
-            rayon::join(
-                || loader.load_f32(&format!("{k_prefix}.weight")),
-                || loader.load_f32(&format!("{v_prefix}.weight")),
-            )
-        },
-    );
-    let ((q_sh, q_w), (k_sh, k_w), (v_sh, v_w)) = (q_res?, k_res?, v_res?);
-    if q_sh.len() != 2
-        || k_sh.len() != 2
-        || v_sh.len() != 2
-        || q_sh[1] != k_sh[1]
-        || q_sh[1] != v_sh[1]
-    {
-        return Err(HfError::InvalidShape(format!(
-            "fused QKV shape mismatch: q={q_sh:?} k={k_sh:?} v={v_sh:?}"
-        )));
-    }
-    let cols = q_sh[1];
-    let total_rows = q_sh[0] + k_sh[0] + v_sh[0];
-    let mut fused = Vec::with_capacity(total_rows * cols);
-    fused.extend_from_slice(&q_w);
-    fused.extend_from_slice(&k_w);
-    fused.extend_from_slice(&v_w);
-    pack_f32_q8_padded_k(&fused, total_rows, cols, pad_k)
 }
 
 /// Loads and concatenates `(q_proj.bias, k_proj.bias, v_proj.bias)` into packed FP16 LE bytes.

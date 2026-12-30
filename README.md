@@ -5,7 +5,7 @@ Pure Safe Rust LLM inference engine (`7/10` `#![forbid(unsafe_code)]`) for Intel
 ## Highlights
 
 - **Zero-UMD `Direct-xe` default**: Speaks directly to Linux `xe.ko` (`acm-g10` / `bmg-g21`) with embedded `XZFB` AOT kernel packs — no `libsycl`, no Python runtime, and no `intel-level-zero-gpu` / `libze_loader.so.1` required (`spir64` Level Zero JIT fallback included).
-- **Direct HF Safetensors & GGUF v2/v3 ("What You Pull Is What You Run", `0 B` cache)**: Pre-quantized checkpoints run natively without silent lossy W4/W3 downgrade — NVIDIA ModelOpt `MIXED_PRECISION` (`NVFP4_G16+MXFP8`), AutoRound (`W3_GU_W4_DN`, `W4A16_G128`), GGUF (`Q3_K_XXS`/`IQ3_*` → `W3A16_G64`, `Q4_K`/`Q4_0`/`IQ4_*` → `W4A16_G32_ASYM`, `Q5`/`Q6_K`/`Q8_0`/`F16`/`BF16` → `Q8_0`, `MXFP4`), `MXFP4_G32`, `NVFP4_G16`, GPTQ/`compressed-tensors`, FP8/BF16, and native Embedded MTP / `DFlash` / `DFlash2` / `EAGLE-3`.
+- **Direct HF Safetensors & GGUF v2/v3 ("What You Pull Is What You Run", `0 B` cache)**: Pre-quantized checkpoints run natively without silent lossy W4/W3 downgrade or `MXFP8 -> Q8_0` transcoding — NVIDIA ModelOpt `MIXED_PRECISION` (`NVFP4_G16+MXFP8_G32`), AutoRound (`W3_GU_W4_DN`, `W4A16_G128`), native GGUF (`Q6_K`/`Q5_K`/`Q4_K`/`IQ4_XS`/`Q3_K`/`IQ3_XXS`/`IQ3_S`/`Q2_K`/`Q2_0`/`IQ2_*`/`MXFP4` + mixed-RCO layers + embedded `blk.{N}.*` MTP), `MXFP4_G32+F16`, `NVFP4_G16`, GPTQ/`compressed-tensors`, FP8/BF16, and native Embedded MTP / `DFlash` / `DFlash2` / `EAGLE-3`.
 - **Single self-contained binary**: CalVer (`v0.YYYYMMDD.N`) release with `xedeek self update` (SHA-256 verified + automatic `.prev` rollback), `xedeek models --recommend`, and `xedeek run <alias>`.
 
 ## Quick Start
@@ -19,8 +19,9 @@ xedeek doctor                 # verify Direct-xe, VRAM, and optional --tune
 Single-file GGUF quick start for 16GB Arc GPUs (100% VRAM-resident MoE):
 
 ```bash
-xedeek pull openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M            # 160/160 experts in 9.1 GiB VRAM
-xedeek pull ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:Q3_K_XXS   # 256/256 experts in 14.9 GiB VRAM (Native 3-bit)
+xedeek pull openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M            # 160/160 experts in 9.0 GiB VRAM (native Q4_K+Q6_K)
+xedeek pull ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_XXS    # 256/256 experts in 13.6–14.3 GiB VRAM (88.3/100.3 tok/s Pure/MTP)
+xedeek pull ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:Q3_K_XXS   # 256/256 experts in 12.4–13.0 GiB VRAM (85.3/90.4 tok/s Pure/MTP)
 ```
 
 Or run the zero-UMD distroless container directly (`ghcr.io/fdkevin0/xedeek`, no Intel userspace GPU drivers or Python; see [OCI Container](docs/WORKFLOWS.md#oci-container-zero-umd-direct-xe)):
@@ -37,13 +38,14 @@ Verified Zero-UMD `Direct-xe` (`a770-16g-zen4`: Arc A770 16GB + Ryzen 5 7500F / 
 
 | Model | Alias / Pull | Quant | Host | `pp512` | `tg128@d0` | `tg128@d4096` | Peak VRAM | Qualify |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
-| [`Qwen4-35B-A3B (ModelOpt FP4)`](https://huggingface.co/nvidia/Qwen4-35B-A3B-FP4-Local) | `qwen4-35b` | `NVFP4_G16+MXFP8` (Native) | `a770-16g-zen4` | `790.4 tok/s` | `47.5 tok/s` | `46.9 tok/s` | `15.45 GiB` | `6/6` |
-| [`Qwen4-35B-A3B (ISTA Q3_K_XXS)`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | `:Q3_K_XXS` | `GGUF_Q3_K_XXS` (Native, `256/256`) | `a770-16g-zen4` | `1,352.4 tok/s` | `87.2 tok/s` | `79.1 tok/s` | `14.88 GiB` | `6/6` |
-| [`MiniCPM5-15B-A2.5B (Q4_K_M)`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) | `:Q4_K_M` | `GGUF_Q4_K_M` (`160/160`) | `a770-16g-zen4` | `1,862.9 tok/s` | `94.0 tok/s` | `67.0 tok/s` | `9.07 GiB` | `6/6` |
-| [`Qwen3.5-35B-A3B`](https://huggingface.co/Intel/Qwen3.5-35B-A3B-int4-AutoRound) | `qwen3.5-35b` | `W4A16_G128` | `a770-16g-zen4` | `1,199.8 tok/s` | `143.2 tok/s` | `114.3 tok/s` | `15.32 GiB` | `6/6` |
-| [`Qwen3-Coder-30B-A3B`](https://huggingface.co/Intel/Qwen3-Coder-30B-A3B-Instruct-int4-AutoRound) | `qwen3-coder-30b` | `W4A16_G128` | `a770-16g-zen4` | `1,493.4 tok/s` | `142.5 tok/s` | `90.0 tok/s` | `15.28 GiB` | `6/6` |
-| [`gpt-oss-20b`](https://huggingface.co/openai/gpt-oss-20b) | `gpt-oss-20b` | `MXFP4_G32` | `a770-16g-zen4` | `1,412.7 tok/s` | `109.3 tok/s` | `98.6 tok/s` | `11.08 GiB` | `6/6` |
-| [`GLM-4.7-Flash`](https://huggingface.co/Intel/GLM-4.7-Flash-int4-AutoRound) | `glm-4.7-flash` | `W4A16_G128` | `a770-16g-zen4` | `1,184.0 tok/s` | `79.8 tok/s` | `80.2 tok/s` | `15.32 GiB` | `6/6` |
+| [`Qwen4-35B-A3B (ModelOpt FP4)`](https://huggingface.co/nvidia/Qwen4-35B-A3B-FP4-Local) | `qwen4-35b` | `NVFP4_G16+MXFP8_G32` (Native) | `a770-16g-zen4` | `728.3 tok/s` | `45.9 tok/s` | `46.3 tok/s` (`48.9` MTP) | `15.41 GiB` | `6/6` |
+| [`Qwen4-35B-A3B (ISTA Q3_K_XXS)`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | `:Q3_K_XXS` | `GGUF_Q3_K_XXS` (Native RCO, `256/256`) | `a770-16g-zen4` | `1,119.2 tok/s` | `85.3 tok/s` | `77.5 tok/s` (`90.4` MTP) | `12.38 GiB` | `6/6` |
+| [`Qwen4-35B-A3B (ISTA IQ3_XXS)`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | `:IQ3_XXS` | `GGUF_IQ3_XXS` (Native RCO, `256/256`) | `a770-16g-zen4` | `904.4 tok/s` | `88.3 tok/s` (`100.3` MTP) | `80.4 tok/s` (`90.3` MTP) | `13.63 GiB` | `6/6` |
+| [`MiniCPM5-15B-A2.5B (Q4_K_M)`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) | `:Q4_K_M` | `GGUF_Q4_K_M` (`Q4_K+Q6_K`, `160/160`) | `a770-16g-zen4` | `1,840.5 tok/s` | `91.5 tok/s` | `68.4 tok/s` | `9.01 GiB` | `6/6` |
+| [`Qwen3.5-35B-A3B`](https://huggingface.co/Intel/Qwen3.5-35B-A3B-int4-AutoRound) | `qwen3.5-35b` | `W4A16_G128` | `a770-16g-zen4` | `1,076.8 tok/s` | `99.9 tok/s` | `93.5 tok/s` | `15.48 GiB` | `5/6` |
+| [`Qwen3-Coder-30B-A3B`](https://huggingface.co/Intel/Qwen3-Coder-30B-A3B-Instruct-int4-AutoRound) | `qwen3-coder-30b` | `W4A16_G128` | `a770-16g-zen4` | `1,010.7 tok/s` | `133.2 tok/s` | `59.0 tok/s` | `15.36 GiB` | `5/6` |
+| [`gpt-oss-20b`](https://huggingface.co/openai/gpt-oss-20b) | `gpt-oss-20b` | `MXFP4_G32+F16` | `a770-16g-zen4` | `458.6 tok/s` | `80.4 tok/s` | `72.9 tok/s` | `11.99 GiB` | `6/6` |
+| [`GLM-4.7-Flash`](https://huggingface.co/Intel/GLM-4.7-Flash-int4-AutoRound) | `glm-4.7-flash` | `W4A16+F16` | `a770-16g-zen4` | `476.2 tok/s` | `61.3 tok/s` | `56.6 tok/s` | `15.23 GiB` | `6/6` |
 | [`NemoChonk-Nano-95B`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | `nemochonk-nano` | `MXFP4_G32` (`34.1` MTP) | `a770-16g-epyc` | `92.7 tok/s` | `25.6 tok/s` | `25.6 tok/s` | `14.99 GiB` | `6/6` |
 
 ## Documentation

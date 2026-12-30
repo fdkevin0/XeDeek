@@ -534,34 +534,6 @@ pub fn dequantize_mxfp8_e4m3_ue8m0(
     Ok(out)
 }
 
-/// Quantizes row-major MXFP8 (`F8_E4M3` weights + `UE8M0` block-32 scales) `[n, k]` into tiled `Q8_0` group-128.
-pub fn quantize_pack_q8_g128_mxfp8(
-    weights_fp8_u8: &[u8],
-    scales_ue8m0_u8: &[u8],
-    n: usize,
-    k: usize,
-) -> Result<(Vec<u32>, Vec<u16>), HfError> {
-    validate_w4a16_shape(n, k)?;
-    let scale_k = k / 32;
-    check_len("MXFP8->Q8_0 weight", n * k, weights_fp8_u8.len())?;
-    check_len("MXFP8->Q8_0 scale", n * scale_k, scales_ue8m0_u8.len())?;
-    let (fp8_lut, ue8_lut) = (fp8_e4m3fn_lut(), ue8m0_lut());
-    pack_tiled_q8(n, k, |nt, lane, kg, grp| {
-        let row = nt * Q8G128Spec::TILE_N + lane;
-        let (w_row, s_row) = (
-            &weights_fp8_u8[row * k..(row + 1) * k],
-            &scales_ue8m0_u8[row * scale_k..(row + 1) * scale_k],
-        );
-        for sub_blk in 0..4 {
-            let s_val = ue8_lut[usize::from(s_row[kg * 4 + sub_blk])];
-            let w_base = kg * Q8G128Spec::GROUP_SIZE + sub_blk * 32;
-            for j in 0..32 {
-                grp[sub_blk * 32 + j] = fp8_lut[usize::from(w_row[w_base + j])] * s_val;
-            }
-        }
-    })
-}
-
 /// Unpacks canonical `W3A16_G64` `(qw, scales)` back to row-major FP32 `[n, k]`.
 pub fn unpack_w3a16_g64(
     qw: &[u32],
@@ -1063,7 +1035,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_bf16_and_mxfp8_q8_quantizers_match_f32_reference_bit_for_bit() {
+    fn direct_bf16_q8_quantizer_matches_f32_reference_bit_for_bit() {
         let (n, k) = (48usize, 256usize);
         let raw_bf16: Vec<u8> = (0..n * k)
             .flat_map(|i| {
@@ -1074,14 +1046,6 @@ mod tests {
         assert_eq!(
             quantize_pack_q8_g128_bf16(&raw_bf16, n, k).expect("bf16 q8"),
             quantize_pack_q8_g128(&f32_ref, n, k).expect("f32 q8")
-        );
-
-        let w_fp8: Vec<u8> = (0..n * k).map(|i| ((i * 37 + 11) % 251) as u8).collect();
-        let s_ue8: Vec<u8> = (0..n * (k / 32)).map(|i| (120 + (i % 15)) as u8).collect();
-        let f32_mx = dequantize_mxfp8_e4m3_ue8m0(&w_fp8, &s_ue8, n, k).expect("dequant");
-        assert_eq!(
-            quantize_pack_q8_g128_mxfp8(&w_fp8, &s_ue8, n, k).expect("mxfp8 q8"),
-            quantize_pack_q8_g128(&f32_mx, n, k).expect("f32 q8")
         );
     }
 }

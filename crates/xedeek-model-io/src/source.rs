@@ -34,10 +34,7 @@ use crate::load::{
     load_tensor_f16_bytes, probe_expert_dtypes, probe_gate_up_dtype, probe_linear_dtype,
     probe_qkv_dtype, MlaKvBProjPacked, PackedExpertBank, PackedLinear,
 };
-use crate::mxfp4::{
-    load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,
-    load_mxfp4_experts_layer, PackedMxfp4Experts,
-};
+use crate::mxfp4::{load_fused_qkv_bias_f16, load_mxfp4_experts_layer, PackedMxfp4Experts};
 use crate::prequant::{loader_has_nvfp4, loader_has_prequant, MoeQuantMode};
 use crate::quant_ext::{
     bf16_bytes_to_f32, dequantize_nvfp4_e2m1, fp8_e4m3fn_lut, pack_ple_q8_table,
@@ -362,14 +359,16 @@ impl CheckpointSource {
         }
     }
 
-    /// Loads one dense linear projection into `PackedLinear::Q8` with input columns zero-padded to `pad_k`.
+    /// Loads one dense linear projection into `PackedLinear::Q8` with input columns zero-padded to `pad_k` (GGUF only).
     pub fn load_linear_q8_padded_k(
         &self,
         prefix: &str,
         pad_k: usize,
     ) -> Result<PackedLinear, HfError> {
         match self {
-            Self::Safetensors(l) => load_linear_q8_padded_k(l, prefix, pad_k),
+            Self::Safetensors(_) => Err(HfError::UnsupportedDtype(
+                "Safetensors padded-K Q8_0 bridge is retired; use native F16 dense weights".into(),
+            )),
             Self::Gguf(g, meta) => load_gguf_linear(g, meta, prefix, Some(pad_k)),
         }
     }
@@ -399,7 +398,7 @@ impl CheckpointSource {
         }
     }
 
-    /// Loads and fuses `(q_proj, k_proj, v_proj)` into `PackedLinear::Q8` with `K` zero-padded to `pad_k`.
+    /// Loads and fuses `(q_proj, k_proj, v_proj)` into `PackedLinear::Q8` with `K` zero-padded to `pad_k` (GGUF only).
     pub fn load_fused_qkv_q8_padded_k(
         &self,
         q_prefix: &str,
@@ -408,9 +407,9 @@ impl CheckpointSource {
         pad_k: usize,
     ) -> Result<PackedLinear, HfError> {
         match self {
-            Self::Safetensors(l) => {
-                load_fused_qkv_q8_padded_k(l, q_prefix, k_prefix, v_prefix, pad_k)
-            }
+            Self::Safetensors(_) => Err(HfError::UnsupportedDtype(
+                "Safetensors padded-K Q8_0 bridge is retired; use native F16 dense weights".into(),
+            )),
             Self::Gguf(g, meta) => {
                 load_gguf_fused_qkv(g, meta, q_prefix, k_prefix, v_prefix, Some(pad_k))
             }
@@ -491,8 +490,11 @@ impl CheckpointSource {
                 } else {
                     "lm_head"
                 };
-                if let Some(pad_k) = pad_k_opt {
-                    load_linear_q8_padded_k(l, prefix, pad_k)
+                if pad_k_opt.is_some() {
+                    Err(HfError::UnsupportedDtype(
+                        "Safetensors padded-K Q8_0 bridge is retired; use native F16 dense weights"
+                            .into(),
+                    ))
                 } else {
                     load_linear(l, prefix, lm_head_dtype, fp8_block)
                 }

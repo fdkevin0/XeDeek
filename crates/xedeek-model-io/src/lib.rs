@@ -58,8 +58,8 @@ pub use load::{
     PleMetaPacked,
 };
 pub use mxfp4::{
-    load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,
-    load_mxfp4_experts_layer, load_nemochonk_mxfp4_experts_layer, PackedNemoChonkMxfp4Experts,
+    load_fused_qkv_bias_f16, load_mxfp4_experts_layer, load_nemochonk_mxfp4_experts_layer,
+    PackedNemoChonkMxfp4Experts,
 };
 pub use prequant::{loader_has_mxfp8, loader_has_nvfp4, loader_has_prequant, MoeQuantMode};
 pub use quant_ext::{dequantize_ple_q8_row, fp8_e4m3fn_lut};

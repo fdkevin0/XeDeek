@@ -50,15 +50,15 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         extra_aliases: &["qwen4-35b-a3b"],
         display_name: "Qwen4-35B-A3B",
         hf_repo: "nvidia/Qwen4-35B-A3B-FP4-Local",
-        quant: "NVFP4_G16+MXFP8",
+        quant: "NVFP4_G16+MXFP8_G32",
         min_vram_gib: 16,
         min_ram_gib: 32,
-        peak_vram_gib: 15.45,
+        peak_vram_gib: 15.41,
         ctx_8g: 0,
         ctx_16g: 16_384,
         ctx_high: 32_768,
         summary:
-            "Official NVIDIA ModelOpt QAD 35B MoE (47.5 tok/s Native, 790 pp512, 0 online RTN)",
+            "Official NVIDIA ModelOpt QAD 35B MoE (45.9/48.9 tok/s Pure/MTP, 11.4s load, native NVFP4+MXFP8)",
     },
     CuratedModel {
         alias: "nemochonk-nano",
@@ -79,28 +79,28 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         extra_aliases: &[],
         display_name: "GLM-4.7-Flash",
         hf_repo: "Intel/GLM-4.7-Flash-int4-AutoRound",
-        quant: "W4A16_G128",
+        quant: "W4A16+F16",
         min_vram_gib: 16,
         min_ram_gib: 32,
-        peak_vram_gib: 14.9,
+        peak_vram_gib: 15.23,
         ctx_8g: 0,
         ctx_16g: 32_768,
         ctx_high: 65_536,
-        summary: "MLA MoE with compact KV cache (80 tok/s on A770)",
+        summary: "MLA MoE with compact KV cache (61.3 tok/s native W4A16+F16 on A770)",
     },
     CuratedModel {
         alias: "gpt-oss-20b",
         extra_aliases: &[],
         display_name: "gpt-oss-20b",
         hf_repo: "openai/gpt-oss-20b",
-        quant: "MXFP4_G32",
+        quant: "MXFP4_G32+F16",
         min_vram_gib: 12,
         min_ram_gib: 24,
-        peak_vram_gib: 11.1,
+        peak_vram_gib: 11.99,
         ctx_8g: 0,
         ctx_16g: 32_768,
         ctx_high: 65_536,
-        summary: "Native MXFP4 20B MoE (109 tok/s, 11.1 GiB VRAM)",
+        summary: "Native MXFP4+F16 20B MoE (80.4 tok/s, 12.0 GiB VRAM)",
     },
     CuratedModel {
         alias: "qwen3.8-flash-next",
@@ -124,11 +124,11 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         quant: "W4A16_G128",
         min_vram_gib: 16,
         min_ram_gib: 24,
-        peak_vram_gib: 15.3,
+        peak_vram_gib: 15.36,
         ctx_8g: 0,
         ctx_16g: 16_384,
         ctx_high: 32_768,
-        summary: "30B coding MoE (142.5 tok/s on A770)",
+        summary: "30B coding MoE (133.2 tok/s on A770)",
     },
     CuratedModel {
         alias: "qwen3.5-35b",
@@ -138,11 +138,11 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         quant: "W4A16_G128",
         min_vram_gib: 16,
         min_ram_gib: 24,
-        peak_vram_gib: 15.3,
+        peak_vram_gib: 15.48,
         ctx_8g: 0,
         ctx_16g: 16_384,
         ctx_high: 32_768,
-        summary: "35B hybrid GDN MoE (143.2 tok/s on A770)",
+        summary: "35B hybrid GDN MoE (99.9 tok/s on A770)",
     },
     CuratedModel {
         alias: "qwen3-30b",
@@ -523,7 +523,7 @@ mod tests {
     fn curated_aliases_resolve_canonical_repos_case_insensitively() {
         let qwen4 = resolve_curated_alias("qwen4-35b").expect("qwen4-35b");
         assert_eq!(qwen4.hf_repo, "nvidia/Qwen4-35B-A3B-FP4-Local");
-        assert_eq!(qwen4.quant, "NVFP4_G16+MXFP8");
+        assert_eq!(qwen4.quant, "NVFP4_G16+MXFP8_G32");
         assert_eq!(
             resolve_curated_alias("QWEN4-35B-A3B").map(|m| m.hf_repo),
             Some(qwen4.hf_repo)
@@ -534,11 +534,11 @@ mod tests {
 
         let glm = resolve_curated_alias("glm-4.7-flash").expect("glm-4.7-flash");
         assert_eq!(glm.hf_repo, "Intel/GLM-4.7-Flash-int4-AutoRound");
-        assert_eq!(glm.quant, "W4A16_G128");
+        assert_eq!(glm.quant, "W4A16+F16");
 
         let gpt = resolve_curated_alias("gpt-oss-20b").expect("gpt-oss-20b");
         assert_eq!(gpt.hf_repo, "openai/gpt-oss-20b");
-        assert_eq!(gpt.quant, "MXFP4_G32");
+        assert_eq!(gpt.quant, "MXFP4_G32+F16");
 
         assert!(resolve_curated_alias("nonexistent-model").is_none());
         assert!(resolve_curated_alias("   ").is_none());

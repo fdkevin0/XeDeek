@@ -18,23 +18,24 @@ Cold salted prompts (`--pp 512,2048 --tg 128 --depth 0,4096 --warmup 1 --repetit
 |---|---|---|---:|---:|---:|---:|---:|---:|
 | [`Qwen3.8-Flash-Next (180B W3/W4)`](https://huggingface.co/fdkevin/Qwen3.8-Flash-Next-W3GuW4Dn-AutoRound) | `W3_GU_W4_DN` | `a770-16g-epyc` | — | — | — | `42.2 tok/s` | `41.6 tok/s` | `15.58 GiB` |
 | [`NemoChonk-Nano-95B`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | `MXFP4_G32` | `a770-16g-epyc` | `50.3 s` | `92.7 tok/s` | `90.2 tok/s` | `25.6 tok/s` | `25.6 tok/s` | `14.99 GiB` |
-| [`gpt-oss-20b`](https://huggingface.co/openai/gpt-oss-20b) | `MXFP4_G32` | `a770-16g-epyc` | — | `1,412.3 tok/s` | `1,390.8 tok/s` | `110.2 tok/s` | `99.6 tok/s` | `11.08 GiB` |
-| [`GLM-4.7-Flash`](https://huggingface.co/Intel/GLM-4.7-Flash-int4-AutoRound) | `W4A16_G128` | `a770-16g-epyc` | — | `1,338.1 tok/s` | `1,096.0 tok/s` | `80.4 tok/s` | `80.8 tok/s` | `14.90 GiB` |
-| [`Qwen4-35B-A3B (ModelOpt FP4)`](https://huggingface.co/nvidia/Qwen4-35B-A3B-FP4-Local) | `NVFP4_G16+MXFP8` | `a770-16g-zen4` | `18.5 s` | `790.4 tok/s` | `820.6 tok/s` | `47.5 tok/s` | `46.9 tok/s` | `15.45 GiB` |
-| [`Qwen4-35B-A3B (ISTA Q3_K_XXS)`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | `GGUF_Q3_K_XXS` | `a770-16g-zen4` | `240.6 s` | `1,352.3 tok/s` | `1,343.9 tok/s` | `87.2 tok/s` | `79.1 tok/s` | `14.88 GiB` |
-| [`MiniCPM5-15B-A2.5B (Q4_K_M)`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) | `GGUF_Q4_K_M` | `a770-16g-zen4` | `8.5 s` | `1,862.9 tok/s` | `1,784.3 tok/s` | `94.0 tok/s` | `67.0 tok/s` | `9.07 GiB` |
+| [`gpt-oss-20b`](https://huggingface.co/openai/gpt-oss-20b) | `MXFP4_G32+F16` | `a770-16g-epyc` | — | `1,412.3 tok/s` | `1,390.8 tok/s` | `110.2 tok/s` | `99.6 tok/s` | `11.08 GiB` |
+| [`GLM-4.7-Flash`](https://huggingface.co/Intel/GLM-4.7-Flash-int4-AutoRound) | `W4A16+F16` | `a770-16g-epyc` | — | `1,338.1 tok/s` | `1,096.0 tok/s` | `80.4 tok/s` | `80.8 tok/s` | `14.90 GiB` |
+| [`Qwen4-35B-A3B (ModelOpt FP4)`](https://huggingface.co/nvidia/Qwen4-35B-A3B-FP4-Local) | `NVFP4_G16+MXFP8_G32` | `a770-16g-zen4` | `11.4 s` | `728.3 tok/s` | `811.0 tok/s` | `45.9 tok/s` | `46.2 tok/s` | `15.41 GiB` |
+| [`Qwen4-35B-A3B (ISTA Q3_K_XXS)`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | `GGUF_Q3_K_XXS` | `a770-16g-zen4` | `10.1 s` | `1,119.2 tok/s` | `1,111.0 tok/s` | `85.3 tok/s` | `77.5 tok/s` | `12.38 GiB` |
+| [`Qwen4-35B-A3B (ISTA IQ3_XXS)`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | `GGUF_IQ3_XXS` | `a770-16g-zen4` | `8.8 s` | `904.4 tok/s` | `900.1 tok/s` | `88.3 tok/s` | `80.4 tok/s` | `13.63 GiB` |
+| [`MiniCPM5-15B-A2.5B (Q4_K_M)`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) | `GGUF_Q4_K_M` | `a770-16g-zen4` | `7.2 s` | `1,840.5 tok/s` | `1,768.7 tok/s` | `91.5 tok/s` | `68.4 tok/s` | `9.01 GiB` |
 | [`Qwen3.8-Flash-Next (180B)`](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `45.1 s` | `446.0 tok/s` | `697.0 tok/s` | `54.0 tok/s` | `42.8 tok/s` | `15.21 GiB` |
 | [`Qwen3.8-Flash-Next (180B W3/W4)`](https://huggingface.co/fdkevin/Qwen3.8-Flash-Next-W3GuW4Dn-AutoRound) | `W3_GU_W4_DN` | `a770-16g-zen4` | `40.0 s` | `468.3 tok/s` | `695.3 tok/s` | `53.8 tok/s` | `51.0 tok/s` | `15.26 GiB` |
 | [`NemoChonk-Nano-95B`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | `MXFP4_G32` | `a770-16g-zen4` | `41.3 s` | `292.7 tok/s` | `362.0 tok/s` | `22.5 tok/s` | `24.4 tok/s` | `15.42 GiB` |
-| [`Qwen3.5-35B-A3B`](https://huggingface.co/Intel/Qwen3.5-35B-A3B-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `12.5 s` | `1,199.8 tok/s` | `1,179.0 tok/s` | `143.2 tok/s` | `114.3 tok/s` | `15.32 GiB` |
-| [`Qwen3-Coder-30B-A3B`](https://huggingface.co/Intel/Qwen3-Coder-30B-A3B-Instruct-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `8.3 s` | `1,493.4 tok/s` | `1,417.0 tok/s` | `142.5 tok/s` | `90.0 tok/s` | `15.28 GiB` |
+| [`Qwen3.5-35B-A3B`](https://huggingface.co/Intel/Qwen3.5-35B-A3B-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `10.6 s` | `1,076.8 tok/s` | `1,083.8 tok/s` | `99.8 tok/s` | `93.5 tok/s` | `15.48 GiB` |
+| [`Qwen3-Coder-30B-A3B`](https://huggingface.co/Intel/Qwen3-Coder-30B-A3B-Instruct-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `8.8 s` | `1,010.7 tok/s` | `974.2 tok/s` | `133.2 tok/s` | `59.0 tok/s` | `15.36 GiB` |
 | [`Llama-3.1-8B-Instruct`](https://huggingface.co/OPEA/Meta-Llama-3.1-8B-Instruct-int4-sym-inc) | `W4A16_G128` | `a770-16g-zen4` | `5.3 s` | `3,715.7 tok/s` | `3,362.1 tok/s` | `86.5 tok/s` | `71.2 tok/s` | `4.93 GiB` |
 | [`Qwen3-30B-A3B`](https://huggingface.co/Intel/Qwen3-30B-A3B-Instruct-2507-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `8.3 s` | `891.4 tok/s` | `869.8 tok/s` | `140.6 tok/s` | `89.8 tok/s` | `15.28 GiB` |
 | [`Qwen3.5-27B`](https://huggingface.co/Intel/Qwen3.5-27B-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `9.2 s` | `899.9 tok/s` | `931.9 tok/s` | `27.0 tok/s` | `25.7 tok/s` | `13.58 GiB` |
 | [`Qwen3-8B`](https://huggingface.co/Intel/Qwen3-8B-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `3.6 s` | `3,590.6 tok/s` | `3,226.7 tok/s` | `80.9 tok/s` | `65.8 tok/s` | `5.13 GiB` |
 | [`Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | `NVFP4_G16` | `a770-16g-zen4` | `16.5 s` | `659.9 tok/s` | `623.7 tok/s` | `89.1 tok/s` | `71.0 tok/s` | `13.66 GiB` |
-| [`gpt-oss-20b`](https://huggingface.co/openai/gpt-oss-20b) | `MXFP4_G32` | `a770-16g-zen4` | `12.8 s` | `1,412.7 tok/s` | `1,391.6 tok/s` | `109.3 tok/s` | `98.6 tok/s` | `11.08 GiB` |
-| [`GLM-4.7-Flash`](https://huggingface.co/Intel/GLM-4.7-Flash-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `8.9 s` | `1,184.0 tok/s` | `968.7 tok/s` | `79.8 tok/s` | `80.2 tok/s` | `15.32 GiB` |
+| [`gpt-oss-20b`](https://huggingface.co/openai/gpt-oss-20b) | `MXFP4_G32+F16` | `a770-16g-zen4` | `13.5 s` | `458.6 tok/s` | `458.5 tok/s` | `80.3 tok/s` | `72.9 tok/s` | `11.99 GiB` |
+| [`GLM-4.7-Flash`](https://huggingface.co/Intel/GLM-4.7-Flash-int4-AutoRound) | `W4A16+F16` | `a770-16g-zen4` | `9.3 s` | `476.2 tok/s` | `443.7 tok/s` | `61.3 tok/s` | `56.6 tok/s` | `15.23 GiB` |
 
 ### Layer 2: Real-Workload Speculative Decoding (`aiperf spec_bench`, `B=1`)
 
@@ -54,8 +55,6 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 | `Qwen3.8-Flash-Next (180B W3/W4)` | Pure | `a770-16g-zen4` | `426.8 ms` | `21.73 ms` | `46.0 / 46.4` | `41.9 tok/s` | — | `1.00x` |
 | `Qwen3.8-Flash-Next (180B W3/W4)` | Embedded MTP | `a770-16g-zen4` | `924.3 ms` | `17.91 ms` | `55.8 / 55.6` | `41.9 tok/s` | `74.8% / 1.75` | `1.20x` |
 | `Qwen3.8-Flash-Next (180B W3/W4)` | DFlash2 | `a770-16g-zen4` | `901.2 ms` | `28.57 ms` | `35.0 / 34.7` | `28.7 tok/s` | — | `0.75x` |
-| `Qwen3.5-35B-A3B` | Pure | `a770-16g-zen4` | `97.2 ms` | `7.50 ms` | `133.3 / 130.5` | `123.4 tok/s` | — | `1.00x` |
-| `Qwen3-Coder-30B-A3B` | Pure | `a770-16g-zen4` | `60.8 ms` | `7.11 ms` | `140.7 / 140.9` | `134.7 tok/s` | — | `1.00x` |
 | `Llama-3.1-8B-Instruct` | Pure | `a770-16g-zen4` | `42.2 ms` | `11.63 ms` | `86.0 / 87.5` | `84.3 tok/s` | — | `1.00x` |
 | `Qwen3-30B-A3B` | Pure | `a770-16g-zen4` | `63.8 ms` | `7.16 ms` | `139.7 / 140.5` | `133.7 tok/s` | — | `1.00x` |
 | `Qwen3.5-27B` | Pure | `a770-16g-zen4` | `201.8 ms` | `37.07 ms` | `27.0 / 27.1` | `26.4 tok/s` | — | `1.00x` |
@@ -64,8 +63,6 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 | `Qwen3-8B` | DFlash | `a770-16g-zen4` | `123.1 ms` | `22.50 ms` | `44.5 / 51.0` | `46.5 tok/s` | — | `0.63x` |
 | `Inkling-2-Mini` | Pure | `a770-16g-zen4` | `175.4 ms` | `11.35 ms` | `88.1 / 88.7` | `82.3 tok/s` | — | `1.00x` |
 | `Inkling-2-Mini` | DSpark | `a770-16g-zen4` | `198.2 ms` | `22.08 ms` | `45.3 / 48.0` | `43.8 tok/s` | — | `0.54x` |
-| `gpt-oss-20b` | Pure | `a770-16g-zen4` | `112.4 ms` | `9.10 ms` | `109.9 / 111.4` | `103.6 tok/s` | — | `1.00x` |
-| `GLM-4.7-Flash` | Pure | `a770-16g-zen4` | — | `11.21 ms` | `89.2 / 89.7` | `85.8 tok/s` | — | `1.00x` |
 
 ### Layer 3: Qualification (`xedeek qualify`, `--needle-ctx 16384`)
 
@@ -75,24 +72,25 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 | `NemoChonk-Nano-95B` | `a770-16g-epyc` | `PASS` | `6/6` | `15.00 GiB` |
 | `gpt-oss-20b` | `a770-16g-epyc` | `PASS` | `6/6` | `11.08 GiB` |
 | `GLM-4.7-Flash` | `a770-16g-epyc` | `PASS` | `6/6` | `14.93 GiB` |
-| `Qwen4-35B-A3B (ModelOpt FP4)` | `a770-16g-zen4` | `PASS` | `6/6` | `15.45 GiB` |
-| `Qwen4-35B-A3B (ISTA Q3_K_XXS)` | `a770-16g-zen4` | `PASS` | `6/6` | `14.88 GiB` |
-| `MiniCPM5-15B-A2.5B (Q4_K_M)` | `a770-16g-zen4` | `PASS` | `6/6` | `9.07 GiB` |
+| `Qwen4-35B-A3B (ModelOpt FP4)` | `a770-16g-zen4` | `PASS` | `6/6` | `15.50 GiB` |
+| `Qwen4-35B-A3B (ISTA Q3_K_XXS)` | `a770-16g-zen4` | `PASS` | `6/6` | `12.38 GiB` |
+| `Qwen4-35B-A3B (ISTA IQ3_XXS)` | `a770-16g-zen4` | `PASS` | `6/6` | `13.63 GiB` |
+| `MiniCPM5-15B-A2.5B (Q4_K_M)` | `a770-16g-zen4` | `PASS` | `6/6` | `9.01 GiB` |
 | `Qwen3.8-Flash-Next (180B)` | `a770-16g-zen4` | `PASS` | `6/6` | `15.31 GiB` |
 | `Qwen3.8-Flash-Next (180B W3/W4)` | `a770-16g-zen4` | `PASS` | `6/6` | `15.96 GiB` |
 | `NemoChonk-Nano-95B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.30 GiB` |
-| `Qwen3.5-35B-A3B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.71 GiB` |
-| `Qwen3-Coder-30B-A3B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.29 GiB` |
+| `Qwen3.5-35B-A3B` | `a770-16g-zen4` | `FAIL` | `5/6` | `15.48 GiB` |
+| `Qwen3-Coder-30B-A3B` | `a770-16g-zen4` | `FAIL` | `5/6` | `15.36 GiB` |
 | `Llama-3.1-8B-Instruct` | `a770-16g-zen4` | `PASS` | `6/6` | `4.93 GiB` |
 | `Qwen3-30B-A3B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.29 GiB` |
 | `Qwen3.5-27B` | `a770-16g-zen4` | `FAIL` | `5/6` | `13.58 GiB` |
 | `Qwen3-8B` | `a770-16g-zen4` | `FAIL` | `5/6` | `5.13 GiB` |
 | `Inkling-2-Mini` | `a770-16g-zen4` | `FAIL` | `5/6` | `14.53 GiB` |
-| `gpt-oss-20b` | `a770-16g-zen4` | `PASS` | `6/6` | `11.08 GiB` |
-| `GLM-4.7-Flash` | `a770-16g-zen4` | `PASS` | `6/6` | `15.34 GiB` |
+| `gpt-oss-20b` | `a770-16g-zen4` | `PASS` | `6/6` | `11.99 GiB` |
+| `GLM-4.7-Flash` | `a770-16g-zen4` | `PASS` | `6/6` | `15.23 GiB` |
 <!-- BENCHMARK_MATRIX:END -->
 
-`5/6` qualify notes: `Qwen3-8B`/`Qwen3.5-27B` hit the `1,024`-tok `<think>` cap on `reasoning`; `Inkling-2-Mini` passes both `16K` needles (`t1_hit`/`t2_hit=true`) without L1 prefix reuse (`t2_cached=0`).
+`5/6` qualify notes: `Qwen3-8B`/`Qwen3.5-27B` hit the `1,024`-tok `<think>` cap on `reasoning`; `Qwen3-Coder-30B-A3B` is a non-thinking Instruct model (`FAIL_REASONING`, `chat`/`tools`/`needle`/`memory` PASS); `Inkling-2-Mini` and `Qwen3.5-35B-A3B` pass both `16K` needles (`t1_hit`/`t2_hit=true`) without L1 prefix reuse (`t2_cached=0`).
 
 ## Reproduce
 

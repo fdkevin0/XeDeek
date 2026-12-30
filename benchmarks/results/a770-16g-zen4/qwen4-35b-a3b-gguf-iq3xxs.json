@@ -1,0 +1,57 @@
+{
+  "git_sha": "5f3c07d",
+  "hardware": {
+    "backend_layer1_layer3": "direct-xe (0 UMD, Auto default)",
+    "bench_16k_embedded_mtp": {
+      "accept_rate_d0": 0.886,
+      "accept_rate_d4096": 0.971,
+      "hot_cap": "256/256",
+      "load_s": 7.18,
+      "peak_rss_gib": 33.46,
+      "peak_vram_gib": 14.26,
+      "pp2048": 899.85,
+      "pp512": 903.71,
+      "qualify_gates": "6/6",
+      "tg128@d0": 100.33,
+      "tg128@d4096": 90.32,
+      "tokens_per_step_d0": 2.45,
+      "tokens_per_step_d4096": 2.85
+    },
+    "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
+    "hot_cap": "256/256",
+    "release": "v0.20261230.9",
+    "weight_precision": "native (GGUF RCO mixed + ngram Q8_0)"
+  },
+  "host": "a770-16g-zen4",
+  "layer1": {
+    "decode_tok_s": {
+      "tg128@d0": 88.32,
+      "tg128@d4096": 80.44
+    },
+    "load_s": 8.85,
+    "peak_rss_gib": 33.35,
+    "peak_vram_gib": 13.63,
+    "prefill_tok_s": {
+      "pp2048": 900.12,
+      "pp512": 904.41
+    }
+  },
+  "layer3": {
+    "flags": [],
+    "gates": {
+      "chat": true,
+      "load": true,
+      "memory": true,
+      "needle": true,
+      "reasoning": true,
+      "tools": true
+    },
+    "ok": true,
+    "peak_rss_gib": 33.7,
+    "peak_vram_gib": 13.63
+  },
+  "model": "qwen4-35b-a3b-gguf-iq3xxs",
+  "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-30T16:52:20Z"
+}

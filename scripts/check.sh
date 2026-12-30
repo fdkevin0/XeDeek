@@ -92,7 +92,7 @@ run_workflows() {
 run_xe_genxml() { step "xe-genxml"; python3 scripts/gen_xe_packets.py --check; }
 run_rust_fmt() { step "rust-fmt"; cargo fmt --all -- --check; }
 run_rust_lint() { step "rust-lint"; cargo clippy --workspace --all-targets --locked -- -D warnings; }
-run_rust_arch() { step "rust-arch"; run_tool deslop-please "deslop-please not installed" --allow .deslop-allow; }
+run_rust_arch() { step "rust-arch"; run_tool deslop-please "deslop-please not installed"; }
 
 run_rust_cpd() {
   step "rust-cpd"

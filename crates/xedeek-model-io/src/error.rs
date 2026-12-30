@@ -32,10 +32,10 @@ pub enum HfError {
     #[error("unsupported dtype: {0}")]
     UnsupportedDtype(String),
 
-    /// Unsupported GGML block quantization format (e.g. 1–3 bit IQ/K/TQ types in Milestone 1).
+    /// Unsupported exotic GGML block quantization format (e.g. `IQ1_S`, `TQ1_0`, `TQ2_0`, `Q8_1`, `Q8_K`).
     #[error(
         "unsupported GGML tensor type {ggml_type} for tensor `{tensor}` \
-         (Milestone 1 supports F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4)"
+         (supported: F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4, Q3_K, IQ3_XXS, IQ3_S, Q2_K, Q2_0, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M)"
     )]
     UnsupportedGgmlType {
         /// Tensor name in the GGUF container.
