@@ -38,12 +38,32 @@ inline sycl::event launch_dense_quant_dpas_verify_slm(sycl::queue& q,
 template <typename Policy>
 inline sycl::event launch_dense_quant_dpas_prefill(sycl::queue& q,
                                                    const ::xedeek::DenseQuantLinearParams& p) {
+  if constexpr (std::is_same_v<Policy, dense_quant::MxFp8G32Policy>) {
+    const int total_wgs = ((p.m + 127) / 128) * ((p.num_n_tiles + 7) / 8);
+    return q.parallel_for(esimd_lsc::nd_range_1d(static_cast<size_t>(total_wgs), 32u),
+                          [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                            dense_quant::dense_dpas_prefill_128x128_mxfp8(item, p);
+                          });
+  } else {
+    const int m_blocks = (p.m + 7) / 8;
+    const int n_wgs = (p.num_n_tiles + 15) / 16;
+    return q.parallel_for(esimd_lsc::nd_range_2d(static_cast<size_t>(m_blocks),
+                                                 static_cast<size_t>(n_wgs) * 16u, 1u, 16u),
+                          [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+                            dense_quant::dense_dpas_prefill_body<Policy>(item, p);
+                          });
+  }
+}
+
+template <typename Policy>
+inline sycl::event launch_dense_quant_gate_up_dpas(sycl::queue& q,
+                                                   const ::xedeek::DenseQuantLinearParams& p) {
   const int m_blocks = (p.m + 7) / 8;
   const int n_wgs = (p.num_n_tiles + 15) / 16;
   return q.parallel_for(esimd_lsc::nd_range_2d(static_cast<size_t>(m_blocks),
                                                static_cast<size_t>(n_wgs) * 16u, 1u, 16u),
                         [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-                          dense_quant::dense_dpas_prefill_body<Policy>(item, p);
+                          dense_quant::dense_gate_up_dpas_body<Policy>(item, p);
                         });
 }
 
@@ -71,7 +91,8 @@ inline void anchor_dense_quant_policy(void (**&out)()) {
     for_each_c<1, SK_HI>(
         [&](auto sk) { anchor_fns(out, &launch_dense_quant_dpas_verify_slm<Policy, mb, sk>); });
   });
-  anchor_fns(out, &launch_dense_quant_dpas_prefill<Policy>);
+  anchor_fns(out, &launch_dense_quant_dpas_prefill<Policy>,
+             &launch_dense_quant_gate_up_dpas<Policy>);
 }
 
 void anchor_dense_quant_kernels(void (**out)()) {

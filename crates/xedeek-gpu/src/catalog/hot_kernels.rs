@@ -425,7 +425,7 @@ hot_kernels! {
     MoeW4a16G32AsymGateUpSwigluGrouped @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymGateUpSwigluGrouped, "launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmxE"),
     MoeW4a16G32AsymDownGroupedStage1 @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymDownGroupedStage1, "launch_moe_w4a16_g32_asym_down_grouped_xmx_stage1E"),
 
-    // DenseQuant (27: 9 per format across MxFp8G32, Q6K, Q5K)
+    // DenseQuant (30: 10 per format across MxFp8G32, Q6K, Q5K)
     DenseQuantGemv { fmt: usize, sk_hi: bool } @ DenseQuant [6] => fmt * 2 + sk_hi as usize ; |t, u| {
         for (fmt, (pol, hi)) in [("14MxFp8G32Policy", 8), ("9Q6KPolicy", 4), ("9Q5KPolicy", 4)].into_iter().enumerate() {
             for (i, sk) in [1, hi].into_iter().enumerate() {
@@ -452,6 +452,11 @@ hot_kernels! {
             for (i, sk) in [1, hi].into_iter().enumerate() {
                 t.sub(H::DenseQuantGateUpSilu { fmt, sk_hi: i == 1 }, u, &format!("launch_dense_quant_gate_up_silu_slmINS0_11dense_quant{pol}ELi{sk}EE"));
             }
+        }
+    },
+    DenseQuantGateUpDpas { fmt: usize } @ DenseQuant [3] => fmt ; |t, u| {
+        for (fmt, pol) in ["14MxFp8G32Policy", "9Q6KPolicy", "9Q5KPolicy"].into_iter().enumerate() {
+            t.sub(H::DenseQuantGateUpDpas { fmt }, u, &format!("launch_dense_quant_gate_up_dpasINS0_11dense_quant{pol}EE"));
         }
     },
 }

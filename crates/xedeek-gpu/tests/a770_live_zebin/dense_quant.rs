@@ -12,13 +12,21 @@ use xedeek_gpu::{DenseQuantFormat, DenseQuantGateUpArgs, DenseQuantKernels, Dens
 use crate::harness::{assert_parity, f16_bits, f16_vec, silu, GpuTestCtx};
 
 fn make_mxfp8_weights(n: usize, k: usize, seed: usize) -> (Vec<u32>, Vec<u8>) {
-    let raw_w: Vec<u8> = (0..(n * k))
+    let mut raw_w: Vec<u8> = (0..(n * k))
         .map(|i| {
             let mag = (((i.wrapping_mul(37) + seed * 13 + 5) % 112) as u8) & 0x7F;
             let sign = (((i.wrapping_mul(7) + seed) & 1) as u8) << 7;
             sign | mag
         })
         .collect();
+    // Explicitly exercise FP8 E4M3FN subnormals (0x00..=0x07, 0x80..=0x87) and NaN (0x7F, 0xFF).
+    let edge_bytes: [u8; 18] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86,
+        0x87, 0x7F, 0xFF,
+    ];
+    for (dst, &src) in raw_w.iter_mut().zip(edge_bytes.iter()) {
+        *dst = src;
+    }
     let raw_s: Vec<u8> = (0..(n * (k / 32)))
         .map(|i| 120u8 + ((i.wrapping_mul(11) + seed) % 7) as u8)
         .collect();
@@ -197,11 +205,13 @@ fn run_dense_quant_suite(fmt: DenseQuantFormat, k_small: usize, k_large: usize) 
         (4, 128, k_large, true, false),
         (8, 128, k_large, false, true),
         (16, 128, k_large, true, false),
+        (130, 144, k_large, true, false),
     ] {
         check_dense_quant_linear(&mut g, fmt, m, n, k, br, f32_out);
     }
     check_dense_quant_gate_up(&mut g, fmt, 1, 64, k_large);
     check_dense_quant_gate_up(&mut g, fmt, 4, 64, k_large);
+    check_dense_quant_gate_up(&mut g, fmt, 16, 64, k_large);
     g.finish();
 }
 

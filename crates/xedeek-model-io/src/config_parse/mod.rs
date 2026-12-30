@@ -24,8 +24,8 @@ pub use self::manifest::{
 };
 use self::manifest::{
     parse_raw_hf_config, raw_fp8_block_size, raw_model_type, raw_partial_rotary_dim,
-    raw_rope_theta, raw_rope_yarn, raw_text, read_config_json, req_u32, sum_safetensors_bytes,
-    BoolOrU32, EosTokenId, RawHfConfig,
+    raw_rope_theta, raw_rope_yarn, raw_text, raw_top_k, read_config_json, req_u32,
+    sum_safetensors_bytes, BoolOrU32, EosTokenId, RawHfConfig,
 };
 use crate::prequant::{
     detect_prequant_format, infer_prequant_moe_mode, loader_has_mxfp8, loader_has_nvfp4,
@@ -601,7 +601,7 @@ fn parse_flash_next_manifest(
     m.qsa_compress = tcfg.indexer_compress_ratio.unwrap_or(4);
     m.qsa_budget = tcfg.indexer_budget.unwrap_or(2048);
     moe.num_experts = req_u32(tcfg.num_experts, "num_experts")?;
-    moe.num_experts_per_tok = req_u32(tcfg.num_experts_per_tok, "num_experts_per_tok")?;
+    moe.num_experts_per_tok = req_u32(raw_top_k(tcfg), "num_experts_per_tok")?;
     moe.moe_intermediate_size = moe_inter;
     moe.norm_topk_prob = tcfg.norm_topk_prob.unwrap_or(true);
     moe.decoder_sparse_step = 1;
@@ -963,7 +963,7 @@ fn parse_hybrid_moe_manifest(
         .ok_or_else(|| {
             HfError::InvalidInput("config.json missing integer key `num_experts`".into())
         })?;
-    moe.num_experts_per_tok = req_u32(tcfg.num_experts_per_tok, "num_experts_per_tok")?;
+    moe.num_experts_per_tok = req_u32(raw_top_k(tcfg), "num_experts_per_tok")?;
     moe.norm_topk_prob = tcfg.norm_topk_prob.unwrap_or(true);
     moe.decoder_sparse_step = tcfg.decoder_sparse_step.unwrap_or(1);
     moe.first_k_dense_replace = first_dense;
@@ -1034,9 +1034,7 @@ fn parse_inkling_manifest(
     let (m, r, moe) = (&mut cfg.mixer, &mut cfg.residual, &mut cfg.moe);
     moe.moe_intermediate_size = moe_inter;
     moe.num_experts = num_experts;
-    moe.num_experts_per_tok =
-        tcfg.num_experts_per_tok
-            .unwrap_or(if num_experts > 0 { 8 } else { 0 });
+    moe.num_experts_per_tok = raw_top_k(tcfg).unwrap_or(if num_experts > 0 { 8 } else { 0 });
     let lp = |a: Option<u32>, b: Option<u32>, d: u32| a.or(b).unwrap_or(d);
     r.loop_start_layer = lp(
         tcfg.loop_start_layer,
@@ -1138,7 +1136,7 @@ fn parse_gpt_oss_manifest(
     let (m, moe) = (&mut cfg.mixer, &mut cfg.moe);
     moe.moe_intermediate_size = inter;
     moe.num_experts = tcfg.num_local_experts.or(tcfg.num_experts).unwrap_or(32);
-    moe.num_experts_per_tok = tcfg.num_experts_per_tok.unwrap_or(4);
+    moe.num_experts_per_tok = raw_top_k(tcfg).unwrap_or(4);
     moe.norm_topk_prob = true;
     moe.decoder_sparse_step = 1;
     moe.swiglu_limit = tcfg.swiglu_limit.unwrap_or(7.0);
@@ -1198,7 +1196,7 @@ fn parse_mla_moe_manifest(
     moe.num_experts = tcfg.n_routed_experts.or(tcfg.num_experts).ok_or_else(|| {
         HfError::InvalidInput("MLA config.json missing n_routed_experts/num_experts".into())
     })?;
-    moe.num_experts_per_tok = req_u32(tcfg.num_experts_per_tok, "num_experts_per_tok")?;
+    moe.num_experts_per_tok = req_u32(raw_top_k(tcfg), "num_experts_per_tok")?;
     (
         moe.moe_intermediate_size,
         moe.decoder_sparse_step,

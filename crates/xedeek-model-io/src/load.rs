@@ -381,10 +381,6 @@ fn probe_prefixes_dtype(
         TensorDType::W4A16G128
     } else if prefixes.iter().all(|p| loader_has_mxfp8(loader, p)) {
         TensorDType::Mxfp8G32
-    } else if fallback_dtype == TensorDType::F16
-        && prefixes.iter().any(|p| loader_has_mxfp8(loader, p))
-    {
-        TensorDType::Q8_0
     } else {
         fallback_dtype
     }

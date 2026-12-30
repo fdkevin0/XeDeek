@@ -439,7 +439,7 @@ fn parse_embedded_mtp_config_raw(
         },
         moe: MoeConfig {
             num_experts,
-            num_experts_per_tok: req_u32(tcfg.num_experts_per_tok, "num_experts_per_tok")?,
+            num_experts_per_tok: req_u32(super::manifest::raw_top_k(tcfg), "num_experts_per_tok")?,
             moe_intermediate_size,
             norm_topk_prob: tcfg.norm_topk_prob.unwrap_or(true),
             decoder_sparse_step: 1,

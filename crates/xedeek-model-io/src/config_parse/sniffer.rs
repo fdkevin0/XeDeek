@@ -676,7 +676,9 @@ fn probe_channel_mixer(
         let shared_inter = probe_shared_inter(catalog, lp, tcfg, moe_intermediate_size);
         return Ok(ChannelMixerSpec::SparseMoe {
             num_experts,
-            top_k: tcfg.num_experts_per_tok.unwrap_or(2).min(num_experts),
+            top_k: super::manifest::raw_top_k(tcfg)
+                .unwrap_or(2)
+                .min(num_experts),
             moe_intermediate_size,
             gu_dtype,
             dn_dtype,

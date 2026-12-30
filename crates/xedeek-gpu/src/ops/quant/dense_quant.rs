@@ -154,6 +154,13 @@ impl DenseQuantKernels<'_> {
                 1d(16, ceil_div(num_n_tiles, wg) as u32), &params, signal, wait
             );
         }
+        if fmt == DenseQuantFormat::Mxfp8G32 {
+            let total_wgs = (ceil_div(p.m, 128) * ceil_div(num_n_tiles, 8)) as u32;
+            return dispatch_pod!(
+                self.0, sink, hot: HotKernel::DenseQuantDpasPrefill { fmt: fi },
+                1d(32, total_wgs), &params, signal, wait
+            );
+        }
         dispatch_pod!(
             self.0, sink, hot: HotKernel::DenseQuantDpasPrefill { fmt: fi },
             2d((16, 1), (ceil_div(num_n_tiles, 16) as u32, ceil_div(p.m, 8) as u32)), &params, signal, wait
@@ -172,8 +179,6 @@ impl DenseQuantKernels<'_> {
         let gs = fmt.group_size();
         check_linear_dims(fmt.name(), p.m, p.inter, p.hidden, gs)?;
         let (num_n_tiles, num_k_groups) = (p.inter / 16, p.hidden / gs);
-        let (sk, sk_hi) = Self::select_sk(fmt, num_k_groups, p.inter);
-        let wg = 16 / sk;
         let params = DenseQuantLinearParams {
             x: p.x,
             qweight: p.gate_qw,
@@ -190,8 +195,18 @@ impl DenseQuantKernels<'_> {
             num_k_groups,
             flags: 0,
         };
+        let fi = fmt.fmt_idx();
+        if p.m > 8 {
+            return dispatch_pod!(
+                self.0, sink, hot: HotKernel::DenseQuantGateUpDpas { fmt: fi },
+                2d((16, 1), (ceil_div(num_n_tiles, 16) as u32, ceil_div(p.m, 8) as u32)),
+                &params, signal, wait
+            );
+        }
+        let (sk, sk_hi) = Self::select_sk(fmt, num_k_groups, p.inter);
+        let wg = 16 / sk;
         dispatch_pod!(
-            self.0, sink, hot: HotKernel::DenseQuantGateUpSilu { fmt: fmt.fmt_idx(), sk_hi },
+            self.0, sink, hot: HotKernel::DenseQuantGateUpSilu { fmt: fi, sk_hi },
             2d((16, 1), (ceil_div(num_n_tiles, wg) as u32, p.m as u32)), &params, signal, wait
         )
     }

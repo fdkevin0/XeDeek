@@ -427,7 +427,7 @@ pub fn probe_gguf_linear_dtype(
     if matches!(dt, TensorDType::Q6K | TensorDType::Q5K)
         && matches!(
             classify_gdn_linear_role(meta, &slice),
-            Some((u, GdnLinearRole::OutProj)) if !u.head_dim.is_multiple_of(256)
+            Some((_, GdnLinearRole::OutProj))
         )
     {
         return Ok(TensorDType::Q8_0);
@@ -631,7 +631,6 @@ fn load_gguf_linear_inner(
     if let Some((untile, role)) = classify_gdn_linear_role(meta, &slice) {
         let target_dtype = if role == GdnLinearRole::OutProj
             && matches!(raw_target, TensorDType::Q6K | TensorDType::Q5K)
-            && !untile.head_dim.is_multiple_of(256)
         {
             TensorDType::Q8_0
         } else {

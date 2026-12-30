@@ -29,7 +29,7 @@ fn write_synth_gpt_oss_dir() -> TempDir {
         "intermediate_size": 128, "num_attention_heads": 4, "num_key_value_heads": 2,
         "head_dim": 64, "vocab_size": 256, "max_position_embeddings": 131072,
         "rms_norm_eps": 1e-5, "rope_theta": 150000.0, "num_local_experts": 2,
-        "experts_per_token": 2, "sliding_window": 128, "attention_bias": true,
+        "experts_per_token": 2, "num_experts_per_tok": 2, "sliding_window": 128, "attention_bias": true,
         "swiglu_limit": 7.0, "layer_types": ["sliding_attention", "full_attention"],
         "quantization_config": {"quant_method": "mxfp4"},
         "rope_scaling": {

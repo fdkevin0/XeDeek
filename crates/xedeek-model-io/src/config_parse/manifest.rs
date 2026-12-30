@@ -400,8 +400,9 @@ pub(crate) struct RawHfConfig {
     pub(crate) num_experts: Option<u32>,
     pub(crate) n_routed_experts: Option<u32>,
     pub(crate) num_local_experts: Option<u32>,
-    #[serde(alias = "moe_top_k", alias = "experts_per_token")]
+    #[serde(alias = "moe_top_k")]
     pub(crate) num_experts_per_tok: Option<u32>,
+    pub(crate) experts_per_token: Option<u32>,
     pub(crate) norm_topk_prob: Option<bool>,
     pub(crate) decoder_sparse_step: Option<u32>,
     pub(crate) n_shared_experts: Option<u32>,
@@ -518,6 +519,14 @@ pub(crate) fn raw_rope_yarn(
         mscale: rs.mscale.unwrap_or(1.0),
         mscale_all_dim: rs.mscale_all_dim.unwrap_or(0.0),
     })
+}
+
+#[inline]
+pub(crate) const fn raw_top_k(tcfg: &RawHfConfig) -> Option<u32> {
+    match tcfg.num_experts_per_tok {
+        Some(v) => Some(v),
+        None => tcfg.experts_per_token,
+    }
 }
 
 pub(crate) fn req_u32(val: Option<u32>, key: &str) -> Result<u32, HfError> {

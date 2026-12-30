@@ -10,6 +10,7 @@
 #include "kernels/esimd_fp4_common.hpp"
 #include "kernels/esimd_lsc_props.hpp"
 #include "kernels/esimd_moe_dispatch.hpp"
+#include "kernels/esimd_quant_primitives.hpp"
 
 namespace xedeek::kernels::dense_quant {
 
@@ -24,11 +25,33 @@ inline constexpr auto kScale32Props = xedeek::esimd_lsc::kLoadStream32;
 
 inline constexpr uint32_t kFlagFp32Out = 1u;
 
-// Bit-exact OCP FP8_E4M3FN -> IEEE-754 binary16 with NaN (0x7F / 0xFF) mapped to 0.0.
-ESIMD_INLINE esimd::simd<sycl::half, 16> decode_fp8_e4m3_clean(esimd::simd<uint8_t, 16> raw) {
-  auto res = fp4::decode_fp8_e4m3_to_f16(raw);
-  res.merge(sycl::half(0.0f), (raw & uint8_t(0x7Fu)) == uint8_t(0x7Fu));
+// Bit-exact FTZ-safe OCP FP8_E4M3FN -> FP16 (SIMD32, NaN 0x7F/0xFF -> 0.0).
+// Normal (e >= 1): sign | ((mag << 7) + 0x2000).
+// Subnormal/zero (e == 0): ((0x2400 | (mag << 7)) - 2^-6) | sign (normal FP16, FTZ-safe).
+ESIMD_INLINE esimd::simd<sycl::half, 32> decode_fp8_e4m3_32(esimd::simd<uint8_t, 32> raw) {
+  esimd::simd<uint16_t, 32> u = raw;
+  esimd::simd<uint16_t, 32> sign = (u & uint16_t(0x0080u)) << 8;
+  esimd::simd<uint16_t, 32> mag = u & uint16_t(0x007Fu);
+  esimd::simd<uint16_t, 32> sh = mag << 7;
+  esimd::simd<uint16_t, 32> norm_bits = sign | (sh + uint16_t(0x2000u));
+  esimd::simd<sycl::half, 32> res = norm_bits.bit_cast_view<sycl::half>();
+  esimd::simd<uint16_t, 32> sub_biased = sh | uint16_t(0x2400u);
+  esimd::simd<sycl::half, 32> sub_mag =
+      sub_biased.bit_cast_view<sycl::half>() - sycl::half(1.0f / 64.0f);
+  esimd::simd<uint16_t, 32> sub_bits = sub_mag.bit_cast_view<uint16_t>() | sign;
+  res.merge(sub_bits.bit_cast_view<sycl::half>(), mag < uint16_t(8u));
+  res.merge(sycl::half(0.0f), mag == uint16_t(0x007Fu));
   return res;
+}
+
+// Extract two stride-4 FP8 lanes (b0, b1) from 16 u32 words into a packed SIMD32 byte vector.
+ESIMD_INLINE esimd::simd<uint8_t, 32> extract_fp8_pair(esimd::simd<uint32_t, 16> w16, int b0,
+                                                       int b1) {
+  auto pb = w16.bit_cast_view<uint8_t>();
+  esimd::simd<uint8_t, 32> pair;
+  pair.select<16, 1>(0) = pb.select<16, 4>(b0);
+  pair.select<16, 1>(16) = pb.select<16, 4>(b1);
+  return pair;
 }
 
 // Pack 2 SIMD16 FP16 vectors into one VNNI-2 depth slice for B0 (N 0..7) and B1 (N 8..15).
@@ -77,24 +100,27 @@ struct MxFp8G32Policy {
   ESIMD_INLINE static esimd::simd<float, 16> kgroup_dot16(const sycl::half* x_ptr,
                                                           const uint32_t* w_ptr,
                                                           const uint8_t* s_ptr) {
-    const auto sf = fp4::decode_ue8m0_to_f32(esimd::block_load<uint8_t, 16>(s_ptr, kScale16Props));
+    auto w64_0 = esimd::block_load<uint32_t, 64>(w_ptr, kWeightProps);
+    auto w64_1 = esimd::block_load<uint32_t, 64>(w_ptr + 64, kWeightProps);
     const esimd::simd<float, 32> xf = esimd::block_load<sycl::half, 32>(x_ptr, kActProps);
-    esimd::simd<float, 16> grp_acc = 0.0f;
+    const auto sf = fp4::decode_ue8m0_to_f32(esimd::block_load<uint8_t, 16>(s_ptr, kScale16Props));
+    esimd::simd<float, 16> acc0 = 0.0f, acc1 = 0.0f;
 #pragma unroll
     for (int hb = 0; hb < 2; ++hb) {
-      auto w64 = esimd::block_load<uint32_t, 64>(w_ptr + hb * 64, kWeightProps);
+      auto& w64 = (hb == 0) ? w64_0 : w64_1;
 #pragma unroll
       for (int sub = 0; sub < 4; ++sub) {
-        auto pb = w64.select<16, 1>(sub * 16).bit_cast_view<uint8_t>();
+        const esimd::simd<uint32_t, 16> w16 = w64.select<16, 1>(sub * 16);
         const int xb = hb * 16 + sub * 4;
-#pragma unroll
-        for (int b = 0; b < 4; ++b) {
-          const esimd::simd<float, 16> wf = decode_fp8_e4m3_clean(pb.select<16, 4>(b));
-          grp_acc += wf * static_cast<float>(xf[xb + b]);
-        }
+        auto h01 = decode_fp8_e4m3_32(extract_fp8_pair(w16, 0, 1));
+        acc0 += esimd::simd<float, 16>(h01.select<16, 1>(0)) * static_cast<float>(xf[xb + 0]);
+        acc1 += esimd::simd<float, 16>(h01.select<16, 1>(16)) * static_cast<float>(xf[xb + 1]);
+        auto h23 = decode_fp8_e4m3_32(extract_fp8_pair(w16, 2, 3));
+        acc0 += esimd::simd<float, 16>(h23.select<16, 1>(0)) * static_cast<float>(xf[xb + 2]);
+        acc1 += esimd::simd<float, 16>(h23.select<16, 1>(16)) * static_cast<float>(xf[xb + 3]);
       }
     }
-    return grp_acc * sf;
+    return (acc0 + acc1) * sf;
   }
 
   ESIMD_INLINE static void unpack_k16_to_vnni(esimd::simd<uint32_t, 64> w64,
@@ -103,11 +129,11 @@ struct MxFp8G32Policy {
     esimd::simd<uint32_t, 64> B0_u32, B1_u32;
 #pragma unroll
     for (int sub = 0; sub < 4; ++sub) {
-      auto pb = w64.select<16, 1>(sub * 16).bit_cast_view<uint8_t>();
-      pack_vnni_depth(decode_fp8_e4m3_clean(pb.select<16, 4>(0)),
-                      decode_fp8_e4m3_clean(pb.select<16, 4>(1)), sub * 2, B0_u32, B1_u32);
-      pack_vnni_depth(decode_fp8_e4m3_clean(pb.select<16, 4>(2)),
-                      decode_fp8_e4m3_clean(pb.select<16, 4>(3)), sub * 2 + 1, B0_u32, B1_u32);
+      const esimd::simd<uint32_t, 16> w16 = w64.select<16, 1>(sub * 16);
+      auto h01 = decode_fp8_e4m3_32(extract_fp8_pair(w16, 0, 1));
+      pack_vnni_depth(h01.select<16, 1>(0), h01.select<16, 1>(16), sub * 2, B0_u32, B1_u32);
+      auto h23 = decode_fp8_e4m3_32(extract_fp8_pair(w16, 2, 3));
+      pack_vnni_depth(h23.select<16, 1>(0), h23.select<16, 1>(16), sub * 2 + 1, B0_u32, B1_u32);
     }
     B0 = B0_u32.bit_cast_view<sycl::half>();
     B1 = B1_u32.bit_cast_view<sycl::half>();
@@ -132,6 +158,44 @@ struct MxFp8G32Policy {
     for (int r = 0; r < MB; ++r) {
       C0.template select<8, 1>(r * 8) += tmp0.template select<8, 1>(r * 8) * sf0;
       C1.template select<8, 1>(r * 8) += tmp1.template select<8, 1>(r * 8) * sf1;
+    }
+  }
+};
+
+// Trait plugging MXFP8_G32 directly into the double-buffered 128x128 GM-swizzled SLM XMX prefill.
+struct MxFp8PrefillSlmTrait {
+  static constexpr size_t kU32PerGroup = 128u;
+  static constexpr size_t kSubU32 = 32u;
+  static constexpr size_t kStepU32 = 128u;
+  static constexpr size_t kScaleHalvesPerGroup = 16u;
+  using PackVec = esimd::simd<uint32_t, 32>;
+  using ScaleVec = esimd::simd<float, 16>;
+
+  ESIMD_INLINE static PackVec load_pack(const uint32_t* ptr) {
+    return esimd::block_load<uint32_t, 32>(ptr, kWeightProps);
+  }
+  ESIMD_INLINE static ScaleVec load_scale(const uint8_t* scales, size_t u_s_base, uint32_t step) {
+    return fp4::decode_ue8m0_to_f32(esimd::block_load<uint8_t, 16>(
+        scales + u_s_base + static_cast<size_t>(step) * 16u, kScale16Props));
+  }
+  ESIMD_INLINE static void unpack_vnni(PackVec p32, const ScaleVec& sf,
+                                       esimd::simd<uint32_t, 32>& b0_h,
+                                       esimd::simd<uint32_t, 32>& b1_h) {
+    auto pack_scaled_pair = [&](esimd::simd<sycl::half, 32> h_pair, int depth) XEDEEK_ESIMD_LAMBDA {
+      esimd::simd<sycl::half, 16> s0 = esimd::simd<float, 16>(h_pair.select<16, 1>(0)) * sf;
+      esimd::simd<sycl::half, 16> s1 = esimd::simd<float, 16>(h_pair.select<16, 1>(16)) * sf;
+      auto u0 = s0.bit_cast_view<uint16_t>();
+      auto u1 = s1.bit_cast_view<uint16_t>();
+      b0_h.select<8, 1>(depth * 8) = esimd::simd<uint32_t, 8>(u0.select<8, 1>(0)) |
+                                     (esimd::simd<uint32_t, 8>(u1.select<8, 1>(0)) << 16);
+      b1_h.select<8, 1>(depth * 8) = esimd::simd<uint32_t, 8>(u0.select<8, 1>(8)) |
+                                     (esimd::simd<uint32_t, 8>(u1.select<8, 1>(8)) << 16);
+    };
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+      const esimd::simd<uint32_t, 16> w16 = p32.select<16, 1>(sub * 16);
+      pack_scaled_pair(decode_fp8_e4m3_32(extract_fp8_pair(w16, 0, 1)), sub * 2);
+      pack_scaled_pair(decode_fp8_e4m3_32(extract_fp8_pair(w16, 2, 3)), sub * 2 + 1);
     }
   }
 };
@@ -525,6 +589,98 @@ ESIMD_INLINE void dense_dpas_prefill_body(sycl::nd_item<2> item,
       store_dense_tile16(moe_detail::join_dpas_row16(C0, C1, r), bias_p, res_p, p.y,
                          static_cast<size_t>(m_base + r) * p.n, static_cast<size_t>(nt) * kTileN,
                          p.flags);
+    }
+  }
+}
+
+ESIMD_INLINE void dense_dpas_prefill_128x128_mxfp8(sycl::nd_item<1> item,
+                                                   const ::xedeek::DenseQuantLinearParams& p) {
+  const int num_m_wgs = (p.m + 127) / 128;
+  const int num_n_wgs = (p.num_n_tiles + 7) / 8;
+  const auto* bias_p = static_cast<const sycl::half*>(p.bias);
+  const auto* res_p = static_cast<const sycl::half*>(p.residual_add);
+  esimd_quant::dpas_prefill_slm_128x128_kernel<MxFp8PrefillSlmTrait>(
+      item, num_m_wgs, num_n_wgs, p.num_n_tiles, p.m, p.k, p.num_k_groups, p.num_k_groups,
+      static_cast<const sycl::half*>(p.x), p.qweight, static_cast<const uint8_t*>(p.scales),
+      [&](int row, int my_nt, esimd::simd<float, 16> sum) XEDEEK_ESIMD_LAMBDA {
+        store_dense_tile16(sum, bias_p, res_p, p.y, static_cast<size_t>(row) * p.n,
+                           static_cast<size_t>(my_nt) * 16u, p.flags);
+      });
+}
+
+template <typename Policy>
+ESIMD_INLINE void dense_gate_up_dpas_body(sycl::nd_item<2> item,
+                                          const ::xedeek::DenseQuantLinearParams& p) {
+  constexpr int kTileN = 16;
+  constexpr int kGroupsPerStage = (Policy::kGroupSize == 32) ? 4 : 1;
+  constexpr uint32_t kStageSlmBytes =
+      static_cast<uint32_t>(kGroupsPerStage) * Policy::kPrefillSlmBytes;
+  esimd::slm_init<kStageSlmBytes>();
+
+  const int m_base = static_cast<int>(item.get_group(0)) * 8;
+  const int lid = static_cast<int>(item.get_local_id(1));
+  const int nt = static_cast<int>(item.get_group(1)) * kTileN + lid;
+  const bool valid_nt = (nt < p.num_n_tiles);
+  const int row_in_blk = m_base + (lid >> 1);
+  const int a_row_clamped = (row_in_blk < p.m) ? row_in_blk : (p.m - 1);
+  const size_t safe_nt = static_cast<size_t>(valid_nt ? nt : 0);
+  const size_t w_base = safe_nt * p.num_k_groups * Policy::kU32PerBlk;
+  const size_t s_base = safe_nt * p.num_k_groups * Policy::kScalesPerBlk;
+  const auto* x_p = static_cast<const sycl::half*>(p.x);
+  const auto* gs_p = static_cast<const uint8_t*>(p.scales);
+  const auto* us_p = static_cast<const uint8_t*>(p.up_scales);
+
+  esimd::simd<float, 64> G0 = 0.0f, G1 = 0.0f, U0 = 0.0f, U1 = 0.0f;
+#pragma nounroll
+  for (int kg0 = 0; kg0 < p.num_k_groups; kg0 += kGroupsPerStage) {
+    const int rem = p.num_k_groups - kg0;
+    const int stage_g = (rem < kGroupsPerStage) ? rem : kGroupsPerStage;
+    if constexpr (kGroupsPerStage == 4) {
+      const int a_row_rel = lid >> 1;
+      const int half_idx = lid & 1;
+#pragma unroll
+      for (int g = 0; g < 4; ++g) {
+        if (g < stage_g) {
+          const sycl::half* rp =
+              x_p + static_cast<size_t>(a_row_clamped) * p.k + static_cast<size_t>(kg0 + g) * 32u;
+          auto a16 = esimd::block_load<sycl::half, 16>(rp + half_idx * 16, kActProps);
+          esimd::slm_block_store<sycl::half, 16>(
+              static_cast<uint32_t>(g) * 512u +
+                  static_cast<uint32_t>((half_idx * 8 + a_row_rel) * 32),
+              a16);
+        }
+      }
+    } else {
+      slm_stage_a_8xk<Policy::kGroupSize>(x_p, a_row_clamped, p.k, kg0, lid);
+    }
+    esimd::barrier();
+    if (valid_nt) {
+      for (int g = 0; g < stage_g; ++g) {
+        const uint32_t slm_g_off = static_cast<uint32_t>(g) * Policy::kPrefillSlmBytes;
+        auto load_a = [slm_g_off](int step) XEDEEK_ESIMD_LAMBDA {
+          return esimd::slm_block_load<sycl::half, 128>(slm_g_off +
+                                                        static_cast<uint32_t>(step) * 256u);
+        };
+        const size_t w_off = w_base + static_cast<size_t>(kg0 + g) * Policy::kU32PerBlk;
+        const size_t s_off = s_base + static_cast<size_t>(kg0 + g) * Policy::kScalesPerBlk;
+        Policy::template dpas_kgroup_accum<8>(p.qweight + w_off, gs_p + s_off, load_a, G0, G1);
+        Policy::template dpas_kgroup_accum<8>(p.up_qweight + w_off, us_p + s_off, load_a, U0, U1);
+      }
+    }
+    esimd::barrier();
+  }
+
+  if (valid_nt) {
+    const int valid_m = ((p.m - m_base) < 8) ? (p.m - m_base) : 8;
+    for (int r = 0; r < valid_m; ++r) {
+      const auto gv = moe_detail::join_dpas_row16(G0, G1, r);
+      const auto uv = moe_detail::join_dpas_row16(U0, U1, r);
+      const auto gc = esimd::min(esimd::max(gv, -60.0f), 60.0f);
+      const auto y = (gv / (1.0f + esimd::exp(-gc))) * uv;
+      esimd::block_store<sycl::half, kTileN>(static_cast<sycl::half*>(p.y) +
+                                                 static_cast<size_t>(m_base + r) * p.n +
+                                                 static_cast<size_t>(nt) * kTileN,
+                                             esimd::simd<sycl::half, kTileN>(y), kStoreProps);
     }
   }
 }

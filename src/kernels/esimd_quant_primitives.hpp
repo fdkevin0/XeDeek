@@ -357,12 +357,12 @@ struct W4G32AsymPrefillSlmTrait {
   }
 };
 
-template <typename Trait, typename EmitRowFn>
+template <typename Trait, typename EmitRowFn, typename ScaleElem = sycl::half>
 ESIMD_INLINE void dpas_prefill_slm_128x128_kernel(sycl::nd_item<1> item, int num_m_wgs,
                                                   int num_n_wgs, int num_n_tiles, int m, int k_dim,
                                                   int num_k_groups, int total_chunks,
                                                   const sycl::half* x, const uint32_t* qweight,
-                                                  const sycl::half* scales, EmitRowFn&& emit_row) {
+                                                  const ScaleElem* scales, EmitRowFn&& emit_row) {
   namespace xmx = sycl::ext::intel::esimd::xmx;
   constexpr int kBM = 128, kBNTiles = 8, kGM = 8;
   constexpr uint32_t kASlmBytes = kBM * 32u * sizeof(sycl::half);
