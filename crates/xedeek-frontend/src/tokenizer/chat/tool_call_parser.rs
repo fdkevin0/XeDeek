@@ -132,8 +132,40 @@ impl ToolCallParser {
         Some(self.call(name, Value::Object(args).to_string()))
     }
 
+    /// Parses attribute-based XML tool calls (`<function name="fn"><param name="k">v</param></function>`),
+    /// unwrapping optional `<![CDATA[...]]>` blocks as emitted by MiniCPM5's chat template.
+    pub(super) fn attr_xml_call(&mut self, body: &str) -> Option<ParsedToolCall> {
+        let after_open = body.trim_start().strip_prefix("<function ").unwrap_or(body);
+        let (mut attrs, mut rest) = after_open.split_once('>')?;
+        let name = trim_ws(take_field(&mut attrs, "name=\"", "\"")?);
+        if name.is_empty() {
+            return None;
+        }
+        rest = rest.split_once("</function>").map_or(rest, |(s, _)| s);
+        let mut args = Map::new();
+        while let Some(mut pattrs) = take_field(&mut rest, "<param ", ">") {
+            let Some((raw_val, next)) = rest.split_once("</param>") else {
+                break;
+            };
+            rest = next;
+            let Some(key) = take_field(&mut pattrs, "name=\"", "\"") else {
+                continue;
+            };
+            let key = trim_ws(key);
+            if !key.is_empty() {
+                let value = raw_val
+                    .strip_prefix("<![CDATA[")
+                    .and_then(|s| s.strip_suffix("]]>"))
+                    .unwrap_or(raw_val);
+                args.insert(key.to_owned(), parse_param_value(value));
+            }
+        }
+        Some(self.call(name, Value::Object(args).to_string()))
+    }
+
     pub(super) fn chatml_call(&mut self, body: &str) -> Option<ParsedToolCall> {
         self.xml_call(body)
+            .or_else(|| self.attr_xml_call(body))
             .or_else(|| self.json_call(body, &["arguments"]))
             .or_else(|| self.glm_call(body))
     }

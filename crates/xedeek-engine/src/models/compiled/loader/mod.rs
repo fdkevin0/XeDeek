@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use xedeek_core::arch::{EngineRoute, ModelPlan, ResidualSpec};
 use xedeek_core::model_registry::WeightPrecision;
-use xedeek_core::rope::build_rope_cos_sin_f16_with_freqs;
+use xedeek_core::rope::{build_rope_cos_sin_f16_with_freqs, build_rope_cos_sin_f32_with_freqs};
 use xedeek_core::{MemoryClass, ModelConfig, TensorDType};
 use xedeek_gpu::{
     DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, KernelUnit, L0Context, L0Runtime,
@@ -83,22 +83,52 @@ fn validate_options(opts: &CompiledLoadOptions) -> Result<(), EngineError> {
     Ok(())
 }
 
+/// RoPE cos/sin table element precision expected by the target attention kernel ABI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RopeTablePrecision {
+    /// FP16 tables (`const sycl::half*`) consumed by `GQA-64` and `MLA` kernels.
+    F16,
+    /// FP32 tables (`const float*`) consumed by paged `GQA-128` and `GQA-256` kernels.
+    F32,
+}
+
+pub(super) fn build_rope_table_bytes(
+    cfg: &ModelConfig,
+    max_ctx: usize,
+    rot_dim: usize,
+    precision: RopeTablePrecision,
+) -> Result<(Vec<u8>, Vec<u8>), EngineError> {
+    let m = &cfg.mixer;
+    let out = match precision {
+        RopeTablePrecision::F16 => build_rope_cos_sin_f16_with_freqs(
+            max_ctx,
+            rot_dim,
+            cfg.rope_theta,
+            m.rope_yarn,
+            m.rope_llama3,
+            m.rope_freqs.as_deref(),
+        )?,
+        RopeTablePrecision::F32 => build_rope_cos_sin_f32_with_freqs(
+            max_ctx,
+            rot_dim,
+            cfg.rope_theta,
+            m.rope_yarn,
+            m.rope_llama3,
+            m.rope_freqs.as_deref(),
+        )?,
+    };
+    Ok(out)
+}
+
 pub(super) fn upload_rope_bufs(
     ctx: &L0Context,
     list: &mut ImmediateList,
     cfg: &ModelConfig,
     max_ctx: usize,
     rot_dim: usize,
+    precision: RopeTablePrecision,
 ) -> Result<Vec<DeviceBuffer>, EngineError> {
-    let m = &cfg.mixer;
-    let (rc, rs) = build_rope_cos_sin_f16_with_freqs(
-        max_ctx,
-        rot_dim,
-        cfg.rope_theta,
-        m.rope_yarn,
-        m.rope_llama3,
-        m.rope_freqs.as_deref(),
-    )?;
+    let (rc, rs) = build_rope_table_bytes(cfg, max_ctx, rot_dim, precision)?;
     Ok(vec![
         upload_buf(ctx, list, &rc)?,
         upload_buf(ctx, list, &rs)?,

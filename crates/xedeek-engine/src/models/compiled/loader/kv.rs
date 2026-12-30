@@ -38,7 +38,7 @@ use super::super::{
     TokenMixerWeights, WS_GDN, WS_GQA128_GATE, WS_GQA256_GATE, WS_MLP_UP, WS_MOE, WS_QKV_PLANAR,
     WS_ROUTER512,
 };
-use super::{upload_rope_bufs, BackendParts, LoadCtx};
+use super::{upload_rope_bufs, BackendParts, LoadCtx, RopeTablePrecision};
 
 pub(super) struct ProbedMoeLayout {
     pub(super) quants: (ExpertQuant, ExpertQuant),
@@ -604,6 +604,7 @@ pub(super) fn load_paged_parts(
         cfg,
         lc.max_ctx,
         super::super::paged_rotary_dim(cfg, meta.num_gdn_layers),
+        RopeTablePrecision::F32,
     )?;
     let nvfp4_seq = tp
         .need_nvfp4_seq

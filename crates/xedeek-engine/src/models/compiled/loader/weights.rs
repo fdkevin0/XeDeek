@@ -31,7 +31,10 @@ use super::super::{
     MoeLayerWeights, SeparateMlpWeights, TokenMixerWeights, COMPILED_HEAD_DIM_GQA64,
     GPT_OSS_SWIGLU_ALPHA, MLA_ROPE_DIM,
 };
-use super::{arena_parts, init_moe_exec, lin_bytes, upload_rope_bufs, BackendParts, LoadCtx};
+use super::{
+    arena_parts, init_moe_exec, lin_bytes, upload_rope_bufs, BackendParts, LoadCtx,
+    RopeTablePrecision,
+};
 
 pub(super) type MlaProbe = ((ExpertQuant, ExpertQuant), usize, Vec<KernelUnit>);
 
@@ -363,7 +366,14 @@ pub(super) fn load_std_parts(
     let (arena, nw, ls, _) = load_layers_two_pass(lc, list, (1, 1), |p, l| {
         load_std_layer(p, lc, (l, lc.sb.windows[l], pad_k, lens))
     })?;
-    let mut sbufs = upload_rope_bufs(lc.ctx, list, cfg, lc.max_ctx, COMPILED_HEAD_DIM_GQA64)?;
+    let mut sbufs = upload_rope_bufs(
+        lc.ctx,
+        list,
+        cfg,
+        lc.max_ctx,
+        COMPILED_HEAD_DIM_GQA64,
+        RopeTablePrecision::F16,
+    )?;
     let full_pt: Vec<i32> = (0..full_pages as i32).collect();
     sbufs.push(upload_buf(lc.ctx, list, cast_slice(&full_pt))?);
     let (nl, ne) = (cfg.num_hidden_layers as usize, cfg.moe.num_experts as usize);
@@ -459,7 +469,14 @@ pub(super) fn load_mla_parts(
     if need_f16 || lm_head.dtype() == TensorDType::F16 {
         catalog.hot_kernel(HotKernel::DenseF16)?;
     }
-    let sbufs = upload_rope_bufs(lc.ctx, list, cfg, lc.max_ctx, MLA_ROPE_DIM)?;
+    let sbufs = upload_rope_bufs(
+        lc.ctx,
+        list,
+        cfg,
+        lc.max_ctx,
+        MLA_ROPE_DIM,
+        RopeTablePrecision::F16,
+    )?;
     let dn_sk = i32::from((inter / 128).is_multiple_of(4)) * 4;
     let act = args!(MoeActivation::SwiGlu; gate_cap: 0.0, up_cap: 0.0);
     let mx = init_moe_exec(

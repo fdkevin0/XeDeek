@@ -229,7 +229,7 @@ fn build_gpt2_bpe_spec(
             "end_of_word_suffix": Value::Null,
             "fuse_unk": false,
             "byte_fallback": false,
-            "ignore_merges": gguf.kv_bool("tokenizer.ggml.ignore_merges").unwrap_or(pre == Some("qwen4")),
+            "ignore_merges": gguf.kv_bool("tokenizer.ggml.ignore_merges").unwrap_or(matches!(pre, Some("qwen4" | "minicpm5"))),
             "vocab": Value::Object(part.vocab_map),
             "merges": merges,
         }

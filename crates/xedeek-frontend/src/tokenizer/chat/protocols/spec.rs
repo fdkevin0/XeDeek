@@ -27,6 +27,7 @@ pub(super) enum EncodingSpec {
 pub(super) struct DelimitedStream {
     pub think: (&'static str, &'static str),
     pub tool: (&'static str, &'static str),
+    pub alt_tool: Option<(&'static str, &'static str)>,
     pub trim_newlines_after_think: bool,
     pub tool_reopens_next: bool,
     pub args_sep: Option<&'static str>,
@@ -116,6 +117,7 @@ const JINJA_SPEC: ChatProtocolSpec = ChatProtocolSpec {
     stream: StreamKind::Delimited(DelimitedStream {
         think: ("<think>", "</think>"),
         tool: ("<tool_call>", "</tool_call>"),
+        alt_tool: Some(("<function ", "</function>")),
         trim_newlines_after_think: true,
         tool_reopens_next: false,
         args_sep: None,
@@ -172,6 +174,7 @@ const MISTRAL5_SPEC: ChatProtocolSpec = ChatProtocolSpec {
     stream: StreamKind::Delimited(DelimitedStream {
         think: ("[THINK]", "[/THINK]"),
         tool: ("[TOOL_CALLS]", "[TOOL_CALLS]"),
+        alt_tool: None,
         trim_newlines_after_think: false,
         tool_reopens_next: true,
         args_sep: Some("[ARGS]"),

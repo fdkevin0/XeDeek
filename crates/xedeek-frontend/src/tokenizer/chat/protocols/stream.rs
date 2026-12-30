@@ -91,8 +91,17 @@ impl ChatStreamParser {
                 }
             }
             StreamKind::Delimited(d) if matches!(self.mode, StreamMode::ToolCall(_)) => {
-                self.mode = StreamMode::Content;
-                out.inline_call(None, &[d.tool.0]);
+                let StreamMode::ToolCall(open) =
+                    std::mem::replace(&mut self.mode, StreamMode::Content)
+                else {
+                    unreachable!()
+                };
+                let tag = if open.is_empty() {
+                    d.tool.0
+                } else {
+                    open.as_str()
+                };
+                out.inline_call(None, &[tag]);
             }
             StreamKind::Framed(FramedKind::Inkling)
                 if matches!(self.mode, StreamMode::ToolCall(_)) =>
@@ -146,7 +155,10 @@ impl ChatStreamParser {
         let thinking = self.mode == StreamMode::Thinking;
         let tags: &[&str] = match *self.stream {
             StreamKind::Delimited(d) if thinking => &[d.think.1],
-            StreamKind::Delimited(d) if self.parse_tools => &[d.think.0, d.tool.0],
+            StreamKind::Delimited(d) if self.parse_tools => match d.alt_tool {
+                Some((alt_open, _)) => &[d.think.0, d.tool.0, alt_open],
+                None => &[d.think.0, d.tool.0],
+            },
             StreamKind::Delimited(d) => &[d.think.0],
             StreamKind::Framed(FramedKind::Inkling) => &[INKLING_END_MSG],
             StreamKind::Framed(FramedKind::Harmony) => HARMONY_END_TAGS,
@@ -165,7 +177,7 @@ impl ChatStreamParser {
                 } else if t == d.think.1 {
                     close
                 } else {
-                    StreamMode::ToolCall(String::new())
+                    StreamMode::ToolCall(t.to_owned())
                 }
             }
             (StreamKind::Framed(_), Some(_)) => StreamMode::Idle,
@@ -235,8 +247,15 @@ impl ChatStreamParser {
     }
 
     fn step_tool_call(&mut self, out: &mut ChatStreamOutput, flush: bool) -> bool {
+        let delim = match (*self.stream, &self.mode) {
+            (StreamKind::Delimited(d), StreamMode::ToolCall(open)) => match d.alt_tool {
+                Some(alt) if open == alt.0 => Some((alt, true)),
+                _ => Some((d.tool, false)),
+            },
+            _ => None,
+        };
         let tags: &[&str] = match *self.stream {
-            StreamKind::Delimited(d) => &[d.tool.1],
+            StreamKind::Delimited(_) => &[delim.expect("delimited tool pair").0 .1],
             StreamKind::Framed(FramedKind::Inkling) => &[INKLING_END_MSG],
             StreamKind::Framed(FramedKind::Harmony) => HARMONY_END_TAGS,
             StreamKind::TokenAnchoredXml => return false,
@@ -251,10 +270,11 @@ impl ChatStreamParser {
             None if flush || self.buf.len() > self.max_tool_bytes => std::mem::take(&mut self.buf),
             None => return false,
         };
+        let is_alt = delim.is_some_and(|(_, alt)| alt);
         let next = match *self.stream {
             // In Mistral the delimiter also opens the next call.
-            StreamKind::Delimited(d) if d.tool_reopens_next && end.is_some() => {
-                StreamMode::ToolCall(String::new())
+            StreamKind::Delimited(d) if d.tool_reopens_next && end.is_some() && !is_alt => {
+                StreamMode::ToolCall(d.tool.0.to_owned())
             }
             StreamKind::Delimited(_) => StreamMode::Content,
             _ => StreamMode::Idle,
@@ -270,10 +290,19 @@ impl ChatStreamParser {
                     .and_then(|(n, args)| self.calls.mistral_call(n, args));
                 out.inline_call(call, &[d.tool.0, &body]);
             }
-            (StreamKind::Delimited(d), true) => {
-                out.inline_call(self.calls.chatml_call(&body), &[d.tool.0, &body, d.tool.1]);
+            (StreamKind::Delimited(_), true) => {
+                let (pair, alt) = delim.expect("delimited tool pair");
+                let call = if alt {
+                    self.calls.attr_xml_call(&body)
+                } else {
+                    self.calls.chatml_call(&body)
+                };
+                out.inline_call(call, &[pair.0, &body, pair.1]);
             }
-            (StreamKind::Delimited(d), false) => out.inline_call(None, &[d.tool.0, &body]),
+            (StreamKind::Delimited(_), false) => {
+                let (pair, _) = delim.expect("delimited tool pair");
+                out.inline_call(None, &[pair.0, &body]);
+            }
             (StreamKind::Framed(FramedKind::Harmony), closed) if flush || closed => {
                 out.tool_calls.push(self.calls.named_call(&name, &body));
             }
@@ -306,5 +335,24 @@ mod tests {
         let o_next = capped.push("<tool_call>{\"name\":\"ok\",\"arguments\":{}}</tool_call>");
         assert_eq!(o_next.tool_calls.len(), 1);
         assert_eq!(o_next.tool_calls[0].name, "ok");
+    }
+
+    #[test]
+    fn jinja_stream_parser_extracts_minicpm5_attr_xml_tool_calls() {
+        let mut p = ChatStreamParser::new(ChatProtocol::Jinja, true, true).with_id_prefix("cpm");
+        let o1 = p.push("plan</think>\n\n<function name=\"get_vault_passcode\"><param ");
+        assert_eq!(o1.reasoning, "plan");
+        assert_eq!(o1.content, "");
+        assert_eq!(o1.tool_calls, []);
+        let o2 = p.push("name=\"sector\">7</param><param name=\"note\"><![CDATA[a < b & c]]></param></function> done");
+        let o3 = p.flush();
+        assert_eq!(o2.tool_calls.len(), 1);
+        assert_eq!(o2.tool_calls[0].id, "cpm_1");
+        assert_eq!(o2.tool_calls[0].name, "get_vault_passcode");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&o2.tool_calls[0].arguments).unwrap(),
+            serde_json::json!({"sector": 7, "note": "a < b & c"})
+        );
+        assert_eq!(format!("{}{}", o2.content, o3.content), " done");
     }
 }

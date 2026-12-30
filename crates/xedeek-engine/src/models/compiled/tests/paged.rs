@@ -1259,3 +1259,25 @@ fn compiled_minicpm5_gated_gqa128_noaux_tc_and_shared_expert_offline_abi() {
     .unwrap();
     assert_eq!(b.hot_cap, 160);
 }
+
+#[test]
+fn paged_rope_table_uses_f32_bytes_matching_kernel_abi() {
+    use super::super::loader::{build_rope_table_bytes, RopeTablePrecision};
+    let mut cfg = base_cfg(ModelFamily::HybridMoe, [2, 2048, 8192, 32, 2, 128, 16_384]);
+    cfg.rope_theta = 5_000_000.0;
+    let rot_dim = paged_rotary_dim(&cfg, 0);
+    assert_eq!(rot_dim, 128);
+    let (cos_f32, sin_f32) =
+        build_rope_table_bytes(&cfg, 16_384, rot_dim, RopeTablePrecision::F32).unwrap();
+    let (cos_f16, sin_f16) =
+        build_rope_table_bytes(&cfg, 16_384, rot_dim, RopeTablePrecision::F16).unwrap();
+    // Paged GQA-128/256 kernels read `const float* rope_cos/rope_sin` (4 B/elem = 4 MiB at 16K).
+    assert_eq!(cos_f32.len(), 16_384 * 64 * 4);
+    assert_eq!(sin_f32.len(), 16_384 * 64 * 4);
+    assert_eq!(cos_f16.len(), 16_384 * 64 * 2);
+    assert_eq!(sin_f16.len(), 16_384 * 64 * 2);
+    let c0 = f32::from_le_bytes(cos_f32[0..4].try_into().unwrap());
+    let s0 = f32::from_le_bytes(sin_f32[0..4].try_into().unwrap());
+    assert!((c0 - 1.0).abs() < 1e-6);
+    assert!(s0.abs() < 1e-6);
+}
