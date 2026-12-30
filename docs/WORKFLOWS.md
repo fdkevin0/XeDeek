@@ -8,17 +8,18 @@ Relative path order: `XEDEEK_MODELS_DIR` → `daemon.json.models_dir` → `$XDG_
 
 ## Weight precision
 
-Omitting `weight_precision` selects `native` (`auto` and `f16` also alias to `native`). XeDeek repacks supported prequantized projections without requantizing and runs remaining floating projections (including BF16) in FP16 using the updated kernel pack. Pass `--weight-precision` to `use` (with optional `--save` to persist in [models.json](../examples/models.json.example)) or `bench`. KV cache (`kv_quant`) and PLE table storage (`ple_quant`) are independent; prefix caches distinguish weight policies.
+Omitting `weight_precision` selects `auto`. Under `auto`, prequantized weights run native straight-through, floating projections stay FP16 where supported natively, and families or checkpoints requiring online quantization (e.g., `NemoChonk`, `gpt-oss`, `MLA`, `Inkling`, or floating GGUF projections) visibly disclose `[online RTN: ...]` in startup logs and `xedeek status`. Selecting `native` (`f16` alias) enforces strict "What You Load Is What You Run" with zero silent lossy integer quantization, rejecting checkpoints that would require online RTN. Pass `--weight-precision` (`auto`, `native`, `q8`, `w4`, `w4-conservative`) to `use` (with optional `--save` to persist in [models.json](../examples/models.json.example)) or `bench`. Legacy `dense_quant` entries in `models.json` are migrated to `weight_precision` on load and stripped on save. KV cache (`kv_quant`: `q8`/`q4`/`k8v4`) and PLE table storage (`ple_quant`) are independent; prefix caches distinguish weight policies.
 
 | Backend | Supported policies | Notes |
 | --- | --- | --- |
-| Qwen3 dense and compatible GQA-128 | `native`, `q8`, `w4` | Integer profiles use a Q8 output head. |
-| Qwen3.5 dense GDN | `native`, `w4` | `w4` includes the output head. |
-| Qwen3 hybrid MoE, Qwen4 and Flash-Next | `native`, `w4` | `native` requires packed routed experts; `w4` uses Q8 floating head and DHC. |
-| GPT-OSS, NemoChonk and MLA | `q8` | Explicit `q8` required. |
-| Inkling | `w4` | Explicit `w4` required. |
+| Qwen3 dense and compatible GQA-128 | `auto`, `native`, `q8`, `w4` | Integer profiles use a Q8 output head; `native` rejects floating QKV-bias and float GGUF RTN. |
+| Qwen3.5 dense GDN | `auto`, `native`, `w4` | `w4` includes the output head. |
+| Qwen3 hybrid MoE, Qwen4 and Flash-Next | `auto`, `native`, `w4` | `auto`/`native` keep floating DHC/PLE/head in FP16; `native` requires packed routed experts. |
+| NemoChonk (WideResidual) | `auto`, `q8`, `w4`, `w4-conservative` | `auto`/`q8` quantize BF16 dense to Q8 (`[online RTN]`); `w4-conservative` keeps gating/bottleneck/indexer in Q8. |
+| GPT-OSS and MLA | `auto`, `q8` | Discloses `[online RTN]` when floating projections or MLA `W_uk_T` are quantized. |
+| Inkling | `auto`, `w4` | Discloses `[online RTN: BF16 -> W4A16_G128]`. |
 
-Unsupported policies are rejected at load time. DFlash2, EAGLE-3 and Qwen4 MTP require explicit `weight_precision: w4`; automatic draft activation is disabled under `native` (remove `spec_enabled: true` or pass `--no-spec` to run the target alone).
+Unsupported policies are rejected at load time. DFlash2, EAGLE-3 and Qwen4 MTP require explicit `weight_precision: w4` (or `w4-conservative`); automatic draft activation is disabled under `auto` and `native` (remove `spec_enabled: true` or pass `--no-spec` to run the target alone).
 
 ```bash
 xedeek use qwen4-35b-a3b --weight-precision w4 --spec --save

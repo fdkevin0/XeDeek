@@ -6,14 +6,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use half::{bf16, f16};
 use xedeek_core::arch::{ChannelMixerSpec, EngineRoute, ModelPlan, TokenMixerSpec};
+use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::quant::q8::quantize_pack_q8_g128;
 use xedeek_core::quant::w4a16::{
     dequantize_unpack_w4a16_g128, quantize_pack_w4a16_g128, ref_gemm_w4a16_g128,
 };
 use xedeek_core::{
-    DenseQuantMode, ModelConfig, ModelFamily, NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind,
-    NemoChonkMixerKind,
+    ModelConfig, ModelFamily, NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind,
 };
 use xedeek_gpu::{ComputeSink, DeviceArena};
 use xedeek_runtime::api::StopTokens;
@@ -40,8 +40,9 @@ use super::super::budget::plan_wide_res_vram_budget;
 use super::super::exec::execute_program;
 use super::super::loader::build_compiled_state_layout;
 use super::super::loader::wide_res::{
-    cold_load_worker_count, dense_proj_quant, estimate_dense_bytes, pack_bf16_parts_q8_parallel,
-    pack_bf16_parts_w4a16_parallel, run_bounded_pipeline, WideDenseRole,
+    cold_load_worker_count, dense_proj_quant, estimate_dense_bytes,
+    format_wide_res_weight_precision, pack_bf16_parts_q8_parallel, pack_bf16_parts_w4a16_parallel,
+    run_bounded_pipeline, ProjectionSensitivityRole,
 };
 use super::super::ops::dsa::{resolve_dsa_ik_state, run_dsa_mixer_sink, DsaExecEnv};
 use super::super::ops::ffn::{
@@ -62,10 +63,10 @@ fn conn(w: &mut Bump) -> WideResConn {
     }
 }
 
-fn build_dsa_weights(w: &mut Bump, d: &NemoChonkDims, dq: DenseQuantMode) -> DsaLayerWeights {
-    use WideDenseRole::{Indexer, LargeMatmul};
+fn build_dsa_weights(w: &mut Bump, d: &NemoChonkDims, wp: WeightPrecision) -> DsaLayerWeights {
+    use ProjectionSensitivityRole::{Indexer, LargeMatmul};
     let qd = d.n_heads * d.head_dim;
-    let q = |role, r, c| dense_proj_quant(dq, role, r, c);
+    let q = |role, r, c| dense_proj_quant(wp, role, r, c);
     DsaLayerWeights {
         wqkv: w.lin(
             q(LargeMatmul, qd + 2 * d.head_dim, d.dim),
@@ -94,12 +95,12 @@ fn build_dsa_weights(w: &mut Bump, d: &NemoChonkDims, dq: DenseQuantMode) -> Dsa
 fn build_latent_moe_weights(
     w: &mut Bump,
     d: &NemoChonkDims,
-    dq: DenseQuantMode,
+    wp: WeightPrecision,
     moe_layer_idx: Option<usize>,
 ) -> LatentMoeWeights {
-    use WideDenseRole::{LargeMatmul, SensitiveGating};
+    use ProjectionSensitivityRole::{LargeMatmul, SensitiveGating};
     let eq = (ExpertQuant::Mxfp4G32, ExpertQuant::Mxfp4G32);
-    let q = |role, r, c| dense_proj_quant(dq, role, r, c);
+    let q = |role, r, c| dense_proj_quant(wp, role, r, c);
     LatentMoeWeights {
         moe_layer_idx,
         shortcut_read_w: w.s(),
@@ -119,13 +120,13 @@ fn build_wide_blocks(
     w: &mut Bump,
     plan: &ModelPlan,
     d: &NemoChonkDims,
-    dq: DenseQuantMode,
+    dq: WeightPrecision,
 ) -> (
     Vec<DevSlice>,
     Vec<[WideResConn; 2]>,
     Vec<CompiledLayerWeights>,
 ) {
-    use WideDenseRole::{LargeMatmul, SensitiveGating};
+    use ProjectionSensitivityRole::{LargeMatmul, SensitiveGating};
     let (mut nw, mut conns, mut layers, mut mi) = (
         Vec::with_capacity(plan.layers.len() * 2 + 1),
         Vec::with_capacity(plan.layers.len()),
@@ -229,13 +230,13 @@ impl CompiledWideResHarness {
     }
 
     fn open_with(chunk_m: usize, num_experts: u32, top_k: u32, has_mtp: bool) -> Self {
-        Self::open_with_ctx_and_dense_quant(
+        Self::open_with_ctx_and_precision(
             256,
             chunk_m,
             num_experts,
             top_k,
             has_mtp,
-            DenseQuantMode::Q8_0,
+            WeightPrecision::Q8,
         )
     }
 
@@ -246,33 +247,40 @@ impl CompiledWideResHarness {
         top_k: u32,
         has_mtp: bool,
     ) -> Self {
-        Self::open_with_ctx_and_dense_quant(
+        Self::open_with_ctx_and_precision(
             max_ctx,
             chunk_m,
             num_experts,
             top_k,
             has_mtp,
-            DenseQuantMode::Q8_0,
+            WeightPrecision::Q8,
         )
     }
 
-    fn open_with_dense_quant(
+    fn open_with_precision(
         chunk_m: usize,
         num_experts: u32,
         top_k: u32,
         has_mtp: bool,
-        dense_quant: DenseQuantMode,
+        weight_precision: WeightPrecision,
     ) -> Self {
-        Self::open_with_ctx_and_dense_quant(256, chunk_m, num_experts, top_k, has_mtp, dense_quant)
+        Self::open_with_ctx_and_precision(
+            256,
+            chunk_m,
+            num_experts,
+            top_k,
+            has_mtp,
+            weight_precision,
+        )
     }
 
-    fn open_with_ctx_and_dense_quant(
+    fn open_with_ctx_and_precision(
         max_ctx: usize,
         chunk_m: usize,
         num_experts: u32,
         top_k: u32,
         has_mtp: bool,
-        dense_quant: DenseQuantMode,
+        weight_precision: WeightPrecision,
     ) -> Self {
         let mut env = SyntheticModelHarness::open();
         let mut nc = NemoChonkConfig {
@@ -329,11 +337,11 @@ impl CompiledWideResHarness {
         let mut w = env.weights();
         let wide_readout_w = w.s();
         let (norm_weights, wide_conns, layers) =
-            build_wide_blocks(&mut w, &plan, &dims, dense_quant);
+            build_wide_blocks(&mut w, &plan, &dims, weight_precision);
         let mtp_weights = has_mtp.then(|| {
             let lq = dense_proj_quant(
-                dense_quant,
-                WideDenseRole::SensitiveGating,
+                weight_precision,
+                ProjectionSensitivityRole::SensitiveGating,
                 dims.dim,
                 dims.dim,
             );
@@ -344,9 +352,9 @@ impl CompiledWideResHarness {
                 linear_h: w.lin(lq, dims.dim, dims.dim),
                 out_norm: w.s(),
                 attn_norm: w.s(),
-                dsa: build_dsa_weights(&mut w, &dims, dense_quant),
+                dsa: build_dsa_weights(&mut w, &dims, weight_precision),
                 ffn_norm: w.s(),
-                moe: build_latent_moe_weights(&mut w, &dims, dense_quant, None),
+                moe: build_latent_moe_weights(&mut w, &dims, weight_precision, None),
             }
         });
         Self {
@@ -647,13 +655,8 @@ fn nemochonk_95b_prefill_m64_decode_m1_mtp_verify_bounds_and_strict_sink() {
 
 #[test]
 fn nemochonk_w4a16_dense_modes_mtp_and_strict_boundaries() {
-    let mut h_full = CompiledWideResHarness::open_with_dense_quant(
-        128,
-        512,
-        16,
-        true,
-        DenseQuantMode::W4A16G128,
-    );
+    let mut h_full =
+        CompiledWideResHarness::open_with_precision(128, 512, 16, true, WeightPrecision::W4);
     check_run!(
         h_full.env,
         h_full.run(64, 0),
@@ -698,12 +701,12 @@ fn nemochonk_w4a16_dense_modes_mtp_and_strict_boundaries() {
         ""
     );
 
-    let mut h_cons = CompiledWideResHarness::open_with_dense_quant(
+    let mut h_cons = CompiledWideResHarness::open_with_precision(
         64,
         16,
         4,
         true,
-        DenseQuantMode::W4A16G128Conservative,
+        WeightPrecision::W4Conservative,
     );
     check_run!(
         h_cons.env,
@@ -1233,14 +1236,14 @@ fn check_nvme_prefix_roundtrip_and_rejection() {
         kv_quant: KvQuantMode::Q8_0,
     };
     let (fp, fp_other, fp_w4, fp_cons) = (
-        nemochonk_nvme_fingerprint("sha256-model-a", &dims, DenseQuantMode::Q8_0),
-        nemochonk_nvme_fingerprint("sha256-model-b", &dims, DenseQuantMode::Q8_0),
-        nemochonk_nvme_fingerprint("sha256-model-a", &dims, DenseQuantMode::W4A16G128),
-        nemochonk_nvme_fingerprint(
-            "sha256-model-a",
-            &dims,
-            DenseQuantMode::W4A16G128Conservative,
-        ),
+        nemochonk_nvme_fingerprint("sha256-model-a", &dims, WeightPrecision::Q8),
+        nemochonk_nvme_fingerprint("sha256-model-b", &dims, WeightPrecision::Q8),
+        nemochonk_nvme_fingerprint("sha256-model-a", &dims, WeightPrecision::W4),
+        nemochonk_nvme_fingerprint("sha256-model-a", &dims, WeightPrecision::W4Conservative),
+    );
+    assert_eq!(
+        fp,
+        nemochonk_nvme_fingerprint("sha256-model-a", &dims, WeightPrecision::Auto)
     );
     assert_ne!(fp, fp_w4);
     assert_ne!(fp, fp_cons);
@@ -1254,7 +1257,7 @@ fn check_nvme_prefix_roundtrip_and_rejection() {
                 kv_quant: KvQuantMode::K8V4,
                 ..dims
             },
-            DenseQuantMode::Q8_0,
+            WeightPrecision::Q8,
         )
     );
     let (sess_a, sess_b, sess_t): (Vec<i32>, Vec<i32>, Vec<i32>) = (
@@ -1482,8 +1485,8 @@ fn estimate_dense_bytes_increases_with_mtp() {
     let (cfg_no, dims_no) = test_wide_dims(false);
     let (cfg_yes, dims_yes) = test_wide_dims(true);
     let (b_no, b_yes) = (
-        estimate_dense_bytes(&cfg_no, &dims_no, DenseQuantMode::Q8_0),
-        estimate_dense_bytes(&cfg_yes, &dims_yes, DenseQuantMode::Q8_0),
+        estimate_dense_bytes(&cfg_no, &dims_no, WeightPrecision::Q8),
+        estimate_dense_bytes(&cfg_yes, &dims_yes, WeightPrecision::Q8),
     );
     assert!(b_no > 0);
     assert!(b_yes > b_no);
@@ -1493,21 +1496,26 @@ fn estimate_dense_bytes_increases_with_mtp() {
 fn nemochonk_w4a16_dense_budget_expands_hot_cap_and_respects_alignment() {
     assert_eq!(
         dense_proj_quant(
-            DenseQuantMode::W4A16G128,
-            WideDenseRole::LargeMatmul,
+            WeightPrecision::W4,
+            ProjectionSensitivityRole::LargeMatmul,
             3072,
             64
         ),
         WeightQuant::Q8G128
     );
     assert_eq!(
-        dense_proj_quant(DenseQuantMode::W4A16G128, WideDenseRole::Indexer, 512, 3072),
+        dense_proj_quant(
+            WeightPrecision::W4,
+            ProjectionSensitivityRole::Indexer,
+            512,
+            3072
+        ),
         WeightQuant::Q8G128
     );
     assert_eq!(
         dense_proj_quant(
-            DenseQuantMode::W4A16G128Conservative,
-            WideDenseRole::SensitiveGating,
+            WeightPrecision::W4Conservative,
+            ProjectionSensitivityRole::SensitiveGating,
             768,
             3072
         ),
@@ -1515,18 +1523,32 @@ fn nemochonk_w4a16_dense_budget_expands_hot_cap_and_respects_alignment() {
     );
     assert_eq!(
         dense_proj_quant(
-            DenseQuantMode::W4A16G128,
-            WideDenseRole::SensitiveGating,
+            WeightPrecision::W4,
+            ProjectionSensitivityRole::SensitiveGating,
             768,
             3072
         ),
         WeightQuant::W4A16G128
     );
+    assert_eq!(
+        dense_proj_quant(
+            WeightPrecision::Auto,
+            ProjectionSensitivityRole::LargeMatmul,
+            3072,
+            3072
+        ),
+        WeightQuant::Q8G128
+    );
+    assert!(format_wide_res_weight_precision(WeightPrecision::Auto).contains("[online RTN:"));
+    assert!(format_wide_res_weight_precision(WeightPrecision::W4).contains("W4A16_G128"));
+    assert!(
+        format_wide_res_weight_precision(WeightPrecision::W4Conservative).contains("conservative")
+    );
 
     let (cfg, dims) = test_nano_scale_dims();
-    let b_q8 = estimate_dense_bytes(&cfg, &dims, DenseQuantMode::Q8_0);
-    let b_cons = estimate_dense_bytes(&cfg, &dims, DenseQuantMode::W4A16G128Conservative);
-    let b_w4 = estimate_dense_bytes(&cfg, &dims, DenseQuantMode::W4A16G128);
+    let b_q8 = estimate_dense_bytes(&cfg, &dims, WeightPrecision::Q8);
+    let b_cons = estimate_dense_bytes(&cfg, &dims, WeightPrecision::W4Conservative);
+    let b_w4 = estimate_dense_bytes(&cfg, &dims, WeightPrecision::W4);
     assert!(b_w4 < b_cons);
     assert!(b_cons < b_q8);
     assert!(b_q8 - b_w4 > 1_500 * 1024 * 1024);

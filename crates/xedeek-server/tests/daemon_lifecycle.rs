@@ -802,24 +802,31 @@ async fn spec_enabled_toggle_propagates_to_runner_and_status() {
         ]
     );
 
-    let s = uds_load_ready(&sock, r#"{"model_id":"model-no-draft"}"#).await;
-    assert_eq!(s.generation, 6);
-    let s = uds_load_ready(
+    let g0 = uds_load_gen(&sock, r#"{"model_id":"model-no-draft"}"#).await;
+    let g1 = uds_load_gen(
+        &sock,
+        r#"{"model_id":"model-no-draft","weight_precision":"auto"}"#,
+    )
+    .await;
+    let g2 = uds_load_gen(
         &sock,
         r#"{"model_id":"model-no-draft","weight_precision":"native"}"#,
     )
     .await;
-    assert_eq!(s.generation, 6);
-    let s = uds_load_ready(
+    let g3 = uds_load_gen(
         &sock,
         r#"{"model_id":"model-no-draft","weight_precision":"w4"}"#,
     )
     .await;
-    assert_eq!(s.generation, 7);
+    assert_eq!((g0, g1, g2, g3), (6, 6, 7, 8));
 
     daemon.trigger_shutdown();
     actor.await.unwrap();
     uds_task.await.unwrap().unwrap();
+}
+
+async fn uds_load_gen(sock: &Path, body: &str) -> u64 {
+    uds_load_ready(sock, body).await.generation
 }
 
 fn xdg_in(root: &Path) -> XdgPaths {

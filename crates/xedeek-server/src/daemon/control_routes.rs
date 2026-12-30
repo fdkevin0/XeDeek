@@ -58,6 +58,12 @@ pub struct DaemonStatusResponse {
     /// Effective GPU VRAM cap in bytes (`0` when unloaded or mock).
     #[serde(default)]
     pub vram_cap_bytes: u64,
+    /// Effective weight precision summary (`""` when unloaded).
+    #[serde(default)]
+    pub weight_precision: String,
+    /// Effective KV cache precision (`""` when unloaded).
+    #[serde(default)]
+    pub kv_precision: String,
     /// Configured HTTP data-plane bind host.
     pub host: String,
     /// Configured HTTP data-plane bind port.
@@ -207,6 +213,8 @@ async fn handle_status(State(state): State<Arc<DaemonState>>) -> Response {
         max_ctx,
         vram_used_bytes,
         vram_cap_bytes,
+        weight_precision,
+        kv_precision,
     ) = match state.active_session() {
         Some(session) => (
             session.max_batch_size(),
@@ -216,8 +224,20 @@ async fn handle_status(State(state): State<Arc<DaemonState>>) -> Response {
             session.max_ctx(),
             session.runtime_info.vram_used_bytes,
             session.runtime_info.vram_cap_bytes,
+            session.runtime_info.weight_precision.clone(),
+            session.runtime_info.kv_precision.clone(),
         ),
-        None => (cfg.effective_max_batch_size(), 0, 0, false, 0, 0, 0),
+        None => (
+            cfg.effective_max_batch_size(),
+            0,
+            0,
+            false,
+            0,
+            0,
+            0,
+            String::new(),
+            String::new(),
+        ),
     };
     let (host, port) = cfg.into_listen_host_port();
     Json(DaemonStatusResponse {
@@ -231,6 +251,8 @@ async fn handle_status(State(state): State<Arc<DaemonState>>) -> Response {
         max_ctx,
         vram_used_bytes,
         vram_cap_bytes,
+        weight_precision,
+        kv_precision,
         host,
         port,
     })

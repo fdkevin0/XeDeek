@@ -2,8 +2,8 @@
 //! tiled `d_idx_scores` + running top-K exactness, `O(1)` workspace/VRAM budgeting
 //! (`64K`/`128K`/`256K` composed with `W4A16_G128`), and 9-layer `Q8_0` `ColdBlockPool` paging.
 
+use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_core::DenseQuantMode;
 
 use crate::kv::cold_pool::{ColdBlockPool, ColdPoolConfig};
 use crate::kv::paged::kv_page_byte_strides;
@@ -229,8 +229,8 @@ fn dsa_idx_scores_workspace_strictly_o1_and_budget_fits_64k_128k_256k() {
     assert!(b256.host_usm_kv_bytes < b128.host_usm_kv_bytes);
     assert!(b256.nvme_cold_kv_bytes > 0);
     // Verify exact 95B VRAM totals + W4A16_G128 composition stay within Arc A770 16 GiB (0 B GTT).
-    let dense_q8 = estimate_dense_bytes(&cfg, &dims, DenseQuantMode::Q8_0);
-    let dense_w4 = estimate_dense_bytes(&cfg, &dims, DenseQuantMode::W4A16G128);
+    let dense_q8 = estimate_dense_bytes(&cfg, &dims, WeightPrecision::Q8);
+    let dense_w4 = estimate_dense_bytes(&cfg, &dims, WeightPrecision::W4);
     let lm_head_b = 131_072usize * 3072 + 131_072 * (3072 / 128) * 2;
     let a770_total = 16u64 * 1024 * 1024 * 1024;
     let opts = CompiledLoadOptions {

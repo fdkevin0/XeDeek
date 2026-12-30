@@ -148,6 +148,7 @@ pub(super) struct BackendParts {
     pub(super) moe_exec: Option<MoeExecutor>,
     pub(super) hot_order_path: Option<PathBuf>,
     pub(super) weight_label: &'static str,
+    pub(super) effective_weight_precision: String,
     pub(super) hf_fingerprint: String,
     pub(super) nvme_fp: String,
     pub(super) nvme_stage_bytes: usize,
@@ -215,7 +216,7 @@ pub(super) fn arena_parts(
         Option<MoeExecutor>,
         u64,
     ),
-    (fp, nvme_fp): (String, String),
+    (fp, nvme_fp, effective_weight_precision): (String, String, String),
 ) -> BackendParts {
     let kv_store = CompiledKvStore::Arena {
         kv_planes: lc.sb.kv_planes.clone(),
@@ -229,7 +230,8 @@ pub(super) fn arena_parts(
         wide_readout_w: DevSlice::null(), dhc_hc: Vec::new(), dhc_final: DhcFinalWeights::default(),
         dhc_ws: None, ple: None, prefill_plan: PrefillPlan::Chunked(lc.chunk_m), step_bytes: None,
         batch_scratch: None, mtp: None, moe_exec: moe_exec,
-        hot_order_path: lc.hot_path.map(Path::to_path_buf), weight_label: "compiled", hf_fingerprint: fp,
+        hot_order_path: lc.hot_path.map(Path::to_path_buf), weight_label: "compiled",
+        effective_weight_precision: effective_weight_precision, hf_fingerprint: fp,
         nvme_fp: nvme_fp, nvme_stage_bytes: NVME_STAGE_CAP_BYTES, vram_cap_bytes: vram_cap_bytes)
 }
 
@@ -333,6 +335,12 @@ impl CompiledEngine {
         opts: &CompiledLoadOptions,
     ) -> Result<Self, EngineError> {
         let t0 = Instant::now();
+        xedeek_model_io::precision::validate_precision(cfg.family, opts.weight_precision)?;
+        if opts.weight_precision == WeightPrecision::Native {
+            if let (Some(gguf), Some(meta)) = (src.as_gguf(), src.gguf_arch_meta()) {
+                xedeek_model_io::gguf::config::require_native_gguf(gguf, meta)?;
+            }
+        }
         let ar_block = match plan.residual {
             ResidualSpec::AttnRes { block_size } => Some((block_size as usize).max(1)),
             _ => None,
@@ -345,7 +353,6 @@ impl CompiledEngine {
             paged_meta.is_some(),
         );
         if let Some(m) = paged_meta {
-            xedeek_model_io::precision::validate_precision(cfg.family, opts.weight_precision)?;
             if m.num_moe_layers > 0 && opts.weight_precision == WeightPrecision::Native {
                 if let Some(ld) = src.as_safetensors() {
                     xedeek_model_io::require_packed_experts(
@@ -422,10 +429,13 @@ impl CompiledEngine {
             .map(|m| weights::probe_mla_units(src, plan, m))
             .transpose()?;
         let def_units = if is_wide {
-            if opts.dense_quant == xedeek_core::DenseQuantMode::Q8_0 {
-                wide_res::WIDE_RES_KERNEL_UNITS
-            } else {
+            if matches!(
+                opts.weight_precision,
+                WeightPrecision::W4 | WeightPrecision::W4Conservative
+            ) {
                 wide_res::WIDE_RES_W4A16_KERNEL_UNITS
+            } else {
+                wide_res::WIDE_RES_KERNEL_UNITS
             }
         } else if is_dhc {
             dhc::DHC_KERNEL_UNITS
@@ -436,7 +446,7 @@ impl CompiledEngine {
         };
         let units: &[KernelUnit] = paged_probe
             .as_ref()
-            .map(|x| x.2.as_slice())
+            .map(|x| x.units.as_slice())
             .or_else(|| mla_probe.as_ref().map(|x| x.2.as_slice()))
             .unwrap_or(def_units);
         let ctx = L0Context::new()?;
@@ -509,8 +519,8 @@ impl CompiledEngine {
             wide_res::load_wide_res_parts(&lc, list, sb_bytes, has_mtp, &fp_str)?
         } else if let (true, Some(m)) = (is_dhc, man) {
             dhc::load_dhc_parts(&lc, list, &catalog, m, gdn_b_slot0)?
-        } else if let (Some(m), Some((pfb, hfb, _, ref ml))) = (paged_meta, paged_probe.as_ref()) {
-            kv::load_paged_parts(&lc, list, &catalog, (m, *pfb, *hfb, ml.as_ref(), fp_in))?
+        } else if let (Some(m), Some(probe)) = (paged_meta, paged_probe.as_ref()) {
+            kv::load_paged_parts(&lc, list, &catalog, (m, probe, fp_in))?
         } else if let Some((q, bb, _)) = mla_probe {
             weights::load_mla_parts(
                 &lc,
@@ -668,6 +678,7 @@ impl CompiledEngine {
             .collect();
         let mut engine = args!(Self;
             model_name: model_name, model_dir: model_path.to_path_buf(), weight_precision: opts.weight_precision,
+            effective_weight_precision: parts.effective_weight_precision,
             weight_label: parts.weight_label, hf_fingerprint: parts.hf_fingerprint,
             cfg: *cfg, runtime: runtime, catalog: catalog, program: program, embed_tokens_f16: parts.embed_tokens_f16,
             max_ctx: max_ctx, vram_kv_tokens: vram_kv_tokens,
@@ -719,6 +730,17 @@ impl CompiledEngine {
             engine.reset_moe_k_eff_stats()?;
         }
         engine.load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let kv_precision = engine.effective_kv_precision();
+        tracing::info!(
+            model = %engine.model_name,
+            family = %engine.cfg.family.as_str(),
+            requested_weight_precision = %engine.weight_precision,
+            weight_precision = %engine.effective_weight_precision,
+            kv_precision = %kv_precision,
+            max_ctx = engine.max_ctx,
+            load_ms = format_args!("{:.1}", engine.load_ms),
+            "CompiledEngine loaded"
+        );
         Ok(engine)
     }
 }

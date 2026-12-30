@@ -132,6 +132,12 @@ pub struct ModelRuntimeInfo {
     pub num_experts: i32,
     /// MoE quantization label (e.g., `"w3a16_g64+w4a16_g128"`).
     pub moe_quant: String,
+    /// Effective weight precision summary (e.g., `"native (FP16)"` or `"auto [online RTN: BF16 -> Q8_0]"`).
+    #[serde(default)]
+    pub weight_precision: String,
+    /// Effective KV cache precision (e.g., `"Q8_0"`, `"Q4_0"`, `"K8V4"`).
+    #[serde(default)]
+    pub kv_precision: String,
     /// GPU VRAM currently allocated by the runtime in bytes.
     pub vram_used_bytes: u64,
     /// Configured or probed GPU VRAM cap in bytes.
@@ -148,6 +154,8 @@ impl Default for ModelRuntimeInfo {
             hot_cap: 0,
             num_experts: 0,
             moe_quant: String::new(),
+            weight_precision: String::new(),
+            kv_precision: String::new(),
             vram_used_bytes: 0,
             vram_cap_bytes: 0,
             dflash2_enabled: false,

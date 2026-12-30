@@ -318,7 +318,7 @@ pub struct UseArgs {
     /// Disable speculative decoding even if `draft_model` or embedded MTP is present.
     #[arg(long, conflicts_with = "spec")]
     pub no_spec: bool,
-    /// Override the checkpoint policy (`native`, `w4`, `q8`).
+    /// Override the weight precision policy (`auto`, `native`, `q8`, `w4`, `w4-conservative`).
     #[arg(long)]
     pub weight_precision: Option<xedeek_core::model_registry::WeightPrecision>,
     /// Optional context length override.
@@ -495,12 +495,9 @@ pub struct BenchArgs {
     pub subcommand: Option<BenchSubcommand>,
     /// Registered model ID from `models.json` or direct path to a HuggingFace Safetensors directory / `.gguf` checkpoint.
     pub model: Option<String>,
-    /// Model weight policy (`native`, `w4`, `q8`).
+    /// Model weight precision policy (`auto`, `native`, `q8`, `w4`, `w4-conservative`).
     #[arg(long)]
     pub weight_precision: Option<xedeek_core::model_registry::WeightPrecision>,
-    /// Online dense-projection quantization mode for WideResidual (`NemoChonk`) models (`q8_0`, `w4a16_g128`, `w4a16_g128_conservative`).
-    #[arg(long)]
-    pub dense_quant: Option<xedeek_core::DenseQuantMode>,
     /// Comma-separated prefill prompt lengths (default: `512,4096`).
     #[arg(long = "pp", visible_alias = "prefill", value_delimiter = ',')]
     pub prefill: Vec<usize>,
@@ -580,7 +577,6 @@ impl BenchArgs {
             Some((max_pp + 256).max(max_depth + max_tg + 64).max(4096))
         });
         spec.weight_precision = self.weight_precision.or(spec.weight_precision);
-        spec.dense_quant = self.dense_quant.or(spec.dense_quant);
         if let Some(q) = self.ple_quant {
             spec.ple_quant = Some(q.as_str().to_owned());
         }
@@ -1004,54 +1000,52 @@ mod tests {
     }
 
     #[test]
-    fn parses_bench_dense_quant_and_applies_model_override() {
+    fn parses_unified_weight_precision_and_rejects_retired_dense_quant() {
         let Command::Bench(bench_w4) = Cli::try_parse_from([
             "xedeek",
             "bench",
             "nemochonk-nano",
             "--weight-precision",
-            "q8",
-            "--dense-quant",
-            "w4a16_g128",
+            "w4",
         ])
-        .expect("parse bench --dense-quant w4a16_g128")
+        .expect("parse bench --weight-precision w4")
         .command
         else {
             panic!("expected Bench command");
         };
         assert_eq!(
-            bench_w4.dense_quant,
-            Some(xedeek_core::DenseQuantMode::W4A16G128)
+            bench_w4.weight_precision,
+            Some(xedeek_core::model_registry::WeightPrecision::W4)
         );
         let mut spec = xedeek_core::ModelSpec::new("nemochonk-nano");
         bench_w4.apply_model_overrides(&mut spec);
         assert_eq!(
-            spec.dense_quant,
-            Some(xedeek_core::DenseQuantMode::W4A16G128)
+            spec.weight_precision,
+            Some(xedeek_core::model_registry::WeightPrecision::W4)
         );
 
         let Command::Bench(bench_cons) = Cli::try_parse_from([
             "xedeek",
             "bench",
             "nemochonk-nano",
-            "--dense-quant",
-            "w4a16-conservative",
+            "--weight-precision",
+            "w4-conservative",
         ])
-        .expect("parse bench --dense-quant w4a16-conservative")
+        .expect("parse bench --weight-precision w4-conservative")
         .command
         else {
             panic!("expected Bench command");
         };
         assert_eq!(
-            bench_cons.dense_quant,
-            Some(xedeek_core::DenseQuantMode::W4A16G128Conservative)
+            bench_cons.weight_precision,
+            Some(xedeek_core::model_registry::WeightPrecision::W4Conservative)
         );
         assert!(Cli::try_parse_from([
             "xedeek",
             "bench",
             "nemochonk-nano",
             "--dense-quant",
-            "invalid"
+            "w4a16_g128"
         ])
         .is_err());
     }

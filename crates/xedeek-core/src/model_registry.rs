@@ -6,10 +6,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::util::{ensure_valid, impl_btree_store};
-use crate::{lexically_normalize, CoreError, DcBoxConfig, DenseQuantMode};
+use crate::{lexically_normalize, CoreError, DcBoxConfig};
 
 /// Explicit chat encoder and output protocol selected for a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,19 +33,35 @@ pub enum ChatProtocol {
     Mistral5,
 }
 
-/// Model weight policy. Supported targets depend on the engine family. KV precision is configured separately.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Model weight precision policy. Supported targets depend on the engine family. KV precision is configured separately.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum WeightPrecision {
-    /// Retain packed formats and run floating projections in floating point. No implicit integer quantization.
+    /// Automatic Day-0 policy: prequantized weights run native straight-through; floating
+    /// projections stay FP16 where supported or use visibly disclosed `[online RTN]`
+    /// quantization when required to execute/fit.
     #[default]
-    #[serde(alias = "auto", alias = "f16")]
+    Auto,
+    /// Strict "What You Load Is What You Run" policy: zero silent lossy integer quantization.
+    #[serde(alias = "f16")]
     Native,
-    /// W4 projections with a Q8 output head.
-    W4,
-    /// Q8 attention, MLP and output head.
+    /// `Q8_0` (`g128`) attention, MLP and output head.
+    #[serde(alias = "q8_0", alias = "q8-0")]
     Q8,
+    /// `W4A16_G128` projections with a `Q8_0` output head (and `Q8_0` indexer on WideResidual).
+    #[serde(alias = "w4a16", alias = "w4a16_g128", alias = "w4a16-g128")]
+    W4,
+    /// Conservative mixed-precision `W4A16_G128`: compresses large matmuls while keeping
+    /// sensitive gating/bottleneck/draft/indexer projections in `Q8_0`.
+    #[serde(
+        alias = "w4a16_g128_conservative",
+        alias = "w4a16-g128-conservative",
+        alias = "w4a16_conservative",
+        alias = "w4a16-conservative",
+        alias = "conservative"
+    )]
+    W4Conservative,
 }
 
 impl WeightPrecision {
@@ -52,9 +69,27 @@ impl WeightPrecision {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Native => "native",
-            Self::W4 => "w4",
             Self::Q8 => "q8",
+            Self::W4 => "w4",
+            Self::W4Conservative => "w4-conservative",
+        }
+    }
+
+    /// Parses legacy persisted `models.json` `"dense_quant"` values into [`WeightPrecision`].
+    pub fn parse_legacy_dense_quant(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "q8_0" | "q8" | "q8-0" => Ok(Self::Q8),
+            "w4a16_g128" | "w4a16-g128" | "w4a16" | "w4" => Ok(Self::W4),
+            "w4a16_g128_conservative"
+            | "w4a16-g128-conservative"
+            | "w4a16_conservative"
+            | "w4a16-conservative"
+            | "conservative" => Ok(Self::W4Conservative),
+            other => Err(format!(
+                "invalid legacy dense_quant mode `{other}` (expected q8_0, w4a16_g128, or w4a16_g128_conservative)"
+            )),
         }
     }
 }
@@ -63,7 +98,8 @@ impl std::str::FromStr for WeightPrecision {
     type Err = serde::de::value::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::deserialize(serde::de::value::StrDeserializer::new(s))
+        let norm = s.trim().to_ascii_lowercase();
+        Self::deserialize(serde::de::value::StrDeserializer::new(&norm))
     }
 }
 
@@ -76,9 +112,12 @@ impl std::fmt::Display for WeightPrecision {
 /// Per-model configuration entry stored in `models.json`.
 ///
 /// Optional fields override daemon defaults when present.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(deny_unknown_fields)
+)]
 pub struct ModelSpec {
     /// Target HuggingFace Safetensors directory or GGUF checkpoint file/directory path (relative to `models_dir` or absolute).
     pub model: PathBuf,
@@ -101,12 +140,9 @@ pub struct ModelSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
     pub max_ctx: Option<usize>,
-    /// Weight conversion policy. Defaults to native. Quantized targets require explicit selection.
+    /// Weight conversion policy (`auto`, `native`, `q8`, `w4`, or `w4-conservative`; defaults to `auto`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight_precision: Option<WeightPrecision>,
-    /// Optional online dense-projection quantization mode (`q8_0`, `w4a16_g128`, or `w4a16_g128_conservative`) for WideResidual (`NemoChonk`) models.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dense_quant: Option<DenseQuantMode>,
     /// Optional KV cache quantization mode (`"q8"` or `"q4"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_quant: Option<String>,
@@ -164,6 +200,110 @@ pub struct ModelSpec {
     pub dc_box: Option<DcBoxConfig>,
 }
 
+const MODEL_SPEC_FIELDS: &[&str] = &[
+    "model",
+    "draft_model",
+    "spec_enabled",
+    "ple_quant",
+    "tokenizer",
+    "chat_protocol",
+    "max_ctx",
+    "weight_precision",
+    "dense_quant",
+    "kv_quant",
+    "draft_k",
+    "adaptive_k",
+    "draft_conf",
+    "lookup_chain",
+    "no_prompt_lookup",
+    "l2_cache_mb",
+    "max_batch_size",
+    "vram_cap_gb",
+    "vram_headroom_mb",
+    "moe_top_p",
+    "moe_min_k",
+    "default_max_tokens",
+    "eos_id",
+    "zero_host_kv",
+    "dc_box",
+];
+
+struct ModelSpecVisitor;
+
+impl<'de> Visitor<'de> for ModelSpecVisitor {
+    type Value = ModelSpec;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("struct ModelSpec")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ModelSpec, A::Error> {
+        let mut seen = [false; 25];
+        let mut spec = ModelSpec::default();
+        let mut legacy_dq: Option<String> = None;
+
+        macro_rules! set_field {
+            ($idx:expr, $name:expr, $slot:expr) => {{
+                if seen[$idx] {
+                    return Err(de::Error::duplicate_field($name));
+                }
+                seen[$idx] = true;
+                $slot = map.next_value()?;
+            }};
+        }
+
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "model" => set_field!(0, "model", spec.model),
+                "draft_model" => set_field!(1, "draft_model", spec.draft_model),
+                "spec_enabled" => set_field!(2, "spec_enabled", spec.spec_enabled),
+                "ple_quant" => set_field!(3, "ple_quant", spec.ple_quant),
+                "tokenizer" => set_field!(4, "tokenizer", spec.tokenizer),
+                "chat_protocol" => set_field!(5, "chat_protocol", spec.chat_protocol),
+                "max_ctx" => set_field!(6, "max_ctx", spec.max_ctx),
+                "weight_precision" => set_field!(7, "weight_precision", spec.weight_precision),
+                "dense_quant" => set_field!(8, "dense_quant", legacy_dq),
+                "kv_quant" => set_field!(9, "kv_quant", spec.kv_quant),
+                "draft_k" => set_field!(10, "draft_k", spec.draft_k),
+                "adaptive_k" => set_field!(11, "adaptive_k", spec.adaptive_k),
+                "draft_conf" => set_field!(12, "draft_conf", spec.draft_conf),
+                "lookup_chain" => set_field!(13, "lookup_chain", spec.lookup_chain),
+                "no_prompt_lookup" => set_field!(14, "no_prompt_lookup", spec.no_prompt_lookup),
+                "l2_cache_mb" => set_field!(15, "l2_cache_mb", spec.l2_cache_mb),
+                "max_batch_size" => set_field!(16, "max_batch_size", spec.max_batch_size),
+                "vram_cap_gb" => set_field!(17, "vram_cap_gb", spec.vram_cap_gb),
+                "vram_headroom_mb" => set_field!(18, "vram_headroom_mb", spec.vram_headroom_mb),
+                "moe_top_p" => set_field!(19, "moe_top_p", spec.moe_top_p),
+                "moe_min_k" => set_field!(20, "moe_min_k", spec.moe_min_k),
+                "default_max_tokens" => {
+                    set_field!(21, "default_max_tokens", spec.default_max_tokens);
+                }
+                "eos_id" => set_field!(22, "eos_id", spec.eos_id),
+                "zero_host_kv" => set_field!(23, "zero_host_kv", spec.zero_host_kv),
+                "dc_box" => set_field!(24, "dc_box", spec.dc_box),
+                other => return Err(de::Error::unknown_field(other, MODEL_SPEC_FIELDS)),
+            }
+        }
+        if !seen[0] {
+            return Err(de::Error::missing_field("model"));
+        }
+        if let Some(raw_dq) = legacy_dq {
+            let mapped =
+                WeightPrecision::parse_legacy_dense_quant(&raw_dq).map_err(de::Error::custom)?;
+            if spec.weight_precision.is_none() {
+                spec.weight_precision = Some(mapped);
+            }
+        }
+        Ok(spec)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_struct("ModelSpec", MODEL_SPEC_FIELDS, ModelSpecVisitor)
+    }
+}
+
 impl ModelSpec {
     /// Draft loaders require an explicit conversion profile before automatic activation.
     /// Explicit requests are validated against the actual draft by its loader.
@@ -171,9 +311,11 @@ impl ModelSpec {
     pub fn speculation_enabled(&self, available: bool) -> bool {
         self.spec_enabled.unwrap_or(
             available
-                && (self.weight_precision == Some(WeightPrecision::W4)
-                    || (self.weight_precision == Some(WeightPrecision::Q8)
-                        && self.draft_model.is_none())),
+                && (matches!(
+                    self.weight_precision,
+                    Some(WeightPrecision::W4 | WeightPrecision::W4Conservative)
+                ) || (self.weight_precision == Some(WeightPrecision::Q8)
+                    && self.draft_model.is_none())),
         )
     }
 
@@ -418,5 +560,79 @@ mod tests {
                 serde_json::json!(["model"])
             );
         }
+    }
+
+    #[test]
+    fn weight_precision_variants_and_legacy_dense_quant_migration() {
+        assert_eq!(WeightPrecision::default(), WeightPrecision::Auto);
+        assert_eq!(WeightPrecision::Auto.as_str(), "auto");
+        assert_eq!(WeightPrecision::Native.as_str(), "native");
+        assert_eq!(WeightPrecision::Q8.as_str(), "q8");
+        assert_eq!(WeightPrecision::W4.as_str(), "w4");
+        assert_eq!(WeightPrecision::W4Conservative.as_str(), "w4-conservative");
+        assert_eq!(
+            "f16".parse::<WeightPrecision>().unwrap(),
+            WeightPrecision::Native
+        );
+        assert_eq!(
+            "auto".parse::<WeightPrecision>().unwrap(),
+            WeightPrecision::Auto
+        );
+        assert_eq!(
+            "q8_0".parse::<WeightPrecision>().unwrap(),
+            WeightPrecision::Q8
+        );
+        assert_eq!(
+            "w4a16_g128".parse::<WeightPrecision>().unwrap(),
+            WeightPrecision::W4
+        );
+        assert_eq!(
+            "w4-conservative".parse::<WeightPrecision>().unwrap(),
+            WeightPrecision::W4Conservative
+        );
+        assert_eq!(
+            "w4a16_g128_conservative"
+                .parse::<WeightPrecision>()
+                .unwrap(),
+            WeightPrecision::W4Conservative
+        );
+        assert!("fp8".parse::<WeightPrecision>().is_err());
+
+        let q8: ModelSpec = serde_json::from_str(r#"{"model":"m","dense_quant":"q8_0"}"#).unwrap();
+        assert_eq!(q8.weight_precision, Some(WeightPrecision::Q8));
+        assert!(!serde_json::to_string(&q8).unwrap().contains("dense_quant"));
+
+        let w4: ModelSpec =
+            serde_json::from_str(r#"{"model":"m","dense_quant":"w4a16_g128"}"#).unwrap();
+        assert_eq!(w4.weight_precision, Some(WeightPrecision::W4));
+
+        let w4c: ModelSpec =
+            serde_json::from_str(r#"{"model":"m","dense_quant":"w4a16-conservative"}"#).unwrap();
+        assert_eq!(w4c.weight_precision, Some(WeightPrecision::W4Conservative));
+
+        let explicit_wins: ModelSpec = serde_json::from_str(
+            r#"{"model":"m","weight_precision":"native","dense_quant":"w4a16_g128"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_wins.weight_precision,
+            Some(WeightPrecision::Native)
+        );
+        assert!(!serde_json::to_string(&explicit_wins)
+            .unwrap()
+            .contains("dense_quant"));
+
+        assert!(serde_json::from_str::<ModelSpec>(r#"{"model":"m","dense_quant":"fp8"}"#).is_err());
+        assert!(serde_json::from_str::<ModelSpec>(r#"{"model":"m","unknown_key":1}"#).is_err());
+        assert!(serde_json::from_str::<ModelSpec>(r#"{"dense_quant":"q8"}"#).is_err());
+
+        let mut spec_auto = ModelSpec::new("m");
+        assert!(!spec_auto.speculation_enabled(true));
+        spec_auto.weight_precision = Some(WeightPrecision::W4Conservative);
+        assert!(spec_auto.speculation_enabled(true));
+        spec_auto.weight_precision = Some(WeightPrecision::Native);
+        assert!(!spec_auto.speculation_enabled(true));
+        spec_auto.spec_enabled = Some(true);
+        assert!(spec_auto.speculation_enabled(true));
     }
 }

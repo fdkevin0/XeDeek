@@ -144,14 +144,13 @@ fn atomic_histogram_quantiles_and_prometheus() {
 #[test]
 fn server_metrics_prometheus_and_json_roundtrip() {
     let info = ModelRuntimeInfo {
-        model_name: "qwen3.8-flash-next".into(),
-        max_ctx: 16384,
         hot_cap: 20,
         num_experts: 512,
         moe_quant: "w3a16_g64+w4a16_g128".into(),
         vram_used_bytes: 15_000_000_000,
         vram_cap_bytes: 16_000_000_000,
         dflash2_enabled: true,
+        ..model_info("qwen3.8-flash-next", 16384)
     };
     let m = ServerMetrics::new(info, TelemetryProbePaths::default());
     m.begin_request_with_id("req-1", 512, 256);
@@ -504,6 +503,7 @@ fn server_metrics_session_started_and_stopped_lifecycle() {
         vram_used_bytes: 12_000_000_000,
         vram_cap_bytes: 16_000_000_000,
         dflash2_enabled: true,
+        ..ModelRuntimeInfo::default()
     };
 
     m.on_session_started(

@@ -5,7 +5,10 @@ use xedeek_core::arch::{ChannelMixerSpec, LayerPlan, ModelPlan, TokenMixerSpec};
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::{AttnGateType, MemoryClass, ModelConfig, TensorDType};
 use xedeek_gpu::{DeviceArena, HotKernel, ImmediateList, KernelCatalog, KernelUnit};
-use xedeek_model_io::{concat_packed_linears, CheckpointSource, HfDirManifest, MoeQuantMode};
+use xedeek_model_io::{
+    concat_packed_linears, loader_has_nvfp4, loader_has_prequant, require_packed_experts,
+    CheckpointSource, HfDirManifest, MoeQuantMode, SafetensorsLoader,
+};
 
 use crate::arena_upload::{check_packed_shape, run_two_pass, WeightPass};
 use crate::causal_target::{
@@ -43,6 +46,14 @@ pub(super) struct ProbedMoeLayout {
     pub(super) expert_total_bytes: usize,
 }
 
+pub(super) struct PagedProbe {
+    pub(super) pfb: TensorDType,
+    pub(super) hfb: TensorDType,
+    pub(super) units: Vec<KernelUnit>,
+    pub(super) moe: Option<ProbedMoeLayout>,
+    pub(super) online_qkv_bias_q8: bool,
+}
+
 pub(super) fn moe_quant_from_plan(plan: &ModelPlan) -> MoeQuantMode {
     use ChannelMixerSpec::SparseMoe as Sm;
     use TensorDType::{W4A16G32Asym as G32, W3A16G64 as W3};
@@ -73,20 +84,12 @@ pub(super) fn probe_paged_layout(
     meta: &CompiledPlanMeta,
     mq: MoeQuantMode,
     opts: &CompiledLoadOptions,
-) -> Result<
-    (
-        TensorDType,
-        TensorDType,
-        Vec<KernelUnit>,
-        Option<ProbedMoeLayout>,
-    ),
-    EngineError,
-> {
+) -> Result<PagedProbe, EngineError> {
     let (pfb, hfb) = if meta.num_gdn_layers > 0 {
-        let fb = if opts.weight_precision == WeightPrecision::W4 {
-            TensorDType::W4A16G128
-        } else {
-            TensorDType::F16
+        let fb = match opts.weight_precision {
+            WeightPrecision::W4 | WeightPrecision::W4Conservative => TensorDType::W4A16G128,
+            WeightPrecision::Q8 => TensorDType::Q8_0,
+            WeightPrecision::Auto | WeightPrecision::Native => TensorDType::F16,
         };
         (fb, fb)
     } else {
@@ -104,8 +107,8 @@ pub(super) fn probe_paged_layout(
         src.probe_linear_dtype(lm_pfx, hfb)?
     };
     let is_g32 = |dt| dt == TensorDType::W4A16G32Asym;
-    let (mut g32, mut q8_mlp, mut attn_dts, mut bias_b) =
-        (is_g32(lm_dt), false, Vec::new(), 0usize);
+    let (mut g32, mut q8_mlp, mut attn_dts, mut bias_b, mut online_qkv_bias_q8) =
+        (is_g32(lm_dt), false, Vec::new(), 0usize, false);
     let (qkvd, ne, pdt) = (
         cfg.qkv_dim() as usize,
         cfg.moe.num_experts as usize,
@@ -122,15 +125,30 @@ pub(super) fn probe_paged_layout(
                     format!("{lp}.self_attn.k_proj"),
                     format!("{lp}.self_attn.v_proj"),
                 );
+                let hb = [&qp, &kp, &vp]
+                    .iter()
+                    .any(|k| src.has(&format!("{k}.bias")));
+                if hb {
+                    if let Some(ld) = src.as_safetensors() {
+                        let any_float = [&qp, &kp, &vp]
+                            .iter()
+                            .any(|k| !loader_has_nvfp4(ld, k) && !loader_has_prequant(ld, k));
+                        if any_float {
+                            if opts.weight_precision == WeightPrecision::Native {
+                                return Err(EngineError::InvalidInput(format!(
+                                    "Safetensors layer {lp} has QKV projection biases requiring Q8_0 linear execution, which would perform online lossy quantization under weight_precision=native. Use an offline prequantized checkpoint or explicitly select --weight-precision q8 (or --weight-precision auto)"
+                                )));
+                            }
+                            online_qkv_bias_q8 = true;
+                        }
+                    }
+                }
                 let (qdt, odt) = (
                     src.probe_qkv_dtype(&qp, &kp, &vp, pfb)?,
                     pdt(&format!("{lp}.self_attn.o_proj"))?,
                 );
                 g32 |= is_g32(qdt) || is_g32(odt) || (interleaved_q_gate && is_g32(pdt(&qp)?));
                 if meta.num_moe_layers > 0 {
-                    let hb = [&qp, &kp, &vp]
-                        .iter()
-                        .any(|k| src.has(&format!("{k}.bias")));
                     bias_b += usize::from(hb) * qkvd * 2
                         + usize::from(src.has(&format!("{lp}.mlp.gate.bias"))) * ne * 4;
                     attn_dts.push((qdt, odt));
@@ -201,7 +219,13 @@ pub(super) fn probe_paged_layout(
             u.push(ku);
         }
     }
-    Ok((pfb, hfb, u, moe))
+    Ok(PagedProbe {
+        pfb,
+        hfb,
+        units: u,
+        moe,
+        online_qkv_bias_q8,
+    })
 }
 
 fn load_paged_gqa_pass(
@@ -421,14 +445,9 @@ pub(super) fn load_paged_parts(
     lc: &LoadCtx<'_>,
     list: &mut ImmediateList,
     catalog: &KernelCatalog,
-    (meta, pfb, hfb, ml, fp_in): (
-        &CompiledPlanMeta,
-        TensorDType,
-        TensorDType,
-        Option<&ProbedMoeLayout>,
-        Option<&str>,
-    ),
+    (meta, probe, fp_in): (&CompiledPlanMeta, &PagedProbe, Option<&str>),
 ) -> Result<BackendParts, EngineError> {
+    let (pfb, hfb, ml) = (probe.pfb, probe.hfb, probe.moe.as_ref());
     let (cfg, opts, h) = (lc.cfg, lc.opts, lc.cfg.hidden_size as usize);
     let base_fp = format!(
         "{}|weights={}",
@@ -542,6 +561,7 @@ pub(super) fn load_paged_parts(
         _ => None,
     };
     let weight_label = compute_weight_label(head_q, &layers);
+    let effective_weight_precision = format_paged_weight_precision(lc, meta, probe, weight_label);
     let hf_fp = format!("{base_fp}|actual={weight_label}|head={}", head_q.label());
     let nvme_fp = format!(
         "{}|fp={hf_fp}|paged-kv-v2={:?}|ctx={}|l={}|h={}",
@@ -581,7 +601,102 @@ pub(super) fn load_paged_parts(
         dhc_ws: None, ple: None, prefill_plan: crate::kv::PrefillPlan::Chunked(lc.chunk_m),
         step_bytes: None, batch_scratch: None, mtp: None,
         moe_exec: moe_exec, hot_order_path: hot_order_path, weight_label: weight_label,
+        effective_weight_precision: effective_weight_precision,
         hf_fingerprint: hf_fp, nvme_fp: nvme_fp, nvme_stage_bytes: nvme_stage_bytes, vram_cap_bytes: vram_cap_bytes))
+}
+
+fn is_floating_st_proj(ld: &SafetensorsLoader, prefix: &str) -> bool {
+    ld.has(&format!("{prefix}.weight"))
+        && !loader_has_nvfp4(ld, prefix)
+        && !loader_has_prequant(ld, prefix)
+}
+
+fn format_paged_weight_precision(
+    lc: &LoadCtx<'_>,
+    meta: &CompiledPlanMeta,
+    probe: &PagedProbe,
+    weight_label: &'static str,
+) -> String {
+    let req = lc.opts.weight_precision;
+    if let (Some(gguf), Some(gmeta)) = (lc.src.as_gguf(), lc.src.gguf_arch_meta()) {
+        let audit = xedeek_model_io::gguf::config::audit_gguf_online_quant(gguf, gmeta);
+        if !audit.has_online_rtn() {
+            return format!("native (GGUF {weight_label})");
+        }
+        let mut notes = Vec::new();
+        if audit.float_dense_to_q8 {
+            notes.push("F16/BF16 -> Q8_0");
+        }
+        if audit.high_prec_moe_to_w4 {
+            notes.push("MoE -> W4A16_G32_ASYM");
+        }
+        return format!("{req} [online RTN: {}]", notes.join(", "));
+    }
+    let Some(ld) = lc.src.as_safetensors() else {
+        return format!("native ({weight_label})");
+    };
+    let online_dense = probe.pfb != TensorDType::F16
+        && lc.plan.layers.iter().any(|layer| {
+            let lp = format!("{}{}", lc.layer_prefix, layer.layer_idx);
+            let mut projs: Vec<String> = match layer.token_mixer {
+                TokenMixerSpec::Gqa { .. } => ["q_proj", "k_proj", "v_proj", "o_proj"]
+                    .iter()
+                    .map(|s| format!("{lp}.self_attn.{s}"))
+                    .collect(),
+                TokenMixerSpec::Gdn { .. } => ["in_proj_qkv", "in_proj_z", "out_proj"]
+                    .iter()
+                    .map(|s| format!("{lp}.linear_attn.{s}"))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if matches!(layer.channel_mixer, ChannelMixerSpec::DenseMlp { .. }) {
+                projs.extend(
+                    ["gate_proj", "up_proj", "down_proj"]
+                        .iter()
+                        .map(|s| format!("{lp}.mlp.{s}")),
+                );
+            }
+            projs.iter().any(|p| is_floating_st_proj(ld, p))
+        });
+    let lm_pfx = lc
+        .plan
+        .tensor_map
+        .lm_head_key
+        .as_deref()
+        .unwrap_or(&lc.plan.tensor_map.embed_key)
+        .trim_end_matches(".weight");
+    let online_head = probe.hfb != TensorDType::F16 && is_floating_st_proj(ld, lm_pfx);
+    let online_moe = meta.num_moe_layers > 0
+        && require_packed_experts(
+            ld,
+            lc.layer_prefix,
+            lc.cfg.num_hidden_layers as usize,
+            lc.cfg.moe.num_experts as usize,
+        )
+        .is_err();
+    if !online_dense && !probe.online_qkv_bias_q8 && !online_head && !online_moe {
+        let pretty = match weight_label {
+            "dense_f16" => "FP16",
+            "dense_w4a16" | "dense_w4a16_head_f16" | "dense_w4a16_head_q8" => "W4A16_G128",
+            "dense_nvfp4" => "NVFP4_G16",
+            "dense_q8" => "Q8_0",
+            other => other,
+        };
+        return format!("native ({pretty})");
+    }
+    let mut notes = Vec::new();
+    if online_dense {
+        notes.push(format!("FP16/BF16 -> {:?}", probe.pfb));
+    } else if probe.online_qkv_bias_q8 {
+        notes.push("QKV bias -> Q8_0".into());
+    }
+    if online_head {
+        notes.push(format!("head {:?}", probe.hfb));
+    }
+    if online_moe {
+        notes.push("experts -> W4A16_G128".into());
+    }
+    format!("{req} [online RTN: {}]", notes.join(", "))
 }
 
 fn compute_weight_label(head: WeightQuant, layers: &[CompiledLayerWeights]) -> &'static str {

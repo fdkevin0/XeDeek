@@ -695,3 +695,123 @@ fn gdn_verify_mode_and_fused_verify_m_gates_cover_m1_through_m5() {
     assert!(supports_fused_verify_m1_4(4));
     assert!(!supports_fused_verify_m1_4(5));
 }
+
+fn synthetic_dhc_manifest(dir: &std::path::Path) -> xedeek_model_io::HfDirManifest {
+    use xedeek_core::ModelFamily;
+    use xedeek_model_io::prequant::PreQuantFormat;
+    use xedeek_model_io::{HfDirManifest, HfDynamicHcMeta, MoeQuantMode};
+
+    let mut cfg = base_cfg(ModelFamily::FlashNextMoe, [1, 128, 128, 2, 1, 64, 16]);
+    cfg.moe.num_experts = 1;
+    HfDirManifest {
+        model_dir: dir.to_path_buf(),
+        config: cfg,
+        family: ModelFamily::FlashNextMoe,
+        draft_family: None,
+        dflash2: None,
+        prequant: PreQuantFormat::AutoRound,
+        moe_quant: MoeQuantMode::W3GuW4Dn,
+        lm_head_dtype: TensorDType::Q8_0,
+        gu_dtype: TensorDType::W3A16G64,
+        dn_dtype: TensorDType::W4A16G128,
+        fp8_block_size: (128, 128),
+        layer_prefix: "model.layers.".into(),
+        has_vision: false,
+        has_embedded_mtp: false,
+        has_real_ple: false,
+        ple_meta: None,
+        layer_dhc: vec![Some(HfDynamicHcMeta {
+            dtype: TensorDType::Q8_0,
+            lowrank: 64,
+            up_k_pad: 128,
+            has_inject: false,
+        })],
+        layer_mlp_dhc: Vec::new(),
+        final_dhc: None,
+        total_safetensors_bytes: 0,
+        draft_reserve_bytes: 0,
+        fingerprint: "test-fp".into(),
+    }
+}
+
+#[test]
+fn prepare_native_manifest_keeps_float_under_auto_and_gates_native_experts() {
+    use xedeek_core::model_registry::WeightPrecision;
+
+    use super::super::loader::dhc::{format_dhc_weight_precision, prepare_native_manifest};
+
+    let opts = |weight_precision| CompiledLoadOptions {
+        weight_precision,
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    write_st(
+        &dir.path().join("model.safetensors"),
+        &serde_json::json!({
+            "lm_head.weight": {"dtype": "BF16", "shape": [16, 128], "data_offsets": [0, 4096]},
+            "model.layers.0.mlp.experts.0.gate_proj.qweight": {"dtype": "I32", "shape": [16, 16], "data_offsets": [4096, 5120]},
+            "model.layers.0.mlp.experts.0.gate_proj.scales": {"dtype": "F16", "shape": [1, 16], "data_offsets": [5120, 5152]},
+            "model.layers.0.mlp.experts.0.up_proj.qweight": {"dtype": "I32", "shape": [16, 16], "data_offsets": [5152, 6176]},
+            "model.layers.0.mlp.experts.0.up_proj.scales": {"dtype": "F16", "shape": [1, 16], "data_offsets": [6176, 6208]},
+            "model.layers.0.mlp.experts.0.down_proj.qweight": {"dtype": "I32", "shape": [16, 16], "data_offsets": [6208, 7232]},
+            "model.layers.0.mlp.experts.0.down_proj.scales": {"dtype": "F16", "shape": [1, 16], "data_offsets": [7232, 7264]},
+        }),
+        7264,
+    );
+    let ld_packed = SafetensorsLoader::open(dir.path()).unwrap();
+    let base_man = synthetic_dhc_manifest(dir.path());
+
+    let fmt_wp = |ld, man, fb, wp| format_dhc_weight_precision(ld, man, "lm_head", fb, wp);
+
+    let mut auto_man = base_man.clone();
+    let auto_fb =
+        prepare_native_manifest(&mut auto_man, &ld_packed, &opts(WeightPrecision::Auto)).unwrap();
+    assert_eq!(
+        (auto_fb, auto_man.lm_head_dtype),
+        (TensorDType::F16, TensorDType::F16)
+    );
+    assert_eq!(auto_man.layer_dhc[0].unwrap().dtype, TensorDType::F16);
+    assert_eq!(
+        fmt_wp(&ld_packed, &auto_man, auto_fb, WeightPrecision::Auto),
+        "native (W3A16/W4A16)"
+    );
+
+    let mut w4_dhc_man = auto_man.clone();
+    w4_dhc_man.layer_dhc[0].as_mut().unwrap().dtype = TensorDType::W4A16G128;
+    assert_eq!(
+        fmt_wp(&ld_packed, &w4_dhc_man, auto_fb, WeightPrecision::Auto),
+        "native (W3A16/W4A16)"
+    );
+
+    let mut w4_man = base_man.clone();
+    let w4_fb =
+        prepare_native_manifest(&mut w4_man, &ld_packed, &opts(WeightPrecision::W4)).unwrap();
+    assert_eq!(
+        (w4_fb, w4_man.lm_head_dtype),
+        (TensorDType::W4A16G128, TensorDType::Q8_0)
+    );
+    assert!(fmt_wp(&ld_packed, &w4_man, w4_fb, WeightPrecision::W4).contains("[online RTN:"));
+
+    let float_dir = tempfile::tempdir().unwrap();
+    write_st(
+        &float_dir.path().join("model.safetensors"),
+        &serde_json::json!({
+            "lm_head.weight": {"dtype": "BF16", "shape": [16, 128], "data_offsets": [0, 4096]},
+            "model.layers.0.mlp.experts.0.gate_proj.weight": {"dtype": "BF16", "shape": [16, 128], "data_offsets": [4096, 8192]},
+        }),
+        8192,
+    );
+    let ld_float = SafetensorsLoader::open(float_dir.path()).unwrap();
+    assert!(prepare_native_manifest(
+        &mut base_man.clone(),
+        &ld_float,
+        &opts(WeightPrecision::Native),
+    )
+    .is_err());
+
+    let mut auto_float = base_man;
+    let afb =
+        prepare_native_manifest(&mut auto_float, &ld_float, &opts(WeightPrecision::Auto)).unwrap();
+    let auto_float_label = fmt_wp(&ld_float, &auto_float, afb, WeightPrecision::Auto);
+    assert!(auto_float_label.contains("[online RTN:") && auto_float_label.contains("experts"));
+}

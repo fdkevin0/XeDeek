@@ -206,21 +206,10 @@
           ]
         },
         "weight_precision": {
-          "description": "Weight conversion policy. Defaults to native. Quantized targets require explicit selection.",
+          "description": "Weight conversion policy (`auto`, `native`, `q8`, `w4`, or `w4-conservative`; defaults to `auto`).",
           "anyOf": [
             {
               "$ref": "#/$defs/WeightPrecision"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "dense_quant": {
-          "description": "Optional online dense-projection quantization mode (`q8_0`, `w4a16_g128`, or `w4a16_g128_conservative`) for WideResidual (`NemoChonk`) models.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/DenseQuantMode"
             },
             {
               "type": "null"
@@ -274,42 +263,32 @@
       ]
     },
     "WeightPrecision": {
-      "description": "Model weight policy. Supported targets depend on the engine family. KV precision is configured separately.",
+      "description": "Model weight precision policy. Supported targets depend on the engine family. KV precision is configured separately.",
       "oneOf": [
         {
-          "description": "Retain packed formats and run floating projections in floating point. No implicit integer quantization.",
+          "description": "Automatic Day-0 policy: prequantized weights run native straight-through; floating\nprojections stay FP16 where supported or use visibly disclosed `[online RTN]`\nquantization when required to execute/fit.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "Strict \"What You Load Is What You Run\" policy: zero silent lossy integer quantization.",
           "type": "string",
           "const": "native"
         },
         {
-          "description": "W4 projections with a Q8 output head.",
+          "description": "`Q8_0` (`g128`) attention, MLP and output head.",
+          "type": "string",
+          "const": "q8"
+        },
+        {
+          "description": "`W4A16_G128` projections with a `Q8_0` output head (and `Q8_0` indexer on WideResidual).",
           "type": "string",
           "const": "w4"
         },
         {
-          "description": "Q8 attention, MLP and output head.",
+          "description": "Conservative mixed-precision `W4A16_G128`: compresses large matmuls while keeping\nsensitive gating/bottleneck/draft/indexer projections in `Q8_0`.",
           "type": "string",
-          "const": "q8"
-        }
-      ]
-    },
-    "DenseQuantMode": {
-      "description": "Online dense-projection quantization mode for WideResidual (`NemoChonk`) models.",
-      "oneOf": [
-        {
-          "description": "Quantize all dense linear projections to `Q8_0` (`g128`).",
-          "type": "string",
-          "const": "q8_0"
-        },
-        {
-          "description": "Quantize eligible large dense linear projections (`N % 16 == 0`, `K % 128 == 0`) to\n`W4A16_G128`, keeping `lm_head`, norms, routers, WideResidual scalars, and DSA\nLightning Indexer projections in higher precision.",
-          "type": "string",
-          "const": "w4a16_g128"
-        },
-        {
-          "description": "Conservative mixed-precision `W4A16_G128`: compresses large attention/GDP/FFN/shared-expert\nmatmuls (`wqkv`, `wo`, dense FFN, `shared_w1/w2`) while keeping GDP decay/beta/gate\n(`w_dbg`), MoE latent bottleneck (`down_proj`/`up_proj`), MTP input mix (`linear_e/h`),\nand DSA Lightning Indexer projections in `Q8_0`.",
-          "type": "string",
-          "const": "w4a16_g128_conservative"
+          "const": "w4-conservative"
         }
       ]
     },

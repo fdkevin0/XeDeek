@@ -195,6 +195,7 @@ fn finalize_loaded_engine(
     let info = engine.runtime_info();
     tracing::info!(
         model = %model_path.display(), model_name = %info.model_name, spec = info.dflash2_enabled,
+        weight_precision = %info.weight_precision, kv_precision = %info.kv_precision,
         load_ms = engine.load_ms(), max_ctx = info.max_ctx, hot_cap = info.hot_cap,
         vram_used_mib = info.vram_used_bytes / (1024 * 1024), "loaded engine"
     );

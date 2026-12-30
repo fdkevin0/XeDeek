@@ -74,6 +74,8 @@ async fn uds_runner_round_trip_ready_generate_idle_and_shutdown() {
         hot_cap: 16,
         num_experts: 64,
         moe_quant: "w3a16_g64".into(),
+        weight_precision: "native (W3A16/W4A16)".into(),
+        kv_precision: "Q8_0".into(),
         vram_used_bytes: 2_000_000,
         vram_cap_bytes: 16_000_000,
         dflash2_enabled: true,

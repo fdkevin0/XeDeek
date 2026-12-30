@@ -229,11 +229,21 @@ pub async fn cmd_status(json: bool, xdg: &XdgPaths) -> Result<()> {
         } else {
             "-".to_owned()
         };
+        let weights = if status.weight_precision.is_empty() {
+            "-"
+        } else {
+            status.weight_precision.as_str()
+        };
+        let kv = if status.kv_precision.is_empty() {
+            "-"
+        } else {
+            status.kv_precision.as_str()
+        };
         let ttl = lc
             .keep_alive_remaining_s
             .map_or_else(|| "forever".to_owned(), |s| format!("{s}s"));
         println!(
-            "Daemon   : running (http://{}:{})\nModel    : {model} (state={}, pid={pid})\nGPU      : {gpu} | VRAM={vram} | SPEC={spec}\nRuntime  : slots={}/{} | max_ctx={max_ctx} | ttl={ttl}",
+            "Daemon   : running (http://{}:{})\nModel    : {model} (state={}, pid={pid})\nGPU      : {gpu} | VRAM={vram} | SPEC={spec}\nWeights  : {weights} | KV={kv}\nRuntime  : slots={}/{} | max_ctx={max_ctx} | ttl={ttl}",
             status.host, status.port, lc.state.as_str(), status.available_slots, status.max_batch_size
         );
         if let Some(ref err) = lc.last_error {

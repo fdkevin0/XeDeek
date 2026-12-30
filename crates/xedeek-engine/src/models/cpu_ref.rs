@@ -975,6 +975,8 @@ impl CausalTarget for CpuRefCausalTarget {
             hot_cap: 0,
             num_experts: 0,
             moe_quant: "f32_cpu_ref".into(),
+            weight_precision: "native (F32 CPU)".into(),
+            kv_precision: "F32".into(),
             vram_used_bytes: 0,
             vram_cap_bytes: 0,
             dflash2_enabled: false,

@@ -52,69 +52,6 @@ impl AttnBias {
     }
 }
 
-/// Online dense-projection quantization mode for WideResidual (`NemoChonk`) models.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
-)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub enum DenseQuantMode {
-    /// Quantize all dense linear projections to `Q8_0` (`g128`).
-    #[default]
-    #[serde(rename = "q8_0", alias = "q8", alias = "q8-0")]
-    Q8_0,
-    /// Quantize eligible large dense linear projections (`N % 16 == 0`, `K % 128 == 0`) to
-    /// `W4A16_G128`, keeping `lm_head`, norms, routers, WideResidual scalars, and DSA
-    /// Lightning Indexer projections in higher precision.
-    #[serde(
-        rename = "w4a16_g128",
-        alias = "w4a16",
-        alias = "w4",
-        alias = "w4a16-g128"
-    )]
-    W4A16G128,
-    /// Conservative mixed-precision `W4A16_G128`: compresses large attention/GDP/FFN/shared-expert
-    /// matmuls (`wqkv`, `wo`, dense FFN, `shared_w1/w2`) while keeping GDP decay/beta/gate
-    /// (`w_dbg`), MoE latent bottleneck (`down_proj`/`up_proj`), MTP input mix (`linear_e/h`),
-    /// and DSA Lightning Indexer projections in `Q8_0`.
-    #[serde(
-        rename = "w4a16_g128_conservative",
-        alias = "w4a16-g128-conservative",
-        alias = "w4a16-conservative",
-        alias = "w4a16_conservative",
-        alias = "conservative"
-    )]
-    W4A16G128Conservative,
-}
-
-impl core::fmt::Display for DenseQuantMode {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
-            Self::Q8_0 => "q8_0",
-            Self::W4A16G128 => "w4a16_g128",
-            Self::W4A16G128Conservative => "w4a16_g128_conservative",
-        })
-    }
-}
-
-impl core::str::FromStr for DenseQuantMode {
-    type Err = CoreError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "q8_0" | "q8" | "q8-0" => Ok(Self::Q8_0),
-            "w4a16_g128" | "w4a16-g128" | "w4a16" | "w4" => Ok(Self::W4A16G128),
-            "w4a16_g128_conservative"
-            | "w4a16-g128-conservative"
-            | "w4a16_conservative"
-            | "w4a16-conservative"
-            | "conservative" => Ok(Self::W4A16G128Conservative),
-            other => Err(CoreError::Validation(format!(
-                "invalid dense_quant mode `{other}` (expected q8_0, w4a16_g128, or w4a16_g128_conservative)"
-            ))),
-        }
-    }
-}
-
 /// Token-mixing operator for a fused Mistral 5 (`NemoChonk`) decoder block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum NemoChonkMixerKind {
@@ -963,44 +900,5 @@ fn ensure_cfg(ok: bool, msg: &'static str) -> Result<(), CoreError> {
         Ok(())
     } else {
         Err(CoreError::InvalidConfig(msg))
-    }
-}
-
-#[cfg(test)]
-mod dense_quant_tests {
-    use super::DenseQuantMode;
-
-    #[test]
-    fn dense_quant_mode_parses_formats_and_serde_roundtrips() {
-        assert_eq!(DenseQuantMode::default(), DenseQuantMode::Q8_0);
-        assert_eq!(DenseQuantMode::Q8_0.to_string(), "q8_0");
-        assert_eq!(DenseQuantMode::W4A16G128.to_string(), "w4a16_g128");
-        assert_eq!(
-            DenseQuantMode::W4A16G128Conservative.to_string(),
-            "w4a16_g128_conservative"
-        );
-        assert_eq!(
-            "q8".parse::<DenseQuantMode>().unwrap(),
-            DenseQuantMode::Q8_0
-        );
-        assert_eq!(
-            "W4A16_G128".parse::<DenseQuantMode>().unwrap(),
-            DenseQuantMode::W4A16G128
-        );
-        assert_eq!(
-            "w4a16".parse::<DenseQuantMode>().unwrap(),
-            DenseQuantMode::W4A16G128
-        );
-        assert_eq!(
-            "w4a16-conservative".parse::<DenseQuantMode>().unwrap(),
-            DenseQuantMode::W4A16G128Conservative
-        );
-        assert!("fp8".parse::<DenseQuantMode>().is_err());
-        let json = serde_json::to_string(&DenseQuantMode::W4A16G128).unwrap();
-        assert_eq!(json, "\"w4a16_g128\"");
-        assert_eq!(
-            serde_json::from_str::<DenseQuantMode>("\"w4a16-conservative\"").unwrap(),
-            DenseQuantMode::W4A16G128Conservative
-        );
     }
 }

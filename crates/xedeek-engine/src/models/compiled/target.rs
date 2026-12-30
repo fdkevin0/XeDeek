@@ -423,6 +423,28 @@ impl CompiledEngine {
         })
     }
 
+    /// Effective KV cache quantization format (`"Q8_0"`, `"Q4_0"`, or `"K8V4"`).
+    #[must_use]
+    pub(crate) fn effective_kv_precision(&self) -> &'static str {
+        use xedeek_core::quant::kv_q4::KvQuantMode;
+        let q = match &self.kv_store {
+            CompiledKvStore::Paged(kv) => kv.view().kv_quant(),
+            CompiledKvStore::Tiered(tkv) => tkv.kv_quant,
+            CompiledKvStore::Arena { kv_quant, .. } => {
+                if self.cfg.has_mla() {
+                    KvQuantMode::Q8_0
+                } else {
+                    *kv_quant
+                }
+            }
+        };
+        match q {
+            KvQuantMode::Q8_0 => "Q8_0",
+            KvQuantMode::Q4_0 => "Q4_0",
+            KvQuantMode::K8V4 => "K8V4",
+        }
+    }
+
     fn flush_moe_hot_order(&mut self) -> Result<(), EngineError> {
         let is_wide = self.is_wide_res();
         if let Some(mx) = self.moe.exec.as_mut() {
@@ -482,7 +504,10 @@ impl CausalTarget for CompiledEngine {
             tot
         };
         args!(ModelRuntimeInfo; model_name: self.model_name.clone(), max_ctx: self.max_ctx as i32, hot_cap: hot_cap,
-            num_experts: num_experts, moe_quant: moe_quant, vram_used_bytes: tot, vram_cap_bytes: cap,
+            num_experts: num_experts, moe_quant: moe_quant,
+            weight_precision: self.effective_weight_precision.clone(),
+            kv_precision: self.effective_kv_precision().to_owned(),
+            vram_used_bytes: tot, vram_cap_bytes: cap,
             dflash2_enabled: self.has_mtp())
     }
 

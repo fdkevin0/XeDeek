@@ -1032,6 +1032,147 @@ fn populate_gguf_family_ffn_config(
     }
 }
 
+const GGUF_QUANTIZED_DENSE_SUFFIXES: &[&str] = &[
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_qkv.weight",
+    "attn_gate.weight",
+    "attn_output.weight",
+    "attn_q_a.weight",
+    "attn_q_b.weight",
+    "attn_kv_a_mqa.weight",
+    "attn_k_b.weight",
+    "attn_v_b.weight",
+    "attn_kv_b.weight",
+    "ssm_out.weight",
+    "ffn_gate.weight",
+    "ffn_up.weight",
+    "ffn_gate_up.weight",
+    "ffn_down.weight",
+    "ffn_gate_shexp.weight",
+    "ffn_up_shexp.weight",
+    "ffn_down_shexp.weight",
+];
+
+/// Pass-1 header audit of online lossy RTN quantization performed when loading a GGUF checkpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GgufOnlineQuantAudit {
+    /// `true` when at least one floating (`F32`/`F16`/`BF16`) dense linear or `lm_head` tensor
+    /// will be quantized online to `Q8_0`.
+    pub float_dense_to_q8: bool,
+    /// `true` when at least one non-MXFP4 MoE expert tensor (`F32`/`F16`/`BF16`/`Q8_0`/`Q6_K`/`Q5_*`)
+    /// will be quantized online to `W4A16_G32_ASYM`.
+    pub high_prec_moe_to_w4: bool,
+    /// First offending `(tensor_name, src_ggml_type, target_dtype)` triggering online RTN.
+    pub first_online_rtn: Option<(String, &'static str, &'static str)>,
+}
+
+impl GgufOnlineQuantAudit {
+    /// Returns `true` if loading this GGUF checkpoint performs any online lossy RTN quantization.
+    #[must_use]
+    pub const fn has_online_rtn(&self) -> bool {
+        self.float_dense_to_q8 || self.high_prec_moe_to_w4
+    }
+}
+
+/// Scans GGUF tensor headers (`< 1 ms`, zero payload reads) to determine whether any dense linear,
+/// `lm_head`, or MoE expert tensor requires online lossy RTN quantization.
+#[must_use]
+pub fn audit_gguf_online_quant(gguf: &GgufLoader, meta: &GgufArchMeta) -> GgufOnlineQuantAudit {
+    let mut audit = GgufOnlineQuantAudit::default();
+    let is_float = |dt: GgmlType| matches!(dt, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+    let lm_name = if meta.config.tie_word_embeddings || !gguf.has_tensor("output.weight") {
+        "token_embd.weight"
+    } else {
+        "output.weight"
+    };
+    if let Ok(info) = gguf.tensor_info(lm_name) {
+        if is_float(info.ggml_type) {
+            audit.float_dense_to_q8 = true;
+            audit.first_online_rtn.get_or_insert((
+                lm_name.to_owned(),
+                info.ggml_type.name(),
+                "Q8_0",
+            ));
+        }
+    }
+    for l in 0..meta.config.num_hidden_layers {
+        let pfx = format!("blk.{l}");
+        for suffix in GGUF_QUANTIZED_DENSE_SUFFIXES {
+            let tname = format!("{pfx}.{suffix}");
+            if let Ok(info) = gguf.tensor_info(&tname) {
+                if is_float(info.ggml_type) {
+                    audit.float_dense_to_q8 = true;
+                    audit
+                        .first_online_rtn
+                        .get_or_insert((tname, info.ggml_type.name(), "Q8_0"));
+                }
+            }
+        }
+        if meta.config.has_moe() && meta.gu_dtype != TensorDType::Mxfp4G32 {
+            let stacked_gu = gguf.has_tensor(&format!("{pfx}.ffn_gate_exps.weight"))
+                || gguf.has_tensor(&format!("{pfx}.ffn_gate_up_exps.weight"));
+            if stacked_gu {
+                for suffix in [
+                    "ffn_gate_exps.weight",
+                    "ffn_up_exps.weight",
+                    "ffn_gate_up_exps.weight",
+                ] {
+                    audit_gguf_moe_tensor(gguf, format!("{pfx}.{suffix}"), &mut audit);
+                }
+            } else if gguf.has_tensor(&format!("{pfx}.ffn_gate.0.weight")) {
+                for e in 0..meta.config.moe.num_experts {
+                    audit_gguf_moe_tensor(gguf, format!("{pfx}.ffn_gate.{e}.weight"), &mut audit);
+                    audit_gguf_moe_tensor(gguf, format!("{pfx}.ffn_up.{e}.weight"), &mut audit);
+                }
+            }
+            let stacked_dn = format!("{pfx}.ffn_down_exps.weight");
+            if gguf.has_tensor(&stacked_dn) {
+                audit_gguf_moe_tensor(gguf, stacked_dn, &mut audit);
+            } else if gguf.has_tensor(&format!("{pfx}.ffn_down.0.weight")) {
+                for e in 0..meta.config.moe.num_experts {
+                    audit_gguf_moe_tensor(gguf, format!("{pfx}.ffn_down.{e}.weight"), &mut audit);
+                }
+            }
+        }
+    }
+    audit
+}
+
+fn audit_gguf_moe_tensor(gguf: &GgufLoader, tname: String, audit: &mut GgufOnlineQuantAudit) {
+    if let Ok(info) = gguf.tensor_info(&tname) {
+        if matches!(
+            info.ggml_type,
+            GgmlType::F32
+                | GgmlType::F16
+                | GgmlType::BF16
+                | GgmlType::Q8_0
+                | GgmlType::Q6_K
+                | GgmlType::Q5_K
+                | GgmlType::Q5_0
+                | GgmlType::Q5_1
+        ) {
+            audit.high_prec_moe_to_w4 = true;
+            if audit.first_online_rtn.is_none() {
+                audit.first_online_rtn = Some((tname, info.ggml_type.name(), "W4A16_G32_ASYM"));
+            }
+        }
+    }
+}
+
+/// Rejects GGUF checkpoints that would silently perform online lossy RTN quantization under
+/// explicit `WeightPrecision::Native`.
+pub fn require_native_gguf(gguf: &GgufLoader, meta: &GgufArchMeta) -> Result<(), HfError> {
+    let audit = audit_gguf_online_quant(gguf, meta);
+    if let Some((tensor, src_dt, dst_dt)) = audit.first_online_rtn {
+        return Err(HfError::UnsupportedDtype(format!(
+            "GGUF tensor `{tensor}` ({src_dt}) requires online RTN quantization to {dst_dt}, which is forbidden under weight_precision=native. Use an offline prequantized checkpoint (e.g. Q4_K/MXFP4 GGUF or AutoRound) or explicitly select --weight-precision auto (or --weight-precision q8)"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_gguf_dense_layer_dtypes(
     gguf: &GgufLoader,
     num_hidden_layers: u32,
@@ -1047,31 +1188,11 @@ fn validate_gguf_dense_layer_dtypes(
     // Check every dense layer's GGML types up-front in Pass 1 so unsupported 1–3 bit quants fail in `< 5 ms`.
     for l in 0..num_hidden_layers {
         let pfx = format!("blk.{l}");
-        for suffix in [
-            "attn_q.weight",
-            "attn_k.weight",
-            "attn_v.weight",
-            "attn_qkv.weight",
-            "attn_gate.weight",
-            "attn_output.weight",
-            "attn_q_a.weight",
-            "attn_q_b.weight",
-            "attn_kv_a_mqa.weight",
-            "attn_k_b.weight",
-            "attn_v_b.weight",
-            "attn_kv_b.weight",
+        for suffix in GGUF_QUANTIZED_DENSE_SUFFIXES.iter().copied().chain([
             "ssm_alpha.weight",
             "ssm_beta.weight",
             "ssm_conv1d.weight",
-            "ssm_out.weight",
-            "ffn_gate.weight",
-            "ffn_up.weight",
-            "ffn_gate_up.weight",
-            "ffn_down.weight",
-            "ffn_gate_shexp.weight",
-            "ffn_up_shexp.weight",
-            "ffn_down_shexp.weight",
-        ] {
+        ]) {
             let tname = format!("{pfx}.{suffix}");
             if gguf.has_tensor(&tname) {
                 let dt = gguf.tensor_info(&tname)?.ggml_type;

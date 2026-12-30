@@ -81,6 +81,8 @@ impl InferenceEngine for MockEngine {
         ModelRuntimeInfo {
             model_name: self.cfg.model_name.clone(),
             max_ctx: self.cfg.max_ctx,
+            weight_precision: "native (mock)".into(),
+            kv_precision: "Q8_0".into(),
             dflash2_enabled: self.cfg.dflash2_enabled,
             ..ModelRuntimeInfo::default()
         }

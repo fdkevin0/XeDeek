@@ -5,11 +5,10 @@
 
 use bytemuck::cast_slice;
 use xedeek_core::arch::{ChannelMixerSpec, LayerPlan, TensorNamingSpec, TokenMixerSpec};
+use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::q8::{quantize_q8_group_into_tile, Q8G128Spec};
 use xedeek_core::quant::w4a16::{quantize_w4a16_group_into_tile, W4A16G128Spec};
-use xedeek_core::{
-    DenseQuantMode, MemoryClass, ModelConfig, NemoChonkFfnKind, NemoChonkMixerKind, TensorDType,
-};
+use xedeek_core::{MemoryClass, ModelConfig, NemoChonkFfnKind, NemoChonkMixerKind, TensorDType};
 use xedeek_gpu::{DeviceArena, ImmediateList, KernelUnit, DEFAULT_ARENA_ALIGNMENT};
 use xedeek_model_io::{
     load_conv1d_tap_major_f32, load_fused_qkv_q8_padded_k, load_nemochonk_mxfp4_experts_layer,
@@ -64,14 +63,13 @@ pub(super) const WIDE_RES_W4A16_KERNEL_UNITS: &[KernelUnit] = &[
 
 const COLD_LOAD_PIPELINE_DEPTH: usize = 2;
 
-/// Semantic role of a WideResidual dense projection governing mixed-precision selection.
+/// Model-agnostic semantic sensitivity role governing mixed-precision projection quantization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WideDenseRole {
+pub(crate) enum ProjectionSensitivityRole {
     /// Large feed-forward, attention QKV/O, GDP QKV/O, and shared-expert matmuls.
     LargeMatmul,
     /// Sensitive recurrent/bottleneck/draft projections (`gdp.w_dbg`, MoE `down_proj`/`up_proj`,
-    /// MTP `linear_e`/`linear_h`): compressed in `W4A16G128`, kept `Q8_0` in
-    /// `W4A16G128Conservative` and `Q8_0`.
+    /// MTP `linear_e`/`linear_h`): compressed in `W4`, kept `Q8_0` in `W4Conservative` and `Q8`/`Auto`.
     SensitiveGating,
     /// Always kept `Q8_0` (DSA Lightning Indexer projections).
     Indexer,
@@ -80,25 +78,39 @@ pub(crate) enum WideDenseRole {
 /// Single-source-of-truth quantization policy for every WideResidual dense projection.
 #[inline]
 pub(crate) const fn dense_proj_quant(
-    mode: DenseQuantMode,
-    role: WideDenseRole,
+    precision: WeightPrecision,
+    role: ProjectionSensitivityRole,
     rows: usize,
     cols: usize,
 ) -> WeightQuant {
     let want_w4 = matches!(
-        (mode, role),
+        (precision, role),
         (
-            DenseQuantMode::W4A16G128,
-            WideDenseRole::LargeMatmul | WideDenseRole::SensitiveGating
+            WeightPrecision::W4,
+            ProjectionSensitivityRole::LargeMatmul | ProjectionSensitivityRole::SensitiveGating
         ) | (
-            DenseQuantMode::W4A16G128Conservative,
-            WideDenseRole::LargeMatmul
+            WeightPrecision::W4Conservative,
+            ProjectionSensitivityRole::LargeMatmul
         )
     );
     if want_w4 && rows > 0 && cols > 0 && rows.is_multiple_of(16) && cols.is_multiple_of(128) {
         WeightQuant::W4A16G128
     } else {
         WeightQuant::Q8G128
+    }
+}
+
+/// Formats the truthful effective weight precision label for WideResidual (`NemoChonk`) models.
+#[must_use]
+pub(crate) fn format_wide_res_weight_precision(precision: WeightPrecision) -> String {
+    match precision {
+        WeightPrecision::Auto => "auto [online RTN: BF16 -> Q8_0]".into(),
+        WeightPrecision::Q8 => "q8 [online RTN: BF16 -> Q8_0]".into(),
+        WeightPrecision::W4 => "w4 [online RTN: BF16 -> W4A16_G128]".into(),
+        WeightPrecision::W4Conservative => {
+            "w4-conservative [online RTN: BF16 -> W4A16_G128 (conservative)]".into()
+        }
+        WeightPrecision::Native => "native".into(),
     }
 }
 
@@ -512,21 +524,26 @@ enum StageIo<'a, 'b> {
         src: &'a CheckpointSource,
         ld: &'a SafetensorsLoader,
         w: usize,
-        dense_quant: DenseQuantMode,
+        weight_precision: WeightPrecision,
         out: StageData,
     },
     Pass {
         p: &'a mut WeightPass<'b>,
-        dense_quant: DenseQuantMode,
+        weight_precision: WeightPrecision,
         data: Option<(StageData, usize, usize)>,
     },
 }
 
 impl StageIo<'_, '_> {
     #[inline]
-    const fn dense_quant(&self) -> DenseQuantMode {
+    const fn weight_precision(&self) -> WeightPrecision {
         match *self {
-            Self::Prep { dense_quant, .. } | Self::Pass { dense_quant, .. } => dense_quant,
+            Self::Prep {
+                weight_precision, ..
+            }
+            | Self::Pass {
+                weight_precision, ..
+            } => weight_precision,
         }
     }
 
@@ -597,7 +614,7 @@ impl StageIo<'_, '_> {
 
     fn lin(
         &mut self,
-        role: WideDenseRole,
+        role: ProjectionSensitivityRole,
         r: usize,
         c: usize,
         load: impl FnOnce(
@@ -607,7 +624,7 @@ impl StageIo<'_, '_> {
             usize,
         ) -> Result<PackedLinear, EngineError>,
     ) -> Result<LinearWeight, EngineError> {
-        let quant = dense_proj_quant(self.dense_quant(), role, r, c);
+        let quant = dense_proj_quant(self.weight_precision(), role, r, c);
         match self {
             Self::Prep {
                 src, ld, w, out, ..
@@ -628,7 +645,7 @@ impl StageIo<'_, '_> {
 
     fn proj(
         &mut self,
-        role: WideDenseRole,
+        role: ProjectionSensitivityRole,
         key: &str,
         r: usize,
         c: usize,
@@ -640,7 +657,7 @@ impl StageIo<'_, '_> {
 
     fn qkv(
         &mut self,
-        role: WideDenseRole,
+        role: ProjectionSensitivityRole,
         ks: [&str; 3],
         r: usize,
         c: usize,
@@ -649,7 +666,12 @@ impl StageIo<'_, '_> {
     }
 
     fn mtp_pair(&mut self, dim: usize) -> Result<[LinearWeight; 2], EngineError> {
-        let quant = dense_proj_quant(self.dense_quant(), WideDenseRole::SensitiveGating, dim, dim);
+        let quant = dense_proj_quant(
+            self.weight_precision(),
+            ProjectionSensitivityRole::SensitiveGating,
+            dim,
+            dim,
+        );
         match self {
             Self::Prep { ld, w, out, .. } => {
                 out.packed
@@ -775,13 +797,13 @@ fn visit_gdp(
 ) -> Result<GdpLayerWeights, EngineError> {
     let k = |s| format!("{p}.{s}");
     let wqkv = io.qkv(
-        WideDenseRole::LargeMatmul,
+        ProjectionSensitivityRole::LargeMatmul,
         [&k("wq"), &k("wk"), &k("wv")],
         d.gdp_heads * 704,
         d.dim,
     )?;
     let w_dbg = io.qkv(
-        WideDenseRole::SensitiveGating,
+        ProjectionSensitivityRole::SensitiveGating,
         [&k("w_decay"), &k("w_beta"), &k("wo_gate")],
         d.gdp_heads * 68,
         d.dim,
@@ -797,7 +819,7 @@ fn visit_gdp(
     })?;
     let o_norm = io.norm(&k("o_norm.weight"), d.gdp_heads * 64)?;
     let wo = io.proj(
-        WideDenseRole::LargeMatmul,
+        ProjectionSensitivityRole::LargeMatmul,
         &k("wo"),
         d.dim,
         d.gdp_heads * 64,
@@ -818,26 +840,34 @@ fn visit_dsa(
         |s| format!("{p}.{s}"),
     );
     let wqkv = io.qkv(
-        WideDenseRole::LargeMatmul,
+        ProjectionSensitivityRole::LargeMatmul,
         [&k("wq"), &k("wk"), &k("wv")],
         qd + 2 * d.head_dim,
         d.dim,
     )?;
-    let wo = io.proj(WideDenseRole::LargeMatmul, &k("wo"), d.dim, qd)?;
+    let wo = io.proj(ProjectionSensitivityRole::LargeMatmul, &k("wo"), d.dim, qd)?;
     let idx_q_norm_w = io.norm(&k("indexer.q_input_norm.weight"), d.dim)?;
     let idx_q_norm_b = io.norm(&k("indexer.q_input_norm.bias"), d.dim)?;
     let idx_k_norm_w = io.norm(&k("indexer.k_norm.weight"), d.idx_dim)?;
     let idx_k_norm_b = io.norm(&k("indexer.k_norm.bias"), d.idx_dim)?;
     let idx_wq_b = io.proj(
-        WideDenseRole::Indexer,
+        ProjectionSensitivityRole::Indexer,
         &k("indexer.wq_b"),
         d.idx_heads * d.idx_dim,
         d.dim,
     )?;
-    let idx_wk = io.proj(WideDenseRole::Indexer, &k("indexer.wk"), d.idx_dim, d.dim)?;
-    let idx_weights_proj = io.lin(WideDenseRole::Indexer, piw, d.dim, |_, ld, _, w| {
-        load_idx_w_proj(ld, p, piw, d.dim, w)
-    })?;
+    let idx_wk = io.proj(
+        ProjectionSensitivityRole::Indexer,
+        &k("indexer.wk"),
+        d.idx_dim,
+        d.dim,
+    )?;
+    let idx_weights_proj = io.lin(
+        ProjectionSensitivityRole::Indexer,
+        piw,
+        d.dim,
+        |_, ld, _, w| load_idx_w_proj(ld, p, piw, d.dim, w),
+    )?;
     Ok(
         args!(DsaLayerWeights; wqkv: wqkv, wo: wo, idx_q_norm_w: idx_q_norm_w, idx_q_norm_b: idx_q_norm_b,
         idx_k_norm_w: idx_k_norm_w, idx_k_norm_b: idx_k_norm_b, idx_wq_b: idx_wq_b, idx_wk: idx_wk, idx_weights_proj: idx_weights_proj),
@@ -875,26 +905,26 @@ fn visit_moe(
     })?;
     let rb_idx = has_b.then(|| io.last_buf_idx());
     let down_proj = io.proj(
-        WideDenseRole::SensitiveGating,
+        ProjectionSensitivityRole::SensitiveGating,
         &k("routed_expert_down_proj"),
         d.latent,
         d.dim,
     )?;
     let expert_norm = io.norm(&k("routed_expert_norm.weight"), d.latent)?;
     let up_proj = io.proj(
-        WideDenseRole::SensitiveGating,
+        ProjectionSensitivityRole::SensitiveGating,
         &k("routed_expert_up_proj"),
         d.dim,
         d.latent,
     )?;
     let shared_w1 = io.proj(
-        WideDenseRole::LargeMatmul,
+        ProjectionSensitivityRole::LargeMatmul,
         &k("shared_experts.w1"),
         d.moe_inter,
         d.dim,
     )?;
     let shared_w2 = io.proj(
-        WideDenseRole::LargeMatmul,
+        ProjectionSensitivityRole::LargeMatmul,
         &k("shared_experts.w2"),
         d.dim,
         d.moe_inter,
@@ -962,13 +992,13 @@ fn visit_block(
                 ChannelMixerSpec::DenseMlp { .. } => {
                     ChannelMixerWeights::Dense(DenseMlpWeights::Relu2 {
                         w1: io.proj(
-                            WideDenseRole::LargeMatmul,
+                            ProjectionSensitivityRole::LargeMatmul,
                             &format!("{fp}.ffn.ffn.w1"),
                             d.dense_inter,
                             d.dim,
                         )?,
                         w2: io.proj(
-                            WideDenseRole::LargeMatmul,
+                            ProjectionSensitivityRole::LargeMatmul,
                             &format!("{fp}.ffn.ffn.w2"),
                             d.dim,
                             d.dense_inter,
@@ -1031,12 +1061,12 @@ fn visit_mtp(
 pub(crate) fn estimate_dense_bytes(
     cfg: &ModelConfig,
     d: &NemoChonkDims,
-    dense_quant: DenseQuantMode,
+    weight_precision: WeightPrecision,
 ) -> usize {
-    use WideDenseRole::{Indexer, LargeMatmul, SensitiveGating};
+    use ProjectionSensitivityRole::{Indexer, LargeMatmul, SensitiveGating};
     let (a, dim, qd) = (align_up, d.dim, d.n_heads * d.head_dim);
-    let q = |role: WideDenseRole, r: usize, c: usize| {
-        lin_aligned_bytes(dense_proj_quant(dense_quant, role, r, c), r, c)
+    let q = |role: ProjectionSensitivityRole, r: usize, c: usize| {
+        lin_aligned_bytes(dense_proj_quant(weight_precision, role, r, c), r, c)
     };
     let dsa = q(LargeMatmul, qd + 2 * d.head_dim, dim)
         + q(LargeMatmul, dim, qd)
@@ -1182,8 +1212,8 @@ pub(super) fn load_wide_res_parts(
     let _ = ws_p.reserve_layout::<CompiledWsSlices>(compiled_ws_spec_wide_res(
         lc.cfg, lc.max_ctx, lc.chunk_m, has_mtp,
     ))?;
-    let dense_quant = lc.opts.dense_quant;
-    let dense_bytes = estimate_dense_bytes(lc.cfg, &dims, dense_quant);
+    let weight_precision = lc.opts.weight_precision;
+    let dense_bytes = estimate_dense_bytes(lc.cfg, &dims, weight_precision);
     let fixed_vram = lm_head.vram_bytes()
         + dsa_kv.vram_bytes()
         + (state_bytes + ws_p.total_reserved_bytes() + dense_bytes + 128 * 1024 * 1024) as u64;
@@ -1215,8 +1245,9 @@ pub(super) fn load_wide_res_parts(
         dims.num_experts,
         lc.opts,
     );
+    let effective_weight_precision = format_wide_res_weight_precision(weight_precision);
     tracing::info!(
-        dense_quant = %dense_quant,
+        weight_precision = %effective_weight_precision,
         dense_mib = dense_bytes / (1024 * 1024),
         hot_cap,
         num_experts = dims.num_experts,
@@ -1269,7 +1300,7 @@ pub(super) fn load_wide_res_parts(
          -> Result<(), EngineError> {
             let mut io = StageIo::Pass {
                 p,
-                dense_quant,
+                weight_precision,
                 data: data.map(|d| (d, 0, 0)),
             };
             match visit_stage(
@@ -1298,7 +1329,7 @@ pub(super) fn load_wide_res_parts(
                 tasks.iter().copied(),
                 COLD_LOAD_PIPELINE_DEPTH,
                 |st| -> Result<(StageKind, StageData), EngineError> {
-                    let mut io = args!(StageIo::Prep; src: lc.src, ld: ld, w: workers, dense_quant: dense_quant, out: StageData::default());
+                    let mut io = args!(StageIo::Prep; src: lc.src, ld: ld, w: workers, weight_precision: weight_precision, out: StageData::default());
                     let _ = visit_stage(
                         st,
                         &mut io,
@@ -1371,6 +1402,7 @@ pub(super) fn load_wide_res_parts(
         dhc_ws: None, ple: None, prefill_plan: crate::kv::PrefillPlan::Chunked(lc.chunk_m),
         step_bytes: None, batch_scratch: None, mtp: mtp,
         moe_exec: Some(moe_exec), hot_order_path: hot_order_path, weight_label: "mxfp4_g32",
-        hf_fingerprint: fp_str.to_owned(), nvme_fp: nemochonk_nvme_fingerprint(fp_str, &dims, dense_quant),
+        effective_weight_precision: effective_weight_precision,
+        hf_fingerprint: fp_str.to_owned(), nvme_fp: nemochonk_nvme_fingerprint(fp_str, &dims, weight_precision),
         nvme_stage_bytes: nvme_stage_bytes, vram_cap_bytes: vram_cap_bytes))
 }

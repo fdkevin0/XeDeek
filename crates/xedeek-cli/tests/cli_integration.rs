@@ -585,7 +585,15 @@ async fn unified_cli_use_save_status_and_chat_end_to_end_with_mock_engine() {
     assert_eq!(spec.draft_model, Some(PathBuf::from("spec-draft")));
 
     let status_off = run_cli_ok(tmp.path(), "status", None).await;
-    assert_contains_all(&status_off, &["SPEC=off", "model-spec"]);
+    assert_contains_all(
+        &status_off,
+        &[
+            "SPEC=off",
+            "model-spec",
+            "Weights  : native (mock)",
+            "KV=Q8_0",
+        ],
+    );
 
     run_cli_ok(tmp.path(), "use --spec --max-ctx 8192 --save", None).await;
     let saved = ModelRegistry::load(xdg.models_registry_path()).unwrap();
@@ -595,7 +603,14 @@ async fn unified_cli_use_save_status_and_chat_end_to_end_with_mock_engine() {
 
     assert_json_subset(
         &run_cli_json(tmp.path(), "status --json").await,
-        &json!({"daemon_running": true, "lifecycle": {"active_model": "model-spec"}, "spec_enabled": true, "max_ctx": 8192}),
+        &json!({
+            "daemon_running": true,
+            "lifecycle": {"active_model": "model-spec"},
+            "spec_enabled": true,
+            "max_ctx": 8192,
+            "weight_precision": "native (mock)",
+            "kv_precision": "Q8_0"
+        }),
     );
 
     assert_eq!(run_cli_ok(tmp.path(), "chat ping", None).await.trim(), "ok");

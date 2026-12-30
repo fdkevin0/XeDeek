@@ -69,7 +69,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "NemoChonk-Nano-95B",
         hf_repo: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
         quant: "MXFP4_G32",
-        default_weight_precision: Some(WeightPrecision::Q8),
+        default_weight_precision: None,
         min_vram_gib: 16,
         min_ram_gib: 64,
         peak_vram_gib: 15.0,
@@ -84,7 +84,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "GLM-4.7-Flash",
         hf_repo: "Intel/GLM-4.7-Flash-int4-AutoRound",
         quant: "W4A16_G128",
-        default_weight_precision: Some(WeightPrecision::Q8),
+        default_weight_precision: None,
         min_vram_gib: 16,
         min_ram_gib: 32,
         peak_vram_gib: 14.9,
@@ -99,7 +99,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "gpt-oss-20b",
         hf_repo: "openai/gpt-oss-20b",
         quant: "MXFP4_G32",
-        default_weight_precision: Some(WeightPrecision::Q8),
+        default_weight_precision: None,
         min_vram_gib: 12,
         min_ram_gib: 24,
         peak_vram_gib: 11.1,
@@ -189,7 +189,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         display_name: "Inkling-2-Mini",
         hf_repo: "thinkingmachines/Inkling-2-Mini",
         quant: "NVFP4_G16",
-        default_weight_precision: Some(WeightPrecision::W4),
+        default_weight_precision: None,
         min_vram_gib: 16,
         min_ram_gib: 24,
         peak_vram_gib: 13.7,
@@ -545,7 +545,7 @@ mod tests {
 
         let nemo = resolve_curated_alias("nemochonk-nano").expect("nemochonk-nano");
         assert_eq!(nemo.hf_repo, "mistralai/NemoChonk-Nano-95B-A7B-Preview");
-        assert_eq!(nemo.default_weight_precision, Some(WeightPrecision::Q8));
+        assert_eq!(nemo.default_weight_precision, None);
 
         let glm = resolve_curated_alias("glm-4.7-flash").expect("glm-4.7-flash");
         assert_eq!(glm.hf_repo, "Intel/GLM-4.7-Flash-int4-AutoRound");
