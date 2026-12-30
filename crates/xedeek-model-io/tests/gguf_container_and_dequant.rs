@@ -13,16 +13,20 @@ use gguf_synth::{
 };
 use half::f16;
 use xedeek_core::quant::mxfp4::{decode_ue8m0_to_f32, dequantize_unpack_mxfp4_g32};
+use xedeek_core::quant::q8::dequantize_unpack_q8_g128;
+use xedeek_core::quant::w3a16::unpack_w3a16_g64;
 use xedeek_core::quant::w4a16_g32_asym::dequantize_unpack_w4a16_g32_asym;
 use xedeek_model_io::gguf::dequant::{
     dequantize_ggml_row_to_f32, repack_ggml_mxfp4_gate_up_to_mxfp4_g32,
-    repack_ggml_mxfp4_to_mxfp4_g32, stream_gguf_linear_to_w4a16_g32_asym, RopeRowUnpermute,
-    KVALUES_IQ4NL,
+    repack_ggml_mxfp4_to_mxfp4_g32, stream_gguf_linear, stream_gguf_moe_experts,
+    stream_gguf_slice_to_f16_bytes, ColMap, GdnVHeadUntile, Q8G128Packer, RopeRowUnpermute, RowMap,
+    W3G64Packer, W4G32AsymPacker, KVALUES_IQ4NL,
 };
+use xedeek_model_io::gguf::dequant_3bit::{IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS};
 use xedeek_model_io::gguf::{MAX_ARRAY_LEN, MAX_KV_COUNT, MAX_STRING_LEN, MAX_TENSOR_COUNT};
 use xedeek_model_io::{
     compute_gguf_fingerprint, compute_hf_dir_fingerprint, resolve_gguf_shards, GgmlType, GgufArray,
-    GgufLoader, GgufValue, HfError, PackedLinear,
+    GgufLoader, GgufValue, HfError, PackedExpertBank, PackedLinear,
 };
 
 #[test]
@@ -393,9 +397,8 @@ fn k_quant_iq4_mxfp4_dequantizers_and_lowbit_rejections() {
         GgmlType::IQ1_S,
         GgmlType::IQ1_M,
         GgmlType::IQ2_XXS,
-        GgmlType::IQ3_S,
-        GgmlType::Q2_K,
-        GgmlType::Q3_K,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ2_S,
         GgmlType::TQ1_0,
         GgmlType::TQ2_0,
     ]);
@@ -498,7 +501,15 @@ fn lossless_q4k_subnormals_and_q4_0_partial_rope_unpermute() {
     let gguf = GgufLoader::open(&gguf_path).unwrap();
 
     // Q4_K -> W4A16G32Asym preserves subnormal row 0 bit-identically and <= 0.5 ULP elsewhere.
-    let packed_q4k = stream_gguf_linear_to_w4a16_g32_asym(&gguf, "w_q4k", 0, 16, 16, None).unwrap();
+    let packed_q4k = stream_gguf_linear(
+        &gguf,
+        "w_q4k",
+        (0, 16),
+        (16, None),
+        (RowMap::Identity, ColMap::Identity),
+        W4G32AsymPacker,
+    )
+    .unwrap();
     let PackedLinear::W4a16G32Asym { qw, sc: sm, .. } = packed_q4k else {
         panic!("expected W4a16G32Asym");
     };
@@ -511,8 +522,15 @@ fn lossless_q4k_subnormals_and_q4_0_partial_rope_unpermute() {
         head_dim: 8,
         rot_dim: 6,
     };
-    let packed_q40 =
-        stream_gguf_linear_to_w4a16_g32_asym(&gguf, "w_q40", 0, 16, 16, Some(unperm)).unwrap();
+    let packed_q40 = stream_gguf_linear(
+        &gguf,
+        "w_q40",
+        (0, 16),
+        (16, None),
+        (RowMap::Rope(unperm), ColMap::Identity),
+        W4G32AsymPacker,
+    )
+    .unwrap();
     let PackedLinear::W4a16G32Asym {
         qw: qw0, sc: sm0, ..
     } = packed_q40
@@ -539,4 +557,333 @@ fn lossless_mxfp4_subnormal_e0_repack_and_e255_rejection() {
         .unwrap_err()
         .to_string();
     assert!(e255_err.contains("0xFF"), "{e255_err}");
+}
+
+fn pack_q3_k_scales_12(s: [u8; 16]) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    for i in 0..4 {
+        out[i] = (s[i] & 0x0F) | ((s[i + 8] & 0x0F) << 4);
+        out[i + 4] = (s[i + 4] & 0x0F) | ((s[i + 12] & 0x0F) << 4);
+        out[i + 8] = ((s[i] >> 4) & 3)
+            | (((s[i + 4] >> 4) & 3) << 2)
+            | (((s[i + 8] >> 4) & 3) << 4)
+            | (((s[i + 12] >> 4) & 3) << 6);
+    }
+    out
+}
+
+fn assert_grid_quad(got: &[f32], grid_u32: u32, db: f32, sign_byte: u8, bit_offset: usize) {
+    let bytes = grid_u32.to_le_bytes();
+    for k in 0..4 {
+        let sign = if (sign_byte & KMASK_IQ2XS[bit_offset + k]) != 0 {
+            -1.0f32
+        } else {
+            1.0f32
+        };
+        assert_eq!(got[k], db * f32::from(bytes[k]) * sign);
+    }
+}
+
+fn assert_iq3s_quad(got: &[f32], grid_u32: u32, db: f32, sign_byte: u8, bit_offset: usize) {
+    let bytes = grid_u32.to_le_bytes();
+    for k in 0..4 {
+        let sign = if (sign_byte & (1u8 << (bit_offset + k))) != 0 {
+            -1.0f32
+        } else {
+            1.0f32
+        };
+        assert_eq!(got[k], db * f32::from(bytes[k]) * sign);
+    }
+}
+
+fn build_q3k_golden_block() -> [u8; 110] {
+    let mut blk = [0u8; 110];
+    let mut s = [32u8; 16];
+    (s[0], s[1], s[2], s[15]) = (35, 28, 63, 0);
+    blk[0] = 0b0000_0001;
+    blk[31] = 0b1000_0000;
+    blk[32] = 0b00_00_11_10;
+    blk[32 + 16] = 0b00_00_00_01;
+    blk[32 + 63] = 0b11_00_00_00;
+    blk[96..108].copy_from_slice(&pack_q3_k_scales_12(s));
+    blk[108..110].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+    blk
+}
+
+fn build_iq3_xxs_golden_block() -> [u8; 98] {
+    let mut blk = [0u8; 98];
+    blk[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+    (blk[2], blk[3], blk[2 + 63]) = (0, 255, 137);
+    let aux0: u32 = (2u32 << 28) | 1u32;
+    blk[66..70].copy_from_slice(&aux0.to_le_bytes());
+    let aux7: u32 = (15u32 << 28) | (127u32 << 21);
+    blk[66 + 28..66 + 32].copy_from_slice(&aux7.to_le_bytes());
+    blk
+}
+
+fn build_iq3_s_golden_block() -> [u8; 110] {
+    let mut blk = [0u8; 110];
+    blk[0..2].copy_from_slice(&f16::from_f32(0.25).to_le_bytes());
+    (blk[2], blk[3], blk[2 + 63]) = (0, 255, 200);
+    (blk[66], blk[66 + 7]) = (0b0000_0010, 0x80);
+    (blk[74], blk[74 + 31]) = (0b1001_0001, 0xFF);
+    (blk[106], blk[109]) = (3 | (5 << 4), 0xF0);
+    blk
+}
+
+fn build_q2k_golden_block() -> [u8; 84] {
+    let mut blk = [0u8; 84];
+    (blk[0], blk[1], blk[2], blk[15]) = (0x23, 0x15, 0x34, 0x57);
+    (blk[16], blk[32], blk[79]) = (0xE4, 0x1B, 0x80);
+    blk[80..82].copy_from_slice(&f16::from_f32(0.25).to_le_bytes());
+    blk[82..84].copy_from_slice(&f16::from_f32(0.125).to_le_bytes());
+    blk
+}
+
+fn build_q2_0_golden_block() -> [u8; 18] {
+    let mut blk = [0u8; 18];
+    blk[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+    (blk[2], blk[17]) = (0xE4, 0x73);
+    blk
+}
+
+#[test]
+fn three_bit_and_q2_dequantizers_match_llama_cpp_formulas() {
+    let mut out256 = [0.0f32; 256];
+    let mut out64 = [0.0f32; 64];
+
+    // 1. Q3_K (signed 6-bit scales s-32, hmask high bit, low 2-bit qs)
+    dequantize_ggml_row_to_f32(
+        GgmlType::Q3_K,
+        &build_q3k_golden_block(),
+        256,
+        &mut out256,
+        "q3k",
+    )
+    .unwrap();
+    assert_eq!(out256[0], 3.0);
+    assert_eq!(out256[16], 6.0);
+    assert_eq!(out256[32], -15.5);
+    assert_eq!(out256[255], -48.0);
+
+    // 2. IQ3_XXS (grid indices 0, 255, 137 + ksigns_iq2xs + 4-bit scale)
+    dequantize_ggml_row_to_f32(
+        GgmlType::IQ3_XXS,
+        &build_iq3_xxs_golden_block(),
+        256,
+        &mut out256,
+        "iq3_xxs",
+    )
+    .unwrap();
+    assert_grid_quad(&out256[0..4], IQ3XXS_GRID[0], 0.625, KSIGNS_IQ2XS[1], 0);
+    assert_grid_quad(&out256[4..8], IQ3XXS_GRID[255], 0.625, KSIGNS_IQ2XS[1], 4);
+    assert_grid_quad(
+        &out256[252..256],
+        IQ3XXS_GRID[137],
+        3.875,
+        KSIGNS_IQ2XS[127],
+        4,
+    );
+
+    // 3. IQ3_S (9-bit grid indices 0, 511, 456 + raw signs + 4-bit scales)
+    dequantize_ggml_row_to_f32(
+        GgmlType::IQ3_S,
+        &build_iq3_s_golden_block(),
+        256,
+        &mut out256,
+        "iq3_s",
+    )
+    .unwrap();
+    assert_iq3s_quad(&out256[0..4], IQ3S_GRID[0], 1.75, 0b1001_0001, 0);
+    assert_iq3s_quad(&out256[4..8], IQ3S_GRID[511], 1.75, 0b1001_0001, 4);
+    assert_iq3s_quad(&out256[252..256], IQ3S_GRID[456], 7.75, 0xFF, 4);
+
+    // 4. Q2_K (asymmetric 4-bit scale/min + 2-bit qs)
+    dequantize_ggml_row_to_f32(
+        GgmlType::Q2_K,
+        &build_q2k_golden_block(),
+        256,
+        &mut out256,
+        "q2k",
+    )
+    .unwrap();
+    assert_eq!(out256[0], -0.25);
+    assert_eq!(out256[16], 3.625);
+    assert_eq!(out256[32], 0.625);
+    assert_eq!(out256[255], 2.875);
+
+    // 5. Q2_0 (64-element contiguous 2-bit block: 00=-1, 01=0, 10=+1, 11=+2)
+    dequantize_ggml_row_to_f32(
+        GgmlType::Q2_0,
+        &build_q2_0_golden_block(),
+        64,
+        &mut out64,
+        "q2_0",
+    )
+    .unwrap();
+    assert_eq!(out64[0..4], [-0.5, 0.0, 0.5, 1.0]);
+    assert_eq!(out64[60..64], [1.0, -0.5, 1.0, 0.0]);
+
+    // Strict bounds & alignment checks
+    assert!(
+        dequantize_ggml_row_to_f32(GgmlType::Q3_K, &[0u8; 109], 256, &mut out256, "t").is_err()
+    );
+    assert!(
+        dequantize_ggml_row_to_f32(GgmlType::IQ3_S, &[0u8; 110], 128, &mut out256[..128], "t")
+            .is_err()
+    );
+    assert!(
+        dequantize_ggml_row_to_f32(GgmlType::Q2_0, &[0u8; 18], 32, &mut out64[..32], "t").is_err()
+    );
+}
+
+fn build_gdn_tiled_q4k_and_q3k_rows(
+    untile: GdnVHeadUntile,
+) -> (Vec<u8>, Vec<u8>, Vec<f32>, Vec<f32>) {
+    let (rows, cols) = (16usize, untile.v_rows());
+    let mut q4k_bytes = Vec::new();
+    let mut q3k_bytes = Vec::new();
+    let mut q4k_raw = vec![0.0f32; rows * cols];
+    let mut q3k_raw = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        let mut sc = [1u8; 8];
+        sc[0] = ((r % 7) + 1) as u8;
+        sc[4] = ((r % 5) + 2) as u8;
+        let u: [u8; 256] = core::array::from_fn(|k| ((r + k / 32) % 16) as u8);
+        let blk4 = encode_q4_k_block(f16::from_f32(0.0625), f16::from_f32(0.0), sc, [0; 8], &u);
+        dequantize_ggml_row_to_f32(
+            GgmlType::Q4_K,
+            &blk4,
+            256,
+            &mut q4k_raw[r * cols..(r + 1) * cols],
+            "q4k",
+        )
+        .unwrap();
+        q4k_bytes.extend_from_slice(&blk4);
+
+        let mut blk3 = build_q3k_golden_block();
+        blk3[108..110].copy_from_slice(&f16::from_f32(0.0625 * ((r % 4) + 1) as f32).to_le_bytes());
+        dequantize_ggml_row_to_f32(
+            GgmlType::Q3_K,
+            &blk3,
+            256,
+            &mut q3k_raw[r * cols..(r + 1) * cols],
+            "q3k",
+        )
+        .unwrap();
+        q3k_bytes.extend_from_slice(&blk3);
+    }
+    (q4k_bytes, q3k_bytes, q4k_raw, q3k_raw)
+}
+
+fn repeat_blocks(blk: &[u8], count: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(blk.len() * count);
+    for _ in 0..count {
+        out.extend_from_slice(blk);
+    }
+    out
+}
+
+fn write_four_axis_fixture(path: &std::path::Path, untile: GdnVHeadUntile) -> (Vec<f32>, Vec<f32>) {
+    let (q4k_bytes, q3k_bytes, q4k_raw, q3k_raw) = build_gdn_tiled_q4k_and_q3k_rows(untile);
+    GgufBuilder::v3()
+        .tensor("w_q4k", vec![256, 16], GgmlType::Q4_K, q4k_bytes)
+        .tensor("w_q3k", vec![256, 16], GgmlType::Q3_K, q3k_bytes)
+        .tensor(
+            "blk.0.ffn_gate_exps.weight",
+            vec![256, 64, 2],
+            GgmlType::Q3_K,
+            repeat_blocks(&build_q3k_golden_block(), 2 * 64),
+        )
+        .tensor(
+            "blk.0.ffn_up_exps.weight",
+            vec![256, 64, 2],
+            GgmlType::IQ3_XXS,
+            repeat_blocks(&build_iq3_xxs_golden_block(), 2 * 64),
+        )
+        .tensor(
+            "blk.0.ffn_down_exps.weight",
+            vec![64, 256, 2],
+            GgmlType::Q2_0,
+            repeat_blocks(&build_q2_0_golden_block(), 2 * 256),
+        )
+        .write_to(path);
+    (q4k_raw, q3k_raw)
+}
+
+#[test]
+fn four_axis_row_col_packer_composition_q8_w4_w3_and_f16() {
+    let dir = tempfile::tempdir().unwrap();
+    let gguf_path = dir.path().join("four_axis.gguf");
+    let untile = GdnVHeadUntile {
+        num_k_heads: 2,
+        num_v_heads: 4,
+        head_dim: 64,
+    };
+    let (q4k_raw, q3k_raw) = write_four_axis_fixture(&gguf_path, untile);
+    let gguf = GgufLoader::open(&gguf_path).unwrap();
+    let maps = (RowMap::Identity, ColMap::GdnVUntile(untile));
+
+    // Axis 3 (ColMap::GdnVUntile) x Axis 4 (W4G32AsymPacker raw passthrough on Q4_K)
+    let PackedLinear::W4a16G32Asym { qw, sc, .. } =
+        stream_gguf_linear(&gguf, "w_q4k", (0, 16), (16, None), maps, W4G32AsymPacker).unwrap()
+    else {
+        panic!("expected W4a16G32Asym");
+    };
+    let got_w4 = dequantize_unpack_w4a16_g32_asym(&qw, &sc, 16, 256).unwrap();
+    assert_slice_close(&got_w4, &untile.untile_row_cols(&q4k_raw, 16, 1).unwrap());
+
+    // Axis 3 (ColMap::GdnVUntile) x Axis 4 (Q8G128Packer on Q3_K)
+    let PackedLinear::Q8 {
+        qw: qw8, sc: sc8, ..
+    } = stream_gguf_linear(&gguf, "w_q3k", (0, 16), (16, None), maps, Q8G128Packer).unwrap()
+    else {
+        panic!("expected Q8");
+    };
+    let got_q8 = dequantize_unpack_q8_g128(&qw8, &sc8, 16, 256).unwrap();
+    let exp_q3 = untile.untile_row_cols(&q3k_raw, 16, 1).unwrap();
+    assert_eq!(got_q8.len(), exp_q3.len());
+    assert!((got_q8[0] - exp_q3[0]).abs() < 0.05);
+
+    // F16 streaming with ColMap::GdnVUntile
+    let (f16_cols, f16_bytes) =
+        stream_gguf_slice_to_f16_bytes(&gguf, "w_q3k", (0, 16), 16, maps).unwrap();
+    assert_eq!((f16_cols, f16_bytes.len()), (256, 16 * 256 * 2));
+    assert_eq!(
+        f16::from_le_bytes([f16_bytes[0], f16_bytes[1]]).to_f32(),
+        exp_q3[0]
+    );
+
+    // Axis 1 (Q3_K + IQ3_XXS + Q2_0) x Axis 4 (W3G64Packer MoE experts)
+    let (gu_bank, dn_bank) = stream_gguf_moe_experts(&gguf, 0, 2, 64, 256, W3G64Packer).unwrap();
+    let PackedExpertBank::W3a16 {
+        num_experts,
+        rows_per_expert,
+        cols,
+        qw: dn_qw,
+        sc: dn_sc,
+    } = dn_bank
+    else {
+        panic!("expected W3a16 down bank");
+    };
+    assert!(matches!(
+        gu_bank,
+        PackedExpertBank::W3a16 {
+            num_experts: 2,
+            rows_per_expert: 128,
+            cols: 256,
+            ..
+        }
+    ));
+    assert_eq!((num_experts, rows_per_expert, cols), (2, 256, 64));
+    let mut unpacked_e0 = vec![0.0f32; 256 * 64];
+    unpack_w3a16_g64(
+        &dn_qw[..dn_qw.len() / 2],
+        &dn_sc[..dn_sc.len() / 2],
+        256,
+        64,
+        &mut unpacked_e0,
+    )
+    .unwrap();
+    assert!(unpacked_e0.iter().all(|v| v.is_finite()));
 }

@@ -66,18 +66,7 @@ pub enum HfDraftFamily {
     NemoChonkMtp,
 }
 
-/// Metadata for one Dynamic Hyper-Connections (`hc = 4`) block discovered from safetensors headers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HfDynamicHcMeta {
-    /// Target quantized dtype (`W4A16G128` or `Q8_0`).
-    pub dtype: TensorDType,
-    /// Low-rank projection width (`lowrank`).
-    pub lowrank: usize,
-    /// Padded up-projection input width (`>= lowrank`, multiple of `128`).
-    pub up_k_pad: usize,
-    /// Whether `block_inject_weight` is present.
-    pub has_inject: bool,
-}
+pub use crate::quant_ext::HfDynamicHcMeta;
 
 /// Complete Pass-1 metadata manifest for a local HuggingFace Safetensors directory.
 #[derive(Debug, Clone, PartialEq)]

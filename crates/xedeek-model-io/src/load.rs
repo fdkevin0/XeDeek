@@ -21,15 +21,14 @@ use crate::prequant::{
     PackedMatrix, PackedNvfp4Matrix,
 };
 use crate::quant_ext::{
-    align_up_u64, bf16_bytes_to_f16_bytes, bf16_bytes_to_f32, dequant_fp8_block_generic,
-    dequantize_mxfp8_e4m3_ue8m0, dequantize_nvfp4_e2m1, fp8_e4m3fn_lut, gather_w4a16_rows,
-    interleave_gate_up, interleave_w3a16_gate_up, interleave_w4a16_gate_up, pack_ple_q8_table,
-    pack_ple_w4a16_table, pack_real_ple_meta, parse_fp8_block_size, quantize_pack_q8_g128,
+    align_up_u64, bf16_bytes_to_f16_bytes, dequant_fp8_block_generic, dequantize_mxfp8_e4m3_ue8m0,
+    fp8_e4m3fn_lut, gather_w4a16_rows, interleave_gate_up, interleave_w3a16_gate_up,
+    interleave_w4a16_gate_up, pack_real_ple_meta, parse_fp8_block_size, quantize_pack_q8_g128,
     quantize_pack_q8_g128_bf16, quantize_pack_q8_g128_mxfp8, quantize_pack_w3a16_g64_mse15,
     quantize_pack_w4a16_g128, quantize_pack_w4a16_g128_bf16, quantize_pack_w4a16_g128_mxfp8,
-    unpack_q8_g128, HfPleDtype, HfPleMeta, PleRamQuant,
+    unpack_q8_g128,
 };
-use crate::safetensors::{read_exact_at_file, SafetensorsLoader};
+use crate::safetensors::SafetensorsLoader;
 use crate::HfError;
 
 pub use crate::quant_ext::{DynamicHcPacked, PleMetaPacked};
@@ -1419,60 +1418,6 @@ pub fn load_ple_meta(
         &conv_tap,
         conv_k,
     )
-}
-
-/// Packs HuggingFace PLE N-gram shards into a single contiguous in-RAM `W4A16` or `Q8_0` byte buffer.
-pub fn pack_ple_ram_table(ple: &HfPleMeta, target: PleRamQuant) -> Result<Vec<u8>, HfError> {
-    let row_bytes = match target {
-        PleRamQuant::W4a16 => (ple.ple_dim / 2) + 2,
-        PleRamQuant::Q8_0 => ple.ple_dim + 2,
-        PleRamQuant::Bf16Direct => {
-            return Err(HfError::InvalidInput(
-                "pack_ple_ram_table expects W4A16 or Q8_0 (use DirectHfMmap for Bf16Direct)".into(),
-            ));
-        }
-    };
-    let mut out = vec![0u8; (ple.total_rows as usize) * row_bytes];
-    let (scale, lut) = (ple.weight_scale.unwrap_or(1.0), fp8_e4m3fn_lut());
-    for shard in &ple.shards {
-        let len = usize::try_from(shard.byte_len)
-            .map_err(|_| HfError::InvalidShape("PLE shard byte_len exceeds usize".into()))?;
-        let mut raw = vec![0u8; len];
-        read_exact_at_file(&shard.path, shard.byte_offset, &mut raw)?;
-        let rows = shard.row_count as usize;
-        let f32_rows: Vec<f32> = match shard.dtype {
-            HfPleDtype::Bf16 => bf16_bytes_to_f32(&raw)?,
-            HfPleDtype::F16 => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| f16::from_bits(u16::from_le_bytes(b)).to_f32())
-                .collect(),
-            HfPleDtype::Fp8E4M3 => raw.iter().map(|&b| lut[usize::from(b)] * scale).collect(),
-            HfPleDtype::Nvfp4E2M1 => {
-                let sc = shard.scale_span.as_ref().ok_or_else(|| {
-                    HfError::MissingAsset(format!(
-                        "NVFP4 PLE shard {} missing companion scale_span",
-                        shard.shard_index
-                    ))
-                })?;
-                let sc_len = usize::try_from(sc.byte_len).map_err(|_| {
-                    HfError::InvalidShape("PLE scale shard byte_len exceeds usize".into())
-                })?;
-                let mut raw_sc = vec![0u8; sc_len];
-                read_exact_at_file(&sc.path, sc.byte_offset, &mut raw_sc)?;
-                dequantize_nvfp4_e2m1(&raw, &raw_sc, rows, ple.ple_dim, scale)?
-            }
-        };
-        let packed = match target {
-            PleRamQuant::W4a16 => pack_ple_w4a16_table(&f32_rows, rows, ple.ple_dim)?,
-            PleRamQuant::Q8_0 => pack_ple_q8_table(&f32_rows, rows, ple.ple_dim)?,
-            PleRamQuant::Bf16Direct => unreachable!(),
-        };
-        let dst_off = (shard.row_start as usize) * row_bytes;
-        out[dst_off..dst_off + packed.len()].copy_from_slice(&packed);
-    }
-    Ok(out)
 }
 
 fn gather_f32_rows_and_pack_w4(

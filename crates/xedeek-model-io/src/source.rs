@@ -3,38 +3,111 @@
 
 use std::path::Path;
 
+use half::f16;
 use xedeek_core::TensorDType;
 
 use crate::config_parse::{inspect_hf_dir, HfDirManifest};
-use crate::gguf::config::{parse_gguf_arch_meta, GgufArchMeta, GGUF_VIRTUAL_LAYER_PREFIX};
+use crate::gguf::config::{
+    parse_gguf_arch_meta, probe_gguf_flash_next_extras, GgufArchMeta, GGUF_VIRTUAL_LAYER_PREFIX,
+};
 use crate::gguf::dequant::{
-    stream_gguf_moe_experts_w4a16_g32_asym, stream_gguf_mxfp4_experts_layer,
-    stream_gguf_tensor_to_f16_bytes,
+    dequantize_ggml_rows_to_f32, stream_gguf_moe_experts, stream_gguf_mxfp4_experts_layer,
+    stream_gguf_tensor_to_f16_bytes, W3G64Packer, W4G32AsymPacker,
 };
 use crate::gguf::mla_gdn::{
     load_gguf_conv1d_tap_major_f32, load_gguf_deinterleaved_q_gate, load_gguf_gdn_a_log_f32,
-    load_gguf_mla_kv_b_proj, probe_gguf_mla_kv_b_dtype,
+    load_gguf_mla_kv_b_proj, load_gguf_ple_meta, probe_gguf_mla_kv_b_dtype,
 };
 use crate::gguf::resolve::{
-    gguf_has_virtual_key, load_gguf_f32, load_gguf_fused_gate_up, load_gguf_fused_qkv,
-    load_gguf_fused_qkv_bias_f16, load_gguf_linear, load_gguf_linear_with_target,
-    load_gguf_norm_f32, load_gguf_tensor_f16_bytes, probe_gguf_gate_up_dtype,
-    probe_gguf_linear_dtype, probe_gguf_qkv_dtype,
+    gguf_has_virtual_key, load_gguf_dynamic_hc, load_gguf_f32, load_gguf_fused_gate_up,
+    load_gguf_fused_qkv, load_gguf_fused_qkv_bias_f16, load_gguf_linear,
+    load_gguf_linear_with_target, load_gguf_norm_f32, load_gguf_tensor_f16_bytes,
+    probe_gguf_gate_up_dtype, probe_gguf_linear_dtype, probe_gguf_qkv_dtype,
 };
-use crate::gguf::{compute_gguf_fingerprint, is_gguf_model_path, resolve_gguf_shards, GgufLoader};
+use crate::gguf::{
+    compute_gguf_fingerprint, is_gguf_model_path, resolve_gguf_shards, GgmlType, GgufLoader,
+};
 use crate::load::{
-    load_conv1d_tap_major_f32, load_deinterleaved_q_gate_inner, load_fused_gate_up, load_fused_qkv,
-    load_linear, load_mla_kv_b_proj, load_moe_experts_layer, load_norm_f32, load_tensor_f16_bytes,
-    probe_expert_dtypes, probe_gate_up_dtype, probe_linear_dtype, probe_qkv_dtype,
-    MlaKvBProjPacked, PackedExpertBank, PackedLinear,
+    load_conv1d_tap_major_f32, load_deinterleaved_q_gate_inner, load_dynamic_hc,
+    load_fused_gate_up, load_fused_qkv, load_linear, load_mla_kv_b_proj, load_moe_experts_layer,
+    load_norm_f32, load_ple_meta, load_tensor_f16_bytes, probe_expert_dtypes, probe_gate_up_dtype,
+    probe_linear_dtype, probe_qkv_dtype, MlaKvBProjPacked, PackedExpertBank, PackedLinear,
 };
 use crate::mxfp4::{
     load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,
     load_mxfp4_experts_layer, PackedMxfp4Experts,
 };
 use crate::prequant::{loader_has_nvfp4, loader_has_prequant, MoeQuantMode, PreQuantFormat};
-use crate::safetensors::SafetensorsLoader;
+use crate::quant_ext::{
+    bf16_bytes_to_f32, dequantize_nvfp4_e2m1, fp8_e4m3fn_lut, pack_ple_q8_table,
+    pack_ple_w4a16_table, DynamicHcPacked, HfPleDtype, HfPleMeta, PleMetaPacked, PleRamQuant,
+};
+use crate::safetensors::{read_exact_at_file, SafetensorsLoader};
 use crate::HfError;
+
+/// Packs HuggingFace or GGUF PLE N-gram shards into a contiguous in-RAM `W4A16` or `Q8_0` buffer.
+pub fn pack_ple_ram_table(ple: &HfPleMeta, target: PleRamQuant) -> Result<Vec<u8>, HfError> {
+    let row_bytes = match target {
+        PleRamQuant::W4a16 => (ple.ple_dim / 2) + 2,
+        PleRamQuant::Q8_0 => ple.ple_dim + 2,
+        PleRamQuant::Bf16Direct => {
+            return Err(HfError::InvalidInput(
+                "pack_ple_ram_table expects W4A16 or Q8_0 (use DirectHfMmap for Bf16Direct)".into(),
+            ));
+        }
+    };
+    let mut out = vec![0u8; (ple.total_rows as usize) * row_bytes];
+    let (scale, lut) = (ple.weight_scale.unwrap_or(1.0), fp8_e4m3fn_lut());
+    for shard in &ple.shards {
+        let len = usize::try_from(shard.byte_len)
+            .map_err(|_| HfError::InvalidShape("PLE shard byte_len exceeds usize".into()))?;
+        let mut raw = vec![0u8; len];
+        read_exact_at_file(&shard.path, shard.byte_offset, &mut raw)?;
+        let rows = shard.row_count as usize;
+        let f32_rows: Vec<f32> = match shard.dtype {
+            HfPleDtype::Bf16 => bf16_bytes_to_f32(&raw)?,
+            HfPleDtype::F16 => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| f16::from_bits(u16::from_le_bytes(b)).to_f32())
+                .collect(),
+            HfPleDtype::Fp8E4M3 => raw.iter().map(|&b| lut[usize::from(b)] * scale).collect(),
+            HfPleDtype::Nvfp4E2M1 => {
+                let sc = shard.scale_span.as_ref().ok_or_else(|| {
+                    HfError::MissingAsset(format!(
+                        "NVFP4 PLE shard {} missing companion scale_span",
+                        shard.shard_index
+                    ))
+                })?;
+                let sc_len = usize::try_from(sc.byte_len).map_err(|_| {
+                    HfError::InvalidShape("PLE scale shard byte_len exceeds usize".into())
+                })?;
+                let mut raw_sc = vec![0u8; sc_len];
+                read_exact_at_file(&sc.path, sc.byte_offset, &mut raw_sc)?;
+                dequantize_nvfp4_e2m1(&raw, &raw_sc, rows, ple.ple_dim, scale)?
+            }
+            HfPleDtype::Ggml { type_id, .. } => {
+                let gt = GgmlType::from_u32(type_id)?;
+                dequantize_ggml_rows_to_f32(
+                    gt,
+                    &raw,
+                    rows,
+                    ple.ple_dim,
+                    "per_layer_token_embd.weight",
+                )?
+            }
+        };
+        let packed = match target {
+            PleRamQuant::W4a16 => pack_ple_w4a16_table(&f32_rows, rows, ple.ple_dim)?,
+            PleRamQuant::Q8_0 => pack_ple_q8_table(&f32_rows, rows, ple.ple_dim)?,
+            PleRamQuant::Bf16Direct => unreachable!(),
+        };
+        let dst_off = (shard.row_start as usize) * row_bytes;
+        out[dst_off..dst_off + packed.len()].copy_from_slice(&packed);
+    }
+    Ok(out)
+}
 
 /// Returns `true` if `path` is a valid HuggingFace/Mistral Safetensors directory, a `.gguf` file,
 /// or a directory containing a single LLM GGUF quantization.
@@ -51,7 +124,9 @@ pub fn is_supported_model_path(path: &Path) -> bool {
 /// Builds a Pass-1 [`HfDirManifest`] for an open [`GgufLoader`] (`< 5 ms`, zero weight reads).
 pub fn inspect_gguf(gguf: &GgufLoader, model_path: &Path) -> Result<HfDirManifest, HfError> {
     let meta = parse_gguf_arch_meta(gguf)?;
+    let extras = probe_gguf_flash_next_extras(gguf, &meta)?;
     let fingerprint = compute_gguf_fingerprint(gguf.shard_paths())?;
+    let has_real_ple = extras.ple_meta.is_some();
     Ok(HfDirManifest {
         model_dir: model_path.to_path_buf(),
         config: meta.config,
@@ -66,12 +141,12 @@ pub fn inspect_gguf(gguf: &GgufLoader, model_path: &Path) -> Result<HfDirManifes
         fp8_block_size: (128, 128),
         layer_prefix: GGUF_VIRTUAL_LAYER_PREFIX.to_owned(),
         has_vision: false,
-        has_embedded_mtp: false,
-        has_real_ple: false,
-        ple_meta: None,
-        layer_dhc: Vec::new(),
-        layer_mlp_dhc: Vec::new(),
-        final_dhc: None,
+        has_embedded_mtp: extras.has_embedded_mtp,
+        has_real_ple,
+        ple_meta: extras.ple_meta,
+        layer_dhc: extras.layer_dhc,
+        layer_mlp_dhc: extras.layer_mlp_dhc,
+        final_dhc: extras.final_dhc,
         total_safetensors_bytes: gguf.total_bytes(),
         draft_reserve_bytes: 0,
         fingerprint,
@@ -454,9 +529,19 @@ impl CheckpointSource {
                 moe_quant,
                 fp8_block,
             ),
-            Self::Gguf(g, _) => {
-                stream_gguf_moe_experts_w4a16_g32_asym(g, layer, num_experts, moe_inter, hidden)
-            }
+            Self::Gguf(g, meta) => match meta.moe_quant {
+                MoeQuantMode::W3a16G64 => {
+                    stream_gguf_moe_experts(g, layer, num_experts, moe_inter, hidden, W3G64Packer)
+                }
+                _ => stream_gguf_moe_experts(
+                    g,
+                    layer,
+                    num_experts,
+                    moe_inter,
+                    hidden,
+                    W4G32AsymPacker,
+                ),
+            },
         }
     }
 
@@ -600,6 +685,36 @@ impl CheckpointSource {
             ),
             Self::Gguf(g, _) => {
                 load_gguf_mla_kv_b_proj(g, key_prefix, n_heads, d_nope, d_v, kv_lora_rank)
+            }
+        }
+    }
+
+    /// Loads one Dynamic Hyper-Connections (`hc = 4`) block from Safetensors or GGUF.
+    pub fn load_dynamic_hc(
+        &self,
+        prefix: &str,
+        target_dtype: TensorDType,
+        has_inject: bool,
+    ) -> Result<DynamicHcPacked, HfError> {
+        match self {
+            Self::Safetensors(l) => {
+                load_dynamic_hc(l, prefix, target_dtype == TensorDType::Q8_0, has_inject)
+            }
+            Self::Gguf(g, meta) => load_gguf_dynamic_hc(g, meta, prefix, target_dtype, has_inject),
+        }
+    }
+
+    /// Loads Layer-1 PLE hash metadata, RMSNorm `(1+w)` vectors, and tap-major causal conv1d weights.
+    pub fn load_ple_meta(
+        &self,
+        layer_prefix: &str,
+        ple_layer: u32,
+        eos_token_id: i64,
+    ) -> Result<PleMetaPacked, HfError> {
+        match self {
+            Self::Safetensors(l) => load_ple_meta(l, layer_prefix, ple_layer, eos_token_id),
+            Self::Gguf(g, meta) => {
+                load_gguf_ple_meta(g, meta, layer_prefix, ple_layer, eos_token_id)
             }
         }
     }

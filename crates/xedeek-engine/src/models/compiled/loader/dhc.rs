@@ -1,6 +1,7 @@
 //! Two-pass HuggingFace Safetensors loader for `ResidualSpec::DynamicHc` (`DHC-4`, `QSA-256`,
 //! `PLE`, Mixed W3/W4 MoE, Tiered VRAM/Host/NVMe KV, and aliased `0 B` scratch workspace).
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,10 +15,9 @@ use xedeek_gpu::{
     PinnedHostBuffer,
 };
 use xedeek_model_io::{
-    concat_packed_linears, load_deinterleaved_q_gate, load_dynamic_hc, load_fused_qkv, load_linear,
-    load_moe_experts_layer, load_tensor_f16_bytes, loader_has_mxfp8, loader_has_nvfp4,
-    loader_has_prequant, precision::dense_targets, probe_linear_dtype, probe_qkv_dtype,
-    require_packed_experts, HfDirManifest, HfDynamicHcMeta, SafetensorsLoader,
+    concat_packed_linears, load_deinterleaved_q_gate, load_linear, loader_has_mxfp8,
+    loader_has_nvfp4, loader_has_prequant, precision::dense_targets, probe_linear_dtype,
+    require_packed_experts, CheckpointSource, HfDirManifest, HfDynamicHcMeta, SafetensorsLoader,
 };
 use xedeek_sys::{fs_available_bytes, host_mem_available_bytes};
 
@@ -73,6 +73,20 @@ pub(super) const DHC_KERNEL_UNITS: &[KernelUnit] = &[
     KernelUnit::EmbedSample,
     KernelUnit::FlashAttn,
     KernelUnit::Nvfp4,
+];
+
+pub(super) const DHC_GGUF_KERNEL_UNITS: &[KernelUnit] = &[
+    KernelUnit::HcQsaPle,
+    KernelUnit::GatedDeltanet,
+    KernelUnit::GqaRope,
+    KernelUnit::W4a16Gemv,
+    KernelUnit::W4a16G32Asym,
+    KernelUnit::MoeW3a16,
+    KernelUnit::MoeW4a16,
+    KernelUnit::MoeW4a16G32Asym,
+    KernelUnit::NormsRope,
+    KernelUnit::EmbedSample,
+    KernelUnit::FlashAttn,
 ];
 
 const DEFAULT_HC_PARAMS: [f32; 24] = [
@@ -171,12 +185,9 @@ pub(crate) fn load_dhc_pass(
         return Ok(DynamicHcDeviceWeights::default());
     }
     let key = p.key(rel);
-    let mut pk = load_dynamic_hc(
-        p.loader()?,
-        &key,
-        quant == WeightQuant::Q8G128,
-        meta.has_inject,
-    )?;
+    let mut pk = p
+        .source()?
+        .load_dynamic_hc(&key, meta.dtype, meta.has_inject)?;
     if !meta.has_inject {
         pk.inject_f16 = None;
     }
@@ -199,7 +210,7 @@ fn plan_qsa_aux(
     (qkv_dt, fb, allow_concat): (TensorDType, TensorDType, bool),
     (cw, cs): (&mut usize, &mut usize),
 ) -> Result<AuxPlan, EngineError> {
-    let dt = probe_linear_dtype(p.loader()?, key, fb);
+    let dt = p.source()?.probe_linear_dtype(key, fb)?;
     let q = WeightQuant::from_tensor_dtype(dt)?;
     let (wb, sb) = (q.qweight_bytes(rows, h), q.scale_bytes(rows, h));
     if allow_concat && qkv_dt == TensorDType::W4A16G128 && dt == qkv_dt {
@@ -230,7 +241,7 @@ pub(crate) fn load_qsa_layer_pass(
     qsa_idx: usize,
     allow_idx: bool,
 ) -> Result<QsaLayerDeviceWeights, EngineError> {
-    let loader = p.loader()?;
+    let source = p.source()?;
     let (h, hd, q_dim) = (
         cfg.hidden_size as usize,
         cfg.head_dim as usize,
@@ -241,7 +252,7 @@ pub(crate) fn load_qsa_layer_pass(
         p.key("self_attn.k_proj").into_owned(),
         p.key("self_attn.v_proj").into_owned(),
     );
-    let qkv_dt = probe_qkv_dtype(loader, &qp, &kp, &vp, fb);
+    let qkv_dt = source.probe_qkv_dtype(&qp, &kp, &vp, fb)?;
     let qkv_q = WeightQuant::from_tensor_dtype(qkv_dt)?;
     let (mut cw, mut cs) = (
         qkv_q.qweight_bytes(cfg.qkv_dim() as usize, h),
@@ -256,7 +267,7 @@ pub(crate) fn load_qsa_layer_pass(
         && cfg.mixer.qsa_indexer_heads > 0
         && ["weight", "qweight", "weight_packed"]
             .iter()
-            .any(|s| loader.has(&format!("{idx_p}.{s}")));
+            .any(|s| source.has(&format!("{idx_p}.{s}")));
     let ip = has_idx
         .then(|| {
             let rows =
@@ -288,24 +299,44 @@ pub(crate) fn load_qsa_layer_pass(
     };
     if p.is_upload() {
         let (qkv_p, gate_p) = if has_gate {
-            let (qo, g) = load_deinterleaved_q_gate(
-                loader,
-                &qp,
-                cfg.num_attention_heads as usize,
-                hd,
-                fb,
-                fp8,
-            )?;
-            (
-                concat_packed_linears(&[
-                    qo,
-                    load_linear(loader, &kp, fb, fp8)?,
-                    load_linear(loader, &vp, fb, fp8)?,
-                ])?,
-                Some(g),
-            )
+            if let Some(loader) = source.as_safetensors() {
+                let (qo, g) = load_deinterleaved_q_gate(
+                    loader,
+                    &qp,
+                    cfg.num_attention_heads as usize,
+                    hd,
+                    fb,
+                    fp8,
+                )?;
+                (
+                    concat_packed_linears(&[
+                        qo,
+                        load_linear(loader, &kp, fb, fp8)?,
+                        load_linear(loader, &vp, fb, fp8)?,
+                    ])?,
+                    Some(g),
+                )
+            } else {
+                let gate_dt = source.probe_linear_dtype(&qp, fb)?;
+                let (qo, g) = source.load_deinterleaved_q_gate(
+                    &qp,
+                    cfg.num_attention_heads as usize,
+                    hd,
+                    h,
+                    qkv_dt,
+                    gate_dt,
+                )?;
+                (
+                    concat_packed_linears(&[
+                        qo,
+                        source.load_linear_with_target_dtype(&kp, qkv_dt, fp8)?,
+                        source.load_linear_with_target_dtype(&vp, qkv_dt, fp8)?,
+                    ])?,
+                    Some(g),
+                )
+            }
         } else {
-            (load_fused_qkv(loader, &qp, &kp, &vp, fb, fp8)?, None)
+            (source.load_fused_qkv(&qp, &kp, &vp, fb, fp8)?, None)
         };
         (out.qkv_quant, _) = p.packed_at(qkv_w, qkv_s, &qkv_p)?;
         out.qkv_gs = qkv_p.qkv_global_scales();
@@ -317,7 +348,7 @@ pub(crate) fn load_qsa_layer_pass(
     }
     if has_idx {
         if p.is_upload() {
-            let ip = load_linear(loader, &idx_p, fb, fp8)?;
+            let ip = source.load_linear(&idx_p, fb, fp8)?;
             (out.idx_qk_quant, out.idx_qk_gs) = p.packed_at(idx_qk_w, idx_qk_s, &ip)?;
         }
         let (ihd, ih) = (
@@ -329,13 +360,13 @@ pub(crate) fn load_qsa_layer_pass(
         out.idx_wt = p.slice(&vec![1.0f32; ih])?;
     }
     out.q_norm = p.norm_if(
-        loader.has(&p.key("self_attn.q_norm.weight")),
+        source.has(&p.key("self_attn.q_norm.weight")),
         "self_attn.q_norm.weight",
         true,
         hd,
     )?;
     out.k_norm = p.norm_if(
-        loader.has(&p.key("self_attn.k_norm.weight")),
+        source.has(&p.key("self_attn.k_norm.weight")),
         "self_attn.k_norm.weight",
         true,
         hd,
@@ -481,13 +512,48 @@ pub(crate) fn probe_dhc_dense_proj_dtype(
     fallback
 }
 
+fn format_dhc_gguf_weight_precision(
+    gguf: &xedeek_model_io::GgufLoader,
+    gmeta: &xedeek_model_io::gguf::config::GgufArchMeta,
+    man: &HfDirManifest,
+    requested: WeightPrecision,
+) -> String {
+    let audit = xedeek_model_io::gguf::config::audit_gguf_online_quant(gguf, gmeta);
+    if !audit.has_online_rtn() {
+        let tag = match (man.gu_dtype, man.dn_dtype) {
+            (TensorDType::W3A16G64, TensorDType::W3A16G64) => "W3A16_G64",
+            (TensorDType::W4A16G32Asym, TensorDType::W4A16G32Asym) => "W4A16_G32_ASYM",
+            _ => "W4A16_G128",
+        };
+        return format!("native (GGUF {tag})");
+    }
+    let mut notes = Vec::new();
+    if audit.float_dense_to_q8 {
+        notes.push("F32 -> Q8_0");
+    }
+    if audit.high_prec_moe_to_w4 {
+        notes.push(if man.gu_dtype == TensorDType::W3A16G64 {
+            "MoE -> W3A16_G64"
+        } else {
+            "MoE -> W4A16_G32_ASYM"
+        });
+    }
+    format!("{requested} [online RTN: {}]", notes.join(", "))
+}
+
 pub(crate) fn format_dhc_weight_precision(
-    loader: &SafetensorsLoader,
+    src: &CheckpointSource,
     man: &HfDirManifest,
     lm_prefix: &str,
     fallback: TensorDType,
     requested: WeightPrecision,
 ) -> String {
+    if let (Some(gguf), Some(gmeta)) = (src.as_gguf(), src.gguf_arch_meta()) {
+        return format_dhc_gguf_weight_precision(gguf, gmeta, man, requested);
+    }
+    let Some(loader) = src.as_safetensors() else {
+        return format!("{requested}");
+    };
     let (nl, num_e) = (
         man.config.num_hidden_layers as usize,
         man.config.moe.num_experts as usize,
@@ -572,10 +638,21 @@ pub(crate) fn format_dhc_weight_precision(
 
 pub(crate) fn prepare_native_manifest(
     man: &mut HfDirManifest,
-    loader: &SafetensorsLoader,
+    src: &CheckpointSource,
     opts: &CompiledLoadOptions,
 ) -> Result<TensorDType, EngineError> {
     xedeek_model_io::precision::validate_precision(man.family, opts.weight_precision)?;
+    if let (Some(gguf), Some(gmeta)) = (src.as_gguf(), src.gguf_arch_meta()) {
+        if opts.weight_precision == WeightPrecision::Native {
+            xedeek_model_io::gguf::config::require_native_gguf(gguf, gmeta)?;
+        }
+        // GGUF dense projections probe per-tensor directly from GGUF headers; Q8_0 is the
+        // representative dense budget estimate for GGUF Qwen4 checkpoints.
+        return Ok(TensorDType::Q8_0);
+    }
+    let loader = src.as_safetensors().ok_or_else(|| {
+        EngineError::Runtime("DynamicHc loading requires a Safetensors or GGUF checkpoint".into())
+    })?;
     let (fallback, head) = dense_targets(opts.weight_precision);
     if matches!(
         opts.weight_precision,
@@ -625,11 +702,8 @@ pub(super) fn load_dhc_parts(
     gdn_state_bytes_slot0: u64,
 ) -> Result<BackendParts, EngineError> {
     let _ = validate_dhc_zero_host_kv(lc.opts)?;
-    let loader = lc.src.as_safetensors().ok_or_else(|| {
-        EngineError::Runtime("DynamicHc loading requires a Safetensors directory".into())
-    })?;
     let mut man = man_in.clone();
-    let fallback = prepare_native_manifest(&mut man, loader, lc.opts)?;
+    let fallback = prepare_native_manifest(&mut man, lc.src, lc.opts)?;
     let cfg = lc.cfg;
     let (nl, h, inter, num_e) = (
         cfg.num_hidden_layers as usize,
@@ -667,7 +741,9 @@ pub(super) fn load_dhc_parts(
             host_sparse_kv: lc.max_ctx > host_sparse_kv_vram_cap_for_layers(num_qsa),
             effective_vram_cap_bytes: vram_cap_bytes as usize,
             dhc_weights_bytes_override: Some(dhc_sum.total_weight_bytes));
-        let dense_proj_dt = probe_dhc_dense_proj_dtype(loader, &man.layer_prefix, fallback);
+        let dense_proj_dt = lc.src.as_safetensors().map_or(fallback, |ld| {
+            probe_dhc_dense_proj_dtype(ld, &man.layer_prefix, fallback)
+        });
         estimate_vram_budget_slots(
             cfg,
             &bp,
@@ -750,8 +826,14 @@ pub(super) fn load_dhc_parts(
     } else {
         format!("{root}norm.weight")
     };
-    let (embed_key, lm_key) = embed_and_lm_keys(loader, cfg)?;
-    let lm_prefix = lm_key.unwrap_or(embed_key).trim_end_matches(".weight");
+    let lm_prefix: Cow<'_, str> = if let Some(loader) = lc.src.as_safetensors() {
+        let (embed_key, lm_key) = embed_and_lm_keys(loader, cfg)?;
+        Cow::Borrowed(lm_key.unwrap_or(embed_key).trim_end_matches(".weight"))
+    } else if cfg.tie_word_embeddings || !lc.src.has("output.weight") {
+        Cow::Borrowed("token_embd")
+    } else {
+        Cow::Borrowed("output")
+    };
     // Keep dual-phase prefill+decode weight arena L3-cacheable (`PAT=0 WB + 2 MiB`): Arc A770
     // measurements showed `PAT=3 UC` breaks multi-Xe-core L3 weight broadcast on `pp512` (-37%).
     let arena_init = DeviceArena::for_device_with_class(lc.ctx, MemoryClass::L3ResidentState);
@@ -769,7 +851,7 @@ pub(super) fn load_dhc_parts(
             )?;
             let mh_s = p.slice(&[0.25f32; 4])?;
             let lm_w = p.linear_fixed(
-                lm_prefix,
+                &lm_prefix,
                 lm_q,
                 man.lm_head_dtype,
                 cfg.active_lm_head_vocab as usize,
@@ -838,7 +920,7 @@ pub(super) fn load_dhc_parts(
                     };
                     let sh = load_shared_expert_pass(p, cfg, fallback)?;
                     let (rw, rw_b) = p.f16_and_keep("mlp.gate.weight", num_e * h)?;
-                    let has_rb = p.loader()?.has(&p.key("mlp.gate.e_score_correction_bias"));
+                    let has_rb = p.source()?.has(&p.key("mlp.gate.e_score_correction_bias"));
                     let (rb, rb_v) =
                         p.f32_and_keep_if(has_rb, "mlp.gate.e_score_correction_bias", num_e)?;
                     Ok((ahc, mhc, tm, sh, rw, rb, rw_b, rb_v))
@@ -853,8 +935,7 @@ pub(super) fn load_dhc_parts(
                 router_w_f16: &rw_b, router_bias: rb_v.as_deref(), persisted: persisted.as_ref(), identity_if_full: false);
                 let (hot, bank) =
                     load_routed_experts_pass(p, &spec, seed, Some(&mut slots), || {
-                        Ok(load_moe_experts_layer(
-                            loader,
+                        Ok(lc.src.load_moe_experts_layer(
                             &man.layer_prefix,
                             l,
                             num_e,
@@ -877,7 +958,7 @@ pub(super) fn load_dhc_parts(
         catalog.hot_kernel(xedeek_gpu::HotKernel::DenseF16)?;
     }
     let (fn_s, lm_w, mh_s, fdhc, ple_st) = tp.value;
-    let embed_tokens_f16 = load_tensor_f16_bytes(loader, embed_key)?.1;
+    let embed_tokens_f16 = lc.src.load_embed_tokens_f16()?.1;
     let nvfp4_seq = tp
         .need_nvfp4_seq
         .then(|| DenseNvfp4SeqBuf::allocate(lc.ctx, list, PREFILL_CHUNK_M.max(MAX_VERIFY_M)))
@@ -944,7 +1025,7 @@ pub(super) fn load_dhc_parts(
     );
     let fp = format!("{}|weights={}", man.fingerprint, lc.opts.weight_precision);
     let effective_weight_precision =
-        format_dhc_weight_precision(loader, &man, lm_prefix, fallback, lc.opts.weight_precision);
+        format_dhc_weight_precision(lc.src, &man, &lm_prefix, fallback, lc.opts.weight_precision);
     Ok(args!(BackendParts;
         weight_arena: tp.arena, norm_weights: Vec::new(), layers: layers, lm_head: None,
         embed_tokens_f16: embed_tokens_f16, kv_store: CompiledKvStore::Tiered(Box::new(tkv)),

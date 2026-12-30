@@ -9,6 +9,7 @@ use xedeek_core::{
 use super::dequant::{GdnVHeadUntile, RopeRowUnpermute};
 use super::{GgmlType, GgufLoader};
 use crate::prequant::MoeQuantMode;
+use crate::quant_ext::{HfDynamicHcMeta, HfPleDtype, HfPleMeta, HfPleShardSpan};
 use crate::HfError;
 
 /// Canonical virtual layer prefix emitted in `HfDirManifest::layer_prefix` for GGUF checkpoints
@@ -84,9 +85,30 @@ pub fn dense_ggml_target_dtype(
     ggml_type: GgmlType,
     tensor_name: &str,
 ) -> Result<TensorDType, HfError> {
+    dense_ggml_target_dtype_for_family(ModelFamily::Qwen3Dense, ggml_type, tensor_name)
+}
+
+/// Maps a single dense linear GGUF tensor's [`GgmlType`] to its target [`TensorDType`],
+/// keeping floating (`F16`/`BF16`) standalone projections as native `F16` on `FlashNextMoe`
+/// (matching pre-quantized Safetensors behavior with zero online RTN).
+pub fn dense_ggml_target_dtype_for_family(
+    family: ModelFamily,
+    ggml_type: GgmlType,
+    tensor_name: &str,
+) -> Result<TensorDType, HfError> {
     match ggml_type {
-        GgmlType::Q4_K | GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::IQ4_NL | GgmlType::IQ4_XS => {
-            Ok(TensorDType::W4A16G32Asym)
+        GgmlType::Q4_K
+        | GgmlType::Q4_0
+        | GgmlType::Q4_1
+        | GgmlType::IQ4_NL
+        | GgmlType::IQ4_XS
+        | GgmlType::Q3_K
+        | GgmlType::IQ3_XXS
+        | GgmlType::IQ3_S
+        | GgmlType::Q2_K
+        | GgmlType::Q2_0 => Ok(TensorDType::W4A16G32Asym),
+        GgmlType::F16 | GgmlType::BF16 if family == ModelFamily::FlashNextMoe => {
+            Ok(TensorDType::F16)
         }
         GgmlType::F32
         | GgmlType::F16
@@ -103,10 +125,12 @@ pub fn dense_ggml_target_dtype(
     }
 }
 
-/// Joins two dense target dtypes to their highest-precision upper bound (`Q8_0 > W4A16G32Asym`).
+/// Joins two dense target dtypes to their highest-precision upper bound (`F16 > Q8_0 > W4A16G32Asym`).
 #[must_use]
 pub const fn join_dense_dtype(a: TensorDType, b: TensorDType) -> TensorDType {
-    if matches!(a, TensorDType::Q8_0) || matches!(b, TensorDType::Q8_0) {
+    if matches!(a, TensorDType::F16) || matches!(b, TensorDType::F16) {
+        TensorDType::F16
+    } else if matches!(a, TensorDType::Q8_0) || matches!(b, TensorDType::Q8_0) {
         TensorDType::Q8_0
     } else {
         a
@@ -354,7 +378,12 @@ fn validate_layer_biases(
             || gguf.has_tensor(&format!("blk.{l}.attn_k.bias"))
             || gguf.has_tensor(&format!("blk.{l}.attn_v.bias"))
             || gguf.has_tensor(&format!("blk.{l}.attn_qkv.bias"));
-        if layer_qkv_b && matches!(family, ModelFamily::Qwen38Dense | ModelFamily::MlaMoe) {
+        if layer_qkv_b
+            && matches!(
+                family,
+                ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe | ModelFamily::MlaMoe
+            )
+        {
             return Err(HfError::InvalidInput(format!(
                 "unsupported QKV bias on `blk.{l}` in {arch:?} ({family:?}) GGUF checkpoint"
             )));
@@ -373,6 +402,7 @@ fn scan_all_moe_layers_expert_dtypes(
 ) -> Result<(MoeQuantMode, TensorDType, TensorDType), HfError> {
     let mut saw_any = false;
     let mut all_mxfp4 = true;
+    let mut has_low_bit = false;
     let mut inspect_expert_tensor = |key: &str| -> Result<(), HfError> {
         let dt = gguf.tensor_info(key)?.ggml_type;
         if !dt.is_supported_m1() {
@@ -384,6 +414,9 @@ fn scan_all_moe_layers_expert_dtypes(
         saw_any = true;
         if dt != GgmlType::MXFP4 {
             all_mxfp4 = false;
+        }
+        if dt.is_low_bit() {
+            has_low_bit = true;
         }
         Ok(())
     };
@@ -429,7 +462,16 @@ fn scan_all_moe_layers_expert_dtypes(
         ));
     }
 
-    // No `Q8_0` MoE kernels exist on GPU or CPU; all non-MXFP4 MoE experts unify to `W4A16_G32_ASYM`.
+    // 2/3-bit GGUF routed experts repack to `W3A16_G64` (`3.25 bpw`, fitting 256/256 Qwen4
+    // experts in 16 GB VRAM); 4-bit+ non-MXFP4 MoE experts repack to `W4A16_G32_ASYM`.
+    if has_low_bit {
+        return Ok((
+            MoeQuantMode::W3a16G64,
+            TensorDType::W3A16G64,
+            TensorDType::W3A16G64,
+        ));
+    }
+
     Ok((
         MoeQuantMode::W4a16G32Asym,
         TensorDType::W4A16G32Asym,
@@ -447,6 +489,13 @@ fn resolve_gguf_family_defaults(arch: &str) -> Result<(ModelFamily, bool, u32, f
         "qwen35" | "qwen3next" => {
             Ok((ModelFamily::Qwen38Dense, false, 262_144, 1e-6, 10_000_000.0))
         }
+        "qwen4exp" | "qwen4moe" => Ok((
+            ModelFamily::FlashNextMoe,
+            false,
+            1_048_576,
+            1e-6,
+            10_000_000.0,
+        )),
         "glm4moe" => Err(HfError::InvalidInput(
             "GGUF `general.architecture = \"glm4moe\"` (standard GQA MoE) is unsupported \
              (cannot map to `MlaMoe`, which is exclusively MLA `glm4_moe_lite`)"
@@ -611,7 +660,7 @@ fn parse_gguf_head_dim(
 ) -> Result<(GgufMlaDims, u32), HfError> {
     let (mla, head_dim) = match family {
         ModelFamily::MlaMoe => parse_gguf_mla_dims(gguf, arch)?,
-        ModelFamily::Qwen38Dense => {
+        ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe => {
             let hd = kv_u32_or_nonzero_uniform_array(
                 gguf,
                 &format!("{arch}.attention.key_length"),
@@ -659,9 +708,9 @@ fn parse_gguf_head_dim(
                 "GGUF `gpt-oss` requires head_dim=64, got {head_dim}"
             )));
         }
-        ModelFamily::Qwen38Dense if head_dim != 256 => {
+        ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe if head_dim != 256 => {
             return Err(HfError::InvalidInput(format!(
-                "GGUF {arch:?} has head_dim={head_dim}; `Qwen38Dense` requires head_dim=256"
+                "GGUF {arch:?} has head_dim={head_dim}; {family:?} requires head_dim=256"
             )));
         }
         _ => {}
@@ -693,6 +742,41 @@ fn parse_gguf_active_block_count(gguf: &GgufLoader, arch: &str) -> Result<u32, H
     Ok(num_hidden_layers)
 }
 
+fn parse_full_attn_stride(
+    gguf: &GgufLoader,
+    arch: &str,
+    num_hidden_layers: u32,
+) -> Result<u32, HfError> {
+    let s = gguf
+        .kv_u32(&format!("{arch}.full_attention_interval"))
+        .unwrap_or(4);
+    if s == 0 || s > num_hidden_layers {
+        return Err(HfError::InvalidInput(format!(
+            "GGUF `{arch}.full_attention_interval`={s} invalid for active block_count={num_hidden_layers}"
+        )));
+    }
+    if let Some(recr) = gguf
+        .kv_val(&format!("{arch}.attention.recurrent_layers"))
+        .and_then(super::GgufValue::to_bool_vec)
+    {
+        if recr.len() < num_hidden_layers as usize {
+            return Err(HfError::InvalidInput(format!(
+                "GGUF `{arch}.attention.recurrent_layers` len {} < block_count {num_hidden_layers}",
+                recr.len()
+            )));
+        }
+        for (idx, &is_rec) in recr.iter().take(num_hidden_layers as usize).enumerate() {
+            let exp_rec = !((idx as u32) + 1).is_multiple_of(s);
+            if is_rec != exp_rec {
+                return Err(HfError::InvalidInput(format!(
+                    "GGUF `{arch}.attention.recurrent_layers[{idx}]`={is_rec} conflicts with full_attention_interval={s}"
+                )));
+            }
+        }
+    }
+    Ok(s)
+}
+
 fn parse_gguf_core_dims(
     gguf: &GgufLoader,
     arch: &str,
@@ -717,31 +801,27 @@ fn parse_gguf_core_dims(
             opt_expert_count.unwrap_or(0)
         )));
     }
-    let full_attn_stride = if family == ModelFamily::Qwen38Dense {
-        let s = gguf
-            .kv_u32(&format!("{arch}.full_attention_interval"))
-            .unwrap_or(4);
-        if s == 0 || s > num_hidden_layers {
-            return Err(HfError::InvalidInput(format!(
-                "GGUF `{arch}.full_attention_interval`={s} invalid for active block_count={num_hidden_layers}"
-            )));
-        }
-        s
+    let full_attn_stride = if matches!(family, ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe)
+    {
+        parse_full_attn_stride(gguf, arch, num_hidden_layers)?
     } else {
         0
     };
 
     let hidden_size = req_arch_u32(gguf, arch, "embedding_length")?;
-    let num_attention_heads = if family == ModelFamily::Qwen38Dense {
-        let key = format!("{arch}.attention.head_count");
-        kv_u32_or_nonzero_uniform_array(gguf, &key, num_hidden_layers, Some(full_attn_stride))?
-            .ok_or_else(|| HfError::InvalidInput(format!("GGUF missing required key `{key}`")))?
-    } else {
-        req_arch_u32(gguf, arch, "attention.head_count")?
-    };
+    let num_attention_heads =
+        if matches!(family, ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe) {
+            let key = format!("{arch}.attention.head_count");
+            kv_u32_or_nonzero_uniform_array(gguf, &key, num_hidden_layers, Some(full_attn_stride))?
+                .ok_or_else(|| {
+                    HfError::InvalidInput(format!("GGUF missing required key `{key}`"))
+                })?
+        } else {
+            req_arch_u32(gguf, arch, "attention.head_count")?
+        };
     let num_key_value_heads = match family {
         ModelFamily::MlaMoe => num_attention_heads,
-        ModelFamily::Qwen38Dense => kv_u32_or_nonzero_uniform_array(
+        ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe => kv_u32_or_nonzero_uniform_array(
             gguf,
             &format!("{arch}.attention.head_count_kv"),
             num_hidden_layers,
@@ -882,13 +962,12 @@ fn populate_gguf_mla_config(
     )
 }
 
-fn populate_gguf_qwen38_config(
+fn populate_gguf_gdn_ssm_fields(
     gguf: &GgufLoader,
     arch: &str,
     full_attn_stride: u32,
     cfg: &mut ModelConfig,
-) -> Result<(MoeQuantMode, TensorDType, TensorDType), HfError> {
-    cfg.intermediate_size = req_arch_u32(gguf, arch, "feed_forward_length")?;
+) -> Result<(), HfError> {
     let m = &mut cfg.mixer;
     m.full_attn_stride = full_attn_stride;
     m.gdn_conv_k = req_arch_u32(gguf, arch, "ssm.conv_kernel")?;
@@ -897,13 +976,13 @@ fn populate_gguf_qwen38_config(
     m.gdn_num_v_heads = req_arch_u32(gguf, arch, "ssm.time_step_rank")?;
     if m.gdn_head_dim != 128 {
         return Err(HfError::InvalidInput(format!(
-            "GGUF `{arch}.ssm.state_size`={}; `Qwen38Dense` requires gdn_head_dim=128",
+            "GGUF `{arch}.ssm.state_size`={}; hybrid GDN requires gdn_head_dim=128",
             m.gdn_head_dim
         )));
     }
     if m.gdn_conv_k != 4 {
         return Err(HfError::InvalidInput(format!(
-            "GGUF `{arch}.ssm.conv_kernel`={}; `Qwen38Dense` requires gdn_conv_k=4",
+            "GGUF `{arch}.ssm.conv_kernel`={}; hybrid GDN requires gdn_conv_k=4",
             m.gdn_conv_k
         )));
     }
@@ -916,12 +995,132 @@ fn populate_gguf_qwen38_config(
         }
     }
     m.attn_gate_type = AttnGateType::Sigmoid;
-    m.gdn_gate_type = AttnGateType::Swish;
+    Ok(())
+}
+
+fn populate_gguf_qwen38_config(
+    gguf: &GgufLoader,
+    arch: &str,
+    full_attn_stride: u32,
+    cfg: &mut ModelConfig,
+) -> Result<(MoeQuantMode, TensorDType, TensorDType), HfError> {
+    cfg.intermediate_size = req_arch_u32(gguf, arch, "feed_forward_length")?;
+    populate_gguf_gdn_ssm_fields(gguf, arch, full_attn_stride, cfg)?;
+    cfg.mixer.gdn_gate_type = AttnGateType::Swish;
     Ok((
         MoeQuantMode::W4a16G32Asym,
         TensorDType::W4A16G32Asym,
         TensorDType::W4A16G32Asym,
     ))
+}
+
+fn populate_gguf_qwen4_config(
+    gguf: &GgufLoader,
+    arch: &str,
+    full_attn_stride: u32,
+    cfg: &mut ModelConfig,
+) -> Result<(MoeQuantMode, TensorDType, TensorDType), HfError> {
+    populate_gguf_gdn_ssm_fields(gguf, arch, full_attn_stride, cfg)?;
+    let (moe_inter, num_experts) = req_gguf_moe_inter_and_count(gguf, arch, None)?;
+    cfg.intermediate_size = moe_inter;
+
+    let (m, r, moe) = (&mut cfg.mixer, &mut cfg.residual, &mut cfg.moe);
+    m.gdn_gate_type = AttnGateType::Sigmoid;
+    if let Some(secs) = gguf
+        .kv_val(&format!("{arch}.rope.dimension_sections"))
+        .and_then(super::GgufValue::to_i32_vec)
+    {
+        if secs.len() >= 3 && secs[..3].iter().all(|&v| v > 0) {
+            m.mrope_section = [secs[0] as u32, secs[1] as u32, secs[2] as u32];
+            m.mrope_interleaved = true;
+        }
+    }
+    m.qsa_indexer_heads = gguf
+        .kv_u32(&format!("{arch}.attention.indexer.head_count"))
+        .unwrap_or(0);
+    m.qsa_indexer_head_dim = gguf
+        .kv_u32(&format!("{arch}.attention.indexer.key_length"))
+        .unwrap_or(128);
+    m.qsa_budget = gguf
+        .kv_u32(&format!("{arch}.attention.indexer.top_k"))
+        .unwrap_or(2048);
+    m.qsa_compress = kv_u32_or_nonzero_uniform_array(
+        gguf,
+        &format!("{arch}.attention.compress_ratios"),
+        cfg.num_hidden_layers,
+        Some(full_attn_stride),
+    )?
+    .unwrap_or(4);
+
+    let hc_count = gguf
+        .kv_u32(&format!("{arch}.hyper_connection.count"))
+        .unwrap_or(4);
+    if hc_count != 4 {
+        return Err(HfError::InvalidInput(format!(
+            "GGUF `{arch}.hyper_connection.count`={hc_count}; FlashNextMoe requires hc_count=4"
+        )));
+    }
+    r.hc_count = hc_count;
+    r.hc_lowrank = gguf
+        .kv_u32(&format!("{arch}.hyper_connection.low_rank"))
+        .unwrap_or(256);
+
+    let ple_layers = gguf
+        .kv_val(&format!("{arch}.ple.layers"))
+        .and_then(super::GgufValue::to_i32_vec)
+        .unwrap_or_default();
+    if let Some(&first_ple) = ple_layers.first() {
+        if ple_layers.len() != 1 || first_ple < 0 || (first_ple as u32) >= cfg.num_hidden_layers {
+            return Err(HfError::InvalidInput(format!(
+                "GGUF `{arch}.ple.layers`={ple_layers:?} must specify a single valid layer index"
+            )));
+        }
+        let ngram_size = gguf.kv_u32(&format!("{arch}.ple.ngram_size")).unwrap_or(3);
+        let heads_per_ngram = gguf
+            .kv_u32(&format!("{arch}.ple.heads_per_ngram"))
+            .unwrap_or(8);
+        let n_heads = gguf
+            .kv_val(&format!("{arch}.ple.head_vocab_sizes"))
+            .and_then(super::GgufValue::to_i64_vec)
+            .map_or_else(
+                || ngram_size.saturating_sub(1).saturating_mul(heads_per_ngram),
+                |v| v.len() as u32,
+            );
+        r.ple_layer = first_ple as u32;
+        r.ple_ngram = ngram_size;
+        r.ple_heads = n_heads;
+        r.ple_dim = gguf
+            .kv_u32(&format!("{arch}.embedding_length_per_layer_input"))
+            .unwrap_or(128);
+    }
+
+    moe.num_experts = num_experts;
+    moe.num_experts_per_tok = req_arch_u32(gguf, arch, "expert_used_count")?;
+    moe.moe_intermediate_size = moe_inter;
+    moe.norm_topk_prob = gguf
+        .kv_bool(&format!("{arch}.expert_weights_norm"))
+        .unwrap_or(true);
+    moe.decoder_sparse_step = 1;
+    let shared_inter = gguf
+        .kv_u32(&format!("{arch}.expert_shared_feed_forward_length"))
+        .unwrap_or(0);
+    if shared_inter > 0 {
+        moe.num_shared_experts = 1;
+        moe.shared_inter = shared_inter;
+    } else if gguf.has_tensor("blk.0.ffn_gate_shexp.weight") {
+        let rows = u32::try_from(gguf.tensor_info("blk.0.ffn_gate_shexp.weight")?.total_rows)
+            .map_err(|_| HfError::InvalidShape("ffn_gate_shexp rows > u32".into()))?;
+        moe.num_shared_experts = 1;
+        moe.shared_inter = rows;
+    }
+
+    scan_all_moe_layers_expert_dtypes(
+        gguf,
+        ModelFamily::FlashNextMoe,
+        0,
+        cfg.num_hidden_layers,
+        cfg.moe.num_experts,
+    )
 }
 
 fn req_gguf_moe_inter_and_count(
@@ -1027,6 +1226,9 @@ fn populate_gguf_family_ffn_config(
         ModelFamily::Qwen38Dense => {
             populate_gguf_qwen38_config(gguf, arch, dims.full_attn_stride, cfg)
         }
+        ModelFamily::FlashNextMoe => {
+            populate_gguf_qwen4_config(gguf, arch, dims.full_attn_stride, cfg)
+        }
         ModelFamily::MlaMoe => populate_gguf_mla_config(gguf, arch, &dims.mla, cfg),
         _ => unreachable!(),
     }
@@ -1037,6 +1239,7 @@ const GGUF_QUANTIZED_DENSE_SUFFIXES: &[&str] = &[
     "attn_k.weight",
     "attn_v.weight",
     "attn_qkv.weight",
+    "attn_qkv_gate.weight",
     "attn_gate.weight",
     "attn_output.weight",
     "attn_q_a.weight",
@@ -1046,6 +1249,16 @@ const GGUF_QUANTIZED_DENSE_SUFFIXES: &[&str] = &[
     "attn_v_b.weight",
     "attn_kv_b.weight",
     "ssm_out.weight",
+    "indexer.q_proj.weight",
+    "indexer.k_proj.weight",
+    "hc_attn_down.weight",
+    "hc_attn_down_inject.weight",
+    "hc_attn_up.weight",
+    "hc_ffn_down.weight",
+    "hc_ffn_down_inject.weight",
+    "hc_ffn_up.weight",
+    "ple_key.weight",
+    "ple_value.weight",
     "ffn_gate.weight",
     "ffn_up.weight",
     "ffn_gate_up.weight",
@@ -1081,14 +1294,23 @@ impl GgufOnlineQuantAudit {
 #[must_use]
 pub fn audit_gguf_online_quant(gguf: &GgufLoader, meta: &GgufArchMeta) -> GgufOnlineQuantAudit {
     let mut audit = GgufOnlineQuantAudit::default();
-    let is_float = |dt: GgmlType| matches!(dt, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+    // On `FlashNextMoe` (`qwen4exp`), `F16`/`BF16` dense tensors load natively as `F16` without
+    // online quantization (matching pre-quantized Safetensors behavior); only `F32` dense matrices
+    // or high-precision MoE experts trigger online RTN.
+    let quantizes_float_dense = |dt: GgmlType| {
+        if meta.config.family == ModelFamily::FlashNextMoe {
+            dt == GgmlType::F32
+        } else {
+            matches!(dt, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
+        }
+    };
     let lm_name = if meta.config.tie_word_embeddings || !gguf.has_tensor("output.weight") {
         "token_embd.weight"
     } else {
         "output.weight"
     };
     if let Ok(info) = gguf.tensor_info(lm_name) {
-        if is_float(info.ggml_type) {
+        if quantizes_float_dense(info.ggml_type) {
             audit.float_dense_to_q8 = true;
             audit.first_online_rtn.get_or_insert((
                 lm_name.to_owned(),
@@ -1102,7 +1324,7 @@ pub fn audit_gguf_online_quant(gguf: &GgufLoader, meta: &GgufArchMeta) -> GgufOn
         for suffix in GGUF_QUANTIZED_DENSE_SUFFIXES {
             let tname = format!("{pfx}.{suffix}");
             if let Ok(info) = gguf.tensor_info(&tname) {
-                if is_float(info.ggml_type) {
+                if quantizes_float_dense(info.ggml_type) {
                     audit.float_dense_to_q8 = true;
                     audit
                         .first_online_rtn
@@ -1111,6 +1333,11 @@ pub fn audit_gguf_online_quant(gguf: &GgufLoader, meta: &GgufArchMeta) -> GgufOn
             }
         }
         if meta.config.has_moe() && meta.gu_dtype != TensorDType::Mxfp4G32 {
+            let dst_label = if meta.gu_dtype == TensorDType::W3A16G64 {
+                "W3A16_G64"
+            } else {
+                "W4A16_G32_ASYM"
+            };
             let stacked_gu = gguf.has_tensor(&format!("{pfx}.ffn_gate_exps.weight"))
                 || gguf.has_tensor(&format!("{pfx}.ffn_gate_up_exps.weight"));
             if stacked_gu {
@@ -1119,20 +1346,35 @@ pub fn audit_gguf_online_quant(gguf: &GgufLoader, meta: &GgufArchMeta) -> GgufOn
                     "ffn_up_exps.weight",
                     "ffn_gate_up_exps.weight",
                 ] {
-                    audit_gguf_moe_tensor(gguf, format!("{pfx}.{suffix}"), &mut audit);
+                    audit_gguf_moe_tensor(gguf, format!("{pfx}.{suffix}"), dst_label, &mut audit);
                 }
             } else if gguf.has_tensor(&format!("{pfx}.ffn_gate.0.weight")) {
                 for e in 0..meta.config.moe.num_experts {
-                    audit_gguf_moe_tensor(gguf, format!("{pfx}.ffn_gate.{e}.weight"), &mut audit);
-                    audit_gguf_moe_tensor(gguf, format!("{pfx}.ffn_up.{e}.weight"), &mut audit);
+                    audit_gguf_moe_tensor(
+                        gguf,
+                        format!("{pfx}.ffn_gate.{e}.weight"),
+                        dst_label,
+                        &mut audit,
+                    );
+                    audit_gguf_moe_tensor(
+                        gguf,
+                        format!("{pfx}.ffn_up.{e}.weight"),
+                        dst_label,
+                        &mut audit,
+                    );
                 }
             }
             let stacked_dn = format!("{pfx}.ffn_down_exps.weight");
             if gguf.has_tensor(&stacked_dn) {
-                audit_gguf_moe_tensor(gguf, stacked_dn, &mut audit);
+                audit_gguf_moe_tensor(gguf, stacked_dn, dst_label, &mut audit);
             } else if gguf.has_tensor(&format!("{pfx}.ffn_down.0.weight")) {
                 for e in 0..meta.config.moe.num_experts {
-                    audit_gguf_moe_tensor(gguf, format!("{pfx}.ffn_down.{e}.weight"), &mut audit);
+                    audit_gguf_moe_tensor(
+                        gguf,
+                        format!("{pfx}.ffn_down.{e}.weight"),
+                        dst_label,
+                        &mut audit,
+                    );
                 }
             }
         }
@@ -1140,7 +1382,12 @@ pub fn audit_gguf_online_quant(gguf: &GgufLoader, meta: &GgufArchMeta) -> GgufOn
     audit
 }
 
-fn audit_gguf_moe_tensor(gguf: &GgufLoader, tname: String, audit: &mut GgufOnlineQuantAudit) {
+fn audit_gguf_moe_tensor(
+    gguf: &GgufLoader,
+    tname: String,
+    dst_label: &'static str,
+    audit: &mut GgufOnlineQuantAudit,
+) {
     if let Ok(info) = gguf.tensor_info(&tname) {
         if matches!(
             info.ggml_type,
@@ -1155,7 +1402,7 @@ fn audit_gguf_moe_tensor(gguf: &GgufLoader, tname: String, audit: &mut GgufOnlin
         ) {
             audit.high_prec_moe_to_w4 = true;
             if audit.first_online_rtn.is_none() {
-                audit.first_online_rtn = Some((tname, info.ggml_type.name(), "W4A16_G32_ASYM"));
+                audit.first_online_rtn = Some((tname, info.ggml_type.name(), dst_label));
             }
         }
     }
@@ -1175,6 +1422,7 @@ pub fn require_native_gguf(gguf: &GgufLoader, meta: &GgufArchMeta) -> Result<(),
 
 fn validate_gguf_dense_layer_dtypes(
     gguf: &GgufLoader,
+    family: ModelFamily,
     num_hidden_layers: u32,
 ) -> Result<(), HfError> {
     if let Ok(emb) = gguf.tensor_info("token_embd.weight") {
@@ -1185,18 +1433,26 @@ fn validate_gguf_dense_layer_dtypes(
             });
         }
     }
-    // Check every dense layer's GGML types up-front in Pass 1 so unsupported 1–3 bit quants fail in `< 5 ms`.
+    for global_t in ["output_hc_down.weight", "output_hc_up.weight"] {
+        if gguf.has_tensor(global_t) {
+            let dt = gguf.tensor_info(global_t)?.ggml_type;
+            let _ = dense_ggml_target_dtype_for_family(family, dt, global_t)?;
+        }
+    }
+    // Check every dense layer's GGML types up-front in Pass 1 so unsupported quants fail in `< 5 ms`.
     for l in 0..num_hidden_layers {
         let pfx = format!("blk.{l}");
         for suffix in GGUF_QUANTIZED_DENSE_SUFFIXES.iter().copied().chain([
             "ssm_alpha.weight",
             "ssm_beta.weight",
+            "ssm_beta_alpha.weight",
             "ssm_conv1d.weight",
+            "ple_conv1d.weight",
         ]) {
             let tname = format!("{pfx}.{suffix}");
             if gguf.has_tensor(&tname) {
                 let dt = gguf.tensor_info(&tname)?.ggml_type;
-                let _ = dense_ggml_target_dtype(dt, &tname)?;
+                let _ = dense_ggml_target_dtype_for_family(family, dt, &tname)?;
             }
         }
     }
@@ -1212,7 +1468,7 @@ fn resolve_gguf_rot_and_qk_norm(
 ) -> Result<(bool, u32, u32), HfError> {
     let has_qk_norm = match family {
         ModelFamily::MlaMoe => false,
-        ModelFamily::Qwen38Dense => {
+        ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe => {
             let first_full = dims.full_attn_stride.saturating_sub(1);
             gguf.has_tensor(&format!("blk.{first_full}.attn_q_norm.weight"))
                 && gguf.has_tensor(&format!("blk.{first_full}.attn_k_norm.weight"))
@@ -1245,10 +1501,12 @@ fn resolve_gguf_rot_and_qk_norm(
     } else {
         0
     };
-    if family == ModelFamily::Qwen38Dense && partial_rotary_dim != 64 {
+    if matches!(family, ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe)
+        && partial_rotary_dim != 64
+    {
         return Err(HfError::InvalidInput(format!(
             "GGUF {arch:?} has `{arch}.rope.dimension_count`={raw_rot_dim} (partial_rotary_dim={partial_rotary_dim}); \
-             `Qwen38Dense` requires partial_rotary_dim=64"
+             {family:?} requires partial_rotary_dim=64"
         )));
     }
     Ok((has_qk_norm, raw_rot_dim, partial_rotary_dim))
@@ -1305,7 +1563,7 @@ pub fn parse_gguf_arch_meta(gguf: &GgufLoader) -> Result<GgufArchMeta, HfError> 
 
     let (moe_quant, gu_dtype, dn_dtype) =
         populate_gguf_family_ffn_config(gguf, arch, family, &dims, has_qkv_bias, &mut cfg)?;
-    validate_gguf_dense_layer_dtypes(gguf, dims.num_hidden_layers)?;
+    validate_gguf_dense_layer_dtypes(gguf, family, dims.num_hidden_layers)?;
 
     let lm_head_dtype = if family == ModelFamily::GptOssMoe {
         TensorDType::Q8_0
@@ -1316,7 +1574,7 @@ pub fn parse_gguf_arch_meta(gguf: &GgufLoader) -> Result<GgufArchMeta, HfError> 
             "output.weight"
         };
         if let Ok(info) = gguf.tensor_info(lm_name) {
-            dense_ggml_target_dtype(info.ggml_type, lm_name)?
+            dense_ggml_target_dtype_for_family(family, info.ggml_type, lm_name)?
         } else {
             TensorDType::Q8_0
         }
@@ -1332,5 +1590,189 @@ pub fn parse_gguf_arch_meta(gguf: &GgufLoader) -> Result<GgufArchMeta, HfError> 
         lm_head_dtype,
         gu_dtype,
         dn_dtype,
+    })
+}
+
+/// Pass-1 FlashNext/Qwen4 DHC-4, PLE shard, and embedded-MTP metadata probed from GGUF headers.
+#[derive(Debug, Clone, Default)]
+pub struct GgufFlashNextExtras {
+    /// Per-layer attention DHC-4 descriptors.
+    pub layer_dhc: Vec<Option<HfDynamicHcMeta>>,
+    /// Per-layer MLP DHC-4 descriptors.
+    pub layer_mlp_dhc: Vec<Option<HfDynamicHcMeta>>,
+    /// Final output-head DHC-4 descriptor (`output_hc_*`).
+    pub final_dhc: Option<HfDynamicHcMeta>,
+    /// External/split Layer-1 PLE N-gram table metadata (`per_layer_token_embd.weight`), if present.
+    pub ple_meta: Option<HfPleMeta>,
+    /// `true` when an embedded `nextn` MTP layer (`blk.{num_layers}.nextn.eh_proj.weight`) exists.
+    pub has_embedded_mtp: bool,
+}
+
+fn probe_gguf_dhc_block(
+    gguf: &GgufLoader,
+    down_candidates: &[String],
+    up_name: &str,
+    inject_separate: Option<&str>,
+    lowrank: usize,
+) -> Result<Option<HfDynamicHcMeta>, HfError> {
+    let Some(down_name) = down_candidates.iter().find(|k| gguf.has_tensor(k)) else {
+        return Ok(None);
+    };
+    if !gguf.has_tensor(up_name) {
+        return Ok(None);
+    }
+    let d_dt = dense_ggml_target_dtype_for_family(
+        ModelFamily::FlashNextMoe,
+        gguf.tensor_info(down_name)?.ggml_type,
+        down_name,
+    )?;
+    let u_dt = dense_ggml_target_dtype_for_family(
+        ModelFamily::FlashNextMoe,
+        gguf.tensor_info(up_name)?.ggml_type,
+        up_name,
+    )?;
+    let dtype = join_dense_dtype(d_dt, u_dt);
+    let up_k_pad = match dtype {
+        TensorDType::Q8_0 => lowrank.next_multiple_of(128),
+        _ => lowrank,
+    };
+    let has_inject = down_name.ends_with("_down_inject.weight")
+        || inject_separate.is_some_and(|k| gguf.has_tensor(k));
+    Ok(Some(HfDynamicHcMeta {
+        dtype,
+        lowrank,
+        up_k_pad,
+        has_inject,
+    }))
+}
+
+fn probe_gguf_ple_meta(
+    gguf: &GgufLoader,
+    meta: &GgufArchMeta,
+) -> Result<Option<HfPleMeta>, HfError> {
+    let ple_l = meta.config.residual.ple_layer;
+    let ple_key = format!("blk.{ple_l}.ple_key.weight");
+    let ple_val = format!("blk.{ple_l}.ple_value.weight");
+    if meta.config.residual.ple_dim == 0
+        || !gguf.has_tensor("per_layer_token_embd.weight")
+        || !gguf.has_tensor(&ple_key)
+        || !gguf.has_tensor(&ple_val)
+    {
+        return Ok(None);
+    }
+    let (shard_path, byte_offset, info) = gguf.tensor_file_span("per_layer_token_embd.weight")?;
+    if !info.ggml_type.is_supported_m1() {
+        return Err(HfError::UnsupportedGgmlType {
+            tensor: "per_layer_token_embd.weight".into(),
+            ggml_type: info.ggml_type.name().to_owned(),
+        });
+    }
+    let ple_dim = meta.config.residual.ple_dim as usize;
+    if info.cols != ple_dim {
+        return Err(HfError::InvalidShape(format!(
+            "GGUF `per_layer_token_embd.weight` cols={} != ple_dim={ple_dim}",
+            info.cols
+        )));
+    }
+    let ple_dtype = match info.ggml_type {
+        GgmlType::BF16 => HfPleDtype::Bf16,
+        GgmlType::F16 => HfPleDtype::F16,
+        other => HfPleDtype::Ggml {
+            type_id: other as u32,
+            block_elems: other.block_elems() as u16,
+            block_bytes: other.block_bytes() as u16,
+        },
+    };
+    let k_dt = dense_ggml_target_dtype_for_family(
+        ModelFamily::FlashNextMoe,
+        gguf.tensor_info(&ple_key)?.ggml_type,
+        &ple_key,
+    )?;
+    let v_dt = dense_ggml_target_dtype_for_family(
+        ModelFamily::FlashNextMoe,
+        gguf.tensor_info(&ple_val)?.ggml_type,
+        &ple_val,
+    )?;
+    let conv_k = gguf
+        .kv_u32(&format!("{}.ple.conv_kernel", meta.arch))
+        .unwrap_or(4) as usize;
+    let eos_token_id = gguf
+        .kv_val(&format!("{}.ple.eos_token_id", meta.arch))
+        .and_then(super::GgufValue::as_i64)
+        .unwrap_or(248_044);
+    Ok(Some(HfPleMeta {
+        proj_dtype: join_dense_dtype(k_dt, v_dt),
+        conv_k,
+        ple_dim,
+        total_rows: info.total_rows as u64,
+        shards: vec![HfPleShardSpan {
+            shard_index: 0,
+            path: shard_path.to_path_buf(),
+            byte_offset,
+            byte_len: info.byte_len,
+            row_start: 0,
+            row_count: info.total_rows as u64,
+            dtype: ple_dtype,
+            scale_span: None,
+        }],
+        weight_scale: None,
+        eos_token_id,
+    }))
+}
+
+/// Probes Pass-1 DHC-4, PLE N-gram shard spans, and MTP availability for `FlashNextMoe` GGUFs.
+pub fn probe_gguf_flash_next_extras(
+    gguf: &GgufLoader,
+    meta: &GgufArchMeta,
+) -> Result<GgufFlashNextExtras, HfError> {
+    if meta.config.family != ModelFamily::FlashNextMoe {
+        return Ok(GgufFlashNextExtras::default());
+    }
+    let nl = meta.config.num_hidden_layers as usize;
+    let lr = meta.config.residual.hc_lowrank as usize;
+    let mut layer_dhc = Vec::with_capacity(nl);
+    let mut layer_mlp_dhc = Vec::with_capacity(nl);
+    for l in 0..nl {
+        layer_dhc.push(probe_gguf_dhc_block(
+            gguf,
+            &[
+                format!("blk.{l}.hc_attn_down_inject.weight"),
+                format!("blk.{l}.hc_attn_down.weight"),
+            ],
+            &format!("blk.{l}.hc_attn_up.weight"),
+            Some(&format!("blk.{l}.hc_attn_inject.weight")),
+            lr,
+        )?);
+        layer_mlp_dhc.push(probe_gguf_dhc_block(
+            gguf,
+            &[
+                format!("blk.{l}.hc_ffn_down_inject.weight"),
+                format!("blk.{l}.hc_ffn_down.weight"),
+            ],
+            &format!("blk.{l}.hc_ffn_up.weight"),
+            Some(&format!("blk.{l}.hc_ffn_inject.weight")),
+            lr,
+        )?);
+    }
+    let final_dhc = probe_gguf_dhc_block(
+        gguf,
+        &["output_hc_down.weight".to_owned()],
+        "output_hc_up.weight",
+        None,
+        lr,
+    )?;
+    let ple_meta = probe_gguf_ple_meta(gguf, meta)?;
+    let has_embedded_mtp = gguf
+        .kv_u32(&format!("{}.nextn_predict_layers", meta.arch))
+        .unwrap_or(0)
+        >= 1
+        && gguf.has_tensor(&format!("blk.{nl}.nextn.eh_proj.weight"));
+
+    Ok(GgufFlashNextExtras {
+        layer_dhc,
+        layer_mlp_dhc,
+        final_dhc,
+        ple_meta,
+        has_embedded_mtp,
     })
 }

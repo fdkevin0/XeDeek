@@ -1,7 +1,7 @@
 //! Declarative two-pass arena builder and host backing initializer for Real Layer-1 PLE weights.
 
 use xedeek_core::ModelConfig;
-use xedeek_model_io::{load_ple_meta, HfPleMeta, PleRamQuant};
+use xedeek_model_io::{HfPleMeta, PleRamQuant};
 
 use super::table::{open_direct_io_uring_with_cache, PleCache, PleTableBacking, PleTableState};
 use crate::arena_upload::WeightPass;
@@ -31,7 +31,9 @@ pub(crate) fn load_ple_table_pass(
         return Ok(None);
     }
 
-    let meta = load_ple_meta(p.loader()?, lp, cfg.residual.ple_layer, hf_ple.eos_token_id)?;
+    let meta = p
+        .source()?
+        .load_ple_meta(lp, cfg.residual.ple_layer, hf_ple.eos_token_id)?;
     let norm_key_w = p.upload_alloc(a[0], bytemuck::cast_slice(&meta.norm_key_w))?;
     let norm_query_w = p.upload_alloc(a[1], bytemuck::cast_slice(&meta.norm_query_w))?;
     let norm_conv_w = p.upload_alloc(a[2], bytemuck::cast_slice(&meta.norm_conv_w))?;

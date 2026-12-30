@@ -510,6 +510,50 @@ fn select_gguf_repo_files_handles_quants_ud_prefixes_nested_splits_and_mmproj() 
     assert_eq!(mm[0].rfilename, "mmproj-model-f16.gguf");
 }
 
+#[test]
+fn gguf_qwen4_pre_tokenizer_enables_ignore_merges_and_stop_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("qwen4_tok.gguf");
+    let tokens: Vec<String> = [
+        "h",
+        "e",
+        "l",
+        "o",
+        "he",
+        "llo",
+        "hello",
+        "<|endoftext|>",
+        "<|im_start|>",
+        "<|im_end|>",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let types = vec![1i32, 1, 1, 1, 1, 1, 1, 3, 3, 3];
+    let merges = vec!["h e".to_owned(), "l o".to_owned()];
+    GgufBuilder::v3()
+        .kv_str("general.architecture", "qwen4exp")
+        .kv_str("tokenizer.ggml.model", "gpt2")
+        .kv_str("tokenizer.ggml.pre", "qwen4")
+        .kv("tokenizer.ggml.tokens", GgufValue::Array(GgufArray::String(tokens)))
+        .kv("tokenizer.ggml.token_type", GgufValue::Array(GgufArray::I32(types)))
+        .kv("tokenizer.ggml.merges", GgufValue::Array(GgufArray::String(merges)))
+        .kv_u32("tokenizer.ggml.eos_token_id", 9)
+        .kv_str(
+            "tokenizer.chat_template",
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n",
+        )
+        .write_to(&path);
+    let gguf = GgufLoader::open(&path).unwrap();
+    let tok = ModelTokenizer::from_gguf(&gguf, None).unwrap();
+    assert_eq!(tok.chat_protocol(), Some(ChatProtocol::Jinja));
+    assert_eq!(tok.generation().primary(), 9);
+    assert!(tok.generation().eos_token_ids.contains(&7));
+    assert!(tok.generation().eos_token_ids.contains(&9));
+    // With `ignore_merges = true` (upstream `qwen4` rule), `"hello"` matches token 6 directly!
+    assert_eq!(tok.bpe().encode("hello").unwrap(), vec![6]);
+}
+
 fn assert_real_qwen3_0_6b_gguf(p: &Path, exp_l0_qkv_dt: TensorDType) -> CheckpointSource {
     assert!(p.is_file(), "missing {}", p.display());
     let manifest = inspect_model_path(p).unwrap();

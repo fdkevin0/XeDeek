@@ -7,13 +7,15 @@ use xedeek_core::TensorDType;
 use super::config::GgufArchMeta;
 use super::dequant::dequantize_ggml_rows_to_f32;
 use super::resolve::{
-    resolve_gguf_tensor_slice, split_layer_key, stream_resolved_slice, ResolvedGgufSlice,
+    load_gguf_norm_f32, resolve_gguf_tensor_slice, split_layer_key, stream_resolved_slice,
+    ResolvedGgufSlice,
 };
-use super::GgufLoader;
+use super::{GgufLoader, GgufValue};
 use crate::load::{
     concat_packed_linears, pack_f32_linear, pack_w_uk_t_q8_g64, quantize_q8_g64_block,
     MlaKvBProjPacked, PackedLinear,
 };
+use crate::quant_ext::{pack_real_ple_meta, PleMetaPacked};
 use crate::HfError;
 
 /// Streams per-head `[n_heads, 2, head_dim, hidden]` GGUF `attn_q.weight` directly into
@@ -144,9 +146,9 @@ pub fn load_gguf_conv1d_tap_major_f32(
     };
 
     if let Some(untile) = meta.gdn_v_untile() {
-        let is_gdn =
-            split_layer_key(&slice.name).is_none_or(|(l, _)| meta.config.is_gdn_layer(l as u32));
-        if is_gdn {
+        let is_gdn_conv = slice.name.ends_with(".ssm_conv1d.weight")
+            && split_layer_key(&slice.name).is_none_or(|(l, _)| meta.config.is_gdn_layer(l as u32));
+        if is_gdn_conv {
             for tap in tap_major.chunks_exact_mut(qkv_dim) {
                 let untiled = untile.untile_v_blocks(tap, untile.qk_rows(), untile.head_dim)?;
                 tap.copy_from_slice(&untiled);
@@ -493,4 +495,50 @@ pub fn load_gguf_mla_kv_b_proj(
             })
         }
     }
+}
+
+/// Loads Layer-1 PLE hash metadata (from GGUF KV arrays), RMSNorm vectors, and tap-major causal
+/// conv1d weights for `qwen4exp`/`qwen4moe` checkpoints.
+pub fn load_gguf_ple_meta(
+    gguf: &GgufLoader,
+    meta: &GgufArchMeta,
+    layer_prefix: &str,
+    ple_layer: u32,
+    eos_token_id: i64,
+) -> Result<PleMetaPacked, HfError> {
+    let arch = &meta.arch;
+    let req_i64_arr = |suffix: &str| -> Result<Vec<i64>, HfError> {
+        let key = format!("{arch}.{suffix}");
+        gguf.kv_val(&key)
+            .and_then(GgufValue::to_i64_vec)
+            .ok_or_else(|| HfError::InvalidInput(format!("GGUF missing integer array `{key}`")))
+    };
+    let mult = req_i64_arr("ple.layer_multipliers")?;
+    let vsizes = req_i64_arr("ple.head_vocab_sizes")?;
+    let offsets = req_i64_arr("ple.head_offsets")?;
+
+    let base = format!("{layer_prefix}{ple_layer}.ple");
+    let norm_key = load_gguf_norm_f32(gguf, meta, &format!("{base}.norm_key.weight"))?;
+    let norm_query = load_gguf_norm_f32(gguf, meta, &format!("{base}.norm_query.weight"))?;
+    let norm_conv = load_gguf_norm_f32(gguf, meta, &format!("{base}.norm_conv.weight"))?;
+    let conv_k = gguf.kv_u32(&format!("{arch}.ple.conv_kernel")).unwrap_or(4) as usize;
+    let hc_hidden = 4 * (meta.config.hidden_size as usize);
+    let conv_tap = load_gguf_conv1d_tap_major_f32(
+        gguf,
+        meta,
+        &format!("{base}.conv1d.weight"),
+        hc_hidden,
+        conv_k,
+    )?;
+    pack_real_ple_meta(
+        eos_token_id,
+        &mult,
+        &vsizes,
+        &offsets,
+        &norm_key,
+        &norm_query,
+        &norm_conv,
+        &conv_tap,
+        conv_k,
+    )
 }

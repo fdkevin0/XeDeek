@@ -760,7 +760,9 @@ fn prepare_native_manifest_keeps_float_under_auto_and_gates_native_experts() {
         }),
         7264,
     );
-    let ld_packed = SafetensorsLoader::open(dir.path()).unwrap();
+    let ld_packed = xedeek_model_io::CheckpointSource::Safetensors(
+        SafetensorsLoader::open(dir.path()).unwrap(),
+    );
     let base_man = synthetic_dhc_manifest(dir.path());
 
     let fmt_wp = |ld, man, fb, wp| format_dhc_weight_precision(ld, man, "lm_head", fb, wp);
@@ -803,7 +805,9 @@ fn prepare_native_manifest_keeps_float_under_auto_and_gates_native_experts() {
         }),
         8192,
     );
-    let ld_float = SafetensorsLoader::open(float_dir.path()).unwrap();
+    let ld_float = xedeek_model_io::CheckpointSource::Safetensors(
+        SafetensorsLoader::open(float_dir.path()).unwrap(),
+    );
     assert!(prepare_native_manifest(
         &mut base_man.clone(),
         &ld_float,
@@ -850,19 +854,21 @@ fn modelopt_mixed_precision_auto_native_budget_and_disclosure() {
         }),
         9804,
     );
-    let ld = SafetensorsLoader::open(dir.path()).unwrap();
+    let src = xedeek_model_io::CheckpointSource::Safetensors(
+        SafetensorsLoader::open(dir.path()).unwrap(),
+    );
     let mut base_man = synthetic_dhc_manifest(dir.path());
-    base_man.gu_dtype = TensorDType::Nvfp4G16;
-    base_man.dn_dtype = TensorDType::Nvfp4G16;
+    (base_man.gu_dtype, base_man.dn_dtype) = (TensorDType::Nvfp4G16, TensorDType::Nvfp4G16);
 
     let opts = |weight_precision| CompiledLoadOptions {
         weight_precision,
         ..Default::default()
     };
 
+    let fmt_wp = |m: &_, fb, wp| format_dhc_weight_precision(&src, m, "lm_head", fb, wp);
     let mut auto_man = base_man.clone();
     let auto_fb =
-        prepare_native_manifest(&mut auto_man, &ld, &opts(WeightPrecision::Auto)).unwrap();
+        prepare_native_manifest(&mut auto_man, &src, &opts(WeightPrecision::Auto)).unwrap();
     assert_eq!(
         (
             auto_fb,
@@ -871,33 +877,27 @@ fn modelopt_mixed_precision_auto_native_budget_and_disclosure() {
         ),
         (TensorDType::F16, TensorDType::Q8_0, TensorDType::F16)
     );
+    let st = src.as_safetensors().unwrap();
     assert_eq!(
-        probe_dhc_dense_proj_dtype(&ld, &auto_man.layer_prefix, auto_fb),
+        probe_dhc_dense_proj_dtype(st, &auto_man.layer_prefix, auto_fb),
         TensorDType::Q8_0
     );
     assert_eq!(
-        format_dhc_weight_precision(&ld, &auto_man, "lm_head", auto_fb, WeightPrecision::Auto),
+        fmt_wp(&auto_man, auto_fb, WeightPrecision::Auto),
         "native (NVFP4_G16+MXFP8)"
     );
 
     let mut native_man = base_man.clone();
     let native_fb =
-        prepare_native_manifest(&mut native_man, &ld, &opts(WeightPrecision::Native)).unwrap();
+        prepare_native_manifest(&mut native_man, &src, &opts(WeightPrecision::Native)).unwrap();
     assert_eq!(
-        format_dhc_weight_precision(
-            &ld,
-            &native_man,
-            "lm_head",
-            native_fb,
-            WeightPrecision::Native
-        ),
+        fmt_wp(&native_man, native_fb, WeightPrecision::Native),
         "native (NVFP4_G16+MXFP8)"
     );
 
     let mut w4_man = base_man;
-    let w4_fb = prepare_native_manifest(&mut w4_man, &ld, &opts(WeightPrecision::W4)).unwrap();
-    let w4_label = format_dhc_weight_precision(&ld, &w4_man, "lm_head", w4_fb, WeightPrecision::W4);
-    assert!(w4_label.contains("[online RTN:"));
+    let w4_fb = prepare_native_manifest(&mut w4_man, &src, &opts(WeightPrecision::W4)).unwrap();
+    assert!(fmt_wp(&w4_man, w4_fb, WeightPrecision::W4).contains("[online RTN:"));
 
     // Qwen4-35B-A3B ModelOpt MIXED_PRECISION VRAM budget on 16 GiB Arc A770:
     // ~75-85% hot NVFP4_G16 experts resident in VRAM, ~15-25% cold offloaded to CPU NVFP4_G16.
@@ -1113,4 +1113,197 @@ fn qwen4_dhc_modelopt_q8_dense_nvfp4_experts_strict_recording_sink() {
         "dhc_4stream_rmsnorm_inject_post q8_g128_linear_f16 q8_g128_gate_up_silu_f16 moe_nvfp4_gate_up_swiglu moe_nvfp4_down_accum moe_nvfp4_gate_up_swiglu_grouped moe_nvfp4_down_grouped_xmx_stage1 hc_dual_block_inject",
         "w4a16_linear_split dhc4_fused",
     );
+}
+
+fn write_minimal_qwen4_gguf(path: &std::path::Path, exp_dt: xedeek_model_io::gguf::GgmlType) {
+    use xedeek_model_io::gguf::GgmlType;
+
+    let mut kv_buf = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let mut kv_count = 0u64;
+    push_str(&mut kv_buf, "general.architecture");
+    kv_buf.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut kv_buf, "qwen4exp");
+    kv_count += 1;
+    let mut add_u32 = |k: &str, v: u32| {
+        push_str(&mut kv_buf, k);
+        kv_buf.extend_from_slice(&4u32.to_le_bytes());
+        kv_buf.extend_from_slice(&v.to_le_bytes());
+        kv_count += 1;
+    };
+    add_u32("qwen4exp.block_count", 4);
+    add_u32("qwen4exp.context_length", 32768);
+    add_u32("qwen4exp.embedding_length", 256);
+    add_u32("qwen4exp.attention.head_count", 4);
+    add_u32("qwen4exp.attention.head_count_kv", 2);
+    add_u32("qwen4exp.attention.key_length", 256);
+    add_u32("qwen4exp.attention.value_length", 256);
+    add_u32("qwen4exp.rope.dimension_count", 64);
+    add_u32("qwen4exp.full_attention_interval", 4);
+    add_u32("qwen4exp.ssm.conv_kernel", 4);
+    add_u32("qwen4exp.ssm.state_size", 128);
+    add_u32("qwen4exp.ssm.group_count", 2);
+    add_u32("qwen4exp.ssm.time_step_rank", 4);
+    add_u32("qwen4exp.ssm.inner_size", 512);
+    add_u32("qwen4exp.hyper_connection.count", 4);
+    add_u32("qwen4exp.hyper_connection.low_rank", 256);
+    add_u32("qwen4exp.expert_count", 2);
+    add_u32("qwen4exp.expert_used_count", 2);
+    add_u32("qwen4exp.expert_feed_forward_length", 256);
+    add_u32("qwen4exp.expert_shared_feed_forward_length", 256);
+
+    let mut tensors: Vec<(String, Vec<u64>, GgmlType)> = vec![
+        ("token_embd.weight".into(), vec![256, 64], GgmlType::Q8_0),
+        ("output.weight".into(), vec![256, 64], GgmlType::Q5_K),
+        ("output_hc_norm.weight".into(), vec![1024], GgmlType::F32),
+        (
+            "output_hc_down.weight".into(),
+            vec![1024, 256],
+            GgmlType::BF16,
+        ),
+        (
+            "output_hc_up.weight".into(),
+            vec![256, 1024],
+            GgmlType::BF16,
+        ),
+    ];
+    for l in 0..4 {
+        tensors.push((
+            format!("blk.{l}.ffn_gate_exps.weight"),
+            vec![256, 256, 2],
+            exp_dt,
+        ));
+        tensors.push((
+            format!("blk.{l}.ffn_up_exps.weight"),
+            vec![256, 256, 2],
+            exp_dt,
+        ));
+        tensors.push((
+            format!("blk.{l}.ffn_down_exps.weight"),
+            vec![256, 256, 2],
+            exp_dt,
+        ));
+    }
+    let mut t_buf = Vec::new();
+    let mut off = 0u64;
+    let mut data = Vec::new();
+    for (name, dims, gt) in &tensors {
+        let off_aligned = off.next_multiple_of(32);
+        data.resize(off_aligned as usize, 0);
+        push_str(&mut t_buf, name);
+        t_buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            t_buf.extend_from_slice(&d.to_le_bytes());
+        }
+        t_buf.extend_from_slice(&(*gt as u32).to_le_bytes());
+        t_buf.extend_from_slice(&off_aligned.to_le_bytes());
+        let rows: u64 = dims[1..].iter().product::<u64>().max(1);
+        let blen = gt.row_bytes(dims[0], name).unwrap() * rows;
+        data.resize((off_aligned + blen) as usize, 0);
+        off = off_aligned + blen;
+    }
+    let mut file = Vec::new();
+    file.extend_from_slice(b"GGUF");
+    file.extend_from_slice(&3u32.to_le_bytes());
+    file.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    file.extend_from_slice(&kv_count.to_le_bytes());
+    file.extend_from_slice(&kv_buf);
+    file.extend_from_slice(&t_buf);
+    let pad = (32 - (file.len() % 32)) % 32;
+    file.resize(file.len() + pad, 0);
+    file.extend_from_slice(&data);
+    std::fs::write(path, file).unwrap();
+}
+
+#[test]
+fn qwen4exp_gguf_compiled_plan_vram_budget_and_native_precision_disclosure() {
+    use xedeek_core::arch::{EngineRoute, ModelPlan};
+    use xedeek_core::model_registry::WeightPrecision;
+    use xedeek_model_io::gguf::GgmlType;
+
+    use super::super::loader::dhc::{format_dhc_weight_precision, prepare_native_manifest};
+    use crate::compiled::{CompiledProgram, LowerConfig};
+    use crate::model_loader::flash_budget::{estimate_vram_budget_slots, VramBudgetParams};
+
+    // 1. Offline CompiledProgram + StateLayout + 16 GB A770 VRAM budget for Qwen4-35B-A3B 3-bit GGUF
+    let mut q4_35b = ModelConfig::qwen38_flash_next();
+    q4_35b.num_hidden_layers = 40;
+    q4_35b.hidden_size = 2048;
+    q4_35b.num_attention_heads = 16;
+    q4_35b.num_key_value_heads = 2;
+    q4_35b.head_dim = 256;
+    q4_35b.vocab_size = 248_320;
+    q4_35b.active_lm_head_vocab = 248_320;
+    q4_35b.moe.num_experts = 256;
+    q4_35b.moe.num_experts_per_tok = 8;
+    q4_35b.moe.moe_intermediate_size = 512;
+    q4_35b.moe.shared_inter = 512;
+    q4_35b.mixer.gdn_num_k_heads = 16;
+    q4_35b.mixer.gdn_num_v_heads = 32;
+    q4_35b.mixer.gdn_head_dim = 128;
+    q4_35b.residual.hc_lowrank = 256;
+    q4_35b.residual.ple_dim = 128;
+
+    let plan = ModelPlan::from_config(&q4_35b).unwrap();
+    let lcfg = LowerConfig {
+        pad_k: q4_35b.hidden_size as usize,
+        swa_ring_cap: 0,
+        kv_quant: xedeek_core::quant::kv_q4::KvQuantMode::Q8_0,
+        use_gpt_oss_swiglu: false,
+    };
+    let prog = CompiledProgram::compile(&plan, &lcfg).unwrap();
+    assert_eq!(plan.route(), EngineRoute::Compiled);
+    assert_eq!(plan.layers.len(), 40);
+    assert!(prog.is_dhc() && prog.num_visits() == 40);
+
+    let cap_15_4g = 15_744 * 1024 * 1024;
+    let bp = VramBudgetParams {
+        max_ctx: 8192,
+        lm_head_quant: WeightQuant::Q8G128,
+        gu_dtype: TensorDType::W3A16G64,
+        dn_dtype: TensorDType::W3A16G64,
+        has_dynamic_hc: true,
+        dhc_quant: WeightQuant::F16,
+        dhc_lowrank: 256,
+        dhc_up_k_pad: 256,
+        ple_mode: true,
+        ple_proj_quant: WeightQuant::Q8G128,
+        host_sparse_kv: false,
+        effective_vram_cap_bytes: cap_15_4g,
+        dhc_weights_bytes_override: None,
+    };
+    let est = estimate_vram_budget_slots(&q4_35b, &bp, 1, WeightQuant::Q8G128).unwrap();
+    assert_eq!(est.recommended_hot_cap, 256);
+    assert!(est.fixed_vram_bytes + 256 * est.expert_slot_bytes_all_layers <= cap_15_4g);
+
+    // 2. Native precision disclosure & gate on synthetic Qwen4 GGUF (`Q3_K` vs unquantized `BF16`)
+    let dir = tempfile::tempdir().unwrap();
+    let q3_path = dir.path().join("qwen4_q3k.gguf");
+    write_minimal_qwen4_gguf(&q3_path, GgmlType::Q3_K);
+    let mut man_q3 = xedeek_model_io::inspect_model_path(&q3_path).unwrap();
+    let src_q3 = xedeek_model_io::CheckpointSource::open(&q3_path).unwrap();
+    let opts_native = CompiledLoadOptions {
+        weight_precision: WeightPrecision::Native,
+        ..Default::default()
+    };
+    let fb = prepare_native_manifest(&mut man_q3, &src_q3, &opts_native).unwrap();
+    assert_eq!(fb, TensorDType::Q8_0);
+    assert_eq!(
+        format_dhc_weight_precision(&src_q3, &man_q3, "output", fb, WeightPrecision::Auto),
+        "native (GGUF W3A16_G64)"
+    );
+
+    let bf16_path = dir.path().join("qwen4_bf16.gguf");
+    write_minimal_qwen4_gguf(&bf16_path, GgmlType::BF16);
+    let mut man_bf = xedeek_model_io::inspect_model_path(&bf16_path).unwrap();
+    let src_bf = xedeek_model_io::CheckpointSource::open(&bf16_path).unwrap();
+    assert!(prepare_native_manifest(&mut man_bf.clone(), &src_bf, &opts_native).is_err());
+    let fb_bf =
+        prepare_native_manifest(&mut man_bf, &src_bf, &CompiledLoadOptions::default()).unwrap();
+    let label_bf =
+        format_dhc_weight_precision(&src_bf, &man_bf, "output", fb_bf, WeightPrecision::Auto);
+    assert!(label_bf.contains("[online RTN:") && label_bf.contains("MoE ->"));
 }

@@ -476,7 +476,7 @@ impl PleTableBacking {
                 } else {
                     &[]
                 };
-                decode_raw_ple_row_f16(src, scales, s.dtype, *weight_scale, dst);
+                decode_raw_ple_row_f16(src, scales, s.dtype, *weight_scale, dst)?;
             }
             Self::DirectIoUring {
                 reader,
@@ -503,7 +503,7 @@ impl PleTableBacking {
                         s.dtype,
                         *weight_scale,
                         dst,
-                    );
+                    )?;
                 } else {
                     let mut raw = SmallBuf::<u8, 512>::new(s.row_bytes, 0);
                     lock_reader(reader).read_batch(
@@ -511,7 +511,7 @@ impl PleTableBacking {
                         s.row_bytes,
                         raw.as_mut_slice(),
                     )?;
-                    decode_raw_ple_row_f16(raw.as_slice(), &[], s.dtype, *weight_scale, dst);
+                    decode_raw_ple_row_f16(raw.as_slice(), &[], s.dtype, *weight_scale, dst)?;
                 }
             }
             Self::InRamCompressed {
@@ -573,7 +573,7 @@ fn decode_raw_ple_row_f16(
     dtype: HfPleDtype,
     weight_scale: f32,
     dst: &mut [u16],
-) {
+) -> Result<(), EngineError> {
     match dtype {
         HfPleDtype::Bf16 => {
             for (d, c) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
@@ -606,7 +606,22 @@ fn decode_raw_ple_row_f16(
                 }
             }
         }
+        HfPleDtype::Ggml { type_id, .. } => {
+            let gt = xedeek_model_io::gguf::GgmlType::from_u32(type_id)?;
+            let mut f32_buf = SmallBuf::<f32, 256>::new(dst.len(), 0.0);
+            xedeek_model_io::gguf::dequant::dequantize_ggml_row_to_f32(
+                gt,
+                src,
+                dst.len(),
+                f32_buf.as_mut_slice(),
+                "per_layer_token_embd.weight",
+            )?;
+            for (d, &v) in dst.iter_mut().zip(f32_buf.as_slice()) {
+                *d = f32_to_f16_bits(v);
+            }
+        }
     }
+    Ok(())
 }
 
 /// Initialized `O_DIRECT` + `io_uring` PLE table backing, bounded FP16 cache, and telemetry.
@@ -886,7 +901,7 @@ impl PleCache {
             let scales = p.sc_req.map_or(&[][..], |(si, sl)| {
                 &self.direct_raw_buf[si * raw_stride..][..sl]
             });
-            decode_raw_ple_row_f16(raw, scales, p.dtype, weight_scale, dec.as_mut_slice());
+            decode_raw_ple_row_f16(raw, scales, p.dtype, weight_scale, dec.as_mut_slice())?;
             if let Some(tk) = p.global_row.checked_add(1) {
                 if let Err(line) = self.probe_set(p.global_row, tk, true) {
                     let off = line * self.ple_dim;
@@ -1468,5 +1483,95 @@ mod tests {
         let meta = test_meta(vec![4, 4], vec![0, 4]);
         let (toks, stride) = ([10i32, 20, IMAGE_PAD_TOKEN_ID, 33], meta.n_heads * dim);
         run_parity(&mut mc2, &mut dc2, (&mb, &db), &meta, &toks, stride);
+    }
+
+    fn write_gguf_ple_file(
+        path: &std::path::Path,
+        gt: xedeek_model_io::gguf::GgmlType,
+        rows: u64,
+        dim: u64,
+        data: &[u8],
+    ) {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        let name = b"per_layer_token_embd.weight";
+        out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&dim.to_le_bytes());
+        out.extend_from_slice(&rows.to_le_bytes());
+        out.extend_from_slice(&(gt as u32).to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        let pad = (32 - (out.len() % 32)) % 32;
+        out.resize(out.len() + pad, 0);
+        out.extend_from_slice(data);
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn make_q8_0_row_128(row_val: f32) -> Vec<u8> {
+        let mut row = Vec::with_capacity(4 * 34);
+        let d = f32_to_f16_bits(0.25).to_le_bytes();
+        let q = ((row_val / 0.25).round() as i8) as u8;
+        for _ in 0..4 {
+            row.extend_from_slice(&d);
+            row.extend(std::iter::repeat_n(q, 32));
+        }
+        row
+    }
+
+    #[test]
+    fn direct_ple_reader_decodes_external_gguf_ple_shards_zero_vram() {
+        use xedeek_model_io::gguf::{GgmlType, GgufLoader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Qwen4-35B-A3B-ngram-Q8_0.gguf");
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&make_q8_0_row_128(1.5));
+        payload.extend_from_slice(&make_q8_0_row_128(-2.25));
+        payload.extend_from_slice(&make_q8_0_row_128(3.75));
+        write_gguf_ple_file(&path, GgmlType::Q8_0, 3, 128, &payload);
+
+        let gguf = GgufLoader::open(&path).unwrap();
+        let (shard_path, byte_offset, info) = gguf
+            .tensor_file_span("per_layer_token_embd.weight")
+            .unwrap();
+        let hf_ple = HfPleMeta {
+            ple_dim: 128,
+            total_rows: 3,
+            conv_k: 4,
+            proj_dtype: TensorDType::Q8_0,
+            eos_token_id: 248_044,
+            weight_scale: None,
+            shards: vec![HfPleShardSpan {
+                shard_index: 0,
+                path: shard_path.to_path_buf(),
+                byte_offset,
+                byte_len: info.byte_len,
+                row_start: 0,
+                row_count: 3,
+                dtype: HfPleDtype::Ggml {
+                    type_id: GgmlType::Q8_0 as u32,
+                    block_elems: GgmlType::Q8_0.block_elems() as u16,
+                    block_bytes: GgmlType::Q8_0.block_bytes() as u16,
+                },
+                scale_span: None,
+            }],
+        };
+
+        let direct = PleTableBacking::open_direct_io_uring(&hf_ple).unwrap();
+        let mmap = PleTableBacking::open_direct_hf_mmap(&hf_ple).unwrap();
+        let mut row_d = vec![0u16; 128];
+        let mut row_m = vec![0u16; 128];
+        direct.decode_row_f16(1, 128, &mut row_d).unwrap();
+        mmap.decode_row_f16(1, 128, &mut row_m).unwrap();
+        assert_eq!(row_d, row_m);
+        assert_eq!(f16_bits_to_f32(row_d[0]), -2.25);
+
+        let mut cache = PleCache::with_sets(4, 128, 3).unwrap();
+        let cached = cache.fetch_row_f16(&direct, 2).unwrap();
+        assert_eq!(f16_bits_to_f32(cached[127]), 3.75);
     }
 }

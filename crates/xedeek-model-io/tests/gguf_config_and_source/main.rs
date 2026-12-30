@@ -5,6 +5,7 @@
 #[path = "../gguf_synth/mod.rs"]
 mod gguf_synth;
 mod m2_qwen35_and_mla;
+mod m3_qwen4_3bit;
 
 use gguf_synth::{
     encode_f32_bytes, encode_mxfp4_block, encode_q4_0_block, encode_q4_k_block, encode_q6_k_block,
@@ -516,8 +517,8 @@ fn qwen3moe_scans_all_layers_for_expert_quant_and_unifies_mixed_experts_to_w4a16
         PackedExpertBank::W4a16G32Asym { num_experts: 2, .. }
     ));
 
-    let bad_moe_path = dir.path().join("qwen3moe_layer1_q2k.gguf");
-    build_moe(GgmlType::Q2_K).write_to(&bad_moe_path);
+    let bad_moe_path = dir.path().join("qwen3moe_layer1_iq1m.gguf");
+    build_moe(GgmlType::IQ1_M).write_to(&bad_moe_path);
     assert!(matches!(
         inspect_model_path(&bad_moe_path),
         Err(HfError::UnsupportedGgmlType { .. })

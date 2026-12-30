@@ -6,7 +6,9 @@
 
 pub mod config;
 pub mod dequant;
+pub mod dequant_3bit;
 pub mod mla_gdn;
+pub mod mxfp4;
 pub mod resolve;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -109,6 +111,8 @@ pub enum GgmlType {
     TQ2_0 = 35,
     /// Microscaling FP4 E2M1 + UE8M0 block-32 (`17 B / 32 elems`).
     MXFP4 = 39,
+    /// Scalar 2-bit block-64 (`18 B / 64 elems`, `GGML_TYPE_Q2_0`).
+    Q2_0 = 42,
 }
 
 impl GgmlType {
@@ -147,6 +151,7 @@ impl GgmlType {
             34 => Ok(Self::TQ1_0),
             35 => Ok(Self::TQ2_0),
             39 => Ok(Self::MXFP4),
+            42 => Ok(Self::Q2_0),
             other => Err(HfError::UnsupportedDtype(format!(
                 "unknown GGUF ggml_type discriminant {other}"
             ))),
@@ -189,6 +194,7 @@ impl GgmlType {
             Self::TQ1_0 => "TQ1_0",
             Self::TQ2_0 => "TQ2_0",
             Self::MXFP4 => "MXFP4",
+            Self::Q2_0 => "Q2_0",
         }
     }
 
@@ -212,6 +218,7 @@ impl GgmlType {
             | Self::Q8_1
             | Self::IQ4_NL
             | Self::MXFP4 => 32,
+            Self::Q2_0 => 64,
             Self::Q2_K
             | Self::Q3_K
             | Self::Q4_K
@@ -240,7 +247,7 @@ impl GgmlType {
             Self::F32 | Self::I32 => 4,
             Self::F64 | Self::I64 => 8,
             Self::MXFP4 => 17,
-            Self::Q4_0 | Self::IQ4_NL => 18,
+            Self::Q4_0 | Self::IQ4_NL | Self::Q2_0 => 18,
             Self::Q4_1 => 20,
             Self::Q5_0 => 22,
             Self::Q5_1 => 24,
@@ -263,7 +270,7 @@ impl GgmlType {
         }
     }
 
-    /// Returns `true` if Milestone 1 supports decoding/repacking weights of this GGML type.
+    /// Returns `true` if XeDeek supports decoding/repacking weights of this GGML type.
     #[must_use]
     pub const fn is_supported_m1(self) -> bool {
         matches!(
@@ -282,6 +289,20 @@ impl GgmlType {
                 | Self::IQ4_NL
                 | Self::IQ4_XS
                 | Self::MXFP4
+                | Self::Q3_K
+                | Self::IQ3_XXS
+                | Self::IQ3_S
+                | Self::Q2_K
+                | Self::Q2_0
+        )
+    }
+
+    /// Returns `true` for supported low-bit (`<= 3.5 bpw`) formats (`Q3_K`, `IQ3_XXS`, `IQ3_S`, `Q2_K`, `Q2_0`).
+    #[must_use]
+    pub const fn is_low_bit(self) -> bool {
+        matches!(
+            self,
+            Self::Q3_K | Self::IQ3_XXS | Self::IQ3_S | Self::Q2_K | Self::Q2_0
         )
     }
 
@@ -490,6 +511,39 @@ impl GgufValue {
             Self::Array(GgufArray::I64(v)) => v.iter().map(|&x| i32::try_from(x).ok()).collect(),
             Self::Array(GgufArray::U64(v)) => v.iter().map(|&x| i32::try_from(x).ok()).collect(),
             _ => None,
+        }
+    }
+
+    /// Widens any integer array (`I64`, `U64`, `I32`, `U32`, `I16`, `U16`, `I8`, `U8`) to `Vec<i64>`.
+    #[must_use]
+    pub fn to_i64_vec(&self) -> Option<Vec<i64>> {
+        match self {
+            Self::Array(GgufArray::I64(v)) => Some(v.clone()),
+            Self::Array(GgufArray::U64(v)) => v.iter().map(|&x| i64::try_from(x).ok()).collect(),
+            Self::Array(GgufArray::I32(v)) => Some(v.iter().map(|&x| i64::from(x)).collect()),
+            Self::Array(GgufArray::U32(v)) => Some(v.iter().map(|&x| i64::from(x)).collect()),
+            Self::Array(GgufArray::I16(v)) => Some(v.iter().map(|&x| i64::from(x)).collect()),
+            Self::Array(GgufArray::U16(v)) => Some(v.iter().map(|&x| i64::from(x)).collect()),
+            Self::Array(GgufArray::I8(v)) => Some(v.iter().map(|&x| i64::from(x)).collect()),
+            Self::Array(GgufArray::U8(v)) => Some(v.iter().map(|&x| i64::from(x)).collect()),
+            _ => None,
+        }
+    }
+
+    /// Borrows or converts a boolean array (`Bool` or `0`/`1` integers) into `Vec<bool>`.
+    #[must_use]
+    pub fn to_bool_vec(&self) -> Option<Vec<bool>> {
+        match self {
+            Self::Array(GgufArray::Bool(v)) => Some(v.clone()),
+            _ => self.to_i32_vec().and_then(|arr| {
+                arr.into_iter()
+                    .map(|v| match v {
+                        0 => Some(false),
+                        1 => Some(true),
+                        _ => None,
+                    })
+                    .collect()
+            }),
         }
     }
 
@@ -985,6 +1039,106 @@ pub fn is_mmproj_filename(name_or_rel: &str) -> bool {
     })
 }
 
+fn has_gguf_or_ple_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("gguf_file"))
+}
+
+/// Returns `true` if `name_or_rel` refers to a standalone external `ngram`/`engram` PLE GGUF shard.
+#[must_use]
+pub fn is_external_ple_filename(name_or_rel: &str) -> bool {
+    if !has_gguf_or_ple_ext(Path::new(name_or_rel)) {
+        return false;
+    }
+    let lower = name_or_rel.to_ascii_lowercase();
+    lower.split('/').any(|seg| {
+        seg == "ngram"
+            || seg == "engram"
+            || seg.starts_with("ngram")
+            || seg.starts_with("engram")
+            || seg.contains("-ngram")
+            || seg.contains("_ngram")
+            || seg.contains("-engram")
+            || seg.contains("_engram")
+    })
+}
+
+fn ple_filename_precision_rank(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("bf16") {
+        0
+    } else if lower.contains("f16") {
+        1
+    } else if lower.contains("q8_0") {
+        2
+    } else if lower.contains("q5_1") {
+        3
+    } else if lower.contains("iq4_nl") {
+        4
+    } else {
+        5
+    }
+}
+
+/// Discovers an optional external `ngram`/`engram` PLE GGUF shard (`per_layer_token_embd.weight`)
+/// adjacent to `primary_path` (searching `<dir>/ngram/`, `<dir>/engram/`, `<dir>/`, and for quant
+/// subdirectories like `UD-IQ3_XXS/`, `<parent>/ngram/` and `<parent>/engram/`).
+#[must_use]
+pub fn discover_external_ple_shard(primary_path: &Path) -> Option<PathBuf> {
+    let parent = primary_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let primary_canon = fs::canonicalize(primary_path).ok();
+    let mut search_dirs: Vec<(PathBuf, bool)> = vec![
+        (parent.join("ngram"), false),
+        (parent.join("engram"), false),
+        (parent.to_path_buf(), true),
+    ];
+    if let Some(grandparent) = parent.parent().filter(|p| !p.as_os_str().is_empty()) {
+        search_dirs.push((grandparent.join("ngram"), false));
+        search_dirs.push((grandparent.join("engram"), false));
+    }
+
+    let mut candidates: Vec<(u8, String, PathBuf)> = Vec::new();
+    for (dir, require_ple_name) in search_dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if !has_gguf_or_ple_ext(&p) {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if require_ple_name && !is_external_ple_filename(&fname) {
+                continue;
+            }
+            if primary_canon
+                .as_ref()
+                .is_some_and(|pc| fs::canonicalize(&p).ok().as_ref() == Some(pc))
+            {
+                continue;
+            }
+            candidates.push((ple_filename_precision_rank(&fname), fname, p));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, cand) in candidates {
+        if let Ok(shard) = open_gguf_shard(&cand) {
+            if shard.tensors.len() == 1 && shard.tensors.contains_key("per_layer_token_embd.weight")
+            {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 /// Returns `true` if `path` has a `.gguf` extension (case-insensitive).
 #[must_use]
 pub fn has_gguf_extension(path: &Path) -> bool {
@@ -1102,6 +1256,12 @@ pub fn resolve_gguf_shards(path: &Path) -> Result<Vec<PathBuf>, HfError> {
             let shard_path =
                 resolve_contained_shard_path(parent, &canonical_dir, hf_blobs.as_deref(), &rel)?;
             if !shard_path.is_file() {
+                if count == 2 && i == 2 {
+                    if let Some(ext_ple) = discover_external_ple_shard(path) {
+                        shards.push(ext_ple);
+                        continue;
+                    }
+                }
                 return Err(HfError::MissingAsset(format!(
                     "missing split GGUF shard {i}/{count}: {}",
                     shard_path.display()
@@ -1130,7 +1290,7 @@ pub fn resolve_gguf_shards(path: &Path) -> Result<Vec<PathBuf>, HfError> {
             .file_name()
             .into_string()
             .map_err(|_| HfError::InvalidInput("non-UTF-8 .gguf filename in directory".into()))?;
-        if is_mmproj_filename(&fname) {
+        if is_mmproj_filename(&fname) || is_external_ple_filename(&fname) {
             continue;
         }
         match parse_split_gguf_name(&fname) {
@@ -1247,23 +1407,28 @@ impl GgufLoader {
     /// Opens a single `.gguf` file, any shard of a `*-XXXXX-of-YYYYY.gguf` split set, or a
     /// directory containing a single GGUF quantization.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, HfError> {
-        let shard_paths = resolve_gguf_shards(path.as_ref())?;
-        let shard_count = shard_paths.len();
-        let mut shards = Vec::with_capacity(shard_count);
+        let mut shard_paths = resolve_gguf_shards(path.as_ref())?;
+        let mut shards = Vec::with_capacity(shard_paths.len());
         let mut tensor_to_shard = HashMap::new();
         let mut total_bytes = 0u64;
+        let mut has_standalone_ple_shard = false;
 
+        let initial_count = shard_paths.len();
         for (idx, spath) in shard_paths.iter().enumerate() {
             let shard = open_gguf_shard(spath)?;
-            if shard_count > 1 {
+            let is_standalone_ple = idx > 0
+                && shard.tensors.len() == 1
+                && shard.tensors.contains_key("per_layer_token_embd.weight");
+            has_standalone_ple_shard |= is_standalone_ple;
+            if initial_count > 1 && !is_standalone_ple {
                 if let Some(sc) = shard
                     .metadata
                     .get("split.count")
                     .and_then(GgufValue::as_u64)
                 {
-                    if sc != shard_count as u64 {
+                    if sc != initial_count as u64 {
                         return Err(HfError::InvalidInput(format!(
-                            "GGUF shard {} declares split.count={sc}, expected {shard_count}",
+                            "GGUF shard {} declares split.count={sc}, expected {initial_count}",
                             spath.display()
                         )));
                     }
@@ -1289,7 +1454,31 @@ impl GgufLoader {
             shards.push(shard);
         }
 
-        if shard_count > 1 {
+        // Single-file Qwen4 GGUF paired with an external `ngram/` or `engram/` PLE shard.
+        if initial_count == 1
+            && !tensor_to_shard.contains_key("per_layer_token_embd.weight")
+            && matches!(
+                shards[0]
+                    .metadata
+                    .get("general.architecture")
+                    .and_then(GgufValue::as_str),
+                Some("qwen4exp" | "qwen4moe")
+            )
+        {
+            if let Some(ext_ple) = discover_external_ple_shard(&shard_paths[0]) {
+                let shard = open_gguf_shard(&ext_ple)?;
+                let sid = shards.len();
+                for tname in shard.tensors.keys() {
+                    tensor_to_shard.insert(tname.clone(), sid);
+                }
+                total_bytes = total_bytes.saturating_add(shard.file_len);
+                shard_paths.push(ext_ple);
+                shards.push(shard);
+                has_standalone_ple_shard = true;
+            }
+        }
+
+        if initial_count > 1 && !has_standalone_ple_shard {
             if let Some(expected_total) = shards[0]
                 .metadata
                 .get("split.tensors.count")
@@ -1297,7 +1486,7 @@ impl GgufLoader {
             {
                 if expected_total != tensor_to_shard.len() as u64 {
                     return Err(HfError::InvalidInput(format!(
-                        "split GGUF declares split.tensors.count={expected_total}, loaded {} tensors across {shard_count} shards",
+                        "split GGUF declares split.tensors.count={expected_total}, loaded {} tensors across {initial_count} shards",
                         tensor_to_shard.len()
                     )));
                 }
@@ -1420,6 +1609,23 @@ impl GgufLoader {
     /// Returns validated metadata for tensor `name`.
     pub fn tensor_info(&self, name: &str) -> Result<&GgufTensorInfo, HfError> {
         Ok(self.resolve_tensor(name)?.1)
+    }
+
+    /// Returns `(shard_path, absolute_byte_offset, info)` for zero-copy direct file I/O (e.g. `DirectPleReader`).
+    pub fn tensor_file_span(&self, name: &str) -> Result<(&Path, u64, &GgufTensorInfo), HfError> {
+        let &sid = self
+            .tensor_to_shard
+            .get(name)
+            .ok_or_else(|| HfError::MissingAsset(format!("missing GGUF tensor `{name}`")))?;
+        let shard = &self.shards[sid];
+        let info = shard
+            .tensors
+            .get(name)
+            .ok_or_else(|| HfError::MissingAsset(format!("missing GGUF tensor `{name}`")))?;
+        let abs_off = shard.data_base.checked_add(info.offset).ok_or_else(|| {
+            HfError::InvalidInput(format!("GGUF tensor `{name}` offset overflow"))
+        })?;
+        Ok((&self.shard_paths[sid], abs_off, info))
     }
 
     /// Reads the entire raw payload of tensor `name` via `pread`.

@@ -52,10 +52,10 @@ pub use load::{
     load_conv1d_tap_major_f32, load_deinterleaved_q_gate, load_dynamic_hc, load_fused_gate_up,
     load_fused_qkv, load_linear, load_mla_kv_b_proj, load_moe_experts_layer, load_norm_f32,
     load_ple_meta, load_pruned_draft_lm_head_for_dirs, load_pruned_draft_vocab_map,
-    load_tensor_f16_bytes, pack_f32_linear, pack_ple_ram_table, pack_w_uk_t_q8_g64,
-    probe_expert_dtypes, probe_gate_up_dtype, probe_linear_dtype, probe_qkv_dtype,
-    require_packed_experts, DynamicHcPacked, MlaKvBProjPacked, PackedExpertBank, PackedLinear,
-    PleMetaPacked, PrunedDraftLmHead,
+    load_tensor_f16_bytes, pack_f32_linear, pack_w_uk_t_q8_g64, probe_expert_dtypes,
+    probe_gate_up_dtype, probe_linear_dtype, probe_qkv_dtype, require_packed_experts,
+    DynamicHcPacked, MlaKvBProjPacked, PackedExpertBank, PackedLinear, PleMetaPacked,
+    PrunedDraftLmHead,
 };
 pub use mxfp4::{
     load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,
@@ -64,5 +64,7 @@ pub use mxfp4::{
 pub use prequant::{loader_has_mxfp8, loader_has_nvfp4, loader_has_prequant, MoeQuantMode};
 pub use quant_ext::{dequantize_ple_q8_row, fp8_e4m3fn_lut};
 pub use safetensors::{write_safetensors, SafetensorsLoader, SafetensorsOutputTensor};
-pub use source::{inspect_gguf, inspect_model_path, is_supported_model_path, CheckpointSource};
+pub use source::{
+    inspect_gguf, inspect_model_path, is_supported_model_path, pack_ple_ram_table, CheckpointSource,
+};
 pub use vocab::{byte_level_char, load_split_bpe_pruned_vocab_map};

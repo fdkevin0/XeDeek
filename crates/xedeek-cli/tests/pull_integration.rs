@@ -582,15 +582,15 @@ async fn binary_pull_gguf_downloads_three_shard_split_and_lists_models() {
 #[tokio::test]
 async fn binary_bench_unsupported_gguf_short_circuits_sniffer() {
     let dir = tempdir().unwrap();
-    let bad_gguf = dir.path().join("unsupported_q2k.gguf");
-    fs::write(&bad_gguf, build_single_dense_gguf(GgmlType::Q2_K)).unwrap();
+    let bad_gguf = dir.path().join("unsupported_iq1m.gguf");
+    fs::write(&bad_gguf, build_single_dense_gguf(GgmlType::IQ1_M)).unwrap();
     let bench_err = isolated_cmd(dir.path())
         .args(["bench", bad_gguf.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!bench_err.status.success());
     let stderr = String::from_utf8_lossy(&bench_err.stderr);
-    assert!(stderr.contains("Q2_K"), "stderr: {stderr}");
+    assert!(stderr.contains("IQ1_M"), "stderr: {stderr}");
     assert!(
         !stderr.to_ascii_lowercase().contains("safetensors"),
         "stderr: {stderr}"

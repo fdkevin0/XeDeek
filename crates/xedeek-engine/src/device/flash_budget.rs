@@ -471,9 +471,14 @@ fn estimate_workspace_arena_bytes(
 
 fn budget_expert_quant(dt: TensorDType) -> Result<ExpertQuant, EngineError> {
     match ExpertQuant::from_tensor_dtype(dt) {
-        Ok(q @ (ExpertQuant::W3A16G64 | ExpertQuant::W4A16G128 | ExpertQuant::Nvfp4G16)) => Ok(q),
+        Ok(
+            q @ (ExpertQuant::W3A16G64
+            | ExpertQuant::W4A16G128
+            | ExpertQuant::W4A16G32Asym
+            | ExpertQuant::Nvfp4G16),
+        ) => Ok(q),
         _ => Err(EngineError::InvalidBudget(
-            "routed expert dtype must be W4A16G128, W3A16G64, or Nvfp4G16",
+            "routed expert dtype must be W4A16G128, W4A16G32Asym, W3A16G64, or Nvfp4G16",
         )),
     }
 }

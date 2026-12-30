@@ -73,7 +73,20 @@ pub struct PleMetaPacked {
     pub conv_w: Vec<f32>,
 }
 
-/// Raw storage dtype of HuggingFace PLE N-gram table shard tensors.
+/// Metadata for one Dynamic Hyper-Connections (`hc = 4`) block discovered from checkpoint headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HfDynamicHcMeta {
+    /// Target quantized dtype (`W4A16G128`, `Q8_0`, `F16`, or `W4A16G32Asym`).
+    pub dtype: TensorDType,
+    /// Low-rank projection width (`lowrank`).
+    pub lowrank: usize,
+    /// Padded up-projection input width (`>= lowrank`, multiple of `128` for `Q8_0`/`W4A16G128`).
+    pub up_k_pad: usize,
+    /// Whether `block_inject_weight` is present.
+    pub has_inject: bool,
+}
+
+/// Raw storage dtype of HuggingFace or GGUF PLE N-gram table shard tensors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HfPleDtype {
     /// IEEE bfloat16 (`2 * ple_dim` bytes/row).
@@ -85,6 +98,15 @@ pub enum HfPleDtype {
     /// NVIDIA ModelOpt NVFP4 (`ple_dim / 2` packed E2M1 nibble bytes/row + separate
     /// `ple_dim / 16` FP8 E4M3FN `weight_scale` bytes/row × scalar `weight_scale_2`).
     Nvfp4E2M1,
+    /// GGML block-quantized row inside an external GGUF PLE shard (e.g. `Q8_0`, `Q5_1`, `IQ4_NL`).
+    Ggml {
+        /// Upstream `ggml_type` numeric discriminator (`GgmlType as u32`).
+        type_id: u32,
+        /// Elements per GGML quantization block (`block_elems`).
+        block_elems: u16,
+        /// Bytes per GGML quantization block (`block_bytes`).
+        block_bytes: u16,
+    },
 }
 
 impl HfPleDtype {
@@ -95,6 +117,11 @@ impl HfPleDtype {
             Self::Bf16 | Self::F16 => ple_dim * 2,
             Self::Fp8E4M3 => ple_dim,
             Self::Nvfp4E2M1 => ple_dim / 2,
+            Self::Ggml {
+                block_elems,
+                block_bytes,
+                ..
+            } => (ple_dim / (block_elems as usize)) * (block_bytes as usize),
         }
     }
 
@@ -103,7 +130,7 @@ impl HfPleDtype {
     pub const fn scale_row_bytes(self, ple_dim: usize) -> usize {
         match self {
             Self::Nvfp4E2M1 => ple_dim / 16,
-            Self::Bf16 | Self::F16 | Self::Fp8E4M3 => 0,
+            Self::Bf16 | Self::F16 | Self::Fp8E4M3 | Self::Ggml { .. } => 0,
         }
     }
 

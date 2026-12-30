@@ -438,7 +438,11 @@ impl CompiledEngine {
                 wide_res::WIDE_RES_KERNEL_UNITS
             }
         } else if is_dhc {
-            dhc::DHC_KERNEL_UNITS
+            if src.is_gguf() {
+                dhc::DHC_GGUF_KERNEL_UNITS
+            } else {
+                dhc::DHC_KERNEL_UNITS
+            }
         } else if is_ar {
             ATTNRES_KERNEL_UNITS
         } else {

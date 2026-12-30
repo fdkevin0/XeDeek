@@ -24,13 +24,6 @@ use crate::moe::SharedExpertWeights;
 use crate::policy::device_vram_cap;
 use crate::EngineError;
 
-#[inline]
-fn has_proj(loader: &SafetensorsLoader, prefix: &str) -> bool {
-    loader.has(&format!("{prefix}.weight"))
-        || loader.has(&format!("{prefix}.qweight"))
-        || loader.has(&format!("{prefix}.weight_packed"))
-}
-
 /// Computes `(vram_cap_bytes, hot_experts_per_layer)` for a hybrid hot/cold MoE runner.
 #[expect(
     clippy::too_many_arguments,
@@ -570,12 +563,17 @@ pub(crate) fn load_shared_expert_pass(
     cfg: &ModelConfig,
     fallback: TensorDType,
 ) -> Result<Option<SharedExpertWeights>, EngineError> {
-    let loader = p.loader()?;
+    let src = p.source()?;
     let (sh_g, sh_u) = (
         p.key("mlp.shared_expert.gate_proj").into_owned(),
         p.key("mlp.shared_expert.up_proj").into_owned(),
     );
-    if !has_proj(loader, &sh_g) || !has_proj(loader, &sh_u) {
+    let has_sh = |k: &str| {
+        src.has(&format!("{k}.weight"))
+            || src.has(&format!("{k}.qweight"))
+            || src.has(&format!("{k}.weight_packed"))
+    };
+    if !has_sh(&sh_g) || !has_sh(&sh_u) {
         return Ok(None);
     }
     let (h, si) = (
@@ -586,7 +584,7 @@ pub(crate) fn load_shared_expert_pass(
     let mlp = p.with_prefix("", |p| {
         DenseMlpWeights::load_pass(p, &prefix, si, h, fallback)
     })?;
-    let has_sgw = p.loader()?.has(&p.key("mlp.shared_expert_gate.weight"));
+    let has_sgw = p.source()?.has(&p.key("mlp.shared_expert_gate.weight"));
     let gate_w = p.f16_if(has_sgw, "mlp.shared_expert_gate.weight", h)?;
     Ok(Some(SharedExpertWeights {
         gu_quant: mlp.gate_up_quant,

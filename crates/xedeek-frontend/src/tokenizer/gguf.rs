@@ -73,7 +73,7 @@ fn resolve_bpe_pre_tokenizer(
         "qwen2" | "qwen3" | "deepseek-r1-qwen" => {
             Ok((json!({ "type": "NFC" }), seq(&[QWEN2_PRE_REGEX])))
         }
-        "qwen35" => Ok((Value::Null, seq(&[QWEN35_PRE_REGEX]))),
+        "qwen35" | "qwen4" => Ok((Value::Null, seq(&[QWEN35_PRE_REGEX]))),
         "llama3" | "llama-bpe" | "llama-v3" | "chatglm-bpe" | "chatglm4" | "glm4" | "glm-4" => {
             Ok((Value::Null, seq(&[LLAMA3_PRE_REGEX])))
         }
@@ -227,7 +227,7 @@ fn build_gpt2_bpe_spec(
             "end_of_word_suffix": Value::Null,
             "fuse_unk": false,
             "byte_fallback": false,
-            "ignore_merges": gguf.kv_bool("tokenizer.ggml.ignore_merges").unwrap_or(false),
+            "ignore_merges": gguf.kv_bool("tokenizer.ggml.ignore_merges").unwrap_or(pre == Some("qwen4")),
             "vocab": Value::Object(part.vocab_map),
             "merges": merges,
         }
