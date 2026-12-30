@@ -128,7 +128,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         ctx_8g: 0,
         ctx_16g: 16_384,
         ctx_high: 32_768,
-        summary: "30B coding MoE (133.2 tok/s on A770)",
+        summary: "30B coding MoE (139.5 tok/s on A770)",
     },
     CuratedModel {
         alias: "qwen3.5-35b",
@@ -142,7 +142,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         ctx_8g: 0,
         ctx_16g: 16_384,
         ctx_high: 32_768,
-        summary: "35B hybrid GDN MoE (99.9 tok/s on A770)",
+        summary: "35B hybrid GDN MoE (114.1 tok/s on A770)",
     },
     CuratedModel {
         alias: "qwen3-30b",
